@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
 	PreviewCandidateDecisionRequestV1Schema,
 	PreviewCandidateDecisionResponseV1Schema,
@@ -40,9 +41,7 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 			return undefined;
 		if (
 			session?.paseoStdioCandidate &&
-			(session.paseoStdioCandidate.sha256 !== stdioIdentity?.sha256 ||
-				session.paseoStdioCandidate.provider !== stdioIdentity.provider ||
-				session.paseoStdioCandidate.validUntil !== stdioIdentity.validUntil)
+			!isDeepStrictEqual(session.paseoStdioCandidate, stdioIdentity)
 		)
 			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 		if (

@@ -19,6 +19,26 @@ Helm 和 kubectl 适配器使用同一个已批准的 kubeconfig，命令成功�
 原始 `current-values.json` 和 `single-agent-release-plan.json`。回滚两阶段使用目标 revision 字符串，并分别读取 Helm 历史，
 确保撤权前重新核对。命令输出、批准内容和数据库 URL 均留在受保护的执行器边界。
 
+## 托管生产适配
+
+普通生产写入和托管回滚接线使用 `runProductionSingleAgent(target, action, run)`。调用方先核对生产 checkout、
+安装与 kubeconfig，再传入同一 release、工作负载 namespace 和已选 Helm 历史 namespace。适配按生产 lane
+检查这些目标，并将同一 kubeconfig 显式传给 Helm 与 kubectl。传输层通过私有 stdin 执行 SQL，返回退出状态与
+捕获的标准输出。日志不可写入传输参数、SQL 内容或原始输出。适配只返回固定错误码和空标准输出。
+
+普通写入每阶段传入原执行器的封存发布件复核回调，如 `staged.validateSelection`，以及原渲染工作目录。
+有效发布来源优先于旧 lane pin。回滚仅传目标 revision，按保留的 Helm 历史检查和撤销。
+生产渲染已退役环境中的 `operator/single-agent-template-release.json`，该路径上的文件和链接均不读取。
+合法或无效的残留不影响新发布，也不能为候选渲染或已安装值提供目标授权。现存 Helm 历史仍可触发撤销。
+
+只有相应阶段发现受管历史目标时，才读取受保护的 `.secrets/prod/material/platform-database-url`，并按 Helm
+顺序读取 `values-prod.yaml` 与 `values-generic-chart-prod.yaml` 中的 `postgres.adminUser` 声明。
+URL 必须指向工作负载 namespace 对应的 Chart PostgreSQL Service 和原端口。
+数据库和应用角色取自该 URL。渲染和已安装值只参与对照。数据库 URL 的链接不得越出受保护 Secret 输入目录。
+核对结束及数据库命令前后复核 URL 入口、文件身份和内容。发现漂移即停止，已发出的命令不重放。
+两份生产 values 必须都是原位普通文件，并在核对完成及发出 SQL 前确认未被替换或修改。
+没有受管绑定的历史与首次安装阶段无需该材料。
+
 ## 阶段顺序
 
 | 阶段 | 判定和动作 |
@@ -33,6 +53,6 @@ Helm 和 kubectl 适配器使用同一个已批准的 kubeconfig，命令成功�
 所以保留独立兼容事务。数据库和角色变量经 psql 字面量引用，动态标识符用 PostgreSQL 的 `format('%I', ...)` 引用。
 发现旧文件内嵌授权、数据库目标未确认、命令失败或撤权结果未知时，执行器须中止并沿用原失败处置流程。
 
-独立模块的部署和回滚入口接线另行交付。可用 `node --test tests/single-agent-release-deploy.test.mjs` 运行合成专项。
+生产共用入口接线另行交付。可用 `node --test tests/{production-single-agent,single-agent-release-deploy}.test.mjs` 运行合成专项。
 对照模式从 `AGENT_INFRA_SINGLE_AGENT_LEGACY_FIXTURE` 取固定脚本目录，按部署提交 `4388829f` 核对文件摘要，
 使用合成 lane、替身命令和不含真实材料的输入。

@@ -78,6 +78,55 @@ const verify = createRuntimeExecutionGrantVerifierV2(
 const now = 1_800_000_000_000;
 const stdioProviders = ["codex", "claude", "pi", "opencode"] as const;
 
+it.each(stdioProviders)(
+	"requires the originally admitted source for %s before acquiring a decision",
+	async (stdioProvider) => {
+		const time = Date.now();
+		const fixture = await previewCandidateAdoptionFixtureV1({
+			stdioProvider,
+			time,
+			validUntil: time + 60_000,
+		});
+		const admit = await fixture.apiAdmission();
+		const request = {
+			agentId: fixture.receipt.agentId,
+			actorId: "tester",
+			principalKind: "user",
+			operation: "conversation.create",
+		};
+		const original = await admit(request);
+		const candidate = original?.paseoStdioCandidate;
+		try {
+			expect(candidate?.sourceCommit).toBe("a".repeat(40));
+		} finally {
+			await original?.release();
+		}
+		if (!candidate) throw new Error("Missing admitted candidate");
+		const message = { ...request, operation: "turn.submit" };
+		for (const sourceCommit of [undefined, "0".repeat(40), "b".repeat(40)]) {
+			await expect(
+				admit({
+					...message,
+					session: {
+						paseoStdioCandidate: { ...candidate, sourceCommit },
+					},
+				}),
+			).rejects.toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+			expect(fixture.decisions).toHaveLength(0);
+		}
+		const resumed = await admit({
+			...message,
+			session: { paseoStdioCandidate: candidate },
+		});
+		try {
+			expect(resumed?.paseoStdioCandidate).toEqual(candidate);
+		} finally {
+			await resumed?.release();
+		}
+		expect(fixture.decisions).toHaveLength(0);
+	},
+);
+
 it.each(
 	stdioProviders.flatMap((provider) =>
 		(["dispatch", "renew"] as const).map(

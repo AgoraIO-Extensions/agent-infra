@@ -39,7 +39,23 @@ const seconds = (ms: number) => Math.round(ms / 100) / 10;
 const status = ({ status }: ApiResponse) => Number.isInteger(status) && status >= 100 && status <= 599 ? status : "unknown";
 const responseCode = ({ code }: ApiResponse) => code && codes.has(code) ? ` ${code}` : "";
 
-class AcceptanceFailure extends Error {}
+class AcceptanceFailure extends Error {
+	readonly #receiptMessage: string;
+
+	constructor(message: string) {
+		super(message);
+		this.#receiptMessage = message;
+	}
+
+	static receiptMessage(error: unknown) {
+		if (typeof error === "object" && error !== null && #receiptMessage in error) return error.#receiptMessage;
+	}
+}
+
+/** Read the fixed diagnostic assigned by the session layer, without trusting an exception's message. */
+export function acceptanceSessionFailureMessage(error: unknown) {
+	return AcceptanceFailure.receiptMessage(error);
+}
 
 type ModelCandidate = { endpointId: string; modelId: string; reasoningLevels: string[] };
 type ModelSettings = { modelId: string; reasoningLevel: string; preferredModelId: string };

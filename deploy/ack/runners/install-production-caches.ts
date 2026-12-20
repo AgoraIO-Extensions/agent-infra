@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { parseAllDocuments } from "yaml";
-import type { renderProductionWorkloadCandidate } from "../production-workload-adoption.ts";
+import type { renderSelectedProductionWorkloadCandidate } from "../production-workload-adoption.ts";
 import { accessObjects, cacheContract, type CacheManifestObject, marker, release, roleName } from "./production-cache-access.ts";
 
 const dedicatedHistory = "agent-infra-helm-history";
@@ -23,8 +23,11 @@ type Lane = {
 	cluster: { kubeSystemUid: string };
 };
 type Result = { status: number; stdout: string; stderr: string };
-type WorkloadSource = Omit<Parameters<typeof renderProductionWorkloadCandidate>[0], "serverVersion" | "namespaceUid"> & {
-	workload: { renderProductionWorkloadCandidate: typeof renderProductionWorkloadCandidate };
+type SelectedInput = Parameters<typeof renderSelectedProductionWorkloadCandidate>[0];
+type CandidateInput = Omit<SelectedInput, "installer">;
+type WorkloadSource = Omit<CandidateInput, "serverVersion" | "namespaceUid"> & {
+	installer: Pick<SelectedInput["installer"], "chart" | "requireUnchanged">;
+	workload: { renderSelectedProductionWorkloadCandidate(input: CandidateInput): ReturnType<typeof renderSelectedProductionWorkloadCandidate> };
 };
 type Installer = {
 	/** The existing protected installer loader supplies the staged workload module and prepared installer. */
@@ -123,9 +126,9 @@ export async function installProductionImageCacheAccess(lane: Lane, io: Installe
 	const kubectl = (args: string[], input?: string) => call(io.kubectl(args, input), "RUNNER_CACHE_KUBECTL_FAILED");
 	const helm = (args: string[]) => call(io.helm(["-n", namespace, ...args], { HELM_DRIVER: "secret" }), "RUNNER_CACHE_HELM_FAILED");
 
-	const { workload, ...source } = await io.prepare();
-	source.installer.requireUnchanged();
-	workloadNamespaceSupport(source.installer.chart);
+	const { workload, installer, ...source } = await io.prepare();
+	installer.requireUnchanged();
+	workloadNamespaceSupport(installer.chart);
 	const namespaceUid = (name: string) => kubectl(["get", "namespace", name, "-o", "jsonpath={.metadata.uid}"]);
 	const uid = await namespaceUid(release);
 	assert(uid && await namespaceUid("kube-system") === clusterUid, configInvalid);
@@ -153,7 +156,7 @@ export async function installProductionImageCacheAccess(lane: Lane, io: Installe
 	)?.serverVersion?.gitVersion;
 	assert(typeof serverVersion === "string" && /^v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(serverVersion),
 		"RUNNER_CACHE_SERVER_VERSION_INVALID");
-	const candidate = workload.renderProductionWorkloadCandidate({ ...source, serverVersion, namespaceUid: uid });
+	const candidate = await workload.renderSelectedProductionWorkloadCandidate({ ...source, serverVersion, namespaceUid: uid });
 	const contract = cacheContract([...manifests, candidate.objects]);
 	const { config, policy, binding, role, grant, revision } = accessObjects(contract, uid);
 

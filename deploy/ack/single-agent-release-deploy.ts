@@ -24,7 +24,7 @@ type Lane = {
 	helmHistoryNamespace?: string;
 	release: string;
 	// The caller supplies the protected database identity. Candidate values never select this target.
-	database: Database;
+	database: Database | (() => Database);
 };
 
 type Client = (args: string[], input?: string) => string;
@@ -85,22 +85,29 @@ function checkProjection(values: JsonObject, approval: Approval) {
 	if (files[targetFile] !== expected) throw new Error("SINGLE_AGENT_RELEASE_TARGET_DRIFT");
 }
 
-function checkDatabaseUrl({ database, namespace }: Lane, encoded: unknown) {
+export function singleAgentDatabaseTarget(namespace: string, service: string, text: string, administratorRole: unknown): Database {
 	try {
-		const text = typeof encoded === "string" ? Buffer.from(encoded, "base64").toString("utf8") : "";
 		const url = assertNativePostgresUrl(text);
-		const { service, name, applicationRole, administratorRole } = database;
 		const localHosts = [service, ...["", ".svc", ".svc.cluster.local"].map(suffix => service + "." + namespace + suffix)];
+		const name = url.pathname.slice(1);
+		const applicationRole = url.username;
 		if (localHosts.includes(url.hostname) && (url.port === "" || url.port === "5432") &&
 			role.test(name) && !["postgres", "template0", "template1"].includes(name) &&
-			role.test(applicationRole) && role.test(administratorRole) && applicationRole !== administratorRole &&
-			![applicationRole, administratorRole].some(value => value.startsWith("pg_")) &&
-			url.username === applicationRole && url.pathname === "/" + name &&
-			!["host", "hostaddr", "port", "dbname", "database", "user"].some(key => url.searchParams.has(key))) return;
+			typeof administratorRole === "string" && role.test(applicationRole) && role.test(administratorRole) &&
+			applicationRole !== administratorRole && ![applicationRole, administratorRole].some(value => value.startsWith("pg_")) &&
+			!["host", "hostaddr", "port", "dbname", "database", "user"].some(key => url.searchParams.has(key)))
+			return { service, name, applicationRole, administratorRole };
 	} catch {
 		// Private connection data does not belong in diagnostics.
 	}
 	throw new Error(databaseUnsupported);
+}
+
+function checkDatabaseUrl(namespace: string, database: Database, encoded: unknown) {
+	const text = typeof encoded === "string" ? Buffer.from(encoded, "base64").toString("utf8") : "";
+	const projected = singleAgentDatabaseTarget(namespace, database.service, text, database.administratorRole);
+	if (projected.name !== database.name || projected.applicationRole !== database.applicationRole)
+		throw new Error(databaseUnsupported);
 }
 
 function renderedObjects(rendered: string) {
@@ -137,6 +144,8 @@ export function reconcileSingleAgentRelease(lane: Lane, phase: string, argument:
 
 function reconcile(lane: Lane, phase: string, argument: string, io: Inputs) {
 	const kubectl = checkedClient("kubectl", io.kubectl);
+	let selectedDatabase: Database | undefined;
+	const database = () => selectedDatabase ??= typeof lane.database === "function" ? lane.database() : lane.database;
 	const helmClient = checkedClient("helm", io.helm);
 	const helm = (...args: string[]) => helmClient([...args, "-n", lane.helmHistoryNamespace ?? lane.namespace, "-o", "json"]);
 	const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
@@ -154,13 +163,13 @@ function reconcile(lane: Lane, phase: string, argument: string, io: Inputs) {
 		if (!Object.hasOwn(values?.configuration?.api ?? {}, targetFile)) return false;
 		if (values.postgres?.enabled !== true) throw new Error(databaseUnsupported);
 		const secret = values.chartSecrets?.enabled && values.chartSecrets.items?.[values.secrets?.database];
-		checkDatabaseUrl(lane, secret?.data?.url);
+		checkDatabaseUrl(lane.namespace, database(), secret?.data?.url);
 		return true;
 	}
 
 	function checkRenderedDatabase(rendered: string) {
 		const objects = renderedObjects(rendered);
-		if (!objects.has("StatefulSet/" + lane.database.service)) throw new Error(databaseUnsupported);
+		if (!objects.has("StatefulSet/" + database().service)) throw new Error(databaseUnsupported);
 		const readObject = (key: string): JsonObject => {
 			const document = objects.get(key);
 			if (!document) throw new Error(databaseUnsupported);
@@ -169,11 +178,11 @@ function reconcile(lane: Lane, phase: string, argument: string, io: Inputs) {
 		const api = readObject("Deployment/agent-infra-api");
 		const container = api.spec?.template?.spec?.containers?.find((item: JsonObject) => item.name === "platform-api");
 		const reference = container?.env?.find((item: JsonObject) => item.name === "PLATFORM_DATABASE_URL")?.valueFrom?.secretKeyRef;
-		checkDatabaseUrl(lane, readObject("Secret/" + reference?.name).data?.[reference?.key]);
+		checkDatabaseUrl(lane.namespace, database(), readObject("Secret/" + reference?.name).data?.[reference?.key]);
 	}
 
 	function writeBinding(approval: Approval, next?: Approval) {
-		const { service, name, applicationRole, administratorRole } = lane.database;
+		const { service, name, applicationRole, administratorRole } = database();
 		const args = ["--request-timeout=30s", "-n", lane.namespace, "exec", "-i", service + "-0",
 			"-c", "postgres", "--", "psql", "-XqAt", "-U", administratorRole, "-d", name,
 			"-v", "ON_ERROR_STOP=1", "-v", "release_record=" + JSON.stringify(approval)];

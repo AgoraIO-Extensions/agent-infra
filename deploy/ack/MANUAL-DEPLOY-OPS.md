@@ -55,3 +55,19 @@ node deploy/ack/manual-deploy-ops.ts publication-resume \
 
 `publication-status` 只读。`publication-resume` 使用已选 ID 的原授权和记录，沿用同一条发布路径。
 传输写入结果不明时，读取同一 ID 的持久状态。恢复前应确认仍是原来的部署和发布 ID。
+
+## 恢复 p1 部署状态
+
+维护者在现有受保护 main 的 `Deploy preview` 手工工作流中，从同一提交的干净 App checkout
+运行以下命令。`AGENT_INFRA_CHART_DIR` 指向该 checkout 的 `deploy/ack/chart` 绝对路径。
+命令只接受 p1，使用当前工作流事件和既有写入身份。
+
+```bash
+node deploy/ack/manual-deploy-ops.ts reconcile-status \
+  --deployment-root "$DEPLOYMENT_ROOT" --env p1
+```
+
+命令核对集群与安装归属，再将实际 namespace UID 交给现有预览状态写入器。写入器确认原写入尝试
+已结束，并核对上一次成功部署和当前 Helm revision 的状态。确认完全一致后才更新原状态 Secret。
+原写入仍在运行时返回 `PREVIEW_STATE_UNAVAILABLE`。已部署来源变化或上一次部署失败时，
+命令成功退出，状态保持原样。
