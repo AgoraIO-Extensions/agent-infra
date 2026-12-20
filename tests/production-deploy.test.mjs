@@ -939,6 +939,58 @@ function harness({
 		join(temp, "executor-commit.json"),
 		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
 	);
+	const verifier = join(root, "executor-preflight-verify.ts");
+	writeFileSync(
+		verifier,
+		`
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, fstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+  const [rootFlag, deploymentRoot, envFlag, environment, operation, renderedFlag, manifest, capacityFlag, capacity] = args;
+  if (rootFlag !== "--deployment-root" || realpathSync(deploymentRoot) !== realpathSync(process.cwd() + "/agent-infra") ||
+      ![["yaml", "2.8.3"], ["typescript", "6.0.3"]].every(([name, version]) =>
+        JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + "/node_modules/" + name + "/package.json", "utf8")).version === version)) process.exit(6);
+  if (envFlag !== "--env" || environment !== "prod" || !["--verify-live", "--verify-capacity-mount"].includes(operation) ||
+      renderedFlag !== "--rendered" || !readFileSync(manifest, "utf8") ||
+      (capacityFlag && capacityFlag !== "--ordinary-readback-input")) process.exit(7);
+  const tree = process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE;
+  if ((operation === "--verify-capacity-mount" || capacityFlag) ? tree !== "${executorTree}" :
+      (tree && tree !== "${executorTree}")) process.exit(6);
+  const inheritedArtifact = (() => { try { return fstatSync(3).isFile(); } catch { return false; } })();
+  if (inheritedArtifact || process.env.ACTIONS_RUNTIME_TOKEN) process.exit(8);
+  if ((statSync(manifest).mode & 0o777) !== 0o600) process.exit(8);
+  if (operation === "--verify-capacity-mount") {
+    if (capacityFlag || !manifest.endsWith("/rendered.yaml")) process.exit(7);
+    const archive = process.env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE;
+    if (archive && ((statSync(archive).mode & 0o777) !== 0o600 || !readFileSync(archive, "utf8"))) process.exit(8);
+    const trace = ${JSON.stringify(join(root, "ordinary-read-events"))};
+    if (existsSync(trace)) appendFileSync(trace, "capacity before write\\n");
+    if (process.env.VERIFY_MOUNT_FAILURE === "1") {
+      console.error("RETAINED_SDK_CAPACITY_MISSING");
+      process.exit(2);
+    }
+    process.exit(0);
+  }
+  appendFileSync(${JSON.stringify(join(root, "verify-reads"))}, "capacity" + (capacity ? " scoped" : "") + "\\n");
+  if (process.env.CHECK_ADOPTED_KEY === "1") {
+    const key = readFileSync(deploymentRoot + "/.secrets/prod/material/key");
+    if (createHash("sha256").update(key).digest("hex") !== ${JSON.stringify(createHash("sha256").update(syntheticSecret).digest("hex"))} ||
+      existsSync(deploymentRoot + "/.secrets/prod/material/checkout-only")) process.exit(9);
+  }
+  if (process.env.LOSE_HISTORY_AFTER_VERIFY === "1" || process.env.LOSE_FINAL_HISTORY === "1")
+    writeFileSync(process.env.RUNNER_TEMP + "/verify-failed", "");
+  if (process.env.VERIFY_FAILURE === "capacity" || process.env.LOSE_FINAL_HISTORY === "1") {
+    console.error("PREFLIGHT_CAPACITY_WORKER_FIXTURE: private-verify-fixture.invalid");
+    process.exit(19);
+  }
+  if (capacity) writeFileSync(capacity, JSON.stringify({ policy: {}, profiles: [] }), { mode: 0o600 });
+  process.exit(0);
+`,
+	);
+	copyFileSync(
+		verifier,
+		join(workspace, "deploy/ack/template-preflight-verify.ts"),
+	);
 	const liveClusterUid = adoptionReadback
 		? "22222222-2222-4222-8222-222222222222"
 		: "test-cluster";
@@ -1136,28 +1188,7 @@ function harness({
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (args.includes("--verify-live")) {
-  const [envFlag, environment, operation, renderedFlag, manifest, capacityFlag, capacity] = args;
-  if (envFlag !== "--env" || environment !== "prod" || operation !== "--verify-live" ||
-      renderedFlag !== "--rendered" || !readFileSync(manifest, "utf8") ||
-      (capacityFlag && capacityFlag !== "--ordinary-readback-input")) process.exit(7);
-  const inheritedArtifact = (() => { try { return fstatSync(3).isFile(); } catch { return false; } })();
-  if (inheritedArtifact || process.env.ACTIONS_RUNTIME_TOKEN) process.exit(8);
-  appendFileSync(${JSON.stringify(join(root, "verify-reads"))}, "capacity" + (capacity ? " scoped" : "") + "\\n");
-  if (process.env.CHECK_ADOPTED_KEY === "1") {
-    const key = readFileSync(new URL("../.secrets/prod/material/key", import.meta.url));
-    if (createHash("sha256").update(key).digest("hex") !== ${JSON.stringify(createHash("sha256").update(syntheticSecret).digest("hex"))} ||
-      existsSync(new URL("../.secrets/prod/material/checkout-only", import.meta.url))) process.exit(9);
-  }
-  if (process.env.LOSE_HISTORY_AFTER_VERIFY === "1" || process.env.LOSE_FINAL_HISTORY === "1")
-    writeFileSync(process.env.RUNNER_TEMP + "/verify-failed", "");
-  if (process.env.VERIFY_FAILURE === "capacity" || process.env.LOSE_FINAL_HISTORY === "1") {
-    console.error("PREFLIGHT_CAPACITY_WORKER_FIXTURE: private-verify-fixture.invalid");
-    process.exit(19);
-  }
-  if (capacity) writeFileSync(capacity, JSON.stringify({ policy: {}, profiles: [] }));
-  process.exit(0);
-}
+if (args.includes("--verify-live") || args.includes("--verify-capacity-mount")) process.exit(95);
 const files = ${JSON.stringify(files)};
 if (process.env.FAIL_CACHE_STATUS === "yes") process.exit(8);
 if (process.env.REQUIRE_RETAINED_SDK_ORIGINALS === "1" &&
@@ -2601,8 +2632,11 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
-if [[ "${ordinaryReadback}" == true && "$PWD" == */executor-source && "$*" == *"--filter agent-infra --filter @agent-infra/production-action install"* ]]; then
-  mkdir -p node_modules
+if [[ "$PWD" == */executor-source && "$*" == *"--filter agent-infra"* && "$*" == *install* ]]; then
+  mkdir -p node_modules/yaml
+  if [[ ! -f node_modules/yaml/package.json ]]; then
+    cp ${JSON.stringify(join(yaml, "package.json"))} node_modules/yaml/package.json
+  fi
   ln -sfn ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("typescript/package.json"))))} node_modules/typescript
 fi
 if [[ -n "$PNPM_SOURCE_INSTALL_EXIT" && "$PWD" == */deploy-executor/source && "$1" == install ]]; then exit "$PNPM_SOURCE_INSTALL_EXIT"; fi
@@ -2737,12 +2771,18 @@ case "$1" in
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
         status) if [[ "\${TEST_RENDER_CHART_DRIFT:-}" == 1 ]]; then printf '%s' ' M deploy/ack/chart/Chart.yaml'; fi ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
+        diff-files) [[ "$3" == "$GITHUB_WORKSPACE" ]] || exit 5 ;;
+        ls-files)
+          [[ "$3" == "$GITHUB_WORKSPACE" && "$5 $6" == "-v -z" ]] || exit 5
+          printf 'H deploy/ack/template-preflight-verify.ts\\0' ;;
         write-tree)
           [[ "$3" == "$GITHUB_WORKSPACE" ]] || exit 5
           if [[ -f ${JSON.stringify(join(temp, "executor-index-changed"))} ]]; then echo ${"a".repeat(40)}; else echo ${executorTree}; fi ;;
         show)
               if [[ "$3" == "$GITHUB_WORKSPACE" ]]; then
                 case "$5" in
+                  "${executorTree}:deploy/ack/template-preflight-verify.ts")
+                    cat ${JSON.stringify(verifier)}; exit $? ;;
                   "${executorTree}:deploy/ack/prewarm-rollout-caches.ts")
                     cat ${JSON.stringify(join(dirname(executable), "prewarm-rollout-caches.ts"))}; exit $? ;;
                   "${executorTree}:deploy/ack/operator/single-agent-release-compat.sql"|"${"a".repeat(40)}:deploy/ack/operator/single-agent-release-compat.sql")
@@ -4906,9 +4946,22 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 				}),
 			}),
 			0,
-			h.receipt().error,
+			JSON.stringify(h.receipt()) +
+				"\n" +
+				h.stderr() +
+				"\n" +
+				gunzipSync(
+					Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+				).toString(),
 		);
 		assert.deepEqual(h.calls(), []);
+		const installs =
+			h
+				.toolCalls()
+				.match(
+					/^pnpm --filter agent-infra install --frozen-lockfile --ignore-scripts$/gmu,
+				) ?? [];
+		assert.equal(installs.length, scoped ? 0 : 1);
 		assert.equal(h.receipt().revisionBefore, 112);
 		assert.equal(h.receipt().helmCommit, helmSha);
 		assert.equal(h.receipt().sourceSha, sourceSha);
@@ -4937,6 +4990,29 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 			/(?:^| )exec |patch secret production-|create .*pod/u,
 		);
 	}
+});
+
+test("independent Verify refuses a modified dispatch preflight verifier before invoking it", (t) => {
+	const h = harness({ verifyInstallation: true, ordinaryReadback: true });
+	t.after(h.cleanup);
+	const entry = join(
+		h.root,
+		"executor-source/deploy/ack/template-preflight-verify.ts",
+	);
+	const marker = join(h.root, "unapproved-verifier-ran");
+	writeFileSync(
+		entry,
+		`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "unapproved");`,
+	);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "verify" }), 1);
+	assert.equal(existsSync(marker), false);
+	assert.equal(
+		h.verifyReads().some((read) => /capacity|worker proof/u.test(read)),
+		false,
+	);
+	assert.equal(h.receipt().steps.at(-1).name, "verify");
+	assert.equal(h.receipt().steps.at(-1).exitCode, 2);
+	assert.match(h.receipt().error, /^DEPLOY_STEP_FAILED: verify failed/u);
 });
 
 test("#5067 independent Verify leaves empty UIDs to the existing capacity prerequisites", (t) => {
@@ -15914,17 +15990,6 @@ spec:
 	]) {
 		rmSync(join(scripts, file), { force: true });
 	}
-	const capacity = join(scripts, "template-preflight.mjs");
-	writeFileSync(
-		capacity,
-		`
-import { appendFileSync as appendCapacity } from "node:fs";
-if (process.argv.includes("--verify-capacity-mount")) {
-  appendCapacity(${events}, "capacity before write\\n");
-  process.exit(0);
-}
-${readFileSync(capacity, "utf8")}`,
-	);
 	observed.inject(
 		"node",
 		`
@@ -16095,6 +16160,7 @@ test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Veri
 				? [
 						...imageFailures.keys(),
 						"approval",
+						"capacity-mount",
 						"unknown",
 						"first-install",
 						"agent",
@@ -16288,6 +16354,7 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 					...(reasons.length > 0 && { APPROVAL_RESULT: "success" }),
 					TEST_POST_DEPLOY_UID: uid,
 					TEST_WRITE_FAILURE: uid,
+					...(uid === "capacity-mount" && { VERIFY_MOUNT_FAILURE: "1" }),
 				});
 				assert.ok(
 					!existsSync(appDecoyMarker),
@@ -16301,6 +16368,22 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 				const receipt = h.receipt();
 				assert.equal(receipt.revisionBefore, 112);
 				const eventsDuringApply = observed.events();
+				if (uid === "capacity-mount") {
+					assert.equal(eventsDuringApply.at(-1), "capacity before write");
+					assert.deepEqual(h.verifyReads(), []);
+					assert.doesNotMatch(
+						eventsDuringApply.join("\n"),
+						/single-agent|prewarm|helm-upgrade/u,
+					);
+					assert.match(receipt.error, /^DEPLOY_STEP_FAILED: deploy failed/u);
+					assert.ok(
+						receipt.steps
+							.at(-1)
+							?.errorCodes.includes("RETAINED_SDK_CAPACITY_MISSING"),
+					);
+					return;
+				}
+
 				const imageFailure = imageFailures.get(uid);
 				const actionFailure = {
 					"managed-unknown": [
