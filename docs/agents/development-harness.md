@@ -84,6 +84,34 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
 implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
 
+## 共享 PR 等待
+
+主会话和评审 Agent 共用 `scripts/dev-agents/pr-wait.mjs`。先按当前 Issue 认领和工作流核对
+PR 的完整 head，选原生 CI 或已经关联到此 PR 的 PR-Agent 运行。已知运行时给完整 run ID 和 attempt。
+新发的评论请求也可按 GitHub 评论 ID 等运行出现。以下为合成示例，从最新 main checkout 执行：
+
+```bash
+node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ci run:123:1 --listen
+node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa review comment:777
+```
+
+同一 PR 对同一资源最多共享一条本地监听。加 `--listen` 时本轮最多监听一次（60 秒），先附着再首次读，
+已有监听的调用直接返回可用状态。当前回合可以继续独立工作时省略该参数。相关 head 或 check suite 事件、
+巡检原本读到的同一 CI 运行或同一 head 的明确 PR-Agent 输出可以提早触发回读；重复信号共用回读结果。
+评论触发或默认分支运行可能没有 PR check suite 事件。无事件可用、事件遗漏或断线时，共享记录保留 20 分钟的
+复查时间。下一轮现有巡检或同一入口到期回读，普通 GitHub CLI 缓存和重复访问不重算期限。巡检按已回读的
+主 Issue 认领把变化写入原收件箱，由主会话交回原评审角色。旧记录一天后过期。
+
+旧格式的评论运行没有评论 ID，按调用方已经核对的运行 ID 和 attempt 等待。新格式从运行显示名称关联评论 ID，
+按请求发现运行后，按同一 run ID 和 attempt 接续仍共用一条等待。PR-Agent 运行使用的默认分支 SHA 无法证明它
+评审的 PR head。输出中的 `pending`、`reading`、`request-pending` 或任何完成状态只用于安排下一次回读。
+遇到失败、取消、未知、head 或 attempt 变化时，按返回状态复核原生对象与 PR 当前提交；确认 PR-Agent 实际输出、
+讨论和 CI 门禁的职责仍由原角色按工作流 §7.3 和 §9 执行。GitHub 返回 401 或用量限额错误时暂停共享读取并报告。
+
+旧回合的 Bash 工具仍可正常首读。已登记并读到排队状态后，Hook 可拦下可确定的独立重复轮询并给出共享入口。
+需要即时取证时显式加 `--method GET`。混合命令的受支持状态投影只提示一次迁移路径，命令照常执行。
+成功读取需要完整原生状态，工具开始执行及部分输出都不会更新共享状态。
+
 ## 通知用户本人
 
 交付巡检、生产部署与回滚通知、Daily 汇总使用用户级共享信息中指定的发送命令，从 stdin 传入脱敏正文。

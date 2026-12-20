@@ -43,6 +43,7 @@ import {
 	readPullRequest,
 	requiredCheckResult,
 } from "./pr-blockers.mjs";
+import { patrolPrWaits } from "./pr-wait.mjs";
 import {
 	ASK_ACTION_MAX,
 	ASK_DEADLINE_HOURS,
@@ -145,10 +146,10 @@ number title url isDraft updatedAt mergeable mergeStateStatus baseRefName body
 headRefOid isCrossRepository
 labels(first:20){nodes{name}}
 headRef{compare(headRef:"main"){aheadBy}}
-comments(last:30){nodes{body author{login}}}
-reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{author{login} commit{oid}}}
+comments(last:30){nodes{id createdAt updatedAt body author{login}}}
+reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{id submittedAt author{login} commit{oid}}}
 commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
-... on CheckRun{name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
+... on CheckRun{id name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
 
 function hoursSince(iso, now) {
@@ -2808,6 +2809,60 @@ export function githubStatus(run = gh, attempts = 3) {
 	return { error: "network", detail: last.split("\n")[0].slice(0, 200) };
 }
 
+function pullWaitSignals(pull, contexts) {
+	const signals = [];
+	for (const check of contexts) {
+		const runId = check.checkSuite?.workflowRun?.databaseId;
+		if (
+			check.name === "PR Gate" &&
+			check.status === "COMPLETED" &&
+			Number.isSafeInteger(runId) &&
+			check.completedAt
+		)
+			signals.push({
+				kind: "ci",
+				runId,
+				id: check.id,
+				at: check.completedAt,
+				conclusion: check.conclusion,
+			});
+	}
+	for (const review of pull.reviews?.nodes ?? []) {
+		if (
+			PR_AGENT_LOGINS.has(review.author?.login) &&
+			review.commit?.oid &&
+			review.submittedAt
+		)
+			signals.push({
+				kind: "review",
+				head: review.commit.oid,
+				id: review.id,
+				at: review.submittedAt,
+			});
+	}
+	for (const comment of pull.comments?.nodes ?? []) {
+		if (
+			!PR_AGENT_LOGINS.has(comment.author?.login) ||
+			!(comment.updatedAt ?? comment.createdAt) ||
+			!/^#{1,3} (?:PR Reviewer Guide|PR Code Suggestions)\b/m.test(
+				comment.body ?? "",
+			)
+		)
+			continue;
+		const sha = /(?:\/commit\/|\bcommit[ :`]+)([0-9a-f]{40})\b/i.exec(
+			comment.body,
+		)?.[1];
+		if (sha)
+			signals.push({
+				kind: "review",
+				head: sha,
+				id: comment.id,
+				at: comment.updatedAt ?? comment.createdAt,
+			});
+	}
+	return signals;
+}
+
 export function openPulls(run = gh) {
 	const [owner, name] = REPOSITORY.split("/");
 	const data = JSON.parse(
@@ -2827,12 +2882,10 @@ export function openPulls(run = gh) {
 	const human = (item) => !PR_AGENT_LOGINS.has(item.author?.login);
 	return {
 		pulls: data.repository.pullRequests.nodes.map((pull) => {
-			const checks = requiredCheckResult(
-				rules,
-				pull.baseRefName,
+			const contexts =
 				pull.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ??
-					[],
-			);
+				[];
+			const checks = requiredCheckResult(rules, pull.baseRefName, contexts);
 			return {
 				number: pull.number,
 				title: pull.title,
@@ -2850,6 +2903,7 @@ export function openPulls(run = gh) {
 						: 0,
 				comments: pull.comments.nodes.map((comment) => comment.body ?? ""),
 				headSha: pull.headRefOid ?? null,
+				waitSignals: pullWaitSignals(pull, contexts),
 				crossRepository: pull.isCrossRepository === true,
 				requiredChecks: checks.state,
 				// The required checks that decided the state, and when the last of
@@ -3652,8 +3706,9 @@ export async function patrol({
 			}
 		}
 		const resolutionOwners = readOwners({ dir });
+		let verifiedOwners = null;
 		if (reconciled && !dryRun) {
-			const verifiedOwners = Object.fromEntries(
+			verifiedOwners = Object.fromEntries(
 				Object.entries(resolutionOwners).filter(([issue, owner]) => {
 					const read = claims.get(Number(issue));
 					return (
@@ -3858,6 +3913,21 @@ export async function patrol({
 				reads: (id) => ["active", "idle"].includes(status(id)),
 			},
 		);
+		let prWaitNotices = [];
+		if (verifiedOwners) {
+			try {
+				prWaitNotices = await patrolPrWaits({
+					dir,
+					now,
+					pulls: snapshot.pulls ?? [],
+					verifiedOwners,
+				});
+			} catch (error) {
+				outcome.errors.push(
+					`PR 等待: ${error instanceof Error ? error.name : "Error"}`,
+				);
+			}
+		}
 		const queuedWakes = new Map();
 		const wakeErrors = [];
 		const wakeUp = (session) => {
@@ -3904,7 +3974,7 @@ export async function patrol({
 			resolutionOwners,
 			personReviews: timed.personReviews,
 		});
-		const toWake = new Set();
+		const toWake = new Set(prWaitNotices.map(({ session }) => session));
 		for (const item of timedWrites.woken) {
 			if (
 				!item.notice.startsWith("resolved-") ||
@@ -3946,6 +4016,12 @@ export async function patrol({
 		}
 		const notices = [
 			...delivery.notices,
+			...prWaitNotices.map(({ session, key, issues, wake }) => ({
+				session,
+				key,
+				issues,
+				wake,
+			})),
 			...reminders,
 			...timedWrites.woken.map(({ session, notice, issues }) => ({
 				session,
