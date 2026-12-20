@@ -79,6 +79,7 @@ import {
 	sdkSessionRecoveryMeasurement,
 	sdkSessionWritePhase,
 } from "../deploy/ack/session-compute-recovery.ts";
+import { acceptanceAgentBinding } from "../deploy/ack/task-acceptance-provision.ts";
 import { capacityLayoutSha256 } from "../deploy/ack/template-preflight-capacity.ts";
 import { readProductionRelease } from "../deploy/release/production-release.ts";
 import { releaseInputs } from "../deploy/release/release-candidate.mjs";
@@ -622,6 +623,197 @@ const bindingsReceipt = {
 		.digest("hex"),
 };
 
+function taskAcceptanceFixture(
+	root,
+	lane,
+	manifests,
+	{ acceptExit, acceptRevision, acceptFields },
+) {
+	const trace = join(root, "task-calls");
+	writeFileSync(trace, "");
+	const origin = "https://task-fixture.invalid";
+	const ownerId = "task-owner-fixture";
+	const pullPrefix = "mirror.invalid/task/image";
+	const owner = `papi_${"T".repeat(43)}`;
+	const application = {
+		id: "task-application-fixture",
+		credential: `papi_${"U".repeat(43)}`,
+		bodies: Object.fromEntries(
+			Object.keys(manifests["templates-amd64"].images).map((templateId) => [
+				templateId,
+				{
+					schemaVersion: 3,
+					source: { kind: "standard", templateId },
+				},
+			]),
+		),
+	};
+	const agents = Object.fromEntries(
+		Object.entries(manifests["templates-amd64"].images).map(([id, image]) => {
+			const { agentId } = acceptanceAgentBinding({
+				templateId: id,
+				principalId: application.id,
+			});
+			const name =
+				"agent-" +
+				createHash("sha256").update(agentId).digest("hex").slice(0, 32);
+			return [
+				id,
+				{
+					agentId,
+					name,
+					conversationId: `task-conversation-${id}`,
+					executionId: `task-execution-${id}`,
+					image: `${pullPrefix}/agent-runtime-${id}@${image.digest}`,
+				},
+			];
+		}),
+	);
+	const laneFile = join(lane, "environments/prod/lane.json");
+	const laneValues = JSON.parse(readFileSync(laneFile, "utf8"));
+	const taskLane = join(root, "task-lane.json");
+	writeFileSync(
+		taskLane,
+		JSON.stringify({
+			...laneValues,
+			images: { ...laneValues.images, pullPrefix },
+		}),
+	);
+	const installation = join(root, "task-installation.json");
+	writeFileSync(
+		installation,
+		JSON.stringify({
+			namespaceUid: "11111111-1111-4111-8111-111111111111",
+			installationId: "fixture",
+		}),
+	);
+	writeFileSync(
+		join(lane, "environments/prod/oidc-acceptance.json"),
+		JSON.stringify({
+			origin,
+			receiptSha256: "a".repeat(64),
+			users: {
+				boundInDeploymentIdentities: true,
+				owner: createHash("sha256").update(ownerId).digest("hex").slice(0, 16),
+			},
+		}),
+	);
+	const fixture = join(root, "task-agents.json");
+	writeFileSync(fixture, JSON.stringify(agents));
+	const signalMarker = join(root, "accept-receipt.json");
+	const preload = join(root, "task-command-fixture.mjs");
+	writeFileSync(
+		preload,
+		`
+import fs, { appendFileSync, lstatSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+if (process.argv[1]?.endsWith("/production-task-acceptance-command.ts")) {
+	const env = process.env;
+	const trace = ${JSON.stringify(trace)};
+	const agents = ${JSON.stringify(agents)};
+	const owner = ${JSON.stringify(owner)};
+	const application = ${JSON.stringify(application)};
+	const ownerId = ${JSON.stringify(ownerId)};
+	const log = (...event) => appendFileSync(trace, JSON.stringify(event) + "\\n");
+	log("command", ...process.argv.slice(1), env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, env.AGENT_INFRA_ACCEPTANCE_REVISION);
+	if (lstatSync(env.AGENT_INFRA_TASK_ACCEPTANCE_FILE).mode & 0o077) throw Error("fixture input is public");
+	if (env.ACTIONS_RESULTS_URL || env.ACTIONS_RUNTIME_TOKEN || env.ACTIONS_RUNTIME_URL) throw Error("fixture artifact environment crossed into acceptance");
+	if (env.FAIL_PRIVATE_STAGE === "accept") {
+		process.stderr.write("TASK_ACCEPTANCE_FAILED private-session-5510 private-5510.invalid private-key-5510\\n");
+		process.exit(1);
+	}
+	const write = fs.writeFileSync;
+	fs.writeFileSync = (file, text, options) => {
+		if (typeof file === "string" && /\\/prod-task-[A-Za-z0-9]+\\/receipt\\.json$/u.test(file)) {
+			log("receipt", file);
+			write(${JSON.stringify(signalMarker)}, "done");
+			if (env.TASK_FIXTURE_FAILURE === "receipt-symlink") {
+				const target = ${JSON.stringify(join(root, "outside-task-receipt.json"))};
+				write(target, text, { mode: 0o600 });
+				return fs.symlinkSync(target, file);
+			}
+			const overrides = ${JSON.stringify(acceptFields)};
+			if (${acceptRevision} !== 112 || Object.keys(overrides).length) text = JSON.stringify({ ...JSON.parse(text), revision: ${acceptRevision}, ...overrides });
+		}
+		return write(file, text, options);
+	};
+	syncBuiltinESMExports();
+	if (${acceptExit} !== 0) process.once("beforeExit", () => { process.exitCode = ${acceptExit}; });
+	globalThis.fetch = async (input, init) => {
+		const url = new URL(input);
+		const path = url.pathname;
+		const method = init?.method ?? "GET";
+		const auth = new Headers(init.headers).get("authorization");
+		log("fetch", method, path, auth === "Bearer " + owner ? "owner" : auth === "Bearer " + application.credential ? "application" : "unverified");
+		if (url.origin !== ${JSON.stringify(origin)}) throw Error("unexpected fixture origin");
+		if (path === "/api/v2/me/api-identity" && auth === "Bearer " + owner)
+			return Response.json({ schemaVersion: 1, credentialId: "fixture-credential", principal: { kind: "user", id: env.TASK_FIXTURE_FAILURE === "owner" ? "other-owner" : ownerId } });
+		if (path === "/api/v2/agents" && method === "POST" && auth === "Bearer " + application.credential) {
+			const { agentId } = agents[JSON.parse(init.body).source.templateId];
+			return Response.json({ schemaVersion: 1, agentId, replayed: false }, { status: 201 });
+		}
+		const [id, agent] = Object.entries(agents).find(([, item]) => path.includes(item.agentId) || path.includes(item.executionId) || url.searchParams.get("executionId") === item.executionId) ?? [];
+		if (path === "/api/v1/audit" && auth === "Bearer " + application.credential) {
+			if (!agent) return Response.json({ nextCursor: null, items: [] });
+			const { agentId, conversationId, executionId } = agent;
+			return Response.json({ nextCursor: null, items: [{ schemaVersion: 1, auditId: "fixture-audit", result: "accepted",
+				action: "task.authorization.accepted", agentId, conversationId, executionId,
+				subject: { kind: "execution", subjectId: executionId }, actor: { kind: "application", actorId: application.id },
+				authorizationRecordId: "fixture-authorization", originalPrincipal: { kind: "application", id: application.id } }] });
+		}
+		if (!agent) throw Error("private task fixture response");
+		const { agentId, conversationId, executionId } = agent;
+		if (path === "/api/v2/agents/" + agentId && auth === "Bearer " + owner)
+			return Response.json({ schemaVersion: 2, agentId, source: { kind: "standard", templateId: id }, configuration: { owners: [{ userId: ownerId }] } });
+		if (auth !== "Bearer " + application.credential) throw Error("wrong task principal");
+		if (path.endsWith("/state")) return Response.json({ schemaVersion: 1, agentId, status: "available", serviceAvailability: "ready" });
+		if (path.endsWith("/cancel")) {
+			if (env.SIGNAL_TEST_MARKER) write(env.SIGNAL_TEST_MARKER + ".received", "cleaned");
+			return Response.json({}, { status: 202 });
+		}
+		if (method === "POST") {
+			if (env.TASK_FIXTURE_FAILURE === "unknown") throw Error("private task fixture response");
+			return Response.json({ schemaVersion: 1, status: "accepted", conversationId, executionId, messageId: "fixture-message" }, { status: 202 });
+		}
+		if (env.SIGNAL_TEST_MARKER) {
+			write(env.SIGNAL_TEST_MARKER, "ready");
+			await new Promise((_, reject) => {
+				const timer = setTimeout(() => reject(Error("fixture signal missing")), 5_000);
+				init.signal.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal.reason); }, { once: true });
+			});
+		}
+		const base = { kind: "event", conversationId, executionId };
+		return Response.json({ schemaVersion: 1, status: "completed", output: "READY", conversationId, executionId, events: [
+			{ ...base, type: "execution.operation", payload: { kind: "model", phase: "completed", operationRef: "op", attemptRef: "attempt", model: { modelId: "fixture-model" } } },
+			{ ...base, type: "text.delta", payload: { text: "READY" } },
+		] });
+	};
+}
+`,
+	);
+	return {
+		trace,
+		preload,
+		fixture,
+		taskLane,
+		installation,
+		input: { owner, application },
+		values: {
+			publicOrigin: origin,
+			platformWeb: { loginMode: "oidc" },
+			imageCaches: { images: Object.values(agents).map(({ image }) => image) },
+			configuration: {
+				api: {
+					"deployment-identities.json": Buffer.from(
+						JSON.stringify({ subjects: { owner: { userId: ownerId } } }),
+					).toString("base64"),
+				},
+			},
+		},
+	};
+}
+
 function harness({
 	main: remoteMain = helmSha,
 	gateReasons = [],
@@ -1081,6 +1273,17 @@ console.log(JSON.stringify(status));
 		manifests,
 		...(liveVersion ? { version: liveVersion } : {}),
 	};
+	const taskFixture =
+		acceptance === true
+			? taskAcceptanceFixture(root, lane, manifests, {
+					acceptExit,
+					acceptRevision,
+					acceptFields,
+				})
+			: undefined;
+	const taskValues = join(root, "task-live-values.json");
+	if (taskFixture)
+		writeFileSync(taskValues, JSON.stringify(taskFixture.values));
 	const recovery = publicationRecovery
 		? createRecoveryFixture({
 				root,
@@ -1693,17 +1896,8 @@ if [[ "$2" == verify && "\${CHECK_ADOPTED_KEY:-}" == 1 ]]; then
   test ! -e "$(dirname "$0")/.secrets/prod/material/checkout-only" || exit 1
 fi
 if [[ "$2" == accept ]]; then
-  test "$3" = "--task-api" && test -s "$AGENT_INFRA_TASK_ACCEPTANCE_FILE" || exit 9
-  if [[ -n "\${SIGNAL_TEST_MARKER:-}" ]]; then
-    exec node -e 'const fs=require("node:fs"),p=process.env.SIGNAL_TEST_MARKER; process.on("SIGINT",()=>{fs.writeFileSync(p+".received","cleaned");process.exit(1)}); fs.writeFileSync(p,"ready");setInterval(()=>{},1000)'
-  fi
-  [[ -d "$AGENT_INFRA_SOURCE_WORKTREE" ]] || exit 2
-  test "$AGENT_INFRA_ACCEPTANCE_REVISION" = "112"
-  node -e 'const f=require("node:fs"),r=JSON.parse(f.readFileSync(process.env.AGENT_INFRA_RELEASE_FILE)); const template={passed:true,persistedReply:true,releaseImage:true,modelCompleted:true};
-    f.writeFileSync(process.argv[1],JSON.stringify({kind:"agent-infra-hosted-task-accept",version:r.version??null,sourceSha:r.source.sha,revision:${acceptRevision},
-    run:"42",attempt:"1",passed:true,subjectCount:1,primarySubjectVerified:true,oidcReceiptSha256:"a".repeat(64),templates:Object.fromEntries(["codex","claude","opencode","pi"].map(id=>[id,template])),...JSON.parse(process.argv[2])}));' ${JSON.stringify(join(root, "accept-receipt.json"))} ${JSON.stringify(JSON.stringify(acceptFields))}
-  echo 'receipt: ${join(root, "accept-receipt.json")}'
-  exit ${acceptExit}
+  echo 'legacy accept must not be used' >&2
+  exit 9
 fi
 `,
 	);
@@ -1807,7 +2001,7 @@ if (main !== process.env.PLANNED_HELM_COMMIT || process.env.ROLLBACK_CASE === "a
 								relayKey: "fixture",
 								...(acceptance === "legacy"
 									? {}
-									: { taskApi: { owner: "fixture-a", other: "fixture-b" } }),
+									: { taskApi: taskFixture?.input }),
 							}),
 						}
 					: {}),
@@ -1868,6 +2062,24 @@ exec ${JSON.stringify(process.execPath)} "$@"
 	stub(
 		"kubectl",
 		`echo "$*" >> ${JSON.stringify(kubeCalls)}
+if [[ "$DEPLOY_COMMAND" == accept && "$TASK_FIXTURE_FAILURE" == installation && "$1" == --kubeconfig && "$*" == *"get namespace agent-infra -o json" ]]; then
+  printf '%s' '{"metadata":{"uid":"different-installation"}}'
+  exit 0
+fi
+${
+	taskFixture
+		? `if [[ "$DEPLOY_COMMAND" == accept && "$*" == *"get pods -l "* ]]; then
+  exec node -e 'const file=require("node:fs"), rows=JSON.parse(file.readFileSync(process.argv[1],"utf8")), selector=process.argv[2];
+    const agent=Object.values(rows).find(row=>selector.includes(row.name)); if(!agent) process.exit(9);
+    const {name,agentId,conversationId,image}=agent;
+    const container=selector.startsWith("agent-infra.agora.io/agent=")?"agent":"runtime";
+    console.log(JSON.stringify({items:[{metadata:{name:name+"-0",labels:{"agent-infra.agora.io/agent":name},
+      ownerReferences:[{controller:true,kind:"StatefulSet",apiVersion:"apps/v1",name,uid:"fixture-sts"}],
+      annotations:{"agent-infra.agora.io/agent-id":agentId,"agent-infra.agora.io/session-id":conversationId}},
+      spec:{serviceAccountName:name,containers:[{name:container,image}]},status:{phase:"Running",containerStatuses:[{name:container,imageID:image,ready:true}]}}]}));' ${JSON.stringify(taskFixture.fixture)} "\${@: -3:1}"
+fi`
+		: ""
+}
 if [[ "$1" == --kubeconfig && ( "$*" == *"get namespace kube-system"* || "$*" == *"get pods -o wide"* ) && "$DEPLOY_COMMAND" == status ]]; then
   [[ "$2" == "$KUBECONFIG" ]] || exit 7
   shift 2
@@ -2248,6 +2460,20 @@ if [[ "$1" == lint && -f "$2/Chart.yaml" ]]; then
 fi
 if [[ "$1" == --kubeconfig && "$3" == plugin && "$4" == list ]]; then echo diff; exit 0; fi
 if [[ "$1" == --kubeconfig && "$3" == diff ]]; then exit 0; fi
+${
+	taskFixture
+		? `if [[ "$1" == --kubeconfig && "$DEPLOY_COMMAND" == accept ]]; then
+  [[ "$2" == "$KUBECONFIG" ]] || exit 7
+  shift 2
+  if [[ "$1 $2" == "get values" ]]; then
+    [[ " $* " == *" -n \${EXPECT_HISTORY_NAMESPACE:-agent-infra} "* ]] || exit 1
+    exec node -e 'const [base,overlay]=process.argv.slice(1);const values={...require(base),...require(overlay)};
+      if(process.env.TASK_FIXTURE_FAILURE==="release") values.deploymentRelease.source.sha="e".repeat(40);
+      console.log(JSON.stringify(values));' ${JSON.stringify(join(root, "initial-values.json"))} ${JSON.stringify(taskValues)}
+  fi
+fi`
+		: ""
+}
 if [[ "$1" == --kubeconfig && "$3" == history && "$DEPLOY_COMMAND" == status ]]; then
   [[ "$2" == "$KUBECONFIG" ]] || exit 7
   shift 2
@@ -2482,6 +2708,14 @@ case "$1" in
   ls-remote) printf '%s\\trefs/heads/main\\n' "$(current_main)" ;;
   clone) if [[ "\${MAIN_MOVES_ON_CLONE:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "main-moved"))}; fi
     rm -f ${JSON.stringify(join(root, "helm-head"))}; mkdir -p "\${@: -1}" && cp -R ${JSON.stringify(fixture)}/. "\${@: -1}/" || exit 1
+    ${
+			taskFixture
+				? `if [[ "$DEPLOY_COMMAND" == accept ]]; then
+      cp ${JSON.stringify(taskFixture.taskLane)} "\${@: -1}/agent-infra/environments/prod/lane.json" &&
+      cp ${JSON.stringify(taskFixture.installation)} "\${@: -1}/agent-infra/.secrets/prod/material/installation.json" || exit 1
+    fi`
+				: ""
+		}
     if [[ "$DEPLOY_COMMAND" == rollback ]]; then
       if [[ -d ${JSON.stringify(join(root, "rollback-scripts"))} ]]; then
         cp ${JSON.stringify(join(root, "rollback-scripts"))}/*.mjs "\${@: -1}/agent-infra/scripts/" || exit 1
@@ -2556,6 +2790,7 @@ esac`,
 		PLANNED_RELEASE: createHash("sha256")
 			.update(JSON.stringify({ revision: 112, release: current }))
 			.digest("hex"),
+		...(taskFixture && { NODE_OPTIONS: `--import=${taskFixture.preload}` }),
 		...recovery?.env,
 		...extra,
 	});
@@ -2630,6 +2865,13 @@ esac`,
 		recovery,
 		baseline,
 		currentRelease: current,
+		taskCalls: () =>
+			taskFixture
+				? readFileSync(taskFixture.trace, "utf8")
+						.split("\n")
+						.filter(Boolean)
+						.map(JSON.parse)
+				: [],
 		setCacheInventory: (value) =>
 			writeFileSync(cacheInventory, JSON.stringify(value)),
 		clusterBaseline,
@@ -11412,32 +11654,43 @@ test("private standard template admission prepares its selected-source dependenc
 	);
 });
 
-test("the workflow entry forwards a runner cancellation to the private accept process", async (t) => {
-	const h = harness({ acceptance: true });
-	t.after(h.cleanup);
-	const marker = join(h.env().RUNNER_TEMP, "signal");
-	const child = spawn(
-		"bash",
-		["-c", 'exec "$1" "$2" plan', "step", process.execPath, deployScript],
-		{
-			env: h.env({ DEPLOY_COMMAND: "accept", SIGNAL_TEST_MARKER: marker }),
-			stdio: "ignore",
-		},
-	);
-	t.after(() => child.kill());
-	const exit = once(child, "exit");
-	for (
-		let i = 0;
-		!existsSync(marker) && i < 300 && child.exitCode === null;
-		i++
-	)
-		await delay(100);
-	assert.ok(existsSync(marker));
-	child.kill("SIGINT");
-	assert.equal((await exit)[0], 1);
-	assert.equal(readFileSync(`${marker}.received`, "utf8"), "cleaned");
-	assert.equal(h.receipt().accept.passed, false);
-});
+for (const signal of ["SIGINT", "SIGTERM"])
+	test(`the workflow entry forwards a runner cancellation to the protected Task process with ${signal}`, async (t) => {
+		const h = harness({ acceptance: true });
+		t.after(h.cleanup);
+		const marker = join(h.env().RUNNER_TEMP, "signal");
+		const child = spawn(
+			"bash",
+			["-c", 'exec "$1" "$2" plan', "step", process.execPath, deployScript],
+			{
+				env: h.env({ DEPLOY_COMMAND: "accept", SIGNAL_TEST_MARKER: marker }),
+				stdio: "ignore",
+			},
+		);
+		t.after(() => child.kill());
+		const exit = once(child, "exit");
+		for (
+			let i = 0;
+			!existsSync(marker) && i < 300 && child.exitCode === null;
+			i++
+		)
+			await delay(100);
+		assert.ok(existsSync(marker));
+		child.kill(signal);
+		assert.equal((await exit)[0], 1);
+		assert.equal(readFileSync(`${marker}.received`, "utf8"), "cleaned");
+		assert.equal(h.receipt().accept.passed, false);
+		assert.equal(
+			h
+				.taskCalls()
+				.filter(
+					([type, method, path]) =>
+						type === "fetch" && method === "POST" && path.endsWith("/cancel"),
+				).length,
+			1,
+		);
+		assert.deepEqual(h.calls(), []);
+	});
 
 const dispatchExecutor = {
 	dispatchSha: executorSha,
@@ -11476,7 +11729,7 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 		assert.equal(h.run("plan", extra), 0, h.receipt().error);
 		const receipt = h.receipt();
 		assert.deepEqual(receipt.executor, dispatchExecutor, extra.DEPLOY_COMMAND);
-		// accept hands only the chart to the private entry; the others also import both scripts.
+		// The protected Task entry still uses the selected App chart. The other commands also import both scripts.
 		assert.deepEqual(
 			receipt.appModules,
 			extra.DEPLOY_COMMAND === "accept" ? [appModules[0]] : appModules,
@@ -11486,6 +11739,13 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 		if (extra.DEPLOY_COMMAND === "verify") {
 			assert.deepEqual(h.executorCalls().slice(before), []);
 			assert.ok(h.verifyReads().includes("capacity"));
+		} else if (extra.DEPLOY_COMMAND === "accept") {
+			assert.deepEqual(h.executorCalls().slice(before), []);
+			const [entry] = h.taskCalls();
+			assert.deepEqual(entry.slice(0, 2), [
+				"command",
+				join(dirname(deployScript), "production-task-acceptance-command.ts"),
+			]);
 		} else assertDispatchCalls(h, h.executorCalls().slice(before));
 		assert.match(
 			readFileSync(join(appChart(h), "Chart.yaml"), "utf8"),
@@ -11587,6 +11847,8 @@ test("#5506 a Plan and Apply deploy run the dispatch commit with the App source 
 			PLANNED_EXECUTOR_SHA: executor,
 			PLANNED_HELM_COMMIT: helmSha,
 			APPROVAL_RESULT: "skipped",
+			ACTIONS_RUNTIME_TOKEN: "synthetic-artifact-token",
+			ACTIONS_RESULTS_URL: "https://artifacts.invalid",
 		}),
 		0,
 		h.receipt().error,
@@ -11916,6 +12178,80 @@ test("standalone accept uses the public Task API against the deployed release wi
 	});
 	assert.doesNotMatch(h.toolCalls(), /@agent-infra\/web/u);
 	assert.doesNotMatch(h.toolCalls(), /\bpnpm\b/u);
+	assert.deepEqual(h.taskCalls()[0], [
+		"command",
+		join(dirname(deployScript), "production-task-acceptance-command.ts"),
+		"--deployment-root",
+		join(h.env().RUNNER_TEMP, "deploy-executor/helm/agent-infra"),
+		"--env",
+		"prod",
+		"42",
+		"1",
+		"112",
+	]);
+	assert.deepEqual(h.calls(), []);
+	assert.equal(
+		h
+			.taskCalls()
+			.filter(
+				([type, method, path]) =>
+					type === "fetch" && method === "POST" && path.endsWith("/tasks"),
+			).length,
+		4,
+	);
+});
+
+test("the protected Task command preserves a dedicated Helm history and stops on release, Owner and private receipt failures", (t) => {
+	for (const [fault, expected] of [
+		["", undefined],
+		["release", "TASK_ACCEPTANCE_RELEASE_MISMATCH"],
+		["owner", "TASK_ACCEPTANCE_OWNER_UNAVAILABLE"],
+		["installation", "TASK_ACCEPTANCE_INSTALLATION_MISMATCH"],
+		["attempt", "TASK_ACCEPTANCE_ORIGINAL_RECEIPT_REQUIRED"],
+		["receipt-symlink", "ACCEPT_STAGE_RECEIPT"],
+	]) {
+		const h = harness({
+			acceptance: true,
+			helmHistoryNamespace: dedicatedHistory,
+			standardTemplateRegistry: true,
+		});
+		t.after(h.cleanup);
+		assert.equal(
+			h.run("plan", {
+				DEPLOY_COMMAND: "accept",
+				EXPECT_HISTORY_NAMESPACE: dedicatedHistory,
+				TASK_FIXTURE_FAILURE: fault,
+				...(fault === "attempt" && {
+					GITHUB_RUN_ID: "77",
+					GITHUB_RUN_ATTEMPT: "2",
+				}),
+			}),
+			Number(Boolean(fault)),
+			h.receipt().error,
+		);
+		assert.equal(h.receipt().accept.passed, !fault);
+		assert.deepEqual(h.calls(), []);
+		const calls = h.taskCalls();
+		const fetches = calls.filter(([kind]) => kind === "fetch");
+		if (["release", "installation", "attempt"].includes(fault))
+			assert.deepEqual(fetches, []);
+		if (fault === "attempt")
+			assert.deepEqual(calls[0].slice(-3), ["77", "2", "112"]);
+		if (fault === "owner")
+			assert.deepEqual(fetches, [
+				["fetch", "GET", "/api/v2/me/api-identity", "owner"],
+			]);
+		if (expected?.startsWith("TASK_")) {
+			const protectedOutput = readFileSync(
+				join(h.env().RUNNER_TEMP, "deploy-executor", "output.log"),
+				"utf8",
+			);
+			assert.ok(protectedOutput.includes(expected), fault);
+			if (fault !== "installation")
+				assert.ok(!JSON.stringify(h.receipt()).includes(expected));
+		}
+		if (fault === "receipt-symlink") assertFailureStage(h, expected);
+	}
 });
 
 test("legacy browser-only input stops before the first Task", (t) => {
