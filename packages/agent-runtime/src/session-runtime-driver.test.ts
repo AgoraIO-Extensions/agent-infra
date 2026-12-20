@@ -408,6 +408,7 @@ async function driver(
 		paseoCommandDiscovery?: boolean;
 		paseoStdioCandidate?: boolean;
 		openCodeReviewVersion?: string;
+		nativeCommandSourceVersion?: string;
 		attachmentsNegotiated?: () => boolean;
 		skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 		nativeSkillPrompt?: (name: string, parameters: string) => string;
@@ -446,7 +447,10 @@ async function driver(
 		openCodeReviewVersion: options.openCodeReviewVersion,
 		...(options.paseoCommandDiscovery
 			? {
-					nativeCommandSourceVersion: options.openCodeReviewVersion ?? "0.99.0",
+					nativeCommandSourceVersion:
+						options.nativeCommandSourceVersion ??
+						options.openCodeReviewVersion ??
+						"0.99.0",
 				}
 			: {}),
 		retireSession: async () => {},

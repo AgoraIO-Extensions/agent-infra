@@ -1624,35 +1624,47 @@ export class RuntimeHost {
 		};
 		try {
 			read.assertCurrent();
-			const metadataReader = this.options.driver.readNativeMetadataV1;
-			if (!metadataReader) nativeTextInputUnsupported();
-			const selector = "skills" as const;
-			const projection = await metadataReader.call(
-				this.options.driver,
-				selector,
-				read,
-			);
-			await read.revalidate();
-			if (projection.selector !== selector) nativeTextInputUnsupported();
-			if (projection.revision !== request.directoryRevision)
-				throw new RuntimeHostError(
-					"RUNTIME_NATIVE_CAPABILITY_STALE",
-					"Native capability directory is no longer current",
-					409,
+			const original = session.operations[request.executionId];
+			const replay =
+				original?.state === "resolved" &&
+				!(
+					isRuntimeTurnNotSubmittedResult(original.result) &&
+					request.operation.deliveryFence > original.deliveryFence
 				);
-			const capability = projection.capabilities.find(
-				(entry) => entry.id === request.capabilityId && entry.kind === "skill",
-			);
+			const metadataReader = this.options.driver.readNativeMetadataV1;
+			const selector = "skills" as const;
+			const readCapability = async () => {
+				if (!metadataReader) nativeTextInputUnsupported();
+				const projection = await metadataReader.call(
+					this.options.driver,
+					selector,
+					read,
+				);
+				await read.revalidate();
+				if (projection.selector !== selector) nativeTextInputUnsupported();
+				if (projection.revision !== request.directoryRevision)
+					throw new RuntimeHostError(
+						"RUNTIME_NATIVE_CAPABILITY_STALE",
+						"Native capability directory is no longer current",
+						409,
+					);
+				return projection.capabilities.find(
+					(entry) =>
+						entry.id === request.capabilityId && entry.kind === "skill",
+				);
+			};
+			const capability = replay ? undefined : await readCapability();
 			if (
-				capability?.availability !== "discovered" ||
-				capability.source.version !== request.capabilitySourceVersion
+				!replay &&
+				(capability?.availability !== "discovered" ||
+					capability.source.version !== request.capabilitySourceVersion)
 			)
 				throw new RuntimeHostError(
 					"RUNTIME_NATIVE_CAPABILITY_UNAVAILABLE",
 					"Native capability is unavailable",
 					409,
 				);
-			const capabilityName = capability.name;
+			const capabilityName = capability?.name;
 			const response = await this.serialize(
 				this.options.store.sessionQueueKey(request),
 				async () => {
@@ -1661,29 +1673,14 @@ export class RuntimeHost {
 					if (!revalidated || !isDeepStrictEqual(revalidated.request, request))
 						runtimeAuthorizationDenied();
 					await validateRuntimeBusinessBindingV5(request, revalidated.claims);
-					const latest = await metadataReader.call(
-						this.options.driver,
-						selector,
-						read,
-					);
+					const latestCapability = replay ? undefined : await readCapability();
 					if (
-						latest.selector !== selector ||
-						latest.revision !== request.directoryRevision
-					)
-						throw new RuntimeHostError(
-							"RUNTIME_NATIVE_CAPABILITY_STALE",
-							"Native capability directory is no longer current",
-							409,
-						);
-					const latestCapability = latest.capabilities.find(
-						(entry) =>
-							entry.id === request.capabilityId && entry.kind === "skill",
-					);
-					if (
-						!latestCapability ||
-						latestCapability.name !== capabilityName ||
-						latestCapability.availability !== "discovered" ||
-						latestCapability.source.version !== request.capabilitySourceVersion
+						!replay &&
+						(!latestCapability ||
+							latestCapability.name !== capabilityName ||
+							latestCapability.availability !== "discovered" ||
+							latestCapability.source.version !==
+								request.capabilitySourceVersion)
 					)
 						throw new RuntimeHostError(
 							"RUNTIME_NATIVE_CAPABILITY_STALE",
@@ -1693,7 +1690,7 @@ export class RuntimeHost {
 					const checkpoint = request.workspaceCheckpoint;
 					if (Boolean(checkpoint) !== Boolean(this.options.workspaceCheckpoint))
 						runtimeAuthorizationDenied();
-					if (checkpoint)
+					if (checkpoint && !replay)
 						await this.options.workspaceCheckpoint?.prepare(
 							request,
 							checkpoint,
@@ -1713,6 +1710,7 @@ export class RuntimeHost {
 						),
 						keyScopeV4: pinnedScope,
 						command: (commandNativeSessionRef) => {
+							if (!capabilityName) nativeTextInputUnsupported();
 							if (commandNativeSessionRef !== nativeSessionRef)
 								nativeSessionRequired(
 									`executeNativeCapabilityV5:${nativeSessionStateCategory(session)}`,
@@ -1761,23 +1759,27 @@ export class RuntimeHost {
 					});
 					this.requireLegacyHost();
 					if (prepared.operation.state === "resolved") {
-						const replayed = RuntimeOperationResponseV5Schema.parse({
-							schemaVersion: 5,
-							hostSessionRef: prepared.session.hostSessionRef,
-							operationId: prepared.operation.operationId,
-							result: prepared.operation.result,
-						});
 						if (
-							replayed.result.outcome === "accepted" &&
-							replayed.result.status === "running"
+							prepared.operation.result?.outcome === "accepted" &&
+							prepared.operation.result.status === "running"
 						)
 							this.installExecutionKey(
 								pinnedScope,
 								prepared.session.hostSessionRef,
 								privateField.keyDelivery.relayKey,
 							);
-						return replayed;
+						const observed = await this.dispatch(
+							prepared.session.hostSessionRef,
+							prepared.operation,
+							false,
+						);
+						await read.revalidate();
+						return RuntimeOperationResponseV5Schema.parse({
+							...observed,
+							schemaVersion: 5,
+						});
 					}
+					if (replay) nativeTextInputUnsupported();
 					this.installExecutionKey(
 						pinnedScope,
 						prepared.session.hostSessionRef,

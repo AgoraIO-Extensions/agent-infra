@@ -3676,6 +3676,34 @@ it("dispatches a V5 Skill with the ordered ids on the same FileBridge port the D
 	expect(retainedKeys(f.host).get("execution-v5")).toMatchObject({
 		relayKey: "synthetic-v5-key",
 	});
+	const previousMetadataReads = metadata.mock.calls.length;
+	await f.driver.setOperationStatus("execution-v5", "completed");
+	metadata.mockRejectedValue(new Error("original daemon is no longer loaded"));
+	await expect(f.host.nativeCapabilityV5(transport)).resolves.toMatchObject({
+		schemaVersion: 5,
+		operationId: "execution-v5",
+		result: { outcome: "accepted", status: "completed" },
+	});
+	const parameters = '{"format":"bullets"}';
+	const changed = {
+		...request,
+		parameters,
+		parametersDigest: createHash("sha256").update(parameters).digest("hex"),
+	};
+	accepted = await v5Accepted(changed);
+	await expect(
+		f.host.nativeCapabilityV5({
+			businessRequest: changed,
+			privateKeyField: {
+				...transport.privateKeyField,
+				context: {
+					...transport.privateKeyField.context,
+					requestDigest: accepted.claims.requestDigest,
+				},
+			},
+		}),
+	).rejects.toMatchObject({ code: "RUNTIME_OPERATION_CONFLICT" });
+	expect(metadata).toHaveBeenCalledTimes(previousMetadataReads);
 });
 
 it.each(["current", "expired", "revoked-before-send"] as const)(
