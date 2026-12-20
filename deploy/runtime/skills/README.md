@@ -42,3 +42,36 @@ docker --context "$docker_context" run --rm -i --network none --read-only \
 该 Conversation 的控制文件，第一轮模型输入不含它；第二轮必须取得相同的工具结果并完成，
 Driver journal 不得保存正文或路径。模型端点和 Host 当前授权回调是受控 fixture，不读取业务
 凭据；结果不能替代真实 LDAP、Platform 权限或浏览器 Skill 验收。
+
+## Paseo 固定 Connection 结果包
+
+`connection-result@1.0.0` 是第一方固定部署包。源文件为
+[SKILL.md](connection-result/SKILL.md)，[manifest](connection-result.manifest.json)
+固定包版本、四款原生发行版本、参数和完整资源清单。当前清单只有一个
+`SKILL.md`，全包摘要采用上文的库存编码。审核时应核对正文、原始字节长度、
+文件 SHA-256、全包 SHA-256 和四款固定发行物。
+
+正式 Runtime 镜像把包、清单和构建收据装配在 `/opt/agent-infra-paseo-skills`。
+包目录与文件归 root 所有，目录为 `0555`，文件为 `0444`。该目录独立于
+workspace-summary、Hub、工作区、个人 HOME 和默认发现目录。
+`verifyPaseoFixedSkill(template, sourceRevision)` 供已选中的受保护 Paseo stdio
+预览绑定核验和读取固定描述。调用方从已验证的镜像发布来源取得 Git SHA，
+与包内收据比对。镜像摘要和包内自报的 Git SHA 均不能充当独立的预期源码修订。
+未取得可信修订时拒绝装配。目录声明和授权边界见
+[工程 Spec §11.4](../../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界)
+及 [Runtime HLD §5.3](../../../docs/architecture/HLD-agent-runtime-M1.md#53-固定官方能力矩阵)。
+
+`format` 仅允许 `brief` 或 `bullets`，只决定结果的呈现方式。平台仍需在当前
+原生执行中逐次核实唯一获准的只读动作、原输入合同和实际回执。动作不明确、
+未获授权或结果未知时停止。固定目录是部署来源，独立于 Hub Version、
+Agent Version 绑定与 Worker Applied。
+
+[正式 Linux 镜像验证入口](../paseo/verify-stdio-images.mjs) 在同一源码修订的
+Codex、Claude、OpenCode 和 Pi 目标上核对实际原生发行物、固定位置、库存和
+运行 UID/GID 的不可改写性。托管 CI 的 `paseo-file-development` artifact 内
+`stdio.json` 记录来源提交、各目标 image ID 和每个安装结果。安装证据只确认
+镜像内容，原生发现、加载、工具效果和现场验收分别取证。
+
+修改正文或资源时应分配新包版本，更新清单及摘要，并重跑四个目标的验证。
+回退时在受保护部署中撤下候选选择，或恢复与原配置修订匹配的已审核镜像。
+已接受的执行继续沿原冻结绑定读回，不原地替换或重放。

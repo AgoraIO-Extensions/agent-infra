@@ -1,0 +1,31 @@
+{
+	"schemaVersion": 1,
+	"name": "connection-result",
+	"version": "1.0.0",
+	"source": {
+		"kind": "fixed-deployment",
+		"repository": "AgoraIO-Extensions/agent-infra",
+		"path": "deploy/runtime/skills/connection-result"
+	},
+	"parameter": {
+		"name": "format",
+		"values": [
+			"brief",
+			"bullets"
+		]
+	},
+	"runtimes": {
+		"codex": "0.153.0",
+		"claude": "2.1.246",
+		"opencode": "1.19.6",
+		"pi": "0.99.0"
+	},
+	"files": [
+		{
+			"path": "SKILL.md",
+			"sizeBytes": 1314,
+			"sha256": "db8253927792526d18e84c7df95d31ac9b9f4bb6c4cb0b6bfbe6573e598c83ea"
+		}
+	],
+	"packageSha256": "e1eab66778f1f9a4a1ebcb52070c197f65eb25847ff3f1ae587f5e82df16e7c1"
+}
