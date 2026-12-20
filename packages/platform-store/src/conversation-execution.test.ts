@@ -517,30 +517,32 @@ let conformanceConfigurationVersion: 1 | 3 = 1;
 async function persistConformanceModelConfiguration(
 	modelConfiguration: ConversationModelConfigurationV1 | undefined,
 	executionAuthority = storeConformanceAuthority,
+	stdioProvider?: "codex" | "claude" | "pi" | "opencode",
 ): Promise<void> {
 	const revision = modelConfiguration?.configurationRevision ?? 1;
 	const record = {
 		schemaVersion: 1,
 		agentId: executionAuthority.agentId,
 		revision,
-		source: modelConfiguration
-			? {
-					kind: "standard",
-					templateId: "template_fixture",
-					imageDigest: `sha256:${"a".repeat(64)}`,
-					admissionRevision: "admission_fixture",
-					allowedEnvironmentKeys: [],
-					allowedSecretKeys: [],
-					platformManagedKeys: [],
-					connectionEnabled: false,
-				}
-			: {
-					kind: "custom",
-					imageDigest: `sha256:${"b".repeat(64)}`,
-					admissionRevision: "admission_fixture",
-					interactionMode: "platform-adapter",
-					connectionEnabled: false,
-				},
+		source:
+			modelConfiguration || stdioProvider
+				? {
+						kind: "standard",
+						templateId: stdioProvider ?? "template_fixture",
+						imageDigest: `sha256:${(stdioProvider ? "b" : "a").repeat(64)}`,
+						admissionRevision: "admission_fixture",
+						allowedEnvironmentKeys: [],
+						allowedSecretKeys: [],
+						platformManagedKeys: [],
+						connectionEnabled: false,
+					}
+				: {
+						kind: "custom",
+						imageDigest: `sha256:${"b".repeat(64)}`,
+						admissionRevision: "admission_fixture",
+						interactionMode: "platform-adapter",
+						connectionEnabled: false,
+					},
 		modelConfiguration: modelConfiguration
 			? {
 					catalogRevision: `catalog_fixture_${revision}`,
@@ -1028,6 +1030,7 @@ function createConversation(
 	options: {
 		readonly candidateAdmission?: PostgresConversationExecutionOptionsV1["candidateAdmission"];
 		readonly sandbox?: "preparing" | "ready";
+		readonly idPrefix?: string;
 		readonly userDirectory?: PostgresConversationExecutionOptionsV1["userDirectory"];
 		readonly readRequestedModelDisplayName?: PostgresConversationExecutionOptionsV1["readRequestedModelDisplayName"];
 		/** 让某类命令的计划带上与命令不一致的 outbox traceparent（#2473）。 */
@@ -1071,7 +1074,7 @@ function createConversation(
 		},
 		{
 			now: () => new Date("2026-09-04T00:00:00.000Z"),
-			newId: () => `conversation_id_${nextId++}`,
+			newId: () => `${options.idPrefix ?? "conversation_id"}_${nextId++}`,
 		},
 	);
 	return {
@@ -1138,10 +1141,41 @@ async function commandEffectCounts() {
 }
 
 describe("PostgreSQL Conversation command transaction", () => {
-	it.each(["commit", "expire"] as const)(
-		"settles actual API and Worker registration after a paused Conversation transaction: %s",
-		async (outcome) => {
-			await persistConformanceModelConfiguration(undefined, authority);
+	it.each([
+		["commit", undefined],
+		["expire", undefined],
+		["commit", "codex"],
+		["commit", "claude"],
+		["commit", "pi"],
+		["commit", "opencode"],
+	] as const)(
+		"settles actual API and Worker registration after a paused Conversation transaction: %s %s",
+		async (outcome, stdioProvider) => {
+			await persistConformanceModelConfiguration(
+				stdioProvider ? conformanceModelConfiguration : undefined,
+				authority,
+				stdioProvider,
+			);
+			let originalConversationId: string | undefined;
+			if (stdioProvider) {
+				const ordinary = createConversation(authority, {
+					idPrefix: "original",
+				});
+				try {
+					const original = await ordinary.useCase.createConversation({
+						schemaVersion: 1,
+						agentId: authority.agentId,
+						idempotencyKey: "before-preview",
+						requestId: "before-preview",
+						traceId: "before-preview",
+					});
+					if (original.outcome !== "accepted")
+						throw new Error("Missing ordinary Session");
+					originalConversationId = original.result.conversationId;
+				} finally {
+					await ordinary.transaction.close();
+				}
+			}
 			const before = await commandEffectCounts();
 			const releases: number[] = [];
 			const workerFixture = fileURLToPath(
@@ -1158,9 +1192,10 @@ describe("PostgreSQL Conversation command transaction", () => {
 					userId: string;
 					configurationRevision: number;
 					runtimeRevision: number;
+					stdioProvider?: "codex" | "claude" | "pi" | "opencode";
 					validUntil: number;
 					time: number;
-				}): {
+				}): Promise<{
 					readonly decisions: string[];
 					apiAdmission(
 						callback: () => Promise<void>,
@@ -1170,16 +1205,17 @@ describe("PostgreSQL Conversation command transaction", () => {
 						>
 					>;
 					retire(): void;
-				};
+				}>;
 			};
 			const time = Date.now();
 			const until = time + (outcome === "expire" ? 4_000 : 60_000);
-			const fixture = previewCandidateAdoptionFixtureV1({
+			const fixture = await previewCandidateAdoptionFixtureV1({
 				agentId: authority.agentId,
 				userId: authority.actorId,
 				configurationRevision: 1,
 				runtimeRevision: 1,
 				validUntil: until,
+				stdioProvider,
 				time,
 			});
 			const candidateAdmission = await fixture.apiAdmission(async () => {
@@ -1215,6 +1251,14 @@ describe("PostgreSQL Conversation command transaction", () => {
 					expect(releases).toEqual([]);
 					expect(await commandEffectCounts()).toEqual(before);
 					expect(fixture.decisions).toHaveLength(1);
+					if (stdioProvider)
+						await expect(
+							candidateAdmission({
+								agentId: authority.agentId,
+								actorId: "unapproved",
+								operation: "conversation.create",
+							}),
+						).rejects.toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 					expect(() => fixture.retire()).toThrow(
 						"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
 					);
@@ -1241,9 +1285,62 @@ describe("PostgreSQL Conversation command transaction", () => {
 				expect((await commandEffectCounts()).conversations).toBe(
 					expectedConversations,
 				);
+				if (stdioProvider) {
+					const [pin] = await client`
+						select details->'paseoStdioCandidate' as binding
+						from platform.conversation_audit_events where action = 'conversation.sandbox.allocated'
+					and details ? 'paseoStdioCandidate'`;
+					expect(pin?.binding).toMatchObject({
+						provider: stdioProvider,
+						validUntil: until,
+						sourceCommit: "a".repeat(40),
+					});
+					const created = await request;
+					if (created.outcome !== "accepted")
+						throw Error("Missing accepted candidate");
+					const conversationId = created.result.conversationId;
+					const ordinary = createConversation(authority);
+					const counts = await commandEffectCounts();
+					try {
+						await expect(
+							ordinary.useCase.readConversation({
+								schemaVersion: 1,
+								conversationId,
+							}),
+						).resolves.toMatchObject({ outcome: "found" });
+						const business = {
+							schemaVersion: 1 as const,
+							command: "message" as const,
+							conversationId,
+							text: "synthetic after withdrawal",
+							idempotencyKey: "after-withdrawal",
+							requestId: "after-withdrawal",
+							traceId: "after-withdrawal",
+						};
+						await expect(useCase.accept(business)).rejects.toThrow();
+						await expect(ordinary.useCase.accept(business)).rejects.toThrow();
+						expect(await commandEffectCounts()).toEqual(counts);
+					} finally {
+						await ordinary.transaction.close();
+					}
+				}
 				expect(releases).toEqual([expectedConversations]);
 				expect(fixture.decisions).toHaveLength(0);
 				expect(() => fixture.retire()).not.toThrow();
+				if (originalConversationId) {
+					await expect(
+						useCase.accept({
+							schemaVersion: 1,
+							command: "message",
+							conversationId: originalConversationId,
+							text: "original Session",
+							idempotencyKey: "ordinary-turn",
+							requestId: "ordinary-turn",
+							traceId: "ordinary-turn",
+						}),
+					).resolves.toMatchObject({ outcome: "accepted" });
+					expect(fixture.decisions).toHaveLength(0);
+				}
 			} finally {
 				await blocker.end();
 				await transaction.close();

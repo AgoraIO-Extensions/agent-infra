@@ -1,13 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-// Chart archive bytes from the pinned upstream ARC OCI manifest.
-const chartChecksum = "233b3c53a7c5ebe91f24ca87736f4b76caf1ae2079482a1d036da828cbe247b1";
+import { imageByDigest, scaleSetOptions, verifyScaleSetArchive } from "./scale-set-contract.ts";
+
 const label = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u;
-const imageByDigest = /^[a-z0-9][a-z0-9.:-]*(?:\/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$/u;
 
 function render() {
 	const { values } = parseArgs({
@@ -40,14 +37,11 @@ function render() {
 	}
 
 	const archive = resolve(chart);
-	const checksum = createHash("sha256").update(readFileSync(archive)).digest("hex");
-	if (checksum !== chartChecksum) throw new Error("ARC chart archive checksum mismatch");
+	verifyScaleSetArchive(archive);
 
 	const args = ["template", release, archive, "-n", namespace];
 	for (const file of values.values) args.push("-f", resolve(file));
-	if (role !== "ci") args.push("--set", `runnerScaleSetName=${release}`);
-	if (runnerImage) args.push("--set-string", `template.spec.containers[0].image=${runnerImage}`);
-	if (values["ci-preflight"]) args.push("--show-only", "templates/autoscalingrunnerset.yaml");
+	args.push(...scaleSetOptions(role, release, runnerImage, values["ci-preflight"]));
 	const result = spawnSync("helm", args, { stdio: ["ignore", "inherit", "inherit"], timeout: 60_000 });
 	if (result.error) throw new Error("could not render the ARC scale set with Helm");
 	process.exitCode = result.status ?? 1;

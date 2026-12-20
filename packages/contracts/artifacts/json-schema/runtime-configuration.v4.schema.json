@@ -118,6 +118,39 @@
           "minItems": 1,
           "type": "array"
         },
+        "paseoStdioCandidate": {
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "enum": [
+                "codex",
+                "claude",
+                "pi",
+                "opencode"
+              ],
+              "type": "string"
+            },
+            "sha256": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "sourceCommit": {
+              "pattern": "^(?!0{40}$)[a-f0-9]{40}$",
+              "type": "string"
+            },
+            "validUntil": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "sha256",
+            "validUntil",
+            "provider"
+          ],
+          "type": "object"
+        },
         "schemaVersion": {
           "const": 4,
           "type": "number"

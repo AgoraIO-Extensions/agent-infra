@@ -1,15 +1,23 @@
-import { fileURLToPath } from "node:url";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
+	adoptTemplateValidationV2,
 	type ClaudePaseoCandidateBindingV1,
 	claudePaseoScopeIdentityV1,
+	type PaseoStdioCandidateBindingV1,
 	type PreviewCandidateAdoptionReceiptV1,
+	paseoStdioCandidateBindingFile,
+	paseoStdioCandidateIdentityV1,
 	previewCandidateAdoptionCoordinator,
 	previewCandidateAdoptionMarker,
 	previewCandidateAdoptionReceiptKey,
 	previewCandidateReceiptDigest,
 	previewCandidateRoleAssemblyV1,
 	previewCandidateSha256,
+	readInstalledPaseoStdioCandidateV1,
 	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
 import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
@@ -42,7 +50,7 @@ export const uid = "12345678-abcd-1234-abcd-123456abcdef";
 export const other = "aaaaaaaa-abcd-1234-abcd-123456abcdef";
 const namespace = "agent-infra-preview-p2";
 export const now = 2000;
-const image = "sha256:" + "b".repeat(64);
+const fixtureImage = "sha256:" + "b".repeat(64);
 const wire = { runId: "101", attempt: "2" };
 const binding = {
 	schemaVersion: 1,
@@ -55,7 +63,7 @@ const binding = {
 		configurationRevision: 8,
 		templateId: "claude",
 		transport: "paseo-sdk-pod",
-		imageDigest: image,
+		imageDigest: fixtureImage,
 		browserDeclarationSha256: "c".repeat(64),
 	},
 	scope: {
@@ -70,7 +78,7 @@ const binding = {
 	imageRepository: "registry.example/agent-runtime-claude",
 } as ClaudePaseoCandidateBindingV1;
 
-export function previewCandidateAdoptionFixtureV1(
+export async function previewCandidateAdoptionFixtureV1(
 	input: {
 		agentId?: string;
 		userId?: string;
@@ -78,14 +86,25 @@ export function previewCandidateAdoptionFixtureV1(
 		runtimeRevision?: number;
 		validUntil?: number;
 		time?: number;
+		stdioProvider?: "codex" | "claude" | "pi" | "opencode";
+		imageDigest?: string;
+		capacityProfile?: Pick<
+			PaseoStdioCandidateBindingV1["capacity"],
+			"resourceProfileRef" | "resourceConfigurationHash"
+		>;
 	} = {},
 ) {
+	const image = input.imageDigest ?? fixtureImage;
 	const configurationRevision = input.configurationRevision ?? 8;
 	const runtimeRevision = input.runtimeRevision ?? 7;
-	const configured: ClaudePaseoCandidateBindingV1 = {
+	const claude: ClaudePaseoCandidateBindingV1 = {
 		...binding,
+		...(input.stdioProvider === "claude" && {
+			imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+		}),
 		target: {
 			...binding.target,
+			imageDigest: image,
 			agentId: input.agentId ?? binding.target.agentId,
 			configurationRevision,
 		},
@@ -95,16 +114,127 @@ export function previewCandidateAdoptionFixtureV1(
 			validUntil: input.validUntil ?? binding.scope.validUntil,
 		},
 	};
-	const identity = claudePaseoScopeIdentityV1(configured);
+	const browserIdentity = claudePaseoScopeIdentityV1(claude);
+	const provider = input.stdioProvider;
+	const time = input.time ?? now;
+	const target = {
+		slot: "p2",
+		namespaceUid: uid,
+		clusterUid: uid,
+		installationId: uid,
+		agentId: claude.target.agentId,
+		configurationRevision,
+		runtimeRevision,
+		installedRun: Number(wire.runId),
+		installedAttempt: Number(wire.attempt),
+		templateId: provider,
+		provider,
+		imageDigest: image,
+		transport: "paseo-sdk-pod",
+		sessionLayout: "session-sandbox",
+		paseoVersion: "0.17.4",
+		...(provider === "claude" && {
+			browserScopeSha256: browserIdentity.sha256,
+		}),
+	};
+	const context = {
+		sourceCommit: claude.scope.source,
+		clusterUid: uid,
+		namespace,
+		namespaceUid: uid,
+		installationId: uid,
+	};
+	const evidence = {
+		schemaVersion: 1,
+		templateId: provider,
+		driver: provider === "opencode" ? "acp" : provider,
+		sourceCommit: context.sourceCommit,
+		imageDigest: image,
+		executionId: "verified-execution",
+		modelId: "verified-model",
+		configurationRevision: "template-1",
+		validatedAt: time - 1_000,
+	};
+	const preflight = Buffer.from(
+		JSON.stringify({
+			...evidence,
+			provider,
+			transport: target.transport,
+			sessionLayout: target.sessionLayout,
+			paseoVersion: target.paseoVersion,
+			validationTarget: context,
+			terminalStatus: "completed",
+			modelFactSource: "protected-driver-journal",
+			modelOperationCount: 1,
+		}),
+	);
+	const stdioWire = provider && {
+		schemaVersion: 1,
+		target,
+		scope: claude.scope,
+		imageRepository: `registry.example/preview/p2/agent-runtime-${provider}`,
+		validation: adoptTemplateValidationV2({
+			candidate: {
+				...evidence,
+				validUntil: time + 1000,
+				status: "passed",
+				evidenceKind: "real-runtime-model",
+			},
+			context,
+			adoptedAt: time,
+			candidateFileSha256: "a".repeat(64),
+			preflightFileSha256: previewCandidateSha256(preflight),
+		}),
+		preflight: preflight.toString("base64"),
+		capacity: {
+			schemaVersion: 1,
+			imageDigest: image,
+			maximumConcurrentExecutions: 1,
+			resourceProfileRef: "session",
+			resourceConfigurationHash: "d".repeat(64),
+			conformanceEvidenceHash: "e".repeat(64),
+			...input.capacityProfile,
+		},
+	};
+	const bindingFile = Buffer.from(
+		stdioWire ? JSON.stringify(stdioWire) : "bound trusted fixture",
+	);
+	const readRole = async () => {
+		if (!stdioWire) return undefined;
+		const directory = await mkdtemp(join(tmpdir(), "paseo-stdio-role-"));
+		try {
+			await writeFile(
+				join(directory, paseoStdioCandidateBindingFile),
+				bindingFile,
+			);
+			const role = await readInstalledPaseoStdioCandidateV1(
+				pathToFileURL(directory + "/"),
+				provider === "claude" ? claude : undefined,
+				target,
+			);
+			if (!role) throw new Error("Missing synthetic role binding");
+			return role;
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	};
+	const projected = await readRole();
+	const stdio = projected?.binding;
+	const configured = stdio ?? claude;
+	const identity = stdio
+		? paseoStdioCandidateIdentityV1(stdio)
+		: browserIdentity;
 	const name = "candidate-bindings";
-	const bindingFile = Buffer.from("bound trusted fixture");
 	const config = {
 		apiVersion: "v1",
 		kind: "Secret",
 		immutable: true,
 		metadata: { name, namespace, uid, resourceVersion: "15" },
 		data: {
-			"claude-paseo-candidate-binding.json": bindingFile.toString("base64"),
+			[stdio
+				? paseoStdioCandidateBindingFile
+				: "claude-paseo-candidate-binding.json"]:
+				bindingFile.toString("base64"),
 		},
 	};
 	const pod = (role: "platform-api" | "platform-worker") => ({
@@ -155,7 +285,8 @@ export function previewCandidateAdoptionFixtureV1(
 		imageDigest: image,
 		scopeSha256: identity.sha256,
 		validUntil: identity.validUntil,
-		bindingSha256: previewCandidateSha256(bindingFile),
+		bindingSha256:
+			projected?.bindingSha256 ?? previewCandidateSha256(bindingFile),
 		archiveSha256: previewCandidateSha256("verified archive"),
 		manifestSha256: previewCandidateSha256("live manifest"),
 		plan: wire,
@@ -334,6 +465,8 @@ export function previewCandidateAdoptionFixtureV1(
 		});
 	const adoption = assemble(uid);
 	return {
+		stdio,
+		claude,
 		receipt,
 		adoption,
 		async apiAdmission(beforeRelease?: () => Promise<void>) {
@@ -347,7 +480,7 @@ export function previewCandidateAdoptionFixtureV1(
 				apiModule
 			)) as {
 				createApiPreviewCandidateAdmissionV1(input: {
-					binding: ClaudePaseoCandidateBindingV1;
+					binding: ClaudePaseoCandidateBindingV1 | PaseoStdioCandidateBindingV1;
 					bindingSha256: string;
 					instance: string;
 					origin: string;
@@ -359,9 +492,10 @@ export function previewCandidateAdoptionFixtureV1(
 			};
 			const credential = "c".repeat(64);
 			const app = createPreviewCandidateDecisionApp(adoption, credential);
+			const apiRole = await readRole();
 			return createApiPreviewCandidateAdmissionV1({
-				binding: configured,
-				bindingSha256: receipt.bindingSha256,
+				binding: apiRole?.binding ?? claude,
+				bindingSha256: apiRole?.bindingSha256 ?? receipt.bindingSha256,
 				credential,
 				instance: other,
 				origin: "http://worker.test",

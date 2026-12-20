@@ -76,11 +76,67 @@ const verify = createRuntimeExecutionGrantVerifierV2(
 );
 
 const now = 1_800_000_000_000;
+const stdioProviders = ["codex", "claude", "pi", "opencode"] as const;
 
-it.each(["dispatch", "renew"] as const)(
-	"settles the original %s decision after a control status read and no business send",
-	async (operation) => {
-		const fixture = previewCandidateAdoptionFixtureV1();
+it.each(stdioProviders)(
+	"requires the originally admitted source for %s before acquiring a decision",
+	async (stdioProvider) => {
+		const time = Date.now();
+		const fixture = await previewCandidateAdoptionFixtureV1({
+			stdioProvider,
+			time,
+			validUntil: time + 60_000,
+		});
+		const admit = await fixture.apiAdmission();
+		const request = {
+			agentId: fixture.receipt.agentId,
+			actorId: "tester",
+			principalKind: "user",
+			operation: "conversation.create",
+		};
+		const original = await admit(request);
+		const candidate = original?.paseoStdioCandidate;
+		try {
+			expect(candidate?.sourceCommit).toBe("a".repeat(40));
+		} finally {
+			await original?.release();
+		}
+		if (!candidate) throw new Error("Missing admitted candidate");
+		const message = { ...request, operation: "turn.submit" };
+		for (const sourceCommit of [undefined, "0".repeat(40), "b".repeat(40)]) {
+			await expect(
+				admit({
+					...message,
+					session: {
+						paseoStdioCandidate: { ...candidate, sourceCommit },
+					},
+				}),
+			).rejects.toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+			expect(fixture.decisions).toHaveLength(0);
+		}
+		const resumed = await admit({
+			...message,
+			session: { paseoStdioCandidate: candidate },
+		});
+		try {
+			expect(resumed?.paseoStdioCandidate).toEqual(candidate);
+		} finally {
+			await resumed?.release();
+		}
+		expect(fixture.decisions).toHaveLength(0);
+	},
+);
+
+it.each(
+	stdioProviders.flatMap((provider) =>
+		(["dispatch", "renew"] as const).map(
+			(operation) => [provider, operation] as const,
+		),
+	),
+)(
+	"settles the %s %s decision after authorization revocation without business send",
+	async (stdioProvider, operation) => {
+		const fixture = await previewCandidateAdoptionFixtureV1({ stdioProvider });
 		const h = harness(1, undefined, {
 			holdCandidateDecision: async ({ operation }) => {
 				const owner = fixture.adoption.localOwner(operation);
@@ -118,10 +174,16 @@ it.each(["dispatch", "renew"] as const)(
 	},
 );
 
-it.each(["dispatch", "renew"] as const)(
-	"settles an unsent %s after its last awaited route read crosses Scope expiry",
-	async (operation) => {
-		const fixture = previewCandidateAdoptionFixtureV1();
+it.each(
+	stdioProviders.flatMap((provider) =>
+		(["dispatch", "renew"] as const).map(
+			(operation) => [provider, operation] as const,
+		),
+	),
+)(
+	"settles an unsent %s %s after its last awaited route read crosses Scope expiry",
+	async (stdioProvider, operation) => {
+		const fixture = await previewCandidateAdoptionFixtureV1({ stdioProvider });
 		const entering = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
 		const h = harness(1, undefined, {
@@ -171,7 +233,7 @@ it.each(["dispatch", "renew"] as const)(
 it.each(["confirmed", "lost"] as const)(
 	"holds a %s signed business renewal on the real deployment gate",
 	async (reply) => {
-		const fixture = previewCandidateAdoptionFixtureV1();
+		const fixture = await previewCandidateAdoptionFixtureV1();
 		const entered = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
 		const h = harness(1, undefined, {
@@ -224,7 +286,7 @@ it.each(["confirmed", "lost"] as const)(
 it.each(["confirmed", "lost"] as const)(
 	"keeps the deployment gate occupied across an actual signed candidate readiness response: %s",
 	async (reply) => {
-		const fixture = previewCandidateAdoptionFixtureV1();
+		const fixture = await previewCandidateAdoptionFixtureV1();
 		const h = harness(1, undefined, {
 			holdCandidateDecision: ({ operation }) =>
 				holdFixtureDecision(fixture, operation),
@@ -416,7 +478,7 @@ it.each(["confirmed", "lost"] as const)(
 );
 
 async function holdFixtureDecision(
-	fixture: ReturnType<typeof previewCandidateAdoptionFixtureV1>,
+	fixture: Awaited<ReturnType<typeof previewCandidateAdoptionFixtureV1>>,
 	operation: string,
 ) {
 	const owner = fixture.adoption.localOwner(operation);
@@ -744,9 +806,16 @@ it.each([
 	["processing", "restarted-authorized-expired"],
 	["processing", "restarted-authorized-dispatch"],
 	["processing", "restarted-authorized-dispatch-lost"],
+	...stdioProviders.flatMap((provider) => [
+		["unknown", "unknown", provider] as const,
+		["processing", "restarted-authorized", provider] as const,
+		["processing", "restarted-withdrawn", provider] as const,
+		["processing", "restarted-authorized-dispatch", provider] as const,
+		["processing", "restarted-authorized-dispatch-lost", provider] as const,
+	]),
 ] as const)(
-	"reconciles the original V4 %s execution with Host %s and the original Scope",
-	async (executionStatus, hostStatus) => {
+	"reconciles the original V4 %s execution with Host %s and the original Scope %s",
+	async (executionStatus, hostStatus, stdioProvider?) => {
 		const restart = hostStatus.startsWith("restarted-");
 		const scopeCurrent = hostStatus.startsWith("restarted-authorized");
 		const terminalBeforeRestore =
@@ -766,7 +835,10 @@ it.each([
 		const sentDispatch = Promise.withResolvers<void>();
 		const completeDispatch = Promise.withResolvers<void>();
 		const dispatchReplies: number[] = [];
-		const decision = restart ? previewCandidateAdoptionFixtureV1() : undefined;
+		const decision =
+			restart || stdioProvider
+				? await previewCandidateAdoptionFixtureV1({ stdioProvider })
+				: undefined;
 		let readAccepted: NonNullable<
 			ConversationRuntimeOptionsV2["executionKeys"]
 		>["readAcceptedExecution"] = async () => null;
@@ -3793,6 +3865,31 @@ it("rejects installation without an independent platform confirmation or deploym
 		expect(unconfigured.fetcher).not.toHaveBeenCalled();
 	} finally {
 		await unconfigured.runtime.close();
+	}
+});
+
+it("rejects Connection installation over an ordinary Session's read-only status route", async () => {
+	const h = installationHarness();
+	const context = await h.authorize();
+	h.resolver.mockResolvedValue({
+		baseUrl: "http://runtime.test:3003",
+		serviceToken: "synthetic-transport-proof",
+		workerId: "transport",
+		connectionConsumer: h.approved,
+		originalStatusOnly: true,
+	});
+	try {
+		await expect(
+			h.runtime.connectionInstallation.request({
+				execution: h.events(context),
+				authorizationId: "authorization-a",
+				command: "begin",
+			}),
+		).rejects.toThrow();
+		expect(h.installationAuthorize).not.toHaveBeenCalled();
+		expect(h.fetcher).not.toHaveBeenCalled();
+	} finally {
+		await h.runtime.close();
 	}
 });
 

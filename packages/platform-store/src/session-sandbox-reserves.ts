@@ -600,6 +600,7 @@ export async function admitNewSessionSandboxV1(
 	configured?: SessionSandboxReserveConfigurationV1,
 	workspaceCheckpointProfile?: WorkspaceCheckpointPodProfileV1,
 	sdkSessionWriteApprovals?: readonly SdkSessionWriteApprovalV1[],
+	forceCold = false,
 ): Promise<SessionSandboxAdmissionV1> {
 	if (sdkSessionWriteApprovals) {
 		const agent = await lockAgentConfiguration(tx, authority.agentId, "lock");
@@ -654,7 +655,7 @@ export async function admitNewSessionSandboxV1(
 	// A live DB policy cannot silently enable new cold Sessions when the API
 	// deployment did not provide the matching reserve configuration.
 	if (config?.enabled && configured === undefined) unavailable();
-	if (current && configured?.enabled && config?.enabled) {
+	if (!forceCold && current && configured?.enabled && config?.enabled) {
 		const row = await readClaimableReserve(
 			tx,
 			config.namespace,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	acceptanceRunKey, deployedOidcEvidence, originalAdmissions, originalRunReceipt, previewNewAgent, productionTemplateImages,
 	sessionImageMatches, sourceTaskRun, taskReceiptKind, taskTemplates, type TaskLogStorage, type TaskRun, type TaskTemplate,
@@ -129,11 +130,12 @@ type ProductionTaskOptions = {
 	run: TaskRun;
 	revision: number;
 	release: { sourceSha: string; version: string | null; templates: Record<string, { repository: string; digest: string }> };
+	selectedPublication?: unknown;
 	lane: {
 		namespace: string; release: string; helmHistoryNamespace: string; images?: { pullPrefix?: string };
 		publishedPrefix: string; logStorage: TaskLogStorage;
 	};
-	input: {
+	input?: {
 		owner: string; application?: Application; agents?: MatrixInput["agents"];
 		recheck?: TaskRun & { tasks: Record<string, TaskHandle> };
 	};
@@ -156,7 +158,7 @@ type ProductionTaskReceipt = Omit<Awaited<ReturnType<typeof runMatrix>>, "previe
 
 /** Exercise the current deployment's bound business principal and four templates. The caller owns transport and storage. */
 export async function runProductionTaskAcceptance(options: ProductionTaskOptions) {
-	const { run, release, revision, lane, input, inputFile, attestation, deployCommand,
+	const { run, release, selectedPublication, revision, lane, input, inputFile, attestation, deployCommand,
 		kubeconfig, identity, helm, kubectl, request, signal, writeReceipt } = options;
 	if (!sourceTaskRun(run) || !Number.isSafeInteger(revision) || revision < 1 || !/^[a-f0-9]{40}$/u.test(release.sourceSha))
 		throw new Error("TASK_ACCEPTANCE_RELEASE_INVALID");
@@ -173,7 +175,8 @@ export async function runProductionTaskAcceptance(options: ProductionTaskOptions
 				"--revision", String(revision), "-o", "json"]));
 		} catch { throw new Error("TASK_ACCEPTANCE_RELEASE_UNAVAILABLE"); }
 		if (live?.deploymentRelease?.source?.sha !== release.sourceSha ||
-			(live.deploymentRelease.version ?? null) !== release.version)
+			(live.deploymentRelease.version ?? null) !== release.version ||
+			(selectedPublication !== undefined && !isDeepStrictEqual(live.deploymentRelease, selectedPublication)))
 			throw new Error("TASK_ACCEPTANCE_RELEASE_MISMATCH");
 		const { origin, ownerId, oidcReceiptSha256 } = deployedOidcEvidence(live, attestation);
 		receipt.oidcReceiptSha256 = oidcReceiptSha256;

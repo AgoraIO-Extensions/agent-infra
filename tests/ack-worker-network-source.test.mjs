@@ -13,7 +13,7 @@ const worker = "apps/platform-worker/src/";
 
 function compare(path, before, after) {
 	const actual = source(path);
-	assert.ok(actual.includes(before), "missing fixture in " + path);
+	assert.ok(actual.includes(before), `missing fixture in ${path}: ${before}`);
 	return equivalentWorkerFile(
 		path,
 		(file) => (file === path ? actual.replace(before, after) : source(file)),
@@ -197,7 +197,16 @@ test("client namespace, binding predicates and the path to runtime.apply are sea
 			'state && purpose === "authorize"\n\t\t\t\t? bindingsForAgent',
 			"false\n\t\t\t\t? bindingsForAgent",
 		],
-		[worker + "workload-runtime.ts", "? scopedClaudeReadback", "? true"],
+		[
+			worker + "workload-runtime.ts",
+			"(scopedClaudeReadback\n\t\t\t\t\t\t? frozenBinding",
+			"(true\n\t\t\t\t\t\t? frozenBinding",
+		],
+		[
+			worker + "workload-runtime.ts",
+			"readiness?.installedStdioReadback ??",
+			"readiness?.installedStdioReadback &&",
+		],
 	];
 	for (const [path, before, after] of changed)
 		assert.equal(compare(path, before, after), false, before);
@@ -260,13 +269,30 @@ test("called helpers cannot mutate the environment or replace imported dependenc
 
 test("catalog revalidation is part of the apply path before multi-service writes", () => {
 	const path = worker + "workload-runtime.ts";
-	const anchor = "force = false,\n\t) {";
+	const anchor =
+		'if (\n\t\t\tstate.candidate.configuration.source.kind !== "standard" ||\n\t\t\t(!force &&';
 	for (const change of [
 		'const labels = options.policy.routeSelector; Object.assign(labels, { component: "api" });',
 		"const ref = options; rewrite(ref);",
 		"return;",
 	])
-		assert.equal(compare(path, anchor, anchor + "\n" + change), false, change);
+		assert.equal(compare(path, anchor, change + "\n" + anchor), false, change);
+	assert.equal(
+		compare(
+			path,
+			"const binding =\n\t\t\t\tinstalledStdioReadback ??",
+			"const binding =\n\t\t\t\tinstalledStdioReadback &&",
+		),
+		false,
+	);
+	assert.equal(
+		compare(
+			path,
+			"const binding = await readStdioWorkloadBindingForOrdinarySessionV1(",
+			"const binding = await differentBindingReader(",
+		),
+		false,
+	);
 });
 
 test("non-writing archive and capacity changes do not mask policy overrides", () => {

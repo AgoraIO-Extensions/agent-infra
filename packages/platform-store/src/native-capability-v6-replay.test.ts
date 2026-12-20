@@ -21,6 +21,14 @@ vi.mock("./conversation-execution-sql.js", async (importOriginal) => ({
 	...sql,
 }));
 
+const readSessionBinding = vi.hoisted(() => vi.fn());
+vi.mock("./preview-candidate-admission.js", async (importOriginal) => ({
+	...(await importOriginal<
+		typeof import("./preview-candidate-admission.js")
+	>()),
+	readPaseoStdioSessionBindingV1: readSessionBinding,
+}));
+
 const signedRequest = {
 	schemaVersion: 6,
 	requestId: "request-1",
@@ -184,7 +192,10 @@ function validPlan() {
 	};
 }
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+	vi.clearAllMocks();
+	readSessionBinding.mockReset().mockResolvedValue(undefined);
+});
 
 function replayHarness() {
 	const value = validPlan();
@@ -202,7 +213,7 @@ function replayHarness() {
 		result: { plan: saved },
 	});
 	const transaction = vi.fn(async () => {
-		throw new Error("unexpected SQL mutation");
+		throw new Error("unexpected SQL outside the mocked reads");
 	});
 	const internalStore = new PostgresConversationExecutionTransactionV1({
 		transaction: transaction as unknown as Transaction,
@@ -237,6 +248,30 @@ it("returns the saved plan as an independent copy on a same-key replay", async (
 	expect(result.plan).not.toBe(h.saved);
 	expect(h.transaction).not.toHaveBeenCalled();
 	expect(sql.readMessageState).not.toHaveBeenCalled();
+	expect(readSessionBinding).toHaveBeenCalledWith(
+		h.transaction,
+		h.input.request.conversationId,
+		h.input.authority.agentId,
+	);
+});
+
+it("denies V6 admission when the Conversation is pinned to a withdrawn stdio candidate", async () => {
+	const h = replayHarness();
+	readSessionBinding.mockResolvedValue({
+		provider: "codex",
+		sha256: "a".repeat(64),
+		validUntil: 2_000,
+	});
+	await expect(h.store.admitNativeCapabilityV6(h.input)).rejects.toMatchObject({
+		code: "unavailable",
+	});
+	expect(readSessionBinding).toHaveBeenCalledWith(
+		h.transaction,
+		h.input.request.conversationId,
+		h.input.authority.agentId,
+	);
+	expect(sql.readIdempotency).not.toHaveBeenCalled();
+	expect(h.transaction).not.toHaveBeenCalled();
 });
 
 it("denies replay when the in-transaction authorization recheck is revoked", async () => {
@@ -342,9 +377,12 @@ it("rejects a forged operation digest before reading or mutating the database", 
 	h.input.operationDigest = "f".repeat(64);
 	h.input.plan.operationDigest = h.input.operationDigest;
 	h.input.plan.outbox.payload.operationDigest = h.input.operationDigest;
-	await expect(h.store.admitNativeCapabilityV6(h.input)).rejects.toThrow();
+	await expect(h.store.admitNativeCapabilityV6(h.input)).rejects.toMatchObject({
+		code: "unavailable",
+	});
 	expect(sql.lockConversation).not.toHaveBeenCalled();
 	expect(h.transaction).not.toHaveBeenCalled();
+	expect(readSessionBinding).not.toHaveBeenCalled();
 });
 it("snapshots the plan before the Conversation lock awaits", async () => {
 	const h = replayHarness();

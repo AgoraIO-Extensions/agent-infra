@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareRollback } from "./deploy-rollback-preflight.ts";
+import { verifyPreviewRollbackSource } from "./preview-rollback-source.ts";
 import { previewNamespace } from "./preview-slot.ts";
 
 type Target = {
@@ -25,12 +26,14 @@ type Operations = {
 	/** Bind the subprocess to the protected identity and keep diagnostics private. */
 	run: (command: Command, args: string[], options?: CommandOptions) => CommandResult;
 	confirm: () => boolean;
+	/** Protected dispatch metadata, separate from the candidate and deployment source. */
+	executorEnvironment?: NodeJS.ProcessEnv;
 };
 
 export class RollbackError extends Error {
 	readonly exitCode: number;
-	constructor(code: string, exitCode = 2) {
-		super(code);
+	constructor(code: string, exitCode = 2, options?: ErrorOptions) {
+		super(code, options);
 		this.exitCode = exitCode;
 	}
 }
@@ -41,12 +44,23 @@ const withoutTrailingNewlines = (text: string) => text.replace(/\n+$/u, "");
 export function deployRollback(target: Target, args: readonly string[], io: Operations) {
 	const { environment, release, namespace, helmHistoryNamespace = namespace, installation, kubeconfig } = target;
 	const preview = environment === "p1";
+	let chart = target.chart;
+	if (preview) {
+		if (namespace !== previewNamespace("p1") || helmHistoryNamespace !== namespace)
+			throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_TARGET_INVALID");
+		try { chart = verifyPreviewRollbackSource(chart, io.executorEnvironment ?? process.env); }
+		catch (error) {
+			throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED", 2, {
+				cause: error,
+			});
+		}
+	}
 	const location = ["-n", helmHistoryNamespace];
 	const helm = (...args: string[]) => io.run("helm", ["--kubeconfig", kubeconfig, ...args]);
 	const kubectl = (...args: string[]) => io.run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
-		AGENT_INFRA_CHART_DIR: target.chart,
+		AGENT_INFRA_CHART_DIR: chart,
 		AGENT_INFRA_HELM_HISTORY_NAMESPACE: helmHistoryNamespace,
 	};
 	const script = (name: string) => join(target.deploymentRoot, "scripts", name);
@@ -78,17 +92,12 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 		return undefined;
 	};
 	const protectedEntry = (name: string) => {
-		const file = join(target.chart, "..", name);
+		const file = join(chart, "..", name);
 		try {
-			if (resolve(target.chart) !== resolve(target.deploymentRoot) && statSync(file).isFile()) return file;
+			if (resolve(chart) !== resolve(target.deploymentRoot) && statSync(file).isFile()) return file;
 		} catch { /* Report the missing protected entry without its path. */ }
 		throw new RollbackError("DEPLOY_ROLLBACK_PUBLICATION_ENTRY_UNAVAILABLE");
 	};
-	if (preview) {
-		if (namespace !== previewNamespace("p1") || helmHistoryNamespace !== namespace)
-			throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_TARGET_INVALID");
-		required(node([script("deployment-tools.mjs")]), "DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED");
-	}
 	const work = mkdtempSync(join(tmpdir(), "agent-infra-rollback-"));
 	const stage = (name: string, content: string) => {
 		const file = join(work, name);
@@ -96,7 +105,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 		return file;
 	};
 	const previewState = (phase: "changing" | "reconcile", version?: string) =>
-		node([join(target.chart, "../preview-slot-writer.ts"), phase, namespace, release, ...(version ? [version] : [])],
+		node([join(chart, "../preview-slot-writer.ts"), phase, namespace, release, ...(version ? [version] : [])],
 			{ AGENT_INFRA_PREVIEW_NAMESPACE_UID: installation.namespaceUid });
 	let previewVersion: string | undefined;
 	let completed = false;

@@ -12,6 +12,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
+import { deploymentRepositoryLayout } from "./deployment-repository-layout.ts";
 import { deployDiff, deployPendingDiff, deployReadyGate, prepareDeployWrite, runDeployPreflight } from "./deploy-diff.ts";
 import { deployOrdinaryWrite } from "./deploy-ordinary-write.ts";
 import { bootstrapRegistryPull } from "./registry-bootstrap.ts";
@@ -72,6 +73,7 @@ import {
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
 export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", receiverPermissionCommand] as const;
+export { deploymentRepositoryLayout };
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type SdkWritePhase = "compatibility" | "enabled";
@@ -447,43 +449,6 @@ export function imageCacheSummary(list: unknown): ImageCaches {
 	return { total: items.length, phases };
 }
 
-const deploymentEnvironment = /^(?:prod|p[1-5])$/u;
-/**
- * Entries of the deployment repository checkout outside the workflow Spec §10.3 layout: agent-infra
- * keeps one top-level `agent-infra/` directory whose environments are prod and the preview slots.
- * Reported in the receipt only; the layout does not change the deploy outcome, so reading never
- * throws and symlinks are reported by name without being followed.
- */
-export function deploymentRepositoryLayout(root: string): string[] {
-	const outside: string[] = [];
-	const entries = (path: string, label: string) => {
-		try {
-			return readdirSync(path, { withFileTypes: true });
-		} catch {
-			outside.push(`${label} (unreadable)`);
-			return [];
-		}
-	};
-	const top = entries(root, ".");
-	for (const entry of top)
-		if (entry.name.startsWith("agent-infra") && !(entry.name === "agent-infra" && entry.isDirectory()))
-			outside.push(entry.isDirectory() ? `${entry.name}/` : entry.name);
-	if (!top.some((entry) => entry.name === "agent-infra" && entry.isDirectory())) return outside.sort();
-	const app = entries(join(root, "agent-infra"), "agent-infra");
-	for (const directory of ["environments", ".secrets"]) {
-		const entry = app.find((item) => item.name === directory);
-		if (!entry) continue;
-		const label = `agent-infra/${directory}`;
-		if (!entry.isDirectory()) {
-			outside.push(label);
-			continue;
-		}
-		for (const child of entries(join(root, label), label))
-			if (!(child.isDirectory() && deploymentEnvironment.test(child.name))) outside.push(`${label}/${child.name}`);
-	}
-	return outside.sort();
-}
-
 const markdownPath = (path: string) => path.replace(/[^a-zA-Z0-9./ _-]/gu, (char) => `&#${char.codePointAt(0)};`);
 export function summaryMarkdown(receipt: Receipt): string {
 	const lines = [
@@ -693,7 +658,7 @@ function recordStep(context: Context, name: string, exitCode: number, started: n
 }
 
 /** Runs one deploy.sh command with all of its output in the private log. */
-function openStep(context: Context, name: string, args: string[], deferRecord = false) {
+function openStep(context: Context, name: string, args: string[]) {
 	if (Object.hasOwn(deployStages, name)) startStage(context, name as StageName);
 	const root = join(context.helm, "agent-infra");
 	const mode = context.selectedProductionRenderer && productionValuesMode(args);
@@ -752,7 +717,7 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 			context.receipt.images = images;
 			rmSync(imageCheck);
 		}
-		if (!deferRecord) recordStep(context, name, exitCode, started, output);
+		recordStep(context, name, exitCode, started, output);
 		return { exitCode, output, images, started };
 	};
 	const input = ["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) ?
@@ -778,25 +743,46 @@ function step(context: Context, name: string, args: string[]) {
 }
 
 // The Actions runner signals the step entry PID. Forward cancellation to the
-// private accept entry so it can cancel its own unfinished Task.
+// protected Task entry so it can cancel its own unfinished Task.
 async function acceptanceStep(context: Context) {
-	const job = openStep(context, "accept", ["accept", "--task-api"], true);
-	const child = spawn(job.command, job.args, job.options);
-	let cancelled = false;
-	const forward = (signal: NodeJS.Signals) => { cancelled = true; child.kill(signal); };
-	const interrupt = () => forward("SIGINT");
-	const terminate = () => forward("SIGTERM");
-	process.on("SIGINT", interrupt);
-	process.on("SIGTERM", terminate);
+	startStage(context, "accept");
+	const started = Date.now();
+	const entry = fileURLToPath(new URL("./production-task-acceptance-command.ts", import.meta.url));
+	const env = { ...context.env };
+	detachArtifactEnvironment(env);
+	const directory = mkdtempSync(join(context.work, "task-acceptance-command-"));
+	const stdoutFile = join(directory, "stdout"), stderrFile = join(directory, "stderr");
+	const descriptors: number[] = [];
+	console.log("Running accept");
 	try {
-		const code = await new Promise<number>((resolve) => {
-			child.once("error", () => resolve(1));
-			child.once("close", (status) => resolve(status ?? 1));
+		descriptors.push(openSync(stdoutFile, "wx", 0o600));
+		descriptors.push(openSync(stderrFile, "wx", 0o600));
+		const child = spawn(process.execPath, [entry, "--deployment-root", join(context.helm, "agent-infra"), "--env", "prod"], {
+			env, cwd: context.helm, stdio: ["ignore", descriptors[0]!, descriptors[1]!],
 		});
-		return job.finish(cancelled ? 1 : code);
+		let cancelled = false;
+		const forward = (signal: NodeJS.Signals) => { cancelled = true; child.kill(signal); };
+		const interrupt = () => forward("SIGINT");
+		const terminate = () => forward("SIGTERM");
+		process.on("SIGINT", interrupt);
+		process.on("SIGTERM", terminate);
+		let exitCode: number;
+		try {
+			exitCode = await new Promise<number>((resolve) => {
+				child.once("error", () => { /* Close follows a spawn failure. */ });
+				child.once("close", status => resolve(status ?? 1));
+			});
+		} finally {
+			process.off("SIGINT", interrupt);
+			process.off("SIGTERM", terminate);
+		}
+		const stdout = readFileSync(stdoutFile, "utf8");
+		const output = `${stdout}\n${readFileSync(stderrFile, "utf8")}`;
+		appendFileSync(context.log, `\n$ production-task-acceptance-command.ts --env prod\n${output}`);
+		return { exitCode: exitCode || Number(cancelled), stdout, output, started };
 	} finally {
-		process.off("SIGINT", interrupt);
-		process.off("SIGTERM", terminate);
+		for (const fd of descriptors) closeSync(fd);
+		rmSync(directory, { recursive: true, force: true });
 	}
 }
 
@@ -3269,15 +3255,27 @@ async function accept(context: Context): Promise<void> {
 	const expected = {version: context.receipt.version ?? null, sourceSha: context.receipt.sourceSha, revision,
 		run: run.id, attempt: run.attempt};
 	context.env.AGENT_INFRA_ACCEPTANCE_REVISION = String(revision);
-	const { exitCode, output, started } = await acceptanceStep(context);
-	const receiptFile = output.match(/^receipt: (\/.+)$/mu)?.[1];
+	const { exitCode, stdout, output, started } = await acceptanceStep(context);
 	let readback: unknown;
 	try {
-		readback = receiptFile && existsSync(receiptFile) ? JSON.parse(readFileSync(receiptFile, "utf8")) : null;
-	} catch (error) {
+		const pointers = [...stdout.matchAll(/^receipt: (\/.+)$/gmu)];
+		if (!pointers.length) readback = null;
+		else {
+			const file = pointers[0]![1]!;
+			const directory = dirname(file);
+			const root = join(context.env.AGENT_INFRA_STATE_DIR!, "acceptance");
+			if (pointers.length !== 1 || dirname(directory) !== root || !/^prod-task-[A-Za-z0-9]+$/u.test(basename(directory)) ||
+				file !== join(directory, "receipt.json")) throw new Error();
+			for (const path of [root, directory]) {
+				const stat = lstatSync(path);
+				if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) throw new Error();
+			}
+			readback = JSON.parse(privateBytesSync(file).toString("utf8"));
+		}
+	} catch {
 		startStage(context, "acceptance receipt");
 		recordStep(context, "acceptance receipt", exitCode || 1, started, output);
-		throw error;
+		throw new DeployError("DEPLOY_ACCEPT_FAILED", "business acceptance receipt is unavailable");
 	}
 	const outcome = acceptOutcome(readback, expected);
 	context.receipt.accept = {...outcome, passed:false};

@@ -9,7 +9,7 @@ import {
 import { createPreviewCandidateDecisionApp } from "./preview-candidate-adoption.js";
 
 it("correlates API acquisition and its terminal confirmation to the same Worker process", async () => {
-	const f = fixture();
+	const f = await fixture();
 	const credential = "c".repeat(64);
 	const app = createPreviewCandidateDecisionApp(f.adoption, credential);
 	const replacement = createPreviewCandidateDecisionApp(
@@ -73,7 +73,7 @@ it.each([
 ] as const)(
 	"denies and settles preflight when %s is observed",
 	async (drift) => {
-		const f = fixture();
+		const f = await fixture();
 		f.assumptions[drift] = true;
 		const owner = f.adoption.localOwner("execution.renew");
 		await expect(f.adoption.acquire(owner)).rejects.toThrow();
@@ -84,7 +84,7 @@ it.each([
 it.each([0, 3])(
 	"reads back the original CAS after %s earlier conflicts and a lost response",
 	async (conflictsBeforeWrite) => {
-		const f = fixture();
+		const f = await fixture();
 		const owner = f.adoption.localOwner("execution.renew");
 		f.assumptions.conflictsBeforeWrite = conflictsBeforeWrite;
 		f.assumptions.lostReplace = true;
@@ -99,7 +99,7 @@ it.each([0, 3])(
 );
 
 it("blocks the deployment writer until the actual original Worker decision is terminal", async () => {
-	const f = fixture();
+	const f = await fixture();
 	const owner = f.adoption.localOwner("execution.renew");
 	await f.adoption.acquire(owner);
 	expect(() => f.retire()).toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");

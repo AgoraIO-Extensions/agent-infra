@@ -8,10 +8,13 @@ import {
 import {
 	type ClaudePaseoCandidateBindingV1,
 	claudePaseoScopeIdentityV1,
+	type PaseoStdioCandidateBindingV1,
 	type PreviewCandidateAdoptionReceiptV1,
 	type PreviewCandidateDecisionGateV1,
 	type PreviewCandidateDecisionsV1,
 	parsePreviewCandidateAdoptionReceiptV1,
+	paseoStdioCandidateBindingFile,
+	paseoStdioCandidateIdentityV1,
 	previewCandidateAdoptionCoordinator,
 	previewCandidateAdoptionMarker,
 	previewCandidateAdoptionReceiptKey,
@@ -37,7 +40,9 @@ type DecisionOwner = Parameters<typeof previewCandidateDecisionOwner>[0];
 
 export function createWorkerPreviewCandidateAdoptionV1(options: {
 	readonly client: WorkerKubernetesClientV1;
-	readonly binding: ClaudePaseoCandidateBindingV1;
+	readonly binding:
+		| ClaudePaseoCandidateBindingV1
+		| PaseoStdioCandidateBindingV1;
 	readonly bindingSha256: string;
 	readonly instance: string;
 	readonly readCurrent: () => Promise<
@@ -46,7 +51,11 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 	readonly now?: () => number;
 }) {
 	const { client, binding, bindingSha256 } = options;
-	const identity = claudePaseoScopeIdentityV1(binding);
+	const stdio = "driver" in binding ? binding : undefined;
+	const identity =
+		"driver" in binding
+			? paseoStdioCandidateIdentityV1(binding)
+			: claudePaseoScopeIdentityV1(binding);
 	const process = randomUUID();
 	const now = options.now ?? Date.now;
 	// Kept only by the process that issued this registration. The Kubernetes
@@ -132,6 +141,11 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			receipt.agentId !== binding.target.agentId ||
 			receipt.imageDigest !== binding.target.imageDigest ||
 			receipt.configurationRevision !== binding.target.configurationRevision ||
+			(stdio &&
+				(receipt.runtimeRevision !== stdio.target.runtimeRevision ||
+					receipt.installed.runId !== String(stdio.target.installedRun) ||
+					receipt.installed.attempt !==
+						String(stdio.target.installedAttempt))) ||
 			receipt.scopeSha256 !== identity.sha256 ||
 			receipt.validUntil !== identity.validUntil ||
 			receipt.source !== binding.scope.source ||
@@ -241,7 +255,12 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			)
 				throw invalid();
 			const secret = await client.read<V1Secret>("Secret", configurationSecret);
-			const payload = secret?.data?.["claude-paseo-candidate-binding.json"];
+			const payload =
+				secret?.data?.[
+					stdio
+						? paseoStdioCandidateBindingFile
+						: "claude-paseo-candidate-binding.json"
+				];
 			if (
 				!secret ||
 				secret.metadata?.namespace !== client.namespace ||

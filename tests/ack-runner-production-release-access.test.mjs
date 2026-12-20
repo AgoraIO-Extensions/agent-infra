@@ -123,6 +123,8 @@ const evaluationFixture = () => {
 	};
 };
 
+const selection = { publishedPrefix: "published.fixture.invalid/platform" };
+
 function harness(t, mode) {
 	const app = mkdtempSync(join(tmpdir(), "release-secrets-"));
 	t.after(() => rmSync(app, { recursive: true, force: true }));
@@ -167,6 +169,7 @@ function harness(t, mode) {
 			trace.push("prepare");
 			return {
 				app,
+				selection,
 				registryRead:
 					mode === "registry-in-history"
 						? config("worker", "b").metadata.name
@@ -188,11 +191,29 @@ function harness(t, mode) {
 				},
 				installer: {
 					chart,
-					renderValues(root, flags) {
-						trace.push("generated");
-						assert.deepEqual([root, flags], [app, []]);
-						return '{"synthetic":"private-render-values"}';
+					renderValues() {
+						trace.push("legacy-render");
+						assert.fail("the legacy values renderer must never run");
 					},
+					...(mode !== "legacy-only" && {
+						async renderSelectedValues(root, input, options) {
+							trace.push("generate-start");
+							await Promise.resolve();
+							trace.push("generated");
+							assert.deepEqual(
+								[root, input, options],
+								[app, { ...selection, environment: "prod" }, undefined],
+							);
+							if (mode === "render-rejected")
+								throw Error("synthetic-sensitive-source");
+							if (mode === "layers-changed-during-render")
+								writeFileSync(
+									join(app, "values-prod.yaml"),
+									"{ fixture: changed }",
+								);
+							return { json: '{"synthetic":"private-render-values"}' };
+						},
+					}),
 					requireUnchanged() {
 						trace.push("source-check");
 						checks++;
@@ -228,7 +249,11 @@ function harness(t, mode) {
 							kind: "Namespace",
 							metadata: {
 								name: key,
-								uid: "history-uid",
+								uid:
+									mode === "history-uid-changed-during-render" &&
+									historyReads > 1
+										? "replacement"
+										: "history-uid",
 								labels: {
 									[marker]:
 										mode === "foreign-history"
@@ -242,7 +267,9 @@ function harness(t, mode) {
 					workloadReads++;
 					const moved =
 						(mode === "after-uid" && grants) ||
-						(mode === "before-uid" && workloadReads > 1);
+						(mode === "workload-uid-changed-during-render" &&
+							workloadReads > 1) ||
+						(mode === "before-uid" && workloadReads > 2);
 					return response({
 						kind: "Namespace",
 						metadata: { name: key, uid: moved ? "replacement" : "ns-uid" },
@@ -589,6 +616,21 @@ test("production release Secret installation preserves the original objects and 
 		await t.test(mode, async (t) => {
 			const h = harness(t, mode);
 			const receipt = await installProductionReleaseSecrets(lane, h.io);
+			assert.deepEqual(
+				h.trace.slice(
+					h.trace.indexOf("generate-start"),
+					h.trace.indexOf("helm:template:" + namespace) + 1,
+				),
+				[
+					"generate-start",
+					"generated",
+					"namespace:" + namespace,
+					"namespace:" + history,
+					"source-check",
+					"env-check",
+					"helm:template:" + namespace,
+				],
+			);
 			assert.equal(hash(JSON.stringify(h.applied)), digest);
 			assert.equal(receipt.chartSecrets.length, keys);
 			assert.equal(receipt.registryRead, registryRead);
@@ -634,6 +676,31 @@ test("production release Secret installation preserves the original objects and 
 				verbs: ["get"],
 				resourceNames: [registryRead],
 			});
+		});
+	}
+});
+
+test("selected values failure or drift leaves the existing Secret authorization in place", async (t) => {
+	for (const [mode, last] of Object.entries({
+		"legacy-only": "version",
+		"render-rejected": "generated",
+		"workload-uid-changed-during-render": "namespace:" + namespace,
+		"history-uid-changed-during-render": "namespace:" + history,
+		"layers-changed-during-render": "env-check",
+	})) {
+		await t.test(mode, async (t) => {
+			const h = harness(t, mode);
+			await assert.rejects(installProductionReleaseSecrets(lane, h.io), {
+				message: "RUNNER_RELEASE_SECRET_INSTALLATION_FAILED",
+			});
+			assert.equal(h.trace.at(-1), last);
+			assert.equal(h.trace.includes("generate-start"), mode !== "legacy-only");
+			assert.ok(!h.trace.includes("legacy-render"));
+			assert.ok(!h.trace.includes("helm:template:" + namespace));
+			assert.deepEqual(h.applied, {});
+			assert.deepEqual(h.deletes, []);
+			assert.equal(h.state().grants, 0);
+			assert.equal(h.state().stored.metadata.uid, "original");
 		});
 	}
 });

@@ -170,6 +170,7 @@ import {
 } from "./personal-api-task-authorization.js";
 import {
 	type CandidateAdmission,
+	readPaseoStdioSessionBindingV1,
 	runCandidateAdmissionTransaction,
 } from "./preview-candidate-admission.js";
 import {
@@ -946,6 +947,7 @@ export class PostgresConversationExecutionTransactionV1
 			this.#candidateTransaction(
 				request.authority,
 				"native-capability.invoke",
+				request.command.conversationId,
 			)(work),
 		);
 	}
@@ -1064,11 +1066,17 @@ export class PostgresConversationExecutionTransactionV1
 		) => Promise<boolean>,
 	): Promise<NativeCapabilityAdmissionV6Decision> {
 		const input = structuredClone(candidate);
-		return this.#candidateTransaction(
-			input.authority,
-			"native-capability.invoke",
-		)(async (transaction) => {
+		// Validate the frozen plan before opening a transaction or holding a preview decision.
+		try {
 			validateNativeCapabilityInvocationPlanV6(input.plan, input);
+		} catch {
+			return unavailable();
+		}
+		return this.#candidateTransaction(
+			input.taskAuthority,
+			"native-capability.invoke",
+			input.request.conversationId,
+		)(async (transaction) => {
 			// Governance and ordinary execution admission lock Agent before Conversation.
 			const agent = await lockAgentConfiguration(
 				transaction,
@@ -1624,7 +1632,7 @@ export class PostgresConversationExecutionTransactionV1
 		return this.#candidateTransaction(
 			request.authority,
 			"conversation.create",
-		)(async (transaction) => {
+		)(async (transaction, candidate) => {
 			const authority = parseAuthority(request.authority);
 			if (request.command.agentId !== authority.agentId) {
 				return { outcome: "denied" };
@@ -1671,6 +1679,7 @@ export class PostgresConversationExecutionTransactionV1
 				transaction,
 				authority.agentId,
 			);
+			if (candidate && personalRuntime) return unavailable();
 			let plan = validateCreatePlan(decide(), request);
 			const occurredAt = plan.conversation.createdAt;
 			const reservationId = await reserveIdempotency(transaction, {
@@ -1698,6 +1707,7 @@ export class PostgresConversationExecutionTransactionV1
 						this.#sessionSandboxReserves,
 						this.#workspaceCheckpointProfile,
 						this.#sdkSessionWriteApprovals,
+						Boolean(candidate),
 					);
 			if (admission && admission.binding.sandboxId !== plan.sandbox.sandboxId)
 				plan = validateCreatePlan(
@@ -1728,6 +1738,7 @@ export class PostgresConversationExecutionTransactionV1
 			if (admission) {
 				await insertSessionSandboxBinding(transaction, plan.sandbox, {
 					cold: admission.profile === null,
+					paseoStdioCandidate: candidate,
 					checkpointProfile: admission.checkpointProfile,
 					requestId: request.command.requestId,
 					traceId: request.command.traceId,
@@ -1755,6 +1766,7 @@ export class PostgresConversationExecutionTransactionV1
 		return this.#candidateTransaction(
 			request.authority,
 			"turn.submit",
+			request.command.conversationId,
 		)(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			// API governance locks precede Agent; Agent still precedes Conversation.
@@ -2354,6 +2366,7 @@ export class PostgresConversationExecutionTransactionV1
 		return this.#candidateTransaction(
 			request.authority,
 			"turn.regenerate",
+			request.command.conversationId,
 		)(async (transaction) => {
 			const authority = parseAuthority(request.authority);
 			// API governance locks precede Agent; Agent still precedes Conversation.
@@ -3067,6 +3080,7 @@ export class PostgresConversationExecutionTransactionV1
 		return this.#candidateTransaction(
 			request.authority,
 			"execution.submit",
+			request.command.conversationId,
 		)((transaction) =>
 			submitConversationTask(
 				transaction,
@@ -3161,23 +3175,57 @@ export class PostgresConversationExecutionTransactionV1
 		});
 	}
 
-	#candidateTransaction(input: unknown, operation: string) {
+	#candidateTransaction(
+		input: unknown,
+		operation: string,
+		conversationId?: string,
+	) {
 		return async <T>(
-			work: (transaction: Transaction) => Promise<T>,
+			work: (
+				transaction: Transaction,
+				candidate?: import("@agent-infra/contracts/runtime").PaseoStdioCandidateIdentityV1,
+			) => Promise<T>,
 		): Promise<T> => {
-			if (!this.#candidateAdmission) return this.#transaction(work);
+			if (!this.#candidateAdmission && !conversationId)
+				return this.#transaction(work);
 			const authority = parseAuthority(input);
-			const admission = await this.#candidateAdmission({
+			const session =
+				conversationId && this.#candidateAdmission
+					? {
+							paseoStdioCandidate: await this.#transaction((transaction) =>
+								readPaseoStdioSessionBindingV1(
+									transaction,
+									conversationId,
+									authority.agentId,
+								),
+							),
+						}
+					: undefined;
+			const admission = await this.#candidateAdmission?.({
 				agentId: authority.agentId,
 				actorId: authority.actorId,
 				principalKind: authority.taskBoundary?.principal.kind,
 				operation,
+				session,
 			}).catch(() => unavailable());
 			return runCandidateAdmissionTransaction(
 				(callback) => this.#transaction(callback),
 				admission,
 				authority.agentId,
-				work,
+				async (transaction) => {
+					const candidate = admission?.paseoStdioCandidate;
+					if (conversationId) {
+						const original = await readPaseoStdioSessionBindingV1(
+							transaction,
+							conversationId,
+							authority.agentId,
+						);
+						if (!isDeepStrictEqual(original, candidate)) return unavailable();
+					} else if (candidate && operation !== "conversation.create") {
+						return unavailable();
+					}
+					return work(transaction, candidate);
+				},
 			).catch((error: unknown) => {
 				if (
 					error instanceof ConversationExecutionError ||

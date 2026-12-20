@@ -22,6 +22,10 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 | `deploy` | 审批检查（迁入本仓库前为 `deploy.sh prod gate`）与 diff | 审批后写入、执行 `verify` 并回读已部署 revision |
 | `rollback` | 校验目标 revision | 批准后 `helm rollback`；仅当被回滚的版本确有部署仓库提交时，部署负责人随后在部署仓库 revert 该提交 |
 
+生产 `accept` 在确认选定 release 和已部署 revision 后，从当前受保护执行器启动
+[Task 验收命令](TASK-ACCEPTANCE.md#生产命令)。所选部署目录继续提供环境、安装绑定和 OIDC 证据。
+执行器转发取消信号，读取本次私有回执，按实际退出码判断并复核验收后的部署 revision。
+
 `version` 留空保留生产当前版本；正式 tag 必须已发布并同步到内部 Registry。`verify` 带 `version` 时，
 该 tag 的发布须正是生产已部署的发布，否则以 `DEPLOY_VERSION_INVALID` 停止。
 遇到较新的 failed/pending revision，按
@@ -37,6 +41,9 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 受保护装配渲染不一致时，Apply 的补测步骤在为该项登记尝试之前以 `PREFLIGHT_PROTECTED_APP_DRIFT` 停止；
 同次 Apply 先完成的其他测量的尝试留在账本，未采用的结果在重跑时重测。
 Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工)。
+
+生产回执的 `deploymentRepositoryLayout` 列出固定部署仓库提交中越界的目录和可执行项。Summary 的
+`Deployment repository layout` 行展示排序后的路径和数量，合规时显示 `ok`。此项只进入回执和 Summary。
 
 生产 Plan 按命令安装以下工具。请求数按安装器对固定来源发起的下载计数，不含重试和重定向。
 
@@ -493,7 +500,7 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 | `DEPLOY_STAGE_PUBLICATION_RESUME` | 模板发布续做的原回执及恢复进度 |
 | `ACCEPT_STAGE_INPUT` | 授权材料与回执绑定输入 |
 | `ACCEPT_STAGE_RELEASE` | 当前实装版本与验收前后 revision |
-| `ACCEPT_STAGE_COMMAND` | `deploy.sh accept --task-api` 的进程退出 |
+| `ACCEPT_STAGE_COMMAND` | 受保护的生产 Task 验收进程退出 |
 | `ACCEPT_STAGE_RECEIPT` | 缺失、不可读、不匹配或总体结论不通过的业务回执 |
 | `ACCEPT_STAGE_NO_TEMPLATE_RESULTS` | 本次回执缺少四个标准模板的任何结论 |
 | `ACCEPT_STAGE_NO_SUBJECTS` | 有模板结论但已核验的业务主体数为零 |

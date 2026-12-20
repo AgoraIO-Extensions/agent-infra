@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
+	type PaseoStdioCandidateIdentityV1,
+	PaseoStdioCandidateIdentityV1Schema,
 	RuntimeModelConfigurationV3Schema,
 	RuntimeModelConfigurationV4Schema,
 	type RuntimeModelProtocolV1,
@@ -35,7 +37,8 @@ export interface StandardTemplateModelBindingV1 {
 	readonly templateId: string;
 	/** Deployment selection included in the immutable V4 projection fingerprint. */
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
-	/** Fingerprint of the installed candidate authorization bound into a frozen V4 projection. */
+	/** Installed candidate authorization and verified source frozen into the V4 projection. */
+	readonly paseoStdioCandidate?: PaseoStdioCandidateIdentityV1;
 	readonly claudePaseoScope?: {
 		readonly sha256: string;
 		readonly validUntil: number;
@@ -106,6 +109,7 @@ const templateBindingSchema = z
 		driver: z.enum(["codex", "claude", "acp", "pi"]),
 		protocol: RuntimeModelProtocolV1Schema,
 		transport: z.enum(["paseo-sdk", "paseo-sdk-pod"]).optional(),
+		paseoStdioCandidate: PaseoStdioCandidateIdentityV1Schema.optional(),
 		claudePaseoScope: z
 			.strictObject({
 				sha256: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -116,6 +120,14 @@ const templateBindingSchema = z
 	.refine(
 		(binding) =>
 			binding.protocol === standardTemplateProtocol[binding.driver] &&
+			(!binding.paseoStdioCandidate ||
+				(binding.transport === "paseo-sdk-pod" &&
+					binding.templateId === binding.paseoStdioCandidate.provider &&
+					(binding.driver === "acp" ? "opencode" : binding.driver) ===
+						binding.templateId &&
+					(binding.driver !== "claude" ||
+						binding.claudePaseoScope?.validUntil ===
+							binding.paseoStdioCandidate.validUntil))) &&
 			(!binding.claudePaseoScope ||
 				(binding.driver === "claude" &&
 					binding.templateId === "claude" &&
@@ -546,6 +558,9 @@ export async function projectRuntimeModelConfigurationV4(input: {
 		const model = configuration.modelConfiguration;
 		if (
 			source.kind !== "standard" ||
+			(standardTemplateBinding.paseoStdioCandidate !== undefined &&
+				standardTemplateBinding.paseoStdioCandidate.sourceCommit ===
+					undefined) ||
 			standardTemplateBinding.protocol !==
 				standardTemplateProtocol[standardTemplateBinding.driver] ||
 			!model ||
@@ -719,6 +734,10 @@ export function runtimeModelInjectionV4(value: RuntimeModelProjectionV4) {
 function runtimeModelConfigurationV4(projection: RuntimeModelProjectionV4) {
 	return RuntimeModelConfigurationV4Schema.parse({
 		schemaVersion: 4,
+		...(projection.standardTemplateBinding.paseoStdioCandidate && {
+			paseoStdioCandidate:
+				projection.standardTemplateBinding.paseoStdioCandidate,
+		}),
 		configVersion: `configuration-${projection.configurationRevision}-${projection.fingerprint}`,
 		defaultModelOptionId: projection.defaultOptionId,
 		defaultReasoningLevel: projection.defaultReasoningLevel,

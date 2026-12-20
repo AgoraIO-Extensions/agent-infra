@@ -27,6 +27,8 @@ import {
 	type ModelAccessValidatorV1,
 	type ModelCatalogAdapterV1,
 	ModelConfigurationErrorV1,
+	type PaseoStdioCandidateBindingV1,
+	paseoStdioCandidateIdentityV1,
 	projectRuntimeModelConfigurationV1,
 	projectRuntimeModelConfigurationV4,
 	resolveClaudePaseoCandidateModelBindingV1,
@@ -98,7 +100,8 @@ import {
 import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
-	readClaudePaseoConfigurationRevisionV1,
+	readNamedPaseoConfigurationRevisionV1,
+	readStdioWorkloadBindingForOrdinarySessionV1,
 	type WorkerSingleAgentTemplateReleaseV1,
 	type WorkerTemplateBindingSourceV1,
 	workerTemplateBindingsForAgentV1,
@@ -209,6 +212,7 @@ export interface WorkloadRuntimeOptionsV1 {
 	/** Trusted template/digest profiles; an explicit empty list supports custom Agents only. */
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;
 	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
+	readonly paseoStdioCandidate?: PaseoStdioCandidateBindingV1;
 	readonly committedTemplateReleases?: ReadonlyMap<
 		string,
 		WorkerSingleAgentTemplateReleaseV1
@@ -426,6 +430,7 @@ type WorkerCapacityPolicy = Pick<
 	| "policy"
 	| "executionCapacityProfiles"
 	| "claudePaseoCandidate"
+	| "paseoStdioCandidate"
 	| "sdkSessionWriteApprovals"
 >;
 
@@ -433,7 +438,9 @@ function capacityForBinding(
 	options: WorkerCapacityPolicy,
 	binding: StandardTemplateModelBindingV1 | undefined,
 ) {
-	const candidate = options.claudePaseoCandidate;
+	const candidate = binding?.paseoStdioCandidate
+		? options.paseoStdioCandidate
+		: options.claudePaseoCandidate;
 	if (
 		candidate &&
 		binding?.templateId === candidate.target.templateId &&
@@ -509,7 +516,7 @@ export function createSessionSandboxWorkerPolicyV1(
 			const binding = verifiedCapacityTemplateBinding(bindings, state);
 			if (
 				(verified.configuration.source.kind === "standard" && !binding) ||
-				!verifiedClaudeBindingCurrent(verified, binding)
+				!verifiedPreviewBindingCurrent(verified, binding)
 			)
 				return undefined;
 			try {
@@ -680,8 +687,9 @@ export function sessionRecoveryConversationAdmissionsV1(
 	const agentIds = new Set(workload.committedTemplateReleases?.keys());
 	if (workload.singleAgentTemplateRelease)
 		agentIds.add(workload.singleAgentTemplateRelease.target.agentId);
-	if (workload.claudePaseoCandidate)
-		agentIds.add(workload.claudePaseoCandidate.target.agentId);
+	const previewCandidate =
+		workload.paseoStdioCandidate ?? workload.claudePaseoCandidate;
+	if (previewCandidate) agentIds.add(previewCandidate.target.agentId);
 	const defaults = admissions(workload.templateModelBindings ?? []);
 	const scoped = Object.fromEntries(
 		[...agentIds]
@@ -692,7 +700,7 @@ export function sessionRecoveryConversationAdmissionsV1(
 					workerTemplateBindingsForAgentV1(
 						workload,
 						agentId,
-						workload.claudePaseoCandidate?.target.configurationRevision,
+						previewCandidate?.target.configurationRevision,
 					),
 				),
 			]),
@@ -725,26 +733,25 @@ function verifiedCapacityTemplateBinding(
 		: undefined;
 }
 
-function verifiedClaudeBindingCurrent(
+function verifiedPreviewBindingCurrent(
 	verified: WorkloadReconciliationStateV1["verified"],
 	selected: StandardTemplateModelBindingV1 | undefined,
 ) {
-	if (
-		verified?.configuration.source.kind !== "standard" ||
-		verified.configuration.source.templateId !== "claude"
-	)
-		return true;
+	if (verified?.configuration.source.kind !== "standard") return true;
 	try {
 		const frozen = validateRuntimeModelProjectionV4(
 			verified.modelProjection,
 			verified.configuration,
 		).standardTemplateBinding;
 		return (
-			(!frozen.claudePaseoScope && !selected?.claudePaseoScope) ||
+			(!frozen.claudePaseoScope &&
+				!selected?.claudePaseoScope &&
+				!frozen.paseoStdioCandidate &&
+				!selected?.paseoStdioCandidate) ||
 			isDeepStrictEqual(frozen, selected)
 		);
 	} catch {
-		return !selected?.claudePaseoScope;
+		return !selected?.claudePaseoScope && !selected?.paseoStdioCandidate;
 	}
 }
 
@@ -754,7 +761,6 @@ export function isWorkloadExecutionCapacityCurrentV1(
 	state: WorkloadReconciliationStateV1,
 	currentConfigurationRevision?: number,
 ): boolean {
-	const persisted = state.verified?.executionCapacity;
 	const binding = verifiedCapacityTemplateBinding(
 		workerTemplateBindingsForAgentV1(
 			options,
@@ -763,9 +769,18 @@ export function isWorkloadExecutionCapacityCurrentV1(
 		),
 		state,
 	);
+	return verifiedWorkloadCapacityMatchesV1(options, state, binding);
+}
+
+function verifiedWorkloadCapacityMatchesV1(
+	options: WorkerCapacityPolicy,
+	state: WorkloadReconciliationStateV1,
+	binding: StandardTemplateModelBindingV1 | undefined,
+) {
+	const persisted = state.verified?.executionCapacity;
 	return (
 		!!persisted &&
-		verifiedClaudeBindingCurrent(state.verified, binding) &&
+		verifiedPreviewBindingCurrent(state.verified, binding) &&
 		isDeepStrictEqual(
 			persisted,
 			resolveWorkloadExecutionCapacityV1(
@@ -1146,6 +1161,11 @@ export function createWorkloadRuntimeV1(
 		browserBinding: SessionBrowserScope,
 		expectedPodUid?: string,
 	): ReturnType<WorkloadRuntimePortV1["observe"]>;
+	observeInstalledStdioForOrdinarySession(
+		state: WorkloadReconciliationStateV1,
+		installedBinding: StandardTemplateModelBindingV1,
+		expectedPodUid?: string,
+	): ReturnType<WorkloadRuntimePortV1["observe"]>;
 	/**
 	 * 排空路径轻量路由复核：缓存命中时跳过签名 readiness，仅核对 Kubernetes
 	 * 实际路由、所有权/漂移与 Pod 就绪（保留 /healthz）。
@@ -1167,6 +1187,10 @@ export function createWorkloadRuntimeV1(
 	const templateModelBindings = validateStandardTemplateModelBindingsV1(
 		options.templateModelBindings,
 	);
+	if (templateModelBindings.some((binding) => binding.paseoStdioCandidate))
+		throw new TypeError(
+			"Standard template bindings cannot select the preview candidate",
+		);
 	const catalog = {
 		policy: options.policy,
 		templateModelBindings,
@@ -1175,11 +1199,14 @@ export function createWorkloadRuntimeV1(
 			options.singleAgentTemplateRelease,
 		),
 		claudePaseoCandidate: options.claudePaseoCandidate,
+		paseoStdioCandidate: options.paseoStdioCandidate,
 		readStandardTemplateReleaseAuthority:
 			options.readStandardTemplateReleaseAuthority,
 	};
-	const currentClaudeRevision = (agentId: string) =>
-		readClaudePaseoConfigurationRevisionV1(catalog, agentId);
+	const previewCandidate =
+		options.paseoStdioCandidate ?? options.claudePaseoCandidate;
+	const currentNamedPaseoRevision = (agentId: string) =>
+		readNamedPaseoConfigurationRevisionV1(catalog, agentId);
 	const bindingsForAgent = (
 		agentId: string,
 		currentConfigurationRevision?: number,
@@ -1357,6 +1384,7 @@ export function createWorkloadRuntimeV1(
 			/** A control preparation's preflight has no signed readiness result. */
 			readonly defer?: true;
 			readonly archiveReadOnly?: true;
+			readonly installedStdioReadback?: StandardTemplateModelBindingV1;
 			readonly retainScopedClaude?: boolean;
 			readonly reuse?: (podUid: string, podResourceVersion?: string) => boolean;
 			readonly passed?: (podUid: string, podResourceVersion?: string) => void;
@@ -1396,12 +1424,13 @@ export function createWorkloadRuntimeV1(
 		const standardTemplateBinding =
 			state?.candidate.configuration.source.kind === "standard" &&
 			purpose === "authorize"
-				? scopedClaudeReadback
-					? frozenBinding
-					: standardTemplateModelBindingV1(
-							state.candidate.configuration.source,
-							agentBindings,
-						)
+				? (readiness?.installedStdioReadback ??
+					(scopedClaudeReadback
+						? frozenBinding
+						: standardTemplateModelBindingV1(
+								state.candidate.configuration.source,
+								agentBindings,
+							)))
 				: undefined;
 		if (
 			modelProjection &&
@@ -1728,6 +1757,7 @@ export function createWorkloadRuntimeV1(
 		state: WorkloadReconciliationStateV1,
 		currentConfigurationRevision: number | undefined,
 		force = false,
+		installedStdioReadback?: StandardTemplateModelBindingV1,
 	) {
 		if (
 			state.candidate.configuration.source.kind !== "standard" ||
@@ -1743,10 +1773,12 @@ export function createWorkloadRuntimeV1(
 				state.candidate.modelProjection,
 				state.candidate.configuration,
 			);
-			const binding = standardTemplateModelBindingV1(
-				state.candidate.configuration.source,
-				bindingsForAgent(state.agentId, currentConfigurationRevision),
-			);
+			const binding =
+				installedStdioReadback ??
+				standardTemplateModelBindingV1(
+					state.candidate.configuration.source,
+					bindingsForAgent(state.agentId, currentConfigurationRevision),
+				);
 			if (!isDeepStrictEqual(projection.standardTemplateBinding, binding))
 				throw new ModelConfigurationErrorV1();
 			await revalidateRuntimeModelCatalogV4(
@@ -2072,7 +2104,10 @@ export function createWorkloadRuntimeV1(
 		}
 		return true;
 	}
-	async function observeRecoveryBindings(state: WorkloadReconciliationStateV1) {
+	async function observeRecoveryBindings(
+		state: WorkloadReconciliationStateV1,
+		installedStdioReadback?: StandardTemplateModelBindingV1,
+	) {
 		const values = recoveriesFor(state);
 		if (!values.length) return true;
 		const workload = desiredForRecovery(state);
@@ -2082,8 +2117,10 @@ export function createWorkloadRuntimeV1(
 			"authorize",
 			false,
 			undefined,
-			undefined,
-			await currentClaudeRevision(state.agentId),
+			installedStdioReadback ? { installedStdioReadback } : undefined,
+			installedStdioReadback
+				? undefined
+				: await currentNamedPaseoRevision(state.agentId),
 		);
 		for (const recovery of values) {
 			const activationFence = recoveryActivationFence(recovery);
@@ -2105,12 +2142,62 @@ export function createWorkloadRuntimeV1(
 		return true;
 	}
 
+	/** The ready route may serve ordinary Sessions after the candidate's business admission expires. */
+	async function readReadyStdioWorkload(state: WorkloadReconciliationStateV1) {
+		const installed = options.paseoStdioCandidate;
+		const { verified, candidate } = state;
+		const capacity = verified?.executionCapacity;
+		if (
+			state.phase !== "ready" ||
+			!state.identity ||
+			state.verifiedRevision === null ||
+			installed?.target.agentId !== state.agentId ||
+			!verified?.deployment ||
+			!capacity ||
+			verified.configuration.source.kind !== "standard" ||
+			!isDeepStrictEqual(candidate.configuration, verified.configuration) ||
+			!isDeepStrictEqual(candidate.deployment, verified.deployment) ||
+			!isDeepStrictEqual(candidate.modelProjection, verified.modelProjection)
+		)
+			return undefined;
+
+		const policy = originalSessionResourcePolicy(
+			options.policy,
+			capacity.resourceConfigurationHash,
+		);
+		if (!policy) return undefined;
+		try {
+			const formal = standardTemplateModelBindingV1(
+				verified.configuration.source,
+				templateModelBindings,
+			);
+			const binding = await readStdioWorkloadBindingForOrdinarySessionV1(
+				catalog,
+				state.agentId,
+				state.sourceConfigurationRevision,
+				formal,
+			);
+			return binding &&
+				verifiedWorkloadCapacityMatchesV1(
+					{ ...options, policy },
+					state,
+					binding,
+				)
+				? binding
+				: undefined;
+		} catch {
+			// Missing formal or installed authority must take the usual reconciliation path.
+			return undefined;
+		}
+	}
+
 	async function observe(
 		state: WorkloadReconciliationStateV1,
 		browserBinding?: SessionBrowserScope,
 		reconciliationObservation = false,
 		reconcileCertificateState = true,
 		expectedPodUid?: string,
+		installedStdioReadback?: StandardTemplateModelBindingV1,
 	) {
 		const scope = stepScope.getStore();
 		const sequence = scope ? ++scope.sequence : 0;
@@ -2126,8 +2213,14 @@ export function createWorkloadRuntimeV1(
 			observedCapabilities.delete(state);
 			assertTrialSourceAllowed(state);
 			if (!state.identity) return "pending" as const;
+			const readback =
+				installedStdioReadback ??
+				(reconciliationObservation
+					? await readReadyStdioWorkload(state)
+					: undefined);
 			await restoreSnapshotProjection(state);
-			if (!(await observeRecoveryBindings(state))) return "drifted" as const;
+			if (!(await observeRecoveryBindings(state, readback)))
+				return "drifted" as const;
 			const snapshotProjection = snapshotProjections.get(state);
 			if (
 				reconciliationObservation &&
@@ -2162,14 +2255,15 @@ export function createWorkloadRuntimeV1(
 					);
 				return health;
 			}
-			const currentConfigurationRevision = await currentClaudeRevision(
-				state.agentId,
-			);
+			const currentConfigurationRevision = readback
+				? undefined
+				: await currentNamedPaseoRevision(state.agentId);
 			if (state.phase === "ready" && candidateKeyless(state))
 				await revalidateCandidateCatalog(
 					state,
 					currentConfigurationRevision,
 					true,
+					readback,
 				);
 			let capabilities: WorkloadCapabilitiesV1 | undefined;
 			let passedPodUid: string | undefined;
@@ -2183,6 +2277,7 @@ export function createWorkloadRuntimeV1(
 				false,
 				browserBinding,
 				{
+					installedStdioReadback: readback,
 					passed(podUid, podResourceVersion) {
 						passedPodUid = podUid;
 						if (podResourceVersion)
@@ -2291,7 +2386,7 @@ export function createWorkloadRuntimeV1(
 					passedPodUid = podUid;
 				},
 			},
-			await currentClaudeRevision(state.agentId),
+			await currentNamedPaseoRevision(state.agentId),
 		).observe(
 			desired(state),
 			{ uid: binding.workloadUid, generation: binding.workloadGeneration },
@@ -2444,10 +2539,15 @@ export function createWorkloadRuntimeV1(
 			const source = state.candidate.configuration.source;
 			if (
 				source.kind !== "standard" ||
-				source.templateId !== "claude" ||
+				(source.templateId !== "claude" &&
+					previewCandidate?.target.agentId !== state.agentId &&
+					state.attemptedDeploymentBinding === undefined) ||
 				!/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace)
 			)
 				return undefined;
+			const stdio = options.paseoStdioCandidate;
+			if (stdio?.target.agentId === state.agentId)
+				return paseoStdioCandidateIdentityV1(stdio).sha256;
 			const fingerprint = (currentConfigurationRevision?: number) => {
 				try {
 					const binding = standardTemplateModelBindingV1(
@@ -2461,8 +2561,8 @@ export function createWorkloadRuntimeV1(
 					return undefined;
 				}
 			};
-			return options.claudePaseoCandidate?.target.agentId === state.agentId
-				? currentClaudeRevision(state.agentId).then(fingerprint)
+			return previewCandidate?.target.agentId === state.agentId
+				? currentNamedPaseoRevision(state.agentId).then(fingerprint)
 				: fingerprint();
 		},
 		async deploymentBindingChanged(state) {
@@ -2471,7 +2571,6 @@ export function createWorkloadRuntimeV1(
 			if (
 				!configuration ||
 				configuration.source.kind !== "standard" ||
-				configuration.source.templateId !== "claude" ||
 				!projection ||
 				!/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace)
 			)
@@ -2485,12 +2584,15 @@ export function createWorkloadRuntimeV1(
 					configuration.source,
 					bindingsForAgent(
 						state.agentId,
-						await currentClaudeRevision(state.agentId),
+						await currentNamedPaseoRevision(state.agentId),
 					),
 				);
 				return (
-					(frozen.transport === "paseo-sdk-pod" ||
-						current.transport === "paseo-sdk-pod") &&
+					(frozen.paseoStdioCandidate ||
+						current.paseoStdioCandidate ||
+						(configuration.source.templateId === "claude" &&
+							(frozen.transport === "paseo-sdk-pod" ||
+								current.transport === "paseo-sdk-pod"))) &&
 					!isDeepStrictEqual(frozen, current)
 				);
 			} catch {
@@ -2702,11 +2804,11 @@ export function createWorkloadRuntimeV1(
 			}
 			const source = configuration.source;
 			const scoped =
-				options.claudePaseoCandidate?.target.agentId === state.agentId
-					? options.claudePaseoCandidate
+				previewCandidate?.target.agentId === state.agentId
+					? previewCandidate
 					: undefined;
 			const currentConfigurationRevision = scoped
-				? await currentClaudeRevision(state.agentId)
+				? await currentNamedPaseoRevision(state.agentId)
 				: undefined;
 			const agentBindings = bindingsForAgent(
 				state.agentId,
@@ -2722,6 +2824,12 @@ export function createWorkloadRuntimeV1(
 					: undefined;
 			if (source.kind === "standard" && templateBinding === undefined)
 				throw new WorkloadPreflightRejectedErrorV1();
+			if (
+				scoped &&
+				"driver" in scoped &&
+				(!templateBinding?.paseoStdioCandidate || !candidateKeyless(state))
+			)
+				throw new WorkloadPreflightRejectedErrorV1("model-projection");
 			const request = {
 				schemaVersion: 1 as const,
 				requestId: input.requestId,
@@ -2771,21 +2879,22 @@ export function createWorkloadRuntimeV1(
 					: configuration.source.interactionMode;
 			if (admission.runtimeManifest.interactionMode !== mode)
 				throw new WorkloadPreflightRejectedErrorV1("registry-admission");
+			const claude = options.claudePaseoCandidate;
 			if (
-				scoped &&
+				claude?.target.agentId === state.agentId &&
 				configuration.source.kind === "standard" &&
 				configuration.source.templateId === "claude"
 			) {
 				let valid = false;
 				try {
-					const latestConfigurationRevision = await currentClaudeRevision(
+					const latestConfigurationRevision = await currentNamedPaseoRevision(
 						state.agentId,
 					);
 					const binding =
 						latestConfigurationRevision === undefined
 							? undefined
 							: resolveClaudePaseoCandidateModelBindingV1(
-									scoped,
+									claude,
 									templateModelBindings,
 									{
 										agentId: state.agentId,
@@ -2799,7 +2908,7 @@ export function createWorkloadRuntimeV1(
 						!!declaration &&
 						createHash("sha256")
 							.update(JSON.stringify(declaration))
-							.digest("hex") === scoped.target.browserDeclarationSha256;
+							.digest("hex") === claude.target.browserDeclarationSha256;
 				} catch {}
 				if (!valid)
 					throw new WorkloadPreflightRejectedErrorV1("registry-admission");
@@ -3073,7 +3182,7 @@ export function createWorkloadRuntimeV1(
 					replicas: 1,
 				});
 			await restoreSnapshotProjection(state);
-			const currentConfigurationRevision = await currentClaudeRevision(
+			const currentConfigurationRevision = await currentNamedPaseoRevision(
 				state.agentId,
 			);
 			const adapter = createAdapter(
@@ -3370,13 +3479,46 @@ export function createWorkloadRuntimeV1(
 		async observe(state, reconcileCertificateState) {
 			return observe(state, undefined, true, reconcileCertificateState);
 		},
+		async observeInstalledStdioForOrdinarySession(
+			state,
+			installedBinding,
+			expectedPodUid,
+		) {
+			const capacity = state.verified?.executionCapacity;
+			const policy =
+				capacity &&
+				originalSessionResourcePolicy(
+					options.policy,
+					capacity.resourceConfigurationHash,
+				);
+			if (
+				!installedBinding.paseoStdioCandidate ||
+				state.phase !== "ready" ||
+				!policy ||
+				!verifiedWorkloadCapacityMatchesV1(
+					{ ...options, policy },
+					state,
+					installedBinding,
+				)
+			)
+				return "drifted";
+			// This is only a signed readback of the existing Agent, never a candidate authorization.
+			return observe(
+				state,
+				undefined,
+				false,
+				true,
+				expectedPodUid,
+				installedBinding,
+			);
+		},
 		async observeForDrain(state, browserBinding, expectedPodUid) {
 			return observeForDrain(state, browserBinding, expectedPodUid);
 		},
 		async activateSecrets(state, input) {
 			assertCandidateMaterializationAllowed(state);
 			await restoreSnapshotProjection(state);
-			const currentConfigurationRevision = await currentClaudeRevision(
+			const currentConfigurationRevision = await currentNamedPaseoRevision(
 				state.agentId,
 			);
 			const adapter = createAdapter(
@@ -3536,9 +3678,10 @@ export function createWorkloadRuntimeV1(
 				return;
 			}
 			// 只在本次晋升的短窗口内复用未变化 Pod 的证明；仍核对资源与 HTTP health。
-			const currentConfigurationRevision = await currentClaudeRevision(
-				state.agentId,
-			);
+			const installedStdioReadback = await readReadyStdioWorkload(state);
+			const currentConfigurationRevision = installedStdioReadback
+				? undefined
+				: await currentNamedPaseoRevision(state.agentId);
 			const adapter = createAdapter(
 				undefined,
 				state,
@@ -3546,6 +3689,7 @@ export function createWorkloadRuntimeV1(
 				false,
 				undefined,
 				{
+					installedStdioReadback,
 					reuse(podUid, podResourceVersion) {
 						const age = pass ? performance.now() - pass.passedAt : -1;
 						return (
@@ -3569,8 +3713,16 @@ export function createWorkloadRuntimeV1(
 				},
 				currentConfigurationRevision,
 			);
-			await revalidateCandidateCatalog(state, currentConfigurationRevision);
-			if (!state.identity || !(await observeRecoveryBindings(state)))
+			await revalidateCandidateCatalog(
+				state,
+				currentConfigurationRevision,
+				false,
+				installedStdioReadback,
+			);
+			if (
+				!state.identity ||
+				!(await observeRecoveryBindings(state, installedStdioReadback))
+			)
 				throw new WorkloadKubernetesError("conflict");
 			if (
 				state.phase === "promoting" &&

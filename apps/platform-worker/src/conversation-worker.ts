@@ -3,6 +3,7 @@ import type {
 	ExecutorInstanceMutationV2,
 	ExecutorInstanceStateV2,
 } from "@agent-infra/contracts/runtime";
+import type { RuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import type {
 	ObservabilitySpan,
 	OperationalEvent,
@@ -734,6 +735,9 @@ export function createPlatformConversationWorkerV2(
 						actorId: claim.actorId,
 						principalKind: claim.principal?.kind ?? "user",
 						operation: "browser.handoff",
+						session:
+							(await store.readRuntimeState({ claim }))?.sandboxResource ??
+							undefined,
 					});
 				} catch {
 					return { outcome: "unavailable" };
@@ -1024,6 +1028,11 @@ export function createPlatformConversationWorkerV2(
 					actorId: claim.sandbox.principal.id,
 					principalKind: claim.sandbox.principal.kind,
 					operation: "session.prepare",
+					session: {
+						paseoStdioCandidate: (
+							claim.modelProjection as Partial<RuntimeModelProjectionV4> | null
+						)?.standardTemplateBinding?.paseoStdioCandidate,
+					},
 				});
 			} catch {
 				return;
