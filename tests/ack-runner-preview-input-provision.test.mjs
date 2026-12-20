@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdtempSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -462,7 +469,9 @@ test("observer file conflicts, malformed responses, and unapproved objects fail 
 	const oversize = join(dir, "oversize.json");
 	const linked = join(dir, "linked.json");
 	writeFileSync(file, observerData, { mode: 0o600 });
-	writeFileSync(permissive, observerData, { mode: 0o644 });
+	writeFileSync(permissive, observerData, { mode: 0o600 });
+	chmodSync(permissive, 0o644);
+	assert.equal(statSync(permissive).mode & 0o7777, 0o644);
 	writeFileSync(
 		invalid,
 		observerData.toString().replace(".svc", ".unauthorized.invalid"),
@@ -488,6 +497,7 @@ test("observer file conflicts, malformed responses, and unapproved objects fail 
 			{ message: "PREVIEW_INPUT_PROVISION_FAILED" },
 		);
 		assert.deepEqual(h.trace, ["cluster"]);
+		assert.deepEqual(h.applied(), { allow: false, namespaceApplied: false });
 	}
 	const conflictingAction = harness();
 	await assert.rejects(
