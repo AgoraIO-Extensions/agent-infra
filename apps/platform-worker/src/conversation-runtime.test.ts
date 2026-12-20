@@ -3819,6 +3819,31 @@ it("rejects installation without an independent platform confirmation or deploym
 	}
 });
 
+it("rejects Connection installation over an ordinary Session's read-only status route", async () => {
+	const h = installationHarness();
+	const context = await h.authorize();
+	h.resolver.mockResolvedValue({
+		baseUrl: "http://runtime.test:3003",
+		serviceToken: "synthetic-transport-proof",
+		workerId: "transport",
+		connectionConsumer: h.approved,
+		originalStatusOnly: true,
+	});
+	try {
+		await expect(
+			h.runtime.connectionInstallation.request({
+				execution: h.events(context),
+				authorizationId: "authorization-a",
+				command: "begin",
+			}),
+		).rejects.toThrow();
+		expect(h.installationAuthorize).not.toHaveBeenCalled();
+		expect(h.fetcher).not.toHaveBeenCalled();
+	} finally {
+		await h.runtime.close();
+	}
+});
+
 it("rejects revocation while independent installation confirmation is being resolved", async () => {
 	const h = installationHarness();
 	const grant = await h.authorize();

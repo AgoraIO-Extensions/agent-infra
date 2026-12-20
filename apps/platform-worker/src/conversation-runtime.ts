@@ -2898,8 +2898,7 @@ export function createConversationRuntimeV2(
 					prepared.state.stopPending ||
 					prepared.state.generationIsolation ||
 					prepared.state.runtimeSubmitProtocol !== "v4" ||
-					(sandbox?.paseoStdioCandidate &&
-						prepared.target.originalStatusOnly) ||
+					prepared.target.originalStatusOnly ||
 					!prepared.state.hostSessionRef ||
 					sandbox?.status !== "ready" ||
 					sandbox.desiredState !== "running" ||
