@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { loadPreviewLane } from "./preview-installation.ts";
 import { isPreviewSlot } from "./preview-slot.ts";
+import { updateSlot } from "./preview-slot-writer.ts";
 import type { HelmValues } from "./template-publication-deploy.ts";
 
 // Protected target checks from workflow Spec §10.3. The lane supplies the actual values.
@@ -111,6 +112,7 @@ function guardInstallation(root: string, { namespace, environment }: Target, kub
 		typeof installation.installationId !== "string" || !installation.installationId ||
 		labels?.["agent-infra.agora.io/environment"] !== environment ||
 		labels?.["agent-infra.agora.io/bootstrap-id"] !== installation.installationId) throw error;
+	return uid;
 }
 
 function readScannerPolicy(environmentRoot: string) {
@@ -167,7 +169,7 @@ function refreshScanner(root: string, target: Target, { kubectl }: Clients) {
 	console.log("Updated the scanner engine and ruleset in the Skill admission policy. Commit the change, then deploy.");
 }
 
-function guardPublicationSource(environment: string) {
+function guardManualSource(environment: string, files: readonly string[], error: string) {
 	const deploy = fileURLToPath(new URL(".", import.meta.url));
 	const app = resolve(deploy, "../..");
 	const chart = join(app, "deploy/ack/chart");
@@ -196,16 +198,32 @@ function guardPublicationSource(environment: string) {
 		}
 		const pinned = process.env.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA;
 		if (environment === "prod" && pinned !== undefined && pinned !== sha) throw new Error();
-		for (const file of [
-			"chart/Chart.yaml", "chart/files/publication-deployer.conf", "chart/files/template-publication.mjs",
-			"manual-deploy-ops.ts", "publication-channel.ts", "template-publication-deploy.ts", "template-publication-run.ts",
-		]) {
+		for (const file of files) {
 			const path = join(chart, "..", file);
 			if (!statSync(path).isFile() || realpathSync(path) !== path ||
 				!readFileSync(path).equals(git("cat-file", "blob", `${sha}:deploy/ack/${file}`))) throw new Error();
 		}
 	} catch {
-		throw new OperationError("MANUAL_PUBLICATION_SOURCE_INVALID");
+		throw new OperationError(error);
+	}
+}
+
+function guardPublicationSource(environment: string) {
+	guardManualSource(environment, [
+		"chart/Chart.yaml", "chart/files/publication-deployer.conf", "chart/files/template-publication.mjs",
+		"manual-deploy-ops.ts", "publication-channel.ts", "template-publication-deploy.ts", "template-publication-run.ts",
+	], "MANUAL_PUBLICATION_SOURCE_INVALID");
+}
+
+function reconcileStatus(root: string, target: Target, { kubectl }: Clients) {
+	const namespaceUid = guardInstallation(root, target, kubectl);
+	try {
+		updateSlot("reconcile", target.namespace, target.release, {
+			...process.env,
+			AGENT_INFRA_PREVIEW_NAMESPACE_UID: namespaceUid,
+		});
+	} catch {
+		throw new OperationError("PREVIEW_STATE_UNAVAILABLE", 1);
 	}
 }
 
@@ -263,30 +281,43 @@ function publicationArguments(args: string[]) {
 async function main() {
 	const [command, ...args] = process.argv.slice(2);
 	const publication = command === "publication-status" || command === "publication-resume";
-	if (command !== "test" && command !== "scanner" && !publication) throw new OperationError("MANUAL_DEPLOY_COMMAND_REQUIRED");
+	const reconcile = command === "reconcile-status";
+	if (command !== "test" && command !== "scanner" && !publication && !reconcile) throw new OperationError("MANUAL_DEPLOY_COMMAND_REQUIRED");
 	const { optionArgs, publicationId } = publication ? publicationArguments(args) : { optionArgs: args, publicationId: undefined };
-	const { values } = parseArgs({
+	const { values, tokens } = parseArgs({
 		args: optionArgs, options: { "deployment-root": { type: "string" }, env: { type: "string" } },
+		strict: !reconcile, tokens: true,
 	});
 	const { env } = values;
+	if (reconcile && (env !== "p1" || !values["deployment-root"] || tokens.length !== 2 ||
+		tokens.some(token => token.kind !== "option" || !["deployment-root", "env"].includes(token.name))))
+		throw new OperationError("MANUAL_RECONCILE_USAGE");
 	if (!values["deployment-root"] || (env !== "prod" && !isPreviewSlot(env)))
 		throw new OperationError("MANUAL_DEPLOY_TARGET_REQUIRED");
 	const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
 	if (!kubeconfig) throw new OperationError("MANUAL_DEPLOY_KUBECONFIG_REQUIRED");
 	const root = realpathSync(values["deployment-root"]);
 	const target = readTarget(root, env, kubeconfig, process.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE);
-	if (publication) {
+	if (publication || reconcile) {
 		delete process.env.ACTIONS_RESULTS_URL;
 		delete process.env.ACTIONS_RUNTIME_TOKEN;
 		delete process.env.ACTIONS_RUNTIME_URL;
+	}
+	if (publication) {
 		delete process.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
 		delete process.env.AGENT_INFRA_PRODUCTION_IDENTITY;
 		if (env === "p1") guardPublicationSource(env);
 	}
+	if (reconcile) guardManualSource(env, [
+		"chart/Chart.yaml", "manual-deploy-ops.ts", "preview-installation.ts",
+		"preview-slot.ts", "preview-slot-writer.ts", "preview-status.ts",
+	], "MANUAL_RECONCILE_SOURCE_INVALID");
 	const clients = commandClients(kubeconfig);
 	guardCluster(target, clients);
 	if (command === "scanner") {
 		refreshScanner(root, target, clients);
+	} else if (reconcile) {
+		reconcileStatus(root, target, clients);
 	} else if (publication) {
 		guardInstallation(root, target, clients.kubectl);
 		await manualPublication(command === "publication-status" ? "status" : "activate", publicationId, kubeconfig, target, clients.helm);
