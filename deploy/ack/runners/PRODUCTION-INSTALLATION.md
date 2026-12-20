@@ -1,0 +1,28 @@
+# Runner 生产授权安装接线
+
+正式安装入口先核验集群 UID、安装身份和上下文，再调用
+[installProductionFromDeployment](production-installation.ts)。调用端传入已选部署根、同一端点的 kubeconfig、
+已核验 UID 和所选发布的环境。传入的受保护客户端提供 kubectl、Helm、取消信号以及目标和部署数据复核。
+部署数据复核涵盖当前获准检出，包括渲染器会使用的配置、材料和目录源。
+
+`AGENT_INFRA_CHART_DIR`、`AGENT_INFRA_PRODUCTION_EXECUTOR_SHA` 核对工具检出。可选的
+`AGENT_INFRA_EVALUATION_RENDERER_MODULE` 必须指向该检出的原模块。
+`AGENT_INFRA_SOURCE_WORKTREE`、`AGENT_INFRA_RELEASE_FILE` 核对所选业务 App 和私有发布文件。
+三个动作都用原受保护加载器在本次私有工作目录准备渲染器。目录随动作结束或失败清理。
+
+- `production-caches` 选择生产 lane 的历史位置，使用获准工作负载候选和留存历史授权 ImageCache。
+- `production-workloads` 使用同一候选和历史接管契约。普通历史取证与服务端干跑使用原生工具与调用端核验的同一
+  kubeconfig。运行进程固定 `PATH`，使用 `KUBECTL_KUBERC=false`，移除会改变客户端目标的环境覆盖。
+  旧入口选择的 Helm 历史位置须与 lane 的同次选择一致。
+- `production-secrets` 使用专用 Helm 历史和已批准的 `.secrets/prod/secrets.json`。唯一注册表读取例外取自
+  lane 的 `standardTemplateRegistry.credentialsSecretRef.name`。该动作只加载选定的值渲染器。
+
+目标、部署输入或来源发生变化时停止继续安装。原步骤保留具体拒绝证明，以及按具名绑定、UID、resourceVersion
+和本次授权标记进行的核查与撤权。来源漂移后，只有目标仍核验成功的本次绑定收尾可继续。未知写入不会重放。
+原始响应、合成或真实材料都留在调用内。正式 CLI 接线和现场安装另行交付。
+
+```sh
+node --test --test-reporter=tap tests/ack-runner-production-installation.test.mjs
+```
+
+本地专项使用合成输入、真实 Helm 模板与受限命令替身。
