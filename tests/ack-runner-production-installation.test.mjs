@@ -657,6 +657,107 @@ test("bound target failure stays fatal after a transient check error", async (t)
 	assert.deepEqual(target.writes, []);
 });
 
+for (const [action, fault, expectedError] of [
+	["production-caches", "source", "SOURCE_CHANGED"],
+	["production-workloads", "source", "SOURCE_CHANGED"],
+	["production-secrets", "source", "SOURCE_CHANGED"],
+	["production-secrets", "foreign-attempt", "SOURCE_CHANGED"],
+	["production-workloads", "target", "TARGET_CHANGED"],
+	["production-caches", "cancel", "INTERRUPTED"],
+]) {
+	test(`${action} checks recovery evidence with ${fault} change on confirmation`, {
+		skip: !hasHelm,
+	}, async (t) => {
+		const testcase = settings(t);
+		const target = client(testcase, action, "unknown");
+		const controller = new AbortController();
+		target.io.signal = controller.signal;
+		const call = target.io.kubectl;
+		let confirmation;
+		target.io.kubectl = async (args, input) => {
+			const result = await call(args, input);
+			if (
+				target.fresh() &&
+				args.includes("get") &&
+				args.some((value) => /rolebinding$/iu.test(value))
+			) {
+				assert.equal(result.status, 0);
+				confirmation = target.commands.length;
+				if (fault === "target") {
+					target.io.requireTargetUnchanged = () => {
+						throw Error(fixture);
+					};
+				} else if (fault === "cancel") {
+					controller.abort(Error(fixture));
+				} else {
+					write(testcase.valuesPath, { changed: true });
+					if (fault === "foreign-attempt") {
+						const live = target.fresh();
+						const [key] = Object.keys(live.metadata.annotations);
+						live.metadata.annotations[key] = "different-attempt";
+						return ok(live);
+					}
+				}
+			}
+			return result;
+		};
+		await assert.rejects(
+			installProductionFromDeployment(action, testcase.selection, target.io),
+			{
+				message: "RUNNER_PRODUCTION_INSTALLATION_" + expectedError,
+			},
+		);
+		assert.equal(target.checks.recovery, 1);
+		assert.equal(target.writes.filter((step) => step === "grant").length, 1);
+		assert(target.commands[confirmation - 1].includes("get"));
+		assert.deepEqual(
+			target.commands.slice(confirmation).map((args) => args[0]),
+			fault === "source" ? ["delete"] : [],
+		);
+		assert.equal(target.writes.includes("retract"), fault === "source");
+		assert.equal(target.fresh() === undefined, fault === "source");
+	});
+}
+
+test("production-secrets retracts this grant when a tool dependency changes during final readback", {
+	skip: !hasHelm,
+}, async (t) => {
+	const testcase = settings(t);
+	const target = client(testcase, "production-secrets");
+	const call = target.io.kubectl;
+	let changedAt;
+	target.io.kubectl = async (args, input) => {
+		const result = await call(args, input);
+		if (
+			target.fresh() &&
+			args.includes("get") &&
+			args.includes("ValidatingAdmissionPolicy")
+		) {
+			assert.equal(result.status, 0);
+			changedAt = target.commands.length;
+			write(join(testcase.tools, "node_modules/yaml/package.json"), {});
+		}
+		return result;
+	};
+	await assert.rejects(
+		installProductionFromDeployment(
+			"production-secrets",
+			testcase.selection,
+			target.io,
+		),
+		{
+			message: "RUNNER_PRODUCTION_INSTALLATION_SOURCE_CHANGED",
+		},
+	);
+	assert.equal(target.writes.filter((step) => step === "grant").length, 1);
+	assert.deepEqual(
+		target.commands.slice(changedAt).map((args) => args[0]),
+		["delete"],
+	);
+	assert.equal(target.writes.at(-1), "retract");
+	assert.equal(target.fresh(), undefined);
+});
+
 test("cancellation before installation runs no bound command and emits a fixed error", async (t) => {
 	const testcase = settings(t);
 	const target = client(testcase, "production-secrets");

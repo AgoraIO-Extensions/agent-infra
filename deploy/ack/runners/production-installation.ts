@@ -189,27 +189,33 @@ export async function installProductionFromDeployment(
 		try {
 			await setImmediate();
 			requireCurrent();
-			const guarded = async <T>(execute: () => Promise<T>, tools = false) => {
+			const guarded = async <T>(execute: () => Promise<T>, verify = requireCurrent) => {
 				await setImmediate();
-				requireCurrent(tools);
+				verify();
 				try { return await execute(); } finally {
 					await setImmediate();
-					requireCurrent(tools);
+					verify();
+				}
+			};
+			const verifyRecovery = () => {
+				try {
+					requireCurrent(action === "production-secrets");
+				} catch (error) {
+					if (!(error instanceof Error && error.message === changed)) throw error;
+					// Source drift still fails the install. Preserve the named response so the
+					// installer can verify this attempt and withdraw it on the same target.
+					checkTarget();
 				}
 			};
 			const kubectl: SecretIO["kubectl"] = async (args, input) => {
 				const command = args[0]?.startsWith("--request-timeout=") ? args.slice(1) : args;
-				if (sourceChanged && recovery(action, command, input, attempted)) {
-					checkTarget();
-					const result = await io.kubectl(args, input);
-					checkTarget();
-					return result;
-				}
+				if (recovery(action, command, input, attempted))
+					return guarded(() => io.kubectl(args, input), verifyRecovery);
 				const granting = grantAttempt(action, command, input);
 				return guarded(() => {
 					attempted ||= granting;
 					return io.kubectl(args, input);
-				}, granting);
+				}, () => requireCurrent(granting || (attempted && action === "production-secrets")));
 			};
 			const commands = {
 				kubectl,
