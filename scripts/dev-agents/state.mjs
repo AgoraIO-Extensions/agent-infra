@@ -1728,11 +1728,17 @@ function writeEventChecks(dir, session, checks, now, { staged = false } = {}) {
 const current = (now) => (item) =>
 	!item.expiresAt || Date.parse(item.expiresAt) > now.getTime();
 
-function eventNoticeCurrent(check, issue, session, blocker, owners) {
+function currentEventWait(check, issue, session, blocker, owners) {
 	return (
 		eventCheckSchedule(blocker)?.registration === check.registration &&
 		blocker.waiting?.includes(issue) &&
-		owners[issue]?.session === session &&
+		owners[issue]?.session === session
+	);
+}
+
+function eventNoticeCurrent(check, issue, session, blocker, owners) {
+	return (
+		currentEventWait(check, issue, session, blocker, owners) &&
 		Object.hasOwn(check.owners, issue) &&
 		ownershipStamp(owners[issue]) === check.owners[issue]
 	);
@@ -1871,13 +1877,16 @@ function activeInboxEntries(inbox, session, dir, now) {
 		proofs ??= noticeVersionProofs(dir, now);
 		const issues = notice.issues.filter((issue) => {
 			if (proofs.has(forwardedShareId(session, notice, issue))) return false;
-			if (notice.state === "event-reminder" && check.reviewed?.[issue])
+			if (!currentEventWait(check, issue, session, blocker, owners))
 				return false;
-			return notice.eventTransfer
-				? eventCheckSchedule(blocker)?.registration === check.registration &&
-						blocker.waiting?.includes(issue) &&
-						owners[issue]?.session === session
-				: eventNoticeCurrent(check, issue, session, blocker, owners);
+			if (notice.eventTransfer) return true;
+			if (!Object.hasOwn(check.owners, issue) || check.reviewed?.[issue])
+				return false;
+			if (notice.state === "event-reminder")
+				return ownershipStamp(owners[issue]) === check.owners[issue];
+			// An unread original can still reach its session after a failed
+			// handoff and return. A successful forward already hid that share.
+			return !check.received?.[issue];
 		});
 		return issues.length > 0 ? eventNoticeWithIssues(notice, issues) : null;
 	};
@@ -2641,7 +2650,6 @@ function transferEventNotice(from, item, check, session, scope, dir, now) {
 	const blocker = readJson(blockerPath(dir, check.key), null);
 	if (eventCheckSchedule(blocker)?.registration !== check.registration)
 		return [];
-	const path = noticePath(dir, session);
 	return withLock(dir, `notices-${session}`, () => {
 		const owners = readOwners({ dir });
 		const owned = (issue) =>
@@ -2673,9 +2681,8 @@ function transferEventNotice(from, item, check, session, scope, dir, now) {
 		const previous = inbox.notices.find(
 			(notice) => notice.key === key && current(now)(notice),
 		);
-		const waiting = [
-			...new Set([...(previous?.issues ?? []).filter(owned), ...pending]),
-		];
+		// The old share can still be waiting for an outgoing handoff.
+		const waiting = [...new Set([...(previous?.issues ?? []), ...pending])];
 		const notice = eventNoticeWithIssues(item, waiting);
 		delete notice.eventCheckId;
 		const transferred = {
@@ -2872,13 +2879,19 @@ function commitNoticeTake(inbox, unread, delivered, session, dir, now) {
 	const path = noticePath(dir, session);
 	const contents = `${JSON.stringify(unread, null, 2)}\n`;
 	let received = false;
+	let owners;
 	for (const notice of delivered) {
 		if (notice.state !== "check" || !notice.eventCheckId) continue;
 		const row = inbox.eventChecks.find(
 			(check) => check.id === notice.eventCheckId,
 		);
 		row.received ??= {};
-		for (const issue of notice.issues) row.received[issue] = now.toISOString();
+		owners ??= readOwners({ dir });
+		for (const issue of notice.issues) {
+			row.received[issue] = now.toISOString();
+			if (owners[issue]?.session === session)
+				row.owners[issue] = ownershipStamp(owners[issue]);
+		}
 		received = true;
 	}
 	if (!received) {

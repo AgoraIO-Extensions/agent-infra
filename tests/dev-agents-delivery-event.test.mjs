@@ -2214,16 +2214,18 @@ test("only the live copy of an ordinary notice follows successive handoffs", asy
 });
 
 test("a natural review already transferred follows only its live copy", async (t) => {
-	for (const [failure, successor, received] of [
+	for (const [failure, successor, received, hook = "Stop"] of [
 		["source", "third", true],
 		["source", "third", false],
 		["source", "original", true],
 		["source", "original", false],
 		["target", "third", false],
+		["target", "original", false],
+		["target", "original", false, "tool"],
 		["none", "third", true],
 	]) {
 		await t.test(
-			`${failure}, ${successor}, ${received ? "received" : "unread"}`,
+			`${failure}, ${successor}, ${received ? "received" : "unread"}, ${hook}`,
 			async (t) => {
 				const h = setup(t);
 				const third = "55555555-5555-4555-8555-555555555555";
@@ -2262,16 +2264,127 @@ test("a natural review already transferred follows only its live copy", async (t
 					);
 				h.world.issues[42] = issue(OTHER, destination);
 				own(42, destination, { dir: h.dir, now: h.now, force: true });
+				const read = (receipt) =>
+					toolInbox(destination, OWNER, {
+						dir: h.dir,
+						now: h.now,
+						receive: true,
+						receipt,
+					});
+				const recovered = failure === "target" && successor === "original";
+				if (hook === "tool") {
+					const batch = read();
+					assert.match(batch, /等待样本/);
+					const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+					const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+					assert.ok(inner && tail);
+					assert.equal(read(`${inner} ${tail}`), "");
+				}
 				const early = takeNotices(destination, { dir: h.dir, now: h.now });
+				if (recovered) {
+					const check = () =>
+						readEventChecks(destination, { dir: h.dir, now: h.now }).find(
+							({ key }) => key === "one-check",
+						);
+					assert.ok(check().received[42]);
+					assert.equal(check().reviewed?.[42], undefined);
+					openBlocker("one-check", {
+						agent: "main",
+						issue: 42,
+						session: destination,
+						wait: "event",
+						conclusion: "等待样本",
+						dir: h.dir,
+						now: h.now,
+					});
+					assert.ok(check().reviewed[42]);
+				}
 				await h.round(new Date(h.now.getTime() + 1000));
 				const late = takeNotices(destination, { dir: h.dir, now: h.now });
 				assert.equal(
-					[...early, ...late].filter(({ key }) =>
-						key.startsWith("event-transfer-"),
+					[...early, ...late].filter(
+						({ key }) =>
+							key === "check-one-check" || key.startsWith("event-transfer-"),
 					).length,
-					received ? 0 : 1,
+					received || hook === "tool" ? 0 : 1,
+					JSON.stringify({ early, late }),
 				);
 			},
 		);
 	}
+});
+
+test("a new share of the same review preserves a pending handoff", async (t) => {
+	const h = setup(t);
+	const third = "55555555-5555-4555-8555-555555555555";
+	for (const id of [OTHER, third])
+		h.world.sessions[id] = { mtimeMs: h.now.getTime() - HOUR };
+	for (const issue of [42, 43])
+		openBlocker("shared-check", {
+			agent: "main",
+			issue,
+			wait: "event",
+			conclusion: "等待样本",
+			checkAt: h.now.toISOString(),
+			dir: h.dir,
+			now: h.now,
+		});
+	await h.round(h.now);
+	const handoff = (number, from, to) => {
+		h.world.issues[number] = issue(from, to);
+		return own(number, to, { dir: h.dir, now: h.now, force: true });
+	};
+	assert.equal(handoff(42, OWNER, OTHER).moved, 1);
+	const obstacle = join(h.dir, "notices", `${third}.json.${process.pid}.tmp`);
+	mkdirSync(obstacle);
+	assert.ok(handoff(42, OTHER, third).moveError);
+	rmSync(obstacle, { recursive: true });
+	assert.equal(handoff(43, OWNER, OTHER).moved, 1);
+	const read = (session) =>
+		takeNotices(session, { dir: h.dir, now: h.now })
+			.filter(({ key }) => key.startsWith("event-transfer-"))
+			.flatMap(({ issues }) => issues);
+	assert.deepEqual(read(OTHER), [43]);
+	await h.round(new Date(h.now.getTime() + 1000));
+	assert.deepEqual(read(third), [42]);
+	await h.round(new Date(h.now.getTime() + 2000));
+	assert.deepEqual(read(third), []);
+});
+
+test("unknown transfer evidence keeps the source until the ledger can be read", (t) => {
+	const h = setup(t);
+	const key = "notify|33333333-3333-4333-8333-333333333333|#42|unknown";
+	addNotice(
+		OWNER,
+		{ key, state: "notify", text: "已转交通知", issues: [42] },
+		{ dir: h.dir, now: h.now },
+	);
+	const sourceWrite = join(
+		h.dir,
+		"notices",
+		`${OWNER}.json.${process.pid}.tmp`,
+	);
+	mkdirSync(sourceWrite);
+	assert.ok(own(42, OTHER, { dir: h.dir, now: h.now, force: true }).moveError);
+	rmSync(sourceWrite, { recursive: true });
+	assert.ok(
+		takeNotices(OTHER, { dir: h.dir, now: h.now }).some(
+			(notice) => notice.key === key,
+		),
+	);
+	own(42, OWNER, { dir: h.dir, now: h.now, force: true });
+	const ledger = join(h.dir, "notice-transfers", `${OTHER}.json`);
+	const contents = readFileSync(ledger, "utf8");
+	writeFileSync(ledger, "{");
+	const stop = () =>
+		takeNotices(OWNER, { dir: h.dir, now: h.now, ending: true });
+	assert.throws(
+		() => toolInbox(OWNER, OWNER, { dir: h.dir, now: h.now, receive: true }),
+		SyntaxError,
+	);
+	assert.throws(stop, SyntaxError);
+	assert.ok(h.notices(OWNER).some((notice) => notice.key === key));
+	writeFileSync(ledger, contents);
+	assert.deepEqual(stop(), []);
+	assert.equal(h.notices(OWNER).length, 0);
 });
