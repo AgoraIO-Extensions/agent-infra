@@ -420,6 +420,7 @@ async function driver(
 		authorizeModelAction?: SessionRuntimeDriverOptions["authorizeModelAction"];
 		sandboxReferences?: boolean;
 		completionStatus?: SessionRuntimeDriverOptions["completionStatus"];
+		supportsInput?: SessionRuntimeDriverOptions["supportsInput"];
 	} = {},
 ): Promise<SessionRuntimeDriver> {
 	return SessionRuntimeDriver.open({
@@ -930,6 +931,15 @@ it.each([
 			await expect(runtime.execute(selected)).rejects.toMatchObject({
 				code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
 			});
+			await expect(
+				runtime.execute({
+					...command([]),
+					executionId: "unselected-slash",
+					operationId: "unselected-slash",
+					nativeSessionRef,
+					input: selected.input,
+				}),
+			).rejects.toMatchObject({ code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE" });
 			const result = await runtime.execute(selected, {
 				nativeSkill: authority,
 			});
