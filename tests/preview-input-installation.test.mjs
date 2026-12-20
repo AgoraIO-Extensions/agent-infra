@@ -1729,9 +1729,9 @@ test("the original installer migrates exact old sampling guards and bootstrap ru
 	assert.equal(writes.length, start + 3);
 });
 
-test("p2 and p5 install isolated grants, route admission and retain publisher-owned payloads", async () => {
+test("p2, p3 and p5 install isolated grants, route admission and retain publisher-owned payloads", async () => {
 	const { installPreviewInputs } = await import(entry);
-	for (const slot of ["p2", "p5"]) {
+	for (const slot of ["p2", "p3", "p5"]) {
 		const { io, target, writes, objects, save, allowed } = await fixture(slot);
 		const other = slot === "p2" ? "p5" : "p2";
 		const plan = installPreviewInputs("plan", target, io);
@@ -1751,7 +1751,20 @@ test("p2 and p5 install isolated grants, route admission and retain publisher-ow
 				}),
 				true,
 			);
+			for (const [principal, name] of [
+				[published, agentName],
+				[deployed, `agent-infra-preview-${other}-agent-workload-eci`],
+			])
+				assert.equal(
+					allowed(principal, { group: admission, resource, name, verb: "get" }),
+					false,
+				);
 			for (const principal of [published, deployed]) {
+				for (const verb of ["list", "watch"])
+					assert.equal(
+						allowed(principal, { group: admission, resource, verb }),
+						false,
+					);
 				for (const verb of ["create", "update", "patch", "delete"]) {
 					assert.equal(
 						allowed(principal, {

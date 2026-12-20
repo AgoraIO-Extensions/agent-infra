@@ -256,7 +256,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	assert(!expiredCandidateScopeSha256 || withdrawing || pending, withdrawalError);
 	if (pendingAdoption && !withdrawing)
 		await freshScope(pendingAdoption.plan);
-	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, chart, work, env, kube);
+	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot, namespaceUid }, chart, work, env, kube);
 	const live = JSON.parse(kube(["get", "ingress", ...namespaceArgs, "-o", "json"]));
 	assert(Array.isArray(live.items) && live.items.every((object: any) => object.metadata.namespace === namespace &&
 		(object.spec?.rules ?? []).every((rule: any) => !productionHosts.includes(rule.host)) &&

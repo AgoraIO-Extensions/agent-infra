@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 import { readPlatformSessionAdmissionV1, renderedWorkloadPlacementV1 } from "./networkpolicy-enforcement.mjs";
-import { agentAdmissionKinds, agentAdmissionResources, p2AgentAdmissionName, p2OwnsAgentAdmission } from "./preview-agent-admission.ts";
+import { agentAdmissionDefaults, agentAdmissionKinds, agentAdmissionResources, agentAdmissionSlots, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
 import { previewChartDocuments } from "./preview-chart.ts";
 import { isPreviewInputStorageClass, previewInputRepositoryHost } from "./preview-input-installation.ts";
 import { previewReplacementRecord } from "./preview-replacement.ts";
@@ -84,7 +84,7 @@ function request(input: unknown): Request {
 	keys(value, ["slot", "executorSha", "sourceSha", "privateSha", "namespaceUid", "installationId", "branch", "prepareAttempt",
 		...(Object.hasOwn(value, "admission") ? ["admission"] : [])]);
 	assert(Object.values(value).every(field => typeof field === "string") && isPreviewSlot(value.slot) && value.slot !== "p1" &&
-		(value.admission === undefined || (value.admission === "agent" && value.slot === "p2")) &&
+		(value.admission === undefined || (value.admission === "agent" && isAgentAdmissionSlot(value.slot))) &&
 		sha.test(value.executorSha) && sha.test(value.sourceSha) && sha.test(value.privateSha) &&
 		uid.test(value.namespaceUid) && uid.test(value.installationId) &&
 		/^[1-9][0-9]{0,15}\/[1-9][0-9]{0,8}$/u.test(value.prepareAttempt), "SESSION_ECI_INPUT_INVALID");
@@ -154,7 +154,8 @@ function verifyAgentPair(objects: Admission[], desired: Admission[]) {
 		"SESSION_ECI_OBJECT_UNOWNED");
 }
 
-function renderAgentAdmission(overlays: unknown[], work: string, helm: (args: string[]) => string, kubeVersion: string) {
+function renderAgentAdmission(slot: PreviewSlot, overlays: unknown[], work: string, helm: (args: string[]) => string, kubeVersion: string) {
+	const namespace = previewNamespace(slot);
 	const projection = join(work, "agent-admission");
 	mkdirSync(join(projection, "templates"), { recursive: true });
 	for (const name of ["Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/agent-workload-eci.yaml"])
@@ -182,14 +183,14 @@ data:
 `);
 	const files = overlays.flatMap((overlay, index) => {
 		const values = record(overlay);
-		assert((values.workloadNamespace === undefined || values.workloadNamespace === "" || values.workloadNamespace === previewNamespace("p2")) &&
+		assert((values.workloadNamespace === undefined || values.workloadNamespace === "" || values.workloadNamespace === namespace) &&
 			!values.bootstrap?.databaseOnly, "SESSION_ECI_PLACEMENT_INVALID");
 		const file = join(work, "agent-values-" + index + ".json");
 		writeFileSync(file, JSON.stringify(values), { flag: "wx", mode: 0o600 });
 		return ["-f", file];
 	});
-	const namespace = previewNamespace("p2");
-	const args = ["template", "agent-infra", projection, "-n", namespace, "--kube-version", kubeVersion, ...files];
+	const args = ["template", "agent-infra", projection, "-n", namespace, "--kube-version", kubeVersion,
+		...agentAdmissionDefaults(slot, projection), ...files];
 	const ownership = previewChartDocuments(helm(args), namespace);
 	assert(ownership.length === 1 && ownership[0]?.kind === "ConfigMap" &&
 		ownership[0].metadata.name === "preview-agent-admission-ownership" &&
@@ -202,11 +203,11 @@ data:
 	assert(objects.length === agentAdmissionKinds.length && agentAdmissionKinds.every((kind, index) => {
 		const object = objects[index];
 		return object?.kind === kind && object.apiVersion === apiVersion &&
-			object.metadata.name === p2AgentAdmissionName && object.metadata.namespace === undefined;
+			object.metadata.name === namespace + "-agent-workload-eci" && object.metadata.namespace === undefined;
 	}), "SESSION_ECI_TEMPLATE_INVALID");
 	for (const object of objects) {
 		object.metadata.labels = { ...object.metadata.labels, [managedBy]: manager };
-		object.metadata.annotations = { [key + "p2-platform"]: "p2" };
+		object.metadata.annotations = { [key + slot + "-platform"]: slot };
 	}
 	return { worker: "", objects };
 }
@@ -508,7 +509,7 @@ function livePair(kube: Kube, input: Request, worker: string, desired: Admission
 			digest.test(annotations[ownerPlanKey] ?? ""), "SESSION_ECI_OBJECT_UNOWNED");
 		keys(annotations, [key + input.slot + "-platform", installationKey, namespaceUidKey, ownerPlanKey]);
 		if (input.admission === "agent")
-			assert(p2OwnsAgentAdmission(meta, { namespaceUid: annotations[namespaceUidKey]!, installationId: input.installationId }),
+			assert(ownsAgentAdmission(meta, { slot: input.slot, namespaceUid: annotations[namespaceUidKey]!, installationId: input.installationId }),
 				"SESSION_ECI_OBJECT_UNOWNED");
 		revision(meta);
 		return object;
@@ -536,7 +537,7 @@ function recognizedAdmissionMutation(action: string | undefined, endpoint: strin
 		if (action === "create") return endpoint === admissionEndpoint(resource);
 		if (action !== "replace") return false;
 		if (agentAdmissionResources.some(agentResource => resource === agentResource))
-			return endpoint === admissionEndpoint(resource, p2AgentAdmissionName);
+			return agentAdmissionSlots.some(slot => endpoint === admissionEndpoint(resource, previewNamespace(slot) + "-agent-workload-eci"));
 		return (["p2", "p3", "p4", "p5"] as const).some(slot =>
 			endpoint === admissionEndpoint(resource, previewNamespace(slot) + "-session-eci"));
 	});
@@ -736,7 +737,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 	try {
 		const render = (params: string[]) => run("helm", params);
 		const { worker, objects } = input.admission === "agent"
-			? renderAgentAdmission(source.overlays, work, render, kubeVersion)
+			? renderAgentAdmission(input.slot, source.overlays, work, render, kubeVersion)
 			: renderSessionAdmission(input.slot, source.overlays, work, render, kubeVersion);
 		const definitions = hash(JSON.stringify(objects));
 		if (plan) {

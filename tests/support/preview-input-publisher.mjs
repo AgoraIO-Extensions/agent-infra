@@ -105,6 +105,9 @@ export function publisher(t, slot, command) {
 				namespace: {
 					name: installation.namespace,
 					uid: installation.installationId,
+					...(slot === "p3" && {
+						platformAgentAdmissionSha256: "a".repeat(64),
+					}),
 				},
 				enforcer: {
 					runtime: "eci",

@@ -21,7 +21,7 @@ import { parseAllDocuments } from "yaml";
 import { directWorkerBindings, equivalentWorkerFile, supportedWorkerMountHelper, workerNetworkObservationSources } from "./worker-network-source.ts";
 import { fail, instant, namePattern, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
-import { p2AgentAdmissionTarget, p2AgentNamespace, p2OwnsAgentAdmission } from "./preview-agent-admission.ts";
+import { agentAdmissionInstallationSha256, agentAdmissionTarget, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
 import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
@@ -474,15 +474,16 @@ function verifyRolloutFileStorage(target, recovery, namespace, kubectl) {
 	}
 }
 
-function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
+function renderedWorkers(renderedManifest, namespace, rollout = false) {
 	const documents = renderedDocuments(renderedManifest);
+	const p3 = platformPreviewSlot(namespace) === "p3";
 	const workers = documents.filter(
 		(item) =>
 			item.kind === "Deployment" &&
 			item.spec?.template?.metadata?.labels?.["app.kubernetes.io/component"] ===
 				"platform-worker",
 	);
-	if (rollout) {
+	if (rollout || p3) {
 		if (documents.some(doc => doc.metadata?.namespace && doc.metadata.namespace !== namespace))
 			fail("RENDERED_MANIFEST_INVALID");
 		rolloutFileStorageSecrets(documents, namespace);
@@ -490,13 +491,21 @@ function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
 		// carry the release namespace in their names.
 		for (const doc of documents) {
 			if (!/^(?:Mutating|Validating)AdmissionPolicy(?:Binding)?$/.test(doc.kind)) continue;
-			const name = doc.metadata?.name;
-			const suffix = ["-session-eci", "-agent-workload-eci", "-session-network-compute"].find(end => name?.endsWith(end));
-			if (suffix && name !== namespace + suffix) fail("RENDERED_MANIFEST_INVALID");
+			for (const name of [doc.metadata?.name, ...(p3 ? [doc.spec?.policyName] : [])]) {
+				const suffix = ["-session-eci", "-agent-workload-eci", "-session-network-compute"].find(end => name?.endsWith(end));
+				if (suffix && name !== namespace + suffix) fail("RENDERED_MANIFEST_INVALID");
+			}
 		}
-		if (workers.length === 0 && databaseBootstrap(documents)) return { namespace, documents, requiredComputes: [] };
-		if (workers[0]?.metadata?.name !== "agent-infra-worker") fail("RENDERED_MANIFEST_INVALID");
+		if (workers.length && workers[0].metadata?.name !== "agent-infra-worker") fail("RENDERED_MANIFEST_INVALID");
+		if (p3 && documents.filter(doc => doc.kind === "Deployment" && doc.metadata?.name === "agent-infra-worker").length !== workers.length)
+			fail("RENDERED_MANIFEST_INVALID");
 	}
+	return { documents, workers };
+}
+
+function renderedRolloutTarget(renderedManifest, namespace, rollout = false) {
+	const { documents, workers } = renderedWorkers(renderedManifest, namespace, rollout);
+	if (rollout && workers.length === 0 && databaseBootstrap(documents)) return { namespace, documents, requiredComputes: [] };
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
 	const { placement, maintenancePlacement, sessionPlacement } = workerComputePlacementV1(workers[0].spec.template.spec);
 	const computes = {
@@ -535,27 +544,34 @@ function normalizedAdmissionSpec(object) {
 	return spec;
 }
 
-export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubectl, p2External = false) {
-	if (p2External && namespace !== p2AgentNamespace) fail("AGENT_ADMISSION_UNPROVEN");
-	if (namespace !== previewPlatformNamespace && !p2External) return undefined;
+export function verifyAgentAdmissionSlot(namespace, slot) {
+	const target = platformPreviewSlot(namespace);
+	if (slot !== undefined && (!isAgentAdmissionSlot(slot) || slot !== target))
+		fail("AGENT_ADMISSION_UNPROVEN");
+	return target;
+}
+
+export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubectl, externalSlot) {
+	const p3 = verifyAgentAdmissionSlot(namespace, externalSlot) === "p3";
+	if (namespace !== previewPlatformNamespace && !externalSlot && !p3) return undefined;
 	const name = namespace + "-agent-workload-eci";
-	const documents = renderedDocuments(renderedManifest);
-	// p1 reserves this pair for the platform even when the values overlay is missing.
+	const { documents, workers } = renderedWorkers(renderedManifest, namespace);
+	// The release must not also install the externally managed pair.
 	if (documents.some((doc) =>
 		(doc.kind === "ValidatingAdmissionPolicy" && doc.metadata?.name === name) ||
 		(doc.kind === "ValidatingAdmissionPolicyBinding" &&
 			(doc.metadata?.name === name || doc.spec?.policyName === name))
 	)) fail("AGENT_ADMISSION_UNPROVEN");
-	const workers = documents.filter((doc) => doc.kind === "Deployment" &&
-		doc.spec?.template?.metadata?.labels?.["app.kubernetes.io/component"] === "platform-worker");
-	if (!p2External && workers.length === 0) return undefined;
+	if (!externalSlot && workers.length === 0) return undefined;
 	if (workers.length !== 1) fail("RENDERED_MANIFEST_INVALID");
 	const { placement } = workerComputePlacementV1(workers[0].spec.template.spec);
-	if (p2External && (!placement || (placement.compute ?? "eci") !== "eci")) fail("AGENT_ADMISSION_UNPROVEN");
+	if (p3 && placement && !externalSlot) fail("AGENT_ADMISSION_UNPROVEN");
+	if (externalSlot && (!placement || (placement.compute ?? "eci") !== "eci")) fail("AGENT_ADMISSION_UNPROVEN");
 	if (!placement) return undefined;
 
 	try {
-		const target = p2External ? p2AgentAdmissionTarget(kubectl, "AGENT_ADMISSION_UNPROVEN") : undefined;
+		const target = externalSlot ? agentAdmissionTarget(externalSlot, kubectl, "AGENT_ADMISSION_UNPROVEN") : undefined;
+		const installed = new Map();
 		const expected = renderedDocuments(execFileSync("helm", [
 			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
 			"--namespace", namespace, "--kube-version", "1.36.0",
@@ -572,11 +588,13 @@ export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubect
 			if (!desired || live?.kind !== kind || live.apiVersion !== desired.apiVersion ||
 				metadata?.name !== name || metadata.namespace || metadata.deletionTimestamp ||
 				metadata.annotations?.["meta.helm.sh/release-namespace"] !== undefined ||
-				!(target ? p2OwnsAgentAdmission(metadata, target) : previewPlatformOwnsAdmission(metadata)) ||
+				!(target ? ownsAgentAdmission(metadata, target) : previewPlatformOwnsAdmission(metadata)) ||
 				!same(normalizedAdmissionSpec(desired), normalizedAdmissionSpec(live)))
 				fail("AGENT_ADMISSION_UNPROVEN");
+			if (p3) installed.set(kind, metadata);
 		}
-		return { policy: name, binding: name, architecture: placement.architecture };
+		return { policy: name, binding: name, architecture: placement.architecture,
+			...(p3 && { installationSha256: agentAdmissionInstallationSha256(target, installed, "AGENT_ADMISSION_UNPROVEN") }) };
 	} catch {
 		fail("AGENT_ADMISSION_UNPROVEN");
 	}
@@ -1288,6 +1306,11 @@ function workerSelectors(rendered) {
 	return { podLabels, selectors };
 }
 
+function verifyAgentAdmissionEvidence(evidence, platformAgentAdmissionSha256) {
+	if (evidence.namespace.platformAgentAdmissionSha256 !== platformAgentAdmissionSha256)
+		fail("AGENT_ADMISSION_UNPROVEN");
+}
+
 /**
  * Pure gate. `observed` comes from read-only `kubectl get`; any failure to read it
  * is reported by the caller as READ_FAILED. Returns a credential-free summary.
@@ -1300,12 +1323,14 @@ export function validateNetworkPolicyEnforcementV1({
 	targetMatchesSource = true,
 	renderedManifest,
 	platformSessionAdmission,
+	platformAgentAdmissionSha256,
 	observed,
 	atomicPeer,
 	publicationCompanionForImage,
 	now = Date.now(),
 }) {
 	const evidence = parseNetworkPolicyEvidence(input);
+	verifyAgentAdmissionEvidence(evidence, platformAgentAdmissionSha256);
 	const rendered = renderedWorkloadPlacementV1(
 		renderedManifest,
 		evidence.namespace.name,
@@ -2373,8 +2398,8 @@ function readProtectedWorkerMounts(scope, renderedManifest, peerManifest) {
 async function runGate() {
 	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
 	const evidenceFile = process.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
-	const p2External = process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION === "p2";
-	if (p2External && namespace !== p2AgentNamespace) fail("AGENT_ADMISSION_UNPROVEN");
+	const externalSlot = process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION;
+	verifyAgentAdmissionSlot(namespace, externalSlot);
 	const args = process.argv.slice(2);
 	const trial = args.length === 1 && args[0] === "--codex-trial" && namespace === "ack-community-m1-4405";
 	const rollout = args.length === 1 && args[0] === "--acs-rollout";
@@ -2408,7 +2433,14 @@ async function runGate() {
 	let atomicPeer = atomicRolloutPeerV1(peerManifest, namespace, kubectl);
 	const peerReceipt = atomicPeer ? { atomicPeerManifestSha256: atomicPeer.renderedManifestSha256 } : {};
 	let workloadManifest = renderedManifest;
-	let platformSessionAdmission;
+	let platformSessionAdmission, platformAgentAdmissionSha256;
+	const readEvidence = () => {
+		try {
+			if (evidenceFile) return JSON.parse(readFileSync(evidenceFile, "utf8"));
+		} catch {
+			fail("EVIDENCE_INVALID");
+		}
+	};
 	if (rollout) {
 		const target = renderedRolloutTarget(renderedManifest, namespace, true);
 		verifyRolloutFileStorage(target, atomicPeer, namespace, kubectl);
@@ -2420,7 +2452,7 @@ async function runGate() {
 			atomicPeer = target;
 			peerReceipt.renderedManifestSha256 = sha256(renderedManifest);
 		}
-		readPlatformAgentAdmissionV1(workloadManifest, namespace, kubectl, p2External);
+		platformAgentAdmissionSha256 = readPlatformAgentAdmissionV1(workloadManifest, namespace, kubectl, externalSlot)?.installationSha256;
 		if (namespace === "agent-infra" && workload.worker)
 			platformSessionAdmission = readPlatformSessionAdmissionV1(workloadManifest, namespace, kubectl);
 		const verifiedWorkload = platformSessionAdmission
@@ -2430,20 +2462,20 @@ async function runGate() {
 		const backends = acsRolloutBackends({ ...verifiedWorkload, sessionArchitecture:
 			workload.sessionPlacement?.architecture ?? workload.placement?.architecture }, workers, sessions, liveAdmission, controllers, atomicPeer);
 		if (!backends.includes("acs")) {
+			// Database-only rollback uses its paired Worker and stops here without the ordinary ECI gate.
+			if (platformAgentAdmissionSha256) {
+				if (!evidenceFile) fail("EVIDENCE_REQUIRED");
+				verifyAgentAdmissionEvidence(parseNetworkPolicyEvidence(readEvidence()), platformAgentAdmissionSha256);
+			}
 			process.stdout.write(JSON.stringify({ status: "skipped", scope: "acs-rollout", reason: "NO_ACS_ROLLOUT",
 				renderedManifestSha256: sha256(renderedManifest), ...peerReceipt, fieldAcceptanceSigned: false }) + "\n");
 			return;
 		}
 		if (!workload.placement) fail("ACS_WORKER_PLACEMENT_UNPROVEN");
 	}
-	let evidence;
-	try {
-		if (evidenceFile) evidence = JSON.parse(readFileSync(evidenceFile, "utf8"));
-	} catch {
-		fail("EVIDENCE_INVALID");
-	}
+	const evidence = readEvidence();
 	if (!rollout && workloadManifest) {
-		readPlatformAgentAdmissionV1(workloadManifest, namespace, kubectl, p2External);
+		platformAgentAdmissionSha256 = readPlatformAgentAdmissionV1(workloadManifest, namespace, kubectl, externalSlot)?.installationSha256;
 		platformSessionAdmission = readPlatformSessionAdmissionV1(workloadManifest, namespace, kubectl);
 	}
 	if (!evidenceFile && !trial) {
@@ -2501,6 +2533,7 @@ async function runGate() {
 		maintenanceAcsNetworkEvidence: projected.maintenanceAcsNetworkEvidence,
 		renderedManifest: workloadManifest,
 		platformSessionAdmission,
+		platformAgentAdmissionSha256,
 		workerConfigurationSha256,
 		targetMatchesSource,
 		atomicPeer,

@@ -68,18 +68,29 @@ main、控制 namespace UID 和现役共享准入 policy UID。
    取得对应实际网络行为证据，再进入正常部署。供应回执只确认两件准入对象。
    文件阶段升级如改变有效 NetworkPolicy 摘要，按当前 namespace UID 和新摘要重新采集实际行为证据。
 
-## p2 Agent Workload ECI
+## p2 与 p3 Agent Workload ECI
 
-p2 复用上述保护路径供应 `agent-infra-preview-p2-agent-workload-eci` 对应的
-`ValidatingAdmissionPolicy` 和 `ValidatingAdmissionPolicyBinding`。
-原发布负责人先让私有 Helm 配置从独评合入的精确 main 提交显式启用 p2 Agent ECI 并设置
-`agentWorkloadScheduling.manageAdmissionPolicy: false`，再协调现有集群安装者执行上述
-`plan` / `install` 命令。在审批 JSON 增加 `"admission": "agent"`，`slot` 固定为 `"p2"`。
-该选择只安装 Agent 策略和绑定，Session 供应沿用独立计划。
+原安装者按上述受保护流程为每个槽位分别供应 `agent-infra-preview-<slot>-agent-workload-eci`
+的 `ValidatingAdmissionPolicy` 和 `ValidatingAdmissionPolicyBinding`。p1 沿用既有入口，
+p4、p5 和生产没有这个选项。预装只允许部署身份具名 GET，publisher 和部署身份都无权写这两件对象。
 
-新槽位使用准备回执中的 UID。既有 `ready` p2 使用实际 UID、同一安装 ID、原 namespace 创建
-attempt 和同一分支，`sourceSha` 取本次候选。安装窗口须保持槽位发布、替换和销毁队列空闲。
-已有数据库专用 revision 的槽位可以这样原地部署，保留原 Helm 历史和数据库。
-安装者按同一计划回读精确 UID、原对象版本和完整定义，无法确认的写入沿上述未知响应流程处理。
-预览 writer 通过现有具名 GET 读取两件对象。该授权由既有输入预装创建，无需为 publisher 或 writer
-添加集群写权限。成功回执之后由原发布负责人进行受保护部署，再核对 Helm revision 和部署回执。
+1. 发布负责人核对经独立评审已合入私有 main 的精确提交。所选槽位的 `agentWorkloadScheduling`
+   须设置 `enabled: true` 和 `manageAdmissionPolicy: false`。p3 还须显式设置 `compute: eci`，
+   p2 可沿用 Chart 的 ECI 默认值。核对三份叠层、lane 与安装标记都指向所选 namespace。
+2. 新槽位先按上文取得 `prepare-namespace` 的 UID 和创建 attempt。既有 `ready` 槽位使用实际
+   UID、同一安装 ID、原创建 attempt 和分支，`sourceSha` 取本次候选。保持发布、替换和销毁队列空闲。
+3. 原安装者用本槽位的描述文件和独立的计划目录执行上文的 `plan` 与 `install`。在上文「执行顺序」第 2 步的审批
+   JSON 中增加 `"admission": "agent"`，`slot` 只填 `"p2"` 或 `"p3"`。例如 p3 只供应
+   `agent-infra-preview-p3-agent-workload-eci`。按批准摘要核对来源、安装身份、原对象 UID 和
+   resourceVersion，回读两件对象的完整定义、Deny、策略引用和安装归属后才接受 `supplied`。
+   Session 另用独立审批和计划目录，省略 `admission`。两份计划不能互换。
+4. 来源、权限、槽位或安装身份不明、对象漂移和写入结果未知时停止，保留原计划与现场。
+   只按上文的拒绝回执或同 UID 回读规则恢复，不能另起计划重发未知写入。
+5. 两类准入就绪后，由原发布负责人按[网络探针流程](RUNTIME-PREFLIGHT.md#networkpolicy-证据)采集实际行为证据。
+   p3 的 `render`、`probe` 和 `assemble` 都传入 `ACK_NAMESPACE=agent-infra-preview-p3`、
+   `ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION=p3` 和指向同一候选清单的 `ACK_RENDERED_MANIFEST_FILE`。
+   p3 的 `evidence.json` 在 `namespace.platformAgentAdmissionSha256` 中绑定本槽位、namespace UID、
+   安装 ID 和两件对象各自的 UID 与计划摘要。候选与回滚都要按实物再次比对。缺少摘要的旧证据、
+   安装或对象身份改变时，停止使用原记录，按上述流程重新测量。准入回执不能替代网络证据。
+6. 由受保护部署重新核对本次安装、两件对象及候选与回滚清单。已验证的数据库专用 revision
+   可原地升级，保留原 Helm 历史和数据库。成功后核对 Helm revision 与部署回执。
