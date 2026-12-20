@@ -111,6 +111,8 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 			const installedSkill = JSON.parse(docker([
 				...isolatedRun, imageId, "--input-type=module", "-e",
 				`import assert from "node:assert/strict";
+				import { access, lstat, readdir, realpath } from "node:fs/promises";
+				import { constants } from "node:fs";
 				import {
 					verifyPaseoFixedSkill, verifyCodexPilotInstallation, verifyClaudeInstallation,
 					verifyOpenCodeInstallation, verifyPiInstallation,
@@ -124,6 +126,21 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 					pi: async () => (await verifyPiInstallation()).nativeVersion,
 				};
 				assert.equal(await readNativeVersion[template](), descriptor.nativeVersion);
+				if (template === "claude") {
+					const workspace = "/opt/paseo/claude-skill-workspace";
+					const project = "/opt/paseo/claude-fixed-skill";
+					const directory = project + "/.claude/skills";
+					assert.deepEqual(await readdir(workspace), []);
+					assert.deepEqual(await readdir(project), [".claude"]);
+					assert.deepEqual(await readdir(project + "/.claude"), ["skills"]);
+					assert.deepEqual(await readdir(directory), [descriptor.name]);
+					assert.equal(await realpath(directory + "/" + descriptor.name + "/SKILL.md"), descriptor.entryPath);
+					for (const path of [workspace, project, project + "/.claude", directory]) {
+						const stat = await lstat(path);
+						assert.ok(stat.isDirectory() && stat.uid === 0 && stat.gid === 0);
+						await assert.rejects(access(path, constants.W_OK), { code: "EACCES" });
+					}
+				}
 				process.stdout.write(JSON.stringify(descriptor));`,
 				target, sourceRevision,
 			]));
