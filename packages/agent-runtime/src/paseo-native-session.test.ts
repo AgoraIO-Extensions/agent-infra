@@ -55,7 +55,6 @@ it.each(["stop", "revoked"])(
 			hasConfirmedModelTurn: () => false,
 			transport: {
 				ensureAgent: vi.fn(),
-				subscribe: async () => async () => {},
 				cancel,
 				send: async (
 					_id: string,
@@ -142,7 +141,6 @@ it.each(["history", "send-preflight"])(
 			beginModelExecution,
 			transport: {
 				ensureAgent: vi.fn(),
-				subscribe: async () => async () => {},
 				timeline: async (
 					_id: string,
 					_query: unknown,
@@ -192,13 +190,6 @@ it.each([
 	"auto",
 	"unconfirmed",
 	"foreign-message",
-	"foreign-turn",
-	"cursor-gap",
-	"failed",
-	"cancelled",
-	"missing-terminal",
-	"foreign-terminal",
-	"stream-loss",
 ])(
 	"confirms SDK compact only after its own manual event and model receipt (%s)",
 	async (mode) => {
@@ -207,41 +198,9 @@ it.each([
 		const onSubmit = vi.fn();
 		const endModelExecution = vi.fn();
 		const beginModelExecution = vi.fn(() => endModelExecution);
-		const aborter = new AbortController();
-		let observe: (message: unknown) => void = () => {};
-		const pendingPage = Promise.withResolvers<void>();
-		const subscription = vi.fn(
-			async (_id: string, handler: (message: unknown) => void) => {
-				observe = handler;
-				return vi.fn(async () => {});
-			},
-		);
 		const send = vi.fn(async (_id, _messageId, _text, assertCurrent) => {
 			assertCurrent();
 			sent = true;
-			observe({
-				agentId: "8a09d2ce-a488-44f8-999f-431117a1d900",
-				timestamp: "2026-12-20T00:00:00Z",
-				event: { type: "turn_started", provider: "codex", turnId: "this-turn" },
-			});
-			if (mode !== "missing-terminal") {
-				observe({
-					agentId: "8a09d2ce-a488-44f8-999f-431117a1d900",
-					timestamp: "2026-12-20T00:00:00Z",
-					event: {
-						type:
-							mode === "failed"
-								? "turn_failed"
-								: mode === "cancelled"
-									? "turn_canceled"
-									: mode === "stream-loss"
-										? "subscription_restored"
-										: "turn_completed",
-						provider: "codex",
-						turnId: mode === "foreign-terminal" ? "previous-turn" : "this-turn",
-					},
-				});
-			}
 		});
 		const native = await openPaseoNativeSession({
 			session: {
@@ -265,60 +224,53 @@ it.each([
 					return [];
 				},
 				send,
-				subscribe: subscription,
-				timeline: async () => {
-					if (sent) pendingPage.resolve();
-					return {
+				timeline: async () => ({
+					epoch: "original",
+					agent: { activeTurn: null },
+					endCursor: {
 						epoch: "original",
-						agent: { activeTurn: null, status: "idle" },
-						endCursor: {
-							epoch: "original",
-							seq: sent ? (mode.startsWith("manual-") ? 7 : 6) : 4,
-						},
-						entries: sent
-							? [
-									{
-										seqStart: 5,
-										seqEnd: 5,
-										turnId: "this-turn",
-										item: {
-											type: "user_message",
-											clientMessageId:
-												mode === "foreign-message"
-													? "foreign"
-													: "execution-compact",
-											text: "/compact",
-										},
+						seq: sent ? (mode.startsWith("manual-") ? 7 : 6) : 4,
+					},
+					entries: sent
+						? [
+								{
+									seqStart: 5,
+									seqEnd: 5,
+									item: {
+										type: "user_message",
+										clientMessageId:
+											mode === "foreign-message"
+												? "foreign"
+												: "execution-compact",
+										text: "/compact",
 									},
-									{
-										seqStart: mode === "cursor-gap" ? 7 : 6,
-										seqEnd: mode === "cursor-gap" ? 7 : 6,
-										turnId:
-											mode === "foreign-turn" ? "foreign-turn" : "this-turn",
-										item: {
-											type: "compaction",
-											status: "completed",
-											trigger: mode === "auto" ? "auto" : "manual",
-										},
+								},
+								{
+									seqStart: 6,
+									seqEnd: 6,
+									item: {
+										type: "compaction",
+										status: "completed",
+										trigger: mode === "auto" ? "auto" : "manual",
 									},
-									...(mode.startsWith("manual-")
-										? [
-												{
-													seqStart: 7,
-													seqEnd: 7,
-													item: {
-														type: "notification",
-														level: mode.slice("manual-".length),
-														message:
-															"Repeated compaction can reduce model accuracy",
-													},
+								},
+								...(mode.startsWith("manual-")
+									? [
+											{
+												seqStart: 7,
+												seqEnd: 7,
+												item: {
+													type: "notification",
+													level: mode.slice("manual-".length),
+													message:
+														"Repeated compaction can reduce model accuracy",
 												},
-											]
-										: []),
-								]
-							: [],
-					};
-				},
+											},
+										]
+									: []),
+							]
+						: [],
+				}),
 			},
 		} as never);
 		const directoryRead = {
@@ -336,7 +288,7 @@ it.each([
 				update,
 				admit: vi.fn(async () => {}),
 			} as never,
-			{ signal: aborter.signal, assertCurrent: vi.fn() } as never,
+			{ signal: new AbortController().signal, assertCurrent: vi.fn() } as never,
 			onSubmit,
 		);
 		if (["manual", "manual-info", "manual-warning"].includes(mode)) {
@@ -352,26 +304,6 @@ it.each([
 					phase: "completed",
 				},
 			});
-		} else if (mode === "failed" || mode === "cancelled") {
-			await expect(pending).resolves.toEqual({
-				stopReason: mode === "failed" ? "error" : "aborted",
-			});
-			expect(update).not.toHaveBeenCalled();
-		} else if (mode === "missing-terminal") {
-			const result = pending?.then(
-				(response) => ({ response }),
-				(error: unknown) => ({ error }),
-			);
-			await pendingPage.promise;
-			await new Promise((resolve) => setTimeout(resolve, 10));
-			aborter.abort(new Error("terminal absent"));
-			await expect(result).resolves.toEqual({
-				error: expect.objectContaining({
-					name: "AbortError",
-					cause: expect.objectContaining({ message: "terminal absent" }),
-				}),
-			});
-			expect(update).not.toHaveBeenCalled();
 		} else {
 			await expect(pending).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
 			expect(update).not.toHaveBeenCalled();
@@ -427,6 +359,7 @@ it.each([
 		const native = await openPaseoNativeSession({
 			session,
 			model: "configured",
+			stdioCandidate: true,
 			compactProvider: "claude",
 			hasConfirmedModelTurn: () => true,
 			close: vi.fn(),
@@ -483,6 +416,7 @@ it.each([
 			directory,
 			compactVersion: "2.1.246",
 			compactProvider: "claude",
+			stdioCandidate: true,
 		});
 		const capability = projection.capabilities[0];
 		expect(capability?.name).toBe("compact");

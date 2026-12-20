@@ -391,9 +391,13 @@ export function projectDiscoveredPaseoCommands(input: {
 		.sort(compareByName);
 	const review = input.openCodeReviewVersion !== undefined;
 	const compactProvider = input.compactProvider ?? "codex";
+	const compactVersion =
+		input.stdioCandidate && compactProvider === "codex"
+			? undefined
+			: input.compactVersion;
 	const callable = review
 		? discoveredCommands.find((row) => row.name === "review")
-		: input.compactVersion
+		: compactVersion
 			? discoveredCommands.find((row) => row.name === "compact")
 			: input.autoCompactionVersion
 				? discoveredCommands.find((row) => row.name === "autocompact")
@@ -405,7 +409,7 @@ export function projectDiscoveredPaseoCommands(input: {
 		input.configVersion,
 		discoveredCommands,
 		input.autoCompactionVersion,
-		input.compactVersion,
+		compactVersion,
 		...(review ? [input.openCodeReviewVersion] : []),
 		...(input.compactProvider ? [input.compactProvider] : []),
 		...(input.stdioCandidate ? ["paseo-stdio"] : []),
@@ -422,7 +426,7 @@ export function projectDiscoveredPaseoCommands(input: {
 						id: digest([
 							review
 								? "opencode-review"
-								: input.compactVersion
+								: compactVersion
 									? compactProvider + "-compact"
 									: "pi-autocompact",
 							revision,
@@ -436,11 +440,11 @@ export function projectDiscoveredPaseoCommands(input: {
 									version: input.openCodeReviewVersion,
 								}
 							: {
-									name: input.compactVersion ? compactProvider : "pi",
-									version: input.compactVersion ?? input.autoCompactionVersion,
+									name: compactVersion ? compactProvider : "pi",
+									version: compactVersion ?? input.autoCompactionVersion,
 								},
 						parameters:
-							review || input.compactVersion
+							review || compactVersion
 								? []
 								: [{ kind: "text", required: true, hint: "on | off" }],
 						effect: "state_changing",
