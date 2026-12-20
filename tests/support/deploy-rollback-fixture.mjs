@@ -43,24 +43,24 @@ export function prepareRollbackExecutor(
 		);
 	}
 	const git = (...args) =>
-		execFileSync("git", ["-C", root, ...args], {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-		}).trim();
+		execFileSync(
+			"git",
+			[
+				"-C",
+				root,
+				"-c",
+				"user.name=Fixture",
+				"-c",
+				"user.email=fixture@example.invalid",
+				"-c",
+				"commit.gpgsign=false",
+				...args,
+			],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		).trim();
 	git("init", "-q");
 	git("add", ".");
-	const commit = () =>
-		git(
-			"-c",
-			"user.name=Fixture",
-			"-c",
-			"user.email=fixture@example.invalid",
-			"-c",
-			"commit.gpgsign=false",
-			"commit",
-			"-qm",
-			"protected source",
-		);
+	const commit = () => git("commit", "-qm", "protected source");
 	const runnerTemp = join(root, "..", "runner-temp");
 	mkdirSync(runnerTemp, { recursive: true });
 	const metadata = join(runnerTemp, "executor-commit.json");
