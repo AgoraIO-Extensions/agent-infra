@@ -18,8 +18,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
-	measurementTupleKey,
 	preflightArchiveSha256 as hashPreflightArchive,
+	measurementTupleKey,
 } from "../deploy/ack/preflight-attempts.ts";
 import {
 	pack,
