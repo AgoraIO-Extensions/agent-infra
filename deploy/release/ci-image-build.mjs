@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
 
+import { paseoStdioImageTargets } from "../runtime/paseo/verify-stdio-images.mjs";
 import { imageDockerfiles, imageNames, sha256 } from "./image-manifest.mjs";
 import { paseoDevelopmentBrowserDeclaration, paseoDevelopmentRoles } from "./ci-paseo-file-probe.mjs";
 import { browserBuildArgs } from "./standard-browser.mjs";
@@ -24,6 +25,22 @@ export function selectedImageNames(option) {
 		throw new Error(`image selection is invalid: ${names.join(",")}`);
 	}
 	return names;
+}
+
+export function deploymentImageTargets(names, paseo) {
+	const targets = names.map((name) => ({ name, dockerfile: imageDockerfiles[name] }));
+	if (paseo) {
+		assert.ok(names.includes("agent-runtime-host"));
+		for (const role of paseoStdioImageTargets) {
+			targets.push({
+				name: `agent-runtime-${role}`,
+				dockerfile: imageDockerfiles["agent-runtime-host"],
+				role,
+				browserProbe: paseoDevelopmentRoles.includes(role),
+			});
+		}
+	}
+	return targets;
 }
 
 const root = resolve(import.meta.dirname, "../..");
@@ -99,16 +116,9 @@ async function build() {
       Number(imageOption !== undefined) + Number(paseo),
       "usage: ci-image-build.mjs build [--images=name,...] [--paseo-file-probes]",
     );
-    const names = selectedImageNames(imageOption);
-    assert.ok(!paseo || names.includes("agent-runtime-host"));
-    const targets = names.map((name) => ({ name, dockerfile: imageDockerfiles[name] }));
-    if (paseo) {
-      for (const role of paseoDevelopmentRoles) {
-        targets.push({ name: `agent-runtime-${role}`, dockerfile: imageDockerfiles["agent-runtime-host"], role });
-      }
-    }
+    const targets = deploymentImageTargets(selectedImageNames(imageOption), paseo);
     const declaration = paseo ? await paseoDevelopmentBrowserDeclaration() : undefined;
-    for (const { name, dockerfile, role } of targets) {
+    for (const { name, dockerfile, role, browserProbe } of targets) {
       const iid = join(temp, `${name}.id`);
       const cacheArgs = process.env.GITHUB_ACTIONS === "true"
         ? [
@@ -132,7 +142,8 @@ async function build() {
         ...buildCommand,
         "--file",
         join(context, dockerfile),
-        ...(role ? ["--target", role, "--platform", "linux/amd64", ...browserBuildArgs(declaration)] : []),
+        ...(role ? ["--target", role, "--platform", "linux/amd64"] : []),
+        ...(browserProbe ? browserBuildArgs(declaration) : []),
         "--build-arg",
         `SOURCE_COMMIT=${expected.commit}`,
         "--iidfile",
