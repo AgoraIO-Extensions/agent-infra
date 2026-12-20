@@ -16,7 +16,7 @@ export function passedStdioTests(output) {
 	return counts.pass;
 }
 
-export function codexDaemonRunArgs(run) {
+export function paseoDaemonRunArgs(run) {
 	const entrypoint = run.indexOf("--entrypoint");
 	assert.ok(entrypoint >= 0 && run[entrypoint + 1] === "/usr/local/bin/node");
 	const args = [...run];
@@ -99,12 +99,13 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 				...run, ...mounts, imageId, "--test", "--test-concurrency=1", "--test-reporter=tap",
 				...tests.map((file) => `/tmp/${file}`),
 			]);
-			if (target === "codex") {
-				const file = "codex-candidate.linux.mjs";
+			if (target === "codex" || target === "opencode") {
+				const file = `${target}-candidate.linux.mjs`;
+				const flags = target === "codex" ? ["--disable-sigusr1"] : [];
 				proof.passedTests += runLinuxTests(context, [
-					...codexDaemonRunArgs(run),
+					...paseoDaemonRunArgs(run),
 					"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
-					imageId, "--disable-sigusr1", "--test", "--test-reporter=tap", `/tmp/${file}`,
+					imageId, ...flags, "--test", "--test-reporter=tap", `/tmp/${file}`,
 				]);
 			}
 			proof.status = "passed";

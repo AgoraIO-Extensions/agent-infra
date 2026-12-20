@@ -9,11 +9,11 @@ import {
 } from "../deploy/release/ci-image-build.mjs";
 import { paseoStdioBuildImageIds } from "../deploy/release/ci-paseo-file-probe.mjs";
 import {
-	codexDaemonRunArgs,
 	passedStdioTests,
+	paseoDaemonRunArgs,
 } from "../deploy/runtime/paseo/verify-stdio-images.mjs";
 
-test("Codex daemon tests retain isolation flags on both sides of entrypoint", () => {
+test("Paseo daemon tests retain isolation flags on both sides of entrypoint", () => {
 	const isolated = [
 		"run",
 		"--rm",
@@ -26,7 +26,7 @@ test("Codex daemon tests retain isolation flags on both sides of entrypoint", ()
 		"--tmpfs",
 		"/run/paseo-stdio:rw,uid=1000,gid=1000,mode=0700",
 	];
-	const options = codexDaemonRunArgs(isolated);
+	const options = paseoDaemonRunArgs(isolated);
 	assert.deepEqual(
 		options,
 		isolated.map((value) =>
@@ -34,7 +34,7 @@ test("Codex daemon tests retain isolation flags on both sides of entrypoint", ()
 		),
 	);
 	assert.equal(isolated[6], "/usr/local/bin/node");
-	assert.throws(() => codexDaemonRunArgs(["run", "--read-only"]));
+	assert.throws(() => paseoDaemonRunArgs(["run", "--read-only"]));
 });
 
 test("deployment image source covers the tracked production action workspace", async () => {
