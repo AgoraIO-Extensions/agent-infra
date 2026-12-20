@@ -1,0 +1,43 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: production-deployer-release-workloads
+  namespace: agent-infra
+  labels: {agent-infra.agora.io/role: production-release-workloads}
+rules:
+  # Helm v3.18 updates existing controllers by strategic merge patch.
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [agent-infra-api, agent-infra-directory, agent-infra-minio, agent-infra-web, agent-infra-worker]
+    verbs: [get, patch]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    resourceNames: [agent-infra-postgres]
+    verbs: [get, patch]
+  # Helm readiness selects ReplicaSets by their Deployment labels.
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  # POST has no resourceName. The fail-closed admission policies are installed before binding.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [agent-infra-smoke]
+    verbs: [get, list, watch, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    resourceNames: [agent-infra-platform-migration, agent-infra-directory-migration, agent-infra-minio-bucket]
+    verbs: [get, list, watch, delete]
+  # Service creation is restricted by the publication Service admission policy.
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [agent-infra-template-publication]
+    verbs: [get, delete]
