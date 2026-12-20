@@ -1,0 +1,488 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { runRetainedPreflight } from "../deploy/ack/template-preflight-retained.ts";
+
+const worktree = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
+const sha = "a".repeat(40);
+const firstHash = "b".repeat(64);
+const secondHash = "c".repeat(64);
+const resourceProfileRef = "small";
+const context = {
+	sourceCommit: sha,
+	namespace: "agent-infra",
+	namespaceUid: "fixture-namespace",
+	clusterUid: "fixture-cluster",
+	installationId: "11111111-1111-4111-8111-111111111111",
+};
+const timestamp = "2026-12-20T12:00:00.000Z";
+const digest = (digit) => `sha256:${digit.toString(16).padStart(64, "0")}`;
+
+function fixture(t) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "retained-batch-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const evidenceDirectory = join(root, "evidence");
+	mkdirSync(evidenceDirectory, { mode: 0o700 });
+	const env = {
+		AGENT_INFRA_PRODUCTION_PHASE: "apply",
+		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+		AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: join(root, "protection"),
+		GITHUB_WORKSPACE: worktree,
+		AGENT_INFRA_SOURCE_WORKTREE: worktree,
+		KUBECONFIG: join(root, "kube"),
+		AGENT_INFRA_RELAY_KEY_FILE: join(root, "relay"),
+	};
+	const traces = [];
+	const receipts = [];
+	const options = {
+		context,
+		resourceProfileRef,
+		evidenceDirectory,
+		env,
+		now: () => new Date(timestamp),
+		app: {
+			validateTemplatePreflightJob: (job) => job,
+			templatePreflightJobCapacityPolicy: (job) => job,
+			workloadResourceConfigurationHashV1: (job) => job.fixtureHash,
+			parseTarget: (target) => ({ success: true, data: target }),
+			assertTemplateCapacityExecution: () => {},
+			validateCapacityBindings: () => {},
+		},
+		store: async ({ job }, result) => {
+			traces.push(
+				`store:${job.templateId}:${result.profile.resourceConfigurationHash}`,
+			);
+			assert.deepEqual(
+				result.bytes,
+				readFileSync(
+					join(job.outputDirectory, "runtime-capacity.receipt.json"),
+				),
+			);
+			return true;
+		},
+		writeReceipt: async (receipt) => {
+			receipts.push(receipt);
+		},
+	};
+	function measurement(
+		templateId,
+		id,
+		hash = firstHash,
+		name = `${templateId}-${id}-${hash[0]}`,
+	) {
+		const driver = templateId === "opencode" ? "acp" : templateId;
+		const protocol =
+			templateId === "codex" ? "openai-responses-v1" : "anthropic-messages-v1";
+		const binding = { templateId, imageDigest: digest(id), driver, protocol };
+		return {
+			mode: "retained",
+			target: {
+				binding,
+				policy: { resourceProfileRef },
+				resourceConfigurationHash: hash,
+			},
+			job: {
+				...binding,
+				schemaVersion: 1,
+				scope: "isolated-template-real-model",
+				worktree,
+				kubeconfig: env.KUBECONFIG,
+				relayKeyFile: env.AGENT_INFRA_RELAY_KEY_FILE,
+				grantPrivateKeyFile: join(root, "grant"),
+				runtimeServiceTokenFile: join(root, "runtime"),
+				namespace: context.namespace,
+				sourceCommit: sha,
+				validationContext: context,
+				resourceProfileRef,
+				fixtureHash: hash,
+				modelId: "fixture-model",
+				configurationRevision: "fixture-config",
+				outputDirectory: join(evidenceDirectory, name),
+				operatorApprovalRef: "fixture-approval",
+			},
+		};
+	}
+	return { options, measurement, traces, receipts };
+}
+
+function evidence(job) {
+	mkdirSync(job.outputDirectory, { mode: 0o700 });
+	const save = (name, value) =>
+		writeFileSync(join(job.outputDirectory, name), JSON.stringify(value), {
+			mode: 0o600,
+		});
+	const time = Date.parse(timestamp);
+	const base = {
+		templateId: job.templateId,
+		imageDigest: job.imageDigest,
+		sourceCommit: job.sourceCommit,
+		modelId: job.modelId,
+		configurationRevision: job.configurationRevision,
+		executionId: "fixture-execution",
+		validatedAt: time,
+	};
+	save(`template-validation-${job.templateId}.candidate.json`, {
+		...base,
+		driver: job.driver,
+		status: "passed",
+		evidenceKind: "real-runtime-model",
+	});
+	save("template-model-validation.receipt.json", {
+		...base,
+		schemaVersion: 2,
+		scope: "isolated-template-real-model",
+		modelOperationCount: 1,
+		terminalStatus: "completed",
+		modelFactSource: "protected-driver-journal",
+		validationTarget: context,
+	});
+	save("runtime-capacity.receipt.json", {
+		scope: "ack-runtime-capacity",
+		sourceCommit: sha,
+		imageDigest: job.imageDigest,
+		modelOperationCount: 1,
+		submittedAt: time - 100,
+		completedAt: time,
+	});
+	const owner = "22222222-2222-4222-8222-222222222222";
+	save("owned-resource-identities.json", {
+		...base,
+		schemaVersion: 1,
+		kind: "ack-template-owned-resources",
+		namespace: context.namespace,
+		owner,
+		resources: [
+			"Pod",
+			"Secret",
+			"PersistentVolumeClaim",
+			"NetworkPolicy",
+			"ServiceAccount",
+		].map((kind) => ({
+			kind,
+			name: `ack-preflight-${job.templateId}-${owner.slice(0, 8)}`,
+			uid: `fixture-${kind}`,
+			state: "deleted",
+		})),
+	});
+}
+
+function substitute(traces, onStart = () => {}) {
+	return (_program, args, options) => {
+		assert.equal(args[2], "--production-job");
+		const { job } = JSON.parse(readFileSync(args[3], "utf8"));
+		traces.push(
+			`start:${job.templateId}:${options.env.AGENT_INFRA_PREFLIGHT_PORT ?? "legacy"}`,
+		);
+		const child = new EventEmitter();
+		const status = onStart(job, options);
+		setImmediate(async () => {
+			const completion = await status;
+			if (completion === false) {
+				child.emit("close", 1);
+			} else {
+				if (completion !== "no-receipt") evidence(job);
+				child.emit("close", 0);
+			}
+		});
+		return child;
+	};
+}
+
+test("an empty selection does not open evidence or invoke any work", async () => {
+	const result = await runRetainedPreflight({
+		measurements: [],
+		evidenceDirectory: "/absent",
+		start: () => assert.fail("unexpected launch"),
+		store: () => assert.fail("unexpected store"),
+		writeReceipt: () => assert.fail("unexpected receipt"),
+	});
+	assert.deepEqual(result, {
+		ok: true,
+		code: null,
+		receipts: [],
+		writtenReceipts: [],
+	});
+});
+
+test("uses the legacy serial admission and groups a shared digest across resource hashes", async (t) => {
+	const { options, measurement, traces, receipts } = fixture(t);
+	const result = await runRetainedPreflight({
+		...options,
+		measurements: [measurement("claude", 3), measurement("pi", 3, secondHash)],
+		requestedConcurrency: 3,
+		start: substitute(traces),
+	});
+	assert.equal(result.ok, true);
+	assert.deepEqual(traces, [
+		"start:claude:legacy",
+		`store:claude:${firstHash}`,
+		"start:pi:legacy",
+		`store:pi:${secondHash}`,
+	]);
+	assert.deepEqual(
+		receipts.map(({ suffix }) => suffix),
+		[`-${firstHash}`, `-${secondHash}`],
+	);
+	for (const { suffix, runFileName, receipt, bytes } of receipts) {
+		assert.equal(runFileName, `retained-capacity${suffix}.json`);
+		assert.deepEqual(
+			bytes,
+			Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`),
+		);
+		assert.equal(receipt.startedAt, timestamp);
+		assert.equal(receipt.finishedAt, timestamp);
+		assert.equal(receipt.entries[0].attempts, 1);
+	}
+});
+
+test("stops admission on an actual protected failure and waits for an admitted success", async (t) => {
+	const { options, measurement, traces, receipts } = fixture(t);
+	const allowSuccess = Promise.withResolvers();
+	const failing = Promise.withResolvers();
+	const batch = runRetainedPreflight({
+		...options,
+		measurements: [
+			measurement("claude", 3),
+			measurement("pi", 4),
+			measurement("codex", 5),
+		],
+		preflightLocalPort: () => 35000,
+		requestedConcurrency: 2,
+		start: substitute(traces, (job, { stdio }) => {
+			if (job.templateId === "pi") return allowSuccess.promise;
+			writeSync(
+				stdio[1],
+				"SYNTHETIC-PRIVATE-DETAIL\nPREFLIGHT_CLEANUP_FAILED\n",
+			);
+			failing.resolve();
+			return false;
+		}),
+	});
+	await failing.promise;
+	await new Promise((done) => setImmediate(() => setImmediate(done)));
+	assert.deepEqual(receipts, []);
+	allowSuccess.resolve(true);
+	const result = await batch;
+	assert.equal(result.ok, false);
+	assert.equal(result.code, "RETAINED_CAPACITY_INCOMPLETE");
+	assert.deepEqual(traces, [
+		"start:claude:35000",
+		"start:pi:35008",
+		`store:pi:${firstHash}`,
+	]);
+	assert.deepEqual(
+		receipts[0].receipt.entries.map(({ attempts, code, status }) => [
+			attempts,
+			code,
+			status,
+		]),
+		[
+			[1, "PREFLIGHT_CLEANUP_FAILED", "failed"],
+			[1, undefined, "measured"],
+			[0, "RETAINED_CAPACITY_NOT_RUN", "failed"],
+		],
+	);
+	assert(!receipts[0].bytes.includes("SYNTHETIC-PRIVATE-DETAIL"));
+});
+
+test("invalid batches stop before any protected invocation, archive save or receipt", async (t) => {
+	for (const variant of [
+		"ordinary",
+		"source",
+		"installation",
+		"template",
+		"duplicate",
+		"same-group",
+		"same-output",
+		"reserved-log",
+		"outside",
+		"existing",
+		"invalid-concurrency",
+		"port-range",
+	]) {
+		await t.test(variant, async (t) => {
+			const { options, measurement, traces, receipts } = fixture(t);
+			const first = measurement("claude", 30);
+			const next = measurement("pi", 31);
+			let batch = [first, next];
+			let requestedConcurrency = 2;
+			let expected = "RETAINED_CAPACITY_BATCH_INVALID";
+			switch (variant) {
+				case "ordinary":
+					next.mode = "current";
+					break;
+				case "source":
+					next.job.sourceCommit = "d".repeat(40);
+					break;
+				case "installation":
+					next.job.validationContext = {
+						...context,
+						namespaceUid: "synthetic-other",
+					};
+					break;
+				case "template":
+					next.job.templateId = "codex";
+					break;
+				case "duplicate":
+					batch = [first, measurement("claude", 30, firstHash, "duplicate")];
+					break;
+				case "same-group":
+					batch = [first, measurement("pi", 30)];
+					break;
+				case "same-output":
+					next.job.outputDirectory = first.job.outputDirectory;
+					expected = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
+					break;
+				case "reserved-log":
+					next.job.outputDirectory = `${first.job.outputDirectory}.log`;
+					expected = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
+					break;
+				case "outside":
+					next.job.outputDirectory = join(
+						options.evidenceDirectory,
+						"..",
+						"outside",
+					);
+					expected = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
+					break;
+				case "existing":
+					writeFileSync(`${next.job.outputDirectory}.log`, "prior evidence", {
+						mode: 0o600,
+					});
+					expected = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
+					break;
+				case "invalid-concurrency":
+					requestedConcurrency = 5;
+					expected = "RETAINED_CAPACITY_CONCURRENCY_INVALID";
+					break;
+				case "port-range":
+					batch = Array.from({ length: 126 }, (_, index) =>
+						measurement("claude", index + 1),
+					);
+					expected = "RETAINED_CAPACITY_PORT_RANGE_EXHAUSTED";
+					break;
+			}
+			await assert.rejects(
+				runRetainedPreflight({
+					...options,
+					measurements: batch,
+					requestedConcurrency,
+					preflightLocalPort: () => 35000,
+					start: substitute(traces),
+				}),
+				new RegExp(`^(?:Error: )?${expected}$`),
+			);
+			assert.deepEqual(traces, []);
+			assert.deepEqual(receipts, []);
+		});
+	}
+});
+
+test("successful measurements enter serial storage in completion order without losing admitted work", async (t) => {
+	const { options, measurement, traces, receipts } = fixture(t);
+	const waitClaude = Promise.withResolvers();
+	const enteredStorage = Promise.withResolvers();
+	const allowStorage = Promise.withResolvers();
+	const batch = runRetainedPreflight({
+		...options,
+		measurements: [
+			measurement("claude", 3),
+			measurement("pi", 4),
+			measurement("codex", 5),
+		],
+		preflightLocalPort: () => 35000,
+		start: substitute(traces, (job) =>
+			job.templateId === "claude" ? waitClaude.promise : true,
+		),
+		store: async ({ job }) => {
+			traces.push(`save:${job.templateId}`);
+			if (job.templateId === "pi") {
+				enteredStorage.resolve();
+				await allowStorage.promise;
+				throw new Error("SYNTHETIC archive write unknown");
+			}
+			return true;
+		},
+	});
+	await enteredStorage.promise;
+	waitClaude.resolve(true);
+	await new Promise((done) => setImmediate(() => setImmediate(done)));
+	assert.deepEqual(traces, ["start:claude:35000", "start:pi:35008", "save:pi"]);
+	assert.deepEqual(receipts, []);
+	allowStorage.resolve();
+	const result = await batch;
+	assert.equal(result.code, "RETAINED_CAPACITY_INCOMPLETE");
+	assert.deepEqual(traces, [
+		"start:claude:35000",
+		"start:pi:35008",
+		"save:pi",
+		"save:claude",
+	]);
+	assert.deepEqual(
+		receipts[0].receipt.entries.map(
+			({ templateId, status, code, attempts }) => [
+				templateId,
+				status,
+				code,
+				attempts,
+			],
+		),
+		[
+			["claude", "measured", undefined, 1],
+			["pi", "failed", "PREFLIGHT_PROFILE_STORE_FAILED", 1],
+			["codex", "failed", "RETAINED_CAPACITY_NOT_RUN", 0],
+		],
+	);
+	assert.equal(receipts[0].suffix, "");
+	assert.equal(receipts[0].runFileName, "retained-capacity.json");
+	assert(!receipts[0].bytes.includes("SYNTHETIC archive write unknown"));
+});
+
+test("a zero exit without protected evidence stops the remaining batch", async (t) => {
+	const { options, measurement, traces, receipts } = fixture(t);
+	const result = await runRetainedPreflight({
+		...options,
+		measurements: [measurement("claude", 3), measurement("pi", 4)],
+		start: substitute(traces, () => "no-receipt"),
+	});
+	assert.equal(result.code, "RETAINED_CAPACITY_INCOMPLETE");
+	assert.deepEqual(traces, ["start:claude:legacy"]);
+	assert.deepEqual(
+		receipts[0].receipt.entries.map(({ code, attempts }) => [code, attempts]),
+		[
+			["RETAINED_CAPACITY_MEASUREMENT_INVALID", 1],
+			["RETAINED_CAPACITY_NOT_RUN", 0],
+		],
+	);
+});
+
+test("a receipt write interruption preserves stored entries without passing the batch", async (t) => {
+	const { options, measurement, traces, receipts } = fixture(t);
+	const result = await runRetainedPreflight({
+		...options,
+		measurements: [measurement("claude", 3), measurement("pi", 3, secondHash)],
+		start: substitute(traces),
+		writeReceipt: async (receipt) => {
+			receipts.push(receipt);
+			if (receipts.length === 2) throw new Error("SYNTHETIC private path");
+		},
+	});
+	assert.equal(result.ok, false);
+	assert.equal(result.code, "RETAINED_CAPACITY_RECEIPT_WRITE_FAILED");
+	assert.deepEqual(result.writtenReceipts, [`-${firstHash}`]);
+	assert.equal(result.receipts.length, 2);
+	assert(result.receipts.every(({ receipt }) => receipt.measured === 1));
+	assert(!JSON.stringify(result).includes("SYNTHETIC private path"));
+});
