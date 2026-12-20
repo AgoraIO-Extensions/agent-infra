@@ -99,8 +99,10 @@ type SessionInput = {
 };
 
 type CodexTurnBinding = NonNullable<Awaited<PaseoCodexSkill["binding"]>>;
+type IdleCodexSkillTurn = { epoch: string; turnId: string };
 type CodexStop = {
 	binding?: CodexTurnBinding;
+	idleSkillTerminal?: PromiseWithResolvers<IdleCodexSkillTurn | undefined>;
 	control?: {
 		binding: CodexTurnBinding | undefined;
 		drained: PromiseWithResolvers<void>;
@@ -109,6 +111,25 @@ type CodexStop = {
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
+
+function readIdleCodexSkillTurn(
+	page: Awaited<ReturnType<PaseoTransport["timeline"]>>,
+	thread: string,
+	turnId: string | undefined,
+): IdleCodexSkillTurn | undefined {
+	if (
+		!turnId ||
+		!page.epoch ||
+		page.agent?.status !== "idle" ||
+		page.agent.activeTurn !== null ||
+		page.agent.provider !== "codex" ||
+		page.agent.persistence?.provider !== "codex" ||
+		page.agent.persistence.sessionId !== thread ||
+		page.entries.some((row) => row.turnId !== turnId)
+	)
+		return;
+	return { epoch: page.epoch, turnId };
+}
 
 function shellPhase(
 	status: string,
@@ -258,7 +279,10 @@ export async function openPaseoNativeSession({
 	// A model connection may close before the daemon publishes the requested stop.
 	let cancellation: "requested" | "interrupted" | "confirmed" | undefined;
 	let confirmedCodexStop: string | undefined;
-	async function cancelWithCodexObservation(stop: CodexStop | undefined) {
+	async function cancelWithCodexObservation(
+		stop: CodexStop | undefined,
+		interrupt: boolean,
+	) {
 		if (stop?.control) {
 			const { binding, drained } = stop.control;
 			drained.resolve(
@@ -269,7 +293,7 @@ export async function openPaseoNativeSession({
 			);
 		}
 		try {
-			await transport.cancel(id);
+			if (interrupt) await transport.cancel(id);
 		} finally {
 			// An SDK acknowledgement is not the native terminal or a model drain.
 			if (stop)
@@ -906,6 +930,9 @@ export async function openPaseoNativeSession({
 			lifetime.signal.throwIfAborted();
 			cancellation = undefined;
 			const codexStop: CodexStop | undefined = skill && {
+				idleSkillTerminal: Promise.withResolvers<
+					IdleCodexSkillTurn | undefined
+				>(),
 				settled: Promise.withResolvers<void>(),
 			};
 			const request = { messageId, text: prompt, codexStop };
@@ -1357,6 +1384,10 @@ export async function openPaseoNativeSession({
 						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
+						if (codexStop?.binding)
+							codexStop.idleSkillTerminal?.resolve(
+								readIdleCodexSkillTurn(page, codexStop.binding.thread, turnId),
+							);
 						if (codexStop?.control) {
 							await codexStop.control.drained.promise;
 							signal.throwIfAborted();
@@ -1423,6 +1454,7 @@ export async function openPaseoNativeSession({
 					try {
 						await reads?.close();
 					} finally {
+						codexStop?.idleSkillTerminal?.resolve(undefined);
 						codexStop?.settled.resolve();
 					}
 				}
@@ -1449,6 +1481,7 @@ export async function openPaseoNativeSession({
 			}
 			const isCompact = operation.text === "/compact";
 			const compaction = operation.codexCompaction;
+			let interrupt = true;
 			try {
 				const page = await transport.timeline(
 					id,
@@ -1457,9 +1490,14 @@ export async function openPaseoNativeSession({
 						: { direction: "tail", limit: 1, wholeTurns: true },
 				);
 				const current = page.agent?.activeTurn?.turnId;
+				const matches = page.entries.filter(
+					({ item }) =>
+						item.type === "user_message" &&
+						item.clientMessageId === operation.messageId &&
+						item.text === operation.text,
+				);
 				if (
 					active !== operation ||
-					(!isCompact && !current) ||
 					page.error ||
 					page.gap ||
 					page.staleCursor ||
@@ -1469,16 +1507,39 @@ export async function openPaseoNativeSession({
 						(page.epoch !== compaction.epoch ||
 							page.agent?.provider !== "codex" ||
 							page.agent.persistence?.provider !== "codex" ||
-							page.agent.persistence.sessionId !== compaction.thread)) ||
-					!page.entries.some(
-						({ turnId, item }) =>
-							(isCompact || turnId === current) &&
-							item.type === "user_message" &&
-							item.clientMessageId === operation.messageId &&
-							item.text === operation.text,
-					)
+							page.agent.persistence.sessionId !== compaction.thread))
 				)
 					throw unknown();
+				if (isCompact || current) {
+					if (!matches.some(({ turnId }) => isCompact || turnId === current))
+						throw unknown();
+				} else {
+					// The original Skill can finish before Stop reads the SDK timeline.
+					// An idle page can confirm that outcome but cannot target an interrupt.
+					if (
+						!control?.binding ||
+						!stop?.idleSkillTerminal ||
+						matches.length !== 1
+					)
+						throw unknown();
+					const idle = readIdleCodexSkillTurn(
+						page,
+						control.binding.thread,
+						matches[0]?.turnId,
+					);
+					if (!idle) throw unknown();
+					const terminal = await Promise.race([
+						stop.idleSkillTerminal.promise,
+						delay(2000, undefined, { ref: false }),
+					]);
+					if (
+						active !== operation ||
+						terminal?.epoch !== idle.epoch ||
+						terminal.turnId !== idle.turnId
+					)
+						throw unknown();
+					interrupt = false;
+				}
 			} catch (error) {
 				if (control) {
 					control.binding = undefined;
@@ -1486,9 +1547,9 @@ export async function openPaseoNativeSession({
 				}
 				throw error;
 			}
-			if (!isCompact) cancellation ??= "requested";
+			if (!isCompact && interrupt) cancellation ??= "requested";
 			try {
-				await cancelWithCodexObservation(stop);
+				await cancelWithCodexObservation(stop, interrupt);
 			} finally {
 				if (isCompact) {
 					lifetime.abort();

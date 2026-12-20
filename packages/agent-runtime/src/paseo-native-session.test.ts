@@ -143,15 +143,24 @@ it("does not promote a late disarmed Skill receipt or close the original read-on
 });
 
 it.each([
-	["completed", true, "stop", false, false],
-	["interrupted", true, "aborted", false, false],
-	["interrupted", true, "aborted", true, false],
-	["interrupted", true, "aborted", true, true],
-	["failed", true, "error", false, false],
-	[undefined, false, undefined, false, false],
+	["completed", true, "stop", false, undefined],
+	["interrupted", true, "aborted", false, undefined],
+	["interrupted", true, "aborted", true, undefined],
+	["interrupted", true, "aborted", true, "active"],
+	["completed", true, "stop", true, "idle"],
+	["failed", true, "error", true, "idle"],
+	["interrupted", true, "aborted", true, "idle"],
+	["completed", true, undefined, true, "wrong turn"],
+	["completed", true, undefined, true, "wrong epoch"],
+	["completed", true, undefined, true, "wrong thread"],
+	["completed", true, undefined, true, "not idle"],
+	["completed", true, undefined, true, "absent active"],
+	["completed", true, undefined, true, "duplicate"],
+	["failed", true, "error", false, undefined],
+	[undefined, false, undefined, false, undefined],
 ] as const)(
 	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s)",
-	async (terminal, accepted, stopReason, stopped, holdStopTimeline) => {
+	async (terminal, accepted, stopReason, stopped, stopPageState) => {
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-skill";
 		const expiresAt = Date.now() + 30000;
@@ -177,6 +186,9 @@ it.each([
 		const drain = Promise.withResolvers<void>();
 		const idlePage = Promise.withResolvers<void>();
 		const stopPage = Promise.withResolvers<void>();
+		const invalidStopPage = stopped && stopReason === undefined;
+		const interruptExpected =
+			stopped && !invalidStopPage && stopPageState !== "idle";
 		let nextPageIsStop = false;
 		let terminalSent = false;
 		const cancelCodexModelTurn = vi.fn(() => drain.promise);
@@ -242,28 +254,53 @@ it.each([
 					nextPageIsStop = false;
 					if (stopping) await stopPage.promise;
 					if (stopped && cancel.mock.calls.length) await idlePage.promise;
+					const turnId =
+						stopping && stopPageState === "wrong turn"
+							? "other-sdk-turn"
+							: "sdk-current";
+					const user = {
+						turnId,
+						item: {
+							type: "user_message",
+							text: prompt,
+							clientMessageId: executionId,
+						},
+					};
 					return {
-						epoch: "same-daemon",
+						epoch:
+							stopping && stopPageState === "wrong epoch"
+								? "other-daemon"
+								: "same-daemon",
 						agent: {
 							provider: "codex",
+							persistence: {
+								provider: "codex",
+								sessionId:
+									stopping && stopPageState === "wrong thread"
+										? "other-thread"
+										: thread,
+							},
+							status:
+								stopping && stopPageState === "not idle" ? "error" : "idle",
 							activeTurn:
-								stopped &&
-								send.mock.calls.length &&
-								(stopping || (!terminalSent && !cancel.mock.calls.length))
-									? { turnId: "sdk-current" }
-									: null,
+								stopping && stopPageState === "absent active"
+									? undefined
+									: (
+												stopping
+													? stopPageState === "active"
+													: stopped &&
+														send.mock.calls.length &&
+														!terminalSent &&
+														!cancel.mock.calls.length
+											)
+										? { turnId: "sdk-current" }
+										: null,
 						},
 						entries: [
+							user,
+							...(stopping && stopPageState === "duplicate" ? [user] : []),
 							{
-								turnId: "sdk-current",
-								item: {
-									type: "user_message",
-									text: prompt,
-									clientMessageId: executionId,
-								},
-							},
-							{
-								turnId: "sdk-current",
+								turnId,
 								item: { type: "assistant_message", text: "fixture answer" },
 							},
 						],
@@ -293,9 +330,10 @@ it.each([
 				await vi.waitFor(() =>
 					expect(recordNativeAcceptance).toHaveBeenCalled(),
 				);
-				nextPageIsStop = holdStopTimeline;
+				nextPageIsStop = stopPageState !== undefined;
 				stopping = native.cancel();
-				if (holdStopTimeline) {
+				void stopping.catch(() => {});
+				if (stopPageState) {
 					expect(native.isObservingCodexStop(executionId)).toBe(true);
 					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
 					terminalSent = true;
@@ -305,15 +343,25 @@ it.each([
 					expect(cancel).not.toHaveBeenCalled();
 					stopPage.resolve();
 				}
-				await vi.waitFor(() =>
-					expect(cancel).toHaveBeenCalledExactlyOnceWith(id),
-				);
-				expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(original);
-				expect(native.isObservingCodexStop(executionId)).toBe(true);
-				expect(native.isObservingCodexStop("other-execution")).toBe(false);
+				if (!invalidStopPage) {
+					await vi.waitFor(() =>
+						expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(
+							original,
+						),
+					);
+					if (interruptExpected)
+						expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
+					else expect(cancel).not.toHaveBeenCalled();
+					expect(native.isObservingCodexStop(executionId)).toBe(true);
+					expect(native.isObservingCodexStop("other-execution")).toBe(false);
+				}
 			}
 			nativeTerminal.resolve(terminal);
-			if (stopped) {
+			if (invalidStopPage) {
+				await expect(stopping).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
+				expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+				expect(cancel).not.toHaveBeenCalled();
+			} else if (stopped) {
 				expect(native.isObservingCodexStop(executionId)).toBe(true);
 				idlePage.resolve();
 				const settled = vi.fn();
@@ -323,7 +371,7 @@ it.each([
 				drain.resolve();
 				await stopping;
 			}
-			if (accepted) {
+			if (accepted && !invalidStopPage) {
 				await expect(observed).resolves.toMatchObject({ stopReason });
 				expect(recordNativeAcceptance).toHaveBeenCalledExactlyOnceWith(
 					original,
@@ -336,9 +384,11 @@ it.each([
 			} else {
 				expect(await observed).toBeInstanceOf(Error);
 				expect(markUnknown).toHaveBeenCalledOnce();
-				expect(update).not.toHaveBeenCalled();
+				if (!invalidStopPage) expect(update).not.toHaveBeenCalled();
 			}
-			expect(native.isObservingCodexStop(executionId)).toBe(stopped);
+			expect(native.isObservingCodexStop(executionId)).toBe(
+				stopped && !invalidStopPage,
+			);
 			expect(native.isObservingCodexStop("other-execution")).toBe(false);
 			expect(send).toHaveBeenCalledExactlyOnceWith(
 				id,
