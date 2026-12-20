@@ -94,6 +94,7 @@ import {
 } from "./session-workload-adapter.js";
 import { skillHubDeliveryIdentityV1 } from "./skill-hub-delivery.js";
 import { nativeEgressFixture } from "./test-support/native-egress.js";
+import { ordinarySessionStoreFixture } from "./test-support/ordinary-session-store.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -434,9 +435,26 @@ const browserSessionDeclaration = {
 	},
 };
 
-it.each(["codex", "claude", "pi", "opencode"] as const)(
-	"Worker prepares and routes only an authorized %s stdio Session and retains control after withdrawal",
-	async (provider) => {
+const stdioMonitoringScenarios = [
+	{ change: "unchanged", expired: false, channelChanged: false },
+	{ change: "expired", expired: true, channelChanged: false },
+	{ change: "channels", expired: false, channelChanged: true },
+	{ change: "expired and channels", expired: true, channelChanged: true },
+] as const;
+
+it.each(
+	(["codex", "claude", "pi", "opencode"] as const).flatMap((provider) =>
+		stdioMonitoringScenarios.flatMap((scenario) =>
+			(["before tick", "after observe"] as const).map((timing) => ({
+				provider,
+				...scenario,
+				timing,
+			})),
+		),
+	),
+)(
+	"Worker prepares and routes $provider stdio with $change $timing",
+	async ({ provider, change, expired, channelChanged, timing }) => {
 		const { previewCandidateAdoptionFixtureV1 } = await import(
 			"./preview-candidate-adoption.fixture.js"
 		);
@@ -837,12 +855,13 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 
 		// The same Agent retains an ordinary Session under its own frozen
 		// Driver and Pod while a newly created Session uses the candidate.
+		const originalSandboxId = "31ee8baa-4570-41de-b748-4d52ab0f88d2";
 		const oldSandbox = {
 			...claim.sandbox,
 			sessionId: "ordinary-conversation",
-			sandboxId: "ordinary-allocation",
-			resourceName: "sandbox-ordinary-allocation",
-			workspaceScope: "ordinary-allocation",
+			sandboxId: originalSandboxId,
+			resourceName: `sandbox-${originalSandboxId}`,
+			workspaceScope: originalSandboxId,
 		};
 		const ordinaryWorker = {
 			...options,
@@ -963,7 +982,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				.toBe(true);
 		}
 
-		const original = {
+		const candidateRenewalRequest = {
 			...request,
 			registeredRuntime: { hostPodUid, sessionPodUid: podUid },
 			workload: null,
@@ -1001,7 +1020,25 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			modelCatalog,
 		});
 		const observeWorkload = vi.spyOn(monitorRuntime, "observe");
+		const promote = monitorRuntime.promote;
 		const promoteWorkload = vi.spyOn(monitorRuntime, "promote");
+		const management = {
+			schemaVersion: 1,
+			agentId: deployment.agentId,
+			applicationId: "application-a",
+			applicantId: "owner-a",
+			ownerIds: [oldSandbox.principal.id],
+			availability: [],
+			decisionReason: null,
+			revision: 1,
+			workloadRevision: 1,
+			fence: 1,
+			status: "available",
+			desiredState: "running",
+			serviceAvailability: "ready",
+			approvalRevision: 1,
+			failureCode: null,
+		} as const;
 		let monitored = workload;
 		const monitor = createWorkloadReconciliationV1({
 			runtime: monitorRuntime,
@@ -1013,23 +1050,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 							step({
 								state: monitored,
 								configuration,
-								management: {
-									schemaVersion: 1,
-									agentId: deployment.agentId,
-									applicationId: "application-a",
-									applicantId: "owner-a",
-									ownerIds: ["owner-a"],
-									availability: [],
-									decisionReason: null,
-									revision: 1,
-									workloadRevision: 1,
-									fence: 1,
-									status: "available",
-									desiredState: "running",
-									serviceAvailability: "ready",
-									approvalRevision: 1,
-									failureCode: null,
-								},
+								management,
 								traceId: "expiry-monitor-trace",
 								requestId: "expiry-monitor-request",
 							}),
@@ -1049,42 +1070,91 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			.spyOn(Date, "now")
 			.mockReturnValue(identity.validUntil - 1);
 		try {
-			for (const offset of [-1, 1, 2, 3]) {
-				wallClock.mockReturnValue(identity.validUntil + offset);
+			const applyChange = () => {
+				if (channelChanged) authority.configurationRevision += 1;
+				if (expired) wallClock.mockReturnValue(identity.validUntil + 1);
+			};
+			for (const tick of [1, 2, 3, 4]) {
+				if (tick === 2) {
+					if (timing === "before tick") applyChange();
+					else {
+						promoteWorkload.mockImplementationOnce(async (...args) => {
+							applyChange();
+							return promote(...args);
+						});
+					}
+				}
+				const candidateAllowed = tick === 1 || (!expired && !channelChanged);
 				await expect(monitor.tick("worker-a")).resolves.toBe("advanced");
 				expect(
 					monitored,
-					`Workload at ${offset} ms relative to candidate expiry`,
+					`Workload on tick ${tick} with ${change} ${timing}`,
 				).toMatchObject({
 					phase: "ready",
 					identity: agentIdentity,
 					verified: version,
 				});
+				const store = await ordinarySessionStoreFixture({
+					claim: oldClaim,
+					observation: oldReady,
+					workload: monitored,
+					management,
+					configurationRevision: authority.configurationRevision,
+				});
+				const ordinaryState = await store.readRuntimeState(false);
+				const originalExecutionState = await store.readRuntimeState(true);
+				if (!ordinaryState || !originalExecutionState)
+					throw new Error("Missing original ordinary state");
+				for (const retained of [ordinaryState, originalExecutionState]) {
+					expect(retained).toMatchObject({
+						retainedOrdinaryBusiness: true,
+						retainedPaseoSource: {
+							sandbox: oldSandbox,
+							modelProjection: plainProjection,
+							observation: oldReady,
+						},
+					});
+				}
 				for (const command of [
 					"turn.submit",
 					"execution.renew",
 					"session.status",
 				] as const) {
-					const original = await resolve({
+					const ordinaryRoute = await resolve({
 						...registered,
 						workload: monitored,
+						sandboxResource:
+							command === "turn.submit"
+								? ordinaryState
+								: originalExecutionState,
 						command,
 						reuseSignedReadiness: undefined,
 					});
-					expect(original.baseUrl).toContain(oldSandbox.resourceName);
-					expect(original).not.toHaveProperty("originalStatusOnly");
+					expect(ordinaryRoute.baseUrl).toContain(oldSandbox.resourceName);
+					expect(ordinaryRoute).not.toHaveProperty("originalStatusOnly");
 				}
+				await expect(
+					resolve({
+						...registered,
+						workload: monitored,
+						sandboxResource: originalExecutionState,
+						purpose: "control",
+						command: "turn.stop",
+					}),
+				).resolves.toMatchObject({
+					baseUrl: expect.stringContaining(oldSandbox.resourceName),
+				});
 				const submitCandidate = resolveMonitoredCandidate({
 					...request,
 					workload: monitored,
 				});
 				const renewCandidate = () =>
 					resolveMonitoredCandidate({
-						...original,
+						...candidateRenewalRequest,
 						workload: monitored,
 						command: "execution.renew",
 					});
-				if (offset < 0) {
+				if (candidateAllowed) {
 					await expect(submitCandidate).resolves.toMatchObject({
 						baseUrl: acceptedRoute.baseUrl,
 					});
@@ -1099,6 +1169,24 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 					await expect(renewCandidate()).rejects.toMatchObject({
 						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
 					});
+					await expect(
+						resolveMonitoredCandidate({
+							...candidateRenewalRequest,
+							workload: monitored,
+							command: "session.status",
+						}),
+					).resolves.toMatchObject({
+						baseUrl: acceptedRoute.baseUrl,
+						originalStatusOnly: true,
+					});
+					await expect(
+						resolveMonitoredCandidate({
+							...candidateRenewalRequest,
+							workload: monitored,
+							purpose: "control",
+							command: "turn.stop",
+						}),
+					).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
 				}
 			}
 			for (const invalid of withdrawnApprovals) {
@@ -1122,13 +1210,24 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 						reuseSignedReadiness: undefined,
 					}),
 				).resolves.toMatchObject({ originalStatusOnly: true });
+				await expect(
+					denyOrdinary({
+						...registered,
+						workload: monitored,
+						purpose: "control",
+						command: "turn.stop",
+					}),
+				).resolves.toMatchObject({
+					baseUrl: expect.stringContaining(oldSandbox.resourceName),
+				});
 			}
-			await expect(
-				createWorkloadRuntimeV1({ ...options, modelCatalog }).promote({
-					...monitored,
-					phase: "promoting",
-				}),
-			).rejects.toThrow("MODEL_CONFIGURATION_UNAVAILABLE");
+			if (expired || channelChanged)
+				await expect(
+					createWorkloadRuntimeV1({ ...options, modelCatalog }).promote({
+						...monitored,
+						phase: "promoting",
+					}),
+				).rejects.toThrow("MODEL_CONFIGURATION_UNAVAILABLE");
 
 			expect(observeWorkload).toHaveBeenCalledTimes(4);
 			expect(promoteWorkload).toHaveBeenCalledTimes(4);
@@ -1143,6 +1242,12 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		if (!drain.lifecycle) throw new Error("Missing original lifecycle");
 		const lifecycle = {
 			...drain.lifecycle,
+			authority: {
+				...drain.lifecycle.authority,
+				managementRevision: management.revision,
+				managementFence: management.fence,
+				workloadRevision: management.workloadRevision,
+			},
 			reason: "idle_reclaim" as const,
 			resumeRequested: true,
 		};
@@ -1165,23 +1270,42 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				...lifecycle,
 				stopReceipt: stopped.sourceStop,
 				deletionProgress: [...progress.values()],
-				preparation: {
-					generation: oldSandbox.generation,
-					resourceFence: drain.resourceFence,
-				},
 			},
 		};
 		const writesBeforeResume = f.writes.length;
 		const resumeClock = vi
 			.spyOn(Date, "now")
-			.mockReturnValue(identity.validUntil + 1);
+			.mockReturnValue(identity.validUntil + (expired ? 1 : -1));
 		try {
+			const onWait = vi.fn();
+			const stoppedStore = await ordinarySessionStoreFixture({
+				claim: resume,
+				observation: stopped,
+				workload: monitored,
+				management,
+				configurationRevision: authority.configurationRevision,
+			});
+			const recovery = await stoppedStore.claimResume(onWait);
+			expect(
+				onWait,
+				"Store waits instead of claiming the original PVC",
+			).not.toHaveBeenCalled();
+			expect(recovery).toMatchObject({
+				modelProjection: plainProjection,
+				lifecycle: {
+					preparation: {
+						generation: oldSandbox.generation,
+						resourceFence: drain.resourceFence,
+					},
+				},
+			});
+			if (!recovery) throw new Error("Missing original PVC claim");
 			for (const invalid of withdrawnApprovals)
 				await expect(
-					receiver({ ...options, ...invalid })(resume, signal),
+					receiver({ ...options, ...invalid })(recovery, signal),
 				).rejects.toMatchObject({ code: "policy" });
 			expect(f.writes).toHaveLength(writesBeforeResume);
-			const resumed = await receiver(options)(resume, signal);
+			const resumed = await receiver(options)(recovery, signal);
 			expect(resumed).toMatchObject({
 				status: "observed",
 				resources: expect.arrayContaining([
@@ -1193,6 +1317,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			});
 		} finally {
 			resumeClock.mockRestore();
+			authority.configurationRevision = deployment.configRevision + 1;
 		}
 
 		const rejectedRevisions = route({
@@ -1224,7 +1349,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			});
 
 		await expect(
-			resolve({ ...original, command: "execution.renew" }),
+			resolve({ ...candidateRenewalRequest, command: "execution.renew" }),
 		).resolves.toMatchObject({
 			businessRenewalValidUntil:
 				provider === "claude" ? browserDeadline : identity.validUntil,
@@ -1240,43 +1365,53 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			);
 			const missingBrowser = route(options);
 			await expect(
-				missingBrowser({ ...original, command: "execution.renew" }),
+				missingBrowser({
+					...candidateRenewalRequest,
+					command: "execution.renew",
+				}),
 			).rejects.toMatchObject({
 				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
 			});
 			await expect(
-				missingBrowser({ ...original, command: "session.status" }),
+				missingBrowser({
+					...candidateRenewalRequest,
+					command: "session.status",
+				}),
 			).resolves.toMatchObject({ originalStatusOnly: true });
 			await expect(
 				missingBrowser({
-					...original,
+					...candidateRenewalRequest,
 					purpose: "control",
 					command: "turn.stop",
 				}),
 			).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
 		}
 		await expect(
-			withdrawn({ ...original, command: "execution.renew" }),
+			withdrawn({ ...candidateRenewalRequest, command: "execution.renew" }),
 		).rejects.toMatchObject({
 			code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
 		});
 		await expect(
-			withdrawn({ ...original, command: "session.status" }),
+			withdrawn({ ...candidateRenewalRequest, command: "session.status" }),
 		).resolves.toMatchObject({
 			baseUrl: acceptedRoute.baseUrl,
 			originalStatusOnly: true,
 		});
 		await expect(
-			withdrawn({ ...original, purpose: "control", command: "turn.stop" }),
+			withdrawn({
+				...candidateRenewalRequest,
+				purpose: "control",
+				command: "turn.stop",
+			}),
 		).resolves.toMatchObject({
 			baseUrl: acceptedRoute.baseUrl,
 		});
 		await expect(
 			withdrawn({
-				...original,
+				...candidateRenewalRequest,
 				command: "session.status",
 				registeredRuntime: {
-					...original.registeredRuntime,
+					...candidateRenewalRequest.registeredRuntime,
 					sessionPodUid: "replacement",
 				},
 			}),

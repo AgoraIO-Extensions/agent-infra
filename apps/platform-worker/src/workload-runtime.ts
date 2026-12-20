@@ -2176,7 +2176,6 @@ export function createWorkloadRuntimeV1(
 				state.agentId,
 				state.sourceConfigurationRevision,
 				formal,
-				installed.target.configurationRevision,
 			);
 			return binding &&
 				verifiedWorkloadCapacityMatchesV1(

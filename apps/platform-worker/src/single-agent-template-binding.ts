@@ -252,13 +252,12 @@ export async function readNamedPaseoConfigurationRevisionV1(
 	return undefined;
 }
 
-/** Read the current ordinary Runtime and the overlay already installed on its Agent Pod. */
+/** Read the installed overlay for the ordinary Runtime revision, including after channel changes. */
 export async function readStdioWorkloadBindingForOrdinarySessionV1(
 	source: WorkerTemplateBindingSourceV1,
 	agentId: string,
 	runtimeRevision: number,
 	ordinary: StandardTemplateModelBindingV1,
-	expectedConfigurationRevision?: number,
 ) {
 	const active = source.paseoStdioCandidate;
 	if (
@@ -276,8 +275,6 @@ export async function readStdioWorkloadBindingForOrdinarySessionV1(
 		if (
 			current?.outcome !== "found" ||
 			current.runtimeRevision !== runtimeRevision ||
-			(expectedConfigurationRevision !== undefined &&
-				current.configurationRevision !== expectedConfigurationRevision) ||
 			current.source.imageDigest !== ordinary.imageDigest
 		)
 			return undefined;
