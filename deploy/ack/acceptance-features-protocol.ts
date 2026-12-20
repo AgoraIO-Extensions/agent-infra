@@ -1,6 +1,6 @@
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
-import type { createAcceptanceSessionFlow } from "./acceptance-session.ts";
+import { acceptanceSessionFailureMessage, type createAcceptanceSessionFlow } from "./acceptance-session.ts";
 
 export type FeatureOwner = { userId: string };
 type Headers = Readonly<Record<PropertyKey, unknown>>;
@@ -38,8 +38,10 @@ export const opaque = (value: unknown): value is string =>
 	typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$/u.test(value);
 export const positive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
-export class FeatureFailure extends Error {}
+class FeatureFailure extends Error {}
 export const reject = (message: string): never => { throw new FeatureFailure(message); };
+export const featureFailureMessage = (error: unknown) =>
+	error instanceof FeatureFailure ? error.message : acceptanceSessionFailureMessage(error) ?? "ACCEPTANCE_FEATURE_FAILED";
 export function responseError(label: string, response: Response): never {
 	const status = Number.isSafeInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : "unknown";
 	const code = response.code && apiCodes.has(response.code) ? " " + response.code : "";

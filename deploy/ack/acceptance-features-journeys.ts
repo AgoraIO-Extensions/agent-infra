@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { SkillProviderIdV1Schema } from "../../packages/contracts/src/skill-hub.ts";
 import { AcceptanceSseError, type AcceptanceSseDiagnostics } from "./acceptance-session-stream.ts";
 import {
-	bindingsPath, encode, FeatureFailure, opaque, positive, record, reject, responseError, seconds,
+	bindingsPath, encode, featureFailureMessage, opaque, positive, record, reject, responseError, seconds,
 	type FeatureOperations, type FeatureOwner,
 } from "./acceptance-features-protocol.ts";
 
@@ -30,7 +30,7 @@ function outcome<User extends FeatureOwner>(ops: FeatureOperations<User>, result
 		result.error = error.message;
 		result.sse = error.sse;
 	} else {
-		result.error = error instanceof FeatureFailure ? error.message : "ACCEPTANCE_FEATURE_FAILED";
+		result.error = featureFailureMessage(error);
 	}
 }
 

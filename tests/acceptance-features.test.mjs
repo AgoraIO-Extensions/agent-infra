@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createAcceptanceFeatures } from "../deploy/ack/acceptance-features.ts";
 import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
+import { createAcceptanceSessionFlow } from "../deploy/ack/acceptance-session.ts";
 
 const now = Date.parse("2026-12-20T00:00:00Z");
 const future = new Date(now + 30 * 86_400_000).toISOString();
@@ -35,6 +36,9 @@ function fixture({
 	cancellation = acceptanceCancellation(),
 	intercept,
 	send,
+	realSession = false,
+	authenticatedHeaders = () => ({ cookie: "fixture-auth" }),
+	onReady,
 } = {}) {
 	const trace = [];
 	const policy = {
@@ -317,7 +321,11 @@ function fixture({
 			trace.push({ method: "projection", path: "file-deployment" });
 		},
 	};
-	const session = {
+	const ownedHeaders = () => ({
+		cookie: "fixture-auth",
+		origin: "https://fixture.invalid",
+	});
+	const sessionStub = {
 		openConversation: async () => {
 			trace.push({ method: "conversation", path: "new" });
 			return {
@@ -344,14 +352,24 @@ function fixture({
 		request,
 		cancellation,
 		files,
-		session,
-		authenticatedHeaders: () => ({ cookie: "fixture-auth" }),
-		ownedHeaders: () => ({
-			cookie: "fixture-auth",
-			origin: "https://fixture.invalid",
-		}),
+		session: realSession
+			? createAcceptanceSessionFlow({
+					request,
+					openEvents: () => {
+						trace.push({ method: "stream", path: "events" });
+						throw new Error(privateError);
+					},
+					cancellation,
+					authenticatedHeaders,
+					ownedHeaders,
+					now: () => time,
+				})
+			: sessionStub,
+		authenticatedHeaders,
+		ownedHeaders,
 		waitAgentReady: async () => {
 			trace.push({ method: "ready", path: "agent" });
+			await onReady?.();
 		},
 		sleep: async (ms) => {
 			time += fault === "pending-sync" ? 600_000 : ms;
@@ -441,6 +459,136 @@ for (const fault of ["shared", "foreign"]) {
 		);
 	});
 }
+
+const sessionFailures = [
+	[
+		"session unavailable",
+		{ status: 200, json: { sessionAvailability: "unavailable" } },
+	],
+	[
+		"conversation read returned 403",
+		{ status: 403, code: privateError, json: { message: privateError } },
+	],
+	[
+		"conversation creation returned 403 AUTHORIZATION_REVOKED",
+		undefined,
+		{
+			status: 403,
+			code: "AUTHORIZATION_REVOKED",
+			json: { message: privateError },
+		},
+	],
+	[
+		"conversation creation returned 403",
+		undefined,
+		{ status: 403, code: privateError, json: { message: privateError } },
+	],
+];
+for (const type of ["files", "skills"]) {
+	for (const [
+		error,
+		detail,
+		creation = { status: 201, json: { conversationId: "conversation" } },
+	] of sessionFailures) {
+		test(`${type} with real session retains only the safe failure "${error}"`, async () => {
+			const f = fixture({
+				type,
+				realSession: true,
+				intercept: ({ method, path }) => {
+					if (
+						method === "POST" &&
+						path === `/api/v1/agents/${agentId}/conversations`
+					)
+						return creation;
+					if (method === "GET" && path === "/api/v2/conversations/conversation")
+						return detail;
+				},
+			});
+			const result =
+				type === "files"
+					? await f.flow.filesJourney(agentId, owner)
+					: await f.flow.skillsJourney(agentId, owner, bearer, stamp);
+			assert.deepEqual(
+				[result.stage, result.passed, result.error],
+				[type === "files" ? "conversation" : "reply", false, error],
+			);
+			assert.doesNotMatch(
+				JSON.stringify(result),
+				new RegExp(privateError, "u"),
+			);
+			assert.equal(
+				f.trace.filter(
+					({ path }) => path === `/api/v1/agents/${agentId}/conversations`,
+				).length,
+				1,
+			);
+			assert.equal(
+				f.trace.filter(
+					({ path }) => path === "/api/v2/conversations/conversation",
+				).length,
+				detail ? 1 : 0,
+			);
+			assert.equal(
+				f.trace.some(
+					({ path, method }) =>
+						path.endsWith("/messages") || method === "stream",
+				),
+				false,
+			);
+		});
+	}
+	test(`${type} redacts an unknown session exception`, async () => {
+		const f = fixture({
+			type,
+			send: () => {
+				throw new Error(privateError);
+			},
+		});
+		const result =
+			type === "files"
+				? await f.flow.filesJourney(agentId, owner)
+				: await f.flow.skillsJourney(agentId, owner, bearer, stamp);
+		assert.deepEqual(
+			[result.stage, result.passed, result.error],
+			["reply", false, "ACCEPTANCE_FEATURE_FAILED"],
+		);
+		assert.doesNotMatch(JSON.stringify(result), new RegExp(privateError, "u"));
+	});
+}
+
+for (const hook of ["authenticatedHeaders", "onReady"]) {
+	test(`Agent provisioning redacts an unknown ${hook} exception`, async () => {
+		const f = fixture({
+			[hook]: () => {
+				throw new Error(privateError);
+			},
+		});
+		await assert.rejects(f.flow.ensureFeatureAgent(owner, bearer, relay), {
+			message: "ACCEPTANCE_FEATURE_FAILED",
+		});
+		assert.equal(f.writes().length, hook === "authenticatedHeaders" ? 0 : 2);
+	});
+}
+
+test("Agent provisioning preserves cancellation while waiting for readiness", async () => {
+	const cancellation = acceptanceCancellation();
+	const readiness = Promise.withResolvers();
+	const entered = Promise.withResolvers();
+	const f = fixture({
+		cancellation,
+		onReady: () => {
+			entered.resolve();
+			return readiness.promise;
+		},
+	});
+	const result = f.flow.ensureFeatureAgent(owner, bearer, relay);
+	await entered.promise;
+	cancellation.cancel();
+	await assert.rejects(result, (error) => error === cancellation.signal.reason);
+	readiness.resolve();
+	await cancellation.settleWrites();
+	assert.equal(f.writes().length, 2);
+});
 
 test("Agent selection reads later pages and rejects ambiguity, loops and drift before any write", async () => {
 	const paged = fixture({ fault: "pagination" });

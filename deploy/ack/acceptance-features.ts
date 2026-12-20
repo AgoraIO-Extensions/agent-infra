@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { pickAcceptanceCandidate } from "./acceptance-session.ts";
 import { runFilesJourney, runSkillsJourney } from "./acceptance-features-journeys.ts";
-import { bindingsPath, encode, opaque, positive, record, reject, responseError,
+import { bindingsPath, encode, featureFailureMessage, opaque, positive, record, reject, responseError,
 	type FeatureOperations, type FeatureOptions, type FeatureOwner, type Method, type RequestOptions } from "./acceptance-features-protocol.ts";
 
 function ownedFeatureAgent(value: unknown, user: FeatureOwner, name: string) {
@@ -140,23 +140,28 @@ export function createAcceptanceFeatures<User extends FeatureOwner>({
 	}
 
 	async function ensureFeatureAgent(user: User, token: string, relayKey: string) {
-		if (!opaque(user.userId)) return reject("ACCEPTANCE_FEATURE_AGENT_OWNERSHIP_MISMATCH");
-		const existing = await findAgent(user);
-		const agentId = existing?.agentId ?? await createAgent(user, token, relayKey);
-		if (existing) {
-			await requireAgent(user, agentId);
-			await unbindSkills(user, agentId);
-			const current = await requireAgent(user, agentId);
-			if (current.managementStatus === "stopped") {
-				const started = await call("POST", `/api/v2/agents/${encode(agentId)}/commands`, {
-					headers: { authorization: `Bearer ${token}`, "idempotency-key": uuid() },
-					body: { schemaVersion: 1, command: "start" },
-				});
-				if (![200, 202].includes(started.status)) responseError("feature agent start", started);
+		try {
+			if (!opaque(user.userId)) return reject("ACCEPTANCE_FEATURE_AGENT_OWNERSHIP_MISMATCH");
+			const existing = await findAgent(user);
+			const agentId = existing?.agentId ?? await createAgent(user, token, relayKey);
+			if (existing) {
+				await requireAgent(user, agentId);
+				await unbindSkills(user, agentId);
+				const current = await requireAgent(user, agentId);
+				if (current.managementStatus === "stopped") {
+					const started = await call("POST", `/api/v2/agents/${encode(agentId)}/commands`, {
+						headers: { authorization: `Bearer ${token}`, "idempotency-key": uuid() },
+						body: { schemaVersion: 1, command: "start" },
+					});
+					if (![200, 202].includes(started.status)) responseError("feature agent start", started);
+				}
 			}
+			await ready(agentId, token);
+			return agentId;
+		} catch (error) {
+			cancellation.signal.throwIfAborted();
+			return reject(featureFailureMessage(error));
 		}
-		await ready(agentId, token);
-		return agentId;
 	}
 
 	const operations: FeatureOperations<User> = { read, write, requireAgent, currentVersion, bindingStatus, ready, wait,
