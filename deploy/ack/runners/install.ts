@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
+import { setImmediate } from "node:timers/promises";
 import { historyInstallClient, protectedSource } from "./history-install-client.ts";
 import { installProductionHelmHistory } from "./install-storage.ts";
 
@@ -65,25 +66,31 @@ async function productionHistory(args: string[], env: NodeJS.ProcessEnv, signal:
 				identity.status.userInfo.groups.every(atom) && !identity.status.userInfo.groups.includes("system:unauthenticated"))),
 		invalidIdentity);
 		await installProductionHelmHistory(io);
-		signal.throwIfAborted();
 	} finally {
 		await io.close();
 	}
+	signal.throwIfAborted();
 }
 
 if (import.meta.main) {
 	const controller = new AbortController();
 	const abort = () => controller.abort(new Error("RUNNER_INSTALL_INTERRUPTED"));
-	for (const name of ["SIGINT", "SIGTERM"] as const) process.on(name, abort);
+	const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+	for (const name of signals) process.on(name, abort);
+	let failure: string | undefined;
 	try {
 		await productionHistory(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
-		const reason = controller.signal.aborted ? "RUNNER_INSTALL_INTERRUPTED" :
-			error instanceof Error && /^RUNNER_(?:INSTALL|HISTORY|STORAGE)_[A-Z_]+$/u.test(error.message)
-				? error.message : "RUNNER_INSTALL_FAILED";
-		console.error(reason);
-		process.exitCode = 1;
+		failure = error instanceof Error && /^RUNNER_(?:INSTALL|HISTORY|STORAGE)_[A-Z_]+$/u.test(error.message)
+			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
-		for (const name of ["SIGINT", "SIGTERM"] as const) process.removeListener(name, abort);
+		// Keep signal handlers active while events queued during synchronous cleanup are delivered.
+		await setImmediate();
+		if (controller.signal.aborted) failure = "RUNNER_INSTALL_INTERRUPTED";
+		if (failure) {
+			console.error(failure);
+			process.exitCode = 1;
+		}
+		for (const name of signals) process.removeListener(name, abort);
 	}
 }

@@ -88,6 +88,7 @@ function mock() {
 	if (args[0] === "config") {
 		assert.deepEqual(args, ["config", "view", "--minify", "-o", "json"]);
 		events("config");
+		if (scenario === "hangup-config") process.kill(process.ppid, "SIGHUP");
 		process.stdout.write(readFileSync(path, "utf8"));
 		return;
 	}
@@ -200,6 +201,15 @@ function mock() {
 						process.kill(process.ppid, "SIGTERM");
 						return;
 					}
+					if (
+						scenario === "hangup-patch" ||
+						scenario === "hangup-patch-reply"
+					) {
+						// A fallback exit bounds a broken CLI without cleaning its child socket for it.
+						setTimeout(() => process.exit(0), 2000).unref();
+						process.kill(process.ppid, "SIGHUP");
+						if (scenario === "hangup-patch") return;
+					}
 					response.end(
 						JSON.stringify({
 							kind: "PartialObjectMetadata",
@@ -217,8 +227,13 @@ function mock() {
 		listen.listen(socket);
 		process.on("SIGTERM", () => {
 			events("proxy-stopped");
+			if (scenario === "hangup-closing") process.kill(process.ppid, "SIGHUP");
 			listen.close(() => process.exit(0));
 		});
+		if (scenario === "hangup-opening") {
+			setTimeout(() => process.exit(0), 2000).unref();
+			process.kill(process.ppid, "SIGHUP");
+		}
 		return;
 	}
 	const text = args.join(" ");
@@ -540,6 +555,32 @@ test("response, request or source failures stop without replay or granting histo
 				assert.equal(result.error, "RUNNER_INSTALL_INTERRUPTED");
 			if (result.trace.includes("table"))
 				assert.equal(result.trace.at(-1), "proxy-stopped");
+		});
+	}
+});
+
+test("terminal hangup follows the normal interruption and proxy cleanup path", async (t) => {
+	for (const [scenario, lastOperation] of [
+		["hangup-config", "config"],
+		["hangup-opening", "proxy"],
+		["hangup-patch", "patch-metadata"],
+		["hangup-patch-reply", "patch-metadata"],
+		["hangup-closing", "history"],
+	]) {
+		await t.test(scenario, (t) => {
+			const result = run(t, scenario);
+			assert.equal(result.status, 1, JSON.stringify(result));
+			assert.equal(result.error, "RUNNER_INSTALL_INTERRUPTED");
+			if (scenario !== "hangup-config")
+				assert.equal(result.trace.at(-1), "proxy-stopped");
+			assert.equal(
+				result.trace.filter((step) => step !== "proxy-stopped").at(-1),
+				lastOperation,
+			);
+			assert.equal(
+				result.trace.includes("grant"),
+				scenario === "hangup-closing",
+			);
 		});
 	}
 });

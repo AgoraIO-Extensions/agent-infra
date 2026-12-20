@@ -12,7 +12,7 @@ AGENT_INFRA_KUBECONFIG=/path/to/installer-kubeconfig \
 
 kubectl、Helm 与元数据请求沿用同一 kubeconfig、context 和 HTTPS API 服务端。Helm 使用
 `HELM_DRIVER=secret`，只执行原生 release 元数据查询。元数据请求通过本次安装的私有 Unix socket，
-保持原 Table 库存查询及 PartialObjectMetadata 干跑补丁。命令结束、失败或收到中断信号时回收代理。
+保持原 Table 库存查询及 PartialObjectMetadata 干跑补丁。命令结束、失败或收到 SIGHUP、SIGINT、SIGTERM 时回收代理。
 诊断仅输出固定错误代码。检查遇到目标、来源或响应变化时停止，现场由原安装者核对已提交对象。
 
 ```sh

@@ -5,7 +5,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, read
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { installProductionHelmHistory } from "./install-storage.ts";
 
@@ -153,6 +153,7 @@ export async function historyInstallClient(
 		for (const verify of referencedSources) verify();
 	};
 	const run = async (tool: "kubectl" | "helm", args: string[], input?: string) => {
+		await setImmediate(undefined, { signal });
 		proveSource();
 		const result = await new Promise<{ status: number; stdout: string; stderr: string }>(resolve => {
 			const child = execFile(tool, args, {
@@ -233,10 +234,12 @@ export async function historyInstallClient(
 			return run("helm", [...prefix, "--kube-context", context, "--kube-apiserver", server, ...args]);
 		},
 		async request(input) {
+			await setImmediate(undefined, { signal });
 			proveSource();
 			const headers = metadataHeaders(input);
 			proxy ??= startProxy();
 			await proxy.ready;
+			proveSource();
 			const metadata = await sendMetadata(proxy.socket, input, headers, signal);
 			proveSource();
 			return metadata;
