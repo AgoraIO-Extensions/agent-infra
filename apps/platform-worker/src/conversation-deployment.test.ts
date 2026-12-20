@@ -404,7 +404,7 @@ function fixture(driver: "codex" | "claude" = "codex") {
 }
 
 it.each(["codex", "claude", "pi", "opencode"] as const)(
-	"Worker prepares only a valid new %s stdio Session and freezes the same Host identity",
+	"Worker prepares and routes only an authorized %s stdio Session and retains control after withdrawal",
 	async (provider) => {
 		const { previewCandidateAdoptionFixtureV1 } = await import(
 			"./preview-candidate-adoption.fixture.js"
@@ -423,11 +423,30 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			stdioProvider: provider,
 		});
 		if (!preview.stdio) throw Error("Missing test binding");
-		const identity = paseoStdioCandidateIdentityV1(preview.stdio);
+		const signingKeys = generateKeyPairSync("ed25519");
+		const signing = {
+			workerId: "worker-a",
+			issuer: "platform",
+			keyId: "grant-key-a",
+			privateKey: signingKeys.privateKey,
+		};
 		const policy = {
 			...f.options.policy,
 			namespace: preview.stdio.scope.namespace,
+			runtimeAuth: {
+				...sessionSandboxRuntimeAuthFixture,
+				grantPublicKey: signingKeys.publicKey
+					.export({ type: "spki", format: "pem" })
+					.toString(),
+			},
 		};
+		const capacity = {
+			...preview.stdio.capacity,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+		};
+		const installed = { ...preview.stdio, capacity };
+		const identity = paseoStdioCandidateIdentityV1(installed);
 		const driver = provider === "opencode" ? "acp" : provider;
 		const plainProjection = sessionSandboxModelProjectionFixture({
 			agentId: deployment.agentId,
@@ -437,6 +456,18 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			driver,
 			...(provider !== "claude" && { transport: "paseo-sdk-pod" }),
 		});
+		const browserOnlyProjection =
+			provider === "claude"
+				? sessionSandboxModelProjectionFixture({
+						agentId: deployment.agentId,
+						configurationRevision: deployment.configRevision,
+						imageDigest: deployment.imageDigest,
+						templateId: provider,
+						driver,
+						transport: "paseo-sdk-pod",
+						claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
+					})
+				: plainProjection;
 		const projection = sessionSandboxModelProjectionFixture({
 			agentId: deployment.agentId,
 			configurationRevision: deployment.configRevision,
@@ -471,7 +502,8 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			policy,
 			client: { ...f.client, namespace: policy.namespace },
 			templateModelBindings: [plainProjection.standardTemplateBinding],
-			paseoStdioCandidate: preview.stdio,
+			paseoStdioCandidate: installed,
+			executionCapacityProfiles: [capacity],
 			...(provider === "claude" && { claudePaseoCandidate: preview.claude }),
 			readStandardTemplateReleaseAuthority: readAuthority,
 		};
@@ -526,7 +558,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			code: "policy",
 		});
 		const beforeWrite = vi.fn();
-		await receiver(options)(
+		const initial = await receiver(options)(
 			claim,
 			signal,
 			undefined,
@@ -548,6 +580,220 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		expect(JSON.parse(model ?? "null")).toMatchObject({
 			paseoStdioCandidate: identity,
 		});
+
+		const pod = f.resources.get(`Pod/${claim.sandbox.resourceName}`) as V1Pod;
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const ready = await receiver(options)(
+			{ ...claim, previousObservation: initial },
+			signal,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			beforeWrite,
+		);
+		expect(ready.status).toBe("ready");
+		const agent = createKubernetesRuntimeAdapterV1({
+			client: options.client,
+			policy,
+			modelProjection: projection,
+			standardTemplateBinding: projection.standardTemplateBinding,
+			probe: async () => true,
+		});
+		const agentIdentity = await agent.apply(deployment);
+		if (!agentIdentity || agentIdentity === "pending")
+			throw Error("Missing Agent workload");
+		await agent.promote(deployment, agentIdentity);
+
+		const configuration = {
+			schemaVersion: 3 as const,
+			agentId: deployment.agentId,
+			revision: deployment.configRevision,
+			source: (await readAuthority()).source,
+			modelConfiguration: {
+				catalogRevision: projection.catalogRevision,
+				defaultOptionId: projection.defaultOptionId,
+				defaultReasoningLevel: projection.defaultReasoningLevel,
+				options: projection.options.map(
+					({ optionId, endpoint, modelId, reasoningLevels }) => ({
+						optionId,
+						endpointId: endpoint.endpointId,
+						modelId,
+						reasoningLevels,
+					}),
+				),
+			},
+			environment: [],
+			secrets: [],
+			channels: [],
+			channelRevision: "channels-1",
+		};
+		const version = {
+			configuration,
+			deployment,
+			modelProjection: projection,
+			executionCapacity: capacity,
+		};
+		const workload: WorkloadReconciliationStateV1 = {
+			schemaVersion: 1,
+			agentId: deployment.agentId,
+			sourceConfigurationRevision: deployment.configRevision,
+			sourceLifecycleRevision: 1,
+			revision: 1,
+			fence: 1,
+			phase: "ready",
+			candidate: version,
+			verified: version,
+			verifiedRevision: 1,
+			identity: agentIdentity,
+			rollback: false,
+			failureCode: null,
+			attempts: 0,
+		};
+		const route = (worker: WorkloadRuntimeOptionsV1) =>
+			createProductionConversationRuntimeResolverV2({
+				workload: {
+					...worker,
+					fetch: async () => new Response("ok"),
+					modelCatalog: createFakeModelCatalogAdapterV1({
+						schemaVersion: 1,
+						revision: projection.catalogRevision,
+						validUntil: time + 60_000,
+						endpoints: projection.options.map((option) => option.endpoint),
+					}),
+				},
+				signing,
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			});
+		const resolve = route(options);
+		const podUid = ready.resources.find(
+			(resource) => resource.kind === "Pod",
+		)?.uid;
+		if (!podUid) throw Error("Missing registered Session Pod");
+		const sandboxResource = {
+			sandbox: claim.sandbox,
+			resourceFence: claim.resourceFence,
+			status: "ready" as const,
+			desiredState: "running" as const,
+			policy: claim.policy,
+			observation: ready,
+			paseoStdioCandidate: identity,
+		};
+		const request = {
+			agentId: claim.sandbox.agentId,
+			conversationId: claim.sandbox.sessionId,
+			sessionGeneration: claim.sandbox.generation,
+			purpose: "business" as const,
+			command: "turn.submit" as const,
+			principal: claim.sandbox.principal,
+			workload,
+			signal,
+			sandboxResource,
+			candidateBusinessDecision: true as const,
+		};
+		for (const denied of [
+			{ ...request, candidateBusinessDecision: undefined },
+			{ ...request, principal: { kind: "user" as const, id: "other-user" } },
+			{
+				...request,
+				sandboxResource: { ...sandboxResource, paseoStdioCandidate: undefined },
+			},
+			{
+				...request,
+				workload: {
+					...workload,
+					candidate: { ...version, modelProjection: browserOnlyProjection },
+				},
+			},
+		])
+			await expect(resolve(denied)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+		const acceptedRoute = await resolve(request);
+		expect(acceptedRoute.baseUrl).toContain(claim.sandbox.resourceName);
+		const rejectedRevisions = route({
+			...options,
+			readStandardTemplateReleaseAuthority: async () => ({
+				...(await readAuthority()),
+				runtimeRevision: deployment.configRevision + 1,
+			}),
+		});
+		const replaced = route({
+			...options,
+			paseoStdioCandidate: {
+				...installed,
+				target: {
+					...installed.target,
+					installedAttempt: installed.target.installedAttempt + 1,
+				},
+			},
+		});
+		const withdrawn = route({
+			...options,
+			paseoStdioCandidate: undefined,
+			claudePaseoCandidate: undefined,
+		});
+		for (const invalid of [rejectedRevisions, replaced, withdrawn])
+			await expect(invalid(request)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+
+		const agentPod = f.resources.get(
+			`Pod/${workloadResourceNameV1(deployment.agentId)}-0`,
+		) as V1Pod;
+		const hostPodUid = agentPod.metadata?.uid;
+		if (!hostPodUid) throw Error("Missing registered Agent Pod");
+		const original = {
+			...request,
+			registeredRuntime: { hostPodUid, sessionPodUid: podUid },
+			workload: null,
+			sandboxResource: {
+				...sandboxResource,
+				retainedPaseoSource: {
+					...sandboxResource,
+					deployment,
+					modelProjection: projection,
+				},
+			},
+		};
+		await expect(
+			resolve({ ...original, command: "execution.renew" }),
+		).resolves.toMatchObject({
+			businessRenewalValidUntil: identity.validUntil,
+		});
+		await expect(
+			withdrawn({ ...original, command: "execution.renew" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+		});
+		await expect(
+			withdrawn({ ...original, command: "session.status" }),
+		).resolves.toMatchObject({
+			baseUrl: acceptedRoute.baseUrl,
+			originalStatusOnly: true,
+		});
+		await expect(
+			withdrawn({ ...original, purpose: "control", command: "turn.stop" }),
+		).resolves.toMatchObject({
+			baseUrl: acceptedRoute.baseUrl,
+		});
+		await expect(
+			withdrawn({
+				...original,
+				command: "session.status",
+				registeredRuntime: {
+					...original.registeredRuntime,
+					sessionPodUid: "replacement",
+				},
+			}),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
 	},
 );
 

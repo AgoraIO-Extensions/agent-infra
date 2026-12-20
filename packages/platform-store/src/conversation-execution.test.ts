@@ -1151,7 +1151,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 		"settles actual API and Worker registration after a paused Conversation transaction: %s %s",
 		async (outcome, stdioProvider) => {
 			await persistConformanceModelConfiguration(
-				undefined,
+				stdioProvider ? conformanceModelConfiguration : undefined,
 				authority,
 				stdioProvider,
 			);
