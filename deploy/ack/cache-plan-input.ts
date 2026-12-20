@@ -2,14 +2,13 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseDocument } from "yaml";
 import { prefixPattern } from "../release/image-mirror.ts";
 import type { ConsumptionContext } from "./consumption-plan.ts";
 import { previewImagePullContext, renderPreviewValues } from "./preview-render-values.ts";
 import { isPreviewSlot, matchesInstalledPreviewSlot, previewNamespace } from "./preview-slot.ts";
 import { privateBytesSync } from "./private-input.ts";
-import type { prepareProductionEvaluationInstallation } from "./production-evaluation-input.ts";
+import { loadProductionEvaluationInstaller, type CachePlanInstaller } from "./runners/production-installer-source.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const publishedPrefix = `ghcr.io/${repository.toLowerCase()}`;
@@ -25,9 +24,9 @@ type Lane = {
 	environment?: string; namespace: string; release: string; helmHistoryNamespace?: string;
 	cluster?: { kubeSystemUid?: string }; productionHosts?: string[];
 	source?: Source; images?: { pullPrefix?: string };
+	standardTemplateRegistry?: { endpoint?: string; imageReferencePrefix?: string };
 };
 type Installation = { namespaceUid: string; installationId: string };
-type Installer = ReturnType<typeof prepareProductionEvaluationInstallation>;
 
 export function check(value: unknown, code: string): asserts value {
 	if (!value) throw new Error(code);
@@ -103,8 +102,15 @@ function frozenDeployment(root: string, environment: string, commit: string) {
 	};
 	requireUnchanged();
 	const read = (name: string) => {
-		check(entries.has(path(name)), "CACHE_CONFIGURATION_NOT_FROZEN");
-		return readFileSync(join(root, name));
+		const file = join(root, name);
+		const entry = entries.get(path(name));
+		check(entry, "CACHE_CONFIGURATION_NOT_FROZEN");
+		const bytes = readFileSync(file);
+		if (path(name) !== registration) {
+			const target = entry.mode === "120000" ? entries.get(relative(project, realpathSync(file))) : entry;
+			check(target && target.mode !== "120000" && blobId(bytes) === target.hash, "CACHE_CONFIGURATION_NOT_FROZEN");
+		}
+		return bytes;
 	};
 	const registrationPath = join(".secrets", environment, "material", "installation.json");
 	const registrationBytes = read(registrationPath);
@@ -204,6 +210,7 @@ export async function cachePlanInputs(root: string, environment: string, commit:
 	check(hosts?.length && hosts.every(host => typeof host === "string"), "CACHE_HOST_MISMATCH");
 	return { ...selected, ...frozen.installed, deploymentCheckout: frozen.project, clusterUid, namespace: lane.namespace, history, name: lane.release, publication,
 		manifests: { platform: mapped("platform"), templates: mapped("templates"), runtime: mapped("runtime") }, slot, layers, hosts, certificate,
+		legacyRegistry: lane.standardTemplateRegistry,
 		requireUnchanged: () => { frozen.requireUnchanged(); selected.requireUnchanged(); } };
 }
 
@@ -228,44 +235,45 @@ export async function renderCacheInputs(
 	inputs: Awaited<ReturnType<typeof cachePlanInputs>>,
 	temporary: string,
 	env: NodeJS.ProcessEnv,
-	_command: (program: string, argv: string[], input?: string, env?: NodeJS.ProcessEnv) => string,
 ) {
 	const chart = realpathSync(env.AGENT_INFRA_CHART_DIR ?? "");
 	const toolSha = (environment === "prod" ? env.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA : env.GITHUB_SHA) ?? "";
-	checkChart(chart, toolSha);
 	let renderChart = chart;
-	let installer: Installer | undefined;
+	let installer: CachePlanInstaller | undefined;
+	let releaseCopy: { path: string; bytes: Buffer } | undefined;
+	const requireUnchanged = () => {
+		inputs.requireUnchanged();
+		if (releaseCopy) {
+			const { path, bytes } = releaseCopy;
+			const stat = lstatSync(path, { throwIfNoEntry: false });
+			check(stat?.isFile() && realpathSync(path) === path && (stat.mode & 0o777) === 0o600 &&
+				stat.size === bytes.length && readFileSync(path).equals(bytes), "CACHE_RELEASE_CHANGED");
+		}
+		if (installer) installer.requireUnchanged();
+		else if (environment !== "prod") checkChart(chart, toolSha);
+	};
+	requireUnchanged();
 	let generated: string;
 	if (environment === "prod") {
-		let releasePath: string | undefined;
-		if (inputs.releaseBytes) {
-			releasePath = join(temporary, "publication.json");
-			writeFileSync(releasePath, inputs.releaseBytes, { mode: 0o600, flag: "wx" });
-		}
-		const selectedEnv = { ...env, AGENT_INFRA_RELEASE_FILE: releasePath };
-		const rootOfChart = resolve(chart, "../../..");
-		const path = "deploy/ack/production-evaluation-input.ts";
-		const expected = sourceFiles(rootOfChart, toolSha, path).get(path);
-		const renderer = git(rootOfChart, "cat-file", "blob", `${toolSha}:${path}`);
-		check(expected && expected.mode !== "120000" && blobId(renderer) === expected.hash &&
-			(!env.AGENT_INFRA_EVALUATION_RENDERER_MODULE || env.AGENT_INFRA_EVALUATION_RENDERER_MODULE === join(rootOfChart, path)),
-			"DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID");
-		const staged = join(temporary, "production-evaluation-input.ts");
-		writeFileSync(staged, renderer, { mode: 0o400, flag: "wx" });
-		const module: typeof import("./production-evaluation-input.ts") = await import(pathToFileURL(staged).href);
-		installer = module.prepareProductionEvaluationInstallation(temporary, selectedEnv);
+		// releaseInputs verifies the explicit bytes or the same frozen lane, lock and manifests.
+		const path = join(temporary, "publication.json");
+		const bytes = inputs.releaseBytes ?? Buffer.from(JSON.stringify(inputs.release));
+		writeFileSync(path, bytes, { mode: 0o600, flag: "wx" });
+		releaseCopy = { path, bytes };
+		const loaded = await loadProductionEvaluationInstaller(temporary, {
+			cachePlan: true, env: { ...env, AGENT_INFRA_RELEASE_FILE: path },
+		});
+		installer = loaded.installer;
 		renderChart = installer.chart;
-		generated = installer.renderValues(root, []);
+		requireUnchanged();
+		({ json: generated } = await installer.renderSelectedValues(root, {
+			environment: "prod", publishedPrefix, legacyRegistry: inputs.legacyRegistry,
+		}));
 	} else {
 		check(inputs.slot, "CACHE_TARGET_MISMATCH");
 		const values = await renderPreviewValues(inputs.slot, inputs.release, { expectedUid: inputs.namespaceUid });
 		generated = `${JSON.stringify(values.values)}\n`;
 	}
-	const requireUnchanged = () => {
-		checkChart(chart, toolSha);
-		installer?.requireUnchanged();
-		inputs.requireUnchanged();
-	};
 	requireUnchanged();
 	if (inputs.history !== inputs.namespace) {
 		const schema = checkedJson<{ properties?: { workloadNamespace?: { type?: string } } }>(readFileSync(join(renderChart, "values.schema.json")));

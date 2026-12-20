@@ -53,7 +53,9 @@ node deploy/ack/cache-plan-cli.ts \
 ```
 
 p1 的部署 checkout 允许原 bootstrap 写入的单个 namespace UID，须与已提交文件的余下字节及
-现场 UID 一致。生产同址和分址都使用已核对的 App chart 及受保护的渲染安装器。分址时在 Helm
+现场 UID 一致。生产同址和分址都使用已核对的 App chart 和 [受保护加载器](runners/PRODUCTION-INSTALLER-SOURCE.md)。
+加载器通过 `renderSelectedValues` 渲染已选 App。显式发布沿用原字节；旧冻结格式从已核对的选源生成等价发布文件。
+两种文件均在私有目录复查和清理。分址时在 Helm
 历史 namespace 渲染，在工作负载 namespace 绑定 Ingress、Worker、Pod 和节点库存。
 p1–p5 使用 App 的预览渲染器和已核对的 App chart。未标记槽位的 p1 发布使用 lane 的共享镜像前缀，
 显式标记 p1 的发布使用该槽位前缀。其余预览槽位使用各自的槽位镜像发布。部署 checkout 提供预览的
@@ -67,4 +69,4 @@ App 源码复核通过后，才以 `0600` 排他发布计划。输出路径须�
 预期配置摘要来自 Helm 渲染中 Worker 实际挂载的 Secret，包含 Helm 生成或转换的文件。宿主核对
 同一 namespace 下活动 Worker 的配置挂载、Pod UID 和版本。采集器在读取库存前后按同一摘要核对
 Pod 投影中全部非隐藏文件，宿主无需读取 Secret。旧配置显式指定外部 Secret 时，使用生成的 Worker
-配置数据作为摘要基准。生产伴随模块仍按受保护的安装器核对完整渲染数据。
+配置数据作为摘要基准。生产使用手工入口显式选取的 `cachePlanWorkerConfiguration`，在源复查前后核对 Helm 实际挂载的伴随文件。

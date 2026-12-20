@@ -106,12 +106,18 @@ const previewProjectors: Record<string, string> = {
 function fixture(
 	t: TestContext,
 	renderChart = false,
-	{ p1Scoped = false, legacyRenderer = true, registerP1Uid = false } = {},
+	{
+		p1Scoped = false,
+		legacyRenderer = true,
+		registerP1Uid = false,
+		productionPublication = "off",
+	} = {},
 ) {
 	const workspace = fileURLToPath(new URL("../", import.meta.url));
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "cache-plan-cli-")));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const tools = join(dir, "tools");
+	const app = join(dir, "selected-app");
 	const deployed = join(dir, "deployment");
 	const root = join(deployed, "agent-infra");
 	const commandDir = join(dir, "bin");
@@ -173,23 +179,35 @@ function fixture(
 		join(tools, "packages/config/tsconfig.base.json"),
 		'{"compilerOptions":{"verbatimModuleSyntax":true}}',
 	);
-	json(join(tools, "package.json"), { type: "module" });
+	const yaml = createRequire(import.meta.url).resolve("yaml/package.json");
+	json(join(tools, "package.json"), {
+		type: "module",
+		devDependencies: { yaml: JSON.parse(readFileSync(yaml, "utf8")).version },
+	});
 	for (const [name, source] of Object.entries(previewProjectors))
 		put(join(tools, "apps/platform-worker/src", name), source);
-	symlinkSync(
-		join(workspace, "node_modules"),
-		join(tools, "node_modules"),
-		"dir",
-	);
+	const modules = join(tools, "node_modules");
+	mkdirSync(modules);
+	for (const name of readdirSync(join(workspace, "node_modules"))) {
+		if (name !== "yaml")
+			symlinkSync(join(workspace, "node_modules", name), join(modules, name));
+	}
+	cpSync(dirname(yaml), join(modules, "yaml"), { recursive: true });
 	const sha = commit(tools);
-	const source = { repository, sha, releaseRun: 1, attempt: 1 };
+	git(tools, "clone", "--shared", tools, app);
+	put(
+		join(app, "deploy/ack/chart/files/template-publication.mjs"),
+		"export const fixture = true;\n",
+	);
+	const appSha = commit(app);
+	const source = { repository, sha: appSha, releaseRun: 1, attempt: 1 };
 	const manifests = Object.fromEntries(
 		Object.entries(properties).map(([family, roles]) => [
 			family,
 			{
 				schemaVersion: 1,
 				platform: "linux/amd64",
-				commitSha: sha,
+				commitSha: appSha,
 				images: Object.fromEntries(
 					Object.entries(roles).map(([role, name]) => [
 						role,
@@ -219,7 +237,7 @@ function fixture(
 		}));
 		const role = {
 			"configuration.mjs": Buffer.from(
-				`const templateModelBindings=${JSON.stringify(bindings)};\n// ${digest("agent-runtime-host")}\nexport const workloadInput={policy:{namespace:${JSON.stringify(namespace(env))}}};${env === "p1" ? `\nexport const installedNamespaceUid=${JSON.stringify(uid)};` : ""}`,
+				`const templateModelBindings=${JSON.stringify(bindings)};\n// ${digest("agent-runtime-host")}\nexport const workloadInput={policy:{namespace:${JSON.stringify(namespace(env))}${env === "prod" ? `,skillDeliveryImage:${JSON.stringify(ref(env, "platform-worker"))}` : ""}}};${env === "p1" ? `\nexport const installedNamespaceUid=${JSON.stringify(uid)};` : ""}`,
 			).toString("base64"),
 			"oidc.json": Buffer.from('{"corporationId":"fixture"}').toString(
 				"base64",
@@ -286,6 +304,20 @@ function fixture(
 				put(join(root, ".secrets", env, "config", role, name), text);
 			}
 		}
+		if (env === "prod" && productionPublication === "pinned") {
+			json(
+				join(root, ".secrets/prod/config/api/template-validation-codex.json"),
+				{
+					schemaVersion: 2,
+					candidate: {
+						templateId: "codex",
+						imageDigest: digest("agent-runtime-codex"),
+						configurationRevision: "fixture-v2",
+					},
+					adoption: { target: { installationId: installation } },
+				},
+			);
+		}
 		if (renderChart && env === "p2") {
 			put(
 				join(root, ".secrets", env, "config/worker/worker-network.mjs"),
@@ -307,9 +339,20 @@ function fixture(
 			});
 		for (const stem of ["values", "values-generic-chart"])
 			put(join(root, `${stem}-${env}.yaml`), "{}\n");
-		if (renderChart && ["p1", "p2", "p3", "p4"].includes(env)) {
+		if (renderChart && ["p1", "p2", "p3", "p4", "prod"].includes(env)) {
 			json(join(root, `values-generic-chart-${env}.yaml`), {
 				configuration: { enabled: true },
+				...(env === "prod" &&
+					productionPublication !== "off" && {
+						automaticTemplatePublication: {
+							enabled: true,
+							origin: "https://control.fixture.invalid",
+							secretRef: { name: "publication-authority", key: "bindings" },
+							...(productionPublication !== "enabled" && {
+								publicationIds: { codex: "Codex-next" },
+							}),
+						},
+					}),
 				...(env === "p4" && {
 					sessionWorkspaceRetention: {
 						archiveAfterDays: 7,
@@ -320,7 +363,7 @@ function fixture(
 		}
 	}
 	json(join(root, "source.lock.json"), {
-		upstream: { repository, sourceSha: sha, releaseRun: 1, attempt: 1 },
+		upstream: { repository, sourceSha: appSha, releaseRun: 1, attempt: 1 },
 	});
 	for (const [name, value] of Object.entries(manifests))
 		json(join(root, "releases", `${name}.json`), value);
@@ -329,11 +372,9 @@ function fixture(
 		put(
 			join(root, "scripts/render-values.mjs"),
 			`import { writeFileSync } from "node:fs";
-if (process.argv.at(-1) !== "prod") {
-	writeFileSync(process.env.FIXTURE_LEGACY_PROBE, "");
-	throw new Error("synthetic private renderer rejection");
-}
-process.stdout.write(process.env.FIXTURE_GENERATED + "\\n");\n`,
+writeFileSync(process.env.FIXTURE_LEGACY_PROBE, "");
+throw new Error("synthetic private renderer rejection");
+`,
 		);
 	const deploymentCommit = commit(deployed);
 	if (registerP1Uid) {
@@ -361,13 +402,25 @@ const hash=value=>require("node:crypto").createHash("sha256").update(JSON.string
 const observed=()=>JSON.parse(fs.readFileSync(env.FIXTURE_RENDERED,"utf8"));
 if(binary==="helm"){
 	if(matches("history"))return send([{revision:4,status:"deployed"}]);
-	if(matches("lint"))return;
+	const lint=matches("lint");
+	if(lint&&(!env.FIXTURE_REAL_HELM||data.env!=="prod"))return;
 	assert.equal(args[args.indexOf("--namespace")+1],data.history);
 	const values=args.filter((_,i)=>args[i-1]==="-f");
 	assert.equal(values.length,data.env==="prod"?3:4);
 	assert.ok(values.every(file=>(fs.statSync(file).mode&0o777)===0o600));
 	if(data.history!==data.namespace)assert.ok(args.includes("workloadNamespace="+data.namespace));
-	if(data.env==="prod")assert.ok(args[2].includes("/cache-plan-") && args[2].endsWith("/chart"));
+	if(data.env==="prod"){
+		const chart=args[lint?1:2];
+		assert.ok(chart.includes("/cache-plan-") && chart.endsWith("/chart"));
+		const publication=path.join(path.dirname(values[2]),"publication.json");
+		assert.equal(fs.statSync(publication).mode&0o777,0o600);
+		if(env.AGENT_INFRA_RELEASE_FILE)assert.deepEqual(fs.readFileSync(publication),fs.readFileSync(env.AGENT_INFRA_RELEASE_FILE));
+		const selected=JSON.parse(fs.readFileSync(publication));
+		assert.equal(selected.source.sha,data.appSha);
+		const computed=JSON.parse(fs.readFileSync(values[2]));
+		assert.deepEqual(computed.deploymentRelease,selected);
+		assert.equal(computed.images.worker,data.worker);
+	}
 	if(data.env!=="prod") {
 		assert.equal(args[2],env.AGENT_INFRA_CHART_DIR);
 		assert.equal(JSON.parse(fs.readFileSync(values.at(-1))).ingress.host,data.host);
@@ -382,7 +435,8 @@ if(binary==="helm"){
 	let secret={apiVersion:"v1",kind:"Secret",metadata:{name:configName,namespace:data.namespace},type:"Opaque",data:markerConfig()};
 	if(env.FIXTURE_REAL_HELM){
 		const helm=require("node:child_process").spawnSync(env.FIXTURE_REAL_HELM,args,{encoding:"utf8",maxBuffer:8_000_000});
-		if(helm.status!==0){fs.writeFileSync(env.FIXTURE_RENDERED+".error",helm.stderr);process.exit(91)}
+		if(helm.status!==0){fs.writeFileSync(env.FIXTURE_RENDERED+".error",helm.stderr+helm.stdout);process.exit(91)}
+		if(lint)return;
 		const parsed=require(env.FIXTURE_YAML).parseAllDocuments(helm.stdout).map(doc=>doc.toJSON()).filter(Boolean);
 		const worker=parsed.find(row=>row.kind==="Deployment"&&row.metadata.name==="agent-infra-worker");
 		const volume=worker.spec.template.spec.volumes.find(item=>item.name==="worker-configuration");
@@ -390,6 +444,14 @@ if(binary==="helm"){
 		assert.ok(secret);
 		const generated=JSON.parse(fs.readFileSync(values[2])).configuration.worker;
 		assert.equal(hash(secret.data)===hash(generated),["p1","p3"].includes(data.env),"expected rendered data variance");
+		if(data.env==="prod"){
+			const publication="template-publication.mjs";
+			assert.equal(Object.hasOwn(secret.data,publication),data.productionPublication!=="off");
+			if(data.productionPublication==="pinned")
+				assert.match(Buffer.from(secret.data["configuration.mjs"],"base64").toString(),/Codex-next/);
+			if(scenario==="private-release-drift")fs.appendFileSync(path.join(path.dirname(values[2]),"publication.json"),"\\n");
+			if(scenario==="locked-release-drift")fs.appendFileSync(path.join(path.dirname(data.laneFile),"../../source.lock.json"),"\\n");
+		}
 		docs=[worker,...docs.slice(1),secret];
 		if(scenario==="missing-secret")docs.pop();
 		if(scenario==="wrong-secret-namespace")docs[docs.length-1]={...secret,metadata:{...secret.metadata,namespace:"foreign-fixture"}};
@@ -500,6 +562,7 @@ process.exit(98);
 			split = false,
 			extra = [],
 			changes = {},
+			explicitPublication = false,
 			releaseSlot = env === "p1"
 				? p1Scoped
 					? "p1"
@@ -512,6 +575,7 @@ process.exit(98);
 			split?: boolean;
 			extra?: string[];
 			changes?: Record<string, string>;
+			explicitPublication?: boolean;
 			releaseSlot?: string;
 		} = {},
 	) {
@@ -585,11 +649,21 @@ process.exit(98);
 				})),
 		];
 		const releasePath = join(dir, "runtime.json");
-		if (releaseSlot)
-			json(releasePath, {
-				source: { ...source, previewSlot: releaseSlot },
-				manifests,
-			});
+		if (releaseSlot || explicitPublication)
+			put(
+				releasePath,
+				JSON.stringify(
+					{
+						source: {
+							...source,
+							...(releaseSlot && { previewSlot: releaseSlot }),
+						},
+						manifests,
+					},
+					null,
+					2,
+				) + "\n",
+			);
 		const result = spawnSync(
 			process.execPath,
 			[
@@ -608,13 +682,15 @@ process.exit(98);
 				encoding: "utf8",
 				timeout: 30_000,
 				env: {
-					...gitEnv,
+					HOME: home,
 					PATH: `${commandDir}:${gitEnv.PATH}`,
 					AGENT_INFRA_KUBECONFIG: join(dir, "synthetic-config"),
 					AGENT_INFRA_CHART_DIR: join(tools, "deploy/ack/chart"),
-					AGENT_INFRA_SOURCE_WORKTREE: tools,
+					AGENT_INFRA_SOURCE_WORKTREE: app,
 					AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: sha,
-					...(releaseSlot && { AGENT_INFRA_RELEASE_FILE: releasePath }),
+					...((releaseSlot || explicitPublication) && {
+						AGENT_INFRA_RELEASE_FILE: releasePath,
+					}),
 					...(split && {
 						AGENT_INFRA_HELM_HISTORY_NAMESPACE: "agent-infra-helm-history",
 					}),
@@ -652,6 +728,8 @@ process.exit(98);
 						installation,
 						worker: imageWorker(env),
 						releaseSlot,
+						productionPublication,
+						appSha,
 						documents,
 						laneFile: join(lanePath(env), "lane.json"),
 					}),
@@ -676,7 +754,7 @@ process.exit(98);
 					: [],
 		};
 	}
-	return { run, root };
+	return { run, root, app, tools };
 }
 
 test("cache-plan renders historical p1 inputs when the deployment renderer is absent", (t) => {
@@ -888,4 +966,103 @@ test("cache-plan stops before collection on source or target mismatch and after 
 			1,
 		);
 	}
+});
+
+test("the production CLI renders the selected App with real Helm across both histories and release inputs", async (t) => {
+	for (const productionPublication of ["off", "enabled", "pinned"]) {
+		await t.test(productionPublication, (t) => {
+			const { run } = fixture(t, true, {
+				productionPublication,
+				legacyRenderer: productionPublication !== "off",
+			});
+			for (const split of [false, true]) {
+				for (const explicitPublication of [false, true]) {
+					const result = run("prod", { split, explicitPublication });
+					assert.equal(
+						result.status,
+						0,
+						`${split}/${explicitPublication}: ${result.stderr} ${result.fixtureError}`,
+					);
+					assert.equal(result.legacyRan, false);
+					const calls = result.readCalls();
+					assertNoSecretReads(calls);
+					assert.equal(
+						calls.filter((args) => args.includes("history")).length,
+						split ? 2 : 0,
+					);
+					const template = calls.find(
+						(args) => args[0] === "helm" && args[1] === "template",
+					);
+					assert.ok(template);
+					assert.equal(
+						existsSync(dirname(template[3]!)),
+						false,
+						"private rendering stage must be removed",
+					);
+					assert.equal(statSync(result.target).mode & 0o777, 0o600);
+				}
+			}
+		});
+	}
+});
+
+test("production planning stops on release, tool, App or mounted-data drift and absent adoption", (t) => {
+	const { run, tools, app } = fixture(t, true, {
+		productionPublication: "pinned",
+	});
+	for (const [scenario, expected] of [
+		["release-drift", "CACHE_RELEASE_CHANGED"],
+		["private-release-drift", "CACHE_RELEASE_CHANGED"],
+		["missing-secret", "CACHE_WORKER_CONFIGURATION_CHANGED"],
+		["wrong-secret-namespace", "CACHE_WORKER_CONFIGURATION_CHANGED"],
+		["mounted-drift-before", "CACHE_NORMAL_ENUMERATION_UNAVAILABLE"],
+	]) {
+		const result = run("prod", { scenario, explicitPublication: true });
+		assert.equal(result.status, 1, scenario);
+		assert.match(result.stderr, new RegExp(expected));
+		assert.ok(!existsSync(result.target));
+		assert.equal(result.legacyRan, false);
+		assertNoSecretReads(result.readCalls());
+	}
+	for (const [changes, error] of [
+		[
+			{ AGENT_INFRA_SOURCE_WORKTREE: tools },
+			"CACHE_WORKER_PROJECTION_UNVERIFIED",
+		],
+		[
+			{ AGENT_INFRA_PRODUCTION_EXECUTOR_SHA: "d".repeat(40) },
+			"CACHE_PRODUCER_SOURCE_INVALID",
+		],
+		[
+			{
+				AGENT_INFRA_EVALUATION_RENDERER_MODULE: join(
+					app,
+					"deploy/ack/production-evaluation-input.ts",
+				),
+			},
+			"DEPLOY_EVALUATION_INSTALLER_SOURCE_INVALID",
+		],
+	] as const) {
+		const result = run("prod", { changes });
+		assert.equal(result.status, 1);
+		assert.equal(result.stderr, error + "\n");
+		assert.ok(result.readCalls().every((args) => !args.includes("create")));
+		assert.ok(!existsSync(result.target));
+		assert.equal(result.legacyRan, false);
+	}
+	const unavailable = fixture(t, true, {
+		productionPublication: "missing-adoption",
+	}).run("prod");
+	assert.equal(unavailable.status, 1);
+	assert.match(
+		unavailable.fixtureError,
+		/needs the current API validation receipt/u,
+	);
+	assert.ok(unavailable.readCalls().every((args) => !args.includes("create")));
+	assert.equal(unavailable.legacyRan, false);
+	const changed = run("prod", { scenario: "locked-release-drift" });
+	assert.equal(changed.status, 1);
+	assert.equal(changed.stderr, "CACHE_CONFIGURATION_NOT_FROZEN\n");
+	assert.ok(changed.readCalls().every((args) => !args.includes("create")));
+	assert.ok(!existsSync(changed.target));
 });
