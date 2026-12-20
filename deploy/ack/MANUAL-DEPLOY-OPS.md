@@ -49,7 +49,8 @@ node deploy/ack/manual-deploy-ops.ts publication-resume \
 ```
 
 两个命令均核对集群、namespace 安装归属和已部署的 Helm revision，再从该 revision 选择已有的发布 ID。
-两个命令都接受可选的单个 ID，省略时读取或处理该 revision 的全部所选发布。空计划不调用发布传输。
+单个 ID 放在最后一个参数，`--` 等带连字符的 ID 按字面查找。省略 ID 或传入空字符串时读取或处理
+该 revision 的全部所选发布。空计划不调用发布传输。
 传输仍依赖现有生产 TLS 通道，预览槽位上的非空计划会停止。输出仅包含发布 ID、状态和汇总计数。
 
 `publication-status` 只读。`publication-resume` 使用已选 ID 的原授权和记录，沿用同一条发布路径。

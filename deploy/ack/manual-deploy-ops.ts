@@ -244,14 +244,30 @@ async function manualPublication(
 	}
 }
 
+function publicationArguments(args: string[]) {
+	const seen = new Set<string>();
+	let end = 0;
+	while (end < args.length) {
+		const token = args[end] ?? "";
+		const [name] = token.split("=", 1);
+		if ((name !== "--deployment-root" && name !== "--env") || seen.has(name)) break;
+		seen.add(name);
+		end += token.includes("=") ? 1 : 2;
+	}
+	// The trailing operand is an opaque publication ID, including the literal "--".
+	const [publicationId, ...extra] = args.slice(end);
+	if (extra.length) throw new OperationError("MANUAL_PUBLICATION_ID_ARGUMENT_INVALID");
+	return { optionArgs: args.slice(0, end), publicationId };
+}
+
 async function main() {
 	const [command, ...args] = process.argv.slice(2);
 	const publication = command === "publication-status" || command === "publication-resume";
 	if (command !== "test" && command !== "scanner" && !publication) throw new OperationError("MANUAL_DEPLOY_COMMAND_REQUIRED");
-	const { values, positionals } = parseArgs({
-		args, allowPositionals: publication, options: { "deployment-root": { type: "string" }, env: { type: "string" } },
+	const { optionArgs, publicationId } = publication ? publicationArguments(args) : { optionArgs: args, publicationId: undefined };
+	const { values } = parseArgs({
+		args: optionArgs, options: { "deployment-root": { type: "string" }, env: { type: "string" } },
 	});
-	if (positionals.length > 1) throw new OperationError("MANUAL_PUBLICATION_ID_ARGUMENT_INVALID");
 	const { env } = values;
 	if (!values["deployment-root"] || (env !== "prod" && !isPreviewSlot(env)))
 		throw new OperationError("MANUAL_DEPLOY_TARGET_REQUIRED");
@@ -273,7 +289,7 @@ async function main() {
 		refreshScanner(root, target, clients);
 	} else if (publication) {
 		guardInstallation(root, target, clients.kubectl);
-		await manualPublication(command === "publication-status" ? "status" : "activate", positionals[0], kubeconfig, target, clients.helm);
+		await manualPublication(command === "publication-status" ? "status" : "activate", publicationId, kubeconfig, target, clients.helm);
 	} else {
 		const result = clients.helm(["test", target.release, "-n", target.history, "--timeout", "5m"], true);
 		if (result.error) throw new OperationError("MANUAL_HELM_TEST_UNAVAILABLE", 1);

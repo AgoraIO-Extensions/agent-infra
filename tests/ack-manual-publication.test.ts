@@ -32,7 +32,7 @@ globalThis.fetch = async (request, options) => {
 	assert.equal(options.redirect, "error");
 	assert.ok(options.dispatcher);
 	const [id, op] = new URL(request.url).pathname.split("/").slice(-2);
-	assert.ok(["next-pi", "next-codex", "prior-pi"].includes(id));
+	assert.ok(["next-pi", process.env.FIXTURE_CODEX_ID ?? "next-codex", "prior-pi"].includes(id));
 	assert.ok(["status-automatic", "activate-automatic"].includes(op));
 	assert.equal(request.method, op === "status-automatic" ? "GET" : "POST");
 	appendFileSync(process.env.FIXTURE_LOG, JSON.stringify([request.method, id]) + "\\n");
@@ -44,7 +44,8 @@ globalThis.fetch = async (request, options) => {
 	const prior = id === "prior-pi";
 	return Response.json({
 		schemaVersion: 1, publicationId: id,
-		status: prior ? "partial" : active ? "active" : (process.env.FIXTURE_HTTP ?? "").startsWith("lost-") ? "prepared" : "completed",
+		status: prior ? "partial" : active ? "active" : (process.env.FIXTURE_HTTP ?? "").startsWith("lost-") &&
+			(!process.env.FIXTURE_PREPARED_ID || process.env.FIXTURE_PREPARED_ID === id) ? "prepared" : "completed",
 		counts: { pending: 0, unknown: 0, applied: 0, rejected: prior ? 1 : 0 },
 		targets: prior ? [{ batchRef: "fixture", attempt: 1, targetRef: "target-" + "a".repeat(64), agentId: "fixture-agent",
 			status: "rejected", configurationRevision: null, errorCode: "not_admitted" }] : [],
@@ -53,19 +54,24 @@ globalThis.fetch = async (request, options) => {
 };
 `;
 
-function transport({ successor = false, declared = true } = {}) {
+function transport({
+	successor = false,
+	declared = true,
+	codexId = "next-codex",
+} = {}) {
 	const reference = (templateId: string) => ({
 		templateId,
 		imageDigest: `sha256:${"a".repeat(64)}`,
 		configurationRevision: "v1",
 	});
 	const ids = ["codex", "pi"];
+	const publicationIds = { codex: codexId, pi: "next-pi" };
 	const policy = {
 		enabled: true,
 		origin,
 		secretRef: { name: "fixture-authority", key: "publications.json" },
 		clusterTLS: { caConfigMapName: "fixture-ca", deployerPort: declared },
-		publicationIds: Object.fromEntries(ids.map((id) => [id, `next-${id}`])),
+		publicationIds,
 		...(successor && { successorOf: { pi: "prior-pi" } }),
 	};
 	const api = Object.fromEntries(
@@ -131,7 +137,9 @@ function transport({ successor = false, declared = true } = {}) {
 		resources.map((item) => stringify(item)).join("---\n") +
 		`# fixture policy attachment\n---\nmetadata:\n  annotations:\n    agent-infra.agora.io/template-publication-config: "${Buffer.from(JSON.stringify(policy)).toString("base64")}"\n`;
 	const selected: [string, string][] = [
-		...ids.map<[string, string]>((id) => [`next-${id}`, id]),
+		...Object.entries(publicationIds).map<[string, string]>(
+			([id, publicationId]) => [publicationId, id],
+		),
 		["prior-pi", "pi"],
 	];
 	const publications = selected.map(([publicationId, templateId]) => ({
@@ -155,6 +163,7 @@ function transport({ successor = false, declared = true } = {}) {
 		keyBase64: Buffer.alloc(32, 7).toString("base64"),
 	}));
 	return {
+		FIXTURE_CODEX_ID: codexId,
 		FIXTURE_VALUES: JSON.stringify({
 			automaticTemplatePublication: policy,
 			configuration: { api },
@@ -408,6 +417,86 @@ test("publication-status reports all or one deployed ID through the protected TL
 	}
 });
 
+for (const command of ["publication-status", "publication-resume"]) {
+	test(`${command} treats hyphen-prefixed IDs literally and dispatches only the selected record`, (t) => {
+		const { run } = fixture(t);
+		for (const id of ["--", "-chosen", "--env"]) {
+			const extra = [id];
+			const variables = {
+				...transport({ codexId: id, successor: true }),
+				FIXTURE_HTTP: "lost-accepted",
+				FIXTURE_PREPARED_ID: "next-pi",
+			};
+			const result = run(command, "prod", { extra, variables });
+			assert.deepEqual(
+				result.calls.filter(([op]) => op === "GET" || op === "POST"),
+				[["GET", id]],
+			);
+			assert.equal(result.status, 0, result.stderr);
+			assert.deepEqual(
+				JSON.parse(result.stdout).map(
+					(row: { publicationId: string }) => row.publicationId,
+				),
+				[id],
+			);
+			if (archive) {
+				const old = run(command, "prod", { extra, variables, legacy: true });
+				assert.equal(old.status, result.status, old.stderr);
+				assert.equal(old.stdout, result.stdout);
+				assert.deepEqual(old.calls, result.calls);
+			}
+		}
+	});
+
+	test(`${command} rejects a missing hyphen-prefixed ID before dispatch and preserves explicit empty selection`, (t) => {
+		const { run } = fixture(t);
+		const variables = {
+			...transport({ successor: true }),
+			FIXTURE_HTTP: "lost-accepted",
+			FIXTURE_PREPARED_ID: "next-pi",
+		};
+		const absent = run(command, "prod", { extra: ["--"], variables });
+		assert.deepEqual(
+			absent.calls.filter(([op]) => op === "GET" || op === "POST"),
+			[],
+		);
+		assert.equal(absent.status, 1, absent.stderr);
+		assert.match(absent.stderr, /^MANUAL_PUBLICATION_ID_NOT_DEPLOYED\n$/u);
+		if (archive) {
+			const old = run(command, "prod", {
+				extra: ["--"],
+				variables,
+				legacy: true,
+			});
+			assert.equal(old.status, absent.status, old.stderr);
+			assert.deepEqual(old.calls, absent.calls);
+		}
+		const all = run(command, "prod", { variables: transport() });
+		const empty = run(command, "prod", { extra: [""], variables: transport() });
+		assert.equal(all.status, 0, all.stderr);
+		assert.equal(empty.status, 0, empty.stderr);
+		assert.equal(empty.stdout, all.stdout);
+		assert.deepEqual(empty.calls, all.calls);
+		assert.deepEqual(
+			empty.calls.filter(([op]) => op === "GET" || op === "POST"),
+			[
+				["GET", "next-codex"],
+				["GET", "next-pi"],
+			],
+		);
+		if (archive) {
+			const old = run(command, "prod", {
+				extra: [""],
+				variables: transport(),
+				legacy: true,
+			});
+			assert.equal(old.status, empty.status, old.stderr);
+			assert.equal(old.stdout, empty.stdout);
+			assert.deepEqual(old.calls, empty.calls);
+		}
+	});
+}
+
 test("publication-resume reconciles a lost reply without replaying its original ID or preparing", (t) => {
 	const { run } = fixture(t);
 	for (const uncertainty of ["lost-accepted", "lost-unconfirmed"]) {
@@ -558,6 +647,13 @@ test("manual publication stops at the failing target, installation, revision, se
 		{
 			environment: "prod",
 			extra: ["next-pi", "next-codex"],
+			code: "ID_ARGUMENT_INVALID",
+			last: undefined,
+		},
+		{
+			environment: "prod",
+			extra: ["--", "next-pi"],
+			variables: transport({ successor: true }),
 			code: "ID_ARGUMENT_INVALID",
 			last: undefined,
 		},
