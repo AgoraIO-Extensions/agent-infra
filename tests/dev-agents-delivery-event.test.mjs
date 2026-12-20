@@ -2388,3 +2388,85 @@ test("unknown transfer evidence keeps the source until the ledger can be read", 
 	assert.deepEqual(stop(), []);
 	assert.equal(h.notices(OWNER).length, 0);
 });
+
+test("a legacy share keeps its transfer identity when its sibling changes", async (t) => {
+	for (const [mutation, taken] of [
+		["merge", true],
+		["merge", false],
+		["Stop", true],
+		["Stop", false],
+		["tool", true],
+		["tool", false],
+	]) {
+		await t.test(`${mutation}, ${taken ? "received" : "unread"}`, async (t) => {
+			const h = setup(t);
+			const third = "55555555-5555-4555-8555-555555555555";
+			for (const id of [OTHER, third])
+				h.world.sessions[id] = { mtimeMs: h.now.getTime() - HOUR };
+			for (const issue of [42, 43])
+				openBlocker("legacy-check", {
+					agent: "main",
+					issue,
+					wait: "event",
+					conclusion: "等待样本",
+					checkAt: h.now.toISOString(),
+					dir: h.dir,
+					now: h.now,
+				});
+			await h.round(h.now);
+			const handoff = (number, from, to, seconds) => {
+				h.world.issues[number] = issue(
+					OWNER,
+					...(from === OWNER ? [to] : [from, to]),
+				);
+				return own(number, to, {
+					dir: h.dir,
+					now: new Date(h.now.getTime() + seconds * 1000),
+					force: true,
+				});
+			};
+			const stop = (session) =>
+				takeNotices(session, { dir: h.dir, now: h.now, ending: true })
+					.filter(({ key }) => key.startsWith("event-transfer-"))
+					.flatMap(({ issues }) => issues);
+			assert.equal(handoff(42, OWNER, OTHER, 1).moved, 1);
+			if (mutation !== "merge")
+				assert.equal(handoff(43, OWNER, OTHER, 1).moved, 1);
+			const oldInbox = join(h.dir, "notices", `${OTHER}.json`);
+			const [legacy] = h.notices(OTHER);
+			delete legacy.transferPlacements;
+			writeFileSync(oldInbox, JSON.stringify([legacy]));
+			rmSync(join(h.dir, "notice-transfers", `${OTHER}.json`));
+			const obstacle = `${oldInbox}.${process.pid}.tmp`;
+			mkdirSync(obstacle);
+			assert.ok(handoff(42, OTHER, third, 2).moveError);
+			rmSync(obstacle, { recursive: true });
+			if (taken) assert.deepEqual(stop(third), [42]);
+			if (mutation === "merge") {
+				assert.equal(handoff(43, OWNER, OTHER, 3).moved, 1);
+			} else if (mutation === "Stop") {
+				assert.deepEqual(stop(OTHER), [43]);
+			} else {
+				const read = (receipt) =>
+					toolInbox(OTHER, OTHER, {
+						dir: h.dir,
+						now: h.now,
+						receive: true,
+						receipt,
+					});
+				const batch = read();
+				assert.match(batch, /#43/);
+				assert.doesNotMatch(batch, /#42/);
+				const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+				const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+				assert.ok(inner && tail);
+				assert.equal(read(`${inner} ${tail}`), "");
+			}
+			handoff(42, third, OTHER, 4);
+			assert.deepEqual(stop(OTHER).sort(), [
+				...(taken ? [] : [42]),
+				...(mutation === "merge" ? [43] : []),
+			]);
+		});
+	}
+});

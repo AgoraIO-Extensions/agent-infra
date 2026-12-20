@@ -777,16 +777,22 @@ function eventCheckStatus(
 		!blocker.waiting?.includes(issue) ||
 		owners[issue]?.session !== session ||
 		!Object.hasOwn(check.owners, issue) ||
-		check.owners[issue] !== ownershipStamp(owners[issue]) ||
 		(claim?.complete && claim.claim !== session) ||
-		claim?.open === false ||
-		Date.parse(claim?.claimedAt ?? "") > Date.parse(check.at)
+		claim?.open === false
 	)
+		return "unavailable";
+	const unread = check.pending.includes(issue);
+	if (check.owners[issue] !== ownershipStamp(owners[issue]))
+		return unread ? "unread" : "unavailable";
+	// Only a recovered receipt can extend the original claim boundary.
+	const received = check.received?.[issue];
+	const claimBoundary = (check.recovered?.[issue] && received) || check.at;
+	if (Date.parse(claim?.claimedAt ?? "") > Date.parse(claimBoundary))
 		return "unavailable";
 	if (check.reviewed?.[issue]) return "reviewed";
 	if (check.received?.[issue]) return "received";
 	if (Date.parse(check.expiresAt) <= now.getTime()) return "expired";
-	return check.pending.includes(issue) ? "unread" : "unavailable";
+	return unread ? "unread" : "unavailable";
 }
 
 function eventReviews(blockers, claims, { dir, now, stopped, enabled }) {

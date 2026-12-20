@@ -1777,6 +1777,10 @@ function eventNoticeWithIssues(notice, issues) {
 	return {
 		...notice,
 		issues,
+		...(notice.eventTransfer &&
+			issues.length !== notice.issues.length && {
+				transferPlacements: noticeSharePlacements(notice, issues),
+			}),
 		text:
 			offset < 0
 				? notice.text
@@ -2232,14 +2236,25 @@ function supersededOrdinaryNotices(notice, dir, now) {
 	);
 }
 
+function noticeSharePlacement(notice, issue) {
+	return (
+		notice.transferPlacements?.[issue] ??
+		notice.eventCheckId ??
+		ordinaryNoticeVersion(notice)
+	);
+}
+
+// Preserve the legacy placement before changing the text or time it hashes.
+function noticeSharePlacements(notice, issues) {
+	return Object.fromEntries(
+		issues.map((issue) => [issue, noticeSharePlacement(notice, issue)]),
+	);
+}
+
 // A forwarded proof identifies a source inbox placement, not the topic or
 // logical version. A copy delivered back to that inbox has a new placement.
 function forwardedShareId(session, notice, issue) {
-	const placement =
-		notice.transferPlacements?.[issue] ??
-		notice.eventCheckId ??
-		ordinaryNoticeVersion(notice);
-	return `forwarded:${JSON.stringify([session, issue, notice.key, placement])}`;
+	return `forwarded:${JSON.stringify([session, issue, notice.key, noticeSharePlacement(notice, issue)])}`;
 }
 
 function noticeVersionProofs(dir, now) {
@@ -2691,7 +2706,7 @@ function transferEventNotice(from, item, check, session, scope, dir, now) {
 			at: utcNow(now),
 			eventTransfer: { key: check.key, registration: check.registration },
 			transferPlacements: {
-				...previous?.transferPlacements,
+				...(previous && noticeSharePlacements(previous, previous.issues)),
 				...Object.fromEntries(pending.map((issue) => [issue, randomUUID()])),
 			},
 		};
@@ -2889,8 +2904,13 @@ function commitNoticeTake(inbox, unread, delivered, session, dir, now) {
 		owners ??= readOwners({ dir });
 		for (const issue of notice.issues) {
 			row.received[issue] = now.toISOString();
-			if (owners[issue]?.session === session)
-				row.owners[issue] = ownershipStamp(owners[issue]);
+			const owner = owners[issue];
+			const period = ownershipStamp(owner);
+			if (owner?.session === session && period !== row.owners[issue]) {
+				row.owners[issue] = period;
+				row.recovered ??= {};
+				row.recovered[issue] = true;
+			}
 		}
 		received = true;
 	}
