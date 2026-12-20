@@ -1,0 +1,38 @@
+# 单 Agent 发布绑定的历史兼容流程
+
+临时绑定只适用于 v0.1.7，仍需兼容此前写入 Helm 历史的目标和数据库登记。删除这一流程前须完成
+[#5068](https://github.com/AgoraIO-Extensions/agent-infra/issues/5068) 的现场验收，并确认 v0.1.7 已离开所有相关环境的保留历史。
+
+## 执行器输入
+
+`reconcileSingleAgentRelease(lane, phase, argument, io)` 接收正式执行器已经校验的环境和命令适配器。执行器负责锁定
+工作负载 namespace、release、Helm 历史 namespace 和对应安装，保持原有同址或分址保护，并从受保护的环境配置传入
+本地 PostgreSQL Service、数据库名、应用角色和管理员角色。数据库仍使用 chart 的默认 PostgreSQL 端口，
+候选 Helm 值只用于核对目标。
+
+Helm 和 kubectl 适配器使用同一个已批准的 kubeconfig，命令成功返回标准输出，失败抛异常。调用方继续负责部署队列、
+环境身份、原审批、确认提示和其他门禁。调用方在每次部署阶段从已校验的发布件读取源提交。旧环境 pin 存在时使用已
+锁定的 lane 来源。对应批准取自受保护环境目录的 `operator/single-agent-template-release.json`。文件缺失时传
+`undefined`，只有源提交匹配的记录可以投影为单 Agent 目标。
+
+部署以执行器独占的私有目录为参数，在各阶段复用其中的最终合并 `values.json`、`rendered.yaml`、
+原始 `current-values.json` 和 `single-agent-release-plan.json`。回滚两阶段使用目标 revision 字符串，并分别读取 Helm 历史，
+确保撤权前重新核对。命令输出、批准内容和数据库 URL 均留在受保护的执行器边界。
+
+## 阶段顺序
+
+| 阶段 | 判定和动作 |
+| --- | --- |
+| `check` | 核对合并后的目标投影。有批准时继续检查最终渲染的 StatefulSet、API 的数据库 Secret 引用及本地数据库 URL。 |
+| `prepare` | 检查 Helm 最后一条记录和最后成功的 values。已有授权时在升级前撤销，核对可能复用的批准 revision，再记录下一 Helm revision。首次数据库首装预留 revision 1。 |
+| `publish` | rollout 和 smoke 通过后核对 revision、计划、源发布件、已安装投影及数据库，再写入授权。写入结果未知时仅尝试撤权并报失败。 |
+| `rollback-check` | 拒绝含旧文件授权的目标，验证目标、当前和失败升级前最近成功 revision 的数据库条件。该阶段只读。 |
+| `rollback` | 批准及其他回滚门禁通过后重跑同一检查。如果当前或最近成功 revision 保留旧授权，在 Helm 回滚前撤销。 |
+
+历史 SQL 事务沿用原有锁、所有权、ACL 与批准 revision 校验。历史安装没有预览 SQL 要求的登记基线，
+所以保留独立兼容事务。数据库和角色变量经 psql 字面量引用，动态标识符用 PostgreSQL 的 `format('%I', ...)` 引用。
+发现旧文件内嵌授权、数据库目标未确认、命令失败或撤权结果未知时，执行器须中止并沿用原失败处置流程。
+
+独立模块的部署和回滚入口接线另行交付。可用 `node --test tests/single-agent-release-deploy.test.mjs` 运行合成专项。
+对照模式从 `AGENT_INFRA_SINGLE_AGENT_LEGACY_FIXTURE` 取固定脚本目录，按部署提交 `4388829f` 核对文件摘要，
+使用合成 lane、替身命令和不含真实材料的输入。
