@@ -44,7 +44,7 @@ import {
 	// manufactures a principal or channel for an unclaimed reserve.
 } from "./session-workload-adapter.js";
 import {
-	readClaudePaseoConfigurationRevisionV1,
+	readNamedPaseoConfigurationRevisionV1,
 	workerTemplateBindingsForAgentV1,
 } from "./single-agent-template-binding.js";
 import { readSkillHubDeliveryV1 } from "./skill-hub-delivery.js";
@@ -68,6 +68,7 @@ export interface SessionSandboxReserveAdapterOptionsV1 {
 		| "policy"
 		| "templateModelBindings"
 		| "claudePaseoCandidate"
+		| "paseoStdioCandidate"
 		| "readStandardTemplateReleaseAuthority"
 		| "holdCandidateDecision"
 		| "singleAgentTemplateRelease"
@@ -431,10 +432,12 @@ function assembleReserveAdapter(
 		claim: SessionSandboxReserveObservationV1,
 	): Promise<boolean> => {
 		identityClaim(claim);
+		if (options.workload.paseoStdioCandidate?.target.agentId === claim.agentId)
+			return false;
 		const candidate = options.workload.claudePaseoCandidate;
 		if (
 			candidate?.target.agentId === claim.agentId &&
-			(await readClaudePaseoConfigurationRevisionV1(
+			(await readNamedPaseoConfigurationRevisionV1(
 				options.workload,
 				claim.agentId,
 			)) !== candidate.target.configurationRevision

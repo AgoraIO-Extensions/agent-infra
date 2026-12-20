@@ -1,0 +1,30 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {namespace: agent-infra-deploy-logs, name: production-deployer-logs}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, create, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {namespace: agent-infra-deploy-logs, name: production-deployer-logs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: production-deployer-logs}
+subjects:
+  - {kind: ServiceAccount, name: production-deployer, namespace: agent-infra-deployer}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: production-deployer-log-readiness}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [agent-infra-deploy-logs]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: production-deployer-log-readiness}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: production-deployer-log-readiness}
+subjects:
+  - {kind: ServiceAccount, name: production-deployer, namespace: agent-infra-deployer}

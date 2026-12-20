@@ -4,9 +4,11 @@ import { isAbsolute } from "node:path";
 import { matchesInstalledPreviewSlot, previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 import { safeId, sha256, type AdmissionProof, type TaskHandle } from "./preview-task-journey.ts";
 import { requirePreviewAcceptanceAgentBody } from "./task-acceptance-provision.ts";
+import {
+	acceptanceRunKey, boundTaskHandle, matchesOriginalTaskRelease, previewNewAgent, sourceTaskRun, taskTemplates as previewTaskTemplates,
+} from "./task-acceptance-evidence.ts";
 
-export const previewTaskTemplates = ["opencode", "codex", "claude", "pi"] as const;
-export const previewNewAgent = "preview-new-agent";
+export { acceptanceRunKey, previewNewAgent, previewTaskTemplates };
 const hash = /^[0-9a-f]{64}$/u;
 type Job = { run: string; attempt: string };
 type Binding = Job & {
@@ -27,7 +29,7 @@ export function parsePreviewTaskInput(value: unknown, invalid: string, prepareAg
 	const { owner, agents, recheck, previewCreate, application } = value as TaskInput;
 	assert(!application && !Object.hasOwn(value, "previewSample") && agents &&
 		typeof owner === "string" && /^papi_[A-Za-z0-9_-]{43}$/u.test(owner) &&
-		(recheck == null || [recheck.run, recheck.attempt].every(part => typeof part === "string" && /^[1-9][0-9]{0,19}$/u.test(part))) &&
+		(recheck == null || sourceTaskRun(recheck)) &&
 		(!previewCreate || previewTaskTemplates.includes(previewCreate.template) &&
 			typeof previewCreate.key === "string" && /^accept-[a-f0-9]{32}$/u.test(previewCreate.key)), invalid);
 	const checks = previewTaskTemplates.map(template => ({ id: template as string, template, agent: agents[template]! }));
@@ -38,9 +40,6 @@ export function parsePreviewTaskInput(value: unknown, invalid: string, prepareAg
 }
 
 type Client = (args: string[], input?: string) => string;
-
-export const acceptanceRunKey = (run: string, attempt: string, revision: number, sourceSha: string) =>
-	"accept-" + sha256([run, attempt, revision, sourceSha].join("/")).slice(0, 32);
 
 export function previewOidcEvidence(slot: PreviewSlot, live: any, attestation: any, certificate: any) {
 	const invalid = "PREVIEW_ACCEPT_OIDC_EVIDENCE_INVALID";
@@ -62,7 +61,7 @@ export function previewOidcEvidence(slot: PreviewSlot, live: any, attestation: a
 
 function getAdmission(job: Job, slot: PreviewSlot, namespaceUid: string, kube: Client) {
 	const namespace = previewNamespace(slot);
-	assert(safeId(namespaceUid) && [job.run, job.attempt].every(value => typeof value === "string" && /^[1-9][0-9]{0,19}$/u.test(value)),
+	assert(safeId(namespaceUid) && sourceTaskRun(job),
 		"PREVIEW_ACCEPT_ORIGINAL_INVALID");
 	const name = "preview-accept-" + job.run + "-" + job.attempt;
 	const invalid = "PREVIEW_ACCEPT_ADMISSION_UNAVAILABLE";
@@ -87,11 +86,9 @@ export function previewOriginalTaskHandles(
 	assert(checkpoint || object.immutable === true, invalid);
 	const prior = checkpoint ? decode("checkpoint.json") : decode("receipt.json");
 	const handles = checkpoint ? prior.tasks : decode("tasks.json");
-	assert(prior?.kind === "agent-infra-hosted-task-accept" && prior.run === job.run && prior.attempt === job.attempt &&
+	assert(matchesOriginalTaskRelease(prior, job, current) &&
 		matchesInstalledPreviewSlot(prior.slot, current.slot) &&
 		(prior.namespace === current.namespace || current.slot === "p1" && prior.namespace === undefined) &&
-		!prior.originalAdmission && prior.revision === current.revision && prior.sourceSha === current.sourceSha &&
-		prior.version === current.version && prior.oidcReceiptSha256 === current.oidcReceiptSha256 &&
 		(!checkpoint || safeId(object.metadata.uid) && prior.secretUid === object.metadata.uid && prior.issuerSha256 === current.issuerSha256), invalid);
 	assert(handles && typeof handles === "object" && !Array.isArray(handles) && Object.keys(handles).length > 0, invalid);
 	const key = acceptanceRunKey(job.run, job.attempt, current.revision, current.sourceSha);
@@ -102,13 +99,10 @@ export function previewOriginalTaskHandles(
 		const agent = agents[id]!;
 		const proof = id === previewNewAgent ? prior.previewNewAgent ?? prior.templates?.[id] : prior.templates?.[id];
 		if (!handle && checkpoint && proof?.admission?.lastHttpStatus !== 202) continue;
-		assert(safeId(agent.agentId) && safeId(handle?.conversationId) && safeId(handle?.executionId) &&
-			(id !== previewNewAgent || proof?.template === agent.template) &&
-			proof?.admission?.key === key + "-" + id && proof.admission.lastHttpStatus === 202 &&
-			proof.admission.agentSha256 === sha256(agent.agentId) && proof.sample?.agentSha256 === proof.admission.agentSha256 &&
-			proof.sample.sessionSha256 === sha256(handle.conversationId) && proof.sample.executionSha256 === sha256(handle.executionId) &&
+		const bound = boundTaskHandle(handle, proof, agent.agentId, key + "-" + id);
+		assert(bound && (id !== previewNewAgent || proof?.template === agent.template) &&
 			(!checkpoint || safeId(proof.messageId)), invalid);
-		tasks[id] = { conversationId: handle.conversationId, executionId: handle.executionId };
+		tasks[id] = bound;
 	}
 	return tasks;
 }
@@ -122,7 +116,7 @@ export function previewTaskCheckpoint(current: Binding & { kind: string }, names
 		...current, secretUid, templates: {} as Record<string, AdmissionProof & { template?: string }>, tasks: {} as Record<string, TaskHandle>,
 	};
 	let version = object.metadata.resourceVersion;
-	writeFileSync(file, "{}\n", { mode: 0o600, flag: "wx" });
+	const writeHandles = openTaskHandlesFile(file);
 	return (id: string, task: TaskHandle, evidence: AdmissionProof & { template?: string }) => {
 		saved.templates[id] = evidence;
 		saved.tasks[id] = { conversationId: task.conversationId, executionId: task.executionId };
@@ -136,8 +130,16 @@ export function previewTaskCheckpoint(current: Binding & { kind: string }, names
 		assert(updated.metadata?.uid === secretUid && updated.metadata.resourceVersion &&
 			updated.data?.["checkpoint.json"] === encoded, invalid);
 		version = updated.metadata.resourceVersion;
+		writeHandles(saved.tasks);
+	};
+}
+
+export function openTaskHandlesFile(file: string) {
+	assert(isAbsolute(file), "PREVIEW_ACCEPT_CHECKPOINT_INVALID");
+	writeFileSync(file, "{}\n", { mode: 0o600, flag: "wx" });
+	return (tasks: Record<string, TaskHandle>) => {
 		const next = file + ".next";
-		writeFileSync(next, JSON.stringify(saved.tasks) + "\n", { mode: 0o600, flag: "wx" });
+		writeFileSync(next, JSON.stringify(tasks) + "\n", { mode: 0o600, flag: "wx" });
 		renameSync(next, file);
 	};
 }

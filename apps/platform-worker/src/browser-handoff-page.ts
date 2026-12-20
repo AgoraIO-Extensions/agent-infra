@@ -214,6 +214,7 @@ export function createBrowserHandoffPageReader(options: {
 						actorId: input.actorId,
 						principalKind: "user",
 						operation: "browser.handoff.page",
+						session: target.sandboxResource ?? undefined,
 					});
 		try {
 			release?.assertCurrent();

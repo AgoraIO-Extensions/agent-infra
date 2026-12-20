@@ -9,6 +9,10 @@ import {
 	type SessionSandboxSourceV1,
 } from "@agent-infra/platform-core";
 import type postgres from "postgres";
+import {
+	paseoStdioSessionBindingMatchesV1,
+	readPaseoStdioSessionBindingV1,
+} from "./preview-candidate-admission.js";
 import { isSessionSandboxPolicyCurrentV1 } from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
@@ -224,9 +228,20 @@ export async function persistSessionSandboxUpgradeIntents(
 			generationBarrierPending: pending.length > 0,
 		};
 		// 空闲且执行均已终态时回收；否则在 Agent 就绪时按原规则升级过期的空闲 Sandbox。
+		const reclaim = idle
+			? planSessionSandboxIdleReclaimTransitionV1(common)
+			: null;
 		const next =
-			(idle ? planSessionSandboxIdleReclaimTransitionV1(common) : null) ??
-			(upgradeAllowed
+			reclaim ??
+			(upgradeAllowed &&
+			paseoStdioSessionBindingMatchesV1(
+				await readPaseoStdioSessionBindingV1(
+					transaction,
+					conversationId,
+					sandbox.agentId,
+				),
+				decoded.state.verified?.modelProjection,
+			)
 				? planSessionSandboxUpgradeTransitionV1({
 						...common,
 						policyCurrent: isCurrent(row.resource_policy),

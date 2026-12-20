@@ -33,9 +33,11 @@ import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload"
 import {
 	claudePaseoScopeIdentityV1,
 	createFakeModelCatalogAdapterV1,
+	paseoStdioCandidateIdentityV1,
 	runtimeModelInjectionV4,
 } from "@agent-infra/model-catalog";
 import {
+	createWorkloadReconciliationV1,
 	decideSessionSandboxDrainObservationV1,
 	openCodeCompanionResourceProfileRefV1,
 	type SessionSandboxDeletionProgressV1,
@@ -92,6 +94,7 @@ import {
 } from "./session-workload-adapter.js";
 import { skillHubDeliveryIdentityV1 } from "./skill-hub-delivery.js";
 import { nativeEgressFixture } from "./test-support/native-egress.js";
+import { ordinarySessionStoreFixture } from "./test-support/ordinary-session-store.js";
 import {
 	sessionSandboxDeploymentTokenFixture,
 	sessionSandboxModelProjectionFixture,
@@ -104,6 +107,7 @@ import {
 } from "./workload-deployment.js";
 import { workloadEgressRulesV1 } from "./workload-network.js";
 import {
+	createWorkloadRuntimeV1,
 	type SessionOwnerSecretSourceV1,
 	type WorkloadRuntimeOptionsV1,
 	workloadResourceConfigurationHashV1,
@@ -401,6 +405,1019 @@ function fixture(driver: "codex" | "claude" = "codex") {
 		}),
 	};
 }
+
+const browserSessionDeclaration = {
+	schemaVersion: 1 as const,
+	capabilityVersion: 1,
+	operations: ["navigate", "observe", "interact"] as (
+		| "navigate"
+		| "observe"
+		| "interact"
+	)[],
+	policy: {
+		allowedOrigins: ["https://example.test/"],
+		maxContexts: 1,
+		maxTabs: 1,
+		maxPages: 1,
+		maxViewportWidth: 1280,
+		maxViewportHeight: 800,
+		maxConcurrentActions: 1,
+		maxDownloads: 0,
+		maxDownloadBytes: 0,
+		maxUploadBytes: 0,
+		maxScreenshotBytes: 0,
+		maxBrowserDurationMs: 60000,
+		maxRetainedProfileBytes: 8192,
+		navigationTimeoutMs: 15000,
+		actionTimeoutMs: 5000,
+		requireSideEffectConfirmation: true as const,
+		allowUserHandoff: false,
+	},
+};
+
+const stdioMonitoringScenarios = [
+	{ change: "unchanged", expired: false, channelChanged: false },
+	{ change: "expired", expired: true, channelChanged: false },
+	{ change: "channels", expired: false, channelChanged: true },
+	{ change: "expired and channels", expired: true, channelChanged: true },
+] as const;
+
+it.each(
+	(["codex", "claude", "pi", "opencode"] as const).flatMap((provider) =>
+		stdioMonitoringScenarios.flatMap((scenario) =>
+			(["before tick", "after observe"] as const).map((timing) => ({
+				provider,
+				...scenario,
+				timing,
+			})),
+		),
+	),
+)(
+	"Worker prepares and routes $provider stdio with $change $timing",
+	async ({ provider, change, expired, channelChanged, timing }) => {
+		const { previewCandidateAdoptionFixtureV1 } = await import(
+			"./preview-candidate-adoption.fixture.js"
+		);
+		const f = fixture();
+		const originalDeployment = validateAgentWorkloadDesiredV1(
+			f.claim.deployment,
+		);
+		const runtimeManifest =
+			provider === "claude"
+				? {
+						...originalDeployment.runtimeManifest,
+						capabilities: {
+							modelSelection: false,
+							attachments: false,
+							connection: false,
+							resultFiles: true,
+							supplementaryInstruction: false,
+							browser: browserSessionDeclaration,
+						},
+					}
+				: originalDeployment.runtimeManifest;
+		const deployment = {
+			...originalDeployment,
+			runtimeManifest,
+			registryAdmission: {
+				...originalDeployment.registryAdmission,
+				runtimeManifest,
+			},
+		};
+		const signingKeys = generateKeyPairSync("ed25519");
+		const signing = {
+			workerId: "worker-a",
+			issuer: "platform",
+			keyId: "grant-key-a",
+			privateKey: signingKeys.privateKey,
+		};
+		const policy = {
+			...f.options.policy,
+			namespace: "agent-infra-preview-p2",
+			runtimeAuth: {
+				...sessionSandboxRuntimeAuthFixture,
+				grantPublicKey: signingKeys.publicKey
+					.export({ type: "spki", format: "pem" })
+					.toString(),
+			},
+		};
+		const time = Date.now();
+		const preview = await previewCandidateAdoptionFixtureV1({
+			agentId: deployment.agentId,
+			userId: f.claim.sandbox.principal.id,
+			imageDigest: deployment.imageDigest,
+			configurationRevision: deployment.configRevision + 1,
+			runtimeRevision: deployment.configRevision,
+			validUntil: time + 60_000,
+			time,
+			stdioProvider: provider,
+			capacityProfile: {
+				resourceProfileRef: policy.resourceProfileRef,
+				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			},
+		});
+		if (!preview.stdio) throw Error("Missing test binding");
+		const installed = preview.stdio;
+		const capacity = installed.capacity;
+		const identity = paseoStdioCandidateIdentityV1(installed);
+		const driver = provider === "opencode" ? "acp" : provider;
+		const plainProjection = sessionSandboxModelProjectionFixture({
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+			templateId: provider,
+			driver,
+			...(provider !== "claude" && { transport: "paseo-sdk-pod" }),
+		});
+		const browserOnlyProjection =
+			provider === "claude"
+				? sessionSandboxModelProjectionFixture({
+						agentId: deployment.agentId,
+						configurationRevision: deployment.configRevision,
+						imageDigest: deployment.imageDigest,
+						templateId: provider,
+						driver,
+						transport: "paseo-sdk-pod",
+						claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
+					})
+				: plainProjection;
+		const projection = sessionSandboxModelProjectionFixture({
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+			templateId: provider,
+			driver,
+			transport: "paseo-sdk-pod",
+			imageRepository: preview.stdio.imageRepository,
+			paseoStdioCandidate: identity,
+			...(provider === "claude" && {
+				claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
+			}),
+		});
+		const authority = {
+			outcome: "found" as const,
+			authorizationRevision: "scope-a",
+			configurationRevision: deployment.configRevision + 1,
+			runtimeRevision: deployment.configRevision,
+			source: {
+				kind: "standard" as const,
+				templateId: provider,
+				imageDigest: deployment.imageDigest,
+				admissionRevision: "admitted",
+				allowedEnvironmentKeys: [],
+				allowedSecretKeys: [],
+				platformManagedKeys: [],
+				connectionEnabled: false,
+			},
+		};
+		const readAuthority = vi.fn(async (input?: { expiresAtMs?: number }) => {
+			if (input?.expiresAtMs !== undefined && input.expiresAtMs <= Date.now())
+				return { outcome: "unavailable" as const };
+			return authority;
+		});
+		const options: WorkloadRuntimeOptionsV1 = {
+			...f.options,
+			policy,
+			client: { ...f.client, namespace: policy.namespace },
+			templateModelBindings: [plainProjection.standardTemplateBinding],
+			paseoStdioCandidate: installed,
+			executionCapacityProfiles: [capacity],
+			...(provider === "claude" && { claudePaseoCandidate: preview.claude }),
+			readStandardTemplateReleaseAuthority: readAuthority,
+		};
+		const claim = {
+			...f.claim,
+			deployment,
+			modelProjection: projection,
+			policy: {
+				...f.claim.policy,
+				namespace: policy.namespace,
+				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			},
+		};
+		const signal = new AbortController().signal;
+		const receiver = (input: WorkloadRuntimeOptionsV1) =>
+			createProductionSessionSandboxReceiverV1(input, {
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			});
+		for (const rejected of [
+			{ ...claim, modelProjection: plainProjection },
+			{
+				...claim,
+				sandbox: {
+					...claim.sandbox,
+					principal: { kind: "user" as const, id: "other-user" },
+				},
+			},
+		])
+			await expect(
+				receiver(options)(
+					rejected,
+					signal,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					() => {},
+				),
+			).rejects.toMatchObject({
+				code: "policy",
+			});
+		await expect(
+			receiver({
+				...options,
+				paseoStdioCandidate: undefined,
+				claudePaseoCandidate: undefined,
+			})(claim, signal),
+		).rejects.toMatchObject({ code: "policy" });
+		expect(f.writes).toHaveLength(0);
+		await expect(receiver(options)(claim, signal)).rejects.toMatchObject({
+			code: "policy",
+		});
+		const beforeWrite = vi.fn();
+		const initial = await receiver(options)(
+			claim,
+			signal,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			beforeWrite,
+		);
+		expect(beforeWrite).toHaveBeenCalled();
+		const secret = f.resources.get(
+			`Secret/${claim.sandbox.resourceName}`,
+		) as V1Secret;
+		const encodedModel = secret.data?.["model-config"];
+		const model =
+			secret.stringData?.["model-config"] ??
+			(encodedModel && Buffer.from(encodedModel, "base64").toString("utf8"));
+		expect(JSON.parse(model ?? "null")).toMatchObject({
+			paseoStdioCandidate: identity,
+		});
+
+		const pod = f.resources.get(`Pod/${claim.sandbox.resourceName}`) as V1Pod;
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const ready = await receiver(options)(
+			{ ...claim, previousObservation: initial },
+			signal,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			beforeWrite,
+		);
+		expect(ready.status).toBe("ready");
+		const agent = createKubernetesRuntimeAdapterV1({
+			client: options.client,
+			policy,
+			modelProjection: projection,
+			standardTemplateBinding: projection.standardTemplateBinding,
+			probe: async () => true,
+		});
+		const agentIdentity = await agent.apply(deployment);
+		if (!agentIdentity || agentIdentity === "pending")
+			throw Error("Missing Agent workload");
+		await agent.promote(deployment, agentIdentity);
+
+		const configuration = {
+			schemaVersion: 3 as const,
+			agentId: deployment.agentId,
+			revision: deployment.configRevision,
+			source: authority.source,
+			modelConfiguration: {
+				catalogRevision: projection.catalogRevision,
+				defaultOptionId: projection.defaultOptionId,
+				defaultReasoningLevel: projection.defaultReasoningLevel,
+				options: projection.options.map(
+					({ optionId, endpoint, modelId, reasoningLevels }) => ({
+						optionId,
+						endpointId: endpoint.endpointId,
+						modelId,
+						reasoningLevels,
+					}),
+				),
+			},
+			environment: [],
+			secrets: [],
+			channels: [],
+			channelRevision: "channels-1",
+		};
+		const version = {
+			configuration,
+			deployment,
+			modelProjection: projection,
+			executionCapacity: capacity,
+		};
+		const workload: WorkloadReconciliationStateV1 = {
+			schemaVersion: 1,
+			agentId: deployment.agentId,
+			sourceConfigurationRevision: deployment.configRevision,
+			sourceLifecycleRevision: 1,
+			revision: 1,
+			fence: 1,
+			phase: "ready",
+			candidate: version,
+			verified: version,
+			verifiedRevision: 1,
+			identity: agentIdentity,
+			rollback: false,
+			failureCode: null,
+			attempts: 0,
+		};
+		const modelCatalog = createFakeModelCatalogAdapterV1({
+			schemaVersion: 1,
+			revision: projection.catalogRevision,
+			validUntil: time + 600_000,
+			endpoints: projection.options.map((option) => option.endpoint),
+		});
+		const route = (worker: WorkloadRuntimeOptionsV1) =>
+			createProductionConversationRuntimeResolverV2({
+				workload: {
+					...worker,
+					fetch: async () => new Response("ok"),
+					modelCatalog: modelCatalog,
+				},
+				signing,
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			});
+		const browserDeadline = time + 30_000;
+		const readBrowserRelease = vi.fn(async () => ({
+			kind: "standard" as const,
+			validUntil: browserDeadline,
+			candidateUserId: f.claim.sandbox.principal.id,
+		}));
+		const resolve = route({
+			...options,
+			readStandardBrowserRelease: readBrowserRelease,
+		});
+		const podUid = ready.resources.find(
+			(resource) => resource.kind === "Pod",
+		)?.uid;
+		if (!podUid) throw Error("Missing registered Session Pod");
+		const sandboxResource = {
+			sandbox: claim.sandbox,
+			resourceFence: claim.resourceFence,
+			status: "ready" as const,
+			desiredState: "running" as const,
+			policy: claim.policy,
+			observation: ready,
+			paseoStdioCandidate: identity,
+		};
+		const request = {
+			agentId: claim.sandbox.agentId,
+			conversationId: claim.sandbox.sessionId,
+			sessionGeneration: claim.sandbox.generation,
+			purpose: "business" as const,
+			command: "turn.submit" as const,
+			principal: claim.sandbox.principal,
+			workload,
+			signal,
+			sandboxResource,
+			candidateBusinessDecision: true as const,
+			reuseSignedReadiness: true as const,
+		};
+		for (const denied of [
+			{ ...request, candidateBusinessDecision: undefined },
+			{ ...request, principal: { kind: "user" as const, id: "other-user" } },
+			{
+				...request,
+				sandboxResource: { ...sandboxResource, paseoStdioCandidate: undefined },
+			},
+			{
+				...request,
+				workload: {
+					...workload,
+					candidate: { ...version, modelProjection: browserOnlyProjection },
+				},
+			},
+		])
+			await expect(resolve(denied)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+		const acceptedRoute = await resolve(request);
+		expect(acceptedRoute.baseUrl).toContain(claim.sandbox.resourceName);
+
+		if (provider === "claude") {
+			const browserProbe = vi.fn(async () => ({
+				core: "passed" as const,
+				capabilities: {
+					modelSelection: false,
+					attachments: false,
+					resultFiles: true,
+					connection: false,
+					supplementaryInstruction: false,
+				},
+			}));
+			const finalRequest = { ...request, reuseSignedReadiness: undefined };
+			await expect(
+				route({
+					...options,
+					probeRuntime: browserProbe,
+					readStandardBrowserRelease: readBrowserRelease,
+				})(finalRequest),
+			).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
+			const readDeniedRelease = vi.fn(async () => ({
+				kind: "standard" as const,
+				validUntil: 1,
+			}));
+			browserProbe.mockClear();
+			const denied = route({
+				...options,
+				probeRuntime: browserProbe,
+				readStandardBrowserRelease: readDeniedRelease,
+			});
+			await expect(denied(finalRequest)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+			expect(readDeniedRelease).toHaveBeenCalledWith(
+				expect.objectContaining({ templateId: "claude" }),
+				f.claim.sandbox.principal.id,
+				expect.objectContaining({
+					currentConfigurationRevision: deployment.configRevision + 1,
+				}),
+			);
+			expect(browserProbe).not.toHaveBeenCalledWith(
+				expect.objectContaining({ sessionSandboxId: claim.sandbox.sandboxId }),
+			);
+		}
+
+		// The same Agent retains an ordinary Session under its own frozen
+		// Driver and Pod while a newly created Session uses the candidate.
+		const originalSandboxId = "31ee8baa-4570-41de-b748-4d52ab0f88d2";
+		const oldSandbox = {
+			...claim.sandbox,
+			sessionId: "ordinary-conversation",
+			sandboxId: originalSandboxId,
+			resourceName: `sandbox-${originalSandboxId}`,
+			workspaceScope: originalSandboxId,
+		};
+		const ordinaryWorker = {
+			...options,
+			paseoStdioCandidate: undefined,
+			claudePaseoCandidate: undefined,
+		};
+		const receiveOld = receiver(ordinaryWorker);
+		const oldClaim = {
+			...claim,
+			sandbox: oldSandbox,
+			modelProjection: plainProjection,
+		};
+		const oldInitial = await receiveOld(oldClaim, signal);
+		const oldPod = f.resources.get(`Pod/${oldSandbox.resourceName}`) as V1Pod;
+		oldPod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const oldReady = await receiveOld(
+			{ ...oldClaim, previousObservation: oldInitial },
+			signal,
+		);
+		const oldSource = {
+			sandbox: oldSandbox,
+			resourceFence: oldClaim.resourceFence,
+			policy: oldClaim.policy,
+			observation: oldReady,
+			deployment,
+			modelProjection: plainProjection,
+		};
+		const agentPod = f.resources.get(
+			`Pod/${workloadResourceNameV1(deployment.agentId)}-0`,
+		) as V1Pod;
+		const hostPodUid = agentPod.metadata?.uid;
+		if (!hostPodUid) throw Error("Missing registered Agent Pod");
+		const oldRequest = {
+			...request,
+			conversationId: oldSandbox.sessionId,
+			candidateBusinessDecision: undefined,
+			sandboxResource: {
+				...oldSource,
+				status: "ready" as const,
+				desiredState: "running" as const,
+				retainedPaseoSource: oldSource,
+				retainedOrdinaryBusiness: true as const,
+			},
+		};
+		await expect(resolve(oldRequest)).resolves.toMatchObject({
+			baseUrl: expect.stringContaining(oldSandbox.resourceName),
+		});
+		await expect(
+			route({ ...options, executionCapacityProfiles: [] })(oldRequest),
+		).rejects.toMatchObject({ notSent: true });
+
+		await expect(
+			resolve({ ...oldRequest, command: "session.status" }),
+		).resolves.not.toHaveProperty("originalStatusOnly");
+		await expect(
+			resolve({ ...oldRequest, purpose: "control", command: "turn.stop" }),
+		).resolves.toMatchObject({
+			baseUrl: expect.stringContaining(oldSandbox.resourceName),
+		});
+		await expect(
+			resolve({
+				...oldRequest,
+				sandboxResource: {
+					...oldRequest.sandboxResource,
+					retainedPaseoSource: undefined,
+				},
+			}),
+		).rejects.toMatchObject({ notSent: true });
+		let agentReady = true;
+		const agentProbe = vi.fn(async ({ baseUrl }: { baseUrl: string }) => ({
+			core:
+				baseUrl.includes(workloadResourceNameV1(deployment.agentId)) &&
+				!agentReady
+					? ("failed" as const)
+					: ("passed" as const),
+			capabilities: {},
+		}));
+		const cachedRoute = route({ ...options, probeRuntime: agentProbe });
+		if (!oldPod.metadata?.uid) throw new Error("Missing original ordinary Pod");
+		const registered = {
+			...oldRequest,
+			registeredRuntime: { hostPodUid, sessionPodUid: oldPod.metadata.uid },
+		};
+		for (const command of [
+			"turn.submit",
+			"turn.supplement",
+			"native-capability.invoke",
+			"session.status",
+		] as const) {
+			agentReady = true;
+			await expect(
+				cachedRoute({ ...registered, command }),
+			).resolves.not.toHaveProperty("originalStatusOnly");
+			await expect(
+				cachedRoute({ ...registered, command }),
+			).resolves.not.toHaveProperty("originalStatusOnly");
+			agentProbe.mockClear();
+			agentReady = false;
+			const final = cachedRoute({
+				...registered,
+				command,
+				reuseSignedReadiness: undefined,
+			});
+			if (command === "session.status")
+				await expect(final).resolves.toMatchObject({
+					originalStatusOnly: true,
+				});
+			else await expect(final).rejects.toMatchObject({ notSent: true });
+			expect
+				.soft(
+					agentProbe.mock.calls.some(([probe]) =>
+						probe.baseUrl.includes(workloadResourceNameV1(deployment.agentId)),
+					),
+				)
+				.toBe(true);
+		}
+
+		const candidateRenewalRequest = {
+			...request,
+			registeredRuntime: { hostPodUid, sessionPodUid: podUid },
+			workload: null,
+			sandboxResource: {
+				...sandboxResource,
+				retainedPaseoSource: {
+					...sandboxResource,
+					deployment,
+					modelProjection: projection,
+				},
+			},
+		};
+		const withdrawnApprovals: readonly Partial<WorkloadRuntimeOptionsV1>[] = [
+			{ templateModelBindings: [] },
+			{ executionCapacityProfiles: [] },
+			{
+				readStandardTemplateReleaseAuthority: async () => ({
+					...authority,
+					runtimeRevision: authority.runtimeRevision + 1,
+				}),
+			},
+			{
+				readStandardTemplateReleaseAuthority: async () => ({
+					...authority,
+					source: {
+						...authority.source,
+						imageDigest: `sha256:${"f".repeat(64)}`,
+					},
+				}),
+			},
+		];
+		const monitorRuntime = createWorkloadRuntimeV1({
+			...options,
+			fetch: async () => new Response("ok"),
+			modelCatalog,
+		});
+		const observeWorkload = vi.spyOn(monitorRuntime, "observe");
+		const promote = monitorRuntime.promote;
+		const promoteWorkload = vi.spyOn(monitorRuntime, "promote");
+		const management = {
+			schemaVersion: 1,
+			agentId: deployment.agentId,
+			applicationId: "application-a",
+			applicantId: "owner-a",
+			ownerIds: [oldSandbox.principal.id],
+			availability: [],
+			decisionReason: null,
+			revision: 1,
+			workloadRevision: 1,
+			fence: 1,
+			status: "available",
+			desiredState: "running",
+			serviceAvailability: "ready",
+			approvalRevision: 1,
+			failureCode: null,
+		} as const;
+		let monitored = workload;
+		const monitor = createWorkloadReconciliationV1({
+			runtime: monitorRuntime,
+			store: {
+				async runNext(_workerId, step) {
+					monitored = await monitorRuntime.runReconciliationStep(
+						monitored,
+						() =>
+							step({
+								state: monitored,
+								configuration,
+								management,
+								traceId: "expiry-monitor-trace",
+								requestId: "expiry-monitor-request",
+							}),
+					);
+					return "advanced";
+				},
+			},
+		});
+		const resolveMonitoredCandidate = route({
+			...options,
+			readStandardBrowserRelease: async () => ({
+				...(await readBrowserRelease()),
+				validUntil: identity.validUntil,
+			}),
+		});
+		const wallClock = vi
+			.spyOn(Date, "now")
+			.mockReturnValue(identity.validUntil - 1);
+		try {
+			const applyChange = () => {
+				if (channelChanged) authority.configurationRevision += 1;
+				if (expired) wallClock.mockReturnValue(identity.validUntil + 1);
+			};
+			for (const tick of [1, 2, 3, 4]) {
+				if (tick === 2) {
+					if (timing === "before tick") applyChange();
+					else {
+						promoteWorkload.mockImplementationOnce(async (...args) => {
+							applyChange();
+							return promote(...args);
+						});
+					}
+				}
+				const candidateAllowed = tick === 1 || (!expired && !channelChanged);
+				await expect(monitor.tick("worker-a")).resolves.toBe("advanced");
+				expect(
+					monitored,
+					`Workload on tick ${tick} with ${change} ${timing}`,
+				).toMatchObject({
+					phase: "ready",
+					identity: agentIdentity,
+					verified: version,
+				});
+				const store = await ordinarySessionStoreFixture({
+					claim: oldClaim,
+					observation: oldReady,
+					workload: monitored,
+					management,
+					configurationRevision: authority.configurationRevision,
+				});
+				const ordinaryState = await store.readRuntimeState(false);
+				const originalExecutionState = await store.readRuntimeState(true);
+				if (!ordinaryState || !originalExecutionState)
+					throw new Error("Missing original ordinary state");
+				for (const retained of [ordinaryState, originalExecutionState]) {
+					expect(retained).toMatchObject({
+						retainedOrdinaryBusiness: true,
+						retainedPaseoSource: {
+							sandbox: oldSandbox,
+							modelProjection: plainProjection,
+							observation: oldReady,
+						},
+					});
+				}
+				for (const command of [
+					"turn.submit",
+					"execution.renew",
+					"session.status",
+				] as const) {
+					const ordinaryRoute = await resolve({
+						...registered,
+						workload: monitored,
+						sandboxResource:
+							command === "turn.submit"
+								? ordinaryState
+								: originalExecutionState,
+						command,
+						reuseSignedReadiness: undefined,
+					});
+					expect(ordinaryRoute.baseUrl).toContain(oldSandbox.resourceName);
+					expect(ordinaryRoute).not.toHaveProperty("originalStatusOnly");
+				}
+				await expect(
+					resolve({
+						...registered,
+						workload: monitored,
+						sandboxResource: originalExecutionState,
+						purpose: "control",
+						command: "turn.stop",
+					}),
+				).resolves.toMatchObject({
+					baseUrl: expect.stringContaining(oldSandbox.resourceName),
+				});
+				const submitCandidate = resolveMonitoredCandidate({
+					...request,
+					workload: monitored,
+				});
+				const renewCandidate = () =>
+					resolveMonitoredCandidate({
+						...candidateRenewalRequest,
+						workload: monitored,
+						command: "execution.renew",
+					});
+				if (candidateAllowed) {
+					await expect(submitCandidate).resolves.toMatchObject({
+						baseUrl: acceptedRoute.baseUrl,
+					});
+					await expect(renewCandidate()).resolves.toMatchObject({
+						businessRenewalValidUntil: identity.validUntil,
+					});
+				} else {
+					await expect(submitCandidate).rejects.toMatchObject({
+						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						notSent: true,
+					});
+					await expect(renewCandidate()).rejects.toMatchObject({
+						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					});
+					await expect(
+						resolveMonitoredCandidate({
+							...candidateRenewalRequest,
+							workload: monitored,
+							command: "session.status",
+						}),
+					).resolves.toMatchObject({
+						baseUrl: acceptedRoute.baseUrl,
+						originalStatusOnly: true,
+					});
+					await expect(
+						resolveMonitoredCandidate({
+							...candidateRenewalRequest,
+							workload: monitored,
+							purpose: "control",
+							command: "turn.stop",
+						}),
+					).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
+				}
+			}
+			for (const invalid of withdrawnApprovals) {
+				const denyOrdinary = route({ ...options, ...invalid });
+				for (const command of ["turn.submit", "execution.renew"] as const)
+					await expect(
+						denyOrdinary({
+							...registered,
+							workload: monitored,
+							command,
+							reuseSignedReadiness: undefined,
+						}),
+					).rejects.toMatchObject({
+						code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					});
+				await expect(
+					denyOrdinary({
+						...registered,
+						workload: monitored,
+						command: "session.status",
+						reuseSignedReadiness: undefined,
+					}),
+				).resolves.toMatchObject({ originalStatusOnly: true });
+				await expect(
+					denyOrdinary({
+						...registered,
+						workload: monitored,
+						purpose: "control",
+						command: "turn.stop",
+					}),
+				).resolves.toMatchObject({
+					baseUrl: expect.stringContaining(oldSandbox.resourceName),
+				});
+			}
+			if (expired || channelChanged)
+				await expect(
+					createWorkloadRuntimeV1({ ...options, modelCatalog }).promote({
+						...monitored,
+						phase: "promoting",
+					}),
+				).rejects.toThrow("MODEL_CONFIGURATION_UNAVAILABLE");
+
+			expect(observeWorkload).toHaveBeenCalledTimes(4);
+			expect(promoteWorkload).toHaveBeenCalledTimes(4);
+		} finally {
+			wallClock.mockRestore();
+		}
+
+		const drain = {
+			...drainClaim({ ...f, claim: oldClaim }, oldReady),
+			sandbox: oldSandbox,
+		};
+		if (!drain.lifecycle) throw new Error("Missing original lifecycle");
+		const lifecycle = {
+			...drain.lifecycle,
+			authority: {
+				...drain.lifecycle.authority,
+				managementRevision: management.revision,
+				managementFence: management.fence,
+				workloadRevision: management.workloadRevision,
+			},
+			reason: "idle_reclaim" as const,
+			resumeRequested: true,
+		};
+		const progress = new Map<string, SessionSandboxDeletionProgressV1>();
+		const stopped = await receiver(options)(
+			{ ...drain, lifecycle },
+			signal,
+			async (entry) => {
+				progress.set(entry.resource.kind, entry);
+				return "committed";
+			},
+		);
+		if (stopped.status !== "stopped" || !stopped.sourceStop?.retainedPVC)
+			throw new Error("Expected original PVC");
+		const resume: SessionSandboxReconciliationClaimV1 = {
+			...oldClaim,
+			resourceFence: drain.resourceFence,
+			previousObservation: stopped,
+			lifecycle: {
+				...lifecycle,
+				stopReceipt: stopped.sourceStop,
+				deletionProgress: [...progress.values()],
+			},
+		};
+		const writesBeforeResume = f.writes.length;
+		const resumeClock = vi
+			.spyOn(Date, "now")
+			.mockReturnValue(identity.validUntil + (expired ? 1 : -1));
+		try {
+			const onWait = vi.fn();
+			const stoppedStore = await ordinarySessionStoreFixture({
+				claim: resume,
+				observation: stopped,
+				workload: monitored,
+				management,
+				configurationRevision: authority.configurationRevision,
+			});
+			const recovery = await stoppedStore.claimResume(onWait);
+			expect(
+				onWait,
+				"Store waits instead of claiming the original PVC",
+			).not.toHaveBeenCalled();
+			expect(recovery).toMatchObject({
+				modelProjection: plainProjection,
+				lifecycle: {
+					preparation: {
+						generation: oldSandbox.generation,
+						resourceFence: drain.resourceFence,
+					},
+				},
+			});
+			if (!recovery) throw new Error("Missing original PVC claim");
+			for (const invalid of withdrawnApprovals)
+				await expect(
+					receiver({ ...options, ...invalid })(recovery, signal),
+				).rejects.toMatchObject({ code: "policy" });
+			expect(f.writes).toHaveLength(writesBeforeResume);
+			const resumed = await receiver(options)(recovery, signal);
+			expect(resumed).toMatchObject({
+				status: "observed",
+				resources: expect.arrayContaining([
+					expect.objectContaining({
+						kind: "PersistentVolumeClaim",
+						uid: stopped.sourceStop.retainedPVC.uid,
+					}),
+				]),
+			});
+		} finally {
+			resumeClock.mockRestore();
+			authority.configurationRevision = deployment.configRevision + 1;
+		}
+
+		const rejectedRevisions = route({
+			...options,
+			readStandardTemplateReleaseAuthority: async () => ({
+				...authority,
+				runtimeRevision: deployment.configRevision + 1,
+			}),
+		});
+		const replaced = route({
+			...options,
+			paseoStdioCandidate: {
+				...installed,
+				target: {
+					...installed.target,
+					installedAttempt: installed.target.installedAttempt + 1,
+				},
+			},
+		});
+		const withdrawn = route({
+			...options,
+			paseoStdioCandidate: undefined,
+			claudePaseoCandidate: undefined,
+		});
+		for (const invalid of [rejectedRevisions, replaced, withdrawn])
+			await expect(invalid(request)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+
+		await expect(
+			resolve({ ...candidateRenewalRequest, command: "execution.renew" }),
+		).resolves.toMatchObject({
+			businessRenewalValidUntil:
+				provider === "claude" ? browserDeadline : identity.validUntil,
+		});
+		if (provider === "claude") {
+			expect(readBrowserRelease).toHaveBeenCalledWith(
+				expect.objectContaining({ templateId: "claude" }),
+				f.claim.sandbox.principal.id,
+				expect.objectContaining({
+					resourceFence: claim.resourceFence,
+					currentConfigurationRevision: deployment.configRevision + 1,
+				}),
+			);
+			const missingBrowser = route(options);
+			await expect(
+				missingBrowser({
+					...candidateRenewalRequest,
+					command: "execution.renew",
+				}),
+			).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+			});
+			await expect(
+				missingBrowser({
+					...candidateRenewalRequest,
+					command: "session.status",
+				}),
+			).resolves.toMatchObject({ originalStatusOnly: true });
+			await expect(
+				missingBrowser({
+					...candidateRenewalRequest,
+					purpose: "control",
+					command: "turn.stop",
+				}),
+			).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
+		}
+		await expect(
+			withdrawn({ ...candidateRenewalRequest, command: "execution.renew" }),
+		).rejects.toMatchObject({
+			code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+		});
+		await expect(
+			withdrawn({ ...candidateRenewalRequest, command: "session.status" }),
+		).resolves.toMatchObject({
+			baseUrl: acceptedRoute.baseUrl,
+			originalStatusOnly: true,
+		});
+		await expect(
+			withdrawn({
+				...candidateRenewalRequest,
+				purpose: "control",
+				command: "turn.stop",
+			}),
+		).resolves.toMatchObject({
+			baseUrl: acceptedRoute.baseUrl,
+		});
+		await expect(
+			withdrawn({
+				...candidateRenewalRequest,
+				command: "session.status",
+				registeredRuntime: {
+					...candidateRenewalRequest.registeredRuntime,
+					sessionPodUid: "replacement",
+				},
+			}),
+		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+	},
+);
 
 it("renders only the named Claude candidate Session and retains its original Pod on withdrawal", async () => {
 	const f = fixture("claude");
@@ -794,34 +1811,7 @@ async function prepareCoreSdkSession(
 		? "agent-infra-preview-p2"
 		: "ack-community-m1-4405";
 	const base = workloadDesiredFixture(1, "agent-a", "internal-only");
-	const declaration = {
-		schemaVersion: 1 as const,
-		capabilityVersion: 1,
-		operations: ["navigate", "observe", "interact"] as (
-			| "navigate"
-			| "observe"
-			| "interact"
-		)[],
-		policy: {
-			allowedOrigins: ["https://example.test/"],
-			maxContexts: 1,
-			maxTabs: 1,
-			maxPages: 1,
-			maxViewportWidth: 1280,
-			maxViewportHeight: 800,
-			maxConcurrentActions: 1,
-			maxDownloads: 0,
-			maxDownloadBytes: 0,
-			maxUploadBytes: 0,
-			maxScreenshotBytes: 0,
-			maxBrowserDurationMs: 60000,
-			maxRetainedProfileBytes: 8192,
-			navigationTimeoutMs: 15000,
-			actionTimeoutMs: 5000,
-			requireSideEffectConfirmation: true as const,
-			allowUserHandoff: false,
-		},
-	};
+	const declaration = browserSessionDeclaration;
 	const flags = {
 		modelSelection: false,
 		attachments: false,

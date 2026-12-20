@@ -6007,6 +6007,118 @@ describe("full-key execution capacity", () => {
 		).toEqual(binding);
 	});
 
+	it.each(["codex", "pi", "opencode"] as const)(
+		"reconciles the ordinary %s binding after a rejected first stdio installation is withdrawn",
+		async (provider) => {
+			const original = standardModelConfiguration();
+			assert(
+				original.source.kind === "standard" && original.modelConfiguration,
+			);
+			const policy = {
+				...codexAgentReadinessBoundary.policy,
+				namespace: "agent-infra-preview-p2",
+			};
+			const binding = {
+				templateId: provider,
+				driver: provider === "opencode" ? "acp" : provider,
+				protocol:
+					provider === "codex"
+						? "openai-responses-v1"
+						: "anthropic-messages-v1",
+				imageDigest: capacity.imageDigest,
+			} as const;
+			const configuration = decodeAgentConfigurationRecordV3({
+				...original,
+				schemaVersion: 3,
+				revision: 7,
+				source: {
+					...original.source,
+					templateId: provider,
+					imageDigest: binding.imageDigest,
+				},
+				modelConfiguration: {
+					...original.modelConfiguration,
+					options: original.modelConfiguration.options.map(
+						({ credential: _, ...option }) => option,
+					),
+				},
+			});
+			const capacityProfile = {
+				resourceProfileRef: policy.resourceProfileRef,
+				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			};
+			const approvalTime = Date.now();
+			const { previewCandidateAdoptionFixtureV1 } = await import(
+				"./preview-candidate-adoption.fixture.js"
+			);
+			const release = await previewCandidateAdoptionFixtureV1({
+				agentId: configuration.agentId,
+				runtimeRevision: configuration.revision,
+				imageDigest: binding.imageDigest,
+				stdioProvider: provider,
+				time: approvalTime,
+				validUntil: approvalTime + 60_000,
+				capacityProfile,
+			});
+			assert(release.stdio);
+			const catalog = catalogFixture();
+			catalog.endpoints = catalog.endpoints.map((endpoint) => ({
+				...endpoint,
+				protocol: binding.protocol,
+				authentication: provider === "codex" ? "bearer" : "api-key",
+			}));
+			const f = fixture(
+				{
+					...codexAgentReadinessBoundary,
+					policy,
+					client: {
+						...fakeKubernetesApi().client,
+						namespace: policy.namespace,
+					},
+					templateModelBindings: [binding],
+					runtimeModelVersion: 4,
+					modelCatalog: createFakeModelCatalogAdapterV1(catalog),
+					executionCapacityProfiles: [{ ...capacity, ...capacityProfile }],
+					readStandardTemplateReleaseAuthority: async () => ({
+						outcome: "found",
+						authorizationRevision: "scope-a",
+						configurationRevision: 8,
+						runtimeRevision: configuration.revision,
+						source: configuration.source,
+					}),
+					paseoStdioCandidate: release.stdio,
+				},
+				{ configuration },
+			);
+			const registry = f.options.registry;
+			Object.assign(f.options, { registry: rejectedRegistry() });
+			const cleanup = {
+				createCore: createWorkloadReconciliationV1,
+				createRuntime: (options: WorkloadRuntimeOptionsV1) => ({
+					...createWorkloadRuntimeV1(options),
+					closeRoute: async () => {},
+					cleanup: async () => true,
+				}),
+			};
+			await f.tick(8, true, cleanup);
+			expect(f.state).toMatchObject({ phase: "failed", verified: null });
+			expect(f.state?.attemptedDeploymentBinding).toMatch(/^[a-f0-9]{64}$/u);
+			const rejectedRevision = f.state?.revision;
+			await f.tick(12, true, cleanup);
+			expect(f.state?.revision).toBe(rejectedRevision);
+			Object.assign(f.options, { paseoStdioCandidate: undefined, registry });
+			await f.tick(1);
+			expect(f.state?.phase).toBe("preflight");
+			expect(f.state?.revision).toBe((rejectedRevision ?? 0) + 1);
+			await f.tick(8);
+			expect(f.state?.phase).toBe("ready");
+			expect(
+				validateRuntimeModelProjectionV4(f.state?.verified?.modelProjection)
+					.standardTemplateBinding,
+			).toEqual(binding);
+		},
+	);
+
 	it("persists approved SDK ACS and retained Native ECI capacity with Agent ECI and Session ACS", async () => {
 		const acsPolicy = {
 			...workloadTestPolicy,

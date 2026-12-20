@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { patrol } from "../scripts/dev-agents/patrol.mjs";
@@ -9,9 +15,11 @@ import {
 	dropNotices,
 	finishWakeReview,
 	openBlocker,
+	own,
 	peekNotices,
 	startWakeReview,
 	takeNotices,
+	toolInbox,
 	updateBlocker,
 	utcNow,
 } from "../scripts/dev-agents/state.mjs";
@@ -289,9 +297,12 @@ test("a long turn keeps an unread resolution transferred to the resolver and rec
 	assert.deepEqual(
 		run
 			.notices(OWNER)
-			.map(({ key }) => key)
-			.sort(),
-		[`resolved-${KEY}`, "resolved-independent-merge"],
+			.map(({ key, issues }) => [key, issues])
+			.sort(([left], [right]) => left.localeCompare(right)),
+		[
+			[`resolved-${KEY}`, [otherIssue]],
+			["resolved-independent-merge", [ISSUE]],
+		],
 	);
 });
 
@@ -779,4 +790,64 @@ test("dry-run reports a due reminder without writing or sending it", async (t) =
 	assert.deepEqual(snapshot(), before);
 	assert.deepEqual(run.codex.queued, []);
 	assert.deepEqual(run.messages, []);
+});
+
+test("patrol tracks a recovered review in its current ownership period", async (t) => {
+	const run = setup(t);
+	run.world.sessions[OTHER] = { mtimeMs: NOW };
+	await run.round(at(0));
+	const { message } = run.codex.queued.shift();
+	assert.ok(consumeWake(OWNER, message, { dir: run.dir, now: at(1) }));
+	const obstacle = join(run.dir, "notices", `${OTHER}.json.${process.pid}.tmp`);
+	mkdirSync(obstacle);
+	assert.ok(
+		own(ISSUE, OTHER, { dir: run.dir, now: at(1), force: true }).moveError,
+	);
+	rmSync(obstacle, { recursive: true });
+	own(ISSUE, OWNER, { dir: run.dir, now: at(2), force: true });
+	const addClaims = (...handoffs) => {
+		const claim = issue(OWNER, ...handoffs);
+		for (const [index, comment] of claim.comments.entries()) {
+			comment.created_at = at(index + 1).toISOString();
+			comment.updated_at = comment.created_at;
+		}
+		run.world.issues[ISSUE] = claim;
+	};
+	addClaims(OTHER, OWNER);
+	const state = async (minutes) =>
+		(await run.round(at(minutes))).eventChecks.find(
+			({ session }) => session === OWNER,
+		);
+	assert.equal((await state(2)).state, "unread");
+	const read = (receipt) =>
+		toolInbox(OWNER, OWNER, {
+			dir: run.dir,
+			now: at(3),
+			receive: true,
+			receipt,
+		});
+	const batch = read();
+	assert.match(batch, /等待样本/);
+	const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+	const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+	assert.ok(inner && tail);
+	assert.equal(read(`${inner} ${tail}`), "");
+	assert.deepEqual(run.read(3, true), []);
+	assert.equal((await state(4)).state, "received");
+	const reminder = await state(35);
+	assert.equal(reminder.state, "received");
+	assert.ok(reminder.remindedAt);
+	assert.ok(run.notices(OWNER).some(({ state }) => state === "event-reminder"));
+	openBlocker(KEY, {
+		agent: "main",
+		issue: ISSUE,
+		session: OWNER,
+		wait: "event",
+		conclusion: "等待样本",
+		dir: run.dir,
+		now: at(36),
+	});
+	assert.equal((await state(37)).state, "reviewed");
+	addClaims(OTHER, OWNER, OTHER, OWNER);
+	assert.equal((await state(38)).state, "unavailable");
 });

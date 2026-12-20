@@ -173,6 +173,10 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly operation: string;
 		readonly principalKind: string;
 		readonly actorId: string;
+		readonly session?: Pick<
+			SessionSandboxRuntimeStateV1,
+			"paseoStdioCandidate"
+		>;
 	}) => Promise<CandidateDecisionHoldV1 | undefined>;
 	/** Bounded drain timing; identifiers and durations only. */
 	readonly recordDrainStage?: (
@@ -250,6 +254,7 @@ export interface ConversationRuntimeOptionsV2 {
 		readonly sessionBrowserFacts?: true;
 		readonly businessRenewalValidUntil?: number;
 		readonly originalStatusOnly?: true;
+		readonly retainedRuntimeRoute?: true;
 		readonly oauthServiceToken?: string;
 		readonly serviceToken: string;
 		readonly workerId: string;
@@ -435,7 +440,7 @@ function nativeToolTemplateForRoute(
 	workload: WorkloadReconciliationStateV1 | null,
 	original: SessionSandboxRuntimeStateV1["controlSource"],
 ): WorkerRuntimeHostClientOptionsV1["nativeToolTemplate"] {
-	if (purpose === "control" && original) {
+	if (original) {
 		if (!original.policy || !original.modelProjection) return;
 		// The resolver verified this original Service against its stored deployment.
 		// Old allocations without a model projection cannot attest native tool events.
@@ -978,7 +983,11 @@ export function createConversationRuntimeV2(
 		const nativeToolTemplate = nativeToolTemplateForRoute(
 			authority.purpose,
 			afterTargetRoute.record.workload,
-			state.sandboxResource?.controlSource,
+			postTarget.retainedRuntimeRoute
+				? state.sandboxResource?.retainedPaseoSource
+				: authority.purpose === "control"
+					? state.sandboxResource?.controlSource
+					: undefined,
 		);
 		const client = createWorkerRuntimeHostClientV3({
 			...postTarget,
@@ -1871,6 +1880,7 @@ export function createConversationRuntimeV2(
 						actorId: claim.actorId,
 						principalKind: claim.principal?.kind ?? "user",
 						operation: "execution.restore-key",
+						session: state.sandboxResource ?? undefined,
 					})
 					.catch(() => undefined);
 				if (hold) {
@@ -2083,12 +2093,9 @@ export function createConversationRuntimeV2(
 	}
 
 	async function confirmCandidateDispatch<T>(
-		input: {
-			agentId: string;
-			actorId: string;
-			principalKind: string;
-			operation: string;
-		},
+		input: Parameters<
+			NonNullable<ConversationRuntimeOptionsV2["holdCandidateDecision"]>
+		>[0],
 		action: () => Promise<T>,
 	): Promise<T> {
 		const release = await options.holdCandidateDecision?.(input).catch(() => {
@@ -2341,6 +2348,8 @@ export function createConversationRuntimeV2(
 					actorId: context.claim.actorId,
 					principalKind: context.claim.principal?.kind ?? "user",
 					operation: expectedOperation,
+					session:
+						(await stateFor(context, active)).sandboxResource ?? undefined,
 				},
 				send,
 			);
@@ -2397,12 +2406,8 @@ export function createConversationRuntimeV2(
 			// Latch the Host through a control status read, without asking for a
 			// renewal route, and refuse (#1888).
 			const context = contextFor(request);
-			const decision = await current(
-				context,
-				await stateFor(context, active),
-				"execution.renew",
-				active,
-			);
+			const state = await stateFor(context, active);
+			const decision = await current(context, state, "execution.renew", active);
 			if (decision.authority.purpose === "control") {
 				await latch(await prepare(request, "session.status", active), active);
 				denied();
@@ -2413,6 +2418,7 @@ export function createConversationRuntimeV2(
 					actorId: context.claim.actorId,
 					principalKind: context.claim.principal?.kind ?? "user",
 					operation: "execution.renew",
+					session: state.sandboxResource ?? undefined,
 				},
 				async () => {
 					const prepared = await prepare(
@@ -2746,7 +2752,7 @@ export function createConversationRuntimeV2(
 			)) as RuntimeBrowserSideEffectConfirmationResponseV3,
 		};
 	}
-	const connectionInstallation = {
+	const connectionInstallationTransport = {
 		activeExecutionIds() {
 			return [...activeInstallations.keys()];
 		},
@@ -2892,6 +2898,7 @@ export function createConversationRuntimeV2(
 					prepared.state.stopPending ||
 					prepared.state.generationIsolation ||
 					prepared.state.runtimeSubmitProtocol !== "v4" ||
+					prepared.target.originalStatusOnly ||
 					!prepared.state.hostSessionRef ||
 					sandbox?.status !== "ready" ||
 					sandbox.desiredState !== "running" ||
@@ -3063,7 +3070,9 @@ export function createConversationRuntimeV2(
 						prepared.target.oauthServiceToken ?? prepared.target.serviceToken,
 					signing: installationSigning,
 					signal: active,
-					fetch: options.fetch,
+					fetch: candidateDecision.getStore()
+						? fetchWithCandidateDeadline
+						: options.fetch,
 					...(approved.connectionPrincipalId
 						? { connectionPrincipalId: approved.connectionPrincipalId }
 						: {}),
@@ -3100,6 +3109,29 @@ export function createConversationRuntimeV2(
 					throw error;
 				installationUnavailable();
 			}
+		},
+	};
+	const connectionInstallation = {
+		...connectionInstallationTransport,
+		async request(
+			input: Parameters<typeof connectionInstallationTransport.request>[0],
+			signal?: AbortSignal,
+		) {
+			const context = contextFor(input.execution);
+			const { claim, principal } = context;
+			const state =
+				options.holdCandidateDecision &&
+				(await stateFor(context, combined(signal)));
+			return confirmCandidateDispatch(
+				{
+					agentId: claim.agentId,
+					actorId: principal.id,
+					principalKind: principal.kind,
+					operation: "connection.installation",
+					session: state ? (state.sandboxResource ?? undefined) : undefined,
+				},
+				() => connectionInstallationTransport.request(input, signal),
+			);
 		},
 	};
 	return {

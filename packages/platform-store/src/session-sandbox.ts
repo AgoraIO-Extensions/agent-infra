@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
-import { ExecutorInstanceStateV2Schema } from "@agent-infra/contracts/runtime";
+import {
+	ExecutorInstanceStateV2Schema,
+	type PaseoStdioCandidateIdentityV1,
+} from "@agent-infra/contracts/runtime";
 import { AgentWorkloadDesiredV1Schema } from "@agent-infra/contracts/workload";
+import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
 	isSessionSandboxObservationValidV1,
 	isSessionSandboxReadyV1,
@@ -16,6 +20,10 @@ import {
 } from "@agent-infra/platform-core";
 import type { Transaction } from "./conversation-execution-common.js";
 import postgres from "./observed-postgres.js";
+import {
+	paseoStdioSessionBindingMatchesV1,
+	readPaseoStdioSessionBindingV1,
+} from "./preview-candidate-admission.js";
 import { noteSessionRecoveryWriteV1 } from "./session-recovery-write-transaction.js";
 import { reserveSessionSandboxResumeBudgetV1 } from "./session-sandbox-reserves.js";
 import {
@@ -140,6 +148,38 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 	);
 }
 
+/** The verified stdio overlay changes transport for new allocations of this same Runtime. */
+export function isOrdinarySessionUnderStdioOverlay(
+	state: WorkloadReconciliationStateV1,
+	originalProjection: unknown,
+): boolean {
+	const verified = state.verified;
+	if (!verified?.executionCapacity) return false;
+	try {
+		const ordinary = validateRuntimeModelProjectionV4(
+			originalProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		const selected = validateRuntimeModelProjectionV4(
+			verified.modelProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		return Boolean(
+			selected.paseoStdioCandidate &&
+				!ordinary.paseoStdioCandidate &&
+				!ordinary.claudePaseoScope &&
+				!(
+					ordinary.driver === "claude" && ordinary.transport === "paseo-sdk-pod"
+				) &&
+				selected.driver === ordinary.driver &&
+				selected.templateId === ordinary.templateId &&
+				selected.imageDigest === ordinary.imageDigest,
+		);
+	} catch {
+		return false;
+	}
+}
+
 const runStatement = <T>(statement: Promise<T>) => statement;
 
 /** Uses the caller's transaction. Dispatch callers hold the original outbox lease and Conversation lock. */
@@ -255,9 +295,34 @@ export async function readSessionSandboxRuntimeState(
 	)
 		return null;
 	const observation = row.resource_observation;
+	const paseoStdioCandidate = await readPaseoStdioSessionBindingV1(
+		transaction,
+		sandbox.sessionId,
+		sandbox.agentId,
+		run,
+	);
 	let retainedPaseoSource: SessionSandboxRuntimeStateV1["retainedPaseoSource"];
+	let retainedOrdinaryBusiness = false;
+	const capacityCurrent = (
+		hash: string,
+		capacity: WorkloadExecutionCapacityV1,
+	) => isSessionSandboxCapacityCurrentV1(hash, capacity, workerPolicy);
+	const currentPolicy = isSessionSandboxPolicyCurrentV1({
+		agentId: sandbox.agentId,
+		policy,
+		runtimeRevision: Number(row.runtime_revision),
+		managementFence: Number(row.management_fence),
+		lifecycleRevision: Number(row.workload_revision),
+		workloadState: row.workload_state,
+		capacityCurrent: (hash, capacity) =>
+			(originalExecutionRecovery &&
+				workerPolicy.sessionComputeCompatible?.(
+					hash,
+					capacity.resourceConfigurationHash,
+				)) ||
+			capacityCurrent(hash, capacity),
+	});
 	if (
-		originalExecutionRecovery &&
 		/^agent-infra-preview-p[2-5]$/u.test(policy.namespace) &&
 		row.status === "ready" &&
 		observation?.status === "ready"
@@ -269,8 +334,7 @@ export async function readSessionSandboxRuntimeState(
 			from platform.outbox_items where scope_type = 'conversation' and scope_id = ${sandbox.sessionId}
 				and operation = 'conversation.sandbox.reconcile.v1'
 				and payload->>'sessionGeneration' = ${String(sandbox.generation)}
-				and payload #>> '{modelProjection,standardTemplateBinding,driver}' = 'claude'
-				and payload #>> '{modelProjection,standardTemplateBinding,transport}' = 'paseo-sdk-pod'
+				and payload #>> '{modelProjection,schemaVersion}' = '4'
 			limit 2`);
 		const prepared = preparations.length === 1 ? preparations[0] : undefined;
 		const original = AgentWorkloadDesiredV1Schema.safeParse(
@@ -284,40 +348,80 @@ export async function readSessionSandboxRuntimeState(
 			original.data.workloadRevision === policy.workloadRevision &&
 			original.data.desiredState === "running" &&
 			original.data.runtimeManifest.interactionMode === "platform-adapter" &&
-			original.data.runtimeManifest.capabilities?.browser
+			paseoStdioSessionBindingMatchesV1(
+				paseoStdioCandidate,
+				prepared?.model_projection,
+			)
 		) {
-			retainedPaseoSource = {
-				sandbox,
-				resourceFence,
-				policy,
-				observation,
-				deployment: original.data,
-				modelProjection: prepared?.model_projection,
-			};
+			// Scoped executions can retain the original route for recovery. A
+			// ready ordinary Session may keep serving business across a candidate
+			// rollout only under the same Runtime revision and management fence.
+			let retain = false;
+			try {
+				const projection = validateRuntimeModelProjectionV4(
+					prepared?.model_projection,
+				);
+				const binding = projection.standardTemplateBinding;
+				if (
+					projection.agentId !== sandbox.agentId ||
+					projection.configurationRevision !== policy.configurationRevision ||
+					binding.imageDigest !== policy.imageDigest
+				)
+					return null;
+				if (
+					binding.paseoStdioCandidate ||
+					binding.claudePaseoScope ||
+					(binding.driver === "claude" && binding.transport === "paseo-sdk-pod")
+				) {
+					retain = originalExecutionRecovery;
+				} else {
+					const decoded = decodePersistedWorkloadStateV1(
+						row.workload_state,
+						sandbox.agentId,
+					);
+					const verified =
+						decoded && !decoded.legacy ? decoded.state.verified : null;
+					retainedOrdinaryBusiness = Boolean(
+						decoded &&
+							!decoded.legacy &&
+							decoded.state.phase === "ready" &&
+							decoded.state.verifiedRevision !== null &&
+							decoded.state.sourceConfigurationRevision ===
+								policy.configurationRevision &&
+							decoded.state.sourceLifecycleRevision ===
+								Number(row.workload_revision) &&
+							verified?.executionCapacity &&
+							isOrdinarySessionUnderStdioOverlay(decoded.state, projection) &&
+							policy.configurationRevision === Number(row.runtime_revision) &&
+							policy.managementFence === Number(row.management_fence) &&
+							row.management_desired_state === "running" &&
+							capacityCurrent(
+								policy.resourceConfigurationHash,
+								verified.executionCapacity,
+							),
+					);
+					retain =
+						retainedOrdinaryBusiness ||
+						(originalExecutionRecovery && !currentPolicy);
+				}
+			} catch {
+				// A missing or unreadable original projection cannot authorize the route.
+			}
+			if (retain)
+				retainedPaseoSource = {
+					sandbox,
+					resourceFence,
+					policy,
+					observation,
+					deployment: original.data,
+					modelProjection: prepared?.model_projection,
+				};
 		}
 	}
 	// Read current facts without acquiring Agent locks after the Conversation mutex.
 	// The allocation retains its verified resource policy when a deployment default changes.
 	// This receipt never replaces the original prepareRuntimeDispatch authority recheck.
-	if (
-		!retainedPaseoSource &&
-		!isSessionSandboxPolicyCurrentV1({
-			agentId: sandbox.agentId,
-			policy,
-			runtimeRevision: Number(row.runtime_revision),
-			managementFence: Number(row.management_fence),
-			lifecycleRevision: Number(row.workload_revision),
-			workloadState: row.workload_state,
-			capacityCurrent: (hash, capacity) =>
-				(originalExecutionRecovery &&
-					workerPolicy.sessionComputeCompatible?.(
-						hash,
-						capacity.resourceConfigurationHash,
-					)) ||
-				isSessionSandboxCapacityCurrentV1(hash, capacity, workerPolicy),
-		})
-	)
-		return null;
+	if (!retainedPaseoSource && !currentPolicy) return null;
 	if (
 		row.status === "ready" &&
 		(observation?.status !== "ready" ||
@@ -327,6 +431,21 @@ export async function readSessionSandboxRuntimeState(
 			))
 	)
 		return null;
+	if (paseoStdioCandidate && !retainedPaseoSource) {
+		const decoded = decodePersistedWorkloadStateV1(
+			row.workload_state,
+			sandbox.agentId,
+		);
+		if (
+			!decoded ||
+			decoded.legacy ||
+			!paseoStdioSessionBindingMatchesV1(
+				paseoStdioCandidate,
+				decoded.state.verified?.modelProjection,
+			)
+		)
+			return null;
+	}
 	const executorInstance = observation?.executorInstance
 		? await readSessionExecutorInstanceStateV2(
 				transaction,
@@ -345,6 +464,10 @@ export async function readSessionSandboxRuntimeState(
 		observation,
 		...(executorInstance ? { executorInstance } : {}),
 		...(retainedPaseoSource ? { retainedPaseoSource } : {}),
+		...(retainedOrdinaryBusiness && {
+			retainedOrdinaryBusiness: true as const,
+		}),
+		...(paseoStdioCandidate ? { paseoStdioCandidate } : {}),
 	};
 }
 
@@ -752,6 +875,7 @@ export async function insertSessionSandboxBinding(
 		readonly traceId: string;
 		readonly occurredAt: Date;
 		readonly checkpointProfile?: WorkspaceCheckpointPodProfileV1;
+		readonly paseoStdioCandidate?: PaseoStdioCandidateIdentityV1;
 	},
 ): Promise<void> {
 	const binding = parseSessionSandboxBindingV1(input);
@@ -780,7 +904,7 @@ export async function insertSessionSandboxBinding(
 			(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
 		values (${randomUUID()}, ${binding.sessionId}, null, ${binding.agentId}, ${binding.principal.id},
 			'conversation.sandbox.allocated', ${audit.traceId}, ${audit.requestId}, ${audit.occurredAt},
-			${transaction.json({ sandboxId: binding.sandboxId, sessionGeneration: binding.generation })})
+			${transaction.json({ sandboxId: binding.sandboxId, sessionGeneration: binding.generation, ...(audit.paseoStdioCandidate && { paseoStdioCandidate: audit.paseoStdioCandidate }) })})
 	`;
 	await transaction`
 		insert into platform.outbox_items
