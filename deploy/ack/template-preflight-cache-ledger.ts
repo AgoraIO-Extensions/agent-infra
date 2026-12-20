@@ -51,15 +51,15 @@ export function cacheMeasurementTuples(inputs: CacheInputs, targets: CapacityTar
 export async function readCacheLedger(inputs: CacheInputs) {
 	const proofFile = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	const originals = process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
-	const { sdkPlan, sdk, executor, tool } = inputs;
+	const { sdkPlan, sdk, executorFile, tool } = inputs;
 	if (!sdkPlan || (!proofFile && !originals)) return;
-	if (!tool || !sdk) return fail("PREFLIGHT_PROTECTED_PLAN_DRIFT");
+	if (!tool || !sdk || !executorFile) return fail("PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const proof = proofFile ? (await tool.readProductionPreflightProtection()).proof : undefined;
 	if (proof && proof.sourceCommit !== inputs.sourceSha) fail("PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const { createPreflightAttemptStore, measurementTupleKey, preflightResultSecret }: typeof import("./preflight-attempts.ts") =
-		await import(pathToFileURL(join(executor, "deploy/ack/preflight-attempts.ts")).href);
+		await import(pathToFileURL(executorFile("deploy/ack/preflight-attempts.ts") ?? fail()).href);
 	const { privateBytesSync }: typeof import("./private-input.ts") =
-		await import(pathToFileURL(join(executor, "deploy/ack/private-input.ts")).href);
+		await import(pathToFileURL(executorFile("deploy/ack/private-input.ts") ?? fail()).href);
 	const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG ?? "";
 	const store = createPreflightAttemptStore(args => {
 		if (!isDeepStrictEqual(args, ["get", "secret", preflightResultSecret, "-o", "json"])) fail();

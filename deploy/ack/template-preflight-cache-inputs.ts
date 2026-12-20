@@ -73,6 +73,31 @@ const git = (root: string, ...args: string[]) => execFileSync("git", ["--no-opti
 	encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
 }).trim();
 
+function protectedDispatch(root: string, tree: string, sha: string) {
+	const drift = "PREFLIGHT_PROTECTED_TOOL_DRIFT";
+	if (!isAbsolute(root) || !shaPattern.test(tree) || !shaPattern.test(sha)) return fail(drift);
+	const canonical = realpathSync(root);
+	const read = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "--no-optional-locks", "-C", canonical,
+		"-c", "core.autocrlf=false", "-c", "core.filemode=true", ...args], {
+		encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024,
+	});
+	// The protected codeload workspace has a populated index and a verified tree, but no HEAD.
+	if (realpathSync(read("rev-parse", "--show-toplevel").trimEnd()) !== canonical ||
+		read("diff-index", "--cached", "--name-only", "--ignore-submodules=none", tree, "--") ||
+		read("diff-files", "--name-only", "--ignore-submodules=none", "--") ||
+		read("ls-files", "--others", "--exclude-standard", "-z")) return fail(drift);
+	const indexed = read("ls-files", "-v", "-z").split("\0").filter(Boolean);
+	if (indexed.some(item => !item.startsWith("H "))) return fail(drift);
+	const tracked = new Set(indexed.map(item => item.slice(2)));
+	return (file: string, required = true) => {
+		const path = join(canonical, file);
+		const info = lstatSync(path, { throwIfNoEntry: false });
+		if (!required && !info && !tracked.has(file)) return;
+		if (!tracked.has(file) || !info?.isFile() || realpathSync(path) !== path) return fail(drift);
+		return path;
+	};
+}
+
 export function parseCacheJson(bytes: Buffer) {
 	try { return JSON.parse(bytes.toString("utf8")); }
 	catch { throw new SyntaxError("DEPLOYMENT_JSON_INVALID"); }
@@ -102,19 +127,17 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		namespaceUid: installation.namespaceUid as string, installationId: installation.installationId as string };
 	const upstream = <T>(file: string) => importFile<T>(join(worktree, file));
 	const requireFromApp = createRequire(join(worktree, "package.json"));
+	const capacityTools = await upstream<typeof Capacity>("deploy/ack/workload-capacity.ts");
+	if (typeof capacityTools.validateCapacityBindings !== "function") fail("PREFLIGHT_APP_CAPACITY_UNSUPPORTED");
 	const manifest = rendered ? readFileSync(rendered, "utf8") : undefined;
 	let compute: Compute | undefined;
-	let sdk: typeof Sdk | undefined;
+	let sdkFile: string | undefined;
 	const executor = process.env.GITHUB_WORKSPACE ?? "";
 	const tree = process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE ?? "";
-	const protectedSource = isAbsolute(executor) && shaPattern.test(tree) && shaPattern.test(process.env.GITHUB_SHA ?? "");
-	const measurement = join(executor, "deploy/ack/production-template-measurement.ts");
-	const runner = join(executor, "deploy/ack/template-model-preflight.mjs");
-	const candidate = environment === "prod" && protectedSource && existsSync(measurement) && existsSync(runner)
-		? await importFile<Partial<Tool>>(measurement) : undefined;
-	const tool = candidate?.productionPreflightProtocolVersion === 1 &&
-		typeof candidate.projectProductionMeasurement === "function" && typeof candidate.readProductionPreflightProtection === "function"
-		? candidate as Tool : undefined;
+	const executorFile = environment === "prod" && tree ? protectedDispatch(executor, tree, process.env.GITHUB_SHA ?? "") : undefined;
+	const measurement = executorFile?.("deploy/ack/production-template-measurement.ts", false);
+	const runner = executorFile?.("deploy/ack/template-model-preflight.mjs", false);
+	if (Boolean(measurement) !== Boolean(runner)) fail("PREFLIGHT_PROTECTED_TOOL_DRIFT");
 	if (manifest !== undefined) {
 		const { templatePlacement } = await importFile<{ templatePlacement(worktree: string): Promise<Placement> }>(
 			join(root, "scripts/template-placement.mjs"));
@@ -127,15 +150,19 @@ export async function readCacheInputs(root: string, environment: string, rendere
 				return document.toJSON();
 			}).filter(doc => doc?.kind);
 			if (placement.admittedSessionComputes(documents, namespace)?.length === 2) {
-				const file = "deploy/ack/retained-sdk-capacity.ts";
-				if (!protectedSource || git(executor, "rev-parse", "HEAD^{tree}") !== tree ||
-					git(executor, "diff-index", "--cached", "--name-only", "HEAD") || git(executor, "diff-files", "--name-only") ||
-					git(executor, "ls-files", "--others", "--exclude-standard") ||
-					git(executor, "ls-files", "--error-unmatch", "--", file) !== file) fail("SESSION_RECOVERY_EXECUTOR_UNAVAILABLE");
-				sdk = await importFile<typeof Sdk>(join(executor, file));
+				sdkFile = executorFile?.("deploy/ack/retained-sdk-capacity.ts") ?? fail("SESSION_RECOVERY_EXECUTOR_UNAVAILABLE");
 			}
 		}
 	}
+	if (sdkFile && (process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE || process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE)) {
+		if (!measurement) fail("PREFLIGHT_PROTECTED_PLAN_DRIFT");
+		executorFile?.("deploy/ack/preflight-attempts.ts");
+		executorFile?.("deploy/ack/private-input.ts");
+	}
+	const tool = measurement ? await importFile<Tool>(measurement) : undefined;
+	if (tool && (tool.productionPreflightProtocolVersion !== 1 || typeof tool.projectProductionMeasurement !== "function" ||
+		typeof tool.readProductionPreflightProtection !== "function")) fail("PREFLIGHT_PROTECTED_TOOL_DRIFT");
+	const sdk = sdkFile ? await importFile<typeof Sdk>(sdkFile) : undefined;
 	const jobPreparation = compute || tool ? await upstream<JobPreparation>("deploy/ack/template-model-preflight.mjs") : undefined;
 	if (jobPreparation && (typeof jobPreparation.selectDeployedTemplatePreflightPolicy !== "function" ||
 		typeof jobPreparation.prepareDeployedTemplatePreflightJob !== "function" ||
@@ -168,7 +195,6 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		}
 		return value;
 	};
-	const capacityTools = await upstream<typeof Capacity>("deploy/ack/workload-capacity.ts");
 	const resources = await upstream<typeof import("../../packages/platform-core/src/workload-resource-configuration.ts")>(
 		"packages/platform-core/src/workload-resource-configuration.ts");
 	const resourceConfigurationHash = resources.workloadResourceConfigurationHashV1(policy);
@@ -203,7 +229,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		retained = [...retained.filter(({ binding }) => binding.templateId !== "codex" || binding.transport !== "paseo-sdk-pod"), ...sdkPlan.retained];
 	}
 	return { sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids,
-		executor, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools, workerBindings, current, retained };
+		executorFile, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools, workerBindings, current, retained };
 }
 
 export type CacheInputs = Awaited<ReturnType<typeof readCacheInputs>>;

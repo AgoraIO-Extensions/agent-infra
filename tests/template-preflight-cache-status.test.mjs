@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -28,7 +28,6 @@ const resourceImplementation = new URL(
 );
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sourceSha = "a".repeat(40);
-const executorTree = "b".repeat(40);
 const namespace = "agent-infra";
 const installation = {
 	namespaceUid: "fixture-namespace",
@@ -65,7 +64,10 @@ const bindings = ids.map((templateId, index) => ({
 		templateId === "codex" ? "openai-responses-v1" : "anthropic-messages-v1",
 }));
 
-function fixture(t) {
+function fixture(
+	t,
+	{ archiveOnly = false, absentCapacityValidator = false } = {},
+) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "cache-status-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const app = join(root, "app");
@@ -85,7 +87,9 @@ function fixture(t) {
 		`export * from ${JSON.stringify(new URL(path, import.meta.url).href)};`;
 	save(
 		join(app, "deploy/ack/workload-capacity.ts"),
-		substitute("../deploy/ack/workload-capacity.ts"),
+		absentCapacityValidator
+			? "export {};"
+			: substitute("../deploy/ack/workload-capacity.ts"),
 	);
 	save(
 		join(app, "packages/platform-core/src/workload-resource-configuration.ts"),
@@ -96,6 +100,54 @@ function fixture(t) {
 		substitute("../deploy/ack/production-template-measurement.ts"),
 	);
 	save(join(executor, "deploy/ack/template-model-preflight.mjs"), "");
+	const importTrace = join(root, "import-trace");
+	const measurementFile = join(
+		executor,
+		"deploy/ack/production-template-measurement.ts",
+	);
+	save(
+		measurementFile,
+		`import { appendFileSync } from "node:fs";
+		appendFileSync(${JSON.stringify(importTrace)}, "tool\\n");
+		${substitute("../deploy/ack/production-template-measurement.ts")}`,
+	);
+	save(
+		join(executor, "deploy/ack/retained-sdk-capacity.ts"),
+		`import { appendFileSync } from "node:fs";
+		appendFileSync(${JSON.stringify(importTrace)}, "sdk\\n");
+		export function retainedSdkCapacityPlan({ workerBindings }) {
+			return { current: { binding: workerBindings[0], sourceSha: ${JSON.stringify(sourceSha)} }, retained: [] };
+		}
+		export const hasRetainedSdkCapacity = () => true;`,
+	);
+	const git = (...args) =>
+		execFileSync("/usr/bin/git", ["-C", executor, ...args], {
+			encoding: "utf8",
+		}).trim();
+	git("init", "--quiet", "--template=");
+	git(
+		"-c",
+		"core.autocrlf=false",
+		"-c",
+		"core.filemode=true",
+		"add",
+		"--force",
+		"--all",
+	);
+	const executorTree = git("write-tree");
+	if (!archiveOnly)
+		git(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--quiet",
+			"-m",
+			"fixture",
+		);
 	save(
 		join(app, "deploy/ack/template-model-preflight.mjs"),
 		`export const selectDeployedTemplatePreflightPolicy = () => { throw Error("unexpected selection"); };
@@ -112,7 +164,8 @@ function fixture(t) {
 			return readFileSync(path);
 		}
 		const hash = value => createHash("sha256").update(value).digest("hex");
-		export async function readTemplateValidationAdoptionInputs({ templates }) {
+			export function assertTemplateCapacityReceipt() {}
+			export async function readTemplateValidationAdoptionInputs({ templates }) {
 			return templates.map(({ templateId, validationFile, preflightFile }) => {
 				const bytes = read(validationFile);
 				return { templateId, candidate: JSON.parse(bytes), provenance: {
@@ -154,6 +207,7 @@ function fixture(t) {
 			),
 		})});
 		export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha: sourceSha })});
+		export const deploymentRelease = () => ({});
 		export const imageConfigurationDirectory = (secrets, source) => join(secrets, "release-config", source);
 		export const imageConfigurationModule = (secrets, role) => readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");`,
 	);
@@ -162,9 +216,21 @@ function fixture(t) {
 		"export const pullRepository = (_lane, repository) => repository;",
 	);
 	save(
+		join(deployment, "scripts/template-placement.mjs"),
+		`export const templatePlacement = () => ({
+		renderedCodexAcsPlacementV1: () => undefined, admittedSessionComputes: () => ["eci", "acs"],
+	});`,
+	);
+	save(
+		join(deployment, "scripts/standard-template-registry-gate.mjs"),
+		"export const registryAdmissionInputs = () => ({});",
+	);
+	const rendered = join(root, "rendered.yaml");
+	save(rendered, "kind: Deployment\n");
+	save(
 		join(bin, "git"),
 		`#!/bin/sh
-[ "$1" = "--no-optional-locks" ] && [ "$2" = "-C" ] && [ "$3" = "${app}" ] || exit 3
+[ "$1" = "--no-optional-locks" ] && [ "$2" = "-C" ] && [ "$3" = "${app}" ] || exec /usr/bin/git "$@"
 case "$4:$5" in
 	rev-parse:HEAD) echo "${sourceSha}";;
 	status:--porcelain) ;;
@@ -327,8 +393,70 @@ esac
 		status,
 		work,
 		expected,
+		executor,
+		git,
+		rendered,
+		importTrace,
+		measurementFile,
 	};
 }
+
+test("an unborn protected dispatch reads its trusted index for dual-compute cache status", (t) => {
+	const { status, rendered, importTrace } = fixture(t, { archiveOnly: true });
+	const result = status(["--rendered", rendered]);
+	assert.deepEqual(
+		[result.current, result.retained, result.protectedToolProtocolVersion],
+		[true, true, 1],
+	);
+	assert.equal(readFileSync(importTrace, "utf8"), "tool\nsdk\n");
+});
+
+test("legacy cache reads without a selected dispatch do not import a protected tool", (t) => {
+	const { status, importTrace } = fixture(t);
+	const result = status([], { AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: "" });
+	assert.deepEqual([result.current, result.retained], [true, true]);
+	assert.equal(result.measurementTuples, undefined);
+	assert.equal(existsSync(importTrace), false);
+});
+
+test("dirty dispatch sources are rejected before importing either protected module", (t) => {
+	for (const dirty of ["index", "worktree", "untracked", "missing", "flags"]) {
+		const f = fixture(t, { archiveOnly: true });
+		if (dirty === "untracked")
+			writeFileSync(join(f.executor, "untracked.mjs"), "");
+		else if (dirty === "missing") rmSync(f.measurementFile);
+		else if (dirty === "flags")
+			f.git(
+				"update-index",
+				"--assume-unchanged",
+				"deploy/ack/production-template-measurement.ts",
+			);
+		else {
+			writeFileSync(
+				f.measurementFile,
+				readFileSync(f.measurementFile, "utf8") + "\n// drift\n",
+			);
+			if (dirty === "index") f.git("add", "--all");
+		}
+		const failed = f.spawn(["--rendered", f.rendered]);
+		assert.equal(failed.status, 2, dirty);
+		assert.equal(failed.stdout, "", dirty);
+		assert.equal(
+			failed.stderr,
+			"TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n",
+			dirty,
+		);
+		assert.equal(existsSync(f.importTrace), false, dirty);
+	}
+});
+
+test("a selected App without its capacity validator cannot fall back to dispatch code", (t) => {
+	const { spawn } = fixture(t, { absentCapacityValidator: true });
+	const failed = spawn();
+	assert.equal(failed.status, 2, failed.stdout);
+	assert.equal(failed.stdout, "");
+	assert.equal(failed.stderr, "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n");
+});
 
 test("cache status preserves protected current and retained force selections and the evidence inventory", (t) => {
 	const { capacityHash, marker, secrets, status, work, expected } = fixture(t);
