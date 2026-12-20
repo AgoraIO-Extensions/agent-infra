@@ -267,6 +267,7 @@ export async function runAcceptance<Owner extends User>({
 				receipt.recovery = { stamp, credentialExpiresAt: expiresAt };
 				await desktop.recordRecovery(stamp, expiresAt);
 			}
+			let browserStep: Promise<void> | undefined;
 			await withAcceptanceCredential({
 				cancellation,
 				issue: async () => {
@@ -287,7 +288,8 @@ export async function runAcceptance<Owner extends User>({
 						receipt.templates[template] = templateReceipt(result);
 					}
 					if (browser) {
-						await browserJourneys!(browserInputs, owner, cancellation);
+						browserStep = browserJourneys!(browserInputs, owner, cancellation);
+						await browserStep;
 						cancellation.signal.throwIfAborted();
 						for (const template of selected) {
 							const result = browserInputs[template]?.browser;
@@ -312,6 +314,8 @@ export async function runAcceptance<Owner extends User>({
 					}
 				},
 				release: async ({ credentialId, token }) => {
+					// The cancellation race can end exercise while the browser is still closing.
+					if (browserStep) await Promise.allSettled([browserStep]);
 					const cleanup = token && !keepAgents ? async () => {
 						const results = await stopAcceptanceRunAgents({ owner,
 							scope: { prefix, suffix: `-${stamp}`, feature: featureAgent ? { name: `${prefix}features`, agentId: featureAgent } : undefined },
