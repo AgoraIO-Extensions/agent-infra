@@ -1,0 +1,109 @@
+# Kubernetes RBAC authorizes a normal CREATE before it knows the object name.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: @@NAMESPACE@@-deploy-scope}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], resources: [namespaces], operations: [CREATE, UPDATE, DELETE]}
+      - {apiGroups: [rbac.authorization.k8s.io], apiVersions: [v1], resources: [rolebindings], operations: [CREATE, UPDATE]}
+      - {apiGroups: [eci.alibabacloud.com], apiVersions: [v1], resources: [imagecaches], operations: [CREATE, UPDATE, DELETE]}
+  matchConditions:
+    - name: preview-identity-or-installer-dry-run
+      expression: >-
+        request.userInfo.username == '@@WRITER@@' ||
+        (request.dryRun == true && object != null && has(object.metadata.annotations) &&
+        'agent-infra.agora.io/p1-access-probe' in object.metadata.annotations)
+  variables:
+    - name: resource
+      expression: request.resource.resource
+    - name: slot
+      expression: "'@@NAMESPACE@@'"
+    - name: subject
+      expression: "'@@WRITER@@'"
+    - name: target
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+    - expression: >-
+        variables.resource != 'namespaces' || (variables.target.metadata.name == variables.slot &&
+        (request.operation == 'DELETE' || (has(object.metadata.labels) &&
+        object.metadata.labels['agent-infra.agora.io/environment'] == 'p1' &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce'] == 'baseline' &&
+        object.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'v1.36')))
+      message: P1_NAMESPACE_SCOPE
+    - expression: >-
+        variables.resource != 'rolebindings' || (request.namespace == variables.slot &&
+        (size(object.subjects) == 1 &&
+        ((object.metadata.name == '@@NAMESPACE@@-deployer' &&
+        object.roleRef.kind == 'ClusterRole' && object.roleRef.name == '@@NAMESPACE@@-deployer' &&
+        object.subjects[0].kind == 'User' && object.subjects[0].name == variables.subject) ||
+        (object.metadata.name == 'preview-slot-status' && object.roleRef.kind == 'Role' &&
+        object.roleRef.name == 'preview-slot-status' && object.subjects[0].kind == 'User' &&
+        object.subjects[0].name == variables.subject) ||
+        (object.metadata.name in ['agent-infra-worker','agent-infra-operations'] &&
+        object.roleRef.kind == 'Role' && object.roleRef.name == object.metadata.name &&
+        object.subjects[0].kind == 'ServiceAccount' && object.subjects[0].name == 'agent-infra-worker' &&
+        (!has(object.subjects[0].namespace) || object.subjects[0].namespace == variables.slot)))))
+      message: P1_ROLE_BINDING_SCOPE
+    - expression: >-
+        variables.resource != 'imagecaches' ||
+        (variables.target.metadata.name.matches('^@@NAMESPACE@@-cache-[0-9a-f]{20}$') &&
+        has(variables.target.metadata.labels) && variables.target.metadata.labels['agent-infra.agora.io/cache-owner'] == variables.slot &&
+        (request.operation == 'CREATE' || (has(oldObject.metadata.labels) &&
+        oldObject.metadata.labels['agent-infra.agora.io/cache-owner'] == variables.slot)) &&
+        (request.operation == 'DELETE' ||
+        (object.spec.imagePullSecrets == ['@@NAMESPACE@@:p1-harbor-pull'] &&
+        object.spec.imageCacheSize == 20 &&
+        size(object.spec.images) > 0 && size(object.spec.images) <= 8 &&
+        object.spec.images.all(i, i.startsWith('@@IMAGE_PREFIX@@/') && i.matches('@sha256:[a-f0-9]{64}$')) &&
+        !has(object.metadata.ownerReferences) &&
+        (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        k in ['meta.helm.sh/release-name','meta.helm.sh/release-namespace','k8s.aliyun.com/imc-enable-reuse',
+        'k8s.aliyun.com/imc-enable-flash'] || (request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&
+        k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))))
+      message: P1_IMAGE_CACHE_SCOPE
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: @@NAMESPACE@@-deploy-scope}
+spec:
+  policyName: @@NAMESPACE@@-deploy-scope
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: @@NAMESPACE@@-creator}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], resources: [namespaces, namespaces/status, namespaces/finalize], operations: [CREATE, UPDATE]}
+  matchConditions:
+    - name: preview-namespace
+      expression: "object.metadata.name == '@@NAMESPACE@@'"
+  variables:
+    - name: attempt
+      expression: "'agent-infra.agora.io/p1-created-attempt'"
+    - name: branch
+      expression: "'agent-infra.agora.io/p1-created-branch-sha256'"
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (request.userInfo.username == '@@WRITER@@' ?
+        (has(object.metadata.annotations) && variables.attempt in object.metadata.annotations &&
+        object.metadata.annotations[variables.attempt].matches('^[1-9][0-9]{0,15}/[1-9][0-9]{0,8}$') &&
+        variables.branch in object.metadata.annotations && object.metadata.annotations[variables.branch].matches('^[a-f0-9]{64}$')) :
+        (!has(object.metadata.annotations) || [variables.attempt, variables.branch].all(k, !(k in object.metadata.annotations))))
+      message: P1_NAMESPACE_CREATOR_REQUIRED
+    - expression: >-
+        request.operation != 'UPDATE' || [variables.attempt, variables.branch].all(k,
+        oldObject.metadata.?annotations.orValue({})[?k] == object.metadata.?annotations.orValue({})[?k])
+      message: P1_NAMESPACE_CREATOR_IMMUTABLE
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: @@NAMESPACE@@-creator}
+spec:
+  policyName: @@NAMESPACE@@-creator
+  validationActions: [Deny]
