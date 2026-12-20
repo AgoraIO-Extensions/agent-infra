@@ -440,6 +440,7 @@ async function driver(
 		paseoFixedSkill: options.paseoFixedSkill,
 		workspaceAttachments: !!options.workspaceRoot,
 		supportsAttachments: options.supportsAttachments ?? true,
+		supportsInput: options.supportsInput,
 		...(options.attachmentsNegotiated
 			? { attachmentsNegotiated: options.attachmentsNegotiated }
 			: {}),
