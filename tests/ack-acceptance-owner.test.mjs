@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import {
 	acceptanceCancellation,
 	closeAcceptanceBrowsers,
 } from "../deploy/ack/acceptance-lifecycle.ts";
 import { createAcceptanceOwner } from "../deploy/ack/acceptance-owner.ts";
+import { runAcceptance } from "../deploy/ack/acceptance-run.ts";
 import { browserSession } from "../deploy/ack/oidc-acceptance.ts";
 
 const origin = "https://acceptance.invalid";
@@ -209,6 +217,429 @@ test("an issued or interrupted login cannot replay or expose a late session", as
 		await assert.rejects(adapter.loginOwner(cancellation));
 		assert.equal(calls, 1);
 	}
+});
+
+async function bindingServer(
+	t,
+	{
+		loginStatus = 204,
+		sessionStatus = 200,
+		sessionId = boundOwnerId,
+		beforeSession = async () => {},
+	} = {},
+) {
+	const dir = mkdtempSync(join(tmpdir(), "acceptance-owner-binding-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const key = join(dir, "key.pem");
+	const cert = join(dir, "cert.pem");
+	execFileSync(
+		"openssl",
+		[
+			"req",
+			"-x509",
+			"-newkey",
+			"rsa:2048",
+			"-nodes",
+			"-days",
+			"1",
+			"-subj",
+			"/CN=localhost",
+			"-addext",
+			"subjectAltName=IP:127.0.0.1",
+			"-keyout",
+			key,
+			"-out",
+			cert,
+		],
+		{ stdio: "ignore" },
+	);
+	const defaultAuthorities = getCACertificates("default");
+	setDefaultCACertificates([...defaultAuthorities, readFileSync(cert, "utf8")]);
+	t.after(() => setDefaultCACertificates(defaultAuthorities));
+	const calls = [];
+	const server = createServer(
+		{ key: readFileSync(key), cert: readFileSync(cert) },
+		async (req, res) => {
+			calls.push([req.method, req.url]);
+			if (req.url === "/auth/login") {
+				const chunks = [];
+				for await (const chunk of req) chunks.push(chunk);
+				assert.ok(req.headers.origin === target);
+				assert.ok(
+					Buffer.concat(chunks).toString() ===
+						JSON.stringify({
+							login: account.username,
+							password: account.password,
+						}),
+				);
+				if (loginStatus === "unknown") return req.socket.destroy();
+				res
+					.writeHead(loginStatus, {
+						"set-cookie": raw,
+						...(loginStatus === 307 && {
+							location: "https://redirect.invalid/login",
+						}),
+					})
+					.end();
+			} else if (req.url === "/api/v1/session") {
+				assert.ok(req.headers.cookie === session);
+				await beforeSession();
+				res
+					.writeHead(sessionStatus, {
+						"content-type": "application/json",
+						...(sessionStatus === 307 && {
+							location: "https://redirect.invalid/session",
+						}),
+					})
+					.end(
+						JSON.stringify({
+							schemaVersion: 1,
+							user: {
+								userId: sessionId,
+								roles: ["employee"],
+								displayName: "synthetic-session-body",
+							},
+						}),
+					);
+			} else {
+				res.writeHead(204).end();
+			}
+		},
+	);
+	t.after(async () => {
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const target = `https://127.0.0.1:${server.address().port}`;
+	return { target, calls };
+}
+
+test("explicit compatibility binding verifies the Session over selected HTTPS and exposes no acceptance channel", async (t) => {
+	const { target, calls } = await bindingServer(t);
+	const cancellation = acceptanceCancellation();
+	const f = compatibility({ readId: "forged-owner" });
+	const adapter = createAcceptanceOwner({
+		origin: target,
+		mode: "compatibility",
+		bindIdentities: true,
+		stopAgents: false,
+		account,
+		http: f.http,
+	});
+	const result = await adapter.loginOwner(cancellation);
+	assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+		mode: "compatibility-binding",
+		binding: {},
+	});
+	assert.equal(Reflect.ownKeys(result.binding).length, 0);
+	assert.equal(
+		adapter.consumeCompatibilityBinding(result.binding, {
+			origin: target,
+			cancellation,
+		}),
+		boundOwnerId,
+	);
+	assert.throws(
+		() =>
+			adapter.consumeCompatibilityBinding(result.binding, {
+				origin: target,
+				cancellation,
+			}),
+		{
+			message: "ACCEPTANCE_OWNER_UNVERIFIED",
+		},
+	);
+	for (const operation of [adapter.request, adapter.releaseRequest]) {
+		await assert.rejects(
+			operation("GET", "/fixture", { headers: { cookie: session } }),
+			{
+				message: "ACCEPTANCE_OWNER_UNVERIFIED",
+			},
+		);
+	}
+	assert.throws(() => adapter.authenticatedHeaders(result.binding), {
+		message: "ACCEPTANCE_OWNER_UNVERIFIED",
+	});
+	assert.throws(
+		() =>
+			adapter.openEvents(
+				result.binding,
+				"/events",
+				{ method: "GET" },
+				() => {},
+			),
+		{
+			message: "ACCEPTANCE_OWNER_UNVERIFIED",
+		},
+	);
+	assert.deepEqual(f.calls, []);
+	assert.deepEqual(calls, [
+		["POST", "/auth/login"],
+		["GET", "/api/v1/session"],
+	]);
+});
+
+test("explicit compatibility login reuses a matching Owner and never logs in twice", async (t) => {
+	const { target, calls } = await bindingServer(t);
+	const adapter = createAcceptanceOwner({
+		origin: target,
+		mode: "compatibility",
+		bindIdentities: true,
+		boundOwnerId,
+		account,
+	});
+	const cancellation = acceptanceCancellation();
+	const login = await adapter.loginOwner(cancellation);
+	assert.equal(login.mode, "compatibility");
+	assert.equal(login.user.userId, boundOwnerId);
+	await assert.rejects(adapter.loginOwner(cancellation), {
+		message: "ACCEPTANCE_OWNER_UNVERIFIED",
+	});
+	assert.throws(
+		() =>
+			adapter.consumeCompatibilityBinding(login.user, {
+				origin: target,
+				cancellation,
+			}),
+		{
+			message: "ACCEPTANCE_OWNER_UNVERIFIED",
+		},
+	);
+	await adapter.request("GET", "/fixture", {
+		headers: adapter.ownedHeaders(login.user),
+	});
+	assert.deepEqual(calls, [
+		["POST", "/auth/login"],
+		["GET", "/api/v1/session"],
+		["GET", "/fixture"],
+	]);
+});
+
+test("replacement only grants a single consumption to the same active adapter, origin and run", async (t) => {
+	const { target, calls } = await bindingServer(t);
+	const cancellation = acceptanceCancellation();
+	const selected = {
+		origin: target,
+		mode: "compatibility",
+		bindIdentities: true,
+		boundOwnerId: "prior-fixture-owner",
+		account,
+	};
+	const adapter = createAcceptanceOwner(selected);
+	const other = createAcceptanceOwner(selected);
+	const [first, second] = await Promise.all([
+		adapter.loginOwner(cancellation),
+		other.loginOwner(cancellation),
+	]);
+	const current = { origin: target, cancellation };
+	for (const [owner, binding, run] of [
+		[adapter, { ...first.binding }, current],
+		[adapter, boundOwnerId, current],
+		[adapter, { userId: boundOwnerId, name: "owner" }, current],
+		[adapter, second.binding, current],
+		[other, first.binding, current],
+		[adapter, first.binding, { ...current, origin }],
+		[adapter, first.binding, { ...current, cancellation: { ...cancellation } }],
+		[
+			adapter,
+			first.binding,
+			{ origin: target, cancellation: acceptanceCancellation() },
+		],
+	]) {
+		assert.throws(() => owner.consumeCompatibilityBinding(binding, run), {
+			message: "ACCEPTANCE_OWNER_UNVERIFIED",
+		});
+	}
+	assert.equal(
+		adapter.consumeCompatibilityBinding(first.binding, current),
+		boundOwnerId,
+	);
+	await assert.rejects(adapter.loginOwner(cancellation), {
+		message: "ACCEPTANCE_OWNER_UNVERIFIED",
+	});
+	cancellation.cancel();
+	assert.throws(
+		() => other.consumeCompatibilityBinding(second.binding, current),
+		{ message: "ACCEPTANCE_CANCELLED" },
+	);
+	assert.equal(calls.filter(([, path]) => path === "/auth/login").length, 2);
+	assert.equal(
+		calls.filter(([, path]) => path === "/api/v1/session").length,
+		2,
+	);
+});
+
+test("stop or absent opt-in preserves ordinary login and missing-binding rejection", async () => {
+	for (const { bindIdentities, stopAgents } of [
+		{ bindIdentities: false },
+		{ bindIdentities: true, stopAgents: true },
+	]) {
+		const f = compatibility();
+		const selected = {
+			origin,
+			mode: "compatibility",
+			account,
+			http: f.http,
+			bindIdentities,
+			stopAgents,
+		};
+		await assert.rejects(
+			createAcceptanceOwner(selected).loginOwner(acceptanceCancellation()),
+			{
+				message: "ACCEPTANCE_OWNER_UNVERIFIED",
+			},
+		);
+		assert.deepEqual(f.calls, []);
+		const wrong = createAcceptanceOwner({
+			...selected,
+			boundOwnerId: "prior-fixture-owner",
+		});
+		await assert.rejects(wrong.loginOwner(acceptanceCancellation()), {
+			message: "ACCEPTANCE_OWNER_MISMATCH",
+		});
+		assert.equal(f.calls.length, 2);
+		const matching = createAcceptanceOwner({ ...selected, boundOwnerId });
+		assert.equal(
+			(await matching.loginOwner(acceptanceCancellation())).mode,
+			"compatibility",
+		);
+		assert.equal(f.calls.length, 4);
+	}
+	for (const extra of [{ stopAgents: "false" }, { bindIdentities: "true" }]) {
+		assert.throws(
+			() =>
+				createAcceptanceOwner({
+					origin,
+					mode: "compatibility",
+					account,
+					...extra,
+				}),
+			{
+				message: "ACCEPTANCE_OWNER_UNVERIFIED",
+			},
+		);
+	}
+});
+
+test("explicit binding rejects redirects, unknown login, denied or invalid Session, and cannot replay", async (t) => {
+	for (const [fixture, message, count] of [
+		[{ loginStatus: 401 }, "ACCEPTANCE_OWNER_LOGIN_FAILED", 1],
+		[{ loginStatus: 307 }, "ACCEPTANCE_OWNER_LOGIN_FAILED", 1],
+		[{ loginStatus: "unknown" }, "ACCEPTANCE_OWNER_LOGIN_FAILED", 1],
+		[{ sessionStatus: 403 }, "ACCEPTANCE_OWNER_SESSION_INVALID", 2],
+		[{ sessionStatus: 307 }, "ACCEPTANCE_OWNER_SESSION_INVALID", 2],
+		[
+			{ sessionId: "synthetic-session-body\n" },
+			"ACCEPTANCE_OWNER_SESSION_INVALID",
+			2,
+		],
+	]) {
+		await t.test(JSON.stringify(fixture), async (caseTest) => {
+			const { target, calls } = await bindingServer(caseTest, fixture);
+			const adapter = createAcceptanceOwner({
+				origin: target,
+				mode: "compatibility",
+				bindIdentities: true,
+				account,
+			});
+			const cancellation = acceptanceCancellation();
+			await assert.rejects(adapter.loginOwner(cancellation), { message });
+			await assert.rejects(adapter.loginOwner(cancellation), {
+				message: "ACCEPTANCE_OWNER_UNVERIFIED",
+			});
+			assert.throws(
+				() =>
+					adapter.consumeCompatibilityBinding(
+						{},
+						{ origin: target, cancellation },
+					),
+				{
+					message: "ACCEPTANCE_OWNER_UNVERIFIED",
+				},
+			);
+			assert.equal(calls.length, count);
+		});
+	}
+});
+
+test("cancelling the Session read discards a late replacement and blocks another login", async (t) => {
+	const reading = Promise.withResolvers();
+	const response = Promise.withResolvers();
+	const { target, calls } = await bindingServer(t, {
+		beforeSession: async () => {
+			reading.resolve();
+			await response.promise;
+		},
+	});
+	const adapter = createAcceptanceOwner({
+		origin: target,
+		mode: "compatibility",
+		bindIdentities: true,
+		account,
+	});
+	const cancelled = acceptanceCancellation();
+	cancelled.cancel();
+	await assert.rejects(adapter.loginOwner(cancelled), {
+		message: "ACCEPTANCE_CANCELLED",
+	});
+	assert.deepEqual(calls, []);
+	const cancellation = acceptanceCancellation();
+	const failed = assert.rejects(adapter.loginOwner(cancellation), {
+		message: "ACCEPTANCE_CANCELLED",
+	});
+	await reading.promise;
+	cancellation.cancel();
+	response.resolve();
+	await failed;
+	await assert.rejects(adapter.loginOwner(acceptanceCancellation()), {
+		message: "ACCEPTANCE_OWNER_UNVERIFIED",
+	});
+	assert.deepEqual(calls, [
+		["POST", "/auth/login"],
+		["GET", "/api/v1/session"],
+	]);
+});
+
+test("an unbound compatibility result cannot sign off or proceed through the acceptance runner", async (t) => {
+	const { target, calls } = await bindingServer(t);
+	const adapter = createAcceptanceOwner({
+		origin: target,
+		mode: "compatibility",
+		bindIdentities: true,
+		account,
+	});
+	const receipt = await runAcceptance({
+		...adapter,
+		origin: target,
+		env: "synthetic",
+		cancellation: acceptanceCancellation(),
+		relayKey: "synthetic-relay-key",
+		templates: ["codex"],
+		loginBrowsers: [],
+		templateJourney: async () => {
+			assert.fail("unexpected template journey");
+		},
+	});
+	assert.equal(receipt.passed, false);
+	assert.equal(receipt.subjectCount, 0);
+	assert.equal(receipt.primarySubjectVerified, false);
+	assert.equal(receipt.humanOwnerVerified, false);
+	assert.equal(receipt.users, undefined);
+	const encoded = JSON.stringify(receipt);
+	for (const privateValue of [
+		boundOwnerId,
+		session,
+		account.username,
+		account.password,
+		"synthetic-session-body",
+	])
+		assert.ok(!encoded.includes(privateValue));
+	assert.deepEqual(calls, [
+		["POST", "/auth/login"],
+		["GET", "/api/v1/session"],
+	]);
 });
 
 function employeeBrowser({

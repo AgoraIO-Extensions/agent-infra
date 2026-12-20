@@ -43,9 +43,8 @@
 这两个文件只可省略 Eval 或保留默认关闭，生成的 JSON 负责提供部署绑定。旧 `items`、
 角色文件和基准中遗留的完整旧材料均拒绝。无 Eval 声明的普通渲染无需读取保护来源。
 
-手工 `production-secrets`、`production-caches`、`production-workloads` 与显式使用
-受保护工具的 `cache-plan` 从原批准 Git 提交取出渲染模块，在安装器的私有临时目录
-内首次载入，然后调用 `prepareProductionEvaluationInstallation(directory)`。
+手工 `production-secrets`、`production-caches`、`production-workloads` 从原批准 Git 提交取出渲染模块，
+在安装器的私有临时目录内首次载入，然后调用 `prepareProductionEvaluationInstallation(directory)`。
 该入口核对 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA`、工作树及实际字节，拒绝 chart
 内的未跟踪文件和符号链接，并将已核准的 chart 字节复制到同一临时目录。
 
@@ -54,6 +53,9 @@
 同一渲染模块交付材料。安装器和子进程按明确路径使用原工具检出已安装的 `yaml`，
 依赖缺失会拒绝渲染。Helm 使用准备结果中的 `chart` 路径，安装前调用
 `requireUnchanged()` 复核原工具检出和本次选择的 App。安装器结束后清理临时目录。
+
+[手工 `cache-plan`](CONSUMPTION-PLAN.md) 使用同一受保护加载器，通过 `renderSelectedValues` 渲染固定 App，
+从冻结发布输入中取得发布绑定。启用自动发布时，手工入口通过 `cachePlanWorkerConfiguration` 核对 Helm 最终挂载的伴随文件。
 
 自动发布已选择 publication ID 时，沿用 `AGENT_INFRA_RELEASE_FILE` 并通过
 `AGENT_INFRA_SOURCE_WORKTREE` 提供原发布回执所选的 App 检出。安装准备核对

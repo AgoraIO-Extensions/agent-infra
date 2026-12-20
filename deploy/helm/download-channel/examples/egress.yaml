@@ -1,0 +1,25 @@
+role: egress
+release: sample
+namespace: sample-egress
+replicas: 2
+host: gateway.example.invalid
+path: /sample-path
+servicePort: 18443
+image: registry.example.invalid/server@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+podAnnotation:
+  key: example.invalid/runtime
+  value: sample
+egress:
+  policyImage: registry.example.invalid/policy@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  policyPort: 19000
+  healthPort: 19001
+  identitySecret: example-server-identity
+  proxySecret: example-exit-identity
+  ingress:
+    className: example
+    annotationPrefix: example.invalid
+    connectTimeout: 6000
+    ioTimeout: 600000
+  exits:
+    - {name: alpha, host: first.example.invalid, port: 17443}
+    - {name: beta, host: second.example.invalid, port: 17443}

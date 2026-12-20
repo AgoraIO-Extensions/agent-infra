@@ -145,7 +145,7 @@ export async function main(argv = process.argv.slice(2)) {
 		const revision = helmRevision();
 		const version = JSON.parse(kc(["version", "-o", "json"])).serverVersion?.gitVersion;
 		check(typeof version === "string" && /^v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?$/u.test(version), "CACHE_KUBE_VERSION_UNAVAILABLE");
-		const render = await renderCacheInputs(root, environment, selected, realpathSync(temporary), environmentVars, command);
+		const render = await renderCacheInputs(root, environment, selected, realpathSync(temporary), environmentVars);
 		const flags = ["--namespace", selected.history, "--kube-version", version, ...render.layers];
 		command("helm", ["lint", render.renderChart, "--strict", ...flags]);
 		const rendered = command("helm", ["template", selected.name, render.renderChart, ...flags]);
@@ -217,11 +217,16 @@ export async function main(argv = process.argv.slice(2)) {
 		check(worker && expectedContainer?.image === `${worker.repository}@${worker.digest}`, "CACHE_WORKER_SOURCE_MISMATCH");
 		const mount = workerConfigurationSecret(workerTemplate.spec);
 		const expectedConfig = renderedConfigurationHash(documents, mount, selected.namespace, selected.history, render.legacyConfiguration);
-		const companion = render.installer?.cachePlanWorkerConfiguration(
-			documents as Parameters<NonNullable<typeof render.installer>["cachePlanWorkerConfiguration"]>[0], deployments[0], selected.namespace,
-		);
+		if (render.installer) {
+			render.requireUnchanged();
+			const companion = render.installer.cachePlanWorkerConfiguration(
+				documents as Parameters<typeof render.installer.cachePlanWorkerConfiguration>[0], deployments[0], selected.namespace,
+			);
+			check((!mount.requiresCompanion || companion) &&
+				(!companion || configurationDataHash(companion, true).complete === expectedConfig.complete), "CACHE_WORKER_CONFIGURATION_CHANGED");
+			render.requireUnchanged();
+		}
 		const workerConfigurationHash = expectedConfig.visible;
-		check(!companion || configurationDataHash(companion, true).complete === expectedConfig.complete, "CACHE_WORKER_CONFIGURATION_CHANGED");
 		const workers = get<{ items: ManifestObject[] }>(["-n", selected.namespace, "get", "pods", "-l", "app.kubernetes.io/component=platform-worker"]).items
 			.filter(pod => !pod.metadata.deletionTimestamp && pod.status?.phase === "Running" &&
 				pod.spec.containers.some(container => container.name === expectedContainer.name && container.image === expectedContainer.image));

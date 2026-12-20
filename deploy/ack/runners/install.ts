@@ -4,12 +4,19 @@ import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { historyInstallClient, protectedSource } from "./history-install-client.ts";
+import { installProductionRead, installPreviewCertificate, installPreviewLogs, installPreviewStatus } from "./install-access.ts";
 import { installProductionHelmHistory } from "./install-storage.ts";
 
 const invalidArguments = "RUNNER_INSTALL_ARGUMENTS_INVALID";
 const invalidLane = "RUNNER_INSTALL_PRODUCTION_LANE_INVALID";
 const invalidTarget = "RUNNER_INSTALL_CLUSTER_UNVERIFIED";
 const invalidIdentity = "RUNNER_INSTALL_IDENTITY_UNVERIFIED";
+const accessCommands = new Map([
+	["production-read", installProductionRead],
+	["preview-status", installPreviewStatus],
+	["preview-logs", installPreviewLogs],
+	["preview-certificate", installPreviewCertificate],
+]);
 
 function object(text: string, error: string) {
 	try { return JSON.parse(text) as unknown; } catch { throw new Error(error); }
@@ -23,9 +30,10 @@ function atom(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value);
 }
 
-async function productionHistory(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
+async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
-	assert(command === "production-history", invalidArguments);
+	const access = accessCommands.get(command ?? "");
+	assert(command === "production-history" || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -65,7 +73,15 @@ async function productionHistory(args: string[], env: NodeJS.ProcessEnv, signal:
 			(identity.status.userInfo.groups === undefined || (Array.isArray(identity.status.userInfo.groups) &&
 				identity.status.userInfo.groups.every(atom) && !identity.status.userInfo.groups.includes("system:unauthenticated"))),
 		invalidIdentity);
-		await installProductionHelmHistory(io);
+		if (access) {
+			await access({ cluster: { kubeSystemUid: clusterUid } }, {
+				kubectl([timeout, ...args], input) {
+					// The access step declares this timeout; the bound client already sets it.
+					assert(timeout === "--request-timeout=30s", invalidArguments);
+					return io.kubectl(args, input);
+				},
+			});
+		} else await installProductionHelmHistory(io);
 	} finally {
 		await io.close();
 	}
@@ -79,9 +95,9 @@ if (import.meta.main) {
 	for (const name of signals) process.on(name, abort);
 	let failure: string | undefined;
 	try {
-		await productionHistory(process.argv.slice(2), process.env, controller.signal);
+		await install(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
-		failure = error instanceof Error && /^RUNNER_(?:INSTALL|HISTORY|STORAGE)_[A-Z_]+$/u.test(error.message)
+		failure = error instanceof Error && /^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS)_[A-Z_]+$/u.test(error.message)
 			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
 		// Keep signal handlers active while events queued during synchronous cleanup are delivered.

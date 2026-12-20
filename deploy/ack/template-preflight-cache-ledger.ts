@@ -48,7 +48,7 @@ export function cacheMeasurementTuples(inputs: CacheInputs, targets: CapacityTar
 }
 
 /** Load only the original attempt records and adoption for this selected retained SDK plan. */
-export async function readCacheLedger(inputs: CacheInputs) {
+export async function readCacheLedger(inputs: CacheInputs, { requireAdoption = false } = {}) {
 	const proofFile = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
 	const originals = process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
 	const { sdkPlan, sdk, executorFile, tool } = inputs;
@@ -74,8 +74,10 @@ export async function readCacheLedger(inputs: CacheInputs) {
 	const records = await store.readForTuples(tuples);
 	function attempts(target: SdkTarget) {
 		const tuple = keyOf(target);
-		const attempts = records.get(tuple) ?? [];
-		if (!planned.has(tuple)) return attempts.filter(record => record.adoptedArchiveSha256 !== undefined);
+		const isPlanned = planned.has(tuple);
+		const attempts = (records.get(tuple) ?? []).filter(record =>
+			(isPlanned && !requireAdoption) || record.adoptedArchiveSha256 !== undefined);
+		if (!isPlanned) return attempts;
 		const file = join(dirname(proofFile!), "preflight-adoptions", tuple + ".json");
 		if (!existsSync(file)) return [];
 		const row = parseCacheJson(privateBytesSync(file));

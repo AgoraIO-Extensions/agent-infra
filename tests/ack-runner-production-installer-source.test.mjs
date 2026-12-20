@@ -404,3 +404,65 @@ test("checks chart, fixed workload files and YAML on both sides after loading", 
 		});
 	}
 });
+
+test("the companion mount reader is selected only for manual cache planning", async (t) => {
+	const h = fixture(t);
+	const { installer } = await loadProductionEvaluationInstaller(h.work, {
+		cachePlan: true,
+		env: h.env,
+	});
+	assert.equal(Object.hasOwn(installer, "renderValues"), false);
+	const data = {
+		"configuration.mjs": "YQ==",
+		"template-publication.mjs": "Yg==",
+	};
+	const namespace = "agent-infra";
+	const secret = {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		immutable: true,
+		metadata: { name: "worker-files", namespace },
+		data,
+	};
+	const worker = {
+		spec: {
+			template: {
+				spec: {
+					containers: [
+						{
+							volumeMounts: [
+								{
+									name: "worker-configuration",
+									subPath: "template-publication.mjs",
+								},
+							],
+						},
+					],
+					volumes: [
+						{
+							name: "worker-configuration",
+							secret: { secretName: "worker-files" },
+						},
+					],
+				},
+			},
+		},
+	};
+	assert.deepEqual(
+		installer.cachePlanWorkerConfiguration([secret], worker, namespace),
+		data,
+	);
+	assert.throws(
+		() => installer.cachePlanWorkerConfiguration([], worker, namespace),
+		{
+			message: "CACHE_WORKER_CONFIGURATION_CHANGED",
+		},
+	);
+	chmodSync(join(h.work, "chart/Chart.yaml"), 0o600);
+	writeFileSync(join(h.work, "chart/Chart.yaml"), "synthetic drift");
+	assert.throws(
+		() => installer.cachePlanWorkerConfiguration([secret], worker, namespace),
+		invalid,
+	);
+});

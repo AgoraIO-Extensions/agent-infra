@@ -224,16 +224,17 @@ function mock() {
 				response.writeHead(500).end(marker);
 			}
 		});
-		listen.listen(socket);
 		process.on("SIGTERM", () => {
 			events("proxy-stopped");
 			if (scenario === "hangup-closing") process.kill(process.ppid, "SIGHUP");
-			listen.close(() => process.exit(0));
+			if (listen.listening) listen.close(() => process.exit(0));
+			else process.exit(0);
 		});
 		if (scenario === "hangup-opening") {
-			setTimeout(() => process.exit(0), 2000).unref();
+			// Keep the process alive without making the transport ready before the hangup.
+			setTimeout(() => process.exit(1), 2000);
 			process.kill(process.ppid, "SIGHUP");
-		}
+		} else listen.listen(socket);
 		return;
 	}
 	const text = args.join(" ");
