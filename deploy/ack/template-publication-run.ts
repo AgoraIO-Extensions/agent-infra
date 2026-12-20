@@ -80,6 +80,22 @@ export function publicationDeployment(raw: string | undefined): PublicationDeplo
 type Cluster = ReturnType<typeof publicationCluster>;
 type Release = ReturnType<Cluster["readRelease"]>;
 
+export async function manualPublicationPhase(
+	phase: "status" | "activate",
+	kubeconfig: string,
+	history: string,
+	expected: { revision: number; values: unknown },
+	items: PublicationPlanItem[],
+) {
+	if (phase === "activate" && process.env.AGENT_INFRA_PRODUCTION_PHASE === "plan") throw new Error();
+	const cluster = publicationCluster(kubeconfig, history);
+	const release = cluster.readRelease();
+	if (release.version !== expected.revision || release.info.status !== "deployed" ||
+		!isDeepStrictEqual(release.values, expected.values)) throw new Error();
+	publicationChannel(cluster, release, false);
+	return signedPhase(cluster, release, phase, items);
+}
+
 export async function productionPublicationResume(
 	kubeconfig: string,
 	history: string,
