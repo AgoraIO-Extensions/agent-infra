@@ -29,6 +29,21 @@ const context = {
 };
 const timestamp = "2026-12-20T12:00:00.000Z";
 const digest = (digit) => `sha256:${digit.toString(16).padStart(64, "0")}`;
+const sdk = "paseo-sdk-pod";
+
+function fixturePolicy({
+	resourceProfileRef,
+	fixtureHash,
+	storageClassName,
+	sessionRuntimePlacement,
+}) {
+	return {
+		resourceProfileRef,
+		fixtureHash,
+		storageClassName,
+		sessionRuntimePlacement,
+	};
+}
 
 function fixture(t) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "retained-batch-")));
@@ -54,10 +69,25 @@ function fixture(t) {
 		now: () => new Date(timestamp),
 		app: {
 			validateTemplatePreflightJob: (job) => job,
-			templatePreflightJobCapacityPolicy: (job) => job,
+			templatePreflightJobCapacityPolicy: fixturePolicy,
+			projectTemplatePreflightWorkerPolicy: fixturePolicy,
+			prepareDeployedTemplatePreflightJob: ({
+				job,
+				workerBindings,
+				trustedPolicy,
+			}) => ({
+				job: {
+					...job,
+					transport: workerBindings.find(
+						({ imageDigest }) => imageDigest === job.imageDigest,
+					).transport,
+				},
+				resourceConfigurationHash: trustedPolicy.fixtureHash,
+			}),
 			workloadResourceConfigurationHashV1: (job) => job.fixtureHash,
 			parseTarget: (target) => ({ success: true, data: target }),
 			assertTemplateCapacityExecution: () => {},
+			assertTemplateCapacityReceipt: () => {},
 			validateCapacityBindings: () => {},
 		},
 		store: async ({ job }, result) => {
@@ -90,7 +120,7 @@ function fixture(t) {
 			mode: "retained",
 			target: {
 				binding,
-				policy: { resourceProfileRef },
+				policy: { resourceProfileRef, fixtureHash: hash },
 				resourceConfigurationHash: hash,
 			},
 			job: {
@@ -117,6 +147,37 @@ function fixture(t) {
 	return { options, measurement, traces, receipts };
 }
 
+function historicalSdk(measurement, session = "acs") {
+	const retained = measurement("codex", 45, secondHash);
+	const { target, job } = retained;
+	const binding = { ...target.binding, transport: sdk };
+	const releaseBinding = { ...binding, imageDigest: digest(46) };
+	const compute = { agent: "eci", session };
+	Object.assign(target, {
+		binding,
+		releaseBinding,
+		compute,
+		sessionCompute: session,
+		sourceSha: sha,
+	});
+	if (session === "acs") {
+		target.policy.sessionRuntimePlacement = {
+			architecture: "amd64",
+			compute: "acs",
+		};
+		job.sessionRuntimePlacement = target.policy.sessionRuntimePlacement;
+	}
+	retained.candidate = {
+		job: { ...job },
+		compute: { ...compute },
+		releaseBinding: { ...releaseBinding },
+		workerBindings: [{ ...binding }, { ...releaseBinding }],
+		trustedPolicy: structuredClone(target.policy),
+	};
+	retained.job.transport = sdk;
+	return retained;
+}
+
 function evidence(job) {
 	mkdirSync(job.outputDirectory, { mode: 0o700 });
 	const save = (name, value) =>
@@ -141,12 +202,16 @@ function evidence(job) {
 	});
 	save("template-model-validation.receipt.json", {
 		...base,
-		schemaVersion: 2,
+		schemaVersion: job.transport ? 3 : 2,
 		scope: "isolated-template-real-model",
 		modelOperationCount: 1,
 		terminalStatus: "completed",
 		modelFactSource: "protected-driver-journal",
 		validationTarget: context,
+		...(job.transport && {
+			transport: job.transport,
+			transportEvidence: "original-codex-driver-session",
+		}),
 	});
 	save("runtime-capacity.receipt.json", {
 		scope: "ack-runtime-capacity",
@@ -155,6 +220,7 @@ function evidence(job) {
 		modelOperationCount: 1,
 		submittedAt: time - 100,
 		completedAt: time,
+		...(job.transport && { transport: job.transport }),
 	});
 	const owner = "22222222-2222-4222-8222-222222222222";
 	save("owned-resource-identities.json", {
@@ -181,7 +247,12 @@ function evidence(job) {
 function substitute(traces, onStart = () => {}) {
 	return (_program, args, options) => {
 		assert.equal(args[2], "--production-job");
-		const { job } = JSON.parse(readFileSync(args[3], "utf8"));
+		const { job, workerBindings } = JSON.parse(readFileSync(args[3], "utf8"));
+		if (workerBindings) {
+			job.transport = workerBindings.find(
+				({ imageDigest }) => imageDigest === job.imageDigest,
+			).transport;
+		}
 		traces.push(
 			`start:${job.templateId}:${options.env.AGENT_INFRA_PREFLIGHT_PORT ?? "legacy"}`,
 		);
@@ -486,3 +557,117 @@ test("a receipt write interruption preserves stored entries without passing the 
 	assert(result.receipts.every(({ receipt }) => receipt.measured === 1));
 	assert(!JSON.stringify(result).includes("SYNTHETIC private path"));
 });
+
+test("ordinary and historical SDK drift are rejected before the first otherwise valid target starts", async (t) => {
+	const native = {
+		source: (row) => {
+			row.target.sourceSha = "d".repeat(40);
+		},
+		"policy-source": (row) => {
+			row.target.policy.sourceSha = "d".repeat(40);
+		},
+		driver: (row) => {
+			row.target.binding.driver = "claude";
+		},
+		protocol: (row) => {
+			row.target.binding.protocol = "openai-responses-v1";
+		},
+		"target-policy": (row) => {
+			row.target.policy.storageClassName = "wrong-storage";
+		},
+		"policy-hash": (row) => {
+			row.target.resourceConfigurationHash = "d".repeat(64);
+		},
+		transport: (row) => {
+			row.target.binding.transport = sdk;
+		},
+	};
+	const historical = {
+		source: (row) => {
+			row.target.sourceSha = "d".repeat(40);
+		},
+		"missing-source": (row) => {
+			delete row.target.sourceSha;
+		},
+		"session-compute": (row) => {
+			row.target.sessionCompute = "eci";
+		},
+		"target-compute": (row) => {
+			row.target.compute.session = "eci";
+		},
+		"invalid-compute": (row) => {
+			row.target.compute.agent = row.candidate.compute.agent = "wrong";
+		},
+		"candidate-source": (row) => {
+			row.candidate.job.sourceCommit = "d".repeat(40);
+		},
+		"candidate-job": (row) => {
+			row.candidate.job.modelId = "wrong-model";
+		},
+		"candidate-policy": (row) => {
+			row.candidate.trustedPolicy.storageClassName = "wrong-storage";
+		},
+		"candidate-worker-binding": (row) => {
+			row.candidate.workerBindings[0].transport = undefined;
+		},
+		"target-release": (row) => {
+			row.target.releaseBinding.imageDigest = digest(101);
+		},
+		"candidate-hash": (row) => {
+			row.target.resourceConfigurationHash = "d".repeat(64);
+		},
+	};
+	for (const [mode, mutations] of [
+		["ordinary", native],
+		["historical-sdk", historical],
+	]) {
+		for (const [name, mutate] of Object.entries(mutations)) {
+			await t.test(`${mode} ${name}`, async (t) => {
+				const { options, measurement, traces, receipts } = fixture(t);
+				const prepared =
+					mode === "ordinary"
+						? measurement("pi", 31)
+						: historicalSdk(measurement);
+				mutate(prepared);
+				await assert.rejects(
+					runRetainedPreflight({
+						...options,
+						measurements: [measurement("claude", 30), prepared],
+						start: substitute(traces),
+					}),
+					/^(?:Error: )?RETAINED_CAPACITY_BATCH_INVALID$/,
+				);
+				assert.deepEqual(traces, []);
+				assert.deepEqual(receipts, []);
+			});
+		}
+	}
+});
+
+for (const route of ["eci", "acs", "legacy-eci"]) {
+	test(`valid Codex SDK ${route} starts and stores under the selected resource hash`, async (t) => {
+		const { options, measurement, traces, receipts } = fixture(t);
+		const prepared = historicalSdk(
+			measurement,
+			route === "acs" ? "acs" : "eci",
+		);
+		if (route === "legacy-eci") {
+			delete prepared.target.sourceSha;
+			delete prepared.target.compute;
+		}
+		const result = await runRetainedPreflight({
+			...options,
+			measurements: [measurement("claude", 30), prepared],
+			start: substitute(traces),
+		});
+		assert.equal(result.ok, true);
+		assert.deepEqual(traces, [
+			"start:claude:legacy",
+			`store:claude:${firstHash}`,
+			"start:codex:legacy",
+			`store:codex:${secondHash}`,
+		]);
+		assert.equal(receipts[1].receipt.entries[0].attempts, 1);
+		assert.equal(receipts[1].receipt.entries[0].status, "measured");
+	});
+}

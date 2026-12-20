@@ -1,12 +1,17 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { resourceQuantityEqualsV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
 import { retainedCapacityReceipt, unknownFailureCode } from "./retained-capacity.ts";
 import { retainedConcurrency, runRetainedTasks } from "./retained-preflight-scheduler.ts";
 import { type PreparedMeasurement, runProductionMeasurement } from "./template-preflight-measurement.ts";
 import { groupRetainedCapacityOutcomes } from "./workload-capacity.ts";
 
 type RunOptions = Parameters<typeof runProductionMeasurement>[0];
+type Target = PreparedMeasurement["target"] & { sourceSha?: string };
+type App = RunOptions["app"];
+type Policy = Target["policy"];
 type MeasurementSuccess = Extract<Awaited<ReturnType<typeof runProductionMeasurement>>, { ok: true }>;
 type Receipt = ReturnType<typeof retainedCapacityReceipt>;
 type ReceiptWrite = { suffix: string; runFileName: string; receipt: Receipt; bytes: Buffer };
@@ -34,6 +39,8 @@ const invalidBatch = "RETAINED_CAPACITY_BATCH_INVALID";
 const outputNotPrivate = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
 const maxConcurrent = 4;
 const portSlots = 125;
+const sdk = "paseo-sdk-pod";
+const computes = new Set(["eci", "acs"]);
 
 function privateDirectory(path: string) {
 	try {
@@ -72,6 +79,76 @@ function targetKey(
 function sharedRunInputs(job: PreparedMeasurement["job"]) {
 	const { worktree, kubeconfig, relayKeyFile, grantPrivateKeyFile, runtimeServiceTokenFile, operatorApprovalRef } = job;
 	return { worktree, kubeconfig, relayKeyFile, grantPrivateKeyFile, runtimeServiceTokenFile, operatorApprovalRef };
+}
+
+function samePolicy(left: Policy, right: Policy) {
+	const { storageSize: leftSize, ...leftPolicy } = left;
+	const { storageSize: rightSize, ...rightPolicy } = right;
+	return (leftSize === rightSize || resourceQuantityEqualsV1(leftSize, rightSize)) &&
+		isDeepStrictEqual(leftPolicy, rightPolicy);
+}
+
+function sameJob(left: PreparedMeasurement["job"], right: PreparedMeasurement["job"]) {
+	return isDeepStrictEqual(JSON.parse(JSON.stringify(left)), JSON.parse(JSON.stringify(right)));
+}
+
+function validatePreparedTarget(
+	{ job, target, candidate }: PreparedMeasurement,
+	selectedSource: string,
+	app: App,
+) {
+	const { binding, releaseBinding, compute, sessionCompute, resourceConfigurationHash, sourceSha } = target as Target;
+	const jobPolicy = app.templatePreflightJobCapacityPolicy(job);
+	const policy = app.projectTemplatePreflightWorkerPolicy(target.policy);
+	const jobSession = jobPolicy.sessionRuntimePlacement?.compute ?? "eci";
+	const policySource = "sourceSha" in target.policy ? target.policy.sourceSha : undefined;
+	if (
+		!matchesTemplateDriverProtocol(binding) || binding.driver !== job.driver || binding.protocol !== job.protocol ||
+		binding.transport !== job.transport || binding.companionCpuLimitPercent !== job.companionCpuLimitPercent ||
+		(job.transport !== undefined && (job.templateId !== "codex" || job.transport !== sdk)) ||
+		(sessionCompute !== undefined && sessionCompute !== jobSession) ||
+		(policySource !== undefined && policySource !== selectedSource) ||
+		!samePolicy(policy, jobPolicy) ||
+		app.workloadResourceConfigurationHashV1(jobPolicy) !== resourceConfigurationHash
+	) {
+		throw new Error(invalidBatch);
+	}
+	const historical = sourceSha !== undefined || (job.transport === sdk && compute !== undefined);
+	if (historical && (
+		sourceSha !== selectedSource || job.transport !== sdk || !candidate ||
+		releaseBinding?.transport !== sdk || compute?.agent !== "eci" || compute.session !== sessionCompute
+	)) {
+		throw new Error(invalidBatch);
+	}
+	if (!candidate) {
+		if (compute || !sameJob(app.validateTemplatePreflightJob(job), job)) throw new Error(invalidBatch);
+		return;
+	}
+
+	const nativeEci = "retainedNativeEci" in job && job.retainedNativeEci === true;
+	const workerBindings = candidate.workerBindings.filter(
+		(row) => row.templateId === binding.templateId && row.imageDigest === binding.imageDigest,
+	);
+	if (
+		!computes.has(candidate.compute.agent) || !computes.has(candidate.compute.session) ||
+		(compute && !isDeepStrictEqual(compute, candidate.compute)) ||
+		(!nativeEci && candidate.compute.session !== jobSession) ||
+		!releaseBinding || releaseBinding.templateId !== binding.templateId || !digest.test(releaseBinding.imageDigest) ||
+		!matchesTemplateDriverProtocol(releaseBinding) || !isDeepStrictEqual(releaseBinding, candidate.releaseBinding) ||
+		workerBindings.length !== 1 || !isDeepStrictEqual(binding, workerBindings[0]) ||
+		!samePolicy(
+			policy,
+			{
+				...app.projectTemplatePreflightWorkerPolicy(candidate.trustedPolicy),
+				...(nativeEci && { sessionRuntimePlacement: jobPolicy.sessionRuntimePlacement }),
+			},
+		)
+	) {
+		throw new Error(invalidBatch);
+	}
+	const recomputed = app.prepareDeployedTemplatePreflightJob(candidate);
+	if (recomputed.resourceConfigurationHash !== resourceConfigurationHash ||
+		!sameJob(recomputed.job, job)) throw new Error(invalidBatch);
 }
 
 function validateBatch<Measurement extends PreparedMeasurement>(
@@ -123,6 +200,11 @@ function validateBatch<Measurement extends PreparedMeasurement>(
 		keys.add(key);
 		groupDigests.add(groupDigest);
 		reserveOutput(root, job.outputDirectory, reserved);
+		try {
+			validatePreparedTarget({ job, target, mode, candidate }, context.sourceCommit, app);
+		} catch {
+			throw new Error(invalidBatch);
+		}
 	}
 }
 
