@@ -530,9 +530,14 @@ for (const action of [
 			action === "production-caches" ? namespace : history,
 		);
 		const target = client(testcase, action);
-		const before = readdirSync(tmpdir())
-			.filter((name) => name.startsWith("runner-production-"))
-			.sort();
+		const scratch = join(testcase.directory, "scratch");
+		mkdirSync(scratch, { mode: 0o700 });
+		const temporary = process.env.TMPDIR;
+		process.env.TMPDIR = scratch;
+		t.after(() => {
+			if (temporary === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = temporary;
+		});
 		const result = await installProductionFromDeployment(
 			action,
 			testcase.selection,
@@ -541,12 +546,7 @@ for (const action of [
 		assert.equal(target.writes.at(-1), "grant");
 		assert.equal(target.writes.filter((write) => write === "grant").length, 1);
 		assert.equal(process.env.PATH, nativeEnvironment);
-		assert.deepEqual(
-			readdirSync(tmpdir())
-				.filter((name) => name.startsWith("runner-production-"))
-				.sort(),
-			before,
-		);
+		assert.deepEqual(readdirSync(scratch), []);
 		if (action === "production-caches")
 			assert.deepEqual(result.revisions, [3, 2]);
 		if (action === "production-secrets") {
