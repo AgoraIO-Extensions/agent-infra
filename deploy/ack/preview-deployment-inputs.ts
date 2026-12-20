@@ -30,8 +30,8 @@ function check(value: unknown): asserts value {
 	if (!value) throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 }
 
-type RegistryTargetStage = "identity" | "input" | "private_git" | "binding" | "source";
-type RegistryTargetReason =
+type PreviewInputStage = "identity" | "input" | "private_git" | "binding" | "source" | "target" | "write" | "readback";
+type PreviewInputReason =
 	| "KUBECONFIG_PREPARATION_FAILED"
 	| "OIDC_CREDENTIAL_TIMEOUT"
 	| "KUBERNETES_AUTHENTICATION_FAILED"
@@ -46,53 +46,77 @@ type RegistryTargetReason =
 	| "PRIVATE_ARCHIVE_READ_FAILED"
 	| "PRIVATE_ARCHIVE_COMMIT_INVALID"
 	| "PRIVATE_ARCHIVE_CONTENT_INVALID"
+	| "PREVIEW_NAMESPACE_INPUT_INVALID"
+	| "KUBERNETES_TARGET_READ_FAILED"
+	| "KUBERNETES_TARGET_INVALID"
+	| "PREVIEW_TARGET_BINDING_INVALID"
+	| "PATCH_PREPARATION_FAILED"
+	| "KUBERNETES_WRITE_OUTCOME_UNKNOWN"
+	| "KUBERNETES_READBACK_FAILED"
+	| "KUBERNETES_READBACK_INVALID"
+	| "KUBERNETES_READBACK_MISMATCH"
 	| "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED";
 
-export class PreviewRegistryTargetFailure extends Error {
-	readonly stage: RegistryTargetStage;
-	readonly reason: RegistryTargetReason;
+export class PreviewInputFailure extends Error {
+	readonly stage: PreviewInputStage;
+	readonly reason: PreviewInputReason;
+	readonly outcome: "unknown" | undefined;
 
-	constructor(stage: RegistryTargetStage, reason: RegistryTargetReason) {
+	constructor(stage: PreviewInputStage, reason: PreviewInputReason, outcome?: "unknown") {
 		super(reason);
 		this.stage = stage;
 		this.reason = reason;
+		this.outcome = outcome;
 	}
 }
 
-function registryBoundary<T>(
-	stage: RegistryTargetStage,
-	reason: RegistryTargetReason,
+function inputBoundary<T>(
+	stage: PreviewInputStage,
+	reason: PreviewInputReason,
 	action: () => T,
 ): T {
 	try {
 		return action();
 	} catch (error) {
-		if (error instanceof PreviewRegistryTargetFailure) throw error;
-		throw new PreviewRegistryTargetFailure(stage, reason);
+		if (error instanceof PreviewInputFailure) throw error;
+		throw new PreviewInputFailure(stage, reason);
 	}
 }
 
-function registryInputSource(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
-	const resource = slot + "-input-source";
-	let response: string;
+const withoutDiagnostics: typeof inputBoundary = (_stage, _reason, action) => action();
+
+function kubectlBoundary<T>(
+	stage: "input" | "target" | "write" | "readback",
+	reason: PreviewInputReason,
+	action: () => T,
+): T {
 	try {
-		response = readSecret(config, resource, env);
+		return action();
 	} catch (error) {
 		const failure = error as { code?: string; stderr?: Buffer };
 		// Use only recognized kubectl diagnostics for attribution. The original
 		// error and output may include private input material or runner paths.
 		const stderr = failure.stderr?.toString("utf8") ?? "";
+		const authStage = stage === "input" ? "identity" : stage;
+		const outcome = stage === "write" ? "unknown" : undefined;
 		if (/^(?:github-oidc-credential: The operation was aborted due to timeout|.*getting credentials: .*context deadline exceeded)/imu.test(stderr))
-			throw new PreviewRegistryTargetFailure("identity", "OIDC_CREDENTIAL_TIMEOUT");
+			throw new PreviewInputFailure(authStage, "OIDC_CREDENTIAL_TIMEOUT", outcome);
 		if (/^github-oidc-credential:|getting credentials: exec:|^Error from server \(Unauthorized\):|^error: You must be logged in/imu.test(stderr))
-			throw new PreviewRegistryTargetFailure("identity", "KUBERNETES_AUTHENTICATION_FAILED");
-		if (/^Error from server \(Forbidden\):/mu.test(stderr))
-			throw new PreviewRegistryTargetFailure("input", "KUBERNETES_READ_DENIED");
-		if (failure.code === "ETIMEDOUT" || /context deadline exceeded|Client\.Timeout exceeded/iu.test(stderr))
-			throw new PreviewRegistryTargetFailure("input", "KUBERNETES_READ_TIMEOUT");
-		throw new PreviewRegistryTargetFailure("input", "KUBERNETES_INPUT_READ_FAILED");
+			throw new PreviewInputFailure(authStage, "KUBERNETES_AUTHENTICATION_FAILED", outcome);
+		if (stage === "input") {
+			if (/^Error from server \(Forbidden\):/mu.test(stderr))
+				throw new PreviewInputFailure(stage, "KUBERNETES_READ_DENIED");
+			if (failure.code === "ETIMEDOUT" || /context deadline exceeded|Client\.Timeout exceeded/iu.test(stderr))
+				throw new PreviewInputFailure(stage, "KUBERNETES_READ_TIMEOUT");
+		}
+		throw new PreviewInputFailure(stage, reason);
 	}
-	return registryBoundary("input", "KUBERNETES_INPUT_INVALID", () =>
+}
+
+function diagnosedInputSource(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
+	const resource = slot + "-input-source";
+	const response = kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env));
+	return inputBoundary("input", "KUBERNETES_INPUT_INVALID", () =>
 		parseSecret(response, resource).data);
 }
 
@@ -241,13 +265,11 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 	return parseSecret(readSecret(config, resource, env), resource);
 }
 
-function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, registryDiagnostics = false) {
-	const source = registryDiagnostics
-		? registryInputSource(config, slot, env)
+function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics = false) {
+	const source = diagnostics
+		? diagnosedInputSource(config, slot, env)
 		: getSecret(config, slot + "-input-source", env).data;
-	const atBoundary = registryDiagnostics ? registryBoundary : <T>(
-		_stage: RegistryTargetStage, _reason: RegistryTargetReason, action: () => T,
-	) => action();
+	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
 	const key = join(work, "id"), hosts = join(work, "known_hosts");
 	const remote = atBoundary("input", "KUBERNETES_INPUT_INVALID", () => {
 		check(source && !Object.hasOwn(source, piCheckpointSqlKey));
@@ -291,7 +313,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 		}
 		if (!drift || drift.changed > 0) {
-			if (registryDiagnostics) throw new PreviewRegistryTargetFailure("source", "PREVIEW_PRIVATE_MAIN_MOVED");
+			if (diagnostics) throw new PreviewInputFailure("source", "PREVIEW_PRIVATE_MAIN_MOVED");
 			console.error(drift ? `private main changed ${drift.changed} ${slot} input path(s) during this run; dispatch again`
 				: "the recorded private commit is not in private main's history; dispatch again");
 			throw new Error("PREVIEW_PRIVATE_MAIN_MOVED");
@@ -309,7 +331,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			const stderr = (error as { stderr?: Buffer }).stderr?.toString() ?? "";
 			if (paths.length === 1 && stderr.split("\n").some(line =>
 				line.trim().endsWith("pathspec '" + include[0] + "' did not match any files"))) return;
-			if (registryDiagnostics) throw new PreviewRegistryTargetFailure("private_git", "PRIVATE_ARCHIVE_READ_FAILED");
+			if (diagnostics) throw new PreviewInputFailure("private_git", "PRIVATE_ARCHIVE_READ_FAILED");
 			throw new Error("PREVIEW_DEPLOY_INPUT_INVALID");
 		}
 		const archivedCommit = atBoundary("source", "PRIVATE_ARCHIVE_COMMIT_INVALID", () =>
@@ -358,18 +380,18 @@ function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: P
 			typeof base !== "string" || !prefixPattern.test(base) || prefix !== base + "/preview/" + slot) throw new Error(error);
 		return { ...id, slot, prefixSha256: sha(Buffer.from(prefix)) };
 	} catch (cause) {
-		if (cause instanceof PreviewRegistryTargetFailure || (cause instanceof Error && cause.message === "PREVIEW_PRIVATE_MAIN_MOVED")) throw cause;
+		if (cause instanceof PreviewInputFailure || (cause instanceof Error && cause.message === "PREVIEW_PRIVATE_MAIN_MOVED")) throw cause;
 		throw new Error(error);
 	}
 }
 
 export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.ProcessEnv, id: { run: string; attempt: string }) {
-	const work = registryBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () =>
+	const work = inputBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () =>
 		mkdtempSync(join(env.RUNNER_TEMP!, "preview-registry-target-")));
 	try {
-		const config = registryBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () => slotKubeconfig(work, env));
+		const config = inputBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () => slotKubeconfig(work, env));
 		const data = previewData(work, config, slot, env, true);
-		const binding = registryBoundary("binding", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", () =>
+		const binding = inputBoundary("binding", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", () =>
 			configuredRegistryBinding(data, slot, id));
 		data.current();
 		return binding;
@@ -485,7 +507,7 @@ function packSourceSamplingInputs(data: ReturnType<typeof previewData>, slot: Pr
 	return { bytes: packedInputs(files, slot), releaseRun: scope.releaseRun, releaseAttempt: scope.attempt };
 }
 
-function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, sourceCleanup = false) {
+function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, sourceCleanup: boolean, atBoundary: typeof inputBoundary) {
 	const [lanePath, installationPath] = namespaceInputs(slot) as [string, string];
 	const required = (path: string) => {
 		const bytes = data.read(path);
@@ -494,13 +516,15 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 	};
 	const laneBytes = required(lanePath);
 	const installationBytes = required(installationPath);
-	const lane = JSON.parse(laneBytes.toString("utf8"));
-	const identity = JSON.parse(installationBytes.toString("utf8"));
-	check(lane.namespace === `agent-infra-preview-${slot}` && lane.release === "agent-infra" &&
-		(lane.environment === slot || (slot === "p1" && lane.environment === undefined)) &&
-		identityPattern.test(lane.cluster?.kubeSystemUid) && identity.schemaVersion === 1 &&
-		identity.environment === slot && identity.namespace === lane.namespace && identityPattern.test(identity.installationId) &&
-		(identity.namespaceUid === undefined || identityPattern.test(identity.namespaceUid)));
+	atBoundary("source", "PREVIEW_NAMESPACE_INPUT_INVALID", () => {
+		const lane = JSON.parse(laneBytes.toString("utf8"));
+		const identity = JSON.parse(installationBytes.toString("utf8"));
+		check(lane.namespace === `agent-infra-preview-${slot}` && lane.release === "agent-infra" &&
+			(lane.environment === slot || (slot === "p1" && lane.environment === undefined)) &&
+			identityPattern.test(lane.cluster?.kubeSystemUid) && identity.schemaVersion === 1 &&
+			identity.environment === slot && identity.namespace === lane.namespace && identityPattern.test(identity.installationId) &&
+			(identity.namespaceUid === undefined || identityPattern.test(identity.namespaceUid)));
+	});
 	const files = { [lanePath]: laneBytes.toString("base64"), [installationPath]: installationBytes.toString("base64") };
 	if (sourceCleanup) {
 		for (const path of sourceCleanupRenderInputs(slot)) {
@@ -508,7 +532,7 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 			if (content) files[path] = content.toString("base64");
 		}
 	}
-	return packedInputs(files, slot);
+	return atBoundary("source", "PREVIEW_NAMESPACE_INPUT_INVALID", () => packedInputs(files, slot));
 }
 
 function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false) {
@@ -693,10 +717,14 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	if (inputs.command === "prepare-namespace" || inputs.command === "sample-browser-source") {
 		check([undefined, false, "false"].includes(inputs.replace) && !inputs.confirm_slot);
 	}
-	const work = mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-"));
+	const diagnostics = inputs.command === "prepare-namespace";
+	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
+	const atKubectl = diagnostics ? kubectlBoundary : withoutDiagnostics;
+	const work = atBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () =>
+		mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-")));
 	try {
-		const config = slotKubeconfig(work, env);
-		const data = previewData(work, config, slot, env);
+		const config = atBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () => slotKubeconfig(work, env));
+		const data = previewData(work, config, slot, env, diagnostics);
 		const { commit, source } = data;
 		if (inputs.command === "deploy") {
 			const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
@@ -720,11 +748,12 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const registryBinding = ["deploy", "sample-browser-source"].includes(inputs.command) ? configuredRegistryBinding(data, slot, id) : undefined;
 		const acceptance = inputs.command === "accept" ? source : undefined;
 		const legacy = slot === "p1" && !["prepare-namespace", "sample-browser-source", "cleanup-browser-source"].includes(inputs.command) ? data.legacy() : undefined;
-		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot, Boolean(sourceCleanup))
+		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot, Boolean(sourceCleanup), atBoundary)
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
-		const target = getSecret(config, name, env);
+		const targetResponse = atKubectl("target", "KUBERNETES_TARGET_READ_FAILED", () => readSecret(config, name, env));
+		const target = atBoundary("target", "KUBERNETES_TARGET_INVALID", () => parseSecret(targetResponse, name));
 		data.current();
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
@@ -732,7 +761,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			...(sourceCleanup ? { sourceCleanup } : {}),
 			...(checkpoint === undefined ? {} : { piCheckpointSampleSha256: checkpoint }),
 		};
-		if (target.data?.["binding.json"] !== undefined) {
+		atBoundary("binding", "PREVIEW_TARGET_BINDING_INVALID", () => {
+			if (target.data?.["binding.json"] === undefined) return;
 			const last = JSON.parse(decode(target.data["binding.json"]).toString("utf8"));
 			check(previewSlot(last.slot) === slot);
 			check(/^[1-9]\d{0,15}$/u.test(last.run) && /^[1-9]\d{0,8}$/u.test(last.attempt));
@@ -740,14 +770,21 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256 &&
 					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery) && isDeepStrictEqual(last.sourceCleanup, sourceCleanup)))));
-		}
+		});
 		const patch = join(work, "patch.json");
-		writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
+		atBoundary("write", "PATCH_PREPARATION_FAILED", () =>
+			writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
 				"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64")
-			}}), { mode: 0o600, flag: "wx" });
-		client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env);
-		const live = getSecret(config, name, env);
-		check(decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind));
+			}}), { mode: 0o600, flag: "wx" }));
+		// A failed client call cannot prove whether the server applied the patch.
+		atKubectl("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
+			client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env));
+		const response = atKubectl("readback", "KUBERNETES_READBACK_FAILED", () => readSecret(config, name, env));
+		const matches = atBoundary("readback", "KUBERNETES_READBACK_INVALID", () => {
+			const live = parseSecret(response, name);
+			return decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind);
+		});
+		atBoundary("readback", "KUBERNETES_READBACK_MISMATCH", () => check(matches));
 		return { commit, registryBinding };
 	} finally {
 		rmSync(work, {recursive:true,force:true});
@@ -803,7 +840,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
 		}
 	} catch (error) {
-		console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
+		if (error instanceof PreviewInputFailure) {
+			const outcome = error.outcome ? ` outcome=${error.outcome}` : "";
+			console.error(`PREVIEW_INPUT_PUBLICATION_FAILED stage=${error.stage} reason=${error.reason}${outcome}`);
+		} else console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;
 	}

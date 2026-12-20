@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { PreviewRegistryTargetFailure, readPreviewRegistryBinding } from "./preview-deployment-inputs.ts";
+import { PreviewInputFailure, readPreviewRegistryBinding } from "./preview-deployment-inputs.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { previewRun } from "./preview-status.ts";
 
@@ -26,7 +26,7 @@ if (import.meta.main) {
 		const binding = resolvePreviewRegistryTarget(process.env);
 		writeFileSync(join(process.env.RUNNER_TEMP!, "preview-registry-target.json"), JSON.stringify(binding) + "\n", { mode: 0o600 });
 	} catch (error) {
-		if (error instanceof PreviewRegistryTargetFailure) {
+		if (error instanceof PreviewInputFailure) {
 			console.error(`PREVIEW_REGISTRY_TARGET_FAILED stage=${error.stage} reason=${error.reason}`);
 		} else if (error instanceof Error && ["PREVIEW_REGISTRY_ORIGIN_INVALID", "PREVIEW_RUN_INVALID", "PREVIEW_SLOT_INVALID"].includes(error.message)) {
 			console.error(`PREVIEW_REGISTRY_TARGET_FAILED stage=source reason=${error.message}`);
