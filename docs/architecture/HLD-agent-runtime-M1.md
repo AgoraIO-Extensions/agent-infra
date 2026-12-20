@@ -52,7 +52,7 @@ Agent / Client --Connection 独立身份--> Connection MCP/API --> External Prov
 
 四个标准模板的目标部署为现有 ACK 上每个会话独立的 ECI Pod 和工作区。Paseo daemon 管理 Harness 生命周期。RuntimeHost 绑定平台用户、Conversation、Execution 和上游 Agent，转发命令与事件，恢复时查询原操作。平台负责访问授权及执行凭据的按次交付。
 
-Web 对话、原生命令与恢复按模板验收。Shell 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。按模板将新会话切到 SDK。旧会话与空闲重连沿原 Driver 和原资源恢复；绑定已停用时按 §10.1 拒绝执行，保留历史与原操作状态。该模板在 ACK Web 通过 SDK 对话、原生命令、恢复、隔离和回退验收后，逐项移除 SDK 已接管的自研调度和重复 Provider 代码。退役前须确认旧会话已无依赖，在途操作已沿原路径收口。仍有调用方的适配按 §3.1 逐项替换。[四模板验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
+Web 对话、原生命令与恢复按模板验收。Shell 和 NetworkPolicy 分别记录部署探针的结果。某项能力不可用时，依赖它的操作显示不可用；证据不足时显示待核实。会话归属、工作区和凭据隔离仍是业务验收条件。按模板将新会话切到 SDK。旧会话与空闲重连沿原 Driver 和原资源恢复；绑定已停用时按 §10.1 拒绝执行，保留历史与原操作状态。该模板在 ACK Web 通过 SDK 对话、原生命令、恢复、隔离和回退验收后，另行决定是否移除 SDK 已接管的自研调度和重复 Provider 代码。退役前须确认旧会话已无依赖，在途操作已沿原路径收口。仍有调用方的适配按 §3.1 逐项替换。[四模板验收 #4462](https://github.com/AgoraIO-Extensions/agent-infra/issues/4462) · [ADR-0056](../adr/0056-lightweight-paseo-sdk-magic-sandbox-m1.md)
 
 部署显式选择 ACS 时，SDK 路径复用相同的 Session / workspace / credential 绑定；
 算力输入、实际实例回读及采用范围见[工程 Spec §10.1](SPEC-agent-infra-M1-engineering-architecture.md#101-workload-形态)。
@@ -65,7 +65,7 @@ Codex SDK 的 Agent candidate Host 沿 Agent readiness binding 只做健康与�
 
 ### 3.1 标准 Runtime
 
-M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 插件发现。Paseo SDK 只调度已登记的 Codex、Claude、Pi 和 Generic ACP/OpenCode。Skill Provider Registry 仍是独立的受控来源目录。
+M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 插件发现。Paseo SDK 只调度已登记的 Provider。下表记录现有路径及其回执，受控预览的新绑定见 [§3.1.1](#311-paseo-stdio-预览候选)。Skill Provider Registry 仍是独立的受控来源目录。
 
 | 固定 Harness | `driver` | Paseo SDK Provider | SDK 原生命令与现场回执 | 保留路径、调用方与退役条件 |
 | --- | --- | --- | --- | --- |
@@ -76,7 +76,7 @@ M1 Driver Registry 是平台维护的固定配置，不支持运行时 Provider 
 
 Registry 同时保存模板标识、当前镜像 Digest、Adapter 类型、Service/健康检查、capability 和 Owner 可配置的 env/Secret 键。每个模板的 `supplementaryInstruction` 只作为 capability 集合中的一个布尔键维护，不存在独立的第二声明源；缺失时按 `false` 处理，只有对应 Adapter 通过持久幂等 Conformance 后才能设为 `true`，不能按协议名称推断。补充指令按 Driver 分别开启：Codex 按 [§5](#5-platform-conversation-contract) 的 `turn/steer` 映射通过 Conformance 后首先开启；Claude、OpenCode、Pi 通过各自 Conformance 前保持 `false`，执行中消息按[工程 Spec §12.5](SPEC-agent-infra-M1-engineering-architecture.md#125-执行中消息的补充指令与排队)排队。Owner 不选择或覆盖标准模板的 Adapter，也不能提交 Registry 未声明的 env/Secret。
 
-四个标准模板均已接入 `paseo-sdk-pod`。选用该传输时，调用路径为 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。客户端与 daemon 均固定为 0.17.4，RuntimeHost 按模板选择上表的 Provider。[Driver Registry](../../packages/agent-runtime/src/provider-registry.ts) · [客户端版本](../../packages/agent-runtime/package.json) · [daemon 配置](../../deploy/runtime/paseo/config.mjs)
+四个标准模板均已接入 `paseo-sdk-pod`。在上表的现有绑定中，调用路径为 `Worker → 自研 RuntimeHost → @getpaseo/client → 会话私有的 Paseo daemon → Harness`。客户端与 daemon 均固定为 0.17.4，RuntimeHost 按模板选择上表的 Provider。[Driver Registry](../../packages/agent-runtime/src/provider-registry.ts) · [客户端版本](../../packages/agent-runtime/package.json) · [daemon 配置](../../deploy/runtime/paseo/config.mjs)
 Worker 使用 RuntimeHost HTTP/SSE 合同。RuntimeHost 将平台 Conversation、generation 与其拥有的 Paseo Agent 绑定，
 将本次操作的原生事件归入对应 Execution，重新连接时回读原绑定。平台授权业务操作，Sandbox 内的原生工具由 Harness 执行。外部 Connection 操作遵循[工程 Spec §13.5](SPEC-agent-infra-M1-engineering-architecture.md#135-platform-外部-connection-consumer-配置契约)。
 SDK 客户端和 daemon 接管 Harness 启动、原生命令目录、会话交互和上游重连。Host 继续负责路径校验、逐次模型授权及代理、平台原会话绑定和故障收口。Pi Pod 的 companion 根据本次 permit 生成 Pi CLI 参数及 `settings.json`、`models.json`。Host 校验会话目录，并交付模型选项、工具许可、回环代理地址及短期代理令牌。代理随本次执行关闭。
@@ -86,7 +86,7 @@ Agent candidate Host 继续提供健康和签名就绪探针。按模板核对�
 Relay Key 仅在受保护的模型请求中使用。Paseo 持久化的启动配置只可包含非敏感配置。
 各模板的开放能力取决于这条路径本身的 Conformance 与 ACK Web 验收。替换表中受保护的 Connection 适配前，须用该模板的原生 MCP 客户端验证同一用户、Agent 和会话的授权、凭据隔离、撤权、执行回执与 `unknown` 恢复。若替换会改变凭据持有方或工具调用方，先评审工程 Spec §13.5、Connection HLD、本 HLD 和关于受保护 Driver 的 ADR-0019。与现行契约冲突时，先修订并通过评审再实施。[现有 MCP 适配](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility) · [ADR-0019](../adr/0019-run-standard-mcp-in-protected-runtime-driver.md) · [实施规格 #4456](https://github.com/AgoraIO-Extensions/agent-infra/issues/4456)
 
-Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
+现有 Claude 的 `paseo-sdk-pod` 使用固定的 Paseo 客户端、会话私有 daemon 和内置 Claude Provider。RuntimeHost 为每次文本或压缩执行单独开放模型代理，终态关闭代理。目录内的 `compact` 可接受空参数，完成依据为本次请求的手动压缩事件与模型回执。Paseo 将 `goal` 分类为 Skill，M1 尚未开放该调用。
 Paseo v0.17.4 的公开会话协议支持 stdio、HTTP、SSE MCP，Claude Connection 所需的进程内 SDK server 和 Host 工具授权回调无法通过该协议传递。普通文本执行使用 Claude 的安全模式并关闭工具。浏览器执行须满足[工程 Spec §11.5](./SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)。Host 为该执行签发本地 HTTP MCP 网关凭据。Pod 在固定 Claude CLI 的最小模式下关闭内置工具，仅配置本次网关。模型请求按本次工具清单校验。网关在每次调用时检查会话绑定和外部操作授权，执行结束时关闭。最终回复中的报告沿会话结果文件链路交付。有效的 Connection 部署配置可用于核对普通消息的来源，Web 单独呈现工具缺失。
 ACK 的单 Agent 预检可记录此路径的源版本、镜像、执行与目标。具名隔离候选的选择与采用按[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#具名-claude-paseo-浏览器隔离候选)。
 四模板正式发布继续采用 Claude Native，生产原生工具的验收由 [#4614](https://github.com/AgoraIO-Extensions/agent-infra/issues/4614) 跟踪。
@@ -101,7 +101,7 @@ Registry 和经准入的模板发布产生；Worker 按持久 candidate 的标�
 已准入的不可变镜像 Digest 唯一匹配，并同时校验 Driver 与模型协议/profile 一致。
 缺失、未知、重复或歧义、模板/镜像不匹配及 Driver/profile 不符均拒绝，不按模型协议、
 模板名称、镜像内安装包或原生响应推断 Driver。
-上述唯一匹配适用于正式目录。具名 Claude 浏览器隔离候选沿工程 Spec §10.4 核对部署事实，
+上述唯一匹配适用于正式目录。具名 Claude 浏览器隔离候选及下节预览候选沿工程 Spec §10.4 核对部署事实，
 按该节选择并冻结实际传输。已有 Session 的恢复和回读使用原绑定。
 
 Worker 将同一候选绑定的 `driver` 交给原标准 Pod renderer，生成平台保留环境变量
@@ -120,6 +120,31 @@ env/Secret、模型配置或 Skill 不能提供或覆盖 selector；Host 保留�
 Host 只消费 Worker 已验证的
 版本化配置并校验它与部署固定 Driver 绑定一致；profile 的来源、认证、版本兼容和候选回滚
 统一遵循工程 Spec 的[标准模板模型配置](SPEC-agent-infra-M1-engineering-architecture.md#107-标准模板模型配置)。
+
+#### 3.1.1 Paseo stdio 预览候选
+
+[四个标准模板](../prd/PRD-agent-platform-M1.md#4-标准模板)共用一套 Host 内 SDK 会话实现。
+[原生命令与已安装 Skill](../prd/PRD-agent-platform-M1.md#113-原生命令与已安装-skill)、
+[Skill Hub](../prd/PRD-agent-platform-M1.md#115-skill-hub) 和
+[Connection](../prd/PRD-agent-platform-M1.md#9-connection-集成) 沿用各自的产品合同。
+选择与撤下遵循[工程 Spec §10.4](SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)，
+原生工具入口遵循[工程 Spec §13.5.4](SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)。
+候选固定使用 Paseo 0.17.4 的内置 Provider。Codex、Claude Code、Pi 和 OpenCode 依次对应
+`codex`、`claude`、`pi`、`opencode`。固定版本、命令与 Skill 见
+[§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill)，验收见 [§5.4](#54-独立验收与实施交接)。
+
+- Platform 沿 §2 的身份、授权、受理及读回路径工作。Worker 仍为唯一投递方，装配已验证的镜像、
+  工作区与受控 Skill，签发原执行授权并按 fence 保存规范化事件。RuntimeHost 用固定的
+  `@getpaseo/client` 与同版本会话专用 daemon 交互，将原 Conversation、generation、Execution
+  关联到唯一的 Paseo Agent、原生会话及本次操作。daemon 管理 Harness 生命周期，Harness 提供
+  真实目录、原生命令、Skill 与 MCP 请求。仅 Host 持有直连客户端，Connection 独立决定外部授权、
+  执行与结果。保留原模型协议、逐次模型授权、事件、审计及恢复合同。
+- 启动、恢复和投递时比对部署绑定、实际镜像与发行版本、Provider 来源与标识、模型及原会话。
+  OpenCode 的模板 Driver 标识 `acp` 不能单独选定 Provider。候选只接受内置 `opencode`，
+  排除[旧 daemon 配置](../../deploy/runtime/paseo/config.mjs)中的自定义 `agent-infra-opencode`
+  和直接 Generic ACP Driver。Claude 保留具名候选的准入，现有文本、压缩或浏览器证据不能开通
+  Connection。各模板均须验证真正启动了受控 stdio 程序、完成发现和请求往返，不能只检查 SDK
+  类型或能力标志。缺少必要接缝时保留具体缺口，不修改上游、不回落到其他 Provider。
 
 ### 3.2 自定义 Agent
 
@@ -373,7 +398,7 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 
 ### 5.3 固定官方能力矩阵
 
-下表记录所列版本的接口核查结果。正式验收以当前模板实际镜像里的发行版本、有效配置及正负向运行结果为准。版本升级须重新核对原生目录。OpenCode 与 Pi 当前构建分别使用仓内的 [OpenCode 发行清单](../../packages/agent-runtime/src/opencode-release.json)和 [Pi 发行清单](../../packages/agent-runtime/src/pi-release.json)。
+下表记录所列版本在原有接入路径的接口核查结果。Paseo stdio 预览候选使用[本节的候选矩阵](#paseo-stdio-候选的命令与-skill)。正式验收以当前模板实际镜像里的发行版本、有效配置及正负向运行结果为准。版本升级须重新核对原生目录。OpenCode 与 Pi 当前构建分别使用仓内的 [OpenCode 发行清单](../../packages/agent-runtime/src/opencode-release.json)和 [Pi 发行清单](../../packages/agent-runtime/src/pi-release.json)。
 
 | Runtime 与固定版本 | 公开发现及真实调用路径 | 当前接入差额与验收边界 |
 | --- | --- | --- |
@@ -388,7 +413,7 @@ finalizer 不得返回 Promise/thenable、执行工具/模型/业务或写持久
 | --- | --- | --- |
 | Codex app-server | `thread/read`（查看原生会话状态）、`thread/compact/start`（压缩） | 原线程未装载时，目录说明压缩不可用，保留只读状态查询。已装载时按执行授权与原 Session 的模型配置复核 |
 | Claude Native | `compact`（有状态，无参数） | 只接受原 SDK 发现的条目。复用 V6 冻结的模型选择和 Key，经已授权的原会话 resume 发送 SDK 原生命令。缺少逐次模型授权时显示协议限制 |
-| OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。Paseo 的 `review` 映射独立保留 |
+| OpenCode ACP | 无 V2 命令 | ACP 有命令目录通知和原生调用路径，默认 Driver 尚缺 V2 目录及受限操作映射。原 Paseo 自定义 ACP 的 `review` 映射仅用于原绑定 |
 | Pi RPC | 无 V2 命令 | `get_commands` 发现扩展、模板与 Skill，`compact` 是独立 RPC。默认 Driver 尚缺 V2 目录及有状态准入。Paseo 的仅展示发现独立保留 |
 
 两种尚未接入 V2 的默认协议继续使用相同原会话，Web 显示协议限制。Skill Hub 目录另外读取。
@@ -438,22 +463,44 @@ Codex 的 workspace-summary 仍是当前固定安装 Skill 的兼容验收包，
 
 本节源码与官方 SDK 声明属于静态证据；上游测试属于上游证据。运行证据须另列原生版本及发行摘要、受控 Skill 摘要、实际发现/调用、加载及工具事实、平台持久结果与浏览器回读。没有这些证据不得写“支持已验收”；本节不授权新增隔离探针或修改上游实现。
 
+#### Paseo stdio 候选的命令与 Skill
+
+本表仅用于 [§3.1.1](#311-paseo-stdio-预览候选) 的预览绑定。首条业务执行后才沿 §5.1–5.2
+授权读取原会话目录。将实际发现与固定映射、当前受控装配取交集，区分仅展示、可调用、空目录
+和读取失败。调用前重验能力 ID、目录修订、来源、参数及权限。Skill 按
+[工程 Spec §11.4](SPEC-agent-infra-M1-engineering-architecture.md#114-原生命令与已安装-skill-边界)
+冻结版本与资源，Hub 包另核 Agent Version 和 Worker Applied。没有可信来源或原生提交方式时拒绝。
+原路径的目录、调用和回执只作对照，即使发行版本相同也不能用于验收候选。
+
+| 固定 Harness | 原会话的命令与效果 | 受控 Skill |
+| --- | --- | --- |
+| Codex 0.153.0 | 对原 thread 核对目录中的 `/compact`、本次手动压缩完成事件与模型事实。M1 拒绝独立的 `/goal`（含带参），保留草稿 | 核对结构化 Skill 选择。已选 Skill 时将 `/goal` 作为参数。当前版本加载显示“未核实”及原因 |
+| Claude Code 2.1.246 | 在原 Query 的目录区分命令与 Skill，核对无参数 `/compact` 的手动压缩完成和对应模型回执 | 仅将能匹配受控只读来源的 Skill 供选择，不以同名斜杠命令替代 |
+| Pi 0.99.0 | 在会话专用 companion 上核对 `/autocompact off` 提交前游标、本次请求及紧邻的原生关闭确认，无模型调用。仅发现的 `/compact` 不可调用 | 核对固定 Skill 路径及原生展开，不启用任意扩展 |
+| OpenCode 1.19.6 | 从内置 `opencode` 的真实目录选择一项可调用命令，核对本次原生操作标识、终态与效果。若为 `/review`，须能关联原生评审结果 | 核对内置入口实际发现的 Skill 来源与原生选择。命令与 Skill 均不得沿用直接或自定义 ACP 的目录、映射及回执 |
+
 ### 5.4 独立验收与实施交接
+
+以下通用条件适用于原绑定和预览候选。模板专属的发现、调用和效果按实际绑定选择对应行。
 
 | 场景 | 通过条件 |
 | --- | --- |
 | 发现与 UI | 固定四模板逐项核对目录、说明、来源/版本、搜索/键盘/输入法/参数/清除与移动布局；目录读取失败区别空目录。真实浏览器使用唯一会话输入框及时间线 |
-| Codex 正向 | 真实 `thread/read` 状态命令、原生压缩及一个确定版本 Skill 各有真实调用与结果；Skill 必含实际工具操作及加载证据。压缩模型/Key/屏障缺口单列未完成，不以只读命令通过抹去 |
+| Codex 原绑定 | 真实 `thread/read` 状态命令、原生压缩及一个确定版本 Skill 各有真实调用与结果；Skill 必含实际工具操作及加载证据。压缩模型/Key/屏障缺口单列未完成，不以只读命令通过抹去 |
 | 有状态命令版本链路 | 受理时冻结的模型/Key/配置与 Native V6、Driver V2、真实模型事实一致；旧 V4、同键异参、配置/Key 变化、跨主体和会话、过期授权及活跃占用在副作用前拒绝。命令超过 metadata 读取期限、HTTP 断开、原 ACK 丢失、停止和重启均回读原操作，不产生第二次压缩 |
 | 参数与变化 | 未知命令、缺参、旧目录、禁用/删除/同名替换包、协议不支持均明确拒绝且零新副作用；普通消息回归，不能静默降级 |
 | 授权与来源 | 两个独立主体、跨 Agent/Conversation/能力 ID 替换、撤权、依赖不可确认、Owner 越权、来源越界均拒绝；个人 HOME 不参与装配，目录/错误/遥测不泄露内容或凭据 |
 | 串行与恢复 | 活跃/等待/unknown 时不发新 Turn；同键重投/异参冲突、受理响应丢失、原生 ACK 后失败、停止竞态、重启和 SSE 重连保持原操作及结果；不重复模型/工具副作用，不提前释放占用 |
-| 其余模板 | Claude/OpenCode/Pi 各按上表真实 SDK/ACP/RPC 路径核对发现、调用、加载/工具及终态；缺口绑定版本、原因、原 owner 与实施 AC，不能以四行 unsupported 结案 |
+| Claude、OpenCode、Pi 原绑定 | 各按 [§5.3](#53-固定官方能力矩阵) 的原 SDK、ACP、RPC 路径核对发现、调用、加载、工具及终态。缺口绑定版本、原因、原 owner 与实施 AC，不能以四行 unsupported 结案 |
+| 四模板 Paseo stdio 预览候选 | 逐模板按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 核对发现、提交与原生命令效果。无可调用命令或无法确认效果时标明原因，本项未通过，禁止转发同名普通消息。显式选择受控 Skill 并带新参数提交，按下文核对加载与调用结果 |
 | Skill Hub 挂载 | 真实控制面完成发布/审核/安装/Agent Version 绑定后，Worker Applied 与 Runtime 目录修订、按需读取和真实工具结果均绑定同一 Skill Version；同步、撤销、升级、回滚、重启和重复提交均保留可回读状态 |
 
 显式 Skill 调用的加载回执验收使用同一浏览器会话。选择一个固定版本并正常调用后，在调用详情核对三种事实、
 原 Execution 的实际加载回执及至少一次同一 Execution 的真实工具结果。刷新后从已持久证据恢复，检查重连
 不会新建 Turn、重复模型或工具调用，也不会把证据缺失显示为通过。
+对预览候选分别核对字节校验、原生接受、实际加载、Turn 终态和同次真实工具结果。缺少原生注入及
+模型发送的可信关联时显示加载“未核实”及原因，保留已确认的调用结果。菜单、模型回复或平台完成
+均不能代签加载、工具执行或外部效果。外部调用按 [§11.2.1](#1121-paseo-stdio-候选验证) 独立核实。
 
 负例覆盖选错或过期版本、跨用户/会话/代次、在途撤销、摘要漂移、历史上下文或调用方同形文本冒用，以及事件
 丢失、Runtime 重启与重连。发送负例分别模拟 `started` 已持久化但出站请求前中断，以及传输中断且缺少
@@ -1878,7 +1925,7 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
 - 标准 MCP/OAuth/PAT 路径按 [§9.1](#91-codex-独立-connection-consumer-profile) 与 [Connection HLD §5.2](HLD-connection-M1.md#52-consumer-与-instance)、[§7](HLD-connection-M1.md#7-mcpapi-调用流程)、[§8](HLD-connection-M1.md#8-幂等与线性化) 和 [§13](HLD-connection-M1.md#13-pilot-验收与成功声明) 验证 token 当前主体/实例、user/application + Agent 选择、工具子进程不可读取、独立撤销、跨实例隔离、幂等和未知不重放；缺 token 不回退 Owner 或共享凭据。profile 明确要求 sender constraint 时另验持有证明，准备层或 token 签发通过不替代真实运行。
 - 可信关联另验同次实际请求/响应、服务端原调用、跨 Execution/attempt 替换、丢响应与只读核实；缺失保持未核实，标准 token 接入不能代签关联。
 - Driver 直接标准 MCP 路径另验固定官方 dynamicTools/server request 的真实等待、受保护 Host 的文件/内存/FD 与诊断拒绝、原安装选择、每次真实发送、结果保存及 ACK；结果保存失败、unknown WRITE 已保存但未核实或 stdio 断连，均不得释放原执行继续推理。覆盖同 UID 工具、旧修订、跨主体/Agent/Sandbox、未知 WRITE、崩溃、撤销与原操作只读恢复，fixture 与真实 Connection/Provider 证据分别记录；通过不外推 native MCP 或其他原生工具。
-- 四个模板的 Connection 验收各自独立，声明点见工程 Spec §13.5.4：Claude 验 SDK 进程内 MCP server 的真实
+- 四个模板的 Connection 验收各自独立，声明点见工程 Spec §13.5.4。原路径的 Claude 验 SDK 进程内 MCP server 的真实
   tool 调用、原生 CLI 子进程环境与配置不含 Connection 材料、unknown WRITE 时原生 owner 被封闭；OpenCode
   与 Pi 验真实固定版本的 loopback bridge（bearer 过期与重放拒绝、无 bearer 拒绝、token 不进原生
   配置或日志，支持的工具子进程不继承 bearer，停用的 shell 在 spawn 前拒绝）。每个模板另验授权前
@@ -1892,6 +1939,35 @@ Connection 结果均须拒绝且不泄漏存在性。同主体不同 Session 也
   provenance、native bearer 泄漏、close/replay/unknown WRITE 和 Linux 负例须在最终
   artifact 上独立验证，不能用 Codex 或 fixture 证据外推。
 - 私有 FD callback、bootstrap 或 recovery 的原执行只按原身份只读核实；保留 unknown 与 fence，无自动重放或改投官方/普通 token 路径。标准 MCP 按自己的获准合同验证。
+
+#### 11.2.1 Paseo stdio 候选验证
+
+[§3.1.1](#311-paseo-stdio-预览候选) 的四个模板各自验证下列条件。复用现有模块和测试入口，
+在相应位置补齐候选用例。离线用例、最终 Linux 镜像验证与真实预览分别记录。
+
+| 归属与测试入口 | 必须验证的结果 |
+| --- | --- |
+| `deploy/ack`、API 与 Worker 的 `preview-candidate-adoption.ts`，`tests/preview-candidate-adoption.test.mjs`、`tests/ack-standard-template-registry.test.mjs` | 拒绝错槽、错误主体、版本漂移、缺失或过期回执、撤下竞态与旧配置复用。核对新绑定和旧会话对照，生产默认及 Claude 正式门禁不变 |
+| `apps/platform-worker/src/session-workload-adapter.test.ts`、`tests/runtime-image-evidence.test.mjs`、`deploy/runtime/paseo` 与 `packages/agent-runtime/src/paseo-pod.ts` | 核对实际 Pod、镜像、固定程序、专用 daemon 及挂载。拒绝工作区替换程序或配置、伪造启动、错误 Provider 和跨会话控制。覆盖独立 PID namespace 下的 companion 核验、旧启动许可与字节流错配 |
+| `apps/agent-runtime-host/src` 的 `configuration`、`standard-mcp-protection`、`standard-mcp-input` 与安装测试 | 最终镜像在目标放置上执行工程 Spec §13.5.4 的 Linux 负例。用非可信工具进程验证直连 socket、重启同一程序、借用或重开协议管道和控制 FD 均不能获得访问。检查配置、环境、日志和进程不可泄密。保护失败时不读材料、不发送 |
+| `packages/agent-runtime/src` 的 `paseo-transport`、`paseo-native-session`、`native-metadata-projection`、`skill-hub-directory` 及同名测试 | 按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 和 [§5.4](#54-独立验收与实施交接) 验证命令与 Skill，拒绝以自定义 ACP 冒充内置入口 |
+| 同目录的 `standard-mcp-client`、`dynamic-connection`、`session-runtime-driver` 及同名测试 | 覆盖授权前拒绝、同会话授权后可用、撤权、安装变更、跨主体、Agent、Connection 或执行替换、伪造及超限帧。注入重复、迟到、断连、丢响应、确认失败和重启，逐次核对实际发送次数、持久事实、封闭与原操作只读恢复 |
+| `apps/web/src/features/conversation/conversation-capability-receipt.test.tsx`、`tests/ack-native-command-readback.test.mjs` | 分开回读操作、加载与业务结果。刷新、重连及重复提交不产生第二次执行。证据缺失不显示为成功 |
+
+预览使用专用测试身份，从员工 Web 逐模板在同一会话执行以下检查。只使用受控只读外部操作。
+
+1. 核对实际部署回执、模板与运行镜像摘要、Provider、原生版本、Session 和真实模型。逐次从
+   Web 提交关联到 API、Worker、Host、SDK、私有 daemon、Harness 与持久事件。每次操作沿自己的 Execution
+   取证，不跨执行拼接。
+2. 命令与 Skill 均按 [§5.3 候选矩阵](#paseo-stdio-候选的命令与-skill) 和
+   [§5.4](#54-独立验收与实施交接) 在原会话验收。
+3. 对真实 Connection 调用核对本次原执行、操作和尝试、发送与确认、同次认证响应的原调用引用，
+   在 Connection 的独立授权下核对原主体、Action、请求摘要和结果。缺证保留未核实。
+   只记录脱敏关联与结论，禁止公开参数、凭据或会话正文。
+4. 刷新、重启 Host 或 daemon 后核对原会话、操作和结果，无重复执行。缺本地许可或已封闭时
+   核对零新发送，远端撤权时核对 Connection 拒绝新操作。撤下候选后，核对新会话选回原路径、
+   已有会话不换绑，原结果可读、未决操作不重放。
+   每项保留失败与待核实记录，不以一个模板的结果推定其他模板或生产已通过。
 
 ### 外部服务验收
 
