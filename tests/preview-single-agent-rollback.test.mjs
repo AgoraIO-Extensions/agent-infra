@@ -6,7 +6,9 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -738,6 +740,219 @@ test("formal p1 rollback uses the bound single Agent stages in both executor for
 					),
 					ordered,
 				);
+			});
+		}
+	}
+});
+
+function observeNativeRollback(t, f) {
+	const bin = join(f.root, "native-bin");
+	const log = f.save("native-trace", "");
+	mkdirSync(bin);
+	const cli = `#!/usr/bin/env node
+const { appendFileSync, readFileSync, statSync } = require("node:fs");
+const { createHash } = require("node:crypto");
+const { basename } = require("node:path");
+const { strict: assert } = require("node:assert");
+const [option, path, ...args] = process.argv.slice(2);
+const fixture = ${JSON.stringify({ kubeconfig: f.target.kubeconfig, clusterUid, namespace, install, rows: f.state.rows, history: f.state.history, log })};
+assert.equal(option, "--kubeconfig");
+assert.equal(path, fixture.kubeconfig);
+const file = statSync(path, { bigint: true });
+const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
+const tool = basename(process.argv[1]);
+let step, output, sql;
+if (tool === "helm") {
+  assert.equal(args[args.indexOf("-n") + 1], fixture.namespace);
+  step = args[0] === "history" ? "history" : args[args.indexOf("--revision") + 1];
+  output = step === "history" ? fixture.history : fixture.rows[step];
+} else if (args.includes("exec")) {
+  step = "withdraw";
+  assert.deepEqual(args.slice(-2), ["-f", "-"]);
+  const bytes = readFileSync(0);
+  sql = bytes.length + ":" + createHash("sha256").update(bytes).digest("hex");
+} else {
+  step = args[args.indexOf("namespace") + 1];
+  const metadata = step === "kube-system" ? { name: step, uid: fixture.clusterUid } :
+    { name: step, uid: fixture.install.namespaceUid, labels: {
+      "agent-infra.agora.io/environment": "p1", "agent-infra.agora.io/bootstrap-id": fixture.install.installationId,
+    } };
+  output = { kind: "Namespace", metadata };
+}
+appendFileSync(fixture.log, JSON.stringify({ step, inode: String(file.ino), digest, mode: Number(file.mode & 0o777n), sql }) + "\\n");
+if (output) console.log(JSON.stringify(output));
+`;
+	for (const file of ["helm", "kubectl"])
+		writeFileSync(join(bin, file), cli, { mode: 0o700 });
+	const path = process.env.PATH;
+	process.env.PATH = `${bin}:${path}`;
+	t.after(() => {
+		process.env.PATH = path;
+	});
+	return () =>
+		readFileSync(log, "utf8")
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+}
+
+test("formal p1 rollback keeps the original private kubeconfig across approval and native subprocesses", async (t) => {
+	for (const archive of [false, true]) {
+		for (const change of [
+			"unchanged",
+			"overwritten",
+			"replaced",
+			"before approval",
+			"approval failure",
+		]) {
+			await t.test(`${archive ? "archive" : "checkout"} ${change}`, (tt) => {
+				const f = fixture(tt);
+				const source = prepareRollbackExecutor(
+					join(f.root, "executor"),
+					archive,
+				);
+				const observations = observeNativeRollback(tt, f);
+				const { kubeconfig } = f.target;
+				const original = readFileSync(kubeconfig);
+				const identity = {
+					inode: String(statSync(kubeconfig, { bigint: true }).ino),
+					digest: hash(original),
+					mode: 0o600,
+				};
+				const trace = [];
+				const reads = ["kube-system", namespace, "10", "history", "11"];
+				const commit = "a".repeat(40);
+				let result;
+				let failure;
+				try {
+					result = deployRollback(
+						{
+							...f.target,
+							chart: source.chart,
+							productionHosts: [],
+							approval: { deploymentCommit: commit, fromRevision: "11" },
+						},
+						[revision],
+						{
+							executorEnvironment: source.env,
+							confirm: () => true,
+							run: (tool, args, options) => {
+								const ok = (stdout = "") => ({ status: 0, stdout });
+								if (tool === "kubectl") {
+									if (args.includes("kube-system")) return ok(clusterUid);
+									if (args.includes("ingress")) return ok('{"items":[]}');
+									return ok(
+										JSON.stringify({
+											metadata: {
+												uid: install.namespaceUid,
+												labels: {
+													"agent-infra.agora.io/environment": "p1",
+													[bootstrap]: install.installationId,
+												},
+											},
+										}),
+									);
+								}
+								if (tool === "helm") {
+									if (args[2] === "history")
+										return ok(JSON.stringify(f.state.history));
+									if (args[3] === "manifest") return ok("kind: Deployment\n");
+									if (args[3] === "values") return ok("{}");
+									trace.push(args[2]);
+									return ok();
+								}
+								switch (args[0].split("/").at(-1)) {
+									case "preview-slot-writer.ts":
+										trace.push(args[1]);
+										return ok(args[1] === "changing" ? "42\n" : "");
+									case "networkpolicy-gate.mjs":
+										return ok();
+									case "template-publication-deploy.ts":
+										if (change === "before approval")
+											writeFileSync(kubeconfig, "synthetic-replacement");
+										return ok("[]");
+									case "deploy-gate.mjs":
+										trace.push("approval");
+										assert.equal(options.env.PLANNED_HELM_COMMIT, commit);
+										assert.deepEqual(
+											observations(),
+											reads.map((step) => ({ step, ...identity })),
+										);
+										if (
+											change === "overwritten" ||
+											change === "approval failure"
+										)
+											writeFileSync(kubeconfig, "synthetic-replacement");
+										if (change === "replaced")
+											renameSync(
+												f.save("replacement", original.toString("utf8")),
+												kubeconfig,
+											);
+										return change === "approval failure"
+											? { status: 7, stdout: canary }
+											: ok();
+									default:
+										assert.fail("unexpected rollback command");
+								}
+							},
+						},
+					);
+				} catch (error) {
+					failure = error;
+				}
+				const seen = observations();
+				const writes = seen.filter(({ step }) => step === "withdraw");
+				const valid = change === "unchanged";
+				assert.equal(writes.length, Number(valid));
+				if (valid) {
+					assert.ifError(failure);
+					assert.deepEqual(result, {
+						checkOnly: false,
+						targetRevision: revision,
+						currentRevision: 11,
+					});
+					assert.deepEqual(trace, [
+						"changing",
+						"approval",
+						"rollback",
+						"test",
+						"reconcile",
+					]);
+					assert.deepEqual(
+						seen,
+						[...reads, ...reads, "kube-system", namespace]
+							.map((step) => ({ step, ...identity }))
+							.concat([
+								{
+									step: "withdraw",
+									...identity,
+									sql: `${sql.length}:${hash(sql)}`,
+								},
+							]),
+					);
+				} else {
+					assert.equal(
+						failure?.message,
+						change === "approval failure"
+							? "DEPLOY_ROLLBACK_APPROVAL_CHANGED"
+							: "DEPLOY_ROLLBACK_PREVIEW_KUBECONFIG_UNVERIFIED",
+					);
+					assert.equal(failure?.exitCode, 2);
+					assert.doesNotMatch(
+						String(failure?.stack),
+						/SYNTHETIC_PRIVATE_DO_NOT_OUTPUT|synthetic-replacement/u,
+					);
+					assert.deepEqual(
+						seen,
+						reads.map((step) => ({ step, ...identity })),
+					);
+					assert.deepEqual(
+						trace,
+						change === "before approval"
+							? ["changing"]
+							: ["changing", "approval"],
+					);
+				}
 			});
 		}
 	}

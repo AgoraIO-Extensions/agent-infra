@@ -13,7 +13,8 @@ Helm rollback 保留 `--wait --timeout 15m --history-max 10`，Helm test 保留 
 p1 先取得变更标记，再用相同版本执行 reconcile。回滚和 reconcile 同时失败时保留首个错误。
 
 网络及批准复查沿用固定部署仓库的 `networkpolicy-gate.mjs` 与 `deploy-gate.mjs`。p1 使用受保护派单的
-`runPreviewSingleAgentRollback` 检查选定 revision 并在批准后撤权，沿用同一安装和 kubeconfig。
+`runPreviewSingleAgentRollback` 检查选定 revision 并在批准后撤权。首次读取时固定私有 kubeconfig 的
+文件身份和原字节，批准前后及每次使用前复核。发现变化即停止，预览状态恢复同样须使用原配置。
 兼容 SQL 仅通过私有标准输入完整传递一次。撤权结果未知时停止且不再执行 Helm。其他环境继续使用固定部署仓库的
 `single-agent-release-deploy.mjs`。p1 的来源核对见 [p1 回滚执行器来源核对](PREVIEW-ROLLBACK-SOURCE.md)。
 发布计划、发布检查和 p1 状态仍由受保护入口处理。保留 v0.1.7 历史兼容及其

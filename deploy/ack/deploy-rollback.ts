@@ -6,6 +6,7 @@ import { prepareRollback } from "./deploy-rollback-preflight.ts";
 import { verifyPreviewRollbackSource } from "./preview-rollback-source.ts";
 import { runPreviewSingleAgentRollback } from "./preview-single-agent-rollback.ts";
 import { previewNamespace } from "./preview-slot.ts";
+import { readRegular } from "./single-agent-input.ts";
 
 type Target = {
 	environment: string;
@@ -42,6 +43,11 @@ export class RollbackError extends Error {
 	}
 }
 
+function checkPreviewKubeconfig<T>(read: () => T): T {
+	try { return read(); }
+	catch { throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_KUBECONFIG_UNVERIFIED"); }
+}
+
 const withoutTrailingNewlines = (text: string) => text.replace(/\n+$/u, "");
 
 /** Check or execute one rollback against an already bound installation and source. */
@@ -61,9 +67,15 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 	if (source) target = { ...target, installation: { ...target.installation }, approval: target.approval && { ...target.approval } };
 	const { installation } = target;
 	const chart = source?.chart ?? target.chart;
+	const boundKubeconfig = source && checkPreviewKubeconfig(() => readRegular(kubeconfig, true));
+	const confirmKubeconfig = () => { if (boundKubeconfig) checkPreviewKubeconfig(boundKubeconfig.confirm); };
+	const run: Operations["run"] = (...request) => {
+		confirmKubeconfig();
+		return io.run(...request);
+	};
 	const location = ["-n", helmHistoryNamespace];
-	const helm = (...args: string[]) => io.run("helm", ["--kubeconfig", kubeconfig, ...args]);
-	const kubectl = (...args: string[]) => io.run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
+	const helm = (...args: string[]) => run("helm", ["--kubeconfig", kubeconfig, ...args]);
+	const kubectl = (...args: string[]) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
 		AGENT_INFRA_CHART_DIR: chart,
@@ -71,7 +83,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 	};
 	const script = (name: string) => join(target.deploymentRoot, "scripts", name);
 	const node = (args: string[], overrides?: NodeJS.ProcessEnv, artifact?: true) =>
-		io.run("node", args, { env: { ...env, ...overrides }, ...(artifact && { artifact }) });
+		run("node", args, { env: { ...env, ...overrides }, ...(artifact && { artifact }) });
 	const required = (result: CommandResult, code: string, preserveStatus = false) => {
 		if (result.status !== 0) throw new RollbackError(code, preserveStatus ? result.status : 2);
 		return result.stdout;
@@ -140,19 +152,22 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 				return;
 			}
 			protectedSource(source.confirm);
-			let sourceFailure: RollbackError | undefined;
+			confirmKubeconfig();
+			let protectionFailure: unknown;
 			const result = runPreviewSingleAgentRollback(target, { phase, revision: targetRevision }, (command, args, options) => {
-				if (options.input !== undefined) {
-					try { source.confirmSql(options.input); }
-					catch (cause) {
-						sourceFailure = sourceError(cause);
-						throw sourceFailure;
-					}
+				try {
+					const { input } = options;
+					if (input !== undefined) protectedSource(() => source.confirmSql(input));
+					confirmKubeconfig();
+				} catch (error) {
+					protectionFailure = error;
+					throw error;
 				}
 				return io.singleAgentStart ? io.singleAgentStart(command, args, options) : spawnSync(command, args, options);
 			});
-			if (sourceFailure) throw sourceFailure;
+			if (protectionFailure) throw protectionFailure;
 			if (result.status !== 0) throw new RollbackError(code, result.status, { cause: new Error(result.errorCode) });
+			confirmKubeconfig();
 		};
 		singleAgent("rollback-check", "DEPLOY_ROLLBACK_AGENT_CHECK_FAILED");
 		const currentValues = stage("current-values.json", required(helm("get", "values", release, ...location, "-o", "json"), "DEPLOY_ROLLBACK_CURRENT_VALUES_UNREADABLE", true));
@@ -166,6 +181,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 				if ((target.approval.fromRevision ?? from) !== from) throw new RollbackError("DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED");
 				required(node([script("deploy-gate.mjs"), "--env", environment, "--rollback-from", from],
 					{ PLANNED_HELM_COMMIT: target.approval.deploymentCommit }), "DEPLOY_ROLLBACK_APPROVAL_CHANGED");
+				confirmKubeconfig();
 			}
 			singleAgent("rollback", "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED");
 			required(helm("rollback", release, targetRevision, ...location, "--wait", "--timeout", "15m", "--history-max", "10"), "DEPLOY_ROLLBACK_HELM_FAILED", true);

@@ -39,6 +39,7 @@ function fixture(t, archive, additionalFiles) {
 		chart: source.chart,
 		kubeconfig: join(base, "kubeconfig"),
 	};
+	writeFileSync(target.kubeconfig, "{}", { mode: 0o600 });
 	const trace = [];
 	const check = (
 		args = ["19", "--check"],
