@@ -27,7 +27,10 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 	const binding = options.binding;
 	const stdio = "driver" in binding ? binding : undefined;
 	const stdioIdentity = stdio && paseoStdioCandidateIdentityV1(stdio);
-	const identity = stdioIdentity ?? claudePaseoScopeIdentityV1(binding);
+	const identity =
+		"driver" in binding
+			? paseoStdioCandidateIdentityV1(binding)
+			: claudePaseoScopeIdentityV1(binding);
 	const process = randomUUID();
 	return async ({ agentId, actorId, principalKind, operation, session }) => {
 		const target = binding.target;
