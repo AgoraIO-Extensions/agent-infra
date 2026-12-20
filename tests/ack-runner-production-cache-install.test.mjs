@@ -163,6 +163,8 @@ const kinds = Object.fromEntries(
 	Object.entries(approved).map(([key, obj]) => [obj.kind, key]),
 );
 
+const selection = { publishedPrefix: "published.fixture.invalid/platform" };
+
 function harness(
 	t,
 	mode,
@@ -200,9 +202,17 @@ function harness(
 		},
 	});
 	if (
-		["reinstall", "foreign-grant", "withdraw-fails", "foreign-policy"].includes(
-			mode,
-		)
+		[
+			"reinstall",
+			"foreign-grant",
+			"withdraw-fails",
+			"foreign-policy",
+			"legacy-only",
+			"render-rejected",
+			"uid-changed-during-render",
+			"history-changed-during-render",
+			"source-changed-during-render",
+		].includes(mode)
 	) {
 		installed.set("grant", stored("grant", oldGrant));
 		for (const key of ["config", "policy", "binding", "role"])
@@ -238,31 +248,44 @@ function harness(
 				app: "/synthetic/environment",
 				work: chart,
 				kubeconfig: "/synthetic/verified-context",
+				selection,
 				installer,
 				workload: {
-					renderProductionWorkloadCandidate(input) {
-						trace.push("render");
-						assert.equal(input.installer, installer);
-						assert.equal(input.app, "/synthetic/environment");
-						assert.equal(input.work, chart);
-						assert.equal(input.kubeconfig, "/synthetic/verified-context");
-						assert.equal(input.namespaceUid, releaseUid);
-						assert.equal(input.serverVersion, "v1.36.1");
-						return {
-							objects: target,
-							requireUnchanged() {
-								renderedChecks += 1;
-								trace.push("rendered-source-check");
-								if (
-									(mode === "source-changed-before-grant" &&
-										renderedChecks === 2) ||
-									(mode === "source-changed-after-grant" &&
-										renderedChecks === 3)
-								)
-									throw new Error("RENDERER_SOURCE_CHANGED");
-							},
-						};
+					renderProductionWorkloadCandidate() {
+						trace.push("legacy-render");
+						assert.fail("the legacy candidate must never run");
 					},
+					...(mode !== "legacy-only" && {
+						async renderSelectedProductionWorkloadCandidate(input) {
+							trace.push("render-start");
+							await Promise.resolve();
+							trace.push("render");
+							if (mode === "render-rejected")
+								throw Error("RENDERER_SOURCE_REJECTED");
+							assert.equal(Object.hasOwn(input, "installer"), false);
+							assert.deepEqual(input.selection, selection);
+							assert.equal(input.app, "/synthetic/environment");
+							assert.equal(input.work, chart);
+							assert.equal(input.kubeconfig, "/synthetic/verified-context");
+							assert.equal(input.namespaceUid, releaseUid);
+							assert.equal(input.serverVersion, "v1.36.1");
+							return {
+								objects: target,
+								requireUnchanged() {
+									renderedChecks += 1;
+									trace.push("rendered-source-check");
+									if (
+										(mode === "source-changed-before-grant" &&
+											renderedChecks === 2) ||
+										mode === "source-changed-during-render" ||
+										(mode === "source-changed-after-grant" &&
+											renderedChecks === 3)
+									)
+										throw new Error("RENDERER_SOURCE_CHANGED");
+								},
+							};
+						},
+					}),
 				},
 			};
 		},
@@ -282,7 +305,10 @@ function harness(
 				trace.push("history");
 				if (mode === "invalid-history")
 					return json([{ status: "pending-upgrade", revision: 9 }]);
-				if (mode === "history-changed-after-grant" && historyReads === 4)
+				if (
+					(mode === "history-changed-during-render" && historyReads === 2) ||
+					(mode === "history-changed-after-grant" && historyReads === 4)
+				)
 					return json([{ status: "deployed", revision: 11 }]);
 				return json([
 					{ status: "failed", revision: 7 },
@@ -403,7 +429,8 @@ function harness(
 					trace.push("uid");
 					uidReads += 1;
 					return result(
-						(mode === "uid-changed-before-grant" && uidReads === 3) ||
+						(mode === "uid-changed-during-render" && uidReads === 2) ||
+							(mode === "uid-changed-before-grant" && uidReads === 3) ||
 							(mode === "uid-changed-after-grant" && uidReads === 4)
 							? "other-uid"
 							: releaseUid,
@@ -558,6 +585,7 @@ test("the installer authorizes the target plus every retained revision using the
 				"manifest-7",
 				"manifest-9",
 				"server-version",
+				"render-start",
 				"render",
 				"uid",
 				"history",
@@ -588,6 +616,30 @@ test("the installer authorizes the target plus every retained revision using the
 				"history",
 				"rendered-source-check",
 			]);
+		});
+	}
+});
+
+test("selected candidate failure or drift leaves the existing cache authorization in place", async (t) => {
+	for (const [mode, last] of Object.entries({
+		"legacy-only": "server-version",
+		"render-rejected": "render",
+		"uid-changed-during-render": "uid",
+		"history-changed-during-render": "history",
+		"source-changed-during-render": "rendered-source-check",
+	})) {
+		await t.test(mode, async (t) => {
+			const { lane, io, trace, installed } = harness(t, mode);
+			await assert.rejects(installProductionImageCacheAccess(lane, io));
+			assert.equal(trace.at(-1), last);
+			assert.equal(trace.includes("render-start"), mode !== "legacy-only");
+			assert.ok(!trace.includes("legacy-render"));
+			assert.ok(
+				!trace.some((event) =>
+					/^(withdraw|create|replace|probe|read-grant)/u.test(event),
+				),
+			);
+			assert.equal(installed.get("grant").metadata.uid, oldGrant);
 		});
 	}
 });

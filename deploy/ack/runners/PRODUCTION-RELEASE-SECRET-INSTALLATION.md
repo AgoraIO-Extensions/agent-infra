@@ -2,7 +2,8 @@
 
 原 runner 安装者在绑定 Kubernetes API 端点和安装身份后调用
 [installProductionReleaseSecrets](install-production-release-secrets.ts)。调用侧从受保护的部署数据提供集群 UID、
-批准的 Secret 清单和注册表读取名称，并使用核验过的 App 安装器渲染候选。
+批准的 Secret 清单、注册表读取名称、部署根和已选生产发布的输入。步骤等待核验过的 App 安装器
+用 `renderSelectedValues` 按正常发布模式渲染，再复查两个 namespace UID 和受保护输入，随后将生成值传给 Helm。
 
 安装器核对生产工作负载 namespace 和专用 Helm 历史 namespace。它将候选与所有留存 revision 中批准的
 Secret 投影为名称、类型、不可变和保留属性。Evaluation Secret 沿用现有契约核对候选、历史与现有对象。

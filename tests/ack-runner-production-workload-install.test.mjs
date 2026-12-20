@@ -71,6 +71,8 @@ const denialTargets = {
 const ok = (stdout = "") => ({ stdout, stderr: "", status: 0 });
 const denied = (stderr) => ({ stdout: "", stderr, status: 1 });
 
+const selection = { publishedPrefix: "published.fixture.invalid/platform" };
+
 function harness(mode, { createResponse = "normal", diagnostic } = {}) {
 	const attemptKey = "agent-infra.agora.io/workload-grant-attempt";
 	const bindingFor = (bindingUid, resourceVersion, namespaceUid = uid) => ({
@@ -106,7 +108,15 @@ function harness(mode, { createResponse = "normal", diagnostic } = {}) {
 	let grant =
 		mode === "foreign-binding"
 			? bindingFor("old", "22", "other")
-			: ["reinstall", "withdraw-fails", "foreign-role"].includes(mode)
+			: [
+						"reinstall",
+						"withdraw-fails",
+						"foreign-role",
+						"legacy-only",
+						"adoption-rejected",
+						"uid-changed-during-adoption",
+						"source-changed-during-adoption",
+					].includes(mode)
 				? bindingFor("old", "22")
 				: undefined;
 	const trace = [];
@@ -131,35 +141,45 @@ function harness(mode, { createResponse = "normal", diagnostic } = {}) {
 				app: "/synthetic/app",
 				work: "/synthetic/private-work",
 				kubeconfig: "/synthetic/verified-context",
+				selection,
 				installer,
 				workload: {
-					prepareProductionWorkloadAdoption(input) {
-						trace.push("adopt");
-						assert.deepEqual(input, {
-							app: "/synthetic/app",
-							work: "/synthetic/private-work",
-							kubeconfig: "/synthetic/verified-context",
-							installer,
-							serverVersion: "v1.36.1",
-							namespaceUid: uid,
-						});
-						if (mode === "adoption-rejected")
-							throw new Error("PROTECTED_ADOPTION_REJECTED");
-						return {
-							objects: data,
-							workerAnnotationExpression: expression,
-							workerAnnotationVariable: variable,
-							requireUnchanged() {
-								adoptionChecks += 1;
-								trace.push("adoption-check");
-								if (
-									(mode === "changed-before-grant" && adoptionChecks === 2) ||
-									(mode === "changed-after-grant" && adoptionChecks === 3)
-								)
-									throw new Error("PROTECTED_ADOPTION_CHANGED");
-							},
-						};
+					prepareProductionWorkloadAdoption() {
+						trace.push("legacy-adoption");
+						assert.fail("the legacy adoption must never run");
 					},
+					...(mode !== "legacy-only" && {
+						async prepareSelectedProductionWorkloadAdoption(input) {
+							trace.push("adopt-start");
+							await Promise.resolve();
+							trace.push("adopt");
+							assert.deepEqual(input, {
+								app: "/synthetic/app",
+								work: "/synthetic/private-work",
+								kubeconfig: "/synthetic/verified-context",
+								selection,
+								serverVersion: "v1.36.1",
+								namespaceUid: uid,
+							});
+							if (mode === "adoption-rejected")
+								throw new Error("PROTECTED_ADOPTION_REJECTED");
+							return {
+								objects: data,
+								workerAnnotationExpression: expression,
+								workerAnnotationVariable: variable,
+								requireUnchanged() {
+									adoptionChecks += 1;
+									trace.push("adoption-check");
+									if (
+										mode === "source-changed-during-adoption" ||
+										(mode === "changed-before-grant" && adoptionChecks === 2) ||
+										(mode === "changed-after-grant" && adoptionChecks === 3)
+									)
+										throw new Error("PROTECTED_ADOPTION_CHANGED");
+								},
+							};
+						},
+					}),
 				},
 			};
 		},
@@ -173,11 +193,12 @@ function harness(mode, { createResponse = "normal", diagnostic } = {}) {
 				namespaceReads += 1;
 				if (mode === "namespace-absent") return ok();
 				if (
-					(mode === "uid-before-grant" && namespaceReads === 2) ||
-					(mode === "uid-after-grant" && namespaceReads === 3)
+					(mode === "uid-changed-during-adoption" && namespaceReads === 2) ||
+					(mode === "uid-before-grant" && namespaceReads === 3) ||
+					(mode === "uid-after-grant" && namespaceReads === 4)
 				)
 					return ok("replacement");
-				if (mode === "read-failed-after-grant" && namespaceReads === 3)
+				if (mode === "read-failed-after-grant" && namespaceReads === 4)
 					return denied("fixture read unavailable");
 				return ok(uid);
 			}
@@ -414,7 +435,9 @@ test("authorizes fixed workloads only after a protected render, five exact denia
 				"source",
 				"uid",
 				"version",
+				"adopt-start",
 				"adopt",
+				"uid",
 				"adoption-check",
 				"binding",
 				...(mode === "reinstall" ? ["withdraw-old"] : []),
@@ -435,6 +458,29 @@ test("authorizes fixed workloads only after a protected render, five exact denia
 				"uid",
 				"adoption-check",
 			]);
+		});
+	}
+});
+
+test("selected adoption failure or drift leaves the existing workload authorization in place", async (t) => {
+	for (const [mode, last] of Object.entries({
+		"legacy-only": "version",
+		"adoption-rejected": "adopt",
+		"uid-changed-during-adoption": "uid",
+		"source-changed-during-adoption": "adoption-check",
+	})) {
+		await t.test(mode, async () => {
+			const { io, trace, grant } = harness(mode);
+			await assert.rejects(installProductionWorkloads(io));
+			assert.equal(trace.at(-1), last);
+			assert.equal(trace.includes("adopt-start"), mode !== "legacy-only");
+			assert.ok(!trace.includes("legacy-adoption"));
+			assert.ok(
+				!trace.some((event) =>
+					/^(binding|withdraw|apply|probe|grant)/u.test(event),
+				),
+			);
+			assert.equal(grant().metadata.uid, "old");
 		});
 	}
 });
