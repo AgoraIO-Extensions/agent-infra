@@ -96,7 +96,10 @@ type LegacyTarget = {
 };
 type CapacityResults = ReturnType<typeof readRetainedCapacityResults>;
 
-function reusableLegacyCapacity(target: LegacyTarget, selectedSource: string, { profiles, readEvidence }: CapacityResults) {
+export function reusableLegacyCapacity(
+	target: LegacyTarget, selectedSource: string, { profiles, readEvidence }: CapacityResults,
+	validate = validateCapacityBindings,
+) {
 	const { binding, resourceConfigurationHash, sessionCompute, policy } = target;
 	const matches = profiles.filter(profile => profile?.imageDigest === binding.imageDigest &&
 		profile.resourceProfileRef === policy.resourceProfileRef && profile.resourceConfigurationHash === resourceConfigurationHash);
@@ -105,8 +108,8 @@ function reusableLegacyCapacity(target: LegacyTarget, selectedSource: string, { 
 	try {
 		const bytes = readEvidence(profile.conformanceEvidenceHash);
 		if (!bytes) return false;
-		if (sessionCompute === "eci" && !/^eci-[a-z0-9]{1,64}$/u.test(JSON.parse(bytes.toString("utf8")).computeInstanceId ?? "")) return false;
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding],
+		if (sessionCompute === "eci" && !/^eci-[a-z0-9]{1,64}$/u.test(JSON.parse(Buffer.from(bytes).toString("utf8")).computeInstanceId ?? "")) return false;
+		validate([{ source: { kind: "standard", templateId: binding.templateId } }], [binding],
 			{ ...policy, sourceSha: selectedSource }, profiles, new Map([[binding.imageDigest, bytes]]), sessionCompute);
 		return true;
 	} catch {

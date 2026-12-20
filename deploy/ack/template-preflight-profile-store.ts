@@ -5,10 +5,11 @@ import { isDeepStrictEqual } from "node:util";
 import type { templateValidationCandidateV1Schema, templateValidationContextV1Schema,
 	templateValidationWindowCoversV1, TemplateValidationContextV1 } from "../../packages/model-catalog/src/template-readiness.ts";
 import { parseWorkloadExecutionCapacityV1, type WorkloadExecutionCapacityV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
 import { profileKey } from "./preflight-results.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { protectedEvidenceFiles } from "./production-template-measurement.ts";
-import { readRetainedCapacityResults, selectRetainedCapacityMeasurements } from "./retained-capacity.ts";
+import { readRetainedCapacityResults, reusableLegacyCapacity, type selectRetainedCapacityMeasurements } from "./retained-capacity.ts";
 import { hasRetainedSdkCapacity, parseRetainedSdkMeasurements, retainedSdkCandidateEvidencePath, retainedSdkValidationEvidencePath,
 	type RetainedSdkCapacityAuthority, type RetainedSdkOriginals } from "./retained-sdk-capacity.ts";
 import type { validateCapacityBindings } from "./workload-capacity.ts";
@@ -26,13 +27,15 @@ type Measurement = {
 	validation: Uint8Array; candidate: Uint8Array;
 };
 type Item = { target: Target; result: Measurement };
+type Compute = { agent: "eci" | "acs"; session: "eci" | "acs" };
 type Authority = Omit<RetainedSdkCapacityAuthority, "originals"> & Pick<RetainedSdkOriginals, "originals">;
 type App = {
 	templateValidationCandidateV1Schema: typeof templateValidationCandidateV1Schema;
 	templateValidationContextV1Schema: typeof templateValidationContextV1Schema;
 	templateValidationWindowCoversV1: typeof templateValidationWindowCoversV1;
 	readTemplateValidationAdoptionInputs(input: { schemaVersion: 1; sourceSha: string; minValidityMs: number; templates: object[] },
-		context: TemplateValidationContextV1): Promise<{ templateId: string; candidateBytes: Uint8Array; preflightBytes: Uint8Array }[]>;
+		context: TemplateValidationContextV1, codexTrial?: boolean, acs?: boolean):
+		Promise<{ templateId: string; candidateBytes: Uint8Array; preflightBytes: Uint8Array }[]>;
 	assertTemplateCapacityExecution(measured: unknown, preflight: unknown, expected: ReturnType<typeof jobExpected>, source: string): void;
 	assertTemplateCapacityReceipt(measured: unknown, preflight: unknown, expected: ReturnType<typeof jobExpected>, source: string,
 		compute: "eci" | "acs", policy: Target["policy"]): void;
@@ -41,13 +44,14 @@ type App = {
 type StoreInput = {
 	root: string; sourceSha: string; releaseScoped: boolean; context: TemplateValidationContextV1;
 	app: App; authority?: Authority; measurementRoot: string;
-} & ({ mode: "current"; entries: readonly Item[] } |
+} & ({ mode: "current"; entries: readonly Item[]; compute?: Compute } |
 	{ mode: "retained"; entries: readonly [Item]; sameInstallation: boolean; forceLegacy?: boolean;
-		explicitCompute?: boolean; replacePlanned?: boolean });
+		explicitCompute?: boolean; replacePlanned?: boolean; requiresHistoricalOriginal?: boolean });
 
 const sourcePattern = /^[a-f0-9]{40}$/u;
 const hashPattern = /^[a-f0-9]{64}$/u;
 const templates = new Set(["codex", "claude", "opencode", "pi"]);
+const sdk = "paseo-sdk-pod";
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + "\n");
 const json = (value: Uint8Array) => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(value));
@@ -182,10 +186,24 @@ function verifyRow(item: Item, input: StoreInput, measurementRoot: string, at: n
 
 type Verified = ReturnType<typeof verifyRow>;
 async function qualify(input: StoreInput, root: string, at: number) {
-	const ids = input.entries.map(item => item.target.binding.templateId);
-	requireStore(input.mode === "retained" ? input.entries.length === 1 && typeof input.sameInstallation === "boolean" :
-		ids.length === templates.size && new Set(ids).size === templates.size && ids.every(id => templates.has(id)),
-		"PREFLIGHT_PROFILE_BATCH_INVALID");
+	const batch = "PREFLIGHT_PROFILE_BATCH_INVALID";
+	const compute = input.mode === "current" ? input.compute : undefined;
+	if (input.mode === "retained") {
+		requireStore(input.entries.length === 1 && typeof input.sameInstallation === "boolean" &&
+			(input.requiresHistoricalOriginal === undefined || typeof input.requiresHistoricalOriginal === "boolean") &&
+			(!("compute" in input) || input.compute === undefined), batch);
+	} else if (compute !== undefined) {
+		const target = input.entries[0]?.target;
+		requireStore(compute && (compute.agent === "eci" || compute.agent === "acs") &&
+			(compute.session === "eci" || compute.session === "acs") && (compute.agent === "acs" || compute.session === "acs") &&
+			input.entries.length === 1 && target?.binding.templateId === "codex" && target.binding.transport === sdk &&
+			target.sessionCompute === compute.session && (target.policy.sessionRuntimePlacement?.compute ?? "eci") === compute.session &&
+			(!target.compute || isDeepStrictEqual(target.compute, compute)) &&
+			(target.sourceSha === undefined || target.binding.imageDigest === target.releaseBinding?.imageDigest), batch);
+	} else {
+		const ids = input.entries.map(item => item.target.binding.templateId);
+		requireStore(ids.length === templates.size && new Set(ids).size === templates.size && ids.every(id => templates.has(id)), batch);
+	}
 	let rows: Verified[];
 	try {
 		rows = input.entries.map(item => verifyRow(item, input, root, at));
@@ -199,7 +217,7 @@ async function qualify(input: StoreInput, root: string, at: number) {
 			files = await input.app.readTemplateValidationAdoptionInputs({
 				schemaVersion: 1, sourceSha: input.sourceSha, minValidityMs: 300_000, templates: rows.map(row =>
 					Object.fromEntries(Object.entries(row.expected).filter(([, value]) => value !== undefined))),
-			}, input.context);
+			}, input.context, false, compute !== undefined);
 		} catch {
 			throw new ProfileStoreError("TEMPLATE_VALIDATION_REJECTED");
 		}
@@ -244,6 +262,7 @@ function writeProfiles(input: StoreInput, rows: Verified[], root: string, at: nu
 		const bytes = capacity(hash);
 		return bytes && Buffer.from(bytes);
 	} };
+	const sdkEvidence = authority && { ...authority, measurements: records };
 	const writtenTargets: Profile[] = [];
 	const handoff: { templateId: string; candidate: Buffer; validation: Buffer }[] = [];
 	for (const fresh of rows) {
@@ -252,8 +271,15 @@ function writeProfiles(input: StoreInput, rows: Verified[], root: string, at: nu
 		writtenTargets.push(profile);
 		const index = profiles.findIndex(row => sameProfileKey(row, profile));
 		const original = authority?.originals.find(row => sameProfileKey(row.profile, profile));
+		const drift = "RETAINED_SDK_CAPACITY_INPUT_DRIFT";
+		if (input.mode === "retained" && input.requiresHistoricalOriginal) requireStore(original, drift);
+		if (target.sourceSha !== undefined) requireStore(target.binding.templateId === "codex" &&
+			target.binding.transport === sdk && matchesTemplateDriverProtocol(target.binding) &&
+			target.releaseBinding?.templateId === "codex" && target.releaseBinding.transport === sdk &&
+			matchesTemplateDriverProtocol(target.releaseBinding) && target.compute?.agent === "eci" &&
+			target.compute.session === target.sessionCompute &&
+			(target.policy.sessionRuntimePlacement?.compute ?? "eci") === target.sessionCompute, drift);
 		if (original) {
-			const drift = "RETAINED_SDK_CAPACITY_INPUT_DRIFT";
 			requireStore(input.mode === "retained" && authority && target.sourceSha !== undefined &&
 				target.binding.imageDigest !== target.releaseBinding.imageDigest, drift);
 			const candidateHash = digest(candidate);
@@ -278,13 +304,14 @@ function writeProfiles(input: StoreInput, rows: Verified[], root: string, at: nu
 			}), drift);
 			continue;
 		}
-		if (target.sourceSha !== undefined && target.binding.imageDigest !== target.releaseBinding.imageDigest)
-			requireStore(false, "RETAINED_SDK_CAPACITY_INPUT_DRIFT");
 		const forced = input.mode === "current" || input.explicitCompute || input.replacePlanned ||
 			(input.forceLegacy && target.sourceSha === undefined);
-		if (index !== -1 && !forced && input.mode === "retained" && selectRetainedCapacityMeasurements({
-			targets: [target], results, selectedSource: sourceSha, sameInstallation: input.sameInstallation, sdkAuthority: authority,
-		}).length === 0) continue;
+		if (index !== -1 && !forced && input.mode === "retained" && input.sameInstallation) {
+			const reusable = target.sourceSha === undefined
+				? reusableLegacyCapacity(target, sourceSha, results, input.app.validateCapacityBindings)
+				: hasRetainedSdkCapacity(target, profiles, capacity, sdkEvidence);
+			if (reusable) continue;
+		}
 		if (index === -1) profiles.push(profile);
 		else {
 			requireStore(!records.some(record => record.originalEvidenceHash === profiles[index]!.conformanceEvidenceHash),
@@ -292,6 +319,8 @@ function writeProfiles(input: StoreInput, rows: Verified[], root: string, at: nu
 			profiles[index] = profile;
 		}
 		add(capacityKey(profile.conformanceEvidenceHash), profile.conformanceEvidenceHash, bytes);
+		if (input.mode === "retained" && target.sourceSha !== undefined)
+			requireStore(hasRetainedSdkCapacity(target, profiles, capacity, sdkEvidence), drift);
 		if (input.mode === "current") {
 			const accepted = json(candidate);
 			requireStore(input.app.templateValidationWindowCoversV1(accepted, at) && accepted.validUntil > at + 60_000,
@@ -320,6 +349,7 @@ function writeProfiles(input: StoreInput, rows: Verified[], root: string, at: nu
 /** Called under the existing production execution lease, once per successful retained result or once for the current batch. */
 export async function storeTemplatePreflightProfiles(input: StoreInput) {
 	try {
+		requireStore(input.mode === "current" || input.mode === "retained", "PREFLIGHT_PROFILE_BATCH_INVALID");
 		requireStore(sourcePattern.test(input.sourceSha) && input.app.templateValidationContextV1Schema.safeParse(input.context).success &&
 			input.context.sourceCommit === input.sourceSha && typeof input.releaseScoped === "boolean", "PREFLIGHT_PROFILE_BATCH_INVALID");
 		const root = canonicalRoot(input.root);

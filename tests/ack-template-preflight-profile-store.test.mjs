@@ -327,6 +327,49 @@ for (const releaseScoped of [false, true]) {
 	});
 }
 
+test("current compute proof selects the Codex SDK batch and the App's ACS adoption mode", async (t) => {
+	const f = fixture(t, true);
+	const row = measured(f, "codex", {
+		sdk: true,
+		selectedDigest: "1",
+		session: "acs",
+	});
+	const compute = { agent: "eci", session: "acs" };
+	const app = {
+		...f.app,
+		async readTemplateValidationAdoptionInputs(input, target, trial, acs) {
+			assert.equal(trial, false);
+			assert.equal(acs, true);
+			return f.app.readTemplateValidationAdoptionInputs(
+				input,
+				target,
+				trial,
+				acs,
+			);
+		},
+	};
+	for (const [options, rows] of [
+		[f, [row]],
+		[{ ...f, compute: { agent: "acs", session: "eci" } }, [row]],
+		[{ ...f, compute: { agent: "eci", session: "eci" } }, [row]],
+		[{ ...f, compute }, currentRows(f)],
+	]) {
+		await assert.rejects(storeCurrent(options, rows), {
+			message: "PREFLIGHT_PROFILE_BATCH_INVALID",
+		});
+		assert.deepEqual(entries(f), []);
+	}
+	const result = await storeCurrent({ ...f, app, compute }, [row]);
+	assert.deepEqual(result.profiles, [row.result.profile]);
+	assert.deepEqual(result.currentEvidence, [
+		{
+			templateId: "codex",
+			candidate: row.result.candidate,
+			validation: row.result.validation,
+		},
+	]);
+});
+
 test("incomplete, duplicate, unknown or drifted current rows perform no capacity writes", async (t) => {
 	const f = fixture(t);
 	const rows = currentRows(f);
@@ -396,6 +439,59 @@ test("retained reuse keeps the prior bytes and updates only the measured missing
 		),
 		first.result.bytes,
 	);
+});
+
+test("retained reuse uses the selected App's verdict on the stored receipt", async (t) => {
+	const f = fixture(t);
+	const old = measured(f, "codex");
+	const replacement = measured(f, "codex", { round: 2 });
+	const later = measured(f, "codex", { round: 3 });
+	await storeRetained(f, old);
+	const checked = [];
+	const selectedApp = {
+		...f.app,
+		validateCapacityBindings(...args) {
+			const receipt = args[4].get(old.result.profile.imageDigest);
+			checked.push(digest(receipt));
+			const result = f.app.validateCapacityBindings(...args);
+			if (receipt.equals(old.result.bytes))
+				throw Error("SELECTED_APP_CAPACITY_REJECTED");
+			return result;
+		},
+	};
+	const oldHash = old.result.profile.conformanceEvidenceHash;
+	const replacementHash = replacement.result.profile.conformanceEvidenceHash;
+	const laterHash = later.result.profile.conformanceEvidenceHash;
+	await storeRetained({ ...f, app: selectedApp }, replacement);
+	assert.deepEqual(
+		[checked, JSON.parse(document(f)).profiles],
+		[[replacementHash, oldHash], [replacement.result.profile]],
+	);
+	assert.deepEqual(
+		fs.readFileSync(join(f.root, capacityPath(replacementHash))),
+		replacement.result.bytes,
+	);
+	assert.deepEqual(
+		fs.readFileSync(join(f.root, capacityPath(oldHash))),
+		old.result.bytes,
+	);
+	const stored = document(f);
+
+	checked.length = 0;
+	await storeRetained({ ...f, app: selectedApp }, later);
+	assert.deepEqual(checked, [laterHash, replacementHash]);
+	assert.deepEqual(document(f), stored);
+	assert.equal(fs.existsSync(join(f.root, capacityPath(laterHash))), false);
+});
+
+test("an unknown write mode cannot bypass the full-batch adoption gates", async (t) => {
+	const f = fixture(t);
+	const rows = currentRows(f, -3_599_999);
+	await assert.rejects(
+		storeTemplatePreflightProfiles({ ...f, mode: "unexpected", entries: rows }),
+		{ message: "PREFLIGHT_PROFILE_BATCH_INVALID" },
+	);
+	assert.deepEqual(entries(f), []);
 });
 
 test("retained reuse requires the selected installation and preserves independently completed rows", async (t) => {
@@ -584,13 +680,70 @@ function sdkAuthority(
 	};
 }
 
+test("same-source retained SDK accepts a different digest and reuses its qualified bytes", async (t) => {
+	const f = fixture(t, true);
+	const fresh = measured(f, "codex", { sdk: true });
+	const later = measured(f, "codex", { round: 2, sdk: true });
+	const oldSource = measured(f, "codex", { sdk: true, source: priorSha });
+	const conflictingOriginal = measured(f, "codex", {
+		sdk: true,
+		source: priorSha,
+		session: "acs",
+	});
+	const invalidInstallation = sdkAuthority(conflictingOriginal, fresh);
+	invalidInstallation.originals = [];
+	invalidInstallation.installation.namespace = "different-namespace";
+	for (const [entry, overrides, message] of [
+		[
+			fresh,
+			{ requiresHistoricalOriginal: true },
+			"RETAINED_SDK_CAPACITY_INPUT_DRIFT",
+		],
+		[
+			fresh,
+			{ authority: sdkAuthority(conflictingOriginal, fresh) },
+			"RETAINED_SDK_CAPACITY_INPUT_DRIFT",
+		],
+		[
+			fresh,
+			{ authority: invalidInstallation },
+			"RETAINED_SDK_CAPACITY_INPUT_DRIFT",
+		],
+		[oldSource, {}, "TEMPLATE_CAPACITY_RECEIPT_MISMATCH"],
+	]) {
+		await assert.rejects(storeRetained(f, entry, overrides), { message });
+		assert.deepEqual(entries(f), []);
+	}
+	const first = await storeRetained(f, fresh, {
+		explicitCompute: true,
+		replacePlanned: true,
+	});
+	assert.deepEqual(first.profiles, [fresh.result.profile]);
+	assert.deepEqual(first.measurements, []);
+	const readEvidence = (hash) =>
+		fs.readFileSync(join(f.root, capacityPath(hash)));
+	assert.ok(hasRetainedSdkCapacity(fresh.target, first.profiles, readEvidence));
+	assert.deepEqual(
+		readEvidence(fresh.result.profile.conformanceEvidenceHash),
+		fresh.result.bytes,
+	);
+	const second = await storeRetained(f, later);
+	assert.deepEqual(second.profiles, first.profiles);
+	assert.equal(
+		fs.existsSync(
+			join(f.root, capacityPath(later.result.profile.conformanceEvidenceHash)),
+		),
+		false,
+	);
+});
+
 test("retained SDK binds the trusted original, approved attempt and all three new receipts", async (t) => {
 	const f = fixture(t, true);
 	const original = measured(f, "codex", { source: priorSha, sdk: true });
 	const first = measured(f, "codex", { round: 2, sdk: true });
 	const second = measured(f, "codex", { round: 3, sdk: true });
 	await assert.rejects(
-		storeRetained(f, first),
+		storeRetained(f, first, { requiresHistoricalOriginal: true }),
 		/RETAINED_SDK_CAPACITY_INPUT_DRIFT/u,
 	);
 	const bad = sdkAuthority(original, first, "f".repeat(64));
@@ -600,7 +753,10 @@ test("retained SDK binds the trusted original, approved attempt and all three ne
 	);
 	assert.deepEqual(entries(f), []);
 	const authority = sdkAuthority(original, first);
-	const adopted = await storeRetained(f, first, { authority });
+	const adopted = await storeRetained(f, first, {
+		authority,
+		requiresHistoricalOriginal: true,
+	});
 	assert.deepEqual(adopted.profiles, [original.result.profile]);
 	assert.ok(
 		hasRetainedSdkCapacity(
