@@ -1,13 +1,80 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+	appendFileSync,
+	mkdirSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { previewRollbackSourceFiles } from "../../deploy/ack/preview-rollback-source.ts";
 
 export const rollbackTargetManifest =
 	"kind: Ingress\nspec:\n  rules:\n  - host: fixture.example.test\n";
 export const rollbackCurrentManifest = "kind: Deployment\n";
 export const rollbackCommit = "a".repeat(40);
 export const rollbackPublication = '[{"id":"fixture"}]';
+
+export function prepareRollbackExecutor(root, archive = false) {
+	const chart = join(root, "deploy/ack/chart");
+	mkdirSync(chart, { recursive: true });
+	writeFileSync(join(chart, "Chart.yaml"), "apiVersion: v2\n");
+	writeFileSync(join(root, ".gitignore"), "ignored.ts\nignored.yaml\n");
+	for (const file of previewRollbackSourceFiles) {
+		const path = join(root, file);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "export {};\n");
+	}
+	const git = (...args) =>
+		execFileSync("git", ["-C", root, ...args], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+	git("init", "-q");
+	git("add", ".");
+	const commit = () =>
+		git(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-qm",
+			"protected source",
+		);
+	const runnerTemp = join(root, "..", "runner-temp");
+	mkdirSync(runnerTemp, { recursive: true });
+	const metadata = join(runnerTemp, "executor-commit.json");
+	let sha;
+	if (archive) {
+		sha = "d".repeat(40);
+		writeFileSync(
+			metadata,
+			JSON.stringify({ sha, tree: { sha: git("write-tree") } }),
+		);
+	} else {
+		commit();
+		sha = git("rev-parse", "HEAD");
+	}
+	return {
+		root,
+		chart,
+		git,
+		commit,
+		metadata,
+		env: {
+			...process.env,
+			RUNNER_TEMP: runnerTemp,
+			GITHUB_WORKSPACE: root,
+			GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+			GITHUB_REF: "refs/heads/main",
+			GITHUB_REF_PROTECTED: "true",
+			GITHUB_SHA: sha,
+		},
+	};
+}
 
 /** Model only the known boundary commands. Unknown commands never run. */
 export function rollbackFixtureCommand(

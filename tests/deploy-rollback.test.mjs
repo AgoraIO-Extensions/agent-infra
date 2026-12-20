@@ -15,6 +15,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { deployRollback } from "../deploy/ack/deploy-rollback.ts";
 import {
+	prepareRollbackExecutor,
 	rollbackCommit,
 	rollbackFixtureCommand,
 } from "./support/deploy-rollback-fixture.mjs";
@@ -325,7 +326,10 @@ function input(scenario, dir) {
 		release: "agent-infra",
 		history: scenario.split ? "agent-infra-helm-history" : namespace,
 		root: join(dir, "deployment"),
-		chart: join(dir, "executor/chart"),
+		chart: join(
+			dir,
+			scenario.preview ? "executor/deploy/ack/chart" : "executor/chart",
+		),
 		kubeconfig: join(dir, "fixture-kubeconfig"),
 		revision: scenario.revision ?? "19",
 		failure: scenario.failure ?? "",
@@ -333,6 +337,11 @@ function input(scenario, dir) {
 }
 
 function prepareFixture(fixture) {
+	if (fixture.environment === "p1") {
+		const source = prepareRollbackExecutor(join(fixture.chart, "../../.."));
+		// The Bash subprocess receives a synthetic PATH, while the App still reads real Git objects.
+		return source.env;
+	}
 	mkdirSync(fixture.chart, { recursive: true });
 	for (const name of [
 		"template-publication-deploy.ts",
@@ -341,7 +350,7 @@ function prepareFixture(fixture) {
 		writeFileSync(join(fixture.chart, "..", name), "");
 }
 
-function exercise(scenario, fixture, run) {
+function exercise(scenario, fixture, run, executorEnvironment) {
 	const target = {
 		environment: fixture.environment,
 		release: fixture.release,
@@ -370,6 +379,7 @@ function exercise(scenario, fixture, run) {
 			target,
 			[fixture.revision, ...(scenario.check ? ["--check"] : [])],
 			{
+				executorEnvironment,
 				confirm: () => {
 					confirms++;
 					return !scenario.decline;
@@ -409,20 +419,24 @@ test("rollback executes the fixed check and write sequences and stops at the fir
 			);
 			subtest.after(() => rmSync(dir, { recursive: true, force: true }));
 			const fixture = input(scenario, dir);
-			prepareFixture(fixture);
+			const executorEnvironment = prepareFixture(fixture);
 			const trace = [];
-			exercise(scenario, fixture, (cmd, args, options) =>
-				rollbackFixtureCommand(
-					fixture,
-					(event) => trace.push(event),
-					cmd,
-					args,
-					options?.env,
-				),
+			exercise(
+				scenario,
+				fixture,
+				(cmd, args, options) =>
+					rollbackFixtureCommand(
+						fixture,
+						(event) => trace.push(event),
+						cmd,
+						args,
+						options?.env,
+					),
+				executorEnvironment,
 			);
 			assert.deepEqual(
 				trace.map(([step]) => step),
-				scenario.expected,
+				scenario.expected.filter((step) => step !== "preview-tools"),
 			);
 		});
 	}
@@ -448,7 +462,7 @@ if (legacySource)
 			);
 		for (const [index, scenario] of scenarios.entries()) {
 			const fixture = input(scenario, join(dir, String(index)));
-			prepareFixture(fixture);
+			const executorEnvironment = prepareFixture(fixture);
 			mkdirSync(join(fixture.root, "scripts"), { recursive: true });
 			for (const file of [
 				"deploy.sh",
@@ -538,6 +552,7 @@ if (legacySource)
 					assert.ifError(result.error);
 					return { status: result.status ?? 1, stdout: result.stdout };
 				},
+				executorEnvironment,
 			);
 			const current = events();
 			assert.equal(
@@ -547,7 +562,9 @@ if (legacySource)
 			);
 			assert.deepEqual(
 				current,
-				scenario.previous ? previous.slice(0, 1) : previous,
+				scenario.previous
+					? previous.slice(0, 1)
+					: previous.filter(([step]) => step !== "preview-tools"),
 				scenario.name,
 			);
 		}
