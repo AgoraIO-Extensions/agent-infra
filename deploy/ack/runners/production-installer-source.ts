@@ -22,6 +22,7 @@ const gitOverrides = /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTO
 
 type Installer = ReturnType<typeof Evaluation.prepareProductionEvaluationInstallation>;
 type SelectedInstaller = Readonly<Pick<Installer, "chart" | "requireUnchanged" | "renderSelectedValues">>;
+export type CachePlanInstaller = SelectedInstaller & Readonly<Pick<Installer, "cachePlanWorkerConfiguration">>;
 type CandidateInput = Omit<Parameters<typeof Workload.renderSelectedProductionWorkloadCandidate>[0], "installer">;
 type AdoptionInput = Omit<Parameters<typeof Workload.prepareSelectedProductionWorkloadAdoption>[0], "installer">;
 type SelectedWorkload = Readonly<{
@@ -30,7 +31,9 @@ type SelectedWorkload = Readonly<{
 }>;
 type Base = { sourceRoot: string; installer: SelectedInstaller };
 type Loaded = Base & { workload?: SelectedWorkload };
-type Options = { workloadAdoption?: boolean; env?: NodeJS.ProcessEnv };
+type CachePlanSource = Omit<Base, "installer"> & { installer: CachePlanInstaller };
+type Options = ({ workloadAdoption?: boolean; cachePlan?: false } |
+	{ workloadAdoption?: false; cachePlan: true }) & { env?: NodeJS.ProcessEnv };
 
 function git(root: string, ...args: string[]) {
 	return execFileSync("git", ["--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "-C", root, ...args], {
@@ -118,9 +121,11 @@ function assertCopies(actual: Map<string, Snapshot>, source: Map<string, Snapsho
 }
 
 export function loadProductionEvaluationInstaller(directory: string, options: Options & { workloadAdoption: true }): Promise<Base & { workload: SelectedWorkload }>;
+export function loadProductionEvaluationInstaller(directory: string, options: Options & { cachePlan: true }): Promise<CachePlanSource>;
 export function loadProductionEvaluationInstaller(directory: string, options?: Options): Promise<Loaded>;
-export async function loadProductionEvaluationInstaller(directory: string, { workloadAdoption = false, env = process.env }: Options = {}): Promise<Loaded> {
+export async function loadProductionEvaluationInstaller(directory: string, { workloadAdoption = false, cachePlan = false, env = process.env }: Options = {}): Promise<Loaded | CachePlanSource> {
 	try {
+		assert(!cachePlan || !workloadAdoption);
 		const sourceEnv = { ...env };
 		const chartInput = sourceEnv.AGENT_INFRA_CHART_DIR ?? "";
 		const sha = sourceEnv.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA ?? "";
@@ -200,6 +205,17 @@ export async function loadProductionEvaluationInstaller(directory: string, { wor
 				return values;
 			},
 		});
+		if (cachePlan) {
+			assert(typeof prepared.cachePlanWorkerConfiguration === "function");
+			return { sourceRoot: root, installer: Object.freeze({
+				...installer,
+				cachePlanWorkerConfiguration(...args: Parameters<Installer["cachePlanWorkerConfiguration"]>) {
+					requireUnchanged();
+					try { return prepared.cachePlanWorkerConfiguration(...args); }
+					finally { requireUnchanged(); }
+				},
+			}) };
+		}
 		if (!workloadAdoption) return { sourceRoot: root, installer };
 		const loaded = await import(pathToFileURL(join(work, adoption)).href) as typeof Workload;
 		assert(typeof loaded.renderSelectedProductionWorkloadCandidate === "function" &&

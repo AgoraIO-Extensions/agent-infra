@@ -1,0 +1,179 @@
+{{- $v := .Values -}}
+{{- $client := eq $v.role "client" -}}
+{{- $script := ternary "files/bootstrap.sh" "files/haproxy.cfg" $client -}}
+{{- /* The rollout checksum includes trailing newlines that YAML's | clips. */ -}}
+{{- $config := printf "%s%s" (tpl (.Files.Get $script) .) (ternary "\n" "\n\n" $client) -}}
+{{- if not $client }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+data:
+  haproxy.cfg: |
+{{ $config | indent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ $v.replicas }}
+  revisionHistoryLimit: 3
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ $config | sha256sum }}
+        {{ $v.podAnnotation.key | quote }}: {{ $v.podAnnotation.value | quote }}
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+{{- if $client }}
+        {{ $v.client.podLabel | quote }}: "true"
+{{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 150
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        runAsNonRoot: true
+        fsGroup: 65532
+{{- if $client }}
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: install
+          image: {{ $v.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+{{ $config | indent 14 }}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+{{ include "channel.locked" . | indent 12 }}
+          volumeMounts:
+            - {name: channel, mountPath: /channel}
+      containers:
+{{- range $v.client.channels }}
+        - name: {{ .name | quote }}
+          image: {{ $v.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/channel/client"]
+          env:
+            - name: AUTH
+              valueFrom:
+                secretKeyRef: {name: {{ $v.client.secret | quote }}, key: auth}
+            - name: SERVER_FINGERPRINT
+              valueFrom:
+                secretKeyRef: {name: {{ $v.client.secret | quote }}, key: fingerprint}
+          args:
+            - client
+            - --fingerprint
+            - "$(SERVER_FINGERPRINT)"
+            - --keepalive
+            - 20s
+            - --max-retry-interval
+            - 15s
+            - "https://{{ $v.host }}{{ $v.path }}"
+            - "127.0.0.1:{{ .port }}:127.0.0.1:{{ $v.client.policyPort }}"
+          lifecycle:
+            preStop:
+              exec: {command: ["/bin/sleep", "130"]}
+          resources:
+            requests: {cpu: 60m, memory: 32Mi}
+            limits: {cpu: 130m, memory: 128Mi}
+          securityContext:
+{{ include "channel.locked" $ | indent 12 }}
+          volumeMounts:
+            - {name: channel, mountPath: /channel, readOnly: true}
+{{- end }}
+        - name: balance
+          image: {{ $v.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/python3", "-I", "-B", "-u", "-c"]
+          args:
+            - |
+{{ tpl (.Files.Get "files/select-channel.py") . | indent 14 }}
+          ports: [{name: downloads, containerPort: {{ $v.servicePort }}, protocol: TCP}]
+          resources:
+            requests: {cpu: 70m, memory: 32Mi}
+            limits: {cpu: 110m, memory: 128Mi}
+          securityContext:
+{{ include "channel.locked" . | indent 12 }}
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/curl", "-q", "--fail", "--silent", "--max-time", "4", "--noproxy", "*", "--output", "/dev/null", "http://127.0.0.1:{{ $v.servicePort }}/ready"]
+            periodSeconds: 12
+            timeoutSeconds: 6
+            failureThreshold: 2
+      volumes:
+        - name: channel
+          emptyDir: {sizeLimit: 32Mi}
+{{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+      containers:
+        - name: transport
+          image: {{ $v.image | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+{{ include "channel.locked" . | indent 12 }}
+          resources: &sizing
+            requests: {cpu: 100m, memory: 64Mi, ephemeral-storage: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi, ephemeral-storage: 64Mi}
+          args: ["server", "--host", "0.0.0.0", "--port", "{{ $v.servicePort }}", "--authfile", "/var/run/channel/users.json", "--keyfile", "/var/run/channel/server.pem", "--keepalive", "20s"]
+          ports: [{name: wss, containerPort: {{ $v.servicePort }}, protocol: TCP}]
+          volumeMounts: [{name: identity, mountPath: /var/run/channel, readOnly: true}]
+          readinessProbe:
+            tcpSocket: {port: {{ $v.servicePort }}}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: {{ $v.servicePort }}}
+            periodSeconds: 20
+            failureThreshold: 4
+        - name: policy
+          image: {{ $v.egress.policyImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["haproxy", "-W", "-db", "-f", "/usr/local/etc/haproxy/haproxy.cfg"]
+          resources: *sizing
+          securityContext:
+{{ include "channel.locked" . | indent 12 }}
+          env:
+            - name: PROXY_USERNAME
+              valueFrom:
+                secretKeyRef: {name: {{ $v.egress.proxySecret | quote }}, key: username}
+            - name: PROXY_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $v.egress.proxySecret | quote }}, key: password}
+          readinessProbe:
+            httpGet: {path: /ready, port: {{ $v.egress.healthPort }}}
+            timeoutSeconds: 2
+            periodSeconds: 4
+            failureThreshold: 2
+          volumeMounts:
+            - {name: config, mountPath: /usr/local/etc/haproxy, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: {{ .Release.Name }}}
+        - name: identity
+          secret: {secretName: {{ $v.egress.identitySecret | quote }}, defaultMode: 288}
+{{- end }}

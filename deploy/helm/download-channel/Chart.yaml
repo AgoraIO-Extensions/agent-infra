@@ -1,0 +1,5 @@
+apiVersion: v2
+name: download-channel
+description: Restricted HTTPS download channel for CI runners
+type: application
+version: 1.0.0
