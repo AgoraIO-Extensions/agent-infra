@@ -146,11 +146,12 @@ it.each([
 	["completed", true, "stop", false],
 	["interrupted", true, "aborted", false],
 	["interrupted", true, "aborted", true],
+	["interrupted", true, "aborted", true, true],
 	["failed", true, "error", false],
 	[undefined, false, undefined, false],
 ] as const)(
 	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s)",
-	async (terminal, accepted, stopReason, stopped) => {
+	async (terminal, accepted, stopReason, stopped, holdStopTimeline = false) => {
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-skill";
 		const expiresAt = Date.now() + 30000;
@@ -175,6 +176,9 @@ it.each([
 		const cancel = vi.fn(async () => {});
 		const drain = Promise.withResolvers<void>();
 		const idlePage = Promise.withResolvers<void>();
+		const stopPage = Promise.withResolvers<void>();
+		let nextPageIsStop = false;
+		let terminalSent = false;
 		const cancelCodexModelTurn = vi.fn(() => drain.promise);
 		const close = vi.fn();
 		const revalidate = vi.fn();
@@ -234,13 +238,18 @@ it.each([
 					return async () => {};
 				},
 				timeline: async () => {
+					const stopping = nextPageIsStop;
+					nextPageIsStop = false;
+					if (stopping) await stopPage.promise;
 					if (stopped && cancel.mock.calls.length) await idlePage.promise;
 					return {
 						epoch: "same-daemon",
 						agent: {
 							provider: "codex",
 							activeTurn:
-								stopped && send.mock.calls.length && !cancel.mock.calls.length
+								stopped &&
+								send.mock.calls.length &&
+								(stopping || (!terminalSent && !cancel.mock.calls.length))
 									? { turnId: "sdk-current" }
 									: null,
 						},
@@ -284,7 +293,18 @@ it.each([
 				await vi.waitFor(() =>
 					expect(recordNativeAcceptance).toHaveBeenCalled(),
 				);
+				nextPageIsStop = holdStopTimeline;
 				stopping = native.cancel();
+				if (holdStopTimeline) {
+					expect(native.isObservingCodexStop(executionId)).toBe(true);
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+					terminalSent = true;
+					nativeTerminal.resolve(terminal);
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					expect(markUnknown).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+					stopPage.resolve();
+				}
 				await vi.waitFor(() =>
 					expect(cancel).toHaveBeenCalledExactlyOnceWith(id),
 				);
@@ -328,6 +348,7 @@ it.each([
 			);
 			expect(close).toHaveBeenCalledOnce();
 		} finally {
+			stopPage.resolve();
 			idlePage.resolve();
 			drain.resolve();
 			await native.close();
@@ -488,6 +509,10 @@ it.each([
 	["drain failed", "interrupted", undefined],
 	["no stop", "interrupted", undefined],
 	["wrong epoch", "interrupted", undefined],
+	["pending timeline", "completed", "stop"],
+	["pending timeline", "failed", "error"],
+	["pending timeline", "interrupted", "aborted"],
+	["pending wrong epoch", "completed", undefined],
 ] as const)(
 	"settles a revoked Codex compact only with its stopped original terminal (%s, %s)",
 	async (timing, terminal, stopReason) => {
@@ -513,6 +538,8 @@ it.each([
 		const canceled = Promise.withResolvers<void>();
 		const ack = Promise.withResolvers<void>();
 		const sendAck = Promise.withResolvers<void>();
+		const stopPage = Promise.withResolvers<void>();
+		const pendingTimeline = timing.startsWith("pending");
 		const cancelCodexModelTurn = vi.fn(async () => {
 			if (timing === "drain failed")
 				throw new Error("RUNTIME_MODEL_DRAIN_FAILED");
@@ -566,30 +593,34 @@ it.each([
 			transport: {
 				refetchAgent: async () => true,
 				commands: async () => entries,
-				timeline: async () => ({
-					agent: {
-						provider: "codex",
-						activeTurn: null,
-						status: "idle",
-						persistence: { provider: "codex", sessionId: binding.thread },
-					},
-					epoch:
-						submitted && timing === "wrong epoch"
-							? "other-epoch"
-							: "original-epoch",
-					endCursor: { epoch: "original-epoch", seq: 3 },
-					entries: submitted
-						? [
-								{
-									item: {
-										type: "user_message",
-										text: "/compact",
-										clientMessageId: options.executionId,
+				timeline: async () => {
+					if (submitted && pendingTimeline) await stopPage.promise;
+					return {
+						agent: {
+							provider: "codex",
+							activeTurn: null,
+							status: "idle",
+							persistence: { provider: "codex", sessionId: binding.thread },
+						},
+						epoch:
+							submitted &&
+							(timing === "wrong epoch" || timing === "pending wrong epoch")
+								? "other-epoch"
+								: "original-epoch",
+						endCursor: { epoch: "original-epoch", seq: 3 },
+						entries: submitted
+							? [
+									{
+										item: {
+											type: "user_message",
+											text: "/compact",
+											clientMessageId: options.executionId,
+										},
 									},
-								},
-							]
-						: [],
-				}),
+								]
+							: [],
+					};
+				},
 				send: async (
 					_id: string,
 					_operation: string,
@@ -651,21 +682,39 @@ it.each([
 				interrupted.resolve(terminal);
 			} else {
 				const stopped = native.cancel();
-				await canceled.promise;
-				expect(native.isObservingCodexStop(options.executionId)).toBe(true);
-				expect(native.isObservingCodexStop("other-execution")).toBe(false);
-				expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(binding);
-				if (timing === "after ACK") {
-					ack.resolve();
-					await new Promise<void>((resolve) => setTimeout(resolve, 5));
-				}
-				if (timing !== "RPC only") interrupted.resolve(terminal);
-				if (timing === "send pending") {
+				void stopped.catch(() => {});
+				if (pendingTimeline) {
 					expect(native.isObservingCodexStop(options.executionId)).toBe(true);
-					sendAck.resolve();
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+					const settled = vi.fn();
+					void result?.then(settled);
+					interrupted.resolve(terminal);
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					expect(settled).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+					stopPage.resolve();
 				}
-				ack.resolve();
-				await stopped;
+				if (timing === "pending wrong epoch") {
+					await expect(stopped).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
+					expect(cancel).not.toHaveBeenCalled();
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+				} else {
+					await canceled.promise;
+					expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+					expect(native.isObservingCodexStop("other-execution")).toBe(false);
+					expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(binding);
+					if (timing === "after ACK") {
+						ack.resolve();
+						await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					}
+					if (timing !== "RPC only") interrupted.resolve(terminal);
+					if (timing === "send pending") {
+						expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+						sendAck.resolve();
+					}
+					ack.resolve();
+					await stopped;
+				}
 			}
 			await expect(result).resolves.toBe(stopReason);
 			expect(options.markUnknown).toHaveBeenCalledTimes(stopReason ? 0 : 1);
@@ -676,6 +725,7 @@ it.each([
 				binding,
 			);
 		} finally {
+			stopPage.resolve();
 			sendAck.resolve();
 			ack.resolve();
 			await native.close();

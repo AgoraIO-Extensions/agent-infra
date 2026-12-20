@@ -101,7 +101,10 @@ type SessionInput = {
 type CodexTurnBinding = NonNullable<Awaited<PaseoCodexSkill["binding"]>>;
 type CodexStop = {
 	binding?: CodexTurnBinding;
-	drain?: Promise<void>;
+	control?: {
+		binding: CodexTurnBinding | undefined;
+		drained: PromiseWithResolvers<void>;
+	};
 	settled: PromiseWithResolvers<void>;
 };
 
@@ -256,14 +259,14 @@ export async function openPaseoNativeSession({
 	let cancellation: "requested" | "interrupted" | "confirmed" | undefined;
 	let confirmedCodexStop: string | undefined;
 	async function cancelWithCodexObservation(stop: CodexStop | undefined) {
-		if (stop) {
-			if (stop.drain) throw unknown();
-			const binding = stop.binding;
-			stop.drain = Promise.resolve().then(() => {
-				if (!binding || !cancelCodexModelTurn) throw unknown();
-				return cancelCodexModelTurn(binding);
-			});
-			void stop.drain.catch(() => {});
+		if (stop?.control) {
+			const { binding, drained } = stop.control;
+			drained.resolve(
+				Promise.resolve().then(() => {
+					if (!binding || !cancelCodexModelTurn) throw unknown();
+					return cancelCodexModelTurn(binding);
+				}),
+			);
 		}
 		try {
 			await transport.cancel(id);
@@ -398,11 +401,12 @@ export async function openPaseoNativeSession({
 							if (!binding || !status) throw unknown();
 							// Stop revokes business authority. A matching terminal still settles
 							// the original operation through its already authorized control path.
-							if (codexStop.drain) await codexStop.drain;
+							const control = codexStop.control;
+							if (control) await control.drained.promise;
 							else assertCurrent();
 							signal.throwIfAborted();
 							if (status === "failed" || status === "interrupted") {
-								if (codexStop.drain) confirmedCodexStop = executionId;
+								if (control) confirmedCodexStop = executionId;
 								return {
 									stopReason: status === "failed" ? "error" : "aborted",
 								};
@@ -416,7 +420,7 @@ export async function openPaseoNativeSession({
 									phase: "completed",
 								},
 							});
-							if (codexStop.drain) confirmedCodexStop = executionId;
+							if (control) confirmedCodexStop = executionId;
 							return { stopReason: "stop" };
 						} catch (error) {
 							if (submitted) {
@@ -683,8 +687,7 @@ export async function openPaseoNativeSession({
 				executionId !== undefined &&
 				(confirmedCodexStop === executionId ||
 					(active?.messageId === executionId &&
-						!!active.codexStop?.binding &&
-						!!active.codexStop.drain))
+						active.codexStop?.control?.binding !== undefined))
 			);
 		},
 		async select(requested, effort) {
@@ -1354,8 +1357,8 @@ export async function openPaseoNativeSession({
 						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
-						if (codexStop?.drain) {
-							await codexStop.drain;
+						if (codexStop?.control) {
+							await codexStop.control.drained.promise;
 							signal.throwIfAborted();
 							confirmedCodexStop = messageId;
 						}
@@ -1432,14 +1435,31 @@ export async function openPaseoNativeSession({
 				if (retiring) return retiring;
 				throw unknown();
 			}
-			if (operation.text === "/compact") {
-				const compaction = operation.codexCompaction;
-				const page = await transport.timeline(id, {
-					direction: "tail",
-					limit: 8,
-				});
+			const stop = operation.codexStop;
+			if (stop?.control) throw unknown();
+			// Observe the bound native Turn while checking the SDK timeline.
+			// Its result can arrive before the read returns or a model stream closes.
+			const control = stop && {
+				binding: stop.binding,
+				drained: Promise.withResolvers<void>(),
+			};
+			if (stop && control) {
+				stop.control = control;
+				void control.drained.promise.catch(() => {});
+			}
+			const isCompact = operation.text === "/compact";
+			const compaction = operation.codexCompaction;
+			try {
+				const page = await transport.timeline(
+					id,
+					isCompact
+						? { direction: "tail", limit: 8 }
+						: { direction: "tail", limit: 1, wholeTurns: true },
+				);
+				const current = page.agent?.activeTurn?.turnId;
 				if (
 					active !== operation ||
+					(!isCompact && !current) ||
 					page.error ||
 					page.gap ||
 					page.staleCursor ||
@@ -1451,46 +1471,30 @@ export async function openPaseoNativeSession({
 							page.agent.persistence?.provider !== "codex" ||
 							page.agent.persistence.sessionId !== compaction.thread)) ||
 					!page.entries.some(
-						({ item }) =>
+						({ turnId, item }) =>
+							(isCompact || turnId === current) &&
 							item.type === "user_message" &&
 							item.clientMessageId === operation.messageId &&
 							item.text === operation.text,
 					)
 				)
 					throw unknown();
-				try {
-					await cancelWithCodexObservation(operation.codexStop);
-				} finally {
+			} catch (error) {
+				if (control) {
+					control.binding = undefined;
+					control.drained.reject(unknown());
+				}
+				throw error;
+			}
+			if (!isCompact) cancellation ??= "requested";
+			try {
+				await cancelWithCodexObservation(stop);
+			} finally {
+				if (isCompact) {
 					lifetime.abort();
 					await retire();
 				}
-				return;
 			}
-			const page = await transport.timeline(id, {
-				direction: "tail",
-				limit: 1,
-				wholeTurns: true,
-			});
-			const current = page.agent?.activeTurn?.turnId;
-			if (
-				active !== operation ||
-				!current ||
-				page.error ||
-				page.gap ||
-				page.staleCursor ||
-				page.reset ||
-				page.hasNewer ||
-				!page.entries.some(
-					({ turnId, item }) =>
-						turnId === current &&
-						item.type === "user_message" &&
-						item.clientMessageId === operation.messageId &&
-						item.text === operation.text,
-				)
-			)
-				throw unknown();
-			cancellation ??= "requested";
-			await cancelWithCodexObservation(operation.codexStop);
 		},
 		async close() {
 			lifetime.abort();
