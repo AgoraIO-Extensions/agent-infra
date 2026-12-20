@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
+import { readPlatformAgentAdmissionV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { pack } from "../deploy/ack/preflight-results.ts";
 import { watchClaudePaseoSignerExit } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
@@ -1132,7 +1133,9 @@ const i = args.indexOf("get");
 if (i < 0) process.exit(1);
 const key = args[i + 1] + "/" + args[i + 2];
 fs.appendFileSync(${JSON.stringify(reads)}, JSON.stringify([require("node:path").basename(process.env.ACK_RENDERED_MANIFEST_FILE), key]) + "\\n");
-const result = JSON.parse(fs.readFileSync(${JSON.stringify(responses)}, "utf8"))[key];
+const objects = JSON.parse(fs.readFileSync(${JSON.stringify(responses)}, "utf8"));
+const peer = require("node:path").basename(process.env.ACK_RENDERED_MANIFEST_FILE) === "atomic-peer.yaml";
+const result = (peer ? objects["peer/" + key] : undefined) ?? objects[key];
 if (result) process.stdout.write(JSON.stringify(result));
 else if (!args.includes("--ignore-not-found")) process.exit(1);
 `,
@@ -1233,6 +1236,61 @@ process.exitCode = result.status ?? 1;
 				/PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/u,
 			);
 			assert.match(readFileSync(diagnostic, "utf8"), /EVIDENCE_REQUIRED/u);
+			// An old receipt without object identity must not authorize this installation.
+			const file = evidence.env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
+			const recorded = JSON.parse(readFileSync(file, "utf8"));
+			await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/u);
+			const admission = (manifest) =>
+				readPlatformAgentAdmissionV1(
+					manifest,
+					namespace,
+					([, kind, name]) =>
+						JSON.stringify(evidence.responses[kind + "/" + name]),
+					slot,
+				);
+			const wrongSlot = structuredClone(documents);
+			wrongSlot.find(
+				(doc) =>
+					doc.kind === "Deployment" &&
+					doc.metadata.name === "agent-infra-worker",
+			).metadata.namespace = "agent-infra-preview-p2";
+			assert.throws(
+				() => admission(wrongSlot.map((doc) => stringify(doc)).join("---\n")),
+				{
+					code: "RENDERED_MANIFEST_INVALID",
+				},
+			);
+			recorded.namespace.platformAgentAdmissionSha256 =
+				admission(candidate).installationSha256;
+			writeFileSync(file, JSON.stringify(recorded));
+			for (const mutate of [
+				(objects) => {
+					objects[binding].metadata.uid =
+						"77777777-7777-4777-8777-777777777777";
+				},
+				(objects) => {
+					objects[
+						`validatingadmissionpolicies/${namespace}-agent-workload-eci`
+					].metadata.annotations["agent-infra.agora.io/agent-eci-plan"] =
+						"b".repeat(64);
+				},
+				(objects) => {
+					objects["peer/" + binding] = structuredClone(objects[binding]);
+					objects["peer/" + binding].metadata.uid =
+						"88888888-8888-4888-8888-888888888888";
+				},
+			]) {
+				const changed = structuredClone(evidence.responses);
+				mutate(changed);
+				writeFileSync(responses, JSON.stringify(changed));
+				writeFileSync(diagnostic, "");
+				await assert.rejects(apply, /PREVIEW_NETWORKPOLICY_VALIDATION_FAILED/u);
+				assert.match(
+					readFileSync(diagnostic, "utf8"),
+					/AGENT_ADMISSION_UNPROVEN/u,
+				);
+			}
+			writeFileSync(responses, JSON.stringify(evidence.responses));
 			assert(!f.phase.includes("upgrade workload"));
 			assert(!f.phase.includes("pull secret"));
 		}

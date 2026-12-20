@@ -761,6 +761,67 @@ process.stdout.write(JSON.stringify(object ?? { items: process.argv.includes("no
 	assert.equal(JSON.parse(unpinned.stderr).code, "PROBE_IMAGE_NOT_PINNED");
 });
 
+test("p3 assembled evidence binds the same Agent installation as the measured probe steps", async (t) => {
+	const platformAgentAdmissionSha256 = "b".repeat(64);
+	const h = await harness(
+		{ plan: { platformAgentAdmissionSha256 } },
+		"agent-infra-preview-p3",
+	);
+	t.after(() => rm(h.directory, { recursive: true, force: true }));
+	for (const entry of h.plan.run.nodes) await h.runNode(entry.index);
+	h.assemble({
+		inputs: {
+			...h.inputs,
+			renderedManifest: h.renderedManifest,
+			platformAgentAdmissionSha256,
+		},
+	});
+	const evidence = JSON.parse(
+		await readFile(join(h.dir, "evidence.json"), "utf8"),
+	);
+	assert.equal(
+		evidence.namespace.platformAgentAdmissionSha256,
+		platformAgentAdmissionSha256,
+	);
+	const validate = (digest) =>
+		validateNetworkPolicyEnforcementV1({
+			evidence,
+			deploymentConfig: h.config,
+			renderedManifest: h.renderedManifest,
+			platformAgentAdmissionSha256: digest,
+			observed: {
+				workers: [],
+				controllers: [],
+				nodes: h.world.nodes,
+				kubeSystemNamespaceUid: h.world.state.kubeSystemUid,
+				namespace: {
+					name: evidence.namespace.name,
+					uid: h.world.state.namespaceUid,
+				},
+			},
+		});
+	assert.equal(
+		code(() => validate(platformAgentAdmissionSha256)),
+		undefined,
+	);
+	assert.equal(
+		code(() => validate("a".repeat(64))),
+		"AGENT_ADMISSION_UNPROVEN",
+	);
+	evidence.namespace.platformAgentAdmissionSha256 = "invalid";
+	assert.equal(
+		code(() => validate("invalid")),
+		"EVIDENCE_INVALID",
+	);
+	evidence.namespace.name = "agent-infra-preview-p2";
+	evidence.namespace.platformAgentAdmissionSha256 =
+		platformAgentAdmissionSha256;
+	assert.equal(
+		code(() => validate(platformAgentAdmissionSha256)),
+		"EVIDENCE_INVALID",
+	);
+});
+
 test("p3 probe verifies the selected Agent pair and pins its installation across render and assemble", async (t) => {
 	const namespace = "agent-infra-preview-p3";
 	const namespaceUid = "11111111-1111-4111-8111-111111111111";
@@ -843,6 +904,39 @@ else if (!args.includes("--ignore-not-found")) process.exit(1);
 		assert.equal(rejected.status, 2, rejected.stdout);
 		assert.equal(JSON.parse(rejected.stderr).code, "AGENT_ADMISSION_UNPROVEN");
 	}
+	for (const change of [
+		([worker]) => {
+			worker.metadata.namespace = "agent-infra-preview-p2";
+		},
+		([worker]) => {
+			worker.metadata.name = "other";
+		},
+		(docs) => docs.push(structuredClone(docs[0])),
+		(docs) =>
+			docs.push({
+				kind: "Deployment",
+				metadata: { name: "agent-infra-worker" },
+			}),
+		(docs) =>
+			docs.push({
+				kind: "ValidatingAdmissionPolicy",
+				metadata: { name: "agent-infra-preview-p2-agent-workload-eci" },
+			}),
+		(docs) =>
+			docs.push({
+				kind: "ValidatingAdmissionPolicyBinding",
+				metadata: { name: "other" },
+				spec: { policyName: "agent-infra-preview-p2-agent-workload-eci" },
+			}),
+	]) {
+		const docs = parseAllDocuments(manifest).map((doc) => doc.toJS());
+		change(docs);
+		await writeFile(rendered, docs.map((doc) => stringify(doc)).join("---\n"));
+		const rejected = run("render", "p3");
+		assert.equal(rejected.status, 2, rejected.stdout);
+		assert.equal(JSON.parse(rejected.stderr).code, "RENDERED_MANIFEST_INVALID");
+	}
+	await writeFile(rendered, manifest);
 	const prepared = run("render", "p3");
 	assert.equal(prepared.status, 0, prepared.stderr);
 	assert.equal(JSON.parse(prepared.stdout).files, 5);

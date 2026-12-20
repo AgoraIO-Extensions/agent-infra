@@ -841,7 +841,11 @@ export function buildEvidenceV1({
 			kubeSystemNamespaceUid: live.kubeSystemNamespaceUid,
 			clusterId,
 		},
-		namespace: { name: live.namespace.name, uid: live.namespace.uid },
+		namespace: {
+			name: live.namespace.name,
+			uid: live.namespace.uid,
+			...(run.platformAgentAdmissionSha256 && { platformAgentAdmissionSha256: run.platformAgentAdmissionSha256 }),
+		},
 		enforcer: {
 			runtime: probedRuntime(probes),
 			component: "poseidon",
@@ -1143,6 +1147,7 @@ function collectValidatedEvidence({
 		workerConfigurationSha256,
 		renderedManifest,
 		platformSessionAdmission,
+		platformAgentAdmissionSha256,
 		observed,
 		atomicPeer,
 		now,

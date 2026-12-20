@@ -89,6 +89,8 @@ p4、p5 和生产没有这个选项。预装只允许部署身份具名 GET，pu
 5. 两类准入就绪后，由原发布负责人按[网络探针流程](RUNTIME-PREFLIGHT.md#networkpolicy-证据)采集实际行为证据。
    p3 的 `render`、`probe` 和 `assemble` 都传入 `ACK_NAMESPACE=agent-infra-preview-p3`、
    `ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION=p3` 和指向同一候选清单的 `ACK_RENDERED_MANIFEST_FILE`。
-   安装或对象身份改变时停止使用原探针记录。准入回执不能替代网络证据。
+   p3 的 `evidence.json` 在 `namespace.platformAgentAdmissionSha256` 中绑定本槽位、namespace UID、
+   安装 ID 和两件对象各自的 UID 与计划摘要。候选与回滚都要按实物再次比对。缺少摘要的旧证据、
+   安装或对象身份改变时，停止使用原记录，按上述流程重新测量。准入回执不能替代网络证据。
 6. 由受保护部署重新核对本次安装、两件对象及候选与回滚清单。已验证的数据库专用 revision
    可原地升级，保留原 Helm 历史和数据库。成功后核对 Helm revision 与部署回执。
