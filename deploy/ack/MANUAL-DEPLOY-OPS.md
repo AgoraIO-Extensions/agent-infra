@@ -1,4 +1,4 @@
-# 手工刷新 Skill 扫描策略和执行 Helm 测试
+# 手工部署运维
 
 部署负责人使用 Node.js 24 运行以下命令。将 `DEPLOYMENT_ROOT` 指向已审核的部署仓库 checkout 中的
 `agent-infra/` 目录，`DEPLOY_ENVIRONMENT` 设为所选环境，`AGENT_INFRA_KUBECONFIG` 指向该环境的私有
@@ -32,3 +32,25 @@ node deploy/ack/manual-deploy-ops.ts test \
 
 集群及适用的 Helm 历史核对通过后，命令在 release 所在的历史 namespace 执行 `helm test --timeout 5m`。
 Helm 的输出交给执行终端，退出码原样返回。此命令无需读取 namespace 安装材料或扫描策略。
+
+## 查看或恢复模板发布
+
+从受保护的 App checkout 运行，`AGENT_INFRA_CHART_DIR` 指向同一 checkout 的
+`deploy/ack/chart` 绝对路径。工作树须干净。p1 使用受保护 main 工作流的 checkout，
+其余环境使用已在 `origin/main` 中的提交。生产环境已指定 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA` 时，
+checkout 也须与该提交一致。
+
+```bash
+node deploy/ack/manual-deploy-ops.ts publication-status \
+  --deployment-root "$DEPLOYMENT_ROOT" --env "$DEPLOY_ENVIRONMENT"
+
+node deploy/ack/manual-deploy-ops.ts publication-resume \
+  --deployment-root "$DEPLOYMENT_ROOT" --env "$DEPLOY_ENVIRONMENT" "$PUBLICATION_ID"
+```
+
+两个命令均核对集群、namespace 安装归属和已部署的 Helm revision，再从该 revision 选择已有的发布 ID。
+两个命令都接受可选的单个 ID，省略时读取或处理该 revision 的全部所选发布。空计划不调用发布传输。
+传输仍依赖现有生产 TLS 通道，预览槽位上的非空计划会停止。输出仅包含发布 ID、状态和汇总计数。
+
+`publication-status` 只读。`publication-resume` 使用已选 ID 的原授权和记录，沿用同一条发布路径。
+传输写入结果不明时，读取同一 ID 的持久状态。恢复前应确认仍是原来的部署和发布 ID。
