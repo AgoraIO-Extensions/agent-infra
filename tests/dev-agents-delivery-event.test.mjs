@@ -20,6 +20,7 @@ import {
 	peekNotices,
 	renewLease,
 	takeNotices,
+	toolInbox,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
 import {
@@ -1291,4 +1292,91 @@ test("a same-second wait declared after a grouped publication retains its own no
 		["resolved-delivery:issue:41", "resolved-later-wait"],
 	);
 	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("a shared single-wait notification splits across owners and each can receive it", async (t) => {
+	const h = setup(t);
+	h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	await h.round(h.now);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	const now = new Date(h.now.getTime() + 1_000);
+	assert.equal(own(42, OTHER, { dir: h.dir, now, force: true }).moved, 1);
+	await h.round(now);
+	for (const [session, item, excluded] of [
+		[OWNER, 43, 42],
+		[OTHER, 42, 43],
+	]) {
+		const pending = h
+			.notices(session)
+			.find(({ key }) => key === "resolved-shared");
+		assert.deepEqual(pending?.issues, [item]);
+		assert.match(pending.text, new RegExp(`#${item} 在等它`));
+		assert.doesNotMatch(pending.text, new RegExp(`#${excluded}`));
+		const options = { dir: h.dir, now };
+		const turn = "33333333-3333-4333-8333-333333333333";
+		assert.match(toolInbox(session, turn, options), /有未读通知/);
+		const batch = toolInbox(session, turn, { ...options, receive: true });
+		const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+		const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+		assert.ok(inner && tail);
+		toolInbox(session, turn, {
+			...options,
+			receive: true,
+			receipt: `${inner} ${tail}`,
+		});
+		assert.deepEqual(
+			h.notices(session).filter(({ key }) => key === "resolved-shared"),
+			[],
+		);
+	}
+});
+
+test("a single wait merges later verified Issues only with its same-registration unread share", async (t) => {
+	for (const initial of ["unread", "received", "registered again"]) {
+		await t.test(initial, async (t) => {
+			const h = setup(t);
+			h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+			const takeAt = (seconds) => new Date(h.now.getTime() + seconds * 1_000);
+			const unread = (target = OWNER) =>
+				h.notices(target).find(({ key }) => key === "resolved-shared");
+			const unavailable = {
+				...issue(OWNER),
+				comments: undefined,
+				error: "claim read failed",
+			};
+			h.wait("shared", 42);
+			h.wait("shared", 43);
+			h.world.issues[43] = unavailable;
+			await h.round(h.now);
+			assert.deepEqual(unread()?.issues, [42]);
+			assert.doesNotMatch(unread().text, /#43/);
+			if (initial === "received")
+				takeNotices(OWNER, { dir: h.dir, now: takeAt(1) });
+			if (initial === "registered again") {
+				h.world.issues[42] = unavailable;
+				h.wait("shared", 43);
+			}
+			h.world.issues[43] = issue(OWNER);
+			await h.round(takeAt(2));
+			await h.round(takeAt(3));
+			assert.deepEqual(
+				unread()?.issues,
+				initial === "unread" ? [42, 43] : [43],
+			);
+			assert.match(unread().text, /#43 在等它/);
+			if (initial !== "unread") {
+				assert.doesNotMatch(unread().text, /#42/);
+				return;
+			}
+			h.world.issues[42] = issue(OWNER, OTHER);
+			assert.equal(
+				own(42, OTHER, { dir: h.dir, now: takeAt(4), force: true }).moved,
+				1,
+			);
+			assert.deepEqual(unread(OTHER)?.issues, [42]);
+			assert.deepEqual(unread()?.issues, [43]);
+		});
+	}
 });

@@ -52,6 +52,7 @@ import {
 	askProblems,
 	blockerExpired,
 	blockerResolutionEvent,
+	blockerResolutionText,
 	builtinBlocker,
 	codexHome,
 	codexQueue,
@@ -730,8 +731,10 @@ export function wakeNotices(blockers, unclassified, options) {
 		due: notices(woken, options.lastActive, true),
 		personReviews,
 		live: live.map((item) => `${item.session}|${item.notice}`),
-		liveDelivery: live.filter((item) =>
-			item.notice.startsWith(DELIVERY_NOTICE_PREFIX),
+		liveDelivery: live.filter(
+			(item) =>
+				item.notice.startsWith(DELIVERY_NOTICE_PREFIX) ||
+				item.blockerResolution,
 		),
 	};
 }
@@ -1735,7 +1738,7 @@ export function wakeups(
 				session,
 				key: record.key,
 				issues: waited,
-				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${issueList(waited)} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
+				text: blockerResolutionText(record.key, conclusion, waited),
 			});
 		}
 	}
@@ -1879,6 +1882,17 @@ function resolutionNotices(blockers, options) {
 		const notice = grouped
 			? `${DELIVERY_NOTICE_PREFIX}${event}`
 			: `resolved-${item.key}`;
+		const blockerResolution =
+			event && !grouped
+				? {
+						version: JSON.stringify([
+							record.registration ?? record.claimedAt,
+							record.updatedAt,
+							event,
+						]),
+						conclusion: String(record.conclusion ?? "").slice(0, 200),
+					}
+				: undefined;
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
 		if (existing) {
@@ -1896,6 +1910,7 @@ function resolutionNotices(blockers, options) {
 				kind: "resolved",
 				notice,
 				...(event && { event, receipts, groupReceipts }),
+				...(blockerResolution && { blockerResolution }),
 			});
 	}
 	return [...notices.values()];
@@ -2040,6 +2055,7 @@ export function writeWakeNotices(
 				withCurrentOwner(item, (issues) =>
 					reconcileDeliveryNotice(item.session, item.notice, {
 						live: issues,
+						blockerResolution: item.blockerResolution,
 						dir,
 						now,
 					}),
@@ -2092,7 +2108,10 @@ export function writeWakeNotices(
 				}
 				return withCurrentOwner(item, (issues) => {
 					if (!issues.length) return null;
-					if (item.notice.startsWith(DELIVERY_NOTICE_PREFIX)) {
+					if (
+						item.notice.startsWith(DELIVERY_NOTICE_PREFIX) ||
+						item.blockerResolution
+					) {
 						let stillLive = live.get(id(item))?.issues ?? item.issues;
 						if (resolutionOwners)
 							stillLive = currentResolutionIssues(
@@ -2107,6 +2126,7 @@ export function writeWakeNotices(
 							due: issues,
 							live: stillLive,
 							mergedPull,
+							blockerResolution: item.blockerResolution,
 						});
 					} else {
 						addNotice(

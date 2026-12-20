@@ -1767,6 +1767,7 @@ const isPersonNotice = (notice) =>
 // Only checks written directly to this session can record its receipt.
 function activeInboxEntries(inbox, session, dir, now) {
 	let occurrences;
+	let resolutionOwners;
 	const active = (notice) => {
 		if (notice.patrolOccurrence) {
 			try {
@@ -1778,8 +1779,14 @@ function activeInboxEntries(inbox, session, dir, now) {
 			const { key, id } = notice.patrolOccurrence;
 			if (!id || occurrences[key]?.id !== id) return null;
 		}
-		if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX)) {
-			const issues = liveDeliveryIssues(notice, now);
+		if (scopedDeliveryNotice(notice)) {
+			let issues = liveDeliveryIssues(notice, now);
+			if (notice.blockerResolution) {
+				resolutionOwners ??= readOwners({ dir });
+				issues = issues.filter(
+					(issue) => resolutionOwners[issue]?.session === session,
+				);
+			}
 			return issues.length ? deliveryNoticeWithIssues(notice, issues) : null;
 		}
 		if (isPersonNotice(notice)) {
@@ -2043,6 +2050,19 @@ export function blockerResolutionEvent(record) {
 
 export const DELIVERY_NOTICE_PREFIX = "resolved-delivery:";
 
+function scopedDeliveryNotice(notice) {
+	return (
+		notice.key.startsWith(DELIVERY_NOTICE_PREFIX) ||
+		Boolean(notice.blockerResolution)
+	);
+}
+
+export function blockerResolutionText(key, conclusion, issues) {
+	const detail = conclusion ? `（${conclusion}）` : "";
+	const waiting = issues.map((issue) => `#${issue}`).join("、");
+	return `巡检：卡点 ${key} 已解除${detail}。本会话负责的 ${waiting} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`;
+}
+
 function deliveryNoticeText(key, issues) {
 	const [kind, target] = key.slice(DELIVERY_NOTICE_PREFIX.length).split(":");
 	const conclusion = {
@@ -2069,7 +2089,13 @@ function deliveryNoticeWithIssues(notice, issues) {
 	const issueExpiresAt = Object.fromEntries(
 		issues.map((issue) => [issue, deliveryIssueExpiry(notice, issue)]),
 	);
-	const text = deliveryNoticeText(notice.key, issues);
+	const text = notice.blockerResolution
+		? blockerResolutionText(
+				notice.key.slice("resolved-".length),
+				notice.blockerResolution.conclusion,
+				issues,
+			)
+		: deliveryNoticeText(notice.key, issues);
 	assertRedacted(text);
 	return {
 		...notice,
@@ -2091,6 +2117,7 @@ export function reconcileDeliveryNotice(
 		expiresAt,
 		issueExpiresAt = {},
 		mergedPull,
+		blockerResolution,
 		dir = stateDir(),
 		now = new Date(),
 	},
@@ -2100,7 +2127,11 @@ export function reconcileDeliveryNotice(
 	ensureDir(join(dir, "notices"));
 	withLock(dir, `notices-${session}`, () => {
 		const notices = readJson(path, []).filter(current(now));
-		const previous = notices.find((item) => item.key === key);
+		const stored = notices.find((item) => item.key === key);
+		const previous =
+			stored?.blockerResolution?.version === blockerResolution?.version
+				? stored
+				: null;
 		const expiries = {};
 		if (previous) {
 			for (const issue of liveDeliveryIssues(previous, now))
@@ -2117,7 +2148,9 @@ export function reconcileDeliveryNotice(
 			.sort((a, b) => a - b);
 		if (
 			!due.length &&
-			(!previous || JSON.stringify(previous.issues) === JSON.stringify(issues))
+			(!stored ||
+				(previous &&
+					JSON.stringify(previous.issues) === JSON.stringify(issues)))
 		)
 			return;
 		// Replace the exact obsolete review together with the necessary merge
@@ -2156,6 +2189,7 @@ export function reconcileDeliveryNotice(
 						at: previous?.at ?? utcNow(now),
 						revision: due.length ? randomUUID() : previous?.revision,
 						issueExpiresAt: expiries,
+						...(blockerResolution && { blockerResolution }),
 					},
 					issues,
 				),
@@ -2273,6 +2307,7 @@ export function moveNotices(
 			(notice) => notice.state !== "event-reminder" && about(notice),
 		);
 		const handed = new Set();
+		const handedIssues = new Map();
 		for (const session of to) {
 			if (session === from) continue;
 			for (const item of moving) {
@@ -2303,7 +2338,7 @@ export function moveNotices(
 					continue;
 				}
 				const { key, state, text, expiresAt } = item;
-				if (key.startsWith(DELIVERY_NOTICE_PREFIX)) {
+				if (scopedDeliveryNotice(item)) {
 					const currentOwners = readOwners({ dir });
 					const due = liveDeliveryIssues(item, now).filter(
 						(issue) =>
@@ -2319,7 +2354,11 @@ export function moveNotices(
 							now,
 							due,
 							issueExpiresAt,
+							blockerResolution: item.blockerResolution,
 						});
+						const transferred = handedIssues.get(item) ?? new Set();
+						for (const issue of due) transferred.add(issue);
+						handedIssues.set(item, transferred);
 						handed.add(item);
 					}
 					continue;
@@ -2332,21 +2371,33 @@ export function moveNotices(
 				handed.add(item);
 			}
 		}
-		const kept = issues
-			? unread.filter(
-					(item) =>
-						!about(item) ||
-						item.issues.some((issue) => !issues.includes(issue)) ||
-						to.some((session) => sentBy(item, session)),
-				)
+		const remaining = issues
+			? unread.flatMap((item) => {
+					const transferred = handedIssues.get(item);
+					if (scopedDeliveryNotice(item)) {
+						if (!transferred) return [item];
+						const waiting = liveDeliveryIssues(item, now).filter(
+							(issue) => !transferred.has(issue),
+						);
+						return waiting.length
+							? [deliveryNoticeWithIssues(item, waiting)]
+							: [];
+					}
+					if (
+						about(item) &&
+						item.issues.every((issue) => issues.includes(issue)) &&
+						!to.some((session) => sentBy(item, session))
+					)
+						return [];
+					if (!handed.has(item) || !isPersonNotice(item)) return [item];
+					return [
+						eventNoticeWithIssues(
+							item,
+							item.issues.filter((issue) => !issues.includes(issue)),
+						),
+					];
+				})
 			: [];
-		const remaining = kept.map((item) => {
-			if (!handed.has(item)) return item;
-			const waiting = item.issues.filter((issue) => !issues.includes(issue));
-			if (item.key.startsWith(DELIVERY_NOTICE_PREFIX))
-				return deliveryNoticeWithIssues(item, waiting);
-			return isPersonNotice(item) ? eventNoticeWithIssues(item, waiting) : item;
-		});
 		for (const check of inbox.eventChecks) {
 			for (const issue of check.issues)
 				if (!issues || issues.includes(issue)) delete check.owners[issue];
@@ -2486,7 +2537,7 @@ export function toolInbox(session, turn, { dir, now, receive, receipt }) {
 							);
 							if (!remaining.length) return [];
 							return [
-								raw.key.startsWith(DELIVERY_NOTICE_PREFIX)
+								scopedDeliveryNotice(raw)
 									? deliveryNoticeWithIssues(raw, remaining)
 									: eventNoticeWithIssues(raw, remaining),
 							];
@@ -2562,9 +2613,19 @@ export function takeNotices(
 	ensureDir(dir);
 	return withLock(dir, `notices-${session}`, () => {
 		const inbox = readInbox(dir, session, { locked: true });
-		const unread = activeInboxNotices(inbox, session, dir, now);
+		const active = activeInboxEntries(inbox, session, dir, now);
+		const unread = active.map(({ notice }) => notice);
+		const delivered = new Map(active.map(({ raw, notice }) => [raw, notice]));
+		const remaining = inbox.notices.flatMap((raw) => {
+			if (!raw.blockerResolution) return [];
+			const taken = delivered.get(raw)?.issues ?? [];
+			const issues = liveDeliveryIssues(raw, now).filter(
+				(issue) => !taken.includes(issue),
+			);
+			return issues.length ? [deliveryNoticeWithIssues(raw, issues)] : [];
+		});
 		if (inbox.notices.length > 0)
-			commitNoticeTake(inbox, [], unread, session, dir, now);
+			commitNoticeTake(inbox, remaining, unread, session, dir, now);
 		if (ending && unread.length === 0) {
 			ensureDir(join(dir, "notice-stops"));
 			writeAtomic(stopped, `${JSON.stringify({ at: now.toISOString() })}\n`);
