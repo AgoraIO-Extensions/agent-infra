@@ -27,6 +27,7 @@ type Options = Pick<Run, "origin" | "env" | "templates" | "features" | "now"> & 
 };
 type Journeys = Pick<Run, "templateJourney" | "browserJourneys" | "featureJourneys">;
 
+const defaultTemplates = ["codex", "claude", "opencode", "pi"] as const satisfies readonly Template[];
 const invalidRun = "ACCEPTANCE_JOURNEY_SCOPE_MISMATCH";
 const unavailableModel = "ACCEPTANCE_JOURNEY_MODEL_UNAVAILABLE";
 const unavailableFiles = "ACCEPTANCE_JOURNEY_FILES_UNAVAILABLE";
@@ -37,7 +38,7 @@ function refuse(message: string): never {
 
 /** Assemble one selected accept run from the existing Owner, session, browser and feature adapters. */
 export function createAcceptanceJourneys({
-	origin, env, boundOwnerId, cancellation, access, models, templates = [], features = [], browser, filesForAgent, now,
+	origin, env, boundOwnerId, cancellation, access, models, templates = defaultTemplates, features = [], browser, filesForAgent, now,
 }: Options): Journeys {
 	const http = createAcceptanceHttpTransport(origin, { cancellation });
 	const session = createAcceptanceSessionFlow<Owner>({ ...access, cancellation, now });

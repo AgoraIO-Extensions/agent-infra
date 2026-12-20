@@ -603,6 +603,7 @@ for (const {
 	browser = false,
 } of [
 	{ env: "p1", scenario: "all-templates", templates: allTemplates },
+	{ env: "p1", scenario: "default-templates" },
 	{ env: "p2", scenario: "files", templates: [], features: ["files"] },
 	{ env: "p3", scenario: "skills", templates: [], features: ["skills"] },
 	{
@@ -636,10 +637,12 @@ for (const {
 		skip: browser && !realBrowser,
 		timeout: 20_000,
 	}, async (t) => {
+		const selected = templates ?? allTemplates;
+		const selection = templates === undefined ? {} : { templates };
 		const f = await fixture(t, {
 			env,
 			scenario,
-			chosen: [...templates, ...(features.length ? ["codex"] : [])],
+			chosen: [...selected, ...(features.length ? ["codex"] : [])],
 		});
 		const { origin, cancellation, trace } = f;
 		const http = createAcceptanceHttpTransport(origin, { cancellation });
@@ -661,7 +664,7 @@ for (const {
 			origin,
 			env,
 			boundOwnerId,
-			templates,
+			...selection,
 			features,
 			cancellation,
 			access,
@@ -689,7 +692,7 @@ for (const {
 			origin,
 			env,
 			boundOwnerId,
-			templates,
+			...selection,
 			features,
 			relayKey,
 			cancellation,
@@ -721,7 +724,7 @@ for (const {
 		);
 		assert.equal(
 			f.modelRequests(),
-			templates.length + Number(features.length > 0),
+			selected.length + Number(features.length > 0),
 		);
 		assert.equal(
 			trace.filter((row) => row === "file-selection:" + f.featureId).length,
@@ -783,7 +786,16 @@ for (const {
 				readFileSync(join(f.evidence, template + "-owner.png")).length > 0,
 			);
 		} else assert.deepEqual(readdirSync(f.evidence), []);
-		if (!failed) assert.deepEqual(Object.keys(receipt.templates), templates);
+		if (!failed) {
+			assert.deepEqual(Object.keys(receipt.templates), selected);
+			assert.deepEqual(
+				trace.filter((row) => row.startsWith("create:")),
+				[
+					...selected.map((template) => `create:${template}`),
+					...(features.length ? ["create:features"] : []),
+				],
+			);
+		}
 		for (const value of [
 			relayKey,
 			cookie,
