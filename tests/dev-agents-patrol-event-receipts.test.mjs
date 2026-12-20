@@ -292,8 +292,8 @@ test("a long turn keeps an unread resolution transferred to the resolver and rec
 			.map(({ key, issues }) => [key, issues])
 			.sort(([left], [right]) => left.localeCompare(right)),
 		[
-			["resolved-delivery:pr:57", [ISSUE]],
 			[`resolved-${KEY}`, [otherIssue]],
+			["resolved-independent-merge", [ISSUE]],
 		],
 	);
 });

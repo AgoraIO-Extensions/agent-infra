@@ -100,10 +100,10 @@ function ensureDir(path) {
 	mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
-function writeAtomic(path, text) {
+function writeAtomic(path, text, target = path) {
 	const temp = `${path}.${process.pid}.tmp`;
 	writeFileSync(temp, text, { mode: 0o600 });
-	renameSync(temp, path);
+	renameSync(temp, target);
 }
 
 export function withLock(dir, name, action) {
@@ -1140,6 +1140,7 @@ export function updateBlocker(
 		status,
 		conclusion,
 		resolutionEvent,
+		resolutionNotice,
 		resolvedBySession,
 		expect,
 		failureAttempt,
@@ -1200,6 +1201,7 @@ export function updateBlocker(
 		)
 			return null;
 		delete record.resolutionEvent;
+		delete record.resolutionNotice;
 		delete record.eventResolution;
 		if (
 			status === "resolved" &&
@@ -1215,7 +1217,9 @@ export function updateBlocker(
 		Object.assign(
 			record,
 			{ status, updatedAt: utcNow(now) },
-			resolutionEvent ? { resolutionEvent } : {},
+			resolutionEvent
+				? { resolutionEvent, ...(resolutionNotice && { resolutionNotice }) }
+				: {},
 			conclusion ? { conclusion } : {},
 			failureAttempt ? { failureAttempt } : {},
 			key === "deploy-production" ? { registration: randomUUID() } : {},
@@ -1604,14 +1608,48 @@ function noticePath(dir, session) {
 const eventChecksPath = (dir, session) =>
 	join(dir, "event-checks", `${session}.json`);
 
-function readInbox(dir, session) {
+const takeMarker = (path) => `${path}.take`;
+const takeStage = (path) => `${path}.taking`;
+
+// The inbox rename is the commit point. If interrupted afterwards, its staged
+// counterpart is gone and the prepared event receipts describe the committed take.
+function readEventRows(dir, session) {
+	const path = noticePath(dir, session);
+	const checks = eventChecksPath(dir, session);
+	if (existsSync(takeMarker(path)) && !existsSync(takeStage(path))) {
+		const staged = readJson(takeStage(checks), null);
+		if (staged) return staged;
+	}
+	return readJson(checks, []);
+}
+
+// Run under the session's notice lock before changing event-check records.
+function finishNoticeTake(dir, session) {
+	const path = noticePath(dir, session);
+	const marker = takeMarker(path);
+	if (!existsSync(marker)) return;
+	const checks = eventChecksPath(dir, session);
+	if (existsSync(takeStage(path))) {
+		// The take didn't commit. Clear its marker before deleting the stage
+		// whose presence proves that the inbox rename hasn't happened.
+		rmSync(marker, { force: true });
+		rmSync(takeStage(path), { force: true });
+		rmSync(takeStage(checks), { force: true });
+		return;
+	}
+	if (existsSync(takeStage(checks))) renameSync(takeStage(checks), checks);
+	rmSync(marker, { force: true });
+}
+
+function readInbox(dir, session, { locked = false } = {}) {
+	if (locked) finishNoticeTake(dir, session);
 	return {
+		eventChecks: readEventRows(dir, session),
 		notices: readJson(noticePath(dir, session), []),
-		eventChecks: readJson(eventChecksPath(dir, session), []),
 	};
 }
 
-function writeEventChecks(dir, session, checks, now) {
+function writeEventChecks(dir, session, checks, now, { staged = false } = {}) {
 	const path = eventChecksPath(dir, session);
 	// Keep evidence through the next daily check, so a later round can report
 	// an expired notice or the disposition of its registration.
@@ -1620,9 +1658,13 @@ function writeEventChecks(dir, session, checks, now) {
 			Date.parse(check.expiresAt) + NOTIFY_TTL_HOURS * 3_600_000 >
 			now.getTime(),
 	);
-	if (recent.length > 0) {
+	if (recent.length > 0 || staged) {
 		ensureDir(join(dir, "event-checks"));
-		writeAtomic(path, `${JSON.stringify(recent, null, 2)}\n`);
+		writeAtomic(
+			path,
+			`${JSON.stringify(recent, null, 2)}\n`,
+			staged ? takeStage(path) : path,
+		);
 	} else rmSync(path, { force: true });
 }
 
@@ -1644,7 +1686,8 @@ function eventNoticeCurrent(check, issue, session, blocker, owners) {
 function reviewUnchangedEvent(blocker, issue, session, { dir, now }) {
 	withLock(dir, `notices-${session}`, () => {
 		const owners = readOwners({ dir });
-		const checks = readJson(eventChecksPath(dir, session), []);
+		finishNoticeTake(dir, session);
+		const checks = readEventRows(dir, session);
 		let changed = false;
 		for (const check of checks) {
 			if (
@@ -1904,7 +1947,7 @@ export function writeEventCheckNotice(
 	return withLock(dir, "owners", () =>
 		withLock(dir, `blocker-${check.key}`, () =>
 			withLock(dir, `notices-${session}`, () => {
-				const inbox = readInbox(dir, session);
+				const inbox = readInbox(dir, session, { locked: true });
 				const blocker = readJson(blockerPath(dir, check.key), null);
 				const owners = readOwners({ dir });
 				const row = followUp
@@ -2224,7 +2267,7 @@ export function moveNotices(
 	const sentBy = (item, session) =>
 		String(item.key).startsWith(`notify|${session}|`);
 	return withLock(dir, `notices-${from}`, () => {
-		const inbox = readInbox(dir, from);
+		const inbox = readInbox(dir, from, { locked: true });
 		const unread = inbox.notices.filter(current(now));
 		const moving = unread.filter(
 			(notice) => notice.state !== "event-reminder" && about(notice),
@@ -2315,9 +2358,11 @@ export function moveNotices(
 	});
 }
 
-function recordEventReceipts(inbox, notices, session, dir, now) {
+function commitNoticeTake(inbox, unread, delivered, session, dir, now) {
+	const path = noticePath(dir, session);
+	const contents = `${JSON.stringify(unread, null, 2)}\n`;
 	let received = false;
-	for (const notice of notices) {
+	for (const notice of delivered) {
 		if (notice.state !== "check" || !notice.eventCheckId) continue;
 		const row = inbox.eventChecks.find(
 			(check) => check.id === notice.eventCheckId,
@@ -2326,7 +2371,23 @@ function recordEventReceipts(inbox, notices, session, dir, now) {
 		for (const issue of notice.issues) row.received[issue] = now.toISOString();
 		received = true;
 	}
-	if (received) writeEventChecks(dir, session, inbox.eventChecks, now);
+	if (!received) {
+		writeAtomic(path, contents);
+		return;
+	}
+
+	// Stage both writes before taking anything. A failed prepare leaves the
+	// original notice and event check readable for retry by either hook.
+	writeEventChecks(dir, session, inbox.eventChecks, now, { staged: true });
+	writeAtomic(path, contents, takeStage(path));
+	writeAtomic(takeMarker(path), "{}\n");
+	renameSync(takeStage(path), path);
+	try {
+		finishNoticeTake(dir, session);
+	} catch {
+		// The inbox rename committed. Readers can use the staged receipts,
+		// and the next locked read retries finalization. Return this batch.
+	}
 }
 
 export const TOOL_INBOX_COMMAND = "true # agent-infra inbox";
@@ -2395,7 +2456,7 @@ export function toolInbox(session, turn, { dir, now, receive, receipt }) {
 	const ledgerPath = join(dir, "notice-tool-receipts", `${session}.json`);
 	return withLock(dir, "owners", () =>
 		withLock(dir, `notices-${session}`, () => {
-			const inbox = readInbox(dir, session);
+			const inbox = readInbox(dir, session, { locked: true });
 			let entries = toolInboxEntries(inbox, session, dir, now);
 			const saved = readJson(ledgerPath, null);
 			const ledger = saved?.turn === turn ? saved : { turn };
@@ -2430,10 +2491,9 @@ export function toolInbox(session, turn, { dir, now, receive, receipt }) {
 									: eventNoticeWithIssues(raw, remaining),
 							];
 						});
-						writeAtomic(path, `${JSON.stringify(unread, null, 2)}\n`);
-						// A failed inbox write is still pending and cannot prove receipt.
-						recordEventReceipts(
+						commitNoticeTake(
 							inbox,
+							unread,
 							acknowledged.map(({ notice }) => notice),
 							session,
 							dir,
@@ -2498,17 +2558,13 @@ export function takeNotices(
 	session,
 	{ dir = stateDir(), now = new Date(), ending = false } = {},
 ) {
-	const path = noticePath(dir, session);
 	const stopped = stopPath(dir, session);
 	ensureDir(dir);
 	return withLock(dir, `notices-${session}`, () => {
-		const inbox = readInbox(dir, session);
+		const inbox = readInbox(dir, session, { locked: true });
 		const unread = activeInboxNotices(inbox, session, dir, now);
-		// A tracking record on disk is only a reservation. Save receipts after
-		// the actual removal, so interruption cannot turn a pending notice into
-		// a positive receipt.
-		if (inbox.notices.length > 0) writeAtomic(path, "[]\n");
-		recordEventReceipts(inbox, unread, session, dir, now);
+		if (inbox.notices.length > 0)
+			commitNoticeTake(inbox, [], unread, session, dir, now);
 		if (ending && unread.length === 0) {
 			ensureDir(join(dir, "notice-stops"));
 			writeAtomic(stopped, `${JSON.stringify({ at: now.toISOString() })}\n`);
@@ -3159,7 +3215,7 @@ export function startWakeReview(
 	}
 	const owners = readOwners({ dir });
 	const blockers = listBlockers({ dir });
-	const checks = readJson(eventChecksPath(dir, session), []);
+	const checks = readEventRows(dir, session);
 	const issues = {};
 	for (const notice of notices) {
 		const check =
@@ -3208,7 +3264,7 @@ export function finishWakeReview(
 	if (!review || repeated) return "";
 	const owners = readOwners({ dir });
 	const blockers = listBlockers({ dir });
-	const checks = readJson(eventChecksPath(dir, session), []);
+	const checks = readEventRows(dir, session);
 	const pending = Object.entries(review.issues)
 		.filter(([issue, receipt]) => {
 			const claim = owners[issue];

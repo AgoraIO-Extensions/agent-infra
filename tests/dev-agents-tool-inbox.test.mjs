@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import {
+import fs, {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -374,4 +376,95 @@ test("a partial event handoff keeps both Issues available to their owners", asyn
 			await successor(`${receive} ${proof(moved)}`);
 			assert.deepEqual(h.peek(other), []);
 		});
+});
+
+test("a failed event receipt write can be retried from either inbox hook", async (t) => {
+	for (const path of ["tool", "Stop"]) {
+		await t.test(path, async (t) => {
+			const h = fixture(t);
+			const wait = sharedEvent(h, [42]);
+			const batch =
+				path === "tool" ? text(await h.tool(receive)) : text(await h.tool());
+			const read =
+				path === "tool" ? () => h.tool(`${receive} ${proof(batch)}`) : h.stop;
+			const obstacle = join(
+				h.options.dir,
+				"event-checks",
+				`${session}.json.${process.pid}.tmp`,
+			);
+			mkdirSync(obstacle);
+			await assert.rejects(read);
+			let row = readEventChecks(session, h.options)[0];
+			assert.deepEqual(row.pending, [42]);
+			assert.equal(row.received, undefined);
+			rmSync(obstacle, { recursive: true });
+			const response = await read();
+			if (path === "Stop") assert.match(response.reason, /#42/);
+			openBlocker("shared-event", { ...wait, issue: 42 });
+			row = readEventChecks(session, h.options)[0];
+			assert.deepEqual(row.pending, []);
+			assert.ok(row.received[42]);
+			assert.ok(row.reviewed[42]);
+			assert.equal(await h.stop(), null);
+		});
+	}
+});
+
+test("the inbox rename decides recovery after an interrupted event take", async (t) => {
+	for (const committed of [false, true]) {
+		await t.test(committed ? "committed" : "prepared", async (t) => {
+			const h = fixture(t);
+			const wait = sharedEvent(h, [42]);
+			const inbox = join(h.options.dir, "notices", `${session}.json`);
+			const checks = join(h.options.dir, "event-checks", `${session}.json`);
+			const rows = JSON.parse(readFileSync(checks, "utf8"));
+			rows[0].received = { 42: h.options.now.toISOString() };
+			writeFileSync(`${checks}.taking`, JSON.stringify(rows));
+			writeFileSync(`${inbox}.taking`, "[]");
+			writeFileSync(`${inbox}.take`, "{}");
+			if (committed) renameSync(`${inbox}.taking`, inbox);
+			const row = readEventChecks(session, h.options)[0];
+			assert.deepEqual(row.pending, committed ? [] : [42]);
+			assert.equal(Boolean(row.received?.[42]), committed);
+			const response = await h.stop();
+			if (committed) assert.equal(response, null);
+			else assert.match(response.reason, /#42/);
+			openBlocker("shared-event", { ...wait, issue: 42 });
+			assert.ok(readEventChecks(session, h.options)[0].reviewed[42]);
+		});
+	}
+});
+
+test("Stop returns committed notices even when final receipt publication fails", async (t) => {
+	const h = fixture(t);
+	const wait = sharedEvent(h, [42]);
+	const checks = join(h.options.dir, "event-checks", `${session}.json`);
+	const rename = fs.renameSync;
+	const receiptRename = t.mock.method(fs, "renameSync", (from, to) => {
+		if (from === `${checks}.taking` && to === checks) {
+			const error = new Error("injected EIO during final publication");
+			error.code = "EIO";
+			throw error;
+		}
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		const response = await h.stop();
+		assert.match(response.reason, /#42/);
+		const row = readEventChecks(session, h.options)[0];
+		assert.deepEqual(row.pending, []);
+		assert.ok(row.received[42]);
+		assert.ok(
+			receiptRename.mock.calls.some(
+				({ arguments: [from] }) => from === `${checks}.taking`,
+			),
+		);
+	} finally {
+		receiptRename.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.equal(await h.stop(), null);
+	openBlocker("shared-event", { ...wait, issue: 42 });
+	assert.ok(readEventChecks(session, h.options)[0].reviewed[42]);
 });

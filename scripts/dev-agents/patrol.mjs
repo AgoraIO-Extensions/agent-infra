@@ -702,7 +702,13 @@ export function wakeNotices(blockers, unclassified, options) {
 				record && record.status !== "resolved" && unclassifiedBlocker(record),
 		);
 	const notices = (woken, lastActive, fresh) => [
-		...resolutionNotices(blockers, { ...options, woken, lastActive, fresh }),
+		...resolutionNotices(blockers, {
+			...options,
+			groupPublications: options.woken,
+			woken,
+			lastActive,
+			fresh,
+		}),
 		...unclassifiedWakeups(pending, { ...options, woken }).map((item) => ({
 			...item,
 			kind: "unclassified",
@@ -1179,58 +1185,45 @@ function wakeFinding({ waiting }, owners) {
 	};
 }
 
-// Use delivery receipts for verified explicit waits and group registrations
-// for the same event and owner. Keep recent resolutions eligible when another
-// matching wait resolves.
+// Group matching waits resolved together. An independent patrol resolution
+// keeps its blocker notice even when an earlier notice has the same event.
 function groupPatrolResolutions(
 	resolutions,
 	{ blockers = [], owners = {}, issueRead },
-	now,
 ) {
 	const events = new Map();
 	const records = new Map(blockers.map((record) => [record.key, record]));
-	const add = (record, event) => {
-		if (!event) return;
-		for (const issue of record.waiting ?? []) {
+	for (const { key, resolutionEvent } of resolutions) {
+		if (!resolutionEvent) continue;
+		for (const issue of records.get(key).waiting ?? []) {
 			const session = owners[issue]?.session;
 			if (!session) continue;
-			const key = `${session}|${event}`;
-			const group = events.get(key) ?? new Set();
-			group.add(record.key);
-			events.set(key, group);
+			const id = `${session}|${resolutionEvent}`;
+			const group = events.get(id) ?? new Set();
+			group.add(key);
+			events.set(id, group);
 		}
-	};
-	for (const record of blockers) {
-		if (
-			record.status === "resolved" &&
-			hoursSince(record.updatedAt, now) <= WAKE_WINDOW_HOURS
-		)
-			add(record, record.resolutionEvent);
 	}
-	for (const { key, resolutionEvent } of resolutions)
-		add(records.get(key), resolutionEvent);
 	const grouped = new Set(
 		[...events.values()]
 			.filter((group) => group.size > 1)
 			.flatMap((group) => [...group]),
 	);
 	return resolutions.map(({ resolutionEvent, ...resolution }) => {
+		if (!resolutionEvent) return resolution;
+		if (grouped.has(resolution.key)) return { ...resolution, resolutionEvent };
 		const record = records.get(resolution.key);
-		const verifiedWait =
-			resolutionEvent &&
-			ordinaryDeliveryBlocker(record) &&
+		const verified =
+			waitingForDelivery(record, resolutionEvent) &&
 			record.waiting?.some((issue) => {
 				const read = issueRead?.(issue);
 				return (
 					read?.open && read.complete && read.claim === owners[issue]?.session
 				);
 			});
-		return {
-			...resolution,
-			...(resolutionEvent && (grouped.has(resolution.key) || verifiedWait)
-				? { resolutionEvent }
-				: {}),
-		};
+		return verified
+			? { ...resolution, resolutionEvent, resolutionNotice: "blocker" }
+			: resolution;
 	});
 }
 
@@ -1465,7 +1458,7 @@ export function evaluate(snapshot, now = new Date()) {
 	}
 	return {
 		findings,
-		resolutions: groupPatrolResolutions(resolutions, snapshot, now),
+		resolutions: groupPatrolResolutions(resolutions, snapshot),
 		evaluated: [...evaluated],
 		unsettled,
 		unclassified,
@@ -1765,6 +1758,10 @@ function deliveryReceiptId(record, event, owner, issue) {
 	return `delivery|${owner.session}|${event}|${issue}|${version}`;
 }
 
+function deliveryGroupId(record, event, owner, issue) {
+	return `delivery-group${deliveryReceiptId(record, event, owner, issue).slice("delivery".length)}`;
+}
+
 function deliveredIssue(woken, id, now) {
 	const at = woken?.[id];
 	return Boolean(at) && hoursSince(at, now) <= WAKE_WINDOW_HOURS;
@@ -1814,6 +1811,35 @@ function resolutionNotices(blockers, options) {
 			record.eventResolution?.session === item.session
 		)
 			continue;
+		const grouped =
+			event &&
+			(record.resolutionNotice !== "blocker" ||
+				item.issues.some((issue) =>
+					deliveredIssue(
+						options.groupPublications,
+						deliveryGroupId(record, event, options.owners[issue], issue),
+						options.now,
+					),
+				));
+		// Group membership is distinct from publication. It lets a known
+		// registration finish a partial group without covering an independent
+		// registration first declared in a later round.
+		const groupReceipts = [];
+		if (grouped && record.resolutionNotice !== "blocker") {
+			for (const candidate of options.deliveryWaits ?? blockers) {
+				if (
+					!candidate.registration ||
+					candidate.resolutionNotice === "blocker" ||
+					!waitingForDelivery(candidate, event)
+				)
+					continue;
+				for (const issue of candidate.waiting ?? []) {
+					const owner = options.owners[issue];
+					if (owner?.session === item.session)
+						groupReceipts.push(deliveryGroupId(candidate, event, owner, issue));
+				}
+			}
+		}
 		const receipts = {};
 		if (event) {
 			item.issues = item.issues.filter((issue) => {
@@ -1850,24 +1876,26 @@ function resolutionNotices(blockers, options) {
 			});
 			if (!item.issues.length) continue;
 		}
-		const notice = event
+		const notice = grouped
 			? `${DELIVERY_NOTICE_PREFIX}${event}`
 			: `resolved-${item.key}`;
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
 		if (existing) {
 			existing.issues = [...new Set([...existing.issues, ...item.issues])];
-			if (event)
+			if (event) {
+				existing.groupReceipts.push(...groupReceipts);
 				for (const issue of item.issues) {
 					existing.receipts[issue] ??= [];
 					existing.receipts[issue].push(...receipts[issue]);
 				}
+			}
 		} else
 			notices.set(identity, {
 				...item,
 				kind: "resolved",
 				notice,
-				...(event && { event, receipts }),
+				...(event && { event, receipts, groupReceipts }),
 			});
 	}
 	return [...notices.values()];
@@ -1883,9 +1911,8 @@ export function withResolutions(blockers, resolutions, now) {
 					...record,
 					status: "resolved",
 					conclusion: resolved.get(record.key).conclusion,
-					...(resolved.get(record.key).resolutionEvent && {
-						resolutionEvent: resolved.get(record.key).resolutionEvent,
-					}),
+					resolutionEvent: resolved.get(record.key).resolutionEvent,
+					resolutionNotice: resolved.get(record.key).resolutionNotice,
 					updatedAt: utcNow(now),
 				}
 			: record,
@@ -1938,7 +1965,10 @@ export function wake(
 							),
 						)
 					: item.event
-						? item.issues.flatMap((issue) => item.receipts[issue])
+						? [
+								...item.issues.flatMap((issue) => item.receipts[issue]),
+								...item.groupReceipts,
+							]
 						: item.checkPrefix
 							? [
 									`${item.checkPrefix}${item.session}|${item.issues.join(",")}|${utcNow(now)}`,
@@ -1957,7 +1987,7 @@ export function wake(
 			continue;
 		}
 		const at = Date.parse(
-			id.startsWith("delivery|")
+			id.startsWith("delivery|") || id.startsWith("delivery-group|")
 				? woken[id]
 				: id.slice(id.lastIndexOf("|") + 1),
 		);
@@ -2062,7 +2092,7 @@ export function writeWakeNotices(
 				}
 				return withCurrentOwner(item, (issues) => {
 					if (!issues.length) return null;
-					if (item.event) {
+					if (item.notice.startsWith(DELIVERY_NOTICE_PREFIX)) {
 						let stillLive = live.get(id(item))?.issues ?? item.issues;
 						if (resolutionOwners)
 							stillLive = currentResolutionIssues(
@@ -3639,6 +3669,7 @@ export async function patrol({
 					status: "resolved",
 					conclusion: item.conclusion,
 					resolutionEvent: item.resolutionEvent,
+					resolutionNotice: item.resolutionNotice,
 					expect: {
 						updatedAt: item.updatedAt,
 						wait: item.wait,

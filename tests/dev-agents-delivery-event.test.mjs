@@ -1198,7 +1198,7 @@ test("patrol publishes a single explicit Issue result with same-second lease act
 		await h.round(new Date(second + 900));
 		assert.equal(h.blocker("issue-dependency").status, "resolved");
 		assert.equal(
-			h.notices(OWNER).find(({ key }) => key === "resolved-delivery:issue:41")
+			h.notices(OWNER).find(({ key }) => key === "resolved-issue-dependency")
 				?.issues[0],
 			42,
 		);
@@ -1206,4 +1206,89 @@ test("patrol publishes a single explicit Issue result with same-second lease act
 	}
 	await h.round(new Date(second + 1_100));
 	assert.deepEqual(h.notices(OWNER), []);
+});
+
+test("patrol preserves same-second registrations of a single built-in PR wait", async (t) => {
+	const h = setup(t, {
+		prs: {
+			51: { repository: {}, pullRequest: { number: 51, state: "MERGED" } },
+		},
+	});
+	const second = Math.floor(h.now.getTime() / 1000) * 1000;
+	const at = (offset) => new Date(second + offset);
+	for (const offset of [0, 500, 1500]) {
+		openBlocker("pr-51", {
+			agent: "main",
+			issue: 42,
+			dir: h.dir,
+			now: at(offset),
+		});
+		renewLease(OWNER, { dir: h.dir, now: at(offset + 50) });
+		await h.round(at(offset + 100));
+		assert.equal(h.blocker("pr-51").status, "resolved");
+		const notices = takeNotices(OWNER, { dir: h.dir, now: at(offset + 200) });
+		assert.deepEqual(
+			notices.map(({ key }) => key),
+			["resolved-pr-51"],
+		);
+	}
+	await h.round(at(1900));
+	assert.deepEqual(h.notices(OWNER), []);
+});
+
+test("a later independent registration keeps both unread notices and one wake", async (t) => {
+	const h = setup(t);
+	h.wait("first-wait", 42);
+	await h.round(h.now);
+	h.wait("second-wait", 42);
+	await h.round(new Date(h.now.getTime() + 60_000));
+	assert.deepEqual(
+		h
+			.notices(OWNER)
+			.map(({ key }) => key)
+			.sort(),
+		["resolved-first-wait", "resolved-second-wait"],
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	own(42, OTHER, {
+		dir: h.dir,
+		now: new Date(h.now.getTime() + 61_000),
+		force: true,
+	});
+	assert.deepEqual(
+		h
+			.notices(OTHER)
+			.map(({ key }) => key)
+			.sort(),
+		["resolved-first-wait", "resolved-second-wait"],
+	);
+	assert.deepEqual(h.notices(OWNER), []);
+});
+
+test("a same-second wait declared after a grouped publication retains its own notice", async (t) => {
+	const h = setup(t);
+	const second = Math.floor(h.now.getTime() / 1000) * 1000;
+	const at = (offset) => new Date(second + offset);
+	const declare = (key, offset) =>
+		openBlocker(key, {
+			agent: "main",
+			issue: 42,
+			wait: "issue:41",
+			dir: h.dir,
+			now: at(offset),
+		});
+	declare("first-wait", 0);
+	declare("second-wait", 0);
+	assert.equal(h.event("issue-closed", source, { now: at(100) }).notices, 1);
+	declare("later-wait", 500);
+	await h.round(at(900));
+	assert.deepEqual(
+		h
+			.notices(OWNER)
+			.map(({ key }) => key)
+			.sort(),
+		["resolved-delivery:issue:41", "resolved-later-wait"],
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
 });
