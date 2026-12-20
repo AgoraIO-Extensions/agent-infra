@@ -456,3 +456,36 @@ Connection capability 保持关闭；本项交付不代表完整模板整装通�
 `opencode-native.test.ts` 使用真实 Pi CLI 和合成 Messages 服务，不能替代真实模型验收。
 CI 在固定 Linux 镜像中运行同一 conformance，并沿用 non-root、只读根文件系统和明确
 可写挂载；完整验收须绑定干净源码、镜像 Digest、实际模型及双用户/重启证据。
+
+## Paseo stdio 镜像组件
+
+四模板从 `paseo-stdio` 阶段复制同一只读程序。受信启动方核对源码 revision 与程序 SHA-256，
+以空环境、工作目录 `/` 和固定命令
+`/usr/local/bin/node --disable-sigusr1 /opt/paseo/stdio/relay.mjs` 启动原生 MCP 子进程。
+
+候选接线位于 `runPaseoPodCompanion` 的 `launch`。受信启动方沿原启动链交付 Harness 与
+relay 的 pidfd、原 Harness 端的 stdio 描述符、私有启动管道的写端以及已经建立的原 Host
+控制连接。`preparePaseoStdioPeer` 核对原进程、固定启动及原 stdin/stdout。匿名管道的
+两端必须指向同一内核管道且读写方向匹配；Unix stream socketpair 的两端必须由内核相互确认。
+relay 保留 Harness 交付的 stdin/stdout，启动管道仅暂用 fd 3。受信启动方在启动期间保持
+工具隔离并核验部署方的隔离证据。
+
+原 Harness 保护生效后，companion 一次性激活固定 Unix listener。relay 在内存保护生效后
+可连接。完成 Host 绑定后，companion 再次核实隔离、原许可及内核对端，关闭启动管道并放行
+字节。正常结束时，原许可仍有效的 Host 可以读完已认证连接留下的尾部字节。Host 控制连接
+任一方向结束或原许可撤销时封闭字节流，包括尚未交付的缓冲数据。撤销时 companion 用
+pidfd 终止已核实实例，原启动方负责回收子进程。当前普通 companion 入口继续使用原有装配。
+候选接线仍须核实实际 Provider 的启动行为及工具对控制挂载、daemon、原生管道的隔离。
+
+RuntimeHost 类型检查覆盖镜像控制组件的 TypeScript 源码。构建时使用锁定的 TypeScript
+编译器生成运行文件，再按四个最终目标回读相同程序。取得同一架构下的本地镜像 ID 后执行：
+
+```bash
+node deploy/runtime/paseo/verify-stdio-images.mjs \
+  <docker-context> <source-sha> <codex-iid> <claude-iid> <opencode-iid> <pi-iid>
+```
+
+验证从各最终目标回读来源和摘要，在独立 Linux PID namespace 中以 UID/GID 1000、
+只读 rootfs、drop ALL、no-new-privileges 和默认 seccomp 跑组件测试。固定程序覆盖双向
+字节、半关闭、背压及异常退出。进程归属用受信测试 Harness 验证，真实 Provider 的启动和
+工具边界须在候选接线后验证。
