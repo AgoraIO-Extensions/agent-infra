@@ -6,6 +6,7 @@ import {
 	type PaseoAgent,
 	type PaseoAgentPermissionResponse,
 	type PaseoAgentTimelineEvent,
+	type PaseoAgentTimelineHandle,
 	type PaseoAgentTimelineRefetchOptions,
 } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
@@ -402,7 +403,7 @@ export class PaseoTransport {
 		agentId: string,
 		options?: PaseoAgentTimelineRefetchOptions,
 		authorizeRestore?: () => Promise<void>,
-	) {
+	): ReturnType<PaseoAgentTimelineHandle["refetch"]> {
 		const agent = await this.fetchAgent(agentId);
 		if (!agent) throw new PaseoTransportError("unavailable");
 		this.assertEffectivePermissions(agent);

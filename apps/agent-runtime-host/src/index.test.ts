@@ -103,8 +103,7 @@ const runtimeAssemblyMocks = vi.hoisted(() => ({
 	openClaudeRuntimeDriver: vi.fn(),
 	openCodexRuntimeDriver: vi.fn(),
 	openCodexSessionExecutorAdmission: vi.fn(),
-	openPaseoCodexRuntime: vi.fn(),
-	openPaseoClaudeRuntime: vi.fn(),
+	openPaseoRuntime: vi.fn(),
 	openOpenCodeRuntime: vi.fn(),
 	openPiRuntime: vi.fn(),
 	verifyCodexPilotInstallation: vi.fn(),
@@ -144,8 +143,7 @@ vi.mock("@agent-infra/agent-runtime", async (importOriginal) => {
 		CodexRuntimeDriver: MockCodexRuntimeDriver,
 		openCodexSessionExecutorAdmissionV1:
 			runtimeAssemblyMocks.openCodexSessionExecutorAdmission,
-		openPaseoCodexRuntime: runtimeAssemblyMocks.openPaseoCodexRuntime,
-		openPaseoClaudeRuntime: runtimeAssemblyMocks.openPaseoClaudeRuntime,
+		openPaseoRuntime: runtimeAssemblyMocks.openPaseoRuntime,
 		openOpenCodeRuntime: runtimeAssemblyMocks.openOpenCodeRuntime,
 		openPiRuntime: runtimeAssemblyMocks.openPiRuntime,
 		verifyCodexPilotInstallation:
@@ -423,8 +421,7 @@ afterEach(async () => {
 		actualMessageRuntimes.ClaudeRuntimeDriver.open,
 	);
 	runtimeAssemblyMocks.openCodexRuntimeDriver.mockReset();
-	runtimeAssemblyMocks.openPaseoCodexRuntime.mockReset();
-	runtimeAssemblyMocks.openPaseoClaudeRuntime.mockReset();
+	runtimeAssemblyMocks.openPaseoRuntime.mockReset();
 	runtimeAssemblyMocks.openCodexSessionExecutorAdmission.mockReset();
 	runtimeAssemblyMocks.openOpenCodeRuntime.mockClear();
 	runtimeAssemblyMocks.openOpenCodeRuntime.mockImplementation(
@@ -443,6 +440,65 @@ afterEach(async () => {
 });
 
 describe("RuntimeHost environment assembly", () => {
+	it.each([
+		["codex", "codex", "codex-paseo-driver"],
+		["claude", "claude", "claude-paseo-driver"],
+		["acp", "opencode", "acp-driver"],
+		["pi", "pi", "pi-driver"],
+	] as const)(
+		"opens the shared SDK runtime for %s and fails closed on startup",
+		async (binding, template, directory) => {
+			const { values } = await sessionExecutorFixture();
+			delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+			delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+			values.AGENT_INFRA_RUNTIME_DRIVER = binding;
+			values.AGENT_INFRA_RUNTIME_TRANSPORT = "paseo-sdk-pod";
+			values.AGENT_INFRA_RUNTIME_SESSION_SCOPE = "agent-a:conversation-a";
+			values.AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION =
+				sessionScopeAttestationV1(
+					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+					"agent-a:conversation-a",
+				);
+			if (binding !== "codex") {
+				const configuration = JSON.parse(
+					values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
+				);
+				values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
+					...configuration,
+					modelOptions: [
+						{
+							...configuration.modelOptions[0],
+							protocol: "anthropic-messages-v1",
+							authentication: binding === "claude" ? "bearer" : "api-key",
+						},
+					],
+				});
+			}
+			const oldEntrypoints = [
+				runtimeAssemblyMocks.openCodexRuntimeDriver,
+				runtimeAssemblyMocks.openClaudeRuntimeDriver,
+				runtimeAssemblyMocks.openOpenCodeRuntime,
+				runtimeAssemblyMocks.openPiRuntime,
+			];
+			for (const open of oldEntrypoints)
+				open.mockRejectedValue(new Error("unexpected native startup"));
+			const failure = new Error("SDK startup failed");
+			runtimeAssemblyMocks.openPaseoRuntime.mockRejectedValueOnce(failure);
+
+			await expect(assembleRuntimeHost(values)).rejects.toBe(failure);
+			expect(
+				runtimeAssemblyMocks.openPaseoRuntime,
+			).toHaveBeenCalledExactlyOnceWith(
+				template,
+				expect.objectContaining({
+					path: join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", directory),
+				}),
+			);
+			for (const open of oldEntrypoints) expect(open).not.toHaveBeenCalled();
+		},
+	);
+
 	it("keeps the SDK Codex Agent validation Host read-only without a fabricated Session scope", async () => {
 		const { values } = await sessionExecutorFixture();
 		delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
@@ -461,7 +517,7 @@ describe("RuntimeHost environment assembly", () => {
 		};
 		values.AGENT_INFRA_RUNTIME_READINESS_BINDING = JSON.stringify(binding);
 		values.AGENT_INFRA_RUNTIME_TEXT_ONLY = "true";
-		runtimeAssemblyMocks.openPaseoCodexRuntime.mockImplementation(async () => {
+		runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(async () => {
 			const driver = await FakeRuntimeDriver.open(
 				join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", "validator.json"),
 			);
@@ -551,14 +607,15 @@ describe("RuntimeHost environment assembly", () => {
 				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
 				"agent-a:conversation-a",
 			);
-		runtimeAssemblyMocks.openPaseoCodexRuntime.mockImplementation(async () =>
+		runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(async () =>
 			FakeRuntimeDriver.open(
 				join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", "sdk-fixture.json"),
 			),
 		);
 		const runtime = await assembleRuntimeHost(values);
 		try {
-			expect(runtimeAssemblyMocks.openPaseoCodexRuntime).toHaveBeenCalledWith(
+			expect(runtimeAssemblyMocks.openPaseoRuntime).toHaveBeenCalledWith(
+				"codex",
 				expect.objectContaining({
 					modelOptions: [
 						expect.objectContaining({
@@ -643,8 +700,8 @@ describe("RuntimeHost environment assembly", () => {
 			else throw new Error("Unexpected qualification Pod input");
 		}
 		env.AGENT_INFRA_RUNTIME_DATA_DIR = values.AGENT_INFRA_RUNTIME_DATA_DIR;
-		runtimeAssemblyMocks.openPaseoCodexRuntime.mockImplementation(
-			actualMessageRuntimes.openPaseoCodexRuntime,
+		runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(
+			actualMessageRuntimes.openPaseoRuntime,
 		);
 		const host = await assembleRuntimeHost(env);
 		try {
@@ -821,14 +878,15 @@ describe("RuntimeHost environment assembly", () => {
 					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
 					"agent-a:conversation-a",
 				);
-			runtimeAssemblyMocks.openPaseoCodexRuntime.mockImplementation(async () =>
+			runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(async () =>
 				FakeRuntimeDriver.open(
 					join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", "sdk-fixture.json"),
 				),
 			);
 			const runtime = await assembleRuntimeHost(values);
 			try {
-				expect(runtimeAssemblyMocks.openPaseoCodexRuntime).toHaveBeenCalledWith(
+				expect(runtimeAssemblyMocks.openPaseoRuntime).toHaveBeenCalledWith(
+					"codex",
 					expect.objectContaining({
 						textOnly,
 						modelOptions: [
@@ -1493,8 +1551,9 @@ describe("RuntimeHost environment assembly", () => {
 			),
 		});
 		let openedWith: Record<string, unknown> | undefined;
-		runtimeAssemblyMocks.openPaseoClaudeRuntime.mockImplementation(
-			async (options: Record<string, unknown>) => {
+		runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(
+			async (template: string, options: Record<string, unknown>) => {
+				expect(template).toBe("claude");
 				openedWith = options;
 				return FakeRuntimeDriver.open(
 					join(dataDirectory, "claude-paseo-driver.json"),
@@ -1507,7 +1566,7 @@ describe("RuntimeHost environment assembly", () => {
 			prepareConnectionInstall: prepare,
 		});
 		try {
-			expect(openedWith).toMatchObject({ paseoCompanion: true });
+			expect(openedWith?.path).toBe(join(dataDirectory, "claude-paseo-driver"));
 			expect(openedWith?.authorizeModelAction).toBeTypeOf("function");
 			expect(openedWith?.authorizeInitialModelAction).toBeTypeOf("function");
 			expect(prepare).not.toHaveBeenCalled();
@@ -1903,7 +1962,7 @@ describe("RuntimeHost environment assembly", () => {
 					],
 				}),
 			};
-			runtimeAssemblyMocks.openPiRuntime.mockImplementation(async () =>
+			runtimeAssemblyMocks.openPaseoRuntime.mockImplementation(async () =>
 				FakeRuntimeDriver.open(
 					join(base.AGENT_INFRA_RUNTIME_DATA_DIR, "driver.json"),
 				),

@@ -21,6 +21,10 @@ import {
 	browserConformanceCapability,
 } from "./browser-conformance.test-support.js";
 import { DynamicConnectionRefusalV1 } from "./dynamic-connection.js";
+import * as pod from "./paseo-pod.js";
+import { openPaseoRuntime } from "./paseo-runtime.js";
+import * as piInstallation from "./pi-installation.js";
+import { paseoBrowserAcceptsAttachments } from "./pi-paseo-browser.js";
 import {
 	PiRuntimeDriver,
 	type PiRuntimeDriverOptions,
@@ -29,7 +33,10 @@ import {
 	createRuntimeFileResultReceiptV1,
 	RuntimeFileInputRejectedError,
 } from "./runtime-file-bridge.js";
-import type { SessionNativeCommandReadContext } from "./session-runtime-driver.js";
+import {
+	type SessionNativeCommandReadContext,
+	SessionRuntimeDriver,
+} from "./session-runtime-driver.js";
 import {
 	closeStandardMcpFixtures,
 	standardMcpFixture,
@@ -107,6 +114,71 @@ async function fixture(mode = "normal", withExecutionKeys = false) {
 		},
 	};
 }
+
+it("reads the original Pi Native journal when the same path is opened for SDK sessions", async () => {
+	const original = await fixture();
+	const workspaceRoot = pod.piPodPaths.workspaces;
+	Reflect.set(pod.piPodPaths, "workspaces", await realpath(original.path));
+	const installation = vi
+		.spyOn(piInstallation, "verifyPiInstallation")
+		.mockResolvedValue({
+			...piInstallation.PI_NATIVE_PROVENANCE,
+			executable: process.execPath,
+			cli: fileURLToPath(
+				new URL("./pi-peer.test-support.mjs", import.meta.url),
+			),
+		});
+	const companion = vi
+		.spyOn(pod, "openPiPodDaemon")
+		.mockRejectedValue(new Error("unexpected SDK startup"));
+	let reopened: Awaited<ReturnType<typeof openPaseoRuntime>> | undefined;
+	try {
+		const first = await original.driver.execute(command);
+		await vi.waitFor(async () =>
+			expect(
+				await original.driver.getStatus(
+					first.nativeSessionRef,
+					command.executionId,
+				),
+			).toBe("completed"),
+		);
+		const events = await original.driver.replayEvents(
+			first.nativeSessionRef,
+			command.executionId,
+		);
+		await original.driver.close();
+		reopened = await openPaseoRuntime("pi", {
+			path: original.path,
+			configVersion: "configuration-a",
+			defaultModelOptionId: "primary",
+			defaultReasoningLevel: "high",
+			authorizeModelAction: vi.fn(),
+			modelOptions: [
+				{
+					modelOptionId: "primary",
+					model: "model",
+					reasoningLevels: ["high"],
+					endpoint: "https://models.example.test/v1",
+					authentication: "api-key",
+				},
+			],
+		});
+		expect(
+			await reopened.getStatus(first.nativeSessionRef, command.executionId),
+		).toBe("completed");
+		expect(
+			await reopened.replayEvents(first.nativeSessionRef, command.executionId),
+		).toEqual(events);
+		expect(await reopened.execute(command)).toEqual(first);
+		expect(companion).not.toHaveBeenCalled();
+	} finally {
+		companion.mockRestore();
+		await reopened?.close();
+		installation.mockRestore();
+		Reflect.set(pod.piPodPaths, "workspaces", workspaceRoot);
+		await original.close();
+	}
+});
 
 function resultFileBridge(
 	fileIdFor: (descriptor: FileDescriptorV1) => string = () => "result-file-pi",
@@ -485,7 +557,7 @@ it("opens the ordinary Pi Paseo browser turn with only its signed attachment and
 			bytes: Buffer.from(imageBytes),
 		},
 	] as const;
-	const driver = await PiRuntimeDriver.open({
+	const driver = await SessionRuntimeDriver.open({
 		path: join(pod, "var/lib/agent-runtime/pi-driver"),
 		workspaceRoot,
 		configVersion: "configuration-a",
@@ -498,12 +570,18 @@ it("opens the ordinary Pi Paseo browser turn with only its signed attachment and
 				reasoningLevels: ["high"],
 			},
 		],
-		paseoSdk: true,
+		cursorPrefix: "pi",
+		paseoCommandDiscovery: true,
 		browserCapability: browserConformanceCapability,
-		launch: async () => {
-			throw new Error("unexpected fallback");
-		},
-		openPaseoSession: async (session) => ({
+		supportsAttachments: true,
+		workspaceAttachments: true,
+		supportsResultFiles: true,
+		sandboxReferences: true,
+		supportsInput: (_input, _nativeId, browser) =>
+			paseoBrowserAcceptsAttachments(browser, browserConformanceCapability),
+		retireSession: async () => {},
+		completionStatus: () => "completed",
+		openSession: async (session) => ({
 			nativeId: `paseo:${session.runtimeSessionRef}`,
 			supportsImagePrompt: false,
 			select: async () => {},

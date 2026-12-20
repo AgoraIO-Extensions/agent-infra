@@ -12,9 +12,9 @@ import { join } from "node:path";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
 import * as modelTransport from "./codex-model-transport.js";
-import { openPaseoCodexRuntime } from "./paseo-codex-runtime.js";
 import * as nativeSession from "./paseo-native-session.js";
 import * as pod from "./paseo-pod.js";
+import { openPaseoRuntime } from "./paseo-runtime.js";
 import { SessionRuntimeDriver } from "./session-runtime-driver.js";
 
 const roots: string[] = [];
@@ -55,7 +55,7 @@ it.each([
 		});
 		const ordinary = vi.fn(async () => grant);
 		const sessions = vi.spyOn(SessionRuntimeDriver, "open");
-		const driver = await openPaseoCodexRuntime({
+		const driver = await openPaseoRuntime("codex", {
 			path: directory,
 			configVersion: "v1",
 			defaultModelOptionId: "primary",
