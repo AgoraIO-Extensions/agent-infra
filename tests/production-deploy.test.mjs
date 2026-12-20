@@ -720,7 +720,7 @@ if (process.argv[1]?.endsWith("/production-task-acceptance-command.ts")) {
 	if (lstatSync(env.AGENT_INFRA_TASK_ACCEPTANCE_FILE).mode & 0o077) throw Error("fixture input is public");
 	if (env.ACTIONS_RESULTS_URL || env.ACTIONS_RUNTIME_TOKEN || env.ACTIONS_RUNTIME_URL) throw Error("fixture artifact environment crossed into acceptance");
 	if (env.FAIL_PRIVATE_STAGE === "accept") {
-		process.stderr.write("TASK_ACCEPTANCE_FAILED private-session-5510 private-5510.invalid private-key-5510\\n");
+		process.stderr.write("TASK_ACCEPTANCE_FAILED: private-session-5510 https://private-5510.invalid token=private-key-5510\\n");
 		process.exit(1);
 	}
 	const write = fs.writeFileSync;
