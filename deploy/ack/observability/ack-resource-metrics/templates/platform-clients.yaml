@@ -1,0 +1,14 @@
+{{- if .Values.platformClientIssuer }}
+{{- range $component := list "api" "worker" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $.Release.Name }}-platform-{{ $component }}
+spec:
+  commonName: {{ $.Release.Name }}-platform-{{ $component }}
+  secretName: {{ $.Release.Name }}-platform-{{ $component }}
+  usages: [digital signature, key encipherment, client auth]
+  issuerRef: {kind: Issuer, name: {{ $.Values.platformClientIssuer | quote }}}
+{{- end }}
+{{- end }}

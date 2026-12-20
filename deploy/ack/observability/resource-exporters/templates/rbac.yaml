@@ -1,0 +1,45 @@
+{{- $inventory := .Values.inventory.fullnameOverride }}
+{{- $nodeExporter := .Values.nodes.fullnameOverride }}
+{{- $role := printf "%s-%s-inventory" .Release.Namespace .Release.Name }}
+{{- if ne (len .Values.inventory.namespaces) 1 }}{{ fail "inventory must watch exactly one workload namespace" }}{{ end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: {{ $role }}}
+rules:
+  - {apiGroups: [""], resources: [nodes], verbs: [list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: {{ $role }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $role }}}
+subjects:
+  - {kind: ServiceAccount, namespace: {{ .Release.Namespace }}, name: {{ $inventory }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $role }}, namespace: {{ first .Values.inventory.namespaces }}}
+rules:
+  - {apiGroups: [""], resources: [pods, persistentvolumeclaims], verbs: [list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ $role }}, namespace: {{ first .Values.inventory.namespaces }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $role }}}
+subjects:
+  - {kind: ServiceAccount, namespace: {{ .Release.Namespace }}, name: {{ $inventory }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ .Release.Name }}-scrape}
+rules:
+  - apiGroups: [""]
+    resources: [{{ printf "services/%s" $nodeExporter | quote }}]
+    resourceNames: [{{ $nodeExporter }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ .Release.Name }}-scrape}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ .Release.Name }}-scrape}
+subjects:
+  - {kind: ServiceAccount, namespace: {{ .Values.collector.namespace }}, name: {{ .Values.collector.name }}}

@@ -1,0 +1,30 @@
+# The namespaced logs Role can list Secrets. Keep the namespace exclusive to run logs.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: agent-infra-deploy-log-secrets}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: log-namespace
+      expression: "request.namespace == 'agent-infra-deploy-logs'"
+  validations:
+    - expression: >-
+        object.metadata.name.matches('^deploy-log-[0-9]+-[0-9]+-(plan|apply)$') &&
+        object.type == 'Opaque' && has(object.metadata.labels) &&
+        'agent-infra.agora.io/deploy-log' in object.metadata.labels &&
+        object.metadata.labels['agent-infra.agora.io/deploy-log'] == 'true' &&
+        has(object.data) && size(object.data) == 1 && 'output.log.gz' in object.data
+      message: "This namespace accepts only deploy executor run logs."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: agent-infra-deploy-log-secrets}
+spec:
+  policyName: agent-infra-deploy-log-secrets
+  validationActions: [Deny]

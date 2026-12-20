@@ -1,0 +1,63 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: agent-infra-production-publication-service}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, DELETE]
+        resources: [services]
+        scope: Namespaced
+  matchConditions:
+    - name: production
+      expression: request.namespace == 'agent-infra'
+    - name: executor-or-installer-dry-run
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:agent-infra-deployer:production-deployer' ||
+        (request.dryRun == true && request.operation == 'CREATE' &&
+        object.metadata.name.startsWith('production-rbac-probe-'))
+  variables:
+    - name: service
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+    - message: PRODUCTION_PUBLICATION_SERVICE_NAME
+      expression: variables.service.metadata.name == 'agent-infra-template-publication'
+    - message: PRODUCTION_PUBLICATION_SERVICE_OWNER
+      expression: >-
+        variables.service.metadata.labels == {'app.kubernetes.io/name':'agent-infra','app.kubernetes.io/managed-by':'Helm'} &&
+        has(variables.service.metadata.annotations) &&
+        variables.service.metadata.annotations['meta.helm.sh/release-name'] == 'agent-infra' &&
+        variables.service.metadata.annotations['meta.helm.sh/release-namespace'] in ['agent-infra','agent-infra-helm-history'] &&
+        size(variables.service.metadata.annotations) == 2 &&
+        !has(variables.service.metadata.ownerReferences) && !has(variables.service.metadata.finalizers)
+    - message: PRODUCTION_PUBLICATION_SERVICE_SPEC
+      expression: >-
+        request.operation == 'DELETE' ||
+        (dyn(object.spec).all(k, k in ['type','selector','ports','sessionAffinity','internalTrafficPolicy',
+        'clusterIP','clusterIPs','ipFamilyPolicy','ipFamilies']) &&
+        object.spec.type == 'ClusterIP' && object.spec.clusterIP != 'None' &&
+        object.spec.clusterIPs == [object.spec.clusterIP] && object.spec.ipFamilyPolicy == 'SingleStack' &&
+        object.spec.ipFamilies.size() == 1 &&
+        object.spec.selector == {'app.kubernetes.io/name':'agent-infra','app.kubernetes.io/component':'platform-api'} &&
+        ((object.spec.ports.size() == 1 &&
+        dyn(object.spec.ports[0]).all(k, k in ['name','protocol','port','targetPort']) &&
+        object.spec.ports[0].name == 'https' && object.spec.ports[0].protocol == 'TCP' &&
+        object.spec.ports[0].port == 443 && object.spec.ports[0].targetPort == 'publication-tls') ||
+        (object.spec.ports.size() == 2 &&
+        dyn(object.spec.ports[0]).all(k, k in ['name','protocol','port','targetPort']) &&
+        dyn(object.spec.ports[1]).all(k, k in ['name','protocol','port','targetPort']) &&
+        object.spec.ports[0].name == 'https' && object.spec.ports[0].protocol == 'TCP' &&
+        object.spec.ports[0].port == 443 && object.spec.ports[0].targetPort == 'publication-tls' &&
+        object.spec.ports[1].name == 'deploy-https' && object.spec.ports[1].protocol == 'TCP' &&
+        object.spec.ports[1].port == 4443 && object.spec.ports[1].targetPort == 'pub-deploy')) &&
+        (!has(object.spec.internalTrafficPolicy) || object.spec.internalTrafficPolicy == 'Cluster') &&
+        (!has(object.spec.sessionAffinity) || object.spec.sessionAffinity == 'None'))
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: agent-infra-production-publication-service}
+spec:
+  policyName: agent-infra-production-publication-service
+  validationActions: [Deny]

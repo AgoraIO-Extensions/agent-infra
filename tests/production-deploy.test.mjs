@@ -1408,7 +1408,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		writeFileSync(
 			appChart,
 			readFileSync(appChart, "utf8").replace(
-				/annotations:\n  agent-infra\.agora\.io\/production-values-renderer: "1"\n/u,
+				/annotations:\n {2}agent-infra\.agora\.io\/production-values-renderer: "1"\n/u,
 				"",
 			),
 		);
@@ -14804,6 +14804,10 @@ if [[ "$DEPLOY_COMMAND" == deploy && "$1" == --kubeconfig ]]; then
         echo atomic-manifest >> ${JSON.stringify(events)}
         printf '%s' 'synthetic atomic manifest'; exit 0
       fi
+      if [[ "$*" == *"--revision "* ]]; then
+        echo deployed-values >> ${JSON.stringify(events)}
+        printf '%s' '{"phase":"deployed"}'; exit 0
+      fi
       echo current-values >> ${JSON.stringify(events)}
       if [[ "$TEST_ORDINARY_FAILURE" == publication-values ]]; then exit 14; fi
       printf '%s' '{}'; exit 0 ;;
@@ -14827,14 +14831,19 @@ fi`,
 		`
 case "$1" in
 */template-publication-deploy.ts)
+  if [[ "$2" == verify-live ]]; then
+    echo verify-publication >> ${JSON.stringify(events)}
+    [[ $(cat "$3") == '{"phase":"deployed"}' && "$4" == '[{"id":"fixture"}]' ]] || exit 96
+    exit 0
+  fi
   echo plan-publication >> ${JSON.stringify(events)}
   [[ "$4" == deploy && -f "$2" && -f "$3" && -f "$5" ]] || exit 96
   if [[ "$TEST_ORDINARY_FAILURE" == publication-plan ]]; then exit 16; fi
   if [[ "$TEST_ORDINARY_PUBLICATION" == 1 ]]; then echo '[{"id":"fixture"}]'; else echo '[]'; fi
   exit 0 ;;
 */template-publication-run.ts)
-  echo check-publication >> ${JSON.stringify(events)}
-  [[ "$2" == check && "$3" == "$KUBECONFIG" && "$4" == "${"$"}{EXPECT_HISTORY_NAMESPACE:-agent-infra}" && "$5" == '[{"id":"fixture"}]' && -f "$6" ]] || exit 96
+  echo "$2-publication" >> ${JSON.stringify(events)}
+  [[ ( "$2" == check || "$2" == activate ) && "$3" == "$KUBECONFIG" && "$4" == "${"$"}{EXPECT_HISTORY_NAMESPACE:-agent-infra}" && "$5" == '[{"id":"fixture"}]' && -f "$6" ]] || exit 96
   if [[ "$TEST_ORDINARY_FAILURE" == publication-check ]]; then exit 17; fi
   exit 0 ;;
 */production-render-protocol.ts)
@@ -14870,6 +14879,23 @@ function artifact() {
 		join(scripts, "image-registry.mjs"),
 		`${trace}
 event("image");
+if (readFileSync(${JSON.stringify(events)}, "utf8").trimEnd().split("\\n").at(-2) === "ingress") {
+  switch (process.env.TEST_WRITE_FAILURE) {
+    case "image-receipt": process.exit(0);
+    case "image-damaged":
+      writeFileSync(process.argv[7], "{");
+      console.error("REGISTRY_TIMEOUT");
+      process.exit(2);
+    case "image-missing":
+      writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(true)))});
+      console.error("REGISTRY_IMAGE_MISSING");
+      process.exit(2);
+    case "image-contradictory":
+      writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(false)))});
+      console.error("REGISTRY_TIMEOUT");
+      process.exit(2);
+  }
+}
 writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(false)))});`,
 	);
 	writeFileSync(
@@ -14882,6 +14908,14 @@ event("network " + process.env.ACK_NETWORK_MOUNTS_DIRECTION);`,
 		join(scripts, "deploy-gate.mjs"),
 		`${trace}
 artifact();
+if (process.argv.includes("--approval-file")) {
+  event("write approval");
+  const approval = JSON.parse(readFileSync(process.argv.at(-1), "utf8"));
+  const reasons = process.env.TEST_ORDINARY_APPROVAL ? ["active-executions"] : [];
+  if (approval.currentRevision !== 112 || JSON.stringify(approval.approvalReasons) !== JSON.stringify(reasons) ||
+      process.env.TEST_WRITE_FAILURE === "approval") process.exit(21);
+  process.exit(0);
+}
 const pending = process.argv.includes("--preflight-pending");
 event(pending ? "pending gate" : "ready gate");
 writeFileSync(process.argv.at(-1), JSON.stringify({
@@ -15060,13 +15094,128 @@ if [[ "$2" == gate || "$2" == diff || "$2" == deploy ]]; then exit 95; fi
 	}
 });
 
-test("#5067 ordinary post-deploy Verify stops at its own failed UID and keeps the outer revision read", async (t) => {
+function stubSelectedProductionWrite(h, privateRoot, observed) {
+	const events = JSON.stringify(join(h.root, "ordinary-read-events"));
+	const applied = JSON.stringify(join(h.root, "applied-release.json"));
+	const scripts = join(privateRoot, "scripts");
+	const environmentFile = join(privateRoot, "values-prod.yaml");
+	const environmentValues = JSON.parse(readFileSync(environmentFile, "utf8"));
+	writeFileSync(
+		environmentFile,
+		JSON.stringify({ ...environmentValues, chartSecrets: { enabled: true } }),
+	);
+	const secretsFile = join(h.baseline, "secrets.json");
+	const secrets = JSON.parse(readFileSync(secretsFile, "utf8"));
+	secrets.items["fixture-pull"] = {
+		type: "kubernetes.io/dockerconfigjson",
+		keys: { ".dockerconfigjson": "material/fixture-pull.json" },
+	};
+	writeFileSync(secretsFile, JSON.stringify(secrets));
+	writeFileSync(join(h.baseline, "material/fixture-pull.json"), '{"auths":{}}');
+	for (const [file, body] of [
+		[
+			"single-agent-release-deploy.mjs",
+			`
+if (process.argv[2] !== "prod" || !readFileSync(process.argv[4] + "/values.json").length ||
+    !readFileSync(process.argv[4] + "/rendered.yaml").length) process.exit(95);
+event("single-agent " + process.argv[3]);`,
+		],
+		[
+			"prewarm-rollout-caches.mjs",
+			`
+const [flag, manifest, releaseFlag, release, locationFlag, location] = process.argv.slice(2);
+if (flag !== "--rendered" || !readFileSync(manifest).length || releaseFlag !== "--release" ||
+    release !== "agent-infra" || locationFlag !== "--release-namespace" || location !== process.env.EXPECT_HISTORY_NAMESPACE) process.exit(95);
+event("prewarm");`,
+		],
+	]) {
+		writeFileSync(
+			join(scripts, file),
+			`
+import { appendFileSync, readFileSync } from "node:fs";
+const event = value => appendFileSync(${events}, value + "\\n");
+${body}`,
+		);
+	}
+	const capacity = join(scripts, "template-preflight.mjs");
+	writeFileSync(
+		capacity,
+		`
+import { appendFileSync as appendCapacity } from "node:fs";
+if (process.argv.includes("--verify-capacity-mount")) {
+  appendCapacity(${events}, "capacity before write\\n");
+  process.exit(0);
+}
+${readFileSync(capacity, "utf8")}`,
+	);
+	observed.inject(
+		"kubectl",
+		`
+if [[ "$*" == *"get secret fixture-pull -n agent-infra --ignore-not-found"* ]]; then
+  echo registry >> ${events}
+  printf 'kubernetes.io/dockerconfigjson|Helm|agent-infra|%s' "$EXPECT_HISTORY_NAMESPACE"
+  exit 0
+fi`,
+	);
+	observed.inject(
+		"helm",
+		`
+if [[ "$1" == --kubeconfig ]]; then
+  case "$3" in
+    status)
+      [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"* ]] || exit 95
+      if [[ "$*" == *"-o json"* ]]; then
+        echo publication-status >> ${events}
+        printf '%s' '{"version":113,"info":{"status":"deployed"}}'
+      else
+        echo installed >> ${events}
+      fi
+      exit 0 ;;
+    upgrade)
+      if [[ "$*" != *"--dry-run=server"* ]]; then
+        echo helm-upgrade >> ${events}
+        [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"*"--atomic --wait --timeout 120m --history-max 10"* ]] || exit 95
+        [[ "$*" == *"--set-file deploymentPreflightResults="* ]] || exit 95
+        if [[ "$EXPECT_HISTORY_NAMESPACE" == agent-infra ]]; then
+          [[ "$4" == --install ]] || exit 95
+        else
+          [[ "$4" != --install && "$*" == *"--set-string workloadNamespace=agent-infra"* ]] || exit 95
+        fi
+        cp "$AGENT_INFRA_RELEASE_FILE" ${applied}
+        cp "$AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE" ${JSON.stringify(join(h.root, "current-archive"))}
+        if [[ "$TEST_WRITE_FAILURE" == unknown ]]; then exit 7; fi
+        exit 0
+      fi ;;
+    test)
+      echo helm-test >> ${events}
+      [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE --timeout 5m"* ]] || exit 95
+      exit 0 ;;
+  esac
+fi`,
+	);
+}
+
+test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Verify boundary", async (t) => {
+	const imageFailures = new Map([
+		["image-receipt", ["DEPLOY_IMAGE_CHECK_REQUIRED", []]],
+		["image-damaged", ["DEPLOY_STEP_FAILED", ["REGISTRY_TIMEOUT"]]],
+		[
+			"image-missing",
+			["DEPLOY_IMAGE_REGISTRY_MISSING", ["REGISTRY_IMAGE_MISSING"]],
+		],
+		["image-contradictory", ["DEPLOY_STEP_FAILED", ["REGISTRY_TIMEOUT"]]],
+	]);
 	for (const [mode, history] of [
 		["direct-oidc", "agent-infra"],
 		["service-account", dedicatedHistory],
 	]) {
 		const scoped = mode === "service-account";
-		for (const uid of ["matched", "nonzero", "mismatch"]) {
+		for (const uid of [
+			"matched",
+			"nonzero",
+			"mismatch",
+			...(!scoped ? [...imageFailures.keys(), "approval", "unknown"] : []),
+		]) {
 			await t.test(`${mode} ${uid}`, (subtest) => {
 				const h = harness({
 					liveVersion: "v1.2.3",
@@ -15082,7 +15231,7 @@ test("#5067 ordinary post-deploy Verify stops at its own failed UID and keeps th
 					consumer,
 					readFileSync(consumer, "utf8").replace(
 						"#!/usr/bin/env bash\n",
-						"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1 verified-copy\n",
+						'#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1 verified-copy\nif [[ "$2" == deploy ]]; then exit 95; fi\n',
 					),
 				);
 				writeFileSync(
@@ -15148,6 +15297,7 @@ if [[ -f ${applied} ]]; then
   fi
 fi`,
 				);
+				stubSelectedProductionWrite(h, privateRoot, observed);
 				const env = {
 					DEPLOY_COMMAND: "deploy",
 					PRODUCTION_DEPLOY_IDENTITY: scoped ? mode : "",
@@ -15155,12 +15305,15 @@ fi`,
 					VERIFY_CHECK_ARTIFACT: "1",
 					ACTIONS_RESULTS_URL: "https://fixture.invalid",
 					ACTIONS_RUNTIME_TOKEN: artifactToken,
+					TEST_ORDINARY_PUBLICATION: "1",
+					...(uid === "matched" && { TEST_ORDINARY_APPROVAL: "1" }),
 				};
 				observed.clear();
 				assert.equal(h.run("plan", env), 0, h.stderr());
+				const reasons = uid === "matched" ? ["active-executions"] : [];
 				assert.deepEqual(h.receipt().approval, {
-					required: false,
-					reasons: [],
+					required: reasons.length > 0,
+					reasons,
 				});
 				const release = h.output().match(/^release_identity=(.*)$/mu)?.[1];
 				assert.ok(release);
@@ -15173,14 +15326,72 @@ fi`,
 						...h.uploadAdministratorPlan(),
 						PLANNED_RELEASE: release,
 						PLANNED_DEPLOY_IDENTITY: mode,
+						PLANNED_REASONS: reasons.join(","),
+						...(reasons.length > 0 && { APPROVAL_RESULT: "success" }),
 						TEST_POST_DEPLOY_UID: uid,
+						TEST_WRITE_FAILURE: uid,
 					}),
 					success ? 0 : 1,
-					h.stderr(),
+					`${h.stderr()}\n${observed.events().join("\n")}\n${JSON.stringify(h.receipt().steps.at(-1))}`,
 				);
 				const receipt = h.receipt();
 				assert.equal(receipt.revisionBefore, 112);
-				assert.equal(receipt.revisionAfter, 113);
+				const eventsDuringApply = observed.events();
+				const imageFailure = imageFailures.get(uid);
+				if (imageFailure || uid === "approval" || uid === "unknown") {
+					assert.deepEqual(h.calls(), []);
+					assert.deepEqual(h.verifyReads(), []);
+					assert.equal(
+						receipt.revisionAfter,
+						uid === "unknown" ? 113 : 112,
+						receipt.error,
+					);
+					assert.equal(receipt.steps.at(-1).name, "deploy");
+					assert.equal(
+						receipt.steps.at(-1).exitCode,
+						uid === "unknown" ? 7 : 2,
+					);
+					assert.equal(
+						eventsDuringApply.at(-1),
+						imageFailure
+							? "image"
+							: uid === "approval"
+								? "write approval"
+								: "helm-upgrade",
+					);
+					assert.equal(
+						eventsDuringApply.filter((event) => event === "helm-upgrade")
+							.length,
+						uid === "unknown" ? 1 : 0,
+					);
+					if (imageFailure) {
+						const [code, stepCodes] = imageFailure;
+						assert.equal(receipt.error.split(":", 1)[0], code);
+						assert.deepEqual(receipt.steps.at(-1).errorCodes, stepCodes);
+						const priorImage = eventsDuringApply.indexOf("image");
+						assert.ok(
+							priorImage >= 0 && priorImage < eventsDuringApply.length - 1,
+						);
+						assert.ok(
+							receipt.steps.some(
+								(step) => step.name === "diff" && step.exitCode === 0,
+							),
+						);
+						assert.deepEqual(
+							receipt.images,
+							uid === "image-missing"
+								? imageSummary(imageCheck(true))
+								: undefined,
+						);
+					}
+					assert.ok(!eventsDuringApply.includes("helm-test"));
+					return;
+				}
+				assert.equal(
+					receipt.revisionAfter,
+					113,
+					`${receipt.error}\n${observed.events().join("\n")}`,
+				);
 				assert.deepEqual(
 					receipt.steps.slice(-2).map(({ name, exitCode }) => [name, exitCode]),
 					[
@@ -15190,7 +15401,38 @@ fi`,
 				);
 				if (!success)
 					assert.match(receipt.error, /^DEPLOY_STEP_FAILED: verify failed/u);
-				assert.deepEqual(h.calls(), ["deploy.sh prod deploy"]);
+				assert.deepEqual(h.calls(), []);
+				assert.deepEqual(
+					eventsDuringApply.slice(
+						eventsDuringApply.indexOf("capacity before write"),
+						eventsDuringApply.lastIndexOf("single-agent publish") + 1,
+					),
+					[
+						"capacity before write",
+						"helm-list",
+						"atomic-history",
+						"atomic-manifest",
+						"network upgrade",
+						"network atomic-recovery",
+						"single-agent check",
+						"helm-list",
+						"current-values",
+						"plan-publication",
+						"check-publication",
+						"write approval",
+						"single-agent prepare",
+						"registry",
+						...(scoped ? [] : ["installed"]),
+						"prewarm",
+						"helm-upgrade",
+						"helm-test",
+						"publication-status",
+						"deployed-values",
+						"verify-publication",
+						"activate-publication",
+						"single-agent publish",
+					],
+				);
 				assert.deepEqual(
 					readFileSync(join(h.root, "installed-verify-reads"), "utf8")
 						.trim()
@@ -15559,6 +15801,7 @@ test("#5045 production Apply admits only the baseline's verified alias materiali
 				),
 			);
 			const observed = stubSelectedProductionReads(h, privateRoot);
+			stubSelectedProductionWrite(h, privateRoot, observed);
 			observed.inject(
 				"node",
 				`
@@ -15596,6 +15839,7 @@ fi
 				APPROVAL_RESULT: "success",
 				PLANNED_REASONS: plan.approval_reasons,
 				TEST_5045_ALIAS_DRIFT: drift,
+				EXPECT_HISTORY_NAMESPACE: "agent-infra",
 			});
 			const receipt = h.receipt();
 			const writes = h.kubeCalls().slice(k);

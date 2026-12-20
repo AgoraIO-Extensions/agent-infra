@@ -1,0 +1,12 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ .Release.Name }}-scrape}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ .Values.collector.namespace }}}}
+          podSelector: {matchLabels: {app.kubernetes.io/instance: {{ .Values.collector.name }}}}
+      ports: [{port: 8080, protocol: TCP}, {port: 19100, protocol: TCP}]

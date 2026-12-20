@@ -1,0 +1,83 @@
+# Workloads and resources referenced by p1 stay inside the slot, including resources created by its Worker.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: @@NAMESPACE@@-resource-scope}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - {key: kubernetes.io/metadata.name, operator: In, values: [@@NAMESPACE@@, default]}
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], resources: [pods, services, persistentvolumeclaims], operations: [CREATE, UPDATE]}
+      - {apiGroups: [""], apiVersions: [v1], resources: [secrets], operations: [CREATE, UPDATE, DELETE]}
+      - {apiGroups: [networking.k8s.io], apiVersions: [v1], resources: [ingresses], operations: [CREATE, UPDATE]}
+      - {apiGroups: [cert-manager.io], apiVersions: [v1], resources: [certificates], operations: [CREATE, UPDATE]}
+  matchConditions:
+    - name: slot-or-installer-dry-run
+      expression: >-
+        (request.namespace == '@@NAMESPACE@@' &&
+        (request.resource.resource in ['pods','secrets'] || (request.resource.resource == 'persistentvolumeclaims' && request.operation == 'CREATE') ||
+        request.userInfo.username == '@@WRITER@@' ||
+        request.userInfo.username.startsWith('system:serviceaccount:@@NAMESPACE@@:'))) ||
+        (request.namespace == 'default' && request.resource.resource in ['services','secrets'] && request.operation == 'CREATE' &&
+        request.dryRun == true && has(object.metadata.annotations) &&
+        'agent-infra.agora.io/p1-access-probe' in object.metadata.annotations &&
+        object.metadata.annotations['agent-infra.agora.io/p1-access-probe'] == 'true')
+  variables:
+    - {name: resource, expression: request.resource.resource}
+    - {name: host, expression: "'@@HOST@@'"}
+    - name: secretName
+      expression: >-
+        request.operation != 'DELETE' ? object.metadata.name : (oldObject == null ? '' : oldObject.metadata.name)
+  validations:
+    - expression: >-
+        variables.resource != 'secrets' ||
+        (variables.secretName != '' && !variables.secretName.matches('^preview-accept-[1-9][0-9]*-([1-9][0-9]*|started)$')) ||
+        request.userInfo.username == '@@WRITER@@' ||
+        (request.operation == 'DELETE' && has(namespaceObject.metadata.deletionTimestamp) &&
+        request.userInfo.username in ['system:serviceaccount:kube-system:namespace-controller',
+        'system:serviceaccount:kube-system:generic-garbage-collector','system:kube-controller-manager'])
+      message: P1_ACCEPT_RECEIPT_WRITER
+    - expression: >-
+        variables.resource != 'pods' || !has(object.spec.volumes) || object.spec.volumes.all(v,
+        has(v.emptyDir) || has(v.secret) || has(v.configMap) || has(v.projected) || has(v.downwardAPI) || has(v.persistentVolumeClaim))
+      message: P1_POD_VOLUMES
+    - expression: >-
+        variables.resource != 'services' || (object.spec.type == 'ClusterIP' &&
+        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0))
+      message: P1_SERVICE_SCOPE
+    - expression: >-
+        variables.resource != 'persistentvolumeclaims' || (object.spec.storageClassName == '@@STORAGE_CLASS@@' &&
+        !has(object.spec.dataSourceRef) && !has(object.spec.dataSource) && !has(object.spec.selector) &&
+        (!has(object.spec.volumeName) || (oldObject != null && has(oldObject.spec.volumeName) &&
+        oldObject.spec.volumeName == object.spec.volumeName)))
+      message: P1_VOLUME_SCOPE
+    - expression: >-
+        variables.resource != 'ingresses' || (object.spec.ingressClassName == 'new-magic-nginx' &&
+        !has(object.spec.defaultBackend) && size(object.spec.rules) > 0 &&
+        object.spec.rules.all(r, has(r.host) && (r.host == variables.host || r.host.endsWith('.' + variables.host))) &&
+        (!has(object.spec.tls) || object.spec.tls.all(t, has(t.hosts) &&
+        t.hosts.all(h, h == variables.host || h.endsWith('.' + variables.host)))) &&
+        (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        !k.startsWith('nginx.ingress.kubernetes.io/') || k in [
+        'nginx.ingress.kubernetes.io/backend-protocol','nginx.ingress.kubernetes.io/proxy-read-timeout',
+        'nginx.ingress.kubernetes.io/proxy-next-upstream','nginx.ingress.kubernetes.io/ssl-redirect',
+        'nginx.ingress.kubernetes.io/force-ssl-redirect','nginx.ingress.kubernetes.io/auth-url',
+        'nginx.ingress.kubernetes.io/auth-signin','nginx.ingress.kubernetes.io/auth-response-headers'])))
+      message: P1_INGRESS_SCOPE
+    - expression: >-
+        variables.resource != 'certificates' || (object.spec.issuerRef.kind == 'ClusterIssuer' &&
+        object.spec.issuerRef.name == '@@ISSUER@@' &&
+        (!has(object.spec.issuerRef.group) || object.spec.issuerRef.group == 'cert-manager.io') &&
+        !has(object.spec.isCA) && !has(object.spec.uris) && !has(object.spec.ipAddresses) &&
+        !has(object.spec.emailAddresses) && !has(object.spec.otherNames) && !has(object.spec.commonName) &&
+        size(object.spec.dnsNames) > 0 && object.spec.dnsNames.all(h, h == variables.host || h.endsWith('.' + variables.host)))
+      message: P1_CERTIFICATE_SCOPE
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: @@NAMESPACE@@-resource-scope}
+spec:
+  policyName: @@NAMESPACE@@-resource-scope
+  validationActions: [Deny]
