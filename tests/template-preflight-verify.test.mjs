@@ -17,7 +17,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { measurementTupleKey } from "../deploy/ack/preflight-attempts.ts";
+import {
+	measurementTupleKey,
+	preflightArchiveSha256 as hashPreflightArchive,
+} from "../deploy/ack/preflight-attempts.ts";
 import {
 	pack,
 	preflightCapacityInputSha256,
@@ -759,13 +762,6 @@ for (const session of ["eci", "acs"]) {
 			assert.equal(mountResult.status, 0, mountResult.stderr);
 			assert.equal(mountResult.stdout, "");
 			assert.deepEqual(f.trace(), []);
-			const omittedProof = {
-				...archived,
-				AGENT_INFRA_PRODUCTION_PHASE: "apply",
-				AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
-			};
-			error(f.call([mount], omittedProof), mountInvalid);
-			assert.deepEqual(f.trace(), []);
 			for (const edited of [
 				{ ...f.archiveSnapshot, source: "9".repeat(40) },
 				{ ...f.archiveSnapshot, capacity: "8".repeat(64) },
@@ -820,7 +816,7 @@ for (const session of ["eci", "acs"]) {
 	);
 }
 
-test("protected SDK mount requires the actually adopted terminal attempt for each planned retained target", (t) => {
+test("both SDK checks require current adoption and allow already valid results with no new measurement", (t) => {
 	const f = fixture(t, { session: "acs" });
 	const [tuple] = f.protectedTuples();
 	const key = measurementTupleKey(tuple);
@@ -901,20 +897,58 @@ test("protected SDK mount requires the actually adopted terminal attempt for eac
 		origin,
 		terminal,
 	};
-	writeLedger(attempt);
+	const adopted = {
+		...attempt,
+		adoptedArchiveSha256: hashPreflightArchive(f.archiveSnapshot),
+	};
 	const adoption = join(f.root, "preflight-adoptions", key + ".json");
 	f.write(adoption, {
 		tuple,
 		attemptId: "22222222-2222-4222-8222-222222222222",
 	});
+	writeLedger(adopted);
 	error(f.call([mount], processEnv), expectedMissing);
 	f.write(adoption, { tuple, attemptId });
-	writeLedger({ ...attempt, origin: { ...origin, run: "102" } });
+	writeLedger({ ...adopted, origin: { ...origin, run: "102" } });
 	error(f.call([mount], processEnv), expectedMissing);
+
+	const verify = (environment, failure, trace) => {
+		const before = f.trace().length;
+		const observedMount = f.call([mount], environment);
+		const observedLive = f.call([live, readback, f.verifyInput], {
+			...environment,
+			AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY: join(
+				f.executor,
+				"ordinary-production-readback.ts",
+			),
+		});
+		if (failure) {
+			error(observedMount, failure);
+			error(observedLive, failure);
+			assert.equal(existsSync(f.verifyInput), false);
+		} else {
+			assert.equal(observedMount.status, 0, observedMount.stderr);
+			assert.equal(observedMount.stdout, "");
+			assert.equal(observedLive.status, 0, observedLive.stderr);
+			assert.deepEqual(
+				JSON.parse(readFileSync(f.verifyInput, "utf8")).profiles,
+				f.rows,
+			);
+			rmSync(f.verifyInput);
+		}
+		assert.deepEqual(f.trace().slice(before), trace);
+	};
+	const verifyTrace = ["ledger", "system", "target", "ledger"];
 	writeLedger(attempt);
-	const success = f.call([mount], processEnv);
-	assert.equal(success.status, 0, success.stderr);
-	assert.equal(success.stdout, "");
+	verify(processEnv, expectedMissing, verifyTrace);
+	writeLedger(adopted);
+	verify(processEnv, undefined, verifyTrace);
+	verify(
+		{ ...processEnv, AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: "" },
+		mountInvalid,
+		["system", "target"],
+	);
+
 	const originals = join(f.root, "originals.json");
 	f.write(originals, { schemaVersion: 1, originals: [] });
 	error(
@@ -924,11 +958,12 @@ test("protected SDK mount requires the actually adopted terminal attempt for eac
 		}),
 		"RETAINED_SDK_CAPACITY_INPUT_DRIFT",
 	);
-	assert.deepEqual(f.trace(), [
-		"ledger",
-		"ledger",
-		"ledger",
-		"ledger",
-		"ledger",
-	]);
+
+	rmSync(adoption);
+	rmSync(proof);
+	verify(
+		{ ...processEnv, AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: undefined },
+		undefined,
+		["system", "target"],
+	);
 });

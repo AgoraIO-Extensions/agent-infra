@@ -129,11 +129,11 @@ async function verifyMount(inputs: CacheInputs, mode: Mode, manifest: string | u
 	if (!inputs.sdkPlan) return;
 	try {
 		requireValue(manifest !== undefined && inputs.executorFile, mountInvalid);
-		const protectedApply = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE !== undefined ||
-			(process.env.AGENT_INFRA_PRODUCTION_PHASE === "apply" && process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "direct-oidc");
-		if (protectedApply) requireValue(isAbsolute(process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE ?? ""), mountInvalid);
+		const proofFile = process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE;
+		const protectedApply = proofFile !== undefined;
+		if (protectedApply) requireValue(isAbsolute(proofFile), mountInvalid);
 		if (protectedApply || process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE !== undefined) checkedKubeconfig();
-		const ledger = await readCacheLedger(inputs);
+		const ledger = await readCacheLedger(inputs, { requireAdoption: true });
 		requireValue(!protectedApply || ledger, mountInvalid);
 		const protection: MountSelection["protection"] = protectedApply && ledger
 			? { kind: "protected-apply", sourceSha: inputs.sourceSha, ledger }
