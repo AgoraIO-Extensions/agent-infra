@@ -1,0 +1,86 @@
+# Production deploy and receiver-permission-check read these namespaces by name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: agent-infra-production-namespace-read}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames: [kube-system, agent-infra, agent-infra-ext4425]
+    verbs: [get]
+  # Preflight reads the production Session cache and both platform-owned Session admission pairs.
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies]
+    resourceNames: [agent-infra-session-image-cache, agent-infra-session-network-compute]
+    verbs: [get]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicybindings]
+    resourceNames: [agent-infra-session-network-compute]
+    verbs: [get]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingadmissionpolicies, mutatingadmissionpolicybindings]
+    resourceNames: [agent-infra-session-eci]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: agent-infra-production-namespace-read}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agent-infra-production-namespace-read}
+subjects:
+  - {kind: ServiceAccount, name: production-deployer, namespace: agent-infra-deployer}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: production-deployer-workload-read, namespace: agent-infra}
+rules:
+  # status, gate, verify and task-acceptance select current Pods at runtime.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+  # The protected publication runner reads the live proxy config and CA before
+  # opening the dedicated API TLS port. Both names are chart-owned and fixed in
+  # values-prod.yaml; Secret material remains covered by production-release-secrets.
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [agent-infra-publication-proxy, agent-infra-template-publication-ca-v1]
+    verbs: [get]
+  # The protected TLS executor reads the existing authority material; it does
+  # not create or replace this Secret.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [agent-infra-template-publication-authority]
+    verbs: [get]
+  # Both the deploy host guard and the rollback overlap check enumerate Ingresses.
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [list]
+  # Helm reads the retained object-storage claim when updating or waiting for the release.
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    resourceNames: [agent-infra-minio]
+    verbs: [get]
+  # Helm checks these existing ClusterIP Services during production upgrades and rollbacks.
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames:
+      - agent-infra-api
+      - agent-infra-directory
+      - enterprise-directory-sync
+      - agent-infra-postgres
+      - agent-infra-minio
+      - agent-infra-web
+      - agent-infra-worker-internal
+      - agent-infra-worker-connection-install
+      - agent-infra-platform-worker-native-metadata
+    verbs: [get]
+  # kubectl resolves this Deployment before invoking the template publication API.
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [agent-infra-api]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: production-deployer-workload-read, namespace: agent-infra}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: production-deployer-workload-read}
+subjects:
+  - {kind: ServiceAccount, name: production-deployer, namespace: agent-infra-deployer}

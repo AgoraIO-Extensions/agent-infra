@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: p1-certificate-backup
+  namespace: agent-infra-preview-control
+  annotations:
+    agent-infra.agora.io/certificate-backup: p1
+type: Opaque

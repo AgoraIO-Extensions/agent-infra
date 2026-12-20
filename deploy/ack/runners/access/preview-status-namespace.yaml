@@ -1,0 +1,22 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: agent-infra-preview-p1-status}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    resourceNames:
+      - agent-infra-preview-p1
+      - agent-infra-preview-p2
+      - agent-infra-preview-p3
+      - agent-infra-preview-p4
+      - agent-infra-preview-p5
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: agent-infra-preview-p1-status}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agent-infra-preview-p1-status}
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview"
