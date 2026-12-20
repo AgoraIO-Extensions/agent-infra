@@ -525,3 +525,130 @@ test("rollback refuses replacement of the administrator layer after reading a ma
 		});
 	}
 });
+
+test("rollback binds the protected URL before reading current Helm history", async (t) => {
+	const wrongUrl = safeUrl.replace(name, "fixture_platforx");
+	assert.notEqual(wrongUrl, safeUrl);
+	assert.equal(wrongUrl.length, safeUrl.length);
+	for (const split of [false, true]) {
+		for (const phase of ["rollback-check", "rollback"]) {
+			for (const mode of ["in-place", "replacement", "link destination"]) {
+				await t.test(
+					`${split ? "split" : "colocated"} ${phase} ${mode}`,
+					(tt) => {
+						const f = fixture(tt, {
+							split,
+							values: { 1: managed, 2: managed },
+						});
+						const path = join(f.root, materialPath);
+						const alternate = f.save(
+							".secrets/prod/material/alternate-url",
+							`${wrongUrl}\n`,
+						);
+						if (mode === "link destination") {
+							const original = f.save(
+								".secrets/prod/material/initial-url",
+								`${safeUrl}\n`,
+							);
+							rmSync(path);
+							symlinkSync(original, path);
+						}
+						f.state.failure = (step) => {
+							if (step === "history") {
+								if (mode === "in-place") writeFileSync(path, `${wrongUrl}\n`);
+								else if (mode === "replacement") renameSync(alternate, path);
+								else {
+									rmSync(path);
+									symlinkSync(alternate, path);
+								}
+							}
+							return 0;
+						};
+						assert.deepEqual(
+							{ outcome: f.rollback(phase), events: sequence(f) },
+							{
+								outcome: failure("SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED"),
+								events: ["values", "history", "values"],
+							},
+						);
+					},
+				);
+			}
+		}
+	}
+});
+
+test("rollback accepts stable internal URL links and rejects an initial wrong database", async (t) => {
+	for (const split of [false, true]) {
+		for (const phase of ["rollback-check", "rollback"]) {
+			for (const wrong of [false, true]) {
+				await t.test(
+					`${split ? "split" : "colocated"} ${phase} ${wrong ? "wrong database" : "stable link"}`,
+					(tt) => {
+						const f = fixture(tt, {
+							split,
+							values: { 1: managed, 2: managed },
+						});
+						const path = join(f.root, materialPath);
+						const url = wrong
+							? safeUrl.replace(name, "fixture_other_db")
+							: safeUrl;
+						const original = f.save(
+							".secrets/prod/material/fixture-url",
+							`${url}\n`,
+						);
+						rmSync(path);
+						symlinkSync(original, path);
+						assert.deepEqual(
+							f.rollback(phase),
+							wrong
+								? failure("SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED")
+								: success,
+						);
+						assert.deepEqual(
+							sequence(f),
+							wrong
+								? ["values"]
+								: [
+										"values",
+										"history",
+										"values",
+										...(phase === "rollback" ? ["revoke"] : []),
+									],
+						);
+					},
+				);
+			}
+		}
+	}
+});
+
+test("rollback identifies same-content URL replacement and does not replay an attempted revoke", async (t) => {
+	await t.test("same-content replacement before use", (tt) => {
+		const f = fixture(tt, { values: { 1: managed } });
+		const alternate = f.save(".secrets/prod/material/same-url", `${safeUrl}\n`);
+		f.state.failure = (step) => {
+			if (step === "history") renameSync(alternate, join(f.root, materialPath));
+			return 0;
+		};
+		assert.deepEqual(
+			f.rollback("rollback"),
+			failure("SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED"),
+		);
+		assert.deepEqual(sequence(f), ["values", "history", "values"]);
+	});
+
+	await t.test("drift after sending the revoke", (tt) => {
+		const f = fixture(tt, { split: true });
+		f.state.failure = (step) => {
+			if (step !== "revoke") return 0;
+			f.save(materialPath, `${safeUrl.replace(name, "fixture_other_db")}\n`);
+			return null;
+		};
+		assert.deepEqual(
+			f.rollback("rollback"),
+			failure("SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED"),
+		);
+		assert.deepEqual(sequence(f), ["values", "history", "values", "revoke"]);
+	});
+});

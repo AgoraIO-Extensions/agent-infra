@@ -34,8 +34,10 @@ Helm 和 kubectl 适配器使用同一个已批准的 kubeconfig，命令成功�
 只有相应阶段发现受管历史目标时，才读取受保护的 `.secrets/prod/material/platform-database-url`，并按 Helm
 顺序读取 `values-prod.yaml` 与 `values-generic-chart-prod.yaml` 中的 `postgres.adminUser` 声明。
 URL 必须指向工作负载 namespace 对应的 Chart PostgreSQL Service 和原端口。
-数据库和应用角色取自该 URL。渲染和已安装值只参与对照。数据库 URL 的链接不得越出受保护 Secret 输入目录。两份生产 values 必须都是原位普通文件，
-并在核对完成及发出 SQL 前确认未被替换或修改。没有受管绑定的历史与首次安装阶段无需该材料。
+数据库和应用角色取自该 URL。渲染和已安装值只参与对照。数据库 URL 的链接不得越出受保护 Secret 输入目录。
+核对结束及数据库命令前后复核 URL 入口、文件身份和内容。发现漂移即停止，已发出的命令不重放。
+两份生产 values 必须都是原位普通文件，并在核对完成及发出 SQL 前确认未被替换或修改。
+没有受管绑定的历史与首次安装阶段无需该材料。
 
 ## 阶段顺序
 

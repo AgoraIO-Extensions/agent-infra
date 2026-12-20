@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { type BigIntStats, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { parseProductionEnvironmentValues } from "./production-evaluation-input.ts";
 import { reconcileSingleAgentRelease, singleAgentDatabaseTarget } from "./single-agent-release-deploy.ts";
@@ -43,40 +43,67 @@ function contains(root: string, entry: string) {
 	return name !== ".." && !name.startsWith(".." + sep) && !isAbsolute(name);
 }
 
-function readRegular(path: string) {
+function sameEntry(left: BigIntStats, right: BigIntStats) {
+	return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode &&
+		left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
+function readRegularBytes(path: string) {
 	// Open the named entry itself. Resolving it first would allow an overlay to follow a link.
 	const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
 	try {
 		const stat = fstatSync(fd, { bigint: true });
 		assert(stat.isFile() && stat.size <= limit, invalid);
-		const confirm = () => {
-			const live = lstatSync(path, { bigint: true });
-			assert(live.isFile() && live.dev === stat.dev && live.ino === stat.ino && live.size === stat.size &&
-				live.mtimeNs === stat.mtimeNs && live.ctimeNs === stat.ctimeNs, invalid);
-		};
 		const size = Number(stat.size);
 		const data = Buffer.alloc(size + 1);
 		const length = readSync(fd, data, 0, data.length, 0);
-		assert(length === size, invalid);
-		confirm();
-		return { text: new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, length)), confirm };
+		assert(length === size && sameEntry(stat, lstatSync(path, { bigint: true })), invalid);
+		return { stat, bytes: data.subarray(0, length) };
 	} finally {
 		closeSync(fd);
 	}
 }
 
+function readRegular(path: string) {
+	const original = readRegularBytes(path);
+	return {
+		text: new TextDecoder("utf-8", { fatal: true }).decode(original.bytes),
+		confirm: () => {
+			const current = readRegularBytes(path);
+			assert(sameEntry(original.stat, current.stat) && original.bytes.equals(current.bytes), invalid);
+		},
+	};
+}
+
 function readProtected(root: string, area: string, name: string) {
 	const scope = join(root, area);
 	const path = join(scope, name);
-	assert(realpathSync(scope) === scope, invalid);
-	assert(contains(scope, realpathSync(dirname(path))), invalid);
-	const resolved = realpathSync(path);
-	assert(contains(scope, resolved), invalid);
-	return readRegular(resolved).text;
+	const resolveSource = () => {
+		assert(realpathSync(scope) === scope, invalid);
+		assert(contains(scope, realpathSync(dirname(path))), invalid);
+		const resolved = realpathSync(path);
+		assert(contains(scope, resolved), invalid);
+		return resolved;
+	};
+	const entry = lstatSync(path, { bigint: true });
+	const resolved = resolveSource();
+	const file = readRegular(resolved);
+	const confirmSource = () => {
+		assert(resolveSource() === resolved && sameEntry(entry, lstatSync(path, { bigint: true })), invalid);
+	};
+	confirmSource();
+	return {
+		text: file.text,
+		confirm: () => {
+			confirmSource();
+			file.confirm();
+			confirmSource();
+		},
+	};
 }
 
 function readFixedLane(root: string, target: Target) {
-	const lane: unknown = JSON.parse(readProtected(root, environment, "lane.json"));
+	const lane: unknown = JSON.parse(readProtected(root, environment, "lane.json").text);
 	const { namespace, release, helmHistoryNamespace } = target;
 	assert([namespace, release, helmHistoryNamespace].every(name => typeof name === "string" && resourceName.test(name)) &&
 		isAbsolute(target.kubeconfig) && field(lane, "namespace") === namespace && field(lane, "release") === release, invalid);
@@ -118,10 +145,13 @@ function readDatabase(root: string, namespace: string) {
 		}
 		const url = readProtected(root, secrets, "material/platform-database-url");
 		// The material is a native URL with an optional single record terminator.
-		const text = url.replace(/\r?\n$/u, "");
+		const text = url.text.replace(/\r?\n$/u, "");
 		assert(!text.includes("#"), databaseUnsupported);
 		const target = singleAgentDatabaseTarget(namespace, chartPostgresService, text, admin);
-		const confirm = () => layers.forEach(layer => layer.confirm());
+		const confirm = () => {
+			layers.forEach(layer => layer.confirm());
+			url.confirm();
+		};
 		confirm();
 		return { target, confirm };
 	} catch {
@@ -147,7 +177,9 @@ export function runProductionSingleAgent(target: Target, action: Action, run: Tr
 		if ("work" in action) assert(isAbsolute(action.work) && lstatSync(action.work).isDirectory(), invalid);
 		const command = (tool: Command, args: string[], input?: string) => {
 			if (tool === "kubectl") confirmDatabase();
-			const result = run(tool, ["--kubeconfig", target.kubeconfig, ...args], input);
+			let result: ReturnType<Transport>;
+			try { result = run(tool, ["--kubeconfig", target.kubeconfig, ...args], input); }
+			finally { if (tool === "kubectl") confirmDatabase(); }
 			if (result.status !== 0 || typeof result.stdout !== "string") throw new Error();
 			return result.stdout;
 		};
