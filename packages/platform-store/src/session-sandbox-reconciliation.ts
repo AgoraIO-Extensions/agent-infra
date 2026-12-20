@@ -440,7 +440,7 @@ async function reconciliationContext(
 		sandbox.agentId,
 	);
 	let deployment = currentDeployment;
-	let modelProjection = verified.modelProjection ?? null;
+	let modelProjection: unknown = verified.modelProjection ?? null;
 	if (!paseoStdioSessionBindingMatchesV1(pin, verified.modelProjection)) {
 		if (
 			pin ||

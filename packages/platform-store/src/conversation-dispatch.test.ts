@@ -12651,9 +12651,10 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 						workerId: "ordinary-resume-worker",
 						leaseDurationMs: 30_000,
 					};
-					let drain = await store.claimSandboxReconciliation(request);
-					if (!drain?.lifecycle) throw new Error("Expected idle drain");
-					const authority = drain.lifecycle.authority;
+					const originalDrain = await store.claimSandboxReconciliation(request);
+					if (!originalDrain?.lifecycle) throw new Error("Expected idle drain");
+					const authority = originalDrain.lifecycle.authority;
+					let drain: SessionSandboxReconciliationClaimV1 = originalDrain;
 					const { sandbox: binding } = drain;
 					const pvc = sandbox.resources.find(
 						(resource) => resource.kind === "PersistentVolumeClaim",

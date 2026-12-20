@@ -1513,6 +1513,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					if (
 						namedClaudeStdio &&
 						(!sessionUserId ||
+							!("candidateUserId" in browserRelease) ||
 							browserRelease.candidateUserId !== sessionUserId ||
 							browserRelease.validUntil <= Date.now() ||
 							browserRelease.validUntil >
