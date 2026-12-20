@@ -829,6 +829,66 @@ test("p3 rotation plans and changes one existing Secret, then reads it without a
 	assert.equal(writes.length, 1);
 });
 
+test("p3 rotation rejects a corrupted original version after adoption without writing", async (t) => {
+	const { rotatePreviewInputSource } = await import(entry);
+	const { io, original, replacement, writes, objects } =
+		await rotationFixture();
+	const plan = rotatePreviewInputSource("plan", replacement, io, original);
+	rotatePreviewInputSource("apply", replacement, io, original, plan);
+	const installed = structuredClone(objects);
+	for (const operation of ["readback", "apply"]) {
+		await t.test(operation, () => {
+			for (const resourceVersion of [
+				{ detail: "fixture-only-plan-marker" },
+				[],
+				true,
+				17,
+				"",
+				undefined,
+			]) {
+				assert.throws(
+					() =>
+						rotatePreviewInputSource(operation, replacement, io, original, {
+							...plan,
+							secret: { ...plan.secret, resourceVersion },
+						}),
+					{ message: "PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED" },
+				);
+			}
+			assert.equal(writes.length, 1);
+			assert.deepEqual(objects, installed);
+		});
+	}
+});
+
+test("p3 rotation requires a complete historical policy baseline before planning", async (t) => {
+	const { rotatePreviewInputSource } = await import(entry);
+	const { io, original, replacement, writes } = await rotationFixture();
+	const baseline = original.plan.legacyBaseline;
+	for (const [label, legacyBaseline] of Object.entries({
+		missing: undefined,
+		"wrong route": {
+			...baseline,
+			route: { detail: "fixture-only-plan-marker" },
+		},
+		"wrong version": { ...baseline, resourceVersion: 17 },
+		"missing predicates": { ...baseline, expressions: [] },
+		"wrong predicates": { ...baseline, expressions: [false, false, false] },
+	})) {
+		await t.test(label, () => {
+			assert.throws(
+				() =>
+					rotatePreviewInputSource("plan", replacement, io, {
+						...original,
+						plan: { ...original.plan, legacyBaseline },
+					}),
+				{ message: "PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED" },
+			);
+			assert.deepEqual(writes, []);
+		});
+	}
+});
+
 test("p3 rotation rejects mismatched installation evidence, source, identity and stale plans before writing", async (t) => {
 	const cases = {
 		"other slot": ({ replacement }) => {
@@ -2845,6 +2905,26 @@ switch (basename(process.argv[1])) {
 			const repeat = launch("p3", "", "rotate-apply", rotation2);
 			assert.equal(repeat.status, 0, repeat.stderr);
 			assert.deepEqual(JSON.parse(repeat.stdout), JSON.parse(readback.stdout));
+			const malformedVersion = {
+				...rotation2,
+				planPath: join(inbox, "p3-rotation-plan-malformed-version"),
+			};
+			const malformedPlan = JSON.parse(fresh.stdout);
+			malformedPlan.secret.resourceVersion = { detail: newKeyBytes };
+			writeFileSync(malformedVersion.planPath, JSON.stringify(malformedPlan), {
+				mode: 0o600,
+			});
+			for (const operation of ["rotate-readback", "rotate-apply"]) {
+				const rejected = launch("p3", "", operation, malformedVersion);
+				assertSafe(rejected);
+				assert.equal(rejected.status, 1);
+				assert.equal(rejected.stdout, "");
+				assert.equal(
+					rejected.stderr.trim(),
+					"PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED",
+				);
+				assert.deepEqual(JSON.parse(readFileSync(store)), persisted);
+			}
 			assert.equal(
 				readFileSync(`${store}.source-patches`, "utf8"),
 				"attempt\nattempt\n",

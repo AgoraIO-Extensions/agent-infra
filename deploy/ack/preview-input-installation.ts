@@ -178,6 +178,10 @@ function json<T>(raw: string): T {
 		throw new InstallationError(codes.unknown);
 	}
 }
+function isResourceVersion(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
+}
+
 function readObject(raw: string, expected: KubeObject): KubeObject {
 	const object = json<KubeObject>(raw);
 	requireValue(
@@ -187,8 +191,7 @@ function readObject(raw: string, expected: KubeObject): KubeObject {
 			object.metadata?.namespace === expected.metadata.namespace &&
 			object.metadata.uid &&
 			uid.test(object.metadata.uid) &&
-			typeof object.metadata.resourceVersion === "string" &&
-			object.metadata.resourceVersion.length > 0 &&
+			isResourceVersion(object.metadata.resourceVersion) &&
 			!object.metadata.deletionTimestamp &&
 			!object.metadata.ownerReferences?.length,
 		codes.drift,
@@ -1034,7 +1037,16 @@ function rotateSource(
 		previous.keySha256 !== replacement.keySha256 &&
 		old.sourceData["known-hosts"] === target.sourceData["known-hosts"], codes.source);
 	requireValue(operation === "plan" || approved?.kind === "p3-source-rotation" && approved.state === "planned", codes.drift);
-	requireValue(original.plan?.state === "planned", codes.drift);
+	const baseline = original.plan?.legacyBaseline;
+	requireValue(
+		original.plan?.state === "planned" &&
+			typeof baseline?.route === "string" &&
+			isResourceVersion(baseline.resourceVersion) &&
+			Array.isArray(baseline.expressions) &&
+			baseline.expressions.length === io.legacy[0].spec?.validations?.length &&
+			baseline.expressions.every(expression => typeof expression === "string" && expression.length > 0),
+		codes.drift,
+	);
 	const historical = installedApproval(original.plan, original.receipt);
 	verifyInstallerIdentity(io.kube, target.installerSha256, target.installerGroupsSha256);
 	const expected = installationObjects(target.profile, target.sourceData).find(object => object.metadata.name === "p3-input-source")!;
@@ -1050,6 +1062,8 @@ function rotateSource(
 	const source = readSource();
 	const changed = isDeepStrictEqual(source.data, target.sourceData);
 	requireValue(changed ? operation !== "plan" : isDeepStrictEqual(source.data, old.sourceData), codes.drift);
+	const originalVersion = changed ? approved?.secret?.resourceVersion : source.metadata.resourceVersion;
+	requireValue(isResourceVersion(originalVersion), codes.drift);
 	// Existing readback verifies the historical objects, installer identity/target, complete routing and effective grants.
 	const verified = installPreviewInputs("readback", { ...old, sourceData: changed ? target.sourceData : old.sourceData }, io, historical);
 	const { state, ...scope } = toReceipt(verified);
@@ -1064,14 +1078,14 @@ function rotateSource(
 		previous,
 		replacement,
 		secret: { name: expected.metadata.name, namespace: control, uid: source.metadata.uid!,
-			resourceVersion: changed ? approved!.secret.resourceVersion : source.metadata.resourceVersion!,
+			resourceVersion: originalVersion,
 			retainedSha256: retainedSourceDigest(source) },
 	};
 	if (operation === "plan") {
 		resourceAccess(io.kube, expected, "patch");
 		return plan;
 	}
-	requireValue(isDeepStrictEqual(approved, plan) && plan.secret.resourceVersion, codes.drift);
+	requireValue(isDeepStrictEqual(approved, plan), codes.drift);
 	const installed = (current: KubeObject): SourceRotationPlan => {
 		requireValue(current.metadata.resourceVersion !== plan.secret.resourceVersion &&
 			isDeepStrictEqual(current.data, target.sourceData) &&
