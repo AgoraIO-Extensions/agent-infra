@@ -17,6 +17,10 @@
 状态入口按原顺序读 Helm release 与运行对象。对两个具名 Secret 使用模板投影，只返回键名，并区分存在、缺失和未知。
 状态和错误均不转发 Secret 查询的原始诊断。正式接线和现场验证由原安装者在后续阶段执行。
 
+安装入口用同一个 [受保护客户端](history-install-client.ts) 完成原集群 UID 和安装身份核对后，可调用
+`readStatus(kubeSystemUid)`。Helm 仅执行 `helm list -n arc-systems` 和 `helm list -n agent-infra-runners`，两个工具
+使用同一固定 kubeconfig、context 和 HTTPS 端点。输入源漂移或取消会使整个查询失败，调用方得不到部分结果。
+
 ```sh
 node --test --test-reporter=tap tests/ack-runner-secret-status.test.mjs
 ```

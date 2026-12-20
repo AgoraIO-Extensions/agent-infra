@@ -4,13 +4,22 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { installProductionHelmHistory } from "./install-storage.ts";
+import { installPreviewInputs } from "./provision-preview-inputs.ts";
+import { readRunnerStatus } from "./runner-status.ts";
 
 type HistoryIO = Parameters<typeof installProductionHelmHistory>[0];
 type MetadataRequest = Parameters<HistoryIO["request"]>[0];
+type PreviewInput = Parameters<typeof installPreviewInputs>;
+type BoundClient = HistoryIO & {
+	/** The entry point checks the target UID and installer identity on this client first. */
+	readStatus(kubeSystemUid: string): ReturnType<typeof readRunnerStatus>;
+	installPreviewInputs(target: PreviewInput[0], action: PreviewInput[1]): ReturnType<typeof installPreviewInputs>;
+	close(): Promise<void>;
+};
 
 const timeout = 30_000;
 const bufferLimit = 4 * 1024 * 1024;
@@ -62,6 +71,25 @@ export function protectedSource(original: string, error: string) {
 		requireUnchanged() {
 			assert(read().identity === identity, "RUNNER_INSTALL_SOURCE_CHANGED");
 		},
+	};
+}
+
+function observerSource(path: string) {
+	const error = "PREVIEW_INPUT_PROVISION_FAILED";
+	const check = () => {
+		try {
+			assert(isAbsolute(path));
+			const stat = lstatSync(path, { throwIfNoEntry: false });
+			assert(stat?.isFile() && (stat.mode & 0o7777) === 0o600 && stat.size <= 64 * 1024);
+		} catch {
+			throw new Error(error);
+		}
+	};
+	check();
+	const source = protectedSource(path, error);
+	return () => {
+		check();
+		source.requireUnchanged();
 	};
 }
 
@@ -140,7 +168,7 @@ export async function historyInstallClient(
 	environment: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 	requireUnchanged: () => void,
-): Promise<HistoryIO & { close(): Promise<void> }> {
+): Promise<BoundClient> {
 	const env = Object.fromEntries(Object.entries(environment).filter(([key]) =>
 		!/^(?:HELM_|KUBE_|KUBECTL_|KUBERNETES_|KUBECONFIG$|(?:HTTP|HTTPS|ALL|NO)_PROXY$|SSL_CERT_(?:FILE|DIR)$)/iu.test(key)));
 	env.KUBECTL_KUBERC = "false";
@@ -152,9 +180,9 @@ export async function historyInstallClient(
 		requireUnchanged();
 		for (const verify of referencedSources) verify();
 	};
-	const run = async (tool: "kubectl" | "helm", args: string[], input?: string) => {
+	const run = async (tool: "kubectl" | "helm", args: string[], input?: string, verify = proveSource) => {
 		await setImmediate(undefined, { signal });
-		proveSource();
+		verify();
 		const result = await new Promise<{ status: number; stdout: string; stderr: string }>(resolve => {
 			const child = execFile(tool, args, {
 				env: tool === "helm" ? { ...env, HELM_DRIVER: "secret" } : env,
@@ -166,7 +194,7 @@ export async function historyInstallClient(
 			child.stdin?.on("error", () => { /* The exit callback determines the command result. */ });
 			child.stdin?.end(input);
 		});
-		proveSource();
+		verify();
 		return result;
 	};
 	const view = await run("kubectl", [...kubePrefix, "config", "view", "--minify", "-o", "json"]);
@@ -178,7 +206,42 @@ export async function historyInstallClient(
 		const source = protectedSource(resolvePath(dirname(kubeconfig), path), targetError);
 		referencedSources.push(source.requireUnchanged);
 	}
-	const bound = [...kubePrefix, "--context", context, "--server", server];
+	const target = ["--context", context, "--server", server];
+	const bound = [...kubePrefix, ...target];
+	const helmTarget = [...prefix, "--kube-context", context, "--kube-apiserver", server];
+
+	async function withBoundSources<T>(
+		execute: (verify: () => void) => Promise<T>,
+		requireInputUnchanged?: () => void,
+	) {
+		let sourceChanged = false;
+		const verify = () => {
+			assert(!signal.aborted, "RUNNER_INSTALL_INTERRUPTED");
+			assert(!sourceChanged, "RUNNER_INSTALL_SOURCE_CHANGED");
+			try {
+				proveSource();
+				requireInputUnchanged?.();
+			} catch {
+				assert(!signal.aborted, "RUNNER_INSTALL_INTERRUPTED");
+				sourceChanged = true;
+				throw new Error("RUNNER_INSTALL_SOURCE_CHANGED");
+			}
+		};
+		verify();
+		try {
+			return await execute(verify);
+		} finally {
+			// Status reports inconclusive Secret reads as unknown. A lost source or cancellation is fatal.
+			await setImmediate();
+			verify();
+		}
+	}
+
+	const command = (verify: () => void, allowShort: boolean) => ([requestTimeout, ...args]: string[], input?: string) => {
+		assert(requestTimeout === "--request-timeout=30s" || (allowShort && requestTimeout === "--request-timeout=20s"),
+			"RUNNER_INSTALL_REQUEST_TIMEOUT_INVALID");
+		return run("kubectl", [...prefix, requestTimeout, ...target, ...args], input, verify);
+	};
 	let proxy: { socket: string; ready: Promise<void>; close(): Promise<void> } | undefined;
 
 	function startProxy() {
@@ -226,12 +289,31 @@ export async function historyInstallClient(
 
 	return {
 		kubectl: (args, input) => run("kubectl", [...bound, ...args], input),
+		readStatus: kubeSystemUid => withBoundSources(verify => readRunnerStatus({ kubeSystemUid }, {
+			kubectl: command(verify, false),
+			helm(args) {
+				assert(args.length === 3 && args[0] === "list" && args[1] === "-n" &&
+					["arc-systems", "agent-infra-runners"].includes(args[2]!), "RUNNER_INSTALL_STATUS_LIST_INVALID");
+				return run("helm", [...helmTarget, ...args], undefined, verify);
+			},
+		})),
+		installPreviewInputs: (target, action) => {
+			const selected = { ...action };
+			let requireObserverUnchanged: (() => void) | undefined;
+			return withBoundSources(verify => {
+				if (selected.kind === "observer-update") {
+					requireObserverUnchanged = observerSource(selected.file);
+					verify();
+				}
+				return installPreviewInputs(target, selected, { kubectl: command(verify, true) });
+			}, () => requireObserverUnchanged?.());
+		},
 		helm: (args, options) => {
 			assert(options.HELM_DRIVER === "secret" && isDeepStrictEqual(args.slice(0, 5),
 				["get", "metadata", "agent-infra", "-n", historyNamespace]) && args.length === 9 &&
 				args[5] === "--revision" && /^[1-9][0-9]*$/u.test(args[6]) && args[7] === "-o" && args[8] === "json",
 			"RUNNER_INSTALL_HELM_METADATA_INVALID");
-			return run("helm", [...prefix, "--kube-context", context, "--kube-apiserver", server, ...args]);
+			return run("helm", [...helmTarget, ...args]);
 		},
 		async request(input) {
 			await setImmediate(undefined, { signal });
