@@ -318,6 +318,21 @@ HISTORY_RECEIPT_TEST_DOCKER_CONTEXT='<本地 Docker context>' \
 node --test --test-name-pattern='exact API image reads the signed bytes' tests/production-deploy.test.mjs
 ```
 
+## 正式普通生产部署
+
+已选中 `1 verified-copy` 的普通生产 Apply 使用派单提交的编排。写入步骤沿用 Plan 固定的部署仓库、
+已校验的 App chart、四层 values 和缺项清单。再次核对集群、安装、现役生产域名、镜像、diff 和容量，
+检查升级与原子恢复的网络门禁，完成单 Agent 和发布预检后，再按本次批准文件复查 revision 和审批理由。
+
+写入按顺序准备单 Agent 绑定并核对或首装拉取 Secret。同址且首次安装时先用 `bootstrap.databaseOnly`
+启动数据库。分址时使用 Helm 历史命名空间和显式工作负载命名空间。预热后按原限时执行带 Hooks 的原子升级
+和 `helm test`，回读已部署的 Helm values 后复核并激活发布，随后完成单 Agent 发布和外层 Verify。
+写入结果未知时沿失败路径读取 revision，保持审批绑定供后续核对。
+
+本路径仍调用固定部署仓库中的放置、Registry 镜像和准入、容量、网络、批准复查、单 Agent 及预热脚本。
+标准模板 Registry 准入和容量匹配沿各自原接口使用已校验的 App 源。发布计划、发布传输和普通 Verify
+继续使用受保护入口。历史绑定、恢复、基准确认和其他命令沿各自的既有路径执行。
+
 ## 普通部署只读核对
 
 此能力采用[工程 Spec §10.4.3](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#1043-普通生产部署只读核对)。
@@ -336,7 +351,7 @@ Helm 回滚时，执行器用归档 revision 核对同一份 manifest 和 values
 派单执行器通过匿名只读 fd 3 将本 job 的登记凭据交给私有入口。私有 gate 只把该描述符交给受信公共 helper。
 独立 Verify 由派单执行器先读集群 UID，命令失败即停止。通过后核对固定环境、namespace 和 Helm 历史位置，再调用既有
 `template-preflight.mjs --verify-live`。容量规划沿用已校验的 App 源。专用身份的 Worker
-核对仍由公共 helper 完成，只有该 helper 接收 fd 3。部署后的 Verify 继续由私有入口调用。
+核对仍由公共 helper 完成，只有该 helper 接收 fd 3。正式普通部署后的 Verify 使用同一保护边界。
 公共 helper 将工件 SDK 放在独立进程，向调用方输出单一 JSON，失败时写入固定的错误类别。
 
 私有环境声明在适用的普通调用链已配对后设置 `lane.json` 中的 `ordinaryProductionReadback: 1`。
@@ -459,7 +474,7 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 | `DEPLOY_STAGE_APPROVAL` | Plan 输出或 Apply 写前批准与来源复核 |
 | `DEPLOY_STAGE_BASELINE` | Secret 基准同步与验证 |
 | `DEPLOY_STAGE_RESULT_PUBLISH` | 预检结果或历史回执写入 |
-| `DEPLOY_STAGE_UPGRADE` | `deploy.sh deploy`、Registry 核对与 rollout 输出 |
+| `DEPLOY_STAGE_UPGRADE` | 正式部署或兼容部署入口、Registry 核对与 rollout 输出 |
 | `DEPLOY_STAGE_VERIFY` | `deploy.sh verify` 或实装核对 |
 | `DEPLOY_STAGE_REVISION` | 最终部署 revision 和版本回读 |
 | `DEPLOY_STAGE_PUBLICATION_RESUME` | 模板发布续做的原回执及恢复进度 |
