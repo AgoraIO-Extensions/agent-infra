@@ -22,6 +22,10 @@ import {
 	own,
 	peekNotices,
 	readEventChecks,
+	readTransferReceipts,
+	reconcileDeliveryNotice,
+	transferredResolution,
+	withLock,
 	writeEventCheckNotice,
 } from "../scripts/dev-agents/state.mjs";
 
@@ -467,4 +471,98 @@ test("Stop returns committed notices even when final receipt publication fails",
 	assert.equal(await h.stop(), null);
 	openBlocker("shared-event", { ...wait, issue: 42 });
 	assert.ok(readEventChecks(session, h.options)[0].reviewed[42]);
+});
+
+test("a lock released between mkdir and stat is retried and acquired once", (t) => {
+	const h = fixture(t);
+	const lock = join(h.options.dir, ".race.lock");
+	mkdirSync(lock);
+	const mkdir = fs.mkdirSync;
+	let contested = false;
+	let callbacks = 0;
+	const replacement = t.mock.method(fs, "mkdirSync", (path, ...options) => {
+		if (path === lock && !contested) {
+			contested = true;
+			try {
+				mkdir(path, ...options);
+			} finally {
+				rmSync(lock, { recursive: true });
+			}
+		}
+		return mkdir(path, ...options);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.equal(
+			withLock(h.options.dir, "race", () => ++callbacks),
+			1,
+		);
+		assert.equal(callbacks, 1);
+		assert.ok(contested);
+	} finally {
+		replacement.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("EEXIST thrown inside a lock callback is propagated unchanged", (t) => {
+	const h = fixture(t);
+	const error = Object.assign(new Error("callback from fixture"), {
+		code: "EEXIST",
+	});
+	let callbacks = 0;
+	assert.throws(
+		() =>
+			withLock(h.options.dir, "race", () => {
+				callbacks += 1;
+				throw error;
+			}),
+		(actual) => actual === error,
+	);
+	assert.equal(callbacks, 1);
+	assert.equal(
+		withLock(h.options.dir, "race", () => "released"),
+		"released",
+	);
+});
+
+test("a committed transfer exposes its staged receipt if finalization fails", async (t) => {
+	const h = fixture(t);
+	own(43, session, h.options);
+	reconcileDeliveryNotice(session, "resolved-shared", {
+		...h.options,
+		due: [42, 43],
+		expiresAt: "2026-12-21T01:00:00Z",
+		blockerResolution: { version: "sample", conclusion: "等待样本" },
+		resolutionFacts: { 42: ["fixture-fact"], 43: ["fixture-fact"] },
+	});
+	const checks = join(h.options.dir, "notice-transfers", `${other}.json`);
+	const rename = fs.renameSync;
+	const replacement = t.mock.method(fs, "renameSync", (from, to) => {
+		if (from === `${checks}.taking` && to === checks) {
+			throw Object.assign(new Error("injected final publication failure"), {
+				code: "EIO",
+			});
+		}
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	try {
+		const result = own(42, other, { ...h.options, force: true });
+		assert.equal(result.moved, 1);
+		const receipts = readTransferReceipts(other, h.options);
+		assert.ok(
+			transferredResolution(receipts, 42, result.owner, "fixture-fact"),
+		);
+		assert.ok(
+			replacement.mock.calls.some(
+				({ arguments: [from] }) => from === `${checks}.taking`,
+			),
+		);
+	} finally {
+		replacement.mock.restore();
+		syncBuiltinESMExports();
+	}
+	h.metadata({ id: other, source: "vscode", originator: "Codex Desktop" });
+	assert.match(body(text(await h.tool(receive, { session_id: other }))), /#42/);
 });

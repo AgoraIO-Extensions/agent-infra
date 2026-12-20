@@ -72,6 +72,7 @@ import {
 	NOTIFY_TTL_HOURS,
 	noticeSessions,
 	ordinaryDeliveryBlocker,
+	ownershipStamp,
 	patrolHumanOccurrencesPath,
 	peekNotices,
 	pendingScopedHandoff,
@@ -776,7 +777,7 @@ function eventCheckStatus(
 		!blocker.waiting?.includes(issue) ||
 		owners[issue]?.session !== session ||
 		!Object.hasOwn(check.owners, issue) ||
-		check.owners[issue] !== (owners[issue].since ?? null) ||
+		check.owners[issue] !== ownershipStamp(owners[issue]) ||
 		(claim?.complete && claim.claim !== session) ||
 		claim?.open === false ||
 		Date.parse(claim?.claimedAt ?? "") > Date.parse(check.at)
@@ -1722,13 +1723,23 @@ export function deliver(
 // use exact publication receipts in resolutionNotices.
 export function wakeups(
 	blockers,
-	{ owners, sessionStatus, lastActive = () => undefined, woken = {}, now },
+	{
+		owners,
+		sessionStatus,
+		lastActive = () => undefined,
+		woken = {},
+		now,
+		live = false,
+	},
 ) {
 	const due = [];
 	for (const record of blockers) {
 		if (record.status !== "resolved") continue;
 		const at = Date.parse(record.updatedAt ?? "");
-		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000)) continue;
+		// An issue published near the end of the trigger window may still
+		// have its own unread lifetime. The live pass never creates a notice.
+		const hours = WAKE_WINDOW_HOURS + (live ? NOTIFY_TTL_HOURS : 0);
+		if (!(now.getTime() - at <= hours * 3_600_000)) continue;
 		const issues = new Map();
 		for (const issue of record.waiting ?? []) {
 			const session = owners[issue]?.session;
@@ -1770,7 +1781,7 @@ function deliveryReceiptId(record, event, owner, issue) {
 				record.key,
 				record.wait ?? null,
 				record.registration ?? [record.claimedAt, record.updatedAt],
-				owner.since ?? null,
+				ownershipStamp(owner),
 			]),
 		)
 		.digest("hex");
@@ -1818,7 +1829,7 @@ function hasLegacyDeliveryReceipt(record, event, owner, issue, { woken, now }) {
 function resolutionNotices(blockers, options) {
 	const records = new Map(blockers.map((record) => [record.key, record]));
 	const notices = new Map();
-	for (const item of wakeups(blockers, options)) {
+	for (const item of wakeups(blockers, { ...options, live: !options.fresh })) {
 		const record = records.get(item.key);
 		const event = record.resolutionEvent;
 		// Skip new delivery to the session that resolved this event. Keep an
@@ -2055,7 +2066,7 @@ function currentResolutionIssues(item, expected, current) {
 		(issue) =>
 			expected[issue]?.session === item.session &&
 			current[issue]?.session === item.session &&
-			expected[issue]?.since === current[issue]?.since,
+			ownershipStamp(expected[issue]) === ownershipStamp(current[issue]),
 	);
 }
 

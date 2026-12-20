@@ -16,6 +16,7 @@ import {
 	listBlockers,
 	markBlocked,
 	ordinaryDeliveryBlocker,
+	ownershipStamp,
 	peekNotices,
 	positiveNumber,
 	readLeases,
@@ -199,7 +200,7 @@ export function deliveryEvent(
 							!read.error &&
 							read.claim === session &&
 							current[issue]?.session === session &&
-							current[issue]?.since === local[issue]?.since &&
+							ownershipStamp(current[issue]) === ownershipStamp(local[issue]) &&
 							UUID.test(session ?? "") &&
 							["active", "idle"].includes(status(session))
 						);
@@ -239,7 +240,7 @@ export function deliveryEvent(
 					if (
 						!session ||
 						current[issue]?.session !== session ||
-						current[issue]?.since !== local[issue]?.since ||
+						ownershipStamp(current[issue]) !== ownershipStamp(local[issue]) ||
 						read?.open === false ||
 						(read?.complete && read.claim !== session)
 					)
@@ -307,7 +308,8 @@ export function deliveryEvent(
 							item.issues.some(
 								(issue) =>
 									current[issue]?.session === session &&
-									current[issue]?.since === local[issue]?.since,
+									ownershipStamp(current[issue]) ===
+										ownershipStamp(local[issue]),
 							),
 					);
 					if (

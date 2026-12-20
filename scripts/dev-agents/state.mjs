@@ -111,16 +111,19 @@ export function withLock(dir, name, action) {
 	for (let attempt = 0; attempt < 100; attempt += 1) {
 		try {
 			mkdirSync(lock);
-			try {
-				return action();
-			} finally {
-				rmSync(lock, { recursive: true, force: true });
-			}
 		} catch (error) {
 			if (error?.code !== "EEXIST") throw error;
-			if (Date.now() - statSync(lock).mtimeMs > 10_000)
+			const held = statSync(lock, { throwIfNoEntry: false });
+			if (!held) continue;
+			if (Date.now() - held.mtimeMs > 10_000)
 				rmSync(lock, { recursive: true, force: true });
 			else execFileSync("sleep", ["0.05"]);
+			continue;
+		}
+		try {
+			return action();
+		} finally {
+			rmSync(lock, { recursive: true, force: true });
 		}
 	}
 	throw new Error(`STATE_LOCK_TIMEOUT: ${name}`);
@@ -203,11 +206,27 @@ export function logIssue(
 }
 
 function readJson(path, fallback) {
-	return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : fallback;
+	try {
+		return JSON.parse(readFileSync(path, "utf8"));
+	} catch (error) {
+		if (error?.code === "ENOENT") return fallback;
+		throw error;
+	}
 }
 
 export function owner(value, { dir = stateDir() } = {}) {
 	return readOwners({ dir })[issueNumber(value)] ?? null;
+}
+
+function newOwnership(session, now) {
+	return { session, since: utcNow(now), period: randomUUID() };
+}
+
+// Older records retain their original time-based identity until a handoff.
+export function ownershipStamp(claim) {
+	return claim?.period
+		? `${claim.since}|${claim.period}`
+		: (claim?.since ?? null);
 }
 
 export function own(
@@ -225,10 +244,8 @@ export function own(
 		if (current && current.session !== session && !force) {
 			return { ok: false, owner: current };
 		}
-		owners[number] = {
-			session,
-			since: current?.session === session ? current.since : utcNow(now),
-		};
+		owners[number] =
+			current?.session === session ? current : newOwnership(session, now);
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
 		return { ok: true, owner: owners[number], previous: current?.session };
 	});
@@ -691,7 +708,7 @@ export function applyOwners(
 			}
 		for (const { issue, from, to } of corrections)
 			if (owners[issue]?.session === from) {
-				owners[issue] = { session: to, since: utcNow(now) };
+				owners[issue] = newOwnership(to, now);
 				applied.push(issue);
 			}
 		writeAtomic(path, `${JSON.stringify(owners, null, 2)}\n`);
@@ -1611,35 +1628,74 @@ const eventChecksPath = (dir, session) =>
 
 const takeMarker = (path) => `${path}.take`;
 const takeStage = (path) => `${path}.taking`;
+const transferredPath = (dir, session) =>
+	join(dir, "notice-transfers", `${session}.json`);
 
-// The inbox rename is the commit point. If interrupted afterwards, its staged
-// counterpart is gone and the prepared event receipts describe the committed take.
-function readEventRows(dir, session) {
-	const path = noticePath(dir, session);
-	const checks = eventChecksPath(dir, session);
-	if (existsSync(takeMarker(path)) && !existsSync(takeStage(path))) {
-		const staged = readJson(takeStage(checks), null);
-		if (staged) return staged;
-	}
-	return readJson(checks, []);
+function takeCompanion(dir, session, kind) {
+	return kind === "transfer"
+		? transferredPath(dir, session)
+		: eventChecksPath(dir, session);
 }
 
-// Run under the session's notice lock before changing event-check records.
+// The inbox rename commits both the inbox and its staged receipt record.
+function readNoticeReceipts(dir, session, kind, fallback) {
+	const path = noticePath(dir, session);
+	const receipts = takeCompanion(dir, session, kind);
+	const journal = readJson(takeMarker(path), null);
+	if (
+		journal &&
+		(journal.kind ?? "event") === kind &&
+		!existsSync(takeStage(path))
+	) {
+		const staged = readJson(takeStage(receipts), null);
+		const latest = readJson(takeMarker(path), null);
+		if (
+			staged &&
+			latest &&
+			latest.id === journal.id &&
+			!existsSync(takeStage(path))
+		)
+			return staged;
+	}
+	return readJson(receipts, fallback);
+}
+
+const readEventRows = (dir, session) =>
+	readNoticeReceipts(dir, session, "event", []);
+
+// Run under the session's notice lock before a new receipt operation.
 function finishNoticeTake(dir, session) {
 	const path = noticePath(dir, session);
 	const marker = takeMarker(path);
-	if (!existsSync(marker)) return;
-	const checks = eventChecksPath(dir, session);
+	const journal = readJson(marker, null);
+	if (!journal) return;
+	const receipts = takeCompanion(dir, session, journal.kind);
 	if (existsSync(takeStage(path))) {
-		// The take didn't commit. Clear its marker before deleting the stage
-		// whose presence proves that the inbox rename hasn't happened.
+		// Discard a prepare whose inbox rename did not commit.
 		rmSync(marker, { force: true });
 		rmSync(takeStage(path), { force: true });
-		rmSync(takeStage(checks), { force: true });
+		rmSync(takeStage(receipts), { force: true });
 		return;
 	}
-	if (existsSync(takeStage(checks))) renameSync(takeStage(checks), checks);
+	if (existsSync(takeStage(receipts)))
+		renameSync(takeStage(receipts), receipts);
 	rmSync(marker, { force: true });
+}
+
+function commitPreparedInbox(dir, session, contents, kind) {
+	const path = noticePath(dir, session);
+	writeAtomic(path, contents, takeStage(path));
+	writeAtomic(
+		takeMarker(path),
+		`${JSON.stringify({ kind, id: randomUUID() })}\n`,
+	);
+	renameSync(takeStage(path), path);
+	try {
+		finishNoticeTake(dir, session);
+	} catch {
+		// The inbox rename committed. Readers can use the staged receipts,
+		// and the next locked read retries finalization.
+	}
 }
 
 function readInbox(dir, session, { locked = false } = {}) {
@@ -1678,7 +1734,7 @@ function eventNoticeCurrent(check, issue, session, blocker, owners) {
 		blocker.waiting?.includes(issue) &&
 		owners[issue]?.session === session &&
 		Object.hasOwn(check.owners, issue) &&
-		(owners[issue].since ?? null) === check.owners[issue]
+		ownershipStamp(owners[issue]) === check.owners[issue]
 	);
 }
 
@@ -1913,7 +1969,7 @@ export function addNotice(
 				revision: randomUUID(),
 				...(reviewOwner?.session === session &&
 				typeof reviewOwner.since === "string"
-					? { reviewOwnerSince: reviewOwner.since }
+					? { reviewOwnerSince: ownershipStamp(reviewOwner) }
 					: {}),
 				...(expiresAt ? { expiresAt } : {}),
 				...(issues?.length ? { issues } : {}),
@@ -1964,7 +2020,7 @@ export function writeEventCheckNotice(
 							issues,
 							expiresAt,
 							owners: Object.fromEntries(
-								issues.map((issue) => [issue, owners[issue]?.since ?? null]),
+								issues.map((issue) => [issue, ownershipStamp(owners[issue])]),
 							),
 						};
 				if (
@@ -2074,42 +2130,39 @@ export function resolutionFact(record) {
 		.digest("hex");
 }
 
-const transferredPath = (dir, session) =>
-	join(dir, "notice-transfers", `${session}.json`);
-const transferReceipt = (issue, since, fact) =>
-	JSON.stringify([issue, since, fact]);
+const transferReceipt = (issue, period, fact) =>
+	JSON.stringify([issue, period, fact]);
+
+function currentTransferEntries(session, dir, now) {
+	return Object.entries(
+		readNoticeReceipts(dir, session, "transfer", {}),
+	).filter(([, expiresAt]) => current(now)({ expiresAt }));
+}
 
 export function readTransferReceipts(session, { dir, now }) {
-	noticePath(dir, session);
-	return new Set(
-		Object.entries(readJson(transferredPath(dir, session), {}))
-			.filter(([, expiresAt]) => current(now)({ expiresAt }))
-			.map(([id]) => id),
-	);
+	return new Set(currentTransferEntries(session, dir, now).map(([id]) => id));
 }
 
 export function transferredResolution(receipts, issue, claim, fact) {
+	const period = ownershipStamp(claim);
 	return Boolean(
-		fact &&
-			claim?.since &&
-			receipts.has(transferReceipt(issue, claim.since, fact)),
+		fact && period && receipts.has(transferReceipt(issue, period, fact)),
 	);
 }
 
 // A transfer is publication to the successor, independent of when they take it.
-function recordNoticeTransfer(session, dir, notice, issues, now) {
+function stageNoticeTransfer(session, dir, notice, issues, now) {
 	const receipts = Object.fromEntries(
-		Object.entries(readJson(transferredPath(dir, session), {})).filter(
-			([, expiresAt]) => current(now)({ expiresAt }),
-		),
+		currentTransferEntries(session, dir, now),
 	);
 	const owners = readOwners({ dir });
 	let changed = false;
 	for (const issue of issues) {
 		const owner = owners[issue];
-		if (owner?.session !== session || !owner.since) continue;
+		const period = ownershipStamp(owner);
+		if (owner?.session !== session || !period) continue;
 		for (const fact of notice.resolutionFacts?.[issue] ?? []) {
-			receipts[transferReceipt(issue, owner.since, fact)] = deliveryIssueExpiry(
+			receipts[transferReceipt(issue, period, fact)] = deliveryIssueExpiry(
 				notice,
 				issue,
 			);
@@ -2117,12 +2170,15 @@ function recordNoticeTransfer(session, dir, notice, issues, now) {
 		}
 	}
 	if (changed) {
+		const path = transferredPath(dir, session);
 		ensureDir(join(dir, "notice-transfers"));
 		writeAtomic(
-			transferredPath(dir, session),
+			path,
 			`${JSON.stringify(receipts, null, 2)}\n`,
+			takeStage(path),
 		);
 	}
+	return changed;
 }
 
 export function blockerResolutionText(key, conclusion, issues) {
@@ -2180,7 +2236,6 @@ export function retryScopedHandoffs({ dir, now, owners }) {
 					dir,
 					now,
 					issues: [...issues],
-					scopedOnly: true,
 				});
 		} catch (error) {
 			errors.push(`转交 ${source}: ${error.message}`);
@@ -2261,6 +2316,7 @@ export function reconcileDeliveryNotice(
 	if (!due.length && !existsSync(path)) return [];
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
+		finishNoticeTake(dir, session);
 		const alreadyTransferred = [];
 		if (resolutionFacts && due.length) {
 			const receipts = readTransferReceipts(session, { dir, now });
@@ -2340,7 +2396,7 @@ export function reconcileDeliveryNotice(
 						const claim = owner(issue, { dir });
 						return (
 							claim?.session === session &&
-							claim.since === notice.reviewOwnerSince
+							ownershipStamp(claim) === notice.reviewOwnerSince
 						);
 					})
 				: null;
@@ -2363,9 +2419,15 @@ export function reconcileDeliveryNotice(
 				)
 			: null;
 		if (notice) next.push(notice);
-		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-		if (transfer && notice && due.length)
-			recordNoticeTransfer(session, dir, notice, due, now);
+		const contents = `${JSON.stringify(next, null, 2)}\n`;
+		if (
+			transfer &&
+			notice &&
+			due.length &&
+			stageNoticeTransfer(session, dir, notice, due, now)
+		)
+			commitPreparedInbox(dir, session, contents, "transfer");
+		else writeAtomic(path, contents);
 		return [...alreadyTransferred, ...due];
 	});
 }
@@ -2464,12 +2526,7 @@ function transferEventNotice(item, check, session, scope, dir, now) {
 export function moveNotices(
 	from,
 	to,
-	{
-		dir = stateDir(),
-		now = new Date(),
-		issues = null,
-		scopedOnly = false,
-	} = {},
+	{ dir = stateDir(), now = new Date(), issues = null } = {},
 ) {
 	const path = noticePath(dir, from);
 	if (!existsSync(path)) return 0;
@@ -2481,10 +2538,7 @@ export function moveNotices(
 		const inbox = readInbox(dir, from, { locked: true });
 		const unread = inbox.notices.filter(current(now));
 		const moving = unread.filter(
-			(notice) =>
-				notice.state !== "event-reminder" &&
-				about(notice) &&
-				(!scopedOnly || scopedDeliveryNotice(notice)),
+			(notice) => notice.state !== "event-reminder" && about(notice),
 		);
 		const handed = new Set();
 		const handedIssues = new Map();
@@ -2574,7 +2628,6 @@ export function moveNotices(
 							? [deliveryNoticeWithIssues(item, waiting)]
 							: [];
 					}
-					if (scopedOnly) return [item];
 					if (
 						about(item) &&
 						item.issues.every((issue) => issues.includes(issue)) &&
@@ -2622,15 +2675,7 @@ function commitNoticeTake(inbox, unread, delivered, session, dir, now) {
 	// Stage both writes before taking anything. A failed prepare leaves the
 	// original notice and event check readable for retry by either hook.
 	writeEventChecks(dir, session, inbox.eventChecks, now, { staged: true });
-	writeAtomic(path, contents, takeStage(path));
-	writeAtomic(takeMarker(path), "{}\n");
-	renameSync(takeStage(path), path);
-	try {
-		finishNoticeTake(dir, session);
-	} catch {
-		// The inbox rename committed. Readers can use the staged receipts,
-		// and the next locked read retries finalization. Return this batch.
-	}
+	commitPreparedInbox(dir, session, contents, "event");
 }
 
 export const TOOL_INBOX_COMMAND = "true # agent-infra inbox";
@@ -3476,7 +3521,7 @@ export function startWakeReview(
 			checks.find((record) => record.id === notice.eventCheckId);
 		for (const issue of ownedNoticeIssues(notice, session, owners)) {
 			issues[issue] ??= {
-				since: owners[issue].since ?? null,
+				since: ownershipStamp(owners[issue]),
 				version: issueVersion(dir, issue),
 				waits: issueWaitVersions(blockers, issue),
 				notices: [],
@@ -3521,7 +3566,7 @@ export function finishWakeReview(
 	const pending = Object.entries(review.issues)
 		.filter(([issue, receipt]) => {
 			const claim = owners[issue];
-			if (claim?.session !== session || (claim.since ?? null) !== receipt.since)
+			if (claim?.session !== session || ownershipStamp(claim) !== receipt.since)
 				return false;
 			if (issueVersion(dir, issue) !== receipt.version) return false;
 			const number = Number(issue);

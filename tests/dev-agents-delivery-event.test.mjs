@@ -1650,3 +1650,179 @@ test("retry only cleans the source when its prior transfer was received", async 
 		[43],
 	);
 });
+
+test("a failed transfer receipt prepare leaves both issues available before retry", async (t) => {
+	for (const grouped of [false, true]) {
+		await t.test(grouped ? "grouped" : "single", async (t) => {
+			const h = setup(t);
+			h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+			h.wait("shared", 42);
+			h.wait("shared", 43);
+			if (grouped) h.wait("companion", 43);
+			await h.round(h.now);
+			const at = (ms) => new Date(h.now.getTime() + ms);
+			h.world.issues[42] = issue(OWNER, OTHER);
+			const receipts = join(h.dir, "notice-transfers");
+			mkdirSync(receipts, { recursive: true });
+			const obstacle = join(receipts, `${OTHER}.json.${process.pid}.tmp`);
+			mkdirSync(obstacle);
+			assert.ok(
+				own(42, OTHER, { dir: h.dir, now: at(1000), force: true }).moveError,
+			);
+			const turn = "33333333-3333-4333-8333-333333333333";
+			const receive = (ms, receipt) =>
+				toolInbox(OTHER, turn, {
+					dir: h.dir,
+					now: at(ms),
+					receive: true,
+					receipt,
+				});
+			assert.equal(receive(1200), "");
+			rmSync(obstacle, { recursive: true });
+			await h.round(at(2000));
+			const batch = receive(2200);
+			const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+			const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+			assert.ok(inner && tail);
+			receive(2400, `${inner} ${tail}`);
+			await h.round(at(3000));
+			assert.deepEqual(
+				h.notices(OTHER).filter(({ state }) => state === "resolved"),
+				[],
+			);
+		});
+	}
+});
+
+test("three ownership changes in the same instant keep the last unread copy", async (t) => {
+	const h = setup(t);
+	h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	await h.round(h.now);
+	const now = new Date(h.now.getTime() + 1000);
+	for (const [from, to] of [
+		[OWNER, OTHER],
+		[OTHER, OWNER],
+		[OWNER, OTHER],
+	]) {
+		h.world.issues[42] = issue(from, to);
+		assert.equal(own(42, to, { dir: h.dir, now, force: true }).moved, 1);
+	}
+	assert.deepEqual(
+		h.notices(OTHER).find(({ key }) => key === "resolved-shared")?.issues,
+		[42],
+	);
+	assert.deepEqual(
+		h.notices(OWNER).find(({ key }) => key === "resolved-shared")?.issues,
+		[43],
+	);
+});
+
+test("a retried scoped handoff also preserves an independent due event check", async (t) => {
+	const h = setup(t);
+	h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	const at = (ms) => new Date(h.now.getTime() + ms);
+	openBlocker("independent-event", {
+		agent: "main",
+		issue: 42,
+		wait: "event",
+		conclusion: "等待样本",
+		checkAt: at(0).toISOString(),
+		dir: h.dir,
+		now: at(0),
+	});
+	await h.round(at(0));
+	const obstacle = join(h.dir, "notices", `${OTHER}.json.${process.pid}.tmp`);
+	mkdirSync(obstacle);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	assert.ok(
+		own(42, OTHER, { dir: h.dir, now: at(1000), force: true }).moveError,
+	);
+	rmSync(obstacle, { recursive: true });
+	await h.round(at(2000));
+	assert.deepEqual(
+		h.notices(OTHER).find(({ key }) => key === "resolved-shared")?.issues,
+		[42],
+	);
+	assert.ok(
+		h
+			.notices(OTHER)
+			.some(
+				({ key, issues }) =>
+					key.startsWith("event-transfer-") && issues.includes(42),
+			),
+	);
+});
+
+test("a later verified unread issue keeps its own expiry beyond the resolution window", async (t) => {
+	for (const grouped of [false, true]) {
+		await t.test(grouped ? "grouped" : "single", async (t) => {
+			const h = setup(t);
+			h.wait("shared", 42);
+			h.wait("shared", 43);
+			if (grouped) h.wait("companion", 42);
+			h.world.issues[43] = {
+				...issue(OWNER),
+				comments: undefined,
+				error: "claim read failed",
+			};
+			const at = (hours) => new Date(h.now.getTime() + hours * HOUR);
+			await h.round(at(0));
+			h.world.issues[43] = issue(OWNER);
+			await h.round(at(23));
+			const key = grouped ? "resolved-delivery:issue:41" : "resolved-shared";
+			const late = peekNotices(OWNER, { dir: h.dir, now: at(25) }).find(
+				(notice) => notice.key === key,
+			);
+			assert.deepEqual(late?.issues, [43]);
+			await h.round(at(25));
+			assert.deepEqual(
+				peekNotices(OWNER, { dir: h.dir, now: at(25) }).find(
+					(notice) => notice.key === key,
+				),
+				late,
+			);
+			assert.deepEqual(
+				takeNotices(OWNER, { dir: h.dir, now: at(46) }).find(
+					(notice) => notice.key === key,
+				)?.issues,
+				[43],
+			);
+			await h.round(at(46.1));
+			assert.ok(!h.notices(OWNER).some((notice) => notice.key === key));
+		});
+	}
+});
+
+test("outside the resolution window a reopened wait withdraws its old unread share", async (t) => {
+	const h = setup(t);
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	h.world.issues[43] = {
+		...issue(OWNER),
+		comments: undefined,
+		error: "claim read failed",
+	};
+	const at = (hours) => new Date(h.now.getTime() + hours * HOUR);
+	await h.round(at(0));
+	h.world.issues[43] = issue(OWNER);
+	await h.round(at(23));
+	assert.deepEqual(
+		peekNotices(OWNER, { dir: h.dir, now: at(25) }).find(
+			({ key }) => key === "resolved-shared",
+		)?.issues,
+		[43],
+	);
+	openBlocker("shared", {
+		agent: "main",
+		issue: 43,
+		wait: "issue:44",
+		dir: h.dir,
+		now: at(25),
+	});
+	await h.round(at(25));
+	assert.ok(!h.notices(OWNER).some(({ key }) => key === "resolved-shared"));
+});
