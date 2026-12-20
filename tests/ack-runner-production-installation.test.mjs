@@ -32,7 +32,7 @@ test("an unselected production action cannot reach the bound commands", async ()
 				protectedSource: unavailable,
 				requireUnchanged: unavailable,
 				kubectl: unavailable,
-				helm: unavailable,
+				bindHelm: unavailable,
 			},
 		),
 		{ message: "RUNNER_PRODUCTION_INSTALLATION_INPUT_INVALID" },
@@ -320,6 +320,9 @@ function settings(t, historyNamespace = history) {
 function client(testcase, action, mode) {
 	const controller = new AbortController();
 	const commands = [];
+	const helmBindings = [];
+	const helmAttempts = [];
+	const helmCalls = [];
 	const writes = [];
 	const objects = new Map();
 	let targetLost = false;
@@ -462,50 +465,117 @@ function client(testcase, action, mode) {
 			writes.push(object.kind);
 			return ok(put(object));
 		},
-		async helm(args, env, stdin) {
-			assert.deepEqual(env, { HELM_DRIVER: "secret" });
-			commands.push(args);
-			if (args[0] === "template") {
+		bindHelm(selected) {
+			assert.equal(selected.action, action);
+			assert.equal(Object.isFrozen(selected), true);
+			assert.equal(helmBindings.length, 0);
+			if (action === "production-caches") {
+				assert.deepEqual(selected, {
+					action,
+					historyNamespace: testcase.historyNamespace,
+				});
+			} else {
 				assert.equal(action, "production-secrets");
-				const render = JSON.parse(stdin);
-				assert.deepEqual(render.deploymentRelease, testcase.release);
-				assert.equal(
-					Buffer.from(
-						render.chartSecrets.items["synthetic-fixed"].data.fixture,
-						"base64",
-					).toString(),
-					fixture,
-				);
-				assert.equal(
-					existsSync(join(dirname(args[2]), "production-workload-adoption.ts")),
-					false,
-				);
-				return ok(
-					execFileSync("helm", args, {
-						...options,
-						input: stdin,
-						stdio: ["pipe", "pipe", "pipe"],
-					}),
-				);
-			}
-			assert.equal(args[args.indexOf("-n") + 1], testcase.historyNamespace);
-			if (args.includes("list"))
-				return ok([{ name: namespace, namespace: history, revision: 3 }]);
-			if (args.includes("history"))
-				return ok([
-					{ status: "deployed", revision: 3 },
-					{ status: "superseded", revision: 2 },
+				assert.deepEqual(Object.keys(selected).sort(), [
+					"action",
+					"deploymentRoot",
+					"selectedChart",
 				]);
-			if (args.includes("values")) return ok({});
-			assert(args.includes("manifest"));
-			return ok(
-				JSON.stringify(
-					action === "production-caches" ? cache : secret("synthetic-fixed"),
-				),
-			);
+				assert.equal(
+					selected.deploymentRoot,
+					testcase.selection.deploymentRoot,
+				);
+				const chart = selected.selectedChart();
+				assert.notEqual(chart, testcase.chart);
+				assert.equal(realpathSync(chart), chart);
+				assert.equal(existsSync(join(chart, "Chart.yaml")), true);
+			}
+			helmBindings.push(selected);
+			return async (args, env, stdin) => {
+				assert.deepEqual(env, { HELM_DRIVER: "secret" });
+				const verb = args[0] === "-n" ? args[2] : args[0];
+				helmAttempts.push(verb);
+				if (args[0] === "template") {
+					const chart =
+						mode === "original-chart"
+							? testcase.chart
+							: selected.selectedChart();
+					assert.deepEqual(args, [
+						"template",
+						namespace,
+						chart,
+						"-n",
+						history,
+						"--kube-version",
+						"v1.33.4",
+						"-f",
+						join(selected.deploymentRoot, "values-prod.yaml"),
+						"-f",
+						join(selected.deploymentRoot, "values-generic-chart-prod.yaml"),
+						"-f",
+						"-",
+						"--set-string",
+						"workloadNamespace=" + namespace,
+					]);
+				} else {
+					assert.equal(stdin, undefined);
+					assert.equal(args[args.indexOf("-n") + 1], testcase.historyNamespace);
+				}
+				helmCalls.push(verb);
+				commands.push(args);
+				if (args[0] === "template") {
+					assert.equal(action, "production-secrets");
+					const render = JSON.parse(stdin);
+					assert.deepEqual(render.deploymentRelease, testcase.release);
+					assert.equal(
+						Buffer.from(
+							render.chartSecrets.items["synthetic-fixed"].data.fixture,
+							"base64",
+						).toString(),
+						fixture,
+					);
+					assert.equal(
+						existsSync(
+							join(dirname(args[2]), "production-workload-adoption.ts"),
+						),
+						false,
+					);
+					return ok(
+						execFileSync("helm", args, {
+							...options,
+							input: stdin,
+							stdio: ["pipe", "pipe", "pipe"],
+						}),
+					);
+				}
+				assert.equal(args[args.indexOf("-n") + 1], testcase.historyNamespace);
+				if (args.includes("list"))
+					return ok([{ name: namespace, namespace: history, revision: 3 }]);
+				if (args.includes("history"))
+					return ok([
+						{ status: "deployed", revision: 3 },
+						{ status: "superseded", revision: 2 },
+					]);
+				if (args.includes("values")) return ok({});
+				assert(args.includes("manifest"));
+				return ok(
+					JSON.stringify(
+						action === "production-caches" ? cache : secret("synthetic-fixed"),
+					),
+				);
+			};
 		},
 	};
-	return { io, commands, writes, fresh, checks };
+	return {
+		io,
+		commands,
+		helmBindings,
+		helmAttempts,
+		helmCalls,
+		writes,
+		fresh,
+		checks,
+	};
 }
 
 const hasHelm = (() => {
@@ -517,18 +587,28 @@ const hasHelm = (() => {
 	}
 })();
 const nativeEnvironment = process.env.PATH;
-for (const action of [
-	"production-caches",
-	"production-workloads",
-	"production-secrets",
+for (const [action, layout, laneHistory, override] of [
+	["production-caches", "default", namespace],
+	["production-caches", "same namespace", namespace],
+	["production-caches", "dedicated history", history],
+	["production-caches", "dedicated history override", namespace, history],
+	["production-caches", "same namespace override", history, namespace],
+	["production-workloads", "dedicated history", history],
+	["production-secrets", "dedicated history", history],
 ]) {
-	test(`${action} uses the selected renderer and authorizes after real Helm and original evidence`, {
+	test(`${action} uses the selected renderer and authorizes after real Helm and original evidence (${layout})`, {
 		skip: !hasHelm,
 	}, async (t) => {
-		const testcase = settings(
-			t,
-			action === "production-caches" ? namespace : history,
-		);
+		const testcase = settings(t, laneHistory);
+		if (layout === "default") {
+			delete testcase.lane.helmHistoryNamespace;
+			write(testcase.lanePath, testcase.lane);
+		}
+		if (override) {
+			testcase.selection.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE = override;
+			testcase.historyNamespace = override;
+		}
+
 		const target = client(testcase, action);
 		const scratch = join(testcase.directory, "scratch");
 		mkdirSync(scratch, { mode: 0o700 });
@@ -547,16 +627,126 @@ for (const action of [
 		assert.equal(target.writes.filter((write) => write === "grant").length, 1);
 		assert.equal(process.env.PATH, nativeEnvironment);
 		assert.deepEqual(readdirSync(scratch), []);
-		if (action === "production-caches")
+		assert.equal(
+			target.helmBindings.length,
+			action === "production-workloads" ? 0 : 1,
+		);
+		if (action === "production-caches") {
 			assert.deepEqual(result.revisions, [3, 2]);
+			assert.deepEqual(target.helmCalls, [
+				"history",
+				"get",
+				"get",
+				"history",
+				"history",
+				"history",
+			]);
+		}
+		if (action === "production-workloads")
+			assert.deepEqual(target.helmAttempts, []);
 		if (action === "production-secrets") {
 			assert.equal(result.registryRead, "approved-registry");
 			assert.equal(result.chartSecrets.length, 4);
+			assert.deepEqual(target.helmCalls, [
+				"template",
+				"list",
+				"history",
+				"get",
+				"get",
+				"get",
+				"get",
+				"list",
+				"history",
+				"list",
+				"history",
+			]);
 		}
 		assert.doesNotMatch(
 			JSON.stringify(result) ?? "",
 			/synthetic-configuration-content/u,
 		);
+	});
+}
+
+test("the original Chart cannot authorize a template using the staged Chart", {
+	skip: !hasHelm,
+}, async (t) => {
+	const testcase = settings(t);
+	const action = "production-secrets";
+	const target = client(testcase, action, "original-chart");
+	await assert.rejects(
+		installProductionFromDeployment(action, testcase.selection, target.io),
+		{
+			message: "RUNNER_RELEASE_SECRET_INSTALLATION_FAILED",
+		},
+	);
+	assert.deepEqual(target.helmAttempts, ["template"]);
+	assert.deepEqual(target.helmCalls, []);
+	assert.deepEqual(target.writes, []);
+});
+
+test("the Helm handoff rejects a replaced staged file before executing a command", async (t) => {
+	const testcase = settings(t);
+	const action = "production-secrets";
+	const target = client(testcase, action);
+	const bind = target.io.bindHelm;
+	target.io.bindHelm = (selected) => {
+		const helm = bind(selected);
+		const file = join(selected.selectedChart(), "templates/objects.yaml");
+		rmSync(file);
+		write(file, "kind: SyntheticReplacement");
+		assert.throws(selected.selectedChart, {
+			message: "RUNNER_PRODUCTION_INSTALLATION_SOURCE_CHANGED",
+		});
+		return helm;
+	};
+	await assert.rejects(
+		installProductionFromDeployment(action, testcase.selection, target.io),
+		{
+			message: "RUNNER_PRODUCTION_INSTALLATION_SOURCE_CHANGED",
+		},
+	);
+	assert.equal(target.helmBindings.length, 1);
+	assert.deepEqual(target.helmAttempts, []);
+	assert.deepEqual(target.writes, []);
+});
+
+for (const [reason, expected] of [
+	["unknown", "RUNNER_RELEASE_SECRET_INSTALLATION_FAILED"],
+	["nonzero", "RUNNER_RELEASE_SECRET_INSTALLATION_FAILED"],
+	["cancel", "RUNNER_PRODUCTION_INSTALLATION_INTERRUPTED"],
+]) {
+	test(`production release stops after the first bound Helm ${reason} result`, {
+		skip: !hasHelm,
+	}, async (t) => {
+		const testcase = settings(t);
+		const action = "production-secrets";
+		const target = client(testcase, action);
+		const bind = target.io.bindHelm;
+		const controller = new AbortController();
+		target.io.signal = controller.signal;
+		let attempts = 0;
+		target.io.bindHelm = (selected) => {
+			const helm = bind(selected);
+			return async (...request) => {
+				attempts++;
+				assert.equal(request[0][0], "template");
+				if (reason === "unknown") throw Error(fixture);
+				if (reason === "nonzero") return fail(fixture);
+				const result = await helm(...request);
+				controller.abort(Error(fixture));
+				return result;
+			};
+		};
+		await assert.rejects(
+			installProductionFromDeployment(action, testcase.selection, target.io),
+			{
+				message: expected,
+			},
+		);
+		assert.equal(attempts, 1);
+		assert.deepEqual(target.helmCalls, reason === "cancel" ? ["template"] : []);
+		assert.deepEqual(target.writes, []);
 	});
 }
 
@@ -661,6 +851,7 @@ for (const [action, fault, expectedError] of [
 	["production-caches", "source", "SOURCE_CHANGED"],
 	["production-workloads", "source", "SOURCE_CHANGED"],
 	["production-secrets", "source", "SOURCE_CHANGED"],
+	["production-secrets", "material", "SOURCE_CHANGED"],
 	["production-secrets", "foreign-attempt", "SOURCE_CHANGED"],
 	["production-workloads", "target", "TARGET_CHANGED"],
 	["production-caches", "cancel", "INTERRUPTED"],
@@ -673,6 +864,14 @@ for (const [action, fault, expectedError] of [
 		const controller = new AbortController();
 		target.io.signal = controller.signal;
 		const call = target.io.kubectl;
+		const material = join(
+			testcase.selection.deploymentRoot,
+			".secrets/prod/material/fixture.txt",
+		);
+		if (fault === "material") {
+			const source = protectedSource(material, "synthetic fixture error");
+			target.io.requireDeploymentUnchanged = source.requireUnchanged;
+		}
 		let confirmation;
 		target.io.kubectl = async (args, input) => {
 			const result = await call(args, input);
@@ -690,7 +889,9 @@ for (const [action, fault, expectedError] of [
 				} else if (fault === "cancel") {
 					controller.abort(Error(fixture));
 				} else {
-					write(testcase.valuesPath, { changed: true });
+					write(fault === "material" ? material : testcase.valuesPath, {
+						changed: true,
+					});
 					if (fault === "foreign-attempt") {
 						const live = target.fresh();
 						const [key] = Object.keys(live.metadata.annotations);
@@ -710,12 +911,13 @@ for (const [action, fault, expectedError] of [
 		assert.equal(target.checks.recovery, 1);
 		assert.equal(target.writes.filter((step) => step === "grant").length, 1);
 		assert(target.commands[confirmation - 1].includes("get"));
+		const withdraw = fault === "source" || fault === "material";
 		assert.deepEqual(
 			target.commands.slice(confirmation).map((args) => args[0]),
-			fault === "source" ? ["delete"] : [],
+			withdraw ? ["delete"] : [],
 		);
-		assert.equal(target.writes.includes("retract"), fault === "source");
-		assert.equal(target.fresh() === undefined, fault === "source");
+		assert.equal(target.writes.includes("retract"), withdraw);
+		assert.equal(target.fresh() === undefined, withdraw);
 	});
 }
 
