@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { parseAllDocuments } from "yaml";
+import { parseAllDocuments, stringify } from "yaml";
 import {
 	applyRunnerClusterManifest,
 	installCiRunners,
@@ -47,7 +47,7 @@ const expectedCi = [
 
 const addresses = ["192.0.2.11", "192.0.2.12"];
 const cluster = {
-	apiVersion: "networking.k8s.io",
+	apiVersion: "networking.k8s.io/v1",
 	kind: "NetworkPolicy",
 	metadata: { name: "runner-egress", namespace: runnerNamespace },
 	spec: {
@@ -218,12 +218,11 @@ function fixture(t, mode = "") {
 					"-f",
 					"-",
 				]);
-				const resource = JSON.parse(text);
-				if (resource.kind === "NetworkPolicy") {
+				if (text === input.clusterManifest) {
 					trace.push("cluster");
-					assert.equal(text, input.clusterManifest);
 					return mode === "cluster-apply" ? fail() : ok();
 				}
+				const resource = JSON.parse(text);
 				if (resource.kind === "ImageCache") {
 					trace.push("cache-write");
 					if (mode === "tampered-after-cache")
@@ -589,4 +588,126 @@ test("cluster, EndpointSlice and installation failures stop the next stage", asy
 			assert.deepEqual(h.trace, expected);
 		});
 	}
+});
+
+test("the endpoint check covers the same objects in flat, typed and generic lists as the write", async (t) => {
+	const list = (items) => ({ apiVersion: "v1", kind: "List", items });
+	const typed = (items) => ({
+		apiVersion: "networking.k8s.io/v1",
+		kind: "NetworkPolicyList",
+		items,
+	});
+	const extra = structuredClone(cluster);
+	extra.metadata.name = "extra-egress";
+	extra.spec.egress[0].to = [{ ipBlock: { cidr: "192.0.2.33/32" } }];
+	const [first, second] = addresses.map((address, index) => ({
+		...cluster,
+		metadata: { ...cluster.metadata, name: "fixture-" + index },
+		spec: {
+			...cluster.spec,
+			egress: [{ to: [{ ipBlock: { cidr: address + "/32" } }] }],
+		},
+	}));
+	const { apiVersion, kind, ...implicitPolicy } = cluster;
+	for (const [name, docs, expected] of [
+		["flat supported", [cluster], true],
+		["flat stale", [cluster, extra], false],
+		["generic list stale", [cluster, list([extra])], false],
+		["generic list supported", [list([cluster])], true],
+		["typed list stale", [cluster, typed([extra])], false],
+		["typed list supported", [typed([cluster])], true],
+		["nested list stale", [cluster, list([list([extra])])], false],
+		[
+			"nested generic and typed lists supported",
+			[list([list([typed([cluster])])])],
+			true,
+		],
+		[
+			"adjacent generic and typed lists supported",
+			[list([first]), typed([second])],
+			true,
+		],
+		[
+			"adjacent lists stale",
+			[list([first]), typed([second]), list([extra])],
+			false,
+		],
+		["typed list with implicit item GVK", [typed([implicitPolicy])], true],
+		[
+			"typed list with partial item GVK",
+			[cluster, typed([{ ...implicitPolicy, kind }])],
+			false,
+		],
+		[
+			"typed list with mismatched item",
+			[cluster, typed([{ apiVersion: "v1", kind: "Secret" }])],
+			false,
+		],
+		[
+			"unknown items container",
+			[cluster, { apiVersion: "v1", kind: "Unknown", items: [extra] }],
+			false,
+		],
+		[
+			"unknown typed list",
+			[cluster, { apiVersion: "v1", kind: "SecretList", items: [] }],
+			false,
+		],
+		[
+			"invalid list version",
+			[cluster, { ...list([extra]), apiVersion: "networking.k8s.io/v1" }],
+			false,
+		],
+		[
+			"list with non-array items",
+			[cluster, { ...list([]), items: { first: extra } }],
+			false,
+		],
+		["list with null member", [cluster, list([null])], false],
+		[
+			"list missing items",
+			[cluster, { apiVersion: "v1", kind: "List" }],
+			false,
+		],
+		[
+			"generic list with untyped policy",
+			[cluster, list([implicitPolicy])],
+			false,
+		],
+		[
+			"generic list with incomplete resource",
+			[cluster, list([{ apiVersion, kind, metadata: cluster.metadata }])],
+			false,
+		],
+		[
+			"paginated list",
+			[cluster, { ...list([]), metadata: { continue: "another-page" } }],
+			false,
+		],
+	]) {
+		await t.test(name, async (t) => {
+			const h = fixture(t);
+			h.input.clusterManifest = docs.map((doc) => stringify(doc)).join("---\n");
+			const result = applyRunnerClusterManifest(h.input, h.io);
+			if (expected) await result;
+			else
+				await assert.rejects(result, {
+					message: "RUNNER_ARC_API_ENDPOINTS_INVALID",
+				});
+			assert.deepEqual(h.trace, expected ? start : ["uid", "ips"]);
+		});
+	}
+});
+
+test("address evidence follows YAML merges without altering the bytes sent to kubectl", async (t) => {
+	const h = fixture(t);
+	h.input.clusterManifest =
+		[
+			"apiVersion: v1",
+			"kind: List",
+			"items:",
+			"  - <<: " + JSON.stringify(cluster),
+		].join("\n") + "\n";
+	await applyRunnerClusterManifest(h.input, h.io);
+	assert.deepEqual(h.trace, start);
 });

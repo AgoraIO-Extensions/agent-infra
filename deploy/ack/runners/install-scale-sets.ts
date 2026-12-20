@@ -62,10 +62,10 @@ function kube(io: Pick<Installer, "kubectl">, args: string[], code: string, body
 function json(text: string, code: string): unknown {
 	try { return JSON.parse(text) as unknown; } catch { throw new Error(code); }
 }
-function documents(text: string, code: string) {
+function documents(text: string, code: string, kubernetes = false) {
 	try {
-		return parseAllDocuments(text).flatMap(document => {
-			requireValue(document.errors.length === 0, code);
+		return parseAllDocuments(text, kubernetes ? { version: "1.1", merge: true } : undefined).flatMap(document => {
+			requireValue(document.errors.length === 0 && (!kubernetes || document.warnings.length === 0), code);
 			const resource: unknown = document.toJS();
 			if (resource === null) return [];
 			requireValue(record(resource) && typeof resource.kind === "string", code);
@@ -81,27 +81,65 @@ function singleDocument(text: string, code: string) {
 	return entries[0]!;
 }
 
+const policyApi = "networking.k8s.io/v1";
+
 function declaredAddresses(manifest: string) {
 	const addresses: string[] = [];
-	// Keep the original comparison against every declared IPv4 /32, regardless of YAML spelling or layout.
+	const active = new Set<unknown>();
+	const enter = (value: unknown) => {
+		requireValue(!active.has(value), endpointError);
+		active.add(value);
+	};
+	// Keep the original comparison against every IPv4 /32 declared in the applied policies.
 	const collect = (value: unknown) => {
-		if (Array.isArray(value)) {
-			for (const child of value) collect(child);
-		} else if (record(value)) {
-			for (const [key, child] of Object.entries(value)) {
-				if (key === "cidr" && typeof child === "string" && child.endsWith("/32")) {
+		if (!Array.isArray(value) && !record(value)) return;
+		enter(value);
+		for (const [key, child] of Object.entries(value)) {
+			if (key === "cidr") {
+				requireValue(typeof child === "string", endpointError);
+				if (child.endsWith("/32")) {
 					const address = child.slice(0, -3);
 					requireValue(isIP(address) === 4, endpointError);
 					addresses.push(address);
-				} else {
-					collect(child);
 				}
+			} else {
+				collect(child);
 			}
 		}
+		active.delete(value);
 	};
-	for (const policy of documents(manifest, endpointError)) {
-		if (policy.kind === "NetworkPolicy") collect(policy.spec);
-	}
+	const visit = (resource: unknown, root: boolean, inferredPolicy = false) => {
+		requireValue(record(resource), endpointError);
+		const kind = inferredPolicy ? "NetworkPolicy" : resource.kind;
+		const apiVersion = inferredPolicy ? policyApi : resource.apiVersion;
+		requireValue(typeof kind === "string" && kind && typeof apiVersion === "string" && apiVersion, endpointError);
+		if (kind === "List" || kind === "NetworkPolicyList") {
+			const typed = kind === "NetworkPolicyList";
+			const { metadata, items } = resource;
+			requireValue(apiVersion === (typed ? policyApi : "v1") && Array.isArray(items) &&
+				(metadata === undefined || (record(metadata) && !metadata.continue && !metadata.remainingItemCount)),
+				endpointError);
+			enter(resource);
+			for (const item of items) {
+				requireValue(record(item), endpointError);
+				// A top-level typed API list supplies both GVK fields when both are omitted.
+				const infer = typed && root && !Object.hasOwn(item, "kind") && !Object.hasOwn(item, "apiVersion");
+				requireValue(!typed || (!Object.hasOwn(item, "items") &&
+					(infer || (item.kind === "NetworkPolicy" && item.apiVersion === policyApi))), endpointError);
+				visit(item, false, infer);
+			}
+			active.delete(resource);
+			return;
+		}
+		// Kubectl can interpret an items field as a list. Reject unrecognized containers before apply.
+		requireValue(!kind.endsWith("List") && !Object.hasOwn(resource, "items"), endpointError);
+		if (kind === "NetworkPolicy") {
+			requireValue(apiVersion === policyApi && record(resource.metadata) &&
+				typeof resource.metadata.name === "string" && resource.metadata.name && record(resource.spec), endpointError);
+			collect(resource.spec);
+		}
+	};
+	for (const resource of documents(manifest, endpointError, true)) visit(resource, true);
 	return addresses.sort();
 }
 
