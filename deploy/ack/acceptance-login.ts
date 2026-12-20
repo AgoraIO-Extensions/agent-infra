@@ -11,7 +11,8 @@ import type { signInEmployee } from "./oidc-acceptance.ts";
 type Input = Pick<Awaited<ReturnType<typeof readAcceptanceInputs>>, "selection" | "identity" | "login" | "host" | "worktree">;
 type OidcOptions = Parameters<typeof signInEmployee>[0];
 type Browser = OidcOptions["browsers"][number];
-type BrowserPage = Awaited<ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>>;
+type BrowserContext = Awaited<ReturnType<Browser["newContext"]>>;
+type BrowserPage = Awaited<ReturnType<BrowserContext["newPage"]>>;
 type Chromium = OidcOptions["chromium"];
 type SelectedChromium = Chromium & { connect?(endpoint: string, options: { timeout: number }): Promise<Browser> };
 type Employee = Awaited<ReturnType<typeof signInEmployee>>;
@@ -106,28 +107,58 @@ async function protectedDesktop(options: Extract<Input["login"], { desktop: "hos
 	return hostedDesktop<Browser>({ ...options, root, source, signal: cancellation.signal });
 }
 
-function protectedLoginPage(page: BrowserPage, verify: () => Promise<void>): BrowserPage {
+/** Guard login operations on the native Playwright objects the later journeys use. */
+function browserLoginGuards(verify: () => Promise<void>) {
+	const restore: (() => void)[] = [];
+	let active = true;
+	function replace<ObjectType extends object, Key extends keyof ObjectType>(
+		object: ObjectType, key: Key, method: ObjectType[Key],
+	) {
+		const descriptor = Object.getOwnPropertyDescriptor(object, key);
+		Object.defineProperty(object, key, { value: method, configurable: true, writable: true, enumerable: descriptor?.enumerable ?? false });
+		restore.push(() => {
+			if (descriptor) Reflect.defineProperty(object, key, descriptor);
+			else Reflect.deleteProperty(object, key);
+		});
+	}
+	function guardEvaluation(page: BrowserPage) {
+		if (!active) return page;
+		const evaluate = page.evaluate.bind(page);
+		replace(page, "evaluate", async (callback, input) => {
+			if (active) await verify();
+			return evaluate(callback, input);
+		});
+		return page;
+	}
+	function guardPage(page: BrowserPage) {
+		if (!active) return page;
+		const goto = page.goto.bind(page);
+		const waitForEvent = page.waitForEvent.bind(page);
+		replace(page, "goto", async (...args) => {
+			if (active) await verify();
+			return goto(...args);
+		});
+		replace(page, "waitForEvent", async (...args) => guardEvaluation(await waitForEvent(...args)));
+		return guardEvaluation(page);
+	}
 	return {
-		url: () => page.url(),
-		bringToFront: () => page.bringToFront(),
-		async goto(...args) {
-			await verify();
-			return page.goto(...args);
+		guardContext(context: BrowserContext) {
+			if (active) {
+				const newPage = context.newPage.bind(context);
+				replace(context, "newPage", async () => guardPage(await newPage()));
+			}
+			return context;
 		},
-		waitForURL: (...args) => page.waitForURL(...args),
-		waitForEvent: async (...args) => protectedLoginPage(await page.waitForEvent(...args), verify),
-		async evaluate(callback, input) {
-			await verify();
-			return page.evaluate(callback, input);
+		release() {
+			active = false;
+			for (const reset of restore.reverse()) reset();
+			restore.length = 0;
 		},
-		exposeBinding: (...args) => page.exposeBinding(...args),
-		mainFrame: () => page.mainFrame(),
-		close: () => page.close(),
 	};
 }
 
 /** Hold the admitted browser launch until it settles, including cancellation before it returns. */
-function browserLifetime(cancellation: AcceptanceCancellation, verify: () => Promise<void>) {
+function browserLifetime(cancellation: AcceptanceCancellation, guardContext: (context: BrowserContext) => BrowserContext) {
 	let started: Promise<Browser> | undefined;
 	let closing: Promise<unknown> | undefined;
 	function launch(operation: () => Promise<Browser>) {
@@ -136,10 +167,7 @@ function browserLifetime(cancellation: AcceptanceCancellation, verify: () => Pro
 		started = operation().then(browser => {
 			let browserClose: Promise<unknown> | undefined;
 			return {
-				async newContext(options: Parameters<Browser["newContext"]>[0]) {
-					const context = await browser.newContext(options);
-					return { newPage: async () => protectedLoginPage(await context.newPage(), verify) };
-				},
+				newContext: async (options: Parameters<Browser["newContext"]>[0]) => guardContext(await browser.newContext(options)),
 				close: () => browserClose ??= Promise.resolve().then(() => browser.close()),
 			};
 		});
@@ -181,8 +209,8 @@ export async function withAcceptanceLogin<Result>(options: Options, use: (login:
 		requireActive(cancellation);
 		if (stale) return fail(sourceChanged);
 	};
-	const verifyDuringLogin = async () => { if (!delivered) await verify(); };
 	await verify();
+	const guards = browserLoginGuards(verify);
 
 	const http = createAcceptanceHttpTransport(origin, { cancellation });
 	const protectedHttp = {
@@ -198,6 +226,7 @@ export async function withAcceptanceLogin<Result>(options: Options, use: (login:
 			const checked = await access.loginOwner(cancellation);
 			await verify();
 			const result = deliver(checked);
+			guards.release();
 			delivered = true;
 			return result;
 		} catch (error) {
@@ -233,7 +262,7 @@ export async function withAcceptanceLogin<Result>(options: Options, use: (login:
 	const desktop = login.desktop === "hosted" ? await protectedDesktop(login.hosted, { target, host, cancellation, verify }, worktree) : undefined;
 	if (login.desktop !== "local" && !desktop) return fail(invalidTarget);
 	const chromium = loadChromium(worktree);
-	const lifetime = browserLifetime(cancellation, verifyDuringLogin);
+	const lifetime = browserLifetime(cancellation, guards.guardContext);
 	const browserLauncher: Chromium = {
 		async launch(request) {
 			await verify();
@@ -281,6 +310,7 @@ export async function withAcceptanceLogin<Result>(options: Options, use: (login:
 	} finally {
 		try { await closeAcceptanceBrowsers(loginBrowsers, desktopResources, cleanup); }
 		finally {
+			guards.release();
 			if (desktop) {
 				process.off("SIGINT", onSignal);
 				process.off("SIGTERM", onSignal);

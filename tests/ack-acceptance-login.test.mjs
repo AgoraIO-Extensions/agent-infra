@@ -1010,6 +1010,8 @@ async function verifyChromiumOwner(t, variant) {
 	);
 	const { chromium } = require("@playwright/test");
 	let closing = 0;
+	let nativeContext;
+	let nativeNewPage;
 	globalThis[packageBridge] = {
 		async launch(options) {
 			const browser = await chromium.launch({
@@ -1021,8 +1023,14 @@ async function verifyChromiumOwner(t, variant) {
 				],
 			});
 			return {
-				newContext: (input) =>
-					browser.newContext({ ...input, ignoreHTTPSErrors: true }),
+				async newContext(input) {
+					nativeContext = await browser.newContext({
+						...input,
+						ignoreHTTPSErrors: true,
+					});
+					nativeNewPage = nativeContext.newPage;
+					return nativeContext;
+				},
 				async close() {
 					await browser.close();
 					closing++;
@@ -1039,6 +1047,23 @@ async function verifyChromiumOwner(t, variant) {
 					: (await scope.loginOwner(f.options.cancellation)).user;
 			delivered.push(employee.userId);
 			assert.equal(closing, 0);
+			assert.equal(employee.context, nativeContext);
+			assert.equal(employee.context.newPage, nativeNewPage);
+			assert.equal(typeof employee.requestPage.route, "function");
+			const page = await employee.context.newPage();
+			try {
+				await page.route("**/*", (route) => route.abort());
+				await page.setContent("<button>Continue</button>");
+				assert.equal(
+					await page.getByRole("button", { name: "Continue" }).count(),
+					1,
+				);
+				const network = await employee.context.newCDPSession(page);
+				await network.send("Runtime.enable");
+				await network.detach();
+			} finally {
+				await page.close();
+			}
 		});
 	if (drift)
 		await assert.rejects(use, { message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED" });

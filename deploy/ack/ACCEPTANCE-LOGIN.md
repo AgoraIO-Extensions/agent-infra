@@ -3,7 +3,7 @@
 正式入口用 `readAcceptanceInputs` 的选择与独立核定的部署目标调用 `withAcceptanceLogin`。
 调用方必须传入本次受保护来源的 `verifyCurrent` 回调。适配器先固定目标、登录模式和身份输入，
 并在初始化、登录请求前、Session 请求前及交付 Owner 前复核本次来源。来源变化时停止登录并按原规则回收资源。
-来源复核期间取消时优先报告取消。
+来源复核期间取消时优先报告取消。登录守卫在交付前撤除，后续浏览器旅程使用原生 Playwright 上下文和页面。
 OIDC 从同一已核定 App 工作树的 `apps/web` 解析 Playwright，使用选定 HTTPS 源的地址解析。
 兼容登录使用该源的普通 HTTPS 传输。
 
