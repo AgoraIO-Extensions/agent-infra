@@ -1286,6 +1286,7 @@ it("restores the original Codex thread after busy and failed compact selection a
 
 it.each([
 	"codex",
+	"codex-missing-terminal",
 	"claude-expired",
 	"claude-sent",
 	"claude-before-driver",
@@ -1309,6 +1310,8 @@ it.each([
 				}
 				await session.admit();
 				await finish.promise;
+				if (scenario === "codex-missing-terminal")
+					throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 				return { stopReason: "stop" };
 			},
 		);
@@ -1346,7 +1349,7 @@ it.each([
 				},
 				{
 					paseoCommandDiscovery: true,
-					cursorPrefix: scenario === "codex" ? "codex" : "claude",
+					cursorPrefix: scenario.startsWith("codex") ? "codex" : "claude",
 					modelOptions: [
 						{
 							modelOptionId: "primary",
@@ -1449,7 +1452,7 @@ it.each([
 			}
 			const accepted = await runtime.execute(request, { nativeCommand: read });
 			expect(await runtime.recordExpiredNativeCommand(request)).toBeUndefined();
-			if (scenario !== "codex") {
+			if (!scenario.startsWith("codex")) {
 				const expected =
 					scenario === "claude-expired"
 						? {
@@ -1489,6 +1492,23 @@ it.each([
 				record: { result: { status: "running" } },
 			});
 			finish.resolve();
+			if (scenario === "codex-missing-terminal") {
+				await runtime.close();
+				runtime = await open();
+				const refused = {
+					outcome: "unknown",
+					code: "RUNTIME_ACCEPTANCE_UNKNOWN",
+				};
+				expect(await runtime.lookupOperation(request)).toMatchObject({
+					state: "found",
+					record: { result: refused },
+				});
+				expect(
+					await runtime.execute(request, { nativeCommand: read }),
+				).toMatchObject({ result: refused });
+				expect(send).toHaveBeenCalledOnce();
+				return;
+			}
 			await vi.waitFor(async () =>
 				expect(
 					await runtime.getStatus(original.nativeSessionRef, "compact-b"),

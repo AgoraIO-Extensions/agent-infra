@@ -62,7 +62,7 @@ it("fails closed for duplicate or caller-shaped native Skill paths", () => {
 	).toThrow("RUNTIME_SKILL_DIRECTORY_UNAVAILABLE");
 });
 
-it("prepares text-only Pi SDK companion", async () => {
+async function verifyTextOnlyPiSdk(candidate: boolean) {
 	const { mkdtemp, realpath, readFile, rm, symlink } = await import(
 		"node:fs/promises"
 	);
@@ -73,6 +73,9 @@ it("prepares text-only Pi SDK companion", async () => {
 	);
 	const discover = vi.fn(() => {
 		throw new Error("native Skill discovery unavailable");
+	});
+	const inventory = vi.fn(() => {
+		throw new Error("old Skill catalog consulted");
 	});
 	const authorizeInitial = vi.fn(async () => undefined);
 	const authorizeOrdinary = vi.fn(async () => ({
@@ -125,6 +128,10 @@ it("prepares text-only Pi SDK companion", async () => {
 	try {
 		const runtime = await openPaseoRuntime("pi", {
 			path: root,
+			...(candidate && {
+				stdioCandidate: { validUntil: Date.now() + 60_000 },
+				deploymentSkillScope: "agent-a:conversation-a",
+			}),
 			configVersion: "c",
 			defaultModelOptionId: "m",
 			defaultReasoningLevel: "high",
@@ -141,7 +148,7 @@ it("prepares text-only Pi SDK companion", async () => {
 			authorizeModelAction: authorizeOrdinary,
 			skillDirectory: {
 				generationId: "a".repeat(64),
-				findSkills: () => [],
+				findSkills: inventory,
 				readSkill: async () => new Uint8Array(),
 				nativeSkillPaths: discover,
 			},
@@ -156,6 +163,12 @@ it("prepares text-only Pi SDK companion", async () => {
 					cwd: join(root, "workspace"),
 					runtimeSessionRef: "ref",
 					executionId: "execution",
+					connectionReference: {
+						agentId: "agent-a",
+						conversationId: "conversation-a",
+						executionId: "execution",
+						sessionGeneration: 1,
+					},
 					recordOperationFact: vi.fn(),
 					modelFact: () => ({
 						configVersion: "c",
@@ -191,6 +204,7 @@ it("prepares text-only Pi SDK companion", async () => {
 			expect(authorizeInitial).toHaveBeenCalledTimes(2);
 			expect(authorizeOrdinary).not.toHaveBeenCalled();
 			expect(discover).not.toHaveBeenCalled();
+			expect(inventory).not.toHaveBeenCalled();
 		} finally {
 			await runtime.close();
 		}
@@ -198,7 +212,12 @@ it("prepares text-only Pi SDK companion", async () => {
 		vi.restoreAllMocks();
 		await rm(root, { recursive: true, force: true });
 	}
-});
+}
+
+it("prepares text-only Pi SDK companion", () => verifyTextOnlyPiSdk(false));
+
+it("prepares the Pi SDK candidate without consulting the old Skill catalog", () =>
+	verifyTextOnlyPiSdk(true));
 
 it("launches the Pi SDK with only the browser operations verified for this execution and its report writer", async () => {
 	const { mkdtemp, realpath, rm } = await import("node:fs/promises");

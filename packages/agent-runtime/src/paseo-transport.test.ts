@@ -44,6 +44,7 @@ async function sdkServer(
 		anotherProviderEnabled?: boolean;
 		version?: string;
 		review?: "matching" | "failed" | "foreign-call" | "missing-output";
+		compact?: "turn_completed" | "turn_failed" | "turn_canceled";
 	},
 ) {
 	const http = createServer();
@@ -189,20 +190,30 @@ async function sdkServer(
 						agent.options = msg.config.providerOptions;
 					return reply("agent.create.response", { ...payload, agent });
 				case "fetch_agent_timeline_request": {
-					if (!current) return socket.terminate();
+					if (!current && !candidate?.compact) return socket.terminate();
 					const rows = [
 						{
 							turnId: "older-turn",
 							item: { type: "assistant_message", text: "old response" },
 						},
-						{
-							turnId: currentTurnId,
-							item: { type: "user_message", ...current },
-						},
-						{
-							turnId: currentTurnId,
-							item: { type: "assistant_message", text: "current response" },
-						},
+						...(current
+							? [
+									{
+										turnId: candidate?.compact ? undefined : currentTurnId,
+										item: { type: "user_message", ...current },
+									},
+									{
+										turnId: currentTurnId,
+										item: candidate?.compact
+											? {
+													type: "compaction",
+													status: "completed",
+													trigger: "manual",
+												}
+											: { type: "assistant_message", text: "current response" },
+									},
+								]
+							: []),
 					];
 					return reply("fetch_agent_timeline_response", {
 						...payload,
@@ -213,9 +224,15 @@ async function sdkServer(
 						reset: false,
 						staleCursor: false,
 						gap: false,
-						window: { minSeq: 1, maxSeq: 3, nextSeq: 4 },
+						window: {
+							minSeq: 1,
+							maxSeq: rows.length,
+							nextSeq: rows.length + 1,
+						},
 						startCursor: null,
-						endCursor: null,
+						endCursor: candidate?.compact
+							? { epoch: "test-epoch", seq: rows.length }
+							: null,
 						hasOlder: false,
 						hasNewer: false,
 						entries: rows.map((row, index) => ({
@@ -307,6 +324,23 @@ async function sdkServer(
 						accepted: true,
 					});
 				case "send_agent_message_request":
+					if (candidate?.compact && msg.text === "/compact") {
+						current = { text: msg.text, clientMessageId: msg.messageId };
+						for (const type of ["turn_started", candidate.compact]) {
+							reply("agent_stream", {
+								subscriptionId,
+								agentId,
+								timestamp: agent.createdAt,
+								event: {
+									type,
+									provider,
+									turnId: currentTurnId,
+									reason: "interrupted",
+									error: "fixture failure",
+								},
+							});
+						}
+					}
 					if (msg.text === "cancel this turn") {
 						current = { text: msg.text, clientMessageId: msg.messageId };
 						agent.activeTurn = {
@@ -426,6 +460,123 @@ it.each(["matching", "failed", "foreign-call", "missing-output"] as const)(
 			else await expect(result).rejects.toThrow();
 		} finally {
 			await transport.close();
+			server.close();
+		}
+	},
+);
+
+it.each([
+	["turn_completed", "stop"],
+	["turn_failed", "error"],
+	["turn_canceled", "aborted"],
+] as const)(
+	"binds the same Codex compact through the fixed SDK subscription (%s)",
+	async (terminal, stopReason) => {
+		const server = await sdkServer("codex", undefined, options.model, {
+			source: "builtin",
+			compact: terminal,
+		});
+		const transport = server.connect();
+		const id = randomUUID();
+		const update = vi.fn();
+		const native = await openPaseoNativeSession({
+			session: { runtimeSessionRef: id },
+			stdioCandidate: true,
+			model: options.model,
+			transport,
+			close: () => transport.close(),
+			beginModelExecution: () => () => {},
+			hasConfirmedModelTurn: () => true,
+		} as never);
+		try {
+			await expect(
+				native.compact?.(
+					{ executionId: messageId, admit: async () => {}, update } as never,
+					{
+						signal: new AbortController().signal,
+						assertCurrent: vi.fn(),
+						revalidate: async () => {},
+					} as never,
+					() => {},
+				),
+			).resolves.toEqual({ stopReason });
+			const requests = server.requests.map(({ type }) => type);
+			expect(
+				requests.filter((type) => type === "send_agent_message_request"),
+			).toHaveLength(1);
+			expect(
+				requests.indexOf("agent.timeline.set_subscription.request"),
+			).toBeLessThan(requests.indexOf("send_agent_message_request"));
+			expect(update).toHaveBeenCalledTimes(stopReason === "stop" ? 1 : 0);
+		} finally {
+			await native.close();
+			server.close();
+		}
+	},
+);
+
+it.each(["codex", "claude", "pi", "opencode"] as const)(
+	"restores the candidate SDK agent and rejects unselected native input (%s)",
+	async (template) => {
+		const server = await sdkServer(template, undefined, options.model, {
+			source: "builtin",
+		});
+		const id = randomUUID();
+		const transport = server.connect();
+		const reconnect = server.connect();
+		try {
+			await transport.ensureAgent(id);
+			server.agent.persistence = {
+				provider: template,
+				sessionId: "original-native",
+			};
+			await transport.close();
+			const native = await openPaseoNativeSession({
+				session: {
+					runtimeSessionRef: id,
+					nativeId: `paseo:${id}`,
+					executionId: messageId,
+				},
+				stdioCandidate: true,
+				model: options.model,
+				transport: reconnect,
+				close: () => reconnect.close(),
+				hasConfirmedModelTurn: () => false,
+			} as never);
+			try {
+				const directory = await native.discoverCommands?.({
+					signal: AbortSignal.timeout(5000),
+					expiresAt: Date.now() + 5000,
+					allowedRoots: [],
+				});
+				expect(directory).toMatchObject({
+					nativeId: `paseo:${id}`,
+					commands: [{ name: "help" }],
+				});
+				for (const input of [
+					"/goal",
+					"/goal change settings",
+					"/skill:connection-result format=brief",
+					"/connection-result format=brief",
+				]) {
+					await expect(native.prompt(input)).rejects.toThrow(
+						"RUNTIME_ACCEPTANCE_UNKNOWN",
+					);
+				}
+				expect(
+					server.requests.filter(({ type }) => type === "agent.create.request"),
+				).toHaveLength(1);
+				expect(
+					server.requests.some(
+						({ type }) => type === "send_agent_message_request",
+					),
+				).toBe(false);
+			} finally {
+				await native.close();
+			}
+		} finally {
+			await transport.close();
+			await reconnect.close();
 			server.close();
 		}
 	},

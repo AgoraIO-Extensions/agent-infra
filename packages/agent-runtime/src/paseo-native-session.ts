@@ -232,9 +232,11 @@ export async function openPaseoNativeSession({
 		...(beginModelExecution || compactProvider
 			? ({
 					async compact(commandSession, authority, onSubmit, command) {
+						const observation = new AbortController();
 						const signal = AbortSignal.any([
 							authority.signal,
 							lifetime.signal,
+							observation.signal,
 							AbortSignal.timeout(120_000),
 						]);
 						const assertCurrent = () => {
@@ -300,7 +302,52 @@ export async function openPaseoNativeSession({
 						active = compactRequest;
 						let submitted = false;
 						let endModelExecution: (() => void) | undefined;
+						let release: (() => Promise<void>) | undefined;
+						let turn:
+							| { id: string; result?: "stop" | "error" | "aborted" }
+							| undefined;
 						try {
+							if (beginModelExecution) {
+								// Codex /compact runs out of band. Paseo can synthesize a completed
+								// compaction item even when the autonomous turn is interrupted.
+								release = await transport.subscribe(id, (message) => {
+									const { event } = message;
+									if (
+										event.type === "error" ||
+										event.type === "replacement" ||
+										event.type === "subscription_restored"
+									) {
+										observation.abort(unknown());
+										return;
+									}
+									if (
+										!submitted ||
+										message.agentId !== id ||
+										!("timestamp" in message)
+									)
+										return;
+									if (event.type === "turn_started") {
+										if (!event.turnId || turn) observation.abort(unknown());
+										else turn = { id: event.turnId };
+									}
+									if (
+										event.type === "turn_completed" ||
+										event.type === "turn_failed" ||
+										event.type === "turn_canceled"
+									) {
+										if (!turn || event.turnId !== turn.id || turn.result)
+											observation.abort(unknown());
+										else
+											turn.result =
+												event.type === "turn_completed"
+													? "stop"
+													: event.type === "turn_failed"
+														? "error"
+														: "aborted";
+									}
+								});
+								assertCurrent();
+							}
 							await transport.send(
 								id,
 								commandSession.executionId,
@@ -359,6 +406,17 @@ export async function openPaseoNativeSession({
 										request.item.text !== "/compact")
 								)
 									throw unknown();
+								const first = compactions[0];
+								if (
+									turn?.result &&
+									turn.result !== "stop" &&
+									request &&
+									page.agent?.activeTurn === null &&
+									first?.turnId === turn.id &&
+									first.item.type === "compaction" &&
+									first.item.trigger === "manual"
+								)
+									return { stopReason: turn.result };
 								if (
 									compactions.some(
 										(row) =>
@@ -378,6 +436,18 @@ export async function openPaseoNativeSession({
 									last.item.status === "completed" &&
 									page.agent?.activeTurn === null
 								) {
+									if (beginModelExecution) {
+										if (!turn?.result) {
+											await delay(150, undefined, { signal });
+											continue;
+										}
+										if (
+											turn.result !== "stop" ||
+											page.agent.status !== "idle" ||
+											compactions.some((row) => row.turnId !== turn?.id)
+										)
+											throw unknown();
+									}
 									if (!hasConfirmedModelTurn()) throw unknown();
 									await commandSession.update({
 										type: "tool",
@@ -400,6 +470,7 @@ export async function openPaseoNativeSession({
 						} finally {
 							endModelExecution?.();
 							if (active === compactRequest) active = undefined;
+							await release?.().catch(() => {});
 						}
 					},
 				} satisfies Pick<NativeSession, "compact">)

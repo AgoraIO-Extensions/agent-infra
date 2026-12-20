@@ -43,9 +43,14 @@ export async function openPaseoRuntime(
 	options: PaseoRuntimeOptions,
 ) {
 	assertRegisteredProvider(template, "paseo-sdk-pod");
+	// A candidate requires its own verified explicit Skill source. Do not
+	// preload Skills from the original SDK path through a provider bootstrap.
+	const profileOptions = options.stdioCandidate
+		? { ...options, deploymentSkillScope: undefined, skillDirectory: undefined }
+		: options;
 	return openPaseoSessionDriver(
 		template,
-		await profiles[template](options),
+		await profiles[template](profileOptions),
 		options.stdioCandidate,
 	);
 }
