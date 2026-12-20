@@ -21,7 +21,7 @@ import { parseAllDocuments } from "yaml";
 import { directWorkerBindings, equivalentWorkerFile, supportedWorkerMountHelper, workerNetworkObservationSources } from "./worker-network-source.ts";
 import { fail, instant, namePattern, NetworkPolicyEnforcementError, parseNetworkPolicyEvidence, record, text, uidPattern, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { fileStorageSecrets, verifyFileStorageSecret } from "./file-storage-secret.ts";
-import { agentAdmissionTarget, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
+import { agentAdmissionInstallationSha256, agentAdmissionTarget, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
 import { postgresHbaName, postgresHbaVolume } from "./postgres-hba.ts";
 import { privateJson } from "./private-input.ts";
 import { configurationMount, validateConfigurationSourceBindings, workerConfigurationSource, workerNetworkFiles } from "./configuration-source-preflight.ts";
@@ -571,7 +571,7 @@ export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubect
 
 	try {
 		const target = externalSlot ? agentAdmissionTarget(externalSlot, kubectl, "AGENT_ADMISSION_UNPROVEN") : undefined;
-		const identities = [];
+		const installed = new Map();
 		const expected = renderedDocuments(execFileSync("helm", [
 			"template", "agent-infra", fileURLToPath(new URL("./chart", import.meta.url)),
 			"--namespace", namespace, "--kube-version", "1.36.0",
@@ -591,13 +591,10 @@ export function readPlatformAgentAdmissionV1(renderedManifest, namespace, kubect
 				!(target ? ownsAgentAdmission(metadata, target) : previewPlatformOwnsAdmission(metadata)) ||
 				!same(normalizedAdmissionSpec(desired), normalizedAdmissionSpec(live)))
 				fail("AGENT_ADMISSION_UNPROVEN");
-			if (p3) {
-				if (!uidPattern.test(metadata.uid ?? "")) fail("AGENT_ADMISSION_UNPROVEN");
-				identities.push([metadata.uid, metadata.annotations["agent-infra.agora.io/agent-eci-plan"]]);
-			}
+			if (p3) installed.set(kind, metadata);
 		}
 		return { policy: name, binding: name, architecture: placement.architecture,
-			...(p3 && { installationSha256: sha256(JSON.stringify({ target, identities })) }) };
+			...(p3 && { installationSha256: agentAdmissionInstallationSha256(target, installed, "AGENT_ADMISSION_UNPROVEN") }) };
 	} catch {
 		fail("AGENT_ADMISSION_UNPROVEN");
 	}

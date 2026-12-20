@@ -619,6 +619,18 @@ function checkSelectedAcceptanceInputs(slot, t) {
 		assert.equal(readFileSync(join(deploy, taskPath), "utf8"), gitTask);
 	else assert.equal(existsSync(join(deploy, taskPath)), false);
 	assert.equal(existsSync(join(deploy, oidcPath)), false);
+	if (slot === "p3") {
+		const evidencePath = file(`.secrets/${slot}/evidence.json`);
+		const evidence = JSON.parse(readFileSync(evidencePath, "utf8"));
+		delete evidence.namespace.platformAgentAdmissionSha256;
+		writeFileSync(evidencePath, JSON.stringify(evidence));
+		commit();
+		const deployed = readFileSync(secretFile);
+		assert.throws(() => publishInputs({ ...deployEnv, GITHUB_RUN_ID: "45" }), {
+			code: "EVIDENCE_INVALID",
+		});
+		assert.deepEqual(readFileSync(secretFile), deployed);
+	}
 }
 
 for (const slot of ["p1", "p2", "p3", "p4", "p5"]) {

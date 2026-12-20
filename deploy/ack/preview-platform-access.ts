@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { agentAdmissionDefaults, agentAdmissionTarget, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
+import { parseNetworkPolicyEvidence } from "./networkpolicy-evidence.ts";
+import { agentAdmissionDefaults, agentAdmissionInstallationSha256, agentAdmissionTarget, isAgentAdmissionSlot, ownsAgentAdmission } from "./preview-agent-admission.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { previewNamespace, type PreviewSlot } from "./preview-slot.ts";
 
@@ -12,6 +13,7 @@ type PlatformObject = {
 	kind: string;
 	metadata: {
 		name: string;
+		uid?: string;
 		namespace?: string;
 		labels?: Record<string, string>;
 		annotations?: Record<string, string>;
@@ -156,6 +158,7 @@ data:
 		const raw = kube(["get", "ClusterRoleBinding.rbac.authorization.k8s.io", operationsName, "--ignore-not-found", "-o", "json"]);
 		assert(!raw.trim(), "PREVIEW_PLATFORM_ACCESS_INVALID");
 	}
+	const installedAgentObjects = new Map<string, PlatformObject["metadata"]>();
 	for (const object of resources) {
 		assert(object.metadata.name === expected.get(object.kind) && !object.metadata.namespace, "PREVIEW_PLATFORM_TEMPLATE_INVALID");
 		const isAgentAdmission = object.metadata.name === agentAdmissionName;
@@ -175,6 +178,17 @@ data:
 			!live.metadata.annotations["meta.helm.sh/release-name"] &&
 			live.metadata.labels?.["app.kubernetes.io/managed-by"] === "agent-infra-preview-installer" &&
 			isDeepStrictEqual(contents(live), contents(object)), "PREVIEW_PLATFORM_ACCESS_INVALID");
+		if (isAgentAdmission && agentTarget?.slot === "p3") installedAgentObjects.set(live.kind, live.metadata);
+	}
+	if (agentTarget?.slot === "p3") {
+		const invalid = "PREVIEW_NETWORKPOLICY_INPUT_INVALID";
+		try {
+			const evidence = parseNetworkPolicyEvidence(JSON.parse(readFileSync(env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE ?? "", "utf8")));
+			assert(evidence.namespace.name === namespace && evidence.namespace.uid === agentTarget.namespaceUid &&
+				evidence.namespace.platformAgentAdmissionSha256 === agentAdmissionInstallationSha256(agentTarget, installedAgentObjects, invalid), invalid);
+		} catch {
+			throw new Error(invalid);
+		}
 	}
 	return externalAgentAdmission;
 }

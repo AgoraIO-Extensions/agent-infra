@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { previewNamespace, type PreviewSlot } from "./preview-slot.ts";
@@ -26,11 +27,22 @@ const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
 type Target = { slot: PreviewSlot; namespaceUid: string; installationId: string };
 type Metadata = {
+	uid?: string;
 	annotations?: Record<string, string>;
 	labels?: Record<string, string>;
 	ownerReferences?: unknown[];
 	finalizers?: unknown[];
 };
+
+export function agentAdmissionInstallationSha256(target: Target, objects: ReadonlyMap<string, Metadata>, invalid: string) {
+	const identities = agentAdmissionKinds.map(kind => {
+		const metadata = objects.get(kind);
+		const plan = metadata?.annotations?.[key + "agent-eci-plan"];
+		assert(metadata?.uid && uid.test(metadata.uid) && plan, invalid);
+		return [metadata.uid, plan];
+	});
+	return createHash("sha256").update(JSON.stringify({ target, identities })).digest("hex");
+}
 
 export function agentAdmissionTarget(slot: AgentAdmissionSlot, kube: (args: string[]) => string, invalid: string): Target {
 	const namespace = previewNamespace(slot);

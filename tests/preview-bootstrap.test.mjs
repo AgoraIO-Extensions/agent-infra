@@ -14,12 +14,17 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
+import { readPlatformAgentAdmissionV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import {
 	bootstrapPreviewInstallation,
 	prepareReplacementNamespace,
 } from "../deploy/ack/preview-bootstrap.ts";
 import { previewReplacementRecord } from "../deploy/ack/preview-replacement.ts";
 import { verifyPreviewClaudePaseoTarget } from "../deploy/ack/preview-verify.ts";
+import {
+	renderedEnforcementManifest,
+	writeNetworkPolicyEvidence,
+} from "./support/networkpolicy-evidence.mjs";
 
 test("the protected preview CLI reaches its command guard from a cold source archive", (t) => {
 	const root = fileURLToPath(new URL("../", import.meta.url));
@@ -434,6 +439,7 @@ test("p1 Bootstrap accepts the platform Agent ECI pair before any writes", async
 for (const slot of ["p2", "p3"]) {
 	test(`${slot} Bootstrap accepts only the explicit external pair for the current installation`, async (t) => {
 		const f = fixture(t, slot, { agentAdmission: true });
+		if (slot === "p3") await recordP3AdmissionEvidence(f);
 		assert.equal(await f.main(), f.uid);
 		assert.deepEqual(f.calls.slice(0, 2), [
 			"get ValidatingAdmissionPolicy",
@@ -442,8 +448,70 @@ for (const slot of ["p2", "p3"]) {
 	});
 }
 
+async function recordP3AdmissionEvidence(f) {
+	const name = `${f.namespace}-agent-workload-eci`;
+	const policy = f.clusterObjects.get(
+		f.objectKey(name, "ValidatingAdmissionPolicy"),
+	);
+	const binding = f.clusterObjects.get(
+		f.objectKey(name, "ValidatingAdmissionPolicyBinding"),
+	);
+	policy.metadata.uid = "22222222-2222-4222-8222-222222222222";
+	binding.metadata.uid = "33333333-3333-4333-8333-333333333333";
+	const manifest = renderedEnforcementManifest(f.namespace, {
+		architecture: "amd64",
+		legacyUnplaced: "reject",
+	});
+	const admission = readPlatformAgentAdmissionV1(
+		manifest,
+		f.namespace,
+		([, resource, name]) => {
+			if (resource === "namespace") return f.kube(["get", resource, name]);
+			return JSON.stringify(
+				resource === "validatingadmissionpolicies" ? policy : binding,
+			);
+		},
+		"p3",
+	);
+	const { env } = await writeNetworkPolicyEvidence(f.slot.laneRoot, {
+		namespace: f.namespace,
+		namespaceUid: f.uid,
+		kubeSystemNamespaceUid: "55555555-5555-4555-8555-555555555555",
+	});
+	const file = env.ACK_NETWORKPOLICY_EVIDENCE_FILE;
+	const evidence = JSON.parse(readFileSync(file, "utf8"));
+	evidence.namespace.platformAgentAdmissionSha256 =
+		admission.installationSha256;
+	writeFileSync(file, JSON.stringify(evidence));
+	f.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE = file;
+	return { policy, binding };
+}
+
+test("p3 Bootstrap rejects Agent installation drift in probe evidence before any writes", async (t) => {
+	for (const drift of ["Policy UID", "Binding UID", "plan digest"]) {
+		await t.test(drift, async (scenario) => {
+			const f = fixture(scenario, "p3", { agentAdmission: true });
+			const { policy, binding } = await recordP3AdmissionEvidence(f);
+			if (drift === "plan digest") {
+				for (const object of [policy, binding])
+					object.metadata.annotations["agent-infra.agora.io/agent-eci-plan"] =
+						"b".repeat(64);
+			} else {
+				(drift === "Policy UID" ? policy : binding).metadata.uid =
+					"44444444-4444-4444-8444-444444444444";
+			}
+			await assert.rejects(f.main, /PREVIEW_NETWORKPOLICY_INPUT_INVALID/u);
+			assert.deepEqual(f.calls, [
+				"get ValidatingAdmissionPolicy",
+				"get ValidatingAdmissionPolicyBinding",
+			]);
+		});
+	}
+});
+
 test("p3 Bootstrap cannot use a replacement namespace after checking Agent admission", async (t) => {
 	const f = fixture(t, "p3", { agentAdmission: true });
+	await recordP3AdmissionEvidence(f);
 	const kube = (args, input) => {
 		const response = f.kube(args, input);
 		if (
