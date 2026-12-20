@@ -1,8 +1,11 @@
-import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { parseDocument } from "yaml";
+import {
+	parseAcceptanceInputJson as parseJson, pinAcceptanceInputFile, readAcceptanceInputFile, resolveAcceptanceSource,
+	type AcceptanceBrowserSource,
+} from "./acceptance-source.ts";
 import { privateBytes } from "./private-input.ts";
 
 const standardTemplates = ["codex", "claude", "opencode", "pi"] as const;
@@ -10,7 +13,6 @@ const standardFeatures = ["files", "skills"] as const;
 const preferredModelId = "gpt-5.6-sol";
 const environmentName = /^[a-z][a-z0-9-]{0,30}$/u;
 const userId = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
-const maxBytes = 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const invalidSelection = "ACCEPTANCE_SELECTION_INVALID";
 const invalidTarget = "ACCEPTANCE_TARGET_INVALID";
@@ -32,11 +34,13 @@ type Inputs = {
 	/** Selected by the protected caller, independent of CLI options and process environment. */
 	deploymentRoot: string;
 	environment: string;
-	/** The App checkout already verified by the caller and used by its browser adapter. */
-	worktree?: string;
 	args: readonly string[];
 	env: Readonly<NodeJS.ProcessEnv>;
-};
+} & (
+	{ worktree?: string; sourceSelection?: never } |
+	/** The protected caller supplies an independently verified browser checkout outside p1. */
+	{ sourceSelection: { browser?: AcceptanceBrowserSource }; worktree?: never }
+);
 
 function rejected(code: string): never {
 	throw new Error(code);
@@ -84,38 +88,15 @@ function parseSelection(request: Inputs) {
 	return { env, templates, features, browser, keepAgents, stopAgents, bindIdentities };
 }
 
-function sameFile(first: Awaited<ReturnType<typeof lstat>>, current: Awaited<ReturnType<typeof lstat>>) {
-	return current.isFile() && first.dev === current.dev && first.ino === current.ino &&
-		first.size === current.size && first.mtimeMs === current.mtimeMs && first.ctimeMs === current.ctimeMs;
-}
-
-async function readDeploymentInput(file: string) {
-	if (await realpath(file) !== file) throw new Error();
-	const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-	try {
-		const original = await handle.stat();
-		if (!original.isFile() || original.size > maxBytes) throw new Error();
-		const data = Buffer.alloc(original.size + 1);
-		const { bytesRead } = await handle.read(data, 0, data.length, 0);
-		if (bytesRead !== original.size || await realpath(file) !== file || !sameFile(original, await lstat(file))) throw new Error();
-		return decoder.decode(data.subarray(0, bytesRead));
-	} finally {
-		await handle.close();
-	}
-}
-
-function parseJson(text: string): unknown {
-	const data: unknown = JSON.parse(text);
-	// JSON.parse alone accepts duplicate object keys, including an ambiguous Owner or pointer target.
-	if (parseDocument(text, { schema: "json", uniqueKeys: true, logLevel: "silent" }).errors.length) throw new Error();
-	return data;
-}
-
 async function target(request: Inputs, selection: ReturnType<typeof parseSelection>) {
 	try {
-		if (!isAbsolute(request.deploymentRoot)) throw new Error();
+		const selected = request.sourceSelection;
+		if (!isAbsolute(request.deploymentRoot) ||
+			(selected !== undefined && (!object(selected) || request.worktree !== undefined))) throw new Error();
 		const root = await realpath(request.deploymentRoot);
-		const doc = parseDocument(await readDeploymentInput(join(root, `values-${selection.env}.yaml`)),
+		const file = join(root, `values-${selection.env}.yaml`);
+		const valuesInput = selected ? await pinAcceptanceInputFile(file) : undefined;
+		const doc = parseDocument(valuesInput?.text ?? await readAcceptanceInputFile(file),
 			{ version: "1.1", merge: true, uniqueKeys: true, logLevel: "silent" });
 		if (doc.errors.length) throw new Error();
 		const values = object(doc.toJS());
@@ -128,19 +109,31 @@ async function target(request: Inputs, selection: ReturnType<typeof parseSelecti
 			(mode !== undefined && mode !== "build" && mode !== "compatibility" && mode !== "oidc")) throw new Error();
 		const browser = mode === "oidc" || (selection.browser && !selection.stopAgents);
 		let worktree: string | undefined;
-		if (browser) {
+		const source = selected ? await resolveAcceptanceSource({
+			root, environment: selection.env, needsBrowser: browser,
+			bindsIdentity: selection.bindIdentities && !selection.stopAgents,
+			env: request.env, browser: selected.browser,
+		}) : undefined;
+		if (source) worktree = source.worktree;
+		else if (browser) {
 			if (!request.worktree || !isAbsolute(request.worktree)) throw new Error();
 			worktree = await realpath(request.worktree);
 			if (!(await lstat(worktree)).isDirectory()) throw new Error();
 		}
-		return { root, origin: origin.origin, host: origin.hostname, oidc: mode === "oidc", worktree };
+		return { root, origin: origin.origin, host: origin.hostname, oidc: mode === "oidc", worktree,
+			source: source && { bindingSourceSha: source.bindingSourceSha, async verifyCurrent() {
+				try {
+					await valuesInput?.verifyCurrent();
+					await source.verifyCurrent();
+				} catch { return rejected(invalidTarget); }
+			} } };
 	} catch { return rejected(invalidTarget); }
 }
 
 async function readModels(root: string, selection: ReturnType<typeof parseSelection>) {
 	try {
 		const modelFile = join(root, "environments", selection.env, "template-preflight.json");
-		const templates = object(object(parseJson(await readDeploymentInput(modelFile)))?.templates);
+		const templates = object(object(parseJson(await readAcceptanceInputFile(modelFile)))?.templates);
 		if (!templates) throw new Error();
 		const selected: Template[] = selection.stopAgents ? [] :
 			[...new Set([...selection.templates, ...(selection.features.length ? ["codex" as const] : [])])];
@@ -158,7 +151,7 @@ async function readModels(root: string, selection: ReturnType<typeof parseSelect
 async function readBoundOwner(root: string, environment: string, origin: string) {
 	try {
 		const file = join(root, ".secrets", environment, "config", "api", "deployment-identities.json");
-		const binding = object(parseJson(await readDeploymentInput(file)));
+		const binding = object(parseJson(await readAcceptanceInputFile(file)));
 		if (!binding || (binding.schemaVersion !== undefined && binding.schemaVersion !== 1) ||
 			(binding.origin !== undefined && binding.origin !== origin)) throw new Error();
 		const subjects = object(binding.subjects);
@@ -191,7 +184,7 @@ async function readReference(reference: string | undefined, code: string): Promi
 /** Read only the protected input selection. Authentication and writes belong to later consumers. */
 export async function readAcceptanceInputs(request: Inputs) {
 	const selection = parseSelection(request);
-	const { root, origin, host, oidc, worktree } = await target(request, selection);
+	const { root, origin, host, oidc, worktree, source } = await target(request, selection);
 	const models = await readModels(root, selection);
 	const boundOwnerId = await readBoundOwner(root, selection.env, origin);
 	const { env } = request;
@@ -227,5 +220,6 @@ export async function readAcceptanceInputs(request: Inputs) {
 	}
 	const relayKey = await readReference(env.AGENT_INFRA_RELAY_KEY, invalidRelayKey);
 	if (typeof relayKey !== "string" || !/^[\x21-\x7e]{16,8192}$/u.test(relayKey)) return rejected(invalidRelayKey);
-	return { selection: { ...selection, origin }, host, worktree, models, identity, login, relayKey };
+	await source?.verifyCurrent();
+	return { selection: { ...selection, origin }, host, worktree, models, identity, login, relayKey, ...(source && { source }) };
 }
