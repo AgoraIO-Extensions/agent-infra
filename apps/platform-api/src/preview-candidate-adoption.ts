@@ -25,6 +25,7 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 	const url = new URL(previewCandidateDecisionPath, options.origin);
 	const binding = options.binding;
 	const stdio = "driver" in binding ? binding : undefined;
+	const stdioIdentity = stdio && paseoStdioCandidateIdentityV1(stdio);
 	const identity =
 		"driver" in binding
 			? paseoStdioCandidateIdentityV1(binding)
@@ -104,8 +105,8 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 				configurationRevision: receipt.configurationRevision,
 				runtimeRevision: receipt.runtimeRevision,
 				validUntil: receipt.validUntil,
-				...("provider" in identity && {
-					paseoStdioCandidate: identity,
+				...(stdioIdentity && {
+					paseoStdioCandidate: stdioIdentity,
 					imageDigest: receipt.imageDigest,
 				}),
 				release,
