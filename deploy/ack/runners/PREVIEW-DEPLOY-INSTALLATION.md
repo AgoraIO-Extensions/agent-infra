@@ -1,5 +1,12 @@
 # Runner 预览部署安装
 
+[installPreviewDeployFromDeployment](preview-deploy-installation.ts) 为已核验安装身份和目标的入口装配 p1 输入。
+调用端提供已选部署根、原来源复核和异步 kubectl，以及 `AGENT_INFRA_CHART_DIR` 和
+`AGENT_INFRA_PREVIEW_EXECUTOR_SHA` 批准的 App chart。装配步骤从同一部署根核对生产与 p1 lane 的 kube-system UID，
+从 p1 证书声明读取非生产域名和 issuer，从 p1 lane 读取镜像前缀，从 Worker session capacity 读取存储类。
+证书的单域名、TLS 名称和备份槽须相符。可选的 release 镜像前缀须与同一 p1 仓库前缀相符。
+装配步骤复核原件及两层 p1 values，在私有临时目录内使用专用工具环境，并在结束时清理。
+
 [installPreviewDeploy](install-preview-deploy.ts) 供已核实安装身份和集群端点的调用端使用。调用端提供
 p1 的部署声明、集群 UID、独立批准的 App main 完整提交与该工作树的 `deploy/ack/chart`。同时传入选定 p1
 部署根、私有工作目录、Helm 环境和源与目标复核函数，以及用于绑定客户端的取消信号。
@@ -15,4 +22,5 @@ p1 的部署声明、集群 UID、独立批准的 App main 完整提交与该工
 
 ```sh
 node --test tests/ack-runner-preview-deploy.test.mjs
+node --test tests/ack-runner-preview-deploy-installation.test.mjs
 ```

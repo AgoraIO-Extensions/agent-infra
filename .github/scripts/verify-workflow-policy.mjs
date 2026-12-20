@@ -12,6 +12,11 @@ import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image
 
 import { assemblyEnvironment, assemblyWorkflow, validAssemblyWorkflow } from "./ack-publication-assembly-policy.mjs";
 
+const PR_AGENT_RUN_NAME = `\${{
+  github.event_name == 'issue_comment' &&
+  format('PR #{0} | pr-agent-review | created | comment:{1}', github.event.issue.number, github.event.comment.id) ||
+  format('PR #{0} | pr-agent-review | {1} | head:{2}', github.event.pull_request.number, github.event.action, github.event.pull_request.head.sha)
+}}`;
 const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "check-mirror-sources.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
@@ -848,8 +853,10 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   }
   for (const [name, workflow] of Object.entries(workflows)) {
     const runName = workflow["run-name"];
+    // The one fixed PR-Agent name may interpolate only the numeric comment ID.
+    const safeReviewName = name === "pr-agent-review.yml" && runName === PR_AGENT_RUN_NAME;
     if (typeof runName !== "string" || !runName.includes(" | ") ||
-        /\b(?:title|body|comment|message|prompt|transcript|model_output)\b/i.test(runName) ||
+        (!safeReviewName && /\b(?:title|body|comment|message|prompt|transcript|model_output)\b/i.test(runName)) ||
         referencedSecrets(runName).length) {
       errors.push(`${name} must use a fixed safe run-name`);
     }

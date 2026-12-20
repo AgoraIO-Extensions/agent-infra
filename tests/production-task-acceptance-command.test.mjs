@@ -159,9 +159,15 @@ const tool = process.argv[2];
 const args = process.argv.slice(3);
 appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify([tool, ...args]) + "\\n");
 if (args.shift() !== "--kubeconfig" || args.shift() !== process.env.AGENT_INFRA_KUBECONFIG) process.exit(4);
+function finishGuard(stage) {
+	if (process.env.FIXTURE_VARIANT !== stage + "-nonzero") return;
+	console.error(${JSON.stringify(privateMarker)});
+	process.exit(3);
+}
 if (tool === "helm") {
 	if (args[0] === "history") {
 		console.log(JSON.stringify(process.env.FIXTURE_VARIANT === "history" ? [] : [{ revision: 9, status: "deployed" }]));
+		finishGuard("history");
 	} else if (args[0] === "get" && args[1] === "values") {
 		if (process.env.FIXTURE_VARIANT === "helm") {
 			console.error(${JSON.stringify(privateMarker)});
@@ -177,11 +183,13 @@ if (tool === "helm") {
 		console.log(process.env.FIXTURE_VARIANT === "log-permission" ? "no" : "yes");
 	} else if (args[2] === "kube-system") {
 		console.log(process.env.FIXTURE_VARIANT === "cluster" ? "foreign" : "fixture-cluster");
+		finishGuard("cluster");
 	} else if (args[2] === ${JSON.stringify(namespace)}) {
 		console.log(JSON.stringify({ metadata: { name: ${JSON.stringify(namespace)},
 			uid: process.env.FIXTURE_VARIANT === "installation" ? "foreign" : "fixture-namespace",
 			labels: { "agent-infra.agora.io/environment": "prod", "agent-infra.agora.io/bootstrap-id": "fixture-install" }
 		} }));
+		finishGuard("namespace");
 	} else if (args[2] === "agent-infra-deploy-logs") {
 		console.log("agent-infra-deploy-logs/production-deployer/deploy-executor-logs");
 	} else if (args.includes("secret") && args.includes("deploy-log-11-1-plan")) {
@@ -352,19 +360,34 @@ function readReceipt(result, root) {
 	return JSON.parse(json);
 }
 
-test("cluster, history and installation drift stop before receipts or Task traffic", (t) => {
-	for (const [variant, count] of [
-		["cluster", 1],
-		["history", 2],
-		["installation", 3],
+test("cluster, history and installation drift or unsuccessful reads stop before receipts or Task traffic", (t) => {
+	for (const [variant, code, count] of [
+		["cluster", "TASK_ACCEPTANCE_CLUSTER_MISMATCH", 1],
+		["cluster-nonzero", "TASK_ACCEPTANCE_CLUSTER_MISMATCH", 1],
+		["history", "TASK_ACCEPTANCE_HISTORY_UNAVAILABLE", 2],
+		["history-nonzero", "TASK_ACCEPTANCE_HISTORY_UNAVAILABLE", 2],
+		["installation", "TASK_ACCEPTANCE_INSTALLATION_MISMATCH", 3],
+		["namespace-nonzero", "TASK_ACCEPTANCE_INSTALLATION_MISMATCH", 3],
 	]) {
 		const f = fixture(t, { variant });
 		const result = f.run();
 		assert.equal(result.status, 2, result.stderr);
 		assert.equal(result.stdout, "");
+		if (!old) assert.equal(result.stderr, code + "\n");
 		assert.equal(f.commands().length, count);
 		assert.equal(result.stderr.includes(privateMarker), false);
 	}
+});
+
+test("interactive preview target support does not admit a preview through the Task command", {
+	skip: !!old,
+}, (t) => {
+	const f = fixture(t);
+	const result = f.run({}, ["--deployment-root", f.root, "--env", "p1"]);
+	assert.equal(result.status, 2);
+	assert.equal(result.stderr, "TASK_ACCEPTANCE_TARGET_INVALID\n");
+	assert.equal(result.stdout, "");
+	assert.deepEqual(f.commands(), []);
 });
 
 test("a rejected Task input writes the original failed receipt and exits nonzero", (t) => {

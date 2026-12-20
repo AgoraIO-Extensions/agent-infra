@@ -14,9 +14,18 @@
 随后用原 field manager 与冲突处理顺序写入 `arc-github-app` 和 `production-deployer`。材料只通过 stdin 交给 Kubernetes，
 写入只回执对象名称。失败或响应未知时停止，并由原安装者核对具名对象后续做；先前已成功的写入可能保留。
 
-状态入口按原顺序读 Helm release 与运行对象。对两个具名 Secret 使用模板投影，只返回键名，并区分存在、缺失和未知。
-状态和错误均不转发 Secret 查询的原始诊断。正式接线和现场验证由原安装者在后续阶段执行。
+用正式安装入口执行只读查询。部署目录只用于读取受保护生产 lane。调用者使用已核准的安装身份和 kubeconfig。
 
 ```sh
-node --test --test-reporter=tap tests/ack-runner-secret-status.test.mjs
+node deploy/ack/runners/install.ts status --deployment-root <部署目录>
+```
+
+[受保护客户端](history-install-client.ts) 复核集群 UID 和安装身份，Helm 与 kubectl 使用同一 kubeconfig、context 和 HTTPS
+端点。输出依次为 `arc-systems` 和 `agent-infra-runners` 的 Helm 表格、Runner 运行对象和控制器 Pod 表格，再逐行显示两个
+具名 Secret 的名称和键名。缺失显示 `missing`，查询结果不确定显示 `unknown`。输出不包含键值或 Secret 查询的原始诊断。
+
+只读状态无需 Git 或安装操作。读取失败、取消或输入源漂移时，整个报告不会输出。现场安装者的核验另行执行。
+
+```sh
+node --test --test-reporter=tap tests/ack-runner-status-entry.test.mjs tests/ack-runner-secret-status.test.mjs
 ```

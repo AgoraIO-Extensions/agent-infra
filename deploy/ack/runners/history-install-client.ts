@@ -4,26 +4,56 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { installProductionHelmHistory } from "./install-storage.ts";
+import { installPreviewInputs } from "./provision-preview-inputs.ts";
+import { readRunnerStatus } from "./runner-status.ts";
 
 type HistoryIO = Parameters<typeof installProductionHelmHistory>[0];
 type MetadataRequest = Parameters<HistoryIO["request"]>[0];
+type StorageIO = Pick<HistoryIO, "kubectl" | "request">;
+type MetadataScope = "history" | "logs" | "arc";
+type PreviewInput = Parameters<typeof installPreviewInputs>;
+type BoundClient = HistoryIO & {
+	/** The entry point checks the target UID and installer identity on this client first. */
+	readStatus(kubeSystemUid: string): ReturnType<typeof readRunnerStatus>;
+	installPreviewInputs(target: PreviewInput[0], action: PreviewInput[1]): ReturnType<typeof installPreviewInputs>;
+	logStorage: StorageIO;
+	arcMetadata: Pick<StorageIO, "request">;
+	close(): Promise<void>;
+};
 
 const timeout = 30_000;
 const bufferLimit = 4 * 1024 * 1024;
 const targetError = "RUNNER_INSTALL_KUBECONFIG_INVALID";
 const proxyError = "RUNNER_INSTALL_METADATA_TRANSPORT_FAILED";
 const historyNamespace = "agent-infra-helm-history";
-const secretPath = `/api/v1/namespaces/${historyNamespace}/secrets`;
+const logNamespace = "agent-infra-deploy-logs";
+const runnerNamespace = "agent-infra-runners";
 const tableMedia = "application/json;as=Table;g=meta.k8s.io;v=v1";
 const metadataMedia = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
-const patchMedia = "application/merge-patch+json";
-const manager = "history-install-probe";
-const recordPattern = "sh\\.helm\\.release\\.v1\\.agent-infra\\.v[1-9][0-9]*";
-const patchPath = new RegExp(`^${secretPath}/(${recordPattern})\\?dryRun=All&fieldManager=${manager}$`, "u");
+const secretMetadata = (namespace: string, record: string, manager: string, media: string) => {
+	const path = `/api/v1/namespaces/${namespace}/secrets`;
+	return { namespace, manager, media, list: `${path}?includeObject=None`,
+		paths: `^${path}(/${record})?$`,
+		patch: new RegExp(`^${path}/(${record})\\?dryRun=All&fieldManager=${manager}$`, "u"),
+	};
+};
+const storage = {
+	history: secretMetadata(historyNamespace, "sh\\.helm\\.release\\.v1\\.agent-infra\\.v[1-9][0-9]*",
+		"history-install-probe", "application/merge-patch+json"),
+	logs: secretMetadata(logNamespace, "deploy-log-[0-9]+-[0-9]+-(plan|apply)",
+		"deploy-log-install-probe", "application/apply-patch+yaml"),
+};
+const arcPaths = [
+	`/api/v1/namespaces/${runnerNamespace}/secrets/arc-github-app`,
+	`/apis/networking.k8s.io/v1/namespaces/${runnerNamespace}/networkpolicies/ci-runner-egress`,
+];
+const arcPattern = `^(${arcPaths.join("|").replaceAll(".", "\\.")})$`;
+const record = (value: unknown): Record<string, unknown> =>
+	value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 export function protectedSource(original: string, error: string) {
 	const read = () => {
@@ -65,6 +95,25 @@ export function protectedSource(original: string, error: string) {
 	};
 }
 
+function observerSource(path: string) {
+	const error = "PREVIEW_INPUT_PROVISION_FAILED";
+	const check = () => {
+		try {
+			assert(isAbsolute(path));
+			const stat = lstatSync(path, { throwIfNoEntry: false });
+			assert(stat?.isFile() && (stat.mode & 0o7777) === 0o600 && stat.size <= 64 * 1024);
+		} catch {
+			throw new Error(error);
+		}
+	};
+	check();
+	const source = protectedSource(path, error);
+	return () => {
+		check();
+		source.requireUnchanged();
+	};
+}
+
 function selectedContext(output: string) {
 	try {
 		const config = JSON.parse(output);
@@ -89,16 +138,56 @@ function selectedContext(output: string) {
 	}
 }
 
-function metadataHeaders(input: MetadataRequest) {
-	if (input.method === "GET" && input.path === `${secretPath}?includeObject=None` && input.body === undefined &&
+function metadataHeaders(scope: MetadataScope, input: MetadataRequest) {
+	if (scope === "arc") {
+		assert(input.method === "GET" && arcPaths.includes(input.path) && input.body === undefined &&
+			isDeepStrictEqual(input.headers, { Accept: metadataMedia }), proxyError);
+		return input.headers;
+	}
+	const { list, namespace, manager, patch, media } = storage[scope];
+	if (input.method === "GET" && input.path === list && input.body === undefined &&
 		isDeepStrictEqual(input.headers, { Accept: tableMedia })) return input.headers;
-	const name = patchPath.exec(input.path)?.[1];
+	const name = patch.exec(input.path)?.[1];
 	assert(input.method === "PATCH" && name && typeof input.body === "string" &&
-		isDeepStrictEqual(input.headers, { Accept: metadataMedia, "Content-Type": patchMedia }), proxyError);
-	assert(isDeepStrictEqual(JSON.parse(input.body), {
-		metadata: { name, namespace: historyNamespace, annotations: { [`agent-infra.agora.io/${manager}`]: "validated" } },
-	}), proxyError);
+		isDeepStrictEqual(input.headers, { Accept: metadataMedia, "Content-Type": media }), proxyError);
+	try {
+		assert(isDeepStrictEqual(JSON.parse(input.body), {
+			...(scope === "logs" ? { apiVersion: "v1", kind: "Secret" } : {}),
+			metadata: { name, namespace, annotations: { [`agent-infra.agora.io/${manager}`]: "validated" } },
+		}), proxyError);
+	} catch { throw new Error(proxyError); }
 	return { ...input.headers, "Content-Length": String(Buffer.byteLength(input.body)) };
+}
+
+function installationMetadata(scope: "logs" | "arc", input: MetadataRequest, body: unknown) {
+	const { apiVersion, kind, metadata, columnDefinitions, rows, ...extra } = record(body);
+	assert(apiVersion === "meta.k8s.io/v1" && Object.keys(extra).length === 0, proxyError);
+	if (scope === "logs" && input.method === "GET") {
+		assert(kind === "Table" && Array.isArray(columnDefinitions) && Array.isArray(rows), proxyError);
+		const { continue: next, remainingItemCount } = record(metadata);
+		assert((next == null || typeof next === "string") &&
+			(remainingItemCount == null || typeof remainingItemCount === "number"), proxyError);
+		return { apiVersion, kind, metadata: { continue: next, remainingItemCount },
+			columnDefinitions: columnDefinitions.map(column => {
+				const { name } = record(column);
+				assert(typeof name === "string", proxyError);
+				return { name };
+			}),
+			rows: rows.map(row => {
+				const { cells, object } = record(row);
+				assert(object == null && Array.isArray(cells) &&
+					cells.every(cell => typeof cell === "number" || typeof cell === "string"), proxyError);
+				return { cells };
+			}),
+		};
+	}
+	assert(kind === "PartialObjectMetadata" && columnDefinitions === undefined && rows === undefined, proxyError);
+	const { name, namespace, deletionTimestamp } = record(metadata);
+	assert(name === input.path.split("?", 1)[0]?.split("/").at(-1) &&
+		namespace === (scope === "arc" ? runnerNamespace : logNamespace), proxyError);
+	// Neither installation needs annotations or labels, which may contain previous object contents.
+	if (scope === "arc") assert(!deletionTimestamp, proxyError);
+	return { apiVersion, kind, metadata: { name, namespace } };
 }
 
 function sendMetadata(socketPath: string, input: MetadataRequest, headers: Record<string, string>, signal: AbortSignal) {
@@ -140,7 +229,7 @@ export async function historyInstallClient(
 	environment: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 	requireUnchanged: () => void,
-): Promise<HistoryIO & { close(): Promise<void> }> {
+): Promise<BoundClient> {
 	const env = Object.fromEntries(Object.entries(environment).filter(([key]) =>
 		!/^(?:HELM_|KUBE_|KUBECTL_|KUBERNETES_|KUBECONFIG$|(?:HTTP|HTTPS|ALL|NO)_PROXY$|SSL_CERT_(?:FILE|DIR)$)/iu.test(key)));
 	env.KUBECTL_KUBERC = "false";
@@ -152,9 +241,9 @@ export async function historyInstallClient(
 		requireUnchanged();
 		for (const verify of referencedSources) verify();
 	};
-	const run = async (tool: "kubectl" | "helm", args: string[], input?: string) => {
+	const run = async (tool: "kubectl" | "helm", args: string[], input?: string, verify = proveSource) => {
 		await setImmediate(undefined, { signal });
-		proveSource();
+		verify();
 		const result = await new Promise<{ status: number; stdout: string; stderr: string }>(resolve => {
 			const child = execFile(tool, args, {
 				env: tool === "helm" ? { ...env, HELM_DRIVER: "secret" } : env,
@@ -166,7 +255,7 @@ export async function historyInstallClient(
 			child.stdin?.on("error", () => { /* The exit callback determines the command result. */ });
 			child.stdin?.end(input);
 		});
-		proveSource();
+		verify();
 		return result;
 	};
 	const view = await run("kubectl", [...kubePrefix, "config", "view", "--minify", "-o", "json"]);
@@ -178,17 +267,55 @@ export async function historyInstallClient(
 		const source = protectedSource(resolvePath(dirname(kubeconfig), path), targetError);
 		referencedSources.push(source.requireUnchanged);
 	}
-	const bound = [...kubePrefix, "--context", context, "--server", server];
-	let proxy: { socket: string; ready: Promise<void>; close(): Promise<void> } | undefined;
+	const target = ["--context", context, "--server", server];
+	const bound = [...kubePrefix, ...target];
+	const helmTarget = [...prefix, "--kube-context", context, "--kube-apiserver", server];
 
-	function startProxy() {
+	async function withBoundSources<T>(
+		execute: (verify: () => void) => Promise<T>,
+		requireInputUnchanged?: () => void,
+	) {
+		let sourceChanged = false;
+		const verify = () => {
+			assert(!signal.aborted, "RUNNER_INSTALL_INTERRUPTED");
+			assert(!sourceChanged, "RUNNER_INSTALL_SOURCE_CHANGED");
+			try {
+				proveSource();
+				requireInputUnchanged?.();
+			} catch {
+				assert(!signal.aborted, "RUNNER_INSTALL_INTERRUPTED");
+				sourceChanged = true;
+				throw new Error("RUNNER_INSTALL_SOURCE_CHANGED");
+			}
+		};
+		verify();
+		try {
+			return await execute(verify);
+		} finally {
+			// Status reports inconclusive Secret reads as unknown. A lost source or cancellation is fatal.
+			await setImmediate();
+			verify();
+		}
+	}
+
+	const command = (verify: () => void, allowShort: boolean) => ([requestTimeout, ...args]: string[], input?: string) => {
+		assert(requestTimeout === "--request-timeout=30s" || (allowShort && requestTimeout === "--request-timeout=20s"),
+			"RUNNER_INSTALL_REQUEST_TIMEOUT_INVALID");
+		return run("kubectl", [...prefix, requestTimeout, ...target, ...args], input, verify);
+	};
+	type Proxy = { socket: string; ready: Promise<void>; close(): Promise<void> };
+	const proxies = new Map<MetadataScope, Proxy>();
+	let closed = false;
+	let closing: Promise<void> | undefined;
+
+	function startProxy(scope: MetadataScope) {
 		proveSource();
 		const directory = mkdtempSync(join(realpathSync(tmpdir()), "rh-"));
 		const socket = join(directory, "metadata.sock");
 		try {
 			const child = spawn("kubectl", [...bound, "proxy", "--unix-socket", socket, "--append-server-path",
-				`--accept-paths=^${secretPath}(/${recordPattern})?$`, "--accept-hosts=^localhost$",
-				"--reject-methods=^(CONNECT|DELETE|HEAD|OPTIONS|POST|PUT|TRACE)$",
+				`--accept-paths=${scope === "arc" ? arcPattern : storage[scope].paths}`, "--accept-hosts=^localhost$",
+				`--reject-methods=^(CONNECT|DELETE|HEAD|OPTIONS|${scope === "arc" ? "PATCH|" : ""}POST|PUT|TRACE)$`,
 			], { env, stdio: "ignore" });
 			let exited = false;
 			const exit = new Promise<void>(done => {
@@ -224,28 +351,61 @@ export async function historyInstallClient(
 		}
 	}
 
+	const kube = (args: string[], input?: string) => run("kubectl", [...bound, ...args], input);
+	async function requestMetadata(scope: MetadataScope, input: MetadataRequest) {
+		const selected = { ...input, headers: { ...input.headers } };
+		await setImmediate(undefined, { signal });
+		proveSource();
+		assert(!closed, proxyError);
+		const headers = metadataHeaders(scope, selected);
+		let proxy = proxies.get(scope);
+		if (!proxy) {
+			proxy = startProxy(scope);
+			proxies.set(scope, proxy);
+		}
+		await proxy.ready;
+		proveSource();
+		assert(!closed, proxyError);
+		const reply = await sendMetadata(proxy.socket, selected, headers, signal);
+		proveSource();
+		if (scope === "history") return reply;
+		return { status: reply.status, body: installationMetadata(scope, selected, reply.body) };
+	}
+
 	return {
-		kubectl: (args, input) => run("kubectl", [...bound, ...args], input),
+		kubectl: kube,
+		logStorage: { kubectl: kube, request: input => requestMetadata("logs", input) },
+		arcMetadata: { request: input => requestMetadata("arc", input) },
+		readStatus: kubeSystemUid => withBoundSources(verify => readRunnerStatus({ kubeSystemUid }, {
+			kubectl: command(verify, false),
+			helm(args) {
+				assert(args.length === 3 && args[0] === "list" && args[1] === "-n" &&
+					["arc-systems", "agent-infra-runners"].includes(args[2]!), "RUNNER_INSTALL_STATUS_LIST_INVALID");
+				return run("helm", [...helmTarget, ...args], undefined, verify);
+			},
+		})),
+		installPreviewInputs: (target, action) => {
+			const selected = { ...action };
+			let requireObserverUnchanged: (() => void) | undefined;
+			return withBoundSources(verify => {
+				if (selected.kind === "observer-update") {
+					requireObserverUnchanged = observerSource(selected.file);
+					verify();
+				}
+				return installPreviewInputs(target, selected, { kubectl: command(verify, true) });
+			}, () => requireObserverUnchanged?.());
+		},
 		helm: (args, options) => {
 			assert(options.HELM_DRIVER === "secret" && isDeepStrictEqual(args.slice(0, 5),
 				["get", "metadata", "agent-infra", "-n", historyNamespace]) && args.length === 9 &&
 				args[5] === "--revision" && /^[1-9][0-9]*$/u.test(args[6]) && args[7] === "-o" && args[8] === "json",
 			"RUNNER_INSTALL_HELM_METADATA_INVALID");
-			return run("helm", [...prefix, "--kube-context", context, "--kube-apiserver", server, ...args]);
+			return run("helm", [...helmTarget, ...args]);
 		},
-		async request(input) {
-			await setImmediate(undefined, { signal });
-			proveSource();
-			const headers = metadataHeaders(input);
-			proxy ??= startProxy();
-			await proxy.ready;
-			proveSource();
-			const metadata = await sendMetadata(proxy.socket, input, headers, signal);
-			proveSource();
-			return metadata;
-		},
-		async close() {
-			await proxy?.close();
+		request: input => requestMetadata("history", input),
+		close() {
+			closed = true;
+			return closing ??= Promise.all([...proxies.values()].map(proxy => proxy.close())).then(() => undefined);
 		},
 	};
 }

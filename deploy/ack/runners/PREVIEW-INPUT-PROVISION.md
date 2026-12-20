@@ -19,6 +19,11 @@
 响应结果未知时，由原安装者检查原具名对象后决定是否续做。已成功的前序步骤可能保留。
 namespace 与 runner 授权沿用部署仓库的原 p1 安装路径。真实接线和现场验证由安装者在后续阶段完成。
 
+安装入口用同一个 [受保护客户端](history-install-client.ts) 完成原集群 UID 和安装身份核对后，可调用
+`installPreviewInputs(target, action)`。调用固定 kubeconfig、context 和 HTTPS 端点。UID 与 namespace、授权步骤使用
+30 秒请求超时，具名敏感读取与写入使用原 20 秒请求超时。客户端复核输入源，观察文件在步骤间发生变化或收到取消信号时停止，
+响应未知的写入不重放。
+
 本地离线专项使用合成材料及 kubectl 命令替身。
 
 ```sh

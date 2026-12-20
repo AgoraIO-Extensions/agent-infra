@@ -890,6 +890,7 @@ function harness({
 	mkdirSync(temp);
 	const workspace = join(root, "executor-source");
 	mkdirSync(join(workspace, "deploy", "ack"), { recursive: true });
+	mkdirSync(join(workspace, ".git"));
 	const yaml = join(root, "package");
 	mkdirSync(yaml);
 	if (ordinaryReadback) {
@@ -2736,13 +2737,29 @@ case "$1" in
         cat-file) [[ "\${LEGACY_PREFLIGHT_APP:-}" != 1 ]] ;;
         status) if [[ "\${TEST_RENDER_CHART_DRIFT:-}" == 1 ]]; then printf '%s' ' M deploy/ack/chart/Chart.yaml'; fi ;;
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
-        show) if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
+        write-tree)
+          [[ "$3" == "$GITHUB_WORKSPACE" ]] || exit 5
+          if [[ -f ${JSON.stringify(join(temp, "executor-index-changed"))} ]]; then echo ${"a".repeat(40)}; else echo ${executorTree}; fi ;;
+        show)
+              if [[ "$3" == "$GITHUB_WORKSPACE" ]]; then
+                case "$5" in
+                  "${executorTree}:deploy/ack/prewarm-rollout-caches.ts")
+                    cat ${JSON.stringify(join(dirname(executable), "prewarm-rollout-caches.ts"))}; exit $? ;;
+                  "${executorTree}:deploy/ack/operator/single-agent-release-compat.sql"|"${"a".repeat(40)}:deploy/ack/operator/single-agent-release-compat.sql")
+                    cat ${JSON.stringify(join(dirname(executable), "operator/single-agent-release-compat.sql"))}; exit $? ;;
+                esac
+              fi
+              if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
                 cat ${JSON.stringify(fixture)}/"\${5#*:}"
                 exit 0
               fi
               if [[ "$3" == */helm && "$5" == *:agent-infra/deploy.sh ]]; then
                 if [[ "\${TEST_RENDER_CONSUMER_DRIFT:-}" == 1 ]]; then printf '%s' 'unexpected fixture consumer'; else cat ${JSON.stringify(join(fixture, "agent-infra/deploy.sh"))}; fi
                 exit 0
+              fi
+              if [[ "$5" == "${sourceSha}:deploy/ack/prewarm-rollout-caches.ts" ]]; then
+                cat ${JSON.stringify(join(appAck, "prewarm-rollout-caches.ts"))}
+                exit $?
               fi
               [[ "$5" == "${sourceSha}:deploy/ack/chart/files/template-publication.mjs" ]] || exit 5
               if [[ "\${TEST_APP_COMPANION_EMPTY:-}" == 1 ]]; then exit 0; fi
@@ -15794,10 +15811,7 @@ if [[ "$2" == gate || "$2" == diff || "$2" == deploy ]]; then exit 95; fi
 	}
 });
 
-function stubSelectedProductionWrite(h, privateRoot, observed) {
-	const events = JSON.stringify(join(h.root, "ordinary-read-events"));
-	const applied = JSON.stringify(join(h.root, "applied-release.json"));
-	const scripts = join(privateRoot, "scripts");
+function addFixtureRegistrySecret(h, privateRoot) {
 	const environmentFile = join(privateRoot, "values-prod.yaml");
 	const environmentValues = JSON.parse(readFileSync(environmentFile, "utf8"));
 	writeFileSync(
@@ -15812,30 +15826,93 @@ function stubSelectedProductionWrite(h, privateRoot, observed) {
 	};
 	writeFileSync(secretsFile, JSON.stringify(secrets));
 	writeFileSync(join(h.baseline, "material/fixture-pull.json"), '{"auths":{}}');
-	for (const [file, body] of [
-		[
-			"single-agent-release-deploy.mjs",
-			`
-if (process.argv[2] !== "prod" || !readFileSync(process.argv[4] + "/values.json").length ||
-    !readFileSync(process.argv[4] + "/rendered.yaml").length) process.exit(95);
-event("single-agent " + process.argv[3]);`,
-		],
-		[
-			"prewarm-rollout-caches.mjs",
-			`
-const [flag, manifest, releaseFlag, release, locationFlag, location] = process.argv.slice(2);
-if (flag !== "--rendered" || !readFileSync(manifest).length || releaseFlag !== "--release" ||
-    release !== "agent-infra" || locationFlag !== "--release-namespace" || location !== process.env.EXPECT_HISTORY_NAMESPACE) process.exit(95);
-event("prewarm");`,
-		],
+}
+
+function stubSelectedProductionWrite(h, privateRoot, observed) {
+	const events = JSON.stringify(join(h.root, "ordinary-read-events"));
+	const applied = JSON.stringify(join(h.root, "applied-release.json"));
+	const scripts = join(privateRoot, "scripts");
+	addFixtureRegistrySecret(h, privateRoot);
+	const privateUrl =
+		"postgresql://fixture_api:fixture-password@agent-infra-postgres.agent-infra.svc:5432/fixture_platform";
+	const historicalValues = JSON.stringify({
+		configuration: {
+			api: { "standard-template-target.json": "fixture-historical-binding" },
+		},
+		postgres: { enabled: true },
+		chartSecrets: {
+			enabled: true,
+			items: {
+				db: { data: { url: Buffer.from(privateUrl).toString("base64") } },
+			},
+		},
+		secrets: { database: "db" },
+	});
+	const generic = join(privateRoot, "values-generic-chart-prod.yaml");
+	const oldValues = JSON.parse(readFileSync(generic, "utf8"));
+	writeFileSync(
+		generic,
+		JSON.stringify({
+			...oldValues,
+			postgres: { ...oldValues.postgres, adminUser: "fixture_admin" },
+		}),
+	);
+	writeFileSync(
+		join(h.baseline, "material/platform-database-url"),
+		privateUrl + "\n",
+	);
+	const sql = readFileSync(
+		join(
+			fileURLToPath(
+				new URL(
+					"../deploy/ack/operator/single-agent-release-compat.sql",
+					import.meta.url,
+				),
+			),
+		),
+	);
+	const sqlDigest = createHash("sha256").update(sql).digest("hex");
+	const app = join(h.root, "app-source-fixture");
+	const workspace = h.env().GITHUB_WORKSPACE;
+	const operator = join(workspace, "deploy/ack/operator");
+	mkdirSync(operator, { recursive: true });
+	writeFileSync(join(operator, "single-agent-release-compat.sql"), sql);
+
+	copyFileSync(
+		fileURLToPath(
+			new URL("../deploy/ack/prewarm-rollout-caches.ts", import.meta.url),
+		),
+		join(workspace, "deploy/ack/prewarm-rollout-caches.ts"),
+	);
+	cpSync(
+		dirname(fileURLToPath(import.meta.resolve("yaml/package.json"))),
+		join(h.root, "package"),
+		{ recursive: true },
+	);
+	writeFileSync(
+		join(app, "deploy/ack/chart/templates/prewarm-fixture.yaml"),
+		`
+apiVersion: eci.alibabacloud.com/v1
+kind: ImageCache
+metadata:
+  name: fixture-rollout
+  labels:
+    app.kubernetes.io/name: agent-infra
+    app.kubernetes.io/managed-by: Helm
+    agent-infra.agora.io/cache-owner: agent-infra
+  annotations: {}
+spec:
+  images:
+    - {{ .Values.images.api | quote }}
+  imageCacheSize: 20
+`,
+	);
+	for (const file of [
+		"single-agent-release-deploy.mjs",
+		"prewarm-rollout-caches.mjs",
+		"bootstrap-registry-pull.mjs",
 	]) {
-		writeFileSync(
-			join(scripts, file),
-			`
-import { appendFileSync, readFileSync } from "node:fs";
-const event = value => appendFileSync(${events}, value + "\\n");
-${body}`,
-		);
+		rmSync(join(scripts, file), { force: true });
 	}
 	const capacity = join(scripts, "template-preflight.mjs");
 	writeFileSync(
@@ -15849,12 +15926,65 @@ if (process.argv.includes("--verify-capacity-mount")) {
 ${readFileSync(capacity, "utf8")}`,
 	);
 	observed.inject(
+		"node",
+		`
+if [[ "$1" == */prewarm-rollout-caches.ts ]]; then
+  if [[ "$1" == "$(cd "$AGENT_INFRA_SOURCE_WORKTREE" && pwd -P)/deploy/ack/prewarm-rollout-caches.ts" ]]; then
+    cp "$3" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
+    echo "App attempted prewarm" >> ${events}
+    exec ${JSON.stringify(process.execPath)} "$@"
+  fi
+  [[ "$1" == "$(cd "$GITHUB_WORKSPACE" && pwd -P)/deploy/ack/prewarm-rollout-caches.ts" &&
+    "$2" == --rendered && -f "$3" && "$4" == --release && "$5" == agent-infra &&
+    "$6" == --release-namespace && "$7" == "$EXPECT_HISTORY_NAMESPACE" && "$#" == 7 ]] || exit 95
+  cp "$3" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
+  echo prewarm >> ${events}
+fi`,
+	);
+	observed.inject(
 		"kubectl",
 		`
 if [[ "$*" == *"get secret fixture-pull -n agent-infra --ignore-not-found"* ]]; then
+  [[ "$1" == --kubeconfig && "$2" == "$KUBECONFIG" && "$3" == --request-timeout=30s ]] || exit 95
   echo registry >> ${events}
   printf 'kubernetes.io/dockerconfigjson|Helm|agent-infra|%s' "$EXPECT_HISTORY_NAMESPACE"
   exit 0
+fi
+if [[ "$*" == *"exec -i agent-infra-postgres-0"* ]]; then
+  [[ "$1" == --kubeconfig && "$2" == "$KUBECONFIG" && "$3" == --request-timeout=30s &&
+    "$*" == *"-n agent-infra exec -i agent-infra-postgres-0 -c postgres -- psql -XqAt -U fixture_admin -d fixture_platform "* &&
+    "$*" == *"-v release_record=null "* && "$*" != *"next_release_record="* && "$*" == *"-f -" ]] || exit 95
+  ${JSON.stringify(process.execPath)} --input-type=module -e '
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+const bytes = readFileSync(0);
+if (bytes.length !== ${sql.length} || createHash("sha256").update(bytes).digest("hex") !== "${sqlDigest}") process.exit(96);
+' || exit $?
+  echo single-agent-revoke >> ${events}
+  echo private-agent-fixture.stdout.invalid
+  echo private-agent-fixture.stderr.invalid >&2
+  if [[ "$TEST_WRITE_FAILURE" == managed-unknown ]]; then kill -TERM "$$"; fi
+  exit 0
+fi
+if [[ "$*" == *"get imagecaches.eci.alibabacloud.com fixture-rollout -o json" ]]; then
+  [[ "$1" == --kubeconfig && "$2" == "$KUBECONFIG" && "$3" == --request-timeout=30s ]] || exit 95
+  echo prewarm-cache >> ${events}
+  if [[ "$TEST_WRITE_FAILURE" == prewarm ]]; then
+    echo private-prewarm-fixture.invalid >&2; exit 7
+  fi
+  ${JSON.stringify(process.execPath)} --input-type=module -e '
+  import { readFileSync } from "node:fs";
+  import { pathToFileURL } from "node:url";
+  const { rolloutCaches } = await import(pathToFileURL(process.argv[1]));
+  const { object } = rolloutCaches(readFileSync(process.argv[2], "utf8")).find(item => item.name === "fixture-rollout");
+  object.metadata.uid = "fixture-cache-uid";
+  object.metadata.annotations = {
+    "meta.helm.sh/release-name": "agent-infra",
+    "meta.helm.sh/release-namespace": process.env.EXPECT_HISTORY_NAMESPACE,
+  };
+  object.status = { phase: "Ready" };
+  console.log(JSON.stringify(object));'     "$GITHUB_WORKSPACE/deploy/ack/prewarm-rollout-caches.ts" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
+  exit $?
 fi`,
 	);
 	observed.inject(
@@ -15862,6 +15992,45 @@ fi`,
 		`
 if [[ "$1" == --kubeconfig ]]; then
   case "$3" in
+    list)
+      if [[ "$TEST_WRITE_FAILURE" == first-install && "$AGENT_INFRA_PRODUCTION_PHASE" == apply && "$*" == *"--all "* ]]; then
+        echo helm-list >> ${events}
+        exit 0
+      fi ;;
+    history)
+      if [[ "$*" == *"--max 10 "* && ! -f ${applied} ]]; then
+        [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"* ]] || exit 95
+        echo single-agent-history >> ${events}
+        printf '%s' '[{"revision":112,"status":"deployed"}]'; exit 0
+      fi ;;
+    get)
+      if [[ "$4" == values && "$*" == *"--all "* ]]; then
+        [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"* ]] || exit 95
+        if [[ "$*" == *"--revision 112 "* ]]; then
+          echo single-agent-current >> ${events}
+          if [[ "$TEST_WRITE_FAILURE" == agent ]]; then
+            echo private-agent-fixture.stdout.invalid
+            echo private-agent-fixture.stderr.invalid >&2
+            kill -TERM "$$"
+          fi
+          if [[ "$TEST_WRITE_FAILURE" == joint-sql-drift ]]; then
+            ${JSON.stringify(process.execPath)} --input-type=module -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const path = process.env.RUNNER_TEMP + "/executor-commit.json";
+const receipt = JSON.parse(readFileSync(path, "utf8"));
+receipt.tree.sha = "a".repeat(40);
+writeFileSync(path, JSON.stringify(receipt));
+writeFileSync(process.env.RUNNER_TEMP + "/executor-index-changed", "");' || exit $?
+          fi
+          if [[ "$TEST_WRITE_FAILURE" == managed* || "$TEST_WRITE_FAILURE" == tool-drift || "$TEST_WRITE_FAILURE" == joint-drift || "$TEST_WRITE_FAILURE" == joint-sql-drift ]]; then
+            printf '%s' '${historicalValues}'
+            exit 0
+          fi
+        else
+          echo single-agent-publish >> ${events}
+        fi
+        printf '%s' '{}'; exit 0
+      fi ;;
     status)
       [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"* ]] || exit 95
       if [[ "$*" == *"-o json"* ]]; then
@@ -15869,10 +16038,18 @@ if [[ "$1" == --kubeconfig ]]; then
         printf '%s' '{"version":113,"info":{"status":"deployed"}}'
       else
         echo installed >> ${events}
+        if [[ "$TEST_WRITE_FAILURE" == first-install ]]; then exit 1; fi
       fi
       exit 0 ;;
     upgrade)
       if [[ "$*" != *"--dry-run=server"* ]]; then
+        if [[ "$*" == *"bootstrap.databaseOnly=true"* ]]; then
+          [[ "$TEST_WRITE_FAILURE" == first-install && "$4" == --install &&
+            "$*" == *"--atomic --wait --timeout 10m --history-max 10"* &&
+            "$*" != *"deploymentPreflightResults"* ]] || exit 95
+          echo first-install-database >> ${events}
+          exit 0
+        fi
         echo helm-upgrade >> ${events}
         [[ "$*" == *"-n $EXPECT_HISTORY_NAMESPACE"*"--atomic --wait --timeout 120m --history-max 10"* ]] || exit 95
         [[ "$*" == *"--set-file deploymentPreflightResults="* ]] || exit 95
@@ -15914,7 +16091,29 @@ test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Veri
 			"matched",
 			"nonzero",
 			"mismatch",
-			...(!scoped ? [...imageFailures.keys(), "approval", "unknown"] : []),
+			...(!scoped
+				? [
+						...imageFailures.keys(),
+						"approval",
+						"unknown",
+						"first-install",
+						"agent",
+						"managed",
+						"managed-unknown",
+						"prewarm",
+						"app-drift",
+						"helm-drift",
+						"scratch-drift",
+						"tool-drift",
+						"joint-drift",
+						"joint-sql-drift",
+						"executor-directory-drift",
+						"material-drift",
+						"app-decoy",
+						"executor-drift",
+						"executor-missing-drift",
+					]
+				: []),
 		]) {
 			await t.test(`${mode} ${uid}`, (subtest) => {
 				const h = harness({
@@ -15998,6 +16197,61 @@ if [[ -f ${applied} ]]; then
 fi`,
 				);
 				stubSelectedProductionWrite(h, privateRoot, observed);
+				const appDecoyMarker = join(h.root, "app-prewarm-executed");
+				const appPrewarm = join(
+					h.root,
+					"app-source-fixture/deploy/ack/prewarm-rollout-caches.ts",
+				);
+				if (uid === "app-decoy") {
+					writeFileSync(
+						appPrewarm,
+						`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(appDecoyMarker)}, "synthetic App prewarm executed"); process.exitCode = 95;`,
+					);
+				} else {
+					assert.ok(!existsSync(appPrewarm));
+				}
+
+				const gateSource = readFileSync(observed.gate, "utf8");
+				writeFileSync(
+					observed.gate,
+					(
+						'import { rmSync as rmDispatchTool, cpSync as copyDispatch, renameSync as moveDispatch } from "node:fs";' +
+						String.fromCharCode(10) +
+						gateSource
+					).replace(
+						'event("write approval");',
+						`event("write approval");
+if (process.env.TEST_WRITE_FAILURE === "app-drift")
+  writeFileSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/deploy/ack/chart/Chart.yaml",
+    readFileSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/deploy/ack/chart/Chart.yaml", "utf8") + "# changed after approval" + String.fromCharCode(10));
+if (process.env.TEST_WRITE_FAILURE === "material-drift")
+  writeFileSync(new URL("../.secrets/prod/material/fixture-pull.json", import.meta.url), "changed synthetic Registry material");
+if (process.env.TEST_WRITE_FAILURE === "executor-drift")
+  writeFileSync(process.env.GITHUB_WORKSPACE + "/deploy/ack/prewarm-rollout-caches.ts", "throw new Error('synthetic executor drift');");
+if (process.env.TEST_WRITE_FAILURE === "executor-directory-drift") {
+  const workspace = process.env.GITHUB_WORKSPACE;
+  moveDispatch(workspace, workspace + "-original");
+  copyDispatch(workspace + "-original", workspace, { recursive: true });
+}
+if (process.env.TEST_WRITE_FAILURE === "executor-missing-drift")
+  rmDispatchTool(process.env.GITHUB_WORKSPACE + "/deploy/ack/prewarm-rollout-caches.ts");
+if (["tool-drift", "joint-drift"].includes(process.env.TEST_WRITE_FAILURE)) {
+  writeFileSync(process.env.RUNNER_TEMP + "/executor-index-changed", "");
+  if (process.env.TEST_WRITE_FAILURE === "joint-drift") {
+    const path = process.env.RUNNER_TEMP + "/executor-commit.json";
+    const receipt = JSON.parse(readFileSync(path, "utf8"));
+    receipt.tree.sha = "a".repeat(40);
+    writeFileSync(path, JSON.stringify(receipt));
+  }
+}
+if (process.env.TEST_WRITE_FAILURE === "helm-drift")
+  writeFileSync(new URL("../values-prod.yaml", import.meta.url), "{}");
+if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
+  writeFileSync(process.argv[process.argv.indexOf("--rendered") + 1], "# changed after approval");
+`,
+					),
+				);
+
 				const env = {
 					DEPLOY_COMMAND: "deploy",
 					PRODUCTION_DEPLOY_IDENTITY: scoped ? mode : "",
@@ -16018,19 +16272,29 @@ fi`,
 				const release = h.output().match(/^release_identity=(.*)$/mu)?.[1];
 				assert.ok(release);
 				observed.clear();
-				const success = uid === "matched";
+				const success = [
+					"matched",
+					"first-install",
+					"managed",
+					"app-decoy",
+				].includes(uid);
+				const status = h.run("apply", {
+					...env,
+					...deployApply,
+					...h.uploadAdministratorPlan(),
+					PLANNED_RELEASE: release,
+					PLANNED_DEPLOY_IDENTITY: mode,
+					PLANNED_REASONS: reasons.join(","),
+					...(reasons.length > 0 && { APPROVAL_RESULT: "success" }),
+					TEST_POST_DEPLOY_UID: uid,
+					TEST_WRITE_FAILURE: uid,
+				});
+				assert.ok(
+					!existsSync(appDecoyMarker),
+					"the selected App prewarm decoy ran",
+				);
 				assert.equal(
-					h.run("apply", {
-						...env,
-						...deployApply,
-						...h.uploadAdministratorPlan(),
-						PLANNED_RELEASE: release,
-						PLANNED_DEPLOY_IDENTITY: mode,
-						PLANNED_REASONS: reasons.join(","),
-						...(reasons.length > 0 && { APPROVAL_RESULT: "success" }),
-						TEST_POST_DEPLOY_UID: uid,
-						TEST_WRITE_FAILURE: uid,
-					}),
+					status,
 					success ? 0 : 1,
 					`${h.stderr()}\n${observed.events().join("\n")}\n${JSON.stringify(h.receipt().steps.at(-1))}`,
 				);
@@ -16038,6 +16302,99 @@ fi`,
 				assert.equal(receipt.revisionBefore, 112);
 				const eventsDuringApply = observed.events();
 				const imageFailure = imageFailures.get(uid);
+				const actionFailure = {
+					"managed-unknown": [
+						"SINGLE_AGENT_RELEASE_KUBECTL_FAILED",
+						"single-agent-revoke",
+						1,
+					],
+					agent: [
+						"SINGLE_AGENT_RELEASE_HELM_FAILED",
+						"single-agent-current",
+						1,
+					],
+					prewarm: ["PREWARM_CACHE_READ_FAILED", "prewarm-cache", 2],
+					"app-drift": [
+						"DEPLOY_PRODUCTION_RENDER_APP_CHANGED",
+						"write approval",
+						1,
+					],
+					"helm-drift": [
+						"DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED",
+						"write approval",
+						1,
+					],
+					"scratch-drift": [
+						"DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED",
+						"write approval",
+						1,
+					],
+					"tool-drift": ["DEPLOY_EXECUTOR_SOURCE_INVALID", "write approval", 1],
+					"joint-sql-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"single-agent-current",
+						1,
+					],
+					"executor-directory-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"joint-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"executor-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"executor-missing-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"material-drift": [
+						"DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED",
+						"write approval",
+						1,
+					],
+				}[uid];
+				if (actionFailure) {
+					const [code, event, status] = actionFailure;
+					assert.equal(receipt.revisionAfter, 112);
+					assert.equal(eventsDuringApply.at(-1), event);
+					assert.equal(
+						eventsDuringApply.filter((row) => row === event).length,
+						1,
+					);
+					assert.equal(receipt.steps.at(-1).name, "deploy");
+					assert.equal(receipt.steps.at(-1).exitCode, status);
+					if (uid.endsWith("-drift"))
+						assert.match(receipt.error, new RegExp(code, "u"));
+					else assert.deepEqual(receipt.steps.at(-1).errorCodes, [code]);
+					assert.ok(!eventsDuringApply.includes("helm-upgrade"));
+					if (uid.endsWith("-drift")) {
+						for (const event of [
+							"single-agent-revoke",
+							"registry",
+							"prewarm",
+							"prewarm-cache",
+						])
+							assert.ok(!eventsDuringApply.includes(event));
+					}
+					assert.ok(!eventsDuringApply.includes("single-agent-publish"));
+					assert.deepEqual(h.verifyReads(), []);
+					const log = gunzipSync(
+						Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+					).toString();
+					assert.doesNotMatch(
+						log + statusPublicOutput(h),
+						/private-(?:agent|prewarm)-fixture[^ ]*\.invalid/u,
+					);
+					return;
+				}
 				if (imageFailure || uid === "approval" || uid === "unknown") {
 					assert.deepEqual(h.calls(), []);
 					assert.deepEqual(h.verifyReads(), []);
@@ -16105,32 +16462,41 @@ fi`,
 				assert.deepEqual(
 					eventsDuringApply.slice(
 						eventsDuringApply.indexOf("capacity before write"),
-						eventsDuringApply.lastIndexOf("single-agent publish") + 1,
+						eventsDuringApply.lastIndexOf("single-agent-publish") + 1,
 					),
 					[
 						"capacity before write",
 						"helm-list",
-						"atomic-history",
-						"atomic-manifest",
-						"network upgrade",
-						"network atomic-recovery",
-						"single-agent check",
+						...(uid === "first-install"
+							? ["network upgrade"]
+							: [
+									"atomic-history",
+									"atomic-manifest",
+									"network upgrade",
+									"network atomic-recovery",
+								]),
 						"helm-list",
-						"current-values",
+						...(uid === "first-install" ? [] : ["current-values"]),
 						"plan-publication",
 						"check-publication",
 						"write approval",
-						"single-agent prepare",
+						...(uid === "first-install"
+							? []
+							: ["single-agent-history", "single-agent-current"]),
+						...(uid === "managed" ? ["single-agent-revoke"] : []),
 						"registry",
 						...(scoped ? [] : ["installed"]),
+						...(uid === "first-install" ? ["first-install-database"] : []),
 						"prewarm",
+						"prewarm-cache",
+						"prewarm-cache",
 						"helm-upgrade",
 						"helm-test",
 						"publication-status",
 						"deployed-values",
 						"verify-publication",
 						"activate-publication",
-						"single-agent publish",
+						"single-agent-publish",
 					],
 				);
 				assert.deepEqual(
@@ -16163,6 +16529,15 @@ fi`,
 					statusPublicOutput(h),
 					/post-deploy-fixture\.invalid|synthetic-verify-artifact/u,
 				);
+				if (uid === "managed") {
+					const log = gunzipSync(
+						Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+					).toString();
+					assert.doesNotMatch(
+						log + statusPublicOutput(h),
+						/private-agent-fixture|fixture-password/u,
+					);
+				}
 				if (uid === "nonzero") {
 					const log = gunzipSync(
 						Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
@@ -16188,6 +16563,7 @@ test("#5069 ordinary Apply runs protected current and retained preflight on veri
 	});
 	t.after(h.cleanup);
 	const root = configureSelectedProductionRender(h);
+	addFixtureRegistrySecret(h, root);
 	const consumer = join(root, "deploy.sh");
 	writeFileSync(
 		consumer,
@@ -16248,11 +16624,24 @@ if (probeArgs.includes("--approval-file")) {
   }
 }`,
 	);
-	writeFileSync(
-		join(scripts, "bootstrap-registry-pull.mjs"),
-		`${instrumentation}
-if (probeArgs.length !== 3 || !probeArgs[0].endsWith("/environments/prod/lane.json") || probeArgs[2] !== process.env.KUBECONFIG) process.exit(94);
-observe("bootstrap", probeArgs[1]);`,
+	rmSync(join(scripts, "bootstrap-registry-pull.mjs"), { force: true });
+	observed.inject(
+		"kubectl",
+		`
+if [[ "$*" == *"get secret fixture-pull -n agent-infra --ignore-not-found"* ]]; then
+  [[ "$1" == --kubeconfig && "$2" == "$KUBECONFIG" && "$3" == --request-timeout=30s ]] || exit 95
+  ${JSON.stringify(process.execPath)} --input-type=module -e '
+import { appendFileSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+const file = process.argv[1];
+const newline = String.fromCharCode(10);
+const [phase, manifest] = JSON.parse(readFileSync(file, "utf8").trimEnd().split(newline).at(-1));
+if (phase !== "approval") process.exit(95);
+const observed = ["bootstrap", manifest, createHash("sha256").update(readFileSync(manifest)).digest("hex"), statSync(manifest).mode & 0o777];
+appendFileSync(file, JSON.stringify(observed) + newline);' ${JSON.stringify(stages)} || exit $?
+  printf 'kubernetes.io/dockerconfigjson|Helm|agent-infra|agent-infra'
+  exit 0
+fi`,
 	);
 	prepend(
 		"template-preflight.mjs",

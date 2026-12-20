@@ -406,7 +406,7 @@ test("an unknown grant result is neither retried nor treated as success", (t) =>
 
 test("unimplemented commands and malformed deployment root options have no side effects", (t) => {
 	for (const [command, options] of [
-		["status", []],
+		["secrets", []],
 		["constructor", []],
 		[
 			"production-read",

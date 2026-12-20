@@ -1,8 +1,16 @@
 # 交互式验收的只读输入
 
-受保护调用方把部署根、已选环境、已核验的 App checkout、原命令参数和环境变量交给
-`readAcceptanceInputs`。模块要求 `--env` 与已选环境相符，只从该根读取对应的 values、模板配置和
-部署身份记录。部署文件须为原位普通文件。已存在的身份记录若含 `origin`，必须与本次 HTTPS 源一致。
+受保护的正式调用方把部署根、已选环境、原命令参数和环境变量交给 `readAcceptanceInputs`，
+并启用 `sourceSelection`。若 p2–p5 或生产实际需要浏览器，通过 `sourceSelection.browser`
+传入独立核验的浏览器工作树与完整提交。p1 使用受保护 main 的派单工作区，并核对同一通用 chart、
+完整 HEAD 和干净工作树。无需浏览器的兼容路径可省略浏览器位置。原直接传 `worktree` 的调用契约保留。
+
+模块要求 `--env` 与已选环境相符，只从该根读取对应 values、模板配置和部署身份记录。
+已有身份记录若包含 `origin`，必须与本次 HTTPS 源一致。只在显式绑定且无需停止 Agent 时核定
+`source.bindingSourceSha`。已指定发布文件时从发布的 source 获取，文件错误即拒绝。
+没有发布文件时才读取所选环境旧 lane 的 source。p1 的派单提交可以与发布提交不同。
+调用方应在登录及授权写入前调用 `source.verifyCurrent()`，复查选定的 values、工作树和绑定来源。
+验收编排仍由当前受保护执行器运行。
 
 `selection` 保留四模板默认值、模板子集、文件及 Skill、浏览器、保留、仅停止和显式绑定的参数。
 正式运行使用该选择与 `relayKey`，模型配置由模板会话消费。功能验收仍使用 Codex 的模型配置。
