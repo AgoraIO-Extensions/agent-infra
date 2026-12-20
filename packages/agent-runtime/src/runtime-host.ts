@@ -2138,7 +2138,9 @@ export class RuntimeHost {
 						return evidence;
 					};
 					const store = this.options.store;
-					const business: RuntimeNativeMetadataReadContextV1 = {
+					const business: NonNullable<
+						RuntimeDriverExecutionContextV1["nativeCommand"]
+					> = {
 						nativeSessionRef,
 						allowUnboundExecution: true,
 						resumeForInvocation: true,
@@ -2148,6 +2150,13 @@ export class RuntimeHost {
 						},
 						assertCurrent: assertBusiness,
 						revalidate: async () => assertBusiness(),
+						hasPreparedStop: () =>
+							!this.closed &&
+							store.hasPreparedNativeCommandStop(
+								pinnedScope,
+								request.hostSessionRef,
+								nativeSessionRef,
+							),
 					};
 					const dispatched = await this.dispatch(
 						prepared.session.hostSessionRef,

@@ -150,6 +150,8 @@ it.each([
 	["completed", true, "stop", true, "idle"],
 	["failed", true, "error", true, "idle"],
 	["interrupted", true, "aborted", true, "idle"],
+	["completed", true, "stop", true, "slow text"],
+	["failed", true, "error", true, "sdk failure"],
 	["completed", true, undefined, true, "wrong turn"],
 	["completed", true, undefined, true, "wrong epoch"],
 	["completed", true, undefined, true, "wrong thread"],
@@ -159,7 +161,7 @@ it.each([
 	["failed", true, "error", false, undefined],
 	[undefined, false, undefined, false, undefined],
 ] as const)(
-	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s)",
+	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s, SDK page %s)",
 	async (terminal, accepted, stopReason, stopped, stopPageState) => {
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-skill";
@@ -179,7 +181,10 @@ it.each([
 		const binding = Promise.withResolvers<typeof original | undefined>();
 		const nativeTerminal = Promise.withResolvers<typeof terminal>();
 		const submitted = Promise.withResolvers<void>();
-		const update = vi.fn();
+		const update = vi.fn(async () => {
+			if (stopPageState === "slow text")
+				await new Promise<void>((resolve) => setTimeout(resolve, 2120));
+		});
 		const recordNativeAcceptance = vi.fn();
 		const markUnknown = vi.fn();
 		const cancel = vi.fn(async () => {});
@@ -188,7 +193,9 @@ it.each([
 		const stopPage = Promise.withResolvers<void>();
 		const invalidStopPage = stopped && stopReason === undefined;
 		const interruptExpected =
-			stopped && !invalidStopPage && stopPageState !== "idle";
+			stopped &&
+			!invalidStopPage &&
+			(!stopPageState || stopPageState === "active");
 		let nextPageIsStop = false;
 		let terminalSent = false;
 		const cancelCodexModelTurn = vi.fn(() => drain.promise);
@@ -281,7 +288,10 @@ it.each([
 										: thread,
 							},
 							status:
-								stopping && stopPageState === "not idle" ? "error" : "idle",
+								stopPageState === "sdk failure" ||
+								(stopping && stopPageState === "not idle")
+									? "error"
+									: "idle",
 							activeTurn:
 								stopping && stopPageState === "absent active"
 									? undefined
@@ -299,10 +309,27 @@ it.each([
 						entries: [
 							user,
 							...(stopping && stopPageState === "duplicate" ? [user] : []),
-							{
-								turnId,
-								item: { type: "assistant_message", text: "fixture answer" },
-							},
+							...(stopPageState === "slow text" && !terminalSent
+								? []
+								: [
+										{
+											turnId,
+											item: {
+												type: "assistant_message",
+												text: "fixture answer",
+											},
+										},
+									]),
+							...(stopPageState === "sdk failure"
+								? [
+										{
+											item: {
+												type: "assistant_message",
+												text: "unbound diagnosis",
+											},
+										},
+									]
+								: []),
 						],
 					};
 				},
@@ -557,7 +584,13 @@ it.each([
 	["after ACK", "completed", "stop"],
 	["after ACK", "failed", "error"],
 	["drain failed", "interrupted", undefined],
+	["slow drain", "interrupted", "aborted"],
 	["no stop", "interrupted", undefined],
+	["prepared stop", "completed", "stop"],
+	["prepared stop", "failed", "error"],
+	["prepared stop", "interrupted", "aborted"],
+	["prepared stop after observation window", "interrupted", "aborted"],
+	["prepared stop with no dispatch", "completed", undefined],
 	["wrong epoch", "interrupted", undefined],
 	["pending timeline", "completed", "stop"],
 	["pending timeline", "failed", "error"],
@@ -591,6 +624,8 @@ it.each([
 		const stopPage = Promise.withResolvers<void>();
 		const pendingTimeline = timing.startsWith("pending");
 		const cancelCodexModelTurn = vi.fn(async () => {
+			if (timing === "slow drain")
+				await new Promise<void>((resolve) => setTimeout(resolve, 2120));
 			if (timing === "drain failed")
 				throw new Error("RUNTIME_MODEL_DRAIN_FAILED");
 		});
@@ -598,6 +633,7 @@ it.each([
 		let submitted = false;
 		let modelPermit: PaseoCodexCompactModelPermit | undefined;
 		const close = vi.fn(async () => {});
+		const commandLifetime = new AbortController();
 		const cancel = vi.fn(async () => {
 			canceled.resolve();
 			await ack.promise;
@@ -698,9 +734,13 @@ it.each([
 			const pending = native.compact?.(
 				options as never,
 				{
-					signal: AbortSignal.timeout(5000),
+					signal: AbortSignal.any([
+						AbortSignal.timeout(5000),
+						commandLifetime.signal,
+					]),
 					assertCurrent,
 					revalidate: vi.fn(),
+					hasPreparedStop: () => revoked && timing.startsWith("prepared stop"),
 				} as never,
 				() => {},
 				{
@@ -722,7 +762,11 @@ it.each([
 			expect(() => modelPermit?.assertCurrent()).toThrow(
 				"RUNTIME_AUTHORIZATION_DENIED",
 			);
-			if (timing === "no stop" || timing === "wrong epoch") {
+			if (
+				timing === "no stop" ||
+				timing === "wrong epoch" ||
+				timing === "prepared stop with no dispatch"
+			) {
 				if (timing === "wrong epoch") {
 					await expect(native.cancel()).rejects.toThrow(
 						"RUNTIME_ACCEPTANCE_UNKNOWN",
@@ -730,7 +774,22 @@ it.each([
 					expect(cancel).not.toHaveBeenCalled();
 				}
 				interrupted.resolve(terminal);
+				if (timing === "prepared stop with no dispatch") {
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					commandLifetime.abort();
+				}
 			} else {
+				if (timing.startsWith("prepared stop")) {
+					interrupted.resolve(terminal);
+					await new Promise<void>((resolve) =>
+						setTimeout(
+							resolve,
+							timing === "prepared stop after observation window" ? 2120 : 5,
+						),
+					);
+					expect(options.markUnknown).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+				}
 				const stopped = native.cancel();
 				void stopped.catch(() => {});
 				if (pendingTimeline) {

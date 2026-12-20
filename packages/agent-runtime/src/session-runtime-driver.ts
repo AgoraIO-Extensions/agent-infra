@@ -51,6 +51,7 @@ import type {
 	RuntimeExternalActionAuthorizationResult,
 	RuntimeModelCredentialResolver,
 	RuntimeModelDirectory,
+	RuntimeNativeCommandAuthorityV1,
 	RuntimeNativeCommandCommandV1,
 	RuntimeNativeCommandCommandV2,
 	RuntimeNativeMetadataReadContextV1,
@@ -399,7 +400,7 @@ export interface NativeSession {
 	readonly compactRequiresReopen?: true;
 	compact?(
 		session: NativeSessionOptions,
-		authority: RuntimeNativeMetadataReadContextV1,
+		authority: RuntimeNativeCommandAuthorityV1,
 		onSubmit: () => void,
 		command?: RuntimeNativeCommandCommandV2,
 	): Promise<{ stopReason: string }>;
@@ -3196,7 +3197,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	private async executeNativeCommand(
 		file: DurableJsonFile<Session>,
 		command: RuntimeNativeCommandCommandV1 | RuntimeNativeCommandCommandV2,
-		authority?: RuntimeNativeMetadataReadContextV1,
+		authority?: RuntimeNativeCommandAuthorityV1,
 	) {
 		const before = file.read();
 		const ref = before.binding.ref;

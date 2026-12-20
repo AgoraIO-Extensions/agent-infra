@@ -99,10 +99,16 @@ type SessionInput = {
 };
 
 type CodexTurnBinding = NonNullable<Awaited<PaseoCodexSkill["binding"]>>;
-type IdleCodexSkillTurn = { epoch: string; turnId: string };
+type IdleCodexSkillTurn = {
+	epoch: string;
+	turnId: string;
+	status: "idle" | "error";
+};
 type CodexStop = {
 	binding?: CodexTurnBinding;
 	idleSkillTerminal?: PromiseWithResolvers<IdleCodexSkillTurn | undefined>;
+	controlStarted?: PromiseWithResolvers<void>;
+	terminalObserved: PromiseWithResolvers<void>;
 	control?: {
 		binding: CodexTurnBinding | undefined;
 		drained: PromiseWithResolvers<void>;
@@ -111,6 +117,8 @@ type CodexStop = {
 };
 
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
+const codexStopObservationMs = 2_000;
+const codexNativeExecutionMs = 120_000;
 
 function readIdleCodexSkillTurn(
 	page: Awaited<ReturnType<PaseoTransport["timeline"]>>,
@@ -120,15 +128,23 @@ function readIdleCodexSkillTurn(
 	if (
 		!turnId ||
 		!page.epoch ||
-		page.agent?.status !== "idle" ||
+		(page.agent?.status !== "idle" && page.agent?.status !== "error") ||
 		page.agent.activeTurn !== null ||
 		page.agent.provider !== "codex" ||
 		page.agent.persistence?.provider !== "codex" ||
 		page.agent.persistence.sessionId !== thread ||
-		page.entries.some((row) => row.turnId !== turnId)
+		page.entries.some(
+			(row) =>
+				row.turnId !== turnId &&
+				!(
+					page.agent?.status === "error" &&
+					row.turnId === undefined &&
+					row.item.type === "assistant_message"
+				),
+		)
 	)
 		return;
-	return { epoch: page.epoch, turnId };
+	return { epoch: page.epoch, turnId, status: page.agent.status };
 }
 
 function shellPhase(
@@ -283,25 +299,46 @@ export async function openPaseoNativeSession({
 		stop: CodexStop | undefined,
 		interrupt: boolean,
 	) {
+		let expired = false;
 		if (stop?.control) {
 			const { binding, drained } = stop.control;
 			drained.resolve(
-				Promise.resolve().then(() => {
-					if (!binding || !cancelCodexModelTurn) throw unknown();
-					return cancelCodexModelTurn(binding);
-				}),
+				Promise.race([
+					Promise.resolve().then(() => {
+						if (!binding || !cancelCodexModelTurn) throw unknown();
+						return cancelCodexModelTurn(binding);
+					}),
+					delay(codexNativeExecutionMs, undefined, { ref: false }).then(() => {
+						throw unknown();
+					}),
+				]),
 			);
 		}
 		try {
 			if (interrupt) await transport.cancel(id);
 		} finally {
-			// An SDK acknowledgement is not the native terminal or a model drain.
-			if (stop)
-				await Promise.race([
-					stop.settled.promise,
-					delay(2000, undefined, { ref: false }),
+			// Wait briefly for independent terminal evidence. Once seen, allow the
+			// bounded native execution window for model drain and local settlement.
+			if (
+				stop &&
+				(await Promise.race([
+					stop.terminalObserved.promise.then(() => true),
+					stop.settled.promise.then(() => false),
+					delay(codexStopObservationMs, false, { ref: false }),
+				]))
+			) {
+				const settled = await Promise.race([
+					stop.settled.promise.then(() => true),
+					delay(codexNativeExecutionMs, false, { ref: false }),
 				]);
+				if (!settled) {
+					lifetime.abort();
+					await retire();
+					expired = true;
+				}
+			}
 		}
+		if (expired) throw unknown();
 	}
 	function recordCancellationTerminal(reason: string) {
 		if (reason === "aborted" && cancellation) cancellation = "confirmed";
@@ -381,6 +418,8 @@ export async function openPaseoNativeSession({
 							throw unknown();
 						const witness = await observeCodexCompaction(thread, signal);
 						const codexStop: CodexStop = {
+							controlStarted: Promise.withResolvers<void>(),
+							terminalObserved: Promise.withResolvers<void>(),
 							settled: Promise.withResolvers<void>(),
 						};
 						const request = {
@@ -425,6 +464,21 @@ export async function openPaseoNativeSession({
 							if (!binding || !status) throw unknown();
 							// Stop revokes business authority. A matching terminal still settles
 							// the original operation through its already authorized control path.
+							codexStop.terminalObserved.resolve();
+							if (
+								!codexStop.control &&
+								codexStop.controlStarted &&
+								authority.hasPreparedStop?.()
+							) {
+								await Promise.race([
+									codexStop.controlStarted.promise,
+									delay(codexNativeExecutionMs, undefined, {
+										ref: false,
+										signal,
+									}),
+								]);
+								if (!codexStop.control) throw unknown();
+							}
 							const control = codexStop.control;
 							if (control) await control.drained.promise;
 							else assertCurrent();
@@ -930,6 +984,7 @@ export async function openPaseoNativeSession({
 			lifetime.signal.throwIfAborted();
 			cancellation = undefined;
 			const codexStop: CodexStop | undefined = skill && {
+				terminalObserved: Promise.withResolvers<void>(),
 				idleSkillTerminal: Promise.withResolvers<
 					IdleCodexSkillTurn | undefined
 				>(),
@@ -1297,6 +1352,21 @@ export async function openPaseoNativeSession({
 								]
 							: undefined
 						: observedTerminals.get(turnId);
+					if (
+						codexStop?.binding &&
+						status &&
+						(status !== "stop" || hasConfirmedModelTurn())
+					) {
+						codexStop.terminalObserved.resolve();
+						const idle = readIdleCodexSkillTurn(
+							page,
+							codexStop.binding.thread,
+							turnId,
+						);
+						codexStop.idleSkillTerminal?.resolve(
+							idle?.status === "error" && status !== "error" ? undefined : idle,
+						);
+					}
 					if (page.agent?.provider === "codex") {
 						for (const row of page.entries) {
 							const shell = readShell(row, turnId);
@@ -1384,10 +1454,6 @@ export async function openPaseoNativeSession({
 						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
-						if (codexStop?.binding)
-							codexStop.idleSkillTerminal?.resolve(
-								readIdleCodexSkillTurn(page, codexStop.binding.thread, turnId),
-							);
 						if (codexStop?.control) {
 							await codexStop.control.drained.promise;
 							signal.throwIfAborted();
@@ -1477,6 +1543,7 @@ export async function openPaseoNativeSession({
 			};
 			if (stop && control) {
 				stop.control = control;
+				stop.controlStarted?.resolve();
 				void control.drained.promise.catch(() => {});
 			}
 			const isCompact = operation.text === "/compact";
@@ -1530,12 +1597,13 @@ export async function openPaseoNativeSession({
 					if (!idle) throw unknown();
 					const terminal = await Promise.race([
 						stop.idleSkillTerminal.promise,
-						delay(2000, undefined, { ref: false }),
+						delay(codexStopObservationMs, undefined, { ref: false }),
 					]);
 					if (
 						active !== operation ||
 						terminal?.epoch !== idle.epoch ||
-						terminal.turnId !== idle.turnId
+						terminal.turnId !== idle.turnId ||
+						terminal.status !== idle.status
 					)
 						throw unknown();
 					interrupt = false;
