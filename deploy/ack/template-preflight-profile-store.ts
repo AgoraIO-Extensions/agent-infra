@@ -51,7 +51,7 @@ const templates = new Set(["codex", "claude", "opencode", "pi"]);
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const jsonBytes = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + "\n");
 const json = (value: Uint8Array) => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(value));
-const fixed = new Set(["CAPACITY_PROFILES_INVALID", "CAPACITY_EVIDENCE_HASH_INVALID", "CAPACITY_EVIDENCE_CONFLICT",
+const fixed = new Set(["DEPLOYMENT_JSON_INVALID", "CAPACITY_PROFILES_INVALID", "CAPACITY_EVIDENCE_HASH_INVALID", "CAPACITY_EVIDENCE_CONFLICT",
 	"PREFLIGHT_RESULT_FILE_INVALID", "PREFLIGHT_PROFILE_STORE_CHANGED", "PREFLIGHT_PROFILE_BATCH_INVALID",
 	"TEMPLATE_CAPACITY_RECEIPT_MISMATCH", "TEMPLATE_VALIDATION_REJECTED", "TEMPLATE_VALIDATION_ADOPTION_EXPIRED",
 	"RETAINED_SDK_CAPACITY_INPUT_DRIFT", "RETAINED_SDK_CAPACITY_AMBIGUOUS"]);

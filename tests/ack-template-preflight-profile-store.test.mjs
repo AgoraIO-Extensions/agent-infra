@@ -444,6 +444,12 @@ test("immutable evidence, paths and legacy duplicate inputs cannot be overwritte
 	record(f.root, f.key, duplicate);
 	await assert.rejects(storeRetained(f, row), /CAPACITY_PROFILES_INVALID/u);
 	assert.deepEqual(document(f), duplicate);
+	const malformed = Buffer.from("synthetic invalid JSON");
+	record(f.root, f.key, malformed);
+	await assert.rejects(storeRetained(f, row), {
+		message: "DEPLOYMENT_JSON_INVALID",
+	});
+	assert.deepEqual(document(f), malformed);
 });
 
 test("a current batch rejects a changed adoption handoff and an expired candidate before writing", async (t) => {
