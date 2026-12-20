@@ -1,0 +1,19 @@
+{{- if eq .Values.role "client" }}
+{{- range $version, $name := .Values.client.runner.selectors }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $.Values.client.runner.namespace | quote }}
+immutable: true
+data:
+{{- if eq $version "curl" }}
+  curl: |
+{{ tpl ($.Files.Get "files/curl.sh") $ | indent 4 }}
+{{- else }}
+  git: |
+{{ tpl ($.Files.Get "files/git.py") (dict "Values" $.Values "Release" $.Release "Template" $.Template "version" $version) | indent 4 }}
+{{- end }}
+{{- end }}
+{{- end }}

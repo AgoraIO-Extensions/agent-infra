@@ -1,0 +1,35 @@
+role: client
+release: sample
+namespace: sample-client
+replicas: 2
+host: gateway.example.invalid
+path: /sample-path
+servicePort: 18081
+image: registry.example.invalid/client@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+podAnnotation:
+  key: example.invalid/runtime
+  value: sample
+client:
+  secret: example-client-identity
+  podLabel: example.invalid/worker
+  clusterDomain: example.invalid
+  policyPort: 19000
+  channels:
+    - {name: stream-a, port: 18082}
+    - {name: stream-b, port: 18083}
+  runner:
+    namespace: sample-runners
+    policy: sample-runner-egress
+    label:
+      key: example.invalid/runner
+      value: test
+    clientAlias: LOCAL
+    egressAlias: REMOTE
+    repository: example/project
+    artifactJob: sample-objects
+    hintPrefix: .sample-fetch-
+    selectors:
+      curl: sample-curl
+      gitV1: sample-git-first
+      gitV2: sample-git-second
+      gitV3: sample-git-third
