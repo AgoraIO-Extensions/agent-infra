@@ -194,6 +194,16 @@ test("uses only the verified original OIDC Owner and selected identity and origi
 	const before = readFileSync(file);
 	for (const owner of rejected) assert.throws(() => bind(owner), unverified);
 	assert.deepEqual(readFileSync(file), before);
+	for (const malformed of [undefined, null, "", "contains whitespace"]) {
+		assert.throws(
+			() =>
+				prepareAcceptanceIdentityBinding({
+					...options,
+					expectedUserId: malformed,
+				}),
+			target,
+		);
+	}
 	assert.throws(
 		() =>
 			prepareAcceptanceIdentityBinding({ ...options, environment: "../other" }),
