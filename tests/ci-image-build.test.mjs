@@ -9,8 +9,8 @@ import {
 } from "../deploy/release/ci-image-build.mjs";
 import { paseoStdioBuildImageIds } from "../deploy/release/ci-paseo-file-probe.mjs";
 import {
-	passedStdioTests,
 	paseoDaemonRunArgs,
+	passedStdioTests,
 } from "../deploy/runtime/paseo/verify-stdio-images.mjs";
 
 test("Paseo daemon tests retain isolation flags on both sides of entrypoint", () => {

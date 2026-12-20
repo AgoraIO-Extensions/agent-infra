@@ -81,12 +81,12 @@ import {
 	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
 import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
+import { PiCompanionNotReady } from "./paseo-pod.js";
 import {
 	type PaseoProviderSessionBinding,
 	type PaseoProviderSessionV1,
 	PaseoProviderSessionV1Schema,
 } from "./paseo-provider-session.js";
-import { PiCompanionNotReady } from "./paseo-pod.js";
 import { isPaseoSubmissionConflict } from "./paseo-transport-error.js";
 import {
 	type RuntimeOriginalExecutionRef,

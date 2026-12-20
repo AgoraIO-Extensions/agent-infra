@@ -10,11 +10,11 @@ import { GenericAcpRuntimeDriver } from "./acp-runtime-driver.js";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
 import * as openCode from "./opencode-installation.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
+import * as pod from "./paseo-pod.js";
 import type {
 	PaseoProviderSessionBinding,
 	PaseoProviderSessionV1,
 } from "./paseo-provider-session.js";
-import * as pod from "./paseo-pod.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
 import { PaseoTransport } from "./paseo-transport.js";
 import { PiRuntimeDriver } from "./pi-runtime-driver.js";

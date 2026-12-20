@@ -8,6 +8,7 @@ import {
 	configurePaseoCodex,
 	type PaseoCodexRuntimeOptions,
 } from "./paseo-codex-runtime.js";
+import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
 import {
 	openPaseoSessionDriver,
 	type PaseoDriverProfile,
@@ -57,6 +58,7 @@ export async function openPaseoRuntime(
 		const candidate = executableCandidate.safeParse(options.stdioCandidate);
 		if (!candidate.success || candidate.data.provider !== template)
 			throw new Error("RUNTIME_CONFIGURATION_INVALID");
+		await verifyPaseoFixedSkill(template, candidate.data.sourceCommit);
 	}
 	// A candidate requires its own verified explicit Skill source. Do not
 	// preload Skills from the original SDK path through a provider bootstrap.
