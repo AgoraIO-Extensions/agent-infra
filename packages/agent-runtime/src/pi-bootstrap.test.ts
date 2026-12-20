@@ -170,9 +170,10 @@ async function verifyTextOnlyPiSdk(candidate: boolean) {
 			);
 			expect(factory).not.toHaveBeenCalled();
 		}
-		verifyFixed.mockResolvedValueOnce(
-			{} as Awaited<ReturnType<typeof fixedSkill.verifyPaseoFixedSkill>>,
-		);
+		verifyFixed.mockResolvedValueOnce({
+			template: "pi",
+			sourceRevision: "1".repeat(40),
+		} as Awaited<ReturnType<typeof fixedSkill.verifyPaseoFixedSkill>>);
 		const runtime = await openPaseoRuntime("pi", options);
 		if (candidate)
 			expect(verifyFixed.mock.calls).toEqual([

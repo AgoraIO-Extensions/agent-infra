@@ -152,6 +152,7 @@ it.each([
 	async (terminal, accepted, stopReason) => {
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-skill";
+		const expiresAt = Date.now() + 30000;
 		const selection = {
 			name: "connection-result",
 			path: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
