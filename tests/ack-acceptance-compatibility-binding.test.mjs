@@ -26,34 +26,42 @@ import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
 import { createAcceptanceOwner } from "../deploy/ack/acceptance-owner.ts";
 import { runAcceptance } from "../deploy/ack/acceptance-run.ts";
 
-const materials = execFileSync(
-	"openssl",
-	[
-		"req",
-		"-new",
-		"-x509",
-		"-newkey",
-		"ec",
-		"-pkeyopt",
-		"ec_paramgen_curve:P-256",
-		"-nodes",
-		"-keyout",
-		"/dev/stdout",
-		"-days",
-		"1",
-		"-subj",
-		"/CN=127.0.0.1",
-		"-addext",
-		"subjectAltName=IP:127.0.0.1",
-	],
-	{
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-	},
-);
-const start = materials.indexOf("-----BEGIN CERTIFICATE-----");
-const key = materials.slice(0, start);
-const cert = materials.slice(start);
+function loopbackTlsMaterials() {
+	const directory = mkdtempSync(join(tmpdir(), "compatibility-binding-tls-"));
+	try {
+		const keyFile = join(directory, "key.pem");
+		const certFile = join(directory, "cert.pem");
+		execFileSync(
+			"openssl",
+			[
+				"req",
+				"-new",
+				"-x509",
+				"-newkey",
+				"ec",
+				"-pkeyopt",
+				"ec_paramgen_curve:P-256",
+				"-nodes",
+				"-keyout",
+				keyFile,
+				"-out",
+				certFile,
+				"-days",
+				"1",
+				"-subj",
+				"/CN=127.0.0.1",
+				"-addext",
+				"subjectAltName=IP:127.0.0.1",
+			],
+			{ stdio: "ignore" },
+		);
+		return { key: readFileSync(keyFile), cert: readFileSync(certFile, "utf8") };
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+const { key, cert } = loopbackTlsMaterials();
 const authorities = getCACertificates("default");
 before(() => setDefaultCACertificates([...authorities, cert]));
 after(() => setDefaultCACertificates(authorities));
