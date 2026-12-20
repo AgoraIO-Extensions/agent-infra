@@ -54,6 +54,8 @@ fi
 unset encoded
 
 work=$(mktemp -d)
+# The parent can poll before the background shell opens its redirection.
+: >"$work/forward"
 kubectl --kubeconfig "$AGENT_INFRA_KUBECONFIG" -n "$namespace" port-forward --address 127.0.0.1 pod/owner :7900 >"$work/forward" 2>/dev/null &
 forward=$!
 forwarding='^Forwarding from 127[.]0[.]0[.]1:([1-9][0-9]{0,4}) -> 7900$'

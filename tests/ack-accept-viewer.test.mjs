@@ -20,6 +20,20 @@ kill() {
   if [[ $1 != -0 ]]; then note cleanup; fi
   builtin kill "$@"
 }
+record_forward_prelaunch() {
+  if [[ $BASH_SUBSHELL == 0 && $1 == kubectl*'port-forward --address 127.0.0.1'* ]]; then
+    local target=$work/forward
+    if [[ -f $target && ! -s $target && $(ls -ld -- "$target" 2>/dev/null) == -rw-------* ]]; then
+      note private-file-before-launch
+    else
+      note missing-file-before-launch
+    fi
+  fi
+}
+if [[ $CASE == startup-race ]]; then
+  # Observe the parent before it starts the background command or any of its redirections.
+  trap 'record_forward_prelaunch "$BASH_COMMAND"' DEBUG
+fi
 kubectl() {
   if [[ $# -lt 5 || $1 != --kubeconfig || $2 != "$SYNTHETIC_CONFIG" ]]; then note wrong-identity; return 1; fi
   shift 2
@@ -176,6 +190,21 @@ const success = ["material", "decode", "local", "open", "closed", "cleanup"];
 const queries = Array.from({ length: 300 }, () => "material");
 const cases = [
 	["good", defaultArgs, 0, success, true],
+	[
+		"startup-race",
+		defaultArgs,
+		0,
+		[
+			"material",
+			"decode",
+			"private-file-before-launch",
+			"local",
+			"open",
+			"closed",
+			"cleanup",
+		],
+		true,
+	],
 	["tty", defaultArgs, 2, [], false],
 	["tty-out", defaultArgs, 2, [], false],
 	["run", ["0", "4", "owner"], 2, [], false],
