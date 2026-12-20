@@ -16,8 +16,10 @@ p1 先取得变更标记，再用相同版本执行 reconcile。回滚和 reconc
 与其 SQL、`deploy-gate.mjs`。p1 继续用 `deployment-tools.mjs` 核对执行器来源，并调用受保护的
 `preview-slot-writer.ts`。发布计划及检查仍由受保护发布入口处理。单 Agent 兼容覆盖保留历史中的 v0.1.7 格式。
 
-生产和预览入口的配对由后续步骤接入。调用方负责原部署队列、审批授权、固定来源绑定、受保护输出和提交写入后的
-revision 读回。专用身份的只读工件描述符只可转交网络门禁。写命令返回失败或结果未知时走外层读回，避免重放写入。
+托管生产的 Plan 调用此模块的 `--check`，Apply 完成外层审批与恢复检查后调用正式回滚。批准携带
+`PLANNED_HELM_COMMIT` 和 `PLANNED_RELEASE` 所绑定的起始 revision，回滚实现会在撤权前重新检查这两项。
+专用身份的只读工件描述符只交给网络门禁。写命令返回失败或结果未知时，外层仍读回 Helm revision，不重放写入。
+预览入口的接线与单 Agent 五阶段的替换另行交付。
 
 专项位于 `tests/deploy-rollback.test.mjs` 和 `tests/deploy-rollback-preflight.test.mjs`。离线新旧对照将
 固定部署仓库的 `deploy.sh`、`scripts/deployment-release.mjs` 和 `scripts/deploy-gate.mjs` 放入仅含通用代码的临时目录，
