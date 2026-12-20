@@ -11,6 +11,8 @@ const invalidArguments = "RUNNER_INSTALL_ARGUMENTS_INVALID";
 const invalidLane = "RUNNER_INSTALL_PRODUCTION_LANE_INVALID";
 const invalidTarget = "RUNNER_INSTALL_CLUSTER_UNVERIFIED";
 const invalidIdentity = "RUNNER_INSTALL_IDENTITY_UNVERIFIED";
+const invalidKubeconfig = "RUNNER_INSTALL_KUBECONFIG_INVALID";
+const sourceChanged = "RUNNER_INSTALL_SOURCE_CHANGED";
 const accessCommands = new Map([
 	["production-read", installProductionRead],
 	["preview-status", installPreviewStatus],
@@ -33,7 +35,7 @@ function atom(value: unknown): value is string {
 async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
 	const access = accessCommands.get(command ?? "");
-	assert(command === "production-history" || command === "status" || access, invalidArguments);
+	assert(command === "production-history" || command === "status" || command === "preview-deploy" || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -55,11 +57,17 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 
 	assert(env.AGENT_INFRA_KUBECONFIG, "RUNNER_INSTALL_KUBECONFIG_REQUIRED");
 	const config = resolve(env.AGENT_INFRA_KUBECONFIG);
-	const { requireUnchanged } = protectedSource(config, "RUNNER_INSTALL_KUBECONFIG_INVALID");
-	const io = await historyInstallClient(config, env, signal, () => {
+	const kubeconfig = protectedSource(config, invalidKubeconfig);
+	const requireUnchanged = () => {
 		lane.requireUnchanged();
-		requireUnchanged();
-	});
+		kubeconfig.requireUnchanged();
+	};
+	const io = await historyInstallClient(config, env, signal, requireUnchanged);
+	const kubectl = ([timeout, ...args]: string[], input?: string) => {
+		// The bound client supplies the declared timeout.
+		assert(timeout === "--request-timeout=30s", invalidArguments);
+		return io.kubectl(args, input);
+	};
 	let report: string | undefined;
 	try {
 		const uid = await io.kubectl(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]);
@@ -82,14 +90,29 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 				return `${secret.namespace}/${secret.name}: ${detail}\n`;
 			});
 			report = [...tables, ...keys].join("");
-		} else if (access) {
-			await access({ cluster: { kubeSystemUid: clusterUid } }, {
-				kubectl([timeout, ...args], input) {
-					// The access step declares this timeout; the bound client already sets it.
-					assert(timeout === "--request-timeout=30s", invalidArguments);
-					return io.kubectl(args, input);
+		} else if (command === "preview-deploy") {
+			const { installPreviewDeployFromDeployment } = await import("./preview-deploy-installation.ts");
+			let clientSourceChanged = false;
+			await installPreviewDeployFromDeployment({ deploymentRoot: root, env }, {
+				signal,
+				protectedSource,
+				requireUnchanged() {
+					assert(!clientSourceChanged, sourceChanged);
+					requireUnchanged();
+				},
+				async kubectl(args, input) {
+					try {
+						return await kubectl(args, input);
+					} catch (error) {
+						// Referenced CA and credential files are verified inside the bound client.
+						if (error instanceof Error && (error.message === sourceChanged || error.message === invalidKubeconfig))
+							clientSourceChanged = true;
+						throw error;
+					}
 				},
 			});
+		} else if (access) {
+			await access({ cluster: { kubeSystemUid: clusterUid } }, { kubectl });
 		} else await installProductionHelmHistory(io);
 	} finally {
 		await io.close();
@@ -109,7 +132,7 @@ if (import.meta.main) {
 		report = await install(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
 		failure = error instanceof Error && (error.message === "RUNNER_CLUSTER_UID_INVALID" ||
-			/^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS|STATUS)_[A-Z_]+$/u.test(error.message))
+			/^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY)_[A-Z_]+$/u.test(error.message))
 			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
 		// Keep signal handlers active while events queued during synchronous cleanup are delivered.
