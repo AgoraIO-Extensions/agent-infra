@@ -534,7 +534,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
 			}),
 		});
-		const readAuthority = vi.fn(async () => ({
+		const authority = {
 			outcome: "found" as const,
 			authorizationRevision: "scope-a",
 			configurationRevision: deployment.configRevision + 1,
@@ -549,7 +549,12 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				platformManagedKeys: [],
 				connectionEnabled: false,
 			},
-		}));
+		};
+		const readAuthority = vi.fn(async (input?: { expiresAtMs?: number }) => {
+			if (input?.expiresAtMs !== undefined && input.expiresAtMs <= Date.now())
+				return { outcome: "unavailable" as const };
+			return authority;
+		});
 		const options: WorkloadRuntimeOptionsV1 = {
 			...f.options,
 			policy,
@@ -668,7 +673,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			schemaVersion: 3 as const,
 			agentId: deployment.agentId,
 			revision: deployment.configRevision,
-			source: (await readAuthority()).source,
+			source: authority.source,
 			modelConfiguration: {
 				catalogRevision: projection.catalogRevision,
 				defaultOptionId: projection.defaultOptionId,
@@ -717,7 +722,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 					modelCatalog: createFakeModelCatalogAdapterV1({
 						schemaVersion: 1,
 						revision: projection.catalogRevision,
-						validUntil: time + 60_000,
+						validUntil: time + 600_000,
 						endpoints: projection.options.map((option) => option.endpoint),
 					}),
 				},
@@ -865,6 +870,11 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			deployment,
 			modelProjection: plainProjection,
 		};
+		const agentPod = f.resources.get(
+			`Pod/${workloadResourceNameV1(deployment.agentId)}-0`,
+		) as V1Pod;
+		const hostPodUid = agentPod.metadata?.uid;
+		if (!hostPodUid) throw Error("Missing registered Agent Pod");
 		const oldRequest = {
 			...request,
 			conversationId: oldSandbox.sessionId,
@@ -901,6 +911,80 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				},
 			}),
 		).rejects.toMatchObject({ notSent: true });
+		let agentReady = true;
+		const agentProbe = vi.fn(async ({ baseUrl }: { baseUrl: string }) => ({
+			core:
+				baseUrl.includes(workloadResourceNameV1(deployment.agentId)) &&
+				!agentReady
+					? ("failed" as const)
+					: ("passed" as const),
+			capabilities: {},
+		}));
+		const cachedRoute = route({ ...options, probeRuntime: agentProbe });
+		if (!oldPod.metadata?.uid) throw new Error("Missing original ordinary Pod");
+		const registered = {
+			...oldRequest,
+			registeredRuntime: { hostPodUid, sessionPodUid: oldPod.metadata.uid },
+		};
+		for (const command of [
+			"turn.submit",
+			"turn.supplement",
+			"native-capability.invoke",
+			"session.status",
+		] as const) {
+			agentReady = true;
+			await expect(
+				cachedRoute({ ...registered, command }),
+			).resolves.not.toHaveProperty("originalStatusOnly");
+			await expect(
+				cachedRoute({ ...registered, command }),
+			).resolves.not.toHaveProperty("originalStatusOnly");
+			agentProbe.mockClear();
+			agentReady = false;
+			const final = cachedRoute({
+				...registered,
+				command,
+				reuseSignedReadiness: undefined,
+			});
+			if (command === "session.status")
+				await expect(final).resolves.toMatchObject({
+					originalStatusOnly: true,
+				});
+			else await expect(final).rejects.toMatchObject({ notSent: true });
+			expect
+				.soft(
+					agentProbe.mock.calls.some(([probe]) =>
+						probe.baseUrl.includes(workloadResourceNameV1(deployment.agentId)),
+					),
+				)
+				.toBe(true);
+		}
+
+		const wallClock = vi
+			.spyOn(Date, "now")
+			.mockReturnValue(identity.validUntil + 1);
+		try {
+			await expect(resolve(request)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+			for (const command of [
+				"turn.submit",
+				"execution.renew",
+				"session.status",
+			] as const) {
+				const original = await resolve({
+					...registered,
+					command,
+					reuseSignedReadiness: undefined,
+				});
+				expect(original.baseUrl).toContain(oldSandbox.resourceName);
+				expect(original).not.toHaveProperty("originalStatusOnly");
+			}
+		} finally {
+			wallClock.mockRestore();
+		}
+
 		const drain = {
 			...drainClaim({ ...f, claim: oldClaim }, oldReady),
 			sandbox: oldSandbox,
@@ -941,21 +1025,28 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			receiver({ ...options, executionCapacityProfiles: [] })(resume, signal),
 		).rejects.toMatchObject({ code: "policy" });
 		expect(f.writes).toHaveLength(writesBeforeResume);
-		const resumed = await receiver(options)(resume, signal);
-		expect(resumed).toMatchObject({
-			status: "observed",
-			resources: expect.arrayContaining([
-				expect.objectContaining({
-					kind: "PersistentVolumeClaim",
-					uid: stopped.sourceStop.retainedPVC.uid,
-				}),
-			]),
-		});
+		const resumeClock = vi
+			.spyOn(Date, "now")
+			.mockReturnValue(identity.validUntil + 1);
+		try {
+			const resumed = await receiver(options)(resume, signal);
+			expect(resumed).toMatchObject({
+				status: "observed",
+				resources: expect.arrayContaining([
+					expect.objectContaining({
+						kind: "PersistentVolumeClaim",
+						uid: stopped.sourceStop.retainedPVC.uid,
+					}),
+				]),
+			});
+		} finally {
+			resumeClock.mockRestore();
+		}
 
 		const rejectedRevisions = route({
 			...options,
 			readStandardTemplateReleaseAuthority: async () => ({
-				...(await readAuthority()),
+				...authority,
 				runtimeRevision: deployment.configRevision + 1,
 			}),
 		});
@@ -980,11 +1071,6 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				notSent: true,
 			});
 
-		const agentPod = f.resources.get(
-			`Pod/${workloadResourceNameV1(deployment.agentId)}-0`,
-		) as V1Pod;
-		const hostPodUid = agentPod.metadata?.uid;
-		if (!hostPodUid) throw Error("Missing registered Agent Pod");
 		const original = {
 			...request,
 			registeredRuntime: { hostPodUid, sessionPodUid: podUid },

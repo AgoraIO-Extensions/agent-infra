@@ -121,6 +121,7 @@ import {
 } from "./sig-core-sdk-trial.js";
 import {
 	readNamedPaseoConfigurationRevisionV1,
+	readStdioWorkloadBindingForOrdinarySessionV1,
 	workerTemplateBindingsForAgentV1,
 } from "./single-agent-template-binding.js";
 import { workloadEgressRulesV1 } from "./workload-network.js";
@@ -823,44 +824,28 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							)
 						: undefined;
 				const currentCapacity = state?.verified?.executionCapacity;
-				const currentPolicy =
-					currentCapacity &&
-					originalSessionResourcePolicy(
-						workload.policy,
-						currentCapacity.resourceConfigurationHash,
-					);
-				const selected =
-					originalCapacity &&
-					state?.verified &&
-					validateRuntimeModelProjectionV4(
-						state.verified.modelProjection,
-						state.verified.configuration,
-					).standardTemplateBinding;
+				const installedBinding =
+					originalCapacity && policy
+						? await readStdioWorkloadBindingForOrdinarySessionV1(
+								workload,
+								sandbox.agentId,
+								policy.configurationRevision,
+								originalBinding,
+							)
+						: undefined;
 				const ordinaryBusiness = Boolean(
 					originalCapacity &&
 						currentCapacity &&
-						currentPolicy &&
+						installedBinding &&
 						state?.phase === "ready" &&
 						state.agentId === input.agentId &&
 						state.sourceConfigurationRevision ===
 							policy?.configurationRevision &&
-						selected?.paseoStdioCandidate &&
-						selected.templateId === originalBinding.templateId &&
-						selected.driver === originalBinding.driver &&
-						selected.imageDigest === originalBinding.imageDigest &&
 						originalCapacity.maximumConcurrentExecutions >=
 							currentCapacity.maximumConcurrentExecutions &&
-						isWorkloadExecutionCapacityCurrentV1(
-							{ ...workload, policy: currentPolicy },
+						(await runtime.observeInstalledStdioForOrdinarySession(
 							state,
-							await readNamedPaseoConfigurationRevisionV1(
-								workload,
-								input.agentId,
-							),
-						) &&
-						(await runtime.observeForDrain(
-							state,
-							undefined,
+							installedBinding,
 							firstSend ? input.registeredRuntime?.hostPodUid : undefined,
 						)) === "healthy",
 				);
@@ -3472,12 +3457,7 @@ export function createProductionSessionSandboxReceiverV1(
 			isDeepStrictEqual(source.modelProjection, claim.modelProjection) &&
 			active?.target.agentId === claim.sandbox.agentId &&
 			active.target.runtimeRevision === policy.configurationRevision &&
-			active.target.imageDigest === deployment.imageDigest &&
-			active.target.configurationRevision ===
-				(await readNamedPaseoConfigurationRevisionV1(
-					workload,
-					claim.sandbox.agentId,
-				))
+			active.target.imageDigest === deployment.imageDigest
 		) {
 			const binding = validateRuntimeModelProjectionV4(
 				claim.modelProjection,
@@ -3488,11 +3468,15 @@ export function createProductionSessionSandboxReceiverV1(
 				binding,
 			);
 			if (
-				binding.templateId === active.target.templateId &&
-				binding.driver === active.driver &&
 				capacity &&
 				capacity.maximumConcurrentExecutions >=
-					active.capacity.maximumConcurrentExecutions
+					active.capacity.maximumConcurrentExecutions &&
+				(await readStdioWorkloadBindingForOrdinarySessionV1(
+					workload,
+					claim.sandbox.agentId,
+					policy.configurationRevision,
+					binding,
+				))
 			)
 				ordinaryBinding = binding;
 		}

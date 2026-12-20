@@ -5,6 +5,7 @@ import { validateImageRegistryAdmissionResultV1 } from "@agent-infra/contracts/w
 import type { ImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
 	type ClaudePaseoCandidateBindingV1,
+	installedPaseoStdioModelBindingV1,
 	type PaseoStdioCandidateBindingV1,
 	parseAdoptedTemplateValidationV2,
 	resolveClaudePaseoCandidateModelBindingV1,
@@ -249,6 +250,39 @@ export async function readNamedPaseoConfigurationRevisionV1(
 		// An unreadable current revision closes new candidate use.
 	}
 	return undefined;
+}
+
+/** Read the current ordinary Runtime and the overlay already installed on its Agent Pod. */
+export async function readStdioWorkloadBindingForOrdinarySessionV1(
+	source: WorkerTemplateBindingSourceV1,
+	agentId: string,
+	runtimeRevision: number,
+	ordinary: StandardTemplateModelBindingV1,
+) {
+	const active = source.paseoStdioCandidate;
+	if (
+		active?.target.agentId !== agentId ||
+		active.target.runtimeRevision !== runtimeRevision ||
+		!/^agent-infra-preview-p[2-5]$/u.test(source.policy.namespace) ||
+		active.scope.namespace !== source.policy.namespace
+	)
+		return undefined;
+	try {
+		const current = await source.readStandardTemplateReleaseAuthority?.({
+			agentId,
+			templateId: ordinary.templateId,
+		});
+		if (
+			current?.outcome !== "found" ||
+			current.runtimeRevision !== runtimeRevision ||
+			current.source.imageDigest !== ordinary.imageDigest
+		)
+			return undefined;
+		// The caller has already checked the formal binding and its measured capacity.
+		return installedPaseoStdioModelBindingV1(active, [ordinary]);
+	} catch {
+		return undefined;
+	}
 }
 
 export function workerTemplateBindingsForAgentV1(

@@ -200,12 +200,6 @@ export function resolvePaseoStdioCandidateModelBindingV1(
 ): StandardTemplateModelBindingV1 | undefined {
 	if (!binding || binding.target.agentId !== request.agentId) return undefined;
 	const { target, scope } = binding;
-	const entries = catalog.filter(
-		(entry) =>
-			entry.templateId === target.templateId &&
-			entry.imageDigest === target.imageDigest,
-	);
-	const base = entries[0];
 	if (
 		scope.validUntil <= now ||
 		request.revision !== target.configurationRevision ||
@@ -213,7 +207,25 @@ export function resolvePaseoStdioCandidateModelBindingV1(
 		(request.userId !== undefined && !scope.userIds.includes(request.userId)) ||
 		(request.source !== undefined &&
 			(request.source.templateId !== target.templateId ||
-				request.source.imageDigest !== target.imageDigest)) ||
+				request.source.imageDigest !== target.imageDigest))
+	)
+		throw invalid();
+	return installedPaseoStdioModelBindingV1(binding, catalog);
+}
+
+/** Describe the binding embedded in an existing Workload. Admission checks the active Scope separately. */
+export function installedPaseoStdioModelBindingV1(
+	binding: PaseoStdioCandidateBindingV1,
+	catalog: readonly StandardTemplateModelBindingV1[],
+): StandardTemplateModelBindingV1 {
+	const { target, scope } = binding;
+	const entries = catalog.filter(
+		(entry) =>
+			entry.templateId === target.templateId &&
+			entry.imageDigest === target.imageDigest,
+	);
+	const base = entries[0];
+	if (
 		entries.length !== 1 ||
 		!base ||
 		base.driver !== binding.driver ||
