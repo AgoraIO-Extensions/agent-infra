@@ -1,0 +1,10 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: production-deployer-helm-history
+  namespace: agent-infra-helm-history
+  labels: {agent-infra.agora.io/role: production-helm-history}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, create, update, delete]
