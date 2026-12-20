@@ -20,18 +20,21 @@ type Binding = {
 
 type Event =
 	| { type: "armed" | "unavailable" | "unproven"; token: string }
+	| { type: "skill-catalog"; token: string; confirmed: boolean }
 	| ({ type: "skill-accepted" } & Omit<Binding, "item">)
 	| ({ type: "skill-terminal"; status: TurnStatus } & Omit<Binding, "item">)
 	| ({ type: "bound" } & Binding)
 	| ({ type: "terminal"; status: TurnStatus } & Binding);
+type SkillSource = { name: string; path: string };
 type TurnStatus = "completed" | "failed" | "interrupted";
 
-type SkillSelection = { name: string; path: string; parameter: string };
+type SkillSelection = SkillSource & { parameter: string };
 type PendingSkill = {
 	token: string;
 	process: ProcessState;
 	thread: string;
 	selection: SkillSelection;
+	expiresAt?: number;
 	catalogRequest?: RpcId;
 	catalogConfirmed?: boolean;
 	request?: RpcId;
@@ -67,9 +70,14 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 	const processes = new Set<ProcessState>();
 	let pending: Pending | undefined;
 	let skill: PendingSkill | undefined;
+	let catalog: { token: string; process: ProcessState; source: SkillSource; request?: RpcId } | undefined;
 
 	function unproven(process: ProcessState) {
 		process.usable = false;
+		if (catalog?.process === process) {
+			publish({ type: "unproven", token: catalog.token });
+			catalog = undefined;
+		}
 		if (skill?.process === process) {
 			process.blockTurns = true;
 			publish({ type: "unproven", token: skill.token });
@@ -114,13 +122,15 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 			Array.isArray(task.text_elements) && task.text_elements.length === 0;
 	}
 
-	function selectedCatalog(result: Record<string, unknown> | undefined, selection: SkillSelection) {
+	function selectedCatalog(result: Record<string, unknown> | undefined, selection: SkillSource) {
 		if (!Array.isArray(result?.data) || result.data.length !== 1) return false;
 		const directory = record(result.data[0]);
-		if (directory?.cwd !== cwd || !Array.isArray(directory?.skills) || directory.skills.length > 128)
+		if (directory?.cwd !== cwd || !Array.isArray(directory?.skills) || directory.skills.length > 128 ||
+			(directory.errors !== undefined && (!Array.isArray(directory.errors) || directory.errors.length !== 0)))
 			return false;
 		const [entry, duplicate] = directory.skills.map(record).filter((row) => row?.name === selection.name);
-		return !!entry && !duplicate && entry.path === selection.path && entry.enabled === true;
+		return !!entry && !duplicate && entry.path === selection.path && entry.enabled === true &&
+			(entry.pluginId === undefined || entry.pluginId === null);
 	}
 
 	function sent(process: ProcessState, value: unknown) {
@@ -130,6 +140,13 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 		const params = record(frame?.params);
 		const thread = id(params?.threadId);
 		if (typeof method !== "string") return;
+		if (method === "skills/list" && catalog?.process === process) {
+			if (requestId !== undefined && !process.requests.has(requestId) &&
+				catalog.request === undefined && Array.isArray(params?.cwds) &&
+				params.cwds.length === 1 && params.cwds[0] === cwd)
+				catalog.request = requestId;
+			return;
+		}
 		if (method === "skills/list" && skill?.process === process) {
 			if (requestId === undefined || process.requests.has(requestId) ||
 				skill.catalogRequest !== undefined || skill.request !== undefined)
@@ -146,6 +163,7 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 				if (skill.process !== process || !process.usable || skill.thread !== thread ||
 					requestId === undefined || process.requests.has(requestId) || skill.request !== undefined ||
 					skill.catalogRequest !== undefined || !skill.catalogConfirmed || process.active.has(skill.thread) ||
+					(skill.expiresAt !== undefined && Date.now() >= skill.expiresAt) ||
 					!selectedInput(input, skill.selection)) rejectSkill(process);
 				skill.request = requestId;
 				return;
@@ -186,6 +204,12 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 
 	function reply(process: ProcessState, requestId: RpcId, frame: Record<string, unknown>) {
 		const result = record(frame.result);
+		if (catalog?.process === process && catalog.request === requestId) {
+			const { token, source } = catalog;
+			catalog = undefined;
+			publish({ type: "skill-catalog", token, confirmed: frame.error === undefined && selectedCatalog(result, source) });
+			return;
+		}
 		if (skill?.process === process) {
 			if (skill.catalogRequest === requestId) {
 				skill.catalogRequest = undefined;
@@ -324,13 +348,25 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 	}
 
 	return {
-		arm({ token, thread, skill: selection }: Pick<Binding, "token" | "thread"> & { skill?: SkillSelection }) {
+		watch({ token, thread, source }: Pick<Binding, "token" | "thread"> & { source: SkillSource }) {
+			const candidates = [...processes].filter((process) => process.usable && !process.active.has(thread) && process.threads.has(thread));
+			const process = candidates[0];
+			if (!id(token) || !id(thread) || !cwd || pending || skill || catalog || candidates.length !== 1 || !process ||
+				!id(source.name) || source.path !== `/opt/agent-infra-paseo-skills/${source.name}/SKILL.md`) {
+				publish({ type: "unavailable", token });
+				return;
+			}
+			catalog = { token, process, source };
+			publish({ type: "armed", token });
+		},
+		arm({ token, thread, skill: selection, expiresAt }: Pick<Binding, "token" | "thread"> & { skill?: SkillSelection; expiresAt?: number }) {
 			const candidates = [...processes].filter((process) => process.usable && process.threads.has(thread));
 			const process = candidates[0];
 			if (
-				!id(token) || !id(thread) || pending || skill || candidates.length !== 1 || !process ||
+				!id(token) || !id(thread) || pending || skill || catalog || candidates.length !== 1 || !process ||
 				process.active.has(thread) ||
 				[...process.requests.values()].some((entry) => entry.method === "turn/start" && entry.thread === thread) ||
+				(expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now())) ||
 				(selection !== undefined && (!cwd || !id(selection.name) ||
 					selection.path !== `/opt/agent-infra-paseo-skills/${selection.name}/SKILL.md` ||
 					!/^format=(brief|bullets)$/.test(selection.parameter)))
@@ -338,11 +374,15 @@ export function createCodexCompactionObserver(publish: (event: Event) => void, c
 				publish({ type: "unavailable", token });
 				return;
 			}
-			if (selection) skill = { token, process, thread, selection: { ...selection } };
+			if (selection) skill = { token, process, thread, selection: { ...selection }, expiresAt };
 			else pending = { token, process, thread };
 			publish({ type: "armed", token });
 		},
 		disarm(token: string) {
+			if (catalog?.token === token) {
+				catalog = undefined;
+				return;
+			}
 			// The SDK may already be preparing an armed prompt even if nothing
 			// reached the wire yet. A late text downgrade must not leave this process.
 			if (skill?.token === token) unproven(skill.process);

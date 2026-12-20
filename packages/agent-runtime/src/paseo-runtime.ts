@@ -76,6 +76,6 @@ export async function openPaseoRuntime(
 		template,
 		await profiles[template](profileOptions),
 		options.stdioCandidate,
-		template === "pi" || template === "opencode" ? fixedSkill : undefined,
+		template === "codex" && !options.textOnly ? undefined : fixedSkill,
 	);
 }

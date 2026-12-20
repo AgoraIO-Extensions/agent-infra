@@ -1,6 +1,10 @@
 import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
-import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
+import {
+	openPiPodDaemon,
+	paseoClaudeSkillWorkspace,
+	piPodPaths,
+} from "./paseo-pod.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import type { ProviderTemplate } from "./provider-registry.js";
 import {
@@ -76,6 +80,11 @@ export function openPaseoSessionDriver(
 		retireOriginalNativeSession,
 		...options
 	} = profile;
+	if (
+		paseoFixedSkill &&
+		(!stdioCandidate || paseoFixedSkill.template !== template)
+	)
+		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	return SessionRuntimeDriver.open({
 		supportsAttachments: true,
 		workspaceAttachments: true,
@@ -182,13 +191,12 @@ export function openPaseoSessionDriver(
 					...(stdioCandidate && { stdioCandidate: true }),
 					...(stdioCandidate &&
 						template === "codex" && { observeCodexCompaction: true }),
-					...(paseoFixedSkill &&
-						(template === "pi" || template === "opencode") && {
-							paseoFixedSkill: {
-								provider: template,
-								sourceCommit: paseoFixedSkill.sourceRevision,
-							},
-						}),
+					...(paseoFixedSkill && {
+						paseoFixedSkill: {
+							provider: template,
+							sourceCommit: paseoFixedSkill.sourceRevision,
+						},
+					}),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
@@ -197,7 +205,10 @@ export function openPaseoSessionDriver(
 					template,
 					stdioCandidate,
 					model: prepared.model,
-					cwd: session.cwd,
+					cwd:
+						template === "claude" && paseoFixedSkill
+							? paseoClaudeSkillWorkspace
+							: session.cwd,
 					thinkingOptionId: session.selection.reasoningLevel,
 					socketPath: daemon.socketPath,
 					password: daemon.password,
@@ -212,6 +223,8 @@ export function openPaseoSessionDriver(
 					stdioCandidate: stdioCandidate !== undefined,
 					observeCodexCompaction: daemon.codexObservation?.compact,
 					observeCodexSkill: daemon.codexObservation?.skill,
+					observeCodexSkillCatalog: daemon.codexObservation?.catalog,
+					paseoFixedSkill,
 					observeProviderSkill: daemon.observeProviderSkill,
 					close,
 					exited:

@@ -166,7 +166,10 @@ RUN SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
   const manifestSha256 = createHash("sha256").update(manifest).digest("hex"); \
   const {packageSha256} = JSON.parse(manifest); \
   writeFileSync(root + "/build.json", JSON.stringify({schemaVersion:1, sourceRevision:process.env.SOURCE_COMMIT, manifestSha256, packageSha256}) + "\n", {mode:0o444});' \
-  && chmod 0555 /opt/agent-infra-paseo-skills /opt/agent-infra-paseo-skills/connection-result
+  && chmod 0555 /opt/agent-infra-paseo-skills /opt/agent-infra-paseo-skills/connection-result \
+  && mkdir -p /opt/paseo/claude-skill-workspace /opt/paseo/claude-fixed-skill/.claude/skills \
+  && ln -s /opt/agent-infra-paseo-skills/connection-result /opt/paseo/claude-fixed-skill/.claude/skills/connection-result \
+  && chmod 0555 /opt/paseo/claude-skill-workspace /opt/paseo/claude-fixed-skill /opt/paseo/claude-fixed-skill/.claude /opt/paseo/claude-fixed-skill/.claude/skills
 VOLUME ["/var/lib/agent-runtime"]
 USER 1000:1000
 RUN SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\

@@ -86,6 +86,7 @@ const requestSchema = z.strictObject({
 	password: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 const failure = () => new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+export const paseoClaudeSkillWorkspace = "/opt/paseo/claude-skill-workspace";
 
 export function parsePaseoPodPermit(
 	template: "pi" | "claude" | "codex" | "opencode",
@@ -96,7 +97,8 @@ export function parsePaseoPodPermit(
 		!permit.levels.includes(permit.effort) ||
 		(permit.paseoFixedSkillSource &&
 			(!permit.stdioCandidate ||
-				(template !== "pi" && template !== "opencode") ||
+				(template === "claude" && permit.browser) ||
+				(template === "codex" && (!permit.textOnly || permit.codexSkills)) ||
 				permit.piSkills ||
 				permit.openCodeSkills)) ||
 		(permit.stdioCandidate &&
@@ -468,7 +470,10 @@ async function connectIdleCompanion() {
 
 export async function openPiPodDaemon(input: {
 	stdioCandidate?: true;
-	paseoFixedSkill?: { provider: "pi" | "opencode"; sourceCommit: string };
+	paseoFixedSkill?: {
+		provider: "codex" | "claude" | "pi" | "opencode";
+		sourceCommit: string;
+	};
 	observeCodexCompaction?: true;
 	textOnly?: boolean;
 	browser?: PiPaseoBrowserPermit;
@@ -551,7 +556,7 @@ export async function openPiPodDaemon(input: {
 		socket.write("S");
 		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
 		return {
-			...(input.paseoFixedSkill
+			...(input.paseoFixedSkill && input.paseoFixedSkill.provider !== "codex"
 				? {
 						observeProviderSkill: openPaseoSkillChannel(
 							socket,
@@ -731,7 +736,7 @@ async function preloadClaudeDaemon() {
 		scratch,
 		{
 			command: "/opt/paseo/bin/node",
-			args: ["/opt/paseo/daemon.mjs", "--claude-standby"],
+			args: ["--disable-sigusr1", "/opt/paseo/daemon.mjs", "--claude-standby"],
 			env: {
 				PATH: "/usr/local/bin:/usr/bin:/bin",
 				HOME: scratch,
@@ -969,6 +974,24 @@ export async function runPaseoPodCompanion(
 						)
 				: [];
 			if (permit.textOnly) await assertTextOnlyCodexStartup(home, cwd);
+			if (fixedSkill) {
+				const parent = await directory(
+					join(await directory(join(home, ".agents")), "skills"),
+				);
+				const link = join(parent, fixedSkill.name);
+				const previous = await lstat(link).catch(
+					(error: NodeJS.ErrnoException) => {
+						if (error.code !== "ENOENT") throw error;
+					},
+				);
+				if (previous) {
+					if (
+						!previous.isSymbolicLink() ||
+						(await readlink(link)) !== fixedSkill.packageRoot
+					)
+						throw failure();
+				} else await symlink(fixedSkill.packageRoot, link, "dir");
+			}
 			await writeFile(
 				join(home, "config.toml"),
 				[
@@ -1010,9 +1033,23 @@ export async function runPaseoPodCompanion(
 				OPENAI_API_KEY: permit.proxyToken,
 			};
 		} else if (claude) {
+			if (
+				fixedSkill &&
+				(await realpath(
+					join(
+						"/opt/paseo/claude-fixed-skill",
+						".claude",
+						"skills",
+						fixedSkill.name,
+						"SKILL.md",
+					),
+				)) !== fixedSkill.entryPath
+			)
+				throw failure();
 			provider = "claude";
-			const args =
-				permit.browser && ephemeral
+			const args = fixedSkill
+				? ["--bare", "--strict-mcp-config", "--tools="]
+				: permit.browser && ephemeral
 					? await claudePodBrowserLaunch(
 							permit.browser,
 							join(ephemeral, "mcp.json"),
@@ -1130,7 +1167,9 @@ export async function runPaseoPodCompanion(
 						...(protectedChannel ? ["--disable-sigusr1"] : []),
 						"/opt/paseo/daemon.mjs",
 						...(observeCodexCompaction ? ["--codex-stdio"] : []),
-						...(fixedSkill ? [`--${template}-skill-stdio`] : []),
+						...(fixedSkill && !observeCodexCompaction
+							? [`--${template}-skill-stdio`]
+							: []),
 					],
 					env: {
 						PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -1158,17 +1197,20 @@ export async function runPaseoPodCompanion(
 				`${JSON.stringify({
 					provider,
 					...(permit.stdioCandidate && { stdioCandidate: true }),
-					...(fixedSkill && {
-						fixedSkill: {
-							name:
-								template === "pi"
-									? `skill:${fixedSkill.name}`
-									: fixedSkill.name,
-							entryPath: fixedSkill.entryPath,
-						},
-					}),
-					...((provider === "opencode" || observeCodexCompaction) && {
-						workspace: cwd,
+					...(fixedSkill &&
+						template !== "codex" && {
+							fixedSkill: {
+								name:
+									template === "pi"
+										? `skill:${fixedSkill.name}`
+										: fixedSkill.name,
+								entryPath: fixedSkill.entryPath,
+							},
+						}),
+					...((provider === "opencode" ||
+						observeCodexCompaction ||
+						(claude && fixedSkill)) && {
+						workspace: claude ? paseoClaudeSkillWorkspace : cwd,
 					}),
 					...(claude
 						? {

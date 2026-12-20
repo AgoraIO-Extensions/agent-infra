@@ -1,6 +1,7 @@
 import { CLAUDE_NATIVE_PROVENANCE } from "./claude-installation.js";
 import type { ClaudeRuntimeDriverOptions } from "./claude-runtime-driver.js";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
+import { awaitPaseoSkillSubmission } from "./paseo-fixed-skill-invocation.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -83,7 +84,10 @@ export function configurePaseoClaude(
 							),
 						}
 					: { textOnly: true }),
-				admit: session.admit,
+				admit: async () => {
+					await awaitPaseoSkillSubmission(session.paseoSkillInvocation);
+					await session.admit();
+				},
 				openDiagnosticReceipt: session.openDiagnosticReceipt,
 				openRequest: paseoModelRequest(
 					session,

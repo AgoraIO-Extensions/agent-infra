@@ -365,3 +365,28 @@ test("a second native start or oversized write cannot bypass the armed selection
 		);
 	}
 });
+
+test("projects only the approved native Skill on the original App Server directory request", () => {
+	for (const [rows, expected] of [
+		[[catalogEntry], true],
+		[[{ ...catalogEntry, path: "/workspace/substituted/SKILL.md" }], false],
+		[[{ ...catalogEntry, pluginId: "unapproved-plugin" }], false],
+		[[catalogEntry, catalogEntry], false],
+	]) {
+		const events = [];
+		const observer = createCodexCompactionObserver((event) => events.push(event), cwd);
+		const bound = observer.openProcess("original");
+		bound.sent({ id: 1, method: "thread/loaded/list", params: {} });
+		bound.received({ id: 1, result: { data: [thread] } });
+		const source = { name: catalogEntry.name, path: catalogEntry.path };
+		const ticket = { token: "catalog-selection", thread, source };
+		observer.watch(ticket);
+		const unrelated = observer.openProcess("unrelated");
+		catalog(unrelated);
+		assert.deepEqual(events.map(({ type }) => type), ["armed"]);
+		catalog(bound, rows);
+		assert.deepEqual(events[1], { type: "skill-catalog", token: ticket.token, confirmed: expected });
+		observer.disarm(ticket.token);
+		assert.doesNotThrow(() => bound.sent({ id: 3, method: "turn/start", params: { threadId: thread, input: [{ type: "text", text: "ordinary message" }] } }));
+	}
+});

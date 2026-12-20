@@ -70,6 +70,7 @@ test("a selected Skill requires the actual Pi path, original Session, parameter 
 	guardPiNativeSkills(native, selection, () => permit);
 	assert.deepEqual(await native.getCommands(), [approved, ordinary]);
 	const text = `/${name} format=bullets`;
+	await assert.rejects(native.prompt("A downgraded prompt"), /SKILL_UNPROVEN/);
 	assert.equal((await native.prompt(text)).requestId, "native-prompt");
 	assert.deepEqual(accepted, [
 		{ nativeSessionId: "native-session", requestId: "native-prompt" },

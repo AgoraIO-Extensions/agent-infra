@@ -52,7 +52,9 @@ import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js
 
 const imageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 
-function command(attachments: readonly string[]): RuntimeDriverCommand {
+function command(
+	attachments: readonly string[],
+): Extract<RuntimeDriverCommand, { kind: "submit-turn" }> {
 	return {
 		schemaVersion: 2,
 		kind: "submit-turn",
@@ -809,6 +811,8 @@ it("refuses a Skill-tagged candidate command before it can run as an ordinary pr
 
 it.each([
 	["pi", "0.99.0", "skill:connection-result"],
+	["codex", "0.153.0", "connection-result"],
+	["claude", "2.1.246", "connection-result"],
 	["opencode", "1.19.6", "connection-result"],
 ] as const)(
 	"keeps the verified %s Skill selection and native acceptance in the original operation journal",
@@ -832,26 +836,45 @@ it.each([
 			entryPath: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
 		};
 		const calls: string[] = [];
-		const nativeSessionId = `genuine-${provider}-native`;
+		const nativeSessionId =
+			provider === "codex" ? randomUUID() : `genuine-${provider}-native`;
+		const process = randomUUID();
 		const open = () =>
 			driver(
 				path,
 				async (session) => {
 					const nativeId = `paseo:${session.runtimeSessionRef}`;
-					await session.paseoProviderSession?.bind({
-						provider,
-						sessionId: nativeSessionId,
-					});
+					if (provider === "codex")
+						await session.codexThread?.bind(nativeSessionId);
+					else
+						await session.paseoProviderSession?.bind({
+							provider,
+							sessionId: nativeSessionId,
+						});
 					return {
 						nativeId,
 						select: async () => {},
 						close: async () => {},
 						cancel: async () => {},
-						discoverCommands: async () => ({
-							nativeId,
-							commands: [{ name: nativeName, kind: "skill" }],
-						}),
+						discoverCommands: async ({ requireFixedSkillSource }) => {
+							expect(requireFixedSkillSource).toBe(true);
+							return {
+								nativeId,
+								commands: [{ name: nativeName, kind: "skill" }],
+							};
+						},
 						async prompt(text) {
+							const codex = session.paseoCodexSkill;
+							if (codex) {
+								expect(text).toBe(`/${nativeName} format=bullets`);
+								expect(codex.selection.path).toBe(approved.entryPath);
+								await codex.recordNativeAcceptance({
+									thread: nativeSessionId,
+									turn: "native-prompt-1",
+									process,
+								});
+								calls.push(codex.selection.parameter);
+							}
 							const skill = session.paseoSkillInvocation;
 							if (skill) {
 								expect(text).toBe(`/${nativeName} format=bullets`);
@@ -936,11 +959,12 @@ it.each([
 				runtime.execute({
 					...command([]),
 					executionId: "unselected-slash",
+					turnId: "unselected-slash-turn",
 					operationId: "unselected-slash",
 					nativeSessionRef,
 					input: selected.input,
 				}),
-			).rejects.toMatchObject({ code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE" });
+			).rejects.toMatchObject({ code: "RUNTIME_TURN_NOT_SUBMITTED" });
 			const result = await runtime.execute(selected, {
 				nativeSkill: authority,
 			});
@@ -959,7 +983,11 @@ it.each([
 				load: "LOAD_UNPROVEN",
 				reason: "NO_TRUSTED_LOAD_RECEIPT",
 				connection: "CONNECTION_NOT_CONFIGURED",
-				acceptance: { nativeSessionId, requestId: "native-prompt-1" },
+				acceptance: {
+					nativeSessionId,
+					requestId: "native-prompt-1",
+					...(provider === "codex" ? { process } : {}),
+				},
 			});
 			expect(await runtime.getStatus(nativeSessionRef, scope.executionId)).toBe(
 				"completed",

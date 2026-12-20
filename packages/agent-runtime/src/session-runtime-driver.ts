@@ -377,6 +377,7 @@ export interface NativeSession {
 	discoverCommands?(input: {
 		readonly revalidate?: () => Promise<void>;
 		readonly resumeForInvocation?: true;
+		readonly requireFixedSkillSource?: true;
 		readonly signal: AbortSignal;
 		readonly expiresAt: number;
 		readonly allowedRoots: readonly string[];
@@ -409,6 +410,7 @@ export type SessionNativeCommandReadContext = Readonly<{
 	expiresAt: number;
 	assertCurrent(): void;
 	revalidate(): Promise<void>;
+	requireFixedSkillSource?: true;
 }>;
 
 interface Binding {
@@ -433,7 +435,7 @@ interface Index {
 
 const paseoSkillJournal = z.strictObject({
 	schemaVersion: z.literal(1),
-	provider: z.enum(["pi", "opencode"]),
+	provider: z.enum(["codex", "claude", "pi", "opencode"]),
 	sourceCommit: z.string().regex(/^(?!0{40}$)[a-f0-9]{40}$/u),
 	packageDigest: z.string().regex(/^[a-f0-9]{64}$/u),
 	manifestDigest: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -444,6 +446,7 @@ const paseoSkillJournal = z.strictObject({
 		.strictObject({
 			nativeSessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
 			requestId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+			process: z.uuid().optional(),
 		})
 		.optional(),
 });
@@ -840,7 +843,6 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			const fixed = this.options.paseoFixedSkill;
 			if (
 				!fixed ||
-				(fixed.template !== "pi" && fixed.template !== "opencode") ||
 				fixed.name !== input.capabilityName ||
 				fixed.version !== input.capabilitySourceVersion ||
 				!this.handles.has(input.nativeSessionRef) ||
@@ -1287,10 +1289,15 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						turn.paseoSkill !== undefined &&
 						(!paseoSkillJournal.safeParse(turn.paseoSkill).success ||
 							(turn.paseoSkill.acceptance &&
-								(state.paseoProviderSession?.provider !==
-									turn.paseoSkill.provider ||
-									state.paseoProviderSession.sessionId !==
-										turn.paseoSkill.acceptance.nativeSessionId)))
+								(turn.paseoSkill.provider === "codex"
+									? !turn.paseoSkill.acceptance.process ||
+										state.codexThreadId !==
+											turn.paseoSkill.acceptance.nativeSessionId
+									: turn.paseoSkill.acceptance.process !== undefined ||
+										state.paseoProviderSession?.provider !==
+											turn.paseoSkill.provider ||
+										state.paseoProviderSession.sessionId !==
+											turn.paseoSkill.acceptance.nativeSessionId)))
 					)
 						unavailable();
 					for (const event of turn.events) {
@@ -2476,11 +2483,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		});
 		let dispatched = false;
 		const skillSubmission = Promise.withResolvers<boolean>();
-		const skillProvider =
-			fixedSkill &&
-			(fixedSkill.template === "pi" || fixedSkill.template === "opencode")
-				? fixedSkill.template
-				: undefined;
+		const skillProvider = fixedSkill ? fixedSkill.template : undefined;
 		const paseoSkillInvocation: PaseoFixedSkillInvocation | undefined =
 			fixedSkill && fixedParameter && skillAuthority && skillProvider
 				? {
@@ -2493,7 +2496,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							dispatched = true;
 							skillSubmission.resolve(true);
 						},
-						async recordAcceptance(acceptance) {
+						async recordAcceptance(acceptance, process) {
 							skillAuthority.assertOperationCurrent();
 							await file.update((state) => {
 								const operation = state.operations.find(
@@ -2507,12 +2510,19 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 									operation.digest !== digest(command) ||
 									!turn?.paseoSkill ||
 									turn.paseoSkill.acceptance ||
-									state.paseoProviderSession?.provider !== skillProvider ||
-									state.paseoProviderSession.sessionId !==
-										acceptance.nativeSessionId
+									(skillProvider === "codex"
+										? !process ||
+											state.codexThreadId !== acceptance.nativeSessionId
+										: process !== undefined ||
+											state.paseoProviderSession?.provider !== skillProvider ||
+											state.paseoProviderSession.sessionId !==
+												acceptance.nativeSessionId)
 								)
 									conflict();
-								turn.paseoSkill.acceptance = acceptance;
+								turn.paseoSkill.acceptance = {
+									...acceptance,
+									...(process ? { process } : {}),
+								};
 							});
 						},
 					}
@@ -2578,7 +2588,25 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			| undefined;
 		try {
 			const sessionOptions: NativeSessionOptions = {
-				paseoSkillInvocation,
+				...(paseoSkillInvocation?.provider === "codex" && fixedSkill
+					? {
+							paseoCodexSkill: {
+								authority: paseoSkillInvocation.authority,
+								selection: {
+									name: paseoSkillInvocation.name,
+									path: fixedSkill.entryPath,
+									parameter: paseoSkillInvocation.parameter,
+								},
+								async recordNativeAcceptance({ thread, turn, process }) {
+									paseoSkillInvocation.markSubmitted();
+									await paseoSkillInvocation.recordAcceptance(
+										{ nativeSessionId: thread, requestId: turn },
+										process,
+									);
+								},
+							},
+						}
+					: { paseoSkillInvocation }),
 				...(command.kind === "submit-turn" &&
 				!("nativeSkill" in command && command.nativeSkill)
 					? { ordinaryTurn: true as const }
@@ -3977,7 +4005,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			if (this.options.paseoStdioCandidate) {
 				const skill = this.options.paseoFixedSkill;
 				if (!skill) nativeMetadataUnsupported();
-				const native = await this.discoverNativeCommands(nativeRead);
+				const native = await this.discoverNativeCommands({
+					...nativeRead,
+					requireFixedSkillSource: true,
+				});
 				const parsed = z
 					.object({
 						commands: z
@@ -4075,6 +4106,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				assertCurrent();
 			},
 			resumeForInvocation: read.resumeForInvocation,
+			requireFixedSkillSource: read.requireFixedSkillSource,
 			signal: read.signal,
 			expiresAt: read.expiresAt,
 			allowedRoots: [

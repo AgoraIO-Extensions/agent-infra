@@ -8,7 +8,7 @@ import type {
 } from "./paseo-skill-observation.js";
 
 export type PaseoFixedSkillInvocation = {
-	readonly provider: "pi" | "opencode";
+	readonly provider: "codex" | "claude" | "pi" | "opencode";
 	readonly authority: NonNullable<
 		RuntimeDriverExecutionContextV1["nativeSkill"]
 	>;
@@ -16,7 +16,10 @@ export type PaseoFixedSkillInvocation = {
 	readonly name: string;
 	readonly submitted: Promise<boolean>;
 	markSubmitted(): void;
-	recordAcceptance(acceptance: PaseoSkillAcceptance): Promise<void>;
+	recordAcceptance(
+		acceptance: PaseoSkillAcceptance,
+		process?: string,
+	): Promise<void>;
 };
 
 export function nativePaseoSkillName(skill: PaseoFixedSkillInstallation) {

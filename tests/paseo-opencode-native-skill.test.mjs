@@ -36,13 +36,19 @@ function fixture({ skills, commands, parentID } = {}) {
 	const arm = (expiresAt = Date.now() + 10_000) => witness.arm({ token: "operation-token", nativeSessionId, parameter: "format=brief", expiresAt });
 	const list = async () =>
 		(await witness.request(new Request(`${origin}/command?directory=${workspace}`), workspace, ownedFetch)).json();
-	return { list, send, arm, receipts, submitted };
+	const downgrade = () => witness.request(
+		new Request(`${origin}/session/${nativeSessionId}/prompt_async`, { method: "POST", body: JSON.stringify({ text: "downgraded prompt" }) }),
+		workspace,
+		ownedFetch,
+	);
+	return { list, send, arm, downgrade, receipts, submitted };
 }
 
 test("binds OpenCode native Skill acceptance to one directory, session, parameter and message", async () => {
-	const { send, arm, receipts, submitted } = fixture();
+	const { send, arm, downgrade, receipts, submitted } = fixture();
 	await assert.rejects(send(), /CANDIDATE_UNAVAILABLE/);
 	arm();
+	await assert.rejects(downgrade(), /CANDIDATE_UNAVAILABLE/);
 	await assert.rejects(send({ ...input, arguments: "format=bullets" }), /CANDIDATE_UNAVAILABLE/);
 	await assert.rejects(send(input, "ses_foreign"), /CANDIDATE_UNAVAILABLE/);
 	assert.deepEqual(submitted, []);

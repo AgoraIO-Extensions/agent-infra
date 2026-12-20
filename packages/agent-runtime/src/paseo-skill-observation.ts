@@ -30,7 +30,7 @@ const unavailable = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 /** Observe the native Skill over the protected startup connection of its original daemon. */
 export function openPaseoSkillChannel(
 	socket: Socket,
-	provider: "pi" | "opencode",
+	provider: "pi" | "opencode" | "claude",
 ) {
 	const event = z.union([
 		z.strictObject({

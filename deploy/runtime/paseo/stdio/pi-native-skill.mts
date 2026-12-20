@@ -65,6 +65,7 @@ export function guardPiNativeSkills(
 	native: PiSession,
 	approved?: ApprovedSource,
 	currentPermit: () => SkillPermit | undefined = () => undefined,
+	assertSessionOpen: () => void = () => {},
 ) {
 	const source = approved && {
 		name: approved.name,
@@ -82,8 +83,9 @@ export function guardPiNativeSkills(
 		);
 	};
 	native.prompt = async (message, images) => {
-		if (!skillCommand.test(message.trimStart())) return send(message, images);
+		assertSessionOpen();
 		const permit = currentPermit();
+		if (!permit && !skillCommand.test(message.trimStart())) return send(message, images);
 		const selection = permit?.selection;
 		if (
 			!permit ||
@@ -169,15 +171,18 @@ export async function installPiCandidate(
 			requestTimeoutMs: 60_000,
 		});
 	let pending:
-		| { request: PiSkillRequest; permit: SkillPermit; submitted: boolean }
+		| { request: PiSkillRequest; permit: SkillPermit; submitted: boolean; accepted?: true }
 		| undefined;
+	let revoked = false;
 	config.agentClients.pi = new PiRpcAgentClient({
 		logger,
 		runtimeSettings: settings,
 		runtime: {
 			async startSession(input: unknown) {
 				const native = await nativeRuntime.startSession(input);
-				guardPiNativeSkills(native, approved, () => pending?.permit);
+				guardPiNativeSkills(native, approved, () => pending?.permit, () => {
+					if (revoked) throw unavailable();
+				});
 				return native;
 			},
 		},
@@ -187,6 +192,7 @@ export async function installPiCandidate(
 			const { token, nativeSessionId, expiresAt, parameter } = request;
 			if (
 				pending ||
+				revoked ||
 				!identifier.test(token) ||
 				!identifier.test(nativeSessionId) ||
 				!Number.isSafeInteger(expiresAt) ||
@@ -213,6 +219,8 @@ export async function installPiCandidate(
 						publish({ type: "pi-skill-sent", token });
 					},
 					accepted(binding) {
+					if (!pending?.submitted) throw unavailable();
+					pending.accepted = true;
 						assertCurrent();
 						publish({ type: "pi-skill-accepted", token, ...binding });
 					},
@@ -221,7 +229,9 @@ export async function installPiCandidate(
 			publish({ type: "pi-skill-armed", token });
 		},
 		disarm(token: string) {
-			if (pending?.request.token === token) pending = undefined;
+			if (pending?.request.token !== token) return;
+			revoked = !pending.accepted;
+			pending = undefined;
 		},
 	};
 }

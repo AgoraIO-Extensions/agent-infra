@@ -13,7 +13,9 @@ import type {
 	PaseoCodexSkill,
 	PaseoCodexSkillModelPermit,
 	PaseoCodexSkillSelection,
+	PaseoCodexSkillSource,
 } from "./paseo-codex-compaction.js";
+import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import type {
 	PaseoSkillObservation,
 	PaseoSkillParameter,
@@ -37,6 +39,13 @@ type SessionInput = {
 	session: NativeSessionOptions;
 	model: string;
 	stdioCandidate?: boolean;
+	paseoFixedSkill?: PaseoFixedSkillInstallation;
+	observeCodexSkillCatalog?: (
+		thread: string,
+		source: PaseoCodexSkillSource,
+		signal: AbortSignal,
+		list: () => Promise<unknown>,
+	) => Promise<boolean>;
 	observeCodexCompaction?: (
 		thread: string,
 		signal: AbortSignal,
@@ -45,6 +54,7 @@ type SessionInput = {
 		thread: string,
 		selection: PaseoCodexSkillSelection,
 		signal: AbortSignal,
+		expiresAt?: number,
 	) => Promise<PaseoCodexSkill>;
 	observeProviderSkill?: (
 		nativeSessionId: string,
@@ -154,6 +164,8 @@ export async function openPaseoNativeSession({
 	transport,
 	model,
 	stdioCandidate,
+	paseoFixedSkill,
+	observeCodexSkillCatalog,
 	observeCodexCompaction,
 	observeCodexSkill,
 	observeProviderSkill,
@@ -175,12 +187,17 @@ export async function openPaseoNativeSession({
 > {
 	// Claude lists skills alongside commands. A skill's free-form help may include
 	// newlines and is outside the command directory and its revision.
-	function commandRows(rows: Awaited<ReturnType<PaseoTransport["commands"]>>) {
+	function commandRows(
+		rows: Awaited<ReturnType<PaseoTransport["commands"]>>,
+		approvedClaudeSkill?: string,
+	) {
 		if (rows.length > 128)
 			throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
 		return sdkCommands.parse(
 			compactProvider === "claude"
-				? rows.filter((row) => row.kind !== "skill")
+				? rows.filter(
+						(row) => row.kind !== "skill" || row.name === approvedClaudeSkill,
+					)
 				: rows,
 		);
 	}
@@ -609,6 +626,7 @@ export async function openPaseoNativeSession({
 			expiresAt,
 			revalidate,
 			resumeForInvocation,
+			requireFixedSkillSource,
 		}) {
 			const remaining = expiresAt - Date.now();
 			if (
@@ -624,18 +642,45 @@ export async function openPaseoNativeSession({
 			]);
 			try {
 				current.throwIfAborted();
-				const rows = await boundedRuntimeSkillRead({
-					pending: transport.commands(
-						id,
+				const list = () =>
+					boundedRuntimeSkillRead({
+						pending: transport.commands(
+							id,
+							current,
+							revalidate,
+							() => resumeForInvocation === true && allowColdResume,
+						),
+						signal: current,
+						expiresAt,
+					});
+				let rows: Awaited<ReturnType<typeof list>>;
+				if (requireFixedSkillSource && paseoFixedSkill?.template === "codex") {
+					const thread = session.codexThread?.expected;
+					if (!thread || !observeCodexSkillCatalog) throw unknown();
+					let observed: Awaited<ReturnType<typeof list>> | undefined;
+					const source = {
+						name: paseoFixedSkill.name,
+						path: paseoFixedSkill.entryPath,
+					};
+					const confirmed = await observeCodexSkillCatalog(
+						thread,
+						source,
 						current,
-						revalidate,
-						() => resumeForInvocation === true && allowColdResume,
-					),
-					signal: current,
-					expiresAt,
-				});
+						async () => {
+							observed = await list();
+						},
+					);
+					if (!observed) throw unknown();
+					rows = observed.filter(
+						(row) =>
+							row.kind !== "skill" || (confirmed && row.name === source.name),
+					);
+				} else rows = await list();
 				current.throwIfAborted();
-				const commands = commandRows(rows);
+				const commands = commandRows(
+					rows,
+					requireFixedSkillSource ? paseoFixedSkill?.name : undefined,
+				);
 				if (
 					Date.now() >= expiresAt ||
 					new Set(commands.map((row) => row.name)).size !== commands.length ||
@@ -916,6 +961,7 @@ export async function openPaseoNativeSession({
 						thread,
 						skill.selection,
 						signal,
+						skill.authority.expiresAt,
 					);
 					skillWitness = witness;
 					const binding = witness.binding.then(async (binding) => {
@@ -1252,6 +1298,10 @@ export async function openPaseoNativeSession({
 						await piReads?.close();
 					} finally {
 						await session.markUnknown?.();
+						if (fixedSkill || skill) {
+							lifetime.abort();
+							await retire().catch(() => {});
+						}
 					}
 					// A later timeline or thread conflict cannot undo an SDK submission.
 					if (isPaseoSubmissionConflict(error)) throw unknown();

@@ -16,23 +16,32 @@ const standby = process.argv[2] === "--claude-standby";
 const codexCandidate = process.argv[2] === "--codex-stdio";
 const piSkillCandidate = process.argv[2] === "--pi-skill-stdio";
 const openCodeSkillCandidate = process.argv[2] === "--opencode-skill-stdio";
+const claudeSkillWorkspace = "/opt/paseo/claude-skill-workspace";
+const claudeSkillProject = "/opt/paseo/claude-fixed-skill";
+async function assertProtectedProcess() {
+	if (process.execArgv.length !== 1 || process.execArgv[0] !== "--disable-sigusr1")
+		throw new Error();
+	const { protectPaseoStdioProcess } = await import("./stdio/protection.mjs");
+	protectPaseoStdioProcess();
+}
 let retireOpenCode;
 try {
-	if (codexCandidate || piSkillCandidate || openCodeSkillCandidate) {
-		if (process.execArgv.length !== 1 || process.execArgv[0] !== "--disable-sigusr1")
-			throw new Error();
-		const { protectPaseoStdioProcess } = await import("./stdio/protection.mjs");
-		protectPaseoStdioProcess();
-	}
+	if (codexCandidate || piSkillCandidate || openCodeSkillCandidate)
+		await assertProtectedProcess();
 	if (standby) process.stdout.write("AGENT_INFRA_PASEO_LOADED\n");
 	const first = await input.next();
 	if (first.done) throw new Error();
 	const { password, ...binding } = JSON.parse(first.value);
 	if (codexCandidate !== (binding.stdioCandidate === true && binding.provider === "codex"))
 		throw new Error();
-	if ((piSkillCandidate || openCodeSkillCandidate) !== (binding.fixedSkill !== undefined) ||
+	const claudeSkillCandidate = standby && binding.provider === "claude" && binding.fixedSkill !== undefined;
+	if (claudeSkillCandidate) {
+		if (binding.workspace !== claudeSkillWorkspace) throw new Error();
+		await assertProtectedProcess();
+	}
+	if ((piSkillCandidate || openCodeSkillCandidate || claudeSkillCandidate) !== (binding.fixedSkill !== undefined) ||
 		(binding.fixedSkill !== undefined && (binding.stdioCandidate !== true ||
-			binding.provider !== (piSkillCandidate ? "pi" : "opencode") ||
+			binding.provider !== (piSkillCandidate ? "pi" : claudeSkillCandidate ? "claude" : "opencode") ||
 			binding.fixedSkill?.name !== (piSkillCandidate ? "skill:connection-result" : "connection-result") ||
 			binding.fixedSkill.entryPath !== "/opt/agent-infra-paseo-skills/connection-result/SKILL.md")))
 		throw new Error();
@@ -72,6 +81,9 @@ try {
 	const piSkill = piSkillCandidate && await import("./stdio/pi-native-skill.mjs").then(
 		({ installPiCandidate }) => installPiCandidate(config, binding.fixedSkill, logger, publish),
 	);
+	const claudeSkill = claudeSkillCandidate && await import("./stdio/claude-native-skill.mjs").then(
+		({ installClaudeFixedSkill }) => installClaudeFixedSkill(config, binding.workspace, claudeSkillProject, binding.fixedSkill.name, logger, publish),
+	);
 	const daemon = await createPaseoDaemon(config, logger, {
 		lazyTerminalWorker: true,
 		// Paseo 0.17.4 loads built-ins even with pluginsEnabled disabled. The
@@ -82,7 +94,7 @@ try {
 	});
 	await daemon.start();
 	process.stdout.write("AGENT_INFRA_PASEO_READY\n");
-	const fixedSkillObserver = piSkill || openCodeSkill;
+	const fixedSkillObserver = piSkill || openCodeSkill || claudeSkill;
 	if (observer || fixedSkillObserver) {
 		for await (const line of { [Symbol.asyncIterator]: () => input }) {
 			if (line.length > 512) throw new Error();
@@ -93,6 +105,10 @@ try {
 					typeof command.skill.name === "string" && typeof command.skill.path === "string" &&
 					typeof command.skill.parameter === "string"
 				))) observer.arm(command);
+			else if (observer && command.type === "watch-skill-directory" && typeof command.token === "string" &&
+				typeof command.thread === "string" && command.source && Object.keys(command.source).length === 2 &&
+				typeof command.source.name === "string" && typeof command.source.path === "string")
+				observer.watch(command);
 			else if (observer && command.type === "disarm" && typeof command.token === "string")
 				observer.disarm(command.token);
 			else if (fixedSkillObserver && command.type === `arm-${binding.provider}-skill` && typeof command.token === "string" &&

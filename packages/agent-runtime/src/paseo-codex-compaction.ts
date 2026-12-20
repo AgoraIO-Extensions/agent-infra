@@ -16,15 +16,23 @@ const bindingSchema = z.strictObject(bindingFields);
 export type PaseoCodexCompactBinding = z.infer<typeof bindingSchema>;
 type PaseoCodexSkillBinding = Omit<PaseoCodexCompactBinding, "item">;
 
-const skillSelectionSchema = z.strictObject({
+const skillSourceSchema = z.strictObject({
 	name: identifier,
 	path: z.string().max(192),
+});
+const skillSelectionSchema = skillSourceSchema.extend({
 	parameter: z.enum(["format=brief", "format=bullets"]),
 });
+export type PaseoCodexSkillSource = z.infer<typeof skillSourceSchema>;
 export type PaseoCodexSkillSelection = z.infer<typeof skillSelectionSchema>;
 
 const status = z.enum(["completed", "failed", "interrupted"]);
 const eventSchema = z.union([
+	z.strictObject({
+		type: z.literal("skill-catalog"),
+		token: z.uuid(),
+		confirmed: z.boolean(),
+	}),
 	z.strictObject({
 		type: z.enum(["armed", "unavailable", "unproven"]),
 		token: z.uuid(),
@@ -79,7 +87,8 @@ const unavailable = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 type PendingObservation = {
 	token: string;
 	thread: string;
-	kind: "compact" | "skill";
+	kind: "compact" | "skill" | "catalog";
+	catalog: PromiseWithResolvers<boolean>;
 	armed: PromiseWithResolvers<boolean>;
 	binding: PromiseWithResolvers<
 		PaseoCodexCompactBinding | PaseoCodexSkillBinding | undefined
@@ -100,6 +109,7 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 	function end() {
 		closed = true;
 		pending?.armed.resolve(false);
+		pending?.catalog.resolve(false);
 		pending?.binding.resolve(undefined);
 		pending?.terminal.resolve(undefined);
 		pending = undefined;
@@ -116,9 +126,19 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 			operation.accepted = true;
 			disarmedToken = undefined;
 			operation.armed.resolve(true);
+		} else if (event.type === "skill-catalog") {
+			if (
+				!operation.accepted ||
+				operation.finished ||
+				operation.kind !== "catalog"
+			)
+				throw unavailable();
+			operation.finished = true;
+			operation.catalog.resolve(event.confirmed);
 		} else if (event.type === "unavailable" || event.type === "unproven") {
 			operation.finished = true;
 			operation.armed.resolve(false);
+			operation.catalog.resolve(false);
 			operation.binding.resolve(undefined);
 			operation.terminal.resolve(undefined);
 		} else {
@@ -178,9 +198,12 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 		thread: string,
 		signal: AbortSignal,
 		skill?: PaseoCodexSkillSelection,
-	): Promise<PaseoCodexSkill> {
+		source?: PaseoCodexSkillSource,
+		expiresAt?: number,
+	): Promise<PaseoCodexSkill & { catalog: Promise<boolean> }> {
 		signal.throwIfAborted();
 		const selection = skill && skillSelectionSchema.parse(skill);
+		const catalogSource = source && skillSourceSchema.parse(source);
 		if (
 			closed ||
 			socket.destroyed ||
@@ -191,7 +214,8 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 		const operation: PendingObservation = {
 			token: randomUUID(),
 			thread,
-			kind: selection ? "skill" : "compact",
+			kind: catalogSource ? "catalog" : selection ? "skill" : "compact",
+			catalog: Promise.withResolvers<boolean>(),
 			armed: Promise.withResolvers<boolean>(),
 			binding: Promise.withResolvers<
 				PaseoCodexCompactBinding | PaseoCodexSkillBinding | undefined
@@ -203,6 +227,7 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 		pending = operation;
 		function abort() {
 			operation.armed.resolve(false);
+			operation.catalog.resolve(false);
 			operation.binding.resolve(undefined);
 			operation.terminal.resolve(undefined);
 		}
@@ -219,7 +244,21 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 		}
 		signal.addEventListener("abort", abort, { once: true });
 		socket.write(
-			`${JSON.stringify({ type: "arm", token: operation.token, thread, ...(selection ? { skill: selection } : {}) })}\n`,
+			`${JSON.stringify(
+				catalogSource
+					? {
+							type: "watch-skill-directory",
+							token: operation.token,
+							thread,
+							source: catalogSource,
+						}
+					: {
+							type: "arm",
+							token: operation.token,
+							thread,
+							...(selection ? { skill: selection, expiresAt } : {}),
+						},
+			)}\n`,
 		);
 		if (!(await operation.armed.promise)) {
 			close();
@@ -227,6 +266,7 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 		}
 		return {
 			binding: operation.binding.promise,
+			catalog: operation.catalog.promise,
 			terminal: operation.terminal.promise,
 			assertCurrent() {
 				signal.throwIfAborted();
@@ -244,6 +284,20 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 	}
 
 	return {
+		async catalog(
+			thread: string,
+			source: PaseoCodexSkillSource,
+			signal: AbortSignal,
+			list: () => Promise<unknown>,
+		) {
+			const operation = await arm(thread, signal, undefined, source);
+			try {
+				await list();
+				return await operation.catalog;
+			} finally {
+				operation.close();
+			}
+		},
 		async compact(
 			thread: string,
 			signal: AbortSignal,
@@ -260,8 +314,9 @@ export function openPaseoCodexCompactionChannel(socket: Socket) {
 			thread: string,
 			selection: PaseoCodexSkillSelection,
 			signal: AbortSignal,
+			expiresAt?: number,
 		) {
-			return arm(thread, signal, selection);
+			return arm(thread, signal, selection, undefined, expiresAt);
 		},
 	};
 }

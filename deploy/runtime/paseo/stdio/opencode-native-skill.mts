@@ -57,7 +57,8 @@ export function openCodeNativeSkills(
 	source: Source,
 	publish: (event: Event) => void,
 ) {
-	let pending: { permit: Permit; submitted: boolean } | undefined;
+	let pending: { permit: Permit; submitted: boolean; accepted?: true } | undefined;
+	let revoked = false;
 	const readDirectory = async (response: Response) => {
 		if (!response.ok) throw unavailable();
 		const rows = await readJson(response, 65_536);
@@ -96,6 +97,7 @@ export function openCodeNativeSkills(
 		arm(permit: Permit) {
 			if (
 				pending ||
+				revoked ||
 				!identifier.test(permit.token) ||
 				!identifier.test(permit.nativeSessionId) ||
 				!Number.isSafeInteger(permit.expiresAt) ||
@@ -110,7 +112,9 @@ export function openCodeNativeSkills(
 			publish({ type: "opencode-skill-armed", token: permit.token });
 		},
 		disarm(token: string) {
-			if (pending?.permit.token === token) pending = undefined;
+			if (pending?.permit.token !== token) return;
+			revoked = !pending.accepted;
+			pending = undefined;
 		},
 		async request(
 			request: Request,
@@ -118,6 +122,9 @@ export function openCodeNativeSkills(
 			ownedFetch: OwnedFetch,
 		) {
 			const url = new URL(request.url);
+			if ((pending || revoked) && request.method === "POST" &&
+				/^\/session\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/(?:message|prompt_async)$/u.test(url.pathname))
+				throw unavailable();
 			if (request.method === "GET" && url.pathname === "/command") {
 				if (!directory || url.searchParams.get("directory") !== directory)
 					throw unavailable();
@@ -138,7 +145,7 @@ export function openCodeNativeSkills(
 				)?.[1];
 			if (request.method !== "POST" || !session) return ownedFetch(request);
 			const body = record(await readJson(request.clone(), 8192));
-			if (body?.command === "review" && !pending) return ownedFetch(request);
+			if (body?.command === "review" && !pending && !revoked) return ownedFetch(request);
 			const current = pending;
 			const messageId = body?.messageID;
 			if (
@@ -189,6 +196,7 @@ export function openCodeNativeSkills(
 				pending !== current
 			)
 				throw unavailable();
+			current.accepted = true;
 			publish({
 				type: "opencode-skill-accepted",
 				token,
