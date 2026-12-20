@@ -496,16 +496,20 @@ async function holdFixtureDecision(
 ) {
 	const owner = fixture.adoption.localOwner(operation);
 	const { receipt } = await fixture.adoption.acquire(owner);
-	return Object.assign(() => fixture.adoption.release(owner), {
-		assertCurrent() {
-			if (receipt.validUntil <= fixture.assumptions.time)
-				throw new ConversationRuntimeHostError(
-					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-					true,
-					{ notSent: true },
-				);
+	return Object.assign(
+		(assertReleaseCurrent?: () => Promise<void>) =>
+			fixture.adoption.release(owner, undefined, assertReleaseCurrent),
+		{
+			assertCurrent() {
+				if (receipt.validUntil <= fixture.assumptions.time)
+					throw new ConversationRuntimeHostError(
+						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						true,
+						{ notSent: true },
+					);
+			},
 		},
-	});
+	);
 }
 
 function harness(
