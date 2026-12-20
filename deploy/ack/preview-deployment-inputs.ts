@@ -12,6 +12,7 @@ import { prefixPattern } from "../release/image-mirror.ts";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { dispatchSha } from "./app-executor.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
+import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
@@ -132,7 +133,11 @@ function slotPaths(slot: PreviewSlot) {
 			part.toLowerCase() !== ".git" && !/[\\\p{C}]/u.test(part)) &&
 			(fixed.includes(path) || directories.some(prefix => path.startsWith(prefix)));
 	}
-	return { secrets, required, allowed, gitPaths: [...fixed, ...directories] };
+	function selected(path: string, mode: string) {
+		return !path.split("/").slice(0, -1).includes("templates") &&
+			!deploymentScriptOutsideAdapters("agent-infra/" + path, () => mode === "100755");
+	}
+	return { secrets, required, allowed, selected, gitPaths: [...fixed, ...directories] };
 }
 
 function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string | Buffer) {
@@ -152,7 +157,8 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 		check(match && paths.allowed(match[3]!));
 		blobs.set(match[3]!, { mode: match[1]!, object: match[2]! });
 	}
-	if (!paths.required.every(path => blobs.has(path))) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+	const selected = new Map([...blobs].filter(([path, blob]) => paths.selected(path, blob.mode)));
+	if (!paths.required.every(path => selected.has(path))) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 	const reference = blobs.get(`environments/${slot}/deploy-materials.json`);
 	if (reference) {
 		// A declared non-Git target must not be in the repository. Check tree names before reading any payload blob.
@@ -168,7 +174,7 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 	}
 	let size = 0;
 	const files: Record<string,string> = Object.create(null);
-	for (const [path, blob] of blobs) {
+	for (const [path, blob] of selected) {
 		let entry = blob;
 		let current = path;
 		const seen = new Set<string>();
@@ -178,7 +184,7 @@ export function packInputs(repo: string, commit: string, slot: PreviewSlot = "p1
 			const target = git("cat-file", "blob", entry.object).toString("utf8");
 			check(target && !posix.isAbsolute(target) && !/[\\\p{C}]/u.test(target));
 			current = posix.join(posix.dirname(current), target);
-			const next = blobs.get(current);
+			const next = selected.get(current);
 			check(current.startsWith(paths.secrets) && next);
 			entry = next;
 		}

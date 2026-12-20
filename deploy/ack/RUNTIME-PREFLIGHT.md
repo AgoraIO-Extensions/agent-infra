@@ -7,6 +7,23 @@ Shell 和 NetworkPolicy 分别记录实测能力。标准 Codex Native 依
 Host 验证的 HMAC scope、同一 Workload 的 signed readiness 及 Provider `workspace-write`。
 缺少边界输入时拒绝启动。验收仍需真实 Codex 工具、本人正向及跨 Session 负向证据。
 
+## 模板预检缓存状态
+
+从 App 仓库运行以下只读入口，使用调用方已选定的部署数据目录和干净、已构建的 App 源码。
+
+```bash
+node deploy/ack/template-preflight-cache-status.ts \
+  --deployment-root /path/to/selected-deployment --env prod --cache-status \
+  --rendered /path/to/selected-render.yaml
+```
+
+命令沿用部署目录的发布及配置解析。指定 `--rendered` 时按所选清单识别计算架构和留存 SDK 目标。
+留存 SDK 的 registry 输入沿用部署仓库的 #5530 解析入口，受保护 SDK 尝试台账仅执行读取。
+成功时 stdout 输出一行 JSON，含当前和留存结果是否可复用、是否属于同一安装、相对证据文件表及容量输入哈希。
+当受保护工具可用时，结果还包含工具协议版本和仍需测量的元组。`--force` 或
+`AGENT_INFRA_PREFLIGHT_FORCE_RETAINED=1` 将留存普通目标加入待测列表，`AGENT_INFRA_PREFLIGHT_FORCE_CURRENT=1`
+将当前目标加入列表。失败时退出码为 `2`，stderr 仅输出 `TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE`。
+
 ## Session 独立 executor
 
 标准 Codex 业务 Session 可以显式选择

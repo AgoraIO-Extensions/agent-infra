@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { parseAllDocuments } from "yaml";
 import { cacheOwner } from "./image-cache.ts";
 
 type Metadata = {
@@ -84,4 +85,44 @@ export function checkTemplatePreflightCaches({ namespace, images, policies, read
 	// The last policy is the target. Each isolated measurement uses a single image.
 	const target = declared.at(-1);
 	assert(target && images.every(image => target.has(image)), "TEMPLATE_PREFLIGHT_CACHE_GROUP_MISSING");
+}
+
+type CacheCheck = Parameters<typeof checkTemplatePreflightCaches>[0];
+
+export type TemplatePreflightCacheReads = Pick<CacheCheck, "readCaches" | "strictRequested" | "now"> & {
+	/** The exact active policy as JSON, or blank when the read confirmed it is absent. */
+	readActivePolicy(name: string): string;
+};
+
+/** Load the active policy and rendered successors in order through the caller's read-only capability. */
+export function admitTemplatePreflightImages({
+	namespace, images, renderedManifest, readActivePolicy, readCaches, strictRequested, now,
+}: TemplatePreflightCacheReads & Pick<CacheCheck, "namespace" | "images"> & { renderedManifest?: string }) {
+	const name = `${namespace}-session-image-cache`;
+	let active: string;
+	try { active = readActivePolicy(name); }
+	catch { throw new Error("TEMPLATE_PREFLIGHT_CACHE_READ_FAILED"); }
+	assert(typeof active === "string", "TEMPLATE_PREFLIGHT_CACHE_READ_FAILED");
+
+	const policies: Policy[] = [];
+	if (active.trim()) {
+		try { policies.push(JSON.parse(active)); }
+		catch { throw new Error(invalid); }
+	}
+	if (renderedManifest !== undefined) {
+		try {
+			for (const doc of parseAllDocuments(renderedManifest)) {
+				assert(doc.errors.length === 0, "TEMPLATE_PREFLIGHT_RENDER_INVALID");
+				if (doc.get("kind") === "ValidatingAdmissionPolicy" && doc.getIn(["metadata", "name"]) === name)
+					policies.push(doc.toJSON());
+			}
+		} catch { throw new Error("TEMPLATE_PREFLIGHT_RENDER_INVALID"); }
+	}
+	checkTemplatePreflightCaches({ namespace, images, policies, strictRequested, now, readCaches: () => {
+		try {
+			const inventory = readCaches();
+			assert(Array.isArray(inventory));
+			return inventory;
+		} catch { throw new Error("TEMPLATE_PREFLIGHT_CACHE_READ_FAILED"); }
+	} });
 }

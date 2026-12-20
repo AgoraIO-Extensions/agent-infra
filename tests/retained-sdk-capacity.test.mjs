@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -23,11 +23,14 @@ import { projectProductionMeasurement } from "../deploy/ack/production-template-
 import {
 	assertRetainedSdkCapacityMount,
 	hasRetainedSdkCapacity,
+	readRetainedSdkOriginals,
 	retainedSdkCandidateEvidencePath,
 	retainedSdkCapacityPlan,
 	retainedSdkCapacityTargetKey,
 	retainedSdkValidationEvidencePath,
 } from "../deploy/ack/retained-sdk-capacity.ts";
+import { cacheResultReader } from "../deploy/ack/template-preflight-cache-inputs.ts";
+import { cacheSdkAuthority } from "../deploy/ack/template-preflight-cache-ledger.ts";
 import { groupRetainedCapacityOutcomes } from "../deploy/ack/workload-capacity.ts";
 import {
 	matchingWorkloadExecutionCapacityV1,
@@ -705,6 +708,81 @@ test("retained SDK mount keeps the original profile and verifies separate select
 	};
 	const readEvidence = (hash) =>
 		readFileSync(join(temp, "evidence", "capacity", hash + ".json"));
+	const originalsFile = join(temp, "originals.json");
+	const originalInput = {
+		schemaVersion: 1,
+		selectedSource: sourceSha,
+		revision: 1,
+		archiveSha256: hash(profileArchive),
+		installation,
+		originals: originals.map(({ profile, bytes }) => ({
+			sourceSha: originalSource,
+			profile,
+			receipt: encode(bytes),
+		})),
+	};
+	writeFileSync(originalsFile, JSON.stringify(originalInput), { mode: 0o600 });
+	const variable = "AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE";
+	const previous = process.env[variable];
+	process.env[variable] = originalsFile;
+	t.after(() => {
+		if (previous === undefined) delete process.env[variable];
+		else process.env[variable] = previous;
+	});
+	const input = {
+		context: { ...installation, sourceCommit: sourceSha },
+		secrets: temp,
+		sdkPlan: plan,
+		sdk: {
+			readRetainedSdkOriginals,
+			retainedSdkValidationEvidencePath,
+			retainedSdkCandidateEvidencePath,
+		},
+		settings: () => ({
+			templates: {
+				codex: {
+					modelId: "fixture-model",
+					configurationRevision: "fixture-config",
+				},
+			},
+		}),
+	};
+	const candidatePaths = new Set();
+	const resolved = cacheSdkAuthority(
+		input,
+		{ attempts: authority.measurement.attempts },
+		cacheResultReader(temp),
+		(path) => candidatePaths.add(path),
+	);
+	for (const target of retained) {
+		assert.equal(
+			hasRetainedSdkCapacity(target, profiles, readEvidence, {
+				...resolved,
+				measurements: records,
+			}),
+			true,
+		);
+	}
+	assert.deepEqual(
+		candidatePaths,
+		new Set(
+			candidates.map((bytes) => retainedSdkCandidateEvidencePath(hash(bytes))),
+		),
+	);
+	writeFileSync(
+		originalsFile,
+		JSON.stringify({ ...originalInput, selectedSource: originalSource }),
+	);
+	assert.throws(
+		() =>
+			cacheSdkAuthority(
+				input,
+				{ attempts: authority.measurement.attempts },
+				cacheResultReader(temp),
+				() => {},
+			),
+		/RETAINED_SDK_CAPACITY_INPUT_DRIFT/u,
+	);
 	assertRetainedSdkCapacityMount(
 		plan,
 		manifest,
