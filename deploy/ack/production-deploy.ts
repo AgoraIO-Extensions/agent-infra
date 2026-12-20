@@ -592,6 +592,7 @@ type Context = {
 	selectedWorkerCompanion?: Buffer;
 	selectedProductionRenderer?: boolean;
 	selectedProductionConsumer?: string;
+	productionDispatch?: ReturnType<typeof readProductionDispatch>;
 	productionRenderInputs?: { fixed: string; measured: string; materializedFixed?: string; overlays: Map<string, string> };
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
@@ -1839,6 +1840,8 @@ function prepareNetworkPolicyVerifier(context: Context): void {
 	const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
 	if (!workspace?.startsWith("/") || !sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA || !sha40.test(metadata.tree?.sha ?? ""))
 		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the protected executor source tree is unavailable");
+	if (context.productionDispatch && context.productionDispatch.tree !== metadata.tree.sha)
+		throw productionDispatchChanged();
 	context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE = metadata.tree.sha;
 	prepareExecutorYaml(context);
 	for (const [name, key] of Object.entries(networkEvidenceFiles)) {
@@ -3682,20 +3685,62 @@ const measurementStep = { preflight: "template preflight", "preflight-retained":
 type PreflightCommand = keyof typeof measurementStep;
 type ProductionGate = { output: string; pending: boolean };
 
-// The production workflow verifies the dispatch archive against this tree before launching the executor.
-function requireProductionSingleAgentStatement(context: Context, statement: string) {
-	const workspace = context.env.GITHUB_WORKSPACE!;
-	const path = "deploy/ack/operator/single-agent-release-compat.sql";
+function productionDispatchChanged() {
+	return new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the ordinary write tool differs from the protected executor source");
+}
+
+function productionDispatchGit(context: Context, ...args: string[]) {
+	return capture(context, "git", ["--no-replace-objects", "-C", context.env.GITHUB_WORKSPACE!, ...args], { secret: true });
+}
+
+function readProductionDispatch(context: Context) {
+	const directory = (name: string) => {
+		if (!isAbsolute(name)) throw productionDispatchChanged();
+		const entry = lstatSync(name);
+		if (!entry.isDirectory()) throw productionDispatchChanged();
+		return { path: realpathSync(name), dev: entry.dev, ino: entry.ino };
+	};
 	try {
-		const metadata = JSON.parse(readFileSync(join(context.env.RUNNER_TEMP!, "executor-commit.json"), "utf8"));
-		const tree = metadata.tree?.sha;
-		const git = (...args: string[]) => capture(context, "git", ["--no-replace-objects", "-C", workspace, ...args], { secret: true });
-		if (!sha40.test(context.env.GITHUB_SHA ?? "") || metadata.sha !== context.env.GITHUB_SHA ||
-			typeof tree !== "string" || !sha40.test(tree) || git("write-tree").trim() !== tree ||
-			!statement.length || git("show", tree + ":" + path) !== statement)
-			throw new Error();
+		const workspace = directory(context.env.GITHUB_WORKSPACE!);
+		const git = directory(join(workspace.path, ".git"));
+		const runner = directory(context.env.RUNNER_TEMP!);
+		const file = join(runner.path, "executor-commit.json");
+		const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const entry = fstatSync(fd, { bigint: true });
+			if (!entry.isFile()) throw productionDispatchChanged();
+			const bytes = readFileSync(fd);
+			const metadata = JSON.parse(bytes.toString("utf8"));
+			const tree = metadata.tree?.sha;
+			const commit = context.env.GITHUB_SHA ?? "";
+			if (!sha40.test(commit) || metadata.sha !== commit || typeof tree !== "string" || !sha40.test(tree) ||
+				productionDispatchGit(context, "write-tree").trim() !== tree) throw productionDispatchChanged();
+			const current = lstatSync(file, { bigint: true });
+			if (!current.isFile() || entry.dev !== current.dev || entry.ino !== current.ino ||
+				entry.size !== BigInt(bytes.length) || entry.mtimeNs !== current.mtimeNs || entry.ctimeNs !== current.ctimeNs)
+				throw productionDispatchChanged();
+			return { workspace, git, runner, commit, tree, metadata: {
+				dev: entry.dev, ino: entry.ino, mtimeNs: entry.mtimeNs, ctimeNs: entry.ctimeNs, digest: productionRenderSha(bytes),
+			} };
+		} finally {
+			closeSync(fd);
+		}
 	} catch {
-		throw new DeployError("DEPLOY_EXECUTOR_SOURCE_INVALID", "the single Agent transaction differs from the protected executor source");
+		throw productionDispatchChanged();
+	}
+}
+
+function requireProductionDispatchTool(context: Context, path: string) {
+	try {
+		const bound = context.productionDispatch;
+		if (!bound || !isDeepStrictEqual(readProductionDispatch(context), bound)) throw productionDispatchChanged();
+		const file = join(bound.workspace.path, path);
+		const contents = productionDispatchGit(context, "show", bound.tree + ":" + path);
+		if (!contents || realpathSync(file) !== file || !lstatSync(file).isFile() ||
+			!readFileSync(file).equals(Buffer.from(contents))) throw productionDispatchChanged();
+		return { file, contents };
+	} catch {
+		throw productionDispatchChanged();
 	}
 }
 
@@ -4000,29 +4045,11 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					return { exitCode: 2 };
 				}
 				const { manifest, values } = selected;
-				const relativePrewarm = "deploy/ack/prewarm-rollout-caches.ts";
-				const prewarmTool = join(work, "source", relativePrewarm);
-				const release = confirmAction();
-				const prewarmChanged = () => new DeployError("DEPLOY_PRODUCTION_RENDER_APP_CHANGED",
-					"the rollout cache tool differs from the App selected for the chart");
-				let committedPrewarm: string;
-				try {
-					committedPrewarm = capture(context, "git", ["--no-replace-objects", "-C", context.source,
-						"show", release.source.sha + ":" + relativePrewarm], { secret: true });
-				} catch {
-					throw prewarmChanged();
-				}
-				const confirmPrewarm = () => {
-					try {
-						if (committedPrewarm && realpathSync(prewarmTool) === prewarmTool && lstatSync(prewarmTool).isFile() &&
-							readFileSync(prewarmTool).equals(Buffer.from(committedPrewarm))) return;
-					} catch { /* Do not disclose checkout details. */ }
-					throw prewarmChanged();
-				};
+				const requirePrewarm = () => requireProductionDispatchTool(context, "deploy/ack/prewarm-rollout-caches.ts").file;
 				const planFile = join(temporary, "single-agent-release-plan.json");
 				const singleAgent = (phase: "check" | "prepare" | "publish") => {
 					confirmAction();
-					confirmPrewarm();
+					requirePrewarm();
 					if (phase !== "publish" && lstatSync(planFile, { throwIfNoEntry: false }))
 						throw productionRenderInputsChanged();
 					let inputFailure: unknown;
@@ -4032,7 +4059,9 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 						if (tool === "kubectl") {
 							try {
 								confirmAction();
-								if (input !== undefined) requireProductionSingleAgentStatement(context, input);
+								if (input !== undefined && requireProductionDispatchTool(context,
+									"deploy/ack/operator/single-agent-release-compat.sql").contents !== input)
+									throw productionDispatchChanged();
 							} catch (error) { inputFailure = error; throw error; }
 						}
 						return run(tool, args, "none", { input, timeout: 45_000 });
@@ -4080,8 +4109,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					bootstrapRegistry: () => bootstrapRegistry(manifest),
 					prewarm: () => {
 						confirmAction();
-						confirmPrewarm();
-						const result = run("node", [prewarmTool, "--rendered", manifest,
+						const result = run("node", [requirePrewarm(), "--rendered", manifest,
 							"--release", lane.release, "--release-namespace", lane.helmHistoryNamespace], "none");
 						output += redactEvaluationOutput(context, result.stdout);
 						if (result.status !== 0) {
@@ -4090,7 +4118,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 							return 2;
 						}
 						confirmAction();
-						confirmPrewarm();
+						requirePrewarm();
 						return 0;
 					},
 				});
@@ -4810,6 +4838,9 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 		} else {
 			startStage(context, "executor binding");
 			recordExecutor(context);
+			// The workflow verified the dispatch archive before starting this process.
+			if (phase === "apply" && context.inputs.command === "deploy" && !context.inputs.resume)
+				context.productionDispatch = readProductionDispatch(context);
 			await connect(context);
 			startStage(context, "executor binding");
 			bindPlannedExecutor(context);

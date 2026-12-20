@@ -890,6 +890,7 @@ function harness({
 	mkdirSync(temp);
 	const workspace = join(root, "executor-source");
 	mkdirSync(join(workspace, "deploy", "ack"), { recursive: true });
+	mkdirSync(join(workspace, ".git"));
 	const yaml = join(root, "package");
 	mkdirSync(yaml);
 	if (ordinaryReadback) {
@@ -2738,12 +2739,17 @@ case "$1" in
         ls-tree) if [[ "\${TEST_APP_COMPANION_MISSING:-}" != 1 ]]; then echo tracked; fi ;;
         write-tree)
           [[ "$3" == "$GITHUB_WORKSPACE" ]] || exit 5
-          if [[ "$TEST_WRITE_FAILURE" == tool-drift ]]; then echo ${"a".repeat(40)}; else echo ${executorTree}; fi ;;
-        show) if [[ "$3" == "$GITHUB_WORKSPACE" && "$5" == "${executorTree}:deploy/ack/operator/single-agent-release-compat.sql" ]]; then
-                cat ${JSON.stringify(join(dirname(executable), "operator/single-agent-release-compat.sql"))}
-                exit $?
+          if [[ -f ${JSON.stringify(join(temp, "executor-index-changed"))} ]]; then echo ${"a".repeat(40)}; else echo ${executorTree}; fi ;;
+        show)
+              if [[ "$3" == "$GITHUB_WORKSPACE" ]]; then
+                case "$5" in
+                  "${executorTree}:deploy/ack/prewarm-rollout-caches.ts")
+                    cat ${JSON.stringify(join(dirname(executable), "prewarm-rollout-caches.ts"))}; exit $? ;;
+                  "${executorTree}:deploy/ack/operator/single-agent-release-compat.sql"|"${"a".repeat(40)}:deploy/ack/operator/single-agent-release-compat.sql")
+                    cat ${JSON.stringify(join(dirname(executable), "operator/single-agent-release-compat.sql"))}; exit $? ;;
+                esac
               fi
-               if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
+              if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
                 cat ${JSON.stringify(fixture)}/"\${5#*:}"
                 exit 0
               fi
@@ -15867,16 +15873,21 @@ function stubSelectedProductionWrite(h, privateRoot, observed) {
 	);
 	const sqlDigest = createHash("sha256").update(sql).digest("hex");
 	const app = join(h.root, "app-source-fixture");
+	const workspace = h.env().GITHUB_WORKSPACE;
+	const operator = join(workspace, "deploy/ack/operator");
+	mkdirSync(operator, { recursive: true });
+	writeFileSync(join(operator, "single-agent-release-compat.sql"), sql);
+
 	copyFileSync(
 		fileURLToPath(
 			new URL("../deploy/ack/prewarm-rollout-caches.ts", import.meta.url),
 		),
-		join(app, "deploy/ack/prewarm-rollout-caches.ts"),
+		join(workspace, "deploy/ack/prewarm-rollout-caches.ts"),
 	);
-	mkdirSync(join(app, "node_modules"));
-	symlinkSync(
+	cpSync(
 		dirname(fileURLToPath(import.meta.resolve("yaml/package.json"))),
-		join(app, "node_modules/yaml"),
+		join(h.root, "package"),
+		{ recursive: true },
 	);
 	writeFileSync(
 		join(app, "deploy/ack/chart/templates/prewarm-fixture.yaml"),
@@ -15918,7 +15929,12 @@ ${readFileSync(capacity, "utf8")}`,
 		"node",
 		`
 if [[ "$1" == */prewarm-rollout-caches.ts ]]; then
-  [[ "$1" == "$(cd "$AGENT_INFRA_SOURCE_WORKTREE" && pwd -P)/deploy/ack/prewarm-rollout-caches.ts" &&
+  if [[ "$1" == "$(cd "$AGENT_INFRA_SOURCE_WORKTREE" && pwd -P)/deploy/ack/prewarm-rollout-caches.ts" ]]; then
+    cp "$3" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
+    echo "App attempted prewarm" >> ${events}
+    exec ${JSON.stringify(process.execPath)} "$@"
+  fi
+  [[ "$1" == "$(cd "$GITHUB_WORKSPACE" && pwd -P)/deploy/ack/prewarm-rollout-caches.ts" &&
     "$2" == --rendered && -f "$3" && "$4" == --release && "$5" == agent-infra &&
     "$6" == --release-namespace && "$7" == "$EXPECT_HISTORY_NAMESPACE" && "$#" == 7 ]] || exit 95
   cp "$3" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
@@ -15967,7 +15983,7 @@ if [[ "$*" == *"get imagecaches.eci.alibabacloud.com fixture-rollout -o json" ]]
     "meta.helm.sh/release-namespace": process.env.EXPECT_HISTORY_NAMESPACE,
   };
   object.status = { phase: "Ready" };
-  console.log(JSON.stringify(object));'     "$AGENT_INFRA_SOURCE_WORKTREE/deploy/ack/prewarm-rollout-caches.ts" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
+  console.log(JSON.stringify(object));'     "$GITHUB_WORKSPACE/deploy/ack/prewarm-rollout-caches.ts" ${JSON.stringify(join(h.root, "ordinary-prewarm-render.yaml"))}
   exit $?
 fi`,
 	);
@@ -15997,7 +16013,16 @@ if [[ "$1" == --kubeconfig ]]; then
             echo private-agent-fixture.stderr.invalid >&2
             kill -TERM "$$"
           fi
-          if [[ "$TEST_WRITE_FAILURE" == managed* || "$TEST_WRITE_FAILURE" == tool-drift ]]; then
+          if [[ "$TEST_WRITE_FAILURE" == joint-sql-drift ]]; then
+            ${JSON.stringify(process.execPath)} --input-type=module -e '
+import { readFileSync, writeFileSync } from "node:fs";
+const path = process.env.RUNNER_TEMP + "/executor-commit.json";
+const receipt = JSON.parse(readFileSync(path, "utf8"));
+receipt.tree.sha = "a".repeat(40);
+writeFileSync(path, JSON.stringify(receipt));
+writeFileSync(process.env.RUNNER_TEMP + "/executor-index-changed", "");' || exit $?
+          fi
+          if [[ "$TEST_WRITE_FAILURE" == managed* || "$TEST_WRITE_FAILURE" == tool-drift || "$TEST_WRITE_FAILURE" == joint-drift || "$TEST_WRITE_FAILURE" == joint-sql-drift ]]; then
             printf '%s' '${historicalValues}'
             exit 0
           fi
@@ -16080,6 +16105,13 @@ test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Veri
 						"helm-drift",
 						"scratch-drift",
 						"tool-drift",
+						"joint-drift",
+						"joint-sql-drift",
+						"executor-directory-drift",
+						"material-drift",
+						"app-decoy",
+						"executor-drift",
+						"executor-missing-drift",
 					]
 				: []),
 		]) {
@@ -16165,15 +16197,53 @@ if [[ -f ${applied} ]]; then
 fi`,
 				);
 				stubSelectedProductionWrite(h, privateRoot, observed);
+				const appDecoyMarker = join(h.root, "app-prewarm-executed");
+				const appPrewarm = join(
+					h.root,
+					"app-source-fixture/deploy/ack/prewarm-rollout-caches.ts",
+				);
+				if (uid === "app-decoy") {
+					writeFileSync(
+						appPrewarm,
+						`import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(appDecoyMarker)}, "synthetic App prewarm executed"); process.exitCode = 95;`,
+					);
+				} else {
+					assert.ok(!existsSync(appPrewarm));
+				}
+
 				const gateSource = readFileSync(observed.gate, "utf8");
 				writeFileSync(
 					observed.gate,
-					gateSource.replace(
+					(
+						'import { rmSync as rmDispatchTool, cpSync as copyDispatch, renameSync as moveDispatch } from "node:fs";' +
+						String.fromCharCode(10) +
+						gateSource
+					).replace(
 						'event("write approval");',
-						`
-event("write approval");
+						`event("write approval");
 if (process.env.TEST_WRITE_FAILURE === "app-drift")
-  writeFileSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/deploy/ack/prewarm-rollout-caches.ts", "throw new Error('fixture changed App');");
+  writeFileSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/deploy/ack/chart/Chart.yaml",
+    readFileSync(process.env.AGENT_INFRA_SOURCE_WORKTREE + "/deploy/ack/chart/Chart.yaml", "utf8") + "# changed after approval" + String.fromCharCode(10));
+if (process.env.TEST_WRITE_FAILURE === "material-drift")
+  writeFileSync(new URL("../.secrets/prod/material/fixture-pull.json", import.meta.url), "changed synthetic Registry material");
+if (process.env.TEST_WRITE_FAILURE === "executor-drift")
+  writeFileSync(process.env.GITHUB_WORKSPACE + "/deploy/ack/prewarm-rollout-caches.ts", "throw new Error('synthetic executor drift');");
+if (process.env.TEST_WRITE_FAILURE === "executor-directory-drift") {
+  const workspace = process.env.GITHUB_WORKSPACE;
+  moveDispatch(workspace, workspace + "-original");
+  copyDispatch(workspace + "-original", workspace, { recursive: true });
+}
+if (process.env.TEST_WRITE_FAILURE === "executor-missing-drift")
+  rmDispatchTool(process.env.GITHUB_WORKSPACE + "/deploy/ack/prewarm-rollout-caches.ts");
+if (["tool-drift", "joint-drift"].includes(process.env.TEST_WRITE_FAILURE)) {
+  writeFileSync(process.env.RUNNER_TEMP + "/executor-index-changed", "");
+  if (process.env.TEST_WRITE_FAILURE === "joint-drift") {
+    const path = process.env.RUNNER_TEMP + "/executor-commit.json";
+    const receipt = JSON.parse(readFileSync(path, "utf8"));
+    receipt.tree.sha = "a".repeat(40);
+    writeFileSync(path, JSON.stringify(receipt));
+  }
+}
 if (process.env.TEST_WRITE_FAILURE === "helm-drift")
   writeFileSync(new URL("../values-prod.yaml", import.meta.url), "{}");
 if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
@@ -16202,19 +16272,29 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 				const release = h.output().match(/^release_identity=(.*)$/mu)?.[1];
 				assert.ok(release);
 				observed.clear();
-				const success = ["matched", "first-install", "managed"].includes(uid);
+				const success = [
+					"matched",
+					"first-install",
+					"managed",
+					"app-decoy",
+				].includes(uid);
+				const status = h.run("apply", {
+					...env,
+					...deployApply,
+					...h.uploadAdministratorPlan(),
+					PLANNED_RELEASE: release,
+					PLANNED_DEPLOY_IDENTITY: mode,
+					PLANNED_REASONS: reasons.join(","),
+					...(reasons.length > 0 && { APPROVAL_RESULT: "success" }),
+					TEST_POST_DEPLOY_UID: uid,
+					TEST_WRITE_FAILURE: uid,
+				});
+				assert.ok(
+					!existsSync(appDecoyMarker),
+					"the selected App prewarm decoy ran",
+				);
 				assert.equal(
-					h.run("apply", {
-						...env,
-						...deployApply,
-						...h.uploadAdministratorPlan(),
-						PLANNED_RELEASE: release,
-						PLANNED_DEPLOY_IDENTITY: mode,
-						PLANNED_REASONS: reasons.join(","),
-						...(reasons.length > 0 && { APPROVAL_RESULT: "success" }),
-						TEST_POST_DEPLOY_UID: uid,
-						TEST_WRITE_FAILURE: uid,
-					}),
+					status,
 					success ? 0 : 1,
 					`${h.stderr()}\n${observed.events().join("\n")}\n${JSON.stringify(h.receipt().steps.at(-1))}`,
 				);
@@ -16249,9 +16329,35 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 						"write approval",
 						1,
 					],
-					"tool-drift": [
+					"tool-drift": ["DEPLOY_EXECUTOR_SOURCE_INVALID", "write approval", 1],
+					"joint-sql-drift": [
 						"DEPLOY_EXECUTOR_SOURCE_INVALID",
 						"single-agent-current",
+						1,
+					],
+					"executor-directory-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"joint-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"executor-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"executor-missing-drift": [
+						"DEPLOY_EXECUTOR_SOURCE_INVALID",
+						"write approval",
+						1,
+					],
+					"material-drift": [
+						"DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED",
+						"write approval",
 						1,
 					],
 				}[uid];
@@ -16269,6 +16375,15 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 						assert.match(receipt.error, new RegExp(code, "u"));
 					else assert.deepEqual(receipt.steps.at(-1).errorCodes, [code]);
 					assert.ok(!eventsDuringApply.includes("helm-upgrade"));
+					if (uid.endsWith("-drift")) {
+						for (const event of [
+							"single-agent-revoke",
+							"registry",
+							"prewarm",
+							"prewarm-cache",
+						])
+							assert.ok(!eventsDuringApply.includes(event));
+					}
 					assert.ok(!eventsDuringApply.includes("single-agent-publish"));
 					assert.deepEqual(h.verifyReads(), []);
 					const log = gunzipSync(
