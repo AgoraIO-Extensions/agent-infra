@@ -155,8 +155,23 @@ RUN SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" node --input-type=module -e '\
   if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("RUNTIME_IMAGE_TIMESTAMP_INVALID"); \
   const {utimesSync} = await import("node:fs"); \
   utimesSync("/usr/local", epoch, epoch);'
+# The preview candidate has a separate image-owned root and no discovery configuration.
+COPY --chown=0:0 --chmod=0444 deploy/runtime/skills/connection-result/ /opt/agent-infra-paseo-skills/connection-result/
+COPY --chown=0:0 --chmod=0444 packages/agent-runtime/src/paseo-fixed-skill.manifest.json /opt/agent-infra-paseo-skills/manifest.json
+RUN SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
+  import {createHash} from "node:crypto"; \
+  import {readFileSync, writeFileSync} from "node:fs"; \
+  const root = "/opt/agent-infra-paseo-skills"; \
+  const manifest = readFileSync(root + "/manifest.json"); \
+  const manifestSha256 = createHash("sha256").update(manifest).digest("hex"); \
+  const {packageSha256} = JSON.parse(manifest); \
+  writeFileSync(root + "/build.json", JSON.stringify({schemaVersion:1, sourceRevision:process.env.SOURCE_COMMIT, manifestSha256, packageSha256}) + "\n", {mode:0o444});' \
+  && chmod 0555 /opt/agent-infra-paseo-skills /opt/agent-infra-paseo-skills/connection-result
 VOLUME ["/var/lib/agent-runtime"]
 USER 1000:1000
+RUN SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
+  import {verifyPaseoFixedSkill} from "@agent-infra/agent-runtime"; \
+  await verifyPaseoFixedSkill("codex", process.env.SOURCE_COMMIT);'
 CMD ["/bin/sh", "./start-runtime-host.sh"]
 
 # Test tools and source stay outside the default production image. The fixed
