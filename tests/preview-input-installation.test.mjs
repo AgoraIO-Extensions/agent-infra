@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -325,12 +326,16 @@ function limitedInstall(attributes) {
 		return Object.hasOwn(resourceKinds, attributes.resource);
 	return (
 		attributes.verb === "patch" &&
-		((attributes.group === admission &&
-			attributes.resource === "validatingadmissionpolicies" &&
-			(attributes.name === legacyName ||
-				/^agent-infra-preview-p[2-5]-resource-scope$/u.test(
-					attributes.name,
-				))) ||
+		((attributes.group === "" &&
+			attributes.resource === "secrets" &&
+			attributes.namespace === control &&
+			attributes.name === "p3-input-source") ||
+			(attributes.group === admission &&
+				attributes.resource === "validatingadmissionpolicies" &&
+				(attributes.name === legacyName ||
+					/^agent-infra-preview-p[2-5]-resource-scope$/u.test(
+						attributes.name,
+					))) ||
 			(attributes.group === "rbac.authorization.k8s.io" &&
 				attributes.resource === "roles" &&
 				/^p[2-5]-log-writer$/u.test(attributes.name) &&
@@ -356,7 +361,7 @@ function applyRecordedPatch(object, operations) {
 		else {
 			assert.ok(
 				(op === "replace" &&
-					/^\/(?:spec(?:\/validations\/[0-2]\/expression)?|rules(?:\/\d+\/resourceNames)?)$/u.test(
+					/^\/(?:data\/helm-deploy-key|spec(?:\/validations\/[0-2]\/expression)?|rules(?:\/\d+\/resourceNames)?)$/u.test(
 						path,
 					)) ||
 					(op === "add" &&
@@ -616,7 +621,7 @@ async function fixture(slot) {
 			}
 			assert.ok(
 				limitedInstall({
-					group: args[1].slice(args[1].indexOf(".") + 1),
+					group: args[1].split(".").slice(1).join("."),
 					resource: args[1].split(".")[0],
 					verb: "patch",
 					name: args[2],
@@ -688,6 +693,382 @@ async function fixture(slot) {
 		browserSites,
 	};
 }
+
+async function rotationFixture() {
+	const base = await fixture("p3");
+	const { target, io } = base;
+	const { installPreviewInputs } = await import(
+		"../deploy/ack/preview-input-installation.ts"
+	);
+	const { createHash } = await import("node:crypto");
+	const repository = "ssh://git@source.example.test/ai/helm.git";
+	const trust = (label) => {
+		const fingerprint = `SHA256:${createHash("sha256").update(label).digest("base64").slice(0, -1)}`;
+		const hostRecord = Buffer.from("fixture-host-record").toString("base64");
+		return {
+			keyFingerprint: fingerprint,
+			sourceTrustSha256: createHash("sha256")
+				.update(JSON.stringify([repository, fingerprint, hostRecord]))
+				.digest("hex"),
+			sourceData: {
+				"helm-repository": Buffer.from(repository).toString("base64"),
+				"helm-deploy-key": Buffer.from(label).toString("base64"),
+				"known-hosts": hostRecord,
+			},
+		};
+	};
+	const previous = { ...target, ...trust("fixture-original-key") };
+	const replacement = {
+		...target,
+		...trust("fixture-replacement-key"),
+		publicSource: "c".repeat(40),
+	};
+	const plan = installPreviewInputs("plan", previous, io);
+	const {
+		slot,
+		namespace,
+		namespaceUid,
+		controlUid,
+		clusterUid,
+		legacyUid,
+		legacyBindingUid,
+		publicSource,
+		privateSource,
+		objects,
+		state,
+	} = installPreviewInputs("apply", previous, io, plan);
+	const receipt = {
+		slot,
+		namespace,
+		namespaceUid,
+		controlUid,
+		clusterUid,
+		legacyUid,
+		legacyBindingUid,
+		publicSource,
+		privateSource,
+		objects,
+		state,
+	};
+	base.writes.length = 0;
+	return {
+		...base,
+		replacement,
+		original: { target: previous, plan, receipt },
+	};
+}
+
+test("p3 rotation plans and changes one existing Secret, then reads it without a second write", async () => {
+	const { io, objects, writes, original, replacement } =
+		await rotationFixture();
+	const { rotatePreviewInputSource, installPreviewInputs } = await import(
+		"../deploy/ack/preview-input-installation.ts"
+	);
+	const sourceId = `secret/${control}/p3-input-source`;
+	const inputId = `secret/${control}/p3-deploy-input`;
+	const source = objects.get(sourceId);
+	source.metadata.labels = { retained: "label" };
+	source.metadata.annotations["fixture.example/retained"] = "annotated";
+	objects.get(inputId).data = { delivery: "fixture-published-data" };
+	const before = structuredClone(objects);
+	const plan = rotatePreviewInputSource("plan", replacement, io, original);
+	assert.equal(plan.secret.uid, source.metadata.uid);
+	assert.equal(plan.secret.resourceVersion, source.metadata.resourceVersion);
+	assert.equal(plan.previous.keyFingerprint, original.target.keyFingerprint);
+	assert.equal(plan.replacement.keyFingerprint, replacement.keyFingerprint);
+	assert.equal(writes.length, 0);
+	const applied = rotatePreviewInputSource(
+		"apply",
+		replacement,
+		io,
+		original,
+		plan,
+	);
+	assert.equal(applied.state, "installed");
+	assert.deepEqual(
+		writes.map(({ operation, args, body }) => [
+			operation,
+			args[2],
+			body.map(({ op, path }) => [op, path]),
+		]),
+		[
+			[
+				"patch",
+				"p3-input-source",
+				[
+					["test", "/metadata/uid"],
+					["test", "/metadata/resourceVersion"],
+					["replace", "/data/helm-deploy-key"],
+				],
+			],
+		],
+	);
+	const saved = objects.get(sourceId);
+	assert.notEqual(
+		saved.metadata.resourceVersion,
+		source.metadata.resourceVersion,
+	);
+	const expected = before.get(sourceId);
+	expected.metadata.resourceVersion = saved.metadata.resourceVersion;
+	expected.data["helm-deploy-key"] = replacement.sourceData["helm-deploy-key"];
+	assert.deepEqual(objects, before);
+	assert.deepEqual(
+		rotatePreviewInputSource("readback", replacement, io, original, plan),
+		applied,
+	);
+	assert.deepEqual(
+		rotatePreviewInputSource("apply", replacement, io, original, plan),
+		applied,
+	);
+	assert.equal(writes.length, 1);
+	assert.equal(installPreviewInputs("plan", replacement, io).state, "planned");
+	assert.throws(
+		() => installPreviewInputs("plan", original.target, io),
+		/OWNERSHIP_CHANGED/u,
+	);
+	assert.equal(writes.length, 1);
+});
+
+test("p3 rotation rejects a corrupted original version after adoption without writing", async (t) => {
+	const { rotatePreviewInputSource } = await import(entry);
+	const { io, original, replacement, writes, objects } =
+		await rotationFixture();
+	const plan = rotatePreviewInputSource("plan", replacement, io, original);
+	rotatePreviewInputSource("apply", replacement, io, original, plan);
+	const installed = structuredClone(objects);
+	for (const operation of ["readback", "apply"]) {
+		await t.test(operation, () => {
+			for (const resourceVersion of [
+				{ detail: "fixture-only-plan-marker" },
+				[],
+				true,
+				17,
+				"",
+				undefined,
+			]) {
+				assert.throws(
+					() =>
+						rotatePreviewInputSource(operation, replacement, io, original, {
+							...plan,
+							secret: { ...plan.secret, resourceVersion },
+						}),
+					{ message: "PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED" },
+				);
+			}
+			assert.equal(writes.length, 1);
+			assert.deepEqual(objects, installed);
+		});
+	}
+});
+
+test("p3 rotation requires a complete historical policy baseline before planning", async (t) => {
+	const { rotatePreviewInputSource } = await import(entry);
+	const { io, original, replacement, writes } = await rotationFixture();
+	const baseline = original.plan.legacyBaseline;
+	for (const [label, legacyBaseline] of Object.entries({
+		missing: undefined,
+		"wrong route": {
+			...baseline,
+			route: { detail: "fixture-only-plan-marker" },
+		},
+		"wrong version": { ...baseline, resourceVersion: 17 },
+		"missing predicates": { ...baseline, expressions: [] },
+		"wrong predicates": { ...baseline, expressions: [false, false, false] },
+	})) {
+		await t.test(label, () => {
+			assert.throws(
+				() =>
+					rotatePreviewInputSource("plan", replacement, io, {
+						...original,
+						plan: { ...original.plan, legacyBaseline },
+					}),
+				{ message: "PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED" },
+			);
+			assert.deepEqual(writes, []);
+		});
+	}
+});
+
+test("p3 rotation rejects mismatched installation evidence, source, identity and stale plans before writing", async (t) => {
+	const cases = {
+		"other slot": ({ replacement }) => {
+			replacement.profile = { ...replacement.profile, slot: "p5" };
+		},
+		"source missing": ({ objects }) => {
+			objects.delete(`secret/${control}/p3-input-source`);
+		},
+		"null data": ({ source }) => {
+			source.data = null;
+		},
+		"empty data": ({ source }) => {
+			source.data = {};
+		},
+		"missing key": ({ source }) => {
+			delete source.data["helm-deploy-key"];
+		},
+		"unapproved data": ({ source }) => {
+			source.data.extra = "fixture-unapproved";
+		},
+		"immutable Secret": ({ source }) => {
+			source.immutable = true;
+		},
+		"foreign owner": ({ source }) => {
+			source.metadata.ownerReferences = [{ name: "fixture-owner" }];
+		},
+		"wrong UID": ({ source }) => {
+			source.metadata.uid = uid(880);
+		},
+		"wrong cluster": ({ objects }) => {
+			objects.get("namespace//kube-system").metadata.uid = uid(881);
+		},
+		"wrong owner marker": ({ source }) => {
+			source.metadata.annotations = {};
+		},
+		"wrong installed receipt": ({ original }) => {
+			original.receipt.objects[0].uid = uid(882);
+		},
+		"wrong installer": ({ options }) => {
+			options.user = "second-installer";
+		},
+		"wrong groups": ({ options }) => {
+			options.groups = ["different-authorization"];
+		},
+		"missing patch permission": ({ options }) => {
+			options.deny = true;
+		},
+		"another repository": ({ replacement }) => {
+			replacement.sourceData["helm-repository"] = Buffer.from(
+				"ssh://git@source.example.test/ai/other.git",
+			).toString("base64");
+		},
+		"wider trust": ({ replacement }) => {
+			replacement.sourceData["known-hosts"] += "more";
+		},
+		"changed key input": ({ replacement }) => {
+			replacement.sourceData["helm-deploy-key"] += "more";
+		},
+		"new public source": ({ replacement }) => {
+			replacement.publicSource = "f".repeat(40);
+		},
+		"stale resource version": ({ source }) => {
+			source.metadata.resourceVersion = "888";
+		},
+		"legacy plan in place of a rotation plan": ({ original }, plan) => {
+			Object.assign(plan, original.plan);
+		},
+		"pending bootstrap migration": ({ objects }) => {
+			objects.get("clusterrole//agent-infra-preview-p3-bootstrap").rules.pop();
+		},
+	};
+	const { rotatePreviewInputSource } = await import(
+		"../deploy/ack/preview-input-installation.ts"
+	);
+	for (const [name, mutate] of Object.entries(cases)) {
+		await t.test(name, async () => {
+			const base = await rotationFixture();
+			const { replacement, io, original, objects, writes } = base;
+			const plan = rotatePreviewInputSource("plan", replacement, io, original);
+			mutate(
+				{ ...base, source: objects.get(`secret/${control}/p3-input-source`) },
+				plan,
+			);
+			const before = structuredClone(objects);
+			assert.throws(
+				() =>
+					rotatePreviewInputSource("apply", replacement, io, original, plan),
+				/^Error: PREVIEW_INPUT_INSTALLATION_[A-Z_]+$/u,
+			);
+			assert.deepEqual(objects, before);
+			assert.deepEqual(writes, []);
+		});
+	}
+});
+
+test("p3 rotation resolves a lost reply against the original Secret and hands conflicts back without a retry", async (t) => {
+	const { rotatePreviewInputSource } = await import(
+		"../deploy/ack/preview-input-installation.ts"
+	);
+	for (const failure of [
+		"changed during patch",
+		"lost reply",
+		"lost reply and readback",
+	]) {
+		await t.test(failure, async () => {
+			const { io, objects, original, replacement, writes, save } =
+				await rotationFixture();
+			const plan = rotatePreviewInputSource("plan", replacement, io, original);
+			assert.throws(
+				() =>
+					rotatePreviewInputSource("readback", replacement, io, original, plan),
+				/INCOMPLETE/u,
+			);
+			const sourceId = `secret/${control}/p3-input-source`;
+			let attempts = 0;
+			const unreliable = {
+				...io,
+				kube(args, body) {
+					if (
+						failure === "lost reply and readback" &&
+						attempts &&
+						args[0] === "get"
+					)
+						throw new Error("fixture-private-detail from get");
+					if (args[0] !== "patch") return io.kube(args, body);
+					attempts++;
+					if (failure === "changed during patch") {
+						const source = objects.get(sourceId);
+						source.metadata.labels = { competing: "update" };
+						save(source, source.metadata.uid);
+						assert.throws(() => io.kube(args, body));
+					} else io.kube(args, body);
+					throw new Error("fixture-private-detail from patch");
+				},
+			};
+			if (failure === "lost reply")
+				assert.equal(
+					rotatePreviewInputSource(
+						"apply",
+						replacement,
+						unreliable,
+						original,
+						plan,
+					).state,
+					"installed",
+				);
+			else
+				assert.throws(
+					() =>
+						rotatePreviewInputSource(
+							"apply",
+							replacement,
+							unreliable,
+							original,
+							plan,
+						),
+					/^Error: PREVIEW_INPUT_INSTALLATION_(OWNERSHIP_CHANGED|READBACK_UNKNOWN)$/u,
+				);
+			assert.equal(attempts, 1);
+			if (failure === "changed during patch") {
+				assert.deepEqual(
+					objects.get(sourceId).data,
+					original.target.sourceData,
+				);
+				assert.throws(
+					() =>
+						rotatePreviewInputSource("apply", replacement, io, original, plan),
+					/OWNERSHIP_CHANGED/u,
+				);
+			} else {
+				assert.equal(
+					rotatePreviewInputSource("readback", replacement, io, original, plan)
+						.state,
+					"installed",
+				);
+			}
+			assert.equal(writes.length, 1);
+		});
+	}
+});
 
 test("p2 browser registration preserves p2 readback and p5 installation", async () => {
 	const { installPreviewInputs } = await import(entry);
@@ -1988,6 +2369,10 @@ test("the cold CLI binds the protected key and exact public/private source witho
 		);
 		const credentials = "fixture-ssh-secret-never-printed";
 		const keyFile = join(inbox, "input-key");
+		const newKeyFile = join(inbox, "replacement-key");
+		const newKeyBytes = "fixture-new-key-never-printed";
+		const newPublicKey = Buffer.from("fixture-new-public-key");
+		writeFileSync(newKeyFile, newKeyBytes, { mode: 0o600 });
 		const knownHostsFile = join(inbox, "known-hosts");
 		const descriptorFile = join(inbox, "descriptor");
 		const planFile = join(inbox, "plan");
@@ -2031,7 +2416,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 			legacy: io.legacy,
 			key: key.toString("base64"),
 			slots: Object.fromEntries(
-				["p2", "p5"].map((slot) => [slot, io.profile(slot)]),
+				["p2", "p3", "p5"].map((slot) => [slot, io.profile(slot)]),
 			),
 			credentials,
 			repository,
@@ -2054,7 +2439,7 @@ test("the cold CLI binds the protected key and exact public/private source witho
 const { basename, dirname } = require("node:path");
 const { appendFileSync, readFileSync, statSync, writeFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
-const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy, alternateInstaller } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
+const { root, target, legacy, key, slots, credentials, failure, repository, store, browser, useProxy, alternateInstaller, replacementKey, newPublicKey, newKeyBytes } = JSON.parse(readFileSync(${JSON.stringify(join(root, "fixture.json"))}));
 const proxy = ${JSON.stringify(proxy)};
 const args = process.argv.slice(2);
 const print = value => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
@@ -2062,7 +2447,7 @@ const find = name => args.indexOf(name);
 const mode = failure;
 switch (basename(process.argv[1])) {
 	case "ssh-keygen":
-		print("ssh-ed25519 " + key);
+		print("ssh-ed25519 " + (args.at(-1) === ${JSON.stringify(newKeyFile)} ? newPublicKey : key));
 		break;
 	case "git": {
 		if (args[0] === "ls-remote") {
@@ -2103,8 +2488,8 @@ switch (basename(process.argv[1])) {
 						GIT_SSH_COMMAND: ${JSON.stringify(
 							"ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes" +
 								" -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null" +
-								` -o UserKnownHostsFile='${knownHostsFile}' -i '${keyFile}'`,
-						)},
+								` -o UserKnownHostsFile='${knownHostsFile}' -i '`,
+						)} + (replacementKey ? ${JSON.stringify(newKeyFile)} : ${JSON.stringify(keyFile)}) + "'",
 					} : {}),
 				});
 			}
@@ -2127,7 +2512,7 @@ switch (basename(process.argv[1])) {
 		} else {
 			const path = args.at(-1);
 			if (path.endsWith("preview-deploy-admission.yaml")) { print("policy\\n---\\nbinding"); break; }
-			const [, slot] = path.match(/\\/(p[25])\\//);
+			const [, slot] = path.match(/\\/(p[235])\\//);
 			const profile = slots[slot];
 			const namespace = "agent-infra-preview-" + slot;
 			const pendingRotation = browser && slot === "p2" && !path.startsWith(browser.source);
@@ -2155,6 +2540,7 @@ switch (basename(process.argv[1])) {
 		const resourceKinds = ${JSON.stringify(resourceKinds)};
 		const legacyName = ${JSON.stringify(legacyName)};
 		const admission = ${JSON.stringify(admission)};
+		const control = ${JSON.stringify(control)};
 		const limitedInstall = ${limitedInstall.toString()};
 		const applyRecordedPatch = ${applyRecordedPatch.toString()};
 		const state = JSON.parse(readFileSync(store));
@@ -2201,7 +2587,15 @@ switch (basename(process.argv[1])) {
 			const object = state.objects[objectId];
 			recordInventory("get", objectId);
 			const user = args.find(arg => arg.startsWith("--as="))?.slice(5);
-			if ((mode === "inventory-role-readback-lost" && name.endsWith("-recovery-inventory") && object?.kind === "Role") ||
+			if (name === "p3-input-source" && mode === "rotation-null") {
+				print("null");
+			} else if (name === "p3-input-source" && mode === "rotation-malformed") {
+				print("{" + credentials);
+			} else if (name === "p3-input-source" && mode === "rotation-lost" &&
+				object?.data?.["helm-deploy-key"] === Buffer.from(newKeyBytes).toString("base64")) {
+				process.stderr.write(newKeyBytes);
+				process.exitCode = 1;
+			} else if ((mode === "inventory-role-readback-lost" && name.endsWith("-recovery-inventory") && object?.kind === "Role") ||
 				(mode === "bootstrap-readback-lost" && name === "agent-infra-preview-p2-bootstrap" &&
 				object?.rules?.at(-1)?.resources.includes("namespaces"))) {
 				process.exitCode = 1;
@@ -2219,8 +2613,31 @@ switch (basename(process.argv[1])) {
 			print({ apiVersion, kind, status: { allowed: user ? !denied && allowed(user, a) : limitedInstall(a) } });
 		} else if (args.includes("patch")) {
 			const [kind, name] = args.slice(find("patch") + 1);
-			const previous = state.objects[id(kind, name)];
-			if (args.includes("-p")) {
+			const namespace = args.includes("-n") ? args[find("-n") + 1] : undefined;
+			const previous = state.objects[id(kind, name, namespace)];
+			if (name === "p3-input-source") {
+				appendFileSync(store + ".source-patches", "attempt\\n");
+				assert.deepEqual(args.slice(find("patch")), ["patch", "secrets", name, "-n", control,
+					"--type=json", "--patch-file=/dev/stdin", "-o", "name"]);
+				const patch = JSON.parse(readFileSync("/dev/stdin", "utf8"));
+				assert.deepEqual(patch, [
+					{ op: "test", path: "/metadata/uid", value: previous.metadata.uid },
+					{ op: "test", path: "/metadata/resourceVersion", value: previous.metadata.resourceVersion },
+					{ op: "replace", path: "/data/helm-deploy-key", value: Buffer.from(newKeyBytes).toString("base64") },
+				]);
+				if (mode === "rotation-race") {
+					save({ ...previous, metadata: { ...previous.metadata, labels: { concurrent: "true" } } }, previous.metadata.uid);
+					try { applyRecordedPatch(state.objects[id(kind, name, namespace)], patch); }
+					catch { process.stderr.write("untrusted " + newKeyBytes); process.exitCode = 1; break; }
+					throw Error("the expected version test did not fail");
+				}
+				save(applyRecordedPatch(previous, patch), previous.metadata.uid);
+				if (mode === "rotation-lost") {
+					process.stderr.write("untrusted " + newKeyBytes);
+					process.exitCode = 1;
+					break;
+				}
+			} else if (args.includes("-p")) {
 				const [owned, version, patch] = JSON.parse(args[find("-p") + 1]);
 				assert.deepEqual(owned, { op: "test", path: "/metadata/uid", value: previous.metadata.uid });
 				assert.deepEqual(version, { op: "test", path: "/metadata/resourceVersion", value: previous.metadata.resourceVersion });
@@ -2289,7 +2706,9 @@ switch (basename(process.argv[1])) {
 			writeFileSync(join(tools, tool), fixtureScript, { mode: 0o700 });
 		const launch = (slot, failure, operation = "plan", source = {}) => {
 			const reviewedRepository = source.repository ?? repository;
-			const reviewedKey = source.key ?? key;
+			const reviewedKey =
+				source.key ?? (source.replacementKey ? newPublicKey : key);
+			const selectedDescriptor = source.descriptorPath ?? descriptorFile;
 			writeFileSync(
 				knownHostsFile,
 				source.knownHosts ?? "fixture-host-record",
@@ -2304,17 +2723,21 @@ switch (basename(process.argv[1])) {
 						privateSource: source.privateSource ?? target.privateSource,
 					},
 					repository: reviewedRepository,
-					key: reviewedKey.toString("base64"),
+					key: (source.replacementKey ? key : reviewedKey).toString("base64"),
 					failure,
+					replacementKey: source.replacementKey,
+					newPublicKey: reviewedKey.toString("base64"),
+					newKeyBytes,
 					useProxy: source.useProxy,
 					alternateInstaller: source.installer,
 				}),
 				{ mode: 0o600 },
 			);
 			writeFileSync(
-				descriptorFile,
+				selectedDescriptor,
 				JSON.stringify({
 					...descriptor,
+					...(source.replacementKey && { keyFile: newKeyFile }),
 					slot,
 					privateSource: source.privateSource ?? target.privateSource,
 					storageClass: source.storageClass ?? descriptor.storageClass,
@@ -2334,9 +2757,9 @@ switch (basename(process.argv[1])) {
 					slot,
 					laneRoot,
 					target.publicSource,
-					descriptorFile,
-					planFile,
-					...(source.receipt ? [source.receipt] : []),
+					selectedDescriptor,
+					source.planPath ?? planFile,
+					...(source.operands ?? (source.receipt ? [source.receipt] : [])),
 				],
 				{
 					encoding: "utf8",
@@ -2364,6 +2787,158 @@ switch (basename(process.argv[1])) {
 				],
 				{ encoding: "utf8" },
 			);
+		{
+			const originalP3 = {
+				descriptorPath: join(inbox, "p3-original-descriptor"),
+				planPath: join(inbox, "p3-original-plan"),
+			};
+			const p3Receipt = join(inbox, "p3-original-installed");
+			const rotation = {
+				descriptorPath: join(inbox, "p3-replacement-descriptor"),
+				planPath: join(inbox, "p3-rotation-plan"),
+				replacementKey: true,
+				operands: [originalP3.descriptorPath, originalP3.planPath, p3Receipt],
+			};
+			writeFileSync(
+				store,
+				JSON.stringify({ revision: 100, objects: Object.fromEntries(objects) }),
+			);
+			const p3Plan = launch("p3", "", "plan", originalP3);
+			assert.equal(p3Plan.status, 0, p3Plan.stderr);
+			const p3Installed = launch("p3", "", "apply", originalP3);
+			assert.equal(p3Installed.status, 0, p3Installed.stderr);
+			writeFileSync(p3Receipt, p3Installed.stdout, { mode: 0o600 });
+			const originals = rotation.operands.map((path) => readFileSync(path));
+			const sourceId = `secret/${control}/p3-input-source`;
+			const inputId = `secret/${control}/p3-deploy-input`;
+			const current = JSON.parse(readFileSync(store));
+			current.objects[sourceId].metadata.annotations[
+				"fixture.example/retained"
+			] = "present";
+			current.objects[inputId].data = { delivery: "fixture-published-data" };
+			writeFileSync(store, JSON.stringify(current));
+			const assertSafe = (result) => {
+				for (const secret of [credentials, newKeyBytes]) {
+					for (const output of [result.stdout, result.stderr])
+						for (const value of [
+							secret,
+							Buffer.from(secret).toString("base64"),
+						])
+							assert.equal(output.includes(value), false);
+				}
+			};
+			const rotated = launch("p3", "", "rotate-plan", rotation);
+			assert.equal(rotated.status, 0, rotated.stderr);
+			assertSafe(rotated);
+			assert.deepEqual(JSON.parse(readFileSync(store)), current);
+			assert.deepEqual(
+				JSON.parse(readFileSync(rotation.planPath, "utf8")),
+				JSON.parse(rotated.stdout),
+			);
+			assert.equal(statSync(rotation.planPath).mode & 0o777, 0o600);
+			assert.equal(existsSync(`${store}.source-patches`), false);
+			for (const [slot, mode, request] of [
+				["p5", "", rotation],
+				["p3", "rotation-null", rotation],
+				["p3", "rotation-malformed", rotation],
+				["p3", "forbidden", rotation],
+				[
+					"p3",
+					"",
+					{
+						...rotation,
+						repository: "ssh://git@other.fixture.test/ai/helm.git",
+					},
+				],
+				["p3", "", { ...rotation, key: Buffer.from("changed-public-key") }],
+				["p3", "", { ...rotation, planPath: originalP3.planPath }],
+			]) {
+				const rejected = launch(slot, mode, "rotate-apply", request);
+				assert.equal(rejected.status, 1);
+				assert.match(
+					rejected.stderr.trim(),
+					/^PREVIEW_INPUT_INSTALLATION_[A-Z_]+$/u,
+				);
+				assertSafe(rejected);
+				assert.equal(existsSync(`${store}.source-patches`), false);
+				assert.deepEqual(JSON.parse(readFileSync(store)), current);
+			}
+			const competing = launch("p3", "rotation-race", "rotate-apply", rotation);
+			assert.equal(competing.status, 1);
+			assertSafe(competing);
+			assert.equal(
+				readFileSync(`${store}.source-patches`, "utf8"),
+				"attempt\n",
+			);
+			const afterRace = JSON.parse(readFileSync(store));
+			assert.deepEqual(
+				afterRace.objects[sourceId].data,
+				current.objects[sourceId].data,
+			);
+			assert.deepEqual(afterRace.objects[sourceId].metadata.labels, {
+				concurrent: "true",
+			});
+			const rotation2 = {
+				...rotation,
+				planPath: join(inbox, "p3-rotation-plan-after-race"),
+			};
+			const fresh = launch("p3", "", "rotate-plan", rotation2);
+			assert.equal(fresh.status, 0, fresh.stderr);
+			const lost = launch("p3", "rotation-lost", "rotate-apply", rotation2);
+			assert.equal(lost.status, 1);
+			assert.equal(
+				lost.stderr.trim(),
+				"PREVIEW_INPUT_INSTALLATION_READBACK_UNKNOWN",
+			);
+			assertSafe(lost);
+			const readback = launch("p3", "", "rotate-readback", rotation2);
+			assert.equal(readback.status, 0, readback.stderr);
+			assert.equal(JSON.parse(readback.stdout).state, "installed");
+			assertSafe(readback);
+			const persisted = JSON.parse(readFileSync(store));
+			assert.equal(persisted.revision, afterRace.revision + 1);
+			afterRace.objects[sourceId].metadata.resourceVersion =
+				persisted.objects[sourceId].metadata.resourceVersion;
+			afterRace.objects[sourceId].data["helm-deploy-key"] =
+				Buffer.from(newKeyBytes).toString("base64");
+			assert.deepEqual(persisted.objects, afterRace.objects);
+			const repeat = launch("p3", "", "rotate-apply", rotation2);
+			assert.equal(repeat.status, 0, repeat.stderr);
+			assert.deepEqual(JSON.parse(repeat.stdout), JSON.parse(readback.stdout));
+			const malformedVersion = {
+				...rotation2,
+				planPath: join(inbox, "p3-rotation-plan-malformed-version"),
+			};
+			const malformedPlan = JSON.parse(fresh.stdout);
+			malformedPlan.secret.resourceVersion = { detail: newKeyBytes };
+			writeFileSync(malformedVersion.planPath, JSON.stringify(malformedPlan), {
+				mode: 0o600,
+			});
+			for (const operation of ["rotate-readback", "rotate-apply"]) {
+				const rejected = launch("p3", "", operation, malformedVersion);
+				assertSafe(rejected);
+				assert.equal(rejected.status, 1);
+				assert.equal(rejected.stdout, "");
+				assert.equal(
+					rejected.stderr.trim(),
+					"PREVIEW_INPUT_INSTALLATION_OWNERSHIP_CHANGED",
+				);
+				assert.deepEqual(JSON.parse(readFileSync(store)), persisted);
+			}
+			assert.equal(
+				readFileSync(`${store}.source-patches`, "utf8"),
+				"attempt\nattempt\n",
+			);
+			assert.deepEqual(
+				rotation.operands.map((path) => readFileSync(path)),
+				originals,
+			);
+			const ordinary = launch("p3", "", "plan", {
+				replacementKey: true,
+				planPath: join(inbox, "p3-after-rotation"),
+			});
+			assert.equal(ordinary.status, 0, ordinary.stderr);
+		}
 		let p2Installed;
 		let p2Plan;
 		for (const slot of ["p2", "p5"]) {
