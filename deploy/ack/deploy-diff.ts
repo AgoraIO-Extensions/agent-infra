@@ -148,6 +148,25 @@ export function deployReadyGate(target: DiffTarget, reads: ReadyGateReads): Diff
 
 type RenderedCandidate = { manifest: string; values: string[] };
 
+type PreflightReads = DiffReads & UpgradeChecks & Pick<PendingDiffReads, "pendingValues"> & {
+	confirmApproval: (manifest: string) => boolean;
+	bootstrapRegistry: (manifest: string) => boolean;
+	measure: (manifest: string) => number;
+};
+
+/** Run the original ordinary preflight gates and measurement on one verified candidate. */
+export function runDeployPreflight(target: DiffTarget, reads: PreflightReads): DiffResult {
+	const candidate = renderCandidate(target, reads, {
+		protectLiveHosts: false, checkImages: true, pendingValues: reads.pendingValues, preflight: true,
+	});
+	if ("exitCode" in candidate) return candidate;
+	const { manifest } = candidate;
+	if (!checkUpgradeNetwork(target, reads, manifest, "deploy") ||
+		!reads.confirmApproval(manifest) || !reads.bootstrapRegistry(manifest))
+		return { exitCode: 2 };
+	return { exitCode: reads.measure(manifest) };
+}
+
 /** Prepare the final ordinary write using the same checked layers as the formal diff. */
 export function prepareDeployWrite(target: DiffTarget, reads: WriteReads): DiffResult | (RenderedCandidate & { message?: string }) {
 	const rendered = renderCandidate(target, reads, { protectLiveHosts: true, checkImages: true });
@@ -168,22 +187,22 @@ function runDiff(target: DiffTarget, reads: DiffReads, gate?: Gate): DiffResult 
 
 function renderCandidate(target: DiffTarget, reads: DiffReads, options: {
 	protectLiveHosts: boolean; checkImages: boolean; pendingValues?: (layers: string[]) => string | undefined;
+	preflight?: boolean;
 }): RenderedCandidate | DiffResult {
 	const { release, namespace, helmHistoryNamespace, chart } = target;
 	const { kubectl, helm } = reads;
 	const split = helmHistoryNamespace !== namespace;
 	const location = ["-n", helmHistoryNamespace];
 	const refused = { exitCode: 2 };
-
 	const uid = kubectl("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}");
-	if (uid.status !== 0) return { ...refused, errorCode: "DEPLOY_DIFF_CLUSTER_UNVERIFIED" };
+	if (uid.status !== 0) return options.preflight ? refused : { ...refused, errorCode: "DEPLOY_DIFF_CLUSTER_UNVERIFIED" };
 	// Match command substitution, which strips trailing newlines without stripping other whitespace.
 	if (!target.kubeSystemUid || uid.stdout.replace(/\n+$/u, "") !== target.kubeSystemUid) return refused;
 	if (split && !deployedHistory(helm("history", release, ...location, "--max", "10", "-o", "json"))) return refused;
 	if (!matchesInstallation(kubectl("get", "namespace", namespace, "-o", "json"), reads.readInstallation)) return refused;
 	try {
 		const environmentValues = reads.readEnvironmentValues();
-		if (!hostsAllowed(target, environmentValues)) return refused;
+		if (!options.preflight && !hostsAllowed(target, environmentValues)) return refused;
 		if (options.protectLiveHosts && !releaseHostsRetained(target, kubectl("-n", namespace, "get", "ingress", "-o", "json"), environmentValues))
 			return refused;
 		const keys = [...environmentValues.matchAll(/^([A-Za-z_][A-Za-z0-9_]*):/gmu)].map(([, key]) => key);

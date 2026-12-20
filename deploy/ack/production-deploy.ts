@@ -12,7 +12,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
-import { deployDiff, deployPendingDiff, deployReadyGate, prepareDeployWrite } from "./deploy-diff.ts";
+import { deployDiff, deployPendingDiff, deployReadyGate, prepareDeployWrite, runDeployPreflight } from "./deploy-diff.ts";
 import { deployOrdinaryWrite } from "./deploy-ordinary-write.ts";
 import { bootstrapRegistryPull } from "./registry-bootstrap.ts";
 import { deployStatus } from "./deploy-status.ts";
@@ -2965,7 +2965,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 		verifyCommittedResults() {
 			if (committed) readRecoveryResults();
 		},
-		finish(admitMeasurement: () => void) {
+		finish(admitMeasurement: () => void, ordinary: boolean) {
 			if (!current || !retained) {
 				startStage(context, "preflight measurement");
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
@@ -2980,13 +2980,16 @@ async function preparation(context: Context, renderedCandidate?: string) {
 				// registered attempt (cap per tuple), measuring only what is still missing.
 				const transient = (codes: string[]) => !codes.includes("PREFLIGHT_ATTEMPT_LIMIT_REACHED") &&
 					codes.some(code => /^TEMPLATE_REAL_MODEL_[A-Z_]+$|^ACK_TEMPLATE_PREFLIGHT_[A-Z_]+_(RENEWAL_TIMEOUT|ABORTED)$/u.test(code));
-				const measure = (name: string, command: string) => {
+				const measure = (command: PreflightCommand) => {
+					const name = measurementStep[command];
 					for (let round = 1; ; round++) {
 						if (recovery) readRecoveryResults(true);
 						admitMeasurement();
 						// Current preflight also uses this flag when replacing same-key capacity evidence.
 						const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained && round === 1 ? "1" : "0" };
-						const { exitCode, output } = step({ ...context, env }, name, [command]);
+						const measurementContext = { ...context, env };
+						const { exitCode, output } = ordinary && context.selectedProductionRenderer
+							? productionCommand(measurementContext, command) : step(measurementContext, name, [command]);
 						adoptProductionMeasurementInputs(context);
 						if (exitCode === 0) return;
 						appendMeasurementLogs(context, output);
@@ -3003,8 +3006,8 @@ async function preparation(context: Context, renderedCandidate?: string) {
 						throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
 					}
 				};
-				if (!current) measure("template preflight", "preflight");
-				if (remeasureRetained || !status().retained) measure("retained capacity preflight", "preflight-retained");
+				if (!current) measure("preflight");
+				if (remeasureRetained || !status().retained) measure("preflight-retained");
 				checked = status();
 				if (!checked.sameInstallation || !checked.current || !checked.retained)
 					throw new DeployError("DEPLOY_PREFLIGHT_INCOMPLETE", "template validation or capacity evidence is incomplete");
@@ -3675,47 +3678,60 @@ async function requireBaselineConfirmation(context: Context, plan?: Receipt) {
 	}
 }
 
+const measurementStep = { preflight: "template preflight", "preflight-retained": "retained capacity preflight" } as const;
+type PreflightCommand = keyof typeof measurementStep;
+type ProductionGate = { output: string; pending: boolean };
+
 /** Ordinary production commands using the selected and verified render inputs. */
-function productionCommand(context: Context, operation?: { output: string; pending: boolean } | "deploy"): string {
+function productionCommand(context: Context, operation: PreflightCommand): { exitCode: number; output: string };
+function productionCommand(context: Context, operation?: ProductionGate | "deploy"): string;
+function productionCommand(context: Context, operation?: ProductionGate | "deploy" | PreflightCommand) {
 	const write = operation === "deploy";
+	const preflight = operation === "preflight" || operation === "preflight-retained" ? operation : undefined;
 	const gate = typeof operation === "object" ? operation : undefined;
-	const stepName = write ? "deploy" : gate ? "gate" : "diff";
-	const checksImages = !gate || gate.pending;
+	const stepName = preflight ? measurementStep[preflight] : write ? "deploy" : gate ? "gate" : "diff";
+	const checksImages = !preflight && (!gate || gate.pending);
 	startStage(context, stepName);
 	requireSelectedProductionConsumer(context);
 	const root = realpathSync(join(context.helm, "agent-infra"));
 	const work = realpathSync(context.work);
 	const lane = context.lane!;
-	const staged = stageSelectedProductionValues(context, root, gate?.pending ?? false);
+	let staged: ReturnType<typeof stageSelectedProductionValues> | undefined;
 	const started = Date.now();
 	let output = "";
-	console.log(`Running ${stepName}`);
-	try {
-		const env: NodeJS.ProcessEnv = {
-			...context.env,
+	const env: NodeJS.ProcessEnv = { ...context.env };
+	delete env.ACTIONS_RESULTS_URL;
+	delete env.ACTIONS_RUNTIME_TOKEN;
+	delete env.ACTIONS_RUNTIME_URL;
+	const stageValues = () => {
+		const prepared = stageSelectedProductionValues(context, root, Boolean(preflight || gate?.pending));
+		staged = prepared;
+		Object.assign(env, {
 			AGENT_INFRA_RELEASE_FILE: join(work, "release.json"),
 			AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: join(work, basename(context.env.AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE!)),
 			AGENT_INFRA_PRODUCTION_VALUES_CONTRACT: "1",
-			AGENT_INFRA_PRODUCTION_VALUES_FILE: staged.generated,
-			AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: staged.missing,
-		};
-		delete env.ACTIONS_RESULTS_URL;
-		delete env.ACTIONS_RUNTIME_TOKEN;
-		delete env.ACTIONS_RUNTIME_URL;
+			AGENT_INFRA_PRODUCTION_VALUES_FILE: prepared.generated,
+			AGENT_INFRA_PRODUCTION_MISSING_VALIDATIONS_FILE: prepared.missing,
+		});
 		try {
 			env.AGENT_INFRA_PRODUCTION_RENDER_INPUT_SHA256 = productionRenderInputSha256(env);
-			staged.confirm();
-			staged.validateSelection();
+			prepared.confirm();
+			prepared.validateSelection();
 		} catch (error) {
 			if (error instanceof DeployError) throw error;
 			throw productionRenderInputsChanged();
 		}
+	};
+	console.log(`Running ${stepName}`);
+	try {
+		if (preflight) validateSelectedProductionInputs(context);
+		else stageValues();
 
 		const temporary = mkdtempSync(join(work, "agent-infra-deploy."));
 		let artifact: number | undefined;
 		try {
 			if (context.artifactEnvironment &&
-				(((gate || write) && env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
+				(((gate || write || preflight) && env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
 					((gate || context.inputs.command === "deploy") && env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND)))
 				artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
 			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr",
@@ -3758,6 +3774,8 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 				readInstallation: () => JSON.parse(readFileSync(join(root, ".secrets/prod/material/installation.json"), "utf8")),
 				readEnvironmentValues: () => readFileSync(environmentFile, "utf8"),
 				copyValues: () => {
+					// The pending manifest checks the live target before preparing or copying values.
+					if (!staged) stageValues();
 					const generated = join(temporary, "values.json");
 					const missing = join(temporary, "missing-validations");
 					if (run("node", [fileURLToPath(new URL("./production-render-protocol.ts", import.meta.url)), generated, missing]).status !== 0)
@@ -3786,6 +3804,11 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 					invalidWriteImages = passed && (!writeImages?.passed || writeImages.checked === 0);
 					return passed && !invalidWriteImages;
 				},
+			};
+			const pendingValues = (layers: string[]) => {
+				if (!env.AGENT_INFRA_PRODUCTION_PENDING_RENDER) return "disabled";
+				const selection = run("node", [env.AGENT_INFRA_PRODUCTION_PENDING_RENDER, ...layers]);
+				return selection.status === 0 ? selection.stdout.replace(/\n+$/u, "") : undefined;
 			};
 			const planPublication = (manifest: string) => {
 				const installed = helm(["list", ...location, "--all", "--filter", `^${lane.release}$`, "--short"]);
@@ -3831,6 +3854,42 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 				readGate: manifest => run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod",
 					"--rendered", manifest, ...(gate?.pending ? ["--preflight-pending"] : []), "--output", gate!.output], "stdout", { artifact }).status,
 			};
+			if (preflight) {
+				const { exitCode } = runDeployPreflight(target, {
+					...gateReads,
+					pendingValues,
+					confirmApproval: manifest => {
+						const approval = env.AGENT_INFRA_DEPLOY_APPROVAL_FILE;
+						if (!approval || run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod", "--rendered", manifest,
+							"--approval-file", approval, "--preflight-pending"], "stderr", { artifact }).status !== 0) return false;
+						staged!.confirm();
+						staged!.validateSelection();
+						return true;
+					},
+					bootstrapRegistry: manifest => script("bootstrap-registry-pull.mjs", join(root, "environments/prod/lane.json"), manifest, kubeconfig),
+					measure: manifest => {
+						const args = [join(root, "scripts/template-preflight.mjs"), "--env", "prod",
+							...(preflight === "preflight-retained" ? ["--retained"] : []), "--rendered", manifest];
+						const file = join(temporary, "measurement.out");
+						const fd = openSync(file, "wx", 0o600);
+						try {
+							// Preserve output order and keep the measurement independent of the gate's fd 3.
+							return spawnSync("node", args, { cwd: context.helm, env, stdio: ["ignore", fd, fd] }).status ?? 1;
+						} finally {
+							closeSync(fd);
+							output += redactEvaluationOutput(context, readFileSync(file, "utf8"));
+						}
+					},
+				});
+				if (exitCode === 0) {
+					staged!.confirm();
+					validateSelectedProductionInputs(context, true);
+				}
+				const images = readImages();
+				if (images) context.receipt.images = images;
+				recordStep(context, stepName, exitCode, started, output);
+				return { exitCode, output };
+			}
 			const writeRelease = (): ReturnType<typeof deployDiff> => {
 				const selected = prepareDeployWrite(target, {
 					...gateReads,
@@ -3870,8 +3929,8 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 						const approval = env.AGENT_INFRA_DEPLOY_APPROVAL_FILE;
 						if (!approval || run("node", [join(root, "scripts/deploy-gate.mjs"), "--env", "prod", "--rendered", manifest,
 							"--approval-file", approval], "stderr", { artifact }).status !== 0) return 2;
-						staged.confirm();
-						staged.validateSelection();
+						staged!.confirm();
+						staged!.validateSelection();
 						return 0;
 					},
 					bootstrapRegistry: () => {
@@ -3902,16 +3961,12 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 			};
 			const result = write ? writeRelease() : !gate ? deployDiff(target, reads) : gate.pending ? deployPendingDiff(target, {
 				...gateReads,
-				pendingValues: layers => {
-					if (!env.AGENT_INFRA_PRODUCTION_PENDING_RENDER) return "disabled";
-					const selection = run("node", [env.AGENT_INFRA_PRODUCTION_PENDING_RENDER, ...layers]);
-					return selection.status === 0 ? selection.stdout.replace(/\n+$/u, "") : undefined;
-				},
+				pendingValues,
 			}) : deployReadyGate(target, gateReads);
 
 			if (result.exitCode === 0) {
-				staged.confirm();
-				staged.validateSelection();
+				staged!.confirm();
+				staged!.validateSelection();
 			}
 			const images = write ? writeImages : readImages();
 			if (images) context.receipt.images = images;
@@ -3933,7 +3988,7 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 			rmSync(temporary, { recursive: true, force: true });
 		}
 	} finally {
-		staged.cleanup();
+		staged?.cleanup();
 		const standalone = context.inputs.command === "diff";
 		const label = standalone ? `standalone production diff${gate ? " pending gate" : ""}` :
 			`production deploy ${stepName}${gate?.pending ? " pending" : ""}`;
@@ -4286,7 +4341,7 @@ async function apply(context: Context): Promise<void> {
 			preflight.finish(() => {
 				beforeWrite(true);
 				effects.measurement = "unknown";
-			});
+			}, ordinaryReads && !context.sdkWriteTransition);
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
 			const resultPublished = await preflight.publish(diff, () => {
