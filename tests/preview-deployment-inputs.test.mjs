@@ -217,7 +217,7 @@ test("#5506 recovery inputs bind to the running dispatch commit, not an inherite
 
 const diagnosticMarker = "synthetic-private-registry-diagnostic";
 
-function registryFailure(result, diagnostic) {
+function assertCliFailure(result, diagnostic) {
 	assert.equal(result.error, undefined);
 	assert.equal(result.signal, null);
 	assert.equal(result.status, 1);
@@ -267,7 +267,7 @@ printf '%s\\n' '${stderr} ${diagnosticMarker}' >&2
 exit 1
 `,
 		);
-		registryFailure(
+		assertCliFailure(
 			fixture.invoke(),
 			"PREVIEW_REGISTRY_TARGET_FAILED " + expected,
 		);
@@ -298,7 +298,7 @@ printf '%s\\n' '${output}'
 printf '%s\\n' '${diagnosticMarker}' >&2
 `,
 		);
-		registryFailure(
+		assertCliFailure(
 			fixture.invoke(),
 			"PREVIEW_REGISTRY_TARGET_FAILED stage=input reason=KUBERNETES_INPUT_INVALID",
 		);
@@ -309,16 +309,16 @@ printf '%s\\n' '${diagnosticMarker}' >&2
 
 test("the Registry target CLI reports kubeconfig preparation and rejects malformed protected provenance", (t) => {
 	const fixture = registryTargetFixture(t);
-	registryFailure(
+	assertCliFailure(
 		fixture.invoke({ KUBERNETES_OIDC_AUDIENCE: "!" + diagnosticMarker }),
 		"PREVIEW_REGISTRY_TARGET_FAILED stage=identity reason=KUBECONFIG_PREPARATION_FAILED",
 	);
-	registryFailure(
+	assertCliFailure(
 		fixture.invoke({ PREVIEW_SHA: "b".repeat(40) }),
 		"PREVIEW_REGISTRY_TARGET_FAILED stage=source reason=PREVIEW_REGISTRY_ORIGIN_INVALID",
 	);
 	writeFileSync(fixture.event, `{ "${diagnosticMarker}"`);
-	registryFailure(fixture.invoke(), "PREVIEW_REGISTRY_TARGET_UNAVAILABLE");
+	assertCliFailure(fixture.invoke(), "PREVIEW_REGISTRY_TARGET_UNAVAILABLE");
 	assert.equal(existsSync(fixture.kubeRequests), false);
 	fixture.assertCleanFailure();
 });
@@ -343,7 +343,7 @@ exec "$0-fixture" "$@"
 `,
 			{ mode: 0o700 },
 		);
-		registryFailure(
+		assertCliFailure(
 			fixture.invoke(),
 			"PREVIEW_REGISTRY_TARGET_FAILED stage=private_git reason=" + reason,
 		);
@@ -357,7 +357,7 @@ test("the Registry target CLI rejects a malformed lane and detects private main 
 	const original = readFileSync(lane);
 	writeFileSync(lane, `{ "${diagnosticMarker}"`);
 	fixture.commit();
-	registryFailure(
+	assertCliFailure(
 		fixture.invoke(),
 		"PREVIEW_REGISTRY_TARGET_FAILED stage=binding reason=PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED",
 	);
@@ -369,7 +369,7 @@ test("the Registry target CLI rejects a malformed lane and detects private main 
 		at: 2,
 		path: "environments/p2/notes.txt",
 	});
-	registryFailure(
+	assertCliFailure(
 		fixture.invoke(),
 		"PREVIEW_REGISTRY_TARGET_FAILED stage=source reason=PREVIEW_PRIVATE_MAIN_MOVED",
 	);
@@ -879,6 +879,332 @@ for (const scenario of ["missing", "omitted", "committed"]) {
 				),
 		);
 		assert.deepEqual(readFileSync(f.secretFile), saved);
+	});
+}
+
+function namespacePublisherCli(t) {
+	const fixture = publisher(t, "p3", "prepare-namespace");
+	const lane = fixture.file("environments/p3/lane.json");
+	writeFileSync(
+		lane,
+		JSON.stringify({
+			...JSON.parse(readFileSync(lane)),
+			release: "agent-infra",
+		}),
+	);
+	const commit = fixture.commit();
+	const output = join(fixture.dir, "github-output");
+	const invoke = (extra = {}) =>
+		spawnSync(process.execPath, [cli], {
+			env: { ...fixture.env, GITHUB_OUTPUT: output, ...extra },
+			encoding: "utf8",
+		});
+	const assertClean = () => {
+		assert.ok(
+			!readdirSync(fixture.dir).some((file) =>
+				file.startsWith("preview-inputs-"),
+			),
+		);
+		assert.equal(existsSync(fixture.namespaceFile), false);
+	};
+	const assertFailure = (result, diagnostic = "") => {
+		assertCliFailure(result, "PREVIEW_INPUT_PUBLICATION_FAILED" + diagnostic);
+		assert.equal(existsSync(output), false);
+		assertClean();
+	};
+	return {
+		...fixture,
+		privateSha: commit,
+		invoke,
+		output,
+		assertClean,
+		assertFailure,
+	};
+}
+
+for (const [name, stderr, expected] of [
+	[
+		"denied named source read",
+		"Error from server (Forbidden):",
+		"stage=input reason=KUBERNETES_READ_DENIED",
+	],
+	[
+		"credential failure",
+		"github-oidc-credential: OIDC token request failed",
+		"stage=identity reason=KUBERNETES_AUTHENTICATION_FAILED",
+	],
+	[
+		"credential timeout",
+		"github-oidc-credential: The operation was aborted due to timeout",
+		"stage=identity reason=OIDC_CREDENTIAL_TIMEOUT",
+	],
+	[
+		"unidentified input failure",
+		"",
+		"stage=input reason=KUBERNETES_INPUT_READ_FAILED",
+	],
+]) {
+	test(`the namespace publisher CLI reports ${name} with a fixed diagnostic`, (t) => {
+		const f = namespacePublisherCli(t);
+		writeFileSync(
+			join(f.dir, "fake-bin", "kubectl"),
+			`#!/bin/sh
+printf '%s\\n' '${diagnosticMarker}'
+printf '%s\\n' '${stderr} ${diagnosticMarker}' >&2
+exit 1
+`,
+		);
+		f.assertFailure(f.invoke(), " " + expected);
+		assert.equal(existsSync(f.requests), false);
+
+		// The other publication commands still use the generic fallback.
+		writeFileSync(
+			f.event,
+			JSON.stringify({ inputs: { command: "deploy", slot: "p3" } }),
+		);
+		f.assertFailure(f.invoke());
+	});
+}
+
+test("the namespace publisher CLI distinguishes identity preparation, invalid provenance and invalid source data", (t) => {
+	const f = namespacePublisherCli(t);
+	f.assertFailure(
+		f.invoke({ KUBERNETES_OIDC_AUDIENCE: "!" + diagnosticMarker }),
+		" stage=identity reason=KUBECONFIG_PREPARATION_FAILED",
+	);
+	f.assertFailure(f.invoke({ GITHUB_REF_PROTECTED: "false" }));
+	assert.equal(existsSync(f.kubeRequests), false);
+
+	f.writeSource({ "helm-repository": b64(diagnosticMarker) });
+	f.assertFailure(f.invoke(), " stage=input reason=KUBERNETES_INPUT_INVALID");
+	assert.equal(existsSync(f.requests), false);
+	assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+});
+
+for (const [command, expected] of [
+	["ls-remote", "PRIVATE_MAIN_READ_FAILED"],
+	["archive", "PRIVATE_ARCHIVE_READ_FAILED"],
+]) {
+	test(`the namespace publisher CLI distinguishes private Git ${command} failure`, (t) => {
+		const f = namespacePublisherCli(t);
+		const git = join(f.dir, "fake-bin", "git");
+		renameSync(git, git + "-fixture");
+		writeFileSync(
+			git,
+			`#!/bin/sh
+if [ "$1" = "${command}" ]; then
+	printf '%s\\n' '${diagnosticMarker}'
+	printf '%s\\n' '${diagnosticMarker}' >&2
+	exit 128
+fi
+exec "$0-fixture" "$@"
+`,
+			{ mode: 0o700 },
+		);
+		f.assertFailure(f.invoke(), " stage=private_git reason=" + expected);
+		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+	});
+}
+
+test("the namespace publisher CLI distinguishes malformed content, missing inputs and private source drift", (t) => {
+	const f = namespacePublisherCli(t);
+	const lane = f.file("environments/p3/lane.json");
+	const original = readFileSync(lane);
+	const invalid = `{ "${diagnosticMarker}"`;
+	writeFileSync(lane, invalid);
+	f.commit();
+	f.assertFailure(
+		f.invoke(),
+		" stage=source reason=PREVIEW_NAMESPACE_INPUT_INVALID",
+	);
+
+	rmSync(lane);
+	f.commit();
+	assertCliFailure(f.invoke(), "PREVIEW_SLOT_CONFIGURATION_NOT_READY");
+	assert.equal(existsSync(f.output), false);
+	f.assertClean();
+
+	writeFileSync(lane, original);
+	f.commit();
+	privateMainMove(f, {
+		on: "ls-remote",
+		at: 2,
+		path: "environments/p3/lane.json",
+	});
+	f.assertFailure(
+		f.invoke(),
+		" stage=source reason=PREVIEW_PRIVATE_MAIN_MOVED",
+	);
+	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+	assert.ok(
+		readFileSync(f.kubeRequests, "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse)
+			.every((args) => args[5] === "get"),
+	);
+});
+
+test("the namespace publisher CLI publishes only the selected inputs with the current run binding", (t) => {
+	const f = namespacePublisherCli(t);
+	const result = f.invoke();
+	assert.equal(result.error, undefined);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(result.stderr, "");
+	assert.equal(result.stdout, "");
+	assert.equal(readFileSync(f.output, "utf8"), `private_sha=${f.privateSha}\n`);
+	f.assertClean();
+	const saved = readFileSync(f.secretFile);
+	const { data } = JSON.parse(saved);
+	const bytes = Buffer.from(data["inputs.gz"], "base64");
+	assert.deepEqual(bindingOf(f), {
+		slot: "p3",
+		commit: f.privateSha,
+		run: "42",
+		attempt: "2",
+		sha256: createHash("sha256").update(bytes).digest("hex"),
+	});
+	const inputs = [
+		".secrets/p3/material/installation.json",
+		"environments/p3/lane.json",
+	];
+	assert.deepEqual(Object.keys(JSON.parse(gunzipSync(bytes))).sort(), inputs);
+	const git = readFileSync(f.requests, "utf8")
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	assert.deepEqual(
+		git
+			.filter((args) => args[0] === "archive")
+			.map((args) => args.at(-1))
+			.sort(),
+		inputs.map((path) => ":(literal)agent-infra/" + path),
+	);
+	const kube = () =>
+		readFileSync(f.kubeRequests, "utf8").trim().split("\n").map(JSON.parse);
+	assert.ok(
+		kube().every(
+			(args) => args[3] === "-n" && args[4] === "agent-infra-preview-control",
+		),
+	);
+	assert.deepEqual(
+		kube().map((args) => args.slice(5, 8)),
+		[
+			["get", "secret", "p3-input-source"],
+			["get", "secret", "p3-deploy-input"],
+			["patch", "secret", "p3-deploy-input"],
+			["get", "secret", "p3-deploy-input"],
+		],
+	);
+
+	rmSync(f.output);
+	f.assertFailure(
+		f.invoke({ GITHUB_RUN_ATTEMPT: "1" }),
+		" stage=binding reason=PREVIEW_TARGET_BINDING_INVALID",
+	);
+	f.assertFailure(
+		f.invoke({ GITHUB_RUN_ID: "41" }),
+		" stage=binding reason=PREVIEW_TARGET_BINDING_INVALID",
+	);
+	assert.equal(kube().filter((args) => args[5] === "patch").length, 1);
+	assert.deepEqual(readFileSync(f.secretFile), saved);
+});
+
+for (const [scenario, diagnostic, written, targetReads] of [
+	[
+		"target read failed",
+		"stage=target reason=KUBERNETES_TARGET_READ_FAILED",
+		false,
+		1,
+	],
+	[
+		"patch rejected",
+		"stage=write reason=KUBERNETES_WRITE_OUTCOME_UNKNOWN",
+		false,
+		1,
+	],
+	[
+		"patch response lost",
+		"stage=write reason=KUBERNETES_WRITE_OUTCOME_UNKNOWN",
+		true,
+		1,
+	],
+	[
+		"readback failed",
+		"stage=readback reason=KUBERNETES_READBACK_FAILED",
+		true,
+		2,
+	],
+	[
+		"readback malformed",
+		"stage=readback reason=KUBERNETES_READBACK_INVALID",
+		true,
+		2,
+	],
+	[
+		"readback mismatch",
+		"stage=readback reason=KUBERNETES_READBACK_MISMATCH",
+		true,
+		2,
+	],
+]) {
+	test(`the namespace publisher CLI diagnoses ${scenario} without repeating the patch`, (t) => {
+		const f = namespacePublisherCli(t);
+		const kubectl = join(f.dir, "fake-bin", "kubectl");
+		const calls = join(f.dir, "attempts.jsonl");
+		renameSync(kubectl, kubectl + "-fixture");
+		writeFileSync(
+			kubectl,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const scenario = ${JSON.stringify(scenario)};
+const marker = ${JSON.stringify(diagnosticMarker)};
+const target = ${JSON.stringify(f.secretFile)};
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+const fail = () => { console.log(marker); console.error(marker); process.exit(1); };
+const patch = args.includes("patch");
+if (patch && scenario === "patch rejected") fail();
+if (args.includes("get") && args.includes("p3-deploy-input")) {
+	const saved = JSON.parse(fs.readFileSync(target));
+	if (!saved.data["binding.json"] && scenario === "target read failed") fail();
+	if (saved.data["binding.json"]) {
+		if (scenario === "readback failed") fail();
+		if (scenario === "readback malformed") { console.log("{ " + marker); process.exit(0); }
+		if (scenario === "readback mismatch") {
+			saved.data["binding.json"] = Buffer.from(marker).toString("base64");
+			console.log(JSON.stringify(saved)); process.exit(0);
+		}
+	}
+}
+const result = spawnSync(process.argv[1] + "-fixture", args, { stdio: "inherit" });
+if (patch && scenario === "patch response lost") fail();
+process.exit(result.status ?? 1);
+`,
+			{ mode: 0o700 },
+		);
+		f.assertFailure(f.invoke(), " " + diagnostic);
+		const commands = readFileSync(calls, "utf8")
+			.trim()
+			.split("\n")
+			.map(JSON.parse);
+		assert.deepEqual(
+			commands.map((args) => args.slice(5, 8)),
+			[
+				["get", "secret", "p3-input-source"],
+				["get", "secret", "p3-deploy-input"],
+				...(scenario === "target read failed"
+					? []
+					: [["patch", "secret", "p3-deploy-input"]]),
+				...(targetReads === 2 ? [["get", "secret", "p3-deploy-input"]] : []),
+			],
+		);
+		assert.equal(
+			Boolean(JSON.parse(readFileSync(f.secretFile)).data["binding.json"]),
+			written,
+		);
 	});
 }
 
