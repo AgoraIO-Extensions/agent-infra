@@ -148,6 +148,38 @@ export function isSessionSandboxPolicyCurrentV1(input: {
 	);
 }
 
+/** The verified stdio overlay changes transport for new allocations of this same Runtime. */
+export function isOrdinarySessionUnderStdioOverlay(
+	state: WorkloadReconciliationStateV1,
+	originalProjection: unknown,
+): boolean {
+	const verified = state.verified;
+	if (!verified?.executionCapacity) return false;
+	try {
+		const ordinary = validateRuntimeModelProjectionV4(
+			originalProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		const selected = validateRuntimeModelProjectionV4(
+			verified.modelProjection,
+			verified.configuration,
+		).standardTemplateBinding;
+		return Boolean(
+			selected.paseoStdioCandidate &&
+				!ordinary.paseoStdioCandidate &&
+				!ordinary.claudePaseoScope &&
+				!(
+					ordinary.driver === "claude" && ordinary.transport === "paseo-sdk-pod"
+				) &&
+				selected.driver === ordinary.driver &&
+				selected.templateId === ordinary.templateId &&
+				selected.imageDigest === ordinary.imageDigest,
+		);
+	} catch {
+		return false;
+	}
+}
+
 const runStatement = <T>(statement: Promise<T>) => statement;
 
 /** Uses the caller's transaction. Dispatch callers hold the original outbox lease and Conversation lock. */
@@ -349,12 +381,6 @@ export async function readSessionSandboxRuntimeState(
 					);
 					const verified =
 						decoded && !decoded.legacy ? decoded.state.verified : null;
-					const selected =
-						verified &&
-						validateRuntimeModelProjectionV4(
-							verified.modelProjection,
-							verified.configuration,
-						).standardTemplateBinding;
 					retainedOrdinaryBusiness = Boolean(
 						decoded &&
 							!decoded.legacy &&
@@ -365,15 +391,10 @@ export async function readSessionSandboxRuntimeState(
 							decoded.state.sourceLifecycleRevision ===
 								Number(row.workload_revision) &&
 							verified?.executionCapacity &&
-							selected &&
+							isOrdinarySessionUnderStdioOverlay(decoded.state, projection) &&
 							policy.configurationRevision === Number(row.runtime_revision) &&
 							policy.managementFence === Number(row.management_fence) &&
 							row.management_desired_state === "running" &&
-							selected.templateId === binding.templateId &&
-							selected.driver === binding.driver &&
-							selected.imageDigest === binding.imageDigest &&
-							(selected.paseoStdioCandidate ||
-								(!currentPolicy && isDeepStrictEqual(selected, binding))) &&
 							capacityCurrent(
 								policy.resourceConfigurationHash,
 								verified.executionCapacity,

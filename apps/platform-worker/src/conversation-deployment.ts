@@ -26,9 +26,11 @@ import {
 	validatePlatformSecretRecordV1,
 } from "@agent-infra/contracts/workload";
 import {
+	allowsSdkSessionWriteV1,
 	consumesMaintenanceViewV1,
 	type RuntimeModelProjectionV4,
 	runtimeModelInjectionV4,
+	type StandardTemplateModelBindingV1,
 	validateRuntimeModelProjectionV4,
 } from "@agent-infra/model-catalog";
 import type { OperationalEvent } from "@agent-infra/observability";
@@ -128,6 +130,7 @@ import {
 	isRetainedSessionCapacityCurrentV1,
 	isWorkloadExecutionCapacityCurrentV1,
 	originalSessionResourcePolicy,
+	resolveWorkloadExecutionCapacityV1,
 	type WorkloadRuntimeOptionsV1,
 } from "./workload-runtime.js";
 import { validateWorkloadRuntimeAuthV1 } from "./workload-runtime-auth.js";
@@ -135,6 +138,37 @@ import {
 	confirmWorkspaceCheckpointRestoreV1,
 	requestWorkspaceCheckpointControlV1,
 } from "./workspace-checkpoint-control.js";
+
+function ordinarySessionCapacity(
+	workload: WorkloadRuntimeOptionsV1,
+	resourceHash: string,
+	binding: StandardTemplateModelBindingV1,
+) {
+	const policy = originalSessionResourcePolicy(workload.policy, resourceHash);
+	if (
+		!policy ||
+		!/^agent-infra-preview-p[2-5]$/u.test(policy.namespace) ||
+		binding.paseoStdioCandidate ||
+		binding.claudePaseoScope ||
+		!workload.templateModelBindings.some((formal) =>
+			isDeepStrictEqual(formal, binding),
+		)
+	)
+		return undefined;
+	const capacity = resolveWorkloadExecutionCapacityV1(
+		{ ...workload, policy },
+		binding.imageDigest,
+		binding,
+	);
+	return capacity &&
+		allowsSdkSessionWriteV1(
+			workload.sdkSessionWriteApprovals,
+			binding,
+			capacity,
+		)
+		? capacity
+		: undefined;
+}
 
 type ConnectionConsumerTargetV1 = ApprovedConnectionConsumerTargetV1;
 type ConnectionConsumerRuntimeTargetV1 = ConnectionConsumerTargetV1 & {
@@ -771,13 +805,71 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					(originalBinding.driver === "claude" &&
 						originalBinding.transport === "paseo-sdk-pod");
 				const ordinary = !originalStdio && !namedBrowser;
-				const ordinaryBusiness =
+				const { sandbox, policy, observation, resourceFence } = frozen;
+				const needsBusinessAuthority =
+					firstSend ||
+					(input.purpose === "business" &&
+						(input.command === "execution.renew" ||
+							input.command === "session.status"));
+				const originalCapacity =
+					needsBusinessAuthority &&
 					ordinary &&
 					retainedOrdinaryBusiness &&
-					workload.templateModelBindings.some((binding) =>
-						isDeepStrictEqual(binding, originalBinding),
+					policy
+						? ordinarySessionCapacity(
+								workload,
+								policy.resourceConfigurationHash,
+								originalBinding,
+							)
+						: undefined;
+				const currentCapacity = state?.verified?.executionCapacity;
+				const currentPolicy =
+					currentCapacity &&
+					originalSessionResourcePolicy(
+						workload.policy,
+						currentCapacity.resourceConfigurationHash,
 					);
-				const { sandbox, policy, observation, resourceFence } = frozen;
+				const selected =
+					originalCapacity &&
+					state?.verified &&
+					validateRuntimeModelProjectionV4(
+						state.verified.modelProjection,
+						state.verified.configuration,
+					).standardTemplateBinding;
+				const ordinaryBusiness = Boolean(
+					originalCapacity &&
+						currentCapacity &&
+						currentPolicy &&
+						state?.phase === "ready" &&
+						state.agentId === input.agentId &&
+						state.sourceConfigurationRevision ===
+							policy?.configurationRevision &&
+						selected?.paseoStdioCandidate &&
+						selected.templateId === originalBinding.templateId &&
+						selected.driver === originalBinding.driver &&
+						selected.imageDigest === originalBinding.imageDigest &&
+						originalCapacity.maximumConcurrentExecutions >=
+							currentCapacity.maximumConcurrentExecutions &&
+						isWorkloadExecutionCapacityCurrentV1(
+							{ ...workload, policy: currentPolicy },
+							state,
+							await readNamedPaseoConfigurationRevisionV1(
+								workload,
+								input.agentId,
+							),
+						) &&
+						(await runtime.observeForDrain(
+							state,
+							undefined,
+							firstSend ? input.registeredRuntime?.hostPodUid : undefined,
+						)) === "healthy",
+				);
+				if (firstSend && !ordinaryBusiness)
+					throw new ConversationRuntimeHostError(
+						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+						true,
+						{ notSent: true },
+					);
 				if (
 					!policy ||
 					!observation ||
@@ -785,7 +877,6 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						originalStdio,
 						sandboxResourceForDrain.paseoStdioCandidate,
 					) ||
-					(firstSend && !ordinaryBusiness) ||
 					sandbox.agentId !== input.agentId ||
 					sandbox.sessionId !== input.conversationId ||
 					sandbox.generation !== input.sessionGeneration ||
@@ -985,6 +1076,14 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					? state.candidate.modelProjection
 					: state.verified?.modelProjection;
 			const sessionBrowser = sdkBrowserTemplate(deployment, modelProjection);
+			const namedClaudeStdio =
+				input.sandboxResource?.paseoStdioCandidate?.provider === "claude";
+			if (namedClaudeStdio && firstSend && !sessionBrowser)
+				throw new ConversationRuntimeHostError(
+					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+					true,
+					{ notSent: true },
+				);
 			if (input.purpose === "business") {
 				const active = workload.paseoStdioCandidate;
 				const projection =
@@ -994,10 +1093,11 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						: undefined;
 				const frozen = projection?.standardTemplateBinding.paseoStdioCandidate;
 				if (frozen || input.sandboxResource?.paseoStdioCandidate) {
-					const revision = await readNamedPaseoConfigurationRevisionV1(
-						workload,
-						input.agentId,
-					);
+					currentConfigurationRevision =
+						await readNamedPaseoConfigurationRevisionV1(
+							workload,
+							input.agentId,
+						);
 					if (
 						!frozen ||
 						!isDeepStrictEqual(
@@ -1013,7 +1113,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						!workerTemplateBindingsForAgentV1(
 							workload,
 							input.agentId,
-							revision,
+							currentConfigurationRevision,
 						).some((binding) =>
 							isDeepStrictEqual(binding, projection?.standardTemplateBinding),
 						)
@@ -1392,7 +1492,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					sessionBrowser &&
 					input.purpose === "business" &&
 					sessionBrowserBinding &&
-					input.command === "turn.submit" &&
+					(input.command === "turn.submit" ||
+						(namedClaudeStdio && firstSend)) &&
 					input.reuseSignedReadiness !== true
 				) {
 					const { sessionUserId, ...binding } = sessionBrowserBinding;
@@ -1409,6 +1510,19 @@ export function createProductionConversationRuntimeResolverV2(options: {
 									},
 								)
 							: deniedStandardBrowserRelease;
+					if (
+						namedClaudeStdio &&
+						(!sessionUserId ||
+							browserRelease.candidateUserId !== sessionUserId ||
+							browserRelease.validUntil <= Date.now() ||
+							browserRelease.validUntil >
+								(input.sandboxResource?.paseoStdioCandidate?.validUntil ?? 0))
+					)
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+							true,
+							{ notSent: true },
+						);
 					const probe = await workload.probeRuntime({
 						agentId: input.agentId,
 						workloadRevision: deployment.workloadRevision,
@@ -1423,6 +1537,12 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						candidateReadinessDecision: input.candidateReadinessDecision,
 						signal: input.signal,
 					});
+					if (namedClaudeStdio && browserRelease.validUntil <= Date.now())
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+							true,
+							{ notSent: true },
+						);
 					if (probe.core !== "passed") throw new Error();
 					const evidence = RuntimeCapabilitiesV1Schema.parse(
 						probe.capabilities,
@@ -1580,7 +1700,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		requireCurrentTemplateTrust: boolean,
 		generation: number,
 		resourceFence: number,
-		currentConfigurationRevision: number | undefined,
+		trustedBindings: readonly StandardTemplateModelBindingV1[],
 	): SessionSandboxRuntimeInputV1 | null => {
 		const auth = workload.policy.runtimeAuth;
 		// #3276：文件交换 origin 与 Agent Workload 同源（policy.runtimeAuth，已合并固定环境的
@@ -1679,12 +1799,8 @@ export function createSessionSandboxResourceInputResolverV1(
 			(workload.policy.nativeMetadataWorkerEgress !== undefined &&
 				!isNativeMetadataWorkerOriginV1(auth.nativeMetadataWorkerOrigin)) ||
 			(requireCurrentTemplateTrust &&
-				!workerTemplateBindingsForAgentV1(
-					workload,
-					binding.agentId,
-					currentConfigurationRevision,
-				).some((trusted) =>
-					isDeepStrictEqual({ ...trusted }, templateBinding),
+				!trustedBindings.some((trusted) =>
+					isDeepStrictEqual(trusted, templateBinding),
 				)) ||
 			// Agent-level Secrets are never mounted into a Session Sandbox.
 			deployment.secretRefs.length > 0
@@ -1805,6 +1921,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		retainedTextOnly = false,
 		retainedPaseo = false,
 		currentConfigurationRevision?: number,
+		ordinaryBinding?: StandardTemplateModelBindingV1,
 	): SessionSandboxResourceInputV1 => {
 		const projectedTemplateId =
 			modelProjection &&
@@ -1816,20 +1933,21 @@ export function createSessionSandboxResourceInputResolverV1(
 			typeof modelProjection.standardTemplateBinding.templateId === "string"
 				? modelProjection.standardTemplateBinding.templateId
 				: undefined;
+		const trustedBindings = ordinaryBinding
+			? [ordinaryBinding]
+			: workerTemplateBindingsForAgentV1(
+					workload,
+					binding.agentId,
+					currentConfigurationRevision,
+				);
 		const templateBinding = retainedPaseo
 			? validateRuntimeModelProjectionV4(modelProjection)
 					.standardTemplateBinding
-			: projectedTemplateId
-				? workerTemplateBindingsForAgentV1(
-						workload,
-						binding.agentId,
-						currentConfigurationRevision,
-					).find(
-						(candidate) =>
-							candidate.templateId === projectedTemplateId &&
-							candidate.imageDigest === deployment.imageDigest,
-					)
-				: undefined;
+			: trustedBindings.find(
+					(candidate) =>
+						candidate.templateId === projectedTemplateId &&
+						candidate.imageDigest === deployment.imageDigest,
+				);
 		const sessionTrialImage = retainedTextOnly
 			? workload.policy.sigCoreRetainedSdkImage
 			: trialImage;
@@ -1916,7 +2034,7 @@ export function createSessionSandboxResourceInputResolverV1(
 			requireCurrentTemplateTrust,
 			generation,
 			resourceFence,
-			currentConfigurationRevision,
+			trustedBindings,
 		);
 		const runtime = runtimeInput && {
 			...runtimeInput,
@@ -2298,6 +2416,7 @@ function createSessionSandboxAllocationResolverV1(
 			>;
 		},
 		originalCore?: SessionSandboxResourceIdentityV1,
+		ordinaryBinding?: StandardTemplateModelBindingV1,
 	): Promise<SessionSandboxAllocationV1> => {
 		let retainedTextOnly = false;
 		const retainedImage = workload.policy.sigCoreRetainedSdkImage;
@@ -2449,6 +2568,7 @@ function createSessionSandboxAllocationResolverV1(
 			requireCurrentTemplateTrust
 				? await readNamedPaseoConfigurationRevisionV1(workload, binding.agentId)
 				: undefined,
+			ordinaryBinding,
 		);
 		if (
 			selectedProvisioning &&
@@ -3339,6 +3459,42 @@ export function createProductionSessionSandboxReceiverV1(
 			preparedCheckpoint && preparedCheckpoint.sequence > 0
 				? { ...claim.policy, workspaceCheckpointRestore: preparedCheckpoint }
 				: claim.policy;
+		let ordinaryBinding: StandardTemplateModelBindingV1 | undefined;
+		const source = claim.lifecycle?.source;
+		const active = workload.paseoStdioCandidate;
+		if (
+			claim.desiredState === "running" &&
+			claim.lifecycle?.stopReceipt &&
+			source &&
+			isDeepStrictEqual(source.sandbox, claim.sandbox) &&
+			isDeepStrictEqual(source.deployment, deployment) &&
+			isDeepStrictEqual(source.modelProjection, claim.modelProjection) &&
+			active?.target.agentId === claim.sandbox.agentId &&
+			active.target.runtimeRevision === policy.configurationRevision &&
+			active.target.imageDigest === deployment.imageDigest &&
+			active.target.configurationRevision ===
+				(await readNamedPaseoConfigurationRevisionV1(
+					workload,
+					claim.sandbox.agentId,
+				))
+		) {
+			const binding = validateRuntimeModelProjectionV4(
+				claim.modelProjection,
+			).standardTemplateBinding;
+			const capacity = ordinarySessionCapacity(
+				workload,
+				policy.resourceConfigurationHash,
+				binding,
+			);
+			if (
+				binding.templateId === active.target.templateId &&
+				binding.driver === active.driver &&
+				capacity &&
+				capacity.maximumConcurrentExecutions >=
+					active.capacity.maximumConcurrentExecutions
+			)
+				ordinaryBinding = binding;
+		}
 		const allocation = await allocationFor(
 			claim.sandbox,
 			policy,
@@ -3354,6 +3510,7 @@ export function createProductionSessionSandboxReceiverV1(
 				claim.lifecycle?.stopReceipt?.removed.find(
 					({ resource }) => resource.kind === "Sandbox",
 				)?.resource,
+			ordinaryBinding,
 		);
 		if (claim.desiredState === "stopped") {
 			if (!recordDeletionProgress)

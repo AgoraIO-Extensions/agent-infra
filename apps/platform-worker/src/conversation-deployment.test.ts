@@ -782,6 +782,51 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		const acceptedRoute = await resolve(request);
 		expect(acceptedRoute.baseUrl).toContain(claim.sandbox.resourceName);
 
+		if (provider === "claude") {
+			const browserProbe = vi.fn(async () => ({
+				core: "passed" as const,
+				capabilities: {
+					modelSelection: false,
+					attachments: false,
+					resultFiles: true,
+					connection: false,
+					supplementaryInstruction: false,
+				},
+			}));
+			const finalRequest = { ...request, reuseSignedReadiness: undefined };
+			await expect(
+				route({
+					...options,
+					probeRuntime: browserProbe,
+					readStandardBrowserRelease: readBrowserRelease,
+				})(finalRequest),
+			).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
+			const readDeniedRelease = vi.fn(async () => ({
+				kind: "standard" as const,
+				validUntil: 1,
+			}));
+			browserProbe.mockClear();
+			const denied = route({
+				...options,
+				probeRuntime: browserProbe,
+				readStandardBrowserRelease: readDeniedRelease,
+			});
+			await expect(denied(finalRequest)).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+				notSent: true,
+			});
+			expect(readDeniedRelease).toHaveBeenCalledWith(
+				expect.objectContaining({ templateId: "claude" }),
+				f.claim.sandbox.principal.id,
+				expect.objectContaining({
+					currentConfigurationRevision: deployment.configRevision + 1,
+				}),
+			);
+			expect(browserProbe).not.toHaveBeenCalledWith(
+				expect.objectContaining({ sessionSandboxId: claim.sandbox.sandboxId }),
+			);
+		}
+
 		// The same Agent retains an ordinary Session under its own frozen
 		// Driver and Pod while a newly created Session uses the candidate.
 		const oldSandbox = {
@@ -836,6 +881,10 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			baseUrl: expect.stringContaining(oldSandbox.resourceName),
 		});
 		await expect(
+			route({ ...options, executionCapacityProfiles: [] })(oldRequest),
+		).rejects.toMatchObject({ notSent: true });
+
+		await expect(
 			resolve({ ...oldRequest, command: "session.status" }),
 		).resolves.not.toHaveProperty("originalStatusOnly");
 		await expect(
@@ -852,6 +901,57 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				},
 			}),
 		).rejects.toMatchObject({ notSent: true });
+		const drain = {
+			...drainClaim({ ...f, claim: oldClaim }, oldReady),
+			sandbox: oldSandbox,
+		};
+		if (!drain.lifecycle) throw new Error("Missing original lifecycle");
+		const lifecycle = {
+			...drain.lifecycle,
+			reason: "idle_reclaim" as const,
+			resumeRequested: true,
+		};
+		const progress = new Map<string, SessionSandboxDeletionProgressV1>();
+		const stopped = await receiver(options)(
+			{ ...drain, lifecycle },
+			signal,
+			async (entry) => {
+				progress.set(entry.resource.kind, entry);
+				return "committed";
+			},
+		);
+		if (stopped.status !== "stopped" || !stopped.sourceStop?.retainedPVC)
+			throw new Error("Expected original PVC");
+		const resume: SessionSandboxReconciliationClaimV1 = {
+			...oldClaim,
+			resourceFence: drain.resourceFence,
+			previousObservation: stopped,
+			lifecycle: {
+				...lifecycle,
+				stopReceipt: stopped.sourceStop,
+				deletionProgress: [...progress.values()],
+				preparation: {
+					generation: oldSandbox.generation,
+					resourceFence: drain.resourceFence,
+				},
+			},
+		};
+		const writesBeforeResume = f.writes.length;
+		await expect(
+			receiver({ ...options, executionCapacityProfiles: [] })(resume, signal),
+		).rejects.toMatchObject({ code: "policy" });
+		expect(f.writes).toHaveLength(writesBeforeResume);
+		const resumed = await receiver(options)(resume, signal);
+		expect(resumed).toMatchObject({
+			status: "observed",
+			resources: expect.arrayContaining([
+				expect.objectContaining({
+					kind: "PersistentVolumeClaim",
+					uid: stopped.sourceStop.retainedPVC.uid,
+				}),
+			]),
+		});
+
 		const rejectedRevisions = route({
 			...options,
 			readStandardTemplateReleaseAuthority: async () => ({

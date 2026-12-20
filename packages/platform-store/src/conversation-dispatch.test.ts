@@ -12571,93 +12571,225 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		return { itemId, resources, sandboxId: allocation.sandbox_id };
 	}
 
-	it("prepares the ordinary Session's original Sandbox after the same Agent selects stdio", async () => {
-		const work = await seed();
-		const agentId = "agent-dispatch";
-		const policy = { ...sandboxPolicy, namespace: "agent-infra-preview-p2" };
-		const sandbox = await prepared(work, false, policy);
-		const [allocation] = await client<{ image_digest: string }[]>`
+	it.each([
+		"stdio",
+		"ordinary",
+		"idle before stdio",
+		"idle after stdio",
+	] as const)(
+		"reconciles the ordinary Session across a %s Workload",
+		async (mode) => {
+			const idle = mode.startsWith("idle");
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus: idle ? "completed" : "submitted",
+			});
+			const agentId = "agent-dispatch";
+			const policy = { ...sandboxPolicy, namespace: "agent-infra-preview-p2" };
+			const sandbox = await prepared(work, false, policy);
+			const [allocation] = await client<{ image_digest: string }[]>`
 			select resource_policy->>'imageDigest' as image_digest
 			from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId}`;
-		if (!allocation) throw new Error("Expected original allocation");
-		const base = {
-			agentId,
-			templateId: "codex",
-			configurationRevision: 4,
-			imageDigest: allocation.image_digest,
-		};
-		const ordinary = sessionSandboxModelProjectionFixture(base);
-		const stdio = sessionSandboxModelProjectionFixture({
-			...base,
-			transport: "paseo-sdk-pod",
-			paseoStdioCandidate: {
-				sha256: "d".repeat(64),
-				provider: "codex",
-				validUntil: Date.now() + 60_000,
-			},
-		});
-		await client`update platform.outbox_items
+			if (!allocation) throw new Error("Expected original allocation");
+			const base = {
+				agentId,
+				templateId: "codex",
+				configurationRevision: 4,
+				imageDigest: allocation.image_digest,
+			};
+			const ordinary = sessionSandboxModelProjectionFixture(base);
+			const stdio = sessionSandboxModelProjectionFixture({
+				...base,
+				transport: "paseo-sdk-pod",
+				paseoStdioCandidate: {
+					sha256: "d".repeat(64),
+					provider: "codex",
+					validUntil: Date.now() + 60_000,
+				},
+			});
+			await client`update platform.outbox_items
 			set payload = jsonb_set(payload, '{modelProjection}', ${client.json(ordinary)}::jsonb)
 			where id = ${sandbox.itemId}`;
-		const model = {
-			catalogRevision: stdio.catalogRevision,
-			defaultOptionId: stdio.defaultOptionId,
-			defaultReasoningLevel: stdio.defaultReasoningLevel,
-			options: stdio.options.map(
-				({ optionId, endpoint, modelId, reasoningLevels }) => ({
-					optionId,
-					endpointId: endpoint.endpointId,
-					modelId,
-					reasoningLevels,
-					credential: {
-						secretId: "model-secret-dispatch",
-						version: 1,
-						isSet: true,
-					},
-				}),
-			),
-		};
-		await reverify();
-		for (const phase of ["candidate", "verified"]) {
-			await client`update platform.workload_reconciliations set state = jsonb_set(
-				jsonb_set(jsonb_set(state, array[${phase}, 'modelProjection'], ${client.json(stdio)}::jsonb),
+			const model = {
+				catalogRevision: stdio.catalogRevision,
+				defaultOptionId: stdio.defaultOptionId,
+				defaultReasoningLevel: stdio.defaultReasoningLevel,
+				options: stdio.options.map(
+					({ optionId, endpoint, modelId, reasoningLevels }) => ({
+						optionId,
+						endpointId: endpoint.endpointId,
+						modelId,
+						reasoningLevels,
+						credential: {
+							secretId: "model-secret-dispatch",
+							version: 1,
+							isSet: true,
+						},
+					}),
+				),
+			};
+			const deploy = async () => {
+				await reverify();
+				for (const phase of ["candidate", "verified"]) {
+					await client`update platform.workload_reconciliations set state = jsonb_set(
+				jsonb_set(jsonb_set(state, array[${phase}, 'modelProjection'], ${client.json(mode === "ordinary" ? ordinary : stdio)}::jsonb),
 					array[${phase}, 'configuration', 'source', 'templateId'], '"codex"'::jsonb),
 				array[${phase}, 'configuration', 'modelConfiguration'], ${client.json(model)}::jsonb)
 				where agent_id = ${agentId}`;
-		}
-		await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+				}
+			};
+			if (mode !== "idle before stdio") await deploy();
+			await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
 			values (${agentId}, 'actor-dispatch', now())`;
-		const store = sandboxStore(policy);
-		try {
-			expect(await upgrade()).toBe(0);
-			const outcome = await store.claim({
-				schemaVersion: 1,
-				itemId: work.itemId,
-				workerId: "ordinary-session-worker",
-				leaseDurationMs: 30_000,
-			});
-			if (outcome.outcome !== "claimed")
-				throw new Error("Expected dispatch claim");
-			const { claim } = outcome;
-			expect(
-				(await store.readRuntimeState({ claim }))?.sandboxResource,
-			).toMatchObject({
-				retainedOrdinaryBusiness: true,
-				retainedPaseoSource: { modelProjection: ordinary },
-			});
-			expect(
-				await store.prepareRuntimeDispatch({ claim, leaseDurationMs: 30_000 }),
-			).toBe(true);
-			const [target] =
-				await client`select managed_runtime_target from platform.conversation_executions
+			const store = sandboxStore(policy);
+			try {
+				if (idle) {
+					await client`update platform.conversations set updated_at = clock_timestamp() - interval '31 minutes' where id = ${work.conversationId}`;
+					expect(await upgrade(30 * 60 * 1000)).toBe(1);
+					const request = {
+						schemaVersion: 1 as const,
+						itemId: sandbox.itemId,
+						workerId: "ordinary-resume-worker",
+						leaseDurationMs: 30_000,
+					};
+					let drain = await store.claimSandboxReconciliation(request);
+					if (!drain?.lifecycle) throw new Error("Expected idle drain");
+					const authority = drain.lifecycle.authority;
+					const { sandbox: binding } = drain;
+					const pvc = sandbox.resources.find(
+						(resource) => resource.kind === "PersistentVolumeClaim",
+					);
+					if (!pvc) throw new Error("Expected original PVC");
+					const removed = [];
+					for (const resource of sandbox.resources.filter(
+						(resource) => resource.kind !== "PersistentVolumeClaim",
+					)) {
+						const preconditions = {
+							uid: resource.uid,
+							resourceVersion: resource.resourceVersion,
+						};
+						const absence = {
+							kind: resource.kind,
+							namespace: resource.namespace,
+							name: resource.name,
+						};
+						const deletion = {
+							schemaVersion: 1 as const,
+							state: "delete-requested" as const,
+							deleteAttemptId: `idle-stdio-${resource.kind}`,
+							deleteAttempted: false,
+							deleteCallResult: "not-attempted" as const,
+							sourceGeneration: 1,
+							resourceFence: 1,
+							managementFence: authority.managementFence,
+							resource,
+							preconditions,
+						};
+						for (const progress of [
+							deletion,
+							{ ...deletion, state: "absent" as const, absence },
+						]) {
+							const result = await store.recordSandboxDeletionProgress({
+								claim: drain,
+								progress,
+								leaseDurationMs: request.leaseDurationMs,
+							});
+							if (result.status !== "committed")
+								throw new Error("Expected deletion progress");
+							drain = result.claim;
+						}
+						removed.push({ resource, preconditions, absence });
+					}
+					expect(
+						await store.recordSandboxObservation({
+							claim: drain,
+							observation: {
+								status: "stopped",
+								resources: [pvc],
+								sourceStop: {
+									schemaVersion: 1,
+									sandboxId: binding.sandboxId,
+									sessionId: binding.sessionId,
+									sourceGeneration: 1,
+									sourceResourceFence: 1,
+									targetGeneration: 1,
+									targetResourceFence: drain.resourceFence,
+									removed,
+									retainedPVC: pvc,
+								},
+							},
+						}),
+					).toBe("committed");
+					if (mode === "idle before stdio") await deploy();
+					await client.begin((transaction) =>
+						requestSessionSandboxResume(
+							transaction,
+							work.conversationId,
+							new Date(),
+						),
+					);
+					const waitReasons: string[] = [];
+					const resume = await store.claimSandboxReconciliation(
+						request,
+						(reason) => {
+							waitReasons.push(reason);
+						},
+					);
+					expect(waitReasons).toEqual([]);
+					expect(resume).toMatchObject({
+						purpose: "prepare",
+						sandbox: binding,
+						previousObservation: { resources: [pvc] },
+						modelProjection: ordinary,
+						deployment: { workloadRevision: 4 },
+					});
+					if (!resume) throw new Error("Expected ordinary Session preparation");
+					expect(
+						await store.prepareSandboxReconciliation({
+							claim: resume,
+							leaseDurationMs: request.leaseDurationMs,
+						}),
+					).toBe(true);
+					return;
+				}
+				if (mode === "stdio") expect(await upgrade()).toBe(0);
+				const outcome = await store.claim({
+					schemaVersion: 1,
+					itemId: work.itemId,
+					workerId: "ordinary-session-worker",
+					leaseDurationMs: 30_000,
+				});
+				if (outcome.outcome !== "claimed")
+					throw new Error("Expected dispatch claim");
+				const { claim } = outcome;
+				if (mode === "ordinary") {
+					await expect(
+						store.prepareRuntimeDispatch({ claim, leaseDurationMs: 30_000 }),
+					).resolves.toBe("sandbox_wait");
+					return;
+				}
+				expect(
+					(await store.readRuntimeState({ claim }))?.sandboxResource,
+				).toMatchObject({
+					retainedOrdinaryBusiness: true,
+					retainedPaseoSource: { modelProjection: ordinary },
+				});
+				expect(
+					await store.prepareRuntimeDispatch({
+						claim,
+						leaseDurationMs: 30_000,
+					}),
+				).toBe(true);
+				const [target] =
+					await client`select managed_runtime_target from platform.conversation_executions
 				where execution_id = ${work.executionId}`;
-			expect(target?.managed_runtime_target?.sessionPodUid).toBe(
-				sandbox.resources.find((resource) => resource.kind === "Pod")?.uid,
-			);
-		} finally {
-			await store.close();
-		}
-	});
+				expect(target?.managed_runtime_target?.sessionPodUid).toBe(
+					sandbox.resources.find((resource) => resource.kind === "Pod")?.uid,
+				);
+			} finally {
+				await store.close();
+			}
+		},
+	);
 
 	it.each(["processing", "unknown"] as const)(
 		"reads the registered Claude Paseo source for an original %s stop after rollback",

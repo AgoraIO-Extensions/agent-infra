@@ -206,17 +206,6 @@ export async function persistSessionSandboxUpgradeIntents(
 			Object.hasOwn(payload, "sourceSnapshot")
 		)
 			continue;
-		if (
-			!paseoStdioSessionBindingMatchesV1(
-				await readPaseoStdioSessionBindingV1(
-					transaction,
-					conversationId,
-					sandbox.agentId,
-				),
-				decoded.state.verified?.modelProjection,
-			)
-		)
-			continue;
 		const executions = await transaction<
 			{ status: string }[]
 		>`select status from platform.conversation_executions where conversation_id = ${conversationId}`;
@@ -239,9 +228,20 @@ export async function persistSessionSandboxUpgradeIntents(
 			generationBarrierPending: pending.length > 0,
 		};
 		// 空闲且执行均已终态时回收；否则在 Agent 就绪时按原规则升级过期的空闲 Sandbox。
+		const reclaim = idle
+			? planSessionSandboxIdleReclaimTransitionV1(common)
+			: null;
 		const next =
-			(idle ? planSessionSandboxIdleReclaimTransitionV1(common) : null) ??
-			(upgradeAllowed
+			reclaim ??
+			(upgradeAllowed &&
+			paseoStdioSessionBindingMatchesV1(
+				await readPaseoStdioSessionBindingV1(
+					transaction,
+					conversationId,
+					sandbox.agentId,
+				),
+				decoded.state.verified?.modelProjection,
+			)
 				? planSessionSandboxUpgradeTransitionV1({
 						...common,
 						policyCurrent: isCurrent(row.resource_policy),

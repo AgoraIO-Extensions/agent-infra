@@ -54,6 +54,7 @@ import {
 	readPaseoStdioSessionBindingV1,
 } from "./preview-candidate-admission.js";
 import {
+	isOrdinarySessionUnderStdioOverlay,
 	isSessionSandboxCapacityCurrentV1,
 	isSessionSandboxPolicyCurrentV1,
 	readSessionExecutorInstanceStateV2,
@@ -410,24 +411,13 @@ async function reconciliationContext(
 	const state = decoded.state;
 	const verified = state.verified;
 	if (!verified) return waiting("workload_not_ready");
-	if (
-		!paseoStdioSessionBindingMatchesV1(
-			await readPaseoStdioSessionBindingV1(
-				transaction,
-				sandbox.sessionId,
-				sandbox.agentId,
-			),
-			verified.modelProjection,
-		)
-	)
-		return waiting("policy_changed");
-	const deployment = verifiedSessionDeploymentV1(verified);
+	const currentDeployment = verifiedSessionDeploymentV1(verified);
 	if (
 		state.phase !== "ready" ||
 		state.verifiedRevision === null ||
-		deployment.agentId !== sandbox.agentId ||
-		deployment.desiredState !== "running" ||
-		deployment.runtimeManifest.interactionMode !== "platform-adapter" ||
+		currentDeployment.agentId !== sandbox.agentId ||
+		currentDeployment.desiredState !== "running" ||
+		currentDeployment.runtimeManifest.interactionMode !== "platform-adapter" ||
 		// Two distinct revisions (#1480): the deployment is read from the verified
 		// state itself (a rollback keeps its original Workload revision), and the
 		// management lifecycle revision proves that state is still current.
@@ -438,12 +428,47 @@ async function reconciliationContext(
 	if (
 		state.sourceConfigurationRevision !== runtimeRevision ||
 		verified.configuration.revision !== runtimeRevision ||
-		deployment.configRevision !== runtimeRevision
+		currentDeployment.configRevision !== runtimeRevision
 	)
 		return waiting("configuration_pending");
 	const source = lifecycle?.source;
 	const sameGeneration =
 		!source || source.sandbox.generation === sandbox.generation;
+	const pin = await readPaseoStdioSessionBindingV1(
+		transaction,
+		sandbox.sessionId,
+		sandbox.agentId,
+	);
+	let deployment = currentDeployment;
+	let modelProjection = verified.modelProjection ?? null;
+	if (!paseoStdioSessionBindingMatchesV1(pin, verified.modelProjection)) {
+		if (
+			pin ||
+			!preparationAllowed ||
+			!lifecycle?.stopReceipt ||
+			!sameGeneration ||
+			!source?.policy ||
+			!/^agent-infra-preview-p[2-5]$/u.test(policy.namespace) ||
+			source.policy.configurationRevision !== runtimeRevision ||
+			source.policy.managementFence !== management.fence ||
+			!isOrdinarySessionUnderStdioOverlay(state, source.modelProjection)
+		)
+			return waiting("policy_changed");
+		const original = validateAgentWorkloadDesiredV1(source.deployment);
+		if (
+			original.agentId !== sandbox.agentId ||
+			original.desiredState !== "running" ||
+			original.runtimeManifest.interactionMode !== "platform-adapter" ||
+			original.configRevision !== runtimeRevision ||
+			original.workloadRevision !== source.policy.workloadRevision ||
+			original.imageDigest !== currentDeployment.imageDigest ||
+			original.imageDigest !== source.policy.imageDigest
+		)
+			return waiting("policy_changed");
+		deployment = original;
+		modelProjection = source.modelProjection;
+	}
+
 	let frozenSkillSource = sameGeneration
 		? (allocation.resource_policy?.frozenSkillSource ??
 			source?.policy?.frozenSkillSource)
@@ -624,7 +649,7 @@ async function reconciliationContext(
 		policy: currentPolicy,
 		deployment,
 		// Passed through unchanged; the Worker admits only a keyless V4 projection.
-		modelProjection: verified.modelProjection ?? null,
+		modelProjection,
 		purpose: "prepare" as const,
 		sessionCreatedAt: conversation.created_at.getTime(),
 		lifecycle,
