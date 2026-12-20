@@ -29,9 +29,13 @@ function startRelay(args = [], env = {}) {
 	return { child, exited: once(child, "close") };
 }
 
-async function collect(stream) {
+async function collect(stream, { allowConnectionReset = false } = {}) {
 	const chunks = [];
-	for await (const chunk of stream) chunks.push(chunk);
+	try {
+		for await (const chunk of stream) chunks.push(chunk);
+	} catch (error) {
+		if (!allowConnectionReset || error.code !== "ECONNRESET") throw error;
+	}
 	return Buffer.concat(chunks);
 }
 
@@ -165,14 +169,28 @@ test("kernel connect alone releases no bytes to a replacement listener", { timeo
 	let peer;
 	try {
 		[peer] = await connected;
-		const hostOutput = collect(peer);
-		const relayOutput = collect(child.stdout);
-		peer.write(Buffer.from([0xb1, 0xb2]));
-		child.stdin.write(Buffer.from([0xa1, 0xa2]));
-		child.stdio[3].end();
-		assert.deepEqual(await exited, [1, null]);
-		assert.deepEqual(await hostOutput, Buffer.alloc(0));
-		assert.deepEqual(await relayOutput, Buffer.alloc(0));
+		// The relay can close the Unix socket with the replacement listener's
+		// bytes unread. Whether it finishes with EOF or reset, neither side
+		// may see bytes from the other's stream.
+		const [status, hostOutput, relayOutput] = await Promise.all([
+			exited,
+			collect(peer, { allowConnectionReset: true }),
+			collect(child.stdout),
+			new Promise((resolve, reject) => {
+				peer.write(Buffer.from([0xb1, 0xb2]), (error) => {
+					if (error) {
+						reject(error);
+						return;
+					}
+					child.stdin.write(Buffer.from([0xa1, 0xa2]));
+					child.stdio[3].end();
+					resolve();
+				});
+			}),
+		]);
+		assert.deepEqual(status, [1, null]);
+		assert.deepEqual(hostOutput, Buffer.alloc(0));
+		assert.deepEqual(relayOutput, Buffer.alloc(0));
 	} finally {
 		peer?.destroy();
 		child.kill();

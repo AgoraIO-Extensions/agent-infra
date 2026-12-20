@@ -124,7 +124,13 @@ function guardedStream(
 	socket.pause();
 	let active = false;
 	let waitingToRead = false;
-	const stream = new Duplex({
+	class GuardedDuplex extends Duplex {
+		override read(size?: number): Buffer | null {
+			// Node may keep readable bytes in a destroyed stream's buffer.
+			return live() ? super.read(size) : null;
+		}
+	}
+	const stream = new GuardedDuplex({
 		allowHalfOpen: true,
 		read() {
 			if (!live()) revoke();
@@ -392,9 +398,21 @@ export async function preparePaseoStdioPeer({
 									return;
 								}
 								admitted = socket;
-								socket.once("close", () => seal(false));
+								socket.once("close", (hadError) => {
+									if (
+										hadError ||
+										!socket.readableEnded ||
+										!socket.writableFinished
+									)
+										close();
+								});
 								const channel = guardedStream(socket, live, close);
 								stream = channel.stream;
+								stream.once("close", () => {
+									const { readableEnded, writableFinished, errored } =
+										channel.stream;
+									seal(!readableEnded || !writableFinished || Boolean(errored));
+								});
 								await onPeer(stream);
 								await verifyLayout();
 								if (
@@ -424,8 +442,17 @@ export async function preparePaseoStdioPeer({
 					if (writeSync(gate, Buffer.from([0x53])) !== 1) throw unavailable();
 					watcher = setInterval(() => {
 						try {
-							if (live() && originalProcesses() && protectedProcess(harnessPid))
-								return;
+							if (live() && alive(harness) && protectedProcess(harnessPid)) {
+								// A released socket whose write side finished can still carry
+								// the relay's final bytes after its process exits.
+								if (
+									(gate === undefined &&
+										admitted?.writableFinished &&
+										!admitted.errored) ||
+									originalProcesses()
+								)
+									return;
+							}
 						} catch {
 							// An unreadable or exited process ends the permit.
 						}

@@ -6,6 +6,7 @@ import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createConnection, createServer, Socket } from "node:net";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { preparePaseoStdioPeer } from "/opt/paseo/stdio/peer.mjs";
 import { protectPaseoStdioProcess } from "/opt/paseo/stdio/protection.mjs";
 
@@ -64,6 +65,7 @@ const harnessProgram = `
 				}
 			});
 			data.resume();
+			process.send("awaiting-stdout-eof");
 		} else if (message === "buffer-stdio") {
 			writeSync(4, Buffer.from([0xcd, 0, 0xff]));
 			process.send("buffered");
@@ -396,26 +398,50 @@ test("Linux proves the two Unix socketpairs from Node native stdio", { timeout: 
 	f.permit.abort();
 });
 
-test("the guarded stream preserves half-close on an admitted native socketpair", { timeout: 10000 }, async (t) => {
-	let resolvePeer;
-	const attached = new Promise((resolve) => { resolvePeer = resolve; });
-	const f = await fixture(t, "socketpair");
-	const channel = await f.prepare(resolvePeer);
-	await f.protect();
-	await channel.activate();
-	const peer = await attached;
-	const initial = once(peer, "data");
-	const originalOutput = once(f.native, "message");
-	peer.resume();
-	peer.write(Buffer.from([0xb0]));
-	f.native.send("bytes");
-	assert.deepEqual((await initial)[0], Buffer.from([0xcd, 0, 0xff]));
-	assert.deepEqual((await originalOutput)[0], [0xb0]);
-	const chunks = [];
-	peer.on("data", (chunk) => chunks.push(chunk));
-	const ended = once(peer, "end");
-	f.native.send("send-after-stdout-eof");
-	peer.end();
-	await ended;
-	assert.deepEqual(Buffer.concat(chunks), Buffer.from([0x80, 0x00, 0x02]));
-});
+for (const revoked of [false, true]) {
+	const title = revoked
+		? "revocation drops buffered output even after the relay exits"
+		: "the guarded stream preserves half-close on an admitted native socketpair";
+	test(title, { timeout: 10000 }, async (t) => {
+		let resolvePeer;
+		const attached = new Promise((resolve) => { resolvePeer = resolve; });
+		const f = await fixture(t, "socketpair");
+		const channel = await f.prepare(resolvePeer);
+		await f.protect();
+		await channel.activate();
+		const peer = await attached;
+		const initial = once(peer, "data");
+		const originalOutput = once(f.native, "message");
+		peer.resume();
+		peer.write(Buffer.from([0xb0]));
+		f.native.send("bytes");
+		assert.deepEqual((await initial)[0], Buffer.from([0xcd, 0, 0xff]));
+		assert.deepEqual((await originalOutput)[0], [0xb0]);
+		peer.pause();
+		const awaitingEof = once(f.native, "message");
+		f.native.send("send-after-stdout-eof");
+		assert.equal((await awaitingEof)[0], "awaiting-stdout-eof");
+
+		const output = Promise.all([once(f.native, "message"), once(peer, "readable")]);
+		peer.end();
+		const [relayExited] = await output;
+		assert.equal(relayExited[0], "relay-closed");
+		// Keep the Host reader paused across the relay's normal exit.
+		await delay(100);
+		assert.equal(peer.readableLength, 3);
+		const chunks = [];
+		if (revoked) {
+			const closed = once(peer, "close");
+			peer.on("data", (chunk) => chunks.push(chunk));
+			f.permit.abort();
+			assert.equal(peer.read(), null);
+			peer.resume();
+			await closed;
+			assert.deepEqual(chunks, []);
+			await deniedPeer();
+		} else {
+			for await (const chunk of peer) chunks.push(chunk);
+			assert.deepEqual(Buffer.concat(chunks), Buffer.from([0x80, 0x00, 0x02]));
+		}
+	});
+}

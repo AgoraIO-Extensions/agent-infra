@@ -472,10 +472,10 @@ relay 保留 Harness 交付的 stdin/stdout，启动管道仅暂用 fd 3。受�
 
 原 Harness 保护生效后，companion 一次性激活固定 Unix listener。relay 在内存保护生效后
 可连接。完成 Host 绑定后，companion 再次核实隔离、原许可及内核对端，关闭启动管道并放行
-字节。Host 控制连接任一方向结束、原进程退出或原许可撤销都会收口 listener 和字节流；撤销
-时 companion 用 pidfd 终止已核实实例，原启动方负责回收子进程。当前普通 companion 入口
-继续使用原有装配。候选接线仍须核实实际 Provider 的启动行为及工具对控制挂载、daemon、
-原生管道的隔离。
+字节。正常结束时，原许可仍有效的 Host 可以读完已认证连接留下的尾部字节。Host 控制连接
+任一方向结束或原许可撤销时封闭字节流，包括尚未交付的缓冲数据。撤销时 companion 用
+pidfd 终止已核实实例，原启动方负责回收子进程。当前普通 companion 入口继续使用原有装配。
+候选接线仍须核实实际 Provider 的启动行为及工具对控制挂载、daemon、原生管道的隔离。
 
 RuntimeHost 类型检查覆盖镜像控制组件的 TypeScript 源码。构建时使用锁定的 TypeScript
 编译器生成运行文件，再按四个最终目标回读相同程序。取得同一架构下的本地镜像 ID 后执行：
