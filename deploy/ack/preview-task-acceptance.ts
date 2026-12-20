@@ -13,6 +13,7 @@ import {
 import { runTaskJourney, safeId, sha256 } from "./preview-task-journey.ts";
 import { acceptanceAgentBinding, provisionAcceptanceAgents } from "./task-acceptance-provision.ts";
 import { agentTemplateImageMatches, taskAcceptanceReadback } from "./task-acceptance-readback.ts";
+import { sessionImageMatches } from "./task-acceptance-evidence.ts";
 import { privateJson } from "./private-input.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -161,16 +162,8 @@ export async function runPreviewTaskAcceptance(
 						const labels = prefix + "managed=session-sandbox-v1," +
 							prefix + "agent-ref=agent-" + sha256(agent.agentId).slice(0, 32) + "," +
 							prefix + "session-ref=session-" + sha256(conversationId).slice(0, 32);
-						const running = podItems(labels).filter((pod: any) => pod.metadata.namespace === namespace && !pod.metadata.deletionTimestamp &&
-							pod.metadata.annotations?.[prefix + "agent-id"] === agent.agentId &&
-							pod.metadata.annotations?.[prefix + "session-id"] === conversationId);
-						if (running.length !== 1) return false;
-						const [pod] = running;
-						const expected = refs[template]!;
-						const runtime = pod.spec?.containers?.find((item: any) => item.name === "runtime");
-						const status = pod.status?.containerStatuses?.find((item: any) => item.name === "runtime");
-						const image = status?.imageID?.replace(/^[a-z][a-z0-9+.-]*:\/\//u, "");
-						if (runtime?.image !== expected || status?.ready !== true || (image !== expected && image !== expected.split("@")[1])) return false;
+						const running = podItems(labels).filter((pod: any) => pod.metadata.namespace === namespace);
+						if (!sessionImageMatches(running, agent.agentId, conversationId, refs[template]!)) return false;
 						observedSubject = await readback.completedBySubject(agent.agentId, conversationId, executionId);
 						return true;
 					},
