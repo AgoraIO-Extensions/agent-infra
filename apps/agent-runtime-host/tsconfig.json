@@ -8,7 +8,9 @@
 			],
 			"@agent-infra/contracts/runtime": [
 				"../../packages/contracts/src/runtime/index.ts"
-			]
+			],
+			"koffi": ["./node_modules/koffi"]
 		}
-	}
+	},
+	"include": ["**/*", "../../deploy/runtime/paseo/stdio/*.mts"]
 }

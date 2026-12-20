@@ -1,0 +1,9 @@
+{
+	"extends": "../../../../apps/agent-runtime-host/tsconfig.json",
+	"compilerOptions": {
+		"allowImportingTsExtensions": false,
+		"rootDir": ".",
+		"noEmitOnError": true
+	},
+	"include": ["*.mts"]
+}
