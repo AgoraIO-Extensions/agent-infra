@@ -87,20 +87,15 @@ function openPrivate(file: string) {
 }
 
 function temporaryMaterials(inDirectory: () => void) {
-	const files: Array<{ path: string; fd: number; entry: BigIntStats }> = [];
+	const files: Array<{ path: string; fd: number; entry?: BigIntStats }> = [];
 	return {
 		write(path: string, bytes: string) {
 			inDirectory();
 			const fd = openPrivate(path);
-			let entry: BigIntStats;
-			try {
-				entry = fstatSync(fd, { bigint: true });
-			} catch (error) {
-				closeSync(fd);
-				throw error;
-			}
 			// Keep the descriptor through cleanup so replacing a deleted file cannot reuse its inode.
-			files.push({ path, fd, entry });
+			const file: typeof files[number] = { path, fd };
+			files.push(file);
+			const entry = file.entry = fstatSync(fd, { bigint: true });
 			if (!entry.isFile() || entry.uid !== owner() || permissions(entry) !== 0o600n)
 				throw fail("INITIALIZATION_FAILED");
 			writeFileSync(fd, bytes);
@@ -111,9 +106,12 @@ function temporaryMaterials(inDirectory: () => void) {
 			for (const { path, fd, entry } of files) {
 				try {
 					inDirectory();
+					// Initialization may fail immediately after the exclusive open.
+					const opened = entry ?? fstatSync(fd, { bigint: true });
+					if (!opened.isFile() || opened.uid !== owner()) throw fail("CLEANUP_FAILED");
 					const live = lstatSync(path, { bigint: true, throwIfNoEntry: false });
 					if (!live) continue;
-					if (!live.isFile() || live.uid !== owner() || !sameEntry(entry, live)) throw fail("CLEANUP_FAILED");
+					if (!live.isFile() || live.uid !== owner() || !sameEntry(opened, live)) throw fail("CLEANUP_FAILED");
 					unlinkSync(path);
 				} catch {
 					failed = true;
@@ -138,6 +136,7 @@ export async function withTemplatePreflightRun<T>(
 	let files: ReturnType<typeof temporaryMaterials> | undefined;
 	let started = false;
 	let active = false;
+	let firstFailure: RunError | undefined;
 	try {
 		const stamp = now().toISOString().replace(/[-:]/gu, "").replace(/\.\d+Z$/u, "Z");
 		if (!/^\d{8}T\d{6}Z$/u.test(stamp)) throw fail("INPUT_INVALID");
@@ -181,10 +180,15 @@ export async function withTemplatePreflightRun<T>(
 		return await work(Object.freeze({ stamp, runDirectory, inputDirectory, evidenceDirectory,
 			grantPrivateKeyFile, runtimeServiceTokenFile, write }));
 	} catch (error) {
-		if (error instanceof RunError) throw error;
-		throw fail(started ? "FAILED" : "INITIALIZATION_FAILED");
+		firstFailure = error instanceof RunError ? error : fail(started ? "FAILED" : "INITIALIZATION_FAILED");
+		throw firstFailure;
 	} finally {
 		active = false;
-		files?.dispose();
+		try { files?.dispose(); }
+		catch {
+			const cleanup = fail("CLEANUP_FAILED");
+			if (!firstFailure) throw cleanup;
+			throw new RunError(firstFailure.message, { cause: cleanup });
+		}
 	}
 }

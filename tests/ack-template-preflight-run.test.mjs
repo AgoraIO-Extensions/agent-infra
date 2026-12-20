@@ -432,3 +432,102 @@ test("real measurement preparation and execution consume the live paths until th
 		assert.ok(existsSync(join(f.run(mode), "evidence", "codex-result.log")));
 	}
 });
+
+async function failMaterialIdentity(t, mode, name, fault) {
+	const f = fixture(t);
+	const inputs = join(f.run(mode), "inputs");
+	const path = join(inputs, name);
+	const open = fs.openSync;
+	const fstat = fs.fstatSync;
+	let descriptor;
+	let attempts = 0;
+	let entered = false;
+	const opened = t.mock.method(fs, "openSync", (candidate, ...args) => {
+		const fd = open(candidate, ...args);
+		if (candidate === path && descriptor === undefined) descriptor = fd;
+		return fd;
+	});
+	const observed = t.mock.method(fs, "fstatSync", (fd, ...args) => {
+		if (fd === descriptor && fault(path, ++attempts)) {
+			throw Object.assign(new Error("synthetic private I/O failure"), {
+				code: "EIO",
+			});
+		}
+		return fstat(fd, ...args);
+	});
+	syncBuiltinESMExports();
+	let result;
+	try {
+		await withTemplatePreflightRun({ ...f.options, mode }, () => {
+			entered = true;
+		});
+	} catch (failure) {
+		result = failure;
+	} finally {
+		observed.mock.restore();
+		opened.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.equal(entered, false);
+	assert.equal(result?.message, error("INITIALIZATION_FAILED").message);
+	return { attempts, inputs, path, result };
+}
+
+test("a transient identity read failure cleans the exclusively opened material", async (t) => {
+	for (const mode of ["current", "retained"]) {
+		for (const name of ["grant.pem", "service-token"]) {
+			await t.test(`${mode} ${name}`, async (tt) => {
+				const { attempts, inputs, result } = await failMaterialIdentity(
+					tt,
+					mode,
+					name,
+					(_path, count) => count === 1,
+				);
+				assert.equal(attempts, 2);
+				assert.equal(result.cause, undefined);
+				assert.ok(
+					["grant.pem", "service-token"].every(
+						(entry) => !existsSync(join(inputs, entry)),
+					),
+				);
+			});
+		}
+	}
+});
+
+test("identity remains required after an initialization failure", async (t) => {
+	await t.test(
+		"persistent error leaves the unknown file untouched",
+		async (tt) => {
+			const { attempts, path, result } = await failMaterialIdentity(
+				tt,
+				"retained",
+				"grant.pem",
+				() => true,
+			);
+			assert.equal(attempts, 2);
+			assert.equal(result.cause?.message, error("CLEANUP_FAILED").message);
+			assert.equal(lstatSync(path).size, 0);
+		},
+	);
+	await t.test(
+		"replacement between identity checks is not removed",
+		async (tt) => {
+			const { attempts, inputs, path, result } = await failMaterialIdentity(
+				tt,
+				"current",
+				"service-token",
+				(path, count) => {
+					if (count !== 1) return false;
+					renameSync(path, `${path}.original`);
+					writeFileSync(path, "foreign", { mode: 0o600 });
+					return true;
+				},
+			);
+			assert.equal(attempts, 2);
+			assert.equal(result.cause?.message, error("CLEANUP_FAILED").message);
+			assert.equal(readFileSync(path, "utf8"), "foreign");
+			assert.equal(existsSync(join(inputs, "grant.pem")), false);
+		},
+	);
+});
