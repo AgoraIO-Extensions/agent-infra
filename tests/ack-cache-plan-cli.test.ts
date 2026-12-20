@@ -111,6 +111,7 @@ function fixture(
 		legacyRenderer = true,
 		registerP1Uid = false,
 		productionPublication = "off",
+		externalWorker = false,
 	} = {},
 ) {
 	const workspace = fileURLToPath(new URL("../", import.meta.url));
@@ -341,7 +342,7 @@ function fixture(
 			put(join(root, `${stem}-${env}.yaml`), "{}\n");
 		if (renderChart && ["p1", "p2", "p3", "p4", "prod"].includes(env)) {
 			json(join(root, `values-generic-chart-${env}.yaml`), {
-				configuration: { enabled: true },
+				configuration: { enabled: env !== "prod" || !externalWorker },
 				...(env === "prod" &&
 					productionPublication !== "off" && {
 						automaticTemplatePublication: {
@@ -440,19 +441,31 @@ if(binary==="helm"){
 		const parsed=require(env.FIXTURE_YAML).parseAllDocuments(helm.stdout).map(doc=>doc.toJSON()).filter(Boolean);
 		const worker=parsed.find(row=>row.kind==="Deployment"&&row.metadata.name==="agent-infra-worker");
 		const volume=worker.spec.template.spec.volumes.find(item=>item.name==="worker-configuration");
-		secret=parsed.find(row=>row.kind==="Secret"&&row.metadata.name===volume.secret.secretName);
-		assert.ok(secret);
-		const generated=JSON.parse(fs.readFileSync(values[2])).configuration.worker;
-		assert.equal(hash(secret.data)===hash(generated),["p1","p3"].includes(data.env),"expected rendered data variance");
-		if(data.env==="prod"){
-			const publication="template-publication.mjs";
-			assert.equal(Object.hasOwn(secret.data,publication),data.productionPublication!=="off");
-			if(data.productionPublication==="pinned")
-				assert.match(Buffer.from(secret.data["configuration.mjs"],"base64").toString(),/Codex-next/);
-			if(scenario==="private-release-drift")fs.appendFileSync(path.join(path.dirname(values[2]),"publication.json"),"\\n");
-			if(scenario==="locked-release-drift")fs.appendFileSync(path.join(path.dirname(data.laneFile),"../../source.lock.json"),"\\n");
+		const renderedSecret=parsed.find(row=>row.kind==="Secret"&&row.metadata.name===volume.secret.secretName);
+		if(data.env==="prod"&&data.externalWorker){
+			assert.equal(volume.secret.secretName,configName);
+			assert.equal(renderedSecret,undefined);
+			assert.ok(worker.spec.template.spec.containers.every(c=>!c.volumeMounts?.some(m=>m.subPath==="template-publication.mjs")));
+			if(scenario==="external-with-companion")
+				secret.data["template-publication.mjs"]=Buffer.from("export const fixture = true;\\n").toString("base64");
+			if(scenario==="external-extra-file")
+				secret.data["unexpected.json"]=Buffer.from("{}").toString("base64");
+			docs=[worker,...docs.slice(1)];
+		}else{
+			assert.ok(renderedSecret);
+			secret=renderedSecret;
+			const generated=JSON.parse(fs.readFileSync(values[2])).configuration.worker;
+			assert.equal(hash(secret.data)===hash(generated),["p1","p3"].includes(data.env),"expected rendered data variance");
+			if(data.env==="prod"){
+				const publication="template-publication.mjs";
+				assert.equal(Object.hasOwn(secret.data,publication),data.productionPublication!=="off");
+				if(data.productionPublication==="pinned")
+					assert.match(Buffer.from(secret.data["configuration.mjs"],"base64").toString(),/Codex-next/);
+				if(scenario==="private-release-drift")fs.appendFileSync(path.join(path.dirname(values[2]),"publication.json"),"\\n");
+				if(scenario==="locked-release-drift")fs.appendFileSync(path.join(path.dirname(data.laneFile),"../../source.lock.json"),"\\n");
+			}
+			docs=[worker,...docs.slice(1),secret];
 		}
-		docs=[worker,...docs.slice(1),secret];
 		if(scenario==="missing-secret")docs.pop();
 		if(scenario==="wrong-secret-namespace")docs[docs.length-1]={...secret,metadata:{...secret.metadata,namespace:"foreign-fixture"}};
 		if(scenario==="duplicate-secret")docs.push(secret);
@@ -503,9 +516,9 @@ if(matches("exec")){
 	const {program,request}=JSON.parse(fs.readFileSync(0,"utf8"));
 	assert.match(program.code,/CACHE_HOST_SYNTHETIC_PROJECTION/);
 	assert.ok(program.externals.includes("@agent-infra/platform-store"));
-	if(env.FIXTURE_REAL_HELM)assert.equal(request.workerConfigurationHash,hash(observed().secret.data));
-	if ((scenario === "success" && (data.env === "p1" || data.env === "p3")) || scenario.startsWith("mounted-drift-")) {
-		assert.equal(request.workerConfigurationHash, hash(observed().secret.data));
+	if(env.FIXTURE_REAL_HELM&&!data.externalWorker)assert.equal(request.workerConfigurationHash,hash(observed().secret.data));
+	if (data.externalWorker || (scenario === "success" && (data.env === "p1" || data.env === "p3")) || scenario.startsWith("mounted-drift-")) {
+		if(!data.externalWorker)assert.equal(request.workerConfigurationHash, hash(observed().secret.data));
 		const drift = scenario === "mounted-drift-before" ? "CONFIGURATION_FILES"
 			: scenario === "mounted-drift-after" ? "FINAL_CONFIGURATION" : undefined;
 		return require(env.FIXTURE_NATIVE_MOUNT_TEST).sampleMountedInventory({
@@ -680,7 +693,7 @@ process.exit(98);
 			],
 			{
 				encoding: "utf8",
-				timeout: 30_000,
+				timeout: externalWorker ? 120_000 : 30_000,
 				env: {
 					HOME: home,
 					PATH: `${commandDir}:${gitEnv.PATH}`,
@@ -729,6 +742,7 @@ process.exit(98);
 						worker: imageWorker(env),
 						releaseSlot,
 						productionPublication,
+						externalWorker: env === "prod" && externalWorker,
 						appSha,
 						documents,
 						laneFile: join(lanePath(env), "lane.json"),
@@ -1065,4 +1079,64 @@ test("production planning stops on release, tool, App or mounted-data drift and 
 	assert.equal(changed.stderr, "CACHE_CONFIGURATION_NOT_FROZEN\n");
 	assert.ok(changed.readCalls().every((args) => !args.includes("create")));
 	assert.ok(!existsSync(changed.target));
+});
+
+test("the native collector binds the full old external Worker mount in both production histories", (t) => {
+	const { run } = fixture(t, true, { externalWorker: true });
+	for (const split of [false, true]) {
+		const result = run("prod", { split, extra: ["--diagnostics"] });
+		assert.equal(
+			result.status,
+			0,
+			`${split}: ${result.stderr} ${result.fixtureError}`,
+		);
+		assert.equal(result.legacyRan, false);
+		assert.ok(existsSync(result.target));
+		const calls = result.readCalls();
+		assertNoSecretReads(calls);
+		assert.equal(calls.filter((args) => args.includes("exec")).length, 2);
+		assert.equal(calls.filter((args) => args.includes("delete")).length, 1);
+		assert.equal(
+			calls.filter((args) => args.includes("history")).length,
+			split ? 2 : 0,
+		);
+	}
+	const explicit = run("prod", {
+		explicitPublication: true,
+		scenario: "external-with-companion",
+	});
+	assert.equal(
+		explicit.status,
+		0,
+		`${explicit.stderr} ${explicit.fixtureError}`,
+	);
+	assert.equal(explicit.legacyRan, false);
+	assert.equal(
+		explicit.readCalls().filter((args) => args.includes("exec")).length,
+		2,
+	);
+
+	for (const [explicitPublication, scenario] of [
+		[false, "external-extra-file"],
+		[true, "success"],
+	] as const) {
+		const mismatch = run("prod", {
+			explicitPublication,
+			scenario,
+			extra: ["--diagnostics"],
+		});
+		assert.equal(mismatch.status, 1, mismatch.fixtureError);
+		assert.match(mismatch.stderr, /CACHE_NORMAL_ENUMERATION_UNAVAILABLE/u);
+		assertNoSecretReads(mismatch.readCalls());
+		assert.equal(
+			mismatch.readCalls().filter((args) => args.includes("exec")).length,
+			1,
+		);
+		assert.equal(
+			mismatch.readCalls().filter((args) => args.includes("delete")).length,
+			1,
+		);
+		assert.equal(mismatch.legacyRan, false);
+		assert.ok(!existsSync(mismatch.target));
+	}
 });

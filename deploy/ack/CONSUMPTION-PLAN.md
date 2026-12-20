@@ -69,4 +69,5 @@ App 源码复核通过后，才以 `0600` 排他发布计划。输出路径须�
 预期配置摘要来自 Helm 渲染中 Worker 实际挂载的 Secret，包含 Helm 生成或转换的文件。宿主核对
 同一 namespace 下活动 Worker 的配置挂载、Pod UID 和版本。采集器在读取库存前后按同一摘要核对
 Pod 投影中全部非隐藏文件，宿主无需读取 Secret。旧配置显式指定外部 Secret 时，使用生成的 Worker
-配置数据作为摘要基准。生产使用手工入口显式选取的 `cachePlanWorkerConfiguration`，在源复查前后核对 Helm 实际挂载的伴随文件。
+配置数据作为摘要基准。生产旧冻结发布使用外部 Secret 且没有伴随文件挂载时，摘要沿用原外部文件集合。
+显式发布和 chart 管理的配置继续核对实际挂载的完整内容；生产手工入口以 `cachePlanWorkerConfiguration` 核对已挂载的伴随文件。

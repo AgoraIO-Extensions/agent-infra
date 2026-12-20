@@ -297,9 +297,15 @@ export async function renderCacheInputs(
 			else if (Object.hasOwn(values.secrets, "workerConfiguration")) externalName = values.secrets.workerConfiguration;
 		}
 	}
-	const legacyConfiguration = enabled === false && typeof externalName === "string"
-		? { name: externalName, data: checkedJson<{ configuration?: { worker?: unknown } }>(generated).configuration?.worker }
-		: undefined;
+	let legacyConfiguration: { name: string; data: unknown } | undefined;
+	if (enabled === false && typeof externalName === "string") {
+		const data = checkedJson<{ configuration?: { worker?: Record<string, unknown> } }>(generated).configuration?.worker;
+		// The frozen legacy release never installed the App companion in the external Secret.
+		// Keep the generated Helm layer intact. The fallback applies only without a companion mount.
+		if (environment === "prod" && inputs.releaseBytes === undefined && data)
+			delete data["template-publication.mjs"];
+		legacyConfiguration = { name: externalName, data };
+	}
 	const layers = valueLayers.flatMap((bytes, i) => {
 		const path = join(temporary, `values-${i}.yaml`);
 		writeFileSync(path, bytes, { mode: 0o600, flag: "wx" });
