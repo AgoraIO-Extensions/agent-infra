@@ -2176,9 +2176,10 @@ export class FileRuntimeStore {
 		const original = session.operations[scope.executionId];
 		const authority = session.executionAuthorities?.[scope.executionId];
 		if (
-			original?.command.schemaVersion !== 2 ||
+			!original ||
 			(effect === "compact"
-				? original.command.kind !== "native-command" ||
+				? original.command.schemaVersion !== 2 ||
+					original.command.kind !== "native-command" ||
 					original.command.capabilityName !== "compact"
 				: original.command.kind !== "submit-turn" ||
 					!original.command.nativeSkill) ||

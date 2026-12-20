@@ -151,6 +151,8 @@ it.each([
 	["failed", true, "error", true, "idle"],
 	["interrupted", true, "aborted", true, "idle"],
 	["interrupted", true, "aborted", true, "prepared model loss"],
+	["failed", true, "error", true, "prepared model loss"],
+	["completed", true, "stop", true, "prepared model loss"],
 	["completed", true, "stop", true, "slow text"],
 	["failed", true, "error", true, "sdk failure"],
 	["completed", true, undefined, true, "wrong turn"],
@@ -609,6 +611,9 @@ it.each([
 	["prepared stop", "failed", "error"],
 	["prepared stop", "interrupted", "aborted"],
 	["prepared stop with model loss", "interrupted", "aborted"],
+	["prepared stop with model loss", "failed", "error"],
+	["prepared stop with model loss", "completed", "stop"],
+	["prepared stop with unconfirmed model", "completed", undefined],
 	["prepared stop after observation window", "interrupted", "aborted"],
 	["prepared stop with no dispatch", "completed", undefined],
 	["wrong epoch", "interrupted", undefined],
@@ -697,7 +702,8 @@ it.each([
 			) => {
 				modelPermit = permit;
 			},
-			hasConfirmedModelTurn: () => true,
+			hasConfirmedModelTurn: () =>
+				timing !== "prepared stop with unconfirmed model",
 			transport: {
 				refetchAgent: async () => true,
 				commands: async () => entries,
@@ -795,7 +801,8 @@ it.each([
 			if (
 				timing === "no stop" ||
 				timing === "wrong epoch" ||
-				timing === "prepared stop with no dispatch"
+				timing === "prepared stop with no dispatch" ||
+				timing === "prepared stop with unconfirmed model"
 			) {
 				if (timing === "wrong epoch") {
 					await expect(native.cancel()).rejects.toThrow(
@@ -804,6 +811,11 @@ it.each([
 					expect(cancel).not.toHaveBeenCalled();
 				}
 				interrupted.resolve(terminal);
+				if (timing === "prepared stop with unconfirmed model") {
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					expect(native.isObservingCodexStop(options.executionId)).toBe(false);
+					modelLoss.resolve();
+				}
 				if (timing === "prepared stop with no dispatch") {
 					await new Promise<void>((resolve) => setTimeout(resolve, 5));
 					commandLifetime.abort();
