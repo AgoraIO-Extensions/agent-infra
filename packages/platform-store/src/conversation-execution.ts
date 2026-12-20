@@ -1066,12 +1066,17 @@ export class PostgresConversationExecutionTransactionV1
 		) => Promise<boolean>,
 	): Promise<NativeCapabilityAdmissionV6Decision> {
 		const input = structuredClone(candidate);
+		// Validate the frozen plan before opening a transaction or holding a preview decision.
+		try {
+			validateNativeCapabilityInvocationPlanV6(input.plan, input);
+		} catch {
+			return unavailable();
+		}
 		return this.#candidateTransaction(
 			input.taskAuthority,
 			"native-capability.invoke",
 			input.request.conversationId,
 		)(async (transaction) => {
-			validateNativeCapabilityInvocationPlanV6(input.plan, input);
 			// Governance and ordinary execution admission lock Agent before Conversation.
 			const agent = await lockAgentConfiguration(
 				transaction,
