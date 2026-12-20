@@ -173,6 +173,9 @@ it.each([
 		const recordNativeAcceptance = vi.fn();
 		const markUnknown = vi.fn();
 		const cancel = vi.fn(async () => {});
+		const drain = Promise.withResolvers<void>();
+		const idlePage = Promise.withResolvers<void>();
+		const cancelCodexModelTurn = vi.fn(() => drain.promise);
 		const close = vi.fn();
 		const revalidate = vi.fn();
 		let notify = (_: unknown) => {};
@@ -217,6 +220,7 @@ it.each([
 			model: "configured/test",
 			stdioCandidate: true,
 			observeCodexSkill,
+			cancelCodexModelTurn,
 			beginModelExecution: () => () => {},
 			hasConfirmedModelTurn: () => true,
 			close: vi.fn(),
@@ -229,30 +233,33 @@ it.each([
 					notify = callback;
 					return async () => {};
 				},
-				timeline: async () => ({
-					epoch: "same-daemon",
-					agent: {
-						provider: "codex",
-						activeTurn:
-							stopped && send.mock.calls.length && !cancel.mock.calls.length
-								? { turnId: "sdk-current" }
-								: null,
-					},
-					entries: [
-						{
-							turnId: "sdk-current",
-							item: {
-								type: "user_message",
-								text: prompt,
-								clientMessageId: executionId,
+				timeline: async () => {
+					if (stopped && cancel.mock.calls.length) await idlePage.promise;
+					return {
+						epoch: "same-daemon",
+						agent: {
+							provider: "codex",
+							activeTurn:
+								stopped && send.mock.calls.length && !cancel.mock.calls.length
+									? { turnId: "sdk-current" }
+									: null,
+						},
+						entries: [
+							{
+								turnId: "sdk-current",
+								item: {
+									type: "user_message",
+									text: prompt,
+									clientMessageId: executionId,
+								},
 							},
-						},
-						{
-							turnId: "sdk-current",
-							item: { type: "assistant_message", text: "fixture answer" },
-						},
-					],
-				}),
+							{
+								turnId: "sdk-current",
+								item: { type: "assistant_message", text: "fixture answer" },
+							},
+						],
+					};
+				},
 			},
 		} as never);
 		try {
@@ -271,12 +278,31 @@ it.each([
 			);
 			expect(recordNativeAcceptance).not.toHaveBeenCalled();
 			binding.resolve(accepted ? original : undefined);
+			let stopping: Promise<void> | undefined;
 			if (stopped) {
-				expect(native.hasConfirmedCodexStop(executionId)).toBe(false);
-				await native.cancel();
-				expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
+				expect(native.isObservingCodexStop(executionId)).toBe(false);
+				await vi.waitFor(() =>
+					expect(recordNativeAcceptance).toHaveBeenCalled(),
+				);
+				stopping = native.cancel();
+				await vi.waitFor(() =>
+					expect(cancel).toHaveBeenCalledExactlyOnceWith(id),
+				);
+				expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(original);
+				expect(native.isObservingCodexStop(executionId)).toBe(true);
+				expect(native.isObservingCodexStop("other-execution")).toBe(false);
 			}
 			nativeTerminal.resolve(terminal);
+			if (stopped) {
+				expect(native.isObservingCodexStop(executionId)).toBe(true);
+				idlePage.resolve();
+				const settled = vi.fn();
+				void observed.then(settled);
+				await new Promise<void>((resolve) => setTimeout(resolve, 5));
+				expect(settled).not.toHaveBeenCalled();
+				drain.resolve();
+				await stopping;
+			}
 			if (accepted) {
 				await expect(observed).resolves.toMatchObject({ stopReason });
 				expect(recordNativeAcceptance).toHaveBeenCalledExactlyOnceWith(
@@ -292,8 +318,8 @@ it.each([
 				expect(markUnknown).toHaveBeenCalledOnce();
 				expect(update).not.toHaveBeenCalled();
 			}
-			expect(native.hasConfirmedCodexStop(executionId)).toBe(stopped);
-			expect(native.hasConfirmedCodexStop("other-execution")).toBe(false);
+			expect(native.isObservingCodexStop(executionId)).toBe(stopped);
+			expect(native.isObservingCodexStop("other-execution")).toBe(false);
 			expect(send).toHaveBeenCalledExactlyOnceWith(
 				id,
 				executionId,
@@ -302,6 +328,8 @@ it.each([
 			);
 			expect(close).toHaveBeenCalledOnce();
 		} finally {
+			idlePage.resolve();
+			drain.resolve();
 			await native.close();
 		}
 	},
@@ -451,11 +479,13 @@ it.each([
 
 it.each([
 	["before ACK", "interrupted", "aborted"],
+	["send pending", "interrupted", "aborted"],
 	["after ACK", "interrupted", "aborted"],
 	["missing", undefined, undefined],
 	["RPC only", undefined, undefined],
-	["after ACK", "completed", undefined],
-	["after ACK", "failed", undefined],
+	["after ACK", "completed", "stop"],
+	["after ACK", "failed", "error"],
+	["drain failed", "interrupted", undefined],
 	["no stop", "interrupted", undefined],
 	["wrong epoch", "interrupted", undefined],
 ] as const)(
@@ -482,6 +512,11 @@ it.each([
 		const sent = Promise.withResolvers<void>();
 		const canceled = Promise.withResolvers<void>();
 		const ack = Promise.withResolvers<void>();
+		const sendAck = Promise.withResolvers<void>();
+		const cancelCodexModelTurn = vi.fn(async () => {
+			if (timing === "drain failed")
+				throw new Error("RUNTIME_MODEL_DRAIN_FAILED");
+		});
 		let revoked = false;
 		let submitted = false;
 		let modelPermit: PaseoCodexCompactModelPermit | undefined;
@@ -520,6 +555,7 @@ it.each([
 				};
 			},
 			close,
+			cancelCodexModelTurn,
 			beginModelExecution: (
 				_session: unknown,
 				permit: PaseoCodexCompactModelPermit,
@@ -563,6 +599,7 @@ it.each([
 					before();
 					submitted = true;
 					sent.resolve();
+					if (timing === "send pending") await sendAck.promise;
 				},
 				cancel,
 			},
@@ -615,21 +652,31 @@ it.each([
 			} else {
 				const stopped = native.cancel();
 				await canceled.promise;
+				expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+				expect(native.isObservingCodexStop("other-execution")).toBe(false);
+				expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(binding);
 				if (timing === "after ACK") {
 					ack.resolve();
 					await new Promise<void>((resolve) => setTimeout(resolve, 5));
 				}
 				if (timing !== "RPC only") interrupted.resolve(terminal);
+				if (timing === "send pending") {
+					expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+					sendAck.resolve();
+				}
 				ack.resolve();
 				await stopped;
 			}
 			await expect(result).resolves.toBe(stopReason);
 			expect(options.markUnknown).toHaveBeenCalledTimes(stopReason ? 0 : 1);
-			expect(options.update).not.toHaveBeenCalled();
+			expect(options.update).toHaveBeenCalledTimes(
+				stopReason === "stop" ? 1 : 0,
+			);
 			expect(options.recordCodexCompaction).toHaveBeenCalledExactlyOnceWith(
 				binding,
 			);
 		} finally {
+			sendAck.resolve();
 			ack.resolve();
 			await native.close();
 		}

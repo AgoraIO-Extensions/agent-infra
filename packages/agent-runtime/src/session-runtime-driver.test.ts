@@ -1496,7 +1496,7 @@ it.each([
 	},
 );
 
-it.each(["unknown", "cancelled"])(
+it.each(["unknown", "cancelled", "terminal persistence failure"])(
 	"keeps the original candidate Codex compaction binding across %s recovery",
 	async (expected) => {
 		const path = await mkdtemp(join(tmpdir(), "codex-candidate-compact-"));
@@ -1512,6 +1512,24 @@ it.each(["unknown", "cancelled"])(
 		const cancel = vi.fn(async () => {
 			finish.resolve();
 		});
+		const persistence = DurableJsonFile.prototype as unknown as {
+			persist(serialized: string): Promise<void>;
+		};
+		const persist = persistence.persist;
+		let failedCommit = false;
+		const write = vi
+			.spyOn(persistence, "persist")
+			.mockImplementation(function (serialized) {
+				if (
+					expected === "terminal persistence failure" &&
+					!failedCommit &&
+					serialized.includes('"status":"cancelled"')
+				) {
+					failedCommit = true;
+					return Promise.reject(new Error("fixture terminal commit failed"));
+				}
+				return persist.call(this, serialized);
+			});
 		const open = () =>
 			driver(
 				path,
@@ -1522,6 +1540,8 @@ it.each(["unknown", "cancelled"])(
 						codexCompactObserved: true,
 						select: async () => {},
 						prompt: async () => {
+							if (session.executionId === "after-stop")
+								expect(session.codexThread?.expected).toBe(proof.thread);
 							await session.codexThread?.bind(proof.thread);
 							return { stopReason: "stop" };
 						},
@@ -1569,7 +1589,7 @@ it.each(["unknown", "cancelled"])(
 							});
 							modelStarted.resolve();
 							await finish.promise;
-							if (expected === "cancelled") return { stopReason: "aborted" };
+							if (expected !== "unknown") return { stopReason: "aborted" };
 							await commandSession.markUnknown?.();
 							throw new Error("Compaction proof channel disappeared");
 						},
@@ -1627,12 +1647,22 @@ it.each(["unknown", "cancelled"])(
 					outcome: "accepted",
 					status: "cancelled",
 				});
+			} else if (expected === "terminal persistence failure") {
+				const result = await runtime.execute(stop).then(
+					(value) => value.result,
+					() => undefined,
+				);
+				expect(failedCommit).toBe(true);
+				expect(result).not.toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
 			} else finish.resolve();
 			await runtime.close();
 			runtime = await open();
 			expect(
 				await runtime.getStatus(nativeSessionRef, request.executionId),
-			).toBe(expected);
+			).toBe(expected === "cancelled" ? "cancelled" : "unknown");
 			const replay = await runtime.execute(request, { nativeCommand: read });
 			if (expected === "cancelled") {
 				expect(replay.result).toEqual({
@@ -1657,10 +1687,31 @@ it.each(["unknown", "cancelled"])(
 					payload: { status: "cancelled" },
 				});
 				expect(cancel).toHaveBeenCalledOnce();
+				const next = await runtime.execute({
+					...command([]),
+					nativeSessionRef,
+					operationId: "after-stop",
+					executionId: "after-stop",
+					turnId: "after-stop",
+				});
+				expect(next.nativeSessionRef).toBe(nativeSessionRef);
+				await vi.waitFor(async () =>
+					expect(await runtime.getStatus(nativeSessionRef, "after-stop")).toBe(
+						"completed",
+					),
+				);
+			} else if (expected === "terminal persistence failure") {
+				expect(replay.result).not.toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+				expect((await runtime.execute(stop)).result.outcome).toBe("unknown");
+				expect(cancel).toHaveBeenCalledOnce();
 			} else expect(replay.result.outcome).toBe("unknown");
 			expect(submit).toHaveBeenCalledOnce();
 		} finally {
 			finish.resolve();
+			write.mockRestore();
 			await runtime.close();
 			await rm(path, { recursive: true, force: true });
 		}

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	mkdir,
 	mkdtemp,
@@ -60,7 +60,38 @@ it.each([true, false])(
 		const boundary = new Error("fixture reached original native session");
 		const native = vi
 			.spyOn(nativeSession, "openPaseoNativeSession")
-			.mockRejectedValue(boundary);
+			.mockImplementation(async ({ session, cancelCodexModelTurn }) => {
+				if (session.paseoCodexSkill) {
+					const protectedProxy = await proxy.mock.results.at(-1)?.value;
+					const actions: string[] = [];
+					const cancel = vi
+						.spyOn(protectedProxy, "cancelTurn")
+						.mockImplementation(async () => {
+							actions.push("cancel");
+						});
+					const drain = vi
+						.spyOn(protectedProxy, "drainTurn")
+						.mockImplementation(async () => {
+							actions.push("drain");
+						});
+					const thread = session.codexThread?.expected;
+					if (!thread || !cancelCodexModelTurn)
+						throw new Error("missing scoped model control");
+					const binding = { thread, turn: randomUUID(), process: randomUUID() };
+					await cancelCodexModelTurn(binding);
+					const verified = {
+						conversationKey: createHash("sha256")
+							.update(session.runtimeSessionRef)
+							.digest("hex"),
+						threadId: binding.thread,
+						turnId: binding.turn,
+					};
+					expect(cancel).toHaveBeenCalledExactlyOnceWith(verified);
+					expect(drain).toHaveBeenCalledExactlyOnceWith(verified);
+					expect(actions).toEqual(["cancel", "drain"]);
+				}
+				throw boundary;
+			});
 		const daemon = vi.spyOn(pod, "openPiPodDaemon").mockResolvedValue({
 			writeOpenCodeInstructions: vi.fn(),
 			socketPath: join(directory, "fixture.sock"),

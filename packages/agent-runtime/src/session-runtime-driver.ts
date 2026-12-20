@@ -1497,6 +1497,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							(entry) => entry.executionId === active.executionId,
 						);
 						if (!turn) return;
+						if (turn.codexCompaction) turn.status = "unknown";
 						turn.unknownHold = true;
 						if (!hasUnknownStatusEvent(turn)) {
 							draft.sequence++;

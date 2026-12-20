@@ -41,6 +41,7 @@ type PreparedSession = {
 			| "assertModelIdle"
 			| "beginModelExecution"
 			| "beginModelFreeCommand"
+			| "cancelCodexModelTurn"
 			| "compactProvider"
 			| "confirmOpenCodeReview"
 			| "finalAnswerFiles"
@@ -179,7 +180,7 @@ export function openPaseoSessionDriver(
 					loseModelStream: async (source = session) => {
 						if (
 							template === "codex"
-								? native?.hasConfirmedCodexStop(source.executionId)
+								? native?.isObservingCodexStop(source.executionId)
 								: await native?.handleCancellationStreamLoss()
 						)
 							return;

@@ -217,7 +217,7 @@ it.each([true, false])(
 				cancel: async () => {},
 				close,
 				handleCancellationStreamLoss: async () => false,
-				hasConfirmedCodexStop: () => false,
+				isObservingCodexStop: () => false,
 				prompt: async () => {
 					if (!success) throw new Error("cancelled");
 					return { stopReason: "stop" };

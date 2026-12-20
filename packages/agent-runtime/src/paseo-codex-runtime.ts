@@ -201,9 +201,10 @@ export function configurePaseoCodex(
 				submission = undefined;
 				await proxy.close();
 			});
-			const access = proxy.modelAccessFor(
-				createHash("sha256").update(session.runtimeSessionRef).digest("hex"),
-			);
+			const conversationKey = createHash("sha256")
+				.update(session.runtimeSessionRef)
+				.digest("hex");
+			const access = proxy.modelAccessFor(conversationKey);
 			const reference = session.connectionReference;
 			const selected =
 				options.deploymentSkillScope && reference && !textOnly
@@ -252,6 +253,15 @@ export function configurePaseoCodex(
 							}
 						: {}),
 					assertModelIdle: proxy.assertSessionIdle,
+					async cancelCodexModelTurn({ thread, turn }) {
+						const original = {
+							conversationKey,
+							threadId: thread,
+							turnId: turn,
+						};
+						await proxy.cancelTurn(original);
+						await proxy.drainTurn(original);
+					},
 					beginModelExecution: (next, compactPermit, skillPermit) => {
 						proxy.assertSessionIdle();
 						const original = {
