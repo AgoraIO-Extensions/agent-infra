@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
 	PreviewCandidateDecisionRequestV1Schema,
 	PreviewCandidateDecisionResponseV1Schema,
@@ -26,10 +27,7 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 	const binding = options.binding;
 	const stdio = "driver" in binding ? binding : undefined;
 	const stdioIdentity = stdio && paseoStdioCandidateIdentityV1(stdio);
-	const identity =
-		"driver" in binding
-			? paseoStdioCandidateIdentityV1(binding)
-			: claudePaseoScopeIdentityV1(binding);
+	const identity = stdioIdentity ?? claudePaseoScopeIdentityV1(binding);
 	const process = randomUUID();
 	return async ({ agentId, actorId, principalKind, operation, session }) => {
 		const target = binding.target;
@@ -40,9 +38,7 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 			return undefined;
 		if (
 			session?.paseoStdioCandidate &&
-			(session.paseoStdioCandidate.sha256 !== stdioIdentity?.sha256 ||
-				session.paseoStdioCandidate.provider !== stdioIdentity.provider ||
-				session.paseoStdioCandidate.validUntil !== stdioIdentity.validUntil)
+			!isDeepStrictEqual(session.paseoStdioCandidate, stdioIdentity)
 		)
 			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 		if (

@@ -1293,6 +1293,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 					expect(pin?.binding).toMatchObject({
 						provider: stdioProvider,
 						validUntil: until,
+						sourceCommit: "a".repeat(40),
 					});
 					const created = await request;
 					if (created.outcome !== "accepted")
