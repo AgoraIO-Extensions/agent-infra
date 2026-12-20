@@ -737,7 +737,7 @@ export async function assembleRuntimeHost(
 				environment.AGENT_INFRA_RUNTIME_PI_MCP_BRIDGE === "verified-v1" &&
 				supportsProtectedPiMcpTransport()));
 	if (
-		stdioCandidate ||
+		(stdioCandidate && connectionConsumer !== undefined) ||
 		(installationRevision !== undefined &&
 			((!supportsProtectedStandardMcp && !claudeSdk) ||
 				connectionConsumer?.status !== "available"))
