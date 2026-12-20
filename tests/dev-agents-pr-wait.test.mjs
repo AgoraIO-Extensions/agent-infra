@@ -686,3 +686,68 @@ test("401 and exhausted quota pause all new watch and run reads in either order"
 			assert.deepEqual(reads, expected);
 		});
 });
+
+test("numeric GitHub event links match only this repository and the tracked object", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const numericRoot = "https://api.github.com/repositories/1316991471";
+	for (const [kind, object, wrongObject, expected] of [
+		["check_suite.status", "check-suites/456", "check-suites/457", "completed"],
+		["head", "pulls/43", "pulls/44", "head-changed"],
+	])
+		await t.test(kind, async (t) => {
+			const h = fixture(t);
+			const reads = [];
+			const now = Date.parse("2026-12-20T12:00:00Z");
+			const newHead = "d".repeat(40);
+			const event = (id, api_url) => ({
+				id,
+				type: `com.github.pull_request.${kind}.changed.v1`,
+				data: { api_url, conclusion: "success" },
+			});
+			let result;
+			let readsBeforeExact;
+			let readsAfterExact;
+			await main([issue, pr, head, "ci", "run:123:1", "--listen"], {
+				dir: h.dir,
+				clock: () => now,
+				read: async (path, { fresh }) => {
+					reads.push(path);
+					if (reads.length === 1) return run;
+					assert.equal(fresh, true);
+					if (kind === "head") {
+						assert.equal(path, `repos/${repo}/pulls/${pr}`);
+						return { number: pr, state: "open", head: { sha: newHead } };
+					}
+					return { ...run, status: "completed", conclusion: "success" };
+				},
+				listen: async (_pr, handler) => {
+					await handler.ready();
+					const falseTargets = [
+						`https://api.github.com/repositories/13169914710/${object}`,
+						`https://api.github.com/repos/example/another/${object}`,
+						`https://api.github.com.example/repositories/1316991471/${object}`,
+						`${numericRoot}/${wrongObject}`,
+						`${numericRoot}/${object}/extra`,
+						`${numericRoot}/${object}?unexpected=1`,
+						`${numericRoot}/${object}\n`,
+					];
+					for (const [index, url] of falseTargets.entries())
+						await handler.event(event(`unrelated-${index}`, url));
+					readsBeforeExact = reads.length;
+					await handler.event(event("exact", `${numericRoot}/${object}`));
+					readsAfterExact = reads.length;
+					await handler.event(
+						event("exact", `https://api.github.com/repos/${repo}/${object}`),
+					);
+				},
+				out: (output) => {
+					result = JSON.parse(output);
+				},
+			});
+			assert.equal(readsBeforeExact, 1);
+			assert.equal(readsAfterExact, 2);
+			assert.equal(result.state, expected);
+			assert.equal(reads.length, 2);
+			if (kind === "head") assert.equal(result.currentHead, newHead);
+		});
+});

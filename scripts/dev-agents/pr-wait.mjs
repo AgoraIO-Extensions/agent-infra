@@ -454,6 +454,21 @@ const sameRepo = (url) =>
 	typeof url === "string" &&
 	url.toLowerCase().startsWith(`${apiRoot.toLowerCase()}/`);
 
+// GitHub's PR event stream can address the same repository by database ID.
+const eventApiRoots = [
+	apiRoot,
+	"https://api.github.com/repositories/1316991471",
+];
+
+function eventObjectPath(url) {
+	if (typeof url !== "string") return null;
+	const lower = url.toLowerCase();
+	const root = eventApiRoots.find((value) =>
+		lower.startsWith(`${value.toLowerCase()}/`),
+	);
+	return root ? url.slice(root.length) : null;
+}
+
 async function githubListen(pr, { ready, event }) {
 	const child = spawn(
 		"gh",
@@ -499,21 +514,17 @@ async function githubListen(pr, { ready, event }) {
 }
 
 function relevantEvent(pr, event) {
-	if (
-		typeof event?.id !== "string" ||
-		!event.id ||
-		event.id.length > 500 ||
-		!sameRepo(event.data?.api_url)
-	)
+	if (typeof event?.id !== "string" || !event.id || event.id.length > 500)
 		return null;
-	const url = event.data.api_url.slice(apiRoot.length);
+	const url = eventObjectPath(event.data?.api_url);
+	if (!url) return null;
 	const id = createHash("sha256").update(event.id).digest("hex");
 	if (
 		event.type === EVENT_TYPES.suite &&
 		CONCLUSIONS.has(event.data.conclusion)
 	) {
 		const suite = positiveNumber(/^\/check-suites\/(\d+)$/.exec(url)?.[1]);
-		if (suite) return { id, suite };
+		if (suite && url === `/check-suites/${suite}`) return { id, suite };
 	}
 	if (
 		[EVENT_TYPES.head, EVENT_TYPES.state].includes(event.type) &&
