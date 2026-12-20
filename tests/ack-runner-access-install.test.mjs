@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { parseAllDocuments } from "yaml";
+import { writer } from "../deploy/ack/preview-input-guards.ts";
 import {
 	installPreviewCertificate,
 	installPreviewLogs,
@@ -15,7 +16,9 @@ const backup = "p1-certificate-backup";
 const marker = "agent-infra.agora.io/certificate-backup";
 const certificateManager = "preview-certificate-installer";
 const approvedProjection =
-	'go-template={{.type}}/{{index .metadata.annotations "agent-infra.agora.io/certificate-backup"}}';
+	'go-template={{if and (eq .kind "Secret") (eq .type "Opaque") ' +
+	'(eq .metadata.name "p1-certificate-backup") (eq .metadata.namespace "agent-infra-preview-control") .metadata.annotations ' +
+	'(eq (index .metadata.annotations "agent-infra.agora.io/certificate-backup") "p1")}}owned{{else}}foreign{{end}}';
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const hashes = {
 	"agent-infra-production-read":
@@ -46,6 +49,7 @@ function harness({
 	present,
 	uid = lane.cluster.kubeSystemUid,
 	identity,
+	createdMarker,
 } = {}) {
 	const trace = [];
 	const sent = [];
@@ -145,14 +149,18 @@ function harness({
 				reads++;
 				if (mode === "read" || (mode === "readback-fail" && reads > 1))
 					return bad();
-				if (mode === "readback-foreign" && reads > 1)
-					return ok("Opaque/foreign");
+				if (mode === "readback-foreign" && reads > 1) return ok("foreign");
 				if (mode === "readback-absent" && reads > 1) return ok();
+				if (identity !== undefined) return ok(identity);
+				if (!stored) return ok();
 				return ok(
-					identity ??
-						(stored
-							? stored.type + "/" + stored.metadata.annotations[marker]
-							: ""),
+					stored.kind === "Secret" &&
+						stored.type === "Opaque" &&
+						stored.metadata.name === backup &&
+						stored.metadata.namespace === control &&
+						stored.metadata.annotations?.[marker] === "p1"
+						? "owned"
+						: "foreign",
 				);
 			}
 			trace.push("new-slot");
@@ -164,6 +172,8 @@ function harness({
 			assert.equal(stored, undefined);
 			if (mode === "create") return bad();
 			stored = object;
+			if (createdMarker !== undefined)
+				stored.metadata.annotations[marker] = createdMarker;
 			if (mode === "create-lost") return bad();
 			if (mode === "create-malformed") return ok("secret/foreign");
 			return ok("secret/" + backup + "\n");
@@ -247,6 +257,18 @@ test("p1 certificate access grants the original verbs after creating or recogniz
 						verbs: ["get", "update"],
 					},
 				]);
+				assert.deepEqual(h.sent[1].subjects, [
+					{
+						apiGroup: "rbac.authorization.k8s.io",
+						kind: "User",
+						name: writer,
+					},
+				]);
+				assert.deepEqual(h.sent[1].roleRef, {
+					apiGroup: "rbac.authorization.k8s.io",
+					kind: "Role",
+					name: backup,
+				});
 				if (present) assert.deepEqual(h.slot(), initialBackup);
 				else assert.equal(h.slot().data, undefined);
 			},
@@ -308,6 +330,12 @@ test("p1 certificate stops before authorization on any lookup, ownership or crea
 			"CERTIFICATE_OWNER_INVALID",
 		],
 		["lookup failed", { mode: "read" }, start, "CERTIFICATE_READ_FAILED"],
+		[
+			"unexpected extra output",
+			{ identity: "owned\n" },
+			start,
+			"CERTIFICATE_OWNER_INVALID",
+		],
 		[
 			"create failed",
 			{ mode: "create" },
@@ -379,6 +407,104 @@ test("transport exceptions are reported without exposing diagnostics", async () 
 	]) {
 		await assert.rejects(installPreviewCertificate(lane, { kubectl }), {
 			message: "RUNNER_ACCESS_CLUSTER_UID_INVALID",
+		});
+	}
+});
+
+test("certificate authorization rejects actual line feeds on either ownership read", async (t) => {
+	const lookup = ["cluster", "namespace-draft", "namespace-apply", "lookup"];
+	for (const phase of ["existing", "new"]) {
+		for (const count of [1, 2]) {
+			await t.test(
+				phase + " marker with " + count + " trailing LF",
+				async () => {
+					const value = "p1" + "\n".repeat(count);
+					const present = structuredClone(initialBackup);
+					present.metadata.annotations[marker] = value;
+					const h = harness(
+						phase === "existing" ? { present } : { createdMarker: value },
+					);
+					await assert.rejects(installPreviewCertificate(lane, h.io), {
+						message: "RUNNER_ACCESS_CERTIFICATE_OWNER_INVALID",
+					});
+					assert.deepEqual(
+						h.trace,
+						phase === "existing" ? lookup : [...lookup, "new-slot", "lookup"],
+					);
+					assert.deepEqual(h.sent, []);
+					assert.equal(h.slot().metadata.annotations[marker], value);
+				},
+			);
+		}
+	}
+});
+
+test("only the original certificate identity permits the existing writer authorization", async (t) => {
+	for (const [label, mutate] of [
+		[
+			"wrong object class",
+			(slot) => {
+				slot.kind = "ConfigMap";
+			},
+		],
+		[
+			"wrong Secret type",
+			(slot) => {
+				slot.type = "kubernetes.io/tls";
+			},
+		],
+		[
+			"wrong name",
+			(slot) => {
+				slot.metadata.name = "other";
+			},
+		],
+		[
+			"wrong namespace",
+			(slot) => {
+				slot.metadata.namespace = "other";
+			},
+		],
+		[
+			"absent annotations",
+			(slot) => {
+				delete slot.metadata.annotations;
+			},
+		],
+		[
+			"missing marker",
+			(slot) => {
+				slot.metadata.annotations = { unrelated: "p1" };
+			},
+		],
+		[
+			"empty marker",
+			(slot) => {
+				slot.metadata.annotations[marker] = "";
+			},
+		],
+		[
+			"extra separator",
+			(slot) => {
+				slot.metadata.annotations[marker] = "p1/extra";
+			},
+		],
+	]) {
+		await t.test(label, async () => {
+			const present = structuredClone(initialBackup);
+			mutate(present);
+			const h = harness({ present });
+			await assert.rejects(installPreviewCertificate(lane, h.io), {
+				message: "RUNNER_ACCESS_CERTIFICATE_OWNER_INVALID",
+			});
+			assert.deepEqual(h.trace, [
+				"cluster",
+				"namespace-draft",
+				"namespace-apply",
+				"lookup",
+			]);
+			assert.deepEqual(h.sent, []);
+			assert.deepEqual(h.slot(), present);
 		});
 	}
 });

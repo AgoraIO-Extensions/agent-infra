@@ -10,7 +10,10 @@ type AccessInstaller = {
 
 const control = "agent-infra-preview-control";
 const backup = "p1-certificate-backup";
-const certificateOwner = 'go-template={{.type}}/{{index .metadata.annotations "agent-infra.agora.io/certificate-backup"}}';
+// Compare field values before formatting so annotation whitespace cannot become a valid marker.
+const certificateOwner = 'go-template={{if and (eq .kind "Secret") (eq .type "Opaque") ' +
+	'(eq .metadata.name "' + backup + '") (eq .metadata.namespace "' + control + '") .metadata.annotations ' +
+	'(eq (index .metadata.annotations "agent-infra.agora.io/certificate-backup") "p1")}}owned{{else}}foreign{{end}}';
 const clusterError = "RUNNER_ACCESS_CLUSTER_UID_INVALID";
 const draftError = "RUNNER_ACCESS_NAMESPACE_DRAFT_INVALID";
 
@@ -32,7 +35,7 @@ function manifest(filename: string) {
 async function command(io: AccessInstaller, args: string[], failure: string, input?: string) {
 	try {
 		const result = await io.kubectl(["--request-timeout=30s", ...args], input);
-		if (result.status === 0 && typeof result.stdout === "string") return result.stdout.replace(/\n+$/u, "");
+		if (result.status === 0 && typeof result.stdout === "string") return result.stdout;
 	} catch {
 		// The adapter can embed private command output in transport errors.
 	}
@@ -43,7 +46,7 @@ async function requireCluster(lane: Lane, io: AccessInstaller) {
 	const expected = lane?.cluster?.kubeSystemUid;
 	if (typeof expected !== "string" || !expected || expected.trim() !== expected) throw new Error(clusterError);
 	const actual = await command(io, ["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"], clusterError);
-	if (actual !== expected) throw new Error(clusterError);
+	if (actual.replace(/\n+$/u, "") !== expected) throw new Error(clusterError);
 }
 
 async function apply(io: AccessInstaller, [manager, filename]: (typeof manifests)[keyof typeof manifests]) {
@@ -87,10 +90,10 @@ export async function installPreviewCertificate(lane: Lane, io: AccessInstaller)
 	if (identity === "") {
 		const failure = "RUNNER_ACCESS_CERTIFICATE_CREATE_FAILED";
 		const created = await command(io, ["create", "-f", "-", "-o", "name"], failure, manifest("preview-certificate-slot.yaml"));
-		if (created !== "secret/" + backup) throw new Error(failure);
+		if (created.replace(/\n+$/u, "") !== "secret/" + backup) throw new Error(failure);
 		identity = await readOwner();
 	}
-	if (identity !== "Opaque/p1") throw new Error("RUNNER_ACCESS_CERTIFICATE_OWNER_INVALID");
+	if (identity !== "owned") throw new Error("RUNNER_ACCESS_CERTIFICATE_OWNER_INVALID");
 
 	await apply(io, manifests.previewCertificate);
 }
