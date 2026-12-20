@@ -50,10 +50,10 @@ try {
 		{ paseoHome: binding.home, file: false },
 	);
 	if (binding.provider === "opencode") {
-		const { openCodeCandidate } = await import("./opencode-candidate.mjs");
+		const { openCodeCandidate } = await import("./stdio/opencode-candidate.mjs");
 		retireOpenCode = await openCodeCandidate(config, binding.workspace, logger);
 	}
-	const observer = codexCandidate && await import("./codex-candidate.mjs").then(
+	const observer = codexCandidate && await import("./stdio/codex-candidate.mjs").then(
 		({ installCodexCandidate }) => installCodexCandidate(config, logger, (event) => {
 			process.stdout.write(`${JSON.stringify(event)}\n`);
 		}, binding.workspace),

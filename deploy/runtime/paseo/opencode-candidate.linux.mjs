@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createRootLogger } from "/opt/paseo/node_modules/@getpaseo/server/dist/server/server/exports.js";
 import { privateDaemonConfig } from "/opt/paseo/config.mjs";
-import { openCodeCandidate } from "/opt/paseo/opencode-candidate.mjs";
+import { openCodeCandidate } from "/opt/paseo/stdio/opencode-candidate.mjs";
 
 test("reads the original OpenCode provider directory through its protected owned listener", {
 	timeout: 45_000,

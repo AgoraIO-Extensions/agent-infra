@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { installCodexCandidate } from "/opt/paseo/codex-candidate.mjs";
+import { installCodexCandidate } from "/opt/paseo/stdio/codex-candidate.mjs";
 import { privateDaemonConfig } from "/opt/paseo/config.mjs";
 import { createRootLogger } from "/opt/paseo/node_modules/@getpaseo/server/dist/server/server/exports.js";
 import { protectPaseoStdioProcess } from "/opt/paseo/stdio/protection.mjs";
