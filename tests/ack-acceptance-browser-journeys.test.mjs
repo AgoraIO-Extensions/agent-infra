@@ -179,7 +179,10 @@ function fixture(t, actual, fault, foreignOrigin) {
 	};
 }
 
-async function verifiedOwner(f) {
+async function verifiedEmployee(
+	f,
+	{ name = "owner", userId = fixtureUser } = {},
+) {
 	const browser = await f.playwright.chromium.launch();
 	const context = await browser.newContext({
 		viewport: { width: 1440, height: 1000 },
@@ -206,7 +209,7 @@ async function verifiedOwner(f) {
 						? options.document === document
 						: {
 								status: 200,
-								json: { user: { userId: fixtureUser } },
+								json: { user: { userId } },
 							},
 			}),
 	};
@@ -226,8 +229,8 @@ async function verifiedOwner(f) {
 			}),
 		},
 		origin,
-		name: "owner",
-		expectedUserId: fixtureUser,
+		name,
+		expectedUserId: userId,
 		address: "127.0.0.1",
 		browsers: [],
 	});
@@ -297,6 +300,75 @@ test("isolated Chromium checks the selected Owner, conversation, execution and e
 	await once(foreign, "listening");
 	t.after(() => new Promise((resolve) => foreign.close(resolve)));
 	const foreignOrigin = `http://127.0.0.1:${foreign.address().port}`;
+	for (const [scenario, expectedError] of [
+		["verified non-Owner", "ACCEPTANCE_BROWSER_OWNER_REQUIRED"],
+		["unverified copy of the Owner", "ACCEPTANCE_BROWSER_JOURNEY_FAILED"],
+		["verified Owner for another origin", "ACCEPTANCE_BROWSER_JOURNEY_FAILED"],
+	]) {
+		await t.test(
+			`${scenario} opens no journey page and writes no evidence`,
+			async (t) => {
+				const evidence = await mkdtemp(
+					join(tmpdir(), "ack-browser-rejected-employee-"),
+				);
+				t.after(() =>
+					import("node:fs/promises").then(({ rm }) =>
+						rm(evidence, { recursive: true, force: true }),
+					),
+				);
+				const f = fixture(t, actual, "raw", foreignOrigin);
+				const employee = await verifiedEmployee(
+					f,
+					scenario === "verified non-Owner"
+						? { name: "other", userId: "fixture-other" }
+						: undefined,
+				);
+				const [context] = f.contexts;
+				const existingPages = context.pages();
+				let pagesOpened = 0;
+				context.on("page", () => {
+					pagesOpened++;
+				});
+				const results = rows(["pi"]);
+				await browserJourneys(
+					options(results, evidence, {
+						owner: {
+							employee:
+								scenario === "unverified copy of the Owner"
+									? { ...employee }
+									: employee,
+						},
+						origin:
+							scenario === "verified Owner for another origin"
+								? "https://unselected.invalid"
+								: origin,
+						playwright: f.playwright,
+					}),
+				);
+				const { stage, passed, error } = results.pi.browser;
+				assert.deepEqual(
+					{
+						stage,
+						passed,
+						error,
+						pagesOpened,
+						requests: f.trace,
+						evidence: await readdir(evidence),
+					},
+					{
+						stage: "open",
+						passed: false,
+						error: expectedError,
+						pagesOpened: 0,
+						requests: [],
+						evidence: [],
+					},
+				);
+				assert.deepEqual(context.pages(), existingPages);
+				assert.deepEqual(f.close, []);
+			},
+		);
+	}
 	for (const [fault, templates, passed, stage, error, trace] of [
 		[
 			"real",
@@ -415,7 +487,7 @@ test("isolated Chromium checks the selected Owner, conversation, execution and e
 				fault === "mismatch" ||
 				fault === "cancel-create"
 			) {
-				input.owner = { employee: await verifiedOwner(f) };
+				input.owner = { employee: await verifiedEmployee(f) };
 			}
 			const basePages = f.contexts.flatMap((context) => context.pages()).length;
 			const run = browserJourneys(input);

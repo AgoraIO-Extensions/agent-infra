@@ -264,6 +264,7 @@ export async function browserJourneys({ results, owner, origin, evidence, worktr
 		async function openContext() {
 			if ("employee" in owner) {
 				oidcAcceptanceTransport(origin).authenticatedHeaders(owner.employee);
+				if (owner.employee.name !== "owner") fail("ACCEPTANCE_BROWSER_OWNER_REQUIRED");
 				return owner.employee.context as unknown as Context;
 			}
 			const session = cookie(owner.raw, origin);
