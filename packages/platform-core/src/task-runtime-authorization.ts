@@ -511,19 +511,15 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
 			// Host 已被 stop/撤权控制记录闩住时沿用该记录；另建 recovery 记录会在相同
 			// fence 下被判为 control-fence-stale（HLD §8.1/§8.2，#2152）。
-			return {
-				authority: await control(
-					context,
-					state.latchedControlReason ??
-						(isNativeTerminalControlDrain(context.claim) && record.revokedAt
-							? "authorization_revoked"
-							: state.stopPending
-								? "stop"
-								: "recovery"),
-					signal,
-				),
-				record,
-			};
+			const nativeDrain = isNativeTerminalControlDrain(context.claim);
+			const reason =
+				state.latchedControlReason ??
+				(nativeDrain && record.revokedAt
+					? "authorization_revoked"
+					: nativeDrain && state.stopPending
+						? "stop"
+						: "recovery");
+			return { authority: await control(context, reason, signal), record };
 		}
 		if (record.revokedAt)
 			return {
