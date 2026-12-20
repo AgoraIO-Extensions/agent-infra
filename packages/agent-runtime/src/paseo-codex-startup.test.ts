@@ -38,10 +38,15 @@ it.each([true, false])(
 		roots.push(directory);
 		const sourceCommit = "1".repeat(40);
 		const approved: fixedSkill.PaseoFixedSkillInstallation = {
-			...fixedManifest,
+			schemaVersion: 1,
 			source: { ...fixedManifest.source, kind: "fixed-deployment" },
 			template: "codex",
 			nativeVersion: fixedManifest.runtimes.codex,
+			name: fixedManifest.name,
+			version: fixedManifest.version,
+			parameter: fixedManifest.parameter,
+			files: [fixedManifest.files[0]!],
+			packageSha256: fixedManifest.packageSha256,
 			sourceRevision: sourceCommit,
 			manifestSha256: "2".repeat(64),
 			packageRoot: "/opt/agent-infra-paseo-skills/connection-result",
