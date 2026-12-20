@@ -324,7 +324,7 @@ export async function storeTemplatePreflightProfiles(input: StoreInput) {
 			input.context.sourceCommit === input.sourceSha && typeof input.releaseScoped === "boolean", "PREFLIGHT_PROFILE_BATCH_INVALID");
 		const root = canonicalRoot(input.root);
 		const rows = await qualify(input, canonicalRoot(input.measurementRoot), Date.now());
-		return writeProfiles(input, rows, root, Date.now());
+		return writeProfiles(input, rows, canonicalRoot(root), Date.now());
 	} catch (error) {
 		const code = error instanceof Error ? error.message : "";
 		throw new Error(fixed.has(code) ? code : "PREFLIGHT_PROFILE_STORE_FAILED");
