@@ -36,5 +36,34 @@ Worker 的直接和传递投影模块在两份提交中的对象须相同，且�
 Worker 的产物通过 stdin 传输，诊断为固定格式。Store 连接强制只读、SQL 超时 5 秒，
 加载器超时 55 秒。reserve 从只读快照获得状态，不使用领取或加锁路径，也不发起 Kubernetes 请求。
 
-手工宿主入口、私有输入冻结、渲染、集群复核、调用采集程序和排他发布仍由现有部署仓库入口负责。
-生产分址仍须经过其受保护安装器。后续迁移这些宿主步骤时，调用方需保留安装器复核及排他写入。
+## 手工执行
+
+从受保护的 App 工具 checkout 运行。将 `AGENT_INFRA_CHART_DIR` 指向该 checkout 的
+`deploy/ack/chart`，将 `AGENT_INFRA_SOURCE_WORKTREE` 指向候选发布的 App checkout。
+生产须提供已审核的 `AGENT_INFRA_PRODUCTION_EXECUTOR_SHA`。预览沿用受保护 main 工作流的
+checkout 和提交绑定。将 `AGENT_INFRA_KUBECONFIG` 指向对应环境的私有 kubeconfig。
+`DEPLOYMENT_ROOT` 指向私有部署 checkout 的 `agent-infra/` 目录，部署提交须在该仓库的
+`origin/main` 历史中。发布文件由 `AGENT_INFRA_RELEASE_FILE` 明确选取；旧冻结格式继续
+核对同一部署提交中的 lane、`source.lock.json` 和三组 release manifest。
+
+```bash
+node deploy/ack/cache-plan-cli.ts \
+  --deployment-root "$DEPLOYMENT_ROOT" --deployment-commit "$DEPLOY_COMMIT" \
+  --env "$DEPLOY_ENVIRONMENT" --output "$PLAN_PATH"
+```
+
+p1 的部署 checkout 允许原 bootstrap 写入的单个 namespace UID，须与已提交文件的余下字节及
+现场 UID 一致。生产同址和分址都使用已核对的 App chart 及受保护的渲染安装器。分址时在 Helm
+历史 namespace 渲染，在工作负载 namespace 绑定 Ingress、Worker、Pod 和节点库存。
+已选 p2–p5 使用 App 的预览渲染器及槽位限定的镜像发布。镜像源、安装标签、域名或 namespace
+不匹配时停止。以前依靠未指定 chart 自动使用私库 chart 的调用须显式改用已审核的 App 工具 checkout。
+
+宿主只将 Worker 采集程序及请求经 stdin 交给隔离 Pod。两次库存核对、按 UID 清理、部署输入和
+App 源码复核通过后，才以 `0600` 排他发布计划。输出路径须在工具、App 和部署 checkout 之外，
+已有文件保持原样。`--diagnostics` 增加固定阶段和错误类别。命令输出计划摘要，私有计划只供部署
+负责人使用。
+
+预期配置摘要来自 Helm 渲染中 Worker 实际挂载的 Secret，包含 Helm 生成或转换的文件。宿主核对
+同一 namespace 下活动 Worker 的配置挂载、Pod UID 和版本。采集器在读取库存前后按同一摘要核对
+Pod 投影中全部非隐藏文件，宿主无需读取 Secret。旧配置显式指定外部 Secret 时，使用生成的 Worker
+配置数据作为摘要基准。生产伴随模块仍按受保护的安装器核对完整渲染数据。
