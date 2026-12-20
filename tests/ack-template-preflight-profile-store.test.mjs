@@ -484,6 +484,55 @@ test("retained reuse uses the selected App's verdict on the stored receipt", asy
 	assert.equal(fs.existsSync(join(f.root, capacityPath(laterHash))), false);
 });
 
+test("retained reuse accepts a stored encoding supported by the selected App", async (t) => {
+	const f = fixture(t);
+	const stored = measured(f, "codex", {
+		exposure: { storageSize: 20 * 1024 ** 3 },
+	});
+	const fresh = measured(f, "codex", { round: 2 });
+	const { imageDigest, conformanceEvidenceHash } = stored.result.profile;
+	const previous = json({
+		schemaVersion: 1,
+		sourceSha,
+		profiles: [stored.result.profile],
+	});
+	record(f.root, f.key, previous);
+	record(f.root, capacityPath(conformanceEvidenceHash), stored.result.bytes);
+	const selectedApp = {
+		...f.app,
+		validateCapacityBindings(...args) {
+			const storedBytes = args[4].get(imageDigest);
+			if (digest(storedBytes) !== conformanceEvidenceHash)
+				return f.app.validateCapacityBindings(...args);
+			assert.throws(
+				() => f.app.validateCapacityBindings(...args),
+				/CAPACITY_STORAGE_SIZE_DRIFT/u,
+			);
+			const receipt = JSON.parse(storedBytes);
+			const normalized = json({
+				...receipt,
+				storageSize: String(receipt.storageSize),
+			});
+			args[3] = [
+				{
+					...stored.result.profile,
+					conformanceEvidenceHash: digest(normalized),
+				},
+			];
+			args[4] = new Map([[imageDigest, normalized]]);
+			return f.app.validateCapacityBindings(...args);
+		},
+	};
+	await storeRetained({ ...f, app: selectedApp }, fresh);
+	assert.deepEqual(document(f), previous);
+	assert.equal(
+		fs.existsSync(
+			join(f.root, capacityPath(fresh.result.profile.conformanceEvidenceHash)),
+		),
+		false,
+	);
+});
+
 test("an unknown write mode cannot bypass the full-batch adoption gates", async (t) => {
 	const f = fixture(t);
 	const rows = currentRows(f, -3_599_999);
