@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: agent-infra-preview-p1-logs}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {namespace: agent-infra-preview-p1-logs, name: p1-log-writer}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {namespace: agent-infra-preview-p1-logs, name: p1-log-writer}
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:preview"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: p1-log-writer}
