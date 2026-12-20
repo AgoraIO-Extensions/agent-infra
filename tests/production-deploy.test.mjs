@@ -7757,7 +7757,12 @@ test("#5067 production status still refuses a selected revision that is no longe
 test("#4975 the receipt reports deployment repository entries outside the agent-infra/ layout without blocking", (t) => {
 	const clean = harness();
 	t.after(clean.cleanup);
-	assert.equal(clean.run("plan", { DEPLOY_COMMAND: "status" }), 0);
+	const cleanLane = join(clean.root, "fixture", "agent-infra");
+	rmSync(join(cleanLane, "scripts"), { recursive: true });
+	rmSync(join(cleanLane, "deploy.sh"));
+	rmSync(join(cleanLane, ".secrets/prod/config/api/key"));
+	assert.equal(clean.run("plan", { DEPLOY_COMMAND: "status" }), 1);
+	assert.match(clean.receipt().error, /DEPLOY_ENVIRONMENT_CONTRACT_REQUIRED/u);
 	assert.deepEqual(clean.receipt().deploymentRepositoryLayout, []);
 	assert.match(clean.summary(), /^\| Deployment repository layout \| ok \|$/mu);
 
@@ -7770,16 +7775,59 @@ test("#4975 the receipt reports deployment repository entries outside the agent-
 		],
 	});
 	t.after(h.cleanup);
+	const lane = join(h.root, "fixture", "agent-infra");
+	const fixtureFiles = [
+		["bin/helper", 0o700],
+		["environments/p2/other.ts", 0o600],
+		["misc/inner/tools.py", 0o600],
+		["runners/install.mjs", 0o600],
+		["templates/test.yaml", 0o600],
+		["environments/p2/directory-source/approved.py", 0o700],
+		[".secrets/prod/config/api/settings.mjs", 0o600],
+		[".secrets/prod/config/worker/store.ts", 0o600],
+	];
+	const marker = "SYNTHETIC_LAYOUT_FILE_CONTENT";
+	for (const [name, mode] of fixtureFiles) {
+		const file = join(lane, name);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, marker, { mode });
+	}
+	const linkTarget = join(h.root, "outside-layout");
+	mkdirSync(linkTarget);
+	writeFileSync(join(linkTarget, "linked-child.py"), marker);
+	symlinkSync(linkTarget, join(lane, "linked"));
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 0);
-	assert.equal(h.receipt().passed, true);
-	assert.deepEqual(h.receipt().deploymentRepositoryLayout, [
+	const receipt = h.receipt();
+	assert.equal(receipt.passed, true);
+	assert.deepEqual(h.calls(), []);
+	const outside = [
 		"agent-infra-ack/",
 		"agent-infra/.secrets/oidc-4436",
+		"agent-infra/.secrets/prod/config/api/key",
+		"agent-infra/bin/helper",
+		"agent-infra/deploy.sh",
 		"agent-infra/environments/oidc-4436",
-	]);
-	assert.match(
-		h.summary(),
-		/\| Deployment repository layout \| 3 outside agent-infra\/ prod and preview slots \(not blocking\)<br><code>agent-infra-ack\/<\/code>/u,
+		"agent-infra/environments/p2/other.ts",
+		"agent-infra/linked",
+		"agent-infra/misc/inner/tools.py",
+		"agent-infra/runners/install.mjs",
+		"agent-infra/scripts/deployment-release.mjs",
+		"agent-infra/scripts/render-evaluation.mjs",
+		"agent-infra/scripts/template-preflight.mjs",
+		"agent-infra/templates/",
+	];
+	assert.deepEqual(receipt.deploymentRepositoryLayout, outside);
+	const summary = h.summary();
+	assert.match(summary, /^## Production plan: status passed$/mu);
+	const items = outside.map((path) => `<code>${path}</code>`).join("<br>");
+	assert.ok(
+		summary.includes(
+			`| Deployment repository layout | ${outside.length} outside agent-infra/ prod and preview slots (not blocking)<br>${items} |`,
+		),
+	);
+	assert.doesNotMatch(
+		JSON.stringify(receipt) + summary,
+		/SYNTHETIC_LAYOUT_FILE_CONTENT|linked-child/u,
 	);
 	assert.match(
 		summaryMarkdown({

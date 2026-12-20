@@ -12,6 +12,7 @@ import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profil
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
 import { deploymentRepositoryHistory } from "./deployment-repository-history.ts";
+import { deploymentRepositoryLayout } from "./deployment-repository-layout.ts";
 import { deployDiff, deployPendingDiff, deployReadyGate, prepareDeployWrite, runDeployPreflight } from "./deploy-diff.ts";
 import { deployOrdinaryWrite } from "./deploy-ordinary-write.ts";
 import { bootstrapRegistryPull } from "./registry-bootstrap.ts";
@@ -72,6 +73,7 @@ import {
 //   node deploy/ack/production-deploy.ts <plan|apply>
 
 export const commands = ["status", "diff", "deploy", "verify", "accept", "rollback", receiverPermissionCommand] as const;
+export { deploymentRepositoryLayout };
 export type Command = (typeof commands)[number];
 export type Phase = "plan" | "apply";
 type SdkWritePhase = "compatibility" | "enabled";
@@ -445,43 +447,6 @@ export function imageCacheSummary(list: unknown): ImageCaches {
 		phases[phase] = (phases[phase] ?? 0) + 1;
 	}
 	return { total: items.length, phases };
-}
-
-const deploymentEnvironment = /^(?:prod|p[1-5])$/u;
-/**
- * Entries of the deployment repository checkout outside the workflow Spec §10.3 layout: agent-infra
- * keeps one top-level `agent-infra/` directory whose environments are prod and the preview slots.
- * Reported in the receipt only; the layout does not change the deploy outcome, so reading never
- * throws and symlinks are reported by name without being followed.
- */
-export function deploymentRepositoryLayout(root: string): string[] {
-	const outside: string[] = [];
-	const entries = (path: string, label: string) => {
-		try {
-			return readdirSync(path, { withFileTypes: true });
-		} catch {
-			outside.push(`${label} (unreadable)`);
-			return [];
-		}
-	};
-	const top = entries(root, ".");
-	for (const entry of top)
-		if (entry.name.startsWith("agent-infra") && !(entry.name === "agent-infra" && entry.isDirectory()))
-			outside.push(entry.isDirectory() ? `${entry.name}/` : entry.name);
-	if (!top.some((entry) => entry.name === "agent-infra" && entry.isDirectory())) return outside.sort();
-	const app = entries(join(root, "agent-infra"), "agent-infra");
-	for (const directory of ["environments", ".secrets"]) {
-		const entry = app.find((item) => item.name === directory);
-		if (!entry) continue;
-		const label = `agent-infra/${directory}`;
-		if (!entry.isDirectory()) {
-			outside.push(label);
-			continue;
-		}
-		for (const child of entries(join(root, label), label))
-			if (!(child.isDirectory() && deploymentEnvironment.test(child.name))) outside.push(`${label}/${child.name}`);
-	}
-	return outside.sort();
 }
 
 const markdownPath = (path: string) => path.replace(/[^a-zA-Z0-9./ _-]/gu, (char) => `&#${char.codePointAt(0)};`);
