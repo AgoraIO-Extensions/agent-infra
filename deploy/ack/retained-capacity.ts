@@ -58,13 +58,19 @@ export function readRetainedCapacityResults(snapshot?: ResultSnapshot) {
 		const encoded = snapshot?.files[key];
 		return encoded === undefined ? undefined : Buffer.from(encoded, "base64");
 	};
-	const input = read(profileKey);
+	return readCapacityResults(read(profileKey), hash => read(`evidence/capacity/${hash}.json`));
+}
+
+export function readCapacityResults(
+	input: Uint8Array | undefined, read: (hash: string) => Uint8Array | undefined,
+	parseMeasurements = parseRetainedSdkMeasurements,
+) {
 	let profiles: WorkloadExecutionCapacityV1[] = [];
 	let sdkMeasurements;
 	if (input !== undefined) {
 		let value: unknown;
 		try {
-			value = JSON.parse(input.toString("utf8"));
+			value = JSON.parse(Buffer.from(input).toString("utf8"));
 		} catch {
 			throw new SyntaxError("DEPLOYMENT_JSON_INVALID");
 		}
@@ -74,10 +80,10 @@ export function readRetainedCapacityResults(snapshot?: ResultSnapshot) {
 	}
 	return {
 		profiles,
-		measurements: parseRetainedSdkMeasurements(sdkMeasurements, profiles),
+		measurements: parseMeasurements(sdkMeasurements, profiles),
 		readEvidence(hash: string) {
 			assert(/^[a-f0-9]{64}$/u.test(hash), "CAPACITY_PROFILES_INVALID");
-			return read(`evidence/capacity/${hash}.json`);
+			return read(hash);
 		},
 	};
 }
