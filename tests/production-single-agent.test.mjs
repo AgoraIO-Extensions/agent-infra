@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -467,4 +468,60 @@ test("failed historical revoke carries only the first public error code and neve
 		failure("SINGLE_AGENT_RELEASE_HELM_FAILED"),
 	);
 	assert.deepEqual(sequence(f), ["values"]);
+});
+
+test("rollback refuses an administrator layer linked to another slot", async (t) => {
+	for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
+		for (const phase of ["rollback-check", "rollback"]) {
+			await t.test(`${file} ${phase}`, (tt) => {
+				const f = fixture(tt);
+				// Leave the other layer neutral so this would select the linked administrator.
+				const other =
+					file === "values-prod.yaml"
+						? "values-generic-chart-prod.yaml"
+						: "values-prod.yaml";
+				f.save(other, "{}\n");
+				const preview = f.save(
+					"environments/p3/values.yaml",
+					"postgres:\n  adminUser: preview_fixture_admin\n",
+				);
+				const path = join(f.root, file);
+				rmSync(path);
+				symlinkSync(preview, path);
+				const outcome = f.rollback(phase);
+				assert.deepEqual(
+					{ outcome, events: sequence(f) },
+					{
+						outcome: failure("SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED"),
+						events: ["values", "history", "values"],
+					},
+				);
+			});
+		}
+	}
+});
+
+test("rollback refuses replacement of the administrator layer after reading a managed historical target", async (t) => {
+	for (const phase of ["rollback-check", "rollback"]) {
+		await t.test(phase, (tt) => {
+			const f = fixture(tt, { values: { 1: managed } });
+			const path = join(f.root, "values-prod.yaml");
+			const replacement = f.save(
+				"replacement.yaml",
+				"postgres:\n  adminUser: replacement_fixture_admin\n",
+			);
+			f.state.failure = (step) => {
+				if (step === "history") renameSync(replacement, path);
+				return 0;
+			};
+			const outcome = f.rollback(phase);
+			assert.deepEqual(
+				{ outcome, events: sequence(f) },
+				{
+					outcome: failure("SINGLE_AGENT_RELEASE_DATABASE_UNSUPPORTED"),
+					events: ["values", "history", "values"],
+				},
+			);
+		});
+	}
 });

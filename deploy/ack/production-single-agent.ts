@@ -43,25 +43,36 @@ function contains(root: string, entry: string) {
 	return name !== ".." && !name.startsWith(".." + sep) && !isAbsolute(name);
 }
 
-function readProtected(root: string, area: string, name: string) {
-	const scope = join(root, area);
-	const path = join(scope, name);
-	const parent = dirname(path);
-	assert(realpathSync(scope) === scope, invalid);
-	assert(contains(scope, realpathSync(parent)), invalid);
-	const resolved = realpathSync(path);
-	assert(contains(scope, resolved), invalid);
-	const fd = openSync(resolved, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+function readRegular(path: string) {
+	// Open the named entry itself. Resolving it first would allow an overlay to follow a link.
+	const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
 	try {
-		const stat = fstatSync(fd);
+		const stat = fstatSync(fd, { bigint: true });
 		assert(stat.isFile() && stat.size <= limit, invalid);
-		const data = Buffer.alloc(stat.size + 1);
+		const confirm = () => {
+			const live = lstatSync(path, { bigint: true });
+			assert(live.isFile() && live.dev === stat.dev && live.ino === stat.ino && live.size === stat.size &&
+				live.mtimeNs === stat.mtimeNs && live.ctimeNs === stat.ctimeNs, invalid);
+		};
+		const size = Number(stat.size);
+		const data = Buffer.alloc(size + 1);
 		const length = readSync(fd, data, 0, data.length, 0);
-		assert(length === stat.size, invalid);
-		return new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, length));
+		assert(length === size, invalid);
+		confirm();
+		return { text: new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, length)), confirm };
 	} finally {
 		closeSync(fd);
 	}
+}
+
+function readProtected(root: string, area: string, name: string) {
+	const scope = join(root, area);
+	const path = join(scope, name);
+	assert(realpathSync(scope) === scope, invalid);
+	assert(contains(scope, realpathSync(dirname(path))), invalid);
+	const resolved = realpathSync(path);
+	assert(contains(scope, resolved), invalid);
+	return readRegular(resolved).text;
 }
 
 function readFixedLane(root: string, target: Target) {
@@ -96,8 +107,9 @@ function readDatabase(root: string, namespace: string) {
 	try {
 		let admin: unknown;
 		// These are the two protected environment overlays in Helm's order. The candidate is never read here.
-		for (const file of ["values-prod.yaml", "values-generic-chart-prod.yaml"]) {
-			const values = parseProductionEnvironmentValues(readProtected(root, "", file));
+		const layers = ["values-prod.yaml", "values-generic-chart-prod.yaml"].map(file => readRegular(join(root, file)));
+		for (const layer of layers) {
+			const values = parseProductionEnvironmentValues(layer.text);
 			if (values && Object.hasOwn(values, "postgres")) {
 				const postgres = field(values, "postgres");
 				if (!postgres || typeof postgres !== "object" || Array.isArray(postgres) || Object.hasOwn(postgres, "adminUser"))
@@ -108,7 +120,10 @@ function readDatabase(root: string, namespace: string) {
 		// The material is a native URL with an optional single record terminator.
 		const text = url.replace(/\r?\n$/u, "");
 		assert(!text.includes("#"), databaseUnsupported);
-		return singleAgentDatabaseTarget(namespace, chartPostgresService, text, admin);
+		const target = singleAgentDatabaseTarget(namespace, chartPostgresService, text, admin);
+		const confirm = () => layers.forEach(layer => layer.confirm());
+		confirm();
+		return { target, confirm };
 	} catch {
 		throw new Error(databaseUnsupported);
 	}
@@ -116,12 +131,22 @@ function readDatabase(root: string, namespace: string) {
 
 /** Call after verifying the protected checkout and installation. The transport captures output privately. */
 export function runProductionSingleAgent(target: Target, action: Action, run: Transport): Result {
+	let database: ReturnType<typeof readDatabase> | undefined;
+	let databaseInputsChanged = false;
+	const confirmDatabase = () => {
+		try { database?.confirm(); }
+		catch {
+			databaseInputsChanged = true;
+			throw new Error(databaseUnsupported);
+		}
+	};
 	try {
 		assert(isAbsolute(target.root), invalid);
 		const root = realpathSync(target.root);
 		const lane = readFixedLane(root, target);
 		if ("work" in action) assert(isAbsolute(action.work) && lstatSync(action.work).isDirectory(), invalid);
 		const command = (tool: Command, args: string[], input?: string) => {
+			if (tool === "kubectl") confirmDatabase();
 			const result = run(tool, ["--kubeconfig", target.kubeconfig, ...args], input);
 			if (result.status !== 0 || typeof result.stdout !== "string") throw new Error();
 			return result.stdout;
@@ -130,7 +155,7 @@ export function runProductionSingleAgent(target: Target, action: Action, run: Tr
 			namespace: target.namespace,
 			release: target.release,
 			helmHistoryNamespace: target.helmHistoryNamespace,
-			database: () => readDatabase(root, target.namespace),
+			database: () => (database = readDatabase(root, target.namespace)).target,
 		}, action.phase, "revision" in action ? action.revision : action.work, {
 			readReleaseInput: () => {
 				try {
@@ -144,9 +169,11 @@ export function runProductionSingleAgent(target: Target, action: Action, run: Tr
 			helm: args => command("helm", args),
 			kubectl: (args, input) => command("kubectl", args, input),
 		});
+		confirmDatabase();
 		return { status: 0, stdout: "" };
 	} catch (error) {
-		const code = error instanceof Error ? error.message : "";
+		// Preserve local input failures across the core's transport error handling.
+		const code = databaseInputsChanged ? databaseUnsupported : error instanceof Error ? error.message : "";
 		return { status: 1, stdout: "", errorCode: /^SINGLE_AGENT_RELEASE_[A-Z_]+$/u.test(code) ? code : invalid };
 	}
 }
