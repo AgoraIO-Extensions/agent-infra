@@ -11,6 +11,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deliveryEvent } from "../scripts/dev-agents/delivery-event.mjs";
+import { wakeNotices } from "../scripts/dev-agents/patrol.mjs";
 import {
 	addNotice,
 	consumeWake,
@@ -1074,4 +1075,78 @@ test("a verified merge withdraws only the obsolete review for the same head and 
 			);
 		});
 	}
+});
+
+test("legacy publication prevents replay only within the evidenced resolution and ownership", () => {
+	const iso = (time) => `2026-12-19T${time}:00Z`;
+	const record = {
+		key: "legacy-wait",
+		wait: { kind: "pr", pr: 318 },
+		waiting: [27],
+		status: "resolved",
+		registration: "old-registration",
+		claimedAt: iso("00:30"),
+		updatedAt: iso("01:00"),
+		resolutionEvent: "pr:318",
+	};
+	const owners = { 27: { session: OWNER, since: iso("00:15") } };
+	const legacy = `delivery|${OWNER}|pr:318|27`;
+	const woken = { [legacy]: iso("01:00") };
+	const plan = (blocker = record, overrides = {}) =>
+		wakeNotices([blocker], [], {
+			now: new Date(iso("02:00")),
+			owners,
+			sessionStatus: () => "active",
+			woken,
+			...overrides,
+		});
+	for (const activity of [undefined, Date.parse(iso("01:59"))]) {
+		const { due, liveDelivery } = plan(record, { lastActive: () => activity });
+		assert.deepEqual(due, []);
+		assert.deepEqual(
+			liveDelivery.map(({ issues }) => issues),
+			[[27]],
+		);
+	}
+	assert.equal(
+		plan({
+			...record,
+			registration: "new",
+			claimedAt: iso("01:10"),
+			updatedAt: iso("01:30"),
+		}).due.length,
+		1,
+	);
+	assert.equal(
+		plan({
+			...record,
+			registration: "same-second-reopen",
+			claimedAt: iso("01:00"),
+		}).due.length,
+		1,
+	);
+	assert.equal(
+		plan(record, { owners: { 27: { session: OWNER, since: iso("01:22") } } })
+			.due.length,
+		1,
+	);
+	assert.equal(
+		plan(record, { owners: { 27: { session: OWNER, since: iso("01:00") } } })
+			.due.length,
+		1,
+	);
+	assert.equal(
+		plan(record, { owners: { 27: { session: OTHER, since: iso("00:15") } } })
+			.due.length,
+		1,
+	);
+	assert.equal(plan(record, { woken: {} }).due.length, 1);
+	assert.equal(
+		plan(record, { woken: { [legacy]: iso("01:30") } }).due.length,
+		1,
+	);
+	assert.equal(
+		plan({ ...record, wait: { kind: "pr", pr: 319 } }).due.length,
+		1,
+	);
 });

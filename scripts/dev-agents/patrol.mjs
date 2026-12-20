@@ -1770,7 +1770,8 @@ function deliveredIssue(woken, id, now) {
 }
 
 function waitingForDelivery(record, event) {
-	if (record.status === "resolved") return record.resolutionEvent === event;
+	if (record.status === "resolved" && record.resolutionEvent !== event)
+		return false;
 	const wait = record.wait;
 	if (ordinaryDeliveryBlocker(record)) {
 		if (wait.kind === "issue") return event === `issue:${wait.issue}`;
@@ -1778,7 +1779,27 @@ function waitingForDelivery(record, event) {
 		return event.startsWith(`blocker:${wait.key}:`);
 	}
 	return (
-		record.kind === "pr" && !wait && event === record.key.replace(/^pr-/, "pr:")
+		record.kind === "pr" &&
+		record.ask == null &&
+		record.checkAt == null &&
+		event === record.key.replace(/^pr-/, "pr:") &&
+		(!wait || (wait.kind === "pr" && event === `pr:${wait.pr}`))
+	);
+}
+
+function hasLegacyDeliveryReceipt(record, event, owner, issue, { woken, now }) {
+	const id = `delivery|${owner.session}|${event}|${issue}`;
+	// Old receipts name the action, recipient and Issue. Reuse one only
+	// when it also dates to this resolution and both relationships predate
+	// it. Old timestamps have second precision, so equality can't order a
+	// re-registration or handoff within that second.
+	const resolved = Date.parse(record.updatedAt);
+	return (
+		woken?.[id] === record.updatedAt &&
+		deliveredIssue(woken, id, now) &&
+		waitingForDelivery(record, event) &&
+		Date.parse(record.claimedAt) < resolved &&
+		Date.parse(owner.since) < resolved
 	);
 }
 
@@ -1811,7 +1832,8 @@ function resolutionNotices(blockers, options) {
 				const receipt = deliveryReceiptId(record, event, owner, issue);
 				if (
 					options.fresh &&
-					deliveredIssue(options.woken, receipt, options.now)
+					(deliveredIssue(options.woken, receipt, options.now) ||
+						hasLegacyDeliveryReceipt(record, event, owner, issue, options))
 				)
 					return false;
 				// This verified Issue already receives the source fact. Include
@@ -1820,6 +1842,7 @@ function resolutionNotices(blockers, options) {
 				receipts[issue] = [receipt];
 				for (const candidate of options.deliveryWaits ?? blockers) {
 					if (
+						candidate === record ||
 						!candidate.registration ||
 						!candidate.waiting?.includes(issue) ||
 						!waitingForDelivery(candidate, event)
