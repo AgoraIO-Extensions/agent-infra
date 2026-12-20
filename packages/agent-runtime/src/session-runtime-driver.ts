@@ -1847,7 +1847,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				: RuntimeDriverCommandV1Schema
 		).parse(value);
 		if (this.closed) unavailable();
-		const binding = await this.binding(command, true);
+		const unconfiguredSkill =
+			this.options.paseoStdioCandidate &&
+			command.kind === "submit-turn" &&
+			command.nativeSkill !== undefined;
+		const binding = await this.binding(command, !unconfiguredSkill);
+		if (!binding && unconfiguredSkill) nativeSkillUnsupported();
 		if (!binding) unavailable();
 		return this.exclusive(binding.ref, async () => {
 			if (this.closed) unavailable();
@@ -1870,13 +1875,15 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				if (command.kind !== "stop")
 					return result(command, binding.ref, unknownResult);
 			}
-			if (command.kind === "submit-turn")
+			if (command.kind === "submit-turn") {
+				if (unconfiguredSkill) nativeSkillUnsupported();
 				return this.submit(
 					file,
 					command,
 					context?.fileBridge,
 					context?.browser,
 				);
+			}
 			if (command.kind === "native-command")
 				return this.executeNativeCommand(file, command, context?.nativeCommand);
 			if (command.kind === "supplement")

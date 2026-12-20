@@ -754,6 +754,47 @@ it.each([true, false])(
 	},
 );
 
+it("refuses a Skill-tagged candidate command before it can run as an ordinary prompt", async () => {
+	const path = await mkdtemp(
+		join(tmpdir(), "session-native-skill-untethered-"),
+	);
+	const prompt = vi.fn(async () => ({ stopReason: "completed" }));
+	const openSession = vi.fn(async () => ({
+		nativeId: "original-session",
+		select: async () => {},
+		prompt,
+		cancel: async () => {},
+		close: async () => {},
+	}));
+	const runtime = await driver(path, openSession, {
+		paseoStdioCandidate: true,
+	});
+	try {
+		const ordinary = command([]);
+		if (ordinary.kind !== "submit-turn") throw new Error("Expected submit");
+		const tagged = {
+			...ordinary,
+			nativeSkill: {
+				capabilityId: "a".repeat(64),
+				directoryRevision: "b".repeat(64),
+				name: "connection-result",
+				version: "1.0.0",
+				packageDigest: "c".repeat(64),
+				manifestDigest: "d".repeat(64),
+			},
+		};
+		await expect(runtime.execute(tagged)).rejects.toMatchObject({
+			code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
+		});
+		expect(openSession).not.toHaveBeenCalled();
+		await runtime.execute(ordinary);
+		expect(prompt).toHaveBeenCalledExactlyOnceWith("describe this image");
+	} finally {
+		await runtime.close();
+		await rm(path, { recursive: true, force: true });
+	}
+});
+
 it("reads a discovery-only directory on the original handle before projecting callable commands", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-discovery-only-"));
 	const discoverCommands = vi.fn(async () => ({
