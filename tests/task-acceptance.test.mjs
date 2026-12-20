@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { workloadResourceNameV1 } from "../apps/platform-worker/src/workload-resource-name.ts";
-import { sha256 } from "../deploy/ack/preview-task-journey.ts";
-import { runProductionTaskAcceptance } from "../deploy/ack/task-acceptance.ts";
+import { runTaskJourney, sha256 } from "../deploy/ack/preview-task-journey.ts";
+import {
+	runMatrix,
+	runProductionTaskAcceptance,
+} from "../deploy/ack/task-acceptance.ts";
 import { taskTemplates } from "../deploy/ack/task-acceptance-evidence.ts";
 import { acceptanceAgentBinding } from "../deploy/ack/task-acceptance-provision.ts";
 
@@ -315,6 +318,7 @@ function fixture() {
 		receipts,
 		helmReads,
 		logReads,
+		task,
 		setOriginal: (value) => {
 			original = value;
 		},
@@ -420,4 +424,48 @@ test("an unexpected deployed release stops both admission and original task read
 	assert.deepEqual(f.events, []);
 	assert.deepEqual(f.logReads, []);
 	assert.equal(f.receipts.at(-1).passed, false);
+});
+
+test("a historical second-subject Task is recorded without reading it as the current Owner", async () => {
+	const { task } = fixture();
+	const requests = [];
+	const agents = Object.fromEntries(
+		taskTemplates.map((id) => [
+			id,
+			{ agentId: id, submitAs: id === "pi" ? "other" : "owner" },
+		]),
+	);
+	const receipt = await runMatrix({
+		input: { owner, agents },
+		origin,
+		runKey: "original-key",
+		priorTasks: handles,
+		inspect: async () => ({ imageMatches: true, primaryOwner: true }),
+		journey: (args) =>
+			runTaskJourney({
+				...args,
+				request: async (url, init) => {
+					requests.push([args.agentId, init.method]);
+					assert.equal(init.headers.authorization, `Bearer ${owner}`);
+					assert.equal(
+						url.pathname,
+						`/api/v1/conversations/${args.priorTask.conversationId}/tasks/${args.priorTask.executionId}`,
+					);
+					return Response.json(task(args.agentId));
+				},
+			}),
+	});
+	assert.deepEqual(receipt.templates.pi, {
+		passed: false,
+		stage: "original-task-owned-by-other",
+	});
+	assert.equal(receipt.passed, false);
+	assert.equal(receipt.subjectCount, 1);
+	assert.equal(receipt.primarySubjectVerified, true);
+	assert.deepEqual(requests, [
+		["opencode", "GET"],
+		["codex", "GET"],
+		["claude", "GET"],
+		["claude", "GET"],
+	]);
 });
