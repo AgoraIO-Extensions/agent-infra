@@ -66,11 +66,12 @@ const denialTargets = {
 	Job: "jobs",
 	Deployment: "deployments",
 	StatefulSet: "statefulsets",
+	Service: "services",
 };
 const ok = (stdout = "") => ({ stdout, stderr: "", status: 0 });
 const denied = (stderr) => ({ stdout: "", stderr, status: 1 });
 
-function harness(mode, createResponse = "normal") {
+function harness(mode, createResponse = "normal", diagnostic) {
 	const attemptKey = "agent-infra.agora.io/workload-grant-attempt";
 	const bindingFor = (bindingUid, resourceVersion, namespaceUid = uid) => ({
 		apiVersion: "rbac.authorization.k8s.io/v1",
@@ -295,12 +296,26 @@ function harness(mode, createResponse = "normal") {
 				assert.match(probe.metadata.name, /^production-rbac-probe-\d+$/u);
 				assert.equal(probe.metadata.namespace, namespace);
 				trace.push(`probe-${probe.kind}`);
-				if (probe.kind === "Service")
-					return mode === "wrong-service-denial"
-						? denied("agent-infra-production-publication-service unexpected")
-						: denied(
-								"agent-infra-production-publication-service PRODUCTION_PUBLICATION_SERVICE_NAME",
-							);
+				const resource = denialTargets[probe.kind];
+				const service = probe.kind === "Service";
+				const policy = service
+					? "agent-infra-production-publication-service"
+					: "agent-infra-production-release-" + resource;
+				const code = service
+					? "PRODUCTION_PUBLICATION_SERVICE_NAME"
+					: "PRODUCTION_RELEASE_WORKLOAD_NAME";
+				const serverDenial = (name, binding, message) =>
+					"The " +
+					resource +
+					' "' +
+					probe.metadata.name +
+					'" is invalid: : ' +
+					"ValidatingAdmissionPolicy '" +
+					name +
+					"' with binding '" +
+					binding +
+					"' denied request: " +
+					message;
 				if (probe.kind === "Pod") {
 					probeReads += 1;
 					if (
@@ -308,13 +323,43 @@ function harness(mode, createResponse = "normal") {
 						(mode === "probe-retry" && probeReads === 1)
 					)
 						return ok();
-					if (mode === "wrong-workload-denial")
-						return denied(
-							"agent-infra-production-release-pods missing required fields",
-						);
+				}
+				if (
+					(probe.kind === "Pod" && mode === "wrong-workload-denial") ||
+					(service && mode === "wrong-service-denial")
+				)
+					return denied(serverDenial(policy, policy, "unexpected"));
+				if (diagnostic?.kind === probe.kind) {
+					switch (diagnostic.variant) {
+						case "similar-policy":
+							return denied(
+								serverDenial(policy + "-other", policy + "-other", code),
+							);
+						case "similar-code":
+							return denied(serverDenial(policy, policy, code + "_OTHER"));
+						case "unrelated-binding":
+							return denied(serverDenial(policy, policy + "-other", code));
+						case "warning-with-other-denial":
+							return denied(
+								"Warning: Validation failed for ValidatingAdmissionPolicy '" +
+									policy +
+									"' with binding '" +
+									policy +
+									"': " +
+									code +
+									"\n" +
+									serverDenial(
+										"fixture-policy",
+										"fixture-binding",
+										"OTHER_FAILURE",
+									),
+							);
+					}
 				}
 				return denied(
-					`agent-infra-production-release-${denialTargets[probe.kind]} PRODUCTION_RELEASE_WORKLOAD_NAME`,
+					"Warning: an unrelated synthetic warning\n" +
+						serverDenial(policy, policy, code) +
+						"\n",
 				);
 			}
 			if (verb === "create") {
@@ -433,6 +478,28 @@ test("stops before grant or withdraws the new binding when its authorization evi
 			if (mode === "foreign-binding")
 				assert.ok(!trace.includes("withdraw-old"));
 		});
+	}
+});
+
+test("authorization requires the native denial from each expected policy and binding", async (t) => {
+	for (const kind of Object.keys(denialTargets)) {
+		for (const variant of [
+			"similar-policy",
+			"similar-code",
+			"warning-with-other-denial",
+			"unrelated-binding",
+		]) {
+			await t.test(kind + " " + variant, async () => {
+				const { trace, io } = harness("new", "normal", { kind, variant });
+				await assert.rejects(
+					installProductionWorkloads(io),
+					/RUNNER_WORKLOAD_ADMISSION_PROBE_FAILED/u,
+				);
+				assert.equal(trace.at(-1), "probe-" + kind);
+				assert.equal(trace.includes("apply-role"), false);
+				assert.equal(trace.includes("grant"), false);
+			});
+		}
 	}
 });
 

@@ -67,12 +67,16 @@ function workloadProbe(kind: keyof typeof kinds, name: string) {
 	};
 }
 
-async function confirmDenial(io: Installer, input: string, policyName: string, denial: string) {
+async function confirmDenial(io: Installer, input: string, resource: string, name: string, policy: string, code: string) {
+	// kubectl renders the APIStatus Invalid cause for a CEL rejection as one diagnostic.
+	const expected = "The " + resource + " " + JSON.stringify(name) + " is invalid: : " +
+		"ValidatingAdmissionPolicy '" + policy + "' with binding '" + policy + "' denied request: " + code;
 	for (let attempt = 0; attempt < 15; attempt += 1) {
 		const response = await io.kubectl(["create", "--dry-run=server", "-f", "-", "-o", "name"], input).catch(() => undefined);
 		if (response?.status !== 0) {
-			const message = (response?.stdout ?? "") + "\n" + (response?.stderr ?? "");
-			assert(message.includes(policyName) && message.includes(denial), "RUNNER_WORKLOAD_ADMISSION_PROBE_FAILED");
+			const diagnostics = (response?.stderr ?? "").trimEnd().split(/\r?\n/u)
+				.filter(line => line && !line.startsWith("Warning: "));
+			assert(diagnostics.length === 1 && diagnostics[0] === expected, "RUNNER_WORKLOAD_ADMISSION_PROBE_FAILED");
 			return;
 		}
 		await (io.delay ?? setTimeout)(1000);
@@ -141,7 +145,7 @@ export async function installProductionWorkloads(io: Installer): Promise<void> {
 
 	for (const kind of ["Pod", "Job", "Deployment", "StatefulSet"] as const) {
 		const name = `production-rbac-probe-${randomInt(32768)}`;
-		await confirmDenial(io, JSON.stringify(workloadProbe(kind, name)),
+		await confirmDenial(io, JSON.stringify(workloadProbe(kind, name)), kinds[kind].resource, name,
 			`agent-infra-production-release-${kinds[kind].resource}`, "PRODUCTION_RELEASE_WORKLOAD_NAME");
 	}
 
@@ -152,7 +156,7 @@ export async function installProductionWorkloads(io: Installer): Promise<void> {
 	const service = readJson<{ kind?: string; metadata?: { name?: string; namespace?: string } }>(draft, "RUNNER_WORKLOAD_SERVICE_PROBE_INVALID");
 	assert(service?.kind === "Service" && service.metadata?.name === probe && service.metadata.namespace === namespace,
 		"RUNNER_WORKLOAD_SERVICE_PROBE_INVALID");
-	await confirmDenial(io, draft, "agent-infra-production-publication-service", "PRODUCTION_PUBLICATION_SERVICE_NAME");
+	await confirmDenial(io, draft, "services", probe, "agent-infra-production-publication-service", "PRODUCTION_PUBLICATION_SERVICE_NAME");
 
 	const role = parseDocument(readFileSync(new URL("./workload/production-workload-role.yaml", import.meta.url), "utf8"));
 	assert(role.errors.length === 0, roleInvalid);
