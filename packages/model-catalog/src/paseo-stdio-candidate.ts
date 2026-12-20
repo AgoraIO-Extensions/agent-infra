@@ -4,6 +4,7 @@ import {
 	BrowserReleaseCandidateV1Schema,
 	PaseoStdioCandidateIdentityV1Schema,
 	PaseoStdioCandidateTargetV1Schema,
+	PaseoStdioSourceCommitV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { parseWorkloadExecutionCapacityV1 } from "@agent-infra/platform-core";
 import { z } from "zod";
@@ -24,7 +25,9 @@ export const paseoStdioCandidateBindingFile =
 	"paseo-stdio-candidate-binding.json";
 
 const targetSchema = PaseoStdioCandidateTargetV1Schema;
-const scopeSchema = BrowserReleaseCandidateV1Schema.omit({ claudePaseo: true });
+const scopeSchema = BrowserReleaseCandidateV1Schema.omit({
+	claudePaseo: true,
+}).extend({ source: PaseoStdioSourceCommitV1Schema });
 const bindingSchema = z.strictObject({
 	schemaVersion: z.literal(1),
 	target: targetSchema,
@@ -42,7 +45,7 @@ const preflightSchema = templateValidationCandidateV1Schema
 		validUntil: true,
 	})
 	.extend({
-		sourceCommit: templateValidationContextV1Schema.shape.sourceCommit,
+		sourceCommit: PaseoStdioSourceCommitV1Schema,
 		transport: targetSchema.shape.transport,
 		provider: targetSchema.shape.provider,
 		paseoVersion: targetSchema.shape.paseoVersion,
@@ -136,6 +139,7 @@ export function paseoStdioCandidateIdentityV1(
 			}),
 		),
 		validUntil: binding.scope.validUntil,
+		sourceCommit: binding.scope.source,
 	});
 }
 

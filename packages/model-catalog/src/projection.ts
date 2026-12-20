@@ -37,7 +37,7 @@ export interface StandardTemplateModelBindingV1 {
 	readonly templateId: string;
 	/** Deployment selection included in the immutable V4 projection fingerprint. */
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
-	/** Fingerprint of the installed candidate authorization bound into a frozen V4 projection. */
+	/** Installed candidate authorization and verified source frozen into the V4 projection. */
 	readonly paseoStdioCandidate?: PaseoStdioCandidateIdentityV1;
 	readonly claudePaseoScope?: {
 		readonly sha256: string;
@@ -558,6 +558,9 @@ export async function projectRuntimeModelConfigurationV4(input: {
 		const model = configuration.modelConfiguration;
 		if (
 			source.kind !== "standard" ||
+			(standardTemplateBinding.paseoStdioCandidate !== undefined &&
+				standardTemplateBinding.paseoStdioCandidate.sourceCommit ===
+					undefined) ||
 			standardTemplateBinding.protocol !==
 				standardTemplateProtocol[standardTemplateBinding.driver] ||
 			!model ||
