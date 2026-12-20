@@ -1033,6 +1033,8 @@ it.each([
 	"skill-cancelled-terminal-ack-lost",
 	"codex-unknown-terminal-ack-lost",
 	"codex-missing-cursor-terminal-ack-lost",
+	"codex-wrong-host-terminal-ack-lost",
+	"codex-revoked-terminal-ack-lost",
 	"codex-unknown",
 	"codex-disconnected",
 	"denied",
@@ -1047,6 +1049,8 @@ it.each([
 			mode === "skill-cancelled-terminal-ack-lost" ? "cancelled" : "completed";
 		const unknownProof = mode === "codex-unknown-terminal-ack-lost";
 		const missingCursor = mode === "codex-missing-cursor-terminal-ack-lost";
+		const wrongHostProof = mode === "codex-wrong-host-terminal-ack-lost";
+		const revoked = mode === "codex-revoked-terminal-ack-lost";
 		const lateRefusal = mode === "late-unsent" || mode === "late-expired";
 		await seedDispatchWorkload();
 		const keys = generateKeyPairSync("ed25519");
@@ -1299,9 +1303,11 @@ it.each([
 							body,
 							originalRuntime.verify(body.grant),
 						);
-						return Response.json(
-							reclaim && unknownProof ? { ...proof, status: "unknown" } : proof,
-						);
+						if (reclaim && unknownProof)
+							return Response.json({ ...proof, status: "unknown" });
+						if (reclaim && wrongHostProof)
+							return Response.json({ ...proof, hostSessionRef: "other-host" });
+						return Response.json(proof);
 					}
 				}
 				if (lateRefusal && path.endsWith("/status")) {
@@ -1699,6 +1705,21 @@ it.each([
 					outbox_fence: "1",
 					lease_owner: null,
 				});
+				let previousControl: { controlRecordId: string } | undefined;
+				if (revoked) {
+					const [record] = await client<{ id: string }[]>`
+						select id from platform.task_authorization_records where execution_id=${input.executionId}
+					`;
+					if (!record) throw new Error("Missing original task authorization");
+					previousControl = await authorization.recordControl({
+						executionId: input.executionId,
+						authorizationRecordId: record.id,
+						reason: "authorization_revoked",
+						workerId: "v6-worker",
+						traceId: input.traceId,
+						requestId: input.requestId,
+					});
+				}
 				reclaim = true;
 				await client`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${admitted.plan.outbox.id}`;
 				if (missingCursor)
@@ -1708,7 +1729,7 @@ it.each([
 					itemId: admitted.plan.outbox.id,
 					workerId: "v6-worker",
 				});
-				if (missingCursor || unknownProof) {
+				if (missingCursor || unknownProof || wrongHostProof) {
 					expect(recovery.outcome).toBe(missingCursor ? "stale" : "retry");
 					expect(recoveredCalls.map(({ path }) => path)).toEqual(
 						missingCursor ? [] : ["v3/status"],
@@ -1754,6 +1775,23 @@ it.each([
 					lostAckCursor,
 					lostAckCursor,
 				]);
+				if (previousControl) {
+					for (const { grant } of recoveredCalls)
+						expect(grant).toMatchObject({
+							...previousControl,
+							reason: "authorization_revoked",
+						});
+					expect(
+						await client`
+						select id, reason from platform.task_control_records where execution_id=${input.executionId}
+					`,
+					).toEqual([
+						{
+							id: previousControl.controlRecordId,
+							reason: "authorization_revoked",
+						},
+					]);
+				}
 			} else expect(decision).toMatchObject({ outcome: "accepted" });
 			if (mode === "normal") {
 				const renew = httpPaths.indexOf(
