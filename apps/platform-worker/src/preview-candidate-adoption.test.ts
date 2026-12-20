@@ -112,3 +112,17 @@ it("blocks the deployment writer until the actual original Worker decision is te
 	expect(() => f.retire()).not.toThrow();
 	expect(f.decisions).toHaveLength(0);
 });
+
+it.each(["object", "receipt"] as const)(
+	"keeps an original Worker decision when the coordinator %s changes",
+	async (change) => {
+		const f = await fixture({ stdioProvider: "pi" });
+		const owner = f.adoption.localOwner("native-capability.invoke");
+		await f.adoption.acquire(owner);
+		expect(() => f.retire()).toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+		f.replaceCoordinatorIdentity(change);
+		await expect(f.adoption.release(owner)).rejects.toThrow();
+		expect(f.decisions).toHaveLength(1);
+		expect(() => f.retire()).toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+	},
+);

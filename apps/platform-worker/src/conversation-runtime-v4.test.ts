@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createRuntimeExecutionGrantVerifierV2 } from "@agent-infra/agent-runtime";
+import { paseoStdioCandidateIdentityV1 } from "@agent-infra/model-catalog";
 import {
 	type ConversationDispatchStorePortV1,
 	type ConversationRuntimeDispatchRequestV1,
@@ -7,6 +8,7 @@ import {
 	createConversationDispatchUseCaseV1,
 } from "@agent-infra/platform-core";
 import { describe, expect, it, vi } from "vitest";
+import { previewCandidateAdoptionFixtureV1 } from "./preview-candidate-adoption.fixture.js";
 import type { RuntimeSafetyEvidenceDrainV1 } from "./runtime-safety-evidence-reader.js";
 import {
 	grantSigner,
@@ -409,6 +411,95 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 			}
 		},
 	);
+
+	it("settles a lost stdio V4 Skill handoff without restoring its Key", async () => {
+		const fixture = await previewCandidateAdoptionFixtureV1({
+			stdioProvider: "pi",
+			agentId: "agent",
+			userId: "user",
+		});
+		if (!fixture.stdio) throw new Error("missing stdio fixture");
+		const h = runtimeV4Harness("submit", {
+			holdCandidateDecision: async ({ operation }) => {
+				const owner = fixture.adoption.localOwner(operation);
+				await fixture.adoption.acquire(owner);
+				return Object.assign(
+					(assertReleaseCurrent?: () => Promise<void>) =>
+						fixture.adoption.release(owner, undefined, assertReleaseCurrent),
+					{ assertCurrent() {} },
+				);
+			},
+		});
+		const capability = {
+			agentId: "agent",
+			actorId: "user",
+			channelId: "web",
+			turnId: "turn",
+			capabilityId: "a".repeat(64),
+			capabilityKind: "skill" as const,
+			directoryRevision: "b".repeat(64),
+			capabilitySourceVersion: "1.0.0",
+			parameters: "{}",
+			parametersDigest: createHash("sha256").update("{}").digest("hex"),
+		};
+		Object.assign(h.claim, {
+			operation: "conversation.native-capability.invoke.v1",
+			input: null,
+			nativeCapability: capability,
+		});
+		Object.assign(h.state, {
+			hostSessionRef: "host",
+			originalSubmitHostSessionRef: "host",
+			sandboxResource: {
+				...sandboxResource(),
+				paseoStdioCandidate: paseoStdioCandidateIdentityV1(fixture.stdio),
+			},
+		});
+		const accepted = h.accepted();
+		if (!accepted) throw new Error("missing accepted execution");
+		h.setAccepted({
+			...accepted,
+			trustedHostSessionRef: "host",
+			scope: { ...accepted.scope, hostSessionRef: "host" },
+			selection: undefined,
+		});
+		h.fetcher.mockImplementation(async (url) => {
+			if (String(url).endsWith("/v4/native-capability"))
+				throw new Error("Skill response lost");
+			expect(String(url)).toMatch(/\/v3\/status$/);
+			return Response.json({
+				schemaVersion: 3,
+				outcome: "found",
+				executionId: "execution",
+				hostSessionRef: "host",
+				status: "completed",
+			});
+		});
+		try {
+			const runtimeGrant = await h.authorize();
+			await expect(
+				h.runtime.runtimeHost.dispatch({
+					...h.events(runtimeGrant),
+					operation: "native-capability.invoke",
+					nativeCapability: capability,
+				}),
+			).rejects.toThrow();
+			expect(fixture.decisions).toHaveLength(1);
+			expect(() => fixture.retire()).toThrow();
+			await expect(
+				h.runtime.runtimeHost.recoverOriginalStatus?.({
+					...h.events(runtimeGrant),
+					schemaVersion: 2,
+				}),
+			).resolves.toMatchObject({ outcome: "found", status: "completed" });
+			expect(fixture.decisions).toHaveLength(0);
+			expect(() => fixture.retire()).not.toThrow();
+			expect(h.fetcher).toHaveBeenCalledTimes(2);
+			expect(h.executionKeys.readCiphertext).toHaveBeenCalledOnce();
+		} finally {
+			await h.runtime.close();
+		}
+	});
 
 	it("fails closed on a mismatched V4 native response without retrying the operation", async () => {
 		const h = runtimeV4Harness();

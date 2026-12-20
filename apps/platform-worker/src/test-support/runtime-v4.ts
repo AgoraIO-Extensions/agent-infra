@@ -35,7 +35,12 @@ export const signing = {
 export const grantSigner = createWorkerRuntimeGrantSignerV4(signing);
 export function runtimeV4Harness(
 	operation: "submit" | "supplement" | "stop" = "submit",
-	extra: Partial<Pick<ConversationRuntimeOptionsV2, "safetyEvidence">> = {},
+	extra: Partial<
+		Pick<
+			ConversationRuntimeOptionsV2,
+			"safetyEvidence" | "holdCandidateDecision"
+		>
+	> = {},
 ) {
 	let clock = time;
 	const instanceSigning = { ...signing, now: () => clock };

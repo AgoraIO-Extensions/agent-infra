@@ -1330,16 +1330,20 @@ async function createPreparedOwning(
 						throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 					const owner = candidateAdoption.localOwner(operation);
 					const { receipt } = await candidateAdoption.acquire(owner);
-					return Object.assign(() => candidateAdoption.release(owner), {
-						assertCurrent() {
-							if (receipt.validUntil <= Date.now())
-								throw new ConversationRuntimeHostError(
-									"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-									true,
-									{ notSent: true },
-								);
+					return Object.assign(
+						(assertReleaseCurrent?: () => Promise<void>) =>
+							candidateAdoption.release(owner, undefined, assertReleaseCurrent),
+						{
+							assertCurrent() {
+								if (receipt.validUntil <= Date.now())
+									throw new ConversationRuntimeHostError(
+										"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+										true,
+										{ notSent: true },
+									);
+							},
 						},
-					});
+					);
 				}
 			: undefined;
 
