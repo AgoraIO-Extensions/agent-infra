@@ -4245,7 +4245,9 @@ async function apply(context: Context): Promise<void> {
 			readImageCaches(context);
 			const deployedRevision = deployedReleaseRevision(context);
 			const adopted = productionAdoption(context, deployedRevision);
-			verifyOrdinaryDeployment(context, deployedRevision);
+			if (ordinaryReads && context.selectedProductionRenderer)
+				verifyIndependentDeployment(context, deployedRevision);
+			else verifyOrdinaryDeployment(context, deployedRevision);
 			sessionRecovery?.confirmAdoption(deployedRevision);
 			const confirmedRevision = deployedReleaseRevision(context);
 			if (confirmedRevision !== deployedRevision)
