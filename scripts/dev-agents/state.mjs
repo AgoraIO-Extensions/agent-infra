@@ -1844,6 +1844,12 @@ function activeInboxEntries(inbox, session, dir, now) {
 			);
 			return issues.length ? deliveryNoticeWithIssues(notice, issues) : null;
 		}
+		const ordinaryIssue = ordinaryNoticeIssue(notice);
+		if (ordinaryIssue) {
+			resolutionOwners ??= readOwners({ dir });
+			if (pendingScopedHandoff(notice, session, resolutionOwners, now).length)
+				return null;
+		}
 		if (isPersonNotice(notice)) {
 			const live = currentPersonNotice(notice, session, dir, now);
 			return live;
@@ -1959,26 +1965,40 @@ export function addNotice(
 		const append = isPersonNotice({ key, state, issues })
 			? appendCheckNotice
 			: appendNotice;
-		append(
-			inbox,
-			{
-				key,
-				state,
-				text,
-				at: utcNow(now),
-				revision: randomUUID(),
-				...(reviewOwner?.session === session &&
-				typeof reviewOwner.since === "string"
-					? { reviewOwnerSince: ownershipStamp(reviewOwner) }
-					: {}),
-				...(expiresAt ? { expiresAt } : {}),
-				...(issues?.length ? { issues } : {}),
-				...(patrolOccurrence ? { patrolOccurrence } : {}),
-				...(personCheck ? { personCheck } : {}),
-			},
-			now,
-		);
-		writeAtomic(path, `${JSON.stringify(inbox.notices, null, 2)}\n`);
+		const notice = {
+			key,
+			state,
+			text,
+			at: utcNow(now),
+			revision: randomUUID(),
+			// The legacy field accepts the time-based stamp for older owners.
+			...(reviewOwner?.session === session &&
+			typeof reviewOwner.since === "string"
+				? { reviewOwnerSince: ownershipStamp(reviewOwner) }
+				: {}),
+			...(expiresAt ? { expiresAt } : {}),
+			...(issues?.length ? { issues } : {}),
+			...(patrolOccurrence ? { patrolOccurrence } : {}),
+			...(personCheck ? { personCheck } : {}),
+		};
+		append(inbox, notice, now);
+		const contents = `${JSON.stringify(inbox.notices, null, 2)}\n`;
+		const issue = ordinaryNoticeIssue(notice);
+		const claim = issue && owner(issue, { dir });
+		const period = claim?.session === session && ownershipStamp(claim);
+		if (period) {
+			finishNoticeTake(dir, session);
+			const receipts = Object.fromEntries(
+				currentTransferEntries(session, dir, now),
+			);
+			// A direct publication to the successor is newer than an incoming
+			// copy from a prior owner. Keep evidence even after it is taken.
+			receipts[directNoticeReceipt(issue, period, key)] = utcNow(
+				new Date(now.getTime() + NOTIFY_MAX_TTL_HOURS * 3_600_000),
+			);
+			stageTransferEntries(session, dir, receipts);
+			commitPreparedInbox(dir, session, contents, "transfer");
+		} else writeAtomic(path, contents);
 		return inbox.notices.length;
 	});
 }
@@ -2150,6 +2170,79 @@ export function transferredResolution(receipts, issue, claim, fact) {
 	);
 }
 
+function stageTransferEntries(session, dir, entries) {
+	const path = transferredPath(dir, session);
+	ensureDir(join(dir, "notice-transfers"));
+	writeAtomic(path, `${JSON.stringify(entries, null, 2)}\n`, takeStage(path));
+}
+
+function ordinaryNoticeIssue(notice) {
+	const match = /^notify\|[^|]+\|#([1-9][0-9]*)(?:\|[^|]+)?$/.exec(notice.key);
+	const issue = match && positiveNumber(match[1]);
+	return notice.state === "notify" &&
+		notice.issues?.length === 1 &&
+		notice.issues[0] === issue
+		? issue
+		: null;
+}
+
+const directNoticeReceipt = (issue, period, key) =>
+	transferReceipt(issue, period, `direct:${key}`);
+
+function ordinaryNoticeVersion(notice) {
+	return (
+		notice.revision ??
+		createHash("sha256")
+			.update(
+				JSON.stringify([notice.key, notice.at, notice.text, notice.expiresAt]),
+			)
+			.digest("hex")
+	);
+}
+
+function transferOrdinaryNotice(session, notice, issue, dir, now) {
+	const path = noticePath(dir, session);
+	ensureDir(join(dir, "notices"));
+	return withLock(dir, `notices-${session}`, () => {
+		const claim = owner(issue, { dir });
+		const period = claim?.session === session && ownershipStamp(claim);
+		if (!period) return false;
+		const inbox = readInbox(dir, session, { locked: true });
+		const receipts = Object.fromEntries(
+			currentTransferEntries(session, dir, now),
+		);
+		const version = ordinaryNoticeVersion(notice);
+		const receipt = transferReceipt(
+			issue,
+			period,
+			`notify:${notice.key}:${version}`,
+		);
+		if (
+			receipts[receipt] ||
+			receipts[directNoticeReceipt(issue, period, notice.key)]
+		)
+			return true;
+		const pending = inbox.notices.find(
+			(entry) => entry.key === notice.key && current(now)(entry),
+		);
+		// Without publication evidence an older checkout may have left an
+		// unread version here. Keep both sources until there is a proven order.
+		if (pending && ordinaryNoticeVersion(pending) !== version) return false;
+		if (!pending) appendNotice(inbox, notice, now);
+		receipts[receipt] =
+			notice.expiresAt ??
+			utcNow(new Date(now.getTime() + NOTIFY_MAX_TTL_HOURS * 3_600_000));
+		stageTransferEntries(session, dir, receipts);
+		commitPreparedInbox(
+			dir,
+			session,
+			`${JSON.stringify(inbox.notices, null, 2)}\n`,
+			"transfer",
+		);
+		return true;
+	});
+}
+
 // A transfer is publication to the successor, independent of when they take it.
 function stageNoticeTransfer(session, dir, notice, issues, now) {
 	const receipts = Object.fromEntries(
@@ -2169,15 +2262,7 @@ function stageNoticeTransfer(session, dir, notice, issues, now) {
 			changed = true;
 		}
 	}
-	if (changed) {
-		const path = transferredPath(dir, session);
-		ensureDir(join(dir, "notice-transfers"));
-		writeAtomic(
-			path,
-			`${JSON.stringify(receipts, null, 2)}\n`,
-			takeStage(path),
-		);
-	}
+	if (changed) stageTransferEntries(session, dir, receipts);
 	return changed;
 }
 
@@ -2209,11 +2294,29 @@ function liveDeliveryIssues(notice, now) {
 	);
 }
 
-export function pendingScopedHandoff(notice, session, owners, now) {
-	if (!scopedDeliveryNotice(notice)) return [];
-	return liveDeliveryIssues(notice, now).filter(
-		(issue) => owners[issue]?.session && owners[issue].session !== session,
+function transferableEventCheck(notice) {
+	return (
+		notice.state === "check" &&
+		Boolean(notice.eventCheckId || notice.eventTransfer)
 	);
+}
+
+export function pendingScopedHandoff(notice, session, owners, now) {
+	const ordinary = ordinaryNoticeIssue(notice);
+	if (
+		!scopedDeliveryNotice(notice) &&
+		!ordinary &&
+		!transferableEventCheck(notice)
+	)
+		return [];
+	return liveDeliveryIssues(notice, now).filter((issue) => {
+		const successor = owners[issue]?.session;
+		return (
+			successor &&
+			successor !== session &&
+			(!ordinary || !notice.key.startsWith(`notify|${successor}|`))
+		);
+	});
 }
 
 // A failed move leaves the unread source in place. The regular patrol can
@@ -2571,6 +2674,12 @@ export function moveNotices(
 					}
 					continue;
 				}
+				const ordinaryIssue = ordinaryNoticeIssue(item);
+				if (ordinaryIssue) {
+					if (transferOrdinaryNotice(session, item, ordinaryIssue, dir, now))
+						handed.add(item);
+					continue;
+				}
 				const { key, state, text, expiresAt } = item;
 				if (scopedDeliveryNotice(item)) {
 					const currentOwners = readOwners({ dir });
@@ -2628,6 +2737,8 @@ export function moveNotices(
 							? [deliveryNoticeWithIssues(item, waiting)]
 							: [];
 					}
+					if (ordinaryNoticeIssue(item) && about(item))
+						return handed.has(item) ? [] : [item];
 					if (
 						about(item) &&
 						item.issues.every((issue) => issues.includes(issue)) &&
@@ -2642,7 +2753,7 @@ export function moveNotices(
 						),
 					];
 				})
-			: [];
+			: unread.filter((item) => ordinaryNoticeIssue(item) && !handed.has(item));
 		for (const check of inbox.eventChecks) {
 			for (const issue of check.issues)
 				if (!issues || issues.includes(issue)) delete check.owners[issue];
@@ -2853,13 +2964,22 @@ export function takeNotices(
 		const active = activeInboxEntries(inbox, session, dir, now);
 		const unread = active.map(({ notice }) => notice);
 		const delivered = new Map(active.map(({ raw, notice }) => [raw, notice]));
+		let owners;
 		const remaining = inbox.notices.flatMap((raw) => {
-			if (!scopedDeliveryNotice(raw)) return [];
-			const taken = delivered.get(raw)?.issues ?? [];
-			const issues = liveDeliveryIssues(raw, now).filter(
-				(issue) => !taken.includes(issue),
-			);
-			return issues.length ? [deliveryNoticeWithIssues(raw, issues)] : [];
+			if (scopedDeliveryNotice(raw)) {
+				const taken = delivered.get(raw)?.issues ?? [];
+				const issues = liveDeliveryIssues(raw, now).filter(
+					(issue) => !taken.includes(issue),
+				);
+				return issues.length ? [deliveryNoticeWithIssues(raw, issues)] : [];
+			}
+			if (!ordinaryNoticeIssue(raw) && !transferableEventCheck(raw)) return [];
+			owners ??= readOwners({ dir });
+			const pending = pendingScopedHandoff(raw, session, owners, now);
+			if (!pending.length) return [];
+			return transferableEventCheck(raw)
+				? [eventNoticeWithIssues(raw, pending)]
+				: [raw];
 		});
 		if (inbox.notices.length > 0)
 			commitNoticeTake(inbox, remaining, unread, session, dir, now);

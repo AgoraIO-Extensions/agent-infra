@@ -15,6 +15,7 @@ import { wakeNotices } from "../scripts/dev-agents/patrol.mjs";
 import {
 	addNotice,
 	consumeWake,
+	moveNotices,
 	openBlocker,
 	own,
 	peekNotices,
@@ -1825,4 +1826,198 @@ test("outside the resolution window a reopened wait withdraws its old unread sha
 	});
 	await h.round(at(25));
 	assert.ok(!h.notices(OWNER).some(({ key }) => key === "resolved-shared"));
+});
+
+test("handoff retry respects ordinary notice publication and correction evidence", async (t) => {
+	for (const [failedAt, correction] of [
+		["source", "old received"],
+		["source", "correction unread"],
+		["target", "correction unread"],
+		["target", "correction received"],
+		["target", "no evidence"],
+		["none", "old received"],
+	]) {
+		await t.test(`${failedAt}: ${correction}`, async (t) => {
+			const h = setup(t);
+			h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+			const now = new Date(Math.floor(h.now.getTime() / 1000) * 1000);
+			const at = (ms) => new Date(now.getTime() + ms);
+			const topic = "notify|33333333-3333-4333-8333-333333333333|#42|topic";
+			const notify = (session, text, key = topic) =>
+				addNotice(
+					session,
+					{ key, state: "notify", text, issues: [42] },
+					{ dir: h.dir, now: at(300) },
+				);
+			h.wait("shared", 42);
+			h.wait("shared", 43);
+			if (correction === "no evidence")
+				openBlocker("independent-event", {
+					agent: "main",
+					issue: 42,
+					wait: "event",
+					conclusion: "等待样本",
+					checkAt: now.toISOString(),
+					dir: h.dir,
+					now,
+				});
+			await h.round(at(0));
+			notify(OWNER, "old");
+			if (correction === "no evidence")
+				notify(OWNER, "independent topic", topic.replace(/topic$/, "separate"));
+
+			h.world.issues[42] = issue(OWNER, OTHER);
+			const blocker = join(
+				h.dir,
+				"notices",
+				`${failedAt === "source" ? OWNER : OTHER}.json.${process.pid}.tmp`,
+			);
+			if (failedAt !== "none") mkdirSync(blocker);
+			const transfer = own(42, OTHER, {
+				dir: h.dir,
+				now: at(400),
+				force: true,
+			});
+			assert.equal(Boolean(transfer.moveError), failedAt !== "none");
+			if (failedAt === "target") rmSync(blocker, { recursive: true });
+
+			const turn = "44444444-4444-4444-8444-444444444444";
+			const receive = (receipt) =>
+				toolInbox(OTHER, turn, {
+					dir: h.dir,
+					now: at(800),
+					receive: true,
+					receipt,
+				});
+			if (correction.startsWith("correction")) notify(OTHER, "correction");
+			if (correction.endsWith("received")) {
+				const preview = receive();
+				const inner = preview.match(/中间回执 ([0-9a-f]+)/)?.[1];
+				const tail = preview.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+				assert.ok(inner && tail);
+				receive(`${inner} ${tail}`);
+				assert.deepEqual(h.notices(OTHER), []);
+			}
+			if (failedAt === "source") rmSync(blocker, { recursive: true });
+			await h.round(at(900));
+			const unread = takeNotices(OTHER, { dir: h.dir, now: at(950) });
+			assert.deepEqual(
+				unread.filter(({ key }) => key === topic).map(({ text }) => text),
+				correction === "correction unread"
+					? ["correction"]
+					: correction === "no evidence"
+						? ["old"]
+						: [],
+			);
+			assert.deepEqual(
+				h.notices(OWNER).find(({ key }) => key === "resolved-shared")?.issues,
+				[43],
+			);
+			if (correction === "no evidence") {
+				assert.ok(unread.some(({ text }) => text === "independent topic"));
+				assert.ok(unread.some(({ key }) => key.startsWith("event-transfer-")));
+			}
+		});
+	}
+});
+
+test("a complete scoped handoff leaves unrelated ordinary unread notices once", async (t) => {
+	const h = setup(t);
+	h.wait("solo", 42);
+	await h.round(h.now);
+	const topic = "notify|33333333-3333-4333-8333-333333333333|#43|other";
+	addNotice(
+		OWNER,
+		{ key: topic, state: "notify", text: "other issue", issues: [43] },
+		{ dir: h.dir, now: h.now },
+	);
+	const now = new Date(h.now.getTime() + 1000);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	assert.equal(own(42, OTHER, { dir: h.dir, now, force: true }).moved, 1);
+	assert.deepEqual(
+		h.notices(OWNER).map(({ key }) => key),
+		[topic],
+	);
+});
+
+test("Stop at the prior owner preserves ordinary unread work from a failed handoff", async (t) => {
+	for (const obstruction of ["target", "source"]) {
+		await t.test(obstruction, async (t) => {
+			const h = setup(t);
+			h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+			h.wait("shared", 42);
+			h.wait("shared", 43);
+			openBlocker("independent-natural-event", {
+				agent: "main",
+				issue: 42,
+				wait: "event",
+				conclusion: "等待复查样本",
+				checkAt: h.now.toISOString(),
+				dir: h.dir,
+				now: h.now,
+			});
+			await h.round(h.now);
+			const key = "notify|33333333-3333-4333-8333-333333333333|#42|topic";
+			addNotice(
+				OWNER,
+				{ key, state: "notify", text: "old", issues: [42] },
+				{ dir: h.dir, now: h.now },
+			);
+			const at = (ms) => new Date(h.now.getTime() + ms);
+			h.world.issues[42] = issue(OWNER, OTHER);
+			const path = join(
+				h.dir,
+				"notices",
+				`${obstruction === "source" ? OWNER : OTHER}.json.${process.pid}.tmp`,
+			);
+			mkdirSync(path);
+			assert.ok(
+				own(42, OTHER, { dir: h.dir, now: at(500), force: true }).moveError,
+			);
+			rmSync(path, { recursive: true });
+			const before = takeNotices(OWNER, {
+				dir: h.dir,
+				now: at(700),
+				ending: true,
+			});
+			assert.ok(!before.some((notice) => notice.key === key));
+			assert.ok(h.notices(OWNER).some((notice) => notice.key === key));
+			assert.ok(
+				h
+					.notices(OWNER)
+					.some((notice) => notice.key === "check-independent-natural-event"),
+			);
+			await h.round(at(1000));
+			const after = takeNotices(OTHER, {
+				dir: h.dir,
+				now: at(1200),
+				ending: true,
+			});
+			assert.deepEqual(
+				after.filter((notice) => notice.key === key).map(({ text }) => text),
+				["old"],
+			);
+			assert.ok(after.some(({ key }) => key.startsWith("event-transfer-")));
+			assert.ok(!h.notices(OWNER).some((notice) => notice.key === key));
+		});
+	}
+});
+
+test("the successor's own handoff message remains for the prior owner", (t) => {
+	const h = setup(t);
+	const key = `notify|${OTHER}|#42|handoff`;
+	addNotice(
+		OWNER,
+		{ key, state: "notify", text: "handoff", issues: [42] },
+		{ dir: h.dir, now: h.now },
+	);
+	const now = new Date(h.now.getTime() + 1000);
+	assert.equal(own(42, OTHER, { dir: h.dir, now, force: true }).moved, 0);
+	assert.equal(moveNotices(OWNER, [OTHER], { dir: h.dir, now }), 0);
+	assert.deepEqual(h.notices(OTHER), []);
+	const inbox = takeNotices(OWNER, { dir: h.dir, now, ending: true });
+	assert.deepEqual(
+		inbox.map(({ text }) => text),
+		["handoff"],
+	);
 });
