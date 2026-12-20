@@ -72,6 +72,8 @@ export function configurePaseoCodex(
 		cursorPrefix: "codex",
 		nativeCommandSourceVersion: "0.153.0",
 		prepareSession: async (session, startup) => {
+			const scopedSkill = Boolean(session.paseoCodexSkill && !options.textOnly);
+			const textOnly = scopedSkill || options.textOnly;
 			let submission:
 				| {
 						session: typeof session;
@@ -106,7 +108,7 @@ export function configurePaseoCodex(
 					},
 				],
 				{
-					officialLane: options.textOnly ? "text-only" : true,
+					officialLane: textOnly ? "text-only" : true,
 					hasSubmittedExecution: () => submission !== undefined,
 					beforeRequest: async (context, signal) => {
 						const original = submission;
@@ -204,7 +206,7 @@ export function configurePaseoCodex(
 			);
 			const reference = session.connectionReference;
 			const selected =
-				options.deploymentSkillScope && reference && !options.textOnly
+				options.deploymentSkillScope && reference && !textOnly
 					? await openPublishedDeploymentSkills({
 							root: piDeploymentFiles,
 							scope: options.deploymentSkillScope,
@@ -233,12 +235,15 @@ export function configurePaseoCodex(
 								},
 							}
 						: {}),
-					textOnly: options.textOnly,
+					textOnly,
 					model,
 					levels: option.reasoningLevels,
 					endpoint: access.endpoint,
 					proxyToken: access.credential,
 				},
+				...(scopedSkill && {
+					decorate: (native) => ({ ...native, compactRequiresReopen: true }),
+				}),
 				nativeOptions: (transport) => ({
 					...(session.executionId
 						? {

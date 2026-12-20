@@ -1804,6 +1804,7 @@ it("restores the original Codex thread after busy and failed compact selection a
 
 it.each([
 	"codex",
+	"codex-after-scoped-skill",
 	"codex-missing-terminal",
 	"claude-expired",
 	"claude-sent",
@@ -1859,6 +1860,8 @@ it.each([
 							],
 						}),
 						compact,
+						...(scenario === "codex-after-scoped-skill" &&
+							opened.length === 1 && { compactRequiresReopen: true as const }),
 						cancel: async () => {
 							finish.resolve();
 						},
@@ -1941,7 +1944,8 @@ it.each([
 				},
 				selection: {
 					schemaVersion: 1,
-					modelOptionId: "secondary",
+					modelOptionId:
+						scenario === "codex-after-scoped-skill" ? "primary" : "secondary",
 					reasoningLevel: "high",
 				},
 			});

@@ -98,7 +98,7 @@ export function parsePaseoPodPermit(
 		(permit.paseoFixedSkillSource &&
 			(!permit.stdioCandidate ||
 				(template === "claude" && permit.browser) ||
-				(template === "codex" && (!permit.textOnly || permit.codexSkills)) ||
+				(template === "codex" && permit.codexSkills) ||
 				permit.piSkills ||
 				permit.openCodeSkills)) ||
 		(permit.stdioCandidate &&
@@ -978,6 +978,8 @@ export async function runPaseoPodCompanion(
 				const parent = await directory(
 					join(await directory(join(home, ".agents")), "skills"),
 				);
+				if ((await readdir(parent)).some((name) => name !== fixedSkill.name))
+					throw failure();
 				const link = join(parent, fixedSkill.name);
 				const previous = await lstat(link).catch(
 					(error: NodeJS.ErrnoException) => {

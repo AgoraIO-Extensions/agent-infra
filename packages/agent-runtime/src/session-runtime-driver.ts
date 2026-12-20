@@ -395,6 +395,8 @@ export interface NativeSession {
 	executeNativeCommand?(
 		command: RuntimeNativeCommandCommandV1,
 	): Promise<{ stopReason: string; checkpoint?: string }>;
+	/** This handle has execution-specific restrictions. Reopen the same native session for compaction. */
+	readonly compactRequiresReopen?: true;
 	compact?(
 		session: NativeSessionOptions,
 		authority: RuntimeNativeMetadataReadContextV1,
@@ -3305,6 +3307,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							};
 							if (
 								this.options.cursorPrefix === "claude" ||
+								handle.native.compactRequiresReopen ||
 								JSON.stringify(handle.selection) !==
 									JSON.stringify(command.selection)
 							) {
