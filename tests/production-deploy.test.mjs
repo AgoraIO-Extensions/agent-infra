@@ -14910,7 +14910,7 @@ event("network " + process.env.ACK_NETWORK_MOUNTS_DIRECTION);`,
 artifact();
 if (process.argv.includes("--approval-file")) {
   event("write approval");
-  const approval = JSON.parse(readFileSync(process.argv.at(-1), "utf8"));
+  const approval = JSON.parse(readFileSync(process.argv[process.argv.indexOf("--approval-file") + 1], "utf8"));
   const reasons = process.env.TEST_ORDINARY_APPROVAL ? ["active-executions"] : [];
   if (approval.currentRevision !== 112 || JSON.stringify(approval.approvalReasons) !== JSON.stringify(reasons) ||
       process.env.TEST_WRITE_FAILURE === "approval") process.exit(21);
@@ -15475,6 +15475,241 @@ fi`,
 			});
 		}
 	}
+});
+
+test("#5069 ordinary Apply runs protected current and retained preflight on verified copies", (t) => {
+	const h = harness({
+		acceptance: true,
+		logStorage: true,
+		liveVersion: "v1.2.3",
+		appSource: { productionRenderer: true },
+		preflightReady: false,
+		retainedReady: false,
+	});
+	t.after(h.cleanup);
+	const root = configureSelectedProductionRender(h);
+	const consumer = join(root, "deploy.sh");
+	writeFileSync(
+		consumer,
+		readFileSync(consumer, "utf8").replace(
+			"#!/usr/bin/env bash\n",
+			() => `#!/usr/bin/env bash
+# agent-infra-production-values-contract: 1 verified-copy
+if [[ "$2" == preflight* ]]; then echo UNEXPECTED_PREFLIGHT_ENTRY >&2; exit 97; fi
+`,
+		),
+	);
+	const scoped = join(h.baseline, "release-config", defaultSourceSha, "api");
+	mkdirSync(scoped, { recursive: true });
+	writeFileSync(join(scoped, "template-validation-codex.json"), "{}");
+	const observed = stubSelectedProductionReads(h, root);
+	const trace = join(h.root, "pending-render-trace");
+	const stages = join(h.root, "measurement-stages");
+	const scripts = join(root, "scripts");
+	const prepend = (name, source) => {
+		const path = join(scripts, name);
+		writeFileSync(path, source + readFileSync(path, "utf8"));
+	};
+	const instrumentation = `
+import { appendFileSync as append, readFileSync as read, statSync as stat, fstatSync as fstat, existsSync as exists, writeFileSync as write } from "node:fs";
+import { createHash as hash } from "node:crypto";
+const probeArgs = process.argv.slice(2);
+const candidate = probeArgs[probeArgs.indexOf("--rendered") + 1];
+function observe(stage, manifest = candidate) {
+  if (process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply") return;
+  const bytes = read(manifest);
+  const row = [stage, manifest, hash("sha256").update(bytes).digest("hex"), stat(manifest).mode & 0o777];
+  append(${JSON.stringify(stages)}, JSON.stringify(row) + "\\n");
+}
+`;
+	writeFileSync(
+		join(scripts, "standard-template-registry-gate.mjs"),
+		`${instrumentation}
+observe("template registry", probeArgs[1]);`,
+	);
+	prepend(
+		"image-registry.mjs",
+		`${instrumentation}
+observe("images");`,
+	);
+	prepend(
+		"networkpolicy-gate.mjs",
+		`${instrumentation}
+if (probeArgs.includes("--rollout") && probeArgs[probeArgs.indexOf("--rollout") + 1] === "deploy") observe("network");`,
+	);
+	prepend(
+		"deploy-gate.mjs",
+		`${instrumentation}
+if (probeArgs.includes("--approval-file")) {
+  if (!probeArgs.includes("--preflight-pending")) process.exit(93);
+  observe("approval");
+  if (process.env.TEST_PREFLIGHT_REFUSAL === "approval") {
+    console.error("PREFLIGHT_APPROVAL_FIXTURE: private.example.invalid"); process.exit(21);
+  }
+}`,
+	);
+	writeFileSync(
+		join(scripts, "bootstrap-registry-pull.mjs"),
+		`${instrumentation}
+if (probeArgs.length !== 3 || !probeArgs[0].endsWith("/environments/prod/lane.json") || probeArgs[2] !== process.env.KUBECONFIG) process.exit(94);
+observe("bootstrap", probeArgs[1]);`,
+	);
+	prepend(
+		"template-preflight.mjs",
+		`${instrumentation}
+if (JSON.stringify(probeArgs) === JSON.stringify(["--env", "prod", ...(probeArgs.includes("--retained") ? ["--retained"] : []), "--rendered", candidate])) {
+  const retained = probeArgs.includes("--retained");
+  observe(retained ? "measure retained" : "measure current");
+  const artifact = (() => { try { return fstat(3).isFile(); } catch { return false; } })();
+  if (artifact || process.env.ACTIONS_RUNTIME_TOKEN ||
+      process.env.AGENT_INFRA_KUBECONFIG !== process.env.KUBECONFIG ||
+      !exists(process.env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE)) process.exit(95);
+  if (retained) {
+    console.error("PREFLIGHT_ATTEMPT_LIMIT_REACHED: private.example.invalid"); process.exit(2);
+  }
+  const top = new URL("../", import.meta.url);
+  if (!exists(new URL(".one-transient", top))) {
+    write(new URL(".one-transient", top), "");
+    console.error("TEMPLATE_REAL_MODEL_TIMEOUT: private.example.invalid"); process.exit(2);
+  }
+  write(new URL(".current", top), "");
+  process.exit(0);
+}`,
+	);
+	observed.inject(
+		"helm",
+		`
+if [[ ( "$1" == lint || "$1" == template ) && "$*" == *publicationAdminIngress=null* && "$*" == *values-environment.yaml* ]]; then
+  printf '%s\\n' "$@" >> ${JSON.stringify(trace)}
+fi
+`,
+	);
+	observed.clear();
+	seedLedger(h, otherRecord(productionPreflightCutoverBoundary));
+	const inputs = { DEPLOY_COMMAND: "deploy", TEST_ORDINARY_APPROVAL: "1" };
+	assert.equal(h.run("plan", inputs), 0, h.receipt().error);
+	assert.equal(h.receipt().preflight, "required");
+	assert.ok(!existsSync(stages));
+	const artifact = h.uploadAdministratorPlan();
+	const applyInputs = {
+		...deployApply,
+		...artifact,
+		APPROVAL_RESULT: "success",
+		PLANNED_REASONS: "active-executions",
+		TEST_ORDINARY_APPROVAL: "1",
+	};
+	assert.equal(
+		h.run("apply", { ...applyInputs, APPROVAL_RESULT: "failure" }),
+		1,
+		h.receipt().error,
+	);
+	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
+	assert.ok(!readFileSync(stages, "utf8").includes('"measure'));
+	assert.equal(
+		h.run("apply", { ...applyInputs, TEST_PREFLIGHT_REFUSAL: "approval" }),
+		1,
+		h.receipt().error,
+	);
+	assert.deepEqual(
+		h.receipt().steps.find((step) => step.name === "template preflight")
+			?.errorCodes,
+		["PREFLIGHT_APPROVAL_FIXTURE"],
+		`${h.receipt().error}\n${JSON.stringify(h.receipt().steps)}\n${readFileSync(stages, "utf8")}`,
+	);
+	assert.ok(!readFileSync(stages, "utf8").includes('"bootstrap'));
+	rmSync(stages);
+	rmSync(trace, { force: true });
+	// The fixture shares its runner directory across invocations.
+	rmSync(
+		join(h.env().RUNNER_TEMP, "deploy-executor", "preflight-protection.json"),
+	);
+	assert.equal(h.run("apply", applyInputs), 1, h.receipt().error);
+	assert.match(
+		h.receipt().error,
+		/DEPLOY_PREFLIGHT_ATTEMPT_LIMIT/u,
+		gunzipSync(
+			Buffer.from(h.logSecret().data["output.log.gz"], "base64"),
+		).toString(),
+	);
+	assert.doesNotMatch(statusPublicOutput(h), /private\.example\.invalid/u);
+	assert.ok(
+		!h.calls().some((call) => /^deploy\.sh prod preflight/u.test(call)),
+		h.calls(),
+	);
+	assert.deepEqual(
+		h
+			.receipt()
+			.steps.filter((step) =>
+				/^(?:retained capacity|template) preflight$/u.test(step.name),
+			)
+			.map((step) => [step.name, step.exitCode, step.errorCodes]),
+		[
+			["template preflight", 2, ["TEMPLATE_REAL_MODEL_TIMEOUT"]],
+			["template preflight", 0, []],
+			["retained capacity preflight", 2, ["PREFLIGHT_ATTEMPT_LIMIT_REACHED"]],
+		],
+	);
+	const byManifest = Map.groupBy(
+		readFileSync(stages, "utf8")
+			.trimEnd()
+			.split("\n")
+			.map((line) => JSON.parse(line)),
+		([, manifest]) => manifest,
+	);
+	const measured = [...byManifest.values()].filter((rows) =>
+		rows.some(([stage]) => stage.startsWith("measure")),
+	);
+	assert.deepEqual(
+		measured.map((rows) => rows.map(([stage]) => stage)),
+		[
+			[
+				"template registry",
+				"images",
+				"network",
+				"approval",
+				"bootstrap",
+				"measure current",
+			],
+			[
+				"template registry",
+				"images",
+				"network",
+				"approval",
+				"bootstrap",
+				"measure current",
+			],
+			[
+				"template registry",
+				"images",
+				"network",
+				"approval",
+				"bootstrap",
+				"measure retained",
+			],
+		],
+	);
+	for (const rows of measured) {
+		assert.equal(new Set(rows.map(([, , digest]) => digest)).size, 1);
+		assert.ok(
+			rows.every(([, path, , mode]) => mode === 0o600 && !existsSync(path)),
+		);
+	}
+	const args = readFileSync(trace, "utf8").trimEnd().split("\n");
+	const layers = args
+		.filter((_, index) => args[index - 1] === "-f")
+		.map((path) => path.split("/").at(-1));
+	assert.ok(layers.length >= 24);
+	for (let index = 0; index < layers.length; index += 8)
+		assert.deepEqual(layers.slice(index, index + 8), [
+			"values-environment.yaml",
+			"values-generic.yaml",
+			"values.json",
+			"values-worker.json",
+			"values-environment.yaml",
+			"values-generic.yaml",
+			"values.json",
+			"values-worker.json",
+		]);
 });
 
 test("#5045 production Plan passes the public selected render to cache and preflight", (t) => {
