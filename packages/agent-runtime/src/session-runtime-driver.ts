@@ -51,9 +51,9 @@ import type {
 	RuntimeExternalActionAuthorizationResult,
 	RuntimeModelCredentialResolver,
 	RuntimeModelDirectory,
-	RuntimeNativeCommandAuthorityV1,
 	RuntimeNativeCommandCommandV1,
 	RuntimeNativeCommandCommandV2,
+	RuntimeNativeInvocationAuthorityV1,
 	RuntimeNativeMetadataReadContextV1,
 	RuntimeNativeSkillBindingRequestV1,
 	RuntimeNativeSkillCommandV1,
@@ -248,7 +248,7 @@ export interface NativeSessionOptions {
 	/** An explicit Skill selection created by the Host under the original Invocation. */
 	readonly paseoCodexSkill?: {
 		readonly selection: import("./paseo-codex-compaction.js").PaseoCodexSkillSelection;
-		readonly authority: RuntimeNativeMetadataReadContextV1;
+		readonly authority: RuntimeNativeInvocationAuthorityV1;
 		readonly recordNativeAcceptance: (
 			binding: NonNullable<
 				Awaited<
@@ -400,7 +400,7 @@ export interface NativeSession {
 	readonly compactRequiresReopen?: true;
 	compact?(
 		session: NativeSessionOptions,
-		authority: RuntimeNativeCommandAuthorityV1,
+		authority: RuntimeNativeInvocationAuthorityV1,
 		onSubmit: () => void,
 		command?: RuntimeNativeCommandCommandV2,
 	): Promise<{ stopReason: string }>;
@@ -3197,7 +3197,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	private async executeNativeCommand(
 		file: DurableJsonFile<Session>,
 		command: RuntimeNativeCommandCommandV1 | RuntimeNativeCommandCommandV2,
-		authority?: RuntimeNativeCommandAuthorityV1,
+		authority?: RuntimeNativeInvocationAuthorityV1,
 	) {
 		const before = file.read();
 		const ref = before.binding.ref;

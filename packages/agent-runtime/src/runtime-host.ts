@@ -1802,6 +1802,15 @@ export class RuntimeHost {
 									...context,
 									nativeSkill: {
 										...read,
+										hasPreparedStop: () =>
+											!this.closed &&
+											this.options.store.hasPreparedPaseoStop(
+												"skill",
+												pinnedScope,
+												prepared.session.hostSessionRef,
+												read.nativeSessionRef,
+												revalidated.claims.authorizationRecordId,
+											),
 										assertOperationCurrent: () => {
 											this.requireLegacyHost();
 											this.options.store.checkRequestV3(
@@ -2152,10 +2161,12 @@ export class RuntimeHost {
 						revalidate: async () => assertBusiness(),
 						hasPreparedStop: () =>
 							!this.closed &&
-							store.hasPreparedNativeCommandStop(
+							store.hasPreparedPaseoStop(
+								"compact",
 								pinnedScope,
 								request.hostSessionRef,
 								nativeSessionRef,
+								reverified.claims.authorizationRecordId,
 							),
 					};
 					const dispatched = await this.dispatch(

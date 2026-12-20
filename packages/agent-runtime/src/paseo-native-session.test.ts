@@ -150,6 +150,7 @@ it.each([
 	["completed", true, "stop", true, "idle"],
 	["failed", true, "error", true, "idle"],
 	["interrupted", true, "aborted", true, "idle"],
+	["interrupted", true, "aborted", true, "prepared model loss"],
 	["completed", true, "stop", true, "slow text"],
 	["failed", true, "error", true, "sdk failure"],
 	["completed", true, undefined, true, "wrong turn"],
@@ -191,6 +192,7 @@ it.each([
 		const drain = Promise.withResolvers<void>();
 		const idlePage = Promise.withResolvers<void>();
 		const stopPage = Promise.withResolvers<void>();
+		const modelLoss = Promise.withResolvers<void>();
 		const invalidStopPage = stopped && stopReason === undefined;
 		const interruptExpected =
 			stopped &&
@@ -198,6 +200,7 @@ it.each([
 			(!stopPageState || stopPageState === "active");
 		let nextPageIsStop = false;
 		let terminalSent = false;
+		let preparedStop = false;
 		const cancelCodexModelTurn = vi.fn(() => drain.promise);
 		const close = vi.fn();
 		const revalidate = vi.fn();
@@ -236,6 +239,7 @@ it.each([
 						signal: AbortSignal.timeout(5_000),
 						assertCurrent: vi.fn(),
 						revalidate,
+						hasPreparedStop: () => preparedStop,
 					},
 					recordNativeAcceptance,
 				},
@@ -247,6 +251,7 @@ it.each([
 			beginModelExecution: () => () => {},
 			hasConfirmedModelTurn: () => true,
 			close: vi.fn(),
+			turnInterrupted: modelLoss.promise,
 			transport: {
 				ensureAgent: vi.fn(),
 				cancel,
@@ -357,6 +362,18 @@ it.each([
 				await vi.waitFor(() =>
 					expect(recordNativeAcceptance).toHaveBeenCalled(),
 				);
+				if (stopPageState === "prepared model loss") {
+					preparedStop = true;
+					terminalSent = true;
+					nativeTerminal.resolve(terminal);
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					const observing = native.isObservingCodexStop(executionId);
+					if (!observing) modelLoss.resolve();
+					expect(observing).toBe(true);
+					expect(native.isObservingCodexStop("other-execution")).toBe(false);
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+				}
 				nextPageIsStop = stopPageState !== undefined;
 				stopping = native.cancel();
 				void stopping.catch(() => {});
@@ -578,6 +595,8 @@ it.each([
 it.each([
 	["before ACK", "interrupted", "aborted"],
 	["send pending", "interrupted", "aborted"],
+	["slow send acknowledgement", "interrupted", "aborted"],
+	["failed send acknowledgement", "interrupted", undefined],
 	["after ACK", "interrupted", "aborted"],
 	["missing", undefined, undefined],
 	["RPC only", undefined, undefined],
@@ -589,6 +608,7 @@ it.each([
 	["prepared stop", "completed", "stop"],
 	["prepared stop", "failed", "error"],
 	["prepared stop", "interrupted", "aborted"],
+	["prepared stop with model loss", "interrupted", "aborted"],
 	["prepared stop after observation window", "interrupted", "aborted"],
 	["prepared stop with no dispatch", "completed", undefined],
 	["wrong epoch", "interrupted", undefined],
@@ -621,6 +641,7 @@ it.each([
 		const canceled = Promise.withResolvers<void>();
 		const ack = Promise.withResolvers<void>();
 		const sendAck = Promise.withResolvers<void>();
+		const modelLoss = Promise.withResolvers<void>();
 		const stopPage = Promise.withResolvers<void>();
 		const pendingTimeline = timing.startsWith("pending");
 		const cancelCodexModelTurn = vi.fn(async () => {
@@ -668,6 +689,7 @@ it.each([
 				};
 			},
 			close,
+			turnInterrupted: modelLoss.promise,
 			cancelCodexModelTurn,
 			beginModelExecution: (
 				_session: unknown,
@@ -716,7 +738,15 @@ it.each([
 					before();
 					submitted = true;
 					sent.resolve();
-					if (timing === "send pending") await sendAck.promise;
+					if (
+						timing === "send pending" ||
+						timing === "slow send acknowledgement" ||
+						timing === "failed send acknowledgement"
+					) {
+						await sendAck.promise;
+						if (timing === "failed send acknowledgement")
+							throw new Error("fixture failed SDK acknowledgement");
+					}
 				},
 				cancel,
 			},
@@ -789,6 +819,12 @@ it.each([
 					);
 					expect(options.markUnknown).not.toHaveBeenCalled();
 					expect(cancel).not.toHaveBeenCalled();
+					if (timing === "prepared stop with model loss") {
+						const observing = native.isObservingCodexStop(options.executionId);
+						if (!observing) modelLoss.resolve();
+						expect(observing).toBe(true);
+						expect(native.isObservingCodexStop("other-execution")).toBe(false);
+					}
 				}
 				const stopped = native.cancel();
 				void stopped.catch(() => {});
@@ -822,6 +858,11 @@ it.each([
 						sendAck.resolve();
 					}
 					ack.resolve();
+					if (timing.endsWith("send acknowledgement")) {
+						if (timing === "slow send acknowledgement")
+							await new Promise<void>((resolve) => setTimeout(resolve, 2350));
+						sendAck.resolve();
+					}
 					await stopped;
 				}
 			}

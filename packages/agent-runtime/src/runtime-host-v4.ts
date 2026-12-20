@@ -547,6 +547,16 @@ export class RuntimeHostV4 {
 							: {
 									nativeSkill: {
 										...read,
+										hasPreparedStop: () => {
+											this.options.assertOpen();
+											return this.options.store.hasPreparedPaseoStop(
+												"skill",
+												pinnedScope,
+												prepared.session.hostSessionRef,
+												read.nativeSessionRef,
+												claims.authorizationRecordId,
+											);
+										},
 										assertOperationCurrent: () => {
 											this.options.assertOpen();
 											this.options.store.checkRequestV3(

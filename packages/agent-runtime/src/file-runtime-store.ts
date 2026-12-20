@@ -2156,10 +2156,12 @@ export class FileRuntimeStore {
 			runtimeAuthorizationDenied("operation-business-expired");
 	}
 
-	hasPreparedNativeCommandStop(
+	hasPreparedPaseoStop(
+		effect: "compact" | "skill",
 		scope: RuntimePinnedExecutionKeyScopeV4,
 		hostSessionRef: string,
 		nativeSessionRef: string,
+		authorizationRecordId: string,
 	): boolean {
 		const state = this.file.read();
 		assertStoreState(state);
@@ -2175,16 +2177,18 @@ export class FileRuntimeStore {
 		const authority = session.executionAuthorities?.[scope.executionId];
 		if (
 			original?.command.schemaVersion !== 2 ||
-			original.command.kind !== "native-command" ||
-			original.command.capabilityName !== "compact" ||
+			(effect === "compact"
+				? original.command.kind !== "native-command" ||
+					original.command.capabilityName !== "compact"
+				: original.command.kind !== "submit-turn" ||
+					!original.command.nativeSkill) ||
 			original.command.nativeSessionRef !== nativeSessionRef ||
 			!isDeepStrictEqual(original.keyScopeV4, scope) ||
 			original.result?.outcome !== "accepted" ||
 			original.result.status !== "running" ||
 			authority?.stopped !== true ||
 			authority.control?.reason !== "stop" ||
-			authority.authorizationRecordId !==
-				original.command.authorizationRecordId ||
+			authority.authorizationRecordId !== authorizationRecordId ||
 			authority.executionDeliveryFence !== session.highestFences[original.scope]
 		)
 			return false;

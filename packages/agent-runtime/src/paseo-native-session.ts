@@ -107,8 +107,10 @@ type IdleCodexSkillTurn = {
 type CodexStop = {
 	binding?: CodexTurnBinding;
 	idleSkillTerminal?: PromiseWithResolvers<IdleCodexSkillTurn | undefined>;
-	controlStarted?: PromiseWithResolvers<void>;
+	controlStarted: PromiseWithResolvers<void>;
 	terminalObserved: PromiseWithResolvers<void>;
+	hasPreparedStop?(): boolean;
+	originalInterrupted?: boolean;
 	control?: {
 		binding: CodexTurnBinding | undefined;
 		drained: PromiseWithResolvers<void>;
@@ -119,6 +121,24 @@ type CodexStop = {
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 const codexStopObservationMs = 2_000;
 const codexNativeExecutionMs = 120_000;
+
+function hasPreparedCodexStop(stop: CodexStop): boolean {
+	try {
+		return stop.binding !== undefined && stop.hasPreparedStop?.() === true;
+	} catch {
+		return false;
+	}
+}
+
+async function awaitPreparedCodexStop(stop: CodexStop, signal: AbortSignal) {
+	if (!stop.control && hasPreparedCodexStop(stop)) {
+		await Promise.race([
+			stop.controlStarted.promise,
+			delay(codexNativeExecutionMs, undefined, { ref: false, signal }),
+		]);
+		if (!stop.control) throw unknown();
+	}
+}
 
 function readIdleCodexSkillTurn(
 	page: Awaited<ReturnType<PaseoTransport["timeline"]>>,
@@ -421,6 +441,8 @@ export async function openPaseoNativeSession({
 							controlStarted: Promise.withResolvers<void>(),
 							terminalObserved: Promise.withResolvers<void>(),
 							settled: Promise.withResolvers<void>(),
+							hasPreparedStop: () =>
+								!signal.aborted && authority.hasPreparedStop?.() === true,
 						};
 						const request = {
 							messageId: executionId,
@@ -442,6 +464,18 @@ export async function openPaseoNativeSession({
 							return binding;
 						});
 						void bound.catch(() => {});
+						const observedTerminal = Promise.all([
+							bound,
+							witness.terminal,
+						]).then(([binding, status]) => {
+							signal.throwIfAborted();
+							if (!binding || !status) throw unknown();
+							if (status === "interrupted")
+								codexStop.originalInterrupted = true;
+							codexStop.terminalObserved.resolve();
+							return status;
+						});
+						void observedTerminal.catch(() => {});
 						try {
 							await transport.send(id, executionId, request.text, () => {
 								assertCurrent();
@@ -456,29 +490,11 @@ export async function openPaseoNativeSession({
 								submitted = true;
 								onSubmit();
 							});
-							const [binding, status] = await Promise.all([
-								bound,
-								witness.terminal,
-							]);
+							const status = await observedTerminal;
 							signal.throwIfAborted();
-							if (!binding || !status) throw unknown();
 							// Stop revokes business authority. A matching terminal still settles
 							// the original operation through its already authorized control path.
-							codexStop.terminalObserved.resolve();
-							if (
-								!codexStop.control &&
-								codexStop.controlStarted &&
-								authority.hasPreparedStop?.()
-							) {
-								await Promise.race([
-									codexStop.controlStarted.promise,
-									delay(codexNativeExecutionMs, undefined, {
-										ref: false,
-										signal,
-									}),
-								]);
-								if (!codexStop.control) throw unknown();
-							}
+							await awaitPreparedCodexStop(codexStop, signal);
 							const control = codexStop.control;
 							if (control) await control.drained.promise;
 							else assertCurrent();
@@ -761,12 +777,13 @@ export async function openPaseoNativeSession({
 			return true;
 		},
 		isObservingCodexStop(executionId) {
-			return (
-				executionId !== undefined &&
-				(confirmedCodexStop === executionId ||
-					(active?.messageId === executionId &&
-						active.codexStop?.control?.binding !== undefined))
-			);
+			if (executionId === undefined) return false;
+			if (confirmedCodexStop === executionId) return true;
+			const stop = active?.messageId === executionId && active.codexStop;
+			if (!stop) return false;
+			return stop.control
+				? stop.control.binding !== undefined
+				: stop.originalInterrupted === true && hasPreparedCodexStop(stop);
 		},
 		async select(requested, effort) {
 			if (
@@ -984,6 +1001,7 @@ export async function openPaseoNativeSession({
 			lifetime.signal.throwIfAborted();
 			cancellation = undefined;
 			const codexStop: CodexStop | undefined = skill && {
+				controlStarted: Promise.withResolvers<void>(),
 				terminalObserved: Promise.withResolvers<void>(),
 				idleSkillTerminal: Promise.withResolvers<
 					IdleCodexSkillTurn | undefined
@@ -996,6 +1014,9 @@ export async function openPaseoNativeSession({
 			const observation = new AbortController();
 			const events = new EventTarget();
 			const signal = AbortSignal.any([lifetime.signal, observation.signal]);
+			if (codexStop)
+				codexStop.hasPreparedStop = () =>
+					!signal.aborted && skill?.authority.hasPreparedStop?.() === true;
 			const stopBeforeAcceptance = () => observation.abort();
 			fixedSkill?.authority.signal.addEventListener(
 				"abort",
@@ -1143,6 +1164,13 @@ export async function openPaseoNativeSession({
 					void witness.terminal.then((terminal) => {
 						if (!terminal) observation.abort();
 						else {
+							void binding.then(
+								(accepted) => {
+									if (accepted && !signal.aborted)
+										codexStop.terminalObserved.resolve();
+								},
+								() => {},
+							);
 							nativeSkillTerminal = terminal;
 							timelineChanged = true;
 							events.dispatchEvent(new Event("change"));
@@ -1363,6 +1391,8 @@ export async function openPaseoNativeSession({
 							codexStop.binding.thread,
 							turnId,
 						);
+						if (idle?.status === "idle" && status === "aborted")
+							codexStop.originalInterrupted = true;
 						codexStop.idleSkillTerminal?.resolve(
 							idle?.status === "error" && status !== "error" ? undefined : idle,
 						);
@@ -1454,6 +1484,8 @@ export async function openPaseoNativeSession({
 						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
+						if (codexStop?.originalInterrupted)
+							await awaitPreparedCodexStop(codexStop, signal);
 						if (codexStop?.control) {
 							await codexStop.control.drained.promise;
 							signal.throwIfAborted();
@@ -1543,7 +1575,7 @@ export async function openPaseoNativeSession({
 			};
 			if (stop && control) {
 				stop.control = control;
-				stop.controlStarted?.resolve();
+				stop.controlStarted.resolve();
 				void control.drained.promise.catch(() => {});
 			}
 			const isCompact = operation.text === "/compact";

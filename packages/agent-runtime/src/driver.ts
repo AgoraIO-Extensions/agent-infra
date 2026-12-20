@@ -98,7 +98,7 @@ export interface RuntimeNativeMetadataReadContextV1 {
 	readonly resumeForInvocation?: true;
 }
 
-export interface RuntimeNativeCommandAuthorityV1
+export interface RuntimeNativeInvocationAuthorityV1
 	extends RuntimeNativeMetadataReadContextV1 {
 	/** A durable, scoped Stop can only defer settlement of the original observation. */
 	hasPreparedStop?(): boolean;
@@ -309,8 +309,8 @@ export interface RuntimeDriverExecutionContextV1 {
 	};
 	readonly fileBridge?: RuntimeFileBridgePortV1;
 	/** Current Host authority for one native command execution. */
-	readonly nativeCommand?: RuntimeNativeCommandAuthorityV1;
-	readonly nativeSkill?: RuntimeNativeMetadataReadContextV1 & {
+	readonly nativeCommand?: RuntimeNativeInvocationAuthorityV1;
+	readonly nativeSkill?: RuntimeNativeInvocationAuthorityV1 & {
 		/** The original held execution can outlive the request that observed its native admission. */
 		assertOperationCurrent(): void;
 	};
