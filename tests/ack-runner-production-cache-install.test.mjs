@@ -163,7 +163,12 @@ const kinds = Object.fromEntries(
 	Object.entries(approved).map(([key, obj]) => [obj.kind, key]),
 );
 
-function harness(t, mode, history = historyNamespace) {
+function harness(
+	t,
+	mode,
+	history = historyNamespace,
+	grantResponse = "normal",
+) {
 	const chart = mkdtempSync(join(tmpdir(), "production-cache-installer-test-"));
 	t.after(() => rmSync(chart, { recursive: true, force: true }));
 	writeFileSync(
@@ -402,6 +407,11 @@ function harness(t, mode, history = historyNamespace) {
 					uid: installed.get("grant").metadata.uid,
 					resourceVersion: "42",
 				});
+				if (grantResponse === "changed-after-read") {
+					installed.get("grant").metadata.uid = "synthetic-replacement";
+					installed.get("grant").metadata.resourceVersion = "43";
+					return reject("synthetic precondition conflict");
+				}
 				if (mode === "withdraw-fails") return reject("synthetic conflict");
 				installed.delete("grant");
 				return result();
@@ -414,7 +424,34 @@ function harness(t, mode, history = historyNamespace) {
 			trace.push(`${verb}-${key}`);
 			const existing = installed.get(key);
 			assert.equal(verb, existing ? "replace" : "create");
-			assert.deepEqual(object, existing ? stored(key) : approved[key]);
+			const expected = existing ? stored(key) : approved[key];
+			if (key === "grant") {
+				const { annotations, ...metadata } = object.metadata;
+				assert.deepEqual({ ...object, metadata }, expected);
+				assert.match(
+					annotations?.["agent-infra.agora.io/cache-grant-attempt"],
+					/^[0-9a-f-]{36}$/u,
+				);
+				const actual = stored(key);
+				actual.metadata.annotations = annotations;
+				installed.set(key, actual);
+				if (grantResponse === "timeout")
+					throw new Error("fixture response timeout");
+				if (grantResponse === "failed")
+					return reject("fixture response failed");
+				if (grantResponse === "truncated") return result("{");
+				if (grantResponse === "empty" || grantResponse === "changed-after-read")
+					return json({});
+				if (grantResponse === "replacement") {
+					actual.metadata.uid = "synthetic-replacement";
+					actual.metadata.annotations = {
+						"agent-infra.agora.io/cache-grant-attempt": "other-attempt",
+					};
+					return json({});
+				}
+				return json(actual);
+			}
+			assert.deepEqual(object, expected);
 			installed.set(key, stored(key));
 			return json(installed.get(key));
 		},
@@ -548,4 +585,72 @@ test("only an exact policy denial and stable state permit the grant to survive",
 				);
 		});
 	}
+});
+
+test("reconciles lost grant responses with a named read and exact delete preconditions", async (t) => {
+	for (const mode of [
+		"uid-changed-after-grant",
+		"history-changed-after-grant",
+		"source-changed-after-grant",
+	]) {
+		for (const response of ["timeout", "failed", "truncated", "empty"]) {
+			await t.test(`${mode} / ${response}`, async (subtest) => {
+				const fixture = harness(subtest, mode, historyNamespace, response);
+				await assert.rejects(
+					installProductionImageCacheAccess(fixture.lane, fixture.io),
+					/(?:RUNNER_CACHE|RENDERER_SOURCE)_/u,
+				);
+				assert.equal(
+					fixture.installed.has("grant"),
+					false,
+					"the uncertain grant must be withdrawn",
+				);
+				const create = fixture.trace.lastIndexOf("create-grant");
+				assert.equal(
+					fixture.trace.filter((event) => event === "create-grant").length,
+					1,
+				);
+				assert.equal(fixture.trace[create + 1], "read-grant");
+				assert.equal(fixture.trace.at(-1), "withdraw-new");
+			});
+		}
+	}
+});
+
+test("a named read cannot link another attempt's replacement to this grant", async (t) => {
+	const fixture = harness(
+		t,
+		"uid-changed-after-grant",
+		historyNamespace,
+		"replacement",
+	);
+	await assert.rejects(
+		installProductionImageCacheAccess(fixture.lane, fixture.io),
+		/RUNNER_CACHE_/u,
+	);
+	assert.equal(
+		fixture.installed.get("grant").metadata.uid,
+		"synthetic-replacement",
+	);
+	assert.deepEqual(fixture.trace.slice(-2), ["create-grant", "read-grant"]);
+	assert.equal(fixture.trace.includes("withdraw-new"), false);
+});
+
+test("delete preconditions preserve a same-name replacement after the recovery read", async (t) => {
+	const fixture = harness(
+		t,
+		"uid-changed-after-grant",
+		historyNamespace,
+		"changed-after-read",
+	);
+	await assert.rejects(
+		installProductionImageCacheAccess(fixture.lane, fixture.io),
+		/RUNNER_CACHE_/u,
+	);
+	assert.equal(
+		fixture.installed.get("grant").metadata.uid,
+		"synthetic-replacement",
+	);
+	assert.ok(fixture.trace.includes("read-grant"));
+	assert.equal(fixture.trace.at(-1), "withdraw-new");
 });

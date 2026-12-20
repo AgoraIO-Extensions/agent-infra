@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { accessObjects, cacheContract, type CacheManifestObject, marker, release
 
 const dedicatedHistory = "agent-infra-helm-history";
 const owner = "production-release-caches";
+const grantAttempt = "agent-infra.agora.io/cache-grant-attempt";
 const configInvalid = "RUNNER_CACHE_TARGET_INVALID";
 const historyInvalid = "RUNNER_CACHE_HISTORY_INVALID";
 const targetChanged = "RUNNER_CACHE_INSTALLATION_CHANGED";
@@ -43,11 +45,14 @@ type LiveObject = {
 		uid?: string;
 		resourceVersion?: string;
 		labels?: Record<string, string>;
+		annotations?: Record<string, string>;
 		ownerReferences?: unknown[];
 	};
 	data?: unknown;
 	rules?: unknown;
 	spec?: unknown;
+	roleRef?: unknown;
+	subjects?: unknown;
 };
 
 function readJson<T>(text: string, error: string): T {
@@ -196,13 +201,38 @@ export async function installProductionImageCacheAccess(lane: Lane, io: Installe
 			"RUNNER_CACHE_INSTALLED_CONTRACT_INVALID");
 	}
 	await stable();
-	const installed = readJson<LiveObject>(
-		await kubectl(["create", "-f", "-", "-o", "json"], JSON.stringify(grant)), "RUNNER_CACHE_GRANT_INVALID",
-	);
+	const attempt = randomUUID();
+	const request = {
+		...grant,
+		metadata: { ...grant.metadata, annotations: { [grantAttempt]: attempt } },
+	};
+	const matchesAttempt = (object: LiveObject | undefined): object is LiveObject =>
+		owns(object, grant) && object?.metadata?.annotations?.[grantAttempt] === attempt &&
+		isDeepStrictEqual(object.roleRef, grant.roleRef) && isDeepStrictEqual(object.subjects, grant.subjects);
+	let installed: LiveObject | undefined;
 	try {
+		const response = readJson<LiveObject>(
+			await kubectl(["create", "-f", "-", "-o", "json"], JSON.stringify(request)), "RUNNER_CACHE_GRANT_INVALID",
+		);
+		assert(matchesAttempt(response), "RUNNER_CACHE_GRANT_INVALID");
+		preconditions(response, grant);
+		installed = response;
 		await stable();
 	} catch (cause) {
-		await withdraw(installed);
+		if (installed) {
+			await withdraw(installed);
+		} else {
+			// A failed or malformed response can follow a committed create. A named read
+			// reconciles only this attempt; the delete still fences UID and resourceVersion.
+			const observed = await live(grant);
+			if (matchesAttempt(observed)) {
+				try {
+					await stable();
+				} finally {
+					await withdraw(observed);
+				}
+			}
+		}
 		throw cause;
 	}
 

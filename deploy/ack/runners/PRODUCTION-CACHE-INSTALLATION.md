@@ -11,7 +11,8 @@ chart、工具和环境输入。Helm 命令只在选定的历史 namespace 使�
 
 撤销旧绑定前，回读并核对工作负载 namespace、历史和受保护渲染来源。撤销以绑定的 UID 和 resourceVersion 为前置条件。
 写入参数、准入和角色后，要求 API 返回本次摘要对应的拒绝，再读回完整授权合同。授予前后重新核对 namespace、历史和来源；
-授予后发现变化时，用新绑定的前置条件撤权。返回值仅包含 revision、缓存名及具名的集群读取权限。
+授予后发现变化时，用新绑定的前置条件撤权。每次创建都有唯一标记。响应异常时按名称读回该标记，
+确认属于本次写入后按读回的 UID 与 resourceVersion 撤权。返回值仅包含 revision、缓存名及具名的集群读取权限。
 
 ```sh
 node --test --test-reporter=tap tests/ack-runner-production-cache-install.test.mjs
