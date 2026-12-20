@@ -66,7 +66,7 @@ export function readRetainedCapacityResults(snapshot?: ResultSnapshot) {
 		try {
 			value = JSON.parse(input.toString("utf8"));
 		} catch {
-			throw new Error("CAPACITY_PROFILES_INVALID");
+			throw new SyntaxError("DEPLOYMENT_JSON_INVALID");
 		}
 		assert(record(value) && value.schemaVersion === 1 && Array.isArray(value.profiles), "CAPACITY_PROFILES_INVALID");
 		profiles = value.profiles;

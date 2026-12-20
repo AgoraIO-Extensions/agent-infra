@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { profileKey, unpack } from "../deploy/ack/preflight-results.ts";
+import { pack, profileKey, unpack } from "../deploy/ack/preflight-results.ts";
 import {
 	failureCode,
 	parseTemplateModelBindings,
@@ -151,6 +151,58 @@ function legacyArchive(
 	).toString("base64");
 	return unpack(encoded)[0];
 }
+
+test("distinguishes malformed retained profile JSON from invalid profiles without exposing the input", () => {
+	const canary = "SYNTHETIC_PRIVATE_PROFILE_TEXT";
+	const archive = legacyArchive();
+	assert.ok(archive);
+	for (const { document, code, syntaxError } of [
+		{
+			document: `{"profiles":[${canary}`,
+			code: "DEPLOYMENT_JSON_INVALID",
+			syntaxError: true,
+		},
+		{
+			document: JSON.stringify({ schemaVersion: 2, profiles: [], canary }),
+			code: "CAPACITY_PROFILES_INVALID",
+			syntaxError: false,
+		},
+		{
+			document: JSON.stringify({ schemaVersion: 1, profiles: { canary } }),
+			code: "CAPACITY_PROFILES_INVALID",
+			syntaxError: false,
+		},
+	]) {
+		const [snapshot] = unpack(
+			pack(
+				{
+					...archive,
+					files: {
+						...archive.files,
+						[profileKey]: Buffer.from(document).toString("base64"),
+					},
+				},
+				[],
+			),
+		);
+		assert.ok(snapshot);
+		assert.throws(
+			() => readRetainedCapacityResults(snapshot),
+			(error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.equal(error.message, code);
+				assert.equal(error instanceof SyntaxError, syntaxError);
+				assert.equal(error.cause, undefined);
+				assert.ok(!error.stack?.includes(canary));
+				assert.deepEqual(
+					stepErrorCodes(`template-preflight: ${error.message}`),
+					[code],
+				);
+				return true;
+			},
+		);
+	}
+});
 
 test("reuses a matching legacy profile and schedules only digests without valid capacity evidence", async () => {
 	const missing = {
