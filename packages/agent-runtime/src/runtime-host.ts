@@ -1798,7 +1798,24 @@ export class RuntimeHost {
 								prepared.session.hostSessionRef,
 								prepared.operation,
 								true,
-								context,
+								{
+									...context,
+									nativeSkill: {
+										...read,
+										assertOperationCurrent: () => {
+											this.requireLegacyHost();
+											this.options.store.checkRequestV3(
+												this.businessAuthorityForV5(revalidated.claims),
+											);
+											this.options.store.assertOperationAuthorityCurrent(
+												request.executionId,
+												request.executionId,
+												request.sessionGeneration,
+												now,
+											);
+										},
+									},
+								},
 							),
 					});
 					const result = RuntimeOperationResponseV5Schema.shape.result.parse(

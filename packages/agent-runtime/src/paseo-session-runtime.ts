@@ -1,3 +1,4 @@
+import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
 import type { PaseoTransport } from "./paseo-transport.js";
@@ -67,6 +68,7 @@ export function openPaseoSessionDriver(
 	template: ProviderTemplate,
 	profile: PaseoDriverProfile,
 	stdioCandidate?: { validUntil: number },
+	paseoFixedSkill?: PaseoFixedSkillInstallation,
 ) {
 	const {
 		prepareSession,
@@ -83,6 +85,7 @@ export function openPaseoSessionDriver(
 		workspaceRoot: piPodPaths.workspaces,
 		paseoCommandDiscovery: true,
 		paseoStdioCandidate: stdioCandidate !== undefined,
+		paseoFixedSkill,
 		// The companion binds the SDK process tree to the Host connection.
 		retireSession: retireOriginalNativeSession ?? (async () => {}),
 		completionStatus: (reason) => {
@@ -179,6 +182,9 @@ export function openPaseoSessionDriver(
 					...(stdioCandidate && { stdioCandidate: true }),
 					...(stdioCandidate &&
 						template === "codex" && { observeCodexCompaction: true }),
+					...(paseoFixedSkill && {
+						paseoPiSkillSource: paseoFixedSkill.sourceRevision,
+					}),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
@@ -202,6 +208,7 @@ export function openPaseoSessionDriver(
 					stdioCandidate: stdioCandidate !== undefined,
 					observeCodexCompaction: daemon.codexObservation?.compact,
 					observeCodexSkill: daemon.codexObservation?.skill,
+					observePiSkill: daemon.observePiSkill,
 					close,
 					exited:
 						template === "codex"

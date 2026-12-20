@@ -8,7 +8,68 @@ import {
 	type PaseoCodexSkillSelection,
 } from "./paseo-codex-compaction.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
+import { openPaseoPiSkillChannel } from "./paseo-pi-skill.js";
 import { PaseoTransportError } from "./paseo-transport.js";
+
+it("accepts only the ordered Pi Skill reply bound to the current native session", async () => {
+	const socket = new Socket();
+	const write = vi.spyOn(socket, "write").mockReturnValue(true);
+	const connect = openPaseoPiSkillChannel(socket);
+	const send = (frame: Record<string, unknown>) =>
+		socket.emit("data", Buffer.from(`${JSON.stringify(frame)}\n`));
+	try {
+		const signal = AbortSignal.timeout(3000);
+		const setup = connect(
+			"original-pi",
+			"format=bullets",
+			Date.now() + 3000,
+			signal,
+		);
+		const { token } = JSON.parse(String(write.mock.calls[0]?.[0]));
+		send({ type: "pi-skill-armed", token });
+		const witness = await setup;
+		send({ type: "pi-skill-sent", token });
+		await expect(witness.submitted).resolves.toBe(true);
+		send({
+			type: "pi-skill-accepted",
+			token,
+			nativeSessionId: "different-pi",
+			requestId: "old-request",
+		});
+		await expect(witness.acceptance).resolves.toBeUndefined();
+		witness.close();
+
+		const follow = connect(
+			"original-pi",
+			"format=brief",
+			Date.now() + 3000,
+			signal,
+		);
+		const next = JSON.parse(String(write.mock.lastCall?.[0])).token;
+		send({ type: "pi-skill-armed", token: next });
+		const reopened = await follow;
+		send({
+			type: "pi-skill-accepted",
+			token,
+			nativeSessionId: "original-pi",
+			requestId: "old-request",
+		});
+		send({ type: "pi-skill-sent", token: next });
+		send({
+			type: "pi-skill-accepted",
+			token: next,
+			nativeSessionId: "original-pi",
+			requestId: "new-request",
+		});
+		await expect(reopened.acceptance).resolves.toEqual({
+			nativeSessionId: "original-pi",
+			requestId: "new-request",
+		});
+		reopened.close();
+	} finally {
+		socket.destroy();
+	}
+});
 
 it("does not promote a late disarmed Skill receipt or close the original read-only connection", async () => {
 	const socket = new Socket();

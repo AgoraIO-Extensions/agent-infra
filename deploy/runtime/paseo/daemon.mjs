@@ -14,9 +14,10 @@ const lines = createInterface({ input: process.stdin });
 const input = lines[Symbol.asyncIterator]();
 const standby = process.argv[2] === "--claude-standby";
 const codexCandidate = process.argv[2] === "--codex-stdio";
+const piSkillCandidate = process.argv[2] === "--pi-skill-stdio";
 let retireOpenCode;
 try {
-	if (codexCandidate) {
+	if (codexCandidate || piSkillCandidate) {
 		if (process.execArgv.length !== 1 || process.execArgv[0] !== "--disable-sigusr1")
 			throw new Error();
 		const { protectPaseoStdioProcess } = await import("./stdio/protection.mjs");
@@ -27,6 +28,11 @@ try {
 	if (first.done) throw new Error();
 	const { password, ...binding } = JSON.parse(first.value);
 	if (codexCandidate !== (binding.stdioCandidate === true && binding.provider === "codex"))
+		throw new Error();
+	if (piSkillCandidate !== (binding.stdioCandidate === true && binding.provider === "pi" && binding.fixedSkill !== undefined) ||
+		(binding.fixedSkill !== undefined && (!piSkillCandidate ||
+			binding.fixedSkill?.name !== "skill:connection-result" ||
+			binding.fixedSkill.entryPath !== "/opt/agent-infra-paseo-skills/connection-result/SKILL.md")))
 		throw new Error();
 	if (binding.stdioCandidate === true) {
 		const installed = JSON.parse(await readFile(
@@ -58,6 +64,11 @@ try {
 			process.stdout.write(`${JSON.stringify(event)}\n`);
 		}, binding.workspace),
 	);
+	const piSkill = piSkillCandidate && await import("./stdio/pi-native-skill.mjs").then(
+		({ installPiCandidate }) => installPiCandidate(config, binding.fixedSkill, logger, (event) => {
+			process.stdout.write(`${JSON.stringify(event)}\n`);
+		}),
+	);
 	const daemon = await createPaseoDaemon(config, logger, {
 		lazyTerminalWorker: true,
 		// Paseo 0.17.4 loads built-ins even with pluginsEnabled disabled. The
@@ -68,18 +79,23 @@ try {
 	});
 	await daemon.start();
 	process.stdout.write("AGENT_INFRA_PASEO_READY\n");
-	if (observer) {
+	if (observer || piSkill) {
 		for await (const line of { [Symbol.asyncIterator]: () => input }) {
 			if (line.length > 512) throw new Error();
 			const command = JSON.parse(line);
-			if (command.type === "arm" && typeof command.token === "string" &&
+			if (observer && command.type === "arm" && typeof command.token === "string" &&
 				typeof command.thread === "string" && (command.skill === undefined || (
 					command.skill && Object.keys(command.skill).length === 3 &&
 					typeof command.skill.name === "string" && typeof command.skill.path === "string" &&
 					typeof command.skill.parameter === "string"
 				))) observer.arm(command);
-			else if (command.type === "disarm" && typeof command.token === "string")
+			else if (observer && command.type === "disarm" && typeof command.token === "string")
 				observer.disarm(command.token);
+			else if (piSkill && command.type === "arm-pi-skill" && typeof command.token === "string" &&
+				typeof command.nativeSessionId === "string" && typeof command.parameter === "string" &&
+				Number.isSafeInteger(command.expiresAt)) piSkill.arm(command);
+			else if (piSkill && command.type === "disarm-pi-skill" && typeof command.token === "string")
+				piSkill.disarm(command.token);
 			else throw new Error();
 		}
 	} else await input.next();

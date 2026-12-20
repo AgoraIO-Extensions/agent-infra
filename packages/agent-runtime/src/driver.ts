@@ -304,6 +304,10 @@ export interface RuntimeDriverExecutionContextV1 {
 	readonly fileBridge?: RuntimeFileBridgePortV1;
 	/** Current Host authority for one native command execution. */
 	readonly nativeCommand?: RuntimeNativeMetadataReadContextV1;
+	readonly nativeSkill?: RuntimeNativeMetadataReadContextV1 & {
+		/** The original held execution can outlive the request that observed its native admission. */
+		assertOperationCurrent(): void;
+	};
 	/** Deployment-owned Browser context; absent means Browser execution is unavailable. */
 	readonly browser?: RuntimeBrowserExecutionContextV1;
 }

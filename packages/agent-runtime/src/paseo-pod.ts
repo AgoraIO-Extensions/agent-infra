@@ -22,6 +22,7 @@ import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { PaseoStdioSourceCommitV1Schema } from "@agent-infra/contracts/runtime";
 import { z } from "zod";
 import { verifyClaudeInstallation } from "./claude-installation.js";
 import { verifyCodexPilotInstallation } from "./codex-installation.js";
@@ -32,6 +33,8 @@ import {
 import { spawnNativeProcess } from "./native-process.js";
 import { verifyOpenCodeInstallation } from "./opencode-installation.js";
 import { openPaseoCodexCompactionChannel } from "./paseo-codex-compaction.js";
+import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
+import { openPaseoPiSkillChannel } from "./paseo-pi-skill.js";
 import {
 	piDeploymentFiles,
 	piSkillFolderName,
@@ -57,6 +60,7 @@ const level = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const requestSchema = z.strictObject({
 	sessionRef: z.uuid(),
 	stdioCandidate: z.literal(true).optional(),
+	paseoPiSkillSource: PaseoStdioSourceCommitV1Schema.optional(),
 	model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/),
 	effort: level,
 	levels: z.array(level).min(1).max(5),
@@ -90,6 +94,8 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
+		(permit.paseoPiSkillSource &&
+			(!permit.stdioCandidate || template !== "pi" || permit.piSkills)) ||
 		(permit.stdioCandidate &&
 			template === "opencode" &&
 			(!permit.textOnly ||
@@ -459,6 +465,7 @@ async function connectIdleCompanion() {
 
 export async function openPiPodDaemon(input: {
 	stdioCandidate?: true;
+	paseoPiSkillSource?: string;
 	observeCodexCompaction?: true;
 	textOnly?: boolean;
 	browser?: PiPaseoBrowserPermit;
@@ -484,6 +491,9 @@ export async function openPiPodDaemon(input: {
 	const permit = requestSchema.parse({
 		sessionRef: input.sessionRef,
 		...(input.stdioCandidate && { stdioCandidate: true }),
+		...(input.paseoPiSkillSource && {
+			paseoPiSkillSource: input.paseoPiSkillSource,
+		}),
 		model: input.model,
 		effort: input.effort,
 		levels: input.levels,
@@ -538,6 +548,9 @@ export async function openPiPodDaemon(input: {
 		socket.write("S");
 		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
 		return {
+			...(permit.paseoPiSkillSource
+				? { observePiSkill: openPaseoPiSkillChannel(socket) }
+				: {}),
 			...(permit.stdioCandidate && input.observeCodexCompaction
 				? { codexObservation: openPaseoCodexCompactionChannel(socket) }
 				: {}),
@@ -876,6 +889,10 @@ export async function runPaseoPodCompanion(
 		let env: Record<string, string>;
 		const observeCodexCompaction =
 			permit.stdioCandidate && template === "codex";
+		const fixedPiSkill = permit.paseoPiSkillSource
+			? await verifyPaseoFixedSkill("pi", permit.paseoPiSkillSource)
+			: undefined;
+		const protectedChannel = observeCodexCompaction || fixedPiSkill;
 		if (pi) {
 			const { writePiConfiguration } = await import(
 				"./pi-launch-configuration.js"
@@ -886,7 +903,7 @@ export async function runPaseoPodCompanion(
 				permit.levels,
 				permit.effort,
 				endpoint,
-				false,
+				fixedPiSkill !== undefined,
 			);
 			provider = "pi";
 			const browser =
@@ -907,6 +924,7 @@ export async function runPaseoPodCompanion(
 					permit.piWorkspaceRead,
 					browser?.args,
 				)),
+				...(fixedPiSkill ? ["--skill", fixedPiSkill.entryPath] : []),
 			];
 			env = {
 				PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -1074,7 +1092,7 @@ export async function runPaseoPodCompanion(
 			};
 		} else throw failure();
 		if (socket.destroyed || socket.readableEnded) throw failure();
-		if (observeCodexCompaction) {
+		if (protectedChannel) {
 			if (!process.execArgv.includes("--disable-sigusr1")) throw failure();
 			const { protectPaseoStdioProcess } = createRequire(import.meta.url)(
 				"/opt/paseo/stdio/protection.mjs",
@@ -1100,9 +1118,10 @@ export async function runPaseoPodCompanion(
 				{
 					command: "/opt/paseo/bin/node",
 					args: [
-						...(observeCodexCompaction ? ["--disable-sigusr1"] : []),
+						...(protectedChannel ? ["--disable-sigusr1"] : []),
 						"/opt/paseo/daemon.mjs",
 						...(observeCodexCompaction ? ["--codex-stdio"] : []),
+						...(fixedPiSkill ? ["--pi-skill-stdio"] : []),
 					],
 					env: {
 						PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -1130,6 +1149,12 @@ export async function runPaseoPodCompanion(
 				`${JSON.stringify({
 					provider,
 					...(permit.stdioCandidate && { stdioCandidate: true }),
+					...(fixedPiSkill && {
+						fixedPiSkill: {
+							name: `skill:${fixedPiSkill.name}`,
+							entryPath: fixedPiSkill.entryPath,
+						},
+					}),
 					...((provider === "opencode" || observeCodexCompaction) && {
 						workspace: cwd,
 					}),
@@ -1149,7 +1174,7 @@ export async function runPaseoPodCompanion(
 			);
 			if ((await ready)[0] !== "AGENT_INFRA_PASEO_READY" || lost.signal.aborted)
 				throw failure();
-			if (observeCodexCompaction) {
+			if (protectedChannel) {
 				lines.on("line", (line) => {
 					if (Buffer.byteLength(line) > 1024 || !socket.write(`${line}\n`))
 						abort();
@@ -1163,7 +1188,7 @@ export async function runPaseoPodCompanion(
 			});
 		} finally {
 			const watchdog = setTimeout(() => process.exit(1), 5000);
-			if (observeCodexCompaction) socket.unpipe(native.child.stdin);
+			if (protectedChannel) socket.unpipe(native.child.stdin);
 			lines.close();
 			native.child.stdin.end();
 			await Promise.race([native.exited, delay(1500)]);

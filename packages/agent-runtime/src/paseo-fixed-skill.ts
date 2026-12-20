@@ -208,3 +208,7 @@ export async function verifyPaseoFixedSkill(
 		throw new Error("RUNTIME_PASEO_FIXED_SKILL_INVALID");
 	}
 }
+
+export type PaseoFixedSkillInstallation = Awaited<
+	ReturnType<typeof verifyPaseoFixedSkill>
+>;

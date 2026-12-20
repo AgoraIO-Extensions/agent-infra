@@ -144,10 +144,15 @@ export async function configurePaseoPi(
 					: {}),
 				piWorkspaceRead: workspaceRead,
 				piWorkspaceFiles: workspaceRead,
-				openRequest: (purpose) => {
+				openRequest: async (purpose) => {
 					if (modelFreeCommand) {
 						modelFreeCommand.attempted = true;
 						throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					}
+					if (session.paseoPiSkill) {
+						if (!(await session.paseoPiSkill.submitted))
+							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+						session.paseoPiSkill.authority.assertOperationCurrent();
 					}
 					return openModelRequest(purpose);
 				},

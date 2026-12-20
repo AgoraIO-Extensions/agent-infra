@@ -544,7 +544,23 @@ export class RuntimeHostV4 {
 						request.capabilityKind === "command" || prepared.created,
 						request.capabilityKind === "command"
 							? { nativeCommand: read }
-							: undefined,
+							: {
+									nativeSkill: {
+										...read,
+										assertOperationCurrent: () => {
+											this.options.assertOpen();
+											this.options.store.checkRequestV3(
+												businessAuthority(claims),
+											);
+											this.options.store.assertOperationAuthorityCurrent(
+												request.executionId,
+												request.executionId,
+												request.sessionGeneration,
+												now,
+											);
+										},
+									},
+								},
 					);
 					return RuntimeOperationResponseV4Schema.parse({
 						schemaVersion: 4,

@@ -8,7 +8,10 @@ import {
 	configurePaseoCodex,
 	type PaseoCodexRuntimeOptions,
 } from "./paseo-codex-runtime.js";
-import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
+import {
+	type PaseoFixedSkillInstallation,
+	verifyPaseoFixedSkill,
+} from "./paseo-fixed-skill.js";
 import {
 	openPaseoSessionDriver,
 	type PaseoDriverProfile,
@@ -54,11 +57,15 @@ export async function openPaseoRuntime(
 	options: PaseoRuntimeOptions,
 ) {
 	assertRegisteredProvider(template, "paseo-sdk-pod");
+	let fixedSkill: PaseoFixedSkillInstallation | undefined;
 	if (options.stdioCandidate !== undefined) {
 		const candidate = executableCandidate.safeParse(options.stdioCandidate);
 		if (!candidate.success || candidate.data.provider !== template)
 			throw new Error("RUNTIME_CONFIGURATION_INVALID");
-		await verifyPaseoFixedSkill(template, candidate.data.sourceCommit);
+		fixedSkill = await verifyPaseoFixedSkill(
+			template,
+			candidate.data.sourceCommit,
+		);
 	}
 	// A candidate requires its own verified explicit Skill source. Do not
 	// preload Skills from the original SDK path through a provider bootstrap.
@@ -69,5 +76,6 @@ export async function openPaseoRuntime(
 		template,
 		await profiles[template](profileOptions),
 		options.stdioCandidate,
+		template === "pi" ? fixedSkill : undefined,
 	);
 }
