@@ -747,8 +747,8 @@ test("cache-plan stops before collection on source or target mismatch and after 
 		["partial", "CACHE_NORMAL_ENUMERATION_UNAVAILABLE"],
 		["node-drift", "CACHE_NODE_IDENTITY_CHANGED"],
 		["cleanup-failure", "CACHE_COMMAND_FAILED"],
-		["config-drift", "CACHE_CONFIGURATION_NOT_FROZEN"],
 		["worker-rv-drift", "CACHE_WORKER_CHANGED"],
+		["config-drift", "CACHE_CONFIGURATION_NOT_FROZEN"],
 	]) {
 		const failure = run("p1", { scenario, extra: ["--diagnostics"] });
 		assert.equal(failure.status, 1, failure.stderr);
