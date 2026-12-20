@@ -1,3 +1,7 @@
+import {
+	type PaseoStdioCandidateIdentityV1,
+	PaseoStdioCandidateIdentityV1Schema,
+} from "@agent-infra/contracts/runtime";
 import { configurePaseoClaude } from "./claude-paseo.js";
 import { configurePaseoOpenCode } from "./opencode-paseo.js";
 import {
@@ -14,10 +18,16 @@ import {
 	type ProviderTemplate,
 } from "./provider-registry.js";
 
+const executableCandidate = PaseoStdioCandidateIdentityV1Schema.required({
+	sourceCommit: true,
+});
+
 type PaseoRuntimeOptions = PaseoPiRuntimeOptions &
 	Pick<PaseoCodexRuntimeOptions, "textOnly" | "authorizeModelAction"> & {
 		readonly executable?: string;
-		readonly stdioCandidate?: { validUntil: number };
+		readonly stdioCandidate?: PaseoStdioCandidateIdentityV1 & {
+			sourceCommit: string;
+		};
 		readonly workspaceScope?: string;
 	};
 
@@ -43,6 +53,11 @@ export async function openPaseoRuntime(
 	options: PaseoRuntimeOptions,
 ) {
 	assertRegisteredProvider(template, "paseo-sdk-pod");
+	if (options.stdioCandidate !== undefined) {
+		const candidate = executableCandidate.safeParse(options.stdioCandidate);
+		if (!candidate.success || candidate.data.provider !== template)
+			throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	}
 	// A candidate requires its own verified explicit Skill source. Do not
 	// preload Skills from the original SDK path through a provider bootstrap.
 	const profileOptions = options.stdioCandidate

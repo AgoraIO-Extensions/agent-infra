@@ -129,7 +129,12 @@ async function verifyTextOnlyPiSdk(candidate: boolean) {
 		const runtime = await openPaseoRuntime("pi", {
 			path: root,
 			...(candidate && {
-				stdioCandidate: { validUntil: Date.now() + 60_000 },
+				stdioCandidate: {
+					provider: "pi" as const,
+					sha256: "a".repeat(64),
+					validUntil: Date.now() + 60_000,
+					sourceCommit: "1".repeat(40),
+				},
 				deploymentSkillScope: "agent-a:conversation-a",
 			}),
 			configVersion: "c",

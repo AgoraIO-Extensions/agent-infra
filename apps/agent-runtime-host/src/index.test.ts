@@ -440,14 +440,20 @@ afterEach(async () => {
 });
 
 describe("RuntimeHost environment assembly", () => {
-	it.each([
-		["codex", "codex", "codex-paseo-driver"],
-		["claude", "claude", "claude-paseo-driver"],
-		["acp", "opencode", "acp-driver"],
-		["pi", "pi", "pi-driver"],
-	] as const)(
-		"opens the shared SDK runtime for %s and fails closed on startup",
-		async (binding, template, directory) => {
+	it.each(
+		(
+			[
+				["codex", "codex", "codex-paseo-driver"],
+				["claude", "claude", "claude-paseo-driver"],
+				["acp", "opencode", "acp-driver"],
+				["pi", "pi", "pi-driver"],
+			] as const
+		).flatMap((provider) =>
+			["legacy", "candidate"].map((path) => [path, ...provider] as const),
+		),
+	)(
+		"opens the %s SDK runtime for %s with its exact frozen binding and fails closed on startup",
+		async (path, binding, template, directory) => {
 			const { values } = await sessionExecutorFixture();
 			delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
 			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
@@ -460,12 +466,22 @@ describe("RuntimeHost environment assembly", () => {
 					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
 					"agent-a:conversation-a",
 				);
-			if (binding !== "codex") {
-				const configuration = JSON.parse(
-					values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
-				);
-				values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
-					...configuration,
+			const configuration = JSON.parse(
+				values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
+			);
+			const stdioCandidate =
+				path === "candidate"
+					? {
+							provider: template,
+							sha256: "a".repeat(64),
+							validUntil: Date.now() + 60_000,
+							sourceCommit: "123456789abcdef0123456789abcdef012345678",
+						}
+					: undefined;
+			values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
+				...configuration,
+				paseoStdioCandidate: stdioCandidate,
+				...(binding !== "codex" && {
 					modelOptions: [
 						{
 							...configuration.modelOptions[0],
@@ -473,8 +489,8 @@ describe("RuntimeHost environment assembly", () => {
 							authentication: binding === "claude" ? "bearer" : "api-key",
 						},
 					],
-				});
-			}
+				}),
+			});
 			const oldEntrypoints = [
 				runtimeAssemblyMocks.openCodexRuntimeDriver,
 				runtimeAssemblyMocks.openClaudeRuntimeDriver,
@@ -495,6 +511,10 @@ describe("RuntimeHost environment assembly", () => {
 					path: join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", directory),
 				}),
 			);
+			expect(
+				runtimeAssemblyMocks.openPaseoRuntime.mock.calls[0]?.[1]
+					?.stdioCandidate,
+			).toEqual(stdioCandidate);
 			for (const open of oldEntrypoints) expect(open).not.toHaveBeenCalled();
 		},
 	);

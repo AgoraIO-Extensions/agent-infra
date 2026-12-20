@@ -706,15 +706,13 @@ export async function assembleRuntimeHost(
 		(messagesConfiguration && "paseoStdioCandidate" in messagesConfiguration
 			? messagesConfiguration.paseoStdioCandidate
 			: undefined);
+	const sourceCommit = stdioCandidate?.sourceCommit;
 	if (
 		stdioCandidate &&
 		(!paseoSdk ||
 			!sessionScope ||
 			stdioCandidate.provider !== runtimeDriverBinding?.template ||
-			!("sourceCommit" in stdioCandidate) ||
-			typeof stdioCandidate.sourceCommit !== "string" ||
-			!/^[a-f0-9]{40}$/.test(stdioCandidate.sourceCommit) ||
-			stdioCandidate.sourceCommit === "0".repeat(40))
+			!sourceCommit)
 	)
 		runtimeConfigurationInvalid();
 	if (environment.AGENT_INFRA_RUNTIME_CONNECTION_PROFILE !== undefined)
@@ -1277,9 +1275,10 @@ export async function assembleRuntimeHost(
 			sdkTemplate && messagesConfiguration
 				? await openPaseoRuntime(sdkTemplate, {
 						...messagesConfiguration,
-						...(stdioCandidate && {
-							stdioCandidate: { validUntil: stdioCandidate.validUntil },
-						}),
+						...(stdioCandidate &&
+							sourceCommit && {
+								stdioCandidate: { ...stdioCandidate, sourceCommit },
+							}),
 						modelOptions: messagesRuntimeOptions ?? [],
 						authorizeInitialModelAction,
 						authorizeModelAction: authorizeExternalAction,
