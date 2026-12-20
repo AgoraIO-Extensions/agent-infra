@@ -52,6 +52,7 @@ import {
 	askProblems,
 	blockerExpired,
 	blockerResolutionEvent,
+	blockerResolutionText,
 	builtinBlocker,
 	codexHome,
 	codexQueue,
@@ -70,8 +71,11 @@ import {
 	moveNotices,
 	NOTIFY_TTL_HOURS,
 	noticeSessions,
+	ordinaryDeliveryBlocker,
+	ownershipStamp,
 	patrolHumanOccurrencesPath,
 	peekNotices,
+	pendingScopedHandoff,
 	personCheckSchedule,
 	personCheckText,
 	personReviewAt,
@@ -81,12 +85,17 @@ import {
 	readLeases,
 	readOwners,
 	readPatrolHumanOccurrences,
+	readTransferReceipts,
 	reconcileDeliveryNotice,
 	reconcileOwners,
+	resolutionFact,
+	retryScopedHandoffs,
+	scopedDeliveryNotice,
 	sessionBlocked,
 	sessionInTurn,
 	sessionStatus,
 	stateDir,
+	transferredResolution,
 	turnStartedSince,
 	UUID,
 	updateBlocker,
@@ -94,6 +103,7 @@ import {
 	validAsk,
 	WAIT_CONDITIONS,
 	waitingWakes,
+	waitsForPull,
 	wakeForNotices,
 	withLeases,
 	withLock,
@@ -699,8 +709,22 @@ export function wakeNotices(blockers, unclassified, options) {
 			(record) =>
 				record && record.status !== "resolved" && unclassifiedBlocker(record),
 		);
+	const transfers = new Map();
+	const transferReceipts = (session) => {
+		if (!options.dir) return new Set();
+		if (!transfers.has(session))
+			transfers.set(session, readTransferReceipts(session, options));
+		return transfers.get(session);
+	};
 	const notices = (woken, lastActive, fresh) => [
-		...resolutionNotices(blockers, { ...options, woken, lastActive, fresh }),
+		...resolutionNotices(blockers, {
+			...options,
+			groupPublications: options.woken,
+			transferReceipts,
+			woken,
+			lastActive,
+			fresh,
+		}),
 		...unclassifiedWakeups(pending, { ...options, woken }).map((item) => ({
 			...item,
 			kind: "unclassified",
@@ -722,8 +746,10 @@ export function wakeNotices(blockers, unclassified, options) {
 		due: notices(woken, options.lastActive, true),
 		personReviews,
 		live: live.map((item) => `${item.session}|${item.notice}`),
-		liveDelivery: live.filter((item) =>
-			item.notice.startsWith(DELIVERY_NOTICE_PREFIX),
+		liveDelivery: live.filter(
+			(item) =>
+				item.notice.startsWith(DELIVERY_NOTICE_PREFIX) ||
+				item.blockerResolution,
 		),
 	};
 }
@@ -751,16 +777,22 @@ function eventCheckStatus(
 		!blocker.waiting?.includes(issue) ||
 		owners[issue]?.session !== session ||
 		!Object.hasOwn(check.owners, issue) ||
-		check.owners[issue] !== (owners[issue].since ?? null) ||
 		(claim?.complete && claim.claim !== session) ||
-		claim?.open === false ||
-		Date.parse(claim?.claimedAt ?? "") > Date.parse(check.at)
+		claim?.open === false
 	)
+		return "unavailable";
+	const unread = check.pending.includes(issue);
+	if (check.owners[issue] !== ownershipStamp(owners[issue]))
+		return unread ? "unread" : "unavailable";
+	// Only a recovered receipt can extend the original claim boundary.
+	const received = check.received?.[issue];
+	const claimBoundary = (check.recovered?.[issue] && received) || check.at;
+	if (Date.parse(claim?.claimedAt ?? "") > Date.parse(claimBoundary))
 		return "unavailable";
 	if (check.reviewed?.[issue]) return "reviewed";
 	if (check.received?.[issue]) return "received";
 	if (Date.parse(check.expiresAt) <= now.getTime()) return "expired";
-	return check.pending.includes(issue) ? "unread" : "unavailable";
+	return unread ? "unread" : "unavailable";
 }
 
 function eventReviews(blockers, claims, { dir, now, stopped, enabled }) {
@@ -1177,57 +1209,45 @@ function wakeFinding({ waiting }, owners) {
 	};
 }
 
-// Isolated patrol resolutions retain their existing blocker notice. A delivery
-// notice groups distinct registrations for the same event and owner. Keep
-// recent grouped resolutions eligible when another matching wait resolves.
+// Group matching waits resolved together. An independent patrol resolution
+// keeps its blocker notice even when an earlier notice has the same event.
 function groupPatrolResolutions(
 	resolutions,
 	{ blockers = [], owners = {}, issueRead },
-	now,
 ) {
 	const events = new Map();
 	const records = new Map(blockers.map((record) => [record.key, record]));
-	const add = (record, event) => {
-		if (!event) return;
-		for (const issue of record.waiting ?? []) {
+	for (const { key, resolutionEvent } of resolutions) {
+		if (!resolutionEvent) continue;
+		for (const issue of records.get(key).waiting ?? []) {
 			const session = owners[issue]?.session;
 			if (!session) continue;
-			const key = `${session}|${event}`;
-			const group = events.get(key) ?? new Set();
-			group.add(record.key);
-			events.set(key, group);
+			const id = `${session}|${resolutionEvent}`;
+			const group = events.get(id) ?? new Set();
+			group.add(key);
+			events.set(id, group);
 		}
-	};
-	for (const record of blockers) {
-		if (
-			record.status === "resolved" &&
-			hoursSince(record.updatedAt, now) <= WAKE_WINDOW_HOURS
-		)
-			add(record, record.resolutionEvent);
 	}
-	for (const { key, resolutionEvent } of resolutions)
-		add(records.get(key), resolutionEvent);
 	const grouped = new Set(
 		[...events.values()]
 			.filter((group) => group.size > 1)
 			.flatMap((group) => [...group]),
 	);
 	return resolutions.map(({ resolutionEvent, ...resolution }) => {
-		const verifiedBlockerWait =
-			resolutionEvent?.startsWith("blocker:") &&
-			records.get(resolution.key)?.waiting?.some((issue) => {
+		if (!resolutionEvent) return resolution;
+		if (grouped.has(resolution.key)) return { ...resolution, resolutionEvent };
+		const record = records.get(resolution.key);
+		const verified =
+			waitingForDelivery(record, resolutionEvent) &&
+			record.waiting?.some((issue) => {
 				const read = issueRead?.(issue);
 				return (
 					read?.open && read.complete && read.claim === owners[issue]?.session
 				);
 			});
-		return {
-			...resolution,
-			...(resolutionEvent &&
-			(grouped.has(resolution.key) || verifiedBlockerWait)
-				? { resolutionEvent }
-				: {}),
-		};
+		return verified
+			? { ...resolution, resolutionEvent, resolutionNotice: "blocker" }
+			: resolution;
 	});
 }
 
@@ -1462,7 +1482,7 @@ export function evaluate(snapshot, now = new Date()) {
 	}
 	return {
 		findings,
-		resolutions: groupPatrolResolutions(resolutions, snapshot, now),
+		resolutions: groupPatrolResolutions(resolutions, snapshot),
 		evaluated: [...evaluated],
 		unsettled,
 		unclassified,
@@ -1606,8 +1626,10 @@ export function deliver(
 	const holds = new Set([...seen, ...kept]);
 	const scopes = new Set(evaluated);
 	const unsettledKeys = new Set(unsettled);
+	const owners = readOwners({ dir });
 	const gone = (session) => (item) =>
 		!String(item.key).includes("|") &&
+		pendingScopedHandoff(item, session, owners, now).length === 0 &&
 		!holds.has(`${session}|${item.key}`) &&
 		scopes.has(scopeOf(item.key)) &&
 		!unsettledKeys.has(item.key);
@@ -1702,24 +1724,33 @@ export function deliver(
 }
 
 // wakeups() is pure: for each blocker resolved within the window, one wake-up
-// per owner session of the still-open Issues that waited on it. Only Codex
-// sessions that still exist and have done nothing since the resolution are
-// woken: a session active since then already saw it, often because it
-// resolved the blocker itself. A resolution already woken is skipped.
+// per owner session of the still-open Issues that waited on it. Ordinary
+// notices keep the existing activity heuristic. Verified delivery results
+// use exact publication receipts in resolutionNotices.
 export function wakeups(
 	blockers,
-	{ owners, sessionStatus, lastActive = () => undefined, woken = {}, now },
+	{
+		owners,
+		sessionStatus,
+		lastActive = () => undefined,
+		woken = {},
+		now,
+		live = false,
+	},
 ) {
 	const due = [];
 	for (const record of blockers) {
 		if (record.status !== "resolved") continue;
 		const at = Date.parse(record.updatedAt ?? "");
-		if (!(now.getTime() - at <= WAKE_WINDOW_HOURS * 3_600_000)) continue;
+		// An issue published near the end of the trigger window may still
+		// have its own unread lifetime. The live pass never creates a notice.
+		const hours = WAKE_WINDOW_HOURS + (live ? NOTIFY_TTL_HOURS : 0);
+		if (!(now.getTime() - at <= hours * 3_600_000)) continue;
 		const issues = new Map();
 		for (const issue of record.waiting ?? []) {
 			const session = owners[issue]?.session;
 			if (!wakeable(session, sessionStatus)) continue;
-			if (lastActive(session) >= at) continue;
+			if (!record.resolutionEvent && lastActive(session) >= at) continue;
 			issues.set(session, [...(issues.get(session) ?? []), issue]);
 		}
 		for (const [session, waited] of issues) {
@@ -1733,26 +1764,70 @@ export function wakeups(
 				...(registration ? [registration] : []),
 				record.updatedAt,
 			].join("|");
-			if (woken[id]) continue;
+			if (!record.resolutionEvent && woken[id]) continue;
 			const conclusion = String(record.conclusion ?? "").slice(0, 200);
 			due.push({
 				id,
 				session,
 				key: record.key,
 				issues: waited,
-				text: `巡检：卡点 ${record.key} 已解除${conclusion ? `（${conclusion}）` : ""}。本会话负责的 ${issueList(waited)} 在等它。请按本会话当前 goal 继续推进；已在推进或不再需要就忽略本条。`,
+				text: blockerResolutionText(record.key, conclusion, waited),
 			});
 		}
 	}
 	return due;
 }
 
-const deliveryReceiptId = (session, event, issue) =>
-	`delivery|${session}|${event}|${issue}`;
+function deliveryReceiptId(record, event, owner, issue) {
+	// A publication covers this particular wait and ownership period. The
+	// event alone is shared by distinct registrations, including a re-open.
+	const version = createHash("sha256")
+		.update(
+			JSON.stringify([
+				record.key,
+				record.wait ?? null,
+				record.registration ?? [record.claimedAt, record.updatedAt],
+				ownershipStamp(owner),
+			]),
+		)
+		.digest("hex");
+	return `delivery|${owner.session}|${event}|${issue}|${version}`;
+}
 
-function deliveredIssue(woken, session, event, issue, now) {
-	const at = woken?.[deliveryReceiptId(session, event, issue)];
+function deliveryGroupId(record, event, owner, issue) {
+	return `delivery-group${deliveryReceiptId(record, event, owner, issue).slice("delivery".length)}`;
+}
+
+function deliveredIssue(woken, id, now) {
+	const at = woken?.[id];
 	return Boolean(at) && hoursSince(at, now) <= WAKE_WINDOW_HOURS;
+}
+
+function waitingForDelivery(record, event) {
+	if (record.status === "resolved" && record.resolutionEvent !== event)
+		return false;
+	const wait = record.wait;
+	if (event.startsWith("pr:"))
+		return waitsForPull(record, positiveNumber(event.slice(3)));
+	if (!ordinaryDeliveryBlocker(record)) return false;
+	if (wait.kind === "issue") return event === `issue:${wait.issue}`;
+	return wait.kind === "blocker" && event.startsWith(`blocker:${wait.key}:`);
+}
+
+function hasLegacyDeliveryReceipt(record, event, owner, issue, { woken, now }) {
+	const id = `delivery|${owner.session}|${event}|${issue}`;
+	// Old receipts name the action, recipient and Issue. Reuse one only
+	// when it also dates to this resolution and both relationships predate
+	// it. Old timestamps have second precision, so equality can't order a
+	// re-registration or handoff within that second.
+	const resolved = Date.parse(record.updatedAt);
+	return (
+		woken?.[id] === record.updatedAt &&
+		deliveredIssue(woken, id, now) &&
+		waitingForDelivery(record, event) &&
+		Date.parse(record.claimedAt) < resolved &&
+		Date.parse(owner.since) < resolved
+	);
 }
 
 // Several declared waits can be satisfied by one confirmed delivery event.
@@ -1760,7 +1835,7 @@ function deliveredIssue(woken, session, event, issue, now) {
 function resolutionNotices(blockers, options) {
 	const records = new Map(blockers.map((record) => [record.key, record]));
 	const notices = new Map();
-	for (const item of wakeups(blockers, options)) {
+	for (const item of wakeups(blockers, { ...options, live: !options.fresh })) {
 		const record = records.get(item.key);
 		const event = record.resolutionEvent;
 		// Skip new delivery to the session that resolved this event. Keep an
@@ -1772,35 +1847,123 @@ function resolutionNotices(blockers, options) {
 			record.eventResolution?.session === item.session
 		)
 			continue;
-		if (event) {
+		const fact = resolutionFact(record);
+		if (options.fresh && fact) {
+			const transfers = options.transferReceipts(item.session);
 			item.issues = item.issues.filter(
 				(issue) =>
-					(!options.deliveryOwner ||
-						options.deliveryOwner(issue, item.session, options.fresh)) &&
-					(!options.fresh ||
-						!deliveredIssue(
-							options.woken,
-							item.session,
-							event,
-							issue,
-							options.now,
-						)),
+					!transferredResolution(transfers, issue, options.owners[issue], fact),
 			);
 			if (!item.issues.length) continue;
 		}
-		const notice = event
+		const grouped =
+			event &&
+			(record.resolutionNotice !== "blocker" ||
+				item.issues.some((issue) =>
+					deliveredIssue(
+						options.groupPublications,
+						deliveryGroupId(record, event, options.owners[issue], issue),
+						options.now,
+					),
+				));
+		// Group membership is distinct from publication. It lets a known
+		// registration finish a partial group without covering an independent
+		// registration first declared in a later round.
+		const groupReceipts = [];
+		if (grouped && record.resolutionNotice !== "blocker") {
+			for (const candidate of options.deliveryWaits ?? blockers) {
+				if (
+					!candidate.registration ||
+					candidate.resolutionNotice === "blocker" ||
+					!waitingForDelivery(candidate, event)
+				)
+					continue;
+				for (const issue of candidate.waiting ?? []) {
+					const owner = options.owners[issue];
+					if (owner?.session === item.session)
+						groupReceipts.push(deliveryGroupId(candidate, event, owner, issue));
+				}
+			}
+		}
+		const receipts = {};
+		if (event) {
+			item.issues = item.issues.filter((issue) => {
+				if (
+					options.deliveryOwner &&
+					!options.deliveryOwner(issue, item.session, options.fresh)
+				)
+					return false;
+				const owner = options.owners[issue];
+				const receipt = deliveryReceiptId(record, event, owner, issue);
+				if (
+					options.fresh &&
+					(deliveredIssue(options.woken, receipt, options.now) ||
+						hasLegacyDeliveryReceipt(record, event, owner, issue, options))
+				)
+					return false;
+				// This verified Issue already receives the source fact. Include
+				// matching registrations known at publication, even if another
+				// Issue kept their shared wait from being resolved this round.
+				receipts[issue] = [receipt];
+				for (const candidate of options.deliveryWaits ?? blockers) {
+					if (
+						candidate === record ||
+						!candidate.registration ||
+						!candidate.waiting?.includes(issue) ||
+						!waitingForDelivery(candidate, event)
+					)
+						continue;
+					receipts[issue].push(
+						deliveryReceiptId(candidate, event, owner, issue),
+					);
+				}
+				return true;
+			});
+			if (!item.issues.length) continue;
+		}
+		const notice = grouped
 			? `${DELIVERY_NOTICE_PREFIX}${event}`
 			: `resolved-${item.key}`;
+		const blockerResolution = !grouped
+			? {
+					version:
+						fact ??
+						JSON.stringify([
+							record.registration ?? record.claimedAt,
+							record.updatedAt,
+							event,
+						]),
+					conclusion: String(record.conclusion ?? "").slice(0, 200),
+				}
+			: undefined;
+		const resolutionFacts = fact
+			? Object.fromEntries(item.issues.map((issue) => [issue, [fact]]))
+			: {};
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
-		if (existing)
+		if (existing) {
 			existing.issues = [...new Set([...existing.issues, ...item.issues])];
-		else
+			for (const issue of item.issues)
+				if (resolutionFacts[issue])
+					existing.resolutionFacts[issue] = [
+						...(existing.resolutionFacts[issue] ?? []),
+						...resolutionFacts[issue],
+					];
+			if (event) {
+				existing.groupReceipts.push(...groupReceipts);
+				for (const issue of item.issues) {
+					existing.receipts[issue] ??= [];
+					existing.receipts[issue].push(...receipts[issue]);
+				}
+			}
+		} else
 			notices.set(identity, {
 				...item,
 				kind: "resolved",
 				notice,
-				...(event && { event }),
+				resolutionFacts,
+				...(event && { event, receipts, groupReceipts }),
+				...(blockerResolution && { blockerResolution }),
 			});
 	}
 	return [...notices.values()];
@@ -1816,9 +1979,8 @@ export function withResolutions(blockers, resolutions, now) {
 					...record,
 					status: "resolved",
 					conclusion: resolved.get(record.key).conclusion,
-					...(resolved.get(record.key).resolutionEvent && {
-						resolutionEvent: resolved.get(record.key).resolutionEvent,
-					}),
+					resolutionEvent: resolved.get(record.key).resolutionEvent,
+					resolutionNotice: resolved.get(record.key).resolutionNotice,
 					updatedAt: utcNow(now),
 				}
 			: record,
@@ -1871,9 +2033,10 @@ export function wake(
 							),
 						)
 					: item.event
-						? item.issues.map((issue) =>
-								deliveryReceiptId(item.session, item.event, issue),
-							)
+						? [
+								...item.issues.flatMap((issue) => item.receipts[issue]),
+								...item.groupReceipts,
+							]
 						: item.checkPrefix
 							? [
 									`${item.checkPrefix}${item.session}|${item.issues.join(",")}|${utcNow(now)}`,
@@ -1892,7 +2055,7 @@ export function wake(
 			continue;
 		}
 		const at = Date.parse(
-			id.startsWith("delivery|")
+			id.startsWith("delivery|") || id.startsWith("delivery-group|")
 				? woken[id]
 				: id.slice(id.lastIndexOf("|") + 1),
 		);
@@ -1909,13 +2072,21 @@ function currentResolutionIssues(item, expected, current) {
 		(issue) =>
 			expected[issue]?.session === item.session &&
 			current[issue]?.session === item.session &&
-			expected[issue]?.since === current[issue]?.since,
+			ownershipStamp(expected[issue]) === ownershipStamp(current[issue]),
 	);
 }
 
 export function writeWakeNotices(
 	due,
-	{ dir, now, dryRun, liveDelivery = [], resolutionOwners, personReviews },
+	{
+		dir,
+		now,
+		dryRun,
+		liveDelivery = [],
+		resolutionOwners,
+		personReviews,
+		mergedPull,
+	},
 ) {
 	const id = (item) => `${item.session}|${item.notice}`;
 	const live = new Map(liveDelivery.map((item) => [id(item), item]));
@@ -1937,6 +2108,7 @@ export function writeWakeNotices(
 				withCurrentOwner(item, (issues) =>
 					reconcileDeliveryNotice(item.session, item.notice, {
 						live: issues,
+						blockerResolution: item.blockerResolution,
 						dir,
 						now,
 					}),
@@ -1989,7 +2161,10 @@ export function writeWakeNotices(
 				}
 				return withCurrentOwner(item, (issues) => {
 					if (!issues.length) return null;
-					if (item.event) {
+					if (
+						item.kind === "resolved" &&
+						scopedDeliveryNotice({ key: item.notice, state: item.kind })
+					) {
 						let stillLive = live.get(id(item))?.issues ?? item.issues;
 						if (resolutionOwners)
 							stillLive = currentResolutionIssues(
@@ -1997,29 +2172,34 @@ export function writeWakeNotices(
 								resolutionOwners,
 								readOwners({ dir }),
 							);
-						reconcileDeliveryNotice(session, item.notice, {
+						const written = reconcileDeliveryNotice(session, item.notice, {
 							dir,
 							now,
 							expiresAt,
 							due: issues,
 							live: stillLive,
+							mergedPull,
+							blockerResolution: item.blockerResolution,
+							resolutionFacts: item.resolutionFacts,
 						});
-					} else {
-						addNotice(
-							session,
-							{
-								key: item.notice,
-								state: item.kind,
-								text: text.replace(
-									`本会话负责的 ${issueList(item.issues)} 在等它`,
-									`本会话负责的 ${issueList(issues)} 在等它`,
-								),
-								issues,
-								expiresAt,
-							},
-							{ dir, now },
-						);
+						if (!written.length) return null;
+						item.issues = written;
+						return true;
 					}
+					addNotice(
+						session,
+						{
+							key: item.notice,
+							state: item.kind,
+							text: text.replace(
+								`本会话负责的 ${issueList(item.issues)} 在等它`,
+								`本会话负责的 ${issueList(issues)} 在等它`,
+							),
+							issues,
+							expiresAt,
+						},
+						{ dir, now },
+					);
 					item.issues = issues;
 					return true;
 				});
@@ -3472,6 +3652,22 @@ export async function patrol({
 			}
 		}
 		const resolutionOwners = readOwners({ dir });
+		if (reconciled && !dryRun) {
+			const verifiedOwners = Object.fromEntries(
+				Object.entries(resolutionOwners).filter(([issue, owner]) => {
+					const read = claims.get(Number(issue));
+					return (
+						read?.open &&
+						read.complete &&
+						!read.error &&
+						read.claim === owner.session
+					);
+				}),
+			);
+			outcome.errors.push(
+				...retryScopedHandoffs({ dir, now, owners: verifiedOwners }),
+			);
+		}
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
@@ -3565,6 +3761,7 @@ export async function patrol({
 					status: "resolved",
 					conclusion: item.conclusion,
 					resolutionEvent: item.resolutionEvent,
+					resolutionNotice: item.resolutionNotice,
 					expect: {
 						updatedAt: item.updatedAt,
 						wait: item.wait,
@@ -3612,6 +3809,7 @@ export async function patrol({
 					);
 				},
 				woken: readWakeReceipts(dir),
+				dir,
 				now,
 			});
 			outcome.evaluated.push("wakes");
