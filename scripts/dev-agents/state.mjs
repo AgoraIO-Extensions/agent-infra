@@ -1825,7 +1825,7 @@ const isPersonNotice = (notice) =>
 function activeInboxEntries(inbox, session, dir, now) {
 	let occurrences;
 	let resolutionOwners;
-	let superseded;
+	let proofs;
 	const active = (notice) => {
 		if (notice.patrolOccurrence) {
 			try {
@@ -1847,8 +1847,12 @@ function activeInboxEntries(inbox, session, dir, now) {
 		}
 		const ordinaryIssue = ordinaryNoticeIssue(notice);
 		if (ordinaryIssue) {
-			superseded ??= ordinarySupersessions(dir, now);
-			if (superseded.has(ordinarySupersessionId(notice))) return null;
+			proofs ??= noticeVersionProofs(dir, now);
+			if (
+				proofs.has(ordinarySupersessionId(notice)) ||
+				proofs.has(forwardedShareId(session, notice, ordinaryIssue))
+			)
+				return null;
 			resolutionOwners ??= readOwners({ dir });
 			if (pendingScopedHandoff(notice, session, resolutionOwners, now).length)
 				return null;
@@ -1864,7 +1868,9 @@ function activeInboxEntries(inbox, session, dir, now) {
 		if (!check) return null;
 		const blocker = readJson(blockerPath(dir, check.key), null);
 		const owners = readOwners({ dir });
+		proofs ??= noticeVersionProofs(dir, now);
 		const issues = notice.issues.filter((issue) => {
+			if (proofs.has(forwardedShareId(session, notice, issue))) return false;
 			if (notice.state === "event-reminder" && check.reviewed?.[issue])
 				return false;
 			return notice.eventTransfer
@@ -2217,7 +2223,17 @@ function supersededOrdinaryNotices(notice, dir, now) {
 	);
 }
 
-function ordinarySupersessions(dir, now) {
+// A forwarded proof identifies a source inbox placement, not the topic or
+// logical version. A copy delivered back to that inbox has a new placement.
+function forwardedShareId(session, notice, issue) {
+	const placement =
+		notice.transferPlacements?.[issue] ??
+		notice.eventCheckId ??
+		ordinaryNoticeVersion(notice);
+	return `forwarded:${JSON.stringify([session, issue, notice.key, placement])}`;
+}
+
+function noticeVersionProofs(dir, now) {
 	const sessions = new Set([
 		...noticeSessions({ dir }),
 		...sessionFiles(join(dir, "notice-transfers")),
@@ -2225,11 +2241,12 @@ function ordinarySupersessions(dir, now) {
 	const ids = new Set();
 	for (const session of sessions)
 		for (const [id] of currentTransferEntries(session, dir, now))
-			if (id.startsWith("superseded:")) ids.add(id);
+			if (id.startsWith("superseded:") || id.startsWith("forwarded:"))
+				ids.add(id);
 	return ids;
 }
 
-function transferOrdinaryNotice(session, notice, issue, dir, now) {
+function transferOrdinaryNotice(from, session, notice, issue, dir, now) {
 	const path = noticePath(dir, session);
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
@@ -2240,27 +2257,38 @@ function transferOrdinaryNotice(session, notice, issue, dir, now) {
 		const receipts = readTransferReceipts(session, { dir, now });
 		const version = ordinaryNoticeVersion(notice);
 		const fact = JSON.stringify(["notify", notice.key, version]);
-		const superseded = ordinarySupersessions(dir, now);
+		const proofs = noticeVersionProofs(dir, now);
 		if (
-			transferredResolution(receipts, issue, claim, fact) ||
-			superseded.has(ordinarySupersessionId(notice))
+			proofs.has(forwardedShareId(from, notice, issue)) ||
+			proofs.has(ordinarySupersessionId(notice))
 		)
 			return true;
-		const pending = inbox.notices.find(
-			(entry) => entry.key === notice.key && current(now)(entry),
-		);
-		// A different version is replaced only with concrete evidence that
-		// it has been superseded, including a version stranded in this inbox.
-		if (
-			pending &&
-			ordinaryNoticeVersion(pending) !== version &&
-			!superseded.has(ordinarySupersessionId(pending))
-		)
-			return false;
-		if (!pending || ordinaryNoticeVersion(pending) !== version)
-			appendNotice(inbox, notice, now);
+		if (!transferredResolution(receipts, issue, claim, fact)) {
+			const pending = inbox.notices.find(
+				(entry) => entry.key === notice.key && current(now)(entry),
+			);
+			if (
+				pending &&
+				ordinaryNoticeVersion(pending) !== version &&
+				!proofs.has(ordinarySupersessionId(pending))
+			)
+				return false;
+			appendNotice(
+				inbox,
+				{
+					...notice,
+					transferPlacements: { [issue]: randomUUID() },
+				},
+				now,
+			);
+		}
 		const evidence = { ...notice, resolutionFacts: { [issue]: [fact] } };
-		if (!stageNoticeTransfer(session, dir, evidence, [issue], now))
+		if (
+			!stageNoticeTransfer(session, dir, evidence, [issue], now, {
+				from,
+				notice,
+			})
+		)
 			return false;
 		commitPreparedInbox(
 			dir,
@@ -2273,7 +2301,7 @@ function transferOrdinaryNotice(session, notice, issue, dir, now) {
 }
 
 // A transfer is publication to the successor, independent of when they take it.
-function stageNoticeTransfer(session, dir, notice, issues, now) {
+function stageNoticeTransfer(session, dir, notice, issues, now, source) {
 	const receipts = Object.fromEntries(
 		currentTransferEntries(session, dir, now),
 	);
@@ -2283,9 +2311,13 @@ function stageNoticeTransfer(session, dir, notice, issues, now) {
 		const owner = owners[issue];
 		const period = ownershipStamp(owner);
 		if (owner?.session !== session || !period) continue;
+		const expiresAt = deliveryIssueExpiry(notice, issue) ?? null;
 		for (const fact of notice.resolutionFacts?.[issue] ?? []) {
-			receipts[transferReceipt(issue, period, fact)] =
-				deliveryIssueExpiry(notice, issue) ?? null;
+			receipts[transferReceipt(issue, period, fact)] = expiresAt;
+			changed = true;
+		}
+		if (source) {
+			receipts[forwardedShareId(source.from, source.notice, issue)] = expiresAt;
 			changed = true;
 		}
 	}
@@ -2605,10 +2637,10 @@ export function dropNotices(
 	});
 }
 
-function transferEventNotice(item, check, session, scope, dir, now) {
+function transferEventNotice(from, item, check, session, scope, dir, now) {
 	const blocker = readJson(blockerPath(dir, check.key), null);
 	if (eventCheckSchedule(blocker)?.registration !== check.registration)
-		return false;
+		return [];
 	const path = noticePath(dir, session);
 	return withLock(dir, `notices-${session}`, () => {
 		const owners = readOwners({ dir });
@@ -2620,7 +2652,7 @@ function transferEventNotice(item, check, session, scope, dir, now) {
 				(!scope || scope.includes(issue)) &&
 				(!item.eventCheckId || Object.hasOwn(check.owners, issue)),
 		);
-		if (issues.length === 0) return false;
+		if (issues.length === 0) return [];
 		const key = item.eventTransfer ? item.key : `event-transfer-${check.id}`;
 		const inbox = readInbox(dir, session, { locked: true });
 		const fact = JSON.stringify([
@@ -2630,10 +2662,14 @@ function transferEventNotice(item, check, session, scope, dir, now) {
 			check.registration,
 		]);
 		const receipts = readTransferReceipts(session, { dir, now });
-		const pending = issues.filter(
+		const proofs = noticeVersionProofs(dir, now);
+		const unsettled = issues.filter(
+			(issue) => !proofs.has(forwardedShareId(from, item, issue)),
+		);
+		const pending = unsettled.filter(
 			(issue) => !transferredResolution(receipts, issue, owners[issue], fact),
 		);
-		if (!pending.length) return true;
+		if (!unsettled.length) return issues;
 		const previous = inbox.notices.find(
 			(notice) => notice.key === key && current(now)(notice),
 		);
@@ -2647,19 +2683,28 @@ function transferEventNotice(item, check, session, scope, dir, now) {
 			key,
 			at: utcNow(now),
 			eventTransfer: { key: check.key, registration: check.registration },
+			transferPlacements: {
+				...previous?.transferPlacements,
+				...Object.fromEntries(pending.map((issue) => [issue, randomUUID()])),
+			},
 		};
-		appendNotice(inbox, transferred, now);
+		if (pending.length) appendNotice(inbox, transferred, now);
 		const contents = `${JSON.stringify(inbox.notices, null, 2)}\n`;
 		const evidence = {
 			...transferred,
 			resolutionFacts: Object.fromEntries(
-				pending.map((issue) => [issue, [fact]]),
+				unsettled.map((issue) => [issue, [fact]]),
 			),
 		};
-		if (stageNoticeTransfer(session, dir, evidence, pending, now))
-			commitPreparedInbox(dir, session, contents, "transfer");
-		else writeAtomic(path, contents);
-		return true;
+		if (
+			!stageNoticeTransfer(session, dir, evidence, unsettled, now, {
+				from,
+				notice: item,
+			})
+		)
+			return issues.filter((issue) => !unsettled.includes(issue));
+		commitPreparedInbox(dir, session, contents, "transfer");
+		return issues;
 	});
 }
 
@@ -2689,6 +2734,13 @@ export function moveNotices(
 		);
 		const handed = new Set();
 		const handedIssues = new Map();
+		const completeShare = (item, moved) => {
+			if (!moved.length) return;
+			const transferred = handedIssues.get(item) ?? new Set();
+			for (const issue of moved) transferred.add(issue);
+			handedIssues.set(item, transferred);
+			handed.add(item);
+		};
 		for (const session of to) {
 			if (session === from) continue;
 			for (const item of moving) {
@@ -2697,11 +2749,11 @@ export function moveNotices(
 					const check =
 						item.eventTransfer ??
 						inbox.eventChecks.find((row) => row.id === item.eventCheckId);
-					if (
-						check &&
-						transferEventNotice(item, check, session, issues, dir, now)
-					)
-						handed.add(item);
+					if (check)
+						completeShare(
+							item,
+							transferEventNotice(from, item, check, session, issues, dir, now),
+						);
 					continue;
 				}
 				if (isPersonNotice(item)) {
@@ -2720,7 +2772,9 @@ export function moveNotices(
 				}
 				const ordinaryIssue = ordinaryNoticeIssue(item);
 				if (ordinaryIssue) {
-					if (transferOrdinaryNotice(session, item, ordinaryIssue, dir, now))
+					if (
+						transferOrdinaryNotice(from, session, item, ordinaryIssue, dir, now)
+					)
 						handed.add(item);
 					continue;
 				}
@@ -2753,11 +2807,7 @@ export function moveNotices(
 							resolutionFacts: item.resolutionFacts,
 							transfer: { ...item, ...(legacyVersion && { legacyVersion }) },
 						});
-						if (!moved.length) continue;
-						const transferred = handedIssues.get(item) ?? new Set();
-						for (const issue of moved) transferred.add(issue);
-						handedIssues.set(item, transferred);
-						handed.add(item);
+						completeShare(item, moved);
 					}
 					continue;
 				}
@@ -2781,6 +2831,12 @@ export function moveNotices(
 							? [deliveryNoticeWithIssues(item, waiting)]
 							: [];
 					}
+					if (transferableEventCheck(item)) {
+						const waiting = item.issues.filter(
+							(issue) => !transferred?.has(issue),
+						);
+						return waiting.length ? [eventNoticeWithIssues(item, waiting)] : [];
+					}
 					if (ordinaryNoticeIssue(item) && about(item))
 						return handed.has(item) ? [] : [item];
 					if (
@@ -2798,9 +2854,12 @@ export function moveNotices(
 					];
 				})
 			: unread.filter((item) => ordinaryNoticeIssue(item) && !handed.has(item));
-		for (const check of inbox.eventChecks) {
-			for (const issue of check.issues)
-				if (!issues || issues.includes(issue)) delete check.owners[issue];
+		for (const [item, transferred] of handedIssues) {
+			if (!item.eventCheckId) continue;
+			const check = inbox.eventChecks.find(
+				(row) => row.id === item.eventCheckId,
+			);
+			if (check) for (const issue of transferred) delete check.owners[issue];
 		}
 		if (inbox.eventChecks.length > 0)
 			writeEventChecks(dir, from, inbox.eventChecks, now);

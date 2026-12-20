@@ -2154,3 +2154,124 @@ test("an independent review transfer acknowledged during source cleanup failure 
 		);
 	}
 });
+
+test("only the live copy of an ordinary notice follows successive handoffs", async (t) => {
+	for (const [failure, successor, received] of [
+		["source", "third", true],
+		["source", "original", true],
+		["source", "third", false],
+		["source", "original", false],
+		["target", "third", false],
+		["target", "original", false],
+		["none", "third", true],
+		["none", "original", false],
+	]) {
+		await t.test(
+			`${failure}, ${successor}, ${received ? "received" : "unread"}`,
+			async (t) => {
+				const h = setup(t);
+				const third = "55555555-5555-4555-8555-555555555555";
+				const destination = successor === "original" ? OWNER : third;
+				for (const id of [OTHER, third])
+					h.world.sessions[id] = { mtimeMs: h.now.getTime() - HOUR };
+				const key = "notify|33333333-3333-4333-8333-333333333333|#42|only";
+				addNotice(
+					OWNER,
+					{ key, state: "notify", text: "original", issues: [42] },
+					{ dir: h.dir, now: h.now },
+				);
+				const obstacle = join(
+					h.dir,
+					"notices",
+					`${failure === "source" ? OWNER : OTHER}.json.${process.pid}.tmp`,
+				);
+				if (failure !== "none") mkdirSync(obstacle);
+				h.world.issues[42] = issue(OWNER, OTHER);
+				const first = own(42, OTHER, { dir: h.dir, now: h.now, force: true });
+				assert.equal(Boolean(first.moveError), failure !== "none");
+				if (failure !== "none") rmSync(obstacle, { recursive: true });
+				if (received)
+					assert.deepEqual(
+						takeNotices(OTHER, { dir: h.dir, now: h.now }).map(
+							({ text }) => text,
+						),
+						["original"],
+					);
+				h.world.issues[42] = issue(OTHER, destination);
+				own(42, destination, { dir: h.dir, now: h.now, force: true });
+				const early = takeNotices(destination, { dir: h.dir, now: h.now });
+				await h.round(new Date(h.now.getTime() + 1000));
+				const late = takeNotices(destination, { dir: h.dir, now: h.now });
+				assert.deepEqual(
+					[...early, ...late]
+						.filter((notice) => notice.key === key)
+						.map(({ text }) => text),
+					received ? [] : ["original"],
+				);
+			},
+		);
+	}
+});
+
+test("a natural review already transferred follows only its live copy", async (t) => {
+	for (const [failure, successor, received] of [
+		["source", "third", true],
+		["source", "third", false],
+		["source", "original", true],
+		["source", "original", false],
+		["target", "third", false],
+		["none", "third", true],
+	]) {
+		await t.test(
+			`${failure}, ${successor}, ${received ? "received" : "unread"}`,
+			async (t) => {
+				const h = setup(t);
+				const third = "55555555-5555-4555-8555-555555555555";
+				const destination = successor === "original" ? OWNER : third;
+				for (const id of [OTHER, third])
+					h.world.sessions[id] = { mtimeMs: h.now.getTime() - HOUR };
+				openBlocker("one-check", {
+					agent: "main",
+					issue: 42,
+					wait: "event",
+					conclusion: "等待样本",
+					checkAt: h.now.toISOString(),
+					dir: h.dir,
+					now: h.now,
+				});
+				await h.round(h.now);
+				const obstacle =
+					failure === "source"
+						? join(h.dir, "event-checks", `${OWNER}.json.${process.pid}.tmp`)
+						: join(h.dir, "notices", `${OTHER}.json.${process.pid}.tmp`);
+				if (failure !== "none") mkdirSync(obstacle);
+				h.world.issues[42] = issue(OWNER, OTHER);
+				assert.equal(
+					Boolean(
+						own(42, OTHER, { dir: h.dir, now: h.now, force: true }).moveError,
+					),
+					failure !== "none",
+				);
+				if (failure !== "none") rmSync(obstacle, { recursive: true });
+				if (received)
+					assert.equal(
+						takeNotices(OTHER, { dir: h.dir, now: h.now }).filter(({ key }) =>
+							key.startsWith("event-transfer-"),
+						).length,
+						1,
+					);
+				h.world.issues[42] = issue(OTHER, destination);
+				own(42, destination, { dir: h.dir, now: h.now, force: true });
+				const early = takeNotices(destination, { dir: h.dir, now: h.now });
+				await h.round(new Date(h.now.getTime() + 1000));
+				const late = takeNotices(destination, { dir: h.dir, now: h.now });
+				assert.equal(
+					[...early, ...late].filter(({ key }) =>
+						key.startsWith("event-transfer-"),
+					).length,
+					received ? 0 : 1,
+				);
+			},
+		);
+	}
+});
