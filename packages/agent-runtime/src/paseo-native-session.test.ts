@@ -143,15 +143,15 @@ it("does not promote a late disarmed Skill receipt or close the original read-on
 });
 
 it.each([
-	["completed", true, "stop", false],
-	["interrupted", true, "aborted", false],
-	["interrupted", true, "aborted", true],
+	["completed", true, "stop", false, false],
+	["interrupted", true, "aborted", false, false],
+	["interrupted", true, "aborted", true, false],
 	["interrupted", true, "aborted", true, true],
-	["failed", true, "error", false],
-	[undefined, false, undefined, false],
+	["failed", true, "error", false, false],
+	[undefined, false, undefined, false, false],
 ] as const)(
 	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s)",
-	async (terminal, accepted, stopReason, stopped, holdStopTimeline = false) => {
+	async (terminal, accepted, stopReason, stopped, holdStopTimeline) => {
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const executionId = "execution-skill";
 		const expiresAt = Date.now() + 30000;
