@@ -4,8 +4,7 @@ import { once } from "node:events";
 import { watch } from "node:fs";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
@@ -13,6 +12,11 @@ import {
 	openPaseoRuntime,
 	verifyPaseoFixedSkill,
 } from "/app/node_modules/@agent-infra/agent-runtime/dist/index.mjs";
+import {
+	assertCodexProductSkillRequest,
+	readCodexProductClientVersion,
+	readCodexProductReceipts,
+} from "./codex-product-checks.mjs";
 
 const revision = process.argv[2];
 const runtimeModule =
@@ -168,21 +172,7 @@ const relay = createServer(async (request, response) => {
 		);
 		assert.equal(body.model, model);
 		assert.equal(body.stream, true);
-		if (active === "skill") {
-			assert.equal(body.tool_choice, "none");
-			assert.deepEqual(body.tools ?? [], []);
-			const selectedInput =
-				body.input?.filter(({ role }) => role === "user") ?? [];
-			assert.ok(
-				selectedInput.some(({ content }) =>
-					content?.some(
-						({ text }) =>
-							typeof text === "string" &&
-							/(?:^|\s)format=bullets(?:\s|$)/u.test(text),
-					),
-				),
-			);
-		}
+		if (active === "skill") assertCodexProductSkillRequest(body, parameter);
 		assert.ok(requests.every((id) => id !== active));
 		requests.push(active);
 		sendResponse(response, requests.length);
@@ -214,15 +204,16 @@ let proof;
 let failure;
 try {
 	assert.equal(process.platform, "linux");
-	const clientRoot = dirname(
-		dirname(createRequire(runtimeModule).resolve("@getpaseo/client")),
+	assert.equal(await readCodexProductClientVersion(runtimeModule), "0.17.4");
+	assert.equal(
+		JSON.parse(
+			await readFile(
+				"/opt/paseo/node_modules/@getpaseo/server/package.json",
+				"utf8",
+			),
+		).version,
+		"0.17.4",
 	);
-	for (const path of [
-		join(clientRoot, "package.json"),
-		"/opt/paseo/node_modules/@getpaseo/server/package.json",
-	]) {
-		assert.equal(JSON.parse(await readFile(path, "utf8")).version, "0.17.4");
-	}
 	const installed = await verifyPaseoFixedSkill("codex", revision);
 	assert.equal(installed.nativeVersion, "0.153.0");
 	root = await mkdtemp("/tmp/codex-product-");
@@ -309,9 +300,14 @@ try {
 	});
 	assert.deepEqual(requests, ["seed-a", "seed-b"]);
 	await completed(driver, skill, { nativeSkill: skillAuthority });
-	const skillFact = (await journal()).turns.find(
+	const skillTurn = (await journal()).turns.find(
 		({ executionId }) => executionId === "skill",
-	)?.paseoSkill;
+	);
+	assert.ok(
+		skillTurn && skillTurn.operationFacts.every(({ kind }) => kind === "model"),
+	);
+	assert.ok(skillTurn.events.every(({ type }) => type !== "tool"));
+	const skillFact = skillTurn.paseoSkill;
 	assert.equal(skillFact?.acceptance?.nativeSessionId, originalThread);
 	assert.ok(skillFact.acceptance.process && skillFact.acceptance.requestId);
 	assert.equal(skillFact.sourceCommit, revision);
@@ -390,6 +386,12 @@ try {
 
 	stage = "cold-readback";
 	active = undefined;
+	const warmReceipts = await readCodexProductReceipts(
+		driver,
+		session,
+		skill,
+		compact,
+	);
 	await driver.close();
 	const retired = AbortSignal.timeout(5_000);
 	while ((await readdir(providerSockets)).length !== 0)
@@ -400,15 +402,10 @@ try {
 	});
 	try {
 		driver = await open();
-		for (const command of [skill, compact]) {
-			const original = await driver.lookupOperation(command);
-			assert.equal(original.state, "found");
-			assert.equal(original.record.result.status, "completed");
-			assert.equal(
-				await driver.getStatus(session, command.executionId),
-				"completed",
-			);
-		}
+		assert.deepEqual(
+			await readCodexProductReceipts(driver, session, skill, compact),
+			warmReceipts,
+		);
 		assert.deepEqual((await journal()).turns, compactState.turns);
 		assert.deepEqual(await readdir(providerSockets), []);
 		await delay(50);

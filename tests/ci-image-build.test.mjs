@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -8,11 +12,138 @@ import {
 	source,
 } from "../deploy/release/ci-image-build.mjs";
 import { paseoStdioBuildImageIds } from "../deploy/release/ci-paseo-file-probe.mjs";
+import {
+	assertCodexProductSkillRequest,
+	readCodexProductClientVersion,
+	readCodexProductReceipts,
+} from "../deploy/runtime/paseo/codex-product-checks.mjs";
 import { verifyCodexProductSession } from "../deploy/runtime/paseo/codex-product-probe.mjs";
 import {
 	paseoDaemonRunArgs,
 	passedStdioTests,
 } from "../deploy/runtime/paseo/verify-stdio-images.mjs";
+
+test("finds the SDK beside the injected Runtime package in an isolated deployment", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "paseo-injected-sdk-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const nodeModules = join(root, "node_modules");
+	const deployed = join(
+		nodeModules,
+		".pnpm",
+		"runtime@file+runtime",
+		"node_modules",
+	);
+	const realRuntime = join(deployed, "@agent-infra", "agent-runtime");
+	const sdk = join(deployed, "@getpaseo", "client");
+	await mkdir(join(realRuntime, "dist"), { recursive: true });
+	await mkdir(join(sdk, "dist"), { recursive: true });
+	await mkdir(join(nodeModules, "@agent-infra"));
+	await writeFile(join(realRuntime, "dist", "index.mjs"), "");
+	await writeFile(join(sdk, "dist", "index.js"), "");
+	await writeFile(
+		join(sdk, "package.json"),
+		JSON.stringify({ version: "0.17.4", exports: "./dist/index.js" }),
+	);
+	const injected = join(nodeModules, "@agent-infra", "agent-runtime");
+	await symlink(realRuntime, injected, "dir");
+	const entry = join(injected, "dist", "index.mjs");
+	assert.throws(() => createRequire(entry).resolve("@getpaseo/client"), {
+		code: "MODULE_NOT_FOUND",
+	});
+	assert.equal(await readCodexProductClientVersion(entry), "0.17.4");
+});
+
+test("requires separate original Skill and compact receipts and both terminal statuses", async () => {
+	const nativeSessionRef = "probe-session";
+	const scope = {
+		agentId: "agent",
+		conversationId: "conversation",
+		sessionGeneration: 1,
+	};
+	const skill = {
+		...scope,
+		kind: "submit-turn",
+		executionId: "skill",
+		operationId: "skill-operation",
+		turnId: "skill-turn",
+	};
+	const compact = {
+		...scope,
+		kind: "native-command",
+		executionId: "compact",
+		operationId: "compact-operation",
+		turnId: "compact-turn",
+	};
+	const receipts = {
+		skill: {
+			...scope,
+			schemaVersion: 1,
+			kind: "submit-turn",
+			operationId: skill.operationId,
+			nativeSessionRef,
+			result: { outcome: "accepted", status: "running" },
+		},
+		compact: {
+			...scope,
+			schemaVersion: 2,
+			kind: "native-command",
+			operationId: compact.operationId,
+			nativeSessionRef,
+			result: { outcome: "accepted", status: "completed" },
+		},
+	};
+	const status = { skill: "completed", compact: "completed" };
+	const driver = {
+		lookupOperation: async ({ executionId }) => ({
+			state: "found",
+			record: receipts[executionId],
+		}),
+		getStatus: async (ref, id) => {
+			assert.equal(ref, nativeSessionRef);
+			return status[id];
+		},
+	};
+	const read = () =>
+		readCodexProductReceipts(driver, nativeSessionRef, skill, compact);
+	assert.deepEqual(await read(), [receipts.skill, receipts.compact]);
+	status.skill = "running";
+	await assert.rejects(read());
+	status.skill = "completed";
+	receipts.skill.result.status = "completed";
+	await assert.rejects(read());
+	receipts.skill.result.status = "running";
+	receipts.compact.nativeSessionRef = "different-session";
+	await assert.rejects(read());
+});
+
+test("accepts a client tool declaration with the Skill's tool selection disabled", () => {
+	const body = {
+		tool_choice: "none",
+		tools: [
+			{
+				type: "function",
+				name: "probe",
+				parameters: { type: "object", properties: {} },
+			},
+		],
+		input: [
+			{
+				role: "user",
+				content: [{ text: "$connection-result format=bullets" }],
+			},
+		],
+	};
+	assert.doesNotThrow(() =>
+		assertCodexProductSkillRequest(body, "format=bullets"),
+	);
+	assert.throws(() =>
+		assertCodexProductSkillRequest(
+			{ ...body, tool_choice: "auto" },
+			"format=bullets",
+		),
+	);
+	assert.throws(() => assertCodexProductSkillRequest(body, "format=brief"));
+});
 
 test("Codex product probe requires bound receipts and releases only its isolated resources", () => {
 	const revision = "a".repeat(40);
@@ -92,6 +223,11 @@ test("Codex product probe requires bound receipts and releases only its isolated
 		assert.ok(
 			host.includes("--network=none") &&
 				companion.includes("container:" + "c".repeat(64)),
+		);
+		assert.ok(
+			host.some((arg) =>
+				arg.endsWith("dst=/probe/codex-product-checks.mjs,readonly"),
+			),
 		);
 		assert.ok(
 			companion.includes("/usr/bin/tini") &&

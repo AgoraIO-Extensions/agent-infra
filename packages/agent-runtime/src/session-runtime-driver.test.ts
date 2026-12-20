@@ -992,6 +992,10 @@ it.each([
 			expect(await runtime.getStatus(nativeSessionRef, scope.executionId)).toBe(
 				"completed",
 			);
+			expect(await runtime.lookupOperation(selected)).toEqual({
+				state: "found",
+				record: result,
+			});
 			await runtime.execute(selected);
 			expect(calls).toEqual(["format=bullets"]);
 		} finally {
@@ -2105,8 +2109,23 @@ it.each([
 					await runtime.getStatus(original.nativeSessionRef, "compact-b"),
 				).toBe("completed"),
 			);
+			const settled = await runtime.lookupOperation(request);
+			expect(settled).toMatchObject({
+				state: "found",
+				record: {
+					schemaVersion: 2,
+					kind: "native-command",
+					nativeSessionRef: original.nativeSessionRef,
+					operationId: request.operationId,
+					result: { outcome: "accepted", status: "completed" },
+				},
+			});
 			await runtime.close();
 			runtime = await open();
+			expect(await runtime.lookupOperation(request)).toEqual(settled);
+			expect(
+				await runtime.getStatus(original.nativeSessionRef, request.executionId),
+			).toBe("completed");
 			expect(
 				await runtime.execute(request, { nativeCommand: read }),
 			).toMatchObject({ result: { status: "completed" } });

@@ -46,6 +46,8 @@ export function verifyCodexProductSession(command, image, sourceRevision) {
 			...workspaces("/var/lib/pi-workspaces"),
 			"--mount",
 			`type=bind,src=${join(import.meta.dirname, "codex-product.linux.mjs")},dst=/probe/codex-product.mjs,readonly`,
+			"--mount",
+			`type=bind,src=${join(import.meta.dirname, "codex-product-checks.mjs")},dst=/probe/codex-product-checks.mjs,readonly`,
 			"--entrypoint",
 			"/usr/local/bin/node",
 			image,
@@ -114,7 +116,7 @@ export function verifyCodexProductSession(command, image, sourceRevision) {
 			},
 		};
 		if (!isDeepStrictEqual(observed, expected)) throw new Error();
-		stage = "companion-retirement";
+		stage = "companion-liveness";
 		if (
 			command(["inspect", "--format", "{{.State.Running}}", companion]) !==
 			"true"

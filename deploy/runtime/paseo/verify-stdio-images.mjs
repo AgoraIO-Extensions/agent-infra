@@ -49,9 +49,9 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 	assert.ok(imageIds.every((imageId) => digestPattern.test(imageId)) &&
 		new Set(imageIds).size === imageIds.length, "expected four distinct immutable image IDs");
 
-	const docker = (args) => runCommand("docker", ["--context", context, ...args], {
+	const docker = (args, timeoutMs = 10_000) => runCommand("docker", ["--context", context, ...args], {
 		name: "verify Paseo stdio installation",
-		timeoutMs: 10000,
+		timeoutMs,
 	});
 	const isolatedRun = [
 		"run", "--rm", "--pull=never", "--network=none",
@@ -177,11 +177,7 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 				]);
 			}
 			if (target === "codex") {
-				proof.codexProductSession = verifyCodexProductSession(
-					(args, timeoutMs = 10_000) => runCommand("docker", ["--context", context, ...args], {
-						name: "verify Codex Paseo product session", timeoutMs,
-					}), imageId, sourceRevision,
-				);
+				proof.codexProductSession = verifyCodexProductSession(docker, imageId, sourceRevision);
 				assert.equal(proof.codexProductSession.status, "passed", "Codex product session did not pass");
 			}
 			proof.status = "passed";
