@@ -186,7 +186,8 @@ export function openPaseoSessionDriver(
 					model: prepared.model,
 					transport,
 					stdioCandidate: stdioCandidate !== undefined,
-					observeCodexCompaction: daemon.codexCompaction,
+					observeCodexCompaction: daemon.codexObservation?.compact,
+					observeCodexSkill: daemon.codexObservation?.skill,
 					close,
 					exited:
 						template === "codex"

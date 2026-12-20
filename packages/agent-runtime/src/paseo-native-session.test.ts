@@ -1,9 +1,231 @@
 import { createHash } from "node:crypto";
+import { Socket } from "node:net";
 import { expect, it, vi } from "vitest";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
-import type { PaseoCodexCompactModelPermit } from "./paseo-codex-compaction.js";
+import {
+	openPaseoCodexCompactionChannel,
+	type PaseoCodexCompactModelPermit,
+	type PaseoCodexSkillSelection,
+} from "./paseo-codex-compaction.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { PaseoTransportError } from "./paseo-transport.js";
+
+it("does not promote a late disarmed Skill receipt or close the original read-only connection", async () => {
+	const socket = new Socket();
+	const thread = "native-thread";
+	const process = "1205cf8c-fa96-4ccb-ac6f-d5a928383fdd";
+	const selection: PaseoCodexSkillSelection = {
+		name: "connection-result",
+		path: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+		parameter: "format=bullets",
+	};
+	let token = "";
+	const frame = (event: Record<string, string>) =>
+		socket.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+	vi.spyOn(socket, "write").mockImplementation((value) => {
+		const command = JSON.parse(String(value));
+		if (command.type === "arm") {
+			token = command.token;
+			frame({ type: "armed", token });
+		}
+		return true;
+	});
+	try {
+		const channel = openPaseoCodexCompactionChannel(socket);
+		const original = await channel.skill(
+			thread,
+			selection,
+			AbortSignal.timeout(5000),
+		);
+		const retired = token;
+		original.close();
+		frame({
+			type: "skill-accepted",
+			token: retired,
+			thread,
+			turn: "original-turn",
+			process,
+		});
+		frame({ type: "unproven", token: retired });
+		await expect(original.binding).resolves.toBeUndefined();
+		expect(socket.destroyed).toBe(false);
+		const current = await channel.skill(
+			thread,
+			selection,
+			AbortSignal.timeout(5000),
+		);
+		frame({
+			type: "skill-accepted",
+			token,
+			thread,
+			turn: "current-turn",
+			process,
+		});
+		frame({
+			type: "skill-terminal",
+			token,
+			thread,
+			turn: "current-turn",
+			process,
+			status: "completed",
+		});
+		await expect(current.binding).resolves.toEqual({
+			thread,
+			turn: "current-turn",
+			process,
+		});
+		await expect(current.terminal).resolves.toBe("completed");
+		current.close();
+	} finally {
+		socket.destroy();
+	}
+});
+
+it.each([
+	["completed", true, "stop"],
+	["interrupted", true, "aborted"],
+	["failed", true, "error"],
+	[undefined, false, undefined],
+] as const)(
+	"uses the original native Skill receipt independently from SDK completion (%s)",
+	async (terminal, accepted, stopReason) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const executionId = "execution-skill";
+		const selection = {
+			name: "connection-result",
+			path: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+			parameter: "format=bullets",
+		};
+		const prompt = `/${selection.name} ${selection.parameter}`;
+		const thread = "native-original";
+		const original = {
+			thread,
+			turn: "native-skill-turn",
+			process: "private-process",
+		};
+		const binding = Promise.withResolvers<typeof original | undefined>();
+		const nativeTerminal = Promise.withResolvers<typeof terminal>();
+		const submitted = Promise.withResolvers<void>();
+		const update = vi.fn();
+		const recordNativeAcceptance = vi.fn();
+		const markUnknown = vi.fn();
+		const close = vi.fn();
+		const revalidate = vi.fn();
+		let notify = (_: unknown) => {};
+		const observeCodexSkill = vi.fn(async () => ({
+			binding: binding.promise,
+			terminal: nativeTerminal.promise,
+			assertCurrent: vi.fn(),
+			close,
+		}));
+		const send = vi.fn(
+			async (
+				_id: string,
+				_message: string,
+				_text: string,
+				onSubmit: () => void,
+			) => {
+				onSubmit();
+				notify({ event: { type: "turn_completed", turnId: "sdk-current" } });
+				notify({ event: { type: "turn_completed" } });
+				submitted.resolve();
+			},
+		);
+		const native = await openPaseoNativeSession({
+			session: {
+				runtimeSessionRef: id,
+				executionId,
+				codexThread: { expected: thread },
+				admit: vi.fn(),
+				update,
+				markUnknown,
+				paseoCodexSkill: {
+					selection,
+					authority: {
+						signal: AbortSignal.timeout(5_000),
+						assertCurrent: vi.fn(),
+						revalidate,
+					},
+					recordNativeAcceptance,
+				},
+			},
+			model: "configured/test",
+			stdioCandidate: true,
+			observeCodexSkill,
+			beginModelExecution: () => () => {},
+			hasConfirmedModelTurn: () => true,
+			close: vi.fn(),
+			transport: {
+				ensureAgent: vi.fn(),
+				commands: async () => [{ name: selection.name, kind: "skill" }],
+				send,
+				subscribe: async (_: string, callback: (message: unknown) => void) => {
+					notify = callback;
+					return async () => {};
+				},
+				timeline: async () => ({
+					epoch: "same-daemon",
+					agent: { provider: "codex", activeTurn: null },
+					entries: [
+						{
+							turnId: "sdk-current",
+							item: {
+								type: "user_message",
+								text: prompt,
+								clientMessageId: executionId,
+							},
+						},
+						{
+							turnId: "sdk-current",
+							item: { type: "assistant_message", text: "fixture answer" },
+						},
+					],
+				}),
+			},
+		} as never);
+		try {
+			await expect(
+				native.prompt(`/${selection.name} format=brief`),
+			).rejects.toThrow();
+			expect(send).not.toHaveBeenCalled();
+			const outcome = native.prompt(prompt);
+			const observed = outcome.catch((error: unknown) => error);
+			await submitted.promise;
+			expect(observeCodexSkill).toHaveBeenCalledWith(
+				thread,
+				selection,
+				expect.any(AbortSignal),
+			);
+			expect(recordNativeAcceptance).not.toHaveBeenCalled();
+			binding.resolve(accepted ? original : undefined);
+			nativeTerminal.resolve(terminal);
+			if (accepted) {
+				await expect(observed).resolves.toMatchObject({ stopReason });
+				expect(recordNativeAcceptance).toHaveBeenCalledExactlyOnceWith(
+					original,
+				);
+				expect(update).toHaveBeenCalledExactlyOnceWith({
+					type: "text",
+					payload: { delta: "fixture answer" },
+				});
+				expect(markUnknown).not.toHaveBeenCalled();
+			} else {
+				expect(await observed).toBeInstanceOf(Error);
+				expect(markUnknown).toHaveBeenCalledOnce();
+				expect(update).not.toHaveBeenCalled();
+			}
+			expect(send).toHaveBeenCalledExactlyOnceWith(
+				id,
+				executionId,
+				prompt,
+				expect.any(Function),
+			);
+			expect(close).toHaveBeenCalledOnce();
+		} finally {
+			await native.close();
+		}
+	},
+);
 
 it.each([
 	["completed", true, "stop"],

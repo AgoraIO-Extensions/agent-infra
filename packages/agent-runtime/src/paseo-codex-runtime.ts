@@ -6,7 +6,10 @@ import {
 	openCodexModelTransport,
 } from "./codex-model-transport.js";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
-import type { PaseoCodexCompactModelPermit } from "./paseo-codex-compaction.js";
+import type {
+	PaseoCodexCompactModelPermit,
+	PaseoCodexSkillModelPermit,
+} from "./paseo-codex-compaction.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -73,6 +76,7 @@ export function configurePaseoCodex(
 				| {
 						session: typeof session;
 						compactPermit?: PaseoCodexCompactModelPermit;
+						skillPermit?: PaseoCodexSkillModelPermit;
 				  }
 				| undefined;
 			const option = options.modelOptions.find(
@@ -114,18 +118,20 @@ export function configurePaseoCodex(
 								throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 						};
 						signal.throwIfAborted();
-						if (original.compactPermit) {
-							const originalTurn = await original.compactPermit.binding;
+						const nativePermit = original.compactPermit ?? original.skillPermit;
+						if (nativePermit) {
+							const originalTurn = await nativePermit.binding;
 							assertSubmitted();
 							if (!originalTurn)
 								throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 							if (
-								context.manualCompaction !== true ||
+								(original.compactPermit && context.manualCompaction !== true) ||
+								(original.skillPermit && context.manualCompaction === true) ||
 								context.threadId !== originalTurn.thread ||
 								context.turnId !== originalTurn.turn
 							)
 								throw new CodexModelTurnBindingMismatch();
-							original.compactPermit.assertCurrent();
+							nativePermit.assertCurrent();
 						}
 						startup.clearModelConfirmation();
 						if (!original.compactPermit) await source.admit();
@@ -144,7 +150,7 @@ export function configurePaseoCodex(
 						let credential: string | undefined;
 						const assertCurrent = () => {
 							assertSubmitted();
-							original.compactPermit?.assertCurrent();
+							nativePermit?.assertCurrent();
 							request.revalidate?.();
 						};
 						try {
@@ -241,9 +247,13 @@ export function configurePaseoCodex(
 							}
 						: {}),
 					assertModelIdle: proxy.assertSessionIdle,
-					beginModelExecution: (next, compactPermit) => {
+					beginModelExecution: (next, compactPermit, skillPermit) => {
 						proxy.assertSessionIdle();
-						const original = { session: next ?? session, compactPermit };
+						const original = {
+							session: next ?? session,
+							compactPermit,
+							skillPermit,
+						};
 						submission = original;
 						startup.resetModelTurn();
 						return () => {

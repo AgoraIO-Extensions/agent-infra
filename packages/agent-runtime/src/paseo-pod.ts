@@ -539,7 +539,7 @@ export async function openPiPodDaemon(input: {
 		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
 		return {
 			...(permit.stdioCandidate && input.observeCodexCompaction
-				? { codexCompaction: openPaseoCodexCompactionChannel(socket) }
+				? { codexObservation: openPaseoCodexCompactionChannel(socket) }
 				: {}),
 			...(permit.openCodeWorkspaceRead
 				? { openCodeReadRoot: join(piPodPaths.sockets, nonce + ".reads") }
@@ -1130,7 +1130,9 @@ export async function runPaseoPodCompanion(
 				`${JSON.stringify({
 					provider,
 					...(permit.stdioCandidate && { stdioCandidate: true }),
-					...(provider === "opencode" && { workspace: cwd }),
+					...((provider === "opencode" || observeCodexCompaction) && {
+						workspace: cwd,
+					}),
 					...(claude
 						? {
 								model: permit.model,

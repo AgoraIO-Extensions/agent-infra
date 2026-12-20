@@ -231,6 +231,18 @@ export interface NativeSessionOptions {
 		command: RuntimeNativeCommandCommandV2;
 		authority: RuntimeNativeMetadataReadContextV1;
 	};
+	/** An explicit Skill selection created by the Host under the original Invocation. */
+	readonly paseoCodexSkill?: {
+		readonly selection: import("./paseo-codex-compaction.js").PaseoCodexSkillSelection;
+		readonly authority: RuntimeNativeMetadataReadContextV1;
+		readonly recordNativeAcceptance: (
+			binding: NonNullable<
+				Awaited<
+					import("./paseo-codex-compaction.js").PaseoCodexSkill["binding"]
+				>
+			>,
+		) => Promise<void>;
+	};
 	directory: string;
 	cwd: string;
 	/** Driver-owned reference used by Host authorization; never the vendor nativeId. */

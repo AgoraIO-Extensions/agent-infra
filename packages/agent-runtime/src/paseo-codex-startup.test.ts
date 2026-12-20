@@ -29,6 +29,7 @@ it.each([
 	"cold",
 	"restored",
 	"compaction",
+	"skill",
 	"disconnect",
 	"retire-admit",
 	"retire-bind",
@@ -37,7 +38,9 @@ it.each([
 	"preserves Codex authorization and transport outcomes for %s",
 	async (scenario) => {
 		const nativeId =
-			scenario === "restored" || scenario === "compaction"
+			scenario === "restored" ||
+			scenario === "compaction" ||
+			scenario === "skill"
 				? "paseo:session"
 				: undefined;
 		const threadId = randomUUID();
@@ -106,12 +109,16 @@ it.each([
 					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
 					expect(facts).toHaveLength(0);
 					expect(observer.hasSubmittedExecution?.()).toBe(false);
-					if (scenario === "compaction") {
+					if (scenario === "compaction" || scenario === "skill") {
 						const witnessed = Promise.withResolvers<PaseoCodexCompactBinding>();
-						retireSubmission = beginModelExecution?.(session, {
+						const permit = {
 							binding: witnessed.promise,
 							assertCurrent: vi.fn(),
-						});
+						};
+						retireSubmission =
+							scenario === "compaction"
+								? beginModelExecution?.(session, permit)
+								: beginModelExecution?.(session, undefined, permit);
 						const old = observer.beforeRequest(
 							{ ...context, turnId: "previous-turn" },
 							controller.signal,
@@ -130,7 +137,11 @@ it.each([
 						for (const unrelated of [
 							{ ...context, threadId: randomUUID() },
 							{ ...context, threadId: "paseo-sdk", turnId: randomUUID() },
-							{ ...context, manualCompaction: undefined },
+							{
+								...context,
+								manualCompaction:
+									scenario === "skill" ? (true as const) : undefined,
+							},
 						])
 							await expect(
 								observer.beforeRequest(unrelated, controller.signal),
@@ -237,7 +248,8 @@ it.each([
 			expect(ordinary).toHaveBeenCalledTimes(
 				scenario === "cold" ||
 					scenario === "restored" ||
-					scenario === "compaction"
+					scenario === "compaction" ||
+					scenario === "skill"
 					? 1
 					: 0,
 			);

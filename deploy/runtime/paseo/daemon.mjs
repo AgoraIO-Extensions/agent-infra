@@ -56,7 +56,7 @@ try {
 	const observer = codexCandidate && await import("./codex-candidate.mjs").then(
 		({ installCodexCandidate }) => installCodexCandidate(config, logger, (event) => {
 			process.stdout.write(`${JSON.stringify(event)}\n`);
-		}),
+		}, binding.workspace),
 	);
 	const daemon = await createPaseoDaemon(config, logger, {
 		lazyTerminalWorker: true,
@@ -73,7 +73,11 @@ try {
 			if (line.length > 512) throw new Error();
 			const command = JSON.parse(line);
 			if (command.type === "arm" && typeof command.token === "string" &&
-				typeof command.thread === "string") observer.arm(command);
+				typeof command.thread === "string" && (command.skill === undefined || (
+					command.skill && Object.keys(command.skill).length === 3 &&
+					typeof command.skill.name === "string" && typeof command.skill.path === "string" &&
+					typeof command.skill.parameter === "string"
+				))) observer.arm(command);
 			else if (command.type === "disarm" && typeof command.token === "string")
 				observer.disarm(command.token);
 			else throw new Error();

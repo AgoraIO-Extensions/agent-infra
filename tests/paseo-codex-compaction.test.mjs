@@ -108,3 +108,260 @@ for (const evidence of [
 		assert(!events.some(({ status }) => status === "completed"));
 	});
 }
+
+const cwd = "/workspace/current";
+const command = {
+	token: "skill-operation",
+	thread,
+	skill: {
+		name: "connection-result",
+		path: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+		parameter: "format=bullets",
+	},
+};
+const { name, path, parameter } = command.skill;
+const catalogEntry = { name, path, enabled: true };
+const selectedInput = [
+	{ type: "skill", name, path },
+	{ type: "text", text: `$${name} ${parameter}`, text_elements: [] },
+];
+
+function skillFixture() {
+	const events = [];
+	const observer = createCodexCompactionObserver(
+		(event) => events.push(event),
+		cwd,
+	);
+	const child = observer.openProcess("execution-process");
+	const discovery = observer.openProcess("discovery-process");
+	child.sent(request(1, "thread/loaded/list", {}));
+	child.received({ id: 1, result: { data: [thread] } });
+	observer.arm(command);
+	return { child, discovery, events, observer };
+}
+
+function catalog(child, rows = [catalogEntry], directory = cwd) {
+	child.sent(request(2, "skills/list", { cwds: [directory] }));
+	child.received({
+		id: 2,
+		result: { data: [{ cwd: directory, skills: rows }] },
+	});
+}
+
+test("accepts the selected Skill only after the exact native request is acknowledged", () => {
+	const { child, discovery, events } = skillFixture();
+	catalog(child);
+	child.sent(
+		request(3, "turn/start", { threadId: thread, input: selectedInput }),
+	);
+	child.received(turnEvent("turn/completed", previous, "completed"));
+	discovery.received({ id: 3, result: { turn: { id: previous } } });
+	assert.deepEqual(
+		events.map(({ type }) => type),
+		["armed"],
+	);
+	child.received({
+		id: 3,
+		result: { turn: { id: turn, status: "inProgress" } },
+	});
+	assert.deepEqual(events[1], {
+		type: "skill-accepted",
+		token: command.token,
+		process: "execution-process",
+		thread,
+		turn,
+	});
+	assert.equal(events.length, 2);
+	child.received(turnEvent("turn/completed", previous, "completed"));
+	discovery.received(turnEvent("turn/completed", turn, "completed"));
+	assert.equal(events.length, 2);
+	child.received(turnEvent("turn/completed", turn, "interrupted"));
+	assert.deepEqual(events[2], {
+		type: "skill-terminal",
+		token: command.token,
+		process: "execution-process",
+		thread,
+		turn,
+		status: "interrupted",
+	});
+});
+
+for (const [reason, change] of [
+	["missing catalog", ({ child }) => ({ child })],
+	[
+		"missing Skill",
+		({ child }) => {
+			catalog(child, []);
+			return { child };
+		},
+	],
+	[
+		"same name even with the approved path first",
+		({ child }) => {
+			catalog(child, [
+				catalogEntry,
+				{ ...catalogEntry, path: "/workspace/fake/SKILL.md" },
+			]);
+			return { child };
+		},
+	],
+	[
+		"disabled Skill",
+		({ child }) => {
+			catalog(child, [{ ...catalogEntry, enabled: false }]);
+			return { child };
+		},
+	],
+	[
+		"foreign catalog",
+		({ child }) => {
+			catalog(child, [catalogEntry], "/workspace/foreign");
+			return { child };
+		},
+	],
+	[
+		"wrong native process",
+		({ child, discovery }) => {
+			catalog(child);
+			return { child: discovery };
+		},
+	],
+	[
+		"wrong thread",
+		({ child }) => {
+			catalog(child);
+			return { child, threadId: "other-thread" };
+		},
+	],
+	[
+		"text-only fallback",
+		({ child }) => {
+			catalog(child);
+			return { child, input: selectedInput.slice(1) };
+		},
+	],
+	[
+		"wrong path",
+		({ child }) => {
+			catalog(child);
+			return {
+				child,
+				input: [
+					{ ...selectedInput[0], path: "/workspace/fake/SKILL.md" },
+					selectedInput[1],
+				],
+			};
+		},
+	],
+	[
+		"wrong parameter",
+		({ child }) => {
+			catalog(child);
+			return {
+				child,
+				input: [
+					selectedInput[0],
+					{ ...selectedInput[1], text: `$${name} format=brief` },
+				],
+			};
+		},
+	],
+]) {
+	test(`refuses the native Skill request before write (${reason})`, () => {
+		const fixture = skillFixture();
+		const { child, threadId = thread, input = selectedInput } = change(fixture);
+		assert.throws(
+			() => child.sent(request(3, "turn/start", { threadId, input })),
+			/SKILL_UNPROVEN/,
+		);
+		assert.equal(fixture.events.at(-1).type, "unproven");
+	});
+}
+
+test("a native Skill request without an explicit permit cannot reach the App Server", () => {
+	const { observer, child } = skillFixture();
+	observer.disarm(command.token);
+	assert.throws(
+		() =>
+			child.sent(
+				request(3, "turn/start", { threadId: thread, input: selectedInput }),
+			),
+		/SKILL_UNPROVEN/,
+	);
+});
+
+test("revocation while Paseo is resolving a Skill also blocks a late text fallback", () => {
+	const { observer, child, events } = skillFixture();
+	child.sent(request(2, "skills/list", { cwds: [cwd] }));
+	observer.disarm(command.token);
+	assert.throws(
+		() =>
+			child.sent(
+				request(3, "turn/start", {
+					threadId: thread,
+					input: selectedInput.slice(1),
+				}),
+			),
+		/SKILL_UNPROVEN/,
+	);
+	assert.deepEqual(
+		events.map(({ type }) => type),
+		["armed", "unproven"],
+	);
+});
+
+test("a sent Skill lease without the original ACK cannot be reused or accepted", () => {
+	const { observer, events, child } = skillFixture();
+	catalog(child);
+	child.sent(
+		request(3, "turn/start", { threadId: thread, input: selectedInput }),
+	);
+	child.received(turnEvent("turn/started", turn, "inProgress"));
+	observer.disarm(command.token);
+	child.received({ id: 3, result: { turn: { id: turn } } });
+	observer.arm(command);
+	assert.deepEqual(
+		events.map(({ type }) => type),
+		["armed", "unproven", "unavailable"],
+	);
+});
+
+test("a rejected or late replacement catalog cannot authorize the selected Skill", () => {
+	const { child, events } = skillFixture();
+	catalog(child);
+	child.sent(request(4, "skills/list", { cwds: [cwd] }));
+	child.received({
+		id: 2,
+		result: { data: [{ cwd, skills: [catalogEntry] }] },
+	});
+	child.received({ id: 4, error: { code: -32000 } });
+	assert.throws(
+		() =>
+			child.sent(
+				request(3, "turn/start", { threadId: thread, input: selectedInput }),
+			),
+		/SKILL_UNPROVEN/,
+	);
+	assert.equal(events.at(-1).type, "unproven");
+});
+
+test("a second native start or oversized write cannot bypass the armed selection", () => {
+	for (const repeat of [true, false]) {
+		const { child, events } = skillFixture();
+		catalog(child);
+		child.sent(
+			request(3, "turn/start", { threadId: thread, input: selectedInput }),
+		);
+		assert.throws(() => {
+			if (repeat)
+				child.sent(
+					request(4, "turn/start", { threadId: thread, input: selectedInput }),
+				);
+			else child.oversizedWrite();
+		}, /SKILL_UNPROVEN/);
+		assert.deepEqual(
+			events.map(({ type }) => type),
+			["armed", "unproven"],
+		);
+	}
+});

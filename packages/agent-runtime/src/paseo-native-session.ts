@@ -10,6 +10,9 @@ import {
 import type {
 	PaseoCodexCompaction,
 	PaseoCodexCompactModelPermit,
+	PaseoCodexSkill,
+	PaseoCodexSkillModelPermit,
+	PaseoCodexSkillSelection,
 } from "./paseo-codex-compaction.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import {
@@ -34,6 +37,11 @@ type SessionInput = {
 		thread: string,
 		signal: AbortSignal,
 	) => Promise<PaseoCodexCompaction>;
+	observeCodexSkill?: (
+		thread: string,
+		selection: PaseoCodexSkillSelection,
+		signal: AbortSignal,
+	) => Promise<PaseoCodexSkill>;
 	confirmOpenCodeReview?: PaseoTransport["confirmOpenCodeReview"];
 	transport: Pick<
 		PaseoTransport,
@@ -52,6 +60,7 @@ type SessionInput = {
 	beginModelExecution?: (
 		compactSession?: NativeSessionOptions,
 		compactPermit?: PaseoCodexCompactModelPermit,
+		skillPermit?: PaseoCodexSkillModelPermit,
 	) => () => void;
 	assertModelIdle?: () => void;
 	beginModelFreeCommand?: () => {
@@ -136,6 +145,7 @@ export async function openPaseoNativeSession({
 	model,
 	stdioCandidate,
 	observeCodexCompaction,
+	observeCodexSkill,
 	confirmOpenCodeReview,
 	hasConfirmedModelTurn,
 	close,
@@ -707,12 +717,23 @@ export async function openPaseoNativeSession({
 								.join("\n")
 						: undefined;
 			const messageId = session.executionId;
+			const skill = session.paseoCodexSkill;
+			const thread = session.codexThread?.expected;
+			const skillPrompt =
+				skill && `/${skill.selection.name} ${skill.selection.parameter}`;
 			if (
 				active ||
 				!messageId ||
 				typeof prompt !== "string" ||
-				(prompt.trimStart().startsWith("/") &&
-					!(prompt === "/review" && session.openCodeReview))
+				(skill
+					? !stdioCandidate ||
+						!thread ||
+						!observeCodexSkill ||
+						!beginModelExecution ||
+						prompt !== skillPrompt ||
+						session.openCodeReview !== undefined
+					: prompt.trimStart().startsWith("/") &&
+						!(prompt === "/review" && session.openCodeReview))
 			)
 				throw unknown();
 			lifetime.signal.throwIfAborted();
@@ -723,6 +744,10 @@ export async function openPaseoNativeSession({
 			const observation = new AbortController();
 			const events = new EventTarget();
 			const signal = AbortSignal.any([lifetime.signal, observation.signal]);
+			const stopBeforeAcceptance = () => observation.abort();
+			skill?.authority.signal.addEventListener("abort", stopBeforeAcceptance, {
+				once: true,
+			});
 			const reads =
 				openCodeRead && !session.openCodeReview
 					? openPaseoReadTurn(session, openCodeRead, signal)
@@ -741,6 +766,8 @@ export async function openPaseoNativeSession({
 			let boundTurn: string | undefined;
 			let epoch: string | undefined;
 			let unsubscribe: (() => Promise<void>) | undefined;
+			let skillWitness: PaseoCodexSkill | undefined;
+			let nativeSkillTerminal: Awaited<PaseoCodexSkill["terminal"]>;
 			try {
 				unsubscribe = await transport.subscribe(id, (message) => {
 					const { event } = message;
@@ -785,6 +812,13 @@ export async function openPaseoNativeSession({
 						event.type === "turn_canceled" ||
 						event.type === "turn_failed"
 					) {
+						if (skill) {
+							// An old native turn can finish the SDK's projected foreground
+							// turn. Read its timeline without consuming that projected status.
+							timelineChanged = true;
+							events.dispatchEvent(new Event("change"));
+							return;
+						}
 						if (!event.turnId || terminals.size >= 32) {
 							observation.abort();
 							return;
@@ -803,6 +837,65 @@ export async function openPaseoNativeSession({
 				signal.throwIfAborted();
 				const review = session.openCodeReview;
 				let beforeReview: { epoch: string; seq: number } | undefined;
+				let skillPermit: PaseoCodexSkillModelPermit | undefined;
+				if (skill && thread && observeCodexSkill) {
+					const revalidate = async () => {
+						signal.throwIfAborted();
+						await skill.authority.revalidate();
+						signal.throwIfAborted();
+					};
+					const skills = await transport.commands(
+						id,
+						signal,
+						revalidate,
+						() => true,
+					);
+					const selected = skills.filter(
+						(row) => row.name === skill.selection.name,
+					);
+					if (
+						skills.length > 128 ||
+						selected.length !== 1 ||
+						selected[0]?.kind !== "skill"
+					)
+						throw unknown();
+					await revalidate();
+					const witness = await observeCodexSkill(
+						thread,
+						skill.selection,
+						signal,
+					);
+					skillWitness = witness;
+					const binding = witness.binding.then(async (binding) => {
+						if (!sent || !binding || binding.thread !== thread) return;
+						await revalidate();
+						await skill.recordNativeAcceptance(binding);
+						signal.throwIfAborted();
+						skill.authority.assertCurrent();
+						skill.authority.signal.removeEventListener(
+							"abort",
+							stopBeforeAcceptance,
+						);
+						return binding;
+					});
+					void binding.catch(() => observation.abort());
+					void witness.terminal.then((terminal) => {
+						if (!terminal) observation.abort();
+						else {
+							nativeSkillTerminal = terminal;
+							timelineChanged = true;
+							events.dispatchEvent(new Event("change"));
+						}
+					});
+					skillPermit = {
+						binding,
+						assertCurrent() {
+							signal.throwIfAborted();
+							witness.assertCurrent();
+						},
+					};
+					await revalidate();
+				}
 				if (reads) {
 					const rows = await transport.commands(
 						id,
@@ -869,9 +962,14 @@ export async function openPaseoNativeSession({
 				}
 				await transport.send(id, messageId, prompt, () => {
 					signal.throwIfAborted();
+					skill?.authority.assertCurrent();
 					review?.authority.assertCurrent();
 					review?.onSubmit();
-					endModelExecution = beginModelExecution?.();
+					endModelExecution = beginModelExecution?.(
+						undefined,
+						undefined,
+						skillPermit,
+					);
 					sent = true;
 				});
 				// SDK notices wake the reader. Only a timeline page containing this
@@ -907,7 +1005,11 @@ export async function openPaseoNativeSession({
 							item.clientMessageId === messageId &&
 							item.text === prompt,
 					);
-					if (!matches.length && !boundTurn && !observedTerminals.size)
+					if (
+						!matches.length &&
+						!boundTurn &&
+						(skill ? !nativeSkillTerminal : !observedTerminals.size)
+					)
 						continue;
 					const turnId = matches[0]?.turnId;
 					if (
@@ -917,6 +1019,8 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					boundTurn = turnId;
+					if (skillPermit && !(await skillPermit.binding)) throw unknown();
+					signal.throwIfAborted();
 					if (piReads) {
 						for (const row of page.entries)
 							if (row.turnId === turnId && row.item.type === "tool_call")
@@ -931,7 +1035,13 @@ export async function openPaseoNativeSession({
 						!hasConfirmedModelTurn()
 					)
 						observedTerminals.set(turnId, "error");
-					const status = observedTerminals.get(turnId);
+					const status = skill
+						? page.agent?.activeTurn === null && nativeSkillTerminal
+							? { completed: "stop", failed: "error", interrupted: "aborted" }[
+									nativeSkillTerminal
+								]
+							: undefined
+						: observedTerminals.get(turnId);
 					if (page.agent?.provider === "codex") {
 						for (const row of page.entries) {
 							const shell = readShell(row, turnId);
@@ -1053,6 +1163,11 @@ export async function openPaseoNativeSession({
 				throw error;
 			} finally {
 				endModelExecution?.();
+				skill?.authority.signal.removeEventListener(
+					"abort",
+					stopBeforeAcceptance,
+				);
+				skillWitness?.close();
 				active = undefined;
 				try {
 					// A release failure cannot turn a pre-send rejection into an unknown submission.

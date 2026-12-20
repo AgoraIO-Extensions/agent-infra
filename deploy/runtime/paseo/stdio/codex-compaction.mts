@@ -7,6 +7,7 @@ type ProcessState = {
 	finished: Set<string>;
 	requests: Map<RpcId, { method: string; thread?: string }>;
 	usable: boolean;
+	blockTurns?: true;
 };
 
 type Binding = {
@@ -19,8 +20,23 @@ type Binding = {
 
 type Event =
 	| { type: "armed" | "unavailable" | "unproven"; token: string }
+	| ({ type: "skill-accepted" } & Omit<Binding, "item">)
+	| ({ type: "skill-terminal"; status: TurnStatus } & Omit<Binding, "item">)
 	| ({ type: "bound" } & Binding)
-	| ({ type: "terminal"; status: "completed" | "failed" | "interrupted" } & Binding);
+	| ({ type: "terminal"; status: TurnStatus } & Binding);
+type TurnStatus = "completed" | "failed" | "interrupted";
+
+type SkillSelection = { name: string; path: string; parameter: string };
+type PendingSkill = {
+	token: string;
+	process: ProcessState;
+	thread: string;
+	selection: SkillSelection;
+	catalogRequest?: RpcId;
+	catalogConfirmed?: boolean;
+	request?: RpcId;
+	turn?: string;
+};
 
 type Pending = {
 	token: string;
@@ -47,12 +63,18 @@ const rpc = (value: unknown): RpcId | undefined =>
 		? value
 		: id(value);
 
-export function createCodexCompactionObserver(publish: (event: Event) => void) {
+export function createCodexCompactionObserver(publish: (event: Event) => void, cwd?: string) {
 	const processes = new Set<ProcessState>();
 	let pending: Pending | undefined;
+	let skill: PendingSkill | undefined;
 
 	function unproven(process: ProcessState) {
 		process.usable = false;
+		if (skill?.process === process) {
+			process.blockTurns = true;
+			publish({ type: "unproven", token: skill.token });
+			skill = undefined;
+		}
 		if (pending?.process !== process) return;
 		const { token } = pending;
 		pending = undefined;
@@ -74,6 +96,33 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 		process.threads.add(thread);
 	}
 
+	function rejectSkill(process: ProcessState): never {
+		if (skill) unproven(skill.process);
+		process.blockTurns = true;
+		unproven(process);
+		throw new Error("RUNTIME_PASEO_CODEX_SKILL_UNPROVEN");
+	}
+
+	function selectedInput(input: unknown, selection: SkillSelection) {
+		if (!Array.isArray(input) || input.length !== 2) return false;
+		const chosen = record(input[0]);
+		const task = record(input[1]);
+		return chosen?.type === "skill" && Object.keys(chosen).length === 3 &&
+			chosen.name === selection.name && chosen.path === selection.path &&
+			task?.type === "text" && Object.keys(task).length === 3 &&
+			task.text === `$${selection.name} ${selection.parameter}` &&
+			Array.isArray(task.text_elements) && task.text_elements.length === 0;
+	}
+
+	function selectedCatalog(result: Record<string, unknown> | undefined, selection: SkillSelection) {
+		if (!Array.isArray(result?.data) || result.data.length !== 1) return false;
+		const directory = record(result.data[0]);
+		if (directory?.cwd !== cwd || !Array.isArray(directory?.skills) || directory.skills.length > 128)
+			return false;
+		const [entry, duplicate] = directory.skills.map(record).filter((row) => row?.name === selection.name);
+		return !!entry && !duplicate && entry.path === selection.path && entry.enabled === true;
+	}
+
 	function sent(process: ProcessState, value: unknown) {
 		const frame = record(value);
 		const method = frame?.method;
@@ -81,6 +130,29 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 		const params = record(frame?.params);
 		const thread = id(params?.threadId);
 		if (typeof method !== "string") return;
+		if (method === "skills/list" && skill?.process === process) {
+			if (requestId === undefined || process.requests.has(requestId) ||
+				skill.catalogRequest !== undefined || skill.request !== undefined)
+				rejectSkill(process);
+			skill.catalogConfirmed = false;
+			if (Array.isArray(params?.cwds) && params.cwds.length === 1 && params.cwds[0] === cwd)
+				skill.catalogRequest = requestId;
+			return;
+		}
+		if (method === "turn/start") {
+			if (process.blockTurns) rejectSkill(process);
+			const input = params?.input;
+			if (skill) {
+				if (skill.process !== process || !process.usable || skill.thread !== thread ||
+					requestId === undefined || process.requests.has(requestId) || skill.request !== undefined ||
+					skill.catalogRequest !== undefined || !skill.catalogConfirmed || process.active.has(skill.thread) ||
+					!selectedInput(input, skill.selection)) rejectSkill(process);
+				skill.request = requestId;
+				return;
+			}
+			if (Array.isArray(input) && input.some((entry) => record(entry)?.type === "skill"))
+				rejectSkill(process);
+		}
 		if (method === "thread/compact/start") {
 			if (
 				requestId === undefined ||
@@ -114,6 +186,27 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 
 	function reply(process: ProcessState, requestId: RpcId, frame: Record<string, unknown>) {
 		const result = record(frame.result);
+		if (skill?.process === process) {
+			if (skill.catalogRequest === requestId) {
+				skill.catalogRequest = undefined;
+				skill.catalogConfirmed = frame.error === undefined && selectedCatalog(result, skill.selection);
+				return;
+			}
+			if (skill.request === requestId) {
+				const accepted = record(result?.turn);
+				const turn = id(accepted?.id);
+				const active = process.active.get(skill.thread);
+				if (!turn || skill.turn || accepted?.status !== "inProgress" || frame.error !== undefined ||
+					process.finished.has(turn) || (active !== undefined && active !== turn)) {
+					unproven(process);
+					return;
+				}
+				process.active.set(skill.thread, turn);
+				skill.turn = turn;
+				publish({ type: "skill-accepted", token: skill.token, process: process.identity, thread: skill.thread, turn });
+				return;
+			}
+		}
 		if (pending?.process === process && pending.request === requestId) {
 			if (pending.acknowledged || !result || Object.keys(result).length || frame.error !== undefined) {
 				unproven(process);
@@ -165,9 +258,15 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 		const operation = pending?.process === process && pending.thread === thread
 			? pending
 			: undefined;
+		const selectedSkill = skill?.process === process && skill.thread === thread ? skill : undefined;
 		switch (frame.method) {
 			case "turn/started":
 				if (!turnId || turn?.status !== "inProgress") return;
+				if (selectedSkill && (selectedSkill.request === undefined ||
+					(selectedSkill.turn && selectedSkill.turn !== turnId) || process.finished.has(turnId))) {
+					unproven(process);
+					return;
+				}
 				if (operation && (operation.request === undefined || operation.turn ||
 					process.finished.has(turnId) || process.active.has(thread))) {
 					unproven(process);
@@ -200,8 +299,17 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 				}
 				process.finished.add(turnId);
 				if (process.active.get(thread) === turnId) process.active.delete(thread);
-				if (!operation || operation.turn !== turnId) return;
 				const status = turn?.status;
+				if (selectedSkill?.turn === turnId) {
+					if (status !== "completed" && status !== "failed" && status !== "interrupted") {
+						unproven(process);
+						return;
+					}
+					skill = undefined;
+					publish({ type: "skill-terminal", token: selectedSkill.token, process: process.identity, thread, turn: turnId, status });
+					return;
+				}
+				if (!operation || operation.turn !== turnId) return;
 				if (!operation.binding || (
 					status !== "failed" && status !== "interrupted" &&
 					(status !== "completed" || !operation.completed)
@@ -216,21 +324,28 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 	}
 
 	return {
-		arm({ token, thread }: Pick<Binding, "token" | "thread">) {
+		arm({ token, thread, skill: selection }: Pick<Binding, "token" | "thread"> & { skill?: SkillSelection }) {
 			const candidates = [...processes].filter((process) => process.usable && process.threads.has(thread));
 			const process = candidates[0];
 			if (
-				!id(token) || !id(thread) || pending || candidates.length !== 1 || !process ||
+				!id(token) || !id(thread) || pending || skill || candidates.length !== 1 || !process ||
 				process.active.has(thread) ||
-				[...process.requests.values()].some((entry) => entry.method === "turn/start" && entry.thread === thread)
+				[...process.requests.values()].some((entry) => entry.method === "turn/start" && entry.thread === thread) ||
+				(selection !== undefined && (!cwd || !id(selection.name) ||
+					selection.path !== `/opt/agent-infra-paseo-skills/${selection.name}/SKILL.md` ||
+					!/^format=(brief|bullets)$/.test(selection.parameter)))
 			) {
 				publish({ type: "unavailable", token });
 				return;
 			}
-			pending = { token, process, thread };
+			if (selection) skill = { token, process, thread, selection: { ...selection } };
+			else pending = { token, process, thread };
 			publish({ type: "armed", token });
 		},
 		disarm(token: string) {
+			// The SDK may already be preparing an armed prompt even if nothing
+			// reached the wire yet. A late text downgrade must not leave this process.
+			if (skill?.token === token) unproven(skill.process);
 			if (pending?.token !== token) return;
 			if (pending.request !== undefined) unproven(pending.process);
 			else pending = undefined;
@@ -244,6 +359,10 @@ export function createCodexCompactionObserver(publish: (event: Event) => void) {
 			return {
 				sent: (value: unknown) => sent(process, value),
 				received: (value: unknown) => received(process, value),
+				oversizedWrite() {
+					if (skill || process.blockTurns) rejectSkill(process);
+					unproven(process);
+				},
 				close() {
 					processes.delete(process);
 					unproven(process);

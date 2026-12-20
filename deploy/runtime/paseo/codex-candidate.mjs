@@ -18,7 +18,7 @@ function observeAppServer(child, witness) {
 				witness.close();
 				throw error;
 			}
-		} else witness.close();
+		} else witness.oversizedWrite();
 		return nativeWrite(bytes, ...options);
 	};
 	let pending = [];
@@ -55,7 +55,7 @@ function observeAppServer(child, witness) {
 	return child;
 }
 
-export async function installCodexCandidate(config, logger, publish) {
+export async function installCodexCandidate(config, logger, publish, cwd) {
 	const server = new URL("./", import.meta.resolve("@getpaseo/server"));
 	const { CodexAppServerAgentClient } = await import(
 		new URL("agent/providers/codex-app-server-agent.js", server).href
@@ -66,7 +66,7 @@ export async function installCodexCandidate(config, logger, publish) {
 		settings.command.argv.length !== 1 ||
 		settings.command.argv[0] !== executable
 	) throw unavailable();
-	const observer = createCodexCompactionObserver(publish);
+	const observer = createCodexCompactionObserver(publish, cwd);
 	config.agentClients.codex = new CodexAppServerAgentClient(logger, settings, {
 		appServerProcess: {
 			async resolvePrefix({ runtimeSettings }) {
