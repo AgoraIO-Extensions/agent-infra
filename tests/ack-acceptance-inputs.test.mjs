@@ -361,3 +361,33 @@ test("hosted OIDC passes the original run inputs without opening the kubeconfig"
 		{ message: codes.target },
 	);
 });
+
+test("protected compatibility input preserves the no-browser login shape", async (t) => {
+	const f = fixture(t, "prod", "compatibility");
+	const options = {
+		deploymentRoot: f.deploymentRoot,
+		environment: "prod",
+		args: ["--env", "prod"],
+		env: f.env,
+	};
+	const legacy = await readAcceptanceInputs(options);
+	const { source, ...selected } = await readAcceptanceInputs({
+		...options,
+		sourceSelection: {},
+	});
+	assert.deepEqual(selected, legacy);
+	assert.equal(source.bindingSourceSha, undefined);
+	await source.verifyCurrent();
+	await assert.rejects(
+		readAcceptanceInputs({ ...options, sourceSelection: null }),
+		{ message: codes.target },
+	);
+	await assert.rejects(
+		readAcceptanceInputs({
+			...options,
+			sourceSelection: {},
+			worktree: f.worktree,
+		}),
+		{ message: codes.target },
+	);
+});
