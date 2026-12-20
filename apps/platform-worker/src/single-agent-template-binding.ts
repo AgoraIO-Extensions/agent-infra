@@ -226,7 +226,7 @@ function verifiedScopedBinding(
 }
 
 /** A current Scope follows Agent configuration revisions, even when Runtime inputs are unchanged. */
-export async function readClaudePaseoConfigurationRevisionV1(
+export async function readNamedPaseoConfigurationRevisionV1(
 	source: WorkerTemplateBindingSourceV1,
 	agentId: string,
 ) {

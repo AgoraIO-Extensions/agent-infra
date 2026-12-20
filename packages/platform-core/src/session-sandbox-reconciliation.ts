@@ -330,6 +330,8 @@ export interface SessionSandboxRuntimeStateV1 {
 	readonly controlSource?: SessionSandboxSourceV1;
 	/** Original verified preparation for an already registered named Paseo operation. */
 	readonly retainedPaseoSource?: SessionSandboxSourceV1;
+	/** The original ordinary binding still matches current Agent and resource authority. */
+	readonly retainedOrdinaryBusiness?: true;
 	readonly sandbox: SessionSandboxBindingV1;
 	readonly resourceFence: number;
 	readonly desiredState: "running" | "stopped";

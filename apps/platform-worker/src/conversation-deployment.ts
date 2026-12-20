@@ -118,7 +118,7 @@ import {
 	sigCoreSdkTrialImageFromDeployment,
 } from "./sig-core-sdk-trial.js";
 import {
-	readClaudePaseoConfigurationRevisionV1,
+	readNamedPaseoConfigurationRevisionV1,
 	workerTemplateBindingsForAgentV1,
 } from "./single-agent-template-binding.js";
 import { workloadEgressRulesV1 } from "./workload-network.js";
@@ -742,11 +742,19 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			}
 			const sandboxResourceForDrain = input.sandboxResource;
 			const frozen = sandboxResourceForDrain?.retainedPaseoSource;
+			const retainedOrdinaryBusiness =
+				sandboxResourceForDrain?.retainedOrdinaryBusiness === true;
+			const firstSend =
+				input.purpose === "business" &&
+				["turn.submit", "turn.supplement", "native-capability.invoke"].includes(
+					input.command,
+				);
 			if (
 				frozen &&
 				!input.archiveRecovery &&
-				input.registeredRuntime &&
-				((drainCacheableCommands as ReadonlySet<string>).has(input.command) ||
+				(input.registeredRuntime || retainedOrdinaryBusiness) &&
+				((retainedOrdinaryBusiness && firstSend) ||
+					(drainCacheableCommands as ReadonlySet<string>).has(input.command) ||
 					input.command === "session.status" ||
 					(input.purpose === "control" &&
 						(input.command === "turn.stop" ||
@@ -758,17 +766,26 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					frozen.modelProjection,
 				).standardTemplateBinding;
 				const originalStdio = originalBinding.paseoStdioCandidate;
+				const namedBrowser =
+					originalBinding.claudePaseoScope ||
+					(originalBinding.driver === "claude" &&
+						originalBinding.transport === "paseo-sdk-pod");
+				const ordinary = !originalStdio && !namedBrowser;
+				const ordinaryBusiness =
+					ordinary &&
+					retainedOrdinaryBusiness &&
+					workload.templateModelBindings.some((binding) =>
+						isDeepStrictEqual(binding, originalBinding),
+					);
 				const { sandbox, policy, observation, resourceFence } = frozen;
 				if (
 					!policy ||
 					!observation ||
-					originalBinding.transport !== "paseo-sdk-pod" ||
-					(originalStdio
-						? !isDeepStrictEqual(
-								originalStdio,
-								sandboxResourceForDrain.paseoStdioCandidate,
-							)
-						: browser?.modelBinding.driver !== "claude") ||
+					!isDeepStrictEqual(
+						originalStdio,
+						sandboxResourceForDrain.paseoStdioCandidate,
+					) ||
+					(firstSend && !ordinaryBusiness) ||
 					sandbox.agentId !== input.agentId ||
 					sandbox.sessionId !== input.conversationId ||
 					sandbox.generation !== input.sessionGeneration ||
@@ -790,7 +807,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					throw new Error("Original Paseo Session is unavailable");
 				const currentCandidateDeadline = async () => {
 					const currentConfigurationRevision =
-						await readClaudePaseoConfigurationRevisionV1(
+						await readNamedPaseoConfigurationRevisionV1(
 							workload,
 							sandbox.agentId,
 						);
@@ -814,10 +831,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						).some((binding) => isDeepStrictEqual(binding, originalBinding))
 					)
 						return undefined;
-					if (originalStdio)
-						return input.candidateBusinessDecision
-							? original.validUntil
-							: undefined;
+					if (originalStdio && !input.candidateBusinessDecision)
+						return undefined;
+					if (originalStdio && originalBinding.driver !== "claude")
+						return original.validUntil;
 					if (!browser) return undefined;
 					const binding = {
 						agentId: sandbox.agentId,
@@ -850,10 +867,15 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					(!workload.holdCandidateDecision ||
 						input.candidateBusinessDecision === true);
 				const businessRenewalValidUntil =
-					renew || businessStatus
+					!ordinary && (renew || businessStatus)
 						? await currentCandidateDeadline()
 						: undefined;
-				if (renew && businessRenewalValidUntil === undefined)
+				if (
+					renew &&
+					(ordinary
+						? !ordinaryBusiness
+						: businessRenewalValidUntil === undefined)
+				)
 					throw new ConversationRuntimeHostError(
 						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
 						true,
@@ -866,7 +888,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					(resource) => resource.kind === "Service",
 				);
 				if (
-					pod?.uid !== input.registeredRuntime.sessionPodUid ||
+					!pod?.uid ||
+					(input.registeredRuntime &&
+						pod.uid !== input.registeredRuntime.sessionPodUid) ||
 					pod.namespace !== policy.namespace ||
 					pod.name !== sandbox.resourceName ||
 					!service?.uid ||
@@ -906,9 +930,10 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					service.namespace,
 					deployment.service.port,
 					sandbox.sandboxId,
-					false,
+					!!policy.podController &&
+						!usesPaseoSdkRuntime(frozen.modelProjection),
 					pod.uid,
-					input.registeredRuntime.sessionPodUid,
+					input.registeredRuntime?.sessionPodUid,
 				);
 				await probeOriginalSession(
 					input,
@@ -924,12 +949,15 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				return {
 					...target,
 					workerId: signing.workerId,
+					retainedRuntimeRoute: true as const,
 					...(browser && { sessionBrowserFacts: true as const }),
 					...(businessRenewalValidUntil === undefined
 						? {}
 						: { businessRenewalValidUntil }),
 					...(input.command === "session.status" &&
-					businessRenewalValidUntil === undefined
+					(ordinary
+						? !ordinaryBusiness
+						: businessRenewalValidUntil === undefined)
 						? { originalStatusOnly: true as const }
 						: {}),
 					connectionConsumer,
@@ -965,12 +993,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						? validateRuntimeModelProjectionV4(modelProjection)
 						: undefined;
 				const frozen = projection?.standardTemplateBinding.paseoStdioCandidate;
-				if (
-					frozen ||
-					input.sandboxResource?.paseoStdioCandidate ||
-					active?.target.agentId === input.agentId
-				) {
-					const revision = await readClaudePaseoConfigurationRevisionV1(
+				if (frozen || input.sandboxResource?.paseoStdioCandidate) {
+					const revision = await readNamedPaseoConfigurationRevisionV1(
 						workload,
 						input.agentId,
 					);
@@ -1004,8 +1028,8 @@ export function createProductionConversationRuntimeResolverV2(options: {
 
 			if (
 				input.command === "execution.renew" &&
-				sessionBrowser?.modelBinding.claudePaseoScope &&
-				!sessionBrowser.modelBinding.paseoStdioCandidate
+				(sessionBrowser?.modelBinding.claudePaseoScope ||
+					input.sandboxResource?.paseoStdioCandidate?.provider === "claude")
 			)
 				throw new ConversationRuntimeHostError(
 					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
@@ -1070,7 +1094,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				) {
 					const scope = workload.claudePaseoCandidate;
 					currentConfigurationRevision =
-						await readClaudePaseoConfigurationRevisionV1(
+						await readNamedPaseoConfigurationRevisionV1(
 							workload,
 							input.agentId,
 						);
@@ -1145,7 +1169,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 						{ ...workload, policy: agentPolicy },
 						state,
 						currentConfigurationRevision ??
-							(await readClaudePaseoConfigurationRevisionV1(
+							(await readNamedPaseoConfigurationRevisionV1(
 								workload,
 								input.agentId,
 							)),
@@ -1443,6 +1467,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							}
 						: {}),
 					...(sessionBrowser ? { sessionBrowserFacts: true as const } : {}),
+					...(input.command === "session.status" &&
+						input.sandboxResource?.paseoStdioCandidate?.provider ===
+							"claude" && { originalStatusOnly: true as const }),
 					workerId: signing.workerId,
 					connectionConsumer,
 				};
@@ -2420,10 +2447,7 @@ function createSessionSandboxAllocationResolverV1(
 			retainedTextOnly,
 			observation?.retainedPaseo,
 			requireCurrentTemplateTrust
-				? await readClaudePaseoConfigurationRevisionV1(
-						workload,
-						binding.agentId,
-					)
+				? await readNamedPaseoConfigurationRevisionV1(workload, binding.agentId)
 				: undefined,
 		);
 		if (

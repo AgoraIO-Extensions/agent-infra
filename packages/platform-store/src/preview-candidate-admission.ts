@@ -9,6 +9,9 @@ export type CandidateAdmission = (input: {
 	readonly actorId: string;
 	readonly principalKind?: string;
 	readonly operation: string;
+	readonly session?: {
+		readonly paseoStdioCandidate?: PaseoStdioCandidateIdentityV1;
+	};
 }) => Promise<
 	| {
 			readonly configurationRevision: number;

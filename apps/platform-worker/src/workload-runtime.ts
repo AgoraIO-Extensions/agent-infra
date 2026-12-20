@@ -28,6 +28,7 @@ import {
 	type ModelCatalogAdapterV1,
 	ModelConfigurationErrorV1,
 	type PaseoStdioCandidateBindingV1,
+	paseoStdioCandidateIdentityV1,
 	projectRuntimeModelConfigurationV1,
 	projectRuntimeModelConfigurationV4,
 	resolveClaudePaseoCandidateModelBindingV1,
@@ -99,7 +100,7 @@ import {
 import { runtimeFetch } from "./runtime-transport.js";
 import { matchesSigCoreSdkTrialBinding } from "./sig-core-sdk-trial.js";
 import {
-	readClaudePaseoConfigurationRevisionV1,
+	readNamedPaseoConfigurationRevisionV1,
 	type WorkerSingleAgentTemplateReleaseV1,
 	type WorkerTemplateBindingSourceV1,
 	workerTemplateBindingsForAgentV1,
@@ -1190,8 +1191,8 @@ export function createWorkloadRuntimeV1(
 	};
 	const previewCandidate =
 		options.paseoStdioCandidate ?? options.claudePaseoCandidate;
-	const currentClaudeRevision = (agentId: string) =>
-		readClaudePaseoConfigurationRevisionV1(catalog, agentId);
+	const currentNamedPaseoRevision = (agentId: string) =>
+		readNamedPaseoConfigurationRevisionV1(catalog, agentId);
 	const bindingsForAgent = (
 		agentId: string,
 		currentConfigurationRevision?: number,
@@ -2095,7 +2096,7 @@ export function createWorkloadRuntimeV1(
 			false,
 			undefined,
 			undefined,
-			await currentClaudeRevision(state.agentId),
+			await currentNamedPaseoRevision(state.agentId),
 		);
 		for (const recovery of values) {
 			const activationFence = recoveryActivationFence(recovery);
@@ -2174,7 +2175,7 @@ export function createWorkloadRuntimeV1(
 					);
 				return health;
 			}
-			const currentConfigurationRevision = await currentClaudeRevision(
+			const currentConfigurationRevision = await currentNamedPaseoRevision(
 				state.agentId,
 			);
 			if (state.phase === "ready" && candidateKeyless(state))
@@ -2303,7 +2304,7 @@ export function createWorkloadRuntimeV1(
 					passedPodUid = podUid;
 				},
 			},
-			await currentClaudeRevision(state.agentId),
+			await currentNamedPaseoRevision(state.agentId),
 		).observe(
 			desired(state),
 			{ uid: binding.workloadUid, generation: binding.workloadGeneration },
@@ -2457,10 +2458,14 @@ export function createWorkloadRuntimeV1(
 			if (
 				source.kind !== "standard" ||
 				(source.templateId !== "claude" &&
-					previewCandidate?.target.agentId !== state.agentId) ||
+					previewCandidate?.target.agentId !== state.agentId &&
+					state.attemptedDeploymentBinding === undefined) ||
 				!/^agent-infra-preview-p[2-5]$/u.test(options.policy.namespace)
 			)
 				return undefined;
+			const stdio = options.paseoStdioCandidate;
+			if (stdio?.target.agentId === state.agentId)
+				return paseoStdioCandidateIdentityV1(stdio).sha256;
 			const fingerprint = (currentConfigurationRevision?: number) => {
 				try {
 					const binding = standardTemplateModelBindingV1(
@@ -2475,7 +2480,7 @@ export function createWorkloadRuntimeV1(
 				}
 			};
 			return previewCandidate?.target.agentId === state.agentId
-				? currentClaudeRevision(state.agentId).then(fingerprint)
+				? currentNamedPaseoRevision(state.agentId).then(fingerprint)
 				: fingerprint();
 		},
 		async deploymentBindingChanged(state) {
@@ -2497,7 +2502,7 @@ export function createWorkloadRuntimeV1(
 					configuration.source,
 					bindingsForAgent(
 						state.agentId,
-						await currentClaudeRevision(state.agentId),
+						await currentNamedPaseoRevision(state.agentId),
 					),
 				);
 				return (
@@ -2721,7 +2726,7 @@ export function createWorkloadRuntimeV1(
 					? previewCandidate
 					: undefined;
 			const currentConfigurationRevision = scoped
-				? await currentClaudeRevision(state.agentId)
+				? await currentNamedPaseoRevision(state.agentId)
 				: undefined;
 			const agentBindings = bindingsForAgent(
 				state.agentId,
@@ -2800,7 +2805,7 @@ export function createWorkloadRuntimeV1(
 			) {
 				let valid = false;
 				try {
-					const latestConfigurationRevision = await currentClaudeRevision(
+					const latestConfigurationRevision = await currentNamedPaseoRevision(
 						state.agentId,
 					);
 					const binding =
@@ -3095,7 +3100,7 @@ export function createWorkloadRuntimeV1(
 					replicas: 1,
 				});
 			await restoreSnapshotProjection(state);
-			const currentConfigurationRevision = await currentClaudeRevision(
+			const currentConfigurationRevision = await currentNamedPaseoRevision(
 				state.agentId,
 			);
 			const adapter = createAdapter(
@@ -3398,7 +3403,7 @@ export function createWorkloadRuntimeV1(
 		async activateSecrets(state, input) {
 			assertCandidateMaterializationAllowed(state);
 			await restoreSnapshotProjection(state);
-			const currentConfigurationRevision = await currentClaudeRevision(
+			const currentConfigurationRevision = await currentNamedPaseoRevision(
 				state.agentId,
 			);
 			const adapter = createAdapter(
@@ -3558,7 +3563,7 @@ export function createWorkloadRuntimeV1(
 				return;
 			}
 			// 只在本次晋升的短窗口内复用未变化 Pod 的证明；仍核对资源与 HTTP health。
-			const currentConfigurationRevision = await currentClaudeRevision(
+			const currentConfigurationRevision = await currentNamedPaseoRevision(
 				state.agentId,
 			);
 			const adapter = createAdapter(

@@ -9,6 +9,10 @@ import {
 	type SessionSandboxSourceV1,
 } from "@agent-infra/platform-core";
 import type postgres from "postgres";
+import {
+	paseoStdioSessionBindingMatchesV1,
+	readPaseoStdioSessionBindingV1,
+} from "./preview-candidate-admission.js";
 import { isSessionSandboxPolicyCurrentV1 } from "./session-sandbox.js";
 import { decodePersistedWorkloadStateV1 } from "./workload-reconciliation.js";
 
@@ -200,6 +204,17 @@ export async function persistSessionSandboxUpgradeIntents(
 			payload.sessionGeneration !== sandbox.generation ||
 			// A generation isolation snapshot belongs to that flow, not an upgrade.
 			Object.hasOwn(payload, "sourceSnapshot")
+		)
+			continue;
+		if (
+			!paseoStdioSessionBindingMatchesV1(
+				await readPaseoStdioSessionBindingV1(
+					transaction,
+					conversationId,
+					sandbox.agentId,
+				),
+				decoded.state.verified?.modelProjection,
+			)
 		)
 			continue;
 		const executions = await transaction<

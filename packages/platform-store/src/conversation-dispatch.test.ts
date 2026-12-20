@@ -12571,6 +12571,94 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		return { itemId, resources, sandboxId: allocation.sandbox_id };
 	}
 
+	it("prepares the ordinary Session's original Sandbox after the same Agent selects stdio", async () => {
+		const work = await seed();
+		const agentId = "agent-dispatch";
+		const policy = { ...sandboxPolicy, namespace: "agent-infra-preview-p2" };
+		const sandbox = await prepared(work, false, policy);
+		const [allocation] = await client<{ image_digest: string }[]>`
+			select resource_policy->>'imageDigest' as image_digest
+			from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId}`;
+		if (!allocation) throw new Error("Expected original allocation");
+		const base = {
+			agentId,
+			templateId: "codex",
+			configurationRevision: 4,
+			imageDigest: allocation.image_digest,
+		};
+		const ordinary = sessionSandboxModelProjectionFixture(base);
+		const stdio = sessionSandboxModelProjectionFixture({
+			...base,
+			transport: "paseo-sdk-pod",
+			paseoStdioCandidate: {
+				sha256: "d".repeat(64),
+				provider: "codex",
+				validUntil: Date.now() + 60_000,
+			},
+		});
+		await client`update platform.outbox_items
+			set payload = jsonb_set(payload, '{modelProjection}', ${client.json(ordinary)}::jsonb)
+			where id = ${sandbox.itemId}`;
+		const model = {
+			catalogRevision: stdio.catalogRevision,
+			defaultOptionId: stdio.defaultOptionId,
+			defaultReasoningLevel: stdio.defaultReasoningLevel,
+			options: stdio.options.map(
+				({ optionId, endpoint, modelId, reasoningLevels }) => ({
+					optionId,
+					endpointId: endpoint.endpointId,
+					modelId,
+					reasoningLevels,
+					credential: {
+						secretId: "model-secret-dispatch",
+						version: 1,
+						isSet: true,
+					},
+				}),
+			),
+		};
+		await reverify();
+		for (const phase of ["candidate", "verified"]) {
+			await client`update platform.workload_reconciliations set state = jsonb_set(
+				jsonb_set(jsonb_set(state, array[${phase}, 'modelProjection'], ${client.json(stdio)}::jsonb),
+					array[${phase}, 'configuration', 'source', 'templateId'], '"codex"'::jsonb),
+				array[${phase}, 'configuration', 'modelConfiguration'], ${client.json(model)}::jsonb)
+				where agent_id = ${agentId}`;
+		}
+		await client`insert into platform.agent_owners (agent_id, owner_id, created_at)
+			values (${agentId}, 'actor-dispatch', now())`;
+		const store = sandboxStore(policy);
+		try {
+			expect(await upgrade()).toBe(0);
+			const outcome = await store.claim({
+				schemaVersion: 1,
+				itemId: work.itemId,
+				workerId: "ordinary-session-worker",
+				leaseDurationMs: 30_000,
+			});
+			if (outcome.outcome !== "claimed")
+				throw new Error("Expected dispatch claim");
+			const { claim } = outcome;
+			expect(
+				(await store.readRuntimeState({ claim }))?.sandboxResource,
+			).toMatchObject({
+				retainedOrdinaryBusiness: true,
+				retainedPaseoSource: { modelProjection: ordinary },
+			});
+			expect(
+				await store.prepareRuntimeDispatch({ claim, leaseDurationMs: 30_000 }),
+			).toBe(true);
+			const [target] =
+				await client`select managed_runtime_target from platform.conversation_executions
+				where execution_id = ${work.executionId}`;
+			expect(target?.managed_runtime_target?.sessionPodUid).toBe(
+				sandbox.resources.find((resource) => resource.kind === "Pod")?.uid,
+			);
+		} finally {
+			await store.close();
+		}
+	});
+
 	it.each(["processing", "unknown"] as const)(
 		"reads the registered Claude Paseo source for an original %s stop after rollback",
 		async (executionStatus) => {
@@ -12596,13 +12684,21 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				supplementaryInstruction: false,
 				browser,
 			};
-			const projection = {
-				standardTemplateBinding: {
-					driver: "claude",
-					transport: "paseo-sdk-pod",
-					claudePaseoScope: { sha256: "a".repeat(64), validUntil: 2_000 },
-				},
-			} as const;
+			const [allocation] = await client<
+				{ image_digest: string; configuration_revision: number }[]
+			>`select resource_policy->>'imageDigest' as image_digest,
+				(resource_policy->>'configurationRevision')::int as configuration_revision
+				from platform.session_sandbox_allocations where sandbox_id = ${sandbox.sandboxId}`;
+			if (!allocation) throw new Error("Expected original allocation");
+			const projection = sessionSandboxModelProjectionFixture({
+				agentId: "agent-dispatch",
+				configurationRevision: allocation.configuration_revision,
+				imageDigest: allocation.image_digest,
+				driver: "claude",
+				templateId: "claude",
+				transport: "paseo-sdk-pod",
+				claudePaseoScope: { sha256: "a".repeat(64), validUntil: 2_000 },
+			});
 			await client`update platform.outbox_items set payload = jsonb_set(
 				jsonb_set(
 					jsonb_set(payload, '{deployment,runtimeManifest,capabilities}', ${client.json(capabilities)}::jsonb),
@@ -12663,7 +12759,7 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 					databaseUrl,
 					agentId: original.sandbox.agentId,
 					imageDigest: originalPolicy.imageDigest,
-					scope: projection.standardTemplateBinding.claudePaseoScope,
+					scope: { sha256: "a".repeat(64), validUntil: 2_000 },
 				};
 				expect(
 					await readClaudePaseoWithdrawalSessionsV1({

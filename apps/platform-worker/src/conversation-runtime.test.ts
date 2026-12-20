@@ -87,7 +87,7 @@ it.each(
 )(
 	"settles the %s %s decision after authorization revocation without business send",
 	async (stdioProvider, operation) => {
-		const fixture = previewCandidateAdoptionFixtureV1({ stdioProvider });
+		const fixture = await previewCandidateAdoptionFixtureV1({ stdioProvider });
 		const h = harness(1, undefined, {
 			holdCandidateDecision: async ({ operation }) => {
 				const owner = fixture.adoption.localOwner(operation);
@@ -134,7 +134,7 @@ it.each(
 )(
 	"settles an unsent %s %s after its last awaited route read crosses Scope expiry",
 	async (stdioProvider, operation) => {
-		const fixture = previewCandidateAdoptionFixtureV1({ stdioProvider });
+		const fixture = await previewCandidateAdoptionFixtureV1({ stdioProvider });
 		const entering = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
 		const h = harness(1, undefined, {
@@ -184,7 +184,7 @@ it.each(
 it.each(["confirmed", "lost"] as const)(
 	"holds a %s signed business renewal on the real deployment gate",
 	async (reply) => {
-		const fixture = previewCandidateAdoptionFixtureV1();
+		const fixture = await previewCandidateAdoptionFixtureV1();
 		const entered = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
 		const h = harness(1, undefined, {
@@ -237,7 +237,7 @@ it.each(["confirmed", "lost"] as const)(
 it.each(["confirmed", "lost"] as const)(
 	"keeps the deployment gate occupied across an actual signed candidate readiness response: %s",
 	async (reply) => {
-		const fixture = previewCandidateAdoptionFixtureV1();
+		const fixture = await previewCandidateAdoptionFixtureV1();
 		const h = harness(1, undefined, {
 			holdCandidateDecision: ({ operation }) =>
 				holdFixtureDecision(fixture, operation),
@@ -429,7 +429,7 @@ it.each(["confirmed", "lost"] as const)(
 );
 
 async function holdFixtureDecision(
-	fixture: ReturnType<typeof previewCandidateAdoptionFixtureV1>,
+	fixture: Awaited<ReturnType<typeof previewCandidateAdoptionFixtureV1>>,
 	operation: string,
 ) {
 	const owner = fixture.adoption.localOwner(operation);
@@ -788,7 +788,7 @@ it.each([
 		const dispatchReplies: number[] = [];
 		const decision =
 			restart || stdioProvider
-				? previewCandidateAdoptionFixtureV1({ stdioProvider })
+				? await previewCandidateAdoptionFixtureV1({ stdioProvider })
 				: undefined;
 		let readAccepted: NonNullable<
 			ConversationRuntimeOptionsV2["executionKeys"]

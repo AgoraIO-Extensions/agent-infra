@@ -31,9 +31,20 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 			? paseoStdioCandidateIdentityV1(binding)
 			: claudePaseoScopeIdentityV1(binding);
 	const process = randomUUID();
-	return async ({ agentId, actorId, principalKind, operation }) => {
+	return async ({ agentId, actorId, principalKind, operation, session }) => {
 		const target = binding.target;
-		if (target.agentId !== agentId) return undefined;
+		if (
+			target.agentId !== agentId ||
+			(stdio && session && !session.paseoStdioCandidate)
+		)
+			return undefined;
+		if (
+			session?.paseoStdioCandidate &&
+			(session.paseoStdioCandidate.sha256 !== stdioIdentity?.sha256 ||
+				session.paseoStdioCandidate.provider !== stdioIdentity.provider ||
+				session.paseoStdioCandidate.validUntil !== stdioIdentity.validUntil)
+		)
+			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 		if (
 			(principalKind && principalKind !== "user") ||
 			!binding.scope.userIds.includes(actorId)

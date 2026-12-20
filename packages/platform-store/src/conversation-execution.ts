@@ -3184,11 +3184,24 @@ export class PostgresConversationExecutionTransactionV1
 			if (!this.#candidateAdmission && !conversationId)
 				return this.#transaction(work);
 			const authority = parseAuthority(input);
+			const session =
+				conversationId && this.#candidateAdmission
+					? {
+							paseoStdioCandidate: await this.#transaction((transaction) =>
+								readPaseoStdioSessionBindingV1(
+									transaction,
+									conversationId,
+									authority.agentId,
+								),
+							),
+						}
+					: undefined;
 			const admission = await this.#candidateAdmission?.({
 				agentId: authority.agentId,
 				actorId: authority.actorId,
 				principalKind: authority.taskBoundary?.principal.kind,
 				operation,
+				session,
 			}).catch(() => unavailable());
 			return runCandidateAdmissionTransaction(
 				(callback) => this.#transaction(callback),

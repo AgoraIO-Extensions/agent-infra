@@ -1,4 +1,7 @@
-import { fileURLToPath } from "node:url";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
 	adoptTemplateValidationV2,
@@ -6,7 +9,6 @@ import {
 	claudePaseoScopeIdentityV1,
 	type PaseoStdioCandidateBindingV1,
 	type PreviewCandidateAdoptionReceiptV1,
-	parsePaseoStdioCandidateBindingV1,
 	paseoStdioCandidateBindingFile,
 	paseoStdioCandidateIdentityV1,
 	previewCandidateAdoptionCoordinator,
@@ -15,6 +17,7 @@ import {
 	previewCandidateReceiptDigest,
 	previewCandidateRoleAssemblyV1,
 	previewCandidateSha256,
+	readInstalledPaseoStdioCandidateV1,
 	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
 import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
@@ -75,7 +78,7 @@ const binding = {
 	imageRepository: "registry.example/agent-runtime-claude",
 } as ClaudePaseoCandidateBindingV1;
 
-export function previewCandidateAdoptionFixtureV1(
+export async function previewCandidateAdoptionFixtureV1(
 	input: {
 		agentId?: string;
 		userId?: string;
@@ -85,6 +88,10 @@ export function previewCandidateAdoptionFixtureV1(
 		time?: number;
 		stdioProvider?: "codex" | "claude" | "pi" | "opencode";
 		imageDigest?: string;
+		capacityProfile?: Pick<
+			PaseoStdioCandidateBindingV1["capacity"],
+			"resourceProfileRef" | "resourceConfigurationHash"
+		>;
 	} = {},
 ) {
 	const image = input.imageDigest ?? fixtureImage;
@@ -92,6 +99,9 @@ export function previewCandidateAdoptionFixtureV1(
 	const runtimeRevision = input.runtimeRevision ?? 7;
 	const claude: ClaudePaseoCandidateBindingV1 = {
 		...binding,
+		...(input.stdioProvider === "claude" && {
+			imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+		}),
 		target: {
 			...binding.target,
 			imageDigest: image,
@@ -158,46 +168,63 @@ export function previewCandidateAdoptionFixtureV1(
 			modelOperationCount: 1,
 		}),
 	);
-	const stdio =
-		provider &&
-		parsePaseoStdioCandidateBindingV1(
-			{
-				schemaVersion: 1,
-				target,
-				scope: claude.scope,
-				imageRepository: `registry.example/preview/p2/agent-runtime-${provider}`,
-				validation: adoptTemplateValidationV2({
-					candidate: {
-						...evidence,
-						validUntil: time + 1000,
-						status: "passed",
-						evidenceKind: "real-runtime-model",
-					},
-					context,
-					adoptedAt: time,
-					candidateFileSha256: "a".repeat(64),
-					preflightFileSha256: previewCandidateSha256(preflight),
-				}),
-				preflight: preflight.toString("base64"),
-				capacity: {
-					schemaVersion: 1,
-					imageDigest: image,
-					maximumConcurrentExecutions: 1,
-					resourceProfileRef: "session",
-					resourceConfigurationHash: "d".repeat(64),
-					conformanceEvidenceHash: "e".repeat(64),
-				},
+	const stdioWire = provider && {
+		schemaVersion: 1,
+		target,
+		scope: claude.scope,
+		imageRepository: `registry.example/preview/p2/agent-runtime-${provider}`,
+		validation: adoptTemplateValidationV2({
+			candidate: {
+				...evidence,
+				validUntil: time + 1000,
+				status: "passed",
+				evidenceKind: "real-runtime-model",
 			},
-			time,
-		);
+			context,
+			adoptedAt: time,
+			candidateFileSha256: "a".repeat(64),
+			preflightFileSha256: previewCandidateSha256(preflight),
+		}),
+		preflight: preflight.toString("base64"),
+		capacity: {
+			schemaVersion: 1,
+			imageDigest: image,
+			maximumConcurrentExecutions: 1,
+			resourceProfileRef: "session",
+			resourceConfigurationHash: "d".repeat(64),
+			conformanceEvidenceHash: "e".repeat(64),
+			...input.capacityProfile,
+		},
+	};
+	const bindingFile = Buffer.from(
+		stdioWire ? JSON.stringify(stdioWire) : "bound trusted fixture",
+	);
+	const readRole = async () => {
+		if (!stdioWire) return undefined;
+		const directory = await mkdtemp(join(tmpdir(), "paseo-stdio-role-"));
+		try {
+			await writeFile(
+				join(directory, paseoStdioCandidateBindingFile),
+				bindingFile,
+			);
+			const role = await readInstalledPaseoStdioCandidateV1(
+				pathToFileURL(directory + "/"),
+				provider === "claude" ? claude : undefined,
+				target,
+			);
+			if (!role) throw new Error("Missing synthetic role binding");
+			return role;
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	};
+	const projected = await readRole();
+	const stdio = projected?.binding;
 	const configured = stdio ?? claude;
 	const identity = stdio
 		? paseoStdioCandidateIdentityV1(stdio)
 		: browserIdentity;
 	const name = "candidate-bindings";
-	const bindingFile = Buffer.from(
-		stdio ? JSON.stringify(stdio) : "bound trusted fixture",
-	);
 	const config = {
 		apiVersion: "v1",
 		kind: "Secret",
@@ -258,7 +285,8 @@ export function previewCandidateAdoptionFixtureV1(
 		imageDigest: image,
 		scopeSha256: identity.sha256,
 		validUntil: identity.validUntil,
-		bindingSha256: previewCandidateSha256(bindingFile),
+		bindingSha256:
+			projected?.bindingSha256 ?? previewCandidateSha256(bindingFile),
 		archiveSha256: previewCandidateSha256("verified archive"),
 		manifestSha256: previewCandidateSha256("live manifest"),
 		plan: wire,
@@ -464,9 +492,10 @@ export function previewCandidateAdoptionFixtureV1(
 			};
 			const credential = "c".repeat(64);
 			const app = createPreviewCandidateDecisionApp(adoption, credential);
+			const apiRole = await readRole();
 			return createApiPreviewCandidateAdmissionV1({
-				binding: configured,
-				bindingSha256: receipt.bindingSha256,
+				binding: apiRole?.binding ?? claude,
+				bindingSha256: apiRole?.bindingSha256 ?? receipt.bindingSha256,
 				credential,
 				instance: other,
 				origin: "http://worker.test",

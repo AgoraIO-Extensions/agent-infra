@@ -403,6 +403,35 @@ function fixture(driver: "codex" | "claude" = "codex") {
 	};
 }
 
+const browserSessionDeclaration = {
+	schemaVersion: 1 as const,
+	capabilityVersion: 1,
+	operations: ["navigate", "observe", "interact"] as (
+		| "navigate"
+		| "observe"
+		| "interact"
+	)[],
+	policy: {
+		allowedOrigins: ["https://example.test/"],
+		maxContexts: 1,
+		maxTabs: 1,
+		maxPages: 1,
+		maxViewportWidth: 1280,
+		maxViewportHeight: 800,
+		maxConcurrentActions: 1,
+		maxDownloads: 0,
+		maxDownloadBytes: 0,
+		maxUploadBytes: 0,
+		maxScreenshotBytes: 0,
+		maxBrowserDurationMs: 60000,
+		maxRetainedProfileBytes: 8192,
+		navigationTimeoutMs: 15000,
+		actionTimeoutMs: 5000,
+		requireSideEffectConfirmation: true as const,
+		allowUserHandoff: false,
+	},
+};
+
 it.each(["codex", "claude", "pi", "opencode"] as const)(
 	"Worker prepares and routes only an authorized %s stdio Session and retains control after withdrawal",
 	async (provider) => {
@@ -410,19 +439,31 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			"./preview-candidate-adoption.fixture.js"
 		);
 		const f = fixture();
-		const deployment = validateAgentWorkloadDesiredV1(f.claim.deployment);
-		const time = Date.now();
-		const preview = previewCandidateAdoptionFixtureV1({
-			agentId: deployment.agentId,
-			userId: f.claim.sandbox.principal.id,
-			imageDigest: deployment.imageDigest,
-			configurationRevision: deployment.configRevision + 1,
-			runtimeRevision: deployment.configRevision,
-			validUntil: time + 60_000,
-			time,
-			stdioProvider: provider,
-		});
-		if (!preview.stdio) throw Error("Missing test binding");
+		const originalDeployment = validateAgentWorkloadDesiredV1(
+			f.claim.deployment,
+		);
+		const runtimeManifest =
+			provider === "claude"
+				? {
+						...originalDeployment.runtimeManifest,
+						capabilities: {
+							modelSelection: false,
+							attachments: false,
+							connection: false,
+							resultFiles: true,
+							supplementaryInstruction: false,
+							browser: browserSessionDeclaration,
+						},
+					}
+				: originalDeployment.runtimeManifest;
+		const deployment = {
+			...originalDeployment,
+			runtimeManifest,
+			registryAdmission: {
+				...originalDeployment.registryAdmission,
+				runtimeManifest,
+			},
+		};
 		const signingKeys = generateKeyPairSync("ed25519");
 		const signing = {
 			workerId: "worker-a",
@@ -432,7 +473,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		};
 		const policy = {
 			...f.options.policy,
-			namespace: preview.stdio.scope.namespace,
+			namespace: "agent-infra-preview-p2",
 			runtimeAuth: {
 				...sessionSandboxRuntimeAuthFixture,
 				grantPublicKey: signingKeys.publicKey
@@ -440,12 +481,24 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 					.toString(),
 			},
 		};
-		const capacity = {
-			...preview.stdio.capacity,
-			resourceProfileRef: policy.resourceProfileRef,
-			resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
-		};
-		const installed = { ...preview.stdio, capacity };
+		const time = Date.now();
+		const preview = await previewCandidateAdoptionFixtureV1({
+			agentId: deployment.agentId,
+			userId: f.claim.sandbox.principal.id,
+			imageDigest: deployment.imageDigest,
+			configurationRevision: deployment.configRevision + 1,
+			runtimeRevision: deployment.configRevision,
+			validUntil: time + 60_000,
+			time,
+			stdioProvider: provider,
+			capacityProfile: {
+				resourceProfileRef: policy.resourceProfileRef,
+				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			},
+		});
+		if (!preview.stdio) throw Error("Missing test binding");
+		const installed = preview.stdio;
+		const capacity = installed.capacity;
 		const identity = paseoStdioCandidateIdentityV1(installed);
 		const driver = provider === "opencode" ? "acp" : provider;
 		const plainProjection = sessionSandboxModelProjectionFixture({
@@ -509,6 +562,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		};
 		const claim = {
 			...f.claim,
+			deployment,
 			modelProjection: projection,
 			policy: {
 				...f.claim.policy,
@@ -670,7 +724,16 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				signing,
 				serviceToken: sessionSandboxDeploymentTokenFixture,
 			});
-		const resolve = route(options);
+		const browserDeadline = time + 30_000;
+		const readBrowserRelease = vi.fn(async () => ({
+			kind: "standard" as const,
+			validUntil: browserDeadline,
+			candidateUserId: f.claim.sandbox.principal.id,
+		}));
+		const resolve = route({
+			...options,
+			readStandardBrowserRelease: readBrowserRelease,
+		});
 		const podUid = ready.resources.find(
 			(resource) => resource.kind === "Pod",
 		)?.uid;
@@ -695,6 +758,7 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			signal,
 			sandboxResource,
 			candidateBusinessDecision: true as const,
+			reuseSignedReadiness: true as const,
 		};
 		for (const denied of [
 			{ ...request, candidateBusinessDecision: undefined },
@@ -717,6 +781,77 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			});
 		const acceptedRoute = await resolve(request);
 		expect(acceptedRoute.baseUrl).toContain(claim.sandbox.resourceName);
+
+		// The same Agent retains an ordinary Session under its own frozen
+		// Driver and Pod while a newly created Session uses the candidate.
+		const oldSandbox = {
+			...claim.sandbox,
+			sessionId: "ordinary-conversation",
+			sandboxId: "ordinary-allocation",
+			resourceName: "sandbox-ordinary-allocation",
+			workspaceScope: "ordinary-allocation",
+		};
+		const ordinaryWorker = {
+			...options,
+			paseoStdioCandidate: undefined,
+			claudePaseoCandidate: undefined,
+		};
+		const receiveOld = receiver(ordinaryWorker);
+		const oldClaim = {
+			...claim,
+			sandbox: oldSandbox,
+			modelProjection: plainProjection,
+		};
+		const oldInitial = await receiveOld(oldClaim, signal);
+		const oldPod = f.resources.get(`Pod/${oldSandbox.resourceName}`) as V1Pod;
+		oldPod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const oldReady = await receiveOld(
+			{ ...oldClaim, previousObservation: oldInitial },
+			signal,
+		);
+		const oldSource = {
+			sandbox: oldSandbox,
+			resourceFence: oldClaim.resourceFence,
+			policy: oldClaim.policy,
+			observation: oldReady,
+			deployment,
+			modelProjection: plainProjection,
+		};
+		const oldRequest = {
+			...request,
+			conversationId: oldSandbox.sessionId,
+			candidateBusinessDecision: undefined,
+			sandboxResource: {
+				...oldSource,
+				status: "ready" as const,
+				desiredState: "running" as const,
+				retainedPaseoSource: oldSource,
+				retainedOrdinaryBusiness: true as const,
+			},
+		};
+		await expect(resolve(oldRequest)).resolves.toMatchObject({
+			baseUrl: expect.stringContaining(oldSandbox.resourceName),
+		});
+		await expect(
+			resolve({ ...oldRequest, command: "session.status" }),
+		).resolves.not.toHaveProperty("originalStatusOnly");
+		await expect(
+			resolve({ ...oldRequest, purpose: "control", command: "turn.stop" }),
+		).resolves.toMatchObject({
+			baseUrl: expect.stringContaining(oldSandbox.resourceName),
+		});
+		await expect(
+			resolve({
+				...oldRequest,
+				sandboxResource: {
+					...oldRequest.sandboxResource,
+					retainedPaseoSource: undefined,
+				},
+			}),
+		).rejects.toMatchObject({ notSent: true });
 		const rejectedRevisions = route({
 			...options,
 			readStandardTemplateReleaseAuthority: async () => ({
@@ -766,8 +901,35 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 		await expect(
 			resolve({ ...original, command: "execution.renew" }),
 		).resolves.toMatchObject({
-			businessRenewalValidUntil: identity.validUntil,
+			businessRenewalValidUntil:
+				provider === "claude" ? browserDeadline : identity.validUntil,
 		});
+		if (provider === "claude") {
+			expect(readBrowserRelease).toHaveBeenCalledWith(
+				expect.objectContaining({ templateId: "claude" }),
+				f.claim.sandbox.principal.id,
+				expect.objectContaining({
+					resourceFence: claim.resourceFence,
+					currentConfigurationRevision: deployment.configRevision + 1,
+				}),
+			);
+			const missingBrowser = route(options);
+			await expect(
+				missingBrowser({ ...original, command: "execution.renew" }),
+			).rejects.toMatchObject({
+				code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+			});
+			await expect(
+				missingBrowser({ ...original, command: "session.status" }),
+			).resolves.toMatchObject({ originalStatusOnly: true });
+			await expect(
+				missingBrowser({
+					...original,
+					purpose: "control",
+					command: "turn.stop",
+				}),
+			).resolves.toMatchObject({ baseUrl: acceptedRoute.baseUrl });
+		}
 		await expect(
 			withdrawn({ ...original, command: "execution.renew" }),
 		).rejects.toMatchObject({
@@ -1189,34 +1351,7 @@ async function prepareCoreSdkSession(
 		? "agent-infra-preview-p2"
 		: "ack-community-m1-4405";
 	const base = workloadDesiredFixture(1, "agent-a", "internal-only");
-	const declaration = {
-		schemaVersion: 1 as const,
-		capabilityVersion: 1,
-		operations: ["navigate", "observe", "interact"] as (
-			| "navigate"
-			| "observe"
-			| "interact"
-		)[],
-		policy: {
-			allowedOrigins: ["https://example.test/"],
-			maxContexts: 1,
-			maxTabs: 1,
-			maxPages: 1,
-			maxViewportWidth: 1280,
-			maxViewportHeight: 800,
-			maxConcurrentActions: 1,
-			maxDownloads: 0,
-			maxDownloadBytes: 0,
-			maxUploadBytes: 0,
-			maxScreenshotBytes: 0,
-			maxBrowserDurationMs: 60000,
-			maxRetainedProfileBytes: 8192,
-			navigationTimeoutMs: 15000,
-			actionTimeoutMs: 5000,
-			requireSideEffectConfirmation: true as const,
-			allowUserHandoff: false,
-		},
-	};
+	const declaration = browserSessionDeclaration;
 	const flags = {
 		modelSelection: false,
 		attachments: false,

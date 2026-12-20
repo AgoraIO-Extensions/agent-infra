@@ -353,8 +353,16 @@ const candidateAdmission =
 					!instance ||
 					!/^[a-f0-9]{64}$/u.test(credential)
 				)
-					return async ({ agentId }: { agentId: string }) => {
-						if (agentId === binding.target.agentId)
+					return async ({
+						agentId,
+						session,
+					}: Parameters<
+						NonNullable<ProductionPlatformApiInputV1["candidateAdmission"]>
+					>[0]) => {
+						if (
+							agentId === binding.target.agentId &&
+							(!paseoStdio || !session || session.paseoStdioCandidate)
+						)
 							throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 						return undefined;
 					};

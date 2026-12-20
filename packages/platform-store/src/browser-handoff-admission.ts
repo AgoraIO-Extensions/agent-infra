@@ -246,20 +246,32 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 			command === "take_over" ||
 			command === "return_to_agent" ||
 			command === "confirm_side_effect";
+		const run = <T>(callback: (transaction: Transaction) => Promise<T>) =>
+			this.#client
+				.begin(async (transaction) => ({ result: await callback(transaction) }))
+				.then(({ result }) => result);
+		const session =
+			requiresCandidate && this.#candidateAdmission
+				? {
+						paseoStdioCandidate: await run((transaction) =>
+							readPaseoStdioSessionBindingV1(
+								transaction,
+								request.command.conversationId,
+								request.authority.agentId,
+							),
+						),
+					}
+				: undefined;
 		const admission = requiresCandidate
 			? await this.#candidateAdmission?.({
 					agentId: request.authority.agentId,
 					actorId: request.authority.actorId,
 					operation: "browser.handoff",
+					session,
 				})
 			: undefined;
 		return runCandidateAdmissionTransaction(
-			(callback) =>
-				this.#client
-					.begin(async (transaction) => ({
-						result: await callback(transaction),
-					}))
-					.then(({ result }) => result),
+			run,
 			admission,
 			request.authority.agentId,
 			async (transaction) => {

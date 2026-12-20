@@ -1030,6 +1030,7 @@ function createConversation(
 	options: {
 		readonly candidateAdmission?: PostgresConversationExecutionOptionsV1["candidateAdmission"];
 		readonly sandbox?: "preparing" | "ready";
+		readonly idPrefix?: string;
 		readonly userDirectory?: PostgresConversationExecutionOptionsV1["userDirectory"];
 		readonly readRequestedModelDisplayName?: PostgresConversationExecutionOptionsV1["readRequestedModelDisplayName"];
 		/** 让某类命令的计划带上与命令不一致的 outbox traceparent（#2473）。 */
@@ -1073,7 +1074,7 @@ function createConversation(
 		},
 		{
 			now: () => new Date("2026-09-04T00:00:00.000Z"),
-			newId: () => `conversation_id_${nextId++}`,
+			newId: () => `${options.idPrefix ?? "conversation_id"}_${nextId++}`,
 		},
 	);
 	return {
@@ -1155,6 +1156,26 @@ describe("PostgreSQL Conversation command transaction", () => {
 				authority,
 				stdioProvider,
 			);
+			let originalConversationId: string | undefined;
+			if (stdioProvider) {
+				const ordinary = createConversation(authority, {
+					idPrefix: "original",
+				});
+				try {
+					const original = await ordinary.useCase.createConversation({
+						schemaVersion: 1,
+						agentId: authority.agentId,
+						idempotencyKey: "before-preview",
+						requestId: "before-preview",
+						traceId: "before-preview",
+					});
+					if (original.outcome !== "accepted")
+						throw new Error("Missing ordinary Session");
+					originalConversationId = original.result.conversationId;
+				} finally {
+					await ordinary.transaction.close();
+				}
+			}
 			const before = await commandEffectCounts();
 			const releases: number[] = [];
 			const workerFixture = fileURLToPath(
@@ -1174,7 +1195,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 					stdioProvider?: "codex" | "claude" | "pi" | "opencode";
 					validUntil: number;
 					time: number;
-				}): {
+				}): Promise<{
 					readonly decisions: string[];
 					apiAdmission(
 						callback: () => Promise<void>,
@@ -1184,11 +1205,11 @@ describe("PostgreSQL Conversation command transaction", () => {
 						>
 					>;
 					retire(): void;
-				};
+				}>;
 			};
 			const time = Date.now();
 			const until = time + (outcome === "expire" ? 4_000 : 60_000);
-			const fixture = previewCandidateAdoptionFixtureV1({
+			const fixture = await previewCandidateAdoptionFixtureV1({
 				agentId: authority.agentId,
 				userId: authority.actorId,
 				configurationRevision: 1,
@@ -1267,7 +1288,8 @@ describe("PostgreSQL Conversation command transaction", () => {
 				if (stdioProvider) {
 					const [pin] = await client`
 						select details->'paseoStdioCandidate' as binding
-						from platform.conversation_audit_events where action = 'conversation.sandbox.allocated'`;
+						from platform.conversation_audit_events where action = 'conversation.sandbox.allocated'
+					and details ? 'paseoStdioCandidate'`;
 					expect(pin?.binding).toMatchObject({
 						provider: stdioProvider,
 						validUntil: until,
@@ -1304,6 +1326,20 @@ describe("PostgreSQL Conversation command transaction", () => {
 				expect(releases).toEqual([expectedConversations]);
 				expect(fixture.decisions).toHaveLength(0);
 				expect(() => fixture.retire()).not.toThrow();
+				if (originalConversationId) {
+					await expect(
+						useCase.accept({
+							schemaVersion: 1,
+							command: "message",
+							conversationId: originalConversationId,
+							text: "original Session",
+							idempotencyKey: "ordinary-turn",
+							requestId: "ordinary-turn",
+							traceId: "ordinary-turn",
+						}),
+					).resolves.toMatchObject({ outcome: "accepted" });
+					expect(fixture.decisions).toHaveLength(0);
+				}
 			} finally {
 				await blocker.end();
 				await transaction.close();

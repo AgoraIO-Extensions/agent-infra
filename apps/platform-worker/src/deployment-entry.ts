@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type WorkspaceCheckpointPodProfileV1,
 	WorkspaceCheckpointPodProfileV1Schema,
@@ -14,6 +15,7 @@ import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import {
 	type AgentDefaultRelayKeyEndpointPolicyV1,
+	paseoStdioCandidateIdentityV1,
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
 	readSdkSessionWriteApprovalsV1,
@@ -1302,11 +1304,22 @@ async function createPreparedOwning(
 			: undefined;
 	const holdCandidateDecision: ConversationRuntimeOptionsV2["holdCandidateDecision"] =
 		candidate || expectedCandidateTarget
-			? async ({ agentId, actorId, principalKind, operation }) => {
+			? async ({ agentId, actorId, principalKind, operation, session }) => {
 					if (
 						agentId !== (candidate?.target.agentId ?? expectedCandidateTarget)
 					)
 						return undefined;
+					if (stdio && session && !session.paseoStdioCandidate)
+						return undefined;
+					if (
+						session?.paseoStdioCandidate &&
+						(!stdio ||
+							!isDeepStrictEqual(
+								session.paseoStdioCandidate,
+								paseoStdioCandidateIdentityV1(stdio),
+							))
+					)
+						throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 					if (
 						!candidate ||
 						!candidateAdoption ||
