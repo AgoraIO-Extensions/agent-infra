@@ -38,6 +38,9 @@ gh workflow run deploy-production.yml --ref main -f command=rollback -f revision
 同次 Apply 先完成的其他测量的尝试留在账本，未采用的结果在重跑时重测。
 Plan 与 Apply 的分工见[工作流 Spec §10.3.4](../../docs/architecture/SPEC-ai-native-development-workflow.md#1034-plan-与-apply-的分工)。
 
+生产回执的 `deploymentRepositoryLayout` 列出固定部署仓库提交中越界的目录和可执行项。Summary 的
+`Deployment repository layout` 行展示排序后的路径和数量，合规时显示 `ok`。此项只进入回执和 Summary。
+
 生产 Plan 按命令安装以下工具。请求数按安装器对固定来源发起的下载计数，不含重试和重定向。
 
 | 生产入口 | 安装工具 | 工具下载请求数 | 相比完整安装少下载的归档字节 |
