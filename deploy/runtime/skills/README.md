@@ -46,8 +46,9 @@ Driver journal 不得保存正文或路径。模型端点和 Host 当前授权�
 ## Paseo 固定 Connection 结果包
 
 `connection-result@1.0.0` 是第一方固定部署包。源文件为
-[SKILL.md](connection-result/SKILL.md)，[manifest](connection-result.manifest.json)
-固定包版本、四款原生发行版本、参数和完整资源清单。当前清单只有一个
+[SKILL.md](connection-result/SKILL.md)。Runtime 包内的
+[manifest](../../../packages/agent-runtime/src/paseo-fixed-skill.manifest.json)
+供镜像装配和验证共用，固定包版本、四款原生发行版本、参数和完整资源清单。当前清单只有一个
 `SKILL.md`，全包摘要采用上文的库存编码。审核时应核对正文、原始字节长度、
 文件 SHA-256、全包 SHA-256 和四款固定发行物。
 

@@ -75,7 +75,7 @@ async function withInstallation(run: (manifest: Buffer) => Promise<void>) {
 			recursive: true,
 		});
 		const manifest = await readFile(
-			new URL("connection-result.manifest.json", source),
+			new URL("paseo-fixed-skill.manifest.json", import.meta.url),
 		);
 		await writeFile(`${fixture.root}${installed}/manifest.json`, manifest, {
 			mode: 0o444,

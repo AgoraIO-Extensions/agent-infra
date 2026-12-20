@@ -53,7 +53,9 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 		...isolatedRun, "--read-only",
 		"--tmpfs", "/run/paseo-stdio:rw,uid=1000,gid=1000,mode=0700",
 	];
-	const skillManifest = readFileSync(new URL("../skills/connection-result.manifest.json", import.meta.url));
+	const skillManifest = readFileSync(new URL(
+		"../../../packages/agent-runtime/src/paseo-fixed-skill.manifest.json", import.meta.url,
+	));
 	const skill = JSON.parse(skillManifest);
 	const skillEntry = readFileSync(new URL("../skills/connection-result/SKILL.md", import.meta.url));
 	const tests = ["stdio-peer.linux.mjs", "stdio-relay.linux.mjs"];

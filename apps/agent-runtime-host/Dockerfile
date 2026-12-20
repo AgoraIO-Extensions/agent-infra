@@ -157,7 +157,7 @@ RUN SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" node --input-type=module -e '\
   utimesSync("/usr/local", epoch, epoch);'
 # The preview candidate has a separate image-owned root and no discovery configuration.
 COPY --chown=0:0 --chmod=0444 deploy/runtime/skills/connection-result/ /opt/agent-infra-paseo-skills/connection-result/
-COPY --chown=0:0 --chmod=0444 deploy/runtime/skills/connection-result.manifest.json /opt/agent-infra-paseo-skills/manifest.json
+COPY --chown=0:0 --chmod=0444 packages/agent-runtime/src/paseo-fixed-skill.manifest.json /opt/agent-infra-paseo-skills/manifest.json
 RUN SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
   import {createHash} from "node:crypto"; \
   import {readFileSync, writeFileSync} from "node:fs"; \

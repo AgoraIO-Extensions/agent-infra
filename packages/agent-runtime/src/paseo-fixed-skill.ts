@@ -3,12 +3,10 @@ import { type BigIntStats, constants } from "node:fs";
 import { access, lstat, open, readdir } from "node:fs/promises";
 import { getgid, getuid } from "node:process";
 import { isDeepStrictEqual } from "node:util";
-import manifest from "../../../deploy/runtime/skills/connection-result.manifest.json" with {
-	type: "json",
-};
 import claude from "./claude-release.json" with { type: "json" };
 import codex from "./codex-release.json" with { type: "json" };
 import opencode from "./opencode-release.json" with { type: "json" };
+import manifest from "./paseo-fixed-skill.manifest.json" with { type: "json" };
 import pi from "./pi-release.json" with { type: "json" };
 
 const root = "/opt/agent-infra-paseo-skills";
