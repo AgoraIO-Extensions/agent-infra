@@ -149,7 +149,7 @@ it("prepares text-only Pi SDK companion", async () => {
 		try {
 			const open = factory.mock.calls[0]?.[0].openSession;
 			if (!open) throw new Error("Pi SDK session factory missing");
-			for (const nativeId of [undefined, "paseo:existing"]) {
+			for (const nativeId of [undefined, "paseo:ref"]) {
 				const session = {
 					nativeId,
 					directory: root,
