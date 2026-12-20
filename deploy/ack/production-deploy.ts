@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseAllDocuments } from "yaml";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
@@ -3777,15 +3777,14 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 				checkPlacement: manifest => script("template-placement.mjs", manifest, lane.namespace),
 				checkStandardTemplateRegistry: manifest => script("standard-template-registry-gate.mjs", "prod", manifest, kubeconfig),
 				checkImageRegistry: manifest => {
-					if (!script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck)) return false;
-					if (write) {
-						// The write must have the same successful receipt required by the formal diff.
-						try {
-							writeImages = readImages();
-							invalidWriteImages = !writeImages?.passed || writeImages.checked === 0;
-						} catch { invalidWriteImages = true; }
-					}
-					return !invalidWriteImages;
+					const passed = script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck);
+					if (!write) return passed;
+					try {
+						const summary = readImages();
+						if (passed || !summary?.passed) writeImages = summary;
+					} catch { /* An unreadable receipt cannot replace the command's failure. */ }
+					invalidWriteImages = passed && (!writeImages?.passed || writeImages.checked === 0);
+					return passed && !invalidWriteImages;
 				},
 			};
 			const planPublication = (manifest: string) => {
@@ -3878,6 +3877,8 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 					bootstrapRegistry: () => {
 						try {
 							if (!deployment.images?.pullPrefix) return 0;
+							prepareExecutorYaml(context);
+							const { parseAllDocuments }: typeof import("yaml") = createRequire(import.meta.url)("yaml");
 							const docs = parseAllDocuments(readFileSync(manifest, "utf8"), { logLevel: "silent" }).map(doc => {
 								if (doc.errors.length) throw new Error("REGISTRY_BOOTSTRAP_INPUT_INVALID");
 								return doc.toJSON();
@@ -3912,7 +3913,7 @@ function productionCommand(context: Context, operation?: { output: string; pendi
 				staged.confirm();
 				staged.validateSelection();
 			}
-			const images = invalidWriteImages ? writeImages : readImages();
+			const images = write ? writeImages : readImages();
 			if (images) context.receipt.images = images;
 			else if (checksImages) delete context.receipt.images;
 			if (result.message) output += `\n${result.message}\n`;

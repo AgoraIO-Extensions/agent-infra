@@ -14879,8 +14879,23 @@ function artifact() {
 		join(scripts, "image-registry.mjs"),
 		`${trace}
 event("image");
-if (process.env.TEST_WRITE_FAILURE === "image-receipt" &&
-    readFileSync(${JSON.stringify(events)}, "utf8").trimEnd().split("\\n").at(-2) === "ingress") process.exit(0);
+if (readFileSync(${JSON.stringify(events)}, "utf8").trimEnd().split("\\n").at(-2) === "ingress") {
+  switch (process.env.TEST_WRITE_FAILURE) {
+    case "image-receipt": process.exit(0);
+    case "image-damaged":
+      writeFileSync(process.argv[7], "{");
+      console.error("REGISTRY_TIMEOUT");
+      process.exit(2);
+    case "image-missing":
+      writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(true)))});
+      console.error("REGISTRY_IMAGE_MISSING");
+      process.exit(2);
+    case "image-contradictory":
+      writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(false)))});
+      console.error("REGISTRY_TIMEOUT");
+      process.exit(2);
+  }
+}
 writeFileSync(process.argv[7], ${JSON.stringify(JSON.stringify(imageCheck(false)))});`,
 	);
 	writeFileSync(
@@ -15181,6 +15196,15 @@ fi`,
 }
 
 test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Verify boundary", async (t) => {
+	const imageFailures = new Map([
+		["image-receipt", ["DEPLOY_IMAGE_CHECK_REQUIRED", []]],
+		["image-damaged", ["DEPLOY_STEP_FAILED", ["REGISTRY_TIMEOUT"]]],
+		[
+			"image-missing",
+			["DEPLOY_IMAGE_REGISTRY_MISSING", ["REGISTRY_IMAGE_MISSING"]],
+		],
+		["image-contradictory", ["DEPLOY_STEP_FAILED", ["REGISTRY_TIMEOUT"]]],
+	]);
 	for (const [mode, history] of [
 		["direct-oidc", "agent-infra"],
 		["service-account", dedicatedHistory],
@@ -15190,7 +15214,7 @@ test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Veri
 			"matched",
 			"nonzero",
 			"mismatch",
-			...(!scoped ? ["image-receipt", "approval", "unknown"] : []),
+			...(!scoped ? [...imageFailures.keys(), "approval", "unknown"] : []),
 		]) {
 			await t.test(`${mode} ${uid}`, (subtest) => {
 				const h = harness({
@@ -15313,7 +15337,8 @@ fi`,
 				const receipt = h.receipt();
 				assert.equal(receipt.revisionBefore, 112);
 				const eventsDuringApply = observed.events();
-				if (["image-receipt", "approval", "unknown"].includes(uid)) {
+				const imageFailure = imageFailures.get(uid);
+				if (imageFailure || uid === "approval" || uid === "unknown") {
 					assert.deepEqual(h.calls(), []);
 					assert.deepEqual(h.verifyReads(), []);
 					assert.equal(
@@ -15328,7 +15353,7 @@ fi`,
 					);
 					assert.equal(
 						eventsDuringApply.at(-1),
-						uid === "image-receipt"
+						imageFailure
 							? "image"
 							: uid === "approval"
 								? "write approval"
@@ -15339,8 +15364,26 @@ fi`,
 							.length,
 						uid === "unknown" ? 1 : 0,
 					);
-					if (uid === "image-receipt")
-						assert.match(receipt.error, /^DEPLOY_IMAGE_CHECK_REQUIRED:/u);
+					if (imageFailure) {
+						const [code, stepCodes] = imageFailure;
+						assert.equal(receipt.error.split(":", 1)[0], code);
+						assert.deepEqual(receipt.steps.at(-1).errorCodes, stepCodes);
+						const priorImage = eventsDuringApply.indexOf("image");
+						assert.ok(
+							priorImage >= 0 && priorImage < eventsDuringApply.length - 1,
+						);
+						assert.ok(
+							receipt.steps.some(
+								(step) => step.name === "diff" && step.exitCode === 0,
+							),
+						);
+						assert.deepEqual(
+							receipt.images,
+							uid === "image-missing"
+								? imageSummary(imageCheck(true))
+								: undefined,
+						);
+					}
 					assert.ok(!eventsDuringApply.includes("helm-test"));
 					return;
 				}
