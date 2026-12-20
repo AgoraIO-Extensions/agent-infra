@@ -91,6 +91,15 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 				...run, ...mounts, imageId, "--test", "--test-concurrency=1", "--test-reporter=tap",
 				...tests.map((file) => `/tmp/${file}`),
 			]);
+			if (target === "codex") {
+				const file = "codex-candidate.linux.mjs";
+				const entrypoint = run.indexOf("--entrypoint");
+				proof.passedTests += runLinuxTests(context, [
+					...run.slice(0, entrypoint), "--entrypoint", "/opt/paseo/bin/node",
+					"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
+					imageId, "--disable-sigusr1", "--test", "--test-reporter=tap", `/tmp/${file}`,
+				]);
+			}
 			proof.status = "passed";
 		} catch (error) {
 			console.error(`Paseo stdio image (${target}) failed: ${error.message}`);

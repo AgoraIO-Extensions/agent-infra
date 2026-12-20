@@ -80,6 +80,7 @@ import {
 	projectNativeMetadataSkillsV1,
 	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
+import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
 import { isPaseoSubmissionConflict } from "./paseo-transport-error.js";
 import {
@@ -248,6 +249,10 @@ export interface NativeSessionOptions {
 	/** Persist uncertainty while the same SDK turn can still supply its cancellation receipt. */
 	readonly notePendingCancellation?: () => Promise<void>;
 	admit: () => Promise<void>;
+	/** Persist original native compaction identity before admitting its model attempt. */
+	readonly recordCodexCompaction?: (
+		binding: PaseoCodexCompactBinding,
+	) => Promise<void>;
 	resolveModelCredential?: RuntimeModelCredentialResolver;
 	/** Time since this Turn's last model dispatch or saved output under its current grant. */
 	modelIdleMs?: () => number | undefined;
@@ -301,6 +306,7 @@ export interface NativeSessionOptions {
 }
 export interface NativeSession {
 	nativeId: string;
+	readonly codexCompactObserved?: true;
 	assertUnambiguousSkill?(name?: string): void;
 	/**
 	 * Negotiated image input support for this Session. `false` means the native
@@ -411,6 +417,7 @@ interface Turn {
 	nativeStopReason?: string;
 	nativeCheckpoint?: string;
 	nativeTerminalCheckpoint?: string;
+	codexCompaction?: PaseoCodexCompactBinding;
 	/** V1 events plus V2 operation and result-file events retain their original versions. */
 	events: RuntimeEvent[];
 	/** Durable metadata-only facts emitted by shared non-Codex operation adapters. */
@@ -661,6 +668,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					compactVersion: native.compact
 						? options.nativeCommandSourceVersion
 						: undefined,
+					codexCompactObserved: native.codexCompactObserved,
 					configVersion: options.configVersion,
 					directory,
 				});
@@ -2970,6 +2978,27 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								runtimeSessionRef: ref,
 								nativeId: handle.native.nativeId,
 								codexThread: this.codexThreadBinding(file),
+								recordCodexCompaction: async (proof) => {
+									await file.update((state) => {
+										const operation = state.operations.find(
+											(entry) => entry.key === operationKey(command),
+										);
+										const turn = state.turns.find(
+											(entry) => entry.executionId === command.executionId,
+										);
+										if (
+											!turn ||
+											state.codexThreadId !== proof.thread ||
+											!operation ||
+											operation.digest !== digest(command) ||
+											turn.unknownHold ||
+											terminal(turn.status) ||
+											turn.codexCompaction
+										)
+											conflict();
+										turn.codexCompaction = proof;
+									});
+								},
 								executionId: command.executionId,
 								selection: command.selection,
 								admit: async () => {

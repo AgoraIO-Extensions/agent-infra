@@ -12,6 +12,7 @@ import { join } from "node:path";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
 import * as modelTransport from "./codex-model-transport.js";
+import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
 import * as nativeSession from "./paseo-native-session.js";
 import * as pod from "./paseo-pod.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
@@ -27,6 +28,7 @@ afterEach(async () => {
 it.each([
 	"cold",
 	"restored",
+	"compaction",
 	"disconnect",
 	"retire-admit",
 	"retire-bind",
@@ -34,7 +36,10 @@ it.each([
 ] as const)(
 	"preserves Codex authorization and transport outcomes for %s",
 	async (scenario) => {
-		const nativeId = scenario === "restored" ? "paseo:session" : undefined;
+		const nativeId =
+			scenario === "restored" || scenario === "compaction"
+				? "paseo:session"
+				: undefined;
 		const threadId = randomUUID();
 		let retireSubmission: (() => void) | undefined;
 		const bind = vi.fn(async (_id: string) => {
@@ -83,7 +88,7 @@ it.each([
 				close: async () => {},
 			});
 			vi.spyOn(nativeSession, "openPaseoNativeSession").mockImplementation(
-				async ({ beginModelExecution }) => {
+				async ({ beginModelExecution, session }) => {
 					const observer = proxy.mock.calls[0]?.[1];
 					if (!observer) throw new Error("missing Codex model observer");
 					const context = {
@@ -92,13 +97,47 @@ it.each([
 						turnId: "turn",
 						internalModel: "test",
 						reasoningLevel: "high",
+						...(scenario === "compaction" && {
+							manualCompaction: true as const,
+						}),
 					};
 					await expect(
 						observer.beforeRequest(context, controller.signal),
 					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
 					expect(facts).toHaveLength(0);
 					expect(observer.hasSubmittedExecution?.()).toBe(false);
-					retireSubmission = beginModelExecution?.();
+					if (scenario === "compaction") {
+						const witnessed = Promise.withResolvers<PaseoCodexCompactBinding>();
+						retireSubmission = beginModelExecution?.(session, {
+							binding: witnessed.promise,
+							assertCurrent: vi.fn(),
+						});
+						const old = observer.beforeRequest(
+							{ ...context, turnId: "previous-turn" },
+							controller.signal,
+						);
+						const rejected = expect(old).rejects.toThrow(
+							"RUNTIME_AUTHORIZATION_DENIED",
+						);
+						expect(facts).toHaveLength(0);
+						witnessed.resolve({
+							thread: threadId,
+							turn: context.turnId,
+							item: "compaction",
+							process: randomUUID(),
+						});
+						await rejected;
+						for (const unrelated of [
+							{ ...context, threadId: randomUUID() },
+							{ ...context, threadId: "paseo-sdk", turnId: randomUUID() },
+							{ ...context, manualCompaction: undefined },
+						])
+							await expect(
+								observer.beforeRequest(unrelated, controller.signal),
+							).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
+						expect(facts).toHaveLength(0);
+						expect(initial).not.toHaveBeenCalled();
+					} else retireSubmission = beginModelExecution?.();
 					expect(observer.hasSubmittedExecution?.()).toBe(true);
 					if (scenario.startsWith("retire-")) {
 						await expect(
@@ -196,7 +235,11 @@ it.each([
 				scenario === "retire-admit" || scenario === "retire-bind" ? 0 : 1,
 			);
 			expect(ordinary).toHaveBeenCalledTimes(
-				scenario === "cold" || scenario === "restored" ? 1 : 0,
+				scenario === "cold" ||
+					scenario === "restored" ||
+					scenario === "compaction"
+					? 1
+					: 0,
 			);
 		} finally {
 			await driver.close();

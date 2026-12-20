@@ -57,6 +57,13 @@ export interface CodexNativeTurn {
 	readonly turnId: string;
 }
 
+/** An authenticated request for a different native Turn, before any model journal. */
+export class CodexModelTurnBindingMismatch extends Error {
+	constructor() {
+		super("RUNTIME_AUTHORIZATION_DENIED");
+	}
+}
+
 export interface CodexModelTurn extends CodexNativeTurn {
 	/** Bound by the server to one native process, never read from HTTP metadata. */
 	readonly conversationKey: string;
@@ -65,6 +72,7 @@ export interface CodexModelTurn extends CodexNativeTurn {
 export interface CodexModelRequestContext extends CodexModelTurn {
 	readonly internalModel: string;
 	readonly reasoningLevel: string;
+	readonly manualCompaction?: true;
 }
 
 export interface CodexModelRequestUsage {
@@ -1703,6 +1711,11 @@ export async function openCodexModelTransport(
 					conversationKey,
 					...nativeTurn,
 					...admittedModel,
+					...(metadata?.request_kind === "compaction" &&
+						isPlainRecord(metadata.compaction) &&
+						metadata.compaction.trigger === "manual" && {
+							manualCompaction: true,
+						}),
 				},
 				controller.signal,
 			);
@@ -1832,7 +1845,17 @@ export async function openCodexModelTransport(
 				idleTimeout,
 				upstream.status,
 			);
-		} catch {
+		} catch (error) {
+			if (
+				error instanceof CodexModelTurnBindingMismatch &&
+				!journal &&
+				startedAt === undefined
+			) {
+				journalPromise = undefined;
+				settleModelRequestWaiters(turnKey, false);
+				reject(response, 403);
+				return;
+			}
 			responseFailed = outcomeReported || outcomeReport !== undefined;
 			const interrupted = controller.signal.aborted;
 			controller.abort();

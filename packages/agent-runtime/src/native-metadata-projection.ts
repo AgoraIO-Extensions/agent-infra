@@ -371,6 +371,7 @@ export function projectDiscoveredPaseoCommands(input: {
 	autoCompactionVersion?: string;
 	compactVersion?: string;
 	compactProvider?: "claude";
+	codexCompactObserved?: true;
 	openCodeReviewVersion?: string;
 	stdioCandidate?: boolean;
 }): NativeMetadataCommandsProjectionV2 {
@@ -392,7 +393,9 @@ export function projectDiscoveredPaseoCommands(input: {
 	const review = input.openCodeReviewVersion !== undefined;
 	const compactProvider = input.compactProvider ?? "codex";
 	const compactVersion =
-		input.stdioCandidate && compactProvider === "codex"
+		input.stdioCandidate &&
+		compactProvider === "codex" &&
+		!input.codexCompactObserved
 			? undefined
 			: input.compactVersion;
 	const callable = review

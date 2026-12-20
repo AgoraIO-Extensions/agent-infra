@@ -22,6 +22,7 @@ import {
 	type CodexModelRequestOutcome,
 	type CodexModelTransportObserver,
 	type CodexModelTurnAdmission,
+	CodexModelTurnBindingMismatch,
 	type CodexNativeTurn,
 	openCodexModelTransport as openProductionModelTransport,
 } from "./codex-model-transport.js";
@@ -729,6 +730,73 @@ it("binds an exclusive SDK proxy to the Host selection and current execution cre
 	expect(beforeRequest).toHaveBeenCalledTimes(2);
 	value.revokeConversationAccess(testConversationKey);
 	expect((await request(access)).status).toBe(401);
+});
+
+it("rejects an unrelated model request without consuming the original SDK execution", async () => {
+	const received = vi.fn();
+	const target = await listen(
+		createServer((incoming, response) => {
+			received();
+			incoming.resume();
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			response.end(completedEvent());
+		}),
+	);
+	const started = vi.fn<() => Promise<void>>(async () => {});
+	const value = await openProductionModelTransport(
+		[{ internalModel: "test", model: "test", endpoint: target }],
+		{
+			beforeRequest: async (request) => {
+				if (
+					request.manualCompaction !== true ||
+					request.threadId !== defaultNativeTurn.threadId ||
+					request.turnId !== defaultNativeTurn.turnId
+				)
+					throw new CodexModelTurnBindingMismatch();
+				return {
+					credential,
+					assertCurrent: vi.fn(),
+					started,
+					finish: async () => {},
+				};
+			},
+		},
+		{ sessionSelection: { internalModel: "test", reasoningLevel: "high" } },
+	);
+	close.push(value.close);
+	const access = value.modelAccessFor(testConversationKey);
+	const message = (turn?: CodexNativeTurn, trigger = "manual") => ({
+		body: JSON.stringify({ model: "test" }),
+		...(turn
+			? {
+					headers: {
+						"x-client-request-id": turn.threadId,
+						"x-codex-turn-metadata": JSON.stringify({
+							thread_id: turn.threadId,
+							turn_id: turn.turnId,
+							request_kind: "compaction",
+							compaction: { trigger },
+						}),
+					},
+				}
+			: {}),
+	});
+	for (const rejected of [
+		message(),
+		message({ ...defaultNativeTurn, turnId: "previous-turn" }),
+		message(defaultNativeTurn, "auto"),
+	]) {
+		const denied = await request(access, rejected, null);
+		expect(denied.status).toBe(403);
+		await denied.text();
+	}
+	expect(started).not.toHaveBeenCalled();
+	expect(received).not.toHaveBeenCalled();
+	const admitted = await request(access, message(defaultNativeTurn), null);
+	expect(admitted.status).toBe(200);
+	expect(await admitted.text()).toContain("response.completed");
+	expect(started).toHaveBeenCalledOnce();
+	expect(received).toHaveBeenCalledOnce();
 });
 
 function observePersistenceDeadlines() {

@@ -164,6 +164,8 @@ export function openPaseoSessionDriver(
 				daemon = await openPiPodDaemon({
 					...prepared.permit,
 					...(stdioCandidate && { stdioCandidate: true }),
+					...(stdioCandidate &&
+						template === "codex" && { observeCodexCompaction: true }),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
@@ -184,6 +186,7 @@ export function openPaseoSessionDriver(
 					model: prepared.model,
 					transport,
 					stdioCandidate: stdioCandidate !== undefined,
+					observeCodexCompaction: daemon.codexCompaction,
 					close,
 					exited:
 						template === "codex"

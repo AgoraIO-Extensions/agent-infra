@@ -1,8 +1,151 @@
 import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
+import type { PaseoCodexCompactModelPermit } from "./paseo-codex-compaction.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { PaseoTransportError } from "./paseo-transport.js";
+
+it.each([
+	["completed", true, "stop"],
+	["failed", true, "error"],
+	["interrupted", true, "aborted"],
+	["completed", false, undefined],
+	[undefined, true, undefined],
+] as const)(
+	"uses a separate original Codex compaction receipt (%s, model confirmed %s)",
+	async (terminal, modelConfirmed, stopReason) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const nativeId = `paseo:${id}`;
+		const original = {
+			thread: "native-thread",
+			turn: "current-turn",
+			item: "native-compaction",
+			process: "1205cf8c-fa96-4ccb-ac6f-d5a928383fdd",
+		};
+		const entries = [
+			{
+				name: "compact",
+				description: "Compact",
+				argumentHint: "",
+				kind: "command",
+			},
+		];
+		const submitted = Promise.withResolvers<void>();
+		const observed = Promise.withResolvers<typeof original>();
+		const observedTerminal = Promise.withResolvers<typeof terminal>();
+		const order: string[] = [];
+		const now = {
+			runtimeSessionRef: id,
+			nativeId,
+			executionId: "compact-a",
+			codexThread: { expected: original.thread },
+			modelFact: () => ({ configVersion: "configuration-a" }),
+			recordCodexCompaction: vi.fn(async () => {
+				order.push("native-binding");
+			}),
+			admit: vi.fn(async () => {
+				order.push("admission");
+			}),
+			update: vi.fn(),
+		};
+		const end = vi.fn();
+		let modelBinding: Promise<typeof original | undefined> | undefined;
+		const observeCodexCompaction = vi.fn(async () => ({
+			binding: observed.promise,
+			terminal: observedTerminal.promise,
+			assertCurrent: vi.fn(),
+			close: vi.fn(),
+		}));
+		const timeline = vi.fn(async () => ({
+			agent: {
+				provider: "codex",
+				activeTurn: null,
+				status: "idle",
+				persistence: { provider: "codex", sessionId: original.thread },
+			},
+			epoch: "same-daemon",
+			endCursor: { epoch: "same-daemon", seq: 4 },
+		}));
+		const native = await openPaseoNativeSession({
+			session: now,
+			model: "configured",
+			stdioCandidate: true,
+			observeCodexCompaction,
+			close: vi.fn(),
+			beginModelExecution: (
+				_session: unknown,
+				permit: PaseoCodexCompactModelPermit,
+			) => {
+				modelBinding = permit.binding;
+				return end;
+			},
+			hasConfirmedModelTurn: () => modelConfirmed,
+			transport: {
+				refetchAgent: async () => true,
+				commands: async () => entries,
+				timeline,
+				send: async (
+					_id: string,
+					_messageId: string,
+					_text: string,
+					before: () => void,
+				) => {
+					before();
+					submitted.resolve();
+				},
+			},
+		} as never);
+		const catalog = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId,
+			configVersion: "configuration-a",
+			directory: { nativeId, commands: entries },
+			stdioCandidate: true,
+			codexCompactObserved: native.codexCompactObserved,
+			compactVersion: "0.153.0",
+		});
+		const command = {
+			executionId: now.executionId,
+			nativeSessionRef: id,
+			capabilityId: catalog.capabilities[0]?.id,
+			directoryRevision: catalog.revision,
+			capabilitySourceVersion: "0.153.0",
+		};
+		expect(native.codexCompactObserved).toBe(true);
+		expect(catalog.capabilities[0]?.name).toBe("compact");
+		try {
+			const result = native.compact?.(
+				now as never,
+				{
+					signal: AbortSignal.timeout(5000),
+					assertCurrent: vi.fn(),
+					revalidate: vi.fn(),
+				} as never,
+				() => {
+					order.push("sdk-send");
+				},
+				command as never,
+			);
+			// Even if the SDK already returned its successful projection, the
+			// pre-send snapshot cannot sign the effect without the raw original Turn.
+			await submitted.promise;
+			expect(now.admit).not.toHaveBeenCalled();
+			expect(now.update).not.toHaveBeenCalled();
+			observed.resolve(original);
+			await expect(modelBinding).resolves.toEqual(original);
+			expect(order).toEqual(["sdk-send", "native-binding", "admission"]);
+			expect(now.update).not.toHaveBeenCalled();
+			observedTerminal.resolve(terminal);
+			if (stopReason) await expect(result).resolves.toEqual({ stopReason });
+			else await expect(result).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
+			expect(now.update).toHaveBeenCalledTimes(stopReason === "stop" ? 1 : 0);
+			expect(timeline).toHaveBeenCalledOnce();
+			expect(end).toHaveBeenCalledOnce();
+		} finally {
+			await native.close();
+		}
+	},
+);
 
 it("warms a persisted Codex agent before a post-restart turn", async () => {
 	const commands = vi.fn(

@@ -13,12 +13,21 @@ delete process.env.AGENT_INFRA_PASEO_OWNER;
 const lines = createInterface({ input: process.stdin });
 const input = lines[Symbol.asyncIterator]();
 const standby = process.argv[2] === "--claude-standby";
+const codexCandidate = process.argv[2] === "--codex-stdio";
 let retireOpenCode;
 try {
+	if (codexCandidate) {
+		if (process.execArgv.length !== 1 || process.execArgv[0] !== "--disable-sigusr1")
+			throw new Error();
+		const { protectPaseoStdioProcess } = await import("./stdio/protection.mjs");
+		protectPaseoStdioProcess();
+	}
 	if (standby) process.stdout.write("AGENT_INFRA_PASEO_LOADED\n");
 	const first = await input.next();
 	if (first.done) throw new Error();
 	const { password, ...binding } = JSON.parse(first.value);
+	if (codexCandidate !== (binding.stdioCandidate === true && binding.provider === "codex"))
+		throw new Error();
 	if (binding.stdioCandidate === true) {
 		const installed = JSON.parse(await readFile(
 			new URL("./node_modules/@getpaseo/server/package.json", import.meta.url),
@@ -44,6 +53,11 @@ try {
 		const { openCodeCandidate } = await import("./opencode-candidate.mjs");
 		retireOpenCode = await openCodeCandidate(config, binding.workspace, logger);
 	}
+	const observer = codexCandidate && await import("./codex-candidate.mjs").then(
+		({ installCodexCandidate }) => installCodexCandidate(config, logger, (event) => {
+			process.stdout.write(`${JSON.stringify(event)}\n`);
+		}),
+	);
 	const daemon = await createPaseoDaemon(config, logger, {
 		lazyTerminalWorker: true,
 		// Paseo 0.17.4 loads built-ins even with pluginsEnabled disabled. The
@@ -54,7 +68,17 @@ try {
 	});
 	await daemon.start();
 	process.stdout.write("AGENT_INFRA_PASEO_READY\n");
-	await input.next();
+	if (observer) {
+		for await (const line of { [Symbol.asyncIterator]: () => input }) {
+			if (line.length > 512) throw new Error();
+			const command = JSON.parse(line);
+			if (command.type === "arm" && typeof command.token === "string" &&
+				typeof command.thread === "string") observer.arm(command);
+			else if (command.type === "disarm" && typeof command.token === "string")
+				observer.disarm(command.token);
+			else throw new Error();
+		}
+	} else await input.next();
 	await daemon.stop({ keepTerminals: false });
 	await retireOpenCode?.();
 	process.exit(0);

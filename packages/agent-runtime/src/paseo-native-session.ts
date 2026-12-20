@@ -7,6 +7,10 @@ import {
 	type OpenCodePaseoRead,
 	openPaseoReadTurn,
 } from "./opencode-paseo-read.js";
+import type {
+	PaseoCodexCompaction,
+	PaseoCodexCompactModelPermit,
+} from "./paseo-codex-compaction.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import {
 	isPaseoSubmissionConflict,
@@ -26,6 +30,10 @@ type SessionInput = {
 	session: NativeSessionOptions;
 	model: string;
 	stdioCandidate?: boolean;
+	observeCodexCompaction?: (
+		thread: string,
+		signal: AbortSignal,
+	) => Promise<PaseoCodexCompaction>;
 	confirmOpenCodeReview?: PaseoTransport["confirmOpenCodeReview"];
 	transport: Pick<
 		PaseoTransport,
@@ -41,7 +49,10 @@ type SessionInput = {
 	close: () => Promise<void>;
 	exited?: Promise<void>;
 	turnInterrupted?: Promise<void>;
-	beginModelExecution?: (compactSession?: NativeSessionOptions) => () => void;
+	beginModelExecution?: (
+		compactSession?: NativeSessionOptions,
+		compactPermit?: PaseoCodexCompactModelPermit,
+	) => () => void;
 	assertModelIdle?: () => void;
 	beginModelFreeCommand?: () => {
 		assertNoAttempt(): void;
@@ -124,6 +135,7 @@ export async function openPaseoNativeSession({
 	transport,
 	model,
 	stdioCandidate,
+	observeCodexCompaction,
 	confirmOpenCodeReview,
 	hasConfirmedModelTurn,
 	close,
@@ -186,6 +198,142 @@ export async function openPaseoNativeSession({
 		if (reason === "aborted" && cancellation) cancellation = "confirmed";
 		else if (cancellation === "interrupted") throw unknown();
 	}
+	const codexCompact =
+		stdioCandidate && beginModelExecution && observeCodexCompaction
+			? ({
+					codexCompactObserved: true,
+					async compact(commandSession, authority, onSubmit, command) {
+						const { executionId, recordCodexCompaction } = commandSession;
+						const thread = commandSession.codexThread?.expected;
+						if (
+							active ||
+							!executionId ||
+							!thread ||
+							!recordCodexCompaction ||
+							!command ||
+							command.executionId !== executionId ||
+							command.nativeSessionRef !== id
+						)
+							throw unknown();
+						const signal = AbortSignal.any([
+							authority.signal,
+							lifetime.signal,
+							AbortSignal.timeout(120_000),
+						]);
+						const assertCurrent = () => {
+							signal.throwIfAborted();
+							authority.assertCurrent();
+						};
+						const revalidate = async () => {
+							await authority.revalidate();
+							assertCurrent();
+						};
+						await revalidate();
+						const commands = commandRows(
+							await transport.commands(id, signal, revalidate, () => true),
+						);
+						const catalog = projectDiscoveredPaseoCommands({
+							nativeSessionRef: id,
+							nativeId,
+							configVersion: commandSession.modelFact?.()?.configVersion ?? "",
+							directory: { nativeId, commands },
+							compactVersion: command.capabilitySourceVersion,
+							codexCompactObserved: true,
+							stdioCandidate,
+						});
+						if (
+							catalog.revision !== command.directoryRevision ||
+							!catalog.capabilities.some(
+								(row) =>
+									row.id === command.capabilityId && row.name === "compact",
+							)
+						)
+							throw unknown();
+						const before = await transport.timeline(
+							id,
+							{ direction: "tail", limit: 1 },
+							revalidate,
+						);
+						assertCurrent();
+						if (
+							before.agent?.activeTurn !== null ||
+							before.agent.provider !== "codex" ||
+							before.agent.persistence?.provider !== "codex" ||
+							before.agent.persistence.sessionId !== thread ||
+							before.agent.status !== "idle" ||
+							!before.epoch ||
+							!before.endCursor ||
+							before.error ||
+							before.reset ||
+							before.staleCursor ||
+							before.gap ||
+							before.hasNewer
+						)
+							throw unknown();
+						const witness = await observeCodexCompaction(thread, signal);
+						const request = { messageId: executionId, text: "/compact" };
+						active = request;
+						let submitted = false;
+						let end: (() => void) | undefined;
+						const bound = witness.binding.then(async (binding) => {
+							if (!binding || !submitted || binding.thread !== thread) return;
+							await revalidate();
+							await recordCodexCompaction(binding);
+							await revalidate();
+							await commandSession.admit();
+							assertCurrent();
+							return binding;
+						});
+						void bound.catch(() => {});
+						try {
+							await transport.send(id, executionId, request.text, () => {
+								assertCurrent();
+								end = beginModelExecution(commandSession, {
+									binding: bound,
+									assertCurrent() {
+										witness.assertCurrent();
+										assertCurrent();
+									},
+								});
+								allowColdResume = false;
+								submitted = true;
+								onSubmit();
+							});
+							const [binding, status] = await Promise.all([
+								bound,
+								witness.terminal,
+							]);
+							assertCurrent();
+							if (!binding || !status) throw unknown();
+							if (status === "failed" || status === "interrupted")
+								return {
+									stopReason: status === "failed" ? "error" : "aborted",
+								};
+							if (!hasConfirmedModelTurn()) throw unknown();
+							await commandSession.update({
+								type: "tool",
+								payload: {
+									toolCallId: executionId,
+									name: "native.compact",
+									phase: "completed",
+								},
+							});
+							return { stopReason: "stop" };
+						} catch (error) {
+							if (submitted) {
+								lifetime.abort();
+								await retire().catch(() => {});
+								await commandSession.markUnknown?.();
+							}
+							throw error;
+						} finally {
+							end?.();
+							witness.close();
+							if (active === request) active = undefined;
+						}
+					},
+				} satisfies Pick<NativeSession, "compact" | "codexCompactObserved">)
+			: {};
 	return {
 		nativeId,
 		assertModelIdle,
@@ -229,8 +377,7 @@ export async function openPaseoNativeSession({
 			}
 			return exits;
 		},
-		// Paseo 0.17.4 drops the native Turn identity of Codex compaction.
-		// A delayed terminal can end the new command, so leave it discovery-only.
+		...codexCompact,
 		...(compactProvider || (beginModelExecution && !stdioCandidate)
 			? ({
 					async compact(commandSession, authority, onSubmit, command) {
