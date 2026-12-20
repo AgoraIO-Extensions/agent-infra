@@ -28,12 +28,14 @@ type Lane = {
 	helmHistoryNamespace?: typeof history;
 	cluster: { kubeSystemUid: string };
 };
+type EvaluationInstaller = ReturnType<typeof prepareProductionEvaluationInstallation>;
 type BoundSource = {
 	app: string;
+	selection: Omit<Parameters<EvaluationInstaller["renderSelectedValues"]>[1], "environment">;
 	approvedManifest: unknown;
 	registryRead: string;
 	requireEnvironmentUnchanged(): void;
-	installer: Pick<ReturnType<typeof prepareProductionEvaluationInstallation>, "chart" | "renderValues" | "requireUnchanged">;
+	installer: Pick<EvaluationInstaller, "chart" | "renderSelectedValues" | "requireUnchanged">;
 };
 type Result = { status: number; stdout: string; stderr: string };
 type Installer = {
@@ -162,7 +164,7 @@ async function install(lane: Lane, io: Installer) {
 	};
 	assert((await namespaceObject("kube-system")).metadata!.uid === lane.cluster.kubeSystemUid);
 	const uid = (await namespaceObject(namespace)).metadata!.uid!;
-	const { app, approvedManifest, registryRead, installer, requireEnvironmentUnchanged } = await io.prepare();
+	const { app, selection, approvedManifest, registryRead, installer, requireEnvironmentUnchanged } = await io.prepare();
 	assert(isAbsolute(app) && isAbsolute(installer.chart) && typeof registryRead === "string" &&
 		registryRead.length <= 253 && dnsName.test(registryRead));
 	const fixed = fixedItems(approvedManifest);
@@ -182,9 +184,14 @@ async function install(lane: Lane, io: Installer) {
 		return object.metadata!.uid!;
 	};
 	const historyUid = await historyReference();
+	const checkNamespaces = async () => {
+		assert((await namespaceObject(namespace)).metadata!.uid === uid && await historyReference() === historyUid);
+	};
 	const version = JSON.parse(await kube(["version", "-o", "json"]))?.serverVersion?.gitVersion;
 	assert(typeof version === "string" && /^v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(version));
-	const generated = installer.renderValues(app, []);
+	const { json: generated } = await installer.renderSelectedValues(app, { ...selection, environment: "prod" });
+	await checkNamespaces();
+	unchanged();
 	const manifest = await helm(["template", release, installer.chart, "-n", history, "--kube-version", version,
 		...paths.flatMap(path => ["-f", path]), "-f", "-", "--set-string", "workloadNamespace=" + namespace], generated);
 
@@ -287,8 +294,8 @@ async function install(lane: Lane, io: Installer) {
 			[contract.key, contract.type, String(contract.immutable), "Helm", release, owner].join("|")));
 	}
 	const stable = async () => {
-		assert((await namespaceObject(namespace)).metadata!.uid === uid &&
-			await historyReference() === historyUid && isDeepStrictEqual(await revisions(), inventory));
+		await checkNamespaces();
+		assert(isDeepStrictEqual(await revisions(), inventory));
 		unchanged();
 		for (const authorization of authorizations) await authorization.verify();
 	};
