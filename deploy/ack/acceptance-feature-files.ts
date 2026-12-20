@@ -21,6 +21,7 @@ type MaterialCode =
 	| "ACCEPTANCE_FILE_MATERIAL_TARGET_INVALID"
 	| "ACCEPTANCE_FILE_DEPLOYMENT_INVALID"
 	| "ACCEPTANCE_FILE_DEPLOYMENT_CHANGED"
+	| "ACCEPTANCE_FILE_DEPLOYMENT_LIMIT_EXCEEDED"
 	| "ACCEPTANCE_FILE_DEPLOYMENT_UPDATE_INVALID"
 	| "ACCEPTANCE_FILE_DEPLOYMENT_WRITE_FAILED"
 	| "ACCEPTANCE_FILE_LIMITS_INVALID";
@@ -36,6 +37,9 @@ type Deployment = { services: { agentIds: string[] }[] };
 
 const environments = new Set(["prod", "p1", "p2", "p3", "p4", "p5"]);
 const opaqueId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,254}$/;
+// Match the production decoder in apps/platform-api/src/file-deployment.ts.
+const maxAgentsPerService = 1024;
+const maxConfigurationBytes = 1024 * 1024;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -207,12 +211,19 @@ export function createAcceptanceFeatureFiles(options: {
 			if (!selected || hasAgent(selected.document) || mode !== 0o600) {
 				throw new MaterialFailure("ACCEPTANCE_FILE_DEPLOYMENT_UPDATE_INVALID");
 			}
+			if (selected.document.services[0].agentIds.length >= maxAgentsPerService) {
+				throw new MaterialFailure("ACCEPTANCE_FILE_DEPLOYMENT_LIMIT_EXCEEDED");
+			}
 			const original = selected.snapshot;
 			const updated = structuredClone(selected.document);
 			updated.services[0].agentIds.push(agentId);
 			localOperation("ACCEPTANCE_FILE_DEPLOYMENT_UPDATE_INVALID", () => {
 				if (!isDeepStrictEqual(input, updated)) throw new Error();
 			});
+			const bytes = Buffer.from(`${JSON.stringify(updated, null, 2)}\n`, "utf8");
+			if (bytes.byteLength > maxConfigurationBytes) {
+				throw new MaterialFailure("ACCEPTANCE_FILE_DEPLOYMENT_LIMIT_EXCEEDED");
+			}
 			checkUnchanged(original);
 			localOperation("ACCEPTANCE_FILE_DEPLOYMENT_WRITE_FAILED", () => {
 				const directory = dirname(deploymentPath);
@@ -232,7 +243,7 @@ export function createAcceptanceFeatureFiles(options: {
 					try {
 						staged = fstatSync(stagingFd, { bigint: true });
 						fchmodSync(stagingFd, 0o600);
-						writeFileSync(stagingFd, `${JSON.stringify(updated, null, 2)}\n`);
+						writeFileSync(stagingFd, bytes);
 					} finally {
 						closeSync(stagingFd);
 					}

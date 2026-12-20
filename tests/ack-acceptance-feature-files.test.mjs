@@ -281,3 +281,101 @@ test("refuses a hard-linked list, a redirected policy directory, and an identica
 	renameSync(replacement, deploymentPath);
 	assert.throws(() => files.readLimits(), changed);
 });
+
+const limitExceeded = /^(?:Error: )?ACCEPTANCE_FILE_DEPLOYMENT_LIMIT_EXCEEDED$/;
+const maxConfigurationBytes = 1024 * 1024;
+
+for (const count of [1023, 1024]) {
+	test(`first service with ${count} Agents enforces the platform append limit`, (t) => {
+		const { files, deploymentPath, document } = fixture(t);
+		document.services[0].agentIds = Array.from(
+			{ length: count },
+			(_, index) => `existing-${index}`,
+		);
+		writeFileSync(deploymentPath, JSON.stringify(document));
+		const updated = append(files.readDeployment());
+		if (count === 1023) {
+			files.writeDeployment(updated, 0o600);
+			const stored = JSON.parse(readFileSync(deploymentPath, "utf8"));
+			assert.equal(stored.services[0].agentIds.length, 1024);
+			assert.equal(stored.services[0].agentIds.at(-1), selected);
+			return;
+		}
+		assertLimitLeavesFileUnchanged(files, deploymentPath, updated);
+	});
+}
+
+test("a full first service allows a read-only match in the second service", (t) => {
+	const { files, deploymentPath, document } = fixture(t, "p3", "second");
+	document.services[0].agentIds = Array.from(
+		{ length: 1024 },
+		(_, index) => `existing-${index}`,
+	);
+	const initial = JSON.stringify(document);
+	writeFileSync(deploymentPath, initial);
+	assert.deepEqual(files.readDeployment(), document);
+	assert.deepEqual(files.readLimits(), policy);
+	assert.equal(readFileSync(deploymentPath, "utf8"), initial);
+});
+
+test("refuses pretty-printed output over the byte limit even when the source fits", (t) => {
+	const { files, deploymentPath, document } = fixture(t);
+	document.services = Array.from({ length: 8 }, (_, service) => ({
+		serviceId: `service-${service}`,
+		agentIds: Array.from({ length: 1000 }, (_, agent) =>
+			`s${service}-agent-${agent}`.padEnd(121, "x"),
+		),
+	}));
+	const initial = JSON.stringify(document);
+	const candidate = append(document);
+	assert(Buffer.byteLength(initial) < maxConfigurationBytes);
+	assert(
+		Buffer.byteLength(`${JSON.stringify(candidate, null, 2)}\n`) >
+			maxConfigurationBytes,
+	);
+	writeFileSync(deploymentPath, initial);
+	assertLimitLeavesFileUnchanged(
+		files,
+		deploymentPath,
+		append(files.readDeployment()),
+	);
+});
+
+for (const extraByte of [0, 1]) {
+	test(`accepts at most 1 MiB of actual UTF-8 output, including newline (+${extraByte})`, (t) => {
+		const { files, deploymentPath, document } = fixture(t);
+		document.extra.padding = "";
+		const baseBytes = Buffer.byteLength(
+			`${JSON.stringify(append(document), null, 2)}\n`,
+		);
+		const paddingBytes = maxConfigurationBytes - baseBytes + extraByte;
+		document.extra.padding =
+			"é".repeat(Math.floor(paddingBytes / 2)) + "a".repeat(paddingBytes % 2);
+		writeFileSync(deploymentPath, JSON.stringify(document));
+		const updated = append(files.readDeployment());
+		const output = `${JSON.stringify(updated, null, 2)}\n`;
+		assert(output.length < maxConfigurationBytes);
+		assert.equal(Buffer.byteLength(output), maxConfigurationBytes + extraByte);
+		if (extraByte) {
+			assertLimitLeavesFileUnchanged(files, deploymentPath, updated);
+		} else {
+			files.writeDeployment(updated, 0o600);
+			assert.equal(readFileSync(deploymentPath, "utf8"), output);
+			assert.equal(statSync(deploymentPath).size, maxConfigurationBytes);
+		}
+	});
+}
+
+function assertLimitLeavesFileUnchanged(files, deploymentPath, updated) {
+	const before = statSync(deploymentPath, { bigint: true });
+	const original = readFileSync(deploymentPath);
+	assert.throws(() => files.writeDeployment(updated, 0o600), limitExceeded);
+	assert.deepEqual(readFileSync(deploymentPath), original);
+	const after = statSync(deploymentPath, { bigint: true });
+	assert.equal(after.ino, before.ino);
+	assert.equal(after.ctimeNs, before.ctimeNs);
+	assert.equal(after.mode, before.mode);
+	assert.deepEqual(readdirSync(dirname(deploymentPath)), [
+		"file-deployment.json",
+	]);
+}
