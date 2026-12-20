@@ -48,6 +48,26 @@ FROM builder AS runtime-deployment
 RUN cp -a /prod/agent-runtime-host /prod/agent-runtime-host-app \
     && node scripts/split-pnpm-deployment.mjs /prod/agent-runtime-host-app /prod/agent-runtime-host-dependencies
 
+# Compile the runtime-owned control code with the workspace-pinned compiler.
+FROM builder AS paseo-stdio-build
+RUN pnpm --filter @agent-infra/agent-runtime-host exec tsc -p ../../deploy/runtime/paseo/stdio/tsconfig.json --outDir /paseo-stdio
+
+# Seal the emitted modules in the shared image stage.
+FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS paseo-stdio
+ARG SOURCE_COMMIT=unknown
+COPY --from=paseo-stdio-build --chown=0:0 --chmod=0444 /paseo-stdio/ /opt/paseo/stdio/
+RUN chmod 0555 /opt/paseo /opt/paseo/stdio \
+ && SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
+  import {createHash} from "node:crypto"; \
+  import {readFileSync, writeFileSync} from "node:fs"; \
+  import {verifyPaseoStdioRelay} from "/opt/paseo/stdio/verify.mjs"; \
+  const directory = "/opt/paseo/stdio"; \
+  const sourceRevision = process.env.SOURCE_COMMIT; \
+  const sha256 = createHash("sha256").update(readFileSync(directory + "/relay.mjs")).digest("hex"); \
+  const protectionSha256 = createHash("sha256").update(readFileSync(directory + "/protection.mjs")).digest("hex"); \
+  writeFileSync(directory + "/build.json", JSON.stringify({schemaVersion:1, sourceRevision, sha256, protectionSha256}) + "\n", {mode:0o444}); \
+  await verifyPaseoStdioRelay(sourceRevision);'
+
 FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS runtime
 ARG SOURCE_COMMIT=unknown
 ARG SOURCE_DATE_EPOCH=0
@@ -76,6 +96,7 @@ COPY --from=paseo /usr/local/lib/node_modules/@getpaseo /opt/paseo/node_modules/
 RUN mkdir -p /opt/paseo/opencode-home /opt/paseo/opencode-config/opencode \
  && touch /opt/paseo/opencode-config/opencode/.gitignore
 COPY deploy/runtime/paseo/daemon.mjs deploy/runtime/paseo/config.mjs deploy/runtime/paseo/companion.mjs /opt/paseo/
+COPY --from=paseo-stdio /opt/paseo/stdio /opt/paseo/stdio
 RUN cd /opt/paseo && bin/node --input-type=module -e 'import {createPaseoDaemon} from "@getpaseo/server"; import {readFileSync} from "node:fs"; if (typeof createPaseoDaemon !== "function" || JSON.parse(readFileSync("node_modules/@getpaseo/server/package.json")).version !== "0.17.4") process.exit(1);'
 RUN --mount=type=tmpfs,target=/tmp --mount=type=bind,source=deploy/runtime/paseo/daemon.smoke.mjs,target=/paseo-smoke.mjs \
     /opt/paseo/bin/node /paseo-smoke.mjs /opt/paseo/daemon.mjs
