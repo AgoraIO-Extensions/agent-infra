@@ -8,4 +8,20 @@
 
 新 Task 的接纳响应不确定时保留原提交键。预览检查点先持久化已确认的 202 和原句柄，再开始轮询。只有本轮已确认接纳且未完成的 Task 可以在取消预算内提交取消。公开结果只包含模板结论、哈希和受限错误阶段，原始句柄留在保护范围内。
 
-本段提供 `runProductionTaskAcceptance` 的可调用路径，并复用现有预览检查点和 Task 旅程。生产命令入口、私有输入装配、运行日志写入及发布现场验证仍需接续。
+## 生产命令
+
+受保护的生产调用方完成已部署 revision 和发布选择后，可执行以下入口。
+
+```bash
+node deploy/ack/production-task-acceptance-command.ts \
+  --deployment-root /path/to/selected-deployment --env prod
+```
+
+入口从所选部署目录读取 lane、安装绑定与 OIDC 原据，从调用方提供的私有文件读取所选发布及 Task 输入。
+沿用生产执行器已提供的 kubeconfig、Helm revision、运行与尝试号、部署身份和状态目录。
+集群 UID、分址 Helm 历史和工作负载 namespace 安装须一致，业务请求才会开始。
+
+Task 阶段结束时，stdout 依次输出一行回执 JSON 和原格式的 `receipt: <绝对路径>`。
+回执位于 `AGENT_INFRA_STATE_DIR/acceptance/prod-task-*/receipt.json`，本次回执目录权限为 `0700`，文件权限为 `0600`。
+`SIGINT` 和 `SIGTERM` 触发 Task 旅程取消并保留失败回执。通过退出 `0`，Task 失败退出 `1`，前置目标检查失败退出 `2`。
+调用方继续使用受保护的运行日志接收回执，并在验收后回读部署 revision。
