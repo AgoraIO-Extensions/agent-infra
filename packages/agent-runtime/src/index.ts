@@ -63,6 +63,7 @@ export {
 	writeOpenCodePlatformInstructions,
 } from "./opencode-bootstrap.js";
 export * from "./opencode-installation.js";
+export { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
 export {
 	assertPiCompanionQuiescentV1,
 	piPodPaths,

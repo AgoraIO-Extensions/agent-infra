@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCommand } from "../../release/run-command.mjs";
 
 export const paseoStdioImageTargets = Object.freeze(["codex", "claude", "opencode", "pi"]);
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const digestPattern = /^sha256:(?!0{64}$)[a-f0-9]{64}$/;
 
 export function passedStdioTests(output) {
@@ -49,12 +52,20 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 		name: "verify Paseo stdio installation",
 		timeoutMs: 10000,
 	});
-	const run = [
-		"run", "--rm", "--pull=never", "--network=none", "--read-only",
+	const isolatedRun = [
+		"run", "--rm", "--pull=never", "--network=none",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges",
-		"--tmpfs", "/run/paseo-stdio:rw,uid=1000,gid=1000,mode=0700",
 		"--entrypoint", "/usr/local/bin/node",
 	];
+	const run = [
+		...isolatedRun, "--read-only",
+		"--tmpfs", "/run/paseo-stdio:rw,uid=1000,gid=1000,mode=0700",
+	];
+	const skillManifest = readFileSync(new URL(
+		"../../../packages/agent-runtime/src/paseo-fixed-skill.manifest.json", import.meta.url,
+	));
+	const skill = JSON.parse(skillManifest);
+	const skillEntry = readFileSync(new URL("../skills/connection-result/SKILL.md", import.meta.url));
 	const tests = ["stdio-peer.linux.mjs", "stdio-relay.linux.mjs"];
 	const mounts = tests.flatMap((file) => [
 		"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
@@ -94,6 +105,45 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 			assert.equal(receipt.protectionSha256, protectionDigest);
 			proof.relaySha256 = receipt.sha256;
 			proof.protectionSha256 = receipt.protectionSha256;
+
+			// Use the image's ordinary writable layer to verify that UID/GID 1000
+			// cannot alter the fixed tree even without a read-only mount.
+			const installedSkill = JSON.parse(docker([
+				...isolatedRun, imageId, "--input-type=module", "-e",
+				`import assert from "node:assert/strict";
+				import {
+					verifyPaseoFixedSkill, verifyCodexPilotInstallation, verifyClaudeInstallation,
+					verifyOpenCodeInstallation, verifyPiInstallation,
+				} from "@agent-infra/agent-runtime";
+				const [template, revision] = process.argv.slice(1);
+				const descriptor = await verifyPaseoFixedSkill(template, revision);
+				const readNativeVersion = {
+					codex: async () => (await verifyCodexPilotInstallation("workspace-summary-v1")).codexVersion,
+					claude: async () => (await verifyClaudeInstallation()).nativeVersion,
+					opencode: async () => (await verifyOpenCodeInstallation("/opt/opencode/bin/opencode")).nativeVersion,
+					pi: async () => (await verifyPiInstallation()).nativeVersion,
+				};
+				assert.equal(await readNativeVersion[template](), descriptor.nativeVersion);
+				process.stdout.write(JSON.stringify(descriptor));`,
+				target, sourceRevision,
+			]));
+			const packageRoot = "/opt/agent-infra-paseo-skills/connection-result";
+			assert.deepEqual(installedSkill, {
+				schemaVersion: 1,
+				source: skill.source,
+				sourceRevision,
+				template: target,
+				nativeVersion: skill.runtimes[target],
+				name: skill.name,
+				version: skill.version,
+				parameter: skill.parameter,
+				packageRoot,
+				entryPath: `${packageRoot}/SKILL.md`,
+				files: [{ path: "SKILL.md", sizeBytes: skillEntry.length, sha256: sha256(skillEntry) }],
+				manifestSha256: sha256(skillManifest),
+				packageSha256: skill.packageSha256,
+			});
+			proof.fixedSkillInstallation = { ...installedSkill, status: "passed_installation_only" };
 
 			proof.passedTests = runLinuxTests(context, [
 				...run, ...mounts, imageId, "--test", "--test-concurrency=1", "--test-reporter=tap",
