@@ -1517,19 +1517,20 @@ it.each(["unknown", "cancelled", "terminal persistence failure"])(
 		};
 		const persist = persistence.persist;
 		let failedCommit = false;
-		const write = vi
-			.spyOn(persistence, "persist")
-			.mockImplementation(function (serialized) {
-				if (
-					expected === "terminal persistence failure" &&
-					!failedCommit &&
-					serialized.includes('"status":"cancelled"')
-				) {
-					failedCommit = true;
-					return Promise.reject(new Error("fixture terminal commit failed"));
-				}
-				return persist.call(this, serialized);
-			});
+		const write = vi.spyOn(persistence, "persist").mockImplementation(function (
+			this: typeof persistence,
+			serialized,
+		) {
+			if (
+				expected === "terminal persistence failure" &&
+				!failedCommit &&
+				serialized.includes('"status":"cancelled"')
+			) {
+				failedCommit = true;
+				return Promise.reject(new Error("fixture terminal commit failed"));
+			}
+			return persist.call(this, serialized);
+		});
 		const open = () =>
 			driver(
 				path,
