@@ -71,7 +71,7 @@ const denialTargets = {
 const ok = (stdout = "") => ({ stdout, stderr: "", status: 0 });
 const denied = (stderr) => ({ stdout: "", stderr, status: 1 });
 
-function harness(mode, createResponse = "normal", diagnostic) {
+function harness(mode, { createResponse = "normal", diagnostic } = {}) {
 	const attemptKey = "agent-infra.agora.io/workload-grant-attempt";
 	const bindingFor = (bindingUid, resourceVersion, namespaceUid = uid) => ({
 		apiVersion: "rbac.authorization.k8s.io/v1",
@@ -490,7 +490,7 @@ test("authorization requires the native denial from each expected policy and bin
 			"unrelated-binding",
 		]) {
 			await t.test(kind + " " + variant, async () => {
-				const { trace, io } = harness("new", "normal", { kind, variant });
+				const { trace, io } = harness("new", { diagnostic: { kind, variant } });
 				await assert.rejects(
 					installProductionWorkloads(io),
 					/RUNNER_WORKLOAD_ADMISSION_PROBE_FAILED/u,
@@ -515,7 +515,9 @@ test("an unapproved literal Hook input cannot be copied into admission", () => {
 test("uncertain creates are read by name and only this attempt can be withdrawn", async (t) => {
 	for (const response of ["lost", "missing-identity", "concurrent"]) {
 		await t.test(response, async () => {
-			const { trace, io, grant } = harness("uid-after-grant", response);
+			const { trace, io, grant } = harness("uid-after-grant", {
+				createResponse: response,
+			});
 			await assert.rejects(installProductionWorkloads(io), /RUNNER_WORKLOAD_/u);
 			assert.equal(trace.filter((phase) => phase === "grant").length, 1);
 			assert.equal(trace.at(trace.lastIndexOf("grant") + 1), "binding");
@@ -529,10 +531,9 @@ test("uncertain creates are read by name and only this attempt can be withdrawn"
 });
 
 test("UID and resourceVersion prevent recovery from deleting a replacement after the named read", async () => {
-	const { trace, io, grant } = harness(
-		"uid-after-grant",
-		"post-read-replacement",
-	);
+	const { trace, io, grant } = harness("uid-after-grant", {
+		createResponse: "post-read-replacement",
+	});
 	await assert.rejects(installProductionWorkloads(io), /RUNNER_WORKLOAD_/u);
 	assert.equal(trace.at(-1), "withdraw-new");
 	assert.equal(grant().metadata.uid, "replacement");
