@@ -204,6 +204,7 @@ it.each([
 				paseoCodexSkill: {
 					selection,
 					authority: {
+						expiresAt,
 						signal: AbortSignal.timeout(5_000),
 						assertCurrent: vi.fn(),
 						revalidate,
@@ -257,6 +258,7 @@ it.each([
 				thread,
 				selection,
 				expect.any(AbortSignal),
+				expiresAt,
 			);
 			expect(recordNativeAcceptance).not.toHaveBeenCalled();
 			binding.resolve(accepted ? original : undefined);
