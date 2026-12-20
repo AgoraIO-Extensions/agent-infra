@@ -164,6 +164,14 @@ async function verifyTextOnlyPiSdk(candidate: boolean) {
 			for (const nativeId of [undefined, "paseo:ref"]) {
 				const session = {
 					nativeId,
+					...(candidate && {
+						paseoProviderSession: {
+							expected: nativeId
+								? { provider: "pi" as const, sessionId: "native-pi" }
+								: undefined,
+							bind: vi.fn(),
+						},
+					}),
 					directory: root,
 					cwd: join(root, "workspace"),
 					runtimeSessionRef: "ref",
@@ -189,6 +197,13 @@ async function verifyTextOnlyPiSdk(candidate: boolean) {
 					admit: vi.fn(),
 					update: vi.fn(),
 				};
+				if (candidate && nativeId) {
+					const before = companion.mock.calls.length;
+					await expect(
+						open({ ...session, paseoProviderSession: undefined }),
+					).rejects.toThrow("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+					expect(companion.mock.calls).toHaveLength(before);
+				}
 				await expect(open(session)).rejects.toThrow(
 					"stopped before daemon creation",
 				);

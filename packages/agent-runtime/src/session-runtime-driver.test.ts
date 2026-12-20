@@ -795,6 +795,61 @@ it("refuses a Skill-tagged candidate command before it can run as an ordinary pr
 	}
 });
 
+it.each(["claude", "pi", "opencode"] as const)(
+	"recovers the original durable %s identity without replacing it or resubmitting the first turn",
+	async (provider) => {
+		const path = await mkdtemp(join(tmpdir(), "paseo-provider-session-"));
+		const original = { provider, sessionId: "original-native" };
+		let reported = original;
+		const prompt = vi.fn(async () => ({ stopReason: "completed" }));
+		const open = vi.fn(async (session: NativeSessionOptions) => {
+			const binding = session.paseoProviderSession;
+			if (!binding)
+				throw new Error("missing durable provider identity binding");
+			if (session.nativeId) expect(binding.expected).toEqual(original);
+			await binding.bind(reported);
+			return {
+				nativeId: `paseo:${session.runtimeSessionRef}`,
+				select: async () => {},
+				prompt,
+				close: async () => {},
+				cancel: async () => {},
+			};
+		});
+		const restore = () => driver(path, open, { paseoStdioCandidate: true });
+		let runtime = await restore();
+		try {
+			const first = command([]);
+			const result = await runtime.execute(first);
+			await runtime.close();
+			runtime = await restore();
+			expect(
+				await runtime.getStatus(result.nativeSessionRef, "execution-a"),
+			).toBe("completed");
+			expect(open).toHaveBeenCalledTimes(1);
+			expect(prompt).toHaveBeenCalledTimes(1);
+
+			const next = {
+				...first,
+				executionId: "execution-b",
+				turnId: "turn-b",
+				operationId: "operation-b",
+			};
+			reported = { provider, sessionId: "replacement-native" };
+			await expect(runtime.execute(next)).rejects.toMatchObject({
+				code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE",
+			});
+			expect(prompt).toHaveBeenCalledTimes(1);
+			reported = original;
+			await runtime.execute(next);
+			expect(prompt).toHaveBeenCalledTimes(2);
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
+
 it("reads a discovery-only directory on the original handle before projecting callable commands", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-discovery-only-"));
 	const discoverCommands = vi.fn(async () => ({
@@ -1064,6 +1119,7 @@ async function compactInvocation(
 	runtime: SessionRuntimeDriver,
 	nativeSessionRef: string,
 	modelOptionId: string,
+	parameters = "",
 ) {
 	const auth = {
 		principal: { kind: "user" as const, id: "u" },
@@ -1098,8 +1154,8 @@ async function compactInvocation(
 		directoryRevision: directory.revision,
 		capabilityName: row.name,
 		capabilitySourceVersion: row.source.version,
-		parameters: "",
-		parametersDigest: createHash("sha256").update("").digest("hex"),
+		parameters,
+		parametersDigest: createHash("sha256").update(parameters).digest("hex"),
 		effect: "state_changing",
 		authorizationRecordId: "auth",
 		keyBinding: {
@@ -1116,6 +1172,119 @@ async function compactInvocation(
 	});
 	return { read, request };
 }
+
+it.each([
+	["codex", "codex", "compact", "0.153.0", ""],
+	["claude", "claude", "compact", "2.1.246", ""],
+	["pi", "pi", "autocompact", "0.99.0", "off"],
+	["opencode", "acp", "review", "1.19.6", ""],
+] as const)(
+	"passes the actual %s Driver directory identity to the SDK invocation",
+	async (template, cursorPrefix, name, version, parameters) => {
+		const path = await realpath(
+			await mkdtemp(join(tmpdir(), "paseo-native-invocation-")),
+		);
+		const thread = randomUUID();
+		const send = vi.fn(
+			async (
+				_id: string,
+				_execution: string,
+				_text: string,
+				before: () => void,
+			) => {
+				before();
+				throw new PaseoTransportError("acceptance_unknown");
+			},
+		);
+		const runtime = await driver(
+			path,
+			async (session) => {
+				const native = await openPaseoNativeSession({
+					session,
+					model: "configured/model",
+					stdioCandidate: true,
+					close: async () => {},
+					hasConfirmedModelTurn: () => false,
+					...(template === "codex" && {
+						beginModelExecution: () => () => {},
+						observeCodexCompaction: async () => ({
+							binding: Promise.resolve(undefined),
+							terminal: Promise.resolve(undefined),
+							assertCurrent() {},
+							close() {},
+						}),
+					}),
+					...(template === "claude" && { compactProvider: "claude" }),
+					...(template === "pi" && {
+						beginModelFreeCommand: () => ({ assertNoAttempt() {}, end() {} }),
+					}),
+					transport: {
+						ensureAgent: async () => {},
+						refetchAgent: async () => true,
+						commands: async () => [
+							{
+								name,
+								description: "Native command",
+								argumentHint: "",
+								kind: "command",
+							},
+						],
+						timeline: async () => ({
+							agent: {
+								provider: template,
+								activeTurn: null,
+								status: "idle",
+								persistence: { provider: template, sessionId: thread },
+							},
+							epoch: "same-daemon",
+							endCursor: { epoch: "same-daemon", seq: 4 },
+							entries: [],
+						}),
+						subscribe: async () => async () => {},
+						send,
+					},
+				} as never);
+				return session.ordinaryTurn
+					? {
+							...native,
+							async prompt() {
+								if (template === "codex")
+									await session.codexThread?.bind(thread);
+								return { stopReason: "completed" };
+							},
+						}
+					: native;
+			},
+			{
+				cursorPrefix,
+				paseoCommandDiscovery: true,
+				paseoStdioCandidate: true,
+				nativeCommandSourceVersion: version,
+				...(template === "opencode" && { openCodeReviewVersion: version }),
+			},
+		);
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			const { read, request } = await compactInvocation(
+				runtime,
+				nativeSessionRef,
+				"primary",
+				parameters,
+			);
+			expect(request.capabilityName).toBe(name);
+			await runtime.execute(request, { nativeCommand: read }).catch(() => {});
+			expect(send).toHaveBeenCalledExactlyOnceWith(
+				nativeSessionRef,
+				request.executionId,
+				parameters ? `/${name} ${parameters}` : `/${name}`,
+				expect.any(Function),
+			);
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("keeps the original candidate Codex compaction binding across unresolved recovery", async () => {
 	const path = await mkdtemp(join(tmpdir(), "codex-candidate-compact-"));

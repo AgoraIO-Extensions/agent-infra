@@ -81,6 +81,11 @@ import {
 	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
 import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
+import {
+	type PaseoProviderSessionBinding,
+	type PaseoProviderSessionV1,
+	PaseoProviderSessionV1Schema,
+} from "./paseo-provider-session.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
 import { isPaseoSubmissionConflict } from "./paseo-transport-error.js";
 import {
@@ -251,6 +256,7 @@ export interface NativeSessionOptions {
 	history?: { checkpoint: string; complete: boolean };
 	/** Host-owned binding for a Codex thread reached through the authenticated model proxy. */
 	readonly codexThread?: { expected?: string; bind(id: string): Promise<void> };
+	readonly paseoProviderSession?: PaseoProviderSessionBinding;
 	selection: RuntimeSelectionV1;
 	/** Request-local execution identity for Browser adapters; never persisted here. */
 	readonly executionId?: string;
@@ -501,6 +507,7 @@ function hasUnknownStatusEvent(turn: Turn) {
 interface Session {
 	schemaVersion: 1;
 	codexThreadId?: string;
+	paseoProviderSession?: PaseoProviderSessionV1;
 	binding: Binding;
 	nativeId?: string;
 	cancelled: boolean;
@@ -1110,6 +1117,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						(typeof state.nativeId !== "string" || !state.nativeId)) ||
 					(state.codexThreadId !== undefined &&
 						!z.uuid().safeParse(state.codexThreadId).success) ||
+					(state.paseoProviderSession !== undefined &&
+						!PaseoProviderSessionV1Schema.safeParse(state.paseoProviderSession)
+							.success) ||
 					typeof state.cancelled !== "boolean" ||
 					!Number.isSafeInteger(state.sequence) ||
 					state.sequence < 0 ||
@@ -1609,6 +1619,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			cwd: workspace,
 			nativeId: state.nativeId,
 			codexThread: this.codexThreadBinding(file),
+			paseoProviderSession: this.paseoProviderSessionBinding(file),
 			history: latest.nativeCheckpoint
 				? {
 						checkpoint: active
@@ -1749,6 +1760,31 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						if (state.codexThreadId !== undefined && state.codexThreadId !== id)
 							unavailable();
 						state.codexThreadId = id;
+					},
+					{ skipUnchanged: true },
+				);
+			},
+		};
+	}
+
+	private paseoProviderSessionBinding(
+		file: DurableJsonFile<Session>,
+	): PaseoProviderSessionBinding | undefined {
+		if (!this.options.paseoStdioCandidate) return;
+		return {
+			get expected() {
+				return file.snapshot().paseoProviderSession;
+			},
+			async bind(identity) {
+				const session = PaseoProviderSessionV1Schema.parse(identity);
+				await file.update(
+					(state) => {
+						if (
+							state.paseoProviderSession &&
+							!isDeepStrictEqual(state.paseoProviderSession, session)
+						)
+							unavailable();
+						state.paseoProviderSession = session;
 					},
 					{ skipUnchanged: true },
 				);
@@ -2640,6 +2676,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				cwd: workspace,
 				nativeId: before.nativeId,
 				codexThread: this.codexThreadBinding(file),
+				paseoProviderSession: this.paseoProviderSessionBinding(file),
 				skillDirectory: this.options.skillDirectory,
 				resultBlock,
 				history: before.turns.at(-1)?.nativeTerminalCheckpoint
@@ -2997,6 +3034,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								runtimeSessionRef: ref,
 								nativeId: handle.native.nativeId,
 								codexThread: this.codexThreadBinding(file),
+								paseoProviderSession: this.paseoProviderSessionBinding(file),
 								recordCodexCompaction: async (proof) => {
 									await file.update((state) => {
 										const operation = state.operations.find(

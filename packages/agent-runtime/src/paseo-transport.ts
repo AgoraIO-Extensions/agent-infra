@@ -13,6 +13,10 @@ import { createHostClient } from "@getpaseo/client/node";
 import { z } from "zod";
 
 import {
+	type PaseoProviderSessionBinding,
+	PaseoProviderSessionV1Schema,
+} from "./paseo-provider-session.js";
+import {
 	PaseoTransportError,
 	type PaseoTransportFailure,
 } from "./paseo-transport-error.js";
@@ -27,6 +31,7 @@ type CodexThreadBinding = {
 
 export type PaseoTransportOptions = {
 	codexThread?: CodexThreadBinding;
+	nativeSession?: PaseoProviderSessionBinding;
 	stdioCandidate?: { validUntil: number };
 	thinkingOptionId?: string;
 	template: ProviderTemplate;
@@ -82,6 +87,7 @@ const workspaceWriteOptions = z.object({
 export class PaseoTransport {
 	private readonly daemon;
 	private readonly codexThread: CodexThreadBinding | undefined;
+	private readonly nativeSession: PaseoProviderSessionBinding | undefined;
 	private expectedThread: string | undefined;
 	private expectedNativeSession: string | undefined;
 	private readonly stdioCandidate;
@@ -102,6 +108,7 @@ export class PaseoTransport {
 		cwd,
 		password,
 		codexThread,
+		nativeSession,
 		stdioCandidate,
 	}: PaseoTransportOptions) {
 		const endpoint = localEndpoint(url, socketPath);
@@ -119,7 +126,12 @@ export class PaseoTransport {
 				? template
 				: providers[template];
 		this.codexThread = codexThread;
+		this.nativeSession = stdioCandidate ? nativeSession : undefined;
 		this.expectedThread = codexThread?.expected;
+		const expected = this.nativeSession?.expected;
+		if (expected && expected.provider !== this.provider)
+			throw new PaseoTransportError("binding_mismatch");
+		this.expectedNativeSession = expected?.sessionId;
 		// A cold OpenCode ACP probe and agent creation each exceed 15s on ACK ECI.
 		this.startupTimeoutMs = template === "opencode" ? 60_000 : 15_000;
 		this.model = model;
@@ -201,17 +213,27 @@ export class PaseoTransport {
 		await this.verifiedCandidate;
 	}
 
-	private assertCandidateNativeSession(agent: PaseoAgent) {
+	private async assertCandidateNativeSession(agent: PaseoAgent) {
 		if (!this.stdioCandidate) return;
 		const persistence = agent.persistence;
+		const expected =
+			this.nativeSession?.expected?.sessionId ?? this.expectedNativeSession;
 		if (
 			(persistence &&
 				(persistence.provider !== this.provider || !persistence.sessionId)) ||
 			(!persistence && storedAgent(agent)) ||
-			(this.expectedNativeSession !== undefined &&
-				persistence?.sessionId !== this.expectedNativeSession)
+			(expected !== undefined && persistence?.sessionId !== expected)
 		)
 			throw new PaseoTransportError("binding_mismatch");
+		if (persistence && this.nativeSession && expected === undefined) {
+			this.assertCandidateCurrent();
+			const identity = PaseoProviderSessionV1Schema.safeParse({
+				provider: persistence.provider,
+				sessionId: persistence.sessionId,
+			});
+			if (!identity.success) throw new PaseoTransportError("binding_mismatch");
+			await this.nativeSession.bind(identity.data);
+		}
 		this.expectedNativeSession ??= persistence?.sessionId;
 	}
 
@@ -246,7 +268,7 @@ export class PaseoTransport {
 			throw new PaseoTransportError("thread_conflict");
 	}
 
-	private assertBinding(agentId: string, agent: PaseoAgent | null) {
+	private async assertBinding(agentId: string, agent: PaseoAgent | null) {
 		if (
 			!agent ||
 			agent.id !== agentId ||
@@ -260,7 +282,7 @@ export class PaseoTransport {
 			throw new PaseoTransportError("binding_mismatch");
 		}
 		this.assertCodexThread(agent);
-		this.assertCandidateNativeSession(agent);
+		await this.assertCandidateNativeSession(agent);
 	}
 
 	private async adoptPersistedCodexThread(agent: PaseoAgent) {
@@ -285,9 +307,14 @@ export class PaseoTransport {
 		if (!result) {
 			if (this.expectedThread !== undefined)
 				throw new PaseoTransportError("thread_conflict");
+			if (
+				this.nativeSession?.expected ||
+				this.expectedNativeSession !== undefined
+			)
+				throw new PaseoTransportError("binding_mismatch");
 			return null;
 		}
-		this.assertBinding(agentId, result.agent);
+		await this.assertBinding(agentId, result.agent);
 		await this.adoptPersistedCodexThread(result.agent);
 		return result.agent;
 	}
@@ -342,7 +369,7 @@ export class PaseoTransport {
 		)
 			throw new PaseoTransportError("binding_mismatch");
 		this.assertCodexThread(agent);
-		this.assertCandidateNativeSession(agent);
+		await this.assertCandidateNativeSession(agent);
 		await this.adoptPersistedCodexThread(agent);
 		if (
 			this.provider === "codex" &&
@@ -411,7 +438,7 @@ export class PaseoTransport {
 		});
 		this.assertCandidateCurrent();
 		const created = handle.current();
-		this.assertBinding(agentId, created);
+		await this.assertBinding(agentId, created);
 		if (created) {
 			await this.adoptPersistedCodexThread(created);
 			this.assertCandidateCurrent();
@@ -501,7 +528,7 @@ export class PaseoTransport {
 		if (result.agentId !== agentId)
 			throw new PaseoTransportError("binding_mismatch");
 		if (result.agent) {
-			this.assertBinding(agentId, result.agent);
+			await this.assertBinding(agentId, result.agent);
 			await this.adoptPersistedCodexThread(result.agent);
 		}
 		return result;

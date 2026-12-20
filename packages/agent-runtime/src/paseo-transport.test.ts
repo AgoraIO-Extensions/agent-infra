@@ -10,6 +10,10 @@ import { GenericAcpRuntimeDriver } from "./acp-runtime-driver.js";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
 import * as openCode from "./opencode-installation.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
+import type {
+	PaseoProviderSessionBinding,
+	PaseoProviderSessionV1,
+} from "./paseo-provider-session.js";
 import * as pod from "./paseo-pod.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
 import { PaseoTransport } from "./paseo-transport.js";
@@ -54,10 +58,10 @@ async function sdkServer(
 	http.listen(socketPath);
 	await once(http, "listening");
 
-	const connect = (codexThread?: {
-		expected?: string;
-		bind(id: string): Promise<void>;
-	}) =>
+	const connect = (
+		codexThread?: { expected?: string; bind(id: string): Promise<void> },
+		nativeSession?: PaseoProviderSessionBinding,
+	) =>
 		new PaseoTransport({
 			...options,
 			template,
@@ -65,6 +69,7 @@ async function sdkServer(
 			socketPath,
 			thinkingOptionId: "high",
 			codexThread,
+			nativeSession,
 			...(candidate
 				? { stdioCandidate: { validUntil: Date.now() + 60_000 } }
 				: {}),
@@ -495,6 +500,69 @@ it("keeps candidate Codex compact discoverable without accepting the SDK's ambig
 		server.close();
 	}
 });
+
+it.each(["claude", "pi", "opencode"] as const)(
+	"reattaches only the persisted %s native session after rebuilding the SDK client",
+	async (provider) => {
+		const server = await sdkServer(provider, undefined, options.model, {
+			source: "builtin",
+		});
+		const agentId = randomUUID();
+		const original = { provider, sessionId: "original-native" };
+		let stored: PaseoProviderSessionV1 | undefined;
+		const bind = vi.fn(async (value: PaseoProviderSessionV1) => {
+			stored = value;
+		});
+		const first = server.connect(undefined, { bind });
+		const clients = [first];
+		try {
+			await first.ensureAgent(agentId);
+			server.agent.persistence = original;
+			await expect(first.commands(agentId)).resolves.toHaveLength(1);
+			expect(bind).toHaveBeenCalledExactlyOnceWith(original);
+			await first.close();
+
+			server.agent.status = "closed";
+			server.agent.activeTurn = undefined;
+			const recovered = server.connect(undefined, { expected: stored, bind });
+			clients.push(recovered);
+			await expect(recovered.refetchAgent(agentId)).resolves.toBe(true);
+			await expect(
+				recovered.commands(agentId, undefined, undefined, () => true),
+			).resolves.toHaveLength(1);
+			await recovered.close();
+
+			const replaced = server.connect(undefined, { expected: stored, bind });
+			clients.push(replaced);
+			server.agent.persistence = { provider, sessionId: "replacement-native" };
+			await expect(
+				replaced.commands(agentId, undefined, undefined, () => true),
+			).rejects.toMatchObject({ code: "binding_mismatch" });
+			await expect(
+				replaced.send(agentId, messageId, "unexpected send"),
+			).rejects.toMatchObject({ code: "binding_mismatch" });
+			server.agent.id = "";
+			await expect(replaced.ensureAgent(agentId)).rejects.toMatchObject({
+				code: "binding_mismatch",
+			});
+			expect(bind).toHaveBeenCalledTimes(1);
+			expect(
+				server.requests.filter((row) => row.type === "agent.create.request"),
+			).toHaveLength(1);
+			expect(
+				server.requests.filter((row) => row.type === "list_commands_request"),
+			).toHaveLength(2);
+			expect(
+				server.requests.filter(
+					(row) => row.type === "send_agent_message_request",
+				),
+			).toHaveLength(0);
+		} finally {
+			await Promise.all(clients.map((client) => client.close()));
+			server.close();
+		}
+	},
+);
 
 it.each(["codex", "claude", "pi", "opencode"] as const)(
 	"restores the candidate SDK agent and rejects unselected native input (%s)",

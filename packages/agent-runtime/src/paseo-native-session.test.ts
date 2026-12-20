@@ -686,6 +686,10 @@ it.each([
 	"changed-directory",
 	"wrong-execution",
 	"automatic",
+	"older-completion",
+	"failed-agent",
+	"missing-turn",
+	"missing-loading",
 ] as const)(
 	"binds Claude compact to the renewed execution and its live catalog (%s)",
 	async (mode) => {
@@ -739,26 +743,44 @@ it.each([
 				) => before(),
 				timeline: async () => ({
 					epoch: "one",
-					agent: { activeTurn: null },
+					agent: {
+						status:
+							submit.mock.calls.length && mode === "failed-agent"
+								? "error"
+								: "idle",
+						activeTurn: null,
+					},
 					entries: submit.mock.calls.length
 						? [
 								{
 									seqStart: 1,
 									seqEnd: 1,
+									turnId: "original-turn",
 									item: {
 										type: "user_message",
 										clientMessageId: executionId,
 										text: "/compact",
 									},
 								},
+								...(mode === "missing-loading"
+									? []
+									: [
+											{
+												seqStart: 2,
+												seqEnd: 2,
+												turnId: "original-turn",
+												item: { type: "compaction", status: "loading" },
+											},
+										]),
 								{
-									seqStart: 2,
-									seqEnd: 2,
-									item: { type: "compaction", status: "loading" },
-								},
-								{
-									seqStart: 3,
-									seqEnd: 3,
+									seqStart: mode === "missing-loading" ? 2 : 3,
+									seqEnd: mode === "missing-loading" ? 2 : 3,
+									turnId:
+										mode === "older-completion"
+											? "older-turn"
+											: mode === "missing-turn"
+												? undefined
+												: "original-turn",
 									item: {
 										type: "compaction",
 										status: "completed",
@@ -807,7 +829,7 @@ it.each([
 			expect(session.update).not.toHaveBeenCalled();
 		}
 		expect(submit).toHaveBeenCalledTimes(
-			mode === "manual" || mode === "automatic" ? 1 : 0,
+			mode === "changed-directory" || mode === "wrong-execution" ? 0 : 1,
 		);
 		await native.close();
 	},

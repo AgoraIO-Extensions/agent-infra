@@ -493,6 +493,17 @@ export async function openPaseoNativeSession({
 									(row) => row.seqEnd > previous,
 								);
 								const [request, ...following] = rows;
+								if (
+									stdioCandidate &&
+									compactProvider &&
+									(page.agent?.status === "error" ||
+										rows.some(
+											(row, index) =>
+												row.seqStart !==
+												(rows[index - 1]?.seqEnd ?? previous) + 1,
+										))
+								)
+									throw unknown();
 								// Paseo appends informational notices after a completed compaction.
 								const compactions = following.filter(
 									(row) =>
@@ -527,6 +538,19 @@ export async function openPaseoNativeSession({
 									last.item.status === "completed" &&
 									page.agent?.activeTurn === null
 								) {
+									if (stdioCandidate && compactProvider) {
+										const [loading] = compactions;
+										if (
+											page.agent.status !== "idle" ||
+											!request?.turnId ||
+											compactions.length !== 2 ||
+											loading?.item.type !== "compaction" ||
+											loading.item.status !== "loading" ||
+											loading.turnId !== request.turnId ||
+											last.turnId !== request.turnId
+										)
+											throw unknown();
+									}
 									if (!hasConfirmedModelTurn()) throw unknown();
 									await commandSession.update({
 										type: "tool",
@@ -612,101 +636,103 @@ export async function openPaseoNativeSession({
 				throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
 			}
 		},
-		async setAutoCompaction(enabled, messageId, authority, onSubmit) {
-			const signal = AbortSignal.any([
-				authority.signal,
-				lifetime.signal,
-				AbortSignal.timeout(15_000),
-			]);
-			const assertCurrent = () => {
-				signal.throwIfAborted();
-				authority.assertCurrent();
-				modelFree?.assertNoAttempt();
-			};
-			let modelFree:
-				| ReturnType<NonNullable<typeof beginModelFreeCommand>>
-				| undefined;
-			const text = enabled ? "/autocompact on" : "/autocompact off";
-			const confirmation = enabled
-				? "Auto-compaction enabled."
-				: "Auto-compaction disabled.";
-			assertCurrent();
-			if (active || !messageId) throw unknown();
-			const before = await transport.timeline(id, {
-				direction: "tail",
-				limit: 1,
-			});
-			assertCurrent();
-			if (
-				before.agent?.activeTurn !== null ||
-				!before.epoch ||
-				before.error ||
-				before.reset ||
-				before.staleCursor ||
-				before.gap ||
-				before.hasNewer ||
-				(before.entries.length > 0 && !before.endCursor)
-			)
-				throw unknown();
-			const previous = before.endCursor?.seq ?? 0;
-			await authority.revalidate();
-			assertCurrent();
-			modelFree = beginModelFreeCommand?.();
-			try {
-				await transport.send(id, messageId, text, () => {
-					assertCurrent();
-					onSubmit?.();
+		setAutoCompaction:
+			beginModelFreeCommand &&
+			(async (enabled, messageId, authority, onSubmit) => {
+				const signal = AbortSignal.any([
+					authority.signal,
+					lifetime.signal,
+					AbortSignal.timeout(15_000),
+				]);
+				const assertCurrent = () => {
+					signal.throwIfAborted();
+					authority.assertCurrent();
+					modelFree?.assertNoAttempt();
+				};
+				let modelFree:
+					| ReturnType<NonNullable<typeof beginModelFreeCommand>>
+					| undefined;
+				const text = enabled ? "/autocompact on" : "/autocompact off";
+				const confirmation = enabled
+					? "Auto-compaction enabled."
+					: "Auto-compaction disabled.";
+				assertCurrent();
+				if (active || !messageId) throw unknown();
+				const before = await transport.timeline(id, {
+					direction: "tail",
+					limit: 1,
 				});
-				// Pi handles this command out of band. On the exclusive, idle daemon its
-				// two ungrouped rows must immediately follow the pre-submit cursor.
-				for (;;) {
-					assertCurrent();
-					const page = await transport.timeline(id, {
-						direction: "tail",
-						limit: 3,
+				assertCurrent();
+				if (
+					before.agent?.activeTurn !== null ||
+					!before.epoch ||
+					before.error ||
+					before.reset ||
+					before.staleCursor ||
+					before.gap ||
+					before.hasNewer ||
+					(before.entries.length > 0 && !before.endCursor)
+				)
+					throw unknown();
+				const previous = before.endCursor?.seq ?? 0;
+				await authority.revalidate();
+				assertCurrent();
+				modelFree = beginModelFreeCommand();
+				try {
+					await transport.send(id, messageId, text, () => {
+						assertCurrent();
+						onSubmit?.();
 					});
-					assertCurrent();
-					if (
-						page.epoch !== before.epoch ||
-						page.error ||
-						page.reset ||
-						page.staleCursor ||
-						page.gap ||
-						page.hasNewer ||
-						page.agent?.activeTurn !== null
-					)
-						throw unknown();
-					const rows = page.entries.filter((r) => r.seqEnd > previous);
-					const [request, result] = rows;
-					if (
-						rows.length > 2 ||
-						(request &&
-							(request.seqStart !== previous + 1 ||
-								request.seqEnd !== request.seqStart ||
-								request.turnId ||
-								request.item.type !== "user_message" ||
-								request.item.clientMessageId !== messageId ||
-								request.item.text !== text))
-					)
-						throw unknown();
-					if (result) {
+					// Pi handles this command out of band. On the exclusive, idle daemon its
+					// two ungrouped rows must immediately follow the pre-submit cursor.
+					for (;;) {
+						assertCurrent();
+						const page = await transport.timeline(id, {
+							direction: "tail",
+							limit: 3,
+						});
+						assertCurrent();
 						if (
-							!request ||
-							result.seqStart !== previous + 2 ||
-							result.seqEnd !== result.seqStart ||
-							result.turnId ||
-							result.item.type !== "assistant_message" ||
-							result.item.text !== confirmation
+							page.epoch !== before.epoch ||
+							page.error ||
+							page.reset ||
+							page.staleCursor ||
+							page.gap ||
+							page.hasNewer ||
+							page.agent?.activeTurn !== null
 						)
 							throw unknown();
-						return { stopReason: "stop" };
+						const rows = page.entries.filter((r) => r.seqEnd > previous);
+						const [request, result] = rows;
+						if (
+							rows.length > 2 ||
+							(request &&
+								(request.seqStart !== previous + 1 ||
+									request.seqEnd !== request.seqStart ||
+									request.turnId ||
+									request.item.type !== "user_message" ||
+									request.item.clientMessageId !== messageId ||
+									request.item.text !== text))
+						)
+							throw unknown();
+						if (result) {
+							if (
+								!request ||
+								result.seqStart !== previous + 2 ||
+								result.seqEnd !== result.seqStart ||
+								result.turnId ||
+								result.item.type !== "assistant_message" ||
+								result.item.text !== confirmation
+							)
+								throw unknown();
+							return { stopReason: "stop" };
+						}
+						await delay(150, undefined, { signal });
 					}
-					await delay(150, undefined, { signal });
+				} finally {
+					modelFree?.end();
 				}
-			} finally {
-				modelFree?.end();
-			}
-		},
+			}),
 		async prompt(input) {
 			const prompt =
 				typeof input === "string"

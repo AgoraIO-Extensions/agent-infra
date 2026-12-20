@@ -103,6 +103,19 @@ export function openPaseoSessionDriver(
 				session.nativeId !== `paseo:${session.runtimeSessionRef}`
 			)
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+			const nativeSession =
+				stdioCandidate && template !== "codex"
+					? session.paseoProviderSession
+					: undefined;
+			if (
+				stdioCandidate &&
+				template !== "codex" &&
+				(!nativeSession ||
+					(nativeSession.expected &&
+						nativeSession.expected.provider !== template) ||
+					(session.nativeId && !nativeSession.expected))
+			)
+				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 
 			let daemon: Daemon | undefined;
 			let transport: PaseoTransport | undefined;
@@ -178,6 +191,7 @@ export function openPaseoSessionDriver(
 					thinkingOptionId: session.selection.reasoningLevel,
 					socketPath: daemon.socketPath,
 					password: daemon.password,
+					nativeSession,
 					...(template === "codex" ? { codexThread: session.codexThread } : {}),
 				});
 				native = await openPaseoNativeSession({
