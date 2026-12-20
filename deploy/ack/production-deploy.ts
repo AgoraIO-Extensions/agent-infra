@@ -17,6 +17,7 @@ import { deployOrdinaryWrite } from "./deploy-ordinary-write.ts";
 import { bootstrapRegistryPull } from "./registry-bootstrap.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
+import { deployRollback, RollbackError } from "./deploy-rollback.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
@@ -722,7 +723,7 @@ function openStep(context: Context, name: string, args: string[], deferRecord = 
 	const useArtifacts = (["gate", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
 		context.env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
 		(name === "verify" && context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY) ||
-		(["gate", "diff", "deploy", "preflight", "preflight-retained", "rollback"].includes(args[0]!) &&
+		(["gate", "diff", "deploy", "preflight", "preflight-retained"].includes(args[0]!) &&
 			context.env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND);
 	const artifact = useArtifacts && context.artifactEnvironment
 		? openArtifactEnvironment(context.work, context.artifactEnvironment)
@@ -4000,6 +4001,88 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 	return productionCommand(context, gate);
 }
 
+function managedRollback(context: Context, checkOnly: boolean): void {
+	const name = checkOnly ? "rollback check" : "rollback";
+	const started = Date.now();
+	const root = join(context.helm, "agent-infra");
+	const env = { ...context.env };
+	delete env.ACTIONS_RESULTS_URL;
+	delete env.ACTIONS_RUNTIME_TOKEN;
+	delete env.ACTIONS_RUNTIME_URL;
+	console.log(`Running ${name}`);
+	let output = "";
+	try {
+		const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
+		const lane = context.lane!;
+		if (!statSync(join(root, "values-prod.yaml"), { throwIfNoEntry: false })?.isFile() ||
+			deployment.namespace !== lane.namespace || deployment.release !== lane.release ||
+			(deployment.helmHistoryNamespace ?? lane.namespace) !== lane.helmHistoryNamespace ||
+			!Array.isArray(deployment.productionHosts) || deployment.productionHosts.some((host: unknown) => typeof host !== "string"))
+			throw new RollbackError("DEPLOY_ROLLBACK_LANE_INVALID");
+		let approval: { deploymentCommit: string; fromRevision: string } | undefined;
+		if (!checkOnly) {
+			const deploymentCommit = context.env.PLANNED_HELM_COMMIT;
+			// prepareRelease sets this revision only after matching PLANNED_RELEASE.
+			const fromRevision = context.selectedRevision;
+			if (!deploymentCommit || !sha40.test(deploymentCommit) || deploymentCommit !== context.receipt.helmCommit ||
+				fromRevision === undefined || !Number.isSafeInteger(fromRevision) || fromRevision < 1)
+				throw new RollbackError("DEPLOY_ROLLBACK_APPROVAL_CHANGED");
+			approval = { deploymentCommit, fromRevision: String(fromRevision) };
+		}
+
+		const installationFile = join(root, ".secrets/prod/material/installation.json");
+		let material: { namespaceUid: string; installationId: string } | undefined;
+		const installation = () => material ??= JSON.parse(readFileSync(installationFile, "utf8"));
+		// The rollback guard reads installation material after checking the cluster and namespace.
+		const selected = deployRollback({
+			...lane, environment: "prod", productionHosts: deployment.productionHosts,
+			clusterUid: deployment.cluster?.kubeSystemUid,
+			installation: {
+				get namespaceUid() { return installation()!.namespaceUid; },
+				get installationId() { return installation()!.installationId; },
+			},
+			deploymentRoot: root, chart: executorChart, kubeconfig: env.AGENT_INFRA_KUBECONFIG!,
+			scopedNetworkReadback: env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account",
+			approval,
+		}, [String(context.inputs.revision), ...(checkOnly ? ["--check"] : [])], {
+			confirm: () => env.ASSUME_YES === "1",
+			run(command, args, options) {
+				const artifact = options?.artifact && context.artifactEnvironment
+					? openArtifactEnvironment(context.work, context.artifactEnvironment) : undefined;
+				try {
+					const result = spawnSync(command, args, {
+						cwd: context.helm, env: options?.env ? { ...env, ...options.env } : env,
+						encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+						stdio: ["ignore", "pipe", "pipe", ...(artifact === undefined ? [] : [artifact])],
+					});
+					const stdout = result.stdout ?? "";
+					const operation = command === "helm" ? args[2] : basename(args[0]!);
+					const includeOutput = (command === "helm" && (operation === "rollback" || operation === "test")) ||
+						(command === "node" && (operation === "networkpolicy-gate.mjs" || operation === "deploy-gate.mjs" ||
+							operation === "single-agent-release-deploy.mjs" || operation === "template-publication-run.ts"));
+					const diagnostics = [includeOutput ? stdout : "", result.stderr].filter(Boolean).join("\n");
+					if (diagnostics) output += redactEvaluationOutput(context, `${diagnostics}\n`);
+					return { status: result.error ? 1 : result.status ?? 1, stdout };
+				} finally {
+					if (artifact !== undefined) closeSync(artifact);
+				}
+			},
+		});
+		output += checkOnly ? `\nrollback of ${lane.release} to revision ${selected.targetRevision} is allowed\n` :
+			`\nrolled back ${lane.release} to revision ${selected.targetRevision}; revert the deployment repository commits made after it, then run diff\n`;
+	} catch (error) {
+		const diagnostic = error instanceof Error &&
+			(/^DEPLOY_ROLLBACK_[A-Z_]+$/u.test(error.message) || error.message === "ORDINARY_READBACK_REGISTRATION_UNAVAILABLE")
+			? error.message : "DEPLOY_ROLLBACK_INPUT_INVALID";
+		output += `\n${diagnostic}\n`;
+		appendFileSync(context.log, `\n$ ${name}\n${output}`);
+		recordStep(context, name, error instanceof RollbackError ? error.exitCode : 2, started, output);
+		throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
+	}
+	appendFileSync(context.log, `\n$ ${name}\n${output}`);
+	recordStep(context, name, 0, started, output);
+}
+
 async function plan(context: Context): Promise<void> {
 	const { command } = context.inputs;
 	startStage(context, command === "accept" ? "acceptance release" : "release selection");
@@ -4131,7 +4214,7 @@ async function plan(context: Context): Promise<void> {
 	}
 	if (command === "rollback") {
 		await prepareRollback(context);
-		required(context, "rollback check", ["rollback", String(context.inputs.revision), "--check"]);
+		managedRollback(context, true);
 		reasons = publicationRollback(context);
 		context.receipt.history = readHistory(context, 10);
 	}
@@ -4225,8 +4308,7 @@ async function apply(context: Context): Promise<void> {
 		if (command === "rollback") {
 			await prepareRollback(context);
 			admitWrite();
-			context.env.AGENT_INFRA_ROLLBACK_FROM = String(context.selectedRevision);
-			required(context, "rollback", ["rollback", String(context.inputs.revision)]);
+			managedRollback(context, false);
 			await confirmSessionRecoveryReadback(context);
 			if (context.receipt.approval?.reasons.includes("publication-channel-recovery")) {
 				throw new DeployError("DEPLOY_PUBLICATION_CHANNEL_RECOVERY_REQUIRED", "rollback completed; restore and verify its publication channel in this change window");
