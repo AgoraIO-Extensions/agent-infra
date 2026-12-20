@@ -2306,6 +2306,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			command.kind === "submit-turn" &&
+			fixedParameter === undefined &&
 			this.options.supportsInput?.(commandInput, before.nativeId, browser) ===
 				false
 		)

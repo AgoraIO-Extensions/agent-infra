@@ -36,6 +36,7 @@ import fixedSkillManifest from "./paseo-fixed-skill.manifest.json" with {
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
 import { PaseoTransportError } from "./paseo-transport.js";
+import { paseoMessagesSupportsInput } from "./pi-paseo-browser.js";
 import {
 	createRuntimeFileResultReceiptV1,
 	type RuntimeFileBridgePortV1,
@@ -868,6 +869,8 @@ it.each([
 					cursorPrefix: provider,
 					paseoStdioCandidate: true,
 					paseoFixedSkill: approved,
+					supportsInput: (input, _nativeId, browser) =>
+						paseoMessagesSupportsInput(input, browser, undefined),
 				},
 			);
 		let runtime = await open();
