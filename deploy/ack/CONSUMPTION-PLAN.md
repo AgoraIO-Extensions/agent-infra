@@ -55,8 +55,9 @@ node deploy/ack/cache-plan-cli.ts \
 p1 的部署 checkout 允许原 bootstrap 写入的单个 namespace UID，须与已提交文件的余下字节及
 现场 UID 一致。生产同址和分址都使用已核对的 App chart 及受保护的渲染安装器。分址时在 Helm
 历史 namespace 渲染，在工作负载 namespace 绑定 Ingress、Worker、Pod 和节点库存。
-已选 p2–p5 使用 App 的预览渲染器及槽位限定的镜像发布。镜像源、安装标签、域名或 namespace
-不匹配时停止。以前依靠未指定 chart 自动使用私库 chart 的调用须显式改用已审核的 App 工具 checkout。
+p1–p5 使用 App 的预览渲染器和已核对的 App chart。未标记槽位的 p1 发布使用 lane 的共享镜像前缀，
+显式标记 p1 的发布使用该槽位前缀。其余预览槽位使用各自的槽位镜像发布。部署 checkout 提供预览的
+环境、配置和发布数据。镜像源、安装标签、域名或 namespace 不匹配时停止。
 
 宿主只将 Worker 采集程序及请求经 stdin 交给隔离 Pod。两次库存核对、按 UID 清理、部署输入和
 App 源码复核通过后，才以 `0600` 排他发布计划。输出路径须在工具、App 和部署 checkout 之外，

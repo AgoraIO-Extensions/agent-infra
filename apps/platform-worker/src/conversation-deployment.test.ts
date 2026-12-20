@@ -27,6 +27,7 @@ import {
 	type ExecutorInstanceMutationV2,
 	type ExecutorInstanceStateV2,
 	executorInstanceStartV2,
+	RuntimeModelConfigurationV4Schema,
 	RuntimeSkillHubBindingV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
@@ -34,7 +35,10 @@ import {
 	claudePaseoScopeIdentityV1,
 	createFakeModelCatalogAdapterV1,
 	paseoStdioCandidateIdentityV1,
+	projectRuntimeModelConfigurationV4,
+	resolvePaseoStdioCandidateModelBindingV1,
 	runtimeModelInjectionV4,
+	validateRuntimeModelProjectionV4,
 } from "@agent-infra/model-catalog";
 import {
 	createWorkloadReconciliationV1,
@@ -541,19 +545,6 @@ it.each(
 						claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
 					})
 				: plainProjection;
-		const projection = sessionSandboxModelProjectionFixture({
-			agentId: deployment.agentId,
-			configurationRevision: deployment.configRevision,
-			imageDigest: deployment.imageDigest,
-			templateId: provider,
-			driver,
-			transport: "paseo-sdk-pod",
-			imageRepository: preview.stdio.imageRepository,
-			paseoStdioCandidate: identity,
-			...(provider === "claude" && {
-				claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
-			}),
-		});
 		const authority = {
 			outcome: "found" as const,
 			authorizationRevision: "scope-a",
@@ -585,6 +576,87 @@ it.each(
 			...(provider === "claude" && { claudePaseoCandidate: preview.claude }),
 			readStandardTemplateReleaseAuthority: readAuthority,
 		};
+		const signal = new AbortController().signal;
+		const configuration = {
+			schemaVersion: 3 as const,
+			agentId: deployment.agentId,
+			revision: deployment.configRevision,
+			source: authority.source,
+			modelConfiguration: {
+				catalogRevision: plainProjection.catalogRevision,
+				defaultOptionId: plainProjection.defaultOptionId,
+				defaultReasoningLevel: plainProjection.defaultReasoningLevel,
+				options: plainProjection.options.map(
+					({ optionId, endpoint, modelId, reasoningLevels }) => ({
+						optionId,
+						endpointId: endpoint.endpointId,
+						modelId,
+						reasoningLevels,
+					}),
+				),
+			},
+			environment: [],
+			secrets: [],
+			channels: [],
+			channelRevision: "channels-1",
+		};
+		const modelCatalog = createFakeModelCatalogAdapterV1({
+			schemaVersion: 1,
+			revision: plainProjection.catalogRevision,
+			validUntil: time + 600_000,
+			endpoints: plainProjection.options.map((option) => option.endpoint),
+		});
+		const resolved = resolvePaseoStdioCandidateModelBindingV1(
+			installed,
+			options.templateModelBindings ?? [],
+			{
+				agentId: configuration.agentId,
+				revision: authority.configurationRevision,
+				runtimeRevision: authority.runtimeRevision,
+				userId: f.claim.sandbox.principal.id,
+				source: authority.source,
+			},
+			time,
+		);
+		if (!resolved) throw new Error("Missing admitted template binding");
+		const projection = await projectRuntimeModelConfigurationV4({
+			configuration,
+			catalog: modelCatalog,
+			standardTemplateBinding: resolved,
+			signal,
+		});
+		const { fingerprint, ...content } = projection;
+		const changedSource = (sourceCommit?: string) => {
+			const tampered = {
+				...content,
+				standardTemplateBinding: {
+					...projection.standardTemplateBinding,
+					paseoStdioCandidate: { ...identity, sourceCommit },
+				},
+			};
+			return {
+				...tampered,
+				fingerprint: createHash("sha256")
+					.update(JSON.stringify(tampered))
+					.digest("hex"),
+			};
+		};
+		const otherSource = changedSource("c".repeat(40));
+		const missingSource = changedSource();
+		expect(otherSource.fingerprint).not.toBe(fingerprint);
+		expect(() =>
+			validateRuntimeModelProjectionV4({ ...otherSource, fingerprint }),
+		).toThrow();
+		const historical = JSON.parse(JSON.stringify(missingSource));
+		expect(validateRuntimeModelProjectionV4(historical)).toEqual(historical);
+		await expect(
+			projectRuntimeModelConfigurationV4({
+				configuration,
+				catalog: modelCatalog,
+				standardTemplateBinding: missingSource.standardTemplateBinding,
+				signal,
+			}),
+		).rejects.toThrow();
 		const claim = {
 			...f.claim,
 			deployment,
@@ -595,13 +667,16 @@ it.each(
 				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
 			},
 		};
-		const signal = new AbortController().signal;
 		const receiver = (input: WorkloadRuntimeOptionsV1) =>
 			createProductionSessionSandboxReceiverV1(input, {
 				serviceToken: sessionSandboxDeploymentTokenFixture,
 			});
 		for (const rejected of [
 			{ ...claim, modelProjection: plainProjection },
+			{ ...claim, modelProjection: browserOnlyProjection },
+			{ ...claim, modelProjection: missingSource },
+			{ ...claim, modelProjection: otherSource },
+			{ ...claim, modelProjection: changedSource("0".repeat(40)) },
 			{
 				...claim,
 				sandbox: {
@@ -656,9 +731,34 @@ it.each(
 		const model =
 			secret.stringData?.["model-config"] ??
 			(encodedModel && Buffer.from(encodedModel, "base64").toString("utf8"));
-		expect(JSON.parse(model ?? "null")).toMatchObject({
-			paseoStdioCandidate: identity,
+		const decoded = RuntimeModelConfigurationV4Schema.parse(
+			JSON.parse(model ?? "null"),
+		);
+		expect(decoded).toMatchObject({
+			paseoStdioCandidate: {
+				...identity,
+				sourceCommit: "a".repeat(40),
+			},
 		});
+		for (const binding of [plainProjection, browserOnlyProjection]) {
+			expect(
+				RuntimeModelConfigurationV4Schema.parse(
+					JSON.parse(runtimeModelInjectionV4(binding).configuration),
+				),
+			).not.toHaveProperty("paseoStdioCandidate");
+		}
+		for (const sourceCommit of [
+			"0".repeat(40),
+			identity.sha256,
+			"a".repeat(39),
+		]) {
+			expect(
+				RuntimeModelConfigurationV4Schema.safeParse({
+					...decoded,
+					paseoStdioCandidate: { ...identity, sourceCommit },
+				}).success,
+			).toBe(false);
+		}
 
 		const pod = f.resources.get(`Pod/${claim.sandbox.resourceName}`) as V1Pod;
 		pod.status = {
@@ -689,29 +789,6 @@ it.each(
 			throw Error("Missing Agent workload");
 		await agent.promote(deployment, agentIdentity);
 
-		const configuration = {
-			schemaVersion: 3 as const,
-			agentId: deployment.agentId,
-			revision: deployment.configRevision,
-			source: authority.source,
-			modelConfiguration: {
-				catalogRevision: projection.catalogRevision,
-				defaultOptionId: projection.defaultOptionId,
-				defaultReasoningLevel: projection.defaultReasoningLevel,
-				options: projection.options.map(
-					({ optionId, endpoint, modelId, reasoningLevels }) => ({
-						optionId,
-						endpointId: endpoint.endpointId,
-						modelId,
-						reasoningLevels,
-					}),
-				),
-			},
-			environment: [],
-			secrets: [],
-			channels: [],
-			channelRevision: "channels-1",
-		};
 		const version = {
 			configuration,
 			deployment,
@@ -734,12 +811,6 @@ it.each(
 			failureCode: null,
 			attempts: 0,
 		};
-		const modelCatalog = createFakeModelCatalogAdapterV1({
-			schemaVersion: 1,
-			revision: projection.catalogRevision,
-			validUntil: time + 600_000,
-			endpoints: projection.options.map((option) => option.endpoint),
-		});
 		const route = (worker: WorkloadRuntimeOptionsV1) =>
 			createProductionConversationRuntimeResolverV2({
 				workload: {
@@ -1354,6 +1425,23 @@ it.each(
 			businessRenewalValidUntil:
 				provider === "claude" ? browserDeadline : identity.validUntil,
 		});
+		for (const modelProjection of [missingSource, otherSource]) {
+			await expect(
+				resolve({
+					...candidateRenewalRequest,
+					command: "execution.renew",
+					sandboxResource: {
+						...candidateRenewalRequest.sandboxResource,
+						paseoStdioCandidate:
+							modelProjection.standardTemplateBinding.paseoStdioCandidate,
+						retainedPaseoSource: {
+							...candidateRenewalRequest.sandboxResource.retainedPaseoSource,
+							modelProjection,
+						},
+					},
+				}),
+			).rejects.toMatchObject({ code: "RUNTIME_CANDIDATE_RENEWAL_REVOKED" });
+		}
 		if (provider === "claude") {
 			expect(readBrowserRelease).toHaveBeenCalledWith(
 				expect.objectContaining({ templateId: "claude" }),

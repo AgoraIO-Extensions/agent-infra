@@ -58,13 +58,19 @@ export function readRetainedCapacityResults(snapshot?: ResultSnapshot) {
 		const encoded = snapshot?.files[key];
 		return encoded === undefined ? undefined : Buffer.from(encoded, "base64");
 	};
-	const input = read(profileKey);
+	return readCapacityResults(read(profileKey), hash => read(`evidence/capacity/${hash}.json`));
+}
+
+export function readCapacityResults(
+	input: Uint8Array | undefined, read: (hash: string) => Uint8Array | undefined,
+	parseMeasurements = parseRetainedSdkMeasurements,
+) {
 	let profiles: WorkloadExecutionCapacityV1[] = [];
 	let sdkMeasurements;
 	if (input !== undefined) {
 		let value: unknown;
 		try {
-			value = JSON.parse(input.toString("utf8"));
+			value = JSON.parse(Buffer.from(input).toString("utf8"));
 		} catch {
 			throw new SyntaxError("DEPLOYMENT_JSON_INVALID");
 		}
@@ -74,10 +80,10 @@ export function readRetainedCapacityResults(snapshot?: ResultSnapshot) {
 	}
 	return {
 		profiles,
-		measurements: parseRetainedSdkMeasurements(sdkMeasurements, profiles),
+		measurements: parseMeasurements(sdkMeasurements, profiles),
 		readEvidence(hash: string) {
 			assert(/^[a-f0-9]{64}$/u.test(hash), "CAPACITY_PROFILES_INVALID");
-			return read(`evidence/capacity/${hash}.json`);
+			return read(hash);
 		},
 	};
 }
@@ -96,7 +102,10 @@ type LegacyTarget = {
 };
 type CapacityResults = ReturnType<typeof readRetainedCapacityResults>;
 
-function reusableLegacyCapacity(target: LegacyTarget, selectedSource: string, { profiles, readEvidence }: CapacityResults) {
+export function reusableLegacyCapacity(
+	target: LegacyTarget, selectedSource: string, { profiles, readEvidence }: CapacityResults,
+	validate = validateCapacityBindings,
+) {
 	const { binding, resourceConfigurationHash, sessionCompute, policy } = target;
 	const matches = profiles.filter(profile => profile?.imageDigest === binding.imageDigest &&
 		profile.resourceProfileRef === policy.resourceProfileRef && profile.resourceConfigurationHash === resourceConfigurationHash);
@@ -105,8 +114,8 @@ function reusableLegacyCapacity(target: LegacyTarget, selectedSource: string, { 
 	try {
 		const bytes = readEvidence(profile.conformanceEvidenceHash);
 		if (!bytes) return false;
-		if (sessionCompute === "eci" && !/^eci-[a-z0-9]{1,64}$/u.test(JSON.parse(bytes.toString("utf8")).computeInstanceId ?? "")) return false;
-		validateCapacityBindings([{ source: { kind: "standard", templateId: binding.templateId } }], [binding],
+		if (sessionCompute === "eci" && !/^eci-[a-z0-9]{1,64}$/u.test(JSON.parse(Buffer.from(bytes).toString("utf8")).computeInstanceId ?? "")) return false;
+		validate([{ source: { kind: "standard", templateId: binding.templateId } }], [binding],
 			{ ...policy, sourceSha: selectedSource }, profiles, new Map([[binding.imageDigest, bytes]]), sessionCompute);
 		return true;
 	} catch {

@@ -1,6 +1,7 @@
 import {
 	type PaseoStdioCandidateIdentityV1,
 	PaseoStdioCandidateIdentityV1Schema,
+	PaseoStdioSourceCommitV1Schema,
 } from "@agent-infra/contracts/runtime";
 import type { Transaction } from "./conversation-dispatch-common.js";
 
@@ -34,6 +35,10 @@ export async function runCandidateAdmissionTransaction<T>(
 	work: (transaction: Transaction) => Promise<T>,
 ): Promise<T> {
 	if (!admission) return run(work);
+	const stdio = admission.paseoStdioCandidate;
+	const hasStdioSource = PaseoStdioSourceCommitV1Schema.safeParse(
+		stdio?.sourceCommit,
+	).success;
 	const authorized = async (transaction: Transaction) => {
 		const [agent] = await transaction<
 			{
@@ -57,9 +62,10 @@ export async function runCandidateAdmissionTransaction<T>(
 			agent?.revision === String(admission.configurationRevision) &&
 			agent.runtime_revision === String(admission.runtimeRevision) &&
 			agent.current_scope &&
-			(!admission.paseoStdioCandidate ||
-				(agent.source_kind === "standard" &&
-					agent.template_id === admission.paseoStdioCandidate.provider &&
+			(!stdio ||
+				(hasStdioSource &&
+					agent.source_kind === "standard" &&
+					agent.template_id === stdio.provider &&
 					agent.image_digest === admission.imageDigest))
 		);
 	};
@@ -127,6 +133,7 @@ export function paseoStdioSessionBindingMatchesV1(
 		parsed.success &&
 		original?.sha256 === parsed.data.sha256 &&
 		original.provider === parsed.data.provider &&
-		original.validUntil === parsed.data.validUntil
+		original.validUntil === parsed.data.validUntil &&
+		original.sourceCommit === parsed.data.sourceCommit
 	);
 }

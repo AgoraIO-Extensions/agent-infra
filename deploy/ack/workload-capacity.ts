@@ -196,7 +196,10 @@ export function parseRetainedTemplateMeasurements(value: unknown, templates: any
 type DeployedCompute = { agent: "acs" | "eci"; session: "acs" | "eci" };
 
 /** An ACS rollout on either side still requires ECI evidence for retained Native. */
-export function retainedTemplateCapacityPolicies(retained: readonly RetainedTemplateMeasurement[], templates: any[], policy: any, compute?: DeployedCompute) {
+export function retainedTemplateCapacityPolicies(
+	retained: readonly Pick<RetainedTemplateMeasurement, "templateId" | "imageDigest" | "transport">[],
+	templates: any[], policy: any, compute?: DeployedCompute,
+) {
 	const policies = new Map<string, typeof policy>();
 	const session = policy.sessionRuntimePlacement?.compute ?? "eci";
 	if (compute) assert(compute.session === session, "CAPACITY_WORKER_COMPUTE_DRIFT");

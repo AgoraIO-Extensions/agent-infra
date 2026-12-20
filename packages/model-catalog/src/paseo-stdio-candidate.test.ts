@@ -31,17 +31,16 @@ const templates = [
 	["opencode", "opencode", "acp", "anthropic-messages-v1"],
 ] as const;
 
-function fixture([
-	templateId,
-	provider,
-	driver,
-	protocol,
-]: (typeof templates)[number]) {
+function fixture(
+	[templateId, provider, driver, protocol]: (typeof templates)[number],
+	source = context.sourceCommit,
+) {
+	const targetContext = { ...context, sourceCommit: source };
 	const imageRepository = `registry.example/preview/p2/agent-runtime-${templateId}`;
 	const scope = {
 		schemaVersion: 1,
 		namespace: context.namespace,
-		source: context.sourceCommit,
+		source,
 		releaseRun: 19,
 		attempt: 1,
 		validUntil: 60_000,
@@ -67,7 +66,7 @@ function fixture([
 	};
 	const evidence = {
 		templateId,
-		sourceCommit: context.sourceCommit,
+		sourceCommit: source,
 		imageDigest,
 		driver,
 		configurationRevision: "template-1",
@@ -83,7 +82,7 @@ function fixture([
 			paseoVersion: target.paseoVersion,
 			sessionLayout: target.sessionLayout,
 			transport: target.transport,
-			validationTarget: context,
+			validationTarget: targetContext,
 			terminalStatus: "completed",
 			modelFactSource: "protected-driver-journal",
 			modelOperationCount: 1,
@@ -103,7 +102,7 @@ function fixture([
 				evidenceKind: "real-runtime-model",
 				validUntil: 30_000,
 			},
-			context,
+			context: targetContext,
 			adoptedAt: 2_000,
 			candidateFileSha256: "d".repeat(64),
 			preflightFileSha256: createHash("sha256").update(preflight).digest("hex"),
@@ -151,6 +150,7 @@ it.each(templates.map((row) => [row[0], row] as const))(
 			paseoStdioCandidate: {
 				provider: row[1],
 				validUntil: 60_000,
+				sourceCommit: context.sourceCommit,
 				sha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
 			},
 		});
@@ -195,6 +195,44 @@ it.each(templates.map((row) => [row[0], row] as const))(
 		expect(() =>
 			parsePaseoStdioCandidateBindingV1(
 				{ ...binding, scope: { ...binding.scope, namespace: "agent-infra" } },
+				now,
+			),
+		).toThrow();
+		const raw = JSON.parse(
+			Buffer.from(binding.preflight, "base64").toString("utf8"),
+		);
+		for (const sourceCommit of [
+			undefined,
+			"01",
+			"c".repeat(40),
+			"sha256:" + "b".repeat(64),
+		]) {
+			const preflight = Buffer.from(JSON.stringify({ ...raw, sourceCommit }));
+			const { candidate, adoption } = binding.validation;
+			// Retain valid file provenance to exercise the source comparison.
+			const validation = adoptTemplateValidationV2({
+				candidate,
+				context,
+				adoptedAt: adoption.adoptedAt,
+				candidateFileSha256: adoption.provenance.candidateFileSha256,
+				preflightFileSha256: createHash("sha256")
+					.update(preflight)
+					.digest("hex"),
+			});
+			expect(() =>
+				parsePaseoStdioCandidateBindingV1(
+					{
+						...binding,
+						preflight: preflight.toString("base64"),
+						validation,
+					},
+					now,
+				),
+			).toThrow();
+		}
+		expect(() =>
+			parsePaseoStdioCandidateBindingV1(
+				fixture(row, "0".repeat(40)).binding,
 				now,
 			),
 		).toThrow();

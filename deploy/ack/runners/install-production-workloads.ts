@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
-import type { prepareProductionWorkloadAdoption } from "../production-workload-adoption.ts";
+import type { prepareSelectedProductionWorkloadAdoption } from "../production-workload-adoption.ts";
 import { kinds, policies } from "./production-workload-policy.ts";
 import { renderRunnerAdmission } from "./render-admission.ts";
 
@@ -20,8 +20,11 @@ const roleInvalid = "RUNNER_WORKLOAD_ROLE_INVALID";
 const grantInvalid = "RUNNER_WORKLOAD_GRANT_INVALID";
 
 type Result = { status: number; stdout: string; stderr: string };
-type WorkloadSource = Omit<Parameters<typeof prepareProductionWorkloadAdoption>[0], "namespaceUid" | "serverVersion"> & {
-	workload: { prepareProductionWorkloadAdoption: typeof prepareProductionWorkloadAdoption };
+type SelectedInput = Parameters<typeof prepareSelectedProductionWorkloadAdoption>[0];
+type AdoptionInput = Omit<SelectedInput, "installer">;
+type WorkloadSource = Omit<AdoptionInput, "serverVersion" | "namespaceUid"> & {
+	installer: Pick<SelectedInput["installer"], "chart" | "requireUnchanged">;
+	workload: { prepareSelectedProductionWorkloadAdoption(input: AdoptionInput): ReturnType<typeof prepareSelectedProductionWorkloadAdoption> };
 };
 type Installer = {
 	/** Load through the existing protected installer after binding the deployment identity and API endpoint. */
@@ -86,8 +89,8 @@ async function confirmDenial(io: Installer, input: string, resource: string, nam
 
 /** Install the existing workload and publication guards before exposing the fixed workload Role. */
 export async function installProductionWorkloads(io: Installer): Promise<void> {
-	const { workload, ...source } = await io.prepare();
-	source.installer.requireUnchanged();
+	const { workload, installer, ...source } = await io.prepare();
+	installer.requireUnchanged();
 	const kubectl = async (args: string[], input?: string, error = "RUNNER_WORKLOAD_KUBECTL_FAILED") => {
 		const response = await io.kubectl(args, input).catch(() => undefined);
 		assert(response?.status === 0, error);
@@ -102,10 +105,9 @@ export async function installProductionWorkloads(io: Installer): Promise<void> {
 	assert(typeof serverVersion === "string" && /^v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(serverVersion),
 		"RUNNER_WORKLOAD_SERVER_VERSION_INVALID");
 
-	const adoption = workload.prepareProductionWorkloadAdoption({ ...source, namespaceUid: uid, serverVersion });
+	const adoption = await workload.prepareSelectedProductionWorkloadAdoption({ ...source, namespaceUid: uid, serverVersion });
 	const admission = policies(adoption.objects, adoption.workerAnnotationExpression, adoption.workerAnnotationVariable);
 	const combined = { ...admission, items: [...admission.items, ...renderRunnerAdmission("production-publication-service-admission")] };
-	adoption.requireUnchanged();
 
 	const owners = [{ apiVersion: "v1", kind: "Namespace", name: namespace, uid }];
 	const roleRef = { apiGroup: rbac, kind: "Role", name: roleName };
@@ -132,6 +134,7 @@ export async function installProductionWorkloads(io: Installer): Promise<void> {
 		adoption.requireUnchanged();
 	};
 
+	await stable();
 	const previous = await readBinding();
 	if (previous) await withdraw(previous);
 

@@ -175,8 +175,7 @@ export async function cachePlanInputs(root: string, environment: string, commit:
 	check(preview ? matchesInstalledPreviewSlot(release.source.previewSlot, environment) :
 		release.source.previewSlot === undefined, "CACHE_RELEASE_PROVENANCE_MISMATCH");
 	const slot = preview ? { laneRoot: root, id: environment, kubeconfig } : undefined;
-	let prefix = lane.images?.pullPrefix ?? publishedPrefix;
-	if (release.source.previewSlot && slot) prefix = (await previewImagePullContext(slot, release)).prefix;
+	const prefix = slot ? (await previewImagePullContext(slot, release)).prefix : lane.images?.pullPrefix ?? publishedPrefix;
 	check(prefixPattern.test(prefix), "CACHE_RELEASE_PROVENANCE_MISMATCH");
 	const mapped = (key: keyof typeof families) => {
 		const manifest = release.manifests[families[key]];
@@ -229,7 +228,7 @@ export async function renderCacheInputs(
 	inputs: Awaited<ReturnType<typeof cachePlanInputs>>,
 	temporary: string,
 	env: NodeJS.ProcessEnv,
-	command: (program: string, argv: string[], input?: string, env?: NodeJS.ProcessEnv) => string,
+	_command: (program: string, argv: string[], input?: string, env?: NodeJS.ProcessEnv) => string,
 ) {
 	const chart = realpathSync(env.AGENT_INFRA_CHART_DIR ?? "");
 	const toolSha = (environment === "prod" ? env.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA : env.GITHUB_SHA) ?? "";
@@ -237,13 +236,13 @@ export async function renderCacheInputs(
 	let renderChart = chart;
 	let installer: Installer | undefined;
 	let generated: string;
-	let releasePath: string | undefined;
-	if (inputs.releaseBytes) {
-		releasePath = join(temporary, "publication.json");
-		writeFileSync(releasePath, inputs.releaseBytes, { mode: 0o600, flag: "wx" });
-	}
-	const selectedEnv = { ...env, AGENT_INFRA_RELEASE_FILE: releasePath };
 	if (environment === "prod") {
+		let releasePath: string | undefined;
+		if (inputs.releaseBytes) {
+			releasePath = join(temporary, "publication.json");
+			writeFileSync(releasePath, inputs.releaseBytes, { mode: 0o600, flag: "wx" });
+		}
+		const selectedEnv = { ...env, AGENT_INFRA_RELEASE_FILE: releasePath };
 		const rootOfChart = resolve(chart, "../../..");
 		const path = "deploy/ack/production-evaluation-input.ts";
 		const expected = sourceFiles(rootOfChart, toolSha, path).get(path);
@@ -257,11 +256,10 @@ export async function renderCacheInputs(
 		installer = module.prepareProductionEvaluationInstallation(temporary, selectedEnv);
 		renderChart = installer.chart;
 		generated = installer.renderValues(root, []);
-	} else if (inputs.slot && environment !== "p1") {
+	} else {
+		check(inputs.slot, "CACHE_TARGET_MISMATCH");
 		const values = await renderPreviewValues(inputs.slot, inputs.release, { expectedUid: inputs.namespaceUid });
 		generated = `${JSON.stringify(values.values)}\n`;
-	} else {
-		generated = command(process.execPath, [join(root, "scripts/render-values.mjs"), "--env", environment], undefined, selectedEnv);
 	}
 	const requireUnchanged = () => {
 		checkChart(chart, toolSha);
