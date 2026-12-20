@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	readlinkSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -500,4 +503,87 @@ test("a production history override selects the approved installed location and 
 		"MANUAL_DEPLOY_HISTORY_NAMESPACE_INVALID",
 	);
 	assert.throws(() => statSync(f.log), { code: "ENOENT" });
+});
+
+test("scanner refuses links to another environment's policy without changing its bytes", async (t) => {
+	for (const linkAt of [
+		"policy file",
+		"worker directory",
+		"environment directory",
+	]) {
+		await t.test(linkAt, (t) => {
+			const f = fixture(t, "p2");
+			const other = join(f.root, ".secrets", "p3");
+			const otherPolicy = join(
+				other,
+				"config",
+				"worker",
+				"skill-admission-policy.json",
+			);
+			f.write(otherPolicy, policy);
+			f.write(join(other, "material", "installation.json"), {
+				namespaceUid: "namespace-uid",
+				installationId: "install-id",
+			});
+			const before = readFileSync(otherPolicy);
+			const inode = statSync(otherPolicy).ino;
+			let link = f.policyFile;
+			let target = otherPolicy;
+			if (linkAt === "worker directory") {
+				link = dirname(link);
+				target = dirname(target);
+			}
+			if (linkAt === "environment directory") {
+				link = join(f.root, ".secrets", "p2");
+				target = other;
+			}
+			rmSync(link, { recursive: true });
+			symlinkSync(target, link);
+			const result = f.run("scanner");
+			assert.deepEqual(readFileSync(otherPolicy), before);
+			assert.equal(statSync(otherPolicy).ino, inode);
+			assert.equal(readlinkSync(link), target);
+			assert.equal(result.status, 1);
+			assert.equal(result.stderr.trim(), "MANUAL_SCANNER_POLICY_INVALID");
+		});
+	}
+});
+
+test("scanner updates a policy alias within the selected environment", (t) => {
+	const f = fixture(t, "p2");
+	const ownedPolicy = join(
+		f.root,
+		".secrets",
+		"p2",
+		"config",
+		"owned-policy.json",
+	);
+	f.write(ownedPolicy, policy);
+	rmSync(f.policyFile);
+	symlinkSync("../owned-policy.json", f.policyFile);
+	const result = f.run("scanner");
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(readlinkSync(f.policyFile), "../owned-policy.json");
+	assert.deepEqual(JSON.parse(readFileSync(ownedPolicy, "utf8")), current);
+	assert.equal(statSync(ownedPolicy).mode & 0o777, 0o600);
+});
+
+test("missing, dangling and non-file policies report a fixed policy diagnostic", async (t) => {
+	for (const kind of ["missing", "dangling", "directory"]) {
+		await t.test(kind, (t) => {
+			const f = fixture(t);
+			rmSync(f.policyFile);
+			if (kind === "dangling") symlinkSync("missing-policy.json", f.policyFile);
+			if (kind === "directory") mkdirSync(f.policyFile);
+			const result = f.run("scanner");
+			assert.equal(result.status, 1);
+			assert.equal(result.stderr.trim(), "MANUAL_SCANNER_POLICY_INVALID");
+			if (kind === "missing")
+				assert.throws(() => lstatSync(f.policyFile), { code: "ENOENT" });
+			if (kind === "dangling")
+				assert.equal(readlinkSync(f.policyFile), "missing-policy.json");
+			if (kind === "directory")
+				assert.ok(lstatSync(f.policyFile).isDirectory());
+		});
+	}
 });

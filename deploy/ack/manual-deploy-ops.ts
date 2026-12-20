@@ -111,6 +111,17 @@ function guardInstallation(root: string, { namespace, environment }: Target, kub
 		labels?.["agent-infra.agora.io/bootstrap-id"] !== installation.installationId) throw error;
 }
 
+function readScannerPolicy(environmentRoot: string) {
+	const invalid = new OperationError("MANUAL_SCANNER_POLICY_INVALID", 1);
+	try {
+		const path = realpathSync(join(environmentRoot, "config/worker/skill-admission-policy.json"));
+		if (!path.startsWith(environmentRoot + sep)) throw invalid;
+		const stat = statSync(path);
+		if (!stat.isFile()) throw invalid;
+		return { path, stat, bytes: readFileSync(path) };
+	} catch { throw invalid; }
+}
+
 function refreshScanner(root: string, target: Target, { kubectl }: Clients) {
 	guardInstallation(root, target, kubectl);
 	const { namespace, environment } = target;
@@ -127,11 +138,8 @@ function refreshScanner(root: string, target: Target, { kubectl }: Clients) {
 		typeof engineVersion !== "string" || !engineVersion.trim() ||
 		typeof rulesetDigest !== "string" || !/^[a-f0-9]{64}$/u.test(rulesetDigest)) throw invalid;
 
-	const policyPath = join(root, ".secrets", environment, "config/worker/skill-admission-policy.json");
-	const path = realpathSync(policyPath);
-	const stat = statSync(path);
-	if (!path.startsWith(root + sep) || !stat.isFile()) throw new OperationError("MANUAL_SCANNER_POLICY_INVALID", 1);
-	const previous = readFileSync(path);
+	const environmentRoot = join(root, ".secrets", environment);
+	const { path, stat, bytes: previous } = readScannerPolicy(environmentRoot);
 	const policy = parseObject(previous.toString("utf8"), new OperationError("MANUAL_SCANNER_POLICY_INVALID", 1));
 	for (const field of identityFields) {
 		if (description[field] !== policy[field]) throw new OperationError(`MANUAL_SCANNER_POLICY_MISMATCH ${field}`, 1);
@@ -146,7 +154,9 @@ function refreshScanner(root: string, target: Target, { kubectl }: Clients) {
 	try {
 		writeFileSync(temporary, `${JSON.stringify({ ...policy, engineVersion, rulesetDigest })}\n`, { mode: 0o600, flag: "wx" });
 		chmodSync(temporary, stat.mode & 0o777);
-		if (realpathSync(policyPath) !== path || !readFileSync(path).equals(previous))
+		const current = readScannerPolicy(environmentRoot);
+		if (current.path !== path || current.stat.dev !== stat.dev || current.stat.ino !== stat.ino ||
+			current.stat.mode !== stat.mode || !current.bytes.equals(previous))
 			throw new OperationError("MANUAL_SCANNER_POLICY_CHANGED", 1);
 		renameSync(temporary, path);
 	} finally {

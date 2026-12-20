@@ -19,8 +19,9 @@ node deploy/ack/manual-deploy-ops.ts scanner \
 命令核对已安装 namespace 的 UID、环境及安装标签，选择第一个 Running API Pod 并调用扫描器的
 `describe()`。只有扫描器 ID、策略修订和最大回执年龄与本地策略完全一致，才可更新
 `.secrets/<env>/config/worker/skill-admission-policy.json` 的 `engineVersion` 和 `rulesetDigest`。
-值相同时文件保持原样。Pod 或策略读取失败、标识不匹配及无效摘要均返回失败。命令只输出固定诊断或不含
-策略数据的状态消息。更新后在私有部署仓库核对并提交改动，按该环境的部署流程应用。
+值相同时文件保持原样。策略文件的实际路径须留在所选环境的 `.secrets/<env>/` 下，环境内的别名可以继续使用。
+策略缺失、链接无效、越出该环境或无法读取时，命令返回 `MANUAL_SCANNER_POLICY_INVALID`。Pod 读取失败、
+标识不匹配及无效摘要也会停止刷新。更新后在私有部署仓库核对并提交改动，按该环境的部署流程应用。
 
 ## 执行 Helm 测试
 
