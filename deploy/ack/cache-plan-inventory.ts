@@ -71,7 +71,7 @@ export function configurationDataHash(data: unknown, requiresCompanion: boolean)
 		check(/^[a-zA-Z0-9._-]+$/u.test(name) && name !== "." && !name.startsWith("..") && typeof bytes === "string" &&
 			Buffer.from(bytes, "base64").toString("base64") === bytes, configurationChanged);
 	}
-	// The live Secret must match all bytes. The native sampler skips dot-prefixed entries.
+	// The production installer compares all rendered bytes. The native sampler skips dot-prefixed entries.
 	return { complete: planHash(files), visible: planHash(Object.fromEntries(
 		Object.entries(files).filter(([name]) => !name.startsWith(".")),
 	)) };
@@ -88,11 +88,11 @@ export function renderedConfigurationHash(
 	const selected = named.filter(document => (document.metadata.namespace ?? renderNamespace) === namespace);
 	const external = legacy?.name === mount.name && !mount.requiresCompanion ? legacy : undefined;
 	if (!named.length && external)
-		return { hash: configurationDataHash(external.data, false), immutable: false };
+		return configurationDataHash(external.data, false);
 	const [secret] = selected;
 	check(selected.length === 1 && secret?.apiVersion === "v1" && secret.type === "Opaque" &&
 		(secret.immutable === true || external) && secret.stringData === undefined, configurationChanged);
-	return { hash: configurationDataHash(secret.data, mount.requiresCompanion), immutable: secret.immutable === true };
+	return configurationDataHash(secret.data, mount.requiresCompanion);
 }
 
 export const workloadKinds = new Set(["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"]);

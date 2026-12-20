@@ -215,7 +215,7 @@ function fixture(t: TestContext, renderChart = false) {
 		}));
 		const role = {
 			"configuration.mjs": Buffer.from(
-				`const templateModelBindings=${JSON.stringify(bindings)};\n// ${digest("agent-runtime-host")}`,
+				`const templateModelBindings=${JSON.stringify(bindings)};\n// ${digest("agent-runtime-host")}\nexport const workloadInput={policy:{namespace:${JSON.stringify(namespace(env))}}};`,
 			).toString("base64"),
 			"oidc.json": Buffer.from('{"corporationId":"fixture"}').toString(
 				"base64",
@@ -374,13 +374,9 @@ if(matches("get","nodes")){
 	return send({items:[{metadata:{name:"fixture",uid:scenario==="node-drift"&&logged.includes('"delete"')?"new-node":"old-node",
 	labels:{type:"ecs","kubernetes.io/arch":"amd64","node.kubernetes.io/instance-type":"ecs.fixture"}},spec:{}}]});
 }
-if(matches("get","secret")){
-	const {secret}=observed();
-	assert.equal(args[args.indexOf("-n")+1],data.namespace);
-	assert.equal(args[args.indexOf("secret")+1],secret.metadata.name);
-	const reread=fs.readFileSync(env.FIXTURE_CALLS,"utf8").split("\\n").filter(row=>row.includes('"secret"')).length>1;
-	return send({...secret,metadata:{...secret.metadata,namespace:data.namespace,uid:"mounted-secret",resourceVersion:reread&&scenario==="secret-rv-drift"?"2":"1"},
-		data:scenario==="live-secret-drift"?{...secret.data,"configuration.mjs":"ZGlmZmVyZW50"}:secret.data});
+if(args.includes("get")&&(args.includes("secret")||args.includes("secrets"))){
+	process.stderr.write("Forbidden: fixture grants no host Secret reads\\n");
+	process.exit(87);
 }
 if(matches("create")){
 	const pod=JSON.parse(fs.readFileSync(0,"utf8"));
@@ -403,6 +399,22 @@ if(matches("exec")){
 	assert.match(program.code,/CACHE_HOST_SYNTHETIC_PROJECTION/);
 	assert.ok(program.externals.includes("@agent-infra/platform-store"));
 	if(env.FIXTURE_REAL_HELM)assert.equal(request.workerConfigurationHash,hash(observed().secret.data));
+	if ((scenario === "success" && (data.env === "p1" || data.env === "p3")) || scenario.startsWith("mounted-drift-")) {
+		assert.equal(request.workerConfigurationHash, hash(observed().secret.data));
+		const drift = scenario === "mounted-drift-before" ? "CONFIGURATION_FILES"
+			: scenario === "mounted-drift-after" ? "FINAL_CONFIGURATION" : undefined;
+		return require(env.FIXTURE_NATIVE_MOUNT_TEST).sampleMountedInventory({
+			program, request, drift, data: observed().secret.data, directory: path.join(path.dirname(env.FIXTURE_OUTPUT), "native"),
+		}).then(({ stage, normal }) => {
+			if (normal) return send(normal);
+			const detail = JSON.stringify({ stage, errorType: "Error", code: "UNRECOGNIZED" });
+			process.stderr.write("CACHE_NORMAL_DETAIL " + detail + "\\nCACHE_NORMAL_ENUMERATION_UNAVAILABLE\\n");
+			process.exitCode = 1;
+		}).catch(error => {
+			fs.writeFileSync(env.FIXTURE_RENDERED + ".error", error.stack);
+			process.exitCode = 99;
+		});
+	}
 	if(scenario==="partial"){
 		process.stderr.write(${JSON.stringify(marker)}+"\\nCACHE_NORMAL_DIAGNOSTIC_INVENTORY_DATABASE_SCHEMA\\nCACHE_NORMAL_ENUMERATION_UNAVAILABLE\\n");
 		process.exit(1);
@@ -422,7 +434,10 @@ const running={kind:"Pod",metadata:{name:"live-worker",namespace:data.namespace,
 if(matches("get","pods"))return send({items:[running]});
 if(matches("get","deployments,statefulsets,daemonsets,jobs,cronjobs,replicasets,pods"))
 	return send({items:[running,{...worker,metadata:{...worker.metadata,namespace:data.namespace,uid:"worker-deployment",resourceVersion:"1"}}]});
-if(matches("get","pod","live-worker"))return send(running);
+if(matches("get","pod","live-worker")){
+	if(scenario==="worker-rv-drift")running.metadata.resourceVersion="2";
+	return send(running);
+}
 if(matches("get","pod")){
 	const pod=JSON.parse(fs.readFileSync(env.FIXTURE_COLLECTOR));
 	return send({...pod,status:{phase:"Running",containerStatuses:[{ready:true}]}});
@@ -559,6 +574,10 @@ process.exit(98);
 						}).trim(),
 						FIXTURE_YAML: createRequire(import.meta.url).resolve("yaml"),
 					}),
+					FIXTURE_NATIVE_MOUNT_TEST: join(
+						workspace,
+						"tests/support/cache-plan-mounted-inventory.cjs",
+					),
 					FIXTURE_OUTPUT: target,
 					FIXTURE_SCENARIO: scenario,
 					FIXTURE_GENERATED: JSON.stringify({
@@ -608,18 +627,15 @@ test("cache-plan binds the complete Worker configuration from the real preview c
 			0,
 			`${env}: ${result.stderr} ${result.fixtureError}`,
 		);
-		assert.equal(
-			result.readCalls().filter((call) => call.includes("exec")).length,
-			2,
-		);
+		const calls = result.readCalls();
+		assertNoSecretReads(calls);
+		assert.equal(calls.filter((call) => call.includes("exec")).length, 2);
 	}
 	for (const scenario of [
 		"missing-secret",
 		"wrong-secret-namespace",
 		"duplicate-secret",
 		"duplicate-mount",
-		"live-secret-drift",
-		"secret-rv-drift",
 	]) {
 		const result = run("p2", { scenario });
 		assert.equal(result.status, 1, scenario);
@@ -628,19 +644,53 @@ test("cache-plan binds the complete Worker configuration from the real preview c
 			"CACHE_WORKER_CONFIGURATION_CHANGED\n",
 			scenario,
 		);
-		assert.equal(
-			result.readCalls().some((call) => call.includes("exec")),
-			false,
-			scenario,
-		);
-		assert.equal(
-			result.readCalls().filter((call) => call.includes("delete")).length,
-			scenario === "secret-rv-drift" ? 1 : 0,
+		const calls = result.readCalls();
+		assertNoSecretReads(calls);
+		assert.ok(
+			calls.every(
+				(call) =>
+					!["create", "exec", "delete"].some((verb) => call.includes(verb)),
+			),
 			scenario,
 		);
 		assert.equal(existsSync(result.target), false, scenario);
 	}
 });
+
+test("cache-plan rejects projected configuration drift before and after sampling and cleans up the collector", (t) => {
+	const { run } = fixture(t, true);
+	for (const [env, scenario, stage] of [
+		["p2", "mounted-drift-before", "CONFIGURATION_FILES"],
+		["p4", "mounted-drift-after", "FINAL_CONFIGURATION"],
+	]) {
+		const result = run(env, { scenario, extra: ["--diagnostics"] });
+		assert.equal(result.status, 1, result.fixtureError);
+		assert.ok(
+			result.stderr.includes(`CACHE_NORMAL_DETAIL {"stage":"${stage}"`),
+			`${result.stderr} ${result.fixtureError}`,
+		);
+		assert.match(result.stderr, /CACHE_NORMAL_ENUMERATION_UNAVAILABLE/u);
+		assert.equal(result.stdout, "");
+		assert.ok(!existsSync(result.target));
+		const calls = result.readCalls();
+		assertNoSecretReads(calls);
+		for (const verb of ["create", "exec", "delete"])
+			assert.equal(calls.filter((call) => call.includes(verb)).length, 1, verb);
+	}
+});
+
+function assertNoSecretReads(calls: string[][]) {
+	assert.equal(
+		calls.filter(
+			(call) =>
+				call[0] === "kubectl" &&
+				call.includes("get") &&
+				(call.includes("secret") || call.includes("secrets")),
+		).length,
+		0,
+		"the host does not require Secret GET",
+	);
+}
 
 test("cache-plan publishes a private plan using the fixed App and isolated collector on production and each preview", (t) => {
 	const { run } = fixture(t);
@@ -654,6 +704,7 @@ test("cache-plan publishes a private plan using the fixed App and isolated colle
 		["prod", true],
 	] as const) {
 		const result = run(env, { split });
+		assertNoSecretReads(result.readCalls());
 		assert.equal(
 			result.status,
 			0,
@@ -697,12 +748,16 @@ test("cache-plan stops before collection on source or target mismatch and after 
 		["node-drift", "CACHE_NODE_IDENTITY_CHANGED"],
 		["cleanup-failure", "CACHE_COMMAND_FAILED"],
 		["config-drift", "CACHE_CONFIGURATION_NOT_FROZEN"],
+		["worker-rv-drift", "CACHE_WORKER_CHANGED"],
 	]) {
 		const failure = run("p1", { scenario, extra: ["--diagnostics"] });
 		assert.equal(failure.status, 1, failure.stderr);
 		assert.ok(!existsSync(failure.target));
 		assert.match(failure.stderr, new RegExp(expected));
 		assert.doesNotMatch(failure.stderr, /synthetic-diagnostic-never-publish/u);
+		assertNoSecretReads(failure.readCalls());
+		if (scenario === "worker-rv-drift")
+			assert.ok(failure.readCalls().every((call) => !call.includes("exec")));
 		assert.equal(
 			failure.readCalls().filter((call) => call.includes("delete")).length,
 			1,
