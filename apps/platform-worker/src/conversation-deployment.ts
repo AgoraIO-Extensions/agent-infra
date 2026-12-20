@@ -2676,15 +2676,13 @@ export function createProductionSessionSandboxReceiverV1(
 			: defaultAdapter;
 		if (claim.execution !== null)
 			throw new Error("Sandbox reconcile has no execution");
+		const projectedBinding = (
+			claim.modelProjection as Partial<RuntimeModelProjectionV4> | null
+		)?.standardTemplateBinding;
 		if (
 			claim.purpose === "prepare" &&
 			claim.desiredState === "running" &&
-			claim.modelProjection &&
-			typeof claim.modelProjection === "object" &&
-			(claim.modelProjection as { schemaVersion?: unknown }).schemaVersion ===
-				4 &&
-			validateRuntimeModelProjectionV4(claim.modelProjection)
-				.standardTemplateBinding.paseoStdioCandidate &&
+			projectedBinding?.paseoStdioCandidate &&
 			!beforeCandidateWrite
 		)
 			throw new WorkloadKubernetesError("policy");
