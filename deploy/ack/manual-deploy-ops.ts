@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { loadPreviewLane } from "./preview-installation.ts";
 import { isPreviewSlot } from "./preview-slot.ts";
+import type { HelmValues } from "./template-publication-deploy.ts";
 
 // Protected target checks from workflow Spec §10.3. The lane supplies the actual values.
 const productionNamespace = "agent-infra";
@@ -165,10 +167,107 @@ function refreshScanner(root: string, target: Target, { kubectl }: Clients) {
 	console.log("Updated the scanner engine and ruleset in the Skill admission policy. Commit the change, then deploy.");
 }
 
-function main() {
+function guardPublicationSource(environment: string) {
+	const deploy = fileURLToPath(new URL(".", import.meta.url));
+	const app = resolve(deploy, "../..");
+	const chart = join(app, "deploy/ack/chart");
+	const supplied = process.env.AGENT_INFRA_CHART_DIR ?? "";
+	const protectedGit = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+	protectedGit.GIT_NO_REPLACE_OBJECTS = "1";
+	const git = (...args: string[]) => {
+		const result = spawnSync("git", ["--no-optional-locks", ...args], {
+			cwd: app, env: protectedGit, timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (result.status !== 0) throw new Error();
+		return result.stdout;
+	};
+	const gitText = (...args: string[]) => git(...args).toString("utf8").trim();
+	try {
+		if (!isAbsolute(supplied) || resolve(supplied) !== chart || realpathSync(supplied) !== chart ||
+			gitText("rev-parse", "--show-toplevel") !== app || gitText("status", "--porcelain", "--untracked-files=all")) throw new Error();
+		const sha = gitText("rev-parse", "HEAD");
+		if (environment === "p1") {
+			const workspace = process.env.GITHUB_WORKSPACE ?? "";
+			if (process.env.GITHUB_REPOSITORY !== "AgoraIO-Extensions/agent-infra" ||
+				process.env.GITHUB_REF !== "refs/heads/main" || process.env.GITHUB_REF_PROTECTED !== "true" ||
+				process.env.GITHUB_SHA !== sha || !isAbsolute(workspace) || realpathSync(workspace) !== app) throw new Error();
+		} else {
+			git("merge-base", "--is-ancestor", sha, "refs/remotes/origin/main");
+		}
+		const pinned = process.env.AGENT_INFRA_PRODUCTION_EXECUTOR_SHA;
+		if (environment === "prod" && pinned !== undefined && pinned !== sha) throw new Error();
+		for (const file of [
+			"chart/Chart.yaml", "chart/files/publication-deployer.conf", "chart/files/template-publication.mjs",
+			"manual-deploy-ops.ts", "publication-channel.ts", "template-publication-deploy.ts", "template-publication-run.ts",
+		]) {
+			const path = join(chart, "..", file);
+			if (!statSync(path).isFile() || realpathSync(path) !== path ||
+				!readFileSync(path).equals(git("cat-file", "blob", `${sha}:deploy/ack/${file}`))) throw new Error();
+		}
+	} catch {
+		throw new OperationError("MANUAL_PUBLICATION_SOURCE_INVALID");
+	}
+}
+
+async function manualPublication(
+	phase: "status" | "activate",
+	publicationId: string | undefined,
+	kubeconfig: string,
+	{ release, history, environment }: Target,
+	helm: Clients["helm"],
+) {
+	const failed = new OperationError("MANUAL_PUBLICATION_REVISION_UNAVAILABLE");
+	const snapshot = helm(["status", release, "-n", history, "-o", "json"], false);
+	if (snapshot.error || snapshot.status !== 0) throw failed;
+	const status = parseObject(snapshot.stdout, failed);
+	const revision = status.version;
+	if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision <= 0 ||
+		(status.info as { status?: unknown } | undefined)?.status !== "deployed") throw failed;
+	const invalid = new OperationError("MANUAL_PUBLICATION_VALUES_UNAVAILABLE", 1);
+	const deployedValues = helm(["get", "values", release, "-n", history, "--revision", String(revision), "-o", "json"], false);
+	if (deployedValues.error || deployedValues.status !== 0)
+		throw new OperationError(invalid.message, commandStatus(deployedValues));
+	if (environment !== "p1") guardPublicationSource(environment);
+	const values = parseObject(deployedValues.stdout, invalid) as HelmValues;
+	const { publicationPlan, selectPublicationPlan } = await import("./template-publication-deploy.ts");
+	let plan: ReturnType<typeof publicationPlan>;
+	try { plan = publicationPlan(values, values); }
+	catch { throw invalid; }
+	try { plan = selectPublicationPlan(plan, publicationId); }
+	catch { throw new OperationError("MANUAL_PUBLICATION_ID_NOT_DEPLOYED", 1); }
+	if (!plan.length) return;
+	try {
+		const { manualPublicationPhase } = await import("./template-publication-run.ts");
+		console.log(await manualPublicationPhase(phase, kubeconfig, history, { revision, values }, plan));
+	} catch {
+		throw new OperationError("MANUAL_PUBLICATION_TRANSPORT_FAILED");
+	}
+}
+
+function publicationArguments(args: string[]) {
+	const seen = new Set<string>();
+	let end = 0;
+	while (end < args.length) {
+		const token = args[end] ?? "";
+		const [name] = token.split("=", 1);
+		if ((name !== "--deployment-root" && name !== "--env") || seen.has(name)) break;
+		seen.add(name);
+		end += token.includes("=") ? 1 : 2;
+	}
+	// The trailing operand is an opaque publication ID, including the literal "--".
+	const [publicationId, ...extra] = args.slice(end);
+	if (extra.length) throw new OperationError("MANUAL_PUBLICATION_ID_ARGUMENT_INVALID");
+	return { optionArgs: args.slice(0, end), publicationId };
+}
+
+async function main() {
 	const [command, ...args] = process.argv.slice(2);
-	if (command !== "test" && command !== "scanner") throw new OperationError("MANUAL_DEPLOY_COMMAND_REQUIRED");
-	const { values } = parseArgs({ args, options: { "deployment-root": { type: "string" }, env: { type: "string" } } });
+	const publication = command === "publication-status" || command === "publication-resume";
+	if (command !== "test" && command !== "scanner" && !publication) throw new OperationError("MANUAL_DEPLOY_COMMAND_REQUIRED");
+	const { optionArgs, publicationId } = publication ? publicationArguments(args) : { optionArgs: args, publicationId: undefined };
+	const { values } = parseArgs({
+		args: optionArgs, options: { "deployment-root": { type: "string" }, env: { type: "string" } },
+	});
 	const { env } = values;
 	if (!values["deployment-root"] || (env !== "prod" && !isPreviewSlot(env)))
 		throw new OperationError("MANUAL_DEPLOY_TARGET_REQUIRED");
@@ -176,10 +275,21 @@ function main() {
 	if (!kubeconfig) throw new OperationError("MANUAL_DEPLOY_KUBECONFIG_REQUIRED");
 	const root = realpathSync(values["deployment-root"]);
 	const target = readTarget(root, env, kubeconfig, process.env.AGENT_INFRA_HELM_HISTORY_NAMESPACE);
+	if (publication) {
+		delete process.env.ACTIONS_RESULTS_URL;
+		delete process.env.ACTIONS_RUNTIME_TOKEN;
+		delete process.env.ACTIONS_RUNTIME_URL;
+		delete process.env.AGENT_INFRA_PUBLICATION_DEPLOYMENT;
+		delete process.env.AGENT_INFRA_PRODUCTION_IDENTITY;
+		if (env === "p1") guardPublicationSource(env);
+	}
 	const clients = commandClients(kubeconfig);
 	guardCluster(target, clients);
 	if (command === "scanner") {
 		refreshScanner(root, target, clients);
+	} else if (publication) {
+		guardInstallation(root, target, clients.kubectl);
+		await manualPublication(command === "publication-status" ? "status" : "activate", publicationId, kubeconfig, target, clients.helm);
 	} else {
 		const result = clients.helm(["test", target.release, "-n", target.history, "--timeout", "5m"], true);
 		if (result.error) throw new OperationError("MANUAL_HELM_TEST_UNAVAILABLE", 1);
@@ -188,7 +298,7 @@ function main() {
 }
 
 if (import.meta.main) {
-	try { main(); }
+	try { await main(); }
 	catch (error) {
 		process.stderr.write(`${error instanceof OperationError ? error.message : "MANUAL_DEPLOY_OPERATION_FAILED"}\n`);
 		process.exitCode = error instanceof OperationError ? error.status : 1;
