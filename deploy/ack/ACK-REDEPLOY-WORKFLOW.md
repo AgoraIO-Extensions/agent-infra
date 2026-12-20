@@ -879,6 +879,12 @@ bootstrap 的 `profilesFile`。custom producer 只写候选文件；`runtime-inp
 custom job 的 OCI manifest/config 与测量收据须保留原始字节，通过包内文件引用读取，不能列入
 会重新序列化 JSON 的 `inputs`；只有需要解析路径的 JSON 模板进入该列表。
 
+### 模板预检的镜像缓存
+
+启用严格缓存准入时，预检核对现用策略及已渲染的目标策略。每份策略的无序镜像组只可绑定一个供应方缓存 ID，
+缓存必须归目标安装或发布缓存控制器所有、处于 Ready、未在删除且剩余有效期超过 5 分钟。每个预检镜像须在目标策略中有单镜像组。
+未启用严格准入且没有相应策略时，预检跳过缓存清单读取，Pod 启动回执保留实际命中或冷拉取结果。
+
 ### 保留标准镜像的容量测量
 
 仍有运行需求的标准 Agent 可能继续绑定旧模板 digest。Worker 资源策略变化后，它的完整容量
@@ -928,6 +934,11 @@ SHA-256，`runtime-capacity.receipt.json` 的 ServiceAccount、NetworkPolicy、P
 
 该步骤只登记容量，不升级或切换 Agent 镜像。已有 Agent 仍须经正式 lifecycle 重新生成
 verified capacity；真实业务、原生文件和恢复验收另行完成。
+
+读取已选预检存档时，旧 profile 文件缺少 SDK 测量字段表示没有该类记录。相同安装下，已有唯一匹配完整容量 key
+的 profile 且其证据仍通过容量校验时，调度器跳过该目标。受保护的 SDK 路径还须按已绑台账和原始证据判断复用。
+缺少合格证据的目标进入待测列表，实际测量仍由获准的执行器发起。留存回执按输入顺序记录每个目标的结果，
+失败结果保留固定码，已测结果保留证据摘要。
 
 保留镜像预检按待测项顺序分派，结果沿用输入顺序。有 `preflightLocalPort` 契约的 runner 默认并发 2，
 环境配置可通过 `retainedConcurrency` 指定 1 至 4。旧 runner 自选本地端口，始终串行。
