@@ -5,6 +5,7 @@ import {
 	type ConversationMetadataRecoveryV1,
 	ConversationRuntimeHostError,
 } from "./conversation-dispatch.js";
+import { isNativeTerminalControlDrain } from "./conversation-dispatch-runtime.js";
 import type { ConversationGenerationIsolationV1 } from "./conversation-generation-isolation.js";
 import type { SessionSandboxRuntimeStateV1 } from "./session-sandbox-reconciliation.js";
 import {
@@ -336,6 +337,14 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 		claim: ConversationDispatchClaimV1,
 		state: TaskRuntimeRecoveryStateV1,
 	) {
+		if (isNativeTerminalControlDrain(claim)) {
+			if (
+				state.hostSessionRef !== claim.hostSessionRef ||
+				state.executionStatus !== claim.executionStatus
+			)
+				unavailable("RUNTIME_FENCE_STALE");
+			return !state.generationIsolation;
+		}
 		return (
 			(claim.operation === "conversation.turn.submit.v1" ||
 				claim.operation === "conversation.turn.regenerate.v1") &&
@@ -505,7 +514,12 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 			return {
 				authority: await control(
 					context,
-					state.latchedControlReason ?? "recovery",
+					state.latchedControlReason ??
+						(isNativeTerminalControlDrain(context.claim) && record.revokedAt
+							? "authorization_revoked"
+							: state.stopPending
+								? "stop"
+								: "recovery"),
 					signal,
 				),
 				record,
@@ -628,7 +642,8 @@ export function createTaskRuntimeAuthorizationUseCaseV1(options: Options) {
 				state,
 				claim.operation === "conversation.browser.handoff.v1"
 					? "browser.handoff"
-					: claim.operation === "conversation.native-capability.invoke.v1"
+					: claim.operation === "conversation.native-capability.invoke.v1" &&
+							!isNativeTerminalControlDrain(claim)
 						? "native-capability.invoke"
 						: claim.operation === "conversation.turn.stop.v1"
 							? "turn.stop"

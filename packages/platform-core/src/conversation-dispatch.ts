@@ -6,6 +6,7 @@ import {
 } from "./conversation-dispatch-input.js";
 import {
 	isNativeCapabilityOperation,
+	isNativeTerminalControlDrain,
 	isRuntimeEventOperation,
 	isTurnOperation,
 	operationId,
@@ -616,6 +617,23 @@ export function createConversationDispatchUseCaseV1(
 				throw new ConversationRuntimeHostError("AUTHORIZATION_REVOKED", true);
 		};
 		try {
+			if (isNativeTerminalControlDrain(claim)) {
+				const recover = dependencies.runtimeHost.recoverOriginalStatus;
+				// The committed event/cursor belongs to the original operation.
+				// Prove its terminal result on the same Host before sending any ACK.
+				if (!recover || !dependencies.runtimeHost.acknowledge)
+					return retryInterruptedDrain();
+				const verified = parseRuntimeStatusResponse(
+					await recover({ ...eventRequest, schemaVersion: 2 }, archiveSignal),
+					claim,
+				);
+				if (
+					verified.outcome !== "found" ||
+					verified.operationOutcome === "busy" ||
+					verified.status !== claim.executionStatus
+				)
+					return retryInterruptedDrain();
+			}
 			const initialArchive = await archiveCheckpoint();
 			if (archiveManaged) {
 				if (!initialArchive) return { schemaVersion: 1, outcome: "stale" };
