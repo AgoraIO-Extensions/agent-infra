@@ -1,0 +1,153 @@
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { prepareRollback } from "./deploy-rollback-preflight.ts";
+import { previewNamespace } from "./preview-slot.ts";
+
+type Target = {
+	environment: string;
+	release: string;
+	namespace: string;
+	helmHistoryNamespace?: string;
+	productionHosts: readonly string[];
+	clusterUid: string;
+	installation: { namespaceUid: string; installationId: string };
+	deploymentRoot: string;
+	chart: string;
+	kubeconfig: string;
+	scopedNetworkReadback?: boolean;
+	approval?: { deploymentCommit: string; fromRevision?: string };
+};
+type Command = "helm" | "kubectl" | "node";
+type CommandOptions = { env?: NodeJS.ProcessEnv; artifact?: true };
+type CommandResult = { status: number; stdout: string };
+type Operations = {
+	/** Bind the subprocess to the protected identity and keep diagnostics private. */
+	run: (command: Command, args: string[], options?: CommandOptions) => CommandResult;
+	confirm: () => boolean;
+};
+
+export class RollbackError extends Error {
+	readonly exitCode: number;
+	constructor(code: string, exitCode = 2) {
+		super(code);
+		this.exitCode = exitCode;
+	}
+}
+
+const withoutTrailingNewlines = (text: string) => text.replace(/\n+$/u, "");
+
+/** Check or execute one rollback against an already bound installation and source. */
+export function deployRollback(target: Target, args: readonly string[], io: Operations) {
+	const { environment, release, namespace, helmHistoryNamespace = namespace, installation, kubeconfig } = target;
+	const preview = environment === "p1";
+	const location = ["-n", helmHistoryNamespace];
+	const helm = (...args: string[]) => io.run("helm", ["--kubeconfig", kubeconfig, ...args]);
+	const kubectl = (...args: string[]) => io.run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
+	const env = {
+		AGENT_INFRA_KUBECONFIG: kubeconfig,
+		AGENT_INFRA_CHART_DIR: target.chart,
+		AGENT_INFRA_HELM_HISTORY_NAMESPACE: helmHistoryNamespace,
+	};
+	const script = (name: string) => join(target.deploymentRoot, "scripts", name);
+	const node = (args: string[], overrides?: NodeJS.ProcessEnv, artifact?: true) =>
+		io.run("node", args, { env: { ...env, ...overrides }, ...(artifact && { artifact }) });
+	const required = (result: CommandResult, code: string, preserveStatus = false) => {
+		if (result.status !== 0) throw new RollbackError(code, preserveStatus ? result.status : 2);
+		return result.stdout;
+	};
+	const guardTarget = () => {
+		const uid = required(kubectl("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"), "DEPLOY_ROLLBACK_CLUSTER_UNVERIFIED");
+		if (!target.clusterUid || withoutTrailingNewlines(uid) !== target.clusterUid)
+			throw new RollbackError("DEPLOY_ROLLBACK_CLUSTER_UNVERIFIED");
+		if (helmHistoryNamespace !== namespace) {
+			const history = required(helm("history", release, ...location, "--max", "10", "-o", "json"), "DEPLOY_ROLLBACK_HISTORY_UNVERIFIED");
+			try {
+				const rows = JSON.parse(history);
+				if (!Array.isArray(rows) || !rows.some(row => Number.isSafeInteger(row.revision) && row.revision > 0 && row.status === "deployed"))
+					throw new Error();
+			} catch { throw new RollbackError("DEPLOY_ROLLBACK_HISTORY_UNVERIFIED"); }
+		}
+		const live = required(kubectl("get", "namespace", namespace, "-o", "json"), "DEPLOY_ROLLBACK_NAMESPACE_UNREADABLE");
+		try {
+			const { metadata } = JSON.parse(live);
+			if (!installation.namespaceUid || !installation.installationId || metadata.uid !== installation.namespaceUid ||
+				metadata.labels?.["agent-infra.agora.io/environment"] !== environment ||
+				metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== installation.installationId) throw new Error();
+		} catch { throw new RollbackError("DEPLOY_ROLLBACK_INSTALLATION_UNVERIFIED"); }
+		return undefined;
+	};
+	const protectedEntry = (name: string) => {
+		const file = join(target.chart, "..", name);
+		try {
+			if (resolve(target.chart) !== resolve(target.deploymentRoot) && statSync(file).isFile()) return file;
+		} catch { /* Report the missing protected entry without its path. */ }
+		throw new RollbackError("DEPLOY_ROLLBACK_PUBLICATION_ENTRY_UNAVAILABLE");
+	};
+	if (preview) {
+		if (namespace !== previewNamespace("p1") || helmHistoryNamespace !== namespace)
+			throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_TARGET_INVALID");
+		required(node([script("deployment-tools.mjs")]), "DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED");
+	}
+	const work = mkdtempSync(join(tmpdir(), "agent-infra-rollback-"));
+	const stage = (name: string, content: string) => {
+		const file = join(work, name);
+		writeFileSync(file, content, { flag: "wx", mode: 0o600 });
+		return file;
+	};
+	const previewState = (phase: "changing" | "reconcile", version?: string) =>
+		node([join(target.chart, "../preview-slot-writer.ts"), phase, namespace, release, ...(version ? [version] : [])],
+			{ AGENT_INFRA_PREVIEW_NAMESPACE_UID: installation.namespaceUid });
+	let previewVersion: string | undefined;
+	let completed = false;
+	try {
+		const selected = prepareRollback({ ...target, preview }, args, {
+			helm, kubectl, guardTarget,
+			confirm: () => {
+				if (!io.confirm()) throw new RollbackError("DEPLOY_ROLLBACK_NOT_CONFIRMED");
+			},
+			beginPreviewChange: () => {
+				const version = withoutTrailingNewlines(required(previewState("changing"), "DEPLOY_ROLLBACK_PREVIEW_MARK_FAILED"));
+				if (!version) throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_MARK_FAILED");
+				previewVersion = version;
+			},
+		});
+		const { targetRevision, currentRevision, checkOnly } = selected;
+		const candidate = stage("target.yaml", selected.targetManifest);
+		const peer = stage("current.yaml", selected.currentManifest);
+		required(node([script("networkpolicy-gate.mjs"), "--env", environment, "--rendered", candidate,
+			"--kubeconfig", kubeconfig, "--rollout", "rollback", "--atomic-peer", peer],
+			{ ACK_NETWORK_MOUNTS_DIRECTION: "rollback" }, environment === "prod" && target.scopedNetworkReadback ? true : undefined),
+		"DEPLOY_ROLLBACK_NETWORK_REJECTED");
+		const singleAgent = (phase: "rollback-check" | "rollback") =>
+			node([script("single-agent-release-deploy.mjs"), environment, phase, targetRevision]);
+		required(singleAgent("rollback-check"), "DEPLOY_ROLLBACK_AGENT_CHECK_FAILED", true);
+		const currentValues = stage("current-values.json", required(helm("get", "values", release, ...location, "-o", "json"), "DEPLOY_ROLLBACK_CURRENT_VALUES_UNREADABLE", true));
+		const targetValues = stage("rollback-values.json", required(helm("get", "values", release, ...location, "--revision", targetRevision, "-o", "json"), "DEPLOY_ROLLBACK_TARGET_VALUES_UNREADABLE", true));
+		const plan = withoutTrailingNewlines(required(node([protectedEntry("template-publication-deploy.ts"), currentValues, targetValues, "rollback"]), "DEPLOY_ROLLBACK_PUBLICATION_PLAN_FAILED", true));
+		if (plan !== "[]")
+			required(node([protectedEntry("template-publication-run.ts"), "check", kubeconfig, helmHistoryNamespace, plan, candidate]), "DEPLOY_ROLLBACK_PUBLICATION_CHECK_FAILED");
+		if (!checkOnly) {
+			if (target.approval) {
+				const from = String(currentRevision);
+				if ((target.approval.fromRevision ?? from) !== from) throw new RollbackError("DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED");
+				required(node([script("deploy-gate.mjs"), "--env", environment, "--rollback-from", from],
+					{ PLANNED_HELM_COMMIT: target.approval.deploymentCommit }), "DEPLOY_ROLLBACK_APPROVAL_CHANGED");
+			}
+			required(singleAgent("rollback"), "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED", true);
+			required(helm("rollback", release, targetRevision, ...location, "--wait", "--timeout", "15m", "--history-max", "10"), "DEPLOY_ROLLBACK_HELM_FAILED", true);
+			required(helm("test", release, ...location, "--timeout", "5m"), "DEPLOY_ROLLBACK_HELM_TEST_FAILED", true);
+		}
+		completed = true;
+		return { checkOnly, targetRevision, currentRevision };
+	} finally {
+		try {
+			if (previewVersion) {
+				try { required(previewState("reconcile", previewVersion), "DEPLOY_ROLLBACK_PREVIEW_RECONCILE_FAILED", true); }
+				catch (error) { if (completed) throw error; }
+			}
+		} finally {
+			rmSync(work, { recursive: true, force: true });
+		}
+	}
+}

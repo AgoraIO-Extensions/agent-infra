@@ -10,6 +10,13 @@
 		"check-types": {
 			"dependsOn": ["^build", "^check-types"]
 		},
+		"@agent-infra/agent-runtime-host#check-types": {
+			"dependsOn": ["^build", "^check-types"],
+			"inputs": [
+				"$TURBO_DEFAULT$",
+				"$TURBO_ROOT$/deploy/runtime/paseo/stdio/*.mts"
+			]
+		},
 		"@agent-infra/platform-store#check-types": {
 			"dependsOn": ["build", "^build", "^check-types"]
 		},
