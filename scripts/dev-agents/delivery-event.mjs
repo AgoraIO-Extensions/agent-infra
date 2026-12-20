@@ -13,10 +13,10 @@ import {
 } from "./patrol.mjs";
 import {
 	blockerResolutionEvent,
-	builtinBlocker,
 	listBlockers,
 	markBlocked,
 	ordinaryDeliveryBlocker,
+	ownershipStamp,
 	peekNotices,
 	positiveNumber,
 	readLeases,
@@ -27,27 +27,13 @@ import {
 	UUID,
 	updateBlocker,
 	utcNow,
+	waitsForPull,
 	wakeForNotices,
 	withLeases,
 	withLock,
 } from "./state.mjs";
 
 const REPO_URL = `https://github.com/${REPOSITORY}`;
-function waitsForPull(record, number) {
-	const matches = record.wait?.kind === "pr" && record.wait.pr === number;
-	if (!builtinBlocker(record.key))
-		return ordinaryDeliveryBlocker(record) && matches;
-	// A built-in PR wait normally has no explicit condition. A contradictory
-	// legacy record cannot be routed by the key alone.
-	return (
-		record.key === `pr-${number}` &&
-		record.kind === "pr" &&
-		record.ask == null &&
-		record.checkAt == null &&
-		(record.wait == null || matches)
-	);
-}
-
 function readPull(number) {
 	const result = execFileSync(
 		"gh",
@@ -55,7 +41,7 @@ function readPull(number) {
 			"api",
 			`repos/${REPOSITORY}/pulls/${number}`,
 			"--jq",
-			"{number, merged, url: .html_url}",
+			"{number, merged, url: .html_url, headSha: .head.sha}",
 		],
 		{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15_000 },
 	);
@@ -105,11 +91,13 @@ function parseEvent(kind, target) {
 		return {
 			id: `pr:${number}`,
 			matches: (record) => waitsForPull(record, number),
-			verified: ({ github }) => {
+			mergedPull: ({ github }) => {
 				const pull = github.pull(number);
-				return (
-					pull?.merged === true && pull.number === number && pull.url === target
-				);
+				return pull?.merged === true &&
+					pull.number === number &&
+					pull.url === target
+					? pull
+					: null;
 			},
 			conclusion: `PR #${number} 已合入`,
 		};
@@ -169,7 +157,8 @@ export function deliveryEvent(
 		];
 		if (!waiters.some((issue) => local[issue]?.session)) return report;
 
-		if (!event.sourceIssue && event.verified && !event.verified({ github }))
+		const mergedPull = event.mergedPull?.({ github });
+		if (event.mergedPull && !mergedPull)
 			return { ...report, status: "unverified" };
 		const numbers = [
 			...(event.sourceIssue ? [event.sourceIssue] : []),
@@ -211,7 +200,7 @@ export function deliveryEvent(
 							!read.error &&
 							read.claim === session &&
 							current[issue]?.session === session &&
-							current[issue]?.since === local[issue]?.since &&
+							ownershipStamp(current[issue]) === ownershipStamp(local[issue]) &&
 							UUID.test(session ?? "") &&
 							["active", "idle"].includes(status(session))
 						);
@@ -231,7 +220,13 @@ export function deliveryEvent(
 				records.push(resolved);
 				for (const issue of open) verifiedOwners[issue] = current[issue];
 			}
-			const options = { owners: verifiedOwners, sessionStatus: status, now };
+			const options = {
+				owners: verifiedOwners,
+				sessionStatus: status,
+				deliveryWaits: listBlockers({ dir }),
+				dir,
+				now,
+			};
 			const { due } = wakeNotices(records, [], {
 				...options,
 				woken: readWakeReceipts(dir),
@@ -245,7 +240,7 @@ export function deliveryEvent(
 					if (
 						!session ||
 						current[issue]?.session !== session ||
-						current[issue]?.since !== local[issue]?.since ||
+						ownershipStamp(current[issue]) !== ownershipStamp(local[issue]) ||
 						read?.open === false ||
 						(read?.complete && read.claim !== session)
 					)
@@ -266,7 +261,13 @@ export function deliveryEvent(
 			return {
 				count: records.length,
 				...(due.length
-					? writeWakeNotices(due, { dir, now, dryRun, liveDelivery })
+					? writeWakeNotices(due, {
+							dir,
+							now,
+							dryRun,
+							liveDelivery,
+							mergedPull,
+						})
 					: { woken: [], errors: [] }),
 			};
 		};
@@ -307,7 +308,8 @@ export function deliveryEvent(
 							item.issues.some(
 								(issue) =>
 									current[issue]?.session === session &&
-									current[issue]?.since === local[issue]?.since,
+									ownershipStamp(current[issue]) ===
+										ownershipStamp(local[issue]),
 							),
 					);
 					if (
