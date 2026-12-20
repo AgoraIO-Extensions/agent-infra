@@ -16,6 +16,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { eciPlacementFieldsV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { prepareTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
+import { retainedSdkCapacityPlan as planRetainedSdk } from "../deploy/ack/retained-sdk-capacity.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import { runCurrentTemplatePreflight } from "../deploy/ack/template-preflight-current.ts";
 import { prepareProductionMeasurement } from "../deploy/ack/template-preflight-measurement.ts";
@@ -91,7 +92,87 @@ const put = (file, value) =>
 		{ mode: 0o600 },
 	);
 
-function fixture(t, compute) {
+function dualEciPlan() {
+	const namespace = context.namespace;
+	const sdk = { ...bindings[0], transport: "paseo-sdk-pod" };
+	const worker = publishedImages.pi.digest;
+	const image = { repository: sdk.imageRepository, digest: sdk.imageDigest };
+	const base64 = (value) => Buffer.from(value).toString("base64");
+	const { modelEgress, dnsEgress, allowedPodTopologyLabelValues, ...capacity } =
+		policy;
+	const declaration = Buffer.from(
+		JSON.stringify({ schemaVersion: 1, ...capacity }),
+	);
+	const values = {
+		images: { worker: `fixture.invalid/platform-worker@${worker}` },
+		agentWorkloadScheduling: { enabled: true, compute: "eci" },
+		sessionRuntimeScheduling: {
+			enabled: true,
+			compute: "eci",
+			retainBothComputes: true,
+			manageAdmissionPolicy: true,
+		},
+		configuration: {
+			enabled: true,
+			api: { "configuration.mjs": base64("export {};") },
+			worker: {
+				"configuration.mjs":
+					base64(`const templateModelBindings=${JSON.stringify([sdk])};
+export const workloadInput={templateModelBindings};`),
+				"session-capacity.json": base64(declaration),
+				"execution-capacity-profiles.json": base64(
+					JSON.stringify({
+						schemaVersion: 1,
+						sourceSha: context.sourceCommit,
+						profiles: [],
+					}),
+				),
+			},
+		},
+	};
+	const manifest = execFileSync(
+		"helm",
+		[
+			"template",
+			namespace,
+			"deploy/ack/chart",
+			"-n",
+			namespace,
+			"--kube-version",
+			"1.36.0",
+			"-f",
+			"-",
+		],
+		{ cwd: checkout, encoding: "utf8", input: JSON.stringify(values) },
+	);
+	const plan = planRetainedSdk({
+		manifest,
+		namespace,
+		declaration,
+		releaseBinding: sdk,
+		workerBindings: [sdk],
+		registry: {
+			currentTemplates: { codex: image },
+			retainedTemplates: [],
+			requiredRetainedTemplates: [],
+		},
+		release: {
+			source: { sha: context.sourceCommit },
+			manifests: {
+				"templates-amd64": { images: { codex: image } },
+				"platform-amd64": { images: { platformWorker: { digest: worker } } },
+			},
+		},
+	});
+	assert.ok(plan);
+	return { manifest, target: plan.current };
+}
+
+function fixture(
+	t,
+	compute,
+	{ splitPolicy = false, dualDefaultEci = false, networkOverride = {} } = {},
+) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "current-preflight-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const save = (name, value = "synthetic-local-fixture") => {
@@ -115,12 +196,19 @@ function fixture(t, compute) {
 		compute?.session === "acs"
 			? { architecture: "amd64", compute: "acs" }
 			: undefined;
-	const selectedPolicy = compute
-		? { ...policy, sessionRuntimePlacement }
-		: policy;
-	const workerBindings = compute
-		? [{ ...bindings[0], transport: "paseo-sdk-pod" }]
-		: bindings;
+	const selectedPolicy = {
+		...policy,
+		...networkOverride,
+		...(compute && { sessionRuntimePlacement }),
+	};
+	const { modelEgress, dnsEgress, allowedPodTopologyLabelValues, ...capacity } =
+		selectedPolicy;
+	const dual = dualDefaultEci ? dualEciPlan() : undefined;
+	const workerBindings = dual
+		? [dual.target.binding, ...bindings.slice(1)]
+		: compute
+			? [{ ...bindings[0], transport: "paseo-sdk-pod" }]
+			: bindings;
 	const measurements = workerBindings.map((binding) =>
 		prepareProductionMeasurement(
 			{
@@ -133,16 +221,19 @@ function fixture(t, compute) {
 				publishedImages,
 				workerBindings,
 				compute,
-				target: {
-					binding,
-					policy: selectedPolicy,
-					resourceConfigurationHash:
-						workloadResourceConfigurationHashV1(selectedPolicy),
-					...(compute && {
-						releaseBinding: binding,
-						sessionCompute: compute.session,
-					}),
-				},
+				target:
+					dual && binding === dual.target.binding
+						? dual.target
+						: {
+								binding,
+								policy: splitPolicy ? capacity : selectedPolicy,
+								resourceConfigurationHash:
+									workloadResourceConfigurationHashV1(selectedPolicy),
+								...(compute && {
+									releaseBinding: binding,
+									sessionCompute: compute.session,
+								}),
+							},
 				outputDirectory: join(evidenceDirectory, binding.templateId),
 			},
 			app,
@@ -165,6 +256,8 @@ function fixture(t, compute) {
 	const options = {
 		measurements,
 		context,
+		networkPolicy: policy,
+		...(dual && { renderedManifest: dual.manifest }),
 		inputDirectory,
 		evidenceDirectory,
 		app,
@@ -625,4 +718,104 @@ test("cache admission requires the actual pulled reference for the final templat
 		{ message: "TEMPLATE_PREFLIGHT_CACHE_GROUP_MISSING" },
 	);
 	assert.deepEqual(trace, ["policy", "inventory"]);
+});
+
+test("dual admission with default ECI preserves four templates and the planner's explicit SDK Codex", async (t) => {
+	const { options, trace } = fixture(t, undefined, { dualDefaultEci: true });
+	const rows = await runCurrentTemplatePreflight({
+		...options,
+		prepare: reversedPrepare,
+		start: startFixture(trace),
+	});
+	assert.deepEqual(trace, ["policy", "pi", "opencode", "claude", "codex"]);
+	assert.deepEqual(
+		rows.map(({ result }) => JSON.parse(result.validation).schemaVersion),
+		[2, 2, 2, 3],
+	);
+	assert.equal(rows.at(-1).prepared.target.sessionCompute, "eci");
+	assert.equal(
+		JSON.parse(rows.at(-1).result.bytes).computeInstanceId,
+		"eci-fixture",
+	);
+});
+
+for (const compute of [undefined, { agent: "eci", session: "acs" }]) {
+	const label = compute ? "ACS" : "ordinary";
+	test(`original ${label} plan separates capacity target fields from task network policy`, async (t) => {
+		const { options, trace } = fixture(t, compute, { splitPolicy: true });
+		const rows = await runCurrentTemplatePreflight({
+			...options,
+			renderedManifest: render("eci", compute?.session ?? "eci"),
+			start: startFixture(trace),
+		});
+		assert.deepEqual(
+			rows.map((row) => row.result.job.templateId),
+			compute ? ["codex"] : ids,
+		);
+		assert.equal(trace.length, rows.length + 1);
+	});
+	for (const [field, value] of Object.entries({
+		modelEgress: [{ destination: { ip: "192.0.2.2" }, port: 443 }],
+		dnsEgress: [
+			{ namespace: "fixture-dns", podLabels: { "k8s-app": "kube-dns" } },
+		],
+		allowedPodTopologyLabelValues: {
+			"topology.kubernetes.io/zone": ["fixture-zone"],
+		},
+	})) {
+		test(`changed task ${field} for ${label} stops before any staging`, async (t) => {
+			const { options, trace } = fixture(t, compute, {
+				splitPolicy: true,
+				networkOverride: { [field]: value },
+			});
+			await assert.rejects(
+				runCurrentTemplatePreflight({
+					...options,
+					renderedManifest: render("eci", compute?.session ?? "eci"),
+					start: startFixture(trace),
+				}),
+				{ message: "PREFLIGHT_CAPACITY_POLICY_DRIFT" },
+			);
+			assert.deepEqual(trace, ["policy"]);
+			assert.deepEqual(readdirSync(options.inputDirectory), []);
+		});
+	}
+}
+
+for (const mode of [
+	"missing dual admission",
+	"ACS target under default ECI",
+	"explicit ECI outside Codex",
+]) {
+	test(`${mode} cannot authorize any current execution`, async (t) => {
+		const { options, trace } = fixture(t, undefined, { dualDefaultEci: true });
+		if (mode === "missing dual admission") options.renderedManifest = render();
+		if (mode === "ACS target under default ECI")
+			options.measurements[0].target.sessionCompute = "acs";
+		if (mode === "explicit ECI outside Codex")
+			options.measurements[1].target.sessionCompute = "eci";
+		await assert.rejects(
+			runCurrentTemplatePreflight({
+				...options,
+				start: startFixture(trace),
+			}),
+			{ message: "PREFLIGHT_TEMPLATE_BINDING_INVALID" },
+		);
+		assert.deepEqual(trace, ["policy"]);
+		assert.deepEqual(readdirSync(options.inputDirectory), []);
+	});
+}
+
+test("a conflicting network declaration in the selected target cannot be ignored", async (t) => {
+	const { options, trace } = fixture(t);
+	const row = options.measurements[1];
+	row.target.policy = { ...row.target.policy, dnsEgress: [] };
+	await assert.rejects(
+		runCurrentTemplatePreflight({ ...options, start: startFixture(trace) }),
+		{
+			message: "PREFLIGHT_CAPACITY_POLICY_DRIFT",
+		},
+	);
+	assert.deepEqual(trace, ["policy"]);
+	assert.deepEqual(readdirSync(options.inputDirectory), []);
 });

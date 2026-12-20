@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { renderedCodexAcsPlacementV1 } from "./networkpolicy-enforcement.mjs";
 import { privateBytesSync } from "./private-input.ts";
+import { sessionRecoveryDeployment } from "./session-compute-recovery.ts";
 import { admitTemplatePreflightImages, type TemplatePreflightCacheReads } from "./template-preflight-cache.ts";
 import {
 	runProductionMeasurement, stageProductionMeasurements, type MeasurementJob, type PreparedMeasurement,
@@ -13,9 +14,13 @@ const ordinaryTemplates: readonly MeasurementJob["templateId"][] = ["codex", "cl
 const invalidBatch = "PREFLIGHT_TEMPLATE_BINDING_INVALID";
 const policyDrift = "PREFLIGHT_CAPACITY_POLICY_DRIFT";
 const rejected = "TEMPLATE_PREPARATION_REJECTED";
+const networkFields = ["modelEgress", "dnsEgress", "allowedPodTopologyLabelValues"] as const;
+const defaultEci = { agent: "eci", session: "eci" } as const;
 const normalize = (value: unknown) => JSON.parse(JSON.stringify(value));
 type StageOptions = Parameters<typeof stageProductionMeasurements>[1];
 type RunOptions = Parameters<typeof runProductionMeasurement>[0];
+type Policy = PreparedMeasurement["target"]["policy"];
+type NetworkPolicy = Pick<Policy, typeof networkFields[number]>;
 type Success = Extract<Awaited<ReturnType<typeof runProductionMeasurement>>, { ok: true }>;
 
 function readStagedJob(file: string, evidence: string) {
@@ -34,7 +39,11 @@ function readStagedJob(file: string, evidence: string) {
 	return { job, entry, bytes };
 }
 
-function checkCurrentJob({ job, target, candidate }: PreparedMeasurement, app: RunOptions["app"]) {
+function capacityFields({ modelEgress, dnsEgress, allowedPodTopologyLabelValues, ...capacity }: Policy) {
+	return capacity;
+}
+
+function checkCurrentJob({ job, target, candidate }: PreparedMeasurement, app: RunOptions["app"], trustedNetwork: NetworkPolicy) {
 	const { binding, policy, resourceConfigurationHash } = target;
 	assert((binding.driver === undefined || binding.driver === job.driver) &&
 		(binding.protocol === undefined || binding.protocol === job.protocol) && binding.transport === job.transport &&
@@ -44,8 +53,11 @@ function checkCurrentJob({ job, target, candidate }: PreparedMeasurement, app: R
 
 	try {
 		const selectedPolicy = app.templatePreflightJobCapacityPolicy(job);
+		const targetPolicy = app.projectTemplatePreflightWorkerPolicy(policy);
 		assert(app.workloadResourceConfigurationHashV1(selectedPolicy) === resourceConfigurationHash &&
-			isDeepStrictEqual(normalize(selectedPolicy), normalize(app.projectTemplatePreflightWorkerPolicy(policy))), policyDrift);
+			isDeepStrictEqual(normalize(capacityFields(selectedPolicy)), normalize(capacityFields(targetPolicy))) &&
+			networkFields.every(field => isDeepStrictEqual(selectedPolicy[field], trustedNetwork[field]) &&
+				(targetPolicy[field] === undefined || isDeepStrictEqual(targetPolicy[field], trustedNetwork[field]))), policyDrift);
 		if (candidate) {
 			const related = candidate.workerBindings.filter(row => row.templateId === job.templateId && row.imageDigest === job.imageDigest);
 			assert(related.length === 1 && isDeepStrictEqual(related[0], binding) &&
@@ -60,14 +72,27 @@ function checkCurrentJob({ job, target, candidate }: PreparedMeasurement, app: R
 	} catch { throw new Error(policyDrift); }
 }
 
+function isCurrentEciCodex(measurement: PreparedMeasurement, rendered: string | undefined, sourceCommit: string) {
+	if (!rendered || measurement.job.transport !== "paseo-sdk-pod" ||
+		!isDeepStrictEqual(measurement.target.compute, defaultEci) ||
+		!("sourceSha" in measurement.target) || measurement.target.sourceSha !== sourceCommit ||
+		measurement.target.releaseBinding?.imageDigest !== measurement.job.imageDigest) return false;
+	const deployment = sessionRecoveryDeployment(rendered, measurement.job.namespace);
+	return deployment?.agent === "eci" && deployment.session === "eci" &&
+		isDeepStrictEqual(deployment.admission, ["eci", "acs"]);
+}
+
 /** Admit and execute a complete current release batch. Only a fully successful batch can be adopted. */
 export async function runCurrentTemplatePreflight({
-	measurements, context, caches, inputDirectory, evidenceDirectory, prepare, renderedManifest, app, env, start,
+	measurements, context, networkPolicy, caches, inputDirectory, evidenceDirectory, prepare, renderedManifest, app, env, start,
 }: StageOptions & Pick<RunOptions, "app" | "env" | "start"> & {
 	measurements: readonly PreparedMeasurement[];
 	context: MeasurementJob["validationContext"];
+	networkPolicy: NetworkPolicy;
 	caches: TemplatePreflightCacheReads;
 }): Promise<{ prepared: PreparedMeasurement; result: Success }[]> {
+	assert(networkPolicy && typeof networkPolicy === "object" && !Array.isArray(networkPolicy), policyDrift);
+	const trustedNetwork = structuredClone(networkPolicy);
 	const batch = measurements.map(measurement => structuredClone(measurement));
 	const first = batch[0]?.job;
 	assert(first && (batch.length === 1 || batch.length === ordinaryTemplates.length), invalidBatch);
@@ -83,10 +108,17 @@ export async function runCurrentTemplatePreflight({
 		images: batch.map(({ job }) => job.imageReference) });
 	const compute = renderedManifest === undefined ? undefined : renderedCodexAcsPlacementV1(renderedManifest, first.namespace);
 	const expected = compute ? ["codex"] as const : ordinaryTemplates;
-	assert(batch.length === expected.length && expected.every(id => byTemplate.has(id)) &&
-		batch.every(({ candidate, target }) => isDeepStrictEqual(candidate?.compute, compute) &&
-			target.sessionCompute === compute?.session), invalidBatch);
-	for (const measurement of batch) checkCurrentJob(measurement, app);
+	assert(batch.length === expected.length && expected.every(id => byTemplate.has(id)), invalidBatch);
+	for (const measurement of batch) {
+		const { job, target, candidate } = measurement;
+		// With dual admission and default ECI, Codex has an explicit ECI capacity target.
+		// The selected render still requires all four ordinary templates.
+		const selected = compute ?? (job.templateId === "codex" && candidate &&
+			isCurrentEciCodex(measurement, renderedManifest, context.sourceCommit) ? defaultEci : undefined);
+		assert(target.sessionCompute === selected?.session && isDeepStrictEqual(candidate?.compute, selected) &&
+			(target.compute === undefined || isDeepStrictEqual(target.compute, selected)), invalidBatch);
+		checkCurrentJob(measurement, app, trustedNetwork);
+	}
 
 	const staged = await stageProductionMeasurements(batch, { inputDirectory, evidenceDirectory, prepare, renderedManifest });
 	let jobs;
