@@ -420,9 +420,14 @@ test("legacy cache reads without a selected dispatch do not import a protected t
 });
 
 test("a trusted legacy dispatch runner may predate the measurement tool", (t) => {
-	const { status, git, importTrace } = fixture(t, { archiveOnly: true });
-	git("rm", "deploy/ack/production-template-measurement.ts");
-	const result = status([], { AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: git("write-tree") });
+	const { status, git, importTrace, measurementFile } = fixture(t, {
+		archiveOnly: true,
+	});
+	rmSync(measurementFile);
+	git("add", "--all");
+	const result = status([], {
+		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: git("write-tree"),
+	});
 	assert.deepEqual([result.current, result.retained], [true, true]);
 	assert.equal(result.measurementTuples, undefined);
 	assert.equal(existsSync(importTrace), false);
