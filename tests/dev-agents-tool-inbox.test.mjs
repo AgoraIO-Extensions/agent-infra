@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,7 +15,9 @@ import {
 	addNotice,
 	dropNotices,
 	eventCheckSchedule,
+	moveNotices,
 	openBlocker,
+	own,
 	peekNotices,
 	readEventChecks,
 	writeEventCheckNotice,
@@ -267,4 +275,103 @@ test("an interrupted receipt write leaves unread content for Stop", async (t) =>
 	await assert.rejects(h.tool(receive));
 	assert.equal(h.peek().length, 1);
 	assert.match((await h.stop())?.reason, /recover after failed receipt/);
+});
+
+function sharedEvent(h, issues) {
+	const key = "shared-event";
+	const wait = {
+		agent: "main",
+		wait: "event",
+		conclusion: "等待样本",
+		session,
+		...h.options,
+	};
+	let record;
+	for (const issue of issues)
+		({ record } = openBlocker(key, { ...wait, issue }));
+	assert.ok(
+		writeEventCheckNotice(
+			session,
+			{
+				notice: `check-${key}`,
+				issues,
+				text: `本会话负责的 ${issues.map((issue) => `#${issue}`).join("、")} 在等它`,
+				check: { key, ...eventCheckSchedule(record) },
+				expiresAt: "2026-12-21T01:00:00Z",
+			},
+			h.options,
+		),
+	);
+	return wait;
+}
+
+test("a failed inbox removal leaves event receipts pending until a tool retry or Stop", async (t) => {
+	for (const retry of ["tool", "Stop"])
+		await t.test(retry, async (t) => {
+			const h = fixture(t);
+			const wait = sharedEvent(h, [42]);
+			const batch = text(await h.tool(receive));
+			const ack = `${receive} ${proof(batch)}`;
+			const obstacle = join(
+				h.options.dir,
+				"notices",
+				`${session}.json.${process.pid}.tmp`,
+			);
+			mkdirSync(obstacle);
+			await assert.rejects(h.tool(ack));
+			openBlocker("shared-event", { ...wait, issue: 42 });
+			let row = readEventChecks(session, h.options)[0];
+			assert.deepEqual(row.pending, [42]);
+			assert.equal(row.received, undefined);
+			assert.equal(row.reviewed, undefined);
+			rmSync(obstacle, { recursive: true });
+			if (retry === "tool") await h.tool(ack);
+			else assert.match((await h.stop()).reason, /#42/);
+			row = readEventChecks(session, h.options)[0];
+			assert.deepEqual(row.pending, []);
+			assert.ok(row.received[42]);
+			assert.equal(row.reviewed, undefined);
+		});
+});
+
+test("a partial event handoff keeps both Issues available to their owners", async (t) => {
+	for (const transfer of ["before receipt", "after receipt"])
+		await t.test(transfer, async (t) => {
+			const h = fixture(t);
+			own(43, session, h.options);
+			sharedEvent(h, [42, 43]);
+			const old = text(await h.tool(receive));
+			assert.match(body(old), /#42、#43/);
+			const handoff = () => {
+				assert.equal(own(43, other, { ...h.options, force: true }).moved, 1);
+			};
+			if (transfer === "before receipt") handoff();
+			else {
+				const path = join(h.options.dir, "owners.json");
+				const owners = JSON.parse(readFileSync(path, "utf8"));
+				owners[43] = { session: other, since: "handoff" };
+				writeFileSync(path, JSON.stringify(owners));
+			}
+			assert.match(text(await h.tool()), /有未读通知/);
+			const retained = text(await h.tool(`${receive} ${proof(old)}`));
+			assert.match(body(retained), /#42/);
+			assert.doesNotMatch(body(retained), /#43/);
+			await h.tool(`${receive} ${proof(retained)}`);
+			const received = readEventChecks(session, h.options)[0].received;
+			assert.ok(received[42]);
+			assert.equal(received[43], undefined);
+			if (transfer === "after receipt") {
+				assert.equal(
+					moveNotices(session, [other], { ...h.options, issues: [43] }),
+					1,
+				);
+			}
+			h.metadata({ id: other, source: "vscode", originator: "Codex Desktop" });
+			const successor = (command) => h.tool(command, { session_id: other });
+			const moved = text(await successor(receive));
+			assert.match(body(moved), /#43/);
+			assert.doesNotMatch(body(moved), /#42/);
+			await successor(`${receive} ${proof(moved)}`);
+			assert.deepEqual(h.peek(other), []);
+		});
 });

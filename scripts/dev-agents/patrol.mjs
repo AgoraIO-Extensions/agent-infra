@@ -95,6 +95,7 @@ import {
 	validAsk,
 	WAIT_CONDITIONS,
 	waitingWakes,
+	waitsForPull,
 	wakeForNotices,
 	withLeases,
 	withLock,
@@ -1178,9 +1179,9 @@ function wakeFinding({ waiting }, owners) {
 	};
 }
 
-// Isolated patrol resolutions retain their existing blocker notice. A delivery
-// notice groups distinct registrations for the same event and owner. Keep
-// recent grouped resolutions eligible when another matching wait resolves.
+// Use delivery receipts for verified explicit waits and group registrations
+// for the same event and owner. Keep recent resolutions eligible when another
+// matching wait resolves.
 function groupPatrolResolutions(
 	resolutions,
 	{ blockers = [], owners = {}, issueRead },
@@ -1214,9 +1215,11 @@ function groupPatrolResolutions(
 			.flatMap((group) => [...group]),
 	);
 	return resolutions.map(({ resolutionEvent, ...resolution }) => {
-		const verifiedBlockerWait =
-			resolutionEvent?.startsWith("blocker:") &&
-			records.get(resolution.key)?.waiting?.some((issue) => {
+		const record = records.get(resolution.key);
+		const verifiedWait =
+			resolutionEvent &&
+			ordinaryDeliveryBlocker(record) &&
+			record.waiting?.some((issue) => {
 				const read = issueRead?.(issue);
 				return (
 					read?.open && read.complete && read.claim === owners[issue]?.session
@@ -1224,8 +1227,7 @@ function groupPatrolResolutions(
 			});
 		return {
 			...resolution,
-			...(resolutionEvent &&
-			(grouped.has(resolution.key) || verifiedBlockerWait)
+			...(resolutionEvent && (grouped.has(resolution.key) || verifiedWait)
 				? { resolutionEvent }
 				: {}),
 		};
@@ -1703,10 +1705,9 @@ export function deliver(
 }
 
 // wakeups() is pure: for each blocker resolved within the window, one wake-up
-// per owner session of the still-open Issues that waited on it. Only Codex
-// sessions that still exist and have done nothing since the resolution are
-// woken: a session active since then already saw it, often because it
-// resolved the blocker itself. A resolution already woken is skipped.
+// per owner session of the still-open Issues that waited on it. Ordinary
+// notices keep the existing activity heuristic. Verified delivery results
+// use exact publication receipts in resolutionNotices.
 export function wakeups(
 	blockers,
 	{ owners, sessionStatus, lastActive = () => undefined, woken = {}, now },
@@ -1773,18 +1774,11 @@ function waitingForDelivery(record, event) {
 	if (record.status === "resolved" && record.resolutionEvent !== event)
 		return false;
 	const wait = record.wait;
-	if (ordinaryDeliveryBlocker(record)) {
-		if (wait.kind === "issue") return event === `issue:${wait.issue}`;
-		if (wait.kind === "pr") return event === `pr:${wait.pr}`;
-		return event.startsWith(`blocker:${wait.key}:`);
-	}
-	return (
-		record.kind === "pr" &&
-		record.ask == null &&
-		record.checkAt == null &&
-		event === record.key.replace(/^pr-/, "pr:") &&
-		(!wait || (wait.kind === "pr" && event === `pr:${wait.pr}`))
-	);
+	if (event.startsWith("pr:"))
+		return waitsForPull(record, positiveNumber(event.slice(3)));
+	if (!ordinaryDeliveryBlocker(record)) return false;
+	if (wait.kind === "issue") return event === `issue:${wait.issue}`;
+	return wait.kind === "blocker" && event.startsWith(`blocker:${wait.key}:`);
 }
 
 function hasLegacyDeliveryReceipt(record, event, owner, issue, { woken, now }) {

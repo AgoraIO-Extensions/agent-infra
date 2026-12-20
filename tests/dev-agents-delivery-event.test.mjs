@@ -18,6 +18,7 @@ import {
 	openBlocker,
 	own,
 	peekNotices,
+	renewLease,
 	takeNotices,
 	updateBlocker,
 } from "../scripts/dev-agents/state.mjs";
@@ -1149,4 +1150,60 @@ test("legacy publication prevents replay only within the evidenced resolution an
 		plan({ ...record, wait: { kind: "pr", pr: 319 } }).due.length,
 		1,
 	);
+});
+
+test("reopening a built-in PR wait in the same second has distinct publication evidence", (t) => {
+	const h = setup(t);
+	const pull = `${repo}/pull/51`;
+	const github = {
+		...h.github,
+		pull: () => ({ number: 51, url: pull, merged: true }),
+	};
+	const second = Math.floor(h.now.getTime() / 1000) * 1000;
+	const at = (milliseconds) => new Date(second + milliseconds);
+	for (const offset of [0, 500]) {
+		openBlocker("pr-51", {
+			agent: "main",
+			issue: 42,
+			dir: h.dir,
+			now: at(offset),
+		});
+		const run = () =>
+			h.event("pr-merged", pull, { github, now: at(offset + 100) });
+		const report = run();
+		assert.equal(report.resolved, 1);
+		assert.equal(report.notices, 1);
+		assert.equal(
+			takeNotices(OWNER, { dir: h.dir, now: at(offset + 200) }).length,
+			1,
+		);
+		assert.equal(run().notices, 0);
+	}
+});
+
+test("patrol publishes a single explicit Issue result with same-second lease activity", async (t) => {
+	const h = setup(t);
+	const second = Math.floor(h.now.getTime() / 1000) * 1000;
+	const before = new Date(second - 60_000);
+	h.world.sessions[OWNER].mtimeMs = before.getTime();
+	for (const activity of [before, new Date(second + 500)]) {
+		openBlocker("issue-dependency", {
+			agent: "main",
+			issue: 42,
+			wait: "issue:41",
+			dir: h.dir,
+			now: before,
+		});
+		renewLease(OWNER, { dir: h.dir, now: activity });
+		await h.round(new Date(second + 900));
+		assert.equal(h.blocker("issue-dependency").status, "resolved");
+		assert.equal(
+			h.notices(OWNER).find(({ key }) => key === "resolved-delivery:issue:41")
+				?.issues[0],
+			42,
+		);
+		takeNotices(OWNER, { dir: h.dir, now: new Date(second + 950) });
+	}
+	await h.round(new Date(second + 1_100));
+	assert.deepEqual(h.notices(OWNER), []);
 });

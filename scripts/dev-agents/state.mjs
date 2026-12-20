@@ -1036,6 +1036,9 @@ export function openBlocker(
 			kind: blockerKind(key),
 			status: "investigating",
 			investigator: agent || "unknown",
+			...(!condition && /^pr-[1-9]\d*$/.test(key) && builtinBlocker(key)
+				? { registration: randomUUID() }
+				: {}),
 			...(failureAttempt && {
 				failureAttempt,
 				failureWindow,
@@ -1966,6 +1969,21 @@ export function ordinaryDeliveryBlocker(record) {
 	);
 }
 
+export function waitsForPull(record, number) {
+	const matches = record.wait?.kind === "pr" && record.wait.pr === number;
+	if (!builtinBlocker(record.key))
+		return ordinaryDeliveryBlocker(record) && matches;
+	// Built-in PR waits normally carry only the key. Contradictory legacy
+	// conditions cannot be routed by the key alone.
+	return (
+		record.key === `pr-${number}` &&
+		record.kind === "pr" &&
+		record.ask == null &&
+		record.checkAt == null &&
+		(record.wait == null || matches)
+	);
+}
+
 export function blockerResolutionEvent(record) {
 	if (!ordinaryDeliveryBlocker(record) || record.status !== "resolved")
 		return null;
@@ -2316,8 +2334,9 @@ export const TOOL_INBOX_COMMAND = "true # agent-infra inbox";
 function toolInboxEntries(inbox, session, dir, now) {
 	const owners = readOwners({ dir });
 	return activeInboxEntries(inbox, session, dir, now).flatMap((entry) => {
-		const issues = (entry.raw.issues ?? []).map((issue) => owners[issue]);
-		// A notice with a relation in flight is left for the ordinary handoff.
+		const issues = (entry.notice.issues ?? []).map((issue) => owners[issue]);
+		// Structured notices are already scoped to live Issues. Unscoped
+		// notices with an in-flight handoff are left for the transfer path.
 		if (issues.some((claim) => claim?.session !== session)) return [];
 		return [
 			{
@@ -2333,6 +2352,10 @@ function toolInboxEntries(inbox, session, dir, now) {
 const NOTICE_BATCH_BYTES = 1200;
 const NOTICE_BATCH_COUNT = 5;
 
+function safeTextBoundary(text, index) {
+	return /^[\uD800-\uDBFF]$/.test(text[index - 1]) ? index - 1 : index;
+}
+
 function noticeBatch(entries, progress) {
 	const batch = [];
 	let bytes = 0;
@@ -2343,8 +2366,7 @@ function noticeBatch(entries, progress) {
 		if (bytes > NOTICE_BATCH_BYTES) {
 			if (batch.length) break;
 			// Leave room for the receipt following the last byte of the context.
-			let end = offset + 390;
-			if (/^[\uD800-\uDBFF]$/.test(entry.notice.text[end - 1])) end -= 1;
+			const end = safeTextBoundary(entry.notice.text, offset + 390);
 			return {
 				batch: [
 					{
@@ -2391,7 +2413,25 @@ export function toolInbox(session, turn, { dir, now, receive, receipt }) {
 						previous.versions.includes(version),
 					);
 					if (acknowledged.length) {
-						const removed = new Set(acknowledged.map(({ raw }) => raw));
+						const taken = new Map(
+							acknowledged.map(({ raw, notice }) => [raw, notice]),
+						);
+						const unread = inbox.notices.flatMap((raw) => {
+							const delivered = taken.get(raw);
+							if (!delivered) return [raw];
+							// Leave the other Issues available for an in-flight handoff.
+							const remaining = (raw.issues ?? []).filter(
+								(issue) => !delivered.issues.includes(issue),
+							);
+							if (!remaining.length) return [];
+							return [
+								raw.key.startsWith(DELIVERY_NOTICE_PREFIX)
+									? deliveryNoticeWithIssues(raw, remaining)
+									: eventNoticeWithIssues(raw, remaining),
+							];
+						});
+						writeAtomic(path, `${JSON.stringify(unread, null, 2)}\n`);
+						// A failed inbox write is still pending and cannot prove receipt.
 						recordEventReceipts(
 							inbox,
 							acknowledged.map(({ notice }) => notice),
@@ -2399,9 +2439,7 @@ export function toolInbox(session, turn, { dir, now, receive, receipt }) {
 							dir,
 							now,
 						);
-						const unread = inbox.notices.filter((raw) => !removed.has(raw));
-						writeAtomic(path, `${JSON.stringify(unread, null, 2)}\n`);
-						entries = entries.filter(({ raw }) => !removed.has(raw));
+						entries = entries.filter(({ raw }) => !taken.has(raw));
 					}
 					delete ledger.progress;
 				}
@@ -2432,8 +2470,7 @@ export function toolInbox(session, turn, { dir, now, receive, receipt }) {
 				save();
 			}
 			const body = batch.map(({ notice }) => `- ${notice.text}`).join("\n");
-			let middle = Math.floor(body.length / 2);
-			if (/^[\uD800-\uDBFF]$/.test(body[middle - 1])) middle -= 1;
+			const middle = safeTextBoundary(body, Math.floor(body.length / 2));
 			const [inner, tail] = ledger.batch.receipt.split(" ");
 			return [
 				"本会话未读通知",
