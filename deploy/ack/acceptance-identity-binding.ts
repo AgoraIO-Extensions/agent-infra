@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import {
 	type BigIntStats,
@@ -30,7 +30,11 @@ type BindingTarget = {
 };
 
 type Options = BindingTarget & { expectedUserId: string };
-type CompatibilityOptions = BindingTarget & { login: { mode: "compatibility"; account: { username: string; password: string } } };
+type CompatibilityOptions = BindingTarget & {
+	login: { mode: "compatibility"; account: { username: string; password: string } };
+	/** Recheck the same source selection returned by the protected input reader. */
+	verifyCurrent(): Promise<void>;
+};
 type OwnerAccess = ReturnType<typeof createAcceptanceOwner>;
 type CompatibilityLogin = Extract<Awaited<ReturnType<OwnerAccess["loginOwner"]>>, { mode: "compatibility" }>;
 type CompatibilityAccess = Omit<OwnerAccess, "loginOwner" | "consumeCompatibilityBinding"> & {
@@ -51,8 +55,17 @@ const changed = "ACCEPTANCE_IDENTITY_BINDING_CHANGED";
 const writeFailed = "ACCEPTANCE_IDENTITY_BINDING_WRITE_FAILED";
 const unbound = "deployment-identities.json does not bind the Owner";
 const cancelled = "ACCEPTANCE_CANCELLED";
+const updatedMessage = "bound the Owner in deployment-identities.json; commit it, run deploy, then accept again";
+const bindingChanges = new WeakMap<object, string>();
 
 class BindingFailure extends Error {}
+
+/** Only the original stop raised after a completed atomic update carries receipt evidence. */
+export function verifiedBindingChange(error: unknown) {
+	if (typeof error !== "object" || error === null) return;
+	const owner = bindingChanges.get(error);
+	if (owner !== undefined) return Object.freeze({ owner, boundInDeploymentIdentities: false as const });
+}
 
 function local<T>(code: string, operation: () => T): T {
 	try {
@@ -213,7 +226,9 @@ function pinAcceptanceIdentityBinding({
 				removeOwned(lockPath, lock);
 			}
 		});
-		throw new BindingFailure("bound the Owner in deployment-identities.json; commit it, run deploy, then accept again");
+		const stop = new BindingFailure(updatedMessage);
+		bindingChanges.set(stop, createHash("sha256").update(expectedUserId).digest("hex").slice(0, 16));
+		throw stop;
 	};
 	return { bindOwner, checkCancellation, checkUnchanged };
 }
@@ -236,21 +251,37 @@ export function prepareAcceptanceIdentityBinding(options: Options) {
 export async function withAcceptanceCompatibilityBinding<Result>(options: CompatibilityOptions,
 	use: (owner: CompatibilityAccess) => Promise<Result>,
 ): Promise<Result> {
-	const { signal, selection, previousOwnerId, login } = options;
+	const { signal, selection, previousOwnerId, login, verifyCurrent } = options;
 	if (!(signal instanceof AbortSignal) || login?.mode !== "compatibility") throw new BindingFailure(invalidTarget);
 	if (signal.aborted) throw new BindingFailure(cancelled);
 	if (selection.bindIdentities !== true || selection.stopAgents !== false) throw new BindingFailure(unbound);
+	if (typeof verifyCurrent !== "function") throw new BindingFailure(invalidTarget);
 
 	const pinned = pinAcceptanceIdentityBinding(options);
 	const cancellation = acceptanceCancellation();
 	const cancel = addAbortListener(signal, cancellation.cancel);
+	const checkActive = () => {
+		pinned.checkCancellation();
+		if (cancellation.signal.aborted) throw new BindingFailure(cancelled);
+	};
+	const checkSource = async () => {
+		checkActive();
+		try { await cancellation.untilCancelled(verifyCurrent); }
+		catch {
+			checkActive();
+			throw new BindingFailure(invalidTarget);
+		}
+		checkActive();
+	};
 	try {
+		await checkSource();
+		pinned.checkUnchanged();
 		const origin = selection.origin;
 		const { loginOwner, consumeCompatibilityBinding, ...access } = createAcceptanceOwner({
 			mode: "compatibility", origin, boundOwnerId: previousOwnerId, account: login.account, bindIdentities: true,
 		});
 		const verified = await loginOwner(cancellation);
-		pinned.checkCancellation();
+		await checkSource();
 		if (verified.mode === "compatibility-binding") {
 			const userId = consumeCompatibilityBinding(verified.binding, { origin, cancellation });
 			pinned.bindOwner(userId);
@@ -263,11 +294,11 @@ export async function withAcceptanceCompatibilityBinding<Result>(options: Compat
 			...access,
 			cancellation,
 			async loginOwner(current) {
-				pinned.checkCancellation();
-				if (cancellation.signal.aborted) throw new BindingFailure(cancelled);
+				checkActive();
 				if (current !== cancellation || delivered) throw new BindingFailure(ownerUnverified);
-				pinned.checkUnchanged();
 				delivered = true;
+				await checkSource();
+				pinned.checkUnchanged();
 				return verified;
 			},
 		});

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	mkdirSync,
@@ -18,6 +19,7 @@ import test, { after, before } from "node:test";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import {
 	prepareAcceptanceIdentityBinding,
+	verifiedBindingChange,
 	withAcceptanceCompatibilityBinding,
 } from "../deploy/ack/acceptance-identity-binding.ts";
 import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
@@ -147,6 +149,7 @@ async function fixture(
 				stopAgents: false,
 			},
 			login: { mode: "compatibility", account },
+			verifyCurrent: async () => {},
 			now: () => 30,
 		},
 	};
@@ -201,7 +204,27 @@ for (const environment of ["p1", "p2", "p3", "p4", "p5", "prod"]) {
 			const before = statSync(f.file);
 			await assert.rejects(
 				withAcceptanceCompatibilityBinding(f.options, forbidden),
-				{ message: updatedMessage },
+				(error) => {
+					assert.equal(error.message, updatedMessage);
+					const users = verifiedBindingChange(error);
+					assert.deepEqual(users, {
+						owner: createHash("sha256")
+							.update(ownerId)
+							.digest("hex")
+							.slice(0, 16),
+						boundInDeploymentIdentities: false,
+					});
+					assert.ok(!JSON.stringify(users).includes(ownerId));
+					assert.equal(
+						verifiedBindingChange(new Error(updatedMessage)),
+						undefined,
+					);
+					assert.equal(
+						verifiedBindingChange(Object.create(Object.getPrototypeOf(error))),
+						undefined,
+					);
+					return true;
+				},
 			);
 			assert.deepEqual(f.trace, loginCalls);
 			assert.notEqual(statSync(f.file).ino, before.ino);
@@ -434,6 +457,167 @@ test("cancelling the native run before handoff denies the already logged-in obje
 			message: "ACCEPTANCE_CANCELLED",
 		});
 	});
+	assert.deepEqual(f.trace, loginCalls);
+	assert.equal(readFileSync(f.file, "utf8"), JSON.stringify(f.old));
+});
+
+async function selectedBindingFixture(
+	t,
+	{ prior, drift, changeBeforeLogin = false },
+) {
+	let change;
+	const f = await fixture(t, {
+		environment: "p2",
+		prior,
+		beforeSession: () => {
+			if (!changeBeforeLogin) change();
+		},
+	});
+	const { deploymentRoot, environment } = f.options;
+	const lane = join(deploymentRoot, "environments", environment, "lane.json");
+	const values = join(deploymentRoot, `values-${environment}.yaml`);
+	const laneText = JSON.stringify({
+		environment,
+		namespace: "agent-infra-preview-p2",
+		release: "agent-infra",
+		source: { sha: sourceSha },
+	});
+	const valuesText = `publicOrigin: ${f.origin}\nplatformWeb:\n  loginMode: compatibility\n`;
+	mkdirSync(dirname(lane), { recursive: true, mode: 0o700 });
+	writeFileSync(lane, laneText, { mode: 0o600 });
+	writeFileSync(values, valuesText, { mode: 0o600 });
+	const verifyCurrent = async () => {
+		if (
+			readFileSync(lane, "utf8") !== laneText ||
+			readFileSync(values, "utf8") !== valuesText
+		) {
+			throw new Error("synthetic source diagnostic must not appear");
+		}
+	};
+	change = () => {
+		if (drift === "lane")
+			writeFileSync(lane, laneText.replace(sourceSha, "e".repeat(40)));
+		else
+			writeFileSync(
+				values,
+				valuesText.replace(f.origin, "https://different-fixture.invalid"),
+			);
+	};
+	if (changeBeforeLogin) change();
+	return { ...f, change, options: { ...f.options, verifyCurrent } };
+}
+
+for (const drift of ["lane", "origin"]) {
+	for (const [name, prior] of [
+		["replacement", previousId],
+		["unchanged", ownerId],
+	]) {
+		test(`${drift} drift during Session read prevents ${name} binding or any acceptance access`, async (t) => {
+			const f = await selectedBindingFixture(t, { prior, drift });
+			const original = readFileSync(f.file);
+			const { ino } = statSync(f.file);
+			const result = await withAcceptanceCompatibilityBinding(
+				f.options,
+				async (access) => {
+					const { user } = await access.loginOwner(access.cancellation);
+					await access.request("POST", "/api/v2/me/api-credentials", {
+						headers: access.ownedHeaders(user),
+					});
+				},
+			).catch((error) => error);
+			assert.equal(
+				result?.message,
+				"ACCEPTANCE_IDENTITY_BINDING_TARGET_INVALID",
+			);
+			assert.equal(result.cause, undefined);
+			assert.equal(verifiedBindingChange(result), undefined);
+			assert.deepEqual(f.trace, loginCalls);
+			assert.deepEqual(readFileSync(f.file), original);
+			assert.equal(statSync(f.file).ino, ino);
+		});
+	}
+}
+
+test("a failed source check before login sends no requests", async (t) => {
+	const f = await selectedBindingFixture(t, {
+		prior: previousId,
+		drift: "origin",
+		changeBeforeLogin: true,
+	});
+	await assert.rejects(
+		withAcceptanceCompatibilityBinding(f.options, forbidden),
+		{
+			message: "ACCEPTANCE_IDENTITY_BINDING_TARGET_INVALID",
+		},
+	);
+	assert.deepEqual(f.trace, []);
+	assert.equal(readFileSync(f.file, "utf8"), JSON.stringify(f.old));
+});
+
+test("source drift before the runner claims the admitted login prevents the one-time handoff", async (t) => {
+	const f = await selectedBindingFixture(t, {
+		prior: ownerId,
+		drift: "lane",
+		changeBeforeLogin: false,
+	});
+	let enabled = false;
+	await withAcceptanceCompatibilityBinding(
+		{
+			...f.options,
+			verifyCurrent: () =>
+				enabled ? f.options.verifyCurrent() : Promise.resolve(),
+		},
+		async (access) => {
+			enabled = true;
+			await assert.rejects(access.loginOwner(access.cancellation), {
+				message: "ACCEPTANCE_IDENTITY_BINDING_TARGET_INVALID",
+			});
+			await assert.rejects(access.loginOwner(access.cancellation), {
+				message: "ACCEPTANCE_OWNER_UNVERIFIED",
+			});
+		},
+	);
+	assert.deepEqual(f.trace, loginCalls);
+	assert.equal(readFileSync(f.file, "utf8"), JSON.stringify(f.old));
+});
+
+test("absence of the protected source recheck prevents compatibility login", async (t) => {
+	const f = await fixture(t);
+	await assert.rejects(
+		withAcceptanceCompatibilityBinding(
+			{ ...f.options, verifyCurrent: undefined },
+			forbidden,
+		),
+		{ message: "ACCEPTANCE_IDENTITY_BINDING_TARGET_INVALID" },
+	);
+	assert.deepEqual(f.trace, []);
+});
+
+test("cancellation during the source recheck cannot produce an adopted binding or handoff", async (t) => {
+	const f = await fixture(t);
+	const reached = Promise.withResolvers();
+	const proof = Promise.withResolvers();
+	let checks = 0;
+	const operation = withAcceptanceCompatibilityBinding(
+		{
+			...f.options,
+			async verifyCurrent() {
+				if (++checks === 1) return;
+				reached.resolve();
+				await proof.promise;
+			},
+		},
+		forbidden,
+	);
+	const refused = assert.rejects(operation, (error) => {
+		assert.equal(error.message, "ACCEPTANCE_CANCELLED");
+		assert.equal(verifiedBindingChange(error), undefined);
+		return true;
+	});
+	await reached.promise;
+	f.controller.abort(new Error("synthetic cancellation details"));
+	proof.resolve();
+	await refused;
 	assert.deepEqual(f.trace, loginCalls);
 	assert.equal(readFileSync(f.file, "utf8"), JSON.stringify(f.old));
 });

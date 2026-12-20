@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -19,7 +20,10 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { prepareAcceptanceIdentityBinding } from "../deploy/ack/acceptance-identity-binding.ts";
+import {
+	prepareAcceptanceIdentityBinding,
+	verifiedBindingChange,
+} from "../deploy/ack/acceptance-identity-binding.ts";
 import {
 	acceptanceCancellation,
 	closeAcceptanceBrowsers,
@@ -378,6 +382,20 @@ test("an explicit write stops before the existing run and still allows login cle
 		assert.match(error.message, redeploy);
 		assert(!error.message.includes(identity.userId));
 		assert(!error.message.includes(options.deploymentRoot));
+		const users = verifiedBindingChange(error);
+		assert.deepEqual(users, {
+			owner: createHash("sha256")
+				.update(identity.userId)
+				.digest("hex")
+				.slice(0, 16),
+			boundInDeploymentIdentities: false,
+		});
+		assert.ok(!JSON.stringify(users).includes(identity.userId));
+		assert.equal(verifiedBindingChange(new Error(error.message)), undefined);
+		assert.equal(
+			verifiedBindingChange(Object.create(Object.getPrototypeOf(error))),
+			undefined,
+		);
 		return true;
 	});
 	assert.deepEqual(calls, ["close-login"]);
