@@ -771,6 +771,13 @@ export function renderedPolicy(manifest: string): PublicationPolicy {
 	return readRenderedPolicy(manifest) ?? { enabled: false };
 }
 
+export function selectPublicationPlan(plan: PublicationPlanItem[], publicationId: string | undefined) {
+	if (!publicationId) return plan;
+	const selected = plan.find(item => item.publicationId === publicationId);
+	if (!selected) throw new Error("publication ID is not selected by the deployed Helm revision");
+	return [selected];
+}
+
 export function publicationPlanForRender(current: HelmValues | null, desired: HelmValues, manifest: string) {
 	const slots = [...manifest.matchAll(/^    agent-infra\.agora\.io\/template-publication-slot: "(p[1-5])"$/gmu)];
 	if (slots.length > 1) throw new Error("ambiguous rendered publication slot");
@@ -877,13 +884,8 @@ if (process.argv[1] === "-") {
 		const plan = action === "deploy"
 			? publicationPlanForRender(read(source), desired, readFileSync(argument!, "utf8"))
 			: publicationPlan(read(source), desired, action === "rollback");
-		if (action === "select" && argument) {
-			const selected = plan.find((item) => item.publicationId === argument);
-			if (!selected)
-				throw new Error(
-					"publication ID is not selected by the deployed Helm revision",
-				);
-			console.log(JSON.stringify([selected]));
+		if (action === "select") {
+			console.log(JSON.stringify(selectPublicationPlan(plan, argument)));
 		} else {
 			console.log(
 				JSON.stringify(
