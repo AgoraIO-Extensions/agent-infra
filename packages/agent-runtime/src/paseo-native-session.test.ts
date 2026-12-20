@@ -190,6 +190,8 @@ it.each([
 	"auto",
 	"unconfirmed",
 	"foreign-message",
+	"foreign-turn",
+	"cursor-gap",
 ])(
 	"confirms SDK compact only after its own manual event and model receipt (%s)",
 	async (mode) => {
@@ -236,6 +238,7 @@ it.each([
 								{
 									seqStart: 5,
 									seqEnd: 5,
+									turnId: "this-turn",
 									item: {
 										type: "user_message",
 										clientMessageId:
@@ -246,8 +249,10 @@ it.each([
 									},
 								},
 								{
-									seqStart: 6,
-									seqEnd: 6,
+									seqStart: mode === "cursor-gap" ? 7 : 6,
+									seqEnd: mode === "cursor-gap" ? 7 : 6,
+									turnId:
+										mode === "foreign-turn" ? "foreign-turn" : "this-turn",
 									item: {
 										type: "compaction",
 										status: "completed",
@@ -822,9 +827,128 @@ it("publishes the bound assistant prefix before terminal and only the remaining 
 	}
 });
 
-it.each([true, false])(
+it.each(["completed", "failed"] as const)(
+	"uses the current OpenCode review call instead of the successful parent terminal (%s)",
+	async (phase) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const nativeId = `paseo:${id}`;
+		const executionId = "review-execution";
+		const commands = [
+			{
+				name: "review",
+				kind: "command",
+				description: "Review",
+				argumentHint: "",
+			},
+		];
+		const catalog = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId,
+			configVersion: "test-config",
+			directory: { nativeId, commands },
+			openCodeReviewVersion: "1.19.6",
+			stdioCandidate: true,
+		});
+		let onEvent: (event: unknown) => void = () => {};
+		let submitted = false;
+		const confirmOpenCodeReview = vi.fn(async () => {});
+		const cursor = { epoch: "original", seq: 2 };
+		const rows = [
+			{ type: "user_message", clientMessageId: executionId, text: "/review" },
+			{
+				type: "tool_call",
+				status: phase,
+				callId: "current-call",
+				detail: { type: "sub_agent", childSessionId: "current-child" },
+				metadata: { sessionId: "current-child" },
+			},
+			{ type: "assistant_message", text: "Parent output" },
+		];
+		const native = await openPaseoNativeSession({
+			session: {
+				runtimeSessionRef: id,
+				nativeId,
+				executionId,
+				modelFact: () => ({ configVersion: "test-config" }),
+				update: vi.fn(),
+				openCodeReview: {
+					command: {
+						executionId,
+						nativeSessionRef: id,
+						capabilityId: catalog.capabilities[0]?.id,
+						capabilitySourceVersion: "1.19.6",
+						directoryRevision: catalog.revision,
+					},
+					authority: {
+						signal: new AbortController().signal,
+						assertCurrent: vi.fn(),
+						revalidate: vi.fn(),
+					},
+					onSubmit: vi.fn(),
+				},
+			},
+			model: "anthropic/fixture",
+			stdioCandidate: true,
+			confirmOpenCodeReview,
+			hasConfirmedModelTurn: () => true,
+			close: vi.fn(),
+			transport: {
+				refetchAgent: async () => true,
+				commands: async () => commands,
+				subscribe: async (_id: string, handler: (event: unknown) => void) => {
+					onEvent = handler;
+					return vi.fn();
+				},
+				send: async (
+					_id: string,
+					_message: string,
+					_text: string,
+					assertCurrent: () => void,
+				) => {
+					assertCurrent();
+					submitted = true;
+					onEvent({
+						event: { type: "turn_completed", turnId: "current-turn" },
+					});
+				},
+				timeline: async () => ({
+					epoch: cursor.epoch,
+					endCursor: cursor,
+					agent: { activeTurn: null, provider: "opencode" },
+					entries: submitted
+						? rows.map((item, index) => ({
+								seqStart: index + 3,
+								seqEnd: index + 3,
+								turnId: "current-turn",
+								item,
+							}))
+						: [],
+				}),
+			},
+		} as never);
+		try {
+			const response = await native.prompt("/review");
+			if (phase === "completed") {
+				expect(response.stopReason).toBe("stop");
+				expect(confirmOpenCodeReview).toHaveBeenCalledExactlyOnceWith(
+					id,
+					"current-call",
+					"current-child",
+				);
+			} else {
+				expect(response.stopReason).toBe("error");
+				expect(confirmOpenCodeReview).not.toHaveBeenCalled();
+			}
+		} finally {
+			await native.close();
+		}
+	},
+);
+
+it.each(["same-operation", "different-operation", "unexpected-model-request"])(
 	"Pi auto-compaction requires the confirmation immediately after this SDK message (%s)",
-	async (original) => {
+	async (scenario) => {
+		const original = scenario !== "different-operation";
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const msg = "execution-command";
 		const before = {
@@ -857,23 +981,34 @@ it.each([true, false])(
 				},
 			],
 		};
+		let unexpectedModelRequest = false;
 		const transport = {
 			ensureAgent: vi.fn(),
-			send: vi.fn(),
+			send: vi.fn(async () => {
+				unexpectedModelRequest = scenario === "unexpected-model-request";
+			}),
 			timeline: vi.fn().mockResolvedValueOnce(before).mockResolvedValue(after),
 		};
 		const native = await openPaseoNativeSession({
 			session: { runtimeSessionRef: id },
 			model: "configured/test",
 			transport,
+			beginModelFreeCommand: () => ({
+				assertNoAttempt: () => {
+					if (unexpectedModelRequest)
+						throw new Error("UNEXPECTED_MODEL_REQUEST");
+				},
+				end: vi.fn(),
+			}),
 			close: vi.fn(),
 		} as never);
 		const execute = () =>
 			native.setAutoCompaction!(false, msg, {
 				signal: new AbortController().signal,
 				assertCurrent: vi.fn(),
+				revalidate: vi.fn(),
 			});
-		if (original)
+		if (scenario === "same-operation")
 			await expect(execute()).resolves.toEqual({ stopReason: "stop" });
 		else await expect(execute()).rejects.toThrow();
 		expect(transport.send).toHaveBeenCalledTimes(1);

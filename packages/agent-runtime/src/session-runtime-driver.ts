@@ -164,6 +164,7 @@ export interface SessionRuntimeModelOption {
 }
 export interface SessionRuntimeDriverOptions {
 	readonly paseoCommandDiscovery?: boolean;
+	readonly paseoStdioCandidate?: boolean;
 	readonly openCodeReviewVersion?: string;
 	/** Shared workspace mount in dedicated Pi Pods. Driver journals stay in path. */
 	readonly workspaceRoot?: string;
@@ -354,7 +355,7 @@ export interface NativeSession {
 		executionId: string,
 		authority: Pick<
 			RuntimeNativeMetadataReadContextV1,
-			"assertCurrent" | "signal"
+			"assertCurrent" | "revalidate" | "signal"
 		>,
 		onSubmit?: () => void,
 	): Promise<{ stopReason: string }>;
@@ -649,6 +650,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					nativeSessionRef: read.nativeSessionRef,
 					nativeId: native.nativeId,
 					openCodeReviewVersion: options.openCodeReviewVersion,
+					stdioCandidate: options.paseoStdioCandidate,
 					autoCompactionVersion: native.setAutoCompaction
 						? options.nativeCommandSourceVersion
 						: undefined,
@@ -703,6 +705,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	createNativeSkillCommand(command: RuntimeNativeSkillCommandV1) {
+		if (this.options.paseoStdioCandidate) nativeSkillUnsupported();
 		this.handles
 			.get(command.nativeSessionRef)
 			?.native.assertUnambiguousSkill?.(command.capabilityName);
@@ -760,6 +763,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	resolveNativeSkillBinding(input: RuntimeNativeSkillBindingRequestV1) {
+		if (this.options.paseoStdioCandidate) nativeSkillUnsupported();
 		this.handles
 			.get(input.nativeSessionRef)
 			?.native.assertUnambiguousSkill?.(input.capabilityName);
@@ -3699,6 +3703,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			});
 		}
 		if (selector === "skills") {
+			if (this.options.paseoStdioCandidate) nativeMetadataUnsupported();
 			const directory = await this.discoverNativeSkills(nativeRead);
 			return projectNativeMetadataSkillsV1({
 				nativeSessionRef: read.nativeSessionRef,

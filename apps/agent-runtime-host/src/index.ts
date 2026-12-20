@@ -681,36 +681,6 @@ export async function assembleRuntimeHost(
 						}
 					: undefined,
 	);
-	if (environment.AGENT_INFRA_RUNTIME_CONNECTION_PROFILE !== undefined)
-		runtimeConfigurationInvalid();
-	let connectionConsumer = await readRuntimeConnectionConsumerProfile(
-		environment.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE,
-		environment.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION,
-	);
-	const installationRevision =
-		environment.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION;
-	const claudeSdk = binding === "claude" && paseoSdk;
-	const supportsProtectedStandardMcp =
-		(binding === "codex" &&
-			codexIsolationMode !== "container-boundary" &&
-			!darwinLocal) ||
-		(binding === "claude" && !paseoSdk) ||
-		(binding === "acp" &&
-			environment.AGENT_INFRA_RUNTIME_ACP_MCP_BRIDGE === "verified-v1" &&
-			supportsProtectedOpenCodeMcpTransport()) ||
-		(binding === "pi" &&
-			environment.AGENT_INFRA_RUNTIME_PI_MCP_BRIDGE === "verified-v1" &&
-			supportsProtectedPiMcpTransport());
-	if (
-		installationRevision !== undefined &&
-		((!supportsProtectedStandardMcp && !claudeSdk) ||
-			connectionConsumer?.status !== "available")
-	)
-		connectionConsumer = {
-			status: "unavailable",
-			schemaVersion: 1,
-			reason: "invalid",
-		};
 	const messagesConfiguration =
 		binding === "claude" ||
 		binding === "acp" ||
@@ -731,6 +701,54 @@ export async function assembleRuntimeHost(
 				})()
 			: undefined;
 	const activeConfiguration = configuration ?? messagesConfiguration;
+	const stdioCandidate =
+		configuration?.paseoStdioCandidate ??
+		(messagesConfiguration && "paseoStdioCandidate" in messagesConfiguration
+			? messagesConfiguration.paseoStdioCandidate
+			: undefined);
+	if (
+		stdioCandidate &&
+		(!paseoSdk ||
+			!sessionScope ||
+			stdioCandidate.provider !== runtimeDriverBinding?.template ||
+			!("sourceCommit" in stdioCandidate) ||
+			typeof stdioCandidate.sourceCommit !== "string" ||
+			!/^[a-f0-9]{40}$/.test(stdioCandidate.sourceCommit) ||
+			stdioCandidate.sourceCommit === "0".repeat(40))
+	)
+		runtimeConfigurationInvalid();
+	if (environment.AGENT_INFRA_RUNTIME_CONNECTION_PROFILE !== undefined)
+		runtimeConfigurationInvalid();
+	let connectionConsumer = await readRuntimeConnectionConsumerProfile(
+		environment.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE,
+		environment.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION,
+	);
+	const installationRevision =
+		environment.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION;
+	const claudeSdk = binding === "claude" && paseoSdk;
+	const supportsProtectedStandardMcp =
+		!stdioCandidate &&
+		((binding === "codex" &&
+			codexIsolationMode !== "container-boundary" &&
+			!darwinLocal) ||
+			(binding === "claude" && !paseoSdk) ||
+			(binding === "acp" &&
+				environment.AGENT_INFRA_RUNTIME_ACP_MCP_BRIDGE === "verified-v1" &&
+				supportsProtectedOpenCodeMcpTransport()) ||
+			(binding === "pi" &&
+				environment.AGENT_INFRA_RUNTIME_PI_MCP_BRIDGE === "verified-v1" &&
+				supportsProtectedPiMcpTransport()));
+	if (
+		stdioCandidate ||
+		(installationRevision !== undefined &&
+			((!supportsProtectedStandardMcp && !claudeSdk) ||
+				connectionConsumer?.status !== "available"))
+	)
+		connectionConsumer = {
+			status: "unavailable",
+			schemaVersion: 1,
+			reason: "invalid",
+		};
 	// Direct-driver conformance cannot enable capabilities on the SDK transport.
 	if (
 		paseoSdk &&
@@ -972,6 +990,7 @@ export async function assembleRuntimeHost(
 		});
 		await legacyMigration?.apply(store);
 		if (
+			!stdioCandidate &&
 			!claudeSdk &&
 			codexIsolationMode !== "container-boundary" &&
 			!darwinLocal
@@ -1258,6 +1277,9 @@ export async function assembleRuntimeHost(
 			sdkTemplate && messagesConfiguration
 				? await openPaseoRuntime(sdkTemplate, {
 						...messagesConfiguration,
+						...(stdioCandidate && {
+							stdioCandidate: { validUntil: stdioCandidate.validUntil },
+						}),
 						modelOptions: messagesRuntimeOptions ?? [],
 						authorizeInitialModelAction,
 						authorizeModelAction: authorizeExternalAction,
@@ -1316,8 +1338,9 @@ export async function assembleRuntimeHost(
 			return closingDriver;
 		};
 		await sessionExecutor?.assertCurrent();
-		const signedScope =
-			codexIsolationMode === "container-boundary"
+		const signedScope = stdioCandidate
+			? sessionScope
+			: codexIsolationMode === "container-boundary"
 				? environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE
 				: undefined;
 		const matchesRuntimeScope = (claims: {

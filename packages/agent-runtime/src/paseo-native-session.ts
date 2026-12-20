@@ -25,6 +25,8 @@ import { boundedRuntimeSkillRead } from "./skill-hub-directory.js";
 type SessionInput = {
 	session: NativeSessionOptions;
 	model: string;
+	stdioCandidate?: boolean;
+	confirmOpenCodeReview?: PaseoTransport["confirmOpenCodeReview"];
 	transport: Pick<
 		PaseoTransport,
 		| "ensureAgent"
@@ -41,6 +43,10 @@ type SessionInput = {
 	turnInterrupted?: Promise<void>;
 	beginModelExecution?: (compactSession?: NativeSessionOptions) => () => void;
 	assertModelIdle?: () => void;
+	beginModelFreeCommand?: () => {
+		assertNoAttempt(): void;
+		end(): void;
+	};
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
@@ -117,12 +123,15 @@ export async function openPaseoNativeSession({
 	session,
 	transport,
 	model,
+	stdioCandidate,
+	confirmOpenCodeReview,
 	hasConfirmedModelTurn,
 	close,
 	exited,
 	turnInterrupted,
 	beginModelExecution,
 	assertModelIdle,
+	beginModelFreeCommand,
 	compactProvider,
 	prepareSelection,
 	openCodeRead,
@@ -253,6 +262,7 @@ export async function openPaseoNativeSession({
 								configVersion: session.modelFact?.()?.configVersion ?? "",
 								directory: { nativeId, commands },
 								compactProvider,
+								stdioCandidate,
 								compactVersion: command.capabilitySourceVersion,
 							});
 							if (
@@ -324,6 +334,17 @@ export async function openPaseoNativeSession({
 									(row) => row.seqEnd > previous,
 								);
 								const [request, ...following] = rows;
+								if (
+									rows.some(
+										(row, index) =>
+											row.seqStart !==
+												(rows[index - 1]?.seqEnd ?? previous) + 1 ||
+											(row.turnId != null &&
+												request?.turnId != null &&
+												row.turnId !== request.turnId),
+									)
+								)
+									throw unknown();
 								// Paseo appends informational notices after a completed compaction.
 								const compactions = following.filter(
 									(row) =>
@@ -332,8 +353,7 @@ export async function openPaseoNativeSession({
 								);
 								if (
 									request &&
-									(request.seqStart !== previous + 1 ||
-										request.item.type !== "user_message" ||
+									(request.item.type !== "user_message" ||
 										request.item.clientMessageId !==
 											commandSession.executionId ||
 										request.item.text !== "/compact")
@@ -452,7 +472,11 @@ export async function openPaseoNativeSession({
 			const assertCurrent = () => {
 				signal.throwIfAborted();
 				authority.assertCurrent();
+				modelFree?.assertNoAttempt();
 			};
+			let modelFree:
+				| ReturnType<NonNullable<typeof beginModelFreeCommand>>
+				| undefined;
 			const text = enabled ? "/autocompact on" : "/autocompact off";
 			const confirmation = enabled
 				? "Auto-compaction enabled."
@@ -476,55 +500,62 @@ export async function openPaseoNativeSession({
 			)
 				throw unknown();
 			const previous = before.endCursor?.seq ?? 0;
-			await transport.send(id, messageId, text, () => {
-				assertCurrent();
-				onSubmit?.();
-			});
-			// Pi handles this command out of band. On the exclusive, idle daemon its
-			// two ungrouped rows must immediately follow the pre-submit cursor.
-			for (;;) {
-				assertCurrent();
-				const page = await transport.timeline(id, {
-					direction: "tail",
-					limit: 3,
+			await authority.revalidate();
+			assertCurrent();
+			modelFree = beginModelFreeCommand?.();
+			try {
+				await transport.send(id, messageId, text, () => {
+					assertCurrent();
+					onSubmit?.();
 				});
-				assertCurrent();
-				if (
-					page.epoch !== before.epoch ||
-					page.error ||
-					page.reset ||
-					page.staleCursor ||
-					page.gap ||
-					page.hasNewer ||
-					page.agent?.activeTurn !== null
-				)
-					throw unknown();
-				const rows = page.entries.filter((r) => r.seqEnd > previous);
-				const [request, result] = rows;
-				if (
-					rows.length > 2 ||
-					(request &&
-						(request.seqStart !== previous + 1 ||
-							request.seqEnd !== request.seqStart ||
-							request.turnId ||
-							request.item.type !== "user_message" ||
-							request.item.clientMessageId !== messageId ||
-							request.item.text !== text))
-				)
-					throw unknown();
-				if (result) {
+				// Pi handles this command out of band. On the exclusive, idle daemon its
+				// two ungrouped rows must immediately follow the pre-submit cursor.
+				for (;;) {
+					assertCurrent();
+					const page = await transport.timeline(id, {
+						direction: "tail",
+						limit: 3,
+					});
+					assertCurrent();
 					if (
-						!request ||
-						result.seqStart !== previous + 2 ||
-						result.seqEnd !== result.seqStart ||
-						result.turnId ||
-						result.item.type !== "assistant_message" ||
-						result.item.text !== confirmation
+						page.epoch !== before.epoch ||
+						page.error ||
+						page.reset ||
+						page.staleCursor ||
+						page.gap ||
+						page.hasNewer ||
+						page.agent?.activeTurn !== null
 					)
 						throw unknown();
-					return { stopReason: "stop" };
+					const rows = page.entries.filter((r) => r.seqEnd > previous);
+					const [request, result] = rows;
+					if (
+						rows.length > 2 ||
+						(request &&
+							(request.seqStart !== previous + 1 ||
+								request.seqEnd !== request.seqStart ||
+								request.turnId ||
+								request.item.type !== "user_message" ||
+								request.item.clientMessageId !== messageId ||
+								request.item.text !== text))
+					)
+						throw unknown();
+					if (result) {
+						if (
+							!request ||
+							result.seqStart !== previous + 2 ||
+							result.seqEnd !== result.seqStart ||
+							result.turnId ||
+							result.item.type !== "assistant_message" ||
+							result.item.text !== confirmation
+						)
+							throw unknown();
+						return { stopReason: "stop" };
+					}
+					await delay(150, undefined, { signal });
 				}
-				await delay(150, undefined, { signal });
+			} finally {
+				modelFree?.end();
 			}
 		},
 		async prompt(input) {
@@ -632,6 +663,7 @@ export async function openPaseoNativeSession({
 				});
 				signal.throwIfAborted();
 				const review = session.openCodeReview;
+				let beforeReview: { epoch: string; seq: number } | undefined;
 				if (reads) {
 					const rows = await transport.commands(
 						id,
@@ -666,6 +698,7 @@ export async function openPaseoNativeSession({
 						configVersion: session.modelFact?.()?.configVersion ?? "",
 						directory: { nativeId, commands },
 						openCodeReviewVersion: command.capabilitySourceVersion,
+						stdioCandidate,
 					});
 					if (
 						catalog.revision !== command.directoryRevision ||
@@ -674,6 +707,25 @@ export async function openPaseoNativeSession({
 						)
 					)
 						throw unknown();
+					if (stdioCandidate) {
+						const before = await transport.timeline(id, {
+							direction: "tail",
+							limit: 1,
+						});
+						if (
+							before.agent?.activeTurn !== null ||
+							!before.epoch ||
+							before.error ||
+							before.gap ||
+							before.reset ||
+							before.staleCursor ||
+							before.hasNewer ||
+							!before.endCursor ||
+							before.endCursor.epoch !== before.epoch
+						)
+							throw unknown();
+						beforeReview = before.endCursor;
+					}
 					await validate();
 				}
 				await transport.send(id, messageId, prompt, () => {
@@ -791,6 +843,40 @@ export async function openPaseoNativeSession({
 						published = answer;
 					}
 					if (status) {
+						if (beforeReview && review && status === "stop") {
+							const rows = page.entries.filter(
+								({ seqEnd }) => seqEnd > beforeReview.seq,
+							);
+							const calls = items.filter((item) => item.type === "tool_call");
+							const [call] = calls;
+							if (
+								page.epoch !== beforeReview.epoch ||
+								!rows.length ||
+								rows.some(
+									(row, index) =>
+										row.turnId !== turnId ||
+										row.seqStart !==
+											(rows[index - 1]?.seqEnd ?? beforeReview.seq) + 1,
+								) ||
+								calls.length !== 1 ||
+								!call ||
+								!confirmOpenCodeReview ||
+								(call.status !== "completed" && call.status !== "failed") ||
+								!call.callId ||
+								call.detail.type !== "sub_agent" ||
+								!call.detail.childSessionId ||
+								call.metadata?.sessionId !== call.detail.childSessionId
+							)
+								throw unknown();
+							if (call.status === "failed") return { stopReason: "error" };
+							await confirmOpenCodeReview(
+								id,
+								call.callId,
+								call.detail.childSessionId,
+							);
+							signal.throwIfAborted();
+							review.authority.assertCurrent();
+						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
 						if ((session.browser || finalAnswerFiles) && status === "stop") {

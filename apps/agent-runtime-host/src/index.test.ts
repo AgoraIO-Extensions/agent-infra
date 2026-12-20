@@ -499,6 +499,37 @@ describe("RuntimeHost environment assembly", () => {
 		},
 	);
 
+	it("fails closed when an explicitly selected stdio candidate lacks its image source", async () => {
+		const { values } = await sessionExecutorFixture();
+		delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+		delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+		delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+		values.AGENT_INFRA_RUNTIME_TRANSPORT = "paseo-sdk-pod";
+		values.AGENT_INFRA_RUNTIME_SESSION_SCOPE = "agent-a:conversation-a";
+		values.AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION =
+			sessionScopeAttestationV1(
+				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+				"agent-a:conversation-a",
+			);
+		const configuration = JSON.parse(
+			values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
+		);
+		values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
+			...configuration,
+			paseoStdioCandidate: {
+				provider: "codex",
+				sha256: "a".repeat(64),
+				validUntil: Date.now() + 60_000,
+			},
+		});
+
+		await expect(assembleRuntimeHost(values)).rejects.toThrow(
+			"RUNTIME_CONFIGURATION_INVALID",
+		);
+		expect(runtimeAssemblyMocks.openPaseoRuntime).not.toHaveBeenCalled();
+		expect(runtimeAssemblyMocks.openCodexRuntimeDriver).not.toHaveBeenCalled();
+	});
+
 	it("keeps the SDK Codex Agent validation Host read-only without a fabricated Session scope", async () => {
 		const { values } = await sessionExecutorFixture();
 		delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;

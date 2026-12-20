@@ -23,6 +23,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { verifyClaudeInstallation } from "./claude-installation.js";
+import { verifyCodexPilotInstallation } from "./codex-installation.js";
 import {
 	codexModelToolConfig,
 	codexSessionMemoryConfig,
@@ -53,6 +54,7 @@ const port = 37651;
 const level = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const requestSchema = z.strictObject({
 	sessionRef: z.uuid(),
+	stdioCandidate: z.literal(true).optional(),
 	model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/),
 	effort: level,
 	levels: z.array(level).min(1).max(5),
@@ -86,6 +88,11 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
+		(permit.stdioCandidate &&
+			template === "opencode" &&
+			(!permit.textOnly ||
+				permit.openCodeSkills ||
+				permit.openCodeWorkspaceRead)) ||
 		(permit.openCodeWorkspaceRead &&
 			(template !== "opencode" || !permit.openCodeSkills || permit.textOnly)) ||
 		(permit.codexSkills && (template !== "codex" || permit.textOnly)) ||
@@ -449,6 +456,7 @@ async function connectIdleCompanion() {
 }
 
 export async function openPiPodDaemon(input: {
+	stdioCandidate?: true;
 	textOnly?: boolean;
 	browser?: PiPaseoBrowserPermit;
 	codexSkills?: {
@@ -472,6 +480,7 @@ export async function openPiPodDaemon(input: {
 	const password = randomBytes(32).toString("base64url");
 	const permit = requestSchema.parse({
 		sessionRef: input.sessionRef,
+		...(input.stdioCandidate && { stdioCandidate: true }),
 		model: input.model,
 		effort: input.effort,
 		levels: input.levels,
@@ -820,6 +829,11 @@ export async function runPaseoPodCompanion(
 			await launch(permit, nonce, socket, ephemeral);
 		} finally {
 			if (ephemeral) await rm(ephemeral, { recursive: true, force: true });
+			if (permit.stdioCandidate && opencode)
+				await rm(join("/tmp", `opencode-state-${nonce}`), {
+					recursive: true,
+					force: true,
+				});
 			if (permit.openCodeWorkspaceRead)
 				await rm(join("/tmp", `opencode-${nonce}`), {
 					recursive: true,
@@ -842,9 +856,12 @@ export async function runPaseoPodCompanion(
 		const cwd = join(piPodPaths.workspaces, permit.sessionRef, "workspace");
 		if ((await realpath(cwd)) !== cwd) throw failure();
 		const [home, config, tmp, state] = await Promise.all(
-			["home", "config", "tmp", "paseo"].map((key) =>
-				directory(join(base, key)),
-			),
+			[
+				"home",
+				"config",
+				"tmp",
+				permit.stdioCandidate ? "paseo-stdio" : "paseo",
+			].map((key) => directory(join(base, key))),
 		);
 		if (!home || !config || !tmp || !state) throw failure();
 		const endpoint = `http://127.0.0.1:${permit.proxyPort}`;
@@ -902,6 +919,8 @@ export async function runPaseoPodCompanion(
 					: {}),
 			};
 		} else if (template === "codex") {
+			if (permit.stdioCandidate)
+				await verifyCodexPilotInstallation("workspace-summary-v1");
 			const selected = permit.codexSkills
 				? join(piPodPaths.codexSkills, nonce + ".codex-skills")
 				: undefined;
@@ -984,8 +1003,10 @@ export async function runPaseoPodCompanion(
 			const mutations = readRoot
 				? await directory(join("/tmp", `opencode-${nonce}`))
 				: undefined;
-			provider = "agent-infra-opencode";
-			command = [opencode.executable, "acp", "--cwd", cwd];
+			provider = permit.stdioCandidate ? "opencode" : "agent-infra-opencode";
+			command = permit.stdioCandidate
+				? [opencode.executable, "--pure"]
+				: [opencode.executable, "acp", "--cwd", cwd];
 			env = {
 				PATH: "/usr/bin:/bin",
 				HOME: "/opt/paseo/opencode-home",
@@ -1005,13 +1026,24 @@ export async function runPaseoPodCompanion(
 					: {}),
 				TMPDIR: tmp,
 				XDG_CONFIG_HOME: "/opt/paseo/opencode-config",
-				XDG_DATA_HOME: await directory(join(base, "data")),
-				XDG_CACHE_HOME: await directory(join(base, "cache")),
-				XDG_STATE_HOME: await directory(join(base, "state")),
+				XDG_DATA_HOME: await directory(
+					join(base, permit.stdioCandidate ? "stdio-data" : "data"),
+				),
+				XDG_CACHE_HOME: await directory(
+					join(base, permit.stdioCandidate ? "stdio-cache" : "cache"),
+				),
+				XDG_STATE_HOME: permit.stdioCandidate
+					? await directory(join("/tmp", `opencode-state-${nonce}`))
+					: await directory(join(base, "state")),
 				OPENCODE_DISABLE_PROJECT_CONFIG: "true",
 				OPENCODE_DISABLE_MODELS_FETCH: "true",
 				OPENCODE_DISABLE_AUTOUPDATE: "true",
 				OPENCODE_DISABLE_PRUNE: "true",
+				...(permit.stdioCandidate && {
+					OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+					OPENCODE_DISABLE_EXTERNAL_SKILLS: "true",
+					OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
+				}),
 				OPENCODE_CONFIG_CONTENT: JSON.stringify(
 					await openCodePodConfig(
 						permit,
@@ -1078,6 +1110,8 @@ export async function runPaseoPodCompanion(
 			native.child.stdin.write(
 				`${JSON.stringify({
 					provider,
+					...(permit.stdioCandidate && { stdioCandidate: true }),
+					...(provider === "opencode" && { workspace: cwd }),
 					...(claude
 						? {
 								model: permit.model,

@@ -99,3 +99,41 @@ test("OpenCode runs as the only enabled provider through Generic ACP", () => {
 		terminal: false, fs: { readTextFile: false, writeTextFile: false },
 	});
 });
+
+test("stdio candidates cannot start the legacy custom ACP provider", () => {
+	const binding = {
+		home: "/state",
+		socketPath: "/run/private/socket",
+		passwordHash: "hashed",
+		command: ["/opt/opencode/bin/opencode", "acp", "--cwd", "/session/workspace"],
+		provider: "agent-infra-opencode",
+		env: {},
+	};
+	assert.throws(() => privateDaemonConfig({ ...binding, stdioCandidate: true }), {
+		message: "RUNTIME_CONFIGURATION_INVALID",
+	});
+	assert.equal(
+		privateDaemonConfig(binding).providerOverrides["agent-infra-opencode"].extends,
+		"acp",
+	);
+});
+
+test("the named OpenCode candidate selects the isolated built-in only", () => {
+	const binding = {
+		home: "/state",
+		socketPath: "/run/private/socket",
+		passwordHash: "hashed",
+		stdioCandidate: true,
+		provider: "opencode",
+		command: ["/opt/opencode/bin/opencode", "--pure"],
+		env: { OPENCODE_SERVER_URL: "http://127.0.0.1:1000", OPENCODE_DISABLE_PROJECT_CONFIG: "true" },
+	};
+	const config = privateDaemonConfig(binding);
+	const selected = config.providerOverrides.opencode;
+	assert.equal(selected.extends, undefined);
+	assert.deepEqual(selected.command, binding.command);
+	assert.deepEqual(selected.env, { OPENCODE_DISABLE_PROJECT_CONFIG: "true" });
+	assert.deepEqual(Object.keys(config.providerOverrides).filter(id => config.providerOverrides[id].enabled), ["opencode"]);
+	assert.throws(() => privateDaemonConfig({ ...binding, stdioCandidate: undefined }));
+	assert.throws(() => privateDaemonConfig({ ...binding, command: [...binding.command, "acp"] }));
+});

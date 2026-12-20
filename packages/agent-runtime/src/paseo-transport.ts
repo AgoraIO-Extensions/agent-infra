@@ -27,6 +27,7 @@ type CodexThreadBinding = {
 
 export type PaseoTransportOptions = {
 	codexThread?: CodexThreadBinding;
+	stdioCandidate?: { validUntil: number };
 	thinkingOptionId?: string;
 	template: ProviderTemplate;
 	model: string;
@@ -82,6 +83,9 @@ export class PaseoTransport {
 	private readonly daemon;
 	private readonly codexThread: CodexThreadBinding | undefined;
 	private expectedThread: string | undefined;
+	private expectedNativeSession: string | undefined;
+	private readonly stdioCandidate;
+	private verifiedCandidate: Promise<void> | undefined;
 	private readonly api;
 	private readonly provider;
 	private readonly model;
@@ -98,16 +102,22 @@ export class PaseoTransport {
 		cwd,
 		password,
 		codexThread,
+		stdioCandidate,
 	}: PaseoTransportOptions) {
 		const endpoint = localEndpoint(url, socketPath);
 		if (
 			!Object.hasOwn(providers, template) ||
 			!model.trim() ||
-			!isAbsolute(cwd)
+			!isAbsolute(cwd) ||
+			(stdioCandidate && !socketPath)
 		) {
 			throw new PaseoTransportError("binding_mismatch");
 		}
-		this.provider = providers[template];
+		this.stdioCandidate = stdioCandidate;
+		this.provider =
+			this.stdioCandidate && template === "opencode"
+				? template
+				: providers[template];
 		this.codexThread = codexThread;
 		this.expectedThread = codexThread?.expected;
 		// A cold OpenCode ACP probe and agent creation each exceed 15s on ACK ECI.
@@ -136,6 +146,11 @@ export class PaseoTransport {
 
 	async probe() {
 		await this.connect();
+		if (
+			this.stdioCandidate &&
+			this.daemon.getLastServerInfoMessage()?.version !== "0.17.4"
+		)
+			return false;
 		const deadline = performance.now() + this.startupTimeoutMs;
 		while (performance.now() < deadline) {
 			const snapshot = await safe(
@@ -143,13 +158,21 @@ export class PaseoTransport {
 				"unavailable",
 				deadline - performance.now(),
 			);
-			const entry = snapshot.entries.find(
+			const selected = snapshot.entries.filter(
 				(entry) => entry.provider === this.provider,
 			);
+			const [entry] = selected;
 			if (
 				!entry ||
 				entry.enabled === false ||
-				(this.provider === providers.opencode && entry.source !== "custom")
+				(this.provider === providers.opencode && entry.source !== "custom") ||
+				(this.stdioCandidate &&
+					(selected.length !== 1 ||
+						entry.source !== "builtin" ||
+						entry.enabled !== true ||
+						snapshot.entries.some(
+							(other) => other !== entry && other.enabled !== false,
+						)))
 			)
 				return false;
 			if (entry.status !== "loading")
@@ -167,6 +190,29 @@ export class PaseoTransport {
 			await delay(Math.min(250, deadline - performance.now()));
 		}
 		return false;
+	}
+
+	private async verifyCandidateProvider() {
+		if (!this.stdioCandidate) return;
+		// A candidate client only connects to its private, non-reconnecting daemon.
+		this.verifiedCandidate ??= this.probe().then((ready) => {
+			if (!ready) throw new PaseoTransportError("unavailable");
+		});
+		await this.verifiedCandidate;
+	}
+
+	private assertCandidateNativeSession(agent: PaseoAgent) {
+		if (!this.stdioCandidate) return;
+		const persistence = agent.persistence;
+		if (
+			(persistence &&
+				(persistence.provider !== this.provider || !persistence.sessionId)) ||
+			(!persistence && storedAgent(agent)) ||
+			(this.expectedNativeSession !== undefined &&
+				persistence?.sessionId !== this.expectedNativeSession)
+		)
+			throw new PaseoTransportError("binding_mismatch");
+		this.expectedNativeSession ??= persistence?.sessionId;
 	}
 
 	private connect() {
@@ -214,6 +260,7 @@ export class PaseoTransport {
 			throw new PaseoTransportError("binding_mismatch");
 		}
 		this.assertCodexThread(agent);
+		this.assertCandidateNativeSession(agent);
 	}
 
 	private async adoptPersistedCodexThread(agent: PaseoAgent) {
@@ -232,6 +279,7 @@ export class PaseoTransport {
 		// The daemon also resolves human-readable prefixes. Only ask for exact IDs.
 		if (!z.uuid().safeParse(agentId).success)
 			throw new PaseoTransportError("binding_mismatch");
+		await this.verifyCandidateProvider();
 		await this.connect();
 		const result = await safe(() => this.api.agents.ref(agentId).refresh());
 		if (!result) {
@@ -245,6 +293,14 @@ export class PaseoTransport {
 	}
 
 	private assertEffectivePermissions(agent: PaseoAgent) {
+		if (
+			this.stdioCandidate &&
+			this.provider === "opencode" &&
+			(agent.currentModeId === "full-access" ||
+				agent.options?.auto_accept !== false ||
+				agent.options.permission !== "deny")
+		)
+			throw new PaseoTransportError("permission_conflict");
 		if (this.provider !== "codex") return;
 		// This companion starts the provider next to Paseo's writable control state.
 		// A retained SDK mode or explicit provider option must not elevate that process.
@@ -269,6 +325,7 @@ export class PaseoTransport {
 	async selectAgent(agentId: string) {
 		if (!z.uuid().safeParse(agentId).success)
 			throw new PaseoTransportError("binding_mismatch");
+		await this.verifyCandidateProvider();
 		await this.connect();
 		const handle = this.api.agents.ref(agentId);
 		const agent = (await safe(() => handle.refresh()))?.agent;
@@ -285,6 +342,7 @@ export class PaseoTransport {
 		)
 			throw new PaseoTransportError("binding_mismatch");
 		this.assertCodexThread(agent);
+		this.assertCandidateNativeSession(agent);
 		await this.adoptPersistedCodexThread(agent);
 		if (
 			this.provider === "codex" &&
@@ -293,29 +351,41 @@ export class PaseoTransport {
 		)
 			throw new PaseoTransportError("binding_mismatch");
 		this.assertEffectivePermissions(agent);
-		if (agent.model !== this.model)
+		if (agent.model !== this.model) {
+			this.assertCandidateCurrent();
 			await safe(() => this.daemon.setAgentModel(agentId, this.model));
+		}
 		if (
 			this.thinkingOptionId !== undefined &&
 			agent.thinkingOptionId !== this.thinkingOptionId
-		)
+		) {
+			this.assertCandidateCurrent();
 			await safe(() =>
 				this.daemon.setAgentThinkingOption(
 					agentId,
 					this.thinkingOptionId ?? null,
 				),
 			);
+		}
 		if (!(await this.refetchAgent(agentId)))
 			throw new PaseoTransportError("unavailable");
 	}
 
+	private assertCandidateCurrent() {
+		if (this.stdioCandidate && this.stdioCandidate.validUntil <= Date.now())
+			throw new PaseoTransportError("unavailable");
+	}
+
 	async ensureAgent(agentId: string) {
+		this.assertCandidateCurrent();
 		const existing = await this.fetchAgent(agentId);
 		if (existing) {
 			this.assertEffectivePermissions(existing);
 			return;
 		}
-		if (!(await this.probe())) throw new PaseoTransportError("unavailable");
+		if (!this.stdioCandidate && !(await this.probe()))
+			throw new PaseoTransportError("unavailable");
+		this.assertCandidateCurrent();
 		const handle = await safe(
 			() =>
 				this.api.agents.create({
@@ -325,6 +395,10 @@ export class PaseoTransport {
 					config: {
 						provider: `${this.provider}/${this.model}`,
 						thinkingOptionId: this.thinkingOptionId,
+						...(this.stdioCandidate &&
+							this.provider === "opencode" && {
+								options: { auto_accept: false, permission: "deny" },
+							}),
 					},
 				}),
 			"acceptance_unknown",
@@ -366,6 +440,7 @@ export class PaseoTransport {
 		signal?.throwIfAborted();
 		if (needsRestore && !(canResume?.() && agent.persistence?.sessionId))
 			throw new PaseoTransportError("unavailable");
+		this.assertCandidateCurrent();
 		this.assertEffectivePermissions(agent);
 		// Listing a persisted agent's commands starts its ACP process on the new daemon.
 		const result = await safe(
@@ -390,6 +465,7 @@ export class PaseoTransport {
 		const agent = await this.fetchAgent(agentId);
 		if (!agent) throw new PaseoTransportError("unavailable");
 		this.assertEffectivePermissions(agent);
+		this.assertCandidateCurrent();
 		assertCurrent?.();
 		await safe(
 			() =>
@@ -422,6 +498,63 @@ export class PaseoTransport {
 			await this.adoptPersistedCodexThread(result.agent);
 		}
 		return result;
+	}
+
+	async confirmOpenCodeReview(
+		agentId: string,
+		toolCallId: string,
+		childId: string,
+	) {
+		const agent = await this.fetchAgent(agentId);
+		if (
+			!this.stdioCandidate ||
+			this.provider !== "opencode" ||
+			!agent?.persistence?.sessionId ||
+			agent.persistence.sessionId === childId ||
+			!toolCallId ||
+			!childId
+		)
+			throw new PaseoTransportError("binding_mismatch");
+		this.assertEffectivePermissions(agent);
+		const result = await safe(() => this.daemon.listProviderSubagents(agentId));
+		const matching = result.subagents.filter((child) => child.id === childId);
+		const [child] = matching;
+		if (
+			result.error ||
+			result.parentAgentId !== agentId ||
+			matching.length !== 1 ||
+			!child ||
+			child.parentAgentId !== agentId ||
+			child.parentSubagentId != null ||
+			child.provider !== this.provider ||
+			child.status !== "completed" ||
+			child.toolCallId !== toolCallId
+		)
+			throw new PaseoTransportError("binding_mismatch");
+		const timeline = await safe(() =>
+			this.daemon.fetchProviderSubagentTimeline(agentId, childId, {
+				direction: "tail",
+				limit: 50,
+			}),
+		);
+		const [request, ...after] = timeline.rows;
+		if (
+			timeline.error ||
+			timeline.parentAgentId !== agentId ||
+			timeline.subagentId !== childId ||
+			timeline.provider !== this.provider ||
+			!timeline.epoch ||
+			timeline.gap ||
+			timeline.reset ||
+			timeline.staleCursor ||
+			timeline.hasOlder ||
+			timeline.hasNewer ||
+			request?.item.type !== "user_message" ||
+			!after.some(
+				({ item }) => item.type === "assistant_message" && item.text.trim(),
+			)
+		)
+			throw new PaseoTransportError("acceptance_unknown");
 	}
 
 	async respondToPermission(

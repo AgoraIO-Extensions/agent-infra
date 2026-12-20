@@ -406,6 +406,7 @@ async function driver(
 		modelOptions?: SessionRuntimeDriverOptions["modelOptions"];
 		supportsAttachments?: boolean;
 		paseoCommandDiscovery?: boolean;
+		paseoStdioCandidate?: boolean;
 		openCodeReviewVersion?: string;
 		attachmentsNegotiated?: () => boolean;
 		skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
@@ -428,6 +429,7 @@ async function driver(
 			},
 		],
 		workspaceRoot: options.workspaceRoot,
+		paseoStdioCandidate: options.paseoStdioCandidate,
 		workspaceAttachments: !!options.workspaceRoot,
 		supportsAttachments: options.supportsAttachments ?? true,
 		...(options.attachmentsNegotiated
@@ -676,70 +678,81 @@ it.each(["missing", "ambiguous", "completed"] as const)(
 	},
 );
 
-it("builds the bounded Pi native Skill command from the mounted directory", async () => {
-	const path = await mkdtemp(join(tmpdir(), "session-native-skill-command-"));
-	const skillDirectory: RuntimeFilesystemSkillDirectoryV1 = {
-		generationId: "a".repeat(64),
-		findSkills: () => [
+it.each([true, false])(
+	"admits the mounted Pi Skill only on the original Driver path (candidate=%s)",
+	async (paseoStdioCandidate) => {
+		const path = await mkdtemp(join(tmpdir(), "session-native-skill-command-"));
+		const skillDirectory: RuntimeFilesystemSkillDirectoryV1 = {
+			generationId: "a".repeat(64),
+			findSkills: () => [
+				{
+					schemaVersion: 1,
+					name: "workspace-summary",
+					version: "1.0.0",
+					packageDigest: "b".repeat(64),
+					manifestDigest: "c".repeat(64),
+					targetPath: ".agents/skills/workspace-summary",
+					readOnly: true,
+				},
+			],
+			readSkill: async () => new Uint8Array(),
+		};
+		const runtime = await driver(
+			path,
+			async () => ({
+				nativeId: "native-a",
+				select: async () => {},
+				prompt: async () => ({ stopReason: "completed" }),
+				cancel: async () => {},
+				close: async () => {},
+			}),
 			{
+				skillDirectory,
+				paseoStdioCandidate,
+				nativeSkillPrompt: (name, parameters) => `/skill:${name} ${parameters}`,
+			},
+		);
+		try {
+			const selection = {
 				schemaVersion: 1,
-				name: "workspace-summary",
-				version: "1.0.0",
+				kind: "native-capability",
+				operationId: "execution-a",
+				agentId: "agent-a",
+				conversationId: "conversation-a",
+				executionId: "execution-a",
+				turnId: "turn-a",
+				sessionGeneration: 1,
+				nativeSessionRef: "native-a",
+				capabilityId: "d".repeat(64),
+				directoryRevision: "e".repeat(64),
 				packageDigest: "b".repeat(64),
 				manifestDigest: "c".repeat(64),
-				targetPath: ".agents/skills/workspace-summary",
-				readOnly: true,
-			},
-		],
-		readSkill: async () => new Uint8Array(),
-	};
-	const runtime = await driver(
-		path,
-		async () => ({
-			nativeId: "native-a",
-			select: async () => {},
-			prompt: async () => ({ stopReason: "completed" }),
-			cancel: async () => {},
-			close: async () => {},
-		}),
-		{
-			skillDirectory,
-			nativeSkillPrompt: (name, parameters) => `/skill:${name} ${parameters}`,
-		},
-	);
-	try {
-		const command = runtime.createNativeSkillCommand({
-			schemaVersion: 1,
-			kind: "native-capability",
-			operationId: "execution-a",
-			agentId: "agent-a",
-			conversationId: "conversation-a",
-			executionId: "execution-a",
-			turnId: "turn-a",
-			sessionGeneration: 1,
-			nativeSessionRef: "native-a",
-			capabilityId: "d".repeat(64),
-			directoryRevision: "e".repeat(64),
-			packageDigest: "b".repeat(64),
-			manifestDigest: "c".repeat(64),
-			parameters: "summarize files",
-			parametersDigest: "f".repeat(64),
-			capabilityName: "workspace-summary",
-			capabilitySourceVersion: "1.0.0",
-		} satisfies RuntimeNativeSkillCommandV1);
-		expect(command).toMatchObject({
-			kind: "submit-turn",
-			operationId: "execution-a",
-			input: {
-				text: "/skill:workspace-summary summarize files",
-				attachments: [],
-			},
-		});
-	} finally {
-		await runtime.close();
-		await rm(path, { recursive: true, force: true });
-	}
-});
+				parameters: "summarize files",
+				parametersDigest: "f".repeat(64),
+				capabilityName: "workspace-summary",
+				capabilitySourceVersion: "1.0.0",
+			} satisfies RuntimeNativeSkillCommandV1;
+			const invoke = () => runtime.createNativeSkillCommand(selection);
+			if (paseoStdioCandidate) {
+				expect(invoke).toThrow();
+				expect(() => runtime.resolveNativeSkillBinding(selection)).toThrow();
+				return;
+			}
+			const command = invoke();
+			expect(command).toMatchObject({
+				kind: "submit-turn",
+				operationId: "execution-a",
+				input: {
+					text: "/skill:workspace-summary summarize files",
+					attachments: [],
+				},
+			});
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("reads a discovery-only directory on the original handle before projecting callable commands", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-discovery-only-"));

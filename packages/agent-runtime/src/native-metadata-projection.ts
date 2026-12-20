@@ -372,12 +372,17 @@ export function projectDiscoveredPaseoCommands(input: {
 	compactVersion?: string;
 	compactProvider?: "claude";
 	openCodeReviewVersion?: string;
+	stdioCandidate?: boolean;
 }): NativeMetadataCommandsProjectionV2 {
 	const directory = commandDirectory(input.directory);
 	if (directory.nativeId !== input.nativeId) invalid();
 	const discoveredCommands = directory.commands
 		.map(record)
-		.filter((row) => row.kind !== "skill")
+		.filter((row) =>
+			input.stdioCandidate
+				? row.kind === "command" && row.name !== "goal"
+				: row.kind !== "skill",
+		)
 		.map((row) => ({
 			name: boundedText(row.name, 128),
 			description: boundedText(row.description, maxDescription, true),
@@ -403,6 +408,7 @@ export function projectDiscoveredPaseoCommands(input: {
 		input.compactVersion,
 		...(review ? [input.openCodeReviewVersion] : []),
 		...(input.compactProvider ? [input.compactProvider] : []),
+		...(input.stdioCandidate ? ["paseo-stdio"] : []),
 	]);
 	return NativeMetadataCommandsProjectionV2Schema.parse({
 		schemaVersion: 1,
@@ -425,7 +431,10 @@ export function projectDiscoveredPaseoCommands(input: {
 						name: callable.name,
 						description: callable.description,
 						source: review
-							? { name: "acp", version: input.openCodeReviewVersion }
+							? {
+									name: input.stdioCandidate ? "opencode" : "acp",
+									version: input.openCodeReviewVersion,
+								}
 							: {
 									name: input.compactVersion ? compactProvider : "pi",
 									version: input.compactVersion ?? input.autoCompactionVersion,

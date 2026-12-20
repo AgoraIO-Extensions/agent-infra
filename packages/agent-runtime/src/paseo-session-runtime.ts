@@ -35,7 +35,9 @@ type PreparedSession = {
 			NativeOptions,
 			| "assertModelIdle"
 			| "beginModelExecution"
+			| "beginModelFreeCommand"
 			| "compactProvider"
+			| "confirmOpenCodeReview"
 			| "finalAnswerFiles"
 			| "openCodeRead"
 			| "piWorkspaceRead"
@@ -64,6 +66,7 @@ export type PaseoDriverProfile = Omit<
 export function openPaseoSessionDriver(
 	template: ProviderTemplate,
 	profile: PaseoDriverProfile,
+	stdioCandidate?: { validUntil: number },
 ) {
 	const {
 		prepareSession,
@@ -79,6 +82,7 @@ export function openPaseoSessionDriver(
 		...options,
 		workspaceRoot: piPodPaths.workspaces,
 		paseoCommandDiscovery: true,
+		paseoStdioCandidate: stdioCandidate !== undefined,
 		// The companion binds the SDK process tree to the Host connection.
 		retireSession: retireOriginalNativeSession ?? (async () => {}),
 		completionStatus: (reason) => {
@@ -90,7 +94,7 @@ export function openPaseoSessionDriver(
 		},
 		openSession: async (session) => {
 			if (session.nativeId && !session.nativeId.startsWith("paseo:")) {
-				if (openOriginalNativeSession)
+				if (!stdioCandidate && openOriginalNativeSession)
 					return openOriginalNativeSession(session);
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 			}
@@ -159,12 +163,14 @@ export function openPaseoSessionDriver(
 				});
 				daemon = await openPiPodDaemon({
 					...prepared.permit,
+					...(stdioCandidate && { stdioCandidate: true }),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
 				const { PaseoTransport } = await import("./paseo-transport.js");
 				transport = new PaseoTransport({
 					template,
+					stdioCandidate,
 					model: prepared.model,
 					cwd: session.cwd,
 					thinkingOptionId: session.selection.reasoningLevel,
@@ -177,6 +183,7 @@ export function openPaseoSessionDriver(
 					session: { ...session, markUnknown: () => markUnknown(session) },
 					model: prepared.model,
 					transport,
+					stdioCandidate: stdioCandidate !== undefined,
 					close,
 					exited:
 						template === "codex"

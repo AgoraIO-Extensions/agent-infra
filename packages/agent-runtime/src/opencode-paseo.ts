@@ -27,7 +27,7 @@ import {
 } from "./pi-paseo-browser.js";
 
 export async function configurePaseoOpenCode(
-	options: OpenCodeRuntimeOptions,
+	options: OpenCodeRuntimeOptions & { stdioCandidate?: { validUntil: number } },
 ): Promise<PaseoDriverProfile> {
 	await validateInstalledOpenCodeRuntime(options);
 	const authorize = options.authorizeModelAction;
@@ -42,7 +42,9 @@ export async function configurePaseoOpenCode(
 		defaultModelOptionId: options.defaultModelOptionId,
 		defaultReasoningLevel: options.defaultReasoningLevel,
 		cursorPrefix: "acp",
-		browserCapability: options.browserCapability,
+		...(!options.stdioCandidate && {
+			browserCapability: options.browserCapability,
+		}),
 		openCodeReviewVersion: OPENCODE_NATIVE_PROVENANCE.nativeVersion,
 		nativeCommandSourceVersion: OPENCODE_NATIVE_PROVENANCE.nativeVersion,
 		authorizeModelAction: authorize,
@@ -52,6 +54,7 @@ export async function configurePaseoOpenCode(
 			reasoningLevels: option.reasoningLevels,
 		})),
 		supportsInput: (input, _nativeId, browser) =>
+			!(options.stdioCandidate && browser) &&
 			paseoMessagesSupportsInput(input, browser, options.browserCapability),
 		prepareSession: async (session, startup) => {
 			const option = options.modelOptions.find(
@@ -63,7 +66,7 @@ export async function configurePaseoOpenCode(
 			const scope = ref && `${ref.agentId}:${ref.conversationId}`;
 			const workspaceScope = options.workspaceScope ?? project?.scope;
 			const deployment =
-				project && scope
+				!options.stdioCandidate && project && scope
 					? await openOpenCodeDeploymentSkills({
 							scope: project.scope,
 							sessionScope: scope,
@@ -72,7 +75,8 @@ export async function configurePaseoOpenCode(
 						})
 					: undefined;
 			const workspaceRead = Boolean(
-				workspaceScope &&
+				!options.stdioCandidate &&
+					workspaceScope &&
 					workspaceScope === scope &&
 					ref?.executionId === session.executionId &&
 					session.executionId &&
@@ -109,11 +113,13 @@ export async function configurePaseoOpenCode(
 						)
 					: undefined;
 			const todo =
-				session.ordinaryTurn && session.recordOperationFact
+				!options.stdioCandidate &&
+				session.ordinaryTurn &&
+				session.recordOperationFact
 					? { recordOperationFact: session.recordOperationFact }
 					: undefined;
 			const browser =
-				session.browser && session.ordinaryTurn
+				!options.stdioCandidate && session.browser && session.ordinaryTurn
 					? await openPiPaseoBrowser(
 							session,
 							() =>
@@ -187,6 +193,10 @@ export async function configurePaseoOpenCode(
 				},
 				nativeOptions: (transport, daemon) => ({
 					finalAnswerFiles: true,
+					...(options.stdioCandidate && {
+						confirmOpenCodeReview:
+							transport.confirmOpenCodeReview.bind(transport),
+					}),
 					...(reads || todo
 						? {
 								openCodeRead: {

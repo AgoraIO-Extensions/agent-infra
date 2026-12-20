@@ -17,6 +17,7 @@ import {
 type PaseoRuntimeOptions = PaseoPiRuntimeOptions &
 	Pick<PaseoCodexRuntimeOptions, "textOnly" | "authorizeModelAction"> & {
 		readonly executable?: string;
+		readonly stdioCandidate?: { validUntil: number };
 		readonly workspaceScope?: string;
 	};
 
@@ -42,5 +43,9 @@ export async function openPaseoRuntime(
 	options: PaseoRuntimeOptions,
 ) {
 	assertRegisteredProvider(template, "paseo-sdk-pod");
-	return openPaseoSessionDriver(template, await profiles[template](options));
+	return openPaseoSessionDriver(
+		template,
+		await profiles[template](options),
+		options.stdioCandidate,
+	);
 }

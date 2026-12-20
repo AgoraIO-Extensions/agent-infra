@@ -39,6 +39,12 @@ async function sdkServer(
 	template: "pi" | "codex" | "opencode" | "claude",
 	beforeReply?: (requestType: string) => void | Promise<void>,
 	expectedModel = options.model,
+	candidate?: {
+		source: "builtin" | "custom";
+		anotherProviderEnabled?: boolean;
+		version?: string;
+		review?: "matching" | "failed" | "foreign-call" | "missing-output";
+	},
 ) {
 	const http = createServer();
 	const server = new WebSocketServer({ server: http });
@@ -57,9 +63,13 @@ async function sdkServer(
 			socketPath,
 			thinkingOptionId: "high",
 			codexThread,
+			...(candidate
+				? { stdioCandidate: { validUntil: Date.now() + 60_000 } }
+				: {}),
 		});
 	const requests: Record<string, unknown>[] = [];
-	const provider = template === "opencode" ? "agent-infra-opencode" : template;
+	const provider =
+		template === "opencode" && !candidate ? "agent-infra-opencode" : template;
 	const agent = {
 		id: "",
 		provider,
@@ -106,10 +116,17 @@ async function sdkServer(
 				return reply("status", {
 					status: "server_info",
 					serverId: "fixture",
+					...(candidate ? { version: candidate.version ?? "0.17.4" } : {}),
 					features: {
 						ownedSubscriptions: true,
 						creationLifecycle: true,
 						providersSnapshot: true,
+						...(candidate
+							? {
+									providerOptionControls: true,
+									projectedSubagentTimeline: true,
+								}
+							: {}),
 					},
 				});
 			if (frame.type === "ping")
@@ -140,10 +157,23 @@ async function sdkServer(
 						entries: [
 							{
 								provider,
-								source: template === "opencode" ? "custom" : "builtin",
+								source:
+									candidate?.source ??
+									(template === "opencode" ? "custom" : "builtin"),
+								enabled: true,
 								status: snapshots++ === 0 ? "loading" : "ready",
 								models: [{ provider, id: expectedModel, label: "model" }],
 							},
+							...(candidate?.anotherProviderEnabled
+								? [
+										{
+											provider: "pi",
+											source: "builtin",
+											enabled: true,
+											status: "unavailable",
+										},
+									]
+								: []),
 						],
 					});
 				case "fetch_agent_request":
@@ -155,6 +185,8 @@ async function sdkServer(
 				case "agent.create.request":
 					agent.id = msg.agentId;
 					agent.cwd = msg.config.cwd;
+					if (candidate && msg.config.providerOptions)
+						agent.options = msg.config.providerOptions;
 					return reply("agent.create.response", { ...payload, agent });
 				case "fetch_agent_timeline_request": {
 					if (!current) return socket.terminate();
@@ -202,6 +234,64 @@ async function sdkServer(
 						...payload,
 						commands: [
 							{ name: "help", description: "Help", argumentHint: "[topic]" },
+						],
+					});
+				case "agent.provider_subagents.list.request":
+					return reply("agent.provider_subagents.list.response", {
+						requestId: msg.requestId,
+						parentAgentId: msg.parentAgentId,
+						error: null,
+						subagents: [
+							{
+								id: "review-child",
+								parentAgentId: msg.parentAgentId,
+								parentSubagentId: null,
+								provider,
+								title: null,
+								description: null,
+								status: "completed",
+								createdAt: agent.createdAt,
+								updatedAt: agent.updatedAt,
+								toolCallId:
+									candidate?.review === "foreign-call"
+										? "earlier-call"
+										: "review-call",
+							},
+						],
+					});
+				case "agent.provider_subagents.timeline.get.request":
+					return reply("agent.provider_subagents.timeline.get.response", {
+						requestId: msg.requestId,
+						parentAgentId: msg.parentAgentId,
+						subagentId: msg.subagentId,
+						provider,
+						direction: "tail",
+						epoch: "review-epoch",
+						reset: false,
+						staleCursor: false,
+						gap: false,
+						window: { minSeq: 1, maxSeq: 2, nextSeq: 3 },
+						hasOlder: false,
+						hasNewer: false,
+						error: null,
+						rows: [
+							{
+								seq: 1,
+								timestamp: agent.updatedAt,
+								item: { type: "user_message", text: "Current child operation" },
+							},
+							...(candidate?.review === "matching"
+								? [
+										{
+											seq: 2,
+											timestamp: agent.updatedAt,
+											item: {
+												type: "assistant_message",
+												text: "This review's result",
+											},
+										},
+									]
+								: []),
 						],
 					});
 				case "set_agent_model_request":
@@ -264,6 +354,82 @@ async function sdkServer(
 		},
 	};
 }
+
+it.each([
+	{ source: "builtin" as const, allowed: true },
+	{ source: "custom" as const, allowed: false },
+	{ source: "builtin" as const, version: "0.17.3", allowed: false },
+	{ source: "builtin" as const, anotherProviderEnabled: true, allowed: false },
+])(
+	"uses only the candidate OpenCode built-in in the original SDK session (%j)",
+	async ({ allowed, ...candidate }) => {
+		const server = await sdkServer(
+			"opencode",
+			undefined,
+			options.model,
+			candidate,
+		);
+		const transport = server.connect();
+		const agentId = randomUUID();
+		try {
+			if (!allowed) {
+				await expect(transport.ensureAgent(agentId)).rejects.toThrow(
+					"unavailable",
+				);
+				expect(server.agent.id).toBe("");
+				return;
+			}
+			await transport.ensureAgent(agentId);
+			await expect(transport.commands(agentId)).resolves.toHaveLength(1);
+			server.agent.persistence = {
+				provider: "opencode",
+				sessionId: "original-native",
+			};
+			await expect(transport.refetchAgent(agentId)).resolves.toBe(true);
+			server.agent.persistence.sessionId = "another-native";
+			await expect(
+				transport.send(agentId, messageId, "new turn"),
+			).rejects.toThrow("binding_mismatch");
+			expect(
+				server.requests.some(
+					(request) => request.type === "send_agent_message_request",
+				),
+			).toBe(false);
+		} finally {
+			await transport.close();
+			server.close();
+		}
+	},
+);
+
+it.each(["matching", "failed", "foreign-call", "missing-output"] as const)(
+	"requires this OpenCode review's child association, completion and output (%s)",
+	async (review) => {
+		const server = await sdkServer("opencode", undefined, options.model, {
+			source: "builtin",
+			review,
+		});
+		const transport = server.connect();
+		const id = randomUUID();
+		try {
+			await transport.ensureAgent(id);
+			server.agent.persistence = {
+				provider: "opencode",
+				sessionId: "original-native",
+			};
+			const result = transport.confirmOpenCodeReview(
+				id,
+				"review-call",
+				"review-child",
+			);
+			if (review === "matching") await expect(result).resolves.toBeUndefined();
+			else await expect(result).rejects.toThrow();
+		} finally {
+			await transport.close();
+			server.close();
+		}
+	},
+);
 
 it("waits for cold ACP restoration when verifying a command on the original OpenCode agent", async () => {
 	const listing = Promise.withResolvers<void>();
