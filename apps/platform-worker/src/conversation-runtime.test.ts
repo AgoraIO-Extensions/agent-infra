@@ -1448,7 +1448,9 @@ it.each([
 										},
 									],
 					);
-					const stream = h.runtime.runtimeHost.events(request, signal);
+					const stream = h.runtime.runtimeHost
+						.events(request, signal)
+						[Symbol.asyncIterator]();
 					try {
 						const page = await stream.next();
 						expect(page.done).toBe(false);
