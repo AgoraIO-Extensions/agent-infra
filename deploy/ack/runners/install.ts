@@ -33,7 +33,7 @@ function atom(value: unknown): value is string {
 async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
 	const access = accessCommands.get(command ?? "");
-	assert(command === "production-history" || access, invalidArguments);
+	assert(command === "production-history" || command === "status" || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -60,6 +60,7 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 		lane.requireUnchanged();
 		requireUnchanged();
 	});
+	let report: string | undefined;
 	try {
 		const uid = await io.kubectl(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]);
 		assert(uid.status === 0 && uid.stdout.replace(/\r?\n$/u, "") === clusterUid, invalidTarget);
@@ -73,7 +74,15 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 			(identity.status.userInfo.groups === undefined || (Array.isArray(identity.status.userInfo.groups) &&
 				identity.status.userInfo.groups.every(atom) && !identity.status.userInfo.groups.includes("system:unauthenticated"))),
 		invalidIdentity);
-		if (access) {
+		if (command === "status") {
+			const { releases, objects, secrets } = await io.readStatus(clusterUid);
+			const tables = [...releases, ...objects].map(({ output }) => output);
+			const keys = secrets.map(secret => {
+				const detail = secret.state === "present" ? secret.keys.join(" ") : secret.state;
+				return `${secret.namespace}/${secret.name}: ${detail}\n`;
+			});
+			report = [...tables, ...keys].join("");
+		} else if (access) {
 			await access({ cluster: { kubeSystemUid: clusterUid } }, {
 				kubectl([timeout, ...args], input) {
 					// The access step declares this timeout; the bound client already sets it.
@@ -86,6 +95,7 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 		await io.close();
 	}
 	signal.throwIfAborted();
+	return report;
 }
 
 if (import.meta.main) {
@@ -94,10 +104,12 @@ if (import.meta.main) {
 	const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
 	for (const name of signals) process.on(name, abort);
 	let failure: string | undefined;
+	let report: string | undefined;
 	try {
-		await install(process.argv.slice(2), process.env, controller.signal);
+		report = await install(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
-		failure = error instanceof Error && /^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS)_[A-Z_]+$/u.test(error.message)
+		failure = error instanceof Error && (error.message === "RUNNER_CLUSTER_UID_INVALID" ||
+			/^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS|STATUS)_[A-Z_]+$/u.test(error.message))
 			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
 		// Keep signal handlers active while events queued during synchronous cleanup are delivered.
@@ -106,6 +118,8 @@ if (import.meta.main) {
 		if (failure) {
 			console.error(failure);
 			process.exitCode = 1;
+		} else if (report !== undefined) {
+			process.stdout.write(report);
 		}
 		for (const name of signals) process.removeListener(name, abort);
 	}
