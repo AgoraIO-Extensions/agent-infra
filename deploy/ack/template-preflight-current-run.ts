@@ -1,5 +1,7 @@
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { resourceQuantityEqualsV1, workloadControlResourcesEqualV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { unknownReleaseFailureCode } from "./retained-capacity.ts";
 import { adoptCurrentTemplatePreflight } from "./template-preflight-adoption.ts";
 import { admitTemplatePreflightImages, type TemplatePreflightCacheReads } from "./template-preflight-cache.ts";
 import { runCurrentTemplatePreflight } from "./template-preflight-current.ts";
@@ -36,7 +38,7 @@ type Selected = Omit<Checks, "app" | "compute" | "templatesManifest" | "sdkCapac
 
 const cleanupFailed = "PREFLIGHT_RUN_CLEANUP_FAILED";
 const orchestrationErrors = new Set([
-	"ACK_TEMPLATE_PREFLIGHT_FAILED", "CAPACITY_EVIDENCE_CONFLICT", "CAPACITY_EVIDENCE_HASH_INVALID",
+	unknownReleaseFailureCode, "ACK_TEMPLATE_PREFLIGHT_FAILED", "CAPACITY_EVIDENCE_CONFLICT", "CAPACITY_EVIDENCE_HASH_INVALID",
 	"CAPACITY_PROFILES_INVALID", "DEPLOYMENT_JSON_INVALID", "PREFLIGHT_ADOPTION_ARCHIVE_FAILED",
 	"PREFLIGHT_ADOPTION_ARCHIVE_RECOVERY_REQUIRED", "PREFLIGHT_ADOPTION_EVIDENCE_FAILED", "PREFLIGHT_ADOPTION_HANDOFF_MISMATCH",
 	"PREFLIGHT_CANDIDATE_JOB_DRIFT", "PREFLIGHT_CAPACITY_DECLARATION_INVALID", "PREFLIGHT_CAPACITY_POLICY_DRIFT",
@@ -56,6 +58,32 @@ function primaryFailure(error: unknown) {
 	return new Error("PREFLIGHT_CURRENT_RUN_FAILED");
 }
 
+type Policy = Job["policy"];
+type Declaration = Pick<Policy, "resourceProfileRef" | "resources" | "storageSize" |
+	"storageClassName" | "codexSessionExecutor" | "workspaceSnapshotEgress">;
+
+function matchesCapacity(policy: Policy, declaration: Declaration, session?: "eci" | "acs") {
+	const { storageSize } = declaration;
+	const placement = session === "acs" ? { architecture: "amd64", compute: "acs" } : undefined;
+	return policy.resourceProfileRef === declaration.resourceProfileRef &&
+		workloadControlResourcesEqualV1(policy.resources, declaration.resources) &&
+		(policy.storageSize === undefined && storageSize === undefined || resourceQuantityEqualsV1(policy.storageSize, storageSize)) &&
+		policy.storageClassName === declaration.storageClassName &&
+		isDeepStrictEqual(policy.codexSessionExecutor, declaration.codexSessionExecutor) &&
+		isDeepStrictEqual(policy.workspaceSnapshotEgress, declaration.workspaceSnapshotEgress) &&
+		isDeepStrictEqual(policy.sessionRuntimePlacement, placement);
+}
+
+function confirmDeclaredCapacity(input: Selected, capacity: Declaration, plan: Selected["plan"], policy: Policy, namespace: string) {
+	try {
+		const compute = input.app.renderedCodexAcsPlacementV1(input.rendered, namespace);
+		if (isDeepStrictEqual(compute, plan.compute) &&
+			matchesCapacity(input.policy, capacity, compute?.session) && matchesCapacity(policy, capacity, compute?.session) &&
+			plan.current.every(target => matchesCapacity(target.policy, capacity, (target.compute ?? compute)?.session))) return;
+	} catch { /* Selected App errors stay private at the capacity binding boundary. */ }
+	throw new Error("PREFLIGHT_CAPACITY_POLICY_DRIFT");
+}
+
 /** Run the ordinary measurement selected by the existing policy and protected execution lease. */
 export async function runProductionCurrentPreflight(input: { selected: false } | Selected) {
 	if (!input.selected) return { status: "skipped" as const };
@@ -69,11 +97,14 @@ export async function runProductionCurrentPreflight(input: { selected: false } |
 		env.AGENT_INFRA_RELAY_KEY_FILE !== checked.relayKeyFile)
 		throw new Error("PREFLIGHT_PROTECTED_APP_DRIFT");
 
-	if (!input.plan?.current.length) throw new Error("PREFLIGHT_TEMPLATE_BINDING_INVALID");
+	if (!input.plan?.current?.length) throw new Error("PREFLIGHT_TEMPLATE_BINDING_INVALID");
 	const plan = structuredClone(input.plan);
-	const capacity = structuredClone(input.capacity);
+	// The target checker has validated the shape of the declaration. Its network fields are bound independently.
+	const capacity = structuredClone(input.capacity) as Declaration;
+	const initialPolicy = structuredClone(input.policy);
 	const policy = structuredClone(checked.trustedPolicy ?? input.policy);
 	const { context } = checked;
+	confirmDeclaredCapacity(input, capacity, plan, policy, context.namespace);
 	const settings = structuredClone(checked.settings);
 	const pull: Selected["pull"] = (...args) => {
 		try { return input.pull(...args); }
@@ -97,7 +128,8 @@ export async function runProductionCurrentPreflight(input: { selected: false } |
 		try {
 			const current = await checkTemplatePreflightTarget(input);
 			if (!isDeepStrictEqual(current, context)) throw new Error("PREFLIGHT_INSTALLATION_INVALID");
-			if (!isDeepStrictEqual(input.capacity, capacity)) throw new Error("PREFLIGHT_CAPACITY_POLICY_DRIFT");
+			if (!isDeepStrictEqual(input.capacity, capacity) || !isDeepStrictEqual(input.policy, initialPolicy) ||
+				!isDeepStrictEqual(input.plan, plan)) throw new Error("PREFLIGHT_CAPACITY_POLICY_DRIFT");
 		} catch (error) { targetFailure = primaryFailure(error); throw targetFailure; }
 	};
 	let failure: Error | undefined;
@@ -120,7 +152,9 @@ export async function runProductionCurrentPreflight(input: { selected: false } |
 					caches, renderedManifest: rendered, inputDirectory: run.inputDirectory, evidenceDirectory: run.evidenceDirectory, app, env,
 					start: input.start, prepare: async (...args) => {
 						await verifyTarget();
-						return app.prepareTemplatePreflight(...args);
+						const files = await app.prepareTemplatePreflight(...args);
+						await verifyTarget();
+						return files;
 					} });
 				await verifyTarget();
 				adopted = await adoptCurrentTemplatePreflight({ measurements: results, rendered, context, archiveRoot,

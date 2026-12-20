@@ -22,6 +22,7 @@ import {
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import { profileKey } from "../deploy/ack/preflight-results.ts";
 import { prepareTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
+import { unknownReleaseFailureCode } from "../deploy/ack/retained-capacity.ts";
 import { retainedSdkCapacityPlan as planRetainedSdk } from "../deploy/ack/retained-sdk-capacity.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import { runProductionCurrentPreflight } from "../deploy/ack/template-preflight-current-run.ts";
@@ -677,7 +678,7 @@ test("the fixed deployment entry agrees on cache gating, order, adoption and pri
 									outputDirectory: "/run/evidence/" + id,
 								};
 					},
-					unknownReleaseFailureCode: "ACK_TEMPLATE_PREFLIGHT_FAILED",
+					unknownReleaseFailureCode,
 					upstream: async () => ({
 						readTemplateValidationAdoptionInputs: async () =>
 							ids.map((templateId) => ({
@@ -854,4 +855,153 @@ for (const failed of [true, false]) {
 			);
 		},
 	);
+}
+
+function splitCapacityInputs(input) {
+	const {
+		modelEgress,
+		dnsEgress,
+		allowedPodTopologyLabelValues,
+		...capacityPolicy
+	} = input.policy;
+	input.policy = structuredClone(capacityPolicy);
+	input.capacity = structuredClone(input.capacity);
+	input.plan = structuredClone(input.plan);
+	for (const target of input.plan.current) {
+		delete target.policy.modelEgress;
+		delete target.policy.dnsEgress;
+		delete target.policy.allowedPodTopologyLabelValues;
+	}
+}
+
+for (const [name, change] of [
+	[
+		"declared storage",
+		(input) => {
+			input.capacity.storageSize = "30Gi";
+		},
+	],
+	[
+		"declared CPU",
+		(input) => {
+			input.capacity.resources.requests.cpu = "300m";
+		},
+	],
+	[
+		"selected policy",
+		(input) => {
+			input.policy.storageClassName = "stale";
+		},
+	],
+	[
+		"planned target",
+		(input) => {
+			input.plan.current[0].policy.resources.limits.memory = "3Gi";
+		},
+	],
+	[
+		"selected compute",
+		(input) => {
+			input.plan.compute.session = "eci";
+		},
+	],
+]) {
+	test(`the current run rejects drift in ${name} before creating materials`, async (t) => {
+		const f = fixture(t, { layout: "acs" });
+		splitCapacityInputs(f.input);
+		change(f.input);
+		await assert.rejects(runProductionCurrentPreflight(f.input), {
+			message: "PREFLIGHT_CAPACITY_POLICY_DRIFT",
+		});
+		assert.deepEqual(
+			f.trace.filter((name) => ids.includes(name)),
+			[],
+		);
+		assert.deepEqual(readdirSync(f.archiveRoot), []);
+		assert.throws(() => readdirSync(f.stateRoot), { code: "ENOENT" });
+	});
+}
+
+test("an ACS run accepts equivalent declaration quantities and separate network declarations", async (t) => {
+	const f = fixture(t, { layout: "acs" });
+	splitCapacityInputs(f.input);
+	f.input.capacity.resources.requests.cpu = "0.1";
+	f.input.capacity.resources.requests.memory = "131072Ki";
+	f.input.capacity.storageSize = "20480Mi";
+	assert.equal(
+		(await runProductionCurrentPreflight(f.input)).status,
+		"adopted",
+	);
+	assert.deepEqual(
+		f.trace.filter((name) => ids.includes(name)),
+		["codex"],
+	);
+	assert.ok(
+		readFileSync(
+			join(f.archiveRoot, "config/api/template-validation-codex.json"),
+		).length,
+	);
+});
+
+test("drift while the App prepares a target still prevents the first launch and adoption", async (t) => {
+	const f = fixture(t, { layout: "acs" });
+	splitCapacityInputs(f.input);
+	const prepare = f.input.app.prepareTemplatePreflight;
+	f.input.app.prepareTemplatePreflight = async (...args) => {
+		const files = await prepare(...args);
+		f.input.plan.current[0].policy.storageSize = "30Gi";
+		return files;
+	};
+	await assert.rejects(runProductionCurrentPreflight(f.input), {
+		message: "PREFLIGHT_CAPACITY_POLICY_DRIFT",
+	});
+	assert.ok(f.trace.includes("prepare"));
+	assert.deepEqual(
+		f.trace.filter((name) => ids.includes(name)),
+		[],
+	);
+	assert.deepEqual(readdirSync(f.archiveRoot), []);
+	assert.ok(!readdirSync(join(f.directory, "inputs")).includes("grant.pem"));
+});
+
+for (const [scenario, output, code] of [
+	["an empty nonzero exit", "", unknownReleaseFailureCode],
+	["a launch exception", undefined, unknownReleaseFailureCode],
+	[
+		"private output on a nonzero exit",
+		"SYNTHETIC_PRIVATE_CANARY",
+		unknownReleaseFailureCode,
+	],
+	[
+		"a known protected exit",
+		"ACK_TEMPLATE_PREFLIGHT_FAILED",
+		"ACK_TEMPLATE_PREFLIGHT_FAILED",
+	],
+]) {
+	test(`the current run retains the first error after ${scenario}`, async (t) => {
+		const f = fixture(t);
+		const launched = [];
+		f.input.start = (program, args, options) => {
+			const { job } = JSON.parse(readFileSync(args[3], "utf8"));
+			launched.push(job.templateId);
+			if (output === undefined) throw new Error("SYNTHETIC_PRIVATE_CANARY");
+			return spawn(
+				program,
+				["-e", "process.stderr.write(process.argv[1]);process.exit(1)", output],
+				options,
+			);
+		};
+		await assert.rejects(runProductionCurrentPreflight(f.input), (error) => {
+			assert.equal(error.message, code);
+			assert.doesNotMatch(error.stack, /SYNTHETIC_PRIVATE_CANARY/u);
+			return true;
+		});
+		assert.deepEqual(launched, ["pi"]);
+		assert.deepEqual(readdirSync(f.archiveRoot), []);
+		assert.ok(
+			!readdirSync(join(f.directory, "inputs")).some(
+				(file) => file === "grant.pem" || file === "service-token",
+			),
+		);
+	});
 }
