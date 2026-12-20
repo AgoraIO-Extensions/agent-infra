@@ -11,6 +11,7 @@ import {
 import { OPENCODE_NATIVE_PROVENANCE } from "./opencode-installation.js";
 import { openCodeWorkspaceMutations } from "./opencode-workspace-mutations.js";
 import { preparedOpenCodeWorkspaceRead } from "./opencode-workspace-read-path.js";
+import { awaitPaseoSkillSubmission } from "./paseo-fixed-skill-invocation.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -131,6 +132,15 @@ export async function configurePaseoOpenCode(
 					: undefined;
 			if (browser) startup.onClose(browser.close);
 			const textOnly = !browser && !reads && !todo;
+			const openModelRequest = paseoModelRequest(
+				session,
+				createPaseoModelAuthorizer(
+					options.authorizeInitialModelAction,
+					authorize,
+				),
+				startup.confirmModelTurn,
+				() => startup.loseModelStream(),
+			);
 			const proxy = await openRuntimeMessagesTransport({
 				...option,
 				effort: session.selection.reasoningLevel,
@@ -168,15 +178,10 @@ export async function configurePaseoOpenCode(
 					: {}),
 				admit: session.admit,
 				openDiagnosticReceipt: session.openDiagnosticReceipt,
-				openRequest: paseoModelRequest(
-					session,
-					createPaseoModelAuthorizer(
-						options.authorizeInitialModelAction,
-						authorize,
-					),
-					startup.confirmModelTurn,
-					() => startup.loseModelStream(),
-				),
+				openRequest: async (purpose) => {
+					await awaitPaseoSkillSubmission(session.paseoSkillInvocation);
+					return openModelRequest(purpose);
+				},
 			});
 			startup.onClose(proxy.close);
 			return {

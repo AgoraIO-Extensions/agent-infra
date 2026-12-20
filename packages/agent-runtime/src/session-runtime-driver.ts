@@ -83,7 +83,8 @@ import {
 import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
 import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import {
-	type PaseoPiSkillInvocation,
+	nativePaseoSkillName,
+	type PaseoFixedSkillInvocation,
 	projectPaseoFixedSkill,
 } from "./paseo-fixed-skill-invocation.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
@@ -235,7 +236,7 @@ export interface SessionRuntimeDriverOptions {
 	) => Promise<RuntimeExternalActionAuthorizationResult | undefined>;
 }
 export interface NativeSessionOptions {
-	readonly paseoPiSkill?: PaseoPiSkillInvocation;
+	readonly paseoSkillInvocation?: PaseoFixedSkillInvocation;
 	/** True for a normal submitted message, never an explicitly selected native capability. */
 	readonly ordinaryTurn?: true;
 	readonly openCodeReview?: {
@@ -432,6 +433,7 @@ interface Index {
 
 const paseoSkillJournal = z.strictObject({
 	schemaVersion: z.literal(1),
+	provider: z.enum(["pi", "opencode"]),
 	sourceCommit: z.string().regex(/^(?!0{40}$)[a-f0-9]{40}$/u),
 	packageDigest: z.string().regex(/^[a-f0-9]{64}$/u),
 	manifestDigest: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -802,7 +804,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		)
 			nativeSkillUnsupported();
 		const text = fixed
-			? `/skill:${fixed.name} ${command.parameters}`
+			? `/${nativePaseoSkillName(fixed)} ${command.parameters}`
 			: nativeSkillPrompt?.(command.capabilityName, command.parameters);
 		if (
 			typeof text !== "string" ||
@@ -838,7 +840,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			const fixed = this.options.paseoFixedSkill;
 			if (
 				!fixed ||
-				fixed.template !== "pi" ||
+				(fixed.template !== "pi" && fixed.template !== "opencode") ||
 				fixed.name !== input.capabilityName ||
 				fixed.version !== input.capabilitySourceVersion ||
 				!this.handles.has(input.nativeSessionRef) ||
@@ -1285,7 +1287,8 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						turn.paseoSkill !== undefined &&
 						(!paseoSkillJournal.safeParse(turn.paseoSkill).success ||
 							(turn.paseoSkill.acceptance &&
-								(state.paseoProviderSession?.provider !== "pi" ||
+								(state.paseoProviderSession?.provider !==
+									turn.paseoSkill.provider ||
 									state.paseoProviderSession.sessionId !==
 										turn.paseoSkill.acceptance.nativeSessionId)))
 					)
@@ -2253,7 +2256,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		const fixedSkill = skillAuthority && this.options.paseoFixedSkill;
 		const nativeSkill =
 			command.kind === "submit-turn" ? command.nativeSkill : undefined;
-		let fixedParameter: PaseoPiSkillInvocation["parameter"] | undefined;
+		let fixedParameter: PaseoFixedSkillInvocation["parameter"] | undefined;
 		if (fixedSkill && skillAuthority) {
 			if (browser) nativeSkillUnsupported();
 			const source = skillAuthority.assertCurrent().scope;
@@ -2281,9 +2284,15 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				!("text" in commandInput)
 			)
 				nativeSkillUnsupported();
-			if (commandInput.text === `/skill:${fixedSkill.name} format=brief`)
+			if (
+				commandInput.text ===
+				`/${nativePaseoSkillName(fixedSkill)} format=brief`
+			)
 				fixedParameter = "format=brief";
-			else if (commandInput.text === `/skill:${fixedSkill.name} format=bullets`)
+			else if (
+				commandInput.text ===
+				`/${nativePaseoSkillName(fixedSkill)} format=bullets`
+			)
 				fixedParameter = "format=bullets";
 			else nativeSkillUnsupported();
 			await skillAuthority.revalidate();
@@ -2465,17 +2474,23 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			admitted = resolve;
 		});
 		let dispatched = false;
-		const piSkillSubmission = Promise.withResolvers<boolean>();
-		const paseoPiSkill: PaseoPiSkillInvocation | undefined =
-			fixedSkill && fixedParameter && skillAuthority
+		const skillSubmission = Promise.withResolvers<boolean>();
+		const skillProvider =
+			fixedSkill &&
+			(fixedSkill.template === "pi" || fixedSkill.template === "opencode")
+				? fixedSkill.template
+				: undefined;
+		const paseoSkillInvocation: PaseoFixedSkillInvocation | undefined =
+			fixedSkill && fixedParameter && skillAuthority && skillProvider
 				? {
-						name: `skill:${fixedSkill.name}`,
+						provider: skillProvider,
+						name: nativePaseoSkillName(fixedSkill),
 						parameter: fixedParameter,
 						authority: skillAuthority,
-						submitted: piSkillSubmission.promise,
+						submitted: skillSubmission.promise,
 						markSubmitted() {
 							dispatched = true;
-							piSkillSubmission.resolve(true);
+							skillSubmission.resolve(true);
 						},
 						async recordAcceptance(acceptance) {
 							skillAuthority.assertOperationCurrent();
@@ -2491,7 +2506,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 									operation.digest !== digest(command) ||
 									!turn?.paseoSkill ||
 									turn.paseoSkill.acceptance ||
-									state.paseoProviderSession?.provider !== "pi" ||
+									state.paseoProviderSession?.provider !== skillProvider ||
 									state.paseoProviderSession.sessionId !==
 										acceptance.nativeSessionId
 								)
@@ -2562,7 +2577,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			| undefined;
 		try {
 			const sessionOptions: NativeSessionOptions = {
-				paseoPiSkill,
+				paseoSkillInvocation,
 				...(command.kind === "submit-turn" &&
 				!("nativeSkill" in command && command.nativeSkill)
 					? { ordinaryTurn: true as const }
@@ -3003,17 +3018,19 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					turnId: command.turnId,
 					operationKey: operationKey(command),
 					configVersion: this.options.configVersion,
-					...(fixedSkill && {
-						paseoSkill: {
-							schemaVersion: 1 as const,
-							sourceCommit: fixedSkill.sourceRevision,
-							packageDigest: fixedSkill.packageSha256,
-							manifestDigest: fixedSkill.manifestSha256,
-							load: "LOAD_UNPROVEN" as const,
-							reason: "NO_TRUSTED_LOAD_RECEIPT" as const,
-							connection: "CONNECTION_NOT_CONFIGURED" as const,
-						},
-					}),
+					...(fixedSkill &&
+						skillProvider && {
+							paseoSkill: {
+								schemaVersion: 1 as const,
+								provider: skillProvider,
+								sourceCommit: fixedSkill.sourceRevision,
+								packageDigest: fixedSkill.packageSha256,
+								manifestDigest: fixedSkill.manifestSha256,
+								load: "LOAD_UNPROVEN" as const,
+								reason: "NO_TRUSTED_LOAD_RECEIPT" as const,
+								connection: "CONNECTION_NOT_CONFIGURED" as const,
+							},
+						}),
 					...(nativeCheckpoint ? { nativeCheckpoint } : {}),
 					selection,
 					status: "unknown",
@@ -3061,7 +3078,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			}
 			try {
 				// Only a Turn that passed the native boundary counts as dispatched.
-				dispatched = command.kind !== "native-command" && !paseoPiSkill;
+				dispatched = command.kind !== "native-command" && !paseoSkillInvocation;
 				const response = await native.prompt(input);
 				if (!unknownHold && !unknownMarking) {
 					await this.resolve(file, command, {
@@ -3090,7 +3107,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					admitted();
 				}
 			} catch (error) {
-				if (paseoPiSkill) piSkillSubmission.resolve(false);
+				if (paseoSkillInvocation) skillSubmission.resolve(false);
 				if (!dispatched && command.kind === "native-command") {
 					await this.discardTurn(file, command);
 					return;
@@ -3971,7 +3988,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					.safeParse(native);
 				if (!parsed.success) nativeMetadataUnsupported();
 				const selected = parsed.data.commands.filter(
-					(row) => row.name === `skill:${skill.name}`,
+					(row) => row.name === nativePaseoSkillName(skill),
 				);
 				await read.revalidate();
 				return projectPaseoFixedSkill(

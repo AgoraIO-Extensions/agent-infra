@@ -4,27 +4,15 @@ import { createInterface } from "node:readline";
 import { z } from "zod";
 
 const nativeId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
-const event = z.union([
-	z.strictObject({
-		type: z.enum(["pi-skill-armed", "pi-skill-unavailable", "pi-skill-sent"]),
-		token: z.uuid(),
-	}),
-	z.strictObject({
-		type: z.literal("pi-skill-accepted"),
-		token: z.uuid(),
-		nativeSessionId: nativeId,
-		requestId: nativeId,
-	}),
-]);
 
-export type PaseoPiSkillParameter = "format=brief" | "format=bullets";
-export type PaseoPiSkillAcceptance = {
+export type PaseoSkillParameter = "format=brief" | "format=bullets";
+export type PaseoSkillAcceptance = {
 	nativeSessionId: string;
 	requestId: string;
 };
-export interface PaseoPiSkillObservation {
+export interface PaseoSkillObservation {
 	readonly submitted: Promise<boolean>;
-	readonly acceptance: Promise<PaseoPiSkillAcceptance | undefined>;
+	readonly acceptance: Promise<PaseoSkillAcceptance | undefined>;
 	assertCurrent(): void;
 	close(): void;
 }
@@ -34,13 +22,32 @@ type Binding = {
 	nativeSessionId: string;
 	armed: PromiseWithResolvers<boolean>;
 	submitted: PromiseWithResolvers<boolean>;
-	acceptance: PromiseWithResolvers<PaseoPiSkillAcceptance | undefined>;
+	acceptance: PromiseWithResolvers<PaseoSkillAcceptance | undefined>;
 	state: "created" | "armed" | "submitted" | "accepted";
 };
 const unavailable = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 
-/** Observe Pi over the same protected startup connection used by the original daemon. */
-export function openPaseoPiSkillChannel(socket: Socket) {
+/** Observe the native Skill over the protected startup connection of its original daemon. */
+export function openPaseoSkillChannel(
+	socket: Socket,
+	provider: "pi" | "opencode",
+) {
+	const event = z.union([
+		z.strictObject({
+			type: z.enum([
+				`${provider}-skill-armed`,
+				`${provider}-skill-unavailable`,
+				`${provider}-skill-sent`,
+			]),
+			token: z.uuid(),
+		}),
+		z.strictObject({
+			type: z.literal(`${provider}-skill-accepted`),
+			token: z.uuid(),
+			nativeSessionId: nativeId,
+			requestId: nativeId,
+		}),
+	]);
 	let pending: Binding | undefined;
 	const finish = (binding: Binding) => {
 		if (pending !== binding) return;
@@ -57,17 +64,20 @@ export function openPaseoPiSkillChannel(socket: Socket) {
 			if (Buffer.byteLength(line) > 1024) throw unavailable();
 			const evidence = event.parse(JSON.parse(line));
 			if (evidence.token !== binding.token) return;
-			if (evidence.type === "pi-skill-armed" && binding.state === "created") {
+			if (
+				evidence.type === `${provider}-skill-armed` &&
+				binding.state === "created"
+			) {
 				binding.state = "armed";
 				binding.armed.resolve(true);
 			} else if (
-				evidence.type === "pi-skill-sent" &&
+				evidence.type === `${provider}-skill-sent` &&
 				binding.state === "armed"
 			) {
 				binding.state = "submitted";
 				binding.submitted.resolve(true);
 			} else if (
-				evidence.type === "pi-skill-accepted" &&
+				"nativeSessionId" in evidence &&
 				binding.state === "submitted" &&
 				evidence.nativeSessionId === binding.nativeSessionId
 			) {
@@ -86,10 +96,10 @@ export function openPaseoPiSkillChannel(socket: Socket) {
 	});
 	return async function observe(
 		nativeSessionId: string,
-		parameter: PaseoPiSkillParameter,
+		parameter: PaseoSkillParameter,
 		expiresAt: number,
 		signal: AbortSignal,
-	): Promise<PaseoPiSkillObservation> {
+	): Promise<PaseoSkillObservation> {
 		signal.throwIfAborted();
 		if (
 			socket.destroyed ||
@@ -111,13 +121,13 @@ export function openPaseoPiSkillChannel(socket: Socket) {
 			signal.removeEventListener("abort", close);
 			if (!socket.destroyed)
 				socket.write(
-					`${JSON.stringify({ type: "disarm-pi-skill", token: binding.token })}\n`,
+					`${JSON.stringify({ type: `disarm-${provider}-skill`, token: binding.token })}\n`,
 				);
 			finish(binding);
 		};
 		signal.addEventListener("abort", close, { once: true });
 		socket.write(
-			`${JSON.stringify({ type: "arm-pi-skill", token: binding.token, nativeSessionId, parameter, expiresAt })}\n`,
+			`${JSON.stringify({ type: `arm-${provider}-skill`, token: binding.token, nativeSessionId, parameter, expiresAt })}\n`,
 		);
 		if (!(await binding.armed.promise) || pending !== binding) {
 			close();

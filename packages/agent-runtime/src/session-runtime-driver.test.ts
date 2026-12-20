@@ -804,13 +804,19 @@ it("refuses a Skill-tagged candidate command before it can run as an ordinary pr
 	}
 });
 
-it("keeps the verified Pi Skill selection and native acceptance in the original operation journal", async () => {
-	const path = await mkdtemp(join(tmpdir(), "paseo-fixed-pi-invocation-"));
-	const approved: NonNullable<SessionRuntimeDriverOptions["paseoFixedSkill"]> =
-		{
+it.each([
+	["pi", "0.99.0", "skill:connection-result"],
+	["opencode", "1.19.6", "connection-result"],
+] as const)(
+	"keeps the verified %s Skill selection and native acceptance in the original operation journal",
+	async (provider, nativeVersion, nativeName) => {
+		const path = await mkdtemp(join(tmpdir(), "paseo-fixed-skill-invocation-"));
+		const approved: NonNullable<
+			SessionRuntimeDriverOptions["paseoFixedSkill"]
+		> = {
 			schemaVersion: 1,
-			template: "pi",
-			nativeVersion: "0.99.0",
+			template: provider,
+			nativeVersion,
 			name: fixedSkillManifest.name,
 			version: fixedSkillManifest.version,
 			source: { ...fixedSkillManifest.source, kind: "fixed-deployment" },
@@ -822,129 +828,136 @@ it("keeps the verified Pi Skill selection and native acceptance in the original 
 			packageRoot: "/opt/agent-infra-paseo-skills/connection-result",
 			entryPath: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
 		};
-	const calls: string[] = [];
-	const nativeSessionId = "genuine-pi-native";
-	const open = () =>
-		driver(
-			path,
-			async (session) => {
-				const nativeId = `paseo:${session.runtimeSessionRef}`;
-				await session.paseoProviderSession?.bind({
-					provider: "pi",
-					sessionId: nativeSessionId,
-				});
-				return {
-					nativeId,
-					select: async () => {},
-					close: async () => {},
-					cancel: async () => {},
-					discoverCommands: async () => ({
+		const calls: string[] = [];
+		const nativeSessionId = `genuine-${provider}-native`;
+		const open = () =>
+			driver(
+				path,
+				async (session) => {
+					const nativeId = `paseo:${session.runtimeSessionRef}`;
+					await session.paseoProviderSession?.bind({
+						provider,
+						sessionId: nativeSessionId,
+					});
+					return {
 						nativeId,
-						commands: [{ name: "skill:connection-result", kind: "skill" }],
-					}),
-					async prompt(text) {
-						const skill = session.paseoPiSkill;
-						if (skill) {
-							expect(text).toBe("/skill:connection-result format=bullets");
-							await skill.authority.revalidate();
-							skill.markSubmitted();
-							await skill.recordAcceptance({
-								nativeSessionId,
-								requestId: "native-prompt-1",
-							});
-							calls.push(skill.parameter);
-						}
-						return { stopReason: "completed" };
-					},
-				};
-			},
-			{
-				cursorPrefix: "pi",
-				paseoStdioCandidate: true,
-				paseoFixedSkill: approved,
-			},
-		);
-	let runtime = await open();
-	try {
-		const { nativeSessionRef } = await runtime.execute(command([]));
-		const principal = { kind: "user" as const, id: "user-a" };
-		const scope = {
-			agentId: "agent-a",
-			conversationId: "conversation-a",
-			sessionGeneration: 1,
-			executionId: "skill-a",
-		};
-		const authority = {
-			nativeSessionRef,
-			signal: AbortSignal.timeout(5_000),
-			expiresAt: Date.now() + 5_000,
-			assertCurrent: () => ({ principal, scope }),
-			revalidate: async () => ({ principal, scope }),
-			assertOperationCurrent: vi.fn(),
-		};
-		const directory = await runtime.readNativeMetadataV1("skills", authority);
-		if (directory.selector !== "skills" || directory.capabilities.length !== 1)
-			throw new Error("missing native fixed Skill");
-		const capability = directory.capabilities[0];
-		if (!capability) throw new Error("missing fixed Skill");
-		const chosen: RuntimeNativeSkillCommandV1 = {
-			...scope,
-			schemaVersion: 1,
-			kind: "native-capability",
-			nativeSessionRef,
-			operationId: scope.executionId,
-			turnId: "skill-turn",
-			capabilityId: capability.id,
-			directoryRevision: directory.revision,
-			capabilityName: capability.name,
-			capabilitySourceVersion: capability.source.version,
-			packageDigest: approved.packageSha256,
-			manifestDigest: approved.manifestSha256,
-			parameters: "format=bullets",
-			parametersDigest: createHash("sha256")
-				.update("format=bullets")
-				.digest("hex"),
-		};
-		for (const change of [
-			{ parameters: "format=brief" },
-			{ packageDigest: "c".repeat(64) },
-			{ directoryRevision: "d".repeat(64) },
-		]) {
-			expect(() =>
-				runtime.createNativeSkillCommand({ ...chosen, ...change }),
-			).toThrow();
+						select: async () => {},
+						close: async () => {},
+						cancel: async () => {},
+						discoverCommands: async () => ({
+							nativeId,
+							commands: [{ name: nativeName, kind: "skill" }],
+						}),
+						async prompt(text) {
+							const skill = session.paseoSkillInvocation;
+							if (skill) {
+								expect(text).toBe(`/${nativeName} format=bullets`);
+								await skill.authority.revalidate();
+								skill.markSubmitted();
+								await skill.recordAcceptance({
+									nativeSessionId,
+									requestId: "native-prompt-1",
+								});
+								calls.push(skill.parameter);
+							}
+							return { stopReason: "completed" };
+						},
+					};
+				},
+				{
+					cursorPrefix: provider,
+					paseoStdioCandidate: true,
+					paseoFixedSkill: approved,
+				},
+			);
+		let runtime = await open();
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			const principal = { kind: "user" as const, id: "user-a" };
+			const scope = {
+				agentId: "agent-a",
+				conversationId: "conversation-a",
+				sessionGeneration: 1,
+				executionId: "skill-a",
+			};
+			const authority = {
+				nativeSessionRef,
+				signal: AbortSignal.timeout(5_000),
+				expiresAt: Date.now() + 5_000,
+				assertCurrent: () => ({ principal, scope }),
+				revalidate: async () => ({ principal, scope }),
+				assertOperationCurrent: vi.fn(),
+			};
+			const directory = await runtime.readNativeMetadataV1("skills", authority);
+			if (
+				directory.selector !== "skills" ||
+				directory.capabilities.length !== 1
+			)
+				throw new Error("missing native fixed Skill");
+			const capability = directory.capabilities[0];
+			if (!capability) throw new Error("missing fixed Skill");
+			const chosen: RuntimeNativeSkillCommandV1 = {
+				...scope,
+				schemaVersion: 1,
+				kind: "native-capability",
+				nativeSessionRef,
+				operationId: scope.executionId,
+				turnId: "skill-turn",
+				capabilityId: capability.id,
+				directoryRevision: directory.revision,
+				capabilityName: capability.name,
+				capabilitySourceVersion: capability.source.version,
+				packageDigest: approved.packageSha256,
+				manifestDigest: approved.manifestSha256,
+				parameters: "format=bullets",
+				parametersDigest: createHash("sha256")
+					.update("format=bullets")
+					.digest("hex"),
+			};
+			for (const change of [
+				{ parameters: "format=brief" },
+				{ packageDigest: "c".repeat(64) },
+				{ directoryRevision: "d".repeat(64) },
+			]) {
+				expect(() =>
+					runtime.createNativeSkillCommand({ ...chosen, ...change }),
+				).toThrow();
+			}
+			const selected = runtime.createNativeSkillCommand(chosen);
+			await expect(runtime.execute(selected)).rejects.toMatchObject({
+				code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
+			});
+			const result = await runtime.execute(selected, {
+				nativeSkill: authority,
+			});
+			expect(result.result).toEqual({ outcome: "accepted", status: "running" });
+			await runtime.close();
+			runtime = await open();
+			const state = JSON.parse(
+				await readFile(join(path, nativeSessionRef, "state.json"), "utf8"),
+			);
+			expect(state.turns.at(-1).paseoSkill).toEqual({
+				schemaVersion: 1,
+				provider,
+				sourceCommit: approved.sourceRevision,
+				packageDigest: approved.packageSha256,
+				manifestDigest: approved.manifestSha256,
+				load: "LOAD_UNPROVEN",
+				reason: "NO_TRUSTED_LOAD_RECEIPT",
+				connection: "CONNECTION_NOT_CONFIGURED",
+				acceptance: { nativeSessionId, requestId: "native-prompt-1" },
+			});
+			expect(await runtime.getStatus(nativeSessionRef, scope.executionId)).toBe(
+				"completed",
+			);
+			await runtime.execute(selected);
+			expect(calls).toEqual(["format=bullets"]);
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
 		}
-		const selected = runtime.createNativeSkillCommand(chosen);
-		await expect(runtime.execute(selected)).rejects.toMatchObject({
-			code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
-		});
-		const result = await runtime.execute(selected, { nativeSkill: authority });
-		expect(result.result).toEqual({ outcome: "accepted", status: "running" });
-		await runtime.close();
-		runtime = await open();
-		const state = JSON.parse(
-			await readFile(join(path, nativeSessionRef, "state.json"), "utf8"),
-		);
-		expect(state.turns.at(-1).paseoSkill).toEqual({
-			schemaVersion: 1,
-			sourceCommit: approved.sourceRevision,
-			packageDigest: approved.packageSha256,
-			manifestDigest: approved.manifestSha256,
-			load: "LOAD_UNPROVEN",
-			reason: "NO_TRUSTED_LOAD_RECEIPT",
-			connection: "CONNECTION_NOT_CONFIGURED",
-			acceptance: { nativeSessionId, requestId: "native-prompt-1" },
-		});
-		expect(await runtime.getStatus(nativeSessionRef, scope.executionId)).toBe(
-			"completed",
-		);
-		await runtime.execute(selected);
-		expect(calls).toEqual(["format=bullets"]);
-	} finally {
-		await runtime.close();
-		await rm(path, { recursive: true, force: true });
-	}
-});
+	},
+);
 
 it.each(["claude", "pi", "opencode"] as const)(
 	"recovers the original durable %s identity without replacing it or resubmitting the first turn",

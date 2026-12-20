@@ -15,9 +15,9 @@ import type {
 	PaseoCodexSkillSelection,
 } from "./paseo-codex-compaction.js";
 import type {
-	PaseoPiSkillObservation,
-	PaseoPiSkillParameter,
-} from "./paseo-pi-skill.js";
+	PaseoSkillObservation,
+	PaseoSkillParameter,
+} from "./paseo-skill-observation.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import {
 	isPaseoSubmissionConflict,
@@ -46,12 +46,12 @@ type SessionInput = {
 		selection: PaseoCodexSkillSelection,
 		signal: AbortSignal,
 	) => Promise<PaseoCodexSkill>;
-	observePiSkill?: (
+	observeProviderSkill?: (
 		nativeSessionId: string,
-		parameter: PaseoPiSkillParameter,
+		parameter: PaseoSkillParameter,
 		expiresAt: number,
 		signal: AbortSignal,
-	) => Promise<PaseoPiSkillObservation>;
+	) => Promise<PaseoSkillObservation>;
 	confirmOpenCodeReview?: PaseoTransport["confirmOpenCodeReview"];
 	transport: Pick<
 		PaseoTransport,
@@ -156,7 +156,7 @@ export async function openPaseoNativeSession({
 	stdioCandidate,
 	observeCodexCompaction,
 	observeCodexSkill,
-	observePiSkill,
+	observeProviderSkill,
 	confirmOpenCodeReview,
 	hasConfirmedModelTurn,
 	close,
@@ -755,8 +755,8 @@ export async function openPaseoNativeSession({
 						: undefined;
 			const messageId = session.executionId;
 			const skill = session.paseoCodexSkill;
-			const piSkill = session.paseoPiSkill;
-			const piNative = session.paseoProviderSession?.expected;
+			const fixedSkill = session.paseoSkillInvocation;
+			const providerSession = session.paseoProviderSession?.expected;
 			const thread = session.codexThread?.expected;
 			const skillPrompt =
 				skill && `/${skill.selection.name} ${skill.selection.parameter}`;
@@ -771,11 +771,11 @@ export async function openPaseoNativeSession({
 						!beginModelExecution ||
 						prompt !== skillPrompt ||
 						session.openCodeReview !== undefined
-					: piSkill
+					: fixedSkill
 						? !stdioCandidate ||
-							piNative?.provider !== "pi" ||
-							!observePiSkill ||
-							prompt !== `/${piSkill.name} ${piSkill.parameter}` ||
+							providerSession?.provider !== fixedSkill.provider ||
+							!observeProviderSkill ||
+							prompt !== `/${fixedSkill.name} ${fixedSkill.parameter}` ||
 							session.openCodeReview !== undefined
 						: prompt.trimStart().startsWith("/") &&
 							!(prompt === "/review" && session.openCodeReview))
@@ -790,7 +790,7 @@ export async function openPaseoNativeSession({
 			const events = new EventTarget();
 			const signal = AbortSignal.any([lifetime.signal, observation.signal]);
 			const stopBeforeAcceptance = () => observation.abort();
-			piSkill?.authority.signal.addEventListener(
+			fixedSkill?.authority.signal.addEventListener(
 				"abort",
 				stopBeforeAcceptance,
 				{ once: true },
@@ -818,8 +818,8 @@ export async function openPaseoNativeSession({
 			let unsubscribe: (() => Promise<void>) | undefined;
 			let skillWitness: PaseoCodexSkill | undefined;
 			let nativeSkillTerminal: Awaited<PaseoCodexSkill["terminal"]>;
-			let piWitness: PaseoPiSkillObservation | undefined;
-			let piAcceptance: Promise<void> | undefined;
+			let providerWitness: PaseoSkillObservation | undefined;
+			let providerAcceptance: Promise<void> | undefined;
 			try {
 				unsubscribe = await transport.subscribe(id, (message) => {
 					const { event } = message;
@@ -948,10 +948,10 @@ export async function openPaseoNativeSession({
 					};
 					await revalidate();
 				}
-				if (piSkill && piNative && observePiSkill) {
+				if (fixedSkill && providerSession && observeProviderSkill) {
 					const revalidate = async () => {
 						signal.throwIfAborted();
-						await piSkill.authority.revalidate();
+						await fixedSkill.authority.revalidate();
 						signal.throwIfAborted();
 					};
 					const rows = await transport.commands(
@@ -960,7 +960,7 @@ export async function openPaseoNativeSession({
 						revalidate,
 						() => true,
 					);
-					const selected = rows.filter((row) => row.name === piSkill.name);
+					const selected = rows.filter((row) => row.name === fixedSkill.name);
 					if (
 						rows.length > 128 ||
 						selected.length !== 1 ||
@@ -968,30 +968,32 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					await revalidate();
-					piWitness = await observePiSkill(
-						piNative.sessionId,
-						piSkill.parameter,
-						piSkill.authority.expiresAt,
+					providerWitness = await observeProviderSkill(
+						providerSession.sessionId,
+						fixedSkill.parameter,
+						fixedSkill.authority.expiresAt,
 						AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
 					);
-					const submission = piWitness.submitted.then(async (submitted) => {
-						if (!sent || !submitted) throw unknown();
-						await revalidate();
-						piSkill.authority.assertOperationCurrent();
-						piSkill.authority.signal.removeEventListener(
-							"abort",
-							stopBeforeAcceptance,
-						);
-						piSkill.markSubmitted();
-					});
-					const witness = piWitness;
-					piAcceptance = witness.acceptance.then(async (accepted) => {
+					const submission = providerWitness.submitted.then(
+						async (submitted) => {
+							if (!sent || !submitted) throw unknown();
+							await revalidate();
+							fixedSkill.authority.assertOperationCurrent();
+							fixedSkill.authority.signal.removeEventListener(
+								"abort",
+								stopBeforeAcceptance,
+							);
+							fixedSkill.markSubmitted();
+						},
+					);
+					const witness = providerWitness;
+					providerAcceptance = witness.acceptance.then(async (accepted) => {
 						await submission;
 						if (!accepted) throw unknown();
 						witness.assertCurrent();
-						await piSkill.recordAcceptance(accepted);
+						await fixedSkill.recordAcceptance(accepted);
 					});
-					void piAcceptance.catch(() => observation.abort());
+					void providerAcceptance.catch(() => observation.abort());
 				}
 				if (reads) {
 					const rows = await transport.commands(
@@ -1060,8 +1062,8 @@ export async function openPaseoNativeSession({
 				await transport.send(id, messageId, prompt, () => {
 					signal.throwIfAborted();
 					skill?.authority.assertCurrent();
-					piSkill?.authority.assertCurrent();
-					piWitness?.assertCurrent();
+					fixedSkill?.authority.assertCurrent();
+					providerWitness?.assertCurrent();
 					review?.authority.assertCurrent();
 					review?.onSubmit();
 					endModelExecution = beginModelExecution?.(
@@ -1191,7 +1193,7 @@ export async function openPaseoNativeSession({
 						published = answer;
 					}
 					if (status) {
-						await piAcceptance;
+						await providerAcceptance;
 						if (beforeReview && review && status === "stop") {
 							const rows = page.entries.filter(
 								({ seqEnd }) => seqEnd > beforeReview.seq,
@@ -1263,11 +1265,11 @@ export async function openPaseoNativeSession({
 				throw error;
 			} finally {
 				endModelExecution?.();
-				piSkill?.authority.signal.removeEventListener(
+				fixedSkill?.authority.signal.removeEventListener(
 					"abort",
 					stopBeforeAcceptance,
 				);
-				piWitness?.close();
+				providerWitness?.close();
 				skill?.authority.signal.removeEventListener(
 					"abort",
 					stopBeforeAcceptance,

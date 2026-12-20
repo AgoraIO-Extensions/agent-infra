@@ -8,13 +8,13 @@ import {
 	type PaseoCodexSkillSelection,
 } from "./paseo-codex-compaction.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
-import { openPaseoPiSkillChannel } from "./paseo-pi-skill.js";
+import { openPaseoSkillChannel } from "./paseo-skill-observation.js";
 import { PaseoTransportError } from "./paseo-transport.js";
 
 it("accepts only the ordered Pi Skill reply bound to the current native session", async () => {
 	const socket = new Socket();
 	const write = vi.spyOn(socket, "write").mockReturnValue(true);
-	const connect = openPaseoPiSkillChannel(socket);
+	const connect = openPaseoSkillChannel(socket, "pi");
 	const send = (frame: Record<string, unknown>) =>
 		socket.emit("data", Buffer.from(`${JSON.stringify(frame)}\n`));
 	try {

@@ -182,9 +182,13 @@ export function openPaseoSessionDriver(
 					...(stdioCandidate && { stdioCandidate: true }),
 					...(stdioCandidate &&
 						template === "codex" && { observeCodexCompaction: true }),
-					...(paseoFixedSkill && {
-						paseoPiSkillSource: paseoFixedSkill.sourceRevision,
-					}),
+					...(paseoFixedSkill &&
+						(template === "pi" || template === "opencode") && {
+							paseoFixedSkill: {
+								provider: template,
+								sourceCommit: paseoFixedSkill.sourceRevision,
+							},
+						}),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
@@ -208,7 +212,7 @@ export function openPaseoSessionDriver(
 					stdioCandidate: stdioCandidate !== undefined,
 					observeCodexCompaction: daemon.codexObservation?.compact,
 					observeCodexSkill: daemon.codexObservation?.skill,
-					observePiSkill: daemon.observePiSkill,
+					observeProviderSkill: daemon.observeProviderSkill,
 					close,
 					exited:
 						template === "codex"

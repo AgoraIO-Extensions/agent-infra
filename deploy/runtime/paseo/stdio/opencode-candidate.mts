@@ -4,6 +4,7 @@ import { readdir, readFile, readlink } from "node:fs/promises";
 import { findPackageJSON } from "node:module";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
+import { openCodeNativeSkills } from "./opencode-native-skill.mjs";
 
 type ServerOptions = SpawnOptions & { baseEnv?: NodeJS.ProcessEnv };
 type Listener = { child: ChildProcess; port: number; authorization: string };
@@ -48,6 +49,8 @@ export async function openCodeCandidate(
 	},
 	workspace: string,
 	logger: unknown,
+	fixedSkill?: Parameters<typeof openCodeNativeSkills>[0],
+	publish?: Parameters<typeof openCodeNativeSkills>[1],
 ) {
 	if (process.platform !== "linux" || !isAbsolute(workspace))
 		throw unavailable();
@@ -99,6 +102,23 @@ export async function openCodeCandidate(
 	if (version.stdout.trim() !== "1.19.6") throw unavailable();
 
 	const listeners = new Map<string, Listener>();
+	const skill =
+		fixedSkill && publish
+			? openCodeNativeSkills(fixedSkill, publish)
+			: undefined;
+	const ownedFetch =
+		(baseUrl: string, listener = listeners.get(baseUrl)) =>
+		async (request: Request, beforeFetch?: () => void) => {
+			const origin = new URL(request.url).origin;
+			if (!listener || origin !== baseUrl) throw unavailable();
+			await assertListener(listener.child, listener.port);
+			if (listeners.get(origin) !== listener || !live(listener.child))
+				throw unavailable();
+			const headers = new Headers(request.headers);
+			headers.set("Authorization", listener.authorization);
+			beforeFetch?.();
+			return fetch(new Request(request, { headers, redirect: "error" }));
+		};
 	const createClient = ({
 		baseUrl,
 		directory,
@@ -111,17 +131,10 @@ export async function openCodeCandidate(
 		return createOpencodeClient({
 			baseUrl,
 			directory,
-			fetch: async (request: Request) => {
-				const origin = new URL(request.url).origin;
-				const listener = listeners.get(origin);
-				if (!listener || origin !== baseUrl) throw unavailable();
-				await assertListener(listener.child, listener.port);
-				if (listeners.get(origin) !== listener || !live(listener.child))
-					throw unavailable();
-				const headers = new Headers(request.headers);
-				headers.set("Authorization", listener.authorization);
-				return fetch(new Request(request, { headers, redirect: "error" }));
-			},
+			fetch: (request: Request) =>
+				skill
+					? skill.request(request, directory, ownedFetch(baseUrl))
+					: ownedFetch(baseUrl)(request),
 		});
 	};
 	const manager = new OpenCodeServerManager({
@@ -193,5 +206,5 @@ export async function openCodeCandidate(
 	)
 		throw unavailable();
 	config.agentClients.opencode = provider;
-	return () => manager.shutdown();
+	return { retire: () => manager.shutdown(), skill };
 }

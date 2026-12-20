@@ -34,7 +34,7 @@ import { spawnNativeProcess } from "./native-process.js";
 import { verifyOpenCodeInstallation } from "./opencode-installation.js";
 import { openPaseoCodexCompactionChannel } from "./paseo-codex-compaction.js";
 import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
-import { openPaseoPiSkillChannel } from "./paseo-pi-skill.js";
+import { openPaseoSkillChannel } from "./paseo-skill-observation.js";
 import {
 	piDeploymentFiles,
 	piSkillFolderName,
@@ -60,7 +60,7 @@ const level = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const requestSchema = z.strictObject({
 	sessionRef: z.uuid(),
 	stdioCandidate: z.literal(true).optional(),
-	paseoPiSkillSource: PaseoStdioSourceCommitV1Schema.optional(),
+	paseoFixedSkillSource: PaseoStdioSourceCommitV1Schema.optional(),
 	model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/),
 	effort: level,
 	levels: z.array(level).min(1).max(5),
@@ -94,8 +94,11 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
-		(permit.paseoPiSkillSource &&
-			(!permit.stdioCandidate || template !== "pi" || permit.piSkills)) ||
+		(permit.paseoFixedSkillSource &&
+			(!permit.stdioCandidate ||
+				(template !== "pi" && template !== "opencode") ||
+				permit.piSkills ||
+				permit.openCodeSkills)) ||
 		(permit.stdioCandidate &&
 			template === "opencode" &&
 			(!permit.textOnly ||
@@ -465,7 +468,7 @@ async function connectIdleCompanion() {
 
 export async function openPiPodDaemon(input: {
 	stdioCandidate?: true;
-	paseoPiSkillSource?: string;
+	paseoFixedSkill?: { provider: "pi" | "opencode"; sourceCommit: string };
 	observeCodexCompaction?: true;
 	textOnly?: boolean;
 	browser?: PiPaseoBrowserPermit;
@@ -491,8 +494,8 @@ export async function openPiPodDaemon(input: {
 	const permit = requestSchema.parse({
 		sessionRef: input.sessionRef,
 		...(input.stdioCandidate && { stdioCandidate: true }),
-		...(input.paseoPiSkillSource && {
-			paseoPiSkillSource: input.paseoPiSkillSource,
+		...(input.paseoFixedSkill && {
+			paseoFixedSkillSource: input.paseoFixedSkill.sourceCommit,
 		}),
 		model: input.model,
 		effort: input.effort,
@@ -548,8 +551,13 @@ export async function openPiPodDaemon(input: {
 		socket.write("S");
 		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
 		return {
-			...(permit.paseoPiSkillSource
-				? { observePiSkill: openPaseoPiSkillChannel(socket) }
+			...(input.paseoFixedSkill
+				? {
+						observeProviderSkill: openPaseoSkillChannel(
+							socket,
+							input.paseoFixedSkill.provider,
+						),
+					}
 				: {}),
 			...(permit.stdioCandidate && input.observeCodexCompaction
 				? { codexObservation: openPaseoCodexCompactionChannel(socket) }
@@ -889,10 +897,10 @@ export async function runPaseoPodCompanion(
 		let env: Record<string, string>;
 		const observeCodexCompaction =
 			permit.stdioCandidate && template === "codex";
-		const fixedPiSkill = permit.paseoPiSkillSource
-			? await verifyPaseoFixedSkill("pi", permit.paseoPiSkillSource)
+		const fixedSkill = permit.paseoFixedSkillSource
+			? await verifyPaseoFixedSkill(template, permit.paseoFixedSkillSource)
 			: undefined;
-		const protectedChannel = observeCodexCompaction || fixedPiSkill;
+		const protectedChannel = observeCodexCompaction || fixedSkill;
 		if (pi) {
 			const { writePiConfiguration } = await import(
 				"./pi-launch-configuration.js"
@@ -903,7 +911,7 @@ export async function runPaseoPodCompanion(
 				permit.levels,
 				permit.effort,
 				endpoint,
-				fixedPiSkill !== undefined,
+				fixedSkill !== undefined,
 			);
 			provider = "pi";
 			const browser =
@@ -924,7 +932,7 @@ export async function runPaseoPodCompanion(
 					permit.piWorkspaceRead,
 					browser?.args,
 				)),
-				...(fixedPiSkill ? ["--skill", fixedPiSkill.entryPath] : []),
+				...(fixedSkill ? ["--skill", fixedSkill.entryPath] : []),
 			];
 			env = {
 				PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -1070,8 +1078,8 @@ export async function runPaseoPodCompanion(
 					OPENCODE_DISABLE_EXTERNAL_SKILLS: "true",
 					OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
 				}),
-				OPENCODE_CONFIG_CONTENT: JSON.stringify(
-					await openCodePodConfig(
+				OPENCODE_CONFIG_CONTENT: JSON.stringify({
+					...(await openCodePodConfig(
 						permit,
 						endpoint,
 						piDeploymentFiles,
@@ -1087,8 +1095,9 @@ export async function runPaseoPodCompanion(
 						readRoot,
 						mutations,
 						true,
-					),
-				),
+					)),
+					...(fixedSkill && { skills: { paths: [fixedSkill.packageRoot] } }),
+				}),
 			};
 		} else throw failure();
 		if (socket.destroyed || socket.readableEnded) throw failure();
@@ -1121,7 +1130,7 @@ export async function runPaseoPodCompanion(
 						...(protectedChannel ? ["--disable-sigusr1"] : []),
 						"/opt/paseo/daemon.mjs",
 						...(observeCodexCompaction ? ["--codex-stdio"] : []),
-						...(fixedPiSkill ? ["--pi-skill-stdio"] : []),
+						...(fixedSkill ? [`--${template}-skill-stdio`] : []),
 					],
 					env: {
 						PATH: "/usr/local/bin:/usr/bin:/bin",
@@ -1149,10 +1158,13 @@ export async function runPaseoPodCompanion(
 				`${JSON.stringify({
 					provider,
 					...(permit.stdioCandidate && { stdioCandidate: true }),
-					...(fixedPiSkill && {
-						fixedPiSkill: {
-							name: `skill:${fixedPiSkill.name}`,
-							entryPath: fixedPiSkill.entryPath,
+					...(fixedSkill && {
+						fixedSkill: {
+							name:
+								template === "pi"
+									? `skill:${fixedSkill.name}`
+									: fixedSkill.name,
+							entryPath: fixedSkill.entryPath,
 						},
 					}),
 					...((provider === "opencode" || observeCodexCompaction) && {

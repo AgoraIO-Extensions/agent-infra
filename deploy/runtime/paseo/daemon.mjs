@@ -15,9 +15,10 @@ const input = lines[Symbol.asyncIterator]();
 const standby = process.argv[2] === "--claude-standby";
 const codexCandidate = process.argv[2] === "--codex-stdio";
 const piSkillCandidate = process.argv[2] === "--pi-skill-stdio";
+const openCodeSkillCandidate = process.argv[2] === "--opencode-skill-stdio";
 let retireOpenCode;
 try {
-	if (codexCandidate || piSkillCandidate) {
+	if (codexCandidate || piSkillCandidate || openCodeSkillCandidate) {
 		if (process.execArgv.length !== 1 || process.execArgv[0] !== "--disable-sigusr1")
 			throw new Error();
 		const { protectPaseoStdioProcess } = await import("./stdio/protection.mjs");
@@ -29,9 +30,10 @@ try {
 	const { password, ...binding } = JSON.parse(first.value);
 	if (codexCandidate !== (binding.stdioCandidate === true && binding.provider === "codex"))
 		throw new Error();
-	if (piSkillCandidate !== (binding.stdioCandidate === true && binding.provider === "pi" && binding.fixedSkill !== undefined) ||
-		(binding.fixedSkill !== undefined && (!piSkillCandidate ||
-			binding.fixedSkill?.name !== "skill:connection-result" ||
+	if ((piSkillCandidate || openCodeSkillCandidate) !== (binding.fixedSkill !== undefined) ||
+		(binding.fixedSkill !== undefined && (binding.stdioCandidate !== true ||
+			binding.provider !== (piSkillCandidate ? "pi" : "opencode") ||
+			binding.fixedSkill?.name !== (piSkillCandidate ? "skill:connection-result" : "connection-result") ||
 			binding.fixedSkill.entryPath !== "/opt/agent-infra-paseo-skills/connection-result/SKILL.md")))
 		throw new Error();
 	if (binding.stdioCandidate === true) {
@@ -55,9 +57,12 @@ try {
 		{ log: { level: "silent" } },
 		{ paseoHome: binding.home, file: false },
 	);
+	const publish = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
+	let openCodeSkill;
 	if (binding.provider === "opencode") {
 		const { openCodeCandidate } = await import("./stdio/opencode-candidate.mjs");
-		retireOpenCode = await openCodeCandidate(config, binding.workspace, logger);
+		({ retire: retireOpenCode, skill: openCodeSkill } = await openCodeCandidate(
+			config, binding.workspace, logger, binding.fixedSkill, publish));
 	}
 	const observer = codexCandidate && await import("./stdio/codex-candidate.mjs").then(
 		({ installCodexCandidate }) => installCodexCandidate(config, logger, (event) => {
@@ -65,9 +70,7 @@ try {
 		}, binding.workspace),
 	);
 	const piSkill = piSkillCandidate && await import("./stdio/pi-native-skill.mjs").then(
-		({ installPiCandidate }) => installPiCandidate(config, binding.fixedSkill, logger, (event) => {
-			process.stdout.write(`${JSON.stringify(event)}\n`);
-		}),
+		({ installPiCandidate }) => installPiCandidate(config, binding.fixedSkill, logger, publish),
 	);
 	const daemon = await createPaseoDaemon(config, logger, {
 		lazyTerminalWorker: true,
@@ -79,7 +82,8 @@ try {
 	});
 	await daemon.start();
 	process.stdout.write("AGENT_INFRA_PASEO_READY\n");
-	if (observer || piSkill) {
+	const fixedSkillObserver = piSkill || openCodeSkill;
+	if (observer || fixedSkillObserver) {
 		for await (const line of { [Symbol.asyncIterator]: () => input }) {
 			if (line.length > 512) throw new Error();
 			const command = JSON.parse(line);
@@ -91,11 +95,11 @@ try {
 				))) observer.arm(command);
 			else if (observer && command.type === "disarm" && typeof command.token === "string")
 				observer.disarm(command.token);
-			else if (piSkill && command.type === "arm-pi-skill" && typeof command.token === "string" &&
+			else if (fixedSkillObserver && command.type === `arm-${binding.provider}-skill` && typeof command.token === "string" &&
 				typeof command.nativeSessionId === "string" && typeof command.parameter === "string" &&
-				Number.isSafeInteger(command.expiresAt)) piSkill.arm(command);
-			else if (piSkill && command.type === "disarm-pi-skill" && typeof command.token === "string")
-				piSkill.disarm(command.token);
+				Number.isSafeInteger(command.expiresAt)) fixedSkillObserver.arm(command);
+			else if (fixedSkillObserver && command.type === `disarm-${binding.provider}-skill` && typeof command.token === "string")
+				fixedSkillObserver.disarm(command.token);
 			else throw new Error();
 		}
 	} else await input.next();

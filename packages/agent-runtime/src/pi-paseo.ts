@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
+import { awaitPaseoSkillSubmission } from "./paseo-fixed-skill-invocation.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -149,11 +150,7 @@ export async function configurePaseoPi(
 						modelFreeCommand.attempted = true;
 						throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 					}
-					if (session.paseoPiSkill) {
-						if (!(await session.paseoPiSkill.submitted))
-							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
-						session.paseoPiSkill.authority.assertOperationCurrent();
-					}
+					await awaitPaseoSkillSubmission(session.paseoSkillInvocation);
 					return openModelRequest(purpose);
 				},
 			});

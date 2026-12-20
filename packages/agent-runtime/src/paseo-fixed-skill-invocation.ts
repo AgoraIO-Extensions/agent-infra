@@ -3,20 +3,33 @@ import { NativeMetadataProjectionV1Schema } from "@agent-infra/contracts/runtime
 import type { RuntimeDriverExecutionContextV1 } from "./driver.js";
 import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import type {
-	PaseoPiSkillAcceptance,
-	PaseoPiSkillParameter,
-} from "./paseo-pi-skill.js";
+	PaseoSkillAcceptance,
+	PaseoSkillParameter,
+} from "./paseo-skill-observation.js";
 
-export type PaseoPiSkillInvocation = {
+export type PaseoFixedSkillInvocation = {
+	readonly provider: "pi" | "opencode";
 	readonly authority: NonNullable<
 		RuntimeDriverExecutionContextV1["nativeSkill"]
 	>;
-	readonly parameter: PaseoPiSkillParameter;
+	readonly parameter: PaseoSkillParameter;
 	readonly name: string;
 	readonly submitted: Promise<boolean>;
 	markSubmitted(): void;
-	recordAcceptance(acceptance: PaseoPiSkillAcceptance): Promise<void>;
+	recordAcceptance(acceptance: PaseoSkillAcceptance): Promise<void>;
 };
+
+export function nativePaseoSkillName(skill: PaseoFixedSkillInstallation) {
+	return skill.template === "pi" ? `skill:${skill.name}` : skill.name;
+}
+
+export async function awaitPaseoSkillSubmission(
+	skill: PaseoFixedSkillInvocation | undefined,
+) {
+	if (!skill) return;
+	if (!(await skill.submitted)) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+	skill.authority.assertOperationCurrent();
+}
 
 function digest(value: unknown) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
