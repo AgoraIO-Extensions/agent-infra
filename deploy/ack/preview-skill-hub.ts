@@ -3,6 +3,7 @@ import { createPrivateKey, createPublicKey } from "node:crypto";
 import type { PreviewSlot } from "./preview-slot.ts";
 
 export const previewSkillHubInvalid = "PREVIEW_SKILL_HUB_INPUT_INVALID";
+export const previewSkillHubIsolationUnavailable = "PREVIEW_SKILL_HUB_ISOLATION_UNAVAILABLE";
 export const skillPolicyFile = "skill-admission-policy.json";
 export const skillPolicyPath = "config/worker/" + skillPolicyFile;
 export const skillPublicKeyFile = "skill-signer-public.pem";
@@ -10,9 +11,16 @@ export const skillPublicKeyPath = "material/" + skillPublicKeyFile;
 export const skillPrivateKeyPath = "material/skill-signer.pem";
 export const skillMount = "/var/run/agent-infra/skill-hub";
 export const skillStoreEndpoint = "http://agent-infra-minio:9000";
+const roleFiles = [skillPolicyFile, skillPublicKeyFile, "skill-signer.pem", "signer-private.pem", "access-key-id", "secret-access-key"];
 export const skillReservedRolePaths = ["api", "worker"].flatMap(role =>
-	[skillPolicyFile, skillPublicKeyFile, "skill-signer.pem", "signer-private.pem", "access-key-id", "secret-access-key"]
-		.map(name => "config/" + role + "/" + name)).filter(path => path !== skillPolicyPath);
+	roleFiles.map(name => "config/" + role + "/" + name)).filter(path => path !== skillPolicyPath);
+// These paths have consumers beyond the manifest Secret references.
+const otherRoleMaterials = new Set([
+	"material/relay-key", "material/encryption-public.json", "material/runtime-grant-public.pem",
+	"material/postgres-initialization.sql", "material/object-storage-credentials.json",
+	"material/file-signing.pem", "material/file-signing-public.pem", "material/installation.json",
+	"material/task-acceptance.json",
+]);
 
 const secretName = /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/u;
 const secretKey = /^[A-Za-z0-9._-]+$/u;
@@ -23,23 +31,28 @@ type Store = { secretName: string; accessKeyKey: string; secretKeyKey: string; b
 type Settings = { agentVersion: string; store: Store };
 type Items = Record<string, { type?: string; keys: Record<string, string> }>;
 
-export function previewSkillHubSettings(slot: PreviewSlot, [first, second]: any[]): Settings | undefined {
+export function previewSkillHubSettings(slot: PreviewSlot, [slotValues, genericValues, certificate]: any[]): Settings | undefined {
 	if (slot !== "p3") return;
-	const a = first?.skillHub;
-	const b = second?.skillHub;
-	assert(a?.previewMaterials === undefined && b?.previewMaterials === undefined, previewSkillHubInvalid);
-	const enabled = b?.enabled ?? a?.enabled;
+	const slotHub = slotValues?.skillHub;
+	const genericHub = genericValues?.skillHub;
+	assert(!Object.hasOwn(certificate ?? {}, "skillHub") && !Object.hasOwn(certificate ?? {}, "agentVersion"), previewSkillHubInvalid);
+	for (const layer of [slotValues, genericValues, certificate]) {
+		assert(!Object.hasOwn(layer?.skillHub ?? {}, "previewMaterials") &&
+			["api", "worker"].every(role =>
+				roleFiles.every(name => !Object.hasOwn(layer?.configuration?.[role] ?? {}, name))), previewSkillHubInvalid);
+	}
+	const slotStorage = slotHub?.objectStorage;
+	const genericStorage = genericHub?.objectStorage;
+	assert(!(slotHub && genericHub && Object.keys(slotHub).some(key => key !== "objectStorage" && Object.hasOwn(genericHub, key))) &&
+		!(Object.hasOwn(slotValues ?? {}, "agentVersion") && Object.hasOwn(genericValues ?? {}, "agentVersion")) &&
+		!(slotStorage && genericStorage && Object.keys(slotStorage).some(key => Object.hasOwn(genericStorage, key))), previewSkillHubInvalid);
+	const enabled = genericHub?.enabled ?? slotHub?.enabled;
 	if (enabled === undefined || enabled === false) return;
-	assert(enabled === true && (a?.enabled === undefined || b?.enabled === undefined) &&
-		(first?.agentVersion === undefined || second?.agentVersion === undefined) &&
-		!a?.scannerImage && !b?.scannerImage, previewSkillHubInvalid);
-	const agentVersion = second?.agentVersion ?? first?.agentVersion;
-	const storageA = a?.objectStorage;
-	const storageB = b?.objectStorage;
-	assert(typeof agentVersion === "string" && agentVersionPattern.test(agentVersion) &&
-		!(storageA && storageB && Object.keys(storageA).some(key => Object.hasOwn(storageB, key))), previewSkillHubInvalid);
+	assert(enabled === true && !slotHub?.scannerImage && !genericHub?.scannerImage, previewSkillHubInvalid);
+	const agentVersion = genericValues?.agentVersion ?? slotValues?.agentVersion;
+	assert(typeof agentVersion === "string" && agentVersionPattern.test(agentVersion), previewSkillHubInvalid);
 	const storage = { secretName: "agent-infra-skill-store", accessKeyKey: "accessKeyId", secretKeyKey: "secretAccessKey",
-		bucket: "agent-infra-skill-packages", ...storageA, ...storageB };
+		bucket: "agent-infra-skill-packages", ...slotStorage, ...genericStorage };
 	const { secretName: name, accessKeyKey, secretKeyKey, bucket } = storage;
 	assert(storage.enabled === true && !storage.image && typeof name === "string" && secretName.test(name) &&
 		typeof accessKeyKey === "string" && secretKey.test(accessKeyKey) &&
@@ -58,7 +71,7 @@ export function previewSkillHubSignerReference({ store }: Settings, formats: Rec
 		Object.keys(credentials.keys).length === 2, previewSkillHubInvalid);
 	const access = credentials.keys[store.accessKeyKey];
 	const secret = credentials.keys[store.secretKeyKey];
-	assert([access, secret].every(path => typeof path === "string" && storagePath.test(path) && formats[path] === "text") &&
+	assert([access, secret].every(path => typeof path === "string" && storagePath.test(path) && !otherRoleMaterials.has(path) && formats[path] === "text") &&
 		access !== secret, previewSkillHubInvalid);
 	const all = Object.entries(items).flatMap(([name, item]) =>
 		Object.entries(item.keys).map(([key, path]) => ({ name, key, path })));

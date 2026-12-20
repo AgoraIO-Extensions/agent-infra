@@ -41,3 +41,15 @@
             - {key: {{ .root.Values.skillHub.previewMaterials.key | quote }}, path: signer-private.pem}
       {{- end }}
 {{- end -}}
+
+
+{{- define "ack.validatePreviewSkillHubSandboxSecretRefs" -}}
+{{- $skill := .Values.skillHub | default dict -}}
+{{- if $skill.previewMaterials -}}
+{{- $manual := .Values.connectionManualInstallation -}}
+{{- $sandboxSecrets := list (dig "workerCaSecretRef" "name" "" $manual) (dig "hostTlsSecretRef" "name" "" $manual) (dig "connectionCallbackAuthSecretRef" "name" "" .Values.platformApi) -}}
+{{- if or (has $skill.previewMaterials.name $sandboxSecrets) (has $skill.objectStorage.secretName $sandboxSecrets) -}}
+{{- fail "p3 Skill Hub Secrets cannot be projected by Connection manual installation" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

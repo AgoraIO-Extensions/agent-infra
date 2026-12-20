@@ -18,7 +18,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
+import { decodeHelmRelease } from "../deploy/ack/copy-helm-history.ts";
 import {
 	databaseInitialization,
 	previewDatabaseInitializationScript,
@@ -27,7 +29,10 @@ import {
 	pack,
 	previewClaudePaseoBindingFromArchive,
 } from "../deploy/ack/preflight-results.ts";
-import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
+import {
+	preflightPreviewSkillHubWrite,
+	renderPreviewChart,
+} from "../deploy/ack/preview-chart.ts";
 import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
@@ -194,7 +199,7 @@ function fixture(t, id, base = "registry.example/preview-project/agent-infra") {
 	};
 }
 
-test("actual p3 Helm render isolates Skill signing and mounts the selected store for only the serving roles", async (t) => {
+test("actual p3 Helm render mounts Skill materials by role, but Worker RBAC prevents deployment", async (t) => {
 	const f = fixture(t, "p3");
 	f.setLane({
 		...f.lane,
@@ -290,24 +295,103 @@ test("actual p3 Helm render isolates Skill signing and mounts the selected store
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+	const renderInput = {
+		slot: f.slot,
+		release: f.release,
+		chart,
+		work: f.root,
+		ingressClassName: "nginx",
+		skillHubEnabled: true,
+		helm: (args) => {
+			assert.ok(
+				["lint", "template"].includes(args[0]),
+				"unexpected Helm write",
+			);
+			return helm(args);
+		},
+		kube: (args) => {
+			assert.deepEqual(
+				args,
+				["version", "-o", "json"],
+				"unexpected Kubernetes write",
+			);
+			return JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } });
+		},
+	};
 	const render = (overrides = {}) =>
 		renderPreviewChart({
-			slot: f.slot,
-			release: f.release,
-			chart,
-			work: f.root,
-			ingressClassName: "nginx",
-			skillHubEnabled: true,
+			...renderInput,
 			options: { pending: true, expectedUid: uid },
-			helm,
-			kube: () => JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
 			...overrides,
 		});
-	const { documents } = await render();
+	const { documents, manifest, values: rendered } = await render();
+
 	const get = (kind, name) =>
 		documents.find(
 			(object) => object.kind === kind && object.metadata.name === name,
 		);
+	// Evaluate the chart's namespaced binding against both the signer and a release history record.
+	const workerAccount = get("Deployment", "agent-infra-worker").spec.template
+		.spec.serviceAccountName;
+	const binding = get("RoleBinding", "agent-infra-worker");
+	assert.ok(
+		binding.subjects.some(
+			(subject) =>
+				subject.kind === "ServiceAccount" &&
+				subject.name === workerAccount &&
+				(subject.namespace ?? binding.metadata.namespace ?? f.namespace) ===
+					f.namespace,
+		),
+	);
+	assert.equal(binding.roleRef.kind, "Role");
+	const rules = get(binding.roleRef.kind, binding.roleRef.name).rules;
+	for (const verb of ["get", "list", "watch"])
+		assert.ok(
+			rules.some(
+				(rule) =>
+					rule.apiGroups.includes("") &&
+					rule.resources.includes("secrets") &&
+					rule.verbs.includes(verb) &&
+					!rule.resourceNames,
+			),
+		);
+
+	const history = {
+		type: "helm.sh/release.v1",
+		metadata: {
+			namespace: f.namespace,
+			name: "sh.helm.release.v1.agent-infra.v1",
+		},
+		data: {
+			release: Buffer.from(
+				gzipSync(
+					JSON.stringify({ config: rendered.values, manifest }),
+				).toString("base64"),
+				"ascii",
+			).toString("base64"),
+		},
+	};
+	const archived = decodeHelmRelease(history.data.release);
+	const signerBytes = get("Secret", "fixture-signer").data["private.pem"];
+	assert.equal(
+		archived.config.chartSecrets.items["fixture-signer"].data["private.pem"],
+		signerBytes,
+	);
+	assert.equal(
+		parseAllDocuments(archived.manifest)
+			.map((doc) => doc.toJSON())
+			.find(
+				(resource) =>
+					resource?.kind === "Secret" &&
+					resource.metadata.name === "fixture-signer",
+			).data["private.pem"],
+		signerBytes,
+	);
+	await assert.rejects(
+		preflightPreviewSkillHubWrite(renderInput),
+		/PREVIEW_SKILL_HUB_ISOLATION_UNAVAILABLE/u,
+	);
+
 	for (const role of ["api", "worker"]) {
 		const pod = get("Deployment", "agent-infra-" + role).spec.template.spec;
 		const app = pod.containers.find(
@@ -376,6 +460,45 @@ test("actual p3 Helm render isolates Skill signing and mounts the selected store
 			render({ helm: () => assert.fail("Unexpected Helm call"), ...changes }),
 			/PREVIEW_SKILL_HUB_INPUT_INVALID|PREVIEW_RENDER_PATH_INVALID|PREVIEW_RENDER_SOURCE_INVALID/u,
 		);
+	f.config("values-generic-chart-p3.yaml", { skillHub: { enabled: false } });
+	await rejectBeforeHelm();
+	f.config("values-generic-chart-p3.yaml", {
+		configuration: { worker: { [policyFile]: "duplicate-policy" } },
+	});
+	await rejectBeforeHelm();
+	f.config("values-generic-chart-p3.yaml", {});
+	f.config("environments/p3/certificate.json", {
+		...certificate,
+		configuration: { api: { "skill-signer-public.pem": "duplicate-trust" } },
+	});
+	await rejectBeforeHelm();
+	f.config("environments/p3/certificate.json", certificate);
+
+	f.config("values-generic-chart-p3.yaml", {
+		skillHub: { objectStorage: { bucket: "p3-complementary-store" } },
+	});
+	const complementary = await render();
+	assert.match(complementary.manifest, /p3-complementary-store/u);
+	f.config("values-generic-chart-p3.yaml", {});
+
+	const relay = "material/relay-key";
+	f.material(relay, "fixture-relay-material");
+	f.config("environments/p3/deploy-materials.json", {
+		...descriptor,
+		files: { ...descriptor.files, [relay]: "text" },
+	});
+	f.material("secrets.json", {
+		items: {
+			...materialItems,
+			"agent-infra-skill-store": {
+				keys: { accessKeyId: relay, secretAccessKey: secret },
+			},
+		},
+	});
+	await rejectBeforeHelm();
+	f.material("secrets.json", { items: materialItems });
+	f.config("environments/p3/deploy-materials.json", descriptor);
+
 	await rejectBeforeHelm({
 		release: {
 			...f.release,
@@ -415,6 +538,14 @@ test("actual p3 Helm render isolates Skill signing and mounts the selected store
 	await rejectBeforeHelm();
 	unlinkSync(join(f.root, ".secrets/p3", workerPolicy));
 	await rejectBeforeHelm();
+	await assert.rejects(
+		preflightPreviewSkillHubWrite({
+			...renderInput,
+			kube: () =>
+				assert.fail("material must be checked before any cluster call"),
+		}),
+		/PREVIEW_RENDER_PATH_INVALID/u,
+	);
 	f.material(workerPolicy, policy);
 	await assert.rejects(
 		render({
@@ -427,6 +558,50 @@ test("actual p3 Helm render isolates Skill signing and mounts the selected store
 		}),
 		/PREVIEW_SKILL_HUB_INPUT_INVALID/u,
 	);
+
+	const tls = {
+		name: "fixture-host-tls",
+		certKey: "tls.crt",
+		keyKey: "tls.key",
+	};
+	const ca = { name: "fixture-worker-ca", key: "ca.crt" };
+	for (const conflict of [
+		{ workerCaSecretRef: { ...ca, name: "agent-infra-skill-store" } },
+		{ hostTlsSecretRef: { ...tls, name: "fixture-signer" } },
+	]) {
+		f.config("values-p3.yaml", {
+			...values,
+			connectionManualInstallation: {
+				enabled: true,
+				workerCaSecretRef: ca,
+				hostTlsSecretRef: tls,
+				hostCaSecretRef: ca,
+				readbackTlsSecretRef: tls,
+				exceptionApproval: Object.fromEntries(
+					[
+						"schemaVersion",
+						"kind",
+						"policy",
+						"notAfter",
+						"maximumPinnedPrincipals",
+						"verificationWindowHours",
+						"connectionRelease",
+						"systemAccessFingerprint",
+						"approvalSource",
+					].map((key) => [key, "fixture"]),
+				),
+				...conflict,
+			},
+		});
+		await assert.rejects(render(), (error) => {
+			assert.match(
+				String(error.stderr ?? error.message),
+				/p3 Skill Hub Secrets cannot be projected by Connection manual installation/u,
+			);
+			return true;
+		});
+	}
+	f.config("values-p3.yaml", values);
 
 	f.material(fileConfigPath, {
 		storage: {
@@ -441,6 +616,12 @@ test("actual p3 Helm render isolates Skill signing and mounts the selected store
 		...values,
 		skillHub: { ...values.skillHub, enabled: false },
 	});
+	f.config("values-generic-chart-p3.yaml", {
+		configuration: { worker: { [policyFile]: "duplicate-policy" } },
+	});
+	await rejectBeforeHelm({ skillHubEnabled: false });
+	f.config("values-generic-chart-p3.yaml", {});
+
 	const disabled = await render({ skillHubEnabled: false });
 	assert.ok(
 		disabled.documents.some(

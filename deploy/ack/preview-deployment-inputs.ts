@@ -20,7 +20,7 @@ import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import {
-	previewSkillHubInvalid, skillPolicyPath,
+	previewSkillHubInvalid, skillPolicyPath, skillPrivateKeyPath,
 	skillPublicKeyPath, skillReservedRolePaths, verifyPreviewSkillPolicy, verifyPreviewSkillSigner,
 } from "./preview-skill-hub.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -581,13 +581,14 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			// The publisher has no Helm or workspace dependencies. The writer evaluates the
 			// approved values and requires this policy before an enabled release can render.
 			check(!Object.hasOwn(descriptor.files, skillPolicyPath));
-			const policy = read(paths.secrets + skillPolicyPath);
+			const needsSigner = required.has(skillPrivateKeyPath);
+			const policy = read(paths.secrets + skillPolicyPath, needsSigner);
 			if (policy) {
 				for (const path of skillReservedRolePaths)
 					check(!Object.hasOwn(descriptor.files, path) && !data.contains(paths.secrets + path));
 				verifyPreviewSkillPolicy(policy);
 				if (!Object.hasOwn(descriptor.files, skillPublicKeyPath)) {
-					const publicKey = read(paths.secrets + skillPublicKeyPath);
+					const publicKey = read(paths.secrets + skillPublicKeyPath, needsSigner);
 					if (publicKey) verifyPreviewSkillSigner(publicKey);
 				}
 			}

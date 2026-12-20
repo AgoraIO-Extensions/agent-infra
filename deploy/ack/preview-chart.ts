@@ -7,9 +7,9 @@ import { initializationFromResources, previewDatabaseInitializationScript } from
 import { browserSiteName, validateBrowserSiteIngress, type BrowserSiteProjection } from "./preview-browser-acceptance-site.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
-import { renderPreviewValues } from "./preview-render-values.ts";
+import { readPreviewInput, readPreviewSkillHubSettings, renderPreviewValues } from "./preview-render-values.ts";
 import {
-	previewSkillHubInvalid, skillMount, skillPolicyFile, skillPublicKeyFile, skillStoreEndpoint,
+	previewSkillHubInvalid, previewSkillHubIsolationUnavailable, skillMount, skillPolicyFile, skillPublicKeyFile, skillStoreEndpoint,
 } from "./preview-skill-hub.ts";
 import { previewSlot } from "./preview-slot.ts";
 
@@ -184,6 +184,25 @@ function verifyPreviewSkillHubProjection(
 			}
 		}
 	}
+}
+
+// The ordinary writer calls this before replacement, bootstrap, or adoption can mutate p3.
+export async function preflightPreviewSkillHubWrite(input: Omit<Render, "options">) {
+	const selected = previewSlot(input.slot.id);
+	if (selected !== "p3") return;
+	const root = realpathSync(input.slot.laneRoot);
+	const settings = await readPreviewSkillHubSettings(root, selected);
+	assert(input.skillHubEnabled === Boolean(settings), previewSkillHubInvalid);
+	if (!settings) return;
+	const installed = JSON.parse((await readPreviewInput(join(root, ".secrets", selected), "material/installation.json")).toString("utf8"));
+	await renderPreviewChart({
+		...input,
+		options: { pending: true, ...(installed.namespaceUid === undefined
+			? { beforeNamespaceBinding: true } : { expectedUid: installed.namespaceUid }) },
+	});
+	// The Worker can read namespace-wide Secrets, including Helm release history.
+	// Keep this release out of the writer until both copies can be isolated.
+	throw new Error(previewSkillHubIsolationUnavailable);
 }
 
 export async function renderPreviewChart({ slot, release, chart, work, ingressClassName, skillHubEnabled, postgresInitializationSecret, options, provenance, browserSite, browserSiteRevision, helm, kube }: Render) {

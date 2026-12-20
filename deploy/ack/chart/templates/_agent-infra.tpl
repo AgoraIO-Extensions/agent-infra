@@ -267,6 +267,9 @@ enabled route misses its Worker transport or a Secret reference. Messages name v
 {{- define "agentInfra.connectionManualInstallationPreflight" -}}
 {{- $manual := .Values.connectionManualInstallation | default dict -}}
 {{- $enabled := eq ($manual.enabled | default false) true -}}
+{{- if $enabled -}}
+{{- include "ack.validatePreviewSkillHubSandboxSecretRefs" . -}}
+{{- end -}}
 {{- $configuration := .Values.configuration | default dict -}}
 {{- if and $enabled (not $configuration.enabled) -}}
 {{- fail "connectionManualInstallation needs configuration.enabled: the chart adds the Worker install transport to the Worker configuration module" -}}

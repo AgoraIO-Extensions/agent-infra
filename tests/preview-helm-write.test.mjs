@@ -185,7 +185,7 @@ function fixture(
 			assert.deepEqual(observed, { previewSlot: provenance });
 			assert.equal(options.expectedUid, uid);
 			assert.equal(ingressClassName, "fixture-nginx");
-			assert.equal(skillHubEnabled, true);
+			assert.equal(skillHubEnabled, id !== "p3");
 			assert.equal(postgresInitializationSecret, "fixture-postgres-init");
 			state(options.pending ? "preflight render" : "deployment render");
 			if (options.pending && failure === "preflight render")
@@ -506,7 +506,7 @@ esac
 					namespaceUid: uid,
 					approved: {
 						messagingEnabled: false,
-						skillHubEnabled: true,
+						skillHubEnabled: id !== "p3",
 						ingressClassName: "fixture-nginx",
 						postgresInitializationSecret: "fixture-postgres-init",
 						postgresImage: "fixture-postgres",
@@ -1025,6 +1025,21 @@ test("pending Claude Paseo withdrawal resumes only the installed revision and se
 		"Helm smoke test",
 	]);
 	assert.equal(pending.exit, record.exit);
+});
+
+test("p3 Skill Hub cannot reach the Helm or Kubernetes writer with the current Worker permissions", async (t) => {
+	const f = fixture(t, "p3");
+	await assert.rejects(
+		f.run(
+			{},
+			{
+				approved: { skillHubEnabled: true },
+				kube: () => assert.fail("unexpected Kubernetes call"),
+				helm: () => assert.fail("unexpected Helm write"),
+			},
+		),
+		/PREVIEW_SKILL_HUB_ISOLATION_UNAVAILABLE/u,
+	);
 });
 
 for (const slot of ["p1", "p2", "p3"]) {

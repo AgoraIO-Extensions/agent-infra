@@ -1350,12 +1350,20 @@ test("p3 Skill Hub archives the maintained Worker policy and keeps signing and s
 	});
 	const policyPath = "config/worker/skill-admission-policy.json";
 	mkdirSync(dirname(f.file(base + policyPath)), { recursive: true });
-	writeFileSync(f.file(base + policyPath), policy);
 	const { publicKey } = generateKeyPairSync("ed25519");
 	writeFileSync(
 		f.file(base + "material/skill-signer-public.pem"),
 		publicKey.export({ type: "spki", format: "pem" }),
 	);
+
+	f.commit();
+	const before = readFileSync(f.secretFile);
+	assert.throws(
+		() => publishInputs(f.env),
+		/PREVIEW_SLOT_CONFIGURATION_NOT_READY/u,
+	);
+	assert.deepEqual(readFileSync(f.secretFile), before);
+	writeFileSync(f.file(base + policyPath), policy);
 	const sha = f.commit();
 	publishInputs(f.env);
 	const work = join(f.dir, "skill-hub");

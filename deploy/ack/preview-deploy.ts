@@ -548,6 +548,18 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				}
 				// Each script joins the result once it loads, so a later refusal still lists the earlier one.
 				await loadAppSourceScripts(app.root, "PREVIEW_APP_SOURCE_UNSUPPORTED", result.appModules);
+				if (inputs.slot === "p3") {
+					const auditSkillHubLogs = logsReady;
+					logsReady = false;
+					const { preflightPreviewSkillHubWrite }: typeof import("./preview-chart.ts") =
+						await import(pathToFileURL(join(checkout, "deploy/ack/preview-chart.ts")).href);
+					await preflightPreviewSkillHubWrite({
+						slot, release: target, chart: env.AGENT_INFRA_CHART_DIR!, work, kube, helm,
+						ingressClassName: approved.ingressClassName, skillHubEnabled: approved.skillHubEnabled,
+						postgresInitializationSecret: approved.postgresInitializationSecret,
+					});
+					logsReady = auditSkillHubLogs;
+				}
 				const candidateFile = join(laneRoot, ".secrets", inputs.slot, "config/worker/browser-conformance-candidate.json");
 				const candidatePresent = lstatSync(candidateFile, { throwIfNoEntry: false });
 				if (candidatePresent) logsReady = false;

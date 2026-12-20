@@ -207,6 +207,20 @@ export async function readPreviewClaudePaseoCandidate(slot: PreviewInstallationS
 	return candidate;
 }
 
+export async function readPreviewSkillHubSettings(root: string, selected: ReturnType<typeof previewSlot>) {
+	if (selected !== "p3" || !existsSync(join(root, "values-p3.yaml"))) return;
+	const { parseDocument } = await import("yaml");
+	const files = ["values-p3.yaml", "values-generic-chart-p3.yaml", "environments/p3/certificate.json"];
+	const values = await Promise.all(files.map(async (path, index) => {
+		if (index === 2 && !existsSync(join(root, path))) return;
+		const bytes = await readPreviewInput(root, path);
+		const doc = parseDocument(bytes.toString("utf8"), { uniqueKeys: true, logLevel: "silent" });
+		assert(!doc.errors.length, previewSkillHubInvalid);
+		return doc.toJS({ maxAliasCount: 20 });
+	}));
+	return previewSkillHubSettings(selected, values);
+}
+
 export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
@@ -251,15 +265,7 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	const materialDescriptor = existsSync(join(environment, "deploy-materials.json"))
 		? await readPreviewInput(environment, "deploy-materials.json") : undefined;
 	const materials = materialDescriptor && json(materialDescriptor);
-	const parseDocument = selected === "p3" && existsSync(join(root, "values-p3.yaml"))
-		? (await import("yaml")).parseDocument : undefined;
-	const skillHub = parseDocument ? previewSkillHubSettings(selected, await Promise.all(["values-p3.yaml", "values-generic-chart-p3.yaml"]
-			.map(async path => {
-				const content = await readPreviewInput(root, path);
-				const doc = parseDocument(content.toString("utf8"), { uniqueKeys: true, logLevel: "silent" });
-				assert(!doc.errors.length, previewSkillHubInvalid);
-				return doc.toJS({ maxAliasCount: 20 });
-			}))) : undefined;
+	const skillHub = await readPreviewSkillHubSettings(root, selected);
 
 	const manifestBytes = await readPreviewInput(secrets, "secrets.json");
 	const manifest = json<{ items: Record<string, { type?: string; keep?: boolean; keys: Record<string, string> }> }>(manifestBytes);
@@ -286,7 +292,8 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		const [policy, publicKey] = await Promise.all([
 			readPreviewInput(secrets, "config/worker/" + skillPolicyFile), readPreviewInput(secrets, skillPublicKeyPath),
 		]);
-		assert(parseDocument && materialDescriptor, previewSkillHubInvalid);
+		assert(materialDescriptor, previewSkillHubInvalid);
+		const { parseDocument } = await import("yaml");
 		for (const bytes of [policy, manifestBytes, materialDescriptor])
 			assert(!parseDocument(bytes.toString("utf8"), { uniqueKeys: true, logLevel: "silent" }).errors.length,
 				previewSkillHubInvalid);

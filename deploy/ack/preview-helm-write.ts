@@ -24,6 +24,7 @@ import { bootstrapPreviewRegistryPull, verifyRenderedPreviewRegistry } from "./p
 import { verifyPreviewPullImages } from "./preview-registry-pull.ts";
 import type { PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSingleAgentRelease } from "./preview-single-agent.ts";
+import { previewSkillHubIsolationUnavailable } from "./preview-skill-hub.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { previewClaudePaseoBindingFromArchive } from "./preflight-results.ts";
 import { hostedWriter, updateSlot } from "./preview-slot-writer.ts";
@@ -79,6 +80,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		verifyPreviewCandidateRecordProtection, verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyLivePreviewClaudePaseo, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 	} = { ...services, ...io };
 	const selected = previewSlot(slot.id);
+	assert(selected !== "p3" || !approved.skillHubEnabled, previewSkillHubIsolationUnavailable);
 	const lane = loadPreviewLane(slot);
 	const { namespace, release, productionHosts, cluster } = lane;
 	const invalid = "PREVIEW_HELM_TARGET_CHANGED";

@@ -101,6 +101,10 @@ export const skillMaterialization = {
 
 ## p3 受保护预览输入
 
+现有 p3 Worker 服务账号可读同一命名空间的 Secret，涵盖签名 Secret 和 Helm 发布历史。
+Helm 历史会保存签名材料所在的 values 和渲染清单。签名隔离完成前，预览 writer 会在
+替换和引导写入前拒绝启用 Skill Hub。以下输入契约供合成渲染和后续隔离复核。
+
 p3 使用已有的预览发布、材料来源与安装回读。批准的槽位 values 显式设置
 `skillHub.enabled: true`、`skillHub.objectStorage.enabled: true` 和固定 `agentVersion`。
 启用时使用本次应用发布绑定的 Platform API 镜像。扫描器和存储镜像使用该发布的固定镜像。
