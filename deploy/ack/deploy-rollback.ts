@@ -141,7 +141,6 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			}
 			protectedSource(source.confirm);
 			let sourceFailure: RollbackError | undefined;
-			const start = io.singleAgentStart ?? spawnSync;
 			const result = runPreviewSingleAgentRollback(target, { phase, revision: targetRevision }, (command, args, options) => {
 				if (options.input !== undefined) {
 					try { source.confirmSql(options.input); }
@@ -150,7 +149,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 						throw sourceFailure;
 					}
 				}
-				return start(command, args, options);
+				return io.singleAgentStart ? io.singleAgentStart(command, args, options) : spawnSync(command, args, options);
 			});
 			if (sourceFailure) throw sourceFailure;
 			if (result.status !== 0) throw new RollbackError(code, result.status, { cause: new Error(result.errorCode) });
