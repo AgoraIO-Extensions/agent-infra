@@ -48,10 +48,14 @@ FROM builder AS runtime-deployment
 RUN cp -a /prod/agent-runtime-host /prod/agent-runtime-host-app \
     && node scripts/split-pnpm-deployment.mjs /prod/agent-runtime-host-app /prod/agent-runtime-host-dependencies
 
-# The byte relay is image-owned and built without package downloads.
+# Compile the runtime-owned control code with the workspace-pinned compiler.
+FROM builder AS paseo-stdio-build
+RUN pnpm --filter @agent-infra/agent-runtime-host exec tsc -p ../../deploy/runtime/paseo/stdio/tsconfig.json --outDir /paseo-stdio
+
+# Seal the emitted modules in the shared image stage.
 FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS paseo-stdio
 ARG SOURCE_COMMIT=unknown
-COPY --chown=0:0 --chmod=0444 deploy/runtime/paseo/stdio/ /opt/paseo/stdio/
+COPY --from=paseo-stdio-build --chown=0:0 --chmod=0444 /paseo-stdio/ /opt/paseo/stdio/
 RUN chmod 0555 /opt/paseo /opt/paseo/stdio \
  && SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
   import {createHash} from "node:crypto"; \

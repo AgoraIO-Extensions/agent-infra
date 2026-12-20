@@ -26,10 +26,17 @@ export function protectPaseoStdioProcess() {
 	) {
 		throw new Error("RUNTIME_PASEO_STDIO_PROCESS_UNPROTECTED");
 	}
-	const libc = require("koffi").load("libc.so.6");
+	const koffi: typeof import("koffi") = require("koffi");
+	const libc = koffi.load("libc.so.6");
 	try {
-		const prctl = libc.func("int prctl(int option, unsigned long value, unsigned long, unsigned long, unsigned long)");
-		if (prctl(4, 0, 0, 0, 0) !== 0 || prctl(3, 0, 0, 0, 0) !== 0 || statSync("/proc/self/fd").uid !== 0) {
+		const prctl = libc.func(
+			"int prctl(int option, unsigned long value, unsigned long, unsigned long, unsigned long)",
+		);
+		if (
+			prctl(4, 0, 0, 0, 0) !== 0 ||
+			prctl(3, 0, 0, 0, 0) !== 0 ||
+			statSync("/proc/self/fd").uid !== 0
+		) {
 			throw new Error("RUNTIME_PASEO_STDIO_PROCESS_UNPROTECTED");
 		}
 	} finally {

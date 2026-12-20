@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { closeSync } from "node:fs";
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, Socket } from "node:net";
 import test from "node:test";
 import { preparePaseoStdioPeer } from "/opt/paseo/stdio/peer.mjs";
 import { protectPaseoStdioProcess } from "/opt/paseo/stdio/protection.mjs";
@@ -30,12 +30,18 @@ const harnessProgram = `
 	const relayPath = variant === "wrong-program" ? "-e" : relayProgram;
 	const options = variant === "wrong-program" ? ["process.stdin.resume()"] : [];
 	const spawnEnv = variant === "wrong-environment" ? { SYNTHETIC: "yes" } : {};
+	const usesSocketpair = variant === "socketpair" || variant === "wrong-socketpair";
 	const relay = spawn(process.execPath, ["--disable-sigusr1", relayPath, ...options], {
-		cwd: "/", env: spawnEnv, stdio: [3, 6, "ignore", 7],
+		cwd: "/", env: spawnEnv,
+		stdio: [usesSocketpair ? "pipe" : 3, usesSocketpair ? "pipe" : 6, "ignore", 7],
 	});
 	relay.once("spawn", () => {
 		for (const fd of [3, 6, 7, 8]) closeSync(fd);
-		process.send(relay.pid);
+		process.send({
+			pid: relay.pid,
+			writer: usesSocketpair ? relay.stdin._handle.fd : 4,
+			reader: usesSocketpair ? relay.stdout._handle.fd : 5,
+		});
 	});
 	process.on("message", async (message) => {
 		if (message === "protect") {
@@ -43,9 +49,24 @@ const harnessProgram = `
 			protectPaseoStdioProcess();
 			process.send("protected");
 		} else if (message === "bytes") {
-			const data = createReadStream(null, { fd: 5 });
+			const data = usesSocketpair ? relay.stdout : createReadStream(null, { fd: 5 });
 			data.once("data", (chunk) => process.send([...chunk]));
+			if (usesSocketpair) relay.stdin.write(Buffer.from([0xcd, 0, 0xff]));
+			else writeSync(4, Buffer.from([0xcd, 0, 0xff]));
+		} else if (message === "send-after-stdout-eof") {
+			const data = usesSocketpair ? relay.stdout : createReadStream(null, { fd: 5 });
+			data.once("end", () => {
+				const payload = Buffer.from([0x80, 0x00, 0x02]);
+				if (usesSocketpair) relay.stdin.end(payload);
+				else {
+					writeSync(4, payload);
+					closeSync(4);
+				}
+			});
+			data.resume();
+		} else if (message === "buffer-stdio") {
 			writeSync(4, Buffer.from([0xcd, 0, 0xff]));
+			process.send("buffered");
 		} else if (message === "tool") {
 			const probe = [
 				'const { readlinkSync } = require("node:fs");',
@@ -90,7 +111,7 @@ async function fixture(t, variant = "valid") {
 	const controlPath = "/run/paseo-stdio/original-control.sock";
 	controlServer.listen(controlPath);
 	await once(controlServer, "listening");
-	const hostControl = createConnection(controlPath);
+	const hostControl = createConnection({ path: controlPath, allowHalfOpen: true });
 	const [originalControl] = await accepted;
 	originalControl.on("error", () => {});
 	hostControl.on("error", () => {});
@@ -104,7 +125,7 @@ async function fixture(t, variant = "valid") {
 		originalControl.destroy();
 		await new Promise((resolve) => controlServer.close(resolve));
 	});
-	const [relayPid] = await Promise.race([
+	const [{ pid: relayPid, writer, reader }] = await Promise.race([
 		launch,
 		exited.then(([code]) => assert.fail(`Harness exited before reporting its child (${code})`)),
 	]);
@@ -112,6 +133,7 @@ async function fixture(t, variant = "valid") {
 		native,
 		relayPid,
 		hostControl,
+		originalControl,
 		permit,
 		async prepare(onPeer, extra = {}) {
 			const harness = pidfdOpen(native.pid, 0);
@@ -120,8 +142,8 @@ async function fixture(t, variant = "valid") {
 			transferred = true;
 			return preparePaseoStdioPeer({
 				harness, relay,
-				harnessInputWriter: variant === "wrong-pipe" ? 5 : 4,
-				harnessOutputReader: 5,
+				harnessInputWriter: variant === "wrong-pipe" || variant === "wrong-socketpair" ? reader : writer,
+				harnessOutputReader: reader,
 				startGate: startWrite,
 				originalPermit: permit.signal,
 				originalControl,
@@ -193,12 +215,15 @@ test("only the fixed relay on the original Harness pipes can advance the permit"
 	assert.deepEqual((await hostBytes)[0], Buffer.from([0xcd, 0, 0xff]));
 	assert.deepEqual((await harnessBytes)[0], [0xab, 0, 0xfe]);
 	const closed = once(peer, "close");
+	const relayExited = once(f.native, "message");
 	f.permit.abort();
 	await closed;
+	assert.equal((await relayExited)[0], "relay-closed");
+	assert.equal(f.native.exitCode, null);
 	await deniedPeer();
 });
 
-for (const variant of ["wrong-program", "wrong-environment", "wrong-pipe"]) {
+for (const variant of ["wrong-program", "wrong-environment", "wrong-pipe", "wrong-socketpair"]) {
 	test(`rejects ${variant} before opening the listener`, { timeout: 10000 }, async (t) => {
 		const f = await fixture(t, variant);
 		await assert.rejects(f.prepare(() => assert.fail("invalid launch admitted")), /STDIO_PEER_UNAVAILABLE/);
@@ -295,4 +320,102 @@ test("revocation during channel binding releases no relay bytes", { timeout: 100
 	await channel.activate();
 	await afterBind;
 	await deniedPeer();
+});
+
+test("an unconnected Host control socket cannot start a relay", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	const unused = new Socket();
+	t.after(() => unused.destroy());
+	await assert.rejects(f.prepare(() => assert.fail("unconnected Host admitted"), {
+		originalControl: unused,
+	}), /STDIO_PEER_UNAVAILABLE/);
+	await deniedPeer();
+});
+
+test("the local Host control write end revokes a half-open channel", { timeout: 10000 }, async (t) => {
+	let resolvePeer;
+	const attached = new Promise((resolve) => { resolvePeer = resolve; });
+	const f = await fixture(t);
+	const channel = await f.prepare(resolvePeer);
+	await f.protect();
+	await channel.activate();
+	const peer = await attached;
+	const unexpected = [];
+	peer.on("data", (chunk) => unexpected.push(chunk));
+	const closed = once(peer, "close");
+	const relayExited = once(f.native, "message");
+	const remoteEnd = once(f.hostControl.resume(), "end");
+	f.originalControl.end();
+	await remoteEnd;
+	assert.equal(f.hostControl.writable, true);
+	await closed;
+	assert.equal((await relayExited)[0], "relay-closed");
+	assert.deepEqual(unexpected, []);
+	await deniedPeer();
+});
+
+test("isolation lost during Host binding releases no buffered stdio", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	const buffered = once(f.native, "message");
+	f.native.send("buffer-stdio");
+	assert.equal((await buffered)[0], "buffered");
+	let isolated = true;
+	let resolvePeer;
+	const attached = new Promise((resolve) => { resolvePeer = resolve; });
+	const channel = await f.prepare((peer) => {
+		isolated = false;
+		resolvePeer(peer);
+	}, { assertProtectedLayout: async () => isolated });
+	await f.protect();
+	await channel.activate();
+	const peer = await attached;
+	const chunks = [];
+	peer.on("data", (chunk) => chunks.push(chunk));
+	await once(peer, "close");
+	assert.deepEqual(chunks, []);
+	await deniedPeer();
+});
+
+test("Linux proves the two Unix socketpairs from Node native stdio", { timeout: 10000 }, async (t) => {
+	let resolvePeer;
+	const attached = new Promise((resolve) => { resolvePeer = resolve; });
+	const f = await fixture(t, "socketpair");
+	const channel = await f.prepare(resolvePeer);
+	assert.match(await readlink(`/proc/${f.relayPid}/fd/0`), /^socket:/);
+	assert.match(await readlink(`/proc/${f.relayPid}/fd/1`), /^socket:/);
+	await f.protect();
+	await channel.activate();
+	const peer = await attached;
+	const hostBytes = once(peer, "data");
+	const harnessBytes = once(f.native, "message");
+	peer.resume();
+	peer.write(Buffer.from([0xab, 0, 0xfe]));
+	f.native.send("bytes");
+	assert.deepEqual((await hostBytes)[0], Buffer.from([0xcd, 0, 0xff]));
+	assert.deepEqual((await harnessBytes)[0], [0xab, 0, 0xfe]);
+	f.permit.abort();
+});
+
+test("the guarded stream preserves half-close on an admitted native socketpair", { timeout: 10000 }, async (t) => {
+	let resolvePeer;
+	const attached = new Promise((resolve) => { resolvePeer = resolve; });
+	const f = await fixture(t, "socketpair");
+	const channel = await f.prepare(resolvePeer);
+	await f.protect();
+	await channel.activate();
+	const peer = await attached;
+	const initial = once(peer, "data");
+	const originalOutput = once(f.native, "message");
+	peer.resume();
+	peer.write(Buffer.from([0xb0]));
+	f.native.send("bytes");
+	assert.deepEqual((await initial)[0], Buffer.from([0xcd, 0, 0xff]));
+	assert.deepEqual((await originalOutput)[0], [0xb0]);
+	const chunks = [];
+	peer.on("data", (chunk) => chunks.push(chunk));
+	const ended = once(peer, "end");
+	f.native.send("send-after-stdout-eof");
+	peer.end();
+	await ended;
+	assert.deepEqual(Buffer.concat(chunks), Buffer.from([0x80, 0x00, 0x02]));
 });
