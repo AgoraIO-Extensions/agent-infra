@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
 import { runAcceptance } from "../deploy/ack/acceptance-run.ts";
 import { createAcceptanceSessionFlow } from "../deploy/ack/acceptance-session.ts";
@@ -592,6 +593,143 @@ for (const [where, begin, end] of [
 		assert.deepEqual(receipt.templates, {});
 	});
 }
+
+for (const rejectedClose of [false, true]) {
+	test(`cancel drains the admitted browser step even when its close ${rejectedClose ? "rejects" : "succeeds"}`, async () => {
+		const f = fixture("all");
+		const started = Promise.withResolvers();
+		const cleanupStarted = Promise.withResolvers();
+		const finishClose = Promise.withResolvers();
+		const finishCreate = Promise.withResolvers();
+		let creation;
+		const close = async () => {
+			f.trace.push("browser-close-start");
+			cleanupStarted.resolve();
+			await finishClose.promise;
+			f.trace.push("browser-close-done");
+		};
+		f.options.browserJourneys = async (results, _owner, cancellation) => {
+			creation = cancellation.request("POST", async () => {
+				f.trace.push("browser-create");
+				started.resolve();
+				await finishCreate.promise;
+				f.trace.push("browser-write-settled");
+			});
+			try {
+				await cancellation
+					.untilCancelled(() => creation)
+					.catch(() => undefined);
+				if (!cancellation.signal.aborted) f.trace.push("browser-submit");
+			} finally {
+				await close();
+			}
+			if (rejectedClose) throw new Error(secret);
+			results.codex.browser = { stage: "passed", passed: true };
+		};
+		const settled = f.run().then((receipt) => {
+			f.trace.push("receipt");
+			return receipt;
+		});
+		try {
+			await started.promise;
+			f.cancellation.cancel();
+			await cleanupStarted.promise;
+			await nextTurn();
+			assert.deepEqual(f.trace, [
+				...normal,
+				"browser-create",
+				"browser-close-start",
+			]);
+			finishCreate.resolve();
+			await creation;
+			await nextTurn();
+			assert.deepEqual(f.trace, [
+				...normal,
+				"browser-create",
+				"browser-close-start",
+				"browser-write-settled",
+			]);
+		} finally {
+			finishCreate.resolve();
+			finishClose.resolve();
+			await settled;
+		}
+		const receipt = await settled;
+		assert.deepEqual(f.trace, [
+			...normal,
+			"browser-create",
+			"browser-close-start",
+			"browser-write-settled",
+			"browser-close-done",
+			...cleanup,
+			...bothCloses,
+			"receipt",
+		]);
+		assert.equal(receipt.passed, false);
+		assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
+		assert.equal(receipt.apiCredentialRevoked, true);
+		assert(
+			Object.values(receipt.templates).every(
+				({ browser }) => browser === undefined,
+			),
+		);
+		assert.equal(receipt.features, undefined);
+		for (const value of [token, relayKey, userId, agentId, secret]) {
+			assert(!JSON.stringify(receipt).includes(value));
+		}
+	});
+}
+
+test("an ordinary browser rejection releases once after the step ends and stays redacted", async () => {
+	const f = fixture("all");
+	f.options.browserJourneys = async () => {
+		f.trace.push("browser-rejected");
+		throw new Error(secret);
+	};
+	const receipt = await f.run();
+	assert.deepEqual(f.trace, [
+		...normal,
+		"browser-rejected",
+		...cleanup,
+		...bothCloses,
+	]);
+	assert.equal(receipt.passed, false);
+	assert.equal(receipt.error, "ACCEPTANCE_RUN_FAILED");
+	assert(!JSON.stringify(receipt).includes(secret));
+});
+
+test("cancellation can still abandon a pending non-browser read", async () => {
+	const started = Promise.withResolvers();
+	const complete = Promise.withResolvers();
+	const f = fixture("existing", {
+		onTemplate({ cancellation }) {
+			return cancellation.request("GET", () => {
+				started.resolve();
+				return complete.promise;
+			});
+		},
+	});
+	const run = f.run();
+	await started.promise;
+	f.cancellation.cancel();
+	try {
+		await nextTurn();
+		assert.deepEqual(f.trace, [
+			"config",
+			"key",
+			"recovery",
+			"issue",
+			"codex",
+			...cleanup,
+			...bothCloses,
+		]);
+	} finally {
+		complete.resolve();
+	}
+	const receipt = await run;
+	assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
+	assert.deepEqual(receipt.templates, {});
+});
 
 async function employee(name = "owner", verified = userId) {
 	const popup = Promise.withResolvers();
