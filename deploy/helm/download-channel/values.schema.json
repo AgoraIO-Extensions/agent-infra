@@ -1,0 +1,134 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target", "role", "release", "namespace", "replicas", "host", "path", "servicePort", "image", "podAnnotation"],
+  "oneOf": [
+    {"properties": {"role": {"const": "client"}}, "required": ["client"], "not": {"required": ["egress"]}},
+    {"properties": {"role": {"const": "egress"}}, "required": ["egress"], "not": {"required": ["client"]}}
+  ],
+  "definitions": {
+    "name": {"type": "string", "maxLength": 63, "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?$"},
+    "host": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"},
+    "key": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z][a-z0-9-]*/[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,61}[a-zA-Z0-9])?$"},
+    "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+    "alias": {"type": "string", "pattern": "^[A-Z][A-Z0-9-]{0,31}$"},
+    "image": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)*@sha256:[a-f0-9]{64}$"},
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["namespace", "policy", "label", "clientAlias", "egressAlias", "repository", "artifactJob", "hintPrefix", "selectors"],
+      "properties": {
+        "namespace": {"$ref": "#/definitions/name"},
+        "policy": {"$ref": "#/definitions/name"},
+        "label": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "value"],
+          "properties": {
+            "key": {"$ref": "#/definitions/key"},
+            "value": {"$ref": "#/definitions/name"}
+          }
+        },
+        "clientAlias": {"$ref": "#/definitions/alias"},
+        "egressAlias": {"$ref": "#/definitions/alias"},
+        "repository": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"},
+        "artifactJob": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,99}$"},
+        "hintPrefix": {"type": "string", "pattern": "^\\.[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}-$"},
+        "selectors": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["curl", "gitV1", "gitV2", "gitV3"],
+          "properties": {
+            "curl": {"$ref": "#/definitions/name"},
+            "gitV1": {"$ref": "#/definitions/name"},
+            "gitV2": {"$ref": "#/definitions/name"},
+            "gitV3": {"$ref": "#/definitions/name"}
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "target": {"enum": ["client", "egress"]},
+    "role": {"enum": ["client", "egress"]},
+    "release": {"$ref": "#/definitions/name"},
+    "namespace": {"$ref": "#/definitions/name"},
+    "replicas": {"type": "integer", "minimum": 2},
+    "host": {"$ref": "#/definitions/host"},
+    "path": {"type": "string", "pattern": "^/[A-Za-z0-9][A-Za-z0-9/_-]{0,127}$"},
+    "servicePort": {"$ref": "#/definitions/port"},
+    "image": {"$ref": "#/definitions/image"},
+    "podAnnotation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "value"],
+      "properties": {
+        "key": {"$ref": "#/definitions/key"},
+        "value": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9./_-]{0,127}$"}
+      }
+    },
+    "client": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secret", "podLabel", "clusterDomain", "policyPort", "channels", "runner"],
+      "properties": {
+        "secret": {"$ref": "#/definitions/name"},
+        "podLabel": {"$ref": "#/definitions/key"},
+        "clusterDomain": {"$ref": "#/definitions/host"},
+        "policyPort": {"$ref": "#/definitions/port"},
+        "channels": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "port"],
+            "properties": {
+              "name": {"$ref": "#/definitions/name"},
+              "port": {"$ref": "#/definitions/port"}
+            }
+          }
+        },
+        "runner": {"$ref": "#/definitions/runner"}
+      }
+    },
+    "egress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policyImage", "policyPort", "healthPort", "identitySecret", "proxySecret", "ingress", "exits"],
+      "properties": {
+        "policyImage": {"$ref": "#/definitions/image"},
+        "policyPort": {"$ref": "#/definitions/port"},
+        "healthPort": {"$ref": "#/definitions/port"},
+        "identitySecret": {"$ref": "#/definitions/name"},
+        "proxySecret": {"$ref": "#/definitions/name"},
+        "ingress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["className", "annotationPrefix", "connectTimeout", "ioTimeout"],
+          "properties": {
+            "className": {"$ref": "#/definitions/name"},
+            "annotationPrefix": {"$ref": "#/definitions/host"},
+            "connectTimeout": {"type": "integer", "minimum": 1},
+            "ioTimeout": {"type": "integer", "minimum": 1}
+          }
+        },
+        "exits": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "host", "port"],
+            "properties": {
+              "name": {"$ref": "#/definitions/name"},
+              "host": {"$ref": "#/definitions/host"},
+              "port": {"$ref": "#/definitions/port"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{{- if eq .Values.role "egress" }}
+{{- $current := semverCompare ">=1.19-0" .Capabilities.KubeVersion.Version }}
+{{- $ingress := .Values.egress.ingress }}
+apiVersion: networking.k8s.io/{{ ternary "v1" "v1beta1" $current }}
+kind: Ingress
+metadata:
+  name: {{ .Release.Name | quote }}
+  annotations:
+    kubernetes.io/ingress.class: {{ $ingress.className | quote }}
+    {{ $ingress.annotationPrefix }}/strip-path: "true"
+    {{ $ingress.annotationPrefix }}/protocols: "https"
+    {{ $ingress.annotationPrefix }}/methods: "GET"
+    {{ $ingress.annotationPrefix }}/read-timeout: {{ $ingress.ioTimeout | quote }}
+    {{ $ingress.annotationPrefix }}/write-timeout: {{ $ingress.ioTimeout | quote }}
+spec:
+  rules:
+    - host: {{ .Values.host | quote }}
+      http:
+        paths:
+          - path: {{ .Values.path | quote }}
+{{- if $current }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ .Release.Name | quote }}
+                port:
+                  number: {{ .Values.servicePort }}
+{{- else }}
+            backend:
+              serviceName: {{ .Release.Name | quote }}
+              servicePort: {{ .Values.servicePort }}
+{{- end }}
+{{- end }}

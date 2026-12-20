@@ -1,0 +1,33 @@
+{{- $v := .Values -}}
+{{- if or (ne $v.target $v.role) (ne .Release.Name $v.release) (ne .Release.Namespace $v.namespace) -}}
+  {{- fail "unexpected download target, release or namespace" -}}
+{{- end -}}
+{{- $ports := list ($v.servicePort | int) -}}
+{{- $names := list -}}
+{{- if eq $v.role "client" -}}
+  {{- $runner := $v.client.runner -}}
+  {{- if or (eq $v.namespace $runner.namespace) (eq $v.client.podLabel "app.kubernetes.io/instance") -}}
+    {{- fail "runner and download workloads must have separate identities" -}}
+  {{- end -}}
+  {{- if ne (len (uniq (values $runner.selectors))) 4 -}}
+    {{- fail "each immutable selector needs its own name" -}}
+  {{- end -}}
+  {{- $names = list "balance" "install" -}}
+  {{- range $v.client.channels -}}
+    {{- $ports = append $ports (.port | int) -}}
+    {{- $names = append $names .name -}}
+  {{- end -}}
+{{- else -}}
+  {{- $ports = list ($v.servicePort | int) ($v.egress.policyPort | int) ($v.egress.healthPort | int) -}}
+  {{- $destinations := list -}}
+  {{- range $v.egress.exits -}}
+    {{- $names = append $names .name -}}
+    {{- $destinations = append $destinations (printf "%s:%v" .host .port) -}}
+  {{- end -}}
+  {{- if ne (len (uniq $destinations)) (len $destinations) -}}
+    {{- fail "exit destinations must be distinct" -}}
+  {{- end -}}
+{{- end -}}
+{{- if or (ne (len (uniq $ports)) (len $ports)) (ne (len (uniq $names)) (len $names)) -}}
+  {{- fail "duplicate listener port or name" -}}
+{{- end -}}
