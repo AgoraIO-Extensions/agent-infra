@@ -7,11 +7,15 @@ import {
 import {
 	type ClaudePaseoCandidateBindingV1,
 	claudePaseoScopeIdentityV1,
+	type PaseoStdioCandidateBindingV1,
+	paseoStdioCandidateIdentityV1,
 } from "@agent-infra/model-catalog";
 import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
 
 export function createApiPreviewCandidateAdmissionV1(options: {
-	readonly binding: ClaudePaseoCandidateBindingV1;
+	readonly binding:
+		| ClaudePaseoCandidateBindingV1
+		| PaseoStdioCandidateBindingV1;
 	readonly bindingSha256: string;
 	readonly instance: string;
 	readonly origin: string;
@@ -19,10 +23,14 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 	readonly fetch?: typeof fetch;
 }): NonNullable<PostgresConversationExecutionOptionsV1["candidateAdmission"]> {
 	const url = new URL(previewCandidateDecisionPath, options.origin);
-	const identity = claudePaseoScopeIdentityV1(options.binding);
+	const binding = options.binding;
+	const stdio = "driver" in binding ? binding : undefined;
+	const identity =
+		"driver" in binding
+			? paseoStdioCandidateIdentityV1(binding)
+			: claudePaseoScopeIdentityV1(binding);
 	const process = randomUUID();
 	return async ({ agentId, actorId, principalKind, operation }) => {
-		const { binding } = options;
 		const target = binding.target;
 		if (target.agentId !== agentId) return undefined;
 		if (
@@ -81,6 +89,11 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 				receipt.bindingSha256 !== options.bindingSha256 ||
 				receipt.source !== binding.scope.source ||
 				receipt.configurationRevision !== target.configurationRevision ||
+				(stdio &&
+					(receipt.runtimeRevision !== stdio.target.runtimeRevision ||
+						receipt.installed.runId !== String(stdio.target.installedRun) ||
+						receipt.installed.attempt !==
+							String(stdio.target.installedAttempt))) ||
 				receipt.imageDigest !== target.imageDigest ||
 				receipt.scopeSha256 !== identity.sha256 ||
 				receipt.validUntil !== identity.validUntil ||
@@ -91,6 +104,10 @@ export function createApiPreviewCandidateAdmissionV1(options: {
 				configurationRevision: receipt.configurationRevision,
 				runtimeRevision: receipt.runtimeRevision,
 				validUntil: receipt.validUntil,
+				...("provider" in identity && {
+					paseoStdioCandidate: identity,
+					imageDigest: receipt.imageDigest,
+				}),
 				release,
 			};
 		} catch (error) {

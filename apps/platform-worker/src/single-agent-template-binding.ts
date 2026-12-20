@@ -5,8 +5,10 @@ import { validateImageRegistryAdmissionResultV1 } from "@agent-infra/contracts/w
 import type { ImageRegistryAdapterV1 } from "@agent-infra/image-registry";
 import {
 	type ClaudePaseoCandidateBindingV1,
+	type PaseoStdioCandidateBindingV1,
 	parseAdoptedTemplateValidationV2,
 	resolveClaudePaseoCandidateModelBindingV1,
+	resolvePaseoStdioCandidateModelBindingV1,
 	type StandardTemplateModelBindingV1,
 	standardTemplateDefinitionsV1,
 	standardTemplateReadinessV1,
@@ -147,6 +149,7 @@ export interface WorkerTemplateBindingSourceV1 {
 	readonly templateModelBindings?: readonly StandardTemplateModelBindingV1[];
 	readonly singleAgentTemplateRelease?: WorkerSingleAgentTemplateReleaseV1;
 	readonly claudePaseoCandidate?: ClaudePaseoCandidateBindingV1;
+	readonly paseoStdioCandidate?: PaseoStdioCandidateBindingV1;
 	readonly committedTemplateReleases?: ReadonlyMap<
 		string,
 		WorkerSingleAgentTemplateReleaseV1
@@ -227,7 +230,7 @@ export async function readClaudePaseoConfigurationRevisionV1(
 	source: WorkerTemplateBindingSourceV1,
 	agentId: string,
 ) {
-	const candidate = source.claudePaseoCandidate;
+	const candidate = source.paseoStdioCandidate ?? source.claudePaseoCandidate;
 	if (candidate?.target.agentId !== agentId) return undefined;
 	try {
 		const current = await source.readStandardTemplateReleaseAuthority?.({
@@ -237,7 +240,9 @@ export async function readClaudePaseoConfigurationRevisionV1(
 		});
 		if (
 			current?.outcome === "found" &&
-			current.source.imageDigest === candidate.target.imageDigest
+			current.source.imageDigest === candidate.target.imageDigest &&
+			(!("runtimeRevision" in candidate.target) ||
+				current.runtimeRevision === candidate.target.runtimeRevision)
 		)
 			return current.configurationRevision;
 	} catch {
@@ -252,6 +257,20 @@ export function workerTemplateBindingsForAgentV1(
 	currentConfigurationRevision?: number,
 ) {
 	const catalog = source.templateModelBindings ?? [];
+	const stdio = source.paseoStdioCandidate;
+	if (stdio?.target.agentId === agentId) {
+		if (currentConfigurationRevision === undefined) return [];
+		try {
+			const scoped = resolvePaseoStdioCandidateModelBindingV1(stdio, catalog, {
+				agentId,
+				revision: currentConfigurationRevision,
+				runtimeRevision: stdio.target.runtimeRevision,
+			});
+			return scoped ? [scoped] : [];
+		} catch {
+			return [];
+		}
+	}
 	if (source.claudePaseoCandidate?.target.agentId === agentId) {
 		const others = catalog.filter((binding) => binding.templateId !== "claude");
 		if (currentConfigurationRevision === undefined) return others;

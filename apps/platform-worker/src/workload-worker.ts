@@ -43,6 +43,7 @@ import { createWorkspaceSnapshotObserverV1 } from "./workspace-snapshot-observat
 export interface PlatformWorkloadWorkerOptionsV1
 	extends Omit<WorkloadRuntimeOptionsV1, "workerId"> {
 	readonly databaseUrl: string;
+	readonly paseoStdioBindingSha256?: string;
 	readonly supportsRelayIssuer?: (
 		id: string,
 		revision: number,

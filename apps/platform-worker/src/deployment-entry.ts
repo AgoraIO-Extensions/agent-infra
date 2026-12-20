@@ -1236,31 +1236,48 @@ async function createPreparedOwning(
 	const maintenanceReader = new PostgresAgentConfigurationQueryV1({
 		databaseUrl: productionWorkload.databaseUrl,
 	});
-	const candidate = productionWorkload.claudePaseoCandidate;
+	const stdio = productionWorkload.paseoStdioCandidate;
+	const candidate = stdio ?? productionWorkload.claudePaseoCandidate;
 	const candidateInstance = process.env.PLATFORM_WORKER_CANDIDATE_INSTANCE_UID;
 	const candidateDirectory = new URL("file:///var/run/agent-infra/deployment/");
 	const expectedCandidateTarget =
 		process.env.PLATFORM_WORKER_CLAUDE_PASEO_TARGET;
+	if (
+		stdio &&
+		expectedCandidateTarget &&
+		expectedCandidateTarget !== stdio.target.agentId
+	)
+		throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 	const [candidateBytes, candidateCredential] = candidate
 		? await Promise.all([
-				readFile(
-					new URL("claude-paseo-candidate-binding.json", candidateDirectory),
-				).catch(() => undefined),
+				stdio
+					? undefined
+					: readFile(
+							new URL(
+								"claude-paseo-candidate-binding.json",
+								candidateDirectory,
+							),
+						).catch(() => undefined),
 				readFile(
 					new URL(previewCandidateDecisionTokenFile, candidateDirectory),
 					"utf8",
 				).catch(() => ""),
 			])
 		: [undefined, ""];
+	const bindingSha256 =
+		productionWorkload.paseoStdioBindingSha256 ??
+		(candidateBytes && previewCandidateSha256(candidateBytes));
 	const candidateAdoption =
 		candidate &&
-		expectedCandidateTarget === candidate.target.agentId &&
-		candidateBytes &&
+		((stdio && !expectedCandidateTarget) ||
+			expectedCandidateTarget === candidate.target.agentId) &&
+		bindingSha256 &&
+		(!stdio || /^[a-f0-9]{64}$/u.test(candidateCredential)) &&
 		candidateInstance
 			? createWorkerPreviewCandidateAdoptionV1({
 					client: productionWorkload.client,
 					binding: candidate,
-					bindingSha256: previewCandidateSha256(candidateBytes),
+					bindingSha256,
 					instance: candidateInstance,
 					async readCurrent() {
 						const current =

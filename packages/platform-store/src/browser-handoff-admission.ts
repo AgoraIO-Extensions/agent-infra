@@ -17,6 +17,7 @@ import {
 import postgres from "./observed-postgres.js";
 import {
 	type CandidateAdmission,
+	readPaseoStdioSessionBindingV1,
 	runCandidateAdmissionTransaction,
 } from "./preview-candidate-admission.js";
 
@@ -261,8 +262,26 @@ export class PostgresBrowserHandoffAdmissionTransactionV1
 					.then(({ result }) => result),
 			admission,
 			request.authority.agentId,
-			(transaction) =>
-				this.#admitInTransaction(transaction, request, decide, isAuthorized),
+			async (transaction) => {
+				if (
+					requiresCandidate &&
+					!isDeepStrictEqual(
+						admission?.paseoStdioCandidate,
+						await readPaseoStdioSessionBindingV1(
+							transaction,
+							request.command.conversationId,
+							request.authority.agentId,
+						),
+					)
+				)
+					return { outcome: "denied", reason: "authorization_lost" };
+				return this.#admitInTransaction(
+					transaction,
+					request,
+					decide,
+					isAuthorized,
+				);
+			},
 		);
 	}
 

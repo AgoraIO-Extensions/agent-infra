@@ -50,6 +50,10 @@ import {
 } from "./application-task-authorization.js";
 import { lockConversation, lockOutbox } from "./conversation-dispatch-sql.js";
 import {
+	paseoStdioSessionBindingMatchesV1,
+	readPaseoStdioSessionBindingV1,
+} from "./preview-candidate-admission.js";
+import {
 	isSessionSandboxCapacityCurrentV1,
 	isSessionSandboxPolicyCurrentV1,
 	readSessionExecutorInstanceStateV2,
@@ -406,6 +410,17 @@ async function reconciliationContext(
 	const state = decoded.state;
 	const verified = state.verified;
 	if (!verified) return waiting("workload_not_ready");
+	if (
+		!paseoStdioSessionBindingMatchesV1(
+			await readPaseoStdioSessionBindingV1(
+				transaction,
+				sandbox.sessionId,
+				sandbox.agentId,
+			),
+			verified.modelProjection,
+		)
+	)
+		return waiting("policy_changed");
 	const deployment = verifiedSessionDeploymentV1(verified);
 	if (
 		state.phase !== "ready" ||

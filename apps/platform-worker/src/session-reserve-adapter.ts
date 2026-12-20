@@ -68,6 +68,7 @@ export interface SessionSandboxReserveAdapterOptionsV1 {
 		| "policy"
 		| "templateModelBindings"
 		| "claudePaseoCandidate"
+		| "paseoStdioCandidate"
 		| "readStandardTemplateReleaseAuthority"
 		| "holdCandidateDecision"
 		| "singleAgentTemplateRelease"
@@ -431,6 +432,8 @@ function assembleReserveAdapter(
 		claim: SessionSandboxReserveObservationV1,
 	): Promise<boolean> => {
 		identityClaim(claim);
+		if (options.workload.paseoStdioCandidate?.target.agentId === claim.agentId)
+			return false;
 		const candidate = options.workload.claudePaseoCandidate;
 		if (
 			candidate?.target.agentId === claim.agentId &&

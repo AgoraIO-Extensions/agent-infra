@@ -1,3 +1,7 @@
+import {
+	type PaseoStdioCandidateIdentityV1,
+	PaseoStdioCandidateIdentityV1Schema,
+} from "@agent-infra/contracts/runtime";
 import type { Transaction } from "./conversation-dispatch-common.js";
 
 export type CandidateAdmission = (input: {
@@ -10,6 +14,8 @@ export type CandidateAdmission = (input: {
 			readonly configurationRevision: number;
 			readonly runtimeRevision: number;
 			readonly validUntil: number;
+			readonly paseoStdioCandidate?: PaseoStdioCandidateIdentityV1;
+			readonly imageDigest?: string;
 			release(): Promise<void>;
 	  }
 	| undefined
@@ -31,17 +37,27 @@ export async function runCandidateAdmissionTransaction<T>(
 				revision: string;
 				runtime_revision: string;
 				current_scope: boolean;
+				source_kind: string;
+				template_id: string;
+				image_digest: string;
 			}[]
 		>`
 				select a.current_configuration_revision::text as revision, c.runtime_revision::text,
-					clock_timestamp() < ${new Date(admission.validUntil).toISOString()}::timestamptz as current_scope
+					clock_timestamp() < ${new Date(admission.validUntil).toISOString()}::timestamptz as current_scope,
+					c.configuration #>> '{source,kind}' as source_kind,
+					c.configuration #>> '{source,templateId}' as template_id,
+					c.configuration #>> '{source,imageDigest}' as image_digest
 				from platform.agents a join platform.agent_configuration_revisions c
 					on c.agent_id = a.id and c.revision = a.current_configuration_revision
 				where a.id = ${agentId} for share of a`;
 		return (
 			agent?.revision === String(admission.configurationRevision) &&
 			agent.runtime_revision === String(admission.runtimeRevision) &&
-			agent.current_scope
+			agent.current_scope &&
+			(!admission.paseoStdioCandidate ||
+				(agent.source_kind === "standard" &&
+					agent.template_id === admission.paseoStdioCandidate.provider &&
+					agent.image_digest === admission.imageDigest))
 		);
 	};
 	// On an acknowledged rollback of the savepoint, commit an empty outer
@@ -64,4 +80,50 @@ export async function runCandidateAdmissionTransaction<T>(
 	await admission.release().catch(() => {});
 	if (settled.outcome === "failure") throw settled.error;
 	return settled.value;
+}
+
+/** The allocation audit is written once, in the same transaction as the original Conversation. */
+export async function readPaseoStdioSessionBindingV1(
+	transaction: Transaction,
+	conversationId: string,
+	agentId: string,
+	run: <T>(statement: Promise<T>) => Promise<T> = (statement) => statement,
+) {
+	const rows = await run(transaction<{ binding: unknown }[]>`
+		select details->'paseoStdioCandidate' as binding
+		from platform.conversation_audit_events
+		where conversation_id = ${conversationId} and agent_id = ${agentId}
+			and action = 'conversation.sandbox.allocated'
+			and details ? 'paseoStdioCandidate'
+		limit 2`);
+	if (!rows.length) return undefined;
+	if (rows.length !== 1)
+		throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+	return PaseoStdioCandidateIdentityV1Schema.parse(rows[0]?.binding);
+}
+
+/** Compare only a strictly validated V4 binding with the original API decision. */
+export function paseoStdioSessionBindingMatchesV1(
+	original: PaseoStdioCandidateIdentityV1 | undefined,
+	projection: unknown,
+): boolean {
+	if (
+		!projection ||
+		typeof projection !== "object" ||
+		!("standardTemplateBinding" in projection)
+	)
+		return original === undefined;
+	const binding = projection.standardTemplateBinding;
+	const candidate =
+		binding && typeof binding === "object" && "paseoStdioCandidate" in binding
+			? binding.paseoStdioCandidate
+			: undefined;
+	if (candidate === undefined) return original === undefined;
+	const parsed = PaseoStdioCandidateIdentityV1Schema.safeParse(candidate);
+	return (
+		parsed.success &&
+		original?.sha256 === parsed.data.sha256 &&
+		original.provider === parsed.data.provider &&
+		original.validUntil === parsed.data.validUntil
+	);
 }

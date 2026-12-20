@@ -2746,7 +2746,7 @@ export function createConversationRuntimeV2(
 			)) as RuntimeBrowserSideEffectConfirmationResponseV3,
 		};
 	}
-	const connectionInstallation = {
+	const connectionInstallationTransport = {
 		activeExecutionIds() {
 			return [...activeInstallations.keys()];
 		},
@@ -2892,6 +2892,8 @@ export function createConversationRuntimeV2(
 					prepared.state.stopPending ||
 					prepared.state.generationIsolation ||
 					prepared.state.runtimeSubmitProtocol !== "v4" ||
+					(sandbox?.paseoStdioCandidate &&
+						prepared.target.originalStatusOnly) ||
 					!prepared.state.hostSessionRef ||
 					sandbox?.status !== "ready" ||
 					sandbox.desiredState !== "running" ||
@@ -3063,7 +3065,9 @@ export function createConversationRuntimeV2(
 						prepared.target.oauthServiceToken ?? prepared.target.serviceToken,
 					signing: installationSigning,
 					signal: active,
-					fetch: options.fetch,
+					fetch: candidateDecision.getStore()
+						? fetchWithCandidateDeadline
+						: options.fetch,
 					...(approved.connectionPrincipalId
 						? { connectionPrincipalId: approved.connectionPrincipalId }
 						: {}),
@@ -3100,6 +3104,24 @@ export function createConversationRuntimeV2(
 					throw error;
 				installationUnavailable();
 			}
+		},
+	};
+	const connectionInstallation = {
+		...connectionInstallationTransport,
+		async request(
+			input: Parameters<typeof connectionInstallationTransport.request>[0],
+			signal?: AbortSignal,
+		) {
+			const { claim, principal } = contextFor(input.execution);
+			return confirmCandidateDispatch(
+				{
+					agentId: claim.agentId,
+					actorId: principal.id,
+					principalKind: principal.kind,
+					operation: "connection.installation",
+				},
+				() => connectionInstallationTransport.request(input, signal),
+			);
 		},
 	};
 	return {

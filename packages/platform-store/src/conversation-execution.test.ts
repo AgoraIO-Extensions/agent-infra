@@ -517,30 +517,32 @@ let conformanceConfigurationVersion: 1 | 3 = 1;
 async function persistConformanceModelConfiguration(
 	modelConfiguration: ConversationModelConfigurationV1 | undefined,
 	executionAuthority = storeConformanceAuthority,
+	stdioProvider?: "codex" | "claude" | "pi" | "opencode",
 ): Promise<void> {
 	const revision = modelConfiguration?.configurationRevision ?? 1;
 	const record = {
 		schemaVersion: 1,
 		agentId: executionAuthority.agentId,
 		revision,
-		source: modelConfiguration
-			? {
-					kind: "standard",
-					templateId: "template_fixture",
-					imageDigest: `sha256:${"a".repeat(64)}`,
-					admissionRevision: "admission_fixture",
-					allowedEnvironmentKeys: [],
-					allowedSecretKeys: [],
-					platformManagedKeys: [],
-					connectionEnabled: false,
-				}
-			: {
-					kind: "custom",
-					imageDigest: `sha256:${"b".repeat(64)}`,
-					admissionRevision: "admission_fixture",
-					interactionMode: "platform-adapter",
-					connectionEnabled: false,
-				},
+		source:
+			modelConfiguration || stdioProvider
+				? {
+						kind: "standard",
+						templateId: stdioProvider ?? "template_fixture",
+						imageDigest: `sha256:${(stdioProvider ? "b" : "a").repeat(64)}`,
+						admissionRevision: "admission_fixture",
+						allowedEnvironmentKeys: [],
+						allowedSecretKeys: [],
+						platformManagedKeys: [],
+						connectionEnabled: false,
+					}
+				: {
+						kind: "custom",
+						imageDigest: `sha256:${"b".repeat(64)}`,
+						admissionRevision: "admission_fixture",
+						interactionMode: "platform-adapter",
+						connectionEnabled: false,
+					},
 		modelConfiguration: modelConfiguration
 			? {
 					catalogRevision: `catalog_fixture_${revision}`,
@@ -1138,10 +1140,21 @@ async function commandEffectCounts() {
 }
 
 describe("PostgreSQL Conversation command transaction", () => {
-	it.each(["commit", "expire"] as const)(
-		"settles actual API and Worker registration after a paused Conversation transaction: %s",
-		async (outcome) => {
-			await persistConformanceModelConfiguration(undefined, authority);
+	it.each([
+		["commit", undefined],
+		["expire", undefined],
+		["commit", "codex"],
+		["commit", "claude"],
+		["commit", "pi"],
+		["commit", "opencode"],
+	] as const)(
+		"settles actual API and Worker registration after a paused Conversation transaction: %s %s",
+		async (outcome, stdioProvider) => {
+			await persistConformanceModelConfiguration(
+				undefined,
+				authority,
+				stdioProvider,
+			);
 			const before = await commandEffectCounts();
 			const releases: number[] = [];
 			const workerFixture = fileURLToPath(
@@ -1158,6 +1171,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 					userId: string;
 					configurationRevision: number;
 					runtimeRevision: number;
+					stdioProvider?: "codex" | "claude" | "pi" | "opencode";
 					validUntil: number;
 					time: number;
 				}): {
@@ -1180,6 +1194,7 @@ describe("PostgreSQL Conversation command transaction", () => {
 				configurationRevision: 1,
 				runtimeRevision: 1,
 				validUntil: until,
+				stdioProvider,
 				time,
 			});
 			const candidateAdmission = await fixture.apiAdmission(async () => {
@@ -1215,6 +1230,14 @@ describe("PostgreSQL Conversation command transaction", () => {
 					expect(releases).toEqual([]);
 					expect(await commandEffectCounts()).toEqual(before);
 					expect(fixture.decisions).toHaveLength(1);
+					if (stdioProvider)
+						await expect(
+							candidateAdmission({
+								agentId: authority.agentId,
+								actorId: "unapproved",
+								operation: "conversation.create",
+							}),
+						).rejects.toThrow("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 					expect(() => fixture.retire()).toThrow(
 						"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
 					);
@@ -1241,6 +1264,43 @@ describe("PostgreSQL Conversation command transaction", () => {
 				expect((await commandEffectCounts()).conversations).toBe(
 					expectedConversations,
 				);
+				if (stdioProvider) {
+					const [pin] = await client`
+						select details->'paseoStdioCandidate' as binding
+						from platform.conversation_audit_events where action = 'conversation.sandbox.allocated'`;
+					expect(pin?.binding).toMatchObject({
+						provider: stdioProvider,
+						validUntil: until,
+					});
+					const created = await request;
+					if (created.outcome !== "accepted")
+						throw Error("Missing accepted candidate");
+					const conversationId = created.result.conversationId;
+					const ordinary = createConversation(authority);
+					const counts = await commandEffectCounts();
+					try {
+						await expect(
+							ordinary.useCase.readConversation({
+								schemaVersion: 1,
+								conversationId,
+							}),
+						).resolves.toMatchObject({ outcome: "found" });
+						const business = {
+							schemaVersion: 1 as const,
+							command: "message" as const,
+							conversationId,
+							text: "synthetic after withdrawal",
+							idempotencyKey: "after-withdrawal",
+							requestId: "after-withdrawal",
+							traceId: "after-withdrawal",
+						};
+						await expect(useCase.accept(business)).rejects.toThrow();
+						await expect(ordinary.useCase.accept(business)).rejects.toThrow();
+						expect(await commandEffectCounts()).toEqual(counts);
+					} finally {
+						await ordinary.transaction.close();
+					}
+				}
 				expect(releases).toEqual([expectedConversations]);
 				expect(fixture.decisions).toHaveLength(0);
 				expect(() => fixture.retire()).not.toThrow();

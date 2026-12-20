@@ -754,12 +754,21 @@ export function createProductionConversationRuntimeResolverV2(options: {
 			) {
 				const deployment = validateAgentWorkloadDesiredV1(frozen.deployment);
 				const browser = sdkBrowserTemplate(deployment, frozen.modelProjection);
+				const originalBinding = validateRuntimeModelProjectionV4(
+					frozen.modelProjection,
+				).standardTemplateBinding;
+				const originalStdio = originalBinding.paseoStdioCandidate;
 				const { sandbox, policy, observation, resourceFence } = frozen;
 				if (
 					!policy ||
 					!observation ||
-					browser?.modelBinding.driver !== "claude" ||
-					browser.modelBinding.transport !== "paseo-sdk-pod" ||
+					originalBinding.transport !== "paseo-sdk-pod" ||
+					(originalStdio
+						? !isDeepStrictEqual(
+								originalStdio,
+								sandboxResourceForDrain.paseoStdioCandidate,
+							)
+						: browser?.modelBinding.driver !== "claude") ||
 					sandbox.agentId !== input.agentId ||
 					sandbox.sessionId !== input.conversationId ||
 					sandbox.generation !== input.sessionGeneration ||
@@ -778,15 +787,17 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					policy.workloadRevision !== deployment.workloadRevision ||
 					observation.status !== "ready"
 				)
-					throw new Error("Original Claude Paseo Session is unavailable");
-				const currentBrowserDeadline = async () => {
+					throw new Error("Original Paseo Session is unavailable");
+				const currentCandidateDeadline = async () => {
 					const currentConfigurationRevision =
 						await readClaudePaseoConfigurationRevisionV1(
 							workload,
 							sandbox.agentId,
 						);
-					const active = workload.claudePaseoCandidate;
-					const original = browser.modelBinding.claudePaseoScope;
+					const active =
+						workload.paseoStdioCandidate ?? workload.claudePaseoCandidate;
+					const original =
+						originalStdio ?? browser?.modelBinding.claudePaseoScope;
 					if (
 						!original ||
 						original.validUntil <= Date.now() ||
@@ -800,11 +811,14 @@ export function createProductionConversationRuntimeResolverV2(options: {
 							workload,
 							sandbox.agentId,
 							currentConfigurationRevision,
-						).some((binding) =>
-							isDeepStrictEqual(binding, browser.modelBinding),
-						)
+						).some((binding) => isDeepStrictEqual(binding, originalBinding))
 					)
 						return undefined;
+					if (originalStdio)
+						return input.candidateBusinessDecision
+							? original.validUntil
+							: undefined;
+					if (!browser) return undefined;
 					const binding = {
 						agentId: sandbox.agentId,
 						sessionId: sandbox.sessionId,
@@ -836,7 +850,9 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					(!workload.holdCandidateDecision ||
 						input.candidateBusinessDecision === true);
 				const businessRenewalValidUntil =
-					renew || businessStatus ? await currentBrowserDeadline() : undefined;
+					renew || businessStatus
+						? await currentCandidateDeadline()
+						: undefined;
 				if (renew && businessRenewalValidUntil === undefined)
 					throw new ConversationRuntimeHostError(
 						"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
@@ -857,7 +873,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					service.name !== sandbox.resourceName ||
 					service.namespace !== policy.namespace
 				)
-					throw new Error("Original Claude Paseo resources changed");
+					throw new Error("Original Paseo resources changed");
 				const allocation = await allocationFor(
 					sandbox,
 					policy,
@@ -869,7 +885,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					false,
 					observation.resources.find((resource) => resource.kind === "Secret"),
 					{
-						retainedClaudePaseo: true,
+						retainedPaseo: true,
 						maintenanceBinding:
 							(await workload.readMaintenanceBinding?.(sandbox)) ?? null,
 					},
@@ -884,7 +900,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				);
 				input.signal.throwIfAborted();
 				if (observed.status !== "ready")
-					throw new Error("Original Claude Paseo Session is unavailable");
+					throw new Error("Original Paseo Session is unavailable");
 				const target = sessionTransport(
 					service.name,
 					service.namespace,
@@ -908,7 +924,7 @@ export function createProductionConversationRuntimeResolverV2(options: {
 				return {
 					...target,
 					workerId: signing.workerId,
-					sessionBrowserFacts: true,
+					...(browser && { sessionBrowserFacts: true as const }),
 					...(businessRenewalValidUntil === undefined
 						? {}
 						: { businessRenewalValidUntil }),
@@ -936,16 +952,60 @@ export function createProductionConversationRuntimeResolverV2(options: {
 					? state.verified?.deployment
 					: state.candidate.deployment,
 			);
-			const sessionBrowser = sdkBrowserTemplate(
-				deployment,
+			const modelProjection =
 				input.purpose === "business"
 					? state.candidate.modelProjection
-					: state.verified?.modelProjection,
-			);
+					: state.verified?.modelProjection;
+			const sessionBrowser = sdkBrowserTemplate(deployment, modelProjection);
+			if (input.purpose === "business") {
+				const active = workload.paseoStdioCandidate;
+				const projection =
+					modelProjection &&
+					(modelProjection as { schemaVersion?: unknown }).schemaVersion === 4
+						? validateRuntimeModelProjectionV4(modelProjection)
+						: undefined;
+				const frozen = projection?.standardTemplateBinding.paseoStdioCandidate;
+				if (
+					frozen ||
+					input.sandboxResource?.paseoStdioCandidate ||
+					active?.target.agentId === input.agentId
+				) {
+					const revision = await readClaudePaseoConfigurationRevisionV1(
+						workload,
+						input.agentId,
+					);
+					if (
+						!frozen ||
+						!isDeepStrictEqual(
+							frozen,
+							input.sandboxResource?.paseoStdioCandidate,
+						) ||
+						!active ||
+						input.candidateBusinessDecision !== true ||
+						input.principal?.kind !== "user" ||
+						!active.scope.userIds.includes(input.principal.id) ||
+						input.sandboxResource?.policy?.configurationRevision !==
+							active.target.runtimeRevision ||
+						!workerTemplateBindingsForAgentV1(
+							workload,
+							input.agentId,
+							revision,
+						).some((binding) =>
+							isDeepStrictEqual(binding, projection?.standardTemplateBinding),
+						)
+					)
+						throw new ConversationRuntimeHostError(
+							"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+							true,
+							{ notSent: true },
+						);
+				}
+			}
 
 			if (
 				input.command === "execution.renew" &&
-				sessionBrowser?.modelBinding.claudePaseoScope
+				sessionBrowser?.modelBinding.claudePaseoScope &&
+				!sessionBrowser.modelBinding.paseoStdioCandidate
 			)
 				throw new ConversationRuntimeHostError(
 					"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
@@ -1449,6 +1509,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		| "templateModelBindings"
 		| "singleAgentTemplateRelease"
 		| "claudePaseoCandidate"
+		| "paseoStdioCandidate"
 		| "committedTemplateReleases"
 		| "maintenanceViews"
 	>,
@@ -1638,7 +1699,8 @@ export function createSessionSandboxResourceInputResolverV1(
 						}),
 					}
 				: {}),
-			...(providerBinding &&
+			...(!templateBinding.paseoStdioCandidate &&
+			providerBinding &&
 			(!templateBinding.transport ||
 				supportsPaseoSessionBrowser(templateBinding.driver))
 				? { providerBinding }
@@ -1714,7 +1776,7 @@ export function createSessionSandboxResourceInputResolverV1(
 		resourceFence: number,
 		requireCurrentTemplateTrust = true,
 		retainedTextOnly = false,
-		retainedClaudePaseo = false,
+		retainedPaseo = false,
 		currentConfigurationRevision?: number,
 	): SessionSandboxResourceInputV1 => {
 		const projectedTemplateId =
@@ -1727,7 +1789,7 @@ export function createSessionSandboxResourceInputResolverV1(
 			typeof modelProjection.standardTemplateBinding.templateId === "string"
 				? modelProjection.standardTemplateBinding.templateId
 				: undefined;
-		const templateBinding = retainedClaudePaseo
+		const templateBinding = retainedPaseo
 			? validateRuntimeModelProjectionV4(modelProjection)
 					.standardTemplateBinding
 			: projectedTemplateId
@@ -1764,6 +1826,28 @@ export function createSessionSandboxResourceInputResolverV1(
 		if (retainedTextOnly && !trialBinding)
 			throw new WorkloadKubernetesError("policy");
 		const skillSource = policy.frozenSkillSource ?? deployment;
+		if (
+			requireCurrentTemplateTrust &&
+			desiredState === "running" &&
+			templateBinding?.paseoStdioCandidate
+		) {
+			const active = workload.paseoStdioCandidate;
+			const principal = "principal" in binding ? binding.principal : undefined;
+			if (
+				!active ||
+				active.target.agentId !== binding.agentId ||
+				policy.configurationRevision !== active.target.runtimeRevision ||
+				!principal ||
+				typeof principal !== "object" ||
+				!("kind" in principal) ||
+				principal.kind !== "user" ||
+				!("id" in principal) ||
+				typeof principal.id !== "string" ||
+				!active.scope.userIds.includes(principal.id)
+			)
+				throw new WorkloadKubernetesError("policy");
+		}
+
 		if (
 			requireCurrentTemplateTrust &&
 			desiredState === "running" &&
@@ -2179,7 +2263,7 @@ function createSessionSandboxAllocationResolverV1(
 		recordedSecret?: SessionSandboxResourceIdentityV1,
 		observation?: {
 			archiveReadOnly?: true;
-			retainedClaudePaseo?: true;
+			retainedPaseo?: true;
 			maintenanceBinding: Awaited<
 				ReturnType<
 					NonNullable<WorkloadRuntimeOptionsV1["readMaintenanceBinding"]>
@@ -2334,7 +2418,7 @@ function createSessionSandboxAllocationResolverV1(
 			resourceFence,
 			requireCurrentTemplateTrust,
 			retainedTextOnly,
-			observation?.retainedClaudePaseo,
+			observation?.retainedPaseo,
 			requireCurrentTemplateTrust
 				? await readClaudePaseoConfigurationRevisionV1(
 						workload,
@@ -2592,6 +2676,19 @@ export function createProductionSessionSandboxReceiverV1(
 			: defaultAdapter;
 		if (claim.execution !== null)
 			throw new Error("Sandbox reconcile has no execution");
+		if (
+			claim.purpose === "prepare" &&
+			claim.desiredState === "running" &&
+			claim.modelProjection &&
+			typeof claim.modelProjection === "object" &&
+			(claim.modelProjection as { schemaVersion?: unknown }).schemaVersion ===
+				4 &&
+			validateRuntimeModelProjectionV4(claim.modelProjection)
+				.standardTemplateBinding.paseoStdioCandidate &&
+			!beforeCandidateWrite
+		)
+			throw new WorkloadKubernetesError("policy");
+
 		if (claim.purpose === "drain") {
 			const lifecycle = claim.lifecycle;
 			const source = lifecycle?.source;

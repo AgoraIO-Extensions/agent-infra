@@ -33,6 +33,7 @@ import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload"
 import {
 	claudePaseoScopeIdentityV1,
 	createFakeModelCatalogAdapterV1,
+	paseoStdioCandidateIdentityV1,
 	runtimeModelInjectionV4,
 } from "@agent-infra/model-catalog";
 import {
@@ -401,6 +402,154 @@ function fixture(driver: "codex" | "claude" = "codex") {
 		}),
 	};
 }
+
+it.each(["codex", "claude", "pi", "opencode"] as const)(
+	"Worker prepares only a valid new %s stdio Session and freezes the same Host identity",
+	async (provider) => {
+		const { previewCandidateAdoptionFixtureV1 } = await import(
+			"./preview-candidate-adoption.fixture.js"
+		);
+		const f = fixture();
+		const deployment = validateAgentWorkloadDesiredV1(f.claim.deployment);
+		const time = Date.now();
+		const preview = previewCandidateAdoptionFixtureV1({
+			agentId: deployment.agentId,
+			userId: f.claim.sandbox.principal.id,
+			imageDigest: deployment.imageDigest,
+			configurationRevision: deployment.configRevision + 1,
+			runtimeRevision: deployment.configRevision,
+			validUntil: time + 60_000,
+			time,
+			stdioProvider: provider,
+		});
+		if (!preview.stdio) throw Error("Missing test binding");
+		const identity = paseoStdioCandidateIdentityV1(preview.stdio);
+		const policy = {
+			...f.options.policy,
+			namespace: preview.stdio.scope.namespace,
+		};
+		const driver = provider === "opencode" ? "acp" : provider;
+		const plainProjection = sessionSandboxModelProjectionFixture({
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+			templateId: provider,
+			driver,
+			...(provider !== "claude" && { transport: "paseo-sdk-pod" }),
+		});
+		const projection = sessionSandboxModelProjectionFixture({
+			agentId: deployment.agentId,
+			configurationRevision: deployment.configRevision,
+			imageDigest: deployment.imageDigest,
+			templateId: provider,
+			driver,
+			transport: "paseo-sdk-pod",
+			imageRepository: preview.stdio.imageRepository,
+			paseoStdioCandidate: identity,
+			...(provider === "claude" && {
+				claudePaseoScope: claudePaseoScopeIdentityV1(preview.claude),
+			}),
+		});
+		const readAuthority = vi.fn(async () => ({
+			outcome: "found" as const,
+			authorizationRevision: "scope-a",
+			configurationRevision: deployment.configRevision + 1,
+			runtimeRevision: deployment.configRevision,
+			source: {
+				kind: "standard" as const,
+				templateId: provider,
+				imageDigest: deployment.imageDigest,
+				admissionRevision: "admitted",
+				allowedEnvironmentKeys: [],
+				allowedSecretKeys: [],
+				platformManagedKeys: [],
+				connectionEnabled: false,
+			},
+		}));
+		const options: WorkloadRuntimeOptionsV1 = {
+			...f.options,
+			policy,
+			client: { ...f.client, namespace: policy.namespace },
+			templateModelBindings: [plainProjection.standardTemplateBinding],
+			paseoStdioCandidate: preview.stdio,
+			...(provider === "claude" && { claudePaseoCandidate: preview.claude }),
+			readStandardTemplateReleaseAuthority: readAuthority,
+		};
+		const claim = {
+			...f.claim,
+			modelProjection: projection,
+			policy: {
+				...f.claim.policy,
+				namespace: policy.namespace,
+				resourceConfigurationHash: workloadResourceConfigurationHashV1(policy),
+			},
+		};
+		const signal = new AbortController().signal;
+		const receiver = (input: WorkloadRuntimeOptionsV1) =>
+			createProductionSessionSandboxReceiverV1(input, {
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			});
+		for (const rejected of [
+			{ ...claim, modelProjection: plainProjection },
+			{
+				...claim,
+				sandbox: {
+					...claim.sandbox,
+					principal: { kind: "user" as const, id: "other-user" },
+				},
+			},
+		])
+			await expect(
+				receiver(options)(
+					rejected,
+					signal,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					() => {},
+				),
+			).rejects.toMatchObject({
+				code: "policy",
+			});
+		await expect(
+			receiver({
+				...options,
+				paseoStdioCandidate: undefined,
+				claudePaseoCandidate: undefined,
+			})(claim, signal),
+		).rejects.toMatchObject({ code: "policy" });
+		expect(f.writes).toHaveLength(0);
+		await expect(receiver(options)(claim, signal)).rejects.toMatchObject({
+			code: "policy",
+		});
+		const beforeWrite = vi.fn();
+		await receiver(options)(
+			claim,
+			signal,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			beforeWrite,
+		);
+		expect(beforeWrite).toHaveBeenCalled();
+		const secret = f.resources.get(
+			`Secret/${claim.sandbox.resourceName}`,
+		) as V1Secret;
+		const encodedModel = secret.data?.["model-config"];
+		const model =
+			secret.stringData?.["model-config"] ??
+			(encodedModel && Buffer.from(encodedModel, "base64").toString("utf8"));
+		expect(JSON.parse(model ?? "null")).toMatchObject({
+			paseoStdioCandidate: identity,
+		});
+	},
+);
 
 it("renders only the named Claude candidate Session and retains its original Pod on withdrawal", async () => {
 	const f = fixture("claude");

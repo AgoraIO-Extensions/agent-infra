@@ -16,6 +16,7 @@ import {
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
 	readClaudePaseoCandidateBindingV1,
+	readInstalledPaseoStdioCandidateV1,
 	readSdkSessionWriteApprovalsV1,
 } from "@agent-infra/model-catalog";
 import { readOperationsConfigurationV2 } from "@agent-infra/observability/operations";
@@ -103,6 +104,7 @@ const {
 	applicationCredentialDelivery,
 	applicationCredentialMaterialDelivery,
 	apiInput: apiInputFromModule,
+	paseoStdioCandidateTarget,
 	workspaceCheckpointProfile,
 	customAgentGateway,
 	modelSelection,
@@ -123,10 +125,16 @@ const {
 	sessionComputeRecovery,
 } = await import(configurationModule);
 
+const claudePaseoCandidate =
+	await readClaudePaseoCandidateBindingV1(configurationModule);
+const paseoStdio = await readInstalledPaseoStdioCandidateV1(
+	configurationModule,
+	claudePaseoCandidate,
+	paseoStdioCandidateTarget,
+);
 const apiInput = {
 	...apiInputFromModule,
-	claudePaseoCandidate:
-		await readClaudePaseoCandidateBindingV1(configurationModule),
+	claudePaseoCandidate,
 	// §13.5.7: the approved deployment configuration selects the offline source.
 	connectionHistoricalRevocation,
 	readDeploymentBrowsers: createDeploymentBrowserReader(
@@ -294,24 +302,53 @@ const previewCandidateConfigurationUrl = process.env
 	? new URL(process.env.PLATFORM_API_CONFIGURATION_MODULE)
 	: undefined;
 const expectedCandidateTarget = process.env.PLATFORM_API_CLAUDE_PASEO_TARGET;
+const namedCandidate = paseoStdio?.binding ?? claudePaseoCandidate;
+if (
+	paseoStdio &&
+	expectedCandidateTarget &&
+	expectedCandidateTarget !== paseoStdio.binding.target.agentId
+)
+	throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 let installedCandidateCoordinator = false;
 const candidateAdmission =
-	apiInput.claudePaseoCandidate && previewCandidateConfigurationUrl
+	namedCandidate && previewCandidateConfigurationUrl
 		? await (async () => {
-				const binding = apiInput.claudePaseoCandidate!;
+				const binding = namedCandidate;
 				const configurationUrl = previewCandidateConfigurationUrl;
 				const [bindingBytes, credential] = await Promise.all([
-					readFile(
-						new URL("claude-paseo-candidate-binding.json", configurationUrl),
-					),
+					paseoStdio
+						? undefined
+						: readFile(
+								new URL(
+									"claude-paseo-candidate-binding.json",
+									configurationUrl,
+								),
+							),
 					readFile(
 						new URL(previewCandidateDecisionTokenFile, configurationUrl),
 						"utf8",
 					).catch(() => ""),
 				]);
 				const instance = process.env.PLATFORM_API_NATIVE_METADATA_INSTANCE_UID;
+				const bindingSha256 =
+					paseoStdio?.bindingSha256 ??
+					(bindingBytes && previewCandidateSha256(bindingBytes));
+				const context = apiInput.templates.find(
+					(entry: { templateId: string }) =>
+						entry.templateId === binding.target.templateId,
+				)?.validationContext;
+				const installedTarget = paseoStdio
+					? context?.sourceCommit === binding.scope.source &&
+						context?.namespace === binding.scope.namespace &&
+						context?.clusterUid === binding.target.clusterUid &&
+						context?.namespaceUid === binding.target.namespaceUid &&
+						context?.installationId === binding.target.installationId &&
+						(!expectedCandidateTarget ||
+							expectedCandidateTarget === binding.target.agentId)
+					: expectedCandidateTarget === binding.target.agentId;
 				if (
-					expectedCandidateTarget !== binding.target.agentId ||
+					!installedTarget ||
+					!bindingSha256 ||
 					!nativeMetadataWorker ||
 					!instance ||
 					!/^[a-f0-9]{64}$/u.test(credential)
@@ -327,7 +364,7 @@ const candidateAdmission =
 					instance,
 					origin: nativeMetadataWorker.baseUrl,
 					credential,
-					bindingSha256: previewCandidateSha256(bindingBytes),
+					bindingSha256,
 				});
 			})()
 		: expectedCandidateTarget
@@ -740,7 +777,9 @@ export function createPlatformApiAssemblyInput() {
 		...configuredApiInput,
 		candidateAdmission,
 		candidateAgentId:
-			expectedCandidateTarget ?? apiInput.claudePaseoCandidate?.target.agentId,
+			paseoStdio?.binding.target.agentId ??
+			expectedCandidateTarget ??
+			apiInput.claudePaseoCandidate?.target.agentId,
 		workspaceCheckpointProfile,
 		committedModelBinding:
 			manualStandardTemplateRelease?.readCommittedModelBinding ??

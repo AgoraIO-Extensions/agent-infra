@@ -30,6 +30,7 @@ import {
 	createDeploymentModelCatalogAdapterV1,
 	createModelAccessValidatorV1,
 	readClaudePaseoCandidateBindingV1,
+	readInstalledPaseoStdioCandidateV1,
 	validateStandardTemplateModelBindingsV1,
 } from "@agent-infra/model-catalog";
 import {
@@ -85,6 +86,7 @@ export interface WorkloadRuntimeProbeAuthorizationV1 {
 }
 
 export interface ProductionWorkloadWorkerInputV1 {
+	readonly paseoStdioCandidateTarget?: unknown;
 	/** Deployment-owned service token retained in Worker memory for Codex boundary attestations. */
 	readonly serviceToken: string;
 	readonly databaseUrl: string;
@@ -318,7 +320,23 @@ export async function createProductionWorkloadWorkerOptionsV1(
 			)
 				throw new Error("CLAUDE_PASEO_CANDIDATE_BINDING_INVALID");
 		}
+		const paseoStdio = await readInstalledPaseoStdioCandidateV1(
+			roleDirectory,
+			claudePaseoCandidate,
+			input.paseoStdioCandidateTarget,
+		);
+		if (
+			paseoStdio &&
+			(paseoStdio.binding.scope.namespace !== input.policy.namespace ||
+				paseoStdio.binding.capacity.resourceProfileRef !==
+					input.policy.resourceProfileRef ||
+				paseoStdio.binding.capacity.resourceConfigurationHash !==
+					workloadResourceConfigurationHashV1(input.policy))
+		)
+			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 		return {
+			paseoStdioCandidate: paseoStdio?.binding,
+			paseoStdioBindingSha256: paseoStdio?.bindingSha256,
 			databaseUrl: input.databaseUrl,
 			...(connectionConsumerRegistration !== undefined
 				? {

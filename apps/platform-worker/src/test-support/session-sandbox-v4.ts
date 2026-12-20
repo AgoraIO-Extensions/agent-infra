@@ -53,6 +53,7 @@ export function sessionSandboxModelProjectionFixture(input: {
 	readonly transport?: "paseo-sdk" | "paseo-sdk-pod";
 	readonly codexToolProbeOrigin?: string;
 	readonly claudePaseoScope?: StandardTemplateModelBindingV1["claudePaseoScope"];
+	readonly paseoStdioCandidate?: StandardTemplateModelBindingV1["paseoStdioCandidate"];
 }): RuntimeModelProjectionV4 {
 	const binding = {
 		...sessionSandboxTemplateBindingFixture(input.imageDigest, input.driver),
@@ -114,6 +115,9 @@ export function sessionSandboxModelProjectionFixture(input: {
 		standardTemplateBinding: validateStandardTemplateModelBindingsV1([
 			{
 				...binding,
+				...(input.paseoStdioCandidate && {
+					paseoStdioCandidate: input.paseoStdioCandidate,
+				}),
 				...(input.transport && { transport: input.transport }),
 				...(input.claudePaseoScope && {
 					claudePaseoScope: input.claudePaseoScope,
