@@ -8,10 +8,106 @@ import {
 	source,
 } from "../deploy/release/ci-image-build.mjs";
 import { paseoStdioBuildImageIds } from "../deploy/release/ci-paseo-file-probe.mjs";
+import { verifyCodexProductSession } from "../deploy/runtime/paseo/codex-product-probe.mjs";
 import {
 	paseoDaemonRunArgs,
 	passedStdioTests,
 } from "../deploy/runtime/paseo/verify-stdio-images.mjs";
+
+test("Codex product probe requires bound receipts and releases only its isolated resources", () => {
+	const revision = "a".repeat(40);
+	const image = `sha256:${"b".repeat(64)}`;
+	const receipt = {
+		schemaVersion: 1,
+		sourceRevision: revision,
+		provider: "codex",
+		nativeVersion: "0.153.0",
+		paseoVersion: "0.17.4",
+		skill: {
+			accepted: true,
+			parameter: "format=bullets",
+			load: "LOAD_UNPROVEN",
+			reason: "NO_TRUSTED_LOAD_RECEIPT",
+		},
+		compact: {
+			originalTurn: true,
+			contextCompaction: true,
+			authorizedRequests: 1,
+			completed: true,
+		},
+		readback: { originalSession: true, modelRequests: 0, newNativeSockets: 0 },
+	};
+	for (const variant of [
+		"passed",
+		"untrusted",
+		"startup",
+		"product",
+		"cleanup",
+	]) {
+		const calls = [];
+		const command = (args) => {
+			calls.push(args);
+			if (args[0] === "run") {
+				if (
+					variant === "startup" &&
+					args.includes("container:" + "c".repeat(64))
+				)
+					throw new Error("synthetic-secret");
+				return (args.includes("--network=none") ? "c" : "d").repeat(64);
+			}
+			if (args[0] === "wait") return variant === "product" ? "1" : "0";
+			if (args[0] === "inspect") return "true";
+			if (args[0] === "logs") {
+				if (variant === "product")
+					return JSON.stringify({ failure: "manual-compaction" });
+				if (variant === "untrusted")
+					return JSON.stringify({ ...receipt, raw: "synthetic-secret" });
+				return JSON.stringify(receipt);
+			}
+			if (args[0] === "volume" && args[1] === "rm" && variant === "cleanup")
+				throw new Error("synthetic-secret");
+			if (args[0] === "volume" && args[1] === "ls")
+				return args.find((arg) => arg.startsWith("name=")).slice(5);
+			return "";
+		};
+		const result = verifyCodexProductSession(command, image, revision);
+		assert.equal(result.status, variant === "passed" ? "passed" : "failed");
+		if (variant === "product") assert.equal(result.stage, "manual-compaction");
+		assert.equal(JSON.stringify(result).includes("synthetic-secret"), false);
+		const [host, companion] = calls.filter((args) => args[0] === "run");
+		for (const args of [host, companion]) {
+			assert.ok(
+				args.includes(image) &&
+					args.includes("--read-only") &&
+					args.includes("1000:1000"),
+			);
+			assert.ok(
+				args.includes("--cap-drop=ALL") &&
+					args.includes("--security-opt=no-new-privileges"),
+			);
+			assert.ok(
+				args.every((arg) => !arg.startsWith("--pid") && arg !== "--privileged"),
+			);
+		}
+		assert.ok(
+			host.includes("--network=none") &&
+				companion.includes("container:" + "c".repeat(64)),
+		);
+		assert.ok(
+			companion.includes("/usr/bin/tini") &&
+				companion.includes("/opt/paseo/companion.mjs"),
+		);
+		assert.equal(
+			calls.filter((args) => args.slice(0, 2).join(" ") === "container rm")
+				.length,
+			2,
+		);
+		assert.equal(
+			calls.filter((args) => args.slice(0, 2).join(" ") === "volume rm").length,
+			4,
+		);
+	}
+});
 
 test("Paseo daemon tests retain isolation flags on both sides of entrypoint", () => {
 	const isolated = [

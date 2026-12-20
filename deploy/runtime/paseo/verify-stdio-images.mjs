@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCommand } from "../../release/run-command.mjs";
+import { verifyCodexProductSession } from "./codex-product-probe.mjs";
 
 export const paseoStdioImageTargets = Object.freeze(["codex", "claude", "opencode", "pi"]);
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -174,6 +175,14 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 					"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
 					imageId, ...flags, "--test", "--test-reporter=tap", `/tmp/${file}`,
 				]);
+			}
+			if (target === "codex") {
+				proof.codexProductSession = verifyCodexProductSession(
+					(args, timeoutMs = 10_000) => runCommand("docker", ["--context", context, ...args], {
+						name: "verify Codex Paseo product session", timeoutMs,
+					}), imageId, sourceRevision,
+				);
+				assert.equal(proof.codexProductSession.status, "passed", "Codex product session did not pass");
 			}
 			proof.status = "passed";
 		} catch (error) {
