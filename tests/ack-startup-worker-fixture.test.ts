@@ -37,13 +37,14 @@ function render(input: {
 	existingApprovals?: FixtureApproval[];
 	open: boolean;
 	image?: string;
+	imageRelativeImport?: boolean;
 }) {
 	const module = syntheticWorkerModule({
 		kubeconfig: input.kubeconfig,
 		namespace,
 		existingApprovals: input.existingApprovals,
 	});
-	const code = imageGroup
+	const code = input.imageRelativeImport
 		? module.replace(
 				"import {fixtureMarker} from './fixture-sibling.mjs';",
 				"import {WorkloadKubernetesError} from './kubernetesClient.mjs';const fixtureMarker=typeof WorkloadKubernetesError;",
@@ -235,13 +236,14 @@ test("the rendered Worker wrapper requires its actual base module before startup
 });
 
 for (const scenario of ["closed", "open", "missing-base"] as const) {
-	const run = (image: string) => {
+	const run = (image: string, imageRelativeImport = false) => {
 		const selected = scenario === "closed" ? [] : approvals;
 		const docs = render({
 			kubeconfig: "/probe/kubeconfig.json",
 			approvals: selected,
 			open: scenario !== "closed",
 			image,
+			imageRelativeImport,
 		});
 		const pod = docs.find(
 			(d) =>
@@ -351,6 +353,6 @@ for (const scenario of ["closed", "open", "missing-base"] as const) {
 			workerImage,
 			"EXECUTOR_MOUNT_WORKER_IMAGE must identify the approved local immutable Worker image",
 		);
-		verify(run(workerImage));
+		verify(run(workerImage, true));
 	});
 }

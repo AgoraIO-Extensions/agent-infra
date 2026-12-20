@@ -128,8 +128,8 @@ function main() {
 		const render = spawnSync("helm", args, { timeout: 30_000, maxBuffer: 16_000_000, stdio: ["ignore", "pipe", "pipe"] });
 		check(render.status === 0, "STARTUP_GATE_RENDER_FAILED");
 		verifyChart(head);
-		const outcome = startupGate([...documents(render.stdout), ...extras], {
-			component, namespace: target.namespace, image: values.image, omitBase: values["omit-base"], fixtureFiles,
+		const outcome = startupGate(documents(render.stdout), {
+			component, namespace: target.namespace, image: values.image, omitBase: values["omit-base"], fixtureFiles, externalObjects: extras,
 		});
 		const receipt = { ...outcome, head, valuesSha256: copied.map(sha256), renderSha256: sha256(render.stdout) };
 		writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });

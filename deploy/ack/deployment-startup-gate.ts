@@ -10,6 +10,7 @@ type GateOptions = {
 	component: StartupComponent;
 	namespace: string;
 	image?: string;
+	externalObjects?: readonly unknown[];
 	fixtureFiles?: unknown;
 	omitBase?: boolean;
 };
@@ -75,7 +76,7 @@ function projectedData(object: ObjectData, kind: "Secret" | "ConfigMap") {
 }
 
 function workload(docs: ObjectData[], { component, namespace, image }: GateOptions) {
-	check((component === "worker" || component === "api") && namespaceName.test(namespace));
+	check((component === "worker" || component === "api") && typeof namespace === "string" && namespaceName.test(namespace));
 	const deployment = one(docs.filter(d => d.kind === "Deployment" && record(d.metadata).name === `agent-infra-${component}` &&
 		(record(d.metadata).namespace ?? namespace) === namespace));
 	const pod = record(record(record(deployment.spec).template).spec);
@@ -96,7 +97,8 @@ function projectionMounts(pod: ObjectData, container: ObjectData, dir: string, o
 		fields(mount, ["name", "mountPath", "subPath", "readOnly"]);
 		const { name, mountPath, subPath, readOnly } = mount;
 		check(typeof name === "string" && namespaceName.test(name) && name !== "probe" && name !== "container.env" && destination(mountPath) &&
-			!["/tmp", "/probe", "/startup-gate"].some(path => mountPath === path || mountPath.startsWith(path + "/")) &&
+			!mountPath.startsWith("/tmp/") &&
+			!["/probe", "/startup-gate"].some(path => mountPath === path || mountPath.startsWith(path + "/")) &&
 			!["/app/dist/index.mjs", "/app/dist/deployment.mjs"].some(path => path === mountPath || path.startsWith(mountPath + "/")) &&
 			(subPath === undefined || relative(subPath)) && (readOnly === undefined || typeof readOnly === "boolean") &&
 			!used.has(mountPath));
@@ -104,6 +106,12 @@ function projectionMounts(pod: ObjectData, container: ObjectData, dir: string, o
 		const volume = fields(one(volumes.filter(v => v.name === name)), ["name", "secret", "configMap", "emptyDir"]);
 		const authorities = ["secret", "configMap", "emptyDir"].filter(key => volume[key] !== undefined);
 		check(authorities.length === 1, "STARTUP_GATE_MOUNT_INVALID");
+		if (mountPath === "/tmp") {
+			// The normal API chart's writable emptyDir is supplied by Docker's existing tmpfs.
+			check(authorities[0] === "emptyDir" && subPath === undefined && readOnly !== true, "STARTUP_GATE_MOUNT_INVALID");
+			fields(volume.emptyDir, []);
+			continue;
+		}
 		const source = join(dir, name);
 		if (!exists(source)) {
 			mkdirSync(source, { mode: 0o700 });
@@ -222,12 +230,15 @@ function probeEvents(stdout: string): ProbeEvent[] {
 
 export function startupGate(documents: unknown[], options: GateOptions) {
 	const docs = list(documents);
+	const extras = list(options.externalObjects ?? []);
+	check(extras.every(({ kind }) => kind === "Secret" || kind === "ConfigMap"), "STARTUP_GATE_OBJECTS_INVALID");
 	const { pod, container, image } = workload(docs, options);
 	const { component, namespace, omitBase = false } = options;
 	const dir = mkdtempSync(join(homedir(), "startup-gate-"));
 	const name = `startup-gate-${randomUUID()}`;
 	let ran = false;
-	const lookup = (kind: "Secret" | "ConfigMap", target: string) => one(docs.filter(item => {
+	const projectedObjects = [...docs, ...extras];
+	const lookup = (kind: "Secret" | "ConfigMap", target: string) => one(projectedObjects.filter(item => {
 		if (item.kind !== kind) return false;
 		const metadata = record(item.metadata);
 		return metadata.name === target && (metadata.namespace ?? namespace) === namespace;

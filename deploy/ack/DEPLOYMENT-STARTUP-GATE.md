@@ -17,11 +17,12 @@ node deploy/ack/deployment-startup-cli.ts \
 API 使用 `--component api`。镜像来自渲染的 Deployment，`--image` 可额外核对预期 digest 引用。
 App checkout 须干净并与 `--head` 匹配，渲染前后核对 chart 内容。values、可选的外部对象 JSON
 及合成 probe 文件须由当前用户持有，权限为 `0600` 或更严格的只读权限。外部对象 JSON 是实际需要的
-Secret 或 ConfigMap 对象数组。命令通过渲染或显式输入查找这些对象，缺项或同名权威冲突时停止。
+Secret 或 ConfigMap 对象数组。工作负载只取自本次渲染。命令通过渲染或显式输入查找配置对象，缺项或同名权威冲突时停止。
 回执路径须在两个 checkout 之外，且尚未存在。
 
 程序按渲染的环境变量及 volumeMount 建立本地投影，保留只读目录和单文件 subPath 的区别。
-根文件系统只读，容器断网，且 Docker 不拉取镜像。只把数据库 URL 换成容器回环地址的端口 1。
+API chart 的可写 `/tmp` 使用容器已有的 tmpfs。根文件系统只读，容器断网，且 Docker 不拉取镜像。
+只把数据库 URL 换成容器回环地址的端口 1。
 通过条件是镜像原部署工厂完成配置，随后原入口收到该地址的 `ECONNREFUSED` 并退出为 67。
 配置错误、先于配置完成的数据库错误、意外退出或超时均失败。回执记录 App 提交、覆盖文件和
 渲染摘要、镜像 digest 及受控阶段。Worker 批准以计数输出。环境值、配置、原始进程日志和对象内容

@@ -18,7 +18,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseAllDocuments } from "yaml";
 import { startupGate } from "../deploy/ack/deployment-startup-gate.ts";
+import { renderAckChart } from "./support/ack-chart.ts";
 
 const image = `synthetic.invalid/worker@sha256:${"a".repeat(64)}`;
 const namespace = "fixture-sandbox";
@@ -209,6 +211,168 @@ test("startup verdict binds event order, exit and cleanup while rejecting ambigu
 	}
 });
 
+test("the public startup function requires a valid target namespace before Docker", (t) => {
+	const docs = documents().map((doc) => ({
+		...doc,
+		metadata: { name: doc.metadata.name },
+	}));
+	const container = docs[0]?.spec?.template.spec.containers[0];
+	assert.ok(container);
+	container.env = container.env.filter(
+		(env) => env.name !== "SYNTHETIC_NAMESPACE",
+	);
+	const runs: string[] = [];
+	const stub = t.mock.method(
+		childProcess,
+		"spawnSync",
+		(command, args: string[]) => {
+			runs.push(command);
+			return args[0] === "rm"
+				? { status: 0 }
+				: { status: 67, stdout: `${complete}\n${refused}` };
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		for (const value of [
+			undefined,
+			null,
+			12,
+			"",
+			"other/namespace",
+			"UPPERCASE",
+		]) {
+			assert.throws(
+				() =>
+					startupGate(docs, {
+						component: "worker",
+						namespace: value as string,
+					}),
+				/STARTUP_GATE_INPUT_INVALID/u,
+			);
+			assert.deepEqual(runs, []);
+		}
+	} finally {
+		stub.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
+test("the rendered API startup uses the existing tmpfs for its writable emptyDir", (t) => {
+	const configuration = {
+		"configuration.mjs": Buffer.from("export const fixture = true;").toString(
+			"base64",
+		),
+	};
+	const rendered = renderAckChart(
+		{
+			images: { api: image },
+			configuration: {
+				enabled: true,
+				api: configuration,
+				worker: configuration,
+			},
+		},
+		namespace,
+	);
+	assert.equal(rendered.status, 0, rendered.stderr);
+	const docs = parseAllDocuments(rendered.stdout).flatMap((doc) => {
+		assert.equal(doc.errors.length, 0);
+		const resource = doc.toJSON();
+		return resource ? [resource] : [];
+	});
+	const pod = docs.find(
+		(doc) =>
+			doc.kind === "Deployment" && doc.metadata.name === "agent-infra-api",
+	).spec.template.spec;
+	const api = pod.containers.find(
+		(container: { name: string }) => container.name === "platform-api",
+	);
+	const renderedTmp = api.volumeMounts.find(
+		(mount: { mountPath: string }) => mount.mountPath === "/tmp",
+	);
+	const tmp = pod.volumes.find(
+		(volume: { name: string }) => volume.name === renderedTmp.name,
+	);
+	assert.deepEqual(tmp.emptyDir, {});
+	const materials = new Map<string, Record<string, string>>();
+	const needs = (name: string, key: string) => {
+		const current = materials.get(name) ?? {};
+		current[key] = "fixture-credential";
+		materials.set(name, current);
+	};
+	for (const volume of pod.volumes) {
+		for (const item of volume.secret?.items ?? [])
+			needs(volume.secret.secretName, item.key);
+	}
+	for (const env of api.env) {
+		const ref = env.valueFrom?.secretKeyRef;
+		if (ref) needs(ref.name, ref.key);
+	}
+	for (const [name, stringData] of materials) {
+		if (
+			!docs.some((doc) => doc.kind === "Secret" && doc.metadata.name === name)
+		)
+			docs.push({ kind: "Secret", metadata: { name, namespace }, stringData });
+	}
+	let ran = 0;
+	const stub = t.mock.method(
+		childProcess,
+		"spawnSync",
+		(command, args: string[]) => {
+			assert.equal(command, "docker");
+			if (args[0] === "rm") return { status: 0 };
+			ran++;
+			assert.equal(
+				args.filter(
+					(arg, index) => arg === "/tmp" && args[index - 1] === "--tmpfs",
+				).length,
+				1,
+			);
+			assert.ok(!args.some((arg) => arg.includes("dst=/tmp")));
+			assert.ok(args.includes("--read-only"));
+			return { status: 67, stdout: `${complete}\n${refused}` };
+		},
+	);
+	syncBuiltinESMExports();
+	try {
+		assert.equal(
+			startupGate(docs, { component: "api", namespace }).passed,
+			true,
+		);
+		for (const bad of [
+			{ readOnly: true },
+			{ subPath: "partial" },
+			{ mountPath: "/tmp/partial" },
+		]) {
+			Object.assign(renderedTmp, bad);
+			assert.throws(
+				() => startupGate(docs, { component: "api", namespace }),
+				/STARTUP_GATE_/u,
+			);
+			delete renderedTmp.readOnly;
+			delete renderedTmp.subPath;
+			renderedTmp.mountPath = "/tmp";
+		}
+		api.volumeMounts.push({ ...renderedTmp });
+		assert.throws(
+			() => startupGate(docs, { component: "api", namespace }),
+			/STARTUP_GATE_/u,
+		);
+		api.volumeMounts.pop();
+		delete tmp.emptyDir;
+		tmp.secret = { secretName: "fixture-foreign-secret" };
+		assert.throws(
+			() => startupGate(docs, { component: "api", namespace }),
+			/STARTUP_GATE_/u,
+		);
+		assert.equal(ran, 1);
+	} finally {
+		stub.mock.restore();
+		syncBuiltinESMExports();
+	}
+});
+
 test("the hand-run CLI renders the fixed App chart with private snapshots and emits only a redacted receipt", (t) => {
 	const root = realpathSync(
 		mkdtempSync(join(tmpdir(), "startup-cli-fixture-")),
@@ -272,6 +436,7 @@ test("the hand-run CLI renders the fixed App chart with private snapshots and em
 		mode: 0o600,
 	});
 	const out = join(root, "receipt.json");
+	const objects = join(root, "objects.json");
 	const render = (target: string) =>
 		documents()
 			.map((d) => ({
@@ -306,11 +471,13 @@ if (name === "helm") {
 			extra = [],
 			events = `${complete}\n${refused}`,
 			exit = 67,
+			rendered,
 		}: {
 			history?: string;
 			extra?: string[];
 			events?: string;
 			exit?: number;
+			rendered?: string;
 		} = {},
 	) => {
 		rmSync(log, { force: true });
@@ -354,7 +521,7 @@ if (name === "helm") {
 				env: {
 					...env,
 					PROBE_LOG: log,
-					PROBE_RENDER: render(target),
+					PROBE_RENDER: rendered ?? render(target),
 					PROBE_EVENTS: events,
 					PROBE_EXIT: String(exit),
 				},
@@ -407,6 +574,39 @@ if (name === "helm") {
 	const duplicate = run("p4", { extra: ["--component", "api"] });
 	assert.equal(duplicate.status, 2);
 	assert.equal(existsSync(log), false);
+	const databaseOnly = renderAckChart(
+		{ bootstrap: { databaseOnly: true }, postgres: { enabled: true } },
+		"agent-infra-preview-p4",
+	);
+	assert.equal(databaseOnly.status, 0, databaseOnly.stderr);
+	const withoutWorkload = run("p4", { rendered: databaseOnly.stdout });
+	assert.equal(withoutWorkload.status, 2, withoutWorkload.stderr);
+	assert.match(
+		withoutWorkload.stderr,
+		/^STARTUP_GATE_TARGET_AMBIGUOUS_OR_MISSING\n$/u,
+	);
+	const oldWorkload = documents().map((doc) => ({
+		...doc,
+		metadata: { name: doc.metadata.name },
+	}));
+	writeFileSync(objects, JSON.stringify(oldWorkload), { mode: 0o600 });
+	const rejected = run("p4", {
+		rendered: databaseOnly.stdout,
+		extra: ["--objects", objects],
+	});
+	assert.equal(rejected.status, 2, rejected.stderr);
+	assert.match(rejected.stderr, /^STARTUP_GATE_OBJECTS_INVALID\n$/u);
+	assert.equal(existsSync(out), false);
+	if (existsSync(log))
+		assert.doesNotMatch(readFileSync(log, "utf8"), /"docker"/u);
+
+	writeFileSync(objects, JSON.stringify(oldWorkload.slice(1)), { mode: 0o600 });
+	const supplemented = run("p4", {
+		rendered: JSON.stringify(oldWorkload[0]),
+		extra: ["--objects", objects],
+	});
+	assert.equal(supplemented.status, 0, supplemented.stderr);
+	assert.equal(JSON.parse(readFileSync(out, "utf8")).passed, true);
 	writeFileSync(join(chart, "Chart.yaml"), "# dirty");
 	const dirty = run("p4");
 	assert.equal(dirty.status, 2, dirty.stderr);
