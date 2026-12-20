@@ -1036,7 +1036,8 @@ export function openBlocker(
 			kind: blockerKind(key),
 			status: "investigating",
 			investigator: agent || "unknown",
-			...(!condition && /^pr-[1-9]\d*$/.test(key) && builtinBlocker(key)
+			...(!condition &&
+			(key === "github" || (/^pr-[1-9]\d*$/.test(key) && builtinBlocker(key)))
 				? { registration: randomUUID() }
 				: {}),
 			...(failureAttempt && {
@@ -1781,12 +1782,10 @@ function activeInboxEntries(inbox, session, dir, now) {
 		}
 		if (scopedDeliveryNotice(notice)) {
 			let issues = liveDeliveryIssues(notice, now);
-			if (notice.blockerResolution) {
-				resolutionOwners ??= readOwners({ dir });
-				issues = issues.filter(
-					(issue) => resolutionOwners[issue]?.session === session,
-				);
-			}
+			resolutionOwners ??= readOwners({ dir });
+			issues = issues.filter(
+				(issue) => resolutionOwners[issue]?.session === session,
+			);
 			return issues.length ? deliveryNoticeWithIssues(notice, issues) : null;
 		}
 		if (isPersonNotice(notice)) {
@@ -2050,11 +2049,80 @@ export function blockerResolutionEvent(record) {
 
 export const DELIVERY_NOTICE_PREFIX = "resolved-delivery:";
 
-function scopedDeliveryNotice(notice) {
+export function scopedDeliveryNotice({ key, state }) {
 	return (
-		notice.key.startsWith(DELIVERY_NOTICE_PREFIX) ||
-		Boolean(notice.blockerResolution)
+		(state === "resolved" && key.startsWith("resolved-")) ||
+		(state === "unclassified" && key.startsWith("unclassified-"))
 	);
+}
+
+export function resolutionFact(record) {
+	const registration =
+		record.eventResolution?.registration ?? record.registration;
+	if (!registration) return null;
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				record.key,
+				record.wait ?? null,
+				registration,
+				record.updatedAt,
+				record.resolutionEvent ?? null,
+				record.conclusion ?? "",
+			]),
+		)
+		.digest("hex");
+}
+
+const transferredPath = (dir, session) =>
+	join(dir, "notice-transfers", `${session}.json`);
+const transferReceipt = (issue, since, fact) =>
+	JSON.stringify([issue, since, fact]);
+
+export function readTransferReceipts(session, { dir, now }) {
+	noticePath(dir, session);
+	return new Set(
+		Object.entries(readJson(transferredPath(dir, session), {}))
+			.filter(([, expiresAt]) => current(now)({ expiresAt }))
+			.map(([id]) => id),
+	);
+}
+
+export function transferredResolution(receipts, issue, claim, fact) {
+	return Boolean(
+		fact &&
+			claim?.since &&
+			receipts.has(transferReceipt(issue, claim.since, fact)),
+	);
+}
+
+// A transfer is publication to the successor, independent of when they take it.
+function recordNoticeTransfer(session, dir, notice, issues, now) {
+	const receipts = Object.fromEntries(
+		Object.entries(readJson(transferredPath(dir, session), {})).filter(
+			([, expiresAt]) => current(now)({ expiresAt }),
+		),
+	);
+	const owners = readOwners({ dir });
+	let changed = false;
+	for (const issue of issues) {
+		const owner = owners[issue];
+		if (owner?.session !== session || !owner.since) continue;
+		for (const fact of notice.resolutionFacts?.[issue] ?? []) {
+			receipts[transferReceipt(issue, owner.since, fact)] = deliveryIssueExpiry(
+				notice,
+				issue,
+			);
+			changed = true;
+		}
+	}
+	if (changed) {
+		ensureDir(join(dir, "notice-transfers"));
+		writeAtomic(
+			transferredPath(dir, session),
+			`${JSON.stringify(receipts, null, 2)}\n`,
+		);
+	}
 }
 
 export function blockerResolutionText(key, conclusion, issues) {
@@ -2085,23 +2153,88 @@ function liveDeliveryIssues(notice, now) {
 	);
 }
 
+export function pendingScopedHandoff(notice, session, owners, now) {
+	if (!scopedDeliveryNotice(notice)) return [];
+	return liveDeliveryIssues(notice, now).filter(
+		(issue) => owners[issue]?.session && owners[issue].session !== session,
+	);
+}
+
+// A failed move leaves the unread source in place. The regular patrol can
+// retry using the already-read current ownership, including after a restart.
+export function retryScopedHandoffs({ dir, now, owners }) {
+	const errors = [];
+	for (const source of noticeSessions({ dir })) {
+		try {
+			const scopes = new Map();
+			for (const notice of readJson(noticePath(dir, source), [])) {
+				for (const issue of pendingScopedHandoff(notice, source, owners, now)) {
+					const destination = owners[issue].session;
+					const issues = scopes.get(destination) ?? new Set();
+					issues.add(issue);
+					scopes.set(destination, issues);
+				}
+			}
+			for (const [destination, issues] of scopes)
+				moveNotices(source, [destination], {
+					dir,
+					now,
+					issues: [...issues],
+					scopedOnly: true,
+				});
+		} catch (error) {
+			errors.push(`转交 ${source}: ${error.message}`);
+		}
+	}
+	return errors;
+}
+
+function scopedNoticeText(notice, issues) {
+	if (notice.blockerResolution)
+		return blockerResolutionText(
+			notice.key.slice("resolved-".length),
+			notice.blockerResolution.conclusion,
+			issues,
+		);
+	if (notice.key.startsWith(DELIVERY_NOTICE_PREFIX))
+		return deliveryNoticeText(notice.key, issues);
+	if (
+		notice.issues.length === issues.length &&
+		notice.issues.every((issue) => issues.includes(issue))
+	)
+		return notice.text;
+	// Legacy records retain their original wording and use only the
+	// structured Issue list to rewrite the known issue-list or CLI slot.
+	if (notice.state === "unclassified")
+		return notice.text.replace(
+			new RegExp(`--issue ${notice.issues[0]}(?=\\D|$)`, "g"),
+			`--issue ${issues[0]}`,
+		);
+	const scoped = eventNoticeWithIssues(notice, issues);
+	return scoped.text !== notice.text
+		? scoped.text
+		: blockerResolutionText(notice.key.slice("resolved-".length), "", issues);
+}
+
 function deliveryNoticeWithIssues(notice, issues) {
 	const issueExpiresAt = Object.fromEntries(
 		issues.map((issue) => [issue, deliveryIssueExpiry(notice, issue)]),
 	);
-	const text = notice.blockerResolution
-		? blockerResolutionText(
-				notice.key.slice("resolved-".length),
-				notice.blockerResolution.conclusion,
-				issues,
-			)
-		: deliveryNoticeText(notice.key, issues);
+	const resolutionFacts = Object.fromEntries(
+		issues.flatMap((issue) =>
+			notice.resolutionFacts?.[issue]?.length
+				? [[issue, notice.resolutionFacts[issue]]]
+				: [],
+		),
+	);
+	const text = scopedNoticeText(notice, issues);
 	assertRedacted(text);
 	return {
 		...notice,
 		issues,
 		text,
 		issueExpiresAt,
+		resolutionFacts,
 		expiresAt: Object.values(issueExpiresAt).sort().at(-1),
 	};
 }
@@ -2118,31 +2251,65 @@ export function reconcileDeliveryNotice(
 		issueExpiresAt = {},
 		mergedPull,
 		blockerResolution,
+		resolutionFacts,
+		transfer,
 		dir = stateDir(),
 		now = new Date(),
 	},
 ) {
 	const path = noticePath(dir, session);
-	if (!due.length && !existsSync(path)) return;
+	if (!due.length && !existsSync(path)) return [];
 	ensureDir(join(dir, "notices"));
-	withLock(dir, `notices-${session}`, () => {
+	return withLock(dir, `notices-${session}`, () => {
+		const alreadyTransferred = [];
+		if (resolutionFacts && due.length) {
+			const receipts = readTransferReceipts(session, { dir, now });
+			const owners = readOwners({ dir });
+			due = due.filter((issue) => {
+				const facts = resolutionFacts[issue] ?? [];
+				const covered =
+					facts.length &&
+					facts.every((fact) =>
+						transferredResolution(receipts, issue, owners[issue], fact),
+					);
+				if (covered && transfer) alreadyTransferred.push(issue);
+				return !covered;
+			});
+		}
+		if (transfer && !due.length) return alreadyTransferred;
 		const notices = readJson(path, []).filter(current(now));
 		const stored = notices.find((item) => item.key === key);
+		const version = blockerResolution?.version ?? transfer?.legacyVersion;
+		const preserveLegacy =
+			!due.length && stored && !stored.blockerResolution && blockerResolution;
 		const previous =
-			stored?.blockerResolution?.version === blockerResolution?.version
+			preserveLegacy ||
+			(stored?.blockerResolution?.version ?? stored?.legacyVersion) === version
 				? stored
 				: null;
+		if (transfer && stored && !previous) return alreadyTransferred;
+		const facts = { ...previous?.resolutionFacts };
 		const expiries = {};
 		if (previous) {
+			const pending = live
+				? pendingScopedHandoff(previous, session, readOwners({ dir }), now)
+				: [];
 			for (const issue of liveDeliveryIssues(previous, now))
-				if (!live || live.includes(issue))
+				if (!live || live.includes(issue) || pending.includes(issue))
 					expiries[issue] = deliveryIssueExpiry(previous, issue);
 		}
-		for (const issue of due)
+		for (const issue of due) {
+			facts[issue] = [
+				...new Set([
+					...(facts[issue] ?? []),
+					...(resolutionFacts?.[issue] ?? []),
+				]),
+			];
 			expiries[issue] = [expiries[issue], issueExpiresAt[issue] ?? expiresAt]
 				.filter(Boolean)
 				.sort()
 				.at(-1);
+		}
 		const issues = Object.keys(expiries)
 			.map(Number)
 			.sort((a, b) => a - b);
@@ -2152,7 +2319,7 @@ export function reconcileDeliveryNotice(
 				(previous &&
 					JSON.stringify(previous.issues) === JSON.stringify(issues)))
 		)
-			return;
+			return [];
 		// Replace the exact obsolete review together with the necessary merge
 		// notification. A failed write leaves both prior inbox entries intact.
 		const obsoleteReview =
@@ -2180,21 +2347,26 @@ export function reconcileDeliveryNotice(
 		const next = notices.filter(
 			(item) => item.key !== key && item !== obsoleteReview,
 		);
-		if (issues.length)
-			next.push(
-				deliveryNoticeWithIssues(
+		const notice = issues.length
+			? deliveryNoticeWithIssues(
 					{
+						...(transfer ?? previous),
 						key,
-						state: "resolved",
+						state: transfer?.state ?? previous?.state ?? "resolved",
 						at: previous?.at ?? utcNow(now),
 						revision: due.length ? randomUUID() : previous?.revision,
 						issueExpiresAt: expiries,
-						...(blockerResolution && { blockerResolution }),
+						resolutionFacts: facts,
+						...(blockerResolution && !preserveLegacy && { blockerResolution }),
 					},
 					issues,
-				),
-			);
+				)
+			: null;
+		if (notice) next.push(notice);
 		writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
+		if (transfer && notice && due.length)
+			recordNoticeTransfer(session, dir, notice, due, now);
+		return [...alreadyTransferred, ...due];
 	});
 }
 
@@ -2292,7 +2464,12 @@ function transferEventNotice(item, check, session, scope, dir, now) {
 export function moveNotices(
 	from,
 	to,
-	{ dir = stateDir(), now = new Date(), issues = null } = {},
+	{
+		dir = stateDir(),
+		now = new Date(),
+		issues = null,
+		scopedOnly = false,
+	} = {},
 ) {
 	const path = noticePath(dir, from);
 	if (!existsSync(path)) return 0;
@@ -2304,7 +2481,10 @@ export function moveNotices(
 		const inbox = readInbox(dir, from, { locked: true });
 		const unread = inbox.notices.filter(current(now));
 		const moving = unread.filter(
-			(notice) => notice.state !== "event-reminder" && about(notice),
+			(notice) =>
+				notice.state !== "event-reminder" &&
+				about(notice) &&
+				(!scopedOnly || scopedDeliveryNotice(notice)),
 		);
 		const handed = new Set();
 		const handedIssues = new Map();
@@ -2349,15 +2529,26 @@ export function moveNotices(
 						const issueExpiresAt = Object.fromEntries(
 							due.map((issue) => [issue, deliveryIssueExpiry(item, issue)]),
 						);
-						reconcileDeliveryNotice(session, key, {
+						const legacyVersion =
+							item.blockerResolution || key.startsWith(DELIVERY_NOTICE_PREFIX)
+								? undefined
+								: (item.legacyVersion ??
+									item.revision ??
+									createHash("sha256")
+										.update(JSON.stringify([key, state, item.at, item.text]))
+										.digest("hex"));
+						const moved = reconcileDeliveryNotice(session, key, {
 							dir,
 							now,
 							due,
 							issueExpiresAt,
 							blockerResolution: item.blockerResolution,
+							resolutionFacts: item.resolutionFacts,
+							transfer: { ...item, ...(legacyVersion && { legacyVersion }) },
 						});
+						if (!moved.length) continue;
 						const transferred = handedIssues.get(item) ?? new Set();
-						for (const issue of due) transferred.add(issue);
+						for (const issue of moved) transferred.add(issue);
 						handedIssues.set(item, transferred);
 						handed.add(item);
 					}
@@ -2383,6 +2574,7 @@ export function moveNotices(
 							? [deliveryNoticeWithIssues(item, waiting)]
 							: [];
 					}
+					if (scopedOnly) return [item];
 					if (
 						about(item) &&
 						item.issues.every((issue) => issues.includes(issue)) &&
@@ -2617,7 +2809,7 @@ export function takeNotices(
 		const unread = active.map(({ notice }) => notice);
 		const delivered = new Map(active.map(({ raw, notice }) => [raw, notice]));
 		const remaining = inbox.notices.flatMap((raw) => {
-			if (!raw.blockerResolution) return [];
+			if (!scopedDeliveryNotice(raw)) return [];
 			const taken = delivered.get(raw)?.issues ?? [];
 			const issues = liveDeliveryIssues(raw, now).filter(
 				(issue) => !taken.includes(issue),

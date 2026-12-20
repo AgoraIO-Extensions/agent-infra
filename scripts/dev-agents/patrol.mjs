@@ -74,6 +74,7 @@ import {
 	ordinaryDeliveryBlocker,
 	patrolHumanOccurrencesPath,
 	peekNotices,
+	pendingScopedHandoff,
 	personCheckSchedule,
 	personCheckText,
 	personReviewAt,
@@ -83,12 +84,17 @@ import {
 	readLeases,
 	readOwners,
 	readPatrolHumanOccurrences,
+	readTransferReceipts,
 	reconcileDeliveryNotice,
 	reconcileOwners,
+	resolutionFact,
+	retryScopedHandoffs,
+	scopedDeliveryNotice,
 	sessionBlocked,
 	sessionInTurn,
 	sessionStatus,
 	stateDir,
+	transferredResolution,
 	turnStartedSince,
 	UUID,
 	updateBlocker,
@@ -702,10 +708,18 @@ export function wakeNotices(blockers, unclassified, options) {
 			(record) =>
 				record && record.status !== "resolved" && unclassifiedBlocker(record),
 		);
+	const transfers = new Map();
+	const transferReceipts = (session) => {
+		if (!options.dir) return new Set();
+		if (!transfers.has(session))
+			transfers.set(session, readTransferReceipts(session, options));
+		return transfers.get(session);
+	};
 	const notices = (woken, lastActive, fresh) => [
 		...resolutionNotices(blockers, {
 			...options,
 			groupPublications: options.woken,
+			transferReceipts,
 			woken,
 			lastActive,
 			fresh,
@@ -1605,8 +1619,10 @@ export function deliver(
 	const holds = new Set([...seen, ...kept]);
 	const scopes = new Set(evaluated);
 	const unsettledKeys = new Set(unsettled);
+	const owners = readOwners({ dir });
 	const gone = (session) => (item) =>
 		!String(item.key).includes("|") &&
+		pendingScopedHandoff(item, session, owners, now).length === 0 &&
 		!holds.has(`${session}|${item.key}`) &&
 		scopes.has(scopeOf(item.key)) &&
 		!unsettledKeys.has(item.key);
@@ -1814,6 +1830,15 @@ function resolutionNotices(blockers, options) {
 			record.eventResolution?.session === item.session
 		)
 			continue;
+		const fact = resolutionFact(record);
+		if (options.fresh && fact) {
+			const transfers = options.transferReceipts(item.session);
+			item.issues = item.issues.filter(
+				(issue) =>
+					!transferredResolution(transfers, issue, options.owners[issue], fact),
+			);
+			if (!item.issues.length) continue;
+		}
 		const grouped =
 			event &&
 			(record.resolutionNotice !== "blocker" ||
@@ -1882,21 +1907,31 @@ function resolutionNotices(blockers, options) {
 		const notice = grouped
 			? `${DELIVERY_NOTICE_PREFIX}${event}`
 			: `resolved-${item.key}`;
-		const blockerResolution =
-			event && !grouped
-				? {
-						version: JSON.stringify([
+		const blockerResolution = !grouped
+			? {
+					version:
+						fact ??
+						JSON.stringify([
 							record.registration ?? record.claimedAt,
 							record.updatedAt,
 							event,
 						]),
-						conclusion: String(record.conclusion ?? "").slice(0, 200),
-					}
-				: undefined;
+					conclusion: String(record.conclusion ?? "").slice(0, 200),
+				}
+			: undefined;
+		const resolutionFacts = fact
+			? Object.fromEntries(item.issues.map((issue) => [issue, [fact]]))
+			: {};
 		const identity = `${item.session}|${notice}`;
 		const existing = notices.get(identity);
 		if (existing) {
 			existing.issues = [...new Set([...existing.issues, ...item.issues])];
+			for (const issue of item.issues)
+				if (resolutionFacts[issue])
+					existing.resolutionFacts[issue] = [
+						...(existing.resolutionFacts[issue] ?? []),
+						...resolutionFacts[issue],
+					];
 			if (event) {
 				existing.groupReceipts.push(...groupReceipts);
 				for (const issue of item.issues) {
@@ -1909,6 +1944,7 @@ function resolutionNotices(blockers, options) {
 				...item,
 				kind: "resolved",
 				notice,
+				resolutionFacts,
 				...(event && { event, receipts, groupReceipts }),
 				...(blockerResolution && { blockerResolution }),
 			});
@@ -2109,8 +2145,8 @@ export function writeWakeNotices(
 				return withCurrentOwner(item, (issues) => {
 					if (!issues.length) return null;
 					if (
-						item.notice.startsWith(DELIVERY_NOTICE_PREFIX) ||
-						item.blockerResolution
+						item.kind === "resolved" &&
+						scopedDeliveryNotice({ key: item.notice, state: item.kind })
 					) {
 						let stillLive = live.get(id(item))?.issues ?? item.issues;
 						if (resolutionOwners)
@@ -2119,7 +2155,7 @@ export function writeWakeNotices(
 								resolutionOwners,
 								readOwners({ dir }),
 							);
-						reconcileDeliveryNotice(session, item.notice, {
+						const written = reconcileDeliveryNotice(session, item.notice, {
 							dir,
 							now,
 							expiresAt,
@@ -2127,23 +2163,26 @@ export function writeWakeNotices(
 							live: stillLive,
 							mergedPull,
 							blockerResolution: item.blockerResolution,
+							resolutionFacts: item.resolutionFacts,
 						});
-					} else {
-						addNotice(
-							session,
-							{
-								key: item.notice,
-								state: item.kind,
-								text: text.replace(
-									`本会话负责的 ${issueList(item.issues)} 在等它`,
-									`本会话负责的 ${issueList(issues)} 在等它`,
-								),
-								issues,
-								expiresAt,
-							},
-							{ dir, now },
-						);
+						if (!written.length) return null;
+						item.issues = written;
+						return true;
 					}
+					addNotice(
+						session,
+						{
+							key: item.notice,
+							state: item.kind,
+							text: text.replace(
+								`本会话负责的 ${issueList(item.issues)} 在等它`,
+								`本会话负责的 ${issueList(issues)} 在等它`,
+							),
+							issues,
+							expiresAt,
+						},
+						{ dir, now },
+					);
 					item.issues = issues;
 					return true;
 				});
@@ -3596,6 +3635,22 @@ export async function patrol({
 			}
 		}
 		const resolutionOwners = readOwners({ dir });
+		if (reconciled && !dryRun) {
+			const verifiedOwners = Object.fromEntries(
+				Object.entries(resolutionOwners).filter(([issue, owner]) => {
+					const read = claims.get(Number(issue));
+					return (
+						read?.open &&
+						read.complete &&
+						!read.error &&
+						read.claim === owner.session
+					);
+				}),
+			);
+			outcome.errors.push(
+				...retryScopedHandoffs({ dir, now, owners: verifiedOwners }),
+			);
+		}
 		if (blocked) {
 			outcome.findings.push(...blocked);
 			outcome.evaluated.push("blocked");
@@ -3737,6 +3792,7 @@ export async function patrol({
 					);
 				},
 				woken: readWakeReceipts(dir),
+				dir,
 				now,
 			});
 			outcome.evaluated.push("wakes");

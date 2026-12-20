@@ -1380,3 +1380,273 @@ test("a single wait merges later verified Issues only with its same-registration
 		});
 	}
 });
+
+test("ordinary and old blocker notices stay readable after partial handoff", async (t) => {
+	for (const kind of [
+		"manual",
+		"builtin",
+		"legacy resolution",
+		"unclassified",
+		"natural event",
+	]) {
+		await t.test(kind, async (t) => {
+			const h = setup(t);
+			h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+			let key = "resolved-shared";
+			if (kind.startsWith("legacy") || kind === "unclassified") {
+				const state = kind === "unclassified" ? "unclassified" : "resolved";
+				key = `${state}-shared`;
+				const text =
+					state === "resolved"
+						? "巡检：卡点 shared 已解除。本会话负责的 #42、#43 在等它。"
+						: "巡检：卡点 shared 没有等待条件。用 `node scripts/dev-agents/state.mjs blocker open shared --agent main --issue 42 --wait event` 补登记。";
+				addNotice(
+					OWNER,
+					{ key, state, text, issues: [42, 43] },
+					{ dir: h.dir, now: h.now },
+				);
+			} else if (kind === "builtin") {
+				key = "resolved-github";
+				for (const issue of [42, 43])
+					openBlocker("github", {
+						agent: "main",
+						issue,
+						dir: h.dir,
+						now: h.now,
+					});
+				await h.round(h.now);
+			} else {
+				for (const issue of [42, 43])
+					openBlocker("shared", {
+						agent: "main",
+						issue,
+						wait: "event",
+						conclusion: "等待样本",
+						dir: h.dir,
+						now: h.now,
+					});
+				updateBlocker("shared", {
+					status: "resolved",
+					...(kind === "natural event" && { resolvedBySession: OTHER }),
+					dir: h.dir,
+					now: h.now,
+				});
+				await h.round(h.now);
+			}
+			assert.deepEqual(
+				h.notices(OWNER).find((notice) => notice.key === key)?.issues,
+				[42, 43],
+			);
+			const now = new Date(h.now.getTime() + 1000);
+			h.world.issues[42] = issue(OWNER, OTHER);
+			assert.equal(own(42, OTHER, { dir: h.dir, now, force: true }).moved, 1);
+			for (const [session, expected, excluded] of [
+				[OWNER, 43, 42],
+				[OTHER, 42, 43],
+			]) {
+				const options = { dir: h.dir, now, receive: true };
+				const notice = h.notices(session).find((notice) => notice.key === key);
+				assert.deepEqual(notice?.issues, [expected]);
+				assert.doesNotMatch(
+					notice.text,
+					new RegExp(`#${excluded}|--issue ${excluded}\\b`),
+				);
+				const turn = "33333333-3333-4333-8333-333333333333";
+				assert.match(
+					toolInbox(session, turn, { dir: h.dir, now }),
+					/有未读通知/,
+				);
+				assert.ok(toolInbox(session, turn, options));
+			}
+		});
+	}
+});
+
+test("a transferred result already acknowledged by the new owner is not republished", async (t) => {
+	for (const kind of ["single", "grouped", "ordinary"]) {
+		for (const scenario of [
+			"transferred",
+			"original took it",
+			"same-second new registration",
+		]) {
+			await t.test(`${kind}: ${scenario}`, async (t) => {
+				const h = setup(t);
+				const base = Math.floor(h.now.getTime() / 1000) * 1000;
+				const at = (ms) => new Date(base + ms);
+				h.world.sessions[OTHER] = { mtimeMs: base - HOUR };
+				const declare = (key, issue, now) =>
+					openBlocker(key, {
+						agent: "main",
+						issue,
+						wait: kind === "ordinary" ? "event" : "issue:41",
+						...(kind === "ordinary" && { conclusion: "等待样本" }),
+						dir: h.dir,
+						now,
+					});
+				declare("shared", 42, at(0));
+				declare("shared", 43, at(0));
+				if (kind === "grouped") declare("companion", 43, at(0));
+				if (kind === "ordinary")
+					updateBlocker("shared", {
+						status: "resolved",
+						dir: h.dir,
+						now: at(100),
+					});
+				await h.round(at(100));
+				const key =
+					kind === "grouped" ? "resolved-delivery:issue:41" : "resolved-shared";
+				assert.deepEqual(
+					h.notices(OWNER).find((notice) => notice.key === key)?.issues,
+					[42, 43],
+				);
+				if (scenario === "original took it")
+					takeNotices(OWNER, { dir: h.dir, now: at(150) });
+				h.world.issues[42] = issue(OWNER, OTHER);
+				const result = own(42, OTHER, {
+					dir: h.dir,
+					now: at(200),
+					force: true,
+				});
+				assert.equal(result.moved, scenario === "original took it" ? 0 : 1);
+				if (result.moved) {
+					const options = { dir: h.dir, now: at(250), receive: true };
+					const turn = "33333333-3333-4333-8333-333333333333";
+					const batch = toolInbox(OTHER, turn, options);
+					const inner = batch.match(/中间回执 ([0-9a-f]+)/)?.[1];
+					const tail = batch.match(/末尾回执 ([0-9a-f-]+)/)?.[1];
+					assert.ok(inner && tail);
+					toolInbox(OTHER, turn, { ...options, receipt: `${inner} ${tail}` });
+					assert.deepEqual(h.notices(OTHER), []);
+				}
+				if (scenario === "same-second new registration") {
+					declare("shared", 42, at(500));
+					if (kind === "ordinary")
+						updateBlocker("shared", {
+							status: "resolved",
+							dir: h.dir,
+							now: at(600),
+						});
+				}
+				await h.round(at(900));
+				const received = h
+					.notices(OTHER)
+					.filter(({ state }) => state === "resolved");
+				assert.equal(received.length, scenario === "transferred" ? 0 : 1);
+				if (received.length) assert.deepEqual(received[0].issues, [42]);
+			});
+		}
+	}
+});
+
+test("refresh keeps older unread blocker notices when version evidence is unavailable", async (t) => {
+	const h = setup(t);
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	await h.round(h.now);
+	const path = join(h.dir, "notices", `${OWNER}.json`);
+	const stored = JSON.parse(readFileSync(path, "utf8"));
+	const legacy = stored.find(({ key }) => key === "resolved-shared");
+	assert.ok(legacy);
+	delete legacy.blockerResolution;
+	delete legacy.resolutionFacts;
+	writeFileSync(path, JSON.stringify(stored));
+	await h.round(new Date(h.now.getTime() + 1000));
+	const retained = h
+		.notices(OWNER)
+		.find(({ key }) => key === "resolved-shared");
+	assert.deepEqual(retained?.issues, [42, 43]);
+	assert.equal(retained?.blockerResolution, undefined);
+	assert.ok(retained.text.includes("#42、#43"));
+});
+
+test("patrol recovers an unread handoff after the destination write failed", async (t) => {
+	for (const kind of ["builtin", "event"]) {
+		await t.test(kind, async (t) => {
+			const h = setup(t);
+			h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+			const key = kind === "builtin" ? "github" : "shared";
+			for (const issue of [42, 43])
+				openBlocker(key, {
+					agent: "main",
+					issue,
+					dir: h.dir,
+					now: h.now,
+					...(kind === "event" && { wait: "event", conclusion: "等待样本" }),
+				});
+			if (kind === "event")
+				updateBlocker(key, {
+					status: "resolved",
+					resolvedBySession: OTHER,
+					dir: h.dir,
+					now: h.now,
+				});
+			await h.round(h.now);
+			const now = new Date(h.now.getTime() + 1000);
+			h.world.issues[42] = issue(OWNER, OTHER);
+			const obstacle = join(
+				h.dir,
+				"notices",
+				`${OTHER}.json.${process.pid}.tmp`,
+			);
+			mkdirSync(obstacle);
+			assert.ok(own(42, OTHER, { dir: h.dir, now, force: true }).moveError);
+			const turn = "33333333-3333-4333-8333-333333333333";
+			assert.equal(
+				toolInbox(OTHER, turn, { dir: h.dir, now, receive: true }),
+				"",
+			);
+			renewLease(OTHER, { dir: h.dir, now });
+			await h.round(new Date(now.getTime() + 1000));
+			assert.deepEqual(
+				h.notices(OWNER).find(({ key: name }) => name === `resolved-${key}`)
+					?.issues,
+				[42, 43],
+			);
+			assert.deepEqual(
+				h.notices(OTHER).filter(({ key: name }) => name === `resolved-${key}`),
+				[],
+			);
+			rmSync(obstacle, { recursive: true });
+			await h.round(new Date(now.getTime() + 2000));
+			assert.deepEqual(
+				h.notices(OTHER).find(({ key: name }) => name === `resolved-${key}`)
+					?.issues,
+				[42],
+			);
+			const rest = h
+				.notices(OWNER)
+				.find(({ key: name }) => name === `resolved-${key}`);
+			assert.deepEqual(rest?.issues, [43]);
+			assert.doesNotMatch(rest.text, /#42/);
+		});
+	}
+});
+
+test("retry only cleans the source when its prior transfer was received", async (t) => {
+	const h = setup(t);
+	h.world.sessions[OTHER] = { mtimeMs: h.now.getTime() - HOUR };
+	h.wait("shared", 42);
+	h.wait("shared", 43);
+	await h.round(h.now);
+	const now = new Date(h.now.getTime() + 1000);
+	h.world.issues[42] = issue(OWNER, OTHER);
+	const obstacle = join(h.dir, "notices", `${OWNER}.json.${process.pid}.tmp`);
+	mkdirSync(obstacle);
+	assert.ok(own(42, OTHER, { dir: h.dir, now, force: true }).moveError);
+	assert.deepEqual(
+		takeNotices(OTHER, { dir: h.dir, now }).find(
+			({ key }) => key === "resolved-shared",
+		)?.issues,
+		[42],
+	);
+	rmSync(obstacle, { recursive: true });
+	await h.round(new Date(now.getTime() + 1000));
+	assert.deepEqual(
+		h.notices(OTHER).filter(({ key }) => key === "resolved-shared"),
+		[],
+	);
+	assert.deepEqual(
+		h.notices(OWNER).find(({ key }) => key === "resolved-shared")?.issues,
+		[43],
+	);
+});

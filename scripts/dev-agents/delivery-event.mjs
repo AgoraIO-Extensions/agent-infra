@@ -223,6 +223,7 @@ export function deliveryEvent(
 				owners: verifiedOwners,
 				sessionStatus: status,
 				deliveryWaits: listBlockers({ dir }),
+				dir,
 				now,
 			};
 			const { due } = wakeNotices(records, [], {
