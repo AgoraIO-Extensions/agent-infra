@@ -21,9 +21,11 @@ function startRelay(args = [], env = {}) {
 	const child = spawn("/usr/local/bin/node", ["--disable-sigusr1", relay, ...args], {
 		env,
 		cwd: "/",
-		stdio: ["pipe", "pipe", "pipe"],
+		stdio: ["pipe", "pipe", "pipe", "pipe"],
 	});
 	child.stdin.on("error", () => {});
+	child.stdio[3].on("error", () => {});
+	child.stdio[3].write("S");
 	return { child, exited: once(child, "close") };
 }
 
@@ -47,6 +49,7 @@ test("relays raw bytes with independent EOF in both directions", { timeout: 1000
 			connected,
 			exited.then(([code]) => assert.fail(`relay exited before connecting with code ${code}`)),
 		]);
+		child.stdio[3].end("R");
 
 		const actualOutput = collect(child.stdout);
 		peer.write(Buffer.from([0x80, 0x00]));
@@ -106,6 +109,7 @@ test("bounds buffering and drains when the peer resumes", { timeout: 10000 }, as
 			connected,
 			exited.then(([code]) => assert.fail(`relay exited before connecting with code ${code}`)),
 		]);
+		child.stdio[3].end("R");
 		const payload = Buffer.alloc(2 * 1024 * 1024, 0xa5);
 		const flushed = new Promise((resolve, reject) => {
 			child.stdin.end(payload, (error) => error ? reject(error) : resolve());
@@ -137,6 +141,7 @@ test("relay termination closes the local stream and leaves no live listener", { 
 			connected,
 			exited.then(([code]) => assert.fail(`relay exited before connecting with code ${code}`)),
 		]);
+		child.stdio[3].end("R");
 		const drained = collect(peer);
 		assert.equal(child.kill("SIGKILL"), true);
 		assert.deepEqual(await exited, [null, "SIGKILL"]);
@@ -149,4 +154,28 @@ test("relay termination closes the local stream and leaves no live listener", { 
 	const next = startRelay();
 	next.child.stdin.end();
 	assert.deepEqual(await next.exited, [1, null]);
+});
+
+test("kernel connect alone releases no bytes to a replacement listener", { timeout: 10000 }, async () => {
+	const foreign = createServer({ allowHalfOpen: true });
+	const connected = once(foreign, "connection");
+	foreign.listen(endpoint);
+	await once(foreign, "listening");
+	const { child, exited } = startRelay();
+	let peer;
+	try {
+		[peer] = await connected;
+		const hostOutput = collect(peer);
+		const relayOutput = collect(child.stdout);
+		peer.write(Buffer.from([0xb1, 0xb2]));
+		child.stdin.write(Buffer.from([0xa1, 0xa2]));
+		child.stdio[3].end();
+		assert.deepEqual(await exited, [1, null]);
+		assert.deepEqual(await hostOutput, Buffer.alloc(0));
+		assert.deepEqual(await relayOutput, Buffer.alloc(0));
+	} finally {
+		peer?.destroy();
+		child.kill();
+		await new Promise((resolve) => foreign.close(resolve));
+	}
 });

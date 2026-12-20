@@ -3,11 +3,14 @@ import { lstat, readFile } from "node:fs/promises";
 
 const directory = "/opt/paseo/stdio";
 const relay = `${directory}/relay.mjs`;
+const protection = `${directory}/protection.mjs`;
 const receipt = `${directory}/build.json`;
 
 function invalid() {
 	return new Error("RUNTIME_PASEO_STDIO_INSTALLATION_INVALID");
 }
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 async function readImmutable(file, maximumSize) {
 	const stat = await lstat(file);
@@ -38,7 +41,8 @@ export async function verifyPaseoStdioRelay(sourceRevision) {
 		!/^[a-f0-9]{40}$/.test(sourceRevision) ||
 		sourceRevision === "0".repeat(40) ||
 		build.sourceRevision !== sourceRevision ||
-		build.sha256 !== createHash("sha256").update(await readImmutable(relay, 16_384)).digest("hex")
+		build.sha256 !== sha256(await readImmutable(relay, 16_384)) ||
+		build.protectionSha256 !== sha256(await readImmutable(protection, 16_384))
 	) {
 		throw invalid();
 	}

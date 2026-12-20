@@ -15,6 +15,7 @@ function docker(args, timeoutMs = 10000) {
 }
 
 let relayDigest;
+let protectionDigest;
 let architecture;
 for (const [index, imageId] of imageIds.entries()) {
 	assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
@@ -45,6 +46,9 @@ for (const [index, imageId] of imageIds.entries()) {
 	assert.match(receipt.sha256, /^[a-f0-9]{64}$/);
 	relayDigest ??= receipt.sha256;
 	assert.equal(receipt.sha256, relayDigest);
+	assert.match(receipt.protectionSha256, /^[a-f0-9]{64}$/);
+	protectionDigest ??= receipt.protectionSha256;
+	assert.equal(receipt.protectionSha256, protectionDigest);
 
 	const tests = ["stdio-peer.linux.mjs", "stdio-relay.linux.mjs"];
 	const mounts = tests.flatMap((file) => [

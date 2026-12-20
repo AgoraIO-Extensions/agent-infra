@@ -60,7 +60,8 @@ RUN chmod 0555 /opt/paseo /opt/paseo/stdio \
   const directory = "/opt/paseo/stdio"; \
   const sourceRevision = process.env.SOURCE_COMMIT; \
   const sha256 = createHash("sha256").update(readFileSync(directory + "/relay.mjs")).digest("hex"); \
-  writeFileSync(directory + "/build.json", JSON.stringify({schemaVersion:1, sourceRevision, sha256}) + "\n", {mode:0o444}); \
+  const protectionSha256 = createHash("sha256").update(readFileSync(directory + "/protection.mjs")).digest("hex"); \
+  writeFileSync(directory + "/build.json", JSON.stringify({schemaVersion:1, sourceRevision, sha256, protectionSha256}) + "\n", {mode:0o444}); \
   await verifyPaseoStdioRelay(sourceRevision);'
 
 FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS runtime

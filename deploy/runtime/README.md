@@ -459,17 +459,21 @@ CI 在固定 Linux 镜像中运行同一 conformance，并沿用 non-root、只�
 
 ## Paseo stdio 镜像组件
 
-四模板从 `paseo-stdio` 阶段复制同一只读程序。运行命令为
-`/usr/local/bin/node --disable-sigusr1 /opt/paseo/stdio/relay.mjs`，启动方传空环境、
-工作目录 `/` 和原生 stdin/stdout 管道。镜像构建固化源码 revision 与程序 SHA-256。
-候选入口核对两者及文件权限后才可监听 `/run/paseo-stdio/mcp.sock`。
+四模板从 `paseo-stdio` 阶段复制同一只读程序。受信启动方核对源码 revision 与程序 SHA-256，
+以空环境、工作目录 `/` 和固定命令
+`/usr/local/bin/node --disable-sigusr1 /opt/paseo/stdio/relay.mjs` 启动原生 MCP 子进程。
 
-候选接线位于 `runPaseoPodCompanion` 的 `launch`。受信启动方须在原 Harness 派生
-relay 时取得两者的 pidfd，并在 relay 连接前将句柄交给 companion。companion 在 pidfd
-仍存活时创建本次许可独占的 listener，再放行启动。之后只认来自该 listener、匹配活进程
-及直接父进程的内核 `SO_PEERCRED`。原 Host 控制连接关闭、原进程退出和原许可撤销均须终止
-listener 与该次字节流。接线还须先证明工具无法访问通道挂载、daemon 和原生 stdio 句柄。
-当前镜像的普通 companion 启动入口没有候选挂载、listener 或 relay 启动分支。
+候选接线位于 `runPaseoPodCompanion` 的 `launch`。受信启动方沿原启动链交付 Harness 与
+relay 的 pidfd、原 Harness 端的匿名管道描述符、私有启动管道的写端以及原 Host 控制连接。
+`preparePaseoStdioPeer` 根据内核回读核对原进程、固定启动及原匿名管道的读写两端。relay
+保留 Harness 交付的 stdin/stdout，启动管道仅暂用 fd 3。启动期间保持工具隔离，伴随
+执行环境的隔离证据须由调用方核验。
+
+原 Harness 保护生效后，companion 一次性激活固定 Unix listener。relay 在内存保护生效后
+可连接；只有 companion 再用活 pidfd 与 `SO_PEERCRED` 确认该实例并关闭启动管道后，
+原生管道才开始读写。Host 控制连接关闭、原进程退出或原许可撤销会收口 listener 和字节流。
+当前普通 companion 入口继续使用原有装配；候选接线仍须核实真实 Provider 的启动能力及工具
+对控制挂载、daemon、原生管道的隔离。
 
 构建四个最终目标并取得本地镜像 ID 后，用同一架构的四个 ID 执行：
 

@@ -1,198 +1,298 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, readlink, rename, rm } from "node:fs/promises";
+import { closeSync } from "node:fs";
+import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import test from "node:test";
-import { listenPaseoStdioPeer } from "/opt/paseo/stdio/peer.mjs";
+import { preparePaseoStdioPeer } from "/opt/paseo/stdio/peer.mjs";
+import { protectPaseoStdioProcess } from "/opt/paseo/stdio/protection.mjs";
 
 const require = createRequire("/app/package.json");
 const { sourceRevision } = JSON.parse(await readFile("/opt/paseo/stdio/build.json"));
 const endpoint = "/run/paseo-stdio/mcp.sock";
-const fixture = `
-	const { spawn } = require("node:child_process");
-	const { createConnection } = require("node:net");
-	process.on("message", (path) => {
-		if (path === "tool") {
-			const tool = spawn(process.execPath, ["--disable-sigusr1", "/opt/paseo/stdio/relay.mjs"], {
-				env: {},
-				stdio: ["pipe", "pipe", "ignore"],
-			});
-			tool.stdin.on("error", () => {});
-			tool.stdin.end(Buffer.from([15, 16]));
-			tool.once("close", () => process.send("tool-closed"));
-			return;
-		}
-		const socket = createConnection(path);
-		socket.on("error", () => {});
-		socket.on("data", () => {});
-		socket.once("connect", () => socket.write(Buffer.from([0, 255, 128])));
-		socket.once("close", () => process.send("closed"));
-	});
-`;
+const relayProgram = "/opt/paseo/stdio/relay.mjs";
+const libc = require("koffi").load("libc.so.6");
+const pidfdOpen = libc.func("int pidfd_open(int pid, unsigned int flags)");
+const pipe2 = libc.func("int pipe2(void *fds, int flags)");
 
-const relayExec = `
-	const { createRequire } = require("node:module");
-	const requireApp = createRequire("/app/package.json");
-	const libc = requireApp("koffi").load("libc.so.6");
-	const execve = libc.func("int execve(const char *path, const char **argv, const char **envp)");
-	const fcntl = libc.func("int fcntl(int fd, int command, int flags)");
-	process.once("message", () => {
-		process.disconnect();
-		for (const fd of [0, 1, 2]) {
-			if (fcntl(fd, 2, 0) !== 0) process.exit(2);
-		}
-		const node = "/usr/local/bin/node";
-		execve(node, [node, "--disable-sigusr1", "/opt/paseo/stdio/relay.mjs", null], [null]);
-		process.exit(2);
-	});
-`;
-
-async function runFixture(t, onPeer, launcher = fixture) {
-	const permit = new AbortController();
-	assert.equal(process.platform, "linux");
-	assert.equal(process.getuid(), 1000);
-	const status = await readFile("/proc/self/status", "utf8");
-	assert.match(status, /^CapEff:\s+0+$/m);
-	assert.match(status, /^NoNewPrivs:\s+1$/m);
-	assert.match(status, /^Seccomp:\s+2$/m);
-	const native = require("koffi").load("libc.so.6");
-	const openPidFd = native.func("int pidfd_open(int pid, unsigned int flags)");
-	const relay = spawn(process.execPath, ["--disable-sigusr1", "-e", launcher], {
-		env: {},
-		stdio: ["pipe", "pipe", "inherit", "ipc"],
-	});
-	relay.stdin.on("error", () => {});
-	const exited = once(relay, "close");
-	t.after(async () => {
-		permit.abort();
-		relay.kill();
-		await exited;
-		native.unload();
-	});
-	const handles = { harness: openPidFd(process.pid, 0), relay: openPidFd(relay.pid, 0) };
-	assert.ok(handles.harness > 2 && handles.relay > 2);
-	const ready = () => listenPaseoStdioPeer({
-		...handles,
-		originalPermit: permit.signal,
-		sourceRevision,
-		onPeer,
-	});
-	return { harness: handles.harness, relay, exited, ready, permit };
+function nativePipe() {
+	const descriptors = Buffer.alloc(8);
+	assert.equal(pipe2(descriptors, 0o2000000), 0); // O_CLOEXEC
+	return [descriptors.readInt32LE(), descriptors.readInt32LE(4)];
 }
 
-test("connects only the still-live child of the original Harness and revokes the connection", { timeout: 10000 }, async (t) => {
-	let admitted;
-	let seen = 0;
-	let notifyAdmitted;
-	const data = new Promise((resolve) => { notifyAdmitted = resolve; });
-	const fixture = await runFixture(t, (socket) => {
-		seen++;
-		admitted = socket;
-		socket.once("data", notifyAdmitted);
-		socket.resume();
+const harnessProgram = `
+	const { spawn } = require("node:child_process");
+	const { closeSync, createReadStream, writeSync } = require("node:fs");
+	const [relayProgram, variant] = process.argv.slice(1);
+	const relayPath = variant === "wrong-program" ? "-e" : relayProgram;
+	const options = variant === "wrong-program" ? ["process.stdin.resume()"] : [];
+	const spawnEnv = variant === "wrong-environment" ? { SYNTHETIC: "yes" } : {};
+	const relay = spawn(process.execPath, ["--disable-sigusr1", relayPath, ...options], {
+		cwd: "/", env: spawnEnv, stdio: [3, 6, "ignore", 7],
 	});
-	await fixture.ready();
+	relay.once("spawn", () => {
+		for (const fd of [3, 6, 7, 8]) closeSync(fd);
+		process.send(relay.pid);
+	});
+	process.on("message", async (message) => {
+		if (message === "protect") {
+			const { protectPaseoStdioProcess } = await import("/opt/paseo/stdio/protection.mjs");
+			protectPaseoStdioProcess();
+			process.send("protected");
+		} else if (message === "bytes") {
+			const data = createReadStream(null, { fd: 5 });
+			data.once("data", (chunk) => process.send([...chunk]));
+			writeSync(4, Buffer.from([0xcd, 0, 0xff]));
+		} else if (message === "tool") {
+			const probe = [
+				'const { readlinkSync } = require("node:fs");',
+				'const { createConnection } = require("node:net");',
+				'for (const path of process.argv.slice(1)) {',
+				'  try { readlinkSync(path); process.exit(2); } catch (error) {',
+				'    if (error.code !== "EACCES" && error.code !== "EPERM") process.exit(3);',
+				'  }',
+				'}',
+				'const candidate = createConnection("/run/paseo-stdio/mcp.sock");',
+				'candidate.on("error", () => {});',
+				'candidate.on("connect", () => candidate.write("synthetic-extra"));',
+				'candidate.on("data", () => process.exit(4));',
+			].join(" ");
+			const hidden = ["/proc/" + process.pid + "/fd/4", "/proc/" + relay.pid + "/fd/0", "/proc/" + process.ppid + "/fd/1"];
+			const tool = spawn(process.execPath, ["--disable-sigusr1", "-e", probe, "--", ...hidden], {
+				cwd: "/", env: {}, stdio: "ignore",
+			});
+			tool.once("close", (code) => process.send(["tool-closed", code]));
+		}
+	});
+	relay.once("close", () => process.send("relay-closed"));
+`;
 
-	// Same effective identity as the trusted child, with different kernel provenance.
-	const other = createConnection(endpoint);
-	other.on("error", () => {});
-	const otherClosed = new Promise((resolve) => other.once("close", resolve));
-	other.once("connect", () => other.write(Buffer.from([3, 4])));
-	await otherClosed;
-	assert.equal(seen, 0);
-
-	// The actual immutable relay with empty environment must also be rejected
-	// unless the trusted launcher transferred its process handle.
-	const repeated = spawn(process.execPath, ["--disable-sigusr1", "/opt/paseo/stdio/relay.mjs"], {
+async function fixture(t, variant = "valid") {
+	const [readFromHarness, writeToRelay] = nativePipe();
+	const [readFromRelay, writeToHarness] = nativePipe();
+	const [startRead, startWrite] = nativePipe();
+	const [unrelatedRead, unrelatedWrite] = nativePipe();
+	const native = spawn(process.execPath, ["--disable-sigusr1", "-e", harnessProgram, "--", relayProgram, variant], {
 		env: {},
-		stdio: ["pipe", "pipe", "pipe"],
+		stdio: ["ignore", "ignore", "inherit", readFromHarness, writeToRelay, readFromRelay, writeToHarness, startRead, unrelatedRead, "ipc"],
 	});
-	const repeatedExited = once(repeated, "close");
-	repeated.stdin.on("error", () => {});
-	repeated.stdin.end(Buffer.from([5, 6]));
-	await repeatedExited;
-	assert.equal(seen, 0);
-
-	const toolClosed = once(fixture.relay, "message");
-	fixture.relay.send("tool");
-	assert.equal((await toolClosed)[0], "tool-closed");
-	assert.equal(seen, 0);
-
-	fixture.relay.send(endpoint);
-	assert.deepEqual(await data, Buffer.from([0, 255, 128]));
-	assert.equal(seen, 1);
-	const duplicateClosed = once(fixture.relay, "message");
-	fixture.relay.send(endpoint);
-	assert.equal((await duplicateClosed)[0], "closed");
-	assert.equal(seen, 1);
-
-	const [closed] = await Promise.all([
-		once(fixture.relay, "message"),
-		new Promise((resolve) => {
-			admitted.once("close", resolve);
-			fixture.permit.abort();
-		}),
+	const exited = once(native, "close");
+	const launch = once(native, "message");
+	for (const fd of [readFromHarness, writeToRelay, readFromRelay, writeToHarness, startRead, unrelatedRead, unrelatedWrite]) {
+		closeSync(fd);
+	}
+	const permit = new AbortController();
+	const controlServer = createServer({ allowHalfOpen: true });
+	const accepted = once(controlServer, "connection");
+	const controlPath = "/run/paseo-stdio/original-control.sock";
+	controlServer.listen(controlPath);
+	await once(controlServer, "listening");
+	const hostControl = createConnection(controlPath);
+	const [originalControl] = await accepted;
+	originalControl.on("error", () => {});
+	hostControl.on("error", () => {});
+	let transferred = false;
+	t.after(async () => {
+		permit.abort();
+		native.kill();
+		await exited;
+		if (!transferred) closeSync(startWrite);
+		hostControl.destroy();
+		originalControl.destroy();
+		await new Promise((resolve) => controlServer.close(resolve));
+	});
+	const [relayPid] = await Promise.race([
+		launch,
+		exited.then(([code]) => assert.fail(`Harness exited before reporting its child (${code})`)),
 	]);
-	assert.equal(closed[0], "closed");
-	await assert.rejects(readFile(`/proc/self/fdinfo/${fixture.harness}`), { code: "ENOENT" });
-});
+	return {
+		native,
+		relayPid,
+		hostControl,
+		permit,
+		async prepare(onPeer, extra = {}) {
+			const harness = pidfdOpen(native.pid, 0);
+			const relay = pidfdOpen(relayPid, 0);
+			assert.ok(harness >= 3 && relay >= 3);
+			transferred = true;
+			return preparePaseoStdioPeer({
+				harness, relay,
+				harnessInputWriter: variant === "wrong-pipe" ? 5 : 4,
+				harnessOutputReader: 5,
+				startGate: startWrite,
+				originalPermit: permit.signal,
+				originalControl,
+				sourceRevision,
+				onPeer,
+				assertProtectedLayout: async () => {
+					assert.equal((await stat("/run/paseo-stdio")).mode & 0o777, 0o700);
+					assert.match(await readFile("/proc/self/status", "utf8"), /^CapEff:\s+0+$/m);
+					return true;
+				},
+				...extra,
+			});
+		},
+		async protect() {
+			const protectedMessage = once(native, "message");
+			native.send("protect");
+			assert.equal((await protectedMessage)[0], "protected");
+		},
+	};
+}
 
-test("rejects an exited relay before opening its listener", { timeout: 10000 }, async (t) => {
-	const fixture = await runFixture(t, () => assert.fail("expired process admitted"));
-	fixture.relay.kill();
-	await fixture.exited;
-	await assert.rejects(fixture.ready(), /RUNTIME_PASEO_STDIO_PEER_UNAVAILABLE/);
-});
+async function deniedPeer() {
+	const client = createConnection(endpoint);
+	client.on("error", () => {});
+	const closed = new Promise((resolve) => client.once("close", resolve));
+	client.once("connect", () => client.write(Buffer.from([8, 9])));
+	await closed;
+}
 
-test("rejects an already revoked original permit", { timeout: 10000 }, async (t) => {
-	const fixture = await runFixture(t, () => assert.fail("expired permit admitted"));
-	fixture.permit.abort();
-	await assert.rejects(fixture.ready(), /RUNTIME_PASEO_STDIO_PEER_UNAVAILABLE/);
-});
+protectPaseoStdioProcess();
 
-test("rejects the original relay if the socket pathname was replaced", { timeout: 10000 }, async (t) => {
-	const fixture = await runFixture(t, () => assert.fail("moved endpoint admitted"));
-	await fixture.ready();
-	const moved = endpoint + ".original";
-	await rename(endpoint, moved);
-	t.after(() => rm(moved, { force: true }));
-	const closed = once(fixture.relay, "message");
-	fixture.relay.send(moved);
-	assert.equal((await closed)[0], "closed");
-});
-
-test("the trusted launcher can exec the immutable relay on its original pipes", { timeout: 10000 }, async (t) => {
+test("only the fixed relay on the original Harness pipes can advance the permit", { timeout: 10000 }, async (t) => {
 	let resolvePeer;
 	const attached = new Promise((resolve) => { resolvePeer = resolve; });
-	const fixture = await runFixture(t, resolvePeer, relayExec);
-	await fixture.ready();
-	const path = `/proc/${fixture.relay.pid}/fd`;
-	const stdin = await readlink(`${path}/0`);
-	const stdout = await readlink(`${path}/1`);
-	const launcherControl = await readlink(`${path}/3`);
-	fixture.relay.send("start");
-	const peer = await Promise.race([
-		attached,
-		fixture.exited.then(([code]) => assert.fail(`relay did not bind (exit ${code})`)),
-	]);
-
-	assert.equal(await readlink(`${path}/0`), stdin);
-	assert.equal(await readlink(`${path}/1`), stdout);
-	const childControl = await readlink(`${path}/3`).catch((error) => {
-		if (error.code !== "ENOENT") throw error;
-	});
-	assert.notEqual(childControl, launcherControl);
+	const f = await fixture(t);
+	const channel = await f.prepare(resolvePeer);
+	assert.equal(await readlink(`/proc/${f.relayPid}/fd/0`), await readlink(`/proc/${f.native.pid}/fd/4`));
+	assert.equal(await readlink(`/proc/${f.relayPid}/fd/1`), await readlink(`/proc/${f.native.pid}/fd/5`));
+	const harnessControl = await readlink(`/proc/${f.native.pid}/fd/9`);
+	const relayFdRoot = `/proc/${f.relayPid}/fd`;
+	for (const fd of await readdir(relayFdRoot)) {
+		const target = await readlink(`${relayFdRoot}/${fd}`).catch((error) => {
+			if (error.code !== "ENOENT") throw error;
+		});
+		assert.notEqual(target, harnessControl);
+	}
+	await deniedPeer(); // No socket is open before protection and activation.
+	await f.protect();
+	process.kill(f.relayPid, "SIGSTOP");
+	try {
+		await channel.activate();
+		await deniedPeer();
+	} finally {
+		process.kill(f.relayPid, "SIGCONT");
+	}
+	const peer = await attached;
+	assert.equal((await stat(`/proc/${f.relayPid}/fd`)).uid, 0);
+	assert.equal((await stat(`/proc/${f.native.pid}/fd`)).uid, 0);
+	await deniedPeer();
+	const toolClosed = once(f.native, "message");
+	f.native.send("tool");
+	assert.deepEqual((await toolClosed)[0], ["tool-closed", 0]);
 
 	const hostBytes = once(peer, "data");
-	const nativeBytes = once(fixture.relay.stdout, "data");
 	peer.resume();
+	const harnessBytes = once(f.native, "message");
 	peer.write(Buffer.from([0xab, 0, 0xfe]));
-	fixture.relay.stdin.write(Buffer.from([0xcd, 0, 0xff]));
+	f.native.send("bytes");
 	assert.deepEqual((await hostBytes)[0], Buffer.from([0xcd, 0, 0xff]));
-	assert.deepEqual((await nativeBytes)[0], Buffer.from([0xab, 0, 0xfe]));
-	fixture.permit.abort();
-	fixture.relay.stdin.end();
-	await fixture.exited;
+	assert.deepEqual((await harnessBytes)[0], [0xab, 0, 0xfe]);
+	const closed = once(peer, "close");
+	f.permit.abort();
+	await closed;
+	await deniedPeer();
+});
+
+for (const variant of ["wrong-program", "wrong-environment", "wrong-pipe"]) {
+	test(`rejects ${variant} before opening the listener`, { timeout: 10000 }, async (t) => {
+		const f = await fixture(t, variant);
+		await assert.rejects(f.prepare(() => assert.fail("invalid launch admitted")), /STDIO_PEER_UNAVAILABLE/);
+		await deniedPeer();
+	});
+}
+
+test("a live but unprotected Harness cannot activate", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	const channel = await f.prepare(() => assert.fail("unprotected Harness admitted"));
+	await assert.rejects(channel.activate(), /STDIO_PEER_UNAVAILABLE/);
+	await deniedPeer();
+});
+
+test("a revoked original permit cannot activate", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	const channel = await f.prepare(() => assert.fail("expired permit admitted"));
+	await f.protect();
+	f.permit.abort();
+	await assert.rejects(channel.activate(), /STDIO_PEER_UNAVAILABLE/);
+	await deniedPeer();
+});
+
+test("isolation lost before activation refuses the launch", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	let isolated = true;
+	const channel = await f.prepare(() => assert.fail("unisolated launch admitted"), {
+		assertProtectedLayout: () => isolated,
+	});
+	await f.protect();
+	isolated = false;
+	await assert.rejects(channel.activate(), /STDIO_PEER_UNAVAILABLE/);
+	await deniedPeer();
+});
+
+test("an exited original Harness cannot activate", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	const channel = await f.prepare(() => assert.fail("expired Harness admitted"));
+	const exit = once(f.native, "close");
+	f.native.kill();
+	await exit;
+	await assert.rejects(channel.activate(), /STDIO_PEER_UNAVAILABLE/);
+	await deniedPeer();
+});
+
+test("a prior endpoint is never allowed to release the original pipes", { timeout: 10000 }, async (t) => {
+	const f = await fixture(t);
+	const channel = await f.prepare(() => assert.fail("replacement socket admitted"));
+	await f.protect();
+	let connections = 0;
+	const foreign = createServer((socket) => {
+		connections++;
+		socket.destroy();
+	});
+	foreign.listen(endpoint);
+	await once(foreign, "listening");
+	try {
+		await assert.rejects(channel.activate(), /STDIO_PEER_UNAVAILABLE/);
+		assert.equal(connections, 0);
+	} finally {
+		await new Promise((resolve) => foreign.close(resolve));
+	}
+});
+
+test("the original Host control connection directly revokes the local stream", { timeout: 10000 }, async (t) => {
+	let resolvePeer;
+	const attached = new Promise((resolve) => { resolvePeer = resolve; });
+	const f = await fixture(t);
+	const channel = await f.prepare(resolvePeer);
+	await f.protect();
+	await channel.activate();
+	const peer = await attached;
+	await assert.rejects(channel.activate(), /STDIO_PEER_UNAVAILABLE/);
+	const closed = once(peer, "close");
+	f.hostControl.end();
+	await closed;
+	assert.equal(f.permit.signal.aborted, false);
+	await deniedPeer();
+});
+
+test("revocation during channel binding releases no relay bytes", { timeout: 10000 }, async (t) => {
+	let resolveBound;
+	const afterBind = new Promise((resolve) => { resolveBound = resolve; });
+	const f = await fixture(t);
+	const channel = await f.prepare(async (peer) => {
+		const discarded = new Promise((resolve) => peer.once("close", resolve));
+		peer.on("data", () => assert.fail("revoked relay wrote bytes"));
+		peer.resume();
+		f.permit.abort();
+		await discarded;
+		resolveBound();
+	});
+	await f.protect();
+	await channel.activate();
+	await afterBind;
+	await deniedPeer();
 });
