@@ -49,21 +49,23 @@ type Metadata = {
 	name?: string; namespace?: string; uid?: string; resourceVersion?: string; deletionTimestamp?: string;
 	labels?: Record<string, string>;
 };
+type NamespaceOwnership = { namespace: string; marker: string; uid?: string };
 
 /** Reconcile a lost response using the original UID on every DELETE attempt. */
-export function deleteOwnedNamespace({ k, namespace, marker, uid }: { k: Kubectl; namespace: string; marker: string; uid?: string }) {
+function deleteOwnedNamespace(k: Kubectl, ownership: NamespaceOwnership) {
+	const { namespace, marker } = ownership;
 	for (let attempt = 1; attempt <= 3; attempt++) {
 		try {
 			const bytes = k(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]);
 			if (!bytes.length) return;
 			const { metadata } = JSON.parse(bytes.toString()) as { metadata?: Metadata };
 			if (!metadata) throw new Error("ACCEPTANCE_NAMESPACE_UID_MISSING");
-			if (metadata.labels?.[labelKey] !== marker || (uid && uid !== metadata.uid)) {
-				if (uid) throw new Error("ACCEPTANCE_NAMESPACE_CHANGED");
+			if (metadata.labels?.[labelKey] !== marker || (ownership.uid && ownership.uid !== metadata.uid)) {
+				if (ownership.uid) throw new Error("ACCEPTANCE_NAMESPACE_CHANGED");
 				return;
 			}
 			if (typeof metadata.uid !== "string" || !metadata.uid) throw new Error("ACCEPTANCE_NAMESPACE_UID_MISSING");
-			uid = metadata.uid;
+			const uid = ownership.uid ??= metadata.uid;
 			if (!metadata.deletionTimestamp)
 				k(["delete", "--raw", "/api/v1/namespaces/" + namespace, "-f", "-"], {
 					input: JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid } }),
@@ -111,6 +113,7 @@ export function hostedDesktop<Browser extends CloseableBrowser = CloseableBrowse
 		throw new Error("Hosted acceptance requires a protected production run");
 	const namespace = `agent-infra-accept-${runId}-${attempt}`;
 	const marker = randomUUID();
+	const ownership: NamespaceOwnership = { namespace, marker };
 	const labels = { [labelKey]: marker, "app.kubernetes.io/name": acceptanceAppLabel };
 	const stop = new AbortController();
 	const lifetime = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
@@ -132,7 +135,6 @@ export function hostedDesktop<Browser extends CloseableBrowser = CloseableBrowse
 		k(["-n", namespace, "exec", ...(options?.input ? ["-i"] : []), owner, "-c", "browser", "--", ...args], options);
 	const readNamespace = () => JSON.parse(k(["get", "namespace", namespace, "-o", "json"]).toString()).metadata as Metadata;
 	const requireActive = () => { if (lifetime.aborted) throw new Error(cancelled); };
-	let ownedUid: string | undefined;
 	let temporary: string | undefined;
 	let tunnel: Forward | undefined;
 	let launchResult: Promise<Browser> | undefined;
@@ -147,7 +149,7 @@ export function hostedDesktop<Browser extends CloseableBrowser = CloseableBrowse
 		if (metadata?.name !== namespace || metadata.labels?.[labelKey] !== marker ||
 			typeof metadata.uid !== "string" || !metadata.uid || metadata.deletionTimestamp)
 			throw new Error("ACCEPTANCE_NAMESPACE_CHANGED");
-		ownedUid = metadata.uid;
+		ownership.uid = metadata.uid;
 		create(browserPolicy(namespace));
 		const pull = JSON.parse(k(["-n", lane.namespace, "get", "secret", lane.images.pullSecret, "-o", "json"]).toString());
 		const auth = pull.data?.[".dockerconfigjson"];
@@ -247,7 +249,7 @@ export function hostedDesktop<Browser extends CloseableBrowser = CloseableBrowse
 				await closeTunnel();
 				await launchResult?.catch(() => undefined);
 				await closeTunnel();
-				if (attempted) deleteOwnedNamespace({ k, namespace, marker, uid: ownedUid });
+				if (attempted) deleteOwnedNamespace(k, ownership);
 			} finally {
 				if (temporary) rmSync(temporary, { force: true, recursive: true });
 			}
@@ -267,7 +269,7 @@ export function hostedDesktop<Browser extends CloseableBrowser = CloseableBrowse
 		requireActive();
 		let metadata: Metadata | undefined;
 		try { metadata = readNamespace(); } catch { throw new Error("ACCEPTANCE_RECOVERY_CHECKPOINT_FAILED"); }
-		if (!ownedUid || metadata?.uid !== ownedUid || metadata.labels?.[labelKey] !== marker ||
+		if (!ownership.uid || metadata?.uid !== ownership.uid || metadata.labels?.[labelKey] !== marker ||
 			!metadata.resourceVersion || metadata.deletionTimestamp)
 			throw new Error("ACCEPTANCE_NAMESPACE_CHANGED");
 		k(["annotate", "namespace", namespace, "agent-infra.agora.io/acceptance-stamp=" + stamp,

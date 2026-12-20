@@ -48,6 +48,7 @@ function fixture(t, behavior = {}) {
 		JSON.stringify(config),
 	);
 	const calls = [];
+	const namespaceDeletes = [];
 	const browser = {
 		close: async () => {
 			calls.push("browser-close");
@@ -192,10 +193,12 @@ function fixture(t, behavior = {}) {
 			}
 			if (command[0] === "delete" && command[1] === "--raw") {
 				assert.equal(command[2], `/api/v1/namespaces/${namespace}`);
-				assert.deepEqual(JSON.parse(io.input).preconditions, {
-					uid: "original",
-				});
+				const { uid } = JSON.parse(io.input).preconditions;
+				namespaceDeletes.push(uid);
+				assert.deepEqual(JSON.parse(io.input).preconditions, { uid: live.uid });
 				calls.push("delete-namespace");
+				if (namespaceDeletes.length <= (behavior.deleteFailures ?? 0))
+					throw new Error("fixture-delete-unavailable");
 				live = behavior.replacement
 					? { ...live, uid: "replacement" }
 					: undefined;
@@ -268,6 +271,7 @@ function fixture(t, behavior = {}) {
 	return {
 		desktop,
 		calls,
+		namespaceDeletes,
 		chromium,
 		start: () =>
 			desktop.launch({ chromium, name: "owner", address: route.address }),
@@ -344,6 +348,33 @@ test("lost create and delete replies reconcile without touching a replacement UI
 		"delete-namespace",
 		"read-namespace",
 		"read-namespace",
+	]);
+	assert.deepEqual(f.namespaceDeletes, ["original"]);
+	const retry = f.desktop.close();
+	const concurrentRetry = f.desktop.close();
+	const results = await Promise.allSettled([retry, concurrentRetry]);
+	assert.deepEqual(f.namespaceDeletes, ["original"]);
+	assert.deepEqual(results, [
+		{ status: "rejected", reason: new Error("ACCEPTANCE_NAMESPACE_CHANGED") },
+		{ status: "rejected", reason: new Error("ACCEPTANCE_NAMESPACE_CHANGED") },
+	]);
+});
+
+test("cleanup can retry the same recovered UID after DELETE was unavailable", async (t) => {
+	const f = fixture(t, { lostCreate: true, deleteFailures: 3 });
+	await assert.rejects(f.start(), /^Error: ACCEPTANCE_BROWSER_SETUP_FAILED$/u);
+	await assert.rejects(
+		f.desktop.close(),
+		/^Error: ACCEPTANCE_NAMESPACE_CLEANUP_FAILED$/u,
+	);
+	assert.deepEqual(f.namespaceDeletes, ["original", "original", "original"]);
+	await Promise.all([f.desktop.close(), f.desktop.close()]);
+	await f.desktop.close();
+	assert.deepEqual(f.namespaceDeletes, [
+		"original",
+		"original",
+		"original",
+		"original",
 	]);
 });
 
