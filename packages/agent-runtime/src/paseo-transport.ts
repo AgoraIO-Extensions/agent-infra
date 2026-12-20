@@ -379,6 +379,7 @@ export class PaseoTransport {
 	async ensureAgent(agentId: string) {
 		this.assertCandidateCurrent();
 		const existing = await this.fetchAgent(agentId);
+		this.assertCandidateCurrent();
 		if (existing) {
 			this.assertEffectivePermissions(existing);
 			return;
@@ -408,10 +409,12 @@ export class PaseoTransport {
 			await this.close();
 			throw error;
 		});
+		this.assertCandidateCurrent();
 		const created = handle.current();
 		this.assertBinding(agentId, created);
 		if (created) {
 			await this.adoptPersistedCodexThread(created);
+			this.assertCandidateCurrent();
 			this.assertEffectivePermissions(created);
 		}
 	}

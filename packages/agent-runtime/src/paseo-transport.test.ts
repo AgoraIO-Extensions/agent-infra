@@ -1004,6 +1004,57 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 	},
 );
 
+it.each(
+	(["codex", "claude", "pi", "opencode"] as const).flatMap(
+		(template) =>
+			[
+				[template, "fetch_agent_request"],
+				[template, "agent.create.request"],
+			] as const,
+	),
+)(
+	"does not return an open %s candidate when its lease expires during %s",
+	async (template, responseType) => {
+		const realNow = Date.now;
+		const now = vi.spyOn(Date, "now");
+		let expire = false;
+		const server = await sdkServer(
+			template,
+			(type) => {
+				if (expire && type === responseType)
+					now.mockReturnValue(realNow() + 120_000);
+			},
+			options.model,
+			{ source: "builtin" },
+		);
+		const transport = server.connect();
+		const id = randomUUID();
+		try {
+			if (responseType === "fetch_agent_request")
+				await transport.ensureAgent(id);
+			expire = true;
+			await expect(transport.ensureAgent(id)).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			await expect(
+				transport.send(id, messageId, "hello"),
+			).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			expect(
+				server.requests.filter((r) => r.type === "agent.create.request"),
+			).toHaveLength(1);
+			expect(
+				server.requests.filter((r) => r.type === "send_agent_message_request"),
+			).toHaveLength(0);
+		} finally {
+			now.mockRestore();
+			await transport.close();
+			server.close();
+		}
+	},
+);
+
 it.each(["codex", "claude", "pi", "opencode"] as const)(
 	"uses the public SDK to create and reattach the selected %s agent",
 	async (template) => {
