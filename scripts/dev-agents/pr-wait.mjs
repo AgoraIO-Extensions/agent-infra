@@ -133,6 +133,32 @@ function githubReadError(stderr) {
 	return null;
 }
 
+function githubPause(state, now) {
+	if (!(state.githubUnavailableUntil > now)) return null;
+	return {
+		unavailable: true,
+		githubError: state.githubError,
+		checkAt: new Date(state.githubUnavailableUntil).toISOString(),
+	};
+}
+
+function pauseGitHub(dir, clock, githubError) {
+	changeState(dir, (state) => {
+		const now = clock();
+		if (githubPause(state, now)) return;
+		state.githubUnavailableUntil = now + 60 * 60_000;
+		state.githubError = githubError;
+	});
+}
+
+async function readForWait(path, flags, { dir, clock, read }) {
+	const paused = githubPause(readState(dir), clock());
+	if (paused) return paused;
+	const result = await read(path, flags);
+	if (result?.unavailable) pauseGitHub(dir, clock, result.githubError);
+	return result;
+}
+
 async function githubRead(path, { fresh = false } = {}) {
 	const args = ["api", "--cache", "5m", "--hostname", "github.com", path];
 	// An exact event may arrive within the TTL. Keep the normal CLI cache
@@ -328,6 +354,8 @@ async function check(
 				keepUntil: now + KEEP_FOR,
 			};
 		}
+		const paused = githubPause(state, now);
+		if (paused) return { row, ...paused };
 		if (
 			state.listeners[target.pr]?.starting &&
 			state.listeners[target.pr]?.until > now
@@ -339,8 +367,6 @@ async function check(
 			row.read?.until > now
 		)
 			return { row };
-		if (state.githubUnavailableUntil > now)
-			return { row, unavailable: true, githubError: state.githubError };
 		const work = { id: randomUUID(), until: now + 2 * READ_TIMEOUT + 5_000 };
 		const fresh = Boolean(row.event);
 		row.read = work;
@@ -353,13 +379,18 @@ async function check(
 			...view(selected.row, now),
 			state: "github-unavailable",
 			githubError: selected.githubError,
+			checkAt: selected.checkAt,
 		};
 	if (selected.starting && !selected.row.observation)
 		return { ...view(selected.row, now), state: "listening" };
 	if (!selected.work) return view(selected.row, now);
 	let observed;
 	try {
-		observed = await observe(selected.row, read, selected.fresh);
+		observed = await observe(
+			selected.row,
+			(path, flags) => readForWait(path, flags, { dir, clock, read }),
+			selected.fresh,
+		);
 	} catch {
 		observed = { state: "read-error" };
 	}
@@ -390,10 +421,6 @@ async function check(
 			}
 		}
 		recordObservation(row, observed);
-		if (observed.state === "github-unavailable") {
-			state.githubUnavailableUntil = finished + 60 * 60_000;
-			state.githubError = observed.githubError;
-		}
 		row.due = terminal(observed.state)
 			? null
 			: observed.state === "github-unavailable"
@@ -623,7 +650,11 @@ async function watch(
 				} else {
 					invalidateHead(
 						targets,
-						await read(`${API}/pulls/${target.pr}`, { fresh: true }),
+						await readForWait(
+							`${API}/pulls/${target.pr}`,
+							{ fresh: true },
+							opts,
+						),
 						dir,
 					);
 				}
@@ -637,20 +668,18 @@ async function watch(
 			if (current?.id === lease.id) current.until = 0;
 		});
 	}
-	if (stream?.unavailable) {
-		changeState(dir, (state) => {
-			state.githubUnavailableUntil = clock() + 60 * 60_000;
-			state.githubError = stream.unavailable;
-		});
-	}
+	if (stream?.unavailable) pauseGitHub(dir, clock, stream.unavailable);
 	const checked = await ready();
-	if (stream?.unavailable)
+	const state = readState(dir);
+	const paused = githubPause(state, clock());
+	if (paused)
 		return {
 			...checked,
 			state: "github-unavailable",
-			githubError: stream.unavailable,
+			githubError: paused.githubError,
+			checkAt: paused.checkAt,
 		};
-	const [, row] = matchingEntry(readState(dir), target);
+	const [, row] = matchingEntry(state, target);
 	return row ? view(row, clock()) : checked;
 }
 

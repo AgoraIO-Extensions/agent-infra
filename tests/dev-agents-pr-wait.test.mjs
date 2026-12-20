@@ -619,3 +619,70 @@ test("native CI notices cover only the same result from the same run attempt", a
 				);
 		});
 });
+
+test("401 and exhausted quota pause all new watch and run reads in either order", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	for (const first of ["head", "run"])
+		await t.test(first, async (t) => {
+			const h = fixture(t);
+			const reads = [];
+			const time = Date.parse("2026-12-20T12:00:00Z");
+			const signal = (kind, id, path, detail = {}) => ({
+				id,
+				type: `com.github.pull_request.${kind}.changed.v1`,
+				data: {
+					api_url: `https://api.github.com/repos/${repo}/${path}`,
+					...detail,
+				},
+			});
+			const push = signal("head", "new-head", "pulls/43");
+			const suite = signal(
+				"check_suite.status",
+				"ci-finished",
+				"check-suites/456",
+				{ conclusion: "success" },
+			);
+			let result;
+			const githubError = first === "head" ? "auth" : "rate-limit";
+			const expected =
+				first === "head"
+					? [`repos/${repo}/actions/runs/123`, `repos/${repo}/pulls/43`]
+					: [
+							`repos/${repo}/actions/runs/123`,
+							`repos/${repo}/actions/runs/123`,
+						];
+			const read = async (path) => {
+				reads.push(path);
+				if (reads.length === 1) return run;
+				if (reads.length === 2) return { unavailable: true, githubError };
+				return { ...run, status: "completed", conclusion: "success" };
+			};
+			await main([issue, pr, head, "ci", "run:123:1", "--listen"], {
+				dir: h.dir,
+				clock: () => time,
+				read,
+				listen: async (_pr, handler) => {
+					await handler.ready();
+					for (const event of first === "head" ? [push, suite] : [suite, push])
+						await handler.event(event);
+				},
+				out: (output) => {
+					result = JSON.parse(output);
+				},
+			});
+			assert.deepEqual(reads, expected);
+			assert.equal(result.state, "github-unavailable");
+			assert.equal(result.githubError, githubError);
+			await main([issue, pr, head, "ci", "run:124:1"], {
+				dir: h.dir,
+				clock: () => time,
+				read,
+				out: (output) => {
+					result = JSON.parse(output);
+				},
+			});
+			assert.equal(result.state, "github-unavailable");
+			assert.equal(result.githubError, githubError);
+			assert.deepEqual(reads, expected);
+		});
+});
