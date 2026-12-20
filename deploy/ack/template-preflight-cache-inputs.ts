@@ -7,6 +7,7 @@ import type { WorkloadResourceConfigurationV1 } from "../../packages/platform-co
 import type { projectProductionMeasurement, readProductionPreflightProtection } from "./production-template-measurement.ts";
 import { parseTemplateModelBindings } from "./retained-capacity.ts";
 import type * as Sdk from "./retained-sdk-capacity.ts";
+import { productionPreflightImageInputs } from "./template-preflight-image-inputs.ts";
 import type * as Capacity from "./workload-capacity.ts";
 
 export const drivers = { codex: "codex", claude: "claude", opencode: "acp", pi: "pi" };
@@ -115,7 +116,8 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const capacityBytes = readFileSync(capacityPath);
 	const capacity = parseCacheJson(capacityBytes);
 	const installation = parseCacheJson(readFileSync(join(secrets, "material", "installation.json")));
-	const imageDirectory = deployment.imageConfigurationDirectory(secrets, sourceSha);
+	const productionImages = environment === "prod" ? productionPreflightImageInputs(secrets, sourceSha) : undefined;
+	const imageDirectory = productionImages ? productionImages.imageDirectory : deployment.imageConfigurationDirectory(secrets, sourceSha);
 	const templatesManifest = deployment.releaseManifest(root, "templates-amd64");
 	const { worktree, toolsSha } = deployment.deploymentTools(environment, sourceSha);
 	if (!isAbsolute(worktree) || !shaPattern.test(toolsSha) || git(worktree, "rev-parse", "HEAD") !== toolsSha ||
@@ -178,7 +180,9 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const ids: TemplateId[] = compute ? ["codex"] : templateIds;
 	const { pullRepository } = await importFile<{ pullRepository(lane: unknown, repository: string): string }>(join(root, "scripts/image-registry.mjs"));
 	const repositories = Object.fromEntries(Object.entries(templatesManifest.images).map(([id, image]) => [id, pullRepository(lane, image.repository)]));
-	const module = (role: string) => deployment.imageConfigurationModule(secrets, role, imageDirectory, environment);
+	const module = (role: "worker" | "api") => productionImages
+		? productionImages.readModule(role)
+		: deployment.imageConfigurationModule(secrets, role, imageDirectory, environment);
 	const workerBindings = parseTemplateModelBindings(module("worker"), repositories, compute ? "codex" : undefined);
 	const api = () => apiTemplateBindings(module("api"), ids, requireFromApp("typescript"));
 	const settings = (protectedMeasurement = false): Settings => {
