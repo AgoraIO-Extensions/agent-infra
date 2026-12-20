@@ -114,10 +114,36 @@ function readState(dir) {
 	}
 }
 
+const headKeyOf = ({ pr }, { currentHead }) => `${pr}/${currentHead}`;
+
+function rememberHeadNotice(state, { target, stamp, observation }) {
+	state.headNotices[target.issue] ??= { stamp, heads: {} };
+	state.headNotices[target.issue].heads[headKeyOf(target, observation)] = true;
+}
+
+function restoreLegacyHeadNotices(state, dir) {
+	if (state.headNotices) return;
+	state.headNotices = {};
+	// Older versions cleared the pending flag only after publishing a
+	// head-change notice. Save those receipts before a row changes or expires.
+	const delivered = Object.values(state.targets).filter(
+		(row) =>
+			!row.notice &&
+			row.observation?.state === "head-changed" &&
+			HEAD.test(row.observation.currentHead),
+	);
+	if (!delivered.length) return;
+	const owners = readOwners({ dir });
+	for (const row of delivered)
+		if (row.stamp && ownershipStamp(owners[row.target.issue]) === row.stamp)
+			rememberHeadNotice(state, row);
+}
+
 function changeState(dir, update) {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	return withLock(dir, "pr-waits", () => {
 		const state = readState(dir);
+		restoreLegacyHeadNotices(state, dir);
 		const result = update(state);
 		const path = join(dir, "pr-waits.json");
 		const temp = `${path}.${process.pid}.tmp`;
@@ -954,8 +980,8 @@ function publishWaitNotice({
 			const observation = row.resultNotice ?? row.observation;
 			const more = field === "resultNotice" && row.notice;
 			const headChange = observation.state === "head-changed";
-			const headKey = `${target.pr}/${observation.currentHead}`;
-			const headNotices = state.headNotices?.[target.issue];
+			const headKey = headKeyOf(target, observation);
+			const headNotices = state.headNotices[target.issue];
 			// Keep delivery proof for the ownership period, even after the inbox
 			// is read or additional waits are registered for an older head.
 			if (
@@ -995,12 +1021,10 @@ function publishWaitNotice({
 			};
 			addNotice(item.session, item, { dir, now });
 			if (headChange) {
-				state.headNotices ??= {};
 				for (const [issue, record] of Object.entries(state.headNotices))
 					if (ownershipStamp(owners[issue]) !== record.stamp)
 						delete state.headNotices[issue];
-				state.headNotices[target.issue] ??= { stamp: row.stamp, heads: {} };
-				state.headNotices[target.issue].heads[headKey] = true;
+				rememberHeadNotice(state, row);
 			}
 			delete row[field];
 			return {

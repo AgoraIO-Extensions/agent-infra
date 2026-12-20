@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { main } from "../scripts/dev-agents/pr-wait.mjs";
@@ -263,4 +263,67 @@ test("head handoffs are scoped to the PR, primary Issue and ownership period", a
 		unread().filter(({ text }) => text.includes("PR #43")).length,
 		3,
 	);
+});
+
+function legacyState(dir, changeRow = () => {}) {
+	const path = join(dir, "pr-waits.json");
+	const state = JSON.parse(readFileSync(path, "utf8"));
+	// The old writer stored the observation and cleared its pending flag
+	// after delivery. Its state file had no per-head delivery index.
+	delete state.headNotices;
+	const retired = Object.values(state.targets).find(
+		({ target }) => target.head === A,
+	);
+	changeRow(retired);
+	writeFileSync(path, JSON.stringify(state));
+}
+
+test("legacy delivery suppresses the same head after upgrading", async (t) => {
+	for (const variant of [
+		"later registration",
+		"old wait expires",
+		"old wait changes again",
+	])
+		await t.test(variant, async (t) => {
+			const { h, world, register, round, unread, now } = setup(t);
+			await register(A, "ci", 100);
+			assert.equal((await round()).length, 1);
+			assert.equal(h.wakes(OWNER).length, 1);
+			assert.equal(h.read(OWNER, now()).length, 1);
+			h.codex.queued.length = 0;
+
+			let wait;
+			if (variant === "old wait expires") wait = await register(B, "ci", 101);
+			legacyState(h.dir, (row) => {
+				if (variant === "old wait expires") row.keepUntil = now().getTime();
+			});
+			if (variant === "old wait changes again") {
+				world.pulls[0].headSha = D;
+				assert.equal((await round()).length, 1);
+				assert.match(h.read(OWNER, now())[0].text, new RegExp(D));
+				h.codex.queued.length = 0;
+				world.pulls[0].headSha = C;
+			}
+			wait ??= await register(B, "ci", 101);
+			assert.deepEqual(await round(), []);
+			assert.equal((await wait()).currentHead, C);
+			assert.deepEqual(unread(), []);
+			assert.equal(h.wakes(OWNER).length, 0);
+		});
+});
+
+test("a pending legacy head change still delivers once", async (t) => {
+	const { h, register, round, unread } = setup(t);
+	const old = await register(A, "ci", 100);
+	legacyState(h.dir, (row) => {
+		row.due = null;
+		row.observation = { state: "head-changed", currentHead: C };
+		row.notice = true;
+	});
+	const late = await register(B, "ci", 101);
+	assert.equal((await round()).length, 1);
+	assert.equal((await old()).currentHead, C);
+	assert.equal((await late()).currentHead, C);
+	assert.equal(unread().length, 1);
+	assert.equal(h.wakes(OWNER).length, 1);
 });
