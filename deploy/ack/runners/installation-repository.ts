@@ -39,7 +39,7 @@ function metadata(file: PinnedPath) {
 	}
 }
 
-function git(args: string[], input: number | "ignore" = "ignore") {
+function git(args: string[], input: number | "ignore" = "ignore", allowMissingKey = false) {
 	const result = spawnSync("git", args, {
 		cwd: "/",
 		env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
@@ -47,26 +47,30 @@ function git(args: string[], input: number | "ignore" = "ignore") {
 		timeout: 5000,
 		maxBuffer: 8192,
 	});
-	assert(!result.error && result.status === 0);
+	assert(!result.error && (result.status === 0 || (allowMissingKey && result.status === 1 && !result.stdout.length)));
 	return utf8.decode(result.stdout);
 }
 
-function approvedAddress(raw: string) {
-	assert(raw.endsWith("\0") && raw.indexOf("\0") === raw.length - 1);
-	const local = raw.slice(0, -1);
+function approvedAddress(local: string | undefined) {
+	assert(local);
 	const address = local.replace(/^git@([a-z0-9.-]+):ai\/helm\.git$/u, "ssh://git@$1/ai/helm.git");
 	assert(!/[\u0000-\u0020\u007f]/u.test(address) && previewInputRepositoryHost(address));
 	return address;
 }
 
-function readOrigin(config: PinnedPath) {
+type LayoutKey = "core.bare" | "core.worktree";
+function readConfig(config: PinnedPath, key: LayoutKey | "extensions.worktreeConfig" | "remote.origin.url") {
 	const fd = openSync(config.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		assert(identity(fstatSync(fd, { bigint: true }), "file") === config.identity);
 		// Give Git the verified descriptor and ask for one key, without following includes or URL rewrites.
-		const raw = git(["config", "--no-includes", "--file", "-", "--null", "--get-all", "remote.origin.url"], fd);
+		const args = ["config", "--no-includes", "--file", "-", "--null"];
+		if (key === "core.bare" || key === "extensions.worktreeConfig") args.push("--type=bool");
+		const raw = git([...args, "--get-all", key], fd, key !== "remote.origin.url");
 		assert(identity(fstatSync(fd, { bigint: true }), "file") === config.identity);
-		return approvedAddress(raw);
+		if (!raw) return undefined;
+		assert(raw.endsWith("\0") && raw.indexOf("\0") === raw.length - 1);
+		return raw.slice(0, -1);
 	} finally {
 		closeSync(fd);
 	}
@@ -75,17 +79,20 @@ function readOrigin(config: PinnedPath) {
 /** Resolve the local, approved origin for the two runner actions that install repository material. */
 export function installationRepository(deploymentRoot: string) {
 	const pinned: PinnedPath[] = [];
+	const absent: string[] = [];
 	const pin = (path: string, kind: Kind) => {
 		const file = { path, kind, identity: identityAt(path, kind) };
 		pinned.push(file);
 		return file;
 	};
 	const verify = () => {
+		for (const path of absent) assert(!lstatSync(path, { throwIfNoEntry: false }));
 		for (const { path, kind, identity } of pinned) assert(identityAt(path, kind) === identity);
 	};
 	try {
 		assert(basename(deploymentRoot) === "agent-infra");
 		pin(deploymentRoot, "directory");
+		absent.push(join(deploymentRoot, ".git"));
 		const checkout = dirname(deploymentRoot);
 		pin(checkout, "directory");
 		const marker = join(checkout, ".git");
@@ -93,6 +100,7 @@ export function installationRepository(deploymentRoot: string) {
 		let common = marker;
 		if (lstatSync(marker).isDirectory()) {
 			pin(marker, "directory");
+			absent.push(join(marker, "commondir"));
 		} else {
 			const markerText = metadata(pin(marker, "file"));
 			const pointer = /^gitdir: (.+)$/u.exec(markerText);
@@ -106,9 +114,20 @@ export function installationRepository(deploymentRoot: string) {
 			assert(resolve(gitDir, metadata(pin(join(gitDir, "gitdir"), "file"))) === marker);
 		}
 		const config = pin(join(common, "config"), "file");
+		verify();
 		assert(git(["rev-parse", "--resolve-git-dir", gitDir]) === gitDir + "\n");
 		verify();
-		const repository = readOrigin(config);
+		let overlay: PinnedPath | undefined;
+		if (readConfig(config, "extensions.worktreeConfig") === "true") {
+			const path = join(gitDir, "config.worktree");
+			if (lstatSync(path, { throwIfNoEntry: false })) overlay = pin(path, "file");
+			else absent.push(path);
+		}
+		const setting = (key: LayoutKey) => (overlay && readConfig(overlay, key)) ?? readConfig(config, key);
+		assert(setting("core.bare") !== "true");
+		const worktree = setting("core.worktree");
+		assert(worktree === undefined || (worktree.length > 0 && resolve(gitDir, worktree) === checkout));
+		const repository = approvedAddress(readConfig(config, "remote.origin.url"));
 		verify();
 		let stale = false;
 		return Object.freeze({

@@ -85,6 +85,79 @@ function linked(t, remote = address) {
 	return { ...h, deployment, marker, second, gitDir };
 }
 
+for (const layout of [checkout, linked]) {
+	test(
+		layout.name + " refuses a deployment that becomes a separate checkout",
+		(t) => {
+			const h = layout(t);
+			const prior = installationRepository(h.deployment);
+			git(h.deployment, "init", "-q");
+			assert.equal(
+				git(h.deployment, "rev-parse", "--show-toplevel"),
+				h.deployment,
+			);
+			assert.throws(() => prior.requireUnchanged(), changed);
+			assert.throws(() => installationRepository(h.deployment), invalid);
+		},
+	);
+}
+
+test("ordinary checkout keeps its original common directory", (t) => {
+	const h = checkout(t);
+	const other = checkout(t);
+	const prior = installationRepository(h.deployment);
+	const common = join(other.primary, ".git");
+	writeFileSync(join(h.primary, ".git/commondir"), common + "\n");
+	assert.equal(
+		git(
+			h.deployment,
+			"rev-parse",
+			"--path-format=absolute",
+			"--git-common-dir",
+		),
+		common,
+	);
+	assert.throws(() => prior.requireUnchanged(), changed);
+	assert.throws(() => installationRepository(h.deployment), invalid);
+});
+
+for (const layout of [checkout, linked]) {
+	for (const key of ["core.bare", "core.worktree"]) {
+		test(
+			layout.name + " rejects a different work tree selected by " + key,
+			(t) => {
+				const h = layout(t);
+				const other = join(h.root, "other");
+				mkdirSync(other);
+				if (h.second)
+					git(h.primary, "config", "extensions.worktreeConfig", "true");
+				const prior = installationRepository(h.deployment);
+				const target = key === "core.bare" ? "true" : other;
+				if (h.second) git(h.second, "config", "--worktree", key, target);
+				else git(h.primary, "config", key, target);
+				assert.equal(
+					git(h.deployment, "rev-parse", "--is-inside-work-tree"),
+					"false",
+				);
+				assert.throws(() => prior.requireUnchanged(), changed);
+				assert.throws(() => installationRepository(h.deployment), invalid);
+			},
+		);
+	}
+}
+
+test("linked checkout accepts explicit matching configuration and tracks its identity", (t) => {
+	const h = linked(t);
+	git(h.primary, "config", "extensions.worktreeConfig", "true");
+	git(h.second, "config", "--worktree", "core.worktree", h.second);
+	assert.equal(git(h.deployment, "rev-parse", "--show-toplevel"), h.second);
+	const prior = installationRepository(h.deployment);
+	assert.equal(prior.repository, address);
+	prior.requireUnchanged();
+	appendFileSync(join(h.gitDir, "config.worktree"), "\n# rewritten fixture\n");
+	assert.throws(() => prior.requireUnchanged(), changed);
+});
+
 for (const remote of [address, scp]) {
 	for (const layout of [checkout, linked]) {
 		test(
@@ -262,6 +335,7 @@ for (const mode of [
 	"selected origin",
 	"wrong projected origin",
 	"same-address drift",
+	"nested checkout",
 ]) {
 	test(
 		"the repository projection uses its independent selected origin with " +
@@ -294,6 +368,7 @@ for (const mode of [
 							trace.push("project");
 							if (mode === "same-address drift")
 								appendFileSync(h.config, "\n# same value\n");
+							if (mode === "nested checkout") git(h.deployment, "init", "-q");
 							selected.requireUnchanged();
 							return ok(
 								[
@@ -351,36 +426,50 @@ test("runner secrets uses the same approved SSH spelling and never trusts suppli
 		return path;
 	};
 	const contents = [];
-	await installRunnerSecrets(
-		{
-			repository: approved.repository,
-			kubeSystemUid: uid,
-			githubAppJson: write("app.json", '{"id":1,"installation_id":2}'),
-			githubAppKey: write("app.pem", "fixture app key"),
-			deployerKey: write("deploy.pem", different),
-			knownHosts: write("known_hosts", "fixture hosts"),
-		},
-		{
-			async prepareClusterManifest() {
-				approved.requireUnchanged();
+	const install = (moveCommon = false) =>
+		installRunnerSecrets(
+			{
+				repository: approved.repository,
+				kubeSystemUid: uid,
+				githubAppJson: write("app.json", '{"id":1,"installation_id":2}'),
+				githubAppKey: write("app.pem", "fixture app key"),
+				deployerKey: write("deploy.pem", different),
+				knownHosts: write("known_hosts", "fixture hosts"),
 			},
-			async prepareLogStorage() {
-				approved.requireUnchanged();
+			{
+				async prepareClusterManifest() {
+					approved.requireUnchanged();
+				},
+				async prepareLogStorage() {
+					if (moveCommon) {
+						const other = checkout(t, different);
+						writeFileSync(
+							join(h.primary, ".git/commondir"),
+							join(other.primary, ".git") + "\n",
+						);
+					}
+					approved.requireUnchanged();
+				},
+				async kubectl(args, input) {
+					approved.requireUnchanged();
+					if (input === undefined) return ok(uid);
+					const object = JSON.parse(input);
+					contents.push(object);
+					return ok("secret/" + object.metadata.name + "\n");
+				},
 			},
-			async kubectl(args, input) {
-				approved.requireUnchanged();
-				if (input === undefined) return ok(uid);
-				const object = JSON.parse(input);
-				contents.push(object);
-				return ok("secret/" + object.metadata.name + "\n");
-			},
-		},
-	);
+		);
+	await install();
 	const [app, deployer] = contents;
 	assert.equal(app.metadata.name, "arc-github-app");
 	assert.equal(deployer.metadata.name, "production-deployer");
 	assert.equal(deployer.data["helm-repository"], b64(address));
 	assert.equal(deployer.data["helm-deploy-key"], b64(different));
+	contents.length = 0;
+	await assert.rejects(install(true), {
+		message: "RUNNER_SECRET_LOG_PREPARE_FAILED",
+	});
+	assert.deepEqual(contents, []);
 });
 
 test("observer clear remains independent of Git source verification", async () => {
