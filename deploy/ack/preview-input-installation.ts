@@ -24,6 +24,7 @@ import {
 	inventoryNamespace,
 	namespaceFor,
 	parsePreviewInputDescriptor,
+	previewInputRepositoryHost,
 	previewResourceScope,
 	publisher,
 	recoveryInventoryResources,
@@ -53,6 +54,7 @@ const commit = /^[0-9a-f]{40}$/u;
 const uid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const name = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u;
 const pathPrefix = /^[a-z0-9.-]+(?::[0-9]{1,5})?\/[a-z0-9]+(?:[a-z0-9._/-]*[a-z0-9])?$/u;
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 type Operation = "plan" | "apply" | "readback";
 type Kube = (args: string[], input?: string) => string;
 type Target = {
@@ -179,7 +181,7 @@ function json<T>(raw: string): T {
 function readObject(raw: string, expected: KubeObject): KubeObject {
 	const object = json<KubeObject>(raw);
 	requireValue(
-		object.apiVersion === expected.apiVersion &&
+		object?.apiVersion === expected.apiVersion &&
 			object.kind === expected.kind &&
 			object.metadata?.name === expected.metadata.name &&
 			object.metadata?.namespace === expected.metadata.namespace &&
@@ -535,6 +537,26 @@ function toReceipt(plan: Plan): Receipt {
 	return receipt;
 }
 
+function verifyInstallerIdentity(kube: Kube, installerSha256: string, installerGroupsSha256: string) {
+	const identity = json<{
+		kind?: string;
+		status?: { userInfo?: { username?: string; groups?: string[] } };
+	}>(kube(["auth", "whoami", "-o", "json"]));
+	const { username, groups } = identity.status?.userInfo ?? {};
+	requireValue(
+		identity.kind === "SelfSubjectReview" &&
+			typeof username === "string" &&
+			username &&
+			!username.startsWith("github:") &&
+			!username.startsWith("system:serviceaccount:") &&
+			digest(username) === installerSha256 &&
+			Array.isArray(groups) &&
+			groups.every((group) => typeof group === "string") &&
+			digest(JSON.stringify([...groups].sort())) === installerGroupsSha256,
+		codes.denied,
+	);
+}
+
 export function installPreviewInputs(operation: Operation, target: Target, io: Adapter, approved?: Plan): Plan {
 	const { profile, controlUid, legacyUid, installerSha256, installerGroupsSha256, publicSource, privateSource } =
 		target;
@@ -547,24 +569,7 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	);
 	const namespace = namespaceFor(slot);
 	const kube = io.kube;
-	const identity = json<{
-		kind?: string;
-		status?: { userInfo?: { username?: string; groups?: string[] } };
-	}>(kube(["auth", "whoami", "-o", "json"]));
-	const { username, groups } = identity.status?.userInfo ?? {};
-	const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-	requireValue(
-		identity.kind === "SelfSubjectReview" &&
-			typeof username === "string" &&
-			username &&
-			!username.startsWith("github:") &&
-			!username.startsWith("system:serviceaccount:") &&
-			hash(username) === installerSha256 &&
-			Array.isArray(groups) &&
-			groups.every((group) => typeof group === "string") &&
-			hash(JSON.stringify([...groups].sort())) === installerGroupsSha256,
-		codes.denied,
-	);
+	verifyInstallerIdentity(kube, installerSha256, installerGroupsSha256);
 
 	requireValue(
 		operation === "plan" ||
@@ -938,8 +943,168 @@ export function installPreviewInputs(operation: Operation, target: Target, io: A
 	};
 }
 
-function run(tool: string, args: string[], input?: string, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) {
-	const result = spawnSync(tool, args, {
+type RotationTarget = Target & { keyFingerprint: string };
+type OriginalInstallation = { target: RotationTarget; plan: Plan; receipt: Receipt };
+type SourceRotationPlan = {
+	kind: "p3-source-rotation";
+	state: "planned" | "installed";
+	target: Omit<Receipt, "state"> & { installationId: string };
+	installerSha256: string;
+	installerGroupsSha256: string;
+	originalEvidenceSha256: string;
+	legacyResourceVersion: string;
+	previous: ReturnType<typeof rotationBinding>;
+	replacement: ReturnType<typeof rotationBinding>;
+	secret: { name: string; namespace: string; uid: string; resourceVersion: string; retainedSha256: string };
+	installedResourceVersion?: string;
+};
+
+const repositoryKey = "helm-deploy-key";
+
+function rotationBinding(target: RotationTarget) {
+	const data = target.sourceData;
+	const repository = Buffer.from(data?.["helm-repository"] ?? "", "base64").toString("utf8");
+	const knownHosts = data?.["known-hosts"];
+	const encodedKey = data?.[repositoryKey];
+	requireValue(previewInputRepositoryHost(repository) &&
+		Buffer.from(repository).toString("base64") === data?.["helm-repository"] &&
+		typeof knownHosts === "string" && knownHosts.length > 0 &&
+		typeof encodedKey === "string" && encodedKey.length > 0 &&
+		Object.keys(data).length === 3 &&
+		/^SHA256:[A-Za-z0-9+/]{43}$/u.test(target.keyFingerprint) &&
+		digest(JSON.stringify([repository, target.keyFingerprint, knownHosts])) === target.sourceTrustSha256, codes.source);
+	return {
+		repository,
+		keyFingerprint: target.keyFingerprint,
+		sourceTrustSha256: target.sourceTrustSha256,
+		keySha256: digest(encodedKey),
+	};
+}
+
+function installedApproval(plan: Plan, receipt: Receipt): Plan {
+	const { objects, state, ...scope } = receipt;
+	const { objects: plannedObjects, state: _plannedState, ...plannedScope } = toReceipt(plan);
+	requireValue(
+		state === "installed" &&
+		isDeepStrictEqual(scope, plannedScope) &&
+		Array.isArray(objects) && Array.isArray(plannedObjects) &&
+		objects.length === plannedObjects.length &&
+		objects.every((entry, index) => entry?.uid && uid.test(entry.uid) && matchesReference(plannedObjects[index], entry)),
+		codes.drift,
+	);
+	return { ...plan, objects, state };
+}
+
+// JSONObject key order can differ between Kubernetes reads. The API manages these two metadata fields.
+function retainedSourceDigest(source: KubeObject) {
+	const { resourceVersion, managedFields, ...metadata } = source.metadata as KubeObject["metadata"] & { managedFields?: unknown };
+	const { [repositoryKey]: key, ...data } = source.data!;
+	const canonical = (_key: string, value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+		? Object.fromEntries(Object.keys(value).sort().map(key => [key, (value as Record<string, unknown>)[key]]))
+		: value;
+	return digest(JSON.stringify({ ...source, metadata, data }, canonical));
+}
+
+export function rotatePreviewInputSource(
+	operation: Operation, target: RotationTarget, io: Adapter, original: OriginalInstallation, approved?: SourceRotationPlan,
+): SourceRotationPlan {
+	try {
+		return rotateSource(operation, target, io, original, approved);
+	} catch (error) {
+		if (error instanceof InstallationError) throw error;
+		throw new InstallationError(codes.unknown);
+	}
+}
+
+function rotateSource(
+	operation: Operation, target: RotationTarget, io: Adapter, original: OriginalInstallation, approved?: SourceRotationPlan,
+): SourceRotationPlan {
+	const old = original.target;
+	requireValue(target.profile.slot === "p3" && old.profile.slot === "p3" &&
+		(operation === "plan" || operation === "apply" || operation === "readback"), codes.target);
+	requireValue(isDeepStrictEqual(target.profile, old.profile) &&
+		target.controlUid === old.controlUid && target.legacyUid === old.legacyUid &&
+		target.installerSha256 === old.installerSha256 && target.installerGroupsSha256 === old.installerGroupsSha256 &&
+		commit.test(old.publicSource) && commit.test(old.privateSource) &&
+		commit.test(target.publicSource) && commit.test(target.privateSource), codes.drift);
+	const previous = rotationBinding(old);
+	const replacement = rotationBinding(target);
+	requireValue(previous.repository === replacement.repository &&
+		previous.keyFingerprint !== replacement.keyFingerprint &&
+		previous.keySha256 !== replacement.keySha256 &&
+		old.sourceData["known-hosts"] === target.sourceData["known-hosts"], codes.source);
+	requireValue(operation === "plan" || approved?.kind === "p3-source-rotation" && approved.state === "planned", codes.drift);
+	requireValue(original.plan?.state === "planned", codes.drift);
+	const historical = installedApproval(original.plan, original.receipt);
+	verifyInstallerIdentity(io.kube, target.installerSha256, target.installerGroupsSha256);
+	const expected = installationObjects(target.profile, target.sourceData).find(object => object.metadata.name === "p3-input-source")!;
+	const sourceRef = historical.objects.find(object => object.kind === expected.kind &&
+		object.namespace === control && object.name === expected.metadata.name);
+	requireValue(sourceRef?.uid, codes.drift);
+	const readSource = () => {
+		const source = read(io.kube, expected);
+		requireValue(source?.metadata.uid === sourceRef.uid && source.type === "Opaque" && !source.immutable &&
+			source.data, codes.drift);
+		return source;
+	};
+	const source = readSource();
+	const changed = isDeepStrictEqual(source.data, target.sourceData);
+	requireValue(changed ? operation !== "plan" : isDeepStrictEqual(source.data, old.sourceData), codes.drift);
+	// Existing readback verifies the historical objects, installer identity/target, complete routing and effective grants.
+	const verified = installPreviewInputs("readback", { ...old, sourceData: changed ? target.sourceData : old.sourceData }, io, historical);
+	const { state, ...scope } = toReceipt(verified);
+	const plan: SourceRotationPlan = {
+		kind: "p3-source-rotation",
+		state: "planned",
+		target: { ...scope, publicSource: target.publicSource, privateSource: target.privateSource, installationId: target.profile.installationId },
+		installerSha256: target.installerSha256,
+		installerGroupsSha256: target.installerGroupsSha256,
+		originalEvidenceSha256: digest(JSON.stringify([original.plan, original.receipt])),
+		legacyResourceVersion: verified.legacyBaseline.resourceVersion,
+		previous,
+		replacement,
+		secret: { name: expected.metadata.name, namespace: control, uid: source.metadata.uid!,
+			resourceVersion: changed ? approved!.secret.resourceVersion : source.metadata.resourceVersion!,
+			retainedSha256: retainedSourceDigest(source) },
+	};
+	if (operation === "plan") {
+		resourceAccess(io.kube, expected, "patch");
+		return plan;
+	}
+	requireValue(isDeepStrictEqual(approved, plan) && plan.secret.resourceVersion, codes.drift);
+	const installed = (current: KubeObject): SourceRotationPlan => {
+		requireValue(current.metadata.resourceVersion !== plan.secret.resourceVersion &&
+			isDeepStrictEqual(current.data, target.sourceData) &&
+			retainedSourceDigest(current) === plan.secret.retainedSha256, codes.drift);
+		return { ...plan, state: "installed", installedResourceVersion: current.metadata.resourceVersion! };
+	};
+	if (changed) return installed(readSource());
+	requireValue(operation === "apply", codes.incomplete);
+	resourceAccess(io.kube, expected, "patch");
+	const before = readSource();
+	requireValue(before.metadata.resourceVersion === plan.secret.resourceVersion &&
+		isDeepStrictEqual(before.data, old.sourceData) && retainedSourceDigest(before) === plan.secret.retainedSha256, codes.drift);
+	let failure: unknown;
+	try {
+		io.kube(["patch", ...locator(expected), "--type=json", "--patch-file=/dev/stdin", "-o", "name"], JSON.stringify([
+			{ op: "test", path: "/metadata/uid", value: plan.secret.uid },
+			{ op: "test", path: "/metadata/resourceVersion", value: plan.secret.resourceVersion },
+			{ op: "replace", path: "/data/" + repositoryKey, value: target.sourceData[repositoryKey] },
+		]));
+	} catch (error) {
+		failure = error;
+	}
+	// Resolve any unsuccessful or uncertain reply by reading this one Secret. There is no write retry.
+	const after = readSource();
+	if (failure instanceof InstallationError && failure.message === codes.denied) throw failure;
+	if (failure && after.metadata.resourceVersion === plan.secret.resourceVersion) throw failure;
+	return installed(after);
+}
+
+function run(tool: string, args: string[], input?: string, options?: { cwd?: string; env?: NodeJS.ProcessEnv }, stdinFile = false) {
+	// kubectl reopens --patch-file by path. Give it a pipe instead of Node's Linux stdin socket.
+	const result = spawnSync(stdinFile ? "/bin/sh" : tool,
+		stdinFile ? ["-c", '/bin/cat | "$@"', "preview-input-patch", tool, ...args] : args, {
 		...options,
 		input,
 		encoding: "utf8",
@@ -1107,31 +1272,11 @@ async function protectedFile(path: string) {
 	return await privateBytes(path);
 }
 
-async function main(args: string[]) {
-	const [operation, requested, laneRoot, publicSource, descriptorFile, planFile, receiptFile] = args;
-	const slot = inputSlot(requested);
-	const config = process.env.AGENT_INFRA_KUBECONFIG;
-	requireValue(
-		(operation === "plan" || operation === "apply" || operation === "readback") &&
-			(args.length === 6 || (operation === "readback" && args.length === 7)) &&
-			laneRoot &&
-			publicSource &&
-			descriptorFile &&
-			planFile &&
-			config &&
-			isAbsolute(config) &&
-			!process.env.GITHUB_ACTIONS,
-		codes.target,
-	);
-	publicCheckout(publicSource);
+async function readSourceDescriptor(descriptorFile: string, slot: InputSlot) {
 	const parsed = parsePreviewInputDescriptor(JSON.parse((await protectedFile(descriptorFile)).toString("utf8")), slot);
 	requireValue(parsed, codes.source);
-	const { descriptor, host: privateHost } = parsed;
-	verifyProtectedParent(planFile);
-	const privateSource: string = descriptor.privateSource;
-	const repository: string = descriptor.repository;
-	const keyFile: string = descriptor.keyFile;
-	const knownHostsFile: string = descriptor.knownHostsFile;
+	const { descriptor } = parsed;
+	const { repository, keyFile, knownHostsFile } = descriptor;
 	const key = await protectedFile(keyFile);
 	const knownHosts = await protectedFile(knownHostsFile);
 	const publicKey = run("ssh-keygen", ["-y", "-P", "", "-f", keyFile]).split(/\s+/u);
@@ -1153,25 +1298,65 @@ async function main(args: string[]) {
 	const sourceTrustSha256 = createHash("sha256")
 		.update(JSON.stringify([repository, fingerprint, knownHosts.toString("base64")]))
 		.digest("hex");
-	const approved = operation === "plan" ? undefined : json<Plan>((await protectedFile(planFile)).toString("utf8"));
-	requireValue(operation === "plan" || approved?.sourceTrustSha256 === sourceTrustSha256, codes.source);
+	requireValue(key.equals(await protectedFile(keyFile)) && knownHosts.equals(await protectedFile(knownHostsFile)), codes.source);
+	return {
+		...parsed, key, knownHosts, sourceTrustSha256, keyFingerprint: fingerprint,
+		sourceData: {
+			"helm-repository": Buffer.from(repository).toString("base64"),
+			[repositoryKey]: key.toString("base64"),
+			"known-hosts": knownHosts.toString("base64"),
+		},
+	};
+}
+
+async function main(args: string[]) {
+	const [command, requested, laneRoot, publicSource, descriptorFile, planFile] = args;
+	const rotating = command === "rotate-plan" || command === "rotate-apply" || command === "rotate-readback";
+	const operation = rotating ? command.slice("rotate-".length) : command;
+	const slot = inputSlot(requested);
+	const config = process.env.AGENT_INFRA_KUBECONFIG;
+	requireValue(
+		(operation === "plan" || operation === "apply" || operation === "readback") &&
+			(rotating ? slot === "p3" && args.length === 9 : args.length === 6 || operation === "readback" && args.length === 7) &&
+			laneRoot && publicSource && descriptorFile && planFile &&
+			config && isAbsolute(config) && !process.env.GITHUB_ACTIONS,
+		codes.target,
+	);
+	publicCheckout(publicSource);
+	verifyProtectedParent(planFile);
+	const source = await readSourceDescriptor(descriptorFile, slot);
+	const { descriptor, host: privateHost } = source;
+	const { privateSource, repository, keyFile, knownHostsFile } = descriptor;
+	const readPlan = async <T>(path: string) => json<T>((await protectedFile(path)).toString("utf8"));
+	const approved = !rotating && operation !== "plan" ? await readPlan<Plan>(planFile) : undefined;
+	const approvedRotation = rotating && operation !== "plan" ? await readPlan<SourceRotationPlan>(planFile) : undefined;
+	const previous = rotating ? await readSourceDescriptor(args[6]!, slot) : undefined;
+	const originalPlan = rotating ? await readPlan<Plan>(args[7]!) : undefined;
+	const originalReceipt = rotating ? await readPlan<Receipt>(args[8]!) : undefined;
+	if (previous) {
+		requireValue(previous.descriptor.repository === repository &&
+			previous.knownHosts.equals(source.knownHosts) && previous.keyFingerprint !== source.keyFingerprint &&
+			originalPlan?.sourceTrustSha256 === previous.sourceTrustSha256 && originalReceipt, codes.source);
+		installedApproval(originalPlan, originalReceipt);
+	}
+	requireValue(operation === "plan" || (rotating
+		? approvedRotation?.kind === "p3-source-rotation" && approvedRotation.state === "planned" &&
+			approvedRotation.replacement?.sourceTrustSha256 === source.sourceTrustSha256 &&
+			approvedRotation.replacement.keySha256 === digest(source.sourceData[repositoryKey])
+		: approved?.sourceTrustSha256 === source.sourceTrustSha256), codes.source);
 	const ssh =
 		"ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes" +
 		" -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=" +
-		quote(knownHostsFile) +
-		" -i " +
-		quote(keyFile);
+		quote(knownHostsFile) + " -i " + quote(keyFile);
 	upstream(repository, privateSource, ssh);
-	requireValue(
-		key.equals(await protectedFile(keyFile)) && knownHosts.equals(await protectedFile(knownHostsFile)),
-		codes.source,
-	);
+	requireValue(source.key.equals(await protectedFile(keyFile)) && source.knownHosts.equals(await protectedFile(knownHostsFile)), codes.source);
 	const readPrivate = privateCheckout(laneRoot, privateSource, repository, privateHost);
 	const kube: Kube = (commands, input) => {
 		const args = ["--kubeconfig", config, "--request-timeout=20s", ...commands];
 		const patchFile = args.indexOf("--patch-file=/dev/stdin");
 		if (patchFile === -1) return run("kubectl", args, input);
 		requireValue(typeof input === "string", codes.source);
+		if (rotating) return run("kubectl", args, input, undefined, true);
 		// Linux cannot reopen Node's spawnSync input socket through /dev/stdin.
 		const directory = mkdtempSync(join(tmpdir(), "preview-input-patch-"));
 		try {
@@ -1200,48 +1385,38 @@ async function main(args: string[]) {
 	);
 	const profile = (slot: InputSlot, source = privateSource) =>
 		selectedProfile(slot, (path) => readPrivate(path, source));
-	const sourceData = {
-		"helm-repository": Buffer.from(repository).toString("base64"),
-		"helm-deploy-key": key.toString("base64"),
-		"known-hosts": knownHosts.toString("base64"),
+	const io: Adapter = {
+		kube, legacy: legacyDocuments as Adapter["legacy"], profile,
+		browserSite: (slot, source) => selectedBrowserSite(slot, (path) => readPrivate(path, source)),
 	};
-	if (receiptFile && approved) {
-		const { objects, state, ...scope } = json<Receipt>(readFileSync(receiptFile, "utf8"));
-		const { objects: plannedObjects, state: plannedState, ...plannedScope } = toReceipt(approved);
-		requireValue(
-			state === "installed" &&
-				isDeepStrictEqual(scope, plannedScope) &&
-				Array.isArray(objects) &&
-				objects.length === plannedObjects.length &&
-				objects.every(
-					(entry, index) =>
-						entry.uid &&
-						uid.test(entry.uid) &&
-						matchesReference(plannedObjects[index], entry),
-				),
-			codes.drift,
-		);
-		approved.objects = objects;
-		approved.state = state;
-	}
-	const result = installPreviewInputs(
-		operation,
-		{
-			profile: { ...profile(slot), storageClass: descriptor.storageClass },
-			sourceData,
-			sourceTrustSha256,
-			publicSource,
-			privateSource,
-			controlUid: descriptor.controlUid,
-			legacyUid: descriptor.legacyUid,
-			installerSha256: descriptor.installerSha256,
-			installerGroupsSha256: descriptor.installerGroupsSha256,
-		},
-		{ kube, legacy: legacyDocuments as Adapter["legacy"], profile, browserSite: (slot, source) => selectedBrowserSite(slot, (path) => readPrivate(path, source)) },
-		approved,
-	);
-	if (operation === "plan")
+	const buildTarget = (input: Awaited<ReturnType<typeof readSourceDescriptor>>, sourceCommit: string): RotationTarget => ({
+		profile: { ...profile(slot, input.descriptor.privateSource), storageClass: input.descriptor.storageClass },
+		sourceData: input.sourceData,
+		sourceTrustSha256: input.sourceTrustSha256,
+		keyFingerprint: input.keyFingerprint,
+		publicSource: sourceCommit,
+		privateSource: input.descriptor.privateSource,
+		controlUid: input.descriptor.controlUid,
+		legacyUid: input.descriptor.legacyUid,
+		installerSha256: input.descriptor.installerSha256,
+		installerGroupsSha256: input.descriptor.installerGroupsSha256,
+	});
+	const savePlan = (result: Plan | SourceRotationPlan) =>
 		writeFileSync(planFile, JSON.stringify(result, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+	const target = buildTarget(source, publicSource);
+	if (previous && originalPlan && originalReceipt) {
+		const result = rotatePreviewInputSource(operation, target, io, {
+			target: buildTarget(previous, originalPlan.publicSource), plan: originalPlan, receipt: originalReceipt,
+		}, approvedRotation);
+		if (operation === "plan") savePlan(result);
+		console.log(JSON.stringify(result, null, 2));
+		return;
+	}
+	const receiptFile = args[6];
+	const approval = receiptFile && approved
+		? installedApproval(approved, json<Receipt>(readFileSync(receiptFile, "utf8"))) : approved;
+	const result = installPreviewInputs(operation, target, io, approval);
+	if (operation === "plan") savePlan(result);
 	console.log(JSON.stringify(toReceipt(result), null, 2));
 }
 
