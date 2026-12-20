@@ -60,11 +60,13 @@ type PreviewInputReason =
 export class PreviewInputFailure extends Error {
 	readonly stage: PreviewInputStage;
 	readonly reason: PreviewInputReason;
+	readonly outcome: "unknown" | undefined;
 
-	constructor(stage: PreviewInputStage, reason: PreviewInputReason) {
+	constructor(stage: PreviewInputStage, reason: PreviewInputReason, outcome?: "unknown") {
 		super(reason);
 		this.stage = stage;
 		this.reason = reason;
+		this.outcome = outcome;
 	}
 }
 
@@ -83,26 +85,37 @@ function inputBoundary<T>(
 
 const withoutDiagnostics: typeof inputBoundary = (_stage, _reason, action) => action();
 
-function diagnosedInputSource(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
-	const resource = slot + "-input-source";
-	let response: string;
+function kubectlBoundary<T>(
+	stage: "input" | "target" | "write" | "readback",
+	reason: PreviewInputReason,
+	action: () => T,
+): T {
 	try {
-		response = readSecret(config, resource, env);
+		return action();
 	} catch (error) {
 		const failure = error as { code?: string; stderr?: Buffer };
 		// Use only recognized kubectl diagnostics for attribution. The original
 		// error and output may include private input material or runner paths.
 		const stderr = failure.stderr?.toString("utf8") ?? "";
+		const authStage = stage === "input" ? "identity" : stage;
+		const outcome = stage === "write" ? "unknown" : undefined;
 		if (/^(?:github-oidc-credential: The operation was aborted due to timeout|.*getting credentials: .*context deadline exceeded)/imu.test(stderr))
-			throw new PreviewInputFailure("identity", "OIDC_CREDENTIAL_TIMEOUT");
+			throw new PreviewInputFailure(authStage, "OIDC_CREDENTIAL_TIMEOUT", outcome);
 		if (/^github-oidc-credential:|getting credentials: exec:|^Error from server \(Unauthorized\):|^error: You must be logged in/imu.test(stderr))
-			throw new PreviewInputFailure("identity", "KUBERNETES_AUTHENTICATION_FAILED");
-		if (/^Error from server \(Forbidden\):/mu.test(stderr))
-			throw new PreviewInputFailure("input", "KUBERNETES_READ_DENIED");
-		if (failure.code === "ETIMEDOUT" || /context deadline exceeded|Client\.Timeout exceeded/iu.test(stderr))
-			throw new PreviewInputFailure("input", "KUBERNETES_READ_TIMEOUT");
-		throw new PreviewInputFailure("input", "KUBERNETES_INPUT_READ_FAILED");
+			throw new PreviewInputFailure(authStage, "KUBERNETES_AUTHENTICATION_FAILED", outcome);
+		if (stage === "input") {
+			if (/^Error from server \(Forbidden\):/mu.test(stderr))
+				throw new PreviewInputFailure(stage, "KUBERNETES_READ_DENIED");
+			if (failure.code === "ETIMEDOUT" || /context deadline exceeded|Client\.Timeout exceeded/iu.test(stderr))
+				throw new PreviewInputFailure(stage, "KUBERNETES_READ_TIMEOUT");
+		}
+		throw new PreviewInputFailure(stage, reason);
 	}
+}
+
+function diagnosedInputSource(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv) {
+	const resource = slot + "-input-source";
+	const response = kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env));
 	return inputBoundary("input", "KUBERNETES_INPUT_INVALID", () =>
 		parseSecret(response, resource).data);
 }
@@ -706,6 +719,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	}
 	const diagnostics = inputs.command === "prepare-namespace";
 	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
+	const atKubectl = diagnostics ? kubectlBoundary : withoutDiagnostics;
 	const work = atBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () =>
 		mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-")));
 	try {
@@ -738,7 +752,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
-		const targetResponse = atBoundary("target", "KUBERNETES_TARGET_READ_FAILED", () => readSecret(config, name, env));
+		const targetResponse = atKubectl("target", "KUBERNETES_TARGET_READ_FAILED", () => readSecret(config, name, env));
 		const target = atBoundary("target", "KUBERNETES_TARGET_INVALID", () => parseSecret(targetResponse, name));
 		data.current();
 		const bind = {
@@ -763,9 +777,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64")
 			}}), { mode: 0o600, flag: "wx" }));
 		// A failed client call cannot prove whether the server applied the patch.
-		atBoundary("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
+		atKubectl("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
 			client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env));
-		const response = atBoundary("readback", "KUBERNETES_READBACK_FAILED", () => readSecret(config, name, env));
+		const response = atKubectl("readback", "KUBERNETES_READBACK_FAILED", () => readSecret(config, name, env));
 		const matches = atBoundary("readback", "KUBERNETES_READBACK_INVALID", () => {
 			const live = parseSecret(response, name);
 			return decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind);
@@ -827,7 +841,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		}
 	} catch (error) {
 		if (error instanceof PreviewInputFailure) {
-			console.error(`PREVIEW_INPUT_PUBLICATION_FAILED stage=${error.stage} reason=${error.reason}`);
+			const outcome = error.outcome ? ` outcome=${error.outcome}` : "";
+			console.error(`PREVIEW_INPUT_PUBLICATION_FAILED stage=${error.stage} reason=${error.reason}${outcome}`);
 		} else console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
 			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
 		process.exitCode = 1;

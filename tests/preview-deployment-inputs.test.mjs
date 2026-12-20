@@ -1111,7 +1111,37 @@ test("the namespace publisher CLI publishes only the selected inputs with the cu
 	assert.deepEqual(readFileSync(f.secretFile), saved);
 });
 
-for (const [scenario, diagnostic, written, targetReads] of [
+const publicationAuthenticationFailures = [
+	[
+		"OIDC timeout",
+		"github-oidc-credential: The operation was aborted due to timeout",
+		"OIDC_CREDENTIAL_TIMEOUT",
+	],
+	[
+		"credential request failure",
+		"github-oidc-credential: OIDC token request failed",
+		"KUBERNETES_AUTHENTICATION_FAILED",
+	],
+	[
+		"API authentication failure",
+		"Error from server (Unauthorized):",
+		"KUBERNETES_AUTHENTICATION_FAILED",
+	],
+];
+
+const kubectlAuthenticationCases = ["target", "write", "readback"].flatMap(
+	(stage) =>
+		publicationAuthenticationFailures.map(([name, stderr, reason]) => [
+			`${stage} ${name}`,
+			`stage=${stage} reason=${reason}${stage === "write" ? " outcome=unknown" : ""}`,
+			stage !== "target",
+			stage === "readback" ? 2 : 1,
+			{ stage, stderr },
+		]),
+);
+
+for (const [scenario, diagnostic, written, targetReads, authFailure] of [
+	...kubectlAuthenticationCases,
 	[
 		"target read failed",
 		"stage=target reason=KUBERNETES_TARGET_READ_FAILED",
@@ -1163,14 +1193,17 @@ const args = process.argv.slice(2);
 const scenario = ${JSON.stringify(scenario)};
 const marker = ${JSON.stringify(diagnosticMarker)};
 const target = ${JSON.stringify(f.secretFile)};
+const auth = ${JSON.stringify(authFailure ?? null)};
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
-const fail = () => { console.log(marker); console.error(marker); process.exit(1); };
+const fail = (stderr = "") => { console.log(marker); console.error(stderr, marker); process.exit(1); };
 const patch = args.includes("patch");
 if (patch && scenario === "patch rejected") fail();
 if (args.includes("get") && args.includes("p3-deploy-input")) {
 	const saved = JSON.parse(fs.readFileSync(target));
+	if (!saved.data["binding.json"] && auth?.stage === "target") fail(auth.stderr);
 	if (!saved.data["binding.json"] && scenario === "target read failed") fail();
 	if (saved.data["binding.json"]) {
+		if (auth?.stage === "readback") fail(auth.stderr);
 		if (scenario === "readback failed") fail();
 		if (scenario === "readback malformed") { console.log("{ " + marker); process.exit(0); }
 		if (scenario === "readback mismatch") {
@@ -1180,6 +1213,7 @@ if (args.includes("get") && args.includes("p3-deploy-input")) {
 	}
 }
 const result = spawnSync(process.argv[1] + "-fixture", args, { stdio: "inherit" });
+if (patch && auth?.stage === "write") fail(auth.stderr);
 if (patch && scenario === "patch response lost") fail();
 process.exit(result.status ?? 1);
 `,
@@ -1195,7 +1229,7 @@ process.exit(result.status ?? 1);
 			[
 				["get", "secret", "p3-input-source"],
 				["get", "secret", "p3-deploy-input"],
-				...(scenario === "target read failed"
+				...(scenario === "target read failed" || authFailure?.stage === "target"
 					? []
 					: [["patch", "secret", "p3-deploy-input"]]),
 				...(targetReads === 2 ? [["get", "secret", "p3-deploy-input"]] : []),
