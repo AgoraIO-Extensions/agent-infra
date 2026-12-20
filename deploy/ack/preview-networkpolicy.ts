@@ -5,6 +5,7 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { atomicRolloutPeerV1 } from "./networkpolicy-enforcement.mjs";
+import { isAgentAdmissionSlot } from "./preview-agent-admission.ts";
 import { previewChartDocuments } from "./preview-chart.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { previewNamespace } from "./preview-slot.ts";
@@ -28,7 +29,7 @@ function workloadAdmission(documents: Record<string, any>[], namespace: string, 
 	assert(["amd64", "arm64"].includes(architecture), invalid);
 	if (externalAgentAdmission) {
 		// The enforcement command verifies the named live pair against this Worker placement.
-		assert((namespace !== previewNamespace("p2") || compute === "eci") && policies.length === 0 && bindings.length === 0, invalid);
+		assert((namespace === previewNamespace("p1") || compute === "eci") && policies.length === 0 && bindings.length === 0, invalid);
 		return true;
 	}
 	assert(policies.length === 1 && bindings.length === 1, invalid);
@@ -60,8 +61,9 @@ type GateArgs = {
 export function runPreviewNetworkPolicy({ slot, workspace, work, env, manifestPath, helm, externalAgentAdmission }: GateArgs) {
 	const { namespace, release } = loadPreviewLane(slot);
 	const invalid = "PREVIEW_NETWORKPOLICY_VALIDATION_FAILED";
-	const p2External = externalAgentAdmission && slot.id === "p2" && namespace === previewNamespace("p2");
-	assert(!externalAgentAdmission || p2External || (slot.id === "p1" && namespace === previewNamespace("p1")), "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
+	const externalSlot = externalAgentAdmission && isAgentAdmissionSlot(slot.id) && namespace === previewNamespace(slot.id)
+		? slot.id : undefined;
+	assert(!externalAgentAdmission || externalSlot || (slot.id === "p1" && namespace === previewNamespace("p1")), "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
 	const verifier = realpathSync(workspace);
 	const git = (...args: string[]) => execFileSync("git", ["-C", verifier, ...args], {
 		env, encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "ignore"],
@@ -96,7 +98,7 @@ export function runPreviewNetworkPolicy({ slot, workspace, work, env, manifestPa
 		const placement = workloadAdmission(documents, namespace, externalAgentAdmission);
 		const peerText = atomicPeer === undefined ? undefined : readFileSync(atomicPeer, "utf8");
 		if (peerText) workloadAdmission(previewChartDocuments(peerText, namespace), namespace, externalAgentAdmission);
-		if (p2External && !placement) {
+		if (externalSlot && !placement) {
 			assert(rollback && peerText && !atomicRolloutPeerV1(text, namespace)?.worker,
 				"PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
 		}
@@ -108,7 +110,7 @@ export function runPreviewNetworkPolicy({ slot, workspace, work, env, manifestPa
 					env: {
 						...env, GITHUB_WORKSPACE: verifier, KUBECONFIG: slot.kubeconfig, KUBECTL_BIN: undefined,
 						ACK_NAMESPACE: namespace, ACK_RENDERED_MANIFEST_FILE: target,
-						ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: p2External ? "p2" : undefined,
+						ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: externalSlot,
 						ACK_BOOTSTRAP_INPUTS_FILE: undefined,
 						ACK_NETWORKPOLICY_EVIDENCE_FILE: evidence,
 						ACK_NETWORKPOLICY_ENFORCER_CONFIG_FILE: rollout ? undefined : config,

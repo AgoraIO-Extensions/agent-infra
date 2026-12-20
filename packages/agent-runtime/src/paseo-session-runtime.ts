@@ -1,0 +1,195 @@
+import { openPaseoNativeSession } from "./paseo-native-session.js";
+import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
+import type { PaseoTransport } from "./paseo-transport.js";
+import type { ProviderTemplate } from "./provider-registry.js";
+import {
+	type NativeSession,
+	type NativeSessionOptions,
+	SessionRuntimeDriver,
+	type SessionRuntimeDriverOptions,
+} from "./session-runtime-driver.js";
+
+type Daemon = Awaited<ReturnType<typeof openPiPodDaemon>>;
+type NativeOptions = Parameters<typeof openPaseoNativeSession>[0];
+type OpenedSession = Awaited<ReturnType<typeof openPaseoNativeSession>>;
+
+export interface PaseoSessionStartup {
+	readonly transport: PaseoTransport | undefined;
+	readonly daemon: Daemon | undefined;
+	onClose(close: () => Promise<void>): void;
+	closeTurn(): Promise<void>;
+	confirmModelTurn(): void;
+	clearModelConfirmation(): void;
+	resetModelTurn(): void;
+	loseModelStream(source?: NativeSessionOptions): Promise<void>;
+}
+
+type PreparedSession = {
+	model: string;
+	permit: Omit<Parameters<typeof openPiPodDaemon>[0], "sessionRef" | "effort">;
+	nativeOptions?: (
+		transport: PaseoTransport,
+		daemon: Daemon,
+	) => Partial<
+		Pick<
+			NativeOptions,
+			| "assertModelIdle"
+			| "beginModelExecution"
+			| "compactProvider"
+			| "finalAnswerFiles"
+			| "openCodeRead"
+			| "piWorkspaceRead"
+			| "prepareSelection"
+		>
+	>;
+	decorate?: (session: OpenedSession) => NativeSession;
+};
+
+export type PaseoDriverProfile = Omit<
+	SessionRuntimeDriverOptions,
+	| "openSession"
+	| "workspaceRoot"
+	| "paseoCommandDiscovery"
+	| "retireSession"
+	| "completionStatus"
+> & {
+	prepareSession(
+		session: NativeSessionOptions,
+		startup: PaseoSessionStartup,
+	): Promise<PreparedSession>;
+	openOriginalNativeSession?: SessionRuntimeDriverOptions["openSession"];
+	retireOriginalNativeSession?: SessionRuntimeDriverOptions["retireSession"];
+};
+
+export function openPaseoSessionDriver(
+	template: ProviderTemplate,
+	profile: PaseoDriverProfile,
+) {
+	const {
+		prepareSession,
+		openOriginalNativeSession,
+		retireOriginalNativeSession,
+		...options
+	} = profile;
+	return SessionRuntimeDriver.open({
+		supportsAttachments: true,
+		workspaceAttachments: true,
+		supportsResultFiles: true,
+		sandboxReferences: true,
+		...options,
+		workspaceRoot: piPodPaths.workspaces,
+		paseoCommandDiscovery: true,
+		// The companion binds the SDK process tree to the Host connection.
+		retireSession: retireOriginalNativeSession ?? (async () => {}),
+		completionStatus: (reason) => {
+			if (reason === "stop") return "completed";
+			if (reason === "aborted") return "cancelled";
+			if (reason === "error" || (template === "pi" && reason === "length"))
+				return "failed";
+			return "unknown";
+		},
+		openSession: async (session) => {
+			if (session.nativeId && !session.nativeId.startsWith("paseo:")) {
+				if (openOriginalNativeSession)
+					return openOriginalNativeSession(session);
+				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+			}
+			if (
+				session.nativeId &&
+				session.nativeId !== `paseo:${session.runtimeSessionRef}`
+			)
+				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+
+			let daemon: Daemon | undefined;
+			let transport: PaseoTransport | undefined;
+			let native: OpenedSession | undefined;
+			let confirmed = false;
+			let markingUnknown: Promise<void> | undefined;
+			const lost = Promise.withResolvers<void>();
+			const releaseTurn: (() => Promise<void>)[] = [];
+			let releasing: Promise<void> | undefined;
+			const closeTurn = () =>
+				(releasing ??= Promise.all(
+					releaseTurn.map((release) => release()),
+				).then(() => undefined));
+			const markUnknown = (source: NativeSessionOptions) =>
+				(markingUnknown ??= source.markUnknown?.() ?? Promise.resolve());
+			const close = async () => {
+				try {
+					await closeTurn();
+				} finally {
+					try {
+						await transport?.close();
+					} finally {
+						await daemon?.close();
+					}
+				}
+			};
+			try {
+				const prepared = await prepareSession(session, {
+					get daemon() {
+						return daemon;
+					},
+					get transport() {
+						return transport;
+					},
+					onClose: (release) => {
+						releaseTurn.push(release);
+					},
+					closeTurn,
+					confirmModelTurn: () => {
+						confirmed = true;
+					},
+					clearModelConfirmation: () => {
+						confirmed = false;
+					},
+					resetModelTurn: () => {
+						confirmed = false;
+						markingUnknown = undefined;
+					},
+					loseModelStream: async (source = session) => {
+						if (
+							template !== "codex" &&
+							(await native?.handleCancellationStreamLoss())
+						)
+							return;
+						lost.resolve();
+						await markUnknown(source);
+					},
+				});
+				daemon = await openPiPodDaemon({
+					...prepared.permit,
+					sessionRef: session.runtimeSessionRef,
+					effort: session.selection.reasoningLevel,
+				});
+				const { PaseoTransport } = await import("./paseo-transport.js");
+				transport = new PaseoTransport({
+					template,
+					model: prepared.model,
+					cwd: session.cwd,
+					thinkingOptionId: session.selection.reasoningLevel,
+					socketPath: daemon.socketPath,
+					password: daemon.password,
+					...(template === "codex" ? { codexThread: session.codexThread } : {}),
+				});
+				native = await openPaseoNativeSession({
+					...prepared.nativeOptions?.(transport, daemon),
+					session: { ...session, markUnknown: () => markUnknown(session) },
+					model: prepared.model,
+					transport,
+					close,
+					exited:
+						template === "codex"
+							? daemon.exited
+							: Promise.race([daemon.exited, lost.promise]),
+					...(template === "codex" ? { turnInterrupted: lost.promise } : {}),
+					hasConfirmedModelTurn: () => confirmed,
+				});
+				return prepared.decorate?.(native) ?? native;
+			} catch (error) {
+				await close().catch(() => {});
+				throw error;
+			}
+		},
+	});
+}

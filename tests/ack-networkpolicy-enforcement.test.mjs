@@ -4442,10 +4442,15 @@ test("the published frozen App passes the rollout renderer check after mount obs
 	);
 	const plan = "deploy/release/image-mirror.ts";
 	const gate = "deploy/ack/networkpolicy-enforcement.mjs";
-	const comparison = "deploy/ack/worker-network-source.ts";
+	const verifier = [
+		gate,
+		"deploy/ack/worker-network-source.ts",
+		"deploy/ack/preview-agent-admission.ts",
+		"deploy/ack/networkpolicy-evidence.ts",
+	];
 	const configure = async (ref) => {
 		git(executor, "checkout", "--quiet", "--force", "--detach", ref);
-		for (const file of [gate, comparison])
+		for (const file of verifier)
 			await copyFile(join(root, file), join(executor, file));
 		// Substitute the successful artifact lookup only. The gate still checks the
 		// manifest, planned digest, clean Git tree and mapped source of both sides.
@@ -4461,7 +4466,7 @@ test("the published frozen App passes the rollout renderer check after mount obs
 				) +
 				");\n",
 		);
-		git(executor, "add", "--", gate, comparison, plan);
+		git(executor, "add", "--", ...verifier, plan);
 	};
 	await configure(executors[0]);
 	await symlink(join(root, "node_modules"), join(executor, "node_modules"));

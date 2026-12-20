@@ -190,7 +190,7 @@ exit 1
 });
 
 test("approved placement produces only the two named objects accepted by the network probe", (t) => {
-	for (const slot of ["p2", "p5"]) {
+	for (const slot of ["p2", "p3", "p5"]) {
 		const namespace = "agent-infra-preview-" + slot;
 		const { worker, objects } = chart(t, slot, {
 			configuration: { enabled: true },
@@ -353,6 +353,7 @@ function installation(t, slot = "p2", scenario = {}) {
 		approvedValues: agent
 			? {
 					agentWorkloadScheduling: {
+						...(slot === "p3" ? { compute: "eci" } : {}),
 						enabled: true,
 						architecture: "amd64",
 						manageAdmissionPolicy: false,
@@ -665,7 +666,7 @@ function installation(t, slot = "p2", scenario = {}) {
 }
 
 test("installs only the named pair and reads back the same plan without another write", (t) => {
-	for (const slot of ["p2", "p5"]) {
+	for (const slot of ["p2", "p3", "p5"]) {
 		const { plan, install, state } = installation(t, slot);
 		const prepared = plan();
 		assert.equal(prepared.state, "planned");
@@ -1217,13 +1218,21 @@ test("a prepared replacement rebinds only the approved predecessor objects at th
 	}
 });
 
-test("the limited installer supplies only the explicit p2 Agent pair on the existing namespace", (t) => {
-	const { plan, install, state, request } = installation(t, "p2", {
+for (const slot of ["p2", "p3"]) {
+	test(`the limited installer supplies only the explicit ${slot} Agent pair`, (t) => {
+		verifyAgentInstall(t, slot);
+	});
+}
+
+function verifyAgentInstall(t, slot) {
+	const { plan, install, state, request } = installation(t, slot, {
 		request: { admission: "agent" },
 	});
-	state.namespace.metadata.labels[key + "preview-status"] = "ready";
-	state.namespace.metadata.finalizers = [];
-	delete state.namespace.metadata.annotations[key + "p2-prepared-source"];
+	if (slot === "p2") {
+		state.namespace.metadata.labels[key + "preview-status"] = "ready";
+		state.namespace.metadata.finalizers = [];
+		delete state.namespace.metadata.annotations[key + "p2-prepared-source"];
+	}
 	assert.equal(plan().state, "planned");
 	assert.equal(install().state, "supplied");
 	assert.deepEqual(state.writes, [
@@ -1242,12 +1251,12 @@ test("the limited installer supplies only the explicit p2 Agent pair on the exis
 	);
 	assert.equal(
 		binding.spec.policyName,
-		"agent-infra-preview-p2-agent-workload-eci",
+		`agent-infra-preview-${slot}-agent-workload-eci`,
 	);
 	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
 	assert.equal(install().state, "supplied");
 	assert.equal(state.writes.length, 2);
-});
+}
 
 test("p2 Agent installation validates placement before deployment generates Operations material", async (t) => {
 	for (const enabled of [false, true]) {
@@ -1285,8 +1294,8 @@ test("p2 Agent installation validates placement before deployment generates Oper
 	}
 });
 
-test("the p2 Agent installer fails closed on approval, identity, scope and readback drift", async (t) => {
-	for (const slot of ["p1", "p3", "p4", "p5", "prod"])
+test("the Agent installer rejects unsupported slots", async (t) => {
+	for (const slot of ["p1", "p4", "p5", "prod"])
 		await t.test(slot, (t) => {
 			const f = installation(t, slot, { request: { admission: "agent" } });
 			assert.throws(
@@ -1295,6 +1304,35 @@ test("the p2 Agent installer fails closed on approval, identity, scope and readb
 			);
 			assert.deepEqual(f.state.writes, []);
 		});
+});
+
+test("p3 Agent installation requires explicit ECI and a matching approval and descriptor", (t) => {
+	for (const scenario of [
+		{ compute: undefined },
+		{ compute: "acs" },
+		{ descriptor: { slot: "p2" } },
+		{ approval: { slot: "p2" } },
+	]) {
+		const f = installation(t, "p3", {
+			request: { admission: "agent" },
+			...scenario,
+		});
+		if ("compute" in scenario)
+			f.state.approvedValues.agentWorkloadScheduling.compute = scenario.compute;
+		assert.throws(
+			f.plan,
+			/SESSION_ECI_(PLACEMENT_INVALID|DESCRIPTOR_UNVERIFIED)/u,
+		);
+		assert.deepEqual(f.state.requests, []);
+	}
+});
+
+for (const slot of ["p2", "p3"]) {
+	test(`the ${slot} Agent installer fails closed on approval, identity, scope and readback drift`, (t) =>
+		verifyAgentGuards(t, slot));
+}
+
+async function verifyAgentGuards(t, slot) {
 	for (const [name, change, error] of [
 		[
 			"implicit ownership",
@@ -1341,7 +1379,7 @@ test("the p2 Agent installer fails closed on approval, identity, scope and readb
 		],
 	]) {
 		await t.test(name, (t) => {
-			const f = installation(t, "p2", {
+			const f = installation(t, slot, {
 				request: { admission: "agent" },
 				...(name === "extra approval field"
 					? { approval: { resource: "secrets" } }
@@ -1381,12 +1419,12 @@ test("the p2 Agent installer fails closed on approval, identity, scope and readb
 		],
 	]) {
 		await t.test(name, (t) => {
-			const original = installation(t, "p2", {
+			const original = installation(t, slot, {
 				request: { admission: "agent" },
 			});
 			original.plan();
 			original.install();
-			const f = installation(t, "p2", {
+			const f = installation(t, slot, {
 				request: {
 					admission: "agent",
 					namespaceUid: original.request.namespaceUid,
@@ -1419,7 +1457,7 @@ test("the p2 Agent installer fails closed on approval, identity, scope and readb
 		],
 	]) {
 		await t.test(name, (t) => {
-			const f = installation(t, "p2", { request: { admission: "agent" } });
+			const f = installation(t, slot, { request: { admission: "agent" } });
 			f.plan();
 			change(f);
 			assert.throws(f.install, error);
@@ -1427,13 +1465,13 @@ test("the p2 Agent installer fails closed on approval, identity, scope and readb
 			assert.deepEqual(f.state.writes, writes);
 		});
 	}
-});
+}
 
-function agentReplacement(t, options = {}) {
-	const original = installation(t, "p2", { request: { admission: "agent" } });
+function agentReplacement(t, options = {}, slot = "p2") {
+	const original = installation(t, slot, { request: { admission: "agent" } });
 	original.plan();
 	original.install();
-	const f = installation(t, "p2", {
+	const f = installation(t, slot, {
 		...options,
 		request: {
 			admission: "agent",
@@ -1441,11 +1479,11 @@ function agentReplacement(t, options = {}) {
 		},
 	});
 	f.state.objects = structuredClone(original.state.objects);
-	f.state.namespace.metadata.annotations[key + "p2-previous-uid"] =
+	f.state.namespace.metadata.annotations[key + slot + "-previous-uid"] =
 		original.request.namespaceUid;
 	const [runId, attempt] = f.request.prepareAttempt.split("/");
 	f.state.replacement = {
-		slot: "p2",
+		slot,
 		namespace: f.state.namespace.metadata.name,
 		oldUid: original.request.namespaceUid,
 		newUid: f.request.namespaceUid,
@@ -1490,10 +1528,15 @@ test("an unknown p2 Agent replacement recovers the same UID when its write becom
 	]);
 });
 
-test("the actual installer command adapter distinguishes p2 API refusal from unknown responses", async (t) => {
+for (const slot of ["p2", "p3"]) {
+	test(`the actual installer command adapter distinguishes ${slot} API refusal from unknown responses`, (t) =>
+		verifyAgentResponses(t, slot));
+}
+
+async function verifyAgentResponses(t, slot) {
 	const policy = "validatingadmissionpolicies";
 	const binding = "validatingadmissionpolicybindings";
-	const name = "agent-infra-preview-p2-agent-workload-eci";
+	const name = `agent-infra-preview-${slot}-agent-workload-eci`;
 	for (const [action, resource, httpCode, errorCode] of [
 		["create", policy, 403, "CREATE_REJECTED"],
 		["create", binding, 403, "CREATE_REJECTED"],
@@ -1513,8 +1556,8 @@ test("the actual installer command adapter distinguishes p2 API refusal from unk
 			);
 			const f =
 				action === "replace"
-					? agentReplacement(t, { realCommands: true })
-					: installation(t, "p2", {
+					? agentReplacement(t, { realCommands: true }, slot)
+					: installation(t, slot, {
 							realCommands: true,
 							request: { admission: "agent" },
 						});
@@ -1553,4 +1596,4 @@ test("the actual installer command adapter distinguishes p2 API refusal from unk
 			assert.equal(childProcess.spawnSync, original);
 		});
 	}
-});
+}

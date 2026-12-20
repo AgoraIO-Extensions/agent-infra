@@ -189,7 +189,11 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	const { deployAccess, statusAccess } = validatePreviewRoleBindings(slot, kube);
 	runPreviewCertificate(["check", selected, namespace, certificate], env);
 	assert(env.AGENT_INFRA_CHART_DIR, invalid);
-	const externalAgentAdmission = await verifyPreviewPlatformAccess({ id: selected, namespace, laneRoot: slot.laneRoot }, env.AGENT_INFRA_CHART_DIR, work, env, kube);
+	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
+	const preparedUid = selected === "p3" ? read()?.uid : undefined;
+	const externalAgentAdmission = await verifyPreviewPlatformAccess({
+		id: selected, namespace, laneRoot: slot.laneRoot, namespaceUid: preparedUid,
+	}, env.AGENT_INFRA_CHART_DIR, work, env, kube);
 	verifyClusterObjects(namespace, release, kube, externalAgentAdmission);
 
 	let writeChecked = false;
@@ -200,8 +204,8 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 		}
 		return kube(args, input);
 	};
-	const read = () => readNamespaceMetadata(kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "json"]), installed);
 	let metadata = read();
+	if (selected === "p3" && externalAgentAdmission) assert(metadata && metadata.uid === preparedUid, invalid);
 	const recovery = recheckRecovery?.();
 	assert(!recovery || (metadata?.uid === recovery.namespaceUid && metadata.resourceVersion === recovery.namespaceResourceVersion), invalid);
 	const previousUid = installed.namespaceUid;
