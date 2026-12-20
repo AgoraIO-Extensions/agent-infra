@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import {
-	type BigIntStats, lstatSync, mkdirSync, mkdtempSync, realpathSync,
+	type BigIntStats, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync,
 	renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { TemplateValidationContextV1, adoptTemplateValidationV2 } from "../../packages/model-catalog/src/template-readiness.ts";
 import { privateBytesSync } from "./private-input.ts";
@@ -19,6 +19,10 @@ const expired = "TEMPLATE_VALIDATION_ADOPTION_EXPIRED";
 const targetError = "PREFLIGHT_TARGET_INVALID";
 const fileError = "PREFLIGHT_RESULT_FILE_INVALID";
 const archiveError = "PREFLIGHT_ADOPTION_ARCHIVE_FAILED";
+const evidenceError = "PREFLIGHT_ADOPTION_EVIDENCE_FAILED";
+const evidenceCleanup = "PREFLIGHT_ADOPTION_EVIDENCE_CLEANUP_FAILED";
+const archiveCleanup = "PREFLIGHT_ADOPTION_ARCHIVE_CLEANUP_FAILED";
+const archiveRecovery = "PREFLIGHT_ADOPTION_ARCHIVE_RECOVERY_REQUIRED";
 const handoffError = "PREFLIGHT_ADOPTION_HANDOFF_MISMATCH";
 const hashPattern = /^[a-f0-9]{64}$/u;
 const storeErrors = new Set([
@@ -79,6 +83,7 @@ class AdoptionError extends Error {}
 function requireValue(value: unknown, code: string): asserts value {
 	if (!value) throw new AdoptionError(code);
 }
+const hasCode = (error: unknown, code: string) => error instanceof Error && "code" in error && error.code === code;
 const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const jsonBytes = (value: unknown) => Buffer.from(JSON.stringify(value, null, 2) + "\n");
 const parse = (data: Uint8Array) => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
@@ -95,10 +100,11 @@ function requireDirectory(path: string) {
 }
 
 type Snapshot = { entry: BigIntStats; bytes: Buffer };
-function snapshot(file: string): Snapshot | undefined {
+function snapshot(file: string, stagedEvidence?: BigIntStats): Snapshot | undefined {
 	const entry = stat(file);
 	if (!entry) return undefined;
-	requireValue(entry.isFile() && entry.uid === uid() && entry.nlink === 1n && !(entry.mode & 0o077n) &&
+	const links = entry.nlink === 1n || (entry.nlink === 2n && stagedEvidence && sameEntry(entry, stagedEvidence));
+	requireValue(entry.isFile() && entry.uid === uid() && links && !(entry.mode & 0o077n) &&
 		realpathSync(file) === file, fileError);
 	const bytes = privateBytesSync(file);
 	const after = stat(file);
@@ -171,11 +177,64 @@ function makeRows({ measurements, context, rendered, app, evidenceDirectory }: O
 	return { rows, compute, ids };
 }
 
+function removeStage(path: string, original: BigIntStats) {
+	requireValue(sameEntry(requireDirectory(path), original), fileError);
+	rmSync(path, { recursive: true });
+}
+
+function evidenceSnapshot(file: string, prefix: string) {
+	const entry = stat(file);
+	if (entry?.nlink === 2n) {
+		// A process can stop between publishing the complete hard link and removing its staging name.
+		// Accept only a second name in a private staging directory for this exact evidence file.
+		const parent = dirname(file);
+		for (const name of readdirSync(parent, { withFileTypes: true })) {
+			if (!name.isDirectory() || !name.name.startsWith(prefix)) continue;
+			const staging = join(parent, name.name);
+			requireDirectory(staging);
+			const pending = stat(join(staging, basename(file)));
+			if (pending?.isFile() && sameEntry(entry, pending)) return snapshot(file, pending);
+		}
+	}
+	return snapshot(file);
+}
+
 function evidence(file: string, value: object) {
+	const parent = dirname(file);
+	const name = basename(file);
+	const prefix = `.template-preflight-evidence-${name}-`;
+	requireDirectory(parent);
 	const next = jsonBytes(value);
-	const previous = snapshot(file);
-	if (previous) requireValue(previous.bytes.equals(next), fileError);
-	else writeFileSync(file, next, { mode: 0o600, flag: "wx" });
+	const previous = evidenceSnapshot(file, prefix);
+	if (previous) {
+		requireValue(previous.bytes.equals(next), fileError);
+		return;
+	}
+
+	let staging;
+	try { staging = mkdtempSync(join(parent, prefix)); }
+	catch { throw new AdoptionError(evidenceError); }
+	const original = requireDirectory(staging);
+	let failure: AdoptionError | undefined;
+	let cleanup: typeof evidenceCleanup | undefined;
+	try {
+		const pending = join(staging, name);
+		writeFileSync(pending, next, { mode: 0o600, flag: "wx", flush: true });
+		requireValue(snapshot(pending)?.bytes.equals(next), evidenceError);
+		try {
+			linkSync(pending, file);
+		} catch (error) {
+			if (!hasCode(error, "EEXIST")) throw error;
+			requireValue(evidenceSnapshot(file, prefix)?.bytes.equals(next), fileError);
+		}
+	} catch (error) {
+		failure = error instanceof AdoptionError ? error : new AdoptionError(evidenceError);
+	} finally {
+		try { removeStage(staging, original); }
+		catch { cleanup = evidenceCleanup; }
+	}
+	if (failure) throw new AdoptionError(failure.message, cleanup ? { cause: new AdoptionError(cleanup) } : undefined);
+	return cleanup;
 }
 
 function reportEvidence(report: Report, ids: readonly Template[], sourceSha: string) {
@@ -208,12 +267,19 @@ function confirmReceipts(rows: ReturnType<typeof makeRows>["rows"]) {
 
 type PlannedFile = { key: string; next: Buffer; before: Snapshot | undefined };
 function publishArchive(root: string, planned: readonly PlannedFile[]) {
+	const changes = planned.filter(({ key, before, next }) => {
+		const live = snapshot(archivePath(root, key));
+		requireValue(live && before ? sameEntry(live.entry, before.entry) && live.bytes.equals(before.bytes) : !live && !before, archiveError);
+		return !before?.bytes.equals(next);
+	});
+	if (!changes.length) return;
 	const staging = mkdtempSync(join(root, ".template-preflight-adoption-"));
 	const original = requireDirectory(staging);
 	const published: Array<{ file: string; written: Snapshot; backup?: string }> = [];
 	let preserve = false;
+	let failed = false;
 	try {
-		const pending = planned.map(({ key, next, before }, index) => {
+		const pending = changes.map(({ key, next, before }, index) => {
 			const file = archivePath(root, key, true);
 			const live = snapshot(file);
 			requireValue(live && before ? sameEntry(live.entry, before.entry) && live.bytes.equals(before.bytes) : !live && !before, archiveError);
@@ -230,6 +296,7 @@ function publishArchive(root: string, planned: readonly PlannedFile[]) {
 			published.push({ file, written, backup });
 		}
 	} catch {
+		failed = true;
 		for (const { file, written, backup } of published.reverse()) {
 			try {
 				const live = snapshot(file);
@@ -238,14 +305,21 @@ function publishArchive(root: string, planned: readonly PlannedFile[]) {
 				else unlinkSync(file);
 			} catch { preserve = true; }
 		}
-		throw new AdoptionError(archiveError);
-	} finally {
-		if (!preserve && sameEntry(original, requireDirectory(staging))) rmSync(staging, { recursive: true });
 	}
+
+	let cleanup: typeof archiveCleanup | typeof archiveRecovery | undefined;
+	if (preserve) cleanup = archiveRecovery;
+	else {
+		try { removeStage(staging, original); }
+		catch { cleanup = archiveCleanup; }
+	}
+	if (failed) throw new AdoptionError(archiveError, cleanup ? { cause: new AdoptionError(cleanup) } : undefined);
+	return cleanup;
 }
 
 /** Adopt one selected ordinary batch after the existing protected measurement and before any result is consumable. */
 export async function adoptCurrentTemplatePreflight(options: Options) {
+	const cleanupWarnings: Array<typeof evidenceCleanup | typeof archiveCleanup> = [];
 	try {
 		const { archiveRoot, evidenceDirectory, releaseScoped, app, now = Date.now } = options;
 		const context = structuredClone(options.context);
@@ -255,7 +329,8 @@ export async function adoptCurrentTemplatePreflight(options: Options) {
 		const sourceSha = context.sourceCommit;
 		const { rows, compute, ids } = makeRows({ ...options, context });
 		const expectations: Expectations = { schemaVersion: 1, sourceSha, minValidityMs: 300_000, templates: rows.map(row => row.expected) };
-		evidence(join(evidenceDirectory, "template-validations.json"), expectations);
+		const expectationsCleanup = evidence(join(evidenceDirectory, "template-validations.json"), expectations);
+		if (expectationsCleanup) cleanupWarnings.push(expectationsCleanup);
 		// Refuse linked files before handing paths to the selected App. Missing receipts are reported by its validator.
 		for (const { expected } of rows) {
 			snapshot(expected.validationFile);
@@ -265,7 +340,8 @@ export async function adoptCurrentTemplatePreflight(options: Options) {
 		try {
 			report = reportEvidence(await app.validateTemplateValidationExpectations(expectations, { now: now(), acs: Boolean(compute) }), ids, sourceSha);
 		} catch { throw new AdoptionError(rejected); }
-		evidence(join(evidenceDirectory, "template-validation.json"), report);
+		const reportCleanup = evidence(join(evidenceDirectory, "template-validation.json"), report);
+		if (reportCleanup) cleanupWarnings.push(reportCleanup);
 		requireValue(report.pass, rejected);
 
 		let inputs: AdoptionInput[];
@@ -329,9 +405,14 @@ export async function adoptCurrentTemplatePreflight(options: Options) {
 		const finishedAt = now();
 		requireValue(Number.isSafeInteger(finishedAt) && finishedAt >= adoptedAt &&
 			timeLimits.every(limit => limit > finishedAt + 60_000), expired);
-		publishArchive(archiveRoot, [...planned, ...records]);
-		return { adoptedAt, templates: ids };
+		const cleanup = publishArchive(archiveRoot, [...planned, ...records]);
+		if (cleanup === archiveCleanup) cleanupWarnings.push(cleanup);
+		return { adoptedAt, templates: ids, ...(cleanupWarnings.length && { cleanupWarnings }) };
 	} catch (error) {
-		throw new Error(error instanceof AdoptionError ? error.message : archiveError);
+		const failure = error instanceof AdoptionError ? error : new AdoptionError(archiveError);
+		if (!cleanupWarnings.length) throw failure;
+		const cleanup = cleanupWarnings.map(code => new AdoptionError(code));
+		if (failure.cause instanceof AdoptionError) cleanup.push(failure.cause);
+		throw new AdoptionError(failure.message, { cause: new AggregateError(cleanup) });
 	}
 }

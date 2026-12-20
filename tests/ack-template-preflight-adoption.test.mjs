@@ -442,3 +442,156 @@ test("a write failure restores previous files and the same measurements can retr
 		"pi",
 	);
 });
+
+const passCapacity = async ({ entries }) => ({
+	currentEvidence: entries.map(({ result }) => ({
+		templateId: result.job.templateId,
+		candidate: result.candidate,
+		validation: result.validation,
+	})),
+});
+
+async function withPreviousArchive(t) {
+	const seed = fixture(t);
+	await adoptCurrentTemplatePreflight({
+		...seed.options,
+		storeCapacity: passCapacity,
+	});
+	const previous = fs.readFileSync(seed.recordFile("codex"));
+	const next = fixture(t);
+	const adoptedAt = Math.max(seed.adoptedAt, next.adoptedAt) + 1;
+	const options = {
+		...next.options,
+		archiveRoot: seed.options.archiveRoot,
+		storeCapacity: passCapacity,
+		now: () => adoptedAt,
+	};
+	return { seed, next, previous, adoptedAt, options };
+}
+
+for (const name of ["template-validations.json", "template-validation.json"]) {
+	test(`partial ${name} never becomes visible and the same batch can retry`, async (t) => {
+		const { seed, previous, adoptedAt, options } = await withPreviousArchive(t);
+		const final = join(options.evidenceDirectory, name);
+		const write = fs.writeFileSync;
+		let injected = false;
+		const stub = t.mock.method(fs, "writeFileSync", (path, data, ...args) => {
+			const staged =
+				typeof path === "string" &&
+				path.startsWith(
+					join(options.evidenceDirectory, ".template-preflight-evidence-"),
+				) &&
+				path.endsWith("/" + name);
+			if (!injected && (path === final || staged)) {
+				injected = true;
+				write(path, data.subarray(0, 3), ...args);
+				throw Object.assign(new Error("synthetic ENOSPC"), { code: "ENOSPC" });
+			}
+			return write(path, data, ...args);
+		});
+		syncBuiltinESMExports();
+		try {
+			await assert.rejects(
+				adoptCurrentTemplatePreflight(options),
+				(failure) => {
+					assert.ok(injected);
+					assert.deepEqual(fs.readFileSync(seed.recordFile("codex")), previous);
+					assert.equal(fs.existsSync(final), false);
+					assert.equal(failure.message, "PREFLIGHT_ADOPTION_EVIDENCE_FAILED");
+					return true;
+				},
+			);
+		} finally {
+			stub.mock.restore();
+			syncBuiltinESMExports();
+		}
+		assert.ok(
+			fs
+				.readdirSync(options.evidenceDirectory)
+				.every((item) => !item.startsWith(".template-preflight-evidence-")),
+		);
+		const retry = await adoptCurrentTemplatePreflight(options);
+		assert.equal(retry.adoptedAt, adoptedAt);
+		assert.equal(fs.statSync(final).mode & 0o777, 0o600);
+		assert.equal(JSON.parse(fs.readFileSync(final, "utf8")).schemaVersion, 1);
+	});
+}
+
+test("an archive staging cleanup error reports the committed batch and a distinct warning", async (t) => {
+	const { seed, previous, adoptedAt, options } = await withPreviousArchive(t);
+	const remove = fs.rmSync;
+	let staged;
+	let result;
+	const stub = t.mock.method(fs, "rmSync", (path, ...args) => {
+		if (
+			!staged &&
+			typeof path === "string" &&
+			path.includes(".template-preflight-adoption-")
+		) {
+			staged = path;
+			throw Object.assign(new Error("synthetic EIO"), { code: "EIO" });
+		}
+		return remove(path, ...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		result = await adoptCurrentTemplatePreflight(options);
+	} finally {
+		stub.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.deepEqual(result, {
+		adoptedAt,
+		templates: ids,
+		cleanupWarnings: ["PREFLIGHT_ADOPTION_ARCHIVE_CLEANUP_FAILED"],
+	});
+	assert.ok(staged && fs.existsSync(staged));
+	const current = fs.readFileSync(seed.recordFile("codex"));
+	assert.ok(!current.equals(previous));
+	assert.equal(
+		parseAdoptedTemplateValidationV2(JSON.parse(current), context, adoptedAt)
+			.adoption.adoptedAt,
+		adoptedAt,
+	);
+	assert.equal(
+		(await adoptCurrentTemplatePreflight(options)).adoptedAt,
+		adoptedAt,
+	);
+	assert.deepEqual(fs.readFileSync(seed.recordFile("codex")), current);
+});
+
+test("retry accepts an evidence link published before the temporary cleanup failed", async (t) => {
+	const { adoptedAt, options } = await withPreviousArchive(t);
+	const remove = fs.rmSync;
+	const final = join(options.evidenceDirectory, "template-validations.json");
+	let staged;
+	let result;
+	const stub = t.mock.method(fs, "rmSync", (path, ...args) => {
+		if (
+			!staged &&
+			typeof path === "string" &&
+			path.includes(".template-preflight-evidence-template-validations.json-")
+		) {
+			staged = path;
+			throw Object.assign(new Error("synthetic EIO"), { code: "EIO" });
+		}
+		return remove(path, ...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		result = await adoptCurrentTemplatePreflight(options);
+	} finally {
+		stub.mock.restore();
+		syncBuiltinESMExports();
+	}
+	assert.deepEqual(result.cleanupWarnings, [
+		"PREFLIGHT_ADOPTION_EVIDENCE_CLEANUP_FAILED",
+	]);
+	assert.equal(fs.statSync(final).nlink, 2);
+	assert.equal(JSON.parse(fs.readFileSync(final, "utf8")).schemaVersion, 1);
+	assert.equal(
+		(await adoptCurrentTemplatePreflight(options)).adoptedAt,
+		adoptedAt,
+	);
+	assert.ok(staged && fs.existsSync(staged));
+});
