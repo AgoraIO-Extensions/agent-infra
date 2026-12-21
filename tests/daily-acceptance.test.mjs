@@ -1901,3 +1901,155 @@ test("a stale slot summary does not block a proved terminal request or a later d
 	assert.deepEqual(newProof.holds, []);
 	assert.equal(newProof.dispatch.length, 1);
 });
+
+test("recovering one damaged slot reservation preserves other requests in that slot", async (t) => {
+	for (const damage of ["missing", "empty", "only first request"]) {
+		await t.test(damage, (t) => {
+			const { invoke, read, write, remove } = fixture(t);
+			const items = [ac(103, 1, "p1"), ac(104, 1, "p1")];
+			const first = invoke(
+				"select",
+				"2026-01-02-10",
+				snapshot("2026-01-02T02:05:00Z", items),
+			);
+			const [a, b] = first.dispatch;
+			for (const request of [a, b]) {
+				invoke("record", request.id, {
+					state: "unknown",
+					reference: "synthetic:unknown",
+				});
+			}
+			const results = `${a.evidenceDir}/all-results.json`;
+			const original = read(results);
+			remove("daily/orca/2026-01-02.json");
+			if (damage === "missing") remove(results);
+			else if (damage === "empty") write(results, []);
+			else
+				write(
+					results,
+					original.filter(
+						(row) => (row.request?.issue ?? row.issue) === a.issue,
+					),
+				);
+			const guarded = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", items),
+			);
+			assert.deepEqual(guarded.dispatch, []);
+			assert.deepEqual(
+				new Set(guarded.holds.map(({ key }) => key)),
+				new Set([a.id, b.id]),
+			);
+			invoke("record", a.id, { ...report(a), reconcile: true, reservation: a });
+			const partial = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", items),
+			);
+			assert.deepEqual(partial.dispatch, []);
+			assert.deepEqual(
+				partial.holds.map(({ key }) => key),
+				[b.id],
+			);
+			assert.equal(
+				partial.results.find(({ issue }) => issue === a.issue).result,
+				"pass",
+			);
+			invoke("record", b.id, { ...report(b), reconcile: true, reservation: b });
+			const finished = invoke(
+				"select",
+				"2026-01-02-13",
+				snapshot("2026-01-02T05:05:00Z", items),
+			);
+			assert.deepEqual(finished.dispatch, []);
+			assert.deepEqual(finished.holds, []);
+			assert.deepEqual(
+				finished.results.map(({ result, reusedFrom }) => [
+					result,
+					reusedFrom?.slot,
+				]),
+				[
+					["pass", "2026-01-02-10"],
+					["pass", "2026-01-02-10"],
+				],
+			);
+		});
+	}
+});
+
+test("recording a known request cannot erase an unresolved legacy count in its slot", (t) => {
+	const { invoke, reject, write, read, readText } = fixture(t);
+	const items = [ac(105, 1, "p1"), ac(106, 1, "p1")];
+	const [a, b] = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", items),
+	).dispatch;
+	const dayFile = "daily/orca/2026-01-02.json";
+	const day = read(dayFile);
+	delete day.activeVerifications[b.id];
+	write(dayFile, day);
+	const file = `${a.evidenceDir}/summary.md`;
+	const legacy = readText(file)
+		.split("\n")
+		.filter((line) => !line.startsWith("<!-- daily-ac-reservations: "))
+		.join("\n");
+	write(file, legacy);
+	write(`${a.evidenceDir}/all-results.json`, []);
+	reject(
+		"record",
+		a.id,
+		{ ...report(a), reconcile: true, reservation: a },
+		/slot|scope|reconcile/i,
+	);
+	assert.equal(readText(file), legacy);
+	assert.equal(read(dayFile).activeVerifications[a.id].state, "reserved");
+	const later = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", items),
+	);
+	assert.equal(later.status, "incomplete");
+	assert.deepEqual(later.dispatch, []);
+});
+
+test("complete same-slot copies retain their original summary reference during reconciliation", (t) => {
+	const { invoke, read, write, readText } = fixture(t);
+	const item = ac(107, 1, "production");
+	const [request] = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	).dispatch;
+	invoke("record", request.id, {
+		state: "unknown",
+		reference: "synthetic:unknown",
+	});
+	const mirror = "daily/orca/2026-01-02-10-copy";
+	const mirrorFile = `${mirror}/all-results.json`;
+	write(mirrorFile, read(`${request.evidenceDir}/all-results.json`));
+	write(`${mirror}/summary.md`, readText(`${request.evidenceDir}/summary.md`));
+	const proof = { ...report(request), reconcile: true, reservation: request };
+	invoke("record", request.id, proof);
+	const work = ac(108, 1, "production");
+	const next = snapshot("2026-01-02T03:05:00Z", [item, work]);
+	const verified = invoke("select", "2026-01-02-11", next);
+	assert.equal(
+		verified.results.find(({ issue }) => issue === item.issue).result,
+		"pass",
+	);
+	const [other] = verified.dispatch;
+	assert.equal(other.issue, work.issue);
+	invoke("record", other.id, report(other));
+	const rows = read(mirrorFile);
+	rows.find(({ request }) => request).request.reference = "synthetic:changed";
+	write(mirrorFile, rows);
+	const later = invoke(
+		"select",
+		"2026-01-02-12",
+		snapshot("2026-01-02T04:05:00Z", [item, ac(109, 1, "production")]),
+	);
+	assert.ok(later.holds.some(({ key }) => key === request.id));
+	assert.deepEqual(later.dispatch, []);
+});

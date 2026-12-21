@@ -212,29 +212,50 @@ function saveSlot(
 		parts.length === 1 || parts.length === 3,
 		"Incomplete Daily summary section",
 	);
-	const outstanding = output.flatMap((row) => {
-		const request = row?.request;
-		if (
-			row?.recordType !== requestRecordType ||
-			!record(request) ||
-			hasTerminalProof(request)
+	const scopes = readSlotGaps(files.summary, slot, files.name, files.rows);
+	requireValue(
+		scopes.every((scope) => scope.id),
+		"Reconcile the incomplete original slot scope before writing results",
+	);
+	const requests = output
+		.filter(
+			(row) => row?.recordType === requestRecordType && record(row.request),
 		)
-			return [];
-		const { id, issue, environment, acs } = request;
-		return [
-			{
-				id,
-				issue,
-				environment,
-				acs,
-				identity: requestIdentity(request),
+		.map(({ request }) => request);
+	const terminalRequests = requests.filter(hasTerminalProof);
+	const outstanding = new Map(
+		scopes
+			.filter(
+				(scope) =>
+					!terminalRequests.some((request) => accountsForGap(request, scope)),
+			)
+			.map((scope) => [scope.identity, scope]),
+	);
+	for (const request of requests) {
+		if (hasTerminalProof(request)) continue;
+		const identity = requestIdentity(request);
+		if (!request.partial || outstanding.get(identity)?.partial !== false) {
+			outstanding.set(identity, {
+				...request,
+				identity,
 				partial: request.partial === true,
-			},
-		];
-	});
+			});
+		}
+	}
+	const declarations = Array.from(
+		outstanding.values(),
+		({ id, issue, environment, acs, identity, partial }) => ({
+			id,
+			issue,
+			environment,
+			acs,
+			identity,
+			partial: partial === true,
+		}),
+	);
 	const section = [
 		boundary,
-		`${reservationMarker}${JSON.stringify(outstanding)} -->`,
+		`${reservationMarker}${JSON.stringify(declarations)} -->`,
 		"Daily 现场 AC 见 [all-results.json](all-results.json)。",
 		"",
 		...Object.entries(counts).map(
@@ -398,6 +419,7 @@ function readSlotRequests(directory) {
 	const receipts = new Map();
 	const residuals = new Map();
 	const gaps = [];
+	const confirmedScopes = new Set();
 	const append = (map, key, value) => {
 		if (!map.has(key)) map.set(key, []);
 		map.get(key).push(value);
@@ -440,6 +462,19 @@ function readSlotRequests(directory) {
 						});
 					}
 					continue;
+				}
+				// A copied slot can still prove the summary's original directory before
+				// the receipt is assigned to the copy for conflict reconciliation.
+				if (request.slot === slot && filled(request.evidenceDir)) {
+					for (const gap of slotGaps) {
+						if (
+							accountsForGap(request, {
+								...gap,
+								evidenceDir: request.evidenceDir,
+							})
+						)
+							confirmedScopes.add(gap);
+					}
 				}
 				append(receipts, request.id, { ...request, slot, evidenceDir });
 			} else if (
@@ -494,7 +529,7 @@ function readSlotRequests(directory) {
 		);
 		receipts.set(id, [...mirrors, ...uncovered]);
 	}
-	return { receipts, gaps };
+	return { receipts, gaps: gaps.filter((gap) => !confirmedScopes.has(gap)) };
 }
 
 function requestHold(request, extras = {}) {
@@ -545,22 +580,38 @@ function unresolvedSlotGaps(days, { receipts, gaps }) {
 	return gaps.filter((gap) => {
 		if (!gap.id) return true;
 		const original = days.get(dateOf(gap.slot))?.activeVerifications?.[gap.id];
-		return ![original, ...(receipts.get(gap.id) ?? [])].some(
-			(request) =>
-				request &&
-				(!request.partial || gap.partial) &&
-				(active.includes(request.state) || hasTerminalProof(request)) &&
-				matchesGap(request, gap),
+		return ![original, ...(receipts.get(gap.id) ?? [])].some((request) =>
+			accountsForGap(request, gap),
 		);
 	});
 }
 
-function matchesGap(request, gap) {
-	if (request.slot !== gap.slot || request.evidenceDir !== gap.evidenceDir)
-		return false;
-	if (!gap.partial) return requestIdentity(request) === gap.identity;
+function accountsForGap(request, gap) {
 	return (
-		gap.acs.every((ac) => request.acs?.includes(ac)) &&
+		request &&
+		(!request.partial || gap.partial) &&
+		(active.includes(request.state) || hasTerminalProof(request)) &&
+		matchesGap(request, gap)
+	);
+}
+
+function matchesGap(request, gap) {
+	if (
+		request.id !== gap.id ||
+		request.issue !== gap.issue ||
+		request.environment !== gap.environment ||
+		request.slot !== gap.slot ||
+		request.evidenceDir !== gap.evidenceDir ||
+		!Array.isArray(request.acs) ||
+		!gap.acs.every((ac) => request.acs.includes(ac))
+	)
+		return false;
+	if (!gap.partial)
+		return (
+			request.acs.length === gap.acs.length &&
+			requestIdentity(request) === gap.identity
+		);
+	return (
 		requestIdentity({
 			...request,
 			acs: gap.acs,
