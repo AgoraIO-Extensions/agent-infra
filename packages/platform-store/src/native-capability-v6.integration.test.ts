@@ -196,8 +196,11 @@ function useCase(currentKey = keyBinding, modelConfigurationRevision = 1) {
 		transaction: store,
 	});
 	return {
-		admit: (input: PreparedInput, invocation = publicInvocation(input)) =>
-			internal.admit(input, invocation),
+		admit: (
+			input: PreparedInput,
+			invocation = publicInvocation(input),
+			commandDisplay?: { name: string; source: string },
+		) => internal.admit(input, invocation, commandDisplay),
 	};
 }
 beforeAll(async () => {
@@ -509,6 +512,48 @@ it("returns the original accepted operation after current Key/config and candida
 		),
 	).toEqual({ outcome: "replayed", plan: accepted.plan });
 	expect(await effects()).toEqual(before);
+});
+
+it("reads the command descriptor frozen at admission after a same-key retry", async () => {
+	const before = request();
+	const accepted = await useCase().admit(before, publicInvocation(before), {
+		name: "compact",
+		source: "codex",
+	});
+	if (accepted.outcome !== "accepted") throw new Error("Expected acceptance");
+	const retry = request("new-candidate");
+	expect(
+		await useCase().admit(retry, publicInvocation(retry, before.executionId), {
+			name: "review",
+			source: "opencode",
+		}),
+	).toMatchObject({ outcome: "replayed" });
+	const query = new PostgresConversationQueryV1({ databaseUrl });
+	const scope = { actorId: authority.actorId, channelId: authority.channelId };
+	try {
+		const detail = await query.getExecution(
+			scope,
+			before.conversationId,
+			before.executionId,
+		);
+		expect(detail?.execution.nativeInvocation).toEqual({
+			kind: "command",
+			name: "compact",
+			source: "codex",
+			version: before.capabilitySourceVersion,
+		});
+		expect(detail?.events).toEqual([]);
+		expect(
+			await query.getExecution(scope, before.conversationId, retry.executionId),
+		).toBeUndefined();
+		expect(await effects()).toMatchObject({
+			executions: 1,
+			outbox: 1,
+			idempotency: 1,
+		});
+	} finally {
+		await query.close();
+	}
 });
 
 it("persists a prepared operation before any transport Grant is created", async () => {

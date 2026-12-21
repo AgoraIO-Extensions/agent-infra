@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -521,7 +524,18 @@ esac
 				retainedTemplateReleases: ["fixture-retained"],
 			},
 		});
-	const diagnose = (command, code) => {
+	const kubeconfig = join(root, "kubeconfig");
+	const config = "synthetic-private-kubeconfig\n";
+	writeFileSync(kubeconfig, config, { mode: 0o600 });
+	const { dev, ino, ctimeNs: ctime } = lstatSync(kubeconfig, { bigint: true });
+	const identity = {
+		path: realpathSync(kubeconfig),
+		dev,
+		ino,
+		ctime,
+		digest: createHash("sha256").update(config).digest("hex"),
+	};
+	const diagnose = (command, code, bound = true) => {
 		const receipt = { helmCommit: head, steps: [] };
 		const context = {
 			diagnostics: { enabled: command === "deploy" },
@@ -534,12 +548,14 @@ esac
 			lane: { release: namespace, namespace, helmHistoryNamespace: namespace },
 			env: {
 				PATH: `${bin}:${process.env.PATH}`,
-				AGENT_INFRA_KUBECONFIG: join(root, "kubeconfig"),
+				KUBECONFIG: kubeconfig,
+				AGENT_INFRA_KUBECONFIG: kubeconfig,
 				AGENT_INFRA_CHART_DIR: join(root, "chart"),
 				AGENT_INFRA_RELEASE_FILE: join(root, "release.json"),
 				AGENT_INFRA_PUBLICATION_WORKER_VALUES_FILE: overlay,
 			},
 			selectedProductionRenderer: true,
+			...(bound && { productionKubeconfig: { path: kubeconfig, identity } }),
 			selectedWorkerCompanion: Buffer.from("fixture-companion"),
 			selectedRelease: selected,
 		};
@@ -562,13 +578,17 @@ esac
 				},
 			],
 		);
-		assert(!JSON.stringify(receipt).includes("private-marker.example"));
+		assert.doesNotMatch(
+			JSON.stringify(receipt),
+			/private-marker\.example|synthetic-private-kubeconfig/u,
+		);
 	};
 	for (const command of ["diff", "deploy"])
 		diagnose(command, "CACHE_GROUP_LIMIT_EXCEEDED");
 	useRetained();
 	for (const command of ["diff", "deploy"])
 		diagnose(command, "CHART_LINT_FAILED");
+	diagnose("deploy", "DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED", false);
 });
 
 test("production file aliases stay inside their own material and directory source trees", (t) => {

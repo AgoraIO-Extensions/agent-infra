@@ -67,7 +67,7 @@ describe("conversation capability lifecycle", () => {
 			"当前账号已无权使用所选命令或 Skill，请重新选择。内容没有降级为普通消息。",
 		);
 		expect(capabilityFailedNotice).toBe(
-			"所选版本加载失败。内容没有降级为普通消息。",
+			"本次调用失败。内容没有降级为普通消息。",
 		);
 	});
 

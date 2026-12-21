@@ -1,7 +1,11 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
-import type { WorkspaceRetentionStatusV1 } from "@agent-infra/contracts/pilot";
+import {
+	type NativeInvocationProjectionV1,
+	NativeInvocationProjectionV1Schema,
+	type WorkspaceRetentionStatusV1,
+} from "@agent-infra/contracts/pilot";
 import {
 	type NativeMetadataObjectScopeV1,
 	NativeMetadataObjectScopeV1Schema,
@@ -106,8 +110,10 @@ export interface ConversationQueryExecutionV1 {
 	};
 	readonly executionId: string;
 	readonly conversationId: string;
+	readonly agentId?: string;
 	readonly sourceMessageId: string | null;
 	readonly nativeSkill?: true;
+	readonly nativeInvocation?: NativeInvocationProjectionV1;
 	readonly status: string;
 	readonly createdAt: Date;
 	readonly updatedAt: Date;
@@ -377,8 +383,12 @@ interface ExecutionRow extends ExecutionFailureFactRowV1 {
 	readonly archive_state: unknown;
 	readonly execution_id: string;
 	readonly conversation_id: string;
+	readonly agent_id: string;
 	readonly source_message_id: string | null;
-	readonly native_skill: boolean;
+	readonly native_kind: NativeInvocationProjectionV1["kind"] | null;
+	readonly native_name: unknown;
+	readonly native_source: unknown;
+	readonly native_version: unknown;
 	readonly status: string;
 	readonly created_at: Date;
 	readonly updated_at: Date;
@@ -815,6 +825,10 @@ function message(row: MessageRow): ConversationQueryMessageV1 {
 }
 
 function execution(row: ExecutionRow): ConversationQueryExecutionV1 {
+	const nativeFields = NativeInvocationProjectionV1Schema.shape;
+	const name = nativeFields.name.safeParse(row.native_name);
+	const source = nativeFields.source.safeParse(row.native_source);
+	const version = nativeFields.version.safeParse(row.native_version);
 	const state =
 		row.archive_state == null
 			? undefined
@@ -832,9 +846,22 @@ function execution(row: ExecutionRow): ConversationQueryExecutionV1 {
 			: {}),
 		executionId: text(row.execution_id),
 		conversationId: text(row.conversation_id),
+		agentId: text(row.agent_id),
 		sourceMessageId:
 			row.source_message_id === null ? null : text(row.source_message_id),
-		...(row.native_skill ? { nativeSkill: true as const } : {}),
+		...(row.native_kind === "skill" && { nativeSkill: true as const }),
+		...(row.native_kind === null || row.native_kind === undefined
+			? {}
+			: {
+					nativeInvocation: {
+						kind: row.native_kind,
+						...(name.success && name.data ? { name: name.data } : {}),
+						...(source.success && source.data ? { source: source.data } : {}),
+						...(version.success && version.data
+							? { version: version.data }
+							: {}),
+					},
+				}),
 		status: text(row.status, 64),
 		createdAt: timestamp(row.created_at),
 		updatedAt: timestamp(row.updated_at),
@@ -1003,7 +1030,7 @@ async function readExecutions(
 	upperEventCursor?: number,
 ): Promise<ConversationQueryExecutionV1[]> {
 	const rows = await run(database<ExecutionRow[]>`
-		select e.execution_id, e.conversation_id, e.status, e.created_at, e.updated_at,
+		select e.execution_id, e.conversation_id, e.agent_id, e.status, e.created_at, e.updated_at,
 			e.task_wait_order::text as task_wait_order,
 			(
 				select o.payload ->> 'messageId'
@@ -1018,16 +1045,18 @@ async function readExecutions(
 				order by o.created_at, o.id
 				limit 1
 			) as source_message_id,
-			exists (
-				select 1
-				from platform.outbox_items invoke
-				where invoke.id = 'conversation:native-capability:' || e.execution_id
-					and invoke.scope_type = 'conversation'
-					and invoke.scope_id = e.conversation_id
-					and invoke.operation = 'conversation.native-capability.invoke.v1'
-					and invoke.payload ->> 'executionId' = e.execution_id
-					and invoke.payload ->> 'capabilityKind' = 'skill'
-			) as native_skill,
+			case
+				when invoke.operation = 'conversation.native-capability.invoke.v2' then 'command'
+				when invoke.payload ->> 'capabilityKind' in ('skill', 'command') then invoke.payload ->> 'capabilityKind'
+				when invoke.id is not null or exists (
+					select 1 from platform.conversation_audit_events a
+					where a.conversation_id = e.conversation_id and a.execution_id = e.execution_id
+						and a.agent_id = e.agent_id and a.actor_id = e.actor_id
+						and a.action = 'conversation.native_capability.accepted'
+				) then 'unknown'
+			end as native_kind,
+			admitted.name as native_name, admitted.source as native_source,
+			invoke.payload ->> 'capabilitySourceVersion' as native_version,
 			(
 				select a.trace_id
 				from platform.conversation_audit_events a
@@ -1079,6 +1108,40 @@ async function readExecutions(
 		join platform.conversations c on c.id = e.conversation_id
 			and c.agent_id = e.agent_id and c.actor_id = e.actor_id
 			and c.channel_id = e.channel_id and c.principal_type = e.principal_type
+		left join platform.outbox_items invoke on invoke.id = 'conversation:native-capability:' || e.execution_id
+			and invoke.scope_type = 'conversation' and invoke.scope_id = e.conversation_id
+			and invoke.operation in ('conversation.native-capability.invoke.v1', 'conversation.native-capability.invoke.v2')
+			and invoke.payload ->> 'executionId' = e.execution_id and invoke.payload ->> 'conversationId' = e.conversation_id
+			and invoke.payload ->> 'agentId' = e.agent_id and invoke.payload ->> 'actorId' = e.actor_id
+			and invoke.payload ->> 'channelId' = e.channel_id and invoke.payload ->> 'turnId' = e.turn_id
+			and invoke.payload ->> 'sessionGeneration' = e.session_generation::text
+		left join lateral (
+			select
+				min(case when invoke.operation = 'conversation.native-capability.invoke.v1'
+					then i.result #>> '{plan,capability,name}' else i.result #>> '{commandDisplay,name}' end) as name,
+				min(case when invoke.operation = 'conversation.native-capability.invoke.v1'
+					then i.result #>> '{plan,capability,source,name}' else i.result #>> '{commandDisplay,source}' end) as source
+			from platform.idempotency_records i
+			where invoke.id is not null and i.scope_type = 'conversation'
+				and i.scope_id = e.conversation_id and i.actor_id = e.actor_id and i.status = 'completed'
+				and i.result #>> '{plan,executionId}' = e.execution_id and i.result #>> '{plan,conversationId}' = e.conversation_id
+				and i.result #>> '{plan,agentId}' = e.agent_id and i.result #>> '{plan,actorId}' = e.actor_id
+				and i.result #>> '{plan,channelId}' = e.channel_id and i.result #>> '{plan,turnId}' = e.turn_id
+				and i.result #>> '{plan,outbox,id}' = invoke.id
+				and (
+					(invoke.operation = 'conversation.native-capability.invoke.v1'
+						and i.command_type = 'native-capability.invoke'
+						and i.result #>> '{plan,capability,id}' = invoke.payload ->> 'capabilityId'
+						and i.result #>> '{plan,capability,kind}' = invoke.payload ->> 'capabilityKind'
+						and i.result #>> '{plan,capability,directoryRevision}' = invoke.payload ->> 'directoryRevision'
+						and i.result #>> '{plan,capability,source,version}' = invoke.payload ->> 'capabilitySourceVersion')
+					or (invoke.operation = 'conversation.native-capability.invoke.v2'
+						and i.command_type = 'native-capability.invoke.v2'
+						and i.idempotency_key = invoke.payload ->> 'idempotencyKey'
+						and i.result #>> '{plan,operationDigest}' = invoke.payload ->> 'operationDigest')
+				)
+			having count(*) = 1
+		) admitted on true
 		where e.conversation_id = ${conversationId}
 			and (${executionId ?? null}::text is null or e.execution_id = ${executionId ?? null})
 		order by e.created_at, e.execution_id

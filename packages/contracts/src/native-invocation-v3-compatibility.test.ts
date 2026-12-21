@@ -69,7 +69,20 @@ it("permits only the V3 addition and still rejects changes to authority, old var
 			mutation(current);
 			expect(await compare(current)).toBe(1);
 		}
+		const lookup =
+			"/api/v2/conversations/{conversationId}/native-capability/lookup";
+		const lookupSchema = (document: typeof artifact) =>
+			document.paths[lookup].post.requestBody.content["application/json"];
+		const v3Only = structuredClone(artifact);
+		lookupSchema(v3Only).schema = lookupSchema(artifact).schema.anyOf[2];
+		await writeFile(before, JSON.stringify(v3Only));
+		expect(await compare(artifact)).toBe(0);
+		const unauthenticated = structuredClone(artifact);
+		unauthenticated.paths[lookup].post.security = [];
+		expect(await compare(unauthenticated)).toBe(1);
+		await writeFile(before, JSON.stringify(artifact));
+		expect(await compare(v3Only)).toBe(1);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
-}, 30_000);
+}, 60_000);

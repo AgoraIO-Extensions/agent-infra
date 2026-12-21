@@ -515,7 +515,7 @@ function fields(object: unknown, keys: string[]): asserts object is Record<strin
 		Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key)), "PREVIEW_INSTALLED_RELEASE_INVALID");
 }
 
-export function installedManifestImages(manifests: unknown, sourceSha: string, skipIncomplete = false) {
+export function installedManifestImages(manifests: unknown, sourceSha: string, skipIncomplete = false, publishedPrefix = prefix.slice(0, -1)) {
 	if (skipIncomplete && Object.entries(manifestKeys).some(([group, roles]) => {
 		const manifest = (manifests as Record<string, any>)?.[group];
 		return !manifest || ["schemaVersion", "commitSha", "platform"].some(key => manifest[key] === undefined) ||
@@ -533,7 +533,7 @@ export function installedManifestImages(manifests: unknown, sourceSha: string, s
 		for (const [role, imageName] of Object.entries(keys)) {
 			const image = images[role];
 			fields(image, ["repository", "digest"]);
-			assert(image.repository === prefix + imageName && typeof image.digest === "string" &&
+			assert(image.repository === publishedPrefix + "/" + imageName && typeof image.digest === "string" &&
 				digest.test(image.digest), "PREVIEW_INSTALLED_RELEASE_INVALID");
 			result.push({ name: imageName, digest: image.digest });
 		}

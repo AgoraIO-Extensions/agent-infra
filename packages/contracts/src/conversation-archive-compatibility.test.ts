@@ -83,6 +83,22 @@ it("admits only the pinned negotiated archive and checkpoint additions and prese
 		).toContain("grantId");
 		for (const mutate of [
 			(v: typeof after) => {
+				v.components.schemas.ConversationDetailProjectionV2.required.push(
+					"nativeInvocations",
+				);
+			},
+			(v: typeof after) => {
+				delete v.components.schemas.ExecutionDetailProjectionV2.oneOf[0]
+					.properties.skillLoad;
+			},
+			(v: typeof after) => {
+				const operation = v.paths["/api/v2/conversations/{conversationId}"].get;
+				operation.parameters = operation.parameters.filter(
+					(parameter: { name: string }) =>
+						parameter.name !== "x-platform-native-invocation",
+				);
+			},
+			(v: typeof after) => {
 				delete v.components.schemas.ExecutionDetailProjectionV2.oneOf[0]
 					.properties.archive;
 			},

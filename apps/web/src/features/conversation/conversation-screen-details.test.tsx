@@ -288,13 +288,50 @@ describe("execution details dialog", () => {
 
 	it.each([
 		[[modelFact, connectionFact("verified")], [], "已调用 1 次 · 已核实"],
-		[[modelFact, connectionFact("unverified")], [], "已调用 1 次 · 待核实"],
+		[
+			[modelFact, connectionFact("unverified")],
+			[],
+			"已记录 1 次尝试 · 发送待核实",
+		],
 		[[modelFact], [], "未调用"],
 		[[], [], "未采集"],
 	])("summarises Connection calls", (events, processSummary, expected) => {
 		expect(executionConnectionSummary(detail({ events, processSummary }))).toBe(
 			expected,
 		);
+	});
+
+	it("keeps an earlier verified call across stale replay and counts an intent only as an attempt", async () => {
+		vi.stubGlobal("navigator", {
+			...navigator,
+			clipboard: { writeText: vi.fn() },
+		});
+		const intent = (sequence: number, operationRef: string) =>
+			operation(sequence, {
+				kind: "tool",
+				operationRef,
+				attemptRef: "attempt-tool",
+				phase: "intent",
+				toolId: "github.issues_read",
+				connection: {
+					verification: "unverified",
+					serviceRef: "service-1",
+					reason: "authorization_unavailable",
+				},
+			});
+		const old = intent(1, "operation-tool");
+		renderDetails(
+			detail({
+				events: [old, connectionFact("verified"), intent(3, "next"), old],
+			}),
+		);
+		const dialog = await screen.findByRole("dialog", { name: "执行详情" });
+		expect(dialog.textContent).toContain(
+			"已调用 1 次 · 已核实，另有 1 次尝试 · 发送待核实",
+		);
+		expect(
+			within(dialog).getByRole("button", { name: "复制 调用关联" }),
+		).toBeTruthy();
 	});
 
 	it("falls back to the model call summary and then to not collected", () => {

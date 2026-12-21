@@ -2478,7 +2478,7 @@ describe("reasoning-heavy Conversation windows (#3068)", () => {
 		await client`delete from platform.conversation_messages where execution_id = ${skill}`;
 		await client`update platform.outbox_items
 			set id=${`conversation:native-capability:${skill}`}, operation='conversation.native-capability.invoke.v1',
-				payload=(payload - 'messageId') || '{"capabilityKind":"skill"}'::jsonb
+				payload=(payload - 'messageId') || '{"capabilityKind":"skill","agentId":"reasoning-agent","actorId":"reasoning-actor","channelId":"web"}'::jsonb
 			where id=${`outbox-${skill}`}`;
 		const reader = platformReader();
 		try {

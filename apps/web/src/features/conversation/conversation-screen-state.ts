@@ -251,6 +251,16 @@ export function currentExecution(
 			statuses.set(message.executionId, message.status);
 		}
 	}
+	for (const invocation of history?.nativeInvocations ?? []) {
+		const { executionId, status } = invocation;
+		if (
+			(isTerminal(status) && !isTerminal(eventStatuses.get(executionId))) ||
+			!statuses.has(executionId)
+		) {
+			persistedStatuses.add(executionId);
+			statuses.set(executionId, status);
+		}
+	}
 	// A new receipt remains authoritative until its persisted execution status is
 	// observed. After a reload, reconstruct that pending state from the latest
 	// submitted user message so an older active event cannot take over.

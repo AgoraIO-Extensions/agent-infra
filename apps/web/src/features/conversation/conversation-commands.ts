@@ -78,6 +78,7 @@ export type ConversationCommandResult =
 			kind: "native-accepted";
 			executionId: string;
 			capabilityId: string;
+			capabilityKind?: "skill" | "command";
 			outcome: "accepted" | "replayed";
 	  }
 	| {
@@ -198,19 +199,29 @@ export async function performConversationCommand(
 				| {
 						outcome?: string;
 						reason?: string;
-						result?: { executionId?: string; capabilityId?: string };
+						result?: {
+							executionId?: string;
+							capabilityId?: string;
+							capabilityKind?: unknown;
+							conversationId?: string;
+						};
 				  }
 				| undefined;
 			if (
 				response.response?.status === (lookupOnly ? 200 : 202) &&
 				(payload?.outcome === "accepted" || payload?.outcome === "replayed") &&
 				typeof payload.result?.executionId === "string" &&
-				typeof payload.result.capabilityId === "string"
+				typeof payload.result.capabilityId === "string" &&
+				payload.result.conversationId === target.conversationId
 			)
 				return {
 					kind: "native-accepted",
 					executionId: payload.result.executionId,
 					capabilityId: payload.result.capabilityId,
+					...(payload.result.capabilityKind === "command" ||
+					payload.result.capabilityKind === "skill"
+						? { capabilityKind: payload.result.capabilityKind }
+						: {}),
 					outcome: payload.outcome,
 				};
 			const keyFailure = failure(
