@@ -121,6 +121,27 @@ function marker(slot) {
 const requestRecordType = "daily-verifier-reservation";
 const recoveredRecordType = "daily-verifier-recovered-result";
 const closed = (state) => ["completed", "not-started"].includes(state);
+const hasTerminalProof = (request) =>
+	closed(request.state) &&
+	request.terminalProof?.state === request.state &&
+	filled(request.reference) &&
+	request.terminalProof.reference === request.reference &&
+	filled(request.receipt) &&
+	request.terminalProof.receipt === request.receipt &&
+	(request.state === "not-started" ||
+		(Array.isArray(request.outcomes) &&
+			request.outcomes.length === request.acs?.length));
+
+function terminalConflict(day, slot) {
+	return (
+		day &&
+		slot &&
+		closed(day.state) &&
+		(!hasTerminalProof(day) ||
+			!hasTerminalProof(slot) ||
+			day.receipt !== slot.receipt)
+	);
+}
 
 function saveSlot(
 	files,
@@ -215,6 +236,7 @@ function requestIdentity(request) {
 		sourceSha,
 		revision,
 		version,
+		versionFromSha,
 		source,
 		slot,
 		evidenceDir,
@@ -228,6 +250,7 @@ function requestIdentity(request) {
 		sourceSha,
 		revision,
 		version,
+		versionFromSha,
 		source,
 		slot,
 		evidenceDir,
@@ -278,27 +301,39 @@ function readSlotRequests(directory, days) {
 	return requests;
 }
 
-function orphanHolds(days, requests) {
-	return [...requests.values()]
-		.filter(
-			(request) =>
-				!days.get(dateOf(request.slot))?.activeVerifications?.[request.id] &&
-				!closed(request.state),
-		)
-		.map((request) => ({
-			date: dateOf(request.slot),
-			field: "activeVerifications",
-			key: request.id,
-			issue: request.issue,
-			acs: request.acs,
-			environment: request.environment,
-			state: request.state,
-			slot: request.slot,
-			evidenceDir: request.evidenceDir,
-			sent: request.sent === true,
-			signatures: request.signatures,
-			orphan: true,
-		}));
+function slotHolds(days, requests) {
+	return [...requests.values()].flatMap((request) => {
+		const original = days.get(dateOf(request.slot))?.activeVerifications?.[
+			request.id
+		];
+		const conflict = terminalConflict(original, request);
+		if (!conflict && (original || hasTerminalProof(request))) return [];
+		return [
+			{
+				date: dateOf(request.slot),
+				field: "activeVerifications",
+				key: request.id,
+				issue: request.issue,
+				acs: request.acs,
+				environment: request.environment,
+				state: conflict ? "unknown" : request.state,
+				slot: request.slot,
+				evidenceDir: request.evidenceDir,
+				sent: request.sent === true,
+				signatures: request.signatures,
+				orphan: !original,
+				conflict: Boolean(conflict),
+			},
+		];
+	});
+}
+
+function helmRevision(value) {
+	if (typeof value !== "number" && typeof value !== "string") return null;
+	const revision = String(value);
+	return /^[1-9]\d*$/.test(revision) && Number.isSafeInteger(Number(revision))
+		? revision
+		: null;
 }
 
 function validateItems(items) {
@@ -313,11 +348,14 @@ function validateItems(items) {
 
 function readiness(snapshot, item, observedAt) {
 	const env = snapshot.environments?.[item.environment];
+	const revision = helmRevision(env?.revision);
+	const versionFromSha = item.environment === "p1" && env?.version == null;
+	const version = versionFromSha ? env?.sourceSha : env?.version;
 	if (
 		!record(env) ||
-		!filled(env.version) ||
+		!filled(version) ||
 		!filled(env.source) ||
-		!filled(env.revision) ||
+		!revision ||
 		!shaPattern.test(env.sourceSha ?? "") ||
 		!filled(item.requirement) ||
 		!Array.isArray(item.commits) ||
@@ -362,10 +400,11 @@ function readiness(snapshot, item, observedAt) {
 		).values(),
 	].sort(compare);
 	const deployment = {
-		version: env.version,
+		version,
+		versionFromSha,
 		source: env.source,
 		sourceSha: env.sourceSha,
-		revision: env.revision,
+		revision,
 	};
 	return {
 		state,
@@ -389,6 +428,7 @@ function evidenceFingerprint(row) {
 		slot: row.slot,
 		result: row.result,
 		version: row.version,
+		versionFromSha: row.versionFromSha,
 		source: row.source,
 		sourceSha: row.sourceSha,
 		revision: row.revision,
@@ -399,10 +439,11 @@ function evidenceFingerprint(row) {
 	});
 }
 
-function readOrigin(root, prior, item, signature, observedAt) {
+function readOrigin(root, prior, item, signature, observedAt, day) {
 	if (!signature || prior?.signature !== signature || !prior.origin)
 		return undefined;
 	const { slot, directory, id, proof, recovered } = prior.origin;
+	if (typeof slot !== "string" || dateOf(slot) !== day) return undefined;
 	try {
 		const files = openSlot(root, slot, directory);
 		if (files.summary.split(marker(slot)).length !== 3) return undefined;
@@ -491,8 +532,7 @@ function collectHolds(days) {
 							(value.noRepeat === true || value.allAccepted === true)))
 				)
 					continue;
-				if (modern && ["completed", "not-started"].includes(value.state))
-					continue;
+				if (modern && hasTerminalProof(value)) continue;
 				if (
 					!modern &&
 					["completed", "not-started"].includes(
@@ -587,12 +627,40 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	);
 	const date = match?.[0] ?? dateOf(slotRequest.slot);
 	const day = days.get(date) ?? { date };
-	const request = match ? day.activeVerifications[id] : slotRequest;
+	const dayRequest = day.activeVerifications?.[id];
+	const conflict = terminalConflict(dayRequest, slotRequest);
+	const receipt = fingerprint(input);
+	const conflictingNewReceipt =
+		dayRequest &&
+		!closed(dayRequest.state) &&
+		slotRequest &&
+		hasTerminalProof(slotRequest) &&
+		slotRequest.receipt !== receipt;
+	const needsReconciliation =
+		conflict ||
+		conflictingNewReceipt ||
+		!dayRequest ||
+		(closed(dayRequest.state) && !hasTerminalProof(dayRequest));
+	requireValue(
+		!needsReconciliation || input.reconcile === true,
+		"Reconcile the original reservation receipts before release",
+	);
+	const request =
+		conflict && !closed(slotRequest.state)
+			? slotRequest
+			: (dayRequest ?? slotRequest);
 	day.activeVerifications ??= {};
 	day.activeVerifications[id] = request;
-	const receipt = fingerprint(input);
-	if (request.receipt === receipt) return { state: request.state, id };
-	requireValue(active.includes(request.state), "Dispatch already reconciled");
+	if (
+		request.receipt === receipt &&
+		request.state === input.state &&
+		!needsReconciliation
+	)
+		return { state: request.state, id };
+	requireValue(
+		active.includes(request.state) || needsReconciliation,
+		"Dispatch already reconciled",
+	);
 	const files = openSlot(root, request.slot, request.evidenceDir);
 	const signatures = request.signatures;
 	const originalRows = files.rows.filter(
@@ -632,8 +700,9 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 				terminal.includes(outcome.result) &&
 					filled(outcome.evidenceSource) &&
 					outcome.sourceSha === request.sourceSha &&
-					outcome.revision === request.revision &&
-					outcome.version === request.version &&
+					helmRevision(outcome.revision) === helmRevision(request.revision) &&
+					(outcome.version === request.version ||
+						(request.versionFromSha === true && outcome.version === null)) &&
 					outcome.source === request.source &&
 					(!outcome.validUntil || Number.isFinite(instant(outcome.validUntil))),
 				"Unverified or mismatched verifier result; reconcile the actual run before retrying",
@@ -652,6 +721,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 				revision: request.revision,
 				source: request.source,
 				version: request.version,
+				versionFromSha: request.versionFromSha,
 				result: outcome.result,
 				evidenceSource: outcome.evidenceSource,
 				validUntil: outcome.validUntil ?? null,
@@ -683,11 +753,36 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			});
 		}
 	}
-	if (input.state === "completed") request.outcomes = input.results;
+	if (input.state === "completed") {
+		request.outcomes = input.results.map(
+			({
+				ac,
+				result,
+				sourceSha,
+				revision,
+				version,
+				source,
+				evidenceSource,
+				validUntil,
+			}) => ({
+				ac,
+				result,
+				sourceSha,
+				revision,
+				version,
+				source,
+				evidenceSource,
+				validUntil,
+			}),
+		);
+	}
 	Object.assign(request, {
 		state: input.state,
 		reference: input.reference,
 		receipt,
+		terminalProof: closed(input.state)
+			? { state: input.state, reference: input.reference, receipt }
+			: null,
 		sent:
 			request.sent === true || ["accepted", "completed"].includes(input.state),
 	});
@@ -748,7 +843,14 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 			? data.acceptanceSelection
 			: undefined;
 	const previous = selection?.items ?? {};
-	const holds = [...collectHolds(days), ...orphanHolds(days, slotRequests)];
+	const holds = [
+		...new Map(
+			[...collectHolds(days), ...slotHolds(days, slotRequests)].map((hold) => [
+				`${hold.date}/${hold.field}/${hold.key}`,
+				hold,
+			]),
+		).values(),
+	];
 	if (
 		snapshot.complete !== true ||
 		[...days].some(([other]) => other > day) ||
@@ -797,8 +899,21 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 			selection: null,
 		};
 		items[key] = entry;
-		const hold = holds.find((value) => matches(item, value));
-		const origin = readOrigin(root, previous[key], item, signature, observedAt);
+		const original = readOrigin(
+			root,
+			previous[key],
+			item,
+			signature,
+			observedAt,
+			day,
+		);
+		const sameRequestPending = holds.find(
+			(hold) =>
+				hold.key === original?.selection?.requestId && matches(item, hold),
+		);
+		const hold =
+			sameRequestPending ?? holds.find((value) => matches(item, value));
+		const origin = sameRequestPending ? undefined : original;
 		if (hold && !observations.includes(state) && !origin) {
 			const sameWake = hold.slot === slot && hold.evidenceDir === files.name;
 			const selection =
@@ -860,7 +975,17 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 			environment === "production" || (!environment && !issue),
 	);
 	for (const rows of eligible.values()) {
-		const [{ issue, environment, sourceSha, revision, version, source }] = rows;
+		const [
+			{
+				issue,
+				environment,
+				sourceSha,
+				revision,
+				version,
+				versionFromSha,
+				source,
+			},
+		] = rows;
 		if (environment === "production" && productionBusy) continue;
 		if (environment === "production") productionBusy = true;
 		const id = randomUUID();
@@ -871,6 +996,7 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 			sourceSha,
 			revision,
 			version,
+			versionFromSha,
 			source,
 			slot,
 			evidenceDir: files.name,

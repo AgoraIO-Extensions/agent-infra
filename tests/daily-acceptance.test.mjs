@@ -611,3 +611,136 @@ test("ordinary backfill keeps the reservation when its exact slot rows are missi
 		});
 	}
 });
+
+test("realistic p1 and production deployment receipt shapes remain eligible", (t) => {
+	const { invoke } = fixture(t);
+	const slot = "2026-01-02-10";
+	const items = [ac(57, 1, "p1"), ac(58, 1, "production")];
+	const input = snapshot("2026-01-02T02:05:00Z", items, {
+		environments: {
+			p1: { ...version, version: null, revision: 17 },
+			production: { ...version, revision: 17 },
+		},
+	});
+	const { dispatch } = invoke("select", slot, input);
+	assert.equal(dispatch.length, 2);
+	const p1 = dispatch.find((request) => request.environment === "p1");
+	assert.equal(p1.version, p1.sourceSha);
+	invoke("record", p1.id, report(p1, "pass", { version: null, revision: 17 }));
+	const production = dispatch.find(
+		(request) => request.environment === "production",
+	);
+	invoke("record", production.id, report(production, "pass", { revision: 17 }));
+	const bad = snapshot("2026-01-03T02:05:00Z", items, {
+		environments: { production: { ...version, version: null, revision: 17 } },
+	});
+	const invalid = invoke("select", "2026-01-03-10", bad);
+	assert.equal(
+		invalid.results.find((row) => row.environment === "production").result,
+		"unknown",
+	);
+});
+
+test("a copied acceptance index cannot extend evidence reuse into the next Beijing date", (t) => {
+	const { invoke, read, write } = fixture(t);
+	const item = ac(59, 1, "p1");
+	const used = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	invoke("record", used.dispatch[0].id, report(used.dispatch[0]));
+	write("daily/orca/2026-01-03.json", {
+		date: "2026-01-03",
+		acceptanceSelection: read("daily/orca/2026-01-02.json").acceptanceSelection,
+	});
+	const next = invoke(
+		"select",
+		"2026-01-03-10",
+		snapshot("2026-01-03T02:05:00Z", [item]),
+	);
+	assert.equal(next.dispatch.length, 1);
+	assert.equal(next.results[0].reusedFrom, null);
+});
+
+test("a day-only terminal marker cannot release a request contradicted by the surviving slot", (t) => {
+	const { invoke, read, write, reject } = fixture(t);
+	const item = ac(60, 1, "p1");
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	const [request] = first.dispatch;
+	invoke("record", request.id, {
+		state: "unknown",
+		reference: "synthetic-accept:unknown",
+	});
+	const file = "daily/orca/2026-01-02.json";
+	const day = read(file);
+	day.activeVerifications[request.id].state = "completed";
+	write(file, day);
+	const next = snapshot("2026-01-02T03:05:00Z", [item]);
+	assert.deepEqual(invoke("select", "2026-01-02-11", next).dispatch, []);
+	reject("record", request.id, report(request), /reconcile/i);
+	invoke("record", request.id, { ...report(request), reconcile: true });
+	const resumed = invoke("select", "2026-01-02-11", next);
+	assert.deepEqual(resumed.dispatch, []);
+	assert.equal(resumed.results[0].result, "pass");
+});
+
+test("p1 retains a named deployed version and only accepts null for a SHA-derived version", (t) => {
+	const { invoke, reject } = fixture(t);
+	const item = ac(61, 1, "p1");
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	const [request] = first.dispatch;
+	assert.equal(request.version, "1.2.3");
+	reject(
+		"record",
+		request.id,
+		report(request, "pass", { version: null }),
+		/mismatched/,
+	);
+	invoke("record", request.id, report(request));
+	const next = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [item], {
+			environments: { p1: { ...version, version: "1.2.4" } },
+		}),
+	);
+	assert.equal(next.dispatch.length, 1);
+	assert.equal(next.dispatch[0].version, "1.2.4");
+	assert.equal(next.results[0].reusedFrom, null);
+});
+
+test("a reopened request suppresses its own reused pass while its slot remains terminal", (t) => {
+	const { invoke, read, write } = fixture(t);
+	const item = ac(62, 1, "p1");
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	const [request] = first.dispatch;
+	const receipt = report(request);
+	invoke("record", request.id, receipt);
+	const file = "daily/orca/2026-01-02.json";
+	const day = read(file);
+	day.activeVerifications[request.id].state = "unknown";
+	write(file, day);
+	const next = snapshot("2026-01-02T03:05:00Z", [item]);
+	const unresolved = invoke("select", "2026-01-02-11", next);
+	assert.deepEqual(unresolved.dispatch, []);
+	assert.equal(unresolved.results[0].result, "in-flight");
+	assert.equal(unresolved.results[0].reusedFrom, null);
+	invoke("record", request.id, receipt);
+	assert.equal(
+		invoke("select", "2026-01-02-11", next).results[0].result,
+		"pass",
+	);
+});

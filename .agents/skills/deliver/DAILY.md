@@ -104,10 +104,14 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 | --- | --- |
 | `observedAt`、`evidenceDir` | 本轮证据核对时间与该时段目录。目录相对状态根为 `daily/orca/YYYY-MM-DD-HH-<时段会话标识>`，也可用其绝对路径。 |
 | `complete` | 只有待验 Issue、AC、子项和交付 PR 分页完整时才用 `true`，包括已确认的空清单。任一清单读取失败保留已知项并写 `false`。 |
-| `environments.production`、`environments.p1` | `state` 为 `ready`、`not-ready`、`paused` 或 `unknown`，已核实的运行身份写完整 `sourceSha`、字符串 `version`、字符串 `revision` 和脱敏 `source`（稳定的原回执来源及实际安装标识）。 |
+| `environments.production`、`environments.p1` | `state` 为 `ready`、`not-ready`、`paused` 或 `unknown`，已核实的运行身份写完整 `sourceSha`、正整数或十进制字符串 `revision`，以及脱敏 `source`（稳定的原回执来源及实际安装标识）。生产必须写具名 `version`。p1 有具名版本时写实际值，没有时写 `null`，用完整 `sourceSha` 标识版本。 |
 | `items[]` | 每条写整数 `issue`、整数 `ac`、`environment`、不含勾选及签收附注的原 AC 要求 `requirement`。写全 `commits`，元素为 `{repository, sha}`。无交付时用空数组，明确的版本要求仍保留在 `requirement`。 |
 | `items[].state` | `ready`、`not-deployed`、`not-ready`、`waiting-user`、`paused` 或 `unknown`。部署不包含提交时保留祖先关系或回执依据，阻塞须写当前证据。 |
 | `items[].evidence[]` | 每条相关前置、阻塞、暂停及可复查证据用 `{id, value, reference, expiresAt?}`。用稳定的事实标识、结论、原来源和实际到期，环境级阻塞也附到受影响的 AC。经回读确认无相关前置时用空数组。 |
+
+例如 p1 的合成实际运行身份是
+`{state:"ready", sourceSha:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", revision:17, version:null, source:"fixture-installation"}`。
+生产回读用同样的 revision 格式，并提供实际版本号。
 
 无关队列项、采集时间、会话标识及数组排序不写入单项证据。对未就绪项，每轮从原来源复查阻塞事实，用原引用或明确变化的新引用。
 读取失败、过期证据未补齐或无法确认原副作用时写 `unknown`，保留前次原件。临时路径和会话标识只用于定位记录。
@@ -120,10 +124,10 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 
 收到同一派单的完整结果后，用 `record` 交 `{state:"completed", reference, results}`。
 `results` 对每个预留 AC 写 `ac`、实际 `sourceSha`、`revision`、`version`、`source`、`evidenceSource`、`result`
-（`pass`、`fail`、`not-deployed`、`not-ready` 或 `waiting-user`）及已知 `validUntil`。
+（`pass`、`fail`、`not-deployed`、`not-ready` 或 `waiting-user`）及已知 `validUntil`。p1 原回执无具名版本时，回填可保留 `version:null`。
 证据缺项、版本不符或先前业务副作用尚未核实，先把请求留在未知状态；仅当实际结果已对账才标为完成。
 原验收 Agent 明确证实所选版本变更且未做验收时，按未启动证据续做。回填旧时段不会覆盖新时段的输入。
-日记录缺失但时段预留仍在，或者回填发现原时段逐项结果缺失或与预留不符时，核对原派单、验收回执及副作用后，
+日记录缺失、日记录与时段回执有冲突，或者原时段逐项结果缺失或与预留不符时，核对原派单、验收回执及副作用后，
 用对应编号执行 `record`，在同一份原始回执输入中加 `"reconcile":true`。
 对账确认完成时须提交原预留的全部逐项结果，入口把无法直接回填的证据附在原请求上并单独存档。
 
