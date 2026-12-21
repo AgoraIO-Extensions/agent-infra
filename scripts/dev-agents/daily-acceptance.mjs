@@ -830,11 +830,11 @@ function acceptanceIndex(day, observedAt) {
 	const previousAt = Number.isFinite(prior?.observedAt) ? prior.observedAt : 0;
 	const index = {
 		version: 1,
-		recoveredOnly: true,
 		items: {},
 		...prior,
 		observedAt: Math.max(previousAt, observedAt),
 	};
+	if (!record(prior?.items)) index.recoveredOnly = true;
 	day.acceptanceSelection = index;
 	return index;
 }

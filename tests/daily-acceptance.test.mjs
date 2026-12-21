@@ -1129,7 +1129,7 @@ test("an earlier reported reservation time cannot make an expired proof valid du
 });
 
 test("direct backfill after losing the day record restores reusable results from the original reservation", (t) => {
-	const { invoke, remove } = fixture(t);
+	const { invoke, read, remove } = fixture(t);
 	const item = ac(81, 1, "p1");
 	const [request] = invoke(
 		"select",
@@ -1142,6 +1142,10 @@ test("direct backfill after losing the day record restores reusable results from
 	});
 	remove("daily/orca/2026-01-02.json");
 	invoke("record", request.id, { ...report(request), reconcile: true });
+	assert.equal(
+		read("daily/orca/2026-01-02.json").acceptanceSelection.recoveredOnly,
+		true,
+	);
 	const later = invoke(
 		"select",
 		"2026-01-02-11",
@@ -1595,4 +1599,65 @@ test("a recovered no-start receipt keeps the verified observation newer than an 
 	assert.equal(stale.status, "incomplete");
 	assert.deepEqual(stale.dispatch, []);
 	assert.equal(invoke("select", "2026-01-02-11", observed).dispatch.length, 1);
+});
+
+test("a late verifier receipt does not reintroduce an AC removed by a complete inventory", (t) => {
+	const { invoke, read } = fixture(t);
+	const item = ac(91, 1, "p1");
+	const [request] = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	).dispatch;
+	invoke("record", request.id, {
+		state: "accepted",
+		reference: "synthetic:accepted",
+	});
+	invoke("select", "2026-01-02-11", snapshot("2026-01-02T03:05:00Z", []));
+	invoke("record", request.id, report(request));
+	const day = read("daily/orca/2026-01-02.json");
+	assert.deepEqual(day.acceptanceSelection.items, {});
+	assert.ok(!day.acceptanceSelection.recoveredOnly);
+	assert.equal(
+		day.acceptanceSelection.observedAt,
+		Date.parse("2026-01-02T03:05:00Z"),
+	);
+	invoke(
+		"select",
+		"2026-01-02-12",
+		snapshot("2026-01-02T04:05:00Z", [item], { complete: false }),
+	);
+	const readded = invoke(
+		"select",
+		"2026-01-02-13",
+		snapshot("2026-01-02T05:05:00Z", [item]),
+	);
+	assert.equal(readded.dispatch.length, 1);
+	assert.equal(readded.results[0].reusedFrom, null);
+});
+
+test("recording a result after a full daily inventory does not revive omitted prior-day work on a partial read", (t) => {
+	const { invoke } = fixture(t);
+	const yesterday = ac(92, 1, "p1");
+	const today = ac(93, 1, "p1");
+	invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [yesterday], { complete: false }),
+	);
+	const [request] = invoke(
+		"select",
+		"2026-01-03-10",
+		snapshot("2026-01-03T02:05:00Z", [today]),
+	).dispatch;
+	invoke("record", request.id, report(request));
+	const partial = invoke(
+		"select",
+		"2026-01-03-11",
+		snapshot("2026-01-03T03:05:00Z", [], { complete: false }),
+	);
+	assert.deepEqual(
+		partial.results.map(({ issue }) => issue),
+		[93],
+	);
 });
