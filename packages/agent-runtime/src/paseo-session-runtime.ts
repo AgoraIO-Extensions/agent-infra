@@ -305,12 +305,13 @@ export function openPaseoSessionDriver(
 					...prepared.permit,
 					...(paseoConnection &&
 						connectionTool &&
+						connectionTurn &&
 						stdioCandidate?.sourceCommit && {
 							paseoConnection: {
 								alias: connectionTool.name,
 								sourceCommit: stdioCandidate.sourceCommit,
 								onPeer({ instance, stream }) {
-									connectionTurn?.register(instance);
+									connectionTurn.register(instance);
 									connectionService = servePaseoConnection(stream, {
 										standardConnectionClient:
 											paseoConnection.standardConnectionClient,
@@ -320,13 +321,9 @@ export function openPaseoSessionDriver(
 										tools: [connectionTool],
 										signal: connectionPermit.signal,
 										onClosed() {
-											if (!connectionClosing) connectionTurn?.block();
+											if (!connectionClosing) connectionTurn.block();
 										},
 										async claim(request, signal) {
-											if (!connectionTurn)
-												throw new Error(
-													"RUNTIME_PASEO_CONNECTION_TURN_UNPROVEN",
-												);
 											const execution = await connectionTurn.claim(
 												instance,
 												request,
