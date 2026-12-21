@@ -116,6 +116,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		const installationWriter = record.installationWriter ?? record.writer;
 		assert(values.deploymentPreflightResults === record.archive && origin?.slot === selected && origin.branch === record.target.branch && origin.sourceSha === record.target.sourceSha &&
 			origin.runId === installationWriter.runId && origin.attempt === installationWriter.attempt && !values.bootstrap?.databaseOnly &&
+			(!record.scope.paseoStdio || isDeepStrictEqual(values.deploymentRelease, target)) &&
 			!["api", "worker"].some(role => ["browser-conformance-candidate.json", "claude-paseo-candidate-binding.json", paseoStdioBindingFile]
 				.some(key => Object.hasOwn(values.configuration?.[role] ?? {}, key))), withdrawalError);
 		return values;
@@ -346,7 +347,12 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	};
 
 	let verifiedWithdrawal: { revision: number; archive: string; scope?: ClaudePaseoWithdrawal["scope"] } | undefined;
-	assert(!previousStdio || withdrawing || pendingAdoption, withdrawalError);
+	if (pendingInstall?.scope.paseoStdio) {
+		assert(typeof previousStdio === "string" &&
+			previousStdio === current.configuration?.api?.[paseoStdioBindingFile] &&
+			previewCandidateSha256(Buffer.from(previousStdio, "base64")) === pendingInstall.scope.stdioBindingSha256 &&
+			isDeepStrictEqual(current, valuesAt(pendingInstall.priorRevision)), withdrawalError);
+	} else assert(!previousStdio || withdrawing || pendingAdoption, withdrawalError);
 	if (withdrawing) {
 		assert(!authorized && !stdioSelection && !browserSite && !recovery && previousCandidate, withdrawalError);
 		verifyPreviewCandidateRecordProtection(selected, namespace, kube);
@@ -396,8 +402,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	}
 	if (pendingAdoption && previousCandidate && !withdrawing) {
 		const error = "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE";
-		const plan = pendingAdoption.plan;
-		const installedWriter = pendingAdoption.receipt?.installed ?? plan.installation?.writer ?? plan.plan;
+		const { plan, receipt } = pendingAdoption;
+		const installedWriter = receipt?.installed ?? plan.installation?.writer ?? plan.plan;
 		assert(!browserSite && selected !== "p1" && current.previewSlot?.sourceSha === plan.source &&
 			plan.source === target.source.sha && current.previewSlot?.runId === installedWriter.runId &&
 			current.previewSlot?.attempt === installedWriter.attempt && typeof current.deploymentPreflightResults === "string", error);
@@ -408,16 +414,44 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			previewCandidateSha256(current.deploymentPreflightResults) === plan.archiveSha256, error);
 		const revision = deployedPreviewRevision(slot);
 		assert(!plan.installation || revision === plan.installation.priorRevision + 1, error);
+		const installedRelease = previousStdio ? current.deploymentRelease : target;
 		const writer = hostedWriter(mutationEnv);
 		verifyPreviewCandidateRecordProtection(selected, namespace, kube);
+		let installedManifest: string | undefined;
+		if (previousStdio) {
+			assert(current.previewSlot.slot === selected && current.previewSlot.branch === target.source.branch &&
+				isDeepStrictEqual(installedRelease, target) && isDeepStrictEqual(current, valuesAt(revision)) &&
+				(receipt ? receipt.revision === revision : plan.installation), error);
+			if (plan.installation) {
+				const token = current.configuration?.worker?.["claude-paseo-adoption-token"];
+				const candidateAdoptionToken = typeof token === "string" && Buffer.from(token, "base64").toString("utf8");
+				assert(candidateAdoptionToken && /^[a-f0-9]{64}$/u.test(candidateAdoptionToken) &&
+					token === current.configuration?.api?.["claude-paseo-adoption-token"], error);
+				restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, plan.source, plan.installation.archive);
+				// Keep the original release file's key order when reproducing the local values recipe.
+				const original = await renderPreviewChart({
+					slot, release: target, chart, work, ingressClassName: approved.ingressClassName,
+					skillHubEnabled: approved.skillHubEnabled, postgresInitializationSecret: approved.postgresInitializationSecret,
+					options: { expectedUid: namespaceUid, pending: false, candidateAdoptionToken,
+						candidateBinding: previewClaudePaseoBindingFromArchive(plan.installation.archive),
+						paseoStdioBinding: previousStdio, paseoStdioWriter: installedWriter },
+					provenance: { previewSlot: current.previewSlot }, kube, helm,
+				});
+				installedManifest = manifestAt(revision);
+				assert(adoptionAssemblySha256(original.valuesArgs) === plan.installation.assemblySha256 &&
+					["api", "worker"].every(role => isDeepStrictEqual(current.configuration?.[role], original.values.values.configuration[role])) &&
+					isDeepStrictEqual(previewChartDocuments(installedManifest, namespace),
+						previewChartDocuments(original.manifest, namespace).filter(object => !object.metadata.annotations?.["helm.sh/hook"])), error);
+			}
+		}
 		const fresh = async () => {
-			const runtimeRevision = await freshScope(plan, target, previousStdio);
+			const runtimeRevision = await freshScope(plan, installedRelease, previousStdio);
 			checkState();
-			assert(deployedPreviewRevision(slot) === revision, error);
+			assert(deployedPreviewRevision(slot) === revision &&
+				(!previousStdio || isDeepStrictEqual(current, valuesAt(revision))), error);
 			return runtimeRevision;
 		};
 		await fresh();
-		const { receipt } = pendingAdoption;
 		if (!receipt) {
 			version = updateSlot("adoption-resume", namespace, release, {
 				...mutationEnv, AGENT_INFRA_PREVIEW_CANDIDATE_PLAN: JSON.stringify(plan),
@@ -427,12 +461,13 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			assert(typeof version === "string" && version, error);
 			helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
 		}
-		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
-		const roles = await verifyCandidateRoles(manifest, current, target, true);
-		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
+		const manifest = installedManifest ?? manifestAt(revision);
+		const roles = await verifyCandidateRoles(manifest, current, installedRelease, true);
+		await verifyPreviewWorkers(slot, installedRelease, namespaceUid, manifest, approved.ingressClassName, kube);
 		const archive = join(work, "preview-candidate-resumed-archive");
 		writeFileSync(archive, current.deploymentPreflightResults, { flag: "wx", mode: 0o600 });
-		restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, plan.source, current.deploymentPreflightResults);
+		if (!previousStdio || !plan.installation)
+			restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, plan.source, current.deploymentPreflightResults);
 		verifyPreviewPreflight(slot, revision, archive);
 		const runtimeRevision = await fresh();
 		assert(runtimeRevision, error);
