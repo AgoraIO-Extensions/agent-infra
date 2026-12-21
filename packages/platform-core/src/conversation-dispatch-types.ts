@@ -653,6 +653,7 @@ export interface ConversationRuntimeHostPortV1 {
 		request: ConversationRuntimeStatusRequestV2,
 		signal?: AbortSignal,
 	): Promise<ConversationRuntimeStatusResponseV2>;
+	/** The Host adapter validates the wire envelope before yielding a private fact. */
 	events(
 		request: ConversationRuntimeEventRequestV1,
 		signal?: AbortSignal,

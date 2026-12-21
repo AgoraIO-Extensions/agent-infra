@@ -1,4 +1,3 @@
-import { RuntimeSkillEvidenceEventV1Schema } from "@agent-infra/contracts/runtime";
 import type { ConversationArchiveTargetProofV1 } from "./conversation-archive.js";
 import {
 	parseAuthority,
@@ -840,36 +839,35 @@ export function createConversationDispatchUseCaseV1(
 					},
 				)
 				[Symbol.asyncIterator]();
-			let pending: Promise<IteratorResult<unknown>> | undefined;
+			type EventStep = Awaited<ReturnType<typeof iterator.next>>;
+			let pending: Promise<EventStep> | undefined;
 			try {
 				while (true) {
 					if (!pending) {
 						eventTarget = undefined;
 						pending = iterator.next();
 					}
-					let step: IteratorResult<unknown> | "idle";
+					let step: EventStep | "idle";
 					try {
 						step =
 							buffered.length === 0 || hostCommitsBeforeRead
 								? await pending
-								: await new Promise<IteratorResult<unknown> | "idle">(
-										(resolve, reject) => {
-											const timer = setTimeout(
-												() => resolve("idle"),
-												bufferedEventIdleMs,
-											);
-											pending?.then(
-												(value) => {
-													clearTimeout(timer);
-													resolve(value);
-												},
-												(error: unknown) => {
-													clearTimeout(timer);
-													reject(error);
-												},
-											);
-										},
-									);
+								: await new Promise<EventStep | "idle">((resolve, reject) => {
+										const timer = setTimeout(
+											() => resolve("idle"),
+											bufferedEventIdleMs,
+										);
+										pending?.then(
+											(value) => {
+												clearTimeout(timer);
+												resolve(value);
+											},
+											(error: unknown) => {
+												clearTimeout(timer);
+												reject(error);
+											},
+										);
+									});
 					} catch (error) {
 						// 流中断前已读到的增量照常提交，恢复时从已提交游标继续。提交失败或已失去
 						// 租约时以提交结果为准，不用流错误掩盖。
@@ -887,11 +885,8 @@ export function createConversationDispatchUseCaseV1(
 					if (step.done) break;
 					if (claim.archiveRecovery && !eventTarget)
 						throw new ConversationRuntimeHostError("RUNTIME_FENCE_STALE", true);
-					const skillEvidence = RuntimeSkillEvidenceEventV1Schema.safeParse(
-						step.value,
-					);
-					if (skillEvidence.success) {
-						const evidence = skillEvidence.data;
+					const evidence = step.value;
+					if (evidence?.type === "skill.evidence") {
 						const skill = claim.nativeCapability;
 						if (
 							evidence.executionId !== claim.executionId ||

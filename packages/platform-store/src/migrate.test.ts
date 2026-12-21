@@ -3834,6 +3834,7 @@ describe("published Relay authority migration", () => {
 				...expectedDelta,
 				columns: [
 					...expectedDelta.columns,
+					"conversation_executions:skill_evidence",
 					...[
 						"id",
 						"dataset_id",
@@ -4092,7 +4093,7 @@ describe("published Relay authority migration", () => {
 				await client`select count(*)::int as count from platform.conversation_executions
 					where sandbox_id is not null or accepted_original_host_session_ref is not null
 						or required_checkpoint_sequence is not null or checkpoint_admission is not null
-						or checkpoint_result is not null`,
+						or checkpoint_result is not null or skill_evidence is not null`,
 			).toEqual([{ count: 0 }]);
 			expect(await records(kind !== "original27")).toEqual(data);
 			await builtStore.migratePlatformDatabase({ databaseUrl });

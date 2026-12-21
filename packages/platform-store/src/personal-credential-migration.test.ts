@@ -554,6 +554,7 @@ describe("personal credential disable authority append", () => {
 				required_checkpoint_sequence: null,
 				checkpoint_admission: null,
 				checkpoint_result: null,
+				skill_evidence: null,
 			}));
 		expect(withoutTypedPrincipal(after.data)).toEqual(expectedData);
 		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
