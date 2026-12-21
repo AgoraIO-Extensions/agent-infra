@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { WorkloadExecutionCapacityV1, WorkloadResourceConfigurationV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { matchesTemplateDriverProtocol, paseoTemplateEvidence } from "./paseo-template.mjs";
 import { profileKey, type ResultSnapshot } from "./preflight-results.ts";
-import { hasRetainedSdkCapacity, parseRetainedSdkMeasurements, type RetainedSdkCapacityAuthority } from "./retained-sdk-capacity.ts";
+import { hasRetainedSdkCapacity, parseRetainedSdkMeasurements, type RetainedSdkCapacityAuthority } from "./retained-sdk-evidence.ts";
 import { productionTemplatePreflightFailureCodes } from "./template-preflight-failure-codes.mjs";
 import { validateCapacityBindings } from "./workload-capacity.ts";
 
