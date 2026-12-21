@@ -256,10 +256,28 @@ function readiness(snapshot, item, observedAt) {
 	};
 }
 
+// The day record independently binds the exact conclusion and deployment in
+// the original slot. Formatting and unrelated legacy fields are irrelevant.
+function evidenceFingerprint(row) {
+	return fingerprint({
+		...identity(row),
+		slot: row.slot,
+		result: row.result,
+		version: row.version,
+		source: row.source,
+		sourceSha: row.sourceSha,
+		revision: row.revision,
+		evidenceSource: row.evidenceSource,
+		validUntil: row.validUntil,
+		verifiedThisWake: row.verifiedThisWake,
+		verificationDispatched: row.verificationDispatched,
+	});
+}
+
 function readOrigin(root, prior, item, signature, observedAt) {
 	if (!signature || prior?.signature !== signature || !prior.origin)
 		return undefined;
-	const { slot, directory, id } = prior.origin;
+	const { slot, directory, id, proof } = prior.origin;
 	try {
 		const files = openSlot(root, slot, directory);
 		if (files.summary.split(marker(slot)).length !== 3) return undefined;
@@ -272,6 +290,7 @@ function readOrigin(root, prior, item, signature, observedAt) {
 			!record(row.selection) ||
 			row.selection.id !== id ||
 			row.selection.signature !== signature ||
+			evidenceFingerprint(row) !== proof ||
 			row.slot !== slot ||
 			row.reusedFrom ||
 			!filled(row.evidenceSource) ||
@@ -298,6 +317,7 @@ const legacyClosed = [
 	"passed",
 	"fail",
 	"failed",
+	"failed-transferred",
 	"not-ready",
 	"not-deployed",
 	"waiting-user",
@@ -322,6 +342,19 @@ function collectHolds(days) {
 			for (const [key, value] of Object.entries(values)) {
 				requireValue(record(value), "Invalid Daily in-flight entry");
 				const modern = value.reservationVersion === 1;
+				const smoke =
+					!modern &&
+					field === "activeVerifications" &&
+					key === "productionSmoke";
+				if (
+					!modern &&
+					field === "activeVerifications" &&
+					key === "externalAcceptReadback" &&
+					value.readbackOnly === true
+				)
+					continue;
+				if (smoke && value.state === "completed" && value.terminal === true)
+					continue;
 				if (modern && ["completed", "not-started"].includes(value.state))
 					continue;
 				if (
@@ -340,8 +373,9 @@ function collectHolds(days) {
 				)
 					continue;
 				const environment =
-					value.environment ??
-					(value.type === "production-accept" ? "production" : null);
+					smoke || value.type === "production-accept"
+						? "production"
+						: (value.environment ?? null);
 				if (environment && !environments.includes(environment)) continue;
 				const otherType = [
 					"production-deploy",
@@ -357,9 +391,14 @@ function collectHolds(days) {
 					continue;
 				if (field !== "activeVerifications" && value.replayAllowed === true)
 					continue;
+				const candidateIssue =
+					value.issue ??
+					(field === "activeVerifications" && /^[1-9]\d*$/.test(key)
+						? Number(key)
+						: null);
 				const issue =
-					Number.isSafeInteger(value.issue) && value.issue > 0
-						? value.issue
+					Number.isSafeInteger(candidateIssue) && candidateIssue > 0
+						? candidateIssue
 						: null;
 				const acs =
 					Array.isArray(value.acs) &&
@@ -414,7 +453,11 @@ function recordDispatch(root, directory, days, id, input) {
 	const files = openSlot(root, request.slot, request.evidenceDir);
 	const signatures = request.signatures;
 	const originalRows = files.rows.filter(
-		(row) => row?.selection?.requestId === id,
+		(row) =>
+			row?.selection?.requestId === id &&
+			row.issue === request.issue &&
+			row.environment === request.environment &&
+			row.selection.signature === signatures[row.ac],
 	);
 	const currentItems = day.acceptanceSelection?.items ?? {};
 	const newRows = [];
@@ -442,8 +485,12 @@ function recordDispatch(root, directory, days, id, input) {
 			if (!original) continue;
 			const signature = signatures[outcome.ac];
 			const originId = `${receipt}/${outcome.ac}`;
-			newRows.push({
+			const result = {
 				...original,
+				sourceSha: request.sourceSha,
+				revision: request.revision,
+				source: request.source,
+				version: request.version,
 				result: outcome.result,
 				evidenceSource: outcome.evidenceSource,
 				validUntil: outcome.validUntil ?? null,
@@ -451,13 +498,15 @@ function recordDispatch(root, directory, days, id, input) {
 				verifiedThisWake: ["pass", "fail"].includes(outcome.result),
 				verificationDispatched: true,
 				selection: { id: originId, requestId: id, signature },
-			});
+			};
+			newRows.push(result);
 			const item = currentItems[keyOf(original)];
 			if (item?.signature === signature) {
 				item.origin = {
 					slot: request.slot,
 					directory: files.name,
 					id: originId,
+					proof: evidenceFingerprint(result),
 				};
 			}
 		}
@@ -615,12 +664,18 @@ function select(root, directory, days, slot, snapshot) {
 			);
 		} else if (observations.includes(state)) {
 			const id = randomUUID();
-			entry.origin = { slot, directory: files.name, id };
-			results.push({
+			const result = {
 				...base,
 				evidenceSource: evidence.map(({ reference }) => reference).join(", "),
 				selection: { id, signature },
-			});
+			};
+			entry.origin = {
+				slot,
+				directory: files.name,
+				id,
+				proof: evidenceFingerprint(result),
+			};
+			results.push(result);
 		} else if (state === "ready") {
 			const group = `${item.environment}/${item.issue}`;
 			if (!eligible.has(group)) eligible.set(group, []);
@@ -632,7 +687,8 @@ function select(root, directory, days, slot, snapshot) {
 		}
 	}
 	let productionBusy = holds.some(
-		({ environment }) => environment === "production" || environment === null,
+		({ environment, issue }) =>
+			environment === "production" || (!environment && !issue),
 	);
 	for (const rows of eligible.values()) {
 		const [{ issue, environment, sourceSha, revision, version, source }] = rows;

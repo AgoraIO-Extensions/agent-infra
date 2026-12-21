@@ -420,3 +420,87 @@ test("partial inventory, malformed evidence, and mismatched reports cannot certi
 	assert.equal(later.dispatch.length, 1);
 	assert.equal(later.results[0].result, "in-flight");
 });
+
+test("legacy terminal auxiliary actions are not global holds and unknown smoke only guards production", (t) => {
+	const { invoke, write } = fixture(t);
+	write("daily/orca/2025-12-31.json", {
+		date: "2025-12-31",
+		activeVerifications: {
+			productionSmoke: { state: "completed", terminal: true },
+		},
+	});
+	write("daily/orca/2026-01-01.json", {
+		date: "2026-01-01",
+		activeVerifications: {
+			externalAcceptReadback: { state: "completed", readbackOnly: true },
+			51: { state: "completed", result: "failed-transferred" },
+			productionSmoke: { state: "unknown" },
+		},
+		priorUnconfirmedRequestsToday: [
+			{
+				type: "production-accept",
+				status: "acceptance-unknown",
+				replayAllowed: false,
+			},
+		],
+	});
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [blocked]),
+	);
+	assert.equal(first.results[0].result, "not-ready");
+	const second = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [
+			blocked,
+			ac(50, 1, "p1"),
+			ac(51, 1, "production"),
+		]),
+	);
+	assert.deepEqual(
+		second.dispatch.map(({ issue, environment }) => ({ issue, environment })),
+		[{ issue: 50, environment: "p1" }],
+	);
+	assert.equal(
+		second.results.find((row) => row.issue === 42).reusedFrom.slot,
+		"2026-01-02-10",
+	);
+	assert.equal(
+		second.results.find((row) => row.issue === 51).result,
+		"in-flight",
+	);
+	assert.ok(second.holds.every((hold) => hold.environment === "production"));
+});
+
+test("edited historical conclusion, running identity or proof cannot masquerade as original evidence", async (t) => {
+	for (const edits of [
+		{ result: "pass" },
+		{ sourceSha: "b".repeat(40), revision: "99" },
+		{ evidenceSource: "synthetic-edited-proof" },
+	]) {
+		await t.test(Object.keys(edits).join(", "), (t) => {
+			const { invoke, read, write } = fixture(t);
+			const item = ac(52, 1, "p1");
+			const slot = "2026-01-02-10";
+			const first = invoke(
+				"select",
+				slot,
+				snapshot("2026-01-02T02:05:00Z", [item]),
+			);
+			invoke("record", first.dispatch[0].id, report(first.dispatch[0], "fail"));
+			const file = "daily/orca/2026-01-02-10-synthetic/all-results.json";
+			const [original] = read(file);
+			write(file, [{ ...original, ...edits }]);
+			const next = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", [item]),
+			);
+			assert.equal(next.dispatch.length, 1);
+			assert.equal(next.results[0].reusedFrom, null);
+			assert.equal(next.results[0].verifiedThisWake, false);
+		});
+	}
+});

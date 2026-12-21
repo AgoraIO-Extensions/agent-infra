@@ -127,7 +127,7 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 旧在途对象保留原字段。对 `holds` 中来自 `activeVerifications`、`unconfirmedRequestsToday` 或
 `priorUnconfirmedRequestsToday` 的旧项，先核对原请求和副作用。完成对账之后用 `reconcile` 交
 `{field, key, token, state, reference}`，其中前三项从该条 hold 逐字复制，`state` 为有终态证据的 `completed`
-或有未启动证据的 `not-started`。生产 accept 的原受理未知防护继续执行。
+或有未启动证据的 `not-started`。生产 accept 的原受理未知防护继续对生产生效，p1 单独按自身证据判断。
 入口读取或写入报错时按原日记录和时段文件核对。快照不全时入口返回 `incomplete`，保持原待办并报告未知。
-旧格式和缺失的原证据不能用于沿用。沿用项在逐项结果中有 `reusedFrom`、原 `evidenceSource`、
+入口按日记录核对原时段的结论、部署身份和证据来源。旧格式、缺失或变动的原证据需要重新核对。沿用项在逐项结果中有 `reusedFrom`、原 `evidenceSource`、
 `verifiedThisWake:false` 和 `verificationDispatched:false`，汇总单列。移除项从当前清单及本时段统计移出，保留历史时段供对账。
