@@ -31,8 +31,14 @@ const grants = {
 type Action = keyof typeof grants;
 type SecretIO = Parameters<typeof installProductionReleaseSecrets>[1];
 type ProtectedFile = { path: string; text: string; requireUnchanged(): void };
-type Installer = Omit<SecretIO, "prepare"> & {
+export type ProductionHelmSelection = Readonly<
+	{ action: "production-caches"; historyNamespace: typeof release | typeof dedicatedHistory } |
+	{ action: "production-secrets"; deploymentRoot: string; selectedChart(): string }
+>;
+type Installer = Omit<SecretIO, "prepare" | "helm"> & {
 	signal: AbortSignal;
+	/** Bind one verified source selection to Helm on the already selected installer target. */
+	bindHelm(selection: ProductionHelmSelection): SecretIO["helm"];
 	protectedSource(path: string, error: string): ProtectedFile;
 	/** Recheck the approved deployment checkout, including imports and material used by the renderer. */
 	requireDeploymentUnchanged(): void;
@@ -219,9 +225,14 @@ export async function installProductionFromDeployment(
 			};
 			const commands = {
 				kubectl,
-				helm: (args: string[], options: { HELM_DRIVER: "secret" }, input?: string) =>
-					guarded(() => io.helm(args, options, input)),
 				delay: (ms: number) => guarded(() => io.delay ? io.delay(ms) : setTimeout(ms, undefined, { signal })),
+			};
+			const bindHelm = (selected: ProductionHelmSelection): SecretIO["helm"] => {
+				const verify = () => requireCurrent(true);
+				verify();
+				const helm = io.bindHelm(Object.freeze(selected));
+				verify();
+				return (args, options, input) => guarded(() => helm(args, options, input), verify);
 			};
 			const selection = { publishedPrefix };
 			if (action === "production-secrets") {
@@ -230,6 +241,13 @@ export async function installProductionFromDeployment(
 				installer = loaded.installer;
 				return await installProductionReleaseSecrets({ ...lane, helmHistoryNamespace: dedicatedHistory }, {
 					...commands,
+					helm: bindHelm({
+						action, deploymentRoot,
+						selectedChart() {
+							requireCurrent(true);
+							return loaded.installer.chart;
+						},
+					}),
 					prepare: async () => ({
 						app: deploymentRoot, selection, approvedManifest, registryRead,
 						installer: loaded.installer, requireEnvironmentUnchanged: () => requireCurrent(true),
@@ -242,6 +260,7 @@ export async function installProductionFromDeployment(
 			if (action === "production-caches") {
 				return await installProductionImageCacheAccess(lane, {
 					...commands,
+					helm: bindHelm({ action, historyNamespace: lane.helmHistoryNamespace }),
 					prepare: async () => ({
 						...shared, workload: {
 							renderSelectedProductionWorkloadCandidate: input =>
