@@ -1,6 +1,6 @@
 # 预览部署的非 Git 材料
 
-此供应路径沿用 [工作流 Spec §10.2](../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
+此供应路径沿用 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)。
 新槽位的 Git 配置只提交配置和具名材料引用。p1 历史的 Git 材料仍可被原安装读取。
 
 ## 受保护配置引用
@@ -56,7 +56,7 @@ attempt 和归档摘要。具名长期材料独立绑定所选槽位已核准的
 即使仅使用 File Exchange，也必须提供其具名存储 Secret 的两个键。基础内部签名、OIDC、目录及数据库材料仍为必需。
 写入投递 Secret 前，发布器用同一路径的 include/exclude 检查被声明的 Git 路径冲突。归档不包含被检查的材料内容。
 每个返回归档核对远端 commit，发布时再校验 `main`。部署归档包含所选槽位的 NetworkPolicy 证据及可选
-enforcer 配置。空槽首装先按工作流 Spec §10.2 运行 `prepare-namespace`。用其准备回执里的真实 UID，
+enforcer 配置。空槽首装先按工作流 Spec §10.5 运行 `prepare-namespace`。用其准备回执里的真实 UID，
 沿 [NetworkPolicy 操作入口](ACK-REDEPLOY-WORKFLOW.md) 的已批准探针取证，随后按所选槽位发布证据。
 准备归档只含 `environments/<slot>/lane.json` 和 `.secrets/<slot>/material/installation.json`。
 只完成空槽准备的安装仍可显式销毁。执行器先核对原写手、namespace UID 与安装身份，再使用同槽位已批准的部署绑定

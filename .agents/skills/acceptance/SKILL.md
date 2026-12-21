@@ -34,7 +34,7 @@ description: 在预览槽位或生产环境按 Issue 正文的现场 AC 验收�
 完成条件：部署版本包含所需提交。不包含时，按 Issue 是否关闭处理：
 
 - 已关闭、带 `acceptance:pending` 的 Issue：这些 AC 记为未就绪，交回 Daily 验收会话，留到下一轮验收再验，不登记卡点
-  （[工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归) 验收轮第 2、5 步）。
+  （[工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)）。
 - 未关闭的现场 Issue：把 Issue 的本地状态记为「等待部署 <目标>」，交回主会话，由主会话按交付 PR 登记卡点：
   - 有本仓库的交付 PR：`state.mjs blocker open <key> --agent main --issue <n> --wait deployed:<目标>:<交付 PR>`；巡检按
     Release Receipt 判断已部署后叫回它。

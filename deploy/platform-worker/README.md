@@ -487,7 +487,6 @@ export const workloadInput = {
 进程，经生产 Core 合法受理任务，覆盖自动发现、竞争 claim、容量、持久事件、停止及退出。
 其 Kubernetes 与 Runtime HTTP 是受控对端；不代表真实模型、身份服务、Connection 或 Web
 首通。签名 readiness 对真实 RuntimeHost 的独立验证位于 `workload-deployment.test.ts`。
-整体汇合仍遵循 [ADR 0015](../../docs/adr/0015-m1-shared-contract-assembly-convergence.md)。
 
 ## Skill 原发布证据消费者
 
