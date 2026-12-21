@@ -50,8 +50,9 @@ async function approvedRepository(root: string) {
 async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
 	const access = accessCommands.get(command ?? "");
+	const production = command === "production-caches" || command === "production-workloads" || command === "production-secrets";
 	assert(command === "production-history" || command === "status" || command === "preview-deploy" ||
-		command === "preview-inputs" || command === "secrets" || access, invalidArguments);
+		command === "preview-inputs" || command === "secrets" || production || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -77,8 +78,9 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 	const previewInput = command === "preview-inputs" ? previewInputAction(env) : undefined;
 	const repository = command === "secrets" || previewInput?.kind === "repository"
 		? await approvedRepository(root) : undefined;
+	let productionSelected = false;
 	const requireUnchanged = () => {
-		lane.requireUnchanged();
+		if (!productionSelected) lane.requireUnchanged();
 		kubeconfig.requireUnchanged();
 		repository?.requireUnchanged();
 	};
@@ -102,7 +104,31 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 			(identity.status.userInfo.groups === undefined || (Array.isArray(identity.status.userInfo.groups) &&
 				identity.status.userInfo.groups.every(atom) && !identity.status.userInfo.groups.includes("system:unauthenticated"))),
 		invalidIdentity);
-		if (command === "status") {
+		if (production) {
+			const { installProductionFromDeployment } = await import("./production-installation.ts");
+			requireUnchanged();
+			// After identification the lane is a deployment input. Only the original
+			// target remains usable for the client's named grant recovery.
+			productionSelected = true;
+			const requireDeploymentUnchanged = lane.requireUnchanged;
+			let bound = command === "production-workloads" ? io.installation({ action: command }, requireDeploymentUnchanged) : undefined;
+			await installProductionFromDeployment(command, { deploymentRoot: root, kubeconfig: config, kubeSystemUid: clusterUid, env }, {
+				signal,
+				protectedSource,
+				requireDeploymentUnchanged,
+				requireTargetUnchanged: kubeconfig.requireUnchanged,
+				bindHelm(selection) {
+					assert(!bound && selection.action === command, invalidArguments);
+					const selected = io.installation(selection, requireDeploymentUnchanged);
+					bound = selected;
+					return selected.helm;
+				},
+				kubectl(args, input) {
+					assert(bound, invalidArguments);
+					return bound.kubectl(args, input);
+				},
+			});
+		} else if (command === "status") {
 			const { releases, objects, secrets } = await io.readStatus(clusterUid);
 			const tables = [...releases, ...objects].map(({ output }) => output);
 			const keys = secrets.map(secret => {
@@ -184,7 +210,7 @@ if (import.meta.main) {
 		report = await install(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
 		failure = error instanceof Error && (error.message === "RUNNER_CLUSTER_UID_INVALID" || error.message === previewInputFailure ||
-			/^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY|SECRET)_[A-Z_]+$/u.test(error.message))
+			/^RUNNER_(?:INSTALL|PRODUCTION_INSTALLATION|WORKLOAD|CACHE|RELEASE_SECRET|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY|SECRET)_[A-Z_]+$/u.test(error.message))
 			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
 		// Keep signal handlers active while events queued during synchronous cleanup are delivered.
