@@ -364,16 +364,25 @@ const summaryCount = /^- [a-z-]+ — [1-9]\d*$/;
 const inFlightCount = /^- in-flight — ([1-9]\d*)$/;
 
 function summarySections(summary, slot) {
-	const [before, ...after] = summary
-		.split(new RegExp(`^${marker(slot)}\\r?$`, "m"))
-		.map((text) => text.trim().split(/\r?\n/).filter(Boolean));
-	if (!after.length) return [];
+	const boundary = marker(slot);
+	const parts = [[]];
+	for (const line of summary.split(/\r?\n/)) {
+		if (line.trim() === boundary) parts.push([]);
+		else if (filled(line)) parts.at(-1).push(line);
+	}
+	const [before, ...after] = parts;
 	if (after.length === 2 && after[0].length) return [after[0]];
+	if (!after.length) {
+		return before.flatMap((line, i) =>
+			before[i + 1] === summaryHeading && parseScopeDeclaration(line)
+				? [[line]]
+				: [],
+		);
+	}
 	const heading = before.lastIndexOf(summaryHeading);
 	const declaration = before[heading - 1];
-	const missingStart =
-		after.length === 1 &&
-		declaration?.startsWith(reservationMarker) &&
+	const nativeEnding =
+		heading >= 0 &&
 		before.slice(heading + 1).every((line) => summaryCount.test(line));
 	// A damaged boundary still anchors the adjacent native declaration or
 	// heading. Read only the generated lines until the next boundary or prose.
@@ -391,23 +400,30 @@ function summarySections(summary, slot) {
 			);
 			return [end === -1 ? content : content.slice(0, end)];
 		}
-		const countedSection =
-			index < after.length - 1 || (after.length === 1 && !missingStart);
-		return countedSection &&
+		return index < after.length - 1 &&
 			content.length &&
 			content.every((line) => summaryCount.test(line))
 			? [content]
 			: [];
 	});
-	if (missingStart) sections.push([declaration]);
+	if (after.length === 1 && nativeEnding) {
+		const start = declaration?.startsWith(reservationMarker)
+			? heading - 1
+			: heading;
+		sections.push(before.slice(start));
+	}
 	return sections;
 }
 
-function readScopeDeclaration(declaration, gap) {
+function parseScopeDeclaration(declaration) {
+	if (
+		!declaration?.startsWith(reservationMarker) ||
+		!declaration.endsWith(" -->")
+	)
+		return undefined;
 	try {
 		const scopes = JSON.parse(declaration.slice(reservationMarker.length, -4));
 		if (
-			declaration.endsWith(" -->") &&
 			Array.isArray(scopes) &&
 			scopes.every(
 				(scope) =>
@@ -418,21 +434,26 @@ function readScopeDeclaration(declaration, gap) {
 					scope.acs.every((ac) => managed({ ...scope, ac })),
 			)
 		)
-			return scopes.map(
-				({ id, issue, environment, acs, identity, partial }) => ({
-					...gap,
-					id,
-					issue,
-					environment,
-					acs,
-					identity,
-					partial: partial === true,
-				}),
-			);
+			return scopes;
 	} catch {
 		// The generated declaration is present, but its scope cannot be read.
 	}
-	return [gap];
+	return undefined;
+}
+
+function readScopeDeclaration(declaration, gap) {
+	const scopes = parseScopeDeclaration(declaration);
+	return scopes
+		? scopes.map(({ id, issue, environment, acs, identity, partial }) => ({
+				...gap,
+				id,
+				issue,
+				environment,
+				acs,
+				identity,
+				partial: partial === true,
+			}))
+		: [gap];
 }
 
 function readSlotGaps(summary, slot, evidenceDir, rows) {

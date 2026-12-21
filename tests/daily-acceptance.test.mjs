@@ -2122,6 +2122,20 @@ test("damaged generated summary boundaries preserve readable reservation scope o
 	for (const [caseName, corrupt, scoped] of [
 		["missing end", (lines) => lines.slice(0, -1), true],
 		["missing start", (lines) => lines.slice(1), true],
+		["missing both boundaries", (lines) => lines.slice(1, -1), true],
+		[
+			"missing boundaries amid notes",
+			(lines) => ["Previous notes", ...lines.slice(1, -1), "Later notes"],
+			true,
+		],
+		[
+			"padded boundaries",
+			(lines) =>
+				lines.map((line) =>
+					line.startsWith("<!-- daily-ac-results:") ? ` ${line}  ` : line,
+				),
+			true,
+		],
 		["repeated boundary", (lines) => [lines[0], ...lines, lines.at(-1)], true],
 		[
 			"repeated generation",
@@ -2141,6 +2155,17 @@ test("damaged generated summary boundaries preserve readable reservation scope o
 		[
 			"legacy count without end",
 			(lines) => lines.filter((_, i) => i !== 1 && i !== lines.length - 1),
+			false,
+		],
+		["legacy count without start", (lines) => lines.slice(2), false],
+		[
+			"legacy count with padded boundaries",
+			(lines) =>
+				lines
+					.filter((_, i) => i !== 1)
+					.map((line) =>
+						line.startsWith("<!-- daily-ac-results:") ? `${line}  ` : line,
+					),
 			false,
 		],
 	]) {
@@ -2189,4 +2214,35 @@ test("damaged generated summary boundaries preserve readable reservation scope o
 			}
 		});
 	}
+});
+
+test("legacy counts without a generated heading and boundary do not create a slot hold", (t) => {
+	const { invoke, write } = fixture(t);
+	const scope = {
+		id: "synthetic-detached",
+		issue: 113,
+		environment: "p1",
+		acs: [1],
+		identity: "a".repeat(64),
+	};
+	write(
+		"daily/orca/2026-01-02-08-synthetic/summary.md",
+		`<!-- daily-ac-reservations: ${JSON.stringify([scope])} -->\n`,
+	);
+	write(
+		"daily/orca/2026-01-02-09-synthetic/summary.md",
+		"Daily 现场 AC 见 [all-results.json](all-results.json)。\n- in-flight — 1\n",
+	);
+	write(
+		"daily/orca/2026-01-02-10-synthetic/summary.md",
+		"<!-- daily-ac-results:2026-01-02-10 -->\n- in-flight — 1\n",
+	);
+	const item = ac(113, 1, "p1");
+	const selected = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [item]),
+	);
+	assert.deepEqual(selected.holds, []);
+	assert.equal(selected.dispatch.length, 1);
 });
