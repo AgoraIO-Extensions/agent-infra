@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { isPaseoP3StdioDeclaration, paseoP3StdioDeclaration, preparePaseoP3StdioLaunch } from "./stdio/p3-launch.mjs";
 
 const endpoint = "/run/paseo-stdio/p3.sock";
@@ -66,7 +67,11 @@ test("p3 admits one original permit and retires old streams before a new listene
 		assert.deepEqual(await absent.exited, [1, null]);
 
 		const first = Promise.withResolvers();
-		const current = bound(control, permit, (peer) => first.resolve(peer));
+		const admitted = Promise.withResolvers();
+		const current = bound(control, permit, (peer) => {
+			first.resolve(peer);
+			return admitted.promise;
+		});
 		const launch = await start(current);
 		await assert.rejects(start(current), unavailable);
 		const [, otherControl] = await pair();
@@ -82,11 +87,23 @@ test("p3 admits one original permit and retires old streams before a new listene
 		const relay = startRelay(root);
 		children.push(relay);
 		const { instance, stream } = await first.promise;
-		const nativeRead = once(stream, "data");
+		let nativeDelivered = false;
+		let hostDelivered = false;
+		const nativeRead = once(stream, "data").then((result) => {
+			nativeDelivered = true;
+			return result;
+		});
+		const hostRead = once(relay.child.stdout, "data").then((result) => {
+			hostDelivered = true;
+			return result;
+		});
 		relay.child.stdin.write(Buffer.from([0xa1, 0]));
-		assert.deepEqual((await nativeRead)[0], Buffer.from([0xa1, 0]));
-		const hostRead = once(relay.child.stdout, "data");
 		stream.write(Buffer.from([0xfe, 0xb2]));
+		await delay(50);
+		assert.equal(nativeDelivered, false);
+		assert.equal(hostDelivered, false);
+		admitted.resolve();
+		assert.deepEqual((await nativeRead)[0], Buffer.from([0xa1, 0]));
 		assert.deepEqual((await hostRead)[0], Buffer.from([0xfe, 0xb2]));
 
 		const duplicate = createConnection(endpoint);
@@ -152,3 +169,81 @@ test("p3 admits one original permit and retires old streams before a new listene
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+for (const size of [0, 1, 2 * 1024 * 1024]) {
+	test(`p3 retires an unread peer with ${size} native bytes`, { timeout: 10_000 }, async () => {
+		const root = await mkdtemp("/tmp/paseo-p3-unread-");
+		const controls = createServer({ allowHalfOpen: true });
+		const controlPath = join(root, "control.sock");
+		let remote, control, relay, launch, replacement, next;
+		const closeBudget = new AbortController();
+		try {
+			controls.listen(controlPath);
+			await once(controls, "listening");
+			const accepted = once(controls, "connection");
+			remote = createConnection(controlPath);
+			[control] = await accepted;
+			const admitted = Promise.withResolvers();
+			const permit = new AbortController();
+			const options = {
+				originalPermit: permit.signal, originalControl: control, sourceRevision,
+				assertProtectedLayout: () => true, onPeer: (peer) => admitted.resolve(peer),
+			};
+			launch = await preparePaseoP3StdioLaunch(options);
+			relay = startRelay(root);
+			const { stream, instance } = await admitted.promise;
+			assert.equal(stream.readableFlowing, null);
+			if (size === 1) {
+				// A normal relay exit after stdin EOF confirms the byte was flushed
+				// to the socket while nobody was reading the Host stream.
+				relay.child.stdin.end(Buffer.from([0x42]));
+				assert.deepEqual(await relay.exited, [0, null]);
+			} else {
+				if (size) {
+					let writeFinished = false;
+					assert.equal(relay.child.stdin.write(Buffer.alloc(size, 0x42), () => { writeFinished = true; }), false);
+					await delay(50);
+					assert.equal(writeFinished, false, "unread native bytes must face backpressure");
+				}
+				assert.ok(relay.child.kill());
+				assert.deepEqual(await relay.exited, [null, "SIGTERM"]);
+			}
+			await Promise.race([
+				launch.closed,
+				delay(2_000, undefined, { signal: closeBudget.signal, ref: false })
+					.then(() => assert.fail("relay exit did not close the unread p3 lease")),
+			]);
+			assert.equal(control.readyState, "open");
+			assert.equal(permit.signal.aborted, false);
+			assert.equal(stream.destroyed, true);
+			assert.equal(stream.read(), null);
+			await assert.rejects(new Promise((resolve, reject) => stream.write(Buffer.from([0x43]), (error) =>
+				error ? reject(error) : resolve())), { code: "ERR_STREAM_DESTROYED" });
+			await assert.rejects(preparePaseoP3StdioLaunch(options), unavailable);
+
+			const again = Promise.withResolvers();
+			next = await preparePaseoP3StdioLaunch({
+				...options, originalPermit: new AbortController().signal, onPeer: (peer) => again.resolve(peer),
+			});
+			replacement = startRelay(root);
+			const current = await again.promise;
+			assert.notEqual(current.instance, instance);
+			await delay(75);
+			assert.equal(current.stream.destroyed, false);
+			const bytes = once(current.stream, "data");
+			replacement.child.stdin.write(Buffer.from([0x55]));
+			assert.deepEqual((await bytes)[0], Buffer.from([0x55]));
+		} finally {
+			closeBudget.abort();
+			for (const connection of [launch, next]) connection?.close();
+			for (const child of [relay, replacement]) {
+				if (child?.child.exitCode === null && child.child.signalCode === null) child.child.kill();
+			}
+			await Promise.all([launch?.closed, next?.closed, relay?.exited, replacement?.exited]);
+			remote?.destroy();
+			control?.destroy();
+			await new Promise((resolve) => controls.close(resolve));
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+}

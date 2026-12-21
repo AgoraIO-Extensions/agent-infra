@@ -37,6 +37,12 @@ export function isPaseoStdioControlOpen(control: Socket) {
 		control.readyState === "open" && !control.readableEnded && !control.writableEnded;
 }
 
+export function paseoStdioSocketFd(socket: Socket) {
+	// The pinned Node runtime has no public Unix peer descriptor accessor.
+	const fd: unknown = (socket as Socket & { _handle?: { fd?: unknown } })._handle?.fd;
+	return typeof fd === "number" && Number.isInteger(fd) && fd >= 0 ? fd : undefined;
+}
+
 function processId(fd: number) {
 	const info = readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
 	return Number(/^Pid:\s+(\d+)$/m.exec(info)?.[1]);
@@ -336,17 +342,8 @@ export async function preparePaseoStdioPeer({
 		};
 
 		function trustedPeer(socket: Socket) {
-			// The pinned Node runtime has no public descriptor accessor for a
-			// Unix peer. Missing handles fail closed.
-			const fd: unknown = (socket as Socket & { _handle?: { fd?: unknown } })
-				._handle?.fd;
-			if (
-				typeof fd !== "number" ||
-				!Number.isInteger(fd) ||
-				fd < 0 ||
-				!originalSocket
-			)
-				return false;
+			const fd = paseoStdioSocketFd(socket);
+			if (fd === undefined || !originalSocket) return false;
 			const peer = Buffer.alloc(12);
 			const size = Buffer.alloc(4);
 			size.writeUInt32LE(peer.length);

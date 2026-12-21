@@ -1,15 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { fstatSync } from "node:fs";
 import { lstat, readFile, statfs } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { createServer, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { guardedStream, isPaseoStdioControlOpen } from "./peer.mjs";
+import { guardedStream, isPaseoStdioControlOpen, paseoStdioSocketFd } from "./peer.mjs";
 import { protectPaseoStdioProcess } from "./protection.mjs";
 import { paseoP3Launcher, paseoP3RelayPath, paseoStdioRelayCommand, verifyPaseoP3StdioRelay } from "./verify.mjs";
 
 const mount = "/run/paseo-stdio";
 const endpoint = `${mount}/p3.sock`;
+const require = createRequire("/app/package.json");
+const POLLRDHUP = 0x2000;
 const controlEvents = ["end", "finish", "close", "error"] as const;
 const usedPermits = new WeakSet<AbortSignal>();
 export const paseoP3ServerName = "agent-infra-connection";
@@ -26,6 +30,45 @@ type Launch = {
 
 function unavailable() {
 	return new Error("RUNTIME_PASEO_P3_STDIO_UNAVAILABLE");
+}
+
+/** Observe EOF independently of paused or backpressured reads on the accepted socket. */
+function watchPeer(socket: Socket, close: () => void) {
+	const fd = paseoStdioSocketFd(socket);
+	if (fd === undefined) throw unavailable();
+	const identity = fstatSync(fd, { bigint: true });
+	if (!identity.isSocket()) throw unavailable();
+	const koffi: typeof import("koffi") = require("koffi");
+	const libc = koffi.load("libc.so.6");
+	try {
+		const poll = libc.func("int poll(void *fds, unsigned long count, int timeout)");
+		const descriptor = Buffer.alloc(8);
+		descriptor.writeInt32LE(fd);
+		descriptor.writeInt16LE(POLLRDHUP, 4);
+		const open = () => {
+			if (socket.destroyed || paseoStdioSocketFd(socket) !== fd) return false;
+			try {
+				const current = fstatSync(fd, { bigint: true });
+				return current.dev === identity.dev && current.ino === identity.ino &&
+					poll(descriptor, 1, 0) === 0;
+			} catch {
+				return false;
+			}
+		};
+		const watcher = setInterval(() => {
+			if (!open()) close();
+		}, 25).unref();
+		return {
+			open,
+			stop() {
+				clearInterval(watcher);
+				libc.unload();
+			},
+		};
+	} catch {
+		libc.unload();
+		throw unavailable();
+	}
 }
 
 export function paseoP3StdioDeclaration() {
@@ -74,14 +117,16 @@ export async function preparePaseoP3StdioLaunch({
 
 	let peer: Socket | undefined;
 	let stream: Duplex | undefined;
+	let observation: ReturnType<typeof watchPeer> | undefined;
 	let ended = false;
 	const closed = Promise.withResolvers<void>();
-	const live = () => !ended && !originalPermit.aborted && controlLive();
+	const live = () => !ended && !originalPermit.aborted && controlLive() && observation?.open() !== false;
 	const close = () => {
 		if (ended) return;
 		ended = true;
 		originalPermit.removeEventListener("abort", close);
 		for (const event of controlEvents) originalControl.removeListener(event, close);
+		observation?.stop();
 		stream?.destroy();
 		peer?.destroy();
 		server.close(() => closed.resolve());
@@ -96,6 +141,12 @@ export async function preparePaseoP3StdioLaunch({
 			return;
 		}
 		peer = socket;
+		try {
+			observation = watchPeer(socket, close);
+		} catch {
+			close();
+			return;
+		}
 		const channel = guardedStream(socket, live, close);
 		stream = channel.stream;
 		stream.on("error", close);
