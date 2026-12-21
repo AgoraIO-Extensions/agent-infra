@@ -22,6 +22,7 @@ import {
 	type ConversationRuntimeHostPortV1,
 	type ConversationRuntimeOperationEventV2,
 	type ConversationRuntimeReasoningEventV2,
+	type ConversationSkillEvidenceWriteV1,
 	createConversationDispatchUseCaseV1,
 	decideConversationDispatchRetryTransitionV1,
 	decideConversationStopConfirmationStatusV1,
@@ -989,6 +990,83 @@ function nativeParametersClaim(parameters: string, kind: "command" | "skill") {
 		},
 	});
 }
+
+it("commits the original Skill evidence before ACK and recovers it after ACK loss", async () => {
+	const original = nativeParametersClaim("format=brief", "skill");
+	const skill = original.nativeCapability;
+	if (!skill) throw new Error("Expected the original Skill binding");
+	const receipt = {
+		...runtimeEvent(1),
+		schemaVersion: 3 as const,
+		type: "skill.evidence" as const,
+		payload: {
+			fact: "bytes_verified" as const,
+			provider: "pi" as const,
+			sourceCommit: "a".repeat(40),
+			packageDigest: "b".repeat(64),
+			manifestDigest: "c".repeat(64),
+			version: skill.capabilitySourceVersion,
+			capabilityId: skill.capabilityId,
+			directoryRevision: skill.directoryRevision,
+			parametersDigest: skill.parametersDigest,
+			operationRef: "original",
+			attemptRef: "attempt",
+		},
+	};
+	const store = new MemoryDispatchStore(original);
+	const inner = new FakeConversationRuntimeHostV1();
+	const attempts: string[] = [];
+	const reads: (string | undefined)[] = [];
+	const persistSkillEvidence = vi.fn(
+		async ({ previousCursor, event }: ConversationSkillEvidenceWriteV1) => {
+			expect(previousCursor).toBeNull();
+			expect(attempts).toEqual([]);
+			store.current = { ...store.current, runtimeCursor: event.cursor };
+			return "persisted" as const;
+		},
+	);
+	const runtimeHost: ConversationRuntimeHostPortV1 = {
+		dispatch: (request) => inner.dispatch(request),
+		recoverStatus: (request) => inner.recoverStatus(request),
+		recoverOriginalStatus: async () => ({
+			schemaVersion: 2,
+			hostSessionRef: "host-session-conversation-1",
+			executionId: original.executionId,
+			outcome: "found",
+			status: "running",
+		}),
+		async *events(request) {
+			reads.push(request.afterCursor);
+			if (!request.afterCursor) yield receipt;
+			yield runtimeEvent(2);
+		},
+		async acknowledge({ confirmedCursor }) {
+			expect(store.current.runtimeCursor).toBe(confirmedCursor);
+			attempts.push(confirmedCursor);
+			if (attempts.length === 1) throw new Error("ACK response interrupted");
+		},
+	};
+	const events = new MemoryEvents(store);
+	const useCase = createConversationDispatchUseCaseV1(
+		{
+			store,
+			runtimeHost,
+			authorization: authorization(),
+			events: Object.assign(events, { persistSkillEvidence }),
+		},
+		{ retryDelayMs: 0 },
+	);
+	expect(await dispatch(useCase, original.itemId)).toMatchObject({
+		outcome: "retry",
+	});
+	expect(await dispatch(useCase, original.itemId)).toMatchObject({
+		outcome: "accepted",
+	});
+	expect(persistSkillEvidence).toHaveBeenCalledTimes(1);
+	expect(reads).toEqual([undefined, "cursor-1"]);
+	expect(attempts).toEqual(["cursor-1", "cursor-1", "cursor-2"]);
+	expect(inner.sideEffectCount()).toBe(1);
+});
 
 it.each([
 	["ordinary turn", claim()],

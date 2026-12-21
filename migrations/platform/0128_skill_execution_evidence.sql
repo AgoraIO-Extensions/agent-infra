@@ -1,0 +1,1 @@
+ALTER TABLE "platform"."conversation_executions" ADD COLUMN "skill_evidence" jsonb;

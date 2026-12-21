@@ -20,6 +20,10 @@ import {
 	RuntimeRelayKeyBindingV1Schema,
 } from "./host-v4.ts";
 import { canonicalRuntimeRequestSigningPayload } from "./request-signing.ts";
+import {
+	RuntimeJournalEventSchema,
+	runtimeSkillEvidenceVersion,
+} from "./skill-evidence.ts";
 
 // Event requests retain V2 Grant semantics and never carry the private Key field.
 const eventContext = {
@@ -39,6 +43,7 @@ const eventContext = {
 	grant: RuntimeExecutionGrantV2Schema,
 	keyBinding: RuntimeRelayKeyBindingV1Schema,
 	consumer: z.literal("platform_worker_persistence"),
+	skillEvidenceVersion: z.literal(runtimeSkillEvidenceVersion).optional(),
 };
 
 export const RuntimeEventReadRequestV4Schema = z.strictObject({
@@ -55,7 +60,7 @@ export const RuntimeEventReplayResponseV4Schema = z.strictObject({
 	schemaVersion: z.literal(4),
 	hostSessionRef: OpaqueIdV1Schema,
 	executionId: OpaqueIdV1Schema,
-	events: z.array(RuntimeEventSchema),
+	events: z.array(RuntimeJournalEventSchema),
 });
 
 /**
@@ -259,7 +264,11 @@ export function validateRuntimeReplayResponseV4(
 		if (
 			parsed.hostSessionRef !== request.hostSessionRef ||
 			parsed.executionId !== request.executionId ||
-			parsed.events.some((event) => event.executionId !== request.executionId)
+			parsed.events.some(
+				(event) =>
+					event.executionId !== request.executionId ||
+					(event.type === "skill.evidence" && !request.skillEvidenceVersion),
+			)
 		) {
 			throw new Error();
 		}

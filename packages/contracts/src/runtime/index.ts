@@ -39,6 +39,7 @@ export * from "./readiness.ts";
 export * from "./safety-evidence-v1.ts";
 export * from "./safety-evidence-window-v1.ts";
 export * from "./saved-key-candidates.ts";
+export * from "./skill-evidence.ts";
 export * from "./skill-hub.ts";
 
 import { RuntimeBrowserCapabilityProbeEvidenceV1Schema } from "./browser-capability.ts";

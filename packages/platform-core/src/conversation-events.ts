@@ -331,7 +331,25 @@ export type ConversationEventDecisionV1 =
 	  }
 	| { readonly outcome: "stale" };
 
+export type ConversationSkillEvidenceWriteV1 = {
+	readonly hostSessionRef: string;
+	readonly agentId: string;
+	readonly actorId: string;
+	readonly authorizationRevision: string;
+	readonly event: import("@agent-infra/contracts/runtime").RuntimeSkillEvidenceEventV1;
+	readonly conversationId: string;
+	readonly sessionGeneration: number;
+	readonly executionDeliveryFence: number;
+	readonly previousCursor: string | null;
+	readonly dispatchLease: NonNullable<
+		ConversationEventCommandV1["dispatchLease"]
+	>;
+};
+
 export interface ConversationEventTransactionPortV1 {
+	persistSkillEvidence?(
+		write: ConversationSkillEvidenceWriteV1,
+	): Promise<"persisted" | "stale">;
 	persistEvent(
 		request: {
 			readonly command: ConversationEventCommandV1;

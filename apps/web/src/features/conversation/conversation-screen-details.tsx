@@ -569,9 +569,17 @@ function ExecutionDetailBody({
 				{data.invocation?.kind === "skill" && (
 					<>
 						<dt>字节校验</dt>
-						<dd>未核实 · 缺少本次校验回执</dd>
+						<dd>
+							{data.skillEvidence?.byteVerification.status === "verified"
+								? "已校验"
+								: "未核实 · 缺少本次校验回执"}
+						</dd>
 						<dt>原生接受</dt>
-						<dd>未核实 · 缺少本次原生接受回执</dd>
+						<dd>
+							{data.skillEvidence?.nativeAcceptance.status === "verified"
+								? "已接受"
+								: "未核实 · 缺少本次原生接受回执"}
+						</dd>
 						<dt>实际加载</dt>
 						<dd>
 							未核实 ·{" "}

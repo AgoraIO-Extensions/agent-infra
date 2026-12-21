@@ -30,6 +30,7 @@ import type {
 	RuntimeMessagesDiagnosticReceipt,
 	RuntimeMessagesTransportDiagnostic,
 } from "./messages-model-transport.js";
+import * as fixedSkillVerifier from "./paseo-fixed-skill.js";
 import fixedSkillManifest from "./paseo-fixed-skill.manifest.json" with {
 	type: "json",
 };
@@ -843,6 +844,9 @@ it.each(
 			packageRoot: "/opt/agent-infra-paseo-skills/connection-result",
 			entryPath: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
 		};
+		const verify = vi
+			.spyOn(fixedSkillVerifier, "verifyPaseoFixedSkill")
+			.mockResolvedValue(approved);
 		const calls: string[] = [];
 		const nativeSessionId =
 			provider === "codex" ? randomUUID() : `genuine-${provider}-native`;
@@ -975,8 +979,18 @@ it.each(
 					input: selected.input,
 				}),
 			).rejects.toMatchObject({ code: "RUNTIME_TURN_NOT_SUBMITTED" });
+			verify.mockResolvedValueOnce({
+				...approved,
+				packageSha256: "e".repeat(64),
+			});
+			await expect(
+				runtime.execute(selected, {
+					nativeSkill: { ...authority, skillEvidenceVersion: 1 },
+				}),
+			).rejects.toThrow();
+			expect(calls).toEqual([]);
 			const result = await runtime.execute(selected, {
-				nativeSkill: authority,
+				nativeSkill: { ...authority, skillEvidenceVersion: 1 },
 			});
 			expect(result.result).toEqual({ outcome: "accepted", status: "running" });
 			await runtime.close();
@@ -1006,9 +1020,72 @@ it.each(
 				state: "found",
 				record: result,
 			});
+			const evidence = (
+				await runtime.replayJournalEvents(nativeSessionRef, scope.executionId)
+			).filter((event) => event.type === "skill.evidence");
+			expect(evidence.map((event) => event.payload.fact)).toEqual([
+				"bytes_verified",
+				"native_accepted",
+			]);
+			for (const event of evidence) {
+				expect(event.payload).toMatchObject({
+					provider,
+					sourceCommit: approved.sourceRevision,
+					packageDigest: approved.packageSha256,
+					manifestDigest: approved.manifestSha256,
+					parametersDigest: chosen.parametersDigest,
+				});
+				expect(JSON.stringify(event)).not.toContain(nativeSessionId);
+				expect(JSON.stringify(event)).not.toContain(approved.entryPath);
+			}
+			expect(
+				await runtime.replayJournalEvents(
+					nativeSessionRef,
+					scope.executionId,
+					evidence[0]?.cursor,
+				),
+			).toContainEqual(evidence[1]);
+			expect(verify).toHaveBeenCalledTimes(2);
 			await runtime.execute(selected);
 			expect(calls).toEqual(["format=bullets"]);
+			await runtime.close();
+			const statePath = join(path, nativeSessionRef, "state.json");
+			for (const flaw of [
+				"missing acceptance",
+				"wrong native request",
+				"wrong attempt",
+				"wrong package",
+				"wrong key",
+				"wrong operation",
+			] as const) {
+				const altered = structuredClone(state);
+				const turn = altered.turns.at(-1);
+				if (flaw === "missing acceptance") delete turn.paseoSkill.acceptance;
+				if (flaw === "wrong native request")
+					turn.paseoSkill.acceptance.requestId = "other-native-request";
+				for (const event of turn.events) {
+					if (event.type !== "skill.evidence") continue;
+					if (flaw === "wrong attempt")
+						event.payload.attemptRef = "other-attempt";
+					if (flaw === "wrong package")
+						event.payload.packageDigest = "e".repeat(64);
+					if (flaw === "wrong key") event.adapterEventKey += ":foreign";
+					if (flaw === "wrong operation")
+						event.payload.operationRef = "other-operation";
+				}
+				await writeFile(statePath, JSON.stringify(altered));
+				runtime = await open();
+				expect(
+					await runtime.getStatus(nativeSessionRef, scope.executionId),
+				).toBe("completed");
+				await expect(
+					runtime.replayJournalEvents(nativeSessionRef, scope.executionId),
+					flaw,
+				).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+				await runtime.close();
+			}
 		} finally {
+			verify.mockRestore();
 			await runtime.close();
 			await rm(path, { recursive: true, force: true });
 		}

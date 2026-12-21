@@ -441,6 +441,10 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "skillEvidenceVersion": {
+            "const": 1,
+            "type": "number"
+          },
           "traceId": {
             "minLength": 1,
             "type": "string"
@@ -630,6 +634,10 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "skillEvidenceVersion": {
+            "const": 1,
+            "type": "number"
           },
           "traceId": {
             "minLength": 1,
@@ -2051,6 +2059,117 @@
                     }
                   ],
                   "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "adapterEventKey": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "cursor": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "executionId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "occurredAt": {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))[Tt](?:[01]\\d|2[0-3]):[0-5]\\d:(?:[0-5]\\d|60)(?:\\.\\d+)?(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$",
+                      "type": "string"
+                    },
+                    "payload": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "attemptRef": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "capabilityId": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "directoryRevision": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "fact": {
+                          "enum": [
+                            "bytes_verified",
+                            "native_accepted"
+                          ],
+                          "type": "string"
+                        },
+                        "manifestDigest": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "operationRef": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "packageDigest": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "parametersDigest": {
+                          "pattern": "^[a-f0-9]{64}$",
+                          "type": "string"
+                        },
+                        "provider": {
+                          "enum": [
+                            "codex",
+                            "claude",
+                            "pi",
+                            "opencode"
+                          ],
+                          "type": "string"
+                        },
+                        "sourceCommit": {
+                          "pattern": "^[a-f0-9]{40}$",
+                          "type": "string"
+                        },
+                        "version": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "provider",
+                        "sourceCommit",
+                        "version",
+                        "packageDigest",
+                        "manifestDigest",
+                        "capabilityId",
+                        "directoryRevision",
+                        "parametersDigest",
+                        "operationRef",
+                        "attemptRef",
+                        "fact"
+                      ],
+                      "type": "object"
+                    },
+                    "schemaVersion": {
+                      "const": 3,
+                      "type": "number"
+                    },
+                    "type": {
+                      "const": "skill.evidence",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "type",
+                    "adapterEventKey",
+                    "executionId",
+                    "cursor",
+                    "occurredAt",
+                    "payload"
+                  ],
+                  "type": "object"
                 }
               ]
             },
@@ -2317,6 +2436,10 @@
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
+          },
+          "skillEvidenceVersion": {
+            "const": 1,
+            "type": "number"
           },
           "traceId": {
             "minLength": 1,
@@ -3224,6 +3347,10 @@
                     "exclusiveMinimum": 0,
                     "maximum": 9007199254740991,
                     "type": "integer"
+                  },
+                  "skillEvidenceVersion": {
+                    "const": 1,
+                    "type": "number"
                   },
                   "traceId": {
                     "minLength": 1,
@@ -4657,6 +4784,103 @@
               }
             },
             "description": "RuntimeHost response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid RuntimeHost request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Execution Grant is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime session or operation is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Generation, fence, or operation conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost operation failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime or Driver is unavailable"
+          }
+        }
+      }
+    },
+    "/internal/runtime/v4/events/skill-evidence": {
+      "get": {
+        "operationId": "readRuntimeSkillEvidenceVersion",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "skillEvidenceVersion": {
+                      "const": 1,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "skillEvidenceVersion"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Supported Skill evidence transport version"
           },
           "400": {
             "content": {

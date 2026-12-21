@@ -1,5 +1,10 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import {
+	RuntimeSkillEvidenceEventV1Schema,
+	RuntimeSkillEvidenceJournalV1Schema,
+} from "@agent-infra/contracts/runtime";
 import {
 	type ConversationEventCommandV1,
 	type ConversationEventDecisionV1,
@@ -11,6 +16,7 @@ import {
 	type ConversationNormalizedEventV1,
 	type ConversationOperationFactV2,
 	type ConversationPersistedEventPayloadV1,
+	type ConversationSkillEvidenceWriteV1,
 	type FileRecordV1,
 	isBrowserCommandEventV1,
 	isConfirmedResultFileV1,
@@ -30,6 +36,7 @@ import {
 	revalidateArchiveEvent,
 } from "./conversation-archive-recovery.js";
 import postgres from "./observed-postgres.js";
+import { readPaseoStdioSessionBindingV1 } from "./preview-candidate-admission.js";
 import { readSessionSandboxBinding } from "./session-sandbox.js";
 import {
 	recordUnsavedWorkspaceDetail,
@@ -879,7 +886,20 @@ async function insertOperationAudit(
 
 async function currentDispatchLease(
 	transaction: Transaction,
-	command: ConversationEventCommandV1,
+	command: Pick<
+		ConversationEventCommandV1,
+		| "dispatchLease"
+		| "conversationId"
+		| "executionId"
+		| "sessionGeneration"
+		| "deliveryFence"
+	> &
+		Partial<
+			Pick<
+				ConversationEventCommandV1,
+				"operationMetadataOnly" | "event" | "transition"
+			>
+		>,
 	personal: boolean,
 	lockedArchiveIntent: string | undefined,
 	directory: TaskUserDirectoryV1 | undefined,
@@ -908,7 +928,7 @@ async function currentDispatchLease(
 		row.status === "processing" &&
 		(!row.metadata_recovery ||
 			(command.operationMetadataOnly === true &&
-				command.event.type === "execution.operation" &&
+				command.event?.type === "execution.operation" &&
 				command.transition === undefined)) &&
 		row.lease_owner === command.dispatchLease.leaseOwner &&
 		safeInteger(row.delivery_fence, 1) ===
@@ -997,6 +1017,169 @@ export class PostgresConversationEventTransactionV1
 	constructor(options: PostgresConversationEventOptionsV1) {
 		this.#client = postgres(options.databaseUrl, { max: 10 });
 		this.#archiveUserDirectory = options.archiveUserDirectory;
+	}
+
+	async supportsSkillEvidence(): Promise<boolean> {
+		const [row] = await this.#client<{ supported: boolean }[]>`
+			select exists (
+				select 1 from pg_attribute
+				where attrelid = 'platform.conversation_executions'::regclass
+					and attname = 'skill_evidence' and atttypid = 'jsonb'::regtype
+					and not attisdropped
+			) as supported
+		`;
+		return row?.supported === true;
+	}
+
+	async persistSkillEvidence(
+		write: ConversationSkillEvidenceWriteV1,
+	): Promise<"persisted" | "stale"> {
+		const event = RuntimeSkillEvidenceEventV1Schema.parse(write.event);
+		const {
+			conversationId,
+			sessionGeneration,
+			executionDeliveryFence,
+			dispatchLease,
+			previousCursor,
+		} = write;
+		const { executionId } = event;
+		const originalItemId = `conversation:native-capability:${executionId}`;
+		return this.#transaction(async (transaction) => {
+			const archiveIntent = await lockArchiveEventGovernance(
+				transaction,
+				dispatchLease.itemId,
+			);
+			if (!archiveIntent && dispatchLease.itemId !== originalItemId)
+				return "stale";
+			await transaction`lock table platform.platform_user_disables in share mode`;
+			const [agent] = await transaction<{ authorized: boolean }[]>`
+				select 1 as authorized from platform.agents
+				where id = ${write.agentId} and authorization_revision = ${write.authorizationRevision}
+				for share
+			`;
+			if (!agent) return "stale";
+			const conversation = await lockConversation(transaction, conversationId);
+			if (
+				!conversation ||
+				conversation.personal ||
+				safeInteger(conversation.session_generation, 1) !== sessionGeneration ||
+				!(await currentDispatchLease(
+					transaction,
+					{
+						conversationId,
+						executionId,
+						sessionGeneration,
+						dispatchLease,
+						deliveryFence: executionDeliveryFence,
+					},
+					false,
+					archiveIntent,
+					this.#archiveUserDirectory,
+				))
+			)
+				return "stale";
+			const execution = await readExecution(
+				transaction,
+				conversationId,
+				executionId,
+			);
+			if (
+				!execution ||
+				execution.agent_id !== write.agentId ||
+				execution.actor_id !== write.actorId ||
+				execution.runtime_submit_protocol !== "v4" ||
+				execution.channel_id !== "web" ||
+				safeInteger(execution.session_generation, 1) !== sessionGeneration ||
+				safeInteger(execution.delivery_fence, 0) !== executionDeliveryFence
+			)
+				return "stale";
+			const candidate = await readPaseoStdioSessionBindingV1(
+				transaction,
+				conversationId,
+				execution.agent_id,
+			);
+			const { fact, ...binding } = event.payload;
+			if (
+				candidate?.provider !== binding.provider ||
+				candidate.sourceCommit !== binding.sourceCommit
+			)
+				unavailable();
+			const [authorized] = await transaction`
+				select t.id from platform.task_authorization_records t
+				where t.execution_id = ${executionId} and t.revoked_at is null
+					and t.boundary->'principal'->>'id' = ${write.actorId}
+					and t.boundary->'principal'->>'kind' = 'user'
+					and t.boundary->>'agentId' = ${write.agentId}
+					and t.boundary->>'channelId' = 'web'
+					and t.boundary->>'agentAuthorizationRevision' = ${write.authorizationRevision}
+				for share
+			`;
+			if (!authorized) return "stale";
+			const [row] = await transaction<
+				{ skill_evidence: unknown; last_runtime_cursor: string | null }[]
+			>`
+				select e.skill_evidence, e.last_runtime_cursor
+				from platform.conversation_executions e
+				join platform.outbox_items o on o.id = ${originalItemId}
+					and o.scope_type = 'conversation' and o.scope_id = e.conversation_id
+					and o.operation = 'conversation.native-capability.invoke.v1'
+					and o.payload->>'capabilityKind' = 'skill'
+					and o.payload->>'executionId' = e.execution_id
+					and o.payload->>'conversationId' = e.conversation_id
+					and o.payload->>'agentId' = e.agent_id and o.payload->>'actorId' = e.actor_id
+					and o.payload->>'channelId' = e.channel_id and o.payload->>'turnId' = e.turn_id
+					and o.payload->>'sessionGeneration' = e.session_generation::text
+					and o.payload->>'capabilityId' = ${binding.capabilityId}
+					and o.payload->>'capabilitySourceVersion' = ${binding.version}
+					and o.payload->>'directoryRevision' = ${binding.directoryRevision}
+					and o.payload->>'parametersDigest' = ${binding.parametersDigest}
+				where e.execution_id = ${executionId} and e.conversation_id = ${conversationId}
+					and e.authorization_revision = ${write.authorizationRevision}
+					and coalesce(e.accepted_original_host_session_ref,e.original_submit_host_session_ref) = ${write.hostSessionRef}
+					and not exists (select 1 from platform.platform_user_disables d where d.user_id=e.actor_id)
+			`;
+			if (!row) return "stale";
+			const journal =
+				row.skill_evidence === null
+					? undefined
+					: RuntimeSkillEvidenceJournalV1Schema.parse(row.skill_evidence);
+			const existing =
+				fact === "bytes_verified" ? journal?.bytes : journal?.native;
+			if (existing) {
+				if (!isDeepStrictEqual(existing, event)) unavailable();
+				return "persisted";
+			}
+			if (
+				row.last_runtime_cursor !== previousCursor ||
+				event.cursor === previousCursor
+			)
+				unavailable();
+			if (fact === "native_accepted") {
+				if (!journal) unavailable();
+				const { fact: previousFact, ...previousBinding } =
+					journal.bytes.payload;
+				if (
+					previousFact !== "bytes_verified" ||
+					!isDeepStrictEqual(previousBinding, binding) ||
+					journal.bytes.adapterEventKey === event.adapterEventKey ||
+					journal.bytes.cursor === event.cursor
+				)
+					unavailable();
+			}
+			const next =
+				fact === "bytes_verified"
+					? { bytes: event }
+					: { bytes: journal?.bytes, native: event };
+			// This fact advances only the Runtime cursor. It has no public timeline event.
+			const updated = await transaction`
+				update platform.conversation_executions
+				set skill_evidence = ${transaction.json(next as JsonValue)}, last_runtime_cursor = ${event.cursor}, updated_at = now()
+				where execution_id = ${executionId} and conversation_id = ${conversationId}
+				returning execution_id
+			`;
+			if (updated.length !== 1) unavailable();
+			return "persisted";
+		});
 	}
 
 	async persistEvent(

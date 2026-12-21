@@ -187,6 +187,7 @@ export const conversationExecutions = platformSchema.table(
 		}),
 		checkpointAdmission: jsonb("checkpoint_admission"),
 		checkpointResult: jsonb("checkpoint_result"),
+		skillEvidence: jsonb("skill_evidence"),
 	},
 	(table) => [
 		check(

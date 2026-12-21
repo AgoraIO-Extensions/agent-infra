@@ -118,6 +118,7 @@ describe("0033 typed generation tombstone upgrade", () => {
 				required_checkpoint_sequence: null,
 				checkpoint_admission: null,
 				checkpoint_result: null,
+				skill_evidence: null,
 			})),
 		);
 		expect(

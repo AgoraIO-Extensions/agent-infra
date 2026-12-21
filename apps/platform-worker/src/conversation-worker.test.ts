@@ -32,6 +32,11 @@ const mocks = vi.hoisted(() => ({
 	dispatchAssemblyThrows: false,
 	signal: undefined as AbortSignal | undefined,
 	channelAuthorizationCurrent: undefined as unknown,
+	supportsSkillEvidence: undefined as (() => Promise<boolean>) | undefined,
+	skillEvidenceTransactionMethods: {} as {
+		supportsSkillEvidence?: () => Promise<boolean>;
+		persistSkillEvidence?: () => Promise<void>;
+	},
 	transaction: undefined as unknown,
 	observedEvents: { persist: vi.fn() },
 	observedFactory: vi.fn(),
@@ -63,6 +68,7 @@ vi.mock("@agent-infra/platform-store", () => ({
 	}),
 	PostgresConversationEventTransactionV1: class {
 		constructor() {
+			Object.assign(this, mocks.skillEvidenceTransactionMethods);
 			mocks.transaction = this;
 		}
 		close = mocks.eventsClose;
@@ -108,8 +114,10 @@ vi.mock("./conversation-runtime.js", () => ({
 	createConversationRuntimeV2: (options: {
 		signal: AbortSignal;
 		channelAuthorizationCurrent?: unknown;
+		supportsSkillEvidence?: () => Promise<boolean>;
 	}) => {
 		mocks.channelAuthorizationCurrent = options.channelAuthorizationCurrent;
+		mocks.supportsSkillEvidence = options.supportsSkillEvidence;
 		mocks.signal = options.signal;
 		return {
 			authorization: { authorize: mocks.authorize },
@@ -165,6 +173,8 @@ beforeEach(() => {
 	mocks.recordSandbox.mockReset();
 	mocks.prepareSandbox.mockResolvedValue(true);
 	mocks.transaction = undefined;
+	mocks.supportsSkillEvidence = undefined;
+	mocks.skillEvidenceTransactionMethods = {};
 	mocks.dispatchEvents = undefined;
 	vi.mocked(options.log).mockReset();
 });
@@ -1057,6 +1067,43 @@ it("observes persisted conversation events through the original transaction", as
 		telemetry,
 	});
 	expect(mocks.dispatchEvents).toBe(mocks.observedEvents);
+	expect(mocks.supportsSkillEvidence).toBeUndefined();
+	await worker.stop();
+});
+
+it.each(["supportsSkillEvidence", "persistSkillEvidence"] as const)(
+	"keeps the legacy event consumer when the transaction only implements %s",
+	async (method) => {
+		mocks.skillEvidenceTransactionMethods = { [method]: vi.fn() };
+		const worker = createPlatformConversationWorkerV2({
+			...options,
+			observability: { record: vi.fn() },
+		});
+		expect(mocks.dispatchEvents).toBe(mocks.observedEvents);
+		expect(mocks.supportsSkillEvidence).toBeUndefined();
+		await worker.stop();
+	},
+);
+
+it("negotiates Skill evidence and persists it through the same transaction", async () => {
+	const supportsSkillEvidence = vi.fn(async () => true);
+	const persistSkillEvidence = vi.fn(async () => {});
+	mocks.skillEvidenceTransactionMethods = {
+		supportsSkillEvidence,
+		persistSkillEvidence,
+	};
+	const worker = createPlatformConversationWorkerV2({
+		...options,
+		observability: { record: vi.fn() },
+	});
+	const events = mocks.dispatchEvents as {
+		persistSkillEvidence(): Promise<void>;
+	};
+	await expect(mocks.supportsSkillEvidence?.()).resolves.toBe(true);
+	await events.persistSkillEvidence();
+	expect(events).toMatchObject(mocks.observedEvents);
+	expect(supportsSkillEvidence.mock.contexts).toEqual([mocks.transaction]);
+	expect(persistSkillEvidence.mock.contexts).toEqual([mocks.transaction]);
 	await worker.stop();
 });
 
