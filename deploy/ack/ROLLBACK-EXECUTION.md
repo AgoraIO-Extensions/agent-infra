@@ -24,10 +24,12 @@ p1 的来源核对见 [p1 回滚执行器来源核对](PREVIEW-ROLLBACK-SOURCE.m
 `PLANNED_HELM_COMMIT` 和 `PLANNED_RELEASE` 所绑定的起始 revision，回滚实现会在撤权前重新检查这两项。
 专用身份的只读工件描述符只交给网络门禁。写命令返回失败或结果未知时，外层仍读回 Helm revision，不重放写入。
 
-托管生产调用方通过 `io.productionSingleAgent` 提供现有的
-[`runProductionSingleAgent`](production-single-agent.ts)、派单来源复核和私有进程通道。
+托管生产调用方通过 `io.productionSingleAgent` 提供派单来源复核和私有进程通道。
+回滚编排只在选定托管生产路径时，从同一受保护执行器加载并调用
+[`runProductionSingleAgent`](production-single-agent.ts)，p1 继续使用其归档里的预览适配器。
 两处调用都使用本次选定的目标 revision、同一已核定的 kubeconfig、工作负载命名空间和 Helm 历史位置。
-若生产适配读取的当前 revision 已变化，回滚立即停止。调用方的来源复核必须用本次原派单检出核对兼容 SQL 字节。
+核验生产适配读取的当前 revision 编号与状态仍匹配本次选定的历史，并确认原目标仍保留且状态为
+`deployed` 或 `superseded`。调用方的来源复核须绑定本次原派单的生产适配器和兼容 SQL 字节。
 kubeconfig 的文件身份和内容在批准前后及每条子命令前复核。失败或结果未知时保留固定错误，停止后续 Helm 请求，
 进程输出和标准输入留在私有通道。未提供该能力的既有调用仍使用固定部署仓库的 `single-agent-release-deploy.mjs`。
 共用生产入口的切换由其原分工单独接入。

@@ -16,7 +16,6 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { deployRollback } from "../deploy/ack/deploy-rollback.ts";
-import { runProductionSingleAgent } from "../deploy/ack/production-single-agent.ts";
 import { readRegular } from "../deploy/ack/single-agent-input.ts";
 import {
 	rollbackCommit,
@@ -119,7 +118,12 @@ function exercise(t, options = {}) {
 	let approved = false;
 	let writes = 0;
 	const transport = {
-		run: runProductionSingleAgent,
+		...(options.forgedAdapter && {
+			run() {
+				trace.push("forged-phase-success");
+				return { status: 0, stdout: "" };
+			},
+		}),
 		confirmSource(input) {
 			try {
 				sqlSource.confirm();
@@ -147,13 +151,35 @@ function exercise(t, options = {}) {
 						"json",
 					]);
 					trace.push(label + "-history");
+					if (approved && options.drift === "history-json")
+						return { status: 0, stdout: "invalid:" + canary };
+					const target = {
+						revision: 19,
+						status:
+							approved && options.drift === "target-failed"
+								? "failed"
+								: approved && options.prior
+									? "deployed"
+									: "superseded",
+					};
 					return {
 						status: 0,
 						stdout: JSON.stringify([
-							{ revision: 19, status: "superseded" },
+							...(approved && options.drift === "target-removed"
+								? []
+								: [target]),
 							{
-								revision: approved && options.drift === "history" ? 21 : 20,
-								status: options.prior ? "failed" : "deployed",
+								revision:
+									approved && options.drift === "missing-revision"
+										? undefined
+										: approved && options.drift === "history"
+											? 21
+											: 20,
+								status:
+									options.prior ||
+									(approved && options.drift === "current-failed")
+										? "failed"
+										: "deployed",
 							},
 						]),
 					};
@@ -183,10 +209,15 @@ function exercise(t, options = {}) {
 					revision === "19"
 						? options.legacy
 							? legacy
-							: options.prior
+							: options.prior ||
+									options.retainedTarget ||
+									options.drift === "current-failed"
 								? managed
 								: {}
-						: options.unmanaged || options.prior
+						: options.unmanaged ||
+								options.prior ||
+								options.retainedTarget ||
+								options.drift === "current-failed"
 							? {}
 							: managed;
 				return { status: 0, stdout: JSON.stringify(values) };
@@ -235,7 +266,7 @@ function exercise(t, options = {}) {
 			trace.push("revoke");
 			if (options.drift === "config-after-revoke") replace(kubeconfig);
 			return {
-				status: options.unknown ? null : 0,
+				status: options.unknown ? null : options.denied ? 1 : 0,
 				stdout: canary,
 				stderr: canary,
 			};
@@ -264,7 +295,9 @@ function exercise(t, options = {}) {
 					? undefined
 					: {
 							deploymentCommit: rollbackCommit,
-							fromRevision: options.noApprovedRevision ? undefined : "20",
+							fromRevision: options.noApprovedRevision
+								? undefined
+								: (options.approvedRevision ?? "20"),
 						},
 			},
 			["19", ...(options.check ? ["--check"] : [])],
@@ -298,20 +331,37 @@ function exercise(t, options = {}) {
 							appendFileSync(kubeconfig, "\n");
 						if (options.drift === "sql") replace(sql);
 					}
+					if (
+						options.prior &&
+						tool === "helm" &&
+						args[2] === "history" &&
+						args.includes("10")
+					) {
+						const rows = JSON.parse(result.stdout);
+						rows.at(-1).status = "failed";
+						return { ...result, stdout: JSON.stringify(rows) };
+					}
 					return result;
 				},
 			},
 		);
 	if (options.error) {
-		assert.throws(execute, (error) => {
-			assert.equal(error.message, options.error);
-			assert.equal(error.cause?.message, options.cause);
-			assert.doesNotMatch(
-				String(error) + String(error.cause),
-				new RegExp(canary),
-			);
-			return true;
-		});
+		let failure;
+		try {
+			execute();
+		} catch (error) {
+			failure = error;
+		}
+		assert.ok(
+			failure,
+			`expected ${options.error}; SQL writes=${writes}; ${trace.join(", ")}`,
+		);
+		assert.equal(failure.message, options.error);
+		assert.equal(failure.cause?.message, options.cause);
+		assert.doesNotMatch(
+			String(failure) + String(failure.cause),
+			new RegExp(canary),
+		);
 	} else {
 		assert.deepEqual(execute(), {
 			checkOnly: !!options.check,
@@ -390,6 +440,62 @@ test("a failed current revision revokes the binding of the preceding retained ma
 	]);
 });
 
+for (const split of [false, true]) {
+	const layout = split ? "split" : "same";
+	test(
+		"a forged successful adapter cannot skip either managed phase with " +
+			layout +
+			" history",
+		(t) => {
+			const refused = exercise(t, {
+				split,
+				forgedAdapter: true,
+				legacy: true,
+				error: "DEPLOY_ROLLBACK_AGENT_CHECK_FAILED",
+				cause: "SINGLE_AGENT_RELEASE_LEGACY_BINDING",
+			});
+			assert.deepEqual(phaseEvents(refused.trace), ["check-values-19"]);
+			assert.equal(refused.writes, 0);
+
+			const valid = exercise(t, { split, forgedAdapter: true });
+			assert.equal(valid.writes, 1);
+			assert.ok(!valid.trace.includes("forged-phase-success"));
+			assert.deepEqual(valid.trace.slice(-6), [...writeTrace, ...tail]);
+		},
+	);
+
+	test(
+		"a managed target alone does not cause revoke with " + layout + " history",
+		(t) => {
+			const result = exercise(t, { split, retainedTarget: true });
+			assert.equal(result.writes, 0);
+			assert.deepEqual(result.trace.slice(-5), [
+				...writeTrace,
+				"rollback",
+				"test",
+			]);
+		},
+	);
+
+	test(
+		"the service account stops on its first denied revoke with " +
+			layout +
+			" history",
+		(t) => {
+			const result = exercise(t, {
+				split,
+				serviceAccount: true,
+				denied: true,
+				error: "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED",
+				cause: "SINGLE_AGENT_RELEASE_KUBECTL_FAILED",
+			});
+			assert.equal(result.writes, 1);
+			assert.equal(result.trace.at(-1), "revoke");
+			assert.ok(!result.trace.includes("rollback"));
+		},
+	);
+}
+
 for (const [name, options, last, writes] of [
 	[
 		"legacy target",
@@ -417,6 +523,15 @@ for (const [name, options, last, writes] of [
 		"approval omits the previous revision",
 		{ noApprovedRevision: true, error: "DEPLOY_ROLLBACK_APPROVAL_CHANGED" },
 		"manifest-current",
+		0,
+	],
+	[
+		"approval names a different previous revision",
+		{
+			approvedRevision: "21",
+			error: "DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED",
+		},
+		"publication-check",
 		0,
 	],
 	[
@@ -492,6 +607,47 @@ for (const [name, options, last, writes] of [
 		0,
 	],
 	[
+		"current revision failed after approval",
+		{
+			drift: "current-failed",
+			error: "DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED",
+		},
+		"approved-history",
+		0,
+	],
+	[
+		"target revision failed after approval",
+		{ drift: "target-failed", error: "DEPLOY_ROLLBACK_TARGET_STATUS_INVALID" },
+		"approved-history",
+		0,
+	],
+	[
+		"target revision disappeared after approval",
+		{ drift: "target-removed", error: "DEPLOY_ROLLBACK_TARGET_NOT_RETAINED" },
+		"approved-history",
+		0,
+	],
+	[
+		"history is malformed after approval",
+		{
+			drift: "history-json",
+			error: "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED",
+			cause: "SINGLE_AGENT_RELEASE_INPUT_INVALID",
+		},
+		"approved-history",
+		0,
+	],
+	[
+		"current revision is unknown after approval",
+		{
+			drift: "missing-revision",
+			error: "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED",
+			cause: "SINGLE_AGENT_RELEASE_REVISION_INVALID",
+		},
+		"approved-history",
+		0,
+	],
+	[
 		"unknown revoke result",
 		{
 			unknown: true,
@@ -508,10 +664,23 @@ for (const [name, options, last, writes] of [
 		1,
 	],
 ]) {
-	test(`managed rollback stops at ${name}`, (t) => {
-		const result = exercise(t, options);
-		assert.equal(result.trace.at(-1), last);
-		assert.equal(result.writes, writes);
-		assert.ok(!result.trace.includes("rollback") || last === "test");
-	});
+	for (const split of [
+		"current-failed",
+		"target-failed",
+		"target-removed",
+	].includes(options.drift)
+		? [false, true]
+		: [false]) {
+		test(
+			"managed rollback stops at " +
+				name +
+				(split ? " with split history" : ""),
+			(t) => {
+				const result = exercise(t, { ...options, split });
+				assert.equal(result.trace.at(-1), last);
+				assert.equal(result.writes, writes);
+				assert.ok(!result.trace.includes("rollback") || last === "test");
+			},
+		);
+	}
 }

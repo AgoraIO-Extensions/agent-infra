@@ -1,14 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareRollback } from "./deploy-rollback-preflight.ts";
 import { verifyPreviewRollbackSource } from "./preview-rollback-source.ts";
 import { runPreviewSingleAgentRollback } from "./preview-single-agent-rollback.ts";
 import { previewNamespace } from "./preview-slot.ts";
-import type { runProductionSingleAgent } from "./production-single-agent.ts";
 import { readRegular } from "./single-agent-input.ts";
 
+type ProductionAgent = typeof import("./production-single-agent.ts");
 type Target = {
 	environment: string;
 	release: string;
@@ -34,12 +35,11 @@ type Operations = {
 	executorEnvironment?: NodeJS.ProcessEnv;
 	/** Keep the adapter's stdin and captured output separate from the rollback command log. */
 	singleAgentStart?: NonNullable<Parameters<typeof runPreviewSingleAgentRollback>[2]>;
-	/** A managed production caller supplies its already bound executable and private transport. */
+	/** A managed production caller supplies source verification and its private transport. */
 	productionSingleAgent?: {
-		run: typeof runProductionSingleAgent;
 		/** Recheck the original dispatch source. If provided, verify the exact compatibility SQL input. */
 		confirmSource: (sql?: string) => void;
-		start: Parameters<typeof runProductionSingleAgent>[2];
+		start: Parameters<ProductionAgent["runProductionSingleAgent"]>[2];
 	};
 };
 
@@ -60,11 +60,40 @@ function checkKubeconfig<T>(read: () => T, preview: boolean): T {
 
 const withoutTrailingNewlines = (text: string) => text.replace(/\n+$/u, "");
 
-function reportedRevision(text: string): unknown {
+type HistoryRow = { revision?: unknown; status?: unknown };
+
+function readProductionHistory(text: string): HistoryRow[] | undefined {
 	try {
-		const rows = JSON.parse(text);
-		return Array.isArray(rows) ? rows.at(-1)?.revision : undefined;
-	} catch { return undefined; }
+		const rows: unknown = JSON.parse(text);
+		if (Array.isArray(rows) && rows.length > 0 &&
+			rows.every(row => row && typeof row === "object" && !Array.isArray(row))) return rows;
+	} catch { /* Exclude the private Helm response from the error. */ }
+	return undefined;
+}
+
+function requireRetainedProductionHistory(text: string, targetRevision: string, expected: HistoryRow) {
+	const rows = readProductionHistory(text);
+	const current = rows?.at(-1);
+	// The real adapter rejects malformed history and preserves the phase-specific failure.
+	if (!rows || !current || typeof current.revision !== "number" || !Number.isSafeInteger(current.revision) ||
+		current.revision < 1 || typeof current.status !== "string") return;
+	if (current.revision !== expected.revision || current.status !== expected.status)
+		throw new RollbackError("DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED");
+	const retained = rows.find(row => String(row.revision) === targetRevision);
+	if (!retained) throw new RollbackError("DEPLOY_ROLLBACK_TARGET_NOT_RETAINED");
+	if (retained.status !== "deployed" && retained.status !== "superseded")
+		throw new RollbackError("DEPLOY_ROLLBACK_TARGET_STATUS_INVALID");
+}
+
+const productionSourceError = () => new RollbackError("DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED");
+
+function loadProductionAgent(): ProductionAgent["runProductionSingleAgent"] {
+	try {
+		// The p1 dispatch archive does not carry this production-only dependency.
+		const module: ProductionAgent = createRequire(import.meta.url)("./production-single-agent.ts");
+		if (typeof module.runProductionSingleAgent === "function") return module.runProductionSingleAgent;
+	} catch { /* Report an unavailable protected module without exposing its path. */ }
+	throw productionSourceError();
 }
 
 /** Check or execute one rollback against an already bound installation and source. */
@@ -72,9 +101,11 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 	const { environment, release, namespace, helmHistoryNamespace = namespace, kubeconfig } = target;
 	const preview = environment === "p1";
 	const suppliedProductionAgent = environment === "prod" ? io.productionSingleAgent : undefined;
-	const productionAgent = suppliedProductionAgent !== undefined ? { ...suppliedProductionAgent } : undefined;
-	const productionSourceError = () => new RollbackError("DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED");
-	if (productionAgent && (typeof productionAgent.run !== "function" || typeof productionAgent.confirmSource !== "function" ||
+	const productionAgent = suppliedProductionAgent === undefined ? undefined : {
+		confirmSource: suppliedProductionAgent?.confirmSource,
+		start: suppliedProductionAgent?.start,
+	};
+	if (productionAgent && (typeof productionAgent.confirmSource !== "function" ||
 		typeof productionAgent.start !== "function")) throw productionSourceError();
 	const confirmProductionSource = (input?: string) => {
 		try { productionAgent?.confirmSource(input); }
@@ -156,8 +187,14 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 	let previewVersion: string | undefined;
 	let completed = false;
 	try {
+		let originalHistory = "";
 		const selected = prepareRollback({ ...target, preview }, args, {
-			helm, kubectl, guardTarget,
+			helm(...args) {
+				const result = helm(...args);
+				if (productionAgent && args[0] === "history" && result.status === 0) originalHistory = result.stdout;
+				return result;
+			},
+			kubectl, guardTarget,
 			confirm: () => {
 				if (!io.confirm()) throw new RollbackError("DEPLOY_ROLLBACK_NOT_CONFIRMED");
 				if (productionAgent) confirmKubeconfig();
@@ -182,25 +219,24 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			if (productionAgent) {
 				confirmProductionSource();
 				confirmKubeconfig();
+				const runProductionAgent = loadProductionAgent();
+				const originalCurrent = readProductionHistory(originalHistory)?.at(-1);
+				if (!originalCurrent) throw new RollbackError("DEPLOY_ROLLBACK_HISTORY_INVALID");
 				let protectionFailure: unknown;
-				const result = productionAgent.run({
+				const protect = (verify: () => void) => {
+					try { verify(); }
+					catch (error) { protectionFailure = error; throw error; }
+				};
+				const result = runProductionAgent({
 					root: target.deploymentRoot, release, namespace, helmHistoryNamespace, kubeconfig,
 				}, { phase, revision: targetRevision }, (tool, args, input) => {
-					try {
+					protect(() => {
 						confirmProductionSource(input);
 						confirmKubeconfig();
-					} catch (error) {
-						protectionFailure = error;
-						throw error;
-					}
+					});
 					const response = productionAgent.start(tool, args, input);
-					if (tool === "helm" && args[2] === "history" && response.status === 0) {
-						const current = reportedRevision(response.stdout);
-						if (typeof current === "number" && Number.isSafeInteger(current) && current !== currentRevision) {
-							protectionFailure = new RollbackError("DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED");
-							throw protectionFailure;
-						}
-					}
+					if (tool === "helm" && args[2] === "history" && response.status === 0)
+						protect(() => requireRetainedProductionHistory(response.stdout, targetRevision, originalCurrent));
 					return response;
 				});
 				if (protectionFailure) throw protectionFailure;
