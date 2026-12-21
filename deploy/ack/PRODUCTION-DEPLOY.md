@@ -410,6 +410,12 @@ Helm 回滚时，执行器用归档 revision 核对同一份 manifest 和 values
   实际运行镜像、挂载和进程证据，写入仅含 revision 和就绪副本数的 Verify 回执。调用失败即 Verify 失败。
 - 普通部署写前使用同一派单执行器的 `--verify-capacity-mount` 核对正式渲染、归档及已采用尝试。
   挂载拒绝在后续审批和写入前停止。只读核验按需使用派单根冻结锁安装依赖，复用本次已完成的根依赖准备。
+- Plan、Apply、Diff、Verify 及发布恢复的缓存查询使用本次受保护派单的 `template-preflight-cache-status.ts`。
+  查询沿用同一配置、已有结果和容量判定，强制选项只投影本次待测项。发布恢复继续只读原部署的已采用结果。
+- 使用已选 App 渲染协议时，Apply 在原有网络检查、审批和引导之后，调用派单的 `production-template-preflight.ts`
+  完成普通与留存实测。两类实测复用本次已核对的部署根、私有清单、目标和测量授权。历史回执、基准确认和 SDK
+  过渡可同时使用这条路径。旧渲染协议仍通过 `deploy.sh prod preflight` 和 `deploy.sh prod preflight-retained`
+  兼容测量，部署仓库继续提供环境和既有读取接口。
 
 首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
 
@@ -504,7 +510,7 @@ kubectl -n agent-infra-deployer get secret production-secret-baseline -o json |
 | `DEPLOY_STAGE_RENDER_INPUTS` | 渲染覆盖与模板发布 ID |
 | `DEPLOY_STAGE_RENDER` | `preflight-manifest` 调用与渲染结果 |
 | `DEPLOY_STAGE_IMAGE_CACHE` | ImageCache 选择与 Apply 写前复核 |
-| `DEPLOY_STAGE_PREFLIGHT_RESULTS` | 预检存储、`template-preflight.mjs` 缓存状态与现有证据 |
+| `DEPLOY_STAGE_PREFLIGHT_RESULTS` | 预检存储、受保护派单的缓存状态与现有证据 |
 | `DEPLOY_STAGE_MEASUREMENT` | 测量账本、工具与测量准备 |
 | `DEPLOY_STAGE_TEMPLATE_PREFLIGHT` | `deploy.sh preflight` |
 | `DEPLOY_STAGE_RETAINED_PREFLIGHT` | `deploy.sh preflight-retained` |

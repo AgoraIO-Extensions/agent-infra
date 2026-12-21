@@ -25,7 +25,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -116,6 +116,12 @@ const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
 );
 const registryEntry = "deploy/ack/production-template-registry.ts";
+const cacheStatusEntry = "deploy/ack/template-preflight-cache-status.ts";
+const measureEntry = "deploy/ack/production-template-preflight.ts";
+function writeDispatchFixture(workspace, path, contents) {
+	writeFileSync(join(workspace, path), contents);
+	writeFileSync(join(workspace, "..", basename(path) + ".pinned"), contents);
+}
 const registrySources = [
 	registryEntry,
 	"deploy/ack/production-preflight-source.ts",
@@ -1252,13 +1258,32 @@ const args = process.argv.slice(2);
 			key.startsWith("evidence/capacity/"),
 		)?.[1];
 	mkdirSync(join(lane, "scripts"), { recursive: true });
-	writeFileSync(
-		join(lane, "scripts", "template-preflight.mjs"),
+	writeDispatchFixture(
+		workspace,
+		cacheStatusEntry,
 		`
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
-const args = process.argv.slice(2);
-if (args.includes("--verify-live") || args.includes("--verify-capacity-mount")) process.exit(95);
+import { appendFileSync, existsSync, fstatSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [rootFlag, deploymentRoot, ...args] = process.argv.slice(2);
+const cwd = process.cwd();
+const expectedRoot = realpathSync(join(process.env.RUNNER_TEMP, "deploy-executor/helm/agent-infra"));
+const [envFlag, lane, operation, renderedFlag, rendered] = args;
+if (rootFlag !== "--deployment-root" || deploymentRoot !== expectedRoot || cwd !== join(expectedRoot, "..") ||
+  envFlag !== "--env" || lane !== "prod" || operation !== "--cache-status" || renderedFlag !== "--rendered" ||
+  args.length !== 5 || (statSync(rendered).mode & 0o777) !== 0o600 ||
+  process.env.AGENT_INFRA_KUBECONFIG !== process.env.KUBECONFIG || process.env.ACTIONS_RUNTIME_TOKEN ||
+  (() => { try { return fstatSync(3).isFile(); } catch { return false; } })()) process.exit(95);
+appendFileSync(${JSON.stringify(join(root, "protected-cache-calls"))}, process.env.AGENT_INFRA_PRODUCTION_PHASE + "\\n");
+const drift = process.env.TEST_CACHE_TOOL_DRIFT;
+if (drift) {
+  const file = drift === "manifest" ? rendered : drift === "release" ? process.env.AGENT_INFRA_RELEASE_FILE : import.meta.filename;
+  const replacement = file + ".replacement";
+  writeFileSync(replacement, readFileSync(file), { mode: 0o600, flag: "wx" });
+  renameSync(replacement, file);
+}
+const deploymentUrl = pathToFileURL(deploymentRoot + "/scripts/");
 const files = ${JSON.stringify(files)};
 if (process.env.FAIL_CACHE_STATUS === "yes") process.exit(8);
 if (process.env.REQUIRE_RETAINED_SDK_ORIGINALS === "1" &&
@@ -1280,7 +1305,7 @@ if (${Boolean(bridgeMeasured)}) {
   if (${Boolean(recoverySnapshot)} && ((process.env.DEPLOY_COMMAND === "deploy" && process.env.DEPLOY_BASELINE_CONFIRMATION) || existsSync(${JSON.stringify(join(root, "candidate-adopted"))}))) {
     const files = ${JSON.stringify(recoveryFiles || {})};
     const values = ${JSON.stringify(recoverySnapshot?.files ?? {})};
-    const root = new URL("../.secrets/prod/", import.meta.url);
+    const root = new URL("../.secrets/prod/", deploymentUrl);
     const valid = key => existsSync(new URL(files[key], root)) &&
       readFileSync(new URL(files[key], root)).toString("base64") === values[key];
     const current = valid("api/template-validation-codex.json");
@@ -1293,7 +1318,7 @@ if (${Boolean(bridgeMeasured)}) {
     process.exit(0);
   }
   const bridgeFiles = ${JSON.stringify(bridgeFiles || {})};
-  const root = new URL("../.secrets/prod/", import.meta.url);
+  const root = new URL("../.secrets/prod/", deploymentUrl);
   const measured = ${JSON.stringify(bridgeMeasured?.files ?? {})};
   const matches = name => existsSync(new URL(bridgeFiles[name], root)) &&
     readFileSync(new URL(bridgeFiles[name], root)).toString("base64") === measured[name];
@@ -1308,24 +1333,24 @@ if (${Boolean(bridgeMeasured)}) {
   process.exit(0);
 }
 if (process.env.CHECK_HISTORIC_SETTINGS === "1") {
-	if (readFileSync(new URL("../environments/prod/template-preflight.json",import.meta.url),"utf8") !== "adopted settings") process.exit(6);
-	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8"));
+	if (readFileSync(new URL("../environments/prod/template-preflight.json",deploymentUrl),"utf8") !== "adopted settings") process.exit(6);
+	JSON.parse(readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",deploymentUrl),"utf8"));
 }
-if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",import.meta.url), "utf8"));
+if (process.env.CHECK_INSTALLATION_JSON === "1") JSON.parse(readFileSync(new URL("../.secrets/prod/material/installation.json",deploymentUrl), "utf8"));
 const currentTargets = ${JSON.stringify(projectionGroups.current)};
 const retainedTargets = ${JSON.stringify(projectionGroups.retained)};
 const modelFixture = ${projectionRetainedMisses !== undefined};
-const root = new URL("../", import.meta.url);
+const root = new URL("../", deploymentUrl);
 const retainedMissingCount = existsSync(new URL(".retained", root)) ? 0 : ${projectionRetainedMisses ?? 0};
 const forceCurrent = process.env.AGENT_INFRA_PREFLIGHT_FORCE_CURRENT ?? "";
 const forceRetained = process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED ?? "";
-const complete = Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,import.meta.url)));
-const validation = complete && readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",import.meta.url),"utf8");
-const current = process.env.RECOVERY_FIXTURE ? complete && Boolean(JSON.parse(validation).candidate) : ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", import.meta.url))) && validation === "{}"`};
+const complete = Object.values(files).every(file => existsSync(new URL("../.secrets/prod/"+file,deploymentUrl)));
+const validation = complete && readFileSync(new URL("../.secrets/prod/config/api/template-validation-codex.json",deploymentUrl),"utf8");
+const current = process.env.RECOVERY_FIXTURE ? complete && Boolean(JSON.parse(validation).candidate) : ${measuredValidation ? `validation === ${JSON.stringify(measuredValidation)}` : `(${preflightReady} || existsSync(new URL("../.current", deploymentUrl))) && validation === "{}"`};
 const retained = modelFixture ? retainedMissingCount === 0 : ${
 			measuredValidation
-				? `complete && readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",import.meta.url),"utf8") === ${JSON.stringify(measuredValidation)}`
-				: `${retainedReady} || existsSync(new URL("../.retained", import.meta.url))`
+				? `complete && readFileSync(new URL("../.secrets/prod/config/worker/execution-capacity-profiles.json",deploymentUrl),"utf8") === ${JSON.stringify(measuredValidation)}`
+				: `${retainedReady} || existsSync(new URL("../.retained", deploymentUrl))`
 		};
 const measurementTuples = modelFixture ? [
   ...(current && forceCurrent !== "1" ? [] : currentTargets),
@@ -1335,8 +1360,6 @@ const status = { sameInstallation: ${sameInstallation} || existsSync(new URL(".c
   capacityInputSha256: "${preflightCapacityInputSha256(Buffer.from(capacity), acsSession ? { agent: "eci", session: "acs" } : undefined)}", ...(${acsSession} && {codexOnly:true}), releaseScoped: false, files,
   protectedToolProtocolVersion: 1, measurementTuples };
 if (modelFixture) {
-  const [envArg, lane, operation, renderedArg, rendered] = process.argv.slice(2);
-  if (envArg !== "--env" || lane !== "prod" || operation !== "--cache-status" || renderedArg !== "--rendered" || !existsSync(rendered)) process.exit(7);
   if (forceCurrent === "1" || forceRetained === "1") {
     if (process.env.PROJECTION_DRIFT === "capacity") status.capacityInputSha256 = "f".repeat(64);
     if (process.env.PROJECTION_DRIFT === "protocol") delete status.protectedToolProtocolVersion;
@@ -1350,6 +1373,12 @@ if (modelFixture) {
 console.log(JSON.stringify(status));
 `,
 	);
+	writeFileSync(
+		join(lane, "scripts", "template-preflight.mjs"),
+		`import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(join(root, "old-preflight-calls"))}, "old preflight\\n"); process.exit(97);`,
+	);
+
 	const liveConfiguration = {
 		worker: {
 			"session-capacity.json": Buffer.from("{}").toString("base64"),
@@ -1629,6 +1658,8 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		)) {
 			if (
 				file === "template-preflight-verify.ts" ||
+				cacheStatusEntry === `deploy/ack/${file}` ||
+				measureEntry === `deploy/ack/${file}` ||
 				rollbackAgentSources.includes(file) ||
 				registryValidator.endsWith(`/${file}`) ||
 				registrySources.some((path) => path.endsWith(`/${file}`))
@@ -1794,6 +1825,103 @@ process.exit(3);
 		writeFileSync(cacheBaseline, cachePreparation.baseline);
 		writeFileSync(cacheCandidate, JSON.stringify(cachePreparation.candidate));
 	}
+	const measurementFixture = `
+if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
+  test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
+  test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
+  if [[ "$2" == preflight && -n "\${PREFLIGHT_DIAGNOSTIC:-}" ]]; then printf '%s\n' "$PREFLIGHT_DIAGNOSTIC" >&2; exit 2; fi
+  ${measurementFails ? "exit 8" : ":"}
+  if [[ "$2" == preflight && "\${LIMIT_AT_REGISTRATION:-}" == 1 ]]; then
+    printf '%s\n' "template-preflight: PREFLIGHT_ATTEMPT_LIMIT_REACHED: codex preflight failed; see the private log" >&2
+    exit 2
+  fi
+  ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
+  if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
+  if [[ "$2" == preflight ]]; then
+    if [[ "${Boolean(recoverySnapshot)}" == true && -n "$DEPLOY_BASELINE_CONFIRMATION" ]]; then
+      cp -R ${JSON.stringify(recoverySource)}/. "$(dirname "$0")/.secrets/prod/"
+    fi
+    if [[ "${bridgeSelectsAcs}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
+    ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json"` : ":"}
+    touch "$(dirname "$0")/.current"
+  else
+    if [[ "${bridgeSelectsAcs}" == true ]]; then
+      if [[ "\${AGENT_INFRA_PREFLIGHT_FORCE_RETAINED:-}" == 1 ]]; then
+        printf '%s\n' PREFLIGHT_PROTECTED_PLAN_DRIFT >&2
+        exit 2
+      fi
+      exit 0
+    fi
+    if [[ "${Boolean(bridgeMeasured && !recoverySnapshot)}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
+    ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/worker/execution-capacity-profiles.json"` : ":"}
+    touch "$(dirname "$0")/.retained"
+  fi
+  node --input-type=module -e 'import {readFileSync,writeFileSync,mkdirSync,existsSync} from "node:fs";
+    import {createHash,randomUUID} from "node:crypto";
+    import {dirname,join} from "node:path"; import {gzipSync} from "node:zlib";
+    import {measurementTupleKey} from ${JSON.stringify(new URL("../deploy/ack/preflight-attempts.ts", import.meta.url).href)};
+    import {readProductionPreflightProtection} from ${JSON.stringify(new URL("../deploy/ack/production-template-measurement.ts", import.meta.url).href)};
+    const [path,cache,command]=process.argv.slice(1);const {proof}=await readProductionPreflightProtection();
+    const retained=${JSON.stringify(projectionGroups.retained)};
+    const tuples=${projectionRetainedMisses !== undefined} ? command === "preflight" ? ${JSON.stringify(projectionGroups.current)}
+      : process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1" ? retained : retained.slice(retained.length - ${projectionRetainedMisses ?? 0})
+      : [${JSON.stringify(recoverySnapshot ? recoveryTuple : freshMeasurement)}];
+    const keys=tuples.map(measurementTupleKey);
+    if (keys.some(key=>!proof.measurementKeys.includes(key))) {
+      console.error("PREFLIGHT_PROTECTED_PLAN_DRIFT"); process.exit(2);
+    }
+    if (${projectionRetainedMisses !== undefined}) {
+      const {appendFileSync}=await import("node:fs");
+      appendFileSync(${JSON.stringify(join(root, "projection-events"))}, JSON.stringify({command:"synthetic-measurement",keys})+"\\n");
+    }
+    const {gunzipSync}=await import("node:zlib");
+    const secret=existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):{metadata:{name:"production-preflight-results",uid:"fixture-results",resourceVersion:"1"},data:{}};
+    const previous=secret.data["measurement-attempts.v1.gz"];
+    const records=previous ? JSON.parse(gunzipSync(Buffer.from(previous,"base64"))).records : {};
+    const notes=join(dirname(path),"preflight-adoptions");mkdirSync(notes,{recursive:true});
+    const value=Buffer.from("{}").toString("base64");
+    const capacity=${JSON.stringify(recoveryCapacity ?? bridgeCapacity?.encoded ?? null)} ?? value;
+    const capacitySha256=createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
+    for (const [index,tuple] of tuples.entries()) {
+    const key=keys[index];
+    const attempt={attemptId:randomUUID(),startedAt:Date.now(),origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,tool:proof.tool,
+      approvalRef:proof.approvalRef,principalRef:"production-direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"template-validation-"+randomUUID(),evidenceRef:"run-"+proof.run+"-attempt-"+proof.attempt+":ack-preflight-fixture-"+index},
+      terminal:{outcome:"passed",candidateSha256:"4".repeat(64),capacitySha256}};
+    if (process.env.BASELINE_TEST_MEASUREMENT_ORIGIN_DRIFT === "1") {
+      attempt.origin.approvalRef=null;attempt.origin.principalRef="foreign-principal";attempt.origin.authorizationRevision="replaced";
+    }
+    records[key]={...records[key],attempts:[...records[key]?.attempts ?? [],attempt]};
+    writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,attemptId:attempt.attemptId}));
+    }
+    secret.data["measurement-attempts.v1.gz"]=gzipSync(JSON.stringify({schemaVersion:2,records})).toString("base64");
+    if(${Boolean(recoverySnapshot)})secret.metadata.resourceVersion=String(1+Number(secret.metadata.resourceVersion));
+    writeFileSync(cache,JSON.stringify(secret));' "$AGENT_INFRA_PREFLIGHT_PROTECTION_FILE" ${JSON.stringify(join(root, "cache.json"))} "$2" || exit 9
+fi
+`;
+	writeDispatchFixture(
+		workspace,
+		measureEntry,
+		`
+import { appendFileSync, existsSync, fstatSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+const [rootFlag, deploymentRoot, envFlag, lane, ...options] = process.argv.slice(2);
+const retained = options[0] === "--retained";
+const [renderedFlag, manifest, ...tail] = options.slice(Number(retained));
+const e = process.env;
+if (rootFlag !== "--deployment-root" || deploymentRoot !== realpathSync(join(e.RUNNER_TEMP, "deploy-executor/helm/agent-infra")) ||
+  process.cwd() !== join(deploymentRoot, "..") || envFlag !== "--env" || lane !== "prod" ||
+  renderedFlag !== "--rendered" || tail.length || (statSync(manifest).mode & 0o777) !== 0o600 ||
+  e.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || e.AGENT_INFRA_KUBECONFIG !== e.KUBECONFIG ||
+  !existsSync(e.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE) || e.ACTIONS_RUNTIME_TOKEN ||
+  (() => { try { return fstatSync(3).isFile(); } catch { return false; } })()) process.exit(95);
+const command = retained ? "preflight-retained" : "preflight";
+appendFileSync(${JSON.stringify(calls)}, "dispatch " + command + "\\n");
+const result = spawnSync("/bin/bash", ["-c", ${JSON.stringify("set -e\n" + measurementFixture)},
+  join(deploymentRoot, "synthetic-measurement"), "prod", command], { stdio: "inherit" });
+process.exitCode = result.status ?? 1;
+`,
+	);
 	const executorCalls = join(root, "executor-calls");
 	writeFileSync(executorCalls, "");
 	writeFileSync(
@@ -1889,77 +2017,7 @@ if [[ "$2" == verify && "${ordinaryReadback}" == true ]]; then
     printf '{"revision":112,"readyWorkers":2}' > "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_OUTPUT"
   fi
 fi
-if [[ "$2" == preflight || "$2" == preflight-retained ]]; then
-  test -s "$AGENT_INFRA_RELAY_KEY_FILE" || exit 9
-  test ! -L "$(dirname "$0")/.secrets/prod/config/api/key" || exit 7
-  if [[ "$2" == preflight && -n "\${PREFLIGHT_DIAGNOSTIC:-}" ]]; then printf '%s\n' "$PREFLIGHT_DIAGNOSTIC" >&2; exit 2; fi
-  ${measurementFails ? "exit 8" : ":"}
-  if [[ "$2" == preflight && "\${LIMIT_AT_REGISTRATION:-}" == 1 ]]; then
-    printf '%s\n' "template-preflight: PREFLIGHT_ATTEMPT_LIMIT_REACHED: codex preflight failed; see the private log" >&2
-    exit 2
-  fi
-  ${revisionChangesDuringMeasurement ? `touch ${JSON.stringify(join(root, "revision-moved"))}` : ":"}
-  if [[ "$2" == preflight && "\${EXECUTION_DURING_MEASUREMENT:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
-  if [[ "$2" == preflight ]]; then
-    if [[ "${Boolean(recoverySnapshot)}" == true && -n "$DEPLOY_BASELINE_CONFIRMATION" ]]; then
-      cp -R ${JSON.stringify(recoverySource)}/. "$(dirname "$0")/.secrets/prod/"
-    fi
-    if [[ "${bridgeSelectsAcs}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
-    ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/api/template-validation-codex.json"` : ":"}
-    touch "$(dirname "$0")/.current"
-  else
-    if [[ "${bridgeSelectsAcs}" == true ]]; then
-      if [[ "\${AGENT_INFRA_PREFLIGHT_FORCE_RETAINED:-}" == 1 ]]; then
-        printf '%s\n' PREFLIGHT_PROTECTED_PLAN_DRIFT >&2
-        exit 2
-      fi
-      exit 0
-    fi
-    if [[ "${Boolean(bridgeMeasured && !recoverySnapshot)}" == true ]]; then cp -R ${JSON.stringify(bridgeSource)}/. "$(dirname "$0")/.secrets/prod/"; fi
-    ${measuredValidation ? `printf '%s' '${measuredValidation}' > "$(dirname "$0")/.secrets/prod/config/worker/execution-capacity-profiles.json"` : ":"}
-    touch "$(dirname "$0")/.retained"
-  fi
-  node --input-type=module -e 'import {readFileSync,writeFileSync,mkdirSync,existsSync} from "node:fs";
-    import {createHash,randomUUID} from "node:crypto";
-    import {dirname,join} from "node:path"; import {gzipSync} from "node:zlib";
-    import {measurementTupleKey} from ${JSON.stringify(new URL("../deploy/ack/preflight-attempts.ts", import.meta.url).href)};
-    import {readProductionPreflightProtection} from ${JSON.stringify(new URL("../deploy/ack/production-template-measurement.ts", import.meta.url).href)};
-    const [path,cache,command]=process.argv.slice(1);const {proof}=await readProductionPreflightProtection();
-    const retained=${JSON.stringify(projectionGroups.retained)};
-    const tuples=${projectionRetainedMisses !== undefined} ? command === "preflight" ? ${JSON.stringify(projectionGroups.current)}
-      : process.env.AGENT_INFRA_PREFLIGHT_FORCE_RETAINED === "1" ? retained : retained.slice(retained.length - ${projectionRetainedMisses ?? 0})
-      : [${JSON.stringify(recoverySnapshot ? recoveryTuple : freshMeasurement)}];
-    const keys=tuples.map(measurementTupleKey);
-    if (keys.some(key=>!proof.measurementKeys.includes(key))) {
-      console.error("PREFLIGHT_PROTECTED_PLAN_DRIFT"); process.exit(2);
-    }
-    if (${projectionRetainedMisses !== undefined}) {
-      const {appendFileSync}=await import("node:fs");
-      appendFileSync(${JSON.stringify(join(root, "projection-events"))}, JSON.stringify({command:"synthetic-measurement",keys})+"\\n");
-    }
-    const {gunzipSync}=await import("node:zlib");
-    const secret=existsSync(cache)?JSON.parse(readFileSync(cache,"utf8")):{metadata:{name:"production-preflight-results",uid:"fixture-results",resourceVersion:"1"},data:{}};
-    const previous=secret.data["measurement-attempts.v1.gz"];
-    const records=previous ? JSON.parse(gunzipSync(Buffer.from(previous,"base64"))).records : {};
-    const notes=join(dirname(path),"preflight-adoptions");mkdirSync(notes,{recursive:true});
-    const value=Buffer.from("{}").toString("base64");
-    const capacity=${JSON.stringify(recoveryCapacity ?? bridgeCapacity?.encoded ?? null)} ?? value;
-    const capacitySha256=createHash("sha256").update(Buffer.from(capacity,"base64")).digest("hex");
-    for (const [index,tuple] of tuples.entries()) {
-    const key=keys[index];
-    const attempt={attemptId:randomUUID(),startedAt:Date.now(),origin:{run:proof.run,attempt:proof.attempt,planSha256:proof.planSha256,tool:proof.tool,
-      approvalRef:proof.approvalRef,principalRef:"production-direct-oidc",authorizationRevision:proof.authorizationRevision,validationId:"template-validation-"+randomUUID(),evidenceRef:"run-"+proof.run+"-attempt-"+proof.attempt+":ack-preflight-fixture-"+index},
-      terminal:{outcome:"passed",candidateSha256:"4".repeat(64),capacitySha256}};
-    if (process.env.BASELINE_TEST_MEASUREMENT_ORIGIN_DRIFT === "1") {
-      attempt.origin.approvalRef=null;attempt.origin.principalRef="foreign-principal";attempt.origin.authorizationRevision="replaced";
-    }
-    records[key]={...records[key],attempts:[...records[key]?.attempts ?? [],attempt]};
-    writeFileSync(join(notes,key+".json"),JSON.stringify({tuple,attemptId:attempt.attemptId}));
-    }
-    secret.data["measurement-attempts.v1.gz"]=gzipSync(JSON.stringify({schemaVersion:2,records})).toString("base64");
-    if(${Boolean(recoverySnapshot)})secret.metadata.resourceVersion=String(1+Number(secret.metadata.resourceVersion));
-    writeFileSync(cache,JSON.stringify(secret));' "$AGENT_INFRA_PREFLIGHT_PROTECTION_FILE" ${JSON.stringify(join(root, "cache.json"))} "$2" || exit 9
-fi
+${measurementFixture}
 if [[ "$2" == diff && "\${EXECUTION_DURING_DIFF:-}" == 1 ]]; then touch ${JSON.stringify(join(root, "new-execution"))}; fi
 if [[ "$2" == diff && -f "$(dirname "$0")/.current" ]]; then
   case "\${CHANGE_AFTER_MEASUREMENT:-}" in
@@ -2942,6 +3000,8 @@ case "$1" in
         show)
               if [[ "$3" == "$GITHUB_WORKSPACE" ]]; then
                 case "$5" in
+                  "${executorTree}:${cacheStatusEntry}"|"${executorTree}:${measureEntry}")
+                    cat ${JSON.stringify(root)}/"\${5##*/}".pinned; exit $? ;;
                   "${executorTree}:deploy/ack/template-preflight-verify.ts")
                     cat ${JSON.stringify(verifier)}; exit $? ;;
                   "${executorTree}:${registryEntry}")
@@ -4681,6 +4741,36 @@ test("late replica and baseline drift stop deployment after one consumption", as
 		);
 });
 
+test("#5069 cache refuses source and selected manifest replacement in publication recovery", async (t) => {
+	for (const [drift, code] of [
+		["source-before", "DEPLOY_EXECUTOR_SOURCE_INVALID"],
+		["source", "DEPLOY_EXECUTOR_SOURCE_INVALID"],
+		["manifest", "DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED"],
+		["release", "DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED"],
+	]) {
+		await t.test(drift, (check) => {
+			const h = harness({ publicationRecovery: true, liveVersion: "v1.2.3" });
+			check.after(h.cleanup);
+			const entry = join(h.env().GITHUB_WORKSPACE, cacheStatusEntry);
+			if (drift === "source-before")
+				appendFileSync(entry, "\nprocess.exit(97);\n");
+			const input = {
+				DEPLOY_COMMAND: "deploy",
+				DEPLOY_RESUME: recoveryReference,
+				...(drift !== "source-before" && { TEST_CACHE_TOOL_DRIFT: drift }),
+			};
+			assert.equal(h.run("plan", input), 1, h.receipt().error);
+			assert.ok(h.receipt().error?.startsWith(code + ":"), h.receipt().error);
+			const calls = join(h.root, "protected-cache-calls");
+			if (drift === "source-before") assert.equal(existsSync(calls), false);
+			else assert.equal(readFileSync(calls, "utf8"), "plan\n");
+			assert.equal(existsSync(join(h.root, "old-preflight-calls")), false);
+			assert.equal(existsSync(join(h.root, "publication-http.log")), false);
+			assert.doesNotMatch(h.output(), /^apply=/mu);
+		});
+	}
+});
+
 test("protected deploy recovery uses the real CLI and only activates original prepared IDs", (t) => {
 	const h = harness({ publicationRecovery: true, liveVersion: "v1.2.3" });
 	t.after(h.cleanup);
@@ -4701,6 +4791,11 @@ test("protected deploy recovery uses the real CLI and only activates original pr
 		}
 	};
 	assert.equal(h.run("plan", request), 0, diagnostic());
+	assert.equal(existsSync(join(h.root, "old-preflight-calls")), false);
+	assert.match(
+		readFileSync(join(h.root, "protected-cache-calls"), "utf8"),
+		/^plan$/mu,
+	);
 	const plan = h.receipt();
 	const output = Object.fromEntries(
 		h
@@ -15877,11 +15972,12 @@ event("image check");`,
 				/patch secret production-|create .*pod|apply .*production-/u,
 			);
 		}
-		const preflight = join(scripts, "template-preflight.mjs");
+		const preflight = join(h.env().GITHUB_WORKSPACE, cacheStatusEntry);
 		const status = readFileSync(preflight, "utf8");
 		assert.match(status, /console\.log\(JSON\.stringify\(status\)\)/u);
-		writeFileSync(
-			preflight,
+		writeDispatchFixture(
+			h.env().GITHUB_WORKSPACE,
+			cacheStatusEntry,
 			status.replace(
 				"console.log(JSON.stringify(status));",
 				`appendFileSync(${JSON.stringify(events)}, "cache " + [status.current, status.retained, status.sameInstallation].join(",") + "\\n");
@@ -16293,10 +16389,11 @@ if [[ "$2" == gate || "$2" == diff || "$2" == deploy ]]; then exit 95; fi
 			assert.equal(h.receipt().steps.at(-1).exitCode, exitCode);
 		}
 		if (!identity) {
-			const preflight = join(privateRoot, "scripts/template-preflight.mjs");
+			const preflight = join(h.env().GITHUB_WORKSPACE, cacheStatusEntry);
 			const status = readFileSync(preflight, "utf8");
-			writeFileSync(
-				preflight,
+			writeDispatchFixture(
+				h.env().GITHUB_WORKSPACE,
+				cacheStatusEntry,
 				status.replace(
 					"console.log(JSON.stringify(status));",
 					"status.retained = false; console.log(JSON.stringify(status));",
@@ -17533,10 +17630,14 @@ appendFileSync(file, JSON.stringify(observed) + newline);' ${JSON.stringify(stag
   exit 0
 fi`,
 	);
-	prepend(
-		"template-preflight.mjs",
+	writeDispatchFixture(
+		h.env().GITHUB_WORKSPACE,
+		measureEntry,
 		`${instrumentation}
-if (JSON.stringify(probeArgs) === JSON.stringify(["--env", "prod", ...(probeArgs.includes("--retained") ? ["--retained"] : []), "--rendered", candidate])) {
+import { join as joinPath } from "node:path";
+const expectedRoot = joinPath(process.env.RUNNER_TEMP, "deploy-executor/helm/agent-infra");
+if (JSON.stringify(probeArgs) === JSON.stringify(["--deployment-root", expectedRoot, "--env", "prod", ...(probeArgs.includes("--retained") ? ["--retained"] : []), "--rendered", candidate])) {
+  if (process.cwd() !== joinPath(expectedRoot, "..")) process.exit(95);
   const retained = probeArgs.includes("--retained");
   observe(retained ? "measure retained" : "measure current");
   const artifact = (() => { try { return fstat(3).isFile(); } catch { return false; } })();
@@ -17546,14 +17647,15 @@ if (JSON.stringify(probeArgs) === JSON.stringify(["--env", "prod", ...(probeArgs
   if (retained) {
     console.error("PREFLIGHT_ATTEMPT_LIMIT_REACHED: private.example.invalid"); process.exit(2);
   }
-  const top = new URL("../", import.meta.url);
-  if (!exists(new URL(".one-transient", top))) {
-    write(new URL(".one-transient", top), "");
+  const transient = joinPath(expectedRoot, ".one-transient");
+  if (!exists(transient)) {
+    write(transient, "");
     console.error("TEMPLATE_REAL_MODEL_TIMEOUT: private.example.invalid"); process.exit(2);
   }
-  write(new URL(".current", top), "");
+  write(joinPath(expectedRoot, ".current"), "");
   process.exit(0);
-}`,
+}
+process.exit(94);`,
 	);
 	observed.inject(
 		"helm",

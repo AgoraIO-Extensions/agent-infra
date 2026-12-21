@@ -1936,7 +1936,7 @@ async function connect(context: Context): Promise<void> {
 		throw new DeployError("DEPLOY_IDENTITY_CHANGED", "executor identity differs from the plan; start a new run");
 	if (context.phase === "plan") output(context, "deploy_identity", identity);
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
-	if (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback" || commandMeasuresProduction(context.inputs.command))
+	if (["deploy", "diff", "verify", "rollback"].includes(context.inputs.command) || commandMeasuresProduction(context.inputs.command))
 		context.productionKubeconfig = { path: kubeconfigFile, identity: productionActionFile(kubeconfigFile, config) };
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
@@ -2752,6 +2752,7 @@ export function preflightManifest(context: Context, manifest: string): void {
 		}
 		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	} else {
+		if (!existsSync(manifest)) writeFileSync(manifest, "", { mode: 0o600, flag: "wx" });
 		capture(context, join(laneRoot, "deploy.sh"), ["prod", "preflight-manifest", manifest], { secret: true, step: "preflight-manifest" });
 		offlineCheck(context, "render", "image-bindings", "cache-groups");
 	}
@@ -2856,20 +2857,50 @@ async function preparation(context: Context, renderedCandidate?: string) {
 	// including when diff is proposing a dual-compute candidate over a single-compute
 	// release. The recovery helper independently verifies the policy and binding.
 	const rendered = readFileSync(manifest, "utf8");
+	const manifestInput = productionActionFile(manifest, rendered);
+	const releaseFile = context.env.AGENT_INFRA_RELEASE_FILE;
+	const releaseContents = releaseFile ? readFileSync(releaseFile, "utf8") : undefined;
+	const laneInput = readProtected(laneRoot, "environments/prod", "lane.json");
+	const selectedRoot = lstatSync(laneRoot, { bigint: true });
 	await bindHistoricalSdkCapacityOriginals(context, rendered);
 	const dualSessionAdmission = rendered.includes(`${context.lane!.namespace}-session-network-compute`) &&
 		rendered.includes(') in ["eci","acs"]');
-	if (!context.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE && dualSessionAdmission) {
+	const cacheTool = bindDispatchPreflightTool(context, "template-preflight-cache-status.ts");
+	if (dualSessionAdmission) {
 		prepareNetworkPolicyVerifier(context);
-		if (!writes(context.inputs.command)) buildExecutorVerifierDependencies(context);
+		if (!context.executorRootDependenciesPrepared) buildExecutorVerifierDependencies(context);
 	}
-	const status = (forceCurrent = false, forceRetained = false) => parseStatus(capture(context, process.execPath, [
-		join(laneRoot, "scripts", "template-preflight.mjs"), "--env", "prod", "--cache-status", "--rendered", manifest,
-	], { secret: true, step: "preflight results", env: {
-		...context.env,
-		AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: forceCurrent ? "1" : "0",
-		AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: forceRetained ? "1" : "0",
-	} }));
+	const status = (forceCurrent = false, forceRetained = false) => {
+		// Admission refreshes this receipt from the same selected release between cache queries.
+		const releaseInput = releaseFile ? productionActionFile(releaseFile, releaseContents) : undefined;
+		const env = { ...context.env,
+			AGENT_INFRA_PREFLIGHT_FORCE_CURRENT: forceCurrent ? "1" : "0",
+			AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: forceRetained ? "1" : "0",
+		};
+		detachArtifactEnvironment(env);
+		delete env.NODE_OPTIONS;
+		delete env.NODE_PATH;
+		const confirm = () => {
+			confirmProductionKubeconfig(context, env);
+			confirmProductionActionFile(manifest, manifestInput);
+			if (env.AGENT_INFRA_RELEASE_FILE !== releaseFile) throw productionRenderInputsChanged();
+			if (releaseFile && releaseInput) confirmProductionActionFile(releaseFile, releaseInput);
+			try {
+				const root = lstatSync(laneRoot, { bigint: true });
+				if (!root.isDirectory() || root.dev !== selectedRoot.dev || root.ino !== selectedRoot.ino || realpathSync(laneRoot) !== laneRoot)
+					throw new Error();
+				laneInput.confirm();
+			} catch { throw productionRenderInputsChanged(); }
+			requireProductionRenderInputs(context);
+			cacheTool.confirm();
+		};
+		confirm();
+		try {
+			return parseStatus(capture(context, process.execPath, [cacheTool.file, "--deployment-root", laneRoot,
+				"--env", "prod", "--cache-status", "--rendered", manifest],
+			{ cwd: context.helm, secret: true, step: "preflight results", env }));
+		} finally { confirm(); }
+	};
 	startStage(context, "preflight results");
 	const verifying = context.inputs.command === "verify" || Boolean(context.inputs.resume);
 	const archived = unpack(context.livePreflightArchive);
@@ -2981,7 +3012,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 		verifyCommittedResults() {
 			if (committed) readRecoveryResults();
 		},
-		finish(admitMeasurement: () => void, ordinary: boolean) {
+		finish(admitMeasurement: () => void) {
 			if (!current || !retained) {
 				startStage(context, "preflight measurement");
 				if (!context.env.AGENT_INFRA_RELAY_KEY_FILE)
@@ -3004,7 +3035,7 @@ async function preparation(context: Context, renderedCandidate?: string) {
 						// Current preflight also uses this flag when replacing same-key capacity evidence.
 						const env = { ...context.env, AGENT_INFRA_PREFLIGHT_FORCE_RETAINED: remeasureRetained && round === 1 ? "1" : "0" };
 						const measurementContext = { ...context, env };
-						const { exitCode, output } = ordinary && context.selectedProductionRenderer
+						const { exitCode, output } = context.selectedProductionRenderer
 							? productionCommand(measurementContext, command) : step(measurementContext, name, [command]);
 						adoptProductionMeasurementInputs(context);
 						if (exitCode === 0) return;
@@ -3774,6 +3805,25 @@ function requireProductionDispatchTool(context: Context, path: string) {
 	}
 }
 
+function bindDispatchPreflightTool(context: Context, entry: "template-preflight-cache-status.ts" | "production-template-preflight.ts") {
+	const path = "deploy/ack/" + entry;
+	const { file, contents } = requireProductionDispatchTool(context, path);
+	try {
+		const identity = readRegular(file);
+		if (identity.text !== contents) throw productionDispatchChanged();
+		const confirm = () => {
+			try {
+				requireProductionDispatch(context);
+				identity.confirm();
+				const changed = productionDispatchGit(context, "diff-files", "--name-only", "--ignore-submodules=none", "--");
+				const indexed = productionDispatchGit(context, "ls-files", "-v", "-z").split("\0").filter(Boolean);
+				if (changed || !indexed.every(item => item.startsWith("H "))) throw productionDispatchChanged();
+			} catch { throw productionDispatchChanged(); }
+		};
+		return { file, confirm };
+	} catch { throw productionDispatchChanged(); }
+}
+
 function requireProductionRegistryTool(context: Context, env: NodeJS.ProcessEnv) {
 	try {
 		const { file } = requireProductionDispatchTool(context, "deploy/ack/production-template-registry.ts");
@@ -3939,8 +3989,11 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 	};
 	console.log(`Running ${stepName}`);
 	try {
-		if (preflight) validateSelectedProductionInputs(context);
-		else stageValues();
+		const measurementTool = preflight ? bindDispatchPreflightTool(context, "production-template-preflight.ts") : undefined;
+		if (measurementTool) {
+			validateSelectedProductionInputs(context);
+			measurementTool.confirm();
+		} else stageValues();
 
 		const temporary = mkdtempSync(join(work, "agent-infra-deploy."));
 		let artifact: number | undefined;
@@ -4141,7 +4194,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				confirmAction();
 				return 0;
 			};
-			if (preflight) {
+			if (preflight && measurementTool) {
 				const { exitCode } = runDeployPreflight(target, {
 					...gateReads,
 					pendingValues,
@@ -4153,17 +4206,26 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 						staged!.validateSelection();
 						return true;
 					},
-					bootstrapRegistry: manifest => bootstrapRegistry(manifest) === 0,
+					bootstrapRegistry: manifest => {
+						measurementTool.confirm();
+						return bootstrapRegistry(manifest) === 0;
+					},
 					measure: manifest => {
 						confirmAction();
-						const args = [join(root, "scripts/template-preflight.mjs"), "--env", "prod",
+						const args = [measurementTool.file, "--deployment-root", root, "--env", "prod",
 							...(preflight === "preflight-retained" ? ["--retained"] : []), "--rendered", manifest];
+						const measurementEnv = { ...env };
+						detachArtifactEnvironment(measurementEnv);
+						delete measurementEnv.NODE_OPTIONS;
+						delete measurementEnv.NODE_PATH;
+						measurementTool.confirm();
 						const file = join(temporary, "measurement.out");
 						const fd = openSync(file, "wx", 0o600);
 						try {
 							// Preserve output order and keep the measurement independent of the gate's fd 3.
-							const status = spawnSync("node", args, { cwd: context.helm, env, stdio: ["ignore", fd, fd] }).status ?? 1;
-							confirmRender();
+							const status = spawnSync(process.execPath, args, { cwd: context.helm, env: measurementEnv, stdio: ["ignore", fd, fd] }).status ?? 1;
+							confirmRender(measurementEnv);
+							measurementTool.confirm();
 							return status;
 						} finally {
 							closeSync(fd);
@@ -4805,7 +4867,7 @@ async function apply(context: Context): Promise<void> {
 			preflight.finish(() => {
 				beforeWrite(true);
 				effects.measurement = "unknown";
-			}, ordinaryReads && !context.sdkWriteTransition);
+			});
 			const measured = context.receipt.preflight === "measured";
 			// Fresh measurements supply evidence for preparing the publication checked by the full gate.
 			const resultPublished = await preflight.publish(diff, () => {
@@ -5065,7 +5127,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 			recordExecutor(context);
 			// The workflow verified the dispatch archive before starting this process.
 			if (context.inputs.command === "verify" || context.inputs.command === "diff" || context.inputs.command === "rollback" ||
-				(context.inputs.command === "deploy" && !context.inputs.resume))
+				context.inputs.command === "deploy")
 				context.productionDispatch = readProductionDispatch(context);
 			await connect(context);
 			startStage(context, "executor binding");
