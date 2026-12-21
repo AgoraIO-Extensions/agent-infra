@@ -458,6 +458,12 @@ for (const [mode, passed, trace, error] of cases) {
 				createStatus: 201,
 				submitStatus: 202,
 			});
+			for (const row of [
+				...Object.values(receipt.templates),
+				...Object.values(receipt.features),
+			]) {
+				assert.equal(Object.hasOwn(row, "resumed"), false);
+			}
 			const { sse, seconds, agentReadySeconds, sessionReadySeconds } =
 				receipt.templates.pi;
 			assert.deepEqual(
@@ -488,6 +494,43 @@ for (const [mode, passed, trace, error] of cases) {
 		if (mode === "cancel") assert.deepEqual(receipt.templates, {});
 	});
 }
+
+test("the receipt includes only positive resume markers for each journey", async () => {
+	const f = fixture("all");
+	const { templateJourney, browserJourneys, featureJourneys } = f.options;
+	f.options.templateJourney = async (template, input) => ({
+		...(await templateJourney(template, input)),
+		resumed: template === "codex",
+	});
+	f.options.browserJourneys = async (results) => {
+		await browserJourneys(results);
+		results.pi.browser.resumed = true;
+		results.codex.browser.resumed = false;
+	};
+	f.options.featureJourneys = {
+		...featureJourneys,
+		files: async (input) => ({
+			...(await featureJourneys.files(input)),
+			resumed: true,
+		}),
+		skills: async () => ({
+			...(await featureJourneys.skills()),
+			resumed: false,
+		}),
+	};
+	const receipt = await f.run();
+	assert.equal(receipt.passed, true);
+	assert.equal(receipt.templates.codex.resumed, true);
+	assert.equal(receipt.templates.pi.browser.resumed, true);
+	assert.equal(receipt.features.files.resumed, true);
+	for (const row of [
+		receipt.templates.pi,
+		receipt.templates.codex.browser,
+		receipt.features.skills,
+	]) {
+		assert.equal(Object.hasOwn(row, "resumed"), false);
+	}
+});
 
 test("the release scope stops the selected Feature Agent by ID", async () => {
 	const f = fixture("feature-cleanup");

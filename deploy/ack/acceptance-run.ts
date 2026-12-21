@@ -105,7 +105,7 @@ function readiness(value: unknown, templates: readonly Template[], features: rea
 }
 
 function browserReceipt({ stage, passed, resumed, error, seconds, createStatus, submitStatus, replySeconds }: BrowserReceipt) {
-	return { stage, passed, resumed, error, seconds, createStatus, submitStatus, replySeconds };
+	return { stage, passed, ...(resumed === true && { resumed }), error, seconds, createStatus, submitStatus, replySeconds };
 }
 
 function sseReceipt(value: TemplateAcceptanceReceipt["sse"]) {
@@ -124,7 +124,7 @@ function sseReceipt(value: TemplateAcceptanceReceipt["sse"]) {
 
 function templateReceipt(value: TemplateAcceptanceReceipt): PublicTemplate {
 	const { stage, passed, resumed, seconds, error, model, agent, agentReadySeconds, conversation, sessionReadySeconds, sse, replyMatched } = value;
-	return { stage, passed, resumed, seconds, error, agent: digestReference(agent), agentReadySeconds,
+	return { stage, passed, ...(resumed === true && { resumed }), seconds, error, agent: digestReference(agent), agentReadySeconds,
 		conversation: digestReference(conversation), sessionReadySeconds,
 		sse: sseReceipt(sse), replyMatched,
 		model: model && { endpointId: model.endpointId, modelId: model.modelId, reasoningLevel: model.reasoningLevel } };
@@ -134,7 +134,7 @@ function featureReceipt(value: FeatureReceipt): FeatureReceipt {
 	const { stage, passed, resumed, seconds, error, limits, publishSeconds, version, syncedSeconds, targetPath, agentReadySeconds,
 		sessionReadySeconds, completedSeconds, replyMatched, sse } = value;
 	const limit = ({ revision, expires, action }: Limits) => ({ revision, expires, action });
-	return { stage, passed, resumed, seconds, error, publishSeconds, syncedSeconds, targetPath, agentReadySeconds, sessionReadySeconds,
+	return { stage, passed, ...(resumed === true && { resumed }), seconds, error, publishSeconds, syncedSeconds, targetPath, agentReadySeconds, sessionReadySeconds,
 		completedSeconds, replyMatched, sse: sseReceipt(sse),
 		limits: limits && { deployment: limit(limits.deployment), agent: limit(limits.agent), channel: limit(limits.channel) },
 		version: version && { state: version.state, provider: version.provider } };
