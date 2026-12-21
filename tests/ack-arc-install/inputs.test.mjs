@@ -15,13 +15,14 @@ import test from "node:test";
 import { installRunnerScaleSetsFromDeployment } from "../../deploy/ack/runners/scale-set-installation.ts";
 
 const lane = "environments/prod/lane.json";
+const repository = "runners/arc-chart-repository.txt";
 const cluster = "runners/cluster.yaml";
 const ciValues = "runners/values-ci-runner.yaml";
 const cache = "runners/ci-runner-image-cache.yaml";
 const controller = "runners/values-controller.yaml";
 const runner = "runners/values-runner.yaml";
 const image = "runners/deploy-runner-image.txt";
-const common = [lane, cluster, ciValues, cache];
+const common = [lane, repository, cluster, ciValues, cache];
 const full = [...common, controller, runner, image];
 const sensitive = "fixture-sensitive-detail";
 const uid = "reviewed-cluster-uid";
@@ -47,6 +48,7 @@ const manifests = {
 		release: "agent-infra",
 		cluster: { kubeSystemUid: uid },
 	}),
+	[repository]: `${chartRepository}\n`,
 	[cluster]: clusterBody,
 	[ciValues]: "runnerScaleSetName: ack-eci\r\n",
 	[cache]: "kind: ImageCache\n",
@@ -90,6 +92,9 @@ function fixture(t, files = full) {
 	const io = {
 		signal: abort.signal,
 		requireUnchanged() {},
+		installation() {
+			return this;
+		},
 		protectedSource(path, error) {
 			opened.push(path.slice(deploymentRoot.length + 1));
 			const text = readFileSync(path, "utf8");
@@ -147,7 +152,7 @@ function fixture(t, files = full) {
 		},
 	};
 	return {
-		input: { deploymentRoot, chartRepository },
+		input: { deploymentRoot },
 		io,
 		trace,
 		opened,
@@ -169,6 +174,46 @@ test("CI reads only its selected files and calls the existing ARC steps", async 
 		"scale-pull",
 	]);
 });
+
+for (const action of ["ci-runners", "apply"]) {
+	test(`${action} rejects a missing repository declaration before any command`, async (t) => {
+		const h = fixture(t);
+		rmSync(join(h.input.deploymentRoot, repository));
+		await assert.rejects(
+			installRunnerScaleSetsFromDeployment(
+				action,
+				{ ...h.input, chartRepository },
+				h.io,
+			),
+			{ message: "RUNNER_ARC_DEPLOYMENT_INPUT_INVALID" },
+		);
+		assert.deepEqual(h.trace, []);
+	});
+
+	for (const component of ["-foo", "foo..bar", "bad_", "a___b"]) {
+		test(`${action} rejects OCI component ${component} before binding or commands`, async (t) => {
+			const h = fixture(t);
+			writeFileSync(
+				join(h.input.deploymentRoot, repository),
+				`${chartRepository}/${component}\n`,
+			);
+			let bindings = 0;
+			h.io.installation = () => {
+				bindings++;
+				return h.io;
+			};
+			await assert.rejects(
+				installRunnerScaleSetsFromDeployment(action, h.input, h.io),
+				{
+					message: "RUNNER_ARC_DEPLOYMENT_INPUT_INVALID",
+				},
+			);
+			assert.deepEqual(h.opened, [lane, repository]);
+			assert.equal(bindings, 0);
+			assert.deepEqual(h.trace, []);
+		});
+	}
+}
 
 test("full apply requires controller, runner and deployment image before the first command", async (t) => {
 	const missing = fixture(t, common);
