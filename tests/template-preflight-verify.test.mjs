@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -54,6 +55,73 @@ test("mount verification rejects contradictory commands before inspecting the de
 	);
 	assert.equal(result.status, 2);
 	assert.match(result.stderr, /^PREFLIGHT_CAPACITY_MOUNT_INPUT_INVALID\n$/u);
+});
+
+test("a dispatch archive loads both read-only commands using the fixed root dependencies", (t) => {
+	const archive = realpathSync(
+		mkdtempSync(join(tmpdir(), "preflight-verify-executor-")),
+	);
+	t.after(() => rmSync(archive, { recursive: true, force: true }));
+	const checkout = fileURLToPath(new URL("../", import.meta.url));
+	const bundle = execFileSync(
+		"git",
+		[
+			"archive",
+			"HEAD",
+			"package.json",
+			"deploy/ack",
+			"deploy/release",
+			"packages",
+		],
+		{
+			cwd: checkout,
+			maxBuffer: 64 * 1024 * 1024,
+		},
+	);
+	execFileSync("tar", ["-x", "-C", archive], { input: bundle });
+	const run = (mode) => {
+		const unused = join(archive, "unselected-deployment");
+		return spawnSync(
+			process.execPath,
+			[
+				join(archive, "deploy/ack/template-preflight-verify.ts"),
+				"--deployment-root",
+				unused,
+				"--env",
+				"prod",
+				mode,
+				"--rendered",
+				join(unused, "rendered.yaml"),
+			],
+			{ cwd: archive, encoding: "utf8" },
+		);
+	};
+	const dependencies = join(archive, "node_modules");
+	mkdirSync(dependencies);
+	for (const name of ["yaml", "typescript"]) {
+		const missing = run("--verify-live");
+		assert.ifError(missing.error);
+		assert.equal(missing.status, 1);
+		assert.ok(
+			missing.stderr.includes("Cannot find package '" + name + "'"),
+			missing.stderr,
+		);
+		const source =
+			name === "yaml"
+				? import.meta.resolve("yaml/package.json")
+				: import.meta.resolve("typescript/package.json");
+		cpSync(dirname(fileURLToPath(source)), join(dependencies, name), {
+			recursive: true,
+		});
+	}
+	for (const mode of ["--verify-live", "--verify-capacity-mount"]) {
+		const result = run(mode);
+		assert.ifError(result.error);
+		assert.deepEqual(
+			[result.status, result.stdout, result.stderr],
+			[2, "", "template-preflight: TEMPLATE_PREFLIGHT_INPUT_INVALID\n"],
+		);
+	}
 });
 
 const sourceSha = "a".repeat(40);
