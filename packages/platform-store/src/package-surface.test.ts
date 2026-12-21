@@ -162,6 +162,7 @@ describe("platform-store package surface", () => {
 			"readConnectionSystemAccessEnvironmentConfigurationV1",
 			"readCurrentTaskApiUseGrantV1",
 			"readCurrentTaskApplicationV1",
+			"readPaseoStdioWithdrawalSessionsV1",
 			"readPlatformQueueResourceSnapshot",
 			"readRegisteredConnectionConsumerBindingsV1",
 			"recordTaskSystemControlInTransactionV1",

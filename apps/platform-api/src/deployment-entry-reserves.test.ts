@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { connectionSystemAccessFingerprintV1 } from "@agent-infra/contracts/connection-consumer-profile";
+import {
+	paseoStdioCandidateBindingFile,
+	paseoStdioCandidateIdentityV1,
+	previewCandidateDecisionTokenFile,
+} from "@agent-infra/model-catalog";
 import { sessionSandboxReserveDigestV1 } from "@agent-infra/platform-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createPlatformApp } from "./app.js";
@@ -170,6 +175,125 @@ ${additionalExports}
 	);
 	return import("./deployment-entry.js");
 }
+
+it.each(["unselected", "assembled", "incomplete"] as const)(
+	"reads the %s stdio candidate from the API deployment assembly",
+	async (state) => {
+		if (state === "unselected") {
+			expect(
+				(await load()).readPlatformPaseoStdioCandidateV1(),
+			).toBeUndefined();
+			return;
+		}
+		const { previewCandidateAdoptionFixtureV1 } = await import(
+			"../../platform-worker/src/preview-candidate-adoption.fixture.js"
+		);
+		const time = Date.now();
+		const { stdio, bindingFile, receipt } =
+			await previewCandidateAdoptionFixtureV1({
+				stdioProvider: "codex",
+				time,
+				validUntil: time + 60_000,
+			});
+		if (!stdio) throw new Error("Expected the protected stdio fixture");
+		const target = stdio.target;
+		await writeFile(
+			join(directory, paseoStdioCandidateBindingFile),
+			bindingFile,
+		);
+		if (state === "assembled") {
+			await writeFile(
+				join(directory, previewCandidateDecisionTokenFile),
+				"c".repeat(64),
+			);
+			const tokenFile = join(directory, "worker-token");
+			await writeFile(tokenFile, "fixture-service-token");
+			vi.stubEnv(
+				"PLATFORM_API_NATIVE_METADATA_WORKER_ORIGIN",
+				"http://platform-worker-native-metadata",
+			);
+			vi.stubEnv(
+				"PLATFORM_API_NATIVE_METADATA_WORKER_SERVICE_TOKEN_FILE",
+				tokenFile,
+			);
+			vi.stubEnv(
+				"PLATFORM_API_NATIVE_METADATA_INSTANCE_UID",
+				crypto.randomUUID(),
+			);
+		}
+		const context = {
+			sourceCommit: stdio.scope.source,
+			namespace: stdio.scope.namespace,
+			clusterUid: target.clusterUid,
+			namespaceUid: target.namespaceUid,
+			installationId: target.installationId,
+		};
+		const entry = await load(
+			undefined,
+			undefined,
+			`
+export const paseoStdioCandidateTarget = ${JSON.stringify(target)};
+apiInput.templates.push(${JSON.stringify({
+				templateId: target.templateId,
+				validationContext: context,
+				imageReference: `registry.example.test/agent@${target.imageDigest}`,
+				imageDigest: target.imageDigest,
+				allowedEnvironmentKeys: [],
+				allowedSecretKeys: [],
+				platformManagedKeys: [],
+				connectionEnabled: false,
+			})});
+`,
+		);
+		if (state === "incomplete") {
+			expect(() => entry.readPlatformPaseoStdioCandidateV1()).toThrow(
+				"PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE",
+			);
+			return;
+		}
+		const readback = entry.readPlatformPaseoStdioCandidateV1();
+		expect(readback).toEqual({
+			binding: stdio,
+			bindingSha256: receipt.bindingSha256,
+		});
+		if (!readback) throw new Error("Expected loaded candidate readback");
+		const worker = vi.fn<typeof fetch>(async (_url, init) => {
+			const body = JSON.parse(String(init?.body));
+			return body.action === "acquire"
+				? Response.json({
+						decision: body.decision,
+						token: crypto.randomUUID(),
+						receipt,
+					})
+				: new Response(null, { status: 204 });
+		});
+		vi.stubGlobal("fetch", worker);
+		try {
+			const admission =
+				entry.createPlatformApiAssemblyInput().candidateAdmission;
+			if (!admission) throw new Error("Expected live admission");
+			const actorId = stdio.scope.userIds[0];
+			if (!actorId) throw new Error("Expected an approved principal");
+			const request = {
+				agentId: target.agentId,
+				actorId,
+				operation: "turn.submit",
+			};
+			await expect(
+				admission({ ...request, session: {} }),
+			).resolves.toBeUndefined();
+			expect(worker).not.toHaveBeenCalled();
+			const result = await admission(request);
+			expect(result?.paseoStdioCandidate).toEqual(
+				paseoStdioCandidateIdentityV1(readback.binding),
+			);
+			await result?.release();
+			expect(worker).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	},
+);
 
 async function reserveFile(value: unknown, explicit = true) {
 	const file = join(directory, "session-reserves.json");
