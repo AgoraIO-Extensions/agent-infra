@@ -1154,7 +1154,6 @@ test("p3 source check attributes a native execution timeout and does not retry",
 	writeFileSync(
 		join(f.dir, "fake-bin", "git"),
 		`#!/bin/sh
-printf '%s\\n' ls-remote >>'${f.requests}'
 exec sleep 10
 `,
 	);
@@ -1167,6 +1166,7 @@ const original = children.execFileSync;
 children.execFileSync = (command, args, options) => {
 	if (command === "git" && args[0] === "ls-remote") {
 		require("node:assert/strict").equal(options.timeout, 120000);
+		require("node:fs").appendFileSync(${JSON.stringify(f.requests)}, JSON.stringify(args) + "\\n");
 		return original(command, args, { ...options, timeout: 1000 });
 	}
 	return original(command, args, options);
@@ -1178,7 +1178,12 @@ require("node:module").syncBuiltinESMExports();
 		f.invoke({}, {}, ["check-input-source"], ["--require", preload]),
 		"PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=private_git reason=PRIVATE_MAIN_READ_TIMEOUT read=check",
 	);
-	assert.equal(readFileSync(f.requests, "utf8"), "ls-remote\n");
+	assert.deepEqual(JSON.parse(readFileSync(f.requests, "utf8")), [
+		"ls-remote",
+		"--exit-code",
+		"ssh://git@example.invalid/project/config.git",
+		"refs/heads/main",
+	]);
 	assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
 	assert.equal(existsSync(f.output), false);
 	f.assertClean();
