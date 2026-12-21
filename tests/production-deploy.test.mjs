@@ -945,11 +945,13 @@ function harness({
 		`
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, fstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { parse } from "yaml";
+import typescript from "typescript";
 const args = process.argv.slice(2);
   const [rootFlag, deploymentRoot, envFlag, environment, operation, renderedFlag, manifest, capacityFlag, capacity] = args;
   if (rootFlag !== "--deployment-root" || realpathSync(deploymentRoot) !== realpathSync(process.cwd() + "/agent-infra") ||
-      ![["yaml", "2.8.3"], ["typescript", "6.0.3"]].every(([name, version]) =>
-        JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + "/node_modules/" + name + "/package.json", "utf8")).version === version)) process.exit(6);
+      parse("schemaVersion: 1").schemaVersion !== 1 || typescript.version !== "6.0.3" ||
+      JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + "/node_modules/yaml/package.json", "utf8")).version !== "2.8.3") process.exit(6);
   if (envFlag !== "--env" || environment !== "prod" || !["--verify-live", "--verify-capacity-mount"].includes(operation) ||
       renderedFlag !== "--rendered" || !readFileSync(manifest, "utf8") ||
       (capacityFlag && capacityFlag !== "--ordinary-readback-input")) process.exit(7);
@@ -1557,6 +1559,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		for (const file of readdirSync(dirname(deployScript)).filter((file) =>
 			file.endsWith(".ts"),
 		)) {
+			if (file === "template-preflight-verify.ts") continue;
 			const original = join(dirname(deployScript), file);
 			if (
 				[
@@ -2632,10 +2635,11 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
-if [[ "$PWD" == */executor-source && "$*" == *"--filter agent-infra"* && "$*" == *install* ]]; then
-  mkdir -p node_modules/yaml
-  if [[ ! -f node_modules/yaml/package.json ]]; then
-    cp ${JSON.stringify(join(yaml, "package.json"))} node_modules/yaml/package.json
+if [[ "$PWD" == */executor-source && "$*" == *"--filter agent-infra"* && "$*" == *install* ]] &&
+   [[ "$*" == "--filter agent-infra install --frozen-lockfile --ignore-scripts" || -f node_modules/yaml/package.json ]]; then
+  if [[ ! -d node_modules/yaml/dist ]]; then
+    mkdir -p node_modules/yaml
+    cp -R ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("yaml/package.json"))))}/. node_modules/yaml
   fi
   ln -sfn ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("typescript/package.json"))))} node_modules/typescript
 fi
@@ -11889,6 +11893,10 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 	// An App source equal to the dispatch commit needs no protected main comparison.
 	const same = harness({ verifyInstallation: true });
 	t.after(same.cleanup);
+	writeFileSync(
+		join(same.env().RUNNER_TEMP, "executor-commit.json"),
+		JSON.stringify({ sha: sourceSha, tree: { sha: executorTree } }),
+	);
 	assert.equal(
 		same.run("plan", { DEPLOY_COMMAND: "verify", GITHUB_SHA: sourceSha }),
 		0,
@@ -11900,6 +11908,7 @@ test("#5506 deploy, diff, verify and accept run the dispatch orchestration and l
 		relation: "dispatch",
 	});
 	assert.deepEqual(same.receipt().appModules, appModules);
+	assert.ok(same.verifyReads().includes("capacity"));
 });
 
 test("#5506 verify with a version accepts only the deployed publication", (t) => {
