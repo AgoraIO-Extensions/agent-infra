@@ -2635,7 +2635,8 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
-if [[ "$PWD" == */executor-source && " $* " == *" --filter agent-infra "* && " $* " == *" install "* ]]; then
+if [[ "$PWD" == */executor-source && " $* " == *" --filter agent-infra "* && " $* " == *" install "* ]] &&
+   [[ "$*" == "--filter agent-infra install --frozen-lockfile --ignore-scripts" || -f node_modules/yaml/package.json ]]; then
   if [[ ! -d node_modules/yaml/dist ]]; then
     mkdir -p node_modules/yaml
     cp -R ${JSON.stringify(yamlPackage)}/. node_modules/yaml || exit $?
