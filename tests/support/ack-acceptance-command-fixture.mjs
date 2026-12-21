@@ -8,6 +8,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync as replaceFileSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -223,6 +224,20 @@ export async function acceptanceCommandFixture(
 		if (bearer) assert.equal(headers.authorization, "Bearer " + credential);
 		else assert.equal(headers.cookie, cookie);
 		if (path === "/api/v1/session") {
+			if (
+				variant === "kubeconfig-session" ||
+				variant === "kubeconfig-new-cluster"
+			) {
+				const next = kubeconfig + ".next";
+				writeFileSync(
+					next,
+					variant === "kubeconfig-session"
+						? readFileSync(kubeconfig)
+						: "fixture-other-cluster",
+					{ mode: 0o600 },
+				);
+				replaceFileSync(next, kubeconfig);
+			}
 			if (variant === "identity-session") {
 				const original = JSON.parse(readFileSync(identities, "utf8"));
 				original.subjects.owner = { userId: "fixture-replacement-owner" };
@@ -460,6 +475,10 @@ export async function acceptanceCommandFixture(
 			? "agent-infra"
 			: "agent-infra-preview-" + environment;
 	const kubeconfig = put("deployment/config", "synthetic");
+	const selectedKubeconfig =
+		variant === "kubeconfig-alias" ? kubeconfig + ".alias" : kubeconfig;
+	if (selectedKubeconfig !== kubeconfig)
+		symlinkSync(kubeconfig, selectedKubeconfig);
 	const state = join(root, "state");
 	const deployment = dirname(kubeconfig);
 	const trace = put("target-trace", "");
@@ -517,9 +536,9 @@ export async function acceptanceCommandFixture(
 	});
 	const keyFile = put("relay.json", { relays: { key: relay } });
 	const tool = (name) => `#!${process.execPath}
-const { appendFileSync, readFileSync } = require("node:fs");
+const { appendFileSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const [flag, config, ...args] = process.argv.slice(2);
-if (flag !== "--kubeconfig" || config !== ${JSON.stringify(kubeconfig)}) process.exit(9);
+if (flag !== "--kubeconfig" || config !== ${JSON.stringify(selectedKubeconfig)}) process.exit(9);
 const command = args.join(" ");
 const rows = ${JSON.stringify({
 		"--request-timeout=30s get namespace kube-system -o jsonpath={.metadata.uid}":
@@ -550,6 +569,16 @@ if (${JSON.stringify(variant === "identity-before-login")} && row.label === "ins
   readFileSync(${JSON.stringify(trace)}, "utf8").includes("installation"))
   appendFileSync(${JSON.stringify(identities)}, "\\n");
 appendFileSync(${JSON.stringify(trace)}, row.label + "\\n");
+if (row.label === "installation" && ${JSON.stringify(variant === "kubeconfig-first-target")} &&
+  readFileSync(${JSON.stringify(trace)}, "utf8").split("installation").length === 2) {
+  const next = config + ".next";
+  writeFileSync(next, readFileSync(config), { mode: 0o600 });
+  renameSync(next, config);
+}
+if (row.label === "cluster" && readFileSync(config, "utf8") === "fixture-other-cluster") {
+  process.stdout.write("fixture-other-cluster");
+  process.exit(0);
+}
 process.stdout.write(row.data);
 `;
 	for (const name of ["kubectl", "helm"]) put("bin/" + name, tool(name), 0o700);
@@ -670,7 +699,7 @@ exports.chromium = { launch: options => chromium.launch({
 						TMPDIR: root,
 						NODE_EXTRA_CA_CERTS: cert,
 						PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
-						AGENT_INFRA_KUBECONFIG: kubeconfig,
+						AGENT_INFRA_KUBECONFIG: selectedKubeconfig,
 						AGENT_INFRA_OWNER_CREDENTIALS: account + "#/entries/0",
 						AGENT_INFRA_RELAY_KEY: keyFile + "#/relays/key",
 						AGENT_INFRA_OWNER_USER_ID: user,
@@ -728,6 +757,7 @@ exports.chromium = { launch: options => chromium.launch({
 		readFileSync(file, "utf8").trim().split("\n").filter(Boolean);
 	return {
 		run,
+		kubeconfig,
 		receipt,
 		requests,
 		agents,

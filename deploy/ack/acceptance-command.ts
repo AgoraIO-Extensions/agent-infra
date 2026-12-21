@@ -77,29 +77,41 @@ function commandSelection(argv: string[]) {
 
 async function selectedInstallation(root: string, environment: string, env: NodeJS.ProcessEnv) {
 	const kubeconfig = env.AGENT_INFRA_KUBECONFIG;
-	if (!kubeconfig || !isAbsolute(kubeconfig)) return fail(invalidTarget);
+	if (!kubeconfig || !isAbsolute(kubeconfig) || /[\r\n\0]/u.test(kubeconfig)) return fail(invalidTarget);
 	let deploymentRoot: string;
+	let kubeconfigPath: string;
+	let kubeconfigFile;
 	let files;
 	try {
 		deploymentRoot = await realpath(root);
 		if (environment === "p1" && await realpath(env.GITHUB_WORKSPACE ?? "") !==
 			await realpath(fileURLToPath(new URL("../..", import.meta.url)))) return fail(invalidTarget);
-		files = await Promise.all([
+		kubeconfigPath = await realpath(kubeconfig);
+		[kubeconfigFile, ...files] = await Promise.all([
+			pinAcceptanceInputFile(kubeconfigPath),
 			pinAcceptanceInputFile(join(deploymentRoot, "environments", environment, "lane.json")),
 			pinAcceptanceInputFile(join(deploymentRoot, ".secrets", environment, "material", "installation.json")),
 		]);
 	} catch { return fail(invalidTarget); }
+	const verifyKubeconfig = async () => {
+		try {
+			await kubeconfigFile.verifyCurrent();
+			if (await realpath(kubeconfig) !== kubeconfigPath) throw new Error();
+		} catch { return fail(invalidTarget); }
+	};
 	const verifyFiles = async () => {
-		try { await Promise.all(files.map(file => file.verifyCurrent())); }
+		try { await Promise.all([verifyKubeconfig(), ...files.map(file => file.verifyCurrent())]); }
 		catch { return fail(invalidTarget); }
 	};
-	const readTarget = () => verifyAcceptanceTarget({ deploymentRoot, environment, kubeconfig }, env);
-	const target = readTarget();
-	await verifyFiles();
-	return { deploymentRoot, async verifyCurrent() {
+	const readTarget = async () => {
 		await verifyFiles();
-		if (!isDeepStrictEqual(readTarget(), target)) return fail(invalidTarget);
+		const observed = verifyAcceptanceTarget({ deploymentRoot, environment, kubeconfig }, env);
 		await verifyFiles();
+		return observed;
+	};
+	const target = await readTarget();
+	return { deploymentRoot, verifyKubeconfig, async verifyCurrent() {
+		if (!isDeepStrictEqual(await readTarget(), target)) return fail(invalidTarget);
 	} };
 }
 
@@ -225,6 +237,7 @@ async function acceptanceCommand(argv: string[]) {
 			cancellation.signal.throwIfAborted();
 			await installation.verifyCurrent();
 			await source.verifyCurrent();
+			await installation.verifyKubeconfig();
 			cancellation.signal.throwIfAborted();
 		};
 		const verifyIdentity = () => identity.verifyCurrent().catch(() => fail("ACCEPTANCE_IDENTITY_BINDING_CHANGED"));

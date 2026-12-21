@@ -24,7 +24,7 @@ test("the interactive command requires an explicit deployment root and rejects t
 	}
 });
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import {
 	acceptanceCommandFixture,
 	fixtureOwner,
@@ -49,6 +49,44 @@ for (const [variant, code, expected] of [
 		assert.deepEqual(f.targetTrace(), expected);
 		assert.deepEqual(f.requests, []);
 		assert.equal(existsSync(f.state), false);
+	});
+}
+
+test("the first target check rejects a kubeconfig replaced with identical bytes during verification", async (t) => {
+	const f = await acceptanceCommandFixture(t, {
+		variant: "kubeconfig-first-target",
+	});
+	const original = statSync(f.kubeconfig);
+	assert.deepEqual(await f.run(["--templates", "none", "--stop-agents"]), {
+		status: 2,
+		signal: null,
+		stdout: "",
+		stderr: "ACCEPTANCE_TARGET_INVALID\n",
+	});
+	assert.notEqual(statSync(f.kubeconfig).ino, original.ino);
+	assert.equal(readFileSync(f.kubeconfig, "utf8"), "synthetic");
+	assert.deepEqual(f.targetTrace(), ["cluster", "history", "installation"]);
+	assert.deepEqual(f.requests, []);
+	assert.equal(existsSync(f.state), false);
+});
+
+for (const variant of ["", "kubeconfig-alias"]) {
+	test(`unchanged ${variant ? "linked " : ""}kubeconfig retains a valid stop-only receipt`, async (t) => {
+		const f = await acceptanceCommandFixture(t, { variant });
+		const original = statSync(f.kubeconfig);
+		const result = await f.run(["--templates", "none", "--stop-agents"]);
+		assert.equal(result.status, 0, result.stderr);
+		const receipt = f.receipt(result);
+		assert.equal(receipt.passed, true);
+		assert.equal(receipt.subjectCount, 1);
+		assert.equal(receipt.primarySubjectVerified, true);
+		assert.deepEqual(receipt.stoppedAgents, []);
+		assert.deepEqual(f.requests, [
+			"POST /auth/login",
+			"GET /api/v1/session",
+			"GET /api/v2/agents?scope=owner",
+		]);
+		assert.equal(statSync(f.kubeconfig).ino, original.ino);
 	});
 }
 

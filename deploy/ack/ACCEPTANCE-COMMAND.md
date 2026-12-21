@@ -1,7 +1,8 @@
 # 交互式验收命令
 
 从受保护派单的 App 工作区执行，传入已选部署根和环境。安装与集群复核使用调用方提供的
-`AGENT_INFRA_KUBECONFIG`。支持 `p1` 至 `p5` 和 `prod`。
+`AGENT_INFRA_KUBECONFIG`。命令在首次目标核对前固定该路径对应的文件，并在每次目标核对及交付 Owner
+前检查同一文件。支持 `p1` 至 `p5` 和 `prod`。
 
 ```bash
 node deploy/ack/acceptance-command.ts --deployment-root "$deployment_root" --env "$environment"

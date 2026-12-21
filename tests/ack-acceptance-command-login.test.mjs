@@ -234,3 +234,25 @@ test("changed identity bytes are refused before login even when the Owner ID is 
 	assert.equal(existsSync(f.state), false);
 	assert.equal(readFileSync(f.identities, "utf8"), original + "\n");
 });
+
+for (const [variant, contents] of [
+	["kubeconfig-session", "synthetic"],
+	["kubeconfig-new-cluster", "fixture-other-cluster"],
+]) {
+	test(`Owner delivery rejects an atomically replaced kubeconfig with ${contents === "synthetic" ? "the same target" : "a new cluster"}`, async (t) => {
+		const f = await acceptanceCommandFixture(t, { variant });
+		const original = statSync(f.kubeconfig);
+		const result = await f.run(["--templates", "pi"]);
+		assert.equal(result.status, 1);
+		const receipt = f.receipt(result);
+		assert.equal(receipt.error, "ACCEPTANCE_LOGIN_SOURCE_CHANGED");
+		assert.equal(receipt.passed, false);
+		assert.equal(receipt.subjectCount, 0);
+		assert.equal(receipt.primarySubjectVerified, false);
+		assert.equal(receipt.users, undefined);
+		assert.deepEqual(receipt.templates, {});
+		assert.deepEqual(f.requests, ["POST /auth/login", "GET /api/v1/session"]);
+		assert.notEqual(statSync(f.kubeconfig).ino, original.ino);
+		assert.equal(readFileSync(f.kubeconfig, "utf8"), contents);
+	});
+}
