@@ -616,6 +616,7 @@ type Context = {
 	// The selected App's publication module derives bindings from the deployment's standing identity (workflow Spec §10.3.3).
 	appDerivesPublication?: boolean;
 	executorYamlPrepared?: boolean;
+	executorRootDependenciesPrepared?: boolean;
 };
 
 // The cursor is shared by command contexts that supply their own environment.
@@ -1859,6 +1860,7 @@ function buildExecutorVerifierDependencies(context: Context): void {
 	const env = { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" };
 	const packages = ["--filter", "@agent-infra/contracts", "--filter", "@agent-infra/platform-core"];
 	capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra", ...packages], { env, cwd });
+	context.executorRootDependenciesPrepared = true;
 	capture(context, "pnpm", [...packages, "run", "build"], { env, cwd });
 }
 
@@ -2065,6 +2067,7 @@ async function connect(context: Context): Promise<void> {
 		prepareNetworkPolicyVerifier(context);
 		capture(context, "pnpm", ["--filter", "agent-infra", "--filter", "@agent-infra/production-action", "install", "--frozen-lockfile", "--ignore-scripts"],
 			{ cwd: context.env.GITHUB_WORKSPACE, env: { ...context.env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true });
+		context.executorRootDependenciesPrepared = true;
 		if (ordinaryDeploy || context.inputs.command === "verify")
 			context.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY = entry;
 		if (context.selectedRevision && (ordinaryDeploy || context.inputs.command === "diff")) {
@@ -3211,8 +3214,8 @@ function verifyIndependentDeployment(context: Context, revision: number): void {
 			const manifest = join(work, "deployed.yaml");
 			writeFileSync(manifest, selected.manifest, { mode: 0o600 });
 			const capacity = join(work, "ordinary-capacity.json");
-			run("node", [join(root, "scripts", "template-preflight.mjs"), "--env", "prod", "--verify-live", "--rendered", manifest,
-				...(entry ? ["--ordinary-readback-input", capacity] : [])], "capacity");
+			run("node", preparePreflightVerification(context, root, env, "--verify-live", manifest,
+				...(entry ? ["--ordinary-readback-input", capacity] : [])), "capacity");
 			if (entry) run("node", [entry, "verify", manifest, String(selected.revision), capacity], "Worker proof");
 		} catch (error) {
 			const diagnostic = error instanceof Error ? error.message : "";
@@ -3744,6 +3747,30 @@ function requireProductionDispatchTool(context: Context, path: string) {
 	}
 }
 
+function preparePreflightVerification(context: Context, root: string, env: NodeJS.ProcessEnv,
+	command: "--verify-live" | "--verify-capacity-mount", manifest: string, ...options: string[]) {
+	const verifySource = () => {
+		const { file } = requireProductionDispatchTool(context, "deploy/ack/template-preflight-verify.ts");
+		const changed = productionDispatchGit(context, "diff-files", "--name-only", "--ignore-submodules=none", "--");
+		const indexed = productionDispatchGit(context, "ls-files", "-v", "-z").split("\0").filter(Boolean);
+		if (changed || !indexed.every(item => item.startsWith("H "))) throw productionDispatchChanged();
+		return file;
+	};
+	let file = verifySource();
+	if (!context.executorRootDependenciesPrepared) {
+		const cwd = context.productionDispatch!.workspace.path;
+		capture(context, "pnpm", ["--filter", "agent-infra", "install", "--frozen-lockfile", "--ignore-scripts"], {
+			cwd, env: { ...env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true,
+		});
+		file = verifySource();
+		context.executorRootDependenciesPrepared = true;
+	}
+	const tree = context.productionDispatch!.tree;
+	if (env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== undefined && env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE !== tree)
+		throw productionDispatchChanged();
+	return [file, "--deployment-root", root, "--env", "prod", command, "--rendered", manifest, ...options];
+}
+
 function productionActionFile(file: string) {
 	try {
 		const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -3830,6 +3857,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 			const actionFiles = new Map<string, ReturnType<typeof productionActionFile>>();
 			const sealActionFile = (file: string) => actionFiles.set(file, productionActionFile(file));
 			if (write || preflight) sealActionFile(kubeconfig);
+			if (write && env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE) sealActionFile(env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE);
 			const confirmAction = () => {
 				const release = staged!.validateSelection();
 				staged!.confirm();
@@ -4037,7 +4065,13 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				const selected = prepareDeployWrite(target, {
 					...gateReads,
 					confirm: () => env.ASSUME_YES === "1",
-					verifyCapacity: manifest => script("template-preflight.mjs", "--env", "prod", "--verify-capacity-mount", "--rendered", manifest),
+					verifyCapacity: manifest => {
+						confirmAction();
+						const verify = preparePreflightVerification(context, root, env, "--verify-capacity-mount", manifest);
+						const result = run("node", verify, "stdout");
+						confirmAction();
+						return result.status === 0;
+					},
 				});
 				if ("exitCode" in selected) return selected;
 				if (!writeImages?.passed) {
@@ -4839,7 +4873,8 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 			startStage(context, "executor binding");
 			recordExecutor(context);
 			// The workflow verified the dispatch archive before starting this process.
-			if (phase === "apply" && context.inputs.command === "deploy" && !context.inputs.resume)
+			if (context.inputs.command === "verify" ||
+				(phase === "apply" && context.inputs.command === "deploy" && !context.inputs.resume))
 				context.productionDispatch = readProductionDispatch(context);
 			await connect(context);
 			startStage(context, "executor binding");

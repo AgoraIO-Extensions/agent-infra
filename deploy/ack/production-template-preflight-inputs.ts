@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type SpawnOptions } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -23,6 +24,7 @@ const toolDrift = "PREFLIGHT_PROTECTED_TOOL_DRIFT";
 const appUnsupported = "PREFLIGHT_APP_SOURCE_UNSUPPORTED";
 const dispatch = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const bytesLimit = 64 * 1024 * 1024;
+type Settings = ReturnType<Selected["readCheckedSettings"]> & { attempts?: number; retainedConcurrency?: number };
 
 function pin(path: string, kind: "directory" | "file" | "private", code: string) {
 	const read = () => {
@@ -138,7 +140,7 @@ export async function readProtectedProductionTemplatePreflight(
 	const originalsFile = env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
 	assert(originalsFile === undefined || below(work, originalsFile), "RETAINED_SDK_CAPACITY_INPUT_DRIFT");
 	const pins = [
-		proofPin, pin(deploymentRoot, "directory", inputInvalid), pin(secrets, "directory", inputInvalid),
+		proofPin, pin(work, "directory", inputInvalid), pin(deploymentRoot, "directory", inputInvalid), pin(secrets, "directory", inputInvalid),
 		pin(renderedFile, "private", "TEMPLATE_PREFLIGHT_RENDER_INVALID"),
 		pin(worktree, "directory", sourceDrift), pin(kubeconfig, "private", "PREFLIGHT_KUBECONFIG_INVALID"),
 		pin(relayKeyFile, "private", "PREFLIGHT_RELAY_FILE_INVALID"),
@@ -180,7 +182,7 @@ export async function readProtectedProductionTemplatePreflight(
 		lane.cluster.kubeSystemUid === inputs.context.clusterUid && typeof registry.templatePreflightPull === "function", inputInvalid);
 	const app = await selectedApp(worktree, inputs);
 	assert(isDeepStrictEqual(app.renderedCodexAcsPlacementV1(rendered, inputs.context.namespace), inputs.compute), "PREFLIGHT_CAPACITY_POLICY_DRIFT");
-	const settings = inputs.settings(true) as ReturnType<Selected["readCheckedSettings"]>;
+	const settings = inputs.settings(true) as Settings;
 	const planInputs = ({
 		context, templatesManifest, capacityBytes, policy, compute, workerBindings, current, retained, imageDirectory,
 	}: Awaited<ReturnType<typeof readCacheInputs>>) =>
@@ -204,7 +206,7 @@ export async function readProtectedProductionTemplatePreflight(
 		assert(isDeepStrictEqual(args, ["get", "secret", preflightResultSecret, "-o", "json"]), planDrift);
 		return kubectl("-n", "agent-infra-deployer", ...args);
 	});
-	const authorizeMeasurements = async (targets: CapacityTarget[]) => {
+	const authorize = async (targets: CapacityTarget[], retainedBatch = false) => {
 		await verifyMeasuredSource(inputs.sourceSha);
 		const tuples = cacheMeasurementTuples(inputs, targets);
 		const authorized = new Set(proof.measurementKeys);
@@ -212,9 +214,26 @@ export async function readProtectedProductionTemplatePreflight(
 		assert(keys.length > 0 && keys.length === new Set(keys).size && keys.every(key => authorized.has(key)), planDrift);
 		const admission = await ledger.admission(tuples);
 		assert(admission.limited.length === 0, "PREFLIGHT_ATTEMPT_LIMIT_REACHED");
-		const recorded = await ledger.readForTuples(tuples);
+		const replayScope = retainedBatch ? cacheMeasurementTuples(inputs, inputs.retained)
+			.filter(tuple => authorized.has(measurementTupleKey(tuple))) : tuples;
+		const recorded = await ledger.readForTuples(replayScope);
 		assert(![...recorded.values()].some(attempts => attempts.some(row =>
 			row.origin.run === proof.run && row.origin.attempt === proof.attempt)), "PREFLIGHT_ATTEMPT_ALREADY_RECORDED");
+	};
+	const authorizeMeasurements = (targets: CapacityTarget[]) => authorize(targets);
+	const authorizeRetainedMeasurements = async (targets: CapacityTarget[]) => {
+		await authorize(targets, true);
+		verifySource(inputs.sourceSha);
+		const dir = lstatSync(work);
+		assert(dir.isDirectory() && dir.uid === process.getuid?.() && (dir.mode & 0o022) === 0 && realpathSync(work) === work, inputInvalid);
+		// Two invocations can both observe an empty ledger before either launches its first job.
+		// This protected Apply's private directory keeps that batch single-use even then.
+		const round = createHash("sha256").update(JSON.stringify([proof.run, proof.attempt])).digest("hex");
+		try { writeFileSync(join(work, `retained-preflight-${round}`), "", { flag: "wx", mode: 0o600 }); }
+		catch (error) {
+			if (error instanceof Error && "code" in error && error.code === "EEXIST") throw new Error("PREFLIGHT_ATTEMPT_ALREADY_RECORDED");
+			throw new Error(planDrift);
+		}
 	};
 	assert(!originalsFile || inputs.sdkPlan, "RETAINED_SDK_CAPACITY_INPUT_DRIFT");
 	const readRetainedSdkAuthority = async () => {
@@ -232,6 +251,7 @@ export async function readProtectedProductionTemplatePreflight(
 	if (inputs.sdkPlan) await readRetainedSdkAuthority();
 	verifySource(inputs.sourceSha);
 
+	const measurementEnv: NodeJS.ProcessEnv = { ...env, ACK_RENDERED_MANIFEST_FILE: renderedFile };
 	return {
 		selected: true, environment, worktree, lane, kubeconfig, relayKeyFile, rendered, archiveRoot: secrets,
 		context: inputs.context, capacity: inputs.capacity, policy: inputs.policy, releaseScoped: Boolean(inputs.imageDirectory),
@@ -239,7 +259,7 @@ export async function readProtectedProductionTemplatePreflight(
 		readCheckedSettings: () => { confirm(); return settings; },
 		plan: { current: inputs.current, workerBindings: inputs.workerBindings, compute: inputs.compute, sdkCapacity: Boolean(inputs.sdkPlan) },
 		pull: registry.templatePreflightPull, stateRoot: env.AGENT_INFRA_STATE_DIR,
-		env: { ...env, ACK_RENDERED_MANIFEST_FILE: renderedFile },
+		env: measurementEnv,
 		caches: {
 			strictRequested: env.ACK_IMAGE_CACHE_REQUIRED === "true",
 			readActivePolicy: name => kubectl("get", "validatingadmissionpolicy", name, "--ignore-not-found", "-o", "json"),
@@ -247,6 +267,16 @@ export async function readProtectedProductionTemplatePreflight(
 		},
 		readRetainedSdkAuthority,
 		retainedTargets: inputs.retained, authorizeMeasurements,
+		retained: {
+			inputs, proof, attempts: ledger, authorizeMeasurements: authorizeRetainedMeasurements,
+			readRenderedManifest: () => { confirm(); return readFileSync(renderedFile, "utf8"); },
+			readCheckedSettings: () => {
+				confirm();
+				const { attempts } = settings;
+				assert(typeof attempts === "number", "RETAINED_CAPACITY_ATTEMPTS_INVALID");
+				return { ...settings, attempts };
+			},
+		},
 		start: ((program: string, args: readonly string[], options: SpawnOptions) => {
 			verifySource(inputs.sourceSha);
 			return start(program, args, options);
@@ -254,5 +284,6 @@ export async function readProtectedProductionTemplatePreflight(
 	} satisfies Selected & {
 		retainedTargets: CapacityTarget[];
 		authorizeMeasurements(targets: CapacityTarget[]): Promise<void>;
+		retained: object;
 	};
 }

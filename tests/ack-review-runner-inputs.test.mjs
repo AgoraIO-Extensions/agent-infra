@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { captureHookPods } from "./ack-review-runners/hook-pods.mjs";
 import { eventually, localApi } from "./ack-review-runners/local-api.mjs";
 
 const entry = fileURLToPath(
@@ -91,8 +92,8 @@ function render(
 	);
 }
 
-function documents(t) {
-	const result = render(t);
+function documents(t, config) {
+	const result = render(t, config);
 	assert.equal(result.status, 0, result.stderr);
 	return parseAllDocuments(result.stdout)
 		.map((doc) => {
@@ -385,6 +386,62 @@ test("only the dedicated namespaces are selected by network and job admission po
 	});
 });
 
+const distributionHost = "distribution.example.invalid";
+const reviewImage =
+	"pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db";
+const distributedImage = `${distributionHost}/${reviewImage}`;
+const registryConfig = { ...fixture, jobImageRegistryHost: distributionHost };
+
+test("the optional job image registry changes only dedicated job admission", {
+	skip:
+		(!controllerChart || !scaleSetChart) &&
+		"requires the pinned local ARC chart archives",
+}, (t) => {
+	const original = documents(t);
+	const configured = documents(t, registryConfig);
+	assert.ok(
+		original.every(({ kind }) => !kind.startsWith("MutatingAdmissionPolicy")),
+	);
+	const mutation = configured.filter(({ kind }) =>
+		kind.startsWith("MutatingAdmissionPolicy"),
+	);
+	assert.deepEqual(mutation.map(({ kind }) => kind).sort(), [
+		"MutatingAdmissionPolicy",
+		"MutatingAdmissionPolicyBinding",
+	]);
+	const unchanged = ({ kind }) =>
+		!/^(Mutating|Validating)AdmissionPolicy$/u.test(kind) &&
+		kind !== "MutatingAdmissionPolicyBinding";
+	assert.deepEqual(configured.filter(unchanged), original.filter(unchanged));
+});
+
+test("rejects an invalid job image registry before rendering", (t) => {
+	for (const host of [
+		"",
+		null,
+		1,
+		"registry",
+		"127.0.0.1",
+		"localhost.localdomain.",
+		"*.example.invalid",
+		"https://registry.example.invalid",
+		"user:pass@registry.example.invalid",
+		"registry.example.invalid:443",
+		"registry.example.invalid/path",
+		"registry.example.invalid:latest",
+		"registry.example.invalid@sha256:digest",
+		"registry.example.invalid\n",
+		["$", "{{ vars.REGISTRY }}"].join(""),
+		"bad-.example.invalid",
+		`${"a".repeat(64)}.example.invalid`,
+	]) {
+		const result = render(t, { ...fixture, jobImageRegistryHost: host }, []);
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.match(result.stderr, /invalid DNS host for jobImageRegistryHost/u);
+	}
+});
+
 test("the pinned no-volume hook removes only the completed runner's pods and secrets", {
 	skip:
 		(!controllerChart || !scaleSetChart || !hookZip) &&
@@ -563,19 +620,14 @@ test("the pinned no-volume hook removes only the completed runner's pods and sec
 	assert.deepEqual(unexpected, []);
 });
 
-test("Kubernetes admits both official hook pod shapes and rejects security-context overrides", {
-	skip:
-		(!controllerChart || !scaleSetChart || !kubeAssets) &&
-		"requires the pinned local ARC charts and Kubernetes API assets",
-	timeout: 40_000,
-}, async (t) => {
-	const docs = documents(t);
-	const call = await localApi(t, kubeAssets);
+async function installAdmission(call, docs) {
 	const collections = {
 		Namespace: "namespaces",
 		ServiceAccount: "serviceaccounts",
 		Role: "roles",
 		RoleBinding: "rolebindings",
+		MutatingAdmissionPolicy: "mutatingadmissionpolicies",
+		MutatingAdmissionPolicyBinding: "mutatingadmissionpolicybindings",
 		ValidatingAdmissionPolicy: "validatingadmissionpolicies",
 		ValidatingAdmissionPolicyBinding: "validatingadmissionpolicybindings",
 	};
@@ -590,6 +642,17 @@ test("Kubernetes admits both official hook pod shapes and rejects security-conte
 		const reply = await call(`${prefix}${ns}/${collections[doc.kind]}`, doc);
 		assert.equal(reply.status, 201, reply.text);
 	}
+}
+
+test("Kubernetes admits both official hook pod shapes and rejects security-context overrides", {
+	skip:
+		(!controllerChart || !scaleSetChart || !kubeAssets) &&
+		"requires the pinned local ARC charts and Kubernetes API assets",
+	timeout: 40_000,
+}, async (t) => {
+	const docs = documents(t);
+	const call = await localApi(t, kubeAssets);
+	await installAdmission(call, docs);
 	const jobs = "fixture-review-jobs";
 	const hook = "system:serviceaccount:fixture-review-registration:review-hook";
 	const path = `/api/v1/namespaces/${jobs}/pods?dryRun=All`;
@@ -611,8 +674,7 @@ test("Kubernetes admits both official hook pod shapes and rejects security-conte
 				{
 					...template.spec.containers[0],
 					name: "job",
-					image:
-						"pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db",
+					image: reviewImage,
 				},
 			],
 			volumes: ["externals", "github", "work"].map((name) => ({
@@ -683,5 +745,183 @@ test("Kubernetes admits both official hook pod shapes and rejects security-conte
 				assert.match(reply.text, /Review containers must run without/u);
 			});
 		}
+	}
+});
+
+test("Kubernetes rewrites only the pinned review image in both official hook requests", {
+	skip:
+		(!controllerChart || !scaleSetChart || !hookZip || !kubeAssets) &&
+		"requires the pinned local ARC charts, hook ZIP and Kubernetes API assets",
+	timeout: 60_000,
+}, async (t) => {
+	const docs = documents(t, registryConfig);
+	const jobs = "fixture-review-jobs";
+	const hook = "system:serviceaccount:fixture-review-registration:review-hook";
+	const template = docs.find(({ kind }) => kind === "ConfigMap").data[
+		"pod.yaml"
+	];
+	const [job, action] = await captureHookPods(
+		t,
+		hookZip,
+		template,
+		{ review: reviewImage, runner: images.runnerImage },
+		jobs,
+	);
+	assert.equal(job.spec.initContainers[0].image, images.runnerImage);
+	assert.equal(action.spec.initContainers?.length ?? 0, 0);
+	const call = await localApi(t, kubeAssets);
+	await installAdmission(call, docs);
+	const path = `/api/v1/namespaces/${jobs}/pods?dryRun=All`;
+	const submit = (pod, user = hook) => call(path, pod, user);
+	await eventually(async () => {
+		const reply = await submit(job);
+		return (
+			reply.status === 201 &&
+			JSON.parse(reply.text).spec.containers[0].image === distributedImage
+		);
+	}, "the admitted job did not select the configured distribution host");
+
+	for (const [kind, pod] of [
+		["job", job],
+		["Action", action],
+	]) {
+		await t.test(
+			`preserves the ${kind} Pod apart from the pull host`,
+			async () => {
+				assert.equal(pod.spec.containers[0].image, reviewImage);
+				const expected = structuredClone(pod);
+				expected.spec.containers[0].image = distributedImage;
+				const reply = await submit(pod);
+				const control = await submit(expected);
+				assert.equal(reply.status, 201, reply.text);
+				assert.equal(control.status, 201, control.text);
+				const actual = JSON.parse(reply.text);
+				assert.deepEqual(actual.spec, JSON.parse(control.text).spec);
+				assert.equal(actual.spec.containers[0].image, distributedImage);
+			},
+		);
+	}
+	for (const [name, change, reason] of [
+		[
+			"foreign registry",
+			(pod) => {
+				pod.spec.containers[0].image = `other.example.invalid/${reviewImage}`;
+			},
+			/pinned PR-Agent container/u,
+		],
+		[
+			"foreign path",
+			(pod) => {
+				pod.spec.containers[0].image = distributedImage.replace(
+					"/pragent/",
+					"/other/",
+				);
+			},
+			/pinned PR-Agent container/u,
+		],
+		[
+			"wrong digest",
+			(pod) => {
+				pod.spec.containers[0].image = `pragent/pr-agent@sha256:${"c".repeat(64)}`;
+			},
+			/pinned PR-Agent container/u,
+		],
+		[
+			"wrong initializer digest",
+			(pod) => {
+				pod.spec.initContainers[0].image = images.runnerImage.replace(
+					/b{64}$/u,
+					"c".repeat(64),
+				);
+			},
+			/pinned PR-Agent container/u,
+		],
+		[
+			"image cache",
+			(pod) => {
+				pod.metadata.annotations["k8s.aliyun.com/eci-auto-imc"] = "true";
+			},
+			/cannot access the ECI image cache/u,
+		],
+	]) {
+		await t.test(`rejects the ${name}`, async () => {
+			const invalid = structuredClone(job);
+			change(invalid);
+			const reply = await submit(invalid);
+			assert.equal(reply.status, 422, reply.text);
+			assert.match(reply.text, reason);
+		});
+	}
+	const wrongCreator = await submit(job, "");
+	assert.equal(wrongCreator.status, 422, wrongCreator.text);
+	assert.match(wrongCreator.text, /Only the dedicated runner hook/u);
+
+	const peer = "fixture-peer";
+	await installAdmission(call, [
+		{ apiVersion: "v1", kind: "Namespace", metadata: { name: peer } },
+		...docs
+			.filter(
+				(doc) =>
+					doc.metadata.namespace === jobs &&
+					["ServiceAccount", "Role", "RoleBinding"].includes(doc.kind),
+			)
+			.map((doc) => ({
+				...doc,
+				metadata: { ...doc.metadata, namespace: peer },
+			})),
+	]);
+	const peerPod = { ...job, metadata: { ...job.metadata, namespace: peer } };
+	const untouched = await call(
+		`/api/v1/namespaces/${peer}/pods?dryRun=All`,
+		peerPod,
+		hook,
+	);
+	assert.equal(untouched.status, 201, untouched.text);
+	assert.equal(
+		JSON.parse(untouched.text).spec.containers[0].image,
+		reviewImage,
+	);
+
+	const api = "/apis/admissionregistration.k8s.io/v1";
+	const binding = docs.find(
+		(doc) => doc.kind === "MutatingAdmissionPolicyBinding",
+	);
+	const removed = await call(
+		`${api}/mutatingadmissionpolicybindings/${binding.metadata.name}`,
+		undefined,
+		undefined,
+		"DELETE",
+	);
+	assert.equal(removed.status, 200, removed.text);
+	await eventually(async () => {
+		const reply = await submit(job);
+		return (
+			reply.status === 422 && reply.text.includes("pinned PR-Agent container")
+		);
+	}, "without the mutation, the configured validating policy must fail closed");
+	const original = documents(t).find(
+		(doc) => doc.kind === "ValidatingAdmissionPolicy",
+	);
+	const policyPath = `${api}/validatingadmissionpolicies/${original.metadata.name}`;
+	const current = await call(policyPath);
+	assert.equal(current.status, 200, current.text);
+	original.metadata.resourceVersion = JSON.parse(
+		current.text,
+	).metadata.resourceVersion;
+	const reverted = await call(policyPath, original, undefined, "PUT");
+	assert.equal(reverted.status, 200, reverted.text);
+	for (const pod of [job, action]) {
+		await eventually(async () => {
+			const reply = await submit(pod);
+			return (
+				reply.status === 201 &&
+				JSON.parse(reply.text).spec.containers[0].image === reviewImage
+			);
+		}, "the original policy did not restore the official image");
+		const mirrorPod = structuredClone(pod);
+		mirrorPod.spec.containers[0].image = distributedImage;
+		const rejected = await submit(mirrorPod);
+		assert.equal(rejected.status, 422, rejected.text);
+		assert.match(rejected.text, /pinned PR-Agent container/u);
 	}
 });

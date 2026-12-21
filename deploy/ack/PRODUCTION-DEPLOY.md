@@ -396,12 +396,15 @@ Helm 回滚时，执行器用归档 revision 核对同一份 manifest 和 values
   计算工作负载滚动时忽略 Worker Deployment 元数据上的只读核对注解，其余发布比较照常。
   正式 gate、preflight 写前和 deploy 写前的调用都使用同一读取。专用身份的现有安装缺少入口或调用失败直接退出。
   全新安装只在已确认 release 和数据库都未初始化时沿原 bootstrap 条件继续。
-- 普通 `--verify-live` 在 `AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY` 存在时仍运行原
-  `capacityPlan()` 及当前测量目标与 profile 的检查，再调用
+- 独立 Verify 和普通部署后的运行核验使用派单执行器的 `template-preflight-verify.ts --verify-live`。
+  它读取本次选定的部署根及私有渲染。设置 `AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY` 时，它核对当前测量目标与
+  profile 并生成普通回读输入，再调用
   `node "$AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY" verify <absolute-deployed-manifest> <revision> <absolute-expected-capacity>`。
   预期容量文件只包含 `policy` 和 `profiles`。其中 `policy` 使用原容量 tuple、namespace、ingress
   和选定 Session 放置，`profiles` 使用预检采用的完整集合。临时文件限本运行私有目录。公开执行器自行检查具名 Worker、
   实际运行镜像、挂载和进程证据，写入仅含 revision 和就绪副本数的 Verify 回执。调用失败即 Verify 失败。
+- 普通部署写前使用同一派单执行器的 `--verify-capacity-mount` 核对正式渲染、归档及已采用尝试。
+  挂载拒绝在后续审批和写入前停止。只读核验按需使用派单根冻结锁安装依赖，复用本次已完成的根依赖准备。
 
 首次安装此能力沿原身份和部署流程。已验证具名 revision 后，由专用身份采用流程处理切换。
 
