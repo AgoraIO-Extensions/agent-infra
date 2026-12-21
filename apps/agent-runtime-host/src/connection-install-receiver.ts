@@ -2405,7 +2405,7 @@ async function assembleConnectionInstallReceiver(
 			purpose: "permit",
 			target,
 			principal: template.principal,
-			reference,
+			reference: binding.scope,
 			authorizationId: template.authorizationId,
 			confirmationRevision: template.confirmationRevision,
 			templateDigest: connectionRegistrationTemplateDigestV1(template),
