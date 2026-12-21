@@ -134,6 +134,7 @@ beforeAll(async () => {
 		"oidc-wecom-identity",
 		"workload-resource-name",
 		"skill-sync-failure",
+		"paseo-stdio-withdrawal",
 	]) {
 		const compiled = await transform(
 			await readFile(new URL("./" + name + ".ts", import.meta.url), "utf8"),
