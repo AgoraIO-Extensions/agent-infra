@@ -28,7 +28,7 @@ export function paseoDaemonRunArgs(run) {
 	return args;
 }
 
-function runLinuxTests(context, args) {
+function runLinuxTests(context, args, readReceipt) {
 	const result = spawnSync("docker", ["--context", context, ...args], {
 		encoding: "utf8",
 		timeout: 60_000,
@@ -40,7 +40,9 @@ function runLinuxTests(context, args) {
 	if (result.error || result.signal || result.status !== 0) {
 		throw new Error(`Linux component tests did not complete (exit ${result.status ?? "unavailable"})`);
 	}
-	return passedStdioTests(result.stdout);
+	const passed = passedStdioTests(result.stdout);
+	readReceipt?.(result.stdout);
+	return passed;
 }
 
 export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
@@ -73,6 +75,8 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 	]);
 	let relayDigest;
 	let protectionDigest;
+	let p3RelayDigest;
+	let p3LauncherDigest;
 	let architecture;
 
 	return imageIds.map((imageId, index) => {
@@ -92,20 +96,31 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 
 			const receipt = JSON.parse(docker([
 				...run, imageId, "--input-type=module", "-e",
-				`import { verifyPaseoStdioRelay } from "/opt/paseo/stdio/verify.mjs";
+				`import { verifyPaseoP3StdioRelay, verifyPaseoStdioRelay } from "/opt/paseo/stdio/verify.mjs";
 				import { readFile } from "node:fs/promises";
 				await verifyPaseoStdioRelay(process.argv[1]);
-				process.stdout.write(await readFile("/opt/paseo/stdio/build.json"));`,
+				await verifyPaseoP3StdioRelay(process.argv[1]);
+				const old = JSON.parse(await readFile("/opt/paseo/stdio/build.json"));
+				const p3 = JSON.parse(await readFile("/opt/paseo/stdio/p3-build.json"));
+				process.stdout.write(JSON.stringify({ ...old, p3RelaySha256: p3.relaySha256, p3LauncherSha256: p3.launcherSha256 }));`,
 				sourceRevision,
 			]));
 			assert.match(receipt.sha256, /^[a-f0-9]{64}$/);
 			assert.match(receipt.protectionSha256, /^[a-f0-9]{64}$/);
+			assert.match(receipt.p3RelaySha256, /^[a-f0-9]{64}$/);
+			assert.match(receipt.p3LauncherSha256, /^[a-f0-9]{64}$/);
 			relayDigest ??= receipt.sha256;
 			protectionDigest ??= receipt.protectionSha256;
 			assert.equal(receipt.sha256, relayDigest);
 			assert.equal(receipt.protectionSha256, protectionDigest);
 			proof.relaySha256 = receipt.sha256;
 			proof.protectionSha256 = receipt.protectionSha256;
+			p3RelayDigest ??= receipt.p3RelaySha256;
+			p3LauncherDigest ??= receipt.p3LauncherSha256;
+			assert.equal(receipt.p3RelaySha256, p3RelayDigest);
+			assert.equal(receipt.p3LauncherSha256, p3LauncherDigest);
+			proof.p3RelaySha256 = receipt.p3RelaySha256;
+			proof.p3LauncherSha256 = receipt.p3LauncherSha256;
 
 			// Use the image's ordinary writable layer to verify that UID/GID 1000
 			// cannot alter the fixed tree even without a read-only mount.
@@ -176,6 +191,23 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 					imageId, ...flags, "--test", "--test-reporter=tap", `/tmp/${file}`,
 				]);
 			}
+			const p3Tests = ["p3-launch.linux.mjs", "p3-candidate.linux.mjs"];
+			proof.passedTests += runLinuxTests(context, [
+				...paseoDaemonRunArgs(run), "--tmpfs", "/tmp:rw,mode=1777",
+				"-e", `PASEO_P3_TEST_TARGET=${target}`, "-e", `PASEO_P3_TEST_REVISION=${sourceRevision}`,
+				...p3Tests.flatMap((file) => ["--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/opt/paseo/${file},readonly`]),
+				imageId, "--disable-sigusr1", "--test", "--test-concurrency=1", "--test-reporter=tap",
+				...p3Tests.map((file) => `/opt/paseo/${file}`),
+			], (output) => {
+				const receipts = [...output.matchAll(/^# PASEO_P3_NATIVE (\{[^\n]+\})$/gm)];
+				assert.equal(receipts.length, 1, "missing p3 native round-trip receipt");
+				proof.p3Native = JSON.parse(receipts[0][1]);
+				assert.equal(proof.p3Native.target, target);
+				assert.equal(proof.p3Native.initialized, 1);
+				assert.equal(proof.p3Native.called, 1);
+				assert.equal(proof.p3Native.received, 1);
+				assert.equal(proof.p3Native.cleaned, true);
+			});
 			if (target === "codex") {
 				proof.codexProductSession = verifyCodexProductSession(docker, imageId, sourceRevision);
 				assert.equal(proof.codexProductSession.status, "passed", "Codex product session did not pass");

@@ -4,6 +4,8 @@ import { lstat, readFile } from "node:fs/promises";
 const directory = "/opt/paseo/stdio";
 export const paseoStdioRelayCommand = "/usr/local/bin/node";
 export const paseoStdioRelayPath = `${directory}/relay.mjs`;
+export const paseoP3Launcher = "/usr/bin/env";
+export const paseoP3RelayPath = `${directory}/p3-relay.mjs`;
 const protection = `${directory}/protection.mjs`;
 const receipt = `${directory}/build.json`;
 
@@ -29,7 +31,7 @@ async function readImmutable(file: string, maximumSize: number) {
 	return readFile(file);
 }
 
-export async function verifyPaseoStdioRelay(sourceRevision: string) {
+async function verifyDirectory() {
 	for (const path of ["/", "/opt", "/opt/paseo", directory]) {
 		const stat = await lstat(path);
 		if (
@@ -40,6 +42,14 @@ export async function verifyPaseoStdioRelay(sourceRevision: string) {
 			throw invalid();
 		}
 	}
+}
+
+function validRevision(sourceRevision: string) {
+	return typeof sourceRevision === "string" && /^[a-f0-9]{40}$/.test(sourceRevision) && sourceRevision !== "0".repeat(40);
+}
+
+export async function verifyPaseoStdioRelay(sourceRevision: string) {
+	await verifyDirectory();
 	const build: unknown = JSON.parse(
 		(await readImmutable(receipt, 256)).toString("utf8"),
 	);
@@ -51,9 +61,7 @@ export async function verifyPaseoStdioRelay(sourceRevision: string) {
 		!("sha256" in build) ||
 		!("protectionSha256" in build) ||
 		build.schemaVersion !== 1 ||
-		typeof sourceRevision !== "string" ||
-		!/^[a-f0-9]{40}$/.test(sourceRevision) ||
-		sourceRevision === "0".repeat(40) ||
+		!validRevision(sourceRevision) ||
 		build.sourceRevision !== sourceRevision ||
 		build.sha256 !== sha256(await readImmutable(paseoStdioRelayPath, 16_384)) ||
 		build.protectionSha256 !== sha256(await readImmutable(protection, 16_384))
@@ -61,4 +69,26 @@ export async function verifyPaseoStdioRelay(sourceRevision: string) {
 		throw invalid();
 	}
 	return paseoStdioRelayPath;
+}
+
+export async function verifyPaseoP3StdioRelay(sourceRevision: string) {
+	await verifyDirectory();
+	for (const path of ["/usr", "/usr/bin"]) {
+		const stat = await lstat(path);
+		if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022) !== 0)
+			throw invalid();
+	}
+	const launcher = await lstat(paseoP3Launcher);
+	if (!launcher.isFile() || launcher.uid !== 0 || launcher.gid !== 0 ||
+		launcher.mode !== 0o100755 || launcher.size > 262_144)
+		throw invalid();
+	const build: unknown = JSON.parse((await readImmutable(`${directory}/p3-build.json`, 384)).toString("utf8"));
+	if (typeof build !== "object" || build === null ||
+		!("schemaVersion" in build) || build.schemaVersion !== 1 ||
+		!("sourceRevision" in build) || !validRevision(sourceRevision) || build.sourceRevision !== sourceRevision ||
+		!("relaySha256" in build) || build.relaySha256 !== sha256(await readImmutable(paseoP3RelayPath, 16_384)) ||
+		!("protectionSha256" in build) || build.protectionSha256 !== sha256(await readImmutable(protection, 16_384)) ||
+		!("launcherSha256" in build) || build.launcherSha256 !== sha256(await readFile(paseoP3Launcher)))
+		throw invalid();
+	return paseoP3RelayPath;
 }

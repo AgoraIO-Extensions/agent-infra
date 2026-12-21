@@ -115,7 +115,7 @@ type Launch = {
 	onPeer: (stream: Duplex) => void | Promise<void>;
 };
 
-function guardedStream(
+export function guardedStream(
 	socket: Socket,
 	live: () => boolean,
 	revoke: () => void,

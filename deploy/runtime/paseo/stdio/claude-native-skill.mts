@@ -2,6 +2,9 @@ import { createRequire, findPackageJSON } from "node:module";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
+type P3Config = Pick<typeof import("./p3-launch.mjs"),
+	"isPaseoP3StdioDeclaration" | "paseoP3ServerName" | "paseoP3StdioDeclaration" | "paseoP3ToolAlias">;
+
 type Parameter = "format=brief" | "format=bullets";
 type Permit = {
 	token: string;
@@ -65,6 +68,7 @@ export function protectClaudeNativeSkills(
 	project: string,
 	query: (input: QueryInput) => Query,
 	publish: (event: Event) => void,
+	p3Config?: P3Config,
 ) {
 	let pending:
 		| { permit: Permit; requestId?: string; accepted?: true }
@@ -138,11 +142,20 @@ export function protectClaudeNativeSkills(
 					}
 				},
 			};
+			const servers = input.options.mcpServers;
+			const p3 = p3Config?.isPaseoP3StdioDeclaration(servers) ? p3Config : undefined;
+			if (p3Config && servers && typeof servers === "object" && Object.hasOwn(servers, p3Config.paseoP3ServerName) && !p3)
+				throw unavailable();
+			const prefix = `mcp__${p3?.paseoP3ServerName}__`;
+			const allowed = p3 && Array.isArray(input.options.allowedTools) ? input.options.allowedTools.filter((name) =>
+				typeof name === "string" && name.startsWith(prefix) && p3.paseoP3ToolAlias.test(name.slice(prefix.length)),
+			) : [];
 			const native = query({
 				prompt,
 				options: {
 					...input.options,
-					mcpServers: {},
+					mcpServers: p3?.paseoP3StdioDeclaration() ?? {},
+					...(p3 && { strictMcpConfig: true, tools: [], allowedTools: allowed }),
 					additionalDirectories: [project],
 					plugins: [],
 					settingSources: ["project"],
@@ -212,9 +225,10 @@ export async function installClaudeFixedSkill(
 	const sdk = findPackageJSON(sdkPackage, provider);
 	if (!sdk || JSON.parse(await readFile(sdk, "utf8")).version !== "0.3.326")
 		throw unavailable();
-	const [{ ClaudeAgentClient }, { query }] = await Promise.all([
+	const [{ ClaudeAgentClient }, { query }, p3Config] = await Promise.all([
 		import(provider.href),
 		import(pathToFileURL(createRequire(provider).resolve(sdkPackage)).href),
+		import("./p3-launch.mjs"),
 	]);
 	const settings = config.agentProviderSettings.claude;
 	const args = settings.command.argv;
@@ -232,6 +246,7 @@ export async function installClaudeFixedSkill(
 		project,
 		query,
 		publish,
+		p3Config,
 	);
 	config.agentClients.claude = new ClaudeAgentClient({
 		logger,

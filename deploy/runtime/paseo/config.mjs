@@ -47,6 +47,7 @@ export function privateDaemonConfig({
 }) {
 	const openCode = provider === openCodeProvider;
 	const nativeOpenCode = stdioCandidate === true && provider === "opencode";
+	const nativePi = stdioCandidate === true && provider === "pi";
 	if (
 		(stdioCandidate !== undefined && stdioCandidate !== true) ||
 		(stdioCandidate && openCode) ||
@@ -61,6 +62,16 @@ export function privateDaemonConfig({
 	if (nativeOpenCode && !(Array.isArray(command) && command.length === 2 &&
 		command[0] === "/opt/opencode/bin/opencode" && command[1] === "--pure"))
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	if (nativePi) {
+		if (!Array.isArray(command) || !command.includes("--no-extensions") ||
+			command.some((value) => /^(--extension(?:=|$)|-e$|--tools(?:=|$))/.test(value)) ||
+			Object.hasOwn(env, "AGENT_INFRA_PI_BROWSER_MCP_TOKEN"))
+			throw new Error("RUNTIME_CONFIGURATION_INVALID");
+		command = [
+			...command.filter((value) => value !== "--no-tools" && value !== "--no-builtin-tools"),
+			"--no-builtin-tools", "--extension", "builtin:mcp", "--extension", "/opt/paseo/stdio/pi-p3-mcp.mjs",
+		];
+	}
 	const allowedEnvironment = openCode || nativeOpenCode
 		? openCodeEnvironment
 		: provider === "codex" ? codexEnvironment : provider === "claude" ? claudeEnvironment : piEnvironment;
