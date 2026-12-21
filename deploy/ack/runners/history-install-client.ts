@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { parseDocument } from "yaml";
 import { installationHelm, type ArcHelm, type ArcInstallationSelection, type ProductionHelm, type ProductionSelection } from "./installation-helm.ts";
 import type { installProductionHelmHistory } from "./install-storage.ts";
-import { roleName as cacheGrant } from "./production-cache-access.ts";
+import { roleName as cacheGrant, runnerNamespace as cacheNamespace } from "./production-cache-access.ts";
 import { name as secretGrant } from "./production-release-secret-policy.ts";
 import { installPreviewInputs } from "./provision-preview-inputs.ts";
 import { readRunnerStatus } from "./runner-status.ts";
@@ -50,6 +51,7 @@ const failedCommand = "RUNNER_INSTALL_KUBECTL_COMMAND_FAILED";
 const requestTimeoutError = "RUNNER_INSTALL_REQUEST_TIMEOUT_INVALID";
 const sourceChangedError = "RUNNER_INSTALL_SOURCE_CHANGED";
 const interruptedError = "RUNNER_INSTALL_INTERRUPTED";
+const arcRollbackBudget = 5 * 60_000;
 const productionNamespace = "agent-infra";
 const rbac = "rbac.authorization.k8s.io/v1";
 const grants = {
@@ -94,12 +96,17 @@ function grantContract(action: InstallSelection["action"]) {
 	};
 }
 
-function installationRead(action: InstallSelection["action"], args: string[]) {
+function installationRead(selection: InstallSelection, args: string[]) {
+	const { action } = selection;
 	const scoped = args[0] === "-n";
 	const namespace = scoped ? args[1] : undefined;
 	const [, resource, name, ...flags] = scoped ? args.slice(2) : args;
 	const kind = resource?.toLowerCase();
 	if (kind === "namespace" && !namespace) {
+		if (action === "production-caches" && name === historyNamespace) {
+			return selection.historyNamespace === name && same(args, ["get", "namespace", historyNamespace, "-o",
+				'go-template={{index .metadata.labels "agent-infra.agora.io/role"}}']);
+		}
 		const names = action === "apply" ? ["kube-system", logNamespace] : action === "ci-runners" ? ["kube-system"]
 			: action === "production-secrets" ? ["kube-system", productionNamespace, historyNamespace]
 			: action === "production-caches" ? ["kube-system", productionNamespace] : [productionNamespace];
@@ -113,14 +120,71 @@ function installationRead(action: InstallSelection["action"], args: string[]) {
 				'go-template={{.metadata.name}}|{{.type}}|{{if .immutable}}true{{else}}false{{end}}|{{index .metadata.labels "app.kubernetes.io/managed-by"}}|{{index .metadata.annotations "meta.helm.sh/release-name"}}|{{index .metadata.annotations "meta.helm.sh/release-namespace"}}']);
 	}
 	if (name !== grants[action][0]) return false;
-	if (action === "production-caches") return kind === "configmap" ? namespace === runnerNamespace :
+	if (action === "production-caches") return kind === "configmap" ?
+		same(args, ["-n", cacheNamespace, "get", "ConfigMap", cacheGrant, "--ignore-not-found", "-o", "json"]) :
 		namespace === undefined && ["clusterrole", "clusterrolebinding", "validatingadmissionpolicy", "validatingadmissionpolicybinding"].includes(kind ?? "");
 	if (kind === "role" || kind === "rolebinding") return namespace === productionNamespace;
 	return action === "production-secrets" && namespace === undefined &&
 		["validatingadmissionpolicy", "validatingadmissionpolicybinding"].includes(kind ?? "");
 }
 
-function kubectlCommand(action: InstallSelection["action"], argv: string[], input?: string) {
+function cacheObject(value: ReturnType<typeof json>) {
+	const apis = new Map([
+		["ConfigMap", "v1"],
+		["ValidatingAdmissionPolicy", "admissionregistration.k8s.io/v1"],
+		["ValidatingAdmissionPolicyBinding", "admissionregistration.k8s.io/v1"],
+		["ClusterRole", rbac],
+	]);
+	return apis.has(value?.kind) && value.apiVersion === apis.get(value.kind) && value.metadata?.name === cacheGrant &&
+		value.metadata.namespace === (value.kind === "ConfigMap" ? cacheNamespace : undefined) &&
+		value.metadata.generateName === undefined;
+}
+
+function installationCreate(action: InstallSelection["action"], args: string[], input: string | undefined, isCacheProbe: boolean) {
+	const value = json(input);
+	const metadata = value?.metadata;
+	const attempt = grantContract(action)?.identity(value)?.attempt;
+	if (attempt && metadata.generateName === undefined && same(args, grantCreate)) return true;
+	if (action === "production-caches") return isCacheProbe || same(args, grantCreate) && cacheObject(value);
+	if (action === "production-secrets") return same(args, ["-n", productionNamespace, "create", "secret", "generic",
+		"agent-infra-release-secret-admission-probe", "--from-literal=probe=fixture", "--dry-run=server", "-o", "name"]);
+	if (action === "production-workloads") {
+		const name = /^production-rbac-probe-[0-9]+$/u;
+		if (same(args, ["-n", productionNamespace, "create", "service", "clusterip", args[5]!, "--tcp=443:8443",
+			"--dry-run=client", "-o", "json"])) return name.test(args[5]!);
+		const api = new Map([["Pod", "v1"], ["Job", "batch/v1"], ["Deployment", "apps/v1"],
+			["StatefulSet", "apps/v1"], ["Service", "v1"]]);
+		return same(args, dryRun) && api.has(value?.kind) && value.apiVersion === api.get(value.kind) &&
+			metadata?.namespace === productionNamespace && typeof metadata.name === "string" &&
+			name.test(metadata.name) && metadata.generateName === undefined;
+	}
+	if (action === "apply") {
+		if (same(args, ["create", "-f", "-"])) return same(value, {
+			apiVersion: "v1", kind: "Namespace",
+			metadata: { name: logNamespace, labels: { "agent-infra.agora.io/log-owner": "production-deployer" } },
+		});
+		if (same(args, ["-n", logNamespace, "create", "secret", "generic", "deploy-log-admission-probe",
+			"--dry-run=server", "--from-literal=probe=synthetic", "-o", "name"])) return true;
+	}
+	if (input === undefined || !same(args, ["create", "--dry-run=client", "-f", "-", "-o", "json"])) return false;
+	try {
+		const document = parseDocument(input);
+		if (document.errors.length !== 0) return false;
+		const object = document.toJS();
+		const meta = object?.metadata;
+		return meta?.generateName === undefined && (
+			object?.apiVersion === "actions.github.com/v1alpha1" && object.kind === "AutoscalingRunnerSet" &&
+				meta?.name === "ack-eci" && meta.namespace === runnerNamespace ||
+			object?.apiVersion === "eci.alibabacloud.com/v1" && object.kind === "ImageCache" &&
+				meta?.namespace === undefined && typeof meta?.name === "string" && /^agent-infra-ci-runner-[a-f0-9]{8}$/u.test(meta.name)
+		);
+	} catch {
+		return false;
+	}
+}
+
+function kubectlCommand(selection: InstallSelection, argv: string[], input?: string) {
+	const { action } = selection;
 	const explicit = argv[0]?.startsWith("--request-timeout=");
 	const args = explicit ? argv.slice(1) : [...argv];
 	const duration = explicit ? argv[0] : "--request-timeout=30s";
@@ -151,13 +215,13 @@ function kubectlCommand(action: InstallSelection["action"], argv: string[], inpu
 	const takesStdin = args.includes("-f");
 	assert(typeof input === (takesStdin ? "string" : "undefined") &&
 		(!args.includes("--raw") || deletesGrant) && (
-			operation === "get" && !takesStdin && installationRead(action, args) ||
+			operation === "get" && !takesStdin && installationRead(selection, args) ||
 			operation === "version" && same(args, ["version", "-o", "json"]) ||
 			operation === "apply" && actionManagers[action] !== "" &&
 				same(args, ["apply", "--server-side", "--field-manager=" + actionManagers[action], "-f", "-"]) ||
-			operation === "create" && (takesStdin || args.includes("--dry-run=server") || args.includes("--dry-run=client")) ||
+			operation === "create" && installationCreate(action, args, input, isCacheProbe) ||
 			operation === "replace" && action === "production-caches" &&
-				same(args, ["replace", "-f", "-", "-o", "json"]) ||
+				same(args, ["replace", "-f", "-", "-o", "json"]) && cacheObject(json(input)) ||
 			operation === "delete" && (deletesGrant || logCleanup) ||
 			operation === "label" && action === "apply" && args[1] === "namespace" && args[2] === logNamespace
 		), invalidCommand);
@@ -407,11 +471,22 @@ export async function historyInstallClient(
 				if (!limits || exited) resolve(callbackResult);
 			});
 			if (limits) {
-				const cancel = () => child.kill(tool === "helm" ? "SIGTERM" : "SIGKILL");
+				let forceExit: ReturnType<typeof setTimeout> | undefined;
+				const cancel = () => {
+					// Only an ARC upgrade can still be rolling back after termination is requested.
+					if (tool !== "helm" || args[helmTarget.length] !== "upgrade") {
+						child.kill("SIGKILL");
+						return;
+					}
+					child.kill("SIGTERM");
+					forceExit = setTimeout(() => child.kill("SIGKILL"), arcRollbackBudget);
+					forceExit.unref();
+				};
 				signal.addEventListener("abort", cancel, { once: true });
 				child.once("close", () => {
 					exited = true;
 					signal.removeEventListener("abort", cancel);
+					clearTimeout(forceExit);
 					if (callbackResult) resolve(callbackResult);
 				});
 				if (signal.aborted) cancel();
@@ -544,7 +619,8 @@ export async function historyInstallClient(
 	function installation(selection: ArcInstallationSelection, requireInputUnchanged: () => void):
 		InstallCommands & { helm: ArcHelm; request: StorageIO["request"] };
 	function installation(selection: InstallSelection, requireInputUnchanged: () => void) {
-		const { action } = selection;
+		const selected = { ...selection };
+		const { action } = selected;
 		assert(!boundInstallation && !closed &&
 			(action === "apply" || action === "ci-runners" || Object.hasOwn(grants, action)), invalidCommand);
 		boundInstallation = true;
@@ -595,7 +671,7 @@ export async function historyInstallClient(
 			}
 		};
 		const kubectl: InstallCommands["kubectl"] = async (argv, body) => {
-			const command = kubectlCommand(action, argv, body);
+			const command = kubectlCommand(selected, argv, body);
 			const canWithdraw = command.removal && observed && same(command.removal, observed) && !recoveryDelete;
 			const canRecover = attempt !== undefined && (command.readsGrant || canWithdraw);
 			// Once a grant create was issued, only its named read and UID/version withdrawal can
@@ -636,12 +712,12 @@ export async function historyInstallClient(
 				return runAction("helm", [...helmTarget, ...args], body, verify);
 			},
 		};
-		switch (selection.action) {
+		switch (selected.action) {
 			case "production-workloads": return { kubectl };
 			case "production-caches":
-			case "production-secrets": return { kubectl, helm: installationHelm(selection, io) };
+			case "production-secrets": return { kubectl, helm: installationHelm(selected, io) };
 			default: return {
-				kubectl, helm: installationHelm(selection, io),
+				kubectl, helm: installationHelm(selected, io),
 				request(input: MetadataRequest) {
 					const logs = action === "apply" && typeof input.path === "string" &&
 						input.path.startsWith(`/api/v1/namespaces/${logNamespace}/secrets`);

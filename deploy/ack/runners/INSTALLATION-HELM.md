@@ -18,8 +18,9 @@
 resourceVersion 清退。
 
 生产缓存进程保留 60 秒、32 MiB。生产 Secret 渲染和读取保留 128 MiB。ARC 升级继续使用
-`--atomic --wait --timeout 5m`。取消时通知 Helm，并等待进程退出后再结束调用。普通 kubectl 请求只带一份
-30 秒参数，缓存具名拒绝探测单独用 10 秒。生产历史元数据、状态查询和日志元数据沿用各自的接口和限制。
+`--atomic --wait --timeout 5m`。取消升级时先通知 Helm，最长等待原有 5 分钟回退窗口，进程仍未退出时强制终止。
+普通 kubectl 请求只带一份 30 秒参数，缓存具名拒绝探测单独用 10 秒。创建命令受安装动作的资源和探测范围约束。
+生产历史元数据、状态查询和日志元数据沿用各自的接口和限制。
 
 ```sh
 node --test --test-reporter=tap tests/ack-runner-installation-{helm,process}.test.mjs

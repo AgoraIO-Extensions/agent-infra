@@ -17,7 +17,12 @@ import {
 	historyInstallClient,
 	protectedSource,
 } from "../deploy/ack/runners/history-install-client.ts";
+import { installProductionImageCacheAccess } from "../deploy/ack/runners/install-production-caches.ts";
 import { installCiRunners } from "../deploy/ack/runners/install-scale-sets.ts";
+import {
+	accessObjects,
+	cacheContract,
+} from "../deploy/ack/runners/production-cache-access.ts";
 import {
 	scaleSetOciDigest,
 	scaleSetOptions,
@@ -28,6 +33,9 @@ const server = "https://api.fixture.invalid";
 const history = "agent-infra-helm-history";
 const production = "agent-infra";
 const cache = { action: "production-caches", historyNamespace: history };
+const historyOwner =
+	'go-template={{index .metadata.labels "agent-infra.agora.io/role"}}';
+const cacheImage = `registry.fixture.invalid/cache@sha256:${"1".repeat(64)}`;
 const manifest = [
 	"-n",
 	history,
@@ -39,6 +47,28 @@ const manifest = [
 ];
 const driver = { HELM_DRIVER: "secret" };
 const digest = (input) => createHash("sha256").update(input).digest("hex");
+const cacheName = `agent-infra-cache-${digest(cacheImage).slice(0, 20)}`;
+const cacheManifest = {
+	apiVersion: "eci.alibabacloud.com/v1",
+	kind: "ImageCache",
+	metadata: {
+		name: cacheName,
+		labels: {
+			"app.kubernetes.io/name": production,
+			"app.kubernetes.io/managed-by": "Helm",
+			"agent-infra.agora.io/cache-owner": production,
+		},
+		annotations: {
+			"k8s.aliyun.com/imc-enable-reuse": "true",
+			"k8s.aliyun.com/imc-enable-flash": "true",
+		},
+	},
+	spec: {
+		images: [cacheImage],
+		imageCacheSize: 20,
+		imagePullSecrets: ["agent-infra:synthetic"],
+	},
+};
 const grantName = "production-deployer-release-workloads";
 const grantRead = [
 	"-n",
@@ -89,6 +119,83 @@ const diagnostic =
 const inventoryPath =
 	"/api/v1/namespaces/agent-infra-deploy-logs/secrets?includeObject=None";
 const appPath = "/api/v1/namespaces/agent-infra-runners/secrets/arc-github-app";
+
+function cacheProcess(tool, args, timeout, body, config, wrongOwner) {
+	const send = (value) => console.log(JSON.stringify(value));
+	const objectPath = (kind) => join(config, "..", `cache-${kind}`);
+	if (tool === "helm") {
+		if (args[2] === "history")
+			return send([{ status: "deployed", revision: 2 }]);
+		assert.deepEqual(args.slice(2), [
+			"get",
+			"manifest",
+			"agent-infra",
+			"--revision",
+			"2",
+		]);
+		return send(cacheManifest);
+	}
+	if (args[0] === "version")
+		return send({ serverVersion: { gitVersion: "v1.33.4" } });
+	if (args[0] === "get" && args[1] === "namespace") {
+		if (args[2] === "kube-system") return console.log("fixture-cluster");
+		if (args[2] === "agent-infra") return console.log("fixture-production-uid");
+		assert.deepEqual(args.slice(2), [
+			"agent-infra-helm-history",
+			"-o",
+			historyOwner,
+		]);
+		return console.log(wrongOwner ? "other-owner" : "production-helm-history");
+	}
+	if (timeout === "--request-timeout=10s") {
+		const policy = JSON.parse(
+			readFileSync(objectPath("ValidatingAdmissionPolicy"), "utf8"),
+		);
+		console.error(
+			diagnostic.replace(
+				/PRODUCTION_CACHE_NAME_[a-f0-9]{64}$/u,
+				policy.spec.validations[1].message,
+			),
+		);
+		process.exitCode = 1;
+		return;
+	}
+	if (args[0] === "create") {
+		const object = JSON.parse(body);
+		object.metadata.uid = `fixture-${object.kind}`;
+		object.metadata.resourceVersion = "1";
+		writeFileSync(objectPath(object.kind), JSON.stringify(object), {
+			mode: 0o600,
+		});
+		return send(object);
+	}
+	if (args[0] === "delete") {
+		assert.deepEqual(args, [
+			"delete",
+			"--raw",
+			"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/agent-infra-production-release-caches",
+			"-f",
+			"-",
+		]);
+		assert.deepEqual(JSON.parse(body), {
+			apiVersion: "v1",
+			kind: "DeleteOptions",
+			preconditions: { uid: "prior-fixture-grant", resourceVersion: "7" },
+		});
+		rmSync(objectPath("ClusterRoleBinding"));
+		return send({});
+	}
+	const [operation, kind, name] = args[0] === "-n" ? args.slice(2) : args;
+	assert.equal(operation, "get");
+	assert.equal(name, "agent-infra-production-release-caches");
+	if (kind === "ConfigMap")
+		assert.deepEqual(args.slice(0, 2), ["-n", "agent-infra-deployer"]);
+	try {
+		process.stdout.write(readFileSync(objectPath(kind), "utf8"));
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+}
 
 async function command() {
 	const [configFlag, config, ...remaining] = process.argv.slice(2);
@@ -170,8 +277,13 @@ async function command() {
 	for await (const chunk of process.stdin) chunks.push(chunk);
 	const body = Buffer.concat(chunks).toString("utf8");
 	const scenario = process.env.FIXTURE_SCENARIO;
-	if (scenario === "cancel-arc" && tool === "helm" && args[0] === "upgrade") {
+	if (
+		["cancel-arc", "ignore-arc"].includes(scenario) &&
+		tool === "helm" &&
+		args[0] === "upgrade"
+	) {
 		process.once("SIGTERM", () => {
+			if (scenario === "ignore-arc") return;
 			setTimeout(() => {
 				log({ rollback: true });
 				process.exitCode = 1;
@@ -186,6 +298,15 @@ async function command() {
 		timeout: tool === "kubectl" ? timeout : undefined,
 		digest: digest(body),
 	});
+	if (scenario === "cache-install" || scenario === "cache-wrong-owner")
+		return cacheProcess(
+			tool,
+			args,
+			timeout,
+			body,
+			config,
+			scenario === "cache-wrong-owner",
+		);
 	if (tool === "helm") {
 		if (scenario === "large")
 			return void process.stdout.write("x".repeat(33 * 1024 * 1024));
@@ -267,13 +388,15 @@ async function fixture(t, scenario = "") {
 	const source = [
 		`#!${process.execPath}`,
 		"const assert = require('node:assert/strict');",
-		"const { appendFileSync, writeFileSync } = require('node:fs');",
+		"const { appendFileSync, readFileSync, rmSync, writeFileSync } = require('node:fs');",
 		"const { join } = require('node:path');",
 		"const { createHash } = require('node:crypto');",
 		"const { createServer } = require('node:http');",
 		`const context = ${JSON.stringify(context)}, server = ${JSON.stringify(server)};`,
 		`const binding = ${JSON.stringify(binding)}, diagnostic = ${JSON.stringify(diagnostic)};`,
 		`const inventoryPath = ${JSON.stringify(inventoryPath)};`,
+		`const cacheManifest = ${JSON.stringify(cacheManifest)}, historyOwner = ${JSON.stringify(historyOwner)};`,
+		`const cacheProcess = ${cacheProcess};`,
 		`const digest = ${digest};`,
 		`(${command})().catch(() => { process.exitCode = 90; });`,
 	].join("\n");
@@ -346,6 +469,235 @@ test("same-namespace cache history keeps its pinned scope", async (t) => {
 		[colocated],
 	);
 });
+
+test("bound create commands accept only the selected action's objects and named probes", async (t) => {
+	const namespace = {
+		apiVersion: "v1",
+		kind: "Namespace",
+		metadata: {
+			name: "agent-infra-deploy-logs",
+			labels: { "agent-infra.agora.io/log-owner": "production-deployer" },
+		},
+	};
+	const arc = {
+		chartRepository: "oci://registry.fixture.invalid/charts",
+		ciValues: "{}",
+	};
+	const full = {
+		...arc,
+		action: "apply",
+		controllerValues: "{}",
+		runnerValues: "{}",
+		deployRunnerImage: `registry.fixture.invalid/runner@sha256:${"0".repeat(64)}`,
+	};
+	const foreign = JSON.stringify({
+		...namespace,
+		metadata: { name: "foreign" },
+	});
+	const clientDryRun = ["create", "--dry-run=client", "-f", "-", "-o", "json"];
+	const serverDryRun = ["create", "--dry-run=server", "-f", "-", "-o", "name"];
+	for (const selection of [
+		cache,
+		{ action: "production-workloads" },
+		full,
+		{ ...arc, action: "ci-runners" },
+	]) {
+		const { client, events } = await fixture(t);
+		const bound = client.installation(selection, () => {});
+		for (const [args, body] of [
+			[grantCreate, foreign],
+			[["create", "-f", "-"], foreign],
+			[clientDryRun, foreign],
+			[serverDryRun, foreign],
+			[
+				[
+					"-n",
+					production,
+					"create",
+					"secret",
+					"generic",
+					"other",
+					"--dry-run=server",
+					"-o",
+					"name",
+				],
+			],
+		])
+			await assert.rejects(bound.kubectl(args, body), {
+				message: "RUNNER_INSTALL_KUBECTL_COMMAND_INVALID",
+			});
+		assert.deepEqual(events(), []);
+		if (selection.action === "apply" || selection.action === "ci-runners") {
+			const runner =
+				"apiVersion: actions.github.com/v1alpha1\nkind: AutoscalingRunnerSet\nmetadata:\n  name: ack-eci\n  namespace: agent-infra-runners\n";
+			assert.equal((await bound.kubectl(clientDryRun, runner)).status, 0);
+			await assert.rejects(
+				bound.kubectl(clientDryRun, `${runner}---\n${foreign}\n`),
+				{ message: "RUNNER_INSTALL_KUBECTL_COMMAND_INVALID" },
+			);
+			if (selection.action === "apply")
+				assert.equal(
+					(
+						await bound.kubectl(
+							["create", "-f", "-"],
+							JSON.stringify(namespace),
+						)
+					).status,
+					0,
+				);
+			else
+				await assert.rejects(
+					bound.kubectl(["create", "-f", "-"], JSON.stringify(namespace)),
+					{ message: "RUNNER_INSTALL_KUBECTL_COMMAND_INVALID" },
+				);
+		}
+	}
+});
+
+for (const [historyNamespace, wrongOwner] of [
+	[production, false],
+	[history, false],
+	[history, true],
+]) {
+	test(`real cache installer with bound processes ${historyNamespace}${wrongOwner ? " wrong owner" : ""}`, async (t) => {
+		const { client, root, events } = await fixture(
+			t,
+			wrongOwner ? "cache-wrong-owner" : "cache-install",
+		);
+		const selection = { ...cache, historyNamespace };
+		const bound = client.installation(selection, () => {});
+		selection.historyNamespace =
+			historyNamespace === production ? history : production;
+		const ownerRead = ["get", "namespace", history, "-o", historyOwner];
+		for (const args of [
+			["get", "namespace", history, "-o", "json"],
+			["get", "namespace", history, "-o", "jsonpath={.metadata.uid}"],
+			["get", "namespace", history, "-o", "go-template={{.metadata.labels}}"],
+			["get", "namespace", "unselected", "-o", historyOwner],
+			[
+				"-n",
+				"agent-infra-runners",
+				"get",
+				"ConfigMap",
+				"agent-infra-production-release-caches",
+				"--ignore-not-found",
+				"-o",
+				"json",
+			],
+			["--request-timeout=10s", ...ownerRead],
+			...(historyNamespace === production ? [ownerRead] : []),
+		])
+			await assert.rejects(
+				bound.kubectl(args),
+				/RUNNER_INSTALL_(?:KUBECTL_COMMAND|REQUEST_TIMEOUT)_INVALID/u,
+			);
+		assert.deepEqual(events(), []);
+		const chart = join(root, "chart");
+		mkdirSync(chart, { mode: 0o700 });
+		writeFileSync(
+			join(chart, "values.schema.json"),
+			'{"properties":{"workloadNamespace":{"type":"string"}}}',
+		);
+		const { grant } = accessObjects(
+			cacheContract([[cacheManifest]]),
+			"fixture-production-uid",
+		);
+		writeFileSync(
+			join(root, "cache-ClusterRoleBinding"),
+			JSON.stringify({
+				...grant,
+				metadata: {
+					...grant.metadata,
+					uid: "prior-fixture-grant",
+					resourceVersion: "7",
+				},
+			}),
+			{ mode: 0o600 },
+		);
+		const install = installProductionImageCacheAccess(
+			{
+				release: production,
+				namespace: production,
+				helmHistoryNamespace: historyNamespace,
+				cluster: { kubeSystemUid: "fixture-cluster" },
+			},
+			{
+				...bound,
+				async prepare() {
+					return {
+						installer: { chart, requireUnchanged() {} },
+						workload: {
+							async renderSelectedProductionWorkloadCandidate() {
+								return { objects: [], requireUnchanged() {} };
+							},
+						},
+					};
+				},
+			},
+		);
+		if (wrongOwner) {
+			await assert.rejects(install, {
+				message: "RUNNER_CACHE_HISTORY_OWNER_INVALID",
+			});
+			assert.deepEqual(
+				events().map(({ args }) => args[0]),
+				["get", "get", "get"],
+			);
+		} else {
+			assert.deepEqual(await install, {
+				revisions: [2],
+				caches: [cacheName],
+				clusterReads: [],
+			});
+			assert.deepEqual(
+				events()
+					.filter(({ tool }) => tool === "helm")
+					.map(({ args }) => args.slice(0, 3)),
+				[
+					["-n", historyNamespace, "history"],
+					["-n", historyNamespace, "get"],
+					...Array.from({ length: 3 }, () => [
+						"-n",
+						historyNamespace,
+						"history",
+					]),
+				],
+			);
+			assert.equal(
+				events().filter(({ timeout }) => timeout === "--request-timeout=10s")
+					.length,
+				1,
+			);
+			const withdraw = events().findIndex(({ args }) => args[0] === "delete");
+			const configRead = events().findIndex(
+				({ args }) =>
+					args.slice(0, 4).join(" ") ===
+					"-n agent-infra-deployer get ConfigMap",
+			);
+			const probeIndex = events().findIndex(
+				({ timeout }) => timeout === "--request-timeout=10s",
+			);
+			const grantCreateIndex = events().findLastIndex(
+				({ args }) => args[0] === "create",
+			);
+			assert.ok(
+				withdraw >= 0 &&
+					configRead > withdraw &&
+					probeIndex > configRead &&
+					grantCreateIndex > probeIndex,
+			);
+			assert.ok(
+				JSON.parse(readFileSync(join(root, "cache-ClusterRoleBinding"), "utf8"))
+					.metadata.annotations["agent-infra.agora.io/cache-grant-attempt"],
+			);
+		}
+		const ownerEvents = events().filter(({ args }) => args[2] === history);
+		assert.deepEqual(
+			ownerEvents.map(({ args }) => args),
+			historyNamespace === history ? [ownerRead] : [],
+		);
+	});
+}
 
 test("only the named cache admission probe gets the separate 10s timeout and its fixed diagnosis", async (t) => {
 	const { client, events } = await fixture(t, "probe");
@@ -630,7 +982,7 @@ for (const scenario of ["recovery", "wrong-grant", "recover-ca"]) {
 	);
 }
 
-for (const scenario of ["arc", "cancel-arc"]) {
+for (const scenario of ["arc", "cancel-arc", "ignore-arc"]) {
 	test("ARC preserves the upgrade wait and waits for cancellation cleanup " +
 		scenario, { timeout: 60_000 }, async (t) => {
 		const { client, events, abort } = await fixture(t, scenario);
@@ -691,10 +1043,27 @@ for (const scenario of ["arc", "cancel-arc"]) {
 			"--history-max",
 			"5",
 		];
-		if (scenario === "cancel-arc") {
+		if (scenario !== "arc") {
 			const pending = install.helm(upgrade, values);
 			for (let i = 0; i < 200 && events().length < 3; i++) await delay(25);
 			assert.equal(events().length, 3);
+			if (scenario === "ignore-arc") {
+				t.mock.timers.enable({ apis: ["setTimeout"] });
+				let finished = false;
+				const rejected = assert
+					.rejects(pending, { message: "RUNNER_INSTALL_HELM_INTERRUPTED" })
+					.then(() => {
+						finished = true;
+					});
+				abort.abort();
+				t.mock.timers.tick(299_999);
+				await new Promise((resolve) => setImmediate(resolve));
+				assert.equal(finished, false);
+				t.mock.timers.tick(1);
+				await rejected;
+				assert.ok(!events().some((event) => event.rollback));
+				return;
+			}
 			abort.abort();
 			await assert.rejects(pending, {
 				message: "RUNNER_INSTALL_HELM_INTERRUPTED",
