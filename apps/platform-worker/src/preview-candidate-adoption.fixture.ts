@@ -159,6 +159,10 @@ export async function previewCandidateAdoptionFixtureV1(
 	const preflight = Buffer.from(
 		JSON.stringify({
 			...evidence,
+			schemaVersion: 4,
+			scope: "isolated-template-real-model",
+			transportEvidence: "original-driver-session",
+			stdioRelaySha256: "a".repeat(64),
 			provider,
 			transport: target.transport,
 			sessionLayout: target.sessionLayout,

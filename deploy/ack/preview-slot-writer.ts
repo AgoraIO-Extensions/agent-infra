@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { previewPaseoStdioBindingFromArchive } from "./preflight-results.ts";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -155,7 +157,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		if (withdrawal && !["withdrawal-resume", "withdrawal-prepare", "withdrawal-exit", "withdrawal-targets", "reconcile"].includes(phase))
 			throw new Error();
 		if (phase === "withdrawal-resume" && (!withdrawal || expectedVersion || state !== "changing" ||
-			withdrawal.scope?.claudePaseo?.namespaceUid !== expectedUid ||
+			(withdrawal.scope?.paseoStdio ?? withdrawal.scope?.claudePaseo)?.namespaceUid !== expectedUid ||
 			withdrawal.target?.branch !== inputs?.branch || withdrawal.target?.sourceSha !== inputs?.source_sha)) throw new Error();
 		if (phase === "changing" && inputs?.recovery_target) {
 			const recovery = previewRecoveryTarget(inputs);
@@ -211,6 +213,18 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 				if (!installation || rows.filter(row => row.status === "deployed").length !== 1 ||
 					!rows.some(row => row.status === "deployed" && row.revision === installation.priorRevision) ||
 					rows.some(row => !Number.isSafeInteger(row.revision) || row.revision > installation.priorRevision)) throw new Error();
+				const replacement = env.AGENT_INFRA_PREVIEW_CANDIDATE_REMEASURED_PLAN;
+				if (replacement) {
+					const next = parsePreviewCandidatePlan(replacement);
+					assert(plan.slot === "p3" && next.slot === plan.slot && next.installation &&
+						next.installation.priorRevision === installation.priorRevision &&
+						isDeepStrictEqual(next.installation.writer, writer) && isDeepStrictEqual(next.plan, writer) &&
+						next.source === plan.source && next.namespaceUid === plan.namespaceUid &&
+						next.installationId === plan.installationId && next.validUntil === plan.validUntil &&
+						previewPaseoStdioBindingFromArchive(installation.archive) &&
+						previewPaseoStdioBindingFromArchive(next.installation.archive));
+					return patch({ state: "changing", ...writer, freshDestroy: "false", [previewCandidatePlanKey]: replacement });
+				}
 				return patch({ state: "changing", ...writer, freshDestroy: "false",
 					[previewCandidatePlanKey]: JSON.stringify({ ...plan, installation: { ...installation, writer } }) });
 			}
@@ -267,7 +281,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 			const request = env.AGENT_INFRA_PREVIEW_WITHDRAWAL;
 			if (request) {
 				const next = JSON.parse(request);
-				if (next.scope?.claudePaseo?.namespaceUid !== expectedUid || !isDeepStrictEqual(next.writer, writer) ||
+				if ((next.scope?.paseoStdio ?? next.scope?.claudePaseo)?.namespaceUid !== expectedUid || !isDeepStrictEqual(next.writer, writer) ||
 					next.target?.branch !== inputs?.branch || next.target?.sourceSha !== inputs?.source_sha) throw new Error();
 			}
 			const rawPlan = env.AGENT_INFRA_PREVIEW_CANDIDATE_PLAN;

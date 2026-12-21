@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
-import { readPreviewInput, previewImagePullContext } from "./preview-render-values.ts";
+import { readPreviewInput, previewImagePullContext, type PreviewPaseoStdioSelection } from "./preview-render-values.ts";
 
 const workerPolicy = [
 	"namespace", "ingressClassName", "resourceProfileRef", "resources", "codexSessionExecutor", "workspaceSnapshotEgress",
@@ -117,13 +117,13 @@ try {
 console.log(JSON.stringify(answer));
 process.exit(0);`;
 
-export function verifyPreviewClaudePaseoTarget(
-	scope: NonNullable<Awaited<ReturnType<typeof import("./preview-render-values.ts").readPreviewClaudePaseoCandidate>>>,
+function verifyPreviewNamedCandidateTarget(
+	namespace: string, validUntil: number,
+	target: PreviewPaseoStdioSelection["target"] | NonNullable<Awaited<ReturnType<typeof import("./preview-render-values.ts").readPreviewClaudePaseoCandidate>>>["claudePaseo"],
 	release: string,
 	kube: KubeRead,
 	helm: KubeRead,
 ) {
-	const { namespace, claudePaseo: target, validUntil } = scope;
 	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
 	const checkUid = () => {
 		const uid = kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]);
@@ -155,6 +155,22 @@ export function verifyPreviewClaudePaseoTarget(
 	return runtimeRevision;
 }
 
+export function verifyPreviewClaudePaseoTarget(
+	scope: NonNullable<Awaited<ReturnType<typeof import("./preview-render-values.ts").readPreviewClaudePaseoCandidate>>>,
+	release: string, kube: KubeRead, helm: KubeRead,
+) {
+	return verifyPreviewNamedCandidateTarget(scope.namespace, scope.validUntil, scope.claudePaseo, release, kube, helm);
+}
+
+export function verifyPreviewPaseoStdioTarget(
+	selection: PreviewPaseoStdioSelection, release: string, kube: KubeRead, helm: KubeRead,
+) {
+	const revision = verifyPreviewNamedCandidateTarget(selection.scope.namespace, selection.scope.validUntil,
+		selection.target, release, kube, helm);
+	assert(revision === selection.target.runtimeRevision, "PREVIEW_PASEO_STDIO_CANDIDATE_INVALID");
+	return revision;
+}
+
 const readInstalledClaudePaseo = `
 const { createHash } = await import('node:crypto');
 const { readFile } = await import('node:fs/promises');
@@ -182,12 +198,42 @@ if (!isDeepStrictEqual(loaded, await readClaudePaseoCandidateBindingV1(mount)))
 console.log(JSON.stringify(createHash('sha256').update(bytes).digest('hex')));
 process.exit(0);`;
 
-export async function verifyLivePreviewClaudePaseo(
+const readInstalledPaseoStdio = `
+const { createHash } = await import("node:crypto");
+const { readFile } = await import("node:fs/promises");
+const [role, expectedAction] = process.argv.slice(1);
+const invalid = "PREVIEW_LIVE_PASEO_STDIO_MISMATCH";
+let actual;
+let mount;
+if (role === "platform-api") {
+	const entry = await import(process.env.PLATFORM_API_DEPLOYMENT_MODULE);
+	actual = entry.readPlatformPaseoStdioCandidateV1();
+	if (!entry.readPlatformClaudePaseoCoordinatorV1()) throw new Error(invalid);
+	mount = new URL("paseo-stdio-candidate-binding.json", process.env.PLATFORM_API_CONFIGURATION_MODULE);
+} else {
+	const entry = await import(process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE);
+	const options = await entry.createPlatformWorkloadWorkerOptionsV1(AbortSignal.timeout(20000));
+	actual = { binding: options.paseoStdioCandidate, bindingSha256: options.paseoStdioBindingSha256 };
+	if (!options.candidateAdoption || !options.candidateDecisionApp) throw new Error(invalid);
+	if (expectedAction !== "-") {
+		const { isDeepStrictEqual } = await import("node:util");
+		if (!isDeepStrictEqual(options.policy.paseoReadOnlyConnectionAction ?? null, JSON.parse(expectedAction)))
+			throw new Error(invalid);
+	}
+	mount = new URL("file:///var/run/agent-infra/deployment/paseo-stdio-candidate-binding.json");
+}
+const digest = createHash("sha256").update(await readFile(mount)).digest("hex");
+if (!actual?.binding || actual.bindingSha256 !== digest) throw new Error(invalid);
+console.log(JSON.stringify(digest));
+process.exit(0);`;
+
+async function verifyLivePreviewCandidate(
 	slot: PreviewInstallationSlot,
 	release: Parameters<typeof previewImagePullContext>[1],
 	namespaceUid: string,
 	binding: string,
 	kube: KubeRead,
+	projection: { file: string; script: string; args?: string[] },
 ) {
 	const { namespace } = loadPreviewLane(slot);
 	const { reference } = await previewImagePullContext(slot, release);
@@ -204,13 +250,13 @@ export async function verifyLivePreviewClaudePaseo(
 				pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True"), invalid);
 			const containers = pod.spec?.containers?.filter((container: any) => container.name === role);
 			assert(containers?.length === 1 && containers[0].image === reference(role), invalid);
-			assert(inspectRole(namespace, pod.metadata.name, role, readInstalledClaudePaseo, [role], kube) === expected, invalid);
+			assert(inspectRole(namespace, pod.metadata.name, role, projection.script, [role, ...(projection.args ?? [])], kube) === expected, invalid);
 			const { image, assemblySha256, configurationSecret } = previewCandidateRoleAssemblyV1(pod, role);
 			const secret = JSON.parse(kube(["get", "secret", configurationSecret, "-n", namespace, "-o", "json"]));
 			assert(secret.kind === "Secret" && secret.metadata?.name === configurationSecret &&
 				secret.metadata.namespace === namespace && secret.metadata.uid &&
 				!secret.metadata.deletionTimestamp && secret.immutable === true &&
-				createHash("sha256").update(Buffer.from(secret.data?.["claude-paseo-candidate-binding.json"] ?? "", "base64")).digest("hex") === expected,
+				createHash("sha256").update(Buffer.from(secret.data?.[projection.file] ?? "", "base64")).digest("hex") === expected,
 				invalid);
 			const current = { image, assemblySha256, configurationUid: secret.metadata.uid };
 			assert(!assemblies[role] || isDeepStrictEqual(assemblies[role], current), invalid);
@@ -219,4 +265,22 @@ export async function verifyLivePreviewClaudePaseo(
 	}
 	checkUid();
 	return { api: assemblies["platform-api"]!, worker: assemblies["platform-worker"]! };
+}
+
+
+export function verifyLivePreviewClaudePaseo(
+	slot: PreviewInstallationSlot, release: Parameters<typeof previewImagePullContext>[1], namespaceUid: string,
+	binding: string, kube: KubeRead,
+) {
+	return verifyLivePreviewCandidate(slot, release, namespaceUid, binding, kube,
+		{ file: "claude-paseo-candidate-binding.json", script: readInstalledClaudePaseo });
+}
+
+export function verifyLivePreviewPaseoStdio(
+	slot: PreviewInstallationSlot, release: Parameters<typeof previewImagePullContext>[1], namespaceUid: string,
+	binding: string, kube: KubeRead, expectedAction?: PreviewPaseoStdioSelection["readOnlyConnectionAction"] | null,
+) {
+	return verifyLivePreviewCandidate(slot, release, namespaceUid, binding, kube,
+		{ file: "paseo-stdio-candidate-binding.json", script: readInstalledPaseoStdio,
+			args: [expectedAction === undefined ? "-" : JSON.stringify(expectedAction)] });
 }

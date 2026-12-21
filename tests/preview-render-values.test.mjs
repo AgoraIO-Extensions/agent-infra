@@ -2892,3 +2892,368 @@ test("verified Claude Paseo release requires the adopted projection in every rea
 	}
 	await verify();
 });
+
+test("preview selects one protected p3 stdio target without declaring it to a pending role", async (t) => {
+	const f = fixture(t, "p3");
+	f.release.source.releaseRun = 121;
+	f.release.source.attempt = 2;
+	const path = "environments/p3/operator/paseo-stdio-candidate.json";
+	const scope = {
+		schemaVersion: 1,
+		namespace: f.namespace,
+		source: sha,
+		releaseRun: 121,
+		attempt: 2,
+		validUntil: Date.now() + 60_000,
+		userIds: ["candidate-user"],
+	};
+	const target = {
+		slot: "p3",
+		clusterUid: uid,
+		namespaceUid: uid,
+		installationId,
+		agentId: "candidate-agent",
+		configurationRevision: 4,
+		runtimeRevision: 3,
+		templateId: "pi",
+		imageDigest: digest,
+		transport: "paseo-sdk-pod",
+		provider: "pi",
+		paseoVersion: "0.17.4",
+		sessionLayout: "session-sandbox",
+	};
+	f.config(path, { scope, target });
+	const pending = await renderPreviewValues(f.slot, f.release, {
+		pending: true,
+		expectedUid: uid,
+	});
+	assert.deepEqual(pending.paseoStdioSelection, { scope, target });
+	for (const role of ["api", "worker"]) {
+		const config = pending.values.configuration[role];
+		assert.equal(config["paseo-stdio-candidate-binding.json"], undefined);
+		assert.doesNotMatch(
+			Buffer.from(config["configuration.mjs"], "base64").toString(),
+			/paseoStdioCandidateTarget/u,
+		);
+	}
+	await assert.rejects(
+		renderPreviewValues(f.slot, f.release),
+		/PREVIEW_PASEO_STDIO_CANDIDATE_INVALID/u,
+	);
+	for (const selection of [
+		{ scope, target: { ...target, slot: "p2" } },
+		{ scope, target: { ...target, provider: "codex" } },
+		{ scope, target: { ...target, installedRun: 341 } },
+		{ scope, target: { ...target, runtimeRevision: undefined } },
+		{ scope, target: { ...target, imageDigest: "sha256:" + "f".repeat(64) } },
+		{ scope: { ...scope, attempt: 3 }, target },
+		{
+			scope: { ...scope, userIds: ["candidate-user", "candidate-user"] },
+			target,
+		},
+		{ scope: { ...scope, validUntil: 1 }, target },
+	]) {
+		f.config(path, selection);
+		await assert.rejects(
+			renderPreviewValues(f.slot, f.release, { pending: true }),
+			/PREVIEW_PASEO_STDIO_CANDIDATE_INVALID/u,
+		);
+	}
+});
+
+test("the real preview Chart mounts the exact named stdio binding and restores ordinary roles", async (t) => {
+	const bindingFile = "paseo-stdio-candidate-binding.json";
+	const approvalFile = "environments/p3/operator/paseo-stdio-candidate.json";
+	for (const templateId of templateIds)
+		await t.test(templateId, async (t) => {
+			const f = fixture(t, "p3");
+			const host = "p3.example.test";
+			f.setLane({
+				...f.lane,
+				productionHosts: ["prod.example.test"],
+				standardTemplateRegistry: {
+					...f.lane.standardTemplateRegistry,
+					endpoint: "https://registry.example",
+					imageReferencePrefix: "registry.example",
+					authentication: {
+						realm: "https://registry.example/token",
+						service: "fixture",
+					},
+					credentialsSecretRef: {
+						name: "registry-reader",
+						key: "credentials.json",
+					},
+				},
+			});
+			const ingressClassName = "fixture-nginx";
+			f.config("values-p3.yaml", {
+				ingress: { enabled: true, className: ingressClassName },
+				configuration: { enabled: true },
+				worker: { nativeMetadataGateway: { enabled: true } },
+			});
+			f.config("values-generic-chart-p3.yaml", {});
+			f.config("environments/p3/certificate.json", {
+				publicOrigin: `https://${host}`,
+				ingress: { host, tlsSecret: "preview-tls" },
+				certificates: [
+					{
+						name: "preview",
+						secretName: "preview-tls",
+						dnsNames: [host],
+						clusterIssuer: "test-issuer",
+					},
+				],
+			});
+			Object.assign(f.release.source, { releaseRun: 123, attempt: 1 });
+			const scope = {
+				schemaVersion: 1,
+				namespace: f.namespace,
+				source: sha,
+				releaseRun: 123,
+				attempt: 1,
+				validUntil: Date.now() + 600_000,
+				userIds: ["test-user"],
+			};
+			const imageRepository = `${f.target}/agent-runtime-${templateId}`;
+			const target = {
+				slot: "p3",
+				clusterUid: uid,
+				namespaceUid: uid,
+				installationId,
+				agentId: "named-agent",
+				configurationRevision: 4,
+				runtimeRevision: 3,
+				imageDigest: digest,
+				templateId,
+				transport: "paseo-sdk-pod",
+				provider: templateId,
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+			};
+			const context = {
+				sourceCommit: sha,
+				clusterUid: uid,
+				namespace: f.namespace,
+				namespaceUid: uid,
+				installationId,
+			};
+			const driver = templateId === "opencode" ? "acp" : templateId;
+			const candidate = {
+				schemaVersion: 1,
+				templateId,
+				imageDigest: digest,
+				sourceCommit: sha,
+				configurationRevision: "template-1",
+				modelId: "real-model-fixture",
+				executionId: "execution-fixture",
+				validatedAt: Date.now(),
+				driver,
+				evidenceKind: "real-runtime-model",
+				status: "passed",
+				validUntil: Date.now() + 600_000,
+			};
+			const transportEvidence =
+				templateId === "opencode"
+					? "original-acp-driver-session"
+					: `original-${templateId}-driver-session`;
+			const measurement = {
+				...candidate,
+				scope: "isolated-template-real-model",
+				terminalStatus: "completed",
+				modelFactSource: "protected-driver-journal",
+				modelOperationCount: 1,
+				transport: target.transport,
+				transportEvidence,
+				validationTarget: context,
+			};
+			const validationFile = f.material("candidate.json", candidate);
+			const preflight = {
+				...measurement,
+				provider: templateId,
+				paseoVersion: target.paseoVersion,
+				sessionLayout: target.sessionLayout,
+				stdioRelaySha256: "c".repeat(64),
+			};
+			const preflightFile = f.material(
+				"candidate-preflight.json",
+				templatePreflightValidationReceipt(preflight),
+			);
+			const expected = {
+				schemaVersion: 1,
+				sourceSha: sha,
+				minValidityMs: 60_000,
+				templates: [
+					{
+						templateId,
+						driver,
+						imageDigest: digest,
+						modelId: candidate.modelId,
+						configurationRevision: candidate.configurationRevision,
+						transport: target.transport,
+						validationFile,
+						preflightFile,
+						paseoStdio: true,
+					},
+				],
+			};
+			const record = await readSingleAgentTemplateValidationInput(
+				expected,
+				templateId,
+				context,
+			);
+			assert.equal(record.preflight.schemaVersion, 4);
+			const oldPreflightFile = f.material(
+				"legacy-preflight.json",
+				templatePreflightValidationReceipt(measurement),
+			);
+			await assert.rejects(
+				readSingleAgentTemplateValidationInput(
+					{
+						...expected,
+						templates: [
+							{ ...expected.templates[0], preflightFile: oldPreflightFile },
+						],
+					},
+					templateId,
+					context,
+				),
+				/PREFLIGHT_TRANSPORT_INVALID/u,
+			);
+			const capacity = {
+				schemaVersion: 1,
+				imageDigest: digest,
+				resourceProfileRef: "preview",
+				resourceConfigurationHash: "d".repeat(64),
+				maximumConcurrentExecutions: 1,
+				conformanceEvidenceHash: "e".repeat(64),
+			};
+			const encode = (value) =>
+				Buffer.from(JSON.stringify(value)).toString("base64");
+			let browserBinding;
+			let browserPath;
+			if (templateId === "claude") {
+				const browser = {
+					slot: "p3",
+					clusterUid: uid,
+					namespaceUid: uid,
+					installationId,
+					agentId: target.agentId,
+					configurationRevision: 4,
+					templateId,
+					transport: target.transport,
+					imageDigest: digest,
+					browserDeclarationSha256: "f".repeat(64),
+				};
+				browserPath = f.material(
+					"config/worker/browser-conformance-candidate.json",
+					{ ...scope, claudePaseo: browser },
+				);
+				const classic = await readSingleAgentTemplateValidationInput(
+					{
+						...expected,
+						templates: [
+							{
+								...expected.templates[0],
+								paseoStdio: undefined,
+								preflightFile: oldPreflightFile,
+							},
+						],
+					},
+					templateId,
+					context,
+				);
+				browserBinding = encode({
+					schemaVersion: 1,
+					target: browser,
+					scope,
+					imageRepository,
+					capacity,
+					validation: adoptTemplateValidationV2({
+						...classic,
+						context,
+						adoptedAt: Date.now(),
+					}),
+					preflight: classic.preflightBytes.toString("base64"),
+				});
+				target.browserScopeSha256 = createHash("sha256")
+					.update(JSON.stringify({ target: browser, scope }))
+					.digest("hex");
+			}
+			const readOnlyConnectionAction = {
+				schemaVersion: 1,
+				serviceRef: "read-service",
+				contract: { ref: "contract", revision: "1" },
+				effect: "READ",
+				actionId: "workspace.read@v1",
+				executeToolSha256: "9".repeat(64),
+			};
+			const selected = f.config(approvalFile, {
+				scope,
+				target,
+				readOnlyConnectionAction,
+			});
+			const expectedBinding = encode({
+				schemaVersion: 1,
+				target: { ...target, installedRun: 321, installedAttempt: 2 },
+				scope,
+				imageRepository,
+				capacity,
+				validation: adoptTemplateValidationV2({
+					...record,
+					context,
+					adoptedAt: Date.now(),
+				}),
+				preflight: record.preflightBytes.toString("base64"),
+			});
+			const render = (options) =>
+				renderPreviewChart({
+					slot: f.slot,
+					release: f.release,
+					chart,
+					work: f.root,
+					ingressClassName,
+					skillHubEnabled: false,
+					options,
+					helm: (args) =>
+						execFileSync("helm", args, {
+							encoding: "utf8",
+							stdio: ["ignore", "pipe", "pipe"],
+						}),
+					kube: () =>
+						JSON.stringify({ serverVersion: { gitVersion: "v1.36.0" } }),
+				});
+			const valid = {
+				candidateBinding: browserBinding,
+				paseoStdioBinding: expectedBinding,
+				paseoStdioWriter: { runId: "321", attempt: "2" },
+				candidateAdoptionToken: "8".repeat(64),
+			};
+			await assert.rejects(
+				render({ ...valid, paseoStdioWriter: { runId: "320", attempt: "2" } }),
+				/PREVIEW_PASEO_STDIO_CANDIDATE_INVALID/u,
+			);
+			const deployed = await render(valid);
+			const secrets = deployed.documents.filter(
+				(object) => object.kind === "Secret" && object.data?.[bindingFile],
+			);
+			assert.equal(secrets.length, 2);
+			for (const secret of secrets) {
+				assert.equal(secret.data[bindingFile], expectedBinding);
+				const config = Buffer.from(
+					secret.data["configuration.mjs"],
+					"base64",
+				).toString("utf8");
+				assert.match(config, /paseoStdioCandidateTarget/u);
+				assert.equal(
+					config.includes("paseoReadOnlyConnectionAction"),
+					secret.metadata.name.includes("-worker-"),
+				);
+			}
+			unlinkSync(selected);
+			if (browserPath) unlinkSync(browserPath);
+			const ordinary = await render();
+			assert.ok(
+				ordinary.documents.every((object) => !object.data?.[bindingFile]),
+			);
+		});
+});

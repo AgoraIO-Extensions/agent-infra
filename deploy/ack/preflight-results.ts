@@ -34,13 +34,13 @@ export function preflightCapacityInputSha256(bytes: Uint8Array, compute?: { agen
 }
 
 const digest = /^[a-f0-9]{64}$/u;
-const claudePaseoBindingFile = "claude-paseo-candidate-binding.json";
-const claudePaseoApiKey = `api/${claudePaseoBindingFile}`;
-const claudePaseoWorkerKey = `worker/${claudePaseoBindingFile}`;
-const claudePaseoCandidateKey = "evidence/claude-paseo/candidate.json";
-const claudePaseoPreflightKey = "evidence/claude-paseo/preflight.json";
+export const paseoStdioBindingFile = "paseo-stdio-candidate-binding.json";
+const candidateFiles = {
+	"claude-paseo": "claude-paseo-candidate-binding.json",
+	"paseo-stdio": paseoStdioBindingFile,
+} as const;
 const resultFile =
-	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|(?:api|worker)\/claude-paseo-candidate-binding\.json|evidence\/(?:template-validation\/(?:claude|codex|opencode|pi)|claude-paseo)\/(?:candidate|preflight)\.json|evidence\/(?:capacity|retained-sdk-validation|retained-sdk-candidate)\/[0-9a-f]{64}\.json)$/u;
+	/^(?:api\/template-validation-(?:claude|codex|opencode|pi)\.json|worker\/execution-capacity-profiles\.json|(?:api|worker)\/(?:claude-paseo|paseo-stdio)-candidate-binding\.json|evidence\/(?:template-validation\/(?:claude|codex|opencode|pi)|claude-paseo|paseo-stdio)\/(?:candidate|preflight)\.json|evidence\/(?:capacity|retained-sdk-validation|retained-sdk-candidate)\/[0-9a-f]{64}\.json)$/u;
 const contentAddressedEvidence = /^evidence\/(?:capacity|retained-sdk-validation|retained-sdk-candidate)\/[0-9a-f]{64}\.json$/u;
 // Round up from the 103-tuple compatible ECI plan. The Secret byte limits still apply.
 export const maxPreflightMeasurementBatch = 128;
@@ -77,11 +77,6 @@ function validateSnapshot(snapshot: ResultSnapshot): void {
 			`evidence/template-validation/${id}/candidate.json`,
 		]),
 	];
-	const candidate = snapshot?.files?.[claudePaseoWorkerKey];
-	if (keys.some(key => key.includes("claude-paseo")) &&
-		(!candidate || snapshot.codexOnly || candidate !== snapshot.files[claudePaseoApiKey] ||
-			!snapshot.files[claudePaseoCandidateKey] || !snapshot.files[claudePaseoPreflightKey]))
-		throw new Error("incomplete Claude Paseo preflight results");
 	if (
 		!snapshot ||
 		(snapshot.codexOnly !== undefined && snapshot.codexOnly !== true) ||
@@ -101,20 +96,29 @@ function validateSnapshot(snapshot: ResultSnapshot): void {
 		)
 			throw new Error("invalid preflight result file");
 	}
-	if (candidate) {
-		const projection = JSON.parse(Buffer.from(candidate, "base64").toString("utf8"));
+	for (const [kind, file] of Object.entries(candidateFiles)) {
+		if (!keys.some(key => key.includes(kind))) continue;
+		const label = kind === "paseo-stdio" ? "Paseo stdio" : "Claude Paseo";
+		const projected = snapshot.files["worker/" + file];
+		const candidateKey = `evidence/${kind}/candidate.json`;
+		const preflightKey = `evidence/${kind}/preflight.json`;
+		const preflight = snapshot.files[preflightKey];
+		if (!projected || snapshot.codexOnly || projected !== snapshot.files["api/" + file] ||
+			!snapshot.files[candidateKey] || !preflight)
+			throw new Error(`incomplete ${label} preflight results`);
+		const projection = JSON.parse(Buffer.from(projected, "base64").toString("utf8"));
 		const provenance = projection.validation?.adoption?.provenance;
 		const capacityHash = projection.capacity?.conformanceEvidenceHash;
 		const evidenceHash = (key: string) =>
 			createHash("sha256").update(Buffer.from(snapshot.files[key] ?? "", "base64")).digest("hex");
 		if (projection.scope?.source !== snapshot.source ||
-			projection.preflight !== snapshot.files[claudePaseoPreflightKey] ||
-			provenance?.preflightFileSha256 !== evidenceHash(claudePaseoPreflightKey) ||
-			provenance?.candidateFileSha256 !== evidenceHash(claudePaseoCandidateKey) ||
+			projection.preflight !== preflight ||
+			provenance?.preflightFileSha256 !== evidenceHash(preflightKey) ||
+			provenance?.candidateFileSha256 !== evidenceHash(candidateKey) ||
 			typeof capacityHash !== "string" || !digest.test(capacityHash) ||
 			!snapshot.files["evidence/capacity/" + capacityHash + ".json"] ||
 			capacityHash !== evidenceHash("evidence/capacity/" + capacityHash + ".json"))
-			throw new Error("invalid Claude Paseo preflight evidence");
+			throw new Error(`invalid ${label} preflight evidence`);
 	}
 }
 
@@ -199,11 +203,15 @@ export const adoptionKeys = ["codex", "claude", "pi", "opencode"].map(
 
 export function snapshotAdoptionKeys(result: { codexOnly?: true; files: Files }): string[] {
 	const keys = result.codexOnly ? adoptionKeys.filter(key => key === "api/template-validation-codex.json" || Object.hasOwn(result.files, key)) : adoptionKeys;
-	return [...keys, ...["api", "worker"].map(role => role + "/claude-paseo-candidate-binding.json").filter(key => Object.hasOwn(result.files, key))];
+	return [...keys, ...Object.values(candidateFiles).flatMap(file => ["api", "worker"].map(role => role + "/" + file)).filter(key => Object.hasOwn(result.files, key))];
 }
 
 export function previewClaudePaseoBindingFromArchive(encoded: string) {
-	return unpack(encoded)[0]?.files[claudePaseoApiKey];
+	return unpack(encoded)[0]?.files["api/" + candidateFiles["claude-paseo"]];
+}
+
+export function previewPaseoStdioBindingFromArchive(encoded: string) {
+	return unpack(encoded)[0]?.files["api/" + paseoStdioBindingFile];
 }
 
 export function readMountedInputs(
