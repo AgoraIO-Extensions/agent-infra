@@ -231,3 +231,60 @@ test("restoration verifies the evidence hash and refuses linked destinations", (
 		rmSync(dest);
 	}
 });
+
+test("the preview archive retains a single stdio measurement and identical role inputs", () => {
+	const bindingFile = "paseo-stdio-candidate-binding.json";
+	const candidateKey = "evidence/paseo-stdio/candidate.json";
+	const preflightKey = "evidence/paseo-stdio/preflight.json";
+	const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+	const base64 = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	for (const provider of ["codex", "claude", "opencode", "pi"]) {
+		const preflight = {
+			templateId: provider,
+			provider,
+			transport: "paseo-sdk-pod",
+			paseoVersion: "0.17.4",
+			sessionLayout: "session-sandbox",
+		};
+		const projected = base64({
+			target: preflight,
+			scope: { source },
+			validation: {
+				adoption: {
+					provenance: {
+						candidateFileSha256: sha256(bytes),
+						preflightFileSha256: sha256(JSON.stringify(preflight)),
+					},
+				},
+			},
+			preflight: base64(preflight),
+			capacity: { conformanceEvidenceHash: sha256(bytes) },
+		});
+		const scoped = {
+			...snapshot,
+			files: {
+				...files,
+				[`api/${bindingFile}`]: projected,
+				[`worker/${bindingFile}`]: projected,
+				[candidateKey]: bytes.toString("base64"),
+				[preflightKey]: base64(preflight),
+			},
+		};
+		assert.deepEqual(unpack(pack(scoped, [])), [scoped]);
+		assert.deepEqual(snapshotAdoptionKeys(scoped).slice(-2), [
+			`api/${bindingFile}`,
+			`worker/${bindingFile}`,
+		]);
+		for (const [key, wrong] of [
+			[`worker/${bindingFile}`, bytes.toString("base64")],
+			[candidateKey, base64({ arbitrary: true })],
+			[preflightKey, base64({ transport: "paseo-sdk-pod" })],
+		]) {
+			assert.throws(
+				() => pack({ ...scoped, files: { ...scoped.files, [key]: wrong } }, []),
+				/Paseo stdio/u,
+			);
+		}
+	}
+});

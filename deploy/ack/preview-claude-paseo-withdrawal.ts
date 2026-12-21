@@ -2,20 +2,42 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { BrowserReleaseCandidateV1Schema, ClaudePaseoCandidateTargetV1Schema, claudePaseoScopeIdentityPayloadV1 } from "../../packages/contracts/src/runtime/browser-release-adoption.ts";
+import { PaseoStdioCandidateTargetV1Schema } from "../../packages/contracts/src/runtime/paseo-stdio-candidate.ts";
 import { join } from "node:path";
-import { restore, unpack } from "./preflight-results.ts";
+import { isDeepStrictEqual } from "node:util";
+import { paseoStdioBindingFile, restore, unpack } from "./preflight-results.ts";
 import { previewRun, previewSource } from "./preview-status.ts";
 
 const invalid = "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE";
 type Client = (args: string[]) => string;
+const hashPattern = /^[a-f0-9]{64}$/u;
 const scopeFrom = (value: any) => {
-	const claudePaseo = ClaudePaseoCandidateTargetV1Schema.parse(value?.claudePaseo);
-	assert(value.namespace === `agent-infra-preview-${claudePaseo.slot}` &&
+	const claudePaseo = value?.claudePaseo && ClaudePaseoCandidateTargetV1Schema.parse(value.claudePaseo);
+	const paseoStdio = value?.paseoStdio && PaseoStdioCandidateTargetV1Schema.parse(value.paseoStdio);
+	const target = paseoStdio ?? claudePaseo;
+	assert(target && value.namespace === `agent-infra-preview-${target.slot}` &&
 		Number.isSafeInteger(value.validUntil) && value.validUntil > 0 &&
-		typeof value.sha256 === "string" && /^[a-f0-9]{64}$/u.test(value.sha256) &&
-		typeof value.identitySha256 === "string" && /^[a-f0-9]{64}$/u.test(value.identitySha256), invalid);
-	return { namespace: String(value.namespace), claudePaseo, validUntil: Number(value.validUntil), sha256: value.sha256 as string, identitySha256: value.identitySha256 as string };
+		typeof value.sha256 === "string" && hashPattern.test(value.sha256) &&
+		typeof value.identitySha256 === "string" && hashPattern.test(value.identitySha256), invalid);
+	if (paseoStdio) {
+		assert(paseoStdio.slot === "p3" && (paseoStdio.provider === "claude") === Boolean(claudePaseo) &&
+			typeof value.stdioBindingSha256 === "string" && hashPattern.test(value.stdioBindingSha256) &&
+			(!claudePaseo || (claudePaseo.namespaceUid === paseoStdio.namespaceUid &&
+				claudePaseo.installationId === paseoStdio.installationId && claudePaseo.agentId === paseoStdio.agentId &&
+				claudePaseo.imageDigest === paseoStdio.imageDigest &&
+				claudePaseo.configurationRevision === paseoStdio.configurationRevision &&
+				typeof value.browserIdentitySha256 === "string" && hashPattern.test(value.browserIdentitySha256) &&
+				value.browserIdentitySha256 === paseoStdio.browserScopeSha256)), invalid);
+	}
+	return { namespace: String(value.namespace), validUntil: Number(value.validUntil), sha256: value.sha256 as string,
+		identitySha256: value.identitySha256 as string, ...(claudePaseo && { claudePaseo }),
+		...(paseoStdio && { paseoStdio, stdioBindingSha256: value.stdioBindingSha256 as string,
+			...(claudePaseo && { browserIdentitySha256: value.browserIdentitySha256 as string }) }) };
 };
+
+export function withdrawalNamespaceUid(scope: ReturnType<typeof scopeFrom>) {
+	return (scope.paseoStdio ?? scope.claudePaseo)?.namespaceUid;
+}
 const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const selector = "app.kubernetes.io/name=agent-infra,app.kubernetes.io/component=platform-worker";
 const podIdentity = (value: any) => {
@@ -86,21 +108,33 @@ export function readInstalledClaudePaseoScope(current: any) {
 export function captureClaudePaseoWithdrawal(input: {
 	current: any; namespace: string; namespaceUid: string; priorRevision: number;
 	branch: string; sourceSha: string; writer: {runId: string; attempt: string}; kube: Client;
-	archive: string; manifestSha256: string;
+	archive: string; manifestSha256: string; scope?: ClaudePaseoWithdrawal["scope"];
 }) {
 	const installed = readInstalledClaudePaseoScope(input.current);
-	assert(installed?.candidate.claudePaseo, invalid);
-	const { candidate, bytes } = installed;
-	const { claudePaseo, ...scope } = candidate;
-	assert(claudePaseo, invalid);
-	assert(candidate.namespace === input.namespace && candidate.claudePaseo?.namespaceUid === input.namespaceUid, invalid);
 	const { pod, deploymentUid, replicaSet } = currentWorker(input.kube, input.namespace);
-	const digest = input.kube(["exec", "-n", input.namespace, pod.metadata.name, "-c", "platform-worker", "--",
-		"node", "-e", "const fs=require('node:fs');process.stdout.write(require('node:crypto').createHash('sha256').update(fs.readFileSync('/var/run/agent-infra/deployment/browser-conformance-candidate.json')).digest('hex'))"]);
-	assert(digest === sha256(bytes), invalid);
+	const hashMounted = (name: string) => input.kube(["exec", "-n", input.namespace, pod.metadata.name, "-c", "platform-worker", "--",
+		"node", "-e", "const fs=require('node:fs');process.stdout.write(require('node:crypto').createHash('sha256').update(fs.readFileSync('/var/run/agent-infra/deployment/' + process.argv[1])).digest('hex'))", name]);
+	let scope = input.scope;
+	const claudePaseo = installed?.candidate.claudePaseo;
+	if (claudePaseo && installed) {
+		const { claudePaseo: _target, ...browserScope } = installed.candidate;
+		const digest = hashMounted("browser-conformance-candidate.json");
+		assert(digest === sha256(installed.bytes), invalid);
+		const identitySha256 = sha256(claudePaseoScopeIdentityPayloadV1(claudePaseo, browserScope));
+		if (scope) assert(scope.sha256 === digest && scope.browserIdentitySha256 === identitySha256, invalid);
+		else scope = scopeFrom({ namespace: browserScope.namespace, claudePaseo, validUntil: browserScope.validUntil,
+			sha256: digest, identitySha256 });
+	}
+	assert(scope && scope.namespace === input.namespace && withdrawalNamespaceUid(scope) === input.namespaceUid, invalid);
+	if (scope.paseoStdio) {
+		const encoded = input.current?.configuration?.worker?.[paseoStdioBindingFile];
+		assert(typeof encoded === "string" && encoded === input.current?.configuration?.api?.[paseoStdioBindingFile] &&
+			sha256(Buffer.from(encoded, "base64")) === scope.stdioBindingSha256 &&
+			hashMounted(paseoStdioBindingFile) === scope.stdioBindingSha256 &&
+			Boolean(claudePaseo) === Boolean(scope.claudePaseo), invalid);
+	}
 	return parseClaudePaseoWithdrawal(JSON.stringify({
-		scope: { namespace: scope.namespace, claudePaseo, validUntil: scope.validUntil, sha256: digest,
-			identitySha256: sha256(claudePaseoScopeIdentityPayloadV1(claudePaseo, scope)) },
+		scope,
 		writer: input.writer,
 		target: { branch: input.branch, sourceSha: input.sourceSha }, priorRevision: input.priorRevision,
 		revision: input.priorRevision + 1, archive: input.archive, manifestSha256: input.manifestSha256, deploymentUid, worker: podIdentity(pod), replicaSet }));
@@ -159,19 +193,23 @@ export function watchClaudePaseoSignerExit(record: ClaudePaseoWithdrawal, kubeco
 }
 
 const readHostSet = `
-const [record,state] = process.argv.slice(1);
+const [record,state,kind] = process.argv.slice(1);
 const { existsSync } = await import("node:fs");
 const deploymentPath = "/var/run/agent-infra/deployment/";
-if (["browser-conformance-candidate.json", "claude-paseo-candidate-binding.json"]
-	.some(name => existsSync(deploymentPath + name))) throw Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+const invalid = "PREVIEW_CANDIDATE_WITHDRAWAL_UNAVAILABLE";
+if (["browser-conformance-candidate.json", "claude-paseo-candidate-binding.json", "paseo-stdio-candidate-binding.json"]
+	.some(name => existsSync(deploymentPath + name))) throw new Error(invalid);
 const entry=await import(process.env.PLATFORM_WORKER_DEPLOYMENT_MODULE);
 const fact=JSON.parse(record);
-console.log(JSON.stringify(await entry.verifyClaudePaseoWithdrawalV1(fact.target,fact.scope,state||undefined,AbortSignal.timeout(60000))));
+const result = kind === "paseo-stdio"
+	? await entry.verifyPaseoStdioWithdrawalV1(fact.paseoStdio, {sha256:fact.identitySha256,validUntil:fact.validUntil}, state||undefined, AbortSignal.timeout(50000))
+	: await entry.verifyClaudePaseoWithdrawalV1(fact.claudePaseo, {sha256:fact.browserIdentitySha256??fact.identitySha256,validUntil:fact.validUntil}, state||undefined, AbortSignal.timeout(50000));
+console.log(JSON.stringify(result));
 process.exit(0);`;
 
 export function readClaudePaseoWithdrawalHosts(record: ClaudePaseoWithdrawal, kube: Client, verify: boolean) {
 	assert(record.exit, invalid);
-	const { namespace, claudePaseo: target, validUntil, identitySha256 } = record.scope;
+	const { namespace } = record.scope;
 	const { pod, deploymentUid } = currentWorker(kube, namespace);
 	const replacement = podIdentity(pod);
 	assert(deploymentUid === record.deploymentUid && replacement.uid !== record.worker.uid, invalid);
@@ -180,11 +218,26 @@ export function readClaudePaseoWithdrawalHosts(record: ClaudePaseoWithdrawal, ku
 		old.metadata.ownerReferences?.some((owner: any) => owner.controller === true && owner.uid === deploymentUid) &&
 		old.spec?.replicas === 0 && (old.status?.replicas ?? 0) === 0 &&
 		old.metadata.generation === old.status?.observedGeneration, invalid);
-	const result = JSON.parse(kube(["exec", "-n", namespace, pod.metadata.name, "-c", "platform-worker", "--",
-		"node", "--input-type=module", "-e", readHostSet, JSON.stringify({ target, scope: { sha256: identitySha256, validUntil } }), verify ? record.hostSet ?? "-" : ""]));
-	assert(/^[a-f0-9]{64}$/u.test(result.sha256) && Number.isSafeInteger(result.checked) && result.checked >= 0 &&
-		(!verify || result.sha256 === record.hostSet), invalid);
+	const read = (kind: "paseo-stdio" | "claude-paseo", expected?: string) => {
+		const result = JSON.parse(kube(["exec", "-n", namespace, pod.metadata.name, "-c", "platform-worker", "--",
+			"node", "--input-type=module", "-e", readHostSet, JSON.stringify(record.scope), expected ?? "", kind]));
+		assert(hashPattern.test(result?.sha256) && Number.isSafeInteger(result.checked) && result.checked >= 0 &&
+			(expected === undefined || result.sha256 === expected), invalid);
+		return { sha256: result.sha256 as string, checked: result.checked as number };
+	};
+	assert(!verify || record.hostSet, invalid);
+	let digest: string;
+	if (record.scope.paseoStdio && record.scope.claudePaseo) {
+		const stdio = read("paseo-stdio");
+		const browser = read("claude-paseo");
+		digest = sha256(JSON.stringify([stdio, browser]));
+		if (verify) {
+			assert(digest === record.hostSet, invalid);
+			assert(isDeepStrictEqual(read("paseo-stdio", stdio.sha256), stdio) &&
+				isDeepStrictEqual(read("claude-paseo", browser.sha256), browser), invalid);
+		}
+	} else digest = read(record.scope.paseoStdio ? "paseo-stdio" : "claude-paseo", verify ? record.hostSet : undefined).sha256;
 	const live = podIdentity(currentWorker(kube, namespace).pod);
 	assert(live.uid === replacement.uid && live.containerId === replacement.containerId, invalid);
-	return result.sha256 as string;
+	return digest;
 }

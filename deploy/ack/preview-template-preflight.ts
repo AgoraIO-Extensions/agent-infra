@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
-import { pack, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
+import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -36,6 +36,7 @@ type Input = {
 	assertMaterialsCurrent?: () => void;
 	assertCandidateCurrent?: () => void;
 	installedWithdrawalArchive?: string;
+	paseoStdioWriter?: { runId: string; attempt: string };
 };
 
 function verifyPreflightCaches(namespace: string, images: string[], documents: Record<string, any>[], kube: Client, strict: boolean) {
@@ -120,7 +121,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	return measurements;
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, assertCandidateCurrent, installedWithdrawalArchive }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
 	const { namespace, cluster } = lane;
@@ -160,7 +161,8 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		import(pathToFileURL(join(workspace, "packages/model-catalog/dist/index.mjs")).href),
 	]);
 	const claudePaseo = chart.values.claudePaseoCandidate;
-	const singleValidator = claudePaseo ? await loadAppSourceModule(app, "deploy/ack/template-validation.mjs",
+	const stdio = chart.values.paseoStdioSelection;
+	const singleValidator = claudePaseo || stdio ? await loadAppSourceModule(app, "deploy/ack/template-validation.mjs",
 		["readSingleAgentTemplateValidationInput"], "PREVIEW_APP_SOURCE_UNSUPPORTED") : undefined;
 	const compute = renderedCodexAcsPlacementV1(chart.manifest, namespace);
 	const sessionRuntimePlacement = compute?.session === "acs" ? { compute: "acs" as const, architecture: "amd64" as const } : undefined;
@@ -178,18 +180,23 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		images, settings: setting, compute, capacity,
 	});
 	const paseo = previewClaudePaseoBinding(binding, claudePaseo?.claudePaseo);
+	const stdioBase = stdio && binding.find(row => row.id === stdio.target.templateId);
+	assert(!stdio || (stdioBase && paseoStdioWriter && assertCandidateCurrent && !compute &&
+		stdioBase.image.digest === stdio.target.imageDigest), failure);
+	const stdioRow = stdioBase && { ...stdioBase, transport: "paseo-sdk-pod" };
 	const jobImages: Record<string, { repository: string; digest: string }> = Object.fromEntries(binding.map(row => {
 		const publishedCodex = row.id === "codex" && row.transport === undefined && capacity.codexSessionExecutor !== undefined;
 		return [row.id, publishedCodex ? { ...row.image, repository: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex" } : row.image];
 	}));
-	verifyPreflightCaches(namespace, Object.values(jobImages).map(image => image.repository + "@" + image.digest),
-		chart.documents, kube, env.ACK_IMAGE_CACHE_REQUIRED === "true");
+	const imagesToMeasure = new Set(Object.values(jobImages).map(image => image.repository + "@" + image.digest));
+	if (stdioRow) imagesToMeasure.add(stdioRow.image.repository + "@" + stdioRow.image.digest);
+	verifyPreflightCaches(namespace, [...imagesToMeasure], chart.documents, kube, env.ACK_IMAGE_CACHE_REQUIRED === "true");
 	const stage = mkdtempSync(join(work, "preview-template-preflight-"));
 	const evidence = join(stage, "evidence");
 	mkdirSync(evidence, { mode: 0o700 });
 	const prior = activeArchive(slot);
 	if (installedWithdrawalArchive)
-		assert(!claudePaseo && prior?.encoded === installedWithdrawalArchive, failure);
+		assert(!claudePaseo && !stdio && prior?.encoded === installedWithdrawalArchive, failure);
 	let reusable: ResultSnapshot | undefined;
 	const expected = (record: typeof binding[number], directory: string) => {
 		const id = record.id;
@@ -215,8 +222,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			policy, [profile], new Map([[record.image.digest, bytes]]));
 	}
 	async function archive(snapshot: ResultSnapshot) {
-		const files = Object.fromEntries(Object.entries(snapshot.files).filter(([key]) => !key.includes("claude-paseo")));
-		if (paseo && claudePaseo && singleValidator) Object.assign(files, await measurePaseo(paseo));
+		const files = Object.fromEntries(Object.entries(snapshot.files).filter(([key]) => !key.includes("claude-paseo") && !key.includes("paseo-stdio")));
+		if (paseo && claudePaseo && singleValidator) Object.assign(files, await measurePaseo(paseo, "claude-paseo"));
+		if (stdioRow && stdio && singleValidator) Object.assign(files, await measurePaseo(stdioRow, "paseo-stdio"));
 		snapshot = { ...snapshot, files };
 		check();
 		restore(secrets, sourceSha, true, snapshot);
@@ -266,19 +274,23 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		}
 	}
 
-	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void) {
+	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void, stdioJob = false) {
 		const grantFile = save(join(directory, "grant.pem"), generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }));
 		const serviceFile = save(join(directory, "service-token"), randomBytes(32).toString("base64url"));
 		try {
 			const jobs = rows.map(row => {
 				const { id, driver, protocol, transport, settings } = row;
-				const image = jobImages[id]!;
+				const image = stdioJob ? row.image : jobImages[id]!;
 				return save(join(directory, id + ".job.json"), encodedJson({
 					schemaVersion: 1, scope: "isolated-template-real-model", kubeconfig: slot.kubeconfig, namespace, sourceCommit: sourceSha,
 					templateId: id, driver, protocol, operatorApprovalRef: "agent-infra-" + selected + "-template-preflight-" + Date.now(),
 					worktree: app, outputDirectory: join(directory, id + "-measure"),
 					imageReference: image.repository + "@" + image.digest, imageDigest: image.digest, ...(transport && { transport }),
 					...(sessionRuntimePlacement && { sessionRuntimePlacement }),
+					...(stdioJob && stdio && { paseoStdioCandidate: {
+						provider: stdio.target.provider, sourceCommit: sourceSha, validUntil: stdio.scope.validUntil,
+						sha256: hash(encodedJson(stdio.target)),
+					} }),
 					modelId: settings.modelId, modelOptionId: settings.modelOptionId, reasoningLevel: settings.reasoningLevel,
 					configurationRevision: settings.configurationRevision, runtimeConfigVersion: settings.runtimeConfigVersion,
 					approvedRelayOrigin: setting.approvedRelayOrigin, grantPrivateKeyFile: grantFile, runtimeServiceTokenFile: serviceFile,
@@ -293,10 +305,11 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			});
 			const list = save(join(directory, "jobs.json"), encodedJson({ schemaVersion: 1, jobs }));
 			const manifest = save(join(directory, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64",
-				images: Object.fromEntries(rows.map(row => [row.id, jobImages[row.id]])) }));
+				images: Object.fromEntries(rows.map(row => [row.id, stdioJob ? row.image : jobImages[row.id]])) }));
 			const target = save(join(directory, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
 			const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined,
-				chart.manifest, undefined, checkTarget ? claudePaseo?.claudePaseo : undefined);
+				chart.manifest, undefined, stdioJob && stdio ? { ...stdio.target, stdio: true } :
+					checkTarget ? claudePaseo?.claudePaseo : undefined);
 			return measurePreparedPreviewJobs({
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
@@ -307,29 +320,40 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			rmSync(serviceFile, { force: true });
 		}
 	}
-	async function measurePaseo(row: typeof binding[number]) {
-		assert(claudePaseo && singleValidator && assertCandidateCurrent, failure);
+	async function measurePaseo(row: typeof binding[number], kind: "claude-paseo" | "paseo-stdio") {
+		assert(singleValidator && assertCandidateCurrent, failure);
 		assertCandidateCurrent();
-		const scopedStage = join(stage, "claude-paseo");
-		const [{ directory }] = await measure([row], scopedStage, assertCandidateCurrent);
-		const expectedReceipt = expected(row, directory);
-		const record = await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), "claude", context);
+		const stdioJob = kind === "paseo-stdio";
+		const scopedStage = join(stage, kind);
+		const [{ directory }] = await measure([row], scopedStage, assertCandidateCurrent, stdioJob);
+		const expectedReceipt = { ...expected(row, directory), ...(stdioJob && { paseoStdio: true }) };
+		const record = await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), row.id, context);
 		const bytes = readFileSync(join(directory, "runtime-capacity.receipt.json"));
-		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)), expectedReceipt, sourceSha);
+		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)), expectedReceipt, sourceSha,
+			undefined, stdioJob ? policy : undefined);
 		const profile = profileFor(expectedReceipt, bytes);
 		checkCapacity(row, profile, bytes);
 		assertCandidateCurrent();
 		const adoptedAt = Date.now();
-		assert(claudePaseo.validUntil > adoptedAt && record.candidate.validUntil > adoptedAt + 60_000, failure);
-		const { claudePaseo: target, ...scope } = claudePaseo;
+		const { target, scope } = (() => {
+			if (stdioJob) {
+				assert(stdio && paseoStdioWriter, failure);
+				return { scope: stdio.scope, target: { ...stdio.target, installedRun: Number(paseoStdioWriter.runId),
+					installedAttempt: Number(paseoStdioWriter.attempt) } };
+			}
+			assert(claudePaseo, failure);
+			const { claudePaseo: target, ...scope } = claudePaseo;
+			return { target, scope };
+		})();
+		assert(scope.validUntil > adoptedAt && record.candidate.validUntil > adoptedAt + 60_000, failure);
 		const projected = encodedJson({ schemaVersion: 1, target, scope, imageRepository: row.image.repository,
 			validation: adoptTemplateValidationV2({ ...record, context, adoptedAt }),
 			preflight: record.preflightBytes.toString("base64"), capacity: profile }).toString("base64");
+		const file = stdioJob ? paseoStdioBindingFile : "claude-paseo-candidate-binding.json";
 		return {
-			"api/claude-paseo-candidate-binding.json": projected,
-			"worker/claude-paseo-candidate-binding.json": projected,
-			"evidence/claude-paseo/candidate.json": record.candidateBytes.toString("base64"),
-			"evidence/claude-paseo/preflight.json": record.preflightBytes.toString("base64"),
+			["api/" + file]: projected, ["worker/" + file]: projected,
+			["evidence/" + kind + "/candidate.json"]: record.candidateBytes.toString("base64"),
+			["evidence/" + kind + "/preflight.json"]: record.preflightBytes.toString("base64"),
 			["evidence/capacity/" + profile.conformanceEvidenceHash + ".json"]: bytes.toString("base64"),
 		};
 	}

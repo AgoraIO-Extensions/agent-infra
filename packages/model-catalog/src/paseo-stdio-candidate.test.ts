@@ -76,8 +76,11 @@ function fixture(
 	};
 	const preflight = Buffer.from(
 		JSON.stringify({
-			schemaVersion: 1,
 			...evidence,
+			schemaVersion: 4,
+			scope: "isolated-template-real-model",
+			transportEvidence: "original-driver-session",
+			stdioRelaySha256: "a".repeat(64),
 			provider,
 			paseoVersion: target.paseoVersion,
 			sessionLayout: target.sessionLayout,

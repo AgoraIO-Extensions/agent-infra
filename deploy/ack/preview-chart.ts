@@ -4,6 +4,7 @@ import { join, posix } from "node:path";
 import { parseAllDocuments, parseDocument } from "yaml";
 import { initializationFromResources, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { browserSiteName, validateBrowserSiteIngress, type BrowserSiteProjection } from "./preview-browser-acceptance-site.ts";
+import { paseoStdioBindingFile } from "./preflight-results.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { renderPreviewValues } from "./preview-render-values.ts";
@@ -45,10 +46,9 @@ export function previewChartDocuments(manifest: string, namespace: string) {
 	return resources;
 }
 
-export function verifyClaudePaseoRoleProjection(
-	documents: Record<string, any>[], expected: string | undefined, rawScope?: string,
+function verifyCandidateRoleProjection(
+	documents: Record<string, any>[], key: string, expected: string | undefined, rawScope?: string,
 ) {
-	const key = "claude-paseo-candidate-binding.json";
 	const scopeKey = "browser-conformance-candidate.json";
 	const invalid = "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID";
 	for (const role of ["api", "worker"] as const) {
@@ -68,6 +68,27 @@ export function verifyClaudePaseoRoleProjection(
 		assert(mount && !volume.secret.items, invalid);
 		const uid = role === "api" ? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID" : "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID";
 		assert(container.env?.some((entry: any) => entry.name === uid && entry.valueFrom?.fieldRef?.fieldPath === "metadata.uid"), invalid);
+	}
+}
+export function verifyClaudePaseoRoleProjection(documents: Record<string, any>[], expected?: string, rawScope?: string) {
+	verifyCandidateRoleProjection(documents, "claude-paseo-candidate-binding.json", expected, rawScope);
+}
+
+export function verifyPaseoStdioRoleProjection(
+	documents: Record<string, any>[], expected?: string, configuration?: Record<string, Record<string, string>>,
+) {
+	verifyCandidateRoleProjection(documents, paseoStdioBindingFile, expected);
+	if (!expected || !configuration) return;
+	const invalid = "PREVIEW_PASEO_STDIO_CANDIDATE_INVALID";
+	for (const role of ["api", "worker"]) {
+		const deployment = documents.find(object => object.kind === "Deployment" && object.metadata.name === "agent-infra-" + role);
+		const source = deployment?.spec?.template?.spec?.volumes?.find((volume: any) => volume.name === role + "-configuration");
+		const secret = documents.find(object => object.kind === "Secret" && object.metadata.name === source?.secret?.secretName);
+		const original = Buffer.from(configuration[role]?.["configuration.mjs"] ?? "", "base64").toString("utf8");
+		const rendered = Buffer.from(secret?.data?.["configuration.mjs"] ?? "", "base64").toString("utf8");
+		assert(secret?.immutable === true && original && rendered.startsWith(original) &&
+			["claude-paseo-adoption-target", "claude-paseo-adoption-token"].every(key =>
+				secret.data[key] === configuration[role]?.[key]), invalid);
 	}
 }
 
@@ -132,6 +153,7 @@ export async function renderPreviewChart({ slot, release, chart, work, ingressCl
 	const documents = previewChartDocuments(manifest, namespace);
 	verifyClaudePaseoRoleProjection(documents, options?.candidateBinding,
 		values.claudePaseoCandidate ? values.values.configuration.worker?.["browser-conformance-candidate.json"] : undefined);
+	verifyPaseoStdioRoleProjection(documents, options?.paseoStdioBinding, values.values.configuration);
 	const ingresses = documents.filter(object => object.kind === "Ingress");
 	const siteIngress = ingresses.find(object => object.metadata.name === browserSiteName);
 	if (browserSite) {

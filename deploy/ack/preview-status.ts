@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parsePreviewCandidateAdoptionReceiptV1, previewCandidateAdoptionReceiptKey } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { oidcKubeconfig } from "./github-oidc-credential.ts";
 
 import { previewDeployments, reviewPreviewAccess } from "./preview-access.ts";
@@ -93,7 +94,12 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		}
 		if (!matchesMarker(marker)) throw new Error();
 		const field = (key: string) => markerField(marker, key);
-		if (["changing", "initializing"].includes(field("state"))) return { slot, state: "incomplete" };
+		if (["changing", "initializing"].includes(field("state"))) {
+			const withdrawal = field("claudePaseoWithdrawal");
+			const candidate = withdrawal ? { state: "withdrawing" as const } :
+				field("claudePaseoPlan") ? { state: "awaiting-verification" as const } : undefined;
+			return { slot, state: "incomplete", ...(candidate && { candidate }) };
+		}
 		const revision = Number(field("revision"));
 		const createdAt = current.creationTimestamp;
 		if (field("state") !== "deployed" || !Number.isSafeInteger(revision) || revision < 1 ||
@@ -103,6 +109,12 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		const installedRunId = field("installedRunId");
 		const installedAttempt = field("installedAttempt");
 		const installed = installedRunId || installedAttempt ? previewRun(installedRunId, installedAttempt) : verified;
+		const candidateReceipt = field(previewCandidateAdoptionReceiptKey);
+		const receipt = candidateReceipt && parsePreviewCandidateAdoptionReceiptV1(JSON.parse(candidateReceipt));
+		if (receipt && (receipt.markerUid !== marker.metadata.uid || receipt.namespaceUid !== current.uid ||
+			receipt.slot !== slot || receipt.source !== sourceSha || receipt.revision !== revision ||
+			receipt.installed.runId !== installed.runId || receipt.installed.attempt !== installed.attempt ||
+			receipt.verified.runId !== verified.runId || receipt.verified.attempt !== verified.attempt)) throw new Error();
 		const workloads: Record<string, { ready: number; desired: number }> = {};
 		let complete = true;
 		try {
@@ -140,6 +152,10 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 			...(installed.runId !== verified.runId || installed.attempt !== verified.attempt
 				? { verificationRun: runUrl(verified) } : {}),
 			revision, createdAt, workloads,
+			...(receipt && { candidate: {
+				state: receipt.validUntil <= Date.now() ? "expired" : "recorded",
+				scopeSha256: receipt.scopeSha256, bindingSha256: receipt.bindingSha256, validUntil: receipt.validUntil,
+			} }),
 		};
 	} catch {
 		throw new Error("PREVIEW_STATUS_UNAVAILABLE");
