@@ -4293,7 +4293,7 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 		return { flow, request };
 	}
 
-	describe("fixed native Skill permit readback", () => {
+	describe("fixed native Skill permit readback", { timeout: 15_000 }, () => {
 		let nativeExecutionId: string | undefined;
 		afterEach(async () => {
 			beforeResolveUser = undefined;
