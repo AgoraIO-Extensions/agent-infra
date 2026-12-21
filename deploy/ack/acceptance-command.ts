@@ -8,6 +8,7 @@ import { readAcceptanceInputs } from "./acceptance-inputs.ts";
 import { createAcceptanceJourneys } from "./acceptance-journeys.ts";
 import { acceptanceCancellation, type AcceptanceCancellation } from "./acceptance-lifecycle.ts";
 import { withAcceptanceLogin } from "./acceptance-login.ts";
+import { openP3Applications, p3Templates } from "./acceptance-p3-applications.ts";
 import { runAcceptanceOutput } from "./acceptance-output.ts";
 import { runAcceptance, type AcceptanceRunReceipt } from "./acceptance-run.ts";
 import { pinAcceptanceInputFile } from "./acceptance-source.ts";
@@ -18,15 +19,16 @@ type Input = Awaited<ReturnType<typeof readAcceptanceInputs>>;
 type BoundAccess = Extract<Parameters<Parameters<typeof withAcceptanceLogin>[1]>[0], { state: "bound" }>;
 type CompatibleAccess = Parameters<Parameters<typeof withAcceptanceCompatibilityBinding>[1]>[0];
 type OwnerAccess = BoundAccess | CompatibleAccess;
+type Installation = ReturnType<typeof verifyAcceptanceTarget>;
 type OutputContext = Parameters<Parameters<typeof runAcceptanceOutput>[0]["execute"]>[0];
 
 const invalidSelection = "ACCEPTANCE_SELECTION_INVALID";
 const invalidTarget = "ACCEPTANCE_TARGET_INVALID";
 const cancelled = "ACCEPTANCE_CANCELLED";
 const changed = "bound the Owner in deployment-identities.json; commit it, run deploy, then accept again";
-const options = new Set(["deployment-root", "env", "templates", "features", "browser", "bind-identities", "keep-agents", "stop-agents"]);
+const options = new Set(["deployment-root", "env", "templates", "features", "browser", "bind-identities", "keep-agents", "stop-agents", "prepare-p3-applications", "use-p3-applications"]);
 const fixed = new Set([
-	invalidSelection, invalidTarget, cancelled,
+	invalidSelection, invalidTarget, cancelled, "ACCEPTANCE_P3_PLAN_MISMATCH", "ACCEPTANCE_P3_PLAN_STORAGE_FAILED",
 	"ACCEPTANCE_CLUSTER_MISMATCH", "ACCEPTANCE_HISTORY_UNAVAILABLE", "ACCEPTANCE_INSTALLATION_MISMATCH",
 	"ACCEPTANCE_MODEL_SETTINGS_INVALID", "ACCEPTANCE_IDENTITY_INPUT_INVALID", "ACCEPTANCE_OWNER_CREDENTIALS_INVALID",
 	"ACCEPTANCE_RELAY_KEY_INVALID", "ACCEPTANCE_LOGIN_SOURCE_CHANGED", "ACCEPTANCE_BROWSER_PACKAGE_INVALID",
@@ -55,7 +57,8 @@ function commandSelection(argv: string[]) {
 	try {
 		const { values, tokens } = parseArgs({
 			args: argv, tokens: true, strict: false,
-			options: { "deployment-root": { type: "string" }, env: { type: "string" } },
+			options: { "deployment-root": { type: "string" }, env: { type: "string" },
+				"prepare-p3-applications": { type: "boolean" }, "use-p3-applications": { type: "string" } },
 		});
 		const root = values["deployment-root"];
 		const environment = values.env;
@@ -67,11 +70,22 @@ function commandSelection(argv: string[]) {
 		}
 		if (typeof root !== "string" || !isAbsolute(root) || /[\r\n\0]/u.test(root) ||
 			typeof environment !== "string" || (environment !== "prod" && !isPreviewSlot(environment))) throw new Error();
-		const [rootOption] = tokens.filter(token => token.kind === "option" && token.name === "deployment-root");
-		if (rootOption?.kind !== "option") throw new Error();
-		const args = [...argv];
-		args.splice(rootOption.index, rootOption.inlineValue ? 1 : 2);
-		return { root, environment, args };
+		const prepare = values["prepare-p3-applications"] === true;
+		const expectedSha = values["use-p3-applications"];
+		if ((prepare || expectedSha !== undefined) &&
+			(environment !== "p3" || (prepare && expectedSha !== undefined) ||
+				(expectedSha !== undefined && (typeof expectedSha !== "string" || !/^[a-f0-9]{64}$/u.test(expectedSha))))) throw new Error();
+		const skip = new Set<number>();
+		for (const token of tokens) {
+			if (token.kind !== "option") continue;
+			if (token.name === "prepare-p3-applications") skip.add(token.index);
+			if (token.name === "deployment-root" || token.name === "use-p3-applications") {
+				skip.add(token.index);
+				if (!token.inlineValue) skip.add(token.index + 1);
+			}
+		}
+		const args = argv.filter((_argument, index) => !skip.has(index));
+		return { root, environment, args, prepare, expectedSha: typeof expectedSha === "string" ? expectedSha : undefined };
 	} catch { return fail(invalidSelection); }
 }
 
@@ -110,7 +124,7 @@ async function selectedInstallation(root: string, environment: string, env: Node
 		return observed;
 	};
 	const target = await readTarget();
-	return { deploymentRoot, verifyKubeconfig, async verifyCurrent() {
+	return { deploymentRoot, target, verifyKubeconfig, async verifyCurrent() {
 		if (!isDeepStrictEqual(await readTarget(), target)) return fail(invalidTarget);
 	} };
 }
@@ -120,6 +134,12 @@ function dispatchBrowser(environment: string, env: NodeJS.ProcessEnv) {
 	return environment !== "p1" && worktree && sha ? { worktree, sha } : undefined;
 }
 
+function p3Scope(input: Input, target: Installation, ownerId: string) {
+	const { clusterUid, namespaceUid, installationId } = target;
+	const { origin, browser, features } = input.selection;
+	return { ownerId, origin, clusterUid, namespaceUid, installationId, browser, features, relayKey: input.relayKey };
+}
+
 async function executeAcceptance(
 	input: Input,
 	deploymentRoot: string,
@@ -127,6 +147,7 @@ async function executeAcceptance(
 	verifyIdentity: () => Promise<void>,
 	cancellation: AcceptanceCancellation,
 	{ evidence, now }: OutputContext,
+	planned?: { target: Installation; stateDirectory?: string; expectedSha: string },
 ): Promise<AcceptanceRunReceipt> {
 	const { selection, identity, models, relayKey, login, worktree, source } = input;
 	const { env, origin, browser, bindIdentities, stopAgents } = selection;
@@ -150,14 +171,18 @@ async function executeAcceptance(
 
 	async function exercise(access: OwnerAccess, boundOwnerId: string, active: AcceptanceCancellation, authenticated: Awaited<ReturnType<OwnerAccess["loginOwner"]>>) {
 		active.signal.throwIfAborted();
+		const p3Applications = planned && openP3Applications({
+			...planned, scope: p3Scope(input, planned.target, boundOwnerId),
+		});
 		const journeys = createAcceptanceJourneys({
-			...selection, boundOwnerId, cancellation: active, access, models, now,
+			...selection, boundOwnerId, cancellation: active, access, models, now, p3Applications,
 			browser: browser && !stopAgents ? { worktree: worktree ?? fail(invalidTarget), evidence } : undefined,
 			filesForAgent: input => createAcceptanceFeatureFiles({ ...input, deploymentRoot }),
 		});
 		let first = true;
 		return runAcceptance({
 			loginBrowsers: [], ...access, ...selection, ...journeys, boundOwnerId, relayKey, cancellation: active,
+			keepAgents: p3Applications ? true : selection.keepAgents,
 			loginOwner: async () => authenticated,
 			now: () => {
 				if (!first) return now();
@@ -216,7 +241,7 @@ async function executeAcceptance(
 }
 
 async function acceptanceCommand(argv: string[]) {
-	const { root, environment, args } = commandSelection(argv);
+	const { root, environment, args, prepare, expectedSha } = commandSelection(argv);
 	const env = { ...process.env };
 	const cancellation = acceptanceCancellation();
 	process.on("SIGINT", cancellation.cancel);
@@ -232,6 +257,12 @@ async function acceptanceCommand(argv: string[]) {
 			deploymentRoot, environment, args, env,
 			sourceSelection: { browser: dispatchBrowser(environment, env) },
 		});
+		const planSelected = prepare || expectedSha !== undefined;
+		const { selection, login } = input;
+		if (planSelected && (selection.env !== "p3" || selection.stopAgents || selection.bindIdentities ||
+			login.mode !== "oidc" || input.identity.state !== "bound" ||
+			selection.templates.length !== p3Templates.length || !p3Templates.every(template => selection.templates.includes(template))))
+			return fail(invalidSelection);
 		const source = input.source ?? fail(invalidTarget);
 		const verifySource = async () => {
 			cancellation.signal.throwIfAborted();
@@ -244,10 +275,32 @@ async function acceptanceCommand(argv: string[]) {
 		await verifySource();
 		await verifyIdentity();
 		cancellation.signal.throwIfAborted();
+		const stateDirectory = env.AGENT_INFRA_STATE_DIR;
+		if (prepare) {
+			const cleanup: { error?: string } = {};
+			const result = await withAcceptanceLogin({
+				target: { environment, origin: selection.origin, deploymentRoot, appWorktree: input.worktree },
+				input, cancellation, cleanup, verifyCurrent: async () => { await verifySource(); await verifyIdentity(); },
+			}, async access => {
+				if (access.state !== "bound") return fail(invalidSelection);
+				const login = await access.loginOwner(cancellation);
+				if (login.mode !== "oidc" || login.user.userId !== access.boundOwnerId) return fail(invalidSelection);
+				await verifySource();
+				await verifyIdentity();
+				cancellation.signal.throwIfAborted();
+				const plan = openP3Applications({ stateDirectory, scope: p3Scope(input, installation.target, access.boundOwnerId) });
+				return { planSha256: plan.planSha256, applicationCount: plan.applications.length };
+			});
+			cancellation.signal.throwIfAborted();
+			if (cleanup.error) return fail(cleanup.error);
+			process.stdout.write(JSON.stringify(result) + "\n");
+			return 0;
+		}
 		return await runAcceptanceOutput({
-			env: environment, origin: input.selection.origin, stateDirectory: env.AGENT_INFRA_STATE_DIR,
+			env: environment, origin: input.selection.origin, stateDirectory,
 			signal: cancellation.signal,
-			execute: context => executeAcceptance(input, deploymentRoot, verifySource, verifyIdentity, cancellation, context),
+			execute: context => executeAcceptance(input, deploymentRoot, verifySource, verifyIdentity, cancellation, context,
+				expectedSha === undefined ? undefined : { target: installation.target, stateDirectory, expectedSha }),
 		});
 	} finally {
 		process.off("SIGINT", cancellation.cancel);

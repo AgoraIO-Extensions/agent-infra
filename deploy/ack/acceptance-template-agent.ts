@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
+import type { PlannedApplication } from "./acceptance-p3-applications.ts";
 import type { AcceptanceModelChoice, createAcceptanceSessionFlow } from "./acceptance-session.ts";
 
 type Request = Parameters<typeof createAcceptanceSessionFlow>[0]["request"];
@@ -111,16 +112,24 @@ export function waitAcceptanceAgentReady(input: Browser & Scope & { agentId: str
 	}, "ACCEPTANCE_AGENT_STATE_TIMEOUT", "ACCEPTANCE_AGENT_STATE_FAILED", input.timeoutMs);
 }
 
+type SubmissionPlan = Pick<PlannedApplication, "applicationId" | "agentId"> & {
+	attempted(): boolean;
+	beforeSubmit(): void;
+	recordExisting(): void;
+};
+
 export function createAcceptanceApplication(input: Browser & Scope & {
-	ownedHeaders: Headers; relayKey: string; description: string;
+	ownedHeaders: Headers; relayKey: string; description: string; planned?: SubmissionPlan;
 }) {
-	const { name, description, relayKey, templateId, ownerId, ownedHeaders, request, cancellation } = input;
+	const { name, description, relayKey, templateId, ownerId, ownedHeaders, request, cancellation, planned } = input;
 	if (!templates.has(templateId) || !validId(name) || !validId(ownerId) || !relayKey)
 		return fail("ACCEPTANCE_AGENT_INPUT_INVALID");
 	const headers = { ...ownedHeaders, "idempotency-key": name };
 
 	async function waitForApproval(value: unknown) {
 		const original = application(value, input);
+		if (planned && (original.id !== planned.applicationId || original.agentId !== planned.agentId))
+			fail("ACCEPTANCE_APPLICATION_SUBJECT_MISMATCH");
 		const approved = (status: unknown) => {
 			switch (status) {
 				case "pending_approval": return false;
@@ -142,14 +151,37 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 		}
 		return original.agentId;
 	}
+	async function recoverAgent(original: SubmissionPlan) {
+		let response: Awaited<ReturnType<Request>>;
+		try {
+			response = await cancellation.untilCancelled(() => request(
+				"GET", `/api/v2/agent-applications/${encodeURIComponent(original.applicationId)}`,
+				{ headers: input.authenticatedHeaders, signal: cancellation.signal, timeoutMs: 60_000 },
+			));
+		} catch {
+			cancellation.signal.throwIfAborted();
+			return fail("ACCEPTANCE_APPLICATION_APPROVAL_UNKNOWN");
+		}
+		cancellation.signal.throwIfAborted();
+		if (response.status === 404) {
+			if (original.attempted()) fail("ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN");
+			return undefined;
+		}
+		if (response.status === 401 || response.status === 403) fail("ACCEPTANCE_APPLICATION_UNAVAILABLE");
+		if (response.status !== 200) fail("ACCEPTANCE_APPLICATION_APPROVAL_UNKNOWN");
+		original.recordExisting();
+		return waitForApproval(response.json);
+	}
 	let submitted = false;
 	return {
 		agentName: name,
 		idempotencyKey: name,
 		waitForApproval,
+		recoverAgent: planned && (() => recoverAgent(planned)),
 		async createAgent(modelConfiguration: AcceptanceModelChoice) {
 			cancellation.signal.throwIfAborted();
 			if (submitted) fail("ACCEPTANCE_APPLICATION_ALREADY_ATTEMPTED");
+			planned?.beforeSubmit();
 			submitted = true;
 			let response: Awaited<ReturnType<Request>>;
 			try {

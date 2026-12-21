@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
+import { acceptanceP3FailureMessage, type P3Applications } from "./acceptance-p3-applications.ts";
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
 import { acceptanceApplicationFailureMessage, requireAcceptanceAgentReady } from "./acceptance-template-agent.ts";
 import { AcceptanceSseError, openAcceptanceEventStream, type AcceptanceEventConnect, type AcceptanceSseDiagnostics } from "./acceptance-session-stream.ts";
@@ -25,7 +26,7 @@ type CompletedSse = AcceptanceSseDiagnostics & {
 	textDeltas: number; terminal: string; firstDeltaSeconds: number | null; completedSeconds: number;
 };
 export type TemplateAcceptanceReceipt = {
-	stage: string; passed?: boolean; seconds?: number; error?: string;
+	stage: string; passed?: boolean; resumed?: boolean; seconds?: number; error?: string;
 	model?: { endpointId: string; modelId: string; reasoningLevel: string | undefined };
 	agent?: string; agentId?: string; agentReadySeconds?: number; conversation?: string;
 	sessionReadySeconds?: number; sse?: AcceptanceSseDiagnostics | CompletedSse; replyMatched?: boolean;
@@ -72,6 +73,8 @@ type TemplateJourney = {
 	settings: ModelSettings;
 	idempotencyKey: string;
 	createAgent(model: AcceptanceModelChoice): Promise<string>;
+	recoverAgent?(): Promise<string | undefined>;
+	business?: ReturnType<P3Applications["business"]>;
 	waitAgentReady(agentId: string): Promise<void>;
 };
 
@@ -215,10 +218,13 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 	}
 
 	/** Run the existing Owner template flow. Agent provisioning and readiness use the supplied operations. */
-	async function runTemplateJourney(user: User, { agentName, templateId, relayKey, settings, idempotencyKey, createAgent, waitAgentReady }: TemplateJourney) {
+	async function runTemplateJourney(user: User, { agentName, templateId, relayKey, settings, idempotencyKey, createAgent, recoverAgent, waitAgentReady, business }: TemplateJourney) {
 		const result: TemplateAcceptanceReceipt = { stage: "candidates" };
 		const started = now();
 		try {
+			if (recoverAgent) result.stage = "application";
+			let agentId = await recoverAgent?.();
+			result.stage = "candidates";
 			const candidates = await call("POST", "/api/v2/agent-applications/model-candidates", {
 				headers: { ...ownedHeaders(user), "idempotency-key": idempotencyKey }, body: { templateId, defaultRelayKey: relayKey },
 			});
@@ -234,7 +240,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			const provision = () => createAgent({
 				options: [{ ...candidate, optionId }], defaultOptionId: optionId, defaultReasoningLevel: level,
 			});
-			const agentId = await (cancellation ? cancellation.request("POST", provision) : provision());
+			agentId ??= await (cancellation ? cancellation.request("POST", provision) : provision());
 			result.agent = digest(agentId);
 			result.stage = "agent-ready";
 			cancellation?.signal.throwIfAborted();
@@ -244,6 +250,10 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			if (agent.status !== 200) throw new AcceptanceFailure(`owner agent read returned ${status(agent)}`);
 			requireAcceptanceAgentReady(agent.json, { agentId, name: agentName, templateId, ownerId: user.userId });
 
+			if (business?.completed()) return {
+				stage: "passed", passed: true, resumed: true, agentId, agent: result.agent, seconds: seconds(now() - started),
+			};
+			business?.start();
 			result.stage = "conversation";
 			const conversation = await createConversation(user, agentId);
 			result.conversation = digest(conversation.conversationId);
@@ -255,6 +265,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			cancellation?.signal.throwIfAborted();
 			result.replyMatched = /\bREADY\b/u.test(reply.text);
 			if (!result.replyMatched) throw new AcceptanceFailure("persisted reply does not contain READY");
+			business?.complete();
 			result.agentId = agentId;
 			result.stage = "passed";
 			result.passed = true;
@@ -265,7 +276,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 				result.error = error.message;
 				result.sse = error.sse;
 			} else {
-				result.error = error instanceof AcceptanceFailure ? error.message : acceptanceApplicationFailureMessage(error) ?? "ACCEPTANCE_TEMPLATE_FAILED";
+				result.error = error instanceof AcceptanceFailure ? error.message : acceptanceApplicationFailureMessage(error) ?? acceptanceP3FailureMessage(error) ?? "ACCEPTANCE_TEMPLATE_FAILED";
 			}
 		}
 		result.seconds = seconds(now() - started);

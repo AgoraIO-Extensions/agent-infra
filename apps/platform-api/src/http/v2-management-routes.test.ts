@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	AgentApiLifecycleAcceptedResponseV1Schema,
 	AgentApplicationProjectionV2Schema,
@@ -6,6 +9,7 @@ import {
 	AgentProjectionV2Schema,
 	PilotProtocolErrorV1Schema,
 } from "@agent-infra/contracts/pilot";
+import { createSub2ApiManualRelayKeyConfirmationV1 } from "@agent-infra/model-catalog";
 import type { OperationalEvent } from "@agent-infra/observability";
 import {
 	ApplicationFoundationError,
@@ -18,6 +22,10 @@ import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 
 import { acceptanceCancellation } from "../../../../deploy/ack/acceptance-lifecycle.ts";
+import {
+	openP3Applications,
+	p3Templates,
+} from "../../../../deploy/ack/acceptance-p3-applications.ts";
 import { createAcceptanceSessionFlow } from "../../../../deploy/ack/acceptance-session.ts";
 import { createAcceptanceTemplateAgent } from "../../../../deploy/ack/acceptance-template-agent.ts";
 import { agentApiCreationIdsV1 } from "../../../../packages/platform-core/src/agent-api-creation-ids.ts";
@@ -2026,6 +2034,132 @@ describe("application model candidate preview (#3146)", () => {
 		}
 		expect(new Set(applicationIds.values()).size).toBe(4);
 	});
+	it("admits four prepared payer subjects after adoption without treating a different second as the same subjects", async () => {
+		const stateDirectory = realpathSync(
+			mkdtempSync(join(tmpdir(), "p3-application-payers-")),
+		);
+		try {
+			const scope = {
+				ownerId: identity.userId,
+				origin: "https://platform.test",
+				clusterUid: "fixture-cluster",
+				namespaceUid: "fixture-slot",
+				installationId: "fixture-installation",
+				browser: false,
+				features: [],
+				relayKey: body.defaultRelayKey,
+			};
+			const plan = openP3Applications({ stateDirectory, scope });
+			const accounts: Record<string, number> = {};
+			for (const template of p3Templates) {
+				const key = `acceptance-p3-${template}-20261221T080000Z`;
+				const { agentId } = await allocateDeploymentApplicationIds({
+					identity,
+					idempotencyKey: key,
+				});
+				accounts[agentId] = 17;
+			}
+			for (const application of plan.applications)
+				accounts[application.agentId] = 17;
+			const fetch = vi.fn<typeof globalThis.fetch>(async (url) =>
+				Response.json({
+					code: 0,
+					data: new URL(String(url)).pathname.endsWith("/api-keys")
+						? {
+								items: [
+									{
+										user_id: 17,
+										key: body.defaultRelayKey,
+										status: "active",
+										group_id: 23,
+										group: { id: 23, status: "active" },
+										quota: 0,
+										quota_used: 0,
+										expires_at: null,
+									},
+								],
+								total: 1,
+							}
+						: { id: 17, status: "active" },
+				}),
+			);
+			const confirm = createSub2ApiManualRelayKeyConfirmationV1({
+				origin: "https://relay.test",
+				relayReadKey: "synthetic-metadata-read-capability",
+				accounts,
+				agentGroupIds: [23],
+				fetch,
+			});
+			const applicationModelCandidates: NonNullable<
+				Parameters<typeof createApp>[0]
+			>["applicationModelCandidates"] = async ({
+				agentId,
+				defaultRelayKey,
+			}) => {
+				if (
+					(await confirm(
+						{ subjectId: agentId, keyValue: defaultRelayKey },
+						new AbortController().signal,
+					)) !== "authorized"
+				)
+					throw new ApplicationFoundationError("not_authorized");
+				return { schemaVersion: 3, candidates };
+			};
+			const app = createApp({
+				applicationModelCandidates,
+				allocateApplicationIds: allocateDeploymentApplicationIds,
+			});
+			for (const templateId of p3Templates) {
+				const key = `acceptance-p3-${templateId}-20261221T080000Z`;
+				expect(
+					(
+						await app.app.fetch(
+							request({ templateId }, { "Idempotency-Key": key }),
+						)
+					).status,
+				).toBe(200);
+			}
+			fetch.mockClear();
+			for (const templateId of p3Templates) {
+				const key = `acceptance-p3-${templateId}-20261221T080001Z`;
+				expect(
+					(
+						await app.app.fetch(
+							request({ templateId }, { "Idempotency-Key": key }),
+						)
+					).status,
+				).toBe(404);
+			}
+			expect(fetch).not.toHaveBeenCalled();
+			const adopted = openP3Applications({
+				stateDirectory,
+				scope,
+				expectedSha: plan.planSha256,
+			});
+			for (const {
+				idempotencyKey,
+				templateId,
+				agentId,
+			} of adopted.applications) {
+				expect(
+					(await allocateDeploymentApplicationIds({ identity, idempotencyKey }))
+						.agentId,
+				).toBe(agentId);
+				expect(
+					(
+						await app.app.fetch(
+							request({ templateId }, { "Idempotency-Key": idempotencyKey }),
+						)
+					).status,
+				).toBe(200);
+			}
+			expect(fetch).toHaveBeenCalledTimes(8);
+			expect(app.submit).not.toHaveBeenCalled();
+		} finally {
+			rmSync(stateDirectory, { recursive: true, force: true });
+		}
+	});
+
 	it("fails closed when the candidate dependency is absent", async () => {
 		const response = await createApp().app.fetch(request());
 		expect(response.status).toBe(503);
