@@ -2162,8 +2162,7 @@ test("the preview writer records only a completed stdio Helm installation and ro
 			};
 			const encode = (value) =>
 				Buffer.from(JSON.stringify(value)).toString("base64");
-			const hash = (value) =>
-				createHash("sha256").update(value).digest("hex");
+			const hash = (value) => createHash("sha256").update(value).digest("hex");
 			const validatedAt = Date.now();
 			const evidence = {
 				templateId: "pi",
@@ -2395,8 +2394,7 @@ test("the preview writer records only a completed stdio Helm installation and ro
 					deployedPreviewRevision: () => revision,
 					verifyLivePreviewPaseoStdio: (_slot, _source, _uid, encoded) => {
 						assert.equal(encoded, binding);
-						if (failure === "role readback mismatch")
-							throw new Error(failure);
+						if (failure === "role readback mismatch") throw new Error(failure);
 						const assembly = {
 							image: "fixture",
 							assemblySha256: "a".repeat(64),
@@ -2420,8 +2418,8 @@ test("the preview writer records only a completed stdio Helm installation and ro
 						if (phase === "values") return { previewSlot: origin };
 						if (phase === "helm-start")
 							assert.equal(
-								JSON.parse(env.AGENT_INFRA_PREVIEW_CANDIDATE_PLAN)
-									.installation.priorRevision,
+								JSON.parse(env.AGENT_INFRA_PREVIEW_CANDIDATE_PLAN).installation
+									.priorRevision,
 								2,
 							);
 						if (phase === "reconcile") {
@@ -2489,8 +2487,7 @@ test("the preview writer records only a completed stdio Helm installation and ro
 								"an installed candidate is only verified",
 							);
 							revision++;
-							if (failure === "Helm outcome unknown")
-								throw new Error(failure);
+							if (failure === "Helm outcome unknown") throw new Error(failure);
 						}
 						return "";
 					},
