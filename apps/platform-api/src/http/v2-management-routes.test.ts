@@ -2109,26 +2109,18 @@ describe("application model candidate preview (#3146)", () => {
 				applicationModelCandidates,
 				allocateApplicationIds: allocateDeploymentApplicationIds,
 			});
+			const preview = (templateId: string, idempotencyKey: string) =>
+				app.app.fetch(
+					request({ templateId }, { "Idempotency-Key": idempotencyKey }),
+				);
 			for (const templateId of p3Templates) {
 				const key = `acceptance-p3-${templateId}-20261221T080000Z`;
-				expect(
-					(
-						await app.app.fetch(
-							request({ templateId }, { "Idempotency-Key": key }),
-						)
-					).status,
-				).toBe(200);
+				expect((await preview(templateId, key)).status).toBe(200);
 			}
 			fetch.mockClear();
 			for (const templateId of p3Templates) {
 				const key = `acceptance-p3-${templateId}-20261221T080001Z`;
-				expect(
-					(
-						await app.app.fetch(
-							request({ templateId }, { "Idempotency-Key": key }),
-						)
-					).status,
-				).toBe(404);
+				expect((await preview(templateId, key)).status).toBe(404);
 			}
 			expect(fetch).not.toHaveBeenCalled();
 			const adopted = openP3Applications({
@@ -2145,13 +2137,7 @@ describe("application model candidate preview (#3146)", () => {
 					(await allocateDeploymentApplicationIds({ identity, idempotencyKey }))
 						.agentId,
 				).toBe(agentId);
-				expect(
-					(
-						await app.app.fetch(
-							request({ templateId }, { "Idempotency-Key": idempotencyKey }),
-						)
-					).status,
-				).toBe(200);
+				expect((await preview(templateId, idempotencyKey)).status).toBe(200);
 			}
 			expect(fetch).toHaveBeenCalledTimes(8);
 			expect(app.submit).not.toHaveBeenCalled();

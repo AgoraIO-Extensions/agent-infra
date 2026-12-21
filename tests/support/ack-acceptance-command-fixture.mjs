@@ -441,7 +441,20 @@ export async function acceptanceCommandFixture(
 				source: body.source,
 				status: "pending_approval",
 				applicant: { userId: user },
-				configuration: { owners: [{ userId: user }], availability: [] },
+				configuration: {
+					owners: [{ userId: user }],
+					availability: [],
+					modelOptions: body.modelConfiguration.options.map(
+						({ optionId, modelId, reasoningLevels }) => ({
+							optionId,
+							displayName: modelId,
+							modelId,
+							reasoningLevels,
+						}),
+					),
+					defaultModelOptionId: body.modelConfiguration.defaultOptionId,
+					defaultReasoningLevel: body.modelConfiguration.defaultReasoningLevel,
+				},
 			};
 			if (p3Plan) {
 				purposes.push({
@@ -495,7 +508,7 @@ export async function acceptanceCommandFixture(
 				agentId,
 				name,
 				source,
-				configuration,
+				configuration: structuredClone(configuration),
 				managementStatus: "available",
 				serviceAvailability: "ready",
 			});

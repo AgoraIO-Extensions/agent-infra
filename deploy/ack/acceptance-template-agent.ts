@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
 import type { PlannedApplication } from "./acceptance-p3-applications.ts";
@@ -44,7 +45,27 @@ function application(value: unknown, scope: Scope) {
 		return fail("ACCEPTANCE_APPLICATION_RECEIPT_INVALID");
 	if (!matchesOwnerScope(row, scope) || record(row.applicant)?.userId !== scope.ownerId)
 		return fail("ACCEPTANCE_APPLICATION_SUBJECT_MISMATCH");
-	return { id: row.applicationId, agentId: row.agentId, status: row.status };
+	return { id: row.applicationId, agentId: row.agentId, status: row.status, configuration: row.configuration };
+}
+
+export type AcceptanceDefaultModel = { optionId: string; modelId: string; reasoningLevel: string };
+
+function defaultModel(value: unknown, error: string): AcceptanceDefaultModel {
+	const configuration = record(value);
+	const optionId = configuration?.defaultModelOptionId;
+	const reasoningLevel = configuration?.defaultReasoningLevel;
+	const options = configuration?.modelOptions;
+	const choices = Array.isArray(options) ? options.map(record).filter(option => option?.optionId === optionId) : [];
+	const [choice] = choices;
+	if (choices.length !== 1 || !validId(optionId) || !validId(reasoningLevel) ||
+		typeof choice?.modelId !== "string" || !choice.modelId ||
+		!Array.isArray(choice.reasoningLevels) || !choice.reasoningLevels.includes(reasoningLevel)) return fail(error);
+	return { optionId, modelId: choice.modelId, reasoningLevel };
+}
+
+export function requireAcceptanceAgentModel(value: unknown, expected: AcceptanceDefaultModel) {
+	const error = "ACCEPTANCE_AGENT_MODEL_MISMATCH";
+	if (!isDeepStrictEqual(defaultModel(record(value)?.configuration, error), expected)) fail(error);
 }
 
 async function poll({
@@ -126,7 +147,8 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 		return fail("ACCEPTANCE_AGENT_INPUT_INVALID");
 	const headers = { ...ownedHeaders, "idempotency-key": name };
 
-	async function waitForApproval(value: unknown) {
+	let approvedModel: AcceptanceDefaultModel | undefined;
+	async function waitForApproval(value: unknown, expected?: AcceptanceDefaultModel) {
 		const original = application(value, input);
 		if (planned && (original.id !== planned.applicationId || original.agentId !== planned.agentId))
 			fail("ACCEPTANCE_APPLICATION_SUBJECT_MISMATCH");
@@ -138,7 +160,11 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 				default: return true;
 			}
 		};
-		if (!approved(original.status)) {
+		const ready = approved(original.status);
+		const modelError = "ACCEPTANCE_APPLICATION_MODEL_MISMATCH";
+		const originalModel = planned ? defaultModel(original.configuration, modelError) : undefined;
+		if (expected && !isDeepStrictEqual(originalModel, expected)) fail(modelError);
+		if (!ready) {
 			await poll(input, `/api/v2/agent-applications/${encodeURIComponent(original.id)}`, read => {
 				if (read.status === 401 || read.status === 403 || read.status === 404)
 					fail("ACCEPTANCE_APPLICATION_UNAVAILABLE");
@@ -146,9 +172,12 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 				const current = application(read.json, input);
 				if (current.id !== original.id || current.agentId !== original.agentId)
 					fail("ACCEPTANCE_APPLICATION_SUBJECT_MISMATCH");
-				return approved(current.status);
+				const ready = approved(current.status);
+				if (originalModel && !isDeepStrictEqual(defaultModel(current.configuration, modelError), originalModel)) fail(modelError);
+				return ready;
 			}, "ACCEPTANCE_APPLICATION_PENDING_APPROVAL", "ACCEPTANCE_APPLICATION_APPROVAL_UNKNOWN");
 		}
+		approvedModel = originalModel;
 		return original.agentId;
 	}
 	async function recoverAgent(original: SubmissionPlan) {
@@ -178,9 +207,18 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 		idempotencyKey: name,
 		waitForApproval,
 		recoverAgent: planned && (() => recoverAgent(planned)),
+		readApprovedModel: planned && (() => approvedModel ?? fail("ACCEPTANCE_APPLICATION_MODEL_MISMATCH")),
 		async createAgent(modelConfiguration: AcceptanceModelChoice) {
 			cancellation.signal.throwIfAborted();
 			if (submitted) fail("ACCEPTANCE_APPLICATION_ALREADY_ATTEMPTED");
+			let expected: AcceptanceDefaultModel | undefined;
+			if (planned) {
+				const option = modelConfiguration.options.find(option => option.optionId === modelConfiguration.defaultOptionId);
+				const reasoningLevel = modelConfiguration.defaultReasoningLevel;
+				if (!option || !reasoningLevel || !option.reasoningLevels.includes(reasoningLevel))
+					fail("ACCEPTANCE_APPLICATION_MODEL_MISMATCH");
+				expected = { optionId: option.optionId, modelId: option.modelId, reasoningLevel };
+			}
 			planned?.beforeSubmit();
 			submitted = true;
 			let response: Awaited<ReturnType<Request>>;
@@ -199,7 +237,7 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 				if (response.status >= 400 && response.status < 500) fail("ACCEPTANCE_APPLICATION_SUBMIT_REJECTED");
 				return fail("ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN");
 			}
-			return waitForApproval(response.json);
+			return waitForApproval(response.json, expected);
 		},
 		waitAgentReady: (agentId: string) => waitAcceptanceAgentReady({ ...input, agentId }),
 	};

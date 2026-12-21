@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import {
 	appendFileSync,
 	chmodSync,
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
 	readFileSync,
+	rmSync,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -73,6 +78,33 @@ const writes = (f, path) =>
 const conversations = (f) =>
 	f.requests.filter((request) => request.startsWith("POST /api/v1/agents/"))
 		.length;
+
+test("p3 rejects values on the preparation flag before any login or business operation", async (t) => {
+	const f = await acceptanceCommandFixture(t, {
+		environment: "p3",
+		oidc: true,
+	});
+	for (const args of [
+		["--prepare-p3-applications=true"],
+		["--prepare-p3-applications=false"],
+		["--prepare-p3-applications="],
+		["--prepare-p3-applications=true", "--use-p3-applications", "a".repeat(64)],
+		["--prepare-p3-applications", "--use-p3-applications", "a".repeat(64)],
+	]) {
+		const result = await f.run(args);
+		assert.equal(result.status, 2, result.stdout || result.stderr);
+		assert.match(result.stderr, /ACCEPTANCE_SELECTION_INVALID/u);
+	}
+	assert.deepEqual(f.requests, []);
+	assert.deepEqual(f.browserTrace(), []);
+	const wrong = await acceptanceCommandFixture(t, {
+		environment: "p2",
+		oidc: true,
+	});
+	assert.equal((await wrong.run(["--prepare-p3-applications=true"])).status, 2);
+	assert.deepEqual(wrong.requests, []);
+	assert.deepEqual(wrong.browserTrace(), []);
+});
 
 test("p3 uses the deployed IDs after a configuration update and resumes the original lost response", async (t) => {
 	const f = await acceptanceCommandFixture(t, {
@@ -146,6 +178,116 @@ test("p3 keeps a sent application unknown on 404 and leaves other completed busi
 		"ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN",
 	);
 	assert.equal(result.apiCredentialRevoked, true);
+	assert.equal(writes(f, "/api/v2/agent-applications"), 4);
+	assert.equal(conversations(f), 3);
+});
+
+test("p3 refuses a copied plan and a missing durable submission record across processes", async (t) => {
+	const f = await acceptanceCommandFixture(t, {
+		environment: "p3",
+		oidc: true,
+		p3Plan: true,
+	});
+	const { plan, adopt } = await prepare(f);
+	for (const row of plan.applications) f.approvedSubjects.add(row.agentId);
+	f.setDrop("pi", true);
+	assert.equal(
+		f.receipt(await f.run(adopt)).templates.pi.error,
+		"ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN",
+	);
+	f.setDrop(undefined);
+	const copied = mkdtempSync(join(f.state, "copied-"));
+	t.after(() => rmSync(copied, { recursive: true, force: true }));
+	const original = join(f.state, "p3-applications");
+	const elsewhere = join(copied, "p3-applications");
+	mkdirSync(elsewhere, { mode: 0o700 });
+	copyFileSync(join(original, "plan.json"), join(elsewhere, "plan.json"));
+	const attempt = await f.run(adopt, { AGENT_INFRA_STATE_DIR: copied });
+	assert.equal(attempt.status, 1, attempt.stdout || attempt.stderr);
+	assert.match(
+		attempt.stdout,
+		/ACCEPTANCE_P3_PLAN_(?:MISMATCH|STORAGE_FAILED)/u,
+	);
+	unlinkSync(join(original, "pi.submitted"));
+	const missing = await f.run(adopt);
+	assert.equal(missing.status, 1, missing.stdout || missing.stderr);
+	assert.equal(f.receipt(missing).error, "ACCEPTANCE_P3_PLAN_STORAGE_FAILED");
+	assert.equal(writes(f, "/api/v2/agent-applications"), 4);
+	assert.equal(conversations(f), 3);
+});
+
+test("p3 refuses a completion record moved from a different template", async (t) => {
+	const f = await acceptanceCommandFixture(t, {
+		environment: "p3",
+		oidc: true,
+		p3Plan: true,
+	});
+	const { plan, adopt } = await prepare(f);
+	for (const row of plan.applications) f.approvedSubjects.add(row.agentId);
+	f.setDrop("claude");
+	assert.equal(f.receipt(await f.run(adopt)).templates.codex.passed, true);
+	const directory = join(f.state, "p3-applications");
+	copyFileSync(
+		join(directory, "codex.business-completed"),
+		join(directory, "claude.business-completed"),
+	);
+	const result = await f.run(adopt);
+	assert.equal(result.status, 1, result.stdout || result.stderr);
+	assert.equal(f.receipt(result).error, "ACCEPTANCE_P3_PLAN_STORAGE_FAILED");
+	assert.equal(writes(f, "/api/v2/agent-applications"), 4);
+	assert.equal(conversations(f), 3);
+});
+
+test("p3 verifies the original approved model and reasoning level before accepting resumed business", async (t) => {
+	const f = await acceptanceCommandFixture(t, {
+		environment: "p3",
+		oidc: true,
+		p3Plan: true,
+	});
+	const { plan, adopt } = await prepare(f);
+	for (const row of plan.applications) f.approvedSubjects.add(row.agentId);
+	f.setDrop("pi");
+	assert.equal(
+		f.receipt(await f.run(adopt)).templates.pi.error,
+		"ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN",
+	);
+	const [codex, claude, , pi] = plan.applications;
+	const binding = (modelId, level) => ({
+		modelOptions: [
+			{
+				optionId: `fixture:${modelId}`,
+				endpointId: "fixture",
+				modelId,
+				reasoningLevels: [level],
+			},
+		],
+		defaultModelOptionId: `fixture:${modelId}`,
+		defaultReasoningLevel: level,
+	});
+	Object.assign(
+		f.applications.get(pi.applicationId).configuration,
+		binding("original", "low"),
+	);
+	Object.assign(
+		f.agents.get(codex.agentId).configuration,
+		binding("chosen", "low"),
+	);
+	Object.assign(
+		f.applications.get(claude.applicationId).configuration,
+		binding("chosen", "low"),
+	);
+	const result = f.receipt(await f.run(adopt));
+	assert.equal(result.passed, false);
+	assert.equal(
+		result.templates.pi.error,
+		"ACCEPTANCE_APPLICATION_MODEL_UNAVAILABLE",
+	);
+	assert.equal(
+		result.templates.claude.error,
+		"ACCEPTANCE_APPLICATION_MODEL_UNAVAILABLE",
+	);
+	assert.equal(result.templates.codex.error, "ACCEPTANCE_AGENT_MODEL_MISMATCH");
+	assert.equal(result.templates.opencode.resumed, true);
 	assert.equal(writes(f, "/api/v2/agent-applications"), 4);
 	assert.equal(conversations(f), 3);
 });

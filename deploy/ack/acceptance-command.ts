@@ -66,6 +66,7 @@ function commandSelection(argv: string[]) {
 		for (const token of tokens) {
 			if (token.kind !== "option") continue;
 			if (!options.has(token.name) || seen.has(token.name)) throw new Error();
+			if (token.name === "prepare-p3-applications" && token.value !== undefined) throw new Error();
 			seen.add(token.name);
 		}
 		if (typeof root !== "string" || !isAbsolute(root) || /[\r\n\0]/u.test(root) ||

@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import { acceptanceP3FailureMessage, type P3Applications } from "./acceptance-p3-applications.ts";
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
-import { acceptanceApplicationFailureMessage, requireAcceptanceAgentReady } from "./acceptance-template-agent.ts";
+import { acceptanceApplicationFailureMessage, requireAcceptanceAgentModel, requireAcceptanceAgentReady, type AcceptanceDefaultModel } from "./acceptance-template-agent.ts";
 import { AcceptanceSseError, openAcceptanceEventStream, type AcceptanceEventConnect, type AcceptanceSseDiagnostics } from "./acceptance-session-stream.ts";
 
 type Headers = Readonly<Record<PropertyKey, unknown>>;
@@ -74,6 +74,7 @@ type TemplateJourney = {
 	idempotencyKey: string;
 	createAgent(model: AcceptanceModelChoice): Promise<string>;
 	recoverAgent?(): Promise<string | undefined>;
+	readApprovedModel?(): AcceptanceDefaultModel;
 	business?: ReturnType<P3Applications["business"]>;
 	waitAgentReady(agentId: string): Promise<void>;
 };
@@ -97,6 +98,9 @@ function modelCandidates(value: unknown): ModelCandidate[] {
 		return { endpointId: candidate.endpointId, modelId: candidate.modelId, reasoningLevels: candidate.reasoningLevels };
 	});
 }
+
+const modelOptionId = ({ endpointId, modelId }: ModelCandidate) =>
+	`${encodeURIComponent(endpointId)}:${encodeURIComponent(modelId)}`;
 
 export function createAcceptanceSessionFlow<User extends Owner>({
 	request, openEvents, authenticatedHeaders, ownedHeaders, cancellation, now = Date.now, sleep = delay,
@@ -218,7 +222,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 	}
 
 	/** Run the existing Owner template flow. Agent provisioning and readiness use the supplied operations. */
-	async function runTemplateJourney(user: User, { agentName, templateId, relayKey, settings, idempotencyKey, createAgent, recoverAgent, waitAgentReady, business }: TemplateJourney) {
+	async function runTemplateJourney(user: User, { agentName, templateId, relayKey, settings, idempotencyKey, createAgent, recoverAgent, readApprovedModel, waitAgentReady, business }: TemplateJourney) {
 		const result: TemplateAcceptanceReceipt = { stage: "candidates" };
 		const started = now();
 		try {
@@ -230,12 +234,19 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			});
 			if (candidates.status !== 200)
 				throw new AcceptanceFailure(`model candidates returned ${status(candidates)}${responseCode(candidates)}`);
-			const candidate = pickAcceptanceCandidate(modelCandidates(candidates.json), settings.preferredModelId, settings.modelId);
+			const available = modelCandidates(candidates.json);
+			const original = agentId ? readApprovedModel?.() : undefined;
+			const candidate = original
+				? available.find(candidate => candidate.modelId === original.modelId && modelOptionId(candidate) === original.optionId &&
+					candidate.reasoningLevels.includes(original.reasoningLevel))
+				: pickAcceptanceCandidate(available, settings.preferredModelId, settings.modelId);
+			if (!candidate && original) throw new AcceptanceFailure("ACCEPTANCE_APPLICATION_MODEL_UNAVAILABLE");
 			if (!candidate) throw new AcceptanceFailure(`relay key offers no model for ${templateId}`);
 			const { endpointId, modelId, reasoningLevels } = candidate;
-			const optionId = `${encodeURIComponent(endpointId)}:${encodeURIComponent(modelId)}`;
-			const level = reasoningLevels.includes(settings.reasoningLevel) ? settings.reasoningLevel : reasoningLevels[0];
-			result.model = { endpointId, modelId, reasoningLevel: level };
+			const optionId = modelOptionId(candidate);
+			const level = original?.reasoningLevel ?? (reasoningLevels.includes(settings.reasoningLevel) ? settings.reasoningLevel : reasoningLevels[0]);
+			const model = { endpointId, modelId, reasoningLevel: level };
+			if (!readApprovedModel) result.model = model;
 			result.stage = "create-agent";
 			const provision = () => createAgent({
 				options: [{ ...candidate, optionId }], defaultOptionId: optionId, defaultReasoningLevel: level,
@@ -249,6 +260,10 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			const agent = await call("GET", `/api/v2/agents/${encodeURIComponent(agentId)}`, { headers: authenticatedHeaders(user) });
 			if (agent.status !== 200) throw new AcceptanceFailure(`owner agent read returned ${status(agent)}`);
 			requireAcceptanceAgentReady(agent.json, { agentId, name: agentName, templateId, ownerId: user.userId });
+			if (readApprovedModel) {
+				requireAcceptanceAgentModel(agent.json, readApprovedModel());
+				result.model = model;
+			}
 
 			if (business?.completed()) return {
 				stage: "passed", passed: true, resumed: true, agentId, agent: result.agent, seconds: seconds(now() - started),
