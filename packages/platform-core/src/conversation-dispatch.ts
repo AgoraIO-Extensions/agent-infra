@@ -909,6 +909,12 @@ export function createConversationDispatchUseCaseV1(
 							);
 						if ((await flushBuffered()) === "stale")
 							return { schemaVersion: 1, outcome: "stale" };
+						if (
+							renewalRefused &&
+							!terminalCommitPossible &&
+							(await confirmFinished()) === "interrupted"
+						)
+							return retryInterruptedDrain();
 						const persisted = await dependencies.events
 							.persistSkillEvidence({
 								event: evidence,
