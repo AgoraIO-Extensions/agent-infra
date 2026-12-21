@@ -6,6 +6,7 @@ const jobAccount = "review-job";
 export const hookConfigMap = "review-job-template";
 export const hookTemplatePath = "/etc/review-hooks/pod.yaml";
 const jobDeadlineSeconds = 960;
+const admissionApiVersion = "admissionregistration.k8s.io/v1";
 export const eciPlacement = {
 	nodeSelector: { type: "virtual-kubelet", "kubernetes.io/arch": "amd64" },
 	tolerations: [
@@ -129,7 +130,78 @@ function hookTemplate(config: ReviewRunnerConfig) {
 	};
 }
 
-function jobAdmission(config: ReviewRunnerConfig) {
+function hookIdentity(config: ReviewRunnerConfig) {
+	return `system:serviceaccount:${config.registration}:${hookAccount}`;
+}
+
+function jobNamespaceMatch(config: ReviewRunnerConfig) {
+	return {
+		namespaceSelector: {
+			matchLabels: { "kubernetes.io/metadata.name": config.jobs },
+		},
+	};
+}
+
+function pinnedJobImages(image: string, initializer: string) {
+	return `object.spec.containers.size() == 1 && object.spec.containers.all(c, c.name == 'job' && c.image == '${image}') && (!has(object.spec.initContainers) || (object.spec.initContainers.size() == 1 && object.spec.initContainers.all(c, c.name == 'fs-init' && c.image == '${initializer}')))`;
+}
+
+function jobImageMutation(config: ReviewRunnerConfig, pullImage: string) {
+	const name = `${config.name}-job-image`;
+	const metadata = { name };
+	return [
+		{
+			apiVersion: admissionApiVersion,
+			kind: "MutatingAdmissionPolicy",
+			metadata,
+			spec: {
+				failurePolicy: "Fail",
+				reinvocationPolicy: "Never",
+				matchConstraints: {
+					...jobNamespaceMatch(config),
+					matchPolicy: "Exact",
+					resourceRules: [
+						{
+							apiGroups: [""],
+							apiVersions: ["v1"],
+							operations: ["CREATE"],
+							resources: ["pods"],
+						},
+					],
+				},
+				matchConditions: [
+					{
+						name: "dedicated-hook",
+						expression: `request.namespace == '${config.jobs}' && request.userInfo.username == '${hookIdentity(config)}'`,
+					},
+					{
+						name: "review-job",
+						expression: `object.spec.serviceAccountName == '${jobAccount}' && has(object.metadata.labels) && 'runner-pod' in object.metadata.labels && ${pinnedJobImages(reviewImage, config.runnerImage)}`,
+					},
+				],
+				mutations: [
+					{
+						patchType: "JSONPatch",
+						jsonPatch: {
+							expression: `[JSONPatch{op: "replace", path: "/spec/containers/0/image", value: "${pullImage}"}]`,
+						},
+					},
+				],
+			},
+		},
+		{
+			apiVersion: admissionApiVersion,
+			kind: "MutatingAdmissionPolicyBinding",
+			metadata,
+			spec: {
+				policyName: name,
+				matchResources: jobNamespaceMatch(config),
+			},
+		},
+	];
+}
+
+function jobAdmission(config: ReviewRunnerConfig, pullImage: string) {
 	const containerOverrides = [
 		"has(c.securityContext)",
 		"(!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot)",
@@ -140,12 +212,11 @@ function jobAdmission(config: ReviewRunnerConfig) {
 		"(!has(c.securityContext.allowPrivilegeEscalation) || !c.securityContext.allowPrivilegeEscalation)",
 		"(!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.size() == 0)",
 	].join(" && ");
-	const apiVersion = "admissionregistration.k8s.io/v1";
 	const name = `${config.name}-job-pods`;
 	const metadata = { name };
 	return [
 		{
-			apiVersion,
+			apiVersion: admissionApiVersion,
 			kind: "ValidatingAdmissionPolicy",
 			metadata,
 			spec: {
@@ -162,7 +233,7 @@ function jobAdmission(config: ReviewRunnerConfig) {
 				},
 				validations: [
 					{
-						expression: `request.operation != 'CREATE' || request.userInfo.username == 'system:serviceaccount:${config.registration}:${hookAccount}'`,
+						expression: `request.operation != 'CREATE' || request.userInfo.username == '${hookIdentity(config)}'`,
 						message: "Only the dedicated runner hook can create a review pod.",
 					},
 					{
@@ -197,7 +268,7 @@ function jobAdmission(config: ReviewRunnerConfig) {
 							"Review pods can use only emptyDir volumes and cannot add ephemeral containers.",
 					},
 					{
-						expression: `object.spec.containers.size() == 1 && object.spec.containers.all(c, c.name == 'job' && c.image == '${reviewImage}') && (!has(object.spec.initContainers) || (object.spec.initContainers.size() == 1 && object.spec.initContainers.all(c, c.name == 'fs-init' && c.image == '${config.runnerImage}')))`,
+						expression: pinnedJobImages(pullImage, config.runnerImage),
 						message:
 							"Review pods must use the pinned PR-Agent container and optional pinned filesystem initializer.",
 					},
@@ -230,17 +301,13 @@ function jobAdmission(config: ReviewRunnerConfig) {
 			},
 		},
 		{
-			apiVersion,
+			apiVersion: admissionApiVersion,
 			kind: "ValidatingAdmissionPolicyBinding",
 			metadata,
 			spec: {
 				policyName: name,
 				validationActions: ["Deny"],
-				matchResources: {
-					namespaceSelector: {
-						matchLabels: { "kubernetes.io/metadata.name": config.jobs },
-					},
-				},
+				matchResources: jobNamespaceMatch(config),
 			},
 		},
 	];
@@ -296,12 +363,16 @@ function networkPolicy(
 }
 
 export function reviewBoundary(config: ReviewRunnerConfig) {
+	const pullImage = config.jobImageRegistryHost
+		? `${config.jobImageRegistryHost}/${reviewImage}`
+		: reviewImage;
 	return [
 		namespace(config.registration),
 		namespace(config.jobs),
 		networkPolicy(config, config.registration, config.registrationHttpsCidrs),
 		networkPolicy(config, config.jobs, config.jobHttpsCidrs),
-		...jobAdmission(config),
+		...jobAdmission(config, pullImage),
+		...(config.jobImageRegistryHost ? jobImageMutation(config, pullImage) : []),
 		serviceAccount(hookAccount, config.registration, true),
 		serviceAccount(jobAccount, config.jobs, false),
 		...hookPermissions(config),

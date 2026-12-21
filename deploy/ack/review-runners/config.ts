@@ -44,6 +44,23 @@ function digestImage(value: unknown, field: string): string {
 	return value;
 }
 
+function jobImageRegistryHost(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "string" && value.length <= 253) {
+		const labels = value.split(".");
+		if (
+			labels.length > 1 &&
+			/^[a-z]/u.test(labels[labels.length - 1] ?? "") &&
+			labels.every((part) =>
+				/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(part),
+			)
+		) {
+			return value;
+		}
+	}
+	throw new Error("invalid DNS host for jobImageRegistryHost");
+}
+
 function ipv4Number(address: string): number {
 	return address
 		.split(".")
@@ -129,6 +146,7 @@ export function reviewRunnerConfig(input: unknown) {
 		"registrationHttpsCidrs",
 		"jobHttpsCidrs",
 		"jobDnsAddresses",
+		"jobImageRegistryHost",
 	];
 	if (Object.keys(values).some((key) => !fields.includes(key))) {
 		throw new Error("unknown review runner input");
@@ -166,6 +184,7 @@ export function reviewRunnerConfig(input: unknown) {
 	);
 	return {
 		jobDnsAddresses: dns as string[],
+		jobImageRegistryHost: jobImageRegistryHost(values.jobImageRegistryHost),
 		name,
 		registration,
 		jobs,
