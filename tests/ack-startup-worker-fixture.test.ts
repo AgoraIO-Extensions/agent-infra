@@ -97,7 +97,7 @@ function kubeconfig() {
 function loadRenderedWorker(
 	selected: FixtureApproval[],
 	existingApprovals?: FixtureApproval[],
-	omitBase = false,
+	omitModule?: "executor-base-configuration.mjs" | "fixture-sibling.mjs",
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "worker-startup-fixture-"));
 	try {
@@ -133,7 +133,7 @@ function loadRenderedWorker(
 		);
 		assert.ok(secret);
 		for (const [name, value] of Object.entries(secret.data)) {
-			if (omitBase && name === "executor-base-configuration.mjs") continue;
+			if (name === omitModule) continue;
 			assert.equal(typeof value, "string");
 			if (typeof value === "string")
 				writeFileSync(join(dir, name), Buffer.from(value, "base64"), {
@@ -185,7 +185,13 @@ try {
 	}));
 	process.exit(0);
 } catch (error) {
-	console.log(JSON.stringify({ code: error.code ?? error.message }));
+	const code = error.code ?? error.message;
+	console.log(JSON.stringify({
+		code,
+		...(code === "ERR_MODULE_NOT_FOUND" && {
+			missingBaseModule: error.url === new URL("./executor-base-configuration.mjs", import.meta.url).href,
+		}),
+	}));
 	process.exit(1);
 }
 `,
@@ -229,10 +235,23 @@ test("rendered Worker rejects a missing or preexisting approval authority", () =
 });
 
 test("the rendered Worker wrapper requires its actual base module before startup", () => {
-	assert.deepEqual(loadRenderedWorker(approvals, undefined, true), {
-		status: 1,
-		output: { code: "ERR_MODULE_NOT_FOUND" },
-	});
+	assert.deepEqual(
+		loadRenderedWorker(approvals, undefined, "executor-base-configuration.mjs"),
+		{
+			status: 1,
+			output: { code: "ERR_MODULE_NOT_FOUND", missingBaseModule: true },
+		},
+	);
+});
+
+test("the rendered Worker distinguishes another missing relative import from its base module", () => {
+	assert.deepEqual(
+		loadRenderedWorker(approvals, undefined, "fixture-sibling.mjs"),
+		{
+			status: 1,
+			output: { code: "ERR_MODULE_NOT_FOUND", missingBaseModule: false },
+		},
+	);
 });
 
 for (const scenario of ["closed", "open", "missing-base"] as const) {
