@@ -27,6 +27,21 @@ function refused(result, code) {
 
 const cache = (f, env) =>
 	f.runReadOnly("template-preflight-cache-status.ts", ["--cache-status"], env);
+const mount = (f, env) =>
+	f.runReadOnly(
+		"template-preflight-verify.ts",
+		["--verify-capacity-mount"],
+		env,
+	);
+const live = (f, output, env) =>
+	f.runReadOnly(
+		"template-preflight-verify.ts",
+		["--verify-live", "--ordinary-readback-input", output],
+		{
+			AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY: join(f.root, "readback.ts"),
+			...env,
+		},
+	);
 const ready = (f) => {
 	assert.equal(succeeded(f.run()).status, "adopted");
 	assert.equal(f.jobs().length, 4);
@@ -193,6 +208,123 @@ test("live verification keeps the original readback criteria and rechecks dispat
 		"\n// fixture drift\n",
 	);
 	refused(verify(), "template-preflight: PREFLIGHT_PROTECTED_TOOL_DRIFT");
+	assert.equal(existsSync(output), false);
+	assert.equal(f.jobs().length, 4);
+});
+
+for (const [lane, file, verification] of [
+	["dispatch", "deploy/ack/template-capacity-policy.ts", "mount"],
+	["app", "deploy/ack/workload-capacity.ts", "mount"],
+	["dispatch", "deploy/ack/template-capacity-policy.ts", "live"],
+	["app", "deploy/ack/workload-capacity.ts", "cache"],
+]) {
+	test(`${verification} rejects ${lane} drift during production input selection`, (t) => {
+		const f = productionPreflightFixture(t, {
+			releaseScoped: verification === "cache",
+		});
+		const dependency = join(f[lane], file);
+		const before = readFileSync(dependency);
+		const output = join(f.root, "readback.json");
+		const options = {
+			AGENT_INFRA_KUBECONFIG: undefined,
+			AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE: undefined,
+		};
+		const normal = mount(f, options);
+		assert.equal(normal.status, 0, normal.stderr);
+		assert.deepEqual(f.commands(), []);
+		if (verification === "cache") {
+			ready(f);
+			assert.equal(succeeded(cache(f)).current, true);
+		}
+		const commands = f.commands();
+		const jobs = f.jobs();
+		appendFileSync(
+			join(f.deployment, "scripts/image-registry.mjs"),
+			`\nimport { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(dependency)}, "\\n// fixture drift\\n");\n`,
+		);
+		const result =
+			verification === "mount"
+				? mount(f, options)
+				: verification === "live"
+					? live(f, output)
+					: cache(f);
+		assert.notDeepEqual(readFileSync(dependency), before);
+		const sourceCode =
+			lane === "dispatch"
+				? "PREFLIGHT_PROTECTED_TOOL_DRIFT"
+				: "PREFLIGHT_SOURCE_INVALID";
+		refused(
+			result,
+			verification === "cache"
+				? "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE"
+				: "template-preflight: " + sourceCode,
+		);
+		assert.deepEqual(f.commands(), commands);
+		assert.deepEqual(f.jobs(), jobs);
+		assert.equal(existsSync(output), false);
+	});
+}
+
+test("SDK mount refuses dispatch drift during ledger read before using archive evidence", (t) => {
+	const f = productionPreflightFixture(t, {
+		layout: "dual",
+		historical: true,
+		oldRelease: false,
+	});
+	const dependency = join(f.dispatch, "deploy/ack/template-capacity-policy.ts");
+	const before = readFileSync(dependency);
+	const replacement = join(f.root, "change-during-ledger.mjs");
+	f.save(
+		replacement,
+		`
+import subprocess from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const call = subprocess.execFileSync;
+subprocess.execFileSync = (program, args, ...rest) => {
+  const result = call(program, args, ...rest);
+  if (program === "kubectl" && args.includes("production-preflight-results"))
+    appendFileSync(${JSON.stringify(dependency)}, "\\n// fixture drift\\n");
+  return result;
+};
+syncBuiltinESMExports();
+`,
+	);
+	const result = mount(f, { NODE_OPTIONS: "--import=" + replacement });
+	assert.notDeepEqual(readFileSync(dependency), before);
+	refused(result, "template-preflight: PREFLIGHT_PROTECTED_TOOL_DRIFT");
+	assert.deepEqual(f.commands(), [
+		"-n agent-infra-deployer get secret production-preflight-results -o json",
+	]);
+	assert.deepEqual(f.jobs(), []);
+});
+
+test("live verification refuses drift during profile read without publishing the declaration", (t) => {
+	const f = productionPreflightFixture(t, { releaseScoped: true });
+	ready(f);
+	const dependency = join(f.dispatch, "deploy/ack/template-capacity-policy.ts");
+	const before = readFileSync(dependency);
+	const profiles = join(f.archive, "worker/execution-capacity-profiles.json");
+	const output = join(f.root, "readback.json");
+	const replacement = join(f.root, "change-during-read.mjs");
+	f.save(
+		replacement,
+		`
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const result = read(file, ...args);
+  if (file === ${JSON.stringify(profiles)})
+    fs.appendFileSync(${JSON.stringify(dependency)}, "\\n// fixture drift\\n");
+  return result;
+};
+syncBuiltinESMExports();
+`,
+	);
+	const result = live(f, output, { NODE_OPTIONS: "--import=" + replacement });
+	assert.notDeepEqual(readFileSync(dependency), before);
+	refused(result, "template-preflight: PREFLIGHT_PROTECTED_TOOL_DRIFT");
 	assert.equal(existsSync(output), false);
 	assert.equal(f.jobs().length, 4);
 });

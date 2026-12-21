@@ -154,10 +154,18 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	if (!isAbsolute(worktree) || !shaPattern.test(toolsSha) || git(worktree, "rev-parse", "HEAD") !== toolsSha ||
 		git(worktree, "status", "--porcelain", "--untracked-files=all") ||
 		!existsSync(join(worktree, "packages", "model-catalog", "dist", "index.mjs"))) fail();
-	if (capacityDispatch) {
-		try { verifyProductionPreflightApp(worktree, toolsSha, process.env.AGENT_INFRA_SOURCE_WORKTREE); }
-		catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
-	}
+	const verifyApp = () => {
+		try {
+			const selected = deployment.deploymentTools(environment, sourceSha);
+			if (selected.worktree !== worktree || selected.toolsSha !== toolsSha) throw new Error();
+			verifyProductionPreflightApp(worktree, toolsSha, process.env.AGENT_INFRA_SOURCE_WORKTREE);
+		} catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
+	};
+	const verifyCapacitySource = capacityDispatch && (() => {
+		capacityDispatch.verifyCurrent();
+		verifyApp();
+	});
+	verifyCapacitySource?.();
 	if (templatesManifest.commitSha !== sourceSha || !installation.namespaceUid || !installation.installationId ||
 		!lane.cluster.kubeSystemUid || !namespace || capacity.schemaVersion !== 1) fail();
 	const context = { sourceCommit: sourceSha, clusterUid: lane.cluster.kubeSystemUid, namespace,
@@ -274,9 +282,10 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		current = current.map(target => target.binding.templateId === "codex" ? sdkPlan!.current : target);
 		retained = [...retained.filter(({ binding }) => binding.templateId !== "codex" || binding.transport !== "paseo-sdk-pod"), ...sdkPlan.retained];
 	}
-	return { sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids,
+	verifyCapacitySource?.();
+	return { sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids, worktree,
 		executorFile, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools,
-		validateCapacityBindings, verifyCapacitySource: capacityDispatch?.verifyCurrent, workerBindings, current, retained };
+		validateCapacityBindings, verifyCapacitySource, workerBindings, current, retained };
 }
 
 export type CacheInputs = Awaited<ReturnType<typeof readCacheInputs>>;

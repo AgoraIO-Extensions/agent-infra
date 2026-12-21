@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { parseAllDocuments } from "yaml";
@@ -22,13 +22,14 @@ type Mode = "mount" | "live";
 const mountInvalid = "PREFLIGHT_CAPACITY_MOUNT_INPUT_INVALID";
 const inputInvalid = "TEMPLATE_PREFLIGHT_INPUT_INVALID";
 const sourceInvalid = "PREFLIGHT_SOURCE_INVALID";
+const toolDrift = "PREFLIGHT_PROTECTED_TOOL_DRIFT";
 const kubeconfigInvalid = "PREFLIGHT_KUBECONFIG_INVALID";
 const ordinaryUnavailable = "DEPLOY_ORDINARY_READBACK_UNAVAILABLE";
 const publicFailures = new Set([
 	inputInvalid, mountInvalid, sourceInvalid, kubeconfigInvalid, ordinaryUnavailable,
 	"PREFLIGHT_CAPACITY_DECLARATION_INVALID", "PREFLIGHT_INSTALLATION_INVALID", "PREFLIGHT_RELEASE_SOURCE_MISMATCH",
 	"PREFLIGHT_NAMESPACE_READ_FAILED", "PREFLIGHT_CLUSTER_MISMATCH", "PREFLIGHT_NAMESPACE_MISMATCH",
-	"PREFLIGHT_APP_CAPACITY_UNSUPPORTED", "PREFLIGHT_PROTECTED_TOOL_DRIFT",
+	"PREFLIGHT_APP_CAPACITY_UNSUPPORTED", toolDrift,
 	"SESSION_RECOVERY_EXECUTOR_UNAVAILABLE", "SESSION_RECOVERY_MEASUREMENT_UNAVAILABLE",
 	"RETAINED_SDK_CAPACITY_INPUT_DRIFT", "RETAINED_SDK_CAPACITY_MISSING",
 	"RETAINED_SDK_CAPACITY_MOUNT_DRIFT", "RETAINED_SDK_CAPACITY_AMBIGUOUS",
@@ -56,6 +57,11 @@ function snapshot(path: string) {
 }
 
 async function verifyAppSource(root: string, environment: string, inputs: CacheInputs) {
+	const { verifyCapacitySource } = inputs;
+	if (verifyCapacitySource) return { worktree: inputs.worktree, check(source: string) {
+		requireValue(source === inputs.sourceSha, sourceInvalid);
+		verifyCapacitySource();
+	} };
 	const { deploymentTools }: { deploymentTools(env: string, source: string): Selected } =
 		await import(pathToFileURL(join(root, "scripts", "deployment-release.mjs")).href);
 	const { worktree, toolsSha } = deploymentTools(environment, inputs.sourceSha);
@@ -69,7 +75,6 @@ async function verifyAppSource(root: string, environment: string, inputs: CacheI
 			lstatSync(join(worktree, "packages/model-catalog/dist/index.mjs")).isFile(), sourceInvalid);
 	};
 	return { worktree, async check(source: string) {
-		inputs.verifyCapacitySource?.();
 		try {
 			check(source);
 			// The earlier cache selection must have opened the very same App module.
@@ -77,7 +82,6 @@ async function verifyAppSource(root: string, environment: string, inputs: CacheI
 			requireValue(selected === inputs.capacityTools, sourceInvalid);
 			check(source);
 		} catch { throw new Error(sourceInvalid); }
-		inputs.verifyCapacitySource?.();
 	} };
 }
 
@@ -136,6 +140,7 @@ async function verifyMount(inputs: CacheInputs, mode: Mode, manifest: string | u
 		if (protectedApply) requireValue(isAbsolute(proofFile), mountInvalid);
 		if (protectedApply || process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE !== undefined) checkedKubeconfig();
 		const ledger = await readCacheLedger(inputs, { requireAdoption: true });
+		inputs.verifyCapacitySource?.();
 		requireValue(!protectedApply || ledger, mountInvalid);
 		const protection: MountSelection["protection"] = protectedApply && ledger
 			? { kind: "protected-apply", sourceSha: inputs.sourceSha, ledger }
@@ -148,6 +153,7 @@ async function verifyMount(inputs: CacheInputs, mode: Mode, manifest: string | u
 		requireValue(moduleFile, mountInvalid);
 		const implementation: { verifyTemplatePreflightMount: typeof verifyTemplatePreflightMount } =
 			await import(pathToFileURL(moduleFile).href);
+		inputs.verifyCapacitySource?.();
 		requireValue(typeof implementation.verifyTemplatePreflightMount === "function", mountInvalid);
 		implementation.verifyTemplatePreflightMount({
 			kind: "sdk", sourceSha: inputs.sourceSha, plan: inputs.sdkPlan, manifest, protection, mode: selectedMode,
@@ -161,7 +167,7 @@ async function verifyMount(inputs: CacheInputs, mode: Mode, manifest: string | u
 		});
 	} catch (error) {
 		const code = error instanceof Error ? error.message : "";
-		throw new Error(sdkFailures.test(code) ? code : mountInvalid);
+		throw new Error(sdkFailures.test(code) || code === sourceInvalid || code === toolDrift ? code : mountInvalid);
 	}
 }
 
@@ -175,15 +181,23 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 	if (mode === "mount") {
 		await source.check(inputs.sourceSha);
 		render?.check();
-		return verifyMount(inputs, mode, render?.contents, selected);
+		await verifyMount(inputs, mode, render?.contents, selected);
+		inputs.verifyCapacitySource?.();
+		return;
 	}
 
 	const kubeconfig = checkedKubeconfig();
 	const kubectl = readOnlyKubectl(kubeconfig);
 	const context = await checkTemplatePreflightTarget({
 		context: inputs.context, capacity: inputs.capacity, templatesManifest: inputs.templatesManifest, kubeconfig,
-		readNamespace: name => JSON.parse(kubectl("get", "namespace", name, "-o", "json")),
+		readNamespace: name => {
+			inputs.verifyCapacitySource?.();
+			return JSON.parse(kubectl("get", "namespace", name, "-o", "json"));
+		},
 		verifySource: source.check,
+	}).catch(error => {
+		inputs.verifyCapacitySource?.();
+		throw error;
 	});
 	const required = environment === "prod" && (process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" ||
 		Boolean(process.env.AGENT_INFRA_ORDINARY_READBACK_VERIFY_ENTRY));
@@ -197,11 +211,14 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 			await import(pathToFileURL(join(root, "scripts", "template-placement.mjs")).href);
 		const placement = await templatePlacement(source.worktree);
 		requireValue(typeof placement?.codexAcsPlacementV1 === "function", "PREFLIGHT_LIVE_WORKER_UNAVAILABLE");
-		workerReadback = { kubectl, workloadResourceConfigurationHashV1, compute: inputs.compute,
+		workerReadback = { kubectl: (...args) => {
+			inputs.verifyCapacitySource?.();
+			return kubectl(...args);
+		}, workloadResourceConfigurationHashV1, compute: inputs.compute,
 			codexAcsPlacementV1: placement.codexAcsPlacementV1 };
 	}
 
-	await verifyTemplatePreflightLive({
+	const verify = (declaration: string | undefined, report: (line: string) => void) => verifyTemplatePreflightLive({
 		namespace: context.namespace, capacity: inputs.capacity as Live["capacity"],
 		sessionRuntimePlacement: inputs.policy.sessionRuntimePlacement, plan,
 		verifyMount: async () => {
@@ -216,9 +233,39 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 			requireValue(file.schemaVersion === 1 && Array.isArray(file.profiles), "PREFLIGHT_LIVE_PROFILES_UNAVAILABLE");
 			return file.profiles;
 		},
-		ordinaryReadback: { required, output, manifest: render?.contents },
-		workerReadback, report: console.log,
+		ordinaryReadback: { required, output: declaration, manifest: render?.contents },
+		workerReadback, report,
 	});
+	if (!inputs.verifyCapacitySource) return verify(output, console.log);
+
+	// Publish the declaration and diagnostics only after the last source check.
+	const reports: string[] = [];
+	let directory: string | undefined;
+	try {
+		let pending: string | undefined;
+		if (output !== undefined) {
+			try {
+				requireValue(!/[\r\n\0]/u.test(output), ordinaryUnavailable);
+				directory = mkdtempSync(join(dirname(output), ".preflight-verify-"));
+				pending = join(directory, "declaration.json");
+			} catch { throw new Error(ordinaryUnavailable); }
+		}
+		inputs.verifyCapacitySource();
+		try { await verify(pending, line => { reports.push(line); }); }
+		catch (error) {
+			inputs.verifyCapacitySource();
+			throw error;
+		}
+		inputs.verifyCapacitySource();
+		render?.check();
+		if (pending !== undefined && output !== undefined) {
+			try { linkSync(pending, output); }
+			catch { throw new Error(ordinaryUnavailable); }
+		}
+		for (const line of reports) console.log(line);
+	} finally {
+		if (directory) rmSync(directory, { recursive: true, force: true });
+	}
 }
 
 /** Read-only subcommands also accept a deployment root chosen by the protected caller. */
