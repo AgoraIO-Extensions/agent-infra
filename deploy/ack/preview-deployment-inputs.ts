@@ -310,7 +310,7 @@ function privateMainFailure(error: unknown): PreviewInputReason {
 	if (failure.status !== 128) return "PRIVATE_MAIN_READ_UNKNOWN";
 	const stderr = Buffer.isBuffer(failure.stderr) ? failure.stderr.toString("utf8") : "";
 	if (/^Host key verification failed\.?$/mu.test(stderr)) return "PRIVATE_MAIN_HOST_VERIFICATION_FAILED";
-	if (/^ssh: (?:Could not resolve hostname [^\r\n]+|connect to host \S+ port \d+: (?:Connection refused|Connection timed out|No route to host|Network is unreachable))$/mu.test(stderr))
+	if (/^ssh: (?:Could not resolve hostname [^\r\n]+|connect to host \S+ port \d+: (?:Connection refused|Connection reset by peer|Connection timed out|Operation timed out|No route to host|Network is unreachable))$/mu.test(stderr))
 		return "PRIVATE_MAIN_CONNECTION_FAILED";
 	if (/^(?:\S+@\S+: Permission denied \([a-z,]+\)\.|ERROR: Repository not found\.|remote: The requested repository either does not exist or you do not have access\.)$/mu.test(stderr))
 		return "PRIVATE_MAIN_ACCESS_DENIED";

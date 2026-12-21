@@ -1149,6 +1149,68 @@ process.exitCode = ${status};
 	}
 });
 
+test("p3 source check and namespace preparation classify only explicit SSH connection failures", (t) => {
+	const f = p3SourceCheck(t);
+	const git = join(f.dir, "fake-bin", "git");
+	rmSync(git);
+	symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), git);
+	const ssh = join(f.dir, "fake-bin", "ssh");
+	const sshLog = join(f.dir, "ssh-log");
+	for (const [stderr, reason, outcome] of [
+		[
+			"ssh: connect to host hidden.invalid port 22: Connection reset by peer",
+			"PRIVATE_MAIN_CONNECTION_FAILED",
+			"",
+		],
+		[
+			"ssh: connect to host hidden.invalid port 22: Operation timed out",
+			"PRIVATE_MAIN_CONNECTION_FAILED",
+			"",
+		],
+		[
+			"ssh: connect to host hidden.invalid port 22: Operation timed out or connection was denied",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+		[
+			"Connection reset by peer",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+	]) {
+		writeFileSync(
+			ssh,
+			`#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(sshLog)}, "ssh\\n");
+console.error(${JSON.stringify(stderr)});
+process.exit(255);
+`,
+			{ mode: 0o700 },
+		);
+		for (const [command, read, prefix, args] of [
+			[
+				"check-input-source",
+				"check",
+				"PREVIEW_INPUT_SOURCE_CHECK_FAILED",
+				["check-input-source"],
+			],
+			["prepare-namespace", "initial", "PREVIEW_INPUT_PUBLICATION_FAILED", []],
+		]) {
+			assertCliFailure(
+				f.invoke({ command }, {}, args),
+				`${prefix} stage=private_git reason=${reason} read=${read}${outcome}`,
+			);
+			assert.equal(readFileSync(sshLog, "utf8"), "ssh\n");
+			assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+			assert.equal(existsSync(f.output), false);
+			assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+			f.assertClean();
+			rmSync(sshLog);
+			rmSync(f.reads);
+		}
+	}
+});
+
 test("p3 source check attributes a native execution timeout and does not retry", (t) => {
 	const f = p3SourceCheck(t);
 	writeFileSync(
