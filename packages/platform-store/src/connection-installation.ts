@@ -9,10 +9,13 @@ import {
 	ConnectionInstallationCallbackV1Schema,
 	ConnectionInstallationCommandV1Schema,
 	type ConnectionInstallationReferenceV1,
+	PaseoStdioCandidateIdentityV1Schema,
 	type RuntimeOAuthConfigurationV1,
 	RuntimeOAuthConfigurationV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
+import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
+import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
 	type ConnectionConsumerRegistrationPolicyV1,
 	type ConnectionInstallationCommandDrainStoreV1,
@@ -21,6 +24,7 @@ import {
 	type ConnectionInstallationSavedV1,
 	type ConnectionInstallationStoreV1,
 	type ConnectionInstallationTransactionV1,
+	type ConnectionManualInstallationSavedV1,
 	captureConnectionConsumerRegistrationPolicyV1,
 	connectionInstallationCallbackLeaseMs,
 	isAgentAccessAllowedV1,
@@ -47,6 +51,7 @@ import {
 	requestConnectionManualInstallationStatusV1,
 } from "./connection-manual-installations.js";
 import postgres from "./observed-postgres.js";
+import { paseoStdioSessionBindingMatchesV1 } from "./preview-candidate-admission.js";
 import {
 	connectionInstallationAuthorizations as authorizations,
 	connectionInstallationCommands as commands,
@@ -446,6 +451,122 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 			);
 			return rows.length > 0;
 		};
+		// A selected candidate cannot fall back to the ordinary receiver decision when
+		// either half of its allocation/prepare evidence is absent or inconsistent.
+		const isManualStdioReceiver = async (
+			record: ConnectionManualInstallationSavedV1,
+		) => {
+			const { reference, principal, preparation } = record;
+			const [source] = await tx.execute<{
+				policy: {
+					namespace?: string;
+					configurationRevision?: number;
+					workloadRevision?: number;
+					imageDigest?: string;
+				} | null;
+				requires_receiver_evidence: boolean;
+				pod_in_p3: boolean | null;
+				audits: {
+					agentId: string;
+					actorId: string;
+					details: {
+						sandboxId?: string;
+						sessionGeneration?: number;
+						paseoStdioCandidate?: unknown;
+					} | null;
+				}[];
+				preparations: {
+					status: string;
+					payload: {
+						schemaVersion?: number;
+						conversationId?: string;
+						sessionGeneration?: number;
+						deployment?: unknown;
+						modelProjection?: unknown;
+					} | null;
+				}[];
+				checked_at: number;
+			}>(sql`
+				select s.resource_policy as policy,
+					(exists (select 1 from platform.conversation_audit_events a
+						where a.conversation_id=s.conversation_id and a.action='conversation.sandbox.allocated'
+							and a.details ? 'paseoStdioCandidate')
+					or exists (select 1 from platform.outbox_items o
+						where o.scope_type='conversation' and o.scope_id=s.conversation_id
+							and o.operation='conversation.sandbox.reconcile.v1'
+							and (o.payload #> '{modelProjection,standardTemplateBinding,paseoStdioCandidate}' is not null
+								or o.payload #> '{lifecycle,source,modelProjection,standardTemplateBinding,paseoStdioCandidate}' is not null
+								or (o.payload->'sessionGeneration'=to_jsonb(s.session_generation)
+									and (o.payload #> '{modelProjection,standardTemplateBinding,claudePaseoScope}' is not null
+										or (o.payload #>> '{modelProjection,standardTemplateBinding,driver}'='claude'
+											and o.payload #>> '{modelProjection,standardTemplateBinding,transport}'='paseo-sdk-pod')))))) as requires_receiver_evidence,
+					s.resource_observation->'resources' @> jsonb_build_array(jsonb_build_object(
+						'kind','Pod','namespace','agent-infra-preview-p3','uid',${preparation.podUid}::text)) as pod_in_p3,
+					array(select jsonb_build_object('agentId',a.agent_id,'actorId',a.actor_id,'details',a.details)
+						from platform.conversation_audit_events a
+						where a.conversation_id=s.conversation_id and a.action='conversation.sandbox.allocated' limit 2) as audits,
+					array(select jsonb_build_object('status',o.status,'payload',o.payload)
+						from platform.outbox_items o where o.scope_type='conversation' and o.scope_id=s.conversation_id
+							and o.operation='conversation.sandbox.reconcile.v1'
+							and o.payload->'sessionGeneration'=to_jsonb(s.session_generation) limit 2) as preparations,
+					floor(extract(epoch from clock_timestamp()) * 1000)::double precision as checked_at
+				from platform.session_sandbox_allocations s
+				where s.sandbox_id=${preparation.sandboxId} and s.conversation_id=${reference.conversationId}
+					and s.actor_id=${principal.id} and s.agent_id=${reference.agentId}
+					and s.session_generation=${reference.sessionGeneration}
+			`);
+			if (source && !source.requires_receiver_evidence) return false;
+			const unsupported = () =>
+				new ConnectionInstallationErrorV1("unsupported_session");
+			if (source?.audits.length !== 1 || source.preparations.length !== 1)
+				throw unsupported();
+			const [audit] = source.audits;
+			const [prepared] = source.preparations;
+			const candidate = PaseoStdioCandidateIdentityV1Schema.safeParse(
+				audit?.details?.paseoStdioCandidate,
+			);
+			const payload = prepared?.payload;
+			if (
+				!candidate.success ||
+				!candidate.data.sourceCommit ||
+				candidate.data.validUntil <= source.checked_at ||
+				audit?.agentId !== reference.agentId ||
+				audit.actorId !== principal.id ||
+				audit.details?.sandboxId !== preparation.sandboxId ||
+				audit.details.sessionGeneration !== reference.sessionGeneration ||
+				prepared?.status !== "succeeded" ||
+				payload?.schemaVersion !== 1 ||
+				payload.conversationId !== reference.conversationId ||
+				payload.sessionGeneration !== reference.sessionGeneration ||
+				source.policy?.namespace !== "agent-infra-preview-p3" ||
+				source.pod_in_p3 !== true
+			)
+				throw unsupported();
+			try {
+				const deployment = validateAgentWorkloadDesiredV1(payload.deployment);
+				const projection = validateRuntimeModelProjectionV4(
+					payload.modelProjection,
+				);
+				if (
+					deployment.agentId === reference.agentId &&
+					deployment.desiredState === "running" &&
+					deployment.runtimeManifest.interactionMode === "platform-adapter" &&
+					deployment.configRevision === source.policy.configurationRevision &&
+					deployment.workloadRevision === source.policy.workloadRevision &&
+					deployment.imageDigest === source.policy.imageDigest &&
+					projection.agentId === reference.agentId &&
+					projection.configurationRevision ===
+						source.policy.configurationRevision &&
+					projection.standardTemplateBinding.imageDigest ===
+						source.policy.imageDigest &&
+					paseoStdioSessionBindingMatchesV1(candidate.data, projection)
+				)
+					return true;
+			} catch {
+				// Unreadable or invalid persisted deployment/projection cannot admit a receiver.
+			}
+			throw unsupported();
+		};
 		const requireInstallationReceiver = async (
 			reference: ConnectionInstallationReferenceV1,
 		) => {
@@ -518,7 +639,8 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 							>[1],
 							key: string,
 						) => {
-							await requireInstallationReceiver(record.reference);
+							if (!(await isManualStdioReceiver(record)))
+								await requireInstallationReceiver(record.reference);
 							return createConnectionManualInstallationV1(
 								tx,
 								manualPolicy,
