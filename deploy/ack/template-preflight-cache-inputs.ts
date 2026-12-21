@@ -151,14 +151,17 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const imageDirectory = productionImages ? productionImages.imageDirectory : deployment.imageConfigurationDirectory(secrets, sourceSha);
 	const templatesManifest = deployment.releaseManifest(root, "templates-amd64");
 	const { worktree, toolsSha } = deployment.deploymentTools(environment, sourceSha);
-	if (!isAbsolute(worktree) || !shaPattern.test(toolsSha) || git(worktree, "rev-parse", "HEAD") !== toolsSha ||
+	const catalog = join(worktree, "packages/model-catalog/dist/index.mjs");
+	if (!capacityDispatch && (!isAbsolute(worktree) || !shaPattern.test(toolsSha) || git(worktree, "rev-parse", "HEAD") !== toolsSha ||
 		git(worktree, "status", "--porcelain", "--untracked-files=all") ||
-		!existsSync(join(worktree, "packages", "model-catalog", "dist", "index.mjs"))) fail();
+		!existsSync(catalog))) fail();
 	const verifyApp = () => {
 		try {
 			const selected = deployment.deploymentTools(environment, sourceSha);
 			if (selected.worktree !== worktree || selected.toolsSha !== toolsSha) throw new Error();
 			verifyProductionPreflightApp(worktree, toolsSha, process.env.AGENT_INFRA_SOURCE_WORKTREE);
+			// The App's built catalog is ignored by Git. Check it at each protected source boundary.
+			if (!lstatSync(catalog).isFile()) throw new Error();
 		} catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
 	};
 	const verifyCapacitySource = capacityDispatch && (() => {

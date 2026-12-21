@@ -3,8 +3,13 @@ import { execFileSync } from "node:child_process";
 import {
 	appendFileSync,
 	existsSync,
+	mkdirSync,
+	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
+	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -327,4 +332,94 @@ syncBuiltinESMExports();
 	refused(result, "template-preflight: PREFLIGHT_PROTECTED_TOOL_DRIFT");
 	assert.equal(existsSync(output), false);
 	assert.equal(f.jobs().length, 4);
+});
+
+test("protected live verification requires the ignored built App catalog to remain a regular file", async (t) => {
+	const f = productionPreflightFixture(t, { releaseScoped: true });
+	ready(f);
+	const catalog = "packages/model-catalog/dist/index.mjs";
+	const file = join(f.app, catalog);
+	const backup = file + ".saved";
+	const git = (...args) =>
+		execFileSync("git", ["-C", f.app, ...args], { encoding: "utf8" }).trim();
+	// Publication source stays fixed while the separately selected App checkout models an ignored build.
+	appendFileSync(join(f.app, ".gitignore"), "**/dist/\n");
+	git("rm", "--cached", catalog);
+	git("add", ".gitignore");
+	git(
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"-c",
+		"commit.gpgsign=false",
+		"commit",
+		"-qm",
+		"ignore build",
+	);
+	const selected = join(f.deployment, "scripts/deployment-release.mjs");
+	const originalSelection = readFileSync(selected, "utf8");
+	const selection = originalSelection.replace(
+		"worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha}",
+		`worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha: ${JSON.stringify(git("rev-parse", "HEAD"))}}`,
+	);
+	assert.notEqual(selection, originalSelection);
+	writeFileSync(selected, selection);
+	assert.equal(git("ls-files", catalog), "");
+	assert.equal(git("status", "--porcelain"), "");
+
+	const valid = join(f.root, "valid-readback.json");
+	const normal = live(f, valid);
+	assert.equal(normal.status, 0, normal.stderr);
+	assert.equal(JSON.parse(readFileSync(valid, "utf8")).profiles.length, 4);
+	assert.equal(statSync(valid).mode & 0o777, 0o600);
+	assert.equal(statSync(valid).nlink, 1);
+
+	const registry = join(f.deployment, "scripts/image-registry.mjs");
+	const originalRegistry = readFileSync(registry, "utf8");
+	for (const phase of ["before inputs", "during input selection"]) {
+		for (const replacement of ["missing", "directory", "symlink"]) {
+			await t.test(`${replacement} catalog ${phase}`, () => {
+				const output = join(f.root, "invalid-readback.json");
+				const commands = f.commands();
+				try {
+					if (phase === "before inputs") {
+						renameSync(file, backup);
+						if (replacement === "directory") mkdirSync(file);
+						if (replacement === "symlink") symlinkSync(backup, file);
+					} else {
+						const target = JSON.stringify(file);
+						const saved = JSON.stringify(backup);
+						appendFileSync(
+							registry,
+							`
+import { mkdirSync, renameSync, symlinkSync } from "node:fs";
+renameSync(${target}, ${saved});
+${replacement === "directory" ? `mkdirSync(${target});` : replacement === "symlink" ? `symlinkSync(${saved}, ${target});` : ""}
+`,
+						);
+					}
+					const result = live(f, output);
+					assert.equal(existsSync(backup), true);
+					assert.equal(git("status", "--porcelain"), "");
+					refused(result, "template-preflight: PREFLIGHT_SOURCE_INVALID");
+					assert.deepEqual(f.commands(), commands);
+					assert.equal(existsSync(output), false);
+					assert.deepEqual(
+						readdirSync(f.root).filter((name) =>
+							name.startsWith(".preflight-verify-"),
+						),
+						[],
+					);
+				} finally {
+					if (existsSync(backup)) {
+						rmSync(file, { recursive: true, force: true });
+						renameSync(backup, file);
+					}
+					writeFileSync(registry, originalRegistry);
+				}
+			});
+		}
+		assert.equal(f.jobs().length, 4);
+	}
 });
