@@ -10,7 +10,8 @@
 
 两个动作从选定部署根的 `environments/prod/lane.json` 读取 `kube-system` UID，并读取 `runners/` 下的 `cluster.yaml`、
 `values-ci-runner.yaml`、`ci-runner-image-cache.yaml` 和 `arc-chart-repository.txt`。仓库声明是原位普通文件，内容为单行
-无认证信息的规范 OCI 仓库地址，末尾恰好一个 LF。完整 `apply` 另读 `values-controller.yaml`、`values-runner.yaml` 和
+无认证信息的规范 OCI 仓库地址，末尾恰好一个 LF。路径段用小写字母和数字，段内可用单点、一个或两个下划线或连续连字符分隔。
+完整 `apply` 另读 `values-controller.yaml`、`values-runner.yaml` 和
 `deploy-runner-image.txt`。清单与 values 的原始文本送入安装步骤。部署 runner 镜像沿用旧命令只去除末尾 LF 的规则。
 
 准备阶段完成读入并复核路径、目录和文件身份。每次实际调用前后用同一选择复核，任一变化或取消都停止后续命令。

@@ -189,6 +189,30 @@ for (const action of ["ci-runners", "apply"]) {
 		);
 		assert.deepEqual(h.trace, []);
 	});
+
+	for (const component of ["-foo", "foo..bar", "bad_", "a___b"]) {
+		test(`${action} rejects OCI component ${component} before binding or commands`, async (t) => {
+			const h = fixture(t);
+			writeFileSync(
+				join(h.input.deploymentRoot, repository),
+				`${chartRepository}/${component}\n`,
+			);
+			let bindings = 0;
+			h.io.installation = () => {
+				bindings++;
+				return h.io;
+			};
+			await assert.rejects(
+				installRunnerScaleSetsFromDeployment(action, h.input, h.io),
+				{
+					message: "RUNNER_ARC_DEPLOYMENT_INPUT_INVALID",
+				},
+			);
+			assert.deepEqual(h.opened, [lane, repository]);
+			assert.equal(bindings, 0);
+			assert.deepEqual(h.trace, []);
+		});
+	}
 }
 
 test("full apply requires controller, runner and deployment image before the first command", async (t) => {

@@ -9,6 +9,8 @@ const changed = "RUNNER_ARC_DEPLOYMENT_INPUT_CHANGED";
 const interrupted = "RUNNER_ARC_INSTALL_INTERRUPTED";
 const failed = "RUNNER_ARC_INSTALL_FAILED";
 const repositoryPath = "runners/arc-chart-repository.txt";
+// OCI repository components as accepted by Helm's ORAS reference parser.
+const repositoryComponent = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/u;
 
 type HelmSelection = Parameters<typeof installationHelm>[0];
 type Installer = Parameters<typeof installRunnerScaleSets>[1];
@@ -42,6 +44,7 @@ function chartRepository(text: string) {
 	assert(!/\s/u.test(address) && /^oci:\/\/[a-z0-9.-]+(?::[1-9][0-9]*)?(?:\/[a-z0-9._-]+)+$/u.test(address));
 	const url = new URL(address);
 	assert(url.href === address && url.hostname.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(label)));
+	assert(url.pathname.slice(1).split("/").every(component => repositoryComponent.test(component)));
 	return address;
 }
 

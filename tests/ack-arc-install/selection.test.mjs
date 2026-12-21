@@ -32,7 +32,8 @@ const cache = "runners/ci-runner-image-cache.yaml";
 const controller = "runners/values-controller.yaml";
 const runner = "runners/values-runner.yaml";
 const image = "runners/deploy-runner-image.txt";
-const chartRepository = "oci://registry.fixture.invalid:5000/approved/charts";
+const chartRepository =
+	"oci://registry.fixture.invalid:5000/approved.charts/a__b/a--b";
 const uid = "fixture-kube-system";
 const address = "192.0.2.11";
 const ciImage = "images.fixture.invalid/ci@sha256:" + "8".repeat(64);
