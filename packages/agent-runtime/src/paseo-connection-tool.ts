@@ -38,27 +38,64 @@ function unavailable(): never {
 	throw new Error("RUNTIME_PASEO_CONNECTION_TOOL_UNAVAILABLE");
 }
 
-export async function runPaseoConnectionTool(
+async function withToolAdmission<T>(
+	execution: PaseoConnectionToolExecution,
+	signal: AbortSignal,
+	work: (admission: { assertCurrent(): void; block(): void }) => Promise<T>,
+): Promise<T> {
+	let blocked = false;
+	const block = () => {
+		if (blocked) return;
+		blocked = true;
+		execution.block();
+	};
+	const assertCurrent = () => {
+		signal.throwIfAborted();
+		if (blocked) unavailable();
+		execution.assertCurrent();
+	};
+	signal.addEventListener("abort", block, { once: true });
+	try {
+		if (signal.aborted) block();
+		assertCurrent();
+		return await work({ assertCurrent, block });
+	} finally {
+		signal.removeEventListener("abort", block);
+	}
+}
+
+export function runPaseoConnectionTool(
 	client: StandardMcpClient,
 	call: PaseoConnectionToolCall,
 	execution: PaseoConnectionToolExecution,
 	signal: AbortSignal,
+) {
+	return withToolAdmission(execution, signal, (admission) =>
+		callConnectionTool(client, call, execution, signal, admission),
+	);
+}
+
+async function callConnectionTool(
+	client: StandardMcpClient,
+	call: PaseoConnectionToolCall,
+	execution: PaseoConnectionToolExecution,
+	signal: AbortSignal,
+	{
+		assertCurrent: assertOriginal,
+		block,
+	}: { assertCurrent(): void; block(): void },
 ) {
 	const { binding, parentOperationRef } = execution;
 	const { name, arguments: args } = call;
 	let dispatch: Dispatch | undefined;
 	let startedAt: string | undefined;
 	let assertDispatchCurrent: (() => void) | undefined;
-	let blocked = false;
-	const assertOriginal = () => {
-		signal.throwIfAborted();
-		if (blocked) unavailable();
-		execution.assertCurrent();
-	};
-	const block = () => {
-		if (blocked) return;
-		blocked = true;
-		execution.block();
+	let pendingFact = Promise.resolve();
+	const record = (fact: ToolFact) => {
+		// The SDK can cancel its query before its fetch callback finishes
+		// writing intent or started. A terminal fact must follow that write.
+		pendingFact = pendingFact.then(() => execution.record(fact));
+		return pendingFact;
 	};
 	assertOriginal();
 	if (!client.validateArguments(name, args)) unavailable();
@@ -132,18 +169,19 @@ export async function runPaseoConnectionTool(
 				async prepare(request) {
 					assertOriginal();
 					dispatch = request;
-					await execution.record(fact("intent"));
+					await record(fact("intent"));
 				},
 				async started(request) {
 					assertOriginal();
 					startedAt = request.startedAt;
-					await execution.record(fact("started"));
+					await record(fact("started"));
 				},
 				async confirm(value) {
 					if (!dispatch) return;
 					const terminal = fact(value.phase, value.callRef);
-					await execution.record(terminal);
+					await record(terminal);
 					if (value.phase !== "unknown") {
+						assertOriginal();
 						await execution.awaitAck(terminal, signal);
 						assertOriginal();
 					}
@@ -151,7 +189,7 @@ export async function runPaseoConnectionTool(
 			},
 			signal,
 		);
-		if (blocked || result.phase === "unknown" || !dispatch) unavailable();
+		if (result.phase === "unknown" || !dispatch) unavailable();
 		assertOriginal();
 		return {
 			content: result.contentItems.map(({ text }) => ({
@@ -179,7 +217,7 @@ export type PaseoConnectionOptions = InstallationOptions & {
 	): Promise<PaseoConnectionToolExecution>;
 };
 
-/** Binds one admitted native stream to the Host's existing protected MCP client. */
+/** Start serving one admitted native stream and observe close and drain separately. */
 export function servePaseoConnection(
 	stream: Duplex,
 	options: PaseoConnectionOptions,
@@ -194,51 +232,50 @@ export function servePaseoConnection(
 		tools,
 		async call(request, signal) {
 			const execution = await options.claim(request, signal);
-			signal.throwIfAborted();
-			execution.assertCurrent();
-			const installation = await resolveConnectionForBridgeV1(
-				options,
-				execution.binding,
-				signal,
-			);
-			if (!("client" in installation)) {
-				signal.throwIfAborted();
-				execution.assertCurrent();
-				return {
-					content: [
-						{
-							type: "text",
-							text: JSON.stringify(
-								dynamicConnectionRefusalsV1[installation.refusal],
-							),
-						},
-					],
-					isError: true,
-				};
-			}
-			const { client } = installation;
-			let result: Awaited<ReturnType<typeof runPaseoConnectionTool>>;
-			try {
-				const declarations = client.toolDefinitions[0]?.tools.map(
-					({ name, description, inputSchema }) => ({
-						name,
-						description,
-						inputSchema,
-					}),
-				);
-				if (!isDeepStrictEqual(declarations, tools)) unavailable();
-				result = await runPaseoConnectionTool(
-					client,
-					request,
-					execution,
+			return withToolAdmission(execution, signal, async (admission) => {
+				const installation = await resolveConnectionForBridgeV1(
+					options,
+					execution.binding,
 					signal,
 				);
-			} finally {
-				await client.close();
-			}
-			signal.throwIfAborted();
-			execution.assertCurrent();
-			return result;
+				if (!("client" in installation)) {
+					admission.assertCurrent();
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									dynamicConnectionRefusalsV1[installation.refusal],
+								),
+							},
+						],
+						isError: true,
+					};
+				}
+				const { client } = installation;
+				let result: Awaited<ReturnType<typeof callConnectionTool>>;
+				try {
+					const declarations = client.toolDefinitions[0]?.tools.map(
+						({ name, description, inputSchema }) => ({
+							name,
+							description,
+							inputSchema,
+						}),
+					);
+					if (!isDeepStrictEqual(declarations, tools)) unavailable();
+					result = await callConnectionTool(
+						client,
+						request,
+						execution,
+						signal,
+						admission,
+					);
+				} finally {
+					await client.close();
+				}
+				admission.assertCurrent();
+				return result;
+			});
 		},
 	});
 }

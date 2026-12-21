@@ -75,7 +75,7 @@ test("serves only the approved catalog and delivers the confirmed result on the 
 	} finally {
 		stop.abort();
 		native.destroy();
-		await completed;
+		await completed.drained;
 	}
 });
 
@@ -113,12 +113,12 @@ test.each([
 		native.write(line(initialized) + line(list));
 		await responses.next();
 		native.write(bytes);
-		await completed;
+		await completed.drained;
 		expect(invoked).toEqual([]);
 	} finally {
 		stop.abort();
 		native.destroy();
-		await completed;
+		await completed.drained;
 	}
 });
 
@@ -146,7 +146,7 @@ test("drops a late reply when the original launch permit is revoked", async () =
 		native.write(line(initialized) + line(call));
 		const original = await received.promise;
 		stop.abort();
-		await completed;
+		await completed.closed;
 		expect(original.aborted).toBe(true);
 		release.resolve();
 		expect((await responses.next()).done).toBe(true);
@@ -154,6 +154,6 @@ test("drops a late reply when the original launch permit is revoked", async () =
 		stop.abort();
 		release.resolve();
 		native.destroy();
-		await completed;
+		await completed.drained;
 	}
 });

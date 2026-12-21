@@ -54,20 +54,22 @@ function unavailable(): never {
 
 /** Serve MCP on one stream already admitted by the Host's protected launch.
  * The tool callback must bind the frame to the original execution and await
- * confirmation before returning a response.
+ * confirmation before returning a response. Start serving synchronously so
+ * launcher admission does not wait for protocol traffic.
  */
-export async function servePaseoConnectionStdio(
+export function servePaseoConnectionStdio(
 	stream: Duplex,
 	options: ConnectionStdio,
 ) {
-	const done = Promise.withResolvers<void>();
+	const closed = Promise.withResolvers<void>();
+	const drained = Promise.withResolvers<void>();
 	const active = new AbortController();
 	const seen = new Set<string | number>();
 	const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 	const frame = Buffer.alloc(maximumFrameBytes);
 	let length = 0;
 	let state: "initialize" | "initialized" | "ready" = "initialize";
-	let calling = false;
+	let pendingCall: Promise<void> | undefined;
 	let frameTimer: ReturnType<typeof setTimeout> | undefined;
 	let operationTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -78,7 +80,9 @@ export async function servePaseoConnectionStdio(
 		clearTimeout(frameTimer);
 		options.signal.removeEventListener("abort", close);
 		stream.destroy();
-		done.resolve();
+		closed.resolve();
+		if (pendingCall) void pendingCall.then(() => drained.resolve());
+		else drained.resolve();
 	}
 
 	function respond(id: string | number, result: unknown) {
@@ -104,7 +108,8 @@ export async function servePaseoConnectionStdio(
 			return;
 		}
 		const id = rpcIdSchema.parse(request.data.id);
-		if (calling || seen.has(id) || seen.size >= maximumRequests) unavailable();
+		if (pendingCall || seen.has(id) || seen.size >= maximumRequests)
+			unavailable();
 		seen.add(id);
 		if (state === "initialize") {
 			const { params } = InitializeRequestSchema.parse(request.data);
@@ -137,9 +142,8 @@ export async function servePaseoConnectionStdio(
 			arguments: params.arguments ?? {},
 			...(params._meta && { metadata: params._meta }),
 		};
-		calling = true;
 		operationTimer = setTimeout(close, callTimeout);
-		void Promise.resolve()
+		pendingCall = Promise.resolve()
 			.then(() => {
 				active.signal.throwIfAborted();
 				return options.call(call, active.signal);
@@ -147,7 +151,7 @@ export async function servePaseoConnectionStdio(
 			.then((result) => {
 				respond(id, toolResultSchema.parse(result));
 				clearTimeout(operationTimer);
-				calling = false;
+				pendingCall = undefined;
 			})
 			.catch(close);
 	}
@@ -205,5 +209,9 @@ export async function servePaseoConnectionStdio(
 		operationTimer = setTimeout(close, handshakeTimeout);
 		stream.on("data", read);
 	}
-	return done.promise;
+	return {
+		closed: closed.promise,
+		// Settlement includes in-flight journal writes. It never reinstates admission.
+		drained: drained.promise,
+	};
 }
