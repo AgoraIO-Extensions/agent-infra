@@ -57,6 +57,13 @@ const fixture = {
 	jobDnsAddresses: ["8.13.0.1"],
 };
 
+const eciToleration = {
+	key: "virtual-kubelet.io/provider",
+	operator: "Equal",
+	value: "alibabacloud",
+	effect: "NoSchedule",
+};
+
 function render(
 	t,
 	config = fixture,
@@ -138,19 +145,7 @@ test("the isolated ARC controller and runners stay inside their registration nam
 	const scaleSet = docs.find((doc) => doc.kind === "AutoscalingRunnerSet");
 	assert.equal(controller.metadata.namespace, namespace);
 	assert.equal(scaleSet.metadata.namespace, namespace);
-	const eciToleration = {
-		key: "virtual-kubelet.io/provider",
-		operator: "Equal",
-		value: "alibabacloud",
-		effect: "NoSchedule",
-	};
-	const hookConfig = docs.find((doc) => doc.kind === "ConfigMap");
-	const hookTemplate = parseAllDocuments(hookConfig.data["pod.yaml"])[0].toJS();
-	for (const template of [
-		controller.spec.template,
-		scaleSet.spec.template,
-		hookTemplate,
-	]) {
+	for (const template of [controller.spec.template, scaleSet.spec.template]) {
 		assert.deepEqual(template.spec.tolerations, [eciToleration]);
 	}
 	assert.deepEqual(scaleSet.spec.listenerTemplate.spec.tolerations, [
@@ -304,11 +299,20 @@ test("only the hook identity gets the permissions checked by the no-volume hook"
 			":secrets:list",
 		].sort(),
 	);
+	const hookMount = runner.containers[0].volumeMounts.find(
+		({ mountPath }) =>
+			`${mountPath}/pod.yaml` === env.ACTIONS_RUNNER_CONTAINER_HOOK_TEMPLATE,
+	);
+	assert.ok(hookMount);
+	const hookVolume = runner.volumes.find(({ name }) => name === hookMount.name);
+	assert.ok(hookVolume?.configMap?.name);
 	const hookConfig = docs.find(
 		(doc) =>
 			doc.kind === "ConfigMap" &&
-			doc.metadata.name === runner.volumes[0].configMap.name,
+			doc.metadata.namespace === registration &&
+			doc.metadata.name === hookVolume.configMap.name,
 	);
+	assert.ok(hookConfig);
 	const template = parseAllDocuments(hookConfig.data["pod.yaml"])[0].toJS();
 	assert.equal(template.spec.automountServiceAccountToken, false);
 	assert.equal(template.spec.enableServiceLinks, false);
@@ -318,14 +322,7 @@ test("only the hook identity gets the permissions checked by the no-volume hook"
 		type: "virtual-kubelet",
 		"kubernetes.io/arch": "amd64",
 	});
-	assert.deepEqual(template.spec.tolerations, [
-		{
-			key: "virtual-kubelet.io/provider",
-			operator: "Equal",
-			value: "alibabacloud",
-			effect: "NoSchedule",
-		},
-	]);
+	assert.deepEqual(template.spec.tolerations, [eciToleration]);
 	assert.deepEqual(template.metadata.annotations, {
 		"k8s.aliyun.com/eci-auto-imc": "false",
 	});
