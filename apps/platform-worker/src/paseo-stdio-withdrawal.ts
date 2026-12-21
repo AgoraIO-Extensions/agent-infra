@@ -8,7 +8,10 @@ import type { readPaseoStdioWithdrawalSessionsV1 } from "@agent-infra/platform-s
 import { createProductionConversationRuntimeResolverV2 } from "./conversation-deployment.js";
 
 type ReadOriginals = (
-	input: Parameters<typeof readPaseoStdioWithdrawalSessionsV1>[0],
+	input: Omit<
+		Parameters<typeof readPaseoStdioWithdrawalSessionsV1>[0],
+		"databaseUrl"
+	>,
 ) => ReturnType<typeof readPaseoStdioWithdrawalSessionsV1>;
 
 const scopeSchema = PaseoStdioCandidateIdentityV1Schema.pick({
@@ -43,8 +46,7 @@ export async function verifyPaseoStdioWithdrawalHostsV1(
 		)
 			throw unavailable();
 
-		const read = () =>
-			input.readOriginals({ databaseUrl: workload.databaseUrl, target, scope });
+		const read = () => input.readOriginals({ target, scope });
 		const originals = await read();
 		signal.throwIfAborted();
 		const sha256 = createHash("sha256")

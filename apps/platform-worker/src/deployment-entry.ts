@@ -2091,7 +2091,11 @@ export async function verifyPaseoStdioWithdrawalV1(
 		signing,
 		serviceToken,
 		connectionInstallBootstrap: manualInstallationBootstrap,
-		readOriginals: readPaseoStdioWithdrawalSessionsV1,
+		readOriginals: (original) =>
+			readPaseoStdioWithdrawalSessionsV1({
+				...original,
+				databaseUrl: workload.databaseUrl,
+			}),
 	});
 }
 
