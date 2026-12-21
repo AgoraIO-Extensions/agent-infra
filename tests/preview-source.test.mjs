@@ -576,6 +576,63 @@ process.stdout.write(route.endsWith("/zip") ? fs.readFileSync(body) : JSON.strin
 	await t.test("accepts main itself", () => {
 		assert.equal(plan({ branch: "main", source_sha: main }).status, 0);
 	});
+	await t.test(
+		"p3 input source check reuses formal admission and hands off only the current dispatch binding",
+		() => {
+			const parent = {
+				GITHUB_WORKFLOW_REF: repository + "/" + parentPath + "@refs/heads/main",
+			};
+			const inputCheck = {
+				command: "check-input-source",
+				slot: "p3",
+				branch: "main",
+				source_sha: main,
+			};
+			const admitted = plan(inputCheck, parent);
+			assert.equal(admitted.status, 0, admitted.output);
+			assert.equal(admitted.receipt, false);
+			assert.equal(
+				admitted.published,
+				"source_check=" +
+					sha256(
+						JSON.stringify([
+							"71",
+							"1",
+							main,
+							"check-input-source",
+							"p3",
+							"main",
+							main,
+						]),
+					) +
+					"\n",
+			);
+			rejected(
+				plan(
+					{ ...inputCheck, branch: "feature/p1", source_sha: source },
+					parent,
+				),
+				"PREVIEW_SOURCE_NOT_ON_MAIN",
+			);
+			rejected(
+				plan({ ...inputCheck, branch: "stale" }, parent),
+				"PREVIEW_SOURCE_OUTSIDE_BRANCH",
+			);
+			for (const invalid of [
+				{ slot: "p2" },
+				{ replace: true },
+				{ parent_attempt: "1" },
+			]) {
+				const result = plan({ ...inputCheck, ...invalid }, parent);
+				rejected(result, "PREVIEW_INPUT_SOURCE_CHECK_DISPATCH_INVALID");
+				assert.equal(result.published, false);
+			}
+			rejected(
+				plan(inputCheck, { ...parent, GITHUB_RUN_ATTEMPT: "2" }),
+				"PREVIEW_INPUT_SOURCE_CHECK_DISPATCH_INVALID",
+			);
+		},
+	);
 	for (const [label, branch, sha, expected] of [
 		[
 			"branch behind dispatch main",

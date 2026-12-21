@@ -60,13 +60,17 @@ RUN chmod 0555 /opt/paseo /opt/paseo/stdio \
  && SOURCE_COMMIT="$SOURCE_COMMIT" node --input-type=module -e '\
   import {createHash} from "node:crypto"; \
   import {readFileSync, writeFileSync} from "node:fs"; \
-  import {verifyPaseoStdioRelay} from "/opt/paseo/stdio/verify.mjs"; \
+  import {verifyPaseoStdioRelay, verifyPaseoP3StdioRelay} from "/opt/paseo/stdio/verify.mjs"; \
   const directory = "/opt/paseo/stdio"; \
   const sourceRevision = process.env.SOURCE_COMMIT; \
   const sha256 = createHash("sha256").update(readFileSync(directory + "/relay.mjs")).digest("hex"); \
   const protectionSha256 = createHash("sha256").update(readFileSync(directory + "/protection.mjs")).digest("hex"); \
   writeFileSync(directory + "/build.json", JSON.stringify({schemaVersion:1, sourceRevision, sha256, protectionSha256}) + "\n", {mode:0o444}); \
-  await verifyPaseoStdioRelay(sourceRevision);'
+  const relaySha256 = createHash("sha256").update(readFileSync(directory + "/p3-relay.mjs")).digest("hex"); \
+  const launcherSha256 = createHash("sha256").update(readFileSync("/usr/bin/env")).digest("hex"); \
+  writeFileSync(directory + "/p3-build.json", JSON.stringify({schemaVersion:1, sourceRevision, relaySha256, launcherSha256, protectionSha256}) + "\n", {mode:0o444}); \
+  await verifyPaseoStdioRelay(sourceRevision); \
+  await verifyPaseoP3StdioRelay(sourceRevision);'
 
 FROM node:24-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS runtime
 ARG SOURCE_COMMIT=unknown

@@ -617,8 +617,10 @@ const DEPLOY_PLAN_OUTPUTS = Object.fromEntries([
 
 function validatePreviewDeployment(errors, preview, writer) {
   const guarded = DEPLOY_ADMISSION + " && github.ref_protected";
+  const sourceCheck = "inputs.command == 'check-input-source' && inputs.slot == 'p3'";
+  const namespaceSource = "(inputs.command == 'prepare-namespace' || (" + sourceCheck + "))";
   const preparedCommand = "(((inputs.command == 'deploy' || inputs.command == 'sample-browser-source') && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') || " +
-    "(inputs.command == 'prepare-namespace' && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') || " +
+    "(" + namespaceSource + " && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') || " +
     "((inputs.command == 'destroy' || inputs.command == 'accept' || inputs.command == 'cleanup-browser-source') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))";
   const enabled = "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), inputs.slot || 'p1')";
   const canWrite = "!cancelled() && " + guarded + " && " + enabled + " && ";
@@ -630,12 +632,12 @@ function validatePreviewDeployment(errors, preview, writer) {
   const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
-    command: {description: "Preview action", type: "choice", options: ["status", "prepare-namespace", "deploy", "sample-browser-source", "cleanup-browser-source", "accept", "destroy"], default: "status", required: true},
+    command: {description: "Preview action", type: "choice", options: ["status", "check-input-source", "prepare-namespace", "deploy", "sample-browser-source", "cleanup-browser-source", "accept", "destroy"], default: "status", required: true},
     original_sampling_attempt: {description: "Completed source sampling run/attempt for cleanup only", type: "string"},
     pi_checkpoint_sample_sha256: {description: "Approved p1 Pi checkpoint sample SHA-256 for a first accept attempt", type: "string"},
     browser_declaration: {description: "Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images", type: "string"},
-    branch: {description: "Repository branch for deploy or namespace preparation", type: "string"},
-    source_sha: {description: "Exact commit for deploy or namespace preparation", type: "string"},
+    branch: {description: "Repository branch for deploy, namespace preparation or p3 input source check", type: "string"},
+    source_sha: {description: "Exact commit for deploy, namespace preparation or p3 input source check", type: "string"},
     confirm_slot: {description: "Type the selected slot to confirm destruction", type: "string"},
     recovery_target: {description: "Empty first install recovery for deploy only (namespace UID/marker UID/resourceVersion)", type: "string"},
     replace: {description: "Clear the selected slot's data before deploying a different branch", type: "boolean", default: false},
@@ -650,12 +652,12 @@ function validatePreviewDeployment(errors, preview, writer) {
     Object.keys(jobs ?? {}).sort().join() !== "candidate,invalid_slot,namespace_source,precheck_browser_site,prepare,status,write" ||
     !isDeepStrictEqual(jobs?.write, {
       needs: ["prepare", "candidate", "namespace_source"], if: canWrite + preparedCommand,
-      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}", site_precheck: "${{ needs.prepare.outputs.site_precheck }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
-    }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}, site_precheck: {type: "string", required: true}}}}) ||
+      uses: "./.github/workflows/preview-writer.yml", with: {release: "${{ needs.prepare.outputs.release }}", site_precheck: "${{ needs.prepare.outputs.site_precheck }}", source_check: "${{ needs.namespace_source.outputs.source_check }}"}, secrets: "inherit", permissions: {...DEPLOY_JOB_PERMISSIONS, packages: "read"},
+    }) || !isDeepStrictEqual(writer?.on, {workflow_call: {inputs: {release: {type: "string", required: true}, site_precheck: {type: "string", required: true}, source_check: {type: "string"}}}}) ||
     !isDeepStrictEqual(writer?.permissions, {}) || Object.keys(writer?.jobs ?? {}).sort().join() !== "apply,cleanup_images,ensure_images,publish_inputs")
     errors.push("Preview status needs an independent read queue and writes to the same slot must share one queue");
   if (!isDeepStrictEqual(jobs?.invalid_slot, {
-    if: guarded + " && !" + enabled, "runs-on": "ubuntu-24.04", permissions: {},
+    if: guarded + " && (!" + enabled + " || (inputs.command == 'check-input-source' && inputs.slot != 'p3'))", "runs-on": "ubuntu-24.04", permissions: {},
     steps: [{name: "Reject invalid preview slot", run: "echo 'PREVIEW_SLOT_INVALID' >&2\nexit 1\n"}],
   })) errors.push("Preview rejects an invalid slot before starting a job with deployment credentials");
   if (!isDeepStrictEqual(jobs?.status, {
@@ -668,11 +670,11 @@ function validatePreviewDeployment(errors, preview, writer) {
     steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"}, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
   })) errors.push("Preview browser site must be checked read-only from trusted main before preview image writes");
   if (!isDeepStrictEqual(jobs?.namespace_source, {
-    if: guarded + " && " + enabled + " && inputs.command == 'prepare-namespace'", "runs-on": "ubuntu-24.04", "timeout-minutes": 10,
-    permissions: {contents: "read"}, steps: [
+    if: guarded + " && " + enabled + " && " + namespaceSource, "runs-on": "ubuntu-24.04", "timeout-minutes": 10,
+    permissions: {contents: "read"}, outputs: {source_check: "${{ steps.source.outputs.source_check }}"}, steps: [
       {uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", with: {ref: "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": false}},
       {uses: "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", with: {"node-version": 24, "package-manager-cache": false}},
-      {name: "Verify the namespace preparation source", run: "node deploy/ack/preview-source.ts plan"},
+      {name: "Verify the namespace preparation or p3 input check source", id: "source", run: "node deploy/ack/preview-source.ts plan"},
     ],
   })) errors.push("Preview namespace preparation requires admitted source on trusted main before protected writes");
   if (!isDeepStrictEqual(jobs?.prepare, {
@@ -695,8 +697,13 @@ function validatePreviewDeployment(errors, preview, writer) {
   if (!isDeepStrictEqual(writer?.jobs?.publish_inputs, {
     if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
-    steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"}, {name: "Publish selected preview inputs", id: "publish", env: {...oidcEnv, PREVIEW_SITE_PRECHECK: "${{ inputs.site_precheck }}"}, run: "exec node deploy/ack/preview-deployment-inputs.ts"}],
-  })) errors.push("Preview input publication requires the dedicated publisher identity and a verified deploy or confirmed destroy");
+    steps: [
+      TRUSTED_EXECUTOR_BOOTSTRAP,
+      {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"},
+      {name: "Publish selected preview inputs", if: "github.event.inputs.command != 'check-input-source'", id: "publish", env: {...oidcEnv, PREVIEW_SITE_PRECHECK: "${{ inputs.site_precheck }}"}, run: "exec node deploy/ack/preview-deployment-inputs.ts"},
+      {name: "Check the p3 private main reference", if: "github.event.inputs.command == 'check-input-source'", env: {...oidcEnv, EXECUTOR_SOURCE_SHA: "${{ github.sha }}", PREVIEW_INPUT_SOURCE_CHECK: "${{ inputs.source_check }}"}, run: "exec node deploy/ack/preview-deployment-inputs.ts check-input-source"},
+    ],
+  })) errors.push("Preview input publication and the p3 source check must use mutually exclusive steps under the protected publisher identity");
   const writerGuard = guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')";
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
   if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {

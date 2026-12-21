@@ -17,13 +17,12 @@ import { clearInterval, setInterval } from "node:timers";
 import type { LibraryHandle } from "koffi";
 import { areConnectedUnixStreamEnds } from "./socket-pair.mjs";
 import { protectPaseoStdioProcess } from "./protection.mjs";
-import { verifyPaseoStdioRelay } from "./verify.mjs";
+import { paseoStdioRelayCommand, verifyPaseoStdioRelay } from "./verify.mjs";
 
 const require = createRequire("/app/package.json");
 const mount = "/run/paseo-stdio";
 const endpoint = `${mount}/mcp.sock`;
 const TMPFS_MAGIC = 0x01021994;
-const node = "/usr/local/bin/node";
 const SOL_SOCKET = 1;
 const SO_PEERCRED = 17;
 const POLLIN = 1;
@@ -31,6 +30,17 @@ const controlEndEvents = ["end", "finish", "close", "error"] as const;
 
 function unavailable() {
 	return new Error("RUNTIME_PASEO_STDIO_PEER_UNAVAILABLE");
+}
+
+export function isPaseoStdioControlOpen(control: Socket) {
+	return control instanceof Socket && !control.pending && !control.destroyed &&
+		control.readyState === "open" && !control.readableEnded && !control.writableEnded;
+}
+
+export function paseoStdioSocketFd(socket: Socket) {
+	// The pinned Node runtime has no public Unix peer descriptor accessor.
+	const fd: unknown = (socket as Socket & { _handle?: { fd?: unknown } })._handle?.fd;
+	return typeof fd === "number" && Number.isInteger(fd) && fd >= 0 ? fd : undefined;
 }
 
 function processId(fd: number) {
@@ -116,7 +126,7 @@ type Launch = {
 	onPeer: (stream: Duplex) => void | Promise<void>;
 };
 
-function guardedStream(
+export function guardedStream(
 	socket: Socket,
 	live: () => boolean,
 	revoke: () => void,
@@ -232,16 +242,7 @@ export async function preparePaseoStdioPeer({
 			throw unavailable();
 	}
 
-	function controlLive() {
-		return (
-			originalControl instanceof Socket &&
-			!originalControl.pending &&
-			!originalControl.destroyed &&
-			originalControl.readyState === "open" &&
-			!originalControl.readableEnded &&
-			!originalControl.writableEnded
-		);
-	}
+	const controlLive = () => isPaseoStdioControlOpen(originalControl);
 
 	const live = () => !closed && !originalPermit.aborted && controlLive();
 	const close = () => seal(true);
@@ -316,10 +317,10 @@ export async function preparePaseoStdioPeer({
 			harnessInputWriter < 3 ||
 			harnessOutputReader < 3 ||
 			!originalProcesses() ||
-			readlinkSync(`/proc/${relayPid}/exe`) !== node ||
+			readlinkSync(`/proc/${relayPid}/exe`) !== paseoStdioRelayCommand ||
 			readlinkSync(`/proc/${relayPid}/cwd`) !== "/" ||
 			readFileSync(`/proc/${relayPid}/cmdline`, "utf8") !==
-				[node, "--disable-sigusr1", relayProgram, ""].join("\0") ||
+				[paseoStdioRelayCommand, "--disable-sigusr1", relayProgram, ""].join("\0") ||
 			readFileSync(`/proc/${relayPid}/environ`).length !== 0 ||
 			!matchesNativeStdio(
 				libc,
@@ -341,17 +342,8 @@ export async function preparePaseoStdioPeer({
 		};
 
 		function trustedPeer(socket: Socket) {
-			// The pinned Node runtime has no public descriptor accessor for a
-			// Unix peer. Missing handles fail closed.
-			const fd: unknown = (socket as Socket & { _handle?: { fd?: unknown } })
-				._handle?.fd;
-			if (
-				typeof fd !== "number" ||
-				!Number.isInteger(fd) ||
-				fd < 0 ||
-				!originalSocket
-			)
-				return false;
+			const fd = paseoStdioSocketFd(socket);
+			if (fd === undefined || !originalSocket) return false;
 			const peer = Buffer.alloc(12);
 			const size = Buffer.alloc(4);
 			size.writeUInt32LE(peer.length);
