@@ -11079,6 +11079,88 @@
                 "const": 2,
                 "type": "number"
               },
+              "skillEvidence": {
+                "additionalProperties": false,
+                "properties": {
+                  "byteVerification": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "status": {
+                            "const": "verified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "reason": {
+                            "const": "BYTE_VERIFICATION_UNCONFIRMED",
+                            "type": "string"
+                          },
+                          "status": {
+                            "const": "unverified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "reason"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "type": "object"
+                  },
+                  "nativeAcceptance": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "status": {
+                            "const": "verified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "reason": {
+                            "const": "NATIVE_ACCEPTANCE_UNCONFIRMED",
+                            "type": "string"
+                          },
+                          "status": {
+                            "const": "unverified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "reason"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "byteVerification",
+                  "nativeAcceptance"
+                ],
+                "type": "object"
+              },
               "skillLoad": {
                 "additionalProperties": false,
                 "properties": {
@@ -11519,6 +11601,88 @@
               "schemaVersion": {
                 "const": 2,
                 "type": "number"
+              },
+              "skillEvidence": {
+                "additionalProperties": false,
+                "properties": {
+                  "byteVerification": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "status": {
+                            "const": "verified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "reason": {
+                            "const": "BYTE_VERIFICATION_UNCONFIRMED",
+                            "type": "string"
+                          },
+                          "status": {
+                            "const": "unverified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "reason"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "type": "object"
+                  },
+                  "nativeAcceptance": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "status": {
+                            "const": "verified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "reason": {
+                            "const": "NATIVE_ACCEPTANCE_UNCONFIRMED",
+                            "type": "string"
+                          },
+                          "status": {
+                            "const": "unverified",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "status",
+                          "reason"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "byteVerification",
+                  "nativeAcceptance"
+                ],
+                "type": "object"
               },
               "skillLoad": {
                 "additionalProperties": false,
@@ -34563,6 +34727,14 @@
           {
             "in": "header",
             "name": "x-platform-native-invocation",
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-platform-skill-evidence",
             "schema": {
               "const": "1",
               "type": "string"

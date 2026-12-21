@@ -667,7 +667,10 @@ export interface ConversationRuntimeHostPortV1 {
 				proof: ConversationArchiveTargetProofV1,
 			) => void;
 		},
-	): AsyncIterable<ConversationRuntimeEvent>;
+	): AsyncIterable<
+		| ConversationRuntimeEvent
+		| import("@agent-infra/contracts/runtime").RuntimeSkillEvidenceEventV1
+	>;
 }
 
 export interface DispatchConversationCommandV1 {

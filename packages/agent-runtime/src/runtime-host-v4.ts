@@ -547,6 +547,9 @@ export class RuntimeHostV4 {
 							: {
 									nativeSkill: {
 										...read,
+										...(request.skillEvidenceVersion && {
+											skillEvidenceVersion: request.skillEvidenceVersion,
+										}),
 										hasPreparedStop: () => {
 											this.options.assertOpen();
 											return this.options.store.hasPreparedPaseoStop(

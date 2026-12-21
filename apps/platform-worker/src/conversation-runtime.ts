@@ -174,6 +174,7 @@ export interface CandidateReadinessDecisionV1 {
 }
 
 export interface ConversationRuntimeOptionsV2 {
+	readonly supportsSkillEvidence?: () => Promise<boolean>;
 	readonly holdCandidateDecision?: (input: {
 		readonly agentId: string;
 		readonly operation: string;
@@ -1404,6 +1405,24 @@ export function createConversationRuntimeV2(
 			assertCurrentAuthorization: assertCurrent,
 		});
 	}
+	async function skillEvidenceVersion(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+		signal: AbortSignal,
+	) {
+		if (
+			!prepared.state.sandboxResource?.paseoStdioCandidate ||
+			prepared.context.claim.nativeCapability?.capabilityKind !== "skill" ||
+			!(await options.supportsSkillEvidence?.())
+		)
+			return undefined;
+		const supported = await v4Client(
+			prepared,
+			"events.persist",
+			signal,
+		).supportsSkillEvidence(prepared.base.traceId, signal);
+		return supported ? (1 as const) : undefined;
+	}
+
 	async function dispatchBusinessV4(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		signal: AbortSignal,
@@ -1471,7 +1490,9 @@ export function createConversationRuntimeV2(
 				);
 				return { ...response, schemaVersion: 1 as const };
 			}
+			const factVersion = await skillEvidenceVersion(prepared, signal);
 			const unsigned: RuntimeBusinessRequestV4 = {
+				...(factVersion && { skillEvidenceVersion: factVersion }),
 				...(state.workspaceCheckpoint && {
 					workspaceCheckpoint: state.workspaceCheckpoint,
 				}),
@@ -1610,10 +1631,12 @@ export function createConversationRuntimeV2(
 			);
 			return;
 		}
+		const factVersion = await skillEvidenceVersion(prepared, signal);
 		const request: RuntimeEventReadRequestV4 =
 			RuntimeEventReadRequestV4Schema.parse({
 				...body,
 				schemaVersion: 4,
+				...(factVersion && { skillEvidenceVersion: factVersion }),
 				...keyedIdentity(prepared),
 				grant: {
 					schemaVersion: 2,
@@ -1710,9 +1733,11 @@ export function createConversationRuntimeV2(
 			);
 			return;
 		}
+		const factVersion = await skillEvidenceVersion(prepared, signal);
 		const v4: RuntimeEventAckRequestV4 = RuntimeEventAckRequestV4Schema.parse({
 			...body,
 			schemaVersion: 4,
+			...(factVersion && { skillEvidenceVersion: factVersion }),
 			...keyedIdentity(prepared),
 			grant: {
 				schemaVersion: 2,
@@ -2626,7 +2651,11 @@ export function createConversationRuntimeV2(
 				prepared.authority.purpose !== "control"
 			)
 				denied("TASK_AUTHORIZATION_CONTROL_ONLY");
-			yield* readPreparedEvents(prepared, active);
+			for await (const event of readPreparedEvents(prepared, active)) {
+				if (event.type === "skill.evidence")
+					unavailable("RUNTIME_EVENT_INVALID");
+				yield event;
+			}
 		},
 		recoverOriginalStatus: recover,
 		recoverStatus: recover,

@@ -1399,6 +1399,53 @@ describe("Conversation HTTP routes", () => {
 		);
 	});
 
+	it("exposes only bounded Skill facts to a detail client that negotiates the projection", async () => {
+		const input = dependencies();
+		const original = await input.query.getExecution(
+			{ actorId: "user-1", channelId: "web" },
+			"conversation-1",
+			"execution-1",
+		);
+		if (!original) throw new Error("Expected execution fixture");
+		const result = {
+			...original,
+			execution: {
+				...original.execution,
+				nativeInvocation: { kind: "skill" as const, name: "connection-result" },
+			},
+			skillEvidence: {
+				byteVerification: { status: "verified" as const },
+				nativeAcceptance: {
+					status: "unverified" as const,
+					reason: "NATIVE_ACCEPTANCE_UNCONFIRMED" as const,
+				},
+				nativeSessionId: "private-session-id",
+			},
+		};
+		vi.mocked(input.query.getExecution).mockResolvedValue(result);
+		const { app } = testApp(input);
+		const path = "/api/v2/conversations/conversation-1/executions/execution-1";
+		const headers = { "x-platform-native-invocation": "1" };
+		const legacy = await app.request(path, { headers });
+		expect(await legacy.json()).not.toHaveProperty("skillEvidence");
+
+		const response = await app.request(path, {
+			headers: { ...headers, "x-platform-skill-evidence": "1" },
+		});
+		expect(response.status).toBe(200);
+		const body = await response.json();
+		expect(body.status).toBe("completed");
+		expect(body.skillLoad.status).toBe("LOAD_UNPROVEN");
+		expect(body.skillEvidence).toEqual({
+			byteVerification: { status: "verified" },
+			nativeAcceptance: {
+				status: "unverified",
+				reason: "NATIVE_ACCEPTANCE_UNCONFIRMED",
+			},
+		});
+		expect(JSON.stringify(body)).not.toContain("private-session-id");
+	});
+
 	it("uses the authoritative Core status across a normal read transition", async () => {
 		const input = dependencies();
 		const current = await input.query.get(

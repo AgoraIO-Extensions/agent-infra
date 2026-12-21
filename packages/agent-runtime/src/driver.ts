@@ -12,6 +12,7 @@ import type {
 	RuntimeDriverSubmitTurnCommandV2,
 	RuntimeDriverSubmitTurnOperationRecordV2,
 	RuntimeEvent,
+	RuntimeJournalEvent,
 	RuntimeOperationFactV2,
 	RuntimePrincipalV1,
 	RuntimeStatusV1,
@@ -311,6 +312,7 @@ export interface RuntimeDriverExecutionContextV1 {
 	/** Current Host authority for one native command execution. */
 	readonly nativeCommand?: RuntimeNativeInvocationAuthorityV1;
 	readonly nativeSkill?: RuntimeNativeInvocationAuthorityV1 & {
+		readonly skillEvidenceVersion?: 1;
 		/** The original held execution can outlive the request that observed its native admission. */
 		assertOperationCurrent(): void;
 	};
@@ -482,6 +484,12 @@ export interface RuntimeDriver {
 		executionId: string,
 		afterCursor?: string,
 	): Promise<RuntimeEvent[]>;
+	/** Full journal after an independent Skill evidence compatibility negotiation. */
+	replayJournalEvents?(
+		nativeSessionRef: string,
+		executionId: string,
+		afterCursor?: string,
+	): Promise<RuntimeJournalEvent[]>;
 	/** Confirm only events committed by the platform transaction; retain until then. */
 	acknowledgeEvents?(
 		nativeSessionRef: string,

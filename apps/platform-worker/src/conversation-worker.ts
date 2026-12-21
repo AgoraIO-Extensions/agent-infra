@@ -444,6 +444,7 @@ export function createPlatformConversationWorkerV2(
 		const telemetry = options.observability;
 		runtime = createConversationRuntimeV2({
 			...options,
+			supportsSkillEvidence: () => transaction.supportsSkillEvidence(),
 			...(safetyEvidence ? { safetyEvidence } : {}),
 			signal,
 			recordDrainStage: telemetry
@@ -782,7 +783,11 @@ export function createPlatformConversationWorkerV2(
 					},
 					conversationEvents,
 				),
-				events: conversationEvents,
+				events: {
+					...conversationEvents,
+					persistSkillEvidence:
+						transaction.persistSkillEvidence.bind(transaction),
+				},
 			},
 			{
 				leaseDurationMs: options.leaseDurationMs,

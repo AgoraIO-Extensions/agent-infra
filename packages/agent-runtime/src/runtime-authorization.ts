@@ -46,6 +46,7 @@ export interface RuntimeExecutionAuthority {
 			| "browser_handoff"
 			| "browser_side_effect";
 	};
+	skillEvidenceVersion?: 1;
 	confirmedCursor?: string;
 	deliveredCursors: string[];
 	acknowledgedCursors?: string[];
@@ -159,6 +160,9 @@ export function validStoredExecutionAuthority(
 		...(authority?.queryOnly === undefined ? [] : ["queryOnly"]),
 		...(authority?.control === undefined ? [] : ["control"]),
 		...(authority?.stopped === undefined ? [] : ["stopped"]),
+		...(authority?.skillEvidenceVersion === undefined
+			? []
+			: ["skillEvidenceVersion"]),
 		...(authority?.confirmedCursor === undefined ? [] : ["confirmedCursor"]),
 		...(authority?.acknowledgedCursors === undefined
 			? []
@@ -193,6 +197,8 @@ export function validStoredExecutionAuthority(
 			(typeof authority.authorizationRecordId === "string" &&
 				authority.authorizationRecordId.length > 0)) &&
 		(authority.stopped === undefined || authority.stopped === true) &&
+		(authority.skillEvidenceVersion === undefined ||
+			authority.skillEvidenceVersion === 1) &&
 		(authority.confirmedCursor === undefined ||
 			(typeof authority.confirmedCursor === "string" &&
 				authority.confirmedCursor.length > 0)) &&

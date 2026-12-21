@@ -16,15 +16,17 @@ import {
 	RuntimeDriverOperationRecordV1Schema,
 	RuntimeDriverOperationRecordV2Schema,
 	type RuntimeEvent,
-	RuntimeEventSchema,
 	type RuntimeEventV1,
 	RuntimeEventV1Schema,
 	RuntimeEventV2Schema,
 	RuntimeFileEventV2Schema,
+	type RuntimeJournalEvent,
+	RuntimeJournalEventSchema,
 	type RuntimeOperationFactV2,
 	RuntimeOperationFactV2Schema,
 	type RuntimeSelectionV1,
 	RuntimeSelectionV1Schema,
+	RuntimeSkillEvidenceEventV1Schema,
 	type RuntimeStatusV1,
 	RuntimeStatusV1Schema,
 } from "@agent-infra/contracts/runtime";
@@ -83,6 +85,7 @@ import {
 } from "./native-metadata-projection.js";
 import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
 import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
+import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
 import {
 	nativePaseoSkillName,
 	type PaseoFixedSkillInvocation,
@@ -470,7 +473,7 @@ interface Turn {
 	codexCompaction?: PaseoCodexCompactBinding;
 	paseoSkill?: z.infer<typeof paseoSkillJournal>;
 	/** V1 events plus V2 operation and result-file events retain their original versions. */
-	events: RuntimeEvent[];
+	events: RuntimeJournalEvent[];
 	/** Durable metadata-only facts emitted by shared non-Codex operation adapters. */
 	operationFacts?: RuntimeOperationFactV2[];
 	browserDecisions?: {
@@ -1307,7 +1310,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						sequence++;
 						if (
 							(completed && !(event.type === "status" && !corrected)) ||
-							!RuntimeEventSchema.safeParse(event).success ||
+							!RuntimeJournalEventSchema.safeParse(event).success ||
 							(event.schemaVersion === 2 &&
 								!RuntimeFileEventV2Schema.safeParse(event).success &&
 								!RuntimeBrowserRequestEventV2Schema.safeParse(event).success &&
@@ -2189,6 +2192,14 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		refusalReason?: Operation["nativeCommandRefusalReason"],
 	) {
 		await file.update((state) => {
+			const tail = state.turns.at(-1);
+			if (
+				tail?.executionId === command.executionId &&
+				tail.events.length === 1 &&
+				tail.events[0]?.type === "skill.evidence" &&
+				tail.events[0].payload.fact === "bytes_verified"
+			)
+				state.sequence--;
 			state.turns = state.turns.filter(
 				(turn) => turn.executionId !== command.executionId,
 			);
@@ -2488,6 +2499,48 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		let dispatched = false;
 		const skillSubmission = Promise.withResolvers<boolean>();
 		const skillProvider = fixedSkill ? fixedSkill.template : undefined;
+		const notifySkillEvidence = () => {
+			for (const wake of this.waiters.get(ref) ?? []) wake();
+		};
+		const skillEvidence =
+			skillAuthority?.skillEvidenceVersion &&
+			fixedSkill &&
+			nativeSkill &&
+			fixedParameter
+				? {
+						provider: fixedSkill.template,
+						sourceCommit: fixedSkill.sourceRevision,
+						version: fixedSkill.version,
+						packageDigest: fixedSkill.packageSha256,
+						manifestDigest: fixedSkill.manifestSha256,
+						capabilityId: nativeSkill.capabilityId,
+						directoryRevision: nativeSkill.directoryRevision,
+						parametersDigest: createHash("sha256")
+							.update(fixedParameter)
+							.digest("hex"),
+						operationRef,
+						attemptRef,
+					}
+				: undefined;
+		const appendSkillEvidence = (
+			state: Session,
+			turn: Turn,
+			fact: "bytes_verified" | "native_accepted",
+		) => {
+			if (!skillEvidence) return;
+			state.sequence++;
+			turn.events.push(
+				RuntimeSkillEvidenceEventV1Schema.parse({
+					schemaVersion: 3,
+					type: "skill.evidence",
+					adapterEventKey: `skill:${attemptRef}:${fact}`,
+					cursor: `${this.options.cursorPrefix}-${state.sequence}`,
+					executionId: command.executionId,
+					occurredAt: new Date().toISOString(),
+					payload: { ...skillEvidence, fact },
+				}),
+			);
+		};
 		const paseoSkillInvocation: PaseoFixedSkillInvocation | undefined =
 			fixedSkill && fixedParameter && skillAuthority && skillProvider
 				? {
@@ -2503,6 +2556,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						async recordAcceptance(acceptance, process) {
 							skillAuthority.assertOperationCurrent();
 							await file.update((state) => {
+								skillAuthority.assertOperationCurrent();
 								const operation = state.operations.find(
 									(entry) => entry.key === operationKey(command),
 								);
@@ -2514,6 +2568,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 									operation.digest !== digest(command) ||
 									!turn?.paseoSkill ||
 									turn.paseoSkill.acceptance ||
+									state.turns.some(
+										({ paseoSkill }) =>
+											paseoSkill?.acceptance?.nativeSessionId ===
+												acceptance.nativeSessionId &&
+											paseoSkill.acceptance.requestId === acceptance.requestId,
+									) ||
 									(skillProvider === "codex"
 										? !process ||
 											state.codexThreadId !== acceptance.nativeSessionId
@@ -2527,7 +2587,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 									...acceptance,
 									...(process ? { process } : {}),
 								};
+								appendSkillEvidence(state, turn, "native_accepted");
 							});
+							notifySkillEvidence();
 						},
 					}
 				: undefined;
@@ -3030,6 +3092,14 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		let revalidationFailure: { readonly error: unknown } | undefined;
 		try {
 			const nativeCheckpoint = await native.checkpoint?.();
+			if (skillEvidence && fixedSkill && skillAuthority) {
+				const verified = await verifyPaseoFixedSkill(
+					fixedSkill.template,
+					fixedSkill.sourceRevision,
+				);
+				if (!isDeepStrictEqual(verified, fixedSkill)) nativeSkillUnsupported();
+				await skillAuthority.revalidate();
+			}
 			// Native initialization is asynchronous; the File Grant must still hold
 			// immediately before validated bytes cross into the native Turn.
 			try {
@@ -3043,7 +3113,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					key: operationKey(command),
 					digest: digest(command),
 				});
-				state.turns.push({
+				const turn: Turn = {
 					...(command.kind === "native-command"
 						? { kind: "native-command" as const }
 						: {}),
@@ -3071,7 +3141,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					operationFacts: [],
 					operationRef,
 					attemptRef,
-				});
+				};
+				appendSkillEvidence(state, turn, "bytes_verified");
+				state.turns.push(turn);
 			});
 		} catch {
 			await native.close();
@@ -3112,6 +3184,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			try {
 				// Only a Turn that passed the native boundary counts as dispatched.
 				dispatched = command.kind !== "native-command" && !paseoSkillInvocation;
+				if (skillEvidence) skillAuthority?.assertOperationCurrent();
 				const response = await native.prompt(input);
 				if (!unknownHold && !unknownMarking) {
 					await this.resolve(file, command, {
@@ -4783,24 +4856,47 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				: this.options.browserCapability;
 		return createCodexBrowserToolDescriptorsV1(browserCapability);
 	}
-	async replayEvents(ref: string, executionId: string, afterCursor?: string) {
+	async replayEvents(
+		ref: string,
+		executionId: string,
+		afterCursor?: string,
+	): Promise<RuntimeEvent[]> {
+		const events = await this.replayJournalEvents(ref, executionId);
+		const legacy = events.filter((event) => event.type !== "skill.evidence");
+		if (legacy.length !== events.length)
+			runtimeAuthorizationDenied("skill-evidence-consumer-required");
+		return afterCursor === undefined
+			? legacy
+			: this.eventsAfter(legacy, afterCursor);
+	}
+
+	private eventsAfter<T extends RuntimeJournalEvent>(
+		events: T[],
+		afterCursor?: string,
+	) {
+		if (afterCursor === undefined) return events;
+		const index = events.findIndex((event) => event.cursor === afterCursor);
+		if (index < 0)
+			throw new RuntimeHostError(
+				"RUNTIME_REPLAY_CURSOR_INVALID",
+				"Runtime replay cursor is unknown",
+				400,
+			);
+		return events.slice(index + 1);
+	}
+
+	async replayJournalEvents(
+		ref: string,
+		executionId: string,
+		afterCursor?: string,
+	) {
 		const file = await this.forReference(ref);
 		await this.retryShellRead(file, executionId);
 		const turn = file
 			.read()
 			.turns.find((turn) => turn.executionId === executionId);
 		if (!turn) unavailable();
-		const index =
-			afterCursor === undefined
-				? -1
-				: turn.events.findIndex((event) => event.cursor === afterCursor);
-		if (afterCursor !== undefined && index === -1)
-			throw new RuntimeHostError(
-				"RUNTIME_REPLAY_CURSOR_INVALID",
-				"Runtime replay cursor is unknown",
-				400,
-			);
-		return turn.events.slice(index + 1);
+		return this.eventsAfter(turn.events, afterCursor);
 	}
 	async subscribeEvents(
 		ref: string,

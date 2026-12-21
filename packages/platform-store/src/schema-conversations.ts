@@ -144,6 +144,7 @@ export const conversationExecutions = platformSchema.table(
 			.default(0)
 			.notNull(),
 		lastRuntimeCursor: text("last_runtime_cursor"),
+		skillEvidence: jsonb("skill_evidence"),
 		modelConfigurationRevision: bigint("model_configuration_revision", {
 			mode: "number",
 		}),

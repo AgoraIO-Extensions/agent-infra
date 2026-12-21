@@ -1857,6 +1857,20 @@ export type ExecutionDetailProjectionV2 = {
         summary: string;
     }>;
     schemaVersion: 2;
+    skillEvidence?: {
+        byteVerification: {
+            status: 'verified';
+        } | {
+            reason: 'BYTE_VERIFICATION_UNCONFIRMED';
+            status: 'unverified';
+        };
+        nativeAcceptance: {
+            status: 'verified';
+        } | {
+            reason: 'NATIVE_ACCEPTANCE_UNCONFIRMED';
+            status: 'unverified';
+        };
+    };
     skillLoad?: {
         byteVerification: 'unverified';
         nativeAcceptance: 'unverified';
@@ -1927,6 +1941,20 @@ export type ExecutionDetailProjectionV2 = {
         summary: string;
     }>;
     schemaVersion: 2;
+    skillEvidence?: {
+        byteVerification: {
+            status: 'verified';
+        } | {
+            reason: 'BYTE_VERIFICATION_UNCONFIRMED';
+            status: 'unverified';
+        };
+        nativeAcceptance: {
+            status: 'verified';
+        } | {
+            reason: 'NATIVE_ACCEPTANCE_UNCONFIRMED';
+            status: 'unverified';
+        };
+    };
     skillLoad?: {
         byteVerification: 'unverified';
         nativeAcceptance: 'unverified';
@@ -8637,6 +8665,7 @@ export type GetExecutionDetailV2Data = {
     headers?: {
         'x-platform-conversation-archive'?: '1';
         'x-platform-native-invocation'?: '1';
+        'x-platform-skill-evidence'?: '1';
         'x-platform-workspace-checkpoint-events'?: '1';
     };
     path: {

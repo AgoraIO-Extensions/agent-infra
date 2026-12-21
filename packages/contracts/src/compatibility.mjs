@@ -8522,6 +8522,41 @@ function normalizeNativeInvocationReadback(document) {
 	return { document: copy, found: true };
 }
 
+// #5962: the extra execution-detail facts are visible only after version opt-in.
+function normalizeSkillEvidenceReadback(document) {
+	const variants =
+		document.components?.schemas?.ExecutionDetailProjectionV2?.oneOf ?? [];
+	const name = "x-platform-skill-evidence";
+	const path =
+		"/api/v2/conversations/{conversationId}/executions/{executionId}";
+	const headers =
+		document.paths?.[path]?.get?.parameters?.filter(
+			(parameter) => parameter.name === name,
+		) ?? [];
+	const fields = variants.map((variant) => variant.properties?.skillEvidence);
+	if (fields.every((field) => field === undefined) && headers.length === 0)
+		return { document, found: false };
+	if (
+		variants.length !== 2 ||
+		variants.some((variant) => variant.required?.includes("skillEvidence")) ||
+		!sameValue(headers, [
+			{ in: "header", name, schema: { const: "1", type: "string" } },
+		]) ||
+		createHash("sha256").update(JSON.stringify(fields)).digest("hex") !==
+			"cb84104c0cb5f730e2694ceb7752edbf24cc8815b89f94fe71e0a5b5d9eaa114"
+	)
+		return { document, found: true, invalid: true };
+	const copy = structuredClone(document);
+	for (const variant of copy.components.schemas.ExecutionDetailProjectionV2
+		.oneOf)
+		delete variant.properties.skillEvidence;
+	const operation = copy.paths[path].get;
+	operation.parameters = operation.parameters.filter(
+		(parameter) => parameter.name !== name,
+	);
+	return { document: copy, found: true };
+}
+
 // #4989 and #4991 allow exact checkpoint facts on Conversation reads gated by the V2 opt-in.
 function normalizeWorkspaceCheckpointFact(document) {
 	const copy = structuredClone(document);
@@ -9115,8 +9150,22 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 		return [
 			"removed or changed negotiated native invocation readback contract",
 		];
-	let previousValue = normalizeMaterialDelivery4264(beforeInvocation.document);
-	let currentValue = normalizeMaterialDelivery4264(afterInvocation.document);
+	const beforeSkillEvidence = normalizeSkillEvidenceReadback(
+		beforeInvocation.document,
+	);
+	const afterSkillEvidence = normalizeSkillEvidenceReadback(
+		afterInvocation.document,
+	);
+	if (
+		beforeSkillEvidence.invalid ||
+		afterSkillEvidence.invalid ||
+		(beforeSkillEvidence.found && !afterSkillEvidence.found)
+	)
+		return ["removed or changed negotiated Skill evidence readback contract"];
+	let previousValue = normalizeMaterialDelivery4264(
+		beforeSkillEvidence.document,
+	);
+	let currentValue = normalizeMaterialDelivery4264(afterSkillEvidence.document);
 	// #4236: allow the reviewed additive operations query and keep the rest of
 	// the document under its existing historical compatibility checks.
 	const taskPath = "/api/v2/ops/tasks";

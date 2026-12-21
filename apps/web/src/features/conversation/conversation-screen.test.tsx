@@ -565,6 +565,13 @@ describe("functional conversation screen", () => {
 							source: "Fixed package",
 							version: "2.0",
 						},
+						skillEvidence: {
+							byteVerification: { status: "verified" },
+							nativeAcceptance: {
+								status: "unverified",
+								reason: "NATIVE_ACCEPTANCE_UNCONFIRMED",
+							},
+						},
 						skillLoad: {
 							status: "LOAD_UNPROVEN",
 							reason: "NO_TRUSTED_LOAD_RECEIPT",
@@ -584,10 +591,15 @@ describe("functional conversation screen", () => {
 			fireEvent.click(within(second).getByRole("button", { name: /调用详情/ }));
 			const dialog = await screen.findByRole("dialog", { name: "执行详情" });
 			await within(dialog).findByText(/缺少本次注入与模型发送的可信关联/);
+			expect(fact(dialog, "字节校验")).toBe("已校验");
+			expect(fact(dialog, "原生接受")).toMatch(/缺少本次原生接受回执/);
 			expect(fact(dialog, "状态")).toBe("已完成");
 			expect(
-				requests.some((request) =>
-					new URL(request.url).pathname.endsWith("/executions/second-skill"),
+				requests.some(
+					(request) =>
+						new URL(request.url).pathname.endsWith(
+							"/executions/second-skill",
+						) && request.headers.get("x-platform-skill-evidence") === "1",
 				),
 			).toBe(true);
 			expect(

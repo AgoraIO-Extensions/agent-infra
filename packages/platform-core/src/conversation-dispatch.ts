@@ -1,3 +1,4 @@
+import { RuntimeSkillEvidenceEventV1Schema } from "@agent-infra/contracts/runtime";
 import type { ConversationArchiveTargetProofV1 } from "./conversation-archive.js";
 import {
 	parseAuthority,
@@ -176,6 +177,7 @@ export function createConversationDispatchUseCaseV1(
 			| "stale"
 		>;
 		readonly events: {
+			readonly persistSkillEvidence?: import("./conversation-events.js").ConversationEventTransactionPortV1["persistSkillEvidence"];
 			persist(
 				command: ConversationEventCommandV1 & {
 					readonly dispatchLease: NonNullable<
@@ -588,6 +590,7 @@ export function createConversationDispatchUseCaseV1(
 		// the Runtime waits on before continuing, and stay far below the Host's
 		// bound on delivered but unacknowledged cursors.
 		let unacknowledgedCursor: string | undefined;
+		let persistedCursor = claim.runtimeCursor;
 		let unacknowledgedEvents = 0;
 		const acknowledgeArchiveCursor = async (confirmedCursor: string) => {
 			let archiveTarget: ConversationArchiveTargetProofV1 | undefined;
@@ -813,6 +816,7 @@ export function createConversationDispatchUseCaseV1(
 				)
 					return "stale";
 				unacknowledgedCursor = commands.at(-1)?.runtimeCursor;
+				persistedCursor = unacknowledgedCursor ?? persistedCursor;
 				unacknowledgedEvents += commands.length;
 				if (unacknowledgedEvents >= acknowledgementBatchSize)
 					await acknowledgeCommitted();
@@ -883,6 +887,56 @@ export function createConversationDispatchUseCaseV1(
 					if (step.done) break;
 					if (claim.archiveRecovery && !eventTarget)
 						throw new ConversationRuntimeHostError("RUNTIME_FENCE_STALE", true);
+					const skillEvidence = RuntimeSkillEvidenceEventV1Schema.safeParse(
+						step.value,
+					);
+					if (skillEvidence.success) {
+						const evidence = skillEvidence.data;
+						const skill = claim.nativeCapability;
+						if (
+							evidence.executionId !== claim.executionId ||
+							skill?.capabilityKind !== "skill" ||
+							evidence.payload.capabilityId !== skill.capabilityId ||
+							evidence.payload.directoryRevision !== skill.directoryRevision ||
+							evidence.payload.version !== skill.capabilitySourceVersion ||
+							evidence.payload.parametersDigest !== skill.parametersDigest ||
+							terminalEventSeen ||
+							!dependencies.events.persistSkillEvidence
+						)
+							throw new ConversationRuntimeHostError(
+								"RUNTIME_EVENT_INVALID",
+								true,
+							);
+						if ((await flushBuffered()) === "stale")
+							return { schemaVersion: 1, outcome: "stale" };
+						const persisted = await dependencies.events
+							.persistSkillEvidence({
+								event: evidence,
+								hostSessionRef,
+								agentId: authority.agentId,
+								actorId: authority.actorId,
+								authorizationRevision: authority.authorizationRevision,
+								conversationId: claim.conversationId,
+								sessionGeneration: claim.sessionGeneration,
+								executionDeliveryFence: claim.executionDeliveryFence,
+								previousCursor: persistedCursor,
+								dispatchLease: {
+									...dispatchLease,
+									...(eventTarget ? { archiveTarget: eventTarget } : {}),
+								},
+							})
+							.catch(() => {
+								throw new ConversationRuntimeHostError(
+									"EVENT_PERSISTENCE_UNAVAILABLE",
+									true,
+								);
+							});
+						if (persisted === "stale")
+							return { schemaVersion: 1, outcome: "stale" };
+						persistedCursor = unacknowledgedCursor = evidence.cursor;
+						await acknowledgeCommitted();
+						continue;
+					}
 					const runtimeEvent = parseRuntimeEvent(step.value, claim);
 					const event = normalizedEvent(runtimeEvent);
 					const transition = transitionFromEvent(event);
@@ -972,7 +1026,7 @@ export function createConversationDispatchUseCaseV1(
 						!terminalCommitPossible
 					)
 						armRecoveryDeadline(0);
-					unacknowledgedCursor = runtimeEvent.cursor;
+					persistedCursor = unacknowledgedCursor = runtimeEvent.cursor;
 					unacknowledgedEvents++;
 					if (
 						acknowledgeNow(event) ||
