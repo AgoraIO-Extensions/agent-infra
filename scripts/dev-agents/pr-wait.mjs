@@ -414,6 +414,60 @@ function factKey(fact) {
 	return createHash("sha256").update(JSON.stringify(fact)).digest("hex");
 }
 
+// A handled run is a completed observation for that exact old wait, not a
+// reason to keep asking the current-run endpoint about later attempts.
+function handledForRow(state, row) {
+	const target = row.target;
+	const candidates = Object.values(state.handled ?? {}).filter(
+		({ fact, observation }) => {
+			if (
+				!observation ||
+				fact.issue !== target.issue ||
+				fact.pr !== target.pr ||
+				fact.head !== target.head ||
+				fact.workflow !== target.workflow ||
+				fact.stamp !== row.stamp ||
+				(row.claimPeriod && row.claimPeriod !== fact.claimPeriod)
+			)
+				return false;
+			const binding = row.binding ?? target;
+			if (target.request && fact.request !== target.request) return false;
+			return (
+				(!binding.runId && target.request) ||
+				(binding.runId === fact.runId && binding.attempt === fact.attempt)
+			);
+		},
+	);
+	return candidates.length === 1 ? candidates[0] : null;
+}
+
+function retireHandledRow(state, row) {
+	const receipt = handledForRow(state, row);
+	if (!receipt) return false;
+	const { fact, observation, requestedAt } = receipt;
+	const previous = row.observation;
+	const sameResult = (result) =>
+		result?.state === "completed" &&
+		result.runId === fact.runId &&
+		result.attempt === fact.attempt &&
+		result.conclusion === fact.conclusion &&
+		(!fact.request || result.commentId === fact.request);
+	if (sameResult(row.resultNotice)) delete row.resultNotice;
+	// Keep a separately observed correction, a higher attempt or head/state
+	// invalidation. The processed result must not consume that evidence.
+	if (terminal(previous?.state) && !sameResult(previous)) return false;
+	row.claimPeriod = fact.claimPeriod;
+	row.binding = { runId: fact.runId, attempt: fact.attempt };
+	if (row.target.request && requestedAt) row.requestedAt = requestedAt;
+	row.observation = observation;
+	row.due = null;
+	if (row.read) row.retiredRead = row.read.id;
+	delete row.read;
+	delete row.event;
+	delete row.notice;
+	return true;
+}
+
 function sameScope(a, b) {
 	return (
 		a &&
@@ -690,11 +744,13 @@ async function acknowledge(
 			);
 			state.handled[id] = {
 				fact,
+				observation: observed,
+				...(row?.requestedAt ? { requestedAt: row.requestedAt } : {}),
 				jobs: [...verifiedJobs.values()],
 				workflowId: observed.workflowId ?? previous?.workflowId,
 			};
-			const [, matched] = matchingEntry(state, target);
-			if (matched?.stamp === stamp) matched.claimPeriod = proof.claimPeriod;
+			for (const row of Object.values(state.targets))
+				retireHandledRow(state, row);
 			for (const [key, receipt] of Object.entries(state.handled))
 				if (
 					ownershipStamp(owner(receipt.fact.issue, { dir })) !==
@@ -760,6 +816,7 @@ async function check(
 				keepUntil: now + KEEP_FOR,
 			};
 		}
+		if (retireHandledRow(state, row)) return { row };
 		const paused = githubPause(state, now);
 		if (paused) return { row, ...paused };
 		if (
@@ -816,7 +873,31 @@ async function check(
 	const result = changeState(dir, (state) => {
 		const row = state.targets[selected.key];
 		if (!row || row.stamp !== stamp) return { state: "inactive" };
-		if (row.read?.id !== selected.work.id) return view(row, finished);
+		if (row.read?.id !== selected.work.id) {
+			if (row.retiredRead === selected.work.id) {
+				delete row.retiredRead;
+				// The handled attempt no longer follows a later attempt. A distinct
+				// native terminal result of the same attempt remains actionable.
+				const previous = row.observation;
+				const fact = resultFact(row.target, observed, {
+					...claim,
+					claimPeriod: row.claimPeriod,
+				});
+				if (
+					fact &&
+					previous?.state === "completed" &&
+					observed.runId === previous.runId &&
+					observed.attempt === previous.attempt &&
+					observed.commentId === previous.commentId &&
+					observed.conclusion !== previous.conclusion &&
+					!receiptFor(state, fact)
+				) {
+					row.observation = observed;
+					row.notice = true;
+				}
+			}
+			return view(row, finished);
+		}
 		const earlySuites = row.read.suites ?? [];
 		delete row.read;
 		// The PR snapshot may predate registration. Use this lookup's
@@ -1121,6 +1202,10 @@ async function watch(
 		const claim = owner(target.issue, { dir });
 		if (!claim) return null;
 		const [, existing] = matchingEntry(state, target);
+		if (
+			handledForRow(state, existing ?? { target, stamp: ownershipStamp(claim) })
+		)
+			return null;
 		if (
 			existing?.stamp === ownershipStamp(claim) &&
 			terminal(existing.observation?.state)
@@ -1654,10 +1739,14 @@ if (
 	process.argv[1] &&
 	import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-	try {
-		process.exitCode = await main();
-	} catch (error) {
-		console.error(error.message);
-		process.exitCode = 1;
-	}
+	// Start the CLI after module initialization so the claim reader can import
+	// patrol.mjs (which also imports this module) without a top-level await cycle.
+	main()
+		.then((code) => {
+			process.exitCode = code;
+		})
+		.catch((error) => {
+			console.error(error.message);
+			process.exitCode = 1;
+		});
 }

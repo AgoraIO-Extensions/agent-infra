@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { issueClaims } from "../scripts/dev-agents/patrol.mjs";
 import { main as wait } from "../scripts/dev-agents/pr-wait.mjs";
@@ -327,6 +330,7 @@ test("late run read and replay cannot enqueue a result acknowledged while it was
 	const delayed = poll();
 	await started;
 	await call(["--handled", "failure"]);
+	native.run_attempt = 2;
 	release();
 	assert.deepEqual(await delayed, []);
 	assert.deepEqual(await poll(), []);
@@ -382,5 +386,221 @@ test("handling a CI success does not consume the independent review action or an
 		notices.find((notice) => notice.key === "pr-45").text,
 		/PR Gate/,
 	);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+for (const register of [true, false]) {
+	test(`handled run attempt ${register ? "already registered" : "registered late"} retires the old wait without swallowing a new attempt`, async (t) => {
+		const { h, call, native, world, get } = fixture(t);
+		const { patrolPrWaits } = await import("../scripts/dev-agents/pr-wait.mjs");
+		const { owner } = await import("../scripts/dev-agents/state.mjs");
+		native.run_attempt = 2;
+		if (register) {
+			native.status = "queued";
+			native.conclusion = null;
+			assert.equal((await call()).state, "pending");
+		}
+		native.status = "completed";
+		native.conclusion = "failure";
+		await call(["--handled", "failure"]);
+		native.run_attempt = 3;
+		let reads = 0;
+		const read = async (...args) => {
+			reads++;
+			return get(...args);
+		};
+		const previous = await call([], { read }, "run:123:2");
+		assert.equal(previous.state, "completed");
+		assert.equal(previous.attempt, 2);
+		assert.equal(reads, 0);
+		const next = await call([], { read }, "run:123:3");
+		assert.equal(next.attempt, 3);
+		assert.equal(next.conclusion, "failure");
+		assert.equal(reads, 1);
+		const claim = issueClaims(new Map([[42, world.issues[42]]])).get(42);
+		const notices = await patrolPrWaits({
+			dir: h.dir,
+			now: at(BASE + 1_200_200),
+			pulls: world.pulls,
+			verifiedOwners: {
+				42: { ...owner(42, { dir: h.dir }), claimPeriod: claim.claimPeriod },
+			},
+			read,
+		});
+		assert.equal(reads, 1);
+		assert.equal(notices.length, 1);
+		assert.match(notices[0].text, /attempt 3.*failure/);
+		assert.doesNotMatch(notices[0].text, /attempt-changed/);
+	});
+}
+
+test("the actual main-session CLI verifies native claim and result with an isolated gh", (t) => {
+	const { h, native } = fixture(t);
+	const home = join(h.dir, "home");
+	mkdirSync(home);
+	const calls = join(h.dir, "native-reads");
+	writeFileSync(calls, "");
+	writeFileSync(
+		join(h.dir, "bin", "gh"),
+		`#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+const path = args.find((arg) => arg.startsWith("repos/AgoraIO-Extensions/agent-infra/")) || "";
+const reply = (value) => console.log(JSON.stringify(value));
+if (process.env.SYNTHETIC_GH_AUTH_FAILURE) {
+  console.error("HTTP 401: Bad credentials"); process.exitCode = 1;
+} else if (args[1] === "graphql") {
+  reply({ data: { repository: { i42: { __typename: "Issue", number: 42, state: "OPEN", body: ${JSON.stringify(issue(OWNER).issue.body)}, createdAt: "2026-11-01T00:00:00Z", author: { __typename: "User", databaseId: 7 }, comments: { totalCount: 0, nodes: [] } } } } });
+} else if (path.includes("/issues/42/comments")) reply([[]]);
+else if (path.endsWith("/actions/runs/123")) reply(${JSON.stringify(native)});
+else if (path.includes("/attempts/1/jobs")) reply({ total_count: 1, jobs: [{ check_run_url: ${JSON.stringify(`${API}/check-runs/1001`)}, run_id: 123, run_attempt: 1, status: "completed", conclusion: "failure", name: "PR Gate" }] });
+else if (path.endsWith("/pulls/43")) reply({ number: 43, state: "open", body: "Refs #42", head: { sha: ${JSON.stringify(HEAD)} } });
+else { console.error("unexpected synthetic read"); process.exitCode = 1; }
+`,
+		{ mode: 0o700 },
+	);
+	const args = [
+		"scripts/dev-agents/pr-wait.mjs",
+		"42",
+		"43",
+		HEAD,
+		"ci",
+		"run:123:1",
+	];
+	const invoke = (flags, extra = {}) =>
+		execFileSync(process.execPath, [...args, ...flags], {
+			env: { ...h.env, HOME: home, CODEX_THREAD_ID: OWNER, ...extra },
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	assert.throws(
+		() => invoke(["--handled", "failure"], { CODEX_THREAD_ID: OTHER }),
+		/只有当前负责主会话/,
+	);
+	assert.equal(readFileSync(calls, "utf8"), "");
+	const receipt = JSON.parse(invoke(["--handled", "failure"]));
+	assert.equal(receipt.state, "handled");
+	assert.equal(receipt.runId, 123);
+	assert.equal(receipt.attempt, 1);
+	assert.equal(receipt.jobs, 1);
+	const after = readFileSync(calls, "utf8");
+	assert.match(after, /graphql/);
+	assert.equal(JSON.parse(invoke([])).state, "completed");
+	assert.equal(readFileSync(calls, "utf8"), after);
+	assert.throws(
+		() => invoke(["--handled", "failure"], { SYNTHETIC_GH_AUTH_FAILURE: "1" }),
+		/GitHub 读取已停止：auth/,
+	);
+});
+
+test("handling a bound comment retires its pending attempt and preserves a separately registered rerun", async (t) => {
+	const { h, call, native, world, get } = fixture(t);
+	const comment = {
+		id: 777,
+		issue_url: `${API}/issues/43`,
+		body: "/review",
+		author_association: "MEMBER",
+		user: { type: "User" },
+		created_at: at(BASE).toISOString(),
+	};
+	Object.assign(native, {
+		id: 190,
+		path: ".github/workflows/pr-agent-review.yml",
+		event: "issue_comment",
+		head_sha: "b".repeat(40),
+		display_title: "PR #43 | pr-agent-review | created | comment:777",
+		status: "queued",
+		conclusion: null,
+	});
+	let reads = 0;
+	const read = async (path, flags) => {
+		reads++;
+		if (path.endsWith("/issues/comments/777")) return comment;
+		if (path.includes("/workflows/"))
+			return { total_count: 1, workflow_runs: [native] };
+		return get(path, flags);
+	};
+	const on = (flags, selection) => call(flags, { read }, selection, "review");
+	assert.equal((await on([], "comment:777")).state, "pending");
+	native.status = "completed";
+	native.conclusion = "failure";
+	await on(["--handled", "failure"], "comment:777");
+	const after = reads;
+	native.run_attempt = 2;
+	assert.equal((await on([], "comment:777")).attempt, 1);
+	assert.equal((await on([], "run:190:1")).state, "completed");
+	assert.equal(reads, after);
+	assert.equal((await on([], "run:190:2")).attempt, 2);
+	const claim = issueClaims(new Map([[42, world.issues[42]]])).get(42);
+	const { patrolPrWaits } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const notices = await patrolPrWaits({
+		dir: h.dir,
+		now: at(BASE + 1_200_100),
+		pulls: world.pulls,
+		verifiedOwners: {
+			42: { ...owner(42, { dir: h.dir }), claimPeriod: claim.claimPeriod },
+		},
+		read,
+	});
+	assert.equal(reads, after + 1);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].text, /attempt 2.*failure/);
+});
+
+test("a distinct terminal correction read in flight for the same attempt stays actionable", async (t) => {
+	const { h, call, native, world } = fixture(t);
+	const { patrolPrWaits } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const claim = issueClaims(new Map([[42, world.issues[42]]])).get(42);
+	let entered;
+	const started = new Promise((resolve) => {
+		entered = resolve;
+	});
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	native.status = "queued";
+	native.conclusion = null;
+	await call();
+	native.status = "completed";
+	native.conclusion = "failure";
+	const delayed = patrolPrWaits({
+		dir: h.dir,
+		now: at(BASE + 1_200_100),
+		pulls: world.pulls,
+		verifiedOwners: {
+			42: { ...owner(42, { dir: h.dir }), claimPeriod: claim.claimPeriod },
+		},
+		read: async () => {
+			entered();
+			await gate;
+			return native;
+		},
+	});
+	await started;
+	await call(["--handled", "failure"]);
+	native.conclusion = "success";
+	release();
+	const [notice] = await delayed;
+	assert.match(notice.text, /attempt 1.*success/);
+	assert.equal(h.notices(OWNER).length, 1);
+	assert.equal((await call()).conclusion, "success");
+});
+
+test("a retired run still invalidates its old head once", async (t) => {
+	const { h, call, pull } = fixture(t);
+	await call();
+	await call(["--handled", "failure"]);
+	pull.requiredChecks = "pending";
+	pull.headSha = "d".repeat(40);
+	await h.round(at(BASE + 1000));
+	assert.equal(h.notices(OWNER).length, 1);
+	assert.match(h.notices(OWNER)[0].text, /head-changed/);
+	assert.equal(h.wakes(OWNER).length, 1);
+	await h.round(at(BASE + 2000));
+	assert.equal(h.notices(OWNER).length, 1);
 	assert.equal(h.wakes(OWNER).length, 1);
 });
