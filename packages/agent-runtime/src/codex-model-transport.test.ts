@@ -4154,7 +4154,13 @@ describe("Codex model started persistence guard", () => {
 	);
 });
 
-it.each(["approved", "omitted-final-call", "hosted-search"] as const)(
+it.each([
+	"approved",
+	"omitted-final-call",
+	"hosted-search",
+	"32 completed calls",
+	"33rd start rejected",
+] as const)(
 	"binds the candidate's local Codex search and complete tool result (%s)",
 	async (scenario) => {
 		const alias = `mcp_${"a".repeat(32)}`;
@@ -4173,6 +4179,20 @@ it.each(["approved", "omitted-final-call", "hosted-search"] as const)(
 			namespace,
 			arguments: "{}",
 		};
+		const items = Array.from(
+			{
+				length:
+					scenario === "32 completed calls" ||
+					scenario === "33rd start rejected"
+						? 32
+						: 1,
+			},
+			(_, index) => ({
+				...item,
+				id: `${item.id}-${index}`,
+				call_id: `${item.call_id}-${index}`,
+			}),
+		);
 		const received = vi.fn();
 		const target = await listen(
 			createServer(async (incoming, response) => {
@@ -4180,7 +4200,7 @@ it.each(["approved", "omitted-final-call", "hosted-search"] as const)(
 				for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
 				received(JSON.parse(Buffer.concat(chunks).toString()));
 				response.writeHead(200, { "content-type": "text/event-stream" });
-				response.end(
+				response.write(
 					[
 						namedEvent({
 							type: "response.output_item.added",
@@ -4192,26 +4212,48 @@ it.each(["approved", "omitted-final-call", "hosted-search"] as const)(
 							output_index: 0,
 							item: search,
 						}),
+						...items.flatMap((call, index) => [
+							namedEvent({
+								type: "response.output_item.added",
+								output_index: index + 1,
+								item: { ...call, arguments: "" },
+							}),
+							namedEvent({
+								type: "response.output_item.done",
+								output_index: index + 1,
+								item: call,
+							}),
+						]),
+					].join(""),
+				);
+				if (scenario === "33rd start rejected") {
+					response.write(
 						namedEvent({
 							type: "response.output_item.added",
-							output_index: 1,
-							item: { ...item, arguments: "" },
-						}),
-						namedEvent({
-							type: "response.output_item.done",
-							output_index: 1,
-							item,
-						}),
-						namedEvent({
-							type: "response.completed",
-							response: {
-								id: "p3-complete",
-								status: "completed",
-								output:
-									scenario === "omitted-final-call" ? [search] : [search, item],
+							output_index: 33,
+							item: {
+								...item,
+								id: "over-limit-start",
+								call_id: "over-limit-start",
+								arguments: "",
 							},
 						}),
-					].join(""),
+					);
+					// Without an early limit, the proxy waits for the upstream stream to finish.
+					return;
+				}
+				response.end(
+					namedEvent({
+						type: "response.completed",
+						response: {
+							id: "p3-complete",
+							status: "completed",
+							output:
+								scenario === "omitted-final-call"
+									? [search]
+									: [search, ...items],
+						},
+					}),
 				);
 			}),
 		);
@@ -4239,6 +4281,7 @@ it.each(["approved", "omitted-final-call", "hosted-search"] as const)(
 				}),
 			},
 			{
+				streamIdleTimeoutMs: 500,
 				sessionSelection: {
 					internalModel: "synthetic-selected",
 					reasoningLevel: "high",
@@ -4266,17 +4309,24 @@ it.each(["approved", "omitted-final-call", "hosted-search"] as const)(
 		expect(received).toHaveBeenCalledWith(
 			expect.objectContaining({ tools: [declaration, localSearch] }),
 		);
-		if (scenario === "approved") {
-			expect(receipt).toHaveBeenCalledExactlyOnceWith([
-				{ id: item.call_id, name: alias, arguments: {} },
-			]);
+		if (scenario === "approved" || scenario === "32 completed calls") {
+			expect(receipt).toHaveBeenCalledExactlyOnceWith(
+				items.map((call) => ({ id: call.call_id, name: alias, arguments: {} })),
+			);
 			expect(finish).toHaveBeenCalledWith(
 				expect.objectContaining({ phase: "succeeded" }),
 			);
 		} else {
+			if (scenario === "33rd start rejected")
+				expect(payload).not.toContain("over-limit-start");
 			expect(receipt).not.toHaveBeenCalled();
 			expect(finish).toHaveBeenCalledWith(
-				expect.objectContaining({ phase: "unknown" }),
+				expect.objectContaining({
+					phase: "unknown",
+					...(scenario === "33rd start rejected" && {
+						failureCode: "invalid_response",
+					}),
+				}),
 			);
 		}
 	},

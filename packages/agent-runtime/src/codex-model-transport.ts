@@ -1006,6 +1006,8 @@ function hasTerminatingBlankLine(value: string) {
 	return /(?:\r\n|\r|\n)(?:\r\n|\r|\n)$/.test(value);
 }
 
+const maximumReceivedToolCalls = 32;
+
 /** The fully projected terminal is the only producer of the original model call. */
 function receivedCodexToolUse(
 	output: unknown,
@@ -1016,7 +1018,7 @@ function receivedCodexToolUse(
 	for (const item of output) {
 		if (!isPlainRecord(item) || item.type !== "function_call") continue;
 		if (
-			calls.length >= 32 ||
+			calls.length >= maximumReceivedToolCalls ||
 			typeof item.call_id !== "string" ||
 			!item.call_id ||
 			typeof item.name !== "string" ||
@@ -1135,16 +1137,15 @@ async function forwardValidatedStream(
 					item.type === "function_call"
 				) {
 					const id = item.call_id;
-					if (
-						typeof id !== "string" ||
-						!id ||
-						id.length > 256 ||
-						startedCalls.size > 32
-					) {
+					if (typeof id !== "string" || !id || id.length > 256) {
 						failed = true;
 						return;
 					}
-					if (type === "response.output_item.added" && !startedCalls.has(id)) {
+					if (
+						type === "response.output_item.added" &&
+						!startedCalls.has(id) &&
+						startedCalls.size < maximumReceivedToolCalls
+					) {
 						startedCalls.add(id);
 					} else if (
 						type === "response.output_item.done" &&

@@ -1100,7 +1100,11 @@ export async function assembleRuntimeHost(
 			: undefined;
 		const paseoConnectionReady =
 			paseoApprovedAction &&
-			Boolean(standardConnectionClient) !== Boolean(dynamicConnectionClient);
+			(standardConnectionClient
+				? !dynamicConnectionClient
+				: dynamicConnectionClient !== undefined &&
+					connectionConsumer === undefined &&
+					installationRevision === undefined);
 		if (stdioCandidate && connectionConsumer && !paseoConnectionReady)
 			connectionConsumer = {
 				status: "unavailable",

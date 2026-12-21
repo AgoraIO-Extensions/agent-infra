@@ -72,7 +72,7 @@ export interface StandardMcpOperation {
 	/** Final caller guard after durable started, immediately before dispatch. */
 	beforeDispatch?(): void;
 	/** Optional narrower check on the authenticated result before classification. */
-	acceptResult?(result: CallToolResult): boolean;
+	acceptResult?(result: CallToolResult, callRef: string | undefined): boolean;
 	/** Close original model/tool admission synchronously, before queue release. */
 	block(): void;
 	/** Own result persistence and the original ACK before another MCP action. */
@@ -761,7 +761,7 @@ export class StandardMcpClient {
 				metadataId.test(callId)
 					? callId
 					: undefined;
-			if (operation.acceptResult?.(result) === false)
+			if (operation.acceptResult?.(result, callRef) === false)
 				return this.unknown(operation, callRef);
 			const completed = result.isError !== true && tool.succeeded(result);
 			const failed = !completed && tool.failed?.(result) === true;

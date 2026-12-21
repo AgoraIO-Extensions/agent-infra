@@ -1627,6 +1627,7 @@ function renderSessionSandboxResourcesV1(
 			runtime.companionCpuLimitPercent,
 		);
 		if (
+			allocation.namespace === "agent-infra-preview-p3" &&
 			paseoStdioCandidate?.sourceCommit &&
 			paseoStdioCandidate.provider === provider &&
 			runtime.sessionScopeAttestation
@@ -1634,11 +1635,7 @@ function renderSessionSandboxResourcesV1(
 			const action = PaseoReadOnlyConnectionActionV1Schema.safeParse(
 				allocation.paseoReadOnlyConnectionAction,
 			);
-			if (
-				action.success &&
-				allocation.namespace === "agent-infra-preview-p3" &&
-				allocation.desiredState === "running"
-			)
+			if (action.success && allocation.desiredState === "running")
 				pod.spec.containers[0]?.env?.push({
 					name: paseoReadOnlyConnectionActionEnv,
 					value: JSON.stringify(action.data),
@@ -1649,7 +1646,8 @@ function renderSessionSandboxResourcesV1(
 				name: mount.name,
 				emptyDir: { medium: "Memory", sizeLimit: "1Mi" },
 			});
-			// Give only the companion the launcher's private UID 1000 mount root.
+			// Retain the launch mount on control reads of this p3 Pod, even when
+			// the control allocation has no current action input.
 			companion.volumeMounts?.push({ ...mount, subPath });
 			pod.spec.initContainers = [
 				...(pod.spec.initContainers ?? []),

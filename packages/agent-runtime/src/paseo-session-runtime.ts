@@ -119,6 +119,8 @@ export function openPaseoSessionDriver(
 		supportsResultFiles: true,
 		sandboxReferences: true,
 		...options,
+		supportsConnection:
+			options.supportsConnection === true || configuredConnection !== undefined,
 		workspaceRoot: piPodPaths.workspaces,
 		paseoCommandDiscovery: true,
 		paseoStdioCandidate: stdioCandidate !== undefined,

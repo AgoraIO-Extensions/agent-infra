@@ -411,6 +411,7 @@ async function driver(
 		configVersion?: string;
 		modelOptions?: SessionRuntimeDriverOptions["modelOptions"];
 		supportsAttachments?: boolean;
+		supportsConnection?: boolean;
 		paseoCommandDiscovery?: boolean;
 		paseoStdioCandidate?: boolean;
 		openCodeReviewVersion?: string;
@@ -442,6 +443,7 @@ async function driver(
 		paseoFixedSkill: options.paseoFixedSkill,
 		workspaceAttachments: !!options.workspaceRoot,
 		supportsAttachments: options.supportsAttachments ?? true,
+		supportsConnection: options.supportsConnection,
 		supportsInput: options.supportsInput,
 		...(options.attachmentsNegotiated
 			? { attachmentsNegotiated: options.attachmentsNegotiated }
@@ -809,14 +811,20 @@ it("refuses a Skill-tagged candidate command before it can run as an ordinary pr
 	}
 });
 
-it.each([
-	["pi", "0.99.0", "skill:connection-result"],
-	["codex", "0.153.0", "connection-result"],
-	["claude", "2.1.246", "connection-result"],
-	["opencode", "1.19.6", "connection-result"],
-] as const)(
-	"keeps the verified %s Skill selection and native acceptance in the original operation journal",
-	async (provider, nativeVersion, nativeName) => {
+it.each(
+	(
+		[
+			["pi", "0.99.0", "skill:connection-result"],
+			["codex", "0.153.0", "connection-result"],
+			["claude", "2.1.246", "connection-result"],
+			["opencode", "1.19.6", "connection-result"],
+		] as const
+	).flatMap((entry) =>
+		[false, true].map((connection) => [...entry, connection] as const),
+	),
+)(
+	"keeps the verified %s %s Skill selection %s and native acceptance in the original operation journal (Connection %s)",
+	async (provider, nativeVersion, nativeName, connection) => {
 		const path = await mkdtemp(join(tmpdir(), "paseo-fixed-skill-invocation-"));
 		const approved: NonNullable<
 			SessionRuntimeDriverOptions["paseoFixedSkill"]
@@ -894,12 +902,14 @@ it.each([
 					cursorPrefix: provider,
 					paseoStdioCandidate: true,
 					paseoFixedSkill: approved,
+					supportsConnection: connection,
 					supportsInput: (input, _nativeId, browser) =>
 						paseoMessagesSupportsInput(input, browser, undefined),
 				},
 			);
 		let runtime = await open();
 		try {
+			expect(await runtime.getCapabilities()).toMatchObject({ connection });
 			const { nativeSessionRef } = await runtime.execute(command([]));
 			const principal = { kind: "user" as const, id: "user-a" };
 			const scope = {
@@ -982,7 +992,7 @@ it.each([
 				manifestDigest: approved.manifestSha256,
 				load: "LOAD_UNPROVEN",
 				reason: "NO_TRUSTED_LOAD_RECEIPT",
-				connection: "CONNECTION_NOT_CONFIGURED",
+				...(!connection && { connection: "CONNECTION_NOT_CONFIGURED" }),
 				acceptance: {
 					nativeSessionId,
 					requestId: "native-prompt-1",

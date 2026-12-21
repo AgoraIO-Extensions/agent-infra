@@ -527,6 +527,8 @@ describe("RuntimeHost environment assembly", () => {
 		"approved",
 		"p3-approved",
 		"p3-without-installation",
+		"p3-dynamic",
+		"p3-missing-static-with-dynamic-reader",
 	] as const)(
 		"gates signed Paseo candidate turns with %s Connection configuration",
 		async (configuration) => {
@@ -561,13 +563,21 @@ describe("RuntimeHost environment assembly", () => {
 				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION = "fixture";
 			if (configuration === "installation")
 				values.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION = "fixture";
-			const p3Action =
-				configuration === "p3-approved" ||
-				configuration === "p3-without-installation";
+			const p3Action = configuration.startsWith("p3-");
+			const withDynamicReader =
+				configuration === "p3-dynamic" ||
+				configuration === "p3-missing-static-with-dynamic-reader";
+			const declareStatic =
+				configuration === "approved" ||
+				(p3Action && configuration !== "p3-dynamic");
 			const { values: configured, fixture } = await claudeAssemblyFixture(
-				configuration === "p3-approved" ? "available" : "absent",
+				configuration === "p3-approved"
+					? "available"
+					: configuration === "p3-missing-static-with-dynamic-reader"
+						? "unavailable"
+						: "absent",
 			);
-			if (configuration === "approved" || p3Action) {
+			if (declareStatic) {
 				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE =
 					configured.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE;
 				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION =
@@ -603,7 +613,38 @@ describe("RuntimeHost environment assembly", () => {
 			);
 			const execute = vi.spyOn(driver, "execute");
 			runtimeAssemblyMocks.openPaseoRuntime.mockResolvedValue(driver);
-			const runtime = await assembleRuntimeHost(values);
+			const tool = {
+				name: "execute_action",
+				description: "Fixture action",
+				inputSchema: { type: "object" as const },
+			};
+			const runtime = await assembleRuntimeHost(values, undefined, {
+				...(withDynamicReader && {
+					prepareConnectionInstall: async () => ({
+						status: "available",
+						fetch: (async () => new Response(null, { status: 404 })) as never,
+						key: "synthetic-key",
+						cert: "synthetic-cert",
+						port: 0,
+						runtimeOrigin: "https://runtime.example.test",
+						dynamicReader: {
+							contract: {
+								serviceRef: fixture.input.serviceRef,
+								contract: {
+									...fixture.input.contract,
+									tools: [{ name: tool.name }],
+								},
+								toolDeclarations: [tool],
+							},
+							resolveTarget: async () => {
+								throw new DynamicConnectionRefusalV1("authorization_required");
+							},
+							resolveInput: async () => undefined,
+						},
+						close: async () => {},
+					}),
+				}),
+			});
 			try {
 				const driverOptions =
 					runtimeAssemblyMocks.openPaseoRuntime.mock.lastCall?.[1];
@@ -611,6 +652,11 @@ describe("RuntimeHost environment assembly", () => {
 					expect(driverOptions?.paseoConnection).toMatchObject({
 						action: { actionId: "fixtures.read_current@v1" },
 						standardConnectionClient: { target: fixture.target },
+					});
+				else if (configuration === "p3-dynamic")
+					expect(driverOptions?.paseoConnection).toMatchObject({
+						action: { actionId: "fixtures.read_current@v1" },
+						dynamicConnectionClient: { declared: { tools: [tool] } },
 					});
 				else expect(driverOptions?.paseoConnection).toBeUndefined();
 
@@ -685,7 +731,10 @@ describe("RuntimeHost environment assembly", () => {
 				expect(execute).not.toHaveBeenCalled();
 
 				const ordinary = await submit();
-				if (configuration === "unconfigured") {
+				if (
+					configuration === "unconfigured" ||
+					configuration === "p3-dynamic"
+				) {
 					expect(ordinary.status).toBe(200);
 					expect(await ordinary.json()).toMatchObject({
 						result: { outcome: "accepted" },

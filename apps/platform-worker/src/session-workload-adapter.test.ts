@@ -5390,7 +5390,8 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 			paseoReadOnlyConnectionAction: approvedAction,
 		};
 		const client = api(selected.namespace);
-		await createSessionSandboxWorkloadAdapterV1({ client }).apply(selected);
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		await adapter.apply(selected);
 		const pod = required(await client.read<V1Pod>("Pod", selected.podName));
 		const spec = required(pod.spec);
 		const host = required(spec.containers[0]);
@@ -5426,6 +5427,39 @@ it.each(["codex", "claude", "pi", "opencode"] as const)(
 				}),
 				volumeMounts: [{ name: "paseo-stdio", mountPath: "/run/paseo-stdio" }],
 			}),
+		);
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const observed = await adapter.observe(selected);
+		expect(observed.status).toBe("ready");
+		expect(
+			(
+				await adapter.observe(
+					{ ...selected, paseoReadOnlyConnectionAction: undefined },
+					observed.resources,
+					"control",
+				)
+			).status,
+		).toBe("observed");
+
+		const otherSlot = { ...selected, namespace: "agent-infra-preview-p2" };
+		const otherClient = api(otherSlot.namespace);
+		await createSessionSandboxWorkloadAdapterV1({ client: otherClient }).apply(
+			otherSlot,
+		);
+		const otherPod = required(
+			await otherClient.read<V1Pod>("Pod", otherSlot.podName),
+		);
+		expect(otherPod.spec?.volumes ?? []).not.toContainEqual(
+			expect.objectContaining({ name: "paseo-stdio" }),
+		);
+		expect(otherPod.spec?.initContainers ?? []).not.toContainEqual(
+			expect.objectContaining({ name: "paseo-stdio-init" }),
+		);
+		expect(otherPod.spec?.containers[0]?.env ?? []).not.toContainEqual(
+			expect.objectContaining({ name: actionEnv }),
 		);
 	},
 );

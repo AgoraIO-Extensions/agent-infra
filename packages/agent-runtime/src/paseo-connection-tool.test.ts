@@ -397,10 +397,27 @@ test.each([
 	"revoked",
 	"extra-arguments",
 	"wrong-returned-version",
+	"missing-call-ref",
+	"blank-call-ref",
+	"invalid-call-ref",
+	"oversized-call-ref",
 ] as const)(
 	"projects one original read-only action through the protected MCP server (%s)",
 	async (scenario) => {
 		const actionId = "fixtures.read_current@v1";
+		const returnedCallRef = {
+			"missing-call-ref": undefined,
+			"blank-call-ref": " ",
+			"invalid-call-ref": "bad/call",
+			"oversized-call-ref": "c".repeat(129),
+		}[
+			scenario as
+				| "missing-call-ref"
+				| "blank-call-ref"
+				| "invalid-call-ref"
+				| "oversized-call-ref"
+		];
+		const invalidCallRef = scenario.endsWith("call-ref");
 		const schema = {
 			type: "object" as const,
 			properties: {
@@ -421,7 +438,7 @@ test.each([
 			content: [{ type: "text", text: "read fixture" }],
 			structuredContent: {
 				status: "SUCCEEDED",
-				callId: callRef,
+				callId: invalidCallRef ? returnedCallRef : callRef,
 				actionVersionId:
 					scenario === "wrong-returned-version"
 						? "fixtures.read_current@v2"
@@ -615,7 +632,7 @@ test.each([
 				});
 				await connection.closed;
 				expect(deliveries()).toHaveLength(1);
-			} else if (scenario === "wrong-returned-version") {
+			} else if (scenario === "wrong-returned-version" || invalidCallRef) {
 				expect(answer.done).toBe(true);
 				await connection.drained;
 				expect(deliveries()).toHaveLength(1);
@@ -625,8 +642,13 @@ test.each([
 					"unknown",
 				]);
 				expect(facts.at(-1)).toMatchObject({
-					connection: { callRef, verification: "unverified" },
+					connection: {
+						...(invalidCallRef ? {} : { callRef }),
+						verification: "unverified",
+					},
 				});
+				if (invalidCallRef)
+					expect(facts.at(-1)).not.toHaveProperty("connection.callRef");
 			} else {
 				expect(answer.done).toBe(true);
 				expect(deliveries()).toEqual([]);

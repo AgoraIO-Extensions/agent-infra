@@ -451,7 +451,7 @@ const paseoSkillJournal = z.strictObject({
 	manifestDigest: z.string().regex(/^[a-f0-9]{64}$/u),
 	load: z.literal("LOAD_UNPROVEN"),
 	reason: z.literal("NO_TRUSTED_LOAD_RECEIPT"),
-	connection: z.literal("CONNECTION_NOT_CONFIGURED"),
+	connection: z.literal("CONNECTION_NOT_CONFIGURED").optional(),
 	acceptance: z
 		.strictObject({
 			nativeSessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
@@ -3078,7 +3078,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								manifestDigest: fixedSkill.manifestSha256,
 								load: "LOAD_UNPROVEN" as const,
 								reason: "NO_TRUSTED_LOAD_RECEIPT" as const,
-								connection: "CONNECTION_NOT_CONFIGURED" as const,
+								...(!this.options.supportsConnection && {
+									connection: "CONNECTION_NOT_CONFIGURED" as const,
+								}),
 							},
 						}),
 					...(nativeCheckpoint ? { nativeCheckpoint } : {}),

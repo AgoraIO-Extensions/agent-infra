@@ -173,12 +173,11 @@ async function callConnectionTool(
 					assertDispatchCurrent();
 				},
 				...(approvedAction && {
-					acceptResult(result) {
+					acceptResult(result, callRef) {
 						const returned = result.structuredContent;
 						return (
 							returned?.actionVersionId === approvedAction.actionId &&
-							typeof returned.callId === "string" &&
-							returned.callId.length > 0 &&
+							callRef !== undefined &&
 							(returned.status === "SUCCEEDED" ||
 								(result.isError === true &&
 									(returned.status === "FAILED" ||
