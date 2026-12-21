@@ -20,9 +20,38 @@ import { fileURLToPath } from "node:url";
 import { projectProductionMeasurement } from "../deploy/ack/production-template-measurement.ts";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
-const entry = fileURLToPath(
-	new URL("../deploy/ack/template-preflight-cache-status.ts", import.meta.url),
-);
+const repository = fileURLToPath(new URL("../", import.meta.url));
+const entryPath = "deploy/ack/template-preflight-cache-status.ts";
+let coldDispatch;
+
+function copyDispatch(root) {
+	mkdirSync(root, { recursive: true });
+	const archive = execFileSync(
+		"/usr/bin/git",
+		["-C", repository, "archive", "HEAD"],
+		{
+			maxBuffer: 128 * 1024 * 1024,
+		},
+	);
+	execFileSync("/usr/bin/tar", ["-xf", "-", "-C", root], { input: archive });
+	// Use the actual working sources while developing the dispatch command and capacity readers.
+	for (const file of [
+		"retained-capacity.ts",
+		"retained-sdk-capacity.ts",
+		"retained-sdk-evidence.ts",
+	]) {
+		const source = join(repository, "deploy/ack", file);
+		if (existsSync(source)) cpSync(source, join(root, "deploy/ack", file));
+	}
+	assert.equal(existsSync(join(root, "node_modules")), false);
+}
+
+test.before(() => {
+	coldDispatch = realpathSync(mkdtempSync(join(tmpdir(), "cache-dispatch-")));
+	copyDispatch(coldDispatch);
+});
+
+test.after(() => rmSync(coldDispatch, { recursive: true, force: true }));
 const resourceImplementation = new URL(
 	"../packages/platform-core/src/workload-resource-configuration.ts",
 	import.meta.url,
@@ -72,6 +101,7 @@ function fixture(
 		absentCapacityValidator = false,
 		codexOnly = false,
 		environment = "prod",
+		realSdk = false,
 	} = {},
 ) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "cache-status-")));
@@ -92,6 +122,7 @@ function fixture(
 	}
 	const substitute = (path) =>
 		`export * from ${JSON.stringify(new URL(path, import.meta.url).href)};`;
+	if (realSdk) copyDispatch(executor);
 	save(
 		join(app, "deploy/ack/workload-capacity.ts"),
 		absentCapacityValidator
@@ -102,31 +133,29 @@ function fixture(
 		join(app, "packages/platform-core/src/workload-resource-configuration.ts"),
 		`export * from ${JSON.stringify(resourceImplementation.href)};`,
 	);
-	save(
-		join(executor, "deploy/ack/production-template-measurement.ts"),
-		substitute("../deploy/ack/production-template-measurement.ts"),
-	);
-	save(join(executor, "deploy/ack/template-model-preflight.mjs"), "");
 	const importTrace = join(root, "import-trace");
 	const measurementFile = join(
 		executor,
 		"deploy/ack/production-template-measurement.ts",
 	);
-	save(
-		measurementFile,
-		`import { appendFileSync } from "node:fs";
+	if (!realSdk) {
+		save(join(executor, "deploy/ack/template-model-preflight.mjs"), "");
+		save(
+			measurementFile,
+			`import { appendFileSync } from "node:fs";
 		appendFileSync(${JSON.stringify(importTrace)}, "tool\\n");
 		${substitute("../deploy/ack/production-template-measurement.ts")}`,
-	);
-	save(
-		join(executor, "deploy/ack/retained-sdk-capacity.ts"),
-		`import { appendFileSync } from "node:fs";
+		);
+		save(
+			join(executor, "deploy/ack/retained-sdk-capacity.ts"),
+			`import { appendFileSync } from "node:fs";
 		appendFileSync(${JSON.stringify(importTrace)}, "sdk\\n");
 		export function retainedSdkCapacityPlan({ workerBindings }) {
 			return { current: { binding: workerBindings[0], sourceSha: ${JSON.stringify(sourceSha)} }, retained: [] };
 		}
 		export const hasRetainedSdkCapacity = () => true;`,
-	);
+		);
+	}
 	const git = (...args) =>
 		execFileSync("/usr/bin/git", ["-C", executor, ...args], {
 			encoding: "utf8",
@@ -157,27 +186,29 @@ function fixture(
 		);
 	save(
 		join(app, "deploy/ack/template-model-preflight.mjs"),
-		`export const selectDeployedTemplatePreflightPolicy = () => ${
-			codexOnly
-				? "(" +
-					JSON.stringify({
-						fields: {
-							sessionRuntimePlacement: {
-								architecture: "amd64",
-								compute: "acs",
-							},
-						},
-						resourceConfigurationHash: workloadResourceConfigurationHashV1({
-							...policy,
-							sessionRuntimePlacement: {
-								architecture: "amd64",
-								compute: "acs",
-							},
-						}),
-					}) +
-					")"
-				: '{ throw Error("unexpected selection"); }'
-		};
+		realSdk
+			? substitute("../deploy/ack/template-model-preflight.mjs")
+			: `export const selectDeployedTemplatePreflightPolicy = () => ${
+					codexOnly
+						? "(" +
+							JSON.stringify({
+								fields: {
+									sessionRuntimePlacement: {
+										architecture: "amd64",
+										compute: "acs",
+									},
+								},
+								resourceConfigurationHash: workloadResourceConfigurationHashV1({
+									...policy,
+									sessionRuntimePlacement: {
+										architecture: "amd64",
+										compute: "acs",
+									},
+								}),
+							}) +
+							")"
+						: '{ throw Error("unexpected selection"); }'
+				};
 		export const prepareDeployedTemplatePreflightJob = () => { throw Error("unexpected preparation"); };
 		export const templatePreflightJobCapacityPolicy = job => job;`,
 	);
@@ -203,7 +234,9 @@ function fixture(
 	);
 	save(
 		join(app, "packages/model-catalog/dist/index.mjs"),
-		`import assert from "node:assert/strict";
+		realSdk
+			? substitute("../packages/model-catalog/dist/index.mjs")
+			: `import assert from "node:assert/strict";
 		export function parseAdoptedTemplateValidationV2(record, target) {
 			assert.deepEqual(record.adoption.target, target);
 			return record;
@@ -238,7 +271,17 @@ function fixture(
 			),
 		})});
 		export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha: sourceSha })});
-		export const deploymentRelease = () => ({});
+		export const deploymentRelease = () => (${JSON.stringify({
+			source: { sha: sourceSha },
+			manifests: {
+				"templates-amd64": {
+					images: { codex: { digest: bindings[0].imageDigest } },
+				},
+				"platform-amd64": {
+					images: { platformWorker: { digest: bindings[1].imageDigest } },
+				},
+			},
+		})});
 		export const imageConfigurationDirectory = (secrets, source) => {
 			record("imageConfigurationDirectory");
 			return join(secrets, "release-config", source);
@@ -255,7 +298,7 @@ function fixture(
 	save(
 		join(deployment, "scripts/template-placement.mjs"),
 		`export const templatePlacement = () => ({
-		renderedCodexAcsPlacementV1: () => ${codexOnly ? '({ agent: "eci", session: "acs" })' : "undefined"}, admittedSessionComputes: () => ${JSON.stringify(codexOnly ? ["acs"] : ["eci", "acs"])},
+		renderedCodexAcsPlacementV1: () => ${codexOnly ? '({ agent: "eci", session: "acs" })' : "undefined"}, admittedSessionComputes: () => ${JSON.stringify(codexOnly && !realSdk ? ["acs"] : ["eci", "acs"])},
 	});`,
 	);
 	save(
@@ -372,11 +415,15 @@ esac
 		join(deployment, "environments", environment, "template-preflight.json"),
 		templateSettings,
 	);
-	const spawn = (args = [], env = {}) => {
+	const spawn = (
+		args = [],
+		env = {},
+		dispatch = realSdk ? executor : coldDispatch,
+	) => {
 		const result = spawnSync(
 			process.execPath,
 			[
-				entry,
+				join(dispatch, entryPath),
 				"--deployment-root",
 				deployment,
 				"--env",
@@ -442,6 +489,8 @@ esac
 		work,
 		expected,
 		executor,
+		executorTree,
+		deployment,
 		git,
 		rendered,
 		importTrace,
@@ -699,4 +748,133 @@ test("non-production cache status keeps the private configuration and selection 
 			"imageConfigurationModule:api",
 		],
 	);
+});
+
+test("the real dual-compute command requires its own protected SDK tools and projects both computes", (t) => {
+	const f = fixture(t, { archiveOnly: true, codexOnly: true, realSdk: true });
+	markedFixture(f, { scoped: true, codexOnly: true, sdk: true });
+	const binding = { ...bindings[0], transport: "paseo-sdk-pod" };
+	f.save(
+		join(f.deployment, "scripts/standard-template-registry-gate.mjs"),
+		`
+		export function registryAdmissionInputs() {
+			return ${JSON.stringify({
+				currentTemplates: {
+					codex: {
+						repository: binding.imageRepository,
+						digest: binding.imageDigest,
+					},
+				},
+				retainedTemplates: [],
+				requiredRetainedTemplates: [],
+			})};
+		}
+	`,
+	);
+	const values = {
+		images: {
+			worker: `registry.invalid/platform-worker@${bindings[1].imageDigest}`,
+		},
+		agentWorkloadScheduling: { enabled: true, compute: "eci" },
+		sessionRuntimeScheduling: {
+			enabled: true,
+			compute: "acs",
+			retainBothComputes: true,
+			manageAdmissionPolicy: true,
+		},
+		configuration: {
+			enabled: true,
+			api: {
+				"configuration.mjs": Buffer.from("export {};").toString("base64"),
+			},
+			worker: {
+				"configuration.mjs": Buffer.from(
+					`const registry = {endpoint:"https://registry.invalid",imageReferencePrefix:"platform"};
+					const policy = {imagePullSecretName:"fixture-pull"};
+					const templateModelBindings = ${JSON.stringify([binding])};
+					export const workloadInput = {registry,policy,templateModelBindings};`,
+				).toString("base64"),
+				"session-capacity.json": Buffer.from(JSON.stringify(policy)).toString(
+					"base64",
+				),
+			},
+		},
+	};
+	const helm = spawnSync(
+		"helm",
+		[
+			"template",
+			namespace,
+			join(repository, "deploy/ack/chart"),
+			"-n",
+			namespace,
+			"--kube-version",
+			"1.36.0",
+			"-f",
+			"-",
+		],
+		{ input: JSON.stringify(values), encoding: "utf8" },
+	);
+	assert.equal(helm.status, 0, helm.stderr);
+	f.save(f.rendered, helm.stdout);
+	const args = ["--rendered", f.rendered];
+	const unavailable = (result) => {
+		assert.equal(result.status, 2, result.stderr);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n");
+	};
+	// The cold reader itself can load without dependencies, but selected SDK planning still needs its own.
+	unavailable(f.spawn(args));
+	const modules = join(f.executor, "node_modules");
+	mkdirSync(modules);
+	symlinkSync(
+		realpathSync(join(repository, "node_modules/yaml")),
+		join(modules, "yaml"),
+		"dir",
+	);
+	unavailable(f.spawn(args));
+	symlinkSync(
+		realpathSync(join(repository, "node_modules/typescript")),
+		join(modules, "typescript"),
+		"dir",
+	);
+	const status = f.status(args);
+	assert.equal(status.protectedToolProtocolVersion, 1);
+	assert.equal(status.codexOnly, true);
+	assert.deepEqual(
+		status.measurementTuples.map((tuple) => [
+			tuple.templateId,
+			tuple.imageDigest,
+			tuple.agentCompute,
+			tuple.sessionCompute,
+		]),
+		[
+			["codex", binding.imageDigest, "eci", "acs"],
+			["codex", binding.imageDigest, "eci", "eci"],
+		],
+	);
+	assert.equal(
+		new Set(
+			status.measurementTuples.map((tuple) => tuple.resourceConfigurationHash),
+		).size,
+		2,
+	);
+	assert.equal(existsSync(f.marker), false);
+
+	const evidenceModule = join(
+		f.executor,
+		"deploy/ack/retained-sdk-evidence.ts",
+	);
+	const source = readFileSync(evidenceModule, "utf8");
+	// Start the unchanged reader while independently exercising changes in the selected tool tree.
+	rmSync(evidenceModule);
+	unavailable(f.spawn(args, {}, coldDispatch));
+	f.save(
+		evidenceModule,
+		`${source}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(f.marker)}, "unexpected evidence import");\n`,
+		0o644,
+	);
+	unavailable(f.spawn(args, {}, coldDispatch));
+	assert.equal(f.executorTree, f.git("write-tree"));
+	assert.equal(existsSync(f.marker), false);
 });
