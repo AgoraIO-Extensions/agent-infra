@@ -36,6 +36,8 @@ export interface RuntimeExecutionAuthority {
 	stopped?: true;
 	control?: {
 		controlRecordId: string;
+		/** Bound only by an authenticated turn.stop delivery. */
+		stop?: { operationId: string; expiresAt: number };
 		reason:
 			| "stop"
 			| "authorization_revoked"
@@ -216,9 +218,22 @@ export function validStoredExecutionAuthority(
 			(!!authority.control &&
 				typeof authority.control === "object" &&
 				Object.keys(authority.control).sort().join(",") ===
-					"controlRecordId,reason" &&
+					(authority.control.stop === undefined
+						? "controlRecordId,reason"
+						: "controlRecordId,reason,stop") &&
 				typeof authority.control.controlRecordId === "string" &&
 				authority.control.controlRecordId.length > 0 &&
+				(authority.control.stop === undefined ||
+					(!!authority.control.stop &&
+						typeof authority.control.stop === "object" &&
+						Object.keys(authority.control.stop).sort().join(",") ===
+							"expiresAt,operationId" &&
+						typeof authority.control.stop.operationId === "string" &&
+						authority.control.stop.operationId.length > 0 &&
+						Number.isSafeInteger(authority.control.stop.expiresAt) &&
+						authority.control.stop.expiresAt > 0 &&
+						(authority.control.reason === "stop" ||
+							authority.control.reason === "authorization_revoked"))) &&
 				[
 					"stop",
 					"authorization_revoked",
@@ -349,9 +364,22 @@ export function applyRuntimeAuthority(
 			authority.control.reason !== claims.reason
 		)
 			runtimeAuthorizationDenied("control-reason-changed");
+		const scopedStop =
+			claims.operation.kind === "stop" &&
+			(claims.reason === "stop" || claims.reason === "authorization_revoked") &&
+			claims.allowedCommands[0] === "turn.stop";
+		const stop = scopedStop
+			? { operationId: claims.operation.id, expiresAt: claims.expiresAt }
+			: authority.control?.controlRecordId === claims.controlRecordId &&
+					authority.executionDeliveryFence ===
+						claims.operation.executionDeliveryFence &&
+					authority.controlDeliveryFence === claims.operation.deliveryFence
+				? authority.control.stop
+				: undefined;
 		authority.control = {
 			controlRecordId: claims.controlRecordId,
 			reason: claims.reason,
+			...(stop && { stop }),
 		};
 		authority.controlDeliveryFence = claims.operation.deliveryFence;
 		if (

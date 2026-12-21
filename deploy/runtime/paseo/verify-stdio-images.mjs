@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runCommand } from "../../release/run-command.mjs";
+import { verifyCodexProductSession } from "./codex-product-probe.mjs";
 
 export const paseoStdioImageTargets = Object.freeze(["codex", "claude", "opencode", "pi"]);
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -17,6 +18,14 @@ export function passedStdioTests(output) {
 		[counts.fail, counts.cancelled, counts.skipped, counts.todo].every((count) => count === 0),
 	"incomplete Linux test result");
 	return counts.pass;
+}
+
+export function paseoDaemonRunArgs(run) {
+	const entrypoint = run.indexOf("--entrypoint");
+	assert.ok(entrypoint >= 0 && run[entrypoint + 1] === "/usr/local/bin/node");
+	const args = [...run];
+	args[entrypoint + 1] = "/opt/paseo/bin/node";
+	return args;
 }
 
 function runLinuxTests(context, args) {
@@ -40,9 +49,9 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 	assert.ok(imageIds.every((imageId) => digestPattern.test(imageId)) &&
 		new Set(imageIds).size === imageIds.length, "expected four distinct immutable image IDs");
 
-	const docker = (args) => runCommand("docker", ["--context", context, ...args], {
+	const docker = (args, timeoutMs = 10_000) => runCommand("docker", ["--context", context, ...args], {
 		name: "verify Paseo stdio installation",
-		timeoutMs: 10000,
+		timeoutMs,
 	});
 	const isolatedRun = [
 		"run", "--rm", "--pull=never", "--network=none",
@@ -103,6 +112,8 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 			const installedSkill = JSON.parse(docker([
 				...isolatedRun, imageId, "--input-type=module", "-e",
 				`import assert from "node:assert/strict";
+				import { access, lstat, readdir, realpath } from "node:fs/promises";
+				import { constants } from "node:fs";
 				import {
 					verifyPaseoFixedSkill, verifyCodexPilotInstallation, verifyClaudeInstallation,
 					verifyOpenCodeInstallation, verifyPiInstallation,
@@ -116,6 +127,21 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 					pi: async () => (await verifyPiInstallation()).nativeVersion,
 				};
 				assert.equal(await readNativeVersion[template](), descriptor.nativeVersion);
+				if (template === "claude") {
+					const workspace = "/opt/paseo/claude-skill-workspace";
+					const project = "/opt/paseo/claude-fixed-skill";
+					const directory = project + "/.claude/skills";
+					assert.deepEqual(await readdir(workspace), []);
+					assert.deepEqual(await readdir(project), [".claude"]);
+					assert.deepEqual(await readdir(project + "/.claude"), ["skills"]);
+					assert.deepEqual(await readdir(directory), [descriptor.name]);
+					assert.equal(await realpath(directory + "/" + descriptor.name + "/SKILL.md"), descriptor.entryPath);
+					for (const path of [workspace, project, project + "/.claude", directory]) {
+						const stat = await lstat(path);
+						assert.ok(stat.isDirectory() && stat.uid === 0 && stat.gid === 0);
+						await assert.rejects(access(path, constants.W_OK), { code: "EACCES" });
+					}
+				}
 				process.stdout.write(JSON.stringify(descriptor));`,
 				target, sourceRevision,
 			]));
@@ -141,6 +167,19 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 				...run, ...mounts, imageId, "--test", "--test-concurrency=1", "--test-reporter=tap",
 				...tests.map((file) => `/tmp/${file}`),
 			]);
+			if (target === "codex" || target === "opencode") {
+				const file = `${target}-candidate.linux.mjs`;
+				const flags = target === "codex" ? ["--disable-sigusr1"] : [];
+				proof.passedTests += runLinuxTests(context, [
+					...paseoDaemonRunArgs(run),
+					"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
+					imageId, ...flags, "--test", "--test-reporter=tap", `/tmp/${file}`,
+				]);
+			}
+			if (target === "codex") {
+				proof.codexProductSession = verifyCodexProductSession(docker, imageId, sourceRevision);
+				assert.equal(proof.codexProductSession.status, "passed", "Codex product session did not pass");
+			}
 			proof.status = "passed";
 		} catch (error) {
 			console.error(`Paseo stdio image (${target}) failed: ${error.message}`);

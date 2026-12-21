@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import {
+	CodexModelTurnBindingMismatch,
 	codexModelOperationFailure,
 	openCodexModelTransport,
 } from "./codex-model-transport.js";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
+import type {
+	PaseoCodexCompactModelPermit,
+	PaseoCodexSkillModelPermit,
+} from "./paseo-codex-compaction.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -67,7 +72,15 @@ export function configurePaseoCodex(
 		cursorPrefix: "codex",
 		nativeCommandSourceVersion: "0.153.0",
 		prepareSession: async (session, startup) => {
-			let submission: { session: typeof session } | undefined;
+			const scopedSkill = Boolean(session.paseoCodexSkill && !options.textOnly);
+			const textOnly = scopedSkill || options.textOnly;
+			let submission:
+				| {
+						session: typeof session;
+						compactPermit?: PaseoCodexCompactModelPermit;
+						skillPermit?: PaseoCodexSkillModelPermit;
+				  }
+				| undefined;
 			const option = options.modelOptions.find(
 				(value) => value.modelOptionId === session.selection.modelOptionId,
 			);
@@ -95,7 +108,7 @@ export function configurePaseoCodex(
 					},
 				],
 				{
-					officialLane: options.textOnly ? "text-only" : true,
+					officialLane: textOnly ? "text-only" : true,
 					hasSubmittedExecution: () => submission !== undefined,
 					beforeRequest: async (context, signal) => {
 						const original = submission;
@@ -107,8 +120,23 @@ export function configurePaseoCodex(
 								throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 						};
 						signal.throwIfAborted();
+						const nativePermit = original.compactPermit ?? original.skillPermit;
+						if (nativePermit) {
+							const originalTurn = await nativePermit.binding;
+							assertSubmitted();
+							if (!originalTurn)
+								throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+							if (
+								(original.compactPermit && context.manualCompaction !== true) ||
+								(original.skillPermit && context.manualCompaction === true) ||
+								context.threadId !== originalTurn.thread ||
+								context.turnId !== originalTurn.turn
+							)
+								throw new CodexModelTurnBindingMismatch();
+							nativePermit.assertCurrent();
+						}
 						startup.clearModelConfirmation();
-						await source.admit();
+						if (!original.compactPermit) await source.admit();
 						assertSubmitted();
 						if (!startup.transport)
 							throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
@@ -124,6 +152,7 @@ export function configurePaseoCodex(
 						let credential: string | undefined;
 						const assertCurrent = () => {
 							assertSubmitted();
+							nativePermit?.assertCurrent();
 							request.revalidate?.();
 						};
 						try {
@@ -172,12 +201,13 @@ export function configurePaseoCodex(
 				submission = undefined;
 				await proxy.close();
 			});
-			const access = proxy.modelAccessFor(
-				createHash("sha256").update(session.runtimeSessionRef).digest("hex"),
-			);
+			const conversationKey = createHash("sha256")
+				.update(session.runtimeSessionRef)
+				.digest("hex");
+			const access = proxy.modelAccessFor(conversationKey);
 			const reference = session.connectionReference;
 			const selected =
-				options.deploymentSkillScope && reference && !options.textOnly
+				options.deploymentSkillScope && reference && !textOnly
 					? await openPublishedDeploymentSkills({
 							root: piDeploymentFiles,
 							scope: options.deploymentSkillScope,
@@ -206,12 +236,15 @@ export function configurePaseoCodex(
 								},
 							}
 						: {}),
-					textOnly: options.textOnly,
+					textOnly,
 					model,
 					levels: option.reasoningLevels,
 					endpoint: access.endpoint,
 					proxyToken: access.credential,
 				},
+				...(scopedSkill && {
+					decorate: (native) => ({ ...native, compactRequiresReopen: true }),
+				}),
 				nativeOptions: (transport) => ({
 					...(session.executionId
 						? {
@@ -220,9 +253,22 @@ export function configurePaseoCodex(
 							}
 						: {}),
 					assertModelIdle: proxy.assertSessionIdle,
-					beginModelExecution: (next = session) => {
+					async cancelCodexModelTurn({ thread, turn }) {
+						const original = {
+							conversationKey,
+							threadId: thread,
+							turnId: turn,
+						};
+						await proxy.cancelTurn(original);
+						await proxy.drainTurn(original);
+					},
+					beginModelExecution: (next, compactPermit, skillPermit) => {
 						proxy.assertSessionIdle();
-						const original = { session: next };
+						const original = {
+							session: next ?? session,
+							compactPermit,
+							skillPermit,
+						};
 						submission = original;
 						startup.resetModelTurn();
 						return () => {

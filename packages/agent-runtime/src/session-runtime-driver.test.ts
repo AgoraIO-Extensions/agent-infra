@@ -30,9 +30,13 @@ import type {
 	RuntimeMessagesDiagnosticReceipt,
 	RuntimeMessagesTransportDiagnostic,
 } from "./messages-model-transport.js";
+import fixedSkillManifest from "./paseo-fixed-skill.manifest.json" with {
+	type: "json",
+};
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
 import { PaseoTransportError } from "./paseo-transport.js";
+import { paseoMessagesSupportsInput } from "./pi-paseo-browser.js";
 import {
 	createRuntimeFileResultReceiptV1,
 	type RuntimeFileBridgePortV1,
@@ -48,7 +52,9 @@ import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js
 
 const imageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 
-function command(attachments: readonly string[]): RuntimeDriverCommand {
+function command(
+	attachments: readonly string[],
+): Extract<RuntimeDriverCommand, { kind: "submit-turn" }> {
 	return {
 		schemaVersion: 2,
 		kind: "submit-turn",
@@ -406,13 +412,17 @@ async function driver(
 		modelOptions?: SessionRuntimeDriverOptions["modelOptions"];
 		supportsAttachments?: boolean;
 		paseoCommandDiscovery?: boolean;
+		paseoStdioCandidate?: boolean;
 		openCodeReviewVersion?: string;
+		nativeCommandSourceVersion?: string;
 		attachmentsNegotiated?: () => boolean;
 		skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 		nativeSkillPrompt?: (name: string, parameters: string) => string;
+		paseoFixedSkill?: SessionRuntimeDriverOptions["paseoFixedSkill"];
 		authorizeModelAction?: SessionRuntimeDriverOptions["authorizeModelAction"];
 		sandboxReferences?: boolean;
 		completionStatus?: SessionRuntimeDriverOptions["completionStatus"];
+		supportsInput?: SessionRuntimeDriverOptions["supportsInput"];
 	} = {},
 ): Promise<SessionRuntimeDriver> {
 	return SessionRuntimeDriver.open({
@@ -428,8 +438,11 @@ async function driver(
 			},
 		],
 		workspaceRoot: options.workspaceRoot,
+		paseoStdioCandidate: options.paseoStdioCandidate,
+		paseoFixedSkill: options.paseoFixedSkill,
 		workspaceAttachments: !!options.workspaceRoot,
 		supportsAttachments: options.supportsAttachments ?? true,
+		supportsInput: options.supportsInput,
 		...(options.attachmentsNegotiated
 			? { attachmentsNegotiated: options.attachmentsNegotiated }
 			: {}),
@@ -444,7 +457,10 @@ async function driver(
 		openCodeReviewVersion: options.openCodeReviewVersion,
 		...(options.paseoCommandDiscovery
 			? {
-					nativeCommandSourceVersion: options.openCodeReviewVersion ?? "0.99.0",
+					nativeCommandSourceVersion:
+						options.nativeCommandSourceVersion ??
+						options.openCodeReviewVersion ??
+						"0.99.0",
 				}
 			: {}),
 		retireSession: async () => {},
@@ -676,70 +692,373 @@ it.each(["missing", "ambiguous", "completed"] as const)(
 	},
 );
 
-it("builds the bounded Pi native Skill command from the mounted directory", async () => {
-	const path = await mkdtemp(join(tmpdir(), "session-native-skill-command-"));
-	const skillDirectory: RuntimeFilesystemSkillDirectoryV1 = {
-		generationId: "a".repeat(64),
-		findSkills: () => [
+it.each([true, false])(
+	"admits the mounted Pi Skill only on the original Driver path (candidate=%s)",
+	async (paseoStdioCandidate) => {
+		const path = await mkdtemp(join(tmpdir(), "session-native-skill-command-"));
+		const skillDirectory: RuntimeFilesystemSkillDirectoryV1 = {
+			generationId: "a".repeat(64),
+			findSkills: () => [
+				{
+					schemaVersion: 1,
+					name: "workspace-summary",
+					version: "1.0.0",
+					packageDigest: "b".repeat(64),
+					manifestDigest: "c".repeat(64),
+					targetPath: ".agents/skills/workspace-summary",
+					readOnly: true,
+				},
+			],
+			readSkill: async () => new Uint8Array(),
+		};
+		const runtime = await driver(
+			path,
+			async () => ({
+				nativeId: "native-a",
+				select: async () => {},
+				prompt: async () => ({ stopReason: "completed" }),
+				cancel: async () => {},
+				close: async () => {},
+			}),
 			{
+				skillDirectory,
+				paseoStdioCandidate,
+				nativeSkillPrompt: (name, parameters) => `/skill:${name} ${parameters}`,
+			},
+		);
+		try {
+			const selection = {
 				schemaVersion: 1,
-				name: "workspace-summary",
-				version: "1.0.0",
+				kind: "native-capability",
+				operationId: "execution-a",
+				agentId: "agent-a",
+				conversationId: "conversation-a",
+				executionId: "execution-a",
+				turnId: "turn-a",
+				sessionGeneration: 1,
+				nativeSessionRef: "native-a",
+				capabilityId: "d".repeat(64),
+				directoryRevision: "e".repeat(64),
 				packageDigest: "b".repeat(64),
 				manifestDigest: "c".repeat(64),
-				targetPath: ".agents/skills/workspace-summary",
-				readOnly: true,
-			},
-		],
-		readSkill: async () => new Uint8Array(),
-	};
-	const runtime = await driver(
-		path,
-		async () => ({
-			nativeId: "native-a",
-			select: async () => {},
-			prompt: async () => ({ stopReason: "completed" }),
-			cancel: async () => {},
-			close: async () => {},
-		}),
-		{
-			skillDirectory,
-			nativeSkillPrompt: (name, parameters) => `/skill:${name} ${parameters}`,
-		},
+				parameters: "summarize files",
+				parametersDigest: "f".repeat(64),
+				capabilityName: "workspace-summary",
+				capabilitySourceVersion: "1.0.0",
+			} satisfies RuntimeNativeSkillCommandV1;
+			const invoke = () => runtime.createNativeSkillCommand(selection);
+			if (paseoStdioCandidate) {
+				expect(invoke).toThrow();
+				expect(() => runtime.resolveNativeSkillBinding(selection)).toThrow();
+				return;
+			}
+			const command = invoke();
+			expect(command).toMatchObject({
+				kind: "submit-turn",
+				operationId: "execution-a",
+				input: {
+					text: "/skill:workspace-summary summarize files",
+					attachments: [],
+				},
+			});
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
+
+it("refuses a Skill-tagged candidate command before it can run as an ordinary prompt", async () => {
+	const path = await mkdtemp(
+		join(tmpdir(), "session-native-skill-untethered-"),
 	);
+	const prompt = vi.fn(async () => ({ stopReason: "completed" }));
+	const openSession = vi.fn(async () => ({
+		nativeId: "original-session",
+		select: async () => {},
+		prompt,
+		cancel: async () => {},
+		close: async () => {},
+	}));
+	const runtime = await driver(path, openSession, {
+		paseoStdioCandidate: true,
+	});
 	try {
-		const command = runtime.createNativeSkillCommand({
-			schemaVersion: 1,
-			kind: "native-capability",
-			operationId: "execution-a",
-			agentId: "agent-a",
-			conversationId: "conversation-a",
-			executionId: "execution-a",
-			turnId: "turn-a",
-			sessionGeneration: 1,
-			nativeSessionRef: "native-a",
-			capabilityId: "d".repeat(64),
-			directoryRevision: "e".repeat(64),
-			packageDigest: "b".repeat(64),
-			manifestDigest: "c".repeat(64),
-			parameters: "summarize files",
-			parametersDigest: "f".repeat(64),
-			capabilityName: "workspace-summary",
-			capabilitySourceVersion: "1.0.0",
-		} satisfies RuntimeNativeSkillCommandV1);
-		expect(command).toMatchObject({
-			kind: "submit-turn",
-			operationId: "execution-a",
-			input: {
-				text: "/skill:workspace-summary summarize files",
-				attachments: [],
+		const ordinary = command([]);
+		if (ordinary.kind !== "submit-turn") throw new Error("Expected submit");
+		const tagged = {
+			...ordinary,
+			nativeSkill: {
+				capabilityId: "a".repeat(64),
+				directoryRevision: "b".repeat(64),
+				name: "connection-result",
+				version: "1.0.0",
+				packageDigest: "c".repeat(64),
+				manifestDigest: "d".repeat(64),
 			},
+		};
+		await expect(runtime.execute(tagged)).rejects.toMatchObject({
+			code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
 		});
+		expect(openSession).not.toHaveBeenCalled();
+		await runtime.execute(ordinary);
+		expect(prompt).toHaveBeenCalledExactlyOnceWith("describe this image");
 	} finally {
 		await runtime.close();
 		await rm(path, { recursive: true, force: true });
 	}
 });
+
+it.each([
+	["pi", "0.99.0", "skill:connection-result"],
+	["codex", "0.153.0", "connection-result"],
+	["claude", "2.1.246", "connection-result"],
+	["opencode", "1.19.6", "connection-result"],
+] as const)(
+	"keeps the verified %s Skill selection and native acceptance in the original operation journal",
+	async (provider, nativeVersion, nativeName) => {
+		const path = await mkdtemp(join(tmpdir(), "paseo-fixed-skill-invocation-"));
+		const approved: NonNullable<
+			SessionRuntimeDriverOptions["paseoFixedSkill"]
+		> = {
+			schemaVersion: 1,
+			template: provider,
+			nativeVersion,
+			name: fixedSkillManifest.name,
+			version: fixedSkillManifest.version,
+			source: { ...fixedSkillManifest.source, kind: "fixed-deployment" },
+			sourceRevision: "a".repeat(40),
+			manifestSha256: "b".repeat(64),
+			packageSha256: fixedSkillManifest.packageSha256,
+			files: fixedSkillManifest.files,
+			parameter: fixedSkillManifest.parameter,
+			packageRoot: "/opt/agent-infra-paseo-skills/connection-result",
+			entryPath: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+		};
+		const calls: string[] = [];
+		const nativeSessionId =
+			provider === "codex" ? randomUUID() : `genuine-${provider}-native`;
+		const process = randomUUID();
+		const open = () =>
+			driver(
+				path,
+				async (session) => {
+					const nativeId = `paseo:${session.runtimeSessionRef}`;
+					if (provider === "codex")
+						await session.codexThread?.bind(nativeSessionId);
+					else
+						await session.paseoProviderSession?.bind({
+							provider,
+							sessionId: nativeSessionId,
+						});
+					return {
+						nativeId,
+						select: async () => {},
+						close: async () => {},
+						cancel: async () => {},
+						discoverCommands: async ({ requireFixedSkillSource }) => {
+							expect(requireFixedSkillSource).toBe(true);
+							return {
+								nativeId,
+								commands: [{ name: nativeName, kind: "skill" }],
+							};
+						},
+						async prompt(text) {
+							const codex = session.paseoCodexSkill;
+							if (codex) {
+								expect(text).toBe(`/${nativeName} format=bullets`);
+								expect(codex.selection.path).toBe(approved.entryPath);
+								await codex.recordNativeAcceptance({
+									thread: nativeSessionId,
+									turn: "native-prompt-1",
+									process,
+								});
+								calls.push(codex.selection.parameter);
+							}
+							const skill = session.paseoSkillInvocation;
+							if (skill) {
+								expect(text).toBe(`/${nativeName} format=bullets`);
+								await skill.authority.revalidate();
+								skill.markSubmitted();
+								await skill.recordAcceptance({
+									nativeSessionId,
+									requestId: "native-prompt-1",
+								});
+								calls.push(skill.parameter);
+							}
+							return { stopReason: "completed" };
+						},
+					};
+				},
+				{
+					cursorPrefix: provider,
+					paseoStdioCandidate: true,
+					paseoFixedSkill: approved,
+					supportsInput: (input, _nativeId, browser) =>
+						paseoMessagesSupportsInput(input, browser, undefined),
+				},
+			);
+		let runtime = await open();
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			const principal = { kind: "user" as const, id: "user-a" };
+			const scope = {
+				agentId: "agent-a",
+				conversationId: "conversation-a",
+				sessionGeneration: 1,
+				executionId: "skill-a",
+			};
+			const authority = {
+				nativeSessionRef,
+				signal: AbortSignal.timeout(5_000),
+				expiresAt: Date.now() + 5_000,
+				assertCurrent: () => ({ principal, scope }),
+				revalidate: async () => ({ principal, scope }),
+				assertOperationCurrent: vi.fn(),
+			};
+			const directory = await runtime.readNativeMetadataV1("skills", authority);
+			if (
+				directory.selector !== "skills" ||
+				directory.capabilities.length !== 1
+			)
+				throw new Error("missing native fixed Skill");
+			const capability = directory.capabilities[0];
+			if (!capability) throw new Error("missing fixed Skill");
+			const chosen: RuntimeNativeSkillCommandV1 = {
+				...scope,
+				schemaVersion: 1,
+				kind: "native-capability",
+				nativeSessionRef,
+				operationId: scope.executionId,
+				turnId: "skill-turn",
+				capabilityId: capability.id,
+				directoryRevision: directory.revision,
+				capabilityName: capability.name,
+				capabilitySourceVersion: capability.source.version,
+				packageDigest: approved.packageSha256,
+				manifestDigest: approved.manifestSha256,
+				parameters: "format=bullets",
+				parametersDigest: createHash("sha256")
+					.update("format=bullets")
+					.digest("hex"),
+			};
+			for (const change of [
+				{ parameters: "format=brief" },
+				{ packageDigest: "c".repeat(64) },
+				{ directoryRevision: "d".repeat(64) },
+			]) {
+				expect(() =>
+					runtime.createNativeSkillCommand({ ...chosen, ...change }),
+				).toThrow();
+			}
+			const selected = runtime.createNativeSkillCommand(chosen);
+			await expect(runtime.execute(selected)).rejects.toMatchObject({
+				code: "RUNTIME_NATIVE_CAPABILITY_UNSUPPORTED",
+			});
+			await expect(
+				runtime.execute({
+					...command([]),
+					executionId: "unselected-slash",
+					turnId: "unselected-slash-turn",
+					operationId: "unselected-slash",
+					nativeSessionRef,
+					input: selected.input,
+				}),
+			).rejects.toMatchObject({ code: "RUNTIME_TURN_NOT_SUBMITTED" });
+			const result = await runtime.execute(selected, {
+				nativeSkill: authority,
+			});
+			expect(result.result).toEqual({ outcome: "accepted", status: "running" });
+			await runtime.close();
+			runtime = await open();
+			const state = JSON.parse(
+				await readFile(join(path, nativeSessionRef, "state.json"), "utf8"),
+			);
+			expect(state.turns.at(-1).paseoSkill).toEqual({
+				schemaVersion: 1,
+				provider,
+				sourceCommit: approved.sourceRevision,
+				packageDigest: approved.packageSha256,
+				manifestDigest: approved.manifestSha256,
+				load: "LOAD_UNPROVEN",
+				reason: "NO_TRUSTED_LOAD_RECEIPT",
+				connection: "CONNECTION_NOT_CONFIGURED",
+				acceptance: {
+					nativeSessionId,
+					requestId: "native-prompt-1",
+					...(provider === "codex" ? { process } : {}),
+				},
+			});
+			expect(await runtime.getStatus(nativeSessionRef, scope.executionId)).toBe(
+				"completed",
+			);
+			expect(await runtime.lookupOperation(selected)).toEqual({
+				state: "found",
+				record: result,
+			});
+			await runtime.execute(selected);
+			expect(calls).toEqual(["format=bullets"]);
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
+
+it.each(["claude", "pi", "opencode"] as const)(
+	"recovers the original durable %s identity without replacing it or resubmitting the first turn",
+	async (provider) => {
+		const path = await mkdtemp(join(tmpdir(), "paseo-provider-session-"));
+		const original = { provider, sessionId: "original-native" };
+		let reported = original;
+		const prompt = vi.fn(async () => ({ stopReason: "completed" }));
+		const open = vi.fn(async (session: NativeSessionOptions) => {
+			const binding = session.paseoProviderSession;
+			if (!binding)
+				throw new Error("missing durable provider identity binding");
+			if (session.nativeId) expect(binding.expected).toEqual(original);
+			await binding.bind(reported);
+			return {
+				nativeId: `paseo:${session.runtimeSessionRef}`,
+				select: async () => {},
+				prompt,
+				close: async () => {},
+				cancel: async () => {},
+			};
+		});
+		const restore = () => driver(path, open, { paseoStdioCandidate: true });
+		let runtime = await restore();
+		try {
+			const first = command([]);
+			const result = await runtime.execute(first);
+			await runtime.close();
+			runtime = await restore();
+			expect(
+				await runtime.getStatus(result.nativeSessionRef, "execution-a"),
+			).toBe("completed");
+			expect(open).toHaveBeenCalledTimes(1);
+			expect(prompt).toHaveBeenCalledTimes(1);
+
+			const next = {
+				...first,
+				executionId: "execution-b",
+				turnId: "turn-b",
+				operationId: "operation-b",
+			};
+			reported = { provider, sessionId: "replacement-native" };
+			await expect(runtime.execute(next)).rejects.toMatchObject({
+				code: "RUNTIME_NATIVE_SESSION_UNAVAILABLE",
+			});
+			expect(prompt).toHaveBeenCalledTimes(1);
+			reported = original;
+			await runtime.execute(next);
+			expect(prompt).toHaveBeenCalledTimes(2);
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("reads a discovery-only directory on the original handle before projecting callable commands", async () => {
 	const path = await mkdtemp(join(tmpdir(), "session-discovery-only-"));
@@ -1010,6 +1329,7 @@ async function compactInvocation(
 	runtime: SessionRuntimeDriver,
 	nativeSessionRef: string,
 	modelOptionId: string,
+	parameters = "",
 ) {
 	const auth = {
 		principal: { kind: "user" as const, id: "u" },
@@ -1044,8 +1364,8 @@ async function compactInvocation(
 		directoryRevision: directory.revision,
 		capabilityName: row.name,
 		capabilitySourceVersion: row.source.version,
-		parameters: "",
-		parametersDigest: createHash("sha256").update("").digest("hex"),
+		parameters,
+		parametersDigest: createHash("sha256").update(parameters).digest("hex"),
 		effect: "state_changing",
 		authorizationRecordId: "auth",
 		keyBinding: {
@@ -1062,6 +1382,342 @@ async function compactInvocation(
 	});
 	return { read, request };
 }
+
+it.each([
+	["codex", "codex", "compact", "0.153.0", ""],
+	["claude", "claude", "compact", "2.1.246", ""],
+	["pi", "pi", "autocompact", "0.99.0", "off"],
+	["opencode", "acp", "review", "1.19.6", ""],
+] as const)(
+	"passes the actual %s Driver directory identity to the SDK invocation",
+	async (template, cursorPrefix, name, version, parameters) => {
+		const path = await realpath(
+			await mkdtemp(join(tmpdir(), "paseo-native-invocation-")),
+		);
+		const thread = randomUUID();
+		const send = vi.fn(
+			async (
+				_id: string,
+				_execution: string,
+				_text: string,
+				before: () => void,
+			) => {
+				before();
+				throw new PaseoTransportError("acceptance_unknown");
+			},
+		);
+		const runtime = await driver(
+			path,
+			async (session) => {
+				const native = await openPaseoNativeSession({
+					session,
+					model: "configured/model",
+					stdioCandidate: true,
+					close: async () => {},
+					hasConfirmedModelTurn: () => false,
+					...(template === "codex" && {
+						beginModelExecution: () => () => {},
+						observeCodexCompaction: async () => ({
+							binding: Promise.resolve(undefined),
+							terminal: Promise.resolve(undefined),
+							assertCurrent() {},
+							close() {},
+						}),
+					}),
+					...(template === "claude" && { compactProvider: "claude" }),
+					...(template === "pi" && {
+						beginModelFreeCommand: () => ({ assertNoAttempt() {}, end() {} }),
+					}),
+					transport: {
+						ensureAgent: async () => {},
+						refetchAgent: async () => true,
+						commands: async () => [
+							{
+								name,
+								description: "Native command",
+								argumentHint: "",
+								kind: "command",
+							},
+						],
+						timeline: async () => ({
+							agent: {
+								provider: template,
+								activeTurn: null,
+								status: "idle",
+								persistence: { provider: template, sessionId: thread },
+							},
+							epoch: "same-daemon",
+							endCursor: { epoch: "same-daemon", seq: 4 },
+							entries: [],
+						}),
+						subscribe: async () => async () => {},
+						send,
+					},
+				} as never);
+				return session.ordinaryTurn
+					? {
+							...native,
+							async prompt() {
+								if (template === "codex")
+									await session.codexThread?.bind(thread);
+								return { stopReason: "completed" };
+							},
+						}
+					: native;
+			},
+			{
+				cursorPrefix,
+				paseoCommandDiscovery: true,
+				paseoStdioCandidate: true,
+				nativeCommandSourceVersion: version,
+				...(template === "opencode" && { openCodeReviewVersion: version }),
+			},
+		);
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			const { read, request } = await compactInvocation(
+				runtime,
+				nativeSessionRef,
+				"primary",
+				parameters,
+			);
+			expect(request.capabilityName).toBe(name);
+			await runtime.execute(request, { nativeCommand: read }).catch(() => {});
+			expect(send).toHaveBeenCalledExactlyOnceWith(
+				nativeSessionRef,
+				request.executionId,
+				parameters ? `/${name} ${parameters}` : `/${name}`,
+				expect.any(Function),
+			);
+		} finally {
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
+
+it.each(["unknown", "cancelled", "terminal persistence failure"])(
+	"keeps the original candidate Codex compaction binding across %s recovery",
+	async (expected) => {
+		const path = await mkdtemp(join(tmpdir(), "codex-candidate-compact-"));
+		const proof = {
+			process: randomUUID(),
+			thread: randomUUID(),
+			turn: randomUUID(),
+			item: randomUUID(),
+		};
+		const finish = Promise.withResolvers<void>();
+		const modelStarted = Promise.withResolvers<void>();
+		const submit = vi.fn();
+		const cancel = vi.fn(async () => {
+			finish.resolve();
+		});
+		const persistence = DurableJsonFile.prototype as unknown as {
+			persist(serialized: string): Promise<void>;
+		};
+		const persist = persistence.persist;
+		let failedCommit = false;
+		const write = vi.spyOn(persistence, "persist").mockImplementation(function (
+			this: typeof persistence,
+			serialized,
+		) {
+			if (
+				expected === "terminal persistence failure" &&
+				!failedCommit &&
+				serialized.includes('"status":"cancelled"')
+			) {
+				failedCommit = true;
+				return Promise.reject(new Error("fixture terminal commit failed"));
+			}
+			return persist.call(this, serialized);
+		});
+		const open = () =>
+			driver(
+				path,
+				async (session) => {
+					const nativeId = `paseo:${session.runtimeSessionRef}`;
+					return {
+						nativeId,
+						codexCompactObserved: true,
+						select: async () => {},
+						prompt: async () => {
+							if (session.executionId === "after-stop")
+								expect(session.codexThread?.expected).toBe(proof.thread);
+							await session.codexThread?.bind(proof.thread);
+							return { stopReason: "stop" };
+						},
+						discoverCommands: async () => ({
+							nativeId,
+							commands: [
+								{
+									name: "compact",
+									description: "Compact",
+									argumentHint: "",
+									kind: "command",
+								},
+							],
+						}),
+						compact: async (commandSession, _authority, onSubmit) => {
+							const bind = commandSession.recordCodexCompaction;
+							if (!bind) throw new Error("Missing compaction journal");
+							onSubmit();
+							submit();
+							await expect(
+								bind({ ...proof, thread: randomUUID() }),
+							).rejects.toMatchObject({
+								code: "RUNTIME_OPERATION_CONFLICT",
+							});
+							await bind(proof);
+							await commandSession.admit();
+							const model = {
+								kind: "model" as const,
+								operationRef: randomUUID(),
+								attemptRef: randomUUID(),
+								model: {
+									configVersion: "test-v1",
+									modelOptionId: "primary",
+									modelId: "model-a",
+								},
+							};
+							await commandSession.recordOperationFact?.({
+								...model,
+								phase: "intent",
+							});
+							await commandSession.recordOperationFact?.({
+								...model,
+								phase: "started",
+								startedAt: new Date().toISOString(),
+							});
+							modelStarted.resolve();
+							await finish.promise;
+							if (expected !== "unknown") return { stopReason: "aborted" };
+							await commandSession.markUnknown?.();
+							throw new Error("Compaction proof channel disappeared");
+						},
+						cancel,
+						close: async () => {},
+					};
+				},
+				{
+					cursorPrefix: "codex",
+					paseoCommandDiscovery: true,
+					paseoStdioCandidate: true,
+					completionStatus: (reason) =>
+						reason === "aborted" ? "cancelled" : "completed",
+				},
+			);
+		let runtime = await open();
+		try {
+			const { nativeSessionRef } = await runtime.execute(command([]));
+			await vi.waitFor(async () =>
+				expect(await runtime.getStatus(nativeSessionRef, "execution-a")).toBe(
+					"completed",
+				),
+			);
+			const { read, request } = await compactInvocation(
+				runtime,
+				nativeSessionRef,
+				"primary",
+			);
+			expect(
+				(await runtime.execute(request, { nativeCommand: read })).result,
+			).toEqual({ outcome: "accepted", status: "running" });
+			await modelStarted.promise;
+			const state = JSON.parse(
+				await readFile(join(path, nativeSessionRef, "state.json"), "utf8"),
+			);
+			expect(state.turns).toContainEqual(
+				expect.objectContaining({
+					executionId: request.executionId,
+					codexCompaction: proof,
+				}),
+			);
+			const stop = {
+				schemaVersion: 1 as const,
+				kind: "stop" as const,
+				operationId: "compact-stop",
+				executionId: request.executionId,
+				turnId: request.turnId,
+				agentId: request.agentId,
+				conversationId: request.conversationId,
+				sessionGeneration: request.sessionGeneration,
+				nativeSessionRef,
+			};
+			if (expected === "cancelled") {
+				expect((await runtime.execute(stop)).result).toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+			} else if (expected === "terminal persistence failure") {
+				const result = await runtime.execute(stop).then(
+					(value) => value.result,
+					() => undefined,
+				);
+				expect(failedCommit).toBe(true);
+				expect(result).not.toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+			} else finish.resolve();
+			await runtime.close();
+			runtime = await open();
+			expect(
+				await runtime.getStatus(nativeSessionRef, request.executionId),
+			).toBe(expected === "cancelled" ? "cancelled" : "unknown");
+			const replay = await runtime.execute(request, { nativeCommand: read });
+			if (expected === "cancelled") {
+				expect(replay.result).toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+				expect((await runtime.execute(stop)).result).toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+				const events = await runtime.replayEvents(
+					nativeSessionRef,
+					request.executionId,
+				);
+				expect(
+					events
+						.filter((event) => event.type === "operation")
+						.map((event) => event.payload.phase),
+				).toEqual(["intent", "started", "unknown"]);
+				expect(events.at(-1)).toMatchObject({
+					type: "completed",
+					payload: { status: "cancelled" },
+				});
+				expect(cancel).toHaveBeenCalledOnce();
+				const next = await runtime.execute({
+					...command([]),
+					nativeSessionRef,
+					operationId: "after-stop",
+					executionId: "after-stop",
+					turnId: "after-stop",
+				});
+				expect(next.nativeSessionRef).toBe(nativeSessionRef);
+				await vi.waitFor(async () =>
+					expect(await runtime.getStatus(nativeSessionRef, "after-stop")).toBe(
+						"completed",
+					),
+				);
+			} else if (expected === "terminal persistence failure") {
+				expect(replay.result).not.toEqual({
+					outcome: "accepted",
+					status: "cancelled",
+				});
+				expect((await runtime.execute(stop)).result.outcome).toBe("unknown");
+				expect(cancel).toHaveBeenCalledOnce();
+			} else expect(replay.result.outcome).toBe("unknown");
+			expect(submit).toHaveBeenCalledOnce();
+		} finally {
+			finish.resolve();
+			write.mockRestore();
+			await runtime.close();
+			await rm(path, { recursive: true, force: true });
+		}
+	},
+);
 
 it("admits the renewed Claude model request only after its compact is submitted", async () => {
 	const path = await mkdtemp(join(tmpdir(), "claude-sdk-compact-"));
@@ -1273,6 +1929,8 @@ it("restores the original Codex thread after busy and failed compact selection a
 
 it.each([
 	"codex",
+	"codex-after-scoped-skill",
+	"codex-missing-terminal",
 	"claude-expired",
 	"claude-sent",
 	"claude-before-driver",
@@ -1296,6 +1954,8 @@ it.each([
 				}
 				await session.admit();
 				await finish.promise;
+				if (scenario === "codex-missing-terminal")
+					throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
 				return { stopReason: "stop" };
 			},
 		);
@@ -1325,6 +1985,8 @@ it.each([
 							],
 						}),
 						compact,
+						...(scenario === "codex-after-scoped-skill" &&
+							opened.length === 1 && { compactRequiresReopen: true as const }),
 						cancel: async () => {
 							finish.resolve();
 						},
@@ -1333,7 +1995,7 @@ it.each([
 				},
 				{
 					paseoCommandDiscovery: true,
-					cursorPrefix: scenario === "codex" ? "codex" : "claude",
+					cursorPrefix: scenario.startsWith("codex") ? "codex" : "claude",
 					modelOptions: [
 						{
 							modelOptionId: "primary",
@@ -1407,7 +2069,8 @@ it.each([
 				},
 				selection: {
 					schemaVersion: 1,
-					modelOptionId: "secondary",
+					modelOptionId:
+						scenario === "codex-after-scoped-skill" ? "primary" : "secondary",
 					reasoningLevel: "high",
 				},
 			});
@@ -1436,7 +2099,7 @@ it.each([
 			}
 			const accepted = await runtime.execute(request, { nativeCommand: read });
 			expect(await runtime.recordExpiredNativeCommand(request)).toBeUndefined();
-			if (scenario !== "codex") {
+			if (!scenario.startsWith("codex")) {
 				const expected =
 					scenario === "claude-expired"
 						? {
@@ -1476,13 +2139,45 @@ it.each([
 				record: { result: { status: "running" } },
 			});
 			finish.resolve();
+			if (scenario === "codex-missing-terminal") {
+				await runtime.close();
+				runtime = await open();
+				const refused = {
+					outcome: "unknown",
+					code: "RUNTIME_ACCEPTANCE_UNKNOWN",
+				};
+				expect(await runtime.lookupOperation(request)).toMatchObject({
+					state: "found",
+					record: { result: refused },
+				});
+				expect(
+					await runtime.execute(request, { nativeCommand: read }),
+				).toMatchObject({ result: refused });
+				expect(send).toHaveBeenCalledOnce();
+				return;
+			}
 			await vi.waitFor(async () =>
 				expect(
 					await runtime.getStatus(original.nativeSessionRef, "compact-b"),
 				).toBe("completed"),
 			);
+			const settled = await runtime.lookupOperation(request);
+			expect(settled).toMatchObject({
+				state: "found",
+				record: {
+					schemaVersion: 2,
+					kind: "native-command",
+					nativeSessionRef: original.nativeSessionRef,
+					operationId: request.operationId,
+					result: { outcome: "accepted", status: "completed" },
+				},
+			});
 			await runtime.close();
 			runtime = await open();
+			expect(await runtime.lookupOperation(request)).toEqual(settled);
+			expect(
+				await runtime.getStatus(original.nativeSessionRef, request.executionId),
+			).toBe("completed");
 			expect(
 				await runtime.execute(request, { nativeCommand: read }),
 			).toMatchObject({ result: { status: "completed" } });

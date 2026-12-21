@@ -1,9 +1,17 @@
+import {
+	type PaseoStdioCandidateIdentityV1,
+	PaseoStdioCandidateIdentityV1Schema,
+} from "@agent-infra/contracts/runtime";
 import { configurePaseoClaude } from "./claude-paseo.js";
 import { configurePaseoOpenCode } from "./opencode-paseo.js";
 import {
 	configurePaseoCodex,
 	type PaseoCodexRuntimeOptions,
 } from "./paseo-codex-runtime.js";
+import {
+	type PaseoFixedSkillInstallation,
+	verifyPaseoFixedSkill,
+} from "./paseo-fixed-skill.js";
 import {
 	openPaseoSessionDriver,
 	type PaseoDriverProfile,
@@ -14,9 +22,16 @@ import {
 	type ProviderTemplate,
 } from "./provider-registry.js";
 
+const executableCandidate = PaseoStdioCandidateIdentityV1Schema.required({
+	sourceCommit: true,
+});
+
 type PaseoRuntimeOptions = PaseoPiRuntimeOptions &
 	Pick<PaseoCodexRuntimeOptions, "textOnly" | "authorizeModelAction"> & {
 		readonly executable?: string;
+		readonly stdioCandidate?: PaseoStdioCandidateIdentityV1 & {
+			sourceCommit: string;
+		};
 		readonly workspaceScope?: string;
 	};
 
@@ -42,5 +57,25 @@ export async function openPaseoRuntime(
 	options: PaseoRuntimeOptions,
 ) {
 	assertRegisteredProvider(template, "paseo-sdk-pod");
-	return openPaseoSessionDriver(template, await profiles[template](options));
+	let fixedSkill: PaseoFixedSkillInstallation | undefined;
+	if (options.stdioCandidate !== undefined) {
+		const candidate = executableCandidate.safeParse(options.stdioCandidate);
+		if (!candidate.success || candidate.data.provider !== template)
+			throw new Error("RUNTIME_CONFIGURATION_INVALID");
+		fixedSkill = await verifyPaseoFixedSkill(
+			template,
+			candidate.data.sourceCommit,
+		);
+	}
+	// A candidate requires its own verified explicit Skill source. Do not
+	// preload Skills from the original SDK path through a provider bootstrap.
+	const profileOptions = options.stdioCandidate
+		? { ...options, deploymentSkillScope: undefined, skillDirectory: undefined }
+		: options;
+	return openPaseoSessionDriver(
+		template,
+		await profiles[template](profileOptions),
+		options.stdioCandidate,
+		fixedSkill,
+	);
 }

@@ -7,6 +7,19 @@ import {
 	type OpenCodePaseoRead,
 	openPaseoReadTurn,
 } from "./opencode-paseo-read.js";
+import type {
+	PaseoCodexCompaction,
+	PaseoCodexCompactModelPermit,
+	PaseoCodexSkill,
+	PaseoCodexSkillModelPermit,
+	PaseoCodexSkillSelection,
+	PaseoCodexSkillSource,
+} from "./paseo-codex-compaction.js";
+import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
+import type {
+	PaseoSkillObservation,
+	PaseoSkillParameter,
+} from "./paseo-skill-observation.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import {
 	isPaseoSubmissionConflict,
@@ -25,6 +38,31 @@ import { boundedRuntimeSkillRead } from "./skill-hub-directory.js";
 type SessionInput = {
 	session: NativeSessionOptions;
 	model: string;
+	stdioCandidate?: boolean;
+	paseoFixedSkill?: PaseoFixedSkillInstallation;
+	observeCodexSkillCatalog?: (
+		thread: string,
+		source: PaseoCodexSkillSource,
+		signal: AbortSignal,
+		list: () => Promise<unknown>,
+	) => Promise<boolean>;
+	observeCodexCompaction?: (
+		thread: string,
+		signal: AbortSignal,
+	) => Promise<PaseoCodexCompaction>;
+	observeCodexSkill?: (
+		thread: string,
+		selection: PaseoCodexSkillSelection,
+		signal: AbortSignal,
+		expiresAt?: number,
+	) => Promise<PaseoCodexSkill>;
+	observeProviderSkill?: (
+		nativeSessionId: string,
+		parameter: PaseoSkillParameter,
+		expiresAt: number,
+		signal: AbortSignal,
+	) => Promise<PaseoSkillObservation>;
+	confirmOpenCodeReview?: PaseoTransport["confirmOpenCodeReview"];
 	transport: Pick<
 		PaseoTransport,
 		| "ensureAgent"
@@ -39,8 +77,17 @@ type SessionInput = {
 	close: () => Promise<void>;
 	exited?: Promise<void>;
 	turnInterrupted?: Promise<void>;
-	beginModelExecution?: (compactSession?: NativeSessionOptions) => () => void;
+	beginModelExecution?: (
+		compactSession?: NativeSessionOptions,
+		compactPermit?: PaseoCodexCompactModelPermit,
+		skillPermit?: PaseoCodexSkillModelPermit,
+	) => () => void;
+	cancelCodexModelTurn?: (binding: CodexTurnBinding) => Promise<void>;
 	assertModelIdle?: () => void;
+	beginModelFreeCommand?: () => {
+		assertNoAttempt(): void;
+		end(): void;
+	};
 	compactProvider?: "claude";
 	prepareSelection?: () => Promise<void>;
 	openCodeRead?: OpenCodePaseoRead;
@@ -51,7 +98,88 @@ type SessionInput = {
 	};
 };
 
+type CodexTurnBinding = NonNullable<Awaited<PaseoCodexSkill["binding"]>>;
+type IdleCodexSkillTurn = {
+	epoch: string;
+	turnId: string;
+	status: "idle" | "error";
+};
+type CodexStop = {
+	binding?: CodexTurnBinding;
+	idleSkillTerminal?: PromiseWithResolvers<IdleCodexSkillTurn | undefined>;
+	controlStarted: PromiseWithResolvers<void>;
+	terminalObserved: PromiseWithResolvers<void>;
+	hasPreparedStop?(): boolean;
+	nativeTerminal?: "stop" | "error" | "aborted";
+	originalTerminal?: "stop" | "error" | "aborted";
+	control?: {
+		binding: CodexTurnBinding | undefined;
+		drained: PromiseWithResolvers<void>;
+	};
+	settled: PromiseWithResolvers<void>;
+};
+
 const unknown = () => new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
+const codexStopObservationMs = 2_000;
+const codexNativeExecutionMs = 120_000;
+const codexTerminalStopReason = {
+	completed: "stop",
+	failed: "error",
+	interrupted: "aborted",
+} as const;
+
+function hasPreparedCodexStop(stop: CodexStop): boolean {
+	try {
+		return stop.binding !== undefined && stop.hasPreparedStop?.() === true;
+	} catch {
+		return false;
+	}
+}
+
+async function awaitPreparedCodexStop(stop: CodexStop, signal: AbortSignal) {
+	if (!stop.control && hasPreparedCodexStop(stop)) {
+		await Promise.race([
+			stop.controlStarted.promise,
+			delay(codexNativeExecutionMs, undefined, { ref: false, signal }),
+		]);
+		if (!stop.control) throw unknown();
+	}
+}
+
+function awaitCodexTerminalObservation(stop: CodexStop) {
+	return Promise.race([
+		stop.terminalObserved.promise.then(() => true),
+		stop.settled.promise.then(() => false),
+		delay(codexStopObservationMs, false, { ref: false }),
+	]);
+}
+
+function readIdleCodexSkillTurn(
+	page: Awaited<ReturnType<PaseoTransport["timeline"]>>,
+	thread: string,
+	turnId: string | undefined,
+): IdleCodexSkillTurn | undefined {
+	if (
+		!turnId ||
+		!page.epoch ||
+		(page.agent?.status !== "idle" && page.agent?.status !== "error") ||
+		page.agent.activeTurn !== null ||
+		page.agent.provider !== "codex" ||
+		page.agent.persistence?.provider !== "codex" ||
+		page.agent.persistence.sessionId !== thread ||
+		page.entries.some(
+			(row) =>
+				row.turnId !== turnId &&
+				!(
+					page.agent?.status === "error" &&
+					row.turnId === undefined &&
+					row.item.type === "assistant_message"
+				),
+		)
+	)
+		return;
+	return { epoch: page.epoch, turnId, status: page.agent.status };
+}
 
 function shellPhase(
 	status: string,
@@ -117,28 +245,45 @@ export async function openPaseoNativeSession({
 	session,
 	transport,
 	model,
+	stdioCandidate,
+	paseoFixedSkill,
+	observeCodexSkillCatalog,
+	observeCodexCompaction,
+	observeCodexSkill,
+	observeProviderSkill,
+	confirmOpenCodeReview,
 	hasConfirmedModelTurn,
 	close,
 	exited,
 	turnInterrupted,
 	beginModelExecution,
+	cancelCodexModelTurn,
 	assertModelIdle,
+	beginModelFreeCommand,
 	compactProvider,
 	prepareSelection,
 	openCodeRead,
 	finalAnswerFiles,
 	piWorkspaceRead,
 }: SessionInput): Promise<
-	NativeSession & { handleCancellationStreamLoss(): Promise<boolean> }
+	NativeSession & {
+		handleCancellationStreamLoss(): Promise<boolean>;
+		isObservingCodexStop(executionId: string | undefined): boolean;
+	}
 > {
 	// Claude lists skills alongside commands. A skill's free-form help may include
 	// newlines and is outside the command directory and its revision.
-	function commandRows(rows: Awaited<ReturnType<PaseoTransport["commands"]>>) {
+	function commandRows(
+		rows: Awaited<ReturnType<PaseoTransport["commands"]>>,
+		approvedClaudeSkill?: string,
+	) {
 		if (rows.length > 128)
 			throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
 		return sdkCommands.parse(
 			compactProvider === "claude"
-				? rows.filter((row) => row.kind !== "skill")
+				? rows.filter(
+						(row) => row.kind !== "skill" || row.name === approvedClaudeSkill,
+					)
 				: rows,
 		);
 	}
@@ -170,13 +315,232 @@ export async function openPaseoNativeSession({
 	};
 	void exited?.then(disconnected, disconnected);
 	void turnInterrupted?.then(stopObserving, stopObserving);
-	let active: { messageId: string; text: string } | undefined;
+	let active:
+		| {
+				messageId: string;
+				text: string;
+				codexStop?: CodexStop;
+				codexCompaction?: {
+					thread: string;
+					epoch: string;
+				};
+		  }
+		| undefined;
 	// A model connection may close before the daemon publishes the requested stop.
 	let cancellation: "requested" | "interrupted" | "confirmed" | undefined;
+	let confirmedCodexStop: string | undefined;
+	async function cancelWithCodexObservation(
+		stop: CodexStop | undefined,
+		interrupt: boolean,
+	) {
+		let expired = false;
+		if (stop?.control) {
+			const { binding, drained } = stop.control;
+			drained.resolve(
+				Promise.race([
+					Promise.resolve().then(() => {
+						if (!binding || !cancelCodexModelTurn) throw unknown();
+						return cancelCodexModelTurn(binding);
+					}),
+					delay(codexNativeExecutionMs, undefined, { ref: false }).then(() => {
+						throw unknown();
+					}),
+				]),
+			);
+		}
+		try {
+			if (interrupt) await transport.cancel(id);
+		} finally {
+			// Wait briefly for independent terminal evidence. Once seen, allow the
+			// bounded native execution window for model drain and local settlement.
+			if (stop && (await awaitCodexTerminalObservation(stop))) {
+				const settled = await Promise.race([
+					stop.settled.promise.then(() => true),
+					delay(codexNativeExecutionMs, false, { ref: false }),
+				]);
+				if (!settled) {
+					lifetime.abort();
+					await retire();
+					expired = true;
+				}
+			}
+		}
+		if (expired) throw unknown();
+	}
 	function recordCancellationTerminal(reason: string) {
 		if (reason === "aborted" && cancellation) cancellation = "confirmed";
 		else if (cancellation === "interrupted") throw unknown();
 	}
+	const codexCompact =
+		stdioCandidate && beginModelExecution && observeCodexCompaction
+			? ({
+					codexCompactObserved: true,
+					async compact(commandSession, authority, onSubmit, command) {
+						const { executionId, recordCodexCompaction } = commandSession;
+						const thread = commandSession.codexThread?.expected;
+						if (
+							active ||
+							!executionId ||
+							!thread ||
+							!recordCodexCompaction ||
+							!command ||
+							command.executionId !== executionId ||
+							command.nativeSessionRef !== id
+						)
+							throw unknown();
+						const signal = AbortSignal.any([
+							authority.signal,
+							lifetime.signal,
+							AbortSignal.timeout(120_000),
+						]);
+						const assertCurrent = () => {
+							signal.throwIfAborted();
+							authority.assertCurrent();
+						};
+						const revalidate = async () => {
+							await authority.revalidate();
+							assertCurrent();
+						};
+						await revalidate();
+						const commands = commandRows(
+							await transport.commands(id, signal, revalidate, () => true),
+						);
+						const catalog = projectDiscoveredPaseoCommands({
+							nativeSessionRef: id,
+							nativeId,
+							configVersion: commandSession.modelFact?.()?.configVersion ?? "",
+							directory: { nativeId, commands },
+							compactVersion: command.capabilitySourceVersion,
+							codexCompactObserved: true,
+							stdioCandidate,
+						});
+						if (
+							catalog.revision !== command.directoryRevision ||
+							!catalog.capabilities.some(
+								(row) =>
+									row.id === command.capabilityId && row.name === "compact",
+							)
+						)
+							throw unknown();
+						const before = await transport.timeline(
+							id,
+							{ direction: "tail", limit: 1 },
+							revalidate,
+						);
+						assertCurrent();
+						if (
+							before.agent?.activeTurn !== null ||
+							before.agent.provider !== "codex" ||
+							before.agent.persistence?.provider !== "codex" ||
+							before.agent.persistence.sessionId !== thread ||
+							before.agent.status !== "idle" ||
+							!before.epoch ||
+							!before.endCursor ||
+							before.error ||
+							before.reset ||
+							before.staleCursor ||
+							before.gap ||
+							before.hasNewer
+						)
+							throw unknown();
+						const witness = await observeCodexCompaction(thread, signal);
+						const codexStop: CodexStop = {
+							controlStarted: Promise.withResolvers<void>(),
+							terminalObserved: Promise.withResolvers<void>(),
+							settled: Promise.withResolvers<void>(),
+							hasPreparedStop: () =>
+								!signal.aborted && authority.hasPreparedStop?.() === true,
+						};
+						const request = {
+							messageId: executionId,
+							text: "/compact",
+							codexStop,
+							codexCompaction: { thread, epoch: before.epoch },
+						};
+						active = request;
+						let submitted = false;
+						let end: (() => void) | undefined;
+						const bound = witness.binding.then(async (binding) => {
+							if (!binding || !submitted || binding.thread !== thread) return;
+							await revalidate();
+							await recordCodexCompaction(binding);
+							await revalidate();
+							await commandSession.admit();
+							assertCurrent();
+							codexStop.binding = binding;
+							return binding;
+						});
+						void bound.catch(() => {});
+						const observedTerminal = Promise.all([
+							bound,
+							witness.terminal,
+						]).then(([binding, status]) => {
+							signal.throwIfAborted();
+							if (!binding || !status) throw unknown();
+							codexStop.nativeTerminal = codexTerminalStopReason[status];
+							codexStop.terminalObserved.resolve();
+							return status;
+						});
+						void observedTerminal.catch(() => {});
+						try {
+							await transport.send(id, executionId, request.text, () => {
+								assertCurrent();
+								end = beginModelExecution(commandSession, {
+									binding: bound,
+									assertCurrent() {
+										witness.assertCurrent();
+										assertCurrent();
+									},
+								});
+								allowColdResume = false;
+								submitted = true;
+								onSubmit();
+							});
+							const status = await observedTerminal;
+							signal.throwIfAborted();
+							// Stop revokes business authority. A matching terminal still settles
+							// the original operation through its already authorized control path.
+							await awaitPreparedCodexStop(codexStop, signal);
+							const control = codexStop.control;
+							if (control) await control.drained.promise;
+							else assertCurrent();
+							signal.throwIfAborted();
+							if (status === "failed" || status === "interrupted") {
+								if (control) confirmedCodexStop = executionId;
+								return {
+									stopReason: status === "failed" ? "error" : "aborted",
+								};
+							}
+							if (!hasConfirmedModelTurn()) throw unknown();
+							await commandSession.update({
+								type: "tool",
+								payload: {
+									toolCallId: executionId,
+									name: "native.compact",
+									phase: "completed",
+								},
+							});
+							if (control) confirmedCodexStop = executionId;
+							return { stopReason: "stop" };
+						} catch (error) {
+							if (submitted) {
+								lifetime.abort();
+								await retire().catch(() => {});
+								await commandSession.markUnknown?.();
+							}
+							throw error;
+						} finally {
+							try {
+								end?.();
+								witness.close();
+							} finally {
+								if (active === request) active = undefined;
+								codexStop.settled.resolve();
+							}
+						}
+					},
+				} satisfies Pick<NativeSession, "compact" | "codexCompactObserved">)
+			: {};
 	return {
 		nativeId,
 		assertModelIdle,
@@ -220,7 +584,8 @@ export async function openPaseoNativeSession({
 			}
 			return exits;
 		},
-		...(beginModelExecution || compactProvider
+		...codexCompact,
+		...(compactProvider || (beginModelExecution && !stdioCandidate)
 			? ({
 					async compact(commandSession, authority, onSubmit, command) {
 						const signal = AbortSignal.any([
@@ -253,6 +618,7 @@ export async function openPaseoNativeSession({
 								configVersion: session.modelFact?.()?.configVersion ?? "",
 								directory: { nativeId, commands },
 								compactProvider,
+								stdioCandidate,
 								compactVersion: command.capabilitySourceVersion,
 							});
 							if (
@@ -324,6 +690,17 @@ export async function openPaseoNativeSession({
 									(row) => row.seqEnd > previous,
 								);
 								const [request, ...following] = rows;
+								if (
+									stdioCandidate &&
+									compactProvider &&
+									(page.agent?.status === "error" ||
+										rows.some(
+											(row, index) =>
+												row.seqStart !==
+												(rows[index - 1]?.seqEnd ?? previous) + 1,
+										))
+								)
+									throw unknown();
 								// Paseo appends informational notices after a completed compaction.
 								const compactions = following.filter(
 									(row) =>
@@ -358,6 +735,19 @@ export async function openPaseoNativeSession({
 									last.item.status === "completed" &&
 									page.agent?.activeTurn === null
 								) {
+									if (stdioCandidate && compactProvider) {
+										const [loading] = compactions;
+										if (
+											page.agent.status !== "idle" ||
+											!request?.turnId ||
+											compactions.length !== 2 ||
+											loading?.item.type !== "compaction" ||
+											loading.item.status !== "loading" ||
+											loading.turnId !== request.turnId ||
+											last.turnId !== request.turnId
+										)
+											throw unknown();
+									}
 									if (!hasConfirmedModelTurn()) throw unknown();
 									await commandSession.update({
 										type: "tool",
@@ -392,6 +782,17 @@ export async function openPaseoNativeSession({
 			}
 			return true;
 		},
+		isObservingCodexStop(executionId) {
+			if (executionId === undefined) return false;
+			if (confirmedCodexStop === executionId) return true;
+			const stop = active?.messageId === executionId && active.codexStop;
+			if (!stop) return false;
+			return stop.control
+				? stop.control.binding !== undefined
+				: stop.nativeTerminal !== undefined &&
+						(stop.nativeTerminal !== "stop" || hasConfirmedModelTurn()) &&
+						hasPreparedCodexStop(stop);
+		},
 		async select(requested, effort) {
 			if (
 				requested !== model ||
@@ -405,6 +806,7 @@ export async function openPaseoNativeSession({
 			expiresAt,
 			revalidate,
 			resumeForInvocation,
+			requireFixedSkillSource,
 		}) {
 			const remaining = expiresAt - Date.now();
 			if (
@@ -420,18 +822,45 @@ export async function openPaseoNativeSession({
 			]);
 			try {
 				current.throwIfAborted();
-				const rows = await boundedRuntimeSkillRead({
-					pending: transport.commands(
-						id,
+				const list = () =>
+					boundedRuntimeSkillRead({
+						pending: transport.commands(
+							id,
+							current,
+							revalidate,
+							() => resumeForInvocation === true && allowColdResume,
+						),
+						signal: current,
+						expiresAt,
+					});
+				let rows: Awaited<ReturnType<typeof list>>;
+				if (requireFixedSkillSource && paseoFixedSkill?.template === "codex") {
+					const thread = session.codexThread?.expected;
+					if (!thread || !observeCodexSkillCatalog) throw unknown();
+					let observed: Awaited<ReturnType<typeof list>> | undefined;
+					const source = {
+						name: paseoFixedSkill.name,
+						path: paseoFixedSkill.entryPath,
+					};
+					const confirmed = await observeCodexSkillCatalog(
+						thread,
+						source,
 						current,
-						revalidate,
-						() => resumeForInvocation === true && allowColdResume,
-					),
-					signal: current,
-					expiresAt,
-				});
+						async () => {
+							observed = await list();
+						},
+					);
+					if (!observed) throw unknown();
+					rows = observed.filter(
+						(row) =>
+							row.kind !== "skill" || (confirmed && row.name === source.name),
+					);
+				} else rows = await list();
 				current.throwIfAborted();
-				const commands = commandRows(rows);
+				const commands = commandRows(
+					rows,
+					requireFixedSkillSource ? paseoFixedSkill?.name : undefined,
+				);
 				if (
 					Date.now() >= expiresAt ||
 					new Set(commands.map((row) => row.name)).size !== commands.length ||
@@ -443,90 +872,103 @@ export async function openPaseoNativeSession({
 				throw new Error("RUNTIME_NATIVE_COMMAND_DIRECTORY_UNAVAILABLE");
 			}
 		},
-		async setAutoCompaction(enabled, messageId, authority, onSubmit) {
-			const signal = AbortSignal.any([
-				authority.signal,
-				lifetime.signal,
-				AbortSignal.timeout(15_000),
-			]);
-			const assertCurrent = () => {
-				signal.throwIfAborted();
-				authority.assertCurrent();
-			};
-			const text = enabled ? "/autocompact on" : "/autocompact off";
-			const confirmation = enabled
-				? "Auto-compaction enabled."
-				: "Auto-compaction disabled.";
-			assertCurrent();
-			if (active || !messageId) throw unknown();
-			const before = await transport.timeline(id, {
-				direction: "tail",
-				limit: 1,
-			});
-			assertCurrent();
-			if (
-				before.agent?.activeTurn !== null ||
-				!before.epoch ||
-				before.error ||
-				before.reset ||
-				before.staleCursor ||
-				before.gap ||
-				before.hasNewer ||
-				(before.entries.length > 0 && !before.endCursor)
-			)
-				throw unknown();
-			const previous = before.endCursor?.seq ?? 0;
-			await transport.send(id, messageId, text, () => {
+		setAutoCompaction:
+			beginModelFreeCommand &&
+			(async (enabled, messageId, authority, onSubmit) => {
+				const signal = AbortSignal.any([
+					authority.signal,
+					lifetime.signal,
+					AbortSignal.timeout(15_000),
+				]);
+				const assertCurrent = () => {
+					signal.throwIfAborted();
+					authority.assertCurrent();
+					modelFree?.assertNoAttempt();
+				};
+				let modelFree:
+					| ReturnType<NonNullable<typeof beginModelFreeCommand>>
+					| undefined;
+				const text = enabled ? "/autocompact on" : "/autocompact off";
+				const confirmation = enabled
+					? "Auto-compaction enabled."
+					: "Auto-compaction disabled.";
 				assertCurrent();
-				onSubmit?.();
-			});
-			// Pi handles this command out of band. On the exclusive, idle daemon its
-			// two ungrouped rows must immediately follow the pre-submit cursor.
-			for (;;) {
-				assertCurrent();
-				const page = await transport.timeline(id, {
+				if (active || !messageId) throw unknown();
+				const before = await transport.timeline(id, {
 					direction: "tail",
-					limit: 3,
+					limit: 1,
 				});
 				assertCurrent();
 				if (
-					page.epoch !== before.epoch ||
-					page.error ||
-					page.reset ||
-					page.staleCursor ||
-					page.gap ||
-					page.hasNewer ||
-					page.agent?.activeTurn !== null
+					before.agent?.activeTurn !== null ||
+					!before.epoch ||
+					before.error ||
+					before.reset ||
+					before.staleCursor ||
+					before.gap ||
+					before.hasNewer ||
+					(before.entries.length > 0 && !before.endCursor)
 				)
 					throw unknown();
-				const rows = page.entries.filter((r) => r.seqEnd > previous);
-				const [request, result] = rows;
-				if (
-					rows.length > 2 ||
-					(request &&
-						(request.seqStart !== previous + 1 ||
-							request.seqEnd !== request.seqStart ||
-							request.turnId ||
-							request.item.type !== "user_message" ||
-							request.item.clientMessageId !== messageId ||
-							request.item.text !== text))
-				)
-					throw unknown();
-				if (result) {
-					if (
-						!request ||
-						result.seqStart !== previous + 2 ||
-						result.seqEnd !== result.seqStart ||
-						result.turnId ||
-						result.item.type !== "assistant_message" ||
-						result.item.text !== confirmation
-					)
-						throw unknown();
-					return { stopReason: "stop" };
+				const previous = before.endCursor?.seq ?? 0;
+				await authority.revalidate();
+				assertCurrent();
+				modelFree = beginModelFreeCommand();
+				try {
+					await transport.send(id, messageId, text, () => {
+						assertCurrent();
+						onSubmit?.();
+					});
+					// Pi handles this command out of band. On the exclusive, idle daemon its
+					// two ungrouped rows must immediately follow the pre-submit cursor.
+					for (;;) {
+						assertCurrent();
+						const page = await transport.timeline(id, {
+							direction: "tail",
+							limit: 3,
+						});
+						assertCurrent();
+						if (
+							page.epoch !== before.epoch ||
+							page.error ||
+							page.reset ||
+							page.staleCursor ||
+							page.gap ||
+							page.hasNewer ||
+							page.agent?.activeTurn !== null
+						)
+							throw unknown();
+						const rows = page.entries.filter((r) => r.seqEnd > previous);
+						const [request, result] = rows;
+						if (
+							rows.length > 2 ||
+							(request &&
+								(request.seqStart !== previous + 1 ||
+									request.seqEnd !== request.seqStart ||
+									request.turnId ||
+									request.item.type !== "user_message" ||
+									request.item.clientMessageId !== messageId ||
+									request.item.text !== text))
+						)
+							throw unknown();
+						if (result) {
+							if (
+								!request ||
+								result.seqStart !== previous + 2 ||
+								result.seqEnd !== result.seqStart ||
+								result.turnId ||
+								result.item.type !== "assistant_message" ||
+								result.item.text !== confirmation
+							)
+								throw unknown();
+							return { stopReason: "stop" };
+						}
+						await delay(150, undefined, { signal });
+					}
+				} finally {
+					modelFree?.end();
 				}
-				await delay(150, undefined, { signal });
-			}
-		},
+			}),
 		async prompt(input) {
 			const prompt =
 				typeof input === "string"
@@ -537,22 +979,61 @@ export async function openPaseoNativeSession({
 								.join("\n")
 						: undefined;
 			const messageId = session.executionId;
+			const skill = session.paseoCodexSkill;
+			const fixedSkill = session.paseoSkillInvocation;
+			const providerSession = session.paseoProviderSession?.expected;
+			const thread = session.codexThread?.expected;
+			const skillPrompt =
+				skill && `/${skill.selection.name} ${skill.selection.parameter}`;
 			if (
 				active ||
 				!messageId ||
 				typeof prompt !== "string" ||
-				(prompt.trimStart().startsWith("/") &&
-					!(prompt === "/review" && session.openCodeReview))
+				(skill
+					? !stdioCandidate ||
+						!thread ||
+						!observeCodexSkill ||
+						!beginModelExecution ||
+						prompt !== skillPrompt ||
+						session.openCodeReview !== undefined
+					: fixedSkill
+						? !stdioCandidate ||
+							providerSession?.provider !== fixedSkill.provider ||
+							!observeProviderSkill ||
+							prompt !== `/${fixedSkill.name} ${fixedSkill.parameter}` ||
+							session.openCodeReview !== undefined
+						: prompt.trimStart().startsWith("/") &&
+							!(prompt === "/review" && session.openCodeReview))
 			)
 				throw unknown();
 			lifetime.signal.throwIfAborted();
 			cancellation = undefined;
-			const request = { messageId, text: prompt };
+			const codexStop: CodexStop | undefined = skill && {
+				controlStarted: Promise.withResolvers<void>(),
+				terminalObserved: Promise.withResolvers<void>(),
+				idleSkillTerminal: Promise.withResolvers<
+					IdleCodexSkillTurn | undefined
+				>(),
+				settled: Promise.withResolvers<void>(),
+			};
+			const request = { messageId, text: prompt, codexStop };
 			active = request;
 			const terminals = new Map<string, "stop" | "aborted" | "error">();
 			const observation = new AbortController();
 			const events = new EventTarget();
 			const signal = AbortSignal.any([lifetime.signal, observation.signal]);
+			if (codexStop)
+				codexStop.hasPreparedStop = () =>
+					!signal.aborted && skill?.authority.hasPreparedStop?.() === true;
+			const stopBeforeAcceptance = () => observation.abort();
+			fixedSkill?.authority.signal.addEventListener(
+				"abort",
+				stopBeforeAcceptance,
+				{ once: true },
+			);
+			skill?.authority.signal.addEventListener("abort", stopBeforeAcceptance, {
+				once: true,
+			});
 			const reads =
 				openCodeRead && !session.openCodeReview
 					? openPaseoReadTurn(session, openCodeRead, signal)
@@ -571,6 +1052,10 @@ export async function openPaseoNativeSession({
 			let boundTurn: string | undefined;
 			let epoch: string | undefined;
 			let unsubscribe: (() => Promise<void>) | undefined;
+			let skillWitness: PaseoCodexSkill | undefined;
+			let nativeSkillTerminal: Awaited<PaseoCodexSkill["terminal"]>;
+			let providerWitness: PaseoSkillObservation | undefined;
+			let providerAcceptance: Promise<void> | undefined;
 			try {
 				unsubscribe = await transport.subscribe(id, (message) => {
 					const { event } = message;
@@ -615,6 +1100,13 @@ export async function openPaseoNativeSession({
 						event.type === "turn_canceled" ||
 						event.type === "turn_failed"
 					) {
+						if (skill) {
+							// An old native turn can finish the SDK's projected foreground
+							// turn. Read its timeline without consuming that projected status.
+							timelineChanged = true;
+							events.dispatchEvent(new Event("change"));
+							return;
+						}
 						if (!event.turnId || terminals.size >= 32) {
 							observation.abort();
 							return;
@@ -632,6 +1124,125 @@ export async function openPaseoNativeSession({
 				});
 				signal.throwIfAborted();
 				const review = session.openCodeReview;
+				let beforeReview: { epoch: string; seq: number } | undefined;
+				let skillPermit: PaseoCodexSkillModelPermit | undefined;
+				if (skill && thread && observeCodexSkill && codexStop) {
+					const revalidate = async () => {
+						signal.throwIfAborted();
+						await skill.authority.revalidate();
+						signal.throwIfAborted();
+					};
+					const skills = await transport.commands(
+						id,
+						signal,
+						revalidate,
+						() => true,
+					);
+					const selected = skills.filter(
+						(row) => row.name === skill.selection.name,
+					);
+					if (
+						skills.length > 128 ||
+						selected.length !== 1 ||
+						selected[0]?.kind !== "skill"
+					)
+						throw unknown();
+					await revalidate();
+					const witness = await observeCodexSkill(
+						thread,
+						skill.selection,
+						signal,
+						skill.authority.expiresAt,
+					);
+					skillWitness = witness;
+					const binding = witness.binding.then(async (binding) => {
+						if (!sent || !binding || binding.thread !== thread) return;
+						await revalidate();
+						await skill.recordNativeAcceptance(binding);
+						signal.throwIfAborted();
+						skill.authority.assertCurrent();
+						skill.authority.signal.removeEventListener(
+							"abort",
+							stopBeforeAcceptance,
+						);
+						codexStop.binding = binding;
+						return binding;
+					});
+					void binding.catch(() => observation.abort());
+					void witness.terminal.then((terminal) => {
+						if (!terminal) observation.abort();
+						else {
+							void binding.then(
+								(accepted) => {
+									if (accepted && !signal.aborted) {
+										codexStop.nativeTerminal =
+											codexTerminalStopReason[terminal];
+										codexStop.terminalObserved.resolve();
+									}
+								},
+								() => {},
+							);
+							nativeSkillTerminal = terminal;
+							timelineChanged = true;
+							events.dispatchEvent(new Event("change"));
+						}
+					});
+					skillPermit = {
+						binding,
+						assertCurrent() {
+							signal.throwIfAborted();
+							witness.assertCurrent();
+						},
+					};
+					await revalidate();
+				}
+				if (fixedSkill && providerSession && observeProviderSkill) {
+					const revalidate = async () => {
+						signal.throwIfAborted();
+						await fixedSkill.authority.revalidate();
+						signal.throwIfAborted();
+					};
+					const rows = await transport.commands(
+						id,
+						signal,
+						revalidate,
+						() => true,
+					);
+					const selected = rows.filter((row) => row.name === fixedSkill.name);
+					if (
+						rows.length > 128 ||
+						selected.length !== 1 ||
+						selected[0]?.kind !== "skill"
+					)
+						throw unknown();
+					await revalidate();
+					providerWitness = await observeProviderSkill(
+						providerSession.sessionId,
+						fixedSkill.parameter,
+						fixedSkill.authority.expiresAt,
+						AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+					);
+					const submission = providerWitness.submitted.then(
+						async (submitted) => {
+							if (!sent || !submitted) throw unknown();
+							await revalidate();
+							fixedSkill.authority.assertOperationCurrent();
+							fixedSkill.authority.signal.removeEventListener(
+								"abort",
+								stopBeforeAcceptance,
+							);
+							fixedSkill.markSubmitted();
+						},
+					);
+					const witness = providerWitness;
+					providerAcceptance = witness.acceptance.then(async (accepted) => {
+						await submission;
+						if (!accepted) throw unknown();
+						witness.assertCurrent();
+						await fixedSkill.recordAcceptance(accepted);
+					});
+					void providerAcceptance.catch(() => observation.abort());
+				}
 				if (reads) {
 					const rows = await transport.commands(
 						id,
@@ -666,6 +1277,7 @@ export async function openPaseoNativeSession({
 						configVersion: session.modelFact?.()?.configVersion ?? "",
 						directory: { nativeId, commands },
 						openCodeReviewVersion: command.capabilitySourceVersion,
+						stdioCandidate,
 					});
 					if (
 						catalog.revision !== command.directoryRevision ||
@@ -674,13 +1286,39 @@ export async function openPaseoNativeSession({
 						)
 					)
 						throw unknown();
+					if (stdioCandidate) {
+						const before = await transport.timeline(id, {
+							direction: "tail",
+							limit: 1,
+						});
+						if (
+							before.agent?.activeTurn !== null ||
+							!before.epoch ||
+							before.error ||
+							before.gap ||
+							before.reset ||
+							before.staleCursor ||
+							before.hasNewer ||
+							!before.endCursor ||
+							before.endCursor.epoch !== before.epoch
+						)
+							throw unknown();
+						beforeReview = before.endCursor;
+					}
 					await validate();
 				}
 				await transport.send(id, messageId, prompt, () => {
 					signal.throwIfAborted();
+					skill?.authority.assertCurrent();
+					fixedSkill?.authority.assertCurrent();
+					providerWitness?.assertCurrent();
 					review?.authority.assertCurrent();
 					review?.onSubmit();
-					endModelExecution = beginModelExecution?.();
+					endModelExecution = beginModelExecution?.(
+						undefined,
+						undefined,
+						skillPermit,
+					);
 					sent = true;
 				});
 				// SDK notices wake the reader. Only a timeline page containing this
@@ -716,7 +1354,11 @@ export async function openPaseoNativeSession({
 							item.clientMessageId === messageId &&
 							item.text === prompt,
 					);
-					if (!matches.length && !boundTurn && !observedTerminals.size)
+					if (
+						!matches.length &&
+						!boundTurn &&
+						(skill ? !nativeSkillTerminal : !observedTerminals.size)
+					)
 						continue;
 					const turnId = matches[0]?.turnId;
 					if (
@@ -726,6 +1368,8 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					boundTurn = turnId;
+					if (skillPermit && !(await skillPermit.binding)) throw unknown();
+					signal.throwIfAborted();
 					if (piReads) {
 						for (const row of page.entries)
 							if (row.turnId === turnId && row.item.type === "tool_call")
@@ -740,7 +1384,30 @@ export async function openPaseoNativeSession({
 						!hasConfirmedModelTurn()
 					)
 						observedTerminals.set(turnId, "error");
-					const status = observedTerminals.get(turnId);
+					const status = skill
+						? page.agent?.activeTurn === null && nativeSkillTerminal
+							? codexTerminalStopReason[nativeSkillTerminal]
+							: undefined
+						: observedTerminals.get(turnId);
+					if (
+						codexStop?.binding &&
+						status &&
+						(status !== "stop" || hasConfirmedModelTurn())
+					) {
+						codexStop.terminalObserved.resolve();
+						const idle = readIdleCodexSkillTurn(
+							page,
+							codexStop.binding.thread,
+							turnId,
+						);
+						if (idle && (idle.status === "idle" || status === "error"))
+							codexStop.originalTerminal = status;
+						codexStop.idleSkillTerminal?.resolve(
+							idle?.status === "error" && status !== "error" ? undefined : idle,
+						);
+						if (!codexStop.originalTerminal && hasPreparedCodexStop(codexStop))
+							throw unknown();
+					}
 					if (page.agent?.provider === "codex") {
 						for (const row of page.entries) {
 							const shell = readShell(row, turnId);
@@ -791,8 +1458,50 @@ export async function openPaseoNativeSession({
 						published = answer;
 					}
 					if (status) {
+						await providerAcceptance;
+						if (beforeReview && review && status === "stop") {
+							const rows = page.entries.filter(
+								({ seqEnd }) => seqEnd > beforeReview.seq,
+							);
+							const calls = items.filter((item) => item.type === "tool_call");
+							const [call] = calls;
+							if (
+								page.epoch !== beforeReview.epoch ||
+								!rows.length ||
+								rows.some(
+									(row, index) =>
+										row.turnId !== turnId ||
+										row.seqStart !==
+											(rows[index - 1]?.seqEnd ?? beforeReview.seq) + 1,
+								) ||
+								calls.length !== 1 ||
+								!call ||
+								!confirmOpenCodeReview ||
+								(call.status !== "completed" && call.status !== "failed") ||
+								!call.callId ||
+								call.detail.type !== "sub_agent" ||
+								!call.detail.childSessionId ||
+								call.metadata?.sessionId !== call.detail.childSessionId
+							)
+								throw unknown();
+							if (call.status === "failed") return { stopReason: "error" };
+							await confirmOpenCodeReview(
+								id,
+								call.callId,
+								call.detail.childSessionId,
+							);
+							signal.throwIfAborted();
+							review.authority.assertCurrent();
+						}
 						if (await piReads?.close()) throw unknown();
 						recordCancellationTerminal(status);
+						if (codexStop?.originalTerminal)
+							await awaitPreparedCodexStop(codexStop, signal);
+						if (codexStop?.control) {
+							await codexStop.control.drained.promise;
+							signal.throwIfAborted();
+							confirmedCodexStop = messageId;
+						}
 						if ((session.browser || finalAnswerFiles) && status === "stop") {
 							// Pre-tool progress is streamed to Web but cannot publish workspace files.
 							const lastTool = items.findLastIndex(
@@ -815,6 +1524,10 @@ export async function openPaseoNativeSession({
 						await piReads?.close();
 					} finally {
 						await session.markUnknown?.();
+						if (fixedSkill || skill) {
+							lifetime.abort();
+							await retire().catch(() => {});
+						}
 					}
 					// A later timeline or thread conflict cannot undo an SDK submission.
 					if (isPaseoSubmissionConflict(error)) throw unknown();
@@ -828,6 +1541,16 @@ export async function openPaseoNativeSession({
 				throw error;
 			} finally {
 				endModelExecution?.();
+				fixedSkill?.authority.signal.removeEventListener(
+					"abort",
+					stopBeforeAcceptance,
+				);
+				providerWitness?.close();
+				skill?.authority.signal.removeEventListener(
+					"abort",
+					stopBeforeAcceptance,
+				);
+				skillWitness?.close();
 				active = undefined;
 				try {
 					// A release failure cannot turn a pre-send rejection into an unknown submission.
@@ -837,7 +1560,12 @@ export async function openPaseoNativeSession({
 							if (sent) throw unknown();
 						});
 				} finally {
-					await reads?.close();
+					try {
+						await reads?.close();
+					} finally {
+						codexStop?.idleSkillTerminal?.resolve(undefined);
+						codexStop?.settled.resolve();
+					}
 				}
 			}
 		},
@@ -848,11 +1576,36 @@ export async function openPaseoNativeSession({
 				if (retiring) return retiring;
 				throw unknown();
 			}
-			if (operation.text === "/compact") {
-				const page = await transport.timeline(id, {
-					direction: "tail",
-					limit: 8,
-				});
+			const stop = operation.codexStop;
+			if (stop?.control) throw unknown();
+			// Observe the bound native Turn while checking the SDK timeline.
+			// Its result can arrive before the read returns or a model stream closes.
+			const control = stop && {
+				binding: stop.binding,
+				drained: Promise.withResolvers<void>(),
+			};
+			if (stop && control) {
+				stop.control = control;
+				stop.controlStarted.resolve();
+				void control.drained.promise.catch(() => {});
+			}
+			const isCompact = operation.text === "/compact";
+			const compaction = operation.codexCompaction;
+			let interrupt = true;
+			try {
+				const page = await transport.timeline(
+					id,
+					isCompact
+						? { direction: "tail", limit: 8 }
+						: { direction: "tail", limit: 1, wholeTurns: true },
+				);
+				const current = page.agent?.activeTurn?.turnId;
+				const matches = page.entries.filter(
+					({ item }) =>
+						item.type === "user_message" &&
+						item.clientMessageId === operation.messageId &&
+						item.text === operation.text,
+				);
 				if (
 					active !== operation ||
 					page.error ||
@@ -860,47 +1613,66 @@ export async function openPaseoNativeSession({
 					page.staleCursor ||
 					page.reset ||
 					page.hasNewer ||
-					!page.entries.some(
-						({ item }) =>
-							item.type === "user_message" &&
-							item.clientMessageId === operation.messageId &&
-							item.text === operation.text,
-					)
+					(compaction &&
+						(page.epoch !== compaction.epoch ||
+							page.agent?.provider !== "codex" ||
+							page.agent.persistence?.provider !== "codex" ||
+							page.agent.persistence.sessionId !== compaction.thread))
 				)
 					throw unknown();
-				try {
-					await transport.cancel(id);
-				} finally {
+				if (isCompact || current) {
+					if (!matches.some(({ turnId }) => isCompact || turnId === current))
+						throw unknown();
+				} else {
+					// The original Skill can finish before Stop reads the SDK timeline.
+					// An idle page can confirm that outcome but cannot target an interrupt.
+					if (
+						!control?.binding ||
+						!stop?.idleSkillTerminal ||
+						matches.length !== 1
+					)
+						throw unknown();
+					const idle = readIdleCodexSkillTurn(
+						page,
+						control.binding.thread,
+						matches[0]?.turnId,
+					);
+					if (!idle || !(await awaitCodexTerminalObservation(stop)))
+						throw unknown();
+					// The original native terminal can precede the SDK send response.
+					// Wait for the independent projection without interrupting an idle Agent.
+					const terminal = await Promise.race([
+						stop.idleSkillTerminal.promise,
+						delay(codexNativeExecutionMs, undefined, {
+							ref: false,
+							signal: lifetime.signal,
+						}),
+					]);
+					if (
+						active !== operation ||
+						terminal?.epoch !== idle.epoch ||
+						terminal.turnId !== idle.turnId ||
+						terminal.status !== idle.status
+					)
+						throw unknown();
+					interrupt = false;
+				}
+			} catch (error) {
+				if (control) {
+					control.binding = undefined;
+					control.drained.reject(unknown());
+				}
+				throw error;
+			}
+			if (!isCompact && interrupt) cancellation ??= "requested";
+			try {
+				await cancelWithCodexObservation(stop, interrupt);
+			} finally {
+				if (isCompact) {
 					lifetime.abort();
 					await retire();
 				}
-				return;
 			}
-			const page = await transport.timeline(id, {
-				direction: "tail",
-				limit: 1,
-				wholeTurns: true,
-			});
-			const current = page.agent?.activeTurn?.turnId;
-			if (
-				active !== operation ||
-				!current ||
-				page.error ||
-				page.gap ||
-				page.staleCursor ||
-				page.reset ||
-				page.hasNewer ||
-				!page.entries.some(
-					({ turnId, item }) =>
-						turnId === current &&
-						item.type === "user_message" &&
-						item.clientMessageId === operation.messageId &&
-						item.text === operation.text,
-				)
-			)
-				throw unknown();
-			cancellation ??= "requested";
-			await transport.cancel(id);
 		},
 		async close() {
 			lifetime.abort();

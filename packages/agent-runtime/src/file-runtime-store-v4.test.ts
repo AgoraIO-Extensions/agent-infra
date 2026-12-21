@@ -121,6 +121,175 @@ async function fixture() {
 	};
 }
 
+it.each([
+	["fixed Skill", "stop"],
+	["fixed Skill", "authorization_revoked"],
+	["ordinary Turn", "stop"],
+	["legacy fixed Skill", "stop"],
+] as const)(
+	"only observes a latched Stop for the bound V4 %s under %s",
+	async (invocation, reason) => {
+		const f = await fixture();
+		const request = input();
+		const { keyScopeV4, ...original } = request;
+		if (!keyScopeV4) throw new Error("Missing test Key scope");
+		const nativeSessionRef = "native-session-1";
+		const { selection: _selection, ...turn } = request.command();
+		const prepared = await f.store.prepareOperation({
+			...request,
+			command: () => ({
+				...turn,
+				schemaVersion: 1,
+				nativeSessionRef,
+				...(invocation !== "ordinary Turn" && {
+					nativeSkill: {
+						capabilityId: "a".repeat(64),
+						directoryRevision: "b".repeat(64),
+						name: "connection-result",
+						version: "test",
+						packageDigest: "c".repeat(64),
+						manifestDigest: "d".repeat(64),
+					},
+				}),
+			}),
+		});
+		const hostSessionRef = prepared.session.hostSessionRef;
+		const {
+			authorizationRecordId,
+			attachments: _attachments,
+			...claims
+		} = request.authorization;
+		const observes = (
+			record = authorizationRecordId,
+			nativeRef = nativeSessionRef,
+			now = request.now,
+		) =>
+			f.store.hasPreparedPaseoStop(
+				"skill",
+				keyScopeV4,
+				hostSessionRef,
+				nativeRef,
+				record,
+				() => now,
+			);
+		await f.store.resolveOperation(
+			hostSessionRef,
+			request.operationId,
+			{ outcome: "accepted", status: "running" },
+			nativeSessionRef,
+		);
+		expect(observes()).toBe(false);
+		const operationId = "control-operation-1";
+		const stop = RuntimeControlGrantClaimsV2Schema.parse({
+			...claims,
+			hostSessionRef,
+			purpose: "control",
+			reason,
+			controlRecordId: "control-1",
+			allowedCommands: ["turn.stop"],
+			operation: { ...claims.operation, kind: "stop", id: operationId },
+		});
+		const status = RuntimeControlGrantClaimsV2Schema.parse({
+			...stop,
+			allowedCommands: ["session.status"],
+			operation: { ...stop.operation, kind: "execution", id: turn.operationId },
+		});
+		await f.store.authorizeRequestV3(status, "query", request.now);
+		expect(observes()).toBe(false);
+		await f.store.authorizeRequestV3(stop, "query", request.now);
+		await f.reopen();
+		expect(observes()).toBe(invocation !== "ordinary Turn");
+		expect(
+			observes(authorizationRecordId, nativeSessionRef, stop.expiresAt),
+		).toBe(false);
+		expect(() =>
+			f.store.assertOperationAuthorityCurrent(
+				turn.operationId,
+				turn.executionId,
+				turn.sessionGeneration,
+				() => request.now,
+			),
+		).toThrow();
+		await f.store.authorizeRequestV3(status, "query", request.now);
+		expect(observes()).toBe(invocation !== "ordinary Turn");
+		await f.store.prepareOperation({
+			...original,
+			authorization: stop,
+			requestedHostSessionRef: hostSessionRef,
+			operationId,
+			kind: "stop",
+			scope: `stop:${operationId}`,
+			requestDigest: requestDigest({ operationId }),
+			command: () => ({
+				schemaVersion: 1,
+				kind: "stop",
+				operationId,
+				agentId: turn.agentId,
+				conversationId: turn.conversationId,
+				executionId: turn.executionId,
+				turnId: turn.turnId,
+				sessionGeneration: turn.sessionGeneration,
+				nativeSessionRef,
+			}),
+		});
+		expect(observes()).toBe(invocation !== "ordinary Turn");
+		await f.store.authorizeRequestV3(stop, "query", request.now);
+		expect(observes()).toBe(invocation !== "ordinary Turn");
+		expect(observes("other-authorization")).toBe(false);
+		expect(observes(authorizationRecordId, "other-session")).toBe(false);
+		if (invocation === "legacy fixed Skill") {
+			const legacy = JSON.parse(await readFile(f.path, "utf8"));
+			delete legacy.sessions[hostSessionRef].executionAuthorities[
+				turn.executionId
+			].control.stop;
+			await writeFile(f.path, JSON.stringify(legacy));
+			await f.reopen();
+			expect(observes()).toBe(true);
+		}
+		await f.store.authorizeRequestV3(
+			RuntimeControlGrantClaimsV2Schema.parse({
+				...status,
+				controlRecordId: "control-2",
+				operation: { ...status.operation, deliveryFence: 2 },
+			}),
+			"query",
+			request.now,
+		);
+		expect(observes()).toBe(false);
+		await f.store.authorizeRequestV3(
+			RuntimeControlGrantClaimsV2Schema.parse({
+				...stop,
+				controlRecordId: "control-3",
+				operation: {
+					...stop.operation,
+					id: turn.operationId,
+					deliveryFence: 3,
+				},
+			}),
+			"query",
+			request.now,
+		);
+		expect(observes()).toBe(false);
+		await f.store.authorizeRequestV3(
+			RuntimeControlGrantClaimsV2Schema.parse({
+				...stop,
+				controlRecordId: "control-4",
+				operation: { ...stop.operation, deliveryFence: 4 },
+			}),
+			"query",
+			request.now,
+		);
+		expect(observes()).toBe(false);
+		await f.store.resolveOperation(
+			hostSessionRef,
+			operationId,
+			{ outcome: "accepted", status: "cancelled" },
+			nativeSessionRef,
+		);
+		expect(observes()).toBe(false);
+	},
+);
+
 async function supplementFixture(v4 = true) {
 	const f = await fixture();
 	const request = input(v4);

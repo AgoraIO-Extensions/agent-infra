@@ -53,6 +53,7 @@ import type {
 	RuntimeModelDirectory,
 	RuntimeNativeCommandCommandV1,
 	RuntimeNativeCommandCommandV2,
+	RuntimeNativeInvocationAuthorityV1,
 	RuntimeNativeMetadataReadContextV1,
 	RuntimeNativeSkillBindingRequestV1,
 	RuntimeNativeSkillCommandV1,
@@ -80,7 +81,19 @@ import {
 	projectNativeMetadataSkillsV1,
 	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
+import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
+import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
+import {
+	nativePaseoSkillName,
+	type PaseoFixedSkillInvocation,
+	projectPaseoFixedSkill,
+} from "./paseo-fixed-skill-invocation.js";
 import { PiCompanionNotReady } from "./paseo-pod.js";
+import {
+	type PaseoProviderSessionBinding,
+	type PaseoProviderSessionV1,
+	PaseoProviderSessionV1Schema,
+} from "./paseo-provider-session.js";
 import { isPaseoSubmissionConflict } from "./paseo-transport-error.js";
 import {
 	type RuntimeOriginalExecutionRef,
@@ -164,6 +177,7 @@ export interface SessionRuntimeModelOption {
 }
 export interface SessionRuntimeDriverOptions {
 	readonly paseoCommandDiscovery?: boolean;
+	readonly paseoStdioCandidate?: boolean;
 	readonly openCodeReviewVersion?: string;
 	/** Shared workspace mount in dedicated Pi Pods. Driver journals stay in path. */
 	readonly workspaceRoot?: string;
@@ -209,6 +223,7 @@ export interface SessionRuntimeDriverOptions {
 	readonly skillDirectory?: RuntimeFilesystemSkillDirectoryV1;
 	/** Native prompt expansion supplied by the pinned Driver adapter (Pi only for now). */
 	readonly nativeSkillPrompt?: (name: string, parameters: string) => string;
+	readonly paseoFixedSkill?: PaseoFixedSkillInstallation;
 	/** Fixed provenance version for the native command directory. */
 	readonly nativeCommandSourceVersion?: string;
 	readonly cursorPrefix: string;
@@ -222,12 +237,25 @@ export interface SessionRuntimeDriverOptions {
 	) => Promise<RuntimeExternalActionAuthorizationResult | undefined>;
 }
 export interface NativeSessionOptions {
+	readonly paseoSkillInvocation?: PaseoFixedSkillInvocation;
 	/** True for a normal submitted message, never an explicitly selected native capability. */
 	readonly ordinaryTurn?: true;
 	readonly openCodeReview?: {
 		onSubmit(): void;
 		command: RuntimeNativeCommandCommandV2;
 		authority: RuntimeNativeMetadataReadContextV1;
+	};
+	/** An explicit Skill selection created by the Host under the original Invocation. */
+	readonly paseoCodexSkill?: {
+		readonly selection: import("./paseo-codex-compaction.js").PaseoCodexSkillSelection;
+		readonly authority: RuntimeNativeInvocationAuthorityV1;
+		readonly recordNativeAcceptance: (
+			binding: NonNullable<
+				Awaited<
+					import("./paseo-codex-compaction.js").PaseoCodexSkill["binding"]
+				>
+			>,
+		) => Promise<void>;
 	};
 	directory: string;
 	cwd: string;
@@ -237,6 +265,7 @@ export interface NativeSessionOptions {
 	history?: { checkpoint: string; complete: boolean };
 	/** Host-owned binding for a Codex thread reached through the authenticated model proxy. */
 	readonly codexThread?: { expected?: string; bind(id: string): Promise<void> };
+	readonly paseoProviderSession?: PaseoProviderSessionBinding;
 	selection: RuntimeSelectionV1;
 	/** Request-local execution identity for Browser adapters; never persisted here. */
 	readonly executionId?: string;
@@ -247,6 +276,10 @@ export interface NativeSessionOptions {
 	/** Persist uncertainty while the same SDK turn can still supply its cancellation receipt. */
 	readonly notePendingCancellation?: () => Promise<void>;
 	admit: () => Promise<void>;
+	/** Persist original native compaction identity before admitting its model attempt. */
+	readonly recordCodexCompaction?: (
+		binding: PaseoCodexCompactBinding,
+	) => Promise<void>;
 	resolveModelCredential?: RuntimeModelCredentialResolver;
 	/** Time since this Turn's last model dispatch or saved output under its current grant. */
 	modelIdleMs?: () => number | undefined;
@@ -300,6 +333,7 @@ export interface NativeSessionOptions {
 }
 export interface NativeSession {
 	nativeId: string;
+	readonly codexCompactObserved?: true;
 	assertUnambiguousSkill?(name?: string): void;
 	/**
 	 * Negotiated image input support for this Session. `false` means the native
@@ -344,6 +378,7 @@ export interface NativeSession {
 	discoverCommands?(input: {
 		readonly revalidate?: () => Promise<void>;
 		readonly resumeForInvocation?: true;
+		readonly requireFixedSkillSource?: true;
 		readonly signal: AbortSignal;
 		readonly expiresAt: number;
 		readonly allowedRoots: readonly string[];
@@ -354,16 +389,18 @@ export interface NativeSession {
 		executionId: string,
 		authority: Pick<
 			RuntimeNativeMetadataReadContextV1,
-			"assertCurrent" | "signal"
+			"assertCurrent" | "revalidate" | "signal"
 		>,
 		onSubmit?: () => void,
 	): Promise<{ stopReason: string }>;
 	executeNativeCommand?(
 		command: RuntimeNativeCommandCommandV1,
 	): Promise<{ stopReason: string; checkpoint?: string }>;
+	/** This handle has execution-specific restrictions. Reopen the same native session for compaction. */
+	readonly compactRequiresReopen?: true;
 	compact?(
 		session: NativeSessionOptions,
-		authority: RuntimeNativeMetadataReadContextV1,
+		authority: RuntimeNativeInvocationAuthorityV1,
 		onSubmit: () => void,
 		command?: RuntimeNativeCommandCommandV2,
 	): Promise<{ stopReason: string }>;
@@ -376,6 +413,7 @@ export type SessionNativeCommandReadContext = Readonly<{
 	expiresAt: number;
 	assertCurrent(): void;
 	revalidate(): Promise<void>;
+	requireFixedSkillSource?: true;
 }>;
 
 interface Binding {
@@ -397,6 +435,25 @@ interface Index {
 	sessions: Binding[];
 	barriers?: (Operation & { ref: string })[];
 }
+
+const paseoSkillJournal = z.strictObject({
+	schemaVersion: z.literal(1),
+	provider: z.enum(["codex", "claude", "pi", "opencode"]),
+	sourceCommit: z.string().regex(/^(?!0{40}$)[a-f0-9]{40}$/u),
+	packageDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+	manifestDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+	load: z.literal("LOAD_UNPROVEN"),
+	reason: z.literal("NO_TRUSTED_LOAD_RECEIPT"),
+	connection: z.literal("CONNECTION_NOT_CONFIGURED"),
+	acceptance: z
+		.strictObject({
+			nativeSessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+			requestId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+			process: z.uuid().optional(),
+		})
+		.optional(),
+});
+
 interface Turn {
 	kind?: "submit-turn" | "native-command";
 	executionId: string;
@@ -410,6 +467,8 @@ interface Turn {
 	nativeStopReason?: string;
 	nativeCheckpoint?: string;
 	nativeTerminalCheckpoint?: string;
+	codexCompaction?: PaseoCodexCompactBinding;
+	paseoSkill?: z.infer<typeof paseoSkillJournal>;
 	/** V1 events plus V2 operation and result-file events retain their original versions. */
 	events: RuntimeEvent[];
 	/** Durable metadata-only facts emitted by shared non-Codex operation adapters. */
@@ -481,6 +540,7 @@ function hasUnknownStatusEvent(turn: Turn) {
 interface Session {
 	schemaVersion: 1;
 	codexThreadId?: string;
+	paseoProviderSession?: PaseoProviderSessionV1;
 	binding: Binding;
 	nativeId?: string;
 	cancelled: boolean;
@@ -649,6 +709,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					nativeSessionRef: read.nativeSessionRef,
 					nativeId: native.nativeId,
 					openCodeReviewVersion: options.openCodeReviewVersion,
+					stdioCandidate: options.paseoStdioCandidate,
 					autoCompactionVersion: native.setAutoCompaction
 						? options.nativeCommandSourceVersion
 						: undefined,
@@ -659,6 +720,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					compactVersion: native.compact
 						? options.nativeCommandSourceVersion
 						: undefined,
+					codexCompactObserved: native.codexCompactObserved,
 					configVersion: options.configVersion,
 					directory,
 				});
@@ -703,33 +765,53 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	createNativeSkillCommand(command: RuntimeNativeSkillCommandV1) {
+		const fixed = this.options.paseoFixedSkill;
+		if (this.options.paseoStdioCandidate && !fixed) nativeSkillUnsupported();
 		this.handles
 			.get(command.nativeSessionRef)
 			?.native.assertUnambiguousSkill?.(command.capabilityName);
 		if (!command.packageDigest || !command.manifestDigest)
 			nativeSkillUnsupported();
-		if (!this.options.nativeSkillPrompt || !this.options.skillDirectory)
+		const nativeSkillPrompt = this.options.nativeSkillPrompt;
+		if (!fixed && (!nativeSkillPrompt || !this.options.skillDirectory))
 			nativeSkillUnsupported();
-		const entry = this.options.skillDirectory
-			.findSkills()
-			.find(
-				(candidate) =>
-					candidate.name === command.capabilityName &&
-					candidate.version === command.capabilitySourceVersion &&
-					(command.packageDigest === undefined ||
-						candidate.packageDigest === command.packageDigest) &&
-					(command.manifestDigest === undefined ||
-						candidate.manifestDigest === command.manifestDigest),
-			);
+		const entry = fixed
+			? this.resolveNativeSkillBinding(command)
+			: this.options.skillDirectory
+					?.findSkills()
+					.find(
+						(candidate) =>
+							candidate.name === command.capabilityName &&
+							candidate.version === command.capabilitySourceVersion &&
+							(command.packageDigest === undefined ||
+								candidate.packageDigest === command.packageDigest) &&
+							(command.manifestDigest === undefined ||
+								candidate.manifestDigest === command.manifestDigest),
+					);
 		if (
 			!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(command.capabilityName) ||
 			!entry
 		)
 			nativeSkillUnsupported();
-		const text = this.options.nativeSkillPrompt(
-			command.capabilityName,
-			command.parameters,
-		);
+		if (
+			fixed &&
+			((command.parameters !== "format=brief" &&
+				command.parameters !== "format=bullets") ||
+				createHash("sha256").update(command.parameters).digest("hex") !==
+					command.parametersDigest ||
+				entry.packageDigest !== command.packageDigest ||
+				entry.manifestDigest !== command.manifestDigest ||
+				projectPaseoFixedSkill(
+					fixed,
+					command.nativeSessionRef,
+					this.options.configVersion,
+					true,
+				).capability.id !== command.capabilityId)
+		)
+			nativeSkillUnsupported();
+		const text = fixed
+			? `/${nativePaseoSkillName(fixed)} ${command.parameters}`
+			: nativeSkillPrompt?.(command.capabilityName, command.parameters);
 		if (
 			typeof text !== "string" ||
 			text.length === 0 ||
@@ -760,6 +842,26 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	}
 
 	resolveNativeSkillBinding(input: RuntimeNativeSkillBindingRequestV1) {
+		if (this.options.paseoStdioCandidate) {
+			const fixed = this.options.paseoFixedSkill;
+			if (
+				!fixed ||
+				fixed.name !== input.capabilityName ||
+				fixed.version !== input.capabilitySourceVersion ||
+				!this.handles.has(input.nativeSessionRef) ||
+				projectPaseoFixedSkill(
+					fixed,
+					input.nativeSessionRef,
+					this.options.configVersion,
+					true,
+				).revision !== input.directoryRevision
+			)
+				nativeSkillUnsupported();
+			return {
+				packageDigest: fixed.packageSha256,
+				manifestDigest: fixed.manifestSha256,
+			};
+		}
 		this.handles
 			.get(input.nativeSessionRef)
 			?.native.assertUnambiguousSkill?.(input.capabilityName);
@@ -1086,6 +1188,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						(typeof state.nativeId !== "string" || !state.nativeId)) ||
 					(state.codexThreadId !== undefined &&
 						!z.uuid().safeParse(state.codexThreadId).success) ||
+					(state.paseoProviderSession !== undefined &&
+						!PaseoProviderSessionV1Schema.safeParse(state.paseoProviderSession)
+							.success) ||
 					typeof state.cancelled !== "boolean" ||
 					!Number.isSafeInteger(state.sequence) ||
 					state.sequence < 0 ||
@@ -1181,6 +1286,21 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 						turn.resultPublication !== undefined &&
 						(!isTurnResultPublicationV1(turn.resultPublication) ||
 							turn.resultPublication.stopReason === undefined)
+					)
+						unavailable();
+					if (
+						turn.paseoSkill !== undefined &&
+						(!paseoSkillJournal.safeParse(turn.paseoSkill).success ||
+							(turn.paseoSkill.acceptance &&
+								(turn.paseoSkill.provider === "codex"
+									? !turn.paseoSkill.acceptance.process ||
+										state.codexThreadId !==
+											turn.paseoSkill.acceptance.nativeSessionId
+									: turn.paseoSkill.acceptance.process !== undefined ||
+										state.paseoProviderSession?.provider !==
+											turn.paseoSkill.provider ||
+										state.paseoProviderSession.sessionId !==
+											turn.paseoSkill.acceptance.nativeSessionId)))
 					)
 						unavailable();
 					for (const event of turn.events) {
@@ -1378,6 +1498,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							(entry) => entry.executionId === active.executionId,
 						);
 						if (!turn) return;
+						if (turn.codexCompaction) turn.status = "unknown";
 						turn.unknownHold = true;
 						if (!hasUnknownStatusEvent(turn)) {
 							draft.sequence++;
@@ -1585,6 +1706,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			cwd: workspace,
 			nativeId: state.nativeId,
 			codexThread: this.codexThreadBinding(file),
+			paseoProviderSession: this.paseoProviderSessionBinding(file),
 			history: latest.nativeCheckpoint
 				? {
 						checkpoint: active
@@ -1732,6 +1854,31 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		};
 	}
 
+	private paseoProviderSessionBinding(
+		file: DurableJsonFile<Session>,
+	): PaseoProviderSessionBinding | undefined {
+		if (!this.options.paseoStdioCandidate) return;
+		return {
+			get expected() {
+				return file.snapshot().paseoProviderSession;
+			},
+			async bind(identity) {
+				const session = PaseoProviderSessionV1Schema.parse(identity);
+				await file.update(
+					(state) => {
+						if (
+							state.paseoProviderSession &&
+							!isDeepStrictEqual(state.paseoProviderSession, session)
+						)
+							unavailable();
+						state.paseoProviderSession = session;
+					},
+					{ skipUnchanged: true },
+				);
+			},
+		};
+	}
+
 	private cancelled(ref: string) {
 		return (
 			this.index.read().barriers?.some((barrier) => barrier.ref === ref) ??
@@ -1823,7 +1970,12 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				: RuntimeDriverCommandV1Schema
 		).parse(value);
 		if (this.closed) unavailable();
-		const binding = await this.binding(command, true);
+		const candidateSkill =
+			this.options.paseoStdioCandidate &&
+			command.kind === "submit-turn" &&
+			command.nativeSkill !== undefined;
+		const binding = await this.binding(command, !candidateSkill);
+		if (!binding && candidateSkill) nativeSkillUnsupported();
 		if (!binding) unavailable();
 		return this.exclusive(binding.ref, async () => {
 			if (this.closed) unavailable();
@@ -1846,13 +1998,21 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				if (command.kind !== "stop")
 					return result(command, binding.ref, unknownResult);
 			}
-			if (command.kind === "submit-turn")
+			if (command.kind === "submit-turn") {
+				if (
+					candidateSkill &&
+					(!this.options.paseoFixedSkill || !context?.nativeSkill)
+				)
+					nativeSkillUnsupported();
 				return this.submit(
 					file,
 					command,
 					context?.fileBridge,
 					context?.browser,
+					undefined,
+					candidateSkill ? context?.nativeSkill : undefined,
 				);
+			}
 			if (command.kind === "native-command")
 				return this.executeNativeCommand(file, command, context?.nativeCommand);
 			if (command.kind === "supplement")
@@ -2057,6 +2217,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		fileBridge?: import("./runtime-file-bridge.js").RuntimeFileBridgePortV1,
 		browser?: import("./driver.js").RuntimeBrowserExecutionContextV1,
 		reviewAuthority?: RuntimeNativeMetadataReadContextV1,
+		skillAuthority?: import("./driver.js").RuntimeDriverExecutionContextV1["nativeSkill"],
 	) {
 		let file = initialFile;
 		const before = file.read();
@@ -2103,6 +2264,50 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			command.kind === "submit-turn"
 				? command.input
 				: { text: "/review", attachments: [] };
+		const fixedSkill = skillAuthority && this.options.paseoFixedSkill;
+		const nativeSkill =
+			command.kind === "submit-turn" ? command.nativeSkill : undefined;
+		let fixedParameter: PaseoFixedSkillInvocation["parameter"] | undefined;
+		if (fixedSkill && skillAuthority) {
+			if (browser) nativeSkillUnsupported();
+			const source = skillAuthority.assertCurrent().scope;
+			const projection = projectPaseoFixedSkill(
+				fixedSkill,
+				ref,
+				this.options.configVersion,
+				true,
+			);
+			if (
+				skillAuthority.nativeSessionRef !== ref ||
+				command.nativeSessionRef !== ref ||
+				source.agentId !== command.agentId ||
+				source.conversationId !== command.conversationId ||
+				source.executionId !== command.executionId ||
+				source.sessionGeneration !== command.sessionGeneration ||
+				!nativeSkill ||
+				nativeSkill.name !== fixedSkill.name ||
+				nativeSkill.version !== fixedSkill.version ||
+				nativeSkill.capabilityId !== projection.capability.id ||
+				nativeSkill.directoryRevision !== projection.revision ||
+				nativeSkill.packageDigest !== fixedSkill.packageSha256 ||
+				nativeSkill.manifestDigest !== fixedSkill.manifestSha256 ||
+				commandInput.attachments.length ||
+				!("text" in commandInput)
+			)
+				nativeSkillUnsupported();
+			if (
+				commandInput.text ===
+				`/${nativePaseoSkillName(fixedSkill)} format=brief`
+			)
+				fixedParameter = "format=brief";
+			else if (
+				commandInput.text ===
+				`/${nativePaseoSkillName(fixedSkill)} format=bullets`
+			)
+				fixedParameter = "format=bullets";
+			else nativeSkillUnsupported();
+			await skillAuthority.revalidate();
+		}
 		if (
 			command.kind === "native-command" &&
 			(!reviewAuthority ||
@@ -2112,6 +2317,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			nativeSkillUnsupported();
 		if (
 			command.kind === "submit-turn" &&
+			fixedParameter === undefined &&
 			this.options.supportsInput?.(commandInput, before.nativeId, browser) ===
 				false
 		)
@@ -2280,6 +2486,51 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			admitted = resolve;
 		});
 		let dispatched = false;
+		const skillSubmission = Promise.withResolvers<boolean>();
+		const skillProvider = fixedSkill ? fixedSkill.template : undefined;
+		const paseoSkillInvocation: PaseoFixedSkillInvocation | undefined =
+			fixedSkill && fixedParameter && skillAuthority && skillProvider
+				? {
+						provider: skillProvider,
+						name: nativePaseoSkillName(fixedSkill),
+						parameter: fixedParameter,
+						authority: skillAuthority,
+						submitted: skillSubmission.promise,
+						markSubmitted() {
+							dispatched = true;
+							skillSubmission.resolve(true);
+						},
+						async recordAcceptance(acceptance, process) {
+							skillAuthority.assertOperationCurrent();
+							await file.update((state) => {
+								const operation = state.operations.find(
+									(entry) => entry.key === operationKey(command),
+								);
+								const turn = state.turns.find(
+									(entry) => entry.executionId === command.executionId,
+								);
+								if (
+									!operation ||
+									operation.digest !== digest(command) ||
+									!turn?.paseoSkill ||
+									turn.paseoSkill.acceptance ||
+									(skillProvider === "codex"
+										? !process ||
+											state.codexThreadId !== acceptance.nativeSessionId
+										: process !== undefined ||
+											state.paseoProviderSession?.provider !== skillProvider ||
+											state.paseoProviderSession.sessionId !==
+												acceptance.nativeSessionId)
+								)
+									conflict();
+								turn.paseoSkill.acceptance = {
+									...acceptance,
+									...(process ? { process } : {}),
+								};
+							});
+						},
+					}
+				: undefined;
 		let unknownHold = false;
 		let unknownMarking = false;
 		const toolFacts = new Map<
@@ -2341,6 +2592,25 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			| undefined;
 		try {
 			const sessionOptions: NativeSessionOptions = {
+				...(paseoSkillInvocation?.provider === "codex" && fixedSkill
+					? {
+							paseoCodexSkill: {
+								authority: paseoSkillInvocation.authority,
+								selection: {
+									name: paseoSkillInvocation.name,
+									path: fixedSkill.entryPath,
+									parameter: paseoSkillInvocation.parameter,
+								},
+								async recordNativeAcceptance({ thread, turn, process }) {
+									paseoSkillInvocation.markSubmitted();
+									await paseoSkillInvocation.recordAcceptance(
+										{ nativeSessionId: thread, requestId: turn },
+										process,
+									);
+								},
+							},
+						}
+					: { paseoSkillInvocation }),
 				...(command.kind === "submit-turn" &&
 				!("nativeSkill" in command && command.nativeSkill)
 					? { ordinaryTurn: true as const }
@@ -2609,6 +2879,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				cwd: workspace,
 				nativeId: before.nativeId,
 				codexThread: this.codexThreadBinding(file),
+				paseoProviderSession: this.paseoProviderSessionBinding(file),
 				skillDirectory: this.options.skillDirectory,
 				resultBlock,
 				history: before.turns.at(-1)?.nativeTerminalCheckpoint
@@ -2780,6 +3051,19 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					turnId: command.turnId,
 					operationKey: operationKey(command),
 					configVersion: this.options.configVersion,
+					...(fixedSkill &&
+						skillProvider && {
+							paseoSkill: {
+								schemaVersion: 1 as const,
+								provider: skillProvider,
+								sourceCommit: fixedSkill.sourceRevision,
+								packageDigest: fixedSkill.packageSha256,
+								manifestDigest: fixedSkill.manifestSha256,
+								load: "LOAD_UNPROVEN" as const,
+								reason: "NO_TRUSTED_LOAD_RECEIPT" as const,
+								connection: "CONNECTION_NOT_CONFIGURED" as const,
+							},
+						}),
 					...(nativeCheckpoint ? { nativeCheckpoint } : {}),
 					selection,
 					status: "unknown",
@@ -2827,7 +3111,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			}
 			try {
 				// Only a Turn that passed the native boundary counts as dispatched.
-				dispatched = command.kind !== "native-command";
+				dispatched = command.kind !== "native-command" && !paseoSkillInvocation;
 				const response = await native.prompt(input);
 				if (!unknownHold && !unknownMarking) {
 					await this.resolve(file, command, {
@@ -2856,6 +3140,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					admitted();
 				}
 			} catch (error) {
+				if (paseoSkillInvocation) skillSubmission.resolve(false);
 				if (!dispatched && command.kind === "native-command") {
 					await this.discardTurn(file, command);
 					return;
@@ -2912,7 +3197,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	private async executeNativeCommand(
 		file: DurableJsonFile<Session>,
 		command: RuntimeNativeCommandCommandV1 | RuntimeNativeCommandCommandV2,
-		authority?: RuntimeNativeMetadataReadContextV1,
+		authority?: RuntimeNativeInvocationAuthorityV1,
 	) {
 		const before = file.read();
 		const ref = before.binding.ref;
@@ -2966,6 +3251,28 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 								runtimeSessionRef: ref,
 								nativeId: handle.native.nativeId,
 								codexThread: this.codexThreadBinding(file),
+								paseoProviderSession: this.paseoProviderSessionBinding(file),
+								recordCodexCompaction: async (proof) => {
+									await file.update((state) => {
+										const operation = state.operations.find(
+											(entry) => entry.key === operationKey(command),
+										);
+										const turn = state.turns.find(
+											(entry) => entry.executionId === command.executionId,
+										);
+										if (
+											!turn ||
+											state.codexThreadId !== proof.thread ||
+											!operation ||
+											operation.digest !== digest(command) ||
+											turn.unknownHold ||
+											terminal(turn.status) ||
+											turn.codexCompaction
+										)
+											conflict();
+										turn.codexCompaction = proof;
+									});
+								},
 								executionId: command.executionId,
 								selection: command.selection,
 								admit: async () => {
@@ -3002,6 +3309,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							};
 							if (
 								this.options.cursorPrefix === "claude" ||
+								handle.native.compactRequiresReopen ||
 								JSON.stringify(handle.selection) !==
 									JSON.stringify(command.selection)
 							) {
@@ -3409,10 +3717,20 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					this.options.completionStatus(nativeStopReason) !== status
 				)
 					unavailable();
+				const stoppedCodexCandidate =
+					status === "cancelled" &&
+					this.options.paseoStdioCandidate &&
+					this.options.cursorPrefix === "codex" &&
+					(turn.codexCompaction !== undefined ||
+						turn.paseoSkill?.acceptance !== undefined);
 				appendUnknownOperationFacts(
 					turn,
 					uncertainOperationFacts(turn).filter(
-						(fact) => sandboxLocalToolId(fact) === "TodoWrite",
+						(fact) =>
+							sandboxLocalToolId(fact) === "TodoWrite" ||
+							(stoppedCodexCandidate &&
+								fact.kind === "model" &&
+								fact.phase === "started"),
 					),
 					state,
 					this.options.cursorPrefix,
@@ -3699,6 +4017,34 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 			});
 		}
 		if (selector === "skills") {
+			if (this.options.paseoStdioCandidate) {
+				const skill = this.options.paseoFixedSkill;
+				if (!skill) nativeMetadataUnsupported();
+				const native = await this.discoverNativeCommands({
+					...nativeRead,
+					requireFixedSkillSource: true,
+				});
+				const parsed = z
+					.object({
+						commands: z
+							.array(
+								z.object({ name: z.string(), kind: z.string().optional() }),
+							)
+							.max(128),
+					})
+					.safeParse(native);
+				if (!parsed.success) nativeMetadataUnsupported();
+				const selected = parsed.data.commands.filter(
+					(row) => row.name === nativePaseoSkillName(skill),
+				);
+				await read.revalidate();
+				return projectPaseoFixedSkill(
+					skill,
+					read.nativeSessionRef,
+					this.options.configVersion,
+					selected.length === 1 && selected[0]?.kind === "skill",
+				).projection;
+			}
 			const directory = await this.discoverNativeSkills(nativeRead);
 			return projectNativeMetadataSkillsV1({
 				nativeSessionRef: read.nativeSessionRef,
@@ -3775,6 +4121,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				assertCurrent();
 			},
 			resumeForInvocation: read.resumeForInvocation,
+			requireFixedSkillSource: read.requireFixedSkillSource,
 			signal: read.signal,
 			expiresAt: read.expiresAt,
 			allowedRoots: [

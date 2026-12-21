@@ -2156,6 +2156,71 @@ export class FileRuntimeStore {
 			runtimeAuthorizationDenied("operation-business-expired");
 	}
 
+	hasPreparedPaseoStop(
+		effect: "compact" | "skill",
+		scope: RuntimePinnedExecutionKeyScopeV4,
+		hostSessionRef: string,
+		nativeSessionRef: string,
+		authorizationRecordId: string,
+		readNow: () => number = Date.now,
+	): boolean {
+		const state = this.file.read();
+		assertStoreState(state);
+		const session = state.sessions[hostSessionRef];
+		if (
+			!session ||
+			session.generationBarrier ||
+			session.nativeSessionRef !== nativeSessionRef ||
+			session.sessionGeneration !== scope.sessionGeneration
+		)
+			return false;
+		const original = session.operations[scope.executionId];
+		const authority = session.executionAuthorities?.[scope.executionId];
+		if (
+			!original ||
+			(effect === "compact"
+				? original.command.schemaVersion !== 2 ||
+					original.command.kind !== "native-command" ||
+					original.command.capabilityName !== "compact"
+				: original.command.kind !== "submit-turn" ||
+					!original.command.nativeSkill) ||
+			original.command.nativeSessionRef !== nativeSessionRef ||
+			!isDeepStrictEqual(original.keyScopeV4, scope) ||
+			original.result?.outcome !== "accepted" ||
+			original.result.status !== "running" ||
+			authority?.stopped !== true ||
+			(authority.control?.reason !== "stop" &&
+				authority.control?.reason !== "authorization_revoked") ||
+			authority.controlDeliveryFence === undefined ||
+			authority.authorizationRecordId !== authorizationRecordId ||
+			authority.executionDeliveryFence !== session.highestFences[original.scope]
+		)
+			return false;
+		const matchesPreparedStop = (operation: StoredOperation) =>
+			operation.command.kind === "stop" &&
+			operation.command.nativeSessionRef === nativeSessionRef &&
+			operation.executionId === scope.executionId &&
+			operation.turnId === scope.turnId &&
+			operation.state === "prepared" &&
+			operation.deliveryFence === authority.controlDeliveryFence &&
+			session.highestFences[operation.scope] === operation.deliveryFence;
+		const stop = authority.control.stop;
+		if (stop) {
+			if (stop.expiresAt <= readNow()) return false;
+			const operation = session.operations[stop.operationId];
+			// A signed Stop is latched before its Driver operation is prepared.
+			// This hint only keeps the original observer alive for that control.
+			return operation
+				? matchesPreparedStop(operation)
+				: session.highestFences[`stop:${stop.operationId}`] === undefined;
+		}
+		// Older journals only identify the control after its Stop is prepared.
+		return (
+			authority.control.reason === "stop" &&
+			Object.values(session.operations).filter(matchesPreparedStop).length === 1
+		);
+	}
+
 	/** Current original business lease; metadata deadlines never extend execution authority. */
 	currentOperationBusinessDeadline(
 		binding: SessionBinding & { executionId: string },

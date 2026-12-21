@@ -1,6 +1,7 @@
 // The daemon receives startup data only over its Host-owned pipe. The original
 // provider launch was prepared by the Host's bootstrap for this Conversation.
 export const openCodeProvider = "agent-infra-opencode";
+export const paseoVersion = "0.17.4";
 
 const piEnvironment = new Set([
 	"PATH",
@@ -29,6 +30,7 @@ const openCodeEnvironment = new Set([
 	"AGENT_INFRA_OPENCODE_WORKSPACE", "AGENT_INFRA_OPENCODE_READ_ROOT",
 	"XDG_STATE_HOME", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DISABLE_PROJECT_CONFIG",
 	"OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_MODELS_FETCH", "OPENCODE_DISABLE_PRUNE",
+	"OPENCODE_DISABLE_DEFAULT_PLUGINS", "OPENCODE_DISABLE_EXTERNAL_SKILLS", "OPENCODE_DISABLE_LSP_DOWNLOAD",
 ]);
 
 export function privateDaemonConfig({
@@ -36,6 +38,7 @@ export function privateDaemonConfig({
 	socketPath,
 	passwordHash,
 	provider,
+	stdioCandidate,
 	command,
 	model,
 	levels,
@@ -43,13 +46,24 @@ export function privateDaemonConfig({
 	env,
 }) {
 	const openCode = provider === openCodeProvider;
-	if ((!openCode && provider !== "pi" && provider !== "codex" && provider !== "claude") || !passwordHash)
+	const nativeOpenCode = stdioCandidate === true && provider === "opencode";
+	if (
+		(stdioCandidate !== undefined && stdioCandidate !== true) ||
+		(stdioCandidate && openCode) ||
+		(!openCode && !nativeOpenCode && !["pi", "codex", "claude"].includes(provider)) ||
+		!passwordHash
+	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	if (openCode && !(Array.isArray(command) && command.length === 4 &&
 		command[0] === "/opt/opencode/bin/opencode" && command[1] === "acp" &&
 		command[2] === "--cwd" && typeof command[3] === "string" && command[3].startsWith("/")))
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
-	const allowedEnvironment = openCode ? openCodeEnvironment : provider === "codex" ? codexEnvironment : provider === "claude" ? claudeEnvironment : piEnvironment;
+	if (nativeOpenCode && !(Array.isArray(command) && command.length === 2 &&
+		command[0] === "/opt/opencode/bin/opencode" && command[1] === "--pure"))
+		throw new Error("RUNTIME_CONFIGURATION_INVALID");
+	const allowedEnvironment = openCode || nativeOpenCode
+		? openCodeEnvironment
+		: provider === "codex" ? codexEnvironment : provider === "claude" ? claudeEnvironment : piEnvironment;
 	const settings = {
 		command: { mode: "replace", argv: command },
 		env: Object.fromEntries(
@@ -62,7 +76,7 @@ export function privateDaemonConfig({
 		paseoHome: home,
 		agentStoragePath: home + "/agents",
 		staticDir: home + "/static",
-		daemonVersion: "0.17.4",
+		daemonVersion: paseoVersion,
 		corsAllowedOrigins: [],
 		auth: { password: passwordHash },
 		agentClients: {},

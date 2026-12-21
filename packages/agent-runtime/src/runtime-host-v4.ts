@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type NativeMetadataCommandsProjectionV2,
 	type NativeMetadataProjectionV1,
@@ -229,6 +230,62 @@ export class RuntimeHostV4 {
 		};
 		try {
 			read.assertCurrent();
+			if (
+				request.capabilityKind === "skill" &&
+				session.operations[request.executionId]
+			) {
+				return await this.options.serialize(
+					this.options.store.sessionQueueKey(request),
+					async () => {
+						const revalidate = async () => {
+							await read.revalidate();
+							read.assertCurrent();
+							return this.options.store.checkRequestV3(
+								businessAuthority(claims),
+							);
+						};
+						const current = await revalidate();
+						const original = current.operations[request.executionId];
+						if (
+							!original ||
+							original.kind !== "submit-turn" ||
+							original.command.kind !== "submit-turn" ||
+							!original.command.nativeSkill ||
+							original.command.nativeSessionRef !== nativeSessionRef ||
+							original.requestDigest !==
+								requestDigest(runtimeOperationDigestInputV4(request)) ||
+							!isDeepStrictEqual(original.keyScopeV4, pinnedScope)
+						)
+							throw new RuntimeHostError(
+								"RUNTIME_OPERATION_CONFLICT",
+								"Runtime operation was retried with different content",
+								409,
+							);
+						const observed = await this.options.dispatch(
+							request.hostSessionRef,
+							original,
+							false,
+						);
+						await revalidate();
+						const replayed = RuntimeOperationResponseV4Schema.parse({
+							schemaVersion: 4,
+							hostSessionRef: request.hostSessionRef,
+							operationId: original.operationId,
+							result: observed.result,
+						});
+						if (
+							replayed.result.outcome === "accepted" &&
+							replayed.result.status === "running"
+						)
+							this.options.installKey(
+								pinnedScope,
+								request.hostSessionRef,
+								privateField.keyDelivery.relayKey,
+							);
+						return replayed;
+					},
+				);
+			}
 			const metadataReader = this.options.driver.readNativeMetadataV1;
 			if (!metadataReader) nativeUnsupported();
 			const metadataReaderV2 = this.options.driver.readNativeMetadataV2;
@@ -484,10 +541,37 @@ export class RuntimeHostV4 {
 					const dispatched = await this.options.dispatch(
 						prepared.session.hostSessionRef,
 						prepared.operation,
-						true,
+						request.capabilityKind === "command" || prepared.created,
 						request.capabilityKind === "command"
 							? { nativeCommand: read }
-							: undefined,
+							: {
+									nativeSkill: {
+										...read,
+										hasPreparedStop: () => {
+											this.options.assertOpen();
+											return this.options.store.hasPreparedPaseoStop(
+												"skill",
+												pinnedScope,
+												prepared.session.hostSessionRef,
+												read.nativeSessionRef,
+												claims.authorizationRecordId,
+												now,
+											);
+										},
+										assertOperationCurrent: () => {
+											this.options.assertOpen();
+											this.options.store.checkRequestV3(
+												businessAuthority(claims),
+											);
+											this.options.store.assertOperationAuthorityCurrent(
+												request.executionId,
+												request.executionId,
+												request.sessionGeneration,
+												now,
+											);
+										},
+									},
+								},
 					);
 					return RuntimeOperationResponseV4Schema.parse({
 						schemaVersion: 4,

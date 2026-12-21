@@ -1,8 +1,925 @@
 import { createHash } from "node:crypto";
+import { Socket } from "node:net";
 import { expect, it, vi } from "vitest";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
+import {
+	openPaseoCodexCompactionChannel,
+	type PaseoCodexCompactModelPermit,
+	type PaseoCodexSkillSelection,
+} from "./paseo-codex-compaction.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
+import { openPaseoSkillChannel } from "./paseo-skill-observation.js";
 import { PaseoTransportError } from "./paseo-transport.js";
+
+it("accepts only the ordered Pi Skill reply bound to the current native session", async () => {
+	const socket = new Socket();
+	const write = vi.spyOn(socket, "write").mockReturnValue(true);
+	const connect = openPaseoSkillChannel(socket, "pi");
+	const send = (frame: Record<string, unknown>) =>
+		socket.emit("data", Buffer.from(`${JSON.stringify(frame)}\n`));
+	try {
+		const signal = AbortSignal.timeout(3000);
+		const setup = connect(
+			"original-pi",
+			"format=bullets",
+			Date.now() + 3000,
+			signal,
+		);
+		const { token } = JSON.parse(String(write.mock.calls[0]?.[0]));
+		send({ type: "pi-skill-armed", token });
+		const witness = await setup;
+		send({ type: "pi-skill-sent", token });
+		await expect(witness.submitted).resolves.toBe(true);
+		send({
+			type: "pi-skill-accepted",
+			token,
+			nativeSessionId: "different-pi",
+			requestId: "old-request",
+		});
+		await expect(witness.acceptance).resolves.toBeUndefined();
+		witness.close();
+
+		const follow = connect(
+			"original-pi",
+			"format=brief",
+			Date.now() + 3000,
+			signal,
+		);
+		const next = JSON.parse(String(write.mock.lastCall?.[0])).token;
+		send({ type: "pi-skill-armed", token: next });
+		const reopened = await follow;
+		send({
+			type: "pi-skill-accepted",
+			token,
+			nativeSessionId: "original-pi",
+			requestId: "old-request",
+		});
+		send({ type: "pi-skill-sent", token: next });
+		send({
+			type: "pi-skill-accepted",
+			token: next,
+			nativeSessionId: "original-pi",
+			requestId: "new-request",
+		});
+		await expect(reopened.acceptance).resolves.toEqual({
+			nativeSessionId: "original-pi",
+			requestId: "new-request",
+		});
+		reopened.close();
+	} finally {
+		socket.destroy();
+	}
+});
+
+it("does not promote a late disarmed Skill receipt or close the original read-only connection", async () => {
+	const socket = new Socket();
+	const thread = "native-thread";
+	const process = "1205cf8c-fa96-4ccb-ac6f-d5a928383fdd";
+	const selection: PaseoCodexSkillSelection = {
+		name: "connection-result",
+		path: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+		parameter: "format=bullets",
+	};
+	let token = "";
+	const frame = (event: Record<string, string>) =>
+		socket.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+	vi.spyOn(socket, "write").mockImplementation((value) => {
+		const command = JSON.parse(String(value));
+		if (command.type === "arm") {
+			token = command.token;
+			frame({ type: "armed", token });
+		}
+		return true;
+	});
+	try {
+		const channel = openPaseoCodexCompactionChannel(socket);
+		const original = await channel.skill(
+			thread,
+			selection,
+			AbortSignal.timeout(5000),
+		);
+		const retired = token;
+		original.close();
+		frame({
+			type: "skill-accepted",
+			token: retired,
+			thread,
+			turn: "original-turn",
+			process,
+		});
+		frame({ type: "unproven", token: retired });
+		await expect(original.binding).resolves.toBeUndefined();
+		expect(socket.destroyed).toBe(false);
+		const current = await channel.skill(
+			thread,
+			selection,
+			AbortSignal.timeout(5000),
+		);
+		frame({
+			type: "skill-accepted",
+			token,
+			thread,
+			turn: "current-turn",
+			process,
+		});
+		frame({
+			type: "skill-terminal",
+			token,
+			thread,
+			turn: "current-turn",
+			process,
+			status: "completed",
+		});
+		await expect(current.binding).resolves.toEqual({
+			thread,
+			turn: "current-turn",
+			process,
+		});
+		await expect(current.terminal).resolves.toBe("completed");
+		current.close();
+	} finally {
+		socket.destroy();
+	}
+});
+
+it.each([
+	["completed", true, "stop", false, undefined],
+	["interrupted", true, "aborted", false, undefined],
+	["interrupted", true, "aborted", true, undefined],
+	["interrupted", true, "aborted", true, "active"],
+	["completed", true, "stop", true, "idle"],
+	["failed", true, "error", true, "idle"],
+	["interrupted", true, "aborted", true, "idle"],
+	["interrupted", true, "aborted", true, "prepared model loss"],
+	["failed", true, "error", true, "prepared model loss"],
+	["completed", true, "stop", true, "prepared model loss"],
+	["interrupted", true, "aborted", true, "prepared delayed projection"],
+	["interrupted", true, "aborted", true, "prepared delayed send"],
+	["interrupted", true, "aborted", true, "slow idle send"],
+	["interrupted", true, undefined, true, "slow conflicting idle projection"],
+	["completed", true, "stop", true, "slow text"],
+	["failed", true, "error", true, "sdk failure"],
+	["completed", true, undefined, true, "wrong turn"],
+	["completed", true, undefined, true, "wrong epoch"],
+	["completed", true, undefined, true, "wrong thread"],
+	["completed", true, undefined, true, "not idle"],
+	["completed", true, undefined, true, "absent active"],
+	["completed", true, undefined, true, "duplicate"],
+	["failed", true, "error", false, undefined],
+	[undefined, false, undefined, false, undefined],
+] as const)(
+	"uses the original native Skill receipt independently from SDK completion (%s, %s, %s, stopped %s, SDK page %s)",
+	async (terminal, accepted, stopReason, stopped, stopPageState) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const executionId = "execution-skill";
+		const expiresAt = Date.now() + 30000;
+		const selection = {
+			name: "connection-result",
+			path: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+			parameter: "format=bullets",
+		};
+		const prompt = `/${selection.name} ${selection.parameter}`;
+		const thread = "native-original";
+		const original = {
+			thread,
+			turn: "native-skill-turn",
+			process: "private-process",
+		};
+		const binding = Promise.withResolvers<typeof original | undefined>();
+		const nativeTerminal = Promise.withResolvers<typeof terminal>();
+		const submitted = Promise.withResolvers<void>();
+		const update = vi.fn(async () => {
+			if (stopPageState === "slow text")
+				await new Promise<void>((resolve) => setTimeout(resolve, 2120));
+		});
+		const recordNativeAcceptance = vi.fn();
+		const markUnknown = vi.fn();
+		const cancel = vi.fn(async () => {});
+		const drain = Promise.withResolvers<void>();
+		const idlePage = Promise.withResolvers<void>();
+		const stopPage = Promise.withResolvers<void>();
+		const promptPage = Promise.withResolvers<void>();
+		const sendAcknowledgement = Promise.withResolvers<void>();
+		const sendPending =
+			stopPageState === "prepared delayed send" ||
+			stopPageState === "slow idle send" ||
+			stopPageState === "slow conflicting idle projection";
+		const modelLoss = Promise.withResolvers<void>();
+		const invalidStopPage = stopped && stopReason === undefined;
+		const interruptExpected =
+			stopped &&
+			!invalidStopPage &&
+			(!stopPageState || stopPageState === "active");
+		let nextPageIsStop = false;
+		let terminalSent = false;
+		let preparedStop = false;
+		const cancelCodexModelTurn = vi.fn(() => drain.promise);
+		const close = vi.fn();
+		const revalidate = vi.fn();
+		let notify = (_: unknown) => {};
+		const observeCodexSkill = vi.fn(async () => ({
+			binding: binding.promise,
+			terminal: nativeTerminal.promise,
+			assertCurrent: vi.fn(),
+			close,
+		}));
+		const send = vi.fn(
+			async (
+				_id: string,
+				_message: string,
+				_text: string,
+				onSubmit: () => void,
+			) => {
+				onSubmit();
+				notify({ event: { type: "turn_completed", turnId: "sdk-current" } });
+				notify({ event: { type: "turn_completed" } });
+				submitted.resolve();
+				if (sendPending) await sendAcknowledgement.promise;
+			},
+		);
+		const native = await openPaseoNativeSession({
+			session: {
+				runtimeSessionRef: id,
+				executionId,
+				codexThread: { expected: thread },
+				admit: vi.fn(),
+				update,
+				markUnknown,
+				paseoCodexSkill: {
+					selection,
+					authority: {
+						expiresAt,
+						signal: AbortSignal.timeout(5_000),
+						assertCurrent: vi.fn(),
+						revalidate,
+						hasPreparedStop: () => preparedStop,
+					},
+					recordNativeAcceptance,
+				},
+			},
+			model: "configured/test",
+			stdioCandidate: true,
+			observeCodexSkill,
+			cancelCodexModelTurn,
+			beginModelExecution: () => () => {},
+			hasConfirmedModelTurn: () => true,
+			close: vi.fn(),
+			turnInterrupted: modelLoss.promise,
+			transport: {
+				ensureAgent: vi.fn(),
+				cancel,
+				commands: async () => [{ name: selection.name, kind: "skill" }],
+				send,
+				subscribe: async (_: string, callback: (message: unknown) => void) => {
+					notify = callback;
+					return async () => {};
+				},
+				timeline: async () => {
+					const stopping = nextPageIsStop;
+					nextPageIsStop = false;
+					if (stopping) await stopPage.promise;
+					else if (
+						stopPageState === "prepared delayed projection" &&
+						terminalSent
+					)
+						await promptPage.promise;
+					if (stopped && cancel.mock.calls.length) await idlePage.promise;
+					const turnId =
+						stopping && stopPageState === "wrong turn"
+							? "other-sdk-turn"
+							: "sdk-current";
+					const user = {
+						turnId,
+						item: {
+							type: "user_message",
+							text: prompt,
+							clientMessageId: executionId,
+						},
+					};
+					return {
+						epoch:
+							(stopping && stopPageState === "wrong epoch") ||
+							(!stopping &&
+								stopPageState === "slow conflicting idle projection")
+								? "other-daemon"
+								: "same-daemon",
+						agent: {
+							provider: "codex",
+							persistence: {
+								provider: "codex",
+								sessionId:
+									stopping && stopPageState === "wrong thread"
+										? "other-thread"
+										: thread,
+							},
+							status:
+								stopPageState === "sdk failure" ||
+								(stopping && stopPageState === "not idle")
+									? "error"
+									: "idle",
+							activeTurn:
+								stopping && stopPageState === "absent active"
+									? undefined
+									: (
+												stopping
+													? stopPageState === "active"
+													: stopped &&
+														send.mock.calls.length &&
+														!terminalSent &&
+														!cancel.mock.calls.length
+											)
+										? { turnId: "sdk-current" }
+										: null,
+						},
+						entries: [
+							user,
+							...(stopping && stopPageState === "duplicate" ? [user] : []),
+							...(stopPageState === "slow text" && !terminalSent
+								? []
+								: [
+										{
+											turnId,
+											item: {
+												type: "assistant_message",
+												text: "fixture answer",
+											},
+										},
+									]),
+							...(stopPageState === "sdk failure"
+								? [
+										{
+											item: {
+												type: "assistant_message",
+												text: "unbound diagnosis",
+											},
+										},
+									]
+								: []),
+						],
+					};
+				},
+			},
+		} as never);
+		try {
+			await expect(
+				native.prompt(`/${selection.name} format=brief`),
+			).rejects.toThrow();
+			expect(send).not.toHaveBeenCalled();
+			const outcome = native.prompt(prompt);
+			const observed = outcome.catch((error: unknown) => error);
+			await submitted.promise;
+			expect(observeCodexSkill).toHaveBeenCalledWith(
+				thread,
+				selection,
+				expect.any(AbortSignal),
+				expiresAt,
+			);
+			expect(recordNativeAcceptance).not.toHaveBeenCalled();
+			binding.resolve(accepted ? original : undefined);
+			let stopping: Promise<void> | undefined;
+			if (stopped) {
+				expect(native.isObservingCodexStop(executionId)).toBe(false);
+				await vi.waitFor(() =>
+					expect(recordNativeAcceptance).toHaveBeenCalled(),
+				);
+				if (stopPageState?.startsWith("prepared")) {
+					preparedStop = true;
+					terminalSent = true;
+					nativeTerminal.resolve(terminal);
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					const observing = native.isObservingCodexStop(executionId);
+					if (!observing) modelLoss.resolve();
+					expect(observing).toBe(true);
+					expect(native.isObservingCodexStop("other-execution")).toBe(false);
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+					promptPage.resolve();
+				}
+				nextPageIsStop = stopPageState !== undefined;
+				stopping = native.cancel();
+				void stopping.catch(() => {});
+				if (stopPageState) {
+					expect(native.isObservingCodexStop(executionId)).toBe(true);
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+					terminalSent = true;
+					nativeTerminal.resolve(terminal);
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					expect(markUnknown).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+					stopPage.resolve();
+				}
+				if (sendPending) {
+					if (stopPageState !== "prepared delayed send")
+						await new Promise<void>((resolve) => setTimeout(resolve, 2350));
+					sendAcknowledgement.resolve();
+				}
+				if (!invalidStopPage) {
+					await vi.waitFor(() =>
+						expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(
+							original,
+						),
+					);
+					if (interruptExpected)
+						expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
+					else expect(cancel).not.toHaveBeenCalled();
+					expect(native.isObservingCodexStop(executionId)).toBe(true);
+					expect(native.isObservingCodexStop("other-execution")).toBe(false);
+				}
+			}
+			nativeTerminal.resolve(terminal);
+			if (invalidStopPage) {
+				await expect(stopping).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
+				expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+				expect(cancel).not.toHaveBeenCalled();
+			} else if (stopped) {
+				expect(native.isObservingCodexStop(executionId)).toBe(true);
+				idlePage.resolve();
+				const settled = vi.fn();
+				void observed.then(settled);
+				await new Promise<void>((resolve) => setTimeout(resolve, 5));
+				expect(settled).not.toHaveBeenCalled();
+				drain.resolve();
+				await stopping;
+			}
+			if (accepted && !invalidStopPage) {
+				await expect(observed).resolves.toMatchObject({ stopReason });
+				expect(recordNativeAcceptance).toHaveBeenCalledExactlyOnceWith(
+					original,
+				);
+				expect(update).toHaveBeenCalledExactlyOnceWith({
+					type: "text",
+					payload: { delta: "fixture answer" },
+				});
+				expect(markUnknown).not.toHaveBeenCalled();
+			} else {
+				expect(await observed).toBeInstanceOf(Error);
+				expect(markUnknown).toHaveBeenCalledOnce();
+				if (!invalidStopPage) expect(update).not.toHaveBeenCalled();
+			}
+			expect(native.isObservingCodexStop(executionId)).toBe(
+				stopped && !invalidStopPage,
+			);
+			expect(native.isObservingCodexStop("other-execution")).toBe(false);
+			expect(send).toHaveBeenCalledExactlyOnceWith(
+				id,
+				executionId,
+				prompt,
+				expect.any(Function),
+			);
+			expect(close).toHaveBeenCalledOnce();
+		} finally {
+			stopPage.resolve();
+			promptPage.resolve();
+			sendAcknowledgement.resolve();
+			idlePage.resolve();
+			drain.resolve();
+			await native.close();
+		}
+	},
+);
+
+it.each([
+	["completed", true, "stop"],
+	["failed", true, "error"],
+	["interrupted", true, "aborted"],
+	["completed", false, undefined],
+	[undefined, true, undefined],
+] as const)(
+	"uses a separate original Codex compaction receipt (%s, model confirmed %s)",
+	async (terminal, modelConfirmed, stopReason) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const nativeId = `paseo:${id}`;
+		const original = {
+			thread: "native-thread",
+			turn: "current-turn",
+			item: "native-compaction",
+			process: "1205cf8c-fa96-4ccb-ac6f-d5a928383fdd",
+		};
+		const entries = [
+			{
+				name: "compact",
+				description: "Compact",
+				argumentHint: "",
+				kind: "command",
+			},
+		];
+		const submitted = Promise.withResolvers<void>();
+		const observed = Promise.withResolvers<typeof original>();
+		const observedTerminal = Promise.withResolvers<typeof terminal>();
+		const order: string[] = [];
+		const now = {
+			runtimeSessionRef: id,
+			nativeId,
+			executionId: "compact-a",
+			codexThread: { expected: original.thread },
+			modelFact: () => ({ configVersion: "configuration-a" }),
+			recordCodexCompaction: vi.fn(async () => {
+				order.push("native-binding");
+			}),
+			admit: vi.fn(async () => {
+				order.push("admission");
+			}),
+			update: vi.fn(),
+		};
+		const end = vi.fn();
+		let modelBinding: Promise<typeof original | undefined> | undefined;
+		const observeCodexCompaction = vi.fn(async () => ({
+			binding: observed.promise,
+			terminal: observedTerminal.promise,
+			assertCurrent: vi.fn(),
+			close: vi.fn(),
+		}));
+		const timeline = vi.fn(async () => ({
+			agent: {
+				provider: "codex",
+				activeTurn: null,
+				status: "idle",
+				persistence: { provider: "codex", sessionId: original.thread },
+			},
+			epoch: "same-daemon",
+			endCursor: { epoch: "same-daemon", seq: 4 },
+		}));
+		const native = await openPaseoNativeSession({
+			session: now,
+			model: "configured",
+			stdioCandidate: true,
+			observeCodexCompaction,
+			close: vi.fn(),
+			beginModelExecution: (
+				_session: unknown,
+				permit: PaseoCodexCompactModelPermit,
+			) => {
+				modelBinding = permit.binding;
+				return end;
+			},
+			hasConfirmedModelTurn: () => modelConfirmed,
+			transport: {
+				refetchAgent: async () => true,
+				commands: async () => entries,
+				timeline,
+				send: async (
+					_id: string,
+					_messageId: string,
+					_text: string,
+					before: () => void,
+				) => {
+					before();
+					submitted.resolve();
+				},
+			},
+		} as never);
+		const catalog = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId,
+			configVersion: "configuration-a",
+			directory: { nativeId, commands: entries },
+			stdioCandidate: true,
+			codexCompactObserved: native.codexCompactObserved,
+			compactVersion: "0.153.0",
+		});
+		const command = {
+			executionId: now.executionId,
+			nativeSessionRef: id,
+			capabilityId: catalog.capabilities[0]?.id,
+			directoryRevision: catalog.revision,
+			capabilitySourceVersion: "0.153.0",
+		};
+		expect(native.codexCompactObserved).toBe(true);
+		expect(catalog.capabilities[0]?.name).toBe("compact");
+		try {
+			const result = native.compact?.(
+				now as never,
+				{
+					signal: AbortSignal.timeout(5000),
+					assertCurrent: vi.fn(),
+					revalidate: vi.fn(),
+				} as never,
+				() => {
+					order.push("sdk-send");
+				},
+				command as never,
+			);
+			// Even if the SDK already returned its successful projection, the
+			// pre-send snapshot cannot sign the effect without the raw original Turn.
+			await submitted.promise;
+			expect(now.admit).not.toHaveBeenCalled();
+			expect(now.update).not.toHaveBeenCalled();
+			observed.resolve(original);
+			await expect(modelBinding).resolves.toEqual(original);
+			expect(order).toEqual(["sdk-send", "native-binding", "admission"]);
+			expect(now.update).not.toHaveBeenCalled();
+			observedTerminal.resolve(terminal);
+			if (stopReason) await expect(result).resolves.toEqual({ stopReason });
+			else await expect(result).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
+			expect(now.update).toHaveBeenCalledTimes(stopReason === "stop" ? 1 : 0);
+			expect(timeline).toHaveBeenCalledOnce();
+			expect(end).toHaveBeenCalledOnce();
+		} finally {
+			await native.close();
+		}
+	},
+);
+
+it.each([
+	["before ACK", "interrupted", "aborted"],
+	["send pending", "interrupted", "aborted"],
+	["slow send acknowledgement", "interrupted", "aborted"],
+	["failed send acknowledgement", "interrupted", undefined],
+	["after ACK", "interrupted", "aborted"],
+	["missing", undefined, undefined],
+	["RPC only", undefined, undefined],
+	["after ACK", "completed", "stop"],
+	["after ACK", "failed", "error"],
+	["drain failed", "interrupted", undefined],
+	["slow drain", "interrupted", "aborted"],
+	["no stop", "interrupted", undefined],
+	["prepared stop", "completed", "stop"],
+	["prepared stop", "failed", "error"],
+	["prepared stop", "interrupted", "aborted"],
+	["prepared stop with model loss", "interrupted", "aborted"],
+	["prepared stop with model loss", "failed", "error"],
+	["prepared stop with model loss", "completed", "stop"],
+	["prepared stop with unconfirmed model", "completed", undefined],
+	["prepared stop after observation window", "interrupted", "aborted"],
+	["prepared stop with no dispatch", "completed", undefined],
+	["wrong epoch", "interrupted", undefined],
+	["pending timeline", "completed", "stop"],
+	["pending timeline", "failed", "error"],
+	["pending timeline", "interrupted", "aborted"],
+	["pending wrong epoch", "completed", undefined],
+] as const)(
+	"settles a revoked Codex compact only with its stopped original terminal (%s, %s)",
+	async (timing, terminal, stopReason) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const nativeId = `paseo:${id}`;
+		const binding = {
+			thread: "original-thread",
+			turn: "original-turn",
+			item: "original-item",
+			process: "1205cf8c-fa96-4ccb-ac6f-d5a928383fdd",
+		};
+		const entries = [
+			{
+				name: "compact",
+				description: "Compact",
+				argumentHint: "",
+				kind: "command",
+			},
+		];
+		const original = Promise.withResolvers<typeof binding>();
+		const interrupted = Promise.withResolvers<typeof terminal>();
+		const sent = Promise.withResolvers<void>();
+		const canceled = Promise.withResolvers<void>();
+		const ack = Promise.withResolvers<void>();
+		const sendAck = Promise.withResolvers<void>();
+		const modelLoss = Promise.withResolvers<void>();
+		const stopPage = Promise.withResolvers<void>();
+		const pendingTimeline = timing.startsWith("pending");
+		const cancelCodexModelTurn = vi.fn(async () => {
+			if (timing === "slow drain")
+				await new Promise<void>((resolve) => setTimeout(resolve, 2120));
+			if (timing === "drain failed")
+				throw new Error("RUNTIME_MODEL_DRAIN_FAILED");
+		});
+		let revoked = false;
+		let submitted = false;
+		let modelPermit: PaseoCodexCompactModelPermit | undefined;
+		const close = vi.fn(async () => {});
+		const commandLifetime = new AbortController();
+		const cancel = vi.fn(async () => {
+			canceled.resolve();
+			await ack.promise;
+		});
+		const assertCurrent = vi.fn(() => {
+			if (revoked) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+		});
+		const options = {
+			runtimeSessionRef: id,
+			nativeId,
+			executionId: "compact-operation",
+			codexThread: { expected: binding.thread },
+			modelFact: () => ({ configVersion: "configuration-a" }),
+			recordCodexCompaction: vi.fn(async () => {}),
+			admit: vi.fn(async () => {}),
+			update: vi.fn(),
+			markUnknown: vi.fn(async () => {}),
+		};
+		const native = await openPaseoNativeSession({
+			session: options,
+			model: "configured",
+			stdioCandidate: true,
+			observeCodexCompaction: async (_thread: string, signal: AbortSignal) => {
+				signal.addEventListener("abort", () => interrupted.resolve(undefined), {
+					once: true,
+				});
+				return {
+					binding: original.promise,
+					terminal: interrupted.promise,
+					assertCurrent: vi.fn(),
+					close: vi.fn(),
+				};
+			},
+			close,
+			turnInterrupted: modelLoss.promise,
+			cancelCodexModelTurn,
+			beginModelExecution: (
+				_session: unknown,
+				permit: PaseoCodexCompactModelPermit,
+			) => {
+				modelPermit = permit;
+			},
+			hasConfirmedModelTurn: () =>
+				timing !== "prepared stop with unconfirmed model",
+			transport: {
+				refetchAgent: async () => true,
+				commands: async () => entries,
+				timeline: async () => {
+					if (submitted && pendingTimeline) await stopPage.promise;
+					return {
+						agent: {
+							provider: "codex",
+							activeTurn: null,
+							status: "idle",
+							persistence: { provider: "codex", sessionId: binding.thread },
+						},
+						epoch:
+							submitted &&
+							(timing === "wrong epoch" || timing === "pending wrong epoch")
+								? "other-epoch"
+								: "original-epoch",
+						endCursor: { epoch: "original-epoch", seq: 3 },
+						entries: submitted
+							? [
+									{
+										item: {
+											type: "user_message",
+											text: "/compact",
+											clientMessageId: options.executionId,
+										},
+									},
+								]
+							: [],
+					};
+				},
+				send: async (
+					_id: string,
+					_operation: string,
+					_input: string,
+					before: () => void,
+				) => {
+					before();
+					submitted = true;
+					sent.resolve();
+					if (
+						timing === "send pending" ||
+						timing === "slow send acknowledgement" ||
+						timing === "failed send acknowledgement"
+					) {
+						await sendAck.promise;
+						if (timing === "failed send acknowledgement")
+							throw new Error("fixture failed SDK acknowledgement");
+					}
+				},
+				cancel,
+			},
+		} as never);
+		const catalog = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId,
+			configVersion: "configuration-a",
+			directory: { nativeId, commands: entries },
+			stdioCandidate: true,
+			codexCompactObserved: true,
+			compactVersion: "0.153.0",
+		});
+		try {
+			const pending = native.compact?.(
+				options as never,
+				{
+					signal: AbortSignal.any([
+						AbortSignal.timeout(5000),
+						commandLifetime.signal,
+					]),
+					assertCurrent,
+					revalidate: vi.fn(),
+					hasPreparedStop: () => revoked && timing.startsWith("prepared stop"),
+				} as never,
+				() => {},
+				{
+					executionId: options.executionId,
+					nativeSessionRef: id,
+					capabilityId: catalog.capabilities[0]?.id,
+					directoryRevision: catalog.revision,
+					capabilitySourceVersion: "0.153.0",
+				} as never,
+			);
+			const result = pending?.then(
+				(value) => value.stopReason,
+				() => undefined,
+			);
+			await sent.promise;
+			original.resolve(binding);
+			await expect(modelPermit?.binding).resolves.toEqual(binding);
+			revoked = true;
+			expect(() => modelPermit?.assertCurrent()).toThrow(
+				"RUNTIME_AUTHORIZATION_DENIED",
+			);
+			if (
+				timing === "no stop" ||
+				timing === "wrong epoch" ||
+				timing === "prepared stop with no dispatch" ||
+				timing === "prepared stop with unconfirmed model"
+			) {
+				if (timing === "wrong epoch") {
+					await expect(native.cancel()).rejects.toThrow(
+						"RUNTIME_ACCEPTANCE_UNKNOWN",
+					);
+					expect(cancel).not.toHaveBeenCalled();
+				}
+				interrupted.resolve(terminal);
+				if (timing === "prepared stop with unconfirmed model") {
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					expect(native.isObservingCodexStop(options.executionId)).toBe(false);
+					modelLoss.resolve();
+				}
+				if (timing === "prepared stop with no dispatch") {
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					commandLifetime.abort();
+				}
+			} else {
+				if (timing.startsWith("prepared stop")) {
+					interrupted.resolve(terminal);
+					await new Promise<void>((resolve) =>
+						setTimeout(
+							resolve,
+							timing === "prepared stop after observation window" ? 2120 : 5,
+						),
+					);
+					expect(options.markUnknown).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+					if (timing === "prepared stop with model loss") {
+						const observing = native.isObservingCodexStop(options.executionId);
+						if (!observing) modelLoss.resolve();
+						expect(observing).toBe(true);
+						expect(native.isObservingCodexStop("other-execution")).toBe(false);
+					}
+				}
+				const stopped = native.cancel();
+				void stopped.catch(() => {});
+				if (pendingTimeline) {
+					expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+					const settled = vi.fn();
+					void result?.then(settled);
+					interrupted.resolve(terminal);
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					expect(settled).not.toHaveBeenCalled();
+					expect(cancel).not.toHaveBeenCalled();
+					stopPage.resolve();
+				}
+				if (timing === "pending wrong epoch") {
+					await expect(stopped).rejects.toThrow("RUNTIME_ACCEPTANCE_UNKNOWN");
+					expect(cancel).not.toHaveBeenCalled();
+					expect(cancelCodexModelTurn).not.toHaveBeenCalled();
+				} else {
+					await canceled.promise;
+					expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+					expect(native.isObservingCodexStop("other-execution")).toBe(false);
+					expect(cancelCodexModelTurn).toHaveBeenCalledExactlyOnceWith(binding);
+					if (timing === "after ACK") {
+						ack.resolve();
+						await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					}
+					if (timing !== "RPC only") interrupted.resolve(terminal);
+					if (timing === "send pending") {
+						expect(native.isObservingCodexStop(options.executionId)).toBe(true);
+						sendAck.resolve();
+					}
+					ack.resolve();
+					if (timing.endsWith("send acknowledgement")) {
+						if (timing === "slow send acknowledgement")
+							await new Promise<void>((resolve) => setTimeout(resolve, 2350));
+						sendAck.resolve();
+					}
+					await stopped;
+				}
+			}
+			await expect(result).resolves.toBe(stopReason);
+			expect(options.markUnknown).toHaveBeenCalledTimes(stopReason ? 0 : 1);
+			expect(options.update).toHaveBeenCalledTimes(
+				stopReason === "stop" ? 1 : 0,
+			);
+			expect(options.recordCodexCompaction).toHaveBeenCalledExactlyOnceWith(
+				binding,
+			);
+		} finally {
+			stopPage.resolve();
+			sendAck.resolve();
+			ack.resolve();
+			await native.close();
+		}
+	},
+);
 
 it("warms a persisted Codex agent before a post-restart turn", async () => {
 	const commands = vi.fn(
@@ -321,6 +1238,10 @@ it.each([
 	"changed-directory",
 	"wrong-execution",
 	"automatic",
+	"older-completion",
+	"failed-agent",
+	"missing-turn",
+	"missing-loading",
 ] as const)(
 	"binds Claude compact to the renewed execution and its live catalog (%s)",
 	async (mode) => {
@@ -359,6 +1280,7 @@ it.each([
 		const native = await openPaseoNativeSession({
 			session,
 			model: "configured",
+			stdioCandidate: true,
 			compactProvider: "claude",
 			hasConfirmedModelTurn: () => true,
 			close: vi.fn(),
@@ -373,26 +1295,44 @@ it.each([
 				) => before(),
 				timeline: async () => ({
 					epoch: "one",
-					agent: { activeTurn: null },
+					agent: {
+						status:
+							submit.mock.calls.length && mode === "failed-agent"
+								? "error"
+								: "idle",
+						activeTurn: null,
+					},
 					entries: submit.mock.calls.length
 						? [
 								{
 									seqStart: 1,
 									seqEnd: 1,
+									turnId: "original-turn",
 									item: {
 										type: "user_message",
 										clientMessageId: executionId,
 										text: "/compact",
 									},
 								},
+								...(mode === "missing-loading"
+									? []
+									: [
+											{
+												seqStart: 2,
+												seqEnd: 2,
+												turnId: "original-turn",
+												item: { type: "compaction", status: "loading" },
+											},
+										]),
 								{
-									seqStart: 2,
-									seqEnd: 2,
-									item: { type: "compaction", status: "loading" },
-								},
-								{
-									seqStart: 3,
-									seqEnd: 3,
+									seqStart: mode === "missing-loading" ? 2 : 3,
+									seqEnd: mode === "missing-loading" ? 2 : 3,
+									turnId:
+										mode === "older-completion"
+											? "older-turn"
+											: mode === "missing-turn"
+												? undefined
+												: "original-turn",
 									item: {
 										type: "compaction",
 										status: "completed",
@@ -415,6 +1355,7 @@ it.each([
 			directory,
 			compactVersion: "2.1.246",
 			compactProvider: "claude",
+			stdioCandidate: true,
 		});
 		const capability = projection.capabilities[0];
 		expect(capability?.name).toBe("compact");
@@ -440,7 +1381,7 @@ it.each([
 			expect(session.update).not.toHaveBeenCalled();
 		}
 		expect(submit).toHaveBeenCalledTimes(
-			mode === "manual" || mode === "automatic" ? 1 : 0,
+			mode === "changed-directory" || mode === "wrong-execution" ? 0 : 1,
 		);
 		await native.close();
 	},
@@ -822,9 +1763,128 @@ it("publishes the bound assistant prefix before terminal and only the remaining 
 	}
 });
 
-it.each([true, false])(
+it.each(["completed", "failed"] as const)(
+	"uses the current OpenCode review call instead of the successful parent terminal (%s)",
+	async (phase) => {
+		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
+		const nativeId = `paseo:${id}`;
+		const executionId = "review-execution";
+		const commands = [
+			{
+				name: "review",
+				kind: "command",
+				description: "Review",
+				argumentHint: "",
+			},
+		];
+		const catalog = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId,
+			configVersion: "test-config",
+			directory: { nativeId, commands },
+			openCodeReviewVersion: "1.19.6",
+			stdioCandidate: true,
+		});
+		let onEvent: (event: unknown) => void = () => {};
+		let submitted = false;
+		const confirmOpenCodeReview = vi.fn(async () => {});
+		const cursor = { epoch: "original", seq: 2 };
+		const rows = [
+			{ type: "user_message", clientMessageId: executionId, text: "/review" },
+			{
+				type: "tool_call",
+				status: phase,
+				callId: "current-call",
+				detail: { type: "sub_agent", childSessionId: "current-child" },
+				metadata: { sessionId: "current-child" },
+			},
+			{ type: "assistant_message", text: "Parent output" },
+		];
+		const native = await openPaseoNativeSession({
+			session: {
+				runtimeSessionRef: id,
+				nativeId,
+				executionId,
+				modelFact: () => ({ configVersion: "test-config" }),
+				update: vi.fn(),
+				openCodeReview: {
+					command: {
+						executionId,
+						nativeSessionRef: id,
+						capabilityId: catalog.capabilities[0]?.id,
+						capabilitySourceVersion: "1.19.6",
+						directoryRevision: catalog.revision,
+					},
+					authority: {
+						signal: new AbortController().signal,
+						assertCurrent: vi.fn(),
+						revalidate: vi.fn(),
+					},
+					onSubmit: vi.fn(),
+				},
+			},
+			model: "anthropic/fixture",
+			stdioCandidate: true,
+			confirmOpenCodeReview,
+			hasConfirmedModelTurn: () => true,
+			close: vi.fn(),
+			transport: {
+				refetchAgent: async () => true,
+				commands: async () => commands,
+				subscribe: async (_id: string, handler: (event: unknown) => void) => {
+					onEvent = handler;
+					return vi.fn();
+				},
+				send: async (
+					_id: string,
+					_message: string,
+					_text: string,
+					assertCurrent: () => void,
+				) => {
+					assertCurrent();
+					submitted = true;
+					onEvent({
+						event: { type: "turn_completed", turnId: "current-turn" },
+					});
+				},
+				timeline: async () => ({
+					epoch: cursor.epoch,
+					endCursor: cursor,
+					agent: { activeTurn: null, provider: "opencode" },
+					entries: submitted
+						? rows.map((item, index) => ({
+								seqStart: index + 3,
+								seqEnd: index + 3,
+								turnId: "current-turn",
+								item,
+							}))
+						: [],
+				}),
+			},
+		} as never);
+		try {
+			const response = await native.prompt("/review");
+			if (phase === "completed") {
+				expect(response.stopReason).toBe("stop");
+				expect(confirmOpenCodeReview).toHaveBeenCalledExactlyOnceWith(
+					id,
+					"current-call",
+					"current-child",
+				);
+			} else {
+				expect(response.stopReason).toBe("error");
+				expect(confirmOpenCodeReview).not.toHaveBeenCalled();
+			}
+		} finally {
+			await native.close();
+		}
+	},
+);
+
+it.each(["same-operation", "different-operation", "unexpected-model-request"])(
 	"Pi auto-compaction requires the confirmation immediately after this SDK message (%s)",
-	async (original) => {
+	async (scenario) => {
+		const original = scenario !== "different-operation";
 		const id = "8a09d2ce-a488-44f8-999f-431117a1d900";
 		const msg = "execution-command";
 		const before = {
@@ -857,23 +1917,34 @@ it.each([true, false])(
 				},
 			],
 		};
+		let unexpectedModelRequest = false;
 		const transport = {
 			ensureAgent: vi.fn(),
-			send: vi.fn(),
+			send: vi.fn(async () => {
+				unexpectedModelRequest = scenario === "unexpected-model-request";
+			}),
 			timeline: vi.fn().mockResolvedValueOnce(before).mockResolvedValue(after),
 		};
 		const native = await openPaseoNativeSession({
 			session: { runtimeSessionRef: id },
 			model: "configured/test",
 			transport,
+			beginModelFreeCommand: () => ({
+				assertNoAttempt: () => {
+					if (unexpectedModelRequest)
+						throw new Error("UNEXPECTED_MODEL_REQUEST");
+				},
+				end: vi.fn(),
+			}),
 			close: vi.fn(),
 		} as never);
 		const execute = () =>
 			native.setAutoCompaction!(false, msg, {
 				signal: new AbortController().signal,
 				assertCurrent: vi.fn(),
+				revalidate: vi.fn(),
 			});
-		if (original)
+		if (scenario === "same-operation")
 			await expect(execute()).resolves.toEqual({ stopReason: "stop" });
 		else await expect(execute()).rejects.toThrow();
 		expect(transport.send).toHaveBeenCalledTimes(1);

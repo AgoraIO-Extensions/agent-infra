@@ -11,6 +11,7 @@ import {
 } from "@agent-infra/agent-runtime";
 import {
 	RuntimeModelConfigurationV3Schema,
+	type RuntimeModelConfigurationV4,
 	RuntimeModelConfigurationV4Schema,
 	WorkloadReadinessBindingV1Schema,
 } from "@agent-infra/contracts/runtime";
@@ -294,6 +295,9 @@ export function readRuntimeModelConfigurationV4(
 		});
 		return {
 			schemaVersion: 4 as const,
+			...(value.paseoStdioCandidate && {
+				paseoStdioCandidate: value.paseoStdioCandidate,
+			}),
 			configVersion: value.configVersion,
 			defaultModelOptionId: value.defaultModelOptionId,
 			defaultReasoningLevel: value.defaultReasoningLevel,
@@ -306,6 +310,7 @@ export function readRuntimeModelConfigurationV4(
 
 export interface CodexPilotConfiguration {
 	readonly schemaVersion: 2 | 3 | 4;
+	readonly paseoStdioCandidate?: RuntimeModelConfigurationV4["paseoStdioCandidate"];
 	readonly configVersion: string;
 	readonly defaultModelOptionId: string;
 	readonly defaultReasoningLevel: string;

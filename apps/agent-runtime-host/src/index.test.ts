@@ -440,14 +440,20 @@ afterEach(async () => {
 });
 
 describe("RuntimeHost environment assembly", () => {
-	it.each([
-		["codex", "codex", "codex-paseo-driver"],
-		["claude", "claude", "claude-paseo-driver"],
-		["acp", "opencode", "acp-driver"],
-		["pi", "pi", "pi-driver"],
-	] as const)(
-		"opens the shared SDK runtime for %s and fails closed on startup",
-		async (binding, template, directory) => {
+	it.each(
+		(
+			[
+				["codex", "codex", "codex-paseo-driver"],
+				["claude", "claude", "claude-paseo-driver"],
+				["acp", "opencode", "acp-driver"],
+				["pi", "pi", "pi-driver"],
+			] as const
+		).flatMap((provider) =>
+			["legacy", "candidate"].map((path) => [path, ...provider] as const),
+		),
+	)(
+		"opens the %s SDK runtime for %s with its exact frozen binding and fails closed on startup",
+		async (path, binding, template, directory) => {
 			const { values } = await sessionExecutorFixture();
 			delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
 			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
@@ -460,12 +466,22 @@ describe("RuntimeHost environment assembly", () => {
 					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
 					"agent-a:conversation-a",
 				);
-			if (binding !== "codex") {
-				const configuration = JSON.parse(
-					values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
-				);
-				values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
-					...configuration,
+			const configuration = JSON.parse(
+				values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
+			);
+			const stdioCandidate =
+				path === "candidate"
+					? {
+							provider: template,
+							sha256: "a".repeat(64),
+							validUntil: Date.now() + 60_000,
+							sourceCommit: "123456789abcdef0123456789abcdef012345678",
+						}
+					: undefined;
+			values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
+				...configuration,
+				paseoStdioCandidate: stdioCandidate,
+				...(binding !== "codex" && {
 					modelOptions: [
 						{
 							...configuration.modelOptions[0],
@@ -473,8 +489,8 @@ describe("RuntimeHost environment assembly", () => {
 							authentication: binding === "claude" ? "bearer" : "api-key",
 						},
 					],
-				});
-			}
+				}),
+			});
 			const oldEntrypoints = [
 				runtimeAssemblyMocks.openCodexRuntimeDriver,
 				runtimeAssemblyMocks.openClaudeRuntimeDriver,
@@ -495,9 +511,205 @@ describe("RuntimeHost environment assembly", () => {
 					path: join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", directory),
 				}),
 			);
+			expect(
+				runtimeAssemblyMocks.openPaseoRuntime.mock.calls[0]?.[1]
+					?.stdioCandidate,
+			).toEqual(stdioCandidate);
 			for (const open of oldEntrypoints) expect(open).not.toHaveBeenCalled();
 		},
 	);
+
+	it.each([
+		"unconfigured",
+		"file",
+		"revision",
+		"installation",
+		"approved",
+	] as const)(
+		"gates signed Paseo candidate turns with %s Connection configuration",
+		async (configuration) => {
+			const { values, admission } = await sessionExecutorFixture();
+			delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+			delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+			delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+			values.AGENT_INFRA_RUNTIME_TRANSPORT = "paseo-sdk-pod";
+			const { agentId, conversationId } = admission.binding;
+			const scope = `${agentId}:${conversationId}`;
+			values.AGENT_INFRA_RUNTIME_SESSION_SCOPE = scope;
+			values.AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION =
+				sessionScopeAttestationV1(
+					values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+					scope,
+				);
+			values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
+				...JSON.parse(values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}"),
+				paseoStdioCandidate: {
+					provider: "codex",
+					sha256: "a".repeat(64),
+					validUntil: Date.now() + 60_000,
+					sourceCommit: "1".repeat(40),
+				},
+			});
+			if (configuration === "file")
+				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE = join(
+					values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "",
+					"unconfigured-profile.json",
+				);
+			if (configuration === "revision")
+				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION = "fixture";
+			if (configuration === "installation")
+				values.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION = "fixture";
+			const { values: configured, fixture } =
+				await claudeAssemblyFixture("absent");
+			if (configuration === "approved") {
+				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE =
+					configured.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE;
+				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION =
+					configured.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION;
+			}
+			const selection = {
+				schemaVersion: 1,
+				modelOptionId: "primary",
+				reasoningLevel: "high",
+			} as const;
+			const driver = await FakeRuntimeDriver.open(
+				join(values.AGENT_INFRA_RUNTIME_DATA_DIR ?? "", "paseo-driver.json"),
+				[selection],
+			);
+			const execute = vi.spyOn(driver, "execute");
+			runtimeAssemblyMocks.openPaseoRuntime.mockResolvedValue(driver);
+			const runtime = await assembleRuntimeHost(values);
+			try {
+				const request = RuntimeSubmitTurnRequestV4Schema.parse({
+					...submitV3Fixture(),
+					schemaVersion: 4,
+					agentId,
+					conversationId,
+					executionSource: "web",
+					selection,
+					keyBinding: {
+						purpose: "personal",
+						subjectId: submitV3Fixture().principal.id,
+						ciphertextRef: "fixture-key",
+						version: 1,
+					},
+					grant: {
+						schemaVersion: 4,
+						format: "runtime-execution-jws",
+						token: "a.b.c",
+					},
+				});
+				const signer = createWorkerRuntimeGrantSignerV4({
+					issuer: "synthetic-platform",
+					workerId: "worker-a",
+					keyId: "synthetic-key",
+					privateKey,
+				});
+				const grant = signer.sign(request, "fixture-authorization");
+				const { grantId, requestDigest } = signer.verify(grant);
+				const {
+					schemaVersion,
+					input,
+					selection: _selection,
+					grant: _grant,
+					...context
+				} = request;
+				const body = JSON.stringify({
+					businessRequest: { ...request, grant },
+					privateKeyField: {
+						schemaVersion: 1,
+						context: { ...context, grantId, requestDigest },
+						keyDelivery: { relayKey: "synthetic-relay-key" },
+					},
+				});
+				const app = createRuntimeHostApp(runtime);
+				const submit = (headers: Record<string, string> = {}) =>
+					app.request("/internal/runtime/v4/turns", {
+						method: "POST",
+						body,
+						headers: {
+							"content-type": "application/json",
+							authorization: `Bearer ${values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN}`,
+							...headers,
+						},
+					});
+				const declared = await submit({
+					"x-agent-infra-connection-consumer": JSON.stringify(fixture.target),
+				});
+				expect(declared.status).toBe(503);
+				expect(await declared.json()).toMatchObject({
+					code: "CONNECTION_CONSUMER_PROFILE_UNAVAILABLE",
+				});
+				expect(execute).not.toHaveBeenCalled();
+
+				const ordinary = await submit();
+				if (configuration === "unconfigured") {
+					expect(ordinary.status).toBe(200);
+					expect(await ordinary.json()).toMatchObject({
+						result: { outcome: "accepted" },
+					});
+					expect(execute).toHaveBeenCalledTimes(1);
+				} else {
+					expect(ordinary.status).toBe(503);
+					expect(await ordinary.json()).toMatchObject({
+						code: "CONNECTION_CONSUMER_PROFILE_UNAVAILABLE",
+					});
+					expect(execute).not.toHaveBeenCalled();
+					for (const path of [
+						"/internal/runtime/v4/events/read",
+						"/internal/runtime/v3/stops",
+						"/internal/runtime/v4/execution-key/restore",
+					]) {
+						const response = await app.request(path, {
+							method: "POST",
+							body: "{}",
+							headers: {
+								"content-type": "application/json",
+								authorization: `Bearer ${values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN}`,
+							},
+						});
+						expect(response.status).toBe(400);
+						expect(await response.json()).toMatchObject({
+							code: "RUNTIME_REQUEST_INVALID",
+						});
+					}
+				}
+			} finally {
+				await runtime.close();
+			}
+		},
+	);
+
+	it("fails closed when an explicitly selected stdio candidate lacks its image source", async () => {
+		const { values } = await sessionExecutorFixture();
+		delete values.AGENT_INFRA_RUNTIME_ISOLATION_MODE;
+		delete values[CODEX_SESSION_EXECUTOR_BINDING_ENV];
+		delete values[CODEX_SESSION_EXECUTOR_ATTESTATION_ENV];
+		values.AGENT_INFRA_RUNTIME_TRANSPORT = "paseo-sdk-pod";
+		values.AGENT_INFRA_RUNTIME_SESSION_SCOPE = "agent-a:conversation-a";
+		values.AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION =
+			sessionScopeAttestationV1(
+				values.AGENT_INFRA_RUNTIME_SERVICE_TOKEN ?? "",
+				"agent-a:conversation-a",
+			);
+		const configuration = JSON.parse(
+			values.AGENT_INFRA_RUNTIME_MODEL_CONFIG ?? "{}",
+		);
+		values.AGENT_INFRA_RUNTIME_MODEL_CONFIG = JSON.stringify({
+			...configuration,
+			paseoStdioCandidate: {
+				provider: "codex",
+				sha256: "a".repeat(64),
+				validUntil: Date.now() + 60_000,
+			},
+		});
+
+		await expect(assembleRuntimeHost(values)).rejects.toThrow(
+			"RUNTIME_CONFIGURATION_INVALID",
+		);
+		expect(runtimeAssemblyMocks.openPaseoRuntime).not.toHaveBeenCalled();
+		expect(runtimeAssemblyMocks.openCodexRuntimeDriver).not.toHaveBeenCalled();
+	});
 
 	it("keeps the SDK Codex Agent validation Host read-only without a fabricated Session scope", async () => {
 		const { values } = await sessionExecutorFixture();

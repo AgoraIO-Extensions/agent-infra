@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { openRuntimeMessagesTransport } from "./messages-model-transport.js";
+import { awaitPaseoSkillSubmission } from "./paseo-fixed-skill-invocation.js";
 import {
 	createPaseoModelAuthorizer,
 	paseoModelRequest,
@@ -101,6 +102,16 @@ export async function configurePaseoPi(
 				deploymentSkills?.folders.length && workspaceRead
 					? new Set<string>()
 					: undefined;
+			const openModelRequest = paseoModelRequest(
+				session,
+				createPaseoModelAuthorizer(
+					options.authorizeInitialModelAction,
+					authorize,
+				),
+				startup.confirmModelTurn,
+				() => startup.loseModelStream(),
+			);
+			let modelFreeCommand: { attempted: boolean } | undefined;
 			const proxy = await openRuntimeMessagesTransport({
 				...option,
 				effort: session.selection.reasoningLevel,
@@ -134,15 +145,14 @@ export async function configurePaseoPi(
 					: {}),
 				piWorkspaceRead: workspaceRead,
 				piWorkspaceFiles: workspaceRead,
-				openRequest: paseoModelRequest(
-					session,
-					createPaseoModelAuthorizer(
-						options.authorizeInitialModelAction,
-						authorize,
-					),
-					startup.confirmModelTurn,
-					() => startup.loseModelStream(),
-				),
+				openRequest: async (purpose) => {
+					if (modelFreeCommand) {
+						modelFreeCommand.attempted = true;
+						throw new Error("RUNTIME_AUTHORIZATION_DENIED");
+					}
+					await awaitPaseoSkillSubmission(session.paseoSkillInvocation);
+					return openModelRequest(purpose);
+				},
 			});
 			startup.onClose(proxy.close);
 			try {
@@ -162,8 +172,22 @@ export async function configurePaseoPi(
 					piWorkspaceRead: workspaceRead,
 					piWorkspaceFiles: workspaceRead,
 				},
-				nativeOptions: () =>
-					workspaceRead
+				nativeOptions: () => ({
+					beginModelFreeCommand: () => {
+						if (modelFreeCommand) throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
+						const command = { attempted: false };
+						modelFreeCommand = command;
+						return {
+							assertNoAttempt() {
+								if (command.attempted)
+									throw new Error("RUNTIME_ACCEPTANCE_UNKNOWN");
+							},
+							end() {
+								modelFreeCommand = undefined;
+							},
+						};
+					},
+					...(workspaceRead
 						? {
 								piWorkspaceRead: {
 									observedSkillReads,
@@ -174,7 +198,8 @@ export async function configurePaseoPi(
 									),
 								},
 							}
-						: {},
+						: {}),
+				}),
 				decorate: (native) => ({
 					...native,
 					assertUnambiguousSkill: deploymentSkills?.assertUnambiguous,

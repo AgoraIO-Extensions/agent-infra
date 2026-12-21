@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import * as fixedSkill from "./paseo-fixed-skill.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
 import { piNativeSkillArguments } from "./pi-bootstrap.js";
 import type { RuntimeFilesystemSkillDirectoryV1 } from "./skill-hub-directory.js";
@@ -62,7 +63,7 @@ it("fails closed for duplicate or caller-shaped native Skill paths", () => {
 	).toThrow("RUNTIME_SKILL_DIRECTORY_UNAVAILABLE");
 });
 
-it("prepares text-only Pi SDK companion", async () => {
+async function verifyTextOnlyPiSdk(candidate: boolean) {
 	const { mkdtemp, realpath, readFile, rm, symlink } = await import(
 		"node:fs/promises"
 	);
@@ -74,7 +75,15 @@ it("prepares text-only Pi SDK companion", async () => {
 	const discover = vi.fn(() => {
 		throw new Error("native Skill discovery unavailable");
 	});
+	const inventory = vi.fn(() => {
+		throw new Error("old Skill catalog consulted");
+	});
 	const authorizeInitial = vi.fn(async () => undefined);
+	const verifyFixed = vi.spyOn(fixedSkill, "verifyPaseoFixedSkill");
+	if (candidate)
+		verifyFixed.mockRejectedValueOnce(
+			new Error("RUNTIME_PASEO_FIXED_SKILL_INVALID"),
+		);
 	const authorizeOrdinary = vi.fn(async () => ({
 		relayKey: "ordinary-test-key",
 		revalidate: vi.fn(),
@@ -123,8 +132,17 @@ it("prepares text-only Pi SDK companion", async () => {
 	const { SessionRuntimeDriver } = await import("./session-runtime-driver.js");
 	const factory = vi.spyOn(SessionRuntimeDriver, "open");
 	try {
-		const runtime = await openPaseoRuntime("pi", {
+		const options = {
 			path: root,
+			...(candidate && {
+				stdioCandidate: {
+					provider: "pi" as const,
+					sha256: "a".repeat(64),
+					validUntil: Date.now() + 60_000,
+					sourceCommit: "1".repeat(40),
+				},
+				deploymentSkillScope: "agent-a:conversation-a",
+			}),
 			configVersion: "c",
 			defaultModelOptionId: "m",
 			defaultReasoningLevel: "high",
@@ -141,21 +159,52 @@ it("prepares text-only Pi SDK companion", async () => {
 			authorizeModelAction: authorizeOrdinary,
 			skillDirectory: {
 				generationId: "a".repeat(64),
-				findSkills: () => [],
+				findSkills: inventory,
 				readSkill: async () => new Uint8Array(),
 				nativeSkillPaths: discover,
 			},
-		});
+		} as const;
+		if (candidate) {
+			await expect(openPaseoRuntime("pi", options)).rejects.toThrow(
+				"RUNTIME_PASEO_FIXED_SKILL_INVALID",
+			);
+			expect(factory).not.toHaveBeenCalled();
+		}
+		verifyFixed.mockResolvedValueOnce({
+			template: "pi",
+			sourceRevision: "1".repeat(40),
+		} as Awaited<ReturnType<typeof fixedSkill.verifyPaseoFixedSkill>>);
+		const runtime = await openPaseoRuntime("pi", options);
+		if (candidate)
+			expect(verifyFixed.mock.calls).toEqual([
+				["pi", "1".repeat(40)],
+				["pi", "1".repeat(40)],
+			]);
+		else expect(verifyFixed).not.toHaveBeenCalled();
 		try {
 			const open = factory.mock.calls[0]?.[0].openSession;
 			if (!open) throw new Error("Pi SDK session factory missing");
 			for (const nativeId of [undefined, "paseo:ref"]) {
 				const session = {
 					nativeId,
+					...(candidate && {
+						paseoProviderSession: {
+							expected: nativeId
+								? { provider: "pi" as const, sessionId: "native-pi" }
+								: undefined,
+							bind: vi.fn(),
+						},
+					}),
 					directory: root,
 					cwd: join(root, "workspace"),
 					runtimeSessionRef: "ref",
 					executionId: "execution",
+					connectionReference: {
+						agentId: "agent-a",
+						conversationId: "conversation-a",
+						executionId: "execution",
+						sessionGeneration: 1,
+					},
 					recordOperationFact: vi.fn(),
 					modelFact: () => ({
 						configVersion: "c",
@@ -171,6 +220,13 @@ it("prepares text-only Pi SDK companion", async () => {
 					admit: vi.fn(),
 					update: vi.fn(),
 				};
+				if (candidate && nativeId) {
+					const before = companion.mock.calls.length;
+					await expect(
+						open({ ...session, paseoProviderSession: undefined }),
+					).rejects.toThrow("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+					expect(companion.mock.calls).toHaveLength(before);
+				}
 				await expect(open(session)).rejects.toThrow(
 					"stopped before daemon creation",
 				);
@@ -191,14 +247,21 @@ it("prepares text-only Pi SDK companion", async () => {
 			expect(authorizeInitial).toHaveBeenCalledTimes(2);
 			expect(authorizeOrdinary).not.toHaveBeenCalled();
 			expect(discover).not.toHaveBeenCalled();
+			expect(inventory).not.toHaveBeenCalled();
 		} finally {
 			await runtime.close();
 		}
 	} finally {
+		verifyFixed.mockRestore();
 		vi.restoreAllMocks();
 		await rm(root, { recursive: true, force: true });
 	}
-});
+}
+
+it("prepares text-only Pi SDK companion", () => verifyTextOnlyPiSdk(false));
+
+it("prepares the Pi SDK candidate without consulting the old Skill catalog", () =>
+	verifyTextOnlyPiSdk(true));
 
 it("launches the Pi SDK with only the browser operations verified for this execution and its report writer", async () => {
 	const { mkdtemp, realpath, rm } = await import("node:fs/promises");

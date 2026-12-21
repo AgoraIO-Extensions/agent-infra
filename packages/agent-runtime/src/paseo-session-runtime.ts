@@ -1,5 +1,10 @@
+import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
-import { openPiPodDaemon, piPodPaths } from "./paseo-pod.js";
+import {
+	openPiPodDaemon,
+	paseoClaudeSkillWorkspace,
+	piPodPaths,
+} from "./paseo-pod.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import type { ProviderTemplate } from "./provider-registry.js";
 import {
@@ -35,7 +40,10 @@ type PreparedSession = {
 			NativeOptions,
 			| "assertModelIdle"
 			| "beginModelExecution"
+			| "beginModelFreeCommand"
+			| "cancelCodexModelTurn"
 			| "compactProvider"
+			| "confirmOpenCodeReview"
 			| "finalAnswerFiles"
 			| "openCodeRead"
 			| "piWorkspaceRead"
@@ -64,6 +72,8 @@ export type PaseoDriverProfile = Omit<
 export function openPaseoSessionDriver(
 	template: ProviderTemplate,
 	profile: PaseoDriverProfile,
+	stdioCandidate?: { validUntil: number },
+	paseoFixedSkill?: PaseoFixedSkillInstallation,
 ) {
 	const {
 		prepareSession,
@@ -71,6 +81,11 @@ export function openPaseoSessionDriver(
 		retireOriginalNativeSession,
 		...options
 	} = profile;
+	if (
+		paseoFixedSkill &&
+		(!stdioCandidate || paseoFixedSkill.template !== template)
+	)
+		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	return SessionRuntimeDriver.open({
 		supportsAttachments: true,
 		workspaceAttachments: true,
@@ -79,6 +94,8 @@ export function openPaseoSessionDriver(
 		...options,
 		workspaceRoot: piPodPaths.workspaces,
 		paseoCommandDiscovery: true,
+		paseoStdioCandidate: stdioCandidate !== undefined,
+		paseoFixedSkill,
 		// The companion binds the SDK process tree to the Host connection.
 		retireSession: retireOriginalNativeSession ?? (async () => {}),
 		completionStatus: (reason) => {
@@ -90,13 +107,26 @@ export function openPaseoSessionDriver(
 		},
 		openSession: async (session) => {
 			if (session.nativeId && !session.nativeId.startsWith("paseo:")) {
-				if (openOriginalNativeSession)
+				if (!stdioCandidate && openOriginalNativeSession)
 					return openOriginalNativeSession(session);
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 			}
 			if (
 				session.nativeId &&
 				session.nativeId !== `paseo:${session.runtimeSessionRef}`
+			)
+				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+			const nativeSession =
+				stdioCandidate && template !== "codex"
+					? session.paseoProviderSession
+					: undefined;
+			if (
+				stdioCandidate &&
+				template !== "codex" &&
+				(!nativeSession ||
+					(nativeSession.expected &&
+						nativeSession.expected.provider !== template) ||
+					(session.nativeId && !nativeSession.expected))
 			)
 				throw new Error("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
 
@@ -149,8 +179,9 @@ export function openPaseoSessionDriver(
 					},
 					loseModelStream: async (source = session) => {
 						if (
-							template !== "codex" &&
-							(await native?.handleCancellationStreamLoss())
+							template === "codex"
+								? native?.isObservingCodexStop(source.executionId)
+								: await native?.handleCancellationStreamLoss()
 						)
 							return;
 						lost.resolve();
@@ -159,17 +190,31 @@ export function openPaseoSessionDriver(
 				});
 				daemon = await openPiPodDaemon({
 					...prepared.permit,
+					...(stdioCandidate && { stdioCandidate: true }),
+					...(stdioCandidate &&
+						template === "codex" && { observeCodexCompaction: true }),
+					...(paseoFixedSkill && {
+						paseoFixedSkill: {
+							provider: template,
+							sourceCommit: paseoFixedSkill.sourceRevision,
+						},
+					}),
 					sessionRef: session.runtimeSessionRef,
 					effort: session.selection.reasoningLevel,
 				});
 				const { PaseoTransport } = await import("./paseo-transport.js");
 				transport = new PaseoTransport({
 					template,
+					stdioCandidate,
 					model: prepared.model,
-					cwd: session.cwd,
+					cwd:
+						template === "claude" && paseoFixedSkill
+							? paseoClaudeSkillWorkspace
+							: session.cwd,
 					thinkingOptionId: session.selection.reasoningLevel,
 					socketPath: daemon.socketPath,
 					password: daemon.password,
+					nativeSession,
 					...(template === "codex" ? { codexThread: session.codexThread } : {}),
 				});
 				native = await openPaseoNativeSession({
@@ -177,6 +222,12 @@ export function openPaseoSessionDriver(
 					session: { ...session, markUnknown: () => markUnknown(session) },
 					model: prepared.model,
 					transport,
+					stdioCandidate: stdioCandidate !== undefined,
+					observeCodexCompaction: daemon.codexObservation?.compact,
+					observeCodexSkill: daemon.codexObservation?.skill,
+					observeCodexSkillCatalog: daemon.codexObservation?.catalog,
+					paseoFixedSkill,
+					observeProviderSkill: daemon.observeProviderSkill,
 					close,
 					exited:
 						template === "codex"

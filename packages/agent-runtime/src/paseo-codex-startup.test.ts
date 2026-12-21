@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	mkdir,
 	mkdtemp,
@@ -12,6 +12,11 @@ import { join } from "node:path";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { afterEach, expect, it, vi } from "vitest";
 import * as modelTransport from "./codex-model-transport.js";
+import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
+import * as fixedSkill from "./paseo-fixed-skill.js";
+import fixedManifest from "./paseo-fixed-skill.manifest.json" with {
+	type: "json",
+};
 import * as nativeSession from "./paseo-native-session.js";
 import * as pod from "./paseo-pod.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
@@ -24,9 +29,193 @@ afterEach(async () => {
 		await rm(root, { recursive: true, force: true });
 });
 
+it.each([true, false])(
+	"keeps the Codex native Skill and model guard scoped to the selected candidate %s without the trial flag",
+	async (candidate) => {
+		const directory = await realpath(
+			await mkdtemp(join(tmpdir(), "codex-fixed-skill-startup-")),
+		);
+		roots.push(directory);
+		const sourceCommit = "1".repeat(40);
+		const approved: fixedSkill.PaseoFixedSkillInstallation = {
+			schemaVersion: 1,
+			source: { ...fixedManifest.source, kind: "fixed-deployment" },
+			template: "codex",
+			nativeVersion: fixedManifest.runtimes.codex,
+			name: fixedManifest.name,
+			version: fixedManifest.version,
+			parameter: fixedManifest.parameter,
+			files: [fixedManifest.files[0]!],
+			packageSha256: fixedManifest.packageSha256,
+			sourceRevision: sourceCommit,
+			manifestSha256: "2".repeat(64),
+			packageRoot: "/opt/agent-infra-paseo-skills/connection-result",
+			entryPath: "/opt/agent-infra-paseo-skills/connection-result/SKILL.md",
+		};
+		const verify = vi
+			.spyOn(fixedSkill, "verifyPaseoFixedSkill")
+			.mockResolvedValue(approved);
+		const sessions = vi.spyOn(SessionRuntimeDriver, "open");
+		const proxy = vi.spyOn(modelTransport, "openCodexModelTransport");
+		const boundary = new Error("fixture reached original native session");
+		const native = vi
+			.spyOn(nativeSession, "openPaseoNativeSession")
+			.mockImplementation(async ({ session, cancelCodexModelTurn }) => {
+				if (session.paseoCodexSkill) {
+					const protectedProxy = await proxy.mock.results.at(-1)?.value;
+					const actions: string[] = [];
+					const cancel = vi
+						.spyOn(protectedProxy, "cancelTurn")
+						.mockImplementation(async () => {
+							actions.push("cancel");
+						});
+					const drain = vi
+						.spyOn(protectedProxy, "drainTurn")
+						.mockImplementation(async () => {
+							actions.push("drain");
+						});
+					const thread = session.codexThread?.expected;
+					if (!thread || !cancelCodexModelTurn)
+						throw new Error("missing scoped model control");
+					const binding = { thread, turn: randomUUID(), process: randomUUID() };
+					await cancelCodexModelTurn(binding);
+					const verified = {
+						conversationKey: createHash("sha256")
+							.update(session.runtimeSessionRef)
+							.digest("hex"),
+						threadId: binding.thread,
+						turnId: binding.turn,
+					};
+					expect(cancel).toHaveBeenCalledExactlyOnceWith(verified);
+					expect(drain).toHaveBeenCalledExactlyOnceWith(verified);
+					expect(actions).toEqual(["cancel", "drain"]);
+				}
+				throw boundary;
+			});
+		const daemon = vi.spyOn(pod, "openPiPodDaemon").mockResolvedValue({
+			writeOpenCodeInstructions: vi.fn(),
+			socketPath: join(directory, "fixture.sock"),
+			password: "fixture-only",
+			exited: Promise.withResolvers<void>().promise,
+			close: async () => {},
+		});
+		const driver = await openPaseoRuntime("codex", {
+			path: directory,
+			configVersion: "v1",
+			textOnly: false,
+			defaultModelOptionId: "primary",
+			defaultReasoningLevel: "high",
+			authorizeModelAction: vi.fn(),
+			modelOptions: [
+				{
+					modelOptionId: "primary",
+					model: "test",
+					reasoningLevels: ["high"],
+					endpoint: "https://example.test/v1",
+					authentication: "bearer",
+				},
+			],
+			...(candidate && {
+				stdioCandidate: {
+					provider: "codex",
+					sourceCommit,
+					sha256: "3".repeat(64),
+					validUntil: Date.now() + 30_000,
+				},
+			}),
+		});
+		try {
+			const profile = sessions.mock.calls[0]?.[0];
+			if (!profile) throw new Error("missing Codex session factory");
+			expect(profile.paseoFixedSkill).toEqual(candidate ? approved : undefined);
+			expect(verify).toHaveBeenCalledTimes(candidate ? 1 : 0);
+			const thread = randomUUID();
+			for (const phase of candidate
+				? ["ordinary", "skill", "ordinary"]
+				: ["ordinary"]) {
+				const selection =
+					phase === "skill"
+						? {
+								name: approved.name,
+								path: approved.entryPath,
+								parameter: "format=brief" as const,
+							}
+						: undefined;
+				await expect(
+					profile.openSession({
+						directory,
+						cwd: directory,
+						runtimeSessionRef: "session",
+						nativeId: "paseo:session",
+						codexThread: { expected: thread, bind: vi.fn() },
+						selection: {
+							schemaVersion: 1,
+							modelOptionId: "primary",
+							reasoningLevel: "high",
+						},
+						admit: vi.fn(),
+						update: vi.fn(),
+						...(selection && {
+							paseoCodexSkill: {
+								selection,
+								authority: {} as never,
+								recordNativeAcceptance: vi.fn(),
+							},
+						}),
+					}),
+				).rejects.toBe(boundary);
+				const permit = daemon.mock.lastCall?.[0];
+				expect(permit?.paseoFixedSkill).toEqual(
+					candidate ? { provider: "codex", sourceCommit } : undefined,
+				);
+				expect(permit?.textOnly).toBe(Boolean(selection));
+				expect(proxy.mock.lastCall?.[1]?.officialLane).toBe(
+					selection ? "text-only" : true,
+				);
+				expect(native.mock.lastCall?.[0].session.codexThread?.expected).toBe(
+					thread,
+				);
+			}
+		} finally {
+			await driver.close();
+		}
+	},
+);
+
+it("accepts the selected Codex fixed source when ordinary startup omits the text-only permit", () => {
+	const permit = {
+		sessionRef: randomUUID(),
+		model: "test",
+		effort: "high",
+		levels: ["high"],
+		proxyPort: 43210,
+		proxyToken: "1".repeat(64),
+		password: "a".repeat(43),
+	};
+	const approved = {
+		...permit,
+		stdioCandidate: true,
+		paseoFixedSkillSource: "2".repeat(40),
+	};
+	expect(pod.parsePaseoPodPermit("codex", approved)).toEqual(approved);
+	expect(() =>
+		pod.parsePaseoPodPermit("codex", { ...approved, codexSkills: true }),
+	).toThrow("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+	expect(() =>
+		pod.parsePaseoPodPermit("codex", {
+			...permit,
+			paseoFixedSkillSource: approved.paseoFixedSkillSource,
+		}),
+	).toThrow("RUNTIME_NATIVE_SESSION_UNAVAILABLE");
+	const previous = { ...permit, codexSkills: true };
+	expect(pod.parsePaseoPodPermit("codex", previous)).toEqual(previous);
+});
+
 it.each([
 	"cold",
 	"restored",
+	"compaction",
+	"skill",
 	"disconnect",
 	"retire-admit",
 	"retire-bind",
@@ -34,7 +223,12 @@ it.each([
 ] as const)(
 	"preserves Codex authorization and transport outcomes for %s",
 	async (scenario) => {
-		const nativeId = scenario === "restored" ? "paseo:session" : undefined;
+		const nativeId =
+			scenario === "restored" ||
+			scenario === "compaction" ||
+			scenario === "skill"
+				? "paseo:session"
+				: undefined;
 		const threadId = randomUUID();
 		let retireSubmission: (() => void) | undefined;
 		const bind = vi.fn(async (_id: string) => {
@@ -83,7 +277,7 @@ it.each([
 				close: async () => {},
 			});
 			vi.spyOn(nativeSession, "openPaseoNativeSession").mockImplementation(
-				async ({ beginModelExecution }) => {
+				async ({ beginModelExecution, session }) => {
 					const observer = proxy.mock.calls[0]?.[1];
 					if (!observer) throw new Error("missing Codex model observer");
 					const context = {
@@ -92,13 +286,55 @@ it.each([
 						turnId: "turn",
 						internalModel: "test",
 						reasoningLevel: "high",
+						...(scenario === "compaction" && {
+							manualCompaction: true as const,
+						}),
 					};
 					await expect(
 						observer.beforeRequest(context, controller.signal),
 					).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
 					expect(facts).toHaveLength(0);
 					expect(observer.hasSubmittedExecution?.()).toBe(false);
-					retireSubmission = beginModelExecution?.();
+					if (scenario === "compaction" || scenario === "skill") {
+						const witnessed = Promise.withResolvers<PaseoCodexCompactBinding>();
+						const permit = {
+							binding: witnessed.promise,
+							assertCurrent: vi.fn(),
+						};
+						retireSubmission =
+							scenario === "compaction"
+								? beginModelExecution?.(session, permit)
+								: beginModelExecution?.(session, undefined, permit);
+						const old = observer.beforeRequest(
+							{ ...context, turnId: "previous-turn" },
+							controller.signal,
+						);
+						const rejected = expect(old).rejects.toThrow(
+							"RUNTIME_AUTHORIZATION_DENIED",
+						);
+						expect(facts).toHaveLength(0);
+						witnessed.resolve({
+							thread: threadId,
+							turn: context.turnId,
+							item: "compaction",
+							process: randomUUID(),
+						});
+						await rejected;
+						for (const unrelated of [
+							{ ...context, threadId: randomUUID() },
+							{ ...context, threadId: "paseo-sdk", turnId: randomUUID() },
+							{
+								...context,
+								manualCompaction:
+									scenario === "skill" ? (true as const) : undefined,
+							},
+						])
+							await expect(
+								observer.beforeRequest(unrelated, controller.signal),
+							).rejects.toThrow("RUNTIME_AUTHORIZATION_DENIED");
+						expect(facts).toHaveLength(0);
+						expect(initial).not.toHaveBeenCalled();
+					} else retireSubmission = beginModelExecution?.();
 					expect(observer.hasSubmittedExecution?.()).toBe(true);
 					if (scenario.startsWith("retire-")) {
 						await expect(
@@ -196,7 +432,12 @@ it.each([
 				scenario === "retire-admit" || scenario === "retire-bind" ? 0 : 1,
 			);
 			expect(ordinary).toHaveBeenCalledTimes(
-				scenario === "cold" || scenario === "restored" ? 1 : 0,
+				scenario === "cold" ||
+					scenario === "restored" ||
+					scenario === "compaction" ||
+					scenario === "skill"
+					? 1
+					: 0,
 			);
 		} finally {
 			await driver.close();

@@ -7,9 +7,14 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { GenericAcpRuntimeDriver } from "./acp-runtime-driver.js";
+import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
 import * as openCode from "./opencode-installation.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import * as pod from "./paseo-pod.js";
+import type {
+	PaseoProviderSessionBinding,
+	PaseoProviderSessionV1,
+} from "./paseo-provider-session.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
 import { PaseoTransport } from "./paseo-transport.js";
 import { PiRuntimeDriver } from "./pi-runtime-driver.js";
@@ -39,6 +44,13 @@ async function sdkServer(
 	template: "pi" | "codex" | "opencode" | "claude",
 	beforeReply?: (requestType: string) => void | Promise<void>,
 	expectedModel = options.model,
+	candidate?: {
+		source: "builtin" | "custom";
+		anotherProviderEnabled?: boolean;
+		version?: string;
+		review?: "matching" | "failed" | "foreign-call" | "missing-output";
+		codexCompact?: boolean;
+	},
 ) {
 	const http = createServer();
 	const server = new WebSocketServer({ server: http });
@@ -46,10 +58,10 @@ async function sdkServer(
 	http.listen(socketPath);
 	await once(http, "listening");
 
-	const connect = (codexThread?: {
-		expected?: string;
-		bind(id: string): Promise<void>;
-	}) =>
+	const connect = (
+		codexThread?: { expected?: string; bind(id: string): Promise<void> },
+		nativeSession?: PaseoProviderSessionBinding,
+	) =>
 		new PaseoTransport({
 			...options,
 			template,
@@ -57,9 +69,14 @@ async function sdkServer(
 			socketPath,
 			thinkingOptionId: "high",
 			codexThread,
+			nativeSession,
+			...(candidate
+				? { stdioCandidate: { validUntil: Date.now() + 60_000 } }
+				: {}),
 		});
 	const requests: Record<string, unknown>[] = [];
-	const provider = template === "opencode" ? "agent-infra-opencode" : template;
+	const provider =
+		template === "opencode" && !candidate ? "agent-infra-opencode" : template;
 	const agent = {
 		id: "",
 		provider,
@@ -106,10 +123,17 @@ async function sdkServer(
 				return reply("status", {
 					status: "server_info",
 					serverId: "fixture",
+					...(candidate ? { version: candidate.version ?? "0.17.4" } : {}),
 					features: {
 						ownedSubscriptions: true,
 						creationLifecycle: true,
 						providersSnapshot: true,
+						...(candidate
+							? {
+									providerOptionControls: true,
+									projectedSubagentTimeline: true,
+								}
+							: {}),
 					},
 				});
 			if (frame.type === "ping")
@@ -140,10 +164,23 @@ async function sdkServer(
 						entries: [
 							{
 								provider,
-								source: template === "opencode" ? "custom" : "builtin",
+								source:
+									candidate?.source ??
+									(template === "opencode" ? "custom" : "builtin"),
+								enabled: true,
 								status: snapshots++ === 0 ? "loading" : "ready",
 								models: [{ provider, id: expectedModel, label: "model" }],
 							},
+							...(candidate?.anotherProviderEnabled
+								? [
+										{
+											provider: "pi",
+											source: "builtin",
+											enabled: true,
+											status: "unavailable",
+										},
+									]
+								: []),
 						],
 					});
 				case "fetch_agent_request":
@@ -155,6 +192,8 @@ async function sdkServer(
 				case "agent.create.request":
 					agent.id = msg.agentId;
 					agent.cwd = msg.config.cwd;
+					if (candidate && msg.config.providerOptions)
+						agent.options = msg.config.providerOptions;
 					return reply("agent.create.response", { ...payload, agent });
 				case "fetch_agent_timeline_request": {
 					if (!current) return socket.terminate();
@@ -202,6 +241,74 @@ async function sdkServer(
 						...payload,
 						commands: [
 							{ name: "help", description: "Help", argumentHint: "[topic]" },
+							...(candidate?.codexCompact
+								? [
+										{
+											name: "compact",
+											description: "Compact",
+											argumentHint: "",
+											kind: "command",
+										},
+									]
+								: []),
+						],
+					});
+				case "agent.provider_subagents.list.request":
+					return reply("agent.provider_subagents.list.response", {
+						requestId: msg.requestId,
+						parentAgentId: msg.parentAgentId,
+						error: null,
+						subagents: [
+							{
+								id: "review-child",
+								parentAgentId: msg.parentAgentId,
+								parentSubagentId: null,
+								provider,
+								title: null,
+								description: null,
+								status: "completed",
+								createdAt: agent.createdAt,
+								updatedAt: agent.updatedAt,
+								toolCallId:
+									candidate?.review === "foreign-call"
+										? "earlier-call"
+										: "review-call",
+							},
+						],
+					});
+				case "agent.provider_subagents.timeline.get.request":
+					return reply("agent.provider_subagents.timeline.get.response", {
+						requestId: msg.requestId,
+						parentAgentId: msg.parentAgentId,
+						subagentId: msg.subagentId,
+						provider,
+						direction: "tail",
+						epoch: "review-epoch",
+						reset: false,
+						staleCursor: false,
+						gap: false,
+						window: { minSeq: 1, maxSeq: 2, nextSeq: 3 },
+						hasOlder: false,
+						hasNewer: false,
+						error: null,
+						rows: [
+							{
+								seq: 1,
+								timestamp: agent.updatedAt,
+								item: { type: "user_message", text: "Current child operation" },
+							},
+							...(candidate?.review === "matching"
+								? [
+										{
+											seq: 2,
+											timestamp: agent.updatedAt,
+											item: {
+												type: "assistant_message",
+												text: "This review's result",
+											},
+										},
+									]
+								: []),
 						],
 					});
 				case "set_agent_model_request":
@@ -264,6 +371,265 @@ async function sdkServer(
 		},
 	};
 }
+
+it.each([
+	{ source: "builtin" as const, allowed: true },
+	{ source: "custom" as const, allowed: false },
+	{ source: "builtin" as const, version: "0.17.3", allowed: false },
+	{ source: "builtin" as const, anotherProviderEnabled: true, allowed: false },
+])(
+	"uses only the candidate OpenCode built-in in the original SDK session (%j)",
+	async ({ allowed, ...candidate }) => {
+		const server = await sdkServer(
+			"opencode",
+			undefined,
+			options.model,
+			candidate,
+		);
+		const transport = server.connect();
+		const agentId = randomUUID();
+		try {
+			if (!allowed) {
+				await expect(transport.ensureAgent(agentId)).rejects.toThrow(
+					"unavailable",
+				);
+				expect(server.agent.id).toBe("");
+				return;
+			}
+			await transport.ensureAgent(agentId);
+			await expect(transport.commands(agentId)).resolves.toHaveLength(1);
+			server.agent.persistence = {
+				provider: "opencode",
+				sessionId: "original-native",
+			};
+			await expect(transport.refetchAgent(agentId)).resolves.toBe(true);
+			server.agent.persistence.sessionId = "another-native";
+			await expect(
+				transport.send(agentId, messageId, "new turn"),
+			).rejects.toThrow("binding_mismatch");
+			expect(
+				server.requests.some(
+					(request) => request.type === "send_agent_message_request",
+				),
+			).toBe(false);
+		} finally {
+			await transport.close();
+			server.close();
+		}
+	},
+);
+
+it.each(["matching", "failed", "foreign-call", "missing-output"] as const)(
+	"requires this OpenCode review's child association, completion and output (%s)",
+	async (review) => {
+		const server = await sdkServer("opencode", undefined, options.model, {
+			source: "builtin",
+			review,
+		});
+		const transport = server.connect();
+		const id = randomUUID();
+		try {
+			await transport.ensureAgent(id);
+			server.agent.persistence = {
+				provider: "opencode",
+				sessionId: "original-native",
+			};
+			const result = transport.confirmOpenCodeReview(
+				id,
+				"review-call",
+				"review-child",
+			);
+			if (review === "matching") await expect(result).resolves.toBeUndefined();
+			else await expect(result).rejects.toThrow();
+		} finally {
+			await transport.close();
+			server.close();
+		}
+	},
+);
+
+it("keeps candidate Codex compact discoverable without accepting the SDK's ambiguous terminal", async () => {
+	const server = await sdkServer("codex", undefined, options.model, {
+		source: "builtin",
+		codexCompact: true,
+	});
+	const transport = server.connect();
+	const id = randomUUID();
+	const beginModelExecution = vi.fn(() => () => {});
+	const native = await openPaseoNativeSession({
+		session: { runtimeSessionRef: id, executionId: messageId },
+		stdioCandidate: true,
+		model: options.model,
+		transport,
+		close: () => transport.close(),
+		beginModelExecution,
+		hasConfirmedModelTurn: () => true,
+	} as never);
+	try {
+		const directory = await native.discoverCommands?.({
+			signal: AbortSignal.timeout(5000),
+			expiresAt: Date.now() + 5000,
+			allowedRoots: [],
+		});
+		const projection = projectDiscoveredPaseoCommands({
+			nativeSessionRef: id,
+			nativeId: native.nativeId,
+			configVersion: "runtime-config",
+			directory,
+			stdioCandidate: true,
+			compactVersion: "0.153.0",
+		});
+		expect(projection.capabilities).toEqual([]);
+		expect(projection.discoveredCommands).toContainEqual({
+			name: "compact",
+			description: "Compact",
+			argumentHint: "",
+		});
+		expect(native.compact).toBeUndefined();
+		await expect(native.prompt("/compact")).rejects.toThrow(
+			"RUNTIME_ACCEPTANCE_UNKNOWN",
+		);
+		expect(beginModelExecution).not.toHaveBeenCalled();
+		expect(
+			server.requests.filter(
+				({ type }) => type === "send_agent_message_request",
+			),
+		).toHaveLength(0);
+	} finally {
+		await native.close();
+		server.close();
+	}
+});
+
+it.each(["claude", "pi", "opencode"] as const)(
+	"reattaches only the persisted %s native session after rebuilding the SDK client",
+	async (provider) => {
+		const server = await sdkServer(provider, undefined, options.model, {
+			source: "builtin",
+		});
+		const agentId = randomUUID();
+		const original = { provider, sessionId: "original-native" };
+		let stored: PaseoProviderSessionV1 | undefined;
+		const bind = vi.fn(async (value: PaseoProviderSessionV1) => {
+			stored = value;
+		});
+		const first = server.connect(undefined, { bind });
+		const clients = [first];
+		try {
+			await first.ensureAgent(agentId);
+			server.agent.persistence = original;
+			await expect(first.commands(agentId)).resolves.toHaveLength(1);
+			expect(bind).toHaveBeenCalledExactlyOnceWith(original);
+			await first.close();
+
+			server.agent.status = "closed";
+			server.agent.activeTurn = undefined;
+			const recovered = server.connect(undefined, { expected: stored, bind });
+			clients.push(recovered);
+			await expect(recovered.refetchAgent(agentId)).resolves.toBe(true);
+			await expect(
+				recovered.commands(agentId, undefined, undefined, () => true),
+			).resolves.toHaveLength(1);
+			await recovered.close();
+
+			const replaced = server.connect(undefined, { expected: stored, bind });
+			clients.push(replaced);
+			server.agent.persistence = { provider, sessionId: "replacement-native" };
+			await expect(
+				replaced.commands(agentId, undefined, undefined, () => true),
+			).rejects.toMatchObject({ code: "binding_mismatch" });
+			await expect(
+				replaced.send(agentId, messageId, "unexpected send"),
+			).rejects.toMatchObject({ code: "binding_mismatch" });
+			server.agent.id = "";
+			await expect(replaced.ensureAgent(agentId)).rejects.toMatchObject({
+				code: "binding_mismatch",
+			});
+			expect(bind).toHaveBeenCalledTimes(1);
+			expect(
+				server.requests.filter((row) => row.type === "agent.create.request"),
+			).toHaveLength(1);
+			expect(
+				server.requests.filter((row) => row.type === "list_commands_request"),
+			).toHaveLength(2);
+			expect(
+				server.requests.filter(
+					(row) => row.type === "send_agent_message_request",
+				),
+			).toHaveLength(0);
+		} finally {
+			await Promise.all(clients.map((client) => client.close()));
+			server.close();
+		}
+	},
+);
+
+it.each(["codex", "claude", "pi", "opencode"] as const)(
+	"restores the candidate SDK agent and rejects unselected native input (%s)",
+	async (template) => {
+		const server = await sdkServer(template, undefined, options.model, {
+			source: "builtin",
+		});
+		const id = randomUUID();
+		const transport = server.connect();
+		const reconnect = server.connect();
+		try {
+			await transport.ensureAgent(id);
+			server.agent.persistence = {
+				provider: template,
+				sessionId: "original-native",
+			};
+			await transport.close();
+			const native = await openPaseoNativeSession({
+				session: {
+					runtimeSessionRef: id,
+					nativeId: `paseo:${id}`,
+					executionId: messageId,
+				},
+				stdioCandidate: true,
+				model: options.model,
+				transport: reconnect,
+				close: () => reconnect.close(),
+				hasConfirmedModelTurn: () => false,
+			} as never);
+			try {
+				const directory = await native.discoverCommands?.({
+					signal: AbortSignal.timeout(5000),
+					expiresAt: Date.now() + 5000,
+					allowedRoots: [],
+				});
+				expect(directory).toMatchObject({
+					nativeId: `paseo:${id}`,
+					commands: [{ name: "help" }],
+				});
+				for (const input of [
+					"/goal",
+					"/goal change settings",
+					"/skill:connection-result format=brief",
+					"/connection-result format=brief",
+				]) {
+					await expect(native.prompt(input)).rejects.toThrow(
+						"RUNTIME_ACCEPTANCE_UNKNOWN",
+					);
+				}
+				expect(
+					server.requests.filter(({ type }) => type === "agent.create.request"),
+				).toHaveLength(1);
+				expect(
+					server.requests.some(
+						({ type }) => type === "send_agent_message_request",
+					),
+				).toBe(false);
+			} finally {
+				await native.close();
+			}
+		} finally {
+			await transport.close();
+			await reconnect.close();
+			server.close();
+		}
+	},
+);
 
 it("waits for cold ACP restoration when verifying a command on the original OpenCode agent", async () => {
 	const listing = Promise.withResolvers<void>();
@@ -667,6 +1033,95 @@ it("checks the retained Codex permissions before command discovery may restore t
 		server.close();
 	}
 });
+
+it.each(["codex", "claude", "pi", "opencode"] as const)(
+	"does not return a %s directory after the candidate expires during the read",
+	async (template) => {
+		const realNow = Date.now;
+		const now = vi.spyOn(Date, "now");
+		const server = await sdkServer(
+			template,
+			(type) => {
+				if (type === "list_commands_request")
+					now.mockReturnValue(realNow() + 120_000);
+			},
+			options.model,
+			{ source: "builtin" },
+		);
+		const transport = server.connect();
+		const id = randomUUID();
+		try {
+			await transport.ensureAgent(id);
+			await expect(transport.commands(id)).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			await expect(
+				transport.send(id, messageId, "hello"),
+			).rejects.toMatchObject({ code: "unavailable" });
+			expect(
+				server.requests.filter((r) => r.type === "list_commands_request"),
+			).toHaveLength(1);
+			expect(
+				server.requests.filter((r) => r.type === "send_agent_message_request"),
+			).toHaveLength(0);
+		} finally {
+			now.mockRestore();
+			await transport.close();
+			server.close();
+		}
+	},
+);
+
+it.each(
+	(["codex", "claude", "pi", "opencode"] as const).flatMap(
+		(template) =>
+			[
+				[template, "fetch_agent_request"],
+				[template, "agent.create.request"],
+			] as const,
+	),
+)(
+	"does not return an open %s candidate when its lease expires during %s",
+	async (template, responseType) => {
+		const realNow = Date.now;
+		const now = vi.spyOn(Date, "now");
+		let expire = false;
+		const server = await sdkServer(
+			template,
+			(type) => {
+				if (expire && type === responseType)
+					now.mockReturnValue(realNow() + 120_000);
+			},
+			options.model,
+			{ source: "builtin" },
+		);
+		const transport = server.connect();
+		const id = randomUUID();
+		try {
+			if (responseType === "fetch_agent_request")
+				await transport.ensureAgent(id);
+			expire = true;
+			await expect(transport.ensureAgent(id)).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			await expect(
+				transport.send(id, messageId, "hello"),
+			).rejects.toMatchObject({
+				code: "unavailable",
+			});
+			expect(
+				server.requests.filter((r) => r.type === "agent.create.request"),
+			).toHaveLength(1);
+			expect(
+				server.requests.filter((r) => r.type === "send_agent_message_request"),
+			).toHaveLength(0);
+		} finally {
+			now.mockRestore();
+			await transport.close();
+			server.close();
+		}
+	},
+);
 
 it.each(["codex", "claude", "pi", "opencode"] as const)(
 	"uses the public SDK to create and reattach the selected %s agent",
