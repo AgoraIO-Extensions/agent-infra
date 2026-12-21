@@ -21,10 +21,13 @@ import {
 import {
 	createAgentManagementV1,
 	createConnectionInstallationAuthorizationV1,
+	createNativeCapabilityAdmissionUseCaseV1,
 } from "@agent-infra/platform-core";
+import { FakeNativeCapabilityMetadataRevalidationV1 } from "@agent-infra/platform-core/testing";
 import postgres from "postgres";
 import {
 	afterAll,
+	afterEach,
 	beforeAll,
 	beforeEach,
 	describe,
@@ -32,17 +35,25 @@ import {
 	it,
 	vi,
 } from "vitest";
+import {
+	workloadDesiredFixture,
+	workloadTestPolicy,
+} from "../../../apps/platform-worker/src/kubernetes.fixture.js";
+import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.js";
 import { PostgresAgentConnectionAssociationStoreV1 } from "./agent-connection-association.js";
 import { PostgresAgentManagementTransactionV1 } from "./agent-management.js";
 import { PostgresConnectionInstallationAuthorizationTransactionV1 } from "./connection-installation.js";
 import { PostgresConnectionManualInstallationStoreV1 } from "./connection-manual-installation-store.js";
 import { PostgresConnectionPrincipalPinAdministrationV1 } from "./connection-principal-pin-administration.js";
+import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.js";
+import { PostgresConversationExecutionTransactionV1 } from "./conversation-execution.js";
 import { migratePlatformDatabase } from "./migrate.js";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
 import {
+	markSessionSandboxReadyFixture,
 	seedClaudeSessionDeploymentFixture,
 	seedSessionSandboxFixture,
 } from "./session-sandbox.fixture.js";
@@ -4282,6 +4293,387 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 		return { flow, request };
 	}
 
+	describe("fixed native Skill permit readback", () => {
+		let nativeExecutionId: string | undefined;
+		afterEach(async () => {
+			beforeResolveUser = undefined;
+			if (nativeExecutionId) {
+				await client`delete from platform.outbox_items where id=${`conversation:native-capability:${nativeExecutionId}`}`;
+				await client`delete from platform.conversation_stops where execution_id=${nativeExecutionId}`;
+				await client`delete from platform.task_authorization_records where execution_id=${nativeExecutionId}`;
+				await client`delete from platform.conversation_audit_events where execution_id=${nativeExecutionId}`;
+				await client`delete from platform.conversation_executions where execution_id=${nativeExecutionId}`;
+				nativeExecutionId = undefined;
+			}
+			await client`delete from platform.idempotency_records where scope_type='conversation' and scope_id='conversation-a'
+				and command_type='native-capability.invoke' and idempotency_key='native-permit'`;
+			await client`delete from platform.conversation_audit_events where conversation_id='conversation-a' and trace_id='native-fixture'`;
+			await client`delete from platform.workload_reconciliations where agent_id='agent-a'`;
+			await client`delete from platform.agent_configuration_revisions where agent_id='agent-a' and source_reference='native-permit-fixture'`;
+			await client`update platform.session_sandbox_allocations set resource_policy=null where conversation_id='conversation-a'`;
+			await client`update platform.conversations set status='active' where id='conversation-a'`;
+		});
+		async function seedNativeDeployment() {
+			const agentId = "agent-a";
+			const deployment = workloadDesiredFixture(1, agentId, "internal-only");
+			const configuration = {
+				schemaVersion: 2,
+				agentId,
+				revision: 1,
+				channels: [],
+				channelRevision: "channels-a",
+				modelConfiguration: {
+					catalogRevision: "catalog-fixture",
+					options: [
+						{
+							optionId: "model-option-fixture",
+							endpointId: "endpoint-fixture",
+							modelId: "model-fixture",
+							reasoningLevels: ["medium"],
+							credential: {
+								secretId: "model-secret-fixture",
+								version: 1,
+								isSet: true,
+							},
+						},
+					],
+					defaultOptionId: "model-option-fixture",
+					defaultReasoningLevel: "medium",
+				},
+				secrets: [],
+				environment: [],
+				source: {
+					kind: "standard",
+					templateId: "codex",
+					imageDigest: deployment.imageDigest,
+					admissionRevision: "admission-a",
+					allowedEnvironmentKeys: [],
+					allowedSecretKeys: [],
+					platformManagedKeys: [],
+					connectionEnabled: true,
+				},
+			};
+			const version = {
+				configuration,
+				deployment,
+				executionCapacity: {
+					schemaVersion: 1,
+					imageDigest: deployment.imageDigest,
+					resourceProfileRef: deployment.resourceProfileRef,
+					resourceConfigurationHash:
+						workloadResourceConfigurationHashV1(workloadTestPolicy),
+					maximumConcurrentExecutions: 8,
+					conformanceEvidenceHash: "c".repeat(64),
+				},
+			};
+			await client`insert into platform.agent_configuration_revisions (agent_id, revision, source_reference, configuration, created_at)
+				values (${agentId},1,'native-permit-fixture',${client.json(configuration)},now()) on conflict do nothing`;
+			await client`insert into platform.workload_reconciliations (agent_id, revision, state, registered_pod_uid, next_attempt_at)
+				values (${agentId},1,${client.json({
+					schemaVersion: 1,
+					agentId,
+					sourceConfigurationRevision: 1,
+					sourceLifecycleRevision: 1,
+					revision: 1,
+					fence: 1,
+					phase: "ready",
+					candidate: version,
+					verified: version,
+					verifiedRevision: 1,
+					identity: { uid: "native-fixture-workload", generation: 1 },
+					rollback: false,
+					failureCode: null,
+					attempts: 0,
+				})},'native-fixture-host-pod',now()) on conflict do nothing`;
+			await markSessionSandboxReadyFixture(client, "conversation-a");
+			const candidate = {
+				sha256: "d".repeat(64),
+				provider: "codex" as const,
+				validUntil: Date.now() + 60_000,
+				sourceCommit: "a".repeat(40),
+			};
+			await client`insert into platform.conversation_audit_events
+				(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+				select ${randomUUID()}, conversation_id, agent_id, actor_id, 'conversation.sandbox.allocated',
+					'native-fixture', 'native-fixture', now(),
+					jsonb_build_object('sandboxId',sandbox_id,'sessionGeneration',session_generation,'paseoStdioCandidate',${client.json(candidate)}::jsonb)
+				from platform.session_sandbox_allocations where conversation_id='conversation-a'`;
+			return { candidate, imageDigest: deployment.imageDigest };
+		}
+
+		async function dispatchNative(kind: "skill" | "command" = "skill") {
+			const { request } = await permitted();
+			const deployment = await seedNativeDeployment();
+			await client`update platform.conversation_executions set status='completed' where execution_id='execution-a'`;
+			await client`update platform.outbox_items set status='succeeded', lease_owner=null, lease_expires_at=null where id='item-a'`;
+			await client`update platform.conversations set status='ready' where id='conversation-a'`;
+			const transaction = new PostgresConversationExecutionTransactionV1({
+				databaseUrl: database.databaseUrl,
+				confirmSavedPersonalRelayKey: async () => true,
+				userDirectory: directory,
+				candidateAdmission: async () => ({
+					configurationRevision: 1,
+					runtimeRevision: 1,
+					validUntil: deployment.candidate.validUntil,
+					paseoStdioCandidate: deployment.candidate,
+					imageDigest: deployment.imageDigest,
+					async release() {},
+				}),
+			});
+			const store = new PostgresConversationDispatchStoreV1({
+				databaseUrl: database.databaseUrl,
+			});
+			try {
+				const capabilityId = "a".repeat(64);
+				const directoryRevision = "b".repeat(64);
+				const admission = createNativeCapabilityAdmissionUseCaseV1({
+					authorization: {
+						async authorize() {
+							return {
+								outcome: "allowed",
+								authority: {
+									schemaVersion: 1,
+									agentId: "agent-a",
+									actorId: "alice",
+									channelId: "web",
+									authorizationRevision: "agent-r1",
+									supportsSupplementaryInstruction: false,
+									taskBoundary: {
+										schemaVersion: 1,
+										principal: { kind: "user", id: "alice" },
+										agentId: "agent-a",
+										channelId: "web",
+										identityRevision: "identity-r1",
+										agentAuthorizationRevision: "agent-r1",
+										accessSources: [{ kind: "user", userId: "alice" }],
+									},
+								},
+							};
+						},
+					},
+					transaction,
+					metadata: new FakeNativeCapabilityMetadataRevalidationV1({
+						hostScopeRef: "host-a",
+						projection: {
+							selector: kind === "skill" ? "skills" : "commands",
+							revision: directoryRevision,
+							capabilities: [
+								{
+									id: capabilityId,
+									kind,
+									name: kind === "skill" ? "connection-result" : "compact",
+									description: "Runtime metadata fixture",
+									source: {
+										name: kind === "skill" ? "fixed-deployment" : "runtime",
+										version: "1.0.0",
+									},
+									availability: kind === "skill" ? "discovered" : "available",
+								},
+							],
+						},
+					}),
+				});
+				const result = await admission.admit({
+					schemaVersion: 1,
+					conversationId: "conversation-a",
+					capabilityId,
+					directoryRevision,
+					parameters: kind === "skill" ? "format=brief" : "",
+					idempotencyKey: "native-permit",
+					requestId: "native-permit",
+					traceId: "native-permit",
+				});
+				expect(result.outcome).toBe("accepted");
+				if (result.outcome !== "accepted")
+					throw new Error("Expected native admission");
+				const { plan } = result;
+				nativeExecutionId = plan.executionId;
+				await expect
+					.poll(async () => {
+						const [item] =
+							await client`select available_at <= clock_timestamp() as due from platform.outbox_items where id=${plan.outbox.id}`;
+						return item?.due;
+					})
+					.toBe(true);
+				const leased = await store.claim({
+					schemaVersion: 1,
+					itemId: plan.outbox.id,
+					workerId: "worker-a",
+					leaseDurationMs: 30_000,
+				});
+				expect(leased.outcome).toBe("claimed");
+				if (leased.outcome !== "claimed")
+					throw new Error("Expected native claim");
+				const state = await store.readRuntimeState({ claim: leased.claim });
+				if (!state?.originalOperationDigest)
+					throw new Error("Expected native dispatch binding");
+				await expect(
+					store.prepareRuntimeDispatch({
+						claim: leased.claim,
+						leaseDurationMs: 30_000,
+					}),
+				).resolves.toBe(true);
+				await expect(
+					store.recordRuntimeResponse({
+						claim: leased.claim,
+						hostSessionRef: "host-a",
+						originalOperationAccepted: true,
+						transition: {
+							executionStatus: "processing",
+							conversationStatus: "active",
+						},
+					}),
+				).resolves.toBe(true);
+				return {
+					plan,
+					request: {
+						...request,
+						reference: { ...request.reference, executionId: plan.executionId },
+					},
+				};
+			} finally {
+				await store.close();
+				await transaction.close();
+			}
+		}
+
+		it("reads the same committed permit twice from a newly dispatched fixed Skill", async () => {
+			const { plan, request } = await dispatchNative();
+			const [permit] =
+				await client`select * from platform.connection_manual_install_permits where id=${request.permit.id}`;
+			const [delivery] =
+				await client`select * from platform.outbox_items where id=${plan.outbox.id}`;
+			expect(await manual.readback(request)).toBe("allowed");
+			expect(
+				await manual.readback({
+					...request,
+					nonce: randomBytes(32).toString("base64url"),
+				}),
+			).toBe("allowed");
+			expect(
+				await client`select * from platform.connection_manual_install_permits`,
+			).toEqual([permit]);
+			expect(
+				await client`select * from platform.outbox_items where payload->>'executionId'=${plan.executionId}`,
+			).toEqual([delivery]);
+		});
+
+		it("denies a delivery carrying only the native operation name", async () => {
+			const { request } = await permitted();
+			await client`update platform.outbox_items set operation='conversation.native-capability.invoke.v1' where id='item-a'`;
+			try {
+				expect(await manual.readback(request)).toBe("denied");
+			} finally {
+				await client`update platform.outbox_items set operation='conversation.turn.submit.v1' where id='item-a'`;
+			}
+		});
+
+		it("denies an admitted native command and a forged Skill operation", async () => {
+			const { plan, request } = await dispatchNative("command");
+			expect(await manual.readback(request)).toBe("denied");
+			await client`update platform.outbox_items
+				set payload=payload || '{"capabilityKind":"skill"}'::jsonb
+				where id=${plan.outbox.id}`;
+			expect(await manual.readback(request)).toBe("denied");
+		});
+
+		it.each([
+			"missing admission",
+			"missing original allocation",
+			"different payload",
+			"missing owner",
+			"expired lease",
+			"changed fence",
+			"unknown original send",
+			"revoked execution authorization",
+			"revoked installation",
+			"stopped Session",
+		] as const)("denies a fixed Skill with %s", async (reason) => {
+			const { plan, request } = await dispatchNative();
+			expect(await manual.readback(request)).toBe("allowed");
+			switch (reason) {
+				case "missing admission":
+					await client`delete from platform.idempotency_records where scope_id=${plan.conversationId}
+						and idempotency_key=${plan.idempotency.key}`;
+					break;
+				case "missing original allocation":
+					await client`delete from platform.conversation_audit_events
+						where conversation_id=${plan.conversationId} and trace_id='native-fixture'`;
+					break;
+				case "different payload":
+					await client`update platform.outbox_items set payload=jsonb_set(payload,'{capabilityId}',to_jsonb(${"c".repeat(64)}::text))
+						where id=${plan.outbox.id}`;
+					break;
+				case "missing owner":
+					await client`update platform.outbox_items set status='retry_scheduled',lease_owner=null,lease_expires_at=null
+						where id=${plan.outbox.id}`;
+					break;
+				case "expired lease":
+					await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+						where id=${plan.outbox.id}`;
+					break;
+				case "changed fence":
+					await client`update platform.outbox_items set delivery_fence=delivery_fence+1 where id=${plan.outbox.id}`;
+					break;
+				case "unknown original send":
+					await client`update platform.conversation_executions set status='unknown' where execution_id=${plan.executionId}`;
+					break;
+				case "revoked execution authorization":
+					await client`update platform.task_authorization_records set revoked_at=now() where execution_id=${plan.executionId}`;
+					break;
+				case "revoked installation":
+					await client`update platform.connection_installation_authorizations set status='revoked' where id=${request.authorizationId}`;
+					break;
+				case "stopped Session":
+					await client`update platform.session_sandbox_allocations set desired_state='stopped'
+						where conversation_id=${plan.conversationId}`;
+					break;
+			}
+			const [delivery] =
+				await client`select * from platform.outbox_items where id=${plan.outbox.id}`;
+			expect(await manual.readback(request)).toBe("denied");
+			expect(await permitCount(request.authorizationId)).toBe(1);
+			expect(
+				await client`select * from platform.outbox_items where payload->>'executionId'=${plan.executionId}`,
+			).toEqual([delivery]);
+		});
+
+		it("denies the old claim if its owner changes during directory lookup", async () => {
+			const { plan, request } = await dispatchNative();
+			beforeResolveUser = async () => {
+				beforeResolveUser = undefined;
+				await client`update platform.outbox_items set lease_owner='worker-b' where id=${plan.outbox.id}`;
+			};
+			expect(await manual.readback(request)).toBe("denied");
+		});
+
+		it("denies a native lease that expires during directory lookup", async () => {
+			const { plan, request } = await dispatchNative();
+			beforeResolveUser = async () => {
+				beforeResolveUser = undefined;
+				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second'
+					where id=${plan.outbox.id}`;
+			};
+			expect(await manual.readback(request)).toBe("denied");
+		});
+
+		it("denies a fixed Skill read for another principal or Execution", async () => {
+			const { request } = await dispatchNative();
+			expect(
+				await manual.readback({
+					...request,
+					principal: { kind: "user", id: "bob" },
+				}),
+			).toBe("denied");
+			expect(
+				await manual.readback({
+					...request,
+					reference: { ...request.reference, executionId: "execution-b" },
+				}),
+			).toBe("denied");
+		});
+	});
+
 	it("lets the same installation's current Execution read its permit after the original claim ended", async () => {
 		const { request } = await permitted();
 		expect(await manual.readback(request)).toBe("allowed");
@@ -4292,6 +4684,21 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 		// Without a live claim of its own the current Execution reads nothing.
 		await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second' where id='item-a'`;
 		expect(await manual.readback(request)).toBe("denied");
+	});
+
+	it.each([
+		"conversation.turn.regenerate.v1",
+		"conversation.turn.supplement.v1",
+	])("preserves the existing permit read for %s", async (operation) => {
+		const { request } = await permitted();
+		await client`update platform.outbox_items set operation=${operation} where id='item-a'`;
+		try {
+			expect(await manual.readback(request)).toBe("allowed");
+			await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second' where id='item-a'`;
+			expect(await manual.readback(request)).toBe("denied");
+		} finally {
+			await client`update platform.outbox_items set operation='conversation.turn.submit.v1' where id='item-a'`;
+		}
 	});
 
 	it("reads no permit when the current claim lapses during the directory read", async () => {
