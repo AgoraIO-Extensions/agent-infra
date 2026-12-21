@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
+import { paseoReadOnlyExecuteToolDigestV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import {
 	type PaseoReadOnlyConnectionActionV1,
 	PaseoReadOnlyConnectionActionV1Schema,
 	type RuntimeOperationFactV2,
 } from "@agent-infra/contracts/runtime";
-import { paseoReadOnlyExecuteToolDigestV1 } from "@agent-infra/contracts/runtime/connection-install-node";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";

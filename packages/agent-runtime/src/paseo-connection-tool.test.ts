@@ -1,10 +1,10 @@
 import { createInterface } from "node:readline";
 import { duplexPair } from "node:stream";
+import { paseoReadOnlyExecuteToolDigestV1 } from "@agent-infra/contracts/connection-consumer-profile";
 import type {
 	RuntimeEvent,
 	RuntimeOperationFactV2,
 } from "@agent-infra/contracts/runtime";
-import { paseoReadOnlyExecuteToolDigestV1 } from "@agent-infra/contracts/runtime/connection-install-node";
 import { afterEach, expect, test } from "vitest";
 
 import {

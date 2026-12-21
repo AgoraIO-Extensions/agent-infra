@@ -6,6 +6,7 @@ import {
 	deriveConnectionConsumerProfileV1,
 	resolveApprovedConnectionConsumerProfileV1,
 } from "../connection-consumer-profile.ts";
+import { canonicalConnectionInstallJsonV1 } from "./canonical-connection-install-json.ts";
 import {
 	type ConnectionManualConfirmCandidateV1,
 	ConnectionManualConfirmCandidateV1Schema,
@@ -27,42 +28,14 @@ import {
 import { runtimeOAuthConfigurationRevisionV1 } from "./oauth-installation-node.ts";
 import { canonicalRuntimeRequestSigningPayload } from "./request-signing.ts";
 
+export { paseoReadOnlyExecuteToolDigestV1 } from "../connection-consumer-profile.ts";
+export { canonicalConnectionInstallJsonV1 } from "./canonical-connection-install-json.ts";
+
 const registrationKeyHashDomain =
 	"agent-infra/connection-machine-registration-key/v1\0";
 
 function sha256(value: string): string {
 	return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-function canonical(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(canonical);
-	if (value !== null && typeof value === "object")
-		return Object.fromEntries(
-			Object.entries(value)
-				.filter(([, entry]) => entry !== undefined)
-				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-				.map(([key, entry]) => [key, canonical(entry)]),
-		);
-	return value;
-}
-
-/** Sorted-key canonical JSON; the only digest codec used by Worker, Store and Host. */
-export function canonicalConnectionInstallJsonV1(value: unknown): string {
-	return JSON.stringify(canonical(value));
-}
-
-/** Pin the raw public execute_action declaration independently of JSON key order. */
-export function paseoReadOnlyExecuteToolDigestV1(tool: {
-	readonly description?: string;
-	readonly inputSchema: Readonly<Record<string, unknown>>;
-}): string {
-	return sha256(
-		canonicalConnectionInstallJsonV1({
-			name: "execute_action",
-			description: tool.description ?? "Connection tool",
-			inputSchema: tool.inputSchema,
-		}),
-	);
 }
 
 /** Lowercase SHA-256 of the strict template; the AAD `templateDigest`. */
