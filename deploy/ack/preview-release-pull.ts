@@ -20,10 +20,14 @@ export function previewReleasePullContext<Lane extends PullLane>(lane: Lane, sel
 		(!scope || lane.images.releasePullPrefix === base + scope), invalidRegistry);
 	const prefix = scope ? lane.images.releasePullPrefix! : base;
 	const repositoryRoot = base.slice(base.indexOf("/") + 1);
-	assert(!scope || Array.isArray(repositories) && repositories.length > 0 &&
-		repositories.every(repo => typeof repo === "string" && repo.startsWith(repositoryRoot + "/") && !repo.includes("/preview/")) &&
-		Array.isArray(lane.images.retainedTemplateReleases) && !lane.images.retainedTemplateReleases.length &&
-		lane.images.requiredRetainedTemplateBindings === undefined, invalidRegistry);
+	if (lane.standardTemplateRegistry || scope) {
+		assert(Array.isArray(repositories) &&
+			repositories.every(repo => typeof repo === "string" && repo.startsWith(repositoryRoot + "/") && !repo.includes("/preview/")), invalidRegistry);
+		if (scope) {
+			assert(repositories.length > 0 && Array.isArray(lane.images.retainedTemplateReleases) &&
+				!lane.images.retainedTemplateReleases.length && lane.images.requiredRetainedTemplateBindings === undefined, invalidRegistry);
+		}
+	}
 	const registry = lane.standardTemplateRegistry && (!scope ? lane.standardTemplateRegistry : {
 		...lane.standardTemplateRegistry,
 		repositories: (repositories as string[]).map(repo => repositoryRoot + scope + repo.slice(repositoryRoot.length)),

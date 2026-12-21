@@ -167,15 +167,20 @@ export function selectDeploymentReleaseInputs({ root, environment, publishedPref
 			const selectedDirectory = () => {
 				const environmentEntry = lstatSync(secrets, { throwIfNoEntry: false });
 				requireValue(environmentEntry === undefined || environmentEntry.isDirectory() && realpathSync(secrets) === secrets);
-				return lstatSync(candidate, { throwIfNoEntry: false }) ? realpathSync(candidate) : undefined;
+				const entry = lstatSync(candidate, { bigint: true, throwIfNoEntry: false });
+				requireValue(entry === undefined || entry.isDirectory() && realpathSync(candidate) === candidate);
+				return entry;
 			};
 			const directory = selectedDirectory();
-			requireValue(directory === undefined || directory === candidate && statSync(directory).isDirectory());
 			configuration = productionPreflightImageInputs(secrets, source.sha);
 			confirmDirectory = () => {
-				try { requireValue(selectedDirectory() === directory, moved); }
-				catch { throw new Error(moved); }
+				try {
+					const current = selectedDirectory();
+					requireValue(current?.dev === directory?.dev && current?.ino === directory?.ino &&
+						configuration!.imageDirectory === (current ? candidate : undefined), moved);
+				} catch { throw new Error(moved); }
 			};
+			confirmDirectory();
 		}
 		return configuration.imageDirectory;
 	};

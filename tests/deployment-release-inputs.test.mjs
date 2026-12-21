@@ -550,3 +550,97 @@ test("the configuration directory selection rejects a foreign slot even without 
 		/DEPLOY_RELEASE_INVALID/,
 	);
 });
+
+test("historical p1 shared Registry preserves its own repositories and retained bindings", (t) => {
+	const f = fixture(t, "p1");
+	delete f.env.AGENT_INFRA_RELEASE_FILE;
+	f.save(join(f.root, "releases/templates-amd64.json"), {
+		...f.release.manifests["templates-amd64"],
+		commitSha: f.lane.source.sha,
+	});
+	const repositories = Object.values(images["templates-amd64"]).map(
+		(name) => `mirror/${name}`,
+	);
+	const historical = {
+		...f.lane,
+		standardTemplateRegistry: { repositories },
+		images: {
+			...f.lane.images,
+			retainedTemplateReleases: [{ commitSha: "b".repeat(40) }],
+			requiredRetainedTemplateBindings: [
+				{ templateId: "codex", imageDigest: digest("2") },
+			],
+		},
+	};
+	f.save(f.laneFile, historical);
+	const selection = f.select({ allowLegacy: true });
+	assert.deepEqual(selection.environmentLane(), historical);
+	assert.equal(
+		selection.releaseManifest("templates-amd64").commitSha,
+		f.lane.source.sha,
+	);
+	selection.confirm();
+	const withoutRegistry = { ...historical };
+	delete withoutRegistry.standardTemplateRegistry;
+	f.save(f.laneFile, withoutRegistry);
+	assert.deepEqual(
+		f.select({ allowLegacy: true }).environmentLane(),
+		withoutRegistry,
+	);
+	f.save(f.laneFile, {
+		...historical,
+		standardTemplateRegistry: {
+			repositories: Object.values(images["templates-amd64"]).map(
+				(name) => `mirror/preview/p3/${name}`,
+			),
+		},
+	});
+	assert.throws(
+		() => f.select({ allowLegacy: true }),
+		/PREVIEW_RENDER_REGISTRY_INVALID/,
+	);
+});
+
+test("a selected release directory cannot be replaced at the same path before the first role read", (t) => {
+	const f = fixture(t);
+	const secrets = join(f.root, ".secrets/prod");
+	const directory = join(secrets, "release-config", source);
+	const foreign = join(secrets, "release-config", "b".repeat(40));
+	const role = join(secrets, "config/worker/configuration.mjs");
+	const marker = "const digest='@@IMAGE_CODEX_DIGEST@@';";
+	const pins = (value) => ({
+		digests: { CODEX: digest(value) },
+		bindings: { worker: [] },
+	});
+	f.save(role, marker);
+	f.save(join(directory, "image-bindings.json"), pins("1"));
+	f.save(join(foreign, "image-bindings.json"), pins("2"));
+
+	const stable = f.select();
+	assert.equal(stable.imageConfigurationDirectory(), directory);
+	f.save(join(directory, "another-input.json"), {});
+	stable.confirm();
+	assert.equal(
+		stable.imageConfigurationModule("worker"),
+		marker.replace("@@IMAGE_CODEX_DIGEST@@", digest("1")),
+	);
+
+	const planned = f.select();
+	assert.equal(planned.imageConfigurationDirectory(), directory);
+	const parked = join(secrets, "release-config", "parked");
+	renameSync(directory, parked);
+	renameSync(foreign, directory);
+	assert.throws(() => planned.confirm(), /DEPLOY_RELEASE_INPUT_CHANGED/);
+	assert.throws(
+		() => planned.imageConfigurationModule("worker"),
+		/DEPLOY_RELEASE_INPUT_CHANGED/,
+	);
+
+	renameSync(directory, foreign);
+	renameSync(parked, directory);
+	const replacedByFile = f.select();
+	assert.equal(replacedByFile.imageConfigurationDirectory(), directory);
+	renameSync(directory, parked);
+	f.save(directory, "a regular file");
+	assert.throws(() => replacedByFile.confirm(), /DEPLOY_RELEASE_INPUT_CHANGED/);
+});

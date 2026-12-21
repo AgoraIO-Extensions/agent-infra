@@ -73,7 +73,7 @@ run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Work
 - `deploymentRelease()` 返回原回执的完整对象，包括未参与渲染的历史元数据。
 - `environmentLane()` 返回该环境的 lane，回执只覆盖 source，专仓预览还投影本槽 Registry
   前缀与标准模板仓库。历史预览 lane 同样校验共享或所选槽位的专仓路径。保留 namespace、
-  集群 UID 和其余环境字段，专仓不允许留存绑定。
+  集群 UID 和其余环境字段。历史共享仓保留留存绑定，且不允许标准模板指向预览专仓。专仓不允许留存绑定。
 - `releaseManifest("templates-amd64")` 返回发布清单原对象，校验 App 提交、平台、应有模板及
   镜像仓库和 digest。预览原件还按已安装发布契约完整核对十个镜像，包括 custom-agent-base。
   历史路径从同一 checkout 的 `releases/` 读取。
@@ -85,7 +85,8 @@ run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Work
   必须在所选环境内，版本目录和绑定文件必须属于所选 App，允许同一范围内的历史文件别名。
 
 同一个调用过程保留此对象，并在执行及读回前调用 `confirm()`。该方法复查发布和 lane 原件的
-身份及字节、已读取的清单与配置、已选工具工作树与版本。源或目标无效返回
+身份及字节、已读取的清单与配置、已选版本目录的设备号与 inode、已选工具工作树与版本。
+源或目标无效返回
 `DEPLOY_RELEASE_INVALID`，发生输入漂移返回 `DEPLOY_RELEASE_INPUT_CHANGED`；镜像清单沿用
 渲染器的 `CACHE_RELEASE_SOURCE_MISMATCH`、`CACHE_RELEASE_INCOMPLETE`、
 `CACHE_RELEASE_DIGEST_INVALID`、`IMAGE_REPOSITORY_NOT_PUBLISHED`。预览清单错误为
