@@ -458,6 +458,13 @@ async function check(
 		if (row.read?.id !== selected.work.id) return view(row, finished);
 		const earlySuites = row.read.suites ?? [];
 		delete row.read;
+		// The PR snapshot may predate registration. Use this lookup's
+		// result before a failed review hint can reuse the previous one.
+		if (
+			observed.state === "pending" &&
+			state.openHeads?.[row.target.pr]?.head === row.target.head
+		)
+			row.confirmedCurrentHead = true;
 		if (
 			selected.event === "review-hint" &&
 			["unknown", "read-error"].includes(observed.state)

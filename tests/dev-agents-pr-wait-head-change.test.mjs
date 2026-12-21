@@ -51,7 +51,13 @@ exit 1
 		head,
 		workflow,
 		runId,
-		{ conclusion = null, attempt = 1, primary = 42, pr = 43 } = {},
+		{
+			conclusion = null,
+			attempt = 1,
+			primary = 42,
+			pr = 43,
+			readFailure = false,
+		} = {},
 	) => {
 		const args = [primary, pr, head, workflow, `run:${runId}:${attempt}`];
 		const wait = async (
@@ -69,20 +75,26 @@ exit 1
 			return value;
 		};
 		const ci = workflow === "ci";
-		const result = await wait(async () => ({
-			id: runId,
-			run_attempt: attempt,
-			check_suite_id: runId + 500,
-			path: `.github/workflows/${ci ? "ci" : "pr-agent-review"}.yml`,
-			event: ci ? "pull_request" : "pull_request_target",
-			display_title: ci
-				? `PR #${pr} | ci | pull_request`
-				: `PR #${pr} | pr-agent-review | opened | head:${head}`,
-			head_sha: head,
-			status: conclusion ? "completed" : "queued",
-			conclusion,
-		}));
-		assert.equal(result.state, conclusion ? "completed" : "pending");
+		const result = await wait(async () => {
+			if (readFailure) throw new Error("synthetic run read failed");
+			return {
+				id: runId,
+				run_attempt: attempt,
+				check_suite_id: runId + 500,
+				path: `.github/workflows/${ci ? "ci" : "pr-agent-review"}.yml`,
+				event: ci ? "pull_request" : "pull_request_target",
+				display_title: ci
+					? `PR #${pr} | ci | pull_request`
+					: `PR #${pr} | pr-agent-review | opened | head:${head}`,
+				head_sha: head,
+				status: conclusion ? "completed" : "queued",
+				conclusion,
+			};
+		});
+		assert.equal(
+			result.state,
+			readFailure ? "read-error" : conclusion ? "completed" : "pending",
+		);
 		return wait;
 	};
 
@@ -333,54 +345,79 @@ test("a pending legacy head change still delivers once", async (t) => {
 });
 
 test("returning to a delivered head still hands off newly invalidated current waits once", async (t) => {
+	for (const runFirst of [true, false]) {
+		await t.test(
+			runFirst ? "run before head read" : "head read before run",
+			async (t) => {
+				const { h, world, register, round, unread } = setup(t);
+				await register(A, "ci", 100);
+				assert.equal((await round()).length, 1);
+				assert.equal(h.wakes(OWNER).length, 1);
+				h.codex.queued.length = 0;
+
+				world.pulls[0].headSha = D;
+				const registerCurrent = async () => [
+					await register(D, "ci", 101),
+					await register(D, "review", 102),
+				];
+				let waits;
+				if (runFirst) waits = await registerCurrent();
+				assert.equal((await round()).length, 1);
+				assert.equal(h.wakes(OWNER).length, 1);
+				h.codex.queued.length = 0;
+				waits ??= await registerCurrent();
+				for (const wait of waits) {
+					const { state, status, checkAt } = await wait();
+					assert.equal(state, "pending");
+					assert.equal(status, "queued");
+					assert.ok(checkAt);
+				}
+
+				const previous = unread();
+				world.pulls[0].headSha = C;
+				assert.equal((await round()).length, 1);
+				for (const wait of waits) {
+					const { state, currentHead, checkAt } = await wait();
+					assert.deepEqual(
+						{ state, currentHead, checkAt },
+						{ state: "head-changed", currentHead: C, checkAt: undefined },
+					);
+				}
+				assert.equal(h.wakes(OWNER).length, 1);
+				const items = unread();
+				assert.equal(items.length, previous.length + 1);
+				for (const item of previous)
+					assert.deepEqual(
+						items.find(({ key }) => key === item.key),
+						item,
+					);
+				assert.match(items.at(-1).text, new RegExp(C));
+
+				h.codex.queued.length = 0;
+				assert.deepEqual(await round(), []);
+				const late = await register(D, "ci", 103);
+				assert.deepEqual(await round(), []);
+				assert.equal((await late()).currentHead, C);
+				assert.deepEqual(unread(), items);
+				assert.equal(h.wakes(OWNER).length, 0);
+			},
+		);
+	}
+});
+
+test("a failed run read for the current head does not reopen delivery", async (t) => {
 	const { h, world, register, round, unread } = setup(t);
 	await register(A, "ci", 100);
 	assert.equal((await round()).length, 1);
-	assert.equal(h.wakes(OWNER).length, 1);
-	h.codex.queued.length = 0;
-
 	world.pulls[0].headSha = D;
 	assert.equal((await round()).length, 1);
-	assert.equal(h.wakes(OWNER).length, 1);
-	h.codex.queued.length = 0;
-
-	const waits = [
-		await register(D, "ci", 101),
-		await register(D, "review", 102),
-	];
-	assert.deepEqual(await round(), []);
-	for (const wait of waits) {
-		const { state, status, checkAt } = await wait();
-		assert.equal(state, "pending");
-		assert.equal(status, "queued");
-		assert.ok(checkAt);
-	}
-
+	const wait = await register(D, "ci", 101, { readFailure: true });
 	const previous = unread();
-	world.pulls[0].headSha = C;
-	assert.equal((await round()).length, 1);
-	for (const wait of waits) {
-		const { state, currentHead, checkAt } = await wait();
-		assert.deepEqual(
-			{ state, currentHead, checkAt },
-			{ state: "head-changed", currentHead: C, checkAt: undefined },
-		);
-	}
-	assert.equal(h.wakes(OWNER).length, 1);
-	const items = unread();
-	assert.equal(items.length, previous.length + 1);
-	for (const item of previous)
-		assert.deepEqual(
-			items.find(({ key }) => key === item.key),
-			item,
-		);
-	assert.match(items.at(-1).text, new RegExp(C));
-
 	h.codex.queued.length = 0;
+
+	world.pulls[0].headSha = C;
 	assert.deepEqual(await round(), []);
-	const late = await register(D, "ci", 103);
-	assert.deepEqual(await round(), []);
-	assert.equal((await late()).currentHead, C);
-	assert.deepEqual(unread(), items);
+	assert.equal((await wait()).currentHead, C);
+	assert.deepEqual(unread(), previous);
 	assert.equal(h.wakes(OWNER).length, 0);
 });
