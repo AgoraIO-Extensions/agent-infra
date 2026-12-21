@@ -10,6 +10,11 @@ import { assertAcsTemplatePreflightJob, readTemplateServiceToken, validateTempla
 
 import { assertQualificationJob, type QualificationScope } from "./isolated-recovery-qualification.ts";
 
+type NamedPaseoPreflight = { namespaceUid: string; imageDigest: string } & (
+	| { stdio: true; templateId: "codex" | "claude" | "opencode" | "pi" }
+	| { stdio?: never; templateId?: "claude" }
+);
+
 const cacheIdPattern = /^imc-[a-z0-9]+$/u;
 
 export function cacheIdForTemplatePreflight(receipt: any, sourceSha: string, imageReference: string) {
@@ -20,7 +25,7 @@ export function cacheIdForTemplatePreflight(receipt: any, sourceSha: string, ima
 	return matches[0].id;
 }
 
-export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string; qualification?: { scope: QualificationScope; beforeCredentialRead: (job: Record<string, any>) => void } }, renderedManifest?: string, cacheReceiptFile?: string, namedPaseo?: { templateId: string; namespaceUid: string; imageDigest: string; stdio?: true }) {
+export async function prepareTemplatePreflight(listFile: string, manifestFile: string, evidenceDirectory: string, worktree: string, sourceSha: string, kubeconfig: string, namespace: string, bootstrapFile?: string, trial?: { trustedTrialTarget: string; qualification?: { scope: QualificationScope; beforeCredentialRead: (job: Record<string, any>) => void } }, renderedManifest?: string, cacheReceiptFile?: string, namedPaseo?: NamedPaseoPreflight) {
 	assert(/^[a-f0-9]{40}$/u.test(sourceSha) && isAbsolute(worktree) && isAbsolute(evidenceDirectory) && isAbsolute(kubeconfig));
 	assert([worktree, evidenceDirectory, kubeconfig].every((value) => !/[\r\n\0]/u.test(value)));
 	const stat = await lstat(evidenceDirectory);
@@ -58,7 +63,7 @@ export async function prepareTemplatePreflight(listFile: string, manifestFile: s
 		const image = manifest.images?.[job.templateId];
 		if (acs) assertAcsTemplatePreflightJob(job, acs.session);
 		assert(Boolean(job.paseoStdioCandidate) === Boolean(namedPaseo?.stdio), "PREFLIGHT_JOB_BINDING_INVALID");
-		if (namedPaseo) assert(job.templateId === namedPaseo.templateId && job.transport === "paseo-sdk-pod" &&
+		if (namedPaseo) assert(job.templateId === (namedPaseo.stdio ? namedPaseo.templateId : "claude") && job.transport === "paseo-sdk-pod" &&
 			job.validationContext?.namespaceUid === namedPaseo.namespaceUid && job.imageDigest === namedPaseo.imageDigest,
 			"PREFLIGHT_JOB_BINDING_INVALID");
 		if (trial) {
