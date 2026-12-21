@@ -223,6 +223,7 @@ beforeAll(async () => {
 		{ idx: 125, tag: "0125_template_publication_deployment" },
 		{ idx: 126, tag: "0126_workload_attempted_deployment_binding" },
 		{ idx: 127, tag: "0127_worker_network_mount" },
+		{ idx: 128, tag: "0128_skill_execution_evidence" },
 	]);
 	appendedHistory = await Promise.all(
 		appendEntries.map(async (entry) => ({
