@@ -1,5 +1,14 @@
 # Runner secrets 安装步骤
 
+使用原安装身份和 `AGENT_INFRA_KUBECONFIG` 运行正式入口。
+
+```sh
+node deploy/ack/runners/install.ts secrets --deployment-root "$DEPLOYMENT_ROOT"
+```
+
+入口从已选部署根的本地 Git 配置核定唯一的 SSH origin，并在安装前后复核来源。日志库存和 dry-run
+只使用同一已绑定客户端的日志元数据通道。
+
 已核验集群 UID、安装身份和上下文的入口调用
 [installRunnerSecretsFromDeployment](secret-installation.ts)。调用端提供获准的部署根、仓库地址和以下已选原路径，
 并用同一集群和身份绑定 kubectl 及日志元数据请求。
@@ -16,8 +25,9 @@
 
 每条 kubectl 请求含一份 30 秒请求超时。安装器在请求前后复核所选来源和目标并检查取消。发生失败或写入结果未知时，
 不重放写入。日志存储沿用自身原有的失败收尾，已经成功的前序步骤可能保留。安装材料只通过 stdin 传递，失败输出为固定错误。
-正式 CLI 和实际集群安装由后续步骤处理。
+实际集群安装与取证由安装者按原分工执行。
 
 ```sh
 node --test --test-reporter=tap tests/ack-runner-secret-installation.test.mjs
+node --test --test-reporter=tap tests/ack-runner-secret-entry.test.mjs
 ```

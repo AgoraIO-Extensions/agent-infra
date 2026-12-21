@@ -6,6 +6,7 @@ import { setImmediate } from "node:timers/promises";
 import { historyInstallClient, protectedSource } from "./history-install-client.ts";
 import { installProductionRead, installPreviewCertificate, installPreviewLogs, installPreviewStatus } from "./install-access.ts";
 import { installProductionHelmHistory } from "./install-storage.ts";
+import type { installPreviewInputs } from "./provision-preview-inputs.ts";
 
 const invalidArguments = "RUNNER_INSTALL_ARGUMENTS_INVALID";
 const invalidLane = "RUNNER_INSTALL_PRODUCTION_LANE_INVALID";
@@ -13,6 +14,7 @@ const invalidTarget = "RUNNER_INSTALL_CLUSTER_UNVERIFIED";
 const invalidIdentity = "RUNNER_INSTALL_IDENTITY_UNVERIFIED";
 const invalidKubeconfig = "RUNNER_INSTALL_KUBECONFIG_INVALID";
 const sourceChanged = "RUNNER_INSTALL_SOURCE_CHANGED";
+const previewInputFailure = "PREVIEW_INPUT_PROVISION_FAILED";
 const accessCommands = new Map([
 	["production-read", installProductionRead],
 	["preview-status", installPreviewStatus],
@@ -32,10 +34,24 @@ function atom(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && !/[\s\u0000-\u001f\u007f]/u.test(value);
 }
 
+function previewInputAction(env: NodeJS.ProcessEnv): Parameters<typeof installPreviewInputs>[1] {
+	const file = env.P1_PI_CHECKPOINT_READONLY_FILE;
+	const clear = env.P1_PI_CHECKPOINT_READONLY_CLEAR;
+	assert((!clear || clear === "1") && !(file && clear), invalidArguments);
+	if (file) return { kind: "observer-update", file };
+	return { kind: clear ? "observer-clear" : "repository" };
+}
+
+async function approvedRepository(root: string) {
+	const { installationRepository } = await import("./installation-repository.ts");
+	return installationRepository(root);
+}
+
 async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
 	const access = accessCommands.get(command ?? "");
-	assert(command === "production-history" || command === "status" || command === "preview-deploy" || access, invalidArguments);
+	assert(command === "production-history" || command === "status" || command === "preview-deploy" ||
+		command === "preview-inputs" || command === "secrets" || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -58,9 +74,12 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 	assert(env.AGENT_INFRA_KUBECONFIG, "RUNNER_INSTALL_KUBECONFIG_REQUIRED");
 	const config = resolve(env.AGENT_INFRA_KUBECONFIG);
 	const kubeconfig = protectedSource(config, invalidKubeconfig);
+	const previewInput = command === "preview-inputs" ? previewInputAction(env) : undefined;
+	let repository = previewInput?.kind === "repository" ? await approvedRepository(root) : undefined;
 	const requireUnchanged = () => {
 		lane.requireUnchanged();
 		kubeconfig.requireUnchanged();
+		repository?.requireUnchanged();
 	};
 	const io = await historyInstallClient(config, env, signal, requireUnchanged);
 	const kubectl = ([timeout, ...args]: string[], input?: string) => {
@@ -90,6 +109,38 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 				return `${secret.namespace}/${secret.name}: ${detail}\n`;
 			});
 			report = [...tables, ...keys].join("");
+		} else if (previewInput) {
+			await io.installPreviewInputs({ slot: "p1", kubeSystemUid: clusterUid, repository: repository?.repository }, previewInput);
+		} else if (command === "secrets") {
+			repository = await approvedRepository(root);
+			const { installRunnerSecretsFromDeployment } = await import("./secret-installation.ts");
+			let clientSourceChanged = false;
+			const bound = async <T>(request: () => Promise<T>) => {
+				try { return await request(); }
+				catch (error) {
+					if (error instanceof Error && (error.message === sourceChanged || error.message === invalidKubeconfig))
+						clientSourceChanged = true;
+					throw error;
+				}
+			};
+			await installRunnerSecretsFromDeployment({
+				deploymentRoot: root,
+				repository: repository.repository,
+				githubAppJson: env.ARC_GITHUB_APP_JSON ?? "",
+				githubAppKey: env.ARC_GITHUB_APP_KEY ?? "",
+				deployerKey: env.DEPLOYER_DEPLOY_KEY ?? "",
+				knownHosts: env.DEPLOYER_KNOWN_HOSTS ?? "",
+				...(env.DEPLOYER_ACCEPTANCE_JSON && { acceptanceJson: env.DEPLOYER_ACCEPTANCE_JSON }),
+			}, {
+				signal,
+				protectedSource,
+				requireUnchanged() {
+					assert(!clientSourceChanged, sourceChanged);
+					requireUnchanged();
+				},
+				kubectl: (args, input) => bound(() => kubectl(args, input)),
+				request: input => bound(() => io.logStorage.request(input)),
+			});
 		} else if (command === "preview-deploy") {
 			const { installPreviewDeployFromDeployment } = await import("./preview-deploy-installation.ts");
 			let clientSourceChanged = false;
@@ -131,8 +182,8 @@ if (import.meta.main) {
 	try {
 		report = await install(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
-		failure = error instanceof Error && (error.message === "RUNNER_CLUSTER_UID_INVALID" ||
-			/^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY)_[A-Z_]+$/u.test(error.message))
+		failure = error instanceof Error && (error.message === "RUNNER_CLUSTER_UID_INVALID" || error.message === previewInputFailure ||
+			/^RUNNER_(?:INSTALL|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY|SECRET)_[A-Z_]+$/u.test(error.message))
 			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
 		// Keep signal handlers active while events queued during synchronous cleanup are delivered.
