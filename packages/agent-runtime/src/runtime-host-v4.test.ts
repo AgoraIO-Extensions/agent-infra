@@ -2511,7 +2511,9 @@ it("preserves Skill fact delivery after Host restart and refuses a legacy ACK", 
 			RuntimeEventReadRequestV4Schema.parse(readLegacy.request),
 			readLegacy.verification,
 		),
-	).rejects.toMatchObject({ diagnostic: "skill-evidence-consumer-required" });
+	).rejects.toMatchObject({
+		diagnostic: "skill-evidence-v4-negotiation-required",
+	});
 	await expect(
 		f.host.readEventsV4(
 			RuntimeEventReadRequestV4Schema.parse({

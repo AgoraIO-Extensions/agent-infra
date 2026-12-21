@@ -1979,7 +1979,9 @@ export class FileRuntimeStore {
 					authority.skillEvidenceVersion !== undefined &&
 					authority.skillEvidenceVersion !== skillEvidence?.version
 				)
-					runtimeAuthorizationDenied("skill-evidence-consumer-required");
+					runtimeAuthorizationDenied(
+						"skill-evidence-delivery-version-mismatch",
+					);
 				// Make the incompatible stream durable before a cursor can reach the Worker.
 				// Older readers reject this authority field rather than accepting an ACK.
 				if (skillEvidence?.containsFact)
@@ -2054,7 +2056,7 @@ export class FileRuntimeStore {
 				authority.skillEvidenceVersion !== undefined &&
 				authority.skillEvidenceVersion !== skillEvidenceVersion
 			)
-				runtimeAuthorizationDenied("skill-evidence-consumer-required");
+				runtimeAuthorizationDenied("skill-evidence-ack-version-mismatch");
 			if (
 				authority.confirmedCursor === cursor ||
 				authority.acknowledgedCursors?.includes(cursor)

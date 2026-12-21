@@ -442,9 +442,19 @@ export function createPlatformConversationWorkerV2(
 	let dispatch: ReturnType<typeof createConversationDispatchUseCaseV1>;
 	try {
 		const telemetry = options.observability;
+		const skillEvidence =
+			typeof transaction.persistSkillEvidence === "function" &&
+			typeof transaction.supportsSkillEvidence === "function"
+				? {
+						persistSkillEvidence:
+							transaction.persistSkillEvidence.bind(transaction),
+						supportsSkillEvidence:
+							transaction.supportsSkillEvidence.bind(transaction),
+					}
+				: undefined;
 		runtime = createConversationRuntimeV2({
 			...options,
-			supportsSkillEvidence: () => transaction.supportsSkillEvidence(),
+			supportsSkillEvidence: skillEvidence?.supportsSkillEvidence,
 			...(safetyEvidence ? { safetyEvidence } : {}),
 			signal,
 			recordDrainStage: telemetry
@@ -783,11 +793,12 @@ export function createPlatformConversationWorkerV2(
 					},
 					conversationEvents,
 				),
-				events: {
-					...conversationEvents,
-					persistSkillEvidence:
-						transaction.persistSkillEvidence.bind(transaction),
-				},
+				events: skillEvidence
+					? {
+							...conversationEvents,
+							persistSkillEvidence: skillEvidence.persistSkillEvidence,
+						}
+					: conversationEvents,
 			},
 			{
 				leaseDurationMs: options.leaseDurationMs,

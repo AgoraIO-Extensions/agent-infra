@@ -4884,7 +4884,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 		const events = await this.replayJournalEvents(ref, executionId);
 		const legacy = events.filter((event) => event.type !== "skill.evidence");
 		if (legacy.length !== events.length)
-			runtimeAuthorizationDenied("skill-evidence-consumer-required");
+			runtimeAuthorizationDenied("skill-evidence-legacy-replay-refused");
 		return afterCursor === undefined
 			? legacy
 			: this.eventsAfter(legacy, afterCursor);
@@ -4959,7 +4959,7 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							binding,
 						])
 				)
-					runtimeAuthorizationDenied("skill-evidence-binding-mismatch");
+					runtimeAuthorizationDenied("skill-evidence-payload-mismatch");
 			}
 		}
 		return this.eventsAfter(turn.events, afterCursor);

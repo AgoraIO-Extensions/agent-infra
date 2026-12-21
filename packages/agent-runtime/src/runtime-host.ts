@@ -2478,7 +2478,7 @@ export class RuntimeHost {
 					!request.skillEvidenceVersion &&
 					replay.data.some((event) => event.type === "skill.evidence")
 				)
-					runtimeAuthorizationDenied("skill-evidence-consumer-required");
+					runtimeAuthorizationDenied("skill-evidence-v4-negotiation-required");
 				if (!this.options.workspaceCheckpoint)
 					await this.finalizeEventExecutionKey(
 						request.hostSessionRef,
