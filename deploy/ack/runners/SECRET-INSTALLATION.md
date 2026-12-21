@@ -6,8 +6,8 @@
 node deploy/ack/runners/install.ts secrets --deployment-root "$DEPLOYMENT_ROOT"
 ```
 
-入口从已选部署根的本地 Git 配置核定唯一的 SSH origin，并在安装前后复核来源。日志库存和 dry-run
-只使用同一已绑定客户端的日志元数据通道。
+入口在首次 kubectl 调用前从已选部署根的本地 Git 配置核定唯一的 SSH origin，并在各次调用前后复核同一来源。
+日志库存和 dry-run 只使用同一已绑定客户端的日志元数据通道。
 
 已核验集群 UID、安装身份和上下文的入口调用
 [installRunnerSecretsFromDeployment](secret-installation.ts)。调用端提供获准的部署根、仓库地址和以下已选原路径，

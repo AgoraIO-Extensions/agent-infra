@@ -167,6 +167,14 @@ async function kubectl() {
 	const env = process.env;
 	const argv = process.argv.slice(3);
 	const trace = (row) => appendFileSync(env.TRACE, JSON.stringify(row) + "\n");
+	const traceStep = (step) => {
+		trace({ step });
+		if (
+			env.SCENARIO === `early-origin-${step}` &&
+			!existsSync(env.ORIGIN + ".original")
+		)
+			replace(env.ORIGIN);
+	};
 	try {
 		assert.deepEqual(argv.slice(0, 3), [
 			"--kubeconfig",
@@ -189,7 +197,7 @@ async function kubectl() {
 				"-o",
 				"json",
 			]);
-			trace({ step: "view" });
+			traceStep("view");
 			process.stdout.write(
 				JSON.stringify({
 					apiVersion: "v1",
@@ -222,7 +230,7 @@ async function kubectl() {
 		if (args[0] === "proxy") return startProxy(args, env, trace);
 		if (args[0] === "auth") {
 			assert.deepEqual(args, ["auth", "whoami", "-o", "json"]);
-			trace({ step: "whoami" });
+			traceStep("whoami");
 			process.stdout.write(
 				JSON.stringify({
 					apiVersion: "authentication.k8s.io/v1",
@@ -271,7 +279,7 @@ async function kubectl() {
 					? { "acceptance.json": acceptance }
 					: {}),
 			});
-		trace({ step });
+		traceStep(step);
 		if (step === "app-secret" && env.SCENARIO === "credentials-drift")
 			replace(fixture.input.githubAppKey);
 		if (step === "log-access" && env.SCENARIO === "ca-drift") replace(env.CA);
@@ -402,15 +410,18 @@ if (process.argv[2] === "--fixture-kubectl") {
 		);
 	}
 	for (const [scenario, error, steps] of [
-		[
-			"wrong-origin",
-			"RUNNER_INSTALL_REPOSITORY_INVALID",
-			["view", "uid", "whoami"],
-		],
+		["wrong-origin", "RUNNER_INSTALL_REPOSITORY_INVALID", []],
 		["wrong-cluster", "RUNNER_INSTALL_CLUSTER_UNVERIFIED", ["view", "uid"]],
 		[
 			"anonymous",
 			"RUNNER_INSTALL_IDENTITY_UNVERIFIED",
+			["view", "uid", "whoami"],
+		],
+		["early-origin-view", "RUNNER_INSTALL_SOURCE_CHANGED", ["view"]],
+		["early-origin-uid", "RUNNER_INSTALL_SOURCE_CHANGED", ["view", "uid"]],
+		[
+			"early-origin-whoami",
+			"RUNNER_INSTALL_SOURCE_CHANGED",
 			["view", "uid", "whoami"],
 		],
 		[

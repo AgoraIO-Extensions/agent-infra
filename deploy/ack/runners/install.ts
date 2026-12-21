@@ -75,7 +75,8 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 	const config = resolve(env.AGENT_INFRA_KUBECONFIG);
 	const kubeconfig = protectedSource(config, invalidKubeconfig);
 	const previewInput = command === "preview-inputs" ? previewInputAction(env) : undefined;
-	let repository = previewInput?.kind === "repository" ? await approvedRepository(root) : undefined;
+	const repository = command === "secrets" || previewInput?.kind === "repository"
+		? await approvedRepository(root) : undefined;
 	const requireUnchanged = () => {
 		lane.requireUnchanged();
 		kubeconfig.requireUnchanged();
@@ -112,7 +113,7 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 		} else if (previewInput) {
 			await io.installPreviewInputs({ slot: "p1", kubeSystemUid: clusterUid, repository: repository?.repository }, previewInput);
 		} else if (command === "secrets") {
-			repository = await approvedRepository(root);
+			assert(repository, "RUNNER_INSTALL_REPOSITORY_INVALID");
 			const { installRunnerSecretsFromDeployment } = await import("./secret-installation.ts");
 			let clientSourceChanged = false;
 			const bound = async <T>(request: () => Promise<T>) => {
