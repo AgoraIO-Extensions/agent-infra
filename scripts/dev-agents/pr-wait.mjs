@@ -15,6 +15,7 @@ import {
 	ownershipStamp,
 	peekNotices,
 	positiveNumber,
+	readOwners,
 	stateDir,
 	withLock,
 } from "./state.mjs";
@@ -113,10 +114,42 @@ function readState(dir) {
 	}
 }
 
+const headKeyOf = ({ pr }, { currentHead }) => `${pr}/${currentHead}`;
+
+function rememberHeadNotice(
+	state,
+	{ target, stamp, observation },
+	occurrenceKey,
+) {
+	state.headNotices[target.issue] ??= { stamp, heads: {} };
+	const { heads } = state.headNotices[target.issue];
+	heads[headKeyOf(target, observation)] = true;
+	if (occurrenceKey) heads[occurrenceKey] = true;
+}
+
+function restoreLegacyHeadNotices(state, dir) {
+	if (state.headNotices) return;
+	state.headNotices = {};
+	// Older versions cleared the pending flag only after publishing a
+	// head-change notice. Save those receipts before a row changes or expires.
+	const delivered = Object.values(state.targets).filter(
+		(row) =>
+			!row.notice &&
+			row.observation?.state === "head-changed" &&
+			HEAD.test(row.observation.currentHead),
+	);
+	if (!delivered.length) return;
+	const owners = readOwners({ dir });
+	for (const row of delivered)
+		if (row.stamp && ownershipStamp(owners[row.target.issue]) === row.stamp)
+			rememberHeadNotice(state, row);
+}
+
 function changeState(dir, update) {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	return withLock(dir, "pr-waits", () => {
 		const state = readState(dir);
+		restoreLegacyHeadNotices(state, dir);
 		const result = update(state);
 		const path = join(dir, "pr-waits.json");
 		const temp = `${path}.${process.pid}.tmp`;
@@ -425,6 +458,13 @@ async function check(
 		if (row.read?.id !== selected.work.id) return view(row, finished);
 		const earlySuites = row.read.suites ?? [];
 		delete row.read;
+		// The PR snapshot may predate registration. Use this lookup's
+		// result before a failed review hint can reuse the previous one.
+		if (
+			observed.state === "pending" &&
+			state.openHeads?.[row.target.pr]?.head === row.target.head
+		)
+			row.confirmedCurrentHead = true;
 		if (
 			selected.event === "review-hint" &&
 			["unknown", "read-error"].includes(observed.state)
@@ -442,9 +482,12 @@ async function check(
 					duplicate.target.issue === target.issue
 				) {
 					// A known terminal result outranks another path's older list row.
-					if (terminal(duplicate.observation?.state))
+					if (terminal(duplicate.observation?.state)) {
 						observed = duplicate.observation;
+						row.headChange = duplicate.headChange;
+					}
 					row.notice ||= duplicate.notice;
+					row.resultNotice ??= duplicate.resultNotice;
 					row.keepUntil = Math.min(row.keepUntil, duplicate.keepUntil);
 					delete state.targets[alias];
 				}
@@ -608,6 +651,18 @@ function followEvent(pr, lease, signal, { dir, clock }) {
 	});
 }
 
+function observeOpenHead(state, pull, readStartedAt) {
+	state.openHeads ??= {};
+	const previous = state.openHeads[pull.number];
+	const head = pull.head.sha;
+	if (previous?.readStartedAt >= readStartedAt)
+		return previous.head === head ? previous.occurrence : undefined;
+	const occurrence =
+		previous?.head === head ? previous.occurrence : randomUUID();
+	state.openHeads[pull.number] = { head, occurrence, readStartedAt };
+	return occurrence;
+}
+
 function recordPullHead(
 	targets,
 	pull,
@@ -631,7 +686,15 @@ function recordPullHead(
 			// Compare when the authoritative read started. A slower response can
 			// arrive after a later observation has already updated the same row.
 			row.headReadAt = readStartedAt;
-			if (pull.state === "open" && target.head === pull.head.sha) continue;
+			const occurrence =
+				pull.state === "open"
+					? observeOpenHead(state, pull, readStartedAt)
+					: undefined;
+			if (pull.state === "open" && target.head === pull.head.sha) {
+				if (occurrence && !terminal(row.observation?.state))
+					row.confirmedCurrentHead = true;
+				continue;
+			}
 			const next =
 				pull.state === "closed"
 					? { state: "closed" }
@@ -641,6 +704,25 @@ function recordPullHead(
 				row.observation.currentHead === next.currentHead
 			)
 				continue;
+			if (
+				next.state === "head-changed" &&
+				row.notice &&
+				["completed", "attempt-changed"].includes(row.observation?.state)
+			)
+				row.resultNotice = row.observation;
+			// Reopen delivery only for an active, verified run whose own
+			// head was observed as current.
+			row.headChange = occurrence
+				? {
+						occurrence,
+						invalidatedPending: Boolean(
+							row.confirmedCurrentHead &&
+								row.binding &&
+								!terminal(row.observation?.state),
+						),
+					}
+				: undefined;
+			delete row.confirmedCurrentHead;
 			delete row.read;
 			delete row.event;
 			row.due = null;
@@ -920,6 +1002,93 @@ function markPatrolSignal(entry, signals, clock, dir) {
 	});
 }
 
+function publishWaitNotice({
+	dir,
+	now,
+	target,
+	key,
+	claim,
+	pull,
+	pullsReadAt,
+}) {
+	return withLock(dir, "owners", () =>
+		changeState(dir, (state) => {
+			const row = state.targets[key];
+			const owners = readOwners({ dir });
+			const current = owners[target.issue];
+			if (
+				(!row?.notice && !row?.resultNotice) ||
+				row.registeredAt >= pullsReadAt ||
+				current?.session !== claim.session ||
+				ownershipStamp(claim) !== row.stamp ||
+				ownershipStamp(current) !== row.stamp
+			)
+				return null;
+			const field = row.resultNotice ? "resultNotice" : "notice";
+			const observation = row.resultNotice ?? row.observation;
+			const more = field === "resultNotice" && row.notice;
+			const headChange = observation.state === "head-changed";
+			const headKey = headKeyOf(target, observation);
+			const occurrenceKey =
+				headChange && row.headChange
+					? `${headKey}/${row.headChange.occurrence}`
+					: null;
+			const headNotices = state.headNotices[target.issue];
+			// Keep delivery proof for the ownership period, even after the inbox
+			// is read or additional waits are registered for an older head.
+			if (
+				headChange &&
+				headNotices?.stamp === row.stamp &&
+				((occurrenceKey && headNotices.heads[occurrenceKey]) ||
+					(headNotices.heads[headKey] && !row.headChange?.invalidatedPending))
+			) {
+				delete row[field];
+				return { more };
+			}
+			if (
+				!headChange &&
+				coveredByCheckNotice({
+					target,
+					pull,
+					observation,
+					notices: peekNotices(claim.session, { dir, now }),
+				})
+			) {
+				delete row[field];
+				return { more };
+			}
+			const noticeKey = createHash("sha256")
+				.update(headChange ? `${row.stamp}/${occurrenceKey ?? headKey}` : key)
+				.digest("hex")
+				.slice(0, 16);
+			const detail = headChange
+				? `PR #${target.pr} 的旧提交等待已失效（head-changed）。当前 head ${observation.currentHead}。`
+				: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${observation.state}${observation.conclusion ? ` (${observation.conclusion})` : ""}。${observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}`;
+			const item = {
+				session: claim.session,
+				key: `notify|pr-wait|#${target.issue}|${headChange ? "head-" : ""}${noticeKey}`,
+				state: "notify",
+				text: `${detail}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
+				issues: [target.issue],
+				wake: true,
+			};
+			addNotice(item.session, item, { dir, now });
+			if (headChange) {
+				for (const [issue, record] of Object.entries(state.headNotices))
+					if (ownershipStamp(owners[issue]) !== record.stamp)
+						delete state.headNotices[issue];
+				rememberHeadNotice(state, row, occurrenceKey);
+			}
+			delete row[field];
+			return {
+				item,
+				more,
+				unavailable: observation.state === "github-unavailable",
+			};
+		}),
+	);
+}
+
 // Existing patrol supplies the current open PR snapshots and the claim proof required by §5.3.
 // Unread notices are handed back through its usual wake and inbox path.
 export async function patrolPrWaits({
@@ -941,7 +1110,15 @@ export async function patrolPrWaits({
 		const key = keyOf(target);
 		if (entry.keepUntil <= clock()) {
 			changeState(dir, (state) => {
-				if (state.targets[key]?.keepUntil <= clock()) delete state.targets[key];
+				if (state.targets[key]?.keepUntil <= clock()) {
+					delete state.targets[key];
+					if (
+						!Object.values(state.targets).some(
+							({ target: wait }) => wait.pr === target.pr,
+						)
+					)
+						delete state.openHeads?.[target.pr];
+				}
 			});
 			continue;
 		}
@@ -980,49 +1157,20 @@ export async function patrolPrWaits({
 					register: false,
 				});
 		}
-		const result = withLock(dir, "owners", () =>
-			changeState(dir, (state) => {
-				const row = state.targets[key];
-				const current = owner(target.issue, { dir });
-				if (
-					!row?.notice ||
-					row.registeredAt >= pullsReadAt ||
-					current?.session !== claim.session ||
-					ownershipStamp(current) !== row.stamp
-				)
-					return null;
-				const observation = row.observation;
-				if (
-					coveredByCheckNotice({
-						target,
-						pull,
-						observation,
-						notices: peekNotices(claim.session, { dir, now }),
-					})
-				) {
-					delete row.notice;
-					return null;
-				}
-				const item = {
-					session: claim.session,
-					key: `notify|pr-wait|#${target.issue}|${createHash("sha256").update(key).digest("hex").slice(0, 16)}`,
-					state: "notify",
-					text: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${row.observation.state}${row.observation.conclusion ? ` (${row.observation.conclusion})` : ""}${row.observation.currentHead ? `，当前 head ${row.observation.currentHead}` : ""}。${row.observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
-					issues: [target.issue],
-					wake: true,
-				};
-				addNotice(item.session, item, { dir, now });
-				delete row.notice;
-				return {
-					item,
-					unavailable: row.observation.state === "github-unavailable",
-				};
-			}),
-		);
-		if (result) {
-			notices.push(result.item);
-			if (result.unavailable) break;
-		}
+		let result;
+		do {
+			result = publishWaitNotice({
+				dir,
+				now,
+				target,
+				key,
+				claim,
+				pull,
+				pullsReadAt,
+			});
+			if (result?.item) notices.push(result.item);
+		} while (result?.more);
+		if (result?.unavailable) break;
 	}
 	return notices;
 }

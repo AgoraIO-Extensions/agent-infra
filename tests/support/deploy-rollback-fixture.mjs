@@ -9,9 +9,9 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { previewRollbackSourceFiles } from "../../deploy/ack/preview-rollback-source.ts";
 
-const singleAgentSqlPath =
+export const singleAgentSqlPath =
 	"deploy/ack/operator/single-agent-release-compat.sql";
-const singleAgentSql = readFileSync(
+export const singleAgentSql = readFileSync(
 	new URL(`../../${singleAgentSqlPath}`, import.meta.url),
 );
 

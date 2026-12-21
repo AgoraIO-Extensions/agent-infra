@@ -32,17 +32,19 @@ type ArcSelection = Omit<CiSelection, "action"> & {
 	controllerValues: string;
 	runnerValues: string;
 };
-type ProductionSelection = CacheSelection | SecretSelection;
-type Selection = ProductionSelection | CiSelection | ArcSelection;
+export type ProductionSelection = CacheSelection | SecretSelection;
+export type ArcInstallationSelection = CiSelection | ArcSelection;
+type Selection = ProductionSelection | ArcInstallationSelection;
 type Result = { status: number; stdout: string; stderr: string };
 type BoundHelm = {
 	/** The private process operation already fixes kubeconfig, context, endpoint, secret driver and cancellation. */
-	runHelm(args: string[], stdin?: string): Promise<Result>;
+	runHelm(args: string[], stdin?: string, requireUnchanged?: () => void): Promise<Result>;
 	requireUnchanged(): void;
 	signal: AbortSignal;
 };
-type ProductionHelm = (args: string[], options: { HELM_DRIVER: "secret" }, stdin?: string) => Promise<Result>;
-type ArcHelm = (args: string[], stdin?: string) => Promise<Result>;
+export type ProductionHelm = (args: string[], options: { HELM_DRIVER: "secret" }, stdin?: string) => Promise<Result>;
+export type ArcHelm = (args: string[], stdin?: string) => Promise<Result>;
+type Command = { verify?(): void; complete?(): void };
 
 const same = (actual: readonly string[], expected: readonly string[]) => isDeepStrictEqual(actual, expected);
 const revision = (value?: string) => typeof value === "string" && /^[1-9][0-9]*$/u.test(value) && Number.isSafeInteger(Number(value));
@@ -55,7 +57,7 @@ function productionCommand(selected: ProductionSelection, args: string[], stdin?
 			same(args, ["-n", historyNamespace, "history", production, "--max", "256", "-o", "json"]) ||
 			(revision(args[6]) && same(args, ["-n", historyNamespace, "get", "manifest", production, "--revision", args[6]!]))
 		));
-		return;
+		return {};
 	}
 	if (args[0] === "template") {
 		const chart = selected.selectedChart();
@@ -68,7 +70,15 @@ function productionCommand(selected: ProductionSelection, args: string[], stdin?
 		assert(typeof stdin === "string");
 		const values: unknown = JSON.parse(stdin);
 		assert(values && typeof values === "object" && !Array.isArray(values));
-		return;
+		const identify = (path: string) => {
+			const { dev, ino, mode } = lstatSync(path);
+			return [dev, ino, mode];
+		};
+		const identity = identify(chart);
+		return { verify() {
+			assert(selected.selectedChart() === chart && realpathSync(chart) === chart &&
+				isDeepStrictEqual(identify(chart), identity));
+		} };
 	}
 	assert(stdin === undefined && (
 		same(args, ["list", "--all", "-n", history, "--filter", "^agent-infra$", "-o", "json"]) ||
@@ -76,6 +86,7 @@ function productionCommand(selected: ProductionSelection, args: string[], stdin?
 		(revision(args[6]) && (same(args, ["get", "manifest", production, "-n", history, "--revision", args[6]!]) ||
 			same(args, ["get", "values", production, "-n", history, "--revision", args[6]!, "-o", "json"])))
 	));
+	return {};
 }
 
 function privateDirectory(path: string) {
@@ -107,15 +118,15 @@ function arcProtocol(selected: CiSelection | ArcSelection) {
 		for (const archive of archives.values())
 			assert(isDeepStrictEqual(archivedFile(archive.canonical), archive.identity));
 	};
-	const finish = (step: string, save?: () => void) => {
+	const finish = (step: string, save?: () => void, verify?: () => void): Command => {
 		assert(steps[next] === step);
-		return () => {
+		return { verify, complete() {
 			save?.();
 			next += 1;
-		};
+		} };
 	};
 
-	function validate(args: string[], stdin?: string): () => void {
+	function validate(args: string[], stdin?: string): Command {
 		if (args[0] === "pull") {
 			assert(repository.test(selected.chartRepository) && stdin === undefined);
 			const scale = selected.chartRepository + "/gha-runner-scale-set@" + scaleSetOciDigest;
@@ -133,14 +144,15 @@ function arcProtocol(selected: CiSelection | ArcSelection) {
 			const identity = privateDirectory(directory);
 			work = parent;
 			workIdentity = privateDirectory(parent);
-			return finish(name, () => {
+			const verify = () =>
 				assert(realpathSync(directory) === canonical && isDeepStrictEqual(privateDirectory(directory), identity));
+			return finish(name, () => {
 				const found = readdirSync(directory).filter(path => path.endsWith(".tgz"));
 				assert(found.length === 1);
 				const requested = join(directory, found[0]!);
 				const physical = join(canonical, found[0]!);
 				archives.set(name, { requested, canonical: physical, identity: archivedFile(physical) });
-			});
+			}, verify);
 		}
 		const scale = archives.get("scale-set")?.requested;
 		assert(scale !== undefined && typeof stdin === "string");
@@ -174,31 +186,33 @@ export function installationHelm(selection: Selection, io: BoundHelm): Productio
 	const arc = selected.action === "apply" || selected.action === "ci-runners" ? arcProtocol(selected) : undefined;
 	let stop: string | undefined;
 	let inFlight = false;
-	const requireCurrent = () => {
+	const requireCurrent = (verifyCommand?: () => void) => {
 		if (io.signal.aborted) throw new Error(interrupted);
 		if (stop) throw new Error(stop);
 		try {
 			io.requireUnchanged();
 			arc?.requireUnchanged();
+			verifyCommand?.();
 		} catch {
 			stop = changed;
 			throw new Error(changed);
 		}
 		if (io.signal.aborted) throw new Error(interrupted);
 	};
-	async function execute(argv: string[], validate: (args: string[]) => (() => void) | undefined, stdin?: string) {
+	async function execute(argv: string[], validate: (args: string[]) => Command, stdin?: string) {
 		assert(!inFlight, invalid);
 		const args = [...argv];
 		inFlight = true;
 		try {
 			await setImmediate();
 			requireCurrent();
-			let complete: (() => void) | undefined;
-			try { complete = validate(args); } catch { throw new Error(invalid); }
+			let command: Command;
+			try { command = validate(args); } catch { throw new Error(invalid); }
+			const verifyCommand = () => requireCurrent(command.verify);
 			let result: Result | undefined;
-			try { result = await io.runHelm(args, stdin); } catch { /* The private process failure can contain sensitive diagnostics. */ }
+			try { result = await io.runHelm(args, stdin, verifyCommand); } catch { /* Private process diagnostics stay in memory. */ }
 			await setImmediate();
-			requireCurrent();
+			verifyCommand();
 			if (!result || !Number.isInteger(result.status) || typeof result.stdout !== "string") {
 				stop = failed;
 				throw new Error(failed);
@@ -207,7 +221,7 @@ export function installationHelm(selection: Selection, io: BoundHelm): Productio
 				stop = failed;
 				return { status: result.status, stdout: "", stderr: "" };
 			}
-			try { complete?.(); } catch {
+			try { command.complete?.(); } catch {
 				stop = changed;
 				throw new Error(changed);
 			}
@@ -217,11 +231,13 @@ export function installationHelm(selection: Selection, io: BoundHelm): Productio
 		}
 	}
 	if (selected.action === "production-caches" || selected.action === "production-secrets") {
-		return (args, options, stdin) => execute(args, command => {
-			assert(isDeepStrictEqual(options, { HELM_DRIVER: "secret" }));
-			productionCommand(selected, command, stdin);
-			return undefined;
-		}, stdin);
+		return (args, options, stdin) => {
+			const driver = { ...options };
+			return execute(args, command => {
+				assert(isDeepStrictEqual(driver, { HELM_DRIVER: "secret" }));
+				return productionCommand(selected, command, stdin);
+			}, stdin);
+		};
 	}
 	assert(arc, invalid);
 	return (args: string[], stdin?: string) => execute(args, command => arc.validate(command, stdin), stdin);

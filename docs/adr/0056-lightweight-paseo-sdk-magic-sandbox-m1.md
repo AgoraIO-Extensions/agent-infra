@@ -26,7 +26,16 @@
 四个模板在同一套 SDK 会话内用固定 stdio 程序转接原生工具请求，使授权、实际发送与持久确认
 继续由 RuntimeHost 内的 Driver 负责。采用内置 OpenCode Provider 的候选与
 [ADR-0025](0025-propose-runtime-host-acp-protected-mcp-bridge.md) 的原 ACP 适配分别验证。
-这项选择要求在实际镜像上证明控制通道隔离，不能从普通对话推断工具可用。
+原路径要求在实际镜像上证明控制通道隔离，不能从普通对话推断工具可用。
+
+2026-12-21 的 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 决定经
+[#5975](https://github.com/AgoraIO-Extensions/agent-infra/issues/5975) 写入正式规格。本次 p3 四款具名候选
+以实际 SDK 回合、原生 stdio 请求和 Host 的原授权、原操作接通；固定发行版缺少的
+[原生启动与管道归属证明](https://github.com/AgoraIO-Extensions/agent-infra/issues/5957#issuecomment-7902419824)
+继续记录为未通过。仅本次候选按[工程 Spec §13.5.4 的 p3 通道核验](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
+实施。Host 凭据保护仍按 [ADR-0051](0051-accept-non-dumpable-credential-holder-for-standard-mcp.md)
+及工程 Spec 的原条件执行，现场证据按 [Runtime HLD §11.2.1](../architecture/HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证) 记录。
+
 选择与撤下见[工程 Spec §10.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)，
 Provider 与分工见 [Runtime HLD §3.1.1](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)，
 固定版本和命令、Skill 验收见 [§5.3 候选矩阵](../architecture/HLD-agent-runtime-M1.md#paseo-stdio-候选的命令与-skill)
