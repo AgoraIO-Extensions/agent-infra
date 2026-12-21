@@ -119,6 +119,8 @@ function marker(slot) {
 }
 
 const reservationMarker = "<!-- daily-ac-reservations: ";
+const summaryHeading =
+	"Daily 现场 AC 见 [all-results.json](all-results.json)。";
 
 const requestRecordType = "daily-verifier-reservation";
 const recoveredRecordType = "daily-verifier-recovered-result";
@@ -256,7 +258,7 @@ function saveSlot(
 	const section = [
 		boundary,
 		`${reservationMarker}${JSON.stringify(declarations)} -->`,
-		"Daily 现场 AC 见 [all-results.json](all-results.json)。",
+		summaryHeading,
 		"",
 		...Object.entries(counts).map(
 			([status, count]) => `- ${status} — ${count}`,
@@ -358,48 +360,85 @@ function reservationSubset(residual, complete) {
 	);
 }
 
-function readSlotGaps(summary, slot, evidenceDir, rows) {
-	const parts = summary.split(marker(slot));
-	if (parts.length !== 3) return [];
-	const lines = parts[1].split("\n");
-	const gap = { slot, evidenceDir, reason: "Incomplete original slot results" };
-	const declaration = lines.find((line) => line.startsWith(reservationMarker));
-	if (declaration) {
-		try {
-			const scopes = JSON.parse(
-				declaration.slice(reservationMarker.length, -4),
+const summaryCount = /^- [a-z-]+ — [1-9]\d*$/;
+const inFlightCount = /^- in-flight — ([1-9]\d*)$/;
+
+function summarySections(summary, slot) {
+	const [before, ...after] = summary
+		.split(new RegExp(`^${marker(slot)}\\r?$`, "m"))
+		.map((text) => text.trim().split(/\r?\n/).filter(Boolean));
+	if (!after.length) return [];
+	if (after.length === 2 && after[0].length) return [after[0]];
+	const heading = before.lastIndexOf(summaryHeading);
+	const declaration = before[heading - 1];
+	const missingStart =
+		after.length === 1 &&
+		declaration?.startsWith(reservationMarker) &&
+		before.slice(heading + 1).every((line) => summaryCount.test(line));
+	// A damaged boundary still anchors the adjacent native declaration or
+	// heading. Read only the generated lines until the next boundary or prose.
+	const sections = after.flatMap((content, index) => {
+		const first = content[0];
+		if (first?.startsWith(reservationMarker)) {
+			const end = content.findIndex(
+				(line) => !line.startsWith(reservationMarker),
 			);
-			if (
-				declaration.endsWith(" -->") &&
-				Array.isArray(scopes) &&
-				scopes.every(
-					(scope) =>
-						filled(scope?.id) &&
-						/^[a-f0-9]{64}$/.test(scope.identity) &&
-						Array.isArray(scope.acs) &&
-						scope.acs.length > 0 &&
-						scope.acs.every((ac) => managed({ ...scope, ac })),
-				)
-			)
-				return scopes.map(
-					({ id, issue, environment, acs, identity, partial }) => ({
-						...gap,
-						id,
-						issue,
-						environment,
-						acs,
-						identity,
-						partial: partial === true,
-					}),
-				);
-		} catch {
-			// The generated declaration is present, but its scope cannot be read.
+			return [end === -1 ? content : content.slice(0, end)];
 		}
-		return [gap];
+		if (first === summaryHeading) {
+			const end = content.findIndex(
+				(line, i) => i > 0 && !summaryCount.test(line),
+			);
+			return [end === -1 ? content : content.slice(0, end)];
+		}
+		const countedSection =
+			index < after.length - 1 || (after.length === 1 && !missingStart);
+		return countedSection &&
+			content.length &&
+			content.every((line) => summaryCount.test(line))
+			? [content]
+			: [];
+	});
+	if (missingStart) sections.push([declaration]);
+	return sections;
+}
+
+function readScopeDeclaration(declaration, gap) {
+	try {
+		const scopes = JSON.parse(declaration.slice(reservationMarker.length, -4));
+		if (
+			declaration.endsWith(" -->") &&
+			Array.isArray(scopes) &&
+			scopes.every(
+				(scope) =>
+					filled(scope?.id) &&
+					/^[a-f0-9]{64}$/.test(scope.identity) &&
+					Array.isArray(scope.acs) &&
+					scope.acs.length > 0 &&
+					scope.acs.every((ac) => managed({ ...scope, ac })),
+			)
+		)
+			return scopes.map(
+				({ id, issue, environment, acs, identity, partial }) => ({
+					...gap,
+					id,
+					issue,
+					environment,
+					acs,
+					identity,
+					partial: partial === true,
+				}),
+			);
+	} catch {
+		// The generated declaration is present, but its scope cannot be read.
 	}
-	const tally = lines
-		.map((line) => /^- in-flight — ([1-9]\d*)$/.exec(line))
-		.find(Boolean);
+	return [gap];
+}
+
+function readSlotGaps(summary, slot, evidenceDir, rows) {
+	const sections = summarySections(summary, slot);
+	if (!sections.length) return [];
+	const gap = { slot, evidenceDir, reason: "Incomplete original slot results" };
 	const readable = new Set(
 		rows
 			.filter(
@@ -408,11 +447,25 @@ function readSlotGaps(summary, slot, evidenceDir, rows) {
 					!archived(row) &&
 					row.slot === slot &&
 					row.result === "in-flight" &&
-					(row.selection === null || filled(row.selection?.requestId)),
+					(filled(row.selection?.requestId) ||
+						(row.selection === null && row.verificationDispatched === false)),
 			)
 			.map(keyOf),
 	);
-	return tally && Number(tally[1]) > readable.size ? [gap] : [];
+	return sections.flatMap((lines) => {
+		const declarations = lines.filter((line) =>
+			line.startsWith(reservationMarker),
+		);
+		if (declarations.length)
+			return declarations.flatMap((declaration) =>
+				readScopeDeclaration(declaration, gap),
+			);
+		return lines.some(
+			(line) => Number(inFlightCount.exec(line)?.[1]) > readable.size,
+		)
+			? [gap]
+			: [];
+	});
 }
 
 function readSlotRequests(directory) {

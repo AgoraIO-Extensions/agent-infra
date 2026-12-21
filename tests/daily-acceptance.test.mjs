@@ -1865,7 +1865,7 @@ test("only generated legacy summary counts cause incomplete slot recovery", (t) 
 	assert.equal(guarded.holds[0].evidenceDir, directory);
 	write(
 		`${directory}/summary.md`,
-		`- in-flight — 1\n${boundary}\n- pass — 1\n${boundary}\n`,
+		`An inline ${boundary} in the notes\n- in-flight — 1\n${boundary}\n- pass — 1\n${boundary}\n- in-flight — 1\n`,
 	);
 	assert.equal(invoke("select", "2026-01-02-11", next).dispatch.length, 1);
 });
@@ -1885,18 +1885,36 @@ test("a stale slot summary does not block a proved terminal request or a later d
 		"in-flight",
 	);
 	invoke("record", request.id, report(request));
-	remove("daily/orca/2026-01-02-11-synthetic/all-results.json");
+	const later = "daily/orca/2026-01-02-11-synthetic";
+	const displaySummary = readText(`${later}/summary.md`);
+	write(
+		`${later}/summary.md`,
+		displaySummary
+			.split("\n")
+			.filter((line) => !line.startsWith("<!-- daily-ac-reservations: "))
+			.join("\n"),
+	);
 	assert.equal(
 		invoke("select", "2026-01-02-12", snapshot("2026-01-02T04:05:00Z", [item]))
 			.results[0].result,
 		"pass",
 	);
-	write(`${request.evidenceDir}/summary.md`, originalSummary);
+	write(`${later}/summary.md`, displaySummary);
+	remove(`${later}/all-results.json`);
+	assert.equal(
+		invoke("select", "2026-01-02-13", snapshot("2026-01-02T05:05:00Z", [item]))
+			.results[0].result,
+		"pass",
+	);
+	write(
+		`${request.evidenceDir}/summary.md`,
+		originalSummary.trim().split("\n").slice(0, -1).join("\n"),
+	);
 	write(`${request.evidenceDir}/all-results.json`, "{ unreadable");
 	const newProof = invoke(
 		"select",
-		"2026-01-02-13",
-		snapshot("2026-01-02T05:05:00Z", [item]),
+		"2026-01-02-14",
+		snapshot("2026-01-02T06:05:00Z", [item]),
 	);
 	assert.deepEqual(newProof.holds, []);
 	assert.equal(newProof.dispatch.length, 1);
@@ -2052,4 +2070,123 @@ test("complete same-slot copies retain their original summary reference during r
 	);
 	assert.ok(later.holds.some(({ key }) => key === request.id));
 	assert.deepEqual(later.dispatch, []);
+});
+
+test("a dispatched legacy slot row cannot account for an in-flight count without a request ID", (t) => {
+	const { invoke, read, readText, write, remove } = fixture(t);
+	const item = ac(110, 1, "p1");
+	const [original] = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	).dispatch;
+	invoke("record", original.id, {
+		state: "accepted",
+		reference: "synthetic:accepted",
+	});
+	const changed = {
+		...item,
+		requirement: "Open and name the assigned workspace",
+	};
+	invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:06:00Z", [changed]),
+	);
+	const results = `${original.evidenceDir}/all-results.json`;
+	const row = read(results).find(({ ac }) => ac === item.ac);
+	assert.equal(row.result, "in-flight");
+	assert.equal(row.selection, null);
+	assert.equal(row.verificationDispatched, true);
+	write(results, [row]);
+	const summary = `${original.evidenceDir}/summary.md`;
+	write(
+		summary,
+		readText(summary)
+			.split("\n")
+			.filter((line) => !line.startsWith("<!-- daily-ac-reservations: "))
+			.join("\n"),
+	);
+	remove("daily/orca/2026-01-02.json");
+	const guarded = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [changed]),
+	);
+	assert.equal(guarded.status, "incomplete");
+	assert.deepEqual(guarded.dispatch, []);
+	assert.equal(guarded.holds[0].evidenceDir, original.evidenceDir);
+});
+
+test("damaged generated summary boundaries preserve readable reservation scope or leave it unknown", async (t) => {
+	for (const [caseName, corrupt, scoped] of [
+		["missing end", (lines) => lines.slice(0, -1), true],
+		["missing start", (lines) => lines.slice(1), true],
+		["repeated boundary", (lines) => [lines[0], ...lines, lines.at(-1)], true],
+		[
+			"repeated generation",
+			(lines) => [...lines, ...lines, "- in-flight — 1"],
+			true,
+		],
+		[
+			"repeated start without end",
+			(lines) => [lines[0], ...lines.slice(0, -1)],
+			true,
+		],
+		[
+			"truncated declaration",
+			(lines) => [lines[0], lines[1].slice(0, -10)],
+			false,
+		],
+		[
+			"legacy count without end",
+			(lines) => lines.filter((_, i) => i !== 1 && i !== lines.length - 1),
+			false,
+		],
+	]) {
+		await t.test(caseName, (t) => {
+			const { invoke, readText, write, remove } = fixture(t);
+			const item = ac(111, 1, "p1");
+			const [original] = invoke(
+				"select",
+				"2026-01-02-10",
+				snapshot("2026-01-02T02:05:00Z", [item]),
+			).dispatch;
+			invoke("record", original.id, {
+				state: "accepted",
+				reference: "synthetic:accepted",
+			});
+			const summary = `${original.evidenceDir}/summary.md`;
+			const originalSummary = readText(summary);
+			write(summary, corrupt(originalSummary.trim().split("\n")).join("\n"));
+			remove(`${original.evidenceDir}/all-results.json`);
+			remove("daily/orca/2026-01-02.json");
+			const next = snapshot("2026-01-02T03:05:00Z", [item, ac(112, 1, "p1")]);
+			const guarded = invoke("select", "2026-01-02-11", next);
+			assert.deepEqual(
+				guarded.dispatch.map(({ issue }) => issue),
+				scoped ? [112] : [],
+			);
+			assert.equal(guarded.status, scoped ? "selected" : "incomplete");
+			assert.equal(
+				guarded.holds[0].key,
+				scoped ? original.id : original.evidenceDir,
+			);
+			if (scoped) {
+				write(summary, originalSummary);
+				invoke("record", original.id, {
+					...report(original),
+					reconcile: true,
+					reservation: original,
+				});
+				const completed = invoke(
+					"select",
+					"2026-01-02-12",
+					snapshot("2026-01-02T04:05:00Z", [item]),
+				);
+				assert.deepEqual(completed.dispatch, []);
+				assert.equal(completed.results[0].result, "pass");
+			}
+		});
+	}
 });
