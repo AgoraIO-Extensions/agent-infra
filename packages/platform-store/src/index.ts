@@ -282,6 +282,7 @@ export {
 export type { SessionSandboxWorkerPolicyV1 } from "./session-sandbox.js";
 export {
 	readClaudePaseoWithdrawalSessionsV1,
+	readPaseoStdioWithdrawalSessionsV1,
 	requestSessionSandboxResume,
 } from "./session-sandbox.js";
 export {

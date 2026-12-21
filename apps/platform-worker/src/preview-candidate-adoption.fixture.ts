@@ -467,6 +467,7 @@ export async function previewCandidateAdoptionFixtureV1(
 	const adoption = assemble(uid);
 	return {
 		stdio,
+		bindingFile,
 		claude,
 		receipt,
 		adoption,

@@ -4,9 +4,13 @@ import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/fil
 import {
 	ExecutorInstanceStateV2Schema,
 	type PaseoStdioCandidateIdentityV1,
+	PaseoStdioCandidateIdentityV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { AgentWorkloadDesiredV1Schema } from "@agent-infra/contracts/workload";
-import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
+import {
+	type PaseoStdioCandidateBindingV1,
+	validateRuntimeModelProjectionV4,
+} from "@agent-infra/model-catalog";
 import {
 	isSessionSandboxObservationValidV1,
 	isSessionSandboxReadyV1,
@@ -593,6 +597,224 @@ export async function readClaudePaseoWithdrawalSessionsV1(input: {
 					)
 						throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 					sessions.push({ state, registeredRuntime: row.registrations[0] });
+				}
+				return sessions;
+			},
+		);
+	} finally {
+		await client.end();
+	}
+}
+
+/** Read the original closed cohort, including records retained for control. */
+export async function readPaseoStdioWithdrawalSessionsV1(input: {
+	readonly databaseUrl: string;
+	readonly sourceCommit: string;
+	readonly target: PaseoStdioCandidateBindingV1["target"];
+	readonly scope: { readonly sha256: string; readonly validUntil: number };
+}) {
+	const { scope, target } = input;
+	const namespace = `agent-infra-preview-${target.slot}`;
+	const unavailable = () => new Error("PASEO_STDIO_WITHDRAWAL_UNAVAILABLE");
+	const client = postgres(input.databaseUrl, { max: 1 });
+	try {
+		return await client.begin(
+			"read only isolation level repeatable read",
+			async (tx) => {
+				const [configuration] = await tx`
+				select 1 from platform.agent_configuration_revisions
+				where agent_id = ${target.agentId} and revision = ${target.configurationRevision}
+					and runtime_revision = ${target.runtimeRevision}
+					and configuration #>> '{source,kind}' = 'standard'
+					and configuration #>> '{source,templateId}' = ${target.templateId}
+					and configuration #>> '{source,imageDigest}' = ${target.imageDigest}`;
+				if (!configuration) throw unavailable();
+
+				// A caller cannot turn a known scope into an empty cohort by supplying another Agent.
+				const [mismatchedAgent] = await tx`
+					select 1 from platform.conversations c
+					where c.agent_id <> ${target.agentId} and (
+						exists (select 1 from platform.conversation_audit_events x
+							where x.conversation_id = c.id and x.action = 'conversation.sandbox.allocated'
+								and x.details #>> '{paseoStdioCandidate,sha256}' = ${scope.sha256})
+						or exists (select 1 from platform.outbox_items o
+							where o.scope_type = 'conversation' and o.scope_id = c.id
+								and o.operation = 'conversation.sandbox.reconcile.v1'
+								and (o.payload #>> '{modelProjection,standardTemplateBinding,paseoStdioCandidate,sha256}' = ${scope.sha256}
+									or o.payload #>> '{lifecycle,source,modelProjection,standardTemplateBinding,paseoStdioCandidate,sha256}' = ${scope.sha256}))
+					) limit 1`;
+				if (mismatchedAgent) throw unavailable();
+
+				// Start from the Conversation rather than filtering by the allocation's
+				// image or generation. Those facts can disagree and still require proof.
+				const rows = await tx<
+					{
+						id: string;
+						resource_hash: string | null;
+						has_missing_registration: boolean;
+						audits: {
+							agentId: string;
+							actorId: string;
+							details: {
+								sandboxId?: string;
+								sessionGeneration?: number;
+								paseoStdioCandidate?: unknown;
+							} | null;
+						}[];
+						preparations: {
+							conversationId?: string;
+							sessionGeneration?: number;
+							modelProjection?: unknown;
+							lifecycle?: { source?: { modelProjection?: unknown } };
+						}[];
+						registrations: {
+							sandboxId: string | null;
+							generation: string;
+							target: {
+								sessionPodUid?: string;
+								registration?: {
+									schemaVersion?: number;
+									serviceId?: string;
+									deviceRef?: string;
+									runtimeRef?: string;
+									revision?: number;
+									fence?: number;
+									podUid?: string;
+									instance?: { uid?: string; generation?: number };
+								};
+							} | null;
+						}[];
+					}[]
+				>`
+				select c.id, a.resource_policy->>'resourceConfigurationHash' as resource_hash,
+					array(select jsonb_build_object('agentId', x.agent_id, 'actorId', x.actor_id, 'details', x.details)
+						from platform.conversation_audit_events x
+						where x.conversation_id = c.id and x.action = 'conversation.sandbox.allocated') as audits,
+					array(select o.payload from platform.outbox_items o
+						where o.scope_type = 'conversation' and o.scope_id = c.id
+							and o.operation = 'conversation.sandbox.reconcile.v1') as preparations,
+					array(select distinct jsonb_build_object('sandboxId', e.sandbox_id,
+						'generation', e.session_generation::text, 'target', e.managed_runtime_target)
+						from platform.conversation_executions e
+						where e.conversation_id = c.id and e.managed_runtime_target is not null) as registrations,
+					exists (select 1 from platform.conversation_executions e
+						where e.conversation_id = c.id and e.managed_runtime_target is null
+							and (e.status in ('unknown', 'processing') or e.accepted_original_host_session_ref is not null
+								or e.last_runtime_cursor is not null)) as has_missing_registration
+				from platform.conversations c
+				left join platform.session_sandbox_allocations a on a.conversation_id = c.id
+				where c.agent_id = ${target.agentId}
+				order by c.id`;
+
+				const sessions = [];
+				for (const row of rows) {
+					const [audit] = row.audits;
+					const [preparation] = row.preparations;
+					const model = preparation?.lifecycle
+						? preparation.lifecycle.source?.modelProjection
+						: preparation?.modelProjection;
+					const allocated = audit?.details?.paseoStdioCandidate;
+					const original =
+						PaseoStdioCandidateIdentityV1Schema.safeParse(allocated);
+					if (
+						row.audits.length > 1 ||
+						row.preparations.length > 1 ||
+						(allocated !== undefined && !original.success) ||
+						!paseoStdioSessionBindingMatchesV1(original.data, model) ||
+						(preparation?.lifecycle &&
+							preparation.modelProjection != null &&
+							!paseoStdioSessionBindingMatchesV1(
+								original.data,
+								preparation.modelProjection,
+							))
+					)
+						throw unavailable();
+					const projection =
+						row.registrations.length > 0 ||
+						row.resource_hash !== null ||
+						original.success
+							? validateRuntimeModelProjectionV4(model)
+							: undefined;
+					if (!original.success || original.data.sha256 !== scope.sha256)
+						continue;
+
+					const sandbox = await readSessionSandboxBinding(tx, row.id);
+					if (
+						!sandbox ||
+						!row.resource_hash ||
+						row.has_missing_registration ||
+						(original.data.sourceCommit !== undefined &&
+							original.data.sourceCommit !== input.sourceCommit) ||
+						original.data.validUntil !== scope.validUntil ||
+						original.data.provider !== target.provider ||
+						audit?.agentId !== sandbox.agentId ||
+						audit.actorId !== sandbox.principal.id ||
+						audit.details?.sandboxId !== sandbox.sandboxId ||
+						audit.details?.sessionGeneration !== sandbox.generation ||
+						preparation?.conversationId !== sandbox.sessionId ||
+						preparation.sessionGeneration !== sandbox.generation
+					)
+						throw unavailable();
+
+					const state = await readSessionSandboxRuntimeState(
+						tx,
+						sandbox,
+						{ namespace, resourceConfigurationHash: row.resource_hash },
+						true,
+					);
+					const source = state?.retainedPaseoSource ?? state?.controlSource;
+					const binding = projection?.standardTemplateBinding;
+					if (
+						!state ||
+						!source?.policy ||
+						!isDeepStrictEqual(source.modelProjection, model) ||
+						projection?.agentId !== target.agentId ||
+						projection.configurationRevision !== target.runtimeRevision ||
+						source.policy.configurationRevision !== target.runtimeRevision ||
+						source.policy.imageDigest !== target.imageDigest ||
+						binding?.templateId !== target.templateId ||
+						binding.imageDigest !== target.imageDigest ||
+						binding.transport !== target.transport ||
+						binding.claudePaseoScope?.sha256 !== target.browserScopeSha256
+					)
+						throw unavailable();
+
+					const pod = source.observation?.resources.find(
+						(resource) =>
+							resource.kind === "Pod" &&
+							resource.name === sandbox.resourceName &&
+							resource.namespace === namespace,
+					);
+					const [registered] = row.registrations;
+					const registration = registered?.target?.registration;
+					if (
+						!pod?.uid ||
+						row.registrations.length !== 1 ||
+						registered?.sandboxId !== sandbox.sandboxId ||
+						registered.generation !== String(sandbox.generation) ||
+						registered.target?.sessionPodUid !== pod.uid ||
+						registration?.schemaVersion !== 1 ||
+						registration.serviceId !== "platform-managed" ||
+						registration.deviceRef !== sandbox.agentId ||
+						registration.runtimeRef !== sandbox.agentId ||
+						registration.revision !== source.policy.workloadRevision ||
+						registration.fence !== source.policy.managementFence ||
+						typeof registration.podUid !== "string" ||
+						!registration.podUid.trim() ||
+						typeof registration.instance?.uid !== "string" ||
+						!registration.instance.uid.trim() ||
+						!Number.isSafeInteger(registration.instance.generation) ||
+						(registration.instance.generation ?? 0) < 1
+					)
+						throw unavailable();
+					sessions.push({
+						state,
+						registeredRuntime: {
+							hostPodUid: registration.podUid,
+							sessionPodUid: pod.uid,
+						},
+						registration,
+					});
 				}
 				return sessions;
 			},

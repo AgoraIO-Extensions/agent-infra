@@ -387,6 +387,13 @@ export function readPlatformClaudePaseoCoordinatorV1() {
 	return installedCandidateCoordinator;
 }
 
+/** Read the selection used by the assembled admission path inside the API deployment. */
+export function readPlatformPaseoStdioCandidateV1() {
+	if (paseoStdio && !installedCandidateCoordinator)
+		throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+	return paseoStdio;
+}
+
 const databaseUrl = process.env.PLATFORM_DATABASE_URL;
 const operations = await readOperationsConfigurationV2().catch(() => {
 	console.warn(
