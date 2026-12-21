@@ -1,13 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
+import { AcceptanceTargetError, verifyAcceptanceTarget } from "./acceptance-target.ts";
 import { privateJson } from "./private-input.ts";
 import { sourceTaskRun, taskTemplates } from "./task-acceptance-evidence.ts";
 import { runProductionTaskAcceptance } from "./task-acceptance.ts";
 
-const namespace = "agent-infra";
-const historyNamespace = "agent-infra-helm-history";
 const repository = "AgoraIO-Extensions/agent-infra";
 const publishedPrefix = "ghcr.io/agoraio-extensions/agent-infra";
 const logStorage = {
@@ -24,10 +23,6 @@ const object = (value: unknown): RecordInput | undefined =>
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const absolute = (value: string | undefined): value is string => !!value && isAbsolute(value);
 
-const guardErrors = new Set([
-	"TASK_ACCEPTANCE_TARGET_INVALID", "TASK_ACCEPTANCE_CLUSTER_MISMATCH",
-	"TASK_ACCEPTANCE_HISTORY_UNAVAILABLE", "TASK_ACCEPTANCE_INSTALLATION_MISMATCH",
-]);
 const taskErrors = new Set([
 	"TASK_ACCEPTANCE_INPUT_INVALID", "TASK_ACCEPTANCE_RELEASE_INVALID",
 	"TASK_ACCEPTANCE_RELEASE_UNAVAILABLE", "TASK_ACCEPTANCE_RELEASE_MISMATCH",
@@ -41,47 +36,6 @@ const taskErrors = new Set([
 	"TASK_ACCEPTANCE_ORIGINAL_RELEASE_MISMATCH", "TASK_ACCEPTANCE_ORIGINAL_ADMISSION_MISMATCH",
 	"TASK_ACCEPTANCE_RECEIPT_UNAVAILABLE",
 ]);
-
-function target(root: string, override: string | undefined) {
-	const invalid = "TASK_ACCEPTANCE_TARGET_INVALID";
-	try {
-		if (!isAbsolute(root) || !statSync(join(root, "values-prod.yaml")).isFile()) return reject(invalid);
-		const lane = object(json(join(root, "environments/prod/lane.json")));
-		const configured = lane?.helmHistoryNamespace === undefined ? namespace : lane.helmHistoryNamespace;
-		const history = override ?? configured;
-		const allowed = (value: unknown): value is string => value === namespace || value === historyNamespace;
-		const clusterUid = object(lane?.cluster)?.kubeSystemUid;
-		if (lane?.namespace !== namespace || lane.release !== namespace || !allowed(configured) ||
-			!allowed(history) || !text(clusterUid) || !clusterUid.trim()) return reject(invalid);
-		const pullPrefix = object(lane.images)?.pullPrefix;
-		return { namespace, release: namespace, helmHistoryNamespace: history, clusterUid,
-			images: { pullPrefix: typeof pullPrefix === "string" ? pullPrefix : undefined }, publishedPrefix, logStorage };
-	} catch { return reject(invalid); }
-}
-
-function guardTarget(root: string, lane: ReturnType<typeof target>, run: (tool: string, args: string[]) => string, kubeconfig: string) {
-	const kube = (...args: string[]) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
-	try {
-		if (kube("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}").trimEnd() !== lane.clusterUid)
-			throw new Error();
-	} catch { reject("TASK_ACCEPTANCE_CLUSTER_MISMATCH"); }
-	if (lane.helmHistoryNamespace !== lane.namespace) {
-		try {
-			const rows = JSON.parse(run("helm", ["--kubeconfig", kubeconfig, "history", lane.release,
-				"-n", lane.helmHistoryNamespace, "--max", "10", "-o", "json"]));
-			if (!Array.isArray(rows) || !rows.some(row => Number.isSafeInteger(row?.revision) && row.revision > 0 && row.status === "deployed"))
-				throw new Error();
-		} catch { reject("TASK_ACCEPTANCE_HISTORY_UNAVAILABLE"); }
-	}
-	try {
-		const { metadata } = JSON.parse(kube("get", "namespace", lane.namespace, "-o", "json"));
-		const installation = object(json(join(root, ".secrets/prod/material/installation.json")));
-		if (!text(installation?.namespaceUid) || !text(installation?.installationId) ||
-			metadata?.uid !== installation.namespaceUid || metadata.labels?.["agent-infra.agora.io/environment"] !== "prod" ||
-			metadata.labels?.["agent-infra.agora.io/bootstrap-id"] !== installation.installationId)
-			throw new Error();
-	} catch { reject("TASK_ACCEPTANCE_INSTALLATION_MISMATCH"); }
-}
 
 async function selectedRelease(file: string | undefined) {
 	const invalid = "TASK_ACCEPTANCE_RELEASE_INVALID";
@@ -122,7 +76,10 @@ async function runCommand(root: string, env: NodeJS.ProcessEnv) {
 		PRODUCTION_DEPLOY_IDENTITY: identity, DEPLOY_COMMAND: deployCommand,
 	} = env;
 	if (!absolute(kubeconfig)) return reject("TASK_ACCEPTANCE_TARGET_INVALID");
-	const lane = target(root, history);
+	const lane = {
+		...verifyAcceptanceTarget({ deploymentRoot: root, environment: "prod", kubeconfig, productionHistoryNamespace: history }, env),
+		publishedPrefix, logStorage,
+	};
 	const childEnv = { ...env };
 	delete childEnv.ACTIONS_RESULTS_URL;
 	delete childEnv.ACTIONS_RUNTIME_TOKEN;
@@ -130,7 +87,6 @@ async function runCommand(root: string, env: NodeJS.ProcessEnv) {
 	const command = (tool: string, args: string[], timeout = 30_000) =>
 		execFileSync(tool, args, { env: childEnv, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024,
 			stdio: ["ignore", "pipe", "pipe"] });
-	guardTarget(root, lane, command, kubeconfig);
 	if (!absolute(state)) return reject("TASK_ACCEPTANCE_INPUT_INVALID");
 	const run = { run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT };
 	const revision = Number(env.AGENT_INFRA_ACCEPTANCE_REVISION);
@@ -177,8 +133,8 @@ if (import.meta.main) {
 		} catch { root = reject("TASK_ACCEPTANCE_TARGET_INVALID"); }
 		process.exitCode = await runCommand(root, process.env);
 	} catch (error) {
-		const code = error instanceof Error ? error.message : "";
-		if (guardErrors.has(code)) {
+		const code = error instanceof AcceptanceTargetError ? "TASK_" + error.message : error instanceof Error ? error.message : "";
+		if (error instanceof AcceptanceTargetError || code === "TASK_ACCEPTANCE_TARGET_INVALID") {
 			process.stderr.write(code + "\n");
 			process.exitCode = 2;
 		} else {

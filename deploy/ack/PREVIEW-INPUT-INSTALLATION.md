@@ -83,6 +83,39 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 已迁移的角色会在原计划的 apply 或 readback 中通过回读。遇到原角色归属、UID、resourceVersion、规则或标签漂移，
 停下本次计划并核对实际对象。原有输入归档与业务材料可继续使用。
 
+### p3 轮换同一仓库的只读授权
+
+同槽位写队列空闲时，由原安装者在受保护环境操作。先在 Bitbucket 核实新公钥指纹及其权限，
+确认它是原 AI/helm 仓库的只读仓库授权。只有仓库读权限的实测和授权范围复核都通过后才执行。
+安装器用新 key 和原 `known_hosts` 对准确私有 main 执行只读查询。权限范围以 Bitbucket 的授权记录为准。
+
+保留 inbox 内原描述文件、原计划和对应的已安装回执，均为 0600。保留原描述文件引用的旧 key
+和主机记录以离线核对，旧授权无需联网。用独立的 0600 描述文件引用新 key 与原主机记录，
+沿用原安装者、目标、仓库和 StorageClass，并使用当前已审合的私有 main。
+选用新路径保存轮换计划与回执，保留原档案。
+
+```bash
+umask 077
+set -o noclobber
+node deploy/ack/preview-input-installation.ts rotate-plan p3 "$helm_root" "$public_sha" \
+  "$new_descriptor" "$rotation_plan" "$original_descriptor" "$original_plan" "$original_receipt"
+node deploy/ack/preview-input-installation.ts rotate-apply p3 "$helm_root" "$public_sha" \
+  "$new_descriptor" "$rotation_plan" "$original_descriptor" "$original_plan" "$original_receipt" >"$rotation_receipt"
+node deploy/ack/preview-input-installation.ts rotate-readback p3 "$helm_root" "$public_sha" \
+  "$new_descriptor" "$rotation_plan" "$original_descriptor" "$original_plan" "$original_receipt"
+```
+
+原安装者先核对计划内准确公私来源、集群和槽位身份、原安装证据、前后公钥指纹，
+以及具名 `p3-input-source` 的 UID 与 resourceVersion。原安装必须已完整回读且符合现役准入，
+所需权限仅使用安装者已有的具名 patch 权限。必须由同一计划条件更新这一个 Secret 的
+`helm-deploy-key`。回读比对原 UID、保留字段及新来源，已发布的输入无需重投。
+
+若版本争用、对象缺失或归属不明、来源不匹配、需同时迁移其他对象，或发生未确认写入，停止本次 apply，
+持原计划执行独立回读。回读显示 `installed` 时，可确认已采用新来源。回读仍为旧状态时，
+先核对原请求已结束及原对象状态，再决定是否复核新计划。采用结果未知时保持停写。
+独立回读成功后，在 Bitbucket 撤回旧授权，再核实撤回状态、新公钥指纹及原仓库的只读授权。
+后续普通预装使用新描述文件。
+
 ### 失败首装恢复的库存权限
 
 原发布负责人沿上述受保护入口安装 `<namespace>-recovery-inventory` Role 和 RoleBinding。

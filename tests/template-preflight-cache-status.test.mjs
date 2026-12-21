@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -66,7 +67,12 @@ const bindings = ids.map((templateId, index) => ({
 
 function fixture(
 	t,
-	{ archiveOnly = false, absentCapacityValidator = false } = {},
+	{
+		archiveOnly = false,
+		absentCapacityValidator = false,
+		codexOnly = false,
+		environment = "prod",
+	} = {},
 ) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "cache-status-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -76,6 +82,7 @@ function fixture(
 	const work = join(root, "tmp");
 	const bin = join(root, "bin");
 	const marker = join(root, "unexpected-command");
+	const legacyImageCalls = join(root, "legacy-image-calls");
 	mkdirSync(work);
 	function save(file, value, mode = 0o600) {
 		mkdirSync(dirname(file), { recursive: true });
@@ -150,7 +157,27 @@ function fixture(
 		);
 	save(
 		join(app, "deploy/ack/template-model-preflight.mjs"),
-		`export const selectDeployedTemplatePreflightPolicy = () => { throw Error("unexpected selection"); };
+		`export const selectDeployedTemplatePreflightPolicy = () => ${
+			codexOnly
+				? "(" +
+					JSON.stringify({
+						fields: {
+							sessionRuntimePlacement: {
+								architecture: "amd64",
+								compute: "acs",
+							},
+						},
+						resourceConfigurationHash: workloadResourceConfigurationHashV1({
+							...policy,
+							sessionRuntimePlacement: {
+								architecture: "amd64",
+								compute: "acs",
+							},
+						}),
+					}) +
+					")"
+				: '{ throw Error("unexpected selection"); }'
+		};
 		export const prepareDeployedTemplatePreflightJob = () => { throw Error("unexpected preparation"); };
 		export const templatePreflightJobCapacityPolicy = job => job;`,
 	);
@@ -192,8 +219,12 @@ function fixture(
 	);
 	save(
 		join(deployment, "scripts/deployment-release.mjs"),
-		`import { readFileSync } from "node:fs";
+		`import { appendFileSync, readFileSync } from "node:fs";
 		import { join } from "node:path";
+		const record = name => {
+			appendFileSync(${JSON.stringify(legacyImageCalls)}, name + String.fromCharCode(10));
+			if (${environment === "prod"}) throw new Error("synthetic private image method");
+		};
 		export const environmentLane = () => (${JSON.stringify({ namespace, source: { sha: sourceSha }, cluster: { kubeSystemUid: context.clusterUid } })});
 		export const releaseManifest = () => (${JSON.stringify({
 			commitSha: sourceSha,
@@ -208,8 +239,14 @@ function fixture(
 		})});
 		export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha: sourceSha })});
 		export const deploymentRelease = () => ({});
-		export const imageConfigurationDirectory = (secrets, source) => join(secrets, "release-config", source);
-		export const imageConfigurationModule = (secrets, role) => readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");`,
+		export const imageConfigurationDirectory = (secrets, source) => {
+			record("imageConfigurationDirectory");
+			return join(secrets, "release-config", source);
+		};
+		export const imageConfigurationModule = (secrets, role) => {
+			record("imageConfigurationModule:" + role);
+			return readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");
+		};`,
 	);
 	save(
 		join(deployment, "scripts/image-registry.mjs"),
@@ -218,7 +255,7 @@ function fixture(
 	save(
 		join(deployment, "scripts/template-placement.mjs"),
 		`export const templatePlacement = () => ({
-		renderedCodexAcsPlacementV1: () => undefined, admittedSessionComputes: () => ["eci", "acs"],
+		renderedCodexAcsPlacementV1: () => ${codexOnly ? '({ agent: "eci", session: "acs" })' : "undefined"}, admittedSessionComputes: () => ${JSON.stringify(codexOnly ? ["acs"] : ["eci", "acs"])},
 	});`,
 	);
 	save(
@@ -244,7 +281,7 @@ esac
 		`#!/bin/sh\necho "$*" >> "${marker}"\nexit 3\n`,
 		0o700,
 	);
-	const secrets = join(deployment, ".secrets/prod");
+	const secrets = join(deployment, ".secrets", environment);
 	const archive = join(secrets, "release-config", sourceSha);
 	const installationFile = join(secrets, "material/installation.json");
 	save(installationFile, installation);
@@ -332,18 +369,18 @@ esac
 		`throw new Error("configuration must never execute"); export const apiInput = ${JSON.stringify({ templates: apiTemplates })};`,
 	);
 	save(
-		join(deployment, "environments/prod/template-preflight.json"),
+		join(deployment, "environments", environment, "template-preflight.json"),
 		templateSettings,
 	);
-	const spawn = (args = [], env = {}) =>
-		spawnSync(
+	const spawn = (args = [], env = {}) => {
+		const result = spawnSync(
 			process.execPath,
 			[
 				entry,
 				"--deployment-root",
 				deployment,
 				"--env",
-				"prod",
+				environment,
 				"--cache-status",
 				...args,
 			],
@@ -360,6 +397,16 @@ esac
 				},
 			},
 		);
+		if (environment === "prod")
+			assert.equal(
+				existsSync(legacyImageCalls),
+				false,
+				existsSync(legacyImageCalls)
+					? readFileSync(legacyImageCalls, "utf8")
+					: "",
+			);
+		return result;
+	};
 	const status = (...args) => {
 		const result = spawn(...args);
 		assert.equal(result.status, 0, result.stderr);
@@ -387,6 +434,7 @@ esac
 		capacityHash,
 		installationFile,
 		marker,
+		legacyImageCalls,
 		save,
 		secrets,
 		spawn,
@@ -532,4 +580,123 @@ test("replacement installations remeasure and malformed inputs do not leak data"
 	assert.equal(failed.stderr, "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n");
 	assert.deepEqual(readdirSync(work), []);
 	assert.equal(existsSync(marker), false);
+});
+
+function markedFixture(f, { scoped, codexOnly = false, sdk = false }) {
+	const { archive, save, secrets } = f;
+	const apiFile = join(secrets, "config/api/configuration.mjs");
+	const active = bindings
+		.slice(0, codexOnly ? 1 : 4)
+		.map((row) =>
+			row.templateId === "codex" && sdk
+				? { ...row, transport: "paseo-sdk-pod" }
+				: row,
+		);
+	const digests = Object.fromEntries(
+		active.map((row) => [row.templateId.toUpperCase(), row.imageDigest]),
+	);
+	const text = readFileSync(apiFile, "utf8");
+	const apiInput = JSON.parse(
+		text.slice(
+			text.indexOf("export const apiInput = ") +
+				"export const apiInput = ".length,
+			-1,
+		),
+	);
+	if (codexOnly) apiInput.templates = apiInput.templates.slice(0, 1);
+	const api = JSON.stringify(apiInput)
+		.replaceAll(bindings[0].imageDigest, "@@IMAGE_CODEX_DIGEST@@")
+		.replace(
+			/("protocol":"openai-responses-v1")/u,
+			"$1/*@@IMAGE_CODEX_TRANSPORT@@*/",
+		);
+	save(
+		apiFile,
+		`throw Error("unused synthetic module"); export const apiInput = ${api}; // @@AGENT_INFRA_INSTALLATION_ID@@`,
+	);
+	const rows = active.map((row) => ({
+		...row,
+		imageDigest: `@@IMAGE_${row.templateId.toUpperCase()}_DIGEST@@`,
+	}));
+	save(
+		join(secrets, "config/worker/configuration.mjs"),
+		`const templateModelBindings=[/*@@IMAGE_BINDINGS@@*/${JSON.stringify(rows).slice(1)};\n// @@IMAGE_REGISTRY_PREFIX@@`,
+	);
+	const pins = {
+		digests,
+		bindings: {
+			api: scoped ? active.slice(0, 1) : [],
+			worker: codexOnly ? [] : bindings.slice(4),
+		},
+	};
+	save(join(scoped ? archive : secrets, "image-bindings.json"), pins);
+	return pins;
+}
+
+test("production reads marked modules and evidence from the selected release without private image methods", (t) => {
+	const f = fixture(t);
+	const original = f.status();
+	const pins = markedFixture(f, { scoped: true });
+	f.save(join(f.secrets, "image-bindings.json"), "synthetic invalid base pins");
+	assert.deepEqual(f.status(), original);
+	f.save(join(f.secrets, "image-bindings.json"), pins);
+	rmSync(join(f.archive, "image-bindings.json"));
+	const failure = f.spawn();
+	assert.equal(failure.status, 2);
+	assert.equal(failure.stdout, "");
+	assert.equal(failure.stderr, "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n");
+	assert.equal(existsSync(f.marker), false);
+});
+
+test("a production base cache keeps legacy inline Codex, public Registry and base evidence", (t) => {
+	const f = fixture(t);
+	markedFixture(f, { scoped: false });
+	for (const part of ["api", "worker"])
+		cpSync(join(f.archive, part), join(f.secrets, "config", part), {
+			recursive: true,
+		});
+	cpSync(join(f.archive, "evidence"), join(f.secrets, "evidence"), {
+		recursive: true,
+	});
+	rmSync(f.archive, { recursive: true });
+	const hit = f.status();
+	assert.deepEqual(
+		[hit.current, hit.retained, hit.releaseScoped],
+		[true, true, false],
+	);
+	assert.equal(
+		hit.files["api/template-validation-codex.json"],
+		"config/api/template-validation-codex.json",
+	);
+	assert.equal(
+		hit.files["evidence/template-validation/codex/candidate.json"],
+		"evidence/template-validation/codex/candidate.json",
+	);
+	assert.equal(existsSync(f.marker), false);
+});
+
+test("the production cache-status command accepts a single Codex SDK binding from the selected render", (t) => {
+	const f = fixture(t, { codexOnly: true });
+	markedFixture(f, { scoped: true, codexOnly: true, sdk: true });
+	const hit = f.status(["--rendered", f.rendered], {
+		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: "",
+	});
+	assert.equal(hit.codexOnly, true);
+	assert.equal(hit.sameInstallation, true);
+	assert.equal(hit.releaseScoped, true);
+	assert.equal(existsSync(f.marker), false);
+});
+
+test("non-production cache status keeps the private configuration and selection calls", (t) => {
+	const f = fixture(t, { environment: "p1" });
+	const hit = f.status();
+	assert.deepEqual([hit.current, hit.retained], [true, true]);
+	assert.deepEqual(
+		readFileSync(f.legacyImageCalls, "utf8").trim().split("\n"),
+		[
+			"imageConfigurationDirectory",
+			"imageConfigurationModule:worker",
+			"imageConfigurationModule:api",
+		],
+	);
 });

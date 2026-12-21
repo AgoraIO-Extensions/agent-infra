@@ -26,6 +26,7 @@ import {
 } from "../../.github/scripts/pr-gates.mjs";
 import { evaluate } from "./guard.mjs";
 import { MAX_BEHIND } from "./pr-blockers.mjs";
+import { legacyRunWait, legacyWaitHint } from "./pr-wait.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
 import {
 	ASK_ACTION_MAX,
@@ -584,19 +585,42 @@ export async function handle(
 	}
 	if (homeless && event !== "UserPromptSubmit" && event !== "Stop") return null;
 	if (event === "PreToolUse") {
-		const reason = await evaluate(payload, {
+		const guardReason = await evaluate(payload, {
 			workflowPathOfRun,
 			checkPullRequestCreate: (argv) => checkPullRequestCreate(argv, cwd),
 		});
-		return reason
-			? {
-					hookSpecificOutput: {
-						hookEventName: "PreToolUse",
-						permissionDecision: "deny",
-						permissionDecisionReason: reason,
-					},
-				}
-			: preToolInbox(payload, dir, now);
+		// The wait hint never grants permissions or takes pending notices.
+		let reason = guardReason;
+		try {
+			reason ??= legacyRunWait(payload, { dir, now: now.getTime() });
+		} catch {
+			// A local wait-state error must not interfere with the inbox.
+		}
+		if (reason)
+			return {
+				hookSpecificOutput: {
+					hookEventName: "PreToolUse",
+					permissionDecision: "deny",
+					permissionDecisionReason: reason,
+				},
+			};
+		const inbox = preToolInbox(payload, dir, now);
+		let hint;
+		try {
+			hint = legacyWaitHint(payload, { dir, now: now.getTime() });
+		} catch {
+			return inbox;
+		}
+		if (!hint) return inbox;
+		const additionalContext = [
+			hint,
+			inbox?.hookSpecificOutput.additionalContext,
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		return {
+			hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext },
+		};
 	}
 	if (event === "SessionStart") {
 		if (payload.source === "startup") refreshDetachedCheckout(root);
