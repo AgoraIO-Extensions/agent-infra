@@ -122,6 +122,29 @@ const registrySources = [
 	"deploy/ack/app-executor.ts",
 ];
 const registryValidator = "deploy/ack/standard-template-registry-preflight.ts";
+const rollbackAgentSources = [
+	"production-single-agent.ts",
+	"production-evaluation-input.ts",
+	"single-agent-input.ts",
+	"single-agent-release-deploy.ts",
+	"database-initialization.ts",
+	"operator/single-agent-release-compat.sql",
+];
+const rollbackDatabaseUrl =
+	"postgresql://fixture_api:synthetic-rollback-password@agent-infra-postgres.agent-infra.svc:5432/fixture_platform";
+const rollbackManagedValues = JSON.stringify({
+	configuration: { api: { "standard-template-target.json": "fixture" } },
+	postgres: { enabled: true },
+	chartSecrets: {
+		enabled: true,
+		items: {
+			db: {
+				data: { url: Buffer.from(rollbackDatabaseUrl).toString("base64") },
+			},
+		},
+	},
+	secrets: { database: "db" },
+});
 function registryAdapter(body = "", imports = "") {
 	return `${imports}\nif (import.meta.main) process.exit(97);\nexport function registryAdmissionInputs(root, env) {\n${body}\n}`;
 }
@@ -948,6 +971,11 @@ function harness({
 		join(temp, "executor-commit.json"),
 		JSON.stringify({ sha: executorSha, tree: { sha: executorTree } }),
 	);
+	for (const file of rollbackAgentSources) {
+		const path = join(workspace, "deploy/ack", file);
+		mkdirSync(dirname(path), { recursive: true });
+		copyFileSync(join(dirname(deployScript), file), path);
+	}
 	const verifier = join(root, "executor-preflight-verify.ts");
 	writeFileSync(
 		verifier,
@@ -1592,6 +1620,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		)) {
 			if (
 				file === "template-preflight-verify.ts" ||
+				rollbackAgentSources.includes(file) ||
 				registryValidator.endsWith(`/${file}`) ||
 				registrySources.some((path) => path.endsWith(`/${file}`))
 			)
@@ -1978,6 +2007,8 @@ fi
 	chmodSync(join(fixture, "agent-infra", "deploy.sh"), 0o755);
 	const rollbackEvents = join(root, "rollback-events");
 	writeFileSync(rollbackEvents, "");
+	const rollbackAgentTransport = join(root, "rollback-agent-transport");
+	writeFileSync(rollbackAgentTransport, "");
 	if (contract) {
 		const scripts = join(root, "rollback-scripts");
 		mkdirSync(scripts);
@@ -2020,25 +2051,16 @@ if (e.INPUT_PHASE === "plan") appendFileSync(${JSON.stringify(calls)}, "managed 
 		writeFileSync(
 			join(scripts, "single-agent-release-deploy.mjs"),
 			`
-import assert from "node:assert/strict";
-import { appendFileSync, fstatSync } from "node:fs";
-const [environment, phase, revision] = process.argv.slice(2);
-assert.equal(environment, "prod");
-assert.equal(revision, process.env.DEPLOY_REVISION);
-if (process.env.ROLLBACK_CASE === "artifact") {
-  const inherited = (() => { try { return fstatSync(3).isFile(); } catch { return false; } })();
-  assert.equal(inherited, false);
-  assert.equal(process.env.ACTIONS_RUNTIME_TOKEN, undefined);
-}
-appendFileSync(${JSON.stringify(rollbackEvents)}, phase+"\\n");
-if (process.env.ROLLBACK_CASE === phase) { console.error("FIXTURE_AGENT_FAILED"); process.exit(13); }
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(rollbackEvents)}, "old-single-agent\\n");
+process.exit(97);
 `,
 		);
 		writeFileSync(
 			join(scripts, "deploy-gate.mjs"),
 			`
 import assert from "node:assert/strict";
-import { appendFileSync, fstatSync } from "node:fs";
+import { appendFileSync, fstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 assert.deepEqual(process.argv.slice(2), ["--env", "prod", "--rollback-from", "${rollbackFrom}"]);
 assert.equal(process.env.PLANNED_HELM_COMMIT, "${helmSha}");
@@ -2052,6 +2074,27 @@ const main = execFileSync("git", ["ls-remote", "origin", "refs/heads/main"], {en
 if (main !== process.env.PLANNED_HELM_COMMIT || process.env.ROLLBACK_CASE === "approval") {
   console.error("FIXTURE_APPROVAL_CHANGED"); process.exit(7);
 }
+const mode = process.env.ROLLBACK_CASE;
+const replace = file => {
+  const bytes = readFileSync(file);
+  writeFileSync(file + ".fixture-replacement", bytes, { mode: 0o600, flag: "wx" });
+  renameSync(file + ".fixture-replacement", file);
+  assert.deepEqual(readFileSync(file), bytes);
+};
+if (mode === "agent-kube-edited") appendFileSync(process.env.AGENT_INFRA_KUBECONFIG, " ");
+if (mode === "agent-kube-replaced") replace(process.env.AGENT_INFRA_KUBECONFIG);
+if (mode === "agent-source-replaced") replace(process.env.GITHUB_WORKSPACE + "/deploy/ack/production-single-agent.ts");
+if (mode === "agent-sql-edited") appendFileSync(process.env.GITHUB_WORKSPACE + "/deploy/ack/operator/single-agent-release-compat.sql", " ");
+if (mode === "agent-material-replaced") replace(new URL("../.secrets/prod/material/platform-database-url", import.meta.url).pathname);
+if (mode === "agent-joint-source") {
+  const path = process.env.RUNNER_TEMP + "/executor-commit.json";
+  const metadata = JSON.parse(readFileSync(path, "utf8"));
+  metadata.tree.sha = "a".repeat(40);
+  writeFileSync(path, JSON.stringify(metadata));
+  writeFileSync(process.env.RUNNER_TEMP + "/executor-index-changed", "");
+}
+if (mode?.startsWith("agent-") && !["agent-unknown", "agent-legacy"].includes(mode))
+  appendFileSync(${JSON.stringify(rollbackEvents)}, mode + "\\n");
 `,
 		);
 	}
@@ -2176,6 +2219,14 @@ if [[ "$1" == --kubeconfig && ( "$*" == *"get namespace kube-system"* || "$*" ==
 fi
 if [[ "$1" == --kubeconfig && "$DEPLOY_COMMAND" == rollback ]]; then
   [[ "$2" == "$KUBECONFIG" ]] || exit 7
+  if [[ "$*" == *"exec -i agent-infra-postgres-0"* ]]; then
+    [[ "$3" == --request-timeout=30s && "$*" == *"-n agent-infra exec -i agent-infra-postgres-0 -c postgres -- psql -XqAt -U fixture_admin -d fixture_platform "* && "$*" == *" release_record=null "* && "$*" != *"next_release_record="* && "$*" == *" -f -" ]] || exit 91
+    ${JSON.stringify(process.execPath)} -e 'const fs=require("node:fs"); const bytes=fs.readFileSync(0); console.log("sql " + bytes.length + " " + require("node:crypto").createHash("sha256").update(bytes).digest("hex"));' >> ${JSON.stringify(rollbackAgentTransport)} || exit 92
+    echo revoke >> ${JSON.stringify(rollbackEvents)}
+    echo 'rollback-agent-private-stdout'; echo 'rollback-agent-private-stderr' >&2
+    if [[ "$ROLLBACK_CASE" == agent-unknown ]]; then kill -TERM "$$"; fi
+    exit 0
+  fi
   case "$*" in
     *"get namespace kube-system"*)
       if [[ "$ROLLBACK_CASE" == uid-exit ]]; then printf '%s' '${liveClusterUid}'; exit 17; fi
@@ -2572,6 +2623,28 @@ fi
 if [[ "$1" == --kubeconfig && "$DEPLOY_COMMAND" == rollback ]]; then
   [[ "$2" == "$KUBECONFIG" ]] || exit 7
   shift 2
+  if [[ "$1 $2 $3 $4" == 'get values agent-infra --all' ]]; then
+    [[ "$5" == --revision && "$7" == -n && "$8" == "\${EXPECT_HISTORY_NAMESPACE:-agent-infra}" && "$9 \${10}" == '-o json' ]] || exit 8
+    [[ -z "$ACTIONS_RUNTIME_TOKEN" && -z "$ACTIONS_RESULTS_URL" && ! -f /dev/fd/3 ]] || exit 9
+    echo "values-$6" >> ${JSON.stringify(rollbackAgentTransport)}
+    if [[ "$6" == "$DEPLOY_REVISION" ]]; then
+      mode=rollback-check
+      if [[ "$AGENT_INFRA_PRODUCTION_PHASE" == apply ]] && grep -q '^approval ' ${JSON.stringify(rollbackEvents)}; then mode=rollback; fi
+      echo "$mode" >> ${JSON.stringify(rollbackEvents)}
+      if [[ "$ROLLBACK_CASE" == "$mode" ]]; then echo rollback-agent-private-stderr >&2; exit 13; fi
+      if [[ "$ROLLBACK_CASE" == agent-legacy ]]; then echo '{"configuration":{"api":{"standard-template-release.json":"legacy"}}}'; exit 0; fi
+    elif [[ "$TEST_ROLLBACK_MANAGED_AGENT" == 1 ]]; then
+      printf '%s\n' '${rollbackManagedValues}'; exit 0
+    fi
+    echo '{}'; exit 0
+  fi
+  if [[ "$1" == history && "$*" == *"--max 10"* ]] && grep -q '^approval ' ${JSON.stringify(rollbackEvents)}; then
+    case "$ROLLBACK_CASE" in
+      agent-current-failed) echo '[{"revision":111,"status":"superseded"},{"revision":112,"status":"failed"}]'; exit 0 ;;
+      agent-target-failed) echo '[{"revision":111,"status":"failed"},{"revision":112,"status":"deployed"}]'; exit 0 ;;
+      agent-target-lost) echo '[{"revision":112,"status":"deployed"}]'; exit 0 ;;
+    esac
+  fi
   if [[ "$1" == -n ]]; then
     history_namespace="$2"
     shift 2
@@ -2865,6 +2938,13 @@ case "$1" in
                     cat ${JSON.stringify(join(dirname(executable), "prewarm-rollout-caches.ts"))}; exit $? ;;
                   "${executorTree}:deploy/ack/operator/single-agent-release-compat.sql"|"${"a".repeat(40)}:deploy/ack/operator/single-agent-release-compat.sql")
                     cat ${JSON.stringify(join(dirname(executable), "operator/single-agent-release-compat.sql"))}; exit $? ;;
+                  ${rollbackAgentSources
+										.filter((file) => file.endsWith(".ts"))
+										.map(
+											(file) =>
+												`"${executorTree}:deploy/ack/${file}") cat ${JSON.stringify(join(dirname(deployScript), file))}; exit $? ;;`,
+										)
+										.join("\n                  ")}
                 esac
               fi
               if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ||
@@ -3097,6 +3177,11 @@ esac`,
 		kubeCalls: () => readFileSync(kubeCalls, "utf8"),
 		rollbackEvents: () =>
 			readFileSync(rollbackEvents, "utf8").trim().split("\n").filter(Boolean),
+		rollbackAgentTransport: () =>
+			readFileSync(rollbackAgentTransport, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean),
 		verifyReads: () =>
 			readFileSync(verifyReads, "utf8").trim().split("\n").filter(Boolean),
 		statusReads: () =>
@@ -8742,7 +8827,9 @@ test("managed rollback Plan rejects affected targets before any write", async (t
 				step.errorCodes.includes(`DEPLOY_ROLLBACK_${code}`),
 				JSON.stringify(step),
 			);
-			assert.equal(step.exitCode, failure === "rollback-check" ? 13 : 2);
+			assert.equal(step.exitCode, failure === "rollback-check" ? 1 : 2);
+			if (failure === "rollback-check")
+				assert.ok(step.errorCodes.includes("SINGLE_AGENT_RELEASE_HELM_FAILED"));
 			assert.doesNotMatch(
 				statusPublicOutput(h),
 				/private-network-fixture|unbound-namespace/u,
@@ -8791,7 +8878,7 @@ test("managed rollback Apply rejects source and Helm drift and does not replay a
 			"rollback",
 			"AGENT_REVOKE_FAILED",
 			["network", "rollback-check", "approval 112", "rollback"],
-			13,
+			1,
 			112,
 		],
 		[
@@ -8877,6 +8964,143 @@ test("managed rollback keeps split Helm history and passes the artifact descript
 	]);
 	assert.equal(h.receipt().revisionAfter, 113);
 	assert.doesNotMatch(statusPublicOutput(h), /synthetic-rollback-artifact/u);
+});
+
+test("#5068 managed rollback binds both Single Agent phases to the original target and private SQL", async (t) => {
+	const sql = readFileSync(
+		new URL(
+			"../deploy/ack/operator/single-agent-release-compat.sql",
+			import.meta.url,
+		),
+	);
+	const sqlEvidence = `sql ${sql.length} ${createHash("sha256").update(sql).digest("hex")}`;
+	for (const [failure, code] of [
+		["ordinary", ""],
+		["split", ""],
+		["agent-unknown", "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED"],
+		["agent-legacy", "DEPLOY_ROLLBACK_AGENT_CHECK_FAILED"],
+		["approval", "DEPLOY_ROLLBACK_APPROVAL_CHANGED"],
+		["agent-kube-edited", "DEPLOY_ROLLBACK_PRODUCTION_KUBECONFIG_UNVERIFIED"],
+		["agent-kube-replaced", "DEPLOY_ROLLBACK_PRODUCTION_KUBECONFIG_UNVERIFIED"],
+		["agent-source-replaced", "DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED"],
+		["agent-sql-edited", "DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED"],
+		["agent-joint-source", "DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED"],
+		[
+			"agent-material-replaced",
+			"DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED",
+		],
+		["agent-current-failed", "DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED"],
+		["agent-target-failed", "DEPLOY_ROLLBACK_TARGET_STATUS_INVALID"],
+		["agent-target-lost", "DEPLOY_ROLLBACK_TARGET_NOT_RETAINED"],
+	]) {
+		await t.test(failure, (tt) => {
+			const split = failure === "split";
+			const history = split ? dedicatedHistory : "agent-infra";
+			const h = harness({ helmHistoryNamespace: history, logStorage: true });
+			tt.after(h.cleanup);
+			const root = join(h.root, "fixture/agent-infra");
+			writeFileSync(
+				join(root, ".secrets/prod/material/platform-database-url"),
+				`${rollbackDatabaseUrl}\n`,
+				{ mode: 0o600 },
+			);
+			writeFileSync(
+				join(root, "values-generic-chart-prod.yaml"),
+				JSON.stringify({ postgres: { adminUser: "fixture_admin" } }),
+			);
+			const request = {
+				DEPLOY_COMMAND: "rollback",
+				DEPLOY_REVISION: "111",
+				PLANNED_HELM_COMMIT: helmSha,
+				EXPECT_HISTORY_NAMESPACE: history,
+				TEST_ROLLBACK_MANAGED_AGENT: "1",
+			};
+			const legacy = failure === "agent-legacy";
+			assert.equal(
+				h.run("plan", {
+					...request,
+					...(legacy && { ROLLBACK_CASE: failure }),
+				}),
+				Number(legacy),
+				h.receipt().error,
+			);
+			assert.deepEqual(h.rollbackEvents(), ["network", "rollback-check"]);
+			assert.deepEqual(
+				h.rollbackAgentTransport(),
+				legacy ? ["values-111"] : ["values-111", "values-112"],
+			);
+			if (legacy) {
+				assert.deepEqual(h.receipt().steps.at(-1).errorCodes, [
+					code,
+					"SINGLE_AGENT_RELEASE_LEGACY_BINDING",
+				]);
+				assert.doesNotMatch(h.output(), /^apply=/mu);
+				return;
+			}
+			const planned = h.output().match(/^release_identity=(.+)$/mu)[1];
+			const apply = h.run("apply", {
+				...request,
+				ROLLBACK_CASE: failure,
+				PLANNED_RELEASE: planned,
+				APPROVAL_RESULT: "success",
+			});
+			assert.equal(
+				apply,
+				Number(Boolean(code)),
+				`${h.receipt().error}\n${JSON.stringify(h.receipt().steps)}`,
+			);
+			const events = h.rollbackEvents();
+			assert.deepEqual(events.slice(0, 5), [
+				"network",
+				"rollback-check",
+				"network",
+				"rollback-check",
+				"approval 112",
+			]);
+			assert.ok(!events.includes("old-single-agent"));
+			const wrote = !code || failure === "agent-unknown";
+			assert.deepEqual(
+				h.rollbackAgentTransport().filter((row) => row.startsWith("sql ")),
+				wrote ? [sqlEvidence] : [],
+			);
+			assert.equal(
+				events.filter((event) => event === "revoke").length,
+				Number(wrote),
+			);
+			if (wrote)
+				assert.ok(events.indexOf("revoke") > events.indexOf("approval 112"));
+			if (!code) {
+				assert.deepEqual(events.slice(5), [
+					"rollback",
+					"revoke",
+					"helm-write",
+					"helm-test",
+				]);
+				assert.equal(h.receipt().revisionAfter, 113);
+			} else {
+				const step = h.receipt().steps.find(({ name }) => name === "rollback");
+				assert.ok(step.errorCodes.includes(code), JSON.stringify(step));
+				assert.deepEqual(
+					events.filter((event) => event.startsWith("helm-")),
+					[],
+				);
+				assert.equal(
+					h.receipt().revisionAfter,
+					failure.startsWith("agent-kube-") ? undefined : 112,
+				);
+				if (failure.startsWith("agent-") && failure !== "agent-unknown")
+					assert.ok(events.includes(failure));
+			}
+			const log = readFileSync(
+				join(h.env().RUNNER_TEMP, "deploy-executor/output.log"),
+				"utf8",
+			);
+			assert.doesNotMatch(
+				statusPublicOutput(h) + log,
+				/rollback-agent-private|synthetic-rollback-password|fixture_admin|release_record=null/u,
+			);
+		});
+	}
 });
 
 function sessionHistorySnapshot(
