@@ -2522,6 +2522,45 @@ export class RuntimeHost {
 		);
 	}
 
+	/** Wait on the original Worker event ACK before yielding a Connection tool result. */
+	async awaitPaseoConnectionEventAck(
+		reference: RuntimeOriginalExecutionRef & { nativeSessionRef: string },
+		cursor: string,
+		originalSignal: AbortSignal,
+	) {
+		this.trustedHost();
+		if (!this.v4 || !reference.nativeSessionRef) runtimeAuthorizationDenied();
+		const original = { ...reference };
+		const readNow = this.options.grantValidationV2?.now ?? Date.now;
+		const signal = AbortSignal.any([
+			originalSignal,
+			this.lifetime.signal,
+			AbortSignal.timeout(15_000),
+		]);
+		const name = `event-ack:${original.executionId}`;
+		for (;;) {
+			signal.throwIfAborted();
+			const check = new AbortController();
+			const changed = once(this.authorityChanges, name, {
+				signal: AbortSignal.any([signal, check.signal]),
+			});
+			void changed.catch(() => {});
+			try {
+				const acknowledged =
+					await this.options.store.hasOriginalExecutionEventAck(
+						original,
+						cursor,
+						readNow,
+					);
+				signal.throwIfAborted();
+				if (acknowledged) return;
+				await changed;
+			} finally {
+				check.abort();
+			}
+		}
+	}
+
 	async acknowledgeEventsV4(
 		value: RuntimeEventAckRequestV4,
 		verification: unknown,
@@ -2547,6 +2586,7 @@ export class RuntimeHost {
 					request.confirmedCursor,
 					this.options.grantValidationV2?.now ?? Date.now,
 				);
+				this.authorityChanges.emit(`event-ack:${request.executionId}`);
 				await this.eventAuthorityV4(request, verification);
 				await this.options.driver.acknowledgeEvents?.(
 					session.nativeSessionRef ??

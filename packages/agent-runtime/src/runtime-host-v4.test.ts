@@ -4039,3 +4039,86 @@ it.each([
 		);
 	},
 );
+
+it("releases a Connection result only after its original V4 event ACK commits", async () => {
+	const f = await setup();
+	const accepted = await f.host.submitTurnV4(f.transport);
+	const { businessRequest } = f.transport;
+
+	const cursor = "tool-result-cursor";
+	vi.spyOn(f.driver as RuntimeDriver, "replayEvents").mockResolvedValueOnce([
+		{
+			schemaVersion: 2,
+			type: "operation",
+			adapterEventKey: "tool-result-event",
+			executionId: businessRequest.executionId,
+			occurredAt: new Date(now).toISOString(),
+			cursor,
+			payload: {
+				kind: "tool",
+				toolId: "read_summary",
+				operationRef: "tool-operation",
+				attemptRef: "tool-attempt",
+				phase: "completed",
+			},
+		},
+	]);
+	const read = await event(businessRequest, accepted.hostSessionRef);
+	const replay = await f.host.readEventsV4(
+		RuntimeEventReadRequestV4Schema.parse(read.request),
+		read.verification,
+	);
+	expect(replay.events[0]).toMatchObject({ cursor, type: "operation" });
+	const nativeSessionRef = f.store.nativeSessionRef(accepted.hostSessionRef);
+	if (!nativeSessionRef) throw new Error("Original binding missing");
+	const original = {
+		agentId: businessRequest.agentId,
+		conversationId: businessRequest.conversationId,
+		sessionGeneration: businessRequest.sessionGeneration,
+		executionId: businessRequest.executionId,
+		nativeSessionRef,
+	};
+	const controller = new AbortController();
+	try {
+		await expect(
+			f.host.awaitPaseoConnectionEventAck(
+				{ ...original, conversationId: "different-conversation" },
+				cursor,
+				controller.signal,
+			),
+		).rejects.toThrow();
+		const recorded = Promise.withResolvers<void>();
+		const commit = Promise.withResolvers<void>();
+		const realAck = f.store.acknowledgeCursor.bind(f.store);
+		vi.spyOn(f.store, "acknowledgeCursor").mockImplementationOnce(
+			async (...args) => {
+				recorded.resolve();
+				await commit.promise;
+				await realAck(...args);
+			},
+		);
+		let released = false;
+		const waits = f.host
+			.awaitPaseoConnectionEventAck(original, cursor, controller.signal)
+			.then(() => {
+				released = true;
+			});
+		void waits.catch(() => {});
+		const ack = await event(businessRequest, accepted.hostSessionRef, cursor);
+		const acknowledged = f.host.acknowledgeEventsV4(
+			RuntimeEventAckRequestV4Schema.parse(ack.request),
+			ack.verification,
+		);
+		await recorded.promise;
+		expect(released).toBe(false);
+		commit.resolve();
+		await acknowledged;
+		await waits;
+		expect(released).toBe(true);
+		await expect(
+			f.host.awaitPaseoConnectionEventAck(original, cursor, controller.signal),
+		).resolves.toBeUndefined();
+	} finally {
+		controller.abort();
+	}
+});
