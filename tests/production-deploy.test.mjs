@@ -8246,6 +8246,7 @@ test("#4975 the receipt reports deployment repository entries outside the agent-
 		"agent-infra/runners/install.mjs",
 		"agent-infra/scripts/deployment-release.mjs",
 		"agent-infra/scripts/render-evaluation.mjs",
+		"agent-infra/scripts/standard-template-registry-gate.mjs",
 		"agent-infra/scripts/template-preflight.mjs",
 		"agent-infra/templates/",
 	];
@@ -17373,6 +17374,7 @@ test("#5045 production Plan passes the public selected render to cache and prefl
 	);
 	const privateRoot = configureSelectedProductionRender(h);
 	const rendered = join(h.root, "selected-registry-manifest");
+	const registryDrifts = join(h.root, "selected-registry-drifts");
 	const deploy = join(privateRoot, "deploy.sh");
 	const original = readFileSync(deploy, "utf8");
 	for (const entry of [
@@ -17448,14 +17450,14 @@ fi`,
 		join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
 		registryAdapter(
 			`
-		const root = new URL("../", import.meta.url);
+		const deploymentDirectory = new URL("../", import.meta.url);
 		const fixture = process.env.TEST_5045_PREFLIGHT_DRIFT;
 		if (fixture === "generic") {
-			writeFileSync(new URL("values-generic-chart-prod.yaml", root), JSON.stringify({ replicas: { api: 3 } }));
+			writeFileSync(new URL("values-generic-chart-prod.yaml", deploymentDirectory), JSON.stringify({ replicas: { api: 3 } }));
 		}
 		if (fixture === "generic-link") {
-			const original = new URL("values-generic-chart-prod.yaml", root);
-			writeFileSync(new URL("fixture-replacement.yaml", root), JSON.stringify({ replicas: { api: 4 } }));
+			const original = new URL("values-generic-chart-prod.yaml", deploymentDirectory);
+			writeFileSync(new URL("fixture-replacement.yaml", deploymentDirectory), JSON.stringify({ replicas: { api: 4 } }));
 			unlinkSync(original);
 			symlinkSync("fixture-replacement.yaml", original);
 		}
@@ -17465,8 +17467,9 @@ fi`,
 			writeFileSync(overlayFile, JSON.stringify({ ...overlay, replicas: { api: 3 } }));
 		}
 		if (fixture === "binding") {
-			appendFileSync(new URL(".secrets/prod/release-config/${defaultSourceSha}/image-bindings.json", root), String.fromCharCode(10));
+			appendFileSync(new URL(".secrets/prod/release-config/${defaultSourceSha}/image-bindings.json", deploymentDirectory), String.fromCharCode(10));
 		}
+		if (fixture) appendFileSync(${JSON.stringify(registryDrifts)}, fixture + "\\n");
 		copyFileSync(process.argv[5], ${JSON.stringify(rendered)});
 	`,
 			'import { appendFileSync, copyFileSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";',
@@ -17494,7 +17497,8 @@ fi`,
 	assert.equal(h.run("plan", { ...injected, TEST_RENDER_CHART_DRIFT: "1" }), 1);
 	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_APP_CHANGED:/u);
 	assert.deepEqual(h.executorCalls(), []);
-	for (const drift of ["generic", "overlay", "binding", "generic-link"]) {
+	const expectedDrifts = ["generic", "overlay", "binding", "generic-link"];
+	for (const drift of expectedDrifts) {
 		assert.equal(
 			h.run("plan", { ...injected, TEST_5045_PREFLIGHT_DRIFT: drift }),
 			1,
@@ -17504,6 +17508,7 @@ fi`,
 			/^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u,
 		);
 		assert.deepEqual(h.executorCalls(), []);
+		assert.doesNotMatch(h.output(), /^apply=/mu);
 		if (drift === "generic-link") {
 			rmSync(
 				join(
@@ -17514,6 +17519,10 @@ fi`,
 			);
 		}
 	}
+	assert.deepEqual(
+		readFileSync(registryDrifts, "utf8").trimEnd().split("\n"),
+		expectedDrifts,
+	);
 	// A selected render must reach the Registry gate, then pass only executor-owned files.
 	assert.equal(
 		h.run("plan", injected),
