@@ -115,6 +115,16 @@ import {
 const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
 );
+const registryEntry = "deploy/ack/production-template-registry.ts";
+const registrySources = [
+	registryEntry,
+	"deploy/ack/production-preflight-source.ts",
+	"deploy/ack/app-executor.ts",
+];
+const registryValidator = "deploy/ack/standard-template-registry-preflight.ts";
+function registryAdapter(body = "", imports = "") {
+	return `${imports}\nif (import.meta.main) process.exit(97);\nexport function registryAdmissionInputs(root, env) {\n${body}\n}`;
+}
 const helmSha = "a".repeat(40);
 const baselineDigest = (files) =>
 	createHash("sha256")
@@ -882,7 +892,7 @@ function harness({
 	const sourceSha = selectedRelease?.source.sha ?? defaultSourceSha;
 	const selectedVersion = selectedRelease?.version ?? "v1.2.3";
 	const publish = () => publicationRun(selectedRelease);
-	const root = mkdtempSync(join(tmpdir(), "production-deploy-"));
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "production-deploy-")));
 	const bin = join(root, "bin");
 	const temp = join(root, "temp");
 	const fixture = join(root, "fixture");
@@ -992,6 +1002,24 @@ const args = process.argv.slice(2);
 		verifier,
 		join(workspace, "deploy/ack/template-preflight-verify.ts"),
 	);
+	const pinnedRegistry = join(root, "production-template-registry.ts");
+	copyFileSync(
+		join(dirname(deployScript), "production-template-registry.ts"),
+		pinnedRegistry,
+	);
+	for (const path of registrySources)
+		copyFileSync(
+			fileURLToPath(new URL(`../${path}`, import.meta.url)),
+			join(workspace, path),
+		);
+	writeFileSync(
+		join(workspace, registryValidator),
+		"// unconfigured fixture\n",
+	);
+	copyFileSync(
+		join(workspace, registryValidator),
+		join(root, "registry-validator.ts"),
+	);
 	const liveClusterUid = adoptionReadback
 		? "22222222-2222-4222-8222-222222222222"
 		: "test-cluster";
@@ -1023,6 +1051,10 @@ const args = process.argv.slice(2);
 		writeFileSync(
 			join(fixture, "agent-infra/scripts/deployment-release.mjs"),
 			"export const fixture=true;",
+		);
+		writeFileSync(
+			join(fixture, "agent-infra/scripts/standard-template-registry-gate.mjs"),
+			registryAdapter(),
 		);
 	}
 	const baseline = join(fixture, "agent-infra/.secrets/prod");
@@ -1558,7 +1590,12 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 		for (const file of readdirSync(dirname(deployScript)).filter((file) =>
 			file.endsWith(".ts"),
 		)) {
-			if (file === "template-preflight-verify.ts") continue;
+			if (
+				file === "template-preflight-verify.ts" ||
+				registryValidator.endsWith(`/${file}`) ||
+				registrySources.some((path) => path.endsWith(`/${file}`))
+			)
+				continue;
 			const original = join(dirname(deployScript), file);
 			if (
 				[
@@ -1622,7 +1659,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 				"deployment-release":
 					"export const helmHistoryNamespace = lane => lane.namespace;",
 				"render-values": 'console.log("{}");',
-				"standard-template-registry-gate": "",
+				"standard-template-registry-gate": registryAdapter(),
 				"image-registry": `import {writeFileSync} from "node:fs"; writeFileSync(process.env.AGENT_INFRA_IMAGE_CHECK_OUTPUT, ${JSON.stringify(JSON.stringify(imageCheck(missingImage)))});`,
 			}))
 				writeFileSync(join(lane, "scripts", `${name}.mjs`), source);
@@ -1635,6 +1672,9 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 	cpSync(join(dirname(executable), "chart"), join(appAck, "chart"), {
 		recursive: true,
 	});
+	writeFileSync(join(appFixture, "package.json"), '{"type":"module"}');
+	mkdirSync(join(appFixture, "node_modules"));
+	symlinkSync(yamlPackage, join(appFixture, "node_modules/yaml"));
 	const appChart = join(appAck, "chart", "Chart.yaml");
 	if (appSource.productionRenderer) {
 		writeFileSync(
@@ -2635,6 +2675,16 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
+if [[ "$PWD" == */executor-source && " $* " == *' install '* && "$*" == *'--filter @agent-infra/image-registry' ]]; then
+  if [[ "$TEST_REGISTRY_CASE" == evidence ]]; then
+    cp "$RUNNER_TEMP/executor-commit.json" "$RUNNER_TEMP/replacement.json" && mv "$RUNNER_TEMP/replacement.json" "$RUNNER_TEMP/executor-commit.json"
+  fi
+  if [[ "$TEST_REGISTRY_CASE" != missing-dependencies ]]; then
+    mkdir -p node_modules packages/image-registry
+    ln -sfn ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("typescript/package.json"))))} node_modules/typescript
+    ln -sfn ${JSON.stringify(fileURLToPath(new URL("../packages/image-registry/node_modules", import.meta.url)))} packages/image-registry/node_modules
+  fi
+fi
 if [[ "$PWD" == */executor-source && " $* " == *" --filter agent-infra "* && " $* " == *" install "* ]] &&
    [[ "$*" == "--filter agent-infra install --frozen-lockfile --ignore-scripts" || -f node_modules/yaml/package.json ]]; then
   if [[ ! -d node_modules/yaml/dist ]]; then
@@ -2770,7 +2820,25 @@ case "$1" in
     fi
     if [[ "\${MAIN_MOVES_AFTER_CLONE:-}" == 1 ]]; then
       current_main > ${JSON.stringify(join(root, "helm-head"))}; touch ${JSON.stringify(join(root, "main-moved"))}; fi ;;
-  --no-replace-objects) case "$4" in
+  --no-replace-objects) if [[ "$2" == --no-optional-locks ]]; then
+        case "\${9} \${10}" in
+          'rev-parse --show-toplevel') printf '%s\\n' "$4" ;;
+          'rev-parse --verify')
+            if [[ "$4" == ${JSON.stringify(workspace)} ]]; then
+              if [[ "\${11}" == 'HEAD^{tree}' ]]; then echo '${executorTree}';
+              elif [[ -f ${JSON.stringify(join(root, "registry-head"))} ]]; then cat ${JSON.stringify(join(root, "registry-head"))}; else exit 1; fi
+            else echo '${sourceSha}'; fi ;;
+          'symbolic-ref --quiet') printf '%s\\n' refs/heads/main ;;
+          'for-each-ref '|"diff-index --cached"|"diff-files --name-only"|"ls-files --others") ;;
+          'ls-files -v')
+            if [[ "$4" == ${JSON.stringify(workspace)} ]]; then
+              printf 'H ${registryEntry}\\0H ${registryValidator}\\0';
+            else printf 'H package.json\\0'; fi ;;
+          *) exit 5 ;;
+        esac
+        exit $?
+      fi
+      case "$4" in
         rev-parse) if [[ "$5" == HEAD ]]; then
           if [[ "$3" == *source ]]; then echo ${sourceSha}; else current_main; fi
         else echo ${executorTree}; fi ;;
@@ -2780,7 +2848,7 @@ case "$1" in
         diff-files) [[ "$3" == "$GITHUB_WORKSPACE" ]] || exit 5 ;;
         ls-files)
           [[ "$3" == "$GITHUB_WORKSPACE" && "$5 $6" == "-v -z" ]] || exit 5
-          printf 'H deploy/ack/template-preflight-verify.ts\\0' ;;
+          printf 'H deploy/ack/template-preflight-verify.ts\\0H ${registryEntry}\\0' ;;
         write-tree)
           [[ "$3" == "$GITHUB_WORKSPACE" ]] || exit 5
           if [[ -f ${JSON.stringify(join(temp, "executor-index-changed"))} ]]; then echo ${"a".repeat(40)}; else echo ${executorTree}; fi ;;
@@ -2789,13 +2857,19 @@ case "$1" in
                 case "$5" in
                   "${executorTree}:deploy/ack/template-preflight-verify.ts")
                     cat ${JSON.stringify(verifier)}; exit $? ;;
+                  "${executorTree}:${registryEntry}")
+                    cat ${JSON.stringify(pinnedRegistry)}; exit $? ;;
+                  "${executorTree}:${registryValidator}")
+                    cat ${JSON.stringify(join(root, "registry-validator.ts"))}; exit $? ;;
                   "${executorTree}:deploy/ack/prewarm-rollout-caches.ts")
                     cat ${JSON.stringify(join(dirname(executable), "prewarm-rollout-caches.ts"))}; exit $? ;;
                   "${executorTree}:deploy/ack/operator/single-agent-release-compat.sql"|"${"a".repeat(40)}:deploy/ack/operator/single-agent-release-compat.sql")
                     cat ${JSON.stringify(join(dirname(executable), "operator/single-agent-release-compat.sql"))}; exit $? ;;
                 esac
               fi
-              if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ) ]]; then
+              if [[ "$3" == */helm && ( "$5" == *:agent-infra/values-prod.yaml || "$5" == *:agent-infra/values-generic-chart-prod.yaml ||
+                    "$5" == *:agent-infra/scripts/standard-template-registry-gate.mjs || "$5" == *:agent-infra/scripts/deployment-release.mjs ||
+                    "$5" == *:agent-infra/scripts/image-registry.mjs ) ]]; then
                 cat ${JSON.stringify(fixture)}/"\${5#*:}"
                 exit 0
               fi
@@ -2842,6 +2916,14 @@ esac`,
 		GITHUB_SHA: executorSha,
 		GITHUB_REF: "refs/heads/main",
 		GITHUB_WORKSPACE: workspace,
+		...((appSource.productionRenderer || formalHelm) && {
+			GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+			GITHUB_REF_PROTECTED: "true",
+			GITHUB_EVENT_NAME: "workflow_dispatch",
+			GITHUB_WORKFLOW_REF:
+				"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+			GITHUB_WORKFLOW_SHA: extra?.GITHUB_SHA ?? executorSha,
+		}),
 		GITHUB_RUN_ID: "42",
 		GITHUB_RUN_ATTEMPT: "1",
 		GITHUB_OUTPUT: join(root, "output"),
@@ -15342,11 +15424,14 @@ fi`,
 const event = value => appendFileSync(${JSON.stringify(events)}, value + "\\n");`;
 		writeFileSync(
 			join(scripts, "standard-template-registry-gate.mjs"),
-			`${trace}
-if (process.argv[3].endsWith("/rendered.yaml")) {
+			registryAdapter(
+				`
+if (process.argv[5].endsWith("/rendered.yaml")) {
   if (process.env.ACTIONS_RUNTIME_TOKEN || process.env.ACTIONS_RUNTIME_URL || process.env.ACTIONS_RESULTS_URL) process.exit(6);
   event("registry admission");
 }`,
+				trace,
+			),
 		);
 		writeFileSync(
 			join(scripts, "template-placement.mjs"),
@@ -15777,7 +15862,7 @@ if [[ "$2" == gate || "$2" == diff || "$2" == deploy ]]; then exit 95; fi
 		);
 		writeFileSync(
 			join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
-			"",
+			registryAdapter(),
 		);
 		const scoped = join(h.baseline, "release-config", defaultSourceSha, "api");
 		mkdirSync(scoped, { recursive: true });
@@ -15924,6 +16009,255 @@ function addFixtureRegistrySecret(h, privateRoot) {
 	writeFileSync(secretsFile, JSON.stringify(secrets));
 	writeFileSync(join(h.baseline, "material/fixture-pull.json"), '{"auths":{}}');
 }
+
+test("#5069 production Registry admits both complete manifests from the protected dispatch", async (t) => {
+	for (const scenario of [
+		"archive",
+		"checkout",
+		"dispatch-tool",
+		"evidence",
+		"missing-dependencies",
+		"malformed-tail",
+		"wrong-binding",
+	]) {
+		await t.test(scenario, (check) => {
+			const h = harness({
+				liveVersion: "v1.2.3",
+				appSource: { productionRenderer: true },
+				logStorage: true,
+			});
+			check.after(h.cleanup);
+			const privateRoot = configureSelectedProductionRender(h);
+			const observed = stubSelectedProductionReads(h, privateRoot);
+			const scoped = join(
+				h.baseline,
+				"release-config",
+				defaultSourceSha,
+				"api",
+			);
+			mkdirSync(scoped, { recursive: true });
+			writeFileSync(join(scoped, "template-validation-codex.json"), "{}");
+			const deploy = join(privateRoot, "deploy.sh");
+			writeFileSync(
+				deploy,
+				readFileSync(deploy, "utf8").replace(
+					"#!/usr/bin/env bash\n",
+					"#!/usr/bin/env bash\n# agent-infra-production-values-contract: 1 verified-copy\n",
+				),
+			);
+			const { GITHUB_WORKSPACE: workspace, RUNNER_TEMP: temp } = h.env();
+			const trace = join(h.root, "registry-entries");
+			const rendered = join(h.root, "registry-rendered");
+			mkdirSync(rendered);
+			const namespace = "agent-infra";
+			const prefix = "registry.fixture.invalid";
+			const settings = {
+				endpoint: `https://${prefix}`,
+				imageReferencePrefix: prefix,
+				repositories: ["codex", "claude", "opencode", "pi"].map(
+					(id) => `team/${id}`,
+				),
+				authentication: {
+					realm: `https://${prefix}/token`,
+					service: "fixture",
+				},
+				credentialsSecretRef: {
+					name: "fixture-standard-template",
+					key: "credentials.json",
+				},
+			};
+			const bindings = settings.repositories
+				.map((path, i) => ({
+					templateId: path.split("/")[1],
+					imageRepository: `${prefix}/${path}`,
+					imageDigest: `sha256:${String(i + 1).repeat(64)}`,
+				}))
+				.map((binding) => ({
+					...binding,
+					imageReference: `${binding.imageRepository}@${binding.imageDigest}`,
+				}));
+			const currentTemplates = Object.fromEntries(
+				bindings.map((binding) => [
+					binding.templateId,
+					{ repository: binding.imageRepository, digest: binding.imageDigest },
+				]),
+			);
+			const registry = {
+				endpoint: settings.endpoint,
+				imageReferencePrefix: prefix,
+			};
+			const overlay = join(h.root, "registry-overlay.json");
+			writeFileSync(
+				overlay,
+				JSON.stringify({
+					standardTemplateRegistry: settings,
+					configuration: {
+						enabled: true,
+						api: {
+							"configuration.mjs": Buffer.from(
+								`export const apiInput = ${JSON.stringify({ registry, templates: bindings })};`,
+							).toString("base64"),
+						},
+						worker: {
+							"configuration.mjs": Buffer.from(
+								`export const workloadInput = ${JSON.stringify({
+									registry,
+									templateModelBindings: bindings,
+									policy: { imagePullSecretName: "fixture-pull" },
+								})};`,
+							).toString("base64"),
+						},
+					},
+				}),
+			);
+			for (const file of [
+				registryValidator,
+				"deploy/ack/configuration-binding-guard.ts",
+				"packages/image-registry/src/deployment.ts",
+				"packages/image-registry/src/oci-image-registry.ts",
+			]) {
+				mkdirSync(dirname(join(workspace, file)), { recursive: true });
+				copyFileSync(
+					fileURLToPath(new URL(`../${file}`, import.meta.url)),
+					join(workspace, file),
+				);
+			}
+			copyFileSync(
+				join(workspace, registryValidator),
+				join(h.root, "registry-validator.ts"),
+			);
+			writeFileSync(
+				join(h.root, "app-source-fixture", registryValidator),
+				'throw new Error("WRONG_APP_REGISTRY_GATE");',
+			);
+			const root = join(temp, "deploy-executor/helm/agent-infra");
+			const kubeconfig = join(temp, "deploy-executor/kubeconfig");
+			writeFileSync(
+				join(privateRoot, "scripts/deployment-release.mjs"),
+				`export function deploymentTools(env, sha) {
+  if (env !== "prod" || sha !== ${JSON.stringify(sourceSha)}) throw new Error("unexpected selection");
+  return { worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha: sha };
+}`,
+			);
+			writeFileSync(
+				join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
+				registryAdapter(
+					`
+  const args = process.argv.slice(2);
+  if (args.length !== 5 || args[0] !== "--deployment-root" || args[1] !== root || root !== ${JSON.stringify(root)} ||
+    args[2] !== env || env !== "prod" ||
+    args[4] !== ${JSON.stringify(kubeconfig)} || (statSync(args[3]).mode & 0o777) !== 0o600 ||
+    process.env.ACTIONS_RUNTIME_TOKEN || process.env.ACTIONS_RUNTIME_URL || process.env.ACTIONS_RESULTS_URL) throw new Error("fixture arguments");
+  const digest = createHash("sha256").update(readFileSync(args[3])).digest("hex");
+  const observed = readdirSync(${JSON.stringify(rendered)}).some(file =>
+    createHash("sha256").update(readFileSync(join(${JSON.stringify(rendered)}, file))).digest("hex") === digest);
+  if (!observed) throw new Error("manifest was changed");
+  appendFileSync(${JSON.stringify(trace)}, JSON.stringify([args[3].split("/").at(-1), digest]) + "\\n");
+  return ${JSON.stringify({
+		lane: { namespace, source: { sha: sourceSha } },
+		imagePullSecretName: "fixture-pull",
+		binding:
+			scenario === "wrong-binding"
+				? {
+						...settings,
+						authentication: { ...settings.authentication, service: "other" },
+					}
+				: settings,
+		currentTemplates,
+		retainedTemplates: [],
+		requiredRetainedTemplates: [],
+	})};
+`,
+					`import { createHash } from "node:crypto";
+import { appendFileSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";`,
+				),
+			);
+			observed.inject(
+				"kubectl",
+				`
+if [[ "$*" == *'get secret fixture-standard-template'* ]]; then
+  [[ "$1 $2 $3 $4" == "--kubeconfig $KUBECONFIG -n agent-infra" ]] || exit 97
+  echo credentials.json; exit 0
+fi`,
+			);
+			const helm = execFileSync("/bin/sh", ["-c", "command -v helm"], {
+				encoding: "utf8",
+			}).trim();
+			observed.inject(
+				"helm",
+				`
+if [[ "$1" == template ]]; then
+  file=$(mktemp ${JSON.stringify(join(rendered, "template.XXXXXX"))}) || exit $?
+  ${JSON.stringify(helm)} "$@" -f ${JSON.stringify(overlay)} > "$file" || exit $?
+  if [[ "$TEST_REGISTRY_CASE" == malformed-tail ]]; then printf '\\n---\\nbroken: [unclosed\\n' >> "$file"; fi
+  cat "$file"; exit $?
+fi`,
+			);
+			if (scenario === "checkout")
+				writeFileSync(join(h.root, "registry-head"), `${executorSha}\n`);
+			if (scenario === "dispatch-tool")
+				writeFileSync(
+					join(workspace, registryEntry),
+					'throw new Error("WRONG_DISPATCH_REGISTRY_GATE");',
+				);
+			const success = scenario === "archive" || scenario === "checkout";
+			assert.equal(
+				h.run("plan", {
+					DEPLOY_COMMAND: "deploy",
+					TEST_REGISTRY_CASE: scenario,
+				}),
+				success ? 0 : 1,
+				`${h.receipt().error ?? ""}\n${h.stderr()}`,
+			);
+			const entries = existsSync(trace)
+				? readFileSync(trace, "utf8").trimEnd().split("\n").map(JSON.parse)
+				: [];
+			if (success) {
+				assert.ok(entries.some(([name]) => name === "manifest.yaml"));
+				assert.ok(entries.some(([name]) => name === "rendered.yaml"));
+				assert.equal(
+					h
+						.toolCalls()
+						.split("\n")
+						.filter((line) =>
+							line.endsWith("--filter @agent-infra/image-registry"),
+						).length,
+					1,
+				);
+				assert.match(
+					h.toolCalls(),
+					/^pnpm --filter @agent-infra\/contracts run build$/mu,
+				);
+			} else if (scenario === "dispatch-tool" || scenario === "evidence") {
+				assert.deepEqual(entries, []);
+				assert.match(h.receipt().error, /^DEPLOY_EXECUTOR_SOURCE_INVALID:/u);
+			} else {
+				assert.deepEqual(
+					entries.map(([name]) => name),
+					["manifest.yaml"],
+				);
+				assert.ok(
+					h
+						.receipt()
+						.steps.some((step) =>
+							step.errorCodes?.includes(
+								scenario === "wrong-binding"
+									? "STANDARD_TEMPLATE_REGISTRY_BINDING_INVALID"
+									: "STANDARD_TEMPLATE_REGISTRY_INPUT_INVALID",
+							),
+						),
+				);
+			}
+			assert.doesNotMatch(
+				statusPublicOutput(h),
+				/WRONG_(?:APP|DISPATCH)_REGISTRY_GATE|registry\.fixture\.invalid/u,
+			);
+			assert.ok(!h.calls().includes("deploy.sh prod deploy"));
+			if (!success) assert.doesNotMatch(h.output(), /^apply=/mu);
+		});
+	}
+});
 
 function stubSelectedProductionWrite(h, privateRoot, observed) {
 	const events = JSON.stringify(join(h.root, "ordinary-read-events"));
@@ -16222,7 +16556,7 @@ test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Veri
 				);
 				writeFileSync(
 					join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
-					"",
+					registryAdapter(),
 				);
 				const selected = join(
 					h.baseline,
@@ -16704,8 +17038,10 @@ function observe(stage, manifest = candidate) {
 `;
 	writeFileSync(
 		join(scripts, "standard-template-registry-gate.mjs"),
-		`${instrumentation}
-observe("template registry", probeArgs[1]);`,
+		registryAdapter(
+			'observe("template registry", process.argv[5]);',
+			instrumentation,
+		),
 	);
 	prepend(
 		"image-registry.mjs",
@@ -16991,8 +17327,8 @@ fi`,
 
 	writeFileSync(
 		join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
-		`
-		import { appendFileSync, copyFileSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+		registryAdapter(
+			`
 		const root = new URL("../", import.meta.url);
 		const fixture = process.env.TEST_5045_PREFLIGHT_DRIFT;
 		if (fixture === "generic") {
@@ -17012,8 +17348,10 @@ fi`,
 		if (fixture === "binding") {
 			appendFileSync(new URL(".secrets/prod/release-config/${defaultSourceSha}/image-bindings.json", root), String.fromCharCode(10));
 		}
-		copyFileSync(process.argv[3], ${JSON.stringify(rendered)});
+		copyFileSync(process.argv[5], ${JSON.stringify(rendered)});
 	`,
+			'import { appendFileSync, copyFileSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";',
+		),
 	);
 	const injected = {
 		DEPLOY_COMMAND: "deploy",
@@ -17218,7 +17556,7 @@ test("#5045 production Apply admits only the baseline's verified alias materiali
 			});
 			writeFileSync(
 				join(privateRoot, "scripts/standard-template-registry-gate.mjs"),
-				"// isolated Registry fixture\n",
+				registryAdapter(),
 			);
 			const deployment = join(privateRoot, "deploy.sh");
 			writeFileSync(

@@ -113,8 +113,8 @@ template、适用的 placement 校验和镜像校验。
 `--install`，分址指定 Helm 历史位置并传入 `workloadNamespace`。插件退出 0 或 2 时取变更摘要，其他退出码为失败。
 公开回执只记录摘要、镜像检查结果和错误码，原始 Helm 输出进受保护日志。
 
-该路径仍调用锁定的部署仓库中的 `template-placement.mjs`、`standard-template-registry-gate.mjs` 和
-`image-registry.mjs`。标准模板 Registry 准入和缓存容量匹配沿用已校验 App 源。
+该路径仍调用锁定的部署仓库中的 `template-placement.mjs` 和 `image-registry.mjs`。标准模板 Registry 准入由
+[受保护派单命令](PRODUCTION-TEMPLATE-REGISTRY.md)对同一完整清单执行，锁定部署提交提供准入输入，已校验 App 提供清单和 YAML 解析。
 
 预检判定未就绪且已经选中正式契约时，派单执行器运行只读 pending gate。该分支同样复查集群 UID、分址历史和安装，
 保护已由 release 服务的生产域名。它使用校验后的四层 values 生成 pending 清单，经既有镜像门禁后检查候选与 Helm 原子恢复
@@ -361,8 +361,8 @@ node --test --test-name-pattern='exact API image reads the signed bytes' tests/p
 和 `helm test`，回读已部署的 Helm values 后复核并激活发布，随后完成单 Agent 发布和外层 Verify。
 写入结果未知时沿失败路径读取 revision，保持审批绑定供后续核对。
 
-本路径仍调用固定部署仓库中的放置、Registry 镜像和准入、容量、网络及批准复查脚本。单 Agent、预热与 Registry Secret
-引导由派单提交执行。标准模板 Registry 准入和容量匹配沿各自原接口使用已校验的 App 源。发布计划、发布传输和普通 Verify
+本路径仍调用固定部署仓库中的放置、镜像、容量匹配、网络及批准复查脚本。标准模板 Registry 准入、单 Agent、预热与 Registry Secret
+引导由派单提交执行。容量匹配继续使用已校验的 App 源。发布计划、发布传输和普通 Verify
 继续使用受保护入口。历史绑定、恢复、基准确认和其他命令沿各自的既有路径执行。
 
 ## 普通部署只读核对
