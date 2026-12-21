@@ -162,19 +162,23 @@ p2 或 p3 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入�
 原发布 runner 在 `preview-inputs` 环境中具名读取 `p3-input-source`，用该来源的 SSH 身份和主机记录查询一次
 `refs/heads/main`。成功只记录 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、run 和 attempt。
 所有结果均跳过归档、目标 Secret 读取、输入投递、镜像和 Apply，也不生成部署制品或回执。成功只证明本次主线引用读取，
-不会更新以前的准备结果或通过正式发布门禁。引用请求沿用 120 秒执行预算，凭据文件随临时目录清理。
+不会更新以前的准备结果或通过正式发布门禁。凭据文件随临时目录清理。
 
-核对与 p3 `prepare-namespace` 共用以下 Git 分类。日志中的 `read=check`、`read=initial`、`read=pre_patch`
-分别表示只读核对、准备初读、准备 patch 前的复核。旧运行缺少这个字段时，无法区分初读与提交前复核。
+核对与 p3 `prepare-namespace` 的主线读取保留 Git 的 120 秒执行预算。每次读取发出一条 Git 查询，
+OpenSSH 只尝试建立一次连接，连接和初始 SSH 握手使用 `ConnectTimeout=30`。名称解析和后续 Git 操作仍受外层预算约束。
+日志中的 `read=check`、`read=initial`、`read=pre_patch` 分别表示只读核对、准备初读和 patch 前复核。
+准备阶段的任一主线读取失败都会终止发布。旧运行缺少 `read` 字段时，无法区分初读与提交前复核。
 
 | 原因 | 排查方向 |
 | --- | --- |
-| `PRIVATE_MAIN_READ_TIMEOUT` | Git 执行预算耗尽。由原发布方检查对应 attempt 的 runner，耗时本身不能确定连接或授权原因。 |
-| `PRIVATE_MAIN_CONNECTION_FAILED` | 确认原 runner 到已登记目标的名称解析和路由。 |
-| `PRIVATE_MAIN_HOST_VERIFICATION_FAILED` | 核对已登记的主机记录与仓库提供方的可信记录。 |
-| `PRIVATE_MAIN_ACCESS_DENIED` | 核对原部署身份在该私有仓库的读取授权。 |
+| `PRIVATE_MAIN_READ_TIMEOUT` | Git 执行预算耗尽，底层所处阶段未知。由原发布方检查对应 attempt 的 runner。 |
+| `PRIVATE_MAIN_CONNECT_TIMEOUT` | OpenSSH 明确报告建立连接超时。由原发布方核对 runner 到已登记目标的网络路径。 |
+| `PRIVATE_MAIN_HANDSHAKE_TIMEOUT` | OpenSSH 明确报告 SSH 版本交换超时。由原发布方确认已登记目标的 SSH 服务响应情况。 |
+| `PRIVATE_MAIN_CONNECTION_FAILED` | OpenSSH 明确报告名称解析或其他连接失败。由原发布方核对名称解析和路由。 |
+| `PRIVATE_MAIN_HOST_VERIFICATION_FAILED` | OpenSSH 报告主机验证失败。由原发布方将已登记的主机记录与仓库提供方的可信记录比对。 |
+| `PRIVATE_MAIN_ACCESS_DENIED` | OpenSSH 或仓库服务报告拒绝访问或仓库不可用。由原发布方核对原部署身份的读取授权和仓库状态。 |
 | `PRIVATE_MAIN_REF_MISSING` / `PRIVATE_MAIN_REF_INVALID` | 由仓库维护方确认主线分支存在并返回单条有效引用。 |
-| `PRIVATE_MAIN_READ_UNKNOWN` | 记录 run、attempt 和查询阶段。现有证据无法判断具体原因。 |
+| `PRIVATE_MAIN_READ_UNKNOWN` | 终态信息不足、阶段不明或证据冲突。由原发布方记录 run、attempt 和读取阶段，按原发布流程接续。 |
 
 ## 空历史失败首装恢复
 
