@@ -98,6 +98,9 @@ jobs:
       image: pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
     timeout-minutes: 15
     permissions: *review-permissions
+    env:
+      # Use the tokenizer data shipped in the pinned container.
+      TIKTOKEN_CACHE_DIR: /app/.venv/lib/python3.14/site-packages/litellm/litellm_core_utils/tokenizers
     steps:
       # The first script step syncs the runner's event file to the job pod before
       # the Kubernetes hook exports files from that pod to the Docker Action.

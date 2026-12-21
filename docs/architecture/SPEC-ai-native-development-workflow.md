@@ -211,6 +211,7 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   显式指定镜像的 `/entrypoint.sh`，因钩子会覆盖镜像默认入口。评审和容器检查都先在 job 容器执行固定步骤，
   让无共享卷的 Kubernetes 钩子同步 runner 生成的事件文件，并检查文件非空，再启动 Docker Action。
   策略校验固定事件、runner group、job 容器、Action、配置和权限，评审凭据只绑定到实际评审的 Action 步骤。
+  隔离评审的 `TIKTOKEN_CACHE_DIR` 固定指向该镜像内的 LiteLLM 分词表目录。更新镜像摘要时一并验证禁网分词加载。
 - 容器检查须先将变量设为 `2`，再由有仓库写权限的真人在受保护的 main 上手动运行同一 workflow。
   该运行使用空权限、不传凭据，在 job 容器检查入口可执行，并在固定摘要的 Action 容器内确认接收到非空事件文件。
   此模式的普通评审继续走托管。真实评审回执和独评仍按 [§9](#9-合并) 核对。
