@@ -36,6 +36,9 @@ function copyDispatch(root) {
 	execFileSync("/usr/bin/tar", ["-xf", "-", "-C", root], { input: archive });
 	// Use the actual working sources while developing the dispatch command and capacity readers.
 	for (const file of [
+		"production-preflight-source.ts",
+		"template-preflight-cache-inputs.ts",
+		"template-preflight-cache-status.ts",
 		"retained-capacity.ts",
 		"retained-sdk-capacity.ts",
 		"retained-sdk-evidence.ts",
@@ -250,6 +253,29 @@ function fixture(
 		join(app, "node_modules"),
 		"dir",
 	);
+	let toolsSha = sourceSha;
+	if (realSdk) {
+		save(join(app, "package.json"), { type: "module" });
+		save(join(app, ".gitignore"), "node_modules\n");
+		const gitApp = (...args) =>
+			execFileSync("/usr/bin/git", ["-C", app, ...args], {
+				encoding: "utf8",
+			}).trim();
+		gitApp("init", "--quiet", "--template=");
+		gitApp("add", "--all");
+		gitApp(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-qm",
+			"selected app",
+		);
+		toolsSha = gitApp("rev-parse", "HEAD");
+	}
 	save(
 		join(deployment, "scripts/deployment-release.mjs"),
 		`import { appendFileSync, readFileSync } from "node:fs";
@@ -270,7 +296,7 @@ function fixture(
 					]),
 			),
 		})});
-		export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha: sourceSha })});
+	export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha })});
 		export const deploymentRelease = () => (${JSON.stringify({
 			source: { sha: sourceSha },
 			manifests: {
@@ -312,7 +338,7 @@ function fixture(
 		`#!/bin/sh
 [ "$1" = "--no-optional-locks" ] && [ "$2" = "-C" ] && [ "$3" = "${app}" ] || exec /usr/bin/git "$@"
 case "$4:$5" in
-	rev-parse:HEAD) echo "${sourceSha}";;
+	rev-parse:HEAD) echo "${toolsSha}";;
 	status:--porcelain) ;;
 	*) echo "$*" >> "${marker}"; exit 3;;
 esac
@@ -818,13 +844,28 @@ test("the real dual-compute command requires its own protected SDK tools and pro
 	assert.equal(helm.status, 0, helm.stderr);
 	f.save(f.rendered, helm.stdout);
 	const args = ["--rendered", f.rendered];
+	f.save(join(f.work, "executor-commit.json"), {
+		sha: sourceSha,
+		tree: { sha: f.executorTree },
+	});
+	const workflow = {
+		RUNNER_TEMP: f.work,
+		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_WORKFLOW_SHA: sourceSha,
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+		AGENT_INFRA_PRODUCTION_PHASE: "plan",
+	};
 	const unavailable = (result) => {
 		assert.equal(result.status, 2, result.stderr);
 		assert.equal(result.stdout, "");
 		assert.equal(result.stderr, "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n");
 	};
 	// The cold reader itself can load without dependencies, but selected SDK planning still needs its own.
-	unavailable(f.spawn(args));
+	unavailable(f.spawn(args, workflow));
 	const modules = join(f.executor, "node_modules");
 	mkdirSync(modules);
 	symlinkSync(
@@ -832,13 +873,13 @@ test("the real dual-compute command requires its own protected SDK tools and pro
 		join(modules, "yaml"),
 		"dir",
 	);
-	unavailable(f.spawn(args));
+	unavailable(f.spawn(args, workflow));
 	symlinkSync(
 		realpathSync(join(repository, "node_modules/typescript")),
 		join(modules, "typescript"),
 		"dir",
 	);
-	const status = f.status(args);
+	const status = f.status(args, workflow);
 	assert.equal(status.protectedToolProtocolVersion, 1);
 	assert.equal(status.codexOnly, true);
 	assert.deepEqual(

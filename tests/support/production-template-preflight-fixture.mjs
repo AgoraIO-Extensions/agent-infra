@@ -254,6 +254,8 @@ export function productionPreflightFixture(
 		historical = false,
 		retained = false,
 		retainedCount = 2,
+		headed = false,
+		capacityDecisions = false,
 	} = {},
 ) {
 	const root = realpathSync(
@@ -276,6 +278,8 @@ export function productionPreflightFixture(
 	const releaseFile = save(join(work, "release.json"), "{}");
 	const proofFile = join(work, "preflight-protection.json");
 	const originalsFile = join(work, "retained-sdk-originals.json");
+	const capacityFile = "deploy/ack/workload-capacity.ts";
+	const decisionTrace = join(root, "capacity-decisions");
 
 	for (const file of [
 		"deploy/ack/template-model-preflight.mjs",
@@ -291,6 +295,21 @@ export function productionPreflightFixture(
 			join(app, file),
 			`export * from ${JSON.stringify(pathToFileURL(join(repository, file)).href)};`,
 		);
+	if (capacityDecisions) {
+		save(
+			join(app, capacityFile),
+			`
+import { appendFileSync } from "node:fs";
+import { validateCapacityBindings as original } from ${JSON.stringify(pathToFileURL(join(repository, capacityFile)).href)};
+export * from ${JSON.stringify(pathToFileURL(join(repository, capacityFile)).href)};
+export function validateCapacityBindings(...args) {
+  appendFileSync(${JSON.stringify(decisionTrace)}, "app\\n");
+  if (process.env.FIXTURE_REJECT_CAPACITY === "app") throw new Error("fixture app rejected");
+  return original(...args);
+}
+`,
+		);
+	}
 	save(join(app, "package.json"), { type: "module" });
 	save(join(app, ".gitignore"), "node_modules\n");
 	symlinkSync(
@@ -310,7 +329,25 @@ export function productionPreflightFixture(
 		join(dispatch, "node_modules"),
 		"dir",
 	);
-	symlinkSync(join(repository, "packages"), join(dispatch, "packages"), "dir");
+	for (const path of ["packages/platform-core/src", "packages/contracts/src"]) {
+		cpSync(join(repository, path), join(dispatch, path), { recursive: true });
+	}
+	if (capacityDecisions) {
+		const file = join(dispatch, capacityFile);
+		const implementation = readFileSync(file, "utf8");
+		assert.match(implementation, /\n\tassert\(Array\.isArray\(requests\)/u);
+		save(
+			file,
+			'import { appendFileSync } from "node:fs";\n' +
+				implementation.replace(
+					"\n\tassert(Array.isArray(requests)",
+					`
+appendFileSync(${JSON.stringify(decisionTrace)}, "dispatch\\n");
+if (process.env.FIXTURE_REJECT_CAPACITY === "dispatch") throw new Error("fixture dispatch rejected");
+assert(Array.isArray(requests)`,
+				),
+		);
+	}
 	save(join(dispatch, "protected-child.mjs"), jobFixture);
 	const preload = save(
 		join(root, "substitute-spawn.mjs"),
@@ -323,11 +360,20 @@ export function productionPreflightFixture(
 		syncBuiltinESMExports();
 	`,
 	);
+	const staged = stageGit(dispatch, headed);
 	const tool = {
-		sourceSha: "e".repeat(40),
-		treeSha: stageGit(dispatch),
+		sourceSha: headed ? staged : "e".repeat(40),
+		treeSha: headed
+			? execFileSync("git", ["-C", dispatch, "rev-parse", "HEAD^{tree}"], {
+					encoding: "utf8",
+				}).trim()
+			: staged,
 		protocolVersion: 1,
 	};
+	const metadataFile = save(join(root, "executor-commit.json"), {
+		sha: tool.sourceSha,
+		tree: { sha: tool.treeSha },
+	});
 	const images = Object.fromEntries(
 		templateIds.map((id, index) => [
 			id,
@@ -623,6 +669,14 @@ export function productionPreflightFixture(
 		PATH: bin + ":" + process.env.PATH,
 		GITHUB_WORKSPACE: dispatch,
 		GITHUB_SHA: tool.sourceSha,
+		GITHUB_WORKFLOW_SHA: tool.sourceSha,
+		GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_WORKFLOW_REF:
+			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
+		RUNNER_TEMP: root,
 		GITHUB_RUN_ID: "401",
 		GITHUB_RUN_ATTEMPT: "2",
 		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tool.treeSha,
@@ -742,6 +796,32 @@ export function productionPreflightFixture(
 		root,
 		run,
 		runAsync,
+		runReadOnly(script, args, override = {}) {
+			return spawnSync(
+				process.execPath,
+				[
+					join(dispatch, "deploy/ack", script),
+					"--deployment-root",
+					deployment,
+					"--env",
+					"prod",
+					"--rendered",
+					renderedFile,
+					...args,
+				],
+				{
+					cwd: dispatch,
+					env: { ...env, ...override },
+					encoding: "utf8",
+					timeout: 90_000,
+				},
+			);
+		},
+		metadataFile,
+		capacityDecisions: () =>
+			existsSync(decisionTrace)
+				? readFileSync(decisionTrace, "utf8").trim().split("\n")
+				: [],
 		readShared: () =>
 			JSON.parse(
 				execFileSync(

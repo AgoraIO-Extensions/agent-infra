@@ -2,10 +2,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join, relative } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { WorkloadResourceConfigurationV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import type { projectProductionMeasurement, readProductionPreflightProtection } from "./production-template-measurement.ts";
-import { parseTemplateModelBindings } from "./retained-capacity.ts";
+import { isProductionPreflightWorkflow, resolveProductionPreflightCapacitySource, verifyProductionPreflightApp } from "./production-preflight-source.ts";
+import type { parseTemplateModelBindings } from "./retained-capacity.ts";
 import type * as Sdk from "./retained-sdk-capacity.ts";
 import { productionPreflightImageInputs } from "./template-preflight-image-inputs.ts";
 import type * as Capacity from "./workload-capacity.ts";
@@ -69,13 +70,15 @@ type Settings = {
 
 export const fail = (code = "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE"): never => { throw new Error(code); };
 const shaPattern = /^[a-f0-9]{40}$/u;
+const toolDrift = "PREFLIGHT_PROTECTED_TOOL_DRIFT";
+const dispatchRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const importFile = <T>(path: string): Promise<T> => import(pathToFileURL(path).href);
 const git = (root: string, ...args: string[]) => execFileSync("git", ["--no-optional-locks", "-C", root, ...args], {
 	encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
 }).trim();
 
 function protectedDispatch(root: string, tree: string, sha: string) {
-	const drift = "PREFLIGHT_PROTECTED_TOOL_DRIFT";
+	const drift = toolDrift;
 	if (!isAbsolute(root) || !shaPattern.test(tree) || !shaPattern.test(sha)) return fail(drift);
 	const canonical = realpathSync(root);
 	const read = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "--no-optional-locks", "-C", canonical,
@@ -99,14 +102,42 @@ function protectedDispatch(root: string, tree: string, sha: string) {
 	};
 }
 
+async function productionCapacityDispatch(required: boolean) {
+	const env = process.env;
+	const workspace = env.GITHUB_WORKSPACE;
+	const localProductionPhase = env.AGENT_INFRA_PRODUCTION_PHASE !== undefined &&
+		(env.GITHUB_WORKFLOW_REF !== undefined || env.GITHUB_WORKFLOW_SHA !== undefined ||
+			(workspace !== undefined && existsSync(workspace) && realpathSync(workspace) === dispatchRoot));
+	if (!required && !isProductionPreflightWorkflow(env) && !localProductionPhase) return;
+	const read = () => {
+		try {
+			const source = resolveProductionPreflightCapacitySource();
+			if (source.root !== dispatchRoot) return fail(toolDrift);
+			return source;
+		} catch { return fail(toolDrift); }
+	};
+	const selected = read();
+	const verifyCurrent = () => {
+		const { root, sha, tree, capacity } = read();
+		if (root !== selected.root || sha !== selected.sha || tree !== selected.tree || capacity !== selected.capacity) return fail(toolDrift);
+	};
+	try {
+		const { validateCapacityBindings } = await importFile<typeof Capacity>(selected.capacity);
+		if (typeof validateCapacityBindings !== "function") return fail(toolDrift);
+		verifyCurrent();
+		return { ...selected, validateCapacityBindings, verifyCurrent };
+	} catch { return fail(toolDrift); }
+}
+
 export function parseCacheJson(bytes: Buffer) {
 	try { return JSON.parse(bytes.toString("utf8")); }
 	catch { throw new SyntaxError("DEPLOYMENT_JSON_INVALID"); }
 }
 
 /** Resolve the existing deployment inputs and selected App helpers before reading cache evidence. */
-export async function readCacheInputs(root: string, environment: string, rendered?: string) {
+export async function readCacheInputs(root: string, environment: string, rendered?: string, { requireDispatch = false } = {}) {
 	if (!isAbsolute(root) || !/^[a-z][a-z0-9-]{0,30}$/u.test(environment)) fail();
+	const capacityDispatch = environment === "prod" ? await productionCapacityDispatch(requireDispatch) : undefined;
 	const deployment = await importFile<Deployment>(join(root, "scripts/deployment-release.mjs"));
 	const lane = deployment.environmentLane(root, environment);
 	const sourceSha = lane.source.sha;
@@ -123,6 +154,10 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	if (!isAbsolute(worktree) || !shaPattern.test(toolsSha) || git(worktree, "rev-parse", "HEAD") !== toolsSha ||
 		git(worktree, "status", "--porcelain", "--untracked-files=all") ||
 		!existsSync(join(worktree, "packages", "model-catalog", "dist", "index.mjs"))) fail();
+	if (capacityDispatch) {
+		try { verifyProductionPreflightApp(worktree, toolsSha, process.env.AGENT_INFRA_SOURCE_WORKTREE); }
+		catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
+	}
 	if (templatesManifest.commitSha !== sourceSha || !installation.namespaceUid || !installation.installationId ||
 		!lane.cluster.kubeSystemUid || !namespace || capacity.schemaVersion !== 1) fail();
 	const context = { sourceCommit: sourceSha, clusterUid: lane.cluster.kubeSystemUid, namespace,
@@ -131,13 +166,19 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const requireFromApp = createRequire(join(worktree, "package.json"));
 	const capacityTools = await upstream<typeof Capacity>("deploy/ack/workload-capacity.ts");
 	if (typeof capacityTools.validateCapacityBindings !== "function") fail("PREFLIGHT_APP_CAPACITY_UNSUPPORTED");
+	const validateCapacityBindings = capacityDispatch?.validateCapacityBindings ?? capacityTools.validateCapacityBindings;
 	const manifest = rendered ? readFileSync(rendered, "utf8") : undefined;
 	let compute: Compute | undefined;
 	let sdkFile: string | undefined;
 	const executor = process.env.GITHUB_WORKSPACE ?? "";
 	const tree = process.env.AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE ?? "";
-	const executorFile = environment === "prod" && tree ? protectedDispatch(executor, tree, process.env.GITHUB_SHA ?? "") : undefined;
-	const measurement = executorFile?.("deploy/ack/production-template-measurement.ts", false);
+	const protectedFile = capacityDispatch?.file;
+	const executorFile = protectedFile ? (file: string, required = true) => {
+		try { return protectedFile(file, required); }
+		catch { return fail(toolDrift); }
+	} :
+		(environment === "prod" && tree ? protectedDispatch(executor, tree, process.env.GITHUB_SHA ?? "") : undefined);
+	const measurement = executorFile?.("deploy/ack/production-template-measurement.ts", Boolean(capacityDispatch));
 	const runner = executorFile?.("deploy/ack/template-model-preflight.mjs", false);
 	if (measurement && !runner) fail("PREFLIGHT_PROTECTED_TOOL_DRIFT");
 	if (manifest !== undefined) {
@@ -183,6 +224,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const module = (role: "worker" | "api") => productionImages
 		? productionImages.readModule(role)
 		: deployment.imageConfigurationModule(secrets, role, imageDirectory, environment);
+	const { parseTemplateModelBindings } = await import("./retained-capacity.ts");
 	const workerBindings = parseTemplateModelBindings(module("worker"), repositories, compute ? "codex" : undefined);
 	const api = () => apiTemplateBindings(module("api"), ids, requireFromApp("typescript"));
 	const settings = (protectedMeasurement = false): Settings => {
@@ -233,7 +275,8 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		retained = [...retained.filter(({ binding }) => binding.templateId !== "codex" || binding.transport !== "paseo-sdk-pod"), ...sdkPlan.retained];
 	}
 	return { sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids,
-		executorFile, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools, workerBindings, current, retained };
+		executorFile, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools,
+		validateCapacityBindings, verifyCapacitySource: capacityDispatch?.verifyCurrent, workerBindings, current, retained };
 }
 
 export type CacheInputs = Awaited<ReturnType<typeof readCacheInputs>>;

@@ -69,6 +69,7 @@ async function verifyAppSource(root: string, environment: string, inputs: CacheI
 			lstatSync(join(worktree, "packages/model-catalog/dist/index.mjs")).isFile(), sourceInvalid);
 	};
 	return { worktree, async check(source: string) {
+		inputs.verifyCapacitySource?.();
 		try {
 			check(source);
 			// The earlier cache selection must have opened the very same App module.
@@ -76,6 +77,7 @@ async function verifyAppSource(root: string, environment: string, inputs: CacheI
 			requireValue(selected === inputs.capacityTools, sourceInvalid);
 			check(source);
 		} catch { throw new Error(sourceInvalid); }
+		inputs.verifyCapacitySource?.();
 	} };
 }
 

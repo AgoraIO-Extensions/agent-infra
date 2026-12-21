@@ -6,7 +6,8 @@ import { dispatchSha } from "./app-executor.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const main = "refs/heads/main";
-const workflow = repository + "/.github/workflows/deploy-production.yml@" + main;
+const workflowPath = repository + "/.github/workflows/deploy-production.yml";
+const workflow = workflowPath + "@" + main;
 const sha40 = /^[a-f0-9]{40}$/u;
 const sourceInvalid = "PRODUCTION_PREFLIGHT_SOURCE_INVALID";
 
@@ -48,7 +49,7 @@ export function verifyProductionPreflightApp(worktree: string, toolsSha: string,
 }
 
 /** Use the commit metadata and index populated by the protected production workflow. */
-export function resolveProductionPreflightSource(env: NodeJS.ProcessEnv = process.env) {
+function productionPreflightDispatch(env: NodeJS.ProcessEnv) {
 	const sha = dispatchSha(env) ?? "";
 	const runner = env.RUNNER_TEMP ?? "";
 	assert(env.GITHUB_REPOSITORY === repository && env.GITHUB_REF === main &&
@@ -76,8 +77,30 @@ export function resolveProductionPreflightSource(env: NodeJS.ProcessEnv = proces
 	}
 
 	const tracked = executor.clean(tree);
-	const file = "deploy/ack/standard-template-registry-preflight.ts";
-	const path = join(executor.root, file);
-	assert(tracked.has(file) && lstatSync(path).isFile() && realpathSync(path) === path, sourceInvalid);
-	return path;
+	const file = (entry: string, required = true) => {
+		const path = join(executor.root, entry);
+		const info = lstatSync(path, { throwIfNoEntry: false });
+		if (!required && !info && !tracked.has(entry)) return;
+		assert(tracked.has(entry) && info?.isFile() && realpathSync(path) === path, sourceInvalid);
+		return path;
+	};
+	return { root: executor.root, sha, tree, file };
+}
+
+export function isProductionPreflightWorkflow(env: NodeJS.ProcessEnv) {
+	return env.GITHUB_WORKFLOW_REF?.startsWith(workflowPath + "@") === true;
+}
+
+export function resolveProductionPreflightSource(env: NodeJS.ProcessEnv = process.env) {
+	return productionPreflightDispatch(env).file("deploy/ack/standard-template-registry-preflight.ts")!;
+}
+
+export function resolveProductionPreflightCapacitySource(env: NodeJS.ProcessEnv = process.env) {
+	const dispatch = productionPreflightDispatch(env);
+	const capacity = dispatch.file("deploy/ack/workload-capacity.ts")!;
+	for (const file of [
+		"deploy/ack/template-capacity-policy.ts", "deploy/ack/paseo-template.mjs", "deploy/ack/private-input.ts",
+		"packages/platform-core/src/workload-resource-configuration.ts",
+	]) dispatch.file(file);
+	return { ...dispatch, capacity };
 }
