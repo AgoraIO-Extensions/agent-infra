@@ -115,6 +115,7 @@ template、适用的 placement 校验和镜像校验。
 
 该路径仍调用锁定的部署仓库中的 `template-placement.mjs` 和 `image-registry.mjs`。标准模板 Registry 准入由
 [受保护派单命令](PRODUCTION-TEMPLATE-REGISTRY.md)对同一完整清单执行，锁定部署提交提供准入输入，已校验 App 提供清单和 YAML 解析。
+清单与 kubeconfig 的本轮绑定也用于门禁、Diff、预检执行和正式写入。确认 kubeconfig 发生变化后，执行器保留本机回执和日志。
 
 预检判定未就绪且已经选中正式契约时，派单执行器运行只读 pending gate。该分支同样复查集群 UID、分址历史和安装，
 保护已由 release 服务的生产域名。它使用校验后的四层 values 生成 pending 清单，经既有镜像门禁后检查候选与 Helm 原子恢复

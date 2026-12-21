@@ -16011,6 +16011,15 @@ function addFixtureRegistrySecret(h, privateRoot) {
 }
 
 test("#5069 production Registry admits both complete manifests from the protected dispatch", async (t) => {
+	const driftCases = {
+		"preflight-kubeconfig": [],
+		"placement-manifest": ["manifest.yaml"],
+		"placement-kubeconfig": ["manifest.yaml"],
+		"registry-manifest": ["manifest.yaml", "rendered.yaml"],
+		"gate-manifest": ["manifest.yaml", "rendered.yaml"],
+		"gate-manifest-log-failed": ["manifest.yaml", "rendered.yaml"],
+		"diff-kubeconfig": ["manifest.yaml", "rendered.yaml", "rendered.yaml"],
+	};
 	for (const scenario of [
 		"archive",
 		"checkout",
@@ -16019,6 +16028,7 @@ test("#5069 production Registry admits both complete manifests from the protecte
 		"missing-dependencies",
 		"malformed-tail",
 		"wrong-binding",
+		...Object.keys(driftCases),
 	]) {
 		await t.test(scenario, (check) => {
 			const h = harness({
@@ -16048,6 +16058,7 @@ test("#5069 production Registry admits both complete manifests from the protecte
 			const { GITHUB_WORKSPACE: workspace, RUNNER_TEMP: temp } = h.env();
 			const trace = join(h.root, "registry-entries");
 			const rendered = join(h.root, "registry-rendered");
+			const drift = join(h.root, "render-drift");
 			mkdirSync(rendered);
 			const namespace = "agent-infra";
 			const prefix = "registry.fixture.invalid";
@@ -16151,8 +16162,14 @@ test("#5069 production Registry admits both complete manifests from the protecte
   const digest = createHash("sha256").update(readFileSync(args[3])).digest("hex");
   const observed = readdirSync(${JSON.stringify(rendered)}).some(file =>
     createHash("sha256").update(readFileSync(join(${JSON.stringify(rendered)}, file))).digest("hex") === digest);
-  if (!observed) throw new Error("manifest was changed");
-  appendFileSync(${JSON.stringify(trace)}, JSON.stringify([args[3].split("/").at(-1), digest]) + "\\n");
+  const name = args[3].split("/").at(-1);
+  appendFileSync(${JSON.stringify(trace)}, JSON.stringify([name, digest, observed]) + "\\n");
+  if (name === "rendered.yaml" && process.env.TEST_REGISTRY_CASE === "registry-manifest") {
+    const replacement = args[3] + ".replacement";
+    writeFileSync(replacement, readFileSync(args[3]), { flag: "wx", mode: 0o600 });
+    renameSync(replacement, args[3]);
+    appendFileSync(${JSON.stringify(drift)}, "registry-manifest\\n");
+  }
   return ${JSON.stringify({
 		lane: { namespace, source: { sha: sourceSha } },
 		imagePullSecretName: "fixture-pull",
@@ -16169,9 +16186,26 @@ test("#5069 production Registry admits both complete manifests from the protecte
 	})};
 `,
 					`import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";`,
 				),
+			);
+			writeFileSync(
+				join(privateRoot, "scripts/template-placement.mjs"),
+				`import { appendFileSync } from "node:fs";
+const scenario = process.env.TEST_REGISTRY_CASE;
+if (scenario === "placement-manifest") appendFileSync(process.argv[2], "\\n# private-render-fixture\\n");
+if (scenario === "placement-kubeconfig") appendFileSync(process.env.KUBECONFIG, "\\n# private-kubeconfig-fixture\\n");
+if (scenario.startsWith("placement-")) appendFileSync(${JSON.stringify(drift)}, scenario + "\\n");`,
+			);
+			writeFileSync(
+				observed.gate,
+				`import { appendFileSync as appendDrift } from "node:fs";
+if (process.env.TEST_REGISTRY_CASE.startsWith("gate-manifest")) {
+  appendDrift(process.argv[process.argv.indexOf("--rendered") + 1], "\\n# private-render-fixture\\n");
+  appendDrift(${JSON.stringify(drift)}, process.env.TEST_REGISTRY_CASE + "\\n");
+}
+${readFileSync(observed.gate, "utf8")}`,
 			);
 			observed.inject(
 				"kubectl",
@@ -16191,7 +16225,14 @@ if [[ "$1" == template ]]; then
   file=$(mktemp ${JSON.stringify(join(rendered, "template.XXXXXX"))}) || exit $?
   ${JSON.stringify(helm)} "$@" -f ${JSON.stringify(overlay)} > "$file" || exit $?
   if [[ "$TEST_REGISTRY_CASE" == malformed-tail ]]; then printf '\\n---\\nbroken: [unclosed\\n' >> "$file"; fi
+  if [[ "$TEST_REGISTRY_CASE" == preflight-kubeconfig ]]; then
+    printf '\\n' >> "$KUBECONFIG"
+    echo preflight-kubeconfig >> ${JSON.stringify(drift)}
+  fi
   cat "$file"; exit $?
+elif [[ "$TEST_REGISTRY_CASE" == diff-kubeconfig && "$1 $3 $4" == '--kubeconfig plugin list' ]]; then
+  printf '\\n' >> "$KUBECONFIG"
+  echo diff-kubeconfig >> ${JSON.stringify(drift)}
 fi`,
 			);
 			if (scenario === "checkout")
@@ -16202,10 +16243,14 @@ fi`,
 					'throw new Error("WRONG_DISPATCH_REGISTRY_GATE");',
 				);
 			const success = scenario === "archive" || scenario === "checkout";
+			observed.clear();
 			assert.equal(
 				h.run("plan", {
 					DEPLOY_COMMAND: "deploy",
 					TEST_REGISTRY_CASE: scenario,
+					...(scenario === "gate-manifest-log-failed" && {
+						FAIL_LOG_SAVE: "yes",
+					}),
 				}),
 				success ? 0 : 1,
 				`${h.receipt().error ?? ""}\n${h.stderr()}`,
@@ -16213,7 +16258,14 @@ fi`,
 			const entries = existsSync(trace)
 				? readFileSync(trace, "utf8").trimEnd().split("\n").map(JSON.parse)
 				: [];
+			const logWrites =
+				h
+					.kubeCalls()
+					.match(/apply --server-side --field-manager=deploy-executor/gu) ?? [];
+			assert.ok(entries.every(([, , original]) => original));
 			if (success) {
+				assert.equal(logWrites.length, 1);
+				assert.equal(h.receipt().log, "deploy-log-42-1-plan");
 				assert.ok(entries.some(([name]) => name === "manifest.yaml"));
 				assert.ok(entries.some(([name]) => name === "rendered.yaml"));
 				assert.equal(
@@ -16228,6 +16280,33 @@ fi`,
 				assert.match(
 					h.toolCalls(),
 					/^pnpm --filter @agent-infra\/contracts run build$/mu,
+				);
+			} else if (Object.hasOwn(driftCases, scenario)) {
+				assert.equal(readFileSync(drift, "utf8"), `${scenario}\n`);
+				assert.match(
+					h.receipt().error,
+					/^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u,
+				);
+				assert.deepEqual(
+					entries.map(([name]) => name),
+					driftCases[scenario],
+				);
+				assert.doesNotMatch(
+					h.kubeCalls(),
+					/patch secret production-|create .*pod|apply .*production-/u,
+				);
+				assert.ok(!observed.events().includes("plugin-diff"));
+				const changedKubeconfig = scenario.endsWith("-kubeconfig");
+				assert.equal(logWrites.length, changedKubeconfig ? 0 : 1);
+				if (changedKubeconfig || scenario === "gate-manifest-log-failed") {
+					assert.equal(h.receipt().log, undefined);
+					assert.throws(h.logSecret, { code: "ENOENT" });
+				} else {
+					assert.equal(h.receipt().log, "deploy-log-42-1-plan");
+				}
+				assert.doesNotMatch(
+					readFileSync(join(temp, "deploy-executor", "output.log"), "utf8"),
+					/private-(?:render|kubeconfig)-fixture/u,
 				);
 			} else if (scenario === "dispatch-tool" || scenario === "evidence") {
 				assert.deepEqual(entries, []);
@@ -16251,7 +16330,7 @@ fi`,
 			}
 			assert.doesNotMatch(
 				statusPublicOutput(h),
-				/WRONG_(?:APP|DISPATCH)_REGISTRY_GATE|registry\.fixture\.invalid/u,
+				/WRONG_(?:APP|DISPATCH)_REGISTRY_GATE|registry\.fixture\.invalid|private-(?:render|kubeconfig)-fixture/u,
 			);
 			assert.ok(!h.calls().includes("deploy.sh prod deploy"));
 			if (!success) assert.doesNotMatch(h.output(), /^apply=/mu);
@@ -16525,6 +16604,7 @@ test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Veri
 						"app-drift",
 						"helm-drift",
 						"scratch-drift",
+						"kubeconfig-drift",
 						"tool-drift",
 						"joint-drift",
 						"joint-sql-drift",
@@ -16669,6 +16749,8 @@ if (process.env.TEST_WRITE_FAILURE === "helm-drift")
   writeFileSync(new URL("../values-prod.yaml", import.meta.url), "{}");
 if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
   writeFileSync(process.argv[process.argv.indexOf("--rendered") + 1], "# changed after approval");
+if (process.env.TEST_WRITE_FAILURE === "kubeconfig-drift")
+  writeFileSync(process.env.KUBECONFIG, readFileSync(process.env.KUBECONFIG, "utf8") + String.fromCharCode(10));
 `,
 					),
 				);
@@ -16767,6 +16849,11 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 						"write approval",
 						1,
 					],
+					"kubeconfig-drift": [
+						"DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED",
+						"write approval",
+						1,
+					],
 					"tool-drift": ["DEPLOY_EXECUTOR_SOURCE_INVALID", "write approval", 1],
 					"joint-sql-drift": [
 						"DEPLOY_EXECUTOR_SOURCE_INVALID",
@@ -16801,7 +16888,10 @@ if (process.env.TEST_WRITE_FAILURE === "scratch-drift")
 				}[uid];
 				if (actionFailure) {
 					const [code, event, status] = actionFailure;
-					assert.equal(receipt.revisionAfter, 112);
+					if (uid === "kubeconfig-drift") {
+						assert.equal(receipt.revisionAfter, undefined);
+						assert.equal(receipt.log, undefined);
+					} else assert.equal(receipt.revisionAfter, 112);
 					assert.equal(eventsDuringApply.at(-1), event);
 					assert.equal(
 						eventsDuringApply.filter((row) => row === event).length,
@@ -17051,7 +17141,10 @@ observe("images");`,
 	prepend(
 		"networkpolicy-gate.mjs",
 		`${instrumentation}
-if (probeArgs.includes("--rollout") && probeArgs[probeArgs.indexOf("--rollout") + 1] === "deploy") observe("network");`,
+if (probeArgs.includes("--rollout") && probeArgs[probeArgs.indexOf("--rollout") + 1] === "deploy") {
+  observe("network");
+  if (process.env.TEST_PREFLIGHT_REFUSAL === "manifest") append(candidate, "\\n# changed before measurement\\n");
+}`,
 	);
 	prepend(
 		"deploy-gate.mjs",
@@ -17134,6 +17227,34 @@ fi
 	);
 	assert.match(h.receipt().error, /DEPLOY_APPROVAL_REQUIRED/u);
 	assert.ok(!readFileSync(stages, "utf8").includes('"measure'));
+	rmSync(stages);
+	const protection = join(
+		h.env().RUNNER_TEMP,
+		"deploy-executor",
+		"preflight-protection.json",
+	);
+	assert.equal(
+		h.run("apply", { ...applyInputs, TEST_PREFLIGHT_REFUSAL: "manifest" }),
+		1,
+		h.receipt().error,
+	);
+	assert.match(h.receipt().error, /^DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED:/u);
+	const driftStages = readFileSync(stages, "utf8")
+		.trimEnd()
+		.split("\n")
+		.map(JSON.parse);
+	assert.deepEqual(
+		driftStages
+			.filter((row) => row[1] === driftStages.at(-1)[1])
+			.map(([stage]) => stage),
+		["template registry", "images", "network"],
+	);
+	assert.doesNotMatch(
+		readFileSync(stages, "utf8"),
+		/"approval"|"bootstrap"|"measure/u,
+	);
+	rmSync(stages);
+	rmSync(protection);
 	assert.equal(
 		h.run("apply", { ...applyInputs, TEST_PREFLIGHT_REFUSAL: "approval" }),
 		1,
@@ -17149,9 +17270,7 @@ fi
 	rmSync(stages);
 	rmSync(trace, { force: true });
 	// The fixture shares its runner directory across invocations.
-	rmSync(
-		join(h.env().RUNNER_TEMP, "deploy-executor", "preflight-protection.json"),
-	);
+	rmSync(protection);
 	assert.equal(h.run("apply", applyInputs), 1, h.receipt().error);
 	assert.match(
 		h.receipt().error,
