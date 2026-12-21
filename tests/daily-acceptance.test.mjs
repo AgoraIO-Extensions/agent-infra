@@ -564,6 +564,7 @@ test("ordinary backfill keeps the reservation when its exact slot rows are missi
 			const input = snapshot("2026-01-02T02:05:00Z", [item]);
 			const [request] = invoke("select", slot, input).dispatch;
 			const file = "daily/orca/2026-01-02-10-synthetic/all-results.json";
+			const originalRows = read(file);
 			if (mutation === "same-slot change") {
 				invoke(
 					"select",
@@ -575,7 +576,7 @@ test("ordinary backfill keeps the reservation when its exact slot rows are missi
 			} else {
 				write(
 					file,
-					read(file).flatMap((row) => {
+					originalRows.flatMap((row) => {
 						if (row.ac !== 1) return [row];
 						if (mutation === "missing") return [];
 						return [{ ...row, [mutation]: mutation === "issue" ? 55 : "99" }];
@@ -591,6 +592,14 @@ test("ordinary backfill keeps the reservation when its exact slot rows are missi
 			);
 			assert.deepEqual(later.dispatch, []);
 			assert.equal(later.results[0].result, "in-flight");
+			if (mutation === "issue") {
+				reject("record", request.id, { ...failure, reconcile: true }, /scope/i);
+				assert.equal(
+					read(file).find((row) => row.issue === 55).result,
+					"in-flight",
+				);
+				write(file, originalRows);
+			}
 			invoke("record", request.id, { ...failure, reconcile: true });
 			const state = read("daily/orca/2026-01-02.json").activeVerifications[
 				request.id
@@ -1237,4 +1246,204 @@ test("reconciling an older result cannot replace a later verified origin for the
 	assert.deepEqual(later.dispatch, []);
 	assert.equal(later.results[0].reusedFrom.slot, "2026-01-02-11");
 	assert.equal(later.results[0].result, "pass");
+});
+
+test("a partial report cannot close other accepted ACs recorded under the same ID", async (t) => {
+	for (const larger of ["day", "slot", "same directory", "surviving row"]) {
+		await t.test(larger, (t) => {
+			const { invoke, read, write, reject } = fixture(t);
+			const items = [ac(85, 1, "p1"), ac(85, 2, "p1")];
+			const slot = "2026-01-02-10";
+			const [original] = invoke(
+				"select",
+				slot,
+				snapshot("2026-01-02T02:05:00Z", items),
+			).dispatch;
+			invoke("record", original.id, {
+				state: "accepted",
+				reference: "synthetic:accepted",
+			});
+			const narrow = {
+				...original,
+				acs: [1],
+				signatures: { 1: original.signatures[1] },
+			};
+			const dayFile = "daily/orca/2026-01-02.json";
+			const day = read(dayFile);
+			const slotFile = `daily/orca/${slot}-synthetic/all-results.json`;
+			const rows = read(slotFile);
+			const mirror = rows.find((row) => row.request);
+			const narrowMirror = {
+				...mirror,
+				request: { ...mirror.request, ...narrow },
+			};
+			const firstRow = rows.find((row) => row.ac === 1);
+			const secondRow = rows.find((row) => row.ac === 2);
+			if (larger !== "day") {
+				day.activeVerifications[original.id] = {
+					...day.activeVerifications[original.id],
+					...narrow,
+				};
+				write(dayFile, day);
+			}
+			if (larger === "slot") write(slotFile, [mirror, firstRow]);
+			else if (larger === "same directory")
+				write(slotFile, [narrowMirror, mirror, firstRow]);
+			else if (larger === "surviving row")
+				write(slotFile, [narrowMirror, firstRow, secondRow]);
+			else write(slotFile, [narrowMirror, firstRow]);
+			const pending = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", items),
+			);
+			assert.deepEqual(pending.dispatch, []);
+			for (const state of ["completed", "not-started"]) {
+				const receipt =
+					state === "completed"
+						? report(narrow)
+						: { state, reference: "synthetic:partial-readback" };
+				reject(
+					"record",
+					original.id,
+					{ ...receipt, reconcile: true, reservation: narrow },
+					/scope|cover/i,
+				);
+			}
+			const later = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", items),
+			);
+			assert.deepEqual(later.dispatch, []);
+			assert.deepEqual(
+				later.results.map(({ result }) => result),
+				["in-flight", "in-flight"],
+			);
+			invoke("record", original.id, {
+				...report(original),
+				reconcile: true,
+				reservation: original,
+			});
+			const reconciled = invoke(
+				"select",
+				"2026-01-02-13",
+				snapshot("2026-01-02T05:05:00Z", items),
+			);
+			assert.deepEqual(reconciled.dispatch, []);
+			assert.deepEqual(
+				reconciled.results.map(({ result }) => result),
+				["pass", "pass"],
+			);
+		});
+	}
+});
+
+test("a rebuilt index retains the latest original revision regardless of backfill sequence", async (t) => {
+	for (const order of ["chronological", "reverse", "fresh inventory"]) {
+		await t.test(order, (t) => {
+			const { invoke, read, remove } = fixture(t);
+			const item = ac(86, 1, "p1");
+			const input = (observedAt, revision) =>
+				snapshot(observedAt, [item], {
+					environments: { p1: { ...version, revision } },
+				});
+			const [older] = invoke(
+				"select",
+				"2026-01-02-10",
+				input("2026-01-02T02:05:00Z", "17"),
+			).dispatch;
+			invoke("record", older.id, report(older));
+			const [newer] = invoke(
+				"select",
+				"2026-01-02-11",
+				input("2026-01-02T03:05:00Z", "18"),
+			).dispatch;
+			invoke("record", newer.id, report(newer));
+			const file = "daily/orca/2026-01-02.json";
+			remove(file);
+			if (order === "fresh inventory") {
+				const [fresh] = invoke(
+					"select",
+					"2026-01-02-12",
+					input("2026-01-02T04:05:00Z", "19"),
+				).dispatch;
+				invoke("record", fresh.id, report(fresh));
+			}
+			const recovery =
+				order === "chronological" ? [older, newer] : [newer, older];
+			for (const request of recovery) {
+				invoke("record", request.id, {
+					...report(request),
+					reconcile: true,
+					reservation: request,
+				});
+			}
+			const later = invoke(
+				"select",
+				"2026-01-02-13",
+				input(
+					"2026-01-02T05:05:00Z",
+					order === "fresh inventory" ? "19" : "18",
+				),
+			);
+			assert.deepEqual(later.dispatch, []);
+			assert.equal(
+				later.results[0].reusedFrom.slot,
+				order === "fresh inventory" ? "2026-01-02-12" : "2026-01-02-11",
+			);
+			assert.equal(
+				read(file).acceptanceSelection.items["86/1/p1"].origin.slot,
+				later.results[0].reusedFrom.slot,
+			);
+		});
+	}
+});
+
+test("a wider carried day copy also remains protected until the complete readback", (t) => {
+	const { invoke, read, write, reject } = fixture(t);
+	const items = [ac(87, 1, "p1"), ac(87, 2, "p1")];
+	const [original] = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", items),
+	).dispatch;
+	invoke("record", original.id, {
+		state: "accepted",
+		reference: "synthetic:accepted",
+	});
+	const first = "daily/orca/2026-01-02.json";
+	const next = "daily/orca/2026-01-03.json";
+	const day = read(first);
+	const wide = day.activeVerifications[original.id];
+	const narrow = { ...wide, acs: [1], signatures: { 1: wide.signatures[1] } };
+	write(first, { ...day, activeVerifications: { [original.id]: narrow } });
+	write(next, {
+		date: "2026-01-03",
+		activeVerifications: { [original.id]: wide },
+	});
+	const slot = "daily/orca/2026-01-02-10-synthetic/all-results.json";
+	write(
+		slot,
+		read(slot)
+			.filter((row) => row.ac !== 2)
+			.map((row) => (row.request ? { ...row, request: narrow } : row)),
+	);
+	const input = snapshot("2026-01-03T02:05:00Z", items);
+	assert.deepEqual(invoke("select", "2026-01-03-10", input).dispatch, []);
+	reject(
+		"record",
+		original.id,
+		{ ...report(narrow), reconcile: true, reservation: narrow },
+		/scope/,
+	);
+	invoke("record", original.id, {
+		...report(original),
+		reconcile: true,
+		reservation: original,
+	});
+	const resumed = invoke("select", "2026-01-03-10", input);
+	assert.deepEqual(resumed.holds, []);
+	assert.deepEqual(resumed.dispatch[0].acs, [1, 2]);
+	assert.deepEqual(read(next).activeVerifications[original.id].acs, [1, 2]);
 });

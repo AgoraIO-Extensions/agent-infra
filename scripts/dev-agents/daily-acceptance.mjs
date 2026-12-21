@@ -153,7 +153,6 @@ function saveSlot(
 	rows,
 	{ replaceInventory, reservations = [], recovered = [] },
 ) {
-	const updatedReservations = new Set(reservations.map(({ id }) => id));
 	const updatedRecovered = new Set(recovered.map((row) => row.selection.id));
 	const next = new Map(rows.map((row) => [keyOf(row), row]));
 	const prior = new Map(
@@ -165,7 +164,8 @@ function saveSlot(
 		(row) =>
 			!(
 				row?.recordType === requestRecordType &&
-				updatedReservations.has(row.request?.id)
+				record(row.request) &&
+				reservations.some((request) => coversRequestScope(request, row.request))
 			) &&
 			(!managed(row) ||
 				archived(row) ||
@@ -285,6 +285,7 @@ function coversRequestScope(original, copy) {
 		original.id === copy.id &&
 		original.issue === copy.issue &&
 		original.environment === copy.environment &&
+		Array.isArray(copy.acs) &&
 		copy.acs.every((ac) => original.acs.includes(ac)) &&
 		(Number.isFinite(original.observedAt) && Number.isFinite(copy.observedAt)
 			? original.observedAt === copy.observedAt
@@ -424,16 +425,29 @@ function unsettledCopies(original, copies) {
 	return copies.filter((copy) => !settled.has(fingerprint(copy)));
 }
 
-function slotHolds(days, requests) {
-	const originals = new Map(
-		[...days.values()].flatMap(({ activeVerifications = {} }) =>
-			Object.entries(activeVerifications).filter(
-				([, request]) => request?.reservationVersion === 1,
-			),
-		),
+function dayReceipts(days) {
+	const receipts = new Map();
+	for (const [date, day] of days) {
+		for (const [id, request] of Object.entries(day.activeVerifications ?? {})) {
+			if (request?.reservationVersion !== 1) continue;
+			if (!receipts.has(id)) receipts.set(id, []);
+			receipts.get(id).push({ date, request });
+		}
+	}
+	return receipts;
+}
+
+function originalDayReceipt(copies) {
+	return (
+		copies.find(({ date, request }) => date === dateOf(request.slot)) ??
+		copies[0]
 	);
+}
+
+function slotHolds(days, requests) {
+	const daily = dayReceipts(days);
 	return [...requests].flatMap(([id, copies]) => {
-		const original = originals.get(id);
+		const original = originalDayReceipt(daily.get(id) ?? [])?.request;
 		const outstanding = unsettledCopies(original, copies);
 		return outstanding.flatMap((request) => {
 			const conflict =
@@ -663,7 +677,15 @@ function collectHolds(days) {
 							(value.noRepeat === true || value.allAccepted === true)))
 				)
 					continue;
-				if (modern && hasTerminalProof(value)) continue;
+				if (
+					modern &&
+					(hasTerminalProof(value) ||
+						unsettledCopies(
+							days.get(dateOf(value.slot))?.activeVerifications?.[key],
+							[value],
+						).length === 0)
+				)
+					continue;
 				if (
 					!modern &&
 					["completed", "not-started"].includes(
@@ -827,11 +849,15 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			[...active.slice(1), "completed", "not-started"].includes(input.state),
 		"Expected a recorded dispatch outcome and proof reference",
 	);
-	const match = [...days].find(
-		([, day]) => day.activeVerifications?.[id]?.reservationVersion === 1,
-	);
-	const allCopies = slotRequests.get(id) ?? [];
-	const dayRequest = match?.[1].activeVerifications[id];
+	const copiesByDay = dayReceipts(days).get(id) ?? [];
+	const match = originalDayReceipt(copiesByDay);
+	const dayRequest = match?.request;
+	const allCopies = [
+		...(slotRequests.get(id) ?? []),
+		...copiesByDay
+			.filter((copy) => copy !== match)
+			.map(({ request }) => request),
+	];
 	const copies = unsettledCopies(dayRequest, allCopies);
 	const slotRequest = copies[0];
 	requireValue(
@@ -861,6 +887,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 		conflict ||
 		conflictingNewReceipt ||
 		!dayRequest ||
+		match.date !== dateOf(dayRequest.slot) ||
 		(closed(dayRequest.state) && !hasTerminalProof(dayRequest));
 	requireValue(
 		!needsReconciliation || input.reconcile === true,
@@ -880,7 +907,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 				: [];
 		requireValue(
 			bound || reported.length === 1,
-			"Reconcile using the original reservation and verifier proof",
+			"Reconcile using the complete original reservation scope and verifier proof",
 		);
 		request = bound?.partial
 			? {
@@ -898,6 +925,13 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			input.state === "not-started" ||
 			Boolean(input.reservation),
 		"The original complete reservation is required for this reconciliation",
+	);
+	// Resolving a smaller copy must never replace a wider day or slot receipt.
+	// The proof for every surviving scope is required before updating the shared ID.
+	const observations = [dayRequest, ...allCopies].filter(Boolean);
+	requireValue(
+		observations.every((copy) => coversRequestScope(request, copy)),
+		"Reconcile the complete reservation scope before updating this request",
 	);
 	const date = dateOf(request.slot);
 	const day = days.get(date) ?? { date };
@@ -989,28 +1023,31 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			if (original) newRows.push(result);
 			else recovered.push({ ...result, recordType: recoveredRecordType });
 			const key = keyOf(result);
-			if (index.recoveredOnly && !index.items[key] && filled(signature)) {
-				index.items[key] = { ...identity(result), signature };
-			}
 			const item = index.items[key];
-			const priorOrigin = item?.origin;
-			const supersedes =
-				!priorOrigin ||
-				priorOrigin.slot < request.slot ||
-				(priorOrigin.slot === request.slot &&
-					(priorOrigin.requestId === id ||
-						priorOrigin.id?.startsWith(`${id}/`) ||
-						(Number.isFinite(priorOrigin.observedAt) &&
-							priorOrigin.observedAt <= reservedAt)));
-			if (item?.signature === signature && supersedes) {
-				item.origin = {
-					slot: request.slot,
-					directory: files.name,
-					id: originId,
-					requestId: id,
-					observedAt: reservedAt,
-					proof: evidenceFingerprint(result),
-					recovered: !original,
+			const prior = item?.origin;
+			const sameRequest =
+				prior?.requestId === id || prior?.id?.startsWith(`${id}/`);
+			const newer =
+				!prior ||
+				prior.slot < request.slot ||
+				(prior.slot === request.slot &&
+					(sameRequest ||
+						(Number.isFinite(prior.observedAt) &&
+							prior.observedAt < reservedAt)));
+			const eligible = index.recoveredOnly || item?.signature === signature;
+			if (newer && eligible && filled(signature)) {
+				index.items[key] = {
+					...identity(result),
+					signature,
+					origin: {
+						slot: request.slot,
+						directory: files.name,
+						id: originId,
+						requestId: id,
+						observedAt: reservedAt,
+						proof: evidenceFingerprint(result),
+						recovered: !original,
+					},
 				};
 			}
 		}
