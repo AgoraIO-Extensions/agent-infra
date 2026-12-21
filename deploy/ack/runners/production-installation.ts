@@ -8,6 +8,7 @@ import { installProductionImageCacheAccess } from "./install-production-caches.t
 import { installProductionReleaseSecrets } from "./install-production-release-secrets.ts";
 import { installProductionWorkloads } from "./install-production-workloads.ts";
 import { roleName as cacheGrant } from "./production-cache-access.ts";
+import { productionInstallationInputs } from "./production-installation-inputs.ts";
 import { loadProductionEvaluationInstaller } from "./production-installer-source.ts";
 import { name as secretGrant } from "./production-release-secret-policy.ts";
 
@@ -106,6 +107,7 @@ export async function installProductionFromDeployment(
 	const { signal } = io;
 	const files: ProtectedFile[] = [];
 	let installer: Awaited<ReturnType<typeof loadProductionEvaluationInstaller>>["installer"] | undefined;
+	let requireMaterialsUnchanged: (() => void) | undefined;
 	let sourceChanged = false;
 	let lostTarget = false;
 	let attempted = false;
@@ -133,6 +135,7 @@ export async function installProductionFromDeployment(
 			canonical(deploymentRoot);
 			io.requireDeploymentUnchanged();
 			for (const file of files) file.requireUnchanged();
+			requireMaterialsUnchanged?.();
 			if (tools) installer?.requireUnchanged();
 		} catch {
 			sourceChanged = true;
@@ -172,6 +175,9 @@ export async function installProductionFromDeployment(
 			assert((!explicitHistory || lane.helmHistoryNamespace === dedicatedHistory) && atom(registryRead));
 			approvedManifest = json(read(join(deploymentRoot, ".secrets/prod/secrets.json")));
 		}
+		requireMaterialsUnchanged = productionInstallationInputs(deploymentRoot, selected.source.sha, {
+			pending: action !== "production-secrets",
+		});
 		const expectedHistory = lane.helmHistoryNamespace;
 		const nativePath = process.env.PATH;
 		const configuredHistory = selectedLane(files[0]!.text, kubeSystemUid).lane.helmHistoryNamespace;
