@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
 	copyFileSync,
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { fixturePublication } from "./support/production-template-preflight-fixture.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const ref = "refs/heads/main";
@@ -31,7 +33,7 @@ const checkedDocument = {
 	kind: "ConfigMap",
 	metadata: { name: "last-document" },
 };
-const namespace = "fixture-workloads";
+const namespace = "agent-infra";
 const failure = {
 	status: "failed",
 	failureCode: "STANDARD_TEMPLATE_REGISTRY_INPUT_INVALID",
@@ -127,6 +129,7 @@ function fixture(
 	const bin = join(root, "bin");
 	const manifest = join(root, "manifest.yaml");
 	const kubeconfig = join(root, "kubeconfig");
+	const releaseFile = join(root, "release.json");
 	const trace = join(root, "trace");
 	function write(path, value, mode = 0o600) {
 		mkdirSync(dirname(path), { recursive: true });
@@ -237,10 +240,16 @@ function fixture(
 		join(deployment, "scripts/standard-template-registry-gate.mjs"),
 		`${mark}\nexport function registryAdmissionInputs() { mark("inputs"); return ${JSON.stringify(configured ? scope : null)} ?? undefined; }`,
 	);
-	write(
-		join(deployment, "scripts/deployment-release.mjs"),
-		`${mark}\nexport function deploymentTools() { mark("app-source"); return ${JSON.stringify({ worktree: app, toolsSha: appSha })}; }`,
-	);
+	const release = fixturePublication(appSha);
+	write(releaseFile, release);
+	write(join(deployment, "environments/prod/lane.json"), {
+		environment: "prod",
+		release: "agent-infra",
+		namespace,
+		source: { sha: appSha },
+		cluster: { kubeSystemUid: "fixture-cluster" },
+		...(configured && { standardTemplateRegistry: binding }),
+	});
 	const tail = [...(renderedIdentity ? [identity] : []), checkedDocument]
 		.map((value) => JSON.stringify(value))
 		.join("\n---\n");
@@ -303,6 +312,12 @@ function fixture(
 const assert=require("node:assert/strict");
 assert.deepEqual(process.argv.slice(2), ${JSON.stringify(["--kubeconfig", kubeconfig, "-n", namespace, "get", "secret", "standard-template-admission", "-o", "go-template={{range $key, $value := .data}}{{println $key}}{{end}}"])});
 require("node:fs").appendFileSync(${JSON.stringify(trace)}, "keys\\n");
+if (process.env.FIXTURE_REPLACE_RELEASE) {
+	const fs = require("node:fs");
+	const path = ${JSON.stringify(releaseFile)};
+	fs.renameSync(path, path + ".old");
+	fs.copyFileSync(path + ".old", path);
+}
 console.log(${JSON.stringify(queriedKey)});
 `,
 		0o700,
@@ -321,6 +336,7 @@ console.log(${JSON.stringify(queriedKey)});
 		RUNNER_TEMP: runner,
 		GITHUB_WORKSPACE: executor,
 		AGENT_INFRA_SOURCE_WORKTREE: app,
+		AGENT_INFRA_RELEASE_FILE: releaseFile,
 	};
 	function call(overrides = {}) {
 		const result = spawnSync(
@@ -338,6 +354,8 @@ console.log(${JSON.stringify(queriedKey)});
 	}
 	return {
 		root,
+		release,
+		releaseFile,
 		app,
 		appSha,
 		executor,
@@ -354,7 +372,7 @@ console.log(${JSON.stringify(queriedKey)});
 test("the protected archive's rejecting gate wins over the selected App's accepting gate", (t) => {
 	const f = fixture(t, { gate: "deny", appGate: "allow" });
 	assert.deepEqual(f.call(), [1, { ...rejected, sourceSha: f.appSha }]);
-	assert.deepEqual(f.trace(), ["inputs", "app-source", "dispatch-gate"]);
+	assert.deepEqual(f.trace(), ["inputs", "dispatch-gate"]);
 });
 
 test("the protected checkout's accepting gate works with an old App without a gate", (t) => {
@@ -364,18 +382,13 @@ test("the protected checkout's accepting gate works with an old App without a ga
 		renderedIdentity: false,
 	});
 	assert.deepEqual(f.call(), [0, { ...allowed, sourceSha: f.appSha }]);
-	assert.deepEqual(f.trace(), [
-		"inputs",
-		"app-source",
-		"keys",
-		"dispatch-gate",
-	]);
+	assert.deepEqual(f.trace(), ["inputs", "keys", "dispatch-gate"]);
 });
 
 test("the protected archive admits the complete App render with the real Registry gate", (t) => {
 	const f = fixture(t, { gate: "real", appGate: "deny" });
 	assert.deepEqual(f.call(), [0, { ...allowed, sourceSha: f.appSha }]);
-	assert.deepEqual(f.trace(), ["inputs", "app-source"]);
+	assert.deepEqual(f.trace(), ["inputs"]);
 });
 
 test("an opted-out lane skips source, manifest and Kubernetes reads", (t) => {
@@ -474,10 +487,7 @@ test("workflow, commit, tree and worktree errors stop before gate loading or Sec
 			});
 			const overrides = setup(f);
 			assert.deepEqual(f.call(overrides), [1, failure]);
-			assert.deepEqual(
-				f.trace(),
-				name.endsWith("App") ? ["inputs", "app-source"] : ["inputs"],
-			);
+			assert.deepEqual(f.trace(), ["inputs"]);
 		});
 	}
 });
@@ -488,19 +498,41 @@ test("the read-only query checks the one required Secret key before admission", 
 		queriedKey: "different.json",
 	});
 	assert.deepEqual(f.call(), [1, failure]);
-	assert.deepEqual(f.trace(), ["inputs", "app-source", "keys"]);
+	assert.deepEqual(f.trace(), ["inputs", "keys"]);
 });
 
 test("an invalid trailing manifest document stops the gate and Secret lookup", (t) => {
 	const f = fixture(t, { renderedIdentity: false });
 	f.write(f.manifest, readFileSync(f.manifest, "utf8") + "\n---\ninvalid: [");
 	assert.deepEqual(f.call(), [1, failure]);
-	assert.deepEqual(f.trace(), ["inputs", "app-source"]);
+	assert.deepEqual(f.trace(), ["inputs"]);
 });
 
 test("a dispatch gate lacking its own image-registry dependencies fails without loading the App gate", (t) => {
 	const f = fixture(t, { gate: "real", appGate: "allow" });
 	rmSync(join(f.executor, "packages/image-registry/node_modules"));
 	assert.deepEqual(f.call(), [1, failure]);
-	assert.deepEqual(f.trace(), ["inputs", "app-source"]);
+	assert.deepEqual(f.trace(), ["inputs"]);
+});
+
+test("the configured Registry confirms the release after the read-only Secret query", (t) => {
+	const f = fixture(t, { renderedIdentity: false });
+	assert.deepEqual(f.call(), [0, { ...allowed, sourceSha: f.appSha }]);
+	assert.deepEqual(f.trace(), ["inputs", "keys", "dispatch-gate"]);
+
+	const before = readFileSync(f.releaseFile);
+	assert.deepEqual(f.call({ FIXTURE_REPLACE_RELEASE: "1" }), [1, failure]);
+	assert.deepEqual(readFileSync(f.releaseFile), before);
+	assert.ok(existsSync(f.releaseFile + ".old"));
+	assert.deepEqual(f.trace().slice(3), ["inputs", "keys"]);
+});
+
+test("an explicit wrong publication does not use the valid historical lane or query the cluster", (t) => {
+	const f = fixture(t, { renderedIdentity: false });
+	f.write(f.releaseFile, {
+		...f.release,
+		source: { ...f.release.source, previewSlot: "p1" },
+	});
+	assert.deepEqual(f.call(), [1, failure]);
+	assert.deepEqual(f.trace(), []);
 });

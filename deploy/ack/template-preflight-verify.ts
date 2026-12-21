@@ -14,7 +14,6 @@ import { checkTemplatePreflightTarget } from "./template-preflight-target.ts";
 type Live = Parameters<typeof verifyTemplatePreflightLive>[0];
 type WorkerReadback = NonNullable<Live["workerReadback"]>;
 type Placement = Pick<WorkerReadback, "codexAcsPlacementV1">;
-type Selected = { worktree: string; toolsSha: string };
 type Mount = Parameters<typeof verifyTemplatePreflightMount>[0];
 type MountSelection = Extract<Mount, { kind: "sdk" }>;
 type Mode = "mount" | "live";
@@ -37,7 +36,6 @@ const publicFailures = new Set([
 	"PREFLIGHT_LIVE_WORKER_UNAVAILABLE", "PREFLIGHT_LIVE_WORKER_CAPACITY_DRIFT", "CAPACITY_WORKER_COMPUTE_DRIFT",
 ]);
 const sdkFailures = /^RETAINED_SDK_CAPACITY_(?:INPUT_DRIFT|MISSING|MOUNT_DRIFT|AMBIGUOUS)$/u;
-const sourcePattern = /^[a-f0-9]{40}$/u;
 
 function requireValue(value: unknown, code: string): asserts value {
 	if (!value) throw new Error(code);
@@ -54,35 +52,6 @@ function snapshot(path: string) {
 	};
 	check();
 	return { contents, check };
-}
-
-async function verifyAppSource(root: string, environment: string, inputs: CacheInputs) {
-	const { verifyCapacitySource } = inputs;
-	if (verifyCapacitySource) return { worktree: inputs.worktree, check(source: string) {
-		requireValue(source === inputs.sourceSha, sourceInvalid);
-		verifyCapacitySource();
-	} };
-	const { deploymentTools }: { deploymentTools(env: string, source: string): Selected } =
-		await import(pathToFileURL(join(root, "scripts", "deployment-release.mjs")).href);
-	const { worktree, toolsSha } = deploymentTools(environment, inputs.sourceSha);
-	const check = (source: string) => {
-		requireValue(source === inputs.sourceSha && isAbsolute(worktree) && sourcePattern.test(toolsSha), sourceInvalid);
-		const current = deploymentTools(environment, source);
-		requireValue(current.worktree === worktree && current.toolsSha === toolsSha, sourceInvalid);
-		const git = (...args: string[]) => execFileSync("git", ["--no-optional-locks", "-C", worktree, ...args],
-			{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30_000 }).trim();
-		requireValue(git("rev-parse", "HEAD") === toolsSha && !git("status", "--porcelain", "--untracked-files=all") &&
-			lstatSync(join(worktree, "packages/model-catalog/dist/index.mjs")).isFile(), sourceInvalid);
-	};
-	return { worktree, async check(source: string) {
-		try {
-			check(source);
-			// The earlier cache selection must have opened the very same App module.
-			const selected = await import(pathToFileURL(join(worktree, "deploy/ack/workload-capacity.ts")).href);
-			requireValue(selected === inputs.capacityTools, sourceInvalid);
-			check(source);
-		} catch { throw new Error(sourceInvalid); }
-	} };
 }
 
 function checkedKubeconfig() {
@@ -140,7 +109,7 @@ async function verifyMount(inputs: CacheInputs, mode: Mode, manifest: string | u
 		if (protectedApply) requireValue(isAbsolute(proofFile), mountInvalid);
 		if (protectedApply || process.env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE !== undefined) checkedKubeconfig();
 		const ledger = await readCacheLedger(inputs, { requireAdoption: true });
-		inputs.verifyCapacitySource?.();
+		inputs.verifyCapacitySource();
 		requireValue(!protectedApply || ledger, mountInvalid);
 		const protection: MountSelection["protection"] = protectedApply && ledger
 			? { kind: "protected-apply", sourceSha: inputs.sourceSha, ledger }
@@ -153,7 +122,7 @@ async function verifyMount(inputs: CacheInputs, mode: Mode, manifest: string | u
 		requireValue(moduleFile, mountInvalid);
 		const implementation: { verifyTemplatePreflightMount: typeof verifyTemplatePreflightMount } =
 			await import(pathToFileURL(moduleFile).href);
-		inputs.verifyCapacitySource?.();
+		inputs.verifyCapacitySource();
 		requireValue(typeof implementation.verifyTemplatePreflightMount === "function", mountInvalid);
 		implementation.verifyTemplatePreflightMount({
 			kind: "sdk", sourceSha: inputs.sourceSha, plan: inputs.sdkPlan, manifest, protection, mode: selectedMode,
@@ -175,14 +144,18 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 	const render = rendered === undefined ? undefined : snapshot(rendered);
 	const inputs = await readCacheInputs(root, environment, rendered);
 	render?.check();
+	inputs.verifyCapacitySource();
 	if (mode === "mount" && !inputs.sdkPlan) return;
-	const source = await verifyAppSource(root, environment, inputs);
+	const verifySource = (source: string) => {
+		requireValue(source === inputs.sourceSha, sourceInvalid);
+		inputs.verifyCapacitySource();
+	};
 	const selected = results(inputs);
 	if (mode === "mount") {
-		await source.check(inputs.sourceSha);
+		verifySource(inputs.sourceSha);
 		render?.check();
 		await verifyMount(inputs, mode, render?.contents, selected);
-		inputs.verifyCapacitySource?.();
+		inputs.verifyCapacitySource();
 		return;
 	}
 
@@ -191,12 +164,12 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 	const context = await checkTemplatePreflightTarget({
 		context: inputs.context, capacity: inputs.capacity, templatesManifest: inputs.templatesManifest, kubeconfig,
 		readNamespace: name => {
-			inputs.verifyCapacitySource?.();
+			inputs.verifyCapacitySource();
 			return JSON.parse(kubectl("get", "namespace", name, "-o", "json"));
 		},
-		verifySource: source.check,
+		verifySource,
 	}).catch(error => {
-		inputs.verifyCapacitySource?.();
+		inputs.verifyCapacitySource();
 		throw error;
 	});
 	const required = environment === "prod" && (process.env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account" ||
@@ -209,10 +182,10 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 	if (output === undefined && !required) {
 		const { templatePlacement }: { templatePlacement(worktree: string): Promise<Placement> } =
 			await import(pathToFileURL(join(root, "scripts", "template-placement.mjs")).href);
-		const placement = await templatePlacement(source.worktree);
+		const placement = await templatePlacement(inputs.worktree);
 		requireValue(typeof placement?.codexAcsPlacementV1 === "function", "PREFLIGHT_LIVE_WORKER_UNAVAILABLE");
 		workerReadback = { kubectl: (...args) => {
-			inputs.verifyCapacitySource?.();
+			inputs.verifyCapacitySource();
 			return kubectl(...args);
 		}, workloadResourceConfigurationHashV1, compute: inputs.compute,
 			codexAcsPlacementV1: placement.codexAcsPlacementV1 };
@@ -236,7 +209,6 @@ async function runVerification(root: string, environment: string, mode: Mode, re
 		ordinaryReadback: { required, output: declaration, manifest: render?.contents },
 		workerReadback, report,
 	});
-	if (!inputs.verifyCapacitySource) return verify(output, console.log);
 
 	// Publish the declaration and diagnostics only after the last source check.
 	const reports: string[] = [];

@@ -20,6 +20,8 @@ import { fileURLToPath } from "node:url";
 import { projectProductionMeasurement } from "../deploy/ack/production-template-measurement.ts";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
+import { fixturePublication } from "./support/production-template-preflight-fixture.mjs";
+
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const entryPath = "deploy/ack/template-preflight-cache-status.ts";
 let coldDispatch;
@@ -60,17 +62,11 @@ const resourceImplementation = new URL(
 	import.meta.url,
 );
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const sourceSha = "a".repeat(40);
+const dispatchSha = "a".repeat(40);
 const namespace = "agent-infra";
 const installation = {
 	namespaceUid: "fixture-namespace",
 	installationId: "fixture-install",
-};
-const context = {
-	sourceCommit: sourceSha,
-	clusterUid: "fixture-cluster",
-	namespace,
-	...installation,
 };
 const policy = {
 	schemaVersion: 1,
@@ -116,6 +112,7 @@ function fixture(
 	const bin = join(root, "bin");
 	const marker = join(root, "unexpected-command");
 	const legacyImageCalls = join(root, "legacy-image-calls");
+	const clusterUid = "fixture-cluster";
 	mkdirSync(work);
 	function save(file, value, mode = 0o600) {
 		mkdirSync(dirname(file), { recursive: true });
@@ -153,8 +150,8 @@ function fixture(
 			join(executor, "deploy/ack/retained-sdk-capacity.ts"),
 			`import { appendFileSync } from "node:fs";
 		appendFileSync(${JSON.stringify(importTrace)}, "sdk\\n");
-		export function retainedSdkCapacityPlan({ workerBindings }) {
-			return { current: { binding: workerBindings[0], sourceSha: ${JSON.stringify(sourceSha)} }, retained: [] };
+		export function retainedSdkCapacityPlan({ workerBindings, release }) {
+			return { current: { binding: workerBindings[0], sourceSha: release.source.sha }, retained: [] };
 		}
 		export const hasRetainedSdkCapacity = () => true;`,
 		);
@@ -253,8 +250,7 @@ function fixture(
 		join(app, "node_modules"),
 		"dir",
 	);
-	let toolsSha = sourceSha;
-	if (realSdk) {
+	const sourceSha = (() => {
 		save(join(app, "package.json"), { type: "module" });
 		save(join(app, ".gitignore"), "node_modules\n");
 		const gitApp = (...args) =>
@@ -274,52 +270,54 @@ function fixture(
 			"-qm",
 			"selected app",
 		);
-		toolsSha = gitApp("rev-parse", "HEAD");
-	}
+		return gitApp("rev-parse", "HEAD");
+	})();
+	const laneNamespace =
+		environment === "prod" ? namespace : "agent-infra-preview-" + environment;
+	const context = {
+		sourceCommit: sourceSha,
+		clusterUid,
+		namespace: laneNamespace,
+		...installation,
+	};
+	const release = fixturePublication(
+		sourceSha,
+		Object.fromEntries(
+			bindings.slice(0, 4).map((row) => [row.templateId, row.imageDigest]),
+		),
+		bindings[1].imageDigest,
+	);
+	const releaseFile = join(root, "publication.json");
+	save(releaseFile, release);
+	save(
+		join(deployment, "releases/templates-amd64.json"),
+		release.manifests["templates-amd64"],
+	);
+	save(join(deployment, "environments", environment, "lane.json"), {
+		release: "agent-infra",
+		environment,
+		namespace: laneNamespace,
+		cluster: { kubeSystemUid: clusterUid },
+		source: { sha: sourceSha },
+		...(environment !== "prod" && {
+			images: {
+				pullPrefix: "registry.invalid/project",
+				pullSecret: "fixture-pull",
+			},
+		}),
+	});
+	if (environment !== "prod")
+		mkdirSync(join(app, "deploy/ack/chart"), { recursive: true });
 	save(
 		join(deployment, "scripts/deployment-release.mjs"),
-		`import { appendFileSync, readFileSync } from "node:fs";
-		import { join } from "node:path";
-		const record = name => {
-			appendFileSync(${JSON.stringify(legacyImageCalls)}, name + String.fromCharCode(10));
-			if (${environment === "prod"}) throw new Error("synthetic private image method");
-		};
-		export const environmentLane = () => (${JSON.stringify({ namespace, source: { sha: sourceSha }, cluster: { kubeSystemUid: context.clusterUid } })});
-		export const releaseManifest = () => (${JSON.stringify({
-			commitSha: sourceSha,
-			images: Object.fromEntries(
-				bindings
-					.slice(0, 4)
-					.map((item) => [
-						item.templateId,
-						{ repository: item.imageRepository, digest: item.imageDigest },
-					]),
-			),
-		})});
-	export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha })});
-		export const deploymentRelease = () => (${JSON.stringify({
-			source: { sha: sourceSha },
-			manifests: {
-				"templates-amd64": {
-					images: { codex: { digest: bindings[0].imageDigest } },
-				},
-				"platform-amd64": {
-					images: { platformWorker: { digest: bindings[1].imageDigest } },
-				},
-			},
-		})});
-		export const imageConfigurationDirectory = (secrets, source) => {
-			record("imageConfigurationDirectory");
-			return join(secrets, "release-config", source);
-		};
-		export const imageConfigurationModule = (secrets, role) => {
-			record("imageConfigurationModule:" + role);
-			return readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");
-		};`,
+		`import { writeFileSync } from "node:fs";
+		writeFileSync(${JSON.stringify(legacyImageCalls)}, "unexpected import");
+		throw new Error("obsolete deployment release reader");`,
 	);
 	save(
 		join(deployment, "scripts/image-registry.mjs"),
-		"export const pullRepository = (_lane, repository) => repository;",
+		`export const pullRepository = (_lane, repository) => "registry.invalid/" +
+			repository.split("/").at(-1).replace("agent-runtime-", "");`,
 	);
 	save(
 		join(deployment, "scripts/template-placement.mjs"),
@@ -333,18 +331,6 @@ function fixture(
 	);
 	const rendered = join(root, "rendered.yaml");
 	save(rendered, "kind: Deployment\n");
-	save(
-		join(bin, "git"),
-		`#!/bin/sh
-[ "$1" = "--no-optional-locks" ] && [ "$2" = "-C" ] && [ "$3" = "${app}" ] || exec /usr/bin/git "$@"
-case "$4:$5" in
-	rev-parse:HEAD) echo "${toolsSha}";;
-	status:--porcelain) ;;
-	*) echo "$*" >> "${marker}"; exit 3;;
-esac
-`,
-		0o700,
-	);
 	save(
 		join(bin, "kubectl"),
 		`#!/bin/sh\necho "$*" >> "${marker}"\nexit 3\n`,
@@ -463,21 +449,23 @@ esac
 					PATH: `${bin}:/usr/bin:/bin`,
 					HOME: root,
 					TMPDIR: work,
-					GITHUB_WORKSPACE: executor,
+					GITHUB_WORKSPACE: environment === "p1" ? app : executor,
 					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: executorTree,
-					GITHUB_SHA: sourceSha,
+					GITHUB_SHA: environment === "p1" ? sourceSha : dispatchSha,
+					AGENT_INFRA_SOURCE_WORKTREE: app,
+					...(environment === "p1" && {
+						GITHUB_REPOSITORY: "AgoraIO-Extensions/agent-infra",
+						GITHUB_REF: "refs/heads/main",
+						GITHUB_REF_PROTECTED: "true",
+						AGENT_INFRA_CHART_DIR: join(app, "deploy/ack/chart"),
+					}),
+					...(realSdk && { AGENT_INFRA_RELEASE_FILE: releaseFile }),
 					...env,
 				},
 			},
 		);
-		if (environment === "prod")
-			assert.equal(
-				existsSync(legacyImageCalls),
-				false,
-				existsSync(legacyImageCalls)
-					? readFileSync(legacyImageCalls, "utf8")
-					: "",
-			);
+		assert.equal(existsSync(legacyImageCalls), false);
+
 		return result;
 	};
 	const status = (...args) => {
@@ -508,6 +496,7 @@ esac
 		installationFile,
 		marker,
 		legacyImageCalls,
+		releaseFile,
 		save,
 		secrets,
 		spawn,
@@ -525,8 +514,19 @@ esac
 }
 
 test("an unborn protected dispatch reads its trusted index for dual-compute cache status", (t) => {
-	const { status, rendered, importTrace } = fixture(t, { archiveOnly: true });
-	const result = status(["--rendered", rendered]);
+	const { status, spawn, rendered, importTrace, releaseFile, marker } = fixture(
+		t,
+		{ archiveOnly: true },
+	);
+	const args = ["--rendered", rendered];
+	const missing = spawn(args);
+	assert.equal(missing.status, 2, missing.stderr);
+	assert.equal(missing.stdout, "");
+	assert.equal(missing.stderr, "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE\n");
+	assert.equal(existsSync(marker), false);
+	assert.equal(readFileSync(importTrace, "utf8"), "tool\nsdk\n");
+	rmSync(importTrace);
+	const result = status(args, { AGENT_INFRA_RELEASE_FILE: releaseFile });
 	assert.deepEqual(
 		[result.current, result.retained, result.protectedToolProtocolVersion],
 		[true, true, 1],
@@ -762,18 +762,11 @@ test("the production cache-status command accepts a single Codex SDK binding fro
 	assert.equal(existsSync(f.marker), false);
 });
 
-test("non-production cache status keeps the private configuration and selection calls", (t) => {
+test("p1 cache status reads historical configuration with its protected tools", (t) => {
 	const f = fixture(t, { environment: "p1" });
 	const hit = f.status();
 	assert.deepEqual([hit.current, hit.retained], [true, true]);
-	assert.deepEqual(
-		readFileSync(f.legacyImageCalls, "utf8").trim().split("\n"),
-		[
-			"imageConfigurationDirectory",
-			"imageConfigurationModule:worker",
-			"imageConfigurationModule:api",
-		],
-	);
+	assert.equal(existsSync(f.legacyImageCalls), false);
 });
 
 test("the real dual-compute command requires its own protected SDK tools and projects both computes", (t) => {
@@ -845,7 +838,7 @@ test("the real dual-compute command requires its own protected SDK tools and pro
 	f.save(f.rendered, helm.stdout);
 	const args = ["--rendered", f.rendered];
 	f.save(join(f.work, "executor-commit.json"), {
-		sha: sourceSha,
+		sha: dispatchSha,
 		tree: { sha: f.executorTree },
 	});
 	const workflow = {
@@ -854,7 +847,7 @@ test("the real dual-compute command requires its own protected SDK tools and pro
 		GITHUB_REF: "refs/heads/main",
 		GITHUB_REF_PROTECTED: "true",
 		GITHUB_EVENT_NAME: "workflow_dispatch",
-		GITHUB_WORKFLOW_SHA: sourceSha,
+		GITHUB_WORKFLOW_SHA: dispatchSha,
 		GITHUB_WORKFLOW_REF:
 			"AgoraIO-Extensions/agent-infra/.github/workflows/deploy-production.yml@refs/heads/main",
 		AGENT_INFRA_PRODUCTION_PHASE: "plan",

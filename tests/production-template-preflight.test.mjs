@@ -32,6 +32,7 @@ import {
 	existsSync,
 	readdirSync,
 	readFileSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -283,6 +284,7 @@ test("an earlier Apply with an unknown outcome does not count as a replay of thi
 test("changed original SDK capacity bytes fail before starting the current measurement", (t) => {
 	const f = productionPreflightFixture(t, {
 		layout: "dual",
+		oldRelease: false,
 		historical: true,
 		releaseScoped: true,
 	});
@@ -327,4 +329,12 @@ test("failed, unknown and expired child results never adopt a release or leave p
 			}
 		});
 	}
+});
+
+test("protected Apply refuses missing selected release material before its first read or measurement", (t) => {
+	const f = productionPreflightFixture(t, { oldRelease: false });
+	rmSync(f.releaseFile);
+	safeResult(f.run(), 2, "PREFLIGHT_RELEASE_SOURCE_MISMATCH");
+	assert.deepEqual(f.commands(), []);
+	noMeasurement(f);
 });

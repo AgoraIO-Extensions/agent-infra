@@ -148,7 +148,6 @@ export async function readProtectedProductionTemplatePreflight(
 		pin(releaseFile, "file", "PREFLIGHT_RELEASE_SOURCE_MISMATCH"), pin(settingsPath, "file", inputInvalid),
 		...(originalsFile ? [pin(originalsFile, "private", "RETAINED_SDK_CAPACITY_INPUT_DRIFT")] : []),
 		...[
-			join(deploymentRoot, "scripts/deployment-release.mjs"),
 			join(deploymentRoot, "scripts/image-registry.mjs"),
 			join(deploymentRoot, "scripts/template-placement.mjs"),
 			join(deploymentRoot, "environments", environment, "lane.json"),
@@ -167,7 +166,10 @@ export async function readProtectedProductionTemplatePreflight(
 	const rendered = readFileSync(renderedFile, "utf8");
 	assert(rendered.trim(), "TEMPLATE_PREFLIGHT_RENDER_INVALID");
 
-	const inputs = await readCacheInputs(deploymentRoot, environment, renderedFile, { requireDispatch: true });
+	const inputs = await readCacheInputs(deploymentRoot, environment, renderedFile, {
+		requireDispatch: true, expectedSourceSha: proof.sourceCommit,
+	});
+	pins.push(inputs.deployment.confirm);
 	assert(inputs.sourceSha === proof.sourceCommit && inputs.secrets === secrets &&
 		inputs.context.namespace === "agent-infra" && inputs.tool && inputs.executorFile, planDrift);
 	for (const entry of ["production-template-preflight.ts", "production-template-preflight-inputs.ts",
@@ -177,9 +179,8 @@ export async function readProtectedProductionTemplatePreflight(
 		assert(inputs.imageDirectory === join(secrets, "release-config", inputs.sourceSha), inputInvalid);
 		pins.push(pin(inputs.imageDirectory, "directory", inputInvalid));
 	}
-	const deployment = await import(pathToFileURL(join(deploymentRoot, "scripts/deployment-release.mjs")).href);
 	const registry = await import(pathToFileURL(join(deploymentRoot, "scripts/image-registry.mjs")).href);
-	const lane = deployment.environmentLane(deploymentRoot, environment);
+	const { lane } = inputs;
 	assert(lane.source.sha === inputs.sourceSha && lane.namespace === inputs.context.namespace &&
 		lane.cluster.kubeSystemUid === inputs.context.clusterUid && typeof registry.templatePreflightPull === "function", inputInvalid);
 	const app = await selectedApp(worktree, inputs);
@@ -192,7 +193,9 @@ export async function readProtectedProductionTemplatePreflight(
 	const initial = planInputs(inputs);
 	const verifyMeasuredSource = async (source: string) => {
 		verifySource(source);
-		const observed = await readCacheInputs(deploymentRoot, environment, renderedFile, { requireDispatch: true });
+		const observed = await readCacheInputs(deploymentRoot, environment, renderedFile, {
+			requireDispatch: true, selection: inputs.deployment,
+		});
 		assert(isDeepStrictEqual(planInputs(observed), initial) &&
 			isDeepStrictEqual(observed.settings(true), settings), "PREFLIGHT_CAPACITY_POLICY_DRIFT");
 		verifySource(source);

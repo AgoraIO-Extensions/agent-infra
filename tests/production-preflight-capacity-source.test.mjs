@@ -335,36 +335,16 @@ syncBuiltinESMExports();
 });
 
 test("protected live verification requires the ignored built App catalog to remain a regular file", async (t) => {
-	const f = productionPreflightFixture(t, { releaseScoped: true });
+	const f = productionPreflightFixture(t, {
+		releaseScoped: true,
+		ignoredCatalog: true,
+	});
 	ready(f);
 	const catalog = "packages/model-catalog/dist/index.mjs";
 	const file = join(f.app, catalog);
 	const backup = file + ".saved";
 	const git = (...args) =>
 		execFileSync("git", ["-C", f.app, ...args], { encoding: "utf8" }).trim();
-	// Publication source stays fixed while the separately selected App checkout models an ignored build.
-	appendFileSync(join(f.app, ".gitignore"), "**/dist/\n");
-	git("rm", "--cached", catalog);
-	git("add", ".gitignore");
-	git(
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"-c",
-		"commit.gpgsign=false",
-		"commit",
-		"-qm",
-		"ignore build",
-	);
-	const selected = join(f.deployment, "scripts/deployment-release.mjs");
-	const originalSelection = readFileSync(selected, "utf8");
-	const selection = originalSelection.replace(
-		"worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha}",
-		`worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha: ${JSON.stringify(git("rev-parse", "HEAD"))}}`,
-	);
-	assert.notEqual(selection, originalSelection);
-	writeFileSync(selected, selection);
 	assert.equal(git("ls-files", catalog), "");
 	assert.equal(git("status", "--porcelain"), "");
 
@@ -422,4 +402,27 @@ ${replacement === "directory" ? `mkdirSync(${target});` : replacement === "symli
 		}
 		assert.equal(f.jobs().length, 4);
 	}
+});
+
+test("live and mount reject an explicit release replaced during image input selection", (t) => {
+	const f = productionPreflightFixture(t, { oldRelease: false });
+	const output = join(f.root, "changed-release-readback.json");
+	const original = readFileSync(f.releaseFile);
+	appendFileSync(
+		join(f.deployment, "scripts/image-registry.mjs"),
+		`
+		import { renameSync, copyFileSync } from "node:fs";
+		const path = ${JSON.stringify(f.releaseFile)};
+		renameSync(path, path + ".previous");
+		copyFileSync(path + ".previous", path);
+	`,
+	);
+	refused(mount(f), "template-preflight: PREFLIGHT_SOURCE_INVALID");
+	assert.deepEqual(readFileSync(f.releaseFile), original);
+	assert.ok(existsSync(f.releaseFile + ".previous"));
+	refused(live(f, output), "template-preflight: PREFLIGHT_SOURCE_INVALID");
+	refused(cache(f), "TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE");
+	assert.deepEqual(f.commands(), []);
+	assert.deepEqual(f.jobs(), []);
+	assert.equal(existsSync(output), false);
 });

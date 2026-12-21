@@ -5,10 +5,10 @@ import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { WorkloadResourceConfigurationV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import type { projectProductionMeasurement, readProductionPreflightProtection } from "./production-template-measurement.ts";
-import { isProductionPreflightWorkflow, resolveProductionPreflightCapacitySource, verifyProductionPreflightApp } from "./production-preflight-source.ts";
+import { isProductionPreflightWorkflow, resolveProductionPreflightCapacitySource } from "./production-preflight-source.ts";
 import type { parseTemplateModelBindings } from "./retained-capacity.ts";
 import type * as Sdk from "./retained-sdk-capacity.ts";
-import { productionPreflightImageInputs } from "./template-preflight-image-inputs.ts";
+import { selectDeploymentReleaseInputs } from "./deployment-release-inputs.ts";
 import type * as Capacity from "./workload-capacity.ts";
 
 export const drivers = { codex: "codex", claude: "claude", opencode: "acp", pi: "pi" };
@@ -44,18 +44,8 @@ type JobPreparation = {
 	runDeployedTemplatePreflightJob?: unknown;
 	templatePreflightJobCapacityPolicy: (job: Record<string, unknown>) => Parameters<typeof projectProductionMeasurement>[2];
 };
-type Deployment = {
-	environmentLane(root: string, env: string): {
-		namespace: string; source: { sha: string }; cluster: { kubeSystemUid: string }; images?: { pullPrefix?: string };
-	};
-	releaseManifest(root: string, name: string): {
-		commitSha: string; images: Record<TemplateId, { repository: string; digest: string }>;
-	};
-	deploymentTools(env: string, source: string): { worktree: string; toolsSha: string };
-	imageConfigurationDirectory(secrets: string, source: string): string | undefined;
-	imageConfigurationModule(secrets: string, role: string, release: string | undefined, env: string): string;
-	deploymentRelease(): Parameters<typeof Sdk.retainedSdkCapacityPlan>[0]["release"];
-};
+type ReleaseSelection = ReturnType<typeof selectDeploymentReleaseInputs>;
+const publishedPrefix = "ghcr.io/agoraio-extensions/agent-infra";
 type Placement = {
 	renderedCodexAcsPlacementV1(rendered: string, namespace: string): Compute | undefined;
 	admittedSessionComputes?(documents: object[], namespace: string): readonly string[] | undefined;
@@ -73,10 +63,6 @@ const shaPattern = /^[a-f0-9]{40}$/u;
 const toolDrift = "PREFLIGHT_PROTECTED_TOOL_DRIFT";
 const dispatchRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const importFile = <T>(path: string): Promise<T> => import(pathToFileURL(path).href);
-const git = (root: string, ...args: string[]) => execFileSync("git", ["--no-optional-locks", "-C", root, ...args], {
-	encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-}).trim();
-
 function protectedDispatch(root: string, tree: string, sha: string) {
 	const drift = toolDrift;
 	if (!isAbsolute(root) || !shaPattern.test(tree) || !shaPattern.test(sha)) return fail(drift);
@@ -135,11 +121,14 @@ export function parseCacheJson(bytes: Buffer) {
 }
 
 /** Resolve the existing deployment inputs and selected App helpers before reading cache evidence. */
-export async function readCacheInputs(root: string, environment: string, rendered?: string, { requireDispatch = false } = {}) {
+export async function readCacheInputs(root: string, environment: string, rendered?: string, {
+	requireDispatch = false, expectedSourceSha, selection,
+}: { requireDispatch?: boolean; expectedSourceSha?: string; selection?: ReleaseSelection } = {}) {
 	if (!isAbsolute(root) || !/^[a-z][a-z0-9-]{0,30}$/u.test(environment)) fail();
 	const capacityDispatch = environment === "prod" ? await productionCapacityDispatch(requireDispatch) : undefined;
-	const deployment = await importFile<Deployment>(join(root, "scripts/deployment-release.mjs"));
-	const lane = deployment.environmentLane(root, environment);
+	const deployment = selection ?? selectDeploymentReleaseInputs({ root, environment, publishedPrefix, allowLegacy: true });
+	const lane = deployment.environmentLane();
+	if (expectedSourceSha !== undefined && lane.source.sha !== expectedSourceSha) fail("PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const sourceSha = lane.source.sha;
 	const { namespace } = lane;
 	const secrets = join(root, ".secrets", environment);
@@ -147,28 +136,22 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const capacityBytes = readFileSync(capacityPath);
 	const capacity = parseCacheJson(capacityBytes);
 	const installation = parseCacheJson(readFileSync(join(secrets, "material", "installation.json")));
-	const productionImages = environment === "prod" ? productionPreflightImageInputs(secrets, sourceSha) : undefined;
-	const imageDirectory = productionImages ? productionImages.imageDirectory : deployment.imageConfigurationDirectory(secrets, sourceSha);
-	const templatesManifest = deployment.releaseManifest(root, "templates-amd64");
-	const { worktree, toolsSha } = deployment.deploymentTools(environment, sourceSha);
+	const imageDirectory = deployment.imageConfigurationDirectory();
+	const templatesManifest = deployment.releaseManifest("templates-amd64");
+	const { worktree } = (() => {
+		try { return deployment.deploymentTools(); }
+		catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
+	})();
 	const catalog = join(worktree, "packages/model-catalog/dist/index.mjs");
-	if (!capacityDispatch && (!isAbsolute(worktree) || !shaPattern.test(toolsSha) || git(worktree, "rev-parse", "HEAD") !== toolsSha ||
-		git(worktree, "status", "--porcelain", "--untracked-files=all") ||
-		!existsSync(catalog))) fail();
-	const verifyApp = () => {
+	const confirmSelection = () => {
 		try {
-			const selected = deployment.deploymentTools(environment, sourceSha);
-			if (selected.worktree !== worktree || selected.toolsSha !== toolsSha) throw new Error();
-			verifyProductionPreflightApp(worktree, toolsSha, process.env.AGENT_INFRA_SOURCE_WORKTREE);
-			// The App's built catalog is ignored by Git. Check it at each protected source boundary.
+			deployment.confirm();
+			// Git does not track the App's built catalog.
 			if (!lstatSync(catalog).isFile()) throw new Error();
 		} catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
 	};
-	const verifyCapacitySource = capacityDispatch && (() => {
-		capacityDispatch.verifyCurrent();
-		verifyApp();
-	});
-	verifyCapacitySource?.();
+	const verifyCapacitySource = () => { capacityDispatch?.verifyCurrent(); confirmSelection(); };
+	verifyCapacitySource();
 	if (templatesManifest.commitSha !== sourceSha || !installation.namespaceUid || !installation.installationId ||
 		!lane.cluster.kubeSystemUid || !namespace || capacity.schemaVersion !== 1) fail();
 	const context = { sourceCommit: sourceSha, clusterUid: lane.cluster.kubeSystemUid, namespace,
@@ -231,14 +214,21 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	};
 	const ids: TemplateId[] = compute ? ["codex"] : templateIds;
 	const { pullRepository } = await importFile<{ pullRepository(lane: unknown, repository: string): string }>(join(root, "scripts/image-registry.mjs"));
+	verifyCapacitySource();
 	const repositories = Object.fromEntries(Object.entries(templatesManifest.images).map(([id, image]) => [id, pullRepository(lane, image.repository)]));
-	const module = (role: "worker" | "api") => productionImages
-		? productionImages.readModule(role)
-		: deployment.imageConfigurationModule(secrets, role, imageDirectory, environment);
+	confirmSelection();
+	const module = (role: "worker" | "api") => {
+		try { return deployment.imageConfigurationModule(role); }
+		catch (error) {
+			if (error instanceof Error && error.message === "DEPLOY_RELEASE_INPUT_CHANGED") return fail("PREFLIGHT_SOURCE_INVALID");
+			throw error;
+		}
+	};
 	const { parseTemplateModelBindings } = await import("./retained-capacity.ts");
 	const workerBindings = parseTemplateModelBindings(module("worker"), repositories, compute ? "codex" : undefined);
 	const api = () => apiTemplateBindings(module("api"), ids, requireFromApp("typescript"));
 	const settings = (protectedMeasurement = false): Settings => {
+		confirmSelection();
 		const value = parseCacheJson(readFileSync(join(root, "environments", environment, "template-preflight.json")));
 		const concurrency = value.retainedConcurrency;
 		if (protectedMeasurement && (value.schemaVersion !== 1 || (concurrency !== undefined &&
@@ -250,6 +240,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 			if (!binding || !value.templates?.[id] || binding.configurationRevision !== value.templates[id].configurationRevision ||
 				binding.imageDigest !== digest || binding.transport !== workerBindings.find(row => row.templateId === id && row.imageDigest === digest)?.transport) fail();
 		}
+		confirmSelection();
 		return value;
 	};
 	const resources = await upstream<typeof import("../../packages/platform-core/src/workload-resource-configuration.ts")>(
@@ -279,14 +270,15 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		// #5530: read the selected deployment repository's registry inputs.
 		const { registryAdmissionInputs } = await importFile<{ registryAdmissionInputs(root: string, env: string):
 			Parameters<typeof Sdk.retainedSdkCapacityPlan>[0]["registry"] }>(join(root, "scripts/standard-template-registry-gate.mjs"));
-		sdkPlan = sdk.retainedSdkCapacityPlan({ manifest, namespace, release: deployment.deploymentRelease(),
+		const release = deployment.deploymentRelease() ?? fail("RETAINED_SDK_CAPACITY_INPUT_DRIFT");
+		sdkPlan = sdk.retainedSdkCapacityPlan({ manifest, namespace, release,
 			releaseBinding: releaseBindings?.get("codex") ?? fail(), workerBindings, registry: registryAdmissionInputs(root, environment),
 			declaration: capacityBytes }) ?? fail("SESSION_RECOVERY_MEASUREMENT_UNAVAILABLE");
 		current = current.map(target => target.binding.templateId === "codex" ? sdkPlan!.current : target);
 		retained = [...retained.filter(({ binding }) => binding.templateId !== "codex" || binding.transport !== "paseo-sdk-pod"), ...sdkPlan.retained];
 	}
-	verifyCapacitySource?.();
-	return { sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids, worktree,
+	verifyCapacitySource();
+	return { deployment, lane, sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids, worktree,
 		executorFile, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools,
 		validateCapacityBindings, verifyCapacitySource, workerBindings, current, retained };
 }

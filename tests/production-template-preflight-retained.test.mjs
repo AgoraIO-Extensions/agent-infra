@@ -261,3 +261,37 @@ test("a later protected Apply measures only the target missing from a partial ar
 		prior,
 	);
 });
+
+test("retained Apply does not start a batch when its selected publication is replaced during the identity read", (t) => {
+	const f = productionPreflightFixture(t, {
+		retained: true,
+		oldRelease: false,
+	});
+	const preload = join(f.root, "replace-publication.mjs");
+	f.save(
+		preload,
+		`
+		import subprocess from "node:child_process";
+		import { renameSync, copyFileSync } from "node:fs";
+		import { syncBuiltinESMExports } from "node:module";
+		const exec = subprocess.execFileSync;
+		subprocess.execFileSync = (program, args, ...rest) => {
+			const result = exec(program, args, ...rest);
+			if (program === "kubectl" && args.includes("whoami")) {
+				const release = ${JSON.stringify(f.releaseFile)};
+				renameSync(release, release + ".prior");
+				copyFileSync(release + ".prior", release);
+			}
+			return result;
+		};
+		syncBuiltinESMExports();
+	`,
+	);
+	check(
+		f,
+		f.run({ NODE_OPTIONS: "--import=" + preload }),
+		"PREFLIGHT_RELEASE_SOURCE_MISMATCH",
+	);
+	assert.deepEqual(f.commands(), ["auth whoami -o json"]);
+	assert.deepEqual(f.jobs(), []);
+});

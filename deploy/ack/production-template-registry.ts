@@ -5,12 +5,12 @@ import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { selectDeploymentReleaseInputs } from "./deployment-release-inputs.ts";
 import { resolveProductionPreflightSource, verifyProductionPreflightApp } from "./production-preflight-source.ts";
 import type { validateStandardTemplateRegistryDeploymentV1 } from "./standard-template-registry-preflight.ts";
 
 type Gate = typeof validateStandardTemplateRegistryDeploymentV1;
 type Inputs = Omit<Parameters<Gate>[0], "documents" | "namespace"> & { lane: { namespace: string; source: { sha: string } } };
-type Selection = { worktree: string; toolsSha: string };
 
 const failure = {
 	status: "failed", failureCode: "STANDARD_TEMPLATE_REGISTRY_INPUT_INVALID", consumer: "shared", businessVerified: false,
@@ -40,20 +40,29 @@ function readManifest(file: string, packageFile: string) {
 export async function productionTemplateRegistryGate(root: string, env: string, rendered: string, kubeconfig?: string) {
 	assert(isAbsolute(root) && environmentName.test(env) && rendered);
 	root = realpathSync(root);
+	const deployment = selectDeploymentReleaseInputs({
+		root, environment: env, publishedPrefix: "ghcr.io/agoraio-extensions/agent-infra", allowLegacy: true,
+	});
+	const lane = deployment.environmentLane();
+	const manifest = lane.standardTemplateRegistry === undefined ? undefined : deployment.releaseManifest("templates-amd64");
 	const { registryAdmissionInputs } = await importFile<{ registryAdmissionInputs(root: string, env: string): Inputs | undefined }>(
 		join(root, "scripts/standard-template-registry-gate.mjs"));
+	deployment.confirm();
 	const input = registryAdmissionInputs(root, env);
+	deployment.confirm();
 	if (!input) return { status: "skipped", reason: "standard-template Registry not configured" } as const;
 
 	const sourceSha = input.lane.source.sha;
 	const namespace = input.lane.namespace;
-	assert(/^[a-f0-9]{40}$/u.test(sourceSha) && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(namespace));
+	assert(sourceSha === lane.source.sha && namespace === lane.namespace && manifest);
+	for (const [id, image] of Object.entries(manifest.images))
+		assert(input.currentTemplates[id]?.digest === image.digest);
 	const path = resolveProductionPreflightSource();
-	const { deploymentTools } = await importFile<{ deploymentTools(env: string, sha: string): Selection }>(
-		join(root, "scripts/deployment-release.mjs"));
-	const { worktree, toolsSha } = deploymentTools(env, sourceSha);
-	const app = verifyProductionPreflightApp(worktree, toolsSha, process.env.AGENT_INFRA_SOURCE_WORKTREE);
-	const { documents, confirm } = readManifest(rendered, app);
+	const { worktree, toolsSha } = deployment.deploymentTools();
+	const app = verifyProductionPreflightApp(worktree, toolsSha);
+	const { documents, confirm: confirmManifest } = readManifest(rendered, app);
+	const confirm = () => { deployment.confirm(); confirmManifest(); };
+	confirm();
 	const { name, key } = input.binding.credentialsSecretRef;
 	assert(/^[a-z0-9][a-z0-9.-]*$/u.test(name) && typeof key === "string" && key.length > 0);
 
@@ -74,6 +83,7 @@ export async function productionTemplateRegistryGate(root: string, env: string, 
 	assert(typeof validate === "function");
 	confirm();
 	const receipt = validate({ ...input, documents, namespace });
+	confirm();
 	if (receipt.status === "passed") {
 		assert(Number.isSafeInteger(receipt.templateBindings) && receipt.templateBindings >= 0);
 		return { status: "passed", templateBindings: receipt.templateBindings, businessVerified: false, sourceSha } as const;

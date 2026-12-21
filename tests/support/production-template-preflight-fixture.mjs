@@ -23,6 +23,7 @@ import {
 	productionPreflightCutoverBoundary,
 } from "../../deploy/ack/preflight-attempts.ts";
 import { profileKey } from "../../deploy/ack/preflight-results.ts";
+import { requiredPublishedImages } from "../../deploy/ack/production-render-values.ts";
 import {
 	piContainerResources,
 	workloadResourceConfigurationHashV1,
@@ -32,6 +33,55 @@ const repository = realpathSync(
 	fileURLToPath(new URL("../..", import.meta.url)),
 );
 const templateIds = ["codex", "claude", "opencode", "pi"];
+export const fixturePublishedPrefix = "ghcr.io/agoraio-extensions/agent-infra";
+
+export function fixturePublication(
+	sha,
+	templateDigests,
+	workerDigest,
+	previewSlot,
+) {
+	const manifests = Object.fromEntries(
+		Object.entries(requiredPublishedImages).map(([group, images]) => [
+			group,
+			{
+				schemaVersion: 1,
+				commitSha: sha,
+				platform: "linux/amd64",
+				images: Object.fromEntries(
+					Object.entries(images).map(([role, name], index) => [
+						role,
+						{
+							repository: fixturePublishedPrefix + "/" + name,
+							digest:
+								(group === "templates-amd64"
+									? templateDigests?.[role]
+									: group === "platform-amd64" && role === "platformWorker"
+										? workerDigest
+										: undefined) ?? "sha256:" + String(index + 1).repeat(64),
+						},
+					]),
+				),
+			},
+		]),
+	);
+	if (previewSlot)
+		manifests["runtime-host"].images.customBase = {
+			repository: fixturePublishedPrefix + "/custom-agent-base",
+			digest: "sha256:" + "8".repeat(64),
+		};
+	return {
+		source: {
+			sha,
+			repository: "AgoraIO-Extensions/agent-infra",
+			releaseRun: 42,
+			attempt: 1,
+			...(previewSlot && { previewSlot, branchSha256: "c".repeat(64) }),
+		},
+		manifests,
+	};
+}
+
 const workerDigest = "sha256:" + "b".repeat(64);
 const namespace = "agent-infra";
 const clusterUid = "fixture-cluster";
@@ -256,6 +306,7 @@ export function productionPreflightFixture(
 		retainedCount = 2,
 		headed = false,
 		capacityDecisions = false,
+		ignoredCatalog = false,
 	} = {},
 ) {
 	const root = realpathSync(
@@ -311,7 +362,10 @@ export function validateCapacityBindings(...args) {
 		);
 	}
 	save(join(app, "package.json"), { type: "module" });
-	save(join(app, ".gitignore"), "node_modules\n");
+	save(
+		join(app, ".gitignore"),
+		ignoredCatalog ? "node_modules\n**/dist/\n" : "node_modules\n",
+	);
 	symlinkSync(
 		join(repository, "node_modules"),
 		join(app, "node_modules"),
@@ -319,9 +373,9 @@ export function validateCapacityBindings(...args) {
 	);
 	const sourceSha = stageGit(app, true);
 
-	cpSync(join(repository, "deploy/ack"), join(dispatch, "deploy/ack"), {
-		recursive: true,
-	});
+	for (const dir of ["deploy/ack", "deploy/release"]) {
+		cpSync(join(repository, dir), join(dispatch, dir), { recursive: true });
+	}
 	save(join(dispatch, "package.json"), { type: "module" });
 	save(join(dispatch, ".gitignore"), "node_modules\n");
 	symlinkSync(
@@ -378,7 +432,7 @@ assert(Array.isArray(requests)`,
 		templateIds.map((id, index) => [
 			id,
 			{
-				repository: `fixture.invalid/published/${id}`,
+				repository: `${fixturePublishedPrefix}/agent-runtime-${id}`,
 				digest: "sha256:" + String(index + 1).repeat(64),
 			},
 		]),
@@ -419,18 +473,20 @@ assert(Array.isArray(requests)`,
 		platform: "linux/amd64",
 		images,
 	};
-	const deploymentRelease = {
-		source: { sha: sourceSha },
-		manifests: {
-			"templates-amd64": manifest,
-			"platform-amd64": {
-				images: { platformWorker: { digest: workerDigest } },
-			},
-		},
-	};
-	save(releaseFile, deploymentRelease);
+	save(
+		releaseFile,
+		fixturePublication(
+			sourceSha,
+			Object.fromEntries(
+				Object.entries(images).map(([id, image]) => [id, image.digest]),
+			),
+			workerDigest,
+		),
+	);
 	save(join(deployment, "releases/templates-amd64.json"), manifest);
 	save(join(deployment, "environments/prod/lane.json"), {
+		environment: "prod",
+		release: "agent-infra",
 		source: { sha: sourceSha },
 		namespace,
 		cluster: { kubeSystemUid: clusterUid },
@@ -461,27 +517,9 @@ assert(Array.isArray(requests)`,
 		})};`,
 	);
 	save(
-		join(deployment, "scripts/deployment-release.mjs"),
-		`
-		import { readFileSync, existsSync } from "node:fs";
-		import { join } from "node:path";
-		const json = file => JSON.parse(readFileSync(file, "utf8"));
-		export const environmentLane = (root, env) => json(join(root, "environments", env, "lane.json"));
-		export const releaseManifest = (root, name) => process.env.AGENT_INFRA_RELEASE_FILE
-			? deploymentRelease().manifests[name] : json(join(root, "releases", name + ".json"));
-		export const deploymentTools = (_env, toolsSha) => ({worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha});
-		export const deploymentRelease = () => json(${JSON.stringify(releaseFile)});
-		export const imageConfigurationDirectory = (secrets, source) => {
-			const path = join(secrets, "release-config", source);
-			return existsSync(path) ? path : undefined;
-		};
-		export const imageConfigurationModule = (secrets, role) => readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");
-	`,
-	);
-	save(
 		join(deployment, "scripts/image-registry.mjs"),
 		`
-		export const pullRepository = (_lane, repository) => repository.replace("/published/", "/mirror/");
+		export const pullRepository = (_lane, repository) => repository.replace(${JSON.stringify(fixturePublishedPrefix + "/agent-runtime-")}, "fixture.invalid/mirror/");
 		export const templatePreflightPull = (lane, _id, image) => ({
 			image: { ...image, repository: pullRepository(lane, image.repository) }, imagePullSecret: lane.images.pullSecret,
 		});`,
@@ -853,6 +891,7 @@ assert(Array.isArray(requests)`,
 		deployment,
 		state,
 		proof,
+		releaseFile,
 		proofFile,
 		tuples,
 		keys,

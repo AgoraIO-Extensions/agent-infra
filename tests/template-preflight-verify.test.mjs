@@ -33,6 +33,7 @@ import {
 	piContainerResources,
 	workloadResourceConfigurationHashV1,
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { fixturePublication } from "./support/production-template-preflight-fixture.mjs";
 
 const entry = fileURLToPath(
 	new URL("../deploy/ack/template-preflight-verify.ts", import.meta.url),
@@ -160,17 +161,10 @@ test("a dispatch archive loads read-only commands before the selected SDK depend
 	verifyUnselectedInput();
 });
 
-const sourceSha = "a".repeat(40);
 const namespace = "agent-infra";
 const installation = {
 	namespaceUid: "fixture-namespace",
 	installationId: "fixture-installation",
-};
-const context = {
-	sourceCommit: sourceSha,
-	clusterUid: "fixture-cluster",
-	namespace,
-	...installation,
 };
 const capacity = {
 	schemaVersion: 1,
@@ -187,8 +181,6 @@ const sdk = "paseo-sdk-pod";
 const digest = (char) => `sha256:${char.repeat(64)}`;
 const encoded = (bytes) => Buffer.from(bytes).toString("base64");
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const archiveBytes = (profiles) =>
-	JSON.stringify({ schemaVersion: 1, sourceSha, profiles });
 const imageRegistry = "registry.invalid/platform";
 const templateIds = ["codex", "claude", "opencode", "pi"];
 const binding = (templateId, char) => ({
@@ -200,12 +192,6 @@ const binding = (templateId, char) => ({
 	imageRepository: `${imageRegistry}/agent-runtime-${templateId}`,
 });
 const workerDigest = digest("f");
-const ingress = JSON.stringify({
-	apiVersion: "networking.k8s.io/v1",
-	kind: "Ingress",
-	metadata: { name: "agent-infra-web", namespace },
-	spec: { ingressClassName: "fixture-ingress" },
-});
 const settings = (templateId) => ({
 	modelId: "test-model",
 	modelOptionId: "fixture:option",
@@ -263,8 +249,6 @@ function fixture(t, { session, environment = "prod" } = {}) {
 	const verifyInput = join(root, "readback-input.json");
 	const ledger = join(root, "attempts.json");
 	const secrets = join(root, ".secrets", environment);
-	const selected = join(secrets, "release-config", sourceSha);
-	const profilesFile = join(selected, profileKey);
 	const liveFile = join(root, "worker-live.json");
 	const readFailure = join(root, "cluster-failure");
 	const drift = join(root, "source-drift");
@@ -296,7 +280,27 @@ function fixture(t, { session, environment = "prod" } = {}) {
 		"dir",
 	);
 	freeze(app);
-	const toolsSha = git(app, "rev-parse", "HEAD");
+	const sourceSha = git(app, "rev-parse", "HEAD");
+	const namespace =
+		environment === "prod"
+			? "agent-infra"
+			: "agent-infra-preview-" + environment;
+	const context = {
+		sourceCommit: sourceSha,
+		clusterUid: "fixture-cluster",
+		namespace,
+		...installation,
+	};
+	const selected = join(secrets, "release-config", sourceSha);
+	const profilesFile = join(selected, profileKey);
+	const archiveBytes = (profiles) =>
+		JSON.stringify({ schemaVersion: 1, sourceSha, profiles });
+	const ingress = JSON.stringify({
+		apiVersion: "networking.k8s.io/v1",
+		kind: "Ingress",
+		metadata: { name: "agent-infra-web", namespace },
+		spec: { ingressClassName: "fixture-ingress" },
+	});
 	for (const path of [
 		"deploy/ack/template-preflight-mount.ts",
 		"deploy/ack/retained-sdk-capacity.ts",
@@ -316,23 +320,38 @@ function fixture(t, { session, environment = "prod" } = {}) {
 		...(session && { transport: sdk }),
 	};
 	const workerBindings = [...current, retained];
-	const release = {
+	const release = fixturePublication(
+		sourceSha,
+		Object.fromEntries(
+			current.map((item) => [item.templateId, item.imageDigest]),
+		),
+		workerDigest,
+		environment === "prod" ? undefined : environment,
+	);
+	const releaseFile = join(root, "publication.json");
+	write(releaseFile, release);
+	write(
+		join(root, "releases/templates-amd64.json"),
+		release.manifests["templates-amd64"],
+	);
+	write(join(root, "environments", environment, "lane.json"), {
+		release: "agent-infra",
+		environment,
+		namespace,
 		source: { sha: sourceSha },
-		manifests: {
-			"templates-amd64": {
-				commitSha: sourceSha,
-				images: Object.fromEntries(
-					current.map((item) => [
-						item.templateId,
-						{ repository: item.imageRepository, digest: item.imageDigest },
-					]),
-				),
+		cluster: { kubeSystemUid: context.clusterUid },
+		...(environment !== "prod" && {
+			images: {
+				pullPrefix: imageRegistry,
+				pullSecret: "fixture-pull",
+				releasePullPrefix: imageRegistry + "/preview/" + environment,
+				retainedTemplateReleases: [],
 			},
-			"platform-amd64": {
-				images: { platformWorker: { digest: workerDigest } },
+			standardTemplateRegistry: {
+				repositories: ["platform/agent-runtime-codex"],
 			},
-		},
-	};
+		}),
+	});
 	const registry = {
 		imagePullSecretName: "fixture-pull",
 		currentTemplates: {
@@ -345,20 +364,6 @@ function fixture(t, { session, environment = "prod" } = {}) {
 		requiredRetainedTemplates: [retained],
 	};
 	write(
-		join(root, "scripts/deployment-release.mjs"),
-		`
-		import { readFileSync } from "node:fs";
-		import { join } from "node:path";
-		const release = ${JSON.stringify(release)};
-		export const deploymentRelease = () => release;
-		export const environmentLane = () => (${JSON.stringify({ namespace, source: { sha: sourceSha }, cluster: { kubeSystemUid: context.clusterUid } })});
-		export const releaseManifest = (_root, name) => release.manifests[name];
-		export const deploymentTools = () => (${JSON.stringify({ worktree: app, toolsSha })});
-		export const imageConfigurationDirectory = (secrets, source) => join(secrets, "release-config", source);
-		export const imageConfigurationModule = (secrets, role) => readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");
-	`,
-	);
-	write(
 		join(root, "scripts/template-placement.mjs"),
 		`
 		import { pathToFileURL } from "node:url";
@@ -368,7 +373,7 @@ function fixture(t, { session, environment = "prod" } = {}) {
 	);
 	write(
 		join(root, "scripts/image-registry.mjs"),
-		"export const pullRepository = (_lane, repository) => repository;",
+		`export const pullRepository = (lane, repository) => ${JSON.stringify(imageRegistry)} + "/" + repository.split("/").at(-1);`,
 	);
 	write(
 		join(root, "scripts/standard-template-registry-gate.mjs"),
@@ -420,22 +425,22 @@ function fixture(t, { session, environment = "prod" } = {}) {
 		case "get namespace kube-system":
 			output("system");
 			return reply({ metadata: { name: "kube-system", uid: fs.existsSync(${JSON.stringify(readFailure)}) ? "other" : ${JSON.stringify(context.clusterUid)} } });
-		case "get namespace agent-infra":
+		case ${JSON.stringify("get namespace " + namespace)}:
 			output("target");
 			if (fs.existsSync(${JSON.stringify(drift)})) fs.appendFileSync(${JSON.stringify(join(app, "package.json"))}, " ");
-			return reply({ metadata: { name: "agent-infra", uid: ${JSON.stringify(context.namespaceUid)},
+			return reply({ metadata: { name: ${JSON.stringify(namespace)}, uid: ${JSON.stringify(context.namespaceUid)},
 				labels: { "agent-infra.agora.io/bootstrap-id": ${JSON.stringify(context.installationId)} } } });
 		case "-n agent-infra-deployer get":
 			assert.deepEqual(args.slice(3), ["secret", "production-preflight-results", "-o", "json"]);
 			output("ledger");
 			return process.stdout.write(fs.readFileSync(${JSON.stringify(ledger)}));
-		case "-n agent-infra get":
+		case ${JSON.stringify("-n " + namespace + " get")}:
 			assert.equal(args[3], "pods");
 			output("pods");
-			return reply({ items: [{ metadata: { name: "fixture-worker", namespace: "agent-infra" },
+			return reply({ items: [{ metadata: { name: "fixture-worker", namespace: ${JSON.stringify(namespace)} },
 				spec: { containers: [{ name: "platform-worker", env: [] }] },
 				status: { conditions: [{ type: "Ready", status: "True" }] } }] });
-		case "-n agent-infra exec":
+		case ${JSON.stringify("-n " + namespace + " exec")}:
 			assert.deepEqual(args.slice(3, 8), ["fixture-worker", "-c", "platform-worker", "--", "node"]);
 			output("worker");
 			return process.stdout.write(fs.readFileSync(${JSON.stringify(liveFile)}));
@@ -470,6 +475,10 @@ function fixture(t, { session, environment = "prod" } = {}) {
 					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: toolTree,
 					GITHUB_SHA: "f".repeat(40),
 					AGENT_INFRA_KUBECONFIG: kubeconfig,
+					AGENT_INFRA_SOURCE_WORKTREE: app,
+					...((session || environment !== "prod") && {
+						AGENT_INFRA_RELEASE_FILE: releaseFile,
+					}),
 					...overrides,
 				},
 			},
@@ -506,6 +515,8 @@ function fixture(t, { session, environment = "prod" } = {}) {
 					GITHUB_WORKSPACE: executor,
 					AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: toolTree,
 					GITHUB_SHA: "f".repeat(40),
+					AGENT_INFRA_SOURCE_WORKTREE: app,
+					AGENT_INFRA_RELEASE_FILE: releaseFile,
 				},
 			},
 		);
@@ -728,6 +739,8 @@ function fixture(t, { session, environment = "prod" } = {}) {
 		archiveSnapshot,
 		secrets,
 		sourceSha,
+		archiveBytes,
+		releaseFile,
 		write,
 		trace,
 		call,
@@ -839,7 +852,7 @@ test("wrong installation, changed App and wrong current profiles cannot reach Wo
 		],
 		[
 			"current",
-			(f) => f.write(f.profilesFile, archiveBytes(f.rows.slice(1))),
+			(f) => f.write(f.profilesFile, f.archiveBytes(f.rows.slice(1))),
 			"PREFLIGHT_LIVE_CURRENT_CAPACITY_MISSING",
 			["system", "target"],
 		],
@@ -955,7 +968,7 @@ test("both SDK checks require current adoption and allow already valid results w
 	};
 	f.write(proof, {
 		schemaVersion: 2,
-		sourceCommit: sourceSha,
+		sourceCommit: f.sourceSha,
 		run: origin.run,
 		attempt: origin.attempt,
 		planSha256: origin.planSha256,
