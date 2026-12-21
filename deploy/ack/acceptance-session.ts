@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
+import { acceptanceApplicationFailureMessage } from "./acceptance-template-agent.ts";
 import { AcceptanceSseError, openAcceptanceEventStream, type AcceptanceEventConnect, type AcceptanceSseDiagnostics } from "./acceptance-session-stream.ts";
 
 type Headers = Readonly<Record<PropertyKey, unknown>>;
@@ -59,7 +60,7 @@ export function acceptanceSessionFailureMessage(error: unknown) {
 
 type ModelCandidate = { endpointId: string; modelId: string; reasoningLevels: string[] };
 type ModelSettings = { modelId: string; reasoningLevel: string; preferredModelId: string };
-type ModelChoice = {
+export type AcceptanceModelChoice = {
 	options: (ModelCandidate & { optionId: string })[];
 	defaultOptionId: string;
 	defaultReasoningLevel: string | undefined;
@@ -68,7 +69,8 @@ type TemplateJourney = {
 	templateId: string;
 	relayKey: string;
 	settings: ModelSettings;
-	createAgent(model: ModelChoice): Promise<string>;
+	idempotencyKey: string;
+	createAgent(model: AcceptanceModelChoice): Promise<string>;
 	waitAgentReady(agentId: string): Promise<void>;
 };
 
@@ -212,12 +214,12 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 	}
 
 	/** Run the existing Owner template flow. Agent provisioning and readiness use the supplied operations. */
-	async function runTemplateJourney(user: User, { templateId, relayKey, settings, createAgent, waitAgentReady }: TemplateJourney) {
+	async function runTemplateJourney(user: User, { templateId, relayKey, settings, idempotencyKey, createAgent, waitAgentReady }: TemplateJourney) {
 		const result: TemplateAcceptanceReceipt = { stage: "candidates" };
 		const started = now();
 		try {
 			const candidates = await call("POST", "/api/v2/agent-applications/model-candidates", {
-				headers: ownedHeaders(user), body: { templateId, defaultRelayKey: relayKey },
+				headers: { ...ownedHeaders(user), "idempotency-key": idempotencyKey }, body: { templateId, defaultRelayKey: relayKey },
 			});
 			if (candidates.status !== 200)
 				throw new AcceptanceFailure(`model candidates returned ${status(candidates)}${responseCode(candidates)}`);
@@ -261,7 +263,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 				result.error = error.message;
 				result.sse = error.sse;
 			} else {
-				result.error = error instanceof AcceptanceFailure ? error.message : "ACCEPTANCE_TEMPLATE_FAILED";
+				result.error = error instanceof AcceptanceFailure ? error.message : acceptanceApplicationFailureMessage(error) ?? "ACCEPTANCE_TEMPLATE_FAILED";
 			}
 		}
 		result.seconds = seconds(now() - started);

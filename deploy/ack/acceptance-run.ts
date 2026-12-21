@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { knownFeatureFailure } from "./acceptance-features-protocol.ts";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import { closeAcceptanceBrowsers, releaseAcceptanceResources, withAcceptanceCredential,
 	type AcceptanceCancellation } from "./acceptance-lifecycle.ts";
@@ -300,7 +301,10 @@ export async function runAcceptance<Owner extends User>({
 					cancellation.signal.throwIfAborted();
 					receipt.features = {};
 					featureStarted = true;
-					const agentId = await featureJourneys!.ensureAgent(input);
+					const agentId = await featureJourneys!.ensureAgent(input).catch(error => {
+						receipt.error ??= knownFeatureFailure(error);
+						throw error;
+					});
 					if (!id(agentId)) return fail("ACCEPTANCE_FEATURE_AGENT_INVALID");
 					featureAgent = agentId;
 					cancellation.signal.throwIfAborted();

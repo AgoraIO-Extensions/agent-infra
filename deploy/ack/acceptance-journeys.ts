@@ -1,4 +1,5 @@
 import { browserJourneys } from "./acceptance-browser-journeys.ts";
+import { reject as rejectFeature } from "./acceptance-features-protocol.ts";
 import { createAcceptanceFeatures } from "./acceptance-features.ts";
 import { createAcceptanceHttpTransport } from "./acceptance-http.ts";
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
@@ -80,25 +81,15 @@ export function createAcceptanceJourneys({
 		return attachmentFiles ??= filesForAgent({ environment: env, agentId: attachmentAgent, signal: cancellation.signal });
 	}
 
-	const featureRequest: Features["request"] = (method, path, options) => {
-		const headers = options.headers;
-		if (!Object.hasOwn(headers, "authorization")) return access.request(method, path, options);
-		const provisioning = path === "/api/v2/agents" ||
-			(/^\/api\/v2\/agents\/[^/?#]+\/commands$/u.test(path) && options.body && "command" in options.body && options.body.command === "start");
-		if (!run || method !== "POST" || !provisioning || headers.authorization !== `Bearer ${run.token}` ||
-			Reflect.ownKeys(headers).some(name => name !== "authorization" && name !== "idempotency-key"))
-			return refuse(invalidRun);
-		return http.request(method, path, options);
-	};
-
 	async function templateJourney(template: Template, input: JourneyInput) {
 		if (!selectedTemplates.has(template) || templateResults.has(template)) return refuse(invalidRun);
 		admit(input);
 		templateResults.set(template, undefined);
-		const { owner, token, stamp, relayKey } = input;
+		const { owner, stamp, relayKey } = input;
 		const settings = model(template);
 		const agent = createAcceptanceTemplateAgent({
-			templateId: template, environment: env, token, stamp, relayKey, request: http.request, cancellation, now,
+			templateId: template, environment: env, stamp, relayKey, request: access.request, cancellation, now,
+			ownerId: owner.userId, ownedHeaders: access.ownedHeaders(owner), authenticatedHeaders: access.authenticatedHeaders(owner),
 		});
 		const result = await session.runTemplateJourney(owner, { ...agent, templateId: template, relayKey, settings });
 		templateResults.set(template, { passed: result.passed, agentId: result.agentId });
@@ -145,16 +136,24 @@ export function createAcceptanceJourneys({
 			admit(input);
 			if (featureStarted) return refuse(invalidRun);
 			featureStarted = true;
+			const useTemplateAgent = env === "p3" && defaultTemplates.every(template => selectedTemplates.has(template));
+			const codex = templateResults.get("codex");
+			if (useTemplateAgent && (!codex?.passed || !codex.agentId)) rejectFeature("ACCEPTANCE_FEATURE_REQUIRES_APPROVED_CODEX");
+			const selectedAgent = useTemplateAgent && codex?.agentId
+				? { name: `acceptance-${env}-codex-${input.stamp}`, agentId: codex.agentId } : undefined;
 			featureFlow = createAcceptanceFeatures<Owner>({
-				...access, session, cancellation, now, environment: env, codex: model("codex"), request: featureRequest,
-				waitAgentReady: (agentId, token) => waitAcceptanceAgentReady({ agentId, token, request: http.request, cancellation, now }),
+				...access, session, cancellation, now, environment: env, codex: model("codex"), selectedAgent,
+				waitAgentReady: (agentId, user, name) => waitAcceptanceAgentReady({
+					agentId, name, ownerId: user.userId, templateId: "codex", request: access.request, cancellation, now,
+					authenticatedHeaders: access.authenticatedHeaders(user),
+				}),
 				files: {
 					readDeployment: () => featureFiles().readDeployment(),
 					readLimits: () => featureFiles().readLimits(),
 					writeDeployment: (configuration, mode) => featureFiles().writeDeployment(configuration, mode),
 				},
 			});
-			return featureAgent = await featureFlow.ensureFeatureAgent(input.owner, input.token, input.relayKey);
+			return featureAgent = await featureFlow.ensureFeatureAgent(input.owner, input.relayKey);
 		},
 		async files(input) {
 			const flow = checkFeature(input, "files");
@@ -167,7 +166,7 @@ export function createAcceptanceJourneys({
 			}
 		},
 		skills(input) {
-			return checkFeature(input, "skills").skillsJourney(input.agentId, input.owner, input.token, input.stamp);
+			return checkFeature(input, "skills").skillsJourney(input.agentId, input.owner, input.stamp);
 		},
 	} : undefined;
 

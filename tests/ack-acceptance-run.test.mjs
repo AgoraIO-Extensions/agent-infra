@@ -530,6 +530,7 @@ test("the real Session journey's fixed refusal remains visible and never submits
 	});
 	f.options.templateJourney = (templateId, input) =>
 		flow.runTemplateJourney(input.owner, {
+			idempotencyKey: "fixture-application",
 			templateId,
 			relayKey: input.relayKey,
 			settings: {

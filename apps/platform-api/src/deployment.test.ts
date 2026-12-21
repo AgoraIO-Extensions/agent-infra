@@ -37,6 +37,9 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { acceptanceCancellation } from "../../../deploy/ack/acceptance-lifecycle.ts";
+import { createAcceptanceSessionFlow } from "../../../deploy/ack/acceptance-session.ts";
+import { createAcceptanceTemplateAgent } from "../../../deploy/ack/acceptance-template-agent.ts";
 import { decideAgentAccessUpdatePolicy } from "../../../packages/platform-core/src/agent-management-access-policy.ts";
 import {
 	type PostgresTestDatabase,
@@ -2765,6 +2768,131 @@ describe("production API creation with user and application Tokens", () => {
 				{ agents: 0, grants: 0, secrets: 0, keys: 0, outbox: 0 },
 			]);
 		});
+
+		it.each(["authorized", "denied", "unavailable"] as const)(
+			"rechecks the real acceptance application's default use at submission when it is %s",
+			async (atSubmit) => {
+				const confirmUsage =
+					vi.fn<
+						NonNullable<
+							ProductionPlatformApiInputV1["confirmAgentDefaultRelayKeyUsage"]
+						>
+					>();
+				confirmUsage
+					.mockResolvedValueOnce("authorized")
+					.mockResolvedValue(atSubmit);
+				fixture.input = {
+					...fixture.input,
+					confirmAgentDefaultRelayKeyUsage: confirmUsage,
+				};
+				const logs = captureLogs();
+				const relayFetch = await openWithDeploymentPolicy(200, undefined, 200, {
+					output: logs.output,
+				});
+				const owner = { userId: "alice" };
+				const headers = { cookie: `synthetic-session=${sessionKeys.alice}` };
+				const cancellation = acceptanceCancellation();
+				let time = Date.now();
+				let application:
+					| ReturnType<typeof AgentApplicationProjectionV2Schema.parse>
+					| undefined;
+				const calls: string[] = [];
+				const transport: Parameters<
+					typeof createAcceptanceSessionFlow
+				>[0]["request"] = async (method, path, opts) => {
+					calls.push(method);
+					if (calls.length === 2)
+						expect(await effects()).toEqual([
+							{ agents: 0, grants: 0, secrets: 0, keys: 0, outbox: 0 },
+						]);
+					const response = await fetch(`${origin}${path}`, {
+						method,
+						headers: {
+							"Content-Type": "application/json",
+							...(opts.headers as Record<string, string>),
+						},
+						body:
+							opts.body === undefined ? undefined : JSON.stringify(opts.body),
+						signal: opts.signal,
+					});
+					const json = await response.json();
+					if (response.status === 201)
+						application = AgentApplicationProjectionV2Schema.parse(json);
+					if (method === "GET") {
+						expect(path).toBe(
+							`/api/v2/agent-applications/${application?.applicationId}`,
+						);
+						expect(AgentApplicationProjectionV2Schema.parse(json).status).toBe(
+							"pending_approval",
+						);
+					}
+					return { status: response.status, json };
+				};
+				const flow = createAcceptanceSessionFlow({
+					cancellation,
+					request: transport,
+					authenticatedHeaders: () => headers,
+					ownedHeaders: () => headers,
+					openEvents: () => {
+						throw new Error("pending application opened a conversation");
+					},
+				});
+				const relayKey = apiBody.defaultRelayKey;
+				const receipt = await flow.runTemplateJourney(owner, {
+					templateId: "codex",
+					relayKey,
+					settings: {
+						modelId: "model-a",
+						reasoningLevel: "medium",
+						preferredModelId: "model-from-relay",
+					},
+					...createAcceptanceTemplateAgent({
+						ownerId: owner.userId,
+						environment: "p3",
+						templateId: "codex",
+						stamp: "20261221T080000Z",
+						request: transport,
+						cancellation,
+						authenticatedHeaders: headers,
+						ownedHeaders: headers,
+						relayKey,
+						now: () => time,
+						sleep: async () => {
+							time += 900_000;
+						},
+					}),
+				});
+				const checked = confirmUsage.mock.calls.map(([input]) => input);
+				expect(checked).toHaveLength(2);
+				expect(checked[0]).toEqual(checked[1]);
+				expect(checked[0]).toMatchObject({
+					purpose: "agent-default",
+					keyValue: relayKey,
+				});
+				expect(receipt.passed).toBe(false);
+				if (atSubmit === "authorized") {
+					expect(checked[0]?.subjectId).toBe(application?.agentId);
+					expect(calls).toEqual(["POST", "POST", "GET"]);
+					expect(receipt.error).toBe("ACCEPTANCE_APPLICATION_PENDING_APPROVAL");
+					expect(await effects()).toEqual([
+						{ agents: 1, grants: 0, secrets: 0, keys: 1, outbox: 1 },
+					]);
+				} else {
+					expect(calls).toEqual(["POST", "POST"]);
+					expect(receipt.error).toBe(
+						atSubmit === "denied"
+							? "ACCEPTANCE_APPLICATION_SUBMIT_REJECTED"
+							: "ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN",
+					);
+					expect(await effects()).toEqual([
+						{ agents: 0, grants: 0, secrets: 0, keys: 0, outbox: 0 },
+					]);
+					expect(relayFetch).toHaveBeenCalledTimes(2);
+				}
+				expect(JSON.stringify(receipt)).not.toContain(relayKey);
+				logs.read();
+			},
+		);
 
 		it("lists candidates with one billing and zero probes and rechecks on API creation", async () => {
 			const logs = captureLogs();

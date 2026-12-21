@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { acceptanceApplicationFailureMessage, createAcceptanceApplication } from "./acceptance-template-agent.ts";
 import { pickAcceptanceCandidate } from "./acceptance-session.ts";
 import { runFilesJourney, runSkillsJourney } from "./acceptance-features-journeys.ts";
 import { bindingsPath, encode, featureFailureMessage, opaque, positive, record, reject, responseError,
@@ -34,10 +35,10 @@ function models(value: unknown) {
 /** Use the same Owner and cancellation boundary for Agent reuse, files and private Skill acceptance. */
 export function createAcceptanceFeatures<User extends FeatureOwner>({
 	environment, codex, request, authenticatedHeaders, ownedHeaders, session, cancellation, waitAgentReady, files,
-	now = Date.now, sleep = delay, uuid = randomUUID,
+	now = Date.now, sleep = delay, uuid = randomUUID, selectedAgent,
 }: FeatureOptions<User>) {
 	if (!/^[a-z][a-z0-9-]{0,30}$/u.test(environment)) return reject("ACCEPTANCE_FEATURE_ENVIRONMENT_INVALID");
-	const name = `acceptance-${environment}-features`;
+	const name = selectedAgent?.name ?? `acceptance-${environment}-features`;
 	async function call(method: Method, path: string, options: RequestOptions) {
 		try {
 			const response = await (method === "GET"
@@ -53,7 +54,7 @@ export function createAcceptanceFeatures<User extends FeatureOwner>({
 	const read: FeatureOperations<User>["read"] = (user, path) => call("GET", path, { headers: authenticatedHeaders(user) });
 	const write: FeatureOperations<User>["write"] = (user, method, path, { headers, ...options }) =>
 		call(method, path, { ...options, headers: { ...ownedHeaders(user), ...headers } });
-	const ready = (agentId: string, token: string) => cancellation.untilCancelled(() => waitAgentReady(agentId, token));
+	const ready = (agentId: string, user: User) => cancellation.untilCancelled(() => waitAgentReady(agentId, user, name));
 	const wait = (ms: number) => cancellation.untilCancelled(() => sleep(ms));
 
 	async function requireAgent(user: User, agentId: string) {
@@ -94,20 +95,21 @@ export function createAcceptanceFeatures<User extends FeatureOwner>({
 		if (![200, 201].includes(cleared.status)) responseError("skill unbind", cleared);
 	}
 
-	async function findAgent(user: User) {
+	async function findNamed(user: User, path: string, label: string) {
 		let cursor: string | null = null;
-		let found: ReturnType<typeof ownedFeatureAgent> | undefined;
+		let found: Record<string, unknown> | undefined;
 		const seen = new Set<string>();
 		do {
-			const response = await read(user, `/api/v2/agents${cursor ? `?cursor=${encode(cursor)}` : ""}`);
-			if (response.status !== 200) responseError("agent list", response);
+			const response = await read(user, `${path}${cursor ? `?cursor=${encode(cursor)}` : ""}`);
+			if (response.status !== 200) responseError(label, response);
 			const page = record(response.json);
 			if (!Array.isArray(page?.items) || (page.nextCursor !== null && !opaque(page.nextCursor)))
 				return reject("ACCEPTANCE_FEATURE_AGENT_LIST_INVALID");
-			for (const agent of page.items) {
-				if (record(agent)?.name !== name) continue;
+			for (const item of page.items) {
+				const row = record(item);
+				if (row?.name !== name) continue;
 				if (found) return reject("ACCEPTANCE_FEATURE_AGENT_AMBIGUOUS");
-				found = ownedFeatureAgent(agent, user, name);
+				found = row;
 			}
 			cursor = page.nextCursor;
 			if (cursor && (seen.has(cursor) || seen.size >= 1000)) return reject("ACCEPTANCE_FEATURE_AGENT_LIST_INVALID");
@@ -116,51 +118,45 @@ export function createAcceptanceFeatures<User extends FeatureOwner>({
 		return found;
 	}
 
-	async function createAgent(user: User, token: string, relayKey: string) {
+	async function createAgent(user: User, relayKey: string) {
+		const provision = createAcceptanceApplication({ name, ownerId: user.userId, templateId: "codex", relayKey, request,
+			cancellation, now, sleep, ownedHeaders: ownedHeaders(user), authenticatedHeaders: authenticatedHeaders(user),
+			description: `agent-infra ${environment} feature acceptance (files, skills)` });
+		const existing = await findNamed(user, "/api/v2/agent-applications", "feature application list");
+		if (existing) return provision.waitForApproval(existing);
 		const candidates = await write(user, "POST", "/api/v2/agent-applications/model-candidates", {
-			body: { templateId: "codex", defaultRelayKey: relayKey },
+			headers: { "idempotency-key": provision.idempotencyKey }, body: { templateId: "codex", defaultRelayKey: relayKey },
 		});
 		if (candidates.status !== 200) responseError("model candidates", candidates);
 		const choice = pickAcceptanceCandidate(models(candidates.json), codex.preferredModelId ?? "gpt-5.6-sol", codex.modelId);
 		if (!choice) return reject("relay key offers no model for codex");
 		const optionId = `${encode(choice.endpointId)}:${encode(choice.modelId)}`;
 		const level = choice.reasoningLevels.includes(codex.reasoningLevel) ? codex.reasoningLevel : choice.reasoningLevels[0];
-		const created = await call("POST", "/api/v2/agents", {
-			headers: { authorization: `Bearer ${token}`, "idempotency-key": name }, timeoutMs: 190_000,
-			body: { schemaVersion: 3, name, description: `agent-infra ${environment} feature acceptance (files, skills)`,
-				source: { kind: "standard", templateId: "codex" }, coOwnerIds: [], availability: [],
-				modelConfiguration: { options: [{ ...choice, optionId }], defaultOptionId: optionId, defaultReasoningLevel: level },
-				environment: [], secrets: [], defaultRelayKey: relayKey },
-		});
-		if (![200, 201].includes(created.status)) responseError("feature agent creation", created);
-		const agentId = record(created.json)?.agentId;
-		if (!opaque(agentId)) return reject("ACCEPTANCE_FEATURE_AGENT_INVALID");
-		await requireAgent(user, agentId);
-		return agentId;
+		return provision.createAgent({ options: [{ ...choice, optionId }], defaultOptionId: optionId, defaultReasoningLevel: level });
 	}
 
-	async function ensureFeatureAgent(user: User, token: string, relayKey: string) {
+	async function ensureFeatureAgent(user: User, relayKey: string) {
 		try {
 			if (!opaque(user.userId)) return reject("ACCEPTANCE_FEATURE_AGENT_OWNERSHIP_MISMATCH");
-			const existing = await findAgent(user);
-			const agentId = existing?.agentId ?? await createAgent(user, token, relayKey);
+			const existing = selectedAgent ? undefined : await findNamed(user, "/api/v2/agents", "agent list");
+			const agentId = selectedAgent?.agentId ?? (existing ? ownedFeatureAgent(existing, user, name).agentId : await createAgent(user, relayKey));
+			await requireAgent(user, agentId);
 			if (existing) {
-				await requireAgent(user, agentId);
 				await unbindSkills(user, agentId);
 				const current = await requireAgent(user, agentId);
 				if (current.managementStatus === "stopped") {
-					const started = await call("POST", `/api/v2/agents/${encode(agentId)}/commands`, {
-						headers: { authorization: `Bearer ${token}`, "idempotency-key": uuid() },
+					const started = await write(user, "POST", `/api/v2/agents/${encode(agentId)}/lifecycle`, {
+						headers: { "idempotency-key": uuid() },
 						body: { schemaVersion: 1, command: "start" },
 					});
 					if (![200, 202].includes(started.status)) responseError("feature agent start", started);
 				}
 			}
-			await ready(agentId, token);
+			await ready(agentId, user);
 			return agentId;
 		} catch (error) {
 			cancellation.signal.throwIfAborted();
-			return reject(featureFailureMessage(error));
+			return reject(acceptanceApplicationFailureMessage(error) ?? featureFailureMessage(error));
 		}
 	}
 
@@ -168,6 +164,6 @@ export function createAcceptanceFeatures<User extends FeatureOwner>({
 		session, cancellation, files, now, uuid };
 	return { ensureFeatureAgent,
 		filesJourney: (agentId: string, user: User) => runFilesJourney(operations, agentId, user),
-		skillsJourney: (agentId: string, user: User, token: string, stamp: string) => runSkillsJourney(operations, agentId, user, token, stamp),
+		skillsJourney: (agentId: string, user: User, stamp: string) => runSkillsJourney(operations, agentId, user, stamp),
 	};
 }

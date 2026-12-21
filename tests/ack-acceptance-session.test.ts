@@ -461,6 +461,7 @@ test("the Owner template journey orders model choice, Session, single execution,
 		exercise: async (credential) => {
 			assert.equal(credential, "synthetic-credential");
 			templates["fixture-template"] = await flow.runTemplateJourney(owner, {
+				idempotencyKey: "fixture-application",
 				templateId: "fixture-template",
 				relayKey: "synthetic-relay",
 				settings: {
@@ -621,6 +622,7 @@ test("cancelling during Agent provisioning drains the existing write before rele
 		issue: async () => "synthetic-credential",
 		exercise: async () => {
 			await flow.runTemplateJourney(owner, {
+				idempotencyKey: "fixture-application",
 				templateId: "fixture",
 				relayKey: "synthetic-relay",
 				settings: {
@@ -711,6 +713,7 @@ test("a late persisted reply cannot republish success or an Agent ID after cance
 		exercise: async () => {
 			try {
 				templates.fixture = await flow.runTemplateJourney(owner, {
+					idempotencyKey: "fixture-application",
 					templateId: "fixture",
 					relayKey: "synthetic-relay",
 					settings: {
