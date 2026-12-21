@@ -12874,7 +12874,12 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				...(provider === "claude" && { browserScopeSha256 }),
 			} as const;
 			const { sha256, validUntil } = candidate;
-			const input = { databaseUrl, target, scope: { sha256, validUntil } };
+			const input = {
+				databaseUrl,
+				target,
+				scope: { sha256, validUntil },
+				sourceCommit: candidate.sourceCommit,
+			};
 			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toMatchObject([
 				{
 					state: {
@@ -12892,6 +12897,12 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 				readPaseoStdioWithdrawalSessionsV1({
 					...input,
 					scope: { sha256, validUntil: validUntil + 1 },
+				}),
+			).rejects.toThrow(unavailable);
+			await expect(
+				readPaseoStdioWithdrawalSessionsV1({
+					...input,
+					sourceCommit: "f".repeat(40),
 				}),
 			).rejects.toThrow(unavailable);
 			if (provider === "claude")
@@ -12918,6 +12929,28 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			}
 			await client`update platform.conversation_executions set managed_runtime_target =
 				${client.json({ registration, sessionPodUid: pod.uid })}
+				where execution_id = ${work.executionId}`;
+
+			const historicalExecution = `historical-${work.executionId}`;
+			await client`insert into platform.conversation_executions
+				(execution_id, conversation_id, sandbox_id, agent_id, actor_id, channel_id, turn_id, status,
+					session_generation, delivery_fence, authorization_revision, created_at, updated_at, managed_runtime_target)
+				select ${historicalExecution}, conversation_id, sandbox_id, agent_id, actor_id, channel_id, 'historical-turn', 'completed',
+					session_generation, delivery_fence, authorization_revision, now(), now(), managed_runtime_target
+				from platform.conversation_executions where execution_id = ${work.executionId}`;
+			for (const protocol of [null, "v2"] as const) {
+				await client`update platform.conversation_executions set managed_runtime_target = null,
+					status = ${protocol ? "processing" : "unknown"}, runtime_submit_protocol = ${protocol},
+					original_operation_digest = ${protocol ? "a".repeat(43) : null}
+					where execution_id = ${work.executionId}`;
+				await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+					unavailable,
+				);
+			}
+			await client`delete from platform.conversation_executions where execution_id = ${historicalExecution}`;
+			await client`update platform.conversation_executions set managed_runtime_target =
+				${client.json({ registration, sessionPodUid: pod.uid })},
+				status = 'unknown', runtime_submit_protocol = null, original_operation_digest = null
 				where execution_id = ${work.executionId}`;
 
 			const noStdio = sessionSandboxModelProjectionFixture({

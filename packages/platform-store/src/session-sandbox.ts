@@ -609,6 +609,7 @@ export async function readClaudePaseoWithdrawalSessionsV1(input: {
 /** Read the original closed cohort, including records retained for control. */
 export async function readPaseoStdioWithdrawalSessionsV1(input: {
 	readonly databaseUrl: string;
+	readonly sourceCommit: string;
 	readonly target: PaseoStdioCandidateBindingV1["target"];
 	readonly scope: { readonly sha256: string; readonly validUntil: number };
 }) {
@@ -650,6 +651,7 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 					{
 						id: string;
 						resource_hash: string | null;
+						has_missing_registration: boolean;
 						audits: {
 							agentId: string;
 							actorId: string;
@@ -694,10 +696,11 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 					array(select distinct jsonb_build_object('sandboxId', e.sandbox_id,
 						'generation', e.session_generation::text, 'target', e.managed_runtime_target)
 						from platform.conversation_executions e
-						where e.conversation_id = c.id and (e.managed_runtime_target is not null
-							or (e.runtime_submit_protocol = 'v4' and e.personal_runtime_target is null
-								and (e.status in ('unknown', 'processing') or e.accepted_original_host_session_ref is not null
-									or e.last_runtime_cursor is not null)))) as registrations
+						where e.conversation_id = c.id and e.managed_runtime_target is not null) as registrations,
+					exists (select 1 from platform.conversation_executions e
+						where e.conversation_id = c.id and e.managed_runtime_target is null
+							and (e.status in ('unknown', 'processing') or e.accepted_original_host_session_ref is not null
+								or e.last_runtime_cursor is not null)) as has_missing_registration
 				from platform.conversations c
 				left join platform.session_sandbox_allocations a on a.conversation_id = c.id
 				where c.agent_id = ${target.agentId}
@@ -739,6 +742,9 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 					if (
 						!sandbox ||
 						!row.resource_hash ||
+						row.has_missing_registration ||
+						(original.data.sourceCommit !== undefined &&
+							original.data.sourceCommit !== input.sourceCommit) ||
 						original.data.validUntil !== scope.validUntil ||
 						original.data.provider !== target.provider ||
 						audit?.agentId !== sandbox.agentId ||
