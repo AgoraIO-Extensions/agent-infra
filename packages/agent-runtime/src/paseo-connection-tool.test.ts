@@ -4,19 +4,22 @@ import type {
 	RuntimeEvent,
 	RuntimeOperationFactV2,
 } from "@agent-infra/contracts/runtime";
+import { paseoReadOnlyExecuteToolDigestV1 } from "@agent-infra/contracts/runtime/connection-install-node";
 import { afterEach, expect, test } from "vitest";
 
 import {
 	type PaseoConnectionToolExecution,
+	paseoReadOnlyConnectionTool,
 	runPaseoConnectionTool,
 	servePaseoConnection,
 } from "./paseo-connection-tool.js";
+import { openPaseoConnectionTurn } from "./paseo-connection-turn.js";
 import {
 	closeStandardMcpFixtures,
 	reference,
 	standardMcpFixture,
 } from "./standard-mcp.fixture.js";
-import { StandardMcpClient } from "./standard-mcp-client.js";
+import { StandardMcpClient, standardMcpDigest } from "./standard-mcp-client.js";
 import { appendTurnOperationFactV1 } from "./turn-result-publication.js";
 
 afterEach(closeStandardMcpFixtures);
@@ -238,6 +241,12 @@ test("a protected stdio session verifies the current approved catalog before sen
 					},
 				});
 				expect(phases).toEqual(["intent", "started", "completed", "ack"]);
+				// OpenCode 1.19.6 reports cancellation after it received this result.
+				send({ method: "notifications/cancelled", params: { requestId: 2 } });
+				send({ id: 3, method: "tools/list" });
+				expect(JSON.parse((await responses.next()).value ?? "")).toMatchObject({
+					id: 3,
+				});
 			} else {
 				expect(response.done).toBe(true);
 				expect(phases).toEqual([]);
@@ -376,6 +385,258 @@ test.each([
 			release.resolve();
 			native.destroy();
 			await session.drained;
+		}
+	},
+);
+
+test.each([
+	"approved",
+	"wrong-native-id",
+	"duplicate-model-use",
+	"wrong-discovery",
+	"revoked",
+	"extra-arguments",
+	"wrong-returned-version",
+] as const)(
+	"projects one original read-only action through the protected MCP server (%s)",
+	async (scenario) => {
+		const actionId = "fixtures.read_current@v1";
+		const schema = {
+			type: "object" as const,
+			properties: {
+				actionId: { const: actionId },
+				input: {
+					type: "object",
+					properties: {
+						idempotencyKey: { type: "string", pattern: "^[a-f0-9]{64}$" },
+					},
+					required: ["idempotencyKey"],
+					additionalProperties: false,
+				},
+			},
+			required: ["actionId", "input"],
+			additionalProperties: false,
+		};
+		const fixture = await standardMcpFixture(schema, "execute_action", () => ({
+			content: [{ type: "text", text: "read fixture" }],
+			structuredContent: {
+				status: "SUCCEEDED",
+				callId: callRef,
+				actionVersionId:
+					scenario === "wrong-returned-version"
+						? "fixtures.read_current@v2"
+						: actionId,
+			},
+		}));
+		const installed = {
+			...fixture.input,
+			contract: {
+				...fixture.input.contract,
+				tools: [
+					{
+						name: "execute_action",
+						succeededResultSchema: {
+							type: "object",
+							properties: {
+								structuredContent: {
+									type: "object",
+									properties: {
+										status: { const: "SUCCEEDED" },
+										callId: { type: "string" },
+										actionVersionId: { type: "string" },
+									},
+									required: ["status", "callId", "actionVersionId"],
+								},
+							},
+							required: ["structuredContent"],
+						},
+					},
+				],
+			},
+		};
+		const [native, stream] = duplexPair();
+		const stop = new AbortController();
+		const tool = paseoReadOnlyConnectionTool();
+		const name = `mcp__agent-infra-connection__${tool.name}`;
+		const originalModel = { id: "original-tool-use", name, arguments: {} };
+		const originalScope = { turnId: "turn-one", epoch: "epoch-one" };
+		const facts: RuntimeOperationFactV2[] = [];
+		let current = true;
+		let inputReads = 0;
+		const turn = openPaseoConnectionTurn({
+			alias: tool.name,
+			nativeName: name,
+			provider: "claude",
+			signal: stop.signal,
+			execution: {
+				binding,
+				assertCurrent() {
+					if (!current) throw new Error("revoked");
+				},
+				async authorize() {
+					return { revalidate() {} };
+				},
+				async record(fact) {
+					facts.push(fact);
+				},
+				async awaitAck(fact) {
+					expect(facts.at(-1)).toEqual(fact);
+				},
+				block() {
+					current = false;
+				},
+			},
+		});
+		const peer = "one-original-peer";
+		turn.register(peer);
+		const connection = servePaseoConnection(stream, {
+			signal: stop.signal,
+			tools: [tool],
+			approvedAction: {
+				schemaVersion: 1,
+				serviceRef: fixture.input.serviceRef,
+				contract: {
+					ref: fixture.input.contract.ref,
+					revision: fixture.input.contract.revision,
+				},
+				actionId,
+				effect: "READ",
+				executeToolSha256: paseoReadOnlyExecuteToolDigestV1({
+					description: "Write a note",
+					// Same properties in deployed JSON and MCP discovery, with different key order.
+					inputSchema: {
+						additionalProperties: false,
+						properties: {
+							input: schema.properties.input,
+							actionId: schema.properties.actionId,
+						},
+						required: schema.required,
+						type: "object",
+						...(scenario === "wrong-discovery" && { required: ["actionId"] }),
+					},
+				}),
+			},
+			standardConnectionClient: {
+				target: fixture.target,
+				async resolveInput() {
+					inputReads++;
+					return installed;
+				},
+				fetch: fixture.fetch,
+			},
+			claim: (request, signal) => turn.claim(peer, request, signal),
+		});
+		const responses = createInterface({ input: native })[
+			Symbol.asyncIterator
+		]();
+		const send = (value: object) =>
+			native.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
+		const deliveries = () =>
+			fixture.trace.filter(({ method }) => method === "tools/call");
+		try {
+			send({
+				id: 1,
+				method: "initialize",
+				params: {
+					protocolVersion: "2025-06-18",
+					capabilities: {},
+					clientInfo: { name: "fixture", version: "1" },
+				},
+			});
+			await responses.next();
+			send({ method: "notifications/initialized" });
+			send({
+				id: 2,
+				method: "tools/call",
+				params: {
+					name: tool.name,
+					arguments: scenario === "extra-arguments" ? { format: "raw" } : {},
+					_meta: { "claudecode/toolUseId": originalModel.id },
+				},
+			});
+			await Promise.resolve();
+			expect(inputReads).toBe(0);
+			if (scenario === "revoked") current = false;
+			turn.modelCompleted({
+				operationRef: "original-model-operation",
+				attemptRef: "original-model-attempt",
+				calls:
+					scenario === "duplicate-model-use"
+						? [originalModel, { ...originalModel, id: "same-name-new-id" }]
+						: [originalModel],
+			});
+			turn.observeTimeline(originalScope, [
+				{
+					...originalScope,
+					...originalModel,
+					id:
+						scenario === "wrong-native-id"
+							? "old-native-tool"
+							: originalModel.id,
+				},
+			]);
+			const answer = await responses.next();
+			if (scenario === "approved") {
+				expect(JSON.parse(answer.value ?? "")).toMatchObject({
+					id: 2,
+					result: { isError: false },
+				});
+				expect(deliveries()).toEqual([
+					{
+						method: "tools/call",
+						id: expect.anything(),
+						arguments: {
+							actionId,
+							input: {
+								idempotencyKey: standardMcpDigest([
+									binding,
+									"original-model-operation",
+									actionId,
+								]),
+							},
+						},
+					},
+				]);
+				expect(facts.map((fact) => fact.phase)).toEqual([
+					"intent",
+					"started",
+					"completed",
+				]);
+				expect(facts).toEqual(
+					facts.map((fact) => ({
+						...fact,
+						parentOperationRef: "original-model-operation",
+					})),
+				);
+				send({
+					id: 3,
+					method: "tools/call",
+					params: { name: tool.name, arguments: {} },
+				});
+				await connection.closed;
+				expect(deliveries()).toHaveLength(1);
+			} else if (scenario === "wrong-returned-version") {
+				expect(answer.done).toBe(true);
+				await connection.drained;
+				expect(deliveries()).toHaveLength(1);
+				expect(facts.map((fact) => fact.phase)).toEqual([
+					"intent",
+					"started",
+					"unknown",
+				]);
+				expect(facts.at(-1)).toMatchObject({
+					connection: { callRef, verification: "unverified" },
+				});
+			} else {
+				expect(answer.done).toBe(true);
+				expect(deliveries()).toEqual([]);
+				if (scenario !== "wrong-discovery") expect(inputReads).toBe(0);
+				expect(facts).toEqual([]);
+			}
+		} finally {
+			stop.abort();
+			native.destroy();
+			await connection.drained;
 		}
 	},
 );

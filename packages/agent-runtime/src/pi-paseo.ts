@@ -120,9 +120,14 @@ export async function configurePaseoPi(
 				client: "pi",
 				maxRequestBytes: piCatalogModel(option.model)?.inputLimits
 					?.maxRequestBytes,
-				...(!browser && !workspaceRead && !deploymentSkills?.folders.length
-					? { textOnly: true }
-					: {}),
+				...(session.paseoConnectionToolName
+					? {
+							permittedClientTools: [session.paseoConnectionToolName],
+							paseoConnectionTool: session.paseoConnectionToolName,
+						}
+					: !browser && !workspaceRead && !deploymentSkills?.folders.length
+						? { textOnly: true }
+						: {}),
 				...(browser
 					? {
 							permittedClientTools: piPaseoBrowserTools(

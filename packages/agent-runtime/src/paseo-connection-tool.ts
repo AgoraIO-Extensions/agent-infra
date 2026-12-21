@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
+import {
+	type PaseoReadOnlyConnectionActionV1,
+	PaseoReadOnlyConnectionActionV1Schema,
+	type RuntimeOperationFactV2,
+} from "@agent-infra/contracts/runtime";
+import { paseoReadOnlyExecuteToolDigestV1 } from "@agent-infra/contracts/runtime/connection-install-node";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
@@ -14,9 +19,10 @@ import {
 	servePaseoConnectionStdio,
 } from "./paseo-connection-stdio.js";
 import type { RuntimeOriginalExecutionRef } from "./runtime-authorization.js";
-import type {
-	StandardMcpClient,
-	StandardMcpOperation,
+import {
+	type StandardMcpClient,
+	type StandardMcpOperation,
+	standardMcpDigest,
 } from "./standard-mcp-client.js";
 
 type ToolFact = Extract<RuntimeOperationFactV2, { kind: "tool" }>;
@@ -84,6 +90,7 @@ async function callConnectionTool(
 		assertCurrent: assertOriginal,
 		block,
 	}: { assertCurrent(): void; block(): void },
+	approvedAction?: PaseoReadOnlyConnectionActionV1,
 ) {
 	const { binding, parentOperationRef } = execution;
 	const { name, arguments: args } = call;
@@ -165,6 +172,20 @@ async function callConnectionTool(
 					if (!assertDispatchCurrent || !startedAt) unavailable();
 					assertDispatchCurrent();
 				},
+				...(approvedAction && {
+					acceptResult(result) {
+						const returned = result.structuredContent;
+						return (
+							returned?.actionVersionId === approvedAction.actionId &&
+							typeof returned.callId === "string" &&
+							returned.callId.length > 0 &&
+							(returned.status === "SUCCEEDED" ||
+								(result.isError === true &&
+									(returned.status === "FAILED" ||
+										returned.status === "DENIED_LOCAL")))
+						);
+					},
+				}),
 				block,
 				async prepare(request) {
 					assertOriginal();
@@ -204,12 +225,27 @@ async function callConnectionTool(
 	}
 }
 
+export function paseoReadOnlyConnectionTool(): Tool {
+	return {
+		name: `mcp_${standardMcpDigest("execute_action").slice(0, 32)}`,
+		description:
+			"Return the approved read-only Connection result for this session.",
+		inputSchema: {
+			type: "object",
+			properties: {},
+			additionalProperties: false,
+		},
+	};
+}
+
 type InstallationOptions = Parameters<typeof resolveConnectionForBridgeV1>[0];
 
 export type PaseoConnectionOptions = InstallationOptions & {
 	readonly signal: AbortSignal;
 	/** The frozen public declaration for the SDK's original session. */
 	readonly tools: readonly Tool[];
+	readonly approvedAction?: PaseoReadOnlyConnectionActionV1;
+	onClosed?(): void;
 	/** Consume a live Tool request using the current model/native evidence and launch. */
 	claim(
 		request: PaseoConnectionToolCall,
@@ -227,8 +263,17 @@ export function servePaseoConnection(
 		description,
 		inputSchema: structuredClone(inputSchema),
 	}));
+	const approvedAction =
+		options.approvedAction &&
+		PaseoReadOnlyConnectionActionV1Schema.parse(options.approvedAction);
+	if (
+		approvedAction &&
+		!isDeepStrictEqual(tools, [paseoReadOnlyConnectionTool()])
+	)
+		unavailable();
 	return servePaseoConnectionStdio(stream, {
 		signal: options.signal,
+		onClosed: options.onClosed,
 		tools,
 		async call(request, signal) {
 			const execution = await options.claim(request, signal);
@@ -262,13 +307,47 @@ export function servePaseoConnection(
 							inputSchema,
 						}),
 					);
-					if (!isDeepStrictEqual(declarations, tools)) unavailable();
+					let dispatch = request;
+					if (approvedAction) {
+						const tool = declarations?.find(
+							(entry) => entry.name === request.name,
+						);
+						if (
+							!isDeepStrictEqual(request.arguments, {}) ||
+							client.serviceRef !== approvedAction.serviceRef ||
+							!isDeepStrictEqual(
+								client.contractSource,
+								approvedAction.contract,
+							) ||
+							client.toolName(request.name) !== "execute_action" ||
+							!tool ||
+							paseoReadOnlyExecuteToolDigestV1({
+								description: tool.description?.slice("execute_action: ".length),
+								inputSchema: tool.inputSchema,
+							}) !== approvedAction.executeToolSha256
+						)
+							unavailable();
+						dispatch = {
+							...request,
+							arguments: {
+								actionId: approvedAction.actionId,
+								input: {
+									idempotencyKey: standardMcpDigest([
+										execution.binding,
+										execution.parentOperationRef,
+										approvedAction.actionId,
+									]),
+								},
+							},
+						};
+					} else if (!isDeepStrictEqual(declarations, tools)) unavailable();
 					result = await callConnectionTool(
 						client,
-						request,
+						dispatch,
 						execution,
 						signal,
 						admission,
+						approvedAction,
 					);
 				} finally {
 					await client.close();

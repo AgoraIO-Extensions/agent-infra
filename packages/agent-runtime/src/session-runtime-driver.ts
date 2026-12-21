@@ -82,6 +82,7 @@ import {
 	uninstalledSkillHubGenerationV1,
 } from "./native-metadata-projection.js";
 import type { PaseoCodexCompactBinding } from "./paseo-codex-compaction.js";
+import type { openPaseoConnectionTurn } from "./paseo-connection-turn.js";
 import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import {
 	nativePaseoSkillName,
@@ -271,6 +272,12 @@ export interface NativeSessionOptions {
 	readonly executionId?: string;
 	/** Trusted original execution binding for protected Connection adapters. */
 	readonly connectionReference?: RuntimeOriginalExecutionRef;
+	readonly paseoConnectionTurn?: ReturnType<typeof openPaseoConnectionTurn>;
+	readonly paseoConnectionToolName?: string;
+	readonly paseoConnectionAlias?: string;
+	readonly connectionFactCursor?: (
+		fact: RuntimeOperationFactV2,
+	) => string | undefined;
 	/** Retires a protected external action while preserving an unknown Turn hold. */
 	readonly markUnknown?: () => Promise<void>;
 	/** Persist uncertainty while the same SDK turn can still supply its cancellation receipt. */
@@ -2795,6 +2802,16 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					for (const wake of this.waiters.get(file.read().binding.ref) ?? [])
 						wake();
 				},
+				connectionFactCursor: (fact) =>
+					file
+						.read()
+						.turns.find((entry) => entry.executionId === command.executionId)
+						?.events.find(
+							(event) =>
+								event.type === "operation" &&
+								event.schemaVersion === 2 &&
+								isDeepStrictEqual(event.payload, fact),
+						)?.cursor,
 				recordOperationFact: async (fact) => {
 					await this.recordFact(
 						file,

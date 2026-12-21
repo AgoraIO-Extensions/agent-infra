@@ -15,6 +15,7 @@ import {
 import {
 	openPaseoSessionDriver,
 	type PaseoDriverProfile,
+	type PaseoSessionConnection,
 } from "./paseo-session-runtime.js";
 import { configurePaseoPi, type PaseoPiRuntimeOptions } from "./pi-paseo.js";
 import {
@@ -33,6 +34,7 @@ type PaseoRuntimeOptions = PaseoPiRuntimeOptions &
 			sourceCommit: string;
 		};
 		readonly workspaceScope?: string;
+		readonly paseoConnection?: PaseoSessionConnection;
 	};
 
 const profiles: Record<
@@ -77,5 +79,6 @@ export async function openPaseoRuntime(
 		await profiles[template](profileOptions),
 		options.stdioCandidate,
 		fixedSkill,
+		options.paseoConnection,
 	);
 }

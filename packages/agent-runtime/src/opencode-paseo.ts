@@ -131,7 +131,8 @@ export async function configurePaseoOpenCode(
 						)
 					: undefined;
 			if (browser) startup.onClose(browser.close);
-			const textOnly = !browser && !reads && !todo;
+			const connectionTool = session.paseoConnectionToolName;
+			const textOnly = !browser && !reads && !todo && !connectionTool;
 			const openModelRequest = paseoModelRequest(
 				session,
 				createPaseoModelAuthorizer(
@@ -148,14 +149,19 @@ export async function configurePaseoOpenCode(
 				...(mutations && {
 					clientModel: openCodeWorkspaceApiModel(option.model),
 				}),
-				...(browser || todo
+				...(connectionTool
 					? {
-							permittedClientTools: [
-								...(browser ? openCodeBrowserToolNames(browser.permit) : []),
-								...(todo ? ["todowrite"] : []),
-							],
+							permittedClientTools: [connectionTool],
+							paseoConnectionTool: connectionTool,
 						}
-					: {}),
+					: browser || todo
+						? {
+								permittedClientTools: [
+									...(browser ? openCodeBrowserToolNames(browser.permit) : []),
+									...(todo ? ["todowrite"] : []),
+								],
+							}
+						: {}),
 				...(textOnly && { textOnly: true }),
 				...(reads
 					? {
@@ -192,7 +198,7 @@ export async function configurePaseoOpenCode(
 					endpoint: proxy.modelAccess.endpoint,
 					proxyToken: proxy.modelAccess.credential,
 					openCodeSkills: Boolean(reads),
-					...(textOnly && { textOnly: true }),
+					...((textOnly || connectionTool) && { textOnly: true }),
 					...(workspaceRead && { openCodeWorkspaceRead: true }),
 					...(browser ? { browser: browser.permit } : {}),
 				},

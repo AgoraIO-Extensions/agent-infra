@@ -525,6 +525,8 @@ describe("RuntimeHost environment assembly", () => {
 		"revision",
 		"installation",
 		"approved",
+		"p3-approved",
+		"p3-without-installation",
 	] as const)(
 		"gates signed Paseo candidate turns with %s Connection configuration",
 		async (configuration) => {
@@ -559,13 +561,36 @@ describe("RuntimeHost environment assembly", () => {
 				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION = "fixture";
 			if (configuration === "installation")
 				values.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION = "fixture";
-			const { values: configured, fixture } =
-				await claudeAssemblyFixture("absent");
-			if (configuration === "approved") {
+			const p3Action =
+				configuration === "p3-approved" ||
+				configuration === "p3-without-installation";
+			const { values: configured, fixture } = await claudeAssemblyFixture(
+				configuration === "p3-approved" ? "available" : "absent",
+			);
+			if (configuration === "approved" || p3Action) {
 				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE =
 					configured.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_FILE;
 				values.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION =
 					configured.AGENT_INFRA_RUNTIME_CONNECTION_CONSUMER_REVISION;
+			}
+			if (p3Action) {
+				values.AGENT_INFRA_RUNTIME_DATA_DIR = await realpath(
+					configured.AGENT_INFRA_RUNTIME_DATA_DIR ?? "",
+				);
+				values.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION =
+					configured.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION;
+				values.AGENT_INFRA_RUNTIME_PASEO_READ_ONLY_CONNECTION_ACTION =
+					JSON.stringify({
+						schemaVersion: 1,
+						effect: "READ",
+						actionId: "fixtures.read_current@v1",
+						serviceRef: fixture.input.serviceRef,
+						contract: {
+							ref: fixture.input.contract.ref,
+							revision: fixture.input.contract.revision,
+						},
+						executeToolSha256: "a".repeat(64),
+					});
 			}
 			const selection = {
 				schemaVersion: 1,
@@ -580,6 +605,15 @@ describe("RuntimeHost environment assembly", () => {
 			runtimeAssemblyMocks.openPaseoRuntime.mockResolvedValue(driver);
 			const runtime = await assembleRuntimeHost(values);
 			try {
+				const driverOptions =
+					runtimeAssemblyMocks.openPaseoRuntime.mock.lastCall?.[1];
+				if (configuration === "p3-approved")
+					expect(driverOptions?.paseoConnection).toMatchObject({
+						action: { actionId: "fixtures.read_current@v1" },
+						standardConnectionClient: { target: fixture.target },
+					});
+				else expect(driverOptions?.paseoConnection).toBeUndefined();
+
 				const request = RuntimeSubmitTurnRequestV4Schema.parse({
 					...submitV3Fixture(),
 					schemaVersion: 4,
@@ -636,6 +670,14 @@ describe("RuntimeHost environment assembly", () => {
 				const declared = await submit({
 					"x-agent-infra-connection-consumer": JSON.stringify(fixture.target),
 				});
+				if (configuration === "p3-approved") {
+					expect(declared.status).toBe(200);
+					expect(await declared.json()).toMatchObject({
+						result: { outcome: "accepted" },
+					});
+					expect(execute).toHaveBeenCalledTimes(1);
+					return;
+				}
 				expect(declared.status).toBe(503);
 				expect(await declared.json()).toMatchObject({
 					code: "CONNECTION_CONSUMER_PROFILE_UNAVAILABLE",

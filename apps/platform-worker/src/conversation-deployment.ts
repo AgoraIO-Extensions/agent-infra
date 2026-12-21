@@ -2177,6 +2177,11 @@ export function createSessionSandboxResourceInputResolverV1(
 					connection.revisionsByAgent,
 					binding.agentId,
 				),
+			...(templateBinding?.paseoStdioCandidate &&
+				desiredState === "running" && {
+					paseoReadOnlyConnectionAction:
+						egressPolicy.paseoReadOnlyConnectionAction,
+				}),
 			connectionInstallationOAuthPublication:
 				runtimeConnectionInstallationOAuthPublicationForAgentV1(
 					connection.publication,

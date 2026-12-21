@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
-import { TextDecoder } from "node:util";
+import { isDeepStrictEqual, TextDecoder } from "node:util";
 import {
 	gunzipSync,
 	gzipSync,
@@ -10,6 +10,7 @@ import {
 } from "node:zlib";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
 import { createParser, type EventSourceMessage } from "eventsource-parser";
+import type { MessagesToolUse } from "./claude-messages-stream.js";
 import {
 	type CodexModelAccess,
 	validateModelEndpoint,
@@ -19,6 +20,7 @@ import {
 	type ModelTransportDiagnostic,
 	modelTransportErrorClass,
 } from "./model-transport-diagnostic.js";
+import { paseoPodConnectionServer } from "./paseo-pod-connection.js";
 
 const maximumRequestBytes = 8 * 1024 * 1024;
 const maximumEventBytes = 1024 * 1024;
@@ -130,6 +132,8 @@ export interface CodexModelRequestJournal {
 	started(startedAt: string): Promise<void>;
 	/** Must commit before a terminal response can be published to native. */
 	finish(outcome: CodexModelRequestOutcome): Promise<void>;
+	/** Private complete Tools evidence, released only after finish commits. */
+	completeToolUse?(calls: readonly MessagesToolUse[]): void;
 }
 
 function assertCurrentModelRequest(journal: CodexModelRequestJournal): void {
@@ -141,12 +145,17 @@ function assertCurrentModelRequest(journal: CodexModelRequestJournal): void {
 	}
 }
 
+type OfficialModelLane =
+	| boolean
+	| "text-only"
+	| { readonly connectionAlias: string };
+
 export interface CodexModelTransportObserver {
 	/**
 	 * 官方 lane：放行 Session Sandbox 内执行的原生工具，只拒绝模型供应商托管的工具
 	 * （工程 Spec §10.14）。
 	 */
-	readonly officialLane?: boolean | "text-only";
+	readonly officialLane?: OfficialModelLane;
 	/** Refuse idle SDK traffic before registering an in-flight request. */
 	readonly hasSubmittedExecution?: () => boolean;
 	/** Persists intent and checks current authorization before permitting fetch. */
@@ -798,7 +807,7 @@ function semanticPayload(
 function encodeValidatedEvent(
 	event: EventSourceMessage,
 	credentialMatcher: ReturnType<typeof createCredentialMatcher>,
-	officialLane: boolean | "text-only",
+	officialLane: OfficialModelLane,
 ) {
 	if (
 		event.id !== undefined ||
@@ -816,8 +825,7 @@ function encodeValidatedEvent(
 		!isPlainRecord(value) ||
 		typeof value.type !== "string" ||
 		(event.event !== undefined && event.event !== value.type) ||
-		(officialLane &&
-			!isOfficialLaneEvent(value, officialLane === "text-only")) ||
+		(officialLane && !isOfficialLaneEvent(value, officialLane)) ||
 		containsUnsafeModelData(value, credentialMatcher)
 	) {
 		return { state: "invalid" as const };
@@ -840,6 +848,16 @@ function encodeValidatedEvent(
 	if (value.type === "response.completed") {
 		const projected = projectHandledEvent(value);
 		if (!projected) return { state: "invalid" as const };
+		if (
+			typeof officialLane === "object" &&
+			isPlainRecord(value.response) &&
+			Array.isArray(value.response.output) &&
+			isPlainRecord(projected.response)
+		) {
+			const output = value.response.output.map(projectResponseItem);
+			if (output.some((item) => !item)) return { state: "invalid" as const };
+			projected.response.output = output;
+		}
 		return {
 			state: "completed" as const,
 			projected,
@@ -884,10 +902,23 @@ const officialLaneItemTypes = new Set([
 	"custom_tool_call",
 ]);
 
+function codexConnectionFunction(
+	name: unknown,
+	namespace: unknown,
+	alias: string,
+) {
+	return (
+		name === alias &&
+		namespace === `mcp__${paseoPodConnectionServer.replaceAll("-", "_")}`
+	);
+}
+
 function isOfficialLaneEvent(
 	value: Record<string, unknown>,
-	textOnly: boolean,
+	lane: OfficialModelLane,
 ) {
+	const textOnly = lane === "text-only";
+	const alias = typeof lane === "object" ? lane.connectionAlias : undefined;
 	// 投影前拒绝，包括只出现在终态响应里的托管工具数据。原生工具（function /
 	// custom）由原生进程在 Sandbox 内执行；模型供应商托管的工具（web search、
 	// image generation、tool search 等）不经过 Sandbox，官方 lane 不放行。
@@ -897,13 +928,30 @@ function isOfficialLaneEvent(
 			value.type,
 		)
 	)
-		return !textOnly;
+		return (
+			!textOnly &&
+			(!alias || value.type.startsWith("response.function_call_arguments."))
+		);
 	if (/tool|function_call/.test(value.type)) return false;
 	const items = value.item === undefined ? [] : [value.item];
 	if (isPlainRecord(value.response) && value.response.output !== undefined) {
 		if (!Array.isArray(value.response.output)) return false;
 		items.push(...value.response.output);
 	}
+	if (alias)
+		return items.every((item) => {
+			if (!isPlainRecord(item)) return false;
+			if (item.type === "function_call")
+				return (
+					codexConnectionFunction(item.name, item.namespace, alias) &&
+					item.encrypted_function_args == null
+				);
+			if (item.type === "tool_search_call") return item.execution === "client";
+			return (
+				item.type !== "custom_tool_call" &&
+				officialLaneItemTypes.has(String(item.type))
+			);
+		});
 	return items.every(
 		(item) =>
 			isPlainRecord(item) &&
@@ -958,15 +1006,49 @@ function hasTerminatingBlankLine(value: string) {
 	return /(?:\r\n|\r|\n)(?:\r\n|\r|\n)$/.test(value);
 }
 
+/** The fully projected terminal is the only producer of the original model call. */
+function receivedCodexToolUse(
+	output: unknown,
+	lane: OfficialModelLane,
+): readonly MessagesToolUse[] {
+	if (!Array.isArray(output)) return [];
+	const calls: MessagesToolUse[] = [];
+	for (const item of output) {
+		if (!isPlainRecord(item) || item.type !== "function_call") continue;
+		if (
+			calls.length >= 32 ||
+			typeof item.call_id !== "string" ||
+			!item.call_id ||
+			typeof item.name !== "string" ||
+			typeof item.arguments !== "string"
+		)
+			throw new Error();
+		const args: unknown = JSON.parse(item.arguments);
+		if (!isPlainRecord(args)) throw new Error();
+		calls.push({
+			id: item.call_id,
+			name:
+				typeof lane === "object"
+					? lane.connectionAlias
+					: item.namespace
+						? `${item.namespace}/${item.name}`
+						: item.name,
+			arguments: args,
+		});
+	}
+	return calls;
+}
+
 async function forwardValidatedStream(
 	body: ReadableStream<Uint8Array>,
 	response: ServerResponse,
 	controller: AbortController,
 	credentialMatcher: ReturnType<typeof createCredentialMatcher>,
 	recordOutcome: (outcome: CodexModelRequestOutcome) => Promise<void>,
-	officialLane: boolean | "text-only",
+	officialLane: OfficialModelLane,
 	idleTimeoutMs: number,
 	upstreamStatus: number,
+	completeToolUse?: (calls: readonly MessagesToolUse[]) => void,
 ) {
 	const decoder = new TextDecoder("utf-8", { fatal: true });
 	const began = performance.now();
@@ -975,6 +1057,9 @@ async function forwardValidatedStream(
 	let failed = false;
 	let terminal: string | undefined;
 	let usage: CodexModelRequestUsage | undefined;
+	let calls: readonly MessagesToolUse[] = [];
+	const startedCalls = new Set<string>();
+	const doneCalls: MessagesToolUse[] = [];
 	const failure: {
 		code: "provider_error" | "transport_error" | "invalid_response";
 	} = { code: "invalid_response" };
@@ -1014,6 +1099,16 @@ async function forwardValidatedStream(
 			if (result.state === "completed") {
 				terminal = result.encoded;
 				const completedResponse = result.projected.response;
+				if (completeToolUse && isPlainRecord(completedResponse)) {
+					calls = receivedCodexToolUse(completedResponse.output, officialLane);
+					if (
+						startedCalls.size !== doneCalls.length ||
+						!isDeepStrictEqual(calls, doneCalls)
+					) {
+						failed = true;
+						return;
+					}
+				}
 				const observedUsage = isPlainRecord(completedResponse)
 					? completedResponse.usage
 					: undefined;
@@ -1033,6 +1128,35 @@ async function forwardValidatedStream(
 					};
 				}
 			} else if (result.state === "event") {
+				const { type, item } = result.projected;
+				if (
+					completeToolUse &&
+					isPlainRecord(item) &&
+					item.type === "function_call"
+				) {
+					const id = item.call_id;
+					if (
+						typeof id !== "string" ||
+						!id ||
+						id.length > 256 ||
+						startedCalls.size > 32
+					) {
+						failed = true;
+						return;
+					}
+					if (type === "response.output_item.added" && !startedCalls.has(id)) {
+						startedCalls.add(id);
+					} else if (
+						type === "response.output_item.done" &&
+						startedCalls.has(id) &&
+						!doneCalls.some((call) => call.id === id)
+					) {
+						doneCalls.push(...receivedCodexToolUse([item], officialLane));
+					} else {
+						failed = true;
+						return;
+					}
+				}
 				if (!guard.accept(result.projected, result.payload)) {
 					failed = true;
 					return;
@@ -1133,6 +1257,10 @@ async function forwardValidatedStream(
 	}
 	reader.releaseLock();
 	await recordOutcome({ phase: "succeeded", ...(usage ? { usage } : {}) });
+	if (completeToolUse) {
+		controller.signal.throwIfAborted();
+		completeToolUse(calls);
+	}
 	if (!response.headersSent) {
 		response.writeHead(200, { "content-type": "text/event-stream" });
 	}
@@ -1213,7 +1341,7 @@ function routedRequest(
 	encoding: string | undefined,
 	routes: ReadonlyMap<string, ValidatedRoute>,
 	admittedModel: ModelTurnSelection,
-	officialLane: boolean | "text-only",
+	officialLane: OfficialModelLane,
 ) {
 	const decoded = decodeRequestBody(bytes, encoding);
 	if (decoded.byteLength > maximumRequestBytes) throw new Error();
@@ -1223,7 +1351,25 @@ function routedRequest(
 	}
 	if (value.model !== admittedModel.internalModel) return;
 	// 官方 lane 只声明在 Sandbox 内执行的工具；托管工具声明在上游请求前拒绝。
-	if (officialLane && !onlyClientToolDeclarations(value.tools)) return;
+	if (
+		typeof officialLane !== "object" &&
+		officialLane &&
+		!onlyClientToolDeclarations(value.tools)
+	)
+		return;
+	const connection =
+		typeof officialLane === "object" && officialLane.connectionAlias;
+	const connectionInput =
+		connection && Array.isArray(value.input)
+			? value.input.map((item: unknown) =>
+					isPlainRecord(item) && item.type === "tool_search_output"
+						? {
+								...item,
+								tools: codexConnectionDeclarations(item.tools, connection),
+							}
+						: item,
+				)
+			: undefined;
 	const route = routes.get(admittedModel.internalModel);
 	if (!route) return;
 	if (value.reasoning !== undefined && !isPlainRecord(value.reasoning)) return;
@@ -1231,6 +1377,11 @@ function routedRequest(
 		JSON.stringify({
 			...value,
 			...(officialLane === "text-only" ? { tool_choice: "none" } : {}),
+			...(connection && {
+				tools: codexConnectionDeclarations(value.tools, connection),
+				tool_choice: "auto",
+				...(connectionInput && { input: connectionInput }),
+			}),
 			model: route.model,
 			reasoning: {
 				...(value.reasoning as Record<string, unknown> | undefined),
@@ -1239,6 +1390,29 @@ function routedRequest(
 		}),
 	);
 	return { route, body: encodeRequestBody(body, encoding) };
+}
+
+function codexConnectionDeclarations(value: unknown, alias: string) {
+	if (!Array.isArray(value)) return [];
+	const tools: Record<string, unknown>[] = [];
+	for (const declaration of value) {
+		if (!isPlainRecord(declaration)) continue;
+		if (
+			declaration.type === "tool_search" &&
+			declaration.execution === "client"
+		)
+			tools.push(declaration);
+		if (declaration.type === "namespace" && Array.isArray(declaration.tools)) {
+			const allowed = declaration.tools.filter(
+				(tool) =>
+					isPlainRecord(tool) &&
+					tool.type === "function" &&
+					codexConnectionFunction(tool.name, declaration.name, alias),
+			);
+			if (allowed.length) tools.push({ ...declaration, tools: allowed });
+		}
+	}
+	return tools;
 }
 
 function onlyClientToolDeclarations(value: unknown, depth = 0): boolean {
@@ -1844,6 +2018,7 @@ export async function openCodexModelTransport(
 				officialLane,
 				idleTimeout,
 				upstream.status,
+				journal.completeToolUse,
 			);
 		} catch (error) {
 			if (

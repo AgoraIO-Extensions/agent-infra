@@ -71,6 +71,8 @@ export interface StandardMcpOperation {
 	assertCurrent(): Promise<() => void>;
 	/** Final caller guard after durable started, immediately before dispatch. */
 	beforeDispatch?(): void;
+	/** Optional narrower check on the authenticated result before classification. */
+	acceptResult?(result: CallToolResult): boolean;
 	/** Close original model/tool admission synchronously, before queue release. */
 	block(): void;
 	/** Own result persistence and the original ACK before another MCP action. */
@@ -692,9 +694,17 @@ export class StandardMcpClient {
 		void this.#client.close().catch(() => {});
 	}
 
-	private unknown(operation: StandardMcpOperation): StandardMcpResult {
+	private unknown(
+		operation: StandardMcpOperation,
+		callRef?: string,
+	): StandardMcpResult {
 		this.block(operation);
-		return { phase: "unknown", contentItems: [], success: false };
+		return {
+			phase: "unknown",
+			...(callRef && { callRef }),
+			contentItems: [],
+			success: false,
+		};
 	}
 
 	private async performCall(
@@ -744,6 +754,15 @@ export class StandardMcpClient {
 			)
 				return this.unknown(operation);
 			boundedJson(result);
+			const callId = result.structuredContent?.callId;
+			const callRef =
+				tool.name === "execute_action" &&
+				typeof callId === "string" &&
+				metadataId.test(callId)
+					? callId
+					: undefined;
+			if (operation.acceptResult?.(result) === false)
+				return this.unknown(operation, callRef);
 			const completed = result.isError !== true && tool.succeeded(result);
 			const failed = !completed && tool.failed?.(result) === true;
 			if (!completed && !failed) return this.unknown(operation);
@@ -761,13 +780,8 @@ export class StandardMcpClient {
 			boundedJson(projected);
 			if (containsCredential(projected, this.#input.token))
 				return this.unknown(operation);
-			const callId = result.structuredContent?.callId;
 			return {
-				...(tool.name === "execute_action" &&
-				typeof callId === "string" &&
-				metadataId.test(callId)
-					? { callRef: callId }
-					: {}),
+				...(callRef && { callRef }),
 				phase: completed ? "completed" : "failed",
 				contentItems: projected,
 				success: completed,

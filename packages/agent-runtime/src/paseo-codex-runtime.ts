@@ -94,8 +94,12 @@ export function configurePaseoCodex(
 				authorizeAction,
 			);
 			const openRequest = (source: typeof session) =>
-				paseoModelRequest(source, authorize, startup.confirmModelTurn, () =>
-					startup.loseModelStream(source),
+				paseoModelRequest(
+					source,
+					authorize,
+					startup.confirmModelTurn,
+					() => startup.loseModelStream(source),
+					source.paseoConnectionTurn?.modelCompleted,
 				);
 
 			const model = option.model;
@@ -108,7 +112,11 @@ export function configurePaseoCodex(
 					},
 				],
 				{
-					officialLane: textOnly ? "text-only" : true,
+					officialLane: session.paseoConnectionAlias
+						? { connectionAlias: session.paseoConnectionAlias }
+						: textOnly
+							? "text-only"
+							: true,
 					hasSubmittedExecution: () => submission !== undefined,
 					beforeRequest: async (context, signal) => {
 						const original = submission;
@@ -166,6 +174,16 @@ export function configurePaseoCodex(
 						return {
 							credential,
 							assertCurrent,
+							...(request.completeToolUse && {
+								completeToolUse: (
+									calls: Parameters<
+										NonNullable<typeof request.completeToolUse>
+									>[0],
+								) => {
+									assertCurrent();
+									request.completeToolUse?.(calls);
+								},
+							}),
 							started: async () => {
 								await request.receipt?.("sent", false);
 							},

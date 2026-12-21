@@ -77,13 +77,18 @@ export function configurePaseoClaude(
 				...option,
 				effort: session.selection.reasoningLevel,
 				client: "claude",
-				...(browser
+				...(session.paseoConnectionToolName
 					? {
-							permittedClientTools: piPaseoBrowserTools(
-								browser.permit.operations,
-							),
+							permittedClientTools: [session.paseoConnectionToolName],
+							paseoConnectionTool: session.paseoConnectionToolName,
 						}
-					: { textOnly: true }),
+					: browser
+						? {
+								permittedClientTools: piPaseoBrowserTools(
+									browser.permit.operations,
+								),
+							}
+						: { textOnly: true }),
 				admit: async () => {
 					await awaitPaseoSkillSubmission(session.paseoSkillInvocation);
 					await session.admit();

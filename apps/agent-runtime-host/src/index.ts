@@ -66,6 +66,9 @@ import type {
 	VerifiedRuntimeExecutionGrantV2,
 } from "@agent-infra/contracts/runtime";
 import {
+	type PaseoReadOnlyConnectionActionV1,
+	PaseoReadOnlyConnectionActionV1Schema,
+	paseoReadOnlyConnectionActionEnv,
 	type RuntimeCapacityEvidenceV1,
 	RuntimeModelConfigurationV3Schema,
 	serializeCapacityConfigurationV1,
@@ -724,6 +727,21 @@ export async function assembleRuntimeHost(
 	const installationRevision =
 		environment.AGENT_INFRA_RUNTIME_CONNECTION_INSTALLATION_REVISION;
 	const claudeSdk = binding === "claude" && paseoSdk;
+	let paseoApprovedAction: PaseoReadOnlyConnectionActionV1 | undefined;
+	const paseoActionInput = environment[paseoReadOnlyConnectionActionEnv];
+	if (
+		stdioCandidate &&
+		paseoActionInput &&
+		Buffer.byteLength(paseoActionInput) <= 4096
+	) {
+		try {
+			paseoApprovedAction = PaseoReadOnlyConnectionActionV1Schema.parse(
+				JSON.parse(paseoActionInput),
+			);
+		} catch {
+			// Invalid deployment input leaves the candidate without Connection.
+		}
+	}
 	const supportsProtectedStandardMcp =
 		!stdioCandidate &&
 		((binding === "codex" &&
@@ -737,9 +755,11 @@ export async function assembleRuntimeHost(
 				environment.AGENT_INFRA_RUNTIME_PI_MCP_BRIDGE === "verified-v1" &&
 				supportsProtectedPiMcpTransport()));
 	if (
-		(stdioCandidate && connectionConsumer !== undefined) ||
+		(stdioCandidate &&
+			!paseoApprovedAction &&
+			connectionConsumer !== undefined) ||
 		(installationRevision !== undefined &&
-			((!supportsProtectedStandardMcp && !claudeSdk) ||
+			((!supportsProtectedStandardMcp && !claudeSdk && !paseoApprovedAction) ||
 				connectionConsumer?.status !== "available"))
 	)
 		connectionConsumer = {
@@ -1015,25 +1035,34 @@ export async function assembleRuntimeHost(
 		);
 		// Protected Standard MCP is assembled only for a pinned, explicitly gated
 		// native transport. Connection credentials remain in this Host client.
-		const standardConnectionClient =
-			supportsProtectedStandardMcp &&
+		const suppliedStaticConnection =
 			agentId !== undefined &&
-			connectionConsumer?.status === "available"
+			connectionConsumer?.status === "available" &&
+			(supportsProtectedStandardMcp ||
+				(paseoApprovedAction && installationRevision !== undefined))
+				? await receiveProtectedStandardMcpInstallation({
+						dataDirectory,
+						agentId,
+						target: connectionConsumer,
+						revision: installationRevision,
+						requireOAuthPublication:
+							environment.AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_PUBLICATION !==
+							undefined,
+					})
+				: undefined;
+		const standardConnectionClient =
+			connectionConsumer?.status === "available" &&
+			((supportsProtectedStandardMcp && agentId !== undefined) ||
+				(paseoApprovedAction &&
+					suppliedStaticConnection?.status === "available"))
 				? await createProtectedStandardMcpInput({
 						dataDirectory,
 						target: connectionConsumer,
 						store,
-						delivery: await receiveProtectedStandardMcpInstallation({
-							dataDirectory,
-							agentId,
-							target: connectionConsumer,
-							revision: installationRevision,
-							requireOAuthPublication:
-								environment.AGENT_INFRA_RUNTIME_CONNECTION_OAUTH_PUBLICATION !==
-								undefined,
-						}),
+						delivery: suppliedStaticConnection,
 					})
 				: undefined;
+
 		const prepareConnectionInstall =
 			options.prepareConnectionInstall ??
 			((opened: FileRuntimeStore) =>
@@ -1050,9 +1079,10 @@ export async function assembleRuntimeHost(
 				}));
 		// §13.5.6: the receiver follows the Driver that can consume its reader.
 		// Claude, ACP and Pi reach it only through their protected transport.
-		connectionInstall = supportsProtectedStandardMcp
-			? await prepareConnectionInstall(store)
-			: undefined;
+		connectionInstall =
+			supportsProtectedStandardMcp || paseoApprovedAction
+				? await prepareConnectionInstall(store)
+				: undefined;
 		// Missing or invalid input closes only this receiver; ordinary Sessions keep running.
 		if (connectionInstallRequested && connectionInstall?.status !== "available")
 			console.warn(
@@ -1068,6 +1098,15 @@ export async function assembleRuntimeHost(
 		const dynamicConnectionClient = dynamicReader
 			? dynamicConnectionClientForReaderV1(dynamicReader)
 			: undefined;
+		const paseoConnectionReady =
+			paseoApprovedAction &&
+			Boolean(standardConnectionClient) !== Boolean(dynamicConnectionClient);
+		if (stdioCandidate && connectionConsumer && !paseoConnectionReady)
+			connectionConsumer = {
+				status: "unavailable",
+				schemaVersion: 1,
+				reason: "invalid",
+			};
 		await sessionExecutor?.assertCurrent();
 		const openNativeDriver = async () =>
 			configuration
@@ -1279,6 +1318,29 @@ export async function assembleRuntimeHost(
 							sourceCommit && {
 								stdioCandidate: { ...stdioCandidate, sourceCommit },
 							}),
+						...(paseoApprovedAction &&
+							paseoConnectionReady && {
+								paseoConnection: {
+									action: paseoApprovedAction,
+									standardConnectionClient,
+									dynamicConnectionClient,
+									authorize: authorizeExternalAction,
+									assertOriginal: (reference) => {
+										if (!assembledHost) runtimeConfigurationInvalid();
+										return assembledHost.resolveOriginalExecutionBinding(
+											reference,
+										);
+									},
+									awaitAck: (reference, cursor, signal) => {
+										if (!assembledHost) runtimeConfigurationInvalid();
+										return assembledHost.awaitPaseoConnectionEventAck(
+											reference,
+											cursor,
+											signal,
+										);
+									},
+								},
+							}),
 						modelOptions: messagesRuntimeOptions ?? [],
 						authorizeInitialModelAction,
 						authorizeModelAction: authorizeExternalAction,
@@ -1323,8 +1385,10 @@ export async function assembleRuntimeHost(
 											? undefined
 											: sessionScope,
 									skillDirectory,
-									standardConnectionClient,
-									dynamicConnectionClient,
+									...(!stdioCandidate && {
+										standardConnectionClient,
+										dynamicConnectionClient,
+									}),
 								}
 							: {}),
 					})

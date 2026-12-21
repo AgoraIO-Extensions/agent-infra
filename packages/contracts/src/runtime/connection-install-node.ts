@@ -51,6 +51,20 @@ export function canonicalConnectionInstallJsonV1(value: unknown): string {
 	return JSON.stringify(canonical(value));
 }
 
+/** Pin the raw public execute_action declaration independently of JSON key order. */
+export function paseoReadOnlyExecuteToolDigestV1(tool: {
+	readonly description?: string;
+	readonly inputSchema: Readonly<Record<string, unknown>>;
+}): string {
+	return sha256(
+		canonicalConnectionInstallJsonV1({
+			name: "execute_action",
+			description: tool.description ?? "Connection tool",
+			inputSchema: tool.inputSchema,
+		}),
+	);
+}
+
 /** Lowercase SHA-256 of the strict template; the AAD `templateDigest`. */
 export function connectionRegistrationTemplateDigestV1(
 	template: unknown,

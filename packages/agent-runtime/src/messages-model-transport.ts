@@ -2,7 +2,10 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import type { RuntimeOperationFactV2 } from "@agent-infra/contracts/runtime";
-import { forwardClaudeMessages } from "./claude-messages-stream.js";
+import {
+	forwardClaudeMessages,
+	type MessagesToolUse,
+} from "./claude-messages-stream.js";
 import { validateModelAccess } from "./codex-app-server-bridge.js";
 import openCodeRelease from "./opencode-release.json" with { type: "json" };
 
@@ -45,6 +48,8 @@ export interface RuntimeMessagesRequest {
 	readonly resolveCredential?: () => Promise<string>;
 	readonly revalidate?: () => void;
 	readonly receipt?: RuntimeMessagesTransportOptions["receipt"];
+	/** Private parsed evidence for the original execution; never published as diagnostics. */
+	readonly completeToolUse?: (calls: readonly MessagesToolUse[]) => void;
 }
 
 export interface RuntimeMessagesTransportOptions {
@@ -60,6 +65,7 @@ export interface RuntimeMessagesTransportOptions {
 	readonly textOnly?: true;
 	/** Tool names admitted for this browser execution. Only client-defined tools are accepted. */
 	readonly permittedClientTools?: readonly string[];
+	readonly paseoConnectionTool?: string;
 	readonly piWorkspaceRead?: boolean;
 	readonly piWorkspaceFiles?: boolean;
 	/** The pinned native Pi owns recovery from a confirmed rejected context. */
@@ -416,13 +422,16 @@ export async function openRuntimeMessagesTransport(
 				if (permittedTools) {
 					const tools = body.tools;
 					const autoChoice =
-						options.client === "opencode" &&
+						(options.client === "opencode" ||
+							options.paseoConnectionTool !== undefined) &&
 						body.tool_choice?.type === "auto" &&
 						Object.keys(body.tool_choice).length === 1;
 					if (
 						(body.tool_choice !== undefined && !autoChoice) ||
 						(tools !== undefined &&
 							(!Array.isArray(tools) ||
+								(options.paseoConnectionTool !== undefined &&
+									tools.length > 1) ||
 								(options.client === "opencode" &&
 									new Set(
 										tools.map((tool: { name?: unknown } | null) => tool?.name),
@@ -432,7 +441,11 @@ export async function openRuntimeMessagesTransport(
 										!tool ||
 										typeof tool.name !== "string" ||
 										!permittedTools.has(tool.name) ||
-										tool.type !== undefined,
+										(tool.type !== undefined &&
+											!(
+												options.paseoConnectionTool === tool.name &&
+												tool.type === "custom"
+											)),
 								)))
 					)
 						throw new Error("RUNTIME_TOOLS_UNAVAILABLE");
@@ -655,13 +668,19 @@ export async function openRuntimeMessagesTransport(
 					options.model,
 					[requestAccess.credential, requestAccess.endpoint],
 					controller.signal,
-					async (reason, receivedUsage) => {
+					async (reason, receivedUsage, calls) => {
 						usage = receivedUsage;
 						await receipt("completed", reason === "end_turn", diagnostic());
+						if (requestContext?.completeToolUse) {
+							assertOpen();
+							requestContext.revalidate?.();
+							requestContext.completeToolUse(calls);
+						}
 					},
 					{
 						serverSearch: purpose === "web-search",
 						piTextDeltas: options.client === "pi",
+						observeTools: requestContext?.completeToolUse !== undefined,
 					},
 				);
 			} catch {
