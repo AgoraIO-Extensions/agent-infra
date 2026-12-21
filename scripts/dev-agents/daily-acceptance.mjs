@@ -825,18 +825,15 @@ function observationFloor(request) {
 	);
 }
 
-function acceptanceIndex(day, request) {
+function acceptanceIndex(day, observedAt) {
 	const prior = day.acceptanceSelection;
-	if (record(prior?.items)) return prior;
+	const previousAt = Number.isFinite(prior?.observedAt) ? prior.observedAt : 0;
 	const index = {
 		version: 1,
-		...prior,
-		observedAt: Math.max(
-			prior?.observedAt ?? 0,
-			request.observedAt ?? observationFloor(request),
-		),
 		recoveredOnly: true,
 		items: {},
+		...prior,
+		observedAt: Math.max(previousAt, observedAt),
 	};
 	day.acceptanceSelection = index;
 	return index;
@@ -938,9 +935,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	const coveredCopies = [
 		...new Set([
 			...(dayRequest?.terminalProof?.copies ?? []),
-			...allCopies
-				.filter((copy) => coversRequestScope(request, copy))
-				.map((copy) => fingerprint(copy)),
+			...observations.map((copy) => fingerprint(copy)),
 		]),
 	];
 	day.activeVerifications ??= {};
@@ -975,6 +970,15 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	);
 	const newRows = [];
 	const recovered = [];
+	const floor = observationFloor(request);
+	const reservedAt = request.observedAt ?? floor;
+	requireValue(
+		Number.isFinite(reservedAt) &&
+			reservedAt >= floor &&
+			reservedAt < floor + 3600_000,
+		"Reconcile the observation time with the original reservation slot",
+	);
+	const index = acceptanceIndex(day, reservedAt);
 	if (input.state === "completed") {
 		const exactRows = request.acs.every(
 			(ac) => originalRows.filter((row) => row.ac === ac).length === 1,
@@ -987,15 +991,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			reportMatches(request, input.results),
 			"Unverified or mismatched verifier result; reconcile the actual run before retrying",
 		);
-		const floor = observationFloor(request);
-		const reservedAt = request.observedAt ?? floor;
-		requireValue(
-			Number.isFinite(reservedAt) &&
-				reservedAt >= floor &&
-				reservedAt < floor + 3600_000,
-			"Reconcile the observation time with the original reservation slot",
-		);
-		const index = acceptanceIndex(day, request);
+
 		for (const outcome of input.results) {
 			requireValue(
 				!outcome.validUntil || instant(outcome.validUntil) > reservedAt,

@@ -1447,3 +1447,152 @@ test("a wider carried day copy also remains protected until the complete readbac
 	assert.deepEqual(resumed.dispatch[0].acs, [1, 2]);
 	assert.deepEqual(read(next).activeVerifications[original.id].acs, [1, 2]);
 });
+
+test("recovery advances the original observation floor and rejects older snapshots in either order", async (t) => {
+	for (const order of ["chronological", "reverse"]) {
+		await t.test(order, (t) => {
+			const { invoke, remove, read } = fixture(t);
+			const item = ac(88, 1, "p1");
+			const input = (when, revision) =>
+				snapshot(when, [item], {
+					environments: { p1: { ...version, revision } },
+				});
+			const earliest = input("2026-01-02T02:05:00Z", "17");
+			const [older] = invoke("select", "2026-01-02-10", earliest).dispatch;
+			invoke("record", older.id, report(older));
+			const [newer] = invoke(
+				"select",
+				"2026-01-02-11",
+				input("2026-01-02T03:05:00Z", "18"),
+			).dispatch;
+			invoke("record", newer.id, report(newer));
+			const file = "daily/orca/2026-01-02.json";
+			remove(file);
+			for (const request of order === "chronological"
+				? [older, newer]
+				: [newer, older]) {
+				invoke("record", request.id, {
+					...report(request),
+					reconcile: true,
+					reservation: request,
+				});
+			}
+			const stale = invoke("select", "2026-01-02-10", earliest);
+			assert.equal(stale.status, "incomplete");
+			assert.deepEqual(stale.dispatch, []);
+			assert.equal(read(file).acceptanceSelection.observedAt, newer.observedAt);
+			const latest = invoke(
+				"select",
+				"2026-01-02-12",
+				input("2026-01-02T04:05:00Z", "18"),
+			);
+			assert.deepEqual(latest.dispatch, []);
+			assert.equal(latest.results[0].reusedFrom.slot, "2026-01-02-11");
+		});
+	}
+});
+
+test("recovery covers every observed carryover even when one substitutes for the missing original day", async (t) => {
+	for (const change of [
+		"stable",
+		"selected copy changes",
+		"other copy changes",
+	]) {
+		await t.test(change, (t) => {
+			const { invoke, remove, read, write, reject } = fixture(t);
+			const items = [ac(89, 1, "p1"), ac(89, 2, "p1")];
+			const [original] = invoke(
+				"select",
+				"2026-01-02-10",
+				snapshot("2026-01-02T02:05:00Z", items),
+			).dispatch;
+			invoke("record", original.id, {
+				state: "accepted",
+				reference: "synthetic:original",
+			});
+			const dayFile = "daily/orca/2026-01-02.json";
+			const originalDay = read(dayFile).activeVerifications[original.id];
+			const nextFile = "daily/orca/2026-01-03.json";
+			const anotherFile = "daily/orca/2026-01-04.json";
+			write(nextFile, {
+				date: "2026-01-03",
+				activeVerifications: {
+					[original.id]: { ...originalDay, reference: "synthetic:next-copy" },
+				},
+			});
+			write(anotherFile, {
+				date: "2026-01-04",
+				activeVerifications: {
+					[original.id]: {
+						...originalDay,
+						reference: "synthetic:another-copy",
+					},
+				},
+			});
+			remove(dayFile);
+			const slotFile = "daily/orca/2026-01-02-10-synthetic/all-results.json";
+			write(
+				slotFile,
+				read(slotFile).filter(
+					(row) => row.selection?.requestId === original.id,
+				),
+			);
+			const next = snapshot("2026-01-04T02:05:00Z", items);
+			assert.deepEqual(invoke("select", "2026-01-04-10", next).dispatch, []);
+			const partial = {
+				...original,
+				acs: [1],
+				signatures: { 1: original.signatures[1] },
+			};
+			reject(
+				"record",
+				original.id,
+				{ ...report(partial), reconcile: true, reservation: partial },
+				/scope|reservation|mismatched/i,
+			);
+			assert.deepEqual(invoke("select", "2026-01-04-10", next).dispatch, []);
+			invoke("record", original.id, {
+				...report(original),
+				reconcile: true,
+				reservation: original,
+			});
+			if (change !== "stable") {
+				const file =
+					change === "selected copy changes" ? nextFile : anotherFile;
+				const changed = read(file);
+				changed.activeVerifications[original.id].reference += "-changed";
+				write(file, changed);
+			}
+			const resumption = invoke("select", "2026-01-04-10", next);
+			assert.equal(
+				resumption.holds.some((hold) => hold.key === original.id),
+				change !== "stable",
+			);
+			assert.deepEqual(
+				resumption.dispatch.flatMap((record) => record.acs),
+				change === "stable" ? [1, 2] : [],
+			);
+		});
+	}
+});
+
+test("a recovered no-start receipt keeps the verified observation newer than an old snapshot", (t) => {
+	const { invoke, remove } = fixture(t);
+	const item = ac(90, 1, "p1");
+	const observed = snapshot("2026-01-02T03:05:00Z", [item]);
+	const [request] = invoke("select", "2026-01-02-11", observed).dispatch;
+	remove("daily/orca/2026-01-02.json");
+	invoke("record", request.id, {
+		state: "not-started",
+		reconcile: true,
+		reference: "synthetic:no-start",
+	});
+	const stale = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	assert.equal(stale.status, "incomplete");
+	assert.deepEqual(stale.dispatch, []);
+	assert.equal(invoke("select", "2026-01-02-11", observed).dispatch.length, 1);
+});
