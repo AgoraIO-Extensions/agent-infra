@@ -118,6 +118,8 @@ function marker(slot) {
 	return `<!-- daily-ac-results:${slot} -->`;
 }
 
+const reservationMarker = "<!-- daily-ac-reservations: ";
+
 const requestRecordType = "daily-verifier-reservation";
 const recoveredRecordType = "daily-verifier-recovered-result";
 const retainedRecordType = "daily-verifier-retained-result";
@@ -210,8 +212,29 @@ function saveSlot(
 		parts.length === 1 || parts.length === 3,
 		"Incomplete Daily summary section",
 	);
+	const outstanding = output.flatMap((row) => {
+		const request = row?.request;
+		if (
+			row?.recordType !== requestRecordType ||
+			!record(request) ||
+			hasTerminalProof(request)
+		)
+			return [];
+		const { id, issue, environment, acs } = request;
+		return [
+			{
+				id,
+				issue,
+				environment,
+				acs,
+				identity: requestIdentity(request),
+				partial: request.partial === true,
+			},
+		];
+	});
 	const section = [
 		boundary,
+		`${reservationMarker}${JSON.stringify(outstanding)} -->`,
 		"Daily 现场 AC 见 [all-results.json](all-results.json)。",
 		"",
 		...Object.entries(counts).map(
@@ -256,7 +279,7 @@ function deploymentFacts({
 	return { sourceSha, revision, version, versionFromSha, source };
 }
 
-function requestIdentity(request) {
+function reservationFacts(request) {
 	const {
 		id,
 		issue,
@@ -267,7 +290,7 @@ function requestIdentity(request) {
 		observedAt,
 		signatures,
 	} = request;
-	return fingerprint({
+	return {
 		id,
 		issue,
 		acs,
@@ -277,7 +300,11 @@ function requestIdentity(request) {
 		observedAt,
 		signatures,
 		...deploymentFacts(request),
-	});
+	};
+}
+
+function requestIdentity(request) {
+	return fingerprint(reservationFacts(request));
 }
 
 function coversRequestScope(original, copy) {
@@ -310,9 +337,67 @@ function reservationSubset(residual, complete) {
 	);
 }
 
+function readSlotGaps(summary, slot, evidenceDir, rows) {
+	const parts = summary.split(marker(slot));
+	if (parts.length !== 3) return [];
+	const lines = parts[1].split("\n");
+	const gap = { slot, evidenceDir, reason: "Incomplete original slot results" };
+	const declaration = lines.find((line) => line.startsWith(reservationMarker));
+	if (declaration) {
+		try {
+			const scopes = JSON.parse(
+				declaration.slice(reservationMarker.length, -4),
+			);
+			if (
+				declaration.endsWith(" -->") &&
+				Array.isArray(scopes) &&
+				scopes.every(
+					(scope) =>
+						filled(scope?.id) &&
+						/^[a-f0-9]{64}$/.test(scope.identity) &&
+						Array.isArray(scope.acs) &&
+						scope.acs.length > 0 &&
+						scope.acs.every((ac) => managed({ ...scope, ac })),
+				)
+			)
+				return scopes.map(
+					({ id, issue, environment, acs, identity, partial }) => ({
+						...gap,
+						id,
+						issue,
+						environment,
+						acs,
+						identity,
+						partial: partial === true,
+					}),
+				);
+		} catch {
+			// The generated declaration is present, but its scope cannot be read.
+		}
+		return [gap];
+	}
+	const tally = lines
+		.map((line) => /^- in-flight — ([1-9]\d*)$/.exec(line))
+		.find(Boolean);
+	const readable = new Set(
+		rows
+			.filter(
+				(row) =>
+					managed(row) &&
+					!archived(row) &&
+					row.slot === slot &&
+					row.result === "in-flight" &&
+					(row.selection === null || filled(row.selection?.requestId)),
+			)
+			.map(keyOf),
+	);
+	return tally && Number(tally[1]) > readable.size ? [gap] : [];
+}
+
 function readSlotRequests(directory) {
 	const receipts = new Map();
 	const residuals = new Map();
+	const gaps = [];
 	const append = (map, key, value) => {
 		if (!map.has(key)) map.set(key, []);
 		map.get(key).push(value);
@@ -330,20 +415,32 @@ function readSlotRequests(directory) {
 		try {
 			rows = readJson(join(directory, entry.name, "all-results.json"), []);
 		} catch {
-			// A malformed results file cannot be evidence. The day receipt still guards known requests.
-			continue;
+			rows = [];
 		}
-		if (!Array.isArray(rows)) continue;
+		if (!Array.isArray(rows)) rows = [];
+		const summary = readText(join(directory, entry.name, "summary.md"), "");
+		const slotGaps = readSlotGaps(summary, slot, evidenceDir, rows);
+		gaps.push(...slotGaps);
 		for (const row of rows) {
 			if (row?.recordType === requestRecordType) {
 				const request = row.request;
-				requireValue(
-					record(request) &&
-						request.reservationVersion === 1 &&
-						managed({ ...request, ac: request.acs?.[0] }) &&
-						filled(request.id),
-					"Invalid slot reservation",
-				);
+				if (
+					!record(request) ||
+					request.reservationVersion !== 1 ||
+					!Array.isArray(request.acs) ||
+					!request.acs.length ||
+					!request.acs.every((ac) => managed({ ...request, ac })) ||
+					!filled(request.id)
+				) {
+					if (!slotGaps.some((gap) => !gap.id || gap.id === request?.id)) {
+						gaps.push({
+							slot,
+							evidenceDir,
+							reason: "Invalid slot reservation",
+						});
+					}
+					continue;
+				}
 				append(receipts, request.id, { ...request, slot, evidenceDir });
 			} else if (
 				managed(row) &&
@@ -397,7 +494,7 @@ function readSlotRequests(directory) {
 		);
 		receipts.set(id, [...mirrors, ...uncovered]);
 	}
-	return receipts;
+	return { receipts, gaps };
 }
 
 function requestHold(request, extras = {}) {
@@ -444,7 +541,52 @@ function originalDayReceipt(copies) {
 	);
 }
 
-function slotHolds(days, requests) {
+function unresolvedSlotGaps(days, { receipts, gaps }) {
+	return gaps.filter((gap) => {
+		if (!gap.id) return true;
+		const original = days.get(dateOf(gap.slot))?.activeVerifications?.[gap.id];
+		return ![original, ...(receipts.get(gap.id) ?? [])].some(
+			(request) =>
+				request &&
+				(!request.partial || gap.partial) &&
+				(active.includes(request.state) || hasTerminalProof(request)) &&
+				matchesGap(request, gap),
+		);
+	});
+}
+
+function matchesGap(request, gap) {
+	if (request.slot !== gap.slot || request.evidenceDir !== gap.evidenceDir)
+		return false;
+	if (!gap.partial) return requestIdentity(request) === gap.identity;
+	return (
+		gap.acs.every((ac) => request.acs?.includes(ac)) &&
+		requestIdentity({
+			...request,
+			acs: gap.acs,
+			signatures: Object.fromEntries(
+				gap.acs.map((ac) => [ac, request.signatures?.[ac]]),
+			),
+		}) === gap.identity
+	);
+}
+
+function slotGapHold(gap) {
+	return {
+		date: dateOf(gap.slot),
+		field: "slotResults",
+		key: gap.id ?? gap.evidenceDir,
+		state: "unknown",
+		slot: gap.slot,
+		evidenceDir: gap.evidenceDir,
+		issue: gap.issue ?? null,
+		acs: gap.partial ? null : (gap.acs ?? null),
+		environment: gap.environment ?? null,
+		reason: gap.reason,
+	};
+}
+
+function slotHolds(days, requests, gaps) {
 	const daily = dayReceipts(days);
 	return [...requests].flatMap(([id, copies]) => {
 		const original = originalDayReceipt(daily.get(id) ?? [])?.request;
@@ -463,9 +605,22 @@ function slotHolds(days, requests) {
 				orphan: !original,
 				conflict: Boolean(conflict),
 			};
+			const scope =
+				request.partial &&
+				gaps.find(
+					(gap) =>
+						gap.id &&
+						!gap.partial &&
+						gap.evidenceDir === request.evidenceDir &&
+						coversRequestScope(gap, request),
+				);
+			const slotHold = requestHold(
+				request,
+				scope ? { ...extras, acs: scope.acs } : extras,
+			);
 			if (!conflict || !original || hasTerminalProof(original))
-				return [requestHold(request, extras)];
-			return [requestHold(original, extras), requestHold(request, extras)];
+				return [slotHold];
+			return [requestHold(original, extras), slotHold];
 		});
 	});
 }
@@ -856,7 +1011,7 @@ function acceptanceIndex(day, observedAt) {
 	return index;
 }
 
-function recordDispatch(root, directory, days, slotRequests, id, input) {
+function recordDispatch(root, directory, days, slotRequests, id, input, gaps) {
 	requireValue(
 		record(input) &&
 			filled(input.reference) &&
@@ -866,8 +1021,27 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	const copiesByDay = dayReceipts(days).get(id) ?? [];
 	const match = originalDayReceipt(copiesByDay);
 	const dayRequest = match?.request;
+	const slotGaps = gaps.filter((gap) => gap.id === id);
+	const supplied = input.reservation;
+	const recoverable =
+		input.reconcile === true &&
+		slotGaps.length &&
+		record(supplied) &&
+		supplied.reservationVersion === 1 &&
+		supplied.id === id &&
+		slotGaps.some((gap) => !gap.partial) &&
+		slotGaps.every((gap) => matchesGap(supplied, gap));
+	const recoveredRequest = recoverable
+		? {
+				...reservationFacts(supplied),
+				reservationVersion: 1,
+				state: "unknown",
+				role: "verifier",
+			}
+		: undefined;
 	const allCopies = [
 		...(slotRequests.get(id) ?? []),
+		...[recoveredRequest].filter(Boolean),
 		...copiesByDay
 			.filter((copy) => copy !== match)
 			.map(({ request }) => request),
@@ -944,7 +1118,8 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	// The proof for every surviving scope is required before updating the shared ID.
 	const observations = [dayRequest, ...allCopies].filter(Boolean);
 	requireValue(
-		observations.every((copy) => coversRequestScope(request, copy)),
+		observations.every((copy) => coversRequestScope(request, copy)) &&
+			slotGaps.every((gap) => matchesGap(request, gap)),
 		"Reconcile the complete reservation scope before updating this request",
 	);
 	const date = dateOf(request.slot);
@@ -1150,7 +1325,7 @@ function reconcileLegacy(directory, days, date, input) {
 	return { state: input.state, date, field: hold.field, key: hold.key };
 }
 
-function select(root, directory, days, slotRequests, slot, snapshot) {
+function select(root, directory, days, slotRequests, slot, snapshot, gaps) {
 	requireValue(record(snapshot), "Invalid Daily snapshot");
 	const observedAt = instant(snapshot.observedAt);
 	const localHour = Number.isFinite(observedAt)
@@ -1170,7 +1345,11 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 	const previous = selection.items ?? {};
 	const holds = [
 		...new Map(
-			[...collectHolds(days), ...slotHolds(days, slotRequests)].map((hold) => [
+			[
+				...collectHolds(days),
+				...slotHolds(days, slotRequests, gaps),
+				...gaps.map(slotGapHold),
+			].map((hold) => [
 				`${hold.date}/${hold.field}/${hold.key}/${hold.environment}/${hold.issue}/${hold.acs}`,
 				hold,
 			]),
@@ -1178,7 +1357,13 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 	];
 	const newerDay = [...days].some(([other]) => other > day);
 	const staleSnapshot = newerDay || observedAt < (selection.observedAt ?? 0);
-	if (snapshot.complete !== true || staleSnapshot) {
+	const currentDirectory =
+		filled(snapshot.evidenceDir) &&
+		relative(root, resolve(root, snapshot.evidenceDir));
+	const unreadable = gaps.some(
+		(gap) => !gap.id || gap.evidenceDir === currentDirectory,
+	);
+	if (snapshot.complete !== true || staleSnapshot || unreadable) {
 		const previousDay = selection.recoveredOnly
 			? [...days]
 					.filter(([other]) => other < day)
@@ -1398,7 +1583,9 @@ try {
 		const days = readDays(directory);
 		if (command === "reconcile")
 			return reconcileLegacy(directory, days, target, payload);
-		const slotRequests = readSlotRequests(directory);
+		const slotState = readSlotRequests(directory);
+		const gaps = unresolvedSlotGaps(days, slotState);
+		const { receipts: slotRequests } = slotState;
 		if (command === "record")
 			return recordDispatch(
 				root,
@@ -1407,8 +1594,9 @@ try {
 				slotRequests,
 				target,
 				payload,
+				gaps,
 			);
-		return select(root, directory, days, slotRequests, target, payload);
+		return select(root, directory, days, slotRequests, target, payload, gaps);
 	});
 	console.log(JSON.stringify(result));
 } catch (error) {

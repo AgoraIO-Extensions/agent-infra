@@ -109,6 +109,9 @@ function fixture(t) {
 		remove(relative) {
 			rmSync(join(stateDir(options.env), relative));
 		},
+		readText(relative) {
+			return readFileSync(join(stateDir(options.env), relative), "utf8");
+		},
 		read(relative) {
 			return JSON.parse(
 				readFileSync(join(stateDir(options.env), relative), "utf8"),
@@ -1756,4 +1759,145 @@ test("rebuilding an unsupported index uses only the verified reservation and obs
 		[96],
 	);
 	assert.equal(next.results.find(({ issue }) => issue === 97).result, "pass");
+});
+
+test("unreadable slot results preserve the original scope after the day file is lost", async (t) => {
+	for (const [name, contents] of [
+		["missing", undefined],
+		["invalid JSON", "{ unreadable"],
+		["wrong shape", {}],
+		["missing rows", []],
+		["partial rows", []],
+	]) {
+		await t.test(name, (t) => {
+			const { invoke, read, write, remove, reject } = fixture(t);
+			const items = [ac(98, 1, "p1"), ac(98, 2, "p1")];
+			const [request] = invoke(
+				"select",
+				"2026-01-02-10",
+				snapshot("2026-01-02T02:05:00Z", items),
+			).dispatch;
+			invoke("record", request.id, {
+				state: "unknown",
+				reference: "synthetic:unknown",
+			});
+			const slotFile = `${request.evidenceDir}/all-results.json`;
+			const original = read(slotFile);
+			remove("daily/orca/2026-01-02.json");
+			if (contents === undefined) remove(slotFile);
+			else if (name === "partial rows")
+				write(
+					slotFile,
+					original.filter(({ ac }) => ac === 1),
+				);
+			else write(slotFile, contents);
+			const guarded = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", [
+					...items,
+					ac(98, 3, "p1"),
+					ac(99, 1, "p1"),
+				]),
+			);
+			assert.deepEqual(
+				guarded.dispatch.map(({ issue, acs }) => [issue, acs]),
+				[
+					[98, [3]],
+					[99, [1]],
+				],
+			);
+			assert.deepEqual(
+				guarded.holds.find(({ key }) => key === request.id)?.acs,
+				[1, 2],
+			);
+			if (name === "invalid JSON" || name === "wrong shape")
+				write(slotFile, original);
+			const narrowed = {
+				...request,
+				acs: [1],
+				signatures: { 1: request.signatures[1] },
+			};
+			reject(
+				"record",
+				request.id,
+				{ ...report(narrowed), reconcile: true, reservation: narrowed },
+				/scope|reservation|mismatch/i,
+			);
+			invoke("record", request.id, {
+				...report(request),
+				reconcile: true,
+				reservation: request,
+			});
+			const next = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", items),
+			);
+			assert.deepEqual(next.dispatch, []);
+			assert.ok(next.results.every(({ result }) => result === "pass"));
+		});
+	}
+});
+
+test("only generated legacy summary counts cause incomplete slot recovery", (t) => {
+	const { invoke, write } = fixture(t);
+	const slot = "2026-01-02-10";
+	const directory = `daily/orca/${slot}-synthetic`;
+	const boundary = `<!-- daily-ac-results:${slot} -->`;
+	const [unrelated] = invoke(
+		"select",
+		slot,
+		snapshot("2026-01-02T02:05:00Z", [ac(102, 1, "p1")]),
+	).dispatch;
+	invoke("record", unrelated.id, report(unrelated));
+	const next = snapshot("2026-01-02T03:05:00Z", [ac(100, 1, "p1")]);
+	write(
+		`${directory}/summary.md`,
+		`- in-flight — 1\n${boundary}\n- in-flight — 1\n${boundary}\n`,
+	);
+	write(`${directory}/all-results.json`, [
+		{ ...ac(100, 1, "p1"), slot, result: "in-flight" },
+	]);
+	const guarded = invoke("select", "2026-01-02-11", next);
+	assert.equal(guarded.status, "incomplete");
+	assert.deepEqual(guarded.dispatch, []);
+	assert.equal(guarded.holds[0].evidenceDir, directory);
+	write(
+		`${directory}/summary.md`,
+		`- in-flight — 1\n${boundary}\n- pass — 1\n${boundary}\n`,
+	);
+	assert.equal(invoke("select", "2026-01-02-11", next).dispatch.length, 1);
+});
+
+test("a stale slot summary does not block a proved terminal request or a later display-only wake", (t) => {
+	const { invoke, write, remove, readText } = fixture(t);
+	const item = ac(101, 1, "p1");
+	const [request] = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	).dispatch;
+	const originalSummary = readText(`${request.evidenceDir}/summary.md`);
+	assert.equal(
+		invoke("select", "2026-01-02-11", snapshot("2026-01-02T03:05:00Z", [item]))
+			.results[0].result,
+		"in-flight",
+	);
+	invoke("record", request.id, report(request));
+	remove("daily/orca/2026-01-02-11-synthetic/all-results.json");
+	assert.equal(
+		invoke("select", "2026-01-02-12", snapshot("2026-01-02T04:05:00Z", [item]))
+			.results[0].result,
+		"pass",
+	);
+	write(`${request.evidenceDir}/summary.md`, originalSummary);
+	write(`${request.evidenceDir}/all-results.json`, "{ unreadable");
+	const newProof = invoke(
+		"select",
+		"2026-01-02-13",
+		snapshot("2026-01-02T05:05:00Z", [item]),
+	);
+	assert.deepEqual(newProof.holds, []);
+	assert.equal(newProof.dispatch.length, 1);
 });
