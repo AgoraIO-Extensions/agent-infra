@@ -1,0 +1,68 @@
+# PR-Agent 隔离机池渲染
+
+渲染入口使用 Node.js 24、Helm 3 和本地 ARC 0.15.1 官方 chart 包。输出为同一组可审阅的 Kubernetes
+清单，包括隔离边界、控制器和 scale set。入口校验原始包的 SHA-256，复用已有 ARC CRD，全程只渲染。
+部署环境负责保存输入、现有 GitHub App Secret 引用和经核对的镜像摘要。
+
+| Chart | OCI manifest digest | 归档 SHA-256 |
+| --- | --- | --- |
+| `gha-runner-scale-set-controller` | `c2497a6dedaaa723322abfe9ea2f5a81b9b8fbb90b38e45d7835b6c7629a3aae` | `248807b8ff55fd1a5cc7bb5250558092a162637cfb875ba041eddeeaa51cd747` |
+| `gha-runner-scale-set` | `2ae7e43db61047aa3c4182e73c8f58ace35e796fa07d41b64fb3c39e81e1f365` | `233b3c53a7c5ebe91f24ca87736f4b76caf1ae2079482a1d036da828cbe247b1` |
+
+```sh
+node deploy/ack/review-runners/render.ts \
+  --config "$review_inputs" \
+  --controller-chart "$arc_controller_archive" \
+  --scale-set-chart "$arc_scale_set_archive" > "$review_manifest"
+```
+
+输入为 JSON。测试中的合成输入可用于离线重现渲染。字段如下。
+
+| 字段 | 含义 |
+| --- | --- |
+| `name` | GitHub 组织专用组和 scale set 的共同名称，以 `-review` 结尾。派生注册和作业命名空间。 |
+| `githubOrganization` | GitHub 组织名称。 |
+| `registrationSecretName` | 注册命名空间内已有的独立 GitHub App Secret 名称。 |
+| `controllerImage` | ARC 0.15.1 控制器镜像，使用 `@sha256:…`。监听器继承该摘要。 |
+| `runnerImage` | 具有官方 `k8s-novolume` v0.9.1 钩子的 runner 镜像，使用 `@sha256:…`。也是钩子的文件系统初始化镜像。 |
+| `dnsNamespace`、`dnsPodLabel` | 注册 Pod 使用的集群 DNS 命名空间和 `k8s-app` 标签值。 |
+| `apiEndpoints` | 注册 Pod 必需的 Kubernetes API IPv4 地址和端口，包括 CNI 实际匹配的 Service 与后端地址。每项含 `address` 和 `port`。 |
+| `privateCidrs` | 集群、节点、VPC、内网服务及构建缓存的 IPv4 网段，包括内部使用的公网地址。 |
+| `registrationHttpsCidrs` | 注册 Pod 使用的 GitHub HTTPS 公开地址范围。 |
+| `jobHttpsCidrs` | 作业容器使用的 GitHub 和模型服务 HTTPS 公开地址范围。 |
+| `jobDnsAddresses` | 作业使用的一至三个公开 IPv4 DNS 解析器。 |
+
+## 隔离边界
+
+- 控制器只监听注册命名空间。GitHub App Secret 只作为 ARC 注册引用。专用 runner 身份在作业命名空间中拥有
+  官方钩子需要的 13 项权限，可处理临时 Pod 和 Secret。作业身份不绑定角色，Pod 和 ServiceAccount 都关闭 token 挂载。
+- 两个命名空间启用 Kubernetes Baseline Pod Security，阻止 privileged、宿主网络和 hostPath。作业准入额外限定创建者、
+  固定摘要镜像、无 Kubernetes Secret 或其他环境引用、只用 `emptyDir`、非 root、截止时间和清理标签。
+- 默认拒绝入站流量。作业出口仅允许指定公网 DNS 和 HTTPS。注册命名空间另开放专用 DNS 和明确列出的 Kubernetes API
+  地址。渲染在任何公开地址范围与内部、元数据或 API 地址交叉时失败。
+- 控制器、监听器、runner 和作业使用 ACK ECI 的独立容器实例。准入拒绝作业直接指定节点，要求 ECI 调度和禁用 ECI
+  镜像缓存。实际使用的 ECI 落点须通过网络行为验证。相关集群现状与取舍见 [ADR-0049](../../../docs/adr/0049-run-agent-workloads-where-networkpolicy-is-enforced.md)。
+- 每个临时 runner 接一个任务，scale set 上限为 2，空闲为 0。官方钩子按 `runner-pod` 标签清理该次作业的 Pod 和临时
+  Secret。作业 Pod 到 960 秒停止运行，Quota 限制残留对象数量。runner 或控制器异常失联时，发布 Agent 先核对
+  GitHub 上的在途任务与同标签的 runner，再清除已经结束任务的残留 Pod 和临时 Secret。
+
+## 离线验证和现场交接
+
+使用固定归档运行合成测试。`review_hook_zip` 指向 v0.9.1 官方 `k8s-novolume` 发布 ZIP。
+测试核对其 SHA-256 并将 Kubernetes 请求发送到本地替身。Helm 从本地包读取，测试使用临时 HOME 和 kubeconfig。
+
+```sh
+ARC_REVIEW_CONTROLLER_CHART="$arc_controller_archive" \
+  ARC_SCALE_SET_CHART="$arc_scale_set_archive" \
+  ARC_REVIEW_HOOK_ZIP="$review_hook_zip" \
+  node --test tests/ack-review-runner-inputs.test.mjs
+```
+
+现场试点由发布和验收 Agent 按主 Issue 安排。注册前先确认新命名空间专用、现有控制器不监听注册命名空间、Kubernetes
+支持 `admissionregistration.k8s.io/v1` 的 ValidatingAdmissionPolicy、ACK CNI 能执行这些 NetworkPolicy，并核对
+ECI 运行形态及同节点访问限制、镜像内容与固定钩子版本。先准备命名空间、RBAC、网络和准入，再创建控制器、注册引用
+与 scale set。现场使用允许和拒绝样本核对实际 GitHub 调度、作业容器、Action、私网、节点本机服务与元数据隔离、
+清理和原托管回退。
+
+回退时先将 `PR_AGENT_ISOLATED_RUNNER` 设为 `0`，让新评审回到托管。已开始的评审在原机池结束，确认在途任务和
+残留对象清空后再退役专用资源。

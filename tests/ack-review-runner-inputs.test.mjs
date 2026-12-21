@@ -1,0 +1,539 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseAllDocuments } from "yaml";
+
+const entry = fileURLToPath(
+	new URL("../deploy/ack/review-runners/render.ts", import.meta.url),
+);
+// The archive-backed suite runs through Node directly, outside Turborepo.
+const {
+	ARC_REVIEW_CONTROLLER_CHART: controllerChart,
+	ARC_SCALE_SET_CHART: scaleSetChart,
+	ARC_REVIEW_HOOK_ZIP: hookZip,
+} = process.env;
+const images = {
+	controllerImage: `registry.example.invalid/arc/controller@sha256:${"a".repeat(64)}`,
+	runnerImage: `registry.example.invalid/arc/runner@sha256:${"b".repeat(64)}`,
+};
+const fixture = {
+	name: "fixture-review",
+	githubOrganization: "render-fixture",
+	registrationSecretName: "fixture-registration-app",
+	...images,
+	dnsNamespace: "fixture-system",
+	dnsPodLabel: "fixture-dns",
+	apiEndpoints: [
+		{ address: "10.96.0.1", port: 443 },
+		{ address: "10.10.0.1", port: 6443 },
+	],
+	privateCidrs: ["10.0.0.0/8", "8.12.0.0/16"],
+	registrationHttpsCidrs: ["8.10.0.0/24"],
+	jobHttpsCidrs: ["8.11.0.0/24"],
+	jobDnsAddresses: ["8.13.0.1"],
+};
+
+function render(
+	t,
+	config = fixture,
+	charts = [controllerChart, scaleSetChart],
+) {
+	const scratch = mkdtempSync(join(tmpdir(), "review-runner-render-"));
+	t.after(() => rmSync(scratch, { recursive: true, force: true }));
+	const configPath = join(scratch, "config.json");
+	writeFileSync(configPath, JSON.stringify(config));
+	return spawnSync(
+		process.execPath,
+		[
+			entry,
+			"--config",
+			configPath,
+			"--controller-chart",
+			charts[0] ?? configPath,
+			"--scale-set-chart",
+			charts[1] ?? configPath,
+		],
+		{
+			env: {
+				PATH: process.env.PATH,
+				HOME: scratch,
+				HELM_CONFIG_HOME: join(scratch, "config"),
+				HELM_CACHE_HOME: join(scratch, "cache"),
+				HELM_DATA_HOME: join(scratch, "data"),
+				KUBECONFIG: join(scratch, "no-cluster"),
+			},
+			timeout: 30_000,
+			encoding: "utf8",
+		},
+	);
+}
+
+function documents(t) {
+	const result = render(t);
+	assert.equal(result.status, 0, result.stderr);
+	return parseAllDocuments(result.stdout)
+		.map((doc) => {
+			assert.deepEqual(doc.errors, []);
+			return doc.toJS();
+		})
+		.filter(Boolean);
+}
+
+test("requires local archives from the pinned upstream source", (t) => {
+	const result = render(t, fixture, []);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.match(result.stderr, /controller chart archive checksum mismatch/u);
+});
+
+test("the isolated ARC controller and runners stay inside their registration namespace", {
+	skip: !controllerChart || !scaleSetChart,
+}, (t) => {
+	const docs = documents(t);
+	const namespace = "fixture-review-registration";
+	assert.deepEqual(
+		docs
+			.filter((doc) => doc.kind === "Namespace")
+			.map((doc) => doc.metadata.name),
+		[namespace, "fixture-review-jobs"],
+	);
+	assert.equal(
+		docs.some((doc) =>
+			[
+				"ClusterRole",
+				"ClusterRoleBinding",
+				"CustomResourceDefinition",
+				"Secret",
+			].includes(doc.kind),
+		),
+		false,
+	);
+	const controller = docs.find((doc) => doc.kind === "Deployment");
+	const scaleSet = docs.find((doc) => doc.kind === "AutoscalingRunnerSet");
+	assert.equal(controller.metadata.namespace, namespace);
+	assert.equal(scaleSet.metadata.namespace, namespace);
+	for (const template of [
+		controller.spec.template,
+		scaleSet.spec.listenerTemplate,
+		scaleSet.spec.template,
+	]) {
+		assert.deepEqual(template.spec.nodeSelector, {
+			type: "virtual-kubelet",
+			"kubernetes.io/arch": "amd64",
+		});
+		assert.equal(
+			template.metadata.annotations["k8s.aliyun.com/eci-auto-imc"],
+			"false",
+		);
+	}
+
+	assert.ok(
+		controller.spec.template.spec.containers[0].args.includes(
+			`--watch-single-namespace=${namespace}`,
+		),
+	);
+	assert.equal(
+		scaleSet.spec.githubConfigUrl,
+		"https://github.com/render-fixture",
+	);
+	assert.equal(scaleSet.spec.githubConfigSecret, "fixture-registration-app");
+	assert.equal(scaleSet.spec.runnerGroup, "fixture-review");
+	assert.equal(scaleSet.spec.maxRunners, 2);
+	assert.equal(scaleSet.spec.minRunners, 0);
+});
+
+test("rejects egress to internal, metadata and Kubernetes API addresses before rendering", (t) => {
+	for (const [change, error] of [
+		[{ jobHttpsCidrs: ["0.0.0.0/0"] }, /jobHttpsCidrs overlaps/u],
+		[{ jobHttpsCidrs: ["100.100.100.200/32"] }, /jobHttpsCidrs overlaps/u],
+		[{ jobHttpsCidrs: ["169.254.169.254/32"] }, /jobHttpsCidrs overlaps/u],
+		[{ jobHttpsCidrs: ["8.12.0.0/24"] }, /jobHttpsCidrs overlaps/u],
+		[
+			{ apiEndpoints: [{ address: "8.11.0.1", port: 6443 }] },
+			/jobHttpsCidrs overlaps/u,
+		],
+		[
+			{ registrationHttpsCidrs: ["192.168.0.0/16"] },
+			/registrationHttpsCidrs overlaps/u,
+		],
+		[{ jobHttpsCidrs: ["2001:db8::/32"] }, /canonical IPv4 CIDRs/u],
+		[{ jobDnsAddresses: ["10.96.0.10"] }, /jobDnsAddresses overlaps/u],
+		[{ dnsNamespace: "fixture-review-jobs" }, /DNS must run outside/u],
+		[
+			{ runnerImage: "registry.example.invalid/arc/runner:latest" },
+			/digest-pinned runnerImage/u,
+		],
+		[
+			{ registrationSecret: { data: "synthetic" } },
+			/unknown review runner input/u,
+		],
+	]) {
+		const result = render(t, { ...fixture, ...change }, []);
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.match(result.stderr, error);
+	}
+});
+
+test("only the hook identity gets the permissions checked by the no-volume hook", {
+	skip: !controllerChart || !scaleSetChart,
+}, (t) => {
+	const docs = documents(t);
+	const registration = "fixture-review-registration";
+	const jobs = "fixture-review-jobs";
+	const scaleSet = docs.find((doc) => doc.kind === "AutoscalingRunnerSet");
+	const runner = scaleSet.spec.template.spec;
+	assert.equal(runner.automountServiceAccountToken, true);
+	assert.equal(runner.containers.length, 1);
+	assert.equal(runner.containers[0].image, images.runnerImage);
+	assert.equal(runner.containers[0].securityContext.privileged, false);
+	const env = Object.fromEntries(
+		runner.containers[0].env.map(({ name, value }) => [name, value]),
+	);
+	assert.equal(env.ACTIONS_RUNNER_KUBERNETES_NAMESPACE, jobs);
+	assert.equal(env.ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER, "true");
+	assert.equal(
+		env.ACTIONS_RUNNER_CONTAINER_HOOKS,
+		"/home/runner/k8s-novolume/index.js",
+	);
+	assert.equal(env.ACTIONS_RUNNER_IMAGE, images.runnerImage);
+	assert.ok(
+		runner.volumes.every((volume) => Object.hasOwn(volume, "configMap")),
+	);
+	const bindings = docs.filter((doc) => doc.kind === "RoleBinding");
+	const hookBindings = bindings.filter((binding) =>
+		binding.subjects.some(
+			({ kind, name }) =>
+				kind === "ServiceAccount" && name === runner.serviceAccountName,
+		),
+	);
+	assert.equal(hookBindings.length, 1);
+	const [binding] = hookBindings;
+	assert.equal(binding.metadata.namespace, jobs);
+	assert.deepEqual(binding.subjects, [
+		{
+			kind: "ServiceAccount",
+			name: runner.serviceAccountName,
+			namespace: registration,
+		},
+	]);
+	assert.equal(binding.roleRef.kind, "Role");
+	const role = docs.find(
+		(doc) => doc.kind === "Role" && doc.metadata.name === binding.roleRef.name,
+	);
+	assert.equal(role.metadata.namespace, jobs);
+	assert.deepEqual(
+		role.rules
+			.flatMap(({ apiGroups, resources, verbs }) =>
+				apiGroups.flatMap((group) =>
+					resources.flatMap((resource) =>
+						verbs.map((verb) => `${group}:${resource}:${verb}`),
+					),
+				),
+			)
+			.sort(),
+		[
+			":pods/exec:create",
+			":pods/exec:get",
+			":pods/log:get",
+			":pods/log:list",
+			":pods/log:watch",
+			":pods:create",
+			":pods:delete",
+			":pods:get",
+			":pods:list",
+			":secrets:create",
+			":secrets:delete",
+			":secrets:get",
+			":secrets:list",
+		].sort(),
+	);
+	const hookConfig = docs.find(
+		(doc) =>
+			doc.kind === "ConfigMap" &&
+			doc.metadata.name === runner.volumes[0].configMap.name,
+	);
+	const template = parseAllDocuments(hookConfig.data["pod.yaml"])[0].toJS();
+	assert.equal(template.spec.automountServiceAccountToken, false);
+	assert.equal(template.spec.enableServiceLinks, false);
+	assert.equal(template.spec.dnsPolicy, "None");
+	assert.deepEqual(template.spec.dnsConfig, { nameservers: ["8.13.0.1"] });
+	assert.deepEqual(template.spec.nodeSelector, {
+		type: "virtual-kubelet",
+		"kubernetes.io/arch": "amd64",
+	});
+	assert.deepEqual(template.spec.tolerations, [
+		{
+			key: "virtual-kubelet.io/provider",
+			operator: "Equal",
+			value: "alibabacloud",
+			effect: "NoSchedule",
+		},
+	]);
+	assert.deepEqual(template.metadata.annotations, {
+		"k8s.aliyun.com/eci-auto-imc": "false",
+	});
+	assert.equal(template.spec.containers[0].name, "$job");
+	assert.equal(template.spec.containers[0].securityContext.privileged, false);
+	assert.ok(
+		template.spec.activeDeadlineSeconds > 0 &&
+			template.spec.activeDeadlineSeconds <= 1_020,
+	);
+	const jobAccount = docs.find(
+		(doc) =>
+			doc.kind === "ServiceAccount" &&
+			doc.metadata.name === template.spec.serviceAccountName,
+	);
+	assert.equal(jobAccount.metadata.namespace, jobs);
+	assert.equal(jobAccount.automountServiceAccountToken, false);
+	assert.equal(
+		bindings.some((item) =>
+			item.subjects.some(({ name }) => name === jobAccount.metadata.name),
+		),
+		false,
+	);
+});
+
+test("only the dedicated namespaces are selected by network and job admission policies", {
+	skip: !controllerChart || !scaleSetChart,
+}, (t) => {
+	const docs = documents(t);
+	const registration = "fixture-review-registration";
+	const jobs = "fixture-review-jobs";
+	const policies = docs.filter((doc) => doc.kind === "NetworkPolicy");
+	assert.equal(policies.length, 2);
+	for (const policy of policies) {
+		assert.deepEqual(policy.spec.podSelector, {});
+		assert.deepEqual(policy.spec.policyTypes, ["Ingress", "Egress"]);
+		assert.deepEqual(policy.spec.ingress, []);
+		assert.ok([registration, jobs].includes(policy.metadata.namespace));
+	}
+	const inJobs = policies.find((policy) => policy.metadata.namespace === jobs);
+	assert.deepEqual(inJobs.spec.egress, [
+		{
+			to: [{ ipBlock: { cidr: "8.13.0.1/32" } }],
+			ports: [
+				{ port: 53, protocol: "UDP" },
+				{ port: 53, protocol: "TCP" },
+			],
+		},
+		{
+			to: [{ ipBlock: { cidr: "8.11.0.0/24" } }],
+			ports: [{ port: 443, protocol: "TCP" }],
+		},
+	]);
+	const inRegistration = policies.find(
+		(policy) => policy.metadata.namespace === registration,
+	);
+	assert.deepEqual(inRegistration.spec.egress.slice(2), [
+		{
+			to: [{ ipBlock: { cidr: "10.96.0.1/32" } }],
+			ports: [{ port: 443, protocol: "TCP" }],
+		},
+		{
+			to: [{ ipBlock: { cidr: "10.10.0.1/32" } }],
+			ports: [{ port: 6443, protocol: "TCP" }],
+		},
+	]);
+	const namespace = docs.find(
+		(doc) => doc.kind === "Namespace" && doc.metadata.name === jobs,
+	);
+	assert.equal(
+		namespace.metadata.labels["pod-security.kubernetes.io/enforce"],
+		"baseline",
+	);
+	const admission = docs.find(
+		(doc) => doc.kind === "ValidatingAdmissionPolicy",
+	);
+	const binding = docs.find(
+		(doc) => doc.kind === "ValidatingAdmissionPolicyBinding",
+	);
+	assert.equal(admission.spec.failurePolicy, "Fail");
+	assert.equal(binding.spec.policyName, admission.metadata.name);
+	assert.deepEqual(binding.spec.validationActions, ["Deny"]);
+	assert.deepEqual(binding.spec.matchResources.namespaceSelector.matchLabels, {
+		"kubernetes.io/metadata.name": jobs,
+	});
+});
+
+test("the pinned no-volume hook removes only the completed runner's pods and secrets", {
+	skip: !controllerChart || !scaleSetChart || !hookZip,
+}, async (t) => {
+	assert.equal(
+		createHash("sha256").update(readFileSync(hookZip)).digest("hex"),
+		"ac8f006a9669eb4a37747d04506ae46da2d14db1e9554ac844ab49816f4bd2d1",
+	);
+	const docs = documents(t);
+	const runner = docs.find((doc) => doc.kind === "AutoscalingRunnerSet").spec
+		.template.spec;
+	const env = Object.fromEntries(
+		runner.containers[0].env.map(({ name, value }) => [name, value]),
+	);
+	const jobs = env.ACTIONS_RUNNER_KUBERNETES_NAMESPACE;
+	const role = docs.find(
+		(doc) => doc.kind === "Role" && doc.metadata.namespace === jobs,
+	);
+	const account = runner.serviceAccountName;
+	const authorization = new Set(
+		role.rules.flatMap(({ resources, verbs }) =>
+			resources.flatMap((resource) =>
+				verbs.map((verb) => `${resource}:${verb}`),
+			),
+		),
+	);
+	const scratch = mkdtempSync(join(tmpdir(), "review-hook-"));
+	t.after(() => rmSync(scratch, { recursive: true, force: true }));
+	const hook = join(scratch, "hook.cjs");
+	const extracted = spawnSync("unzip", ["-p", hookZip, "index.js"], {
+		maxBuffer: 24 * 1024 * 1024,
+	});
+	assert.equal(extracted.status, 0);
+	writeFileSync(hook, extracted.stdout);
+	const kubeconfig = join(scratch, "kubeconfig.json");
+	const selectors = [];
+	const requests = [];
+	const unexpected = [];
+	const names = new Set([
+		"pods/own",
+		"secrets/own",
+		"pods/peer",
+		"secrets/peer",
+	]);
+	const runnerName = "completed-review";
+	const server = createServer(async (req, res) => {
+		const url = new URL(req.url, "http://127.0.0.1");
+		const send = (status, body) => {
+			res.writeHead(status, { "Content-Type": "application/json" });
+			res.end(JSON.stringify(body));
+		};
+		if (
+			url.pathname === "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+		) {
+			let content = "";
+			for await (const chunk of req) content += chunk;
+			const { resourceAttributes } = JSON.parse(content).spec;
+			const { verb, resource, subresource, namespace } = resourceAttributes;
+			const key = `${resource}${subresource ? `/${subresource}` : ""}:${verb}`;
+			requests.push({ key, namespace });
+			return send(201, {
+				apiVersion: "authorization.k8s.io/v1",
+				kind: "SelfSubjectAccessReview",
+				status: { allowed: namespace === jobs && authorization.has(key) },
+			});
+		}
+		for (const [resource, kind] of [
+			["pods", "Pod"],
+			["secrets", "Secret"],
+		]) {
+			const path = `/api/v1/namespaces/${jobs}/${resource}`;
+			if (req.method === "GET" && url.pathname === path) {
+				const selector = url.searchParams.get("labelSelector");
+				selectors.push(selector);
+				const items = [...names]
+					.filter((name) => name.startsWith(`${resource}/`))
+					.map((name) => ({
+						apiVersion: "v1",
+						kind,
+						metadata: {
+							name: name.split("/")[1],
+							labels: {
+								"runner-pod": name.endsWith("/own")
+									? runnerName
+									: "other-review",
+							},
+						},
+					}));
+				return send(200, {
+					apiVersion: "v1",
+					kind: `${kind}List`,
+					items: items.filter(
+						(item) =>
+							`runner-pod=${item.metadata.labels["runner-pod"]}` === selector,
+					),
+				});
+			}
+			if (req.method === "DELETE" && url.pathname.startsWith(`${path}/`)) {
+				names.delete(`${resource}/${url.pathname.slice(path.length + 1)}`);
+				return send(200, {
+					apiVersion: "v1",
+					kind: "Status",
+					status: "Success",
+				});
+			}
+		}
+		unexpected.push(`${req.method} ${url.pathname}`);
+		return send(403, { apiVersion: "v1", kind: "Status", status: "Failure" });
+	});
+	t.after(() => server.close());
+	await new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	writeFileSync(
+		kubeconfig,
+		JSON.stringify({
+			apiVersion: "v1",
+			kind: "Config",
+			clusters: [
+				{
+					name: "local",
+					cluster: {
+						server: `http://127.0.0.1:${server.address().port}`,
+						"insecure-skip-tls-verify": true,
+					},
+				},
+			],
+			contexts: [
+				{
+					name: "local",
+					context: {
+						cluster: "local",
+						user: account,
+						namespace: "fixture-review-registration",
+					},
+				},
+			],
+			users: [{ name: account, user: {} }],
+			"current-context": "local",
+		}),
+	);
+	const child = spawn(process.execPath, [hook], {
+		cwd: scratch,
+		env: {
+			HOME: scratch,
+			KUBECONFIG: kubeconfig,
+			ACTIONS_RUNNER_KUBERNETES_NAMESPACE: jobs,
+			ACTIONS_RUNNER_POD_NAME: runnerName,
+		},
+		timeout: 15_000,
+	});
+	let output = "";
+	child.stdout.on("data", (chunk) => {
+		output += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		output += chunk;
+	});
+	child.stdin.end(
+		`${JSON.stringify({ command: "cleanup_job", args: {}, state: {} })}\n`,
+	);
+	const status = await new Promise((resolve, reject) => {
+		child.on("error", reject);
+		child.on("close", resolve);
+	});
+	assert.equal(status, 0, output);
+	assert.deepEqual(new Set(requests.map(({ key }) => key)), authorization);
+	assert.ok(requests.every(({ namespace }) => namespace === jobs));
+	assert.deepEqual(selectors, [
+		`runner-pod=${runnerName}`,
+		`runner-pod=${runnerName}`,
+	]);
+	assert.deepEqual(names, new Set(["pods/peer", "secrets/peer"]));
+	assert.deepEqual(unexpected, []);
+});

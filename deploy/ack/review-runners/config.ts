@@ -1,0 +1,195 @@
+import { isIPv4 } from "node:net";
+import { imageByDigest } from "../runners/scale-set-contract.ts";
+
+const dnsLabel = /^[a-z][a-z0-9-]*[a-z0-9]$/u;
+const nonPublic = [
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.0.0.0/24",
+	"192.0.2.0/24",
+	"192.88.99.0/24",
+	"192.168.0.0/16",
+	"198.18.0.0/15",
+	"198.51.100.0/24",
+	"203.0.113.0/24",
+	"224.0.0.0/3",
+];
+
+function record(value: unknown): Record<string, unknown> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		throw new Error("expected a review runner input object");
+	}
+	return value as Record<string, unknown>;
+}
+
+function label(value: unknown, field: string, length = 63): string {
+	if (
+		typeof value !== "string" ||
+		value.length > length ||
+		!dnsLabel.test(value)
+	) {
+		throw new Error(`invalid DNS label for ${field}`);
+	}
+	return value;
+}
+
+function digestImage(value: unknown, field: string): string {
+	if (typeof value !== "string" || !imageByDigest.test(value)) {
+		throw new Error(`provide a digest-pinned ${field}`);
+	}
+	return value;
+}
+
+function ipv4Number(address: string): number {
+	return address
+		.split(".")
+		.reduce((acc, octet) => acc * 256 + Number(octet), 0);
+}
+
+function cidrRange(cidr: string): readonly [number, number] {
+	const [address, prefix, extra] = cidr.split("/");
+	if (
+		!isIPv4(address ?? "") ||
+		!/^(?:[0-9]|[12][0-9]|3[0-2])$/u.test(prefix ?? "") ||
+		extra !== undefined
+	) {
+		throw new Error("provide canonical IPv4 CIDRs");
+	}
+	const start = ipv4Number(address as string);
+	const size = 2 ** (32 - Number(prefix));
+	if (start % size !== 0) throw new Error("provide canonical IPv4 CIDRs");
+	return [start, start + size - 1];
+}
+
+function cidrs(value: unknown, field: string): string[] {
+	if (
+		!Array.isArray(value) ||
+		!value.length ||
+		value.some((cidr) => typeof cidr !== "string")
+	) {
+		throw new Error(`provide IPv4 CIDRs for ${field}`);
+	}
+	for (const cidr of value) cidrRange(cidr);
+	return value;
+}
+
+function publicCidrs(
+	value: unknown,
+	field: string,
+	blocked: string[],
+): string[] {
+	const exclusions = blocked.map(cidrRange);
+	return cidrs(value, field).map((cidr) => {
+		const [first, last] = cidrRange(cidr);
+		if (exclusions.some(([start, end]) => first <= end && start <= last)) {
+			throw new Error(
+				`${field} overlaps a non-public, private or Kubernetes API range`,
+			);
+		}
+		return cidr;
+	});
+}
+
+function apiEndpoints(value: unknown): { address: string; port: number }[] {
+	if (!Array.isArray(value) || !value.length)
+		throw new Error("provide Kubernetes API endpoints");
+	return value.map((item) => {
+		const endpoint = record(item);
+		const { address, port } = endpoint;
+		if (
+			Object.keys(endpoint).length !== 2 ||
+			typeof address !== "string" ||
+			!isIPv4(address) ||
+			(port !== 443 && port !== 6443)
+		) {
+			throw new Error(
+				"provide an IPv4 Kubernetes API address and port 443 or 6443",
+			);
+		}
+		return { address, port };
+	});
+}
+
+export function reviewRunnerConfig(input: unknown) {
+	const values = record(input);
+	const fields = [
+		"name",
+		"githubOrganization",
+		"registrationSecretName",
+		"controllerImage",
+		"runnerImage",
+		"dnsNamespace",
+		"dnsPodLabel",
+		"apiEndpoints",
+		"privateCidrs",
+		"registrationHttpsCidrs",
+		"jobHttpsCidrs",
+		"jobDnsAddresses",
+	];
+	if (Object.keys(values).some((key) => !fields.includes(key))) {
+		throw new Error("unknown review runner input");
+	}
+	const name = label(values.name, "name", 30);
+	if (!name.endsWith("-review"))
+		throw new Error(
+			"name the dedicated group and scale set with a -review suffix",
+		);
+	const registration = `${name}-registration`;
+	const jobs = `${name}-jobs`;
+	const dnsNamespace = label(values.dnsNamespace, "dnsNamespace");
+	if (dnsNamespace === jobs || dnsNamespace === registration) {
+		throw new Error("DNS must run outside the review namespaces");
+	}
+	const clusterApi = apiEndpoints(values.apiEndpoints);
+	const blocked = [
+		...nonPublic,
+		...cidrs(values.privateCidrs, "privateCidrs"),
+		...clusterApi.map(({ address }) => `${address}/32`),
+	];
+	const dns = values.jobDnsAddresses;
+	if (
+		!Array.isArray(dns) ||
+		!dns.length ||
+		dns.length > 3 ||
+		dns.some((address) => typeof address !== "string" || !isIPv4(address))
+	) {
+		throw new Error("provide one to three IPv4 jobDnsAddresses");
+	}
+	publicCidrs(
+		dns.map((address) => `${address}/32`),
+		"jobDnsAddresses",
+		blocked,
+	);
+	return {
+		jobDnsAddresses: dns as string[],
+		name,
+		registration,
+		jobs,
+		clusterApi,
+		dnsNamespace,
+		githubOrganization: label(
+			values.githubOrganization,
+			"githubOrganization",
+			39,
+		),
+		registrationSecretName: label(
+			values.registrationSecretName,
+			"registrationSecretName",
+		),
+		controllerImage: digestImage(values.controllerImage, "controllerImage"),
+		runnerImage: digestImage(values.runnerImage, "runnerImage"),
+		dnsPodLabel: label(values.dnsPodLabel, "dnsPodLabel"),
+		registrationHttpsCidrs: publicCidrs(
+			values.registrationHttpsCidrs,
+			"registrationHttpsCidrs",
+			blocked,
+		),
+		jobHttpsCidrs: publicCidrs(values.jobHttpsCidrs, "jobHttpsCidrs", blocked),
+	};
+}
+
+export type ReviewRunnerConfig = ReturnType<typeof reviewRunnerConfig>;
