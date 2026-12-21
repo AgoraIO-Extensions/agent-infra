@@ -15,7 +15,7 @@ on:
       command:
         description: Preview action
         type: choice
-        options: [status, prepare-namespace, deploy, sample-browser-source, cleanup-browser-source, accept, destroy]
+        options: [status, check-input-source, prepare-namespace, deploy, sample-browser-source, cleanup-browser-source, accept, destroy]
         default: status
         required: true
       original_sampling_attempt:
@@ -28,10 +28,10 @@ on:
         description: Optional browser capability JSON for the selected slot's Pi, Claude and OpenCode runtime images
         type: string
       branch:
-        description: Repository branch for deploy or namespace preparation
+        description: Repository branch for deploy, namespace preparation or p3 input source check
         type: string
       source_sha:
-        description: Exact commit for deploy or namespace preparation
+        description: Exact commit for deploy, namespace preparation or p3 input source check
         type: string
       replace:
         description: Clear the selected slot's data before deploying a different branch
@@ -50,7 +50,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   invalid_slot:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && !contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1')
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && (!contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') || (inputs.command == 'check-input-source' && inputs.slot != 'p3'))
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
@@ -175,11 +175,13 @@ jobs:
           path: ${{ runner.temp }}/preview-release.json
           if-no-files-found: error
   namespace_source:
-    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && inputs.command == 'prepare-namespace'
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') && (inputs.command == 'prepare-namespace' || (inputs.command == 'check-input-source' && inputs.slot == 'p3'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      source_check: ${{ steps.source.outputs.source_check }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -190,7 +192,8 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Verify the namespace preparation source
+      - name: Verify the namespace preparation or p3 input check source
+        id: source
         run: node deploy/ack/preview-source.ts plan
   candidate:
     needs: prepare
@@ -208,12 +211,13 @@ jobs:
     if: >-
       !cancelled() && github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && contains(fromJSON('["p1","p2","p3","p4","p5"]'), inputs.slot || 'p1') &&
       (((inputs.command == 'deploy' || inputs.command == 'sample-browser-source') && needs.prepare.result == 'success' && needs.candidate.result == 'success' && needs.namespace_source.result == 'skipped') ||
-      (inputs.command == 'prepare-namespace' && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') ||
+      ((inputs.command == 'prepare-namespace' || (inputs.command == 'check-input-source' && inputs.slot == 'p3')) && needs.namespace_source.result == 'success' && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped') ||
       ((inputs.command == 'destroy' || inputs.command == 'accept' || inputs.command == 'cleanup-browser-source') && needs.prepare.result == 'skipped' && needs.candidate.result == 'skipped' && needs.namespace_source.result == 'skipped'))
     uses: ./.github/workflows/preview-writer.yml
     with:
       release: ${{ needs.prepare.outputs.release }}
       site_precheck: ${{ needs.prepare.outputs.site_precheck }}
+      source_check: ${{ needs.namespace_source.outputs.source_check }}
     secrets: inherit
     permissions:
       actions: read

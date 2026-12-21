@@ -7,6 +7,7 @@ import { isProductionAdoption } from "../ack/production-adoption.ts";
 import { completeListing, github } from "./pr-gate-receipt.mjs";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { loggedStepErrorCodes } from "../ack/step-error-codes.ts";
+import { previewSourceCheckCommand } from "../ack/preview-source-check.ts";
 import { historicalProductionBaseline, readBaselineHistory } from "./production-baseline-history.ts";
 
 export function queueState(run, reasons = []) {
@@ -20,6 +21,7 @@ export function queueState(run, reasons = []) {
 }
 
 function usesQueue(target, command) {
+	if (command === previewSourceCheckCommand) return target === "p3";
 	const commands = target === "production"
 		? ["deploy", "rollback", "accept", "retirement-apply", "agent-volume-apply"]
 		: ["deploy", "prepare-namespace", "rollback", "accept", "destroy"];
@@ -50,6 +52,7 @@ export function readQueue(id, api = github, reader = defaultReader()) {
 		else if (jobs.some(job => job.name === "Approve" && job.status === "waiting")) result.status = "awaiting_approval";
 		else result.status = "preparing";
 	}
+	if (result.command === previewSourceCheckCommand) return result;
 	const text = reader.read(run.id, `release-candidate-${target}-${run.run_attempt}`, "release-candidate.json");
 	if (text) {
 		const candidate = JSON.parse(text);
@@ -256,7 +259,8 @@ function targetRuns(target, workflowRuns, maintenance) {
 		.filter((run) => target === "production" || run.display_title?.startsWith(`deploy-preview | ${target} |`))
 		.filter((run) => {
 			const command = run.display_title?.split(" | ").at(-1);
-			return usesQueue(target, command) && (command !== "agent-volume-apply" || run.status !== "completed");
+			const activeOnly = command === previewSourceCheckCommand || command === "agent-volume-apply";
+			return usesQueue(target, command) && (!activeOnly || run.status !== "completed");
 		});
 	if (target !== "production") return runs;
 	return [...maintenance.filter(activeVolumeApply), ...runs];

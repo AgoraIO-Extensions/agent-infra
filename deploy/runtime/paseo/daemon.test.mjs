@@ -48,6 +48,24 @@ test("Codex receives only the Session proxy token and never another provider or 
 	assert.deepEqual(Object.keys(config.agentProviderSettings), ["codex"]);
 });
 
+test("only a selected Pi candidate loads the fixed native MCP and tool selection modules", () => {
+	const binding = {
+		home: "/state", socketPath: "/run/private/socket", passwordHash: "hashed", provider: "pi",
+		command: ["/usr/local/bin/node", "/app/node_modules/pi/cli.js", "--no-tools", "--no-extensions"],
+		env: { AGENT_INFRA_PASEO_P3_PI_TOOLS: "must-use-the-original-session-request" },
+	};
+	assert.deepEqual(privateDaemonConfig(binding).agentProviderSettings.pi.command.argv, binding.command);
+	const selected = privateDaemonConfig({ ...binding, stdioCandidate: true }).agentProviderSettings.pi;
+	assert.deepEqual(selected.command.argv, [
+		...binding.command.filter((arg) => arg !== "--no-tools"), "--no-builtin-tools",
+		"--extension", "builtin:mcp", "--extension", "/opt/paseo/stdio/pi-p3-mcp.mjs",
+	]);
+	assert.deepEqual(selected.env, {});
+	assert.throws(() => privateDaemonConfig({ ...binding, stdioCandidate: true,
+		command: [...binding.command, "--extension", "/workspace/editable.mjs"],
+	}), /RUNTIME_CONFIGURATION_INVALID/);
+});
+
 test("Claude receives only its Session Messages proxy environment", () => {
 	const config = privateDaemonConfig({
 		home: "/state",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { addAbortListener, once } from "node:events";
 import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import test from "node:test";
@@ -29,14 +29,30 @@ function startRelay(args = [], env = {}) {
 	return { child, exited: once(child, "close") };
 }
 
-async function collect(stream, { allowConnectionReset = false } = {}) {
+async function collect(stream, { allowConnectionReset = false, limit = Infinity } = {}) {
 	const chunks = [];
+	let length = 0;
 	try {
-		for await (const chunk of stream) chunks.push(chunk);
+		for await (const chunk of stream) {
+			length += chunk.length;
+			assert.ok(length <= limit, "relay exceeded the expected byte count");
+			chunks.push(chunk);
+		}
 	} catch (error) {
 		if (!allowConnectionReset || error.code !== "ECONNRESET") throw error;
 	}
-	return Buffer.concat(chunks);
+	return Buffer.concat(chunks, length);
+}
+
+function endWithBytes(stream, bytes) {
+	return new Promise((resolve, reject) => {
+		stream.end(bytes, (error) => error ? reject(error) : resolve());
+	});
+}
+
+function assertPayload(actual, expected, direction) {
+	assert.equal(actual.length, expected.length, `${direction}: unexpected byte count`);
+	assert.ok(actual.equals(expected), `${direction}: payload mismatch`);
 }
 
 test("relays raw bytes with independent EOF in both directions", { timeout: 10000 }, async () => {
@@ -101,35 +117,67 @@ test("rejects arguments, environment and an absent listener", { timeout: 10000 }
 	assert.equal((await collect(child.stdout)).length, 0);
 });
 
-test("bounds buffering and drains when the peer resumes", { timeout: 10000 }, async () => {
+test("bounds buffering and drains when the peer resumes", { timeout: 10000 }, async ({ signal }) => {
 	const server = createServer({ allowHalfOpen: true });
 	const connected = once(server, "connection");
 	server.listen(endpoint);
 	await once(server, "listening");
 	const { child, exited } = startRelay();
 	let peer;
+	const terminate = () => {
+		peer?.destroy();
+		child.kill();
+	};
+	const cancel = addAbortListener(signal, terminate);
 	try {
 		[peer] = await Promise.race([
 			connected,
 			exited.then(([code]) => assert.fail(`relay exited before connecting with code ${code}`)),
 		]);
-		child.stdio[3].end("R");
-		const payload = Buffer.alloc(2 * 1024 * 1024, 0xa5);
-		const flushed = new Promise((resolve, reject) => {
-			child.stdin.end(payload, (error) => error ? reject(error) : resolve());
+		const size = 2 * 1024 * 1024;
+		const input = Buffer.alloc(size, 0xa5);
+		const output = Buffer.alloc(size, 0x5a);
+		for (let offset = 0; offset < size; offset += 4096) {
+			input.writeUInt32LE(offset, offset);
+			output.writeUInt32BE(offset, offset);
+		}
+		// An unopened launch gate can also stall stdin. Wait for real relay data first.
+		const stalled = once(peer, "readable", { signal }).then(() => {
+			assert.ok(peer.readableLength > 0, "relay reached EOF before providing data");
+			return delay(50, "blocked", { signal });
 		});
-		assert.equal(await Promise.race([flushed.then(() => "flushed"), delay(50, "blocked")]), "blocked");
-		const actualOutput = collect(child.stdout);
-		const actualInput = collect(peer);
-		peer.end(payload);
-		assert.deepEqual(await actualInput, payload);
-		assert.deepEqual(await actualOutput, payload);
-		await flushed;
+		child.stdio[3].end("R");
+		const flushed = endWithBytes(child.stdin, input);
+		assert.equal(await Promise.race([flushed.then(() => "flushed"), stalled]), "blocked");
+
+		const peerFlushed = endWithBytes(peer, output);
+		// Reading to EOF must leave the peer's pending write intact.
+		const peerRead = collect(peer.iterator({ destroyOnReturn: false }), { limit: size });
+		const first = await Promise.race([
+			Promise.all([peerRead, flushed]).then(([bytes]) => ({ direction: "stdin", bytes })),
+			peerFlushed.then(() => ({ direction: "stdout" })),
+		]);
+		assert.equal(first.direction, "stdin", "reverse write completed before stdout was read");
+		assertPayload(first.bytes, input, "stdin to peer");
+		assert.equal(peer.readableEnded, true);
+		assert.equal(peer.destroyed, false, "reading EOF closed a peer with a pending write");
+		assert.equal(peer.writableEnded, true);
+		assert.equal(peer.writableFinished, false);
+		assert.ok(peer.writableLength > 0, "expected buffered bytes in the reverse direction");
+		assert.equal(child.exitCode, null);
+
+		const [actualOutput] = await Promise.all([
+			collect(child.stdout, { limit: size }),
+			peerFlushed,
+		]);
+		assertPayload(actualOutput, output, "peer to stdout");
 		assert.deepEqual(await exited, [0, null]);
 	} finally {
-		peer?.destroy();
-		child.kill();
-		await new Promise((resolve) => server.close(resolve));
+		cancel[Symbol.dispose]();
+		terminate();
+		const closed = once(server, "close");
+		server.close();
+		await Promise.all([exited, closed]);
 	}
 });
 
