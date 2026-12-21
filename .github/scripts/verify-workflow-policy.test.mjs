@@ -15,7 +15,7 @@ import {
 const workflowDirectory = path.resolve(".github/workflows");
 
 async function actualWorkflows() {
-  const names = (await fs.readdir(workflowDirectory)).filter((name) => name.endsWith(".yml"));
+  const names = (await fs.readdir(workflowDirectory)).filter((name) => /\.ya?ml$/.test(name));
   return Object.fromEntries(
     await Promise.all(
       names.map(async (name) => [
@@ -167,6 +167,104 @@ test("rejects floating third-party Action references", async () => {
 });
 
 
+test("requires the isolated PR-Agent jobs alongside the hosted default", async () => {
+  const workflows = await actualWorkflows();
+  const { jobs } = workflows["pr-agent-review.yml"];
+  assert.equal(jobs.review["runs-on"], "ubuntu-24.04");
+  assert.equal(typeof jobs["review-isolated"]?.["runs-on"]?.group, "string");
+  assert.deepEqual(jobs["verify-isolated"]?.permissions, {});
+  delete jobs["review-isolated"];
+  delete jobs["verify-isolated"];
+  assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("PR-Agent workflow")));
+});
+
+test("rejects unauthorized PR-Agent runner selectors", async () => {
+  const source = await actualWorkflows();
+  for (const [workflowName, jobName, runsOn, expected] of [
+    ["pr-agent-review.yml", "review", "self-hosted", "PR-Agent workflow/review:"],
+    ["pr-agent-review.yml", "review-isolated", "agent-infra-pr-review", "PR-Agent workflow/review-isolated:"],
+    ["pr-agent-review.yml", "review-isolated", {group: "ack-eci"}, "PR-Agent workflow/review-isolated:"],
+    ["pr-agent-review.yml", "review-isolated", {group: "${{ vars.RUNNER_GROUP }}"}, "PR-Agent workflow/review-isolated:"],
+    ["pr-gates.yml", "issue", "ack-eci", "must run on GitHub-hosted"],
+    ["pr-gate-refresh.yml", "refresh", {group: "agent-infra-pr-review"}, "only the fixed PR-Agent jobs"],
+    ["ci.yml", "ci", {group: "${{ vars.RUNNER_GROUP }}"}, "only the fixed PR-Agent jobs"],
+    ["ci.yml", "ci", {group: "unapproved-ci-group", labels: "ubuntu-24.04"}, "only the fixed PR-Agent jobs"],
+    ["ci.yml", "ci", "${{ vars.ENABLED && 'AGENT-INFRA-PR-REVIEW' || 'ubuntu-24.04' }}", "only the fixed PR-Agent jobs"],
+  ]) {
+    const workflows = structuredClone(source);
+    workflows[workflowName].jobs[jobName]["runs-on"] = runsOn;
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes(expected)), workflowName + "/" + jobName);
+  }
+});
+
+test("keeps privileged PR jobs hosted with shorthand event declarations", async () => {
+  const workflows = await actualWorkflows();
+  workflows["ci-waiver.yml"].on = ["pull_request_target"];
+  workflows["ci-waiver.yml"].jobs.rerun["runs-on"] = "ack-eci";
+  assert.ok(validateWorkflowDocuments(workflows).some((error) =>
+    error.startsWith("ci-waiver.yml/rerun: privileged PR jobs must run on GitHub-hosted"),
+  ));
+});
+
+test("rejects changes to PR-Agent source, event and credential boundaries", async () => {
+  const source = await actualWorkflows();
+  for (const [name, mutate] of [
+    ["broader triggers", (w) => { w.on.pull_request_target.types.push("synchronize"); }],
+    ["dispatch inputs", (w) => { w.on.workflow_dispatch = { inputs: { ref: { type: "string" } } }; }],
+    ["enable by default", (w) => { w.jobs["review-isolated"].if = w.jobs["review-isolated"].if.replace("== '1'", "!= '0'"); }],
+    ["untrusted workflow ref", (w) => { w.jobs["review-isolated"].if = w.jobs["review-isolated"].if.replace("pr-agent-review.yml@refs/heads/main", "pr-agent-review.yml@refs/heads/other"); }],
+    ["unprotected ref", (w) => { w.jobs["verify-isolated"].if = w.jobs["verify-isolated"].if.replace("github.ref_protected == true && ", ""); }],
+    ["new review sender", (w) => { w.jobs["review-isolated"].if = w.jobs["review-isolated"].if.replace('"COLLABORATOR"', '"CONTRIBUTOR"'); }],
+    ["new review command", (w) => { w.jobs["review-isolated"].if = w.jobs["review-isolated"].if.replace("'/review'", "'/review all'"); }],
+    ["double review", (w) => { w.jobs.review.if = w.jobs.review.if.replace(/&&\s*!\(/, "&& ("); }],
+    ["PR checkout", (w) => { w.jobs["review-isolated"].steps.push({ uses: "actions/checkout@0000000000000000000000000000000000000000" }); }],
+    ["PR settings", (w) => { w.jobs.review.steps[0].env.CONFIG__USE_REPO_SETTINGS_FILE = "true"; }],
+    ["unpinned job container", (w) => { w.jobs["review-isolated"].container.image = "pragent/pr-agent:github_action"; }],
+    ["review skips event sync", (w) => { w.jobs["review-isolated"].steps.shift(); }],
+    ["probe checks before event sync", (w) => { w.jobs["verify-isolated"].steps.reverse(); }],
+    ["ignorable event check", (w) => { w.jobs["review-isolated"].steps[0]["continue-on-error"] = true; }],
+    ["probe checks only the entrypoint", (w) => { w.jobs["verify-isolated"].steps.at(-1).with.args = "-x /entrypoint.sh"; }],
+    ["unexpected Docker entrypoint", (w) => { w.jobs["review-isolated"].steps.at(-1).with.entrypoint = "/bin/bash"; }],
+    ["expanded review token", (w) => { w.jobs["review-isolated"].permissions.actions = "write"; }],
+    ["probe write access", (w) => { w.jobs["verify-isolated"].permissions["pull-requests"] = "write"; }],
+    ["probe Secret", (w) => { w.jobs["verify-isolated"].steps[1].env = { OPENAI_KEY: "${{ secrets.PR_AGENT_API_KEY }}" }; }],
+    ["probe review entrypoint", (w) => { w.jobs["verify-isolated"].steps[1].with.entrypoint = "/entrypoint.sh"; }],
+  ]) {
+    const workflows = structuredClone(source);
+    mutate(workflows["pr-agent-review.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("PR-Agent workflow")), name);
+  }
+});
+
+test("reserves the pinned PR-Agent Docker Action for the approved workflow", async () => {
+  const workflows = await actualWorkflows();
+  const uses = workflows["pr-agent-review.yml"].jobs.review.steps[0].uses;
+  workflows["ci.yml"].jobs.ci.steps.push({ uses });
+  assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the fixed PR-Agent jobs may use the pinned PR-Agent Action")));
+});
+
+test("the isolated Docker Action probe fails when the event file is absent or empty", async (t) => {
+  const workflows = await actualWorkflows();
+  const { entrypoint, args } = workflows["pr-agent-review.yml"].jobs["verify-isolated"].steps.at(-1).with;
+  const container = await fs.mkdtemp(path.join(os.tmpdir(), "pr-agent-event-"));
+  t.after(() => fs.rm(container, { recursive: true, force: true }));
+  await fs.writeFile(path.join(container, "entrypoint.sh"), "#!/bin/sh\n", { mode: 0o700 });
+  const events = path.join(container, "github/workflow");
+  await fs.mkdir(events, { recursive: true });
+
+  const [operator, file] = args.split(" ");
+  const probe = () => {
+    const result = spawnSync(path.basename(entrypoint), [operator, path.join(container, file)]);
+    assert.ifError(result.error);
+    return result.status;
+  };
+  assert.equal(probe(), 1, "missing event even though the PR-Agent entrypoint exists");
+  await fs.writeFile(path.join(events, "event.json"), "");
+  assert.equal(probe(), 1, "empty event file");
+  await fs.writeFile(path.join(events, "event.json"), '{"action":"opened"}');
+  assert.equal(probe(), 0, "event file delivered into the Action container");
+});
+
 test("keeps PR-Agent Secrets only in the pinned review Action", async () => {
   const workflows = await actualWorkflows();
   workflows["ci.yml"].jobs.ci.steps[0].env = {
@@ -180,7 +278,7 @@ test("keeps PR-Agent Secrets only in the pinned review Action", async () => {
   );
 });
 
-test("requires exactly the two approved PR-Agent model Secret bindings", async () => {
+test("requires the two approved PR-Agent model Secret bindings per review job", async () => {
   const workflows = await actualWorkflows();
   for (const [name, mutate] of [
     ["missing list", (env) => { delete env.CONFIG__NO_TEMPERATURE_MODELS; }],
@@ -197,7 +295,7 @@ test("requires exactly the two approved PR-Agent model Secret bindings", async (
     mutate(modified["pr-agent-review.yml"].jobs.review.steps[0].env);
     assert.ok(
       validateWorkflowDocuments(modified).some((error) =>
-        error.includes("PR_AGENT_MODEL"),
+        error.includes("PR_AGENT_MODEL") || error.startsWith("PR-Agent workflow/"),
       ),
       name,
     );
@@ -214,7 +312,7 @@ test("rejects extra PR-Agent model Secret references in bracket notation", async
     const step = modified[workflowName].jobs[jobName].steps[0];
     step.env = { ...step.env, EXTRA_MODEL: reference };
     const errors = validateWorkflowDocuments(modified);
-    assert.ok(errors.includes("PR_AGENT_MODEL must have exactly two references across workflows"), workflowName);
+    assert.ok(errors.includes("PR_AGENT_MODEL must have exactly 4 references across workflows"), workflowName);
   }
 });
 
@@ -230,7 +328,7 @@ test("rejects Secret access that cannot be ruled out of the PR-Agent model bindi
       const step = modified["ci.yml"].jobs.ci.steps[0];
       step.env = { ...step.env, FIXTURE: reference };
       assert.ok(validateWorkflowDocuments(modified).includes(
-        "Secret access must use a static key to verify PR_AGENT_MODEL bindings",
+        "Secret access must use a static key to verify PR-Agent Secret bindings",
       ));
     });
   }
@@ -242,9 +340,7 @@ test("rejects a duplicate pinned PR-Agent review Action", async () => {
   steps.push(structuredClone(steps[0]));
 
   assert.ok(
-    validateWorkflowDocuments(workflows).includes(
-      "PR-Agent must use exactly one pinned Action step in the review job",
-    ),
+    validateWorkflowDocuments(workflows).some((error) => error.startsWith("PR-Agent workflow/review:")),
   );
 });
 
@@ -751,7 +847,7 @@ test("privileged pull_request_target jobs never run on the shared ECI pool", asy
   for (const [name, job] of [["pr-gate-refresh.yml", "refresh"], ["ci-waiver.yml", "rerun"], ["pr-gates.yml", "issue"], ["auto-merge.yml", "cancel"]]) {
     const workflows = await actualWorkflows();
     workflows[name].jobs[job]["runs-on"] = "ack-eci";
-    assert(validateWorkflowDocuments(workflows).some((error) => error === `${name}/${job}: pull_request_target jobs must run on GitHub-hosted ubuntu-24.04`), name);
+    assert(validateWorkflowDocuments(workflows).some((error) => error === `${name}/${job}: privileged PR jobs must run on GitHub-hosted ubuntu-24.04`), name);
   }
 });
 

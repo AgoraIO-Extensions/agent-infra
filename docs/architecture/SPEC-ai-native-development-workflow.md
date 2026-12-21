@@ -173,7 +173,8 @@ Secret scan 与 `PR Gate` 使用同一次选择的结果。
 同仓 PR 作者本来就能修改自己分支中的 workflow 并把 job 指向 ECI，选择 ECI 不扩大其能力。ECI runner 由 ARC
 按需创建，每个 job 使用一个新 pod，用完即删；pod 不挂载凭证，网络只放行集群 DNS 与公网地址，私有网段、
 Kubernetes API、Platform API 与云元数据服务不可达。机池定义在部署仓库的 `agent-infra/runners/`。运行默认分支
-代码并持有写权限的 `pull_request_target` job 只使用托管 runner，不与 PR 代码共用机池，由 workflow 规则校验强制。
+代码的特权 PR job 由 workflow 规则校验强制使用托管 runner，只有 [§7.3](#73-automated-pr-review) 的固定入口
+可以使用受组织策略保护的专用组。
 
 `ci:skip` 独立控制 CI 豁免。main push 在每次运行时读取仓库变量 `MAIN_CI_RUNNER`，
 取值 `self-hosted` 时普通任务进入 ECI。两种机池下，Docker、kind、需要 PostgreSQL 容器的后端测试及浏览器
@@ -201,6 +202,19 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   CI 只提供独立的检查结果。
 - 官方 Action 通过 API 获取 PR，不 checkout 或执行 PR 代码，不加载 PR 的配置文件或 wiki
   配置。保留既有模型、API Secret、超时与 context 上限，写权限只用于原生评论和 Review。
+- 评审默认在 GitHub 托管 `ubuntu-24.04` 上运行。仅当仓库变量 `PR_AGENT_ISOLATED_RUNNER`
+  为 `1` 且匹配原评审事件、真人发送者和受保护的 main workflow ref 时，才进入隔离组
+  `agent-infra-pr-review`。自动触发面的 PR base 也须为 main。未设置、其他值或已获准评审的事件不满足隔离条件时，
+  使用原托管入口。评审组必须由组织限制为
+  `AgoraIO-Extensions/agent-infra/.github/workflows/pr-agent-review.yml@refs/heads/main` 直接定义的 job。
+- 隔离组使用 ARC 的 Kubernetes 容器钩子，要求固定摘要的 job 容器。原生 Docker Action 使用同一固定摘要，
+  显式指定镜像的 `/entrypoint.sh`，因钩子会覆盖镜像默认入口。评审和容器检查都先在 job 容器执行固定步骤，
+  让无共享卷的 Kubernetes 钩子同步 runner 生成的事件文件，并检查文件非空，再启动 Docker Action。
+  策略校验固定事件、runner group、job 容器、Action、配置和权限，评审凭据只绑定到实际评审的 Action 步骤。
+- 容器检查须先将变量设为 `2`，再由有仓库写权限的真人在受保护的 main 上手动运行同一 workflow。
+  该运行使用空权限、不传凭据，在 job 容器检查入口可执行，并在固定摘要的 Action 容器内确认接收到非空事件文件。
+  此模式的普通评审继续走托管。真实评审回执和独评仍按 [§9](#9-合并) 核对。
+  隔离和回退现场验证通过前保持托管默认。删除开关或设为 `0` 即将新评审切回托管，已调度的评审继续原执行。
 - PR-Agent 不维护自定义 Analysis/Publisher、primary Issue 输入、增量 scope、receipt、Coverage、
   recorder/shadow、代理或派生镜像。原生 token 裁剪、文件过滤、分块、空结果与失败提示均由
   上游负责；评论存在不代表完整覆盖，也不保证每种超限情况都能发布“请拆分 PR”。
