@@ -112,7 +112,7 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 无关队列项、采集时间、会话标识及数组排序不写入单项证据。对未就绪项，每轮从原来源复查阻塞事实，用原引用或明确变化的新引用。
 读取失败、过期证据未补齐或无法确认原副作用时写 `unknown`，保留前次原件。临时路径和会话标识只用于定位记录。
 
-入口原子预留本次返回的 `dispatch`，这份返回仅消费一次。派单成功后用 `record` 交
+入口在原日记录预留本次返回的 `dispatch`，并把同一预留留在原时段证据中。这份返回仅消费一次。派单成功后用 `record` 交
 `{state:"accepted", reference:"原派单受理证据"}`。暂停或受理未知时分别用 `paused` 或 `unknown` 和原引用。
 若中断、丢失返回、进程报错、重复会话接续或不确定是否受理，先按 `holds` 查原预留、受理对象、工作流运行和实际副作用。
 没有核实之前继续保留原请求。仅在权威读回证明原请求从未启动且无未核实副作用时可提交
@@ -123,6 +123,9 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 （`pass`、`fail`、`not-deployed`、`not-ready` 或 `waiting-user`）及已知 `validUntil`。
 证据缺项、版本不符或先前业务副作用尚未核实，先把请求留在未知状态；仅当实际结果已对账才标为完成。
 原验收 Agent 明确证实所选版本变更且未做验收时，按未启动证据续做。回填旧时段不会覆盖新时段的输入。
+日记录缺失但时段预留仍在，或者回填发现原时段逐项结果缺失或与预留不符时，核对原派单、验收回执及副作用后，
+用对应编号执行 `record`，在同一份原始回执输入中加 `"reconcile":true`。
+对账确认完成时须提交原预留的全部逐项结果，入口把无法直接回填的证据附在原请求上并单独存档。
 
 旧在途对象保留原字段。对 `holds` 中来自 `activeVerifications`、`unconfirmedRequestsToday` 或
 `priorUnconfirmedRequestsToday` 的旧项，先核对原请求和副作用。完成对账之后用 `reconcile` 交

@@ -106,6 +106,9 @@ function fixture(t) {
 				);
 			});
 		},
+		remove(relative) {
+			rmSync(join(stateDir(options.env), relative));
+		},
 		read(relative) {
 			return JSON.parse(
 				readFileSync(join(stateDir(options.env), relative), "utf8"),
@@ -444,12 +447,17 @@ test("legacy terminal auxiliary actions are not global holds and unknown smoke o
 			},
 		],
 	});
+	const heldButKnown = ac(56, 1, "production", {
+		state: "not-ready",
+		evidence: [running],
+	});
 	const first = invoke(
 		"select",
 		"2026-01-02-10",
-		snapshot("2026-01-02T02:05:00Z", [blocked]),
+		snapshot("2026-01-02T02:05:00Z", [blocked, heldButKnown]),
 	);
 	assert.equal(first.results[0].result, "not-ready");
+	assert.equal(first.results[1].result, "not-ready");
 	const second = invoke(
 		"select",
 		"2026-01-02-11",
@@ -457,6 +465,7 @@ test("legacy terminal auxiliary actions are not global holds and unknown smoke o
 			blocked,
 			ac(50, 1, "p1"),
 			ac(51, 1, "production"),
+			heldButKnown,
 		]),
 	);
 	assert.deepEqual(
@@ -472,6 +481,10 @@ test("legacy terminal auxiliary actions are not global holds and unknown smoke o
 		"in-flight",
 	);
 	assert.ok(second.holds.every((hold) => hold.environment === "production"));
+	assert.equal(
+		second.results.find((row) => row.issue === 56).reusedFrom.slot,
+		"2026-01-02-10",
+	);
 });
 
 test("edited historical conclusion, running identity or proof cannot masquerade as original evidence", async (t) => {
@@ -501,6 +514,100 @@ test("edited historical conclusion, running identity or proof cannot masquerade 
 			assert.equal(next.dispatch.length, 1);
 			assert.equal(next.results[0].reusedFrom, null);
 			assert.equal(next.results[0].verifiedThisWake, false);
+		});
+	}
+});
+
+test("surviving slot reservation guards the AC when its day record or active entries disappear", async (t) => {
+	for (const loss of ["day", "activeVerifications"]) {
+		await t.test(loss, (t) => {
+			const { invoke, write, read, remove } = fixture(t);
+			const item = ac(53, 1, "p1");
+			const slot = "2026-01-02-10";
+			const input = snapshot("2026-01-02T02:05:00Z", [item]);
+			const first = invoke("select", slot, input);
+			const [request] = first.dispatch;
+			invoke("record", request.id, {
+				state: "unknown",
+				reference: "synthetic-accept:unknown",
+			});
+			const dayFile = "daily/orca/2026-01-02.json";
+			if (loss === "day") remove(dayFile);
+			else {
+				const day = read(dayFile);
+				delete day.activeVerifications;
+				write(dayFile, day);
+			}
+			const resumed = invoke("select", slot, input);
+			assert.deepEqual(resumed.dispatch, []);
+			assert.equal(resumed.results[0].result, "in-flight");
+			assert.equal(
+				resumed.holds.find((hold) => hold.key === request.id).orphan,
+				true,
+			);
+			invoke("record", request.id, {
+				state: "not-started",
+				reconcile: true,
+				reference: "synthetic-accept:confirmed-no-start",
+			});
+			assert.equal(invoke("select", slot, input).dispatch.length, 1);
+		});
+	}
+});
+
+test("ordinary backfill keeps the reservation when its exact slot rows are missing or changed", async (t) => {
+	for (const mutation of ["missing", "issue", "revision", "same-slot change"]) {
+		await t.test(mutation, (t) => {
+			const { invoke, write, read, reject } = fixture(t);
+			const item = ac(54, 1, "p1");
+			const slot = "2026-01-02-10";
+			const input = snapshot("2026-01-02T02:05:00Z", [item]);
+			const [request] = invoke("select", slot, input).dispatch;
+			const file = "daily/orca/2026-01-02-10-synthetic/all-results.json";
+			if (mutation === "same-slot change") {
+				invoke(
+					"select",
+					slot,
+					snapshot("2026-01-02T02:06:00Z", [
+						{ ...item, requirement: "New requirement" },
+					]),
+				);
+			} else {
+				write(
+					file,
+					read(file).flatMap((row) => {
+						if (row.ac !== 1) return [row];
+						if (mutation === "missing") return [];
+						return [{ ...row, [mutation]: mutation === "issue" ? 55 : "99" }];
+					}),
+				);
+			}
+			const failure = report(request, "fail");
+			reject("record", request.id, failure, /slot rows.*reconcile/i);
+			const later = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", [item]),
+			);
+			assert.deepEqual(later.dispatch, []);
+			assert.equal(later.results[0].result, "in-flight");
+			invoke("record", request.id, { ...failure, reconcile: true });
+			const state = read("daily/orca/2026-01-02.json").activeVerifications[
+				request.id
+			];
+			assert.equal(state.outcomes[0].result, "fail");
+			const resumed = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", [item]),
+			);
+			assert.deepEqual(resumed.dispatch, []);
+			assert.equal(resumed.results[0].result, "fail");
+			assert.equal(resumed.results[0].verifiedThisWake, false);
+			assert.equal(
+				read(file).some((row) => row.issue === 55 && row.result === "fail"),
+				false,
+			);
 		});
 	}
 });

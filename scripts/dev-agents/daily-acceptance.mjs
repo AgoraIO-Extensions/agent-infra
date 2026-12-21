@@ -118,19 +118,49 @@ function marker(slot) {
 	return `<!-- daily-ac-results:${slot} -->`;
 }
 
-function saveSlot(files, slot, rows, { replaceInventory }) {
+const requestRecordType = "daily-verifier-reservation";
+const recoveredRecordType = "daily-verifier-recovered-result";
+const closed = (state) => ["completed", "not-started"].includes(state);
+
+function saveSlot(
+	files,
+	slot,
+	rows,
+	{ replaceInventory, reservations = [], recovered = [] },
+) {
+	const updatedReservations = new Set(reservations.map(({ id }) => id));
+	const updatedRecovered = new Set(recovered.map((row) => row.selection.id));
 	const next = new Map(rows.map((row) => [keyOf(row), row]));
 	const prior = new Map(
-		files.rows.filter(managed).map((row) => [keyOf(row), row]),
+		files.rows
+			.filter((row) => managed(row) && row.recordType !== recoveredRecordType)
+			.map((row) => [keyOf(row), row]),
 	);
 	const output = files.rows.filter(
-		(row) => !managed(row) || (!replaceInventory && !next.has(keyOf(row))),
+		(row) =>
+			!(
+				row?.recordType === requestRecordType &&
+				updatedReservations.has(row.request?.id)
+			) &&
+			(!managed(row) ||
+				row.recordType === recoveredRecordType ||
+				(!replaceInventory && !next.has(keyOf(row)))) &&
+			!updatedRecovered.has(row?.selection?.id),
 	);
 	for (const row of next.values()) {
 		output.push({ ...prior.get(keyOf(row)), ...row });
 	}
+	output.push(
+		...reservations.map((request) => ({
+			recordType: requestRecordType,
+			request,
+		})),
+	);
+	output.push(...recovered);
 	const counts = {};
-	for (const row of output.filter(managed)) {
+	for (const row of output.filter(
+		(row) => managed(row) && row.recordType !== recoveredRecordType,
+	)) {
 		const status = row.reusedFrom ? "reused" : row.result;
 		counts[status] = (counts[status] ?? 0) + 1;
 	}
@@ -174,6 +204,101 @@ function readDays(directory) {
 				return [day, { date: day, ...data }];
 			}),
 	);
+}
+
+function requestIdentity(request) {
+	const {
+		id,
+		issue,
+		acs,
+		environment,
+		sourceSha,
+		revision,
+		version,
+		source,
+		slot,
+		evidenceDir,
+		signatures,
+	} = request;
+	return fingerprint({
+		id,
+		issue,
+		acs,
+		environment,
+		sourceSha,
+		revision,
+		version,
+		source,
+		slot,
+		evidenceDir,
+		signatures,
+	});
+}
+
+function readSlotRequests(directory, days) {
+	const requests = new Map();
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		const slot = entry.name.slice(0, 13);
+		if (
+			!entry.isDirectory() ||
+			!slotPattern.test(slot) ||
+			entry.name[13] !== "-"
+		)
+			continue;
+		let rows;
+		try {
+			rows = readJson(join(directory, entry.name, "all-results.json"), []);
+		} catch {
+			// A malformed results file cannot be evidence. The day receipt still guards known requests.
+			continue;
+		}
+		if (!Array.isArray(rows)) continue;
+		for (const row of rows) {
+			if (row?.recordType !== requestRecordType) continue;
+			const request = row.request;
+			requireValue(
+				record(request) &&
+					request.reservationVersion === 1 &&
+					request.slot === slot &&
+					request.evidenceDir === `daily/orca/${entry.name}` &&
+					managed({ ...request, ac: request.acs?.[0] }) &&
+					filled(request.id),
+				"Invalid slot reservation",
+			);
+			const day = days.get(dateOf(slot));
+			const other = day?.activeVerifications?.[request.id];
+			requireValue(
+				!requests.has(request.id) &&
+					(!other || requestIdentity(other) === requestIdentity(request)),
+				"Conflicting Daily reservation receipts",
+			);
+			requests.set(request.id, request);
+		}
+	}
+	return requests;
+}
+
+function orphanHolds(days, requests) {
+	return [...requests.values()]
+		.filter(
+			(request) =>
+				!days.get(dateOf(request.slot))?.activeVerifications?.[request.id] &&
+				!closed(request.state),
+		)
+		.map((request) => ({
+			date: dateOf(request.slot),
+			field: "activeVerifications",
+			key: request.id,
+			issue: request.issue,
+			acs: request.acs,
+			environment: request.environment,
+			state: request.state,
+			slot: request.slot,
+			evidenceDir: request.evidenceDir,
+			sent: request.sent === true,
+			signatures: request.signatures,
+			orphan: true,
+		}));
 }
 
 function validateItems(items) {
@@ -277,12 +402,17 @@ function evidenceFingerprint(row) {
 function readOrigin(root, prior, item, signature, observedAt) {
 	if (!signature || prior?.signature !== signature || !prior.origin)
 		return undefined;
-	const { slot, directory, id, proof } = prior.origin;
+	const { slot, directory, id, proof, recovered } = prior.origin;
 	try {
 		const files = openSlot(root, slot, directory);
 		if (files.summary.split(marker(slot)).length !== 3) return undefined;
 		const rows = files.rows.filter(
-			(row) => managed(row) && keyOf(row) === keyOf(item),
+			(row) =>
+				managed(row) &&
+				keyOf(row) === keyOf(item) &&
+				(recovered
+					? row.recordType === recoveredRecordType && row.selection?.id === id
+					: !row.recordType),
 		);
 		if (rows.length !== 1) return undefined;
 		const [row] = rows;
@@ -353,7 +483,13 @@ function collectHolds(days) {
 					value.readbackOnly === true
 				)
 					continue;
-				if (smoke && value.state === "completed" && value.terminal === true)
+				if (
+					smoke &&
+					value.state === "completed" &&
+					(value.terminal === true ||
+						(record(value.terminal) &&
+							(value.noRepeat === true || value.allAccepted === true)))
+				)
 					continue;
 				if (modern && ["completed", "not-started"].includes(value.state))
 					continue;
@@ -434,7 +570,7 @@ function matches(item, hold) {
 	);
 }
 
-function recordDispatch(root, directory, days, id, input) {
+function recordDispatch(root, directory, days, slotRequests, id, input) {
 	requireValue(
 		record(input) &&
 			filled(input.reference) &&
@@ -444,9 +580,16 @@ function recordDispatch(root, directory, days, id, input) {
 	const match = [...days].find(
 		([, day]) => day.activeVerifications?.[id]?.reservationVersion === 1,
 	);
-	requireValue(match, "Unknown dispatch reservation");
-	const [date, day] = match;
-	const request = day.activeVerifications[id];
+	const slotRequest = slotRequests.get(id);
+	requireValue(
+		match || (slotRequest && input.reconcile === true),
+		"Unknown dispatch reservation; reconcile the surviving original slot receipt",
+	);
+	const date = match?.[0] ?? dateOf(slotRequest.slot);
+	const day = days.get(date) ?? { date };
+	const request = match ? day.activeVerifications[id] : slotRequest;
+	day.activeVerifications ??= {};
+	day.activeVerifications[id] = request;
 	const receipt = fingerprint(input);
 	if (request.receipt === receipt) return { state: request.state, id };
 	requireValue(active.includes(request.state), "Dispatch already reconciled");
@@ -457,11 +600,25 @@ function recordDispatch(root, directory, days, id, input) {
 			row?.selection?.requestId === id &&
 			row.issue === request.issue &&
 			row.environment === request.environment &&
+			row.slot === request.slot &&
+			row.sourceSha === request.sourceSha &&
+			row.revision === request.revision &&
+			row.source === request.source &&
+			row.version === request.version &&
+			request.acs.includes(row.ac) &&
 			row.selection.signature === signatures[row.ac],
 	);
 	const currentItems = day.acceptanceSelection?.items ?? {};
 	const newRows = [];
+	const recovered = [];
 	if (input.state === "completed") {
+		const exactRows = request.acs.every(
+			(ac) => originalRows.filter((row) => row.ac === ac).length === 1,
+		);
+		requireValue(
+			exactRows || input.reconcile === true,
+			"Original slot rows do not match the reservation; reconcile with the original verifier report",
+		);
 		requireValue(
 			Array.isArray(input.results) &&
 				input.results.length === request.acs.length &&
@@ -481,12 +638,16 @@ function recordDispatch(root, directory, days, id, input) {
 					(!outcome.validUntil || Number.isFinite(instant(outcome.validUntil))),
 				"Unverified or mismatched verifier result; reconcile the actual run before retrying",
 			);
-			const original = originalRows.find((row) => row.ac === outcome.ac);
-			if (!original) continue;
+			const original =
+				exactRows && originalRows.find((row) => row.ac === outcome.ac);
 			const signature = signatures[outcome.ac];
 			const originId = `${receipt}/${outcome.ac}`;
 			const result = {
 				...original,
+				issue: request.issue,
+				environment: request.environment,
+				ac: outcome.ac,
+				slot: request.slot,
 				sourceSha: request.sourceSha,
 				revision: request.revision,
 				source: request.source,
@@ -499,14 +660,16 @@ function recordDispatch(root, directory, days, id, input) {
 				verificationDispatched: true,
 				selection: { id: originId, requestId: id, signature },
 			};
-			newRows.push(result);
-			const item = currentItems[keyOf(original)];
+			if (original) newRows.push(result);
+			else recovered.push({ ...result, recordType: recoveredRecordType });
+			const item = currentItems[keyOf(result)];
 			if (item?.signature === signature) {
 				item.origin = {
 					slot: request.slot,
 					directory: files.name,
 					id: originId,
 					proof: evidenceFingerprint(result),
+					recovered: !original,
 				};
 			}
 		}
@@ -520,16 +683,20 @@ function recordDispatch(root, directory, days, id, input) {
 			});
 		}
 	}
-	// A crash after writing the result cannot release the reservation. A matching
-	// reconciliation can be retried without issuing a second dispatch.
-	if (newRows.length)
-		saveSlot(files, request.slot, newRows, { replaceInventory: false });
+	if (input.state === "completed") request.outcomes = input.results;
 	Object.assign(request, {
 		state: input.state,
 		reference: input.reference,
 		receipt,
 		sent:
 			request.sent === true || ["accepted", "completed"].includes(input.state),
+	});
+	// If the slot write succeeds but the day write is interrupted, the active
+	// day copy still guards the request until a matching receipt is replayed.
+	saveSlot(files, request.slot, newRows, {
+		replaceInventory: false,
+		reservations: [request],
+		recovered,
 	});
 	putJson(join(directory, `${date}.json`), day);
 	return { state: request.state, id };
@@ -560,7 +727,7 @@ function reconcileLegacy(directory, days, date, input) {
 	return { state: input.state, date, field: hold.field, key: hold.key };
 }
 
-function select(root, directory, days, slot, snapshot) {
+function select(root, directory, days, slotRequests, slot, snapshot) {
 	requireValue(record(snapshot), "Invalid Daily snapshot");
 	const observedAt = instant(snapshot.observedAt);
 	const localHour = Number.isFinite(observedAt)
@@ -581,7 +748,7 @@ function select(root, directory, days, slot, snapshot) {
 			? data.acceptanceSelection
 			: undefined;
 	const previous = selection?.items ?? {};
-	const holds = collectHolds(days);
+	const holds = [...collectHolds(days), ...orphanHolds(days, slotRequests)];
 	if (
 		snapshot.complete !== true ||
 		[...days].some(([other]) => other > day) ||
@@ -632,7 +799,7 @@ function select(root, directory, days, slot, snapshot) {
 		items[key] = entry;
 		const hold = holds.find((value) => matches(item, value));
 		const origin = readOrigin(root, previous[key], item, signature, observedAt);
-		if (hold) {
+		if (hold && !observations.includes(state) && !origin) {
 			const sameWake = hold.slot === slot && hold.evidenceDir === files.name;
 			const selection =
 				sameWake && signature && hold.signatures?.[item.ac] === signature
@@ -647,7 +814,9 @@ function select(root, directory, days, slot, snapshot) {
 		} else if (origin) {
 			entry.origin = previous[key].origin;
 			const sameWake =
-				entry.origin.slot === slot && entry.origin.directory === files.name;
+				!entry.origin.recovered &&
+				entry.origin.slot === slot &&
+				entry.origin.directory === files.name;
 			results.push(
 				sameWake
 					? origin
@@ -726,7 +895,10 @@ function select(root, directory, days, slot, snapshot) {
 		activeVerifications: requests,
 		acceptanceSelection: { version: 1, observedAt, items },
 	});
-	saveSlot(files, slot, results, { replaceInventory: true });
+	saveSlot(files, slot, results, {
+		replaceInventory: true,
+		reservations: dispatch,
+	});
 	return { status: "selected", dispatch, holds, results };
 }
 
@@ -752,11 +924,19 @@ try {
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const result = withDailyLock(directory, () => {
 		const days = readDays(directory);
-		if (command === "record")
-			return recordDispatch(root, directory, days, target, payload);
 		if (command === "reconcile")
 			return reconcileLegacy(directory, days, target, payload);
-		return select(root, directory, days, target, payload);
+		const slotRequests = readSlotRequests(directory, days);
+		if (command === "record")
+			return recordDispatch(
+				root,
+				directory,
+				days,
+				slotRequests,
+				target,
+				payload,
+			);
+		return select(root, directory, days, slotRequests, target, payload);
 	});
 	console.log(JSON.stringify(result));
 } catch (error) {

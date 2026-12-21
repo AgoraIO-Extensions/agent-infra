@@ -49,13 +49,13 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | `implementer` | 主 Issue 符合[工作流 Spec §5.1](docs/architecture/SPEC-ai-native-development-workflow.md#51-issue-创建与确认)，需要实现改动并开 PR |
 | `reviewer` | PR 已开出，需要处理 PR-Agent 讨论、独立评审并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
 | `releaser` | agent-infra 预览部署、Daily 生产发版或紧急修复发版；负责私有 helm 仓库 PR |
-| `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话的每日一轮，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
+| `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话本次选中的 AC，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
 
 - 本平台的部署写操作由发布 Agent 执行。验收 Agent 可运行 `status`、`verify`、限定环境的业务 `accept`，集群只读。
   HCI 部署职责见[工程 Spec §21.2.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
 - 现场 AC 随 Issue 关闭后由 Daily 验收会话验证，规则见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 - 派单显式传 `agent_type` 和 `fork_turns: "none"`。普通派单只写 Issue 或 PR 链接和要执行的 skill，Daily 等 p1 部署也写在等的 Issue。
-  指定验收另写本轮 AC 编号和环境。以下派单独立于 Issue。
+  指定验收另写本轮 AC 编号和环境。Daily 派现场验收时同时附预留编号。以下派单独立于 Issue。
   - 冒烟给验收 Agent，写「生产 accept 冒烟」。
   - Daily 给发布 Agent，写「Daily 生产发版 <提交>」或「Daily 排查生产部署链」。
   - 紧急修复给发布 Agent，写明要交付的修复及生产故障、安全问题或阻塞 Daily 发版的部署链原因。
