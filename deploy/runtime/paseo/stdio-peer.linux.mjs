@@ -137,12 +137,12 @@ async function fixture(t, variant = "valid") {
 		hostControl,
 		originalControl,
 		permit,
-		async prepare(onPeer, extra = {}) {
+		async prepare(onPeer, extra = {}, prepare = preparePaseoStdioPeer) {
 			const harness = pidfdOpen(native.pid, 0);
 			const relay = pidfdOpen(relayPid, 0);
 			assert.ok(harness >= 3 && relay >= 3);
 			transferred = true;
-			return preparePaseoStdioPeer({
+			return prepare({
 				harness, relay,
 				harnessInputWriter: variant === "wrong-pipe" || variant === "wrong-socketpair" ? reader : writer,
 				harnessOutputReader: reader,
@@ -223,6 +223,69 @@ test("only the fixed relay on the original Harness pipes can advance the permit"
 	assert.equal((await relayExited)[0], "relay-closed");
 	assert.equal(f.native.exitCode, null);
 	await deniedPeer();
+});
+
+test("the companion can bind the fixed declaration to a single original launch", { timeout: 10000 }, async (t) => {
+	const { paseoStdioDeclaration, preparePaseoStdioLaunch } = await import("/opt/paseo/stdio/launch.mjs");
+	assert.deepEqual(paseoStdioDeclaration(), {
+		"agent-infra-connection": {
+			type: "stdio",
+			command: "/usr/local/bin/node",
+			args: ["--disable-sigusr1", "/opt/paseo/stdio/relay.mjs"],
+			env: {},
+		},
+	});
+	const f = await fixture(t, "socketpair");
+	let resolvePeer;
+	const attached = new Promise((resolve) => { resolvePeer = resolve; });
+	let takeLaunch;
+	const channel = await f.prepare(resolvePeer, {}, ({
+		harness, relay, harnessInputWriter, harnessOutputReader, startGate, ...permit
+	}) => {
+		takeLaunch = () => ({ harness, relay, harnessInputWriter, harnessOutputReader, startGate });
+		return preparePaseoStdioLaunch({ ...permit, takeNativeLaunch: takeLaunch });
+	});
+	await f.protect();
+	await channel.activate();
+	const { instance, stream } = await attached;
+	assert.ok(instance);
+	const data = once(stream, "data");
+	f.native.send("bytes");
+	assert.deepEqual((await data)[0], Buffer.from([0xcd, 0, 0xff]));
+	let duplicateLaunch = 0;
+	await assert.rejects(preparePaseoStdioLaunch({
+		originalPermit: f.permit.signal,
+		originalControl: f.originalControl,
+		sourceRevision,
+		assertProtectedLayout: () => true,
+		onPeer: () => assert.fail("duplicate launch admitted"),
+		takeNativeLaunch: () => {
+			duplicateLaunch++;
+			return takeLaunch();
+		},
+	}), /STDIO_LAUNCH_UNAVAILABLE/);
+	assert.equal(duplicateLaunch, 0);
+	const closed = once(stream, "close");
+	channel.close();
+	await closed;
+	await deniedPeer();
+});
+
+test("the companion does not take launch handles without the original live control", async () => {
+	const { preparePaseoStdioLaunch } = await import("/opt/paseo/stdio/launch.mjs");
+	const control = new Socket();
+	try {
+		await assert.rejects(preparePaseoStdioLaunch({
+			originalPermit: new AbortController().signal,
+			originalControl: control,
+			sourceRevision,
+			assertProtectedLayout: () => true,
+			takeNativeLaunch: () => assert.fail("invalid control took launch handles"),
+			onPeer: () => assert.fail("invalid control admitted"),
+		}), /STDIO_LAUNCH_UNAVAILABLE/);
+	} finally {
+		control.destroy();
+	}
 });
 
 for (const variant of ["wrong-program", "wrong-environment", "wrong-pipe", "wrong-socketpair"]) {

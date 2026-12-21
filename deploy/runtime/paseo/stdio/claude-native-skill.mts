@@ -1,5 +1,6 @@
-import { findPackageJSON } from "node:module";
+import { createRequire, findPackageJSON } from "node:module";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 
 type Parameter = "format=brief" | "format=bullets";
 type Permit = {
@@ -207,12 +208,13 @@ export async function installClaudeFixedSkill(
 ) {
 	const server = new URL("./", import.meta.resolve("@getpaseo/server"));
 	const provider = new URL("agent/providers/claude/agent.js", server);
-	const sdk = findPackageJSON("@anthropic-ai/claude-agent-sdk", provider);
+	const sdkPackage = "@anthropic-ai/claude-agent-sdk";
+	const sdk = findPackageJSON(sdkPackage, provider);
 	if (!sdk || JSON.parse(await readFile(sdk, "utf8")).version !== "0.3.326")
 		throw unavailable();
 	const [{ ClaudeAgentClient }, { query }] = await Promise.all([
 		import(provider.href),
-		import(import.meta.resolve("@anthropic-ai/claude-agent-sdk", provider)),
+		import(pathToFileURL(createRequire(provider).resolve(sdkPackage)).href),
 	]);
 	const settings = config.agentProviderSettings.claude;
 	const args = settings.command.argv;

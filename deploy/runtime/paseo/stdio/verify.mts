@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 
 const directory = "/opt/paseo/stdio";
-const relay = `${directory}/relay.mjs`;
+export const paseoStdioRelayCommand = "/usr/local/bin/node";
+export const paseoStdioRelayPath = `${directory}/relay.mjs`;
 const protection = `${directory}/protection.mjs`;
 const receipt = `${directory}/build.json`;
 
@@ -54,10 +55,10 @@ export async function verifyPaseoStdioRelay(sourceRevision: string) {
 		!/^[a-f0-9]{40}$/.test(sourceRevision) ||
 		sourceRevision === "0".repeat(40) ||
 		build.sourceRevision !== sourceRevision ||
-		build.sha256 !== sha256(await readImmutable(relay, 16_384)) ||
+		build.sha256 !== sha256(await readImmutable(paseoStdioRelayPath, 16_384)) ||
 		build.protectionSha256 !== sha256(await readImmutable(protection, 16_384))
 	) {
 		throw invalid();
 	}
-	return relay;
+	return paseoStdioRelayPath;
 }

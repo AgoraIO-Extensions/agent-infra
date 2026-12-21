@@ -17,13 +17,12 @@ import { clearInterval, setInterval } from "node:timers";
 import type { LibraryHandle } from "koffi";
 import { areConnectedUnixStreamEnds } from "./socket-pair.mjs";
 import { protectPaseoStdioProcess } from "./protection.mjs";
-import { verifyPaseoStdioRelay } from "./verify.mjs";
+import { paseoStdioRelayCommand, verifyPaseoStdioRelay } from "./verify.mjs";
 
 const require = createRequire("/app/package.json");
 const mount = "/run/paseo-stdio";
 const endpoint = `${mount}/mcp.sock`;
 const TMPFS_MAGIC = 0x01021994;
-const node = "/usr/local/bin/node";
 const SOL_SOCKET = 1;
 const SO_PEERCRED = 17;
 const POLLIN = 1;
@@ -316,10 +315,10 @@ export async function preparePaseoStdioPeer({
 			harnessInputWriter < 3 ||
 			harnessOutputReader < 3 ||
 			!originalProcesses() ||
-			readlinkSync(`/proc/${relayPid}/exe`) !== node ||
+			readlinkSync(`/proc/${relayPid}/exe`) !== paseoStdioRelayCommand ||
 			readlinkSync(`/proc/${relayPid}/cwd`) !== "/" ||
 			readFileSync(`/proc/${relayPid}/cmdline`, "utf8") !==
-				[node, "--disable-sigusr1", relayProgram, ""].join("\0") ||
+				[paseoStdioRelayCommand, "--disable-sigusr1", relayProgram, ""].join("\0") ||
 			readFileSync(`/proc/${relayPid}/environ`).length !== 0 ||
 			!matchesNativeStdio(
 				libc,

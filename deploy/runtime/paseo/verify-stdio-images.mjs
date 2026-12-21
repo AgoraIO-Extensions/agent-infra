@@ -167,9 +167,9 @@ export function verifyPaseoStdioImages(context, sourceRevision, imageIds) {
 				...run, ...mounts, imageId, "--test", "--test-concurrency=1", "--test-reporter=tap",
 				...tests.map((file) => `/tmp/${file}`),
 			]);
-			if (target === "codex" || target === "opencode") {
+			if (target !== "pi") {
 				const file = `${target}-candidate.linux.mjs`;
-				const flags = target === "codex" ? ["--disable-sigusr1"] : [];
+				const flags = target === "opencode" ? [] : ["--disable-sigusr1"];
 				proof.passedTests += runLinuxTests(context, [
 					...paseoDaemonRunArgs(run),
 					"--mount", `type=bind,src=${join(import.meta.dirname, file)},dst=/tmp/${file},readonly`,
