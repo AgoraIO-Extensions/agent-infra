@@ -1,6 +1,6 @@
 # 交互式验收的只读输入
 
-受保护的正式调用方把部署根、已选环境、原命令参数和环境变量交给 `readAcceptanceInputs`，
+[交互式验收命令](ACCEPTANCE-COMMAND.md)把部署根、已选环境、原命令参数和环境变量交给 `readAcceptanceInputs`，
 并启用 `sourceSelection`。若 p2–p5 或生产实际需要浏览器，通过 `sourceSelection.browser`
 传入独立核验的浏览器工作树与完整提交。p1 使用受保护 main 的派单工作区，并核对同一通用 chart、
 完整 HEAD 和干净工作树。无需浏览器的兼容路径可省略浏览器位置。原直接传 `worktree` 的调用契约保留。
