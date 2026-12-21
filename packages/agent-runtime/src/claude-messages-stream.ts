@@ -21,6 +21,12 @@ async function write(
 	if (!response.write(value)) await once(response, "drain", { signal });
 }
 
+export type MessagesToolUse = {
+	readonly id: string;
+	readonly name: string;
+	readonly arguments: Record<string, unknown>;
+};
+
 /** SSE framing uses eventsource-parser; this function only validates the fixed Messages profile. */
 export async function forwardClaudeMessages(
 	body: ReadableStream<Uint8Array>,
@@ -35,13 +41,20 @@ export async function forwardClaudeMessages(
 			outputTokens?: number;
 			cachedInputTokens?: number;
 		},
+		calls: readonly MessagesToolUse[],
 	) => Promise<void> = async () => {},
-	options: { serverSearch?: boolean; piTextDeltas?: boolean } = {},
+	options: {
+		serverSearch?: boolean;
+		piTextDeltas?: boolean;
+		observeTools?: boolean;
+	} = {},
 ) {
 	const matcher = createCredentialMatcher(protectedValues);
 	const channels = new Map<string, number>();
 	const blocks = new Map<number, string>();
 	const toolArguments = new Map<number, string>();
+	const observedTools = new Map<number, MessagesToolUse>();
+	const completedTools: MessagesToolUse[] = [];
 	let started = false;
 	let delta = false;
 	let terminal = "";
@@ -196,14 +209,29 @@ export async function forwardClaudeMessages(
 							typeof block.id === "string" &&
 							typeof block.name === "string" &&
 							record(block.input)
-						)
+						) {
+							if (options.observeTools) {
+								if (
+									completedTools.length + observedTools.size >= 32 ||
+									block.id.length === 0 ||
+									block.id.length > 256 ||
+									block.name.length === 0 ||
+									block.name.length > 128
+								)
+									invalid();
+								observedTools.set(index as number, {
+									id: block.id,
+									name: block.name,
+									arguments: block.input,
+								});
+							}
 							content = {
 								type: block.type,
 								id: block.id,
 								name: block.name,
 								input: block.input,
 							};
-						else if (
+						} else if (
 							options.serverSearch &&
 							block.type === "server_tool_use" &&
 							block.name === "web_search" &&
@@ -328,10 +356,21 @@ export async function forwardClaudeMessages(
 						if (toolArguments.has(index)) {
 							const argumentsJson = toolArguments.get(index);
 							if (argumentsJson === undefined) invalid();
+							const observed = observedTools.get(index);
+							let argumentsValue = observed?.arguments;
 							if (argumentsJson) {
 								const args: unknown = JSON.parse(argumentsJson);
-								if (!record(args)) invalid();
+								if (
+									!record(args) ||
+									(observed && Object.keys(observed.arguments).length)
+								)
+									invalid();
 								scan(args);
+								argumentsValue = args;
+							}
+							if (observed && argumentsValue) {
+								completedTools.push({ ...observed, arguments: argumentsValue });
+								observedTools.delete(index);
 							}
 							toolArguments.delete(index);
 						}
@@ -411,7 +450,11 @@ export async function forwardClaudeMessages(
 	)
 		invalid();
 	if (searchIds.size) invalid();
-	await verified(stopReason, usage);
+	await verified(
+		stopReason,
+		usage,
+		stopReason === "tool_use" ? completedTools : [],
+	);
 	for (const encoded of [...queued, ...pending, terminal])
 		await write(response, encoded, signal);
 	response.end();

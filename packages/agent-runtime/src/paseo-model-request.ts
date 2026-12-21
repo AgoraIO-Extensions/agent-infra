@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import type { MessagesToolUse } from "./claude-messages-stream.js";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
 import type {
 	RuntimeMessagesTransportDiagnostic,
 	RuntimeMessagesTransportOptions,
 } from "./messages-model-transport.js";
+import type { PaseoCompletedModelToolUse } from "./paseo-connection-turn.js";
 import type { NativeSessionOptions } from "./session-runtime-driver.js";
 
 /** A cold companion waits for signed renewal until its first authorized model request. */
@@ -25,8 +27,12 @@ export function paseoModelRequest(
 	authorize: RuntimeExternalActionAuthorizer,
 	onEndTurn: () => void,
 	onUnknown: (diagnostic?: RuntimeMessagesTransportDiagnostic) => Promise<void>,
+	onCompleteToolUse?: (value: PaseoCompletedModelToolUse) => void,
 ): NonNullable<RuntimeMessagesTransportOptions["openRequest"]> {
+	const observe =
+		onCompleteToolUse ?? session.paseoConnectionTurn?.modelCompleted;
 	return async (purpose) => {
+		session.paseoConnectionTurn?.assertCurrent();
 		const model = session.modelFact?.();
 		const write = session.recordOperationFact;
 		const executionId = session.executionId;
@@ -39,7 +45,13 @@ export function paseoModelRequest(
 		let revalidate: (() => void) | undefined;
 		let startedAt: number | undefined;
 		return {
+			...(purpose === "main" &&
+				observe && {
+					completeToolUse: (calls: readonly MessagesToolUse[]) =>
+						observe({ operationRef, attemptRef, calls }),
+				}),
 			async resolveCredential() {
+				session.paseoConnectionTurn?.assertCurrent();
 				const grant = await authorize({
 					kind: "model",
 					nativeSessionRef: session.runtimeSessionRef,
@@ -54,6 +66,7 @@ export function paseoModelRequest(
 				return grant.relayKey;
 			},
 			revalidate() {
+				session.paseoConnectionTurn?.assertCurrent();
 				if (!revalidate) throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 				revalidate();
 			},

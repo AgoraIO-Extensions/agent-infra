@@ -1,3 +1,12 @@
+import type { PaseoReadOnlyConnectionActionV1 } from "@agent-infra/contracts/runtime";
+import type { RuntimeExternalActionAuthorizer } from "./driver.js";
+import {
+	type PaseoConnectionOptions,
+	type PaseoConnectionToolExecution,
+	paseoReadOnlyConnectionTool,
+	servePaseoConnection,
+} from "./paseo-connection-tool.js";
+import { openPaseoConnectionTurn } from "./paseo-connection-turn.js";
 import type { PaseoFixedSkillInstallation } from "./paseo-fixed-skill.js";
 import { openPaseoNativeSession } from "./paseo-native-session.js";
 import {
@@ -5,8 +14,10 @@ import {
 	paseoClaudeSkillWorkspace,
 	piPodPaths,
 } from "./paseo-pod.js";
+import { paseoConnectionProviderTool } from "./paseo-pod-connection.js";
 import type { PaseoTransport } from "./paseo-transport.js";
 import type { ProviderTemplate } from "./provider-registry.js";
+import type { RuntimeOriginalExecutionRef } from "./runtime-authorization.js";
 import {
 	type NativeSession,
 	type NativeSessionOptions,
@@ -69,11 +80,26 @@ export type PaseoDriverProfile = Omit<
 	retireOriginalNativeSession?: SessionRuntimeDriverOptions["retireSession"];
 };
 
+export type PaseoSessionConnection = Pick<
+	PaseoConnectionOptions,
+	"standardConnectionClient" | "dynamicConnectionClient"
+> & {
+	readonly action: PaseoReadOnlyConnectionActionV1;
+	readonly authorize: RuntimeExternalActionAuthorizer;
+	assertOriginal(reference: RuntimeOriginalExecutionRef): Promise<unknown>;
+	awaitAck(
+		reference: PaseoConnectionToolExecution["binding"],
+		cursor: string,
+		signal: AbortSignal,
+	): Promise<void>;
+};
+
 export function openPaseoSessionDriver(
 	template: ProviderTemplate,
 	profile: PaseoDriverProfile,
-	stdioCandidate?: { validUntil: number },
+	stdioCandidate?: { validUntil: number; sourceCommit?: string },
 	paseoFixedSkill?: PaseoFixedSkillInstallation,
+	configuredConnection?: PaseoSessionConnection,
 ) {
 	const {
 		prepareSession,
@@ -82,8 +108,9 @@ export function openPaseoSessionDriver(
 		...options
 	} = profile;
 	if (
-		paseoFixedSkill &&
-		(!stdioCandidate || paseoFixedSkill.template !== template)
+		(paseoFixedSkill &&
+			(!stdioCandidate || paseoFixedSkill.template !== template)) ||
+		(configuredConnection && !stdioCandidate?.sourceCommit)
 	)
 		throw new Error("RUNTIME_CONFIGURATION_INVALID");
 	return SessionRuntimeDriver.open({
@@ -92,6 +119,8 @@ export function openPaseoSessionDriver(
 		supportsResultFiles: true,
 		sandboxReferences: true,
 		...options,
+		supportsConnection:
+			options.supportsConnection === true || configuredConnection !== undefined,
 		workspaceRoot: piPodPaths.workspaces,
 		paseoCommandDiscovery: true,
 		paseoStdioCandidate: stdioCandidate !== undefined,
@@ -105,7 +134,11 @@ export function openPaseoSessionDriver(
 				return "failed";
 			return "unknown";
 		},
-		openSession: async (session) => {
+		openSession: async (original) => {
+			let session = original;
+			const paseoConnection = original.browser
+				? undefined
+				: configuredConnection;
 			if (session.nativeId && !session.nativeId.startsWith("paseo:")) {
 				if (!stdioCandidate && openOriginalNativeSession)
 					return openOriginalNativeSession(session);
@@ -136,16 +169,96 @@ export function openPaseoSessionDriver(
 			let confirmed = false;
 			let markingUnknown: Promise<void> | undefined;
 			const lost = Promise.withResolvers<void>();
+			const connectionPermit = new AbortController();
+			const connectionTool = paseoConnection && paseoReadOnlyConnectionTool();
+			const providerTool =
+				connectionTool &&
+				paseoConnectionProviderTool(template, connectionTool.name);
+			const originalBinding = original.connectionReference && {
+				...original.connectionReference,
+				nativeSessionRef: original.runtimeSessionRef,
+			};
+			const record = original.recordOperationFact;
+			const cursor = original.connectionFactCursor;
+			let blocked = false;
+			let connectionService:
+				| ReturnType<typeof servePaseoConnection>
+				| undefined;
+			let connectionClosing = false;
+			const connectionTurn =
+				paseoConnection &&
+				connectionTool &&
+				providerTool &&
+				record &&
+				cursor &&
+				originalBinding
+					? openPaseoConnectionTurn({
+							provider: template,
+							alias: connectionTool.name,
+							nativeName: providerTool,
+							...(template === "codex" && { modelName: connectionTool.name }),
+							signal: connectionPermit.signal,
+							execution: {
+								binding: originalBinding,
+								authorize: paseoConnection.authorize,
+								assertCurrent() {
+									if (
+										blocked ||
+										!stdioCandidate ||
+										stdioCandidate.validUntil <= Date.now()
+									)
+										throw new Error("RUNTIME_PASEO_CONNECTION_TURN_UNPROVEN");
+								},
+								record,
+								awaitAck(fact, signal) {
+									const saved = cursor(fact);
+									if (!saved)
+										throw new Error("RUNTIME_PASEO_CONNECTION_TURN_UNPROVEN");
+									return paseoConnection.awaitAck(
+										originalBinding,
+										saved,
+										signal,
+									);
+								},
+								block() {
+									blocked = true;
+									lost.resolve();
+								},
+							},
+						})
+					: undefined;
+			if (connectionTurn)
+				session = {
+					...original,
+					paseoConnectionTurn: connectionTurn,
+					paseoConnectionToolName: providerTool,
+					paseoConnectionAlias: connectionTool?.name,
+				};
+			const closeConnection = async () => {
+				connectionClosing = true;
+				connectionPermit.abort();
+				await connectionService?.drained;
+			};
 			const releaseTurn: (() => Promise<void>)[] = [];
 			let releasing: Promise<void> | undefined;
 			const closeTurn = () =>
 				(releasing ??= Promise.all(
 					releaseTurn.map((release) => release()),
 				).then(() => undefined));
-			const markUnknown = (source: NativeSessionOptions) =>
-				(markingUnknown ??= source.markUnknown?.() ?? Promise.resolve());
+			const markOriginalUnknown = (): Promise<void> => markUnknown(original);
+			const markUnknown = (source: NativeSessionOptions): Promise<void> => {
+				const mark =
+					source.markUnknown === markOriginalUnknown
+						? original.markUnknown
+						: source.markUnknown;
+				markingUnknown ??= paseoConnection
+					? closeConnection().then(() => mark?.())
+					: (mark?.() ?? Promise.resolve());
+				return markingUnknown;
+			};
 			const close = async () => {
 				try {
+					await closeConnection();
 					await closeTurn();
 				} finally {
 					try {
@@ -190,6 +303,41 @@ export function openPaseoSessionDriver(
 				});
 				daemon = await openPiPodDaemon({
 					...prepared.permit,
+					...(paseoConnection &&
+						connectionTool &&
+						connectionTurn &&
+						stdioCandidate?.sourceCommit && {
+							paseoConnection: {
+								alias: connectionTool.name,
+								sourceCommit: stdioCandidate.sourceCommit,
+								onPeer({ instance, stream }) {
+									connectionTurn.register(instance);
+									connectionService = servePaseoConnection(stream, {
+										standardConnectionClient:
+											paseoConnection.standardConnectionClient,
+										dynamicConnectionClient:
+											paseoConnection.dynamicConnectionClient,
+										approvedAction: paseoConnection.action,
+										tools: [connectionTool],
+										signal: connectionPermit.signal,
+										onClosed() {
+											if (!connectionClosing) connectionTurn.block();
+										},
+										async claim(request, signal) {
+											const execution = await connectionTurn.claim(
+												instance,
+												request,
+												signal,
+											);
+											await paseoConnection.assertOriginal(execution.binding);
+											signal.throwIfAborted();
+											execution.assertCurrent();
+											return execution;
+										},
+									});
+								},
+							},
+						}),
 					...(stdioCandidate && { stdioCandidate: true }),
 					...(stdioCandidate &&
 						template === "codex" && { observeCodexCompaction: true }),
@@ -206,6 +354,7 @@ export function openPaseoSessionDriver(
 				transport = new PaseoTransport({
 					template,
 					stdioCandidate,
+					paseoConnection: daemon.paseoConnection,
 					model: prepared.model,
 					cwd:
 						template === "claude" && paseoFixedSkill
@@ -219,7 +368,7 @@ export function openPaseoSessionDriver(
 				});
 				native = await openPaseoNativeSession({
 					...prepared.nativeOptions?.(transport, daemon),
-					session: { ...session, markUnknown: () => markUnknown(session) },
+					session: { ...session, markUnknown: markOriginalUnknown },
 					model: prepared.model,
 					transport,
 					stdioCandidate: stdioCandidate !== undefined,

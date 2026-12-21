@@ -4153,3 +4153,181 @@ describe("Codex model started persistence guard", () => {
 		},
 	);
 });
+
+it.each([
+	"approved",
+	"omitted-final-call",
+	"hosted-search",
+	"32 completed calls",
+	"33rd start rejected",
+] as const)(
+	"binds the candidate's local Codex search and complete tool result (%s)",
+	async (scenario) => {
+		const alias = `mcp_${"a".repeat(32)}`;
+		const namespace = "mcp__agent_infra_connection";
+		const search = {
+			type: "tool_search_call",
+			id: "search-fixture",
+			execution: scenario === "hosted-search" ? "server" : "client",
+			arguments: { query: "read current" },
+		};
+		const item = {
+			type: "function_call",
+			id: "fixture-call-item",
+			call_id: "fixture-original-id",
+			name: alias,
+			namespace,
+			arguments: "{}",
+		};
+		const items = Array.from(
+			{
+				length:
+					scenario === "32 completed calls" ||
+					scenario === "33rd start rejected"
+						? 32
+						: 1,
+			},
+			(_, index) => ({
+				...item,
+				id: `${item.id}-${index}`,
+				call_id: `${item.call_id}-${index}`,
+			}),
+		);
+		const received = vi.fn();
+		const target = await listen(
+			createServer(async (incoming, response) => {
+				const chunks: Buffer[] = [];
+				for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+				received(JSON.parse(Buffer.concat(chunks).toString()));
+				response.writeHead(200, { "content-type": "text/event-stream" });
+				response.write(
+					[
+						namedEvent({
+							type: "response.output_item.added",
+							output_index: 0,
+							item: search,
+						}),
+						namedEvent({
+							type: "response.output_item.done",
+							output_index: 0,
+							item: search,
+						}),
+						...items.flatMap((call, index) => [
+							namedEvent({
+								type: "response.output_item.added",
+								output_index: index + 1,
+								item: { ...call, arguments: "" },
+							}),
+							namedEvent({
+								type: "response.output_item.done",
+								output_index: index + 1,
+								item: call,
+							}),
+						]),
+					].join(""),
+				);
+				if (scenario === "33rd start rejected") {
+					response.write(
+						namedEvent({
+							type: "response.output_item.added",
+							output_index: 33,
+							item: {
+								...item,
+								id: "over-limit-start",
+								call_id: "over-limit-start",
+								arguments: "",
+							},
+						}),
+					);
+					// Without an early limit, the proxy waits for the upstream stream to finish.
+					return;
+				}
+				response.end(
+					namedEvent({
+						type: "response.completed",
+						response: {
+							id: "p3-complete",
+							status: "completed",
+							output:
+								scenario === "omitted-final-call"
+									? [search]
+									: [search, ...items],
+						},
+					}),
+				);
+			}),
+		);
+		const receipt = vi.fn();
+		const finish = vi.fn(async (_outcome: CodexModelRequestOutcome) => {
+			expect(receipt).not.toHaveBeenCalled();
+		});
+		const proxy = await openProductionModelTransport(
+			[
+				{
+					internalModel: "synthetic-selected",
+					model: "synthetic-selected",
+					endpoint: target,
+				},
+			],
+			{
+				officialLane: { connectionAlias: alias },
+				hasSubmittedExecution: () => true,
+				beforeRequest: async () => ({
+					credential,
+					assertCurrent() {},
+					started: async () => {},
+					finish,
+					completeToolUse: receipt,
+				}),
+			},
+			{
+				streamIdleTimeoutMs: 500,
+				sessionSelection: {
+					internalModel: "synthetic-selected",
+					reasoningLevel: "high",
+				},
+			},
+		);
+		close.push(proxy.close);
+		const declaration = {
+			type: "namespace",
+			name: namespace,
+			tools: [{ type: "function", name: alias }],
+		};
+		const localSearch = { type: "tool_search", execution: "client" };
+		const response = await request(proxy.modelAccessFor(testConversationKey), {
+			body: JSON.stringify({
+				model: "synthetic-selected",
+				tools: [declaration, localSearch, { type: "web_search" }],
+			}),
+		});
+		const payload = await response.text().catch(() => "");
+		expect(
+			received.mock.calls.length,
+			`${response.status} ${payload.slice(0, 180)}`,
+		).toBe(1);
+		expect(received).toHaveBeenCalledWith(
+			expect.objectContaining({ tools: [declaration, localSearch] }),
+		);
+		if (scenario === "approved" || scenario === "32 completed calls") {
+			expect(receipt).toHaveBeenCalledExactlyOnceWith(
+				items.map((call) => ({ id: call.call_id, name: alias, arguments: {} })),
+			);
+			expect(finish).toHaveBeenCalledWith(
+				expect.objectContaining({ phase: "succeeded" }),
+			);
+		} else {
+			if (scenario === "33rd start rejected")
+				expect(payload).not.toContain("over-limit-start");
+			expect(receipt).not.toHaveBeenCalled();
+			expect(finish).toHaveBeenCalledWith(
+				expect.objectContaining({
+					phase: "unknown",
+					...(scenario === "33rd start rejected" && {
+						failureCode: "invalid_response",
+					}),
+				}),
+			);
+		}
+	},
+);

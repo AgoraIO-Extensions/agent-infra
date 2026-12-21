@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
 	createPaseoApi,
 	type PaseoAgent,
+	type PaseoAgentConfig,
 	type PaseoAgentPermissionResponse,
 	type PaseoAgentTimelineEvent,
 	type PaseoAgentTimelineHandle,
@@ -12,6 +14,10 @@ import {
 import { createHostClient } from "@getpaseo/client/node";
 import { z } from "zod";
 
+import {
+	paseoPodConnectionAlias,
+	paseoPodConnectionServer,
+} from "./paseo-pod-connection.js";
 import {
 	type PaseoProviderSessionBinding,
 	PaseoProviderSessionV1Schema,
@@ -33,6 +39,11 @@ export type PaseoTransportOptions = {
 	codexThread?: CodexThreadBinding;
 	nativeSession?: PaseoProviderSessionBinding;
 	stdioCandidate?: { validUntil: number };
+	paseoConnection?: {
+		readonly alias: string;
+		readonly declaration: NonNullable<PaseoAgentConfig["mcpServers"]>;
+		readonly piEnvironment: Record<string, string>;
+	};
 	thinkingOptionId?: string;
 	template: ProviderTemplate;
 	model: string;
@@ -80,6 +91,29 @@ function localEndpoint(input?: string, socketPath?: string) {
 const storedAgent = (agent: PaseoAgent) =>
 	agent.status === "closed" || agent.activeTurn === undefined;
 
+const openCodeConnectionDenied = Object.fromEntries(
+	[
+		"read",
+		"edit",
+		"glob",
+		"grep",
+		"list",
+		"bash",
+		"task",
+		"external_directory",
+		"todowrite",
+		"question",
+		"webfetch",
+		"websearch",
+		"codesearch",
+		"repo_clone",
+		"repo_overview",
+		"lsp",
+		"doom_loop",
+		"skill",
+	].map((name) => [name, "deny"]),
+);
+
 const workspaceWriteOptions = z.object({
 	writable_roots: z.array(z.string()).optional(),
 });
@@ -91,6 +125,7 @@ export class PaseoTransport {
 	private expectedThread: string | undefined;
 	private expectedNativeSession: string | undefined;
 	private readonly stdioCandidate;
+	private readonly paseoConnection;
 	private verifiedCandidate: Promise<void> | undefined;
 	private readonly api;
 	private readonly provider;
@@ -110,17 +145,22 @@ export class PaseoTransport {
 		codexThread,
 		nativeSession,
 		stdioCandidate,
+		paseoConnection,
 	}: PaseoTransportOptions) {
 		const endpoint = localEndpoint(url, socketPath);
 		if (
 			!Object.hasOwn(providers, template) ||
 			!model.trim() ||
 			!isAbsolute(cwd) ||
-			(stdioCandidate && !socketPath)
+			(stdioCandidate && !socketPath) ||
+			(paseoConnection &&
+				(!stdioCandidate ||
+					!paseoPodConnectionAlias.test(paseoConnection.alias)))
 		) {
 			throw new PaseoTransportError("binding_mismatch");
 		}
 		this.stdioCandidate = stdioCandidate;
+		this.paseoConnection = paseoConnection && structuredClone(paseoConnection);
 		this.provider =
 			this.stdioCandidate && template === "opencode"
 				? template
@@ -325,7 +365,12 @@ export class PaseoTransport {
 			this.provider === "opencode" &&
 			(agent.currentModeId === "full-access" ||
 				agent.options?.auto_accept !== false ||
-				agent.options.permission !== "deny")
+				(agent.options.permission !== "deny" &&
+					(!this.paseoConnection ||
+						!isDeepStrictEqual(
+							agent.options.permission,
+							openCodeConnectionDenied,
+						))))
 		)
 			throw new PaseoTransportError("permission_conflict");
 		if (this.provider !== "codex") return;
@@ -420,12 +465,35 @@ export class PaseoTransport {
 					agentId,
 					idempotencyKey: agentId,
 					cwd: this.cwd,
+					...(this.paseoConnection &&
+						this.provider === "pi" && {
+							env: this.paseoConnection.piEnvironment,
+						}),
 					config: {
 						provider: `${this.provider}/${this.model}`,
 						thinkingOptionId: this.thinkingOptionId,
+						...(this.paseoConnection && {
+							mcpServers: this.paseoConnection.declaration,
+							...((this.provider === "codex" || this.provider === "claude") && {
+								toolPolicy: {
+									preapproved: [
+										{
+											kind: "mcp" as const,
+											server: paseoPodConnectionServer,
+											tool: this.paseoConnection.alias,
+										},
+									],
+								},
+							}),
+						}),
 						...(this.stdioCandidate &&
 							this.provider === "opencode" && {
-								options: { auto_accept: false, permission: "deny" },
+								options: {
+									auto_accept: false,
+									permission: this.paseoConnection
+										? openCodeConnectionDenied
+										: "deny",
+								},
 							}),
 					},
 				}),
@@ -616,7 +684,11 @@ export class PaseoTransport {
 				if ("provider" in event && event.provider !== this.provider) return;
 				switch (event.type) {
 					case "permission_requested":
-						if (this.provider === providers.opencode) handler(message);
+						if (
+							this.provider === providers.opencode ||
+							(this.provider === "opencode" && this.paseoConnection)
+						)
+							handler(message);
 						break;
 					case "error":
 						handler({

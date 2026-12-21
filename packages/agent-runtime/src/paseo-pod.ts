@@ -23,6 +23,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { PaseoStdioSourceCommitV1Schema } from "@agent-infra/contracts/runtime";
+import type { PaseoAgentConfig } from "@getpaseo/client";
 import { z } from "zod";
 import { verifyClaudeInstallation } from "./claude-installation.js";
 import { verifyCodexPilotInstallation } from "./codex-installation.js";
@@ -34,6 +35,13 @@ import { spawnNativeProcess } from "./native-process.js";
 import { verifyOpenCodeInstallation } from "./opencode-installation.js";
 import { openPaseoCodexCompactionChannel } from "./paseo-codex-compaction.js";
 import { verifyPaseoFixedSkill } from "./paseo-fixed-skill.js";
+import {
+	bridgePaseoPodConnectionV1,
+	listenPaseoPodConnectionV1,
+	openCodePaseoConnectionTool,
+	type PaseoPodConnectionPeer,
+	paseoPodConnectionAlias,
+} from "./paseo-pod-connection.js";
 import { openPaseoSkillChannel } from "./paseo-skill-observation.js";
 import {
 	piDeploymentFiles,
@@ -61,6 +69,12 @@ const requestSchema = z.strictObject({
 	sessionRef: z.uuid(),
 	stdioCandidate: z.literal(true).optional(),
 	paseoFixedSkillSource: PaseoStdioSourceCommitV1Schema.optional(),
+	paseoConnection: z
+		.strictObject({
+			sourceCommit: PaseoStdioSourceCommitV1Schema,
+			alias: z.string().regex(paseoPodConnectionAlias),
+		})
+		.optional(),
 	model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/),
 	effort: level,
 	levels: z.array(level).min(1).max(5),
@@ -95,6 +109,18 @@ export function parsePaseoPodPermit(
 	const permit = requestSchema.parse(raw);
 	if (
 		!permit.levels.includes(permit.effort) ||
+		(permit.paseoConnection &&
+			(!permit.stdioCandidate ||
+				permit.browser ||
+				permit.codexSkills ||
+				permit.openCodeSkills ||
+				permit.openCodeWorkspaceRead ||
+				permit.piSkills ||
+				permit.piWorkspaceRead ||
+				permit.piWorkspaceFiles ||
+				(permit.paseoFixedSkillSource &&
+					permit.paseoFixedSkillSource !==
+						permit.paseoConnection.sourceCommit))) ||
 		(permit.paseoFixedSkillSource &&
 			(!permit.stdioCandidate ||
 				(template === "claude" && permit.browser) ||
@@ -115,6 +141,23 @@ export function parsePaseoPodPermit(
 		throw failure();
 	return permit;
 }
+const paseoP3LaunchModule = "/opt/paseo/stdio/p3-launch.mjs";
+type PaseoP3Launch = {
+	paseoP3StdioDeclaration(): NonNullable<PaseoAgentConfig["mcpServers"]>;
+	paseoP3PiToolEnvironment(aliases: readonly string[]): Record<string, string>;
+	preparePaseoP3StdioLaunch(options: {
+		originalPermit: AbortSignal;
+		originalControl: Socket;
+		sourceRevision: string;
+		assertProtectedLayout(): Promise<boolean>;
+		onPeer(peer: PaseoPodConnectionPeer): Promise<void>;
+	}): Promise<{ close(): void; closed: Promise<void> }>;
+};
+
+function fixedPaseoP3Launch(): PaseoP3Launch {
+	return createRequire(import.meta.url)(paseoP3LaunchModule);
+}
+
 const textFlags = [
 	"--no-extensions",
 	"--no-skills",
@@ -301,7 +344,14 @@ export async function openCodePodConfig(
 	permit: Pick<
 		z.infer<typeof requestSchema>,
 		"model" | "proxyToken" | "levels"
-	> & { readonly browser?: PiPaseoBrowserPermit; readonly textOnly?: true },
+	> & {
+		readonly browser?: PiPaseoBrowserPermit;
+		readonly textOnly?: true;
+		readonly paseoConnection?: Pick<
+			NonNullable<z.infer<typeof requestSchema>["paseoConnection"]>,
+			"alias"
+		>;
+	},
 	endpoint: string,
 	root = piDeploymentFiles,
 	skills?: { folders: readonly string[]; instructions: string },
@@ -320,6 +370,9 @@ export async function openCodePodConfig(
 	const browserTools = permit.browser
 		? openCodeBrowserToolNames(permit.browser)
 		: [];
+	const connectionTool =
+		permit.paseoConnection &&
+		openCodePaseoConnectionTool(permit.paseoConnection.alias);
 
 	return {
 		...(files.length ? { instructions: files } : {}),
@@ -371,6 +424,7 @@ export async function openCodePodConfig(
 			"*": false,
 			...(includeTodoWrite && !permit.textOnly ? { todowrite: true } : {}),
 			...Object.fromEntries(browserTools.map((name) => [name, true])),
+			...(connectionTool && { [connectionTool]: true }),
 			...(skills ? { read: true } : {}),
 			...(mutations ? { write: true, edit: true } : {}),
 		},
@@ -378,6 +432,7 @@ export async function openCodePodConfig(
 			"*": "deny",
 			...(includeTodoWrite && !permit.textOnly ? { todowrite: "ask" } : {}),
 			...Object.fromEntries(browserTools.map((name) => [name, "allow"])),
+			...(connectionTool && { [connectionTool]: "ask" }),
 			...(skills
 				? {
 						read: "ask",
@@ -469,6 +524,11 @@ async function connectIdleCompanion() {
 }
 
 export async function openPiPodDaemon(input: {
+	paseoConnection?: {
+		sourceCommit: string;
+		alias: string;
+		onPeer(peer: PaseoPodConnectionPeer): void | Promise<void>;
+	};
 	stdioCandidate?: true;
 	paseoFixedSkill?: {
 		provider: "codex" | "claude" | "pi" | "opencode";
@@ -499,6 +559,12 @@ export async function openPiPodDaemon(input: {
 	const permit = requestSchema.parse({
 		sessionRef: input.sessionRef,
 		...(input.stdioCandidate && { stdioCandidate: true }),
+		...(input.paseoConnection && {
+			paseoConnection: {
+				sourceCommit: input.paseoConnection.sourceCommit,
+				alias: input.paseoConnection.alias,
+			},
+		}),
 		...(input.paseoFixedSkill && {
 			paseoFixedSkillSource: input.paseoFixedSkill.sourceCommit,
 		}),
@@ -521,6 +587,9 @@ export async function openPiPodDaemon(input: {
 	const { socket, nonce } = await connectIdleCompanion();
 	const exited = new Promise<void>((resolve) => socket.once("close", resolve));
 	let ownedPermit: string | undefined;
+	const connectionPermit = new AbortController();
+	let relay: Awaited<ReturnType<typeof listenPaseoPodConnectionV1>> | undefined;
+	let retiring = false;
 	const instructions = join(piPodPaths.requests, nonce + ".skills.md");
 	let ownsInstructions = false;
 	const codexDirectory = join(piPodPaths.codexSkills, nonce + ".codex-skills");
@@ -550,12 +619,44 @@ export async function openPiPodDaemon(input: {
 			await writeFile(instructions, "", { mode: 0o400, flag: "wx" });
 			ownsInstructions = true;
 		}
+		const p3Launch = input.paseoConnection && fixedPaseoP3Launch();
+		if (input.paseoConnection) {
+			if (socket.destroyed || socket.readableEnded) throw failure();
+			socket.once("end", () => connectionPermit.abort());
+			socket.once("close", () => connectionPermit.abort());
+			relay = await listenPaseoPodConnectionV1(
+				join(piPodPaths.requests, `${nonce}.mcp.sock`),
+				connectionPermit.signal,
+				input.paseoConnection.onPeer,
+			);
+			void relay.closed.then(() => {
+				if (!retiring) socket.destroy();
+			});
+		}
 		const path = join(piPodPaths.requests, nonce);
 		await writeFile(path, JSON.stringify(permit), { mode: 0o600, flag: "wx" });
 		ownedPermit = path;
 		socket.write("S");
-		if ((await frame(socket, 1, 30000)).toString() !== "R") throw failure();
+		if (
+			(await frame(socket, 1, 30000)).toString() !== "R" ||
+			(relay &&
+				!(await Promise.race([
+					relay.connected,
+					delay(3000, false, { ref: false }),
+				])))
+		)
+			throw failure();
 		return {
+			...(p3Launch &&
+				permit.paseoConnection && {
+					paseoConnection: {
+						alias: permit.paseoConnection.alias,
+						declaration: p3Launch.paseoP3StdioDeclaration(),
+						piEnvironment: p3Launch.paseoP3PiToolEnvironment([
+							permit.paseoConnection.alias,
+						]),
+					},
+				}),
 			...(input.paseoFixedSkill && input.paseoFixedSkill.provider !== "codex"
 				? {
 						observeProviderSkill: openPaseoSkillChannel(
@@ -585,6 +686,7 @@ export async function openPiPodDaemon(input: {
 			password,
 			exited,
 			close: async () => {
+				retiring = true;
 				await clearCodexDirectory();
 				if (ownsInstructions) {
 					ownsInstructions = false;
@@ -605,6 +707,7 @@ export async function openPiPodDaemon(input: {
 			},
 		};
 	} catch {
+		connectionPermit.abort();
 		socket.destroy();
 		await clearCodexDirectory();
 		if (ownsInstructions) await rm(instructions, { force: true });
@@ -857,9 +960,58 @@ export async function runPaseoPodCompanion(
 			claude && permit.browser
 				? await mkdtemp(join(piPodPaths.sockets, "claude-"))
 				: undefined;
+		const connectionPermit = new AbortController();
+		let connectionSocket: Socket | undefined;
+		let connection: { close(): void; closed: Promise<void> } | undefined;
 		try {
-			await launch(permit, nonce, socket, ephemeral);
+			if (permit.paseoConnection) {
+				const retire = () => connectionPermit.abort();
+				socket.once("end", retire);
+				socket.once("close", retire);
+				if (socket.destroyed || socket.readableEnded) throw failure();
+				const peer = createConnection(
+					join(piPodPaths.requests, `${nonce}.mcp.sock`),
+				);
+				connectionSocket = peer;
+				peer.once("close", retire);
+				peer.on("error", retire);
+				await once(peer, "connect", {
+					signal: AbortSignal.any([
+						connectionPermit.signal,
+						AbortSignal.timeout(5000),
+					]),
+				});
+
+				connection = await fixedPaseoP3Launch().preparePaseoP3StdioLaunch({
+					originalPermit: connectionPermit.signal,
+					originalControl: socket,
+					sourceRevision: permit.paseoConnection.sourceCommit,
+					async assertProtectedLayout() {
+						const info = await readFile("/proc/self/mountinfo", "utf8");
+						return info.split("\n").some((entry) => {
+							const parts = entry.split(" ");
+							return (
+								parts[4] === piPodPaths.requests &&
+								parts[5]?.split(",").includes("ro")
+							);
+						});
+					},
+					onPeer: (instance) =>
+						bridgePaseoPodConnectionV1(peer, instance, connectionPermit.signal),
+				});
+				void connection.closed.then(retire);
+			}
+			await launch(
+				permit,
+				nonce,
+				socket,
+				ephemeral,
+				connection && connectionPermit.signal,
+			);
 		} finally {
+			connectionPermit.abort();
+			connection?.close();
+			connectionSocket?.destroy();
 			if (ephemeral) await rm(ephemeral, { recursive: true, force: true });
 			if (permit.stdioCandidate && opencode)
 				await rm(join("/tmp", `opencode-state-${nonce}`), {
@@ -883,6 +1035,7 @@ export async function runPaseoPodCompanion(
 		nonce: string,
 		socket: Socket,
 		ephemeral?: string,
+		connectionSignal?: AbortSignal,
 	) {
 		const base = await directory(join(piPodPaths.state, permit.sessionRef));
 		const cwd = join(piPodPaths.workspaces, permit.sessionRef, "workspace");
@@ -1244,6 +1397,7 @@ export async function runPaseoPodCompanion(
 			});
 		} finally {
 			const watchdog = setTimeout(() => process.exit(1), 5000);
+			connectionSignal?.removeEventListener("abort", abort);
 			if (protectedChannel) socket.unpipe(native.child.stdin);
 			lines.close();
 			native.child.stdin.end();

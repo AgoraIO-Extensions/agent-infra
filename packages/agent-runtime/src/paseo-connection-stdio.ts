@@ -1,6 +1,7 @@
 import type { Duplex } from "node:stream";
 import {
 	CallToolRequestSchema,
+	CancelledNotificationSchema,
 	InitializedNotificationSchema,
 	InitializeRequestSchema,
 	JSONRPCNotificationSchema,
@@ -42,6 +43,7 @@ export type PaseoConnectionToolCall = {
 type ConnectionStdio = {
 	signal: AbortSignal;
 	tools: readonly Tool[];
+	onClosed?(): void;
 	call(
 		request: PaseoConnectionToolCall,
 		signal: AbortSignal,
@@ -65,6 +67,7 @@ export function servePaseoConnectionStdio(
 	const drained = Promise.withResolvers<void>();
 	const active = new AbortController();
 	const seen = new Set<string | number>();
+	const answeredTools = new Set<string | number>();
 	const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 	const frame = Buffer.alloc(maximumFrameBytes);
 	let length = 0;
@@ -76,6 +79,7 @@ export function servePaseoConnectionStdio(
 	function close() {
 		if (active.signal.aborted) return;
 		active.abort();
+		options.onClosed?.();
 		clearTimeout(operationTimer);
 		clearTimeout(frameTimer);
 		options.signal.removeEventListener("abort", close);
@@ -101,11 +105,23 @@ export function servePaseoConnectionStdio(
 		const request = JSONRPCRequestSchema.safeParse(value);
 		if (!request.success) {
 			const notification = JSONRPCNotificationSchema.parse(value);
-			if (state !== "initialized") unavailable();
-			InitializedNotificationSchema.parse(notification);
-			state = "ready";
-			clearTimeout(operationTimer);
-			return;
+			if (state === "initialized") {
+				InitializedNotificationSchema.parse(notification);
+				state = "ready";
+				clearTimeout(operationTimer);
+				return;
+			}
+			if (state === "ready") {
+				// OpenCode can cancel its already answered request while discarding the
+				// native handle. It must not erase the confirmed original result.
+				const { params } = CancelledNotificationSchema.parse(notification);
+				if (
+					params.requestId !== undefined &&
+					answeredTools.delete(params.requestId)
+				)
+					return;
+			}
+			unavailable();
 		}
 		const id = rpcIdSchema.parse(request.data.id);
 		if (pendingCall || seen.has(id) || seen.size >= maximumRequests)
@@ -150,6 +166,7 @@ export function servePaseoConnectionStdio(
 			})
 			.then((result) => {
 				respond(id, toolResultSchema.parse(result));
+				answeredTools.add(id);
 				clearTimeout(operationTimer);
 				pendingCall = undefined;
 			})

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { canonicalConnectionInstallJsonV1 } from "./runtime/canonical-connection-install-json.ts";
 
 const sourceSchema = z
 	.strictObject({
@@ -99,6 +100,23 @@ export function connectionConsumerProfileFingerprintV1(
 				profile.egressProfile.ref,
 				profile.egressProfile.revision,
 			]),
+			"utf8",
+		)
+		.digest("hex");
+}
+
+/** Pin the raw public execute_action declaration independently of JSON key order. */
+export function paseoReadOnlyExecuteToolDigestV1(tool: {
+	readonly description?: string;
+	readonly inputSchema: Readonly<Record<string, unknown>>;
+}): string {
+	return createHash("sha256")
+		.update(
+			canonicalConnectionInstallJsonV1({
+				name: "execute_action",
+				description: tool.description ?? "Connection tool",
+				inputSchema: tool.inputSchema,
+			}),
 			"utf8",
 		)
 		.digest("hex");

@@ -41,6 +41,7 @@ import {
 	resolveApprovedConnectionSystemAccessV1,
 } from "@agent-infra/contracts/connection-consumer-profile";
 import {
+	ConnectionInstallReadbackRequestV1Schema,
 	type ConnectionManualInstallDescriptorV1,
 	type ConnectionRegistrationReceiptV1,
 	type ConnectionRegistrationTemplateV1,
@@ -1676,6 +1677,87 @@ describe("Connection machine registration commands", () => {
 });
 
 describe("Connection first begin", () => {
+	it("retains native Session identity locally and sends the verified scope for a dynamic permit", async () => {
+		const store = createStore();
+		const native = {
+			...reference,
+			nativeSessionRef: "original-native-session",
+		};
+		const installations = createReadback();
+		const permits: ConnectionInstallReadbackInputV1[] = [];
+		const f = await receiver({
+			store: {
+				...store,
+				async resolveOriginalExecutionBinding(value) {
+					expect(value).toEqual(native);
+					return store.resolveOriginalExecutionBinding(reference);
+				},
+				async resolveOriginalExecutionHostSessionRef(value) {
+					expect(value).toEqual(native);
+					return store.resolveOriginalExecutionHostSessionRef(reference);
+				},
+			},
+			environment: {
+				AGENT_INFRA_RUNTIME_CONNECTION_INSTALL_PUBLICATION_CONTRACT:
+					JSON.stringify({
+						serviceRef: "fixture-service",
+						contract: {
+							ref: "connection-mcp-publication",
+							revision: "1",
+							serverInfo: { name: "fixture", version: "1" },
+							tools: [{ name: "execute_action" }],
+						},
+						toolDeclarations: [
+							{
+								name: "execute_action",
+								description: "Read fixture",
+								inputSchema: { type: "object" },
+							},
+						],
+					}),
+			},
+			transportReadback: {
+				async readback(input) {
+					if (input.purpose !== "permit") return installations.readback(input);
+					ConnectionInstallReadbackRequestV1Schema.shape.reference.parse(
+						input.reference,
+					);
+					permits.push(input);
+					return "denied";
+				},
+			},
+		});
+		await registered(f);
+		expect((await firstBegin(f)).status).toBe(200);
+		const authorizationId = f.template.authorizationId;
+		await writeFile(
+			join(
+				f.records,
+				`install-dynamic-publication-${sha256(authorizationId)}.json`,
+			),
+			JSON.stringify({
+				schemaVersion: 1,
+				authorizationId,
+				permitId: "fixture-permit",
+				commitDigest: "a".repeat(64),
+				delivery: {
+					ref: "connection-manual-install",
+					revision: "fixture-revision",
+				},
+			}),
+			{ mode: 0o600 },
+		);
+		const reader = f.assembly.dynamicReader;
+		if (!reader) throw new Error("missing dynamic installation reader");
+		await expect(
+			reader.resolveInput(native, new AbortController().signal),
+		).rejects.toMatchObject({
+			reason: "authorization_required",
+		});
+		expect(permits.map((input) => input.reference)).toEqual([reference]);
+		expect(f.connection.calls.map(({ method }) => method)).toEqual(["POST"]);
+	}, 20_000);
+
 	it("fixes the configuration and creates the link exactly once", async () => {
 		const f = await receiver();
 		await registered(f);
