@@ -1,6 +1,14 @@
 # Runner 预览部署安装
 
-[installPreviewDeployFromDeployment](preview-deploy-installation.ts) 为已核验安装身份和目标的入口装配 p1 输入。
+使用原安装身份和 `AGENT_INFRA_KUBECONFIG` 运行正式入口。
+
+```sh
+node deploy/ack/runners/install.ts preview-deploy --deployment-root "$DEPLOYMENT_ROOT"
+```
+
+正式入口先核验选定配置、集群和安装身份，再由
+[installPreviewDeployFromDeployment](preview-deploy-installation.ts) 装配 p1 输入。后续请求使用同一个客户端、
+上下文和端点，且每次只携带一项 `--request-timeout=30s`。选定部署根无需是 Git 工作树。
 调用端提供已选部署根、原来源复核和异步 kubectl，以及 `AGENT_INFRA_CHART_DIR` 和
 `AGENT_INFRA_PREVIEW_EXECUTOR_SHA` 批准的 App chart。装配步骤从同一部署根核对生产与 p1 lane 的 kube-system UID，
 从 p1 证书声明读取非生产域名和 issuer，从 p1 lane 读取镜像前缀，从 Worker session capacity 读取存储类。
@@ -18,9 +26,10 @@ p1 的部署声明、集群 UID、独立批准的 App main 完整提交与该工
 [平台六件对象安装](../PREVIEW-PLATFORM-ACCESS.md)，逐件读取、写入并复核。六件全部完成后才依次应用两份原 ClusterRole 和原 ClusterRoleBinding。
 
 每次实际调用前后复核选定来源和文件，变化或取消时停止。写入失败或结果未知时停止，已发生的写入由原安装者核对。
-正式入口接线和集群取证由后续阶段负责。
+正式入口失败时只显示固定错误码。集群取证由现场验收负责。
 
 ```sh
 node --test tests/ack-runner-preview-deploy.test.mjs
 node --test tests/ack-runner-preview-deploy-installation.test.mjs
+node --test tests/ack-runner-preview-deploy-entry.test.mjs
 ```
