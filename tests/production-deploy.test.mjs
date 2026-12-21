@@ -126,6 +126,7 @@ const registrySources = [
 	"deploy/ack/preview-release-pull.ts",
 	"deploy/ack/preview-release.ts",
 	"deploy/ack/preview-slot.ts",
+	"deploy/ack/preview-source-check.ts",
 	"deploy/ack/preview-source.ts",
 	"deploy/ack/preview-status.ts",
 	"deploy/ack/production-configuration.ts",
