@@ -138,6 +138,34 @@ test("the isolated ARC controller and runners stay inside their registration nam
 	const scaleSet = docs.find((doc) => doc.kind === "AutoscalingRunnerSet");
 	assert.equal(controller.metadata.namespace, namespace);
 	assert.equal(scaleSet.metadata.namespace, namespace);
+	const eciToleration = {
+		key: "virtual-kubelet.io/provider",
+		operator: "Equal",
+		value: "alibabacloud",
+		effect: "NoSchedule",
+	};
+	const hookConfig = docs.find((doc) => doc.kind === "ConfigMap");
+	const hookTemplate = parseAllDocuments(hookConfig.data["pod.yaml"])[0].toJS();
+	for (const template of [
+		controller.spec.template,
+		scaleSet.spec.template,
+		hookTemplate,
+	]) {
+		assert.deepEqual(template.spec.tolerations, [eciToleration]);
+	}
+	assert.deepEqual(scaleSet.spec.listenerTemplate.spec.tolerations, [
+		eciToleration,
+		{
+			key: "node.kubernetes.io/not-ready",
+			operator: "Exists",
+			effect: "NoExecute",
+		},
+		{
+			key: "node.kubernetes.io/unreachable",
+			operator: "Exists",
+			effect: "NoExecute",
+		},
+	]);
 	for (const template of [
 		controller.spec.template,
 		scaleSet.spec.listenerTemplate,
