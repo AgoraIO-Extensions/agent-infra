@@ -17,7 +17,7 @@ type Run = Parameters<Parameters<typeof withTemplatePreflightRun>[1]>[0];
 type Proof = Awaited<ReturnType<typeof readProductionPreflightProtection>>["proof"];
 type Attempts = Pick<ReturnType<typeof createPreflightAttemptStore>, "read">;
 type Receipt = Parameters<Batch["writeReceipt"]>[0];
-type Options = Omit<Batch, "app" | "evidenceDirectory" | "store" | "writeReceipt"> & {
+type Storage = Pick<Batch, "measurements" | "env" | "context"> & {
 	app: Batch["app"] & Store["app"];
 	run: Run;
 	archiveRoot: string;
@@ -30,6 +30,7 @@ type Options = Omit<Batch, "app" | "evidenceDirectory" | "store" | "writeReceipt
 	authority?: Store["authority"];
 	requiresHistoricalOriginal?(target: SdkTarget): boolean;
 };
+type Options = Omit<Batch, "app" | "evidenceDirectory" | "store" | "writeReceipt"> & Storage;
 
 const invalidPath = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
 const planDrift = "PREFLIGHT_PROTECTED_PLAN_DRIFT";
@@ -122,11 +123,11 @@ function archiveTarget(target: Batch["measurements"][number]["target"]): StoredT
 	return target as StoredTarget;
 }
 
-const tuple = ({ job, target }: Batch["measurements"][number], { app, context }: Options) =>
+const tuple = ({ job, target }: Batch["measurements"][number], { app, context }: Storage) =>
 	projectProductionMeasurement(job, context, app.templatePreflightJobCapacityPolicy(job), target.compute?.agent);
 
 async function confirmedSdkAttempt(measurement: Batch["measurements"][number],
-	result: Parameters<Batch["store"]>[1], options: Options) {
+	result: Parameters<Batch["store"]>[1], options: Storage) {
 	const { attempts, proof, env } = options;
 	requireValue(attempts && env.AGENT_INFRA_PREFLIGHT_PROTECTION_FILE, planDrift);
 	const measured = tuple(measurement, options);
@@ -145,10 +146,9 @@ async function confirmedSdkAttempt(measurement: Batch["measurements"][number],
 	return matched[0]!;
 }
 
-/** Save each admitted retained result under the caller's existing lease and protected run. */
-export async function runStoredRetainedPreflight(options: Options) {
+/** Verify archive authority for the whole batch before returning the scheduler's output handlers. */
+export function prepareRetainedPreflightStorage(options: Storage): Pick<Batch, "store" | "writeReceipt"> {
 	const { run, measurements, proof, env, context, app, archiveRoot, sameInstallation, releaseScoped, authority } = options;
-	if (!measurements.length) return { ok: true, code: null, receipts: [], writtenReceipts: [] };
 	requireValue(typeof sameInstallation === "boolean" && typeof releaseScoped === "boolean" &&
 		proof?.sourceCommit === context.sourceCommit && proof.schemaVersion === 2 &&
 		typeof proof.run === "string" && proof.run === env.GITHUB_RUN_ID &&
@@ -172,8 +172,8 @@ export async function runStoredRetainedPreflight(options: Options) {
 			originals.add(key);
 		}
 	}
-	return runRetainedPreflight({
-		...options, evidenceDirectory: run.evidenceDirectory, writeReceipt,
+	return {
+		writeReceipt,
 		async store(measurement, result) {
 			const target = archiveTarget(measurement.target);
 			const attempt = result.job.transport === "paseo-sdk-pod" ? await confirmedSdkAttempt(measurement, result, options) : undefined;
@@ -196,5 +196,13 @@ export async function runStoredRetainedPreflight(options: Options) {
 			return archived.profiles.some(profile => profile.conformanceEvidenceHash === hash) ||
 				archived.measurements.some(record => record.measurementEvidenceHash === hash);
 		},
+	};
+}
+
+/** Save each admitted retained result under the caller's existing lease and protected run. */
+export async function runStoredRetainedPreflight(options: Options) {
+	if (!options.measurements.length) return { ok: true, code: null, receipts: [], writtenReceipts: [] };
+	return runRetainedPreflight({
+		...options, evidenceDirectory: options.run.evidenceDirectory, ...prepareRetainedPreflightStorage(options),
 	});
 }

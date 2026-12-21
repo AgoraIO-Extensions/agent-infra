@@ -8,6 +8,7 @@ import { admitTemplatePreflightImages, type TemplatePreflightCacheReads } from "
 import type { CapacityTarget, SdkTarget } from "./template-preflight-cache-inputs.ts";
 import { prepareProductionMeasurement } from "./template-preflight-measurement.ts";
 import { runRetainedPreflight } from "./template-preflight-retained.ts";
+import { prepareRetainedPreflightStorage } from "./template-preflight-retained-storage.ts";
 import { withTemplatePreflightRun } from "./template-preflight-run.ts";
 import { checkTemplatePreflightTarget, prepareTemplatePreflightTarget } from "./template-preflight-target.ts";
 
@@ -16,6 +17,7 @@ type TargetInput = Parameters<typeof prepareTemplatePreflightTarget<Settings>>[0
 type Schedule = Parameters<typeof runRetainedPreflight>[0];
 type Run = Parameters<Parameters<typeof withTemplatePreflightRun>[1]>[0];
 type Settings = JobInput["settings"] & { attempts: number; retainedConcurrency?: number };
+type Storage = Parameters<typeof prepareRetainedPreflightStorage>[0];
 type Selection = Omit<Parameters<typeof selectRetainedCapacityMeasurements>[0], "targets" | "selectedSource"> & {
 	targets: readonly CapacityTarget[];
 };
@@ -34,10 +36,15 @@ type Options = Omit<TargetInput, "app" | "templatesManifest"> &
 	worktree: string;
 	environment: "prod";
 	stateRoot?: string;
+} & ({
 	store(measurement: Parameters<Schedule["store"]>[0] & { target: CapacityTarget },
 		result: Parameters<Schedule["store"]>[1], run: Run): ReturnType<Schedule["store"]>;
 	writeReceipt(output: Parameters<Schedule["writeReceipt"]>[0], run: Run): ReturnType<Schedule["writeReceipt"]>;
-};
+} | {
+	app: Storage["app"];
+	storage: Omit<Storage, "app" | "context" | "env" | "measurements" | "run" | "sameInstallation" | "forceLegacy">;
+	authorizeMeasurements(targets: CapacityTarget[]): Promise<void>;
+});
 
 const batchInvalid = "RETAINED_CAPACITY_BATCH_INVALID";
 const layoutDrift = "PREFLIGHT_RETAINED_LAYOUT_DRIFT";
@@ -91,7 +98,7 @@ function pinPath(path: string, kind: "directory" | "privateDirectory" | "file", 
 export async function runPreparedRetainedPreflight(options: Options) {
 	const {
 		app, pull, worktree, kubeconfig, relayKeyFile, environment, stateRoot, now,
-		readRenderedManifest, renderedManifest, caches, start, store, writeReceipt,
+		readRenderedManifest, renderedManifest, caches, start,
 	} = options;
 	assert(environment === "prod", "PREFLIGHT_TARGET_INVALID");
 	const { templatesManifest, lane, workerBindings, context, capacity, policy, compute } = structuredClone({
@@ -184,6 +191,7 @@ export async function runPreparedRetainedPreflight(options: Options) {
 		checkPinned();
 	}
 	await recheck();
+	if ("storage" in options) await options.authorizeMeasurements(targets);
 	const runPrepared = async (run: Run) => {
 		const privateOutput = "PREFLIGHT_OUTPUT_NOT_PRIVATE";
 		const runPaths = [
@@ -202,6 +210,14 @@ export async function runPreparedRetainedPreflight(options: Options) {
 			return join(run.evidenceDirectory, `${templateId}-${imageDigest.slice(7)}${suffix}`);
 		});
 		assert(isDeepStrictEqual(measurements.map(({ job }) => job.imageReference), images), planDrift);
+		const output = "storage" in options ? prepareRetainedPreflightStorage({
+			...options.storage, app: options.app, context: checked.context, env, measurements, run,
+			sameInstallation: selection.sameInstallation, forceLegacy: selection.forceLegacy,
+		}) : {
+			store: (measurement: Parameters<Schedule["store"]>[0] & { target: CapacityTarget },
+				result: Parameters<Schedule["store"]>[1]) => options.store(measurement, result, run),
+			writeReceipt: (receipt: Parameters<Schedule["writeReceipt"]>[0]) => options.writeReceipt(receipt, run),
+		};
 		return runRetainedPreflight({
 			measurements, context: checked.context, app, env, now, requestedConcurrency, preflightLocalPort,
 			resourceProfileRef: policy.resourceProfileRef, networkPolicy: checked.networkPolicy,
@@ -216,11 +232,11 @@ export async function runPreparedRetainedPreflight(options: Options) {
 			async store(measurement, result) {
 				await recheck();
 				confirmRun();
-				return store(measurement, result, run);
+				return output.store(measurement, result);
 			},
-			writeReceipt(output) {
+			writeReceipt(receipt) {
 				confirmRun();
-				return writeReceipt(output, run);
+				return output.writeReceipt(receipt);
 			},
 		});
 	};
@@ -230,7 +246,7 @@ export async function runPreparedRetainedPreflight(options: Options) {
 			try { return await runPrepared(run); }
 			catch (error) {
 				if (error instanceof Error && (preparationCodes.has(error.message) ||
-					[batchInvalid, planDrift, "PREFLIGHT_OUTPUT_NOT_PRIVATE"].includes(error.message))) {
+					[batchInvalid, planDrift, "PREFLIGHT_OUTPUT_NOT_PRIVATE", "RETAINED_SDK_CAPACITY_INPUT_DRIFT"].includes(error.message))) {
 					fixedFailure = error.message;
 				}
 				throw error;
