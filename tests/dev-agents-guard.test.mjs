@@ -615,3 +615,15 @@ test("Agent volume maintenance dispatches belong to the releaser", async () => {
 		}
 	}
 });
+
+test("only the responsible main session may confirm a processed PR result", async () => {
+	const command = `node scripts/dev-agents/pr-wait.mjs 42 43 ${"a".repeat(40)} ci run:123:2`;
+	for (const role of ["implementer", "reviewer", "releaser", "verifier"]) {
+		assert.equal(await evaluate(bash(command, role)), null);
+		assert.match(
+			await evaluate(bash(`${command} --handled failure`, role)),
+			/主会话/,
+		);
+	}
+	assert.equal(await evaluate(bash(`${command} --handled failure`)), null);
+});

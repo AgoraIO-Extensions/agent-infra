@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { issueClaims } from "../scripts/dev-agents/patrol.mjs";
+import { main as wait } from "../scripts/dev-agents/pr-wait.mjs";
+import { addNotice, renewLease } from "../scripts/dev-agents/state.mjs";
+import {
+	agentPull,
+	harness,
+	issue,
+	OTHER,
+	OWNER,
+} from "./dev-agents-patrol-harness.mjs";
+
+const HEAD = "a".repeat(40);
+const API = "https://api.github.com/repos/AgoraIO-Extensions/agent-infra";
+const at = (ms) => new Date(ms);
+const BASE = Date.now() - 600_000;
+
+function fixture(t) {
+	const native = {
+		id: 123,
+		run_attempt: 1,
+		workflow_id: 998,
+		check_suite_id: 555,
+		path: ".github/workflows/ci.yml",
+		event: "pull_request",
+		head_sha: HEAD,
+		display_title: "PR #43 | ci | pull_request",
+		status: "completed",
+		conclusion: "failure",
+	};
+	const check = (fields = {}) => ({
+		name: "PR Gate",
+		runId: native.id,
+		attempt: native.run_attempt,
+		checkId: 1001,
+		workflowId: native.workflow_id,
+		workflowName: "CI",
+		conclusion: native.conclusion.toUpperCase(),
+		...fields,
+	});
+	const pull = agentPull(43, 42, {
+		headSha: HEAD,
+		requiredChecks: "failed",
+		headReviewed: true,
+		checksFinishedAt: at(BASE).toISOString(),
+		checkNames: ["PR Gate"],
+		checkResults: [check()],
+	});
+	const world = {
+		sessions: { [OWNER]: { mtimeMs: BASE }, [OTHER]: { mtimeMs: BASE } },
+		issues: { 42: issue(OWNER) },
+		pulls: [pull],
+	};
+	const h = harness(world);
+	t.after(h.close);
+	h.stateAt(at(BASE), "own", "42", "--session", OWNER);
+	renewLease(OWNER, { dir: h.dir, now: at(BASE + 10) });
+	const calls = [];
+	const nativePull = () => ({
+		number: 43,
+		state: "open",
+		body: pull.body,
+		head: { sha: pull.headSha },
+	});
+	const get = async (path, flags) => {
+		calls.push([path, flags.fresh]);
+		if (path.endsWith(`/actions/runs/${native.id}`)) return native;
+		if (path.includes(`/attempts/${native.run_attempt}/jobs?`))
+			return {
+				total_count: 1,
+				jobs: [
+					{
+						check_run_url: `${API}/check-runs/${pull.checkResults[0].checkId}`,
+						run_id: native.id,
+						run_attempt: native.run_attempt,
+						status: "completed",
+						conclusion: native.conclusion,
+						name: "PR Gate",
+					},
+				],
+			};
+		if (path.endsWith("/pulls/43")) return nativePull();
+		assert.fail(`unexpected read ${path}`);
+	};
+	const call = async (
+		flags = [],
+		options = {},
+		selection = `run:${native.id}:${native.run_attempt}`,
+		workflow = "ci",
+	) => {
+		let result;
+		await wait([42, 43, HEAD, workflow, selection, ...flags], {
+			dir: h.dir,
+			clock: () => BASE + 100,
+			session: OWNER,
+			read: get,
+			readClaim: async () =>
+				issueClaims(new Map([[42, world.issues[42]]])).get(42),
+			out: (output) => {
+				result = JSON.parse(output);
+			},
+			...options,
+		});
+		return result;
+	};
+	return { h, world, pull, native, call, check, calls, get };
+}
+
+for (const before of [true, false]) {
+	test(`handled native result ${before ? "before" : "after"} combined patrol preserves independent work`, async (t) => {
+		const { h, pull, call, check } = fixture(t);
+		await call();
+		const independent = check({
+			name: "Issue Gate",
+			runId: 124,
+			workflowId: 999,
+			checkId: 1002,
+		});
+		pull.checkResults.push(independent);
+		pull.checkNames.push(independent.name);
+		pull.mergeStateStatus = "DIRTY";
+		pull.mergeable = "CONFLICTING";
+		// Unrelated unread notification with a similar key and text is never a receipt.
+		addNotice(
+			OWNER,
+			{
+				key: "notify|synthetic|#42|same",
+				state: "notify",
+				text: "PR #43 failure",
+				issues: [42],
+			},
+			{ dir: h.dir, now: at(BASE) },
+		);
+		if (before)
+			assert.equal((await call(["--handled", "failure"])).state, "handled");
+		await h.round(at(BASE + 1000));
+		const initial = h.notices(OWNER);
+		assert.equal(
+			initial.filter((notice) => /PR Gate/.test(notice.text)).length,
+			before ? 0 : 1,
+		);
+		assert.equal(
+			initial.filter((notice) => /Issue Gate/.test(notice.text)).length,
+			1,
+		);
+		assert.equal(
+			initial.filter((notice) => notice.key === "notify|synthetic|#42|same")
+				.length,
+			1,
+		);
+		assert.equal(h.wakes(OWNER).length, 1);
+		if (!before)
+			assert.equal((await call(["--handled", "failure"])).state, "handled");
+		const notices = h.notices(OWNER);
+		assert.equal(
+			notices.filter((notice) => /PR Gate/.test(notice.text)).length,
+			0,
+		);
+		assert.match(
+			notices.find((notice) => /Issue Gate/.test(notice.text)).text,
+			/冲突/,
+		);
+		await h.round(at(BASE + 2000));
+		assert.deepEqual(h.notices(OWNER), notices);
+		assert.equal(h.wakes(OWNER).length, 1);
+	});
+}
+
+test("handled attempt does not swallow a rerun or cancellation of the same head", async (t) => {
+	const { h, pull, call, native, check } = fixture(t);
+	await call();
+	await call(["--handled", "failure"]);
+	await h.round(at(BASE + 1000));
+	assert.deepEqual(h.notices(OWNER), []);
+	assert.equal(h.wakes(OWNER).length, 0);
+	for (const [attempt, conclusion, checkId] of [
+		[2, "failure", 1003],
+		[3, "cancelled", 1004],
+	]) {
+		native.run_attempt = attempt;
+		native.conclusion = conclusion;
+		pull.checkResults = [check({ checkId })];
+		pull.checksFinishedAt = at(BASE + attempt * 1000).toISOString();
+		await h.round(at(BASE + (attempt + 1) * 1000));
+		assert.match(
+			h.notices(OWNER)[0].text,
+			new RegExp(
+				`attempt ${attempt}.*${conclusion}|${conclusion}.*attempt ${attempt}`,
+			),
+		);
+		h.read(OWNER, at(BASE + (attempt + 1) * 1000));
+		h.codex.queued.length = 0;
+	}
+});
+
+test("acknowledgement requires owner, native primary, complete head, run attempt and result", async (t) => {
+	const { h, call, pull, native } = fixture(t);
+	await call();
+	await assert.rejects(
+		call(["--handled", "failure"], { session: OTHER }),
+		/只有当前负责主会话/,
+	);
+	await assert.rejects(call(["--handled", "cancelled"]), /不匹配/);
+	await assert.rejects(
+		call(["--handled", "failure"], {}, "run:123:2"),
+		/不匹配/,
+	);
+	pull.body = "Refs #44";
+	await assert.rejects(call(["--handled", "failure"]), /主 Issue 不匹配/);
+	pull.body = "Refs #42";
+	pull.headSha = "b".repeat(40);
+	await assert.rejects(call(["--handled", "failure"]), /完整 head/);
+	pull.headSha = HEAD;
+	await assert.rejects(
+		call(["--handled", "failure"], {
+			readClaim: async () => ({ open: true, complete: true, claim: OWNER }),
+		}),
+		/认领无法核实/,
+	);
+	await h.round(at(BASE + 1000));
+	assert.match(h.notices(OWNER)[0].text, /failure/);
+	assert.equal(h.wakes(OWNER).length, 1);
+	assert.equal(native.run_attempt, 1);
+});
+
+test("remote handback invalidates older processing even when the same session returns", async (t) => {
+	const { h, world, call } = fixture(t);
+	await call();
+	await call(["--handled", "failure"]);
+	await h.round(at(BASE + 1000));
+	assert.deepEqual(h.notices(OWNER), []);
+	world.issues[42] = issue(OWNER, OTHER, OWNER);
+	await h.round(at(BASE + 2000));
+	assert.equal(h.notices(OWNER).length, 1);
+	assert.match(h.notices(OWNER)[0].text, /failure/);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("a processed comment request matches only its verified binding", async (t) => {
+	const { h, call, native, pull, world, get } = fixture(t);
+	const comment = {
+		id: 777,
+		issue_url: `${API}/issues/43`,
+		body: "/review",
+		author_association: "MEMBER",
+		user: { type: "User" },
+		created_at: at(BASE).toISOString(),
+	};
+	Object.assign(native, {
+		id: 190,
+		path: ".github/workflows/pr-agent-review.yml",
+		event: "issue_comment",
+		head_sha: "b".repeat(40),
+		display_title: "PR #43 | pr-agent-review | created | comment:777",
+	});
+	const read = async (path, flags) => {
+		if (path.endsWith("/issues/comments/777")) return comment;
+		if (path.includes("/workflows/"))
+			return { total_count: 1, workflow_runs: [native] };
+		return get(path, flags);
+	};
+	const on = (flags, selection) => call(flags, { read }, selection, "review");
+	await assert.rejects(
+		on(["--handled", "failure"], "run:190:1"),
+		/评论请求没有匹配/,
+	);
+	await on([], "comment:777");
+	assert.equal(
+		(await on(["--handled", "failure"], "comment:777")).request,
+		777,
+	);
+	await assert.rejects(
+		on(["--handled", "failure"], "comment:778"),
+		/尚无已绑定/,
+	);
+	pull.requiredChecks = "pending";
+	world.pulls = [pull];
+	await h.round(at(BASE + 1000));
+	assert.deepEqual(h.notices(OWNER), []);
+	assert.equal(h.wakes(OWNER).length, 0);
+});
+
+test("ordinary check handling can precede registration of the dedicated wait", async (t) => {
+	const { h, call } = fixture(t);
+	await call(["--handled", "failure"]);
+	await h.round(at(BASE + 1000));
+	assert.deepEqual(h.notices(OWNER), []);
+	await call();
+	await h.round(at(BASE + 2000));
+	assert.deepEqual(h.notices(OWNER), []);
+	assert.equal(h.wakes(OWNER).length, 0);
+});
+
+test("late run read and replay cannot enqueue a result acknowledged while it was reading", async (t) => {
+	const { h, call, native, world } = fixture(t);
+	const { patrolPrWaits } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const { owner } = await import("../scripts/dev-agents/state.mjs");
+	const proof = issueClaims(new Map([[42, world.issues[42]]])).get(42);
+	let entered;
+	const started = new Promise((resolve) => {
+		entered = resolve;
+	});
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	native.status = "queued";
+	native.conclusion = null;
+	await call();
+	native.status = "completed";
+	native.conclusion = "failure";
+	const poll = () =>
+		patrolPrWaits({
+			dir: h.dir,
+			now: at(BASE + 1_200_100),
+			pulls: world.pulls,
+			verifiedOwners: {
+				42: { ...owner(42, { dir: h.dir }), claimPeriod: proof.claimPeriod },
+			},
+			read: async () => {
+				entered();
+				await gate;
+				return native;
+			},
+		});
+	const delayed = poll();
+	await started;
+	await call(["--handled", "failure"]);
+	release();
+	assert.deepEqual(await delayed, []);
+	assert.deepEqual(await poll(), []);
+	assert.deepEqual(h.notices(OWNER), []);
+});
+
+test("a check without exact job evidence and an independent cancellation are preserved", async (t) => {
+	const { h, call, pull, check } = fixture(t);
+	await call();
+	await call(["--handled", "failure"]);
+	pull.checkResults.push(
+		check({ name: "other failure", checkId: 1009 }),
+		check({
+			name: "other cancellation",
+			checkId: 1010,
+			conclusion: "CANCELLED",
+		}),
+	);
+	await h.round(at(BASE + 1000));
+	const [notice] = h.notices(OWNER);
+	assert.doesNotMatch(notice.text, /PR Gate/);
+	assert.match(notice.text, /other failure/);
+	assert.match(notice.text, /other cancellation/);
+	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("handling a CI success does not consume the independent review action or another PR", async (t) => {
+	const { h, call, native, pull, check, world } = fixture(t);
+	native.conclusion = "success";
+	pull.checkResults = [check()];
+	pull.requiredChecks = "passed";
+	pull.headReviewed = false;
+	await call();
+	await call(["--handled", "success"]);
+	world.issues[44] = issue(OWNER);
+	h.stateAt(at(BASE), "own", "44", "--session", OWNER);
+	world.pulls.push(
+		agentPull(45, 44, {
+			...pull,
+			number: 45,
+			body: "Refs #44",
+			headReviewed: true,
+		}),
+	);
+	await h.round(at(BASE + 1000));
+	const notices = h.notices(OWNER);
+	assert.equal(notices.length, 2);
+	assert.match(
+		notices.find((notice) => notice.key === "pr-43").text,
+		/独立评审/,
+	);
+	assert.match(
+		notices.find((notice) => notice.key === "pr-45").text,
+		/PR Gate/,
+	);
+	assert.equal(h.wakes(OWNER).length, 1);
+});

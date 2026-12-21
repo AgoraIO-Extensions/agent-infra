@@ -16,6 +16,7 @@ import {
 	peekNotices,
 	positiveNumber,
 	readOwners,
+	rewriteNotices,
 	stateDir,
 	withLock,
 } from "./state.mjs";
@@ -28,7 +29,11 @@ const COMMENT_RUN_PAGES = 3;
 const COMMENT_RUN_PAGE_SIZE = 100;
 const CHECK_INTERVAL = 20 * 60_000;
 const KEEP_FOR = 24 * 60 * 60_000;
-const WORKFLOWS = { ci: "ci.yml", review: "pr-agent-review.yml" };
+const WORKFLOWS = {
+	ci: "ci.yml",
+	review: "pr-agent-review.yml",
+	gate: "pr-gates.yml",
+};
 const IN_PROGRESS = new Set([
 	"queued",
 	"waiting",
@@ -66,7 +71,7 @@ function targetOf(issueArg, prArg, head, workflow, selection) {
 		(!(runId && attempt) && !(workflow === "review" && request))
 	)
 		throw new Error(
-			"用法：pr-wait.mjs <Issue> <PR> <完整 head> <ci|review> <run:ID:attempt|comment:ID> [--listen]",
+			"用法：pr-wait.mjs <Issue> <PR> <完整 head> <ci|review|gate> <run:ID:attempt|comment:ID> [--listen|--handled conclusion]",
 		);
 	return {
 		issue,
@@ -118,10 +123,12 @@ const headKeyOf = ({ pr }, { currentHead }) => `${pr}/${currentHead}`;
 
 function rememberHeadNotice(
 	state,
-	{ target, stamp, observation },
+	{ target, stamp, observation, claimPeriod },
 	occurrenceKey,
 ) {
-	state.headNotices[target.issue] ??= { stamp, heads: {} };
+	const previous = state.headNotices[target.issue];
+	if (previous?.stamp !== stamp || previous?.claimPeriod !== claimPeriod)
+		state.headNotices[target.issue] = { stamp, claimPeriod, heads: {} };
 	const { heads } = state.headNotices[target.issue];
 	heads[headKeyOf(target, observation)] = true;
 	if (occurrenceKey) heads[occurrenceKey] = true;
@@ -167,7 +174,9 @@ export function githubReadError(error) {
 	if (/HTTP 401|Bad credentials/i.test(text)) return "auth";
 	if (
 		error?.code === "RATE_LIMITED" ||
-		/HTTP 429|rate limit|HTTP 403[^\n]*(?:quota|limit)|API rate/i.test(text)
+		/HTTP 429|rate limit|RATE_LIMITED|HTTP 403[^\n]*(?:quota|limit)|API rate/i.test(
+			text,
+		)
 	)
 		return "rate-limit";
 	return null;
@@ -236,7 +245,7 @@ function identity(run, target) {
 			run.display_title ===
 				`PR #${target.pr} | pr-agent-review | created | comment:${target.request}`
 		);
-	if (run.event === "issue_comment") {
+	if (run.event === "issue_comment" && target.workflow === "review") {
 		// An explicit old run is a locator supplied by the caller. Its title
 		// can confirm the PR number, never a comment ID or the PR head SHA.
 		return (
@@ -247,6 +256,15 @@ function identity(run, target) {
 		);
 	}
 	if (run.event !== "pull_request_target") return false;
+	if (target.workflow === "gate")
+		return (
+			new RegExp(
+				`^PR #${target.pr} \\| pr-gates \\| (?:opened|reopened|synchronize|edited|ready_for_review)$`,
+			).test(run.display_title ?? "") &&
+			run.pull_requests?.some(
+				(pr) => pr.number === target.pr && pr.head?.sha === target.head,
+			)
+		);
 	const action =
 		/^PR #(\d+) \| pr-agent-review \| (?:opened|reopened|ready_for_review)(?: \| head:([a-f0-9]{40}))?$/.exec(
 			run.display_title ?? "",
@@ -281,6 +299,7 @@ function observation(run, target, binding) {
 		runId,
 		attempt,
 		suite,
+		...(positiveNumber(run.workflow_id) ? { workflowId: run.workflow_id } : {}),
 		...(commentId ? { commentId } : {}),
 		...(Number.isFinite(Date.parse(run.run_started_at))
 			? { startedAt: new Date(Date.parse(run.run_started_at)).toISOString() }
@@ -303,6 +322,18 @@ function observation(run, target, binding) {
 	return { state: "unknown" };
 }
 
+function validReviewComment(comment, target) {
+	return (
+		comment?.id === target.request &&
+		sameRepo(comment.issue_url) &&
+		comment.issue_url.slice(apiRoot.length) === `/issues/${target.pr}` &&
+		comment.user?.type === "User" &&
+		["/review", "/improve"].includes(comment.body) &&
+		["OWNER", "MEMBER", "COLLABORATOR"].includes(comment.author_association) &&
+		Number.isFinite(Date.parse(comment.created_at))
+	);
+}
+
 async function observe(row, read, fresh) {
 	const target = row.target;
 	const binding = target.runId ? target : row.binding;
@@ -319,18 +350,7 @@ async function observe(row, read, fresh) {
 		});
 		if (comment?.unavailable)
 			return { state: "github-unavailable", githubError: comment.githubError };
-		if (
-			comment?.id !== target.request ||
-			!sameRepo(comment.issue_url) ||
-			comment.issue_url.slice(apiRoot.length) !== `/issues/${target.pr}` ||
-			comment.user?.type !== "User" ||
-			!["/review", "/improve"].includes(comment.body) ||
-			!["OWNER", "MEMBER", "COLLABORATOR"].includes(
-				comment.author_association,
-			) ||
-			!Number.isFinite(Date.parse(comment.created_at))
-		)
-			return { state: "unknown" };
+		if (!validReviewComment(comment, target)) return { state: "unknown" };
 		requestedAt = new Date(Date.parse(comment.created_at)).toISOString();
 	}
 	const list = `${API}/actions/workflows/${WORKFLOWS.review}/runs?event=issue_comment&per_page=${COMMENT_RUN_PAGE_SIZE}&created=${encodeURIComponent(`>=${requestedAt}`)}`;
@@ -361,6 +381,343 @@ async function observe(row, read, fresh) {
 		if (result.workflow_runs.length < COMMENT_RUN_PAGE_SIZE) break;
 	}
 	return { state: "unknown", reason: "comment-runs-incomplete", requestedAt };
+}
+
+function resultFact(target, observation, claim) {
+	if (
+		!claim?.claimPeriod ||
+		observation.state !== "completed" ||
+		!CONCLUSIONS.has(observation.conclusion)
+	)
+		return null;
+	if (
+		!positiveNumber(observation.runId) ||
+		!positiveNumber(observation.attempt)
+	)
+		return null;
+	if (target.request && target.request !== observation.commentId) return null;
+	return {
+		issue: target.issue,
+		pr: target.pr,
+		head: target.head,
+		workflow: target.workflow,
+		runId: observation.runId,
+		attempt: observation.attempt,
+		conclusion: observation.conclusion,
+		...(observation.commentId ? { request: observation.commentId } : {}),
+		stamp: ownershipStamp(claim),
+		claimPeriod: claim.claimPeriod,
+	};
+}
+
+function factKey(fact) {
+	return createHash("sha256").update(JSON.stringify(fact)).digest("hex");
+}
+
+function sameScope(a, b) {
+	return (
+		a &&
+		b &&
+		a.issue === b.issue &&
+		a.pr === b.pr &&
+		a.head === b.head &&
+		a.stamp === b.stamp &&
+		a.claimPeriod &&
+		a.claimPeriod === b.claimPeriod
+	);
+}
+
+function receiptFor(state, fact) {
+	return fact && state.handled?.[factKey(fact)];
+}
+
+export function renderPrFinding(finding, parts) {
+	if (!parts.length) return null;
+	const { subject, suffix } = finding.prFinding;
+	return {
+		...finding,
+		state: parts
+			.map((part) => part.kind)
+			.sort()
+			.join(","),
+		text: `${subject}：${[...parts.map((part) => part.text), ...suffix].join("；")}。下一步：${parts.map((part) => part.next).join("；")}。`,
+		prFinding: { ...finding.prFinding, parts },
+	};
+}
+
+function handledCheck(state, scope, check) {
+	return (
+		check?.runId &&
+		check?.attempt &&
+		check?.checkId &&
+		check?.workflowId &&
+		Object.values(state.handled ?? {}).some(
+			({ fact, jobs, workflowId }) =>
+				sameScope(scope, fact) &&
+				fact.runId === check.runId &&
+				fact.attempt === check.attempt &&
+				workflowId === check.workflowId &&
+				fact.conclusion === check.conclusion &&
+				jobs.some(
+					(job) =>
+						job.checkId === check.checkId &&
+						job.conclusion === check.conclusion,
+				),
+		)
+	);
+}
+
+function withoutHandled(state, notice, claim) {
+	if (
+		notice.prResult &&
+		notice.prResult.issue === claim.issue &&
+		notice.prResult.claimPeriod === claim.claimPeriod &&
+		notice.prResult.stamp === ownershipStamp(claim) &&
+		receiptFor(state, notice.prResult)
+	)
+		return null;
+	const structured = notice.prFinding;
+	if (
+		!structured ||
+		structured.scope.issue !== claim.issue ||
+		structured.scope.claimPeriod !== claim.claimPeriod ||
+		structured.scope.stamp !== ownershipStamp(claim)
+	)
+		return notice;
+	const parts = structured.parts.filter(
+		(part) => !handledCheck(state, structured.scope, part.check),
+	);
+	return parts.length === structured.parts.length
+		? notice
+		: renderPrFinding(notice, parts);
+}
+
+export function withPrFactDelivery(dir, session, finding, write) {
+	const scope = finding.prFinding.scope;
+	if (!scope.issue || !scope.stamp) return write(finding);
+	return withLock(dir, "owners", () => {
+		const claim = owner(scope.issue, { dir });
+		if (
+			claim?.session !== session ||
+			ownershipStamp(claim) !== finding.prFinding.scope.stamp
+		)
+			return false;
+		return changeState(dir, (state) => {
+			const verified = {
+				...claim,
+				issue: scope.issue,
+				claimPeriod: scope.claimPeriod,
+			};
+			rewriteNotices(
+				session,
+				(notice) => withoutHandled(state, notice, verified),
+				{ dir },
+			);
+			return write(withoutHandled(state, finding, verified));
+		});
+	});
+}
+
+async function currentClaim(issue, dir) {
+	const { issueClaims, readIssues } = await import("./patrol.mjs");
+	return issueClaims(
+		readIssues([issue], { dir, fresh: true, dryRun: true, strict: true }),
+	).get(issue);
+}
+
+async function readJobs(runId, attempt, read) {
+	const jobs = [];
+	for (let page = 1; page <= 3; page++) {
+		const response = await read(
+			`${API}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`,
+			{ fresh: true },
+		);
+		if (response?.unavailable)
+			throw new Error(`GitHub 读取已停止：${response.githubError}`);
+		if (
+			!Array.isArray(response?.jobs) ||
+			!Number.isSafeInteger(response.total_count)
+		)
+			return [];
+		for (const job of response.jobs) {
+			const checkId = positiveNumber(
+				/^https:\/\/api\.github\.com\/repos\/AgoraIO-Extensions\/agent-infra\/check-runs\/([1-9]\d*)$/.exec(
+					job.check_run_url ?? "",
+				)?.[1],
+			);
+			if (
+				checkId &&
+				job.run_id === runId &&
+				job.run_attempt === attempt &&
+				job.status === "completed" &&
+				CONCLUSIONS.has(job.conclusion)
+			)
+				jobs.push({ checkId, conclusion: job.conclusion, name: job.name });
+		}
+		if ((page - 1) * 100 + response.jobs.length >= response.total_count)
+			return jobs;
+		if (response.jobs.length < 100) return [];
+	}
+	return [];
+}
+
+async function acknowledge(
+	target,
+	conclusion,
+	{
+		dir = stateDir(),
+		clock = Date.now,
+		read = githubRead,
+		readClaim = currentClaim,
+		session = process.env.CODEX_THREAD_ID,
+	} = {},
+) {
+	const claim = owner(target.issue, { dir });
+	if (!ownershipStamp(claim) || claim.session !== session)
+		throw new Error("只有当前负责主会话可以确认 PR 结果");
+	const stamp = ownershipStamp(claim);
+	if (!CONCLUSIONS.has(conclusion))
+		throw new Error("必须明确给出已处理的原生运行结果");
+	const get = (path, flags) => readForWait(path, flags, { dir, clock, read });
+	const [, row] = matchingEntry(readState(dir), target);
+	const binding = target.runId ? target : row?.stamp === stamp && row.binding;
+	if (!binding?.runId) throw new Error("评论请求尚无已绑定的运行");
+	const run = await get(`${API}/actions/runs/${binding.runId}`, {
+		fresh: true,
+	});
+	if (run?.unavailable)
+		throw new Error(`GitHub 读取已停止：${run.githubError}`);
+	const observed = observation(run, target, binding);
+	if (
+		observed.state !== "completed" ||
+		observed.runId !== binding.runId ||
+		observed.attempt !== binding.attempt ||
+		observed.conclusion !== conclusion
+	)
+		throw new Error("原生运行身份、尝试或结果不匹配");
+	if (run.event === "issue_comment") {
+		// A default branch run never establishes what PR head was requested.
+		// Only the original, verified request binding may be acknowledged.
+		if (
+			!observed.commentId ||
+			row?.stamp !== stamp ||
+			row.target.issue !== target.issue ||
+			row.target.request !== observed.commentId ||
+			!row.requestedAt ||
+			row.binding?.runId !== observed.runId ||
+			row.binding?.attempt !== observed.attempt
+		)
+			throw new Error("评论请求没有匹配的已核实绑定");
+		const conflicting = Object.values(readState(dir).targets).some(
+			(candidate) =>
+				candidate.target.pr === target.pr &&
+				candidate.target.request === observed.commentId &&
+				(candidate.target.issue !== target.issue ||
+					candidate.target.head !== target.head),
+		);
+		if (conflicting) throw new Error("评论请求存在不同目标绑定");
+		const comment = await get(`${API}/issues/comments/${observed.commentId}`, {
+			fresh: true,
+		});
+		if (comment?.unavailable)
+			throw new Error(`GitHub 读取已停止：${comment.githubError}`);
+		if (
+			!validReviewComment(comment, { ...target, request: observed.commentId })
+		)
+			throw new Error("评论请求身份不匹配");
+	}
+	const jobs =
+		target.workflow === "review"
+			? []
+			: await readJobs(observed.runId, observed.attempt, get);
+	const pull = await get(`${API}/pulls/${target.pr}`, { fresh: true });
+	if (pull?.unavailable)
+		throw new Error(`GitHub 读取已停止：${pull.githubError}`);
+	const primary = extractPrimaryIssueNumbers(pull?.body ?? "");
+	if (
+		pull?.number !== target.pr ||
+		pull?.state !== "open" ||
+		pull?.head?.sha !== target.head ||
+		primary.length !== 1 ||
+		primary[0] !== target.issue
+	)
+		throw new Error("PR 当前完整 head 或主 Issue 不匹配");
+	let proof;
+	try {
+		proof = await readClaim(target.issue, dir);
+	} catch (error) {
+		const reason = githubReadError(error);
+		if (reason) pauseGitHub(dir, clock, reason);
+		throw error;
+	}
+	if (githubReadError(proof?.error)) {
+		const reason = githubReadError(proof.error);
+		pauseGitHub(dir, clock, reason);
+		throw new Error(`GitHub 读取已停止：${reason}`);
+	}
+	if (
+		!proof?.open ||
+		proof.type !== "Issue" ||
+		!proof.complete ||
+		proof.error ||
+		proof.claim !== session ||
+		!proof.claimPeriod
+	)
+		throw new Error("GitHub 当前认领无法核实");
+	return withLock(dir, "owners", () => {
+		const current = owner(target.issue, { dir });
+		if (current?.session !== session || ownershipStamp(current) !== stamp)
+			throw new Error("认领期已变化");
+		const result = changeState(dir, (state) => {
+			const fact = resultFact(target, observed, {
+				...current,
+				claimPeriod: proof.claimPeriod,
+			});
+			const id = factKey(fact);
+			state.handled ??= {};
+			const previous = state.handled[id];
+			if (
+				previous?.workflowId &&
+				observed.workflowId &&
+				previous.workflowId !== observed.workflowId
+			)
+				throw new Error("原生 workflow 身份不匹配");
+			const verifiedJobs = new Map(
+				[...(previous?.jobs ?? []), ...jobs].map((job) => [
+					`${job.checkId}/${job.conclusion}`,
+					job,
+				]),
+			);
+			state.handled[id] = {
+				fact,
+				jobs: [...verifiedJobs.values()],
+				workflowId: observed.workflowId ?? previous?.workflowId,
+			};
+			const [, matched] = matchingEntry(state, target);
+			if (matched?.stamp === stamp) matched.claimPeriod = proof.claimPeriod;
+			for (const [key, receipt] of Object.entries(state.handled))
+				if (
+					ownershipStamp(owner(receipt.fact.issue, { dir })) !==
+					receipt.fact.stamp
+				)
+					delete state.handled[key];
+			return id;
+		});
+		const state = readState(dir);
+		const receipt = state.handled?.[result];
+		if (!receipt) throw new Error("处理确认未能回读");
+		rewriteNotices(
+			session,
+			(notice) =>
+				withoutHandled(state, notice, {
+					...current,
+					issue: target.issue,
+					claimPeriod: proof.claimPeriod,
+				}),
+			{ dir },
+		);
+		return { state: "handled", ...receipt.fact, jobs: receipt.jobs.length };
+	});
 }
 
 function view(row, now) {
@@ -425,7 +782,11 @@ async function check(
 			until: now + requests * READ_TIMEOUT + 5_000,
 		};
 		const event = row.event;
-		const fresh = Boolean(event || row.observation || row.read);
+		// On first binding the ordinary CLI cache may still contain the prior attempt.
+		// The shared read lease also covers this initial current-run lookup.
+		const fresh = Boolean(
+			row.target.runId || event || row.observation || row.read,
+		);
 		row.read = work;
 		delete row.event;
 		return { key, row, work, event, fresh };
@@ -899,33 +1260,24 @@ function matchingCiSignal(signal, binding) {
 		: binding.attempt === 1;
 }
 
-function coveredByCheckNotice({ target, pull, observation, notices }) {
-	if (
-		target.workflow !== "ci" ||
-		observation.state !== "completed" ||
-		!["success", "failure"].includes(observation.conclusion)
-	)
-		return false;
-	if (
-		!(pull.waitSignals ?? []).some(
-			(signal) =>
-				matchingCiSignal(signal, observation) &&
-				(!signal.conclusion ||
-					signal.conclusion.toLowerCase() === observation.conclusion),
-		)
-	)
-		return false;
-	const passed = observation.conclusion === "success";
-	const checks = `checks:${target.head}:${passed ? "passed" : "failed"}`;
-	const review = `review:${target.head}`;
-	return notices.some(
-		(notice) =>
-			notice.key === `pr-${target.pr}` &&
-			notice.issues?.includes(target.issue) &&
-			notice.state
-				.split(",")
-				.some((status) => status === checks || (passed && status === review)),
-	);
+function coveredByCheckNotice({ fact, observation, notices }) {
+	if (fact?.workflow !== "ci") return false;
+	return notices.some((notice) => {
+		const structured = notice.prFinding;
+		return (
+			sameScope(structured?.scope, fact) &&
+			structured.parts.some(
+				({ check }) =>
+					check?.name === "PR Gate" &&
+					check?.runId === fact.runId &&
+					check.attempt === fact.attempt &&
+					check.conclusion === fact.conclusion &&
+					check.checkId &&
+					check.workflowId &&
+					check.workflowId === observation.workflowId,
+			)
+		);
+	});
 }
 
 function markPatrolSignal(entry, signals, clock, dir) {
@@ -1002,15 +1354,7 @@ function markPatrolSignal(entry, signals, clock, dir) {
 	});
 }
 
-function publishWaitNotice({
-	dir,
-	now,
-	target,
-	key,
-	claim,
-	pull,
-	pullsReadAt,
-}) {
+function publishWaitNotice({ dir, now, target, key, claim, pullsReadAt }) {
 	return withLock(dir, "owners", () =>
 		changeState(dir, (state) => {
 			const row = state.targets[key];
@@ -1027,6 +1371,17 @@ function publishWaitNotice({
 			const field = row.resultNotice ? "resultNotice" : "notice";
 			const observation = row.resultNotice ?? row.observation;
 			const more = field === "resultNotice" && row.notice;
+			const fact = resultFact(target, observation, claim);
+			if (receiptFor(state, fact)) {
+				rewriteNotices(
+					claim.session,
+					(notice) =>
+						withoutHandled(state, notice, { ...claim, issue: target.issue }),
+					{ dir },
+				);
+				delete row[field];
+				return { more };
+			}
 			const headChange = observation.state === "head-changed";
 			const headKey = headKeyOf(target, observation);
 			const occurrenceKey =
@@ -1039,6 +1394,7 @@ function publishWaitNotice({
 			if (
 				headChange &&
 				headNotices?.stamp === row.stamp &&
+				headNotices.claimPeriod === row.claimPeriod &&
 				((occurrenceKey && headNotices.heads[occurrenceKey]) ||
 					(headNotices.heads[headKey] && !row.headChange?.invalidatedPending))
 			) {
@@ -1048,8 +1404,7 @@ function publishWaitNotice({
 			if (
 				!headChange &&
 				coveredByCheckNotice({
-					target,
-					pull,
+					fact,
 					observation,
 					notices: peekNotices(claim.session, { dir, now }),
 				})
@@ -1063,13 +1418,14 @@ function publishWaitNotice({
 				.slice(0, 16);
 			const detail = headChange
 				? `PR #${target.pr} 的旧提交等待已失效（head-changed）。当前 head ${observation.currentHead}。`
-				: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${observation.state}${observation.conclusion ? ` (${observation.conclusion})` : ""}。${observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}`;
+				: `PR #${target.pr} 的 ${target.workflow === "ci" ? "CI" : target.workflow === "gate" ? "PR Gates" : "PR-Agent"} 等待有变化。目标 head ${target.head}，${observation.runId ? `run ${observation.runId} / attempt ${observation.attempt}` : target.request ? `comment ${target.request}` : `run ${target.runId} / attempt ${target.attempt}`}，${observation.state}${observation.conclusion ? ` (${observation.conclusion})` : ""}。${observation.reason === "comment-runs-incomplete" ? "有限页内未能核对评论对应的运行，请检查 GitHub 的完整运行列表。" : ""}`;
 			const item = {
 				session: claim.session,
 				key: `notify|pr-wait|#${target.issue}|${headChange ? "head-" : ""}${noticeKey}`,
 				state: "notify",
 				text: `${detail}按原分工交还正在负责的角色，并回读当前提交及原生结果。`,
 				issues: [target.issue],
+				...(fact ? { prResult: fact } : {}),
 				wake: true,
 			};
 			addNotice(item.session, item, { dir, now });
@@ -1134,6 +1490,26 @@ export async function patrolPrWaits({
 			primary[0] !== target.issue
 		)
 			continue;
+		if (claim.claimPeriod)
+			changeState(dir, (state) => {
+				const current = state.targets[key];
+				if (
+					!current ||
+					current.stamp !== entry.stamp ||
+					current.registeredAt !== entry.registeredAt
+				)
+					return;
+				if (current.claimPeriod !== claim.claimPeriod) {
+					if (
+						current.claimPeriod &&
+						["completed", "attempt-changed"].includes(
+							current.observation?.state,
+						)
+					)
+						current.notice = true;
+					current.claimPeriod = claim.claimPeriod;
+				}
+			});
 		recordPullHead(
 			[target],
 			{ number: target.pr, state: "open", head: { sha: pull.headSha } },
@@ -1165,7 +1541,6 @@ export async function patrolPrWaits({
 				target,
 				key,
 				claim,
-				pull,
 				pullsReadAt,
 			});
 			if (result?.item) notices.push(result.item);
@@ -1260,10 +1635,17 @@ export async function main(
 	{ out = console.log, ...options } = {},
 ) {
 	const [issue, pr, head, workflow, selection, ...flags] = argv;
-	if (flags.length && (flags.length !== 1 || flags[0] !== "--listen"))
+	const handled = flags.length === 2 && flags[0] === "--handled";
+	if (
+		!handled &&
+		flags.length &&
+		(flags.length !== 1 || flags[0] !== "--listen")
+	)
 		throw new Error("不支持的等待参数");
 	const target = targetOf(issue, pr, head, workflow, selection);
-	const result = await (flags.length ? watch : check)(target, options);
+	const result = handled
+		? await acknowledge(target, flags[1], options)
+		: await (flags.length ? watch : check)(target, options);
 	out(JSON.stringify(result));
 	return 0;
 }

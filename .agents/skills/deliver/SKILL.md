@@ -105,7 +105,7 @@ GitHub 是 Issue 状态、原生依赖与在途 PR 的唯一事实源。`state.m
 1. 按 AGENTS.md「Codex Agents」的表，为本批中已核实可执行且需要派单的动作派出对应 Agent。已有在途工作时接续它。
    sub-issue 全部关闭的下层地图：非现场 AC 已由子项证据覆盖时关闭它，仍有未勾选的现场 AC 时先加 `acceptance:pending`；
    还需要自身改动时从 implementer 开始。
-2. Agent 交回后，回读 GitHub 和该阶段的证据，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态。
+2. Agent 交回后，复用已核实且仍适用的阶段证据；首次取证、事实变化、错误或明确门禁时回读 GitHub 和该阶段证据，用 `state.mjs set <n> waiting="<在等什么>" --agent main` 记下状态。
    按下方「接续已确认的交付事件」处理已核实的合入或关闭。
    reviewer 第 2 轮后仍不通过时，主会话自己决定：剩余问题在本 Issue 的 AC 内就再派 implementer 修；PR 过大时按第 6 步
    拆出子 Issue，本 PR 缩到已通过的部分。只有需要改 AC 或产品范围时才问用户。
@@ -113,7 +113,10 @@ GitHub 是 Issue 状态、原生依赖与在途 PR 的唯一事实源。`state.m
    [PR 等待](../../../docs/agents/development-harness.md#共享-pr-等待)。从最新 main checkout 执行
    `node scripts/dev-agents/pr-wait.mjs <Issue> <PR> <完整 head> <ci|review> <run:ID:attempt|comment:ID>`。
    当前回合有空等一次事件时可加 `--listen`。已有监听、未到复查时间或当前回合可以推进独立动作时，使用共享结果并交回。
-   按通知上的完整 head 和当前运行回读原生状态，再交回原评审 Agent 继续。必需检查与评审结果仍按工作流确认。
+   按通知上匹配的完整 head、工作流、run 和 attempt 核对变化，再交回原评审 Agent 继续。必需检查与评审结果仍按工作流确认。
+   当前主会话核实原生运行结果并完成对应处理后，执行同一入口加 `--handled <原生 conclusion>` 并回读确认结果。
+   已核实的结果和处理动作随交回证据复用；纯等待共用信号和复查时间，不循环读取角色聊天、Issue 日志、PR 或 CI，也不混合命令取数。
+   事件或延时接续只查看匹配增量，首次核实、真实变化、异常处置以及 §7.3、§9 的原生取证和独立评审仍按原规则执行。
    在等部署或其他运行结果时，按第 5 步登记各动作的等待条件，再推进本轮其余独立动作。运行结果由巡检复查并通知负责会话。
 3. 第 2 步算不出 frontier 时：有待关闭地图或入口地图的子 Issue 全部关闭，进入第 7 步；入口是单个 Issue 且已关闭，
    回读关闭后执行接续命令并更新本机 Orca 卡片。其余进入第 5 步。汇报前按「本轮如何继续」确认授权范围内均已完成或确有等待。

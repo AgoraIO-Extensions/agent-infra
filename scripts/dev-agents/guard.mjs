@@ -504,8 +504,17 @@ export async function evaluate(payload, context = {}) {
 	for (const { argv, cwd } of located(shellCommands(input.command), start)) {
 		const program = argv[0].split("/").at(-1);
 		let reason = null;
-		if (program === "node") reason = stateCopyRule(argv, cwd);
-		else if (program === "git") reason = gitRule(argv);
+		if (program === "node") {
+			const entry = nodeEntry(argv);
+			if (
+				(actor || payload.agent_id || payload.parent_tool_use_id) &&
+				typeof entry === "string" &&
+				/(?:^|\/)pr-wait\.mjs$/.test(entry) &&
+				argv.includes("--handled")
+			)
+				reason = "只有当前负责主会话才能确认已经处理的 PR 结果。";
+			else reason = stateCopyRule(argv, cwd);
+		} else if (program === "git") reason = gitRule(argv);
 		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);
 		else if (program === "codex") reason = codexRule(argv);

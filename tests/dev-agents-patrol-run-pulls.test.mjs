@@ -473,7 +473,7 @@ test("a PR's required checks that end after the owner's last hook event tell it 
 	}
 });
 
-test("a check result the owner saw, one a blocker waits for, or one for a closed Issue is not told", async () => {
+test("activity cannot prove a check result handled; blockers and closed Issues retain their routing", async () => {
 	const start = Date.now() - HOUR;
 	const at = (minutes) => new Date(start + minutes * 60_000);
 	const done = (number, issue, finished, fields = {}) =>
@@ -491,7 +491,7 @@ test("a check result the owner saw, one a blocker waits for, or one for a closed
 		closed: [814],
 		prs: { 812: openPull(812) },
 		pulls: [
-			// Ended before the owner's last hook event: it has seen it.
+			// Ended before the owner's last hook event: activity is no receipt.
 			done(811, 811, 5),
 			// A built-in blocker waits on #812, another blocker on #813.
 			done(812, 812, 20),
@@ -517,11 +517,14 @@ test("a check result the owner saw, one a blocker waits for, or one for a closed
 			report.findings
 				.filter((item) => /checks:/.test(item.state ?? ""))
 				.map((item) => item.key),
-			[],
+			["pr-811"],
 		);
 		assert.deepEqual(
-			run.notices(OWNER).filter((item) => /checks:/.test(item.state)),
-			[],
+			run
+				.notices(OWNER)
+				.filter((item) => /checks:/.test(item.state))
+				.map((item) => item.key),
+			["pr-811"],
 		);
 	} finally {
 		run.close();
