@@ -852,6 +852,9 @@ for (const [action, fault, expectedError] of [
 	["production-workloads", "source", "SOURCE_CHANGED"],
 	["production-secrets", "source", "SOURCE_CHANGED"],
 	["production-secrets", "material", "SOURCE_CHANGED"],
+	["production-caches", "automatic-material", "SOURCE_CHANGED"],
+	["production-workloads", "automatic-material", "SOURCE_CHANGED"],
+	["production-secrets", "automatic-material", "SOURCE_CHANGED"],
 	["production-secrets", "foreign-attempt", "SOURCE_CHANGED"],
 	["production-workloads", "target", "TARGET_CHANGED"],
 	["production-caches", "cancel", "INTERRUPTED"],
@@ -889,9 +892,14 @@ for (const [action, fault, expectedError] of [
 				} else if (fault === "cancel") {
 					controller.abort(Error(fixture));
 				} else {
-					write(fault === "material" ? material : testcase.valuesPath, {
-						changed: true,
-					});
+					write(
+						fault === "material" || fault === "automatic-material"
+							? material
+							: testcase.valuesPath,
+						{
+							changed: true,
+						},
+					);
 					if (fault === "foreign-attempt") {
 						const live = target.fresh();
 						const [key] = Object.keys(live.metadata.annotations);
@@ -911,7 +919,9 @@ for (const [action, fault, expectedError] of [
 		assert.equal(target.checks.recovery, 1);
 		assert.equal(target.writes.filter((step) => step === "grant").length, 1);
 		assert(target.commands[confirmation - 1].includes("get"));
-		const withdraw = fault === "source" || fault === "material";
+		const withdraw = ["source", "material", "automatic-material"].includes(
+			fault,
+		);
 		assert.deepEqual(
 			target.commands.slice(confirmation).map((args) => args[0]),
 			withdraw ? ["delete"] : [],
@@ -1001,3 +1011,37 @@ test("cancellation during a bound read suppresses the response and stops the rem
 	assert.equal(target.commands.length, 1);
 	assert.deepEqual(target.writes, []);
 });
+
+for (const action of [
+	"production-caches",
+	"production-workloads",
+	"production-secrets",
+]) {
+	test(`${action} stops after the first command when manifest-referenced material changes`, {
+		skip: !hasHelm,
+	}, async (t) => {
+		const testcase = settings(t);
+		const { io, commands, writes } = client(testcase, action);
+		const original = io.kubectl;
+		io.kubectl = async (args, input) => {
+			const reply = await original(args, input);
+			if (commands.length === 1)
+				write(
+					join(
+						testcase.selection.deploymentRoot,
+						".secrets/prod/material/fixture.txt",
+					),
+					"changed fixture",
+				);
+			return reply;
+		};
+		await assert.rejects(
+			installProductionFromDeployment(action, testcase.selection, io),
+			{
+				message: "RUNNER_PRODUCTION_INSTALLATION_SOURCE_CHANGED",
+			},
+		);
+		assert.equal(commands.length, 1);
+		assert.deepEqual(writes, []);
+	});
+}

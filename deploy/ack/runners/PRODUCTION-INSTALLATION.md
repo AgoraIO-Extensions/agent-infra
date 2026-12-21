@@ -3,7 +3,9 @@
 正式安装入口先核验集群 UID、安装身份和上下文，再调用
 [installProductionFromDeployment](production-installation.ts)。调用端传入已选部署根、同一端点的 kubeconfig、
 已核验 UID 和所选发布的环境。传入的受保护客户端提供 kubectl、按本次选择绑定 Helm 的方法、取消信号以及目标和部署数据复核。
-部署数据复核涵盖当前获准检出，包括渲染器会使用的配置、材料和目录源。
+安装器在原调用端复核之外，按[生产渲染器](../production-render-values.ts)的选取规则固定本次清单所指的材料、安装材料、
+角色与操作配置、目录源，以及需要的发布覆盖和镜像绑定。历史镜像绑定只在同一发布选择允许时使用。
+材料可使用原有目录范围内的别名，复核同时覆及别名和实际文件。只保留用于比对的身份和摘要。
 
 `AGENT_INFRA_CHART_DIR`、`AGENT_INFRA_PRODUCTION_EXECUTOR_SHA` 核对工具检出。可选的
 `AGENT_INFRA_EVALUATION_RENDERER_MODULE` 必须指向该检出的原模块。
@@ -27,7 +29,7 @@
 原始响应、合成或真实材料都留在调用内。正式 CLI 接线和现场安装另行交付。
 
 ```sh
-node --test --test-reporter=tap tests/ack-runner-production-installation.test.mjs
+node --test --test-reporter=tap tests/ack-runner-production-installation{,-inputs}.test.mjs
 ```
 
 本地专项使用合成输入、真实 Helm 模板与受限命令替身。
