@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { readProtectedProductionTemplatePreflight } from "./production-template-preflight-inputs.ts";
+import { runProductionRetainedPreflight } from "./production-template-preflight-retained.ts";
 import { runProductionCurrentPreflight } from "./template-preflight-current-run.ts";
 import { productionTemplatePreflightFailureCodes } from "./template-preflight-failure-codes.mjs";
 
@@ -25,22 +26,38 @@ const fixed = new Set([
 	"TEMPLATE_PREPARATION_REJECTED", "TEMPLATE_CAPACITY_RECEIPT_MISMATCH", "TEMPLATE_VALIDATION_REJECTED", "TEMPLATE_VALIDATION_ADOPTION_EXPIRED",
 	"RETAINED_SDK_CAPACITY_INPUT_DRIFT", "RETAINED_SDK_CAPACITY_AMBIGUOUS", "SESSION_RECOVERY_EXECUTOR_UNAVAILABLE",
 	"RELEASE_TEMPLATE_PREFLIGHT_FAILED", "ACK_TEMPLATE_PREFLIGHT_FAILED",
+	"PREFLIGHT_ATTEMPT_LIMIT_REACHED", "PREFLIGHT_RETAINED_LAYOUT_DRIFT", "PREFLIGHT_TARGET_INVALID",
+	"PREFLIGHT_OUTPUT_NOT_PRIVATE", "PREFLIGHT_RUN_FAILED", "RETAINED_CAPACITY_BATCH_INVALID",
+	"RETAINED_CAPACITY_ATTEMPTS_INVALID", "RETAINED_CAPACITY_CONCURRENCY_INVALID", "RETAINED_CAPACITY_PORT_RANGE_EXHAUSTED",
+	"RETAINED_CAPACITY_JOB_INVALID", "RETAINED_SDK_TRANSPORT_UNSUPPORTED", "RETAINED_CAPACITY_INCOMPLETE",
+	"RETAINED_CAPACITY_RECEIPT_WRITE_FAILED", "CAPACITY_PROFILES_INVALID", "DEPLOYMENT_JSON_INVALID",
 ]);
 
 function selection(args: string[]) {
 	try {
 		const { tokens, values } = parseArgs({ args, tokens: true, strict: true, options: {
 			"deployment-root": { type: "string" }, env: { type: "string" }, rendered: { type: "string" },
+			retained: { type: "boolean" }, force: { type: "boolean" },
 		} });
 		const root = values["deployment-root"];
-		if (tokens.length !== 3 || values.env !== "prod" || !root || !values.rendered) throw new Error();
-		return { deploymentRoot: root, environment: values.env, renderedFile: values.rendered } as const;
+		if (tokens.length !== new Set(tokens.map(token => token.kind === "option" && token.name)).size ||
+			values.env !== "prod" || !root || !values.rendered || (values.force && !values.retained)) throw new Error();
+		return { deploymentRoot: root, environment: values.env, renderedFile: values.rendered,
+			retained: values.retained === true, force: values.force === true } as const;
 	} catch { throw new Error(inputInvalid); }
 }
 
 export async function productionTemplatePreflightCommand(args: string[]) {
+	let retained = false;
 	try {
-		const inputs = await readProtectedProductionTemplatePreflight(selection(args));
+		const selected = selection(args);
+		retained = selected.retained;
+		const inputs = await readProtectedProductionTemplatePreflight(selected);
+		if (retained) {
+			const result = await runProductionRetainedPreflight(inputs, selected);
+			if (!result.ok) throw new Error(result.code ?? "RETAINED_CAPACITY_INCOMPLETE");
+			return { exitCode: 0, stdout: JSON.stringify({ status: "completed", receipts: result.writtenReceipts.length }) + "\n", stderr: "" };
+		}
 		await inputs.authorizeMeasurements(inputs.plan.current);
 		const result = await runProductionCurrentPreflight(inputs);
 		if (result.status !== "adopted") throw new Error(inputInvalid);
@@ -49,7 +66,7 @@ export async function productionTemplatePreflightCommand(args: string[]) {
 		const code = error instanceof Error ? error.message : "";
 		const known = fixed.has(code) || productionTemplatePreflightFailureCodes.has(code) ||
 			/^ACK_TEMPLATE_PREFLIGHT_[A-Z_]+_(?:NOT_FOUND|PERMISSION_DENIED|ALREADY_EXISTS|NO_SPACE|TIMEOUT|CONNECTION_ERROR|ABORTED|RENEWAL_TIMEOUT)$/u.test(code);
-		return { exitCode: 2, stderr: (known ? code : "PREFLIGHT_CURRENT_RUN_FAILED") + "\n", stdout: "" };
+		return { exitCode: 2, stderr: (known ? code : retained ? "RETAINED_CAPACITY_PREFLIGHT_FAILED" : "PREFLIGHT_CURRENT_RUN_FAILED") + "\n", stdout: "" };
 	}
 }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	cpSync,
@@ -102,32 +102,49 @@ function stageGit(root, commit = false) {
 }
 
 const jobFixture = String.raw`
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 const app = process.env.AGENT_INFRA_SOURCE_WORKTREE;
 const readApp = file => import(pathToFileURL(join(app, file)).href);
-const { prepareDeployedTemplatePreflightJob, renderTemplatePreflightPod } = await readApp("deploy/ack/template-model-preflight.mjs");
+const { prepareDeployedTemplatePreflightJob, renderTemplatePreflightPod, templatePreflightJobCapacityPolicy } = await readApp("deploy/ack/template-model-preflight.mjs");
 const { paseoTemplateEvidence } = await readApp("deploy/ack/paseo-template.mjs");
 const { workloadResourceConfigurationHashV1 } = await readApp("packages/platform-core/src/workload-resource-configuration.ts");
+const { prepareProtectedMeasurement, noteProtectedAdoption } = await import("./deploy/ack/production-template-measurement.ts");
 const request = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const { job } = request.compute ? prepareDeployedTemplatePreflightJob(request) : request;
+const owner = "00000000-0000-4000-8000-000000000001";
+const name = "ack-preflight-" + job.templateId + "-" + owner.slice(0, 8);
 for (const file of [job.grantPrivateKeyFile, job.runtimeServiceTokenFile])
   if ((statSync(file).mode & 0o777) !== 0o600) process.exit(9);
 appendFileSync(process.env.FIXTURE_TASKS, JSON.stringify({
   templateId: job.templateId, imageReference: job.imageReference, transport: job.transport, outputDirectory: job.outputDirectory,
-  grant: job.grantPrivateKeyFile, token: job.runtimeServiceTokenFile,
+  grant: job.grantPrivateKeyFile, token: job.runtimeServiceTokenFile, sessionCompute: job.sessionRuntimePlacement?.compute ?? "eci",
 }) + "\n");
 process.stdout.write("SYNTHETIC_SENSITIVE_COMMAND_OUTPUT\n");
+if (process.env.FIXTURE_PRESTART_GATE && job.templateId === "codex") {
+  const deadline = Date.now() + 30000;
+  while (!existsSync(process.env.FIXTURE_PRESTART_GATE) && Date.now() < deadline) await delay(20);
+  if (!existsSync(process.env.FIXTURE_PRESTART_GATE)) process.exit(10);
+}
+const retained = process.env.FIXTURE_RETAINED === "1";
+const attempt = retained && await prepareProtectedMeasurement(job, job.validationContext,
+  templatePreflightJobCapacityPolicy(job), request.compute?.agent, name, args =>
+    execFileSync("kubectl", ["--kubeconfig", job.kubeconfig, "--request-timeout=30s", "-n", "agent-infra-deployer", ...args], { encoding: "utf8" }));
 if (process.env.FIXTURE_JOB_RESULT === "unknown" && job.templateId === "claude") process.exit(0);
 if (process.env.FIXTURE_JOB_RESULT === "failed" && job.templateId === "claude") {
+  if (attempt) await attempt.store.recordTerminal(attempt.tuple, attempt.attemptId, { outcome: "failed" });
   process.stderr.write("SYNTHETIC_SENSITIVE_COMMAND_OUTPUT\nPREFLIGHT_CLEANUP_FAILED\n");
   process.exit(1);
 }
 mkdirSync(job.outputDirectory, { mode: 0o700 });
 const validatedAt = Date.now() - 1000;
 const base = { templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest,
-  configurationRevision: job.configurationRevision, modelId: job.modelId, executionId: "fixture-" + job.templateId, validatedAt };
+  configurationRevision: job.configurationRevision, modelId: job.modelId,
+  executionId: attempt ? attempt.validationId : "fixture-" + job.templateId, validatedAt };
 const save = (name, value) => writeFileSync(join(job.outputDirectory, name), JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
 save("template-validation-" + job.templateId + ".candidate.json", {
   schemaVersion: 1, ...base, driver: job.driver, status: "passed", evidenceKind: "real-runtime-model",
@@ -153,6 +170,23 @@ save("runtime-capacity.receipt.json", {
   submittedAt: validatedAt - 100, completedAt: validatedAt, observedResources: job.resources,
   storageSize: job.storageSize, storageClassName: job.storageClassName,
 });
+if (retained && process.env.FIXTURE_JOB_RESULT !== "no-cleanup-receipt") {
+  save("owned-resource-identities.json", {
+    schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId,
+    owner, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace,
+    resources: ["Pod", "Secret", "PersistentVolumeClaim", "NetworkPolicy", "ServiceAccount"].map(kind => ({
+      kind, name, state: "deleted", uid: "synthetic-" + kind,
+    })),
+  });
+}
+if (attempt && process.env.FIXTURE_JOB_RESULT !== "no-cleanup-receipt") {
+  const hash = file => createHash("sha256").update(readFileSync(join(job.outputDirectory, file))).digest("hex");
+  await attempt.store.recordTerminal(attempt.tuple, attempt.attemptId, {
+    outcome: "passed", candidateSha256: hash("template-validation-" + job.templateId + ".candidate.json"),
+    capacitySha256: hash("runtime-capacity.receipt.json"),
+  });
+  await noteProtectedAdoption(attempt.tuple, attempt.attemptId);
+}
 `;
 
 function render(layout, sourceSha, bindings) {
@@ -218,6 +252,8 @@ export function productionPreflightFixture(
 		oldRelease = true,
 		releaseScoped = false,
 		historical = false,
+		retained = false,
+		retainedCount = 2,
 	} = {},
 ) {
 	const root = realpathSync(
@@ -315,7 +351,18 @@ export function productionPreflightFixture(
 		...bindings[0],
 		imageDigest: "sha256:" + "9".repeat(64),
 	};
-	const workerBindings = historical ? [...bindings, oldBinding] : bindings;
+	const retainedLegacy =
+		retained && layout === "ordinary"
+			? bindings.slice(0, retainedCount).map((binding, index) => ({
+					...binding,
+					imageDigest: "sha256:" + String(index + 5).repeat(64),
+				}))
+			: [];
+	const workerBindings = [
+		...bindings,
+		...retainedLegacy,
+		...(historical ? [oldBinding] : []),
+	];
 	const renderedFile = save(
 		join(work, "rendered.yaml"),
 		render(layout, sourceSha, workerBindings),
@@ -347,6 +394,7 @@ export function productionPreflightFixture(
 		schemaVersion: 1,
 		approvedRelayOrigin: "https://relay.example.test",
 		placement: eciPlacementFieldsV1("amd64"),
+		...(retained && { attempts: 3, retainedConcurrency: 1 }),
 		templates: Object.fromEntries(templateIds.map((id) => [id, model])),
 	});
 	save(join(secrets, "material/installation.json"), installation);
@@ -459,6 +507,38 @@ export function productionPreflightFixture(
 			maximumConcurrentExecutions: 1,
 			conformanceEvidenceHash,
 		};
+		const originals = [
+			{
+				sourceSha: oldSource,
+				profile: historicalProfile,
+				receipt: encode(receipt),
+			},
+		];
+		if (retained && layout === "dual") {
+			const sessionRuntimePlacement = { compute: "acs", architecture: "amd64" };
+			const resourceConfigurationHash = workloadResourceConfigurationHashV1({
+				...policy,
+				sessionRuntimePlacement,
+			});
+			const acs = JSON.stringify({
+				...JSON.parse(receipt),
+				sessionRuntimePlacement,
+				resourceConfigurationHash,
+				computeInstanceId: "acs-fixture",
+			});
+			const acsHash = createHash("sha256").update(acs).digest("hex");
+			const acsProfile = {
+				...historicalProfile,
+				resourceConfigurationHash,
+				conformanceEvidenceHash: acsHash,
+			};
+			save(join(secrets, "evidence/capacity", acsHash + ".json"), acs);
+			originals.push({
+				sourceSha: oldSource,
+				profile: acsProfile,
+				receipt: encode(acs),
+			});
+		}
 		save(
 			join(secrets, "evidence/capacity", conformanceEvidenceHash + ".json"),
 			receipt,
@@ -466,7 +546,7 @@ export function productionPreflightFixture(
 		save(join(archive, profileKey), {
 			schemaVersion: 1,
 			sourceSha,
-			profiles: [historicalProfile],
+			profiles: originals.map(({ profile }) => profile),
 		});
 		save(originalsFile, {
 			schemaVersion: 1,
@@ -474,20 +554,14 @@ export function productionPreflightFixture(
 			revision: 1,
 			archiveSha256: "3".repeat(64),
 			installation: { clusterUid, namespace, ...installation },
-			originals: [
-				{
-					sourceSha: oldSource,
-					profile: historicalProfile,
-					receipt: encode(receipt),
-				},
-			],
+			originals,
 		});
 	}
 	const ledgerFile = join(root, "ledger.json");
 	const kubeTool = save(
 		join(root, "mock-kubectl.mjs"),
 		`
-		import { appendFileSync, readFileSync } from "node:fs";
+		import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 		const args = process.argv.slice(2);
 		const config = JSON.parse(readFileSync(${JSON.stringify(kubectlState)}, "utf8"));
 		if (args[0] !== "--kubeconfig" || args[1] !== ${JSON.stringify(kubeconfig)} || args[2] !== "--request-timeout=30s") process.exit(7);
@@ -495,6 +569,19 @@ export function productionPreflightFixture(
 		appendFileSync(${JSON.stringify(commands)}, request + "\\n");
 		if (process.env.FIXTURE_RENDER_DRIFT === "1" && request.startsWith("get validatingadmissionpolicy")) {
 			appendFileSync(${JSON.stringify(renderedFile)}, "\\n# changed fixture render\\n");
+		}
+		if (request.startsWith("-n agent-infra-deployer patch secret production-preflight-results --type=json --patch-file ")) {
+			const file = args[args.indexOf("--patch-file") + 1];
+			const [uid, version, patch] = JSON.parse(readFileSync(file, "utf8"));
+			const ledger = JSON.parse(readFileSync(${JSON.stringify(ledgerFile)}, "utf8"));
+			if (uid.op !== "test" || uid.path !== "/metadata/uid" || uid.value !== ledger.metadata.uid ||
+				version.op !== "test" || version.path !== "/metadata/resourceVersion" ||
+				version.value !== ledger.metadata.resourceVersion || patch.op !== "add" || patch.path !== "/data") process.exit(7);
+			ledger.data = patch.value;
+			ledger.metadata.resourceVersion = String(Number(ledger.metadata.resourceVersion) + 1);
+			writeFileSync(${JSON.stringify(ledgerFile)}, JSON.stringify(ledger), { mode: 0o600 });
+			process.stdout.write("secret/production-preflight-results");
+			process.exit(0);
 		}
 		const output = request === "-n agent-infra-deployer get secret production-preflight-results -o json"
 			? JSON.parse(readFileSync(${JSON.stringify(ledgerFile)}, "utf8"))
@@ -548,6 +635,7 @@ export function productionPreflightFixture(
 		AGENT_INFRA_RELAY_KEY_FILE: relayKey,
 		AGENT_INFRA_STATE_DIR: state,
 		FIXTURE_TASKS: tasks,
+		FIXTURE_RETAINED: retained ? "1" : "0",
 	};
 	delete env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
 	if (historical) env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE = originalsFile;
@@ -562,7 +650,7 @@ export function productionPreflightFixture(
 		import { readCacheInputs } from "./deploy/ack/template-preflight-cache-inputs.ts";
 		import { cacheMeasurementTuples } from "./deploy/ack/template-preflight-cache-ledger.ts";
 		const inputs = await readCacheInputs(process.argv[1], "prod", process.argv[2]);
-		process.stdout.write(JSON.stringify(cacheMeasurementTuples(inputs, inputs.current)));
+		process.stdout.write(JSON.stringify(cacheMeasurementTuples(inputs, ${retained ? "inputs.retained" : "inputs.current"})));
 	`,
 			deployment,
 			renderedFile,
@@ -570,7 +658,7 @@ export function productionPreflightFixture(
 		{ cwd: dispatch, env, encoding: "utf8" },
 	);
 	const tuples = JSON.parse(output);
-	assert.equal(tuples.length, measureIds.length);
+	if (!retained) assert.equal(tuples.length, measureIds.length);
 	const keys = tuples.map(measurementTupleKey);
 	const proof = {
 		schemaVersion: 2,
@@ -603,36 +691,57 @@ export function productionPreflightFixture(
 				"measurement-attempts.v1.gz": gzipSync(
 					JSON.stringify({
 						schemaVersion: 2,
-						records: { [keys[0]]: { legacy: boundary }, ...records },
+						records: {
+							[keys[0] ?? "e".repeat(64)]: { legacy: boundary },
+							...records,
+						},
 					}),
 				).toString("base64"),
 			},
 		});
 	writeLedger();
-	const run = (override = {}) =>
-		spawnSync(
-			process.execPath,
-			[
-				"--import",
-				preload,
-				entry,
-				"--deployment-root",
-				deployment,
-				"--env",
-				"prod",
-				"--rendered",
-				renderedFile,
-			],
-			{
+	const cli = (args) => [
+		"--import",
+		preload,
+		entry,
+		"--deployment-root",
+		deployment,
+		"--env",
+		"prod",
+		"--rendered",
+		renderedFile,
+		...(retained ? ["--retained"] : []),
+		...args,
+	];
+	const run = (override = {}, args = []) =>
+		spawnSync(process.execPath, cli(args), {
+			cwd: dispatch,
+			env: { ...env, ...override },
+			encoding: "utf8",
+			timeout: 90_000,
+		});
+	const runAsync = (override = {}, args = []) =>
+		new Promise((resolve, reject) => {
+			const child = spawn(process.execPath, cli(args), {
 				cwd: dispatch,
 				env: { ...env, ...override },
-				encoding: "utf8",
 				timeout: 90_000,
-			},
-		);
+			});
+			let stdout = "";
+			let stderr = "";
+			child.stdout.setEncoding("utf8").on("data", (chunk) => {
+				stdout += chunk;
+			});
+			child.stderr.setEncoding("utf8").on("data", (chunk) => {
+				stderr += chunk;
+			});
+			child.once("error", reject);
+			child.once("close", (status) => resolve({ status, stdout, stderr }));
+		});
 	return {
 		root,
 		run,
+		runAsync,
 		readShared: () =>
 			JSON.parse(
 				execFileSync(
