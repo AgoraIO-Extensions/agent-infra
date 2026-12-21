@@ -52,6 +52,20 @@ function scaleSetValues(config: ReviewRunnerConfig) {
 			metadata: { annotations: noImageCache },
 			spec: {
 				...eciPlacement,
+				// Match the two NoExecute tolerations ECI retains when ARC compares Pod specs.
+				tolerations: [
+					...eciPlacement.tolerations,
+					{
+						key: "node.kubernetes.io/not-ready",
+						operator: "Exists",
+						effect: "NoExecute",
+					},
+					{
+						key: "node.kubernetes.io/unreachable",
+						operator: "Exists",
+						effect: "NoExecute",
+					},
+				],
 				securityContext: podSecurity,
 				containers: [{ name: "listener", securityContext: containerSecurity }],
 			},

@@ -47,6 +47,18 @@ node deploy/ack/review-runners/render.ts \
   Secret。作业 Pod 到 960 秒停止运行，Quota 限制残留对象数量。runner 或控制器异常失联时，发布 Agent 先核对
   GitHub 上的在途任务与同标签的 runner，再清除已经结束任务的残留 Pod 和临时 Secret。
 
+## 专用监听器调度
+
+专用监听器显式容忍 `node.kubernetes.io/not-ready` 和 `node.kubernetes.io/unreachable` 两类
+`NoExecute` 污点。这两项保留原 ECI 调度限制，并使准入后的容忍项与 ECI 实际 Pod 一致，避免 ARC 将差异
+判为配置漂移并重建监听器。省略 `tolerationSeconds` 表示 Kubernetes 不会仅因这两类污点经过固定时限而驱逐
+监听器，其他调度条件与污点仍各自生效。参见 [Kubernetes 污点和容忍](https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/)。
+
+现场在同一专用组和规模集上核对监听器 UID 稳定、消息会话可用且空闲 runner 为零，再验证无评审凭据的工作流。
+如需回退，先让新评审走托管并等在途专用评审结束，再暂停专用控制器。恢复上一版已核对的清单，或使用上一版渲染器
+生成清单，保留原规模集和注册身份。只替换 JSON 输入时，新渲染器仍会生成这两条容忍项。
+旧模板可能重现监听器循环，专用评审保持停用，直至原规模集重新通过上述核对。
+
 ## 专用作业的镜像拉取
 
 默认保留上游镜像引用。显式配置 `jobImageRegistryHost` 时，渲染增加 Kubernetes 1.36 及以上的
