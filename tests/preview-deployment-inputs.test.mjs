@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -13,6 +14,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -959,12 +961,13 @@ function p3SourceCheck(t) {
 		envOverrides = {},
 		args = ["check-input-source"],
 		preload = [],
+		launch = spawnSync,
 	) => {
 		writeFileSync(
 			f.event,
 			JSON.stringify({ inputs: { ...inputs, ...inputOverrides } }),
 		);
-		return spawnSync(process.execPath, [...preload, cli, ...args], {
+		return launch(process.execPath, [...preload, cli, ...args], {
 			env: { ...env, ...envOverrides },
 			encoding: "utf8",
 			cwd: f.dir,
@@ -1020,6 +1023,8 @@ process.exit(result.status ?? 1);
 		"BatchMode=yes",
 		"StrictHostKeyChecking=yes",
 		"GlobalKnownHostsFile=/dev/null",
+		"ConnectTimeout=30",
+		"ConnectionAttempts=1",
 		"git@example.invalid",
 		"git-upload-pack '/project/config.git'",
 	]) {
@@ -1028,6 +1033,81 @@ process.exit(result.status ?? 1);
 	assert.equal(existsSync(f.requests), false);
 	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 	f.assertClean();
+});
+
+test("p3 source check returns the native banner timeout before Git's deadline", async (t) => {
+	const f = p3SourceCheck(t);
+	const git = join(f.dir, "fake-bin", "git");
+	rmSync(git);
+	symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), git);
+	let connections = 0;
+	const listener = createServer((socket) => {
+		connections++;
+		// Accept TCP without sending an SSH version. Bound the fixture even
+		// if a regression leaves SSH waiting after Git's outer timeout.
+		socket.setTimeout(7_000, () => socket.destroy());
+		socket.resume();
+	}).listen(0, "127.0.0.1");
+	t.after(() => listener.close());
+	await once(listener, "listening");
+	f.writeSource({
+		"helm-repository": b64(
+			`ssh://git@127.0.0.1:${listener.address().port}/fixture`,
+		),
+	});
+	const preload = join(f.dir, "shorten-source-budgets.cjs");
+	writeFileSync(
+		preload,
+		`
+const children = require("node:child_process");
+const original = children.execFileSync;
+children.execFileSync = (command, args, options) => {
+	if (command !== "git" || args[0] !== "ls-remote") return original(command, args, options);
+	require("node:assert/strict").equal(options.timeout, 120000);
+	const shorten = process.env.PREVIEW_FIXTURE_USE_SYSTEM_SSH_TIMEOUT ? "" : " -o ConnectTimeout=1";
+	const ssh = options.env.GIT_SSH_COMMAND.replace(/ -o ConnectTimeout=\\d+/, shorten);
+	return original(command, args, { ...options, timeout: 5000, env: { ...options.env, GIT_SSH_COMMAND: ssh } });
+};
+require("node:module").syncBuiltinESMExports();
+`,
+	);
+	const launch = async (command, args, options) => {
+		const child = spawn(command, args, options);
+		let stdout = "";
+		let stderr = "";
+		child.stdout.setEncoding("utf8").on("data", (data) => {
+			stdout += data;
+		});
+		child.stderr.setEncoding("utf8").on("data", (data) => {
+			stderr += data;
+		});
+		const [status, signal] = await once(child, "close");
+		return { stdout, stderr, status, signal };
+	};
+	for (const [systemTimeout, reason] of [
+		["1", "PRIVATE_MAIN_READ_TIMEOUT"],
+		["", "PRIVATE_MAIN_HANDSHAKE_TIMEOUT"],
+	]) {
+		const result = await f.invoke(
+			{},
+			{ PREVIEW_FIXTURE_USE_SYSTEM_SSH_TIMEOUT: systemTimeout },
+			["check-input-source"],
+			["--require", preload],
+			launch,
+		);
+		assertCliFailure(
+			result,
+			`PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=private_git reason=${reason} read=check`,
+		);
+		assert.equal(connections, 1);
+		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+		assert.equal(existsSync(f.requests), false);
+		assert.equal(existsSync(f.output), false);
+		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+		f.assertClean();
+		rmSync(f.reads);
+		connections = 0;
+	}
 });
 
 test("p3 source check rejects mixed, wrong-slot, unadmitted and replayed dispatches before reading", (t) => {
@@ -1149,7 +1229,7 @@ process.exitCode = ${status};
 	}
 });
 
-test("p3 source check and namespace preparation classify only explicit SSH connection failures", (t) => {
+test("p3 source check and namespace preparation classify only unambiguous SSH failures", (t) => {
 	const f = p3SourceCheck(t);
 	const git = join(f.dir, "fake-bin", "git");
 	rmSync(git);
@@ -1164,8 +1244,43 @@ test("p3 source check and namespace preparation classify only explicit SSH conne
 		],
 		[
 			"ssh: connect to host hidden.invalid port 22: Operation timed out",
-			"PRIVATE_MAIN_CONNECTION_FAILED",
+			"PRIVATE_MAIN_CONNECT_TIMEOUT",
 			"",
+		],
+		[
+			"ssh: connect to host hidden.invalid port 22: Connection timed out",
+			"PRIVATE_MAIN_CONNECT_TIMEOUT",
+			"",
+		],
+		[
+			"Connection timed out during banner exchange\nConnection to hidden.invalid port 22 timed out",
+			"PRIVATE_MAIN_HANDSHAKE_TIMEOUT",
+			"",
+		],
+		[
+			"Connection to hidden.invalid port 22 timed out",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+		[
+			"ssh_dispatch_run_fatal: Connection to hidden.invalid port 22: Connection timed out",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+		[
+			"Connection timed out during banner exchange\ngit@hidden.invalid: Permission denied (publickey).",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+		[
+			"ssh: connect to host hidden.invalid port 22: Connection timed out\nHost key verification failed.",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+		[
+			"Connection to hidden.invalid port 22 timed out\nHost key verification failed.",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
 		],
 		[
 			"ssh: connect to host hidden.invalid port 22: Operation timed out or connection was denied",
@@ -1345,11 +1460,13 @@ test("p3 prepare labels the second private ref failure before any patch", (t) =>
 		git,
 		`#!/bin/sh
 if [ "$1" = "ls-remote" ]; then
-	if [ -f '${seen}' ]; then
-		echo 'ssh: connect to host hidden.invalid port 22: Connection refused' >&2
+	read_phase=initial
+	if [ -f '${seen}' ]; then read_phase=pre_patch; fi
+	printf '%s %s\\n' "$read_phase" "$GIT_SSH_COMMAND" >> '${seen}'
+	if [ "$read_phase" = pre_patch ]; then
+		echo 'Connection timed out during banner exchange' >&2
 		exit 128
 	fi
-	touch '${seen}'
 fi
 exec "$0-fixture" "$@"
 `,
@@ -1357,8 +1474,16 @@ exec "$0-fixture" "$@"
 	);
 	f.assertFailure(
 		f.invoke(),
-		" stage=private_git reason=PRIVATE_MAIN_CONNECTION_FAILED read=pre_patch",
+		" stage=private_git reason=PRIVATE_MAIN_HANDSHAKE_TIMEOUT read=pre_patch",
 	);
+	const commands = readFileSync(seen, "utf8").trimEnd().split("\n");
+	assert.deepEqual(
+		commands.map((command) => command.split(" ")[0]),
+		["initial", "pre_patch"],
+	);
+	for (const command of commands) {
+		assert.match(command, / -o ConnectTimeout=30 -o ConnectionAttempts=1$/u);
+	}
 	assert.equal(
 		readFileSync(f.reads, "utf8"),
 		"p3-input-source\np3-deploy-input\n",
