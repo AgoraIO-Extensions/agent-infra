@@ -44,6 +44,8 @@ type PreviewInputReason =
 	| "KUBERNETES_INPUT_INVALID"
 	| "PRIVATE_MAIN_READ_FAILED"
 	| "PRIVATE_MAIN_READ_TIMEOUT"
+	| "PRIVATE_MAIN_CONNECT_TIMEOUT"
+	| "PRIVATE_MAIN_HANDSHAKE_TIMEOUT"
 	| "PRIVATE_MAIN_CONNECTION_FAILED"
 	| "PRIVATE_MAIN_HOST_VERIFICATION_FAILED"
 	| "PRIVATE_MAIN_ACCESS_DENIED"
@@ -302,18 +304,28 @@ function privateGitSource(work: string, config: string, slot: PreviewSlot, env: 
 	return { source, remote, gitEnv };
 }
 
+const privateMainNativeFailures = [
+	["PRIVATE_MAIN_CONNECT_TIMEOUT", /^ssh: connect to host \S+ port \d+: (?:Connection|Operation) timed out$/u],
+	["PRIVATE_MAIN_HANDSHAKE_TIMEOUT", /^Connection timed out during banner exchange$/u],
+	["PRIVATE_MAIN_CONNECTION_FAILED", /^ssh: (?:Could not resolve hostname [^\r\n]+|connect to host \S+ port \d+: (?:Connection refused|Connection reset by peer|No route to host|Network is unreachable))$/u],
+	["PRIVATE_MAIN_HOST_VERIFICATION_FAILED", /^Host key verification failed\.?$/u],
+	["PRIVATE_MAIN_ACCESS_DENIED", /^(?:\S+@\S+: Permission denied \([a-z,]+\)\.|ERROR: Repository not found\.|remote: The requested repository either does not exist or you do not have access\.)$/u],
+] as const;
+
 function privateMainFailure(error: unknown): PreviewInputReason {
-	const failure = error as { code?: string; status?: number; stderr?: Buffer };
+	const failure = error as { code?: string; status?: number; stdout?: Buffer; stderr?: Buffer };
 	if (failure.code === "ETIMEDOUT") return "PRIVATE_MAIN_READ_TIMEOUT";
+	if (failure.code || failure.stdout?.length) return "PRIVATE_MAIN_READ_UNKNOWN";
+	const lines = Buffer.isBuffer(failure.stderr) ? failure.stderr.toString("utf8").split(/\r?\n/u) : [];
+	const reasons = privateMainNativeFailures.filter(([, pattern]) => lines.some(line => pattern.test(line)));
+	const reason = reasons.length === 1 ? reasons[0]![0] : undefined;
+	// The address line can accompany the banner diagnostic. Alone, or with other evidence, it cannot identify a phase.
+	const addressTimeout = lines.some(line => /^Connection to \S+ port \d+ timed out$/u.test(line));
+	const dispatchTimeout = lines.some(line => /^ssh_dispatch_run_fatal: Connection to \S+ port \d+: (?:Connection|Operation) timed out$/u.test(line));
+	if (dispatchTimeout || (addressTimeout && reason !== "PRIVATE_MAIN_HANDSHAKE_TIMEOUT")) return "PRIVATE_MAIN_READ_UNKNOWN";
 	// With --exit-code, Git exits 2 when the named ref does not match.
-	if (failure.status === 2) return "PRIVATE_MAIN_REF_MISSING";
-	if (failure.status !== 128) return "PRIVATE_MAIN_READ_UNKNOWN";
-	const stderr = Buffer.isBuffer(failure.stderr) ? failure.stderr.toString("utf8") : "";
-	if (/^Host key verification failed\.?$/mu.test(stderr)) return "PRIVATE_MAIN_HOST_VERIFICATION_FAILED";
-	if (/^ssh: (?:Could not resolve hostname [^\r\n]+|connect to host \S+ port \d+: (?:Connection refused|Connection reset by peer|Connection timed out|Operation timed out|No route to host|Network is unreachable))$/mu.test(stderr))
-		return "PRIVATE_MAIN_CONNECTION_FAILED";
-	if (/^(?:\S+@\S+: Permission denied \([a-z,]+\)\.|ERROR: Repository not found\.|remote: The requested repository either does not exist or you do not have access\.)$/mu.test(stderr))
-		return "PRIVATE_MAIN_ACCESS_DENIED";
+	if (failure.status === 2 && reasons.length === 0) return "PRIVATE_MAIN_REF_MISSING";
+	if (failure.status === 128 && reason) return reason;
 	return "PRIVATE_MAIN_READ_UNKNOWN";
 }
 
@@ -332,7 +344,7 @@ function privateMain(work: string, { remote, gitEnv }: ReturnType<typeof private
 	try {
 		row = run("git", args, {
 			...gitEnv, LC_ALL: "C", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CEILING_DIRECTORIES: dirname(work), GIT_SSH_VARIANT: "ssh",
-			GIT_SSH_COMMAND: gitEnv.GIT_SSH_COMMAND + " -o GlobalKnownHostsFile=/dev/null",
+			GIT_SSH_COMMAND: gitEnv.GIT_SSH_COMMAND + " -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=30 -o ConnectionAttempts=1",
 		}, undefined, work).toString("utf8");
 	} catch (error) {
 		const reason = privateMainFailure(error);
