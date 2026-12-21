@@ -35,6 +35,22 @@ Codex 只用进程内目录、不向模型端点请求 `/models`。Owner 选择�
 Node 绝对路径（`--dev <path>`）；需要自动构建时另开
 `pnpm build --watch`。Worker 同样在创建 Workload 前拒绝上述 loader 环境或 Secret 名称。
 
+### p3 Paseo stdio 候选入口
+
+在已获准的四款 p3 新会话中，Host 用 `/opt/paseo/stdio/p3-launch.mjs` 的
+`preparePaseoP3StdioLaunch` 在独占的 Session Pod 挂载中准备 `/run/paseo-stdio/p3.sock`，
+就绪后用 `paseoP3StdioDeclaration()` 在同一固定 Paseo SDK 会话中声明唯一服务。
+镜像内的固定启动命令清空进程环境、固定 cwd，再进入只转发字节的 relay。Host 以实际运行
+布局、当前原许可及原控制连接管理一次接入，收到 `{ instance, stream }` 后继续核验同一会话、
+执行、调用与原操作。业务凭据和授权由 Host 的原客户端处理。撤回、失联或 p3 字节通道
+任一方向到达 EOF 时，结束本次接入及 relay。等待返回的 `closed` 后再按新的原许可准备新一轮。
+
+Codex 与 Claude 使用 SDK 的精确工具 `toolPolicy`。Pi 用 `paseoP3PiToolEnvironment()` 将 Host 批准的别名
+作为同一 SDK 会话的 `env` 传给固定选择扩展。OpenCode 的原生配置只开放 Host 精确批准的工具并逐次申请许可，
+SDK 会话逐项拒绝内置工具。原强证明入口和独立反例按规格单独记录。
+正式镜像逐模板复验固定发行版、目录、真实工具帧、应答及撤回。
+[工程 Spec §13.5.4](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
+
 ## 自动发布
 
 `Publish images` 的 tag push、smoke dispatch 和 full release dispatch 发布以下五个镜像到
