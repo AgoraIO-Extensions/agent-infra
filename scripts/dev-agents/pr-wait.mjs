@@ -97,7 +97,11 @@ function matchingEntry(state, target) {
 			previous.workflow !== target.workflow
 		)
 			continue;
-		if (target.request && row.observation?.commentId === target.request)
+		if (
+			target.request &&
+			row.requestedAt &&
+			row.observation?.commentId === target.request
+		)
 			return [candidateKey, row];
 		if (
 			target.runId &&
@@ -458,7 +462,7 @@ function retireHandledRow(state, row) {
 	if (terminal(previous?.state) && !sameResult(previous)) return false;
 	row.claimPeriod = fact.claimPeriod;
 	row.binding = { runId: fact.runId, attempt: fact.attempt };
-	if (row.target.request && requestedAt) row.requestedAt = requestedAt;
+	if (fact.request && requestedAt) row.requestedAt = requestedAt;
 	row.observation = observation;
 	row.due = null;
 	if (row.read) row.retiredRead = row.read.id;
@@ -499,6 +503,63 @@ export function renderPrFinding(finding, parts) {
 	};
 }
 
+// A newer current check must not replace an older unread terminal fact.
+// Preserve its original scope, so a later confirmation removes only its own
+// Issue/head/claim/run/attempt/result even when a notice contains both.
+export const isCheckPart = (part) =>
+	Boolean(part.check || part.kind.startsWith("checks:"));
+
+export function mergePrFinding(previous, next) {
+	const prior = previous?.prFinding;
+	const current = next.prFinding;
+	if (!previous || !current) return { notice: next };
+	if (
+		prior &&
+		prior.scope.issue === current.scope.issue &&
+		prior.scope.pr === current.scope.pr
+	) {
+		const currentKinds = new Set(current.parts.map((part) => part.kind));
+		const retained = prior.parts
+			.filter((part) => isCheckPart(part) && !currentKinds.has(part.kind))
+			.map((part) => ({ ...part, scope: part.scope ?? prior.scope }));
+		return {
+			notice: retained.length
+				? renderPrFinding(next, [...retained, ...current.parts])
+				: next,
+		};
+	}
+	// Older unstructured check notices carry no proof for a later receipt.
+	// Keep them intact instead of interpreting their text or same key as proof.
+	if (
+		prior?.parts.some(isCheckPart) ||
+		previous.state.split(",").some((kind) => kind.startsWith("checks:"))
+	) {
+		const issue = previous.issues?.[0];
+		const id = createHash("sha256")
+			.update(
+				JSON.stringify([
+					previous.key,
+					previous.revision,
+					previous.at,
+					previous.text,
+				]),
+			)
+			.digest("hex")
+			.slice(0, 20);
+		return {
+			notice: next,
+			retained: [
+				{
+					...previous,
+					key: `notify|pr-history|#${issue}|${id}`,
+					state: "notify",
+				},
+			],
+		};
+	}
+	return { notice: next };
+}
+
 function handledCheck(state, scope, check) {
 	return (
 		check?.runId &&
@@ -531,16 +592,16 @@ function withoutHandled(state, notice, claim) {
 	)
 		return null;
 	const structured = notice.prFinding;
-	if (
-		!structured ||
-		structured.scope.issue !== claim.issue ||
-		structured.scope.claimPeriod !== claim.claimPeriod ||
-		structured.scope.stamp !== ownershipStamp(claim)
-	)
-		return notice;
-	const parts = structured.parts.filter(
-		(part) => !handledCheck(state, structured.scope, part.check),
-	);
+	if (!structured) return notice;
+	const parts = structured.parts.filter((part) => {
+		const scope = part.scope ?? structured.scope;
+		return (
+			scope.issue !== claim.issue ||
+			scope.claimPeriod !== claim.claimPeriod ||
+			scope.stamp !== ownershipStamp(claim) ||
+			!handledCheck(state, scope, part.check)
+		);
+	});
 	return parts.length === structured.parts.length
 		? notice
 		: renderPrFinding(notice, parts);
@@ -615,6 +676,42 @@ async function readJobs(runId, attempt, read) {
 	return [];
 }
 
+function sameRequestScope(row, target, stamp) {
+	return (
+		row.stamp === stamp &&
+		row.target.issue === target.issue &&
+		row.target.pr === target.pr &&
+		row.target.head === target.head &&
+		row.target.workflow === target.workflow
+	);
+}
+
+function requestBinding(state, target, stamp, request, runId) {
+	return Object.values(state.targets).find(
+		(row) =>
+			sameRequestScope(row, target, stamp) &&
+			row.requestedAt &&
+			(row.target.request ?? row.observation?.commentId) === request &&
+			row.binding?.runId === runId,
+	);
+}
+
+function commentAttempt(state, target, stamp, row) {
+	if (row?.stamp !== stamp || !row.binding || !row.requestedAt) return null;
+	const candidates = Object.values(state.targets).filter(
+		(candidate) =>
+			sameRequestScope(candidate, target, stamp) &&
+			candidate.observation?.commentId === target.request &&
+			candidate.binding?.runId === row.binding.runId &&
+			candidate.binding.attempt === candidate.observation.attempt,
+	);
+	return candidates.reduce(
+		(latest, candidate) =>
+			candidate.binding.attempt > latest.attempt ? candidate.binding : latest,
+		row.binding,
+	);
+}
+
 async function acknowledge(
 	target,
 	conclusion,
@@ -633,8 +730,11 @@ async function acknowledge(
 	if (!CONCLUSIONS.has(conclusion))
 		throw new Error("必须明确给出已处理的原生运行结果");
 	const get = (path, flags) => readForWait(path, flags, { dir, clock, read });
-	const [, row] = matchingEntry(readState(dir), target);
-	const binding = target.runId ? target : row?.stamp === stamp && row.binding;
+	const stateBefore = readState(dir);
+	const [, row] = matchingEntry(stateBefore, target);
+	const binding = target.runId
+		? target
+		: commentAttempt(stateBefore, target, stamp, row);
 	if (!binding?.runId) throw new Error("评论请求尚无已绑定的运行");
 	const run = await get(`${API}/actions/runs/${binding.runId}`, {
 		fresh: true,
@@ -643,32 +743,52 @@ async function acknowledge(
 		throw new Error(`GitHub 读取已停止：${run.githubError}`);
 	const observed = observation(run, target, binding);
 	if (
+		run?.event === "pull_request_target" &&
+		run.head_sha !== target.head &&
+		!(
+			target.workflow === "review" &&
+			run.display_title?.endsWith(` | head:${target.head}`)
+		)
+	)
+		throw new Error("运行没有固定到目标 head 的提交证据");
+	if (
 		observed.state !== "completed" ||
 		observed.runId !== binding.runId ||
 		observed.attempt !== binding.attempt ||
 		observed.conclusion !== conclusion
 	)
 		throw new Error("原生运行身份、尝试或结果不匹配");
+	let verifiedRequest;
 	if (run.event === "issue_comment") {
-		// A default branch run never establishes what PR head was requested.
-		// Only the original, verified request binding may be acknowledged.
-		if (
-			!observed.commentId ||
-			row?.stamp !== stamp ||
-			row.target.issue !== target.issue ||
-			row.target.request !== observed.commentId ||
-			!row.requestedAt ||
-			row.binding?.runId !== observed.runId ||
-			row.binding?.attempt !== observed.attempt
-		)
-			throw new Error("评论请求没有匹配的已核实绑定");
-		const conflicting = Object.values(readState(dir).targets).some(
-			(candidate) =>
-				candidate.target.pr === target.pr &&
-				candidate.target.request === observed.commentId &&
-				(candidate.target.issue !== target.issue ||
-					candidate.target.head !== target.head),
+		// The default-branch SHA does not establish the requested PR head.
+		// An explicit rerun shares the verified request of its original run,
+		// but the receipt always names the selected, current native attempt.
+		const currentState = readState(dir);
+		verifiedRequest = requestBinding(
+			currentState,
+			target,
+			stamp,
+			observed.commentId,
+			observed.runId,
 		);
+		if (!observed.commentId || !verifiedRequest)
+			throw new Error("评论请求没有匹配的已核实绑定");
+		const conflicting =
+			Object.values(currentState.targets).some(
+				(candidate) =>
+					candidate.target.pr === target.pr &&
+					(candidate.target.request ??
+						(candidate.requestedAt && candidate.observation?.commentId)) ===
+						observed.commentId &&
+					(candidate.target.issue !== target.issue ||
+						candidate.target.head !== target.head),
+			) ||
+			Object.values(currentState.handled ?? {}).some(
+				({ fact }) =>
+					fact.pr === target.pr &&
+					fact.request === observed.commentId &&
+					(fact.issue !== target.issue || fact.head !== target.head),
+			);
 		if (conflicting) throw new Error("评论请求存在不同目标绑定");
 		const comment = await get(`${API}/issues/comments/${observed.commentId}`, {
 			fresh: true,
@@ -676,7 +796,12 @@ async function acknowledge(
 		if (comment?.unavailable)
 			throw new Error(`GitHub 读取已停止：${comment.githubError}`);
 		if (
-			!validReviewComment(comment, { ...target, request: observed.commentId })
+			!validReviewComment(comment, {
+				...target,
+				request: observed.commentId,
+			}) ||
+			new Date(Date.parse(comment.created_at)).toISOString() !==
+				verifiedRequest.requestedAt
 		)
 			throw new Error("评论请求身份不匹配");
 	}
@@ -745,12 +870,15 @@ async function acknowledge(
 			state.handled[id] = {
 				fact,
 				observation: observed,
-				...(row?.requestedAt ? { requestedAt: row.requestedAt } : {}),
+				...(verifiedRequest?.requestedAt
+					? { requestedAt: verifiedRequest.requestedAt }
+					: {}),
 				jobs: [...verifiedJobs.values()],
 				workflowId: observed.workflowId ?? previous?.workflowId,
 			};
-			for (const row of Object.values(state.targets))
-				retireHandledRow(state, row);
+			for (const wait of Object.values(state.targets))
+				if (sameRequestScope(wait, target, stamp))
+					retireHandledRow(state, wait);
 			for (const [key, receipt] of Object.entries(state.handled))
 				if (
 					ownershipStamp(owner(receipt.fact.issue, { dir })) !==
@@ -1349,18 +1477,16 @@ function coveredByCheckNotice({ fact, observation, notices }) {
 	if (fact?.workflow !== "ci") return false;
 	return notices.some((notice) => {
 		const structured = notice.prFinding;
-		return (
-			sameScope(structured?.scope, fact) &&
-			structured.parts.some(
-				({ check }) =>
-					check?.name === "PR Gate" &&
-					check?.runId === fact.runId &&
-					check.attempt === fact.attempt &&
-					check.conclusion === fact.conclusion &&
-					check.checkId &&
-					check.workflowId &&
-					check.workflowId === observation.workflowId,
-			)
+		return structured?.parts.some(
+			(part) =>
+				sameScope(part.scope ?? structured.scope, fact) &&
+				part.check?.name === "PR Gate" &&
+				part.check?.runId === fact.runId &&
+				part.check.attempt === fact.attempt &&
+				part.check.conclusion === fact.conclusion &&
+				part.check.checkId &&
+				part.check.workflowId &&
+				part.check.workflowId === observation.workflowId,
 		);
 	});
 }
@@ -1513,7 +1639,12 @@ function publishWaitNotice({ dir, now, target, key, claim, pullsReadAt }) {
 				...(fact ? { prResult: fact } : {}),
 				wake: true,
 			};
-			addNotice(item.session, item, { dir, now });
+			const notice = addNotice(item.session, item, {
+				dir,
+				now,
+				returnNotice: true,
+			});
+			item.trigger = { key: notice.key, revision: notice.revision };
 			if (headChange) {
 				for (const [issue, record] of Object.entries(state.headNotices))
 					if (ownershipStamp(owners[issue]) !== record.stamp)

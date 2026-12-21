@@ -46,7 +46,10 @@ import {
 } from "./pr-blockers.mjs";
 import {
 	githubReadError,
+	isCheckPart,
+	mergePrFinding,
 	patrolPrWaits,
+	renderPrFinding,
 	withPrFactDelivery,
 } from "./pr-wait.mjs";
 import {
@@ -96,6 +99,7 @@ import {
 	reconcileOwners,
 	resolutionFact,
 	retryScopedHandoffs,
+	rewriteNotices,
 	scopedDeliveryNotice,
 	sessionBlocked,
 	sessionInTurn,
@@ -415,35 +419,18 @@ function pullFinding(
 		status === "idle"
 			? [`负责会话 ${session} 已 ${LEASE_HOURS} 小时以上没有回合（租约过期）`]
 			: [];
-	const structured = problems.some((item) => item.check)
-		? { scope, subject, suffix, parts: problems }
-		: null;
-	return {
-		key: `pr-${pull.number}`,
-		...(structured ? { prFinding: structured } : {}),
-		state: problems
-			.map((item) => item.kind)
-			.sort()
-			.join(","),
-		text: line(
-			`PR #${pull.number}（${pull.title}）${pull.url}`,
-			[
-				...problems.map((item) => item.text),
-				...(status === "idle"
-					? [
-							`负责会话 ${session} 已 ${LEASE_HOURS} 小时以上没有回合（租约过期）`,
-						]
-					: []),
-			],
-			problems.map((item) => item.next),
-		),
-		sessions: ["active", "idle"].includes(status) ? [session] : [],
-		issues: issue ? [issue] : [],
-		// A stopped owner is woken for a review that is due and for a check
-		// result it has not seen.
-		wake: reviewDue || checksDone || problems.some((item) => item.check),
-		human: false,
-	};
+	return renderPrFinding(
+		{
+			key: `pr-${pull.number}`,
+			prFinding: { scope, subject, suffix, parts: problems },
+			sessions: ["active", "idle"].includes(status) ? [session] : [],
+			issues: issue ? [issue] : [],
+			// A stopped owner is woken for actionable review and check results.
+			wake: reviewDue || checksDone || problems.some((item) => item.check),
+			human: false,
+		},
+		problems,
+	);
 }
 
 // registrarSessions() is who hears about a failing deploy chain: the session
@@ -1620,7 +1607,7 @@ export function mergedPullState(scan, diagnosis) {
 // deliver() that still hold. A session that cannot read keeps its notices for
 // whoever takes its Issues over.
 export function deliver(
-	{ findings, evaluated, unsettled = [], kept = [] },
+	{ findings, evaluated, unsettled = [], kept = [], openPulls },
 	{
 		dir = stateDir(),
 		now = new Date(),
@@ -1653,7 +1640,11 @@ export function deliver(
 		for (const session of finding.sessions ?? []) {
 			const id = `${session}|${finding.key}`;
 			seen.add(id);
-			if (!finding.prFinding && sent[id] === finding.state) continue;
+			if (
+				!finding.prFinding?.parts.some((part) => part.check) &&
+				sent[id] === finding.state
+			)
+				continue;
 			if (dryRun && finding.prFinding && sent[id] === finding.state) continue;
 			notices.push({ session, finding, id });
 		}
@@ -1706,16 +1697,40 @@ export function deliver(
 	const scopes = new Set(evaluated);
 	const unsettledKeys = new Set(unsettled);
 	const owners = readOwners({ dir });
+	const retainedFindings = new Set();
 	const gone = (session) => (item) =>
 		!String(item.key).includes("|") &&
 		pendingScopedHandoff(item, session, owners, now).length === 0 &&
 		!holds.has(`${session}|${item.key}`) &&
+		!retainedFindings.has(`${session}|${item.key}`) &&
 		scopes.has(scopeOf(item.key)) &&
 		!unsettledKeys.has(item.key);
 	const withdrawErrors = [];
 	for (const session of noticeSessions({ dir })) {
 		if (!reads(session)) continue;
 		try {
+			// A pending rerun may remove the current finding. Its earlier unread
+			// terminal check results still belong to the same responsible session.
+			if (openPulls) {
+				const retain = (notice) => {
+					const structured = notice.prFinding;
+					if (
+						!structured ||
+						!gone(session)(notice) ||
+						!openPulls.has(structured.scope.pr) ||
+						owners[structured.scope.issue]?.session !== session
+					)
+						return notice;
+					const parts = structured.parts.filter(isCheckPart);
+					if (!parts.length) return notice;
+					retainedFindings.add(`${session}|${notice.key}`);
+					return parts.length === structured.parts.length
+						? notice
+						: renderPrFinding(notice, parts);
+				};
+				if (dryRun) peekNotices(session, { dir, now }).forEach(retain);
+				else rewriteNotices(session, retain, { dir });
+			}
 			const dropped = dryRun
 				? peekNotices(session, { dir, now }).filter(gone(session))
 				: dropNotices(session, gone(session), { dir, now });
@@ -1734,12 +1749,16 @@ export function deliver(
 		try {
 			const write = (finding) => {
 				if (!finding) return false;
-				if (finding.prFinding) {
-					const previous = new Set(String(sent[item.id] ?? "").split(","));
-					if (finding.prFinding.parts.every((part) => previous.has(part.kind)))
-						return false;
-				}
-				addNotice(
+				const previous = new Set(String(sent[item.id] ?? "").split(","));
+				const parts = finding.prFinding?.parts.filter(
+					(part) => !previous.has(part.kind),
+				);
+				if (
+					finding.prFinding?.parts.some((part) => part.check) &&
+					!parts.length
+				)
+					return false;
+				const notice = addNotice(
 					item.session,
 					{
 						key: finding.key,
@@ -1748,19 +1767,32 @@ export function deliver(
 						issues: finding.issues,
 						prFinding: finding.prFinding,
 					},
-					{ dir, now },
+					{
+						dir,
+						now,
+						...(finding.prFinding ? { mergeUnread: mergePrFinding } : {}),
+						returnNotice: true,
+					},
 				);
-				return finding.state;
+				return {
+					state: finding.state,
+					trigger: {
+						key: notice.key,
+						revision: notice.revision,
+						...(parts?.length ? { parts: parts.map((part) => part.kind) } : {}),
+					},
+				};
 			};
 			const written = item.finding.prFinding
 				? withPrFactDelivery(dir, item.session, item.finding, write)
 				: write(item.finding);
 			if (written) {
-				sent[item.id] = written;
+				sent[item.id] = written.state;
 				result.written.push({
 					session: item.session,
 					key: item.finding.key,
 					wake: item.finding.wake === true,
+					trigger: written.trigger,
 				});
 			} else
 				result.notices = result.notices.filter(
@@ -1777,7 +1809,12 @@ export function deliver(
 	const pending = new Set(unsettled);
 	const disappeared = (id) => {
 		const key = id.slice(id.indexOf("|") + 1);
-		return !seen.has(id) && done.has(scopeOf(key)) && !pending.has(key);
+		return (
+			!seen.has(id) &&
+			!retainedFindings.has(id) &&
+			done.has(scopeOf(key)) &&
+			!pending.has(key)
+		);
 	};
 	for (const id of Object.keys(occurred)) {
 		if (!disappeared(id)) continue;
@@ -4051,7 +4088,13 @@ export async function patrol({
 			enabled: wakeSessions,
 		});
 		const delivery = deliver(
-			{ ...outcome, kept: [...timed.live, ...reviews.live] },
+			{
+				...outcome,
+				kept: [...timed.live, ...reviews.live],
+				openPulls: snapshot.pulls
+					? new Set(snapshot.pulls.map((pull) => pull.number))
+					: null,
+			},
 			{
 				dir,
 				now,
@@ -4080,7 +4123,7 @@ export async function patrol({
 		}
 		const queuedWakes = new Map();
 		const wakeErrors = [];
-		const wakeUp = (session) => {
+		const wakeUp = (session, triggers) => {
 			let unread = 1;
 			try {
 				unread = peekNotices(session, { dir, now }).length;
@@ -4104,6 +4147,7 @@ export async function patrol({
 				inTurn,
 				unread,
 				requireUnread: true,
+				triggers,
 				rollout: path,
 				orca,
 			});
@@ -4126,17 +4170,23 @@ export async function patrol({
 			resolutionOwners,
 			personReviews: timed.personReviews,
 		});
-		const toWake = new Set(prWaitNotices.map(({ session }) => session));
+		const toWake = new Map();
+		const addWake = (session, trigger) => {
+			const triggers = toWake.get(session) ?? [];
+			triggers.push(trigger);
+			toWake.set(session, triggers);
+		};
+		for (const item of prWaitNotices) addWake(item.session, item.trigger);
 		for (const item of timedWrites.woken) {
 			if (
 				!item.notice.startsWith("resolved-") ||
 				currentResolutionIssues(item, resolutionOwners, readOwners({ dir }))
 					.length
 			)
-				toWake.add(item.session);
+				addWake(item.session, { key: item.notice });
 		}
 		for (const item of delivery.written ?? [])
-			if (item.wake) toWake.add(item.session);
+			if (item.wake) addWake(item.session, item.trigger);
 		const reminders = [];
 		const reminderSessions = new Set();
 		for (const item of reviews.due) {
@@ -4186,7 +4236,7 @@ export async function patrol({
 		// run lists the Codex owners it would wake: live, not in a turn and with
 		// no wake-up already in the queue.
 		if (wakeSessions && !dryRun) {
-			for (const session of toWake) wakeUp(session);
+			for (const [session, triggers] of toWake) wakeUp(session, triggers);
 			for (const session of reminderSessions)
 				if (
 					!toWake.has(session) &&
@@ -4195,7 +4245,12 @@ export async function patrol({
 						(notice) => notice.state === "event-reminder",
 					)
 				)
-					wakeUp(session);
+					wakeUp(
+						session,
+						reminders
+							.filter((item) => item.session === session)
+							.map(({ key }) => ({ key })),
+					);
 		}
 		if (wakeSessions && dryRun)
 			for (const { session, wake: wakes } of notices)

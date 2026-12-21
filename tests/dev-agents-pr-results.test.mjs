@@ -604,3 +604,173 @@ test("a retired run still invalidates its old head once", async (t) => {
 	assert.equal(h.notices(OWNER).length, 1);
 	assert.equal(h.wakes(OWNER).length, 1);
 });
+
+for (const workflow of ["gate", "review"]) {
+	test(`mutable PR association cannot confirm a ${workflow} run for a different head`, async (t) => {
+		const { call, native } = fixture(t);
+		Object.assign(native, {
+			path:
+				workflow === "gate"
+					? ".github/workflows/pr-gates.yml"
+					: ".github/workflows/pr-agent-review.yml",
+			event: "pull_request_target",
+			head_sha: "b".repeat(40),
+			display_title:
+				workflow === "gate"
+					? "PR #43 | pr-gates | opened"
+					: "PR #43 | pr-agent-review | opened",
+			pull_requests: [{ number: 43, head: { sha: HEAD } }],
+		});
+		await assert.rejects(
+			call(["--handled", "failure"], {}, "run:123:1", workflow),
+			/提交证据/,
+		);
+		native.head_sha = HEAD;
+		assert.equal(
+			(await call(["--handled", "failure"], {}, "run:123:1", workflow)).head,
+			HEAD,
+		);
+	});
+}
+
+test("run-first comment binding and comment reruns can confirm either explicit attempt without losing the other receipt", async (t) => {
+	const { h, call, native, get, pull } = fixture(t);
+	const comment = {
+		id: 777,
+		issue_url: `${API}/issues/43`,
+		body: "/review",
+		author_association: "MEMBER",
+		user: { type: "User" },
+		created_at: at(BASE).toISOString(),
+	};
+	Object.assign(native, {
+		id: 190,
+		path: ".github/workflows/pr-agent-review.yml",
+		event: "issue_comment",
+		head_sha: "b".repeat(40),
+		display_title: "PR #43 | pr-agent-review | created | comment:777",
+	});
+	const read = async (path, flags) => {
+		if (path.endsWith("/issues/comments/777")) return comment;
+		if (path.includes("/workflows/"))
+			return { total_count: 1, workflow_runs: [native] };
+		return get(path, flags);
+	};
+	const on = (flags, selection) => call(flags, { read }, selection, "review");
+	await on([], "run:190:1");
+	await on([], "comment:777");
+	assert.equal((await on(["--handled", "failure"], "run:190:1")).attempt, 1);
+	native.run_attempt = 2;
+	await on([], "run:190:2");
+	assert.equal((await on(["--handled", "failure"], "comment:777")).attempt, 2);
+	assert.equal((await on(["--handled", "failure"], "run:190:2")).attempt, 2);
+	assert.equal((await on([], "run:190:1")).attempt, 1);
+	assert.equal((await on([], "run:190:2")).attempt, 2);
+	pull.requiredChecks = "pending";
+	await h.round(at(BASE + 1000));
+	assert.deepEqual(h.notices(OWNER), []);
+	assert.equal(h.wakes(OWNER).length, 0);
+});
+
+test("consecutive uncollected required-check attempts survive independent confirmation", async (t) => {
+	const { h, call, native, pull, check } = fixture(t);
+	await h.round(at(BASE + 1000));
+	assert.match(h.notices(OWNER)[0].text, /failure.*attempt 1/);
+	pull.requiredChecks = "pending";
+	await h.round(at(BASE + 1200));
+	assert.match(h.notices(OWNER)[0].text, /failure.*attempt 1/);
+	pull.requiredChecks = "failed";
+	native.run_attempt = 2;
+	native.conclusion = "cancelled";
+	pull.checkResults = [check({ checkId: 1002 })];
+	pull.checksFinishedAt = at(BASE + 1500).toISOString();
+	await h.round(at(BASE + 2000));
+	const text = h
+		.notices(OWNER)
+		.map((notice) => notice.text)
+		.join("\n");
+	assert.match(text, /failure.*attempt 1/);
+	assert.match(text, /cancelled.*attempt 2/);
+	await call(["--handled", "cancelled"]);
+	const remaining = h
+		.notices(OWNER)
+		.map((notice) => notice.text)
+		.join("\n");
+	assert.match(remaining, /failure.*attempt 1/);
+	assert.doesNotMatch(remaining, /cancelled.*attempt 2/);
+});
+
+for (const scenario of ["old-other", "new-independent", "old-same-pr"]) {
+	test(`confirmation after publication wakes only a remaining trigger from this round (${scenario})`, async (t) => {
+		const { h, native, world, pull, check } = fixture(t);
+		addNotice(
+			OWNER,
+			{
+				key: "notify|other|#42|old",
+				state: "notify",
+				text: "unrelated old unread",
+				issues: [42],
+			},
+			{ dir: h.dir, now: at(BASE) },
+		);
+		if (scenario === "new-independent")
+			pull.checkResults.push(
+				check({
+					name: "independent new failure",
+					runId: 124,
+					workflowId: 999,
+					checkId: 1002,
+				}),
+			);
+		if (scenario === "old-same-pr") {
+			await h.round(at(BASE + 500));
+			assert.equal(h.wakes(OWNER).length, 1);
+			h.codex.queued.length = 0;
+			native.run_attempt = 2;
+			native.conclusion = "cancelled";
+			pull.checkResults = [check({ checkId: 1003 })];
+		}
+		const proof = issueClaims(new Map([[42, world.issues[42]]])).get(42);
+		const job = {
+			check_run_url: `${API}/check-runs/${pull.checkResults[0].checkId}`,
+			run_id: native.id,
+			run_attempt: native.run_attempt,
+			status: "completed",
+			conclusion: native.conclusion,
+			name: "PR Gate",
+		};
+		const script = `import { main } from "./scripts/dev-agents/pr-wait.mjs";\nawait main([42,43,${JSON.stringify(HEAD)},"ci",${JSON.stringify(`run:${native.id}:${native.run_attempt}`)},"--handled",${JSON.stringify(native.conclusion)}], {dir: ${JSON.stringify(h.dir)}, session: ${JSON.stringify(OWNER)},\nreadClaim: async()=>(${JSON.stringify(proof)}), read: async(path)=> {\nif(path.endsWith("/actions/runs/123")) return ${JSON.stringify(native)};\nif(path.includes("/attempts/${native.run_attempt}/jobs")) return {total_count:1,jobs:[${JSON.stringify(job)}]};\nif(path.endsWith("/pulls/43")) return {number:43,state:"open",body:"Refs #42",head:{sha:${JSON.stringify(HEAD)}}};\nthrow Error("unexpected read");}});`;
+		let confirmed = false;
+		h.codex.inTurn = () => {
+			if (
+				!confirmed &&
+				h
+					.notices(OWNER)
+					.some((notice) =>
+						notice.text.includes(`attempt ${native.run_attempt}`),
+					)
+			) {
+				confirmed = true;
+				execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+					env: h.env,
+					encoding: "utf8",
+				});
+			}
+			return false;
+		};
+		await h.round(at(BASE + 1000));
+		assert.ok(confirmed);
+		const text = h
+			.notices(OWNER)
+			.map((notice) => notice.text)
+			.join("\n");
+		assert.match(text, /unrelated old unread/);
+		if (scenario === "old-same-pr") {
+			assert.match(text, /failure.*attempt 1/);
+			assert.doesNotMatch(text, /cancelled.*attempt 2/);
+		} else assert.doesNotMatch(text, /PR Gate/);
+		if (scenario === "new-independent")
+			assert.match(text, /independent new failure/);
+		assert.equal(h.wakes(OWNER).length, scenario === "new-independent" ? 1 : 0);
+	});
+}

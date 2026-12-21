@@ -466,7 +466,11 @@ test("a PR's required checks that end after the owner's last hook event tell it 
 		});
 		await run.round(at(30));
 		const passed = run.notices(OWNER).at(-1);
-		assert.equal(passed.state, `checks:${next}:passed`);
+		assert.deepEqual(
+			passed.state.split(",").sort(),
+			[`checks:${head}:failed`, `checks:${next}:passed`].sort(),
+		);
+		assert.match(passed.text, /必需检查 PR Gate 在 .* 未通过/);
 		assert.match(passed.text, /必需检查（PR Gate）在 .* 通过/);
 	} finally {
 		run.close();
