@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { composeAppChart, dispatchSha, loadAppSourceModule, loadAppSourceScripts, requireAppSourceChart } from "./app-executor.ts";
+import { resolveProductionPreflightSource } from "./production-preflight-source.ts";
 import { exportSnapshot, pack, parseStatus, preflightCapacityInputSha256, profileKey, readMountedInputs, restore, snapshotAdoptionKeys, unpack, type ResultSnapshot } from "./preflight-results.ts";
 import { createPreflightAttemptStore, measurementAttemptLimit, measurementTupleKey, preflightResultByteLimit, productionMeasurementAuthorizationRevision, type MeasurementTuple, type RecoveryPreflightStore } from "./preflight-attempts.ts";
 import { readRecoveryPreflightStore, recoveryResultPatch, verifyPreparedRecoveryResults, verifyRecoveryMeasurementChanges, verifyRecoveryResultCommit } from "./production-baseline-preflight.ts";
@@ -593,6 +594,7 @@ type Context = {
 	selectedProductionRenderer?: boolean;
 	selectedProductionConsumer?: string;
 	productionDispatch?: ReturnType<typeof readProductionDispatch>;
+	productionKubeconfig?: { path: string; identity: ReturnType<typeof productionActionFile> };
 	productionRenderInputs?: { fixed: string; measured: string; materializedFixed?: string; overlays: Map<string, string> };
 	// null: the deployment repository supplies this release's bindings.
 	imageBindings?: NonNullable<Receipt["imageBindings"]> | null;
@@ -617,6 +619,7 @@ type Context = {
 	appDerivesPublication?: boolean;
 	executorYamlPrepared?: boolean;
 	executorRootDependenciesPrepared?: boolean;
+	registryDependencies: { prepared: boolean };
 };
 
 // The cursor is shared by command contexts that supply their own environment.
@@ -634,12 +637,16 @@ function recordStageFailure(context: Context) {
 /** Runs a command with its stderr in the private log; stdout is returned, never printed. */
 function capture(context: Context, command: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string; input?: string; secret?: boolean; maxBuffer?: number; timeout?: number; step?: StageName } = {}): string {
 	if (options.step) startStage(context, options.step);
+	const env = options.env ?? context.env;
+	const usesBoundKubeconfig = context.productionKubeconfig && (command === "kubectl" || command === "helm");
+	if (usesBoundKubeconfig) confirmProductionKubeconfig(context, env);
 	appendFileSync(context.log, `\n$ ${command} ${args[0] ?? ""}\n`);
 	const started = Date.now();
 	const result = spawnSync(command, args, {
-		env: options.env ?? context.env, cwd: options.cwd, input: options.input, encoding: "utf8", timeout: options.timeout, maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
+		env, cwd: options.cwd, input: options.input, encoding: "utf8", timeout: options.timeout, maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
 		stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 	});
+	if (usesBoundKubeconfig) confirmProductionKubeconfig(context, env);
 	if (!options.secret) appendFileSync(context.log, result.stderr ?? "");
 	if (result.status !== 0) {
 		// A failed deploy.sh step still lists its error codes; its raw output stays out of every log.
@@ -1816,7 +1823,10 @@ function resolveLogNamespace(context: Context): string {
 		if (state === logNamespace + "/production-deployer/deploy-executor-logs") {
 			if (!dedicated || capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]).trim() === "yes") return logNamespace;
 		}
-	} catch { /* Failed state reads also stop the run. */ }
+	} catch (error) {
+		if (error instanceof DeployError && error.code === "DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED") throw error;
+		// Failed state reads also stop the run.
+	}
 	throw new DeployError("DEPLOY_LOG_STORAGE_UNAVAILABLE", "restore the dedicated log installation before continuing");
 }
 
@@ -1925,6 +1935,8 @@ async function connect(context: Context): Promise<void> {
 		throw new DeployError("DEPLOY_IDENTITY_CHANGED", "executor identity differs from the plan; start a new run");
 	if (context.phase === "plan") output(context, "deploy_identity", identity);
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
+	if (ordinaryDeploy || context.inputs.command === "diff" || commandMeasuresProduction(context.inputs.command))
+		context.productionKubeconfig = { path: kubeconfigFile, identity: productionActionFile(kubeconfigFile, config) };
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
 	startStage(context, "log storage");
@@ -2638,8 +2650,9 @@ function stageSelectedProductionValues(context: Context, root: string, pending: 
 function renderSelectedProductionPreflight(context: Context, root: string, manifest: string): void {
 	const lane = context.lane!;
 	const chart = context.env.AGENT_INFRA_CHART_DIR!;
+	const kubeconfig = confirmProductionKubeconfig(context, context.env);
 	const kube = (...args: string[]) =>
-		capture(context, "kubectl", ["--kubeconfig", context.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=30s", ...args], { secret: true });
+		capture(context, "kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args], { secret: true });
 	const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
 	const installation = JSON.parse(readFileSync(join(root, ".secrets/prod/material/installation.json"), "utf8"));
 	const cluster = kube("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}").trim();
@@ -2675,11 +2688,19 @@ function renderSelectedProductionPreflight(context: Context, root: string, manif
 		const rendered = capture(context, "helm", ["template", lane.release, chart, ...target, ...values], { secret: true, step: "preflight-manifest" });
 		const registryManifest = join(staged.directory, "manifest.yaml");
 		writeFileSync(registryManifest, rendered, { mode: 0o600, flag: "wx" });
-		// Keep the existing Registry/retained-template gate on the same complete manifest.
-		capture(context, process.execPath, [join(root, "scripts/standard-template-registry-gate.mjs"), "prod", registryManifest,
-			context.env.AGENT_INFRA_KUBECONFIG!], { secret: true, step: "preflight-manifest" });
-		staged.confirm();
-		staged.validateSelection();
+		const identity = productionActionFile(registryManifest, rendered);
+		const started = Date.now();
+		const registry = productionRegistryAdmission(context, root, registryManifest, context.env, () => {
+			confirmProductionKubeconfig(context, context.env);
+			confirmProductionActionFile(registryManifest, identity);
+			staged.confirm();
+			staged.validateSelection();
+			requireSelectedProductionConsumer(context);
+		});
+		if (registry) {
+			recordStep(context, "preflight-manifest", 1, started, registry);
+			throw new DeployError("DEPLOY_COMMAND_FAILED", "the production template Registry admission failed");
+		}
 		if (context.evaluationInput) {
 			try { requireProductionEvaluationRender(context.evaluationInput, rendered, lane.helmHistoryNamespace); }
 			catch (error) { evaluationFailure(error); }
@@ -3747,6 +3768,73 @@ function requireProductionDispatchTool(context: Context, path: string) {
 	}
 }
 
+function requireProductionRegistryTool(context: Context, env: NodeJS.ProcessEnv) {
+	try {
+		const { file } = requireProductionDispatchTool(context, "deploy/ack/production-template-registry.ts");
+		const validator = requireProductionDispatchTool(context, "deploy/ack/standard-template-registry-preflight.ts").file;
+		if (resolveProductionPreflightSource(env) !== validator) throw productionDispatchChanged();
+		return file;
+	} catch {
+		throw productionDispatchChanged();
+	}
+}
+
+function productionRegistryAdmission(context: Context, root: string, manifest: string, commandEnv: NodeJS.ProcessEnv,
+	confirmRender: () => void): string | undefined {
+	confirmRender();
+	root = realpathSync(root);
+	const env = { ...commandEnv };
+	detachArtifactEnvironment(env);
+	delete env.NODE_OPTIONS;
+	delete env.NODE_PATH;
+	const kubeconfig = confirmProductionKubeconfig(context, env);
+	const data = ["standard-template-registry-gate.mjs", "deployment-release.mjs", "image-registry.mjs"].map(name => {
+		const relative = `agent-infra/scripts/${name}`;
+		const path = join(root, "scripts", name);
+		const contents = capture(context, "git", ["--no-replace-objects", "-C", context.helm,
+			"show", `${context.receipt.helmCommit}:${relative}`], { secret: true });
+		const stat = lstatSync(path, { bigint: true });
+		return { path, contents, stat };
+	});
+	const confirm = () => {
+		try {
+			if (root !== realpathSync(join(context.helm, "agent-infra")) ||
+				data.some(({ path, contents, stat }) => {
+					const current = lstatSync(path, { bigint: true });
+					return realpathSync(path) !== path || !current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino ||
+						current.ctimeNs !== stat.ctimeNs || !contents || !readFileSync(path).equals(Buffer.from(contents));
+				})) throw new Error();
+		} catch {
+			throw productionRenderInputsChanged();
+		}
+		const entry = requireProductionRegistryTool(context, env);
+		confirmRender();
+		return entry;
+	};
+	let entry = confirm();
+	if (!context.registryDependencies.prepared) {
+		const cwd = context.productionDispatch!.workspace.path;
+		const options = { cwd, env: { ...env, pnpm_config_registry: "https://registry.npmmirror.com" }, secret: true };
+		const contracts = ["--filter", "@agent-infra/contracts"];
+		capture(context, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", "agent-infra",
+			...contracts, "--filter", "@agent-infra/image-registry"], options);
+		capture(context, "pnpm", [...contracts, "run", "build"], options);
+		entry = confirm();
+		context.registryDependencies.prepared = true;
+	}
+	const result = spawnSync(process.execPath, [entry, "--deployment-root", root, "prod", manifest, kubeconfig], {
+		cwd: context.helm, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+	});
+	confirm();
+	try {
+		const receipt = JSON.parse(result.stdout ?? "");
+		if (!result.error && result.status === 0 && (receipt.status === "passed" || receipt.status === "skipped")) return;
+		if (receipt.status === "failed" && receipt.failureCode === "STANDARD_TEMPLATE_REGISTRY_BINDING_INVALID")
+			return receipt.failureCode;
+	} catch { /* Only the fixed admission result may enter a receipt. */ }
+	return "STANDARD_TEMPLATE_REGISTRY_INPUT_INVALID";
+}
+
 function preparePreflightVerification(context: Context, root: string, env: NodeJS.ProcessEnv,
 	command: "--verify-live" | "--verify-capacity-mount", manifest: string, ...options: string[]) {
 	const verifySource = () => {
@@ -3771,20 +3859,36 @@ function preparePreflightVerification(context: Context, root: string, env: NodeJ
 	return [file, "--deployment-root", root, "--env", "prod", command, "--rendered", manifest, ...options];
 }
 
-function productionActionFile(file: string) {
+function productionActionFile(file: string, expectedBytes?: string) {
 	try {
 		const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		try {
-			const entry = fstatSync(fd);
-			if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() || (entry.mode & 0o777) !== 0o600)
+			const entry = fstatSync(fd, { bigint: true });
+			if (!entry.isFile() || entry.nlink !== 1n || Number(entry.uid) !== process.getuid?.() || (entry.mode & 0o777n) !== 0o600n)
 				throw new Error();
-			return { dev: entry.dev, ino: entry.ino, digest: productionRenderSha(readFileSync(fd)) };
+			const bytes = readFileSync(fd);
+			const current = lstatSync(file, { bigint: true });
+			if (current.dev !== entry.dev || current.ino !== entry.ino || current.ctimeNs !== entry.ctimeNs ||
+				(expectedBytes !== undefined && !bytes.equals(Buffer.from(expectedBytes)))) throw new Error();
+			return { path: realpathSync(file), dev: entry.dev, ino: entry.ino, ctime: entry.ctimeNs, digest: productionRenderSha(bytes) };
 		} finally {
 			closeSync(fd);
 		}
 	} catch {
 		throw productionRenderInputsChanged();
 	}
+}
+
+function confirmProductionActionFile(file: string, expected: ReturnType<typeof productionActionFile>) {
+	if (!isDeepStrictEqual(productionActionFile(file), expected)) throw productionRenderInputsChanged();
+}
+
+function confirmProductionKubeconfig(context: Context, env: NodeJS.ProcessEnv): string {
+	const bound = context.productionKubeconfig;
+	if (!bound || env.KUBECONFIG !== bound.path || env.AGENT_INFRA_KUBECONFIG !== bound.path)
+		throw productionRenderInputsChanged();
+	confirmProductionActionFile(bound.path, bound.identity);
+	return bound.path;
 }
 
 /** Ordinary production commands using the selected and verified render inputs. */
@@ -3839,41 +3943,52 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				(((gate || write || preflight) && env.AGENT_INFRA_ORDINARY_READBACK_ENTRY) ||
 					((gate || context.inputs.command === "deploy") && env.AGENT_INFRA_NETWORK_MOUNTS_COMMAND)))
 				artifact = openArtifactEnvironment(context.work, context.artifactEnvironment);
+			const kubeconfig = confirmProductionKubeconfig(context, env);
+			const directory = lstatSync(temporary);
+			const renderFiles = new Map<string, ReturnType<typeof productionActionFile>>();
+			const stageRender = (name: string, rendered: string) => {
+				const path = join(temporary, name);
+				writeFileSync(path, rendered, { mode: 0o600, flag: "wx" });
+				renderFiles.set(path, productionActionFile(path, rendered));
+				return path;
+			};
+			const confirmRender = (commandEnv = env) => {
+				confirmProductionKubeconfig(context, commandEnv);
+				try {
+					const current = lstatSync(temporary);
+					if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
+						current.uid !== process.getuid?.() || (current.mode & 0o777) !== 0o700 ||
+						realpathSync(temporary) !== temporary || realpathSync(join(context.helm, "agent-infra")) !== root)
+						throw new Error();
+					for (const [file, identity] of renderFiles) confirmProductionActionFile(file, identity);
+				} catch {
+					throw productionRenderInputsChanged();
+				}
+			};
 			const run = (command: string, args: string[], display: "stdout" | "stderr" | "none" = "stderr",
 				options: { env?: NodeJS.ProcessEnv; artifact?: number; input?: string; timeout?: number } = {}) => {
+				confirmRender(options.env);
 				const result = spawnSync(command, args, {
 					cwd: context.helm, env: options.env ?? env, input: options.input, timeout: options.timeout, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
 					stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe", ...(options.artifact === undefined ? [] : [options.artifact])],
 				});
+				confirmRender(options.env);
 				const stdout = result.stdout ?? "";
 				const stderr = result.stderr ?? "";
 				if (display !== "none")
 					output += redactEvaluationOutput(context, (display === "stdout" ? stdout : "") + stderr);
 				return { status: result.error ? 1 : result.status ?? 1, stdout, stderr };
 			};
-			const kubeconfig = env.AGENT_INFRA_KUBECONFIG!;
 			const chart = env.AGENT_INFRA_CHART_DIR!;
-			const directory = lstatSync(temporary);
 			const actionFiles = new Map<string, ReturnType<typeof productionActionFile>>();
 			const sealActionFile = (file: string) => actionFiles.set(file, productionActionFile(file));
-			if (write || preflight) sealActionFile(kubeconfig);
 			if (write && env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE) sealActionFile(env.AGENT_INFRA_PREFLIGHT_ARCHIVE_FILE);
 			const confirmAction = () => {
 				const release = staged!.validateSelection();
 				staged!.confirm();
 				requireSelectedProductionConsumer(context);
-				try {
-					const current = lstatSync(temporary);
-					if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
-						current.uid !== process.getuid?.() || (current.mode & 0o777) !== 0o700 ||
-						realpathSync(temporary) !== temporary || realpathSync(join(context.helm, "agent-infra")) !== root ||
-						kubeconfig !== env.KUBECONFIG || kubeconfig !== join(context.work, "kubeconfig"))
-						throw new Error();
-					for (const [file, expected] of actionFiles)
-						if (!isDeepStrictEqual(productionActionFile(file), expected)) throw new Error();
-				} catch {
-					throw productionRenderInputsChanged();
-				}
+				confirmRender();
+				for (const [file, expected] of actionFiles) confirmProductionActionFile(file, expected);
 				return release;
 			};
 			const environmentFile = join(root, "values-prod.yaml");
@@ -3926,14 +4041,13 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					try { return JSON.parse(readFileSync(join(chart, "values.schema.json"), "utf8")).properties?.workloadNamespace?.type === "string"; }
 					catch { return false; }
 				},
-				stageManifest: rendered => {
-					const manifest = join(temporary, "rendered.yaml");
-					writeFileSync(manifest, rendered, { mode: 0o600, flag: "wx" });
-					if (write || preflight) sealActionFile(manifest);
-					return manifest;
-				},
+				stageManifest: rendered => stageRender("rendered.yaml", rendered),
 				checkPlacement: manifest => script("template-placement.mjs", manifest, lane.namespace),
-				checkStandardTemplateRegistry: manifest => script("standard-template-registry-gate.mjs", "prod", manifest, kubeconfig),
+				checkStandardTemplateRegistry: manifest => {
+					const failure = productionRegistryAdmission(context, root, manifest, env, confirmAction);
+					if (failure) output += `\n${failure}\n`;
+					return !failure;
+				},
 				checkImageRegistry: manifest => {
 					const passed = script("image-registry.mjs", "--env", "prod", "--rendered", manifest, "--output", imageCheck);
 					if (!write) return passed;
@@ -3976,11 +4090,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					const publication = plan.stdout.replace(/\n+$/u, "");
 					return publication === "[]" ? 0 : publicationPhase("check", publication, manifest);
 				},
-				stageAtomicManifest: manifest => {
-					const path = join(temporary, "atomic.yaml");
-					writeFileSync(path, manifest, { mode: 0o600, flag: "wx" });
-					return path;
-				},
+				stageAtomicManifest: manifest => stageRender("atomic.yaml", manifest),
 				checkNetwork: (manifest, direction, rollout, peer) => {
 					const args = [join(root, "scripts/networkpolicy-gate.mjs"), "--env", "prod", "--rendered", manifest,
 						"--kubeconfig", kubeconfig, "--rollout", rollout];
@@ -4039,13 +4149,16 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 					},
 					bootstrapRegistry: manifest => bootstrapRegistry(manifest) === 0,
 					measure: manifest => {
+						confirmAction();
 						const args = [join(root, "scripts/template-preflight.mjs"), "--env", "prod",
 							...(preflight === "preflight-retained" ? ["--retained"] : []), "--rendered", manifest];
 						const file = join(temporary, "measurement.out");
 						const fd = openSync(file, "wx", 0o600);
 						try {
 							// Preserve output order and keep the measurement independent of the gate's fd 3.
-							return spawnSync("node", args, { cwd: context.helm, env, stdio: ["ignore", fd, fd] }).status ?? 1;
+							const status = spawnSync("node", args, { cwd: context.helm, env, stdio: ["ignore", fd, fd] }).status ?? 1;
+							confirmRender();
+							return status;
 						} finally {
 							closeSync(fd);
 							output += redactEvaluationOutput(context, readFileSync(file, "utf8"));
@@ -4163,10 +4276,7 @@ function productionCommand(context: Context, operation?: ProductionGate | "deplo
 				pendingValues,
 			}) : deployReadyGate(target, gateReads);
 
-			if (result.exitCode === 0) {
-				staged!.confirm();
-				staged!.validateSelection();
-			}
+			if (result.exitCode === 0) confirmAction();
 			const images = write ? writeImages : readImages();
 			if (images) context.receipt.images = images;
 			else if (checksImages) delete context.receipt.images;
@@ -4788,6 +4898,12 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 		}
 		if (incomplete) console.log("command output stored; log retention incomplete");
 	} catch (error) {
+		if (error instanceof DeployError && error.code === "DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED") {
+			context.receipt.passed = false;
+			context.receipt.error ??= error.message;
+			console.log("command output could not be stored using the original cluster connection");
+			return;
+		}
 		const unavailable = error instanceof DeployError && error.code === "DEPLOY_LOG_STORAGE_UNAVAILABLE";
 		if (unavailable || (!context.receipt.log && target === logNamespace)) {
 			startStage(context, "log storage");
@@ -4819,6 +4935,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 	};
 	const context: Context = {
 		diagnostics: { enabled: command === "deploy" || command === "accept" },
+		registryDependencies: { prepared: false },
 		inputs: { command: "status" },
 		phase,
 		work,
@@ -4873,8 +4990,8 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 			startStage(context, "executor binding");
 			recordExecutor(context);
 			// The workflow verified the dispatch archive before starting this process.
-			if (context.inputs.command === "verify" ||
-				(phase === "apply" && context.inputs.command === "deploy" && !context.inputs.resume))
+			if (context.inputs.command === "verify" || context.inputs.command === "diff" ||
+				(context.inputs.command === "deploy" && !context.inputs.resume))
 				context.productionDispatch = readProductionDispatch(context);
 			await connect(context);
 			startStage(context, "executor binding");
