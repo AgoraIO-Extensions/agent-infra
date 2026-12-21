@@ -1433,9 +1433,9 @@ describe("Conversation HTTP routes", () => {
 			headers: { ...headers, "x-platform-skill-evidence": "1" },
 		});
 		expect(response.status).toBe(200);
-		const body = await response.json();
+		const body = ExecutionDetailProjectionV2Schema.parse(await response.json());
 		expect(body.status).toBe("completed");
-		expect(body.skillLoad.status).toBe("LOAD_UNPROVEN");
+		expect(body.skillLoad?.status).toBe("LOAD_UNPROVEN");
 		expect(body.skillEvidence).toEqual({
 			byteVerification: { status: "verified" },
 			nativeAcceptance: {
