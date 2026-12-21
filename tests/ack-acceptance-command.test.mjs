@@ -90,6 +90,66 @@ for (const variant of ["", "kubeconfig-alias"]) {
 	});
 }
 
+const preview = "POST /api/v2/agent-applications/model-candidates";
+const submit = "POST /api/v2/agent-applications";
+const revokeCredential = "DELETE /api/v2/me/api-credentials/fixture-credential";
+
+function assertWebApplications(
+	fixture,
+	templates,
+	allowedPreviews = templates.length,
+) {
+	assert.ok(!fixture.requests.includes("POST /api/v2/agents"));
+	assert.ok(
+		!fixture.requests.some((path) =>
+			path.includes("/admin/agent-applications"),
+		),
+	);
+	assert.equal(
+		fixture.requests.filter((path) => path === preview).length,
+		templates.length,
+	);
+	assert.equal(
+		fixture.requests.filter((path) => path === submit).length,
+		templates.length,
+	);
+	assert.deepEqual(
+		fixture.submissions.map((row) => row.templateId),
+		templates,
+	);
+	assert.equal(
+		new Set(fixture.submissions.map((row) => row.key)).size,
+		templates.length,
+	);
+	assert.equal(
+		new Set(fixture.submissions.map((row) => row.agentId)).size,
+		templates.length,
+	);
+	assert.equal(
+		new Set(fixture.submissions.map((row) => row.applicationId)).size,
+		templates.length,
+	);
+	for (const row of fixture.submissions)
+		assert.equal(fixture.previews.get(row.key), row.templateId);
+}
+
+function assertApprovedThenOpened(fixture) {
+	for (const { applicationId, agentId } of fixture.submissions) {
+		const originalRead = `GET /api/v2/agent-applications/${applicationId}`;
+		const ownerRead = `GET /api/v2/agents/${agentId}`;
+		const conversation = `POST /api/v1/agents/${agentId}/conversations`;
+		const sinceApproval = fixture.requests.slice(
+			fixture.requests.indexOf(originalRead),
+		);
+		assert.deepEqual(sinceApproval.slice(0, 3), [
+			originalRead,
+			ownerRead,
+			ownerRead,
+		]);
+		assert.ok(sinceApproval.indexOf(conversation) > 2);
+	}
+}
+
 test("the actual command exercises four default templates and revokes before stopping this run's agents", async (t) => {
 	const f = await acceptanceCommandFixture(t);
 	const result = await f.run();
@@ -108,6 +168,8 @@ test("the actual command exercises four default templates and revokes before sto
 	]);
 	for (const row of Object.values(receipt.templates))
 		assert.equal(row.passed, true);
+	assertWebApplications(f, ["codex", "claude", "opencode", "pi"]);
+	assertApprovedThenOpened(f);
 	const revoke = f.requests.indexOf(
 		"DELETE /api/v2/me/api-credentials/fixture-credential",
 	);
@@ -149,10 +211,77 @@ test("files and Skills run without templates and keep the feature Agent when req
 		f.requests.filter((path) => path.endsWith("/lifecycle")).length,
 		0,
 	);
+	assertWebApplications(f, ["codex"]);
+	assertApprovedThenOpened(f);
 	assert.deepEqual(JSON.parse(readFileSync(f.fileDeployment, "utf8")), {
 		services: [{ agentIds: ["fixture-agent-features"] }],
 	});
 });
+
+test("p3 files and Skills use one of the four approved Agents", async (t) => {
+	const f = await acceptanceCommandFixture(t, {
+		environment: "p3",
+		featureOnCodex: true,
+	});
+	const result = await f.run(["--features", "files,skills"]);
+	assert.equal(result.status, 0, result.stdout || result.stderr);
+	const receipt = f.receipt(result);
+	assert.equal(receipt.features.files.passed, true);
+	assert.equal(receipt.features.skills.passed, true);
+	assert.equal(receipt.apiCredentialRevoked, true);
+	assertWebApplications(f, ["codex", "claude", "opencode", "pi"]);
+	assertApprovedThenOpened(f);
+	assert.equal(
+		f.requests.filter(
+			(path) =>
+				path === "POST /api/v1/agents/fixture-agent-codex/conversations",
+		).length,
+		3,
+	);
+	assert.ok(
+		!f.requests.some((path) => path.includes("fixture-agent-features")),
+	);
+});
+
+for (const variant of [
+	"existing-feature-application",
+	"cancel-feature-approval",
+]) {
+	test(`the command handles ${variant} without submitting a second application`, async (t) => {
+		const f = await acceptanceCommandFixture(t, { environment: "p4", variant });
+		const result = await f.run(["--templates", "none", "--features", "skills"]);
+		const cancelled = variant === "cancel-feature-approval";
+		assert.equal(
+			result.status,
+			cancelled ? 1 : 0,
+			result.stdout || result.stderr,
+		);
+		const receipt = f.receipt(result);
+		assert.equal(receipt.apiCredentialRevoked, true);
+		assertWebApplications(f, []);
+		assert.ok(
+			f.requests.includes(
+				"GET /api/v2/agent-applications/fixture-application-features",
+			),
+		);
+		if (cancelled) {
+			assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
+			assert.equal(receipt.cleanupError, "ACCEPTANCE_AGENT_CLEANUP_PENDING");
+			assert.deepEqual(receipt.stoppedAgents, []);
+			assert.ok(
+				!f.requests.some((path) =>
+					/^POST .*\/(?:conversations|lifecycle)$/u.test(path),
+				),
+			);
+		} else {
+			assert.equal(receipt.features.skills.passed, true);
+		}
+		assert.equal(
+			f.requests.filter((path) => path === revokeCredential).length,
+			1,
+		);
+	});
+}
 
 test("the file journey updates its private allowlist and stops before uploading", async (t) => {
 	const f = await acceptanceCommandFixture(t, {
@@ -258,7 +387,11 @@ for (const environment of ["p1", "p2", "p3", "p5"]) {
 	});
 }
 
-for (const variant of ["cancel-issue", "unknown-create"]) {
+for (const variant of [
+	"cancel-issue",
+	"unknown-create",
+	"reject-application",
+]) {
 	test(`the command handles ${variant} without another issuance or creation`, async (t) => {
 		const f = await acceptanceCommandFixture(t, { variant });
 		const result = await f.run(["--templates", "pi"]);
@@ -271,9 +404,17 @@ for (const variant of ["cancel-issue", "unknown-create"]) {
 				.length,
 			1,
 		);
+		assertWebApplications(f, variant === "cancel-issue" ? [] : ["pi"]);
+		assert.ok(
+			!f.requests.some((path) =>
+				/^POST .*\/(?:conversations|lifecycle)$/u.test(path),
+			),
+		);
+		const approvalRead =
+			"GET /api/v2/agent-applications/fixture-application-pi";
 		assert.equal(
-			f.requests.filter((path) => path === "POST /api/v2/agents").length,
-			variant === "cancel-issue" ? 0 : 1,
+			f.requests.includes(approvalRead),
+			variant === "reject-application",
 		);
 		assert.equal(
 			f.requests.filter(
@@ -284,5 +425,12 @@ for (const variant of ["cancel-issue", "unknown-create"]) {
 		);
 		if (variant === "cancel-issue")
 			assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
+		else
+			assert.equal(
+				receipt.templates.pi.error,
+				variant === "unknown-create"
+					? "ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN"
+					: "ACCEPTANCE_APPLICATION_REJECTED",
+			);
 	});
 }
