@@ -21,3 +21,8 @@ node deploy/ack/runners/render-scale-set.ts --role ci --chart "$chart_archive" \
 `AutoscalingRunnerSet`，供安装者与镜像缓存声明核对。三个命令的输出均为 YAML 清单，供后续同输入 diff 使用。
 
 [合成渲染对照](../../../tests/ack-monitoring-render/README.md)固定上游包、Helm 版本和输入，并打印匹配的清单摘要。
+
+## 生产安装
+
+`install.ts` 支持 `production-caches`、`production-workloads` 和 `production-secrets`。
+每次运行选择一项，按[生产安装说明](PRODUCTION-INSTALLATION.md)传入已核准的部署根、发布与工具检出。
