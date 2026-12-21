@@ -86,6 +86,7 @@ async function run(t, action, laneHistory, mode, override) {
 	write(ca, "synthetic-ca");
 	const target = client(input, action, mode);
 	const events = [];
+	const afterGrant = [];
 	const protocolErrors = [];
 	let boundHelm;
 	async function respond({ tool, args, body, driver }) {
@@ -178,6 +179,13 @@ async function run(t, action, laneHistory, mode, override) {
 			return ok("another-cluster\n");
 		if (mode === "before-policy" && events.length === 4)
 			replace(input.valuesPath);
+		if (target.writes.includes("grant")) {
+			afterGrant.push({
+				args: [...args],
+				preconditions:
+					args[0] === "delete" ? JSON.parse(body).preconditions : undefined,
+			});
+		}
 		const writes = target.writes.length;
 		let result;
 		try {
@@ -191,6 +199,22 @@ async function run(t, action, laneHistory, mode, override) {
 			if (mode === "lost-target") replace(ca);
 			if (mode === "granted-config") replace(selection.kubeconfig);
 			if (mode === "granted-lane") replace(input.lanePath);
+			if (mode === "different-uid" || mode === "different-version") {
+				assert.equal(result.status, 0);
+				const receipt = JSON.parse(result.stdout).metadata;
+				assert.equal(receipt.uid, "object-uid");
+				assert.equal(receipt.resourceVersion, "42");
+				replace(
+					join(
+						selection.deploymentRoot,
+						".secrets/prod/material/installation.json",
+					),
+				);
+				const live = target.fresh().metadata;
+				if (mode === "different-uid") live.uid = "different-grant-uid";
+				live.resourceVersion = "43";
+				assert.deepEqual(live.annotations, receipt.annotations);
+			}
 			if (mode === "replaced-grant") {
 				const binding = target.fresh();
 				binding.metadata.uid = "different-grant-uid";
@@ -265,6 +289,7 @@ async function run(t, action, laneHistory, mode, override) {
 		events,
 		writes: target.writes,
 		binding: target.fresh(),
+		afterGrant,
 	};
 }
 
@@ -357,6 +382,56 @@ for (const action of Object.keys(writes)) {
 				...(withdraw ? ["retract"] : []),
 			]);
 			assert.equal(result.binding === undefined, withdraw);
+			assert.deepEqual(
+				result.afterGrant
+					.filter(({ args }) => args[0] === "delete")
+					.map(({ preconditions }) => preconditions),
+				withdraw ? [{ uid: "object-uid", resourceVersion: "42" }] : [],
+			);
+		});
+	}
+	for (const mode of ["different-uid", "different-version"]) {
+		test(`${action} refuses to delete the later ${mode === "different-uid" ? "grant UID" : "grant version"}`, {
+			skip: !helm,
+		}, async (t) => {
+			const result = await run(t, action, history, mode);
+			assert.equal(result.status, 1);
+			assert.equal(
+				result.stderr,
+				"RUNNER_PRODUCTION_INSTALLATION_SOURCE_CHANGED\n",
+			);
+			assert.deepEqual(result.writes, writes[action]);
+			assert.deepEqual(
+				result.afterGrant.map(({ args }) => args),
+				[
+					action === "production-caches"
+						? [
+								"get",
+								"ClusterRoleBinding",
+								"agent-infra-production-release-caches",
+								"--ignore-not-found",
+								"-o",
+								"json",
+							]
+						: [
+								"-n",
+								namespace,
+								"get",
+								"rolebinding",
+								action === "production-workloads"
+									? "production-deployer-release-workloads"
+									: "agent-infra-production-release-secrets",
+								"--ignore-not-found",
+								"-o",
+								"json",
+							],
+				],
+			);
+			assert.equal(
+				result.binding.metadata.uid,
+				mode === "different-uid" ? "different-grant-uid" : "object-uid",
+			);
+			assert.equal(result.binding.metadata.resourceVersion, "43");
 		});
 	}
 }

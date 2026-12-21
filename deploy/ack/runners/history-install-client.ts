@@ -452,7 +452,8 @@ export async function historyInstallClient(
 		for (const verify of referencedSources) verify();
 	};
 	type Limits = { timeout: number; maxBuffer: number };
-	const run = async (tool: "kubectl" | "helm", args: string[], input?: string, verify = proveSource, limits?: Limits) => {
+	const run = async (tool: "kubectl" | "helm", args: string[], input?: string, verify = proveSource,
+		limits?: Limits, observeSuccess?: (stdout: string) => void) => {
 		await setImmediate(undefined, { signal });
 		verify();
 		const reply = await new Promise<{ known: boolean; status: number; stdout: string; stderr: string }>(resolve => {
@@ -494,6 +495,8 @@ export async function historyInstallClient(
 			child.stdin?.on("error", () => { /* The exit callback determines the command result. */ });
 			child.stdin?.end(input);
 		});
+		// Record a completed create even if the post-command source check fails.
+		if (reply.known && reply.status === 0) observeSuccess?.(reply.stdout);
 		verify();
 		const { known, ...result } = reply;
 		if (limits && !known) throw new Error(failedCommand);
@@ -633,8 +636,8 @@ export async function historyInstallClient(
 		let unknown = false;
 		let active = false;
 		let attempt: string | undefined;
-		let grantUid: string | undefined;
-		let observed: { uid: string; resourceVersion: string } | undefined;
+		let confirmedGrant: { uid: string; resourceVersion: string } | undefined;
+		let grantChanged = false;
 		let recoveryDelete = false;
 		const requireTarget = () => {
 			assert(!signal.aborted, interruptedError);
@@ -657,11 +660,12 @@ export async function historyInstallClient(
 			requireSources();
 			assert(!unknown, failedCommand);
 		};
-		const runAction = async (tool: "kubectl" | "helm", args: string[], body: string | undefined, verify: () => void) => {
+		const runAction = async (tool: "kubectl" | "helm", args: string[], body: string | undefined,
+			verify: () => void, observeSuccess?: (stdout: string) => void) => {
 			assert(!active, invalidCommand);
 			active = true;
 			try {
-				return await run(tool, args, body, verify, limits);
+				return await run(tool, args, body, verify, limits, observeSuccess);
 			} catch (error) {
 				if (error instanceof Error && error.message === failedCommand) unknown = true;
 				assert(!signal.aborted, interruptedError);
@@ -672,7 +676,9 @@ export async function historyInstallClient(
 		};
 		const kubectl: InstallCommands["kubectl"] = async (argv, body) => {
 			const command = kubectlCommand(selected, argv, body);
-			const canWithdraw = command.removal && observed && same(command.removal, observed) && !recoveryDelete;
+			const withdrawAttempt = command.removal !== undefined && attempt !== undefined;
+			const canWithdraw = withdrawAttempt && confirmedGrant && !grantChanged && !recoveryDelete && same(command.removal, confirmedGrant);
+			if (withdrawAttempt) assert(canWithdraw, sourceChangedError);
 			const canRecover = attempt !== undefined && (command.readsGrant || canWithdraw);
 			// Once a grant create was issued, only its named read and UID/version withdrawal can
 			// outlive drift in rendering inputs. They still require the original target.
@@ -681,6 +687,11 @@ export async function historyInstallClient(
 					if (!canRecover || !(lostInput || unknown)) throw error;
 					requireTarget();
 				}
+			};
+			const identifyGrant = (stdout: string) => {
+				const binding = command.grant?.identity(json(stdout));
+				if (binding && binding.attempt === attempt && atom(binding.uid) && atom(binding.resourceVersion))
+					return { uid: binding.uid, resourceVersion: binding.resourceVersion };
 			};
 			let launched = false;
 			const result = await runAction("kubectl", [...prefix, command.duration!, ...target, ...command.args], body, () => {
@@ -693,15 +704,15 @@ export async function historyInstallClient(
 					}
 					if (canWithdraw) recoveryDelete = true;
 				}
-			});
+			}, command.attempt ? stdout => { confirmedGrant = identifyGrant(stdout); } : undefined);
 			if (result.status !== 0)
 				return { status: result.status, stdout: "", stderr: probeDiagnostic(command.args, result.stdout, result.stderr) };
-			if (command.attempt || command.readsGrant) {
-				const binding = command.grant?.identity(json(result.stdout));
-				observed = binding && binding.attempt === attempt && atom(binding.uid) && atom(binding.resourceVersion) &&
-					(grantUid === undefined || binding.uid === grantUid)
-					? { uid: binding.uid, resourceVersion: binding.resourceVersion } : undefined;
-				grantUid ??= observed?.uid;
+			if (command.readsGrant && attempt !== undefined) {
+				const observed = identifyGrant(result.stdout);
+				if (confirmedGrant && !same(observed, confirmedGrant)) grantChanged = true;
+				if (!observed || grantChanged) return { status: 0, stdout: "", stderr: "" };
+				// Only an unconfirmed create can acquire its identity from a named read.
+				confirmedGrant ??= observed;
 			}
 			return { ...result, stderr: "" };
 		};
