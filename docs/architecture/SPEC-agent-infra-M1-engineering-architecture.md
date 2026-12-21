@@ -282,7 +282,7 @@ Connection 在自己的 Core/Store/API/Web 中负责客户端身份、Provider/A
 - KubernetesRuntimeAdapter 与部署访问路由。
 - 对象存储。
 - 部署加密公钥与 Worker-only 解密 keyring；Secret 密文、DEK 封装、轮换和候选激活由项目实现。
-- Codex Native、Claude Native、Generic ACP 和 Pi RPC Runtime。
+- 四个标准模板共用的 Paseo SDK 会话、过渡期的原有 Driver 和自定义 Agent 所需的 Generic ACP。
 - worker 侧 RuntimeHost Client 与 Agent Pod 内 RuntimeHost/Driver。
 - 企微机器人与企微应用。
 - OpenConnector Provider/Action 执行。
@@ -2076,7 +2076,13 @@ Host 按受信作用域、generation、fence 与原执行授权复核实际装�
 撤下沿原发布流程关闭候选新准入、停止签发和续签，核实在途决定收口及原授权失效。
 只有回读已恢复的正式装配后，新会话才按原规则选择。候选历史、原卷和在途操作沿冻结绑定
 读取、停止或核实，原绑定不可用时保留事实、占用及 `unknown`，不得换绑或重放。
-撤下候选不撤销外部效果，也不等于已撤销 Connection 授权。退役旧 Driver 须另行决定。
+撤下候选不撤销外部效果，也不等于已撤销 Connection 授权。
+
+四个标准模板的新增能力统一通过 RuntimeHost 的 Paseo SDK 会话交付。自研 Driver 逐模板退役。
+过渡期内，已准入的原路径只维护现有能力、必要修复、旧会话恢复和回退。
+各模板完成正式切换，验证替代能力和回退，确认已无调用方及存量会话依赖、在途操作已收口后，
+再移除该模板的重复实现。预览验收不改变生产默认，也不授权删除旧路径。
+逐模板依赖和退役工单见 [Runtime HLD §3.1](HLD-agent-runtime-M1.md#31-标准-runtime)。
 
 #### 10.4.1 标准模板验证生命周期
 
@@ -3045,7 +3051,7 @@ Web、任务 API、Eval 执行和平台托管渠道只面对统一 Platform Conv
 
 ### 11.2 Adapter 部署与 Registry 边界
 
-托管目标完成[统一注册](#923-外部服务接入契约)后，`platform-worker` 运行 RuntimeHost Client Adapter，并通过 Agent Service 的内部 HTTP/SSE Interface 调用 Pod；RuntimeHost 和 Native/ACP Driver 在 Agent Pod 内运行。M1 使用固定 Registry，不动态发现或加载 Driver；标准模板绑定、自定义交互模式和 capability 派生规则只在 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#3-runtime-registry-与交互模式) 中完整维护。RuntimeHost 的依赖方向和未来抽取维护标准见 [RuntimeHost 未来抽取与维护标准](HLD-agent-runtime-M1.md#12-runtimehost-未来抽取与维护标准)，工程 Spec 不重复定义。
+托管目标完成[统一注册](#923-外部服务接入契约)后，`platform-worker` 运行 RuntimeHost Client Adapter，并通过 Agent Service 的内部 HTTP/SSE Interface 调用 Pod；RuntimeHost 在 Agent Pod 内按固定绑定打开共用 Paseo SDK 会话、过渡期原有 Driver 或自定义 Agent 的 ACP 适配。M1 使用固定 Registry，不动态发现或加载 Driver；标准模板绑定、自定义交互模式和 capability 派生规则只在 [Agent Runtime M1 HLD](HLD-agent-runtime-M1.md#3-runtime-registry-与交互模式) 中完整维护。RuntimeHost 的依赖方向和未来抽取维护标准见 [RuntimeHost 未来抽取与维护标准](HLD-agent-runtime-M1.md#12-runtimehost-未来抽取与维护标准)，工程 Spec 不重复定义。
 
 标准官方 Codex Native 在 Linux 只接受已按 [ADR-0035](../adr/0035-codex-container-boundary-mode.md)
 装配的 `container-boundary`，或按 §11.2.1 显式选定并满足全部门禁的 `session-executor`。前者须为

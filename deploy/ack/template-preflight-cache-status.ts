@@ -6,7 +6,6 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import type { AdoptedTemplateValidationV2, adoptTemplateValidationV2, parseAdoptedTemplateValidationV2 } from "../../packages/model-catalog/src/template-readiness.ts";
 import type { WorkloadExecutionCapacityV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { maxPreflightMeasurementBatch, preflightCapacityInputSha256, profileKey, type ResultStatus } from "./preflight-results.ts";
-import { readCapacityResults, reusableLegacyCapacity } from "./retained-capacity.ts";
 import {
 	cacheResultReader, drivers, fail, parseCacheJson, readCacheInputs, templateIds,
 	type CacheInputs, type CapacityTarget, type TemplateId,
@@ -100,6 +99,7 @@ export async function readTemplatePreflightCacheStatus({ root, environment, rend
 	root: string; environment: string; rendered?: string; force?: boolean;
 }): Promise<ResultStatus> {
 	const inputs = await readCacheInputs(root, environment, rendered);
+	const { readCapacityResults, reusableLegacyCapacity } = await import("./retained-capacity.ts");
 	const { sourceSha, secrets, imageDirectory, context, compute, sdk, sdkPlan, tool } = inputs;
 	const read = cacheResultReader(secrets);
 	const imageConfig = imageDirectory ?? join(secrets, "config");
@@ -136,7 +136,7 @@ export async function readTemplatePreflightCacheStatus({ root, environment, rend
 	if (sdkEvidence) for (const target of sdkPlan!.retained)
 		sdkMatches.set(target, sdk!.hasRetainedSdkCapacity(target, results.profiles, results.readEvidence, sdkEvidence));
 	const matches = (target: CapacityTarget) => target.sourceSha === undefined
-		? reusableLegacyCapacity(target, sourceSha, results, inputs.capacityTools.validateCapacityBindings)
+		? reusableLegacyCapacity(target, sourceSha, results, inputs.validateCapacityBindings)
 		: sdkMatches.get(target) ?? sdk!.hasRetainedSdkCapacity(target, results.profiles, results.readEvidence, sdkEvidence);
 	const catalog = await inputs.upstream<Catalog>("packages/model-catalog/dist/index.mjs");
 	const validation = await inputs.upstream<Capabilities>("deploy/ack/template-validation.mjs");
@@ -153,6 +153,7 @@ export async function readTemplatePreflightCacheStatus({ root, environment, rend
 		}
 	}
 	const records = installationValidations(inputs, catalog, imageConfig, read);
+	inputs.verifyCapacitySource?.();
 	const sameInstallation = Boolean(records);
 	const current = Boolean(records && await currentValidations(inputs, catalog, validation, records, results.profiles, evidence, read)
 		&& inputs.current.every(matches));
@@ -169,6 +170,7 @@ export async function readTemplatePreflightCacheStatus({ root, environment, rend
 		]),
 	};
 	if (projection && projection.measurementTuples.length > maxPreflightMeasurementBatch) fail();
+	inputs.verifyCapacitySource?.();
 	return { current, retained, sameInstallation, ...(compute && { codexOnly: true }), releaseScoped: Boolean(imageDirectory),
 		files, capacityInputSha256: preflightCapacityInputSha256(inputs.capacityBytes, compute), ...projection };
 }
