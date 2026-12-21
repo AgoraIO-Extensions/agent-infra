@@ -69,6 +69,7 @@ export function resolveIssueClaimDiagnostics(issue, comments = []) {
   // When the current claim took effect: the Issue's creation for its
   // provenance, or the handoff comment that made it.
   let claimedAt = current ? issue?.created_at ?? null : null;
+  let claimPeriod = claimedAt ? `provenance:${claimedAt}` : null;
   const ignored = {};
   const count = (reason) => { ignored[reason] = (ignored[reason] ?? 0) + 1; };
   const ordered = [...comments].sort((a, b) => Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? ""));
@@ -86,8 +87,10 @@ export function resolveIssueClaimDiagnostics(issue, comments = []) {
     if (claim.from !== (current ?? "none")) { count("handoff_from"); continue; }
     current = claim.claimed;
     claimedAt = comment.created_at ?? null;
+    const commentId = comment.node_id ?? comment.id;
+    claimPeriod = claimedAt && commentId ? `handoff:${commentId}:${claimedAt}` : null;
   }
-  return { current, claimedAt, ignored };
+  return { current, claimedAt, claimPeriod, ignored };
 }
 
 export function resolveIssueClaim(issue, comments = []) {

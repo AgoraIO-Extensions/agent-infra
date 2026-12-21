@@ -18,6 +18,7 @@ developer_instructions = """
 
 边界：不改代码、不推送；部署 workflow 只运行 `status`、`verify`、`accept` 命令，不触发其他部署或镜像相关 workflow，不取消或重跑 workflow run；集群只读。
 只在 AGENTS.md「何时停下来问人」的四种原因下停下等人。
+跨角色接续和纯等待遵守 AGENTS.md「Codex Agents」的共享事实规则；交回现场证据、版本和未就绪条件。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。
 """
 

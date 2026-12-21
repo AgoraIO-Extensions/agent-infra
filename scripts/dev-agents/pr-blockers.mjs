@@ -24,7 +24,7 @@ branchProtectionRules(first:20){nodes{pattern requiresApprovingReviews requiredA
 pullRequest(number:$number){number state isDraft mergeable mergeStateStatus reviewDecision headRefOid headRefName baseRefName body
 autoMergeRequest{enabledAt mergeMethod}
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
-... on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id name}}}}
+... on CheckRun{id databaseId name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId runAttempt createdAt workflow{id databaseId name}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}
 reviewThreads(first:100){nodes{isResolved isOutdated path comments(first:1){nodes{author{login __typename} url}}}}}}}`;
 
@@ -56,9 +56,24 @@ function protectionFor(rules, base) {
 	);
 }
 
+// The GraphQL databaseId fields are nullable. The native same-repository
+// Actions job URL also identifies both the run and check job.
+export function actionsJobLocator(url) {
+	const match =
+		/^https:\/\/github\.com\/AgoraIO-Extensions\/agent-infra\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)(?:\?pr=[1-9]\d*)?$/.exec(
+			url ?? "",
+		);
+	if (!match) return {};
+	const [runId, checkId] = match.slice(1).map(Number);
+	return Number.isSafeInteger(runId) && Number.isSafeInteger(checkId)
+		? { runId, checkId }
+		: {};
+}
+
 function checkView(check) {
 	const run = check.__typename === "CheckRun";
 	const workflowRun = check.checkSuite?.workflowRun;
+	const locator = actionsJobLocator(check.detailsUrl);
 	return {
 		name: run ? check.name : check.context,
 		status: run ? check.status : check.state,
@@ -67,7 +82,13 @@ function checkView(check) {
 		createdAt:
 			workflowRun?.createdAt ?? check.createdAt ?? check.startedAt ?? "",
 		workflow: workflowRun?.workflow?.id ?? null,
-		runId: workflowRun?.databaseId ?? null,
+		runId: workflowRun?.databaseId ?? locator.runId ?? null,
+		attempt: workflowRun?.runAttempt ?? null,
+		checkId: check.databaseId ?? locator.checkId ?? null,
+		nodeId: check.id ?? null,
+		workflowName: workflowRun?.workflow?.name ?? null,
+		workflowId: workflowRun?.workflow?.databaseId ?? null,
+		startedAt: check.startedAt ?? "",
 		completed: run ? check.status === "COMPLETED" : check.state !== "PENDING",
 		// When the result came in: a check run's completion, or the creation of
 		// a status that is no longer pending.
@@ -102,11 +123,19 @@ export function latestChecks(contexts) {
 		)
 			continue;
 		const previous = byName.get(view.name);
-		if (
-			!previous ||
-			(Date.parse(view.createdAt) || 0) >= (Date.parse(previous.createdAt) || 0)
-		)
+		if (!previous) {
 			byName.set(view.name, view);
+			continue;
+		}
+		const created =
+			(Date.parse(view.createdAt) || 0) - (Date.parse(previous.createdAt) || 0);
+		const sameRun = view.runId && view.runId === previous.runId;
+		const attempt = sameRun ? (view.attempt ?? 0) - (previous.attempt ?? 0) : 0;
+		const started = sameRun
+			? (Date.parse(view.startedAt) || 0) -
+				(Date.parse(previous.startedAt) || 0)
+			: 0;
+		if ((created || attempt || started) >= 0) byName.set(view.name, view);
 	}
 	return [...byName.values()];
 }
@@ -139,6 +168,7 @@ export function requiredCheckResult(rules, base, contexts) {
 		const times = list.map((check) => Date.parse(check.finishedAt));
 		return {
 			names: list.map((check) => check.name),
+			results: list,
 			finishedAt: times.every(Number.isFinite)
 				? new Date(Math.max(...times)).toISOString()
 				: null,
@@ -242,6 +272,7 @@ export function diagnose(
 			"implementer",
 			"读失败 job 的日志，确认需要改代码时再修复。全部被取消时，记录当前 head 和运行结果后交回主会话。",
 		);
+		blockers.at(-1).checkResults = failed;
 	}
 	const queued = requiredChecks
 		.filter((check) =>

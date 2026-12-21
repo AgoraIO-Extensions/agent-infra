@@ -101,6 +101,7 @@ node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 同一 head 的新评审输出缺少运行身份时，只有一项等待的 head 在每个复查期限内最多合并核查一次。结果以对应运行的回读为准。
 套件完成若先于首读返回，按首读核实的套件核对该事件。重复信号共用回读结果。
 评论触发或默认分支运行可能没有 PR check suite 事件。共享记录保留 20 分钟的复查时间。
+已知 run 和 attempt 的首次登记使用同一次共享读取锁获取当前运行，包括识别更高 attempt；不让上一 attempt 的缓存制造 unknown。
 下一轮现有巡检或同一入口到期回读，读取当时的 GitHub 状态。无对应信号、断线、提前回读仍排队、普通 GitHub CLI 缓存和重复访问
 都保留原复查期限。采用 PR 读取时间较新的提交证据。巡检只处理早于本轮 PR 读取登记的等待，按已回读的
 主 Issue 认领把变化写入原收件箱，由主会话交回原评审角色。旧记录一天后过期。
@@ -112,6 +113,26 @@ node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 遇到失败、取消、未知、head 或 attempt 变化时，按返回状态复核原生对象与 PR 当前提交。原角色按
 工作流 §7.3 和 §9 核对 PR-Agent 实际输出、讨论和 CI 门禁。GitHub 返回 401 或用量限额错误时暂停共享读取并报告。
 巡检同一轮的停止规则也适用于共享 PR 等待。
+
+当前负责主会话回读原生运行、核实实际结果并完成对应处理后，使用以下命令确认。结果只代表所处理的运行，不替代独立评审或合入门禁。
+
+```bash
+node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ci run:123:2 --handled failure
+```
+
+确认命令回读当前认领、PR 主 Issue 和完整 head、原生工作流、run ID、attempt、终态结果。
+PR Gates 和旧式自动评审的 PR 关联字段可能随推送变化；确认要求运行自身的固定 head 证据，新式自动评审也可使用运行标题中的完整 head。
+评论触发的 PR-Agent 运行需要已核对的 `comment:ID` 绑定；先登记 run 时要补核评论。已核对请求的同一 run 有新 attempt 时，
+以指定 `run:ID:attempt` 确认；同一评论存在多个已核实尝试时要求显式指定 run 和 attempt。已开始更高 attempt 时，指定旧 attempt 的确认使用该尝试的原生记录，原尝试凭据继续独立有效。尚未绑定、旧显示名称缺少评论 ID、结果不符或身份不足时保留待核实事项。
+原生 CI 和可绑定到同一 PR head 的 PR Gates（`gate`）结果还核对该 attempt 的原生 job，普通必需检查只在工作流、run、attempt、
+check run ID 和结果均匹配时消除对应通知。确认后返回 `handled` 及匹配身份，记录跟随当前本地与 GitHub 认领期；其他 run、attempt、
+结果、取消、独立检查、其他评审动作及 head 失效都继续按自身证据处理。
+收件、活动、时间、相似文字、发布或预览回执并不形成确认。仍在负责的开放 PR 上，缺少结构化凭据的旧检查通知跨等待轮保留；并发发布和确认用同一结果锁核对，
+保留组合通知里的其他事项及连续尝试中未取件的独立结果；唤醒前在收件箱锁内再次检查本轮实际触发的事项仍未处理。主会话实际处理前仍可收到结果通知。不能核实确认或读取失败时如实留待处理。
+
+监督和跨角色接续按 [AGENTS.md](../../AGENTS.md#codex-agents) 复用已经核实的证据。只等待时共用已登记的信号、相关事件或复查期限，
+不从聊天记录、Issue 日志、PR、CI 状态或混合命令反复取数。事件或期限接续只读匹配增量，首次取证、事实变化、
+读取错误的处置和明确的工作流门禁仍正常核实。
 
 旧回合的 Bash 工具仍可正常首读。已登记并读到排队状态后，Hook 可拦下可确定的独立重复轮询并给出共享入口。
 需要即时取证时显式加 `--method GET`。明确用于轮询的旧独立命令，以及混合命令里的受支持状态投影，
@@ -240,10 +261,10 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
     （commit 为该 head 的 review，或写明完整 head SHA 的评论；PR-Agent 的不算）时，发现写明 PR 与 head，请负责会话按
     [工作流 Spec §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并) 派独立评审；巡检不派评审。同一 head 只发一次，推送新 head
     后按新 head 再发。检查与评审随 PR 列表的同一次读取取回。带 `--wake` 时，负责会话没在跑回合就按 `state.mjs notify` 的规则排一条不带内容的唤醒。
-  - 当前 head 的必需检查在负责会话最后一次 hook 事件（租约时间；没有租约时为 rollout 的最新写入）之后结束时，发现写明 PR、head、
-    决定结果的检查与结论（通过或未通过），会话不需要为此登记卡点。同一 head 同一结论只发一次；带 `--wake` 时同样为没在跑回合的负责会话
-    排一条唤醒。需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时不发，由卡点解除唤醒。
-    检查的结束时间随 PR 列表的同一次读取取回。部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
+  - 当前 head 的必需检查结束后，发现写明 PR、完整 head、决定结果的检查以及可用的工作流、run、attempt 和结论；会话不需要先登记卡点。
+    处理确认、不同尝试与结果的去重依据统一见[共享 PR 等待](#共享-pr-等待)，最后一次 hook 活动不形成已处理凭据。带 `--wake` 时给仍有本轮待处理事项的负责会话排唤醒。
+    需要派评审时只发上一条；有 `pr-<n>` 卡点（包括本轮解除的）或等待条件为 `pr:<n>` 的卡点在等这个 PR 时按既有卡点路由处理。
+    检查与运行身份随 PR 列表读取；部署运行只有经卡点（`deployed:` 或 `deploy-<目标>`）才和 Issue 关联，仍按卡点解除唤醒。
 - 本地状态中未解决的卡点（见 [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md)）：
   - 内置卡点：`pr-<n>` 按 `pr-blockers.mjs` 重新诊断，`deploy-<目标>` 用与 `queue-status.mjs --target` 共用的队列和写入顺序判定重新读取，`github`
     按全局条件。PR 已关闭或没有阻塞项、部署目标最近一次写入（accept 不算）成功且没有进行中的写入时标为 resolved。磁盘不作为卡点：

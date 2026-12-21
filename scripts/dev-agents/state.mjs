@@ -1960,14 +1960,34 @@ function appendCheckNotice(inbox, notice, now) {
 // A newer notice for the same key replaces an unread one.
 export function addNotice(
 	session,
-	{ key, state, text, expiresAt, issues, patrolOccurrence, personCheck },
-	{ dir = stateDir(), now = new Date(), replaceUnread = false } = {},
+	{
+		key,
+		state,
+		text,
+		expiresAt,
+		issues,
+		patrolOccurrence,
+		personCheck,
+		prResult,
+		prFinding,
+	},
+	{
+		dir = stateDir(),
+		now = new Date(),
+		replaceUnread = false,
+		mergeUnread,
+		returnNotice = false,
+	} = {},
 ) {
 	assertRedacted(text);
 	const path = noticePath(dir, session);
 	ensureDir(join(dir, "notices"));
 	return withLock(dir, `notices-${session}`, () => {
-		const inbox = { notices: readJson(path, []) };
+		const inbox = {
+			notices: mergeUnread
+				? readInbox(dir, session, { locked: true }).notices
+				: readJson(path, []),
+		};
 		// Retrying a notice with new wording must not requeue a notice taken
 		// by the hook after the caller read its inbox.
 		if (
@@ -2002,14 +2022,22 @@ export function addNotice(
 			...(issues?.length ? { issues } : {}),
 			...(patrolOccurrence ? { patrolOccurrence } : {}),
 			...(personCheck ? { personCheck } : {}),
+			...(prResult ? { prResult } : {}),
+			...(prFinding ? { prFinding } : {}),
 		};
-		append(inbox, notice, now);
+		const previous = inbox.notices.find(
+			(item) => item.key === key && current(now)(item),
+		);
+		const merged = mergeUnread?.(previous, notice);
+		const persisted = merged?.notice ?? notice;
+		append(inbox, persisted, now);
+		if (merged?.retained?.length) inbox.notices.push(...merged.retained);
 		const contents = `${JSON.stringify(inbox.notices, null, 2)}\n`;
-		const issue = ordinaryNoticeIssue(notice);
+		const issue = ordinaryNoticeIssue(persisted);
 		const claim = issue && owner(issue, { dir });
 		const superseded =
 			claim?.session === session
-				? supersededOrdinaryNotices(notice, dir, now)
+				? supersededOrdinaryNotices(persisted, dir, now)
 				: [];
 		if (superseded.length) {
 			finishNoticeTake(dir, session);
@@ -2021,7 +2049,7 @@ export function addNotice(
 			stageTransferEntries(session, dir, receipts);
 			commitPreparedInbox(dir, session, contents, "transfer");
 		} else writeAtomic(path, contents);
-		return inbox.notices.length;
+		return returnNotice ? persisted : inbox.notices.length;
 	});
 }
 
@@ -2661,6 +2689,28 @@ export function dropNotices(
 	});
 }
 
+// Replace only the exact structured notice components selected by a verified
+// result receipt. A concurrent inbox take and rewrite share the same lock.
+export function rewriteNotices(session, rewrite, { dir = stateDir() } = {}) {
+	const path = noticePath(dir, session);
+	if (!existsSync(path)) return;
+	withLock(dir, `notices-${session}`, () => {
+		const previous = readInbox(dir, session, { locked: true }).notices;
+		const next = previous.flatMap((notice) => {
+			const replacement = rewrite(notice);
+			return replacement
+				? [
+						replacement === notice
+							? notice
+							: { ...replacement, revision: randomUUID() },
+					]
+				: [];
+		});
+		if (JSON.stringify(previous) !== JSON.stringify(next))
+			writeAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
+	});
+}
+
 function transferEventNotice(from, item, check, session, scope, dir, now) {
 	const blocker = readJson(blockerPath(dir, check.key), null);
 	if (eventCheckSchedule(blocker)?.registration !== check.registration)
@@ -3254,13 +3304,36 @@ export function queueWake(
 		startedSince = rolloutStartedSince,
 		inTurn = rolloutInTurn,
 		unread = 1,
+		requireUnread = false,
+		triggers,
 		locateOrca = () => null,
 		orca,
 	} = {},
 ) {
 	const path = wakePath(dir, session);
 	const token = randomUUID();
+	const hasWakeTrigger = () =>
+		activeInboxNotices(
+			readInbox(dir, session, { locked: true }),
+			session,
+			dir,
+			now,
+		).some(
+			(notice) =>
+				!triggers ||
+				triggers.some(
+					(trigger) =>
+						notice.key === trigger.key &&
+						(trigger.parts?.length
+							? notice.prFinding?.parts.some((part) =>
+									trigger.parts.includes(part.kind),
+								)
+							: !trigger.revision || notice.revision === trigger.revision),
+				),
+		);
 	const pending = withLock(dir, `notices-${session}`, () => {
+		if ((requireUnread || triggers) && !hasWakeTrigger())
+			return "没有本轮待处理通知";
 		const marker = readJson(path, null);
 		if (marker) {
 			if (sendingNow(marker, now)) return "另一条通知正在排唤醒";
@@ -3302,6 +3375,10 @@ export function queueWake(
 		const selected = withLock(dir, `notices-${session}`, () => {
 			const marker = readJson(path, null);
 			if (marker?.token !== token) return false;
+			if ((requireUnread || triggers) && !hasWakeTrigger()) {
+				rmSync(path, { force: true });
+				return false;
+			}
 			const stop = readJson(stopPath(dir, session), null);
 			const running = inTurn(session);
 			const newerTurn = stop
@@ -3334,6 +3411,17 @@ export function queueWake(
 		});
 		if (result) return result;
 	}
+	if (
+		(requireUnread || triggers) &&
+		!withLock(dir, `notices-${session}`, () => {
+			const marker = readJson(path, null);
+			if (marker?.token !== token) return false;
+			if (hasWakeTrigger()) return true;
+			rmSync(path, { force: true });
+			return false;
+		})
+	)
+		return { woke: false, reason: "没有本轮待处理通知" };
 	const outcome = send(session, noticeWake(token, unread));
 	const warning = outcome?.unresumed;
 	const opened = outcome?.opened === true;
@@ -3460,6 +3548,8 @@ export function wakeForNotices(
 		status,
 		inTurn,
 		unread,
+		requireUnread = false,
+		triggers,
 		rollout = (id) => codexSessions(codexHome()).get(id)?.path,
 		orca = orcaWake(),
 	},
@@ -3478,6 +3568,8 @@ export function wakeForNotices(
 		startedSince,
 		inTurn,
 		unread,
+		requireUnread,
+		triggers,
 		orca,
 		locateOrca: () => {
 			const meta = rootThreadMeta(rollout(session));

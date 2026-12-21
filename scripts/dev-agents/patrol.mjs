@@ -36,6 +36,7 @@ import {
 import { apply as applyCleanup, scan as scanCleanup } from "./cleanup.mjs";
 import { refreshDetachedCheckout, repositoryRoot } from "./hook.mjs";
 import {
+	actionsJobLocator,
 	BRANCH_KINDS,
 	branchBlockers,
 	diagnose,
@@ -43,7 +44,16 @@ import {
 	readPullRequest,
 	requiredCheckResult,
 } from "./pr-blockers.mjs";
-import { githubReadError, patrolPrWaits } from "./pr-wait.mjs";
+import {
+	githubReadError,
+	isCheckPart,
+	legacyCheckPull,
+	mergePrFinding,
+	patrolPrWaits,
+	previewPrFactDelivery,
+	renderPrFinding,
+	withPrFactDelivery,
+} from "./pr-wait.mjs";
 import {
 	ASK_ACTION_MAX,
 	ASK_DEADLINE_HOURS,
@@ -91,6 +101,7 @@ import {
 	reconcileOwners,
 	resolutionFact,
 	retryScopedHandoffs,
+	rewriteNotices,
 	scopedDeliveryNotice,
 	sessionBlocked,
 	sessionInTurn,
@@ -149,7 +160,7 @@ headRef{compare(headRef:"main"){aheadBy}}
 comments(last:30){nodes{id createdAt updatedAt body author{login}}}
 reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){nodes{id submittedAt body author{login} commit{oid}}}
 commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
-... on CheckRun{id name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId createdAt workflow{id}}}}
+... on CheckRun{id databaseId name status conclusion startedAt completedAt detailsUrl checkSuite{workflowRun{databaseId runAttempt createdAt workflow{id databaseId name}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}}}}}}}`;
 
 function hoursSince(iso, now) {
@@ -235,7 +246,56 @@ function pullFinding(
 	const issue = numbers.length === 1 ? numbers[0] : null;
 	if (issue && context.issueOpen(issue) === false) return null;
 	const problems = [];
-	const add = (kind, text, next) => problems.push({ kind, text, next });
+	const checkResults = Array.isArray(pull.checkResults)
+		? pull.checkResults
+		: [];
+	const local = context.owners[issue];
+	const claim = context.issueRead(issue);
+	const scope = {
+		issue,
+		pr: pull.number,
+		head: pull.headSha,
+		stamp: ownershipStamp(local),
+		claimPeriod:
+			claim?.complete && !claim?.error && claim.claim === local?.session
+				? claim.claimPeriod
+				: null,
+	};
+	const add = (kind, text, next, check) =>
+		problems.push({ kind, text, next, ...(check ? { check } : {}) });
+	const addNativeChecks = (results, next, state = pull.requiredChecks) => {
+		for (const check of results) {
+			const fact = {
+				runId: check.runId,
+				attempt: check.attempt,
+				checkId: check.checkId,
+				conclusion: String(check.conclusion).toLowerCase(),
+				workflowId: check.workflowId,
+				name: check.name,
+			};
+			const identity = createHash("sha256")
+				.update(
+					JSON.stringify([
+						scope,
+						fact,
+						check.name,
+						check.nodeId,
+						check.finishedAt,
+					]),
+				)
+				.digest("hex")
+				.slice(0, 20);
+			const locator = check.runId
+				? `，${check.workflowName ?? (check.workflowId ? `workflow ${check.workflowId}` : "workflow")} run ${check.runId}${check.attempt ? ` / attempt ${check.attempt}` : ""}`
+				: "";
+			add(
+				`checks:${pull.headSha}:${state}:${identity}`,
+				`当前 head \`${pull.headSha}\` 的必需检查 ${check.name}（${fact.conclusion}${locator}）`,
+				next,
+				fact,
+			);
+		}
+	};
 	const idle = Math.floor(hoursSince(pull.updatedAt, now));
 	const branch = detail
 		? detail.blockers.filter((item) => BRANCH_KINDS.has(item.kind))
@@ -258,6 +318,14 @@ function pullFinding(
 	}
 	for (const item of blocker ? (detail?.blockers ?? []) : []) {
 		if (BRANCH_KINDS.has(item.kind) || item.owner === "github") continue;
+		if (
+			item.kind === "check-failed" &&
+			detail.head === pull.headSha &&
+			item.checkResults?.some((check) => check.runId && check.attempt)
+		) {
+			addNativeChecks(item.checkResults, clause(item.next), "failed");
+			continue;
+		}
 		add(
 			item.kind,
 			`${clause(item.detail)}（${item.owner}）`,
@@ -299,8 +367,8 @@ function pullFinding(
 		extractAgentSessionId(pull.body) ||
 		null;
 	const status = context.sessionStatus(session);
-	// The current head's required checks ended after the owner's last hook
-	// event, so the owner has not seen the result, and no blocker waits on this
+	// A current terminal check is actionable even if the owner ran a hook later.
+	// A blocker or a review finding may already carry it; when no blocker waits on this
 	// PR, not even one this round resolved (#5376): tell it the result. A review that is due already says the
 	// checks passed. Its state names the head and the result, so each is told
 	// once; the owner need not declare a blocker to hear it.
@@ -311,9 +379,15 @@ function pullFinding(
 		!context.pullWaited?.(pull.number) &&
 		["passed", "failed"].includes(pull.requiredChecks) &&
 		!!pull.headSha &&
-		Number.isFinite(finished) &&
-		finished > (context.lastActive?.(session) ?? 0);
-	if (checksDone) {
+		Number.isFinite(finished);
+	if (checksDone && checkResults.length) {
+		addNativeChecks(
+			checkResults,
+			pull.requiredChecks === "passed"
+				? "按本会话当前 goal 继续推进这个 PR"
+				: "读失败 job 的日志并处理结果",
+		);
+	} else if (checksDone) {
 		const names = (pull.checkNames ?? []).join("、") || "必需检查";
 		add(
 			`checks:${pull.headSha}:${pull.requiredChecks}`,
@@ -342,31 +416,23 @@ function pullFinding(
 				: "由一个主会话接手或关闭本 PR",
 		);
 	if (problems.length === 0) return null;
-	return {
-		key: `pr-${pull.number}`,
-		state: problems
-			.map((item) => item.kind)
-			.sort()
-			.join(","),
-		text: line(
-			`PR #${pull.number}（${pull.title}）${pull.url}`,
-			[
-				...problems.map((item) => item.text),
-				...(status === "idle"
-					? [
-							`负责会话 ${session} 已 ${LEASE_HOURS} 小时以上没有回合（租约过期）`,
-						]
-					: []),
-			],
-			problems.map((item) => item.next),
-		),
-		sessions: ["active", "idle"].includes(status) ? [session] : [],
-		issues: issue ? [issue] : [],
-		// A stopped owner is woken for a review that is due and for a check
-		// result it has not seen.
-		wake: reviewDue || checksDone,
-		human: false,
-	};
+	const subject = `PR #${pull.number}（${pull.title}）${pull.url}`;
+	const suffix =
+		status === "idle"
+			? [`负责会话 ${session} 已 ${LEASE_HOURS} 小时以上没有回合（租约过期）`]
+			: [];
+	return renderPrFinding(
+		{
+			key: `pr-${pull.number}`,
+			prFinding: { scope, subject, suffix, parts: problems },
+			sessions: ["active", "idle"].includes(status) ? [session] : [],
+			issues: issue ? [issue] : [],
+			// A stopped owner is woken for actionable review and check results.
+			wake: reviewDue || checksDone || problems.some((item) => item.check),
+			human: false,
+		},
+		problems,
+	);
 }
 
 // registrarSessions() is who hears about a failing deploy chain: the session
@@ -1542,8 +1608,31 @@ export function mergedPullState(scan, diagnosis) {
 // it (`reads`); `kept` lists the `<session>|<key>` of notices written outside
 // deliver() that still hold. A session that cannot read keeps its notices for
 // whoever takes its Issues over.
+function effectiveFinding(finding, original, sentState) {
+	if (!finding) return null;
+	const previous = new Set(String(sentState ?? "").split(","));
+	const parts = finding.prFinding?.parts.filter(
+		(part) => !previous.has(part.kind),
+	);
+	const checkContext =
+		original.prFinding?.parts.some(isCheckPart) ||
+		[...previous].some((kind) => isCheckPart({ kind }));
+	if (parts && checkContext && !parts.length) return null;
+	const waking = parts?.filter(
+		(part) =>
+			part.check ||
+			part.kind.startsWith("checks:") ||
+			part.kind.startsWith("review:"),
+	);
+	return {
+		state: finding.state,
+		wake: waking ? waking.length > 0 : finding.wake === true,
+		...(waking?.length ? { parts: waking.map((part) => part.kind) } : {}),
+	};
+}
+
 export function deliver(
-	{ findings, evaluated, unsettled = [], kept = [] },
+	{ findings, evaluated, unsettled = [], kept = [], openPulls },
 	{
 		dir = stateDir(),
 		now = new Date(),
@@ -1576,8 +1665,21 @@ export function deliver(
 		for (const session of finding.sessions ?? []) {
 			const id = `${session}|${finding.key}`;
 			seen.add(id);
-			if (sent[id] === finding.state) continue;
-			notices.push({ session, finding, id });
+			if (
+				!finding.prFinding?.parts.some((part) => part.check) &&
+				sent[id] === finding.state
+			)
+				continue;
+			if (dryRun && finding.prFinding) {
+				const effective = previewPrFactDelivery(dir, session, finding);
+				const planned = effectiveFinding(effective, finding, sent[id]);
+				if (!planned || sent[id] === planned.state) continue;
+				notices.push({
+					session,
+					finding: { ...effective, wake: planned.wake },
+					id,
+				});
+			} else notices.push({ session, finding, id });
 		}
 		if (finding.human) {
 			const id = `human|${finding.key}`;
@@ -1628,16 +1730,54 @@ export function deliver(
 	const scopes = new Set(evaluated);
 	const unsettledKeys = new Set(unsettled);
 	const owners = readOwners({ dir });
+	const retainedFindings = new Set();
 	const gone = (session) => (item) =>
 		!String(item.key).includes("|") &&
 		pendingScopedHandoff(item, session, owners, now).length === 0 &&
 		!holds.has(`${session}|${item.key}`) &&
+		!retainedFindings.has(`${session}|${item.key}`) &&
 		scopes.has(scopeOf(item.key)) &&
 		!unsettledKeys.has(item.key);
 	const withdrawErrors = [];
 	for (const session of noticeSessions({ dir })) {
 		if (!reads(session)) continue;
 		try {
+			// A pending rerun may remove the current finding. Its earlier unread
+			// terminal check results still belong to the same responsible session.
+			if (openPulls) {
+				const retain = (notice) => {
+					const legacyPull = legacyCheckPull(notice);
+					if (legacyPull && gone(session)(notice)) {
+						const pull = openPulls.get(legacyPull);
+						const primary = extractPrimaryIssueNumbers(pull?.body ?? "");
+						if (
+							primary.length === 1 &&
+							(notice.issues?.length
+								? notice.issues.length === 1 && notice.issues[0] === primary[0]
+								: true) &&
+							owners[primary[0]]?.session === session
+						)
+							retainedFindings.add(`${session}|${notice.key}`);
+						return notice;
+					}
+					const structured = notice.prFinding;
+					if (
+						!structured ||
+						!gone(session)(notice) ||
+						!openPulls.has(structured.scope.pr) ||
+						owners[structured.scope.issue]?.session !== session
+					)
+						return notice;
+					const parts = structured.parts.filter(isCheckPart);
+					if (!parts.length) return notice;
+					retainedFindings.add(`${session}|${notice.key}`);
+					return parts.length === structured.parts.length
+						? notice
+						: renderPrFinding(notice, parts);
+				};
+				if (dryRun) peekNotices(session, { dir, now }).forEach(retain);
+				else rewriteNotices(session, retain, { dir });
+			}
 			const dropped = dryRun
 				? peekNotices(session, { dir, now }).filter(gone(session))
 				: dropNotices(session, gone(session), { dir, now });
@@ -1654,22 +1794,60 @@ export function deliver(
 	result.written = [];
 	for (const item of notices) {
 		try {
-			addNotice(
-				item.session,
-				{
+			const write = (finding) => {
+				const effective = effectiveFinding(
+					finding,
+					item.finding,
+					sent[item.id],
+				);
+				if (!effective) return false;
+				const notice = addNotice(
+					item.session,
+					{
+						key: finding.key,
+						state: finding.state,
+						text: finding.text,
+						issues: finding.issues,
+						prFinding: finding.prFinding,
+					},
+					{
+						dir,
+						now,
+						...(finding.prFinding ? { mergeUnread: mergePrFinding } : {}),
+						returnNotice: true,
+					},
+				);
+				return {
+					state: effective.state,
+					wake: effective.wake,
+					trigger: {
+						key: notice.key,
+						revision: notice.revision,
+						...(effective.parts ? { parts: effective.parts } : {}),
+					},
+				};
+			};
+			const written = item.finding.prFinding
+				? withPrFactDelivery(dir, item.session, item.finding, write)
+				: write(item.finding);
+			if (written) {
+				sent[item.id] = written.state;
+				const planned = result.notices.find(
+					({ session, key }) =>
+						session === item.session && key === item.finding.key,
+				);
+				if (planned && !written.wake) delete planned.wake;
+				result.written.push({
+					session: item.session,
 					key: item.finding.key,
-					state: item.finding.state,
-					text: item.finding.text,
-					issues: item.finding.issues,
-				},
-				{ dir, now },
-			);
-			sent[item.id] = item.finding.state;
-			result.written.push({
-				session: item.session,
-				key: item.finding.key,
-				wake: item.finding.wake === true,
-			});
+					wake: written.wake,
+					trigger: written.trigger,
+				});
+			} else
+				result.notices = result.notices.filter(
+					({ session, key }) =>
+						session !== item.session || key !== item.finding.key,
+				);
 		} catch (error) {
 			result.errors.push(
 				`${item.finding.key}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1680,7 +1858,12 @@ export function deliver(
 	const pending = new Set(unsettled);
 	const disappeared = (id) => {
 		const key = id.slice(id.indexOf("|") + 1);
-		return !seen.has(id) && done.has(scopeOf(key)) && !pending.has(key);
+		return (
+			!seen.has(id) &&
+			!retainedFindings.has(id) &&
+			done.has(scopeOf(key)) &&
+			!pending.has(key)
+		);
 	};
 	for (const id of Object.keys(occurred)) {
 		if (!disappeared(id)) continue;
@@ -2835,7 +3018,9 @@ export function githubStatus(run = gh, attempts = 3) {
 function pullWaitSignals(pull, contexts) {
 	const signals = [];
 	for (const check of contexts) {
-		const runId = check.checkSuite?.workflowRun?.databaseId;
+		const runId =
+			check.checkSuite?.workflowRun?.databaseId ??
+			actionsJobLocator(check.detailsUrl).runId;
 		if (
 			check.name === "PR Gate" &&
 			check.status === "COMPLETED" &&
@@ -2845,6 +3030,9 @@ function pullWaitSignals(pull, contexts) {
 			signals.push({
 				kind: "ci",
 				runId,
+				...(positiveNumber(check.checkSuite?.workflowRun?.runAttempt)
+					? { attempt: check.checkSuite.workflowRun.runAttempt }
+					: {}),
 				id: check.id,
 				at: check.completedAt,
 				conclusion: check.conclusion,
@@ -2944,6 +3132,7 @@ export function openPulls(run = gh) {
 				// The required checks that decided the state, and when the last of
 				// their results came in.
 				checkNames: checks.names,
+				checkResults: checks.results,
 				checksFinishedAt: checks.finishedAt,
 				// The current head has a review conclusion: a review of that commit,
 				// or a comment naming its full SHA.
@@ -3185,6 +3374,7 @@ function dropOldClaimCaches(dir) {
 // A cached claim comment as §5.3 reads it: its body rebuilt from the two
 // values, and a malformed block left malformed.
 const asClaimComment = ({ claim, id, ...comment }) => ({
+	id,
 	body: claim
 		? `<!-- agent-claim:start -->\nClaimed-By-Session: ${claim.claimed}\nHandoff-From: ${claim.from}\n<!-- agent-claim:end -->`
 		: "agent-claim:",
@@ -3395,9 +3585,9 @@ function ownershipIssues(cache, snapshot, now) {
 export function issueClaims(issues) {
 	return new Map(
 		[...issues].map(([number, item]) => {
-			const { current, claimedAt } = item.issue
+			const { current, claimedAt, claimPeriod } = item.issue
 				? resolveIssueClaimDiagnostics(item.issue, item.comments)
-				: { current: null, claimedAt: null };
+				: { current: null, claimedAt: null, claimPeriod: null };
 			// Only a read with the Issue body, its author's type and id, and its
 			// claim comments settles the claim; an open state alone does not.
 			// Without the author's id a handoff the author posted is not
@@ -3416,6 +3606,7 @@ export function issueClaims(issues) {
 					type: item.type,
 					claim: current,
 					claimedAt,
+					claimPeriod,
 					complete,
 					...(item.error ? { error: item.error } : {}),
 				},
@@ -3747,15 +3938,20 @@ export async function patrol({
 		let verifiedOwners = null;
 		if (reconciled && !dryRun) {
 			verifiedOwners = Object.fromEntries(
-				Object.entries(resolutionOwners).filter(([issue, owner]) => {
-					const read = claims.get(Number(issue));
-					return (
-						read?.open &&
-						read.complete &&
-						!read.error &&
-						read.claim === owner.session
-					);
-				}),
+				Object.entries(resolutionOwners)
+					.filter(([issue, owner]) => {
+						const read = claims.get(Number(issue));
+						return (
+							read?.open &&
+							read.complete &&
+							!read.error &&
+							read.claim === owner.session
+						);
+					})
+					.map(([issue, owner]) => [
+						issue,
+						{ ...owner, claimPeriod: claims.get(Number(issue))?.claimPeriod },
+					]),
 			);
 			outcome.errors.push(
 				...retryScopedHandoffs({ dir, now, owners: verifiedOwners }),
@@ -3941,7 +4137,13 @@ export async function patrol({
 			enabled: wakeSessions,
 		});
 		const delivery = deliver(
-			{ ...outcome, kept: [...timed.live, ...reviews.live] },
+			{
+				...outcome,
+				kept: [...timed.live, ...reviews.live],
+				openPulls: snapshot.pulls
+					? new Map(snapshot.pulls.map((pull) => [pull.number, pull]))
+					: null,
+			},
 			{
 				dir,
 				now,
@@ -3970,10 +4172,11 @@ export async function patrol({
 		}
 		const queuedWakes = new Map();
 		const wakeErrors = [];
-		const wakeUp = (session) => {
+		const wakeUp = (session, triggers) => {
 			let unread = 1;
 			try {
-				unread = Math.max(1, peekNotices(session, { dir, now }).length);
+				unread = peekNotices(session, { dir, now }).length;
+				if (!unread) return;
 			} catch {
 				// The count is only shown in the wake-up.
 			}
@@ -3992,6 +4195,8 @@ export async function patrol({
 				status,
 				inTurn,
 				unread,
+				requireUnread: true,
+				triggers,
 				rollout: path,
 				orca,
 			});
@@ -4014,17 +4219,23 @@ export async function patrol({
 			resolutionOwners,
 			personReviews: timed.personReviews,
 		});
-		const toWake = new Set(prWaitNotices.map(({ session }) => session));
+		const toWake = new Map();
+		const addWake = (session, trigger) => {
+			const triggers = toWake.get(session) ?? [];
+			triggers.push(trigger);
+			toWake.set(session, triggers);
+		};
+		for (const item of prWaitNotices) addWake(item.session, item.trigger);
 		for (const item of timedWrites.woken) {
 			if (
 				!item.notice.startsWith("resolved-") ||
 				currentResolutionIssues(item, resolutionOwners, readOwners({ dir }))
 					.length
 			)
-				toWake.add(item.session);
+				addWake(item.session, { key: item.notice });
 		}
 		for (const item of delivery.written ?? [])
-			if (item.wake) toWake.add(item.session);
+			if (item.wake) addWake(item.session, item.trigger);
 		const reminders = [];
 		const reminderSessions = new Set();
 		for (const item of reviews.due) {
@@ -4074,16 +4285,18 @@ export async function patrol({
 		// run lists the Codex owners it would wake: live, not in a turn and with
 		// no wake-up already in the queue.
 		if (wakeSessions && !dryRun) {
-			for (const session of toWake) wakeUp(session);
 			for (const session of reminderSessions)
 				if (
-					!toWake.has(session) &&
 					stopped(session) &&
 					peekNotices(session, { dir, now }).some(
 						(notice) => notice.state === "event-reminder",
 					)
 				)
-					wakeUp(session);
+					for (const reminder of reminders.filter(
+						(item) => item.session === session,
+					))
+						addWake(session, { key: reminder.key });
+			for (const [session, triggers] of toWake) wakeUp(session, triggers);
 		}
 		if (wakeSessions && dryRun)
 			for (const { session, wake: wakes } of notices)
