@@ -550,7 +550,7 @@ export function createConversationRuntimeV2(
 			: undefined;
 		if (decision && !path?.endsWith("/internal/runtime/v3/status")) {
 			assertCandidateCurrent();
-			if (path !== runtimeSkillEvidenceNegotiationPath) {
+			if (!path?.endsWith(runtimeSkillEvidenceNegotiationPath)) {
 				decision.sent = true;
 				if (path?.endsWith("/native-capability")) decision.nativeSent = true;
 			}

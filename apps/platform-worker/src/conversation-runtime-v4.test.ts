@@ -510,7 +510,13 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 							true,
 						);
 				}
-				return resolveRuntimeHost(input);
+				const target = await resolveRuntimeHost(input);
+				return target && mode === "negotiation unavailable"
+					? {
+							...target,
+							baseUrl: new URL("runtime-host/", target.baseUrl).href,
+						}
+					: target;
 			});
 			const runtimeFetch: typeof fetch = async (url, init) => {
 				const path = String(url);
