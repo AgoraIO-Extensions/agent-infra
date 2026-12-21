@@ -342,6 +342,8 @@ run/attempt、候选 digest、Browser 声明、V4 fingerprint 与专项回执，
 
 ## Claude Native 核心验收
 
+本节验证正式目录中的 Claude Native。具名 Paseo 预览按[四模板预览绑定](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)单独取证。
+
 Claude 静态绑定 `AGENT_INFRA_RUNTIME_DRIVER=claude`，只消费共享 Runtime 配置 V3 中
 `anthropic-messages-v1` 的 active 选项。目录明确 `bearer` 或 `api-key`；模型值使用实际
 模型名。Owner 的个人 Claude 配置不能作为部署默认值。配置、预检和投影规则见
@@ -385,7 +387,11 @@ Digest、source label、non-root/只读根/可写挂载，以及同一镜像运�
 
 ## Generic ACP 与 OpenCode 核心验证
 
-OpenCode 静态绑定 `AGENT_INFRA_RUNTIME_DRIVER=acp`，由同一个 Generic ACP Driver 消费
+本节仅验证原 OpenCode 直连 ACP 绑定。`acp` 是模板的 `driver` 字段值，不能据此推断 Provider。
+[Paseo stdio 预览](../../docs/architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)要求内置
+`opencode`，旧自定义 ACP 和直连 ACP 的结果不能用于验收该候选。
+
+直连路径通过 `AGENT_INFRA_RUNTIME_DRIVER=acp` 绑定，由 Generic ACP Driver 消费
 共享模型配置 V3 的 `anthropic-messages-v1` 选项。平台选项映射为原生
 `anthropic/<model>`，reasoning 经 ACP 的 `effort` 配置精确设置并复验；每 Turn 的
 Messages 传输只允许选中的模型、reasoning、endpoint 和 credential。Files、Connection
@@ -428,7 +434,10 @@ OpenCode 真实模型验收须分别运行 `--negative-target workspace` 和
 
 ## Pi RPC 核心 Driver
 
-Pi 静态绑定 `AGENT_INFRA_RUNTIME_DRIVER=pi`，消费与 Claude、Generic ACP 相同的
+本节验证 Pi 直连 RPC。内置 Pi Provider 的实际命令与工具请求按
+[候选矩阵](../../docs/architecture/HLD-agent-runtime-M1.md#paseo-stdio-候选的命令与-skill)另验。
+
+直连路径通过 `AGENT_INFRA_RUNTIME_DRIVER=pi` 绑定，消费与 Claude、Generic ACP 相同的
 Messages V3 配置。版本、源码和 CLI bundle 校验值以
 [pi-release.json](../../packages/agent-runtime/src/pi-release.json) 为准；采用方式与许可证见
 [第三方来源](../../packages/agent-runtime/THIRD_PARTY_NOTICES.md)。镜像构建和 Driver 启动均
@@ -459,11 +468,23 @@ CI 在固定 Linux 镜像中运行同一 conformance，并沿用 non-root、只�
 
 ## Paseo stdio 镜像组件
 
+### p3 具名预览
+
+仅 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 指定的四款新会话按
+[工程 Spec §13.5.4 的 p3 通道核验](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
+接入。[#5957](https://github.com/AgoraIO-Extensions/agent-infra/issues/5957) 核对原生启动及工具请求的实际往返，
+[#5817](https://github.com/AgoraIO-Extensions/agent-infra/issues/5817) 在 Host 复核原授权与原操作。
+以下原路径的进程、双向句柄和启动门证明不作为本次 p3 前置，原证明仍记为未通过。
+按 [Runtime HLD §11.2.1](../../docs/architecture/HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)
+分别记录组件、正式镜像和现场结果。声明存在、目录可见或组件测试通过均不能签收真实调用。
+
+### 原启动证明路径
+
 四模板从 `paseo-stdio` 阶段复制同一只读程序。受信启动方核对源码 revision 与程序 SHA-256，
 以空环境、工作目录 `/` 和固定命令
 `/usr/local/bin/node --disable-sigusr1 /opt/paseo/stdio/relay.mjs` 启动原生 MCP 子进程。
 
-候选接线位于 `runPaseoPodCompanion` 的 `launch`。受信启动方沿原启动链交付 Harness 与
+原方案要求在 `runPaseoPodCompanion` 的 `launch` 处接入。受信启动方沿原启动链交付 Harness 与
 relay 的 pidfd、原 Harness 端的 stdio 描述符、私有启动管道的写端以及已经建立的原 Host
 控制连接。`preparePaseoStdioPeer` 核对原进程、固定启动及原 stdin/stdout。匿名管道的
 两端必须指向同一内核管道且读写方向匹配；Unix stream socketpair 的两端必须由内核相互确认。
@@ -475,7 +496,9 @@ relay 保留 Harness 交付的 stdin/stdout，启动管道仅暂用 fd 3。受�
 字节。正常结束时，原许可仍有效的 Host 可以读完已认证连接留下的尾部字节。Host 控制连接
 任一方向结束或原许可撤销时封闭字节流，包括尚未交付的缓冲数据。撤销时 companion 用
 pidfd 终止已核实实例，原启动方负责回收子进程。当前普通 companion 入口继续使用原有装配。
-候选接线仍须核实实际 Provider 的启动行为及工具对控制挂载、daemon、原生管道的隔离。
+[组件测试](paseo/stdio-peer.linux.mjs)由测试进程交付上述句柄，未证明实际 Provider 能交付这些句柄。
+
+### 组件验证
 
 RuntimeHost 类型检查覆盖镜像控制组件的 TypeScript 源码。构建时使用锁定的 TypeScript
 编译器生成运行文件，再按四个最终目标回读相同程序。取得同一架构下的本地镜像 ID 后执行：
@@ -487,5 +510,5 @@ node deploy/runtime/paseo/verify-stdio-images.mjs \
 
 验证从各最终目标回读来源和摘要，在独立 Linux PID namespace 中以 UID/GID 1000、
 只读 rootfs、drop ALL、no-new-privileges 和默认 seccomp 跑组件测试。固定程序覆盖双向
-字节、半关闭、背压及异常退出。进程归属用受信测试 Harness 验证，真实 Provider 的启动和
-工具边界须在候选接线后验证。
+字节、半关闭、背压及异常退出。进程归属用受信测试 Harness 验证。真实 Provider 的启动和
+工具边界按所选路径分别核验。

@@ -2,15 +2,21 @@
 
 状态：accepted for #851 implementation
 
-2026-11-23：OpenCode 与 Pi 的固定版本、用户决定和实际保护见文末“2026-11-23 增补”；下文对 Pi 与 OpenCode 旧版本的“保持 `connection: false`”描述为历史记录，以增补为准。
+本文记录原有 OpenCode 直连 ACP、Pi 直连 RPC 的受保护 loopback 方案。增补前的评审问题、
+版本和 `connection: false` 结论保留为历史记录。适用绑定见
+[Runtime HLD §3.1](../architecture/HLD-agent-runtime-M1.md#31-标准-runtime)。
+
+[四模板 Paseo stdio 候选](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
+使用内置 Provider 和会话级固定入口。旧 loopback 的声明、开关与回执只用于原绑定，
+不作为候选的启用条件、兜底或验收证据。两条路径都由 Host 复核原授权并持有标准客户端。
 
 本 ADR 已获本次任务的架构方向批准；本次只批准 RuntimeHost consumer bridge 的边界，不批准真实 Token 启用、Connection 运行实现或生产验收。
 
 ## 背景
 
-当前固定的 OpenCode/Generic ACP 版本不能让 RuntimeHost 直接把 Connection
-凭据交给 native 进程。工程 Spec §13.5.4 当前要求原生 Connection MCP 配置保持为空，
-并禁止 Runtime 创建 MCP server；这份 ADR 明确提出需要评审的边界变化。ACP 的 `mcpServers` 请求可以携带 HTTP headers，但这些
+初次评审的 OpenCode/Generic ACP 版本不能让 RuntimeHost 直接把 Connection
+凭据交给 native 进程。当时的工程 Spec §13.5.4 要求原生 Connection MCP 配置保持为空，
+并禁止 Runtime 创建 MCP server。ACP 的 `mcpServers` 请求可以携带 HTTP headers，但这些
 headers 会进入 native ACP stdin；把 Connection OAuth access token 或获准 PAT
 放进该字段会越过 RuntimeHost 的受保护凭据边界。Pi 0.86 也没有 MCP session
 transport，因此继续保持 `connection: false`。
@@ -20,7 +26,7 @@ transport，因此继续保持 `connection: false`。
 操作的 intent、开始、结果确认和 unknown 屏障。缺少 native transport 适配时，
 这段能力无法被 Generic ACP Driver 使用。
 
-## 决策（待评审）
+## 初始桥接方案
 
 为支持具备已验证 ACP MCP transport 的固定 native 版本，增加一个
 **RuntimeHost-owned transport bridge**，其职责仅是把 Host 内部的
@@ -121,18 +127,16 @@ transport/dispatch 证据，因此本 ADR 不提供实现或 capability enable�
 
 ## 与当前工程 Spec 的关系
 
-当前 [工程 Spec §13.5.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)
-仍然优先采用 Driver 内直接消费标准 MCP，并要求原生 Connection MCP 配置保持为空。
-在本 ADR 被接受、固定 native artifact 通过门禁、且 §13.5.4 完成相应修订以前，
-这些现行要求继续有效，`connection: false` 不变；本 ADR 不能单独授权创建 MCP server、
-修改 Host 装配或启用 OpenCode/Pi。
+[工程 Spec §13.5.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)
+按实际绑定区分本地声明点。同一会话只能有一个入口，原生配置不得携带外部 Connection 地址或凭据。
+下文的版本限制针对当时的桥接评审，实际启用须核对具体发行物和受保护的 Host 装配。
 
 ## 能力门禁
 
 - 只有固定 native artifact 的 provenance 明确证明其 ACP `mcpServers` HTTP
   transport 会话级注册、不会把 headers 写入 native home/log/journal，并且
   具备 bounded initialization、tool discovery 和 session close 语义时，才可
-  开启该 bridge。当前仓库固定证据是 OpenCode `1.18.30`、ACP SDK `1.4.0`
+  开启该 bridge。初次评审使用 OpenCode `1.18.30`、ACP SDK `1.4.0`
   （见 `packages/agent-runtime/src/opencode-release.json`、
   `packages/agent-runtime/src/protected-mcp-compatibility.test.ts`）；这些测试只
   锁定版本/provenance，不证明受保护 headers 或 dispatch admission，故当前仍关闭。
@@ -170,7 +174,7 @@ tickets；不得把 bridge 当作 Connection 服务端或 Platform API 的第二
 
 ## 2026-11-23 增补：OpenCode 与 Pi 的受保护 loopback transport
 
-归属 [#4349](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349)。本节是 OpenCode 与 Pi 当前状态的唯一完整表述；Spec §13.5.4 只链接到这里。
+归属 [#4349](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349)。本节记录该次评审的发行版本和原桥接路径。实际版本见 [Runtime 兼容性说明](../../packages/agent-runtime/README.md#protected-connection-mcp-compatibility)。
 
 **用户决定。** 2026-11-23 用户决定：只要模板支持 MCP 就能用 Connection，不为各模板另设流程门禁
 （[评论 7088476261](https://github.com/AgoraIO-Extensions/agent-infra/issues/4349#issuecomment-7088476261)、

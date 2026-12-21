@@ -17,7 +17,7 @@
 - SDK 只接收非敏感的 Harness 配置。模型凭据按 Execution 交付给受保护的 Runtime 路径，不写入 Paseo 持久配置、普通事件或日志。
 - M1 主验收覆盖 create、prompt、stream、completion、restart、recovery、原生命令发现与调用、重复提交、跨 Conversation 隔离和凭据隔离。`/compact` 与 `/goal` 按各 Harness 的真实目录和支持状态验收。
 - Shell 和 NetworkPolicy 分别记录探针状态。原生文件和终端工具在所属 Sandbox 的工作区及权限内执行。探针失败时显示不可用，不能伪造为通过，也不阻塞不依赖这些能力的 Harness 主链路。
-- Paseo SDK 路径逐模板通过真实 Web 验收并核实原依赖与在途操作收口后，另行决定是否退役对应的自研 Driver。原绑定 Driver 只有符合工程 Spec §11.2 的准入条件时才可继续使用。
+- 四个标准模板的新增能力统一走 Paseo SDK。自研 Driver 按[工程 Spec §10.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#四模板-paseo-stdio-预览绑定)逐模板退役。原绑定仍须符合工程 Spec §11.2 的准入条件。各模板的替代范围、保留项及退役工单见 [Runtime HLD §3.1](../architecture/HLD-agent-runtime-M1.md#31-标准-runtime)。
 
 ### 受控预览的原生 MCP 入口
 
