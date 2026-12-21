@@ -370,8 +370,11 @@ test("native probe timeout retains the actual qualification failure and cleanup 
 
 test("workspace-write qualification distinguishes observed denial from other child outcomes", () => {
 	const marker = "synthetic-provider-workspace-write-ready";
+	const denial =
+		"bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.\n";
 	for (const [result, outcome] of [
 		[{ status: 0, stdout: marker }, "available"],
+		[{ status: 1, stderr: denial }, "namespace-denied"],
 		[
 			{ status: 1, stderr: "bwrap: No permissions to create new namespace" },
 			"namespace-denied",
@@ -383,7 +386,31 @@ test("workspace-write qualification distinguishes observed denial from other chi
 		[{ error: { code: "ENOENT" } }, "command-error"],
 		[{ status: null, signal: "SIGKILL" }, "signal"],
 		[{ status: 1, stderr: "synthetic-private-output" }, "unexpected-exit"],
+		[{ status: 1, stdout: denial }, "unexpected-exit"],
+		[{ status: 1, stdout: marker }, "unexpected-exit"],
+		[{ status: 2, stderr: denial }, "unexpected-exit"],
+		[{ status: 0, stderr: denial }, "unexpected-output"],
+		[{ status: 0, stdout: marker + "\n" }, "unexpected-output"],
 		[{ status: 0, stdout: "synthetic-private-output" }, "unexpected-output"],
+		[
+			{ status: 1, stderr: "bwrap: No permissions to create a new namespaces" },
+			"unexpected-exit",
+		],
+		[
+			{
+				status: 1,
+				stderr: "bwrap: Creating new namespace failed: Operation not permitted",
+			},
+			"unexpected-exit",
+		],
+		[
+			{
+				status: 1,
+				stderr:
+					"bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)",
+			},
+			"unexpected-exit",
+		],
 	]) {
 		assert.equal(workspaceWriteQualification(result, marker), outcome);
 	}

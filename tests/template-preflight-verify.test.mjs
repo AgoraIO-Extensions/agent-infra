@@ -57,7 +57,7 @@ test("mount verification rejects contradictory commands before inspecting the de
 	assert.match(result.stderr, /^PREFLIGHT_CAPACITY_MOUNT_INPUT_INVALID\n$/u);
 });
 
-test("a dispatch archive loads both read-only commands using the fixed root dependencies", (t) => {
+test("a dispatch archive loads read-only commands before the selected SDK dependencies", (t) => {
 	const archive = realpathSync(
 		mkdtempSync(join(tmpdir(), "preflight-verify-executor-")),
 	);
@@ -98,30 +98,66 @@ test("a dispatch archive loads both read-only commands using the fixed root depe
 	};
 	const dependencies = join(archive, "node_modules");
 	mkdirSync(dependencies);
-	for (const name of ["yaml", "typescript"]) {
-		const missing = run("--verify-live");
+	const install = (name) => {
+		cpSync(
+			dirname(fileURLToPath(import.meta.resolve(name + "/package.json"))),
+			join(dependencies, name),
+			{ recursive: true },
+		);
+	};
+	const modes = ["--verify-live", "--verify-capacity-mount"];
+	for (const mode of modes) {
+		const missing = run(mode);
 		assert.ifError(missing.error);
 		assert.equal(missing.status, 1);
-		assert.ok(
-			missing.stderr.includes("Cannot find package '" + name + "'"),
-			missing.stderr,
-		);
-		const source =
-			name === "yaml"
-				? import.meta.resolve("yaml/package.json")
-				: import.meta.resolve("typescript/package.json");
-		cpSync(dirname(fileURLToPath(source)), join(dependencies, name), {
-			recursive: true,
-		});
+		assert.equal(missing.stdout, "");
+		assert.match(missing.stderr, /Cannot find package 'yaml'/u, mode);
 	}
-	for (const mode of ["--verify-live", "--verify-capacity-mount"]) {
-		const result = run(mode);
-		assert.ifError(result.error);
-		assert.deepEqual(
-			[result.status, result.stdout, result.stderr],
-			[2, "", "template-preflight: TEMPLATE_PREFLIGHT_INPUT_INVALID\n"],
+	const verifyUnselectedInput = () => {
+		for (const mode of modes) {
+			const result = run(mode);
+			assert.ifError(result.error);
+			assert.deepEqual(
+				[result.status, result.stdout, result.stderr],
+				[2, "", "template-preflight: TEMPLATE_PREFLIGHT_INPUT_INVALID\n"],
+				mode,
+			);
+		}
+	};
+	install("yaml");
+	verifyUnselectedInput();
+
+	// The real SDK planner loads TypeScript through the archived configuration parser.
+	const loadSdkPlanner = () =>
+		spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"--eval",
+				[
+					'import assert from "node:assert/strict";',
+					'import { retainedSdkCapacityPlan } from "./deploy/ack/retained-sdk-capacity.ts";',
+					'assert.equal(typeof retainedSdkCapacityPlan, "function");',
+				].join("\n"),
+			],
+			{ cwd: archive, encoding: "utf8" },
 		);
-	}
+	const missingSdk = loadSdkPlanner();
+	assert.ifError(missingSdk.error);
+	assert.deepEqual([missingSdk.status, missingSdk.stdout], [1, ""]);
+	assert.match(
+		missingSdk.stderr,
+		/Cannot find package 'typescript' imported from [^\r\n]+\/deploy\/ack\/configuration-source-preflight\.ts/u,
+	);
+
+	install("typescript");
+	const sdkPlanner = loadSdkPlanner();
+	assert.ifError(sdkPlanner.error);
+	assert.deepEqual(
+		[sdkPlanner.status, sdkPlanner.stdout, sdkPlanner.stderr],
+		[0, "", ""],
+	);
+	verifyUnselectedInput();
 });
 
 const sourceSha = "a".repeat(40);
