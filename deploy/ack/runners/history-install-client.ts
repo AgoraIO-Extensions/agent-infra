@@ -637,7 +637,7 @@ export async function historyInstallClient(
 		let active = false;
 		let attempt: string | undefined;
 		let confirmedGrant: { uid: string; resourceVersion: string } | undefined;
-		let grantChanged = false;
+		let grantUnrecoverable = false;
 		let recoveryDelete = false;
 		const requireTarget = () => {
 			assert(!signal.aborted, interruptedError);
@@ -677,7 +677,7 @@ export async function historyInstallClient(
 		const kubectl: InstallCommands["kubectl"] = async (argv, body) => {
 			const command = kubectlCommand(selected, argv, body);
 			const withdrawAttempt = command.removal !== undefined && attempt !== undefined;
-			const canWithdraw = withdrawAttempt && confirmedGrant && !grantChanged && !recoveryDelete && same(command.removal, confirmedGrant);
+			const canWithdraw = withdrawAttempt && confirmedGrant && !grantUnrecoverable && !recoveryDelete && same(command.removal, confirmedGrant);
 			if (withdrawAttempt) assert(canWithdraw, sourceChangedError);
 			const canRecover = attempt !== undefined && (command.readsGrant || canWithdraw);
 			// Once a grant create was issued, only its named read and UID/version withdrawal can
@@ -704,14 +704,18 @@ export async function historyInstallClient(
 					}
 					if (canWithdraw) recoveryDelete = true;
 				}
-			}, command.attempt ? stdout => { confirmedGrant = identifyGrant(stdout); } : undefined);
+			}, command.attempt ? stdout => {
+				confirmedGrant = identifyGrant(stdout);
+				// An unusable success receipt cannot be replaced by a later observation.
+				grantUnrecoverable = confirmedGrant === undefined;
+			} : undefined);
 			if (result.status !== 0)
 				return { status: result.status, stdout: "", stderr: probeDiagnostic(command.args, result.stdout, result.stderr) };
 			if (command.readsGrant && attempt !== undefined) {
 				const observed = identifyGrant(result.stdout);
-				if (confirmedGrant && !same(observed, confirmedGrant)) grantChanged = true;
-				if (!observed || grantChanged) return { status: 0, stdout: "", stderr: "" };
-				// Only an unconfirmed create can acquire its identity from a named read.
+				if (confirmedGrant && !same(observed, confirmedGrant)) grantUnrecoverable = true;
+				if (!observed || grantUnrecoverable) return { status: 0, stdout: "", stderr: "" };
+				// Only an unknown create result can acquire its identity from a named read.
 				confirmedGrant ??= observed;
 			}
 			return { ...result, stderr: "" };

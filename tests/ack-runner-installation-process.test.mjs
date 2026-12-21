@@ -348,13 +348,11 @@ async function command() {
 		console.error(diagnostic);
 		process.exitCode = 1;
 		return;
-	} else if (
-		scenario === "known-grant-current" ||
-		scenario === "known-grant-source-changed"
-	) {
+	} else if (scenario.startsWith("known-grant-")) {
 		const creating = args[0] === "create";
 		if (creating && scenario === "known-grant-source-changed")
 			writeFileSync(join(config, "..", "source"), "drifted after create");
+		if (creating && scenario === "known-grant-empty-receipt") return;
 		if (creating || args[2] === "get")
 			return void console.log(
 				JSON.stringify({
@@ -363,6 +361,13 @@ async function command() {
 						...binding.metadata,
 						uid: "fixture-uid",
 						resourceVersion: creating ? "7" : "8",
+						...(creating &&
+							scenario === "known-grant-conflicting-receipt" && {
+								annotations: {
+									"agent-infra.agora.io/workload-grant-attempt":
+										"different-attempt",
+								},
+							}),
 					},
 				}),
 			);
@@ -1000,8 +1005,13 @@ for (const scenario of ["recovery", "wrong-grant", "recover-ca"]) {
 	);
 }
 
-for (const scenario of ["known-grant-current", "known-grant-source-changed"]) {
-	test(`the bound client preserves the confirmed pair for ${scenario}`, async (t) => {
+for (const scenario of [
+	"known-grant-current",
+	"known-grant-source-changed",
+	"known-grant-empty-receipt",
+	"known-grant-conflicting-receipt",
+]) {
+	test(`the bound client refuses to replace a success receipt for ${scenario}`, async (t) => {
 		const { client, root, events } = await fixture(t, scenario);
 		const install = client.installation(
 			{ action: "production-workloads" },
@@ -1012,6 +1022,8 @@ for (const scenario of ["known-grant-current", "known-grant-source-changed"]) {
 			await assert.rejects(creating, {
 				message: "RUNNER_INSTALL_SOURCE_CHANGED",
 			});
+		else if (scenario === "known-grant-empty-receipt")
+			assert.deepEqual(await creating, { status: 0, stdout: "", stderr: "" });
 		else
 			assert.equal(
 				JSON.parse((await creating).stdout).metadata.resourceVersion,

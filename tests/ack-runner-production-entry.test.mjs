@@ -199,9 +199,15 @@ async function run(t, action, laneHistory, mode, override) {
 			if (mode === "lost-target") replace(ca);
 			if (mode === "granted-config") replace(selection.kubeconfig);
 			if (mode === "granted-lane") replace(input.lanePath);
-			if (mode === "different-uid" || mode === "different-version") {
+			if (
+				mode === "different-uid" ||
+				mode === "different-version" ||
+				mode === "incomplete-different-uid" ||
+				mode === "incomplete-different-version"
+			) {
 				assert.equal(result.status, 0);
-				const receipt = JSON.parse(result.stdout).metadata;
+				const response = JSON.parse(result.stdout);
+				const receipt = response.metadata;
 				assert.equal(receipt.uid, "object-uid");
 				assert.equal(receipt.resourceVersion, "42");
 				replace(
@@ -211,9 +217,14 @@ async function run(t, action, laneHistory, mode, override) {
 					),
 				);
 				const live = target.fresh().metadata;
-				if (mode === "different-uid") live.uid = "different-grant-uid";
+				if (mode.endsWith("-uid")) live.uid = "different-grant-uid";
 				live.resourceVersion = "43";
 				assert.deepEqual(live.annotations, receipt.annotations);
+				if (mode.startsWith("incomplete-")) {
+					if (mode.endsWith("-uid")) delete receipt.resourceVersion;
+					else delete receipt.uid;
+					result = { ...result, stdout: JSON.stringify(response) };
+				}
 			}
 			if (mode === "replaced-grant") {
 				const binding = target.fresh();
@@ -390,8 +401,13 @@ for (const action of Object.keys(writes)) {
 			);
 		});
 	}
-	for (const mode of ["different-uid", "different-version"]) {
-		test(`${action} refuses to delete the later ${mode === "different-uid" ? "grant UID" : "grant version"}`, {
+	for (const mode of [
+		"different-uid",
+		"different-version",
+		"incomplete-different-uid",
+		"incomplete-different-version",
+	]) {
+		test(`${action} refuses to delete the later ${mode.endsWith("-uid") ? "grant UID" : "grant version"} after ${mode.startsWith("incomplete-") ? "an incomplete" : "a full"} receipt`, {
 			skip: !helm,
 		}, async (t) => {
 			const result = await run(t, action, history, mode);
@@ -429,7 +445,7 @@ for (const action of Object.keys(writes)) {
 			);
 			assert.equal(
 				result.binding.metadata.uid,
-				mode === "different-uid" ? "different-grant-uid" : "object-uid",
+				mode.endsWith("-uid") ? "different-grant-uid" : "object-uid",
 			);
 			assert.equal(result.binding.metadata.resourceVersion, "43");
 		});
