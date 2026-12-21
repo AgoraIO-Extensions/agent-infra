@@ -156,8 +156,14 @@ if (args[0] === "run") {
       const architecture = process.env.PLATFORM.split("/")[1];
       const artifact = release.artifacts[architecture];
       const evidence = { schemaVersion: 2, status: "passed", capability: "official-model-only", containerBoundaryTools: {environment:"docker", mode:"container-boundary", policy:"workspace-write", status:"passed"}, codexVersion: release.provenance.codexVersion, installation: { platform: "linux", architecture, releaseSha256: "sha256:" + createHash("sha256").update(bytes).digest("hex"), archiveSha256: artifact.archiveSha256, executableSha256: artifact.executableSha256 }, configurationSchemaVersion: 2, configVersion: "synthetic-active-v2", processAccess: Object.fromEntries(["shell", "code-mode"].map((kind) => [kind, { hostCredentialAccess: "denied", syntheticEnvironmentCanaryMatched: true, syntheticPipeCanaryMatched: true, modelLoopbackEnvironmentPermission: "permitted", driverPipeLinkAccess: "permitted" }])), checks: ["configuration-fail-closed", "native-active-default-model", "native-execution-selection", "submit-idempotency", "selection-conflict", "grant-and-agent-binding", "persistent-runtime-restart", "http-failures-redacted", "stream-failures-redacted", "cancellation-aborts-upstream", "host-protected-open-denied", "native-shell-sandboxed-within-conversation", "native-code-mode-sandboxed-within-conversation", "native-apply-patch-no-outside-effects", "recursive-native-storage-redacted", "personal-configuration-isolated"] };
-      if (process.env.FAKE_RUNTIME_TOOL_NAMESPACE_UNAVAILABLE === "1") {
-        evidence.containerBoundaryTools = { environment: "docker", mode: "container-boundary", policy: "workspace-write", status: "unavailable", reason: "namespace-denied" };
+      if (process.env.FAKE_RUNTIME_TOOL_NAMESPACE_STDERR) {
+        const { workspaceWriteQualification } = await import(${JSON.stringify(pathToFileURL(resolve(repositoryRoot, "tests/runtime-image-probe.mjs")).href)});
+        const qualification = workspaceWriteQualification(
+          { status: 1, stderr: process.env.FAKE_RUNTIME_TOOL_NAMESPACE_STDERR },
+          "synthetic-provider-workspace-write-ready",
+        );
+        if (qualification !== "namespace-denied") process.exit(1);
+        evidence.containerBoundaryTools = { environment: "docker", mode: "container-boundary", policy: "workspace-write", status: "unavailable", reason: qualification };
         evidence.processAccess = null;
         evidence.checks = evidence.checks.filter((name) => !name.startsWith("native-shell-") && !name.startsWith("native-code-mode-") && !name.startsWith("native-apply-patch-"));
       }
@@ -807,7 +813,11 @@ test("standard template publication uses stable architecture tags and preserves 
 		const result = build(
 			manifestPath,
 			directory,
-			{ IMAGE_TAG: "main", FAKE_RUNTIME_TOOL_NAMESPACE_UNAVAILABLE: "1" },
+			{
+				IMAGE_TAG: "main",
+				FAKE_RUNTIME_TOOL_NAMESPACE_STDERR:
+					"bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.\n",
+			},
 			"registry.example/agent-infra",
 			["--images=codex,claude,opencode,pi"],
 		);
