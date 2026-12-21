@@ -144,7 +144,6 @@ export const conversationExecutions = platformSchema.table(
 			.default(0)
 			.notNull(),
 		lastRuntimeCursor: text("last_runtime_cursor"),
-		skillEvidence: jsonb("skill_evidence"),
 		modelConfigurationRevision: bigint("model_configuration_revision", {
 			mode: "number",
 		}),
@@ -188,6 +187,7 @@ export const conversationExecutions = platformSchema.table(
 		}),
 		checkpointAdmission: jsonb("checkpoint_admission"),
 		checkpointResult: jsonb("checkpoint_result"),
+		skillEvidence: jsonb("skill_evidence"),
 	},
 	(table) => [
 		check(
