@@ -17,6 +17,7 @@ import type {
 	RuntimeNativeCapabilityRequestV5,
 	RuntimeNativeCapabilityRequestV6,
 	RuntimeRestoreExecutionKeyRequestV4,
+	RuntimeStatusResponseV3,
 	RuntimeStatusV1,
 } from "@agent-infra/contracts/runtime";
 import {
@@ -54,7 +55,10 @@ import {
 	type WorkloadReconciliationStateV1,
 } from "@agent-infra/platform-core";
 import type { RelayKeyWorkerDecryptorV1 } from "@agent-infra/secret-store/worker";
-import { createWorkerRuntimeGrantSignerV2 } from "./runtime-grant-signer.js";
+import {
+	createWorkerRuntimeGrantSignerV2,
+	runtimeGrantLifetimeMs,
+} from "./runtime-grant-signer.js";
 import { createWorkerRuntimeGrantSignerV4 } from "./runtime-grant-signer-v4.js";
 import {
 	createWorkerRuntimeHostClientV3,
@@ -158,7 +162,9 @@ export interface ConversationLegacyControlStoreV2 {
 	): Promise<ConversationLegacyControlRecoveryV2 | null>;
 }
 
-export type CandidateDecisionHoldV1 = (() => Promise<void>) & {
+export type CandidateDecisionHoldV1 = ((
+	assertReleaseCurrent?: () => Promise<void>,
+) => Promise<void>) & {
 	assertCurrent(): void;
 };
 
@@ -488,12 +494,28 @@ export function createConversationRuntimeV2(
 		reconnectDelayMs > 30_000
 	)
 		throw new TypeError("Conversation reconnect interval is invalid");
-	const candidateDecision = new AsyncLocalStorage<{
+	type CandidateTransport = {
 		hold: CandidateDecisionHoldV1;
 		sent: boolean;
 		pendingReadiness: number;
 		closed: boolean;
-	}>();
+		nativeSent: boolean;
+		nativeItemId?: string;
+	};
+	const candidateDecision = new AsyncLocalStorage<CandidateTransport>();
+	// Only the transport that registered and sent the original native operation
+	// can settle it. A new process has no release capability for these entries.
+	const nativeCandidateDispatches = new Map<
+		string,
+		{
+			decision: CandidateTransport;
+			binding: ReturnType<typeof nativeCandidateBinding>;
+			deliveryFence: number;
+			executionDeliveryFence: number;
+			settling?: boolean;
+		}
+	>();
+
 	function assertCandidateCurrent() {
 		const decision = candidateDecision.getStore();
 		if (decision?.closed)
@@ -521,13 +543,13 @@ export function createConversationRuntimeV2(
 	}
 	const fetchWithCandidateDeadline: typeof fetch = (input, init) => {
 		const decision = candidateDecision.getStore();
-		const url = input instanceof Request ? input.url : String(input);
-		if (
-			decision &&
-			!new URL(url).pathname.endsWith("/internal/runtime/v3/status")
-		) {
+		const path = decision
+			? new URL(input instanceof Request ? input.url : String(input)).pathname
+			: undefined;
+		if (decision && !path?.endsWith("/internal/runtime/v3/status")) {
 			assertCandidateCurrent();
 			decision.sent = true;
+			if (path?.endsWith("/native-capability")) decision.nativeSent = true;
 		}
 		return (options.fetch ?? fetch)(input, init);
 	};
@@ -1080,6 +1102,7 @@ export function createConversationRuntimeV2(
 		command: Command,
 		signal: AbortSignal,
 		allowCursorProgress = false,
+		options?: { skipControlReadiness: true },
 	) {
 		return observeDrainStage(
 			prepared.context.claim,
@@ -1091,6 +1114,7 @@ export function createConversationRuntimeV2(
 					command,
 					signal,
 					allowCursorProgress,
+					options,
 				),
 		);
 	}
@@ -1099,6 +1123,7 @@ export function createConversationRuntimeV2(
 		command: Command,
 		signal: AbortSignal,
 		allowCursorProgress = false,
+		checks?: { skipControlReadiness: true },
 	) {
 		const state = await stateFor(prepared.context, signal);
 		const decision = await current(prepared.context, state, command, signal);
@@ -1147,6 +1172,7 @@ export function createConversationRuntimeV2(
 						: {}),
 					purpose: decision.authority.purpose,
 					command,
+					...checks,
 					// 准备阶段最后一次解析已对同一 Pod 完成签名 readiness，发送前复核沿用（#2134）。
 					...(!prepared.context.claim.archiveRecovery
 						? { reuseSignedReadiness: true as const }
@@ -1636,7 +1662,7 @@ export function createConversationRuntimeV2(
 	}
 	async function acknowledgePrepared(
 		prepared: Awaited<ReturnType<typeof prepare>>,
-		confirmedCursor: string,
+		request: ConversationRuntimeEventRequestV1 & { confirmedCursor: string },
 		signal: AbortSignal,
 		assertCurrent?: () => Promise<void>,
 	) {
@@ -1645,7 +1671,7 @@ export function createConversationRuntimeV2(
 		try {
 			await acknowledgePreparedCore(
 				prepared,
-				confirmedCursor,
+				request.confirmedCursor,
 				signal,
 				assertCurrent,
 			);
@@ -1655,6 +1681,12 @@ export function createConversationRuntimeV2(
 		} finally {
 			recordDrainStage(prepared.context.claim, "drain.ack", startedAt, outcome);
 		}
+		if (prepared.state.runtimeCursor === request.confirmedCursor)
+			await recheckNativeCandidateAfterAcknowledgement(
+				prepared,
+				request,
+				signal,
+			);
 	}
 	async function acknowledgePreparedCore(
 		prepared: Awaited<ReturnType<typeof prepare>>,
@@ -1705,18 +1737,192 @@ export function createConversationRuntimeV2(
 			}),
 		};
 	}
-	async function latch(
+	function nativeCandidateBinding(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+	) {
+		const { state, target, base } = prepared;
+		const sandbox = state.sandboxResource;
+		const { operation, ...scope } = base;
+		return {
+			scope,
+			operationId: operation.id,
+			digest: state.originalOperationDigest,
+			originalHostSessionRef: state.originalSubmitHostSessionRef,
+			checkpoint: state.requiredCheckpointSequence,
+			candidate: sandbox?.paseoStdioCandidate,
+			sandbox: sandbox?.sandbox,
+			resourceFence: sandbox?.resourceFence,
+			podUid: sandbox?.observation?.resources.find(
+				(resource) => resource.kind === "Pod",
+			)?.uid,
+			registeredRuntime: state.registeredRuntime,
+			host: {
+				baseUrl: target.baseUrl,
+				serviceToken: target.serviceToken,
+				workerId: target.workerId,
+			},
+		};
+	}
+
+	function trackNativeCandidateDispatch(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+	) {
+		const decision = candidateDecision.getStore();
+		if (!decision || !prepared.state.sandboxResource?.paseoStdioCandidate)
+			return;
+		const { claim } = prepared.context;
+		if (nativeCandidateDispatches.has(claim.itemId))
+			unavailable("RUNTIME_ACCEPTANCE_UNKNOWN");
+		const binding = nativeCandidateBinding(prepared);
+		if (
+			!binding.digest ||
+			!binding.scope.hostSessionRef ||
+			(!binding.podUid && !binding.registeredRuntime) ||
+			binding.originalHostSessionRef !== binding.scope.hostSessionRef
+		)
+			return;
+		decision.nativeItemId = claim.itemId;
+		nativeCandidateDispatches.set(claim.itemId, {
+			decision,
+			binding,
+			deliveryFence: claim.deliveryFence,
+			executionDeliveryFence: claim.executionDeliveryFence,
+		});
+	}
+
+	function forgetNativeCandidateDispatch(decision: CandidateTransport) {
+		const itemId = decision.nativeItemId;
+		if (
+			itemId !== undefined &&
+			nativeCandidateDispatches.get(itemId)?.decision === decision
+		)
+			nativeCandidateDispatches.delete(itemId);
+	}
+
+	function pendingNativeCandidateDispatch(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+	) {
+		const { claim } = prepared.context;
+		const original = nativeCandidateDispatches.get(claim.itemId);
+		if (
+			!original ||
+			original.settling ||
+			!original.decision.closed ||
+			!original.decision.nativeSent ||
+			original.decision.pendingReadiness !== 0 ||
+			claim.metadataRecovery ||
+			claim.archiveRecovery ||
+			(claim.operation !== "conversation.native-capability.invoke.v1" &&
+				claim.operation !== "conversation.native-capability.invoke.v2") ||
+			claim.deliveryFence < original.deliveryFence ||
+			claim.executionDeliveryFence < original.executionDeliveryFence ||
+			claim.deliveryFence < claim.executionDeliveryFence ||
+			!isDeepStrictEqual(nativeCandidateBinding(prepared), original.binding)
+		)
+			return;
+		return original;
+	}
+
+	function queryOriginalStatus(
 		prepared: Awaited<ReturnType<typeof prepare>>,
 		signal: AbortSignal,
 	) {
 		const body = originalStatusBody(prepared);
-		await prepared.client.recoverStatus(
+		return prepared.client.recoverStatus(
 			{
 				...body,
 				grant: signRequest(body, prepared.authority, "session.status"),
 			},
 			signal,
 		);
+	}
+
+	async function settleNativeCandidateDispatch(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+		response: RuntimeStatusResponseV3,
+		statusStartedAt: number,
+		signal: AbortSignal,
+	) {
+		const original = pendingNativeCandidateDispatch(prepared);
+		if (
+			!original ||
+			response.outcome !== "found" ||
+			response.operationOutcome === "busy" ||
+			!executionStatusTerminal(response.status) ||
+			(executionStatusTerminal(prepared.state.executionStatus) &&
+				response.status !== prepared.state.executionStatus) ||
+			response.executionId !== prepared.context.claim.executionId ||
+			response.hostSessionRef !== original.binding.scope.hostSessionRef
+		)
+			return;
+
+		original.settling = true;
+		try {
+			// Recheck the current recovery lease and live Host route after the read.
+			// A new outbox claim can advance the fence but must prove the same operation.
+			await original.decision.hold(async () => {
+				await assertCurrentPrepared(prepared, "session.status", signal, true, {
+					skipControlReadiness: true,
+				});
+				signal.throwIfAborted();
+				const age = now() - statusStartedAt;
+				if (age < 0 || age >= runtimeGrantLifetimeMs)
+					unavailable("RUNTIME_FENCE_STALE");
+				original.decision.hold.assertCurrent();
+			});
+			forgetNativeCandidateDispatch(original.decision);
+		} catch {
+			// Keep the original capability for a later, independently verified read.
+			// Recovery of the execution and its events does not depend on this CAS.
+		} finally {
+			original.settling = false;
+		}
+	}
+
+	async function recheckNativeCandidateAfterAcknowledgement(
+		acknowledgement: Awaited<ReturnType<typeof prepare>>,
+		request: ConversationRuntimeEventRequestV1,
+		signal: AbortSignal,
+	) {
+		if (
+			!executionStatusTerminal(acknowledgement.state.executionStatus) ||
+			!nativeCandidateDispatches.has(acknowledgement.context.claim.itemId)
+		)
+			return;
+		// The committed cursor only prompts an independent Host read. The ACK is
+		// already complete and must remain so if the original proof is unavailable.
+		const active = AbortSignal.any([
+			signal,
+			AbortSignal.timeout(runtimeGrantLifetimeMs),
+		]);
+		try {
+			const prepared = await prepare(request, "session.status", active);
+			if (
+				prepared.state.executionStatus !==
+					acknowledgement.state.executionStatus ||
+				prepared.state.runtimeCursor !== acknowledgement.state.runtimeCursor ||
+				!pendingNativeCandidateDispatch(prepared)
+			)
+				return;
+			const startedAt = now();
+			const status = await bounded(
+				queryOriginalStatus(prepared, active),
+				active,
+			);
+			await bounded(
+				settleNativeCandidateDispatch(prepared, status, startedAt, active),
+				active,
+			);
+		} catch {
+			// Keep the registration for a later verified read by its original owner.
+		}
+	}
+
+	async function latch(
+		prepared: Awaited<ReturnType<typeof prepare>>,
+		signal: AbortSignal,
+	) {
+		await queryOriginalStatus(prepared, signal);
 	}
 	async function recover(
 		request: OriginalStatusRequest | ConversationRuntimeStatusRequestV2,
@@ -1727,6 +1933,7 @@ export function createConversationRuntimeV2(
 		const prepared = await prepare(request, "session.status", active);
 		const { context, state, authority, client, route } = prepared;
 		const canRestoreOriginalKey =
+			!nativeCandidateDispatches.has(context.claim.itemId) &&
 			state.runtimeSubmitProtocol === "v4" &&
 			state.executionStatus === "processing" &&
 			authority.purpose === "business" &&
@@ -1963,12 +2170,9 @@ export function createConversationRuntimeV2(
 				unavailable("RUNTIME_ROUTE_STALE");
 			return { ...binding, schemaVersion: 2 as const };
 		}
+		const statusStartedAt = now();
 		const response =
-			confirmedStatus ??
-			(await client.recoverStatus(
-				{ ...body, grant: signRequest(body, authority, "session.status") },
-				active,
-			));
+			confirmedStatus ?? (await queryOriginalStatus(prepared, active));
 		if (context.claim.archiveRecovery?.preflightFence !== undefined) {
 			// Match the original signed route and durable operation again after the remote wait.
 			const afterProof = await prepare(request, "session.status", active);
@@ -1983,6 +2187,14 @@ export function createConversationRuntimeV2(
 			)
 				unavailable("RUNTIME_ROUTE_STALE");
 		}
+
+		if (!confirmedStatus)
+			await settleNativeCandidateDispatch(
+				prepared,
+				response,
+				statusStartedAt,
+				active,
+			);
 
 		if (
 			archiveTarget &&
@@ -2068,26 +2280,43 @@ export function createConversationRuntimeV2(
 		action: () => Promise<T>,
 		completed: (result: T) => boolean,
 	): Promise<T> {
-		const decision = { hold, sent: false, pendingReadiness: 0, closed: false };
+		const decision: CandidateTransport = {
+			hold,
+			sent: false,
+			pendingReadiness: 0,
+			closed: false,
+			nativeSent: false,
+		};
+		async function release() {
+			try {
+				await hold();
+				forgetNativeCandidateDispatch(decision);
+			} catch {
+				// An exact original-operation read can settle a native registration.
+			}
+		}
 		let result: T;
 		try {
 			result = await candidateDecision.run(decision, action);
 		} catch (error) {
 			if (!decision.sent && decision.pendingReadiness === 0) {
 				decision.closed = true;
-				await hold().catch(() => {});
+				await release();
 				throw unsentFailure(error);
 			}
+			// Seal the original transport before any later status read can settle it.
+			if (decision.nativeItemId !== undefined) decision.closed = true;
 			if (error instanceof ConversationRuntimeHostError && error.notSent)
 				throw new ConversationRuntimeHostError(error.code, error.retryable);
 			throw error;
 		}
+		if (decision.nativeItemId !== undefined) decision.closed = true;
 		if (
 			decision.pendingReadiness === 0 &&
 			(!decision.sent || completed(result))
 		) {
 			decision.closed = true;
-			await hold().catch(() => {});
+			await release();
 		}
 		return result;
 	}
@@ -2171,6 +2400,7 @@ export function createConversationRuntimeV2(
 					denied();
 				}
 				if (request.operation === "native-capability.invoke") {
+					trackNativeCandidateDispatch(prepared);
 					if (context.claim.nativeCapabilityV6) {
 						const binding = context.claim.nativeCapabilityV6;
 						if (!state.hostSessionRef || authority.purpose !== "business")
@@ -2471,17 +2701,13 @@ export function createConversationRuntimeV2(
 				const reusing = prepared.routeProof === proven.routeProof;
 				let reuseRejected = false;
 				try {
-					await acknowledgePrepared(
-						prepared,
-						request.confirmedCursor,
-						active,
-						() =>
-							assertCurrentPrepared(prepared, "events.ack", active).catch(
-								(error: unknown) => {
-									reuseRejected = reusing;
-									throw error;
-								},
-							),
+					await acknowledgePrepared(prepared, request, active, () =>
+						assertCurrentPrepared(prepared, "events.ack", active).catch(
+							(error: unknown) => {
+								reuseRejected = reusing;
+								throw error;
+							},
+						),
 					);
 					drains.set(prepared.context, prepared);
 					if (prepared.context.claim.archiveRecovery)
@@ -2505,7 +2731,7 @@ export function createConversationRuntimeV2(
 				const prepared = await prepareEventStep(request, "events.ack", active);
 				drains.set(prepared.context, prepared);
 				try {
-					await acknowledgePrepared(prepared, request.confirmedCursor, active);
+					await acknowledgePrepared(prepared, request, active);
 					if (prepared.context.claim.archiveRecovery)
 						await assertCurrentPrepared(prepared, "events.ack", active);
 					if (prepared.target.archiveTarget)

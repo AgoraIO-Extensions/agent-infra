@@ -65,6 +65,7 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 		{
 			entry: string;
 			coordinatorUid: string;
+			gate: PreviewCandidateDecisionGateV1;
 			token: string;
 			issuedAt: number;
 			phase: "acquiring" | "held" | "terminal";
@@ -276,7 +277,11 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 		}
 	}
 
-	async function release(owner: DecisionOwner, token?: string) {
+	async function release(
+		owner: DecisionOwner,
+		token?: string,
+		assertCurrent?: () => Promise<void>,
+	) {
 		const ownerKey = key(owner);
 		const held = boundDecisions.get(ownerKey);
 		if (
@@ -288,7 +293,11 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 		held.phase = "terminal";
 		for (let attempt = 0; attempt < 4; attempt++) {
 			const { object, state } = await coordinator();
-			if (object.metadata?.uid !== held.coordinatorUid) throw invalid();
+			if (
+				object.metadata?.uid !== held.coordinatorUid ||
+				!isDeepStrictEqual(state.gate, held.gate)
+			)
+				throw invalid();
 			const original = state.decisions[owner.decision];
 			if (original === undefined) {
 				held.released = true;
@@ -297,6 +306,7 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			if (original !== held.entry) throw invalid();
 			const decisions = { ...state.decisions };
 			delete decisions[owner.decision];
+			if (assertCurrent) await assertCurrent();
 			try {
 				await replace(object, { ...state, decisions });
 				held.released = true;
@@ -342,6 +352,7 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 		const registration = {
 			entry,
 			coordinatorUid,
+			gate: initial.state.gate,
 			token,
 			issuedAt: owner.issuedAt,
 			phase: "acquiring" as "acquiring" | "held" | "terminal",

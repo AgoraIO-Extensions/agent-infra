@@ -100,6 +100,8 @@ type Request = Omit<
 	readonly confirmedCursor?: string;
 };
 
+export const runtimeGrantLifetimeMs = 30_000;
+
 /** Called only after the trusted Worker has rechecked the original task's current authorization. */
 export function createWorkerRuntimeGrantSignerV2(options: {
 	readonly issuer: string;
@@ -131,7 +133,7 @@ export function createWorkerRuntimeGrantSignerV2(options: {
 			issuer: options.issuer,
 			audience: "runtime_host",
 			issuedAt,
-			expiresAt: issuedAt + 30_000,
+			expiresAt: issuedAt + runtimeGrantLifetimeMs,
 			grantId: (options.id ?? randomUUID)(),
 			workerId: options.workerId,
 			principal: request.principal,

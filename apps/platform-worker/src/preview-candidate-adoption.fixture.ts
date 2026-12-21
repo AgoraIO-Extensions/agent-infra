@@ -18,6 +18,7 @@ import {
 	previewCandidateRoleAssemblyV1,
 	previewCandidateSha256,
 	readInstalledPaseoStdioCandidateV1,
+	readPreviewCandidateDecisionsV1,
 	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
 import type { PostgresConversationExecutionOptionsV1 } from "@agent-infra/platform-store";
@@ -522,6 +523,17 @@ export async function previewCandidateAdoptionFixtureV1(
 		},
 		close() {
 			map.data.open = "false";
+		},
+		replaceCoordinatorIdentity(change: "object" | "receipt") {
+			if (change === "object") {
+				map.metadata.uid = other;
+			} else {
+				const state = readPreviewCandidateDecisionsV1(map.data);
+				map.data = writePreviewCandidateDecisionsV1({
+					...state,
+					gate: { ...state.gate, markerVersion: "14" },
+				});
+			}
 		},
 		retire() {
 			let proposed: typeof map;
