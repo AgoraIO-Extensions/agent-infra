@@ -118,8 +118,29 @@ const deployScript = fileURLToPath(
 const registryEntry = "deploy/ack/production-template-registry.ts";
 const registrySources = [
 	registryEntry,
-	"deploy/ack/production-preflight-source.ts",
 	"deploy/ack/app-executor.ts",
+	"deploy/ack/deployment-release-inputs.ts",
+	"deploy/ack/github-oidc-credential.ts",
+	"deploy/ack/preview-access.ts",
+	"deploy/ack/preview-recovery-input.ts",
+	"deploy/ack/preview-release-pull.ts",
+	"deploy/ack/preview-release.ts",
+	"deploy/ack/preview-slot.ts",
+	"deploy/ack/preview-source.ts",
+	"deploy/ack/preview-status.ts",
+	"deploy/ack/production-configuration.ts",
+	"deploy/ack/production-evaluation-input.ts",
+	"deploy/ack/production-image-markers.ts",
+	"deploy/ack/production-preflight-source.ts",
+	"deploy/ack/production-render-values.ts",
+	"deploy/ack/release-image-bindings.ts",
+	"deploy/ack/template-preflight-image-inputs.ts",
+	"deploy/release/image-manifest.mjs",
+	"deploy/release/image-mirror-budgets.ts",
+	"deploy/release/image-mirror-diagnostics.ts",
+	"deploy/release/image-mirror.ts",
+	"deploy/release/preview-artifact.ts",
+	"deploy/release/standard-browser.mjs",
 ];
 const registryValidator = "deploy/ack/standard-template-registry-preflight.ts";
 function registryAdapter(body = "", imports = "") {
@@ -1007,11 +1028,11 @@ const args = process.argv.slice(2);
 		join(dirname(deployScript), "production-template-registry.ts"),
 		pinnedRegistry,
 	);
-	for (const path of registrySources)
-		copyFileSync(
-			fileURLToPath(new URL(`../${path}`, import.meta.url)),
-			join(workspace, path),
-		);
+	for (const path of registrySources) {
+		const target = join(workspace, path);
+		mkdirSync(dirname(target), { recursive: true });
+		copyFileSync(fileURLToPath(new URL(`../${path}`, import.meta.url)), target);
+	}
 	writeFileSync(
 		join(workspace, registryValidator),
 		"// unconfigured fixture\n",
@@ -1593,7 +1614,7 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			if (
 				file === "template-preflight-verify.ts" ||
 				registryValidator.endsWith(`/${file}`) ||
-				registrySources.some((path) => path.endsWith(`/${file}`))
+				registrySources.includes(`deploy/ack/${file}`)
 			)
 				continue;
 			const original = join(dirname(deployScript), file);
@@ -1611,9 +1632,10 @@ if (process.argv[2] && process.argv[2] !== "-") writeFileSync(process.argv[2], "
 			join(dirname(deployScript), "external-service-acceptance"),
 			join(ack, "external-service-acceptance"),
 		);
-		symlinkSync(
+		cpSync(
 			join(dirname(deployScript), "../release"),
 			join(workspace, "deploy/release"),
+			{ recursive: true },
 		);
 		executable = realpathSync(join(ack, "production-deploy.ts"));
 		const chart = join(workspace, "deploy/ack/chart");
@@ -16029,6 +16051,7 @@ test("#5069 production Registry admits both complete manifests from the protecte
 		"missing-dependencies",
 		"malformed-tail",
 		"wrong-binding",
+		"wrong-published-template",
 		...Object.keys(driftCases),
 	]) {
 		await t.test(scenario, (check) => {
@@ -16078,22 +16101,34 @@ test("#5069 production Registry admits both complete manifests from the protecte
 					key: "credentials.json",
 				},
 			};
-			const bindings = settings.repositories
-				.map((path, i) => ({
-					templateId: path.split("/")[1],
-					imageRepository: `${prefix}/${path}`,
-					imageDigest: `sha256:${String(i + 1).repeat(64)}`,
-				}))
-				.map((binding) => ({
-					...binding,
-					imageReference: `${binding.imageRepository}@${binding.imageDigest}`,
-				}));
+			const laneFile = join(privateRoot, "environments/prod/lane.json");
+			const lane = JSON.parse(readFileSync(laneFile, "utf8"));
+			writeFileSync(
+				laneFile,
+				JSON.stringify({ ...lane, standardTemplateRegistry: settings }),
+			);
+			const published = releaseManifests()["templates-amd64"].images;
+			const bindings = settings.repositories.map((path) => {
+				const templateId = path.split("/")[1];
+				const imageRepository = `${prefix}/${path}`;
+				const imageDigest = published[templateId].digest;
+				return {
+					templateId,
+					imageRepository,
+					imageDigest,
+					imageReference: `${imageRepository}@${imageDigest}`,
+				};
+			});
 			const currentTemplates = Object.fromEntries(
 				bindings.map((binding) => [
 					binding.templateId,
 					{ repository: binding.imageRepository, digest: binding.imageDigest },
 				]),
 			);
+			if (scenario === "wrong-published-template") {
+				currentTemplates.codex.digest =
+					releaseManifests()["platform-amd64"].images.web.digest;
+			}
 			const registry = {
 				endpoint: settings.endpoint,
 				imageReferencePrefix: prefix,
