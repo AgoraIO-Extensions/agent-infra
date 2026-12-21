@@ -29,6 +29,7 @@ import {
 	retainedSdkCapacityTargetKey,
 	retainedSdkValidationEvidencePath,
 } from "../deploy/ack/retained-sdk-capacity.ts";
+import * as capacityEvidence from "../deploy/ack/retained-sdk-evidence.ts";
 import { cacheResultReader } from "../deploy/ack/template-preflight-cache-inputs.ts";
 import { cacheSdkAuthority } from "../deploy/ack/template-preflight-cache-ledger.ts";
 import { groupRetainedCapacityOutcomes } from "../deploy/ack/workload-capacity.ts";
@@ -38,6 +39,26 @@ import {
 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 
 const namespace = "agent-infra";
+
+test("the SDK planning entry keeps the same evidence readers for existing consumers", () => {
+	assert.equal(hasRetainedSdkCapacity, capacityEvidence.hasRetainedSdkCapacity);
+	assert.equal(
+		readRetainedSdkOriginals,
+		capacityEvidence.readRetainedSdkOriginals,
+	);
+	assert.equal(
+		retainedSdkCapacityTargetKey,
+		capacityEvidence.retainedSdkCapacityTargetKey,
+	);
+	assert.equal(
+		retainedSdkCandidateEvidencePath,
+		capacityEvidence.retainedSdkCandidateEvidencePath,
+	);
+	assert.equal(
+		retainedSdkValidationEvidencePath,
+		capacityEvidence.retainedSdkValidationEvidencePath,
+	);
+});
 const sourceSha = "a".repeat(40);
 const digest = (char) => `sha256:${char.repeat(64)}`;
 const sdkRepository = "registry.example.test/platform/agent-runtime-codex";
