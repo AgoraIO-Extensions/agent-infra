@@ -1,0 +1,422 @@
+import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { stateDir } from "../scripts/dev-agents/state.mjs";
+
+const entry = fileURLToPath(
+	new URL("../scripts/dev-agents/daily-acceptance.mjs", import.meta.url),
+);
+const sha = "a".repeat(40);
+const version = {
+	state: "ready",
+	sourceSha: sha,
+	revision: "17",
+	version: "1.2.3",
+	source: "synthetic-installation",
+};
+const ac = (issue, number, environment, fields = {}) => ({
+	issue,
+	ac: number,
+	environment,
+	requirement: "Open the assigned workspace",
+	commits: [{ repository: "synthetic/platform", sha }],
+	state: "ready",
+	evidence: [],
+	...fields,
+});
+const running = {
+	id: "preview-dependency",
+	value: "pending",
+	reference: "synthetic-pr:123",
+};
+const blocked = ac(42, 1, "p1", {
+	state: "not-ready",
+	evidence: [running],
+});
+const snapshot = (observedAt, items, fields = {}) => ({
+	observedAt,
+	complete: true,
+	environments: { p1: version, production: version },
+	items,
+	...fields,
+});
+
+function fixture(t) {
+	const directory = mkdtempSync(join(tmpdir(), "daily-selection-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const options = { env: { ...process.env, DEV_AGENTS_STATE_DIR: directory } };
+	let inputs = 0;
+	function command(name, argument, data) {
+		const input = join(directory, `input-${inputs++}.json`);
+		writeFileSync(
+			input,
+			JSON.stringify(
+				name === "select"
+					? { evidenceDir: `daily/orca/${argument}-synthetic`, ...data }
+					: data,
+			),
+		);
+		return [entry, name, argument, input];
+	}
+	function invoke(name, argument, data) {
+		const result = spawnSync(process.execPath, command(name, argument, data), {
+			...options,
+			encoding: "utf8",
+		});
+		assert.equal(result.status, 0, result.stderr);
+		return JSON.parse(result.stdout);
+	}
+	return {
+		invoke,
+		reject(name, argument, data, reason) {
+			const result = spawnSync(
+				process.execPath,
+				command(name, argument, data),
+				{
+					...options,
+					encoding: "utf8",
+				},
+			);
+			assert.equal(result.status, 1);
+			assert.match(result.stderr, reason);
+		},
+		write(relative, value) {
+			const file = join(stateDir(options.env), relative);
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(
+				file,
+				typeof value === "string" ? value : JSON.stringify(value),
+			);
+		},
+		async parallel(name, argument, data) {
+			const args = command(name, argument, data);
+			return new Promise((resolve, reject) => {
+				execFile(process.execPath, args, options, (error, stdout) =>
+					error ? reject(error) : resolve(JSON.parse(stdout)),
+				);
+			});
+		},
+		read(relative) {
+			return JSON.parse(
+				readFileSync(join(stateDir(options.env), relative), "utf8"),
+			);
+		},
+	};
+}
+
+test("unchanged preview blockage is carried forward and same-version production unblocking is selected", (t) => {
+	const { invoke } = fixture(t);
+	const production = ac(43, 1, "production", {
+		state: "not-ready",
+		evidence: [running],
+	});
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [blocked, production]),
+	);
+	assert.deepEqual(first.dispatch, []);
+	assert.equal(
+		first.results.find((row) => row.issue === 42).result,
+		"not-ready",
+	);
+
+	const second = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [
+			ac(43, 1, "production", {
+				evidence: [{ ...running, value: "completed" }],
+			}),
+			blocked,
+		]),
+	);
+	assert.deepEqual(
+		second.dispatch.map(({ issue, acs, environment }) => ({
+			issue,
+			acs,
+			environment,
+		})),
+		[{ issue: 43, acs: [1], environment: "production" }],
+	);
+	const reused = second.results.find((row) => row.issue === 42);
+	assert.equal(reused.result, "not-ready");
+	assert.equal(reused.reusedFrom.slot, "2026-01-02-10");
+	assert.equal(reused.verifiedThisWake, false);
+	assert.equal(reused.verificationDispatched, false);
+});
+
+const report = (dispatch, result = "pass", fields = {}) => ({
+	state: "completed",
+	reference: "synthetic-verifier:report",
+	results: dispatch.acs.map((number) => ({
+		ac: number,
+		result,
+		sourceSha: dispatch.sourceSha,
+		revision: dispatch.revision,
+		version: dispatch.version,
+		source: dispatch.source,
+		evidenceSource: "synthetic-verify:run-1",
+		...fields,
+	})),
+});
+
+test("one reservation survives simultaneous sessions, unknown acceptance and midnight", async (t) => {
+	const { invoke, parallel } = fixture(t);
+	const item = ac(42, 1, "p1");
+	const slot = "2026-01-02-10";
+	const input = snapshot("2026-01-02T02:05:00Z", [item]);
+	const outputs = await Promise.all([
+		parallel("select", slot, input),
+		parallel("select", slot, input),
+	]);
+	const dispatches = outputs.flatMap(({ dispatch }) => dispatch);
+	assert.equal(dispatches.length, 1);
+	const [request] = dispatches;
+	invoke("record", request.id, {
+		state: "unknown",
+		reference: "synthetic-request:1",
+	});
+	const next = snapshot("2026-01-03T02:05:00Z", [item]);
+	assert.deepEqual(invoke("select", "2026-01-03-10", next).dispatch, []);
+	invoke("record", request.id, {
+		state: "paused",
+		reference: "synthetic-pause:1",
+	});
+	assert.deepEqual(invoke("select", "2026-01-03-10", next).dispatch, []);
+	invoke("record", request.id, {
+		state: "not-started",
+		reference: "synthetic-request:confirmed-no-start",
+	});
+	assert.equal(invoke("select", "2026-01-03-10", next).dispatch.length, 1);
+});
+
+test("backfilled verification is fresh in its own wake, reused until expiry, and checked again next day", (t) => {
+	const { invoke } = fixture(t);
+	const item = ac(44, 1, "production");
+	const slot = "2026-01-02-10";
+	const input = snapshot("2026-01-02T02:05:00Z", [item]);
+	const {
+		dispatch: [request],
+	} = invoke("select", slot, input);
+	invoke("record", request.id, {
+		state: "accepted",
+		reference: "synthetic-agent:1",
+	});
+	invoke(
+		"record",
+		request.id,
+		report(request, "pass", { validUntil: "2026-01-02T04:00:00Z" }),
+	);
+	const sameWake = invoke("select", slot, input);
+	assert.deepEqual(sameWake.dispatch, []);
+	assert.equal(sameWake.results[0].verifiedThisWake, true);
+	const later = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:00:00Z", [item]),
+	);
+	assert.deepEqual(later.dispatch, []);
+	assert.equal(later.results[0].result, "pass");
+	assert.equal(later.results[0].verifiedThisWake, false);
+	assert.equal(later.results[0].verificationDispatched, false);
+	assert.equal(later.results[0].reusedFrom.slot, slot);
+	assert.equal(later.results[0].evidenceSource, "synthetic-verify:run-1");
+	const expired = invoke(
+		"select",
+		"2026-01-02-12",
+		snapshot("2026-01-02T04:00:00Z", [item]),
+	);
+	assert.equal(expired.dispatch.length, 1);
+	invoke("record", expired.dispatch[0].id, report(expired.dispatch[0]));
+	assert.equal(
+		invoke("select", "2026-01-03-10", snapshot("2026-01-03T02:05:00Z", [item]))
+			.dispatch.length,
+		1,
+	);
+});
+
+test("selection tracks changed requirements, child commits, revision, added and removed ACs", (t) => {
+	const { invoke, read } = fixture(t);
+	const original = [
+		ac(42, 1, "p1"),
+		ac(42, 2, "p1"),
+		ac(42, 3, "p1"),
+		ac(42, 4, "p1"),
+	];
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", original),
+	);
+	assert.equal(first.dispatch.length, 1);
+	invoke("record", first.dispatch[0].id, report(first.dispatch[0]));
+	const change = [
+		{ ...original[1], requirement: "Open a shared workspace" },
+		{
+			...original[2],
+			commits: [
+				{ repository: "synthetic/child", sha: "b".repeat(40) },
+				...original[2].commits,
+			],
+		},
+		{
+			...original[3],
+			collectedAt: "2026-01-02T03:05:00Z",
+			session: "different",
+		},
+		ac(42, 5, "p1"),
+	];
+	const second = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", change.reverse()),
+	);
+	assert.deepEqual(
+		second.dispatch.map(({ acs }) => acs),
+		[[2, 3, 5]],
+	);
+	assert.equal(
+		second.results.find((row) => row.ac === 4).reusedFrom.slot,
+		"2026-01-02-10",
+	);
+	assert.equal(
+		second.results.some((row) => row.ac === 1),
+		false,
+	);
+	const rows = read("daily/orca/2026-01-02-11-synthetic/all-results.json");
+	assert.equal(
+		rows.some((row) => row.ac === 1),
+		false,
+	);
+	invoke("record", second.dispatch[0].id, report(second.dispatch[0]));
+	const revised = snapshot("2026-01-02T04:05:00Z", change, {
+		environments: { p1: { ...version, revision: "18" } },
+	});
+	assert.deepEqual(
+		invoke("select", "2026-01-02-12", revised).dispatch.map(({ acs }) => acs),
+		[[2, 3, 4, 5]],
+	);
+});
+
+test("legacy request and unknown accept are reconciled in place without reviving old evidence", (t) => {
+	const { invoke, write, read, reject } = fixture(t);
+	const file = "daily/orca/2026-01-01.json";
+	const old = {
+		date: "2026-01-01",
+		activeVerifications: {
+			old: {
+				issue: 42,
+				environment: "p1",
+				acs: [1],
+				state: "paused",
+				reference: "synthetic-paused",
+			},
+		},
+		priorUnconfirmedRequestsToday: [
+			{
+				type: "production-accept",
+				status: "acceptance-unknown",
+				replayAllowed: false,
+			},
+		],
+		productionSmokeToday: { version: "1.2.3", run: "synthetic-run-1" },
+	};
+	write(file, old);
+	const directory = "daily/orca/2026-01-02-10-synthetic";
+	write(`${directory}/summary.md`, "# Existing Daily summary\n");
+	write(`${directory}/all-results.json`, [
+		{ issue: 42, ac: 1, environment: "p1", result: "pass" },
+		{ environment: "p2", issue: 100, ac: 1, result: "unrelated" },
+	]);
+	const input = snapshot("2026-01-02T02:05:00Z", [
+		ac(42, 1, "p1"),
+		ac(43, 1, "production"),
+	]);
+	const first = invoke("select", "2026-01-02-10", input);
+	assert.deepEqual(first.dispatch, []);
+	assert.deepEqual(
+		first.results.map(({ result }) => result),
+		["in-flight", "in-flight"],
+	);
+	for (const { field, key, token } of first.holds) {
+		const proof = {
+			field,
+			key,
+			token,
+			state: "not-started",
+			reference: "synthetic-receipt:no-start",
+		};
+		reject(
+			"reconcile",
+			old.date,
+			{ ...proof, token: "stale" },
+			/does not match/,
+		);
+		invoke("reconcile", old.date, proof);
+	}
+	const second = invoke("select", "2026-01-02-10", input);
+	assert.equal(second.dispatch.length, 2);
+	assert.equal(
+		second.results.some((row) => row.result === "pass"),
+		false,
+	);
+	assert.deepEqual(read(file).productionSmokeToday, old.productionSmokeToday);
+	assert.equal(read(file).activeVerifications.old.state, "paused");
+	assert.equal(
+		read(`${directory}/all-results.json`).find(
+			(row) => row.environment === "p2",
+		).result,
+		"unrelated",
+	);
+});
+
+test("partial inventory, malformed evidence, and mismatched reports cannot certify or replay an AC", (t) => {
+	const { invoke, write, reject } = fixture(t);
+	const item = ac(42, 1, "p1");
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	const [request] = first.dispatch;
+	reject(
+		"record",
+		request.id,
+		report(request, "pass", { revision: "99" }),
+		/mismatched/,
+	);
+	const partial = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [], { complete: false }),
+	);
+	assert.deepEqual(partial.dispatch, []);
+	assert.equal(partial.results.find((row) => row.ac === 1).result, "unknown");
+	const awaiting = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [item]),
+	);
+	assert.deepEqual(awaiting.dispatch, []);
+	assert.equal(awaiting.results[0].result, "in-flight");
+	invoke("record", request.id, report(request));
+	write("daily/orca/2026-01-02-10-synthetic/all-results.json", "{ unreadable");
+	const later = invoke(
+		"select",
+		"2026-01-02-12",
+		snapshot("2026-01-02T04:05:00Z", [item]),
+	);
+	assert.equal(later.dispatch.length, 1);
+	assert.equal(later.results[0].result, "in-flight");
+});
