@@ -169,7 +169,7 @@ export async function readProtectedProductionTemplatePreflight(
 	const inputs = await readCacheInputs(deploymentRoot, environment, renderedFile, {
 		requireDispatch: true, expectedSourceSha: proof.sourceCommit,
 	});
-	pins.push(inputs.deployment.confirm);
+	pins.push(inputs.confirmRelease);
 	assert(inputs.sourceSha === proof.sourceCommit && inputs.secrets === secrets &&
 		inputs.context.namespace === "agent-infra" && inputs.tool && inputs.executorFile, planDrift);
 	for (const entry of ["production-template-preflight.ts", "production-template-preflight-inputs.ts",

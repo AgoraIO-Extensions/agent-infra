@@ -426,3 +426,69 @@ test("live and mount reject an explicit release replaced during image input sele
 	assert.deepEqual(f.jobs(), []);
 	assert.equal(existsSync(output), false);
 });
+
+test("preflight diagnoses a publication replaced before selecting the image configuration directory", async (t) => {
+	const f = productionPreflightFixture(t, { oldRelease: false });
+	const original = readFileSync(f.releaseFile);
+	const hook = join(f.root, "replace-after-installation-read.mjs");
+	const marker = join(f.root, "publication-replaced");
+	const output = join(f.root, "readback.json");
+	f.save(
+		hook,
+		`
+		import fs from "node:fs";
+		import { syncBuiltinESMExports } from "node:module";
+		const read = fs.readFileSync;
+		fs.readFileSync = (path, ...args) => {
+			const bytes = read(path, ...args);
+			if (path === ${JSON.stringify(join(f.secrets, "material/installation.json"))} &&
+				new Error().stack.includes("template-preflight-cache-inputs.ts") &&
+				!fs.existsSync(${JSON.stringify(marker)})) {
+				const publication = process.env.AGENT_INFRA_RELEASE_FILE;
+				fs.renameSync(publication, publication + ".previous");
+				fs.copyFileSync(publication + ".previous", publication);
+				fs.writeFileSync(${JSON.stringify(marker)}, "");
+			}
+			return bytes;
+		};
+		syncBuiltinESMExports();
+	`,
+	);
+	const env = { NODE_OPTIONS: "--import=" + hook };
+	for (const [name, run, code] of [
+		["current Apply", () => f.run(env), "PREFLIGHT_SOURCE_INVALID"],
+		[
+			"retained Apply",
+			() => f.run(env, ["--retained"]),
+			"PREFLIGHT_SOURCE_INVALID",
+		],
+		[
+			"mount",
+			() => mount(f, env),
+			"template-preflight: PREFLIGHT_SOURCE_INVALID",
+		],
+		[
+			"live",
+			() => live(f, output, env),
+			"template-preflight: PREFLIGHT_SOURCE_INVALID",
+		],
+		[
+			"cache status",
+			() => cache(f, env),
+			"TEMPLATE_PREFLIGHT_STATUS_UNAVAILABLE",
+		],
+	]) {
+		await t.test(name, () => {
+			rmSync(marker, { force: true });
+			const before = statSync(f.releaseFile).ino;
+			const result = run();
+			assert.ok(existsSync(marker), result.stderr);
+			assert.notEqual(statSync(f.releaseFile).ino, before);
+			assert.deepEqual(readFileSync(f.releaseFile), original);
+			assert.deepEqual(f.commands(), []);
+			assert.deepEqual(f.jobs(), []);
+			assert.equal(existsSync(output), false);
+			refused(result, code);
+		});
+	}
+});

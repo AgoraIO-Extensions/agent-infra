@@ -120,14 +120,24 @@ export function parseCacheJson(bytes: Buffer) {
 	catch { throw new SyntaxError("DEPLOYMENT_JSON_INVALID"); }
 }
 
+function readSelectedRelease<T>(read: () => T): T {
+	try { return read(); }
+	catch (error) {
+		if (error instanceof Error && error.message === "DEPLOY_RELEASE_INPUT_CHANGED") return fail("PREFLIGHT_SOURCE_INVALID");
+		throw error;
+	}
+}
+
 /** Resolve the existing deployment inputs and selected App helpers before reading cache evidence. */
 export async function readCacheInputs(root: string, environment: string, rendered?: string, {
 	requireDispatch = false, expectedSourceSha, selection,
 }: { requireDispatch?: boolean; expectedSourceSha?: string; selection?: ReleaseSelection } = {}) {
 	if (!isAbsolute(root) || !/^[a-z][a-z0-9-]{0,30}$/u.test(environment)) fail();
 	const capacityDispatch = environment === "prod" ? await productionCapacityDispatch(requireDispatch) : undefined;
-	const deployment = selection ?? selectDeploymentReleaseInputs({ root, environment, publishedPrefix, allowLegacy: true });
-	const lane = deployment.environmentLane();
+	const deployment = selection ?? readSelectedRelease(() =>
+		selectDeploymentReleaseInputs({ root, environment, publishedPrefix, allowLegacy: true }));
+	const confirmRelease = () => readSelectedRelease(deployment.confirm);
+	const lane = readSelectedRelease(deployment.environmentLane);
 	if (expectedSourceSha !== undefined && lane.source.sha !== expectedSourceSha) fail("PREFLIGHT_PROTECTED_PLAN_DRIFT");
 	const sourceSha = lane.source.sha;
 	const { namespace } = lane;
@@ -136,8 +146,8 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const capacityBytes = readFileSync(capacityPath);
 	const capacity = parseCacheJson(capacityBytes);
 	const installation = parseCacheJson(readFileSync(join(secrets, "material", "installation.json")));
-	const imageDirectory = deployment.imageConfigurationDirectory();
-	const templatesManifest = deployment.releaseManifest("templates-amd64");
+	const imageDirectory = readSelectedRelease(deployment.imageConfigurationDirectory);
+	const templatesManifest = readSelectedRelease(() => deployment.releaseManifest("templates-amd64"));
 	const { worktree } = (() => {
 		try { return deployment.deploymentTools(); }
 		catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
@@ -145,7 +155,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	const catalog = join(worktree, "packages/model-catalog/dist/index.mjs");
 	const confirmSelection = () => {
 		try {
-			deployment.confirm();
+			confirmRelease();
 			// Git does not track the App's built catalog.
 			if (!lstatSync(catalog).isFile()) throw new Error();
 		} catch { return fail("PREFLIGHT_SOURCE_INVALID"); }
@@ -217,13 +227,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 	verifyCapacitySource();
 	const repositories = Object.fromEntries(Object.entries(templatesManifest.images).map(([id, image]) => [id, pullRepository(lane, image.repository)]));
 	confirmSelection();
-	const module = (role: "worker" | "api") => {
-		try { return deployment.imageConfigurationModule(role); }
-		catch (error) {
-			if (error instanceof Error && error.message === "DEPLOY_RELEASE_INPUT_CHANGED") return fail("PREFLIGHT_SOURCE_INVALID");
-			throw error;
-		}
-	};
+	const module = (role: "worker" | "api") => readSelectedRelease(() => deployment.imageConfigurationModule(role));
 	const { parseTemplateModelBindings } = await import("./retained-capacity.ts");
 	const workerBindings = parseTemplateModelBindings(module("worker"), repositories, compute ? "codex" : undefined);
 	const api = () => apiTemplateBindings(module("api"), ids, requireFromApp("typescript"));
@@ -270,7 +274,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		// #5530: read the selected deployment repository's registry inputs.
 		const { registryAdmissionInputs } = await importFile<{ registryAdmissionInputs(root: string, env: string):
 			Parameters<typeof Sdk.retainedSdkCapacityPlan>[0]["registry"] }>(join(root, "scripts/standard-template-registry-gate.mjs"));
-		const release = deployment.deploymentRelease() ?? fail("RETAINED_SDK_CAPACITY_INPUT_DRIFT");
+		const release = readSelectedRelease(deployment.deploymentRelease) ?? fail("RETAINED_SDK_CAPACITY_INPUT_DRIFT");
 		sdkPlan = sdk.retainedSdkCapacityPlan({ manifest, namespace, release,
 			releaseBinding: releaseBindings?.get("codex") ?? fail(), workerBindings, registry: registryAdmissionInputs(root, environment),
 			declaration: capacityBytes }) ?? fail("SESSION_RECOVERY_MEASUREMENT_UNAVAILABLE");
@@ -278,7 +282,7 @@ export async function readCacheInputs(root: string, environment: string, rendere
 		retained = [...retained.filter(({ binding }) => binding.templateId !== "codex" || binding.transport !== "paseo-sdk-pod"), ...sdkPlan.retained];
 	}
 	verifyCapacitySource();
-	return { deployment, lane, sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids, worktree,
+	return { deployment, confirmRelease, lane, sourceSha, context, secrets, imageDirectory, capacity, capacityBytes, policy, templatesManifest, ids, worktree,
 		executorFile, tool, compute, sdk, sdkPlan, jobPreparation, settings, upstream, capacityTools,
 		validateCapacityBindings, verifyCapacitySource, workerBindings, current, retained };
 }
