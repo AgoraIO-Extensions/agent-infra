@@ -440,8 +440,7 @@ for (const register of [true, false]) {
 	});
 }
 
-test("the actual main-session CLI verifies native claim and result with an isolated gh", (t) => {
-	const { h, native } = fixture(t);
+function nativeConfirmationCli(h, native, pull) {
 	const home = join(h.dir, "home");
 	mkdirSync(home);
 	const calls = join(h.dir, "native-reads");
@@ -459,9 +458,9 @@ if (process.env.SYNTHETIC_GH_AUTH_FAILURE) {
 } else if (args[1] === "graphql") {
   reply({ data: { repository: { i42: { __typename: "Issue", number: 42, state: "OPEN", body: ${JSON.stringify(issue(OWNER).issue.body)}, createdAt: "2026-11-01T00:00:00Z", author: { __typename: "User", databaseId: 7 }, comments: { totalCount: 0, nodes: [] } } } } });
 } else if (path.includes("/issues/42/comments")) reply([[]]);
-else if (path.endsWith("/actions/runs/123")) reply(${JSON.stringify(native)});
-else if (path.includes("/attempts/1/jobs")) reply({ total_count: 1, jobs: [{ check_run_url: ${JSON.stringify(`${API}/check-runs/1001`)}, run_id: 123, run_attempt: 1, status: "completed", conclusion: "failure", name: "PR Gate" }] });
-else if (path.endsWith("/pulls/43")) reply({ number: 43, state: "open", body: "Refs #42", head: { sha: ${JSON.stringify(HEAD)} } });
+else if (path.endsWith("/actions/runs/${native.id}")) reply(${JSON.stringify(native)});
+else if (path.includes("/attempts/${native.run_attempt}/jobs")) reply({ total_count: 1, jobs: [{ check_run_url: ${JSON.stringify(`${API}/check-runs/${pull.checkResults[0].checkId}`)}, run_id: ${native.id}, run_attempt: ${native.run_attempt}, status: "completed", conclusion: ${JSON.stringify(native.conclusion)}, name: "PR Gate" }] });
+else if (path.endsWith("/pulls/43")) reply({ number: 43, state: "open", body: ${JSON.stringify(pull.body)}, head: { sha: ${JSON.stringify(pull.headSha)} } });
 else { console.error("unexpected synthetic read"); process.exitCode = 1; }
 `,
 		{ mode: 0o700 },
@@ -472,7 +471,7 @@ else { console.error("unexpected synthetic read"); process.exitCode = 1; }
 		"43",
 		HEAD,
 		"ci",
-		"run:123:1",
+		`run:${native.id}:${native.run_attempt}`,
 	];
 	const invoke = (flags, extra = {}) =>
 		execFileSync(process.execPath, [...args, ...flags], {
@@ -480,6 +479,12 @@ else { console.error("unexpected synthetic read"); process.exitCode = 1; }
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 		});
+	return { invoke, calls };
+}
+
+test("the actual main-session CLI verifies native claim and result with an isolated gh", (t) => {
+	const { h, native, pull } = fixture(t);
+	const { invoke, calls } = nativeConfirmationCli(h, native, pull);
 	assert.throws(
 		() => invoke(["--handled", "failure"], { CODEX_THREAD_ID: OTHER }),
 		/只有当前负责主会话/,
@@ -711,7 +716,7 @@ test("consecutive uncollected required-check attempts survive independent confir
 
 for (const scenario of ["old-other", "new-independent", "old-same-pr"]) {
 	test(`confirmation after publication wakes only a remaining trigger from this round (${scenario})`, async (t) => {
-		const { h, native, world, pull, check } = fixture(t);
+		const { h, native, pull, check } = fixture(t);
 		addNotice(
 			OWNER,
 			{
@@ -739,7 +744,7 @@ for (const scenario of ["old-other", "new-independent", "old-same-pr"]) {
 			native.conclusion = "cancelled";
 			pull.checkResults = [check({ checkId: 1003 })];
 		}
-		const confirmed = confirmBeforeWake(h, native, pull, world);
+		const confirmed = confirmBeforeWake(h, native, pull);
 		await h.round(at(BASE + 1000));
 		assert.ok(confirmed());
 		const text = h
@@ -757,17 +762,8 @@ for (const scenario of ["old-other", "new-independent", "old-same-pr"]) {
 	});
 }
 
-function confirmBeforeWake(h, native, pull, world) {
-	const proof = issueClaims(new Map([[42, world.issues[42]]])).get(42);
-	const job = {
-		check_run_url: `${API}/check-runs/${pull.checkResults[0].checkId}`,
-		run_id: native.id,
-		run_attempt: native.run_attempt,
-		status: "completed",
-		conclusion: native.conclusion,
-		name: "PR Gate",
-	};
-	const script = `import { main } from "./scripts/dev-agents/pr-wait.mjs";\nawait main([42,43,${JSON.stringify(HEAD)},"ci",${JSON.stringify(`run:${native.id}:${native.run_attempt}`)},"--handled",${JSON.stringify(native.conclusion)}], {dir: ${JSON.stringify(h.dir)}, session: ${JSON.stringify(OWNER)},\nreadClaim: async()=>(${JSON.stringify(proof)}), read: async(path)=> {\nif(path.endsWith("/actions/runs/123")) return ${JSON.stringify(native)};\nif(path.includes("/attempts/${native.run_attempt}/jobs")) return {total_count:1,jobs:[${JSON.stringify(job)}]};\nif(path.endsWith("/pulls/43")) return {number:43,state:"open",body:"Refs #42",head:{sha:${JSON.stringify(HEAD)}}};\nthrow Error("unexpected read");}});`;
+function confirmBeforeWake(h, native, pull) {
+	const { invoke } = nativeConfirmationCli(h, native, pull);
 	let confirmed = false;
 	h.codex.inTurn = () => {
 		if (
@@ -777,10 +773,10 @@ function confirmBeforeWake(h, native, pull, world) {
 				.some((notice) => notice.text.includes(`attempt ${native.run_attempt}`))
 		) {
 			confirmed = true;
-			execFileSync(process.execPath, ["--input-type=module", "-e", script], {
-				env: h.env,
-				encoding: "utf8",
-			});
+			assert.equal(
+				JSON.parse(invoke(["--handled", native.conclusion])).state,
+				"handled",
+			);
 		}
 		return false;
 	};
@@ -936,7 +932,7 @@ test("a still-due event reminder wakes once even when this round's PR trigger is
 	);
 	assert.equal(h.read(OWNER, at(BASE + 6 * 60_000)).length, 1);
 	world.pulls = [pull];
-	const confirmed = confirmBeforeWake(h, native, pull, world);
+	const confirmed = confirmBeforeWake(h, native, pull);
 	await h.round(at(BASE + 36 * 60_000));
 	assert.ok(confirmed());
 	assert.equal(h.notices(OWNER).length, 1);
