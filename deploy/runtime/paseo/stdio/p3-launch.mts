@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { lstat, readFile, statfs } from "node:fs/promises";
-import { createServer, Socket } from "node:net";
+import { createServer, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { guardedStream } from "./peer.mjs";
+import { guardedStream, isPaseoStdioControlOpen } from "./peer.mjs";
 import { protectPaseoStdioProcess } from "./protection.mjs";
 import { paseoP3Launcher, paseoP3RelayPath, paseoStdioRelayCommand, verifyPaseoP3StdioRelay } from "./verify.mjs";
 
@@ -55,9 +55,7 @@ export function paseoP3PiToolEnvironment(aliases: readonly string[]) {
 export async function preparePaseoP3StdioLaunch({
 	originalPermit, originalControl, sourceRevision, assertProtectedLayout, onPeer,
 }: Launch) {
-	const controlLive = () => originalControl instanceof Socket &&
-		!originalControl.pending && !originalControl.destroyed &&
-		originalControl.readyState === "open" && !originalControl.readableEnded && !originalControl.writableFinished;
+	const controlLive = () => isPaseoStdioControlOpen(originalControl);
 	if (!(originalPermit instanceof AbortSignal) || originalPermit.aborted ||
 		usedPermits.has(originalPermit) || !controlLive() ||
 		typeof assertProtectedLayout !== "function" || typeof onPeer !== "function")
@@ -102,9 +100,9 @@ export async function preparePaseoP3StdioLaunch({
 		stream = channel.stream;
 		stream.on("error", close);
 		stream.once("close", close);
-		socket.once("close", (hadError) => {
-			if (hadError || !socket.readableEnded || !socket.writableFinished) close();
-		});
+		// An EOF retires this p3 lease even if the local write half stays open.
+		socket.once("end", close);
+		socket.once("close", close);
 		void Promise.resolve()
 			.then(() => {
 				if (!live()) throw unavailable();

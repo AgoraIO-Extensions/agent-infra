@@ -42,8 +42,8 @@ Node 绝对路径（`--dev <path>`）；需要自动构建时另开
 就绪后用 `paseoP3StdioDeclaration()` 在同一固定 Paseo SDK 会话中声明唯一服务。
 镜像内的固定启动命令清空进程环境、固定 cwd，再进入只转发字节的 relay。Host 以实际运行
 布局、当前原许可及原控制连接管理一次接入，收到 `{ instance, stream }` 后继续核验同一会话、
-执行、调用与原操作。业务凭据和授权由 Host 的原客户端处理。撤回、结束或失联时关闭通道，
-等待返回的 `closed` 后再按新的原许可准备新一轮。
+执行、调用与原操作。业务凭据和授权由 Host 的原客户端处理。撤回、失联或 p3 字节通道
+任一方向到达 EOF 时，结束本次接入及 relay。等待返回的 `closed` 后再按新的原许可准备新一轮。
 
 Codex 与 Claude 使用 SDK 的精确工具 `toolPolicy`。Pi 用 `paseoP3PiToolEnvironment()` 将 Host 批准的别名
 作为同一 SDK 会话的 `env` 传给固定选择扩展。OpenCode 的原生配置只开放 Host 精确批准的工具并逐次申请许可，

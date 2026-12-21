@@ -4,7 +4,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
-import { createRequire } from "node:module";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -212,17 +211,25 @@ test("fixed SDK and selected native Harness round-trip one tool through the p3 r
 	const password = randomUUID();
 	let launch, controllerSocket, control, daemon, client, exit, watcher, version, passed = false, stage = "native-version";
 	try {
-		const require = createRequire("/app/package.json");
+		const commandEnv = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, TMPDIR: tmp };
+		// Resolve the ESM export from the deployed application's dependency tree.
+		const installed = target === "claude" || target === "pi"
+			? JSON.parse(execFileSync("/usr/local/bin/node", ["--input-type=module", "-e",
+				`import { verifyClaudeInstallation, verifyPiInstallation } from "@agent-infra/agent-runtime";
+				const verify = process.argv[1] === "claude" ? verifyClaudeInstallation : verifyPiInstallation;
+				const { executable, cli } = await verify();
+				process.stdout.write(JSON.stringify({ executable, cli }));`, target,
+			], { cwd: "/app", env: commandEnv, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }))
+			: undefined;
 		const flags = ["--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-tools"];
 		const skillEntry = "/opt/agent-infra-paseo-skills/connection-result/SKILL.md";
 		const native = {
 			codex: ["/opt/codex/bin/codex", [], /^codex-cli 0\.153\.0$/],
-			claude: [target === "claude" && createRequire(require.resolve("@anthropic-ai/claude-agent-sdk")).resolve("@anthropic-ai/claude-agent-sdk-linux-" + (process.arch === "x64" ? "x64" : "arm64") + "/claude"), [], /^2\.1\.246 \(Claude Code\)$/],
+			claude: [installed?.executable, [], /^2\.1\.246 \(Claude Code\)$/],
 			opencode: ["/opt/opencode/bin/opencode", [], /^1\.19\.6$/],
-			pi: ["/usr/local/bin/node", ["/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"], /^0\.99\.0$/],
+			pi: [installed?.executable, [installed?.cli], /^0\.99\.0$/],
 		}[target];
 		const [executable, nativeArgs, expectedVersion] = native;
-		const commandEnv = { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: home, TMPDIR: tmp };
 		version = execFileSync(executable, [...nativeArgs, "--version"], { cwd: home, env: commandEnv, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
 		assert.match(version, expectedVersion);
 		const command = [executable, ...nativeArgs, ...({

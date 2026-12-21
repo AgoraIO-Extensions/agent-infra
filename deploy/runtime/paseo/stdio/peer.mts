@@ -32,6 +32,11 @@ function unavailable() {
 	return new Error("RUNTIME_PASEO_STDIO_PEER_UNAVAILABLE");
 }
 
+export function isPaseoStdioControlOpen(control: Socket) {
+	return control instanceof Socket && !control.pending && !control.destroyed &&
+		control.readyState === "open" && !control.readableEnded && !control.writableEnded;
+}
+
 function processId(fd: number) {
 	const info = readFileSync(`/proc/self/fdinfo/${fd}`, "utf8");
 	return Number(/^Pid:\s+(\d+)$/m.exec(info)?.[1]);
@@ -231,16 +236,7 @@ export async function preparePaseoStdioPeer({
 			throw unavailable();
 	}
 
-	function controlLive() {
-		return (
-			originalControl instanceof Socket &&
-			!originalControl.pending &&
-			!originalControl.destroyed &&
-			originalControl.readyState === "open" &&
-			!originalControl.readableEnded &&
-			!originalControl.writableEnded
-		);
-	}
+	const controlLive = () => isPaseoStdioControlOpen(originalControl);
 
 	const live = () => !closed && !originalPermit.aborted && controlLive();
 	const close = () => seal(true);

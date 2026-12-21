@@ -101,25 +101,45 @@ test("p3 admits one original permit and retires old streams before a new listene
 		await launch.closed;
 		assert.equal(stream.destroyed, true);
 		assert.equal(stream.read(), null);
-		relay.child.stdin.end();
-		await relay.exited;
+		// Leave the native input open. Revoking the Host lease must stop the relay.
+		assert.deepEqual(await relay.exited, [0, null]);
 		await assert.rejects(start(current), unavailable);
 
 		const second = Promise.withResolvers();
-		const next = await start(bound(control, new AbortController(), (peer) => second.resolve(peer)));
-		const replacement = createConnection(endpoint);
-		sockets.push(replacement);
-		replacement.on("error", () => {});
+		const nextPermit = new AbortController();
+		const nextOptions = bound(control, nextPermit, (peer) => second.resolve(peer));
+		const next = await start(nextOptions);
+		const replacement = startRelay(root);
+		children.push(replacement);
 		const observed = await second.promise;
 		assert.notEqual(observed.instance, instance);
 		const newBytes = once(observed.stream, "data");
-		replacement.write(Buffer.from([3]));
+		replacement.child.stdin.write(Buffer.from([3]));
 		assert.deepEqual((await newBytes)[0], Buffer.from([3]));
 		assert.equal(stream.read(), null);
-
-		remote.end();
+		replacement.child.kill();
+		assert.deepEqual(await replacement.exited, [null, "SIGTERM"]);
 		await next.closed;
+		assert.equal(control.readyState, "open");
+		assert.equal(nextPermit.signal.aborted, false);
 		assert.equal(observed.stream.destroyed, true);
+		await assert.rejects(new Promise((resolve, reject) => observed.stream.write(Buffer.from([4]), (error) =>
+			error ? reject(error) : resolve())), { code: "ERR_STREAM_DESTROYED" });
+		await assert.rejects(start(nextOptions), unavailable);
+
+		const third = Promise.withResolvers();
+		const final = await start(bound(control, new AbortController(), (peer) => third.resolve(peer)));
+		const last = startRelay(root);
+		children.push(last);
+		const lastPeer = await third.promise;
+		assert.notEqual(lastPeer.instance, observed.instance);
+		const lastBytes = once(lastPeer.stream, "data");
+		last.child.stdin.write(Buffer.from([5]));
+		assert.deepEqual((await lastBytes)[0], Buffer.from([5]));
+		remote.end();
+		await final.closed;
+		assert.equal(lastPeer.stream.destroyed, true);
+		assert.deepEqual(await last.exited, [0, null]);
 		const refused = createConnection(endpoint);
 		sockets.push(refused);
 		await assert.rejects(once(refused, "connect"), { code: "ENOENT" });

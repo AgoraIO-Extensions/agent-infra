@@ -18,10 +18,13 @@ try {
 	await once(channel, "connect");
 	input = new Socket({ fd: 0, readable: true, writable: false });
 	output = new Socket({ fd: 1, readable: false, writable: true });
-	await Promise.all([pipeline(input, channel), pipeline(channel, output)]);
+	// The p3 connection belongs to one lease. EOF in either direction ends it,
+	// even when the Harness still holds its end of the other stdio pipe.
+	await Promise.race([pipeline(input, channel), pipeline(channel, output)]);
 } catch {
+	process.exitCode = 1;
+} finally {
 	channel?.destroy();
 	input?.destroy();
 	output?.destroy();
-	process.exitCode = 1;
 }
