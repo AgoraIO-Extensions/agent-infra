@@ -2094,10 +2094,14 @@ function dispatchWithChangedRequirement(t) {
 		snapshot("2026-01-02T02:06:00Z", [changed]),
 	);
 	const results = `${original.evidenceDir}/all-results.json`;
-	const row = read(results).find(({ ac }) => ac === item.ac);
+	const rows = read(results);
+	const row = rows.find(({ ac }) => ac === item.ac);
 	assert.equal(row.result, "in-flight");
-	assert.equal(row.selection, null);
+	assert.equal(row.selection?.requestId, original.id);
 	assert.equal(row.verificationDispatched, true);
+	// Preserve the previously generated row shape for recovery regressions.
+	row.selection = null;
+	write(results, rows);
 	return {
 		invoke,
 		read,
@@ -2110,6 +2114,103 @@ function dispatchWithChangedRequirement(t) {
 		results,
 	};
 }
+
+test("same-slot deployment changes keep the original request bound until its terminal receipt", async (t) => {
+	for (const environment of ["p1", "production"]) {
+		for (const outcome of ["not-started", "completed"]) {
+			await t.test(`${environment} ${outcome}`, (t) => {
+				const { invoke, read, remove } = fixture(t);
+				const item = ac(120, 1, environment);
+				const slot = "2026-01-02-10";
+				const changedDeployment = {
+					...version,
+					version: "1.2.4",
+					revision: "18",
+					sourceSha: "b".repeat(40),
+				};
+				const changed = (at) =>
+					snapshot(at, [item], {
+						environments: { [environment]: changedDeployment },
+					});
+				const [original] = invoke(
+					"select",
+					slot,
+					snapshot("2026-01-02T02:05:00Z", [item]),
+				).dispatch;
+				invoke("record", original.id, {
+					state: "accepted",
+					reference: "synthetic:accepted",
+				});
+				const whileAccepted = invoke(
+					"select",
+					slot,
+					changed("2026-01-02T02:06:00Z"),
+				);
+				assert.deepEqual(whileAccepted.dispatch, []);
+				assert.equal(
+					whileAccepted.results[0].selection?.requestId,
+					original.id,
+				);
+				assert.equal(whileAccepted.results[0].version, original.version);
+				invoke("record", original.id, {
+					state: "unknown",
+					reference: "synthetic:verifier pending readback",
+				});
+				assert.deepEqual(
+					invoke("select", slot, changed("2026-01-02T02:07:00Z")).dispatch,
+					[],
+				);
+				const receipt = {
+					...(outcome === "completed"
+						? report(original)
+						: {
+								state: "not-started",
+								reference: "synthetic:original verifier confirmed no run",
+							}),
+					reconcile: true,
+					reservation: original,
+				};
+				invoke("record", original.id, receipt);
+				const file = `${original.evidenceDir}/all-results.json`;
+				const stored = read(file);
+				assert.equal(
+					stored.find((row) => row.request?.id === original.id).request.state,
+					outcome,
+				);
+				assert.equal(
+					stored.find((row) => row.ac === item.ac && !row.recordType).result,
+					outcome === "not-started" ? "pending" : "in-flight",
+				);
+				if (environment === "production") remove("daily/orca/2026-01-02.json");
+				const sameSlot = environment === "p1" && outcome === "not-started";
+				const nextSlot = sameSlot
+					? slot
+					: environment === "production"
+						? "2026-01-03-10"
+						: "2026-01-02-11";
+				const nextSnapshot = changed(
+					sameSlot
+						? "2026-01-02T02:08:00Z"
+						: environment === "production"
+							? "2026-01-03T02:05:00Z"
+							: "2026-01-02T03:05:00Z",
+				);
+				const next = invoke("select", nextSlot, nextSnapshot);
+				assert.equal(next.dispatch.length, 1);
+				assert.notEqual(next.dispatch[0].id, original.id);
+				assert.equal(next.dispatch[0].revision, changedDeployment.revision);
+				assert.equal(next.results[0].reusedFrom, null);
+				invoke("record", original.id, receipt);
+				const repeated = invoke("select", nextSlot, nextSnapshot);
+				assert.deepEqual(repeated.dispatch, []);
+				assert.deepEqual(
+					repeated.holds.map(({ key }) => key),
+					[next.dispatch[0].id],
+				);
+			});
+		}
+	}
+});
 
 test("a dispatched slot row missing its request ID holds only its original AC", async (t) => {
 	for (const [name, content] of [

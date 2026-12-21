@@ -654,6 +654,7 @@ function requestHold(request, extras = {}) {
 		sent: request.sent === true,
 		signatures: request.signatures,
 		observedAt: request.observedAt,
+		deployment: deploymentFacts(request),
 		...extras,
 	};
 }
@@ -1118,6 +1119,7 @@ function collectHolds(days) {
 					sent: modern && value.sent === true,
 					signatures: modern ? value.signatures : null,
 					observedAt: modern ? value.observedAt : undefined,
+					deployment: modern ? deploymentFacts(value) : undefined,
 				});
 			}
 		}
@@ -1360,6 +1362,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input, gaps) {
 		(row) =>
 			!archived(row) &&
 			row?.selection?.requestId === id &&
+			(input.state !== "completed" || !row.selection.observedChange) &&
 			row.issue === request.issue &&
 			row.environment === request.environment &&
 			row.slot === request.slot &&
@@ -1657,12 +1660,22 @@ function select(root, directory, days, slotRequests, slot, snapshot, gaps) {
 		if (scoped && original) entry.origin = previous[key].origin;
 		if (hold && !observations.includes(state) && !origin) {
 			const sameWake = hold.slot === slot && hold.evidenceDir === files.name;
-			const selection =
-				sameWake && signature && hold.signatures?.[item.ac] === signature
-					? { requestId: hold.key, signature, observedAt: hold.observedAt }
-					: null;
+			const reservedSignature = sameWake && hold.signatures?.[item.ac];
+			const selection = filled(reservedSignature)
+				? {
+						requestId: hold.key,
+						signature: reservedSignature,
+						observedAt: hold.observedAt,
+						...(signature !== reservedSignature
+							? { observedChange: true }
+							: {}),
+					}
+				: null;
 			results.push({
 				...base,
+				// The in-flight row still describes the original request, even
+				// when this wake observed a different signature or deployment.
+				...(selection ? hold.deployment : {}),
 				result: "in-flight",
 				verificationDispatched: sameWake && hold.sent,
 				selection,
