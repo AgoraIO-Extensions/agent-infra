@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+	appendFileSync,
 	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
@@ -15,6 +16,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { deployRollback } from "../deploy/ack/deploy-rollback.ts";
 import {
+	preparePreviewRollbackAgent,
 	prepareRollbackExecutor,
 	rollbackCommit,
 	rollbackFixtureCommand,
@@ -336,11 +338,14 @@ function input(scenario, dir) {
 	};
 }
 
-function prepareFixture(fixture) {
+function prepareFixture(fixture, trace) {
 	if (fixture.environment === "p1") {
 		const source = prepareRollbackExecutor(join(fixture.chart, "../../.."));
 		// The Bash subprocess receives a synthetic PATH, while the App still reads real Git objects.
-		return source.env;
+		return {
+			executorEnvironment: source.env,
+			singleAgentStart: preparePreviewRollbackAgent(fixture)(trace),
+		};
 	}
 	mkdirSync(fixture.chart, { recursive: true });
 	for (const name of [
@@ -348,9 +353,10 @@ function prepareFixture(fixture) {
 		"template-publication-run.ts",
 	])
 		writeFileSync(join(fixture.chart, "..", name), "");
+	return {};
 }
 
-function exercise(scenario, fixture, run, executorEnvironment) {
+function exercise(scenario, fixture, run, operations) {
 	const target = {
 		environment: fixture.environment,
 		release: fixture.release,
@@ -358,7 +364,7 @@ function exercise(scenario, fixture, run, executorEnvironment) {
 		helmHistoryNamespace: fixture.history,
 		clusterUid: "cluster-uid",
 		productionHosts: ["fixture.example.test", "missing.example.test"],
-		installation: {
+		installation: fixture.installation ?? {
 			namespaceUid: "namespace-uid",
 			installationId: "installation",
 		},
@@ -379,7 +385,7 @@ function exercise(scenario, fixture, run, executorEnvironment) {
 			target,
 			[fixture.revision, ...(scenario.check ? ["--check"] : [])],
 			{
-				executorEnvironment,
+				...operations,
 				confirm: () => {
 					confirms++;
 					return !scenario.decline;
@@ -419,8 +425,8 @@ test("rollback executes the fixed check and write sequences and stops at the fir
 			);
 			subtest.after(() => rmSync(dir, { recursive: true, force: true }));
 			const fixture = input(scenario, dir);
-			const executorEnvironment = prepareFixture(fixture);
 			const trace = [];
+			const operations = prepareFixture(fixture, (event) => trace.push(event));
 			exercise(
 				scenario,
 				fixture,
@@ -432,7 +438,7 @@ test("rollback executes the fixed check and write sequences and stops at the fir
 						args,
 						options?.env,
 					),
-				executorEnvironment,
+				operations,
 			);
 			assert.deepEqual(
 				trace.map(([step]) => step),
@@ -462,7 +468,10 @@ if (legacySource)
 			);
 		for (const [index, scenario] of scenarios.entries()) {
 			const fixture = input(scenario, join(dir, String(index)));
-			const executorEnvironment = prepareFixture(fixture);
+			const nativeAgentTrace = (event) =>
+				appendFileSync(traceFile, JSON.stringify(event) + "\n");
+			const traceFile = join(fixture.root, "trace");
+			const operations = prepareFixture(fixture, nativeAgentTrace);
 			mkdirSync(join(fixture.root, "scripts"), { recursive: true });
 			for (const file of [
 				"deploy.sh",
@@ -491,13 +500,21 @@ if (legacySource)
 			);
 			writeFileSync(
 				join(material, "installation.json"),
-				'{"namespaceUid":"namespace-uid","installationId":"installation"}',
+				JSON.stringify(
+					fixture.installation
+						? {
+								schemaVersion: 1,
+								environment: fixture.environment,
+								namespace: fixture.namespace,
+								...fixture.installation,
+							}
+						: { namespaceUid: "namespace-uid", installationId: "installation" },
+				),
 			);
 			writeFileSync(
 				join(fixture.root, `values-${fixture.environment}.yaml`),
 				"{}",
 			);
-			const traceFile = join(fixture.root, "trace");
 			const env = {
 				PATH: `${bin}:/usr/bin:/bin`,
 				TMPDIR: dir,
@@ -552,7 +569,7 @@ if (legacySource)
 					assert.ifError(result.error);
 					return { status: result.status ?? 1, stdout: result.stdout };
 				},
-				executorEnvironment,
+				operations,
 			);
 			const current = events();
 			assert.equal(
@@ -564,7 +581,13 @@ if (legacySource)
 				current,
 				scenario.previous
 					? previous.slice(0, 1)
-					: previous.filter(([step]) => step !== "preview-tools"),
+					: previous
+							.filter(([step]) => step !== "preview-tools")
+							.map((entry) =>
+								scenario.preview && ["agent-check", "revoke"].includes(entry[0])
+									? [entry[0]]
+									: entry,
+							),
 				scenario.name,
 			);
 		}

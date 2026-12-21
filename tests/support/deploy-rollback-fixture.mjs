@@ -9,6 +9,12 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { previewRollbackSourceFiles } from "../../deploy/ack/preview-rollback-source.ts";
 
+const singleAgentSqlPath =
+	"deploy/ack/operator/single-agent-release-compat.sql";
+const singleAgentSql = readFileSync(
+	new URL(`../../${singleAgentSqlPath}`, import.meta.url),
+);
+
 export const rollbackTargetManifest =
 	"kind: Ingress\nspec:\n  rules:\n  - host: fixture.example.test\n";
 export const rollbackCurrentManifest = "kind: Deployment\n";
@@ -27,30 +33,34 @@ export function prepareRollbackExecutor(
 	for (const file of new Set([
 		...previewRollbackSourceFiles,
 		...additionalFiles,
+		singleAgentSqlPath,
 	])) {
 		const path = join(root, file);
 		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, "export {};\n");
+		writeFileSync(
+			path,
+			file === singleAgentSqlPath ? singleAgentSql : "export {};\n",
+		);
 	}
 	const git = (...args) =>
-		execFileSync("git", ["-C", root, ...args], {
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
-		}).trim();
+		execFileSync(
+			"git",
+			[
+				"-C",
+				root,
+				"-c",
+				"user.name=Fixture",
+				"-c",
+				"user.email=fixture@example.invalid",
+				"-c",
+				"commit.gpgsign=false",
+				...args,
+			],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+		).trim();
 	git("init", "-q");
 	git("add", ".");
-	const commit = () =>
-		git(
-			"-c",
-			"user.name=Fixture",
-			"-c",
-			"user.email=fixture@example.invalid",
-			"-c",
-			"commit.gpgsign=false",
-			"commit",
-			"-qm",
-			"protected source",
-		);
+	const commit = () => git("commit", "-qm", "protected source");
 	const runnerTemp = join(root, "..", "runner-temp");
 	mkdirSync(runnerTemp, { recursive: true });
 	const metadata = join(runnerTemp, "executor-commit.json");
@@ -83,6 +93,104 @@ export function prepareRollbackExecutor(
 	};
 }
 
+export function preparePreviewRollbackAgent(fixture) {
+	const { root, namespace, release, kubeconfig, revision } = fixture;
+	const installation = {
+		namespaceUid: "11111111-1111-4111-8111-111111111111",
+		installationId: "22222222-2222-4222-8222-222222222222",
+	};
+	const cluster = { kubeSystemUid: "cluster-uid" };
+	const write = (path, value) => {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+	};
+	write(kubeconfig, {});
+	write(join(root, "environments/p1/lane.json"), {
+		namespace,
+		release,
+		cluster,
+	});
+	write(join(root, ".secrets/p1/material/installation.json"), {
+		schemaVersion: 1,
+		environment: "p1",
+		namespace,
+		...installation,
+	});
+	fixture.installation = installation;
+	return (trace) => {
+		let phases = 0;
+		return (tool, args, options) => {
+			assert.deepEqual(args.slice(0, 2), ["--kubeconfig", kubeconfig]);
+			assert.equal(options.input, undefined);
+			assert.deepEqual(options.stdio, ["ignore", "pipe", "pipe"]);
+			const request = args.slice(2);
+			const pass = (value) => ({ status: 0, stdout: JSON.stringify(value) });
+			if (tool === "kubectl") {
+				const name = request[3];
+				assert.deepEqual(request, [
+					"--request-timeout=30s",
+					"get",
+					"namespace",
+					name,
+					"-o",
+					"json",
+				]);
+				assert.ok(name === "kube-system" || name === namespace);
+				if (name === "kube-system") {
+					trace([phases++ === 0 ? "agent-check" : "revoke"]);
+					return pass({
+						kind: "Namespace",
+						metadata: { name, uid: cluster.kubeSystemUid },
+					});
+				}
+				return pass({
+					kind: "Namespace",
+					metadata: {
+						name,
+						uid: installation.namespaceUid,
+						labels: {
+							"agent-infra.agora.io/environment": "p1",
+							"agent-infra.agora.io/bootstrap-id": installation.installationId,
+						},
+					},
+				});
+			}
+			assert.equal(tool, "helm");
+			if (request[0] === "history") {
+				assert.deepEqual(request, [
+					"history",
+					release,
+					"--max",
+					"10",
+					"-n",
+					namespace,
+					"-o",
+					"json",
+				]);
+				return pass([
+					{ revision: Number(revision), status: "superseded" },
+					{ revision: 20, status: "deployed" },
+				]);
+			}
+			const requested = request[request.indexOf("--revision") + 1];
+			assert.ok(requested === revision || requested === "20");
+			assert.deepEqual(request, [
+				"get",
+				"values",
+				release,
+				"--all",
+				"--revision",
+				requested,
+				"-n",
+				namespace,
+				"-o",
+				"json",
+			]);
+			return pass({});
+		};
+	};
+}
+
 /** Model only the known boundary commands. Unknown commands never run. */
 export function rollbackFixtureCommand(
 	fixture,
@@ -104,6 +212,10 @@ export function rollbackFixtureCommand(
 		chart,
 		failure,
 		revision,
+		installation = {
+			namespaceUid: "namespace-uid",
+			installationId: "installation",
+		},
 	} = fixture;
 	const pass = (stdout = "") => ({ status: 0, stdout });
 	const fail = (status = 7, stdout = "") => ({ status, stdout });
@@ -147,10 +259,13 @@ export function rollbackFixtureCommand(
 				return pass(
 					JSON.stringify({
 						metadata: {
-							uid: held("wrong-namespace") ? "other-uid" : "namespace-uid",
+							uid: held("wrong-namespace")
+								? "other-uid"
+								: installation.namespaceUid,
 							labels: {
 								"agent-infra.agora.io/environment": environment,
-								"agent-infra.agora.io/bootstrap-id": "installation",
+								"agent-infra.agora.io/bootstrap-id":
+									installation.installationId,
 							},
 						},
 					}),
@@ -282,7 +397,10 @@ export function rollbackFixtureCommand(
 				release,
 				...(phase === "reconcile" ? ["preview-version"] : []),
 			]);
-			assert.equal(env.AGENT_INFRA_PREVIEW_NAMESPACE_UID, "namespace-uid");
+			assert.equal(
+				env.AGENT_INFRA_PREVIEW_NAMESPACE_UID,
+				installation.namespaceUid,
+			);
 			step(phase, args);
 			return held(phase) ||
 				(phase === "reconcile" && held("rollback-and-reconcile"))
