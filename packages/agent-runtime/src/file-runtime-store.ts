@@ -2043,6 +2043,31 @@ export class FileRuntimeStore {
 		});
 	}
 
+	/** Read the existing committed event ACK for an active original Execution. */
+	async hasOriginalExecutionEventAck(
+		reference: RuntimeOriginalExecutionRef & { nativeSessionRef: string },
+		cursor: string,
+		readNow: () => number,
+	) {
+		const session = await this.authorizedOriginalExecution(
+			{ ...reference, runtimeOperationId: reference.executionId },
+			readNow,
+		);
+		const authority = session.executionAuthorities?.[reference.executionId];
+		if (
+			!authority ||
+			session.agentId !== reference.agentId ||
+			session.conversationId !== reference.conversationId ||
+			session.sessionGeneration !== reference.sessionGeneration ||
+			session.nativeSessionRef !== reference.nativeSessionRef
+		)
+			runtimeAuthorizationDenied();
+		return (
+			authority.confirmedCursor === cursor ||
+			authority.acknowledgedCursors?.includes(cursor) === true
+		);
+	}
+
 	authorizePreparedOperation(
 		hostSessionRef: string,
 		operation: StoredOperation,
