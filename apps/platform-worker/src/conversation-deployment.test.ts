@@ -14,6 +14,7 @@ import * as runtimeIdentity from "@agent-infra/agent-runtime";
 import {
 	createAppliedRuntimeSkillDirectoryV1,
 	pinCodexSessionExecutorEpochV1,
+	registeredSessionPodToken,
 	signExecutorControlV1,
 	verifyCodexSessionExecutorBindingV1,
 	verifyExecutorControlV1,
@@ -91,6 +92,7 @@ import {
 } from "./kubernetes.fixture.js";
 import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
 import { workloadResourceNameV1 } from "./kubernetes-runtime-comparison.js";
+import { verifyPaseoStdioWithdrawalHostsV1 } from "./paseo-stdio-withdrawal.js";
 import {
 	sessionSandboxIdentityAnnotationsV1,
 	sessionSandboxLabelsV1,
@@ -1504,6 +1506,135 @@ it.each(
 				},
 			}),
 		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+
+		const { sha256: scopeSha256, validUntil } = identity;
+		const original = {
+			state: candidateRenewalRequest.sandboxResource,
+			registeredRuntime: candidateRenewalRequest.registeredRuntime,
+			registration: { podUid: hostPodUid },
+		};
+		const readOriginals = vi.fn(async () => [original]);
+		let wrongGrant = false;
+		const fetchOriginal = vi.fn<typeof fetch>(async (url, init) => {
+			expect(url).toBe(
+				`${acceptedRoute.baseUrl}/internal/runtime/v2/readiness`,
+			);
+			const { grant, ...request } = JSON.parse(String(init?.body));
+			const verify = runtimeIdentity.createWorkloadReadinessVerifierV2({
+				binding: {
+					workerId: signing.workerId,
+					agentId: deployment.agentId,
+					workloadRevision: deployment.workloadRevision,
+					fence: claim.resourceFence,
+					imageDigest: deployment.imageDigest,
+				},
+				expectedIssuer: signing.issuer,
+				publicKeys: new Map([[signing.keyId, signingKeys.publicKey]]),
+			});
+			const { grantId, issuedAt } = verify(
+				{ ...request, grant },
+				signing.workerId,
+			);
+			expect(issuedAt).toBeGreaterThanOrEqual(validUntil);
+			expect(new Headers(init?.headers).get("authorization")).toBe(
+				`Bearer ${registeredSessionPodToken(
+					sessionSandboxServiceTokenV1(
+						sessionSandboxDeploymentTokenFixture,
+						policy.namespace,
+						claim.sandbox.sandboxId,
+					),
+					podUid,
+				)}`,
+			);
+			return Response.json({
+				...request,
+				grantId: wrongGrant ? randomUUID() : grantId,
+				core: "passed",
+			});
+		});
+		const probeRuntime = createWorkloadRuntimeProbeV1({
+			namespace: policy.namespace,
+			workerId: signing.workerId,
+			authorization: createWorkloadReadinessAuthorizationV1({
+				...signing,
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			}),
+			fetch: fetchOriginal,
+		});
+		const withdrawal = {
+			workload: { ...ordinaryWorker, modelCatalog, probeRuntime },
+			signing,
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+			targetInput: installed.target,
+			scope: { sha256: scopeSha256, validUntil },
+			signal,
+			readOriginals,
+		};
+		const unavailable = "PASEO_STDIO_WITHDRAWAL_UNAVAILABLE";
+		await expect(
+			verifyPaseoStdioWithdrawalHostsV1({ ...withdrawal, workload: options }),
+		).rejects.toThrow(unavailable);
+		const writesBeforeWithdrawal = f.writes.length;
+		const { sha256, checked } =
+			await verifyPaseoStdioWithdrawalHostsV1(withdrawal);
+		expect(checked).toBe(1);
+		expect(fetchOriginal).not.toHaveBeenCalled();
+		await expect(
+			verifyPaseoStdioWithdrawalHostsV1({
+				...withdrawal,
+				expectedHostSet: sha256,
+			}),
+		).rejects.toThrow(unavailable);
+		const withdrawalClock = vi.spyOn(Date, "now").mockReturnValue(validUntil);
+		try {
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+					targetInput: {
+						...installed.target,
+						installedAttempt: installed.target.installedAttempt + 1,
+					},
+				}),
+			).rejects.toThrow(unavailable);
+			if (provider === "claude")
+				await expect(
+					verifyPaseoStdioWithdrawalHostsV1({
+						...withdrawal,
+						expectedHostSet: sha256,
+						workload: {
+							...withdrawal.workload,
+							claudePaseoCandidate: preview.claude,
+						},
+					}),
+				).rejects.toThrow(unavailable);
+			readOriginals.mockResolvedValueOnce([original]).mockResolvedValueOnce([]);
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+				}),
+			).rejects.toThrow(unavailable);
+			expect(fetchOriginal).toHaveBeenCalledTimes(1);
+			wrongGrant = true;
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+				}),
+			).rejects.toThrow(unavailable);
+			wrongGrant = false;
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+				}),
+			).resolves.toEqual({ sha256, checked: 1 });
+			expect(fetchOriginal).toHaveBeenCalledTimes(3);
+			expect(f.writes).toHaveLength(writesBeforeWithdrawal);
+		} finally {
+			withdrawalClock.mockRestore();
+		}
 	},
 );
 

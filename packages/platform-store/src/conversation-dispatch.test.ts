@@ -85,6 +85,7 @@ import {
 } from "./session-sandbox.fixture.ts";
 import {
 	readClaudePaseoWithdrawalSessionsV1,
+	readPaseoStdioWithdrawalSessionsV1,
 	readSessionSandboxRuntimeState,
 	readSessionSandboxUpgrading,
 	requestSessionSandboxResume,
@@ -12789,6 +12790,208 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			} finally {
 				await store.close();
 			}
+		},
+	);
+
+	it.each(["codex", "claude", "pi", "opencode"] as const)(
+		"finds the original %s stdio Host after rollback",
+		async (provider) => {
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus: "unknown",
+				hostSessionRef: "original-stdio-host",
+			});
+			const policy = { ...sandboxPolicy, namespace: "agent-infra-preview-p2" };
+			const preparedSession = await prepared(work, false, policy);
+			const pod = preparedSession.resources.find(
+				(resource) => resource.kind === "Pod",
+			);
+			const [allocation] =
+				await client`select resource_policy from platform.session_sandbox_allocations
+				where sandbox_id = ${preparedSession.sandboxId}`;
+			if (!pod || !allocation) throw new Error("Expected original allocation");
+			const { imageDigest, configurationRevision: runtimeRevision } =
+				allocation.resource_policy;
+			const { sandboxId, itemId } = preparedSession;
+			const candidate = {
+				sha256: "d".repeat(64),
+				validUntil: 2_000,
+				provider,
+				sourceCommit: "e".repeat(40),
+			};
+			const browserScopeSha256 = "a".repeat(64);
+			const projection = sessionSandboxModelProjectionFixture({
+				agentId: "agent-dispatch",
+				configurationRevision: runtimeRevision,
+				imageDigest,
+				templateId: provider,
+				driver: provider === "opencode" ? "acp" : provider,
+				transport: "paseo-sdk-pod",
+				paseoStdioCandidate: candidate,
+				...(provider === "claude" && {
+					claudePaseoScope: {
+						sha256: browserScopeSha256,
+						validUntil: candidate.validUntil,
+					},
+				}),
+			});
+			await client`update platform.outbox_items
+				set payload = jsonb_set(payload, '{modelProjection}', ${client.json(projection)}::jsonb)
+				where id = ${itemId}`;
+			await client`insert into platform.conversation_audit_events
+				(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+				values (${`withdrawal:${sandboxId}`}, ${work.conversationId}, 'agent-dispatch', 'actor-dispatch',
+					'conversation.sandbox.allocated', 'stdio', 'stdio', now(),
+					${client.json({ sandboxId, sessionGeneration: 1, paseoStdioCandidate: candidate })})`;
+			const [registered] =
+				await client`select registration from platform.runtime_target_registrations
+				where agent_id = 'agent-dispatch' and source = 'managed'`;
+			if (!registered) throw new Error("Expected original registration");
+			const registration = registered.registration;
+			await client`update platform.conversation_executions set managed_runtime_target =
+				${client.json({ registration, sessionPodUid: pod.uid })}
+				where execution_id = ${work.executionId}`;
+			await reviseConfiguration();
+			await client`update platform.agent_configuration_revisions set configuration =
+				jsonb_set(configuration, '{source,templateId}', to_jsonb(${provider}::text))
+				where agent_id = 'agent-dispatch' and revision = 4`;
+			await reverify();
+			const target = {
+				slot: "p2",
+				clusterUid: "12345678-abcd-1234-abcd-123456abcdef",
+				namespaceUid: "12345678-abcd-1234-abcd-123456abcdef",
+				installationId: "12345678-abcd-1234-abcd-123456abcdef",
+				agentId: "agent-dispatch",
+				templateId: provider,
+				provider,
+				configurationRevision: 4,
+				runtimeRevision,
+				installedRun: 1,
+				installedAttempt: 1,
+				imageDigest,
+				transport: "paseo-sdk-pod",
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+				...(provider === "claude" && { browserScopeSha256 }),
+			} as const;
+			const { sha256, validUntil } = candidate;
+			const input = { databaseUrl, target, scope: { sha256, validUntil } };
+			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toMatchObject([
+				{
+					state: {
+						sandbox: { sandboxId, generation: 1 },
+						retainedPaseoSource: { modelProjection: projection },
+					},
+					registeredRuntime: {
+						hostPodUid: registration.podUid,
+						sessionPodUid: pod.uid,
+					},
+				},
+			]);
+			const unavailable = "PASEO_STDIO_WITHDRAWAL_UNAVAILABLE";
+			await expect(
+				readPaseoStdioWithdrawalSessionsV1({
+					...input,
+					scope: { sha256, validUntil: validUntil + 1 },
+				}),
+			).rejects.toThrow(unavailable);
+			if (provider === "claude")
+				await expect(
+					readPaseoStdioWithdrawalSessionsV1({
+						...input,
+						target: { ...target, browserScopeSha256: "b".repeat(64) },
+					}),
+				).rejects.toThrow(unavailable);
+			for (const originalRegistration of [
+				null,
+				{ registration, sessionPodUid: "replacement-pod" },
+				{
+					registration: { ...registration, fence: registration.fence + 1 },
+					sessionPodUid: pod.uid,
+				},
+			]) {
+				await client`update platform.conversation_executions set managed_runtime_target =
+					${originalRegistration ? client.json(originalRegistration) : null}
+					where execution_id = ${work.executionId}`;
+				await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+					unavailable,
+				);
+			}
+			await client`update platform.conversation_executions set managed_runtime_target =
+				${client.json({ registration, sessionPodUid: pod.uid })}
+				where execution_id = ${work.executionId}`;
+
+			const noStdio = sessionSandboxModelProjectionFixture({
+				agentId: target.agentId,
+				configurationRevision: runtimeRevision,
+				imageDigest,
+				templateId: provider,
+				driver: provider === "opencode" ? "acp" : provider,
+				transport: "paseo-sdk-pod",
+				...(provider === "claude" && {
+					claudePaseoScope: { sha256: browserScopeSha256, validUntil },
+				}),
+			});
+			const setProjection = (
+				model: typeof projection,
+			) => client`update platform.outbox_items
+				set payload = jsonb_set(payload, '{modelProjection}', ${client.json(model)}::jsonb)
+				where id = ${itemId}`;
+			await setProjection(noStdio);
+			await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+				unavailable,
+			);
+			await client`update platform.conversation_audit_events set details = details - 'paseoStdioCandidate'
+				where conversation_id = ${work.conversationId} and action = 'conversation.sandbox.allocated'`;
+			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toEqual([]);
+			await setProjection(projection);
+			await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+				unavailable,
+			);
+			await client`update platform.conversation_audit_events set details =
+				jsonb_set(details, '{paseoStdioCandidate}', ${client.json(candidate)}::jsonb)
+				where conversation_id = ${work.conversationId} and action = 'conversation.sandbox.allocated'`;
+
+			const [original] = await readPaseoStdioWithdrawalSessionsV1(input);
+			if (!original?.state.retainedPaseoSource)
+				throw new Error("Expected the persisted original preparation");
+			const source = original.state.retainedPaseoSource;
+			const [application] = await client`update platform.agent_applications set
+				status = 'stopped', desired_state = 'stopped', service_availability = null,
+				fence = fence + 1, workload_revision = workload_revision + 1
+				where agent_id = ${target.agentId}
+				returning id, management_revision, fence, workload_revision`;
+			if (!application) throw new Error("Expected the management application");
+			const lifecycle = {
+				schemaVersion: 1,
+				source,
+				authority: {
+					kind: "management",
+					applicationId: application.id,
+					managementRevision: Number(application.management_revision),
+					managementFence: Number(application.fence),
+					workloadRevision: Number(application.workload_revision),
+					targetDesiredState: "stopped",
+				},
+			};
+			await client`update platform.outbox_items set payload =
+				jsonb_set(payload, '{lifecycle}', ${client.json(lifecycle as unknown as Parameters<typeof client.json>[0])}::jsonb)
+				where id = ${itemId}`;
+			await client`update platform.session_sandbox_allocations set desired_state = 'stopped',
+				status = 'unknown', resource_fence = resource_fence + 1 where sandbox_id = ${sandboxId}`;
+			const [before] =
+				await client`select * from platform.session_sandbox_allocations where sandbox_id = ${sandboxId}`;
+			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toMatchObject([
+				{
+					state: { status: "unknown", controlSource: source },
+				},
+			]);
+			expect(
+				await client`select * from platform.session_sandbox_allocations where sandbox_id = ${sandboxId}`,
+			).toEqual([before]);
+
+			expect(await dispatchState(work)).toMatchObject({
+				execution_status: "unknown",
+			});
 		},
 	);
 

@@ -46,6 +46,7 @@ import {
 	readClaudePaseoWithdrawalSessionsV1,
 	readConnectionManualInstallationEnvironmentV1,
 	readConnectionSystemAccessEnvironmentConfigurationV1,
+	readPaseoStdioWithdrawalSessionsV1,
 } from "@agent-infra/platform-store";
 import {
 	agentWorkloadPlacementEnvironmentV1,
@@ -98,6 +99,7 @@ import {
 } from "./native-metadata-deployment-assembly.js";
 import { observeAssembledWorkerNetworkMount } from "./network-mount-observation.js";
 import type { WecomEmployeeConfiguration } from "./oidc-wecom-identity.js";
+import { verifyPaseoStdioWithdrawalHostsV1 } from "./paseo-stdio-withdrawal.js";
 import {
 	createPreviewCandidateDecisionApp,
 	createWorkerPreviewCandidateAdoptionV1,
@@ -2070,6 +2072,27 @@ export async function verifyClaudePaseoWithdrawalV1(
 	if (JSON.stringify(originals) !== JSON.stringify(await read()))
 		throw new Error("CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 	return { sha256, checked: originals.length };
+}
+
+/** Called inside the installed replacement Worker by the protected deployment writer. */
+export async function verifyPaseoStdioWithdrawalV1(
+	targetInput: unknown,
+	scope: { sha256: string; validUntil: number },
+	expectedHostSet: string | undefined,
+	signal: AbortSignal,
+) {
+	const { workload } = await prepare(signal);
+	return verifyPaseoStdioWithdrawalHostsV1({
+		targetInput,
+		scope,
+		expectedHostSet,
+		signal,
+		workload,
+		signing,
+		serviceToken,
+		connectionInstallBootstrap: manualInstallationBootstrap,
+		readOriginals: readPaseoStdioWithdrawalSessionsV1,
+	});
 }
 
 export async function createPlatformConversationWorkerOptionsV2(
