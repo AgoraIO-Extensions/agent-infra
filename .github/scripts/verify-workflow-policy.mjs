@@ -995,9 +995,11 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
         errors.push(`${name}/${jobName}: pull_request_target jobs must not execute PR head`);
       }
       const authorizedPrAgentGroup = name === "pr-agent-review.yml" && prAgentGroupJobs.has(jobName);
+      const runnerSelector = job["runs-on"];
+      const selectsGroup = Object.keys(runnerSelector ?? {}).some((key) => key.toLowerCase() === "group");
       if (!authorizedPrAgentGroup &&
-          JSON.stringify(job["runs-on"] ?? "").toLowerCase().includes(PR_AGENT_GROUP)) {
-        errors.push(`${name}/${jobName}: only the fixed PR-Agent jobs may select the isolated runner group`);
+          (selectsGroup || JSON.stringify(runnerSelector ?? "").toLowerCase().includes(PR_AGENT_GROUP))) {
+        errors.push(`${name}/${jobName}: only the fixed PR-Agent jobs may use group selectors or target the isolated runner`);
       }
       // PR code can run on the shared ECI pool. Privileged PR jobs use fresh hosted runners
       // except for the two checked jobs explicitly bound to the isolated PR-Agent group.

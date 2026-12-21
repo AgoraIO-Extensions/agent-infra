@@ -187,6 +187,8 @@ test("rejects unauthorized PR-Agent runner selectors", async () => {
     ["pr-agent-review.yml", "review-isolated", {group: "${{ vars.RUNNER_GROUP }}"}, "PR-Agent workflow/review-isolated:"],
     ["pr-gates.yml", "issue", "ack-eci", "must run on GitHub-hosted"],
     ["pr-gate-refresh.yml", "refresh", {group: "agent-infra-pr-review"}, "only the fixed PR-Agent jobs"],
+    ["ci.yml", "ci", {group: "${{ vars.RUNNER_GROUP }}"}, "only the fixed PR-Agent jobs"],
+    ["ci.yml", "ci", {group: "unapproved-ci-group", labels: "ubuntu-24.04"}, "only the fixed PR-Agent jobs"],
     ["ci.yml", "ci", "${{ vars.ENABLED && 'AGENT-INFRA-PR-REVIEW' || 'ubuntu-24.04' }}", "only the fixed PR-Agent jobs"],
   ]) {
     const workflows = structuredClone(source);
