@@ -116,9 +116,15 @@ function readState(dir) {
 
 const headKeyOf = ({ pr }, { currentHead }) => `${pr}/${currentHead}`;
 
-function rememberHeadNotice(state, { target, stamp, observation }) {
+function rememberHeadNotice(
+	state,
+	{ target, stamp, observation },
+	occurrenceKey,
+) {
 	state.headNotices[target.issue] ??= { stamp, heads: {} };
-	state.headNotices[target.issue].heads[headKeyOf(target, observation)] = true;
+	const { heads } = state.headNotices[target.issue];
+	heads[headKeyOf(target, observation)] = true;
+	if (occurrenceKey) heads[occurrenceKey] = true;
 }
 
 function restoreLegacyHeadNotices(state, dir) {
@@ -469,8 +475,10 @@ async function check(
 					duplicate.target.issue === target.issue
 				) {
 					// A known terminal result outranks another path's older list row.
-					if (terminal(duplicate.observation?.state))
+					if (terminal(duplicate.observation?.state)) {
 						observed = duplicate.observation;
+						row.headChange = duplicate.headChange;
+					}
 					row.notice ||= duplicate.notice;
 					row.resultNotice ??= duplicate.resultNotice;
 					row.keepUntil = Math.min(row.keepUntil, duplicate.keepUntil);
@@ -636,6 +644,18 @@ function followEvent(pr, lease, signal, { dir, clock }) {
 	});
 }
 
+function observeOpenHead(state, pull, readStartedAt) {
+	state.openHeads ??= {};
+	const previous = state.openHeads[pull.number];
+	const head = pull.head.sha;
+	if (previous?.readStartedAt >= readStartedAt)
+		return previous.head === head ? previous.occurrence : undefined;
+	const occurrence =
+		previous?.head === head ? previous.occurrence : randomUUID();
+	state.openHeads[pull.number] = { head, occurrence, readStartedAt };
+	return occurrence;
+}
+
 function recordPullHead(
 	targets,
 	pull,
@@ -659,7 +679,15 @@ function recordPullHead(
 			// Compare when the authoritative read started. A slower response can
 			// arrive after a later observation has already updated the same row.
 			row.headReadAt = readStartedAt;
-			if (pull.state === "open" && target.head === pull.head.sha) continue;
+			const occurrence =
+				pull.state === "open"
+					? observeOpenHead(state, pull, readStartedAt)
+					: undefined;
+			if (pull.state === "open" && target.head === pull.head.sha) {
+				if (occurrence && !terminal(row.observation?.state))
+					row.confirmedCurrentHead = true;
+				continue;
+			}
 			const next =
 				pull.state === "closed"
 					? { state: "closed" }
@@ -675,6 +703,19 @@ function recordPullHead(
 				["completed", "attempt-changed"].includes(row.observation?.state)
 			)
 				row.resultNotice = row.observation;
+			// Reopen delivery only for an active, verified run whose own
+			// head was observed as current.
+			row.headChange = occurrence
+				? {
+						occurrence,
+						invalidatedPending: Boolean(
+							row.confirmedCurrentHead &&
+								row.binding &&
+								!terminal(row.observation?.state),
+						),
+					}
+				: undefined;
+			delete row.confirmedCurrentHead;
 			delete row.read;
 			delete row.event;
 			row.due = null;
@@ -981,13 +1022,18 @@ function publishWaitNotice({
 			const more = field === "resultNotice" && row.notice;
 			const headChange = observation.state === "head-changed";
 			const headKey = headKeyOf(target, observation);
+			const occurrenceKey =
+				headChange && row.headChange
+					? `${headKey}/${row.headChange.occurrence}`
+					: null;
 			const headNotices = state.headNotices[target.issue];
 			// Keep delivery proof for the ownership period, even after the inbox
 			// is read or additional waits are registered for an older head.
 			if (
 				headChange &&
 				headNotices?.stamp === row.stamp &&
-				headNotices.heads[headKey]
+				((occurrenceKey && headNotices.heads[occurrenceKey]) ||
+					(headNotices.heads[headKey] && !row.headChange?.invalidatedPending))
 			) {
 				delete row[field];
 				return { more };
@@ -1005,7 +1051,7 @@ function publishWaitNotice({
 				return { more };
 			}
 			const noticeKey = createHash("sha256")
-				.update(headChange ? `${row.stamp}/${headKey}` : key)
+				.update(headChange ? `${row.stamp}/${occurrenceKey ?? headKey}` : key)
 				.digest("hex")
 				.slice(0, 16);
 			const detail = headChange
@@ -1024,7 +1070,7 @@ function publishWaitNotice({
 				for (const [issue, record] of Object.entries(state.headNotices))
 					if (ownershipStamp(owners[issue]) !== record.stamp)
 						delete state.headNotices[issue];
-				rememberHeadNotice(state, row);
+				rememberHeadNotice(state, row, occurrenceKey);
 			}
 			delete row[field];
 			return {
@@ -1057,7 +1103,15 @@ export async function patrolPrWaits({
 		const key = keyOf(target);
 		if (entry.keepUntil <= clock()) {
 			changeState(dir, (state) => {
-				if (state.targets[key]?.keepUntil <= clock()) delete state.targets[key];
+				if (state.targets[key]?.keepUntil <= clock()) {
+					delete state.targets[key];
+					if (
+						!Object.values(state.targets).some(
+							({ target: wait }) => wait.pr === target.pr,
+						)
+					)
+						delete state.openHeads?.[target.pr];
+				}
 			});
 			continue;
 		}

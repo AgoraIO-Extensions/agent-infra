@@ -271,9 +271,13 @@ function legacyState(dir, changeRow = () => {}) {
 	// The old writer stored the observation and cleared its pending flag
 	// after delivery. Its state file had no per-head delivery index.
 	delete state.headNotices;
-	const retired = Object.values(state.targets).find(
-		({ target }) => target.head === A,
-	);
+	delete state.openHeads;
+	const rows = Object.values(state.targets);
+	for (const row of rows) {
+		delete row.confirmedCurrentHead;
+		delete row.headChange;
+	}
+	const retired = rows.find(({ target }) => target.head === A);
 	changeRow(retired);
 	writeFileSync(path, JSON.stringify(state));
 }
@@ -326,4 +330,57 @@ test("a pending legacy head change still delivers once", async (t) => {
 	assert.equal((await late()).currentHead, C);
 	assert.equal(unread().length, 1);
 	assert.equal(h.wakes(OWNER).length, 1);
+});
+
+test("returning to a delivered head still hands off newly invalidated current waits once", async (t) => {
+	const { h, world, register, round, unread } = setup(t);
+	await register(A, "ci", 100);
+	assert.equal((await round()).length, 1);
+	assert.equal(h.wakes(OWNER).length, 1);
+	h.codex.queued.length = 0;
+
+	world.pulls[0].headSha = D;
+	assert.equal((await round()).length, 1);
+	assert.equal(h.wakes(OWNER).length, 1);
+	h.codex.queued.length = 0;
+
+	const waits = [
+		await register(D, "ci", 101),
+		await register(D, "review", 102),
+	];
+	assert.deepEqual(await round(), []);
+	for (const wait of waits) {
+		const { state, status, checkAt } = await wait();
+		assert.equal(state, "pending");
+		assert.equal(status, "queued");
+		assert.ok(checkAt);
+	}
+
+	const previous = unread();
+	world.pulls[0].headSha = C;
+	assert.equal((await round()).length, 1);
+	for (const wait of waits) {
+		const { state, currentHead, checkAt } = await wait();
+		assert.deepEqual(
+			{ state, currentHead, checkAt },
+			{ state: "head-changed", currentHead: C, checkAt: undefined },
+		);
+	}
+	assert.equal(h.wakes(OWNER).length, 1);
+	const items = unread();
+	assert.equal(items.length, previous.length + 1);
+	for (const item of previous)
+		assert.deepEqual(
+			items.find(({ key }) => key === item.key),
+			item,
+		);
+	assert.match(items.at(-1).text, new RegExp(C));
+
+	h.codex.queued.length = 0;
+	assert.deepEqual(await round(), []);
+	const late = await register(D, "ci", 103);
+	assert.deepEqual(await round(), []);
+	assert.equal((await late()).currentHead, C);
+	assert.deepEqual(unread(), items);
+	assert.equal(h.wakes(OWNER).length, 0);
 });
