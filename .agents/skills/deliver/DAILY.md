@@ -71,7 +71,7 @@
    p1 所需提交确实未部署时，仍按原队列及受理核对和 [release 第 4 步](../release/SKILL.md#4-部署) 处理，
    写明在等的 Issue。环境不明、暂停、在途或已满足时按原状态继续。
 5. **派单和回填**：逐条用返回的 Issue、AC 编号、环境和预留编号派单。生产一次只派一个 Issue。
-   已受理、暂停、受理未知、以及证据回填，按下文记录。一个生产 Issue 已回填后，队列和证据仍有效时可用同一时段输入再次选择，
+   已受理、暂停、受理未知、以及证据回填，按下文记录。生产来源不明且可能属于生产的未结请求也占用生产派单顺序。一个生产 Issue 已回填后，队列和证据仍有效时可用同一时段输入再次选择，
    继续下一项。发生版本或队列变化、清单变更或证据到期时先重读输入。
 6. **签收与失败**：按 [验收第 4 步](../acceptance/SKILL.md#4-记录结果) 处理本次新取证的 AC。
    verifier 报告失败时，按 [SKILL.md 第 6 步](SKILL.md#6-新工作) 的格式新开 Issue，正文链接原 Issue、部署版本和失败证据，
@@ -125,16 +125,19 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 收到同一派单的完整结果后，用 `record` 交 `{state:"completed", reference, results}`。
 `results` 对每个预留 AC 写 `ac`、实际 `sourceSha`、`revision`、`version`、`source`、`evidenceSource`、`result`
 （`pass`、`fail`、`not-deployed`、`not-ready` 或 `waiting-user`）及已知 `validUntil`。p1 原回执无具名版本时，回填可保留 `version:null`。
-证据缺项、版本不符或先前业务副作用尚未核实，先把请求留在未知状态；仅当实际结果已对账才标为完成。
+证据缺项、版本不符、证据在预留前已经到期，或先前业务副作用尚未核实时保留原请求，核实实际结果后才能标为完成。
 原验收 Agent 明确证实所选版本变更且未做验收时，按未启动证据续做。回填旧时段不会覆盖新时段的输入。
 日记录缺失、日记录与时段回执有冲突，或者原时段逐项结果缺失或与预留不符时，核对原派单、验收回执及副作用后，
 用对应编号执行 `record`，在同一份原始回执输入中加 `"reconcile":true`。
 对账确认完成时须提交原预留的全部逐项结果，入口把无法直接回填的证据附在原请求上并单独存档。
+仅剩部分时段行或多份预留存在歧义时，从原派单回读完整预留对象，在回执输入中附原 `reservation`。
+只有原受理证据明确证明该编号从未启动时，才可用同一编号和未启动证明解除残存预留。
 
 旧在途对象保留原字段。对 `holds` 中来自 `activeVerifications`、`unconfirmedRequestsToday` 或
 `priorUnconfirmedRequestsToday` 的旧项，先核对原请求和副作用。完成对账之后用 `reconcile` 交
 `{field, key, token, state, reference}`，其中前三项从该条 hold 逐字复制，`state` 为有终态证据的 `completed`
 或有未启动证据的 `not-started`。生产 accept 的原受理未知防护继续对生产生效，p1 单独按自身证据判断。
-入口读取或写入报错时按原日记录和时段文件核对。快照不全时入口返回 `incomplete`，保持原待办并报告未知。
+入口读取或写入报错时按原日记录和时段文件核对。旧对账只约束当时核实的请求；同一位置出现变化后重新对账。
+快照不全时入口返回 `incomplete`，保留已知及新发现的未知待办，直至取得完整清单。
 入口按日记录核对原时段的结论、部署身份和证据来源。旧格式、缺失或变动的原证据需要重新核对。沿用项在逐项结果中有 `reusedFrom`、原 `evidenceSource`、
 `verifiedThisWake:false` 和 `verificationDispatched:false`，汇总单列。移除项从当前清单及本时段统计移出，保留历史时段供对账。

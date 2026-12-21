@@ -744,3 +744,248 @@ test("a reopened request suppresses its own reused pass while its slot remains t
 		"pass",
 	);
 });
+
+test("an old request reconciliation cannot authorize a different legacy request at the same key", (t) => {
+	const { invoke, read, write } = fixture(t);
+	const day = "2026-01-02";
+	const file = `daily/orca/${day}.json`;
+	const item = ac(63, 1, "p1");
+	write(file, {
+		date: day,
+		activeVerifications: {
+			63: {
+				issue: 63,
+				acs: [1],
+				environment: "p1",
+				state: "paused",
+				reference: "synthetic:original",
+			},
+		},
+	});
+	const first = invoke(
+		"select",
+		`${day}-10`,
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	);
+	const [{ field, key, token }] = first.holds;
+	invoke("reconcile", day, {
+		field,
+		key,
+		token,
+		state: "not-started",
+		reference: "synthetic:no-send",
+	});
+	const changed = read(file);
+	Object.assign(changed.activeVerifications[63], {
+		state: "unknown",
+		reference: "synthetic:replacement",
+	});
+	write(file, changed);
+	const next = invoke(
+		"select",
+		`${day}-11`,
+		snapshot("2026-01-02T03:05:00Z", [item]),
+	);
+	assert.deepEqual(next.dispatch, []);
+	assert.equal(next.holds[0].state, "unknown");
+});
+
+test("a bare surviving in-flight slot row guards the original request until explicit reconciliation", (t) => {
+	const { invoke, read, write } = fixture(t);
+	const item = ac(64, 1, "p1");
+	const slot = "2026-01-02-10";
+	const [request] = invoke(
+		"select",
+		slot,
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	).dispatch;
+	invoke("record", request.id, {
+		state: "unknown",
+		reference: "synthetic:spawn-unknown",
+	});
+	const slotFile = `daily/orca/${slot}-synthetic/all-results.json`;
+	write(
+		slotFile,
+		read(slotFile).filter((row) => row.selection?.requestId === request.id),
+	);
+	write("daily/orca/2026-01-02.json", { date: "2026-01-02" });
+	invoke("select", slot, snapshot("2026-01-02T02:06:00Z", []));
+	const next = snapshot("2026-01-03T02:05:00Z", [item]);
+	assert.deepEqual(invoke("select", "2026-01-03-10", next).dispatch, []);
+	invoke("record", request.id, {
+		state: "not-started",
+		reconcile: true,
+		reference: "synthetic:confirmed-no-send",
+	});
+	assert.equal(invoke("select", "2026-01-03-10", next).dispatch.length, 1);
+});
+
+test("an independent pending request for the same AC suppresses a reused pass only for that AC", (t) => {
+	const { invoke, write, read } = fixture(t);
+	const items = [ac(65, 1, "p1"), ac(66, 1, "p1")];
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", items),
+	);
+	for (const request of first.dispatch)
+		invoke("record", request.id, report(request));
+	const file = "daily/orca/2026-01-02.json";
+	const day = read(file);
+	day.activeVerifications.other = {
+		issue: 65,
+		acs: [1],
+		environment: "p1",
+		state: "unknown",
+	};
+	write(file, day);
+	const { results } = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", items),
+	);
+	assert.equal(results.find((row) => row.issue === 65).result, "in-flight");
+	assert.equal(results.find((row) => row.issue === 66).result, "pass");
+});
+
+test("a receipt already expired when reserved cannot close the in-flight request", (t) => {
+	const { invoke, reject } = fixture(t);
+	const item = ac(67, 1, "p1");
+	const input = snapshot("2026-01-02T02:05:00Z", [item]);
+	const [request] = invoke("select", "2026-01-02-10", input).dispatch;
+	reject(
+		"record",
+		request.id,
+		report(request, "pass", { validUntil: "2026-01-02T01:00:00Z" }),
+		/expired/,
+	);
+	assert.deepEqual(invoke("select", "2026-01-02-10", input).dispatch, []);
+});
+
+test("identical recovered report values for two reservations preserve both original conclusions", (t) => {
+	const { invoke, write, read } = fixture(t);
+	const items = [ac(68, 1, "p1"), ac(69, 1, "p1")];
+	const { dispatch } = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", items),
+	);
+	const file = "daily/orca/2026-01-02-10-synthetic/all-results.json";
+	write(
+		file,
+		read(file).filter((row) => row.recordType === "daily-verifier-reservation"),
+	);
+	for (const request of dispatch)
+		invoke("record", request.id, { ...report(request), reconcile: true });
+	const next = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", items),
+	);
+	assert.deepEqual(next.dispatch, []);
+	assert.deepEqual(
+		next.results.map((row) => row.result),
+		["pass", "pass"],
+	);
+});
+
+test("a conflicting slot receipt holds its matching reservation without blocking unrelated work or recovery", (t) => {
+	const { invoke, write, read, reject } = fixture(t);
+	const item = ac(70, 1, "p1");
+	const slot = "2026-01-02-10";
+	const [request] = invoke(
+		"select",
+		slot,
+		snapshot("2026-01-02T02:05:00Z", [item]),
+	).dispatch;
+	const file = `daily/orca/${slot}-synthetic/all-results.json`;
+	write(
+		file,
+		read(file).map((row) =>
+			row.request
+				? { ...row, request: { ...row.request, revision: "88" } }
+				: row,
+		),
+	);
+	const next = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [item, ac(71, 1, "production")]),
+	);
+	assert.deepEqual(
+		next.dispatch.map(({ issue }) => issue),
+		[71],
+	);
+	assert.equal(
+		next.results.find((row) => row.issue === 70).result,
+		"in-flight",
+	);
+	reject("record", request.id, report(request), /reconcile/i);
+	invoke("record", request.id, { ...report(request), reconcile: true });
+	assert.equal(
+		invoke("select", "2026-01-02-12", snapshot("2026-01-02T04:05:00Z", [item]))
+			.results[0].result,
+		"pass",
+	);
+});
+
+test("consecutive partial inventories retain the union of known unknown ACs until a full inventory", (t) => {
+	const { invoke } = fixture(t);
+	const items = [ac(72, 1, "p1"), ac(73, 1, "production")];
+	const partial = (when, rows) => snapshot(when, rows, { complete: false });
+	assert.equal(
+		invoke(
+			"select",
+			"2026-01-02-10",
+			partial("2026-01-02T02:05:00Z", [items[0]]),
+		).results.length,
+		1,
+	);
+	assert.equal(
+		invoke(
+			"select",
+			"2026-01-02-11",
+			partial("2026-01-02T03:05:00Z", [items[1]]),
+		).results.length,
+		2,
+	);
+	const third = invoke(
+		"select",
+		"2026-01-03-10",
+		partial("2026-01-03T02:05:00Z", []),
+	);
+	assert.deepEqual(
+		third.results.map(({ issue, result }) => ({ issue, result })),
+		[
+			{ issue: 72, result: "unknown" },
+			{ issue: 73, result: "unknown" },
+		],
+	);
+	assert.deepEqual(
+		invoke("select", "2026-01-03-11", snapshot("2026-01-03T03:05:00Z", []))
+			.results,
+		[],
+	);
+});
+
+test("an environmentless pending production issue serializes production while p1 still dispatches", (t) => {
+	const { invoke, write } = fixture(t);
+	write("daily/orca/2026-01-02.json", {
+		date: "2026-01-02",
+		activeVerifications: { 74: { acs: [1], state: "unknown" } },
+	});
+	const { dispatch, results } = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", [
+			ac(74, 1, "production"),
+			ac(75, 1, "production"),
+			ac(76, 1, "p1"),
+		]),
+	);
+	assert.deepEqual(
+		dispatch.map(({ issue }) => issue),
+		[76],
+	);
+	assert.equal(results.find((row) => row.issue === 74).result, "in-flight");
+});
