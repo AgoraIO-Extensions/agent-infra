@@ -6,6 +6,7 @@ import { prepareRollback } from "./deploy-rollback-preflight.ts";
 import { verifyPreviewRollbackSource } from "./preview-rollback-source.ts";
 import { runPreviewSingleAgentRollback } from "./preview-single-agent-rollback.ts";
 import { previewNamespace } from "./preview-slot.ts";
+import type { runProductionSingleAgent } from "./production-single-agent.ts";
 import { readRegular } from "./single-agent-input.ts";
 
 type Target = {
@@ -33,6 +34,13 @@ type Operations = {
 	executorEnvironment?: NodeJS.ProcessEnv;
 	/** Keep the adapter's stdin and captured output separate from the rollback command log. */
 	singleAgentStart?: NonNullable<Parameters<typeof runPreviewSingleAgentRollback>[2]>;
+	/** A managed production caller supplies its already bound executable and private transport. */
+	productionSingleAgent?: {
+		run: typeof runProductionSingleAgent;
+		/** Recheck the original dispatch source. If provided, verify the exact compatibility SQL input. */
+		confirmSource: (sql?: string) => void;
+		start: Parameters<typeof runProductionSingleAgent>[2];
+	};
 };
 
 export class RollbackError extends Error {
@@ -43,17 +51,35 @@ export class RollbackError extends Error {
 	}
 }
 
-function checkPreviewKubeconfig<T>(read: () => T): T {
+function checkKubeconfig<T>(read: () => T, preview: boolean): T {
 	try { return read(); }
-	catch { throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_KUBECONFIG_UNVERIFIED"); }
+	catch {
+		throw new RollbackError(preview ? "DEPLOY_ROLLBACK_PREVIEW_KUBECONFIG_UNVERIFIED" : "DEPLOY_ROLLBACK_PRODUCTION_KUBECONFIG_UNVERIFIED");
+	}
 }
 
 const withoutTrailingNewlines = (text: string) => text.replace(/\n+$/u, "");
+
+function reportedRevision(text: string): unknown {
+	try {
+		const rows = JSON.parse(text);
+		return Array.isArray(rows) ? rows.at(-1)?.revision : undefined;
+	} catch { return undefined; }
+}
 
 /** Check or execute one rollback against an already bound installation and source. */
 export function deployRollback(target: Target, args: readonly string[], io: Operations) {
 	const { environment, release, namespace, helmHistoryNamespace = namespace, kubeconfig } = target;
 	const preview = environment === "p1";
+	const suppliedProductionAgent = environment === "prod" ? io.productionSingleAgent : undefined;
+	const productionAgent = suppliedProductionAgent !== undefined ? { ...suppliedProductionAgent } : undefined;
+	const productionSourceError = () => new RollbackError("DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED");
+	if (productionAgent && (typeof productionAgent.run !== "function" || typeof productionAgent.confirmSource !== "function" ||
+		typeof productionAgent.start !== "function")) throw productionSourceError();
+	const confirmProductionSource = (input?: string) => {
+		try { productionAgent?.confirmSource(input); }
+		catch { throw productionSourceError(); }
+	};
 	if (preview && (namespace !== previewNamespace("p1") || helmHistoryNamespace !== namespace))
 		throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_TARGET_INVALID");
 	const sourceError = (cause: unknown) => new RollbackError("DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED", 2, { cause });
@@ -65,10 +91,12 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 		? protectedSource(() => verifyPreviewRollbackSource(target.chart, io.executorEnvironment ?? process.env))
 		: undefined;
 	if (source) target = { ...target, installation: { ...target.installation }, approval: target.approval && { ...target.approval } };
+	if (productionAgent) target = { ...target, approval: target.approval && { ...target.approval } };
 	const { installation } = target;
 	const chart = source?.chart ?? target.chart;
-	const boundKubeconfig = source && checkPreviewKubeconfig(() => readRegular(kubeconfig, true));
-	const confirmKubeconfig = () => { if (boundKubeconfig) checkPreviewKubeconfig(boundKubeconfig.confirm); };
+	const boundKubeconfig = (source || productionAgent) && checkKubeconfig(() => readRegular(kubeconfig, true), preview);
+	const confirmKubeconfig = () => { if (boundKubeconfig) checkKubeconfig(boundKubeconfig.confirm, preview); };
+	confirmProductionSource();
 	const run: Operations["run"] = (...request) => {
 		confirmKubeconfig();
 		return io.run(...request);
@@ -132,6 +160,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			helm, kubectl, guardTarget,
 			confirm: () => {
 				if (!io.confirm()) throw new RollbackError("DEPLOY_ROLLBACK_NOT_CONFIRMED");
+				if (productionAgent) confirmKubeconfig();
 			},
 			beginPreviewChange: () => {
 				const version = withoutTrailingNewlines(required(previewState("changing"), "DEPLOY_ROLLBACK_PREVIEW_MARK_FAILED"));
@@ -140,6 +169,9 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			},
 		});
 		const { targetRevision, currentRevision, checkOnly } = selected;
+		if (productionAgent && !checkOnly &&
+			(!target.approval?.fromRevision || !/^[a-f0-9]{40}$/u.test(target.approval.deploymentCommit)))
+			throw new RollbackError("DEPLOY_ROLLBACK_APPROVAL_CHANGED");
 		const candidate = stage("target.yaml", selected.targetManifest);
 		const peer = stage("current.yaml", selected.currentManifest);
 		required(node([script("networkpolicy-gate.mjs"), "--env", environment, "--rendered", candidate,
@@ -147,6 +179,36 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			{ ACK_NETWORK_MOUNTS_DIRECTION: "rollback" }, environment === "prod" && target.scopedNetworkReadback ? true : undefined),
 		"DEPLOY_ROLLBACK_NETWORK_REJECTED");
 		const singleAgent = (phase: "rollback-check" | "rollback", code: string) => {
+			if (productionAgent) {
+				confirmProductionSource();
+				confirmKubeconfig();
+				let protectionFailure: unknown;
+				const result = productionAgent.run({
+					root: target.deploymentRoot, release, namespace, helmHistoryNamespace, kubeconfig,
+				}, { phase, revision: targetRevision }, (tool, args, input) => {
+					try {
+						confirmProductionSource(input);
+						confirmKubeconfig();
+					} catch (error) {
+						protectionFailure = error;
+						throw error;
+					}
+					const response = productionAgent.start(tool, args, input);
+					if (tool === "helm" && args[2] === "history" && response.status === 0) {
+						const current = reportedRevision(response.stdout);
+						if (typeof current === "number" && Number.isSafeInteger(current) && current !== currentRevision) {
+							protectionFailure = new RollbackError("DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED");
+							throw protectionFailure;
+						}
+					}
+					return response;
+				});
+				if (protectionFailure) throw protectionFailure;
+				if (result.status !== 0) throw new RollbackError(code, result.status, { cause: new Error(result.errorCode) });
+				confirmKubeconfig();
+				confirmProductionSource();
+				return;
+			}
 			if (!source) {
 				required(node([script("single-agent-release-deploy.mjs"), environment, phase, targetRevision]), code, true);
 				return;
@@ -201,7 +263,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			}
 		} finally {
 			try { rmSync(work, { recursive: true, force: true }); }
-			catch (error) { if (!preview || !failed) throw error; }
+			catch (error) { if ((!preview && !productionAgent) || !failed) throw error; }
 		}
 	}
 }

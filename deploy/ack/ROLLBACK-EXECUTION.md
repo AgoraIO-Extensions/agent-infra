@@ -15,17 +15,25 @@ p1 先取得变更标记，再用相同版本执行 reconcile。回滚和 reconc
 网络及批准复查沿用固定部署仓库的 `networkpolicy-gate.mjs` 与 `deploy-gate.mjs`。p1 使用受保护派单的
 `runPreviewSingleAgentRollback` 检查选定 revision 并在批准后撤权。首次读取时固定私有 kubeconfig 的
 文件身份和原字节，批准前后及每次使用前复核。发现变化即停止，预览状态恢复同样须使用原配置。
-兼容 SQL 仅通过私有标准输入完整传递一次。撤权结果未知时停止且不再执行 Helm。其他环境继续使用固定部署仓库的
-`single-agent-release-deploy.mjs`。p1 的来源核对见 [p1 回滚执行器来源核对](PREVIEW-ROLLBACK-SOURCE.md)。
+兼容 SQL 仅通过私有标准输入完整传递一次。撤权结果未知时停止且不再执行 Helm。
+p1 的来源核对见 [p1 回滚执行器来源核对](PREVIEW-ROLLBACK-SOURCE.md)。
 发布计划、发布检查和 p1 状态仍由受保护入口处理。保留 v0.1.7 历史兼容及其
 [移除条件](SINGLE-AGENT-RELEASE.md)。
 
 托管生产的 Plan 调用此模块的 `--check`，Apply 完成外层审批与恢复检查后调用正式回滚。批准携带
 `PLANNED_HELM_COMMIT` 和 `PLANNED_RELEASE` 所绑定的起始 revision，回滚实现会在撤权前重新检查这两项。
 专用身份的只读工件描述符只交给网络门禁。写命令返回失败或结果未知时，外层仍读回 Helm revision，不重放写入。
-预览工作流和生产单 Agent 入口由各自交付段维护。
 
-专项位于 `tests/deploy-rollback.test.mjs` 和 `tests/deploy-rollback-preflight.test.mjs`。离线新旧对照将
+托管生产调用方通过 `io.productionSingleAgent` 提供现有的
+[`runProductionSingleAgent`](production-single-agent.ts)、派单来源复核和私有进程通道。
+两处调用都使用本次选定的目标 revision、同一已核定的 kubeconfig、工作负载命名空间和 Helm 历史位置。
+若生产适配读取的当前 revision 已变化，回滚立即停止。调用方的来源复核必须用本次原派单检出核对兼容 SQL 字节。
+kubeconfig 的文件身份和内容在批准前后及每条子命令前复核。失败或结果未知时保留固定错误，停止后续 Helm 请求，
+进程输出和标准输入留在私有通道。未提供该能力的既有调用仍使用固定部署仓库的 `single-agent-release-deploy.mjs`。
+共用生产入口的切换由其原分工单独接入。
+
+专项位于 `tests/deploy-rollback.test.mjs`、`tests/deploy-rollback-preflight.test.mjs` 和
+`tests/production-single-agent-rollback.test.mjs`。离线新旧对照将
 固定部署仓库的 `deploy.sh`、`scripts/deployment-release.mjs` 和 `scripts/deploy-gate.mjs` 放入仅含通用代码的临时目录，
 用 `AGENT_INFRA_ROLLBACK_LEGACY_FIXTURE` 指向此目录。在禁止联网的测试进程中执行专项，测试会生成合成环境，
 让两个入口使用同一组外部命令替身，并逐项比对执行参数、顺序和首处拒绝。
