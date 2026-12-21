@@ -2162,6 +2162,7 @@ export class FileRuntimeStore {
 		hostSessionRef: string,
 		nativeSessionRef: string,
 		authorizationRecordId: string,
+		readNow: () => number = Date.now,
 	): boolean {
 		const state = this.file.read();
 		assertStoreState(state);
@@ -2188,22 +2189,36 @@ export class FileRuntimeStore {
 			original.result?.outcome !== "accepted" ||
 			original.result.status !== "running" ||
 			authority?.stopped !== true ||
-			authority.control?.reason !== "stop" ||
+			(authority.control?.reason !== "stop" &&
+				authority.control?.reason !== "authorization_revoked") ||
+			authority.controlDeliveryFence === undefined ||
 			authority.authorizationRecordId !== authorizationRecordId ||
 			authority.executionDeliveryFence !== session.highestFences[original.scope]
 		)
 			return false;
-		const stops = Object.values(session.operations).filter(
-			(operation) =>
-				operation.command.kind === "stop" &&
-				operation.command.nativeSessionRef === nativeSessionRef &&
-				operation.executionId === scope.executionId &&
-				operation.turnId === scope.turnId &&
-				operation.state === "prepared" &&
-				operation.deliveryFence === authority.controlDeliveryFence &&
-				session.highestFences[operation.scope] === operation.deliveryFence,
+		const matchesPreparedStop = (operation: StoredOperation) =>
+			operation.command.kind === "stop" &&
+			operation.command.nativeSessionRef === nativeSessionRef &&
+			operation.executionId === scope.executionId &&
+			operation.turnId === scope.turnId &&
+			operation.state === "prepared" &&
+			operation.deliveryFence === authority.controlDeliveryFence &&
+			session.highestFences[operation.scope] === operation.deliveryFence;
+		const stop = authority.control.stop;
+		if (stop) {
+			if (stop.expiresAt <= readNow()) return false;
+			const operation = session.operations[stop.operationId];
+			// A signed Stop is latched before its Driver operation is prepared.
+			// This hint only keeps the original observer alive for that control.
+			return operation
+				? matchesPreparedStop(operation)
+				: session.highestFences[`stop:${stop.operationId}`] === undefined;
+		}
+		// Older journals only identify the control after its Stop is prepared.
+		return (
+			authority.control.reason === "stop" &&
+			Object.values(session.operations).filter(matchesPreparedStop).length === 1
 		);
-		return stops.length === 1;
 	}
 
 	/** Current original business lease; metadata deadlines never extend execution authority. */

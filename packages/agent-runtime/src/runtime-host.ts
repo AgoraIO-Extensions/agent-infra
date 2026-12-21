@@ -1810,6 +1810,7 @@ export class RuntimeHost {
 												prepared.session.hostSessionRef,
 												read.nativeSessionRef,
 												revalidated.claims.authorizationRecordId,
+												now,
 											),
 										assertOperationCurrent: () => {
 											this.requireLegacyHost();
@@ -2167,6 +2168,7 @@ export class RuntimeHost {
 								request.hostSessionRef,
 								nativeSessionRef,
 								reverified.claims.authorizationRecordId,
+								now,
 							),
 					};
 					const dispatched = await this.dispatch(

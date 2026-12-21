@@ -555,6 +555,7 @@ export class RuntimeHostV4 {
 												prepared.session.hostSessionRef,
 												read.nativeSessionRef,
 												claims.authorizationRecordId,
+												now,
 											);
 										},
 										assertOperationCurrent: () => {
