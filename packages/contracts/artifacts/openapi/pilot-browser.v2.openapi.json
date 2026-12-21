@@ -5743,6 +5743,58 @@
             },
             "type": "array"
           },
+          "nativeInvocations": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "executionId": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "command",
+                    "skill",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 128,
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                  "type": "string"
+                },
+                "source": {
+                  "maxLength": 128,
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "submitted",
+                    "processing",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "unknown"
+                  ],
+                  "type": "string"
+                },
+                "version": {
+                  "maxLength": 128,
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "executionId",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "queue": {
             "items": {
               "$ref": "#/components/schemas/QueuedMessageStateV2"
@@ -10787,6 +10839,55 @@
                   }
                 ]
               },
+              "invocation": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "command",
+                          "skill",
+                          "unknown"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                        "type": "string"
+                      },
+                      "source": {
+                        "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                        "type": "string"
+                      },
+                      "version": {
+                        "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "message",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
               "processSummary": {
                 "items": {
                   "oneOf": [
@@ -10977,6 +11078,34 @@
               "schemaVersion": {
                 "const": 2,
                 "type": "number"
+              },
+              "skillLoad": {
+                "additionalProperties": false,
+                "properties": {
+                  "byteVerification": {
+                    "const": "unverified",
+                    "type": "string"
+                  },
+                  "nativeAcceptance": {
+                    "const": "unverified",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "const": "NO_TRUSTED_LOAD_RECEIPT",
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "LOAD_UNPROVEN",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "reason",
+                  "byteVerification",
+                  "nativeAcceptance"
+                ],
+                "type": "object"
               },
               "startedAt": {
                 "anyOf": [
@@ -11151,6 +11280,55 @@
                   }
                 ]
               },
+              "invocation": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "command",
+                          "skill",
+                          "unknown"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                        "type": "string"
+                      },
+                      "source": {
+                        "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                        "type": "string"
+                      },
+                      "version": {
+                        "maxLength": 128,
+                        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "message",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
               "processSummary": {
                 "items": {
                   "oneOf": [
@@ -11341,6 +11519,34 @@
               "schemaVersion": {
                 "const": 2,
                 "type": "number"
+              },
+              "skillLoad": {
+                "additionalProperties": false,
+                "properties": {
+                  "byteVerification": {
+                    "const": "unverified",
+                    "type": "string"
+                  },
+                  "nativeAcceptance": {
+                    "const": "unverified",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "const": "NO_TRUSTED_LOAD_RECEIPT",
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "LOAD_UNPROVEN",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "reason",
+                  "byteVerification",
+                  "nativeAcceptance"
+                ],
+                "type": "object"
               },
               "startedAt": {
                 "anyOf": [
@@ -34089,6 +34295,14 @@
           },
           {
             "in": "header",
+            "name": "x-platform-native-invocation",
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
             "name": "x-platform-workspace-checkpoint-events",
             "schema": {
               "const": "1",
@@ -34341,6 +34555,14 @@
           {
             "in": "header",
             "name": "x-platform-conversation-archive",
+            "schema": {
+              "const": "1",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-platform-native-invocation",
             "schema": {
               "const": "1",
               "type": "string"

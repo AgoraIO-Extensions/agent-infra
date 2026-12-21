@@ -274,6 +274,43 @@ export const MessageProjectionV2Schema = z.discriminatedUnion("status", [
 	}),
 ]);
 
+/** Negotiated separately so clients with strict V2 decoders can keep reading older projections. */
+export const NATIVE_INVOCATION_HEADER = "x-platform-native-invocation";
+
+const invocationLabel = z
+	.string()
+	.max(128)
+	.regex(/^[a-zA-Z0-9][a-zA-Z0-9_.+ -]*$/u);
+export const NativeInvocationProjectionV1Schema = z.strictObject({
+	kind: z.enum(["command", "skill", "unknown"]),
+	name: invocationLabel.optional(),
+	source: invocationLabel.optional(),
+	version: invocationLabel.optional(),
+});
+export type NativeInvocationProjectionV1 = z.infer<
+	typeof NativeInvocationProjectionV1Schema
+>;
+
+const NativeInvocationReceiptProjectionV1Schema =
+	NativeInvocationProjectionV1Schema.extend({
+		executionId: OpaqueIdV1Schema,
+		status: z.enum([
+			"submitted",
+			"processing",
+			"completed",
+			"failed",
+			"cancelled",
+			"unknown",
+		]),
+	});
+
+const SkillLoadProjectionV1Schema = z.strictObject({
+	status: z.literal("LOAD_UNPROVEN"),
+	reason: z.literal("NO_TRUSTED_LOAD_RECEIPT"),
+	byteVerification: z.literal("unverified"),
+	nativeAcceptance: z.literal("unverified"),
+});
+
 export const ConversationDetailProjectionV2Schema =
 	ConversationDetailProjectionV1Schema.extend({
 		schemaVersion: z.literal(2),
@@ -292,9 +329,19 @@ export const ConversationDetailProjectionV2Schema =
 			.optional(),
 		/** 排队消息的状态（#3376）；旧服务端不返回，Web 按没有排队处理。 */
 		queue: z.array(QueuedMessageStateV2Schema).optional(),
+		nativeInvocations: z
+			.array(NativeInvocationReceiptProjectionV1Schema)
+			.optional(),
 	});
 
 const executionAdditions = {
+	invocation: z
+		.union([
+			NativeInvocationProjectionV1Schema,
+			z.strictObject({ kind: z.literal("message") }),
+		])
+		.optional(),
+	skillLoad: SkillLoadProjectionV1Schema.optional(),
 	schemaVersion: z.literal(2),
 	events: conversationEvents,
 };
@@ -378,6 +425,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				...conversationRead.requestParams,
 				header: z.object({
 					"x-platform-conversation-archive": z.literal("1").optional(),
+					[NATIVE_INVOCATION_HEADER]: z.literal("1").optional(),
 					[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: z.literal("1").optional(),
 				}),
 				query: z.strictObject({
@@ -464,6 +512,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				...executionRead.requestParams,
 				header: z.object({
 					"x-platform-conversation-archive": z.literal("1").optional(),
+					[NATIVE_INVOCATION_HEADER]: z.literal("1").optional(),
 					[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: z.literal("1").optional(),
 				}),
 			},

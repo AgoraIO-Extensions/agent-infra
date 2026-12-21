@@ -66,6 +66,7 @@ import {
 } from "./conversation-screen-details.js";
 import { ConversationMessages } from "./conversation-screen-messages.js";
 import {
+	answerStatus,
 	currentExecution,
 	executionStatus,
 	hasWaitingMessages,
@@ -246,9 +247,12 @@ export function ActiveConversation({
 	const regenerateFocus = useRef<{ executionId?: string }>(undefined);
 	const [selectionDenied, setSelectionDenied] = useState(false);
 	// 本页内受理的命令 / Skill 调用；回执阶段由各自 Execution 的状态推导（CK-01）。
-	const [invocations, setInvocations] = useState<CapabilityInvocation[]>([]);
-	const pendingInvocation =
-		useRef<Omit<CapabilityInvocation, "executionId">>(undefined);
+	const [localInvocations, setLocalInvocations] = useState<
+		CapabilityInvocation[]
+	>([]);
+	const pendingInvocation = useRef<
+		Omit<CapabilityInvocation, "executionId"> & { capabilityId: string }
+	>(undefined);
 	const composerId = useId();
 	const feedbackId = useId();
 	const composer = useRef<HTMLTextAreaElement>(null);
@@ -257,6 +261,26 @@ export function ActiveConversation({
 	>("message");
 	const handled = useRef<ConversationCommandResult | undefined>(undefined);
 	const conversation = timeline.history?.conversation;
+	const invocations = useMemo(() => {
+		if (!timeline.history) return [];
+		const original = timeline.history.nativeInvocations ?? [];
+		const localById = new Map(
+			localInvocations.map((item) => [item.executionId, item]),
+		);
+		const persisted = original.map((item): CapabilityInvocation => {
+			const controlFiles = localById.get(item.executionId)?.controlFiles;
+			localById.delete(item.executionId);
+			return {
+				...item,
+				name: item.name ?? "名称未核实",
+				...(controlFiles ? { controlFiles } : {}),
+			};
+		});
+		return [...persisted, ...localById.values()];
+	}, [timeline.history, localInvocations]);
+	useEffect(() => {
+		if (!timeline.history && timeline.failure) setLocalInvocations([]);
+	}, [timeline.history, timeline.failure]);
 	const title = conversation?.title;
 	const previousTitle = useRef<string | null | undefined>(undefined);
 	useEffect(() => {
@@ -302,22 +326,24 @@ export function ActiveConversation({
 		retryAnchor: reader.reconnect,
 		enabled: agent.capabilities.nativeMetadata === true,
 	});
-	function invocationPhase(executionId: string) {
+	function invocationPhase(invocation: CapabilityInvocation) {
+		const { executionId, status } = invocation;
+		const stored =
+			status ??
+			timeline.history?.messages.findLast(
+				(message) =>
+					message.role === "assistant" && message.executionId === executionId,
+			)?.status;
 		return capabilityReceiptPhase(
-			executionStatus(
-				timeline.events,
-				executionId,
-				timeline.history?.messages.findLast(
-					(message) =>
-						message.role === "assistant" && message.executionId === executionId,
-				)?.status,
-			),
+			stored
+				? answerStatus(timeline.events, executionId, stored)
+				: executionStatus(timeline.events, executionId),
 		);
 	}
 	const lastInvocation = invocations.at(-1);
 	const capabilityBusy =
 		lastInvocation !== undefined &&
-		capabilityReceiptBusy(invocationPhase(lastInvocation.executionId));
+		capabilityReceiptBusy(invocationPhase(lastInvocation));
 	const capability = useCapabilityComposer({
 		catalog,
 		draft,
@@ -605,21 +631,17 @@ export function ActiveConversation({
 				toast("消息已结束，无需撤回");
 			void reader.refresh();
 		} else if (result.kind === "native-accepted") {
-			const selected =
-				pendingInvocation.current ??
-				(result.outcome === "replayed"
-					? {
-							kind: "command" as const,
-							name: "原生指令",
-							source: "",
-						}
-					: undefined);
+			const selected = (result.outcome === "accepted" &&
+				pendingInvocation.current?.capabilityId === result.capabilityId &&
+				pendingInvocation.current) || {
+				kind: result.capabilityKind ?? "unknown",
+				name: "名称未核实",
+			};
 			pendingInvocation.current = undefined;
-			if (selected)
-				setInvocations((items) => [
-					...items.filter((item) => item.executionId !== result.executionId),
-					{ ...selected, executionId: result.executionId },
-				]);
+			setLocalInvocations((items) => [
+				...items.filter((item) => item.executionId !== result.executionId),
+				{ ...selected, executionId: result.executionId },
+			]);
 			setNotice("");
 			setAcceptedExecution(result.executionId);
 			capabilityAccepted();
@@ -794,6 +816,7 @@ export function ActiveConversation({
 			action.current = "native";
 			const controlFiles = skillFiles.entries.map((entry) => entry.file.name);
 			pendingInvocation.current = {
+				capabilityId: body.capabilityId,
 				kind: selected.kind,
 				name: selected.name,
 				source: selected.source,
@@ -1157,7 +1180,7 @@ export function ActiveConversation({
 										key={invocation.executionId}
 										invocation={invocation}
 										objectName={receiptNames[index]}
-										phase={invocationPhase(invocation.executionId)}
+										phase={invocationPhase(invocation)}
 										onDetails={() => openExecution(invocation.executionId)}
 										onVerify={() => {
 											void reader.refresh();

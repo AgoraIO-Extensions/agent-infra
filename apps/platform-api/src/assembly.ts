@@ -1478,7 +1478,10 @@ export function assemblePlatformApi(
 								},
 								transaction: conversationTransaction,
 							});
-							return useCase.admit(runtimeRequest, request);
+							return useCase.admit(runtimeRequest, request, {
+								name: capability.name,
+								source: capability.source.name,
+							});
 						}
 						const metadata =
 							nativeCapabilityMetadata ??

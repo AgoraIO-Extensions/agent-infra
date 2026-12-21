@@ -1287,6 +1287,118 @@ describe("Conversation HTTP routes", () => {
 		);
 	});
 
+	it.each(["execution", "conversation", "agent", "event", "revoked"])(
+		"rejects %s mismatch before returning an execution detail",
+		async (mismatch) => {
+			const input = dependencies();
+			const original = await input.query.getExecution(
+				{ actorId: "user-1", channelId: "web" },
+				"conversation-1",
+				"execution-1",
+			);
+			if (!original) throw new Error("Expected execution fixture");
+			const commands = input.commands(identity);
+			const readConversation = vi.mocked(commands.readConversation);
+			vi.mocked(input.query.getExecution).mockImplementationOnce(async () => {
+				if (mismatch === "revoked")
+					readConversation.mockResolvedValue({ outcome: "denied" });
+				return {
+					...original,
+					execution: {
+						...original.execution,
+						...(mismatch === "execution"
+							? { executionId: "other-execution" }
+							: {}),
+						...(mismatch === "conversation"
+							? { conversationId: "other-conversation" }
+							: {}),
+						...(mismatch === "agent" ? { agentId: "other-agent" } : {}),
+					},
+					events:
+						mismatch === "event"
+							? original.events.map((event) => ({
+									...event,
+									executionId: "other-execution",
+								}))
+							: original.events,
+				};
+			});
+			const response = await testApp(input).app.request(
+				"/api/v2/conversations/conversation-1/executions/execution-1",
+			);
+			expect(response.status).toBe(404);
+			expect(await response.json()).toMatchObject({
+				code: "RESOURCE_UNAVAILABLE",
+			});
+		},
+	);
+
+	it("negotiates the original Skill binding and independent load status in both V2 reads", async () => {
+		const input = dependencies();
+		const scope = { actorId: "user-1", channelId: "web" };
+		const original = await input.query.getExecution(
+			scope,
+			"conversation-1",
+			"execution-1",
+		);
+		const history = await input.query.get(scope, "conversation-1");
+		if (!original || !history) throw new Error("Expected read fixtures");
+		const execution = {
+			...original.execution,
+			sourceMessageId: null,
+			nativeInvocation: {
+				kind: "skill",
+				name: "connection-result",
+				source: "agent-infra",
+				version: "1.2.3",
+				parameters: "private parameters",
+			},
+		};
+		vi.mocked(input.query.getExecution).mockResolvedValue({
+			...original,
+			execution,
+		} as typeof original);
+		vi.mocked(input.query.get).mockResolvedValue({
+			...history,
+			executions: [execution],
+		} as typeof history);
+		const { app } = testApp(input);
+		const headers = { "x-platform-native-invocation": "1" };
+		const path = "/api/v2/conversations/conversation-1";
+		const response = await app.request(`${path}/executions/execution-1`, {
+			headers,
+		});
+		expect(response.status).toBe(200);
+		const body = ExecutionDetailProjectionV2Schema.parse(await response.json());
+		expect(body).toMatchObject({
+			status: "completed",
+			invocation: {
+				kind: "skill",
+				name: "connection-result",
+				source: "agent-infra",
+				version: "1.2.3",
+			},
+			skillLoad: {
+				status: "LOAD_UNPROVEN",
+				reason: "NO_TRUSTED_LOAD_RECEIPT",
+				byteVerification: "unverified",
+				nativeAcceptance: "unverified",
+			},
+		});
+		expect(body.invocation).not.toHaveProperty("parameters");
+		expect(await (await app.request(path, { headers })).json()).toMatchObject({
+			nativeInvocations: [
+				{ executionId: "execution-1", status: "completed", ...body.invocation },
+			],
+		});
+		expect(
+			await (await app.request(`${path}/executions/execution-1`)).json(),
+		).not.toHaveProperty("invocation");
+		expect(await (await app.request(path)).json()).not.toHaveProperty(
+			"nativeInvocations",
+		);
+	});
+
 	it("uses the authoritative Core status across a normal read transition", async () => {
 		const input = dependencies();
 		const current = await input.query.get(

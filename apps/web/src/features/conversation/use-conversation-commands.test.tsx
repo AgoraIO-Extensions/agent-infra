@@ -896,7 +896,12 @@ it.each(["network", "503"])(
 			}
 			return Response.json({
 				outcome: "replayed",
-				result: { executionId: "original", capabilityId: "a".repeat(64) },
+				result: {
+					executionId: "original",
+					capabilityId: "a".repeat(64),
+					capabilityKind: "command",
+					conversationId: "conversation-a",
+				},
 			});
 		};
 		const first = setup(handler, "test-user");

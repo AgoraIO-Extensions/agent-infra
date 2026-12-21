@@ -31,6 +31,10 @@ import {
 import { browserToolLabel, isBrowserToolId } from "./browser-labels.js";
 import { ConnectionInstallationPanel } from "./connection-installation-panel.js";
 import {
+	capabilityKindLabel,
+	capabilityVersionLabel,
+} from "./conversation-capability-lifecycle.js";
+import {
 	commandFailure,
 	type ExecutionStatus,
 	executionStatusLabels,
@@ -80,16 +84,19 @@ const phaseLabels = {
 	unknown: "结果待核实",
 } as const;
 
-/** 同一操作尝试只保留最后一条事实（快照与 SSE 重放可能重复）。 */
+/** 快照与 SSE 可重放同一次尝试的旧事件，按服务端序号保留最新事实。 */
 function operationFacts(events: readonly ConversationTimelineEventV2[]) {
 	const operations = new Map<string, OperationEvent>();
-	for (const event of events)
-		if (event.type === "execution.operation")
-			operations.set(
-				JSON.stringify([event.payload.operationRef, event.payload.attemptRef]),
-				event,
-			);
-	return [...operations.values()];
+	for (const event of events) {
+		if (event.type !== "execution.operation") continue;
+		const key = JSON.stringify([
+			event.payload.operationRef,
+			event.payload.attemptRef,
+		]);
+		const prior = operations.get(key);
+		if (!prior || prior.sequence < event.sequence) operations.set(key, event);
+	}
+	return [...operations.values()].sort((a, b) => a.sequence - b.sequence);
 }
 
 function modelName(
@@ -141,19 +148,24 @@ export function executionModelSummary(
  */
 export function executionConnectionSummary(data: ExecutionDetailProjectionV2) {
 	const facts = operationFacts(data.events);
-	const connected = facts.filter(
-		(event) => event.payload.kind === "tool" && event.payload.connection,
-	);
-	if (connected.length)
-		return `已调用 ${connected.length} 次 · ${
-			connected.every(
-				(event) =>
-					event.payload.kind === "tool" &&
-					event.payload.connection?.verification === "verified",
-			)
-				? "已核实"
-				: "待核实"
-		}`;
+	const verified = new Set<string>();
+	let unverified = 0;
+	for (const event of facts) {
+		const fact = event.payload;
+		if (fact.kind !== "tool" || !fact.connection) continue;
+		if (fact.connection.verification === "verified") {
+			verified.add(fact.connection.callRef);
+		} else {
+			unverified++;
+		}
+	}
+	if (verified.size) {
+		const calls = `已调用 ${verified.size} 次 · 已核实`;
+		return unverified
+			? `${calls}，另有 ${unverified} 次尝试 · 发送待核实`
+			: calls;
+	}
+	if (unverified) return `已记录 ${unverified} 次尝试 · 发送待核实`;
 	const summaries = data.processSummary.filter(
 		(item) => item.kind === "connection_call",
 	);
@@ -330,7 +342,7 @@ function OperationFacts({
 											/>
 										</>
 									) : (
-										"待核实；不能据此判定外部操作成功"
+										"待核实；发送与外部效果未确认"
 									)}
 								</p>
 								<p className="execution-detail-meta">
@@ -530,6 +542,45 @@ function ExecutionDetailBody({
 						copyable
 					/>
 				</dd>
+				{data.invocation && (
+					<>
+						<dt>调用类型</dt>
+						<dd>
+							{data.invocation.kind === "message"
+								? "普通消息"
+								: capabilityKindLabel(data.invocation.kind)}
+						</dd>
+						{data.invocation.kind !== "message" && (
+							<>
+								<dt>名称</dt>
+								<dd>{data.invocation.name ?? "未核实"}</dd>
+								<dt>来源与版本</dt>
+								<dd>
+									{data.invocation.source ?? "来源未核实"} ·{" "}
+									{capabilityVersionLabel(
+										data.invocation.kind,
+										data.invocation.version,
+									) ?? "版本未核实"}
+								</dd>
+							</>
+						)}
+					</>
+				)}
+				{data.invocation?.kind === "skill" && (
+					<>
+						<dt>字节校验</dt>
+						<dd>未核实 · 缺少本次校验回执</dd>
+						<dt>原生接受</dt>
+						<dd>未核实 · 缺少本次原生接受回执</dd>
+						<dt>实际加载</dt>
+						<dd>
+							未核实 ·{" "}
+							{data.skillLoad?.reason === "NO_TRUSTED_LOAD_RECEIPT"
+								? "缺少本次注入与模型发送的可信关联"
+								: "详情未返回本次加载证据"}
+						</dd>
+					</>
+				)}
 				<dt>模型</dt>
 				<dd>{executionModelSummary(data, modelOptions)}</dd>
 				<dt>状态</dt>

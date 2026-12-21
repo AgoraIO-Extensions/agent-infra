@@ -996,6 +996,14 @@ export type ConversationDetailProjectionV2 = {
         status: 'failed';
         text: string;
     }>;
+    nativeInvocations?: Array<{
+        executionId: string;
+        kind: 'command' | 'skill' | 'unknown';
+        name?: string;
+        source?: string;
+        status: 'submitted' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+        version?: string;
+    }>;
     queue?: Array<QueuedMessageStateV2>;
     schemaVersion: 2;
     sessionAvailability?: 'preparing' | 'ready' | 'unavailable' | 'updating';
@@ -1811,6 +1819,14 @@ export type ExecutionDetailProjectionV2 = {
     }>;
     executionId: string;
     finishedAt: string | null;
+    invocation?: {
+        kind: 'command' | 'skill' | 'unknown';
+        name?: string;
+        source?: string;
+        version?: string;
+    } | {
+        kind: 'message';
+    };
     processSummary: Array<{
         kind: 'status';
         occurredAt: string;
@@ -1841,6 +1857,12 @@ export type ExecutionDetailProjectionV2 = {
         summary: string;
     }>;
     schemaVersion: 2;
+    skillLoad?: {
+        byteVerification: 'unverified';
+        nativeAcceptance: 'unverified';
+        reason: 'NO_TRUSTED_LOAD_RECEIPT';
+        status: 'LOAD_UNPROVEN';
+    };
     startedAt: string | null;
     status: 'submitted' | 'processing' | 'completed' | 'cancelled' | 'unknown';
 } | {
@@ -1867,6 +1889,14 @@ export type ExecutionDetailProjectionV2 = {
     }>;
     executionId: string;
     finishedAt: string | null;
+    invocation?: {
+        kind: 'command' | 'skill' | 'unknown';
+        name?: string;
+        source?: string;
+        version?: string;
+    } | {
+        kind: 'message';
+    };
     processSummary: Array<{
         kind: 'status';
         occurredAt: string;
@@ -1897,6 +1927,12 @@ export type ExecutionDetailProjectionV2 = {
         summary: string;
     }>;
     schemaVersion: 2;
+    skillLoad?: {
+        byteVerification: 'unverified';
+        nativeAcceptance: 'unverified';
+        reason: 'NO_TRUSTED_LOAD_RECEIPT';
+        status: 'LOAD_UNPROVEN';
+    };
     startedAt: string | null;
     status: 'failed';
 };
@@ -8488,6 +8524,7 @@ export type GetConversationV2Data = {
     body?: never;
     headers?: {
         'x-platform-conversation-archive'?: '1';
+        'x-platform-native-invocation'?: '1';
         'x-platform-workspace-checkpoint-events'?: '1';
     };
     path: {
@@ -8599,6 +8636,7 @@ export type GetExecutionDetailV2Data = {
     body?: never;
     headers?: {
         'x-platform-conversation-archive'?: '1';
+        'x-platform-native-invocation'?: '1';
         'x-platform-workspace-checkpoint-events'?: '1';
     };
     path: {

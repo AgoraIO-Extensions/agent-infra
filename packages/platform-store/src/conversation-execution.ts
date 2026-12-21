@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import { NativeInvocationProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import type {
 	RuntimeBusinessRequestV4,
 	RuntimeNativeCapabilityRequestV5,
@@ -1234,10 +1235,19 @@ export class PostgresConversationExecutionTransactionV1
 					 'conversation.native_capability.accepted', ${input.request.traceId},
 					 ${input.request.requestId}, ${occurredAt})
 			`;
+			const commandDisplay = NativeInvocationProjectionV1Schema.pick({
+				name: true,
+				source: true,
+			}).safeParse(input.commandDisplay);
 			await completeIdempotency(
 				transaction,
 				reservationId,
-				{ plan: input.plan },
+				{
+					plan: input.plan,
+					...(commandDisplay.success && {
+						commandDisplay: commandDisplay.data,
+					}),
+				},
 				occurredAt,
 			);
 			return { outcome: "accepted", plan: input.plan };

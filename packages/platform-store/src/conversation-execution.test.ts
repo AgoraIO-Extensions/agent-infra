@@ -39,6 +39,7 @@ import {
 	type PostgresConversationExecutionOptionsV1,
 	PostgresConversationExecutionTransactionV1,
 } from "./conversation-execution.ts";
+import { PostgresConversationQueryV1 } from "./conversation-query.js";
 import { migratePlatformDatabase } from "./migrate.ts";
 import {
 	type PostgresTestDatabase,
@@ -1693,6 +1694,46 @@ describe("PostgreSQL Conversation command transaction", () => {
 			});
 			if (accepted.outcome !== "accepted")
 				throw new Error("Expected accepted native plan");
+			const readScope = {
+				actorId: authority.actorId,
+				channelId: authority.channelId,
+			};
+			const query = new PostgresConversationQueryV1({ databaseUrl });
+			try {
+				const executionId = accepted.result.executionId;
+				const expected = {
+					kind: "skill",
+					name: "workspace-summary",
+					source: "skill-hub",
+					version: "1.0.0",
+				};
+				const detail = await query.getExecution(
+					readScope,
+					request.conversationId,
+					executionId,
+				);
+				expect(detail?.execution.nativeInvocation).toEqual(expected);
+				expect(
+					(await query.get(readScope, request.conversationId))?.executions[0]
+						?.nativeInvocation,
+				).toEqual(expected);
+				expect(
+					await query.getExecution(
+						{ ...readScope, actorId: "foreign-user" },
+						request.conversationId,
+						executionId,
+					),
+				).toBeUndefined();
+				expect(
+					await query.getExecution(
+						readScope,
+						request.conversationId,
+						"different-execution",
+					),
+				).toBeUndefined();
+			} finally {
+				await query.close();
+			}
 			const malformedRequest = {
 				...request,
 				idempotencyKey: "malformed",
