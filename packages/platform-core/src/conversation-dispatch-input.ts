@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import type { BrowserHandoffCommandV1 } from "./browser-handoff-admission.js";
-import { isTurnOperation } from "./conversation-dispatch-runtime.js";
+import {
+	isNativeCapabilityOperation,
+	isTurnOperation,
+} from "./conversation-dispatch-runtime.js";
 import type {
 	ConversationDispatchAuthorityV1,
 	ConversationDispatchClaimV1,
@@ -314,9 +317,15 @@ function nativeCapabilityV6Claim(
 			version: key.keyVersion,
 		}) ||
 		positiveInteger(payload.operation.deliveryFence) >
-			positiveInteger(claim.deliveryFence) ||
-		positiveInteger(claim.deliveryFence) !==
-			positiveInteger(claim.executionDeliveryFence)
+			positiveInteger(claim.executionDeliveryFence) ||
+		(positiveInteger(claim.deliveryFence) !==
+			positiveInteger(claim.executionDeliveryFence) &&
+			(!["completed", "failed", "cancelled"].includes(
+				String(claim.executionStatus),
+			) ||
+				claim.acceptedOriginalHostSessionRef !== payload.hostSessionRef ||
+				positiveInteger(claim.deliveryFence) <=
+					positiveInteger(claim.executionDeliveryFence)))
 	)
 		return unavailable();
 	return structuredClone(payload);
@@ -583,6 +592,12 @@ export function parseClaim(value: unknown): ConversationDispatchClaimV1 {
 	if (
 		acceptedOriginalHostSessionRef !== undefined &&
 		((!isV6 &&
+			!(
+				isNativeCapabilityOperation(parsedOperation) &&
+				["completed", "failed", "cancelled"].includes(
+					String(input.executionStatus),
+				)
+			) &&
 			!(isStop && input.stopPending === true) &&
 			!(
 				isTurnOperation(parsedOperation) &&

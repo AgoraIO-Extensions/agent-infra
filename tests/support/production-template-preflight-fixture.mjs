@@ -1,0 +1,692 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
+import { eciPlacementFieldsV1 } from "../../deploy/ack/networkpolicy-enforcement.mjs";
+import {
+	measurementTupleKey,
+	productionMeasurementAuthorizationRevision,
+	productionPreflightCutoverBoundary,
+} from "../../deploy/ack/preflight-attempts.ts";
+import { profileKey } from "../../deploy/ack/preflight-results.ts";
+import {
+	piContainerResources,
+	workloadResourceConfigurationHashV1,
+} from "../../packages/platform-core/src/workload-resource-configuration.ts";
+
+const repository = realpathSync(
+	fileURLToPath(new URL("../..", import.meta.url)),
+);
+const templateIds = ["codex", "claude", "opencode", "pi"];
+const workerDigest = "sha256:" + "b".repeat(64);
+const namespace = "agent-infra";
+const clusterUid = "fixture-cluster";
+const installation = {
+	namespaceUid: "fixture-namespace",
+	installationId: "11111111-1111-4111-8111-111111111111",
+};
+const identity = {
+	username: "synthetic-runner",
+	groups: ["synthetic-production"],
+};
+const policy = {
+	schemaVersion: 1,
+	resourceProfileRef: "small",
+	storageSize: "20Gi",
+	storageClassName: "fixture-essd",
+	resources: {
+		requests: { cpu: "100m", memory: "128Mi" },
+		limits: { cpu: "1", memory: "2Gi" },
+	},
+	modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+	dnsEgress: [
+		{ namespace: "kube-system", podLabels: { "k8s-app": "kube-dns" } },
+	],
+};
+const model = {
+	modelId: "fixture",
+	modelOptionId: "fixture:model",
+	reasoningLevel: "high",
+	configurationRevision: "fixture-revision",
+	runtimeConfigVersion: "fixture-runtime",
+};
+const encode = (value) =>
+	Buffer.from(
+		typeof value === "string" ? value : JSON.stringify(value),
+	).toString("base64");
+
+function save(path, value, mode = 0o600) {
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	writeFileSync(
+		path,
+		typeof value === "string" ? value : JSON.stringify(value),
+		{ mode },
+	);
+	return path;
+}
+
+function stageGit(root, commit = false) {
+	const git = (...args) =>
+		execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+	git("init", "--quiet", "--template=");
+	git("add", "--all");
+	const tree = git("write-tree");
+	if (!commit) return tree;
+	git(
+		"-c",
+		"user.email=fixture@example.invalid",
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"commit.gpgsign=false",
+		"commit",
+		"--quiet",
+		"-m",
+		"Synthetic source",
+	);
+	return git("rev-parse", "HEAD");
+}
+
+const jobFixture = String.raw`
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const app = process.env.AGENT_INFRA_SOURCE_WORKTREE;
+const readApp = file => import(pathToFileURL(join(app, file)).href);
+const { prepareDeployedTemplatePreflightJob, renderTemplatePreflightPod } = await readApp("deploy/ack/template-model-preflight.mjs");
+const { paseoTemplateEvidence } = await readApp("deploy/ack/paseo-template.mjs");
+const { workloadResourceConfigurationHashV1 } = await readApp("packages/platform-core/src/workload-resource-configuration.ts");
+const request = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const { job } = request.compute ? prepareDeployedTemplatePreflightJob(request) : request;
+for (const file of [job.grantPrivateKeyFile, job.runtimeServiceTokenFile])
+  if ((statSync(file).mode & 0o777) !== 0o600) process.exit(9);
+appendFileSync(process.env.FIXTURE_TASKS, JSON.stringify({
+  templateId: job.templateId, imageReference: job.imageReference, transport: job.transport, outputDirectory: job.outputDirectory,
+  grant: job.grantPrivateKeyFile, token: job.runtimeServiceTokenFile,
+}) + "\n");
+process.stdout.write("SYNTHETIC_SENSITIVE_COMMAND_OUTPUT\n");
+if (process.env.FIXTURE_JOB_RESULT === "unknown" && job.templateId === "claude") process.exit(0);
+if (process.env.FIXTURE_JOB_RESULT === "failed" && job.templateId === "claude") {
+  process.stderr.write("SYNTHETIC_SENSITIVE_COMMAND_OUTPUT\nPREFLIGHT_CLEANUP_FAILED\n");
+  process.exit(1);
+}
+mkdirSync(job.outputDirectory, { mode: 0o700 });
+const validatedAt = Date.now() - 1000;
+const base = { templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest,
+  configurationRevision: job.configurationRevision, modelId: job.modelId, executionId: "fixture-" + job.templateId, validatedAt };
+const save = (name, value) => writeFileSync(join(job.outputDirectory, name), JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+save("template-validation-" + job.templateId + ".candidate.json", {
+  schemaVersion: 1, ...base, driver: job.driver, status: "passed", evidenceKind: "real-runtime-model",
+  validUntil: validatedAt + (process.env.FIXTURE_JOB_RESULT === "expired" ? 180000 : 3600000),
+});
+const transport = job.transport && { transport: job.transport, transportEvidence: paseoTemplateEvidence(job.templateId, job.transport) };
+save("template-model-validation.receipt.json", {
+  schemaVersion: transport ? 3 : 2, ...transport, ...base, scope: "isolated-template-real-model",
+  modelFactSource: "protected-driver-journal", modelOperationCount: 1, terminalStatus: "completed", validationTarget: job.validationContext,
+});
+const pod = transport && renderTemplatePreflightPod({
+  job, owner: "fixture", publicKey: "synthetic", modelConfig: "{}", serviceToken: "synthetic-service-token",
+}).pod;
+save("runtime-capacity.receipt.json", {
+  ...(transport && {
+    ...transport, sessionRuntimePlacement: job.sessionRuntimePlacement,
+    computeInstanceId: (job.sessionRuntimePlacement?.compute ?? "eci") + "-fixture",
+    resourceConfigurationHash: workloadResourceConfigurationHashV1(job),
+    observedContainerResources: pod.spec.containers.map(({ name, resources }) => ({ name, resources })),
+  }),
+  schemaVersion: 1, scope: "ack-runtime-capacity", sourceCommit: job.sourceCommit, imageDigest: job.imageDigest,
+  maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true, modelOperationCount: 1,
+  submittedAt: validatedAt - 100, completedAt: validatedAt, observedResources: job.resources,
+  storageSize: job.storageSize, storageClassName: job.storageClassName,
+});
+`;
+
+function render(layout, sourceSha, bindings) {
+	const workload = "fixture.invalid/platform-worker@" + workerDigest;
+	const values = { images: { worker: workload } };
+	if (layout !== "ordinary") {
+		Object.assign(values, {
+			agentWorkloadScheduling: {
+				enabled: true,
+				compute: layout === "acs" ? "acs" : "eci",
+			},
+			sessionRuntimeScheduling: {
+				enabled: true,
+				compute: layout === "acs" ? "acs" : "eci",
+				retainBothComputes: layout === "dual",
+				manageAdmissionPolicy: true,
+			},
+		});
+	}
+	if (layout === "dual") {
+		values.configuration = {
+			enabled: true,
+			api: { "configuration.mjs": encode("export {};") },
+			worker: {
+				"configuration.mjs": encode(
+					`const templateModelBindings=${JSON.stringify(bindings)};\nexport const workloadInput={templateModelBindings};`,
+				),
+				"session-capacity.json": encode(policy),
+				"execution-capacity-profiles.json": encode({
+					schemaVersion: 1,
+					sourceSha,
+					profiles: [],
+				}),
+			},
+		};
+	}
+	return execFileSync(
+		"helm",
+		[
+			"template",
+			namespace,
+			"deploy/ack/chart",
+			"-n",
+			namespace,
+			"--kube-version",
+			"1.36.0",
+			"-f",
+			"-",
+		],
+		{
+			cwd: repository,
+			input: JSON.stringify(values),
+			encoding: "utf8",
+			stdio: ["pipe", "pipe", "pipe"],
+		},
+	);
+}
+
+export function productionPreflightFixture(
+	t,
+	{
+		layout = "ordinary",
+		oldRelease = true,
+		releaseScoped = false,
+		historical = false,
+	} = {},
+) {
+	const root = realpathSync(
+		mkdtempSync(join(tmpdir(), "current-preflight-command-")),
+	);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const work = join(root, "work");
+	const state = join(root, "state");
+	const app = join(work, "source");
+	const dispatch = join(root, "dispatch");
+	const deployment = join(work, "helm", "agent-infra");
+	const secrets = join(deployment, ".secrets/prod");
+	const bin = join(root, "bin");
+	const tasks = join(root, "tasks.jsonl");
+	const commands = join(root, "commands.log");
+	const kubectlState = join(root, "kubectl.json");
+	const entry = join(dispatch, "deploy/ack/production-template-preflight.ts");
+	const kubeconfig = save(join(work, "kubeconfig"), "synthetic-kubeconfig");
+	const relayKey = save(join(work, "relay"), "synthetic-relay");
+	const releaseFile = save(join(work, "release.json"), "{}");
+	const proofFile = join(work, "preflight-protection.json");
+	const originalsFile = join(work, "retained-sdk-originals.json");
+
+	for (const file of [
+		"deploy/ack/template-model-preflight.mjs",
+		"deploy/ack/template-validation.mjs",
+		"deploy/ack/paseo-template.mjs",
+		"deploy/ack/workload-capacity.ts",
+		"deploy/ack/prepare-template-preflight.ts",
+		"deploy/ack/networkpolicy-enforcement.mjs",
+		"packages/model-catalog/dist/index.mjs",
+		"packages/platform-core/src/workload-resource-configuration.ts",
+	])
+		save(
+			join(app, file),
+			`export * from ${JSON.stringify(pathToFileURL(join(repository, file)).href)};`,
+		);
+	save(join(app, "package.json"), { type: "module" });
+	save(join(app, ".gitignore"), "node_modules\n");
+	symlinkSync(
+		join(repository, "node_modules"),
+		join(app, "node_modules"),
+		"dir",
+	);
+	const sourceSha = stageGit(app, true);
+
+	cpSync(join(repository, "deploy/ack"), join(dispatch, "deploy/ack"), {
+		recursive: true,
+	});
+	save(join(dispatch, "package.json"), { type: "module" });
+	save(join(dispatch, ".gitignore"), "node_modules\n");
+	symlinkSync(
+		join(repository, "node_modules"),
+		join(dispatch, "node_modules"),
+		"dir",
+	);
+	symlinkSync(join(repository, "packages"), join(dispatch, "packages"), "dir");
+	save(join(dispatch, "protected-child.mjs"), jobFixture);
+	const preload = save(
+		join(root, "substitute-spawn.mjs"),
+		`
+		import subprocess from "node:child_process";
+		import { syncBuiltinESMExports } from "node:module";
+		const spawn = subprocess.spawn;
+		subprocess.spawn = (program, args, opts) => args?.[2] === "--production-job" ?
+			spawn(program, [${JSON.stringify(join(dispatch, "protected-child.mjs"))}, args[3]], opts) : spawn(program, args, opts);
+		syncBuiltinESMExports();
+	`,
+	);
+	const tool = {
+		sourceSha: "e".repeat(40),
+		treeSha: stageGit(dispatch),
+		protocolVersion: 1,
+	};
+	const images = Object.fromEntries(
+		templateIds.map((id, index) => [
+			id,
+			{
+				repository: `fixture.invalid/published/${id}`,
+				digest: "sha256:" + String(index + 1).repeat(64),
+			},
+		]),
+	);
+	const measureIds = layout === "acs" ? ["codex"] : templateIds;
+	const bindings = measureIds.map((id) => ({
+		templateId: id,
+		imageDigest: images[id].digest,
+		imageRepository: `fixture.invalid/mirror/${id}`,
+		driver: id === "opencode" ? "acp" : id,
+		protocol: id === "codex" ? "openai-responses-v1" : "anthropic-messages-v1",
+		...(layout !== "ordinary" &&
+			id === "codex" && { transport: "paseo-sdk-pod" }),
+	}));
+	const oldBinding = {
+		...bindings[0],
+		imageDigest: "sha256:" + "9".repeat(64),
+	};
+	const workerBindings = historical ? [...bindings, oldBinding] : bindings;
+	const renderedFile = save(
+		join(work, "rendered.yaml"),
+		render(layout, sourceSha, workerBindings),
+	);
+	const manifest = {
+		schemaVersion: 1,
+		commitSha: sourceSha,
+		platform: "linux/amd64",
+		images,
+	};
+	const deploymentRelease = {
+		source: { sha: sourceSha },
+		manifests: {
+			"templates-amd64": manifest,
+			"platform-amd64": {
+				images: { platformWorker: { digest: workerDigest } },
+			},
+		},
+	};
+	save(releaseFile, deploymentRelease);
+	save(join(deployment, "releases/templates-amd64.json"), manifest);
+	save(join(deployment, "environments/prod/lane.json"), {
+		source: { sha: sourceSha },
+		namespace,
+		cluster: { kubeSystemUid: clusterUid },
+		images: { pullSecret: "synthetic-pull" },
+	});
+	save(join(deployment, "environments/prod/template-preflight.json"), {
+		schemaVersion: 1,
+		approvedRelayOrigin: "https://relay.example.test",
+		placement: eciPlacementFieldsV1("amd64"),
+		templates: Object.fromEntries(templateIds.map((id) => [id, model])),
+	});
+	save(join(secrets, "material/installation.json"), installation);
+	save(join(secrets, "config/worker/session-capacity.json"), policy);
+	save(
+		join(secrets, "config/worker/configuration.mjs"),
+		`const templateModelBindings=${JSON.stringify(workerBindings)};\n`,
+	);
+	save(
+		join(secrets, "config/api/configuration.mjs"),
+		`export const apiInput=${JSON.stringify({
+			templates: bindings.map((binding) => ({
+				templateId: binding.templateId,
+				imageDigest: binding.imageDigest,
+				configurationRevision: model.configurationRevision,
+				modelBinding: binding,
+			})),
+		})};`,
+	);
+	save(
+		join(deployment, "scripts/deployment-release.mjs"),
+		`
+		import { readFileSync, existsSync } from "node:fs";
+		import { join } from "node:path";
+		const json = file => JSON.parse(readFileSync(file, "utf8"));
+		export const environmentLane = (root, env) => json(join(root, "environments", env, "lane.json"));
+		export const releaseManifest = (root, name) => process.env.AGENT_INFRA_RELEASE_FILE
+			? deploymentRelease().manifests[name] : json(join(root, "releases", name + ".json"));
+		export const deploymentTools = (_env, toolsSha) => ({worktree: process.env.AGENT_INFRA_SOURCE_WORKTREE, toolsSha});
+		export const deploymentRelease = () => json(${JSON.stringify(releaseFile)});
+		export const imageConfigurationDirectory = (secrets, source) => {
+			const path = join(secrets, "release-config", source);
+			return existsSync(path) ? path : undefined;
+		};
+		export const imageConfigurationModule = (secrets, role) => readFileSync(join(secrets, "config", role, "configuration.mjs"), "utf8");
+	`,
+	);
+	save(
+		join(deployment, "scripts/image-registry.mjs"),
+		`
+		export const pullRepository = (_lane, repository) => repository.replace("/published/", "/mirror/");
+		export const templatePreflightPull = (lane, _id, image) => ({
+			image: { ...image, repository: pullRepository(lane, image.repository) }, imagePullSecret: lane.images.pullSecret,
+		});`,
+	);
+	save(
+		join(deployment, "scripts/template-placement.mjs"),
+		`
+		export const templatePlacement = () => import(${JSON.stringify(pathToFileURL(join(repository, "deploy/ack/networkpolicy-enforcement.mjs")).href)});`,
+	);
+	save(
+		join(deployment, "scripts/standard-template-registry-gate.mjs"),
+		`
+		export const registryAdmissionInputs = () => (${JSON.stringify({
+			currentTemplates: {
+				codex: {
+					repository: bindings[0].imageRepository,
+					digest: images.codex.digest,
+				},
+			},
+			retainedTemplates: historical ? [oldBinding] : [],
+			requiredRetainedTemplates: historical ? [oldBinding] : [],
+		})});`,
+	);
+	const archive = releaseScoped
+		? join(secrets, "release-config", sourceSha)
+		: join(secrets, "config");
+	mkdirSync(archive, { recursive: true, mode: 0o700 });
+	let historicalProfile;
+	if (historical) {
+		const oldSource = "f".repeat(40);
+		const resourceConfigurationHash =
+			workloadResourceConfigurationHashV1(policy);
+		const receipt = JSON.stringify({
+			schemaVersion: 1,
+			scope: "ack-runtime-capacity",
+			sourceCommit: oldSource,
+			imageDigest: oldBinding.imageDigest,
+			transport: oldBinding.transport,
+			resourceConfigurationHash,
+			computeInstanceId: "eci-fixture",
+			storageSize: policy.storageSize,
+			storageClassName: policy.storageClassName,
+			submittedAt: 1000,
+			completedAt: 2000,
+			maximumConcurrentExecutions: 1,
+			terminalStatus: "completed",
+			replyMatched: true,
+			modelOperationCount: 1,
+			observedResources: policy.resources,
+			observedContainerResources: [
+				{
+					name: "runtime",
+					resources: piContainerResources(policy.resources, "host"),
+				},
+				{
+					name: "pi-paseo",
+					resources: piContainerResources(policy.resources, "pi"),
+				},
+			],
+		});
+		const conformanceEvidenceHash = createHash("sha256")
+			.update(receipt)
+			.digest("hex");
+		historicalProfile = {
+			schemaVersion: 1,
+			imageDigest: oldBinding.imageDigest,
+			resourceProfileRef: policy.resourceProfileRef,
+			resourceConfigurationHash,
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash,
+		};
+		save(
+			join(secrets, "evidence/capacity", conformanceEvidenceHash + ".json"),
+			receipt,
+		);
+		save(join(archive, profileKey), {
+			schemaVersion: 1,
+			sourceSha,
+			profiles: [historicalProfile],
+		});
+		save(originalsFile, {
+			schemaVersion: 1,
+			selectedSource: sourceSha,
+			revision: 1,
+			archiveSha256: "3".repeat(64),
+			installation: { clusterUid, namespace, ...installation },
+			originals: [
+				{
+					sourceSha: oldSource,
+					profile: historicalProfile,
+					receipt: encode(receipt),
+				},
+			],
+		});
+	}
+	const ledgerFile = join(root, "ledger.json");
+	const kubeTool = save(
+		join(root, "mock-kubectl.mjs"),
+		`
+		import { appendFileSync, readFileSync } from "node:fs";
+		const args = process.argv.slice(2);
+		const config = JSON.parse(readFileSync(${JSON.stringify(kubectlState)}, "utf8"));
+		if (args[0] !== "--kubeconfig" || args[1] !== ${JSON.stringify(kubeconfig)} || args[2] !== "--request-timeout=30s") process.exit(7);
+		const request = args.slice(3).join(" ");
+		appendFileSync(${JSON.stringify(commands)}, request + "\\n");
+		if (process.env.FIXTURE_RENDER_DRIFT === "1" && request.startsWith("get validatingadmissionpolicy")) {
+			appendFileSync(${JSON.stringify(renderedFile)}, "\\n# changed fixture render\\n");
+		}
+		const output = request === "-n agent-infra-deployer get secret production-preflight-results -o json"
+			? JSON.parse(readFileSync(${JSON.stringify(ledgerFile)}, "utf8"))
+			: config[request];
+		if (output === undefined) {
+			process.stderr.write("SYNTHETIC_SENSITIVE_COMMAND_OUTPUT");
+			process.exit(8);
+		}
+		if (output !== null) process.stdout.write(JSON.stringify(output));
+	`,
+	);
+	save(
+		join(bin, "kubectl"),
+		`#!/bin/sh\nexec "${process.execPath}" "${kubeTool}" "$@"\n`,
+		0o700,
+	);
+	const kube = {
+		"auth whoami -o json": { status: { userInfo: identity } },
+		"get namespace kube-system -o json": {
+			kind: "Namespace",
+			metadata: { name: "kube-system", uid: clusterUid },
+		},
+		[`get namespace ${namespace} -o json`]: {
+			kind: "Namespace",
+			metadata: {
+				name: namespace,
+				uid: installation.namespaceUid,
+				labels: {
+					"agent-infra.agora.io/bootstrap-id": installation.installationId,
+				},
+			},
+		},
+		[`get validatingadmissionpolicy ${namespace}-session-image-cache --ignore-not-found -o json`]:
+			null,
+	};
+	save(kubectlState, kube);
+	const env = {
+		...process.env,
+		PATH: bin + ":" + process.env.PATH,
+		GITHUB_WORKSPACE: dispatch,
+		GITHUB_SHA: tool.sourceSha,
+		GITHUB_RUN_ID: "401",
+		GITHUB_RUN_ATTEMPT: "2",
+		AGENT_INFRA_NETWORKPOLICY_SOURCE_TREE: tool.treeSha,
+		AGENT_INFRA_PRODUCTION_PHASE: "apply",
+		AGENT_INFRA_PRODUCTION_IDENTITY: "direct-oidc",
+		AGENT_INFRA_PREFLIGHT_PROTECTION_FILE: proofFile,
+		AGENT_INFRA_SOURCE_WORKTREE: app,
+		AGENT_INFRA_KUBECONFIG: kubeconfig,
+		KUBECONFIG: kubeconfig,
+		AGENT_INFRA_RELAY_KEY_FILE: relayKey,
+		AGENT_INFRA_STATE_DIR: state,
+		FIXTURE_TASKS: tasks,
+	};
+	delete env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE;
+	if (historical) env.AGENT_INFRA_RETAINED_SDK_ORIGINALS_FILE = originalsFile;
+	delete env.AGENT_INFRA_RELEASE_FILE;
+	if (!oldRelease) env.AGENT_INFRA_RELEASE_FILE = releaseFile;
+	const output = execFileSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import { readCacheInputs } from "./deploy/ack/template-preflight-cache-inputs.ts";
+		import { cacheMeasurementTuples } from "./deploy/ack/template-preflight-cache-ledger.ts";
+		const inputs = await readCacheInputs(process.argv[1], "prod", process.argv[2]);
+		process.stdout.write(JSON.stringify(cacheMeasurementTuples(inputs, inputs.current)));
+	`,
+			deployment,
+			renderedFile,
+		],
+		{ cwd: dispatch, env, encoding: "utf8" },
+	);
+	const tuples = JSON.parse(output);
+	assert.equal(tuples.length, measureIds.length);
+	const keys = tuples.map(measurementTupleKey);
+	const proof = {
+		schemaVersion: 2,
+		sourceCommit: sourceSha,
+		tool,
+		run: "401",
+		attempt: "2",
+		planSha256: "d".repeat(64),
+		approvalRef: null,
+		authorizationRevision: productionMeasurementAuthorizationRevision(
+			identity.username,
+			identity.groups,
+		),
+		measurementKeys: keys,
+	};
+	save(proofFile, proof);
+	const boundary = {
+		boundaryRef: productionPreflightCutoverBoundary,
+		evidenceSha256: "f".repeat(64),
+		outcome: "no-prior-attempt",
+	};
+	const writeLedger = (records = {}) =>
+		save(ledgerFile, {
+			metadata: {
+				name: "production-preflight-results",
+				uid: "ledger-uid",
+				resourceVersion: "1",
+			},
+			data: {
+				"measurement-attempts.v1.gz": gzipSync(
+					JSON.stringify({
+						schemaVersion: 2,
+						records: { [keys[0]]: { legacy: boundary }, ...records },
+					}),
+				).toString("base64"),
+			},
+		});
+	writeLedger();
+	const run = (override = {}) =>
+		spawnSync(
+			process.execPath,
+			[
+				"--import",
+				preload,
+				entry,
+				"--deployment-root",
+				deployment,
+				"--env",
+				"prod",
+				"--rendered",
+				renderedFile,
+			],
+			{
+				cwd: dispatch,
+				env: { ...env, ...override },
+				encoding: "utf8",
+				timeout: 90_000,
+			},
+		);
+	return {
+		root,
+		run,
+		readShared: () =>
+			JSON.parse(
+				execFileSync(
+					process.execPath,
+					[
+						"--input-type=module",
+						"-e",
+						`
+			import { readProtectedProductionTemplatePreflight } from "./deploy/ack/production-template-preflight-inputs.ts";
+			const inputs = await readProtectedProductionTemplatePreflight({
+				deploymentRoot: process.argv[1], environment: "prod", renderedFile: process.argv[2],
+			});
+			process.stdout.write(JSON.stringify({
+				current: inputs.plan.current.map(target => target.binding.templateId),
+				retained: inputs.retainedTargets.map(target => target.binding.templateId),
+			}));
+		`,
+						deployment,
+						renderedFile,
+					],
+					{ cwd: dispatch, env, encoding: "utf8" },
+				),
+			),
+		app,
+		dispatch,
+		entry,
+		archive,
+		secrets,
+		deployment,
+		state,
+		proof,
+		proofFile,
+		tuples,
+		keys,
+		boundary,
+		writeLedger,
+		kube,
+		kubectlState,
+		renderedFile,
+		relayKey,
+		measureIds,
+		save,
+		originalsFile,
+		historicalProfile,
+		jobs: () =>
+			existsSync(tasks)
+				? readFileSync(tasks, "utf8")
+						.trimEnd()
+						.split("\n")
+						.map((line) => JSON.parse(line))
+				: [],
+		commands: () =>
+			existsSync(commands)
+				? readFileSync(commands, "utf8").trimEnd().split("\n")
+				: [],
+	};
+}

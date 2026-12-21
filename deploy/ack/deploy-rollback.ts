@@ -1,9 +1,12 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareRollback } from "./deploy-rollback-preflight.ts";
 import { verifyPreviewRollbackSource } from "./preview-rollback-source.ts";
+import { runPreviewSingleAgentRollback } from "./preview-single-agent-rollback.ts";
 import { previewNamespace } from "./preview-slot.ts";
+import { readRegular } from "./single-agent-input.ts";
 
 type Target = {
 	environment: string;
@@ -28,6 +31,8 @@ type Operations = {
 	confirm: () => boolean;
 	/** Protected dispatch metadata, separate from the candidate and deployment source. */
 	executorEnvironment?: NodeJS.ProcessEnv;
+	/** Keep the adapter's stdin and captured output separate from the rollback command log. */
+	singleAgentStart?: NonNullable<Parameters<typeof runPreviewSingleAgentRollback>[2]>;
 };
 
 export class RollbackError extends Error {
@@ -38,26 +43,39 @@ export class RollbackError extends Error {
 	}
 }
 
+function checkPreviewKubeconfig<T>(read: () => T): T {
+	try { return read(); }
+	catch { throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_KUBECONFIG_UNVERIFIED"); }
+}
+
 const withoutTrailingNewlines = (text: string) => text.replace(/\n+$/u, "");
 
 /** Check or execute one rollback against an already bound installation and source. */
 export function deployRollback(target: Target, args: readonly string[], io: Operations) {
-	const { environment, release, namespace, helmHistoryNamespace = namespace, installation, kubeconfig } = target;
+	const { environment, release, namespace, helmHistoryNamespace = namespace, kubeconfig } = target;
 	const preview = environment === "p1";
-	let chart = target.chart;
-	if (preview) {
-		if (namespace !== previewNamespace("p1") || helmHistoryNamespace !== namespace)
-			throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_TARGET_INVALID");
-		try { chart = verifyPreviewRollbackSource(chart, io.executorEnvironment ?? process.env); }
-		catch (error) {
-			throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED", 2, {
-				cause: error,
-			});
-		}
-	}
+	if (preview && (namespace !== previewNamespace("p1") || helmHistoryNamespace !== namespace))
+		throw new RollbackError("DEPLOY_ROLLBACK_PREVIEW_TARGET_INVALID");
+	const sourceError = (cause: unknown) => new RollbackError("DEPLOY_ROLLBACK_PREVIEW_EXECUTOR_UNVERIFIED", 2, { cause });
+	const protectedSource = <T>(verify: () => T) => {
+		try { return verify(); }
+		catch (cause) { throw sourceError(cause); }
+	};
+	const source = preview
+		? protectedSource(() => verifyPreviewRollbackSource(target.chart, io.executorEnvironment ?? process.env))
+		: undefined;
+	if (source) target = { ...target, installation: { ...target.installation }, approval: target.approval && { ...target.approval } };
+	const { installation } = target;
+	const chart = source?.chart ?? target.chart;
+	const boundKubeconfig = source && checkPreviewKubeconfig(() => readRegular(kubeconfig, true));
+	const confirmKubeconfig = () => { if (boundKubeconfig) checkPreviewKubeconfig(boundKubeconfig.confirm); };
+	const run: Operations["run"] = (...request) => {
+		confirmKubeconfig();
+		return io.run(...request);
+	};
 	const location = ["-n", helmHistoryNamespace];
-	const helm = (...args: string[]) => io.run("helm", ["--kubeconfig", kubeconfig, ...args]);
-	const kubectl = (...args: string[]) => io.run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
+	const helm = (...args: string[]) => run("helm", ["--kubeconfig", kubeconfig, ...args]);
+	const kubectl = (...args: string[]) => run("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=30s", ...args]);
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
 		AGENT_INFRA_CHART_DIR: chart,
@@ -65,7 +83,7 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 	};
 	const script = (name: string) => join(target.deploymentRoot, "scripts", name);
 	const node = (args: string[], overrides?: NodeJS.ProcessEnv, artifact?: true) =>
-		io.run("node", args, { env: { ...env, ...overrides }, ...(artifact && { artifact }) });
+		run("node", args, { env: { ...env, ...overrides }, ...(artifact && { artifact }) });
 	const required = (result: CommandResult, code: string, preserveStatus = false) => {
 		if (result.status !== 0) throw new RollbackError(code, preserveStatus ? result.status : 2);
 		return result.stdout;
@@ -128,9 +146,30 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 			"--kubeconfig", kubeconfig, "--rollout", "rollback", "--atomic-peer", peer],
 			{ ACK_NETWORK_MOUNTS_DIRECTION: "rollback" }, environment === "prod" && target.scopedNetworkReadback ? true : undefined),
 		"DEPLOY_ROLLBACK_NETWORK_REJECTED");
-		const singleAgent = (phase: "rollback-check" | "rollback") =>
-			node([script("single-agent-release-deploy.mjs"), environment, phase, targetRevision]);
-		required(singleAgent("rollback-check"), "DEPLOY_ROLLBACK_AGENT_CHECK_FAILED", true);
+		const singleAgent = (phase: "rollback-check" | "rollback", code: string) => {
+			if (!source) {
+				required(node([script("single-agent-release-deploy.mjs"), environment, phase, targetRevision]), code, true);
+				return;
+			}
+			protectedSource(source.confirm);
+			confirmKubeconfig();
+			let protectionFailure: unknown;
+			const result = runPreviewSingleAgentRollback(target, { phase, revision: targetRevision }, (command, args, options) => {
+				try {
+					const { input } = options;
+					if (input !== undefined) protectedSource(() => source.confirmSql(input));
+					confirmKubeconfig();
+				} catch (error) {
+					protectionFailure = error;
+					throw error;
+				}
+				return io.singleAgentStart ? io.singleAgentStart(command, args, options) : spawnSync(command, args, options);
+			});
+			if (protectionFailure) throw protectionFailure;
+			if (result.status !== 0) throw new RollbackError(code, result.status, { cause: new Error(result.errorCode) });
+			confirmKubeconfig();
+		};
+		singleAgent("rollback-check", "DEPLOY_ROLLBACK_AGENT_CHECK_FAILED");
 		const currentValues = stage("current-values.json", required(helm("get", "values", release, ...location, "-o", "json"), "DEPLOY_ROLLBACK_CURRENT_VALUES_UNREADABLE", true));
 		const targetValues = stage("rollback-values.json", required(helm("get", "values", release, ...location, "--revision", targetRevision, "-o", "json"), "DEPLOY_ROLLBACK_TARGET_VALUES_UNREADABLE", true));
 		const plan = withoutTrailingNewlines(required(node([protectedEntry("template-publication-deploy.ts"), currentValues, targetValues, "rollback"]), "DEPLOY_ROLLBACK_PUBLICATION_PLAN_FAILED", true));
@@ -142,21 +181,27 @@ export function deployRollback(target: Target, args: readonly string[], io: Oper
 				if ((target.approval.fromRevision ?? from) !== from) throw new RollbackError("DEPLOY_ROLLBACK_APPROVED_REVISION_CHANGED");
 				required(node([script("deploy-gate.mjs"), "--env", environment, "--rollback-from", from],
 					{ PLANNED_HELM_COMMIT: target.approval.deploymentCommit }), "DEPLOY_ROLLBACK_APPROVAL_CHANGED");
+				confirmKubeconfig();
 			}
-			required(singleAgent("rollback"), "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED", true);
+			singleAgent("rollback", "DEPLOY_ROLLBACK_AGENT_REVOKE_FAILED");
 			required(helm("rollback", release, targetRevision, ...location, "--wait", "--timeout", "15m", "--history-max", "10"), "DEPLOY_ROLLBACK_HELM_FAILED", true);
 			required(helm("test", release, ...location, "--timeout", "5m"), "DEPLOY_ROLLBACK_HELM_TEST_FAILED", true);
 		}
 		completed = true;
 		return { checkOnly, targetRevision, currentRevision };
 	} finally {
+		let failed = !completed;
 		try {
 			if (previewVersion) {
 				try { required(previewState("reconcile", previewVersion), "DEPLOY_ROLLBACK_PREVIEW_RECONCILE_FAILED", true); }
-				catch (error) { if (completed) throw error; }
+				catch (error) {
+					failed = true;
+					if (completed) throw error;
+				}
 			}
 		} finally {
-			rmSync(work, { recursive: true, force: true });
+			try { rmSync(work, { recursive: true, force: true }); }
+			catch (error) { if (!preview || !failed) throw error; }
 		}
 	}
 }

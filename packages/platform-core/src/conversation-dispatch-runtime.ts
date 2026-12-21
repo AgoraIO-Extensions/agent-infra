@@ -96,6 +96,20 @@ export function isNativeCapabilityOperation(
 	);
 }
 
+/** A terminal re-claim retains the accepted binding and advances only its Outbox lease. */
+export function isNativeTerminalControlDrain(
+	claim: ConversationDispatchClaimV1,
+) {
+	return (
+		isNativeCapabilityOperation(claim.operation) &&
+		["completed", "failed", "cancelled"].includes(claim.executionStatus) &&
+		claim.executionDeliveryFence > 0 &&
+		claim.deliveryFence > claim.executionDeliveryFence &&
+		typeof claim.hostSessionRef === "string" &&
+		claim.acceptedOriginalHostSessionRef === claim.hostSessionRef
+	);
+}
+
 /** Runtime operations that produce durable event/status streams. */
 export function isRuntimeEventOperation(
 	operation: ConversationDispatchOperationV1,

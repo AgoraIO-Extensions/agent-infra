@@ -93,6 +93,7 @@ import {
 	requireCommand,
 	requireLeaseDuration,
 	requireTransition,
+	terminal,
 } from "./conversation-dispatch-validation.js";
 import type { EvaluationCurrentPolicyReaderV1 } from "./evaluation-task-authority.js";
 import { platformDatabaseUrlFromEnvironment } from "./migrate.ts";
@@ -744,6 +745,22 @@ export class PostgresConversationDispatchStoreV1
 					claim,
 				);
 				if (!original) return null;
+				if (
+					(claim.operation === "conversation.native-capability.invoke.v1" ||
+						claim.operation === "conversation.native-capability.invoke.v2") &&
+					terminal(claim.executionStatus) &&
+					state.execution.runtime_submit_protocol === "v4" &&
+					(state.execution.status !== claim.executionStatus ||
+						state.outbox.request_id !== claim.requestId ||
+						state.outbox.trace_id !== claim.traceId ||
+						!claim.hostSessionRef ||
+						claim.hostSessionRef !== state.conversation.host_session_ref ||
+						claim.hostSessionRef !== original.originalSubmitHostSessionRef ||
+						claim.hostSessionRef !== claim.acceptedOriginalHostSessionRef ||
+						claim.hostSessionRef !==
+							state.execution.accepted_original_host_session_ref)
+				)
+					return null;
 				const isolation = await readGenerationIsolation(
 					transaction,
 					claim.conversationId,
@@ -1120,7 +1137,12 @@ export class PostgresConversationDispatchStoreV1
 											and (
 												e.status in ('processing', 'unknown')
 												or (e.status in ('completed', 'failed', 'cancelled')
-													and outbox_items.operation in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1')
+													and (
+												outbox_items.operation in ('conversation.turn.submit.v1', 'conversation.turn.regenerate.v1')
+												or (e.runtime_submit_protocol = 'v4'
+													and c.host_session_ref = e.original_submit_host_session_ref
+													and c.host_session_ref = e.accepted_original_host_session_ref)
+											)
 													and e.delivery_fence > 0 and e.delivery_fence <= outbox_items.delivery_fence
 													and c.host_session_ref is not null)
 											)
