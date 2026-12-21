@@ -892,13 +892,12 @@ function harness({
 	mkdirSync(join(workspace, "deploy", "ack"), { recursive: true });
 	mkdirSync(join(workspace, ".git"));
 	const yaml = join(root, "package");
+	const yamlPackage = dirname(
+		fileURLToPath(import.meta.resolve("yaml/package.json")),
+	);
 	mkdirSync(yaml);
 	if (ordinaryReadback) {
-		cpSync(
-			dirname(fileURLToPath(import.meta.resolve("yaml/package.json"))),
-			yaml,
-			{ recursive: true },
-		);
+		cpSync(yamlPackage, yaml, { recursive: true });
 		const ack = fileURLToPath(new URL("../deploy/ack/", import.meta.url));
 		for (const name of readdirSync(ack).filter((name) =>
 			/\.(?:mjs|ts)$/u.test(name),
@@ -2631,15 +2630,17 @@ if [[ "$1 $2" == "get values" ]]; then cat ${JSON.stringify(join(root, "initial-
 	);
 	const toolCalls = join(root, "tool-calls");
 	writeFileSync(toolCalls, "");
+	// A later network-policy bootstrap can overwrite the manifest while the package files remain installed.
 	stub(
 		"pnpm",
 		`
 echo "pnpm $*" >> ${JSON.stringify(toolCalls)}
-if [[ "$PWD" == */executor-source && "$*" == *"--filter agent-infra"* && "$*" == *install* ]] &&
-   [[ "$*" == "--filter agent-infra install --frozen-lockfile --ignore-scripts" || -f node_modules/yaml/package.json ]]; then
+if [[ "$PWD" == */executor-source && " $* " == *" --filter agent-infra "* && " $* " == *" install "* ]]; then
   if [[ ! -d node_modules/yaml/dist ]]; then
     mkdir -p node_modules/yaml
-    cp -R ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("yaml/package.json"))))}/. node_modules/yaml
+    cp -R ${JSON.stringify(yamlPackage)}/. node_modules/yaml || exit $?
+  else
+    cp ${JSON.stringify(join(yamlPackage, "package.json"))} node_modules/yaml/package.json || exit $?
   fi
   ln -sfn ${JSON.stringify(dirname(fileURLToPath(import.meta.resolve("typescript/package.json"))))} node_modules/typescript
 fi
@@ -4939,6 +4940,10 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 		});
 		t.after(h.cleanup);
 		assert.equal(
+			existsSync(join(h.env().GITHUB_WORKSPACE, "node_modules")),
+			false,
+		);
+		assert.equal(
 			h.run("plan", {
 				DEPLOY_COMMAND: "verify",
 				PRODUCTION_DEPLOY_IDENTITY: identity,
@@ -4966,6 +4971,11 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 					/^pnpm --filter agent-infra install --frozen-lockfile --ignore-scripts$/gmu,
 				) ?? [];
 		assert.equal(installs.length, scoped ? 0 : 1);
+		if (scoped)
+			assert.match(
+				h.toolCalls(),
+				/^pnpm --filter agent-infra --filter @agent-infra\/production-action install --frozen-lockfile --ignore-scripts$/mu,
+			);
 		assert.equal(h.receipt().revisionBefore, 112);
 		assert.equal(h.receipt().helmCommit, helmSha);
 		assert.equal(h.receipt().sourceSha, sourceSha);
@@ -5264,6 +5274,7 @@ test("verified legacy results are imported in Apply and later verify uses only t
 		h.receipt().error,
 	);
 	assert.equal(h.receipt().preflight, "reuse");
+	assert.equal(h.verifyReads().at(-1), "capacity");
 	assert.equal(
 		h.calls().some((call) => call.includes(" prod preflight")),
 		false,
