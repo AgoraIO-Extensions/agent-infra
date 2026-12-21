@@ -35442,7 +35442,17 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/NativeCapabilityInvocationRequestV3"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/NativeCapabilityInvocationRequestV1"
+                  },
+                  {
+                    "$ref": "#/components/schemas/NativeCapabilityInvocationRequestV2"
+                  },
+                  {
+                    "$ref": "#/components/schemas/NativeCapabilityInvocationRequestV3"
+                  }
+                ]
               }
             }
           },

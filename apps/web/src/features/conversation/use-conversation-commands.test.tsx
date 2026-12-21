@@ -939,3 +939,61 @@ it.each(["network", "503"])(
 		);
 	},
 );
+
+it.each([
+	{ schemaVersion: 1, accepted: false },
+	{ schemaVersion: 1, accepted: true },
+	{ schemaVersion: 2, accepted: false },
+	{ schemaVersion: 2, accepted: true },
+] as const)(
+	"only looks up Skill V$schemaVersion after a lost response (accepted=$accepted)",
+	async ({ schemaVersion, accepted }) => {
+		const capabilityId = "a".repeat(64);
+		const payload = {
+			capabilityId,
+			directoryRevision: "b".repeat(64),
+			parameters: "fixture input",
+			...(schemaVersion === 2
+				? { schemaVersion: 2 as const, attachments: ["control-file"] }
+				: {}),
+		};
+		const requests: { path: string; key: string }[] = [];
+		const original = {
+			executionId: "original",
+			capabilityId,
+			capabilityKind: "skill",
+			conversationId: "conversation-a",
+		};
+		const command = setup(async (request) => {
+			const path = new URL(request.url).pathname.split("/").at(-1) ?? "";
+			const body = (await request.json()) as { idempotencyKey: string };
+			requests.push({ path, key: body.idempotencyKey });
+			if (path === "invoke") throw new Error("lost response");
+			return accepted
+				? Response.json({ outcome: "replayed", result: original })
+				: Response.json({ outcome: "unknown" }, { status: 503 });
+		});
+		act(() => {
+			command.result.current.invokeCapability(payload);
+		});
+		await waitFor(() =>
+			expect(command.result.current.result?.kind).toBe("unknown"),
+		);
+		act(() => {
+			command.result.current.retry();
+		});
+		await waitFor(() => expect(requests).toHaveLength(2));
+		await waitFor(() => expect(command.result.current.isPending).toBe(false));
+		expect(requests.map(({ path }) => path)).toEqual(["invoke", "lookup"]);
+		expect(requests[1]?.key).toBe(requests[0]?.key);
+		expect(command.result.current.result).toMatchObject(
+			accepted
+				? {
+						kind: "native-accepted",
+						executionId: "original",
+						outcome: "replayed",
+					}
+				: { kind: "unknown" },
+		);
+	},
+);

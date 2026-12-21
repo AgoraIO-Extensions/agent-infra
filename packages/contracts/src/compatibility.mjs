@@ -8705,19 +8705,34 @@ function normalizeArchiveRecovery5286(document) {
 	return { document: { ...document, paths }, found: true, invalid };
 }
 
-// #4515/#4518 adds only the authenticated lookup of the original V3 request.
+// #4515/#4518 publishes V3 lookup. #5834 expands its request body to the existing V1/V2 shapes.
 function normalizeNativeCapabilityLookupAddition(previous, current) {
 	const path =
 		"/api/v2/conversations/{conversationId}/native-capability/lookup";
+	const prior = previous.paths?.[path];
 	const addition = current.paths?.[path];
-	if (
-		previous.paths?.[path] !== undefined ||
-		addition === undefined ||
-		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
-			"6981d08c3dc553edb35f58974add0fb0bc135a1b48468e8407d9241e3fe504af"
-	)
-		return current;
+	if (!addition) return current;
+	const digest = (value) =>
+		createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const originalDigest =
+		"6981d08c3dc553edb35f58974add0fb0bc135a1b48468e8407d9241e3fe504af";
 	const normalized = structuredClone(current);
+	if (digest(addition) !== originalDigest) {
+		const schema =
+			addition.post?.requestBody?.content?.["application/json"]?.schema;
+		const variants = schema?.anyOf;
+		const reference = (version) => ({
+			$ref: `#/components/schemas/NativeCapabilityInvocationRequestV${version}`,
+		});
+		if (!sameValue(schema, { anyOf: [1, 2, 3].map(reference) })) return current;
+		normalized.paths[path].post.requestBody.content["application/json"].schema =
+			variants[2];
+		if (digest(normalized.paths[path]) !== originalDigest) return current;
+		if (prior !== undefined && digest(prior) !== originalDigest) return current;
+		if (prior !== undefined) return normalized;
+	} else if (prior !== undefined) {
+		return current;
+	}
 	delete normalized.paths[path];
 	return normalized;
 }

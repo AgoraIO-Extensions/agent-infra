@@ -8954,7 +8954,7 @@ export type InvokeNativeCapabilityV1Responses = {
 export type InvokeNativeCapabilityV1Response = InvokeNativeCapabilityV1Responses[keyof InvokeNativeCapabilityV1Responses];
 
 export type LookupNativeCapabilityV3Data = {
-    body: NativeCapabilityInvocationRequestV3;
+    body: NativeCapabilityInvocationRequestV1 | NativeCapabilityInvocationRequestV2 | NativeCapabilityInvocationRequestV3;
     path: {
         conversationId: string;
     };

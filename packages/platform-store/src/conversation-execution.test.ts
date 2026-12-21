@@ -1586,6 +1586,18 @@ describe("PostgreSQL Conversation command transaction", () => {
 		},
 	);
 
+	async function nativeDeliveryCounts(conversationId: string) {
+		const [row] = await client`
+			select
+				(select count(*)::int from platform.conversation_executions where conversation_id = ${conversationId}) as executions,
+				(select count(*)::int from platform.outbox_items where scope_id = ${conversationId}
+					and operation = 'conversation.native-capability.invoke.v1') as deliveries,
+				(select count(*)::int from platform.idempotency_records where scope_id = ${conversationId}
+					and command_type = 'native-capability.invoke') as receipts
+		`;
+		return row;
+	}
+
 	it("persists and replays one native capability admission atomically, including historical digests (#2950)", async () => {
 		await persistConformanceModelConfiguration(undefined, authority);
 		const { transaction, useCase } = createConversation();
@@ -1642,7 +1654,36 @@ describe("PostgreSQL Conversation command transaction", () => {
 				traceId: "native-trace",
 			};
 
+			const lookup = () =>
+				transaction.readNativeCapabilityReplay(request, authority);
+			expect(await lookup()).toBeNull();
+			expect(await nativeDeliveryCounts(request.conversationId)).toEqual({
+				executions: 0,
+				deliveries: 0,
+				receipts: 0,
+			});
 			const accepted = await admission.admit(request);
+			if (accepted.outcome !== "accepted")
+				throw new Error("Expected initial Skill acceptance");
+			expect(await lookup()).toMatchObject({
+				outcome: "replayed",
+				result: accepted.result,
+			});
+			expect(await lookup()).toMatchObject({
+				outcome: "replayed",
+				result: accepted.result,
+			});
+			expect(await nativeDeliveryCounts(request.conversationId)).toEqual({
+				executions: 1,
+				deliveries: 1,
+				receipts: 1,
+			});
+			expect(
+				await transaction.readNativeCapabilityReplay(request, {
+					...authority,
+					actorId: "foreign-user",
+				}),
+			).toMatchObject({ outcome: "denied" });
 			expect(accepted).toMatchObject({
 				outcome: "accepted",
 				result: {
@@ -1692,8 +1733,6 @@ describe("PostgreSQL Conversation command transaction", () => {
 				outcome: "denied",
 				reason: "authorization_lost",
 			});
-			if (accepted.outcome !== "accepted")
-				throw new Error("Expected accepted native plan");
 			const readScope = {
 				actorId: authority.actorId,
 				channelId: authority.channelId,
@@ -1983,9 +2022,43 @@ describe("PostgreSQL Conversation command transaction", () => {
 				traceId: "native-v2-trace",
 				attachments: files.map((file) => file.fileId),
 			};
+			const readFiles = () =>
+				client<{ record: FileRecordV1 }[]>`
+					select record from platform.files
+					where file_id in ('native-file-a','native-file-b')
+					order by file_id`;
+			const unbound = await readFiles();
+			const lookup = () =>
+				transaction.readNativeCapabilityReplay(request, authority);
+			expect(await lookup()).toBeNull();
+			expect(await nativeDeliveryCounts(request.conversationId)).toEqual({
+				executions: 0,
+				deliveries: 0,
+				receipts: 0,
+			});
+			expect(await readFiles()).toEqual(unbound);
 			const accepted = await admission.admit(request);
 			if (accepted.outcome !== "accepted")
-				throw new Error("Expected accepted Invocation V2 plan");
+				throw new Error("Expected initial Skill acceptance");
+			expect(await lookup()).toMatchObject({
+				outcome: "replayed",
+				result: accepted.result,
+			});
+			expect(await lookup()).toMatchObject({
+				outcome: "replayed",
+				result: accepted.result,
+			});
+			expect(await nativeDeliveryCounts(request.conversationId)).toEqual({
+				executions: 1,
+				deliveries: 1,
+				receipts: 1,
+			});
+			expect(
+				await transaction.readNativeCapabilityReplay(request, {
+					...authority,
+					actorId: "foreign-user",
+				}),
+			).toMatchObject({ outcome: "denied" });
 			expect(accepted.plan.idempotency.requestDigest).toBe(
 				nativeCapabilityAdmissionRequestDigestV2(request),
 			);
@@ -1999,12 +2072,14 @@ describe("PostgreSQL Conversation command transaction", () => {
 			expect(outbox?.payload).toMatchObject({
 				attachments: accepted.plan.attachments,
 			});
-			const readFiles = () =>
-				client<{ record: FileRecordV1 }[]>`
-					select record from platform.files
-					where file_id in ('native-file-a','native-file-b')
-					order by file_id`;
 			const bound = await readFiles();
+			await expect(
+				transaction.readNativeCapabilityReplay(
+					{ ...request, attachments: [...request.attachments].reverse() },
+					authority,
+				),
+			).resolves.toMatchObject({ outcome: "conflict" });
+			expect(await readFiles()).toEqual(bound);
 			expect(bound.map((row) => row.record)).toMatchObject([
 				{
 					fileId: "native-file-a",
