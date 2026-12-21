@@ -4295,10 +4295,12 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 
 	describe("fixed native Skill permit readback", { timeout: 15_000 }, () => {
 		let nativeExecutionId: string | undefined;
+		let originalResourcePolicy: postgres.JSONValue | undefined;
 		afterEach(async () => {
 			beforeResolveUser = undefined;
 			if (nativeExecutionId) {
-				await client`delete from platform.outbox_items where id=${`conversation:native-capability:${nativeExecutionId}`}`;
+				await client`delete from platform.outbox_items where scope_type='conversation' and scope_id='conversation-a'
+					and payload->>'executionId'=${nativeExecutionId}`;
 				await client`delete from platform.conversation_stops where execution_id=${nativeExecutionId}`;
 				await client`delete from platform.task_authorization_records where execution_id=${nativeExecutionId}`;
 				await client`delete from platform.conversation_audit_events where execution_id=${nativeExecutionId}`;
@@ -4308,13 +4310,22 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 			await client`delete from platform.idempotency_records where scope_type='conversation' and scope_id='conversation-a'
 				and command_type='native-capability.invoke' and idempotency_key='native-permit'`;
 			await client`delete from platform.conversation_audit_events where conversation_id='conversation-a' and trace_id='native-fixture'`;
-			await client`delete from platform.workload_reconciliations where agent_id='agent-a'`;
-			await client`delete from platform.agent_configuration_revisions where agent_id='agent-a' and source_reference='native-permit-fixture'`;
-			await client`update platform.session_sandbox_allocations set resource_policy=null where conversation_id='conversation-a'`;
+			if (originalResourcePolicy !== undefined) {
+				await client`delete from platform.workload_reconciliations where agent_id='agent-a'`;
+				await client`delete from platform.agent_configuration_revisions where agent_id='agent-a' and source_reference='native-permit-fixture'`;
+				await client`update platform.session_sandbox_allocations
+					set resource_policy=${originalResourcePolicy === null ? null : client.json(originalResourcePolicy)}::jsonb
+					where conversation_id='conversation-a'`;
+				originalResourcePolicy = undefined;
+			}
 			await client`update platform.conversations set status='active' where id='conversation-a'`;
 		});
 		async function seedNativeDeployment() {
 			const agentId = "agent-a";
+			const [sandbox] = await client<{ resource_policy: postgres.JSONValue }[]>`
+				select resource_policy from platform.session_sandbox_allocations where conversation_id='conversation-a'`;
+			if (!sandbox) throw new Error("Expected original Session Sandbox");
+			originalResourcePolicy = sandbox.resource_policy;
 			const deployment = workloadDesiredFixture(1, agentId, "internal-only");
 			const configuration = {
 				schemaVersion: 2,
@@ -4385,6 +4396,9 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 					failureCode: null,
 					attempts: 0,
 				})},'native-fixture-host-pod',now()) on conflict do nothing`;
+			// Earlier cases prepare this Session with another deployment's policy.
+			// Install the fixture policy from the same Workload the Worker will check.
+			await client`update platform.session_sandbox_allocations set resource_policy=null where conversation_id='conversation-a'`;
 			await markSessionSandboxReadyFixture(client, "conversation-a");
 			const candidate = {
 				sha256: "d".repeat(64),
@@ -4566,6 +4580,15 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 			} finally {
 				await client`update platform.outbox_items set operation='conversation.turn.submit.v1' where id='item-a'`;
 			}
+		});
+
+		it("denies readback when the native delivery is missing and only an ordinary delivery remains", async () => {
+			const { plan, request } = await dispatchNative();
+			expect(await manual.readback(request)).toBe("allowed");
+			await client`update platform.outbox_items
+				set id=${`conversation:turn:${plan.executionId}`}, operation='conversation.turn.submit.v1'
+				where id=${plan.outbox.id}`;
+			expect(await manual.readback(request)).toBe("denied");
 		});
 
 		it("denies an admitted native command and a forged Skill operation", async () => {

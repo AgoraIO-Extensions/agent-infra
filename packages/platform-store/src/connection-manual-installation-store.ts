@@ -2437,14 +2437,24 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				? "allowed"
 				: "denied";
 		}
+		// The acceptance audit is persisted with the native admission and survives
+		// a missing outbox. An ordinary delivery cannot stand in for that origin.
 		const [final] = await tx.execute(sql`
 			select ${currentPermit}
- and exists(select 1 from platform.conversation_executions e join platform.outbox_items o
- on o.scope_id=e.conversation_id and o.payload->>'executionId'=e.execution_id
- where e.execution_id=${reference.executionId} and e.status='processing'
- and o.scope_type='conversation' and o.status='processing' and o.lease_owner is not null
- and o.lease_expires_at > clock_timestamp() and o.delivery_fence=e.delivery_fence
- and o.operation in ('conversation.turn.submit.v1','conversation.turn.regenerate.v1','conversation.turn.supplement.v1')) as live
+				and exists (
+					select 1 from platform.conversation_executions e
+					join platform.outbox_items o on o.scope_id=e.conversation_id
+						and o.payload->>'executionId'=e.execution_id
+					where e.execution_id=${reference.executionId} and e.status='processing'
+						and o.scope_type='conversation' and o.status='processing' and o.lease_owner is not null
+						and o.lease_expires_at > clock_timestamp() and o.delivery_fence=e.delivery_fence
+						and o.operation in ('conversation.turn.submit.v1','conversation.turn.regenerate.v1','conversation.turn.supplement.v1')
+						and not exists (
+							select 1 from platform.conversation_audit_events admission
+							where admission.execution_id=e.execution_id and admission.conversation_id=e.conversation_id
+								and admission.action='conversation.native_capability.accepted'
+						)
+				) as live
 		`);
 		return final?.live === true ? "allowed" : "denied";
 	}
