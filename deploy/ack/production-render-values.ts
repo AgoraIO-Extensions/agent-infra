@@ -11,7 +11,7 @@ import {
 type Image = { repository: string; digest: string };
 type Release = {
 	source: { repository: string; sha: string; releaseRun: number; attempt: number };
-	manifests: Record<string, { schemaVersion: number; commitSha: string; platform: string; images: Record<string, Image> }>;
+	manifests: Record<string, PublishedManifest>;
 };
 type Lane = {
 	namespace: string;
@@ -93,6 +93,36 @@ function json<T>(bytes: Buffer | string): T {
 	catch { throw new Error("DEPLOYMENT_JSON_INVALID"); }
 }
 
+export type PublishedManifest = {
+	schemaVersion: number; commitSha: string; platform: string; images: Record<string, Image>;
+};
+
+export const requiredPublishedImages = {
+	"platform-amd64": { web: "web", platformApi: "platform-api", platformWorker: "platform-worker", enterpriseDirectorySync: "enterprise-directory-sync" },
+	"runtime-host": { runtimeHost: "agent-runtime-host" },
+	"templates-amd64": { codex: "agent-runtime-codex", claude: "agent-runtime-claude", opencode: "agent-runtime-opencode", pi: "agent-runtime-pi" },
+};
+
+/** Validate the published image identities before projecting them into the deployment Registry. */
+export function validatePublishedManifest(manifest: PublishedManifest | undefined, sourceSha: string,
+	required: Record<string, string>, publishedPrefix: string, requirePublishedPrefix: boolean) {
+	if (manifest?.schemaVersion !== 1 || manifest.commitSha !== sourceSha || manifest.platform !== "linux/amd64")
+		throw new Error("CACHE_RELEASE_SOURCE_MISMATCH");
+	if (!object(manifest.images) || Object.keys(required).some(key => !Object.hasOwn(manifest.images, key)))
+		throw new Error("CACHE_RELEASE_INCOMPLETE");
+	for (const [key, image] of Object.entries(manifest.images)) {
+		const repository = image?.repository;
+		const digest = image?.digest;
+		if (typeof repository !== "string" || !/^[a-z0-9./_-]+$/u.test(repository) ||
+			typeof digest !== "string" || !digestPattern.test(digest))
+			throw new Error("CACHE_RELEASE_DIGEST_INVALID");
+		if ((Object.hasOwn(required, key) && repository !== `${publishedPrefix}/${required[key]}`) ||
+			(requirePublishedPrefix && !repository.startsWith(`${publishedPrefix}/`)))
+			throw new Error("IMAGE_REPOSITORY_NOT_PUBLISHED");
+	}
+	return manifest;
+}
+
 function selectedImages(lane: Lane, release: Release, publishedPrefix: string) {
 	const source = release?.source;
 	if (source?.repository !== "AgoraIO-Extensions/agent-infra" ||
@@ -105,29 +135,15 @@ function selectedImages(lane: Lane, release: Release, publishedPrefix: string) {
 	if (!prefixPattern.test(publishedPrefix) || (pullPrefix !== undefined &&
 		(typeof pullPrefix !== "string" || !prefixPattern.test(pullPrefix) || pullPrefix === publishedPrefix || !lane.images?.pullSecret)))
 		throw new Error("IMAGE_PULL_PREFIX_INVALID");
-	const read = (name: string, required: Record<string, string>) => {
-		const manifest = release.manifests?.[name];
-		if (manifest?.schemaVersion !== 1 || manifest.commitSha !== source.sha || manifest.platform !== "linux/amd64")
-			throw new Error("CACHE_RELEASE_SOURCE_MISMATCH");
-		if (!object(manifest.images) || Object.keys(required).some(key => !Object.hasOwn(manifest.images, key)))
-			throw new Error("CACHE_RELEASE_INCOMPLETE");
-		return Object.fromEntries(Object.entries(manifest.images).map(([key, image]) => {
-			const repository = image?.repository;
-			const digest = image?.digest;
-			if (typeof repository !== "string" || !/^[a-z0-9./_-]+$/u.test(repository) ||
-				typeof digest !== "string" || !digestPattern.test(digest))
-				throw new Error("CACHE_RELEASE_DIGEST_INVALID");
-			if ((Object.hasOwn(required, key) && repository !== `${publishedPrefix}/${required[key]}`) ||
-				((pullPrefix || name === "templates-amd64") && !repository.startsWith(`${publishedPrefix}/`)))
-				throw new Error("IMAGE_REPOSITORY_NOT_PUBLISHED");
-			return [key, { repository: pullPrefix ? pullPrefix + repository.slice(publishedPrefix.length) : repository, digest }];
-		}));
+	const read = (name: keyof typeof requiredPublishedImages) => {
+		const manifest = validatePublishedManifest(release.manifests?.[name], source.sha, requiredPublishedImages[name],
+			publishedPrefix, Boolean(pullPrefix) || name === "templates-amd64");
+		return Object.fromEntries(Object.entries(manifest.images).map(([key, { repository, digest }]) =>
+			[key, { repository: pullPrefix ? pullPrefix + repository.slice(publishedPrefix.length) : repository, digest }]));
 	};
-	const platform = read("platform-amd64", {
-		web: "web", platformApi: "platform-api", platformWorker: "platform-worker", enterpriseDirectorySync: "enterprise-directory-sync",
-	});
-	const runtime = read("runtime-host", { runtimeHost: "agent-runtime-host" }).runtimeHost!;
-	const templates = read("templates-amd64", Object.fromEntries(templateIds.map(id => [id, `agent-runtime-${id}`])));
+	const platform = read("platform-amd64");
+	const runtime = read("runtime-host").runtimeHost!;
+	const templates = read("templates-amd64");
 	const images = {
 		web: reference(platform.web!), api: reference(platform.platformApi!),
 		worker: reference(platform.platformWorker!), directory: reference(platform.enterpriseDirectorySync!),
