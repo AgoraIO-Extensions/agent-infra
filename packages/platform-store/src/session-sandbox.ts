@@ -650,7 +650,16 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 				const rows = await tx<
 					{
 						id: string;
-						resource_hash: string | null;
+						resource_policy: Pick<
+							NonNullable<SessionSandboxRuntimeStateV1["policy"]>,
+							| "resourceConfigurationHash"
+							| "configurationRevision"
+							| "imageDigest"
+						> | null;
+						unregistered_managed_hosts: {
+							sandboxId: string;
+							generation: string;
+						}[];
 						has_missing_registration: boolean;
 						audits: {
 							agentId: string;
@@ -686,7 +695,7 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 						}[];
 					}[]
 				>`
-				select c.id, a.resource_policy->>'resourceConfigurationHash' as resource_hash,
+				select c.id, a.resource_policy,
 					array(select jsonb_build_object('agentId', x.agent_id, 'actorId', x.actor_id, 'details', x.details)
 						from platform.conversation_audit_events x
 						where x.conversation_id = c.id and x.action = 'conversation.sandbox.allocated') as audits,
@@ -697,6 +706,14 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 						'generation', e.session_generation::text, 'target', e.managed_runtime_target)
 						from platform.conversation_executions e
 						where e.conversation_id = c.id and e.managed_runtime_target is not null) as registrations,
+					array(select distinct jsonb_build_object('sandboxId', e.sandbox_id, 'generation', e.session_generation::text)
+						from platform.conversation_executions e
+						where e.conversation_id = c.id and e.sandbox_id is not null and e.managed_runtime_target is null
+							and not coalesce(e.personal_runtime_target = c.personal_runtime_target
+								and e.personal_runtime_target->>'ownerId' = c.actor_id and c.principal_type = 'user', false)
+							and (e.accepted_original_host_session_ref is not null
+								or (c.host_session_ref is not null and
+									(e.status in ('unknown', 'processing') or e.last_runtime_cursor is not null)))) as unregistered_managed_hosts,
 					exists (select 1 from platform.conversation_executions e
 						where e.conversation_id = c.id and e.managed_runtime_target is null
 							and (e.status in ('unknown', 'processing') or e.accepted_original_host_session_ref is not null
@@ -729,19 +746,48 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 							))
 					)
 						throw unavailable();
+					const requiresAttribution = row.unregistered_managed_hosts.length > 0;
+					const resourceHash = row.resource_policy?.resourceConfigurationHash;
+					if (requiresAttribution && (!model || !resourceHash))
+						throw unavailable();
 					const projection =
 						row.registrations.length > 0 ||
-						row.resource_hash !== null ||
-						original.success
+						resourceHash !== undefined ||
+						original.success ||
+						requiresAttribution
 							? validateRuntimeModelProjectionV4(model)
 							: undefined;
-					if (!original.success || original.data.sha256 !== scope.sha256)
-						continue;
+					const matchesScope =
+						original.success && original.data.sha256 === scope.sha256;
+					const sandbox =
+						requiresAttribution || matchesScope
+							? await readSessionSandboxBinding(tx, row.id)
+							: undefined;
 
-					const sandbox = await readSessionSandboxBinding(tx, row.id);
+					// An accepted managed execution cannot disappear from the cohort
+					// merely because the evidence that would identify its scope is absent.
+					if (
+						requiresAttribution &&
+						(!sandbox ||
+							preparation?.conversationId !== sandbox.sessionId ||
+							preparation.sessionGeneration !== sandbox.generation ||
+							projection?.agentId !== sandbox.agentId ||
+							projection.configurationRevision !==
+								row.resource_policy?.configurationRevision ||
+							projection.standardTemplateBinding.imageDigest !==
+								row.resource_policy.imageDigest ||
+							row.unregistered_managed_hosts.some(
+								(host) =>
+									host.sandboxId !== sandbox.sandboxId ||
+									host.generation !== String(sandbox.generation),
+							))
+					)
+						throw unavailable();
+					if (!matchesScope) continue;
+
 					if (
 						!sandbox ||
-						!row.resource_hash ||
+						!resourceHash ||
 						row.has_missing_registration ||
 						(original.data.sourceCommit !== undefined &&
 							original.data.sourceCommit !== input.sourceCommit) ||
@@ -759,7 +805,7 @@ export async function readPaseoStdioWithdrawalSessionsV1(input: {
 					const state = await readSessionSandboxRuntimeState(
 						tx,
 						sandbox,
-						{ namespace, resourceConfigurationHash: row.resource_hash },
+						{ namespace, resourceConfigurationHash: resourceHash },
 						true,
 					);
 					const source = state?.retainedPaseoSource ?? state?.controlSource;

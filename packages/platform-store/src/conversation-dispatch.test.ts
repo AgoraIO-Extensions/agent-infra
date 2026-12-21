@@ -12950,6 +12950,96 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 		},
 	);
 
+	it("refuses an accepted managed stdio withdrawal Host whose original scope cannot be determined", async () => {
+		const agentId = "agent-dispatch";
+		const { verified } = await seedCapacityAgent(agentId);
+		const { imageDigest } = verified.deployment;
+		await reviseConfiguration(agentId);
+		await client`update platform.agent_configuration_revisions set configuration =
+			jsonb_set(configuration, '{source,templateId}', '"codex"'::jsonb)
+			where agent_id = ${agentId} and revision = 4`;
+		const namespace = "agent-infra-preview-p2";
+		const uid = "12345678-abcd-1234-abcd-123456abcdef";
+		const input = {
+			databaseUrl,
+			sourceCommit: "e".repeat(40),
+			scope: { sha256: "d".repeat(64), validUntil: 2_000 },
+			target: {
+				slot: "p2",
+				clusterUid: uid,
+				namespaceUid: uid,
+				installationId: uid,
+				agentId,
+				templateId: "codex",
+				provider: "codex",
+				configurationRevision: 4,
+				runtimeRevision: 4,
+				installedRun: 1,
+				installedAttempt: 1,
+				imageDigest,
+				transport: "paseo-sdk-pod",
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+			} as const,
+		};
+		await expect(readPaseoStdioWithdrawalSessionsV1(input)).resolves.toEqual(
+			[],
+		);
+
+		const work = await seed("conversation.turn.submit.v1", { agentId });
+		const { itemId, sandboxId } = await prepared(work, false, {
+			...sandboxPolicy,
+			namespace,
+		});
+		const hostSessionRef = "accepted-original-host";
+		await client`update platform.conversations set host_session_ref = ${hostSessionRef}
+			where id = ${work.conversationId}`;
+		await client`update platform.conversation_executions set status = 'unknown',
+			runtime_submit_protocol = 'v4', original_operation_digest = ${"a".repeat(43)},
+			accepted_original_host_session_ref = ${hostSessionRef}
+			where execution_id = ${work.executionId}`;
+
+		const ordinary = sessionSandboxModelProjectionFixture({
+			agentId,
+			templateId: "codex",
+			configurationRevision: 4,
+			imageDigest,
+		});
+		await client`update platform.outbox_items set payload =
+			jsonb_set(payload, '{modelProjection}', ${client.json(ordinary)}::jsonb)
+			where id = ${itemId}`;
+		await expect(readPaseoStdioWithdrawalSessionsV1(input)).resolves.toEqual(
+			[],
+		);
+
+		await client`delete from platform.outbox_items where id = ${itemId}`;
+		await client`update platform.session_sandbox_allocations set resource_policy = null
+			where sandbox_id = ${sandboxId}`;
+		for (let read = 0; read < 2; read++)
+			await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+				"PASEO_STDIO_WITHDRAWAL_UNAVAILABLE",
+			);
+		expect(await dispatchState(work)).toMatchObject({
+			execution_status: "unknown",
+		});
+
+		const personal = client.json({
+			ownerId: "actor-dispatch",
+			serviceId: "personal-runtime",
+			serviceRevision: 1,
+			bindingRevision: 1,
+			deviceRef: "personal-device",
+			runtimeRef: "personal-host",
+		});
+		await client`update platform.conversations set personal_runtime_target = ${personal}
+			where id = ${work.conversationId}`;
+		await client`update platform.conversation_executions set personal_runtime_target = ${personal}
+			where execution_id = ${work.executionId}`;
+		await expect(readPaseoStdioWithdrawalSessionsV1(input)).resolves.toEqual(
+			[],
+		);
+	});
+
 	it.each(["codex", "claude", "pi", "opencode"] as const)(
 		"finds the original %s stdio Host after rollback",
 		async (provider) => {
