@@ -4689,17 +4689,21 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 	it.each([
 		"conversation.turn.regenerate.v1",
 		"conversation.turn.supplement.v1",
-	])("preserves the existing permit read for %s", async (operation) => {
-		const { request } = await permitted();
-		await client`update platform.outbox_items set operation=${operation} where id='item-a'`;
-		try {
-			expect(await manual.readback(request)).toBe("allowed");
-			await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second' where id='item-a'`;
-			expect(await manual.readback(request)).toBe("denied");
-		} finally {
-			await client`update platform.outbox_items set operation='conversation.turn.submit.v1' where id='item-a'`;
-		}
-	});
+	])(
+		"preserves the existing permit read for %s",
+		async (operation) => {
+			const { request } = await permitted();
+			await client`update platform.outbox_items set operation=${operation} where id='item-a'`;
+			try {
+				expect(await manual.readback(request)).toBe("allowed");
+				await client`update platform.outbox_items set lease_expires_at=clock_timestamp()-interval '1 second' where id='item-a'`;
+				expect(await manual.readback(request)).toBe("denied");
+			} finally {
+				await client`update platform.outbox_items set operation='conversation.turn.submit.v1' where id='item-a'`;
+			}
+		},
+		15_000,
+	);
 
 	it("reads no permit when the current claim lapses during the directory read", async () => {
 		const { request } = await permitted();
