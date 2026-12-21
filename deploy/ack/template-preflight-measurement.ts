@@ -221,6 +221,9 @@ function protectedFailure(log: string, fallback: string) {
 const preparationFailures = new Set([
 	"PREFLIGHT_OUTPUT_NOT_PRIVATE", "PREFLIGHT_OUTPUT_INSIDE_WORKTREE", "PREFLIGHT_CANDIDATE_JOB_DRIFT", "PREFLIGHT_CAPACITY_POLICY_DRIFT",
 	"TEMPLATE_PREPARATION_REJECTED", "RETAINED_CAPACITY_PORT_RANGE_EXHAUSTED", retainedTransportUnsupported,
+	"PREFLIGHT_CAPACITY_DECLARATION_INVALID", "PREFLIGHT_RELEASE_SOURCE_MISMATCH", "PREFLIGHT_INSTALLATION_INVALID",
+	"PREFLIGHT_NAMESPACE_READ_FAILED", "PREFLIGHT_CLUSTER_MISMATCH", "PREFLIGHT_NAMESPACE_MISMATCH",
+	"PREFLIGHT_SOURCE_INVALID", "PREFLIGHT_KUBECONFIG_INVALID", "PREFLIGHT_RELAY_FILE_INVALID", "PREFLIGHT_RETAINED_LAYOUT_DRIFT",
 ]);
 
 function invokeProtected(args: string[], cwd: string, env: NodeJS.ProcessEnv, file: string, start: typeof spawn) {
@@ -237,10 +240,12 @@ function invokeProtected(args: string[], cwd: string, env: NodeJS.ProcessEnv, fi
 
 /** Execute once through the existing protected command. The scheduler owns admission and the protected tool owns recovery. */
 export async function runProductionMeasurement({
-	measurement, jobFile, evidenceDirectory, env, portSlot, app, start = spawn,
+	measurement, jobFile, evidenceDirectory, env, portSlot, app, start = spawn, launchChecks,
 }: {
 	measurement: PreparedMeasurement; jobFile?: string; evidenceDirectory: string; env: NodeJS.ProcessEnv; portSlot?: number;
 	app: JobApp & MeasurementReceiptApp; start?: typeof spawn;
+	/** Revalidate the selected source and target, then confirm local pins in the launch turn. */
+	launchChecks?: { verify(): Promise<void>; confirm(): void };
 }) {
 	const fallback = measurement.mode === "retained" ? unknownFailureCode : unknownReleaseFailureCode;
 	const failed = (code: string, attempts: 0 | 1) => ({ ok: false as const, stopAdmission: true as const, attempts, code });
@@ -272,6 +277,10 @@ export async function runProductionMeasurement({
 			job.worktree === env.AGENT_INFRA_SOURCE_WORKTREE && job.kubeconfig === env.KUBECONFIG &&
 			job.relayKeyFile === env.AGENT_INFRA_RELAY_KEY_FILE, "PREFLIGHT_PROTECTED_APP_DRIFT");
 
+		if (launchChecks) {
+			await launchChecks.verify();
+			launchChecks.confirm();
+		}
 		const request = writePrivate(job.outputDirectory + ".protected-job.json", recomputed ?? { job });
 		const log = job.outputDirectory + ".log";
 		const childEnv: NodeJS.ProcessEnv = { ...env, ACK_SOURCE_SHA: job.sourceCommit, ACK_KUBECONFIG: job.kubeconfig, ACK_NAMESPACE: job.namespace };
