@@ -2378,7 +2378,8 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			and ${installationSessionHolds(current.reference, current.claim, current.preparation)}`;
 		if (nativeClaim) {
 			const native = await tx.execute(sql`
-				select o.payload, allocation.details->'paseoStdioCandidate' as candidate
+				select o.payload, allocation.details->'paseoStdioCandidate' as candidate,
+					floor(extract(epoch from clock_timestamp()) * 1000)::double precision as checked_at_ms
 				from platform.conversation_executions e
 				join platform.outbox_items o on o.id='conversation:native-capability:' || e.execution_id
 					and o.scope_type='conversation' and o.scope_id=e.conversation_id
@@ -2425,6 +2426,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			const binding = PaseoStdioCandidateIdentityV1Schema.safeParse(
 				native[0]?.candidate,
 			);
+			const checkedAtMs = native[0]?.checked_at_ms;
 			const skill = exactPayload(
 				native[0]?.payload,
 				"conversation.native-capability.invoke.v1",
@@ -2432,6 +2434,8 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			return native.length === 1 &&
 				binding.success &&
 				binding.data.sourceCommit &&
+				typeof checkedAtMs === "number" &&
+				binding.data.validUntil > checkedAtMs &&
 				skill?.capabilityKind === "skill" &&
 				skill.attachments === undefined
 				? "allowed"

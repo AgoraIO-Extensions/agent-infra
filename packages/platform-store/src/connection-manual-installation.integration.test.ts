@@ -4551,12 +4551,18 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 			}
 		}
 
+		async function readPermitAndDelivery(executionId: string) {
+			return {
+				permits:
+					await client`select * from platform.connection_manual_install_permits`,
+				deliveries:
+					await client`select * from platform.outbox_items where payload->>'executionId'=${executionId}`,
+			};
+		}
+
 		it("reads the same committed permit twice from a newly dispatched fixed Skill", async () => {
 			const { plan, request } = await dispatchNative();
-			const [permit] =
-				await client`select * from platform.connection_manual_install_permits where id=${request.permit.id}`;
-			const [delivery] =
-				await client`select * from platform.outbox_items where id=${plan.outbox.id}`;
+			const before = await readPermitAndDelivery(plan.executionId);
 			expect(await manual.readback(request)).toBe("allowed");
 			expect(
 				await manual.readback({
@@ -4564,13 +4570,44 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 					nonce: randomBytes(32).toString("base64url"),
 				}),
 			).toBe("allowed");
-			expect(
-				await client`select * from platform.connection_manual_install_permits`,
-			).toEqual([permit]);
-			expect(
-				await client`select * from platform.outbox_items where payload->>'executionId'=${plan.executionId}`,
-			).toEqual([delivery]);
+			expect(await readPermitAndDelivery(plan.executionId)).toEqual(before);
 		});
+
+		it.each(["before readback", "during directory lookup"] as const)(
+			"denies a fixed Skill when its deployment candidate expires %s",
+			async (when) => {
+				const { plan, request } = await dispatchNative();
+				expect(await manual.readback(request)).toBe("allowed");
+				const before = await readPermitAndDelivery(plan.executionId);
+				const offsetMs = when === "before readback" ? -1_000 : 3_000;
+				const [candidate] = await client<{ valid_until: string }[]>`
+					update platform.conversation_audit_events
+					set details=jsonb_set(details,'{paseoStdioCandidate,validUntil}',
+						to_jsonb(floor(extract(epoch from clock_timestamp())*1000)::bigint + ${offsetMs}::bigint))
+					where conversation_id=${plan.conversationId} and trace_id='native-fixture'
+					returning details #>> '{paseoStdioCandidate,validUntil}' as valid_until
+				`;
+				if (!candidate) throw new Error("Expected deployment candidate");
+				if (when === "during directory lookup") {
+					const cutoff = candidate.valid_until;
+					const resolveUser = async () => {
+						beforeResolveUser = undefined;
+						const [state] = await client`
+							select clock_timestamp() < to_timestamp(${cutoff}::double precision / 1000) as current
+						`;
+						expect(state?.current).toBe(true);
+						await client`select pg_sleep_until(to_timestamp(${cutoff}::double precision / 1000))`;
+					};
+					const lookup = vi.fn(resolveUser);
+					beforeResolveUser = lookup;
+					expect(await manual.readback(request)).toBe("denied");
+					expect(lookup).toHaveBeenCalledOnce();
+				} else {
+					expect(await manual.readback(request)).toBe("denied");
+				}
+				expect(await readPermitAndDelivery(plan.executionId)).toEqual(before);
+			},
+		);
 
 		it("denies a delivery carrying only the native operation name", async () => {
 			const { request } = await permitted();
@@ -4652,13 +4689,10 @@ describe("manual Owner EP-1060 install Store (§13.5.5–§13.5.7)", () => {
 						where conversation_id=${plan.conversationId}`;
 					break;
 			}
-			const [delivery] =
-				await client`select * from platform.outbox_items where id=${plan.outbox.id}`;
+			const before = await readPermitAndDelivery(plan.executionId);
 			expect(await manual.readback(request)).toBe("denied");
-			expect(await permitCount(request.authorizationId)).toBe(1);
-			expect(
-				await client`select * from platform.outbox_items where payload->>'executionId'=${plan.executionId}`,
-			).toEqual([delivery]);
+			expect(before.permits).toHaveLength(1);
+			expect(await readPermitAndDelivery(plan.executionId)).toEqual(before);
 		});
 
 		it("denies the old claim if its owner changes during directory lookup", async () => {
