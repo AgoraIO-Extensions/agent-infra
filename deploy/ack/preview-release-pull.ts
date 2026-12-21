@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { PreviewSlot } from "./preview-slot.ts";
 
-const prefixPattern = /^[a-z0-9.-]+(?::[0-9]+)?(?:\/[a-z0-9._-]+)+$/u;
+import { isImageRepositoryPrefix } from "./production-image-markers.ts";
 const safeName = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
 type PullLane = {
 	images?: { pullPrefix?: string; releasePullPrefix?: string; pullSecret?: string; retainedTemplateReleases?: unknown[]; requiredRetainedTemplateBindings?: unknown };
@@ -15,7 +15,7 @@ export function previewReleasePullContext<Lane extends PullLane>(lane: Lane, sel
 	const base = lane.images?.pullPrefix;
 	const repositories: unknown = lane.standardTemplateRegistry?.repositories;
 	const invalidRegistry = "PREVIEW_RENDER_REGISTRY_INVALID";
-	assert(typeof base === "string" && prefixPattern.test(base) && !base.includes("/preview/") &&
+	assert(isImageRepositoryPrefix(base) && !base.includes("/preview/") &&
 		base !== publishedPrefix && typeof lane.images?.pullSecret === "string" && safeName.test(lane.images.pullSecret) &&
 		(!scope || lane.images.releasePullPrefix === base + scope), invalidRegistry);
 	const prefix = scope ? lane.images.releasePullPrefix! : base;

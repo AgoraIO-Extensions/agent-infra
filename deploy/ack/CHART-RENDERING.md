@@ -72,20 +72,24 @@ run、attempt、来源和镜像清单、发布仓库前缀、所选 App 的 Work
 
 - `deploymentRelease()` 返回原回执的完整对象，包括未参与渲染的历史元数据。
 - `environmentLane()` 返回该环境的 lane，回执只覆盖 source，专仓预览还投影本槽 Registry
-  前缀与标准模板仓库。保留 namespace、集群 UID 和其余环境字段，专仓不允许留存绑定。
+  前缀与标准模板仓库。历史预览 lane 同样校验共享或所选槽位的专仓路径。保留 namespace、
+  集群 UID 和其余环境字段，专仓不允许留存绑定。
 - `releaseManifest("templates-amd64")` 返回发布清单原对象，校验 App 提交、平台、应有模板及
-  镜像仓库和 digest。历史路径从同一 checkout 的 `releases/` 读取。
+  镜像仓库和 digest。预览原件还按已安装发布契约完整核对十个镜像，包括 custom-agent-base。
+  历史路径从同一 checkout 的 `releases/` 读取。
 - `deploymentTools()` 返回 `{ worktree, toolsSha }`。生产及 p2–p5 取选定 App 工作树；
   p1 继续核对受保护 main 派单、工作树、版本及 chart。生产调用方另用
   `resolveProductionPreflightSource` 验证派单执行器身份。
 - `imageConfigurationDirectory()` 和 `imageConfigurationModule(role)` 复用生产兼容层，
-  并沿用预览的发布 digest、Registry 与路径标记投影；模块只按文本读取。
+  并沿用预览的发布 digest、Registry 与路径标记投影；模块只按文本读取。配置文件的真实路径
+  必须在所选环境内，版本目录和绑定文件必须属于所选 App，允许同一范围内的历史文件别名。
 
 同一个调用过程保留此对象，并在执行及读回前调用 `confirm()`。该方法复查发布和 lane 原件的
 身份及字节、已读取的清单与配置、已选工具工作树与版本。源或目标无效返回
 `DEPLOY_RELEASE_INVALID`，发生输入漂移返回 `DEPLOY_RELEASE_INPUT_CHANGED`；镜像清单沿用
 渲染器的 `CACHE_RELEASE_SOURCE_MISMATCH`、`CACHE_RELEASE_INCOMPLETE`、
-`CACHE_RELEASE_DIGEST_INVALID`、`IMAGE_REPOSITORY_NOT_PUBLISHED`。专仓错误为
+`CACHE_RELEASE_DIGEST_INVALID`、`IMAGE_REPOSITORY_NOT_PUBLISHED`。预览清单错误为
+`PREVIEW_INSTALLED_RELEASE_INVALID`，专仓错误为
 `PREVIEW_RENDER_REGISTRY_INVALID`，工作树错误沿用预检来源错误。
 
 预检缓存、生产预检 inputs、预检 verify、生产 Registry 准入的正式接线由 #5069 负责。

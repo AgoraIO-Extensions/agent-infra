@@ -8,6 +8,8 @@ import {
 	productionPublicationWorkerValues, renderProductionEvaluationStorage, requireProductionEvaluationEnvironmentValues,
 } from "./production-evaluation-input.ts";
 
+import { isImageRepositoryPrefix } from "./production-image-markers.ts";
+
 type Image = { repository: string; digest: string };
 type Release = {
 	source: { repository: string; sha: string; releaseRun: number; attempt: number };
@@ -42,7 +44,6 @@ const templateIds = ["codex", "claude", "opencode", "pi"];
 const roles = ["api", "worker"] as const;
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const commitPattern = /^[a-f0-9]{40}$/u;
-const prefixPattern = /^[a-z0-9.-]+(?::[0-9]+)?(?:\/[a-z0-9._-]+)+$/u;
 const validationFiles = {
 	api: templateIds.map(id => `template-validation-${id}.json`),
 	worker: ["execution-capacity-profiles.json"],
@@ -132,8 +133,8 @@ function selectedImages(lane: Lane, release: Release, publishedPrefix: string) {
 		!Number.isSafeInteger(source.attempt) || source.attempt < 1)
 		throw new Error("DEPLOY_RELEASE_INVALID");
 	const pullPrefix = lane.images?.pullPrefix;
-	if (!prefixPattern.test(publishedPrefix) || (pullPrefix !== undefined &&
-		(typeof pullPrefix !== "string" || !prefixPattern.test(pullPrefix) || pullPrefix === publishedPrefix || !lane.images?.pullSecret)))
+	if (!isImageRepositoryPrefix(publishedPrefix) || (pullPrefix !== undefined &&
+		(!isImageRepositoryPrefix(pullPrefix) || pullPrefix === publishedPrefix || !lane.images?.pullSecret)))
 		throw new Error("IMAGE_PULL_PREFIX_INVALID");
 	const read = (name: keyof typeof requiredPublishedImages) => {
 		const manifest = validatePublishedManifest(release.manifests?.[name], source.sha, requiredPublishedImages[name],

@@ -8,6 +8,7 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -93,6 +94,10 @@ function fixture(t, environment = "prod") {
 	if (environment !== "prod") {
 		release.source.previewSlot = environment;
 		release.source.branchSha256 = "c".repeat(64);
+		release.manifests["runtime-host"].images.customBase = {
+			repository: `${publishedPrefix}/custom-agent-base`,
+			digest: digest("5"),
+		};
 	}
 	save(laneFile, lane);
 	save(releaseFile, release);
@@ -419,4 +424,129 @@ test("production reads the registered release module and detects a changed bindi
 	);
 	f.save(join(directory, "image-bindings.json"), pins);
 	assert.throws(() => legacy.confirm(), /DEPLOY_RELEASE_INPUT_CHANGED/);
+});
+
+test("preview rejects a missing or misbound custom base from its ten-image receipt", (t) => {
+	const f = fixture(t, "p2");
+	assert.deepEqual(f.select().deploymentRelease(), f.release);
+	const missing = structuredClone(f.release);
+	delete missing.manifests["runtime-host"].images.customBase;
+	f.save(f.releaseFile, missing);
+	assert.throws(() => f.select(), /PREVIEW_INSTALLED_RELEASE_INVALID/);
+	const wrong = structuredClone(f.release);
+	wrong.manifests["runtime-host"].images.customBase.repository =
+		`${publishedPrefix}/platform-worker`;
+	f.save(f.releaseFile, wrong);
+	assert.throws(() => f.select(), /PREVIEW_INSTALLED_RELEASE_INVALID/);
+});
+
+test("preview configuration aliases cannot cross slots or substitute another lane", (t) => {
+	const f = fixture(t, "p2");
+	const role = join(f.root, ".secrets/p2/config/api/configuration.mjs");
+	const sibling = join(f.root, ".secrets/p3/config/api/configuration.mjs");
+	f.save(sibling, "foreign-slot");
+	mkdirSync(dirname(role), { recursive: true });
+	symlinkSync(sibling, role);
+	assert.throws(
+		() => f.select().imageConfigurationModule("api"),
+		/DEPLOY_RELEASE_INVALID/,
+	);
+	rmSync(role);
+	const alias = join(f.root, ".secrets/p2/config/api/shared.mjs");
+	f.save(alias, "local-slot");
+	symlinkSync("shared.mjs", role);
+	assert.equal(f.select().imageConfigurationModule("api"), "local-slot");
+	const foreignLane = join(f.root, "environments/p3/lane.json");
+	f.save(foreignLane, f.lane);
+	rmSync(f.laneFile);
+	symlinkSync(foreignLane, f.laneFile);
+	assert.throws(() => f.select(), /DEPLOY_RELEASE_INVALID/);
+});
+
+test("selected production configuration files and release directory cannot borrow another version", (t) => {
+	const f = fixture(t);
+	const secrets = join(f.root, ".secrets/prod");
+	const directory = join(secrets, "release-config", source);
+	const foreign = join(secrets, "release-config", "b".repeat(40));
+	const role = join(secrets, "config/worker/configuration.mjs");
+	const marker = "const image='@@IMAGE_CODEX_DIGEST@@';";
+	const pins = { digests: { CODEX: digest("2") }, bindings: { worker: [] } };
+	f.save(role, marker);
+	f.save(join(foreign, "image-bindings.json"), pins);
+	symlinkSync(foreign, directory, "dir");
+	assert.throws(
+		() => f.select().imageConfigurationDirectory(),
+		/DEPLOY_RELEASE_INVALID/,
+	);
+	rmSync(directory);
+	mkdirSync(directory);
+	const binding = join(directory, "image-bindings.json");
+	symlinkSync(join(foreign, "image-bindings.json"), binding);
+	assert.throws(
+		() => f.select().imageConfigurationModule("worker"),
+		/DEPLOY_RELEASE_INVALID/,
+	);
+	rmSync(binding);
+	f.save(join(directory, "local.json"), {
+		...pins,
+		digests: { CODEX: digest("1") },
+	});
+	symlinkSync("local.json", binding);
+	assert.equal(
+		f.select().imageConfigurationModule("worker"),
+		marker.replace("@@IMAGE_CODEX_DIGEST@@", digest("1")),
+	);
+	rmSync(role);
+	f.save(join(foreign, "configuration.mjs"), "foreign-version");
+	symlinkSync(join(foreign, "configuration.mjs"), role);
+	assert.throws(
+		() => f.select().imageConfigurationModule("worker"),
+		/DEPLOY_RELEASE_INVALID/,
+	);
+});
+
+test("historical preview lane validates the shared pull path and scoped retention constraints", (t) => {
+	const f = fixture(t, "p1");
+	delete f.env.AGENT_INFRA_RELEASE_FILE;
+	f.save(join(f.root, "releases/templates-amd64.json"), {
+		...f.release.manifests["templates-amd64"],
+		commitSha: f.lane.source.sha,
+	});
+	assert.equal(
+		f.select({ allowLegacy: true }).environmentLane().images.pullPrefix,
+		pullPrefix,
+	);
+	f.save(f.laneFile, {
+		...f.lane,
+		images: { ...f.lane.images, pullPrefix: `${pullPrefix}/preview/p3` },
+	});
+	assert.throws(
+		() => f.select({ allowLegacy: true }),
+		/PREVIEW_RENDER_REGISTRY_INVALID/,
+	);
+	const scoped = { ...f.lane, source: { ...f.lane.source, previewSlot: "p1" } };
+	f.save(f.laneFile, scoped);
+	assert.equal(
+		f.select({ allowLegacy: true }).environmentLane().images.pullPrefix,
+		f.lane.images.releasePullPrefix,
+	);
+	f.save(f.laneFile, {
+		...scoped,
+		images: { ...scoped.images, requiredRetainedTemplateBindings: [] },
+	});
+	assert.throws(
+		() => f.select({ allowLegacy: true }),
+		/PREVIEW_RENDER_REGISTRY_INVALID/,
+	);
+});
+
+test("the configuration directory selection rejects a foreign slot even without a release directory", (t) => {
+	const f = fixture(t, "p2");
+	const sibling = join(f.root, ".secrets/p3");
+	mkdirSync(sibling, { recursive: true });
+	symlinkSync(sibling, join(f.root, ".secrets/p2"), "dir");
+	assert.throws(
+		() => f.select().imageConfigurationDirectory(),
+		/DEPLOY_RELEASE_INVALID/,
+	);
 });

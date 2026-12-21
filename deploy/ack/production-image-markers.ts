@@ -1,5 +1,10 @@
 import type { ImageDigests } from "./release-image-bindings.ts";
 
+/** A published or internal image repository prefix includes its project path. */
+export function isImageRepositoryPrefix(value: unknown): value is string {
+	return typeof value === "string" && /^[a-z0-9.-]+(?::[0-9]+)?(?:\/[a-z0-9._-]+)+$/u.test(value);
+}
+
 type ImagePins = {
 	registry?: { endpoint?: string; imageReferencePrefix?: string };
 	digests?: Partial<ImageDigests>;
