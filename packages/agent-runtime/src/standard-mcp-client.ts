@@ -69,6 +69,8 @@ export interface StandardMcpClientOptions {
 export interface StandardMcpOperation {
 	/** Return a synchronous guard to run after all installation-read awaits. */
 	assertCurrent(): Promise<() => void>;
+	/** Final caller guard after durable started, immediately before dispatch. */
+	beforeDispatch?(): void;
 	/** Close original model/tool admission synchronously, before queue release. */
 	block(): void;
 	/** Own result persistence and the original ACK before another MCP action. */
@@ -806,6 +808,7 @@ export class StandardMcpClient {
 		await this.assertCurrent();
 		const method = init?.method ?? "GET";
 		let recordStarted: (() => Promise<void>) | undefined;
+		let beforeDispatch: (() => void) | undefined;
 		if (method === "POST") {
 			if (typeof init?.body !== "string") unavailable();
 			const parsed: unknown = JSON.parse(init.body);
@@ -857,6 +860,18 @@ export class StandardMcpClient {
 						...request,
 						startedAt: new Date().toISOString(),
 					});
+				if (active.operation.beforeDispatch)
+					beforeDispatch = () => {
+						if (
+							this.#closed ||
+							this.#abort.signal.aborted ||
+							init?.signal?.aborted ||
+							this.#input.expiresAt <= Date.now()
+						)
+							unavailable();
+						if (active.operation.beforeDispatch?.() !== undefined)
+							unavailable();
+					};
 			} else if (this.#active?.sends || ++this.#discoveryRequests > 16)
 				unavailable();
 		} else if (method !== "GET") unavailable();
@@ -867,6 +882,10 @@ export class StandardMcpClient {
 		// creating the HTTP request. Otherwise a WRITE can reach Connection while
 		// its durable started fact is still pending.
 		await recordStarted?.();
+		if (beforeDispatch) {
+			await this.assertCurrent(init?.signal ?? this.#abort.signal);
+			beforeDispatch();
+		}
 		const pending = fetch(url, {
 			...init,
 			headers,
