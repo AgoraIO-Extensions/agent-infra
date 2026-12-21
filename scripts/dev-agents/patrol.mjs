@@ -49,6 +49,7 @@ import {
 	isCheckPart,
 	mergePrFinding,
 	patrolPrWaits,
+	previewPrFactDelivery,
 	renderPrFinding,
 	withPrFactDelivery,
 } from "./pr-wait.mjs";
@@ -1606,6 +1607,29 @@ export function mergedPullState(scan, diagnosis) {
 // it (`reads`); `kept` lists the `<session>|<key>` of notices written outside
 // deliver() that still hold. A session that cannot read keeps its notices for
 // whoever takes its Issues over.
+function effectiveFinding(finding, original, sentState) {
+	if (!finding) return null;
+	const previous = new Set(String(sentState ?? "").split(","));
+	const parts = finding.prFinding?.parts.filter(
+		(part) => !previous.has(part.kind),
+	);
+	const checkContext =
+		original.prFinding?.parts.some(isCheckPart) ||
+		[...previous].some((kind) => isCheckPart({ kind }));
+	if (parts && checkContext && !parts.length) return null;
+	const waking = parts?.filter(
+		(part) =>
+			part.check ||
+			part.kind.startsWith("checks:") ||
+			part.kind.startsWith("review:"),
+	);
+	return {
+		state: finding.state,
+		wake: waking ? waking.length > 0 : finding.wake === true,
+		...(waking?.length ? { parts: waking.map((part) => part.kind) } : {}),
+	};
+}
+
 export function deliver(
 	{ findings, evaluated, unsettled = [], kept = [], openPulls },
 	{
@@ -1645,8 +1669,16 @@ export function deliver(
 				sent[id] === finding.state
 			)
 				continue;
-			if (dryRun && finding.prFinding && sent[id] === finding.state) continue;
-			notices.push({ session, finding, id });
+			if (dryRun && finding.prFinding) {
+				const effective = previewPrFactDelivery(dir, session, finding);
+				const planned = effectiveFinding(effective, finding, sent[id]);
+				if (!planned || sent[id] === planned.state) continue;
+				notices.push({
+					session,
+					finding: { ...effective, wake: planned.wake },
+					id,
+				});
+			} else notices.push({ session, finding, id });
 		}
 		if (finding.human) {
 			const id = `human|${finding.key}`;
@@ -1748,16 +1780,12 @@ export function deliver(
 	for (const item of notices) {
 		try {
 			const write = (finding) => {
-				if (!finding) return false;
-				const previous = new Set(String(sent[item.id] ?? "").split(","));
-				const parts = finding.prFinding?.parts.filter(
-					(part) => !previous.has(part.kind),
+				const effective = effectiveFinding(
+					finding,
+					item.finding,
+					sent[item.id],
 				);
-				if (
-					finding.prFinding?.parts.some((part) => part.check) &&
-					!parts.length
-				)
-					return false;
+				if (!effective) return false;
 				const notice = addNotice(
 					item.session,
 					{
@@ -1775,11 +1803,12 @@ export function deliver(
 					},
 				);
 				return {
-					state: finding.state,
+					state: effective.state,
+					wake: effective.wake,
 					trigger: {
 						key: notice.key,
 						revision: notice.revision,
-						...(parts?.length ? { parts: parts.map((part) => part.kind) } : {}),
+						...(effective.parts ? { parts: effective.parts } : {}),
 					},
 				};
 			};
@@ -1788,10 +1817,15 @@ export function deliver(
 				: write(item.finding);
 			if (written) {
 				sent[item.id] = written.state;
+				const planned = result.notices.find(
+					({ session, key }) =>
+						session === item.session && key === item.finding.key,
+				);
+				if (planned && !written.wake) delete planned.wake;
 				result.written.push({
 					session: item.session,
 					key: item.finding.key,
-					wake: item.finding.wake === true,
+					wake: written.wake,
 					trigger: written.trigger,
 				});
 			} else
@@ -4236,21 +4270,18 @@ export async function patrol({
 		// run lists the Codex owners it would wake: live, not in a turn and with
 		// no wake-up already in the queue.
 		if (wakeSessions && !dryRun) {
-			for (const [session, triggers] of toWake) wakeUp(session, triggers);
 			for (const session of reminderSessions)
 				if (
-					!toWake.has(session) &&
 					stopped(session) &&
 					peekNotices(session, { dir, now }).some(
 						(notice) => notice.state === "event-reminder",
 					)
 				)
-					wakeUp(
-						session,
-						reminders
-							.filter((item) => item.session === session)
-							.map(({ key }) => ({ key })),
-					);
+					for (const reminder of reminders.filter(
+						(item) => item.session === session,
+					))
+						addWake(session, { key: reminder.key });
+			for (const [session, triggers] of toWake) wakeUp(session, triggers);
 		}
 		if (wakeSessions && dryRun)
 			for (const { session, wake: wakes } of notices)

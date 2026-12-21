@@ -123,7 +123,7 @@ node scripts/dev-agents/pr-wait.mjs 42 43 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 确认命令回读当前认领、PR 主 Issue 和完整 head、原生工作流、run ID、attempt、终态结果。
 PR Gates 和旧式自动评审的 PR 关联字段可能随推送变化；确认要求运行自身的固定 head 证据，新式自动评审也可使用运行标题中的完整 head。
 评论触发的 PR-Agent 运行需要已核对的 `comment:ID` 绑定；先登记 run 时要补核评论。已核对请求的同一 run 有新 attempt 时，
-以指定 `run:ID:attempt` 确认；按评论确认时选择已登记并核实的最高 attempt，原尝试凭据继续独立有效。尚未绑定、旧显示名称缺少评论 ID、结果不符或身份不足时保留待核实事项。
+以指定 `run:ID:attempt` 确认；同一评论存在多个已核实尝试时要求显式指定 run 和 attempt。已开始更高 attempt 时，指定旧 attempt 的确认使用该尝试的原生记录，原尝试凭据继续独立有效。尚未绑定、旧显示名称缺少评论 ID、结果不符或身份不足时保留待核实事项。
 原生 CI 和可绑定到同一 PR head 的 PR Gates（`gate`）结果还核对该 attempt 的原生 job，普通必需检查只在工作流、run、attempt、
 check run ID 和结果均匹配时消除对应通知。确认后返回 `handled` 及匹配身份，记录跟随当前本地与 GitHub 认领期；其他 run、attempt、
 结果、取消、独立检查、其他评审动作及 head 失效都继续按自身证据处理。

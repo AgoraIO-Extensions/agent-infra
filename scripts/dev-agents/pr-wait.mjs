@@ -573,6 +573,7 @@ function handledCheck(state, scope, check) {
 				fact.attempt === check.attempt &&
 				workflowId === check.workflowId &&
 				fact.conclusion === check.conclusion &&
+				Array.isArray(jobs) &&
 				jobs.some(
 					(job) =>
 						job.checkId === check.checkId &&
@@ -605,6 +606,19 @@ function withoutHandled(state, notice, claim) {
 	return parts.length === structured.parts.length
 		? notice
 		: renderPrFinding(notice, parts);
+}
+
+export function previewPrFactDelivery(dir, session, finding) {
+	const scope = finding.prFinding.scope;
+	if (!scope.issue || !scope.stamp) return finding;
+	const claim = owner(scope.issue, { dir });
+	if (claim?.session !== session || ownershipStamp(claim) !== scope.stamp)
+		return null;
+	return withoutHandled(readState(dir), finding, {
+		...claim,
+		issue: scope.issue,
+		claimPeriod: scope.claimPeriod,
+	});
 }
 
 export function withPrFactDelivery(dir, session, finding, write) {
@@ -705,11 +719,26 @@ function commentAttempt(state, target, stamp, row) {
 			candidate.binding?.runId === row.binding.runId &&
 			candidate.binding.attempt === candidate.observation.attempt,
 	);
-	return candidates.reduce(
-		(latest, candidate) =>
-			candidate.binding.attempt > latest.attempt ? candidate.binding : latest,
-		row.binding,
-	);
+	const attempts = new Set([
+		row.binding.attempt,
+		...candidates.map((candidate) => candidate.binding.attempt),
+	]);
+	for (const { fact } of Object.values(state.handled ?? {}))
+		if (
+			fact.issue === target.issue &&
+			fact.pr === target.pr &&
+			fact.head === target.head &&
+			fact.workflow === target.workflow &&
+			fact.stamp === stamp &&
+			fact.request === target.request &&
+			fact.runId === row.binding.runId
+		)
+			attempts.add(fact.attempt);
+	if (attempts.size > 1)
+		throw new Error(
+			"评论请求存在多个尝试，请用 run:ID:attempt 明确指定已处理的尝试",
+		);
+	return row.binding;
 }
 
 async function acknowledge(
@@ -736,9 +765,18 @@ async function acknowledge(
 		? target
 		: commentAttempt(stateBefore, target, stamp, row);
 	if (!binding?.runId) throw new Error("评论请求尚无已绑定的运行");
-	const run = await get(`${API}/actions/runs/${binding.runId}`, {
+	let run = await get(`${API}/actions/runs/${binding.runId}`, {
 		fresh: true,
 	});
+	if (
+		target.runId &&
+		run?.id === binding.runId &&
+		run.run_attempt > binding.attempt
+	)
+		run = await get(
+			`${API}/actions/runs/${binding.runId}/attempts/${binding.attempt}`,
+			{ fresh: true },
+		);
 	if (run?.unavailable)
 		throw new Error(`GitHub 读取已停止：${run.githubError}`);
 	const observed = observation(run, target, binding);
@@ -862,10 +900,9 @@ async function acknowledge(
 			)
 				throw new Error("原生 workflow 身份不匹配");
 			const verifiedJobs = new Map(
-				[...(previous?.jobs ?? []), ...jobs].map((job) => [
-					`${job.checkId}/${job.conclusion}`,
-					job,
-				]),
+				[...(Array.isArray(previous?.jobs) ? previous.jobs : []), ...jobs].map(
+					(job) => [`${job.checkId}/${job.conclusion}`, job],
+				),
 			);
 			state.handled[id] = {
 				fact,

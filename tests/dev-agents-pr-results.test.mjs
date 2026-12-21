@@ -5,13 +5,19 @@ import { join } from "node:path";
 import test from "node:test";
 import { issueClaims } from "../scripts/dev-agents/patrol.mjs";
 import { main as wait } from "../scripts/dev-agents/pr-wait.mjs";
-import { addNotice, renewLease } from "../scripts/dev-agents/state.mjs";
+import {
+	addNotice,
+	consumeWake,
+	openBlocker,
+	renewLease,
+} from "../scripts/dev-agents/state.mjs";
 import {
 	agentPull,
 	harness,
 	issue,
 	OTHER,
 	OWNER,
+	openPull,
 } from "./dev-agents-patrol-harness.mjs";
 
 const HEAD = "a".repeat(40);
@@ -662,7 +668,10 @@ test("run-first comment binding and comment reruns can confirm either explicit a
 	assert.equal((await on(["--handled", "failure"], "run:190:1")).attempt, 1);
 	native.run_attempt = 2;
 	await on([], "run:190:2");
-	assert.equal((await on(["--handled", "failure"], "comment:777")).attempt, 2);
+	await assert.rejects(
+		on(["--handled", "failure"], "comment:777"),
+		/run:ID:attempt/,
+	);
 	assert.equal((await on(["--handled", "failure"], "run:190:2")).attempt, 2);
 	assert.equal((await on([], "run:190:1")).attempt, 1);
 	assert.equal((await on([], "run:190:2")).attempt, 2);
@@ -730,36 +739,9 @@ for (const scenario of ["old-other", "new-independent", "old-same-pr"]) {
 			native.conclusion = "cancelled";
 			pull.checkResults = [check({ checkId: 1003 })];
 		}
-		const proof = issueClaims(new Map([[42, world.issues[42]]])).get(42);
-		const job = {
-			check_run_url: `${API}/check-runs/${pull.checkResults[0].checkId}`,
-			run_id: native.id,
-			run_attempt: native.run_attempt,
-			status: "completed",
-			conclusion: native.conclusion,
-			name: "PR Gate",
-		};
-		const script = `import { main } from "./scripts/dev-agents/pr-wait.mjs";\nawait main([42,43,${JSON.stringify(HEAD)},"ci",${JSON.stringify(`run:${native.id}:${native.run_attempt}`)},"--handled",${JSON.stringify(native.conclusion)}], {dir: ${JSON.stringify(h.dir)}, session: ${JSON.stringify(OWNER)},\nreadClaim: async()=>(${JSON.stringify(proof)}), read: async(path)=> {\nif(path.endsWith("/actions/runs/123")) return ${JSON.stringify(native)};\nif(path.includes("/attempts/${native.run_attempt}/jobs")) return {total_count:1,jobs:[${JSON.stringify(job)}]};\nif(path.endsWith("/pulls/43")) return {number:43,state:"open",body:"Refs #42",head:{sha:${JSON.stringify(HEAD)}}};\nthrow Error("unexpected read");}});`;
-		let confirmed = false;
-		h.codex.inTurn = () => {
-			if (
-				!confirmed &&
-				h
-					.notices(OWNER)
-					.some((notice) =>
-						notice.text.includes(`attempt ${native.run_attempt}`),
-					)
-			) {
-				confirmed = true;
-				execFileSync(process.execPath, ["--input-type=module", "-e", script], {
-					env: h.env,
-					encoding: "utf8",
-				});
-			}
-			return false;
-		};
+		const confirmed = confirmBeforeWake(h, native, pull, world);
 		await h.round(at(BASE + 1000));
-		assert.ok(confirmed);
+		assert.ok(confirmed());
 		const text = h
 			.notices(OWNER)
 			.map((notice) => notice.text)
@@ -774,3 +756,190 @@ for (const scenario of ["old-other", "new-independent", "old-same-pr"]) {
 		assert.equal(h.wakes(OWNER).length, scenario === "new-independent" ? 1 : 0);
 	});
 }
+
+function confirmBeforeWake(h, native, pull, world) {
+	const proof = issueClaims(new Map([[42, world.issues[42]]])).get(42);
+	const job = {
+		check_run_url: `${API}/check-runs/${pull.checkResults[0].checkId}`,
+		run_id: native.id,
+		run_attempt: native.run_attempt,
+		status: "completed",
+		conclusion: native.conclusion,
+		name: "PR Gate",
+	};
+	const script = `import { main } from "./scripts/dev-agents/pr-wait.mjs";\nawait main([42,43,${JSON.stringify(HEAD)},"ci",${JSON.stringify(`run:${native.id}:${native.run_attempt}`)},"--handled",${JSON.stringify(native.conclusion)}], {dir: ${JSON.stringify(h.dir)}, session: ${JSON.stringify(OWNER)},\nreadClaim: async()=>(${JSON.stringify(proof)}), read: async(path)=> {\nif(path.endsWith("/actions/runs/123")) return ${JSON.stringify(native)};\nif(path.includes("/attempts/${native.run_attempt}/jobs")) return {total_count:1,jobs:[${JSON.stringify(job)}]};\nif(path.endsWith("/pulls/43")) return {number:43,state:"open",body:"Refs #42",head:{sha:${JSON.stringify(HEAD)}}};\nthrow Error("unexpected read");}});`;
+	let confirmed = false;
+	h.codex.inTurn = () => {
+		if (
+			!confirmed &&
+			h
+				.notices(OWNER)
+				.some((notice) => notice.text.includes(`attempt ${native.run_attempt}`))
+		) {
+			confirmed = true;
+			execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+				env: h.env,
+				encoding: "utf8",
+			});
+		}
+		return false;
+	};
+	return () => confirmed;
+}
+
+for (const blocker of [false, true]) {
+	test(`handled check replay does not resend an already-read branch conflict ${blocker ? "with" : "without"} a PR blocker`, async (t) => {
+		const { h, world, pull, native, call, check } = fixture(t);
+		pull.mergeable = "CONFLICTING";
+		pull.mergeStateStatus = "DIRTY";
+		const details = () => {
+			const detail = openPull(43, {
+				mergeable: "CONFLICTING",
+				mergeStateStatus: "DIRTY",
+			});
+			detail.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.nodes =
+				[
+					{
+						__typename: "CheckRun",
+						id: `check-${native.run_attempt}`,
+						databaseId: pull.checkResults[0].checkId,
+						name: "PR Gate",
+						status: "COMPLETED",
+						conclusion: native.conclusion.toUpperCase(),
+						completedAt: pull.checksFinishedAt,
+						checkSuite: {
+							workflowRun: {
+								databaseId: native.id,
+								runAttempt: native.run_attempt,
+								workflow: {
+									id: "W",
+									databaseId: native.workflow_id,
+									name: "CI",
+								},
+							},
+						},
+					},
+				];
+			return detail;
+		};
+		if (blocker) {
+			h.stateAt(
+				at(BASE),
+				"blocker",
+				"open",
+				"pr-43",
+				"--agent",
+				"main",
+				"--issue",
+				"42",
+			);
+			world.prs = { 43: details() };
+		}
+		await h.round(at(BASE + 1000));
+		assert.match(h.notices(OWNER)[0].text, /冲突/);
+		await call(["--handled", "failure"]);
+		const [conflict] = h.read(OWNER, at(BASE + 2000));
+		assert.match(conflict.text, /冲突/);
+		assert.doesNotMatch(conflict.text, /PR Gate/);
+		h.codex.queued.length = 0;
+		for (const minutes of [10, 26, 29]) {
+			await h.round(at(BASE + minutes * 60_000));
+			assert.deepEqual(h.notices(OWNER), []);
+			assert.equal(h.wakes(OWNER).length, 0);
+		}
+		native.run_attempt = 2;
+		native.conclusion = "cancelled";
+		pull.checkResults = [check({ checkId: 1002 })];
+		pull.checksFinishedAt = at(BASE + 30 * 60_000).toISOString();
+		if (blocker) world.prs[43] = details();
+		await h.round(at(BASE + 31 * 60_000));
+		assert.match(h.notices(OWNER)[0].text, /cancelled.*attempt 2/);
+		assert.equal(h.wakes(OWNER).length, 1);
+	});
+}
+
+for (const jobs of [undefined, { invalid: true }]) {
+	test(`a receipt with ${jobs ? "non-array" : "missing"} jobs retains the ordinary check without errors`, async (t) => {
+		const { h, call } = fixture(t);
+		await call(["--handled", "failure"]);
+		const path = join(h.dir, "pr-waits.json");
+		const state = JSON.parse(readFileSync(path, "utf8"));
+		Object.values(state.handled)[0].jobs = jobs;
+		writeFileSync(path, JSON.stringify(state));
+		const report = await h.round(at(BASE + 1000));
+		assert.deepEqual(report.delivery.errors, []);
+		assert.match(h.notices(OWNER)[0].text, /PR Gate/);
+		assert.equal(h.wakes(OWNER).length, 1);
+	});
+}
+
+test("comment acknowledgement cannot silently choose a higher known attempt", async (t) => {
+	const { h, call, native, get, pull } = fixture(t);
+	const comment = {
+		id: 777,
+		issue_url: `${API}/issues/43`,
+		body: "/review",
+		author_association: "MEMBER",
+		user: { type: "User" },
+		created_at: at(BASE).toISOString(),
+	};
+	Object.assign(native, {
+		id: 190,
+		path: ".github/workflows/pr-agent-review.yml",
+		event: "issue_comment",
+		head_sha: "b".repeat(40),
+		display_title: "PR #43 | pr-agent-review | created | comment:777",
+	});
+	const first = { ...native };
+	const read = async (path, flags) => {
+		if (path.endsWith("/issues/comments/777")) return comment;
+		if (path.includes("/workflows/"))
+			return { total_count: 1, workflow_runs: [native] };
+		if (path.endsWith("/actions/runs/190/attempts/1")) return first;
+		return get(path, flags);
+	};
+	const on = (flags, selection) => call(flags, { read }, selection, "review");
+	await on([], "comment:777");
+	native.run_attempt = 2;
+	await on([], "run:190:2");
+	assert.equal((await on([], "comment:777")).attempt, 1);
+	await assert.rejects(
+		on(["--handled", "failure"], "comment:777"),
+		/run:ID:attempt/,
+	);
+	pull.requiredChecks = "pending";
+	await h.round(at(BASE + 1000));
+	assert.equal(h.notices(OWNER).length, 2);
+	assert.equal((await on(["--handled", "failure"], "run:190:1")).attempt, 1);
+	const [remaining] = h.notices(OWNER);
+	assert.match(remaining.text, /attempt 2/);
+	assert.equal((await on(["--handled", "failure"], "run:190:2")).attempt, 2);
+	assert.deepEqual(h.notices(OWNER), []);
+});
+
+test("a still-due event reminder wakes once even when this round's PR trigger is confirmed", async (t) => {
+	const { h, native, world, pull } = fixture(t);
+	world.pulls = [];
+	openBlocker("synthetic-event", {
+		agent: "main",
+		issue: 42,
+		wait: "event",
+		conclusion: "等待样本",
+		checkAt: at(BASE).toISOString(),
+		dir: h.dir,
+		now: at(BASE),
+	});
+	await h.round(at(BASE + 1000));
+	const { message } = h.codex.queued.shift();
+	assert.ok(
+		consumeWake(OWNER, message, { dir: h.dir, now: at(BASE + 6 * 60_000) }),
+	);
+	assert.equal(h.read(OWNER, at(BASE + 6 * 60_000)).length, 1);
+	world.pulls = [pull];
+	const confirmed = confirmBeforeWake(h, native, pull, world);
+	await h.round(at(BASE + 36 * 60_000));
+	assert.ok(confirmed());
+	assert.equal(h.notices(OWNER).length, 1);
+	assert.equal(h.notices(OWNER)[0].state, "event-reminder");
+	assert.equal(h.wakes(OWNER).length, 1);
+});
