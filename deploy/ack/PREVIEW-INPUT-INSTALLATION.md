@@ -153,6 +153,29 @@ Session ECI、网络证据和业务材料。迁移的离线验证覆盖计划、
 p2 或 p3 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入口](PREVIEW-SESSION-ECI.md#p2-与-p3-agent-workload-eci)
 供应该槽位的验证策略和绑定。所选槽位的 writer 沿用现有具名读取规则。
 
+## p3 输入来源只读核对
+
+原发布方从受保护 `main` 手动运行 `Deploy preview`，选择 `p3` 和 `check-input-source`。
+填写按普通准备流程准入的公有仓库分支和完整 `source_sha`，保持 `replace` 与 `check_access` 为 false，其他选项留空。
+本次派单进入原 p3 队列，来源验证与私有引用读取都绑定到本次派单的执行器和首次 attempt；重跑会拒绝。
+
+原发布 runner 在 `preview-inputs` 环境中具名读取 `p3-input-source`，用该来源的 SSH 身份和主机记录查询一次
+`refs/heads/main`。成功只记录 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、run 和 attempt。
+所有结果均跳过归档、目标 Secret 读取、输入投递、镜像和 Apply，也不生成部署制品或回执。成功只证明本次主线引用读取，
+不会更新以前的准备结果或通过正式发布门禁。引用请求沿用 120 秒执行预算，凭据文件随临时目录清理。
+
+核对与 p3 `prepare-namespace` 共用以下 Git 分类。日志中的 `read=check`、`read=initial`、`read=pre_patch`
+分别表示只读核对、准备初读、准备 patch 前的复核。旧运行缺少这个字段时，无法区分初读与提交前复核。
+
+| 原因 | 排查方向 |
+| --- | --- |
+| `PRIVATE_MAIN_READ_TIMEOUT` | Git 执行预算耗尽。由原发布方检查对应 attempt 的 runner，耗时本身不能确定连接或授权原因。 |
+| `PRIVATE_MAIN_CONNECTION_FAILED` | 确认原 runner 到已登记目标的名称解析和路由。 |
+| `PRIVATE_MAIN_HOST_VERIFICATION_FAILED` | 核对已登记的主机记录与仓库提供方的可信记录。 |
+| `PRIVATE_MAIN_ACCESS_DENIED` | 核对原部署身份在该私有仓库的读取授权。 |
+| `PRIVATE_MAIN_REF_MISSING` / `PRIVATE_MAIN_REF_INVALID` | 由仓库维护方确认主线分支存在并返回单条有效引用。 |
+| `PRIVATE_MAIN_READ_UNKNOWN` | 记录 run、attempt 和查询阶段。现有证据无法判断具体原因。 |
+
 ## 空历史失败首装恢复
 
 原槽位已 `ready`，唯一失败首装的 Helm 历史已按获准流程处置，状态 Secret 仍为 `changing` 且 `freshDestroy=false` 时，

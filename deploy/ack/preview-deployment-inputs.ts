@@ -20,6 +20,7 @@ import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonl
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
+import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -32,6 +33,7 @@ function check(value: unknown): asserts value {
 }
 
 type PreviewInputStage = "identity" | "input" | "private_git" | "binding" | "source" | "target" | "write" | "readback";
+type PrivateMainRead = "check" | "initial" | "pre_patch";
 type PreviewInputReason =
 	| "KUBECONFIG_PREPARATION_FAILED"
 	| "OIDC_CREDENTIAL_TIMEOUT"
@@ -41,7 +43,14 @@ type PreviewInputReason =
 	| "KUBERNETES_INPUT_READ_FAILED"
 	| "KUBERNETES_INPUT_INVALID"
 	| "PRIVATE_MAIN_READ_FAILED"
+	| "PRIVATE_MAIN_READ_TIMEOUT"
+	| "PRIVATE_MAIN_CONNECTION_FAILED"
+	| "PRIVATE_MAIN_HOST_VERIFICATION_FAILED"
+	| "PRIVATE_MAIN_ACCESS_DENIED"
+	| "PRIVATE_MAIN_REF_MISSING"
+	| "PRIVATE_MAIN_READ_UNKNOWN"
 	| "PRIVATE_MAIN_REF_INVALID"
+	| "PREVIEW_INPUT_SOURCE_CHECK_DISPATCH_INVALID"
 	| "PRIVATE_HISTORY_CHECK_FAILED"
 	| "PREVIEW_PRIVATE_MAIN_MOVED"
 	| "PRIVATE_ARCHIVE_READ_FAILED"
@@ -62,12 +71,14 @@ export class PreviewInputFailure extends Error {
 	readonly stage: PreviewInputStage;
 	readonly reason: PreviewInputReason;
 	readonly outcome: "unknown" | undefined;
+	readonly read: PrivateMainRead | undefined;
 
-	constructor(stage: PreviewInputStage, reason: PreviewInputReason, outcome?: "unknown") {
+	constructor(stage: PreviewInputStage, reason: PreviewInputReason, outcome?: "unknown", read?: PrivateMainRead) {
 		super(reason);
 		this.stage = stage;
 		this.reason = reason;
 		this.outcome = outcome;
+		this.read = read;
 	}
 }
 
@@ -140,8 +151,8 @@ function slotPaths(slot: PreviewSlot) {
 	return { secrets, required, allowed, selected, gitPaths: [...fixed, ...directories] };
 }
 
-function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string | Buffer) {
-	return execFileSync(command, args, { env, input, timeout: 120_000, maxBuffer: maxBytes, stdio: ["pipe", "pipe", "pipe"] });
+function run(command: string, args: string[], env: NodeJS.ProcessEnv, input?: string | Buffer, cwd?: string) {
+	return execFileSync(command, args, { env, input, cwd, timeout: 120_000, maxBuffer: maxBytes, stdio: ["pipe", "pipe", "pipe"] });
 }
 
 // Read Git blobs from one commit. Resolve aliases only inside the same delivery subtree.
@@ -271,7 +282,7 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 	return parseSecret(readSecret(config, resource, env), resource);
 }
 
-function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics = false) {
+function privateGitSource(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics: boolean) {
 	const source = diagnostics
 		? diagnosedInputSource(config, slot, env)
 		: getSecret(config, slot + "-input-source", env).data;
@@ -288,16 +299,57 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 	const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
 	const gitEnv = { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM:"1", GIT_TERMINAL_PROMPT:"0",
 		GIT_SSH_COMMAND: "ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + quote(hosts) + " -i " + quote(key) };
-	const remoteHead = () => {
-		const row = atBoundary("private_git", "PRIVATE_MAIN_READ_FAILED", () =>
-			run("git", ["ls-remote", "--exit-code", remote, "refs/heads/main"], gitEnv).toString("utf8").trim());
+	return { source, remote, gitEnv };
+}
+
+function privateMainFailure(error: unknown): PreviewInputReason {
+	const failure = error as { code?: string; status?: number; stderr?: Buffer };
+	if (failure.code === "ETIMEDOUT") return "PRIVATE_MAIN_READ_TIMEOUT";
+	// With --exit-code, Git exits 2 when the named ref does not match.
+	if (failure.status === 2) return "PRIVATE_MAIN_REF_MISSING";
+	if (failure.status !== 128) return "PRIVATE_MAIN_READ_UNKNOWN";
+	const stderr = Buffer.isBuffer(failure.stderr) ? failure.stderr.toString("utf8") : "";
+	if (/^Host key verification failed\.?$/mu.test(stderr)) return "PRIVATE_MAIN_HOST_VERIFICATION_FAILED";
+	if (/^ssh: (?:Could not resolve hostname [^\r\n]+|connect to host \S+ port \d+: (?:Connection refused|Connection timed out|No route to host|Network is unreachable))$/mu.test(stderr))
+		return "PRIVATE_MAIN_CONNECTION_FAILED";
+	if (/^(?:\S+@\S+: Permission denied \([a-z,]+\)\.|ERROR: Repository not found\.|remote: The requested repository either does not exist or you do not have access\.)$/mu.test(stderr))
+		return "PRIVATE_MAIN_ACCESS_DENIED";
+	return "PRIVATE_MAIN_READ_UNKNOWN";
+}
+
+function privateMain(work: string, { remote, gitEnv }: ReturnType<typeof privateGitSource>, diagnostics: boolean, read?: PrivateMainRead) {
+	const args = ["ls-remote", "--exit-code", remote, "refs/heads/main"];
+	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
+	if (!read) {
+		const row = atBoundary("private_git", "PRIVATE_MAIN_READ_FAILED", () => run("git", args, gitEnv).toString("utf8").trim());
 		return atBoundary("source", "PRIVATE_MAIN_REF_INVALID", () => {
 			const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(row);
 			check(match);
 			return match[1]!;
 		});
-	};
-	const commit = remoteHead();
+	}
+	let row: string;
+	try {
+		row = run("git", args, {
+			...gitEnv, LC_ALL: "C", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CEILING_DIRECTORIES: dirname(work), GIT_SSH_VARIANT: "ssh",
+			GIT_SSH_COMMAND: gitEnv.GIT_SSH_COMMAND + " -o GlobalKnownHostsFile=/dev/null",
+		}, undefined, work).toString("utf8");
+	} catch (error) {
+		const reason = privateMainFailure(error);
+		throw new PreviewInputFailure("private_git", reason, reason === "PRIVATE_MAIN_READ_UNKNOWN" ? "unknown" : undefined, read);
+	}
+	const match = /^([a-f0-9]{40})\trefs\/heads\/main\n$/u.exec(row);
+	if (!match || match[0] !== row || match[1] === "0".repeat(40))
+		throw new PreviewInputFailure("source", "PRIVATE_MAIN_REF_INVALID", undefined, read);
+	return match[1]!;
+}
+
+function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics = false) {
+	const gitSource = privateGitSource(work, config, slot, env, diagnostics);
+	const { source, remote, gitEnv } = gitSource;
+	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
+	const diagnosedMain = diagnostics && slot === "p3";
+	const commit = privateMain(work, gitSource, diagnostics, diagnosedMain ? "initial" : undefined);
 	let history: ReturnType<typeof deploymentRepositoryHistory> | undefined;
 	const verified = new Set<string>();
 	// Spec §10.3: the run keeps the private commit it recorded while later commits leave this slot's input paths unchanged.
@@ -326,7 +378,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		}
 		verified.add(from + ".." + to);
 	});
-	const current = () => unchangedSince(commit, remoteHead());
+	const current = () => unchangedSince(commit, privateMain(work, gitSource, diagnostics, diagnosedMain ? "pre_patch" : undefined));
 	const archive = (paths: string[], exclude = false): Buffer | undefined => {
 		const include = paths.map(path => ":(literal)agent-infra/" + path);
 		const excludePaths = exclude ? paths.map(path => ":(exclude,literal)agent-infra/" + path) : [];
@@ -371,7 +423,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		unchangedSince(commit, head);
 		return { repo, head };
 	};
-	return { commit, source, remoteHead, current, unchangedSince, legacy, read, contains };
+	return { commit, source, current, unchangedSince, legacy, read, contains };
 }
 
 function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
@@ -710,6 +762,25 @@ function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 	}
 }
 
+function checkInputSource(env: NodeJS.ProcessEnv) {
+	const id = inputBoundary("identity", "PREVIEW_INPUT_SOURCE_CHECK_DISPATCH_INVALID", () => {
+		const id = runIdentity(env);
+		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+		check(env.EXECUTOR_SOURCE_SHA === dispatchSha(env) &&
+			previewSourceCheckBinding(inputs, env) === env.PREVIEW_INPUT_SOURCE_CHECK);
+		return id;
+	});
+	const work = inputBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () =>
+		mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-")));
+	try {
+		const config = inputBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () => slotKubeconfig(work, env));
+		privateMain(work, privateGitSource(work, config, "p3", env, true), true, "check");
+		return id;
+	} finally {
+		rmSync(work, { recursive: true, force: true });
+	}
+}
+
 export function publishInputs(env: NodeJS.ProcessEnv) {
 	const id = runIdentity(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
@@ -835,12 +906,18 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+	const checking = process.argv[2] === previewSourceCheckCommand;
+	const failure = checking ? "PREVIEW_INPUT_SOURCE_CHECK_FAILED" : "PREVIEW_INPUT_PUBLICATION_FAILED";
 	try {
-		check(process.env.GITHUB_OUTPUT);
-		if (process.argv[2] === "precheck") {
+		if (checking) {
+			const { run, attempt } = checkInputSource(process.env);
+			console.log(`PREVIEW_INPUT_SOURCE_CHECK_OK slot=p3 run=${run} attempt=${attempt}`);
+		} else if (process.argv[2] === "precheck") {
+			check(process.env.GITHUB_OUTPUT);
 			const site = checkBrowserSiteBeforeImages(process.env);
 			writeFileSync(process.env.GITHUB_OUTPUT, "site_precheck=" + site + "\n", { flag:"a" });
 		} else {
+			check(process.argv[2] === undefined && process.env.GITHUB_OUTPUT);
 			const { commit, registryBinding } = publishInputs(process.env);
 			writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
 				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
@@ -848,9 +925,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	} catch (error) {
 		if (error instanceof PreviewInputFailure) {
 			const outcome = error.outcome ? ` outcome=${error.outcome}` : "";
-			console.error(`PREVIEW_INPUT_PUBLICATION_FAILED stage=${error.stage} reason=${error.reason}${outcome}`);
-		} else console.error(error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
-			? error.message : "PREVIEW_INPUT_PUBLICATION_FAILED");
+			const read = error.read ? ` read=${error.read}` : "";
+			console.error(`${failure} stage=${error.stage} reason=${error.reason}${read}${outcome}`);
+		} else console.error(!checking && error instanceof Error && ["PREVIEW_DESTROY_CONFIRMATION_REQUIRED", "PREVIEW_SLOT_REGISTRY_NOT_CONFIGURED", "PREVIEW_SLOT_CONFIGURATION_NOT_READY", "PREVIEW_BROWSER_SITE_INVALID", "PREVIEW_PRIVATE_MAIN_MOVED"].includes(error.message)
+			? error.message : failure);
 		process.exitCode = 1;
 	}
 }

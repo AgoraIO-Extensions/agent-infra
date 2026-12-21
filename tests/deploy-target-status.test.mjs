@@ -151,6 +151,40 @@ test("production sees an active volume Apply without changing deployment history
 	}
 });
 
+test("p3 source checks share the live queue without settling a failed prepare", () => {
+	const failure = run(
+		16,
+		"deploy-preview | p3 | prepare-namespace",
+		"completed",
+		"failure",
+	);
+	const check = (id, status, conclusion) =>
+		run(id, "deploy-preview | p3 | check-input-source", status, conclusion);
+	const runStatus = (preview) =>
+		targetStatus("p3", {
+			api: fakeApi({ preview }),
+			receipts: noReceipts,
+			now,
+		});
+	const completed = [
+		check(18, "completed", "success"),
+		check(17, "completed", "failure"),
+		failure,
+	];
+	const status = runStatus(completed);
+	assert.equal(status.status, "chain-failed");
+	assert.deepEqual(status.lastWrite, { run: 16, conclusion: "failure" });
+	assert.equal(status.failure.run, 16);
+	const pending = runStatus([check(19, "queued", null), ...completed]);
+	assert.equal(pending.status, "queued");
+	assert.deepEqual(
+		pending.active.map(({ run, command }) => [run, command]),
+		[[19, "check-input-source"]],
+	);
+	assert.deepEqual(pending.lastWrite, status.lastWrite);
+	assert.equal(pending.failure.run, 16);
+});
+
 test("#5508 a run-number read places the maintenance Agent volume Apply in the production queue", () => {
 	const base = {
 		id: 21,

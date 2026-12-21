@@ -427,6 +427,7 @@ Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该�
 准备回执和 `status` 的 `incomplete` / `namespacePrepared` 表示此槽位尚不能验收。
 随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
 部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
+原发布方可用同一入口[只读核对 p3 输入来源](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-输入来源只读核对)。
 
 p2 或 p3 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`，
 p3 还须显式声明 `agentWorkloadScheduling.compute: eci`。既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-与-p3-agent-workload-eci)

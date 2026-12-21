@@ -9,6 +9,8 @@ on:
       site_precheck:
         type: string
         required: true
+      source_check:
+        type: string
 permissions: {}
 jobs:
   publish_inputs:
@@ -54,11 +56,19 @@ jobs:
       - name: Install kubectl and pnpm
         run: bash deploy/ack/install-deploy-tools.sh kubectl-pnpm
       - name: Publish selected preview inputs
+        if: github.event.inputs.command != 'check-input-source'
         id: publish
         env:
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PREVIEW_SITE_PRECHECK: ${{ inputs.site_precheck }}
         run: exec node deploy/ack/preview-deployment-inputs.ts
+      - name: Check the p3 private main reference
+        if: github.event.inputs.command == 'check-input-source'
+        env:
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          EXECUTOR_SOURCE_SHA: ${{ github.sha }}
+          PREVIEW_INPUT_SOURCE_CHECK: ${{ inputs.source_check }}
+        run: exec node deploy/ack/preview-deployment-inputs.ts check-input-source
   ensure_images:
     needs: publish_inputs
     if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main' && contains(fromJSON('["p1","p2","p3","p4","p5"]'), github.event.inputs.slot || 'p1') && (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source')
