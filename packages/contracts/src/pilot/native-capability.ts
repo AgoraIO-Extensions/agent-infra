@@ -112,7 +112,7 @@ export const nativeCapabilityInvocationOpenApiPathsV1 = {
 			requestParams: {
 				path: z.strictObject({ conversationId: OpaqueIdV1Schema }),
 			},
-			requestBody: body(NativeCapabilityInvocationRequestV3Schema),
+			requestBody: body(nativeCapabilityInvocationRequestSchema),
 			responses: {
 				"200": response("Previously accepted original invocation", accepted),
 				"400": response("Invalid lookup", rejected),

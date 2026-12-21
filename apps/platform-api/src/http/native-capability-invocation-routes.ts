@@ -177,13 +177,18 @@ export function registerNativeCapabilityInvocationRoutesV1(
 			const decision = await requestContext.run(async () => {
 				try {
 					if (lookup) {
-						if (request.schemaVersion !== 3 || !dependencies.lookupWithIdentity)
+						if (!dependencies.lookupWithIdentity)
 							return { outcome: "unknown" } as const;
-						return await dependencies.lookupWithIdentity({
+						const receipt = await dependencies.lookupWithIdentity({
 							identity,
 							request,
 							requestContext,
 						});
+						if (receipt.outcome === "accepted")
+							throw new Error(
+								"Native capability lookup returned a new acceptance",
+							);
+						return receipt;
 					}
 					return await (dependencies.admitWithIdentity
 						? dependencies.admitWithIdentity({

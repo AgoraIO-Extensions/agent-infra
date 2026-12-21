@@ -6,6 +6,7 @@ import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { matchesInstalledPreviewSlot, matchesPreviewCandidateInstallation, previewSlot } from "./preview-slot.ts";
+import { previewReleasePullContext } from "./preview-release-pull.ts";
 import { inlineWorkerNetworkCapacity } from "./production-evaluation-input.ts";
 
 const templateIds = ["codex", "claude", "opencode", "pi"];
@@ -17,7 +18,6 @@ const validationFiles = {
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const digestPattern = /^sha256:[a-f0-9]{64}$/u;
 const safeName = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
-const prefixPattern = /^[a-z0-9.-]+(?::[0-9]+)?(?:\/[a-z0-9._-]+)+$/u;
 const imageNames = {
 	WORKER: "platform-worker", RUNTIME_HOST: "agent-runtime-host", CODEX: "agent-runtime-codex",
 	CLAUDE: "agent-runtime-claude", OPENCODE: "agent-runtime-opencode", PI: "agent-runtime-pi",
@@ -87,27 +87,11 @@ export async function previewImagePullContext(slot: PreviewInstallationSlot, rel
 	assert(source?.repository === "AgoraIO-Extensions/agent-infra" && source.sha &&
 		/^[a-f0-9]{40}$/u.test(source.sha) && matchesInstalledPreviewSlot(source.previewSlot, selected), "PREVIEW_RENDER_SOURCE_INVALID");
 	const sourceSha = source.sha;
-	const scope = source.previewSlot ? "/preview/" + selected : "";
 	const root = realpathSync(slot.laneRoot);
 	const environment = join(root, "environments", selected);
 	await readPreviewInput(environment, "lane.json");
 	const lane = loadPreviewLane(slot);
-	const base = lane.images?.pullPrefix;
-	const repositories: unknown = lane.standardTemplateRegistry?.repositories;
-	const invalidRegistry = "PREVIEW_RENDER_REGISTRY_INVALID";
-	assert(typeof base === "string" && prefixPattern.test(base) && !base.includes("/preview/") &&
-		base !== "ghcr.io/agoraio-extensions/agent-infra" && safeName.test(lane.images.pullSecret) &&
-		(!scope || lane.images.releasePullPrefix === base + scope), invalidRegistry);
-	const prefix = base + scope;
-	const repositoryRoot = base.slice(base.indexOf("/") + 1);
-	assert(!scope || Array.isArray(repositories) && repositories.length > 0 &&
-		repositories.every(repo => typeof repo === "string" && repo.startsWith(repositoryRoot + "/") && !repo.includes("/preview/")) &&
-		Array.isArray(lane.images.retainedTemplateReleases) && !lane.images.retainedTemplateReleases.length &&
-		lane.images.requiredRetainedTemplateBindings === undefined, invalidRegistry);
-	const registry = lane.standardTemplateRegistry && (!scope ? lane.standardTemplateRegistry : {
-		...lane.standardTemplateRegistry,
-		repositories: (repositories as string[]).map(repo => repositoryRoot + scope + repo.slice(repositoryRoot.length)),
-	});
+	const { scope, prefix, registry } = previewReleasePullContext(lane, selected, source.previewSlot);
 	const rows = installedManifestImages(release.manifests, sourceSha);
 	const digests = new Map(rows.map(image => [image.name, image.digest]));
 	const reference = (name: string) => prefix + "/" + name + "@" + digests.get(name);

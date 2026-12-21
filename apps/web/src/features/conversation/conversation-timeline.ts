@@ -1,6 +1,7 @@
 import {
 	ConversationDetailProjectionV2Schema,
 	ConversationSseMessageV2Schema,
+	NATIVE_INVOCATION_HEADER,
 	WORKSPACE_CHECKPOINT_EVENTS_HEADER,
 } from "@agent-infra/contracts/pilot";
 import type { Client } from "../../pilot/generated-v2/client/index.js";
@@ -367,7 +368,7 @@ export function createConversationTimeline({
 		try {
 			result = await getConversationV2({
 				client,
-				headers: timelineHeaders,
+				headers: { ...timelineHeaders, [NATIVE_INVOCATION_HEADER]: "1" },
 				path: { conversationId: session.conversationId },
 				signal: request.signal,
 				responseStyle: "fields",
@@ -458,7 +459,7 @@ export function createConversationTimeline({
 		try {
 			result = await getConversationV2({
 				client,
-				headers: timelineHeaders,
+				headers: { ...timelineHeaders, [NATIVE_INVOCATION_HEADER]: "1" },
 				path: { conversationId: session.conversationId },
 				query: { beforeCursor },
 				signal: request.signal,

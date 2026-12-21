@@ -2,12 +2,18 @@
 
 ## 状态
 
-提案，归属 [#4199](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199)，同属
-[#4157](https://github.com/AgoraIO-Extensions/agent-infra/issues/4157) AC-4（Owner 手工关联后
-Agent 能实际使用 Connection）。须经非实现方独立评审后合入。可见起点的用户行为以
+原提案归属 [#4199](https://github.com/AgoraIO-Extensions/agent-infra/issues/4199) 和
+[#4157](https://github.com/AgoraIO-Extensions/agent-infra/issues/4157) AC-4，已随
+[#4333](https://github.com/AgoraIO-Extensions/agent-infra/pull/4333) 合入。可见起点的用户行为以
 [Platform PRD §9.1](../prd/PRD-agent-platform-M1.md#91-owner-按需关联与用户-oauth) 为准；工程规则
 只在[工程 Spec §13.5.6“动态安装的 reader 与可见起点”](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1356-标准-oauth-安装供应)
 维护。本 ADR 只记录取舍，不单独覆盖 PRD、工程 Spec 或 HLD。
+
+会话开始时冻结工具声明、调用时复核安装与授权的规则适用于各绑定。下文的 `dynamicTools`、
+进程内 MCP server 和 loopback 只描述原有 Driver。[Paseo stdio 候选](../architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
+由 Host 在同一 SDK 会话声明一个固定本地入口，不叠加原有声明点。两者都按
+[工程 Spec §13.5.4](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#1354-runtime-driver-直接消费标准-mcp)
+确认原操作和授权，结果不明时不重发。
 
 ## 问题
 
@@ -60,8 +66,7 @@ sess_714f2fb5 于 2026-11-21T06:45Z 转达，选定下述选项 1；用户可以
 
 ## 其他三个 Driver 的会话开始声明（2026-11-23 增补，#4349）
 
-上文以固定官方 Codex 的 `thread/start.dynamicTools` 为问题陈述。Claude、OpenCode、Pi 的声明点见工程
-Spec §13.5.4，这里只说明同一取舍为何成立：
+原有 Codex 通过 `thread/start.dynamicTools` 声明工具。其余三种原绑定沿用同一声明时点。
 
 - 三者都在会话开始时由 Driver 向原生登记工具集合：Claude 是随 query 传入的 SDK 进程内 MCP server，
   OpenCode 是 ACP `mcpServers`，Pi 是扩展的 loopback 工具。登记时没有 token，也没有 MCP 发现，所以

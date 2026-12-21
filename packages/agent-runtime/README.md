@@ -1,19 +1,25 @@
 # Agent Runtime 上游版本与兼容性
 
-本模块的 Driver 通过统一 Runtime 接口接入固定上游。下表记录固定上游的产物、协议接缝和受控验证；具体产品验收仍以当前部署的镜像、授权和端到端运行结果为准。
+四个标准模板通过 [`openPaseoRuntime`](src/paseo-runtime.ts) 复用一套 SDK 会话实现。
+维护已有绑定前先按 [Runtime HLD §3.1](../../docs/architecture/HLD-agent-runtime-M1.md#31-标准-runtime)
+核对实际传输、Provider 和调用方。SDK 路径也使用 `SessionRuntimeDriver`，不能按类名判定旧实现。
 
 ## Protected Connection MCP compatibility
 
-受保护的 Connection MCP 只在已有安全的 Runtime 内部 transport 时开放。固定 Pi 0.99.0 通过显式 `pi-extension-loopback-v1` gate 使用官方 MCP extension；固定 OpenCode 1.19.6 的 ACP HTTP MCP 接缝通过显式 `acp-loopback-v1` gate 开放。两者都只把短期 loopback bearer 传给原生进程，Connection token 仍留在 Host 的 `StandardMcpClient`。
+[Paseo stdio 候选](../../docs/architecture/HLD-agent-runtime-M1.md#311-paseo-stdio-预览候选)
+须通过会话级 `mcpServers` 声明固定入口。OpenCode 选择内置 `opencode`，旧 SDK 自定义
+`agent-infra-opencode` 的 ACP 回执仅适用于原绑定。Host 持有 `StandardMcpClient`，
+每次发送前复核原授权和操作，结果不明时不重发。验收按[实际调用和回读](../../docs/architecture/HLD-agent-runtime-M1.md#1121-paseo-stdio-候选验证)取证。
 
-Claude 使用已审核的 SDK 内部 MCP bridge；Host 只把受保护的 client input 交给 Claude Driver，token 不进入 Claude 原生进程的环境、参数或配置。
+原有 Codex Native 用动态工具，Claude Native 用进程内 MCP server。下表只列原有 Pi 与
+OpenCode 直连适配。它们仅向原生进程提供短期本地 bearer，Connection token 留在 Host。
 
-| Runtime | 固定上游 | 当前结论 |
+| 原绑定 | 固定上游 | Connection 声明方式 |
 | --- | --- | --- |
 | Pi RPC | `@earendil-works/pi-coding-agent@0.99.0`，commit `4b060d3a98618019adb9985d517516c8e99a2bbe` | 官方 MCP extension 通过 Host-owned loopback bridge 接入，Connection token 不进入 Pi extension 配置 |
 | Generic ACP/OpenCode | OpenCode `1.19.6`，commit `f4e363c8295fa90a03dddc451882fffe8fbce357`；Host ACP SDK `1.4.0`，上游 ACP SDK `0.21.0` | `session/new` 接收 HTTP MCP server，Host-owned loopback bridge 通过显式 `acp-loopback-v1` gate；Connection token 不进入原生进程 |
 
-只有通过固定产物哈希、协议接缝和显式 capability gate 的上游，才可以增加接入；Pi 的上游限制仍保留。
+这些原路径仍须验证固定产物哈希、协议接缝和声明的能力，Pi 的上游限制仍适用。
 
 ## Pi RPC 0.99.0
 

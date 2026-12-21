@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { WorkspaceCheckpointPodProfileV1 } from "@agent-infra/contracts/files";
+import { NativeInvocationProjectionV1Schema } from "@agent-infra/contracts/pilot";
 import type {
 	RuntimeBusinessRequestV4,
 	RuntimeNativeCapabilityRequestV5,
@@ -46,10 +47,12 @@ import {
 	type NativeCapabilityInvocationPlanV6,
 	type NativeTextInputV1,
 	nativeCapabilityAdmissionReplayDigestV6,
+	nativeCapabilityAdmissionRequestDigest,
 	nativeCapabilityParametersDigestV1,
 	observeNativeAdmissionV1,
 	PersonalApiCredentialErrorV1,
 	parseConversationOperationEventV2,
+	parseNativeCapabilityAdmissionRequest,
 	parseNativeCapabilityAdmissionRequestV3,
 	parseNativeCapabilityAttachmentsV1,
 	parseSessionSandboxReserveConfigurationV1,
@@ -718,38 +721,12 @@ export class PostgresConversationExecutionTransactionV1
 				commandType: "native-capability.invoke",
 				key: command.idempotencyKey,
 			};
-			const existing = await observeNativeAdmissionV1(
-				request.observe,
-				"store.query",
-				() => readIdempotency(transaction, idempotencyScope),
+			const replay = await this.#readNativeCapabilityReplay(
+				transaction,
+				request,
+				isAuthorized,
 			);
-			if (existing) {
-				if (existing.request_digest !== request.requestDigest)
-					return {
-						outcome: "conflict",
-						reason: "idempotency_conflict",
-					};
-				if (existing.status !== "completed" || existing.result === null)
-					return {
-						outcome: "unavailable",
-						reason: "idempotency_in_progress",
-					};
-				if (!(await isAuthorized()))
-					return { outcome: "denied", reason: "authorization_lost" };
-				// Historical results are read verbatim; old digests never enter new admission.
-				const replayed = nativeAdmissionPlan(
-					existing.result,
-					request,
-					"replay",
-				);
-				if (!nativeAdmissionAuthorityMatches(replayed, authority))
-					return { outcome: "unavailable", reason: "metadata_unavailable" };
-				return {
-					outcome: "replayed",
-					result: structuredClone(replayed.result),
-					plan: replayed,
-				};
-			}
+			if (replay) return replay;
 
 			const state = await observeNativeAdmissionV1(
 				request.observe,
@@ -950,6 +927,83 @@ export class PostgresConversationExecutionTransactionV1
 				request.command.conversationId,
 			)(work),
 		);
+	}
+
+	async #readNativeCapabilityReplay(
+		transaction: Transaction,
+		request: NativeAdmissionRequest,
+		isAuthorized?: NativeAdmissionAuthorized,
+	): Promise<NativeCapabilityAdmissionDecisionV1 | null> {
+		const { command, authority } = request;
+		const existing = await observeNativeAdmissionV1(
+			request.observe,
+			"store.query",
+			() =>
+				readIdempotency(transaction, {
+					scopeType: "conversation",
+					scopeId: command.conversationId,
+					actorId: authority.actorId,
+					commandType: "native-capability.invoke",
+					key: command.idempotencyKey,
+				}),
+		);
+		if (!existing) return null;
+		if (existing.request_digest !== request.requestDigest)
+			return { outcome: "conflict", reason: "idempotency_conflict" };
+		if (existing.status !== "completed" || existing.result === null)
+			return { outcome: "unavailable", reason: "idempotency_in_progress" };
+		if (isAuthorized && !(await isAuthorized()))
+			return { outcome: "denied", reason: "authorization_lost" };
+		// Historical results are read verbatim. Old digests never enter new admission.
+		const plan = nativeAdmissionPlan(existing.result, request, "replay");
+		if (!nativeAdmissionAuthorityMatches(plan, authority))
+			return { outcome: "unavailable", reason: "metadata_unavailable" };
+		return { outcome: "replayed", result: structuredClone(plan.result), plan };
+	}
+
+	/** Verify one accepted Skill call without entering admission or updating its outbox. */
+	async readNativeCapabilityReplay(
+		input: NativeAdmissionRequest["command"],
+		currentAuthority: ConversationExecutionAuthorityV1,
+	): Promise<NativeCapabilityAdmissionDecisionV1 | null> {
+		const command = parseNativeCapabilityAdmissionRequest(input);
+		const authority = parseAuthority(currentAuthority);
+		return this.#transaction(async (transaction) => {
+			const [agent] = await transaction<
+				{ authorization_revision: string | null }[]
+			>`
+				select authorization_revision from platform.agents
+				where id = ${authority.agentId} for share
+			`;
+			if (agent?.authorization_revision !== authority.authorizationRevision)
+				return { outcome: "denied", reason: "authorization_lost" };
+			const conversation = await lockConversationForRead(
+				transaction,
+				command.conversationId,
+			);
+			if (
+				!conversation ||
+				!matchesBinding(conversation, authority) ||
+				conversation.authorizationRevision !== authority.authorizationRevision
+			)
+				return { outcome: "denied", reason: "authorization_lost" };
+			const receipt = await this.#readNativeCapabilityReplay(transaction, {
+				command,
+				authority,
+				requestDigest: nativeCapabilityAdmissionRequestDigest(command),
+			});
+			if (receipt?.outcome !== "replayed") return receipt;
+			const { plan } = receipt;
+			const [execution] = await transaction`
+				select 1 from platform.conversation_executions
+				where execution_id = ${plan.executionId}
+					and conversation_id = ${command.conversationId} and turn_id = ${plan.turnId}
+					and actor_id = ${authority.actorId} and agent_id = ${authority.agentId}
+					and channel_id = ${authority.channelId}
+					and principal_type = ${conversation.principal?.kind ?? "user"}
+			`;
+			return execution ? receipt : null;
+		});
 	}
 
 	/** Read accepted V3 retries using only the current authorized conversation scope. */
@@ -1234,10 +1288,19 @@ export class PostgresConversationExecutionTransactionV1
 					 'conversation.native_capability.accepted', ${input.request.traceId},
 					 ${input.request.requestId}, ${occurredAt})
 			`;
+			const commandDisplay = NativeInvocationProjectionV1Schema.pick({
+				name: true,
+				source: true,
+			}).safeParse(input.commandDisplay);
 			await completeIdempotency(
 				transaction,
 				reservationId,
-				{ plan: input.plan },
+				{
+					plan: input.plan,
+					...(commandDisplay.success && {
+						commandDisplay: commandDisplay.data,
+					}),
+				},
 				occurredAt,
 			);
 			return { outcome: "accepted", plan: input.plan };

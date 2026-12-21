@@ -1,5 +1,6 @@
 import {
 	ExecutionDetailProjectionV2Schema,
+	NATIVE_INVOCATION_HEADER,
 	PilotProtocolErrorV1Schema,
 	WORKSPACE_CHECKPOINT_EVENTS_HEADER,
 } from "@agent-infra/contracts/pilot";
@@ -55,7 +56,10 @@ export async function loadExecutionDetail({
 }) {
 	const result = await getExecutionDetailV2({
 		client,
-		headers: { [WORKSPACE_CHECKPOINT_EVENTS_HEADER]: "1" },
+		headers: {
+			[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: "1",
+			[NATIVE_INVOCATION_HEADER]: "1",
+		},
 		path: { conversationId, executionId },
 		signal,
 		responseStyle: "fields",
@@ -76,6 +80,8 @@ export async function loadExecutionDetail({
 		!parsed.success ||
 		parsed.data.conversationId !== conversationId ||
 		parsed.data.executionId !== executionId ||
+		(parsed.data.skillLoad !== undefined &&
+			parsed.data.invocation?.kind !== "skill") ||
 		parsed.data.events.some(
 			(event) =>
 				event.conversationId !== conversationId ||
