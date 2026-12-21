@@ -20,6 +20,8 @@ node deploy/ack/runners/render-scale-set.ts --role ci --chart "$chart_archive" \
 部署和镜像同步以给定的 release 作为 `runnerScaleSetName`。CI 沿用环境 values，并可加 `--ci-preflight` 仅渲染
 `AutoscalingRunnerSet`，供安装者与镜像缓存声明核对。三个命令的输出均为 YAML 清单，供后续同输入 diff 使用。
 
+正式安装用 `install.ts apply` 或 `install.ts ci-runners`。目标和输入的复核见 [ARC 安装](ARC-INSTALLATION.md)。
+
 [合成渲染对照](../../../tests/ack-monitoring-render/README.md)固定上游包、Helm 版本和输入，并打印匹配的清单摘要。
 
 ## 生产安装
