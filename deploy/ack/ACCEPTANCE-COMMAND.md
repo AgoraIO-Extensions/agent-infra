@@ -21,7 +21,8 @@ p1 固定用受保护 main 派单工作区与通用 chart。p2–p5 和生产在
 
 `--bind-identities` 在原私有部署记录中明确绑定 Owner。首次绑定或换人时只原子更新原文件、输出固定提醒并结束，
 待部署后再验。同一 Owner 的显式兼容登录复用本次已核身份。`--stop-agents` 同时指定绑定时只走已绑定 Owner 的停止流程。
-启动、登录与交付 Owner 前复核同次选择。信号取消后等待已发写入和回收结束。
+读取验收输入前固定部署身份文件。登录与交付 Owner 前复核同一份身份文件、来源与安装目标，
+拒绝读取之后发生的变更。信号取消后等待已发写入和回收结束。
 
 开始验收后将回执写入 `$AGENT_INFRA_STATE_DIR/acceptance/<env>-<time>/receipt.json`，默认状态目录为
 `~/.local/state/agent-infra`。stdout 保留 JSON 和 `receipt:` 路径。结果失败、取消或显式绑定更新时退出 1。

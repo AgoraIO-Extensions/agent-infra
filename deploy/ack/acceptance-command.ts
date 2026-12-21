@@ -111,7 +111,8 @@ function dispatchBrowser(environment: string, env: NodeJS.ProcessEnv) {
 async function executeAcceptance(
 	input: Input,
 	deploymentRoot: string,
-	verifyCurrent: () => Promise<void>,
+	verifySource: () => Promise<void>,
+	verifyIdentity: () => Promise<void>,
 	cancellation: AcceptanceCancellation,
 	{ evidence, now }: OutputContext,
 ): Promise<AcceptanceRunReceipt> {
@@ -121,6 +122,15 @@ async function executeAcceptance(
 	const cleanup: { error?: string; desktopCleanupFailed?: boolean } = {};
 	const previousOwnerId = identity.state === "bound" ? identity.boundOwnerId : identity.previousOwnerId;
 	let humanOwnerVerified = false;
+	let identityChanged = false;
+	const verifyCurrent = async () => {
+		await verifySource();
+		await verifyIdentity().catch(error => {
+			identityChanged = true;
+			throw error;
+		});
+		cancellation.signal.throwIfAborted();
+	};
 	const binding = () => {
 		const sourceSha = source?.bindingSourceSha ?? fail(invalidTarget);
 		return { deploymentRoot, environment: env, selection, previousOwnerId, sourceSha, signal: cancellation.signal };
@@ -180,11 +190,13 @@ async function executeAcceptance(
 	} catch (error) {
 		await cancellation.settleWrites();
 		const users = verifiedBindingChange(error);
+		const bindingChanged = identityChanged && bindIdentities && !stopAgents;
 		return {
 			schemaVersion: 1, kind: "agent-infra-acceptance", env, origin,
 			startedAt: new Date(started).toISOString(), finishedAt: new Date(now()).toISOString(),
 			subjectCount: 0, primarySubjectVerified: false, humanOwnerVerified, templates: {}, passed: false,
-			error: users ? changed : cancellation.signal.aborted ? cancelled : failure(error),
+			error: users ? changed : cancellation.signal.aborted ? cancelled :
+				bindingChanged ? "ACCEPTANCE_IDENTITY_BINDING_CHANGED" : failure(error),
 			...(users && { users }),
 			...(cleanup.desktopCleanupFailed && { desktopCleanupFailed: true }),
 		};
@@ -200,22 +212,29 @@ async function acceptanceCommand(argv: string[]) {
 	try {
 		const installation = await selectedInstallation(root, environment, env);
 		const { deploymentRoot } = installation;
+		// Pin the actual deployment binding before the input reader derives its Owner.
+		const identity = await pinAcceptanceInputFile(
+			join(deploymentRoot, ".secrets", environment, "config", "api", "deployment-identities.json"),
+		).catch(() => fail("ACCEPTANCE_IDENTITY_INPUT_INVALID"));
 		const input = await readAcceptanceInputs({
 			deploymentRoot, environment, args, env,
 			sourceSelection: { browser: dispatchBrowser(environment, env) },
 		});
 		const source = input.source ?? fail(invalidTarget);
-		const verifyCurrent = async () => {
+		const verifySource = async () => {
 			cancellation.signal.throwIfAborted();
 			await installation.verifyCurrent();
 			await source.verifyCurrent();
 			cancellation.signal.throwIfAborted();
 		};
-		await verifyCurrent();
+		const verifyIdentity = () => identity.verifyCurrent().catch(() => fail("ACCEPTANCE_IDENTITY_BINDING_CHANGED"));
+		await verifySource();
+		await verifyIdentity();
+		cancellation.signal.throwIfAborted();
 		return await runAcceptanceOutput({
 			env: environment, origin: input.selection.origin, stateDirectory: env.AGENT_INFRA_STATE_DIR,
 			signal: cancellation.signal,
-			execute: context => executeAcceptance(input, deploymentRoot, verifyCurrent, cancellation, context),
+			execute: context => executeAcceptance(input, deploymentRoot, verifySource, verifyIdentity, cancellation, context),
 		});
 	} finally {
 		process.off("SIGINT", cancellation.cancel);

@@ -50,6 +50,12 @@ exports.chromium = { async launch() {
     log(path);
     if (process.env.FIXTURE_BROWSER_MUTATES === "yes" && path === "/api/v1/session")
       fs.appendFileSync(process.env.FIXTURE_VALUES, "# source drift\n");
+    if (process.env.FIXTURE_IDENTITY_DRIFT && path === "/api/v1/session") {
+      const file = process.env.FIXTURE_IDENTITY_DRIFT;
+      const original = JSON.parse(fs.readFileSync(file, "utf8"));
+      original.subjects.owner = { userId: "fixture-replacement-owner" };
+      fs.writeFileSync(file, JSON.stringify(original));
+    }
     if (path === "/api/v1/session") return { status: 200, headers: {}, json: { user: { userId: process.env.FIXTURE_USER } } };
     if (path === "/api/v2/deployment/configuration") return { status: 200, headers: {}, json: {
       templates: [{ templateId: "pi", readiness: { state: "disabled" } }],
@@ -217,6 +223,11 @@ export async function acceptanceCommandFixture(
 		if (bearer) assert.equal(headers.authorization, "Bearer " + credential);
 		else assert.equal(headers.cookie, cookie);
 		if (path === "/api/v1/session") {
+			if (variant === "identity-session") {
+				const original = JSON.parse(readFileSync(identities, "utf8"));
+				original.subjects.owner = { userId: "fixture-replacement-owner" };
+				writeFileSync(identities, JSON.stringify(original));
+			}
 			if (variant === "session-drift")
 				writeFileSync(values, readFileSync(values, "utf8") + "# replaced\n");
 			if (variant === "session-cancel") {
@@ -506,7 +517,7 @@ export async function acceptanceCommandFixture(
 	});
 	const keyFile = put("relay.json", { relays: { key: relay } });
 	const tool = (name) => `#!${process.execPath}
-const { appendFileSync } = require("node:fs");
+const { appendFileSync, readFileSync } = require("node:fs");
 const [flag, config, ...args] = process.argv.slice(2);
 if (flag !== "--kubeconfig" || config !== ${JSON.stringify(kubeconfig)}) process.exit(9);
 const command = args.join(" ");
@@ -535,6 +546,9 @@ const rows = ${JSON.stringify({
 	})};
 const row = rows[command];
 if (!row || (${JSON.stringify(name)} === "helm") !== (row.label === "history")) process.exit(8);
+if (${JSON.stringify(variant === "identity-before-login")} && row.label === "installation" &&
+  readFileSync(${JSON.stringify(trace)}, "utf8").includes("installation"))
+  appendFileSync(${JSON.stringify(identities)}, "\\n");
 appendFileSync(${JSON.stringify(trace)}, row.label + "\\n");
 process.stdout.write(row.data);
 `;
@@ -667,6 +681,9 @@ exports.chromium = { launch: options => chromium.launch({
 						FIXTURE_VALUES: values,
 						FIXTURE_USER: user,
 						FIXTURE_BROWSER_MUTATES: variant === "session-drift" ? "yes" : "no",
+						...(variant === "identity-session" && {
+							FIXTURE_IDENTITY_DRIFT: identities,
+						}),
 						...browserEnv,
 						...overrides,
 					},
