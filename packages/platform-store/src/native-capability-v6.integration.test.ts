@@ -1,4 +1,8 @@
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, type KeyObject } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RuntimeBusinessGrantClaimsV2Schema } from "@agent-infra/contracts/runtime";
 import {
 	type CurrentTaskUserV1,
 	createConversationDispatchUseCaseV1,
@@ -16,7 +20,13 @@ import {
 } from "../../../apps/platform-worker/src/kubernetes.fixture.ts";
 import { workloadResourceConfigurationHashV1 } from "../../../apps/platform-worker/src/workload-runtime.ts";
 import { createCompactHostFixture } from "../../agent-runtime/src/compact-host.test-support.js";
+import type { RuntimeNativeSkillCommandV1 } from "../../agent-runtime/src/driver.js";
 import { RuntimeHostError } from "../../agent-runtime/src/errors.js";
+import { FakeRuntimeDriver } from "../../agent-runtime/src/fake-runtime-driver.js";
+import { FileRuntimeStore } from "../../agent-runtime/src/file-runtime-store.js";
+import { createRuntimeExecutionGrantVerifierV2 } from "../../agent-runtime/src/grant-v2.js";
+import { createRuntimeExecutionGrantValidatorV4 } from "../../agent-runtime/src/grant-v4.js";
+import { RuntimeHost } from "../../agent-runtime/src/runtime-host.js";
 import { RuntimeNativeCapabilityRequestV6Schema } from "../../contracts/src/runtime/host-v6.js";
 import { agentConfigurationConformanceRecordV1 } from "../../platform-core/src/agent-configuration.conformance.js";
 import { parseClaim } from "../../platform-core/src/conversation-dispatch-input.js";
@@ -836,6 +846,175 @@ it("dispatches the admitted V6 operation rather than leaving its outbox pending 
 	}
 });
 
+async function createTerminalSkillHost(publicKey: KeyObject) {
+	const directory = await mkdtemp(join(tmpdir(), "native-skill-terminal-"));
+	const runtimeStore = await FileRuntimeStore.open(
+		join(directory, "host.json"),
+	);
+	const driver = await FakeRuntimeDriver.open(join(directory, "driver.json"));
+	const seed = {
+		schemaVersion: 1 as const,
+		kind: "submit-turn" as const,
+		operationId: "seed-execution",
+		agentId: authority.agentId,
+		conversationId: authority.conversationId,
+		executionId: "seed-execution",
+		turnId: "seed-turn",
+		sessionGeneration: 1,
+		input: { text: "seed", attachments: [] },
+	};
+	const native = await driver.execute(seed);
+	await driver.setOperationStatus(seed.executionId, "completed");
+	const binding = {
+		agentId: seed.agentId,
+		conversationId: seed.conversationId,
+		executionId: seed.executionId,
+		turnId: seed.turnId,
+		sessionGeneration: seed.sessionGeneration,
+		principal: authority.principal,
+		channelId: authority.channelId,
+	};
+	const clock = Date.now();
+	const original = await runtimeStore.prepareOperation({
+		authorization: RuntimeBusinessGrantClaimsV2Schema.parse({
+			...binding,
+			schemaVersion: 2,
+			issuer: "platform-worker",
+			audience: "runtime_host",
+			workerId: "v6-worker",
+			traceId: "seed-trace",
+			hostSessionRef: null,
+			issuedAt: clock,
+			expiresAt: clock + 30_000,
+			grantId: "seed-grant",
+			operation: {
+				kind: "execution",
+				id: seed.executionId,
+				deliveryFence: 1,
+				executionDeliveryFence: 1,
+			},
+			requestDigest: "a".repeat(64),
+			purpose: "business",
+			authorizationRecordId: "seed-authorization",
+			allowedCommands: ["turn.submit"],
+			attachments: [],
+		}),
+		binding,
+		operationId: seed.executionId,
+		kind: "submit-turn",
+		scope: `execution:${seed.executionId}`,
+		deliveryFence: 1,
+		requestDigest: "seed-request-digest",
+		command: () => seed,
+	});
+	await runtimeStore.resolveOperation(
+		original.session.hostSessionRef,
+		seed.executionId,
+		{ outcome: "accepted", status: "completed" },
+		native.nativeSessionRef,
+	);
+	const replay = driver.replayEvents.bind(driver);
+	let terminalStatus: "completed" | "cancelled" | undefined;
+	let nativeInvocations = 0;
+	const fixed = request();
+	Object.assign(driver, {
+		async readNativeMetadataV1() {
+			return {
+				selector: "skills",
+				revision: fixed.directoryRevision,
+				capabilities: [
+					{
+						id: fixed.capabilityId,
+						kind: "skill",
+						name: "fixed-skill",
+						description: "Controlled Skill",
+						parameters: [],
+						effect: "model_turn",
+						availability: "discovered",
+						source: {
+							name: "controlled",
+							version: fixed.capabilitySourceVersion,
+						},
+					},
+				],
+			};
+		},
+		resolveNativeSkillBinding: () => ({
+			packageDigest: "a".repeat(64),
+			manifestDigest: "b".repeat(64),
+		}),
+		createNativeSkillCommand(command: RuntimeNativeSkillCommandV1) {
+			nativeInvocations++;
+			return {
+				schemaVersion: 1 as const,
+				kind: "submit-turn" as const,
+				operationId: command.operationId,
+				agentId: command.agentId,
+				conversationId: command.conversationId,
+				executionId: command.executionId,
+				turnId: command.turnId,
+				sessionGeneration: command.sessionGeneration,
+				nativeSessionRef: command.nativeSessionRef,
+				input: { text: "run skill", attachments: [] },
+				nativeSkill: {
+					capabilityId: command.capabilityId,
+					directoryRevision: command.directoryRevision,
+					name: command.capabilityName,
+					version: command.capabilitySourceVersion,
+					packageDigest: command.packageDigest,
+					manifestDigest: command.manifestDigest,
+				},
+			};
+		},
+		async replayEvents(ref: string, executionId: string, afterCursor?: string) {
+			if (executionId !== fixed.executionId)
+				return replay(ref, executionId, afterCursor);
+			const events = await replay(ref, executionId);
+			if (terminalStatus)
+				events.push({
+					schemaVersion: 1,
+					adapterEventKey: "synthetic-skill-terminal",
+					executionId,
+					cursor: "synthetic-skill-terminal",
+					occurredAt: new Date(clock + 1000).toISOString(),
+					type: "completed",
+					payload: { status: terminalStatus },
+				});
+			return events.slice(
+				events.findIndex((event) => event.cursor === afterCursor) + 1,
+			);
+		},
+	});
+	const publicKeys = new Map([["synthetic", publicKey]]);
+	const trust = {
+		expectedIssuer: "platform-worker",
+		expectedWorkerId: "v6-worker",
+	};
+	const host = await RuntimeHost.open({
+		store: runtimeStore,
+		driver,
+		grantValidation: trust,
+		grantValidationV2: trust,
+		validateGrantV4: createRuntimeExecutionGrantValidatorV4(publicKeys, trust),
+	});
+	return {
+		host,
+		hostSessionRef: original.session.hostSessionRef,
+		verify: createRuntimeExecutionGrantVerifierV2(publicKeys),
+		nativeInvocations: () => nativeInvocations,
+		sideEffects: () => driver.sideEffectCount(),
+		async complete(status: "completed" | "cancelled") {
+			await driver.setOperationStatus(fixed.executionId, status);
+			terminalStatus = status;
+		},
+		async close() {
+			await host.close();
+			await runtimeStore.close();
+			await rm(directory, { recursive: true, force: true });
+		},
+	};
+}
+
 it.each([
 	"normal",
 	"reclaimed",
@@ -849,6 +1028,17 @@ it.each([
 	"codex-config-drift",
 	"codex-model-drift",
 	"codex-lost",
+	"codex-terminal-ack-lost",
+	"skill-terminal-ack-lost",
+	"skill-missing-session-host-terminal-ack-lost",
+	"skill-wrong-session-host-terminal-ack-lost",
+	"codex-missing-session-host-terminal-ack-lost",
+	"codex-wrong-session-host-terminal-ack-lost",
+	"skill-cancelled-terminal-ack-lost",
+	"codex-unknown-terminal-ack-lost",
+	"codex-missing-cursor-terminal-ack-lost",
+	"codex-wrong-host-terminal-ack-lost",
+	"codex-revoked-terminal-ack-lost",
 	"codex-unknown",
 	"codex-disconnected",
 	"denied",
@@ -858,6 +1048,13 @@ it.each([
 	"runs V3 through the default Worker to terminal events (mode=%s, #4255)",
 	async (mode) => {
 		const loseResponse = mode === "lost" || mode === "codex-lost";
+		const loseTerminalAck = mode.endsWith("-terminal-ack-lost");
+		const finalStatus =
+			mode === "skill-cancelled-terminal-ack-lost" ? "cancelled" : "completed";
+		const unknownProof = mode === "codex-unknown-terminal-ack-lost";
+		const missingCursor = mode === "codex-missing-cursor-terminal-ack-lost";
+		const wrongHostProof = mode === "codex-wrong-host-terminal-ack-lost";
+		const revoked = mode === "codex-revoked-terminal-ack-lost";
 		const lateRefusal = mode === "late-unsent" || mode === "late-expired";
 		await seedDispatchWorkload();
 		const keys = generateKeyPairSync("ed25519");
@@ -882,10 +1079,14 @@ it.each([
 				if (frame.method === "thread/compact/start")
 					throw new TypeError("Synthetic compact ACK lost");
 			};
+		const skill = mode.startsWith("skill-")
+			? await createTerminalSkillHost(keys.publicKey)
+			: undefined;
+		const originalRuntime = codex ?? skill;
 		const originalHost = authority.hostSessionRef;
-		if (codex) {
-			authority.hostSessionRef = codex.hostSessionRef;
-			await client`update platform.conversations set host_session_ref=${codex.hostSessionRef} where id=${authority.conversationId}`;
+		if (originalRuntime) {
+			authority.hostSessionRef = originalRuntime.hostSessionRef;
+			await client`update platform.conversations set host_session_ref=${originalRuntime.hostSessionRef} where id=${authority.conversationId}`;
 		}
 		const input = {
 			...request(),
@@ -905,6 +1106,25 @@ it.each([
 		if (admitted.outcome === "accepted")
 			await client`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${admitted.plan.outbox.id}`;
 		if (admitted.outcome !== "accepted") throw new Error("expected admission");
+		if (skill) {
+			const payload = {
+				schemaVersion: 1,
+				conversationId: input.conversationId,
+				executionId: input.executionId,
+				agentId: input.agentId,
+				actorId: authority.actorId,
+				channelId: input.channelId,
+				turnId: input.turnId,
+				sessionGeneration: input.sessionGeneration,
+				capabilityId: input.capabilityId,
+				capabilityKind: "skill",
+				directoryRevision: input.directoryRevision,
+				capabilitySourceVersion: input.capabilitySourceVersion,
+				parameters: input.parameters,
+				parametersDigest: input.parametersDigest,
+			};
+			await client`update platform.outbox_items set operation='conversation.native-capability.invoke.v1',payload=${client.json(payload)} where id=${admitted.plan.outbox.id}`;
+		}
 		const dispatch = new PostgresConversationDispatchStoreV1({
 			databaseUrl,
 			userDirectory,
@@ -916,6 +1136,10 @@ it.each([
 		const sent: unknown[] = [];
 		const replies: unknown[] = [];
 		const httpPaths: string[] = [];
+		const recoveredCalls: { path: string; grant: object; cursor?: string }[] =
+			[];
+		let lostAckCursor: string | undefined;
+		let reclaim = false;
 		const runtime = createConversationRuntimeV2({
 			workerId: "v6-worker",
 			signing: {
@@ -949,6 +1173,25 @@ it.each([
 				httpPaths.push(path);
 
 				const body = JSON.parse(init?.body as string);
+				if (reclaim && originalRuntime) {
+					if (recoveredCalls.length >= 8)
+						throw new Error(
+							"Original event recovery exceeded eight Host calls",
+						);
+					recoveredCalls.push({
+						path: path.split("/").slice(-2).join("/"),
+						grant: originalRuntime.verify(body.grant).claims,
+						cursor: body.confirmedCursor ?? body.afterCursor,
+					});
+				}
+				if (skill && path.endsWith("/native-capability")) {
+					sent.push(body.businessRequest);
+					try {
+						return Response.json(await skill.host.nativeCapabilityV4(body));
+					} catch (error) {
+						return hostErrorResponse(error, input.traceId);
+					}
+				}
 				if (path.endsWith("/native-capability")) {
 					const wire = RuntimeNativeCapabilityRequestV6Schema.parse(
 						body.businessRequest,
@@ -1007,7 +1250,7 @@ it.each([
 					});
 				}
 				if (path.endsWith("/authorizations/renew")) {
-					if (!codex) {
+					if (!originalRuntime) {
 						expect(body).toMatchObject({
 							executionId: admitted.plan.executionId,
 							hostSessionRef: authority.hostSessionRef,
@@ -1020,31 +1263,56 @@ it.each([
 					}
 					try {
 						return Response.json(
-							await codex.host.renewAuthorizationV3(
+							await originalRuntime.host.renewAuthorizationV3(
 								body,
-								codex.verify(body.grant),
+								originalRuntime.verify(body.grant),
 							),
 						);
 					} catch (error) {
 						return hostErrorResponse(error, body.traceId);
 					}
 				}
-				if (codex) {
-					if (path.endsWith("/events/read"))
+				if (originalRuntime) {
+					if (path.endsWith("/events/read")) {
+						if (skill && !reclaim) await skill.complete(finalStatus);
 						return Response.json(
-							await codex.host.readEventsV4(body, codex.verify(body.grant)),
-						);
-					if (path.endsWith("/events/ack"))
-						return Response.json(
-							await codex.host.acknowledgeEventsV4(
+							await originalRuntime.host.readEventsV4(
 								body,
-								codex.verify(body.grant),
+								originalRuntime.verify(body.grant),
 							),
 						);
-					if (path.endsWith("/status"))
-						return Response.json(
-							await codex.host.recoverStatusV3(body, codex.verify(body.grant)),
+					}
+					if (path.endsWith("/events/ack")) {
+						const ack = await originalRuntime.host.acknowledgeEventsV4(
+							body,
+							originalRuntime.verify(body.grant),
 						);
+						if (loseTerminalAck && !lostAckCursor) {
+							const [terminal] = await client`
+								select e.last_runtime_cursor from platform.conversation_executions e
+								join platform.conversation_events v on v.execution_id=e.execution_id
+								where e.execution_id=${input.executionId} and e.status=${finalStatus}
+									and v.source='runtime' and v.event_type='execution.status'
+									and v.event_payload->>'status'=${finalStatus} and v.runtime_cursor=e.last_runtime_cursor
+							`;
+							if (terminal?.last_runtime_cursor === ack.confirmedCursor) {
+								lostAckCursor = ack.confirmedCursor;
+								throw new TypeError("Synthetic terminal ACK response lost");
+							}
+						}
+						return Response.json(ack);
+					}
+					if (path.endsWith("/status")) {
+						const proof = await originalRuntime.host.recoverStatusV3(
+							body,
+							originalRuntime.verify(body.grant),
+						);
+						if (reclaim && unknownProof)
+							return Response.json({ ...proof, status: "unknown" });
+						if (reclaim && wrongHostProof)
+							return Response.json({ ...proof, hostSessionRef: "other-host" });
+						return Response.json(proof);
+					}
 				}
 				if (lateRefusal && path.endsWith("/status")) {
 					if (httpPaths.filter((entry) => entry === path).length === 1)
@@ -1412,6 +1680,136 @@ it.each([
 					});
 					return;
 				}
+			} else if (loseTerminalAck) {
+				if (!lostAckCursor)
+					throw new Error(
+						`Terminal ACK was not reached: ${JSON.stringify({ decision, httpPaths })}`,
+					);
+				expect(decision).toMatchObject({
+					outcome: "retry",
+					retryScheduled: true,
+				});
+				const read = async () => {
+					const [row] = await client`
+						select e.status, e.delivery_fence as execution_fence, e.last_runtime_cursor,
+							e.original_submit_host_session_ref, e.accepted_original_host_session_ref,
+							o.delivery_fence as outbox_fence, o.status as outbox_status, o.lease_owner,
+							(select count(*)::int from platform.conversation_events v where v.execution_id=e.execution_id) as events
+						from platform.conversation_executions e
+						join platform.outbox_items o on o.id=${admitted.plan.outbox.id}
+						where e.execution_id=${input.executionId}
+					`;
+					return row;
+				};
+				const before = await read();
+				expect(before).toMatchObject({
+					status: finalStatus,
+					outbox_status: "retry_scheduled",
+					last_runtime_cursor: lostAckCursor,
+					original_submit_host_session_ref: input.hostSessionRef,
+					accepted_original_host_session_ref: input.hostSessionRef,
+					execution_fence: "1",
+					outbox_fence: "1",
+					lease_owner: null,
+				});
+				let previousControl: { controlRecordId: string } | undefined;
+				if (revoked) {
+					const [record] = await client<{ id: string }[]>`
+						select id from platform.task_authorization_records where execution_id=${input.executionId}
+					`;
+					if (!record) throw new Error("Missing original task authorization");
+					previousControl = await authorization.recordControl({
+						executionId: input.executionId,
+						authorizationRecordId: record.id,
+						reason: "authorization_revoked",
+						workerId: "v6-worker",
+						traceId: input.traceId,
+						requestId: input.requestId,
+					});
+				}
+				reclaim = true;
+				await client`update platform.outbox_items set available_at=clock_timestamp()-interval '1 second' where id=${admitted.plan.outbox.id}`;
+				if (missingCursor)
+					await client`delete from platform.conversation_events where execution_id=${input.executionId} and runtime_cursor=${lostAckCursor}`;
+				const dispatchItem = {
+					schemaVersion: 1 as const,
+					itemId: admitted.plan.outbox.id,
+					workerId: "v6-worker",
+				};
+				if (mode.endsWith("-session-host-terminal-ack-lost")) {
+					const sessionHost = mode.includes("-missing-") ? null : "other-host";
+					await client`update platform.conversations set host_session_ref=${sessionHost} where id=${input.conversationId}`;
+					expect(await worker.dispatch(dispatchItem)).toMatchObject({
+						outcome: "stale",
+					});
+					expect(recoveredCalls).toEqual([]);
+					expect(await read()).toEqual(before);
+					await client`update platform.conversations set host_session_ref=${input.hostSessionRef} where id=${input.conversationId}`;
+				}
+				const recovery = await worker.dispatch(dispatchItem);
+				if (missingCursor || unknownProof || wrongHostProof) {
+					expect(recovery.outcome).toBe(missingCursor ? "stale" : "retry");
+					expect(recoveredCalls.map(({ path }) => path)).toEqual(
+						missingCursor ? [] : ["v3/status"],
+					);
+					expect(await read()).toMatchObject({
+						status: finalStatus,
+						outbox_status: "retry_scheduled",
+						execution_fence: "1",
+						lease_owner: null,
+					});
+					expect(sent).toHaveLength(1);
+					return;
+				}
+				expect(recovery).toMatchObject({ outcome: "accepted" });
+				expect(await read()).toEqual({
+					...before,
+					outbox_fence: "2",
+					outbox_status: "succeeded",
+				});
+				expect(recoveredCalls.map((call) => call.path)).toEqual([
+					"v3/status",
+					"events/ack",
+					"events/read",
+				]);
+				for (const [index, command] of [
+					"session.status",
+					"events.ack",
+					"events.persist",
+				].entries()) {
+					expect(recoveredCalls[index]?.grant).toMatchObject({
+						purpose: "control",
+						allowedCommands: [command],
+						principal: authority.principal,
+						agentId: authority.agentId,
+						conversationId: authority.conversationId,
+						executionId: input.executionId,
+						sessionGeneration: input.sessionGeneration,
+						hostSessionRef: input.hostSessionRef,
+						operation: { deliveryFence: 1, executionDeliveryFence: 1 },
+					});
+				}
+				expect(recoveredCalls.slice(1).map(({ cursor }) => cursor)).toEqual([
+					lostAckCursor,
+					lostAckCursor,
+				]);
+				if (previousControl) {
+					for (const { grant } of recoveredCalls)
+						expect(grant).toMatchObject({
+							...previousControl,
+							reason: "authorization_revoked",
+						});
+					expect(
+						await client`
+						select id, reason from platform.task_control_records where execution_id=${input.executionId}
+					`,
+					).toEqual([
+						{
+							id: previousControl.controlRecordId,
+							reason: "authorization_revoked",
+						},
+					]);
+				}
 			} else expect(decision).toMatchObject({ outcome: "accepted" });
 			if (mode === "normal") {
 				const renew = httpPaths.indexOf(
@@ -1425,6 +1823,11 @@ it.each([
 				).toBeGreaterThan(renew);
 			}
 			expect(sent).toHaveLength(1);
+			if (skill) {
+				expect(skill.nativeInvocations()).toBe(1);
+				expect(await skill.sideEffects()).toBe(2); // First seed Turn and one Skill.
+				return;
+			}
 			expect(sent[0]).toMatchObject({
 				schemaVersion: 6,
 				executionId: admitted.plan.executionId,
@@ -1484,6 +1887,7 @@ it.each([
 		} finally {
 			await runtime.close();
 			await codex?.close();
+			await skill?.close();
 			authority.hostSessionRef = originalHost;
 			await authorization.close();
 			await eventTransaction.close();

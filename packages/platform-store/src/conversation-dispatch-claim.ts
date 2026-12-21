@@ -34,6 +34,7 @@ import {
 	bindingMatches,
 	cancelNeverSentNativeForStoppedAgent,
 	cancelStoppedTurn,
+	executionUnsent,
 	failUnsentTurn,
 	isolationProjection,
 	lockConversation,
@@ -413,15 +414,39 @@ export async function claimWork(
 	// 墙钟恢复预算继续计时（Runtime HLD §7.3）。#4266：可靠终态的原 Turn 仍须排空事件/ACK，
 	// 只豁免同一原操作的控制工作；首次投递与重提仍须 Sandbox 就绪。原生能力调用
 	// 只有记录了 Host Session Ref 时才沿原操作查询，否则恢复会重放投递，仍须 Sandbox 就绪。
+	const nativeTerminal =
+		(selectedOperation === "conversation.native-capability.invoke.v1" ||
+			selectedOperation === "conversation.native-capability.invoke.v2") &&
+		terminal(execution.status);
+	const acceptedNativeTerminal =
+		nativeTerminal &&
+		execution.runtime_submit_protocol === "v4" &&
+		conversation.host_session_ref !== null &&
+		conversation.host_session_ref ===
+			execution.original_submit_host_session_ref &&
+		conversation.host_session_ref ===
+			execution.accepted_original_host_session_ref &&
+		(safeCounter(execution.delivery_fence) ?? 0) > 0;
+	// A missing or replaced Conversation Host does not erase the original
+	// acceptance, send pin or committed cursor. Keep that Outbox recoverable.
+	if (
+		nativeTerminal &&
+		!acceptedNativeTerminal &&
+		(conversation.host_session_ref === null ||
+			execution.runtime_submit_protocol === "v4") &&
+		!executionUnsent(execution, conversation)
+	)
+		return { outcome: "stale" };
 	const terminalControlDrain =
 		!payload.metadataRecovery &&
 		!isolationWork &&
-		isConversationTerminalControlDrainV1({
-			operation: selectedOperation,
-			executionStatus: execution.status,
-			executionDeliveryFence: safeCounter(execution.delivery_fence) ?? 0,
-			hostSessionRef: conversation.host_session_ref,
-		});
+		(acceptedNativeTerminal ||
+			isConversationTerminalControlDrainV1({
+				operation: selectedOperation,
+				executionStatus: execution.status,
+				executionDeliveryFence: safeCounter(execution.delivery_fence) ?? 0,
+				hostSessionRef: conversation.host_session_ref,
+			}));
 	const statusRecovery =
 		isExecutionOperation(selectedOperation) &&
 		(execution.status === "processing" ||
@@ -569,15 +594,30 @@ export async function claimWork(
 	}
 	const [terminalEvent] =
 		terminal(execution.status) && execution.last_runtime_cursor
-			? await transaction<{ seen: boolean }[]>`
+			? await transaction<{ seen: boolean; committed: boolean }[]>`
 			select exists (
+				select 1 from platform.conversation_events event
+				where event.conversation_id = ${conversation.id} and event.execution_id = ${execution.execution_id}
+					and event.source = 'runtime' and event.event_type = 'execution.status'
+					and event.event_payload->>'status' = ${execution.status} and event.runtime_cursor is not null
+					and (not ${acceptedNativeTerminal} or event.conversation_cursor <= (
+						select max(committed.conversation_cursor) from platform.conversation_events committed
+						where committed.conversation_id = event.conversation_id and committed.execution_id = event.execution_id
+							and committed.source = 'runtime' and committed.runtime_cursor = ${execution.last_runtime_cursor}
+					))
+			) as seen, exists (
 				select 1 from platform.conversation_events
 				where conversation_id = ${conversation.id} and execution_id = ${execution.execution_id}
-					and source = 'runtime' and event_type = 'execution.status'
-					and event_payload->>'status' = ${execution.status} and runtime_cursor is not null
-			) as seen
+					and source = 'runtime' and runtime_cursor = ${execution.last_runtime_cursor}
+			) as committed
 		`
 			: [];
+	if (
+		acceptedNativeTerminal &&
+		execution.last_runtime_cursor &&
+		!terminalEvent?.committed
+	)
+		throw new StaleDispatchLease();
 	// #3373：墙钟恢复预算与未提交重提窗口都按数据库时钟计算，Core 只比较时长。
 	const [recovery] =
 		currentExecutionStatus === "unknown"
@@ -666,7 +706,8 @@ export async function claimWork(
 			(execution.status === "unknown" || execution.status === "processing")) ||
 			(selectedOperation === "conversation.turn.stop.v1" &&
 				stop?.status === "submitted") ||
-			selectedOperation === "conversation.native-capability.invoke.v2")
+			selectedOperation === "conversation.native-capability.invoke.v2" ||
+			acceptedNativeTerminal)
 			? {
 					acceptedOriginalHostSessionRef:
 						execution.accepted_original_host_session_ref,
