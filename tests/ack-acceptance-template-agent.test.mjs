@@ -379,6 +379,95 @@ test("cancellation waits for an issued write before cleanup and blocks late read
 	assert.ok(signal.aborted);
 });
 
+test("the final Owner read rejects incomplete or changed Agent state without opening a conversation", async () => {
+	for (const [json, failure] of [
+		[undefined, "ACCEPTANCE_AGENT_STATE_INVALID"],
+		[{ ...ready, configuration: undefined }, "ACCEPTANCE_AGENT_STATE_INVALID"],
+		[
+			{
+				...ready,
+				configuration: {
+					owners: [{ userId: ownerId }],
+					availability: undefined,
+				},
+			},
+			"ACCEPTANCE_AGENT_STATE_INVALID",
+		],
+		[{ ...ready, agentId: "other-agent" }, "ACCEPTANCE_AGENT_SUBJECT_MISMATCH"],
+		[
+			{ ...ready, source: { kind: "standard", templateId: "pi" } },
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
+		],
+		[
+			{
+				...ready,
+				configuration: {
+					...ready.configuration,
+					owners: [{ userId: ownerId }, { userId: "other" }],
+				},
+			},
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
+		],
+		[
+			{
+				...ready,
+				configuration: {
+					...ready.configuration,
+					availability: [{ kind: "user", userId: "other" }],
+				},
+			},
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
+		],
+		[
+			{ ...ready, serviceAvailability: "starting" },
+			"ACCEPTANCE_AGENT_STATE_NOT_READY",
+		],
+	]) {
+		const calls = [];
+		const f = fixture(async (_method, path) => {
+			calls.push(path);
+			if (path === "/api/v2/agent-applications") return success;
+			return { status: 200, json: ready };
+		});
+		const flow = createAcceptanceSessionFlow({
+			authenticatedHeaders: () => authenticatedHeaders,
+			ownedHeaders: () => ownedHeaders,
+			cancellation: f.cancellation,
+			openEvents() {
+				assert.fail("opened events after ownership or readiness changed");
+			},
+			async request(_method, path) {
+				calls.push(path);
+				if (path.endsWith("/model-candidates"))
+					return { status: 200, json: { candidates: model.options } };
+				if (path.startsWith("/api/v2/agents/")) return { status: 200, json };
+				return { status: 500 };
+			},
+		});
+		const result = await flow.runTemplateJourney(
+			{ userId: ownerId },
+			{
+				...f.operations,
+				templateId: "codex",
+				relayKey,
+				settings: {
+					preferredModelId: "chosen",
+					modelId: "chosen",
+					reasoningLevel: "high",
+				},
+			},
+		);
+		assert.equal(result.error, failure);
+		assert.equal(result.passed, false);
+		assert.deepEqual(calls, [
+			"/api/v2/agent-applications/model-candidates",
+			"/api/v2/agent-applications",
+			"/api/v2/agents/fixture%2Fagent",
+			"/api/v2/agents/fixture%2Fagent",
+		]);
+	}
+});
+
 test("the real session callbacks select the model, wait for Agent readiness, then continue as Owner", async () => {
 	const steps = [];
 	const expectedModel = { ...model, defaultReasoningLevel: "high" };
@@ -437,7 +526,7 @@ test("the real session callbacks select the model, wait for Agent readiness, the
 			if (path === "/api/v2/agents/fixture%2Fagent") {
 				steps.push("owner-read");
 				assert.ok(options.headers.cookie === "synthetic-owner");
-				return { status: 200 };
+				return { status: 200, json: ready };
 			}
 			if (path === "/api/v1/agents/fixture%2Fagent/conversations") {
 				steps.push("conversation");

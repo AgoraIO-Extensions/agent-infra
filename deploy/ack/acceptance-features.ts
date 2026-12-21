@@ -147,9 +147,9 @@ export function createAcceptanceFeatures<User extends FeatureOwner>({
 				if (current.managementStatus === "stopped") {
 					const started = await write(user, "POST", `/api/v2/agents/${encode(agentId)}/lifecycle`, {
 						headers: { "idempotency-key": uuid() },
-						body: { schemaVersion: 1, command: "start" },
+						body: { schemaVersion: 1, command: "restart" },
 					});
-					if (![200, 202].includes(started.status)) responseError("feature agent start", started);
+					if (![200, 202].includes(started.status)) responseError("feature agent restart", started);
 				}
 			}
 			await ready(agentId, user);

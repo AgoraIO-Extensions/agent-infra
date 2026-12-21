@@ -3,6 +3,9 @@ import test from "node:test";
 import { createAcceptanceFeatures } from "../deploy/ack/acceptance-features.ts";
 import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
 import { createAcceptanceSessionFlow } from "../deploy/ack/acceptance-session.ts";
+import protocol from "../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with {
+	type: "json",
+};
 
 const now = Date.parse("2026-12-20T00:00:00Z");
 const future = new Date(now + 30 * 86_400_000).toISOString();
@@ -148,7 +151,14 @@ function fixture({
 			return details(path, options);
 		if (path.endsWith("/lifecycle")) {
 			assert.equal(options.headers.cookie, "fixture-auth");
-			assert.deepEqual(body, { schemaVersion: 1, command: "start" });
+			assert.equal(options.headers.origin, "https://fixture.invalid");
+			assert.equal(options.headers.authorization, undefined);
+			const contract =
+				protocol.components.schemas.AgentLifecycleCommandRequestV1.oneOf[0]
+					.properties;
+			assert.equal(body.schemaVersion, contract.schemaVersion.const);
+			assert.ok(contract.command.enum.includes(body.command));
+			assert.deepEqual(body, { schemaVersion: 1, command: "restart" });
 			return response(202);
 		}
 		if (path.endsWith("/file-limits")) {

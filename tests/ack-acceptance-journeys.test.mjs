@@ -175,6 +175,16 @@ async function fixture(t, { scenario, env, chosen }) {
 		serviceAvailability: "ready",
 		configuration: { owners: [{ userId: boundOwnerId }], availability: [] },
 	});
+	if (scenario === "cancel-feature-approval") {
+		const applicationId = "synthetic-feature-application";
+		applications.set(applicationId, {
+			...row(featureId, "codex", `acceptance-${env}-features`),
+			applicationId,
+			applicant: { userId: boundOwnerId },
+			status: "pending_approval",
+		});
+	}
+
 	function emit(conversation) {
 		if (!conversation.text || !conversation.stream) return;
 		const { conversationId, executionId } = conversation;
@@ -322,6 +332,10 @@ async function fixture(t, { scenario, env, chosen }) {
 			const application = applications.get(path.split("/")[4]);
 			assert.ok(application);
 			trace.push("approval-read:" + application.source.templateId);
+			if (scenario === "cancel-feature-approval") {
+				cancellation.cancel();
+				return reply(200, application);
+			}
 			return reply(200, { ...application, status: "creating" });
 		}
 		const id = path.split("/")[4];
@@ -617,6 +631,12 @@ for (const {
 	{ env: "p2", scenario: "files", templates: [], features: ["files"] },
 	{ env: "p3", scenario: "skills", templates: [], features: ["skills"] },
 	{
+		env: "p2",
+		scenario: "cancel-feature-approval",
+		templates: [],
+		features: ["skills"],
+	},
+	{
 		env: "p3",
 		scenario: "four-with-features",
 		templates: allTemplates,
@@ -721,6 +741,7 @@ for (const {
 			"append",
 			"unknown-create",
 			"cancel-template",
+			"cancel-feature-approval",
 			"cancel-browser",
 			"foreign-browser-agent",
 		].includes(scenario);
@@ -741,7 +762,12 @@ for (const {
 		assert.equal(
 			f.modelRequests(),
 			selected.length +
-				Number(features.length > 0 && scenario !== "four-with-features"),
+				Number(
+					features.length > 0 &&
+						!["four-with-features", "cancel-feature-approval"].includes(
+							scenario,
+						),
+				),
 		);
 		assert.equal(
 			trace.filter((row) => row === "file-selection:" + f.featureId).length,
@@ -760,8 +786,10 @@ for (const {
 			assert.ok(!trace.includes("session-conversation:" + f.featureId));
 		} else {
 			assert.equal(f.filesWritten(), undefined);
-			for (const feature of features)
-				assert.equal(receipt.features[feature].passed, true);
+			if (scenario !== "cancel-feature-approval") {
+				for (const feature of features)
+					assert.equal(receipt.features[feature].passed, true);
+			}
 		}
 		if (scenario === "unknown-create") {
 			assert.equal(receipt.templates.opencode.stage, "create-agent");
@@ -775,6 +803,17 @@ for (const {
 					trace.indexOf("settled") < trace.indexOf("revoke"),
 			);
 		}
+		if (scenario === "cancel-feature-approval") {
+			assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
+			assert.equal(receipt.cleanupError, "ACCEPTANCE_AGENT_CLEANUP_PENDING");
+			assert.deepEqual(receipt.stoppedAgents, []);
+			assert.deepEqual(receipt.features, {});
+			assert.ok(trace.indexOf("approval-read:codex") < trace.indexOf("revoke"));
+			assert.ok(
+				!trace.some((row) => /^(create|session-conversation|stop):/u.test(row)),
+			);
+		}
+
 		if (scenario === "cancel-browser") {
 			assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
 			assert.ok(browserCompleted);

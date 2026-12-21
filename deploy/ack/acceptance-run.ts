@@ -72,9 +72,13 @@ export type AcceptanceRunReceipt = {
 	templates: Record<string, PublicTemplate>;
 	features?: Partial<Record<Feature, FeatureReceipt>>;
 	featureAgent?: string; apiCredentialRevoked?: boolean;
-	stoppedAgents?: StoppedAcceptanceAgent[]; desktopCleanupFailed?: boolean;
+	stoppedAgents?: StoppedAcceptanceAgent[]; desktopCleanupFailed?: boolean; cleanupError?: string;
 };
 
+const cleanupErrors = new Set([
+	"ACCEPTANCE_AGENT_CLEANUP_PENDING", "ACCEPTANCE_AGENT_CLEANUP_FAILED",
+	"ACCEPTANCE_CREDENTIAL_REVOCATION_FAILED", "ACCEPTANCE_DESKTOP_CLEANUP_FAILED",
+]);
 const scopes = ["agent:create", "agent:read", "agent:use", "agent:manage"] as const;
 const codes = new Set<string>(protocol.components.schemas.PilotProtocolErrorV1.anyOf.flatMap(variant => variant.properties.code.enum));
 const readinessStates = new Set(["ready", "unregistered", "unverified", "failed", "disabled", "stale", "unavailable", "pending"]);
@@ -350,7 +354,10 @@ export async function runAcceptance<Owner extends User>({
 	} finally {
 		await cancellation.settleWrites();
 		await closeAcceptanceBrowsers(loginBrowsers, desktop, receipt);
-		if (cancellation.signal.aborted) receipt.error ??= "ACCEPTANCE_CANCELLED";
+		if (cancellation.signal.aborted) {
+			if (receipt.error && cleanupErrors.has(receipt.error)) receipt.cleanupError = receipt.error;
+			receipt.error = "ACCEPTANCE_CANCELLED";
+		}
 		receipt.finishedAt = new Date(now()).toISOString();
 		receipt.passed = receipt.error === undefined && (stopAgents
 			? (receipt.stoppedAgents ?? []).every(entry => "status" in entry && entry.status === 202)

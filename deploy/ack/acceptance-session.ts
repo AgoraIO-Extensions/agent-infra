@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
-import { acceptanceApplicationFailureMessage } from "./acceptance-template-agent.ts";
+import { acceptanceApplicationFailureMessage, requireAcceptanceAgentReady } from "./acceptance-template-agent.ts";
 import { AcceptanceSseError, openAcceptanceEventStream, type AcceptanceEventConnect, type AcceptanceSseDiagnostics } from "./acceptance-session-stream.ts";
 
 type Headers = Readonly<Record<PropertyKey, unknown>>;
@@ -66,6 +66,7 @@ export type AcceptanceModelChoice = {
 	defaultReasoningLevel: string | undefined;
 };
 type TemplateJourney = {
+	agentName: string;
 	templateId: string;
 	relayKey: string;
 	settings: ModelSettings;
@@ -214,7 +215,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 	}
 
 	/** Run the existing Owner template flow. Agent provisioning and readiness use the supplied operations. */
-	async function runTemplateJourney(user: User, { templateId, relayKey, settings, idempotencyKey, createAgent, waitAgentReady }: TemplateJourney) {
+	async function runTemplateJourney(user: User, { agentName, templateId, relayKey, settings, idempotencyKey, createAgent, waitAgentReady }: TemplateJourney) {
 		const result: TemplateAcceptanceReceipt = { stage: "candidates" };
 		const started = now();
 		try {
@@ -241,6 +242,7 @@ export function createAcceptanceSessionFlow<User extends Owner>({
 			result.agentReadySeconds = seconds(now() - started);
 			const agent = await call("GET", `/api/v2/agents/${encodeURIComponent(agentId)}`, { headers: authenticatedHeaders(user) });
 			if (agent.status !== 200) throw new AcceptanceFailure(`owner agent read returned ${status(agent)}`);
+			requireAcceptanceAgentReady(agent.json, { agentId, name: agentName, templateId, ownerId: user.userId });
 
 			result.stage = "conversation";
 			const conversation = await createConversation(user, agentId);

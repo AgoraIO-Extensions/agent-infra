@@ -78,22 +78,36 @@ async function poll({
 	}
 }
 
+function isAcceptanceAgentReady(value: unknown, scope: Scope & { agentId: string }) {
+	const agent = record(value);
+	const source = record(agent?.source);
+	const configuration = record(agent?.configuration);
+	if (!agent || !validId(agent.agentId) || !validId(agent.name) || !validId(source?.kind) ||
+		(source.kind === "standard" && !validId(source.templateId)) ||
+		!Array.isArray(configuration?.owners) || !configuration.owners.length ||
+		!configuration.owners.every(owner => validId(record(owner)?.userId)) || !Array.isArray(configuration.availability) ||
+		!statuses.includes(agent.managementStatus) ||
+		(agent.serviceAvailability !== null && !availabilities.includes(agent.serviceAvailability)))
+		return fail("ACCEPTANCE_AGENT_STATE_INVALID");
+	if (agent.agentId !== scope.agentId || !matchesOwnerScope(agent, scope)) return fail("ACCEPTANCE_AGENT_SUBJECT_MISMATCH");
+	if (agent.managementStatus === "creation_failed") fail("ACCEPTANCE_AGENT_CREATION_FAILED");
+	if (agent.managementStatus === "disabled") fail("ACCEPTANCE_AGENT_DISABLED");
+	if (agent.managementStatus === "stopped") fail("ACCEPTANCE_AGENT_STOPPED");
+	if (agent.serviceAvailability === "unavailable") fail("ACCEPTANCE_AGENT_SERVICE_UNAVAILABLE");
+	return agent.managementStatus === "available" && agent.serviceAvailability === "ready";
+}
+
+export function requireAcceptanceAgentReady(value: unknown, scope: Scope & { agentId: string }) {
+	if (!isAcceptanceAgentReady(value, scope)) fail("ACCEPTANCE_AGENT_STATE_NOT_READY");
+}
+
 export function waitAcceptanceAgentReady(input: Browser & Scope & { agentId: string; timeoutMs?: number }) {
 	const { agentId } = input;
 	if (!validId(agentId) || (input.timeoutMs !== undefined &&
 		(!Number.isSafeInteger(input.timeoutMs) || input.timeoutMs < 1 || input.timeoutMs > timeout))) return fail("ACCEPTANCE_AGENT_STATE_INVALID");
 	return poll(input, `/api/v2/agents/${encodeURIComponent(agentId)}`, response => {
 		if (response.status !== 200) fail("ACCEPTANCE_AGENT_STATE_FAILED");
-		const agent = record(response.json);
-		if (!agent || !validId(agent.agentId) || !statuses.includes(agent.managementStatus) ||
-			(agent.serviceAvailability !== null && !availabilities.includes(agent.serviceAvailability)))
-			return fail("ACCEPTANCE_AGENT_STATE_INVALID");
-		if (agent.agentId !== agentId || !matchesOwnerScope(agent, input)) return fail("ACCEPTANCE_AGENT_SUBJECT_MISMATCH");
-		if (agent.managementStatus === "creation_failed") fail("ACCEPTANCE_AGENT_CREATION_FAILED");
-		if (agent.managementStatus === "disabled") fail("ACCEPTANCE_AGENT_DISABLED");
-		if (agent.managementStatus === "stopped") fail("ACCEPTANCE_AGENT_STOPPED");
-		if (agent.serviceAvailability === "unavailable") fail("ACCEPTANCE_AGENT_SERVICE_UNAVAILABLE");
-		return agent.managementStatus === "available" && agent.serviceAvailability === "ready";
+		return isAcceptanceAgentReady(response.json, input);
 	}, "ACCEPTANCE_AGENT_STATE_TIMEOUT", "ACCEPTANCE_AGENT_STATE_FAILED", input.timeoutMs);
 }
 
@@ -130,6 +144,7 @@ export function createAcceptanceApplication(input: Browser & Scope & {
 	}
 	let submitted = false;
 	return {
+		agentName: name,
 		idempotencyKey: name,
 		waitForApproval,
 		async createAgent(modelConfiguration: AcceptanceModelChoice) {
