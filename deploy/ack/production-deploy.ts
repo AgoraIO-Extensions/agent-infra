@@ -21,6 +21,7 @@ import { runProductionSingleAgent } from "./production-single-agent.ts";
 import { deployStatus } from "./deploy-status.ts";
 import { readVerifyManifest, verifyWorkerReadback } from "./deploy-verify.ts";
 import { deployRollback, RollbackError } from "./deploy-rollback.ts";
+import { readProtected, readRegular } from "./single-agent-input.ts";
 import type { CachePreparationReceipt } from "./production-image-cache.ts";
 import { adoptedProductionRelease, productionAdoptionHistoryLimit, type FailedApply, type ProductionAdoption } from "./production-adoption.ts";
 import { productionPreflightProtocolVersion, reclaimStalePreflightPods, type PreflightToolSource } from "./production-template-measurement.ts";
@@ -1935,7 +1936,7 @@ async function connect(context: Context): Promise<void> {
 		throw new DeployError("DEPLOY_IDENTITY_CHANGED", "executor identity differs from the plan; start a new run");
 	if (context.phase === "plan") output(context, "deploy_identity", identity);
 	writeFileSync(kubeconfigFile, config, { mode: 0o600 });
-	if (ordinaryDeploy || context.inputs.command === "diff" || commandMeasuresProduction(context.inputs.command))
+	if (ordinaryDeploy || context.inputs.command === "diff" || context.inputs.command === "rollback" || commandMeasuresProduction(context.inputs.command))
 		context.productionKubeconfig = { path: kubeconfigFile, identity: productionActionFile(kubeconfigFile, config) };
 	context.env.KUBECONFIG = kubeconfigFile;
 	context.env.AGENT_INFRA_KUBECONFIG = kubeconfigFile;
@@ -3754,10 +3755,15 @@ function readProductionDispatch(context: Context) {
 	}
 }
 
+function requireProductionDispatch(context: Context) {
+	const bound = context.productionDispatch;
+	if (!bound || !isDeepStrictEqual(readProductionDispatch(context), bound)) throw productionDispatchChanged();
+	return bound;
+}
+
 function requireProductionDispatchTool(context: Context, path: string) {
 	try {
-		const bound = context.productionDispatch;
-		if (!bound || !isDeepStrictEqual(readProductionDispatch(context), bound)) throw productionDispatchChanged();
+		const bound = requireProductionDispatch(context);
 		const file = join(bound.workspace.path, path);
 		const contents = productionDispatchGit(context, "show", bound.tree + ":" + path);
 		if (!contents || realpathSync(file) !== file || !lstatSync(file).isFile() ||
@@ -4309,6 +4315,28 @@ function productionRead(context: Context, gate?: { output: string; pending: bool
 	return productionCommand(context, gate);
 }
 
+function bindRollbackAgentSource(context: Context) {
+	const sqlFile = "operator/single-agent-release-compat.sql";
+	const source = ["production-single-agent.ts", "production-evaluation-input.ts", "single-agent-input.ts",
+		"single-agent-release-deploy.ts", "database-initialization.ts", sqlFile].map(name => {
+		const pinned = requireProductionDispatchTool(context, `deploy/ack/${name}`);
+		const selected = readRegular(pinned.file);
+		const runtime = fileURLToPath(new URL(name, import.meta.url));
+		const loaded = runtime === pinned.file ? selected : readRegular(runtime);
+		if (selected.text !== pinned.contents || loaded.text !== pinned.contents) throw productionDispatchChanged();
+		return { name, selected, loaded };
+	});
+	const sql = source.find(({ name }) => name === sqlFile)!.loaded.text;
+	return (input?: string) => {
+		requireProductionDispatch(context);
+		for (const { selected, loaded } of source) {
+			selected.confirm();
+			if (loaded !== selected) loaded.confirm();
+		}
+		if (input !== undefined && input !== sql) throw productionDispatchChanged();
+	};
+}
+
 function managedRollback(context: Context, checkOnly: boolean): void {
 	const name = checkOnly ? "rollback check" : "rollback";
 	const started = Date.now();
@@ -4320,7 +4348,11 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 	console.log(`Running ${name}`);
 	let output = "";
 	try {
-		const deployment = JSON.parse(readFileSync(join(root, "environments/prod/lane.json"), "utf8"));
+		let kubeconfig: string;
+		try { kubeconfig = confirmProductionKubeconfig(context, env); }
+		catch { throw new RollbackError("DEPLOY_ROLLBACK_PRODUCTION_KUBECONFIG_UNVERIFIED"); }
+		const laneInput = readProtected(root, "environments/prod", "lane.json");
+		const deployment = JSON.parse(laneInput.text);
 		const lane = context.lane!;
 		if (!statSync(join(root, "values-prod.yaml"), { throwIfNoEntry: false })?.isFile() ||
 			deployment.namespace !== lane.namespace || deployment.release !== lane.release ||
@@ -4338,9 +4370,30 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 			approval = { deploymentCommit, fromRevision: String(fromRevision) };
 		}
 
-		const installationFile = join(root, ".secrets/prod/material/installation.json");
+		let boundInstallation: ReturnType<typeof readProtected> | undefined;
 		let material: { namespaceUid: string; installationId: string } | undefined;
-		const installation = () => material ??= JSON.parse(readFileSync(installationFile, "utf8"));
+		const installation = () => material ??= JSON.parse((boundInstallation ??=
+			readProtected(root, ".secrets/prod", "material/installation.json")).text);
+		let confirmSource: ReturnType<typeof bindRollbackAgentSource>;
+		try { confirmSource = bindRollbackAgentSource(context); }
+		catch { throw new RollbackError("DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED"); }
+		let databaseInputs: ReturnType<typeof readRegular>[] | null | undefined;
+		const bindDatabaseInputs = (revision: string | undefined, stdout: string) => {
+			if (databaseInputs !== undefined) return;
+			let values;
+			try { values = JSON.parse(stdout); }
+			catch { return; } // The adapter reports invalid Helm values.
+			const api = values?.configuration?.api ?? {};
+			if (!Object.hasOwn(api, "standard-template-target.json") || values?.postgres?.enabled !== true) return;
+			// The adapter rejects the old declaration on the target. On the current or a prior
+			// revision it can coexist with the managed target that requires revocation.
+			if (revision === String(context.inputs.revision) && Object.hasOwn(api, "standard-template-release.json")) return;
+			// Retain the inputs across the check and write calls, including the approval between them.
+			try {
+				databaseInputs = [readRegular(join(root, "values-prod.yaml")), readRegular(join(root, "values-generic-chart-prod.yaml")),
+					readProtected(root, ".secrets/prod", "material/platform-database-url")];
+			} catch { databaseInputs = null; } // Preserve the adapter's fixed database error if it also fails.
+		};
 		// The rollback guard reads installation material after checking the cluster and namespace.
 		const selected = deployRollback({
 			...lane, environment: "prod", productionHosts: deployment.productionHosts,
@@ -4349,11 +4402,30 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 				get namespaceUid() { return installation()!.namespaceUid; },
 				get installationId() { return installation()!.installationId; },
 			},
-			deploymentRoot: root, chart: executorChart, kubeconfig: env.AGENT_INFRA_KUBECONFIG!,
+			deploymentRoot: root, chart: executorChart, kubeconfig,
 			scopedNetworkReadback: env.AGENT_INFRA_PRODUCTION_IDENTITY === "service-account",
 			approval,
 		}, [String(context.inputs.revision), ...(checkOnly ? ["--check"] : [])], {
 			confirm: () => env.ASSUME_YES === "1",
+			productionSingleAgent: {
+				confirmSource(input) {
+					confirmSource(input);
+					laneInput.confirm();
+					boundInstallation?.confirm();
+					if (databaseInputs === null) throw productionDispatchChanged();
+				for (const file of databaseInputs ?? []) file.confirm();
+				},
+				start(tool, args, input) {
+					const result = spawnSync(tool, args, {
+						cwd: context.helm, env, input, timeout: 45_000, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+						stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+					});
+					const stdout = result.stdout ?? "";
+					if (tool === "helm" && args[2] === "get" && args[3] === "values" && args[6] === "--revision" && result.status === 0)
+						bindDatabaseInputs(args[7], stdout);
+					return { status: result.error ? 1 : result.status, stdout };
+				},
+			},
 			run(command, args, options) {
 				const artifact = options?.artifact && context.artifactEnvironment
 					? openArtifactEnvironment(context.work, context.artifactEnvironment) : undefined;
@@ -4367,7 +4439,7 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 					const operation = command === "helm" ? args[2] : basename(args[0]!);
 					const includeOutput = (command === "helm" && (operation === "rollback" || operation === "test")) ||
 						(command === "node" && (operation === "networkpolicy-gate.mjs" || operation === "deploy-gate.mjs" ||
-							operation === "single-agent-release-deploy.mjs" || operation === "template-publication-run.ts"));
+							operation === "template-publication-run.ts"));
 					const diagnostics = [includeOutput ? stdout : "", result.stderr].filter(Boolean).join("\n");
 					if (diagnostics) output += redactEvaluationOutput(context, `${diagnostics}\n`);
 					return { status: result.error ? 1 : result.status ?? 1, stdout };
@@ -4383,6 +4455,8 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 			(/^DEPLOY_ROLLBACK_[A-Z_]+$/u.test(error.message) || error.message === "ORDINARY_READBACK_REGISTRATION_UNAVAILABLE")
 			? error.message : "DEPLOY_ROLLBACK_INPUT_INVALID";
 		output += `\n${diagnostic}\n`;
+		if (error instanceof RollbackError && error.cause instanceof Error && /^SINGLE_AGENT_RELEASE_[A-Z_]+$/u.test(error.cause.message))
+			output += `${error.cause.message}\n`;
 		appendFileSync(context.log, `\n$ ${name}\n${output}`);
 		recordStep(context, name, error instanceof RollbackError ? error.exitCode : 2, started, output);
 		throw new DeployError("DEPLOY_STEP_FAILED", `${name} failed; see the command output Secret`);
@@ -4990,7 +5064,7 @@ export async function main(phase: string, env: NodeJS.ProcessEnv = process.env, 
 			startStage(context, "executor binding");
 			recordExecutor(context);
 			// The workflow verified the dispatch archive before starting this process.
-			if (context.inputs.command === "verify" || context.inputs.command === "diff" ||
+			if (context.inputs.command === "verify" || context.inputs.command === "diff" || context.inputs.command === "rollback" ||
 				(context.inputs.command === "deploy" && !context.inputs.resume))
 				context.productionDispatch = readProductionDispatch(context);
 			await connect(context);

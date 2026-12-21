@@ -232,13 +232,18 @@ export function issue(session, ...handoffs) {
 	return {
 		open: true,
 		type: "Issue",
-		issue: { body: provenance(session), user },
+		issue: {
+			body: provenance(session),
+			user,
+			created_at: "2026-11-01T00:00:00Z",
+		},
 		comments: handoffs.map((to, index) => {
 			const at = new Date(Date.UTC(2026, 11, 1, index)).toISOString();
 			const body = `<!-- agent-claim:start -->\nClaimed-By-Session: ${to}\nHandoff-From: ${from}\n<!-- agent-claim:end -->`;
 			from = to;
 			return {
 				body,
+				id: `synthetic-claim-${index}`,
 				author_association: "MEMBER",
 				user,
 				created_at: at,

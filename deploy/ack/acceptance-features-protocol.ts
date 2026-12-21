@@ -22,7 +22,8 @@ export type FeatureOptions<User extends FeatureOwner> = {
 	ownedHeaders(user: User): Headers;
 	session: Session<User>;
 	cancellation: AcceptanceCancellation;
-	waitAgentReady(agentId: string, token: string): Promise<void>;
+	selectedAgent?: { name: string; agentId: string };
+	waitAgentReady(agentId: string, user: User, name: string): Promise<void>;
 	files: FeatureFiles;
 	now?: () => number;
 	sleep?: (ms: number) => Promise<void>;
@@ -40,8 +41,9 @@ export const positive = (value: unknown): value is number => typeof value === "n
 
 class FeatureFailure extends Error {}
 export const reject = (message: string): never => { throw new FeatureFailure(message); };
+export const knownFeatureFailure = (error: unknown) => error instanceof FeatureFailure ? error.message : undefined;
 export const featureFailureMessage = (error: unknown) =>
-	error instanceof FeatureFailure ? error.message : acceptanceSessionFailureMessage(error) ?? "ACCEPTANCE_FEATURE_FAILED";
+	knownFeatureFailure(error) ?? acceptanceSessionFailureMessage(error) ?? "ACCEPTANCE_FEATURE_FAILED";
 export function responseError(label: string, response: Response): never {
 	const status = Number.isSafeInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : "unknown";
 	const code = response.code && apiCodes.has(response.code) ? " " + response.code : "";
@@ -56,7 +58,7 @@ export type FeatureOperations<User extends FeatureOwner> = {
 	requireAgent(user: User, agentId: string): Promise<{ managementStatus: string }>;
 	currentVersion(user: User, agentId: string): Promise<BindingVersion>;
 	bindingStatus(user: User, agentId: string, version: string): Promise<{ entries: unknown[]; configurationRevision: number }>;
-	ready(agentId: string, token: string): Promise<void>;
+	ready(agentId: string, user: User): Promise<void>;
 	wait(ms: number): Promise<void>;
 	session: Session<User>;
 	cancellation: AcceptanceCancellation;

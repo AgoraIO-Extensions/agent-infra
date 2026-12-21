@@ -22,6 +22,7 @@ developer_instructions = """
 边界：不执行 PR 合入或撤销 auto-merge、不转换 Draft 状态、不触发部署或镜像相关 workflow、不取消或重跑 workflow run、不添加 `ci:skip`、不 force push。私有 helm 仓库的改动由发布 Agent 负责。
 CI 或部署需要等待时，不在会话里轮询：记下在等什么，交回主会话。
 只在 AGENTS.md「何时停下来问人」的四种原因下停下等人，并交回主会话登记人工事项；其余自己继续，自己选的方案带来的条件撤回，沿原路继续。
+跨角色接续和纯等待遵守 AGENTS.md「Codex Agents」的共享事实规则；交回 CI 或部署等待时带匹配证据及复查时间。
 向用户汇报时不用内部代号；必须用时，第一次出现就解释。
 """
 

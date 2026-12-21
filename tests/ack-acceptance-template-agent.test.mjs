@@ -23,13 +23,36 @@ const model = {
 	defaultOptionId: "fixture%2Fendpoint:chosen",
 	defaultReasoningLevel: "high",
 };
-const token = "synthetic-token";
+const ownerId = "fixture-owner";
+const authenticatedHeaders = { cookie: "synthetic-owner" };
+const ownedHeaders = {
+	...authenticatedHeaders,
+	origin: "https://fixture.invalid",
+};
 const relayKey = "synthetic-relay-key";
 const environment = "fixture-lane";
 const stamp = "20261220T112700Z";
 const agentId = "fixture/agent";
-const ready = { agentId, status: "available", serviceAvailability: "ready" };
-const success = { status: 201, json: { agentId } };
+const scope = (templateId = "codex") => ({
+	schemaVersion: 2,
+	name: `acceptance-${environment}-${templateId}-${stamp}`,
+	source: { kind: "standard", templateId },
+	configuration: { owners: [{ userId: ownerId }], availability: [] },
+});
+const ready = {
+	...scope(),
+	agentId,
+	managementStatus: "available",
+	serviceAvailability: "ready",
+};
+const application = (templateId = "codex", status = "pending_approval") => ({
+	...scope(templateId),
+	applicationId: "fixture-application",
+	agentId,
+	status,
+	applicant: { userId: ownerId },
+});
+const success = { status: 201, json: application("codex", "creating") };
 
 function fixture(request, templateId = "codex") {
 	const cancellation = acceptanceCancellation();
@@ -54,7 +77,9 @@ function fixture(request, templateId = "codex") {
 			...runtime,
 			environment,
 			templateId,
-			token,
+			ownerId,
+			ownedHeaders,
+			authenticatedHeaders,
 			relayKey,
 			stamp,
 		}),
@@ -67,17 +92,19 @@ test("four template create callbacks preserve the original name, source, model a
 		const f = fixture(async (method, path, { headers, body, timeoutMs }) => {
 			assert.deepEqual(
 				[method, path, timeoutMs],
-				["POST", "/api/v2/agents", 190_000],
+				["POST", "/api/v2/agent-applications", 190_000],
 			);
 			assert.ok(
-				headers.authorization === `Bearer ${token}` &&
+				headers.cookie === ownedHeaders.cookie &&
+					headers.origin === ownedHeaders.origin &&
+					!headers.authorization &&
 					headers["idempotency-key"] === expectedName,
 			);
 			assert.ok(body.defaultRelayKey === relayKey);
 			assert.deepEqual(
 				{ ...body, defaultRelayKey: undefined },
 				{
-					schemaVersion: 3,
+					schemaVersion: 2,
 					name: expectedName,
 					description: `agent-infra ${environment} acceptance ${stamp}`,
 					source: { kind: "standard", templateId },
@@ -89,45 +116,76 @@ test("four template create callbacks preserve the original name, source, model a
 					defaultRelayKey: undefined,
 				},
 			);
-			return success;
+			return { status: 201, json: application(templateId, "creating") };
 		}, templateId);
 		assert.ok((await f.operations.createAgent(model)) === agentId);
 		assert.deepEqual(f.waits, []);
 	}
 });
 
-test("503 and 504 retry the original request and key while the creation window is open", async () => {
-	const captured = [];
-	const f = fixture(async (_method, _path, options) => {
-		captured.push(options);
-		return [{ status: 503 }, { status: 504 }, { ...success, status: 200 }][
-			captured.length - 1
-		];
+test("only the original pending application is read until normal approval", async () => {
+	const calls = [];
+	const f = fixture(async (method, path) => {
+		calls.push([method, path]);
+		if (method === "POST") return { status: 201, json: application() };
+		return {
+			status: 200,
+			json: application(
+				"codex",
+				calls.length === 2 ? "pending_approval" : "creating",
+			),
+		};
 	});
-	assert.ok((await f.operations.createAgent(model)) === agentId);
-	assert.deepEqual(f.waits, [5_000, 5_000]);
-	assert.equal(captured.length, 3);
-	assert.ok(
-		captured.every(
-			(item) =>
-				item.headers === captured[0].headers &&
-				item.body === captured[0].body &&
-				item.timeoutMs === 190_000,
-		),
-	);
-
-	for (const elapsed of [297_000, 300_001]) {
+	assert.equal(await f.operations.createAgent(model), agentId);
+	assert.deepEqual(calls, [
+		["POST", "/api/v2/agent-applications"],
+		["GET", "/api/v2/agent-applications/fixture-application"],
+		["GET", "/api/v2/agent-applications/fixture-application"],
+	]);
+	assert.deepEqual(f.waits, [2_000]);
+});
+test("pending, rejected, withdrawn, missing, and wrong-subject approval are distinguishable", async () => {
+	for (const [read, expected] of [
+		[
+			{ status: 200, json: application() },
+			"ACCEPTANCE_APPLICATION_PENDING_APPROVAL",
+		],
+		[
+			{ status: 200, json: application("codex", "rejected") },
+			"ACCEPTANCE_APPLICATION_REJECTED",
+		],
+		[
+			{ status: 200, json: application("codex", "withdrawn") },
+			"ACCEPTANCE_APPLICATION_WITHDRAWN",
+		],
+		[{ status: 404 }, "ACCEPTANCE_APPLICATION_UNAVAILABLE"],
+		[{ status: 503 }, "ACCEPTANCE_APPLICATION_APPROVAL_UNKNOWN"],
+		[
+			{ status: 200, json: { ...application(), agentId: "foreign-agent" } },
+			"ACCEPTANCE_APPLICATION_SUBJECT_MISMATCH",
+		],
+		[
+			{
+				status: 200,
+				json: { ...application(), applicant: { userId: "foreign-owner" } },
+			},
+			"ACCEPTANCE_APPLICATION_SUBJECT_MISMATCH",
+		],
+		[
+			{ status: 200, json: { ...application(), applicationId: undefined } },
+			"ACCEPTANCE_APPLICATION_RECEIPT_INVALID",
+		],
+	]) {
 		let writes = 0;
-		const bounded = fixture(async () => {
+		const f = fixture(async (method) => {
+			if (method !== "POST") return read;
 			writes++;
-			bounded.tick(elapsed);
-			return { status: 504 };
+			return { status: 201, json: application() };
 		});
-		await assert.rejects(bounded.operations.createAgent(model), {
-			message: "ACCEPTANCE_TEMPLATE_AGENT_CREATE_TIMEOUT",
+		await assert.rejects(f.operations.createAgent(model), {
+			message: expected,
 		});
 		assert.equal(writes, 1);
-		assert.deepEqual(bounded.waits, elapsed < 300_000 ? [3_000] : []);
 	}
 });
 
@@ -135,19 +193,21 @@ test("unknown, malformed and non-retryable writes stop without leaking or replay
 	for (const [response, expected] of [
 		[
 			new Error("synthetic private transport failure"),
-			"ACCEPTANCE_TEMPLATE_AGENT_CREATE_UNKNOWN",
+			"ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN",
 		],
 		[
 			{ status: 201, json: { unrelated: "synthetic private response" } },
-			"ACCEPTANCE_TEMPLATE_AGENT_CREATE_UNKNOWN",
+			"ACCEPTANCE_APPLICATION_RECEIPT_INVALID",
 		],
 		[
 			{ status: 500, code: "synthetic private code" },
-			"ACCEPTANCE_TEMPLATE_AGENT_CREATE_REJECTED",
+			"ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN",
 		],
+		[{ status: 503 }, "ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN"],
+		[{ status: 504 }, "ACCEPTANCE_APPLICATION_SUBMIT_UNKNOWN"],
 		[
 			{ status: 409, code: "synthetic private code" },
-			"ACCEPTANCE_TEMPLATE_AGENT_CREATE_REJECTED",
+			"ACCEPTANCE_APPLICATION_SUBMIT_REJECTED",
 		],
 	]) {
 		let writes = 0;
@@ -160,7 +220,7 @@ test("unknown, malformed and non-retryable writes stop without leaking or replay
 			message: expected,
 		});
 		await assert.rejects(f.operations.createAgent(model), {
-			message: "ACCEPTANCE_TEMPLATE_AGENT_CREATE_UNKNOWN",
+			message: "ACCEPTANCE_APPLICATION_ALREADY_ATTEMPTED",
 		});
 		assert.equal(writes, 1);
 		assert.deepEqual(f.waits, []);
@@ -170,16 +230,13 @@ test("unknown, malformed and non-retryable writes stop without leaking or replay
 test("readiness checks the selected Agent, requires both ready fields and stops on known terminal states", async () => {
 	const reads = [];
 	const f = fixture(async (method, path, options) => {
-		assert.deepEqual(
-			[method, path],
-			["GET", "/api/v2/agents/fixture%2Fagent/state"],
-		);
-		assert.ok(options.headers.authorization === `Bearer ${token}`);
+		assert.deepEqual([method, path], ["GET", "/api/v2/agents/fixture%2Fagent"]);
+		assert.deepEqual(options.headers, authenticatedHeaders);
 		reads.push(options);
 		return {
 			status: 200,
 			json: [
-				{ ...ready, status: "creating" },
+				{ ...ready, managementStatus: "creating" },
 				{ ...ready, serviceAvailability: "starting" },
 				ready,
 			][reads.length - 1],
@@ -197,7 +254,7 @@ test("readiness checks the selected Agent, requires both ready fields and stops 
 	for (const [response, code] of [
 		[
 			{ status: 200, json: { ...ready, agentId: "foreign-agent" } },
-			"ACCEPTANCE_AGENT_STATE_INVALID",
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
 		],
 		[
 			{
@@ -222,14 +279,14 @@ test("readiness checks the selected Agent, requires both ready fields and stops 
 				status: 200,
 				json: {
 					...ready,
-					status: "creation_failed",
+					managementStatus: "creation_failed",
 					failureCode: "synthetic private failure",
 				},
 			},
 			"ACCEPTANCE_AGENT_CREATION_FAILED",
 		],
 		[
-			{ status: 200, json: { ...ready, status: "disabled" } },
+			{ status: 200, json: { ...ready, managementStatus: "disabled" } },
 			"ACCEPTANCE_AGENT_DISABLED",
 		],
 	]) {
@@ -265,7 +322,15 @@ test("readiness stops at 15 minutes, including a late ready response or an unres
 	const keepAlive = setTimeout(() => {}, 500);
 	try {
 		await assert.rejects(
-			waitAcceptanceAgentReady({ ...never, token, agentId, timeoutMs: 20 }),
+			waitAcceptanceAgentReady({
+				...never,
+				...scope(),
+				ownerId,
+				authenticatedHeaders,
+				templateId: "codex",
+				agentId,
+				timeoutMs: 20,
+			}),
 			{ message: "ACCEPTANCE_AGENT_STATE_TIMEOUT" },
 		);
 	} finally {
@@ -312,33 +377,102 @@ test("cancellation waits for an issued write before cleanup and blocks late read
 	pending.cancellation.cancel();
 	await blocked;
 	assert.ok(signal.aborted);
+});
 
-	const retryCancellation = acceptanceCancellation();
-	let attempted = 0;
-	const retry = createAcceptanceTemplateAgent({
-		environment,
-		templateId: "codex",
-		token,
-		relayKey,
-		stamp,
-		cancellation: retryCancellation,
-		request: async () => {
-			attempted++;
-			return { status: 503 };
-		},
-		sleep: async () => retryCancellation.cancel(),
-	});
-	await assert.rejects(retry.createAgent(model), {
-		message: "ACCEPTANCE_CANCELLED",
-	});
-	assert.equal(attempted, 1);
+test("the final Owner read rejects incomplete or changed Agent state without opening a conversation", async () => {
+	for (const [json, failure] of [
+		[undefined, "ACCEPTANCE_AGENT_STATE_INVALID"],
+		[{ ...ready, configuration: undefined }, "ACCEPTANCE_AGENT_STATE_INVALID"],
+		[
+			{
+				...ready,
+				configuration: {
+					owners: [{ userId: ownerId }],
+					availability: undefined,
+				},
+			},
+			"ACCEPTANCE_AGENT_STATE_INVALID",
+		],
+		[{ ...ready, agentId: "other-agent" }, "ACCEPTANCE_AGENT_SUBJECT_MISMATCH"],
+		[
+			{ ...ready, source: { kind: "standard", templateId: "pi" } },
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
+		],
+		[
+			{
+				...ready,
+				configuration: {
+					...ready.configuration,
+					owners: [{ userId: ownerId }, { userId: "other" }],
+				},
+			},
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
+		],
+		[
+			{
+				...ready,
+				configuration: {
+					...ready.configuration,
+					availability: [{ kind: "user", userId: "other" }],
+				},
+			},
+			"ACCEPTANCE_AGENT_SUBJECT_MISMATCH",
+		],
+		[
+			{ ...ready, serviceAvailability: "starting" },
+			"ACCEPTANCE_AGENT_STATE_NOT_READY",
+		],
+	]) {
+		const calls = [];
+		const f = fixture(async (_method, path) => {
+			calls.push(path);
+			if (path === "/api/v2/agent-applications") return success;
+			return { status: 200, json: ready };
+		});
+		const flow = createAcceptanceSessionFlow({
+			authenticatedHeaders: () => authenticatedHeaders,
+			ownedHeaders: () => ownedHeaders,
+			cancellation: f.cancellation,
+			openEvents() {
+				assert.fail("opened events after ownership or readiness changed");
+			},
+			async request(_method, path) {
+				calls.push(path);
+				if (path.endsWith("/model-candidates"))
+					return { status: 200, json: { candidates: model.options } };
+				if (path.startsWith("/api/v2/agents/")) return { status: 200, json };
+				return { status: 500 };
+			},
+		});
+		const result = await flow.runTemplateJourney(
+			{ userId: ownerId },
+			{
+				...f.operations,
+				templateId: "codex",
+				relayKey,
+				settings: {
+					preferredModelId: "chosen",
+					modelId: "chosen",
+					reasoningLevel: "high",
+				},
+			},
+		);
+		assert.equal(result.error, failure);
+		assert.equal(result.passed, false);
+		assert.deepEqual(calls, [
+			"/api/v2/agent-applications/model-candidates",
+			"/api/v2/agent-applications",
+			"/api/v2/agents/fixture%2Fagent",
+			"/api/v2/agents/fixture%2Fagent",
+		]);
+	}
 });
 
 test("the real session callbacks select the model, wait for Agent readiness, then continue as Owner", async () => {
 	const steps = [];
 	const expectedModel = { ...model, defaultReasoningLevel: "high" };
 	const f = fixture(async (_method, path, options) => {
-		if (path === "/api/v2/agents") {
+		if (path === "/api/v2/agent-applications") {
 			steps.push("provision");
 			assert.deepEqual(options.body.modelConfiguration, expectedModel);
 			return success;
@@ -392,7 +526,7 @@ test("the real session callbacks select the model, wait for Agent readiness, the
 			if (path === "/api/v2/agents/fixture%2Fagent") {
 				steps.push("owner-read");
 				assert.ok(options.headers.cookie === "synthetic-owner");
-				return { status: 200 };
+				return { status: 200, json: ready };
 			}
 			if (path === "/api/v1/agents/fixture%2Fagent/conversations") {
 				steps.push("conversation");
@@ -439,8 +573,8 @@ test("the real session callbacks select the model, wait for Agent readiness, the
 		"submit",
 	]);
 	assert.ok(
-		![relayKey, token, owner.userId, "READY"].some((secret) =>
-			JSON.stringify(result).includes(secret),
+		![relayKey, authenticatedHeaders.cookie, owner.userId, "READY"].some(
+			(secret) => JSON.stringify(result).includes(secret),
 		),
 	);
 });

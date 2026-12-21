@@ -50,9 +50,10 @@ async function approvedRepository(root: string) {
 async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
 	const access = accessCommands.get(command ?? "");
+	const arcAction = command === "apply" || command === "ci-runners";
 	const production = command === "production-caches" || command === "production-workloads" || command === "production-secrets";
 	assert(command === "production-history" || command === "status" || command === "preview-deploy" ||
-		command === "preview-inputs" || command === "secrets" || production || access, invalidArguments);
+		command === "preview-inputs" || command === "secrets" || production || arcAction || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -84,7 +85,10 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 		kubeconfig.requireUnchanged();
 		repository?.requireUnchanged();
 	};
-	const io = await historyInstallClient(config, env, signal, requireUnchanged);
+	const arc = arcAction ? (await import("./scale-set-installation.ts"))
+		.prepareRunnerScaleSetsFromDeployment(command, root, { protectedSource, requireUnchanged, signal }) : undefined;
+	if (arc) assert(arc.kubeSystemUid === clusterUid, invalidLane);
+	const io = await historyInstallClient(config, env, signal, arc?.requireUnchanged ?? requireUnchanged);
 	const kubectl = ([timeout, ...args]: string[], input?: string) => {
 		// The bound client supplies the declared timeout.
 		assert(timeout === "--request-timeout=30s", invalidArguments);
@@ -191,6 +195,8 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 			});
 		} else if (access) {
 			await access({ cluster: { kubeSystemUid: clusterUid } }, { kubectl });
+		} else if (arc) {
+			await arc.install(io.installation);
 		} else await installProductionHelmHistory(io);
 	} finally {
 		await io.close();
@@ -210,7 +216,7 @@ if (import.meta.main) {
 		report = await install(process.argv.slice(2), process.env, controller.signal);
 	} catch (error) {
 		failure = error instanceof Error && (error.message === "RUNNER_CLUSTER_UID_INVALID" || error.message === previewInputFailure ||
-			/^RUNNER_(?:INSTALL|PRODUCTION_INSTALLATION|WORKLOAD|CACHE|RELEASE_SECRET|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY|SECRET)_[A-Z_]+$/u.test(error.message))
+			/^RUNNER_(?:ARC|INSTALL|PRODUCTION_INSTALLATION|WORKLOAD|CACHE|RELEASE_SECRET|HISTORY|STORAGE|ACCESS|STATUS|PREVIEW_DEPLOY|SECRET)_[A-Z_]+$/u.test(error.message))
 			? error.message : "RUNNER_INSTALL_FAILED";
 	} finally {
 		// Keep signal handlers active while events queued during synchronous cleanup are delivered.

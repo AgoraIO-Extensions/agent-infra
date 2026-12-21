@@ -137,7 +137,7 @@ test("one bounded listener ignores other suites, rereads the exact completion on
 		reads++;
 		if (reads === 1) {
 			assert.equal(listeners, 1);
-			assert.equal(fresh, false);
+			assert.equal(fresh, true);
 			return run;
 		}
 		assert.equal(fresh, true);
@@ -541,7 +541,7 @@ test("a current-head change wins over an older in-flight run response", async (t
 	assert.equal(result.conclusion, undefined);
 });
 
-test("native CI notices cover only the same result from the same run attempt", async (t) => {
+test("legacy native CI notices without structured evidence cannot cover a run result", async (t) => {
 	const { main, patrolPrWaits } = await import(
 		"../scripts/dev-agents/pr-wait.mjs"
 	);
@@ -553,13 +553,11 @@ test("native CI notices cover only the same result from the same run attempt", a
 			title: "same success",
 			native: "passed",
 			conclusion: "success",
-			covered: true,
 		},
 		{
 			title: "same failure",
 			native: "failed",
 			conclusion: "failure",
-			covered: true,
 		},
 		{ title: "different result", native: "passed", conclusion: "failure" },
 		{
@@ -859,13 +857,13 @@ test("suite completion during another process's first read is matched after the 
 						await handler.event(event);
 					},
 				});
-				assert.deepEqual(requests, [false]);
+				assert.deepEqual(requests, [true]);
 			} finally {
 				release(run);
 			}
 			await holding;
 			assert.equal(result.state, suite === 456 ? "completed" : "pending");
-			assert.deepEqual(requests, suite === 456 ? [false, true] : [false]);
+			assert.deepEqual(requests, suite === 456 ? [true, true] : [true]);
 		});
 });
 
@@ -1082,10 +1080,10 @@ test("an exact early signal that still reads queued preserves the original deadl
 	});
 	await wait();
 	assert.equal(result.checkAt, original);
-	assert.deepEqual(calls, [false, true]);
+	assert.deepEqual(calls, [true, true]);
 	now += 1000;
 	await wait();
-	assert.deepEqual(calls, [false, true, true]);
+	assert.deepEqual(calls, [true, true, true]);
 });
 
 test("CLI authentication and quota responses pause independent waits", async (t) => {
@@ -1206,17 +1204,17 @@ test("real-shaped same-head review leads share one early verification and never 
 		});
 	};
 	assert.deepEqual(await sample([otherRun, otherAttempt]), []);
-	assert.deepEqual(calls, [false]);
+	assert.deepEqual(calls, [true]);
 	assert.deepEqual(await sample([comment], [nativeReview]), []);
 	assert.deepEqual(await sample([comment], [nativeReview]), []);
 	assert.deepEqual(await sample([{ ...comment, id: "c4" }]), []);
-	assert.deepEqual(calls, [false, true]);
+	assert.deepEqual(calls, [true, true]);
 	await wait();
 	assert.equal(result.checkAt, deadline);
 	assert.equal(result.state, "pending");
 	now += 1000;
 	assert.equal((await sample([comment])).length, 1);
-	assert.deepEqual(calls, [false, true, true]);
+	assert.deepEqual(calls, [true, true, true]);
 });
 
 test("the due read bypasses a CLI cache refreshed by an early review lead", async (t) => {
@@ -1315,7 +1313,7 @@ else {
 	const reads = readFileSync(wire, "utf8").trim().split("\n").map(JSON.parse);
 	assert.deepEqual(
 		reads.map((args) => args.includes("X-GH-CACHE-TTL: 1ns")),
-		[false, true, true],
+		[true, true, true],
 	);
 });
 
@@ -1388,4 +1386,50 @@ test("an older patrol head snapshot cannot replace a newer event observation", a
 		`repos/${repo}/actions/runs/123`,
 		`repos/${repo}/pulls/${pr}`,
 	]);
+});
+
+test("first registration of a known rerun reads the current attempt once", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const h = fixture(t);
+	const reads = [];
+	const call = async () => {
+		let result;
+		await main([issue, pr, head, "ci", "run:123:2"], {
+			dir: h.dir,
+			read: async (_path, { fresh }) => {
+				reads.push(fresh);
+				return { ...run, run_attempt: fresh ? 2 : 1 };
+			},
+			out: (output) => {
+				result = JSON.parse(output);
+			},
+		});
+		return result;
+	};
+	assert.equal((await call()).state, "pending");
+	assert.equal((await call()).attempt, 2);
+	assert.deepEqual(reads, [true]);
+});
+
+test("a new target sees a higher attempt from its first shared current-run read", async (t) => {
+	const { main } = await import("../scripts/dev-agents/pr-wait.mjs");
+	const h = fixture(t);
+	let reads = 0;
+	const call = async () => {
+		let result;
+		await main([issue, pr, head, "ci", "run:123:2"], {
+			dir: h.dir,
+			read: async (_path, { fresh }) => {
+				reads++;
+				return { ...run, run_attempt: fresh ? 3 : 1 };
+			},
+			out: (output) => {
+				result = JSON.parse(output);
+			},
+		});
+		return result;
+	};
+	assert.equal((await call()).state, "attempt-changed");
+	assert.equal((await call()).attempt, 3);
+	assert.equal(reads, 1);
 });

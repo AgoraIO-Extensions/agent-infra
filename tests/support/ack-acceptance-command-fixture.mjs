@@ -37,6 +37,7 @@ const sensitive = [
 	"fixture-password",
 	"fixture-credential",
 	"fixture-agent-",
+	"fixture-application-",
 ];
 const popup = String.raw`
 const fs = require("node:fs");
@@ -102,6 +103,7 @@ export async function acceptanceCommandFixture(
 		oidc = false,
 		browser = false,
 		fileAllowlisted = true,
+		featureOnCodex = false,
 		variant = "",
 	} = {},
 ) {
@@ -117,6 +119,14 @@ export async function acceptanceCommandFixture(
 		);
 		return file;
 	}
+
+	const cancellationProbe =
+		variant === "cancel-issue"
+			? put(
+					"signal-probe.mjs",
+					'process.once("SIGTERM", () => process.send("fixture-sigterm"));',
+				)
+			: undefined;
 
 	const key = join(root, "tls-key.pem");
 	const cert = join(root, "tls-cert.pem");
@@ -145,7 +155,29 @@ export async function acceptanceCommandFixture(
 	const errors = [];
 	const agents = new Map();
 	const conversations = new Map();
-	const featureAgent = "fixture-agent-features";
+	const featureAgent = featureOnCodex
+		? "fixture-agent-codex"
+		: "fixture-agent-features";
+	const applications = new Map();
+	const previews = new Map();
+	const submissions = [];
+	if (
+		["existing-feature-application", "cancel-feature-approval"].includes(
+			variant,
+		)
+	) {
+		const applicationId = "fixture-application-features";
+		applications.set(applicationId, {
+			schemaVersion: 2,
+			applicationId,
+			agentId: featureAgent,
+			name: `acceptance-${environment}-features`,
+			source: { kind: "standard", templateId: "codex" },
+			applicant: { userId: user },
+			configuration: { owners: [{ userId: user }], availability: [] },
+			status: "pending_approval",
+		});
+	}
 	const scope = ["agent:create", "agent:read", "agent:use", "agent:manage"];
 	let child;
 	let origin;
@@ -217,12 +249,16 @@ export async function acceptanceCommandFixture(
 				"set-cookie": cookie + "; Secure; HttpOnly; Path=/; SameSite=Lax",
 			});
 		}
-		const bearer =
-			(path === "/api/v2/agents" && method === "POST") ||
-			path.endsWith("/state") ||
-			path.endsWith("/commands");
-		if (bearer) assert.equal(headers.authorization, "Bearer " + credential);
-		else assert.equal(headers.cookie, cookie);
+		assert.equal(headers.cookie, cookie);
+		assert.equal(headers.authorization, undefined);
+		assert.ok(
+			!(path === "/api/v2/agents" && method === "POST"),
+			"acceptance must use the Web application",
+		);
+		assert.ok(
+			!path.startsWith("/api/v2/admin/agent-applications"),
+			"approval belongs to the system administrator",
+		);
 		if (path === "/api/v1/session") {
 			if (
 				variant === "kubeconfig-session" ||
@@ -258,11 +294,26 @@ export async function acceptanceCommandFixture(
 					readiness: { state: "ready" },
 				})),
 			});
-		if (path === "/api/v2/me/relay-key") return reply(200, { isSet: true });
+		if (path === "/api/v2/me/relay-key") {
+			assert.equal(
+				method,
+				"GET",
+				"an existing personal setting must be preserved",
+			);
+			return reply(200, { isSet: true });
+		}
 		if (path === "/api/v2/me/api-credentials") {
 			assert.deepEqual(body.scopes, scope);
 			assert.ok(headers["idempotency-key"]);
-			if (variant === "cancel-issue") child.kill("SIGTERM");
+			if (cancellationProbe) {
+				// Hold the issuance response until the command has observed SIGTERM.
+				const delivered = once(child, "message", {
+					signal: AbortSignal.timeout(10_000),
+				});
+				assert.ok(child.kill("SIGTERM"));
+				const [signal] = await delivered;
+				assert.equal(signal, "fixture-sigterm");
+			}
 			return reply(201, {
 				metadata: {
 					credentialId: "fixture-credential",
@@ -283,8 +334,16 @@ export async function acceptanceCommandFixture(
 		if (path === "/api/v2/agents" && method === "GET")
 			return reply(200, { items: [], nextCursor: null });
 		if (path === "/api/v2/agent-applications/model-candidates") {
+			assert.equal(method, "POST");
+			assert.equal(headers.origin, origin);
 			assert.equal(body.defaultRelayKey, relay);
+			assert.ok(templates.includes(body.templateId));
+			const key = headers["idempotency-key"];
+			assert.ok(typeof key === "string" && key.length > 0);
+			assert.ok(!previews.has(key));
+			previews.set(key, body.templateId);
 			return reply(200, {
+				schemaVersion: 2,
 				candidates: [
 					{
 						endpointId: "fixture",
@@ -294,37 +353,85 @@ export async function acceptanceCommandFixture(
 				],
 			});
 		}
-		if (path === "/api/v2/agents" && method === "POST") {
-			const templateId = body.source.templateId;
-			const feature = body.name === `acceptance-${environment}-features`;
-			const agentId = feature ? featureAgent : "fixture-agent-" + templateId;
-			assert.equal(headers["idempotency-key"], body.name);
+		if (path === "/api/v2/agent-applications" && method === "GET")
+			return reply(200, {
+				items: [...applications.values()],
+				nextCursor: null,
+			});
+		if (path === "/api/v2/agent-applications" && method === "POST") {
+			const { templateId } = body.source;
+			const identity =
+				body.name === `acceptance-${environment}-features`
+					? "features"
+					: templateId;
+			const applicationId = `fixture-application-${identity}`;
+			const agentId = `fixture-agent-${identity}`;
+			const key = headers["idempotency-key"];
+			assert.equal(headers.origin, origin);
+			assert.equal(body.schemaVersion, 2);
+			assert.equal(body.source.kind, "standard");
+			assert.equal(body.defaultRelayKey, relay);
+			assert.equal(key, body.name);
+			assert.equal(previews.get(key), templateId);
+			assert.ok(!applications.has(applicationId) && !agents.has(agentId));
+			assert.deepEqual(body.coOwnerIds, []);
+			assert.deepEqual(body.availability, []);
 			assert.equal(body.modelConfiguration.defaultOptionId, "fixture:chosen");
-			agents.set(agentId, {
+			assert.equal(body.modelConfiguration.defaultReasoningLevel, "high");
+			const application = {
 				schemaVersion: 2,
+				applicationId,
 				agentId,
 				name: body.name,
 				source: body.source,
-				managementStatus: "available",
+				status: "pending_approval",
+				applicant: { userId: user },
 				configuration: { owners: [{ userId: user }], availability: [] },
-			});
+			};
+			applications.set(applicationId, application);
+			submissions.push({ key, templateId, applicationId, agentId });
 			if (variant === "unknown-create") return res.destroy();
-			return reply(201, { agentId });
+			return reply(201, application);
 		}
 		const segment = path.split("/")[4];
-		if (path.endsWith("/state"))
-			return reply(200, {
-				agentId: segment,
-				status: "available",
+		if (path.startsWith("/api/v2/agent-applications/")) {
+			assert.equal(method, "GET");
+			const application = applications.get(segment);
+			assert.ok(application);
+			assert.ok(!agents.has(application.agentId));
+			if (variant === "cancel-feature-approval") {
+				child.kill("SIGTERM");
+				return reply(200, application);
+			}
+			if (variant === "reject-application")
+				return reply(200, { ...application, status: "rejected" });
+			// Simulate approval by the administrator between application submission and Owner readback.
+			const { schemaVersion, agentId, name, source, configuration } =
+				application;
+			agents.set(agentId, {
+				schemaVersion,
+				agentId,
+				name,
+				source,
+				configuration,
+				managementStatus: "available",
 				serviceAvailability: "ready",
 			});
+			return reply(200, { ...application, status: "creating" });
+		}
 		if (path.endsWith("/lifecycle")) {
 			assert.equal(body.command, "stop");
 			assert.ok(agents.has(segment));
 			return reply(202);
 		}
-		if (path.startsWith("/api/v2/agents/") && path.split("/").length === 5)
+		if (path.startsWith("/api/v2/agents/") && path.split("/").length === 5) {
+			assert.equal(method, "GET");
+			assert.ok(
+				agents.has(segment),
+				"approved Agent must exist before Owner reads it",
+			);
 			return reply(200, agents.get(segment));
+		}
 		if (browser && path.startsWith("/agents/")) {
 			const agentId = path.split("/")[2];
 			assert.ok(agents.has(agentId));
@@ -333,6 +440,7 @@ export async function acceptanceCommandFixture(
 				.end(browserPage(agentId));
 		}
 		if (path.startsWith("/api/v1/agents/") && path.endsWith("/conversations")) {
+			assert.ok(agents.has(segment), "conversation requires an approved Agent");
 			const conversationId = "conversation-" + conversations.size;
 			conversations.set(conversationId, {
 				conversationId,
@@ -353,7 +461,7 @@ export async function acceptanceCommandFixture(
 		if (row && path.endsWith("/messages")) {
 			row.text = body.attachments
 				? fileToken
-				: row.agentId === featureAgent
+				: body.text?.startsWith("Use the ")
 					? skillToken
 					: "READY";
 			emit(row);
@@ -685,6 +793,7 @@ exports.chromium = { launch: options => chromium.launch({
 			child = spawn(
 				process.execPath,
 				[
+					...(cancellationProbe ? ["--import", cancellationProbe] : []),
 					join(dispatch, entry),
 					"--deployment-root",
 					deployment,
@@ -693,6 +802,9 @@ exports.chromium = { launch: options => chromium.launch({
 					...args,
 				],
 				{
+					...(cancellationProbe && {
+						stdio: ["ignore", "pipe", "pipe", "ipc"],
+					}),
 					env: {
 						HOME: root,
 						PATH: join(root, "bin") + ":" + process.env.PATH,
@@ -760,6 +872,8 @@ exports.chromium = { launch: options => chromium.launch({
 		kubeconfig,
 		receipt,
 		requests,
+		previews,
+		submissions,
 		agents,
 		identities,
 		state,

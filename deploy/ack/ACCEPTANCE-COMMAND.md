@@ -13,6 +13,10 @@ node deploy/ack/acceptance-command.ts --deployment-root "$deployment_root" --env
 且需要模板旅程。`--keep-agents` 保留本轮 Agent。`--stop-agents` 只停止所选环境中符合原前缀、
 属于当前 Owner 的独有 Agent。`--task-api` 仍由独立 Task 命令运行。
 
+模板的候选预览与提交共用该申请的幂等键与 Owner Web 会话。管理员按正常 Web 流程审批，命令轮询原申请，
+并在发起会话前核对同一 Agent 已就绪。p3 同时验四个模板与功能时，文件或 Skill 使用同次通过的 Codex Agent。
+申请提交结果未知时，从 Owner 的申请历史核对原操作。具体行为见[模板申请与就绪](ACCEPTANCE-TEMPLATE-AGENT.md)。
+
 p1 固定用受保护 main 派单工作区与通用 chart。p2–p5 和生产在 OIDC 登录或模板浏览器验收需要 Playwright 时，
 由受保护调用方传入独立的 `AGENT_INFRA_SOURCE_WORKTREE` 与 `AGENT_INFRA_SOURCE_SHA`。
 命令复核完整提交、工作树和浏览器依赖位置。发布来源单独用于显式绑定。普通兼容登录和仅停止可无需浏览器工作树。
