@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { webApplicationIds } from "../../../packages/platform-core/src/web-application-ids.js";
 import {
 	type IdentityAdapter,
 	type IdentityContext,
@@ -53,18 +53,5 @@ export function createDeploymentIdentityScope(identity: IdentityAdapter) {
 
 /** IDs must survive retries before the first transaction, including a restart. */
 export const allocateDeploymentApplicationIds: ManagementRouteDependencies["allocateApplicationIds"] =
-	async ({ identity, idempotencyKey }) => {
-		const digest = createHash("sha256")
-			.update(
-				JSON.stringify([
-					"platform-web-application.v2",
-					identity.userId,
-					idempotencyKey,
-				]),
-			)
-			.digest("hex");
-		return {
-			applicationId: `application_${digest}`,
-			agentId: `agent_${digest}`,
-		};
-	};
+	async ({ identity, idempotencyKey }) =>
+		webApplicationIds(identity.userId, idempotencyKey);

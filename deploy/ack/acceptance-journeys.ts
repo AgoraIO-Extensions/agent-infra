@@ -3,10 +3,11 @@ import { reject as rejectFeature } from "./acceptance-features-protocol.ts";
 import { createAcceptanceFeatures } from "./acceptance-features.ts";
 import { createAcceptanceHttpTransport } from "./acceptance-http.ts";
 import type { AcceptanceCancellation } from "./acceptance-lifecycle.ts";
+import { acceptanceP3FailureMessage, type P3Applications } from "./acceptance-p3-applications.ts";
 import type { createAcceptanceOwner } from "./acceptance-owner.ts";
 import type { runAcceptance } from "./acceptance-run.ts";
 import { createAcceptanceSessionFlow } from "./acceptance-session.ts";
-import { createAcceptanceTemplateAgent, waitAcceptanceAgentReady } from "./acceptance-template-agent.ts";
+import { createAcceptanceApplication, createAcceptanceTemplateAgent, waitAcceptanceAgentReady } from "./acceptance-template-agent.ts";
 
 type OwnerAdapter = ReturnType<typeof createAcceptanceOwner>;
 type Owner = Parameters<OwnerAdapter["authenticatedHeaders"]>[0];
@@ -23,10 +24,12 @@ type Options = Pick<Run, "origin" | "env" | "templates" | "features" | "now"> & 
 	cancellation: AcceptanceCancellation;
 	access: Pick<OwnerAdapter, "request" | "openEvents" | "authenticatedHeaders" | "ownedHeaders">;
 	models: Partial<Record<Template, Model>>;
+	p3Applications?: P3Applications;
 	browser?: Pick<Browser, "worktree" | "evidence" | "playwright">;
 	filesForAgent?(input: { environment: string; agentId: string; signal: AbortSignal }): Features["files"];
 };
 type Journeys = Pick<Run, "templateJourney" | "browserJourneys" | "featureJourneys">;
+type FeatureResult = Awaited<ReturnType<NonNullable<NonNullable<Run["featureJourneys"]>["files"]>>>;
 
 const defaultTemplates = ["codex", "claude", "opencode", "pi"] as const satisfies readonly Template[];
 const invalidRun = "ACCEPTANCE_JOURNEY_SCOPE_MISMATCH";
@@ -39,7 +42,7 @@ function refuse(message: string): never {
 
 /** Assemble one selected accept run from the existing Owner, session, browser and feature adapters. */
 export function createAcceptanceJourneys({
-	origin, env, boundOwnerId, cancellation, access, models, templates = defaultTemplates, features = [], browser, filesForAgent, now,
+	origin, env, boundOwnerId, cancellation, access, models, templates = defaultTemplates, features = [], browser, filesForAgent, now, p3Applications,
 }: Options): Journeys {
 	const http = createAcceptanceHttpTransport(origin, { cancellation });
 	const session = createAcceptanceSessionFlow<Owner>({ ...access, cancellation, now });
@@ -87,11 +90,18 @@ export function createAcceptanceJourneys({
 		templateResults.set(template, undefined);
 		const { owner, stamp, relayKey } = input;
 		const settings = model(template);
-		const agent = createAcceptanceTemplateAgent({
-			templateId: template, environment: env, stamp, relayKey, request: access.request, cancellation, now,
+		const provisioning = {
+			templateId: template, relayKey, request: access.request, cancellation, now,
 			ownerId: owner.userId, ownedHeaders: access.ownedHeaders(owner), authenticatedHeaders: access.authenticatedHeaders(owner),
-		});
-		const result = await session.runTemplateJourney(owner, { ...agent, templateId: template, relayKey, settings });
+		};
+		const planned = p3Applications?.applications.find(row => row.templateId === template);
+		const agent = planned && p3Applications
+			? createAcceptanceApplication({ ...provisioning, name: planned.name, description: "agent-infra p3 acceptance",
+				planned: { ...planned, attempted: () => p3Applications.attempted(template),
+					beforeSubmit: () => p3Applications.beforeSubmit(template),
+					recordExisting: () => p3Applications.recordExisting(template) } })
+			: createAcceptanceTemplateAgent({ ...provisioning, environment: env, stamp });
+		const result = await session.runTemplateJourney(owner, { ...agent, templateId: template, relayKey, settings, business: p3Applications?.business(template) });
 		templateResults.set(template, { passed: result.passed, agentId: result.agentId });
 		return result;
 	}
@@ -107,6 +117,13 @@ export function createAcceptanceJourneys({
 			rows[template] = { ...original };
 		}
 		browserStarted = true;
+		const business = p3Applications?.business("browser");
+		if (business && Object.values(rows).some(row => !row.passed)) return;
+		if (business?.completed()) {
+			for (const row of Object.values(results)) row.browser = { stage: "passed", passed: true, resumed: true };
+			return;
+		}
+		business?.start();
 		const browserOwner: Browser["owner"] = "raw" in owner
 			? { raw: owner.raw, address: Object.values(rows).some(row => row.passed) ? (await http.resolveHost())[0] ?? "" : "" }
 			: { employee: owner };
@@ -117,6 +134,7 @@ export function createAcceptanceJourneys({
 			const output = results[template];
 			if (!output || output.passed !== row.passed || output.agentId !== row.agentId) return refuse(invalidRun);
 		}
+		if (Object.values(rows).every(row => row.browser?.passed)) business?.complete();
 		for (const template of selectedTemplates) {
 			const journey = rows[template]!.browser;
 			if (journey) results[template]!.browser = journey;
@@ -131,6 +149,23 @@ export function createAcceptanceJourneys({
 		return featureFlow;
 	}
 
+	async function runFeature(feature: "files" | "skills", execute: () => Promise<FeatureResult>) {
+		try {
+			const business = p3Applications?.business(feature);
+			if (business?.completed()) return { stage: "passed", passed: true, resumed: true };
+			business?.start();
+			const result = await execute();
+			cancellation.signal.throwIfAborted();
+			if (result.passed) business?.complete();
+			return result;
+		} catch (error) {
+			cancellation.signal.throwIfAborted();
+			const known = acceptanceP3FailureMessage(error);
+			if (!known) throw error;
+			return { stage: "pending", passed: false, error: known };
+		}
+	}
+
 	const featureJourneys: Journeys["featureJourneys"] = selectedFeatures.size ? {
 		async ensureAgent(input) {
 			admit(input);
@@ -140,7 +175,8 @@ export function createAcceptanceJourneys({
 			const codex = templateResults.get("codex");
 			if (useTemplateAgent && (!codex?.passed || !codex.agentId)) rejectFeature("ACCEPTANCE_FEATURE_REQUIRES_APPROVED_CODEX");
 			const selectedAgent = useTemplateAgent && codex?.agentId
-				? { name: `acceptance-${env}-codex-${input.stamp}`, agentId: codex.agentId } : undefined;
+				? { name: p3Applications?.applications.find(row => row.templateId === "codex")?.name ??
+					`acceptance-${env}-codex-${input.stamp}`, agentId: codex.agentId } : undefined;
 			featureFlow = createAcceptanceFeatures<Owner>({
 				...access, session, cancellation, now, environment: env, codex: model("codex"), selectedAgent,
 				waitAgentReady: (agentId, user, name) => waitAcceptanceAgentReady({
@@ -159,14 +195,15 @@ export function createAcceptanceJourneys({
 			const flow = checkFeature(input, "files");
 			attachmentAgent = input.agentId;
 			try {
-				return await flow.filesJourney(input.agentId, input.owner);
+				return await runFeature("files", () => flow.filesJourney(input.agentId, input.owner));
 			} finally {
 				attachmentAgent = undefined;
 				attachmentFiles = undefined;
 			}
 		},
 		skills(input) {
-			return checkFeature(input, "skills").skillsJourney(input.agentId, input.owner, input.stamp);
+			const flow = checkFeature(input, "skills");
+			return runFeature("skills", () => flow.skillsJourney(input.agentId, input.owner, input.stamp));
 		},
 	} : undefined;
 
