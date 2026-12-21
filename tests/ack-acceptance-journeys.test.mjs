@@ -161,15 +161,30 @@ async function fixture(t, { scenario, env, chosen }) {
 	let filesWritten;
 	let modelRequests = 0;
 	const idFor = (template) => "synthetic-agent-" + template;
-	const featureId = idFor("features");
+	const featureId = idFor(
+		scenario === "four-with-features" ? "codex" : "features",
+	);
+	const applications = new Map();
+	const previews = new Map();
 	const row = (agentId, template, name) => ({
 		schemaVersion: 2,
 		agentId,
 		name,
 		source: { kind: "standard", templateId: template },
 		managementStatus: "available",
+		serviceAvailability: "ready",
 		configuration: { owners: [{ userId: boundOwnerId }], availability: [] },
 	});
+	if (scenario === "cancel-feature-approval") {
+		const applicationId = "synthetic-feature-application";
+		applications.set(applicationId, {
+			...row(featureId, "codex", `acceptance-${env}-features`),
+			applicationId,
+			applicant: { userId: boundOwnerId },
+			status: "pending_approval",
+		});
+	}
+
 	function emit(conversation) {
 		if (!conversation.text || !conversation.stream) return;
 		const { conversationId, executionId } = conversation;
@@ -218,20 +233,8 @@ async function fixture(t, { scenario, env, chosen }) {
 			return res
 				.writeHead(200, { "content-type": "text/html" })
 				.end("<!doctype html>");
-		const bearer =
-			(method === "POST" && path === "/api/v2/agents") ||
-			path.endsWith("/state") ||
-			path.endsWith("/commands");
-		if (bearer) {
-			assert.ok(
-				headers.authorization === "Bearer " + token &&
-					!headers.cookie &&
-					!headers.origin,
-			);
-		} else {
-			assert.ok(headers.cookie === cookie && !headers.authorization);
-			if (method !== "GET") assert.equal(headers.origin, origin);
-		}
+		assert.ok(headers.cookie === cookie && !headers.authorization);
+		if (method !== "GET") assert.equal(headers.origin, origin);
 		if (path === "/api/v1/session") {
 			trace.push("session");
 			return reply(200, { user: { userId: boundOwnerId } });
@@ -274,6 +277,8 @@ async function fixture(t, { scenario, env, chosen }) {
 		if (path === "/api/v2/agent-applications/model-candidates") {
 			modelRequests++;
 			trace.push("candidate:" + body.templateId);
+			assert.ok(headers["idempotency-key"]);
+			previews.set(headers["idempotency-key"], body.templateId);
 			assert.ok(body.defaultRelayKey === relayKey);
 			return reply(200, {
 				candidates: [
@@ -285,8 +290,15 @@ async function fixture(t, { scenario, env, chosen }) {
 				],
 			});
 		}
-		if (path === "/api/v2/agents" && method === "POST") {
+		if (path === "/api/v2/agent-applications" && method === "GET")
+			return reply(200, {
+				items: [...applications.values()],
+				nextCursor: null,
+			});
+		if (path === "/api/v2/agent-applications" && method === "POST") {
 			const template = body.source.templateId;
+			assert.equal(body.schemaVersion, 2);
+			assert.equal(previews.get(headers["idempotency-key"]), template);
 			const feature = body.name === `acceptance-${env}-features`;
 			const id = idFor(feature ? "features" : template);
 			trace.push("create:" + (feature ? "features" : template));
@@ -299,6 +311,14 @@ async function fixture(t, { scenario, env, chosen }) {
 			assert.equal(headers["idempotency-key"], body.name);
 			if (!feature)
 				assert.equal(body.name, `acceptance-${env}-${template}-${stamp}`);
+			const applicationId = "synthetic-application-" + id;
+			const application = {
+				...row(id, template, body.name),
+				status: "pending_approval",
+				applicant: { userId: boundOwnerId },
+				applicationId,
+			};
+			applications.set(applicationId, application);
 			agents.set(id, row(id, template, body.name));
 			if (scenario === "unknown-create") return res.destroy();
 			if (scenario === "cancel-template") {
@@ -306,15 +326,19 @@ async function fixture(t, { scenario, env, chosen }) {
 				await new Promise((resolve) => setImmediate(resolve));
 				trace.push("settled");
 			}
-			return reply(201, { agentId: id });
+			return reply(201, application);
+		}
+		if (path.startsWith("/api/v2/agent-applications/") && method === "GET") {
+			const application = applications.get(path.split("/")[4]);
+			assert.ok(application);
+			trace.push("approval-read:" + application.source.templateId);
+			if (scenario === "cancel-feature-approval") {
+				cancellation.cancel();
+				return reply(200, application);
+			}
+			return reply(200, { ...application, status: "creating" });
 		}
 		const id = path.split("/")[4];
-		if (path.endsWith("/state"))
-			return reply(200, {
-				agentId: id,
-				status: "available",
-				serviceAvailability: "ready",
-			});
 		if (path.endsWith("/lifecycle")) {
 			assert.equal(body.command, "stop");
 			trace.push("stop:" + id);
@@ -361,7 +385,7 @@ async function fixture(t, { scenario, env, chosen }) {
 			trace.push("submit:" + conversation.agentId);
 			conversation.text = body.attachments
 				? fileSecret
-				: conversation.agentId === featureId
+				: body.text?.startsWith("Use the ")
 					? skillSecret
 					: "READY";
 			emit(conversation);
@@ -607,6 +631,18 @@ for (const {
 	{ env: "p2", scenario: "files", templates: [], features: ["files"] },
 	{ env: "p3", scenario: "skills", templates: [], features: ["skills"] },
 	{
+		env: "p2",
+		scenario: "cancel-feature-approval",
+		templates: [],
+		features: ["skills"],
+	},
+	{
+		env: "p3",
+		scenario: "four-with-features",
+		templates: allTemplates,
+		features: ["skills"],
+	},
+	{
 		env: "p4",
 		scenario: "combined",
 		templates: ["pi"],
@@ -705,6 +741,7 @@ for (const {
 			"append",
 			"unknown-create",
 			"cancel-template",
+			"cancel-feature-approval",
 			"cancel-browser",
 			"foreign-browser-agent",
 		].includes(scenario);
@@ -724,7 +761,13 @@ for (const {
 		);
 		assert.equal(
 			f.modelRequests(),
-			selected.length + Number(features.length > 0),
+			selected.length +
+				Number(
+					features.length > 0 &&
+						!["four-with-features", "cancel-feature-approval"].includes(
+							scenario,
+						),
+				),
 		);
 		assert.equal(
 			trace.filter((row) => row === "file-selection:" + f.featureId).length,
@@ -743,8 +786,10 @@ for (const {
 			assert.ok(!trace.includes("session-conversation:" + f.featureId));
 		} else {
 			assert.equal(f.filesWritten(), undefined);
-			for (const feature of features)
-				assert.equal(receipt.features[feature].passed, true);
+			if (scenario !== "cancel-feature-approval") {
+				for (const feature of features)
+					assert.equal(receipt.features[feature].passed, true);
+			}
 		}
 		if (scenario === "unknown-create") {
 			assert.equal(receipt.templates.opencode.stage, "create-agent");
@@ -758,6 +803,17 @@ for (const {
 					trace.indexOf("settled") < trace.indexOf("revoke"),
 			);
 		}
+		if (scenario === "cancel-feature-approval") {
+			assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
+			assert.equal(receipt.cleanupError, "ACCEPTANCE_AGENT_CLEANUP_PENDING");
+			assert.deepEqual(receipt.stoppedAgents, []);
+			assert.deepEqual(receipt.features, {});
+			assert.ok(trace.indexOf("approval-read:codex") < trace.indexOf("revoke"));
+			assert.ok(
+				!trace.some((row) => /^(create|session-conversation|stop):/u.test(row)),
+			);
+		}
+
 		if (scenario === "cancel-browser") {
 			assert.equal(receipt.error, "ACCEPTANCE_CANCELLED");
 			assert.ok(browserCompleted);
@@ -792,7 +848,9 @@ for (const {
 				trace.filter((row) => row.startsWith("create:")),
 				[
 					...selected.map((template) => `create:${template}`),
-					...(features.length ? ["create:features"] : []),
+					...(features.length && scenario !== "four-with-features"
+						? ["create:features"]
+						: []),
 				],
 			);
 		}

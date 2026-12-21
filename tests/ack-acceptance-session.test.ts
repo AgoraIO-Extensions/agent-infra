@@ -15,6 +15,18 @@ import {
 } from "../deploy/ack/acceptance-session.ts";
 
 const owner = { userId: "fixture-owner" };
+
+function readyAgent(agentId: string, templateId: string) {
+	return {
+		schemaVersion: 2,
+		agentId,
+		name: "fixture-agent",
+		managementStatus: "available",
+		serviceAvailability: "ready",
+		source: { kind: "standard", templateId },
+		configuration: { owners: [owner], availability: [] },
+	};
+}
 const conversationPath = "/api/v2/conversations/original";
 const ownerHeaders = { cookie: "synthetic-owner" };
 const writeHeaders = { ...ownerHeaders, origin: "https://fixture.example" };
@@ -412,7 +424,7 @@ test("the Owner template journey orders model choice, Session, single execution,
 			}
 			if (path === "/api/v2/agents/agent") {
 				order.push("Owner Agent read");
-				return { status: 200 };
+				return { status: 200, json: readyAgent("agent", "fixture-template") };
 			}
 			if (path === "/api/v1/agents/agent/conversations") {
 				order.push("conversation creation");
@@ -461,6 +473,8 @@ test("the Owner template journey orders model choice, Session, single execution,
 		exercise: async (credential) => {
 			assert.equal(credential, "synthetic-credential");
 			templates["fixture-template"] = await flow.runTemplateJourney(owner, {
+				agentName: "fixture-agent",
+				idempotencyKey: "fixture-application",
 				templateId: "fixture-template",
 				relayKey: "synthetic-relay",
 				settings: {
@@ -621,6 +635,8 @@ test("cancelling during Agent provisioning drains the existing write before rele
 		issue: async () => "synthetic-credential",
 		exercise: async () => {
 			await flow.runTemplateJourney(owner, {
+				agentName: "fixture-agent",
+				idempotencyKey: "fixture-application",
 				templateId: "fixture",
 				relayKey: "synthetic-relay",
 				settings: {
@@ -689,7 +705,8 @@ test("a late persisted reply cannot republish success or an Agent ID after cance
 						],
 					},
 				};
-			if (path === "/api/v2/agents/private-agent") return { status: 200 };
+			if (path === "/api/v2/agents/private-agent")
+				return { status: 200, json: readyAgent("private-agent", "fixture") };
 			if (path.endsWith("/conversations"))
 				return { status: 201, json: { conversationId: "original" } };
 			if (path.endsWith("/messages")) {
@@ -711,6 +728,8 @@ test("a late persisted reply cannot republish success or an Agent ID after cance
 		exercise: async () => {
 			try {
 				templates.fixture = await flow.runTemplateJourney(owner, {
+					agentName: "fixture-agent",
+					idempotencyKey: "fixture-application",
 					templateId: "fixture",
 					relayKey: "synthetic-relay",
 					settings: {

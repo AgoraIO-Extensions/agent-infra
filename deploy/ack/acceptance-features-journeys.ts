@@ -187,7 +187,7 @@ async function waitForSkill<User extends FeatureOwner>(ops: FeatureOperations<Us
 	}
 }
 
-export async function runSkillsJourney<User extends FeatureOwner>(ops: FeatureOperations<User>, agentId: string, user: User, token: string, stamp: string) {
+export async function runSkillsJourney<User extends FeatureOwner>(ops: FeatureOperations<User>, agentId: string, user: User, stamp: string) {
 	const result: SkillReceipt = { stage: "project" };
 	const started = ops.now();
 	const operation = (method: "POST" | "PUT", path: string, body: object, timeoutMs?: number) =>
@@ -257,7 +257,7 @@ export async function runSkillsJourney<User extends FeatureOwner>(ops: FeatureOp
 			skillVersionId, packageDigest, manifestDigest);
 		result.syncedSeconds = elapsed(ops.now, syncedAt);
 		const rollStarted = ops.now();
-		await ops.ready(agentId, token);
+		await ops.ready(agentId, user);
 		result.agentReadySeconds = elapsed(ops.now, rollStarted);
 
 		result.stage = "reply";
