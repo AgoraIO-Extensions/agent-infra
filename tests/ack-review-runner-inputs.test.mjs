@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAllDocuments } from "yaml";
+import { eventually, localApi } from "./ack-review-runners/local-api.mjs";
 
 const entry = fileURLToPath(
 	new URL("../deploy/ack/review-runners/render.ts", import.meta.url),
@@ -17,7 +18,23 @@ const {
 	ARC_REVIEW_CONTROLLER_CHART: controllerChart,
 	ARC_SCALE_SET_CHART: scaleSetChart,
 	ARC_REVIEW_HOOK_ZIP: hookZip,
+	ARC_REVIEW_VERIFY: verify,
+	KUBEBUILDER_ASSETS: kubeAssets,
 } = process.env;
+if (verify === "1") {
+	const missing = [
+		["ARC_REVIEW_CONTROLLER_CHART", controllerChart],
+		["ARC_SCALE_SET_CHART", scaleSetChart],
+		["ARC_REVIEW_HOOK_ZIP", hookZip],
+		["KUBEBUILDER_ASSETS", kubeAssets],
+	]
+		.filter(([, value]) => !value)
+		.map(([name]) => name);
+	if (missing.length)
+		throw new Error(
+			`Review runner verification requires ${missing.join(", ")}`,
+		);
+}
 const images = {
 	controllerImage: `registry.example.invalid/arc/controller@sha256:${"a".repeat(64)}`,
 	runnerImage: `registry.example.invalid/arc/runner@sha256:${"b".repeat(64)}`,
@@ -93,7 +110,9 @@ test("requires local archives from the pinned upstream source", (t) => {
 });
 
 test("the isolated ARC controller and runners stay inside their registration namespace", {
-	skip: !controllerChart || !scaleSetChart,
+	skip:
+		(!controllerChart || !scaleSetChart) &&
+		"requires the pinned local ARC chart archives",
 }, (t) => {
 	const docs = documents(t);
 	const namespace = "fixture-review-registration";
@@ -182,7 +201,9 @@ test("rejects egress to internal, metadata and Kubernetes API addresses before r
 });
 
 test("only the hook identity gets the permissions checked by the no-volume hook", {
-	skip: !controllerChart || !scaleSetChart,
+	skip:
+		(!controllerChart || !scaleSetChart) &&
+		"requires the pinned local ARC chart archives",
 }, (t) => {
 	const docs = documents(t);
 	const registration = "fixture-review-registration";
@@ -301,7 +322,9 @@ test("only the hook identity gets the permissions checked by the no-volume hook"
 });
 
 test("only the dedicated namespaces are selected by network and job admission policies", {
-	skip: !controllerChart || !scaleSetChart,
+	skip:
+		(!controllerChart || !scaleSetChart) &&
+		"requires the pinned local ARC chart archives",
 }, (t) => {
 	const docs = documents(t);
 	const registration = "fixture-review-registration";
@@ -363,7 +386,9 @@ test("only the dedicated namespaces are selected by network and job admission po
 });
 
 test("the pinned no-volume hook removes only the completed runner's pods and secrets", {
-	skip: !controllerChart || !scaleSetChart || !hookZip,
+	skip:
+		(!controllerChart || !scaleSetChart || !hookZip) &&
+		"requires the pinned local ARC charts and hook ZIP",
 }, async (t) => {
 	assert.equal(
 		createHash("sha256").update(readFileSync(hookZip)).digest("hex"),
@@ -536,4 +561,127 @@ test("the pinned no-volume hook removes only the completed runner's pods and sec
 	]);
 	assert.deepEqual(names, new Set(["pods/peer", "secrets/peer"]));
 	assert.deepEqual(unexpected, []);
+});
+
+test("Kubernetes admits both official hook pod shapes and rejects security-context overrides", {
+	skip:
+		(!controllerChart || !scaleSetChart || !kubeAssets) &&
+		"requires the pinned local ARC charts and Kubernetes API assets",
+	timeout: 40_000,
+}, async (t) => {
+	const docs = documents(t);
+	const call = await localApi(t, kubeAssets);
+	const collections = {
+		Namespace: "namespaces",
+		ServiceAccount: "serviceaccounts",
+		Role: "roles",
+		RoleBinding: "rolebindings",
+		ValidatingAdmissionPolicy: "validatingadmissionpolicies",
+		ValidatingAdmissionPolicyBinding: "validatingadmissionpolicybindings",
+	};
+	for (const doc of docs.filter(({ kind }) =>
+		Object.hasOwn(collections, kind),
+	)) {
+		const prefix =
+			doc.apiVersion === "v1" ? "/api/v1" : `/apis/${doc.apiVersion}`;
+		const ns = doc.metadata.namespace
+			? `/namespaces/${doc.metadata.namespace}`
+			: "";
+		const reply = await call(`${prefix}${ns}/${collections[doc.kind]}`, doc);
+		assert.equal(reply.status, 201, reply.text);
+	}
+	const jobs = "fixture-review-jobs";
+	const hook = "system:serviceaccount:fixture-review-registration:review-hook";
+	const path = `/api/v1/namespaces/${jobs}/pods?dryRun=All`;
+	const config = docs.find(({ kind }) => kind === "ConfigMap");
+	const template = parseAllDocuments(config.data["pod.yaml"])[0].toJS();
+	const action = {
+		apiVersion: "v1",
+		kind: "Pod",
+		metadata: {
+			...template.metadata,
+			name: "fixture-action",
+			namespace: jobs,
+			labels: { "runner-pod": "fixture-review-runner" },
+		},
+		spec: {
+			...template.spec,
+			restartPolicy: "Never",
+			containers: [
+				{
+					...template.spec.containers[0],
+					name: "job",
+					image:
+						"pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db",
+				},
+			],
+			volumes: ["externals", "github", "work"].map((name) => ({
+				name,
+				emptyDir: {},
+			})),
+		},
+	};
+	// v0.9.1 prepare_job adds this initializer. run_container_step has no init container.
+	const job = {
+		...action,
+		metadata: { ...action.metadata, name: "fixture-workflow" },
+		spec: {
+			...action.spec,
+			initContainers: [
+				{
+					name: "fs-init",
+					image: images.runnerImage,
+					securityContext: { runAsUser: 1001, runAsGroup: 1001 },
+				},
+			],
+		},
+	};
+	await eventually(async () => {
+		const denied = await call(path, job);
+		return (
+			denied.status !== 201 &&
+			denied.text.includes("Only the dedicated runner hook")
+		);
+	}, "local admission policy did not bind to the job namespace");
+	for (const [name, pod] of [
+		["Action", action],
+		["job", job],
+	]) {
+		await t.test(`accepts the unmodified ${name} pod shape`, async () => {
+			const reply = await call(path, pod, hook);
+			assert.equal(reply.status, 201, reply.text);
+		});
+	}
+	for (const [name, pod, field] of [
+		["Action container", action, "containers"],
+		["job initializer", job, "initContainers"],
+	]) {
+		for (const [label, change] of [
+			["UID 0", { runAsUser: 0 }],
+			["non-root override", { runAsNonRoot: false }],
+			["extra capability", { capabilities: { drop: ["ALL"], add: ["CHOWN"] } }],
+			[
+				"seccomp override",
+				{
+					seccompProfile: {
+						type: "Localhost",
+						localhostProfile: "fixture.json",
+					},
+				},
+			],
+			["privilege escalation", { allowPrivilegeEscalation: true }],
+		]) {
+			await t.test(`rejects ${label} in the ${name}`, async () => {
+				const updated = structuredClone(pod);
+				Object.assign(updated.spec[field][0].securityContext, change);
+				const reply = await call(path, updated, hook);
+				assert.equal(
+					reply.status,
+					422,
+					reply.status === 201 ? "unexpected admission" : reply.text,
+				);
+				assert.match(reply.text, /Review containers must run without/u);
+			});
+		}
+	}
 });

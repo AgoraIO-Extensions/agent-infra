@@ -48,11 +48,16 @@ node deploy/ack/review-runners/render.ts \
 
 ## 离线验证和现场交接
 
-使用固定归档运行合成测试。`review_hook_zip` 指向 v0.9.1 官方 `k8s-novolume` 发布 ZIP。
-测试核对其 SHA-256 并将 Kubernetes 请求发送到本地替身。Helm 从本地包读取，测试使用临时 HOME 和 kubeconfig。
+使用固定归档运行合成测试。`review_hook_zip` 指向 v0.9.1 官方 `k8s-novolume` 发布 ZIP，
+`kube_assets` 指向包含 Kubernetes 1.36 测试版 `kube-apiserver` 与 `etcd` 的目录。
+完整验证缺少任一输入即失败。清理测试将固定钩子的 Kubernetes 请求发送到本地替身。准入测试使用仅监听回环地址的本地 API
+和服务端 dry-run，验证原生作业与 Action 的 Pod 形态，并拒绝普通和初始化容器的 root、升权、额外 capability 和 seccomp
+覆盖。测试使用临时 HOME 和 kubeconfig。
 
 ```sh
-ARC_REVIEW_CONTROLLER_CHART="$arc_controller_archive" \
+ARC_REVIEW_VERIFY=1 \
+  KUBEBUILDER_ASSETS="$kube_assets" \
+  ARC_REVIEW_CONTROLLER_CHART="$arc_controller_archive" \
   ARC_SCALE_SET_CHART="$arc_scale_set_archive" \
   ARC_REVIEW_HOOK_ZIP="$review_hook_zip" \
   node --test tests/ack-review-runner-inputs.test.mjs

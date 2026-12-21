@@ -130,6 +130,16 @@ function hookTemplate(config: ReviewRunnerConfig) {
 }
 
 function jobAdmission(config: ReviewRunnerConfig) {
+	const containerOverrides = [
+		"has(c.securityContext)",
+		"(!has(c.securityContext.runAsNonRoot) || c.securityContext.runAsNonRoot)",
+		"(!has(c.securityContext.runAsUser) || c.securityContext.runAsUser > 0)",
+		"(!has(c.securityContext.runAsGroup) || c.securityContext.runAsGroup > 0)",
+		"(!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type == 'RuntimeDefault')",
+		"(!has(c.securityContext.privileged) || !c.securityContext.privileged)",
+		"(!has(c.securityContext.allowPrivilegeEscalation) || !c.securityContext.allowPrivilegeEscalation)",
+		"(!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.size() == 0)",
+	].join(" && ");
 	const apiVersion = "admissionregistration.k8s.io/v1";
 	const name = `${config.name}-job-pods`;
 	const metadata = { name };
@@ -198,8 +208,16 @@ function jobAdmission(config: ReviewRunnerConfig) {
 							"Review pods cannot load Kubernetes credentials or environment references.",
 					},
 					{
-						expression:
-							"has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot && has(object.spec.securityContext.seccompProfile) && object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' && object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'ALL'))",
+						expression: [
+							"has(object.spec.securityContext)",
+							"has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot",
+							"has(object.spec.securityContext.runAsUser) && object.spec.securityContext.runAsUser > 0",
+							"has(object.spec.securityContext.runAsGroup) && object.spec.securityContext.runAsGroup > 0",
+							"has(object.spec.securityContext.seccompProfile) && object.spec.securityContext.seccompProfile.type == 'RuntimeDefault'",
+							`object.spec.containers.all(c, ${containerOverrides} && has(c.securityContext.allowPrivilegeEscalation) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop)`,
+							// The pinned fs-init sets UID/GID but leaves other controls to the pod/runtime.
+							`(!has(object.spec.initContainers) || object.spec.initContainers.all(c, ${containerOverrides}))`,
+						].join(" && "),
 						message:
 							"Review containers must run without root, privilege escalation or added default capabilities.",
 					},
