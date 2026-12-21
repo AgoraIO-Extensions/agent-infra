@@ -150,13 +150,26 @@ test("bounds buffering and drains when the peer resumes", { timeout: 10000 }, as
 		const flushed = endWithBytes(child.stdin, input);
 		assert.equal(await Promise.race([flushed.then(() => "flushed"), stalled]), "blocked");
 
-		const [actualInput, actualOutput] = await Promise.all([
-			collect(peer, { limit: size }),
-			collect(child.stdout, { limit: size }),
-			flushed,
-			endWithBytes(peer, output),
+		const peerFlushed = endWithBytes(peer, output);
+		// Reading to EOF must leave the peer's pending write intact.
+		const peerRead = collect(peer.iterator({ destroyOnReturn: false }), { limit: size });
+		const first = await Promise.race([
+			Promise.all([peerRead, flushed]).then(([bytes]) => ({ direction: "stdin", bytes })),
+			peerFlushed.then(() => ({ direction: "stdout" })),
 		]);
-		assertPayload(actualInput, input, "stdin to peer");
+		assert.equal(first.direction, "stdin", "reverse write completed before stdout was read");
+		assertPayload(first.bytes, input, "stdin to peer");
+		assert.equal(peer.readableEnded, true);
+		assert.equal(peer.destroyed, false, "reading EOF closed a peer with a pending write");
+		assert.equal(peer.writableEnded, true);
+		assert.equal(peer.writableFinished, false);
+		assert.ok(peer.writableLength > 0, "expected buffered bytes in the reverse direction");
+		assert.equal(child.exitCode, null);
+
+		const [actualOutput] = await Promise.all([
+			collect(child.stdout, { limit: size }),
+			peerFlushed,
+		]);
 		assertPayload(actualOutput, output, "peer to stdout");
 		assert.deepEqual(await exited, [0, null]);
 	} finally {
