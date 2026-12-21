@@ -236,6 +236,40 @@ test("rejects changes to PR-Agent source, event and credential boundaries", asyn
   }
 });
 
+test("pins the image tokenizer cache to the isolated PR-Agent review job", async () => {
+  const source = await actualWorkflows();
+  const name = "pr-agent-review.yml";
+  const cache = {
+    TIKTOKEN_CACHE_DIR: "/app/.venv/lib/python3.14/site-packages/litellm/litellm_core_utils/tokenizers",
+  };
+  assert.deepEqual(source[name].jobs["review-isolated"].env, cache);
+  assert.deepEqual(validateWorkflowDocuments(source), []);
+
+  for (const [scenario, mutate] of [
+    ["missing cache", (workflow) => { delete workflow.jobs["review-isolated"].env; }],
+    ["different directory", (workflow) => {
+      workflow.jobs["review-isolated"].env.TIKTOKEN_CACHE_DIR = "/tmp/tokenizers";
+    }],
+    ["expression", (workflow) => {
+      workflow.jobs["review-isolated"].env.TIKTOKEN_CACHE_DIR = "${{ vars.TIKTOKEN_CACHE_DIR }}";
+    }],
+    ["extra job environment", (workflow) => {
+      workflow.jobs["review-isolated"].env.OPENAI_KEY = "${{ secrets.PR_AGENT_API_KEY }}";
+    }],
+    ["hosted review", (workflow) => { workflow.jobs.review.env = cache; }],
+    ["manual probe", (workflow) => { workflow.jobs["verify-isolated"].env = cache; }],
+    ["workflow-wide cache", (workflow) => { workflow.env = cache; }],
+    ["Action override", (workflow) => {
+      const action = workflow.jobs["review-isolated"].steps.at(-1);
+      action.env = { ...action.env, TIKTOKEN_CACHE_DIR: "/tmp/tokenizers" };
+    }],
+  ]) {
+    const workflows = structuredClone(source);
+    mutate(workflows[name]);
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.startsWith("PR-Agent workflow")), scenario);
+  }
+});
+
 test("reserves the pinned PR-Agent Docker Action for the approved workflow", async () => {
   const workflows = await actualWorkflows();
   const uses = workflows["pr-agent-review.yml"].jobs.review.steps[0].uses;
