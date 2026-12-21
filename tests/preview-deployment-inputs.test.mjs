@@ -1153,7 +1153,7 @@ test("p3 source check attributes a native execution timeout and does not retry",
 	const f = p3SourceCheck(t);
 	writeFileSync(
 		join(f.dir, "fake-bin", "git"),
-`#!/bin/sh
+		`#!/bin/sh
 printf '%s\\n' ls-remote >>'${f.requests}'
 exec sleep 10
 `,
