@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { writeSync } from "node:fs";
 import { readFile, mkdir, open, writeFile, lstat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
@@ -115,7 +116,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	setStage("ack-pod-image-source-check");
 	const runKubectl = (args: string[], timeout?: number) => execFileSync("kubectl", [
 		"--kubeconfig", c.kubeconfig, "-n", c.namespace,
-		...(args[0] === "exec" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args),
+		...(args[0] === "exec" && args[2] !== "-c" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args),
 	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
@@ -197,6 +198,26 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	if (actualConfiguration.configVersion !== c.runtimeConfigVersion || !selected ||
 		selected.model !== c.modelId || new URL(selected.endpoint).origin !== relay.origin ||
 		!selected.reasoningLevels.includes(c.reasoningLevel) || selected.protocol !== c.protocol) fail();
+	if (!isDeepStrictEqual(actualConfiguration.paseoStdioCandidate, c.paseoStdioCandidate)) fail();
+	let stdioEvidence: { provider: string; paseoVersion: string; sessionLayout: string; stdioRelaySha256: string; driver: string } | undefined;
+	if (actualConfiguration.paseoStdioCandidate) {
+		const provider = actualConfiguration.paseoStdioCandidate.provider;
+		const read = (container: string, source: string) =>
+			kube("exec", c.containerName, "-c", container, "--", "/usr/local/bin/node", "--input-type=module", "-e", source, c.sourceCommit);
+		const proof = JSON.parse(read(sdkBinding!.companionName, `
+const { verifyPaseoP3StdioRelay } = await import("/opt/paseo/stdio/verify.mjs");
+const { lstat, readFile } = await import("node:fs/promises");
+const { createHash } = await import("node:crypto");
+const mode = await lstat("/run/paseo-stdio");
+if (mode.uid !== 1000 || !mode.isDirectory() || (mode.mode & 0o777) !== 0o700) process.exit(1);
+const relay = await verifyPaseoP3StdioRelay(process.argv[1]);
+const { version } = JSON.parse(await readFile("/opt/paseo/node_modules/@getpaseo/server/package.json", "utf8"));
+process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").update(await readFile(relay)).digest("hex") }));
+`));
+		if (provider !== c.templateId || proof.version !== "0.17.4" || !/^[a-f0-9]{64}$/u.test(proof.sha256)) fail();
+		stdioEvidence = { provider, paseoVersion: proof.version, sessionLayout: "session-sandbox", stdioRelaySha256: proof.sha256, driver: c.driver };
+	}
+
 	const executorBinding = c.sessionExecutorBinding === undefined ? undefined : parseCodexSessionExecutorBindingV1(c.sessionExecutorBinding);
 	if (executorBinding) {
 		if (c.driver !== "codex" || executorBinding.podName !== c.containerName || executorBinding.namespace !== c.namespace || executorBinding.agentId !== c.agentId || executorBinding.imageDigest !== c.imageReference || c.runtimeDataDirectory !== "/workspace/runtime") fail();
@@ -666,6 +687,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			modelId: c.modelId, validatedAt, validUntil: validatedAt + 60 * 60 * 1000 };
 		const receipt = { schemaVersion: 1, scope: c.scope, templateId: c.templateId,
 			platformLdapVerified: false, platformBusinessAuthorizationVerified: false,
+			...stdioEvidence,
 			...(c.transport ? { transport: c.transport, transportEvidence: paseoTemplateEvidence(c.templateId,c.transport) } : {}),
 			sourceCommit: source, imageDigest: c.imageDigest, configurationRevision: c.configurationRevision, imageId: image, observedResourceLimits, launcherPath: command, launcherArgs: commandArgs,
 			signatureDispatchDelayMs:350, resumedExistingExecution:Boolean(resume), operatorApprovalRef: c.operatorApprovalRef, approvedRelayOriginSha256: hash(relay.origin),

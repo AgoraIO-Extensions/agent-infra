@@ -3,6 +3,7 @@ import {
 	supportsProtectedPiMcpTransport,
 } from "@agent-infra/agent-runtime";
 import { resolveApprovedConnectionConsumerProfileV1 } from "@agent-infra/contracts/connection-consumer-profile";
+import { paseoReadOnlyConnectionActionEnv } from "@agent-infra/contracts/runtime";
 import type {
 	V1EnvVar,
 	V1Pod,
@@ -83,6 +84,7 @@ export function isRuntimeConnectionEnvironmentV1(name: string): boolean {
 		runtimeConnectionConsumerRevisionEnvironment,
 		runtimeConnectionInstallationRevisionEnvironment,
 		runtimeConnectionOAuthPublicationEnvironment,
+		paseoReadOnlyConnectionActionEnv,
 		runtimeConnectionAcpMcpBridgeEnvironment,
 		runtimeConnectionPiMcpBridgeEnvironment,
 	].includes(name);

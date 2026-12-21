@@ -176,6 +176,7 @@ export function createConversationDispatchUseCaseV1(
 			| "stale"
 		>;
 		readonly events: {
+			readonly persistSkillEvidence?: import("./conversation-events.js").ConversationEventTransactionPortV1["persistSkillEvidence"];
 			persist(
 				command: ConversationEventCommandV1 & {
 					readonly dispatchLease: NonNullable<
@@ -588,6 +589,7 @@ export function createConversationDispatchUseCaseV1(
 		// the Runtime waits on before continuing, and stay far below the Host's
 		// bound on delivered but unacknowledged cursors.
 		let unacknowledgedCursor: string | undefined;
+		let persistedCursor = claim.runtimeCursor;
 		let unacknowledgedEvents = 0;
 		const acknowledgeArchiveCursor = async (confirmedCursor: string) => {
 			let archiveTarget: ConversationArchiveTargetProofV1 | undefined;
@@ -813,6 +815,7 @@ export function createConversationDispatchUseCaseV1(
 				)
 					return "stale";
 				unacknowledgedCursor = commands.at(-1)?.runtimeCursor;
+				persistedCursor = unacknowledgedCursor ?? persistedCursor;
 				unacknowledgedEvents += commands.length;
 				if (unacknowledgedEvents >= acknowledgementBatchSize)
 					await acknowledgeCommitted();
@@ -836,36 +839,35 @@ export function createConversationDispatchUseCaseV1(
 					},
 				)
 				[Symbol.asyncIterator]();
-			let pending: Promise<IteratorResult<unknown>> | undefined;
+			type EventStep = Awaited<ReturnType<typeof iterator.next>>;
+			let pending: Promise<EventStep> | undefined;
 			try {
 				while (true) {
 					if (!pending) {
 						eventTarget = undefined;
 						pending = iterator.next();
 					}
-					let step: IteratorResult<unknown> | "idle";
+					let step: EventStep | "idle";
 					try {
 						step =
 							buffered.length === 0 || hostCommitsBeforeRead
 								? await pending
-								: await new Promise<IteratorResult<unknown> | "idle">(
-										(resolve, reject) => {
-											const timer = setTimeout(
-												() => resolve("idle"),
-												bufferedEventIdleMs,
-											);
-											pending?.then(
-												(value) => {
-													clearTimeout(timer);
-													resolve(value);
-												},
-												(error: unknown) => {
-													clearTimeout(timer);
-													reject(error);
-												},
-											);
-										},
-									);
+								: await new Promise<EventStep | "idle">((resolve, reject) => {
+										const timer = setTimeout(
+											() => resolve("idle"),
+											bufferedEventIdleMs,
+										);
+										pending?.then(
+											(value) => {
+												clearTimeout(timer);
+												resolve(value);
+											},
+											(error: unknown) => {
+												clearTimeout(timer);
+												reject(error);
+											},
+										);
+									});
 					} catch (error) {
 						// 流中断前已读到的增量照常提交，恢复时从已提交游标继续。提交失败或已失去
 						// 租约时以提交结果为准，不用流错误掩盖。
@@ -883,6 +885,59 @@ export function createConversationDispatchUseCaseV1(
 					if (step.done) break;
 					if (claim.archiveRecovery && !eventTarget)
 						throw new ConversationRuntimeHostError("RUNTIME_FENCE_STALE", true);
+					const evidence = step.value;
+					if (evidence?.type === "skill.evidence") {
+						const skill = claim.nativeCapability;
+						if (
+							evidence.executionId !== claim.executionId ||
+							skill?.capabilityKind !== "skill" ||
+							evidence.payload.capabilityId !== skill.capabilityId ||
+							evidence.payload.directoryRevision !== skill.directoryRevision ||
+							evidence.payload.version !== skill.capabilitySourceVersion ||
+							evidence.payload.parametersDigest !== skill.parametersDigest ||
+							terminalEventSeen ||
+							!dependencies.events.persistSkillEvidence
+						)
+							throw new ConversationRuntimeHostError(
+								"RUNTIME_EVENT_INVALID",
+								true,
+							);
+						if ((await flushBuffered()) === "stale")
+							return { schemaVersion: 1, outcome: "stale" };
+						if (
+							renewalRefused &&
+							!terminalCommitPossible &&
+							(await confirmFinished()) === "interrupted"
+						)
+							return retryInterruptedDrain();
+						const persisted = await dependencies.events
+							.persistSkillEvidence({
+								event: evidence,
+								hostSessionRef,
+								agentId: authority.agentId,
+								actorId: authority.actorId,
+								authorizationRevision: authority.authorizationRevision,
+								conversationId: claim.conversationId,
+								sessionGeneration: claim.sessionGeneration,
+								executionDeliveryFence: claim.executionDeliveryFence,
+								previousCursor: persistedCursor,
+								dispatchLease: {
+									...dispatchLease,
+									...(eventTarget ? { archiveTarget: eventTarget } : {}),
+								},
+							})
+							.catch(() => {
+								throw new ConversationRuntimeHostError(
+									"EVENT_PERSISTENCE_UNAVAILABLE",
+									true,
+								);
+							});
+						if (persisted === "stale")
+							return { schemaVersion: 1, outcome: "stale" };
+						persistedCursor = unacknowledgedCursor = evidence.cursor;
+						await acknowledgeCommitted();
+						continue;
+					}
 					const runtimeEvent = parseRuntimeEvent(step.value, claim);
 					const event = normalizedEvent(runtimeEvent);
 					const transition = transitionFromEvent(event);
@@ -972,7 +1027,7 @@ export function createConversationDispatchUseCaseV1(
 						!terminalCommitPossible
 					)
 						armRecoveryDeadline(0);
-					unacknowledgedCursor = runtimeEvent.cursor;
+					persistedCursor = unacknowledgedCursor = runtimeEvent.cursor;
 					unacknowledgedEvents++;
 					if (
 						acknowledgeNow(event) ||

@@ -107,13 +107,13 @@ import {
 } from "./workload-network.js";
 import { projectWorkspaceSnapshotMaterializerV1 } from "./workspace-snapshot-materializer.js";
 
-const api = () => {
+const api = (namespace = "workload-test") => {
 	const resources = new Map<string, KubernetesObject>();
 	const key = (kind: string, name: string) => `${kind}/${name}`;
 	const client: WorkerKubernetesClientV1 & {
 		deleteResult: NonNullable<WorkerKubernetesClientV1["deleteResult"]>;
 	} = {
-		namespace: "workload-test",
+		namespace,
 		async read<T extends KubernetesObject>(
 			kind: WorkloadResourceKind,
 			name: string,
@@ -5339,3 +5339,127 @@ it("rejects the independent Native executor for a new ACS Session", async () => 
 	await expect(adapter.apply(target)).rejects.toMatchObject({ code: "policy" });
 	expect(await client.read("Pod", target.podName)).toBeFalsy();
 });
+
+it.each(["codex", "claude", "pi", "opencode"] as const)(
+	"mounts the protected p3 stdio tmpfs only in the selected %s Session companion",
+	async (provider) => {
+		const prior = required(allocation.runtime);
+		const driver = provider === "opencode" ? "acp" : provider;
+		const base = JSON.parse(prior.modelConfiguration);
+		const runtime: NonNullable<PvcSessionSandboxAllocation["runtime"]> = {
+			...prior,
+			driver,
+			transport: "paseo-sdk-pod" as const,
+			codexContainerBoundaryEnabled: undefined,
+			codexContainerBoundaryAttestation: undefined,
+			sessionScopeAttestation: sessionScopeAttestationV1(
+				prior.serviceToken,
+				"agent-a:session-a",
+			),
+			modelConfiguration: JSON.stringify({
+				...base,
+				...(provider === "codex"
+					? {}
+					: {
+							modelOptions: base.modelOptions.map((entry: object) => ({
+								...entry,
+								protocol: "anthropic-messages-v1",
+								authentication: provider === "claude" ? "bearer" : "api-key",
+							})),
+						}),
+				paseoStdioCandidate: {
+					provider,
+					sha256: "a".repeat(64),
+					validUntil: Date.now() + 60_000,
+					sourceCommit: "b".repeat(40),
+				},
+			}),
+		};
+		const approvedAction = {
+			schemaVersion: 1 as const,
+			serviceRef: "connection-fixture",
+			contract: { ref: "approved-contract", revision: "r1" },
+			actionId: "fixtures.read_current@v1",
+			effect: "READ" as const,
+			executeToolSha256: "c".repeat(64),
+		};
+		const selected = {
+			...allocation,
+			namespace: "agent-infra-preview-p3",
+			runtime,
+			paseoReadOnlyConnectionAction: approvedAction,
+		};
+		const client = api(selected.namespace);
+		const adapter = createSessionSandboxWorkloadAdapterV1({ client });
+		await adapter.apply(selected);
+		const pod = required(await client.read<V1Pod>("Pod", selected.podName));
+		const spec = required(pod.spec);
+		const host = required(spec.containers[0]);
+		const companion = required(spec.containers[1]);
+		const actionEnv = "AGENT_INFRA_RUNTIME_PASEO_READ_ONLY_CONNECTION_ACTION";
+		expect(host.env).toContainEqual({
+			name: actionEnv,
+			value: JSON.stringify(approvedAction),
+		});
+		expect(companion.env ?? []).not.toContainEqual(
+			expect.objectContaining({ name: actionEnv }),
+		);
+		expect(spec.shareProcessNamespace).toBe(false);
+		expect(spec.volumes).toContainEqual({
+			name: "paseo-stdio",
+			emptyDir: { medium: "Memory", sizeLimit: "1Mi" },
+		});
+		expect(host.volumeMounts).not.toContainEqual(
+			expect.objectContaining({ name: "paseo-stdio" }),
+		);
+		expect(companion.volumeMounts).toContainEqual({
+			name: "paseo-stdio",
+			mountPath: "/run/paseo-stdio",
+			subPath: "session",
+		});
+		expect(spec.initContainers).toContainEqual(
+			expect.objectContaining({
+				name: "paseo-stdio-init",
+				securityContext: expect.objectContaining({
+					runAsUser: 1000,
+					readOnlyRootFilesystem: true,
+					allowPrivilegeEscalation: false,
+				}),
+				volumeMounts: [{ name: "paseo-stdio", mountPath: "/run/paseo-stdio" }],
+			}),
+		);
+		pod.status = {
+			phase: "Running",
+			conditions: [{ type: "Ready", status: "True" }],
+		};
+		const observed = await adapter.observe(selected);
+		expect(observed.status).toBe("ready");
+		expect(
+			(
+				await adapter.observe(
+					{ ...selected, paseoReadOnlyConnectionAction: undefined },
+					observed.resources,
+					"control",
+				)
+			).status,
+		).toBe("observed");
+
+		const otherSlot = { ...selected, namespace: "agent-infra-preview-p2" };
+		const otherClient = api(otherSlot.namespace);
+		await createSessionSandboxWorkloadAdapterV1({ client: otherClient }).apply(
+			otherSlot,
+		);
+		const otherPod = required(
+			await otherClient.read<V1Pod>("Pod", otherSlot.podName),
+		);
+		expect(otherPod.spec?.volumes ?? []).not.toContainEqual(
+			expect.objectContaining({ name: "paseo-stdio" }),
+		);
+		expect(otherPod.spec?.initContainers ?? []).not.toContainEqual(
+			expect.objectContaining({ name: "paseo-stdio-init" }),
+		);
+		expect(otherPod.spec?.containers[0]?.env ?? []).not.toContainEqual(
+			expect.objectContaining({ name: actionEnv }),
+		);
+	},
+);

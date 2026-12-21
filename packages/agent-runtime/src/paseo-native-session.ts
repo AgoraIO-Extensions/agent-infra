@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import type { PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { z } from "zod";
 import { projectDiscoveredPaseoCommands } from "./native-metadata-projection.js";
 import {
@@ -72,7 +73,8 @@ type SessionInput = {
 		| "timeline"
 		| "send"
 		| "cancel"
-	>;
+	> &
+		Partial<Pick<PaseoTransport, "respondToPermission">>;
 	hasConfirmedModelTurn: () => boolean;
 	close: () => Promise<void>;
 	exited?: Promise<void>;
@@ -198,7 +200,36 @@ function shellPhase(
 	}
 }
 
+type ConnectionPermission = Extract<
+	PaseoAgentTimelineEvent["event"],
+	{ type: "permission_requested" }
+>["request"];
+const connectionPermission = z.object({
+	tool: z.object({ callID: z.string().min(1).max(256) }),
+});
+const connectionArguments = z.strictObject({});
+
 type TimelinePage = Awaited<ReturnType<PaseoTransport["timeline"]>>;
+
+function chooseOriginalPermission(
+	page: TimelinePage,
+	turnId: string,
+	request: ConnectionPermission,
+	name: string | undefined,
+) {
+	return (
+		request.provider === "opencode" &&
+		request.kind === "tool" &&
+		request.name === name &&
+		page.agent?.activeTurn?.turnId === turnId &&
+		page.agent.pendingPermissions.filter(
+			(candidate) =>
+				candidate.id === request.id &&
+				candidate.provider === request.provider &&
+				candidate.name === name,
+		).length === 1
+	);
+}
 
 function readShell(row: TimelinePage["entries"][number], turnId: string) {
 	const item = row.item;
@@ -1016,6 +1047,9 @@ export async function openPaseoNativeSession({
 				>(),
 				settled: Promise.withResolvers<void>(),
 			};
+			const connection = session.paseoConnectionTurn;
+			const connectionName = session.paseoConnectionToolName;
+			const permissions = new Map<string, ConnectionPermission>();
 			const request = { messageId, text: prompt, codexStop };
 			active = request;
 			const terminals = new Map<string, "stop" | "aborted" | "error">();
@@ -1025,7 +1059,10 @@ export async function openPaseoNativeSession({
 			if (codexStop)
 				codexStop.hasPreparedStop = () =>
 					!signal.aborted && skill?.authority.hasPreparedStop?.() === true;
-			const stopBeforeAcceptance = () => observation.abort();
+			const stopBeforeAcceptance = () => {
+				connection?.block();
+				observation.abort();
+			};
 			fixedSkill?.authority.signal.addEventListener(
 				"abort",
 				stopBeforeAcceptance,
@@ -1078,6 +1115,19 @@ export async function openPaseoNativeSession({
 							"timestamp" in message ? message.timestamp : undefined,
 						);
 					}
+					if (
+						connection &&
+						event.type === "permission_requested" &&
+						event.provider === "opencode"
+					) {
+						if (permissions.size >= 8 || !sent) {
+							connection.block();
+							return;
+						}
+						permissions.set(event.request.id, event.request);
+						timelineChanged = true;
+						events.dispatchEvent(new Event("change"));
+					}
 					if (reads && event.type === "permission_requested") {
 						reads.request(event.request);
 						timelineChanged = true;
@@ -1089,6 +1139,7 @@ export async function openPaseoNativeSession({
 							(event.item.type === "tool_call" &&
 								(reads ||
 									piReads ||
+									(connection && event.item.name === connectionName) ||
 									(event.provider === "codex" &&
 										event.item.detail.type === "shell"))))
 					) {
@@ -1368,6 +1419,63 @@ export async function openPaseoNativeSession({
 					)
 						throw unknown();
 					boundTurn = turnId;
+					if (connection) {
+						connection.assertCurrent();
+						const tools = page.entries.flatMap((row) => {
+							const item = row.item;
+							if (
+								row.turnId !== turnId ||
+								item.type !== "tool_call" ||
+								item.status !== "running" ||
+								item.name !== connectionName
+							)
+								return [];
+							if (item.detail.type !== "unknown") throw unknown();
+							const args = connectionArguments.safeParse(item.detail.input);
+							if (!args.success) throw unknown();
+							return [
+								{
+									id: item.callId,
+									name: item.name,
+									arguments: args.data,
+									turnId,
+									epoch: page.epoch,
+								},
+							];
+						});
+						if (tools.length && page.agent?.activeTurn?.turnId !== turnId)
+							throw unknown();
+						connection.observeTimeline({ turnId, epoch: page.epoch }, tools);
+						for (const [permissionId, pending] of permissions) {
+							const choice = connectionPermission.safeParse(pending.input);
+							if (
+								!chooseOriginalPermission(
+									page,
+									turnId,
+									pending,
+									connectionName,
+								) ||
+								!transport.respondToPermission ||
+								!choice.success
+							)
+								throw unknown();
+							if (
+								connection.approvePermission(
+									permissionId,
+									choice.data.tool.callID,
+									pending.name,
+								)
+							) {
+								await transport.respondToPermission(id, permissionId, () => {
+									signal.throwIfAborted();
+									connection.assertCurrent();
+									return { behavior: "allow" };
+								});
+								connection.permissionAccepted(permissionId);
+							}
+							permissions.delete(permissionId);
+						}
+					}
 					if (skillPermit && !(await skillPermit.binding)) throw unknown();
 					signal.throwIfAborted();
 					if (piReads) {
@@ -1541,6 +1649,7 @@ export async function openPaseoNativeSession({
 				throw error;
 			} finally {
 				endModelExecution?.();
+				connection?.finish();
 				fixedSkill?.authority.signal.removeEventListener(
 					"abort",
 					stopBeforeAcceptance,
@@ -1570,6 +1679,7 @@ export async function openPaseoNativeSession({
 			}
 		},
 		async cancel() {
+			session.paseoConnectionTurn?.finish();
 			// The private daemon is exclusive to this Session and is retired before another turn opens.
 			const operation = active;
 			if (!operation) {

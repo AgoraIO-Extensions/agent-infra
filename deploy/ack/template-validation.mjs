@@ -34,11 +34,26 @@ const preflightFields = [
 	"validatedAt",
 ];
 
+const paseoStdioEvidenceFields = ["driver", "provider", "paseoVersion", "sessionLayout", "stdioRelaySha256"];
+
+function checkPaseoStdioEvidence(item, expected) {
+	if (item.provider !== item.templateId || item.driver !== expected.driver ||
+		item.paseoVersion !== "0.17.4" || item.sessionLayout !== "session-sandbox" ||
+		!/^[a-f0-9]{64}$/u.test(item.stdioRelaySha256 ?? "") || item.transport !== "paseo-sdk-pod" ||
+		item.validationTarget?.namespace !== "agent-infra-preview-p3") fail("PREFLIGHT_STDIO_CANDIDATE_INVALID");
+}
+
 export function templatePreflightValidationReceipt(measurement) {
 	const projection = Object.fromEntries(preflightFields.map((field) => [field, measurement[field]]));
 	const target = measurement.validationTarget === undefined ? undefined : templateValidationContextV1Schema.parse(measurement.validationTarget);
 	if (measurement.transport !== undefined) {
 		if (measurement.transportEvidence !== paseoTemplateEvidence(measurement.templateId,measurement.transport) || !measurement.executionId) fail("PREFLIGHT_TRANSPORT_INVALID");
+		if (measurement.stdioRelaySha256 !== undefined) {
+			checkPaseoStdioEvidence(measurement, { driver: paseoTemplateBinding(measurement.templateId, measurement.transport).driver });
+			return { ...projection, schemaVersion: 4, executionId: measurement.executionId, transport: measurement.transport,
+				transportEvidence: measurement.transportEvidence, validationTarget: target,
+				...Object.fromEntries(paseoStdioEvidenceFields.map(field => [field, measurement[field]])) };
+		}
 		return { ...projection, schemaVersion: 3, executionId: measurement.executionId, transport: measurement.transport,
 			transportEvidence: measurement.transportEvidence, ...(target ? {validationTarget: target} : {}) };
 	}
@@ -112,6 +127,7 @@ function parseExpectations(value, requiredTemplates = templates, acs = false) {
 					"preflightFile",
 					"transport",
 					"companionCpuLimitPercent",
+					"paseoStdio",
 				],
 				"TEMPLATE_EXPECTATION",
 			);
@@ -121,6 +137,8 @@ function parseExpectations(value, requiredTemplates = templates, acs = false) {
 				fail("CLAUDE_SDK_SINGLE_AGENT_ONLY");
 			if (
 				!requiredTemplates.includes(item.templateId) ||
+				(item.paseoStdio !== undefined && (item.paseoStdio !== true || requiredTemplates.length !== 1 ||
+					acs || item.transport !== "paseo-sdk-pod")) ||
 				!validCompanionCpuLimit(item.templateId, item.transport, item.companionCpuLimitPercent) ||
 				(item.transport !== undefined && item.driver !== paseoTemplateBinding(item.templateId,item.transport).driver) ||
 				(requiredTemplates.length === 1 && !standardTemplateDefinitionsV1.some(
@@ -184,11 +202,13 @@ function parseValidation(value, expected, sourceSha) {
 
 function parsePreflight(value, expected, sourceSha) {
 	const version2 = value?.schemaVersion === 2;
-	const sdk = value?.schemaVersion === 3;
+	const stdio = value?.schemaVersion === 4;
+	const sdk = value?.schemaVersion === 3 || stdio;
 	const fields = sdk ? [...preflightFields, "executionId", "transport", "transportEvidence",
-		...(value.validationTarget === undefined ? [] : ["validationTarget"])] : version2 ? [...preflightFields, "validationTarget", "executionId"] : preflightFields;
+		...(value.validationTarget === undefined ? [] : ["validationTarget"]), ...(stdio ? paseoStdioEvidenceFields : [])] : version2 ? [...preflightFields, "validationTarget", "executionId"] : preflightFields;
 	const item = exactRecord(value, fields, "PREFLIGHT");
-	if (item.transport !== expected.transport) fail("PREFLIGHT_TRANSPORT_INVALID");
+	if (item.transport !== expected.transport || stdio !== (expected.paseoStdio === true)) fail("PREFLIGHT_TRANSPORT_INVALID");
+	if (stdio) checkPaseoStdioEvidence(item, expected);
 	if (sdk && (item.transportEvidence !== paseoTemplateEvidence(item.templateId,item.transport) ||
 		typeof item.executionId !== "string" || !item.executionId)) fail("PREFLIGHT_TRANSPORT_INVALID");
 	if (
@@ -220,7 +240,7 @@ async function readTargetedTemplateReceipts(expected, sourceSha, context) {
 	const candidate = templateValidationCandidateV1Schema.parse(parseValidation(JSON.parse(candidateBytes), expected, sourceSha));
 	const preflight = parsePreflight(JSON.parse(preflightBytes), expected, sourceSha);
 	if (
-		![2, 3].includes(preflight.schemaVersion) ||
+		![2, 3, 4].includes(preflight.schemaVersion) ||
 		preflight.executionId !== candidate.executionId ||
 		preflight.validatedAt !== candidate.validatedAt ||
 		JSON.stringify(templateValidationContextV1Schema.parse(preflight.validationTarget)) !== JSON.stringify(context)

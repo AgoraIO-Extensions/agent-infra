@@ -5764,3 +5764,104 @@ console.log(JSON.stringify(value));`,
 		);
 	}
 });
+
+test("the named p3 stdio preflight gives only the provider its private Session mount", () => {
+	const namespace = "agent-infra-preview-p3";
+	const uid = "12345678-abcd-1234-abcd-123456abcdef";
+	for (const templateId of ["codex", "claude", "opencode", "pi"]) {
+		const job = {
+			...baseJob,
+			namespace,
+			templateId,
+			driver: templateId === "opencode" ? "acp" : templateId,
+			protocol:
+				templateId === "codex"
+					? "openai-responses-v1"
+					: "anthropic-messages-v1",
+			transport: "paseo-sdk-pod",
+			resourceProfileRef: "p3",
+			storageClassName: "disk",
+			storageSize: "20Gi",
+			modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+			dnsEgress: [{ ip: "192.0.2.2" }],
+			validationContext: {
+				sourceCommit: baseJob.sourceCommit,
+				clusterUid: uid,
+				namespace,
+				namespaceUid: uid,
+				installationId: uid,
+			},
+			paseoStdioCandidate: {
+				provider: templateId,
+				validUntil: Date.now() + 60_000,
+				sha256: "a".repeat(64),
+				sourceCommit: baseJob.sourceCommit,
+			},
+		};
+		const input = {
+			job,
+			owner: "p3-stdio-fixture",
+			publicKey: "fixture",
+			modelConfig: "{}",
+			serviceToken: "fixture",
+		};
+		const { pod, networkPolicy } = renderTemplatePreflightPod(input);
+		const [host, provider] = pod.spec.containers;
+		assert.ok(networkPolicy);
+		assert.equal(pod.spec.shareProcessNamespace, false);
+		assert.equal(pod.spec.automountServiceAccountToken, false);
+		assert.deepEqual(
+			pod.spec.volumes.find((volume) => volume.name === "paseo-stdio"),
+			{ name: "paseo-stdio", emptyDir: { medium: "Memory", sizeLimit: "1Mi" } },
+		);
+		assert.equal(
+			host.volumeMounts.some((mount) => mount.name === "paseo-stdio"),
+			false,
+		);
+		assert.deepEqual(
+			provider.volumeMounts.find((mount) => mount.name === "paseo-stdio"),
+			{
+				name: "paseo-stdio",
+				mountPath: "/run/paseo-stdio",
+				subPath: "session",
+			},
+		);
+		assert.equal(pod.spec.initContainers[0].name, "paseo-stdio-init");
+		assert.equal(pod.spec.initContainers[0].image, job.imageReference);
+		assert.equal(pod.spec.initContainers[0].securityContext.runAsUser, 1000);
+		const normal = renderTemplatePreflightPod({
+			...input,
+			job: { ...job, paseoStdioCandidate: undefined },
+		}).pod;
+		assert.equal(
+			normal.spec.volumes.some((volume) => volume.name === "paseo-stdio"),
+			false,
+		);
+		for (const invalid of [
+			{
+				...job,
+				namespace: "agent-infra",
+				validationContext: {
+					...job.validationContext,
+					namespace: "agent-infra",
+				},
+			},
+			{
+				...job,
+				paseoStdioCandidate: {
+					...job.paseoStdioCandidate,
+					sourceCommit: "f".repeat(40),
+				},
+			},
+			{
+				...job,
+				paseoStdioCandidate: { ...job.paseoStdioCandidate, validUntil: 1 },
+			},
+			{ ...job, transport: undefined },
+		])
+			assert.throws(
+				() => renderTemplatePreflightPod({ ...input, job: invalid }),
+				/PREFLIGHT_STDIO_CANDIDATE_INVALID/u,
+			);
+	}
+});

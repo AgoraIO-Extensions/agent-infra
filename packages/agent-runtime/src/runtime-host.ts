@@ -87,6 +87,7 @@ import {
 	RuntimeEventReplayResponseV4Schema,
 	RuntimeEventSchema,
 	RuntimeGenerationCancelRequestV1Schema,
+	RuntimeJournalEventSchema,
 	RuntimeModelDirectoryRequestV1Schema,
 	RuntimeModelDirectoryResponseV1Schema,
 	RuntimeNativeCapabilityTransportV5Schema,
@@ -2444,14 +2445,24 @@ export class RuntimeHost {
 					"query",
 					this.options.grantValidationV2?.now ?? Date.now,
 				);
+				this.options.store.checkSkillEvidenceConsumer(
+					claims,
+					request.skillEvidenceVersion,
+				);
 				const nativeSessionRef =
 					session.nativeSessionRef ??
 					nativeSessionRequired(
 						`readEventsV4:${nativeSessionStateCategory(session)}`,
 					);
-				const replay = RuntimeEventSchema.array().safeParse(
+				const driver = this.options.driver;
+				const replayJournal =
+					request.skillEvidenceVersion && driver.replayJournalEvents
+						? driver.replayJournalEvents
+						: driver.replayEvents;
+				const replay = RuntimeJournalEventSchema.array().safeParse(
 					await callDriver(() =>
-						this.options.driver.replayEvents(
+						replayJournal.call(
+							driver,
 							nativeSessionRef,
 							request.executionId,
 							request.afterCursor ?? undefined,
@@ -2463,6 +2474,11 @@ export class RuntimeHost {
 					replay.data.some((event) => event.executionId !== request.executionId)
 				)
 					driverInvalid();
+				if (
+					!request.skillEvidenceVersion &&
+					replay.data.some((event) => event.type === "skill.evidence")
+				)
+					runtimeAuthorizationDenied("skill-evidence-v4-negotiation-required");
 				if (!this.options.workspaceCheckpoint)
 					await this.finalizeEventExecutionKey(
 						request.hostSessionRef,
@@ -2510,6 +2526,12 @@ export class RuntimeHost {
 						claims,
 						events.map((event) => event.cursor),
 						this.options.grantValidationV2?.now ?? Date.now,
+						request.skillEvidenceVersion && {
+							version: request.skillEvidenceVersion,
+							containsFact: events.some(
+								(event) => event.type === "skill.evidence",
+							),
+						},
 					);
 				}
 				return RuntimeEventReplayResponseV4Schema.parse({
@@ -2580,11 +2602,13 @@ export class RuntimeHost {
 				const session = this.options.store.checkAcknowledgableCursor(
 					claims,
 					request.confirmedCursor,
+					request.skillEvidenceVersion,
 				);
 				await this.options.store.acknowledgeCursor(
 					claims,
 					request.confirmedCursor,
 					this.options.grantValidationV2?.now ?? Date.now,
+					request.skillEvidenceVersion,
 				);
 				this.authorityChanges.emit(`event-ack:${request.executionId}`);
 				await this.eventAuthorityV4(request, verification);

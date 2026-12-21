@@ -16,8 +16,14 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parseAllDocuments, stringify } from "yaml";
 import { readPlatformAgentAdmissionV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
-import { pack } from "../deploy/ack/preflight-results.ts";
-import { watchClaudePaseoSignerExit } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
+import {
+	pack,
+	paseoStdioBindingFile,
+} from "../deploy/ack/preflight-results.ts";
+import {
+	readClaudePaseoWithdrawalHosts,
+	watchClaudePaseoSignerExit,
+} from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
@@ -26,6 +32,11 @@ import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
 import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import {
+	adoptTemplateValidationV2,
+	parsePaseoStdioCandidateBindingV1,
+	paseoStdioCandidateIdentityV1,
+} from "../packages/model-catalog/dist/index.mjs";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
@@ -46,7 +57,10 @@ function fixture(
 	const namespace = "agent-infra-preview-" + id;
 	const slot = { laneRoot: work, id, kubeconfig: join(work, "kubeconfig") };
 	const sourceSha = "f".repeat(40);
-	const uid = "test-uid";
+	const uid =
+		priorFixture === "paseo-stdio"
+			? "12345678-abcd-1234-abcd-123456abcdef"
+			: "test-uid";
 	const phase = [];
 	const file = (name, value) => {
 		const out = join(work, name);
@@ -575,13 +589,34 @@ PODS
 	);
 });
 
-for (const resume of [false, "before write", "after atomic rollback"]) {
-	test(`Claude withdrawal ${resume ? `resumes ${resume}` : "first upgrades with the production wrapper"}`, async (t) => {
-		const f = fixture(t, "p2", "", undefined, "omitted");
+for (const [stdio, resume, drift] of [
+	[false, false],
+	[false, "before write"],
+	[false, "after atomic rollback"],
+	[true, "before write"],
+	[true, "after atomic rollback"],
+	[true, "before write", "unverified original"],
+	[true, "after installed"],
+	[true, "after installed", "wrong installed source"],
+]) {
+	test(`${stdio ? "Stdio" : "Claude"} withdrawal ${resume ? `resumes ${resume}` : "first upgrades with the production wrapper"}${drift ? ` rejects ${drift}` : ""}`, async (t) => {
+		const slot = stdio ? "p3" : "p2";
+		const f = fixture(
+			t,
+			slot,
+			"",
+			undefined,
+			stdio ? "paseo-stdio" : "omitted",
+		);
 		const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
 		const priorRevision = resume === "after atomic rollback" ? 4 : 2;
 		const nextRevision = priorRevision + 1;
-		const origin = { ...source, slot: "p2", runId: "42", attempt: "1" };
+		const origin = {
+			...source,
+			slot,
+			runId: resume === "after installed" ? "41" : "42",
+			attempt: "1",
+		};
 		const bytes = Buffer.from("fixture evidence");
 		const file = bytes.toString("base64");
 		const files = Object.fromEntries(
@@ -599,8 +634,17 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 		] = file;
 		const record = {
 			scope: {
-				namespace: "agent-infra-preview-p2",
-				claudePaseo: { namespaceUid: "test-uid" },
+				namespace: "agent-infra-preview-" + slot,
+				...(stdio
+					? {
+							paseoStdio: {
+								namespaceUid: "12345678-abcd-1234-abcd-123456abcdef",
+							},
+							stdioBindingSha256: createHash("sha256")
+								.update(bytes)
+								.digest("hex"),
+						}
+					: { claudePaseo: { namespaceUid: "test-uid" } }),
 				validUntil: 1234,
 			},
 			target: source,
@@ -615,11 +659,14 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 		};
 		const original = {
 			deploymentRelease: f.release,
-			configuration: {
-				worker: { "browser-conformance-candidate.json": "original" },
-			},
+			configuration: stdio
+				? {
+						api: { [paseoStdioBindingFile]: file },
+						worker: { [paseoStdioBindingFile]: file },
+					}
+				: { worker: { "browser-conformance-candidate.json": "original" } },
 		};
-		let upgraded = false;
+		let upgraded = resume === "after installed";
 		const sealed = "b".repeat(64);
 		const helm = (args) => {
 			if (args[0] === "list") return "agent-infra";
@@ -643,10 +690,24 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 					upgraded
 						? {
 								previewSlot: origin,
-								deploymentRelease: measuredRelease,
+								deploymentRelease:
+									drift === "wrong installed source"
+										? {
+												...measuredRelease,
+												source: {
+													...measuredRelease.source,
+													sha: "9".repeat(40),
+												},
+											}
+										: measuredRelease,
 								deploymentPreflightResults: record.archive,
 							}
-						: original,
+						: drift === "unverified original" && !args.includes("--revision")
+							? {
+									...original,
+									configuration: { ...original.configuration, api: {} },
+								}
+							: original,
 				);
 			}
 			if (args[1] === "manifest") return "deployed manifest";
@@ -664,7 +725,7 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 			return "";
 		};
 		let measuredRelease = f.release;
-		const rollout = await f.run(
+		const rollout = f.run(
 			{
 				previewSingleAgentRelease,
 				readPendingClaudePaseoWithdrawal: () => (resume ? record : undefined),
@@ -675,6 +736,8 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 					priorRevision,
 					revision: priorRevision + 1,
 				}),
+				readClaudePaseoSignerExit: () => "2026-12-01T00:00:00Z",
+				verifyPreviewWorkers() {},
 				watchClaudePaseoSignerExit: () => ({
 					result: Promise.resolve("2026-12-01T00:00:00Z"),
 					stop() {},
@@ -720,7 +783,15 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 			},
 			{ helm },
 		);
-		assert.deepEqual(rollout, {
+		if (drift) {
+			await assert.rejects(
+				rollout,
+				/PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE/u,
+			);
+			assert.ok(!f.phase.includes("upgrade") && !f.phase.includes("reconcile"));
+			return;
+		}
+		assert.deepEqual(await rollout, {
 			revision: nextRevision,
 			sourceSha: f.sourceSha,
 		});
@@ -738,10 +809,11 @@ for (const resume of [false, "before write", "after atomic rollback"]) {
 				].includes(event),
 			),
 			[
-				...(resume
-					? ["withdrawal-resume", "withdrawal-prepare"]
-					: ["helm-start"]),
-				"upgrade",
+				...(resume === "after installed"
+					? ["withdrawal-resume"]
+					: resume
+						? ["withdrawal-resume", "withdrawal-prepare", "upgrade"]
+						: ["helm-start", "upgrade"]),
 				"withdrawal-exit",
 				"test",
 				"withdrawal-targets",
@@ -2036,4 +2108,525 @@ test("#5475 the model preflight progress line names the Session compute when it 
 		}
 		assert.equal(readFileSync(logFile, "utf8"), line);
 	}
+});
+
+test("the preview writer records only a completed stdio Helm installation and role readback", async (t) => {
+	for (const [resume, failure] of [
+		[false],
+		[false, "Helm outcome unknown"],
+		[false, "role readback mismatch"],
+		[false, "archive drift"],
+		[true],
+		[true, "wrong installed source"],
+		[true, "current and revision disagree"],
+		[true, "api drift"],
+		[true, "worker drift"],
+		[true, "assembly drift"],
+	]) {
+		const name = `${resume ? "resume" : "first write"} ${failure ?? "completed"}`;
+		await t.test(name, async (t) => {
+			const f = fixture(t, "p3", "", undefined, "paseo-stdio");
+			const namespace = "agent-infra-preview-p3";
+			const uid = "12345678-abcd-1234-abcd-123456abcdef";
+			const scope = {
+				schemaVersion: 1,
+				namespace,
+				source: f.sourceSha,
+				releaseRun: 32,
+				attempt: 1,
+				validUntil: Date.now() + 120_000,
+				userIds: ["approved-user"],
+			};
+			const imageDigest = "sha256:" + "d".repeat(64);
+			const target = {
+				slot: "p3",
+				namespaceUid: uid,
+				clusterUid: uid,
+				installationId: uid,
+				agentId: "named-pi",
+				configurationRevision: 3,
+				runtimeRevision: 4,
+				imageDigest,
+				templateId: "pi",
+				transport: "paseo-sdk-pod",
+				provider: "pi",
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+			};
+			const context = {
+				sourceCommit: f.sourceSha,
+				clusterUid: uid,
+				namespace,
+				namespaceUid: uid,
+				installationId: uid,
+			};
+			const encode = (value) =>
+				Buffer.from(JSON.stringify(value)).toString("base64");
+			const hash = (value) => createHash("sha256").update(value).digest("hex");
+			const validatedAt = Date.now();
+			const evidence = {
+				templateId: "pi",
+				imageDigest,
+				driver: "pi",
+				sourceCommit: f.sourceSha,
+				configurationRevision: "template-1",
+				modelId: "fixture-model",
+				executionId: "fixture-execution",
+				validatedAt,
+			};
+			const candidate = {
+				...evidence,
+				schemaVersion: 1,
+				status: "passed",
+				evidenceKind: "real-runtime-model",
+				validUntil: validatedAt + 600_000,
+			};
+			const preflight = {
+				...evidence,
+				schemaVersion: 4,
+				scope: "isolated-template-real-model",
+				provider: "pi",
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+				transport: "paseo-sdk-pod",
+				transportEvidence: "original-pi-driver-session",
+				stdioRelaySha256: "e".repeat(64),
+				validationTarget: context,
+				terminalStatus: "completed",
+				modelFactSource: "protected-driver-journal",
+				modelOperationCount: 1,
+			};
+			const evidenceHash = hash("{}");
+			const binding = encode({
+				schemaVersion: 1,
+				scope,
+				target: { ...target, installedRun: 42, installedAttempt: 1 },
+				imageRepository: "registry.example/preview/p3/agent-runtime-pi",
+				preflight: encode(preflight),
+				capacity: {
+					schemaVersion: 1,
+					imageDigest,
+					maximumConcurrentExecutions: 1,
+					resourceProfileRef: "test",
+					resourceConfigurationHash: "b".repeat(64),
+					conformanceEvidenceHash: evidenceHash,
+				},
+				validation: adoptTemplateValidationV2({
+					candidate,
+					context,
+					adoptedAt: validatedAt,
+					candidateFileSha256: hash(JSON.stringify(candidate)),
+					preflightFileSha256: hash(JSON.stringify(preflight)),
+				}),
+			});
+			const files = Object.fromEntries(
+				["codex", "claude", "opencode", "pi"].flatMap((id) => [
+					["api/template-validation-" + id + ".json", encode({})],
+					[
+						"evidence/template-validation/" + id + "/candidate.json",
+						encode({}),
+					],
+					[
+						"evidence/template-validation/" + id + "/preflight.json",
+						encode({}),
+					],
+				]),
+			);
+			Object.assign(files, {
+				"worker/execution-capacity-profiles.json": encode({}),
+				["evidence/capacity/" + evidenceHash + ".json"]: encode({}),
+				["api/" + paseoStdioBindingFile]: binding,
+				["worker/" + paseoStdioBindingFile]: binding,
+				"evidence/paseo-stdio/candidate.json": encode(candidate),
+				"evidence/paseo-stdio/preflight.json": encode(preflight),
+			});
+			const archive = pack(
+				{ source: f.sourceSha, capacity: "c".repeat(64), files },
+				[],
+			);
+			const origin = {
+				slot: "p3",
+				branch: f.release.source.branch,
+				sourceSha: f.sourceSha,
+				runId: "42",
+				attempt: "1",
+			};
+			const config = {
+				[paseoStdioBindingFile]: binding,
+				"configuration.mjs": encode("configuration"),
+				"claude-paseo-adoption-token": Buffer.from("a".repeat(64)).toString(
+					"base64",
+				),
+			};
+			const roles = ["api", "worker"].flatMap((role) => {
+				const name = role + "-configuration";
+				return [
+					{
+						apiVersion: "v1",
+						kind: "Secret",
+						metadata: { name },
+						immutable: true,
+						data: config,
+					},
+					{
+						apiVersion: "apps/v1",
+						kind: "Deployment",
+						metadata: { name: "agent-infra-" + role },
+						spec: {
+							template: {
+								spec: {
+									volumes: [{ name, secret: { secretName: name } }],
+									containers: [
+										{
+											name: "platform-" + role,
+											volumeMounts: [
+												{
+													name,
+													readOnly: true,
+													mountPath:
+														role === "worker"
+															? "/var/run/agent-infra/deployment"
+															: "/app/deployment",
+												},
+											],
+											env: [
+												{
+													name:
+														role === "worker"
+															? "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID"
+															: "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID",
+													valueFrom: {
+														fieldRef: { fieldPath: "metadata.uid" },
+													},
+												},
+											],
+										},
+									],
+								},
+							},
+						},
+					},
+				];
+			});
+			const manifest = roles.map((role) => stringify(role)).join("---\n");
+			const values = {
+				previewSlot: origin,
+				deploymentRelease: f.release,
+				configuration: { api: config, worker: config },
+			};
+			const assembly = join(f.slot.laneRoot, "values.json");
+			const assemblyValues = structuredClone({
+				configuration: { api: config, worker: config },
+			});
+			writeFileSync(assembly, JSON.stringify(assemblyValues));
+			for (const role of Object.values(assemblyValues.configuration))
+				delete role["claude-paseo-adoption-token"];
+			const plan = {
+				plan: { runId: "42", attempt: "1" },
+				slot: "p3",
+				namespaceUid: uid,
+				installationId: uid,
+				scopeSha256: paseoStdioCandidateIdentityV1(
+					parsePaseoStdioCandidateBindingV1(
+						JSON.parse(Buffer.from(binding, "base64")),
+					),
+				).sha256,
+				validUntil: scope.validUntil,
+				source: f.sourceSha,
+				bindingSha256: hash(Buffer.from(binding, "base64")),
+				archiveSha256: hash(archive),
+				installation: {
+					archive,
+					assemblySha256:
+						failure === "assembly drift"
+							? "9".repeat(64)
+							: hash(JSON.stringify([hash(JSON.stringify(assemblyValues))])),
+					priorRevision: 2,
+					writer: { runId: "42", attempt: "1" },
+				},
+			};
+			let revision = resume ? 3 : 2;
+			let recorded;
+			const selection = { scope, target };
+			const outcome = f.run(
+				{
+					readPreviewClaudePaseoCandidate: async () => undefined,
+					readPreviewPaseoStdioSelection: async () => selection,
+					verifyPreviewPaseoStdioTarget: () => 4,
+					verifyPreviewCandidateRecordProtection: () => {},
+					renderPreviewChart: ({ options, release }) => {
+						assert.deepEqual(release, f.release);
+						if (resume) {
+							assert.deepEqual(
+								options.paseoStdioWriter,
+								plan.installation.writer,
+							);
+							assert.equal(options.candidateAdoptionToken, "a".repeat(64));
+						}
+						assert.equal(
+							options.paseoStdioBinding,
+							options.pending ? undefined : binding,
+						);
+						return {
+							manifest: options.pending ? "" : manifest,
+							manifestPath: "fixture",
+							valuesArgs: ["-f", assembly],
+							documents: options.pending ? [] : roles,
+							values: { paseoStdioSelection: selection, values },
+						};
+					},
+					bootstrapPreviewRegistryPull: () => {},
+					runPreviewNetworkPolicy: () => {},
+					verifyRenderedPreviewRegistry: () => {},
+					verifyPreviewPullImages: () => {},
+					previewClusterInventory: () => ({ objects: [] }),
+					measurePreviewTemplatePreflight: ({ work, paseoStdioWriter }) => {
+						assert.equal(
+							resume,
+							false,
+							"an installed candidate is already measured",
+						);
+						assert.deepEqual(paseoStdioWriter, { runId: "42", attempt: "1" });
+						const file = join(work, "paseo-archive");
+						writeFileSync(file, archive);
+						return file;
+					},
+					deployedPreviewRevision: () => revision,
+					verifyLivePreviewPaseoStdio: (_slot, _source, _uid, encoded) => {
+						assert.equal(encoded, binding);
+						if (failure === "role readback mismatch") throw new Error(failure);
+						const assembly = {
+							image: "fixture",
+							assemblySha256: "a".repeat(64),
+							configurationUid: uid,
+						};
+						return { api: assembly, worker: assembly };
+					},
+					verifyPreviewWorkers: () => {},
+					verifyPreviewPreflight: () => {},
+					updateSlot: (
+						phase,
+						_namespace,
+						_release,
+						env,
+						_execute,
+						_version,
+						verified,
+						_site,
+						receipt,
+					) => {
+						if (phase === "values") return { previewSlot: origin };
+						if (phase === "helm-start")
+							assert.equal(
+								JSON.parse(env.AGENT_INFRA_PREVIEW_CANDIDATE_PLAN).installation
+									.priorRevision,
+								2,
+							);
+						if (phase === "reconcile") {
+							if (verified === undefined) assert.equal(receipt, undefined);
+							else recorded = receipt;
+						}
+						return phase;
+					},
+				},
+				{
+					assertCandidateMaterialsCurrent() {},
+					kube(args, input) {
+						if (
+							resume &&
+							args.slice(0, 3).join(" ") === "get secret preview-slot-status"
+						) {
+							return JSON.stringify({
+								metadata: {
+									namespace,
+									name: "preview-slot-status",
+									uid,
+									resourceVersion: "7",
+								},
+								data: {
+									state: Buffer.from("changing").toString("base64"),
+									namespaceUid: Buffer.from(uid).toString("base64"),
+									claudePaseoPlan: encode(plan),
+								},
+							});
+						}
+						return f.kube(args, input);
+					},
+					helm(args) {
+						if (args[0] === "list") return "agent-infra";
+						if (args.includes("values")) {
+							if (revision === 2)
+								return JSON.stringify({ deploymentRelease: f.release });
+							const installed = structuredClone({
+								...values,
+								deploymentPreflightResults: archive,
+							});
+							if (failure === "archive drift")
+								installed.deploymentPreflightResults = "wrong";
+							if (failure === "wrong installed source")
+								installed.deploymentRelease.source.sha = "9".repeat(40);
+							if (
+								failure === "current and revision disagree" &&
+								args.includes("--revision")
+							)
+								installed.extra = "revision only";
+							if (failure === "api drift" || failure === "worker drift") {
+								const role = failure.split(" ")[0];
+								installed.configuration[role] = {
+									...installed.configuration[role],
+									"configuration.mjs": encode("drift"),
+								};
+							}
+							return JSON.stringify(installed);
+						}
+						if (args.includes("manifest")) return manifest;
+						if (args[0] === "upgrade") {
+							assert.equal(
+								resume,
+								false,
+								"an installed candidate is only verified",
+							);
+							revision++;
+							if (failure === "Helm outcome unknown") throw new Error(failure);
+						}
+						return "";
+					},
+				},
+			);
+			if (failure) {
+				await assert.rejects(
+					outcome,
+					resume
+						? /PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u
+						: failure === "archive drift"
+							? /PREVIEW_PASEO_STDIO_CANDIDATE_INVALID/u
+							: { message: failure },
+				);
+				assert.equal(recorded, undefined);
+			} else {
+				assert.deepEqual(await outcome, {
+					revision: 3,
+					sourceSha: f.sourceSha,
+					...(resume && { verificationRun: plan.plan }),
+				});
+				assert.equal(recorded.revision, 3);
+				assert.equal(recorded.runtimeRevision, 4);
+				assert.equal(
+					recorded.bindingSha256,
+					hash(Buffer.from(binding, "base64")),
+				);
+			}
+		});
+	}
+});
+
+test("stdio withdrawal seals each original Host set and also checks Claude browser history", () => {
+	const expected = { stdio: "c".repeat(64), browser: "d".repeat(64) };
+	const combined = createHash("sha256")
+		.update(
+			JSON.stringify([
+				{ sha256: expected.stdio, checked: 2 },
+				{ sha256: expected.browser, checked: 1 },
+			]),
+		)
+		.digest("hex");
+	const namespace = "agent-infra-preview-p3";
+	const owner = {
+		kind: "ReplicaSet",
+		name: "new-rs",
+		uid: "new-rs-uid",
+		controller: true,
+	};
+	const deployment = {
+		kind: "Deployment",
+		uid: "worker-deployment",
+		controller: true,
+	};
+	const replacement = {
+		metadata: {
+			name: "new-pod",
+			namespace,
+			uid: "new-pod-uid",
+			ownerReferences: [owner],
+		},
+		status: {
+			containerStatuses: [
+				{
+					name: "platform-worker",
+					containerID: "containerd://new",
+					state: { running: { startedAt: "time" } },
+				},
+			],
+			conditions: [{ type: "Ready", status: "True" }],
+		},
+	};
+	const record = {
+		exit: "terminated",
+		scope: {
+			namespace,
+			paseoStdio: { provider: "claude" },
+			claudePaseo: {},
+			identitySha256: "a".repeat(64),
+			browserIdentitySha256: "b".repeat(64),
+			validUntil: 1000,
+		},
+		deploymentUid: deployment.uid,
+		worker: { uid: "old-pod-uid" },
+		replicaSet: { name: "old-rs", uid: "old-rs-uid" },
+	};
+	const calls = [];
+	let unknown = false;
+	const kube = (args) => {
+		if (args[0] === "exec") {
+			const [expectation, kind] = args.slice(-2);
+			calls.push([kind, expectation]);
+			if (unknown && kind === "claude-paseo") return "";
+			return JSON.stringify(
+				kind === "paseo-stdio"
+					? { sha256: expected.stdio, checked: 2 }
+					: { sha256: expected.browser, checked: 1 },
+			);
+		}
+		if (args[1] === "pods") return JSON.stringify({ items: [replacement] });
+		if (args[1] === "deployment")
+			return JSON.stringify({
+				metadata: { namespace, uid: deployment.uid, generation: 1 },
+				spec: { replicas: 1, strategy: { type: "Recreate" } },
+				status: { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1 },
+			});
+		const rs = args[2] === "new-rs" ? owner : record.replicaSet;
+		return JSON.stringify({
+			metadata: {
+				uid: rs.uid,
+				namespace,
+				ownerReferences: [deployment],
+				generation: 1,
+			},
+			spec: { replicas: 0 },
+			status: { observedGeneration: 1 },
+		});
+	};
+	assert.equal(readClaudePaseoWithdrawalHosts(record, kube, false), combined);
+	assert.equal(
+		readClaudePaseoWithdrawalHosts(
+			{ ...record, hostSet: combined },
+			kube,
+			true,
+		),
+		combined,
+	);
+	assert.deepEqual(calls.slice(-4), [
+		["paseo-stdio", ""],
+		["claude-paseo", ""],
+		["paseo-stdio", expected.stdio],
+		["claude-paseo", expected.browser],
+	]);
+	unknown = true;
+	assert.throws(() =>
+		readClaudePaseoWithdrawalHosts(
+			{ ...record, hostSet: combined },
+			kube,
+			true,
+		),
+	);
 });

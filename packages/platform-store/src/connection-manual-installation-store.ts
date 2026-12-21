@@ -14,6 +14,7 @@ import {
 	ConnectionRegistrationReceiptV1Schema,
 	type ConnectionRegistrationTemplateV1,
 	ConnectionRegistrationTemplateV1Schema,
+	PaseoStdioCandidateIdentityV1Schema,
 	type RuntimeOAuthConfigurationV1,
 	RuntimeOAuthConfigurationV1Schema,
 	type RuntimeOAuthResponseV1,
@@ -61,6 +62,7 @@ import {
 	recordConnectionInstallationExpiryV1,
 	sweepConnectionPrincipalPinRulesV1,
 } from "./connection-principal-pin-rules.js";
+import { exactPayload } from "./conversation-dispatch-validation.js";
 import postgres from "./observed-postgres.js";
 
 type Transaction = Parameters<
@@ -2317,6 +2319,17 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			reference.sessionGeneration !== template.reference.sessionGeneration
 		)
 			return "denied";
+		// Capture the original Worker claim before the directory lookup. A replacement
+		// claim during that lookup cannot authorize this read.
+		const [nativeClaim] = await tx.execute(sql`
+			select lease_owner, delivery_fence::text,
+				operation='conversation.native-capability.invoke.v1' and status='processing'
+				and lease_owner is not null and delivery_fence > 0 and lease_expires_at > clock_timestamp() as active
+			from platform.outbox_items
+			where id=${`conversation:native-capability:${reference.executionId}`}
+				and scope_type='conversation' and scope_id=${reference.conversationId}
+		`);
+		if (nativeClaim && nativeClaim.active !== true) return "denied";
 		const current = await this.#facts(
 			tx,
 			request.principal.id,
@@ -2361,15 +2374,91 @@ export class PostgresConnectionManualInstallationStoreV1 {
 			return "denied";
 		// The directory read may have outlasted the permit or the current claim.
 		await lockEmployeeConnectionPins(tx, row.user_id as string);
+		const currentPermit = sql`${this.#permitUsable(permit.id, request.authorizationId)}
+			and ${installationSessionHolds(current.reference, current.claim, current.preparation)}`;
+		if (nativeClaim) {
+			const native = await tx.execute(sql`
+				select o.payload, allocation.details->'paseoStdioCandidate' as candidate,
+					floor(extract(epoch from clock_timestamp()) * 1000)::double precision as checked_at_ms
+				from platform.conversation_executions e
+				join platform.outbox_items o on o.id='conversation:native-capability:' || e.execution_id
+					and o.scope_type='conversation' and o.scope_id=e.conversation_id
+				join platform.idempotency_records admission
+					on admission.scope_type='conversation' and admission.scope_id=e.conversation_id
+					and admission.actor_id=e.actor_id and admission.command_type='native-capability.invoke'
+					and admission.status='completed'
+					and admission.result #>> '{plan,executionId}'=e.execution_id
+				join platform.conversation_audit_events allocation
+					on allocation.conversation_id=e.conversation_id and allocation.agent_id=e.agent_id
+					and allocation.actor_id=e.actor_id and allocation.action='conversation.sandbox.allocated'
+					and allocation.details->>'sandboxId'=e.sandbox_id
+					and allocation.details->'sessionGeneration'=to_jsonb(e.session_generation)
+				where e.execution_id=${reference.executionId} and e.status='processing'
+					and e.runtime_submit_protocol='v4' and e.original_operation_digest is not null
+					and e.original_submit_host_session_ref=${template.target.hostRef}
+					and e.accepted_original_host_session_ref=e.original_submit_host_session_ref
+					and o.operation='conversation.native-capability.invoke.v1'
+					and o.status='processing' and o.lease_owner=${nativeClaim.lease_owner as string | null}
+					and o.delivery_fence=${nativeClaim.delivery_fence as string}::bigint
+					and o.delivery_fence=e.delivery_fence and o.lease_expires_at > clock_timestamp()
+					and not exists (select 1 from platform.conversation_stops stop
+						where stop.execution_id=e.execution_id and stop.status='submitted')
+					and o.payload->>'executionId'=e.execution_id
+					and o.payload->>'conversationId'=e.conversation_id
+					and o.payload->>'agentId'=e.agent_id and o.payload->>'actorId'=e.actor_id
+					and o.payload->>'channelId'=e.channel_id and o.payload->>'turnId'=e.turn_id
+					and o.payload->'sessionGeneration'=to_jsonb(e.session_generation)
+					and admission.result #>> '{plan,authorizationRevision}'=e.authorization_revision
+					and admission.result #>> '{plan,capability,name}'='connection-result'
+					and admission.result #>> '{plan,capability,kind}'='skill'
+					and admission.result #>> '{plan,capability,source,name}'='fixed-deployment'
+					and admission.result #>> '{plan,capability,availability}'='discovered'
+					and admission.result #> '{plan,capability,id}'=o.payload->'capabilityId'
+					and admission.result #> '{plan,capability,directoryRevision}'=o.payload->'directoryRevision'
+					and admission.result #> '{plan,capability,source,version}'=o.payload->'capabilitySourceVersion'
+					and admission.result #>> '{plan,outbox,id}'=o.id
+					and admission.result #>> '{plan,outbox,operation}'=o.operation
+					and admission.result #>> '{plan,outbox,requestId}'=o.request_id
+					and admission.result #>> '{plan,outbox,traceId}'=o.trace_id
+					and admission.result #> '{plan,outbox,payload}'=o.payload
+					and ${currentPermit}
+			`);
+			const binding = PaseoStdioCandidateIdentityV1Schema.safeParse(
+				native[0]?.candidate,
+			);
+			const checkedAtMs = native[0]?.checked_at_ms;
+			const skill = exactPayload(
+				native[0]?.payload,
+				"conversation.native-capability.invoke.v1",
+			)?.nativeCapability;
+			return native.length === 1 &&
+				binding.success &&
+				binding.data.sourceCommit &&
+				typeof checkedAtMs === "number" &&
+				binding.data.validUntil > checkedAtMs &&
+				skill?.capabilityKind === "skill" &&
+				skill.attachments === undefined
+				? "allowed"
+				: "denied";
+		}
+		// The acceptance audit is persisted with the native admission and survives
+		// a missing outbox. An ordinary delivery cannot stand in for that origin.
 		const [final] = await tx.execute(sql`
-			select ${this.#permitUsable(permit.id, request.authorizationId)}
-				and ${installationSessionHolds(current.reference, current.claim, current.preparation)}
- and exists(select 1 from platform.conversation_executions e join platform.outbox_items o
- on o.scope_id=e.conversation_id and o.payload->>'executionId'=e.execution_id
- where e.execution_id=${reference.executionId} and e.status='processing'
- and o.scope_type='conversation' and o.status='processing' and o.lease_owner is not null
- and o.lease_expires_at > clock_timestamp() and o.delivery_fence=e.delivery_fence
- and o.operation in ('conversation.turn.submit.v1','conversation.turn.regenerate.v1','conversation.turn.supplement.v1')) as live
+			select ${currentPermit}
+				and exists (
+					select 1 from platform.conversation_executions e
+					join platform.outbox_items o on o.scope_id=e.conversation_id
+						and o.payload->>'executionId'=e.execution_id
+					where e.execution_id=${reference.executionId} and e.status='processing'
+						and o.scope_type='conversation' and o.status='processing' and o.lease_owner is not null
+						and o.lease_expires_at > clock_timestamp() and o.delivery_fence=e.delivery_fence
+						and o.operation in ('conversation.turn.submit.v1','conversation.turn.regenerate.v1','conversation.turn.supplement.v1')
+						and not exists (
+							select 1 from platform.conversation_audit_events admission
+							where admission.execution_id=e.execution_id and admission.conversation_id=e.conversation_id
+								and admission.action='conversation.native_capability.accepted'
+						)
+				) as live
 		`);
 		return final?.live === true ? "allowed" : "denied";
 	}

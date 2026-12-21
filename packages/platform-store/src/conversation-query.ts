@@ -4,6 +4,7 @@ import { types } from "node:util";
 import {
 	type NativeInvocationProjectionV1,
 	NativeInvocationProjectionV1Schema,
+	type SkillEvidenceProjectionV1,
 	type WorkspaceRetentionStatusV1,
 } from "@agent-infra/contracts/pilot";
 import {
@@ -11,6 +12,7 @@ import {
 	NativeMetadataObjectScopeV1Schema,
 	type RuntimeModelDirectoryDispatchRequestV1,
 	RuntimeModelDirectoryDispatchRequestV1Schema,
+	RuntimeSkillEvidenceJournalV1Schema,
 } from "@agent-infra/contracts/runtime";
 import type {
 	ConversationArchiveProjectionV1,
@@ -293,6 +295,7 @@ export type RuntimeModelDirectoryDispatchRequestResponseV1 =
 
 export interface ConversationExecutionDetailV1 {
 	readonly execution: ConversationQueryExecutionV1;
+	readonly skillEvidence?: SkillEvidenceProjectionV1;
 	readonly events: readonly ConversationQueryEventV1[];
 }
 
@@ -2807,7 +2810,36 @@ export class PostgresConversationQueryV1 {
 					),
 					readEvents(transaction, conversationId, { executionId }),
 				]);
-				return executionItem ? { execution: executionItem, events } : undefined;
+				if (!executionItem) return undefined;
+				if (executionItem.nativeInvocation?.kind !== "skill")
+					return { execution: executionItem, events };
+				const [row] = await transaction<{ skill_evidence: unknown }[]>`
+					select e.skill_evidence from platform.conversation_executions e
+					where e.conversation_id = ${conversationId} and e.execution_id = ${executionId}
+						and e.actor_id = ${readScope.actorId} and e.channel_id = ${readScope.channelId}
+						and e.principal_type = ${readScope.principal?.kind ?? "user"}
+						and not exists (select 1 from platform.platform_user_disables d where d.user_id=e.actor_id)
+						and not exists (select 1 from platform.task_authorization_records t
+							where t.execution_id=e.execution_id and t.revoked_at is not null)
+				`;
+				const evidence = RuntimeSkillEvidenceJournalV1Schema.safeParse(
+					row?.skill_evidence,
+				);
+				return {
+					execution: executionItem,
+					events,
+					...(evidence.success && {
+						skillEvidence: {
+							byteVerification: { status: "verified" as const },
+							nativeAcceptance: evidence.data.native
+								? { status: "verified" as const }
+								: {
+										status: "unverified" as const,
+										reason: "NATIVE_ACCEPTANCE_UNCONFIRMED" as const,
+									},
+						},
+					}),
+				};
 			});
 		} catch (error) {
 			if (error instanceof ConversationQueryError) throw error;

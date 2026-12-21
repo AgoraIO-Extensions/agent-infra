@@ -191,6 +191,8 @@ export interface KubernetesWorkloadPolicyV1 extends WorkloadEgressPolicyV1 {
 	/** Captured nonsecret supply ref/revision tuple; null keeps selection unavailable. */
 	readonly connectionInstallationRevision?: string | null;
 	readonly connectionInstallationOAuthPublication?: boolean;
+	/** Deployment-owned narrowing for the signed p3 candidate only. */
+	readonly paseoReadOnlyConnectionAction?: import("@agent-infra/contracts/runtime").PaseoReadOnlyConnectionActionV1;
 	readonly namespace: string;
 	readonly namespaceRef: string;
 	readonly resourceProfileRef: string;

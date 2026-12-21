@@ -113,6 +113,39 @@ Worker 从固定标记读回部署完成回执。原始 Scope 仅挂载到 Worke
 槽位状态的 `sourceRun` 提供实际 Helm 安装运行，供普通验收读取该次 Prepare 制品。
 核实由后续运行完成时，槽位另保留 `verificationRun`。
 
+### p3 具名 Paseo stdio 候选
+
+从已核准且可用的 p3 普通安装开始。先核对同一 Preview Prepare 发布、正式目录和目标 Agent 当前修订。
+由发布方沿受保护的 `preview-inputs` 在私有部署仓库提交
+`agent-infra/environments/p3/operator/paseo-stdio-candidate.json`，然后按原 `deploy` 流程逐个选择具名 Agent。
+同一份材料只选择一个目标。
+
+| 对象 | 内容 |
+| --- | --- |
+| `scope` | `schemaVersion: 1`、`namespace: agent-infra-preview-p3`、精确 App `source`、Prepare `releaseRun` 和 `attempt`、毫秒时间戳 `validUntil`、获准员工 `userIds` |
+| `target` | `slot: p3`、实际 `clusterUid`、`namespaceUid`、`installationId`、`agentId`、数字 `configurationRevision` 与 `runtimeRevision`、正式镜像 `imageDigest` |
+| `target` 的运行参数 | `templateId` 和 `provider` 均取 `codex`、`claude`、`pi`、`opencode` 中的同一个值。使用 `transport: paseo-sdk-pod`、`paseoVersion: "0.17.4"`、`sessionLayout: session-sandbox` |
+| 可选 `readOnlyConnectionAction` | `schemaVersion: 1`、已核准的 `serviceRef`、`contract: {ref, revision}`、`effect: READ`、带精确版本的 `actionId`、原发现工具的 `executeToolSha256` |
+
+文件不填写 `installedRun` 或 `installedAttempt`，由单一部署写入者按实际安装运行派生。
+动作仅投影给 Worker。摘要使用 `paseoReadOnlyExecuteToolDigestV1` 对原发现
+`execute_action` 声明计算。Connection 安装、工具发现、执行授权、原操作和审计按原业务门禁核对。
+
+Claude 同时沿原流程提供 Worker 的具名浏览器 Scope 和 `browser_declaration`，并在 stdio 目标中填写同一
+作用域的 `browserScopeSha256`。该摘要使用原 Claude target 与去掉 `claudePaseo` 的 Scope 计算。
+原浏览器隔离准入独立核对。其他三个模板的选择文件省略浏览器投影。
+
+写入者先验证正常目录与网络，再在原预检 Job 中测量所选正式镜像和具体 Provider。预检检查
+Session 的私有内存挂载、固定转接文件以及实际模型日志，保留同次容量与安装归档。
+候选采用需要 API 和 Worker 的挂载与生效值、成功的 Helm 修订、同一次安装回执及决定登记均一致。
+状态输出的候选摘要、有效期和 `sourceRun` 可用于对应正式载荷，另核准入登记已打开。
+离线渲染及预检回执用于核对装配。实际原生工具调用和授权由 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 现场核验。
+
+撤下时删除选择文件。Claude 同时从受保护配置移除原具名浏览器 Scope，再按普通受保护
+`deploy` 提交并核对同槽部署。候选登记先关闭，新决定立即拒绝，原决定排空前写入保持未完成。
+按原 Worker Pod 和容器退出、原 Session 集合及授权失效回读确认撤下。待状态恢复为 `deployed` 且
+当前部署已无候选回执，再在新会话核对正式路径。保留原 release 证据，已有会话仍使用原记录进行读回和停止。
+任何未知结果保留在原发布或原操作上，沿原状态重查。只有已安装的同一精确归档与运行符合门禁时才可补全采用。
 File Exchange 根据已投影的 `storage.credentialsFile` 读取对应文件，省略时由预览的 API 进程
 通过同一 S3 SDK client 解析部署身份的凭据链。缺少凭据的 API 在进入 Ready 前拒绝启动。需要 SDK 凭据链的预览探针从当前 API 的健康响应读取固定确认状态；
 缺少确认的旧镜像无法通过该探针。固定文件分支仍沿用正常健康响应。

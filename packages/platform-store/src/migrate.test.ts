@@ -2403,6 +2403,7 @@ describe("published Relay authority migration", () => {
 			125,
 			126,
 			127,
+			128,
 		]);
 		expect(journal.entries.find((entry) => entry.idx === 45)).toMatchObject({
 			idx: 45,
@@ -2644,21 +2645,25 @@ describe("published Relay authority migration", () => {
 			idx: 123,
 			tag: "0123_session_recovery_writer_observations",
 		});
-		expect(journal.entries.at(-4)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 124)).toMatchObject({
 			idx: 124,
 			tag: "0124_ordinary_worker_readback",
 		});
-		expect(journal.entries.at(-3)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 125)).toMatchObject({
 			idx: 125,
 			tag: "0125_template_publication_deployment",
 		});
-		expect(journal.entries.at(-2)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 126)).toMatchObject({
 			idx: 126,
 			tag: "0126_workload_attempted_deployment_binding",
 		});
-		expect(journal.entries.at(-1)).toMatchObject({
+		expect(journal.entries.find((entry) => entry.idx === 127)).toMatchObject({
 			idx: 127,
 			tag: "0127_worker_network_mount",
+		});
+		expect(journal.entries.at(-1)).toMatchObject({
+			idx: 128,
+			tag: "0128_skill_execution_evidence",
 		});
 		const sourceJournal = await readFile(
 			resolve(sourceFolder, "meta/_journal.json"),
@@ -2685,6 +2690,7 @@ describe("published Relay authority migration", () => {
 			"0125_snapshot.json",
 			"0126_snapshot.json",
 			"0127_snapshot.json",
+			"0128_snapshot.json",
 		]) {
 			expect(await readFile(resolve(compiledFolder, "meta", name))).toEqual(
 				await readFile(resolve(sourceFolder, "meta", name)),
@@ -3828,6 +3834,7 @@ describe("published Relay authority migration", () => {
 				...expectedDelta,
 				columns: [
 					...expectedDelta.columns,
+					"conversation_executions:skill_evidence",
 					...[
 						"id",
 						"dataset_id",
@@ -4086,7 +4093,7 @@ describe("published Relay authority migration", () => {
 				await client`select count(*)::int as count from platform.conversation_executions
 					where sandbox_id is not null or accepted_original_host_session_ref is not null
 						or required_checkpoint_sequence is not null or checkpoint_admission is not null
-						or checkpoint_result is not null`,
+						or checkpoint_result is not null or skill_evidence is not null`,
 			).toEqual([{ count: 0 }]);
 			expect(await records(kind !== "original27")).toEqual(data);
 			await builtStore.migratePlatformDatabase({ databaseUrl });

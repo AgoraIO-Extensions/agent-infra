@@ -14,6 +14,7 @@ import * as runtimeIdentity from "@agent-infra/agent-runtime";
 import {
 	createAppliedRuntimeSkillDirectoryV1,
 	pinCodexSessionExecutorEpochV1,
+	registeredSessionPodToken,
 	signExecutorControlV1,
 	verifyCodexSessionExecutorBindingV1,
 	verifyExecutorControlV1,
@@ -35,10 +36,14 @@ import {
 	claudePaseoScopeIdentityV1,
 	createFakeModelCatalogAdapterV1,
 	paseoStdioCandidateIdentityV1,
+	previewCandidateAdoptionCoordinator,
+	previewCandidateAdoptionMarker,
+	previewCandidateReceiptDigest,
 	projectRuntimeModelConfigurationV4,
 	resolvePaseoStdioCandidateModelBindingV1,
 	runtimeModelInjectionV4,
 	validateRuntimeModelProjectionV4,
+	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
 import {
 	createWorkloadReconciliationV1,
@@ -55,6 +60,7 @@ import { createSecretEncryptorV1 } from "@agent-infra/secret-store";
 import { createWorkloadSecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import type {
 	KubernetesObject,
+	V1ConfigMap,
 	V1ContainerPort,
 	V1NetworkPolicy,
 	V1Pod,
@@ -91,6 +97,7 @@ import {
 } from "./kubernetes.fixture.js";
 import { createKubernetesRuntimeAdapterV1 } from "./kubernetes-runtime-adapter.js";
 import { workloadResourceNameV1 } from "./kubernetes-runtime-comparison.js";
+import { verifyPaseoStdioWithdrawalHostsV1 } from "./paseo-stdio-withdrawal.js";
 import {
 	sessionSandboxIdentityAnnotationsV1,
 	sessionSandboxLabelsV1,
@@ -1504,6 +1511,265 @@ it.each(
 				},
 			}),
 		).rejects.toMatchObject({ code: "RUNTIME_WORKLOAD_UNAVAILABLE" });
+
+		const { sha256: scopeSha256, validUntil } = identity;
+		const original = {
+			state: candidateRenewalRequest.sandboxResource,
+			registeredRuntime: candidateRenewalRequest.registeredRuntime,
+			registration: { podUid: hostPodUid },
+		};
+		const readOriginals = vi.fn(async () => [original]);
+		let wrongGrant = false;
+		const fetchOriginal = vi.fn<typeof fetch>(async (url, init) => {
+			expect(url).toBe(
+				`${acceptedRoute.baseUrl}/internal/runtime/v2/readiness`,
+			);
+			const { grant, ...request } = JSON.parse(String(init?.body));
+			const verify = runtimeIdentity.createWorkloadReadinessVerifierV2({
+				binding: {
+					workerId: signing.workerId,
+					agentId: deployment.agentId,
+					workloadRevision: deployment.workloadRevision,
+					fence: claim.resourceFence,
+					imageDigest: deployment.imageDigest,
+				},
+				expectedIssuer: signing.issuer,
+				publicKeys: new Map([[signing.keyId, signingKeys.publicKey]]),
+			});
+			const { grantId, issuedAt } = verify(
+				{ ...request, grant },
+				signing.workerId,
+			);
+			expect(issuedAt).toBeGreaterThanOrEqual(validUntil);
+			expect(new Headers(init?.headers).get("authorization")).toBe(
+				`Bearer ${registeredSessionPodToken(
+					sessionSandboxServiceTokenV1(
+						sessionSandboxDeploymentTokenFixture,
+						policy.namespace,
+						claim.sandbox.sandboxId,
+					),
+					podUid,
+				)}`,
+			);
+			return Response.json({
+				...request,
+				grantId: wrongGrant ? randomUUID() : grantId,
+				core: "passed",
+			});
+		});
+		const probeRuntime = createWorkloadRuntimeProbeV1({
+			namespace: policy.namespace,
+			workerId: signing.workerId,
+			authorization: createWorkloadReadinessAuthorizationV1({
+				...signing,
+				serviceToken: sessionSandboxDeploymentTokenFixture,
+			}),
+			fetch: fetchOriginal,
+		});
+		const withdrawal = {
+			workload: { ...ordinaryWorker, modelCatalog, probeRuntime },
+			signing,
+			serviceToken: sessionSandboxDeploymentTokenFixture,
+			targetInput: installed.target,
+			scope: { sha256: scopeSha256, validUntil },
+			signal,
+			readOriginals,
+		};
+		const { receipt } = preview;
+		const withdrawalRecord = {
+			exit: new Date(time).toISOString(),
+			scope: {
+				namespace: policy.namespace,
+				paseoStdio: installed.target,
+				identitySha256: scopeSha256,
+				stdioBindingSha256: receipt.bindingSha256,
+				validUntil,
+			},
+		};
+		const encode = (data: unknown) =>
+			Buffer.from(JSON.stringify(data)).toString("base64");
+		const withdrawalMarker: V1Secret = {
+			apiVersion: "v1",
+			kind: "Secret",
+			metadata: {
+				name: previewCandidateAdoptionMarker,
+				namespace: policy.namespace,
+				uid: receipt.markerUid,
+				resourceVersion: "2",
+			},
+			data: {
+				state: Buffer.from("changing").toString("base64"),
+				namespaceUid: Buffer.from(receipt.namespaceUid).toString("base64"),
+				previousClaudePaseoAdoption: encode(receipt),
+				claudePaseoWithdrawal: encode(withdrawalRecord),
+			},
+		};
+		f.seed(withdrawalMarker);
+		const retiredCoordinator: V1ConfigMap = {
+			apiVersion: "v1",
+			kind: "ConfigMap",
+			metadata: {
+				name: previewCandidateAdoptionCoordinator,
+				namespace: policy.namespace,
+				uid: "retired-coordinator",
+				resourceVersion: "1",
+				ownerReferences: [
+					{
+						apiVersion: "v1",
+						kind: "Namespace",
+						name: policy.namespace,
+						uid: receipt.namespaceUid,
+					},
+				],
+			},
+			data: writePreviewCandidateDecisionsV1({
+				gate: {
+					namespaceUid: receipt.namespaceUid,
+					installationId: receipt.installationId,
+					markerUid: receipt.markerUid,
+					markerVersion: "1",
+					receiptSha256: previewCandidateReceiptDigest(receipt),
+					scopeSha256,
+				},
+				open: false,
+				retired: true,
+				decisions: {},
+			}),
+		};
+		f.seed(retiredCoordinator);
+		const unavailable = "PASEO_STDIO_WITHDRAWAL_UNAVAILABLE";
+		await expect(
+			verifyPaseoStdioWithdrawalHostsV1({ ...withdrawal, workload: options }),
+		).rejects.toThrow(unavailable);
+		const writesBeforeWithdrawal = f.writes.length;
+		const { sha256, checked } =
+			await verifyPaseoStdioWithdrawalHostsV1(withdrawal);
+		expect(checked).toBe(1);
+		expect(readOriginals).toHaveBeenCalledWith({
+			target: installed.target,
+			scope: withdrawal.scope,
+			sourceCommit: receipt.source,
+		});
+		expect(fetchOriginal).not.toHaveBeenCalled();
+		const marker = f.resources.get(`Secret/${previewCandidateAdoptionMarker}`);
+		if (!marker?.metadata)
+			throw Error("Expected the protected withdrawal marker");
+		marker.metadata.resourceVersion = "3";
+		await expect(
+			verifyPaseoStdioWithdrawalHostsV1({
+				...withdrawal,
+				expectedHostSet: sha256,
+			}),
+		).rejects.toThrow(unavailable);
+		const withdrawalClock = vi.spyOn(Date, "now").mockReturnValue(validUntil);
+		try {
+			const mismatchedScope = { ...withdrawal.scope, sha256: "f".repeat(64) };
+			const wrongInitialScope = {
+				...withdrawal,
+				scope: mismatchedScope,
+				readOriginals: vi.fn(async () => []),
+			};
+			// Before the fix the same wrong input produced this empty host-set proof twice.
+			const emptyWrongSet = createHash("sha256")
+				.update(
+					JSON.stringify({
+						target: installed.target,
+						scope: mismatchedScope,
+						originals: [],
+					}),
+				)
+				.digest("hex");
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1(wrongInitialScope),
+			).rejects.toThrow(unavailable);
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...wrongInitialScope,
+					expectedHostSet: emptyWrongSet,
+				}),
+			).rejects.toThrow(unavailable);
+			expect(wrongInitialScope.readOriginals).not.toHaveBeenCalled();
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					targetInput: {
+						...installed.target,
+						installedAttempt: installed.target.installedAttempt + 1,
+					},
+				}),
+			).rejects.toThrow(unavailable);
+			const emptyWithdrawal = {
+				...withdrawal,
+				readOriginals: vi.fn(async () => []),
+			};
+			const coordinator = f.resources.get(
+				`ConfigMap/${previewCandidateAdoptionCoordinator}`,
+			) as V1ConfigMap | undefined;
+			if (!coordinator?.data) throw Error("Expected the original coordinator");
+			const closed = coordinator.data;
+			coordinator.data = { gate: closed.gate ?? "", open: "true" };
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1(emptyWithdrawal),
+			).rejects.toThrow(unavailable);
+			expect(emptyWithdrawal.readOriginals).not.toHaveBeenCalled();
+			coordinator.data = closed;
+			const empty = await verifyPaseoStdioWithdrawalHostsV1(emptyWithdrawal);
+			expect(empty.checked).toBe(0);
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...emptyWithdrawal,
+					expectedHostSet: empty.sha256,
+				}),
+			).resolves.toEqual(empty);
+			expect(fetchOriginal).not.toHaveBeenCalled();
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+					targetInput: {
+						...installed.target,
+						installedAttempt: installed.target.installedAttempt + 1,
+					},
+				}),
+			).rejects.toThrow(unavailable);
+			if (provider === "claude")
+				await expect(
+					verifyPaseoStdioWithdrawalHostsV1({
+						...withdrawal,
+						expectedHostSet: sha256,
+						workload: {
+							...withdrawal.workload,
+							claudePaseoCandidate: preview.claude,
+						},
+					}),
+				).rejects.toThrow(unavailable);
+			readOriginals.mockResolvedValueOnce([original]).mockResolvedValueOnce([]);
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+				}),
+			).rejects.toThrow(unavailable);
+			expect(fetchOriginal).toHaveBeenCalledTimes(1);
+			wrongGrant = true;
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+				}),
+			).rejects.toThrow(unavailable);
+			wrongGrant = false;
+			await expect(
+				verifyPaseoStdioWithdrawalHostsV1({
+					...withdrawal,
+					expectedHostSet: sha256,
+				}),
+			).resolves.toEqual({ sha256, checked: 1 });
+			expect(fetchOriginal).toHaveBeenCalledTimes(3);
+			expect(f.writes).toHaveLength(writesBeforeWithdrawal);
+		} finally {
+			withdrawalClock.mockRestore();
+		}
 	},
 );
 

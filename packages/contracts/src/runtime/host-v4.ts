@@ -177,6 +177,7 @@ export const RuntimeSupplementRequestV4Schema = z.strictObject({
 
 /** Authenticated Worker -> RuntimeHost native capability invocation over V4. */
 export const RuntimeNativeCapabilityRequestV4Schema = z.strictObject({
+	skillEvidenceVersion: z.literal(1).optional(),
 	...context,
 	workspaceCheckpoint: WorkspaceCheckpointRoundBindingV1Schema.optional(),
 	hostSessionRef: OpaqueIdV1Schema,

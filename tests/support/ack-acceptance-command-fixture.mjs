@@ -20,6 +20,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { webApplicationIds } from "../../packages/platform-core/src/web-application-ids.ts";
+
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const entry = "deploy/ack/acceptance-command.ts";
 const webRequire = createRequire(join(repo, "apps/web/package.json"));
@@ -45,9 +47,22 @@ const log = value => fs.appendFileSync(process.env.FIXTURE_BROWSER_TRACE, value 
 exports.chromium = { async launch() {
   log("launch");
   const origin = process.env.FIXTURE_ORIGIN;
-  let popup, document;
-  const session = { url: () => document, async evaluate(_fn, o) {
-    if (!o.url) return true;
+  function popupPage(document) {
+    let popup, receive;
+    const stream = new AbortController();
+    const frame = { url: () => document };
+    return { url: frame.url, mainFrame: () => frame,
+      waitForEvent(_name, { predicate }) { popup = { ...Promise.withResolvers(), predicate }; return popup.promise; },
+      exposeBinding(_name, callback) { receive = event => callback({ frame }, event); },
+      async evaluate(_fn, o) {
+    if (!o.url) {
+      if (popup) {
+        const next = popupPage(o.document);
+        if (popup.predicate(next)) popup.resolve(next);
+        popup = undefined;
+      }
+      return true;
+    }
     const path = new URL(o.url).pathname;
     log(path);
     if (process.env.FIXTURE_BROWSER_MUTATES === "yes" && path === "/api/v1/session")
@@ -59,19 +74,33 @@ exports.chromium = { async launch() {
       fs.writeFileSync(file, JSON.stringify(original));
     }
     if (path === "/api/v1/session") return { status: 200, headers: {}, json: { user: { userId: process.env.FIXTURE_USER } } };
+    if (process.env.FIXTURE_P3_APPLICATION_PLAN === "yes") {
+      if (new URL(o.url).origin !== origin) throw new Error("synthetic-foreign-request");
+      const headers = { ...o.headers, origin, cookie: "__Host-platform-session=synthetic-session" };
+      if (receive) {
+        const response = await fetch(o.url, { headers: { ...headers, accept: "text/event-stream" }, signal: stream.signal });
+        receive({ type: "headers", status: response.status });
+        for await (const text of response.body.pipeThrough(new TextDecoderStream())) receive({ type: "chunk", text });
+        return;
+      }
+      const body = o.payload !== undefined ? Buffer.from(o.payload, "base64") : o.body === undefined ? undefined : JSON.stringify(o.body);
+      const response = await fetch(o.url, { method: o.method, headers, body, signal: AbortSignal.timeout(o.timeoutMs) });
+      const json = await response.json().catch(() => undefined);
+      return { status: response.status, headers: {}, json, code: json?.code };
+    }
     if (path === "/api/v2/deployment/configuration") return { status: 200, headers: {}, json: {
       templates: [{ templateId: "pi", readiness: { state: "disabled" } }],
     } };
     throw new Error("synthetic-private-browser-diagnostic");
-  }, async close() {} };
+  }, async close() { stream.abort(); } };
+  }
   const page = {
+    ...popupPage(origin),
     async bringToFront() {}, async goto(url) {
       if (url !== origin + "/auth/oidc/login") throw new Error("synthetic-foreign-navigation");
       log("navigation");
     },
     async waitForURL(check) { if (!check(new URL(origin))) throw new Error("synthetic-foreign-origin"); },
-    waitForEvent(_name, { predicate }) { popup = { ...Promise.withResolvers(), predicate }; return popup.promise; },
-    async evaluate(_fn, options) { document = options.document; if (popup.predicate(session)) popup.resolve(session); },
   };
   return { async newContext() { return { async newPage() { return page; } }; }, async close() { log("closed"); } };
 } };
@@ -104,6 +133,7 @@ export async function acceptanceCommandFixture(
 		browser = false,
 		fileAllowlisted = true,
 		featureOnCodex = false,
+		p3Plan = false,
 		variant = "",
 	} = {},
 ) {
@@ -120,13 +150,14 @@ export async function acceptanceCommandFixture(
 		return file;
 	}
 
-	const cancellationProbe =
-		variant === "cancel-issue"
-			? put(
-					"signal-probe.mjs",
-					'process.once("SIGTERM", () => process.send("fixture-sigterm"));',
-				)
-			: undefined;
+	const cancellationProbe = ["cancel-issue", "cancel-p3-submit"].includes(
+		variant,
+	)
+		? put(
+				"signal-probe.mjs",
+				'process.once("SIGTERM", () => process.send("fixture-sigterm"));',
+			)
+		: undefined;
 
 	const key = join(root, "tls-key.pem");
 	const cert = join(root, "tls-cert.pem");
@@ -155,12 +186,29 @@ export async function acceptanceCommandFixture(
 	const errors = [];
 	const agents = new Map();
 	const conversations = new Map();
-	const featureAgent = featureOnCodex
+	let featureAgent = featureOnCodex
 		? "fixture-agent-codex"
 		: "fixture-agent-features";
 	const applications = new Map();
 	const previews = new Map();
 	const submissions = [];
+	const approvedSubjects = new Set();
+	const purposes = [];
+	let dropTemplate;
+	let dropWithoutCommit;
+	let denyMessages;
+	let cancelledSubmit = false;
+	let firstSubmission;
+	let statuses = {};
+	async function cancelAtResponse() {
+		// Hold the response until the command has observed SIGTERM.
+		const delivered = once(child, "message", {
+			signal: AbortSignal.timeout(10_000),
+		});
+		assert.ok(child.kill("SIGTERM"));
+		const [signal] = await delivered;
+		assert.equal(signal, "fixture-sigterm");
+	}
 	if (
 		["existing-feature-application", "cancel-feature-approval"].includes(
 			variant,
@@ -305,15 +353,7 @@ export async function acceptanceCommandFixture(
 		if (path === "/api/v2/me/api-credentials") {
 			assert.deepEqual(body.scopes, scope);
 			assert.ok(headers["idempotency-key"]);
-			if (cancellationProbe) {
-				// Hold the issuance response until the command has observed SIGTERM.
-				const delivered = once(child, "message", {
-					signal: AbortSignal.timeout(10_000),
-				});
-				assert.ok(child.kill("SIGTERM"));
-				const [signal] = await delivered;
-				assert.equal(signal, "fixture-sigterm");
-			}
+			if (variant === "cancel-issue") await cancelAtResponse();
 			return reply(201, {
 				metadata: {
 					credentialId: "fixture-credential",
@@ -340,7 +380,18 @@ export async function acceptanceCommandFixture(
 			assert.ok(templates.includes(body.templateId));
 			const key = headers["idempotency-key"];
 			assert.ok(typeof key === "string" && key.length > 0);
-			assert.ok(!previews.has(key));
+			if (p3Plan) {
+				const { agentId } = webApplicationIds(user, key);
+				purposes.push({
+					stage: "preview",
+					purpose: "agent-default",
+					subjectId: agentId,
+				});
+				if (!approvedSubjects.has(agentId))
+					return reply(403, { code: "FORBIDDEN" });
+			} else {
+				assert.ok(!previews.has(key));
+			}
 			previews.set(key, body.templateId);
 			return reply(200, {
 				schemaVersion: 2,
@@ -364,9 +415,13 @@ export async function acceptanceCommandFixture(
 				body.name === `acceptance-${environment}-features`
 					? "features"
 					: templateId;
-			const applicationId = `fixture-application-${identity}`;
-			const agentId = `fixture-agent-${identity}`;
 			const key = headers["idempotency-key"];
+			const { applicationId, agentId } = p3Plan
+				? webApplicationIds(user, key)
+				: {
+						applicationId: `fixture-application-${identity}`,
+						agentId: `fixture-agent-${identity}`,
+					};
 			assert.equal(headers.origin, origin);
 			assert.equal(body.schemaVersion, 2);
 			assert.equal(body.source.kind, "standard");
@@ -386,18 +441,58 @@ export async function acceptanceCommandFixture(
 				source: body.source,
 				status: "pending_approval",
 				applicant: { userId: user },
-				configuration: { owners: [{ userId: user }], availability: [] },
+				configuration: {
+					owners: [{ userId: user }],
+					availability: [],
+					modelOptions: body.modelConfiguration.options.map(
+						({ optionId, modelId, reasoningLevels }) => ({
+							optionId,
+							displayName: modelId,
+							modelId,
+							reasoningLevels,
+						}),
+					),
+					defaultModelOptionId: body.modelConfiguration.defaultOptionId,
+					defaultReasoningLevel: body.modelConfiguration.defaultReasoningLevel,
+				},
 			};
-			applications.set(applicationId, application);
+			if (p3Plan) {
+				purposes.push({
+					stage: "submit",
+					purpose: "agent-default",
+					subjectId: agentId,
+				});
+				if (!approvedSubjects.has(agentId))
+					return reply(403, { code: "FORBIDDEN" });
+			}
 			submissions.push({ key, templateId, applicationId, agentId });
-			if (variant === "unknown-create") return res.destroy();
+			const drop = dropTemplate === templateId;
+			if (!drop || !dropWithoutCommit)
+				applications.set(applicationId, application);
+			if (variant === "cancel-p3-submit" && !cancelledSubmit) {
+				cancelledSubmit = true;
+				await cancelAtResponse();
+			}
+			if (firstSubmission && submissions.length === 1) {
+				firstSubmission.reached.resolve();
+				await firstSubmission.resume.promise;
+			}
+			if (drop || variant === "unknown-create") return res.destroy();
 			return reply(201, application);
 		}
 		const segment = path.split("/")[4];
 		if (path.startsWith("/api/v2/agent-applications/")) {
 			assert.equal(method, "GET");
 			const application = applications.get(segment);
+			if (p3Plan && !application) return reply(404);
 			assert.ok(application);
+			const selectedStatus = statuses[application.source.templateId];
+			if (p3Plan && selectedStatus === "mismatch")
+				return reply(200, { ...application, agentId: "other-fixture-agent" });
+			if (p3Plan && selectedStatus)
+				return reply(200, { ...application, status: selectedStatus });
+			if (p3Plan && agents.has(application.agentId))
+				return reply(200, { ...application, status: "available" });
 			assert.ok(!agents.has(application.agentId));
 			if (variant === "cancel-feature-approval") {
 				child.kill("SIGTERM");
@@ -413,7 +508,7 @@ export async function acceptanceCommandFixture(
 				agentId,
 				name,
 				source,
-				configuration,
+				configuration: structuredClone(configuration),
 				managementStatus: "available",
 				serviceAvailability: "ready",
 			});
@@ -459,6 +554,13 @@ export async function acceptanceCommandFixture(
 			return;
 		}
 		if (row && path.endsWith("/messages")) {
+			if (p3Plan)
+				purposes.push({
+					stage: "message",
+					purpose: "personal",
+					subjectId: user,
+				});
+			if (denyMessages) return reply(403, { code: "FORBIDDEN" });
 			row.text = body.attachments
 				? fileToken
 				: body.text?.startsWith("Use the ")
@@ -723,6 +825,9 @@ process.stdout.write(row.data);
 					"utf8",
 				),
 			);
+			const allocator = "packages/platform-core/src/web-application-ids.ts";
+			put(`checkout/${allocator}`, readFileSync(join(repo, allocator), "utf8"));
+
 			symlinkSync(join(repo, "node_modules"), join(app, "node_modules"));
 			symlinkSync(
 				join(repo, "packages/contracts/node_modules"),
@@ -819,6 +924,7 @@ exports.chromium = { launch: options => chromium.launch({
 						AGENT_INFRA_RELEASE_FILE: release,
 						FIXTURE_BROWSER_TRACE: browserTrace,
 						FIXTURE_ORIGIN: origin,
+						FIXTURE_P3_APPLICATION_PLAN: p3Plan ? "yes" : "no",
 						FIXTURE_VALUES: values,
 						FIXTURE_USER: user,
 						FIXTURE_BROWSER_MUTATES: variant === "session-drift" ? "yes" : "no",
@@ -874,6 +980,35 @@ exports.chromium = { launch: options => chromium.launch({
 		requests,
 		previews,
 		submissions,
+		approvedSubjects,
+		purposes,
+		applications,
+		setDrop(templateId, withoutCommit = false) {
+			dropTemplate = templateId;
+			dropWithoutCommit = withoutCommit;
+		},
+		denyMessages() {
+			denyMessages = true;
+		},
+		holdFirstSubmission() {
+			firstSubmission = {
+				reached: Promise.withResolvers(),
+				resume: Promise.withResolvers(),
+			};
+			return firstSubmission;
+		},
+		selectFeatureAgent(agentId) {
+			featureAgent = agentId;
+			writeFileSync(
+				fileDeployment,
+				JSON.stringify({ services: [{ agentIds: [agentId] }] }),
+			);
+		},
+
+		applicationStatuses(value) {
+			statuses = value;
+		},
+		values,
 		agents,
 		identities,
 		state,

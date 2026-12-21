@@ -45,6 +45,10 @@ const preflightSchema = templateValidationCandidateV1Schema
 		validUntil: true,
 	})
 	.extend({
+		schemaVersion: z.literal(4),
+		scope: z.literal("isolated-template-real-model"),
+		transportEvidence: z.string().min(1),
+		stdioRelaySha256: z.string().regex(/^[a-f0-9]{64}$/u),
 		sourceCommit: PaseoStdioSourceCommitV1Schema,
 		transport: targetSchema.shape.transport,
 		provider: targetSchema.shape.provider,

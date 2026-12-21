@@ -869,6 +869,13 @@
       "when": 1797331735808,
       "tag": "0127_worker_network_mount",
       "breakpoints": true
+    },
+    {
+      "idx": 128,
+      "version": "7",
+      "when": 1797852475425,
+      "tag": "0128_skill_execution_evidence",
+      "breakpoints": true
     }
   ]
 }

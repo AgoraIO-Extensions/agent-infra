@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { isRetainedNativeCodexBinding, matchesTemplateDriverProtocol, paseoTemplateBinding, paseoTemplateEvidence, validCompanionCpuLimit } from "./paseo-template.mjs";
+import { PaseoStdioCandidateIdentityV1Schema } from "../../packages/contracts/src/runtime/paseo-stdio-candidate.ts";
 import { targetReference } from "../release/image-mirror.ts";
 import { hashRuntimeInputsSecret, privateBytes, runtimeInputsHashAnnotation } from "./private-input.ts";
 import { activeCodexTrialImage, activeWorkerSpecs } from "./active-codex-trial.ts";
@@ -175,7 +176,7 @@ export function validateTemplatePreflightJob(value) {
 		"approvedRelayOrigin", "grantPrivateKeyFile", "runtimeServiceTokenFile", "relayKeyFile",
 		"sessionRuntimePlacement", "expectedResourceLimits", "expectedNodePrefix", "expectedReply", "placement", "imagePullSecret",
 		"podReadyTimeoutSeconds", "resourceProfileRef", "resources", "codexSessionExecutor", "workspaceSnapshotEgress", "storageSize", "storageClassName", "modelEgress", "dnsEgress", "allowedPodTopologyLabelValues", "validationContext",
-		"imageCacheId", "retainedNativeEci",
+		"imageCacheId", "retainedNativeEci", "paseoStdioCandidate",
 	]);
 	if (Object.keys(value).some((key) => !allowed.has(key))) throw new Error("JOB_UNBOUNDED");
 	if (value.transport !== undefined) {
@@ -186,6 +187,14 @@ export function validateTemplatePreflightJob(value) {
 	if (value.validationContext !== undefined) {
 		const target = templateValidationContextV1Schema.parse(value.validationContext);
 		if (target.sourceCommit !== value.sourceCommit || target.namespace !== value.namespace) throw new Error("PREFLIGHT_TARGET_INVALID");
+	}
+	if (value.paseoStdioCandidate !== undefined) {
+		const candidate = PaseoStdioCandidateIdentityV1Schema.parse(value.paseoStdioCandidate);
+		assert(value.namespace === "agent-infra-preview-p3" && value.transport === "paseo-sdk-pod" &&
+			candidate.provider === value.templateId && candidate.sourceCommit === value.sourceCommit &&
+			candidate.validUntil > Date.now() && value.resourceProfileRef && value.validationContext &&
+			!value.sessionRuntimePlacement && !value.retainedNativeEci,
+			"PREFLIGHT_STDIO_CANDIDATE_INVALID");
 	}
 	if (value.retainedNativeEci !== undefined) {
 		const selector = value.placement?.nodeSelector;
@@ -764,7 +773,20 @@ export function renderTemplatePreflightPod({ job: input, owner, publicKey, model
 				{ name: "AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION", valueFrom: { secretKeyRef: { name: secretName, key: "attestation" } } },
 			);
 		}
-		addPiCompanion(pod.spec,"data",controlResources(job),job.templateId,job.companionCpuLimitPercent);
+		const companion = addPiCompanion(pod.spec,"data",controlResources(job),job.templateId,job.companionCpuLimitPercent);
+		if (job.paseoStdioCandidate) {
+			assert(!textOnly && !qualificationScope, "PREFLIGHT_STDIO_CANDIDATE_INVALID");
+			const mount = { name: "paseo-stdio", mountPath: "/run/paseo-stdio" };
+			pod.spec.volumes.push({ name: mount.name, emptyDir: { medium: "Memory", sizeLimit: "1Mi" } });
+			companion.volumeMounts.push({ ...mount, subPath: "session" });
+			pod.spec.initContainers = [{
+				name: "paseo-stdio-init", image: job.imageReference, imagePullPolicy: "IfNotPresent",
+				command: ["/usr/local/bin/node", "--disable-sigusr1", "-e"],
+				args: ['const fs=require("node:fs"), path="/run/paseo-stdio/session"; fs.mkdirSync(path,{mode:0o700,recursive:true}); const s=fs.lstatSync(path); if(!s.isDirectory()||s.uid!==1000||(s.mode&0o777)!==0o700) process.exit(1);'],
+				resources: structuredClone(controlResources(job)), securityContext: structuredClone(control.securityContext),
+				volumeMounts: [mount],
+			}];
+		}
 	} else if (!binding) {
 		attestation = containerBoundaryAttestationV1(serviceToken, validationScope);
 	}
@@ -858,7 +880,8 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 		sameLayout(Object.keys(volume ?? {}).sort(), Object.keys(declared).sort(), layoutDrift("VOLUMES"));
 		sameLayout(volume.name, declared.name, layoutDrift("VOLUMES"));
 		for (const [kind, source] of Object.entries(declared))
-			if (kind !== "name" && kind !== "emptyDir") assertProjection(volume[kind], source, layoutDrift("VOLUMES"));
+			if (kind !== "name" && (kind !== "emptyDir" || declared.name === "paseo-stdio"))
+				assertProjection(volume[kind], source, layoutDrift("VOLUMES"));
 	}
 	for (const key of ["containers", "initContainers"]) {
 		const declared = renderedSpec[key];
@@ -914,7 +937,11 @@ export function observeTemplatePreflightLayout(job, expected, observed, pvc, ser
 	assert.equal(observed.status.containerStatuses?.length, (usesExecutor(job) || job.transport === "paseo-sdk-pod") ? 2 : 1, "EXECUTOR_LAYOUT_NOT_READY");
 	for (const status of observed.status.containerStatuses) assert(status.ready === true && status.restartCount === 0 && status.state?.running && typeof status.containerID === "string" && status.containerID && status.imageID?.endsWith(job.imageDigest), "EXECUTOR_LAYOUT_NOT_READY");
 	if (!usesExecutor(job)) {
-		sameLayout(observed.spec.initContainers, undefined, layoutDrift("CONTAINERS"));
+		if (job.paseoStdioCandidate) {
+			const init = observed.status?.initContainerStatuses;
+			assert(init?.length === 1 && init[0].name === "paseo-stdio-init" && init[0].restartCount === 0 &&
+				init[0].state?.terminated?.exitCode === 0 && init[0].imageID?.endsWith(job.imageDigest), "EXECUTOR_LAYOUT_NOT_READY");
+		} else sameLayout(observed.spec.initContainers, undefined, layoutDrift("CONTAINERS"));
 		return { ...network, storageClassName: pvc.spec.storageClassName, pvcUidSha256: createHash("sha256").update(pvc.metadata.uid).digest("hex") };
 	}
 	const initStatus = observed.status.initContainerStatuses;
@@ -1070,6 +1097,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			configVersion: job.runtimeConfigVersion,
 			defaultModelOptionId: job.modelOptionId,
 			defaultReasoningLevel: job.reasoningLevel,
+			...(job.paseoStdioCandidate && { paseoStdioCandidate: job.paseoStdioCandidate }),
 			modelOptions: [{
 				modelOptionId: job.modelOptionId,
 				protocol: job.protocol,
@@ -1261,6 +1289,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			outputDirectory: job.outputDirectory,
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix,
 			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,
+			...(job.paseoStdioCandidate && { paseoStdioCandidate: job.paseoStdioCandidate }),
 			...(computeInstance ? { computeInstanceId: computeInstance } : {}),
 			...(job.retainedNativeEci ? { retainedNativeEci: true } : {}),
    ...(job.sessionRuntimePlacement ? { sessionRuntimePlacement: job.sessionRuntimePlacement } : {}),
@@ -1380,6 +1409,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			observed.status.containerStatuses[0].restartCount !== 0 ||
 			measured.imageDigest !== job.imageDigest || measured.sourceCommit !== job.sourceCommit ||
 			measured.transport !== job.transport ||
+			Boolean(job.paseoStdioCandidate) !== Boolean(measured.stdioRelaySha256) ||
+			(job.paseoStdioCandidate && (measured.provider !== job.templateId || measured.paseoVersion !== "0.17.4" ||
+				measured.sessionLayout !== "session-sandbox" || !/^[a-f0-9]{64}$/u.test(measured.stdioRelaySha256))) ||
 			(job.transport && measured.transportEvidence !== paseoTemplateEvidence(job.templateId,job.transport)) ||
 			measured.terminalStatus !== "completed" || measured.replyMatched !== true ||
 			!Number.isSafeInteger(measured.submittedAt) || !Number.isSafeInteger(measured.validatedAt) ||

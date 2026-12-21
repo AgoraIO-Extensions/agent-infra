@@ -43,3 +43,26 @@ export const PaseoStdioCandidateIdentityV1Schema = z.strictObject({
 export type PaseoStdioCandidateIdentityV1 = z.infer<
 	typeof PaseoStdioCandidateIdentityV1Schema
 >;
+
+export const paseoReadOnlyConnectionActionEnv =
+	"AGENT_INFRA_RUNTIME_PASEO_READ_ONLY_CONNECTION_ACTION";
+
+/** Additional restriction attached to the protected deployment. Connection remains the grant authority. */
+export const PaseoReadOnlyConnectionActionV1Schema = z.strictObject({
+	schemaVersion: z.literal(1),
+	serviceRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+	contract: z.strictObject({
+		ref: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+		revision: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u),
+	}),
+	actionId: z
+		.string()
+		.max(128)
+		.regex(/^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*@v[1-9][0-9]*$/u),
+	effect: z.literal("READ"),
+	executeToolSha256: sha256,
+});
+
+export type PaseoReadOnlyConnectionActionV1 = z.infer<
+	typeof PaseoReadOnlyConnectionActionV1Schema
+>;

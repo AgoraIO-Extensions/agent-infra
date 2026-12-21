@@ -646,9 +646,12 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const workerCandidate = "config/worker/" + candidateName;
 		check(!Object.hasOwn(descriptor.files, workerCandidate));
 		for (const path of ["config/api/" + candidateName, ...["api", "worker"].flatMap(role =>
-			["browser-deployment-release.json", "claude-paseo-candidate-binding.json"].map(name => "config/" + role + "/" + name))]) {
+			["browser-deployment-release.json", "claude-paseo-candidate-binding.json", "paseo-stdio-candidate-binding.json"].map(name => "config/" + role + "/" + name))]) {
 			check(!Object.hasOwn(descriptor.files, path) && !data.contains(paths.secrets + path));
 		}
+		const stdio = read(environment + "operator/paseo-stdio-candidate.json");
+		if (stdio) check(slot === "p3" && !replacing && !recovery && identity.namespaceUid &&
+			!data.contains(environment + "operator/single-agent-template-release.json"));
 		const scope = read(paths.secrets + workerCandidate);
 		if (scope) {
 			const candidate = verifyBrowserCandidate(scope, lane.namespace, sourceSha, env, !replacing && !recovery).claudePaseo;

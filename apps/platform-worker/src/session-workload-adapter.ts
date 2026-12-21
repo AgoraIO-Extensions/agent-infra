@@ -19,6 +19,9 @@ import {
 } from "@agent-infra/agent-runtime";
 import type { ExecutorInstanceStateV2 } from "@agent-infra/contracts/runtime";
 import {
+	type PaseoReadOnlyConnectionActionV1,
+	PaseoReadOnlyConnectionActionV1Schema,
+	paseoReadOnlyConnectionActionEnv,
 	RuntimeModelConfigurationV4Schema,
 	type RuntimeOAuthBindingReadDescriptorV1,
 	RuntimeOAuthBindingReadDescriptorV1Schema,
@@ -402,6 +405,7 @@ export interface SessionSandboxAllocationV1 {
 	readonly connectionConsumerSnapshot?: string | null;
 	readonly connectionInstallationRevision?: string | null;
 	readonly connectionInstallationOAuthPublication?: boolean;
+	readonly paseoReadOnlyConnectionAction?: PaseoReadOnlyConnectionActionV1;
 	readonly oauthProvisioning?: SessionSandboxOAuthProvisioningV1;
 	readonly connectionInstallBootstrap?: SessionSandboxConnectionInstallBootstrapV1;
 	readonly resources: {
@@ -1610,15 +1614,61 @@ function renderSessionSandboxResourcesV1(
 				pod.spec,
 				agentWorkloadPodPlacementV1(allocation.piSessionPlacement),
 			);
+		const runtime = allocation.runtime;
+		const provider = runtime.driver === "acp" ? "opencode" : runtime.driver;
+		const { paseoStdioCandidate } = RuntimeModelConfigurationV4Schema.parse(
+			JSON.parse(runtime.modelConfiguration),
+		);
 		companion = addPiCompanion(
 			pod.spec,
 			"workspace",
 			allocation.resources,
-			allocation.runtime.driver === "acp"
-				? "opencode"
-				: allocation.runtime.driver,
-			allocation.runtime.companionCpuLimitPercent,
+			provider,
+			runtime.companionCpuLimitPercent,
 		);
+		if (
+			allocation.namespace === "agent-infra-preview-p3" &&
+			paseoStdioCandidate?.sourceCommit &&
+			paseoStdioCandidate.provider === provider &&
+			runtime.sessionScopeAttestation
+		) {
+			const action = PaseoReadOnlyConnectionActionV1Schema.safeParse(
+				allocation.paseoReadOnlyConnectionAction,
+			);
+			if (action.success && allocation.desiredState === "running")
+				pod.spec.containers[0]?.env?.push({
+					name: paseoReadOnlyConnectionActionEnv,
+					value: JSON.stringify(action.data),
+				});
+			const mount = { name: "paseo-stdio", mountPath: "/run/paseo-stdio" };
+			const subPath = "session";
+			pod.spec.volumes?.push({
+				name: mount.name,
+				emptyDir: { medium: "Memory", sizeLimit: "1Mi" },
+			});
+			// Retain the launch mount on control reads of this p3 Pod, even when
+			// the control allocation has no current action input.
+			companion.volumeMounts?.push({ ...mount, subPath });
+			pod.spec.initContainers = [
+				...(pod.spec.initContainers ?? []),
+				{
+					name: "paseo-stdio-init",
+					image: allocation.imageDigest,
+					imagePullPolicy: "IfNotPresent",
+					command: ["/usr/local/bin/node", "--disable-sigusr1", "-e"],
+					args: [
+						`const fs = require("node:fs");
+const path = "${mount.mountPath}/${subPath}";
+fs.mkdirSync(path, { mode: 0o700, recursive: true });
+const stat = fs.lstatSync(path);
+if (!stat.isDirectory() || stat.uid !== 1000 || (stat.mode & 0o777) !== 0o700) process.exit(1);`,
+					],
+					resources: structuredClone(allocation.resources),
+					securityContext: agentContainerSecurityContext(),
+					volumeMounts: [mount],
+				},
+			];
+		}
 	}
 	if (allocation.maintenanceView) {
 		const nativeProject = nativeProjectTemplate(allocation.runtime);

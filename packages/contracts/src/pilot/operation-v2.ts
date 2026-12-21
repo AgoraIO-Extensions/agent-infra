@@ -276,6 +276,7 @@ export const MessageProjectionV2Schema = z.discriminatedUnion("status", [
 
 /** Negotiated separately so clients with strict V2 decoders can keep reading older projections. */
 export const NATIVE_INVOCATION_HEADER = "x-platform-native-invocation";
+export const SKILL_EVIDENCE_HEADER = "x-platform-skill-evidence";
 
 const invocationLabel = z
 	.string()
@@ -303,6 +304,29 @@ const NativeInvocationReceiptProjectionV1Schema =
 			"unknown",
 		]),
 	});
+
+const verifiedSkillFact = z.strictObject({ status: z.literal("verified") });
+
+export const SkillEvidenceProjectionV1Schema = z.strictObject({
+	byteVerification: z.discriminatedUnion("status", [
+		verifiedSkillFact,
+		z.strictObject({
+			status: z.literal("unverified"),
+			reason: z.literal("BYTE_VERIFICATION_UNCONFIRMED"),
+		}),
+	]),
+	nativeAcceptance: z.discriminatedUnion("status", [
+		verifiedSkillFact,
+		z.strictObject({
+			status: z.literal("unverified"),
+			reason: z.literal("NATIVE_ACCEPTANCE_UNCONFIRMED"),
+		}),
+	]),
+});
+
+export type SkillEvidenceProjectionV1 = z.infer<
+	typeof SkillEvidenceProjectionV1Schema
+>;
 
 const SkillLoadProjectionV1Schema = z.strictObject({
 	status: z.literal("LOAD_UNPROVEN"),
@@ -342,6 +366,7 @@ const executionAdditions = {
 		])
 		.optional(),
 	skillLoad: SkillLoadProjectionV1Schema.optional(),
+	skillEvidence: SkillEvidenceProjectionV1Schema.optional(),
 	schemaVersion: z.literal(2),
 	events: conversationEvents,
 };
@@ -513,6 +538,7 @@ export const pilotOperationOpenApiPathsV2 = {
 				header: z.object({
 					"x-platform-conversation-archive": z.literal("1").optional(),
 					[NATIVE_INVOCATION_HEADER]: z.literal("1").optional(),
+					[SKILL_EVIDENCE_HEADER]: z.literal("1").optional(),
 					[WORKSPACE_CHECKPOINT_EVENTS_HEADER]: z.literal("1").optional(),
 				}),
 			},

@@ -1876,6 +1876,208 @@ describe("PostgreSQL batched delta persistence (#3378)", () => {
 	});
 });
 
+it("commits private fixed Skill evidence with the original cursor, and refuses stale or conflicting writes", async () => {
+	const agentId = "agent_skill_event";
+	const actorId = "actor_skill_event";
+	const { conversationId, executionId } = await seedConversation(
+		agentId,
+		actorId,
+		"web",
+	);
+	const authorizationRevision = "authorization_event";
+	const sourceCommit = "a".repeat(40);
+	const binding = {
+		provider: "opencode" as const,
+		sourceCommit,
+		version: "1.0.0",
+		capabilityId: "fixed-skill",
+		directoryRevision: "fixed-directory",
+		packageDigest: "b".repeat(64),
+		manifestDigest: "c".repeat(64),
+		parametersDigest: "d".repeat(64),
+		operationRef: "skill-original",
+		attemptRef: "skill-attempt-1",
+	};
+	const itemId = `conversation:native-capability:${executionId}`;
+	await client`insert into platform.agents(id, authorization_revision) values (${agentId}, ${authorizationRevision})`;
+	await client`insert into platform.relay_key_subjects(purpose, subject_id, last_version, current_version)
+		values ('personal', ${actorId}, 1, 1)`;
+	await client`insert into platform.relay_key_versions(purpose, subject_id, key_version, key_id, ciphertext)
+		values ('personal', ${actorId}, 1, 'synthetic-key', ${client.json({
+			purpose: "personal",
+			subjectId: actorId,
+			keyId: "synthetic-key",
+			keyVersion: 1,
+		})})`;
+	await client`update platform.conversation_executions set runtime_submit_protocol='v4',
+		original_operation_digest=${"e".repeat(43)}, execution_source='web',
+		original_submit_host_session_ref='host-skill-fixture',
+		relay_key_purpose='personal', relay_key_subject_id=${actorId},
+		relay_key_id='synthetic-key', relay_key_version=1 where execution_id=${executionId}`;
+	await client`
+		insert into platform.conversation_audit_events
+			(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+		values (${`sandbox:${conversationId}`}, ${conversationId}, null, ${agentId}, ${actorId}, 'conversation.sandbox.allocated',
+			'trace-event', 'request-event', now(), ${client.json({
+				paseoStdioCandidate: {
+					provider: binding.provider,
+					sourceCommit,
+					sha256: "f".repeat(64),
+					validUntil: Date.now() + 60_000,
+				},
+			})})
+	`;
+	await client`
+		insert into platform.task_authorization_records(id, execution_id, boundary)
+		values (${`grant:${executionId}`}, ${executionId}, ${client.json({
+			schemaVersion: 1,
+			principal: { kind: "user", id: actorId },
+			agentId,
+			channelId: "web",
+			agentAuthorizationRevision: authorizationRevision,
+			identityRevision: "identity-1",
+			accessSources: [{ kind: "user", userId: actorId }],
+		})})
+	`;
+	await client`
+		insert into platform.outbox_items
+			(id, scope_type, scope_id, operation, payload, status, attempt_count,
+			 trace_id, request_id, available_at, lease_owner, lease_expires_at, delivery_fence, created_at, updated_at)
+		values (${itemId}, 'conversation', ${conversationId}, 'conversation.native-capability.invoke.v1', ${client.json(
+			{
+				conversationId,
+				executionId,
+				agentId,
+				actorId,
+				channelId: "web",
+				turnId: "turn_event",
+				sessionGeneration: 3,
+				capabilityKind: "skill",
+				capabilityId: binding.capabilityId,
+				capabilitySourceVersion: binding.version,
+				directoryRevision: binding.directoryRevision,
+				parametersDigest: binding.parametersDigest,
+			},
+		)}, 'processing', 1, 'trace-event', 'request-event', now(), 'worker-event',
+			clock_timestamp() + interval '30 seconds', 5, now(), now())
+	`;
+	const write = {
+		conversationId,
+		hostSessionRef: "host-skill-fixture",
+		agentId,
+		actorId,
+		authorizationRevision,
+		sessionGeneration: 3,
+		executionDeliveryFence: 5,
+		dispatchLease: {
+			schemaVersion: 1 as const,
+			itemId,
+			leaseOwner: "worker-event",
+			deliveryFence: 5,
+		},
+		previousCursor: null,
+		event: {
+			schemaVersion: 3 as const,
+			type: "skill.evidence" as const,
+			executionId,
+			adapterEventKey: "byte-event",
+			cursor: "skill-cursor-bytes",
+			occurredAt: "2026-01-01T00:00:00.000Z",
+			payload: { ...binding, fact: "bytes_verified" as const },
+		},
+	};
+	const accept = {
+		...write,
+		previousCursor: write.event.cursor,
+		event: {
+			...write.event,
+			adapterEventKey: "native-event",
+			cursor: "skill-cursor-native",
+			payload: { ...binding, fact: "native_accepted" as const },
+		},
+	};
+	const scope = { actorId, channelId: "web" };
+	const adapter = new PostgresConversationEventTransactionV1({ databaseUrl });
+	const reader = new PostgresConversationQueryV1({ databaseUrl });
+	try {
+		expect(await adapter.supportsSkillEvidence()).toBe(true);
+		await expect(adapter.persistSkillEvidence(accept)).rejects.toThrow();
+		expect(await adapter.persistSkillEvidence(write)).toBe("persisted");
+		const resumed = new PostgresConversationEventTransactionV1({ databaseUrl });
+		try {
+			expect(await resumed.persistSkillEvidence(write)).toBe("persisted");
+			await expect(
+				resumed.persistSkillEvidence({
+					...accept,
+					event: {
+						...accept.event,
+						payload: { ...accept.event.payload, packageDigest: "f".repeat(64) },
+					},
+				}),
+			).rejects.toThrow();
+			await expect(
+				resumed.persistSkillEvidence({
+					...accept,
+					previousCursor: "not-committed",
+				}),
+			).rejects.toThrow();
+			expect(
+				await resumed.persistSkillEvidence({
+					...accept,
+					executionDeliveryFence: 4,
+				}),
+			).toBe("stale");
+			expect(
+				await resumed.persistSkillEvidence({
+					...accept,
+					hostSessionRef: "other-session",
+				}),
+			).toBe("stale");
+			expect(
+				await resumed.persistSkillEvidence({
+					...accept,
+					event: {
+						...accept.event,
+						payload: {
+							...accept.event.payload,
+							parametersDigest: "f".repeat(64),
+						},
+					},
+				}),
+			).toBe("stale");
+			expect(await resumed.persistSkillEvidence(accept)).toBe("persisted");
+		} finally {
+			await resumed.close();
+		}
+		expect(
+			await reader.getExecution(scope, conversationId, executionId),
+		).toMatchObject({
+			events: [],
+			skillEvidence: {
+				byteVerification: { status: "verified" },
+				nativeAcceptance: { status: "verified" },
+			},
+		});
+		expect(
+			await reader.getExecution(
+				{ ...scope, actorId: "other-user" },
+				conversationId,
+				executionId,
+			),
+		).toBeUndefined();
+		await client`update platform.task_authorization_records set revoked_at=now() where execution_id=${executionId}`;
+		expect(await adapter.persistSkillEvidence(accept)).toBe("stale");
+		expect(
+			await reader.getExecution(scope, conversationId, executionId),
+		).not.toHaveProperty("skillEvidence");
+		expect(
+			await client`select last_runtime_cursor from platform.conversation_executions where execution_id=${executionId}`,
+		).toEqual([{ last_runtime_cursor: accept.event.cursor }]);
+	} finally {
+		await Promise.all([adapter.close(), reader.close()]);
+	}
+});
+
 describe("PostgreSQL Conversation event transaction", () => {
 	it("rejects new and replayed events after the Execution loses its Sandbox binding", async () => {
 		const { conversationId, executionId } = await seedConversation();

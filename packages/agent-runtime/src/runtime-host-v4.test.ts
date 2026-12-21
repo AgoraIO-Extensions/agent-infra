@@ -302,9 +302,11 @@ async function event(
 	afterCursor: string | null = null,
 	issuedAt = now,
 	controlRecordId?: string,
+	skillEvidenceVersion?: 1,
 ) {
 	const base = {
 		schemaVersion: request.schemaVersion,
+		...(skillEvidenceVersion && { skillEvidenceVersion }),
 		traceId: request.traceId,
 		principal: request.principal,
 		channelId: request.channelId,
@@ -2475,6 +2477,100 @@ it("persists only delivered cursors and keeps ACK retryable after response loss"
 	).resolves.toMatchObject({ confirmedCursor: cursor });
 	expect(await readFile(f.path)).toEqual(persisted);
 	expect(driverAck).toHaveBeenCalledTimes(2);
+});
+
+it("preserves Skill fact delivery after Host restart and refuses a legacy ACK", async () => {
+	const f = await setup();
+	const accepted = await f.host.submitTurnV4(f.transport);
+	const operation = f.transport.businessRequest;
+	const skillReceipt = {
+		schemaVersion: 3 as const,
+		type: "skill.evidence" as const,
+		adapterEventKey: "skill:attempt:bytes_verified",
+		executionId: operation.executionId,
+		cursor: "skill-cursor-1",
+		occurredAt: new Date(now).toISOString(),
+		payload: {
+			fact: "bytes_verified" as const,
+			provider: "pi" as const,
+			sourceCommit: "a".repeat(40),
+			version: "1.0.0",
+			capabilityId: "fixed-skill",
+			directoryRevision: "fixed-directory",
+			operationRef: "operation-a",
+			attemptRef: "attempt",
+			packageDigest: "b".repeat(64),
+			manifestDigest: "c".repeat(64),
+			parametersDigest: "d".repeat(64),
+		},
+	};
+	Object.assign(f.driver, { replayEvents: async () => [skillReceipt] });
+	const readLegacy = await event(operation, accepted.hostSessionRef);
+	await expect(
+		f.host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(readLegacy.request),
+			readLegacy.verification,
+		),
+	).rejects.toMatchObject({
+		diagnostic: "skill-evidence-v4-negotiation-required",
+	});
+	await expect(
+		f.host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse({
+				...readLegacy.request,
+				skillEvidenceVersion: 1,
+			}),
+			readLegacy.verification,
+		),
+	).rejects.toMatchObject({
+		diagnostic: "v4-event-access:request-digest-mismatch",
+	});
+	const read = await event(
+		operation,
+		accepted.hostSessionRef,
+		undefined,
+		null,
+		now,
+		undefined,
+		1,
+	);
+	await expect(
+		f.host.readEventsV4(
+			RuntimeEventReadRequestV4Schema.parse(read.request),
+			read.verification,
+		),
+	).resolves.toMatchObject({ events: [skillReceipt] });
+	const restarted = await f.reopen();
+	const legacyAck = await event(
+		operation,
+		accepted.hostSessionRef,
+		skillReceipt.cursor,
+	);
+	const previous = await readFile(f.path);
+	await expect(
+		restarted.acknowledgeEventsV4(
+			RuntimeEventAckRequestV4Schema.parse(legacyAck.request),
+			legacyAck.verification,
+		),
+	).rejects.toMatchObject({ diagnostic: "skill-evidence-consumer-required" });
+	expect(await readFile(f.path)).toEqual(previous);
+	const ack = await event(
+		operation,
+		accepted.hostSessionRef,
+		skillReceipt.cursor,
+		null,
+		now,
+		undefined,
+		1,
+	);
+	for (let attempt = 0; attempt < 2; attempt++)
+		await expect(
+			restarted.acknowledgeEventsV4(
+				RuntimeEventAckRequestV4Schema.parse(ack.request),
+				ack.verification,
+			),
+		).resolves.toMatchObject({ confirmedCursor: skillReceipt.cursor });
+	expect(await f.driver.sideEffectCount()).toBe(1);
 });
 
 function pageEvents(first: number, count: number) {

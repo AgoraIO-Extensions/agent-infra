@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { paseoStdioBindingFile } from "./preflight-results.ts";
 import { privateBytes } from "./private-input.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { installedManifestImages } from "./preview-release.ts";
@@ -79,7 +81,7 @@ function singleAgentTarget(record: any, source: string, digests: Map<string, str
 }
 
 type Release = { source?: { repository?: string; sha?: string; previewSlot?: string; releaseRun?: number; attempt?: number }; manifests?: unknown };
-type RenderOptions = { pending?: boolean; beforeNamespaceBinding?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string; expiredCandidateScopeSha256?: string };
+type RenderOptions = { pending?: boolean; beforeNamespaceBinding?: boolean; allowMissingNonCodex?: boolean; expectedUid?: string; candidateBinding?: string; candidateAdoptionToken?: string; paseoStdioBinding?: string; paseoStdioWriter?: { runId: string; attempt: string }; expiredCandidateScopeSha256?: string };
 
 export async function previewImagePullContext(slot: PreviewInstallationSlot, release: Release) {
 	const selected = previewSlot(slot.id);
@@ -186,6 +188,52 @@ export async function readPreviewClaudePaseoCandidate(slot: PreviewInstallationS
 	return candidate;
 }
 
+export const previewPaseoStdioSelectionPath = "operator/paseo-stdio-candidate.json";
+const stdioInvalid = "PREVIEW_PASEO_STDIO_CANDIDATE_INVALID";
+
+export async function readPreviewPaseoStdioSelection(
+	slot: PreviewInstallationSlot, release: Release, expectedUid?: string,
+	claude?: Awaited<ReturnType<typeof readPreviewClaudePaseoCandidate>>,
+) {
+	if (!existsSync(join(slot.laneRoot, "environments", previewSlot(slot.id), previewPaseoStdioSelectionPath))) return undefined;
+	const { selected, sourceSha, lane, root, environment, digests } = await previewImagePullContext(slot, release);
+	const raw = json(await readPreviewInput(environment, previewPaseoStdioSelectionPath));
+	assert(raw && typeof raw === "object" && !Array.isArray(raw) && raw.target &&
+		Object.keys(raw).every(key => ["scope", "target", "readOnlyConnectionAction"].includes(key)) &&
+		!Object.hasOwn(raw.target, "installedRun") && !Object.hasOwn(raw.target, "installedAttempt"), stdioInvalid);
+	const { PaseoStdioCandidateTargetV1Schema, PaseoReadOnlyConnectionActionV1Schema } =
+		await import("../../packages/contracts/src/runtime/paseo-stdio-candidate.ts");
+	const { BrowserReleaseCandidateV1Schema, claudePaseoScopeIdentityPayloadV1 } =
+		await import("../../packages/contracts/src/runtime/browser-release-adoption.ts");
+	const parsed = PaseoStdioCandidateTargetV1Schema.safeParse({ ...raw.target, installedRun: 1, installedAttempt: 1 });
+	const parsedScope = BrowserReleaseCandidateV1Schema.omit({ claudePaseo: true }).safeParse(raw.scope);
+	const action = PaseoReadOnlyConnectionActionV1Schema.optional().safeParse(raw.readOnlyConnectionAction);
+	assert(parsed.success && parsedScope.success && action.success, stdioInvalid);
+	const { installedRun: _run, installedAttempt: _attempt, ...target } = parsed.data;
+	const scope = parsedScope.data;
+	const installed = json(await readPreviewInput(join(root, ".secrets", selected), "material/installation.json"));
+	assert(selected === "p3" && installed?.schemaVersion === 1 && installed.environment === selected &&
+		installed.namespace === lane.namespace && (!expectedUid || expectedUid === installed.namespaceUid) &&
+		matchesPreviewCandidateInstallation(target, { slot: selected, clusterUid: lane.cluster.kubeSystemUid,
+			installationId: installed.installationId, namespaceUid: installed.namespaceUid }) &&
+		scope.namespace === lane.namespace && scope.source === sourceSha && !/^0{40}$/u.test(sourceSha) &&
+		scope.releaseRun === release.source?.releaseRun && scope.attempt === release.source?.attempt &&
+		scope.validUntil > Date.now() && new Set(scope.userIds).size === scope.userIds.length &&
+		target.imageDigest === digests.get("agent-runtime-" + target.templateId) &&
+		!existsSync(join(environment, "operator/single-agent-template-release.json")), stdioInvalid);
+	if (target.templateId === "claude") {
+		assert(claude, stdioInvalid);
+		const { claudePaseo: browserTarget, ...browserScope } = claude;
+		assert(isDeepStrictEqual(scope, browserScope) && browserTarget.agentId === target.agentId &&
+			browserTarget.configurationRevision === target.configurationRevision &&
+			target.browserScopeSha256 === createHash("sha256")
+				.update(claudePaseoScopeIdentityPayloadV1(browserTarget, browserScope)).digest("hex"), stdioInvalid);
+	} else assert(!claude, stdioInvalid);
+	return { scope, target, ...(action.data && { readOnlyConnectionAction: action.data }) };
+}
+
+export type PreviewPaseoStdioSelection = NonNullable<Awaited<ReturnType<typeof readPreviewPaseoStdioSelection>>>;
+
 export async function renderPreviewValues(slot: PreviewInstallationSlot, release: Release, options: RenderOptions = {}) {
 	const { selected, sourceSha, scope, lane, root, environment, prefix, registry, rows, digests, reference } =
 		await previewImagePullContext(slot, release);
@@ -199,6 +247,8 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 	}
 	const claudePaseoCandidate = expiredCandidateScopeSha256 ? undefined :
 		await readPreviewClaudePaseoCandidate(slot, release, options.expectedUid);
+	const paseoStdioSelection = await readPreviewPaseoStdioSelection(slot, release, options.expectedUid, claudePaseoCandidate);
+	assert(!paseoStdioSelection || !options.beforeNamespaceBinding, stdioInvalid);
 	const images = {
 		web: reference("web"), api: reference("platform-api"), worker: reference("platform-worker"),
 		directory: reference("enterprise-directory-sync"),
@@ -279,12 +329,40 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 			JSON.stringify(prepared.scope) === JSON.stringify(scope) &&
 			prepared.imageRepository === prefix + "/agent-runtime-claude", invalid);
 		api[candidateFile] = worker[candidateFile] = options.candidateBinding;
-		if (options.candidateAdoptionToken) {
-			assert(/^[a-f0-9]{64}$/u.test(options.candidateAdoptionToken), invalid);
-			api[tokenFile] = worker[tokenFile] = Buffer.from(options.candidateAdoptionToken).toString("base64");
-			api[targetFile] = worker[targetFile] = Buffer.from(target.agentId).toString("base64");
-		}
 	}
+	assert(!Object.hasOwn(api, paseoStdioBindingFile) && !Object.hasOwn(worker, paseoStdioBindingFile), stdioInvalid);
+	if (options.paseoStdioBinding || (paseoStdioSelection && !options.pending)) {
+		assert(paseoStdioSelection && options.paseoStdioBinding && options.paseoStdioWriter && !options.pending, stdioInvalid);
+		const { parsePaseoStdioCandidateBindingV1, assertPaseoStdioBrowserScopeV1, parseClaudePaseoCandidateBindingV1 } =
+			await import("../../packages/model-catalog/dist/index.mjs");
+		const binding = parsePaseoStdioCandidateBindingV1(json(plain(options.paseoStdioBinding)));
+		const target = { ...paseoStdioSelection.target, installedRun: Number(options.paseoStdioWriter.runId),
+			installedAttempt: Number(options.paseoStdioWriter.attempt) };
+		assert(isDeepStrictEqual(target, binding.target) && isDeepStrictEqual(paseoStdioSelection.scope, binding.scope) &&
+			binding.imageRepository === prefix + "/agent-runtime-" + target.templateId, stdioInvalid);
+		assertPaseoStdioBrowserScopeV1(binding, options.candidateBinding
+			? parseClaudePaseoCandidateBindingV1(json(plain(options.candidateBinding))) : undefined);
+		api[paseoStdioBindingFile] = worker[paseoStdioBindingFile] = options.paseoStdioBinding;
+		const declaration = JSON.stringify(binding.target);
+		const action = paseoStdioSelection.readOnlyConnectionAction;
+		const apiModule = plain(api["configuration.mjs"]);
+		const workerModule = plain(worker["configuration.mjs"]);
+		assert(!/\bpaseoStdioCandidateTarget\b/u.test(apiModule) &&
+			!/\b(?:paseoStdioCandidateTarget|paseoReadOnlyConnectionAction)\b/u.test(workerModule), stdioInvalid);
+		api["configuration.mjs"] = Buffer.from(apiModule + "\nexport const paseoStdioCandidateTarget = " + declaration + ";\n").toString("base64");
+		worker["configuration.mjs"] = Buffer.from(workerModule +
+			"\nObject.assign(workloadInput, { paseoStdioCandidateTarget: " + declaration + " });\n" +
+			(action ? "Object.assign(workloadInput.policy, { paseoReadOnlyConnectionAction: " + JSON.stringify(action) + " });\n" : "")).toString("base64");
+	}
+
+	if (options.candidateAdoptionToken) {
+		const target = paseoStdioSelection?.target ?? claudePaseoCandidate?.claudePaseo;
+		assert(target && !options.pending && (options.candidateBinding || options.paseoStdioBinding) &&
+			/^[a-f0-9]{64}$/u.test(options.candidateAdoptionToken), stdioInvalid);
+		api[tokenFile] = worker[tokenFile] = Buffer.from(options.candidateAdoptionToken).toString("base64");
+		api[targetFile] = worker[targetFile] = Buffer.from(target.agentId).toString("base64");
+	}
+
 	if (worker["worker-network.mjs"]) worker["worker-network.mjs"] = Buffer.from(
 		inlinePreviewWorkerNetwork(plain(worker["worker-network.mjs"]), () => json(plain(worker["session-capacity.json"])))).toString("base64");
 	const templates = new Set(templateIds.map(id => reference("agent-runtime-" + id)));
@@ -320,7 +398,7 @@ export async function renderPreviewValues(slot: PreviewInstallationSlot, release
 		? json(await readPreviewInput(environment, "deploy-materials.json"))
 		: undefined;
 	if (configuredOperations) configuration.operations = operations;
-	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, claudePaseoCandidate, values: {
+	return { prefix, releaseReferences: rows.map(image => reference(image.name)), missing, claudePaseoCandidate, paseoStdioSelection, values: {
 		directory: { corpId }, ...(registry ? { standardTemplateRegistry: registry } : {}), deploymentRelease: release, images,
 		imageCaches: { pullSecret: lane.images.pullSecret, images: [...templateIds.map(id => reference("agent-runtime-" + id)),
 			reference("agent-runtime-host"), images.api, images.worker], groups: [...templates].map(image => [image, images.worker]) },

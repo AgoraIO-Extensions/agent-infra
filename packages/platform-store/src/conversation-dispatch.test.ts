@@ -85,6 +85,7 @@ import {
 } from "./session-sandbox.fixture.ts";
 import {
 	readClaudePaseoWithdrawalSessionsV1,
+	readPaseoStdioWithdrawalSessionsV1,
 	readSessionSandboxRuntimeState,
 	readSessionSandboxUpgrading,
 	requestSessionSandboxResume,
@@ -1419,6 +1420,163 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 			}
 		},
 	);
+
+	it("reclaims the committed private Skill cursor of a completed native execution", async () => {
+		const plan = await admitNative("skill");
+		const { store, decision } = await claim(plan.outbox.id);
+		const replacement = open();
+		const transaction = new PostgresConversationEventTransactionV1({
+			databaseUrl,
+		});
+		try {
+			if (decision.outcome !== "claimed")
+				throw new Error("Expected native claim");
+			const original = decision.claim;
+			const sourceCommit = "1".repeat(40);
+			await client`insert into platform.conversation_audit_events
+				(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+				values ('fixture-skill-sandbox', ${original.conversationId}, null, ${original.agentId}, ${original.actorId},
+					'conversation.sandbox.allocated', 'trace', 'request', now(),
+					${client.json({ paseoStdioCandidate: { provider: "pi", sourceCommit, sha256: "2".repeat(64), validUntil: Date.now() + 60_000 } })})`;
+			expect(
+				await store.prepareRuntimeDispatch({
+					claim: original,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			expect(
+				await store.recordRuntimeResponse({
+					claim: original,
+					hostSessionRef: "native-host",
+					originalOperationAccepted: true,
+					transition: {
+						executionStatus: "completed",
+						conversationStatus: "ready",
+					},
+				}),
+			).toBe(true);
+			const skill = original.nativeCapability;
+			if (!skill) throw new Error("Expected original Skill");
+			const evidence = {
+				schemaVersion: 3 as const,
+				type: "skill.evidence" as const,
+				executionId: original.executionId,
+				adapterEventKey: "fixture-bytes-key",
+				cursor: "fixture-bytes-cursor",
+				occurredAt: new Date().toISOString(),
+				payload: {
+					fact: "bytes_verified" as const,
+					provider: "pi" as const,
+					sourceCommit,
+					packageDigest: "3".repeat(64),
+					manifestDigest: "4".repeat(64),
+					version: skill.capabilitySourceVersion,
+					capabilityId: skill.capabilityId,
+					directoryRevision: skill.directoryRevision,
+					parametersDigest: skill.parametersDigest,
+					operationRef: "fixture-operation",
+					attemptRef: "fixture-attempt",
+				},
+			};
+			expect(
+				await transaction.persistSkillEvidence({
+					agentId: original.agentId,
+					actorId: original.actorId,
+					authorizationRevision: original.authorizationRevision,
+					hostSessionRef: "native-host",
+					event: evidence,
+					conversationId: original.conversationId,
+					sessionGeneration: original.sessionGeneration,
+					executionDeliveryFence: original.executionDeliveryFence,
+					previousCursor: null,
+					dispatchLease: {
+						schemaVersion: 1,
+						itemId: original.itemId,
+						leaseOwner: original.leaseOwner,
+						deliveryFence: original.deliveryFence,
+					},
+				}),
+			).toBe("persisted");
+			await client`update platform.outbox_items set lease_expires_at = clock_timestamp() - interval '1 second' where id = ${original.itemId}`;
+			const received: string[] = [];
+			const dispatched = vi.fn();
+			const runtimeHost: ConversationRuntimeHostPortV1 = {
+				dispatch: dispatched,
+				recoverStatus: vi.fn(),
+				async recoverOriginalStatus() {
+					return {
+						schemaVersion: 2,
+						executionId: original.executionId,
+						hostSessionRef: "native-host",
+						outcome: "found",
+						status: "completed",
+					};
+				},
+				async acknowledge(request) {
+					received.push(`ack:${request.confirmedCursor}`);
+				},
+				async *events(request) {
+					received.push(`read:${request.afterCursor}`);
+					yield {
+						...evidence,
+						adapterEventKey: "fixture-acceptance-key",
+						cursor: "fixture-native-cursor",
+						payload: { ...evidence.payload, fact: "native_accepted" as const },
+					};
+					yield {
+						schemaVersion: 1,
+						type: "completed",
+						executionId: original.executionId,
+						adapterEventKey: "fixture-completed-key",
+						cursor: "fixture-completed-cursor",
+						occurredAt: evidence.occurredAt,
+						payload: { status: "completed" },
+					};
+				},
+			};
+			const useCase = createConversationDispatchUseCaseV1({
+				store: replacement,
+				authorization: isolationAuthorization,
+				runtimeHost,
+				events: {
+					...createConversationEventUseCaseV1({ transaction }),
+					persistSkillEvidence: (write) =>
+						transaction.persistSkillEvidence(write),
+				},
+			});
+			const retry = {
+				schemaVersion: 1 as const,
+				itemId: original.itemId,
+				workerId: "replacement-worker",
+			};
+			await client`update platform.conversation_executions set last_runtime_cursor = 'uncommitted-cursor' where execution_id = ${original.executionId}`;
+			expect(await useCase.dispatch(retry)).toMatchObject({ outcome: "stale" });
+			expect(received).toEqual([]);
+			await client`update platform.conversation_executions set last_runtime_cursor = ${evidence.cursor} where execution_id = ${original.executionId}`;
+			expect(await useCase.dispatch(retry)).toMatchObject({
+				outcome: "accepted",
+			});
+			expect(received).toEqual([
+				"ack:fixture-bytes-cursor",
+				"read:fixture-bytes-cursor",
+				"ack:fixture-native-cursor",
+				"ack:fixture-completed-cursor",
+			]);
+			expect(dispatched).not.toHaveBeenCalled();
+			expect(
+				await dispatchState({
+					itemId: original.itemId,
+					executionId: original.executionId,
+				}),
+			).toMatchObject({ status: "succeeded", execution_status: "completed" });
+		} finally {
+			await Promise.all([
+				transaction.close(),
+				store.close(),
+				replacement.close(),
+			]);
+		}
+	});
 
 	it("rejects tampered or ambiguous native origins and foreign leases", async () => {
 		const plan = await admitNative("skill");
@@ -12789,6 +12947,331 @@ describe("idle Session Sandbox upgrade (#1523)", () => {
 			} finally {
 				await store.close();
 			}
+		},
+	);
+
+	it("refuses an accepted managed stdio withdrawal Host whose original scope cannot be determined", async () => {
+		const agentId = "agent-dispatch";
+		const { verified } = await seedCapacityAgent(agentId);
+		const { imageDigest } = verified.deployment;
+		await reviseConfiguration(agentId);
+		await client`update platform.agent_configuration_revisions set configuration =
+			jsonb_set(configuration, '{source,templateId}', '"codex"'::jsonb)
+			where agent_id = ${agentId} and revision = 4`;
+		const namespace = "agent-infra-preview-p2";
+		const uid = "12345678-abcd-1234-abcd-123456abcdef";
+		const input = {
+			databaseUrl,
+			sourceCommit: "e".repeat(40),
+			scope: { sha256: "d".repeat(64), validUntil: 2_000 },
+			target: {
+				slot: "p2",
+				clusterUid: uid,
+				namespaceUid: uid,
+				installationId: uid,
+				agentId,
+				templateId: "codex",
+				provider: "codex",
+				configurationRevision: 4,
+				runtimeRevision: 4,
+				installedRun: 1,
+				installedAttempt: 1,
+				imageDigest,
+				transport: "paseo-sdk-pod",
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+			} as const,
+		};
+		await expect(readPaseoStdioWithdrawalSessionsV1(input)).resolves.toEqual(
+			[],
+		);
+
+		const work = await seed("conversation.turn.submit.v1", { agentId });
+		const { itemId, sandboxId } = await prepared(work, false, {
+			...sandboxPolicy,
+			namespace,
+		});
+		const hostSessionRef = "accepted-original-host";
+		await client`update platform.conversations set host_session_ref = ${hostSessionRef}
+			where id = ${work.conversationId}`;
+		await client`update platform.conversation_executions set status = 'unknown',
+			runtime_submit_protocol = 'v4', original_operation_digest = ${"a".repeat(43)},
+			accepted_original_host_session_ref = ${hostSessionRef}
+			where execution_id = ${work.executionId}`;
+
+		const ordinary = sessionSandboxModelProjectionFixture({
+			agentId,
+			templateId: "codex",
+			configurationRevision: 4,
+			imageDigest,
+		});
+		await client`update platform.outbox_items set payload =
+			jsonb_set(payload, '{modelProjection}', ${client.json(ordinary)}::jsonb)
+			where id = ${itemId}`;
+		await expect(readPaseoStdioWithdrawalSessionsV1(input)).resolves.toEqual(
+			[],
+		);
+
+		await client`delete from platform.outbox_items where id = ${itemId}`;
+		await client`update platform.session_sandbox_allocations set resource_policy = null
+			where sandbox_id = ${sandboxId}`;
+		for (let read = 0; read < 2; read++)
+			await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+				"PASEO_STDIO_WITHDRAWAL_UNAVAILABLE",
+			);
+		expect(await dispatchState(work)).toMatchObject({
+			execution_status: "unknown",
+		});
+
+		const personal = client.json({
+			ownerId: "actor-dispatch",
+			serviceId: "personal-runtime",
+			serviceRevision: 1,
+			bindingRevision: 1,
+			deviceRef: "personal-device",
+			runtimeRef: "personal-host",
+		});
+		await client`update platform.conversations set personal_runtime_target = ${personal}
+			where id = ${work.conversationId}`;
+		await client`update platform.conversation_executions set personal_runtime_target = ${personal}
+			where execution_id = ${work.executionId}`;
+		await expect(readPaseoStdioWithdrawalSessionsV1(input)).resolves.toEqual(
+			[],
+		);
+	});
+
+	it.each(["codex", "claude", "pi", "opencode"] as const)(
+		"finds the original %s stdio Host after rollback",
+		async (provider) => {
+			const work = await seed("conversation.turn.submit.v1", {
+				executionStatus: "unknown",
+				hostSessionRef: "original-stdio-host",
+			});
+			const policy = { ...sandboxPolicy, namespace: "agent-infra-preview-p2" };
+			const preparedSession = await prepared(work, false, policy);
+			const pod = preparedSession.resources.find(
+				(resource) => resource.kind === "Pod",
+			);
+			const [allocation] =
+				await client`select resource_policy from platform.session_sandbox_allocations
+				where sandbox_id = ${preparedSession.sandboxId}`;
+			if (!pod || !allocation) throw new Error("Expected original allocation");
+			const { imageDigest, configurationRevision: runtimeRevision } =
+				allocation.resource_policy;
+			const { sandboxId, itemId } = preparedSession;
+			const candidate = {
+				sha256: "d".repeat(64),
+				validUntil: 2_000,
+				provider,
+				sourceCommit: "e".repeat(40),
+			};
+			const browserScopeSha256 = "a".repeat(64);
+			const projection = sessionSandboxModelProjectionFixture({
+				agentId: "agent-dispatch",
+				configurationRevision: runtimeRevision,
+				imageDigest,
+				templateId: provider,
+				driver: provider === "opencode" ? "acp" : provider,
+				transport: "paseo-sdk-pod",
+				paseoStdioCandidate: candidate,
+				...(provider === "claude" && {
+					claudePaseoScope: {
+						sha256: browserScopeSha256,
+						validUntil: candidate.validUntil,
+					},
+				}),
+			});
+			await client`update platform.outbox_items
+				set payload = jsonb_set(payload, '{modelProjection}', ${client.json(projection)}::jsonb)
+				where id = ${itemId}`;
+			await client`insert into platform.conversation_audit_events
+				(id, conversation_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+				values (${`withdrawal:${sandboxId}`}, ${work.conversationId}, 'agent-dispatch', 'actor-dispatch',
+					'conversation.sandbox.allocated', 'stdio', 'stdio', now(),
+					${client.json({ sandboxId, sessionGeneration: 1, paseoStdioCandidate: candidate })})`;
+			const [registered] =
+				await client`select registration from platform.runtime_target_registrations
+				where agent_id = 'agent-dispatch' and source = 'managed'`;
+			if (!registered) throw new Error("Expected original registration");
+			const registration = registered.registration;
+			await client`update platform.conversation_executions set managed_runtime_target =
+				${client.json({ registration, sessionPodUid: pod.uid })}
+				where execution_id = ${work.executionId}`;
+			await reviseConfiguration();
+			await client`update platform.agent_configuration_revisions set configuration =
+				jsonb_set(configuration, '{source,templateId}', to_jsonb(${provider}::text))
+				where agent_id = 'agent-dispatch' and revision = 4`;
+			await reverify();
+			const target = {
+				slot: "p2",
+				clusterUid: "12345678-abcd-1234-abcd-123456abcdef",
+				namespaceUid: "12345678-abcd-1234-abcd-123456abcdef",
+				installationId: "12345678-abcd-1234-abcd-123456abcdef",
+				agentId: "agent-dispatch",
+				templateId: provider,
+				provider,
+				configurationRevision: 4,
+				runtimeRevision,
+				installedRun: 1,
+				installedAttempt: 1,
+				imageDigest,
+				transport: "paseo-sdk-pod",
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+				...(provider === "claude" && { browserScopeSha256 }),
+			} as const;
+			const { sha256, validUntil } = candidate;
+			const input = {
+				databaseUrl,
+				target,
+				scope: { sha256, validUntil },
+				sourceCommit: candidate.sourceCommit,
+			};
+			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toMatchObject([
+				{
+					state: {
+						sandbox: { sandboxId, generation: 1 },
+						retainedPaseoSource: { modelProjection: projection },
+					},
+					registeredRuntime: {
+						hostPodUid: registration.podUid,
+						sessionPodUid: pod.uid,
+					},
+				},
+			]);
+			const unavailable = "PASEO_STDIO_WITHDRAWAL_UNAVAILABLE";
+			await expect(
+				readPaseoStdioWithdrawalSessionsV1({
+					...input,
+					scope: { sha256, validUntil: validUntil + 1 },
+				}),
+			).rejects.toThrow(unavailable);
+			await expect(
+				readPaseoStdioWithdrawalSessionsV1({
+					...input,
+					sourceCommit: "f".repeat(40),
+				}),
+			).rejects.toThrow(unavailable);
+			if (provider === "claude")
+				await expect(
+					readPaseoStdioWithdrawalSessionsV1({
+						...input,
+						target: { ...target, browserScopeSha256: "b".repeat(64) },
+					}),
+				).rejects.toThrow(unavailable);
+			for (const originalRegistration of [
+				null,
+				{ registration, sessionPodUid: "replacement-pod" },
+				{
+					registration: { ...registration, fence: registration.fence + 1 },
+					sessionPodUid: pod.uid,
+				},
+			]) {
+				await client`update platform.conversation_executions set managed_runtime_target =
+					${originalRegistration ? client.json(originalRegistration) : null}
+					where execution_id = ${work.executionId}`;
+				await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+					unavailable,
+				);
+			}
+			await client`update platform.conversation_executions set managed_runtime_target =
+				${client.json({ registration, sessionPodUid: pod.uid })}
+				where execution_id = ${work.executionId}`;
+
+			const historicalExecution = `historical-${work.executionId}`;
+			await client`insert into platform.conversation_executions
+				(execution_id, conversation_id, sandbox_id, agent_id, actor_id, channel_id, turn_id, status,
+					session_generation, delivery_fence, authorization_revision, created_at, updated_at, managed_runtime_target)
+				select ${historicalExecution}, conversation_id, sandbox_id, agent_id, actor_id, channel_id, 'historical-turn', 'completed',
+					session_generation, delivery_fence, authorization_revision, now(), now(), managed_runtime_target
+				from platform.conversation_executions where execution_id = ${work.executionId}`;
+			for (const protocol of [null, "v2"] as const) {
+				await client`update platform.conversation_executions set managed_runtime_target = null,
+					status = ${protocol ? "processing" : "unknown"}, runtime_submit_protocol = ${protocol},
+					original_operation_digest = ${protocol ? "a".repeat(43) : null}
+					where execution_id = ${work.executionId}`;
+				await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+					unavailable,
+				);
+			}
+			await client`delete from platform.conversation_executions where execution_id = ${historicalExecution}`;
+			await client`update platform.conversation_executions set managed_runtime_target =
+				${client.json({ registration, sessionPodUid: pod.uid })},
+				status = 'unknown', runtime_submit_protocol = null, original_operation_digest = null
+				where execution_id = ${work.executionId}`;
+
+			const noStdio = sessionSandboxModelProjectionFixture({
+				agentId: target.agentId,
+				configurationRevision: runtimeRevision,
+				imageDigest,
+				templateId: provider,
+				driver: provider === "opencode" ? "acp" : provider,
+				transport: "paseo-sdk-pod",
+				...(provider === "claude" && {
+					claudePaseoScope: { sha256: browserScopeSha256, validUntil },
+				}),
+			});
+			const setProjection = (
+				model: typeof projection,
+			) => client`update platform.outbox_items
+				set payload = jsonb_set(payload, '{modelProjection}', ${client.json(model)}::jsonb)
+				where id = ${itemId}`;
+			await setProjection(noStdio);
+			await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+				unavailable,
+			);
+			await client`update platform.conversation_audit_events set details = details - 'paseoStdioCandidate'
+				where conversation_id = ${work.conversationId} and action = 'conversation.sandbox.allocated'`;
+			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toEqual([]);
+			await setProjection(projection);
+			await expect(readPaseoStdioWithdrawalSessionsV1(input)).rejects.toThrow(
+				unavailable,
+			);
+			await client`update platform.conversation_audit_events set details =
+				jsonb_set(details, '{paseoStdioCandidate}', ${client.json(candidate)}::jsonb)
+				where conversation_id = ${work.conversationId} and action = 'conversation.sandbox.allocated'`;
+
+			const [original] = await readPaseoStdioWithdrawalSessionsV1(input);
+			if (!original?.state.retainedPaseoSource)
+				throw new Error("Expected the persisted original preparation");
+			const source = original.state.retainedPaseoSource;
+			const [application] = await client`update platform.agent_applications set
+				status = 'stopped', desired_state = 'stopped', service_availability = null,
+				fence = fence + 1, workload_revision = workload_revision + 1
+				where agent_id = ${target.agentId}
+				returning id, management_revision, fence, workload_revision`;
+			if (!application) throw new Error("Expected the management application");
+			const lifecycle = {
+				schemaVersion: 1,
+				source,
+				authority: {
+					kind: "management",
+					applicationId: application.id,
+					managementRevision: Number(application.management_revision),
+					managementFence: Number(application.fence),
+					workloadRevision: Number(application.workload_revision),
+					targetDesiredState: "stopped",
+				},
+			};
+			await client`update platform.outbox_items set payload =
+				jsonb_set(payload, '{lifecycle}', ${client.json(lifecycle as unknown as Parameters<typeof client.json>[0])}::jsonb)
+				where id = ${itemId}`;
+			await client`update platform.session_sandbox_allocations set desired_state = 'stopped',
+				status = 'unknown', resource_fence = resource_fence + 1 where sandbox_id = ${sandboxId}`;
+			const [before] =
+				await client`select * from platform.session_sandbox_allocations where sandbox_id = ${sandboxId}`;
+			expect(await readPaseoStdioWithdrawalSessionsV1(input)).toMatchObject([
+				{
+					state: { status: "unknown", controlSource: source },
+				},
+			]);
+			expect(
+				await client`select * from platform.session_sandbox_allocations where sandbox_id = ${sandboxId}`,
+			).toEqual([before]);
+
+			expect(await dispatchState(work)).toMatchObject({
+				execution_status: "unknown",
+			});
 		},
 	);
 

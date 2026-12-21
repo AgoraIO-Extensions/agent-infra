@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { acceptanceP3FailureMessage } from "./acceptance-p3-applications.ts";
 import { knownFeatureFailure } from "./acceptance-features-protocol.ts";
 import protocol from "../../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with { type: "json" };
 import { closeAcceptanceBrowsers, releaseAcceptanceResources, withAcceptanceCredential,
@@ -19,7 +20,7 @@ type Response = { status: number; json?: unknown; code?: string };
 type Request = (method: Method, path: string,
 	options: { headers: Headers; body?: object; signal?: AbortSignal }) => Promise<Response>;
 type BrowserReceipt = {
-	stage: string; passed?: boolean; seconds?: number; error?: string;
+	stage: string; passed?: boolean; resumed?: boolean; seconds?: number; error?: string;
 	createStatus?: number; submitStatus?: number; replySeconds?: number;
 };
 type BrowserInput = Pick<TemplateAcceptanceReceipt, "passed" | "agentId"> & { browser?: BrowserReceipt };
@@ -103,8 +104,8 @@ function readiness(value: unknown, templates: readonly Template[], features: rea
 	}));
 }
 
-function browserReceipt({ stage, passed, error, seconds, createStatus, submitStatus, replySeconds }: BrowserReceipt) {
-	return { stage, passed, error, seconds, createStatus, submitStatus, replySeconds };
+function browserReceipt({ stage, passed, resumed, error, seconds, createStatus, submitStatus, replySeconds }: BrowserReceipt) {
+	return { stage, passed, ...(resumed === true && { resumed }), error, seconds, createStatus, submitStatus, replySeconds };
 }
 
 function sseReceipt(value: TemplateAcceptanceReceipt["sse"]) {
@@ -122,18 +123,18 @@ function sseReceipt(value: TemplateAcceptanceReceipt["sse"]) {
 }
 
 function templateReceipt(value: TemplateAcceptanceReceipt): PublicTemplate {
-	const { stage, passed, seconds, error, model, agent, agentReadySeconds, conversation, sessionReadySeconds, sse, replyMatched } = value;
-	return { stage, passed, seconds, error, agent: digestReference(agent), agentReadySeconds,
+	const { stage, passed, resumed, seconds, error, model, agent, agentReadySeconds, conversation, sessionReadySeconds, sse, replyMatched } = value;
+	return { stage, passed, ...(resumed === true && { resumed }), seconds, error, agent: digestReference(agent), agentReadySeconds,
 		conversation: digestReference(conversation), sessionReadySeconds,
 		sse: sseReceipt(sse), replyMatched,
 		model: model && { endpointId: model.endpointId, modelId: model.modelId, reasoningLevel: model.reasoningLevel } };
 }
 
 function featureReceipt(value: FeatureReceipt): FeatureReceipt {
-	const { stage, passed, seconds, error, limits, publishSeconds, version, syncedSeconds, targetPath, agentReadySeconds,
+	const { stage, passed, resumed, seconds, error, limits, publishSeconds, version, syncedSeconds, targetPath, agentReadySeconds,
 		sessionReadySeconds, completedSeconds, replyMatched, sse } = value;
 	const limit = ({ revision, expires, action }: Limits) => ({ revision, expires, action });
-	return { stage, passed, seconds, error, publishSeconds, syncedSeconds, targetPath, agentReadySeconds, sessionReadySeconds,
+	return { stage, passed, ...(resumed === true && { resumed }), seconds, error, publishSeconds, syncedSeconds, targetPath, agentReadySeconds, sessionReadySeconds,
 		completedSeconds, replyMatched, sse: sseReceipt(sse),
 		limits: limits && { deployment: limit(limits.deployment), agent: limit(limits.agent), channel: limit(limits.channel) },
 		version: version && { state: version.state, provider: version.provider } };
@@ -350,7 +351,7 @@ export async function runAcceptance<Owner extends User>({
 		}
 	} catch (error) {
 		receipt.error ??= cancellation.signal.aborted ? "ACCEPTANCE_CANCELLED"
-			: error instanceof RunFailure ? error.message : "ACCEPTANCE_RUN_FAILED";
+			: error instanceof RunFailure ? error.message : acceptanceP3FailureMessage(error) ?? "ACCEPTANCE_RUN_FAILED";
 	} finally {
 		await cancellation.settleWrites();
 		await closeAcceptanceBrowsers(loginBrowsers, desktop, receipt);

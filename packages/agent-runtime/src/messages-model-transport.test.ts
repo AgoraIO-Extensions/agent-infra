@@ -1899,3 +1899,89 @@ it.each([
 		}
 	},
 );
+
+it.each([true, false])(
+	"publishes private Paseo tool evidence only after the complete model operation is saved (%s)",
+	async (complete) => {
+		const original = messages([]);
+		const toolStream = original
+			.replace(
+				'{"type":"text","text":""}',
+				'{"type":"tool_use","id":"toolu_native","name":"read_current","input":{}}',
+			)
+			.replace('"end_turn"', '"tool_use"');
+		const saved = Promise.withResolvers<void>();
+		const persistStarted = Promise.withResolvers<void>();
+		const observe = vi.fn();
+		const record = vi.fn(async ({ phase }) => {
+			if (phase === "completed") {
+				persistStarted.resolve();
+				await saved.promise;
+			}
+		});
+		const transport = await openRuntimeMessagesTransport({
+			endpoint: "https://model.example.test",
+			authentication: "bearer",
+			model: "claude-opus-5",
+			effort: "high",
+			admit: async () => {},
+			fetch: async () =>
+				new Response(complete ? toolStream : toolStream.slice(0, -6), {
+					headers: { "content-type": "text/event-stream" },
+				}),
+			openRequest: paseoModelRequest(
+				{
+					executionId: "original",
+					runtimeSessionRef: "original-session",
+					modelFact: () => ({}),
+					recordOperationFact: record,
+				} as never,
+				async () => ({ relayKey: "synthetic-model-key", revalidate() {} }),
+				vi.fn(),
+				async () => {},
+				observe,
+			),
+		});
+		try {
+			const response = fetch(`${transport.modelAccess.endpoint}/v1/messages`, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${transport.modelAccess.credential}`,
+				},
+				body: JSON.stringify({
+					model: "claude-opus-5",
+					output_config: { effort: "high" },
+					thinking: { type: "adaptive" },
+					stream: true,
+					messages: [],
+				}),
+			})
+				.then((reply) => reply.text())
+				.catch(() => "");
+			if (complete) {
+				await Promise.race([
+					persistStarted.promise,
+					response.then(() => {
+						throw new Error("reply ended before completion was recorded");
+					}),
+				]);
+				expect(observe).not.toHaveBeenCalled();
+				saved.resolve();
+				await response;
+				const original = record.mock.calls.at(-1)?.[0];
+				expect(observe).toHaveBeenCalledExactlyOnceWith({
+					operationRef: original.operationRef,
+					attemptRef: original.attemptRef,
+					calls: [{ id: "toolu_native", name: "read_current", arguments: {} }],
+				});
+			} else {
+				await response;
+				expect(observe).not.toHaveBeenCalled();
+				expect(record.mock.calls.at(-1)?.[0].phase).toBe("unknown");
+			}
+		} finally {
+			saved.resolve();
+			await transport.close();
+		}
+	},
+);

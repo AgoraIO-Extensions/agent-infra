@@ -24,8 +24,8 @@ GitHub Issue、依赖、PR、CI 和 Project 仍是事实源；本地记录不替
 ## 3. 需求与文档依据
 
 产品范围以 PRD 为准，开发流程以本文为准。工程 Spec 只对 [AGENTS.md](../../AGENTS.md#engineering-baseline) 列出的六类边界有约束力，
-其余小节冻结为参考。一张票要做什么以主 Issue 的 `AC-N` 为准，代码与冻结内容不一致时以代码和 AC 为准。Issue 和本地 Skills
-只能细化这些约束。验收不明确时按 [AGENTS.md「何时停下来问人」](../../AGENTS.md#何时停下来问人)处理。
+其余小节冻结为参考。主 Issue 的 `AC-N` 规定一张票交付什么，只能在 PRD、这六类边界和安全要求之内细化；代码与冻结内容不一致时
+以代码和 AC 为准。Issue 和本地 Skills 只能细化这些约束。验收不明确时按 [AGENTS.md「何时停下来问人」](../../AGENTS.md#何时停下来问人)处理。
 
 ## 4. 身份与配置
 
@@ -214,6 +214,7 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   显式指定镜像的 `/entrypoint.sh`，因钩子会覆盖镜像默认入口。评审和容器检查都先在 job 容器执行固定步骤，
   让无共享卷的 Kubernetes 钩子同步 runner 生成的事件文件，并检查文件非空，再启动 Docker Action。
   策略校验固定事件、runner group、job 容器、Action、配置和权限，评审凭据只绑定到实际评审的 Action 步骤。
+  隔离评审的 `TIKTOKEN_CACHE_DIR` 固定指向该镜像内的 LiteLLM 分词表目录。更新镜像摘要时一并验证禁网分词加载。
 - 容器检查须先将变量设为 `2`，再由有仓库写权限的真人在受保护的 main 上手动运行同一 workflow。
   该运行使用空权限、不传凭据，在 job 容器检查入口可执行，并在固定摘要的 Action 容器内确认接收到非空事件文件。
   此模式的普通评审继续走托管。真实评审回执和独评仍按 [§9](#9-合并) 核对。
