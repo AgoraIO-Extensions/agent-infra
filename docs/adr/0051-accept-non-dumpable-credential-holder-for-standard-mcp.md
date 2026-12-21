@@ -42,6 +42,10 @@ attestation，把本决定的第 2 项用到这三个模板。不新增门禁，
 
 两项都不成立时，仍按原规则 fail closed。无论选哪一项，最终镜像都须在目标放置上逐项通过负例。
 
+[#5975](https://github.com/AgoraIO-Extensions/agent-infra/issues/5975) 的
+[p3 通道核验](../architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-四款候选的通道核验)
+调整的是本次原生启动与协议管道归属的证明范围。凭据持有进程仍须满足上述准入，并保留独立的最终镜像负例。
+
 独立 executor 的工具启动隔离（工程 Spec §11.2.1）不在本决定范围内。它要保护的 upstream
 `exec-server` 由 execve 启动，启动后恢复 dumpable，Host 设置的 non-dumpable 管不到它。该路径
 仍要求 Yama `1`、`2` 或 `3`，M1 不启用，现场项见
