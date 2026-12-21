@@ -853,11 +853,15 @@ test("the real dual-compute command requires its own protected SDK tools and pro
 			["codex", binding.imageDigest, "eci", "eci"],
 		],
 	);
-	assert.equal(
-		new Set(
-			status.measurementTuples.map((tuple) => tuple.resourceConfigurationHash),
-		).size,
-		2,
+	assert.deepEqual(
+		status.measurementTuples.map((tuple) => tuple.resourceHash),
+		[
+			workloadResourceConfigurationHashV1({
+				...policy,
+				sessionRuntimePlacement: { compute: "acs", architecture: "amd64" },
+			}),
+			workloadResourceConfigurationHashV1(policy),
+		],
 	);
 	assert.equal(existsSync(f.marker), false);
 
