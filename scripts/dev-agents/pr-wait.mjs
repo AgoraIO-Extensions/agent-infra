@@ -509,6 +509,25 @@ export function renderPrFinding(finding, parts) {
 export const isCheckPart = (part) =>
 	Boolean(part.check || part.kind.startsWith("checks:"));
 
+export function legacyCheckPull(notice) {
+	if (notice.prFinding) return null;
+	const match = /^pr-([1-9]\d*)(?:-previous-check-[a-f0-9]{20})?$/.exec(
+		notice.key,
+	);
+	if (
+		!match ||
+		!String(notice.state)
+			.split(",")
+			.some(
+				(kind) =>
+					kind === "check-failed" ||
+					/^checks:[a-f0-9]{40}:(?:passed|failed)$/.test(kind),
+			)
+	)
+		return null;
+	return positiveNumber(match[1]);
+}
+
 export function mergePrFinding(previous, next) {
 	const prior = previous?.prFinding;
 	const current = next.prFinding;
@@ -528,12 +547,29 @@ export function mergePrFinding(previous, next) {
 				: next,
 		};
 	}
+	const legacyPull = legacyCheckPull(previous);
+	if (legacyPull) {
+		// Give the historical result a separate key in the same PR scope.
+		// Its notification state, original content and placement stay intact.
+		const id = createHash("sha256")
+			.update(
+				JSON.stringify([
+					previous.key,
+					previous.revision,
+					previous.at,
+					previous.state,
+				]),
+			)
+			.digest("hex")
+			.slice(0, 20);
+		return {
+			notice: next,
+			retained: [{ ...previous, key: `pr-${legacyPull}-previous-check-${id}` }],
+		};
+	}
 	// Older unstructured check notices carry no proof for a later receipt.
 	// Keep them intact instead of interpreting their text or same key as proof.
-	if (
-		prior?.parts.some(isCheckPart) ||
-		previous.state.split(",").some((kind) => kind.startsWith("checks:"))
-	) {
+	if (prior?.parts.some(isCheckPart)) {
 		const issue = previous.issues?.[0];
 		const id = createHash("sha256")
 			.update(

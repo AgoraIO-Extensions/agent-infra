@@ -943,3 +943,78 @@ test("a still-due event reminder wakes once even when this round's PR trigger is
 	assert.equal(h.notices(OWNER)[0].state, "event-reminder");
 	assert.equal(h.wakes(OWNER).length, 1);
 });
+
+for (const state of [`checks:${HEAD}:failed`, "check-failed"]) {
+	for (const pending of [false, true]) {
+		test(`legacy ${state.startsWith("checks:") ? "checks" : "diagnosis"} unread survives native confirmation ${pending ? "through" : "without"} a pending round`, async (t) => {
+			const { h, call, native, pull, check } = fixture(t);
+			const legacyText = "pre-upgrade unread CI failure";
+			addNotice(
+				OWNER,
+				{ key: "pr-43", state, text: legacyText, issues: [42] },
+				{ dir: h.dir, now: at(BASE) },
+			);
+			const [legacy] = h.notices(OWNER);
+			if (pending) {
+				pull.requiredChecks = "pending";
+				await h.round(at(BASE + 500));
+				assert.deepEqual(h.notices(OWNER), [legacy]);
+				assert.equal(h.wakes(OWNER).length, 0);
+			}
+			native.run_attempt = 2;
+			native.conclusion = "cancelled";
+			pull.requiredChecks = "failed";
+			pull.checkResults = [check({ checkId: 1002 })];
+			await h.round(at(BASE + 1000));
+			assert.equal(h.notices(OWNER).length, 2);
+			const retained = h
+				.notices(OWNER)
+				.find((notice) => notice.text === legacyText);
+			assert.equal(retained.revision, legacy.revision);
+			assert.equal(retained.state, legacy.state);
+			assert.equal(retained.at, legacy.at);
+			assert.deepEqual(retained.issues, legacy.issues);
+			assert.equal(h.wakes(OWNER).length, 1);
+			await call(["--handled", "cancelled"]);
+			assert.deepEqual(
+				h.notices(OWNER).map(({ text }) => text),
+				[legacyText],
+			);
+			h.codex.queued.length = 0;
+			await h.round(at(BASE + 2000));
+			assert.deepEqual(
+				h.notices(OWNER).map(({ text }) => text),
+				[legacyText],
+			);
+			assert.equal(h.wakes(OWNER).length, 0);
+		});
+	}
+}
+
+test("legacy retention leaves unrelated finding withdrawal and PR closure intact", async (t) => {
+	const { h, world, pull } = fixture(t);
+	world.issues[44] = issue(OWNER);
+	h.stateAt(at(BASE), "own", "44", "--session", OWNER);
+	world.pulls.push(agentPull(45, 44));
+	for (const [key, state, issue] of [
+		["pr-43", "check-failed", 42],
+		["pr-45", "base", 44],
+	]) {
+		addNotice(
+			OWNER,
+			{ key, state, text: "synthetic old finding", issues: [issue] },
+			{ dir: h.dir, now: at(BASE) },
+		);
+	}
+	pull.requiredChecks = "pending";
+	await h.round(at(BASE + 1000));
+	assert.deepEqual(
+		h.notices(OWNER).map((notice) => notice.key),
+		["pr-43"],
+	);
+	assert.equal(h.wakes(OWNER).length, 0);
+	world.pulls = [];
+	await h.round(at(BASE + 2000));
+	assert.deepEqual(h.notices(OWNER), []);
+	assert.equal(h.wakes(OWNER).length, 0);
+});

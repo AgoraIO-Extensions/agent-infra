@@ -47,6 +47,7 @@ import {
 import {
 	githubReadError,
 	isCheckPart,
+	legacyCheckPull,
 	mergePrFinding,
 	patrolPrWaits,
 	previewPrFactDelivery,
@@ -1745,6 +1746,20 @@ export function deliver(
 			// terminal check results still belong to the same responsible session.
 			if (openPulls) {
 				const retain = (notice) => {
+					const legacyPull = legacyCheckPull(notice);
+					if (legacyPull && gone(session)(notice)) {
+						const pull = openPulls.get(legacyPull);
+						const primary = extractPrimaryIssueNumbers(pull?.body ?? "");
+						if (
+							primary.length === 1 &&
+							(notice.issues?.length
+								? notice.issues.length === 1 && notice.issues[0] === primary[0]
+								: true) &&
+							owners[primary[0]]?.session === session
+						)
+							retainedFindings.add(`${session}|${notice.key}`);
+						return notice;
+					}
 					const structured = notice.prFinding;
 					if (
 						!structured ||
@@ -4126,7 +4141,7 @@ export async function patrol({
 				...outcome,
 				kept: [...timed.live, ...reviews.live],
 				openPulls: snapshot.pulls
-					? new Set(snapshot.pulls.map((pull) => pull.number))
+					? new Map(snapshot.pulls.map((pull) => [pull.number, pull]))
 					: null,
 			},
 			{
