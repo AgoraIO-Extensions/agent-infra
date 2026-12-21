@@ -9,7 +9,8 @@ Host 验证的 HMAC scope、同一 Workload 的 signed readiness 及 Provider `w
 
 ## 模板预检缓存状态
 
-从 App 仓库运行以下只读入口，使用调用方已选定的部署数据目录和干净、已构建的 App 源码。
+从完整的派单源码运行以下只读入口，使用调用方已选定的部署数据目录和干净、已构建的 App 源码。
+普通缓存状态读取可以从未安装依赖的派单目录启动，仍由已选 App 提供容量校验器和配置读取依赖。
 
 ```bash
 node deploy/ack/template-preflight-cache-status.ts \
@@ -21,7 +22,9 @@ node deploy/ack/template-preflight-cache-status.ts \
 API、Worker 和缓存结果共享同一个发布目录选择。已有发布目录缺少绑定时结束检查。基础绑定仍支持内嵌
 Codex，缺失 Registry 时沿用公共发布地址。预检保留安装占位符及其他文本，也不会执行配置模块。
 指定 `--rendered` 时按所选清单识别计算架构和留存 SDK 目标。
+留存容量的原件、实测、候选和验证证据使用同一套关联校验。只有选中双计算 SDK 规划的路径才读取相应的受保护工具。
 留存 SDK 的 registry 输入沿用部署仓库的 #5530 解析入口，受保护 SDK 尝试台账仅执行读取。
+受保护工具缺失、来源变化或其所需依赖缺失时，命令拒绝给出缓存状态。
 成功时 stdout 输出一行 JSON，含当前和留存结果是否可复用、是否属于同一安装、相对证据文件表及容量输入哈希。
 当受保护工具可用时，结果还包含工具协议版本和仍需测量的元组。`--force` 或
 `AGENT_INFRA_PREFLIGHT_FORCE_RETAINED=1` 将留存普通目标加入待测列表，`AGENT_INFRA_PREFLIGHT_FORCE_CURRENT=1`

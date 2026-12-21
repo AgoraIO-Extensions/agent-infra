@@ -134,7 +134,7 @@ export async function localApi(t, assets) {
 		"--cert-dir=.",
 		"--profiling=false",
 	]);
-	function call(path, body, user) {
+	function call(path, body, user, method = body ? "POST" : "GET") {
 		return new Promise((fulfill, reject) => {
 			const headers = {
 				Authorization: `Bearer ${token}`,
@@ -149,7 +149,7 @@ export async function localApi(t, assets) {
 					ca: cert,
 					path,
 					headers,
-					method: body ? "POST" : "GET",
+					method,
 					signal: AbortSignal.timeout(3_000),
 					agent: false,
 				},

@@ -31,6 +31,7 @@ node deploy/ack/review-runners/render.ts \
 | `registrationHttpsCidrs` | 注册 Pod 使用的 GitHub HTTPS 公开地址范围。 |
 | `jobHttpsCidrs` | 作业容器使用的 GitHub 和模型服务 HTTPS 公开地址范围。 |
 | `jobDnsAddresses` | 作业使用的一至三个公开 IPv4 DNS 解析器。 |
+| `jobImageRegistryHost` | 可选。专用作业拉取 PR-Agent 镜像的分发主机，使用小写多段 DNS 主机名。端口、协议、路径、凭据、通配符、标签和表达式均会被拒绝。 |
 
 ## 隔离边界
 
@@ -46,13 +47,29 @@ node deploy/ack/review-runners/render.ts \
   Secret。作业 Pod 到 960 秒停止运行，Quota 限制残留对象数量。runner 或控制器异常失联时，发布 Agent 先核对
   GitHub 上的在途任务与同标签的 runner，再清除已经结束任务的残留 Pod 和临时 Secret。
 
+## 专用作业的镜像拉取
+
+默认保留上游镜像引用。显式配置 `jobImageRegistryHost` 时，渲染增加 Kubernetes 1.36 及以上的
+`admissionregistration.k8s.io/v1` MutatingAdmissionPolicy 和绑定。发布前核对分发主机可由 ECI 免密拉取，
+且 `pragent/pr-agent` 路径下的完整索引及 linux/amd64 清单与上游一致。主机配置保存在私有环境输入。
+
+专用 hook 在作业命名空间创建的作业 Pod 和 Docker Action Pod 匹配固定引用后，仅改写主容器的镜像主机。
+最终准入要求配置的主机、原仓库路径及原完整索引摘要，继续校验固定的文件系统初始化镜像及已有隔离规则。
+GitHub 工作流与官方 Docker Action 保留上游引用。注册侧镜像和作业 NetworkPolicy 沿用现有输入。
+
+切换或回退分发主机前，先用下文的托管回退让新评审走托管，等在途专用评审结束。回退时移除
+`jobImageRegistryHost` 并重新渲染，删除专用 `-job-image` MutatingAdmissionPolicyBinding 和
+MutatingAdmissionPolicy，恢复对应的验证策略。只删除改写绑定时，验证策略仍会拒绝原镜像引用。
+用两类专用 Pod 的服务端 dry-run 核对恢复后的原始镜像，再按现场验收安排后续操作。
+
 ## 离线验证和现场交接
 
 使用固定归档运行合成测试。`review_hook_zip` 指向 v0.9.1 官方 `k8s-novolume` 发布 ZIP，
 `kube_assets` 指向包含 Kubernetes 1.36 测试版 `kube-apiserver` 与 `etcd` 的目录。
 完整验证缺少任一输入即失败。清理测试将固定钩子的 Kubernetes 请求发送到本地替身。准入测试使用仅监听回环地址的本地 API
 和服务端 dry-run，验证原生作业与 Action 的 Pod 形态，并拒绝普通和初始化容器的 root、升权、额外 capability 和 seccomp
-覆盖。测试使用临时 HOME 和 kubeconfig。
+覆盖。配置分发主机的测试将固定钩子生成的两类 Pod 请求送入本地 API，核对最终镜像、隔离范围、拒绝样本和回退。
+测试使用临时 HOME 和 kubeconfig。
 
 ```sh
 ARC_REVIEW_VERIFY=1 \
