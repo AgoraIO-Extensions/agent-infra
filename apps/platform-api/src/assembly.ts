@@ -1292,8 +1292,6 @@ export function assemblePlatformApi(
 			NativeCapabilityInvocationRouteDependenciesV1["lookupWithIdentity"]
 		>
 	>[0]) {
-		if (request.schemaVersion !== 3)
-			throw new Error("Expected native invocation V3");
 		const currentAuthority = async () => {
 			const current = await requestContext.revalidate(identity);
 			const decision = await conversationAuthorization.authorize(current, {
@@ -1314,25 +1312,27 @@ export function assemblePlatformApi(
 				initialAuthority,
 				currentAuthority,
 			};
-		const replay = await conversationTransaction.readNativeCapabilityV6Replay(
-			request,
-			initialAuthority,
-		);
+		const readReplay = (authority: typeof initialAuthority) =>
+			request.schemaVersion === 3
+				? conversationTransaction.readNativeCapabilityV6Replay(
+						request,
+						authority,
+					)
+				: conversationTransaction.readNativeCapabilityReplay(
+						request,
+						authority,
+					);
+		const replay = await readReplay(initialAuthority);
 		if (replay) {
 			if (replay.outcome === "replayed") {
 				requestContext.beforeDelivery(async () => {
 					const authority = await currentAuthority();
 					if (!authority)
 						throw new Error("Native replay authorization unavailable");
-					const current =
-						await conversationTransaction.readNativeCapabilityV6Replay(
-							request,
-							authority,
-						);
+					const current = await readReplay(authority);
 					if (
 						current?.outcome !== "replayed" ||
-						current.plan.executionId !== replay.plan.executionId ||
-						current.plan.operationDigest !== replay.plan.operationDigest
+						!isDeepStrictEqual(current.plan, replay.plan)
 					)
 						throw new Error("Native replay scope changed");
 				});
@@ -1478,7 +1478,10 @@ export function assemblePlatformApi(
 								},
 								transaction: conversationTransaction,
 							});
-							return useCase.admit(runtimeRequest, request);
+							return useCase.admit(runtimeRequest, request, {
+								name: capability.name,
+								source: capability.source.name,
+							});
 						}
 						const metadata =
 							nativeCapabilityMetadata ??

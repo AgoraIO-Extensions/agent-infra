@@ -424,3 +424,51 @@ it("reads an uncertain V3 invocation without admitting a missing operation", asy
 	});
 	expect(admit).not.toHaveBeenCalled();
 });
+
+it.each([
+	{ wire: body, version: 1 },
+	{
+		wire: { ...body, schemaVersion: 2, attachments: ["control-file"] },
+		version: 2,
+	},
+])(
+	"routes Skill V$version verification exclusively to the receipt lookup",
+	async ({ wire, version }) => {
+		const admit = vi.fn();
+		const lookupWithIdentity = vi.fn().mockResolvedValue({
+			outcome: "replayed",
+			result: {
+				schemaVersion: 1,
+				status: "submitted",
+				conversationId: "conversation",
+				executionId: "original",
+				capabilityId: body.capabilityId,
+				capabilityKind: "skill",
+				directoryRevision: body.directoryRevision,
+			},
+		});
+		const response = await app({
+			buildRequest: async ({ conversationId, body }) => ({
+				...body,
+				conversationId,
+			}),
+			admit,
+			lookupWithIdentity,
+		}).request("/api/v2/conversations/conversation/native-capability/lookup", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(wire),
+		});
+		expect(response.status).toBe(200);
+		expect(lookupWithIdentity).toHaveBeenCalledWith(
+			expect.objectContaining({
+				request: expect.objectContaining({ schemaVersion: version }),
+			}),
+		);
+		expect(admit).not.toHaveBeenCalled();
+		expect(await response.json()).toMatchObject({
+			outcome: "replayed",
+			result: { executionId: "original" },
+		});
+	},
+);

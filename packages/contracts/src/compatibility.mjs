@@ -8464,6 +8464,64 @@ function normalizeWorkspaceCheckpointAdmission(document) {
 	return { document: copy, found: path };
 }
 
+// #5834 adds only these optional properties to the two negotiated V2 reads.
+function normalizeNativeInvocationReadback(document) {
+	const schemas = document.components?.schemas;
+	const history = schemas?.ConversationDetailProjectionV2;
+	const variants = schemas?.ExecutionDetailProjectionV2?.oneOf ?? [];
+	const slots = [
+		[history, "nativeInvocations"],
+		...variants.flatMap((variant) => [
+			[variant, "invocation"],
+			[variant, "skillLoad"],
+		]),
+	];
+	const name = "x-platform-native-invocation";
+	const paths = [
+		"/api/v2/conversations/{conversationId}",
+		"/api/v2/conversations/{conversationId}/executions/{executionId}",
+	];
+	const headers = paths.map(
+		(path) =>
+			document.paths?.[path]?.get?.parameters?.filter(
+				(parameter) => parameter.name === name,
+			) ?? [],
+	);
+	const additions = slots.map(([schema, key]) => schema?.properties?.[key]);
+	if (
+		additions.every((field) => field === undefined) &&
+		headers.every((values) => values.length === 0)
+	)
+		return { document, found: false };
+	if (
+		variants.length !== 2 ||
+		slots.some(([schema, key]) => schema?.required?.includes(key)) ||
+		!headers.every((values) =>
+			sameValue(values, [
+				{ in: "header", name, schema: { const: "1", type: "string" } },
+			]),
+		) ||
+		createHash("sha256").update(JSON.stringify(additions)).digest("hex") !==
+			"9447f804c937bdded7dc0f094e9e228b49673a86360d0613722402a50b370237"
+	)
+		return { document, found: true, invalid: true };
+	const copy = structuredClone(document);
+	const copySchemas = copy.components.schemas;
+	delete copySchemas.ConversationDetailProjectionV2.properties
+		.nativeInvocations;
+	for (const variant of copySchemas.ExecutionDetailProjectionV2.oneOf) {
+		delete variant.properties.invocation;
+		delete variant.properties.skillLoad;
+	}
+	for (const path of paths) {
+		const operation = copy.paths[path].get;
+		operation.parameters = operation.parameters.filter(
+			(parameter) => parameter.name !== name,
+		);
+	}
+	return { document: copy, found: true };
+}
+
 // #4989 and #4991 allow exact checkpoint facts on Conversation reads gated by the V2 opt-in.
 function normalizeWorkspaceCheckpointFact(document) {
 	const copy = structuredClone(document);
@@ -8647,19 +8705,34 @@ function normalizeArchiveRecovery5286(document) {
 	return { document: { ...document, paths }, found: true, invalid };
 }
 
-// #4515/#4518 adds only the authenticated lookup of the original V3 request.
+// #4515/#4518 publishes V3 lookup. #5834 expands its request body to the existing V1/V2 shapes.
 function normalizeNativeCapabilityLookupAddition(previous, current) {
 	const path =
 		"/api/v2/conversations/{conversationId}/native-capability/lookup";
+	const prior = previous.paths?.[path];
 	const addition = current.paths?.[path];
-	if (
-		previous.paths?.[path] !== undefined ||
-		addition === undefined ||
-		createHash("sha256").update(JSON.stringify(addition)).digest("hex") !==
-			"6981d08c3dc553edb35f58974add0fb0bc135a1b48468e8407d9241e3fe504af"
-	)
-		return current;
+	if (!addition) return current;
+	const digest = (value) =>
+		createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const originalDigest =
+		"6981d08c3dc553edb35f58974add0fb0bc135a1b48468e8407d9241e3fe504af";
 	const normalized = structuredClone(current);
+	if (digest(addition) !== originalDigest) {
+		const schema =
+			addition.post?.requestBody?.content?.["application/json"]?.schema;
+		const variants = schema?.anyOf;
+		const reference = (version) => ({
+			$ref: `#/components/schemas/NativeCapabilityInvocationRequestV${version}`,
+		});
+		if (!sameValue(schema, { anyOf: [1, 2, 3].map(reference) })) return current;
+		normalized.paths[path].post.requestBody.content["application/json"].schema =
+			variants[2];
+		if (digest(normalized.paths[path]) !== originalDigest) return current;
+		if (prior !== undefined && digest(prior) !== originalDigest) return current;
+		if (prior !== undefined) return normalized;
+	} else if (prior !== undefined) {
+		return current;
+	}
 	delete normalized.paths[path];
 	return normalized;
 }
@@ -9028,8 +9101,22 @@ function evaluateBreakingChanges(originalPrevious, currentDocument) {
 			!sameValue(beforeArchive.leaves, afterArchive.leaves))
 	)
 		return ["removed or changed negotiated Conversation archive contract"];
-	let previousValue = normalizeMaterialDelivery4264(beforeArchive.document);
-	let currentValue = normalizeMaterialDelivery4264(afterArchive.document);
+	const beforeInvocation = normalizeNativeInvocationReadback(
+		beforeArchive.document,
+	);
+	const afterInvocation = normalizeNativeInvocationReadback(
+		afterArchive.document,
+	);
+	if (
+		beforeInvocation.invalid ||
+		afterInvocation.invalid ||
+		(beforeInvocation.found && !afterInvocation.found)
+	)
+		return [
+			"removed or changed negotiated native invocation readback contract",
+		];
+	let previousValue = normalizeMaterialDelivery4264(beforeInvocation.document);
+	let currentValue = normalizeMaterialDelivery4264(afterInvocation.document);
 	// #4236: allow the reviewed additive operations query and keep the rest of
 	// the document under its existing historical compatibility checks.
 	const taskPath = "/api/v2/ops/tasks";

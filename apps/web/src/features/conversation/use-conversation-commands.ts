@@ -134,9 +134,7 @@ export function useConversationCommands({
 				scope.client,
 				attempt.controller.signal,
 				attempt.uncertain === true &&
-					attempt.command.kind === "native-capability" &&
-					"schemaVersion" in attempt.command.body &&
-					attempt.command.body.schemaVersion === 3,
+					attempt.command.kind === "native-capability",
 			);
 			if (!scope.active || scope.attempt !== attempt) return undefined;
 			attempt.pending = false;

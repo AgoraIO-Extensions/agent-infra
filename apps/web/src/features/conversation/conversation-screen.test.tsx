@@ -517,6 +517,85 @@ describe("functional conversation screen", () => {
 			requests.filter((request) => request.method === "POST"),
 		).toHaveLength(0);
 	});
+	it.each([
+		["codex", "compact"],
+		["claude", "compact"],
+		["pi", "autocompact"],
+		["opencode", "review"],
+	])(
+		"cold-reads %s commands and two same-name Skill invocations without sending",
+		async (source, name) => {
+			const nativeInvocations = [
+				{
+					kind: "command",
+					executionId: "original-command",
+					name,
+					source,
+					version: "1.0",
+					status: "completed",
+				},
+				{
+					kind: "skill",
+					executionId: "first-skill",
+					name: "connection-result",
+					source: "Fixed package",
+					version: "1.0",
+					status: "completed",
+				},
+				{
+					kind: "skill",
+					executionId: "second-skill",
+					name: "connection-result",
+					source: "Fixed package",
+					version: "2.0",
+					status: "completed",
+				},
+			];
+			const { requests } = setup((request) => {
+				const path = new URL(request.url).pathname;
+				if (path === "/api/v2/conversations/conversation-1")
+					return Response.json({ ...idleHistory(), nativeInvocations });
+				if (path.endsWith("/executions/second-skill")) {
+					return Response.json({
+						...execution("conversation-1", "second-skill"),
+						status: "completed",
+						invocation: {
+							kind: "skill",
+							name: "connection-result",
+							source: "Fixed package",
+							version: "2.0",
+						},
+						skillLoad: {
+							status: "LOAD_UNPROVEN",
+							reason: "NO_TRUSTED_LOAD_RECEIPT",
+							byteVerification: "unverified",
+							nativeAcceptance: "unverified",
+						},
+					});
+				}
+			});
+			await screen.findByText(`原生命令 · ${name} · 1.0`);
+			expect(screen.getByText("Skill · connection-result · v1.0")).toBeTruthy();
+			const second = screen
+				.getByText("Skill · connection-result · v2.0")
+				.closest(".capability-receipt");
+			if (!(second instanceof HTMLElement))
+				throw new Error("Expected second Skill receipt");
+			fireEvent.click(within(second).getByRole("button", { name: /调用详情/ }));
+			const dialog = await screen.findByRole("dialog", { name: "执行详情" });
+			await within(dialog).findByText(/缺少本次注入与模型发送的可信关联/);
+			expect(fact(dialog, "状态")).toBe("已完成");
+			expect(
+				requests.some((request) =>
+					new URL(request.url).pathname.endsWith("/executions/second-skill"),
+				),
+			).toBe(true);
+			expect(
+				requests.filter((request) => request.method !== "GET"),
+			).toHaveLength(0);
+		},
+	);
+
 	it("searches native commands and Skills inside the composer and invokes a confirmed Skill", async () => {
 		let invoked: unknown;
 		// 服务端快照随 SSE 一起包含该 Execution 的状态事件，重读后阶段不回退。

@@ -325,6 +325,7 @@ export interface NativeCapabilityAdmissionTransactionPortV6 {
 			readonly plan: NativeCapabilityInvocationPlanV6;
 			readonly requestDigest: string;
 			readonly operationDigest: string;
+			readonly commandDisplay?: Readonly<{ name: string; source: string }>;
 		},
 		isAuthorized: (
 			readAuthorization: NativeCapabilityAdmissionV6AuthorizationReader,
@@ -352,6 +353,7 @@ export interface NativeCapabilityAdmissionUseCaseV6 {
 	admit(
 		input: unknown,
 		invocation: unknown,
+		commandDisplay?: Readonly<{ name: string; source: string }>,
 	): Promise<NativeCapabilityAdmissionV6Decision>;
 }
 
@@ -748,7 +750,7 @@ export function createNativeCapabilityAdmissionUseCaseV6(dependencies: {
 	readonly transaction: NativeCapabilityAdmissionTransactionPortV6;
 }): NativeCapabilityAdmissionUseCaseV6 {
 	return {
-		async admit(input, publicInput) {
+		async admit(input, publicInput, commandDisplay) {
 			const invocation = parseNativeCapabilityAdmissionRequestV3(publicInput);
 			const runtimeRequest = parseRuntimeInput(input);
 			const request = parseNativeCapabilityAdmissionRequestV6(
@@ -802,6 +804,12 @@ export function createNativeCapabilityAdmissionUseCaseV6(dependencies: {
 					plan,
 					requestDigest,
 					operationDigest,
+					...(commandDisplay && {
+						commandDisplay: {
+							name: commandDisplay.name,
+							source: commandDisplay.source,
+						},
+					}),
 				}),
 				async (readAuthorization) => {
 					const current = await dependencies.authorization.authorize(

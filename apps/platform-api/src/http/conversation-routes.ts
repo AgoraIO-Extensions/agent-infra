@@ -23,6 +23,8 @@ import {
 	MessageProjectionV2Schema,
 	ModelOptionProjectionV1Schema,
 	ModelSelectionUpdateRequestV1Schema,
+	NATIVE_INVOCATION_HEADER,
+	NativeInvocationProjectionV1Schema,
 	PersistedConversationEventV2Schema,
 	ReasoningDeltaEventV2Schema,
 	RecentPersonalConversationPageV2Schema,
@@ -597,6 +599,11 @@ function checkpointEventsRequested(context: Context) {
 	return context.req.header(WORKSPACE_CHECKPOINT_EVENTS_HEADER) === "1";
 }
 
+function nativeInvocationRequested(context: Context) {
+	context.header("Vary", NATIVE_INVOCATION_HEADER, { append: true });
+	return context.req.header(NATIVE_INVOCATION_HEADER) === "1";
+}
+
 function workspaceRetentionRequested(context: Context) {
 	context.header("Vary", WORKSPACE_RETENTION_HEADER, { append: true });
 	return context.req.header(WORKSPACE_RETENTION_HEADER) === "1";
@@ -872,6 +879,19 @@ function queueProjections(input: ConversationQueryDetailV1) {
 				]
 			: [],
 	);
+}
+
+function nativeInvocationProjection(
+	input: ConversationExecutionDetailV1["execution"],
+) {
+	if (!input.nativeInvocation) return undefined;
+	const { kind, name, source, version } = input.nativeInvocation;
+	return NativeInvocationProjectionV1Schema.parse({
+		kind,
+		name,
+		source,
+		version,
+	});
 }
 
 function executionProjection(input: ConversationExecutionDetailV1) {
@@ -1283,8 +1303,9 @@ export function registerConversationRoutes(
 					metadata.traceId,
 				);
 				const conversationId = context.req.param("conversationId");
+				const commands = dependencies.commands(identity);
 				const effective = await effectiveConversation(
-					dependencies.commands(identity),
+					commands,
 					conversationId,
 					metadata.traceId,
 				);
@@ -1301,6 +1322,32 @@ export function registerConversationRoutes(
 				);
 				if (!detail) return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
 				context.header("Cache-Control", "no-store");
+				const includeInvocations =
+					version === 2 && nativeInvocationRequested(context);
+				if (includeInvocations) {
+					const current = await effectiveConversation(
+						commands,
+						conversationId,
+						metadata.traceId,
+					);
+					if (
+						current.conversation.conversationId !== conversationId ||
+						current.conversation.agentId !== detail.conversation.agentId ||
+						current.conversation.actorId !== identity.userId ||
+						current.conversation.channelId !== "web" ||
+						detail.conversation.conversationId !== conversationId ||
+						detail.executions.some(
+							(item) =>
+								item.conversationId !== conversationId ||
+								(item.agentId !== undefined &&
+									item.agentId !== current.conversation.agentId),
+						) ||
+						detail.events.some(
+							(event) => event.conversationId !== conversationId,
+						)
+					)
+						return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+				}
 				const v2 = version === 2;
 				if (v2) {
 					const includeCheckpoint = checkpointEventsRequested(context);
@@ -1326,6 +1373,23 @@ export function registerConversationRoutes(
 									: { eventWindow: detail.eventWindow }),
 								// 排队消息的位次与结果（#3376），与 messages 按 messageId 关联。
 								queue: queueProjections(detail),
+								...(includeInvocations && {
+									nativeInvocations: detail.executions.flatMap((execution) => {
+										const invocation = nativeInvocationProjection(execution);
+										return invocation
+											? [
+													{
+														...invocation,
+														executionId: execution.executionId,
+														status:
+															execution.status === "waiting"
+																? "submitted"
+																: execution.status,
+													},
+												]
+											: [];
+									}),
+								}),
 								...(includeCheckpoint &&
 									detail.conversation.workspaceCheckpointStatus && {
 										workspaceCheckpointStatus:
@@ -1783,8 +1847,10 @@ export function registerConversationRoutes(
 						metadata.traceId,
 					);
 					const conversationId = context.req.param("conversationId");
-					await effectiveConversation(
-						dependencies.commands(identity),
+					const executionId = context.req.param("executionId");
+					const commands = dependencies.commands(identity);
+					const initial = await effectiveConversation(
+						commands,
 						conversationId,
 						metadata.traceId,
 					);
@@ -1793,13 +1859,45 @@ export function registerConversationRoutes(
 							dependencies.query.getExecution(
 								scope(identity),
 								conversationId,
-								context.req.param("executionId"),
+								executionId,
 							),
 						metadata.traceId,
 					);
-					if (!result) return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+					if (
+						!result ||
+						result.execution.conversationId !== conversationId ||
+						result.execution.executionId !== executionId ||
+						(result.execution.agentId !== undefined &&
+							result.execution.agentId !== initial.conversation.agentId) ||
+						result.events.some(
+							(event) =>
+								event.conversationId !== conversationId ||
+								event.executionId !== executionId,
+						)
+					)
+						return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+					const current = await effectiveConversation(
+						commands,
+						conversationId,
+						metadata.traceId,
+					);
+					if (
+						current.conversation.conversationId !== conversationId ||
+						current.conversation.agentId !== initial.conversation.agentId ||
+						current.conversation.actorId !== identity.userId ||
+						current.conversation.channelId !== "web"
+					)
+						return fail("RESOURCE_UNAVAILABLE", metadata.traceId);
+					context.header("Cache-Control", "no-store");
 					if (version === 2) {
 						const includeCheckpoint = checkpointEventsRequested(context);
+						const includeInvocation = nativeInvocationRequested(context);
+						const invocation = includeInvocation
+							? (nativeInvocationProjection(result.execution) ??
+								(result.execution.sourceMessageId === null
+									? undefined
+									: { kind: "message" as const }))
+							: undefined;
 						const projection = project(
 							() => executionProjection(result),
 							metadata.traceId,
@@ -1810,6 +1908,15 @@ export function registerConversationRoutes(
 									ExecutionDetailProjectionV2Schema.parse({
 										...projection,
 										schemaVersion: 2,
+										...(invocation && { invocation }),
+										...(invocation?.kind === "skill" && {
+											skillLoad: {
+												status: "LOAD_UNPROVEN",
+												reason: "NO_TRUSTED_LOAD_RECEIPT",
+												byteVerification: "unverified",
+												nativeAcceptance: "unverified",
+											},
+										}),
 										...(context.req.header(
 											"x-platform-conversation-archive",
 										) === "1" && result.execution.archive
