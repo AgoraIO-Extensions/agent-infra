@@ -825,16 +825,33 @@ function observationFloor(request) {
 	);
 }
 
-function acceptanceIndex(day, observedAt) {
-	const prior = day.acceptanceSelection;
-	const previousAt = Number.isFinite(prior?.observedAt) ? prior.observedAt : 0;
-	const index = {
+function normalizeAcceptanceIndex(value) {
+	const {
+		version,
+		items,
+		recoveredOnly,
+		observedAt,
+		incompleteItems,
+		...fields
+	} = record(value) ? value : {};
+	const indexedItems = version === 1 && record(items) ? items : undefined;
+	return {
+		...fields,
 		version: 1,
-		items: {},
-		...prior,
-		observedAt: Math.max(previousAt, observedAt),
+		...(indexedItems ? { items: indexedItems } : {}),
+		...(!indexedItems || recoveredOnly === true ? { recoveredOnly: true } : {}),
+		...(Number.isFinite(observedAt) ? { observedAt } : {}),
+		...(record(incompleteItems) ? { incompleteItems } : {}),
 	};
-	if (!record(prior?.items)) index.recoveredOnly = true;
+}
+
+function acceptanceIndex(day, observedAt) {
+	const prior = normalizeAcceptanceIndex(day.acceptanceSelection);
+	const index = {
+		...prior,
+		items: prior.items ?? {},
+		observedAt: Math.max(prior.observedAt ?? 0, observedAt),
+	};
 	day.acceptanceSelection = index;
 	return index;
 }
@@ -1149,11 +1166,8 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 	validateItems(snapshot.items);
 	const day = dateOf(slot);
 	const data = days.get(day) ?? { date: day };
-	const selection =
-		data.acceptanceSelection?.version === 1
-			? data.acceptanceSelection
-			: undefined;
-	const previous = selection?.items ?? {};
+	const selection = normalizeAcceptanceIndex(data.acceptanceSelection);
+	const previous = selection.items ?? {};
 	const holds = [
 		...new Map(
 			[...collectHolds(days), ...slotHolds(days, slotRequests)].map((hold) => [
@@ -1163,36 +1177,29 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 		).values(),
 	];
 	const newerDay = [...days].some(([other]) => other > day);
-	const staleSnapshot = newerDay || observedAt < (selection?.observedAt ?? 0);
+	const staleSnapshot = newerDay || observedAt < (selection.observedAt ?? 0);
 	if (snapshot.complete !== true || staleSnapshot) {
-		const previousDay = [...days].findLast(
-			([other, data]) =>
-				other < day &&
-				(record(data.acceptanceSelection?.items) ||
-					record(data.acceptanceSelection?.incompleteItems)),
-		)?.[1]?.acceptanceSelection;
+		const previousDay = selection.recoveredOnly
+			? [...days]
+					.filter(([other]) => other < day)
+					.map(([, data]) => normalizeAcceptanceIndex(data.acceptanceSelection))
+					.findLast(({ items, incompleteItems }) => items || incompleteItems)
+			: undefined;
 		const known = new Map(
 			[
-				...Object.values(
-					selection?.items && !selection.recoveredOnly
-						? {}
-						: (previousDay?.items ?? {}),
-				),
-				...Object.values(
-					selection?.items && !selection.recoveredOnly
-						? {}
-						: (previousDay?.incompleteItems ?? {}),
-				),
-				...Object.values(selection?.incompleteItems ?? {}),
+				...Object.values(previousDay?.items ?? {}),
+				...Object.values(previousDay?.incompleteItems ?? {}),
+				...Object.values(selection.incompleteItems ?? {}),
 				...Object.values(previous),
 				...snapshot.items,
-			].map((item) => [keyOf(item), identity(item)]),
+			]
+				.filter(managed)
+				.map((item) => [keyOf(item), identity(item)]),
 		);
 		if (!staleSnapshot) {
 			putJson(join(directory, `${day}.json`), {
 				...data,
 				acceptanceSelection: {
-					version: 1,
 					...selection,
 					observedAt,
 					incompleteItems: Object.fromEntries(known),

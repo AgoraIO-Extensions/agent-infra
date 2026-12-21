@@ -1661,3 +1661,99 @@ test("recording a result after a full daily inventory does not revive omitted pr
 		[93],
 	);
 });
+
+test("reconciliation replaces a damaged items map and preserves known partial inventory", async (t) => {
+	for (const [name, damagedItems] of [
+		["array", [null]],
+		["null", null],
+		["string", "legacy"],
+	]) {
+		await t.test(name, (t) => {
+			const { invoke, read, write } = fixture(t);
+			const item = ac(94, 1, "p1");
+			const partial = ac(95, 1, "p1");
+			const [request] = invoke(
+				"select",
+				"2026-01-02-10",
+				snapshot("2026-01-02T02:05:00Z", [item]),
+			).dispatch;
+			invoke("record", request.id, {
+				state: "accepted",
+				reference: "synthetic:accepted",
+			});
+			const file = "daily/orca/2026-01-02.json";
+			const day = read(file);
+			const observedAt = Date.parse("2026-01-02T03:05:00Z");
+			const incompleteItems = { "95/1/p1": partial };
+			day.acceptanceSelection = {
+				...day.acceptanceSelection,
+				items: damagedItems,
+				observedAt,
+				incompleteItems,
+				unrelated: "keep",
+			};
+			write(file, day);
+			invoke("record", request.id, {
+				...report(request),
+				reconcile: true,
+				reservation: request,
+			});
+			const index = read(file).acceptanceSelection;
+			assert.equal(index.version, 1);
+			assert.equal(index.recoveredOnly, true);
+			assert.equal(index.observedAt, observedAt);
+			assert.equal(index.unrelated, "keep");
+			assert.deepEqual(index.incompleteItems, incompleteItems);
+			assert.deepEqual(Object.keys(index.items), ["94/1/p1"]);
+			const next = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", [item]),
+			);
+			assert.deepEqual(next.dispatch, []);
+			assert.equal(next.results[0].result, "pass");
+			assert.equal(next.results[0].reusedFrom.slot, "2026-01-02-10");
+		});
+	}
+});
+
+test("rebuilding an unsupported index uses only the verified reservation and observation", (t) => {
+	const { invoke, read, write } = fixture(t);
+	const items = [ac(96, 1, "p1"), ac(97, 1, "p1")];
+	const first = invoke(
+		"select",
+		"2026-01-02-10",
+		snapshot("2026-01-02T02:05:00Z", items),
+	);
+	const previous = first.dispatch.find(({ issue }) => issue === 96);
+	const request = first.dispatch.find(({ issue }) => issue === 97);
+	invoke("record", previous.id, report(previous));
+	invoke("record", request.id, {
+		state: "accepted",
+		reference: "synthetic:accepted",
+	});
+	const file = "daily/orca/2026-01-02.json";
+	const day = read(file);
+	day.acceptanceSelection.version = 0;
+	day.acceptanceSelection.observedAt = "legacy timestamp";
+	write(file, day);
+	invoke("record", request.id, {
+		...report(request),
+		reconcile: true,
+		reservation: request,
+	});
+	const index = read(file).acceptanceSelection;
+	assert.equal(index.version, 1);
+	assert.equal(index.observedAt, request.observedAt);
+	assert.deepEqual(Object.keys(index.items), ["97/1/p1"]);
+	const next = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", items),
+	);
+	assert.deepEqual(
+		next.dispatch.map(({ issue }) => issue),
+		[96],
+	);
+	assert.equal(next.results.find(({ issue }) => issue === 97).result, "pass");
+});
