@@ -1588,7 +1588,7 @@ it.each(
 		};
 		const encode = (data: unknown) =>
 			Buffer.from(JSON.stringify(data)).toString("base64");
-		f.seed({
+		const withdrawalMarker: V1Secret = {
 			apiVersion: "v1",
 			kind: "Secret",
 			metadata: {
@@ -1603,8 +1603,9 @@ it.each(
 				previousClaudePaseoAdoption: encode(receipt),
 				claudePaseoWithdrawal: encode(withdrawalRecord),
 			},
-		} satisfies V1Secret);
-		f.seed({
+		};
+		f.seed(withdrawalMarker);
+		const retiredCoordinator: V1ConfigMap = {
 			apiVersion: "v1",
 			kind: "ConfigMap",
 			metadata: {
@@ -1634,7 +1635,8 @@ it.each(
 				retired: true,
 				decisions: {},
 			}),
-		} satisfies V1ConfigMap);
+		};
+		f.seed(retiredCoordinator);
 		const unavailable = "PASEO_STDIO_WITHDRAWAL_UNAVAILABLE";
 		await expect(
 			verifyPaseoStdioWithdrawalHostsV1({ ...withdrawal, workload: options }),
