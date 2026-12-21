@@ -30,6 +30,7 @@ import {
 	RecentPersonalConversationPageV2Schema,
 	RegenerateCommandRequestV1Schema,
 	resolvePilotReplaySelectorV1,
+	SKILL_EVIDENCE_HEADER,
 	StopCommandRequestV1Schema,
 	TaskStatusEventV1Schema,
 	WithdrawalAcceptedProjectionV1Schema,
@@ -1892,6 +1893,9 @@ export function registerConversationRoutes(
 					if (version === 2) {
 						const includeCheckpoint = checkpointEventsRequested(context);
 						const includeInvocation = nativeInvocationRequested(context);
+						context.header("Vary", SKILL_EVIDENCE_HEADER, { append: true });
+						const includeSkillEvidence =
+							context.req.header(SKILL_EVIDENCE_HEADER) === "1";
 						const invocation = includeInvocation
 							? (nativeInvocationProjection(result.execution) ??
 								(result.execution.sourceMessageId === null
@@ -1910,6 +1914,26 @@ export function registerConversationRoutes(
 										schemaVersion: 2,
 										...(invocation && { invocation }),
 										...(invocation?.kind === "skill" && {
+											...(includeSkillEvidence && {
+												skillEvidence: {
+													byteVerification:
+														result.skillEvidence?.byteVerification.status ===
+														"verified"
+															? { status: "verified" }
+															: {
+																	status: "unverified",
+																	reason: "BYTE_VERIFICATION_UNCONFIRMED",
+																},
+													nativeAcceptance:
+														result.skillEvidence?.nativeAcceptance.status ===
+														"verified"
+															? { status: "verified" }
+															: {
+																	status: "unverified",
+																	reason: "NATIVE_ACCEPTANCE_UNCONFIRMED",
+																},
+												},
+											}),
 											skillLoad: {
 												status: "LOAD_UNPROVEN",
 												reason: "NO_TRUSTED_LOAD_RECEIPT",

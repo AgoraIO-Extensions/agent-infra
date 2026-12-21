@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-	type RuntimeEvent,
 	RuntimeEventV2Schema,
+	type RuntimeJournalEvent,
 	type RuntimeOperationFactV2,
 	RuntimeOperationFactV2Schema,
 } from "@agent-infra/contracts/runtime";
@@ -28,7 +28,7 @@ export interface TurnResultPublicationV1 {
 
 interface PublishingTurn {
 	executionId: string;
-	events: RuntimeEvent[];
+	events: RuntimeJournalEvent[];
 	operationFacts?: RuntimeOperationFactV2[];
 	resultPublication?: TurnResultPublicationV1;
 }
@@ -248,7 +248,7 @@ export function publishTurnOperationFactsV1(
 
 /** journal 中同一引用、同一 descriptor 的已确认结果文件事件。 */
 export function confirmedTurnResultFileIdV1(
-	events: readonly RuntimeEvent[],
+	events: readonly RuntimeJournalEvent[],
 	entry: SandboxResultEntryV1,
 ) {
 	const descriptor = entry.descriptor;

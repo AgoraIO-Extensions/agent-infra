@@ -223,6 +223,9 @@ const PR_AGENT_ISOLATED_REVIEW_JOB = {
   container: PR_AGENT_CONTAINER,
   "timeout-minutes": 15,
   permissions: PR_AGENT_REVIEW_PERMISSIONS,
+  env: {
+    TIKTOKEN_CACHE_DIR: "/app/.venv/lib/python3.14/site-packages/litellm/litellm_core_utils/tokenizers",
+  },
   steps: [
     PR_AGENT_JOB_EVENT_STEP,
     { ...PR_AGENT_REVIEW_STEP, with: { entrypoint: "/entrypoint.sh" } },
@@ -386,7 +389,7 @@ function validatePrAgentWorkflow(errors, workflows) {
     ["verify-isolated", PR_AGENT_VERIFICATION_JOB],
   ]) {
     if (!matchesPrAgentJob(jobs?.[name], contract)) {
-      errors.push(`PR-Agent workflow/${name}: expected the fixed runner, event guard, permissions and container steps`);
+      errors.push(`PR-Agent workflow/${name}: expected the fixed runner, event guard, permissions, environment and container steps`);
     } else if (contract["runs-on"] === PR_AGENT_RUNNER) {
       authorizedGroupJobs.add(name);
     }

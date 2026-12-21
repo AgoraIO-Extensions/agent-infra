@@ -176,7 +176,8 @@ async function snapshotHistory(beforeUpgrade = false) {
 				"queued_supplement_message_id":null, "personal_runtime_target":null,
 				"personal_previous_execution_id":null, "personal_submit_fence":null, "personal_session_ref":null, "personal_workspace_ref":null,
 				"managed_runtime_target":null,
-				"required_checkpoint_sequence":null, "checkpoint_admission":null, "checkpoint_result":null
+				"required_checkpoint_sequence":null, "checkpoint_admission":null, "checkpoint_result":null,
+				"skill_evidence":null
 			}'::jsonb`;
 		snapshots.push(
 			await sql.unsafe(

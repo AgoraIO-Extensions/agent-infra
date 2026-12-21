@@ -79,6 +79,7 @@ import {
 	RuntimeSkillDirectoryRequestV1Schema,
 	type RuntimeSkillDirectoryResponseV1,
 	RuntimeSkillDirectoryResponseV1Schema,
+	RuntimeSkillEvidenceNegotiationV1Schema,
 	type RuntimeSkillResourceReadRequestV1,
 	RuntimeSkillResourceReadRequestV1Schema,
 	type RuntimeSkillResourceReadResponseV1,
@@ -106,6 +107,7 @@ import {
 	runtimeNativeCommandRefusalReasonHeader,
 	runtimeOperationDigestInputV6,
 	runtimeOperationDigestV6,
+	runtimeSkillEvidenceNegotiationPath,
 	validateRuntimeBusinessBindingV4,
 	validateRuntimeBusinessBindingV5,
 	validateRuntimeBusinessBindingV6,
@@ -2207,6 +2209,33 @@ export function createWorkerRuntimeHostClientV4(
 				return failure("RUNTIME_REQUEST_INVALID", false);
 			}
 		},
+		async supportsSkillEvidence(traceId: string, signal?: AbortSignal) {
+			const { headers } = requestInit(
+				options.serviceToken,
+				traceId,
+				undefined,
+				signal,
+			);
+			const response = await interruptedDependency(
+				fetcher(new URL(runtimeSkillEvidenceNegotiationPath.slice(1), base), {
+					method: "GET",
+					headers,
+					signal,
+					redirect: "error",
+				}),
+				signal,
+			);
+			if (response.status === 404) return false;
+			if (!response.ok) return failure("RUNTIME_UNAVAILABLE", true);
+			try {
+				RuntimeSkillEvidenceNegotiationV1Schema.parse(
+					JSON.parse(await boundedResponseText(response, 1024)),
+				);
+				return true;
+			} catch {
+				return failure("RUNTIME_RESPONSE_INVALID", true);
+			}
+		},
 		async readEvents(value: RuntimeEventReadRequestV4, signal?: AbortSignal) {
 			const parsed = RuntimeEventReadRequestV4Schema.safeParse(value);
 			if (!parsed.success) return failure("RUNTIME_REQUEST_INVALID", false);
@@ -2242,7 +2271,9 @@ export function createWorkerRuntimeHostClientV4(
 				return {
 					...replay,
 					events: replay.events.map((event) =>
-						workerRuntimeEvent(event, options),
+						event.type === "skill.evidence"
+							? event
+							: workerRuntimeEvent(event, options),
 					),
 				};
 			} catch {

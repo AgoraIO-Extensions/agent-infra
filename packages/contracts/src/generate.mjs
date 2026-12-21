@@ -152,6 +152,7 @@ import {
 	RuntimeRestoreExecutionKeyTransportV5Schema,
 	RuntimeSkillDirectoryRequestV1Schema,
 	RuntimeSkillDirectoryResponseV1Schema,
+	RuntimeSkillEvidenceNegotiationV1Schema,
 	RuntimeSkillResourceReadRequestV1Schema,
 	RuntimeSkillResourceReadResponseV1Schema,
 	RuntimeStatusRequestV1Schema,
@@ -164,6 +165,7 @@ import {
 	RuntimeSupplementRequestV1Schema,
 	runtimeNativeCommandRefusalHeader,
 	runtimeNativeCommandRefusalReasonHeader,
+	runtimeSkillEvidenceNegotiationPath,
 	SessionInstanceEvidenceV1Schema,
 	SessionInstanceReadRequestV1Schema,
 	SessionVolumeUsageV1Schema,
@@ -897,6 +899,22 @@ function buildArtifacts() {
 					RuntimeOperationResponseV4Schema,
 					"application/json",
 				),
+			},
+			[runtimeSkillEvidenceNegotiationPath]: {
+				get: {
+					operationId: "readRuntimeSkillEvidenceVersion",
+					responses: {
+						200: {
+							description: "Supported Skill evidence transport version",
+							content: {
+								"application/json": {
+									schema: RuntimeSkillEvidenceNegotiationV1Schema,
+								},
+							},
+						},
+						...runtimeErrorResponses,
+					},
+				},
 			},
 			"/internal/runtime/v4/events/read": {
 				post: postOperation(

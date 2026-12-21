@@ -1,3 +1,4 @@
+import { RuntimeSkillEvidenceJournalV1Schema } from "@agent-infra/contracts/runtime";
 import type {
 	ConversationDispatchClaimDecisionV1,
 	ConversationDispatchClaimV1,
@@ -592,6 +593,38 @@ export async function claimWork(
 		if (updated.length !== 1) throw new StaleDispatchLease();
 		currentExecutionFence = nextFence;
 	}
+	// Private Skill facts advance the Runtime cursor independently of the public event sequence.
+	let committedSkillCursor = false;
+	const nativeSkill = payload.nativeCapability;
+	if (
+		acceptedNativeTerminal &&
+		nativeSkill?.capabilityKind === "skill" &&
+		execution.last_runtime_cursor
+	) {
+		const [row] = await transaction<{ skill_evidence: unknown }[]>`
+			select to_jsonb(e)->'skill_evidence' as skill_evidence
+			from platform.conversation_executions e
+			where e.conversation_id = ${conversation.id} and e.execution_id = ${execution.execution_id}
+		`;
+		const evidence = RuntimeSkillEvidenceJournalV1Schema.safeParse(
+			row?.skill_evidence,
+		);
+		if (evidence.success) {
+			const { bytes, native } = evidence.data;
+			const latest = native ?? bytes;
+			committedSkillCursor =
+				bytes.payload.fact === "bytes_verified" &&
+				bytes.executionId === execution.execution_id &&
+				(!native ||
+					(native.payload.fact === "native_accepted" &&
+						native.executionId === execution.execution_id)) &&
+				latest.cursor === execution.last_runtime_cursor &&
+				latest.payload.capabilityId === nativeSkill.capabilityId &&
+				latest.payload.directoryRevision === nativeSkill.directoryRevision &&
+				latest.payload.version === nativeSkill.capabilitySourceVersion &&
+				latest.payload.parametersDigest === nativeSkill.parametersDigest;
+		}
+	}
 	const [terminalEvent] =
 		terminal(execution.status) && execution.last_runtime_cursor
 			? await transaction<{ seen: boolean; committed: boolean }[]>`
@@ -600,7 +633,7 @@ export async function claimWork(
 				where event.conversation_id = ${conversation.id} and event.execution_id = ${execution.execution_id}
 					and event.source = 'runtime' and event.event_type = 'execution.status'
 					and event.event_payload->>'status' = ${execution.status} and event.runtime_cursor is not null
-					and (not ${acceptedNativeTerminal} or event.conversation_cursor <= (
+					and (not ${acceptedNativeTerminal} or ${committedSkillCursor} or event.conversation_cursor <= (
 						select max(committed.conversation_cursor) from platform.conversation_events committed
 						where committed.conversation_id = event.conversation_id and committed.execution_id = event.execution_id
 							and committed.source = 'runtime' and committed.runtime_cursor = ${execution.last_runtime_cursor}
@@ -615,7 +648,8 @@ export async function claimWork(
 	if (
 		acceptedNativeTerminal &&
 		execution.last_runtime_cursor &&
-		!terminalEvent?.committed
+		!terminalEvent?.committed &&
+		!committedSkillCursor
 	)
 		throw new StaleDispatchLease();
 	// #3373：墙钟恢复预算与未提交重提窗口都按数据库时钟计算，Core 只比较时长。

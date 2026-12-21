@@ -58,6 +58,8 @@ import {
 	RuntimeSupplementTransportV4Schema,
 	runtimeNativeCommandRefusalHeader,
 	runtimeNativeCommandRefusalReasonHeader,
+	runtimeSkillEvidenceNegotiationPath,
+	runtimeSkillEvidenceVersion,
 	SessionInstanceEvidenceV1Schema,
 	sessionVolumeMountPath,
 	sessionVolumePodUidHeader,
@@ -894,6 +896,10 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 		);
 		await verifyRecoveryV5(request.recoveryRequest);
 		return context.json(await options.host.restoreExecutionKeyV5(request));
+	});
+	app.get(runtimeSkillEvidenceNegotiationPath, (context) => {
+		context.header("Cache-Control", "no-store");
+		return context.json({ skillEvidenceVersion: runtimeSkillEvidenceVersion });
 	});
 	app.post("/internal/runtime/v4/events/read", async (context) => {
 		const request = await parseBody(

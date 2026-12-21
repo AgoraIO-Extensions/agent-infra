@@ -38,7 +38,7 @@ export function runtimeV4Harness(
 	extra: Partial<
 		Pick<
 			ConversationRuntimeOptionsV2,
-			"safetyEvidence" | "holdCandidateDecision"
+			"safetyEvidence" | "holdCandidateDecision" | "supportsSkillEvidence"
 		>
 	> = {},
 ) {

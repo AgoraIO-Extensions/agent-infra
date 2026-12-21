@@ -1961,6 +1961,7 @@ export class FileRuntimeStore {
 		claims: RuntimeExecutionGrantClaimsV2,
 		cursors: readonly string[],
 		now: RuntimeStoreClock = Date.now,
+		skillEvidence?: { readonly version: 1; readonly containsFact: boolean },
 	) {
 		return this.file.update(
 			(state) => {
@@ -1974,6 +1975,17 @@ export class FileRuntimeStore {
 					claims.purpose === "control",
 				);
 				const authority = assertEventAuthority(session, claims, currentNow);
+				if (
+					authority.skillEvidenceVersion !== undefined &&
+					authority.skillEvidenceVersion !== skillEvidence?.version
+				)
+					runtimeAuthorizationDenied(
+						"skill-evidence-delivery-version-mismatch",
+					);
+				// Make the incompatible stream durable before a cursor can reach the Worker.
+				// Older readers reject this authority field rather than accepting an ACK.
+				if (skillEvidence?.containsFact)
+					authority.skillEvidenceVersion = skillEvidence.version;
 				for (const cursor of cursors) {
 					if (
 						!authority.deliveredCursors.includes(cursor) &&
@@ -1991,11 +2003,27 @@ export class FileRuntimeStore {
 		);
 	}
 
+	checkSkillEvidenceConsumer(
+		claims: RuntimeExecutionGrantClaimsV2,
+		version?: 1,
+	) {
+		const session = this.checkRequestV3(claims);
+		const required =
+			session.executionAuthorities?.[claims.executionId]?.skillEvidenceVersion;
+		if (required !== undefined && required !== version)
+			runtimeAuthorizationDenied("skill-evidence-consumer-required");
+		return session;
+	}
+
 	checkAcknowledgableCursor(
 		claims: RuntimeExecutionGrantClaimsV2,
 		cursor: string,
+		skillEvidenceVersion?: 1,
 	) {
-		const session = this.checkRequestV3(claims);
+		const session = this.checkSkillEvidenceConsumer(
+			claims,
+			skillEvidenceVersion,
+		);
 		const authority = session.executionAuthorities?.[claims.executionId];
 		if (!authority) runtimeAuthorizationDenied("ack-authority-missing");
 		if (
@@ -2011,6 +2039,7 @@ export class FileRuntimeStore {
 		claims: RuntimeExecutionGrantClaimsV2,
 		cursor: string,
 		now: RuntimeStoreClock = Date.now,
+		skillEvidenceVersion?: 1,
 	) {
 		return this.file.update((state) => {
 			const currentNow = typeof now === "function" ? now() : now;
@@ -2023,6 +2052,11 @@ export class FileRuntimeStore {
 				claims.purpose === "control",
 			);
 			const authority = assertEventAuthority(session, claims, currentNow);
+			if (
+				authority.skillEvidenceVersion !== undefined &&
+				authority.skillEvidenceVersion !== skillEvidenceVersion
+			)
+				runtimeAuthorizationDenied("skill-evidence-ack-version-mismatch");
 			if (
 				authority.confirmedCursor === cursor ||
 				authority.acknowledgedCursors?.includes(cursor)
