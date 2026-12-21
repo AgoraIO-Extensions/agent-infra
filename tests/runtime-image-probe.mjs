@@ -255,7 +255,9 @@ export function workspaceWriteQualification(result, marker) {
 		return result.stdout === marker ? "available" : "unexpected-output";
 	if (
 		result.status === 1 &&
-		result.stderr?.includes("bwrap: No permissions to create new namespace")
+		/bwrap: No permissions to create (?:a )?new namespace(?:,|\r?$)/m.test(
+			result.stderr ?? "",
+		)
 	)
 		return "namespace-denied";
 	return "unexpected-exit";
