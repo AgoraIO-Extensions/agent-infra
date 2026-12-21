@@ -850,6 +850,7 @@ test("Issues are read in one request, keeping a partial answer, and claim commen
 			comments: [
 				{
 					body: claim.body,
+					id: claim.node_id,
 					author_association: "MEMBER",
 					user: { type: "User", id: 7 },
 					created_at: claim.created_at,
@@ -2646,6 +2647,49 @@ test("the open PR list reads the head's required checks and review conclusion", 
 	);
 	assert.equal(pulls[0].headSha, head);
 	assert.equal(pulls[0].crossRepository, false);
+	// Nullable integer IDs must not erase a native same-repository job URL.
+	const rerun = openPulls(() =>
+		JSON.stringify({
+			data: {
+				repository: {
+					...answer.data.repository,
+					pullRequests: {
+						nodes: [
+							node(7, {
+								commits: rollup([
+									{
+										...check("PR Gate", "FAILURE"),
+										databaseId: null,
+										detailsUrl:
+											"https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/8000000000/job/9000000000?pr=7",
+										checkSuite: {
+											workflowRun: {
+												databaseId: null,
+												runAttempt: 2,
+												workflow: { id: "W", databaseId: 998, name: "CI" },
+											},
+										},
+										completedAt: "2026-12-08T10:20:00Z",
+									},
+								]),
+							}),
+						],
+					},
+				},
+			},
+		}),
+	).pulls[0];
+	assert.deepEqual(
+		rerun.checkResults.map(({ runId, attempt, checkId, workflowId }) => [
+			runId,
+			attempt,
+			checkId,
+			workflowId,
+		]),
+		[[8000000000, 2, 9000000000, 998]],
+	);
+	assert.equal(rerun.waitSignals[0].attempt, 2);
+
 	// When the result came in (#5376): the required check runs' completion, or
 	// a finished status's creation; unknown while pending or without a time.
 	const finished = openPulls(() =>

@@ -520,7 +520,18 @@ test("the real Session journey's fixed refusal remains visible and never submits
 			if (path === "/api/v2/conversations/fixture")
 				return { status: 200, json: { sessionAvailability: "unavailable" } };
 			assert.equal(path, `/api/v2/agents/${agentId}`);
-			return { status: 200 };
+			return {
+				status: 200,
+				json: {
+					schemaVersion: 2,
+					agentId,
+					name: "fixture-agent",
+					managementStatus: "available",
+					serviceAvailability: "ready",
+					source: { kind: "standard", templateId: "codex" },
+					configuration: { owners: [{ userId }], availability: [] },
+				},
+			};
 		},
 		authenticatedHeaders: f.options.authenticatedHeaders,
 		ownedHeaders: f.options.ownedHeaders,
@@ -530,6 +541,8 @@ test("the real Session journey's fixed refusal remains visible and never submits
 	});
 	f.options.templateJourney = (templateId, input) =>
 		flow.runTemplateJourney(input.owner, {
+			agentName: "fixture-agent",
+			idempotencyKey: "fixture-application",
 			templateId,
 			relayKey: input.relayKey,
 			settings: {

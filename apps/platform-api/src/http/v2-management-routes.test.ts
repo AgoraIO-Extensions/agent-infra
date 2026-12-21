@@ -17,7 +17,12 @@ import {
 import { Hono } from "hono";
 import { describe, expect, it, vi } from "vitest";
 
+import { acceptanceCancellation } from "../../../../deploy/ack/acceptance-lifecycle.ts";
+import { createAcceptanceSessionFlow } from "../../../../deploy/ack/acceptance-session.ts";
+import { createAcceptanceTemplateAgent } from "../../../../deploy/ack/acceptance-template-agent.ts";
+import { agentApiCreationIdsV1 } from "../../../../packages/platform-core/src/agent-api-creation-ids.ts";
 import { createPlatformHealthApp } from "../app.js";
+import { allocateDeploymentApplicationIds } from "../deployment-identity.js";
 import { StaleProjectionError } from "./common.js";
 import { registerV2ManagementRoutes } from "./v2-management-routes.js";
 
@@ -130,6 +135,7 @@ const agentProjection = {
 function createApp(
 	options: {
 		administrator?: boolean;
+		allocateApplicationIds?: import("./v2-management-routes.js").ManagementRouteDependencies["allocateApplicationIds"];
 		applicationModelCandidates?: import("./v2-management-routes.js").ManagementRouteDependencies["applicationModelCandidates"];
 		identityFailure?: boolean;
 		identityValue?: unknown;
@@ -192,9 +198,12 @@ function createApp(
 	const readApiAgentProjection = options.projectionFailure
 		? vi.fn().mockRejectedValue(new Error("private API projection detail"))
 		: vi.fn().mockResolvedValue(agentProjection);
-	const allocateApplicationIds = vi
-		.fn()
-		.mockResolvedValue({ applicationId: "application-1", agentId: "agent-1" });
+	const allocateApplicationIds =
+		options.allocateApplicationIds ??
+		vi.fn().mockResolvedValue({
+			applicationId: "application-1",
+			agentId: "agent-1",
+		});
 	const revise = vi.fn().mockResolvedValue({});
 	const upgradeCustomImage = vi.fn().mockResolvedValue({});
 	const upgradeCustomManifest = vi.fn().mockResolvedValue({});
@@ -1936,6 +1945,86 @@ describe("application model candidate preview (#3146)", () => {
 		});
 		expect((await noIdentity.app.fetch(request())).status).toBe(401);
 		expect(preview).not.toHaveBeenCalled();
+	});
+	it("the acceptance session reaches real preview for every built-in template", async () => {
+		const preview = vi.fn().mockResolvedValue({ schemaVersion: 3, candidates });
+		const f = createApp({
+			applicationModelCandidates: preview,
+			allocateApplicationIds: allocateDeploymentApplicationIds,
+		});
+		const applicationIds = new Map<string, string>();
+		f.submit.mockImplementation(async (body) => {
+			// Captures the subject selected by the real application route.
+			applicationIds.set(body.source.templateId, body.agentId);
+			return {};
+		});
+		const statuses: number[] = [];
+		const context = {
+			authenticatedHeaders: () => ({}),
+			ownedHeaders: () => ({}),
+			openEvents: () => {
+				throw new Error("unexpected events");
+			},
+			async request(method, path, options) {
+				const response = await f.app.request(path, {
+					method,
+					headers: {
+						"Content-Type": "application/json",
+						...(options.headers as Record<string, string>),
+					},
+					body: JSON.stringify(options.body),
+				});
+				statuses.push(response.status);
+				return { status: response.status, json: await response.json() };
+			},
+		} satisfies Parameters<typeof createAcceptanceSessionFlow>[0];
+		const flow = createAcceptanceSessionFlow(context);
+		const rows = await Promise.all(
+			["codex", "claude", "opencode", "pi"].map((templateId) =>
+				flow.runTemplateJourney(identity, {
+					templateId,
+					relayKey: body.defaultRelayKey,
+					...createAcceptanceTemplateAgent({
+						templateId,
+						environment: "p3",
+						stamp: "20261221T080000Z",
+						ownerId: identity.userId,
+						request: context.request,
+						cancellation: acceptanceCancellation(),
+						ownedHeaders: {},
+						authenticatedHeaders: {},
+						relayKey: body.defaultRelayKey,
+					}),
+					settings: {
+						modelId: "new-model",
+						preferredModelId: "new-model",
+						reasoningLevel: "low",
+					},
+				}),
+			),
+		);
+		expect(rows.map((row) => row.stage)).toEqual(Array(4).fill("create-agent"));
+		expect(preview.mock.calls.map(([input]) => input.templateId)).toEqual([
+			"codex",
+			"claude",
+			"opencode",
+			"pi",
+		]);
+		expect(statuses.filter((status) => status === 200)).toHaveLength(4);
+		expect(f.submit).toHaveBeenCalledTimes(4);
+		for (const [previewInput, actor] of preview.mock.calls) {
+			const key =
+				"acceptance-p3-" + previewInput.templateId + "-20261221T080000Z";
+			expect(actor.userId).toBe(identity.userId);
+			expect(previewInput.agentId).toBe(
+				applicationIds.get(previewInput.templateId),
+			);
+			expect(previewInput.agentId).not.toBe(
+				agentApiCreationIdsV1({ kind: "user", id: identity.userId }, key)
+					.agentId,
+			);
+		}
+		expect(new Set(applicationIds.values()).size).toBe(4);
 	});
 	it("fails closed when the candidate dependency is absent", async () => {
 		const response = await createApp().app.fetch(request());

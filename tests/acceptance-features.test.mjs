@@ -3,6 +3,9 @@ import test from "node:test";
 import { createAcceptanceFeatures } from "../deploy/ack/acceptance-features.ts";
 import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
 import { createAcceptanceSessionFlow } from "../deploy/ack/acceptance-session.ts";
+import protocol from "../packages/contracts/artifacts/openapi/pilot-browser.v2.openapi.json" with {
+	type: "json",
+};
 
 const now = Date.parse("2026-12-20T00:00:00Z");
 const future = new Date(now + 30 * 86_400_000).toISOString();
@@ -11,7 +14,6 @@ const owner = { userId: "fixture-owner" };
 const name = "acceptance-fixture-features";
 const agentId = "feature-agent";
 const grantToken = "fixture.protected.grant";
-const bearer = "SYNTHETIC_OWNER_BEARER";
 const relay = "SYNTHETIC_RELAY_KEY_VALUE";
 const privateError = "SYNTHETIC_PRIVATE_RESPONSE_BODY";
 const packageDigest = "a".repeat(64);
@@ -96,19 +98,27 @@ function fixture({
 			const result = await intercept({ method, path, options, response });
 			if (result !== undefined) return result;
 		}
+		if (path === "/api/v2/agent-applications" && method === "GET")
+			return accepted({ items: [], nextCursor: null });
+		if (path === "/api/v2/agent-applications" && method === "POST") {
+			assert.deepEqual(options.headers, {
+				cookie: "fixture-auth",
+				origin: "https://fixture.invalid",
+				"idempotency-key": name,
+			});
+			assert.equal(body.name, name);
+			assert.equal(body.defaultRelayKey, relay);
+			assert.deepEqual([body.availability, body.coOwnerIds], [[], []]);
+			assert.equal(body.source.templateId, "codex");
+			assert.equal(body.modelConfiguration.defaultOptionId, "endpoint:model");
+			return response(201, {
+				...projection("new"),
+				status: "creating",
+				applicant: owner,
+				applicationId: "application-new",
+			});
+		}
 		if (path.startsWith("/api/v2/agents?") || path === "/api/v2/agents") {
-			if (method === "POST") {
-				assert.deepEqual(options.headers, {
-					authorization: `Bearer ${bearer}`,
-					"idempotency-key": name,
-				});
-				assert.equal(body.name, name);
-				assert.equal(body.defaultRelayKey, relay);
-				assert.deepEqual([body.availability, body.coOwnerIds], [[], []]);
-				assert.equal(body.source.templateId, "codex");
-				assert.equal(body.modelConfiguration.defaultOptionId, "endpoint:model");
-				return response(201, { agentId: "new" });
-			}
 			if (fault === "create") return accepted({ items: [], nextCursor: null });
 			if (fault === "pagination")
 				return path.includes("?")
@@ -125,7 +135,8 @@ function fixture({
 				return accepted({ items: [], nextCursor: "fixture-loop" });
 			return accepted({ items: [projection(agentId)], nextCursor: null });
 		}
-		if (path === "/api/v2/agent-applications/model-candidates")
+		if (path === "/api/v2/agent-applications/model-candidates") {
+			assert.equal(options.headers["idempotency-key"], name);
 			return accepted({
 				candidates: [
 					{
@@ -135,11 +146,19 @@ function fixture({
 					},
 				],
 			});
+		}
 		if (path === `/api/v2/agents/${agentId}` || path === "/api/v2/agents/new")
 			return details(path, options);
-		if (path.endsWith("/commands")) {
-			assert.equal(options.headers.authorization, `Bearer ${bearer}`);
-			assert.deepEqual(body, { schemaVersion: 1, command: "start" });
+		if (path.endsWith("/lifecycle")) {
+			assert.equal(options.headers.cookie, "fixture-auth");
+			assert.equal(options.headers.origin, "https://fixture.invalid");
+			assert.equal(options.headers.authorization, undefined);
+			const contract =
+				protocol.components.schemas.AgentLifecycleCommandRequestV1.oneOf[0]
+					.properties;
+			assert.equal(body.schemaVersion, contract.schemaVersion.const);
+			assert.ok(contract.command.enum.includes(body.command));
+			assert.deepEqual(body, { schemaVersion: 1, command: "restart" });
 			return response(202);
 		}
 		if (path.endsWith("/file-limits")) {
@@ -405,7 +424,7 @@ for (const [type, fault, stage, passed, writes, sends] of oldPaths) {
 		const result =
 			type === "files"
 				? await f.flow.filesJourney(agentId, owner)
-				: await f.flow.skillsJourney(agentId, owner, bearer, stamp);
+				: await f.flow.skillsJourney(agentId, owner, stamp);
 		assert.deepEqual([result.stage, result.passed], [stage, passed]);
 		assert.equal(f.writes().length, writes);
 		assert.equal(f.trace.filter((row) => row.method === "send").length, sends);
@@ -437,7 +456,7 @@ for (const fault of ["create", "stopped"]) {
 	test(`original unique Agent ${fault} path retains its ID and two mutations`, async () => {
 		const f = fixture({ fault });
 		assert.equal(
-			await f.flow.ensureFeatureAgent(owner, bearer, relay),
+			await f.flow.ensureFeatureAgent(owner, relay),
 			fault === "create" ? "new" : agentId,
 		);
 		assert.equal(f.writes().length, 2);
@@ -445,11 +464,40 @@ for (const fault of ["create", "stopped"]) {
 	});
 }
 
+test("a known feature application resumes with readback and no additional writes", async () => {
+	const application = {
+		schemaVersion: 2,
+		name,
+		agentId: "new",
+		applicationId: "application-known",
+		applicant: owner,
+		source: { kind: "standard", templateId: "codex" },
+		configuration: { owners: [owner], availability: [] },
+	};
+	const f = fixture({
+		fault: "create",
+		intercept({ method, path, response }) {
+			if (method === "GET" && path === "/api/v2/agent-applications")
+				return response(200, {
+					items: [{ ...application, status: "pending_approval" }],
+					nextCursor: null,
+				});
+			if (
+				method === "GET" &&
+				path === "/api/v2/agent-applications/application-known"
+			)
+				return response(200, { ...application, status: "creating" });
+		},
+	});
+	assert.equal(await f.flow.ensureFeatureAgent(owner, relay), "new");
+	assert.deepEqual(f.writes(), []);
+});
+
 for (const fault of ["shared", "foreign"]) {
 	test(`old client attempted two writes to the ${fault} Agent and the migrated flow sends zero`, async () => {
 		const f = fixture({ fault });
 		await assert.rejects(
-			f.flow.ensureFeatureAgent(owner, bearer, relay),
+			f.flow.ensureFeatureAgent(owner, relay),
 			/ACCEPTANCE_FEATURE_AGENT_OWNERSHIP_MISMATCH/u,
 		);
 		assert.deepEqual(f.writes(), []);
@@ -507,7 +555,7 @@ for (const type of ["files", "skills"]) {
 			const result =
 				type === "files"
 					? await f.flow.filesJourney(agentId, owner)
-					: await f.flow.skillsJourney(agentId, owner, bearer, stamp);
+					: await f.flow.skillsJourney(agentId, owner, stamp);
 			assert.deepEqual(
 				[result.stage, result.passed, result.error],
 				[type === "files" ? "conversation" : "reply", false, error],
@@ -547,7 +595,7 @@ for (const type of ["files", "skills"]) {
 		const result =
 			type === "files"
 				? await f.flow.filesJourney(agentId, owner)
-				: await f.flow.skillsJourney(agentId, owner, bearer, stamp);
+				: await f.flow.skillsJourney(agentId, owner, stamp);
 		assert.deepEqual(
 			[result.stage, result.passed, result.error],
 			["reply", false, "ACCEPTANCE_FEATURE_FAILED"],
@@ -563,7 +611,7 @@ for (const hook of ["authenticatedHeaders", "onReady"]) {
 				throw new Error(privateError);
 			},
 		});
-		await assert.rejects(f.flow.ensureFeatureAgent(owner, bearer, relay), {
+		await assert.rejects(f.flow.ensureFeatureAgent(owner, relay), {
 			message: "ACCEPTANCE_FEATURE_FAILED",
 		});
 		assert.equal(f.writes().length, hook === "authenticatedHeaders" ? 0 : 2);
@@ -581,7 +629,7 @@ test("Agent provisioning preserves cancellation while waiting for readiness", as
 			return readiness.promise;
 		},
 	});
-	const result = f.flow.ensureFeatureAgent(owner, bearer, relay);
+	const result = f.flow.ensureFeatureAgent(owner, relay);
 	await entered.promise;
 	cancellation.cancel();
 	await assert.rejects(result, (error) => error === cancellation.signal.reason);
@@ -592,10 +640,7 @@ test("Agent provisioning preserves cancellation while waiting for readiness", as
 
 test("Agent selection reads later pages and rejects ambiguity, loops and drift before any write", async () => {
 	const paged = fixture({ fault: "pagination" });
-	assert.equal(
-		await paged.flow.ensureFeatureAgent(owner, bearer, relay),
-		agentId,
-	);
+	assert.equal(await paged.flow.ensureFeatureAgent(owner, relay), agentId);
 	assert.deepEqual(
 		paged.trace.slice(0, 3).map((row) => row.path),
 		[
@@ -614,7 +659,7 @@ test("Agent selection reads later pages and rejects ambiguity, loops and drift b
 	]) {
 		const f = fixture({ fault });
 		await assert.rejects(
-			f.flow.ensureFeatureAgent(owner, bearer, relay),
+			f.flow.ensureFeatureAgent(owner, relay),
 			/ACCEPTANCE_FEATURE_AGENT_/u,
 		);
 		assert.deepEqual(f.writes(), [], fault);
@@ -671,7 +716,7 @@ test("public, misinstalled and wrong-version Skills stop before a model request"
 		["pending-sync", "sync"],
 	]) {
 		const f = fixture({ type: "skills", fault });
-		const result = await f.flow.skillsJourney(agentId, owner, bearer, stamp);
+		const result = await f.flow.skillsJourney(agentId, owner, stamp);
 		assert.deepEqual([result.stage, result.passed], [stage, false]);
 		assert.equal(
 			f.trace.some((row) => row.method === "send"),
