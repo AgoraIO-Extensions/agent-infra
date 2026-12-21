@@ -15,6 +15,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { readAcceptanceInputs } from "../deploy/ack/acceptance-inputs.ts";
 import { acceptanceCancellation } from "../deploy/ack/acceptance-lifecycle.ts";
@@ -45,6 +46,7 @@ test("compatibility assembles without a Playwright checkout or process listeners
 			},
 			cancellation,
 			cleanup: {},
+			verifyCurrent: () => {},
 		},
 		async (scope) => {
 			assert.equal(scope.state, "bound");
@@ -68,7 +70,13 @@ const image = (role) =>
 
 function employeeBrowser(
 	trace,
-	{ employee = boundOwnerId, callbackOrigin = origin, launchError, admit } = {},
+	{
+		employee = boundOwnerId,
+		callbackOrigin = origin,
+		launchError,
+		admit,
+		onSession,
+	} = {},
 ) {
 	let popup;
 	let document;
@@ -81,6 +89,7 @@ function employeeBrowser(
 				trace.push(
 					selected.pathname === "/api/v1/session" ? "session" : "owner-request",
 				);
+				if (selected.pathname === "/api/v1/session") await onSession?.();
 				return selected.pathname === "/api/v1/session"
 					? { status: 200, headers: {}, json: { user: { userId: employee } } }
 					: { status: 200, headers: {}, json: { items: [], nextCursor: null } };
@@ -154,6 +163,7 @@ async function fixture(
 		browserOptions,
 		usePackage = true,
 		targetOrigin = origin,
+		loginMode = "oidc",
 	} = {},
 ) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "acceptance-login-")));
@@ -193,10 +203,15 @@ async function fixture(
 			'module.exports = { chromium: globalThis[Symbol.for("agent-infra synthetic acceptance chromium")] };',
 		);
 	}
-	put(
+	const originFile = put(
 		join(deployment, `values-${env}.yaml`),
-		`publicOrigin: ${targetOrigin}\nplatformWeb:\n  loginMode: oidc\n`,
+		`publicOrigin: ${targetOrigin}\nplatformWeb:\n  loginMode: ${loginMode}\n`,
 	);
+	const originalOrigin = readFileSync(originFile, "utf8");
+	const verifyCurrent = async () => {
+		if (readFileSync(originFile, "utf8") !== originalOrigin)
+			throw Error("synthetic-private-selection-drift");
+	};
 	put(join(deployment, "environments", env, "template-preflight.json"), {
 		templates: { pi: { modelId: "test-model", reasoningLevel: "low" } },
 	});
@@ -236,6 +251,13 @@ async function fixture(
 			AGENT_INFRA_ACCEPTANCE_DESKTOP: desktop,
 			AGENT_INFRA_KUBECONFIG: join(root, "unused-kubeconfig"),
 			AGENT_INFRA_OWNER_USER_ID: pending ? pendingOwner : undefined,
+			AGENT_INFRA_OWNER_CREDENTIALS:
+				loginMode === "compatibility"
+					? put(join(root, "account.json"), {
+							username: "fixture",
+							password: "fixture-password",
+						})
+					: undefined,
 			GITHUB_RUN_ID: "20",
 			GITHUB_RUN_ATTEMPT: "1",
 		},
@@ -246,6 +268,7 @@ async function fixture(
 		worktree,
 		web,
 		trace,
+		originFile,
 		options: {
 			target: {
 				deploymentRoot: deployment,
@@ -256,9 +279,225 @@ async function fixture(
 			input,
 			cancellation,
 			cleanup,
+			verifyCurrent,
 		},
 	};
 }
+
+function changeOrigin(fixture) {
+	writeFileSync(fixture.originFile, "publicOrigin: https://changed.invalid\n");
+}
+
+async function compatibilityServer(t, respond) {
+	const root = realpathSync(
+		mkdtempSync(join(tmpdir(), "acceptance-login-compat-tls-")),
+	);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const key = join(root, "key.pem");
+	const cert = join(root, "cert.pem");
+	execFileSync(
+		"openssl",
+		[
+			"req",
+			"-x509",
+			"-newkey",
+			"rsa:2048",
+			"-nodes",
+			"-days",
+			"1",
+			"-subj",
+			"/CN=localhost",
+			"-addext",
+			"subjectAltName=IP:127.0.0.1",
+			"-keyout",
+			key,
+			"-out",
+			cert,
+		],
+		{ stdio: "ignore" },
+	);
+	const trust = getCACertificates("default");
+	setDefaultCACertificates([...trust, readFileSync(cert, "utf8")]);
+	t.after(() => setDefaultCACertificates(trust));
+	const server = createServer(
+		{ key: readFileSync(key), cert: readFileSync(cert) },
+		respond,
+	);
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	t.after(async () => {
+		server.closeAllConnections();
+		await new Promise((resolve) => server.close(resolve));
+	});
+	return `https://127.0.0.1:${server.address().port}`;
+}
+
+for (const [name, stopAgents, drift] of [
+	["ordinary unchanged", false],
+	["stop unchanged", true],
+	["ordinary at Session", false, "/api/v1/session"],
+	["stop at Session", true, "/api/v1/session"],
+	["ordinary before Session", false, "/auth/login"],
+]) {
+	test(`compatibility Owner output stays bound to the verified source (${name})`, async (t) => {
+		const requests = [];
+		let f;
+		const targetOrigin = await compatibilityServer(t, (req, res) => {
+			requests.push([req.method, req.url]);
+			if (req.url === drift) changeOrigin(f);
+			if (req.url === "/auth/login") {
+				assert.equal(req.headers.origin, targetOrigin);
+				return res
+					.writeHead(204, {
+						"set-cookie":
+							"__Host-platform-session=synthetic; Secure; HttpOnly; Path=/",
+					})
+					.end();
+			}
+			assert.equal(req.headers.cookie, "__Host-platform-session=synthetic");
+			return res
+				.writeHead(200, { "content-type": "application/json" })
+				.end(
+					JSON.stringify(
+						req.url === "/api/v1/session"
+							? { user: { userId: boundOwnerId } }
+							: { items: [], nextCursor: null },
+					),
+				);
+		});
+		f = await fixture(t, {
+			targetOrigin,
+			loginMode: "compatibility",
+			flags: stopAgents ? ["--stop-agents"] : [],
+		});
+		const identity = join(
+			f.options.target.deploymentRoot,
+			".secrets/p1/config/api/deployment-identities.json",
+		);
+		const original = readFileSync(identity, "utf8");
+		const deliver = [];
+		const use = () =>
+			withAcceptanceLogin(f.options, async (scope) => {
+				assert.equal(scope.state, "bound");
+				const { user } = await scope.loginOwner(f.options.cancellation);
+				deliver.push(user.userId);
+				await scope.request("GET", "/api/v1/agents", {
+					headers: scope.authenticatedHeaders(user),
+				});
+			});
+		if (drift)
+			await assert.rejects(use, { message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED" });
+		else await use();
+		assert.deepEqual(requests, [
+			["POST", "/auth/login"],
+			...(drift === "/auth/login" ? [] : [["GET", "/api/v1/session"]]),
+			...(!drift ? [["GET", "/api/v1/agents"]] : []),
+		]);
+		assert.deepEqual(deliver, drift ? [] : [boundOwnerId]);
+		assert.equal(readFileSync(identity, "utf8"), original);
+	});
+}
+
+for (const pending of [false, true]) {
+	test(`OIDC ${pending ? "pending" : "bound"} Owner stays private after a source change during Session`, async (t) => {
+		let f;
+		f = await fixture(t, {
+			pending,
+			browserOptions: {
+				employee: pending ? pendingOwner : boundOwnerId,
+				onSession: () => changeOrigin(f),
+			},
+		});
+		const delivered = [];
+		await assert.rejects(
+			withAcceptanceLogin(f.options, async (scope) => {
+				const employee =
+					scope.state === "pending-bind"
+						? await scope.verifyOwner()
+						: (await scope.loginOwner(f.options.cancellation)).user;
+				delivered.push(employee.userId);
+			}),
+			{ message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED" },
+		);
+		assert.deepEqual(delivered, []);
+		assert.deepEqual(f.trace, [
+			"launch",
+			"context",
+			"navigation",
+			"session",
+			"browser-closed",
+		]);
+	});
+}
+
+test("a site change during browser launch prevents navigation", async (t) => {
+	let f;
+	f = await fixture(t, { browserOptions: { admit: () => changeOrigin(f) } });
+	await assert.rejects(
+		withAcceptanceLogin(f.options, (scope) =>
+			scope.loginOwner(f.options.cancellation),
+		),
+		{
+			message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED",
+		},
+	);
+	assert.equal(f.trace.includes("navigation"), false);
+	assert.equal(f.trace.includes("session"), false);
+	assert.equal(f.trace.filter((step) => step === "browser-closed").length, 1);
+});
+
+test("cancelled source verification has priority and never starts login", async (t) => {
+	const f = await fixture(t);
+	f.options.verifyCurrent = async () => {
+		await Promise.resolve();
+		f.options.cancellation.cancel();
+		throw Error("synthetic-private-selection-drift");
+	};
+	await assert.rejects(
+		withAcceptanceLogin(f.options, () => assert.fail("unexpected login")),
+		{
+			message: "ACCEPTANCE_CANCELLED",
+		},
+	);
+	assert.deepEqual(f.trace, []);
+});
+
+test("uses the synchronously selected target even when caller objects change during verification", async (t) => {
+	const f = await fixture(t);
+	const original = f.options.verifyCurrent;
+	f.options.verifyCurrent = async () => {
+		await original();
+		f.options.target.origin = "https://other.invalid";
+		f.options.target.appWorktree = "/synthetic-decoy";
+		f.options.input.selection.origin = f.options.target.origin;
+		f.options.input.login.expectedUserId = "synthetic-other-owner";
+	};
+	await withAcceptanceLogin(f.options, async (scope) => {
+		assert.equal(
+			(await scope.loginOwner(f.options.cancellation)).user.userId,
+			boundOwnerId,
+		);
+	});
+	assert.deepEqual(f.trace, [
+		"launch",
+		"context",
+		"navigation",
+		"session",
+		"browser-closed",
+	]);
+});
+
+test("missing source verification is refused before handing off an Owner scope", async (t) => {
+	const f = await fixture(t);
+	delete f.options.verifyCurrent;
+	await assert.rejects(
+		withAcceptanceLogin(f.options, () => assert.fail("unexpected login")),
+		{
+			message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED",
+		},
+	);
+	assert.deepEqual(f.trace, []);
+});
 
 for (const env of ["p1", "p2", "p3", "p4", "p5", "prod"]) {
 	test(
@@ -593,6 +832,41 @@ test("only the selected production run can assemble the actual hosted desktop", 
 	assert.deepEqual(f.options.cleanup, {});
 });
 
+test("hosted source drift during Session closes the desktop without delivering Owner", async (t) => {
+	let f;
+	f = await fixture(t, {
+		env: "prod",
+		desktop: "hosted",
+		browserOptions: { onSession: () => changeOrigin(f) },
+	});
+	const read = fakeKubectl(t, f.root);
+	const before = ["SIGINT", "SIGTERM"].map((signal) =>
+		process.listeners(signal),
+	);
+	await assert.rejects(
+		withAcceptanceLogin(f.options, (scope) =>
+			scope.loginOwner(f.options.cancellation),
+		),
+		{
+			message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED",
+		},
+	);
+	assert.deepEqual(f.trace, [
+		"connect",
+		"context",
+		"navigation",
+		"session",
+		"browser-closed",
+	]);
+	assert.deepEqual(read().slice(-2), ["forward-closed", "delete-owned"]);
+	assert.equal(read().filter((step) => step === "delete-owned").length, 1);
+	assert.equal(read().includes("close-viewer"), false);
+	assert.deepEqual(
+		["SIGINT", "SIGTERM"].map((signal) => process.listeners(signal)),
+		before,
+	);
+});
+
 test("hosted SIGINT and SIGTERM wait for a late connection, close once and remove only this run's listeners", async (t) => {
 	for (const signal of ["SIGINT", "SIGTERM"]) {
 		await t.test(signal, { timeout: 15_000 }, async (t) => {
@@ -666,10 +940,7 @@ test("hosted desktop cleanup failure preserves the first business failure and re
 
 // biome-ignore lint/suspicious/noUndeclaredEnvVars: opt-in direct Chromium test shared with the OIDC transport suite.
 const realBrowser = process.env.AGENT_INFRA_TEST_REAL_OIDC_BROWSER === "1";
-test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
-	skip: !realBrowser,
-	timeout: 25_000,
-}, async (t) => {
+async function verifyChromiumOwner(t, variant) {
 	const local = mkdtempSync(join(tmpdir(), "acceptance-login-tls-"));
 	const key = join(local, "key.pem");
 	const cert = join(local, "cert.pem");
@@ -696,6 +967,10 @@ test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
 		{ stdio: "ignore" },
 	);
 	const requests = [];
+	const drift = variant !== "verified";
+	const pending = variant === "changed pending";
+	const expectedOwner = pending ? pendingOwner : boundOwnerId;
+	let f;
 	const cookie = "__Host-platform-session=synthetic; Secure; HttpOnly; Path=/";
 	const server = createServer(
 		{ key: readFileSync(key), cert: readFileSync(cert) },
@@ -712,11 +987,12 @@ test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
 					.end("<!doctype html>");
 			const signedIn =
 				req.headers.cookie === "__Host-platform-session=synthetic";
+			if (drift && signedIn && req.url === "/api/v1/session") changeOrigin(f);
 			return res
 				.writeHead(signedIn && req.url === "/api/v1/session" ? 200 : 403, {
 					"content-type": "application/json",
 				})
-				.end(JSON.stringify({ user: { userId: boundOwnerId } }));
+				.end(JSON.stringify({ user: { userId: expectedOwner } }));
 		},
 	);
 	server.listen(0, "127.0.0.1");
@@ -725,7 +1001,8 @@ test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
 		server.closeAllConnections();
 		await new Promise((resolve) => server.close(resolve));
 	});
-	const f = await fixture(t, {
+	f = await fixture(t, {
+		pending,
 		targetOrigin: `https://127.0.0.1:${server.address().port}`,
 	});
 	const require = createRequire(
@@ -733,6 +1010,8 @@ test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
 	);
 	const { chromium } = require("@playwright/test");
 	let closing = 0;
+	let nativeContext;
+	let nativeNewPage;
 	globalThis[packageBridge] = {
 		async launch(options) {
 			const browser = await chromium.launch({
@@ -744,8 +1023,14 @@ test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
 				],
 			});
 			return {
-				newContext: (input) =>
-					browser.newContext({ ...input, ignoreHTTPSErrors: true }),
+				async newContext(input) {
+					nativeContext = await browser.newContext({
+						...input,
+						ignoreHTTPSErrors: true,
+					});
+					nativeNewPage = nativeContext.newPage;
+					return nativeContext;
+				},
 				async close() {
 					await browser.close();
 					closing++;
@@ -753,16 +1038,52 @@ test("selected App login acquires a real Chromium Owner from isolated HTTPS", {
 			};
 		},
 	};
-	await withAcceptanceLogin(f.options, async (scope) => {
-		const login = await scope.loginOwner(f.options.cancellation);
-		assert.equal(login.mode, "oidc");
-		assert.equal(login.user.userId, boundOwnerId);
-		assert.equal(closing, 0);
-	});
+	const delivered = [];
+	const use = () =>
+		withAcceptanceLogin(f.options, async (scope) => {
+			const employee =
+				scope.state === "pending-bind"
+					? await scope.verifyOwner()
+					: (await scope.loginOwner(f.options.cancellation)).user;
+			delivered.push(employee.userId);
+			assert.equal(closing, 0);
+			assert.equal(employee.context, nativeContext);
+			assert.equal(employee.context.newPage, nativeNewPage);
+			assert.equal(typeof employee.requestPage.route, "function");
+			const page = await employee.context.newPage();
+			try {
+				await page.route("**/*", (route) => route.abort());
+				await page.setContent("<button>Continue</button>");
+				assert.equal(
+					await page.getByRole("button", { name: "Continue" }).count(),
+					1,
+				);
+				const network = await employee.context.newCDPSession(page);
+				await network.send("Runtime.enable");
+				await network.detach();
+			} finally {
+				await page.close();
+			}
+		});
+	if (drift)
+		await assert.rejects(use, { message: "ACCEPTANCE_LOGIN_SOURCE_CHANGED" });
+	else await use();
+	assert.deepEqual(delivered, drift ? [] : [expectedOwner]);
 	assert.equal(closing, 1);
 	assert.deepEqual(requests, [
 		["GET", "/auth/oidc/login"],
 		["GET", "/"],
 		["GET", "/api/v1/session"],
 	]);
-});
+}
+
+for (const variant of ["verified", "changed bound", "changed pending"]) {
+	test(
+		`selected App login checks the real Chromium Owner on isolated HTTPS (${variant})`,
+		{
+			skip: !realBrowser,
+			timeout: 25_000,
+		},
+		(t) => verifyChromiumOwner(t, variant),
+	);
+}
