@@ -456,6 +456,15 @@ function readScopeDeclaration(declaration, gap) {
 		: [gap];
 }
 
+function inFlightRow(row, slot) {
+	return (
+		managed(row) &&
+		!archived(row) &&
+		row.slot === slot &&
+		row.result === "in-flight"
+	);
+}
+
 function readSlotGaps(summary, slot, evidenceDir, rows) {
 	const sections = summarySections(summary, slot);
 	if (!sections.length) return [];
@@ -464,11 +473,9 @@ function readSlotGaps(summary, slot, evidenceDir, rows) {
 		rows
 			.filter(
 				(row) =>
-					managed(row) &&
-					!archived(row) &&
-					row.slot === slot &&
-					row.result === "in-flight" &&
+					inFlightRow(row, slot) &&
 					(filled(row.selection?.requestId) ||
+						row.verificationDispatched === true ||
 						(row.selection === null && row.verificationDispatched === false)),
 			)
 			.map(keyOf),
@@ -493,6 +500,7 @@ function readSlotRequests(directory) {
 	const receipts = new Map();
 	const residuals = new Map();
 	const gaps = [];
+	const dispatchedRows = [];
 	const confirmedScopes = new Set();
 	const append = (map, key, value) => {
 		if (!map.has(key)) map.set(key, []);
@@ -517,7 +525,7 @@ function readSlotRequests(directory) {
 		const summary = readText(join(directory, entry.name, "summary.md"), "");
 		const slotGaps = readSlotGaps(summary, slot, evidenceDir, rows);
 		gaps.push(...slotGaps);
-		for (const row of rows) {
+		for (const [position, row] of rows.entries()) {
 			if (row?.recordType === requestRecordType) {
 				const request = row.request;
 				if (
@@ -572,6 +580,28 @@ function readSlotRequests(directory) {
 					partial: true,
 					sent: row.verificationDispatched === true,
 				});
+			} else if (
+				inFlightRow(row, slot) &&
+				row.verificationDispatched === true
+			) {
+				const { issue, environment, ac } = row;
+				dispatchedRows.push({
+					issue,
+					environment,
+					acs: [ac],
+					slot,
+					evidenceDir,
+					reason: "Dispatched original slot result has no reservation ID",
+					// Recovery appends the original result after the unresolved row.
+					recovered: rows
+						.slice(position + 1)
+						.filter(
+							(result) =>
+								result?.recordType === recoveredRecordType &&
+								result.slot === slot &&
+								keyOf(result) === keyOf(row),
+						),
+				});
 			}
 		}
 	}
@@ -603,7 +633,11 @@ function readSlotRequests(directory) {
 		);
 		receipts.set(id, [...mirrors, ...uncovered]);
 	}
-	return { receipts, gaps: gaps.filter((gap) => !confirmedScopes.has(gap)) };
+	return {
+		receipts,
+		gaps: gaps.filter((gap) => !confirmedScopes.has(gap)),
+		dispatchedRows,
+	};
 }
 
 function requestHold(request, extras = {}) {
@@ -650,14 +684,67 @@ function originalDayReceipt(copies) {
 	);
 }
 
-function unresolvedSlotGaps(days, { receipts, gaps }) {
-	return gaps.filter((gap) => {
+function coversDispatchedRow(request, row) {
+	return (
+		request?.slot === row.slot &&
+		request.evidenceDir === row.evidenceDir &&
+		request.issue === row.issue &&
+		request.environment === row.environment &&
+		Array.isArray(request.acs) &&
+		request.acs.includes(row.acs[0])
+	);
+}
+
+function completedDispatchedRow(request, row) {
+	if (
+		request.state !== "completed" ||
+		!hasTerminalProof(request) ||
+		!reportMatches(request, request.outcomes)
+	)
+		return false;
+	const ac = row.acs[0];
+	const outcome = request.outcomes.find((result) => result.ac === ac);
+	return row.recovered.some(
+		(result) =>
+			result.selection?.requestId === request.id &&
+			result.selection.id === `${request.id}/${request.receipt}/${ac}` &&
+			result.selection.signature === request.signatures?.[ac] &&
+			result.result === outcome.result &&
+			result.evidenceSource === outcome.evidenceSource &&
+			(result.validUntil ?? null) === (outcome.validUntil ?? null) &&
+			fingerprint(deploymentFacts(result)) ===
+				fingerprint(deploymentFacts(request)),
+	);
+}
+
+function unresolvedSlotGaps(days, { receipts, gaps, dispatchedRows }) {
+	const unaccounted = gaps.filter((gap) => {
 		if (!gap.id) return true;
 		const original = days.get(dateOf(gap.slot))?.activeVerifications?.[gap.id];
 		return ![original, ...(receipts.get(gap.id) ?? [])].some((request) =>
 			accountsForGap(request, gap),
 		);
 	});
+	const slotRequests = [...receipts.values()].flat();
+	for (const row of dispatchedRows) {
+		const original = Object.values(
+			days.get(dateOf(row.slot))?.activeVerifications ?? {},
+		);
+		const accounted = [...original, ...slotRequests].some(
+			(request) =>
+				coversDispatchedRow(request, row) &&
+				request.reservationVersion === 1 &&
+				filled(request.id) &&
+				(active.includes(request.state) ||
+					completedDispatchedRow(request, row)),
+		);
+		if (
+			!accounted &&
+			!unaccounted.some((gap) => gap.id && coversDispatchedRow(gap, row))
+		)
+			unaccounted.push(row);
+	}
+	return unaccounted;
 }
 
 function accountsForGap(request, gap) {
@@ -1486,7 +1573,7 @@ function select(root, directory, days, slotRequests, slot, snapshot, gaps) {
 		filled(snapshot.evidenceDir) &&
 		relative(root, resolve(root, snapshot.evidenceDir));
 	const unreadable = gaps.some(
-		(gap) => !gap.id || gap.evidenceDir === currentDirectory,
+		(gap) => !gap.acs || gap.evidenceDir === currentDirectory,
 	);
 	if (snapshot.complete !== true || staleSnapshot || unreadable) {
 		const previousDay = selection.recoveredOnly

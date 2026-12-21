@@ -2072,7 +2072,7 @@ test("complete same-slot copies retain their original summary reference during r
 	assert.deepEqual(later.dispatch, []);
 });
 
-test("a dispatched legacy slot row cannot account for an in-flight count without a request ID", (t) => {
+function dispatchWithChangedRequirement(t) {
 	const { invoke, read, readText, write, remove } = fixture(t);
 	const item = ac(110, 1, "p1");
 	const [original] = invoke(
@@ -2098,24 +2098,161 @@ test("a dispatched legacy slot row cannot account for an in-flight count without
 	assert.equal(row.result, "in-flight");
 	assert.equal(row.selection, null);
 	assert.equal(row.verificationDispatched, true);
-	write(results, [row]);
-	const summary = `${original.evidenceDir}/summary.md`;
-	write(
-		summary,
-		readText(summary)
-			.split("\n")
-			.filter((line) => !line.startsWith("<!-- daily-ac-reservations: "))
-			.join("\n"),
-	);
+	return {
+		invoke,
+		read,
+		readText,
+		write,
+		remove,
+		original,
+		changed,
+		row,
+		results,
+	};
+}
+
+test("a dispatched slot row missing its request ID holds only its original AC", async (t) => {
+	for (const [name, content] of [
+		["no summary", ""],
+		["unrelated summary", "- notes from another request\n"],
+		[
+			"bare start and count",
+			"<!-- daily-ac-results:2026-01-02-10 -->\n- in-flight — 1\n",
+		],
+		[
+			"bare count and end",
+			"- in-flight — 1\n<!-- daily-ac-results:2026-01-02-10 -->\n",
+		],
+		[
+			"generated legacy count",
+			"<!-- daily-ac-results:2026-01-02-10 -->\nDaily 现场 AC 见 [all-results.json](all-results.json)。\n- in-flight — 1\n",
+		],
+	]) {
+		await t.test(name, (t) => {
+			const { invoke, read, write, remove, original, changed, row, results } =
+				dispatchWithChangedRequirement(t);
+			const originalRows = read(results);
+			const summary = `${original.evidenceDir}/summary.md`;
+			write(summary, content);
+			write(results, [row]);
+			remove("daily/orca/2026-01-02.json");
+			const side = ac(110, 2, "p1");
+			const guarded = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", [changed, side]),
+			);
+			assert.deepEqual(
+				guarded.dispatch.flatMap(({ acs }) => acs),
+				[2],
+			);
+			assert.equal(guarded.holds.length, 1);
+			assert.equal(guarded.holds[0].evidenceDir, original.evidenceDir);
+			assert.deepEqual(guarded.holds[0].acs, [1]);
+			write(summary, "");
+			write(results, originalRows);
+			invoke("record", original.id, {
+				...report(original),
+				reconcile: true,
+				reservation: original,
+			});
+			const next = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", [changed]),
+			);
+			assert.equal(next.dispatch.length, 1);
+			assert.ok(
+				!next.holds.some(
+					(hold) => hold.issue === changed.issue && hold.acs?.includes(1),
+				),
+			);
+		});
+	}
+});
+
+test("accepted and completed original requests explain a dispatched row without an ID", async (t) => {
+	for (const keepDay of [true, false]) {
+		await t.test(keepDay ? "day and slot" : "slot alone", (t) => {
+			const { invoke, read, remove, original, changed, results } =
+				dispatchWithChangedRequirement(t);
+			const side = ac(110, 2, "p1");
+			const guarded = invoke(
+				"select",
+				"2026-01-02-11",
+				snapshot("2026-01-02T03:05:00Z", [changed, side]),
+			);
+			assert.deepEqual(
+				guarded.dispatch.flatMap(({ acs }) => acs),
+				[2],
+			);
+			assert.deepEqual(
+				guarded.holds.map(({ key }) => key),
+				[original.id],
+			);
+			invoke("record", original.id, {
+				...report(original),
+				reconcile: true,
+				reservation: original,
+			});
+			assert.ok(
+				read(results).some(
+					(row) => row.recordType === "daily-verifier-recovered-result",
+				),
+			);
+			if (!keepDay) remove("daily/orca/2026-01-02.json");
+			const next = invoke(
+				"select",
+				"2026-01-02-12",
+				snapshot("2026-01-02T04:05:00Z", [changed]),
+			);
+			assert.equal(next.dispatch.length, 1);
+			assert.ok(
+				!next.holds.some(
+					(hold) => hold.issue === changed.issue && hold.acs?.includes(1),
+				),
+			);
+		});
+	}
+});
+
+test("a recovered result with a different scope cannot release a dispatched row missing its ID", (t) => {
+	const { invoke, read, write, remove, original, changed, results } =
+		dispatchWithChangedRequirement(t);
+	invoke("record", original.id, {
+		...report(original),
+		reconcile: true,
+		reservation: original,
+	});
+	const rows = read(results);
+	for (const row of rows) {
+		if (row.request?.id === original.id) row.request.issue += 1;
+		if (row.recordType === "daily-verifier-recovered-result") row.issue += 1;
+	}
+	write(results, rows);
 	remove("daily/orca/2026-01-02.json");
-	const guarded = invoke(
+	const next = invoke(
 		"select",
 		"2026-01-02-11",
 		snapshot("2026-01-02T03:05:00Z", [changed]),
 	);
-	assert.equal(guarded.status, "incomplete");
-	assert.deepEqual(guarded.dispatch, []);
-	assert.equal(guarded.holds[0].evidenceDir, original.evidenceDir);
+	assert.deepEqual(next.dispatch, []);
+	assert.deepEqual(next.holds[0].acs, [1]);
+});
+
+test("a display-only row without a request ID does not create a dispatch hold", (t) => {
+	const { invoke, write, remove, original, changed, row, results } =
+		dispatchWithChangedRequirement(t);
+	remove("daily/orca/2026-01-02.json");
+	write(`${original.evidenceDir}/summary.md`, "");
+	write(results, [{ ...row, verificationDispatched: false }]);
+	const next = invoke(
+		"select",
+		"2026-01-02-11",
+		snapshot("2026-01-02T03:05:00Z", [changed]),
+	);
+	assert.deepEqual(next.holds, []);
+	assert.equal(next.dispatch.length, 1);
 });
 
 test("damaged generated summary boundaries preserve readable reservation scope or leave it unknown", async (t) => {
