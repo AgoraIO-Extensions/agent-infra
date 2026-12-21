@@ -307,6 +307,14 @@ Release Queue 使用 GitHub Actions concurrency。生产 `deploy`、`rollback`�
   `pr-gates.yml`、`pr-gate-refresh.yml`、`auto-merge.yml`、`ci-waiver.yml` 和 `pr-agent-review.yml` 显式允许
   `pull_request_target`、`pull_request_review`、`pull_request_review_comment` 与 `issue_comment`。
   新增、改名或删除使用这些事件的 workflow 时，同步更新该策略，并用 hosted 运行验证。
+- [§7.3](#73-automated-pr-review) 的无凭据容器检查只在验证期间为
+  `.github/workflows/pr-agent-review.yml` 增加 `workflow_dispatch`。先为该精确路径启用独立的仓库级事件策略，
+  只允许 `pull_request_target`、`issue_comment` 和 `workflow_dispatch`。回读路径、活动状态和允许事件后，
+  再将该路径从共用策略移出，保持其他工作流的事件限制。
+  组织评审组继续限制工作流路径和 main，工作流沿用 §7.3 的受保护 main、真人、验证模式、空权限、无凭据和固定摘要要求。
+  在 GitHub Actions 回读实际运行的工作流路径、ref、事件与 job，核对允许样本确实由指定组执行、拒绝样本未进入该组。
+  允许样本以实际 job 执行回执为准，启动前被拒绝时保留原生失败回执。
+  验证结束或异常时恢复原开关和事件策略并回读。先将该路径恢复到共用策略并确认生效，再撤除独立策略。
 - Actions 固定完整 commit SHA，Docker Action 固定 image digest；凭证只传给必要步骤。
 - Secret 不写入日志、Summary、评论或 Artifact；产品和生产凭证不进入开发自动化。例外只有
   [§10.3](#103-生产部署执行器) 的集群内部署执行器、
