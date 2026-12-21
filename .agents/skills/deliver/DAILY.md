@@ -131,7 +131,8 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 用对应编号执行 `record`，在同一份原始回执输入中加 `"reconcile":true`。
 对账确认完成时须提交原预留的全部逐项结果，入口把无法直接回填的证据附在原请求上并单独存档。
 仅剩部分时段行或多份预留存在歧义时，从原派单回读完整预留对象，在回执输入中附原 `reservation`。
-只有原受理证据明确证明该编号从未启动时，才可用同一编号和未启动证明解除残存预留。
+对账核对日记录、所有时段预留和残存逐项行的编号、范围及预留时间。确认后的对账只覆盖本次核实的副本，
+仍有冲突的范围保持待核。副本变更后重新核实。只有原受理证据明确证明该编号从未启动时，才可解除残存预留。
 
 旧在途对象保留原字段。对 `holds` 中来自 `activeVerifications`、`unconfirmedRequestsToday` 或
 `priorUnconfirmedRequestsToday` 的旧项，先核对原请求和副作用。完成对账之后用 `reconcile` 交
@@ -139,5 +140,5 @@ node scripts/dev-agents/daily-acceptance.mjs reconcile 2026-01-02 "$legacy_proof
 或有未启动证据的 `not-started`。生产 accept 的原受理未知防护继续对生产生效，p1 单独按自身证据判断。
 入口读取或写入报错时按原日记录和时段文件核对。旧对账只约束当时核实的请求；同一位置出现变化后重新对账。
 快照不全时入口返回 `incomplete`，保留已知及新发现的未知待办，直至取得完整清单。
-入口按日记录核对原时段的结论、部署身份和证据来源。旧格式、缺失或变动的原证据需要重新核对。沿用项在逐项结果中有 `reusedFrom`、原 `evidenceSource`、
+入口按日记录核对原时段的结论、部署身份和证据来源。新请求待核期间保留原结论，但暂停沿用。旧格式、缺失或变动的原证据需要重新核对。沿用项在逐项结果中有 `reusedFrom`、原 `evidenceSource`、
 `verifiedThisWake:false` 和 `verificationDispatched:false`，汇总单列。移除项从当前清单及本时段统计移出，保留历史时段供对账。

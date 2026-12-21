@@ -120,6 +120,9 @@ function marker(slot) {
 
 const requestRecordType = "daily-verifier-reservation";
 const recoveredRecordType = "daily-verifier-recovered-result";
+const retainedRecordType = "daily-verifier-retained-result";
+const archived = (row) =>
+	[recoveredRecordType, retainedRecordType].includes(row?.recordType);
 const closed = (state) => ["completed", "not-started"].includes(state);
 const hasTerminalProof = (request) =>
 	closed(request.state) &&
@@ -155,7 +158,7 @@ function saveSlot(
 	const next = new Map(rows.map((row) => [keyOf(row), row]));
 	const prior = new Map(
 		files.rows
-			.filter((row) => managed(row) && row.recordType !== recoveredRecordType)
+			.filter((row) => managed(row) && !archived(row))
 			.map((row) => [keyOf(row), row]),
 	);
 	const output = files.rows.filter(
@@ -165,10 +168,27 @@ function saveSlot(
 				updatedReservations.has(row.request?.id)
 			) &&
 			(!managed(row) ||
-				row.recordType === recoveredRecordType ||
+				archived(row) ||
 				(!replaceInventory && !next.has(keyOf(row)))) &&
 			!updatedRecovered.has(row?.selection?.id),
 	);
+	const retained = new Set(
+		output.filter(archived).map((row) => row.selection?.id),
+	);
+	for (const row of prior.values()) {
+		const id = row.selection?.id;
+		const replacement = next.get(keyOf(row));
+		if (
+			(!replacement && !replaceInventory) ||
+			!filled(id) ||
+			!filled(row.evidenceSource) ||
+			retained.has(id) ||
+			replacement?.selection?.id === id
+		)
+			continue;
+		retained.add(id);
+		output.push({ ...row, recordType: retainedRecordType });
+	}
 	for (const row of next.values()) {
 		output.push({ ...prior.get(keyOf(row)), ...row });
 	}
@@ -180,9 +200,7 @@ function saveSlot(
 	);
 	output.push(...recovered);
 	const counts = {};
-	for (const row of output.filter(
-		(row) => managed(row) && row.recordType !== recoveredRecordType,
-	)) {
+	for (const row of output.filter((row) => managed(row) && !archived(row))) {
 		const status = row.reusedFrom ? "reused" : row.result;
 		counts[status] = (counts[status] ?? 0) + 1;
 	}
@@ -262,6 +280,35 @@ function requestIdentity(request) {
 	});
 }
 
+function coversRequestScope(original, copy) {
+	return (
+		original.id === copy.id &&
+		original.issue === copy.issue &&
+		original.environment === copy.environment &&
+		copy.acs.every((ac) => original.acs.includes(ac)) &&
+		(Number.isFinite(original.observedAt) && Number.isFinite(copy.observedAt)
+			? original.observedAt === copy.observedAt
+			: original.slot === copy.slot)
+	);
+}
+
+function reservationSubset(residual, complete) {
+	const { acs } = residual;
+	const subset = {
+		...complete,
+		observedAt:
+			residual.observedAt === undefined ? undefined : complete.observedAt,
+		acs,
+		signatures: Object.fromEntries(
+			acs.map((ac) => [ac, complete.signatures?.[ac]]),
+		),
+	};
+	return (
+		coversRequestScope(complete, residual) &&
+		requestIdentity(residual) === requestIdentity(subset)
+	);
+}
+
 function readSlotRequests(directory) {
 	const receipts = new Map();
 	const residuals = new Map();
@@ -322,7 +369,7 @@ function readSlotRequests(directory) {
 		}
 	}
 	for (const [id, rows] of residuals) {
-		if (receipts.has(id)) continue;
+		const mirrors = receipts.get(id) ?? [];
 		const scopes = new Map();
 		for (const row of rows) {
 			const key = fingerprint({
@@ -330,6 +377,7 @@ function readSlotRequests(directory) {
 				environment: row.environment,
 				slot: row.slot,
 				evidenceDir: row.evidenceDir,
+				observedAt: row.observedAt,
 				...deploymentFacts(row),
 			});
 			const scope = scopes.get(key);
@@ -343,7 +391,10 @@ function readSlotRequests(directory) {
 				scope.sent ||= row.sent;
 			}
 		}
-		receipts.set(id, [...scopes.values()]);
+		const uncovered = [...scopes.values()].filter(
+			(scope) => !mirrors.some((copy) => reservationSubset(scope, copy)),
+		);
+		receipts.set(id, [...mirrors, ...uncovered]);
 	}
 	return receipts;
 }
@@ -366,27 +417,43 @@ function requestHold(request, extras = {}) {
 	};
 }
 
+function unsettledCopies(original, copies) {
+	const settled = hasTerminalProof(original ?? {})
+		? new Set(original.terminalProof.copies ?? [])
+		: new Set();
+	return copies.filter((copy) => !settled.has(fingerprint(copy)));
+}
+
 function slotHolds(days, requests) {
-	return [...requests.values()].flatMap((copies) =>
-		copies.flatMap((request) => {
-			const original = days.get(dateOf(request.slot))?.activeVerifications?.[
-				request.id
-			];
+	const originals = new Map(
+		[...days.values()].flatMap(({ activeVerifications = {} }) =>
+			Object.entries(activeVerifications).filter(
+				([, request]) => request?.reservationVersion === 1,
+			),
+		),
+	);
+	return [...requests].flatMap(([id, copies]) => {
+		const original = originals.get(id);
+		const outstanding = unsettledCopies(original, copies);
+		return outstanding.flatMap((request) => {
 			const conflict =
 				requestConflict(original, request) ||
-				copies.some(
+				outstanding.some(
 					(other) => requestIdentity(other) !== requestIdentity(request),
 				);
-			if (!conflict && (original || hasTerminalProof(request))) return [];
+			if (!requestConflict(original, request) && hasTerminalProof(request))
+				return [];
+			if (!conflict && original) return [];
 			const extras = {
 				state: "unknown",
 				orphan: !original,
 				conflict: Boolean(conflict),
 			};
-			if (!conflict || !original) return [requestHold(request, extras)];
+			if (!conflict || !original || hasTerminalProof(original))
+				return [requestHold(request, extras)];
 			return [requestHold(original, extras), requestHold(request, extras)];
-		}),
-	);
+		});
+	});
 }
 
 function helmRevision(value) {
@@ -503,7 +570,7 @@ function evidenceFingerprint(row) {
 function readOrigin(root, prior, item, signature, observedAt, day) {
 	if (!signature || prior?.signature !== signature || !prior.origin)
 		return undefined;
-	const { slot, directory, id, proof, recovered } = prior.origin;
+	const { slot, directory, id, proof } = prior.origin;
 	if (typeof slot !== "string" || dateOf(slot) !== day) return undefined;
 	try {
 		const files = openSlot(root, slot, directory);
@@ -512,9 +579,8 @@ function readOrigin(root, prior, item, signature, observedAt, day) {
 			(row) =>
 				managed(row) &&
 				keyOf(row) === keyOf(item) &&
-				(recovered
-					? row.recordType === recoveredRecordType && row.selection?.id === id
-					: !row.recordType),
+				row.selection?.id === id &&
+				(!row.recordType || archived(row)),
 		);
 		if (rows.length !== 1) return undefined;
 		const [row] = rows;
@@ -703,29 +769,55 @@ function receiptForRecovery(copies, supplied) {
 	if (
 		!record(supplied) ||
 		!Array.isArray(supplied.acs) ||
-		!record(supplied.signatures)
+		!record(supplied.signatures) ||
+		new Set(supplied.acs).size !== supplied.acs.length ||
+		!supplied.acs.every(
+			(ac) => managed({ ...supplied, ac }) && filled(supplied.signatures[ac]),
+		)
 	)
 		return undefined;
-	return copies.find((copy) => {
-		if (!copy.partial)
-			return requestIdentity(copy) === requestIdentity(supplied);
-		const subset = {
-			...supplied,
-			observedAt: copy.observedAt,
-			acs: copy.acs,
-			signatures: Object.fromEntries(
-				copy.acs.map((ac) => [ac, supplied.signatures[ac]]),
-			),
-		};
-		return (
-			requestIdentity(copy) === requestIdentity(subset) &&
-			copy.acs.every((ac) => supplied.acs.includes(ac)) &&
-			new Set(supplied.acs).size === supplied.acs.length &&
-			supplied.acs.every(
-				(ac) => managed({ ...supplied, ac }) && filled(supplied.signatures[ac]),
-			)
-		);
-	});
+	const full = copies.find(
+		(copy) =>
+			!copy.partial && requestIdentity(copy) === requestIdentity(supplied),
+	);
+	const related = copies.filter(
+		(copy) =>
+			copy.partial &&
+			copy.issue === supplied.issue &&
+			copy.environment === supplied.environment &&
+			copy.slot === supplied.slot &&
+			copy.evidenceDir === supplied.evidenceDir,
+	);
+	if (
+		(full || related.length > 0) &&
+		related.every((copy) => reservationSubset(copy, supplied))
+	) {
+		return full ?? related[0];
+	}
+	return undefined;
+}
+
+function observationFloor(request) {
+	return instant(
+		`${dateOf(request.slot)}T${request.slot.slice(-2)}:00:00+08:00`,
+	);
+}
+
+function acceptanceIndex(day, request) {
+	const prior = day.acceptanceSelection;
+	if (record(prior?.items)) return prior;
+	const index = {
+		version: 1,
+		...prior,
+		observedAt: Math.max(
+			prior?.observedAt ?? 0,
+			request.observedAt ?? observationFloor(request),
+		),
+		recoveredOnly: true,
+		items: {},
+	};
+	day.acceptanceSelection = index;
+	return index;
 }
 
 function recordDispatch(root, directory, days, slotRequests, id, input) {
@@ -738,19 +830,22 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	const match = [...days].find(
 		([, day]) => day.activeVerifications?.[id]?.reservationVersion === 1,
 	);
-	const copies = slotRequests.get(id) ?? [];
+	const allCopies = slotRequests.get(id) ?? [];
+	const dayRequest = match?.[1].activeVerifications[id];
+	const copies = unsettledCopies(dayRequest, allCopies);
 	const slotRequest = copies[0];
 	requireValue(
 		match || (slotRequest && input.reconcile === true),
 		"Unknown dispatch reservation; reconcile the surviving original slot receipt",
 	);
-	const date = match?.[0] ?? dateOf(slotRequest.slot);
-	const day = days.get(date) ?? { date };
-	const dayRequest = day.activeVerifications?.[id];
 	const receipt = fingerprint(input);
 	const unique = [
 		...new Map(
-			[dayRequest, ...copies]
+			[
+				...copies.filter((copy) => copy.partial),
+				...copies.filter((copy) => !copy.partial),
+				dayRequest,
+			]
 				.filter(Boolean)
 				.map((request) => [requestIdentity(request), request]),
 		).values(),
@@ -778,7 +873,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	if (incompatible || (request.partial && input.state === "completed")) {
 		const bound = receiptForRecovery(unique, input.reservation);
 		const reported =
-			incompatible && input.state === "completed"
+			incompatible && input.state === "completed" && !input.reservation
 				? unique.filter(
 						(copy) => !copy.partial && reportMatches(copy, input.results),
 					)
@@ -804,6 +899,16 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			Boolean(input.reservation),
 		"The original complete reservation is required for this reconciliation",
 	);
+	const date = dateOf(request.slot);
+	const day = days.get(date) ?? { date };
+	const coveredCopies = [
+		...new Set([
+			...(dayRequest?.terminalProof?.copies ?? []),
+			...allCopies
+				.filter((copy) => coversRequestScope(request, copy))
+				.map((copy) => fingerprint(copy)),
+		]),
+	];
 	day.activeVerifications ??= {};
 	day.activeVerifications[id] = request;
 	if (
@@ -820,6 +925,7 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 	const signatures = request.signatures;
 	const originalRows = files.rows.filter(
 		(row) =>
+			!archived(row) &&
 			row?.selection?.requestId === id &&
 			row.issue === request.issue &&
 			row.environment === request.environment &&
@@ -829,9 +935,10 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			row.source === request.source &&
 			row.version === request.version &&
 			request.acs.includes(row.ac) &&
-			row.selection.signature === signatures[row.ac],
+			row.selection.signature === signatures[row.ac] &&
+			(row.selection.observedAt === undefined ||
+				row.selection.observedAt === request.observedAt),
 	);
-	const currentItems = day.acceptanceSelection?.items ?? {};
 	const newRows = [];
 	const recovered = [];
 	if (input.state === "completed") {
@@ -846,9 +953,15 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			reportMatches(request, input.results),
 			"Unverified or mismatched verifier result; reconcile the actual run before retrying",
 		);
-		const reservedAt =
-			(Number.isFinite(request.observedAt) ? request.observedAt : null) ??
-			instant(`${dateOf(request.slot)}T${request.slot.slice(-2)}:00:00+08:00`);
+		const floor = observationFloor(request);
+		const reservedAt = request.observedAt ?? floor;
+		requireValue(
+			Number.isFinite(reservedAt) &&
+				reservedAt >= floor &&
+				reservedAt < floor + 3600_000,
+			"Reconcile the observation time with the original reservation slot",
+		);
+		const index = acceptanceIndex(day, request);
 		for (const outcome of input.results) {
 			requireValue(
 				!outcome.validUntil || instant(outcome.validUntil) > reservedAt,
@@ -875,12 +988,27 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 			};
 			if (original) newRows.push(result);
 			else recovered.push({ ...result, recordType: recoveredRecordType });
-			const item = currentItems[keyOf(result)];
-			if (item?.signature === signature) {
+			const key = keyOf(result);
+			if (index.recoveredOnly && !index.items[key] && filled(signature)) {
+				index.items[key] = { ...identity(result), signature };
+			}
+			const item = index.items[key];
+			const priorOrigin = item?.origin;
+			const supersedes =
+				!priorOrigin ||
+				priorOrigin.slot < request.slot ||
+				(priorOrigin.slot === request.slot &&
+					(priorOrigin.requestId === id ||
+						priorOrigin.id?.startsWith(`${id}/`) ||
+						(Number.isFinite(priorOrigin.observedAt) &&
+							priorOrigin.observedAt <= reservedAt)));
+			if (item?.signature === signature && supersedes) {
 				item.origin = {
 					slot: request.slot,
 					directory: files.name,
 					id: originId,
+					requestId: id,
+					observedAt: reservedAt,
 					proof: evidenceFingerprint(result),
 					recovered: !original,
 				};
@@ -925,7 +1053,12 @@ function recordDispatch(root, directory, days, slotRequests, id, input) {
 		reference: input.reference,
 		receipt,
 		terminalProof: closed(input.state)
-			? { state: input.state, reference: input.reference, receipt }
+			? {
+					state: input.state,
+					reference: input.reference,
+					receipt,
+					copies: input.reconcile === true ? coveredCopies : [],
+				}
 			: null,
 		sent:
 			request.sent === true || ["accepted", "completed"].includes(input.state),
@@ -999,13 +1132,23 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 	const newerDay = [...days].some(([other]) => other > day);
 	const staleSnapshot = newerDay || observedAt < (selection?.observedAt ?? 0);
 	if (snapshot.complete !== true || staleSnapshot) {
-		const previousDay = [...days].findLast(([other]) => other < day)?.[1]
-			?.acceptanceSelection;
+		const previousDay = [...days].findLast(
+			([other, data]) =>
+				other < day &&
+				(record(data.acceptanceSelection?.items) ||
+					record(data.acceptanceSelection?.incompleteItems)),
+		)?.[1]?.acceptanceSelection;
 		const known = new Map(
 			[
-				...Object.values(selection?.items ? {} : (previousDay?.items ?? {})),
 				...Object.values(
-					selection?.items ? {} : (previousDay?.incompleteItems ?? {}),
+					selection?.items && !selection.recoveredOnly
+						? {}
+						: (previousDay?.items ?? {}),
+				),
+				...Object.values(
+					selection?.items && !selection.recoveredOnly
+						? {}
+						: (previousDay?.incompleteItems ?? {}),
 				),
 				...Object.values(selection?.incompleteItems ?? {}),
 				...Object.values(previous),
@@ -1090,7 +1233,7 @@ function select(root, directory, days, slotRequests, slot, snapshot) {
 		} else if (origin) {
 			entry.origin = previous[key].origin;
 			const sameWake =
-				!entry.origin.recovered &&
+				!archived(origin) &&
 				entry.origin.slot === slot &&
 				entry.origin.directory === files.name;
 			results.push(
