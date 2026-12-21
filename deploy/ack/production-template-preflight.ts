@@ -1,7 +1,5 @@
 import { parseArgs } from "node:util";
 import { readProtectedProductionTemplatePreflight } from "./production-template-preflight-inputs.ts";
-import { runProductionRetainedPreflight } from "./production-template-preflight-retained.ts";
-import { runProductionCurrentPreflight } from "./template-preflight-current-run.ts";
 import { productionTemplatePreflightFailureCodes } from "./template-preflight-failure-codes.mjs";
 
 const inputInvalid = "TEMPLATE_PREFLIGHT_INPUT_INVALID";
@@ -54,11 +52,15 @@ export async function productionTemplatePreflightCommand(args: string[]) {
 		retained = selected.retained;
 		const inputs = await readProtectedProductionTemplatePreflight(selected);
 		if (retained) {
+			const { runProductionRetainedPreflight } = await import("./production-template-preflight-retained.ts")
+				.catch(() => { throw new Error("PREFLIGHT_PROTECTED_TOOL_DRIFT"); });
 			const result = await runProductionRetainedPreflight(inputs, selected);
 			if (!result.ok) throw new Error(result.code ?? "RETAINED_CAPACITY_INCOMPLETE");
 			return { exitCode: 0, stdout: JSON.stringify({ status: "completed", receipts: result.writtenReceipts.length }) + "\n", stderr: "" };
 		}
 		await inputs.authorizeMeasurements(inputs.plan.current);
+		const { runProductionCurrentPreflight } = await import("./template-preflight-current-run.ts")
+			.catch(() => { throw new Error("PREFLIGHT_PROTECTED_TOOL_DRIFT"); });
 		const result = await runProductionCurrentPreflight(inputs);
 		if (result.status !== "adopted") throw new Error(inputInvalid);
 		return { exitCode: 0, stdout: JSON.stringify(result) + "\n", stderr: "" };

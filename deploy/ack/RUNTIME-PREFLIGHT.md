@@ -10,7 +10,10 @@ Host 验证的 HMAC scope、同一 Workload 的 signed readiness 及 Provider `w
 ## 模板预检缓存状态
 
 从完整的派单源码运行以下只读入口，使用调用方已选定的部署数据目录和干净、已构建的 App 源码。
-普通缓存状态读取可以从未安装依赖的派单目录启动，仍由已选 App 提供容量校验器和配置读取依赖。
+受保护的生产调用从本次派单提交的 `workload-capacity.ts` 取得容量校验器。命令核对生产工作流、
+受保护 main、完整提交和已验证的 Git 树，支持没有 HEAD 的派单归档。校验器及其源码依赖须来自同一棵干净的派单树。
+普通缓存状态读取可以从未安装依赖的派单目录启动。已选 App 仍提供渲染、资源绑定、模板验证和配置读取依赖，
+其原有模块及接口检查仍生效。历史独立读取和非生产沿用既有取源。
 
 ```bash
 node deploy/ack/template-preflight-cache-status.ts \
@@ -25,6 +28,8 @@ Codex，缺失 Registry 时沿用公共发布地址。预检保留安装占位�
 留存容量的原件、实测、候选和验证证据使用同一套关联校验。只有选中双计算 SDK 规划的路径才读取相应的受保护工具。
 留存 SDK 的 registry 输入沿用部署仓库的 #5530 解析入口，受保护 SDK 尝试台账仅执行读取。
 受保护工具缺失、来源变化或其所需依赖缺失时，命令拒绝给出缓存状态。
+私有部署脚本原有容量导入位置沿用 [ADR-0069](../../docs/adr/0069-deploy-runs-the-dispatch-executor-with-app-render-modules.md) 的迁移例外，
+由正式接线分别替换。
 成功时 stdout 输出一行 JSON，含当前和留存结果是否可复用、是否属于同一安装、相对证据文件表及容量输入哈希。
 当受保护工具可用时，结果还包含工具协议版本和仍需测量的元组。`--force` 或
 `AGENT_INFRA_PREFLIGHT_FORCE_RETAINED=1` 将留存普通目标加入待测列表，`AGENT_INFRA_PREFLIGHT_FORCE_CURRENT=1`

@@ -112,7 +112,8 @@ async function selectedApp(worktree: string, inputs: Awaited<ReturnType<typeof r
 		typeof catalog.templateValidationCandidateV1Schema?.safeParse === "function" &&
 		typeof catalog.templateValidationContextV1Schema?.safeParse === "function", appUnsupported);
 	return {
-		...jobs, ...validation, ...catalog, ...prepare, ...placement, ...resources, ...inputs.capacityTools,
+		...jobs, ...validation, ...catalog, ...prepare, ...placement, ...resources,
+		validateCapacityBindings: inputs.validateCapacityBindings,
 		parseTarget: (value: unknown) => catalog.templateValidationContextV1Schema.safeParse(value),
 	} as unknown as App;
 }
@@ -166,11 +167,12 @@ export async function readProtectedProductionTemplatePreflight(
 	const rendered = readFileSync(renderedFile, "utf8");
 	assert(rendered.trim(), "TEMPLATE_PREFLIGHT_RENDER_INVALID");
 
-	const inputs = await readCacheInputs(deploymentRoot, environment, renderedFile);
+	const inputs = await readCacheInputs(deploymentRoot, environment, renderedFile, { requireDispatch: true });
 	assert(inputs.sourceSha === proof.sourceCommit && inputs.secrets === secrets &&
 		inputs.context.namespace === "agent-infra" && inputs.tool && inputs.executorFile, planDrift);
 	for (const entry of ["production-template-preflight.ts", "production-template-preflight-inputs.ts",
-		"template-preflight-current-run.ts", "preflight-attempts.ts"]) inputs.executorFile("deploy/ack/" + entry);
+		"production-template-preflight-retained.ts", "template-preflight-current-run.ts", "preflight-attempts.ts"])
+		inputs.executorFile("deploy/ack/" + entry);
 	if (inputs.imageDirectory) {
 		assert(inputs.imageDirectory === join(secrets, "release-config", inputs.sourceSha), inputInvalid);
 		pins.push(pin(inputs.imageDirectory, "directory", inputInvalid));
@@ -190,7 +192,7 @@ export async function readProtectedProductionTemplatePreflight(
 	const initial = planInputs(inputs);
 	const verifyMeasuredSource = async (source: string) => {
 		verifySource(source);
-		const observed = await readCacheInputs(deploymentRoot, environment, renderedFile);
+		const observed = await readCacheInputs(deploymentRoot, environment, renderedFile, { requireDispatch: true });
 		assert(isDeepStrictEqual(planInputs(observed), initial) &&
 			isDeepStrictEqual(observed.settings(true), settings), "PREFLIGHT_CAPACITY_POLICY_DRIFT");
 		verifySource(source);
