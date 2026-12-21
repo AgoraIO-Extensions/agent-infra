@@ -28,6 +28,7 @@ import {
 	RuntimeOAuthConfigurationV1Schema,
 	RuntimeOAuthGrantClaimsV1Schema,
 	type RuntimeOAuthResponseV1,
+	runtimeSkillEvidenceNegotiationPath,
 } from "@agent-infra/contracts/runtime";
 import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
 import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
@@ -549,8 +550,10 @@ export function createConversationRuntimeV2(
 			: undefined;
 		if (decision && !path?.endsWith("/internal/runtime/v3/status")) {
 			assertCandidateCurrent();
-			decision.sent = true;
-			if (path?.endsWith("/native-capability")) decision.nativeSent = true;
+			if (path !== runtimeSkillEvidenceNegotiationPath) {
+				decision.sent = true;
+				if (path?.endsWith("/native-capability")) decision.nativeSent = true;
+			}
 		}
 		return (options.fetch ?? fetch)(input, init);
 	};

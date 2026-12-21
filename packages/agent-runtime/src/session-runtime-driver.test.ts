@@ -1038,6 +1038,42 @@ it.each([
 			expect(verify).toHaveBeenCalledTimes(2);
 			await runtime.execute(selected);
 			expect(calls).toEqual(["format=bullets"]);
+			await runtime.close();
+			const statePath = join(path, nativeSessionRef, "state.json");
+			for (const flaw of [
+				"missing acceptance",
+				"wrong native request",
+				"wrong attempt",
+				"wrong package",
+				"wrong key",
+				"wrong operation",
+			] as const) {
+				const altered = structuredClone(state);
+				const turn = altered.turns.at(-1);
+				if (flaw === "missing acceptance") delete turn.paseoSkill.acceptance;
+				if (flaw === "wrong native request")
+					turn.paseoSkill.acceptance.requestId = "other-native-request";
+				for (const event of turn.events) {
+					if (event.type !== "skill.evidence") continue;
+					if (flaw === "wrong attempt")
+						event.payload.attemptRef = "other-attempt";
+					if (flaw === "wrong package")
+						event.payload.packageDigest = "e".repeat(64);
+					if (flaw === "wrong key") event.adapterEventKey += ":foreign";
+					if (flaw === "wrong operation")
+						event.payload.operationRef = "other-operation";
+				}
+				await writeFile(statePath, JSON.stringify(altered));
+				runtime = await open();
+				expect(
+					await runtime.getStatus(nativeSessionRef, scope.executionId),
+				).toBe("completed");
+				await expect(
+					runtime.replayJournalEvents(nativeSessionRef, scope.executionId),
+					flaw,
+				).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+				await runtime.close();
+			}
 		} finally {
 			verify.mockRestore();
 			await runtime.close();

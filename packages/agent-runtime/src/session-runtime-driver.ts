@@ -431,6 +431,8 @@ interface Operation {
 	nativeCommandRefusalReason?: "authorization_expired";
 	key: string;
 	digest: string;
+	/** Independent bindings for the frozen submission and the observed native acceptance. */
+	skillEvidence?: { submissionDigest: string; acceptanceDigest?: string };
 	record?: RuntimeDriverOperationRecord;
 }
 interface Index {
@@ -456,6 +458,10 @@ const paseoSkillJournal = z.strictObject({
 		})
 		.optional(),
 });
+
+function skillEvidenceDigest(value: unknown) {
+	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
 
 interface Turn {
 	kind?: "submit-turn" | "native-command";
@@ -2587,6 +2593,9 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 									...acceptance,
 									...(process ? { process } : {}),
 								};
+								if (operation.skillEvidence)
+									operation.skillEvidence.acceptanceDigest =
+										skillEvidenceDigest(turn.paseoSkill.acceptance);
 								appendSkillEvidence(state, turn, "native_accepted");
 							});
 							notifySkillEvidence();
@@ -3109,10 +3118,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 				throw error;
 			}
 			await file.update((state) => {
-				state.operations.push({
+				const operation: Operation = {
 					key: operationKey(command),
 					digest: digest(command),
-				});
+				};
 				const turn: Turn = {
 					...(command.kind === "native-command"
 						? { kind: "native-command" as const }
@@ -3142,7 +3151,18 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 					operationRef,
 					attemptRef,
 				};
+				if (skillEvidence) {
+					operation.skillEvidence = {
+						submissionDigest: skillEvidenceDigest([
+							operation.digest,
+							turn.executionId,
+							turn.turnId,
+							skillEvidence,
+						]),
+					};
+				}
 				appendSkillEvidence(state, turn, "bytes_verified");
+				state.operations.push(operation);
 				state.turns.push(turn);
 			});
 		} catch {
@@ -4892,10 +4912,56 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 	) {
 		const file = await this.forReference(ref);
 		await this.retryShellRead(file, executionId);
-		const turn = file
-			.read()
-			.turns.find((turn) => turn.executionId === executionId);
+		const state = file.read();
+		const turn = state.turns.find((turn) => turn.executionId === executionId);
 		if (!turn) unavailable();
+		const skillEvents = turn.events.filter(
+			(event) => event.type === "skill.evidence",
+		);
+		const operation = state.operations.find(
+			(entry) => entry.key === turn.operationKey,
+		);
+		const verified = operation?.skillEvidence;
+		if (skillEvents.length || verified) {
+			const selection = turn.paseoSkill;
+			const [bytes, native] = skillEvents;
+			if (
+				!operation ||
+				!verified ||
+				!selection ||
+				!bytes ||
+				operation.key !== JSON.stringify(["submit-turn", turn.executionId]) ||
+				!!native !== !!verified.acceptanceDigest ||
+				bytes.payload.fact !== "bytes_verified" ||
+				skillEvents.length > 2 ||
+				(native &&
+					(native.payload.fact !== "native_accepted" ||
+						!selection.acceptance ||
+						verified.acceptanceDigest !==
+							skillEvidenceDigest(selection.acceptance)))
+			)
+				runtimeAuthorizationDenied("skill-evidence-binding-mismatch");
+			for (const event of skillEvents) {
+				const { fact, ...binding } = event.payload;
+				if (
+					event.adapterEventKey !== `skill:${turn.attemptRef}:${fact}` ||
+					binding.attemptRef !== turn.attemptRef ||
+					binding.operationRef !== turn.operationRef ||
+					binding.provider !== selection.provider ||
+					binding.sourceCommit !== selection.sourceCommit ||
+					binding.packageDigest !== selection.packageDigest ||
+					binding.manifestDigest !== selection.manifestDigest ||
+					verified.submissionDigest !==
+						skillEvidenceDigest([
+							operation.digest,
+							turn.executionId,
+							turn.turnId,
+							binding,
+						])
+				)
+					runtimeAuthorizationDenied("skill-evidence-binding-mismatch");
+			}
+		}
 		return this.eventsAfter(turn.events, afterCursor);
 	}
 	async subscribeEvents(

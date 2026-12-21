@@ -1420,6 +1420,163 @@ describe("PostgreSQL Conversation dispatch Store", () => {
 		},
 	);
 
+	it("reclaims the committed private Skill cursor of a completed native execution", async () => {
+		const plan = await admitNative("skill");
+		const { store, decision } = await claim(plan.outbox.id);
+		const replacement = open();
+		const transaction = new PostgresConversationEventTransactionV1({
+			databaseUrl,
+		});
+		try {
+			if (decision.outcome !== "claimed")
+				throw new Error("Expected native claim");
+			const original = decision.claim;
+			const sourceCommit = "1".repeat(40);
+			await client`insert into platform.conversation_audit_events
+				(id, conversation_id, execution_id, agent_id, actor_id, action, trace_id, request_id, occurred_at, details)
+				values ('fixture-skill-sandbox', ${original.conversationId}, null, ${original.agentId}, ${original.actorId},
+					'conversation.sandbox.allocated', 'trace', 'request', now(),
+					${client.json({ paseoStdioCandidate: { provider: "pi", sourceCommit, sha256: "2".repeat(64), validUntil: Date.now() + 60_000 } })})`;
+			expect(
+				await store.prepareRuntimeDispatch({
+					claim: original,
+					leaseDurationMs: 30_000,
+				}),
+			).toBe(true);
+			expect(
+				await store.recordRuntimeResponse({
+					claim: original,
+					hostSessionRef: "native-host",
+					originalOperationAccepted: true,
+					transition: {
+						executionStatus: "completed",
+						conversationStatus: "ready",
+					},
+				}),
+			).toBe(true);
+			const skill = original.nativeCapability;
+			if (!skill) throw new Error("Expected original Skill");
+			const evidence = {
+				schemaVersion: 3 as const,
+				type: "skill.evidence" as const,
+				executionId: original.executionId,
+				adapterEventKey: "fixture-bytes-key",
+				cursor: "fixture-bytes-cursor",
+				occurredAt: new Date().toISOString(),
+				payload: {
+					fact: "bytes_verified" as const,
+					provider: "pi" as const,
+					sourceCommit,
+					packageDigest: "3".repeat(64),
+					manifestDigest: "4".repeat(64),
+					version: skill.capabilitySourceVersion,
+					capabilityId: skill.capabilityId,
+					directoryRevision: skill.directoryRevision,
+					parametersDigest: skill.parametersDigest,
+					operationRef: "fixture-operation",
+					attemptRef: "fixture-attempt",
+				},
+			};
+			expect(
+				await transaction.persistSkillEvidence({
+					agentId: original.agentId,
+					actorId: original.actorId,
+					authorizationRevision: original.authorizationRevision,
+					hostSessionRef: "native-host",
+					event: evidence,
+					conversationId: original.conversationId,
+					sessionGeneration: original.sessionGeneration,
+					executionDeliveryFence: original.executionDeliveryFence,
+					previousCursor: null,
+					dispatchLease: {
+						schemaVersion: 1,
+						itemId: original.itemId,
+						leaseOwner: original.leaseOwner,
+						deliveryFence: original.deliveryFence,
+					},
+				}),
+			).toBe("persisted");
+			await client`update platform.outbox_items set lease_expires_at = clock_timestamp() - interval '1 second' where id = ${original.itemId}`;
+			const received: string[] = [];
+			const dispatched = vi.fn();
+			const runtimeHost: ConversationRuntimeHostPortV1 = {
+				dispatch: dispatched,
+				recoverStatus: vi.fn(),
+				async recoverOriginalStatus() {
+					return {
+						schemaVersion: 2,
+						executionId: original.executionId,
+						hostSessionRef: "native-host",
+						outcome: "found",
+						status: "completed",
+					};
+				},
+				async acknowledge(request) {
+					received.push(`ack:${request.confirmedCursor}`);
+				},
+				async *events(request) {
+					received.push(`read:${request.afterCursor}`);
+					yield {
+						...evidence,
+						adapterEventKey: "fixture-acceptance-key",
+						cursor: "fixture-native-cursor",
+						payload: { ...evidence.payload, fact: "native_accepted" as const },
+					};
+					yield {
+						schemaVersion: 1,
+						type: "completed",
+						executionId: original.executionId,
+						adapterEventKey: "fixture-completed-key",
+						cursor: "fixture-completed-cursor",
+						occurredAt: evidence.occurredAt,
+						payload: { status: "completed" },
+					};
+				},
+			};
+			const useCase = createConversationDispatchUseCaseV1({
+				store: replacement,
+				authorization: isolationAuthorization,
+				runtimeHost,
+				events: {
+					...createConversationEventUseCaseV1({ transaction }),
+					persistSkillEvidence: (write) =>
+						transaction.persistSkillEvidence(write),
+				},
+			});
+			const retry = {
+				schemaVersion: 1 as const,
+				itemId: original.itemId,
+				workerId: "replacement-worker",
+			};
+			await client`update platform.conversation_executions set last_runtime_cursor = 'uncommitted-cursor' where execution_id = ${original.executionId}`;
+			expect(await useCase.dispatch(retry)).toMatchObject({ outcome: "stale" });
+			expect(received).toEqual([]);
+			await client`update platform.conversation_executions set last_runtime_cursor = ${evidence.cursor} where execution_id = ${original.executionId}`;
+			expect(await useCase.dispatch(retry)).toMatchObject({
+				outcome: "accepted",
+			});
+			expect(received).toEqual([
+				"ack:fixture-bytes-cursor",
+				"read:fixture-bytes-cursor",
+				"ack:fixture-native-cursor",
+				"ack:fixture-completed-cursor",
+			]);
+			expect(dispatched).not.toHaveBeenCalled();
+			expect(
+				await dispatchState({
+					itemId: original.itemId,
+					executionId: original.executionId,
+				}),
+			).toMatchObject({ status: "succeeded", execution_status: "completed" });
+		} finally {
+			await Promise.all([
+				transaction.close(),
+				store.close(),
+				replacement.close(),
+			]);
+		}
+	});
+
 	it("rejects tampered or ambiguous native origins and foreign leases", async () => {
 		const plan = await admitNative("skill");
 		const { store, decision } = await claim(plan.outbox.id);

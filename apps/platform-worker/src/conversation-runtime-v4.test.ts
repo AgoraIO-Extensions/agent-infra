@@ -413,6 +413,8 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 	);
 
 	it.each([
+		"negotiation unavailable",
+		"generation drain with an uncommitted Skill receipt",
 		"immediately terminal",
 		"confirmed",
 		"readiness denied",
@@ -433,6 +435,9 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 			});
 			if (!fixture.stdio) throw new Error("missing stdio fixture");
 			const h = runtimeV4Harness("submit", {
+				supportsSkillEvidence: async () =>
+					mode === "negotiation unavailable" ||
+					mode === "generation drain with an uncommitted Skill receipt",
 				holdCandidateDecision: async ({ operation }) => {
 					const owner = fixture.adoption.localOwner(operation);
 					const { receipt } = await fixture.adoption.acquire(owner);
@@ -554,14 +559,118 @@ describe("Execution-bound V4 in the production conversation adapter", () => {
 			};
 			h.fetcher.mockImplementation(runtimeFetch);
 			try {
+				if (mode === "generation drain with an uncommitted Skill receipt") {
+					const generationIsolation = {
+						operationId: "generation:conversation:1",
+						controlRecordId: "isolation-control",
+						originalPrincipal: { kind: "user", id: "user" },
+					};
+					Object.assign(h.claim, { generationIsolation });
+					Object.assign(h.state, { generationIsolation });
+					h.fetcher.mockResolvedValueOnce(
+						Response.json({ skillEvidenceVersion: 1 }),
+					);
+					h.fetcher.mockImplementationOnce(async (url, init) => {
+						expect(String(url)).toMatch(/\/v4\/events\/read$/);
+						expect(JSON.parse(String(init?.body))).toMatchObject({
+							afterCursor: null,
+							skillEvidenceVersion: 1,
+						});
+						return Response.json({
+							schemaVersion: 4,
+							hostSessionRef: "host",
+							executionId: "execution",
+							events: [
+								{
+									schemaVersion: 3,
+									type: "skill.evidence",
+									executionId: "execution",
+									adapterEventKey: "skill:attempt:bytes_verified",
+									cursor: "uncommitted-skill",
+									occurredAt: new Date().toISOString(),
+									payload: {
+										fact: "bytes_verified",
+										provider: "pi",
+										version: capability.capabilitySourceVersion,
+										capabilityId: capability.capabilityId,
+										directoryRevision: capability.directoryRevision,
+										parametersDigest: capability.parametersDigest,
+										sourceCommit: "1".repeat(40),
+										packageDigest: "2".repeat(64),
+										manifestDigest: "3".repeat(64),
+										operationRef: "operation",
+										attemptRef: "attempt",
+									},
+								},
+							],
+						});
+					});
+					const original = h.events(await h.authorize());
+					const stream =
+						h.runtime.runtimeHost.drainGenerationEvents?.(original);
+					if (!stream) throw new Error("Expected generation drain");
+					await expect(Array.fromAsync(stream)).rejects.toMatchObject({
+						code: "RUNTIME_EVENT_INVALID",
+					});
+					expect(
+						h.fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname),
+					).toEqual([
+						"/internal/runtime/v4/events/skill-evidence",
+						"/internal/runtime/v4/events/read",
+					]);
+					expect(h.state.runtimeCursor).toBeNull();
+					return;
+				}
 				const runtimeGrant = await h.authorize();
-				await expect(
-					h.runtime.runtimeHost.dispatch({
-						...h.events(runtimeGrant),
-						operation: "native-capability.invoke",
-						nativeCapability: capability,
-					}),
-				).rejects.toThrow();
+				const request = {
+					...h.events(runtimeGrant),
+					operation: "native-capability.invoke" as const,
+					nativeCapability: capability,
+				};
+				if (mode === "negotiation unavailable") {
+					h.fetcher.mockImplementationOnce(async (url, init) => {
+						expect(String(url)).toMatch(/\/v4\/events\/skill-evidence$/);
+						expect(init?.method).toBe("GET");
+						return new Response(null, { status: 503 });
+					});
+					await expect(
+						h.runtime.runtimeHost.dispatch(request),
+					).rejects.toMatchObject({
+						code: "RUNTIME_UNAVAILABLE",
+						notSent: true,
+					});
+					expect(h.fetcher).toHaveBeenCalledTimes(1);
+					expect(h.executionKeys.readCiphertext).not.toHaveBeenCalled();
+					expect(fixture.decisions).toHaveLength(0);
+					h.fetcher.mockResolvedValueOnce(
+						Response.json({ skillEvidenceVersion: 1 }),
+					);
+					h.fetcher.mockImplementationOnce(async (url, init) => {
+						expect(String(url)).toMatch(/\/v4\/native-capability$/);
+						expect(
+							JSON.parse(String(init?.body)).businessRequest
+								.skillEvidenceVersion,
+						).toBe(1);
+						return Response.json({
+							schemaVersion: 4,
+							hostSessionRef: "host",
+							operationId: "execution",
+							result: { outcome: "accepted", status: "completed" },
+						});
+					});
+					await expect(
+						h.runtime.runtimeHost.dispatch(request),
+					).resolves.toMatchObject({
+						result: { outcome: "accepted", status: "completed" },
+					});
+					expect(
+						h.fetcher.mock.calls.filter(([url]) =>
+							String(url).endsWith("/native-capability"),
+						),
+					).toHaveLength(1);
+					return;
+				}
+				await expect(h.runtime.runtimeHost.dispatch(request)).rejects.toThrow();
 				expect(fixture.decisions).toHaveLength(1);
 				expect(() => fixture.retire()).toThrow();
 				await expect(
