@@ -4378,14 +4378,16 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 		try { confirmSource = bindRollbackAgentSource(context); }
 		catch { throw new RollbackError("DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED"); }
 		let databaseInputs: ReturnType<typeof readRegular>[] | null | undefined;
-		const bindDatabaseInputs = (stdout: string) => {
+		const bindDatabaseInputs = (revision: string | undefined, stdout: string) => {
 			if (databaseInputs !== undefined) return;
 			let values;
 			try { values = JSON.parse(stdout); }
 			catch { return; } // The adapter reports invalid Helm values.
-			if (!Object.hasOwn(values?.configuration?.api ?? {}, "standard-template-target.json") ||
-				Object.hasOwn(values?.configuration?.api ?? {}, "standard-template-release.json") ||
-				values?.postgres?.enabled !== true) return;
+			const api = values?.configuration?.api ?? {};
+			if (!Object.hasOwn(api, "standard-template-target.json") || values?.postgres?.enabled !== true) return;
+			// The adapter rejects the old declaration on the target. On the current or a prior
+			// revision it can coexist with the managed target that requires revocation.
+			if (revision === String(context.inputs.revision) && Object.hasOwn(api, "standard-template-release.json")) return;
 			// Retain the inputs across the check and write calls, including the approval between them.
 			try {
 				databaseInputs = [readRegular(join(root, "values-prod.yaml")), readRegular(join(root, "values-generic-chart-prod.yaml")),
@@ -4419,7 +4421,8 @@ function managedRollback(context: Context, checkOnly: boolean): void {
 						stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 					});
 					const stdout = result.stdout ?? "";
-					if (tool === "helm" && args[2] === "get" && result.status === 0) bindDatabaseInputs(stdout);
+					if (tool === "helm" && args[2] === "get" && args[3] === "values" && args[6] === "--revision" && result.status === 0)
+						bindDatabaseInputs(args[7], stdout);
 					return { status: result.error ? 1 : result.status, stdout };
 				},
 			},

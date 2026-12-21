@@ -145,6 +145,15 @@ const rollbackManagedValues = JSON.stringify({
 	},
 	secrets: { database: "db" },
 });
+const rollbackDualBindingValues = JSON.stringify({
+	...JSON.parse(rollbackManagedValues),
+	configuration: {
+		api: {
+			"standard-template-target.json": "fixture",
+			"standard-template-release.json": "legacy",
+		},
+	},
+});
 function registryAdapter(body = "", imports = "") {
 	return `${imports}\nif (import.meta.main) process.exit(97);\nexport function registryAdmissionInputs(root, env) {\n${body}\n}`;
 }
@@ -2086,6 +2095,7 @@ if (mode === "agent-kube-replaced") replace(process.env.AGENT_INFRA_KUBECONFIG);
 if (mode === "agent-source-replaced") replace(process.env.GITHUB_WORKSPACE + "/deploy/ack/production-single-agent.ts");
 if (mode === "agent-sql-edited") appendFileSync(process.env.GITHUB_WORKSPACE + "/deploy/ack/operator/single-agent-release-compat.sql", " ");
 if (mode === "agent-material-replaced") replace(new URL("../.secrets/prod/material/platform-database-url", import.meta.url).pathname);
+if (mode === "agent-values-replaced") replace(new URL("../values-generic-chart-prod.yaml", import.meta.url).pathname);
 if (mode === "agent-joint-source") {
   const path = process.env.RUNNER_TEMP + "/executor-commit.json";
   const metadata = JSON.parse(readFileSync(path, "utf8"));
@@ -2633,6 +2643,10 @@ if [[ "$1" == --kubeconfig && "$DEPLOY_COMMAND" == rollback ]]; then
       echo "$mode" >> ${JSON.stringify(rollbackEvents)}
       if [[ "$ROLLBACK_CASE" == "$mode" ]]; then echo rollback-agent-private-stderr >&2; exit 13; fi
       if [[ "$ROLLBACK_CASE" == agent-legacy ]]; then echo '{"configuration":{"api":{"standard-template-release.json":"legacy"}}}'; exit 0; fi
+      if [[ "$TEST_ROLLBACK_MANAGED_AGENT" == legacy-target ]]; then printf '%s\n' '${rollbackDualBindingValues}'; exit 0; fi
+    elif [[ "$TEST_ROLLBACK_MANAGED_AGENT" == dual-current ||
+      ( "$TEST_ROLLBACK_MANAGED_AGENT" == dual-prior && "$6" == 112 ) ]]; then
+      printf '%s\n' '${rollbackDualBindingValues}'; exit 0
     elif [[ "$TEST_ROLLBACK_MANAGED_AGENT" == 1 ]]; then
       printf '%s\n' '${rollbackManagedValues}'; exit 0
     fi
@@ -9100,6 +9114,124 @@ test("#5068 managed rollback binds both Single Agent phases to the original targ
 				/rollback-agent-private|synthetic-rollback-password|fixture_admin|release_record=null/u,
 			);
 		});
+	}
+});
+
+test("#5068 managed rollback seals database inputs for historical revisions with both Agent declarations", async (t) => {
+	const sql = readFileSync(
+		new URL(
+			"../deploy/ack/operator/single-agent-release-compat.sql",
+			import.meta.url,
+		),
+	);
+	const sqlEvidence = `sql ${sql.length} ${createHash("sha256").update(sql).digest("hex")}`;
+	for (const history of ["agent-infra", dedicatedHistory]) {
+		for (const [binding, drift] of [
+			["dual-current", ""],
+			["dual-current", "agent-material-replaced"],
+			["dual-current", "agent-values-replaced"],
+			["dual-prior", ""],
+			["dual-prior", "agent-material-replaced"],
+			["dual-prior", "agent-values-replaced"],
+			["legacy-target", ""],
+		]) {
+			await t.test(`${history} ${binding} ${drift || "stable"}`, (tt) => {
+				const prior = binding === "dual-prior";
+				const latest = prior ? 113 : 112;
+				const release = sessionHistorySnapshot("eci", {
+					retainBoth: false,
+					providers: ["eci"],
+				});
+				const h = harness({
+					helmHistoryNamespace: history,
+					logStorage: true,
+					...(prior && {
+						rollbackReadback: "mounted",
+						rollbackHistory: {
+							111: release,
+							112: release,
+							113: { ...release, status: "failed" },
+						},
+					}),
+				});
+				tt.after(h.cleanup);
+				const root = join(h.root, "fixture/agent-infra");
+				writeFileSync(
+					join(root, ".secrets/prod/material/platform-database-url"),
+					`${rollbackDatabaseUrl}\n`,
+					{ mode: 0o600 },
+				);
+				writeFileSync(
+					join(root, "values-generic-chart-prod.yaml"),
+					JSON.stringify({ postgres: { adminUser: "fixture_admin" } }),
+				);
+				const request = {
+					DEPLOY_COMMAND: "rollback",
+					DEPLOY_REVISION: "111",
+					PLANNED_HELM_COMMIT: helmSha,
+					EXPECT_HISTORY_NAMESPACE: history,
+					TEST_ROLLBACK_MANAGED_AGENT: binding,
+				};
+				const legacy = binding === "legacy-target";
+				assert.equal(h.run("plan", request), Number(legacy), h.receipt().error);
+				assert.deepEqual(h.rollbackEvents(), ["network", "rollback-check"]);
+				assert.deepEqual(
+					h.rollbackAgentTransport(),
+					legacy
+						? ["values-111"]
+						: prior
+							? ["values-111", "values-113", "values-112"]
+							: ["values-111", "values-112"],
+				);
+				if (legacy) {
+					assert.deepEqual(h.receipt().steps.at(-1).errorCodes, [
+						"DEPLOY_ROLLBACK_AGENT_CHECK_FAILED",
+						"SINGLE_AGENT_RELEASE_LEGACY_BINDING",
+					]);
+					assert.doesNotMatch(h.output(), /^apply=/mu);
+					return;
+				}
+				const planned = h.output().match(/^release_identity=(.+)$/mu)[1];
+				assert.equal(
+					h.run("apply", {
+						...request,
+						ROLLBACK_CASE: drift,
+						PLANNED_RELEASE: planned,
+						APPROVAL_RESULT: "success",
+					}),
+					Number(Boolean(drift)),
+					h.receipt().error,
+				);
+				const approved = [
+					"network",
+					"rollback-check",
+					"network",
+					"rollback-check",
+					`approval ${latest}`,
+				];
+				assert.deepEqual(h.rollbackEvents(), [
+					...approved,
+					...(drift
+						? [drift]
+						: ["rollback", "revoke", "helm-write", "helm-test"]),
+				]);
+				assert.deepEqual(
+					h.rollbackAgentTransport().filter((row) => row.startsWith("sql ")),
+					drift ? [] : [sqlEvidence],
+				);
+				assert.equal(h.receipt().revisionAfter, drift ? latest : latest + 1);
+				if (drift)
+					assert.deepEqual(
+						h.receipt().steps.find(({ name }) => name === "rollback")
+							.errorCodes,
+						["DEPLOY_ROLLBACK_PRODUCTION_EXECUTOR_UNVERIFIED"],
+					);
+				assert.doesNotMatch(
+					statusPublicOutput(h),
+					/rollback-agent-private|synthetic-rollback-password|fixture_admin|release_record=null/u,
+				);
+			});
+		}
 	}
 });
 
