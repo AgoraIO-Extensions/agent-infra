@@ -99,6 +99,11 @@ jobs:
     timeout-minutes: 15
     permissions: *review-permissions
     steps:
+      # The first script step syncs the runner's event file to the job pod before
+      # the Kubernetes hook exports files from that pod to the Docker Action.
+      - &verify-job-event
+        name: Verify GitHub event in job container
+        run: test -x /entrypoint.sh && test -s "$RUNNER_TEMP/_github_workflow/event.json"
       - name: Review and suggest with PR-Agent
         uses: docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
         with:
@@ -119,10 +124,9 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Verify job container
-        run: test -x /entrypoint.sh
+      - *verify-job-event
       - name: Verify pinned Docker Action container
         uses: docker://pragent/pr-agent@sha256:31b9aac6ab067bada9a0c1b001d30ebc500ea4487e00a93c18c59b9ef5fa66db
         with:
           entrypoint: /usr/bin/test
-          args: -x /entrypoint.sh
+          args: -s /github/workflow/event.json

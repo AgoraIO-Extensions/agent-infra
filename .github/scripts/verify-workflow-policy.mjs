@@ -213,13 +213,20 @@ const PR_AGENT_HOSTED_REVIEW_JOB = {
   permissions: PR_AGENT_REVIEW_PERMISSIONS,
   steps: [PR_AGENT_REVIEW_STEP],
 };
+const PR_AGENT_JOB_EVENT_STEP = {
+  name: "Verify GitHub event in job container",
+  run: 'test -x /entrypoint.sh && test -s "$RUNNER_TEMP/_github_workflow/event.json"',
+};
 const PR_AGENT_ISOLATED_REVIEW_JOB = {
   if: [PR_AGENT_REVIEW_EVENT, ...PR_AGENT_ISOLATED_ROUTE].join(" && "),
   "runs-on": PR_AGENT_RUNNER,
   container: PR_AGENT_CONTAINER,
   "timeout-minutes": 15,
   permissions: PR_AGENT_REVIEW_PERMISSIONS,
-  steps: [{ ...PR_AGENT_REVIEW_STEP, with: { entrypoint: "/entrypoint.sh" } }],
+  steps: [
+    PR_AGENT_JOB_EVENT_STEP,
+    { ...PR_AGENT_REVIEW_STEP, with: { entrypoint: "/entrypoint.sh" } },
+  ],
 };
 const PR_AGENT_VERIFICATION_JOB = {
   if: [
@@ -232,11 +239,11 @@ const PR_AGENT_VERIFICATION_JOB = {
   "timeout-minutes": 5,
   permissions: {},
   steps: [
-    { name: "Verify job container", run: "test -x /entrypoint.sh" },
+    PR_AGENT_JOB_EVENT_STEP,
     {
       name: "Verify pinned Docker Action container",
       uses: PR_AGENT_ACTION,
-      with: { entrypoint: "/usr/bin/test", args: "-x /entrypoint.sh" },
+      with: { entrypoint: "/usr/bin/test", args: "-s /github/workflow/event.json" },
     },
   ],
 };

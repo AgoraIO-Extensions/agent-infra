@@ -218,7 +218,11 @@ test("rejects changes to PR-Agent source, event and credential boundaries", asyn
     ["PR checkout", (w) => { w.jobs["review-isolated"].steps.push({ uses: "actions/checkout@0000000000000000000000000000000000000000" }); }],
     ["PR settings", (w) => { w.jobs.review.steps[0].env.CONFIG__USE_REPO_SETTINGS_FILE = "true"; }],
     ["unpinned job container", (w) => { w.jobs["review-isolated"].container.image = "pragent/pr-agent:github_action"; }],
-    ["unexpected Docker entrypoint", (w) => { w.jobs["review-isolated"].steps[0].with.entrypoint = "/bin/bash"; }],
+    ["review skips event sync", (w) => { w.jobs["review-isolated"].steps.shift(); }],
+    ["probe checks before event sync", (w) => { w.jobs["verify-isolated"].steps.reverse(); }],
+    ["ignorable event check", (w) => { w.jobs["review-isolated"].steps[0]["continue-on-error"] = true; }],
+    ["probe checks only the entrypoint", (w) => { w.jobs["verify-isolated"].steps.at(-1).with.args = "-x /entrypoint.sh"; }],
+    ["unexpected Docker entrypoint", (w) => { w.jobs["review-isolated"].steps.at(-1).with.entrypoint = "/bin/bash"; }],
     ["expanded review token", (w) => { w.jobs["review-isolated"].permissions.actions = "write"; }],
     ["probe write access", (w) => { w.jobs["verify-isolated"].permissions["pull-requests"] = "write"; }],
     ["probe Secret", (w) => { w.jobs["verify-isolated"].steps[1].env = { OPENAI_KEY: "${{ secrets.PR_AGENT_API_KEY }}" }; }],
@@ -235,6 +239,28 @@ test("reserves the pinned PR-Agent Docker Action for the approved workflow", asy
   const uses = workflows["pr-agent-review.yml"].jobs.review.steps[0].uses;
   workflows["ci.yml"].jobs.ci.steps.push({ uses });
   assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only the fixed PR-Agent jobs may use the pinned PR-Agent Action")));
+});
+
+test("the isolated Docker Action probe fails when the event file is absent or empty", async (t) => {
+  const workflows = await actualWorkflows();
+  const { entrypoint, args } = workflows["pr-agent-review.yml"].jobs["verify-isolated"].steps.at(-1).with;
+  const container = await fs.mkdtemp(path.join(os.tmpdir(), "pr-agent-event-"));
+  t.after(() => fs.rm(container, { recursive: true, force: true }));
+  await fs.writeFile(path.join(container, "entrypoint.sh"), "#!/bin/sh\n", { mode: 0o700 });
+  const events = path.join(container, "github/workflow");
+  await fs.mkdir(events, { recursive: true });
+
+  const [operator, file] = args.split(" ");
+  const probe = () => {
+    const result = spawnSync(path.basename(entrypoint), [operator, path.join(container, file)]);
+    assert.ifError(result.error);
+    return result.status;
+  };
+  assert.equal(probe(), 1, "missing event even though the PR-Agent entrypoint exists");
+  await fs.writeFile(path.join(events, "event.json"), "");
+  assert.equal(probe(), 1, "empty event file");
+  await fs.writeFile(path.join(events, "event.json"), '{"action":"opened"}');
+  assert.equal(probe(), 0, "event file delivered into the Action container");
 });
 
 test("keeps PR-Agent Secrets only in the pinned review Action", async () => {

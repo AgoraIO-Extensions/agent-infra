@@ -208,10 +208,11 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
   使用原托管入口。评审组必须由组织限制为
   `AgoraIO-Extensions/agent-infra/.github/workflows/pr-agent-review.yml@refs/heads/main` 直接定义的 job。
 - 隔离组使用 ARC 的 Kubernetes 容器钩子，要求固定摘要的 job 容器。原生 Docker Action 使用同一固定摘要，
-  显式指定镜像的 `/entrypoint.sh`，因钩子会覆盖镜像默认入口。策略校验固定事件、runner group、
-  job 容器、Action、配置和权限，评审凭据只绑定到实际评审的 Action 步骤。
+  显式指定镜像的 `/entrypoint.sh`，因钩子会覆盖镜像默认入口。评审和容器检查都先在 job 容器执行固定步骤，
+  让无共享卷的 Kubernetes 钩子同步 runner 生成的事件文件，并检查文件非空，再启动 Docker Action。
+  策略校验固定事件、runner group、job 容器、Action、配置和权限，评审凭据只绑定到实际评审的 Action 步骤。
 - 容器检查须先将变量设为 `2`，再由有仓库写权限的真人在受保护的 main 上手动运行同一 workflow。
-  该运行使用空权限、不传凭据，分别检查 job 容器和固定摘要的 Action 容器内的入口可执行。
+  该运行使用空权限、不传凭据，在 job 容器检查入口可执行，并在固定摘要的 Action 容器内确认接收到非空事件文件。
   此模式的普通评审继续走托管。真实评审回执和独评仍按 [§9](#9-合并) 核对。
   隔离和回退现场验证通过前保持托管默认。删除开关或设为 `0` 即将新评审切回托管，已调度的评审继续原执行。
 - PR-Agent 不维护自定义 Analysis/Publisher、primary Issue 输入、增量 scope、receipt、Coverage、
