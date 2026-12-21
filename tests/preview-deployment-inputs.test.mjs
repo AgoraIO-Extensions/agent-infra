@@ -922,6 +922,335 @@ function namespacePublisherCli(t) {
 	};
 }
 
+function p3SourceCheck(t) {
+	const f = namespacePublisherCli(t);
+	const output = join(f.dir, "source-check-output");
+	const executor = "a".repeat(40);
+	const source = "b".repeat(40);
+	const inputs = {
+		command: "check-input-source",
+		slot: "p3",
+		branch: "main",
+		source_sha: source,
+	};
+	const binding = createHash("sha256")
+		.update(
+			JSON.stringify([
+				"42",
+				"1",
+				executor,
+				"check-input-source",
+				"p3",
+				"main",
+				source,
+			]),
+		)
+		.digest("hex");
+	const env = {
+		...f.env,
+		GITHUB_SHA: executor,
+		EXECUTOR_SOURCE_SHA: executor,
+		GITHUB_RUN_ATTEMPT: "1",
+		GITHUB_OUTPUT: output,
+		PREVIEW_INPUT_SOURCE_CHECK: binding,
+	};
+	const invoke = (
+		inputOverrides = {},
+		envOverrides = {},
+		args = ["check-input-source"],
+		preload = [],
+	) => {
+		writeFileSync(
+			f.event,
+			JSON.stringify({ inputs: { ...inputs, ...inputOverrides } }),
+		);
+		return spawnSync(process.execPath, [...preload, cli, ...args], {
+			env: { ...env, ...envOverrides },
+			encoding: "utf8",
+			cwd: f.dir,
+		});
+	};
+	return { ...f, output, invoke, env };
+}
+
+test("p3 source check uses only the publisher's named GET and one private main query", (t) => {
+	const f = p3SourceCheck(t);
+	const exe = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+	const git = join(f.dir, "fake-bin", "git");
+	renameSync(git, git + "-fixture");
+	symlinkSync(exe, git);
+	const remote = "ssh://git@example.invalid/project/config.git";
+	execFileSync(exe, [
+		"-C",
+		f.dir,
+		"config",
+		"url.file:///nonexistent.insteadOf",
+		remote,
+	]);
+	const sshLog = join(f.dir, "ssh-log");
+	writeFileSync(
+		join(f.dir, "fake-bin", "ssh"),
+		`#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const key = args.at(args.indexOf("-i") + 1);
+const hosts = args.find(arg => arg.startsWith("UserKnownHostsFile=")).split("=")[1];
+const modes = [key, hosts].map(path => fs.statSync(path).mode & 0o777);
+fs.appendFileSync(${JSON.stringify(sshLog)}, JSON.stringify({args, modes}) + "\\n");
+const result = require("node:child_process").spawnSync(${JSON.stringify(exe)}, ["upload-pack", ${JSON.stringify(f.dir)}], { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`,
+		{ mode: 0o700 },
+	);
+	const result = f.invoke();
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(
+		result.stdout,
+		"PREVIEW_INPUT_SOURCE_CHECK_OK slot=p3 run=42 attempt=1\n",
+	);
+	assert.equal(result.stderr, "");
+	assert.equal(existsSync(f.output), false);
+	assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+	const { args, modes } = JSON.parse(readFileSync(sshLog, "utf8"));
+	assert.deepEqual(modes, [0o600, 0o600]);
+	for (const arg of [
+		"/dev/null",
+		"IdentitiesOnly=yes",
+		"IdentityAgent=none",
+		"BatchMode=yes",
+		"StrictHostKeyChecking=yes",
+		"GlobalKnownHostsFile=/dev/null",
+		"git@example.invalid",
+		"git-upload-pack '/project/config.git'",
+	]) {
+		assert.ok(args.includes(arg), arg);
+	}
+	assert.equal(existsSync(f.requests), false);
+	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+	f.assertClean();
+});
+
+test("p3 source check rejects mixed, wrong-slot, unadmitted and replayed dispatches before reading", (t) => {
+	const f = p3SourceCheck(t);
+	for (const inputs of [
+		{ slot: "p2" },
+		{ slot: undefined },
+		{ command: "prepare-namespace" },
+		{ replace: "true" },
+		{ check_access: true },
+		{ confirm_slot: "p3" },
+		{ original_sampling_attempt: "42/1" },
+		{ pi_checkpoint_sample_sha256: "a".repeat(64) },
+		{ browser_declaration: "{}" },
+		{ recovery_target: "unexpected" },
+		{ parent_run_id: "123" },
+		{ branch: "other" },
+		{ source_sha: "c".repeat(40) },
+	])
+		assertCliFailure(
+			f.invoke(inputs),
+			"PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=identity reason=PREVIEW_INPUT_SOURCE_CHECK_DISPATCH_INVALID",
+		);
+	for (const env of [
+		{ GITHUB_REPOSITORY: "external/test" },
+		{ GITHUB_EVENT_NAME: "push" },
+		{ GITHUB_REF_PROTECTED: "false" },
+		{ GITHUB_REF: "refs/heads/other" },
+		{ GITHUB_WORKFLOW_REF: "unexpected" },
+		{ GITHUB_RUN_ID: "43" },
+		{ GITHUB_RUN_ATTEMPT: "2" },
+		{ PREVIEW_INPUT_SOURCE_CHECK: "" },
+		{ EXECUTOR_SOURCE_SHA: "c".repeat(40) },
+	])
+		assertCliFailure(
+			f.invoke({}, env),
+			"PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=identity reason=PREVIEW_INPUT_SOURCE_CHECK_DISPATCH_INVALID",
+		);
+	assertCliFailure(f.invoke({}, {}, []), "PREVIEW_INPUT_PUBLICATION_FAILED");
+	assert.equal(existsSync(f.kubeRequests), false);
+	assert.equal(existsSync(f.requests), false);
+	assert.equal(existsSync(f.output), false);
+	f.assertClean();
+});
+
+test("p3 source check reports only bounded native evidence for a single private ref read", (t) => {
+	const f = p3SourceCheck(t);
+	const git = join(f.dir, "fake-bin", "git");
+	for (const [status, stderr, stdout, diagnostic] of [
+		[
+			128,
+			"ssh: connect to host hidden.invalid port 22: Connection refused",
+			"",
+			"stage=private_git reason=PRIVATE_MAIN_CONNECTION_FAILED read=check",
+		],
+		[
+			128,
+			"Host key verification failed.",
+			"",
+			"stage=private_git reason=PRIVATE_MAIN_HOST_VERIFICATION_FAILED read=check",
+		],
+		[
+			128,
+			"git@hidden.invalid: Permission denied (publickey).",
+			"",
+			"stage=private_git reason=PRIVATE_MAIN_ACCESS_DENIED read=check",
+		],
+		[
+			128,
+			"ERROR: Repository not found.",
+			"",
+			"stage=private_git reason=PRIVATE_MAIN_ACCESS_DENIED read=check",
+		],
+		[2, "", "", "stage=private_git reason=PRIVATE_MAIN_REF_MISSING read=check"],
+		[
+			0,
+			"",
+			`${f.privateSha}\trefs/heads/main\n\n`,
+			"stage=source reason=PRIVATE_MAIN_REF_INVALID read=check",
+		],
+		[
+			0,
+			"",
+			`${f.privateSha}\trefs/heads/other\n`,
+			"stage=source reason=PRIVATE_MAIN_REF_INVALID read=check",
+		],
+		[
+			128,
+			"fatal: Could not read from remote repository. Connection timed out or permission denied.",
+			diagnosticMarker,
+			"stage=private_git reason=PRIVATE_MAIN_READ_UNKNOWN read=check outcome=unknown",
+		],
+	]) {
+		writeFileSync(
+			git,
+			`#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(f.requests)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+console.error(${JSON.stringify(stderr + "\n" + diagnosticMarker)});
+process.stdout.write(${JSON.stringify(stdout)});
+process.exitCode = ${status};
+`,
+		);
+		assertCliFailure(
+			f.invoke(),
+			"PREVIEW_INPUT_SOURCE_CHECK_FAILED " + diagnostic,
+		);
+		assert.deepEqual(JSON.parse(readFileSync(f.requests, "utf8")), [
+			"ls-remote",
+			"--exit-code",
+			"ssh://git@example.invalid/project/config.git",
+			"refs/heads/main",
+		]);
+		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+		assert.equal(existsSync(f.output), false);
+		f.assertClean();
+		rmSync(f.requests);
+		rmSync(f.reads);
+	}
+});
+
+test("p3 source check and namespace preparation classify only explicit SSH connection failures", (t) => {
+	const f = p3SourceCheck(t);
+	const git = join(f.dir, "fake-bin", "git");
+	rmSync(git);
+	symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), git);
+	const ssh = join(f.dir, "fake-bin", "ssh");
+	const sshLog = join(f.dir, "ssh-log");
+	for (const [stderr, reason, outcome] of [
+		[
+			"ssh: connect to host hidden.invalid port 22: Connection reset by peer",
+			"PRIVATE_MAIN_CONNECTION_FAILED",
+			"",
+		],
+		[
+			"ssh: connect to host hidden.invalid port 22: Operation timed out",
+			"PRIVATE_MAIN_CONNECTION_FAILED",
+			"",
+		],
+		[
+			"ssh: connect to host hidden.invalid port 22: Operation timed out or connection was denied",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+		[
+			"Connection reset by peer",
+			"PRIVATE_MAIN_READ_UNKNOWN",
+			" outcome=unknown",
+		],
+	]) {
+		writeFileSync(
+			ssh,
+			`#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(sshLog)}, "ssh\\n");
+console.error(${JSON.stringify(stderr)});
+process.exit(255);
+`,
+			{ mode: 0o700 },
+		);
+		for (const [command, read, prefix, args] of [
+			[
+				"check-input-source",
+				"check",
+				"PREVIEW_INPUT_SOURCE_CHECK_FAILED",
+				["check-input-source"],
+			],
+			["prepare-namespace", "initial", "PREVIEW_INPUT_PUBLICATION_FAILED", []],
+		]) {
+			assertCliFailure(
+				f.invoke({ command }, {}, args),
+				`${prefix} stage=private_git reason=${reason} read=${read}${outcome}`,
+			);
+			assert.equal(readFileSync(sshLog, "utf8"), "ssh\n");
+			assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+			assert.equal(existsSync(f.output), false);
+			assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+			f.assertClean();
+			rmSync(sshLog);
+			rmSync(f.reads);
+		}
+	}
+});
+
+test("p3 source check attributes a native execution timeout and does not retry", (t) => {
+	const f = p3SourceCheck(t);
+	writeFileSync(
+		join(f.dir, "fake-bin", "git"),
+		`#!/bin/sh
+exec sleep 10
+`,
+	);
+	const preload = join(f.dir, "shorten-native-test-budget.cjs");
+	writeFileSync(
+		preload,
+		`
+const children = require("node:child_process");
+const original = children.execFileSync;
+children.execFileSync = (command, args, options) => {
+	if (command === "git" && args[0] === "ls-remote") {
+		require("node:assert/strict").equal(options.timeout, 120000);
+		require("node:fs").appendFileSync(${JSON.stringify(f.requests)}, JSON.stringify(args) + "\\n");
+		return original(command, args, { ...options, timeout: 1000 });
+	}
+	return original(command, args, options);
+};
+require("node:module").syncBuiltinESMExports();
+`,
+	);
+	assertCliFailure(
+		f.invoke({}, {}, ["check-input-source"], ["--require", preload]),
+		"PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=private_git reason=PRIVATE_MAIN_READ_TIMEOUT read=check",
+	);
+	assert.deepEqual(JSON.parse(readFileSync(f.requests, "utf8")), [
+		"ls-remote",
+		"--exit-code",
+		"ssh://git@example.invalid/project/config.git",
+		"refs/heads/main",
+	]);
+	assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+	assert.equal(existsSync(f.output), false);
+	f.assertClean();
+});
+
 for (const [name, stderr, expected] of [
 	[
 		"denied named source read",
@@ -982,7 +1311,7 @@ test("the namespace publisher CLI distinguishes identity preparation, invalid pr
 });
 
 for (const [command, expected] of [
-	["ls-remote", "PRIVATE_MAIN_READ_FAILED"],
+	["ls-remote", "PRIVATE_MAIN_READ_UNKNOWN read=initial outcome=unknown"],
 	["archive", "PRIVATE_ARCHIVE_READ_FAILED"],
 ]) {
 	test(`the namespace publisher CLI distinguishes private Git ${command} failure`, (t) => {
@@ -1006,6 +1335,37 @@ exec "$0-fixture" "$@"
 		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 	});
 }
+
+test("p3 prepare labels the second private ref failure before any patch", (t) => {
+	const f = namespacePublisherCli(t);
+	const git = join(f.dir, "fake-bin", "git");
+	const seen = join(f.dir, "initial-read-seen");
+	renameSync(git, git + "-fixture");
+	writeFileSync(
+		git,
+		`#!/bin/sh
+if [ "$1" = "ls-remote" ]; then
+	if [ -f '${seen}' ]; then
+		echo 'ssh: connect to host hidden.invalid port 22: Connection refused' >&2
+		exit 128
+	fi
+	touch '${seen}'
+fi
+exec "$0-fixture" "$@"
+`,
+		{ mode: 0o700 },
+	);
+	f.assertFailure(
+		f.invoke(),
+		" stage=private_git reason=PRIVATE_MAIN_CONNECTION_FAILED read=pre_patch",
+	);
+	assert.equal(
+		readFileSync(f.reads, "utf8"),
+		"p3-input-source\np3-deploy-input\n",
+	);
+	assert.ok(readFileSync(f.requests, "utf8").includes('"archive"'));
+	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+});
 
 test("the namespace publisher CLI distinguishes malformed content, missing inputs and private source drift", (t) => {
 	const f = namespacePublisherCli(t);
