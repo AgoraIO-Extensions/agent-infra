@@ -73,6 +73,8 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 	const writer = hostedWriter(env);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
 	const selected = previewSlot(inputs?.slot);
+	const configurationVersion = selected === "p3" && env.PREVIEW_CONFIGURATION_VERSION ? env.PREVIEW_CONFIGURATION_VERSION : undefined;
+	if (configurationVersion && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(configurationVersion)) throw new Error("PREVIEW_CONFIGURATION_INVALID");
 	if (namespace !== previewNamespace(selected) || release !== "agent-infra" || !env.AGENT_INFRA_KUBECONFIG)
 		throw new Error("PREVIEW_TARGET_INVALID");
 	if (phase === "bootstrap-owner") return writer.runId + "/" + writer.attempt;
@@ -191,6 +193,7 @@ export function updateSlot(phase: string, namespace: string, release: string, en
 		const inventory = Object.fromEntries(["plannedObjects", "inventoryComplete"].filter(key => marker.data?.[key]).map(key => [key, field(key)]));
 		function patch(stringData: Record<string, string>) {
 			return withPrivateJson({ metadata: { uid, resourceVersion: version }, data: null, stringData: { ...inventory,
+				...(configurationVersion ? { configurationVersion } : {}),
 				...(stringData.state === "changing" && storedPlan ? { [previewCandidatePlanKey]: storedPlan } : {}),
 				...(stringData.state === "changing" && pendingWithdrawal ? { claudePaseoWithdrawal: pendingWithdrawal } : {}),
 				...stringData,

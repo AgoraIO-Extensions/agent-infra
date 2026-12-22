@@ -194,6 +194,11 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 		assert(inputs?.command === "deploy" && previewSlot(inputs.slot) === previewSlot(slot.id) && privateCommit && commit.test(privateCommit), invalid);
 		const target = await profile(slot);
 		if (!target) return;
+		if (slot.id === "p3" && lstatSync(join(slot.laneRoot, "environments", "p3", "configuration-version.json"), { throwIfNoEntry: false })) {
+			const versionPath = join(slot.laneRoot, "environments", "p3", "configuration-version.json");
+			const version = JSON.parse(readFileSync(versionPath, "utf8"));
+			assert(version?.schemaVersion === 1 && version.slot === "p3" && version.sourceSha === privateCommit && typeof version.version === "string", invalid);
+		}
 		verifyCluster(target, kube);
 		const secret = source(target, kube);
 		assert(isDeepStrictEqual(json(bytes(secret.data["binding.json"])), binding(target)), invalid);
@@ -240,6 +245,20 @@ function readerPermission(target: Profile, kube: Kube) {
 			if (!exists(expected)) kube(["create", "-f", "-", "-o", "name"], JSON.stringify(expected));
 			assert(exists(expected), invalid);
 		}
+	};
+}
+
+function approvedPreviewConfigurationPackage(slot: PreviewSlot, laneRoot: string, privateCommit: string) {
+	assert(slot === "p3" && commit.test(privateCommit) && isAbsolute(laneRoot), invalid);
+	const root = realpathSync(laneRoot);
+	assert(realpathSync(join(root, "environments", "p3", "configuration-version.json")));
+	const metadata = json(readFileSync(join(root, "environments", "p3", "configuration-version.json")));
+	assert(metadata?.schemaVersion === 1 && metadata.slot === "p3" && metadata.sourceSha === privateCommit && uuid.test(metadata.version));
+	return (path: string) => {
+		assert(path.startsWith("environments/p3/") || path.startsWith(".secrets/p3/") || path === "values-p3.yaml" || path === "values-generic-chart-p3.yaml", invalid);
+		const file = join(root, path);
+		assert(realpathSync(file) === file && lstatSync(file).isFile() && (lstatSync(file).mode & 0o077) === 0, invalid);
+		return readFileSync(file);
 	};
 }
 
@@ -308,7 +327,9 @@ if (import.meta.main) {
 		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
 		assert(process.argv.length === 7 && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) && privateCommit && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
 		const slot = previewSlot(id);
-		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit);
+		const approved = slot === "p3"
+			? approvedPreviewConfigurationPackage(slot, laneRoot, privateCommit)
+			: approvedPreviewConfig(slot, laneRoot, privateCommit);
 		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 		const directory = lstatSync(inbox);
 		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);

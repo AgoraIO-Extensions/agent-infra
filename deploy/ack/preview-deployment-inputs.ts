@@ -22,6 +22,13 @@ import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import {
+	configurationVersionBytes,
+	decodePreviewConfigurationPackage,
+	previewConfigurationBindingKey,
+	previewConfigurationPackageKey,
+	previewConfigurationVersionPath,
+} from "./preview-configuration-package.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const control = "agent-infra-preview-control";
@@ -132,6 +139,12 @@ function diagnosedInputSource(config: string, slot: PreviewSlot, env: NodeJS.Pro
 	const response = kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env));
 	return inputBoundary("input", "KUBERNETES_INPUT_INVALID", () =>
 		parseSecret(response, resource).data);
+}
+
+function inputSourceSecret(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics: boolean) {
+	const resource = slot + "-input-source";
+	const response = kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env));
+	return inputBoundary("input", "KUBERNETES_INPUT_INVALID", () => parseSecret(response, resource));
 }
 
 function slotPaths(slot: PreviewSlot) {
@@ -284,10 +297,10 @@ function getSecret(config: string, resource: string, env: NodeJS.ProcessEnv) {
 	return parseSecret(readSecret(config, resource, env), resource);
 }
 
-function privateGitSource(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics: boolean) {
-	const source = diagnostics
+function privateGitSource(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics: boolean, sourceOverride?: Record<string, string>) {
+	const source = sourceOverride ?? (diagnostics
 		? diagnosedInputSource(config, slot, env)
-		: getSecret(config, slot + "-input-source", env).data;
+		: getSecret(config, slot + "-input-source", env).data);
 	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
 	const key = join(work, "id"), hosts = join(work, "known_hosts");
 	const remote = atBoundary("input", "KUBERNETES_INPUT_INVALID", () => {
@@ -357,7 +370,54 @@ function privateMain(work: string, { remote, gitEnv }: ReturnType<typeof private
 }
 
 function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics = false) {
-	const gitSource = privateGitSource(work, config, slot, env, diagnostics);
+	// p3 configuration packages are self-contained. The package source is read from
+	// the existing named Secret and never opens the historical private Git remote.
+	const p3Secret = slot === "p3" ? inputSourceSecret(config, slot, env, diagnostics) : undefined;
+	if (p3Secret) {
+		const secret = p3Secret;
+		if (secret.data?.[previewConfigurationPackageKey]) {
+			const decoded = decodePreviewConfigurationPackage(secret.data[previewConfigurationPackageKey]!);
+			const bindingEncoded = secret.data[previewConfigurationBindingKey];
+			check(bindingEncoded);
+			const binding = JSON.parse(decode(bindingEncoded).toString("utf8"));
+			check(binding?.schemaVersion === 1 && binding.slot === slot && binding.version === decoded.binding.version &&
+				binding.sourceSha === decoded.binding.sourceSha && binding.packageSha256 === decoded.binding.packageSha256 &&
+				binding.namespace === decoded.binding.namespace && binding.installationId === decoded.binding.installationId &&
+				binding.namespaceUid === decoded.binding.namespaceUid);
+			const files = decoded.package.files;
+			const metadata = configurationVersionBytes(decoded.package, decoded.bytes);
+			const source = secret.data;
+			const packageVersion = decoded.binding.version;
+			const packageDigest = decoded.binding.packageSha256;
+			const samePackage = () => {
+				const current = inputSourceSecret(config, slot, env, diagnostics);
+				check(current.metadata.uid === secret.metadata.uid && current.metadata.resourceVersion && current.data?.[previewConfigurationPackageKey] === secret.data?.[previewConfigurationPackageKey] &&
+					current.data?.[previewConfigurationBindingKey] === secret.data?.[previewConfigurationBindingKey]);
+			};
+			const unchangedSince = (from: string, to: string) => {
+				check(from === decoded.package.sourceSha && to === decoded.package.sourceSha);
+				samePackage();
+			};
+			const read = (path: string) => {
+				if (path === previewConfigurationVersionPath) return metadata;
+				const encoded = files[path];
+				return encoded === undefined ? undefined : decode(encoded);
+			};
+			const contains = (path: string) => Object.keys(files).some(name => name === path || name.startsWith(path + "/"));
+			const legacy = () => { throw new Error("PREVIEW_DEPLOY_INPUT_INVALID"); };
+			return {
+				commit: decoded.package.sourceSha,
+				source: { ...source, configurationVersion: packageVersion, configurationSha256: packageDigest },
+				configurationVersion: packageVersion,
+				current: samePackage,
+				unchangedSince,
+				legacy,
+				read,
+				contains,
+			};
+		}
+	}
+	const gitSource = privateGitSource(work, config, slot, env, diagnostics, p3Secret?.data);
 	const { source, remote, gitEnv } = gitSource;
 	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
 	const diagnosedMain = diagnostics && slot === "p3";
@@ -435,7 +495,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		unchangedSince(commit, head);
 		return { repo, head };
 	};
-	return { commit, source, current, unchangedSince, legacy, read, contains };
+	return { commit, source, configurationVersion: undefined, current, unchangedSince, legacy, read, contains };
 }
 
 function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
@@ -737,6 +797,7 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			if (!oidc && !Object.hasOwn(acceptance, "oidc-acceptance.json")) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 		}
 	}
+	if (data.configurationVersion) read(previewConfigurationVersionPath, true);
 	for (const path of paths.required) if (!Object.hasOwn(files, path)) read(path, true);
 	return packedInputs(files, slot, acceptance);
 }
@@ -789,7 +850,14 @@ function checkInputSource(env: NodeJS.ProcessEnv) {
 		mkdtempSync(join(env.RUNNER_TEMP!, "preview-inputs-")));
 	try {
 		const config = inputBoundary("identity", "KUBECONFIG_PREPARATION_FAILED", () => slotKubeconfig(work, env));
-		privateMain(work, privateGitSource(work, config, "p3", env, true), true, "check");
+		const source = inputSourceSecret(config, "p3", env, true);
+		if (source.data?.[previewConfigurationPackageKey]) {
+			const decoded = decodePreviewConfigurationPackage(source.data[previewConfigurationPackageKey]);
+			const encoded = source.data[previewConfigurationBindingKey];
+			check(encoded && isDeepStrictEqual(JSON.parse(decode(encoded).toString("utf8")), decoded.binding));
+		} else {
+			privateMain(work, privateGitSource(work, config, "p3", env, true, source.data), true, "check");
+		}
 		return id;
 	} finally {
 		rmSync(work, { recursive: true, force: true });
@@ -849,6 +917,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		data.current();
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
+			...(data.configurationVersion ? { configurationVersion: data.configurationVersion } : {}),
 			...(recovery ? { recovery } : {}),
 			...(sourceCleanup ? { sourceCleanup } : {}),
 			...(checkpoint === undefined ? {} : { piCheckpointSampleSha256: checkpoint }),
@@ -877,7 +946,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			return decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind);
 		});
 		atBoundary("readback", "KUBERNETES_READBACK_MISMATCH", () => check(matches));
-		return { commit, registryBinding };
+		return { commit, registryBinding, ...(data.configurationVersion ? { configurationVersion: data.configurationVersion } : {}) };
 	} finally {
 		rmSync(work, {recursive:true,force:true});
 	}
@@ -897,6 +966,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
 	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint &&
 		isDeepStrictEqual(bind.recovery, recovery) && isDeepStrictEqual(bind.sourceCleanup, sourceCleanup));
+	if (slot === "p3" && env.PREVIEW_CONFIGURATION_VERSION) check(bind.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION);
 	check(/^[a-f0-9]{40}$/u.test(expectedCommit) && bind.commit === expectedCommit && bind.run === id.run && bind.attempt === id.attempt);
 	const packed = decode(data?.["inputs.gz"]);
 	check(sha(packed) === bind.sha256);
@@ -907,6 +977,11 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(files && typeof files === "object" && !Array.isArray(files) && required.every(path => Object.hasOwn(files, path)));
 	const optional = sourceCleanup ? sourceCleanupRenderInputs(slot) : [];
 	check(Object.keys(files).every(preparing || sampling ? path => required.includes(path) || optional.includes(path) : paths.allowed));
+	if (slot === "p3" && bind.configurationVersion !== undefined && Object.hasOwn(files, previewConfigurationVersionPath)) {
+		const metadata = JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"));
+		check(metadata?.schemaVersion === 1 && metadata.slot === slot && metadata.version === bind.configurationVersion &&
+			metadata.sourceSha === bind.commit && metadata.packageSha256 && /^[a-f0-9]{64}$/u.test(metadata.packageSha256));
+	}
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);
 	}
@@ -933,9 +1008,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			writeFileSync(process.env.GITHUB_OUTPUT, "site_precheck=" + site + "\n", { flag:"a" });
 		} else {
 			check(process.argv[2] === undefined && process.env.GITHUB_OUTPUT);
-			const { commit, registryBinding } = publishInputs(process.env);
+			const { commit, registryBinding, configurationVersion } = publishInputs(process.env);
 			writeFileSync(process.env.GITHUB_OUTPUT, "private_sha=" + commit + "\n" +
-				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : ""), { flag:"a" });
+				(registryBinding ? "registry_binding=" + JSON.stringify(registryBinding) + "\n" : "") +
+				(configurationVersion ? "configuration_version=" + configurationVersion + "\n" : ""), { flag:"a" });
 		}
 	} catch (error) {
 		if (error instanceof PreviewInputFailure) {

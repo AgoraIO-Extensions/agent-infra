@@ -1,11 +1,34 @@
 # 预装选定预览槽位的输入与准入
 
 由负责现场发布的维护者使用原 ACK 预览安装者 kubeconfig。从已审合的公共 main 启动 Node.js 24，
-并核对准确 source 的必需检查。公共多槽位 writer 和私有 helm 环境数据须已审合。相关发布操作遵循
+并核对准确 source 的必需检查。公共多槽位 writer 和槽位配置须已审合。p3 使用上面的版本化配置包，
+其他槽位继续沿用私有 helm 环境数据。相关发布操作遵循
 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
 和 [ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
 
 ## 输入
+
+### p3 版本化配置包
+
+p3 不再依赖私有 Helm Git 远端。原安装者在受保护安装机上准备一个已审合的离线 JSON 配置包，
+包固定 `schemaVersion: 1`、`slot: "p3"`、UUID `version`、配置来源 `sourceSha`、安装身份、可选的
+namespace UID 和本槽位文件的规范 Base64 映射。文件只能位于 `values-p3.yaml`、
+`values-generic-chart-p3.yaml`、`environments/p3/` 或 `.secrets/p3/`，拒绝路径越界、脚本、模板、
+`.git`、符号链接和与 `deploy-materials.json` 声明材料冲突的路径。
+
+安装者使用现有具名 `p3-input-source` 的受保护 patch 权限投递包，命令只读取本地 0600 文件，按
+UID、resourceVersion 和上一个配置版本做条件替换，并回读同一 UID、版本及 SHA-256。失败或响应未知时
+只读回该 Secret，不重试写入。后续更新必须提供当前版本，能够更新现场 namespace UID、网络、容量和一个具名候选，
+版本摘要随包进入同次运行的输入绑定。publisher、writer、材料供应、ECI 准入和浏览器控制都只能使用这份绑定。
+
+```bash
+umask 077
+node deploy/ack/preview-configuration-package.ts provision p3 \
+  /absolute/path/approved-p3-configuration.json [current-version] [current-resourceVersion]
+```
+
+首次 `prepare-namespace` 只投递 lane 和安装身份两个文件。完整部署要求新鲜 NetworkPolicy 证据，
+包缺失、版本漂移、错槽、错误安装、材料冲突或 UID 不一致均在写入前拒绝。
 
 - 选一个 `p2`–`p5`，准备目标提交的私有 helm checkout，传入其 `agent-infra` 目录。
   安装器只读该提交的槽位、安装及证书声明与现役共享准入基线。
@@ -84,6 +107,9 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 停下本次计划并核对实际对象。原有输入归档与业务材料可继续使用。
 
 ### p3 轮换同一仓库的只读授权
+
+该历史入口只服务于旧安装的审计和撤回。新建或更新的 p3 使用上面的版本化配置包，
+不再读取、保留或轮换私有 Helm SSH 凭据。
 
 同槽位写队列空闲时，由原安装者在受保护环境操作。先在 Bitbucket 核实新公钥指纹及其权限，
 确认它是原 AI/helm 仓库的只读仓库授权。只有仓库读权限的实测和授权范围复核都通过后才执行。
