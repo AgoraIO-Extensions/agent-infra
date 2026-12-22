@@ -1942,6 +1942,7 @@ test("B7 a merged PR still emits release, and reopening a ready Issue retriggers
 		),
 	);
 	f.routes["issues?state=open"] = [openIssue];
+	openIssue.updated_at = new Date(f.now + interval).toISOString();
 	f.routes["issues/1"] = {
 		...openIssue,
 		state: "open",
@@ -1952,6 +1953,79 @@ test("B7 a merged PR still emits release, and reopening a ready Issue retriggers
 	const reopened = f.next();
 	assert.ok(reopened.events.some((event) => event.type === "issue-ready"));
 	assert.ok(reopened.sessions.some((session) => session.workspace === "dev-1"));
+});
+
+test("B7 independently closes a ready Issue and emits one reopen recommendation", (t) => {
+	const f = fixture(t);
+	const row = { ...issue(1, false), labels: [] };
+	f.routes["issues?state=open"] = [row];
+	f.routes["issues/1/sub_issues"] = [];
+	f.routes["issues/1/comments"] = [];
+	f.next();
+	row.labels = [{ name: "ready-for-agent" }];
+	row.updated_at = new Date(f.now).toISOString();
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	const closedAt = new Date(f.now).toISOString();
+	f.routes["issues?state=open"] = [];
+	f.routes["issues/1"] = {
+		...row,
+		state: "closed",
+		closed_at: closedAt,
+		updated_at: closedAt,
+	};
+	assert.equal(f.next().sessions.length, 0);
+	const reopenedAt = new Date(f.now + interval).toISOString();
+	row.updated_at = reopenedAt;
+	f.routes["issues?state=open"] = [row];
+	f.routes["issues/1"] = {
+		...row,
+		state: "open",
+		closed_at: null,
+		updated_at: reopenedAt,
+	};
+	f.now += interval;
+	const reopened = f.next();
+	assert.ok(reopened.events.some((event) => event.type === "issue-ready"));
+	assert.ok(reopened.sessions.some((session) => session.workspace === "dev-1"));
+	assert.equal(f.next().events.length, 0);
+});
+
+test("B7 same-round Closes merge emits one release without dev work or replay", (t) => {
+	const f = fixture(t);
+	const row = { ...issue(1, false), labels: [{ name: "ready-for-agent" }] };
+	f.routes["issues?state=open"] = [row];
+	f.routes["issues/1/sub_issues"] = [];
+	f.routes["issues/1/comments"] = [];
+	const pr = pull(8, 1);
+	pr.body = "Closes #1";
+	pr.labels = [{ name: "agent:dsh" }];
+	f.routes[open] = [pr];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	f.next();
+	const mergedPr = merged(8, 1, f.now);
+	f.routes["issues?state=open"] = [];
+	f.routes["issues/1"] = {
+		...row,
+		state: "closed",
+		closed_at: new Date(f.now).toISOString(),
+		updated_at: new Date(f.now).toISOString(),
+	};
+	f.routes[open] = [];
+	f.routes[closed] = [mergedPr];
+	f.routes.tags = [{ name: tag, commit: { sha: mergedPr.merge_commit_sha } }];
+	const mergedRound = f.next();
+	assert.ok(mergedRound.events.some((event) => event.type === "pr-merged"));
+	assert.ok(
+		mergedRound.sessions.some(
+			(session) => session.workspace === `release-${tag}`,
+		),
+	);
+	assert.equal(
+		mergedRound.sessions.some((session) => session.workspace === "dev-1"),
+		false,
+	);
+	assert.equal(f.next().events.length, 0);
 });
 
 test("S1 a parent cycle holds every affected Issue instead of dispatching", (t) => {
