@@ -122,6 +122,28 @@ source 和 cache 数量；计划和 receipt 写入 0700 状态目录。`systemct
 GitHub workflow 绿灯仍只代表 plan artifact 成功；systemd 服务成功且 receipt 为 Ready 才代表
 预热完成。启用严格准入的部署入口仍需实时 `check` 并通过准入，不能把轮询成功当作业务验收。
 
+### 专用评审池双缓存续期
+
+原有 `ack-image-cache-prewarm.service` 也可以执行 PR-Agent 专用池的受控续期。运维环境设置
+`ACK_REVIEW_CACHE_INPUT` 和 `ACK_REVIEW_CACHE_KUBECONFIG` 后，入口优先进入专用模式，不读取 GitHub
+计划、不下载新工件，也不执行普通发布缓存预热。`ACK_REVIEW_CACHE_MODE=status` 只读两组真实
+`status.expireDateTime`，`ACK_REVIEW_CACHE_MODE=reconcile` 在任一组距离到期 30 天内准备下一代，停机跨过
+到期后可用 `recover` 继续未完成代数。状态文件、选择指针和脱敏回执保存在受控目录，普通预热和专用续期共用
+同一个已有锁，重入不会并行创建。
+
+```bash
+ACK_AUTO_PREWARM_STATE_DIR=/var/lib/agent-infra/ack-image-cache
+ACK_REVIEW_CACHE_INPUT=/etc/agent-infra/review-cache-input.json
+ACK_REVIEW_CACHE_KUBECONFIG=/etc/agent-infra/review-kubeconfig
+ACK_REVIEW_CACHE_SELECTION=/etc/agent-infra/review-cache-selection.json
+ACK_REVIEW_CACHE_MODE=reconcile
+```
+
+输入只包含评审池名、固定 runner 镜像摘要和当前 `job`、`action` 的受控引用。每一代使用确定的
+`<pool>-job-gN`、`<pool>-action-gN` 名称，来源、owner、完整镜像集、Ready 100%、UID/ID 及有效期均实时回读。
+两组都合格后，选择指针以当前代数 CAS 写入，失败保留旧指针和在途记录。渲染准入必须传入同一选择指针，入口
+再实时读取两组 ImageCache，旧指针、错组、来源变化、非就绪和临期对象均拒绝切换并保留冷拉或托管回退。
+
 使用 Node.js 24，在受控代码 checkout 中执行。先核对 `ACK image cache plan` 运行来自本仓
 受保护 main、结论成功，回读其触发的 Publish images run/attempt 和 source。以下变量由本次
 已批准部署填入，不能从未验证的 artifact 自动决定目标集群或 source：

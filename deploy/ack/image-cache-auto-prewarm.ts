@@ -5,6 +5,13 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseCachePlan } from "./image-cache.ts";
 import { ensureCachesWithReceipt, kubernetesBackend } from "./image-cache.ts";
+import {
+	commitReviewCacheSelection,
+	kubernetesReviewCacheBackend,
+	reviewCacheRenewalInput,
+	renewReviewCaches,
+	validateReviewCacheRenewalState,
+} from "./review-runners/renew.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const workflow = "ack-image-cache.yml";
@@ -35,15 +42,51 @@ async function atomicJson(path: string, value: unknown) {
 	await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 	await rename(temporary, path);
 }
+
+function reviewPath(value: string | undefined, fallback: string, name: string) {
+	const path = value ?? fallback;
+	assert(path.startsWith("/") && !path.includes("\0"), `${name}_PATH_INVALID`);
+	return path;
+}
+
+export async function runReviewCacheOnce(env: NodeJS.ProcessEnv, stateDir: string) {
+	const inputPath = reviewPath(env.ACK_REVIEW_CACHE_INPUT, "", "ACK_REVIEW_CACHE_INPUT");
+	const kubeconfig = reviewPath(env.ACK_REVIEW_CACHE_KUBECONFIG, "", "ACK_REVIEW_CACHE_KUBECONFIG");
+	const statePath = reviewPath(env.ACK_REVIEW_CACHE_STATE, join(stateDir, "review-cache-state.json"), "ACK_REVIEW_CACHE_STATE");
+	const selectionPath = reviewPath(env.ACK_REVIEW_CACHE_SELECTION, join(stateDir, "review-cache-selection.json"), "ACK_REVIEW_CACHE_SELECTION");
+	const outputPath = reviewPath(env.ACK_REVIEW_CACHE_RECEIPT, join(stateDir, "review-cache-receipt.json"), "ACK_REVIEW_CACHE_RECEIPT");
+	const modeValue = env.ACK_REVIEW_CACHE_MODE ?? "reconcile";
+	const mode = modeValue === "status" ? "status" : modeValue === "recover" ? "recover" : modeValue === "reconcile" || modeValue === "renew" ? "renew" : undefined;
+	assert(mode, "ACK_REVIEW_CACHE_MODE_INVALID");
+	const input = reviewCacheRenewalInput(JSON.parse(await readFile(inputPath, "utf8")));
+	let state;
+	try {
+		state = validateReviewCacheRenewalState(JSON.parse(await readFile(statePath, "utf8")), input);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+	const result = await renewReviewCaches({
+		input,
+		backend: kubernetesReviewCacheBackend(kubeconfig),
+		state,
+		mode,
+		controlledDrill: env.ACK_REVIEW_CACHE_CONTROLLED_DRILL === "true",
+		saveState: async (next) => atomicJson(statePath, next),
+		commitSelection: mode === "status" ? undefined : async (selection, expected) => commitReviewCacheSelection(selectionPath, selection, expected),
+	});
+	await atomicJson(outputPath, result);
+	return result;
+}
 export async function runOnce(env = process.env) {
 	const stateDir = privatePath(env.ACK_AUTO_PREWARM_STATE_DIR ?? "", "ACK_AUTO_PREWARM_STATE_DIR");
 	const dryRun = env.ACK_AUTO_PREWARM_DRY_RUN === "true";
-	const kubeconfig = dryRun ? "" : privatePath(env.ACK_KUBECONFIG ?? "", "ACK_KUBECONFIG");
 	const namespace = env.ACK_NAMESPACE ?? "agent-infra";
-	assert(/^[a-z0-9][a-z0-9-]*$/u.test(namespace), "CACHE_TARGET_INVALID");
+	if (!env.ACK_REVIEW_CACHE_INPUT) assert(/^[a-z0-9][a-z0-9-]*$/u.test(namespace), "CACHE_TARGET_INVALID");
 	await mkdir(stateDir, { recursive: true, mode: 0o700 });
 	const lock = await acquireLock(join(stateDir, "prewarm.lock"));
 	try {
+		if (env.ACK_REVIEW_CACHE_INPUT) return await runReviewCacheOnce(env, stateDir);
+		const kubeconfig = dryRun ? "" : privatePath(env.ACK_KUBECONFIG ?? "", "ACK_KUBECONFIG");
 		const defaultHead = command(["gh", "api", `repos/${repository}/git/ref/heads/main`, "--jq", ".object.sha"]);
 		const runs = JSON.parse(command(["gh", "run", "list", "--repo", repository, "--workflow", workflow, "--status", "success", "--limit", "20", "--json", "databaseId,headSha,attempt,status,conclusion,event,createdAt"])) as PlanRun[];
 		const run = selectLatestPlanRun(runs, "*");
@@ -92,4 +135,7 @@ export async function runOnce(env = process.env) {
 		try { await unlink(join(stateDir, "prewarm.lock")); } catch { /* retain the lock if release fails */ }
 	}
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runOnce().then(result => console.info(JSON.stringify(result))).catch(error => { const message = error instanceof Error ? error.message : ""; console.error(/^CACHE_[A-Z_]+$/u.test(message) ? message : "CACHE_PREWARM_FAILED"); process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) runOnce().then(result => {
+	console.info(JSON.stringify(result));
+	if ((result as { status?: string }).status === "failed" || (result as { status?: string }).status === "blocked") process.exitCode = 1;
+}).catch(error => { const message = error instanceof Error ? error.message : ""; console.error(/^CACHE_[A-Z_]+$/u.test(message) || /^ACK_REVIEW_CACHE_[A-Z_]+$/u.test(message) ? message : "CACHE_PREWARM_FAILED"); process.exitCode = 1; });

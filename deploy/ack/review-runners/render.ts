@@ -16,7 +16,7 @@ import {
 	podSecurity,
 	reviewBoundary,
 } from "./boundary.ts";
-import { type ReviewRunnerConfig, reviewRunnerConfig } from "./config.ts";
+import { applyReviewCacheSelection, type ReviewRunnerConfig, reviewRunnerConfig } from "./config.ts";
 import { verifyReviewCaches } from "./image-cache.ts";
 
 const controllerChartChecksum =
@@ -146,6 +146,7 @@ function render() {
 			"controller-chart": { type: "string" },
 			"scale-set-chart": { type: "string" },
 			"cache-kubeconfig": { type: "string" },
+			"cache-selection": { type: "string" },
 		},
 	});
 	const {
@@ -158,7 +159,10 @@ function render() {
 			"provide --config, --controller-chart and --scale-set-chart",
 		);
 	}
-	const config = reviewRunnerConfig(JSON.parse(readFileSync(path, "utf8")));
+	let config = reviewRunnerConfig(JSON.parse(readFileSync(path, "utf8")));
+	if (values["cache-selection"]) {
+		config = applyReviewCacheSelection(config, JSON.parse(readFileSync(values["cache-selection"], "utf8")));
+	}
 	const caches = verifyReviewCaches(config, values["cache-kubeconfig"]);
 	const controller = resolve(controllerChart);
 	const scaleSet = resolve(scaleSetChart);

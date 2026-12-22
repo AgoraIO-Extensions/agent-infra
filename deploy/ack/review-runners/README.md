@@ -153,6 +153,31 @@ node deploy/ack/review-runners/renew.ts \
   --output "$REVIEW_CACHE_RECEIPT"
 ```
 
+原有 `ack-image-cache-prewarm.service` 可以在同一受控维护周期调用续期入口。设置专用输入后，轮询器只执行
+`status` 或可恢复的 `reconcile`，不会读取 GitHub 计划、下载新工件或运行普通发布缓存预热；状态、选择指针和回执
+均写入受控状态目录。专用入口使用独立 kubeconfig 和固定本地输入，缺少任一引用、目标或回执路径会失败关闭。
+
+```bash
+ACK_AUTO_PREWARM_STATE_DIR=/var/lib/agent-infra/ack-image-cache \
+ACK_REVIEW_CACHE_INPUT=/etc/agent-infra/review-cache-input.json \
+ACK_REVIEW_CACHE_KUBECONFIG=/etc/agent-infra/review-kubeconfig \
+ACK_REVIEW_CACHE_SELECTION=/etc/agent-infra/review-cache-selection.json \
+ACK_REVIEW_CACHE_MODE=reconcile \
+node deploy/ack/image-cache-auto-prewarm.ts
+```
+
+选择文件是准入重装指针。渲染发布清单时显式传入它，入口会先校验池名称、代数、两组 UID/ID，再以指针中的两组
+引用实时读取 ImageCache；文件写入使用当前代数比较并交换，指针已被其他受控维护周期推进时保留当前选择并返回脱敏失败原因。
+
+```sh
+node deploy/ack/review-runners/render.ts \
+  --config "$review_inputs" \
+  --cache-selection "$REVIEW_CACHE_SELECTION" \
+  --cache-kubeconfig "$review_kubeconfig" \
+  --controller-chart "$arc_controller_archive" \
+  --scale-set-chart "$arc_scale_set_archive" > "$review_manifest"
+```
+
 `--action status` 只读当前两组并输出下一次续期时间，`--action recover` 在再次进入续期窗口后继续处理已保存的在途 generation。
 `current` 表示尚未进入窗口且没有替换，`preparing` 或 `ready` 表示下一代仍在受控准备，`switched` 表示
 selection 已提交。`blocked` 和 `failed` 只输出脱敏 reason 与下一次安全处理方式。任何一组来源变化、错组、

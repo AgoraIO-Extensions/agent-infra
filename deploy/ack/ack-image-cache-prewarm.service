@@ -1,5 +1,5 @@
 [Unit]
-Description=ACK image cache prewarm from trusted GitHub plan artifacts
+Description=ACK image cache prewarm and controlled review-cache maintenance
 After=network-online.target
 Wants=network-online.target
 

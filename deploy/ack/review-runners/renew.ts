@@ -89,6 +89,8 @@ export type ReviewCacheRenewalResult = {
 	controlledDrill: boolean;
 };
 
+export type ReviewCacheSelectionExpected = Record<CacheKind, ReviewCacheReference>;
+
 const safeReasons = new Set([
 	"REVIEW_CACHE_INPUT_INVALID",
 	"REVIEW_CACHE_STATE_INVALID",
@@ -168,7 +170,7 @@ export function reviewCacheRenewalInput(value: unknown): ReviewCacheRenewalInput
 	const caches = record(item.caches);
 	exactKeys(caches, ["job", "action"], "REVIEW_CACHE_INPUT_INVALID");
 	if (!Object.hasOwn(caches, "job") || !Object.hasOwn(caches, "action")) throw new Error("REVIEW_CACHE_INPUT_INVALID");
-	return {
+	const parsed = {
 		schemaVersion: 1,
 		name: item.name,
 		runnerImage: item.runnerImage,
@@ -178,6 +180,13 @@ export function reviewCacheRenewalInput(value: unknown): ReviewCacheRenewalInput
 			action: reference(caches.action, item.name, "action"),
 		},
 	};
+	if (
+		parsed.caches.job.uid === parsed.caches.action.uid ||
+		parsed.caches.job.id === parsed.caches.action.id
+	) {
+		throw new Error("REVIEW_CACHE_INPUT_INVALID");
+	}
+	return parsed;
 }
 
 export function reviewCacheImages(input: ReviewCacheRenewalInput, kind: CacheKind): string[] {
@@ -259,6 +268,44 @@ function initialState(input: ReviewCacheRenewalInput): ReviewCacheRenewalState {
 	};
 }
 
+function sameReference(a: ReviewCacheReference, b: ReviewCacheReference) {
+	return a.name === b.name && a.uid === b.uid && a.id === b.id;
+}
+
+export function reviewCacheSelection(value: unknown, name?: string): ReviewCacheSelection {
+	const item = record(value, "REVIEW_CACHE_SELECTION_INVALID");
+	exactKeys(item, ["schemaVersion", "kind", "name", "generation", "selectedAt", "caches"], "REVIEW_CACHE_SELECTION_INVALID");
+	if (
+		item.schemaVersion !== 1 ||
+		item.kind !== "ack-review-cache-selection" ||
+		typeof item.name !== "string" ||
+		(name !== undefined && item.name !== name) ||
+		!Number.isInteger(item.generation) ||
+		(item.generation as number) < 1 ||
+		typeof item.selectedAt !== "string" ||
+		!iso(item.selectedAt)
+	) {
+		throw new Error("REVIEW_CACHE_SELECTION_INVALID");
+	}
+	const caches = record(item.caches, "REVIEW_CACHE_SELECTION_INVALID");
+	exactKeys(caches, ["job", "action"], "REVIEW_CACHE_SELECTION_INVALID");
+	const parsed = {
+		schemaVersion: 1 as const,
+		kind: "ack-review-cache-selection" as const,
+		name: item.name,
+		generation: item.generation as number,
+		selectedAt: item.selectedAt,
+		caches: {
+			job: reference(caches.job, item.name, "job"),
+			action: reference(caches.action, item.name, "action"),
+		},
+	};
+	if (parsed.caches.job.uid === parsed.caches.action.uid || parsed.caches.job.id === parsed.caches.action.id) {
+		throw new Error("REVIEW_CACHE_SELECTION_INVALID");
+	}
+	return parsed;
+}
+
 export function validateReviewCacheRenewalState(value: unknown, input: ReviewCacheRenewalInput): ReviewCacheRenewalState {
 	const state = record(value, "REVIEW_CACHE_STATE_INVALID");
 	if (state.schemaVersion !== 1 || state.name !== input.name || !Number.isInteger(state.generation) || (state.generation as number) < 1) throw new Error("REVIEW_CACHE_STATE_INVALID");
@@ -274,8 +321,9 @@ export function validateReviewCacheRenewalState(value: unknown, input: ReviewCac
 		const item = record(selected[kind], "REVIEW_CACHE_STATE_INVALID");
 		const { expiresAt, ...referenceValue } = item;
 		const ref = reference(referenceValue, input.name, kind);
-		if (ref.name !== input.caches[kind].name || ref.uid !== input.caches[kind].uid || ref.id !== input.caches[kind].id) throw new Error("REVIEW_CACHE_STATE_MISMATCH");
 		if (typeof expiresAt !== "string") throw new Error("REVIEW_CACHE_STATE_INVALID");
+		if (expiresAt && !iso(expiresAt)) throw new Error("REVIEW_CACHE_STATE_INVALID");
+		if (referenceGeneration(ref) !== result.generation) throw new Error("REVIEW_CACHE_STATE_INVALID");
 		result.selected[kind] = { ...ref, expiresAt };
 	}
 	if (state.pending !== undefined) {
@@ -286,7 +334,7 @@ export function validateReviewCacheRenewalState(value: unknown, input: ReviewCac
 		for (const kind of cacheKinds) {
 			if (!Object.hasOwn(caches, kind)) continue;
 			const item = record(caches[kind], "REVIEW_CACHE_STATE_INVALID");
-			if (typeof item.name !== "string" || !item.name.startsWith(`${input.name}-${kind}-g${pending.generation}`) || !Number.isInteger(item.attempt) || (item.attempt as number) < 0 || (item.attempt as number) > retryGeneration) throw new Error("REVIEW_CACHE_STATE_INVALID");
+			if (typeof item.name !== "string" || !Number.isInteger(item.attempt) || (item.attempt as number) < 0 || (item.attempt as number) > retryGeneration || item.name !== generatedName(input.name, kind, pending.generation, item.attempt as number)) throw new Error("REVIEW_CACHE_STATE_INVALID");
 			const pendingCache: PendingCache = { name: item.name, attempt: item.attempt as number };
 			if (item.reference !== undefined) pendingCache.reference = reference(item.reference, input.name, kind);
 			next[kind] = pendingCache;
@@ -325,7 +373,7 @@ export async function renewReviewCaches(options: {
 	mode?: "renew" | "recover" | "status";
 	controlledDrill?: boolean;
 	saveState?: (state: ReviewCacheRenewalState) => Promise<void>;
-	commitSelection?: (selection: ReviewCacheSelection) => Promise<void>;
+	commitSelection?: (selection: ReviewCacheSelection, expected: ReviewCacheSelectionExpected) => Promise<void>;
 }): Promise<ReviewCacheRenewalResult> {
 	const now = options.now ?? Date.now;
 	const currentTime = now();
@@ -345,12 +393,13 @@ export async function renewReviewCaches(options: {
 		const base = () => resultBase(input, activeState, now(), options.controlledDrill ?? false);
 		const current: Record<CacheKind, ReviewCacheObject> = {} as Record<CacheKind, ReviewCacheObject>;
 		for (const kind of cacheKinds) {
-			const value = await options.backend.get(input.caches[kind].name);
+			const currentReference = activeState.selected[kind];
+			const value = await options.backend.get(currentReference.name);
 			if (!value) throw new Error("REVIEW_CACHE_CURRENT_MISSING");
-			identity(value, input, kind, input.caches[kind], false);
+			identity(value, input, kind, currentReference, false);
 			ready(value, false);
 			current[kind] = value;
-			activeState.selected[kind] = snapshot(value, input.caches[kind]);
+			activeState.selected[kind] = snapshot(value, currentReference);
 		}
 		const expiry = Math.min(...cacheKinds.map((kind) => Date.parse(current[kind].expiresAt!)));
 		const due = currentTime >= expiry - reviewCacheRenewalWindowSeconds * 1000;
@@ -385,6 +434,7 @@ export async function renewReviewCaches(options: {
 					value ??= await options.backend.get(entry.name);
 				}
 				if (value) {
+					if (value.name !== entry.name) throw new Error("REVIEW_CACHE_NEXT_SOURCE_MISMATCH");
 					if (entry.reference && (value.uid !== entry.reference.uid || value.id !== entry.reference.id)) throw new Error("REVIEW_CACHE_NEXT_SOURCE_MISMATCH");
 					if (value.namespace || value.owner !== input.name || !sameImages(value.images, reviewCacheImages(input, kind)) || value.reuse !== "false" || value.flash === "true" || (value.pullSecrets !== undefined && (!Array.isArray(value.pullSecrets) || value.pullSecrets.length !== 0)) || value.deleting) throw new Error("REVIEW_CACHE_NEXT_SOURCE_MISMATCH");
 					if (["Failed", "ProviderFailed", "Expired", "UpdateFailed"].includes(value.phase ?? "")) {
@@ -420,6 +470,7 @@ export async function renewReviewCaches(options: {
 			references[kind] = entry.reference;
 			snapshots[kind] = snapshot(value!, entry.reference);
 		}
+		if (references.job.uid === references.action.uid || references.job.id === references.action.id) throw new Error("REVIEW_CACHE_NEXT_SOURCE_MISMATCH");
 		pending.phase = "committing";
 		await save();
 		if (!options.commitSelection) throw new Error("REVIEW_CACHE_SELECTION_REQUIRED");
@@ -431,7 +482,7 @@ export async function renewReviewCaches(options: {
 				generation: pending.generation,
 				selectedAt: new Date(now()).toISOString(),
 				caches: references,
-			});
+			}, activeState.selected);
 		} catch {
 			throw new Error("REVIEW_CACHE_SELECTION_FAILED");
 		}
@@ -534,6 +585,41 @@ async function atomicJson(path: string, value: unknown) {
 	await rename(temporary, path);
 }
 
+function referenceGeneration(reference: ReviewCacheReference) {
+	const match = /-g(\d+)(?:-retry\d+)?$/u.exec(reference.name);
+	return match ? Number(match[1]) : undefined;
+}
+
+/** Install the re-render input only when the persisted pointer still names the expected generation. */
+export async function commitReviewCacheSelection(
+	path: string,
+	selection: ReviewCacheSelection,
+	expected: ReviewCacheSelectionExpected,
+) {
+	if (!path.startsWith("/")) throw new Error("REVIEW_CACHE_SELECTION_FAILED");
+	const next = reviewCacheSelection(selection);
+	const expectedGeneration = referenceGeneration(expected.job);
+	if (expectedGeneration === undefined || expectedGeneration !== referenceGeneration(expected.action) || next.generation !== expectedGeneration + 1) {
+		throw new Error("REVIEW_CACHE_SELECTION_FAILED");
+	}
+	let current: ReviewCacheSelection | undefined;
+	try {
+		current = reviewCacheSelection(JSON.parse(await readFile(path, "utf8")), next.name);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw new Error("REVIEW_CACHE_SELECTION_FAILED");
+		if (expectedGeneration !== 1) {
+			throw new Error("REVIEW_CACHE_SELECTION_FAILED");
+		}
+	}
+	if (current) {
+		if (current.generation === next.generation && sameReference(current.caches.job, next.caches.job) && sameReference(current.caches.action, next.caches.action)) return;
+		if (current.generation !== expectedGeneration || !sameReference(current.caches.job, expected.job) || !sameReference(current.caches.action, expected.action)) {
+			throw new Error("REVIEW_CACHE_SELECTION_FAILED");
+		}
+	}
+	await atomicJson(path, next);
+}
+
 async function readState(path: string, input: ReviewCacheRenewalInput) {
 	try {
 		return validateReviewCacheRenewalState(JSON.parse(await readFile(path, "utf8")), input);
@@ -590,7 +676,7 @@ async function main() {
 			mode,
 			controlledDrill: values["controlled-drill"],
 			saveState: async (next) => atomicJson(values.state!, next),
-			commitSelection: mode === "status" || !selectionOutput ? undefined : async (selection) => atomicJson(selectionOutput, selection),
+			commitSelection: mode === "status" || !selectionOutput ? undefined : async (selection, expected) => commitReviewCacheSelection(selectionOutput, selection, expected),
 		});
 	});
 	await atomicJson(values.output, result);

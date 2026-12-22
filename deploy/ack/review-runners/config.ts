@@ -64,6 +64,15 @@ function jobImageRegistryHost(value: unknown): string | undefined {
 export type CacheKind = "job" | "action";
 export type CacheReference = { name: string; uid: string; id: string };
 
+export type ReviewCacheSelection = {
+	schemaVersion: 1;
+	kind: "ack-review-cache-selection";
+	name: string;
+	generation: number;
+	selectedAt: string;
+	caches: Record<CacheKind, CacheReference>;
+};
+
 function cacheReferences(
 	value: unknown,
 	pool: string,
@@ -101,6 +110,40 @@ function cacheReferences(
 		throw new Error("review job and action require distinct image caches");
 	}
 	return result;
+}
+
+function selectionTimestamp(value: unknown): value is string {
+	return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u.test(value) && Number.isFinite(Date.parse(value));
+}
+
+export function reviewCacheSelection(value: unknown, pool: string): ReviewCacheSelection {
+	const item = record(value);
+	if (
+		Object.keys(item).some((key) => !["schemaVersion", "kind", "name", "generation", "selectedAt", "caches"].includes(key)) ||
+		item.schemaVersion !== 1 ||
+		item.kind !== "ack-review-cache-selection" ||
+		item.name !== pool ||
+		!Number.isInteger(item.generation) ||
+		(item.generation as number) < 1 ||
+		!selectionTimestamp(item.selectedAt)
+	) {
+		throw new Error("invalid review cache selection");
+	}
+	const caches = cacheReferences(item.caches, pool);
+	if (!caches.job || !caches.action) throw new Error("review cache selection requires job and action caches");
+	return {
+		schemaVersion: 1,
+		kind: "ack-review-cache-selection",
+		name: pool,
+		generation: item.generation as number,
+		selectedAt: item.selectedAt as string,
+		caches: { job: caches.job, action: caches.action },
+	};
+}
+
+export function applyReviewCacheSelection(config: ReviewRunnerConfig, value: unknown): ReviewRunnerConfig {
+	const selection = reviewCacheSelection(value, config.name);
+	return { ...config, jobImageCaches: selection.caches };
 }
 
 function ipv4Number(address: string): number {
