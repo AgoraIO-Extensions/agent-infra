@@ -67,7 +67,8 @@ export function planFromIndexes(lines: string, sourceSha: string): CachePlan {
 		const amd64 = entry.platformDigests?.["linux/amd64"];
 		const arm64 = entry.platformDigests?.["linux/arm64"];
 		assert(typeof amd64 === "string" && digest.test(amd64) && amd64 !== entry.indexDigest, "CACHE_RELEASE_ARCH_INVALID");
-		if (arm64 !== undefined || Object.hasOwn(entry, "platforms")) {
+		// A current index has one amd64 child. Still validate both children of historical indexes.
+		if (arm64 !== undefined) {
 			assert(typeof arm64 === "string" && digest.test(arm64) && arm64 !== entry.indexDigest &&
 				arm64 !== amd64, "CACHE_RELEASE_ARCH_INVALID");
 		}

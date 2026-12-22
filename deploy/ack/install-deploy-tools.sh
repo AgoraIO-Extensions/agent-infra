@@ -64,6 +64,7 @@ case "$profile" in
 	directory-tls|kubectl-pnpm) install_pnpm=1 ;;
 	receiver) install_gh=1 ;;
 	production-status) install_helm=1 ;;
+	pilot) install_gh=1; install_helm=1; install_pnpm=1 ;;
 	production-accept)
 		install_gh=1
 		install_helm=1

@@ -29,7 +29,7 @@ on:
         type: string
         default: ""
       smoke:
-        description: Run the two-architecture release smoke with an isolated tag
+        description: Run the linux/amd64 release smoke with an isolated tag
         required: false
         type: boolean
         default: false
@@ -111,21 +111,10 @@ jobs:
           path: ${{ runner.temp }}/signed-own-entry.json
 
   infrastructure:
-    name: Standard template images (${{ matrix.platform }})
+    name: Standard template images (linux/amd64)
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.smoke == true || inputs.full_release == true))
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [linux/amd64, linux/arm64]
-        include:
-          - platform: linux/amd64
-            architecture: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            architecture: arm64
-            runner: ubuntu-24.04-arm
     steps:
       - name: Validate release source
         env:
@@ -161,7 +150,7 @@ jobs:
         run: echo "$GHCR_TOKEN" | docker login ghcr.io --username github-actions --password-stdin
       - name: Build and publish standard templates and custom base
         env:
-          PLATFORM: ${{ matrix.platform }}
+          PLATFORM: linux/amd64
           STANDARD_BROWSER_DECLARATION: ${{ inputs.browser_declaration || '' }}
           RELEASE_SOURCE_SHA: ${{ env.RELEASE_SOURCE_SHA }}
         run: |
@@ -181,7 +170,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
         with:
           if-no-files-found: warn
-          name: template-images-${{ matrix.architecture }}-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
+          name: template-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/templates.json
             ${{ runner.temp }}/templates.json.runtime-probe.json
@@ -208,7 +197,7 @@ jobs:
       - name: Download verified image receipts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: template-images-*-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
+          pattern: template-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/receipts
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -218,7 +207,7 @@ jobs:
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: echo "$GHCR_TOKEN" | docker login ghcr.io --username github-actions --password-stdin
-      - name: Publish multi-architecture indexes
+      - name: Publish amd64 indexes
         run: |
           set -o pipefail
           GITHUB_SHA="$RELEASE_SOURCE_SHA" node deploy/release/publish-image-indexes.mjs "$IMAGE_TAG" \
@@ -237,23 +226,12 @@ jobs:
           path: ${{ runner.temp }}/published-indexes.jsonl
 
   platform:
-    name: Platform business images (${{ matrix.platform }})
+    name: Platform business images (linux/amd64)
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
       (github.event_name == 'workflow_dispatch' && inputs.full_release == true)
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [linux/amd64, linux/arm64]
-        include:
-          - platform: linux/amd64
-            architecture: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            architecture: arm64
-            runner: ubuntu-24.04-arm
     steps:
       - name: Validate release source
         env:
@@ -289,7 +267,7 @@ jobs:
         run: echo "$GHCR_TOKEN" | docker login ghcr.io --username github-actions --password-stdin
       - name: Build and publish Platform images
         env:
-          PLATFORM: ${{ matrix.platform }}
+          PLATFORM: linux/amd64
           RELEASE_SOURCE_SHA: ${{ env.RELEASE_SOURCE_SHA }}
         run: |
           test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE_SHA"
@@ -299,7 +277,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
         with:
           if-no-files-found: error
-          name: platform-images-${{ matrix.architecture }}-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
+          name: platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/platform-images.json
 
@@ -323,7 +301,7 @@ jobs:
       - name: Download verified image receipts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: platform-images-*-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
+          pattern: platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/receipts
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -333,7 +311,7 @@ jobs:
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: echo "$GHCR_TOKEN" | docker login ghcr.io --username github-actions --password-stdin
-      - name: Publish multi-architecture Platform indexes
+      - name: Publish amd64 Platform indexes
         run: |
           set -o pipefail
           GITHUB_SHA="$RELEASE_SOURCE_SHA" node deploy/release/publish-image-indexes.mjs "$IMAGE_TAG" \

@@ -11,7 +11,7 @@ import {
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-const { directory, target, job, measured, failure } = JSON.parse(
+const { directory, target, job, measured, failure, pilot } = JSON.parse(
 	process.env.PROTECTED_PREFLIGHT_FIXTURE,
 );
 const args = process.argv.slice(2);
@@ -41,6 +41,10 @@ const singular = {
 	serviceaccount: "serviceaccounts",
 };
 const state = get();
+if (pilot) {
+	assert.equal(args[3], "agent-infra");
+	assert.notEqual(name, "production-preflight-results");
+}
 
 if (command === "get" && kind === "namespace") {
 	reply({
@@ -236,12 +240,17 @@ if (command === "get" && kind === "namespace") {
 				writeFileSync(witness, JSON.stringify(counters));
 				return send(403, { schemaVersion: 1, code: "RUNTIME_GRANT_INVALID" });
 			}
-			// The tool registered this run's attempt before the only model request it sends.
-			const attempts = await createPreflightAttemptStore(() =>
-				JSON.stringify(get().store),
-			).read(measured);
-			assert.equal(attempts.at(-1).origin.validationId, original.executionId);
-			assert.equal(attempts.at(-1).terminal, undefined);
+			if (pilot) {
+				assert.equal(get().store, undefined);
+				assert.match(original.executionId, /^template-validation-[a-f0-9-]+$/u);
+			} else {
+				// The production chain registers its attempt before the only model request it sends.
+				const attempts = await createPreflightAttemptStore(() =>
+					JSON.stringify(get().store),
+				).read(measured);
+				assert.equal(attempts.at(-1).origin.validationId, original.executionId);
+				assert.equal(attempts.at(-1).terminal, undefined);
+			}
 			assert.equal(get().networkPolicyReads, 1);
 			const ref = randomUUID();
 			const binding = {

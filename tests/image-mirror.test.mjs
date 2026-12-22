@@ -70,6 +70,39 @@ const platformNames = [
 	"platform-worker",
 	"enterprise-directory-sync",
 ];
+test("publication mirror only selects amd64 child manifests, including single-platform indexes", () => {
+	const lines = (names, mutate = () => {}) =>
+		names
+			.map((name) => {
+				const row = JSON.parse(indexLine(name, "v1.2.3"));
+				delete row.platformDigests["linux/arm64"];
+				row.platforms = row.platformDigests;
+				mutate(row);
+				return JSON.stringify(row);
+			})
+			.join("\n");
+	const plan = planFromPublication(
+		lines(templateNames),
+		lines(platformNames),
+		sha,
+	);
+	assert.deepEqual(
+		plan.images.map((image) => image.digest),
+		[...templateNames, ...platformNames].map((name) =>
+			digestOf(name + "-amd64"),
+		),
+	);
+	assert.throws(() =>
+		planFromPublication(
+			lines(templateNames, (row) => {
+				row.platformDigests = { "linux/arm64": digestOf("other") };
+			}),
+			lines(platformNames),
+			sha,
+		),
+	);
+});
+
 test("the publication mirror includes the fixed receiver amd64 manifest", () => {
 	const receiver = "ack-4438-receiver";
 	const templates = [...templateNames, "agents-anywhere-adapter", receiver]
@@ -1551,6 +1584,29 @@ test("renders a summary without the internal prefix", () => {
 			images: [],
 		}),
 		/MIRROR_SMOKE_PUBLICATION/u,
+	);
+});
+
+test("an existing non-amd64 target cannot satisfy a mirror request", async () => {
+	const bytes = "manifest-of-web";
+	const digest = digestOf(bytes);
+	const prefix = "registry.example/x";
+	const plan = parseMirrorReferences(`${ghcr}/web@${digest}`);
+	const registry = fakeRegistry(
+		{ [`${prefix}/web@${digest}`]: bytes },
+		{
+			platform: () => ({
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				os: "linux",
+				architecture: "arm64",
+			}),
+		},
+	);
+	const result = await mirrorImages(plan, prefix, registry);
+	assert.equal(result.images[0].reason, "MIRROR_PLATFORM_INVALID");
+	assert.equal(
+		registry.calls.some((entry) => entry[0] === "copy"),
+		false,
 	);
 });
 
