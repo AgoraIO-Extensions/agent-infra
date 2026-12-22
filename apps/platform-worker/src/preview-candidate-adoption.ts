@@ -26,7 +26,9 @@ import {
 	readPreviewCandidateDecisionsV1,
 	writePreviewCandidateDecisionsV1,
 } from "@agent-infra/model-catalog";
+import { ConversationRuntimeHostError } from "@agent-infra/platform-core";
 import type { V1ConfigMap, V1Pod, V1Secret } from "@kubernetes/client-node";
+import type { ConversationRuntimeOptionsV2 } from "./conversation-runtime.js";
 import type { WorkerKubernetesClientV1 } from "./kubernetes-client.js";
 
 const invalid = () => new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
@@ -456,6 +458,62 @@ export function createWorkerPreviewCandidateAdoptionV1(options: {
 			};
 		},
 	};
+}
+
+/** Hold a Worker decision for the installed candidate and exact original Session. */
+export function createWorkerCandidateDecisionHoldV1({
+	stdio,
+	candidate,
+	expectedCandidateTarget,
+	adoption: candidateAdoption,
+}: {
+	readonly stdio?: PaseoStdioCandidateBindingV1;
+	readonly candidate?:
+		| PaseoStdioCandidateBindingV1
+		| ClaudePaseoCandidateBindingV1;
+	readonly expectedCandidateTarget?: string;
+	readonly adoption?: ReturnType<typeof createWorkerPreviewCandidateAdoptionV1>;
+}): ConversationRuntimeOptionsV2["holdCandidateDecision"] {
+	return candidate || expectedCandidateTarget
+		? async ({ agentId, actorId, principalKind, operation, session }) => {
+				if (agentId !== (candidate?.target.agentId ?? expectedCandidateTarget))
+					return undefined;
+				if (stdio && session && !session.paseoStdioCandidate) return undefined;
+				if (
+					session?.paseoStdioCandidate &&
+					(!stdio ||
+						!isDeepStrictEqual(
+							session.paseoStdioCandidate,
+							paseoStdioCandidateIdentityV1(stdio),
+						))
+				)
+					throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+				if (
+					!candidate ||
+					!candidateAdoption ||
+					(!(operation === "session.reserve" && principalKind === "worker") &&
+						(principalKind !== "user" ||
+							!candidate.scope.userIds.includes(actorId)))
+				)
+					throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+				const owner = candidateAdoption.localOwner(operation);
+				const { receipt } = await candidateAdoption.acquire(owner);
+				return Object.assign(
+					(assertReleaseCurrent?: () => Promise<void>) =>
+						candidateAdoption.release(owner, undefined, assertReleaseCurrent),
+					{
+						assertCurrent() {
+							if (receipt.validUntil <= Date.now())
+								throw new ConversationRuntimeHostError(
+									"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
+									true,
+									{ notSent: true },
+								);
+						},
+					},
+				);
+			}
+		: undefined;
 }
 
 export function createPreviewCandidateDecisionApp(

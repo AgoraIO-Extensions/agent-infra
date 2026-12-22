@@ -32,6 +32,8 @@ import {
 	matchConnectionRegistrationReceiptV1,
 	verifyConnectionRegistrationTemplateV1,
 } from "@agent-infra/contracts/runtime/connection-install-node";
+import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
+import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
 	ConnectionInstallationErrorV1,
 	type ConnectionManualInstallationCurrentV1,
@@ -64,12 +66,16 @@ import {
 } from "./connection-principal-pin-rules.js";
 import { exactPayload } from "./conversation-dispatch-validation.js";
 import postgres from "./observed-postgres.js";
+import { paseoStdioSessionBindingMatchesV1 } from "./preview-candidate-admission.js";
 
 type Transaction = Parameters<
 	Parameters<ReturnType<typeof drizzle>["transaction"]>[0]
 >[0];
 type Row = Record<string, unknown>;
 type ManualCommand = ConnectionManualInstallationClaimV1["command"]["command"];
+type DispatchReceiver = NonNullable<
+	ConnectionManualInstallationClaimV1["receiver"]
+>;
 
 const manualCommands: readonly ManualCommand[] = [
 	"prepare",
@@ -98,6 +104,151 @@ function unavailable(): never {
 
 function sha256(value: string) {
 	return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function candidateDecisionLive(validUntil: number | undefined) {
+	return validUntil === undefined
+		? sql`true`
+		: sql`clock_timestamp() < to_timestamp(${validUntil}::double precision / 1000)`;
+}
+
+/** Candidate origin comes from the allocation and its frozen original prepare, not today's Agent default. */
+async function readDispatchReceiver(
+	tx: Transaction,
+	current: ConnectionManualInstallationCurrentV1,
+): Promise<DispatchReceiver> {
+	const { reference, preparation } = current;
+	const [source] = await tx.execute<{
+		policy: {
+			namespace?: string;
+			configurationRevision?: number;
+			workloadRevision?: number;
+			imageDigest?: string;
+		} | null;
+		pod_in_p3: boolean | null;
+		candidate_marked: boolean;
+		audits: {
+			agentId: string;
+			actorId: string;
+			details: {
+				sandboxId?: string;
+				sessionGeneration?: number;
+				paseoStdioCandidate?: unknown;
+			} | null;
+		}[];
+		prepares: {
+			status: string;
+			payload: {
+				schemaVersion?: number;
+				conversationId?: string;
+				sessionGeneration?: number;
+				deployment?: unknown;
+				modelProjection?: unknown;
+			} | null;
+		}[];
+	}>(sql`
+		select s.resource_policy as policy,
+			s.resource_observation->'resources' @> jsonb_build_array(jsonb_build_object(
+				'kind','Pod','namespace','agent-infra-preview-p3','uid',${preparation.podUid}::text)) as pod_in_p3,
+			(exists (select 1 from platform.conversation_audit_events a
+				where a.conversation_id=s.conversation_id and a.action='conversation.sandbox.allocated'
+					and a.details ? 'paseoStdioCandidate')
+			or exists (select 1 from platform.outbox_items o
+				where o.scope_type='conversation' and o.scope_id=s.conversation_id
+					and o.operation='conversation.sandbox.reconcile.v1'
+					and (o.payload #> '{modelProjection,standardTemplateBinding,paseoStdioCandidate}' is not null
+						or o.payload #> '{lifecycle,source,modelProjection,standardTemplateBinding,paseoStdioCandidate}' is not null))) as candidate_marked,
+			array(select jsonb_build_object('agentId',a.agent_id,'actorId',a.actor_id,'details',a.details)
+				from platform.conversation_audit_events a
+				where a.conversation_id=s.conversation_id and a.action='conversation.sandbox.allocated'
+					and (a.details->>'sandboxId'=s.sandbox_id or a.details->'sessionGeneration'=to_jsonb(s.session_generation))
+				limit 2) as audits,
+			array(select jsonb_build_object('status',o.status,'payload',o.payload)
+				from platform.outbox_items o where o.scope_type='conversation' and o.scope_id=s.conversation_id
+					and o.operation='conversation.sandbox.reconcile.v1'
+					and o.payload->'sessionGeneration'=to_jsonb(s.session_generation)
+				limit 2) as prepares
+		from platform.session_sandbox_allocations s
+		where s.sandbox_id=${preparation.sandboxId} and s.conversation_id=${reference.conversationId}
+			and s.actor_id=${current.user.userId} and s.agent_id=${reference.agentId}
+			and s.session_generation=${reference.sessionGeneration}
+	`);
+	if (!source) return { kind: "denied" };
+	// Leave other installations on their historical path. A p3 Worker must
+	// still distinguish another slot's candidate from an ordinary receiver.
+	if (
+		source.policy?.namespace !== "agent-infra-preview-p3" &&
+		!source.pod_in_p3
+	)
+		return { kind: source.candidate_marked ? "other-candidate" : "legacy" };
+	const [prepare] = source.prepares;
+	const payload = prepare?.payload;
+	const policy = source.policy;
+	if (
+		!policy ||
+		source.prepares.length !== 1 ||
+		prepare?.status !== "succeeded" ||
+		payload?.schemaVersion !== 1 ||
+		payload.conversationId !== reference.conversationId ||
+		payload.sessionGeneration !== reference.sessionGeneration
+	)
+		return { kind: "denied" };
+	try {
+		const deployment = validateAgentWorkloadDesiredV1(payload.deployment);
+		const projection = validateRuntimeModelProjectionV4(
+			payload.modelProjection,
+		);
+		const binding = projection.standardTemplateBinding;
+		if (
+			deployment.agentId !== reference.agentId ||
+			deployment.desiredState !== "running" ||
+			deployment.runtimeManifest.interactionMode !== "platform-adapter" ||
+			deployment.configRevision !== policy.configurationRevision ||
+			deployment.workloadRevision !== policy.workloadRevision ||
+			deployment.imageDigest !== policy.imageDigest ||
+			projection.agentId !== reference.agentId ||
+			projection.configurationRevision !== policy.configurationRevision ||
+			binding.imageDigest !== policy.imageDigest
+		)
+			return { kind: "denied" };
+		const [audit] = source.audits;
+		const originalAuditMatches =
+			source.audits.length === 1 &&
+			audit?.agentId === reference.agentId &&
+			audit.actorId === current.user.userId &&
+			audit.details?.sandboxId === preparation.sandboxId &&
+			audit.details.sessionGeneration === reference.sessionGeneration;
+		if (
+			!binding.paseoStdioCandidate &&
+			(!source.candidate_marked ||
+				(originalAuditMatches &&
+					audit?.details &&
+					!Object.hasOwn(audit.details, "paseoStdioCandidate"))) &&
+			!binding.claudePaseoScope &&
+			!(binding.driver === "claude" && binding.transport === "paseo-sdk-pod")
+		)
+			return { kind: "ordinary" };
+		const candidate = PaseoStdioCandidateIdentityV1Schema.safeParse(
+			audit?.details?.paseoStdioCandidate,
+		);
+		if (
+			!originalAuditMatches ||
+			policy.namespace !== "agent-infra-preview-p3" ||
+			source.pod_in_p3 !== true ||
+			!candidate.success ||
+			!candidate.data.sourceCommit ||
+			!paseoStdioSessionBindingMatchesV1(candidate.data, projection)
+		)
+			return { kind: "denied" };
+		return {
+			kind: "p3-stdio",
+			candidate: candidate.data,
+			templateBinding: binding,
+			runtimeRevision: deployment.configRevision,
+		};
+	} catch {
+		return { kind: "denied" };
+	}
 }
 
 /** §13.5.6 final Session predicate; the installation command has its own CAS/lease. */
@@ -659,6 +810,12 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					update platform.connection_manual_installations set revoke_state='sending', revision=revision+1,
 						updated_at=clock_timestamp() where authorization_id=${authorization.authorizationId}
 				`);
+			const receiver =
+				command.command === "prepare" ||
+				command.command === "begin" ||
+				command.command === "confirm"
+					? await readDispatchReceiver(tx, current)
+					: undefined;
 			return {
 				command: {
 					commandId: input.commandId,
@@ -668,8 +825,26 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				},
 				authorization,
 				current,
+				...(receiver && { receiver }),
 				installation: this.#installation(row),
 			};
+		});
+	}
+
+	/** An admission denial has no Host request to reconcile. Seal only this undelivered attempt. */
+	async rejectUndelivered(input: {
+		readonly commandId: string;
+		readonly attemptId: string;
+		readonly attemptOwner: string;
+		readonly authorizationId: string;
+		readonly command: "begin" | "confirm";
+	}) {
+		return this.#transaction(async (tx) => {
+			const row = await this.#lockInstallation(tx, input.authorizationId);
+			const command =
+				row && (await this.#sending(tx, input, input.command, false, true));
+			if (command?.delivery_digest === null)
+				await this.#finishCommand(tx, input.commandId, "rejected");
 		});
 	}
 
@@ -926,8 +1101,8 @@ export class PostgresConnectionManualInstallationStoreV1 {
 		readonly authorizationId: string;
 		readonly supplyAttemptId: string;
 		readonly confirmed: boolean;
-	}): Promise<void> {
-		await this.#transaction(async (tx) => {
+	}): Promise<string | undefined> {
+		return this.#transaction(async (tx) => {
 			const row = await this.#lockInstallation(tx, input.authorizationId);
 			const status = await this.#sending(tx, input, "status", false, true);
 			if (
@@ -1000,6 +1175,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 				update platform.connection_installation_commands set status='completed', updated_at=clock_timestamp()
 				where id=${input.commandId}
 			`);
+			return original.id as string;
 		});
 	}
 
@@ -1230,6 +1406,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 		readonly attemptOwner: string;
 		readonly authorizationId: string;
 		readonly candidate: ConnectionManualConfirmCandidateV1;
+		readonly candidateValidUntil?: number;
 	}): Promise<
 		| {
 				readonly outcome: "pinned";
@@ -1278,11 +1455,12 @@ export class PostgresConnectionManualInstallationStoreV1 {
 					authorization.principal.id,
 					authorization.reference.executionId,
 				);
-				const holds = this.#phaseHolds({
+				const phaseHolds = this.#phaseHolds({
 					...input,
 					phase: "confirm_binding_readback",
 					template,
 				});
+				const holds = sql`${phaseHolds} and ${candidateDecisionLive(input.candidateValidUntil)}`;
 				if (
 					!current ||
 					!manualTemplateMatchesCurrentV1(
@@ -1549,6 +1727,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 		readonly attemptId: string;
 		readonly attemptOwner: string;
 		readonly authorizationId: string;
+		readonly candidateValidUntil?: number;
 		readonly publication: {
 			readonly commitDigest: string;
 			/** Epoch milliseconds. */
@@ -1589,6 +1768,7 @@ export class PostgresConnectionManualInstallationStoreV1 {
 						and c.command='confirm' and c.status='sending'
 						and c.attempt_id=${input.attemptId} and c.attempt_owner=${input.attemptOwner}
 						and c.attempt_expires_at > clock_timestamp()
+						and ${candidateDecisionLive(input.candidateValidUntil)}
 						and a.id=${input.authorizationId} and a.status='confirmed' and a.expires_at > clock_timestamp()
 						and m.registration_state='registered' and m.supply_state='confirmed'
 						and m.revoke_state='not_required' and m.descriptor_digest=${row.descriptor_digest as string}

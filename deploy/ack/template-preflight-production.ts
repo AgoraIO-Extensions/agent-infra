@@ -72,7 +72,7 @@ export async function persistProtectedTemplateFailure(measurement: ProtectedMeas
 
 type Forward = { child: Pick<ChildProcess, "exitCode" | "signalCode">; failed: boolean };
 
-export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, input: {
+export function protectedTemplateLifecycle(measurement: ProtectedMeasurement | undefined, input: {
 	name: string; templateId: string; imageDigest: string; sourceCommit: string; outputDirectory: string; identityFile: string;
 	publicKey: string;
 }) {
@@ -96,16 +96,18 @@ export function protectedTemplateLifecycle(measurement: ProtectedMeasurement, in
 			checkReceiver(podUid, readPod, forward);
 		},
 		async storeSuccess() {
+			if (!measurement) return;
 			await persistProtectedTemplateSuccess(measurement, input);
 			passed = true;
 		},
 		async storeFailure() {
+			if (!measurement) return;
 			try {
 				await persistProtectedTemplateFailure(measurement, input);
 			} catch { /* Without a terminal the attempt stays unknown, and a later run measures it again. */ }
 		},
 		async storeCleanup() {
-			if (passed) await noteProtectedAdoption(measurement.tuple, measurement.attemptId);
+			if (passed && measurement) await noteProtectedAdoption(measurement.tuple, measurement.attemptId);
 		},
 	};
 }
@@ -129,7 +131,7 @@ export async function requireProtectedRuntimeV4(origin: string, serviceToken: st
 export async function runProtectedTemplateRuntime(input: {
 	generatedJob: string;
 	privateKey: KeyObject;
-	measurement: ProtectedMeasurement;
+	measurement: Pick<ProtectedMeasurement, "validationId">;
 	podUid: string;
 	conversationId?: string;
 	job: RuntimeBinding;

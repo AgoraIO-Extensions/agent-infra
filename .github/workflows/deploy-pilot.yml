@@ -1,0 +1,72 @@
+name: Deploy pilot
+run-name: ${{ github.event_name }} | deploy-pilot | ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published version tag
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: deploy-production
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.repository == 'AgoraIO-Extensions/agent-infra' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-pilot.yml@refs/heads/main'
+    runs-on: agent-infra-deploy
+    environment: production
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Checkout protected deployment code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned clients
+        run: |
+          echo /home/runner/externals/node24/bin >> "$GITHUB_PATH"
+          bash deploy/ack/install-deploy-tools.sh pilot
+
+      - name: Resolve tag and amd64 publication
+        id: release
+        env:
+          PILOT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: node deploy/ack/pilot-release.ts
+
+      - name: Checkout published application
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          ref: ${{ steps.release.outputs.sha }}
+          persist-credentials: false
+
+      - name: Build template preflight dependencies
+        env:
+          pnpm_config_registry: https://registry.npmmirror.com
+        run: |
+          for root in . app; do
+            pnpm -C "$root" install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...
+            pnpm -C "$root" --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build
+          done
+
+      - name: Deploy digest-pinned images and publish Codex
+        env:
+          PILOT_HELM_COMMIT: ${{ vars.PILOT_HELM_COMMIT }}
+          KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
+        run: node deploy/ack/pilot-deploy.ts

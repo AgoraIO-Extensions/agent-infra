@@ -407,6 +407,23 @@ export async function runDeployedTemplatePreflightJob(input) {
 	return templatePreflightPassed(job);
 }
 
+// Only this entry can select the pilot path. Never take an authorization flag
+// from a Job, or let an ordinary deployed/preview caller opt out of reservation.
+export async function runPilotTemplatePreflightJob(file) {
+	const { readPilotCandidate } = await import("./pilot-dispatch.ts");
+	const input = await readPilotCandidate(file);
+	const { job } = prepareDeployedTemplatePreflightJob(input);
+	const [preflight, validation] = await Promise.all([
+		loadAppSourceModule(job.worktree, "deploy/ack/template-model-preflight.mjs",
+			["renderTemplatePreflightPod"], "PREFLIGHT_APP_SOURCE_UNSUPPORTED"),
+		loadAppSourceModule(job.worktree, "deploy/ack/template-validation.mjs",
+			["templatePreflightValidationReceipt"], "PREFLIGHT_APP_SOURCE_UNSUPPORTED"),
+	]);
+	const app = { render: preflight.renderTemplatePreflightPod, validationReceipt: validation.templatePreflightValidationReceipt };
+	await runTemplatePreflight(job, false, false, undefined, { app, pilot: true });
+	return templatePreflightPassed(job);
+}
+
 function templatePreflightPassed(job) {
 	return { schemaVersion: 1, kind: "ack-template-preflight", templateId: job.templateId, status: "passed" };
 }
@@ -1027,11 +1044,10 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, app, setProductionStage, setQualificationStage, setPreviewStage,
+	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage,
 } = {}) {
 	setProductionStage?.("runtime-inputs");
-	// Only the protected tool (`--production-job`) passes setProductionStage; a preview App never admits production.
-	assert(job.namespace !== "agent-infra" || (app && setProductionStage), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
+	assert(job.namespace !== "agent-infra" || (app && (setProductionStage || pilot)), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const scope = qualification?.scope;
 	const mirror = scope?.approved.imageTransport;
 	const podImageReference = scope?.podImageReference ?? job.imageReference;
@@ -1114,7 +1130,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		return { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered };
 	})();
 	setProductionStage?.("measurement-reservation");
-	const protectedMeasurement = await prepareProtectedMeasurement(job, validationTarget, templatePreflightJobCapacityPolicy(job),
+	const reservation = pilot ? undefined : await prepareProtectedMeasurement(job, validationTarget, templatePreflightJobCapacityPolicy(job),
 		agentCompute, name, (args, input) => run([
 			"--kubeconfig", job.kubeconfig, "-n", "agent-infra-deployer", "--request-timeout=30s", ...args,
 		], input), async () => {
@@ -1122,6 +1138,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			await preparePod();
 			setProductionStage?.("measurement-reservation");
 		});
+	// A pilot still uses the protected sender, ephemeral signing key and UID-bound
+	// cleanup. Its per-invocation validation ID has no external attempt store.
+	const protectedMeasurement = pilot ? { validationId: `template-validation-${randomUUID()}` } : reservation;
 	setProductionStage?.("pod-prepare");
 	const identityFile = join(job.outputDirectory, "owned-resource-identities.json");
 	// After the registration, a failure before the receiver lifecycle below takes over still ends this run's attempt
@@ -1137,14 +1156,14 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		if (trackOwnedResources) await writeFile(identityFile, "{}\n", { mode: 0o600, flag: "wx" });
 		return { sessionCompute, prepared, trackOwnedResources, privateDirectory: await mkdtemp(join(tmpdir(), "ack-template-private-")) };
 	})().catch(async (error) => {
-		if (protectedMeasurement) await persistProtectedTemplateFailure(protectedMeasurement, job).catch(() => {});
+		if (reservation) await persistProtectedTemplateFailure(reservation, job).catch(() => {});
 		throw error;
 	});
 	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } = prepared;
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
 	let firstFailure;
-	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(protectedMeasurement, { ...job, name, identityFile, publicKey });
+	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(reservation, { ...job, name, identityFile, publicKey });
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
 		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });

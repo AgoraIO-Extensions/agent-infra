@@ -70,24 +70,24 @@ test("publication metadata selects architecture manifests and rejects the index 
 	);
 });
 
-test("full-release index publication uses same-source architecture digests and fails closed on missing or mixed receipts", async () => {
+test("full-release indexes accept one linux/amd64 receipt per image and reject missing, mixed or foreign architectures", async () => {
 	const temp = await mkdtemp(join(tmpdir(), "agent-infra-indexes-"));
 	try {
-		const receipts = ["amd64", "arm64"].map((arch, index) => ({
+		const receipt = {
 			schemaVersion: 1,
 			commitSha: sha,
-			platform: `linux/${arch}`,
+			platform: "linux/amd64",
 			images: Object.fromEntries(
 				names.map((name) => [
 					name,
 					{
 						repository: `${prefix}/${name}`,
-						digest: `sha256:${String(index + 2).repeat(64)}`,
+						digest: `sha256:${"2".repeat(64)}`,
 					},
 				]),
 			),
-		}));
-		const paths = [join(temp, "amd64.json"), join(temp, "arm64.json")];
+		};
+		const path = join(temp, "amd64.json");
 		const log = join(temp, "docker.log");
 		const docker = join(temp, "docker.mjs");
 		await writeFile(
@@ -96,7 +96,7 @@ test("full-release index publication uses same-source architecture digests and f
 import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(process.env.DOCKER_LOG, JSON.stringify(args) + '\\n');
-if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify({manifests:['amd64','arm64'].map((architecture,index)=>({digest:'sha256:'+((process.env.FAKE_WRONG_INDEX || (process.env.FAKE_WRONG_LATEST && args.at(-1).endsWith(":latest"))) ? "9" : String(index+2)).repeat(64),platform:{os:'linux',architecture}}))}));
+if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify({manifests:(process.env.FAKE_EXTRA_ARCH ? ['amd64','arm64'] : ['amd64']).map((architecture,index)=>({digest:'sha256:'+((process.env.FAKE_WRONG_INDEX || (process.env.FAKE_WRONG_LATEST && args.at(-1).endsWith(":latest"))) ? "9" : String(index+2)).repeat(64),platform:{os:'linux',architecture}}))}));
 `,
 		);
 		await chmod(docker, 0o755);
@@ -107,7 +107,7 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 					join(root, "deploy/release/publish-image-indexes.mjs"),
 					tag,
 					names.join(","),
-					...paths,
+					path,
 				],
 				{
 					encoding: "utf8",
@@ -122,8 +122,7 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 					},
 				},
 			);
-		for (let index = 0; index < paths.length; index++)
-			await writeFile(paths[index], JSON.stringify(receipts[index]));
+		await writeFile(path, JSON.stringify(receipt));
 		const result = run();
 		assert.equal(result.status, 0, result.stderr);
 		const calls = (await readFile(log, "utf8"))
@@ -139,8 +138,8 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 				"create",
 				"--tag",
 				`${prefix}/${names[index]}:main`,
+				"--prefer-index=true",
 				`${prefix}/${names[index]}@sha256:${"2".repeat(64)}`,
-				`${prefix}/${names[index]}@sha256:${"3".repeat(64)}`,
 			]);
 		const release = run({ GITHUB_REF: "refs/tags/v1.2.3" }, "v1.2.3");
 		assert.equal(release.status, 0, release.stderr);
@@ -164,6 +163,11 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 			.split("\n")
 			.map(JSON.parse)
 			.filter((value) => value.reference.endsWith(":v1.2.3"));
+		for (const row of versionIndexes) {
+			assert.deepEqual(row.platformDigests, {
+				"linux/amd64": `sha256:${"2".repeat(64)}`,
+			});
+		}
 		const lastVersionReadback = releaseCalls.findLastIndex(
 			(args) => args[2] === "inspect" && args.at(-1).endsWith(":v1.2.3"),
 		);
@@ -213,20 +217,26 @@ if(args[1] === 'imagetools' && args[2] === 'inspect') console.log(JSON.stringify
 				};
 			},
 			(value) => {
-				value.platform = "linux/amd64";
+				value.platform = "linux/arm64";
+			},
+			(value) => {
+				value.images.duplicate = value.images[names[0]];
 			},
 		]) {
 			await rm(log, { force: true });
-			const changed = structuredClone(receipts[1]);
+			const changed = structuredClone(receipt);
 			mutate(changed);
-			await writeFile(paths[1], JSON.stringify(changed));
+			await writeFile(path, JSON.stringify(changed));
 			const failure = run();
 			assert.notEqual(failure.status, 0);
 			assert.match(failure.stderr, /receipt/);
 			await assert.rejects(readFile(log));
 		}
 
-		await writeFile(paths[1], JSON.stringify(receipts[1]));
+		await writeFile(path, JSON.stringify(receipt));
+		const extra = run({ FAKE_EXTRA_ARCH: "true" });
+		assert.notEqual(extra.status, 0);
+		assert.match(extra.stderr, /published index/);
 		const wrongIndex = run(
 			{ FAKE_WRONG_INDEX: "true", GITHUB_REF: "refs/tags/v1.2.3" },
 			"v1.2.3",
