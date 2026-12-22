@@ -13,7 +13,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { issueOf, parseWorktrees } from "./cleanup.mjs";
-import { identityKey, remote } from "./coordinate-check.mjs";
+import { identityKey, readCachedLanes, remote } from "./coordinate-check.mjs";
 import { linesBackward } from "./hook.mjs";
 import { simpleCommands } from "./shell.mjs";
 import {
@@ -303,9 +303,11 @@ function related(session, record, tree, owners, dir, api, read) {
 	const dev = positiveNumber(/^dev-(\d+)\b/.exec(session.workspace)?.[1]);
 	const review = positiveNumber(/^review-(\d+)\b/.exec(session.workspace)?.[1]);
 	const namedIssue = positiveNumber(
-		/\bIssue\s*#(\d+)\b/i.exec(session.title)?.[1],
+		session.namedIssue ?? /\bIssue\s*#(\d+)\b/i.exec(session.title)?.[1],
 	);
-	const namedPr = positiveNumber(/\bPR\s*#(\d+)\b/i.exec(session.title)?.[1]);
+	const namedPr = positiveNumber(
+		session.namedPr ?? /\bPR\s*#(\d+)\b/i.exec(session.title)?.[1],
+	);
 	// Orca's default branch can start with a numeric account suffix. A review
 	// workspace identifies a PR, and release/accept suffixes can be tags.
 	const branchIssue =
@@ -520,9 +522,11 @@ function activity({
 		const closed = issue.state === "closed" || issue.notPlanned;
 		if (
 			(closed && (!issue.closedAt || at >= issue.closedAt)) ||
-			(!issue.child &&
-				attempt("map", () => api.allowed(number), session.orcaSessionId) ===
-					false)
+			attempt(
+				"lane",
+				() => api.active(number, session.orcaSessionId),
+				session.orcaSessionId,
+			) === true
 		)
 			drift = { issue: number, actionAt: at };
 	}
@@ -553,26 +557,90 @@ function collect(run, findings, home, now, dir) {
 		}
 	}
 	const sessions = [];
-	for (const host of ["local", remote]) {
-		const source = host === remote ? "remote-list" : "orca-list";
-		const list = attempt(source, () => orca(run, host, "agent", "list"));
-		if (!list) continue;
-		if (!Array.isArray(list.agents) || list.truncated)
-			findings.push({ signal: "supervisor-unreadable", source });
-		if (Array.isArray(list.agents))
-			for (const session of list.agents)
-				sessions.push({ host, session, source });
+	const cachedLanes = attempt("github-cache", () =>
+		readCachedLanes({ dir, now }),
+	);
+	const unreadableHosts = [];
+	if (cachedLanes?.sessions) {
+		for (const session of cachedLanes.sessions)
+			sessions.push({
+				host: session.host,
+				session,
+				source: session.host === remote ? "remote-list" : "orca-list",
+			});
+		unreadableHosts.push(...(cachedLanes.unreadableHosts ?? []));
+	} else {
+		for (const host of ["local", remote]) {
+			const source = host === remote ? "remote-list" : "orca-list";
+			const list = attempt(source, () => orca(run, host, "agent", "list"));
+			if (!list) {
+				unreadableHosts.push(host);
+				continue;
+			}
+			if (!Array.isArray(list.agents) || list.truncated)
+				findings.push({ signal: "supervisor-unreadable", source });
+			if (Array.isArray(list.agents))
+				for (const session of list.agents)
+					sessions.push({ host, session, source });
+		}
 	}
-	if (!sessions.length) return;
 	const trees = sessions.some(({ host }) => host === "local")
 		? attempt("git", () =>
 				parseWorktrees(run("git", ["worktree", "list", "--porcelain"])),
 			)
 		: [];
+	const eligibleSessions = sessions.filter(
+		({ session, host }) =>
+			!session ||
+			(session?.state !== "done" &&
+				(session?.repo === "agent-infra" ||
+					(!session?.repo &&
+						host === "local" &&
+						(session?.worktreeId?.startsWith?.("folder:") ||
+							trees?.some(
+								(tree) => tree.path === session?.worktreeId?.split?.("::")[1],
+							))))),
+	);
+	sessions.splice(0, sessions.length, ...eligibleSessions);
+	if (!sessions.length) return;
+	const laneInput = cachedLanes ?? {
+		sessions: sessions.map(({ host, session }) => ({ host, ...session })),
+		unreadableHosts,
+		hosts: Object.fromEntries(
+			["local", remote].map((host) => [
+				host,
+				{
+					developers: sessions.filter(
+						({ host: current, session }) =>
+							current === host &&
+							/^dev-[1-9]\d*\b/.test(session?.workspace ?? ""),
+					).length,
+				},
+			]),
+		),
+		workspaces: Object.fromEntries(
+			["local", remote].map((host) => [
+				host,
+				[
+					...new Set(
+						sessions
+							.filter(({ host: current }) => current === host)
+							.map(({ session }) => session?.workspace)
+							.filter(Boolean),
+					),
+				],
+			]),
+		),
+		owners: new Set(
+			sessions.map(({ session }) => session?.workspace).filter(Boolean),
+		),
+	};
+	const api = attempt("github", () =>
+		github(run, dir, now, findings, laneInput),
+	);
 	const candidates = new Map();
 	let folders;
 	let files;
-	let api;
 	const owners = attempt("owners", () => readOwners({ dir }));
 	for (const { host, session, source } of sessions) {
 		if (!session || typeof session !== "object") {
@@ -731,8 +799,6 @@ function collect(run, findings, home, now, dir) {
 						sessionId,
 					)
 				: null;
-		if (api === undefined)
-			api = attempt("github", () => github(run, dir, now, findings));
 		const work =
 			api && owners && (away ? tree : trees)
 				? attempt(

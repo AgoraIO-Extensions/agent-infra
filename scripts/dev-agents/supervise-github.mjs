@@ -1,7 +1,6 @@
 // Supplement the shared round only with data the coordinator doesn't read.
 // No coordinator checkpoint, session proposals, or state changes on GitHub.
 
-import { commentRejectionReason } from "../../.github/scripts/pr-gates.mjs";
 import {
 	observedPull,
 	pullRuns,
@@ -17,49 +16,13 @@ function check(ok) {
 
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 
-// Only direct decisions in the map's designated section count. A reference
-// elsewhere (even in the outside issue's own scope) grants no permission.
-function concurrent(map, number) {
-	check(
-		map.number === 6015 &&
-			!map.pull_request &&
-			typeof map.body === "string" &&
-			map.user?.type === "User" &&
-			!commentRejectionReason(null, {
-				author_association: map.author_association,
-			}),
-	);
-	const parts = map.body
-		.replace(/<!--[\s\S]*?-->/g, "")
-		.replace(/^`{3}[\s\S]*?^`{3}.*$/gm, "")
-		.split(/^### 既有决定与执行边界[ \t]*\r?$/m);
-	check(parts.length === 2);
-	const section = parts[1].split(/^#{1,3}\s/m)[0].trim();
-	check(section.length > 0);
-	let allowed = false;
-	let denied = false;
-	for (const line of section.split(/\r?\n/)) {
-		const ids =
-			/^\s*[-*] (#[1-9]\d*(?:[、，, ]+#[1-9]\d*)*)\s*(?:可以|可|允许)并发(?:继续|推进|进行)?(?=[，。；,;\s]|$)/.exec(
-				line,
-			)?.[1];
-		if (ids?.match(/#\d+/g).includes(`#${number}`)) allowed = true;
-		if (
-			/暂停|不允许并发|禁止并发|停止并发/.test(line) &&
-			line.match(/#\d+/g)?.includes(`#${number}`)
-		)
-			denied = true;
-	}
-	check(!allowed || !denied);
-	return allowed;
-}
-
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
-export function github(run, dir, now, findings) {
+export function github(run, dir, now, findings, lanes) {
 	const reads = roundReads();
 	const facts = readGitHubRound({
 		dir,
 		now,
+		lanes,
 		run: (...args) => reads.request(() => run(...args)),
 	});
 	if (
@@ -102,6 +65,11 @@ export function github(run, dir, now, findings) {
 	};
 
 	const held = new Set(facts.held.map((h) => h.item));
+	for (const host of facts.lanes?.unreadableHosts ?? [])
+		findings.push({
+			signal: "supervisor-unreadable",
+			source: host === "10.90.0.129" ? "remote-list" : "orca-list",
+		});
 	const affected = new Set(
 		facts.held.map((h) => h.issue).filter(positiveNumber),
 	);
@@ -165,7 +133,7 @@ export function github(run, dir, now, findings) {
 			affected.add(row.issue);
 		}
 	}
-	if (held.size) {
+	if ([...held].some((item) => item !== "local" && item !== "10.90.0.129")) {
 		const numbers = (name) =>
 			[...held]
 				.filter((k) => k.startsWith(`${name}:`))
@@ -208,14 +176,13 @@ export function github(run, dir, now, findings) {
 		);
 		const updatedAt = Date.parse(row.updated_at);
 		const closedAt = Date.parse(row.closed_at) || null;
-		// §5.3 permits parallel ownership through native sub-issues of
-		// a map child. Use only GitHub's same-repository parent relation.
+		// Use only GitHub's same-repository parent relation.
 		const parent = positiveNumber(
 			/^https:\/\/api\.github\.com\/repos\/AgoraIO-Extensions\/agent-infra\/issues\/(\d+)$/.exec(
 				row.parent_issue_url,
 			)?.[1],
 		);
-		check(parent !== 6015 && parent !== number && !held.has(`issue:${parent}`));
+		check(parent !== number && !held.has(`issue:${parent}`));
 		check(
 			positive(updatedAt) &&
 				(row.state === "closed"
@@ -256,10 +223,26 @@ export function github(run, dir, now, findings) {
 		}
 		return runs;
 	}
-	const allowed = (number) => concurrent(get("issues/6015"), number);
+	const active = (number, sessionId) => {
+		const issue = facts.issues[number];
+		if (!issue) return false;
+		const root =
+			Object.values(facts.units ?? {}).find((unit) =>
+				unit.members?.includes(number),
+			)?.root ?? number;
+		const owners =
+			facts.lanes?.laneOwners?.get?.(root) ??
+			facts.lanes?.laneOwners?.get?.(number);
+		if (owners?.size && [...owners].some((owner) => owner !== sessionId))
+			return true;
+		if (facts.lanes?.activeMaps?.has(root)) return !owners?.has(sessionId);
+		if (facts.lanes?.activeIssues?.has(number)) return !owners?.has(sessionId);
+		return false;
+	};
 	return {
 		all,
-		allowed,
+		active,
+		lanes: facts.lanes,
 		issue,
 		pull,
 		runs,

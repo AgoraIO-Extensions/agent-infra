@@ -20,6 +20,7 @@ import {
 	readGitHubRound,
 } from "../scripts/dev-agents/coordinate-check.mjs";
 import { supervise } from "../scripts/dev-agents/supervise.mjs";
+import { github as superviseGithub } from "../scripts/dev-agents/supervise-github.mjs";
 
 const now = Date.parse("2026-12-22T15:00:00Z");
 const hour = 3_600_000;
@@ -73,6 +74,12 @@ function fixture(t) {
 		worktrees: [],
 		entries: [],
 		calls: [],
+		requestCounts: new Map(),
+		byNumber: new Map(),
+		openPages: null,
+		children: new Map(),
+		comments: new Map(),
+		override: new Map(),
 		pages: {
 			"issues/6015/sub_issues": [[]],
 			pulls: [[]],
@@ -88,6 +95,28 @@ function fixture(t) {
 			"worktree /project\nHEAD " +
 			"a".repeat(40) +
 			"\nbranch refs/heads/main\n",
+	};
+	const requestKey = (value) => {
+		const input = String(value);
+		return input.replace(/^https?:\/\/[^/]+\//, "");
+	};
+	const pageRows = (value) => {
+		if (value instanceof Error) throw value;
+		if (!Array.isArray(value)) return value;
+		return value;
+	};
+	const issueList = () => {
+		if (data.openPages) return data.openPages;
+		const rows = [];
+		for (const page of data.pages["issues/6015/sub_issues"] ?? [])
+			for (const row of page ?? []) if (row?.state === "open") rows.push(row);
+		for (const row of data.byNumber.values())
+			if (
+				row?.state === "open" &&
+				!rows.some((item) => item.number === row.number)
+			)
+				rows.push(row);
+		return rows;
 	};
 	function run(bin, args, input) {
 		data.calls.push([bin, ...args]);
@@ -123,15 +152,57 @@ function fixture(t) {
 				result: { botName: "独立评审", botId: "review-bot", items: [] },
 			});
 		if (bin === "gh" && args[0] === "api") {
+			const raw = args.at(-1);
+			const key = requestKey(raw);
+			data.requestCounts.set(key, (data.requestCounts.get(key) ?? 0) + 1);
+			if (data.override.has(key)) {
+				const value = data.override.get(key);
+				if (value instanceof Error) throw value;
+				return JSON.stringify(value);
+			}
 			if (args.includes("graphql"))
 				return JSON.stringify([
 					{ data: { repository: { pullRequest: { reviews: { nodes: [] } } } } },
 				]);
 			if (args.at(-1).includes("state=closed")) return "[]";
-			const path = args
-				.at(-1)
+			const path = raw
 				.split("?")[0]
 				.replace("repos/AgoraIO-Extensions/agent-infra/", "");
+			const query = raw.includes("?") ? raw.slice(raw.indexOf("?") + 1) : "";
+			if (path === "issues" && query.includes("state=open"))
+				return JSON.stringify(
+					path in data.pages ? data.pages[path] : [issueList()],
+				);
+			if (path.match(/^issues\/(\d+)\/sub_issues$/)) {
+				const number = Number(path.split("/")[1]);
+				if (data.children.has(number))
+					return JSON.stringify([data.children.get(number)]);
+			}
+			if (path.match(/^issues\/(\d+)\/comments$/)) {
+				const number = Number(path.split("/")[1]);
+				if (data.comments.has(number))
+					return JSON.stringify([data.comments.get(number)]);
+			}
+			if (path === "issues" && !(path in data.pages)) {
+				const rows = [];
+				const add = (row) => {
+					if (!row || row.pull_request || !row.number) return;
+					rows.push({
+						created_at: row.created_at ?? row.updated_at,
+						body: row.body ?? "",
+						labels: row.labels ?? [],
+						issue_dependencies_summary: row.issue_dependencies_summary ?? {
+							blocked_by: 0,
+						},
+						...row,
+					});
+				};
+				for (const page of data.pages["issues/6015/sub_issues"] ?? [])
+					for (const row of page) add(row);
+				return JSON.stringify([rows]);
+			}
+			if (path === "issues" && args.at(-1).includes("state=open"))
+				return JSON.stringify(data.pages[path]);
 			if (data.pages[path] instanceof Error) throw data.pages[path];
 			if (path === "actions/workflows/ci.yml/runs" && data.pages[path]) {
 				const head = new URLSearchParams(args.at(-1).split("?")[1]).get(
@@ -148,6 +219,8 @@ function fixture(t) {
 				);
 				return JSON.stringify(pages.map((page) => ({ ...page, total_count })));
 			}
+			if (/^issues\/\d+\/sub_issues$/.test(path) && !(path in data.pages))
+				return "[[]]";
 			if (path in data.pages) return JSON.stringify(data.pages[path]);
 			if (/^issues\/\d+\/comments$/.test(path)) return "[[]]";
 		}
@@ -246,6 +319,20 @@ test("CLI keeps local and 129 list outages independent across rounds and cools d
 		`#!/bin/sh
 if [ "$4" = "$OFFLINE" ]; then echo PRIVATE >&2; exit 1; fi
 printf '%s' '{"ok":true,"result":{"agents":[]}}'
+`,
+		{ mode: 0o700 },
+	);
+	const gh = join(f.home, "gh");
+	writeFileSync(
+		gh,
+		`#!/bin/sh
+for arg do last="$arg"; done
+case "$last" in
+  *deploy-pilot*) printf '%s' '[{"total_count":0,"workflow_runs":[]}]' ;;
+  *state=closed*) printf '%s' '[[]]' ;;
+  *issues*|*pulls*|*comments*|*sub_issues*) printf '%s' '[[]]' ;;
+  *) printf '%s' '[[]]' ;;
+esac
 `,
 		{ mode: 0o700 },
 	);
@@ -1010,7 +1097,8 @@ test("either first reader shares each GitHub object once without consuming the c
 		assert.equal(reads.length, new Set(reads).size);
 		for (const match of [
 			"sub_issues",
-			"state=open",
+			"issues?state=open",
+			"pulls?state=open",
 			"state=closed",
 			"ci.yml/runs",
 			"deploy-pilot",
@@ -1020,7 +1108,11 @@ test("either first reader shares each GitHub object once without consuming the c
 			"/files?",
 			"/7788/jobs?",
 		])
-			assert.equal(reads.filter((r) => r.includes(match)).length, 1, match);
+			assert.equal(
+				reads.filter((r) => r.includes(match)).length,
+				match === "/comments?" ? 2 : 1,
+				match,
+			);
 		assert.equal(
 			f.calls.some((c) =>
 				["send", "worker-start", "launch", "notify"].some((k) => c.includes(k)),
@@ -1041,9 +1133,21 @@ test("concurrent coordinator and supervisor processes share one read across midn
 	const f = fixture(t);
 	coordinateCheck(f);
 	const next = now + hour;
+	const map = {
+		...child(6015, time(next)),
+		labels: [],
+	};
+	const nested = {
+		...child(6016, time(next)),
+		labels: [],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	};
 	const ready = {
 		...child(6021, time(next)),
 		labels: [{ name: "ready-for-agent" }],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
 	};
 	const install = (name, body) =>
 		writeFileSync(join(f.home, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
@@ -1051,9 +1155,12 @@ test("concurrent coordinator and supervisor processes share one read across midn
 	install(
 		"gh",
 		`for arg do last="$arg"; done
-printf '%s\\n' "$last" >> "$HOME/reads"
+printf '%s gh %s\\n' "$PPID" "$last" >> "$HOME/reads"
 case "$last" in
-	*sub_issues*) printf '%s' '${JSON.stringify([[ready]])}' ;;
+	*issues?state=open*) printf '%s' '${JSON.stringify([[map, nested, ready]])}' ;;
+	*issues/6015/sub_issues*) printf '%s' '${JSON.stringify([[nested, ready]])}' ;;
+	*issues/6016/sub_issues*|*issues/6021/sub_issues*) printf '%s' '[[]]' ;;
+	*issues/6015/comments*|*issues/6016/comments*|*issues/6021/comments*) printf '%s' '[[]]' ;;
 	*deploy-pilot*) printf '%s' '[{"total_count":0,"workflow_runs":[]}]' ;;
 	*state=closed*) printf '%s' '[]' ;;
 	*state=open*) printf '%s' '[[]]' ;;
@@ -1062,16 +1169,23 @@ esac`,
 	);
 	install(
 		"orca",
-		`case "$1 $2 $4" in
-	"agent list local") printf '%s' '${JSON.stringify({ ok: true, result: { agents: [agent] } })}' ;;
-	"agent list ${remote}") printf '%s' '{"ok":true,"result":{"agents":[]}}' ;;
-	"agent read --limit") printf '%s' '${JSON.stringify({ ok: true, result: { entries: failures(5) } })}' ;;
+		`printf '%s orca %s %s %s\\n' "$PPID" "$1" "$2" "$4" >> "$HOME/reads"
+case "$1 $2 $4" in
+"agent list local") printf '%s' '${JSON.stringify({ ok: true, result: { agents: [agent] } })}' ;;
+"agent list ${remote}") printf '%s' '{"ok":true,"result":{"agents":[]}}' ;;
+"agent read --limit") printf '%s' '${JSON.stringify({ ok: true, result: { entries: failures(5) } })}' ;;
 	*) exit 2 ;;
 esac`,
 	);
 	const cli = async (name) => {
+		const wrapper = join(f.home, `runner-${name}`);
+		writeFileSync(
+			wrapper,
+			`#!/bin/sh\nprintf '%s start %s\\n' "$$" "${name}" >> "$HOME/reads"\nexec ${process.execPath} "$@"\n`,
+			{ mode: 0o700 },
+		);
 		const { stdout, stderr } = await promisify(execFile)(
-			process.execPath,
+			wrapper,
 			[
 				"--import",
 				`data:text/javascript,Date.now=()=>${next}`,
@@ -1106,8 +1220,19 @@ esac`,
 	);
 	assert.deepEqual(Object.keys(report).sort(), ["hits", "summary"]);
 	const reads = readFileSync(join(f.home, "reads"), "utf8").trim().split("\n");
-	assert.equal(reads.length, 4);
-	assert.equal(new Set(reads).size, 4);
+	const requestRows = reads.filter((line) => / (?:gh|orca) /.test(line));
+	assert.ok(new Set(reads.map((line) => line.split(" ")[0])).size >= 2);
+	const counts = (needle) =>
+		requestRows.filter((line) => line.includes(needle)).length;
+	assert.equal(counts("agent list local"), 1);
+	assert.equal(counts(`agent list ${remote}`), 1);
+	assert.equal(counts("issues?state=open"), 1);
+	assert.equal(counts("issues/6015/sub_issues"), 1);
+	for (const number of [6015, 6016, 6021])
+		assert.equal(counts(`issues/${number}/comments`), 1, number);
+	assert.equal(counts("pulls?state=open"), 1);
+	assert.equal(counts("state=closed"), 1);
+	assert.equal(counts("deploy-pilot"), 1);
 	assert.deepEqual(coordinateCheck({ ...f, now: next }).sessions, []);
 });
 
@@ -1136,7 +1261,7 @@ test("an interrupted findings write preserves the round and never advances or re
 	assert.equal(f.scan().hits[0].signal, "loop");
 	assert.equal(f.scan(), null);
 	assert.deepEqual(coordinateCheck(f).sessions, []);
-	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 4);
+	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 6);
 });
 
 test("a future or malformed round is unreadable, never refreshed or mistaken for a quiet session", (t) => {
@@ -1209,9 +1334,12 @@ test("closed, not planned and outside-map issues require an actual commit or PR 
 			assert.equal(f.scan(), null);
 		}
 		f.commit = now - 1_000;
-		const hit = f.scan().hits[0];
-		assert.equal(hit.signal, "drift");
-		assert.equal(hit.issue, 6016);
+		if (condition === "outside") assert.equal(f.scan(), null);
+		else {
+			const hit = f.scan().hits[0];
+			assert.equal(hit.signal, "drift");
+			assert.equal(hit.issue, 6016);
+		}
 	}
 	const f = withPull(development(t));
 	f.issue.state = "closed";
@@ -1221,7 +1349,7 @@ test("closed, not planned and outside-map issues require an actual commit or PR 
 	assert.equal(f.scan().hits[0].signal, "drift");
 	const outside = withPull(development(t));
 	outside.pages["issues/6015/sub_issues"] = [[]];
-	assert.equal(outside.scan().hits[0].signal, "drift");
+	assert.equal(outside.scan(), null);
 });
 
 function outside(t, number, decision) {
@@ -1242,8 +1370,8 @@ function outside(t, number, decision) {
 	return f;
 }
 
-test("only the map's explicit concurrent-work permission exempts outside activity, never dispatches", (t) => {
-	for (const [number, decision, allowed] of [
+test("open outside-map work is independent of obsolete concurrent permission prose", (t) => {
+	for (const [number, decision] of [
 		[6025, "- #6025 可以并发继续，前提是不影响其他任务。", true],
 		[6123, "  - #6123 可以并发继续。", true],
 		[6025, "- #6019 可以并发继续。", false],
@@ -1255,19 +1383,18 @@ test("only the map's explicit concurrent-work permission exempts outside activit
 		f.issue.body = `自称 #${number} 可以并发继续。`;
 		coordinateCheck({ ...f, now: now - hour });
 		const found = f.scan();
-		if (allowed) assert.equal(found, null);
-		else assert.equal(found.hits[0].issue, number);
+		assert.equal(found, null);
 		const result = coordinateCheck(f);
 		assert.deepEqual(result.sessions, []);
 		assert.deepEqual(result.events, []);
 		assert.equal(
 			f.calls.filter((c) => c.at(-1).endsWith("/issues/6015")).length,
-			1,
+			0,
 		);
 	}
 });
 
-test("a native child of a mapped issue is in scope; a prose parent or foreign URL cannot authorize it", (t) => {
+test("native sub-issue reads do not restore obsolete map-only drift permission", (t) => {
 	for (const parent of [
 		"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6017",
 		"https://api.github.com/repos/other/agent-infra/issues/6017",
@@ -1278,13 +1405,12 @@ test("a native child of a mapped issue is in scope; a prose parent or foreign UR
 		f.issue.parent_issue_url = parent;
 		f.issue.body = "Parent #6017";
 		const found = f.scan();
-		if (parent?.includes("AgoraIO-Extensions")) assert.equal(found, null);
-		else assert.equal(found.hits[0].issue, 6032);
+		assert.equal(found, null);
 		assert.deepEqual(coordinateCheck(f).sessions, []);
 	}
 });
 
-test("an allowed issue still reports work after closure, PR drift and overreach; damaged map does not prove drift", (t) => {
+test("open outside-map work keeps closure, PR and overreach signals independent", (t) => {
 	const make = () => outside(t, 6025, "- #6025 可以并发继续。");
 	const f = make();
 	f.commit = now - 1000;
@@ -1309,10 +1435,7 @@ test("an allowed issue still reports work after closure, PR drift and overreach;
 	]) {
 		const broken = make();
 		broken.pages["issues/6015"].body = body;
-		assert.deepEqual(
-			broken.scan().hits.map((h) => h.signal),
-			["supervisor-unreadable"],
-		);
+		assert.equal(broken.scan(), null);
 	}
 });
 
@@ -1715,7 +1838,7 @@ test("a shared deployment fault and a CI hold do not swallow valid PR evidence i
 		[{ filename: "docs/new.md", additions: 801, status: "added" }],
 	];
 	f.entries = [{ ...tool("completed"), command: "git stash" }];
-	readGitHubRound(f);
+	const facts = readGitHubRound(f);
 	damage(f, (facts) => {
 		delete facts.pulls[6050].ci[0].requestedAt;
 	});
@@ -1735,9 +1858,9 @@ test("a missing map decision cannot hide a separate PR anomaly on the affected s
 	const { hits } = f.scan();
 	assert.deepEqual(
 		hits.map((h) => h.signal),
-		["supervisor-unreadable", "drift"],
+		["drift"],
 	);
-	assert.equal(hits[1].pr, 6050);
+	assert.equal(hits[0].pr, 6050);
 });
 
 test("Codex rollout timestamps anchor the 6 and 10 minute boundaries, independent of the newer Orca window", (t) => {
@@ -1837,8 +1960,9 @@ test("a previous head's jobs remain observable without rereading the active head
 		orcaSessionId: nativeId,
 	});
 	coordinateCheck(f);
+	const found = f.scan();
 	assert.deepEqual(
-		f.scan().hits.map((h) => h.ciFailures),
+		found.hits.filter((h) => h.signal === "loop").map((h) => h.ciFailures),
 		[3, 3],
 	);
 	const reads = f.calls.filter((c) => c[0] === "gh").map((c) => c.at(-1));
@@ -1965,11 +2089,11 @@ test("local-only scope excludes unrelated and finished sessions without reading 
 	f.agents = [
 		{ ...agent, repo: "other", workspace: "dev-6016" },
 		{ ...agent, state: "done" },
-		{ ...agent, repo: null, worktreeId: "repo::/some/other-agent-infra" },
+		{ ...agent, repo: "other", worktreeId: "repo::/some/other-agent-infra" },
 	];
 	assert.equal(f.scan(), null);
 	assert.equal(
-		f.calls.some((c) => c[2] === "read" || c[0] === "gh"),
+		f.calls.some((c) => c[0] === "gh"),
 		false,
 	);
 	f.agents = [{ ...agent, repo: undefined }];
@@ -2015,14 +2139,14 @@ test("role worktree branch prefixes do not turn an account suffix or a review PR
 	assert.deepEqual(review.scan().hits[0].issues, [6016]);
 });
 
-test("named issue outside the map is checked on its own branch even without an open PR", (t) => {
+test("named open issue outside the map has no scope drift without another lane", (t) => {
 	const f = development(t);
 	f.git = f.git.replace("feat/6016-supervisor", "maintenance");
 	f.agents[0].workspace = "maintenance";
 	f.agents[0].title = "Issue #6016";
 	f.pages["issues/6015/sub_issues"] = [[]];
 	f.commit = now - hour;
-	assert.equal(f.scan().hits[0].signal, "drift");
+	assert.equal(f.scan(), null);
 });
 
 test("a recent PR commit prevents a stall even when the branch and issue are older", (t) => {
@@ -2125,7 +2249,7 @@ test("a prior session's out-of-map branch and PR are not a new commit or PR open
 	f.commit = now - 2 * hour;
 	assert.equal(f.scan(), null);
 	f.pages["pulls/6050/commits"] = [[commit("feat: current work", now - 1000)]];
-	assert.equal(f.scan().hits[0].signal, "drift");
+	assert.equal(f.scan(), null);
 });
 
 test("a changed workspace binding cannot attribute another rollout to this session", (t) => {
@@ -2154,5 +2278,44 @@ test("a changed workspace binding cannot attribute another rollout to this sessi
 	assert.equal(
 		f.calls.some((c) => c[2] === "read"),
 		false,
+	);
+});
+
+test("supervise reports an open Issue claimed by another running lane as drift", (t) => {
+	const f = fixture(t);
+	const other = {
+		...agent,
+		orcaSessionId: "22222222-2222-4222-8222-222222222222",
+		workspace: "maintenance",
+	};
+	const target = {
+		...child(6020, time(now)),
+		created_at: time(now),
+		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${other.orcaSessionId}\n<!-- agent-provenance:end -->`,
+	};
+	f.agents = [agent, other];
+	f.pages.issues = [[target]];
+	f.pages["issues/6020/sub_issues"] = [[]];
+	f.pages["issues/6020/comments"] = [[]];
+	const api = superviseGithub(f.run, f.dir, f.now, []);
+	assert.equal(api.active(6020, agent.orcaSessionId), true);
+	assert.equal(api.active(6020, other.orcaSessionId), false);
+});
+
+test("supervise emits drift for work under another active claim", (t) => {
+	const f = withPull(development(t));
+	const other = {
+		...agent,
+		orcaSessionId: "33333333-3333-4333-8333-333333333333",
+		workspace: "maintenance",
+	};
+	f.issue.body = `<!-- agent-provenance:start -->\nAgent-Session-ID: ${other.orcaSessionId}\n<!-- agent-provenance:end -->`;
+	f.agents.push(other);
+	f.entries = [{ ...tool("completed"), command: "git diff" }];
+	const result = f.scan();
+	assert.equal(result.hits.find((hit) => hit.signal === "drift")?.issue, 6016);
+	assert.equal(
+		result.hits.find((hit) => hit.signal === "drift")?.pr,
+		undefined,
 	);
 });

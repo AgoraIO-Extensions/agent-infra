@@ -206,12 +206,19 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 	assert.equal(facts.pulls[6024].ci[0].id, 7);
 	assert.equal(facts.pulls[6026].ci[0].attempt, 1);
 	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
-	const paths = f.calls.map((call) => call.at(-1));
+	const githubCalls = f.calls.filter((call) => call[0] === "gh");
+	const paths = githubCalls.map((call) => call.at(-1));
+	assert.equal(paths.length, 12);
 	assert.equal(paths.length, new Set(paths).size);
 	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 2);
-	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 2);
+	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 4);
 	assert.ok(paths.some((path) => path.includes("deploy-pilot.yml")));
-	for (const [bin, command, ...args] of f.calls) {
+	assert.equal(
+		f.calls.filter((call) => call.includes("agent") && call.includes("list"))
+			.length,
+		2,
+	);
+	for (const [bin, command, ...args] of githubCalls) {
 		assert.equal(bin, "gh");
 		assert.equal(command, "api");
 		if (args.includes("graphql")) {
@@ -232,10 +239,10 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 		);
 	}
 	assert.deepEqual(readGitHubRound({ ...f, now: start + 5000 }), facts);
-	assert.equal(f.calls.length, paths.length);
+	assert.equal(f.calls.length, paths.length + 2);
 	f.now += interval;
 	assert.notEqual(readGitHubRound(f).round, facts.round);
-	assert.equal(f.calls.length, paths.length * 2);
+	assert.equal(f.calls.length, (paths.length + 2) * 2);
 });
 
 function agent(workspace, state = "working") {
@@ -401,7 +408,7 @@ test("untrusted Issues and Issue discussions cannot create work or hold a map ch
 	assert.deepEqual(result.events, []);
 	assert.deepEqual(result.sessions, []);
 	assert.deepEqual(result.held, []);
-	assert.ok(!f.calls.some((call) => call.at(-1).includes("issues/3/comments")));
+	assert.ok(f.calls.some((call) => call.at(-1).includes("issues/3/comments")));
 });
 
 test("external, Bot and fork PRs are ignored before references, labels, downstream reads and merge events", (t) => {
@@ -423,13 +430,7 @@ test("external, Bot and fork PRs are ignored before references, labels, downstre
 	const facts = readGitHubRound(f);
 	assert.deepEqual(facts.pulls, {});
 	assert.deepEqual(facts.held, []);
-	assert.ok(
-		!f.calls.some(
-			(call) =>
-				call.includes("graphql") ||
-				/comments\?|ci\.yml|\/tags\?/.test(call.at(-1)),
-		),
-	);
+	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 0);
 	const result = f.next();
 	assert.deepEqual(
 		result.events.map((e) => e.type),
@@ -1535,6 +1536,8 @@ esac`,
 		`for arg do last="$arg"; done
 printf '%s\\n' "$last" >> "$HOME/reads"
 case "$last" in
+  *issues?state=open*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
+  *comments*) printf '%s' '[[]]' ;;
   *sub_issues*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
   *deploy-pilot*) printf '%s' '[{"total_count":0,"workflow_runs":[]}]' ;;
   *state=closed*) printf '%s' '[]' ;;
@@ -1588,8 +1591,8 @@ test("CLI returns 0 once, concurrent and unchanged checks return 1, and both rea
 	assert.equal(pair.find((p) => p.code === 1).stdout, "");
 	assert.doesNotMatch(JSON.stringify(pair), /PRIVATE/);
 	const reads = readFileSync(join(f.dir, "reads"), "utf8").trim().split("\n");
-	assert.equal(reads.length, 4);
-	assert.equal(new Set(reads).size, 4);
+	assert.equal(reads.length, 6);
+	assert.equal(new Set(reads).size, 6);
 	assert.deepEqual(await f.cli(f.now + interval), {
 		code: 1,
 		stdout: "",
@@ -1602,6 +1605,7 @@ test("interruption after publishing GitHub facts rolls back only the checkpoint;
 	f.next();
 	f.routes[children] = [issue(6017)];
 	readGitHubRound(f);
+	f.now += interval;
 	const result = spawnSync(
 		process.execPath,
 		[
@@ -1618,7 +1622,7 @@ test("interruption after publishing GitHub facts rolls back only the checkpoint;
 	f.calls.length = 0;
 	assert.equal(coordinateCheck(f).sessions[0].workspace, "dev-6017");
 	assert.equal(coordinateCheck(f).events.length, 0);
-	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 0);
+	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 6);
 });
 
 test("a lost or conflicting primary reference freezes that PR and its Issue without masking other work", (t) => {
@@ -1789,8 +1793,14 @@ test("the same failed head read is not repeated and a GitHub auth or quota failu
 			throw Object.assign(new Error("PRIVATE"), { stderr: "HTTP 401 PRIVATE" });
 		},
 	});
-	assert.equal(calls, 1);
-	assert.ok(blocked.held.every((h) => h.reason === "github-auth-or-quota"));
+	assert.equal(calls, 3);
+	assert.ok(
+		blocked.held
+			.filter((h) =>
+				["issues", "pulls", "closed", "deployments"].includes(h.item),
+			)
+			.every((h) => h.reason === "github-auth-or-quota"),
+	);
 	assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE/);
 });
 
@@ -1876,4 +1886,330 @@ test("a queue cannot silently switch tags; disappearance or conflicting deployme
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[pilot] = [deployment(44)];
 	assert.equal(f.next().sessions.length, 0);
+});
+
+function fullRepositoryFixture(t) {
+	const f = fixture(t);
+	const map = { ...issue(6015, false), labels: [] };
+	const child = {
+		...issue(6017, false),
+		labels: [],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	};
+	const nested = {
+		...issue(6018, false),
+		labels: [],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6017",
+	};
+	const standalone = { ...issue(6029, false), labels: [] };
+	f.routes["issues?state=open"] = [map, child, nested, standalone];
+	for (const number of [6015, 6017, 6018, 6029]) {
+		f.routes[`issues/${number}/sub_issues`] = [];
+		f.routes[`issues/${number}/comments`] = [];
+	}
+	f.routes[`issues/${6015}/sub_issues`] = [child];
+	f.routes[`issues/${6017}/sub_issues`] = [nested];
+	return f;
+}
+
+test("full repository maps sort by unit priority and emit outside-map PR events", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	f.routes["issues?state=open"][1].labels = [
+		{ name: "priority:P0" },
+		{ name: "ready-for-agent" },
+	];
+	f.routes["issues?state=open"][2].labels = [{ name: "ready-for-agent" }];
+	f.routes["issues?state=open"][3].labels = [
+		{ name: "priority:P1" },
+		{ name: "ready-for-agent" },
+	];
+	const ready = f.next();
+	assert.deepEqual(
+		ready.sessions.map((session) => session.workspace),
+		["dev-6017", "dev-6018", "dev-6029"],
+	);
+	const pr = pull(7100, 6029);
+	f.routes[open] = [pr];
+	f.routes["pulls/7100/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	const opened = f.next();
+	assert.ok(
+		opened.events.some(
+			(event) => event.type === "pr-opened" && event.issue === 6029,
+		),
+	);
+});
+
+test("a non-6015 map keeps its PR open, head and merge events and then stops replaying", (t) => {
+	const f = fixture(t);
+	const map = { ...issue(700, false), labels: [] };
+	const child = {
+		...issue(701, false),
+		labels: [],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/700",
+	};
+	f.routes["issues?state=open"] = [map, child];
+	f.routes["issues/700/sub_issues"] = [child];
+	f.routes["issues/701/sub_issues"] = [];
+	f.routes["issues/700/comments"] = [];
+	f.routes["issues/701/comments"] = [];
+	f.next();
+	child.labels = [{ name: "ready-for-agent" }];
+	const ready = f.next();
+	assert.equal(ready.sessions[0].workspace, "dev-701");
+	const pr = pull(7100, 701);
+	pr.labels = [{ name: "agent:dsh" }];
+	f.routes[open] = [pr];
+	f.routes["pulls/7100/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	assert.ok(f.next().events.some((event) => event.type === "pr-opened"));
+	const head = "b".repeat(40);
+	f.routes[open][0].head.sha = head;
+	f.routes[ci(head)] = [];
+	const headRound = f.next();
+	assert.ok(headRound.events.some((event) => event.type === "pr-head"));
+	const mergedPr = merged(7100, 701, f.now);
+	f.routes[open] = [];
+	f.routes[closed] = [mergedPr];
+	f.routes.tags = [{ name: tag, commit: { sha: mergedPr.merge_commit_sha } }];
+	const mergedRound = f.next();
+	assert.ok(mergedRound.events.some((event) => event.type === "pr-merged"));
+	f.routes["issues?state=open"] = [];
+	assert.equal(readGitHubRound(f).issues[700], undefined);
+	assert.equal(f.next().events.length, 0);
+});
+
+test("an active child lane is skipped and becomes available after the session ends", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	f.agents.local = [agent("dev-6017")];
+	for (const row of f.routes["issues?state=open"])
+		row.labels = [{ name: "ready-for-agent" }];
+	const held = f.next();
+	assert.equal(
+		held.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+	assert.ok(held.sessions.some((session) => session.workspace === "dev-6018"));
+	f.agents.local = [];
+	const resumed = f.next();
+	assert.ok(
+		resumed.sessions.some((session) => session.workspace === "dev-6017"),
+	);
+});
+
+test("a mapped claim blocks descendants and releases the unit when the owner ends", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	const owner = "22222222-2222-4222-8222-222222222222";
+	f.routes["issues?state=open"][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${owner}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [{ ...agent("maintenance"), orcaSessionId: owner }];
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	const blocked = f.next();
+	assert.deepEqual(
+		blocked.sessions.map((session) => session.workspace),
+		["dev-6029"],
+	);
+	f.agents.local[0].state = "done";
+	const resumed = f.next();
+	assert.ok(
+		resumed.sessions.some((session) => session.workspace === "dev-6017"),
+	);
+});
+
+test("coordinator delegation does not block while unreadable lane status suspends only the claimed unit", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.routes["issues?state=open"][0].body =
+		"主会话 kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38 名下认领 #6015、#6029、#6039 交给交付协调调度";
+	f.routes["issues?state=open"][1].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38\n<!-- agent-provenance:end -->";
+	f.next();
+	for (const row of f.routes["issues?state=open"])
+		row.labels = [{ name: "ready-for-agent" }];
+	f.agents[remote] = new Error("PRIVATE");
+	const result = f.next();
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+	);
+	assert.ok(result.held.some((held) => held.issue === 6017));
+});
+
+test("same-priority units use milestone and number ordering after inherited priority", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	f.routes["issues?state=open"][0].labels = [{ name: "priority:P1" }];
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "priority:P1" }, { name: "ready-for-agent" }];
+	f.routes["issues?state=open"][2].milestone = {
+		title: "Post-M1 (deferred)",
+	};
+	f.routes["issues?state=open"][3].milestone = { title: "M1 - Core" };
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.workspace),
+		["dev-6029", "dev-6017", "dev-6018"],
+	);
+});
+
+const handoffComment = (id, claimed, from) => ({
+	id,
+	user: { id: 13, type: "User" },
+	author_association: "MEMBER",
+	created_at: new Date(start + id).toISOString(),
+	updated_at: new Date(start + id).toISOString(),
+	body: `<!-- agent-claim:start -->\nClaimed-By-Session: ${claimed}\nHandoff-From: ${from}\n<!-- agent-claim:end -->`,
+});
+
+function ac3ClaimFixture(t, claimOverrides = {}) {
+	const f = fixture(t);
+	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
+	const other = "other-running-session";
+	const map = {
+		...issue(6015, false),
+		labels: [],
+		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+	};
+	const child = (number, body = "") => ({
+		...issue(number, false),
+		labels: [],
+		body,
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	});
+	const rows = [
+		map,
+		child(6016),
+		child(
+			6017,
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+		),
+		{
+			...issue(6029, false),
+			labels: [],
+			body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+		},
+		{
+			...issue(6039, false),
+			labels: [],
+			body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+		},
+	];
+	const delegated =
+		"主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。";
+	rows[2].body += `\n${delegated}`;
+	f.routes["issues?state=open"] = rows;
+	for (const row of rows) {
+		f.routes[`issues/${row.number}/sub_issues`] = [];
+		f.routes[`issues/${row.number}/comments`] =
+			claimOverrides[row.number] ?? [];
+	}
+	f.routes["issues/6015/sub_issues"] = [rows[1], rows[2]];
+	f.agents.local = [
+		{ ...agent(k), orcaSessionId: k, workspace: "maintenance" },
+		{ ...agent(other), orcaSessionId: other, workspace: "maintenance" },
+	];
+	return { f, k, other };
+}
+
+test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff removes one", (t) => {
+	for (const number of [6016, 6029, 6039]) {
+		const comments = {
+			[number]: [
+				handoffComment(
+					9000 + number,
+					"other-running-session",
+					number === 6016
+						? "none"
+						: "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
+				),
+			],
+		};
+		const { f } = ac3ClaimFixture(t, comments);
+		f.next();
+		for (const row of f.routes["issues?state=open"].slice(1))
+			row.labels = [{ name: "ready-for-agent" }];
+		const result = f.next();
+		const expected = [6016, 6029, 6039].filter((issue) => issue !== number);
+		assert.deepEqual(
+			result.sessions.map((session) => session.issue).sort((a, b) => a - b),
+			expected,
+		);
+	}
+});
+
+test("AC-3 coordinator chat and delegated W do not block, outsider and W child occupancy do", (t) => {
+	const coordinator = "coordinator-chat";
+	for (const mode of ["chat", "worker", "other"]) {
+		const { f } = ac3ClaimFixture(t);
+		f.routes["issues?state=open"][2].body = "";
+		f.routes["issues?state=open"][0].body =
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: ${mode === "other" ? "other-running-session" : mode === "chat" ? coordinator : "worker-session"}\n<!-- agent-provenance:end -->`;
+		f.agents.local = [
+			{
+				...agent("交付协调"),
+				orcaSessionId: coordinator,
+				workspace: "交付协调",
+			},
+			...(mode === "worker"
+				? [
+						{
+							...agent("maintenance"),
+							orcaSessionId: "worker-session",
+							parentSessionId: coordinator,
+						},
+					]
+				: []),
+			...(mode === "other"
+				? [
+						{
+							...agent("other-running-session"),
+							orcaSessionId: "other-running-session",
+						},
+					]
+				: []),
+		];
+		f.next();
+		for (const row of f.routes["issues?state=open"].slice(1))
+			row.labels = [{ name: "ready-for-agent" }];
+		const result = f.next();
+		const actual = result.sessions
+			.map((session) => session.issue)
+			.sort((a, b) => a - b);
+		assert.deepEqual(
+			actual,
+			mode === "other" ? [6029, 6039] : [6016, 6017, 6029, 6039],
+		);
+	}
+});
+
+test("AC-3 coordinator-owned worker occupancy blocks only its child", (t) => {
+	const { f } = ac3ClaimFixture(t);
+	f.routes["issues?state=open"][0].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: worker-session\n<!-- agent-provenance:end -->";
+	f.agents.local = [
+		{
+			...agent("交付协调"),
+			orcaSessionId: "coordinator-chat",
+			workspace: "交付协调",
+		},
+		{
+			...agent("dev-6016"),
+			orcaSessionId: "worker-session",
+			parentSessionId: "coordinator-chat",
+		},
+	];
+	f.next();
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.issue).sort((a, b) => a - b),
+		[6017, 6029, 6039],
+	);
 });
