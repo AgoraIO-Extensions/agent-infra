@@ -13,9 +13,9 @@
 3. [M1 工程架构 Spec](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md)：技术栈、部署单元、模块接口和工程约束。
 4. [AI 主导开发工作流 Spec](docs/architecture/SPEC-ai-native-development-workflow.md)：开发责任、人工检查点、Agent 分工和自动化边界。
 
-PRD 是产品结论的权威来源，工程 Spec 是实现边界的权威来源，开发工作流 Spec 是交付流程的权威来源。文档冲突时不要自行选择，先明确冲突并修正文档。
+PRD 是产品结论的权威来源，开发工作流 Spec 是交付流程的权威来源。工程 Spec 只对[Engineering Baseline](#engineering-baseline) 末段列出的六类边界有约束力，其余小节已冻结，只作参考。主 Issue 的 `AC-N` 规定一张票交付什么，只能在 PRD、这六类边界和 [Security](#security) 之内细化；与它们冲突的 AC 先修改 AC，或先按本节修正文档。代码与冻结的小节不一致时，以代码和 AC 为准，不为此改文档。PRD 与这六类边界相互冲突时，先指出冲突并修正文档。
 
-Connection 相关工作还必须遵守 [Connection M1 HLD](docs/architecture/HLD-connection-M1.md)。实现、测试、部署配置和文档都要先映射到适用的 HLD 条款；发现与 HLD、PRD 或工程 Spec 的偏差、缺失门禁或相互冲突时，先报告并按上述 Source Of Truth 顺序修正文档、完成评审后再实施。HLD 或 ADR 不能单独覆盖 PRD 或工程 Spec，也不得以评审批准、开发 fixture、环境变量、部署说明或兼容性开关绕过适用门禁。
+[Connection M1 HLD](docs/architecture/HLD-connection-M1.md) 与 [Agent Runtime M1 HLD](docs/architecture/HLD-agent-runtime-M1.md) 已冻结，只作参考。Connection 的授权和隔离以 Connection PRD 和工程 Spec 的 Connection 授权边界为准，跨用户、跨 Agent、跨 Connection 的访问按 [Security](#security) 写负向测试。HLD 或 ADR 不能覆盖 PRD 或这六类边界，也不得以评审批准、开发 fixture、环境变量或兼容性开关绕过授权与隔离门禁。
 
 本地 `archive/` 与 `research/` 已被 Git 忽略，只用于保留历史和调研证据，不是当前需求或架构依据。不要把其中的旧结论恢复到正式文档。
 
@@ -48,18 +48,15 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | --- | --- |
 | `implementer` | 主 Issue 符合[工作流 Spec §5.1](docs/architecture/SPEC-ai-native-development-workflow.md#51-issue-创建与确认)，需要实现改动并开 PR |
 | `reviewer` | PR 已开出，需要处理 PR-Agent 讨论、独立评审并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
-| `releaser` | agent-infra 预览部署、Daily 生产发版或紧急修复发版；负责私有 helm 仓库 PR |
+| `releaser` | agent-infra 预览部署或紧急修复发版；负责私有 helm 仓库 PR |
 | `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话本次选中的 AC，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
 
 - 本平台的部署写操作由发布 Agent 执行。验收 Agent 可运行 `status`、`verify`、限定环境的业务 `accept`，集群只读。
   HCI 部署职责见[工程 Spec §21.2.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
 - 现场 AC 随 Issue 关闭后由 Daily 验收会话验证，规则见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 - 派单显式传 `agent_type` 和 `fork_turns: "none"`。普通派单只写 Issue 或 PR 链接和要执行的 skill，Daily 等 p1 部署也写在等的 Issue。
-  指定验收另写本轮 AC 编号和环境。Daily 派现场验收时同时附预留编号。以下派单独立于 Issue。
-  - 冒烟给验收 Agent，写「生产 accept 冒烟」。
-  - Daily 给发布 Agent，写「Daily 生产发版 <提交>」或「Daily 排查生产部署链」。
-  - 紧急修复给发布 Agent，写明要交付的修复及生产故障、安全问题或阻塞 Daily 发版的部署链原因。
-- 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论、HLD 或 ADR。
+  指定验收另写本轮 AC 编号和环境，Daily 派现场验收时同时附预留编号。紧急修复的派单独立于 Issue：给发布 Agent，写明要交付的修复及生产故障或安全问题。
+- 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论。
 - 主会话的监督和跨角色接续复用已经核实的同一事实，交回时带证据和等待条件。纯等待使用已有共享信号、相关事件或明确复查期限，
   不通过反复读取聊天、Issue 日志、PR、CI 或混合命令绕过等待。通知或到期接续只读取匹配增量；首次核实、事实变化、读取异常、
   明确门禁以及工作流 §7.3、§9 的原生核实与独立评审照常执行。当前负责主会话处理原生 PR 运行结果后，按
@@ -79,7 +76,8 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 - 不可逆操作需要用户确认：删除带 PVC 的资源、生产或预览 namespace、数据库数据。
 - 只有用户本人能做的身份动作：需要用户手机或本人到场的 MFA、扫码和当面确认。
-- 需要改 AC 或产品范围的决定。
+- 需要改试点切片范围的决定。切片内的 AC 取舍和其他未知不是等人的理由：可以按 deliver 第 5 步问用户，但必须写推荐答案和
+  答复期限（缺省 24 小时），到期没有答复就按推荐执行，并写进该 Issue 正文的「已定 / 不做」。
 - 外部方的交付或回复，例如其他团队的接口、材料或权限。Codex 服务端拒绝（例如安全策略 403、请求被拦截）不是外部方，
   不登记人工事项：记在本地状态，继续其他可执行的工作。
 
@@ -117,7 +115,7 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 - 不把 Roadmap 能力提前加入 M1。
 - 不因历史稿存在某项需求就自动恢复该需求。
 - 产品 PRD 不记录讨论过程、实现术语或未确认观点。
-- 工程实现细节进入架构 Spec、ADR 或代码契约，不进入产品 PRD。
+- 工程实现细节写在代码契约和 Issue 里，不进入产品 PRD。
 - 修改一个系统的接口或数据归属时，检查另一份 PRD 和工程 Spec 是否需要同步。
 
 ## Engineering Baseline
@@ -130,7 +128,9 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 - pnpm workspace 与 Turborepo 管理单仓库任务。
 - Agent 平台与 Connection 使用独立模块、数据库账号和部署单元。
 
-改变语言、权威数据归属、部署单元、身份传递、Connection 授权或 Agent Runtime Contract 前，先更新工程 Spec；实现阶段通过 ADR 记录已批准的架构变更。
+改变语言、权威数据归属、部署单元、身份传递、Connection 授权或 Agent Runtime Contract 这六类边界前，先更新工程 Spec。
+ADR 只在一项决定同时满足三条时才写：难以逆转、有真实的权衡、未来的读者会疑惑为什么这样做。部署、流程和证据方面的调整不写 ADR，
+写在对应 Issue 里。
 
 ## Module Boundaries
 

@@ -23,8 +23,9 @@ GitHub Issue、依赖、PR、CI 和 Project 仍是事实源；本地记录不替
 
 ## 3. 需求与文档依据
 
-产品范围以 PRD 为准，实现边界以工程 Spec 为准，开发流程以本文为准。Issue、ADR 和本地
-Skills 只能细化这些约束。发现需求冲突或验收不明确时，先与负责人确认。
+产品范围以 PRD 为准，开发流程以本文为准。工程 Spec 只对 [AGENTS.md](../../AGENTS.md#engineering-baseline) 列出的六类边界有约束力，
+其余小节冻结为参考。主 Issue 的 `AC-N` 规定一张票交付什么，只能在 PRD、这六类边界和安全要求之内细化；代码与冻结内容不一致时
+以代码和 AC 为准。Issue 和本地 Skills 只能细化这些约束。验收不明确时按 [AGENTS.md「何时停下来问人」](../../AGENTS.md#何时停下来问人)处理。
 
 ## 4. 身份与配置
 
@@ -44,6 +45,8 @@ Implementation Issue 包含唯一的 `Problem`、`Scope`、`Acceptance criteria`
 `Blocked by` 二级标题。验收标准使用唯一且稳定的 `AC-N`，写清可观察结果和验证方式。
 只能在已部署环境、真实账号或外部系统上取证的 AC 是现场 AC，写成
 `- [ ] **AC-N:** （现场）…`；现场 AC 不是关闭条件，验证规则见 [§10.2](#102-现场-ac-签收与版本回归)。
+AC 写用户或接口能观察到的结果；回执、ledger、回读、证明链等过程证据不写成 AC。新增现场 AC 只限两类：要上试点环境的能力，
+以及 workflow 改动在默认分支上的实际运行（[§10](#10-安全与验证)）。
 创建时使用[仓库模板](../../.github/ISSUE_TEMPLATE/implementation.md)，来源按 [Issue Tracker](../agents/issue-tracker.md#agent-provenance)。
 负责人确认内容后再实现。
 
@@ -100,8 +103,8 @@ GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 适用条件为原会话已归档或找不到（#5175），或者 Codex 主会话租约已过期且有超过 2 小时未读的通知（#5317）。
 巡检先等待 30 分钟，重新核对有效认领与本地负责关系，开会话前再次复查。接替会话沿用原 goal，按
 [§5.3](#53-issue-认领与交接) 认领原会话负责的 Issue。封禁只提示用户（#5226）。执行细节见
-[开发 Harness](../agents/development-harness.md#codex-hooks)。其他例外必须先更新本 Spec 并取得负责人确认；skill 的默认行为
-不能改变本仓库的 Issue → 实现与验证 → PR 流程。
+[开发 Harness](../agents/development-harness.md#codex-hooks)。其他例外须取得负责人确认，一次性例外写在对应 Issue 正文的
+「已定 / 不做」，不写进本 Spec；skill 的默认行为不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
 
@@ -258,36 +261,6 @@ GitHub 校验 expected head、required checks 和 required conversation resoluti
 `auto-merge.yml` 在检测到未解决讨论时异步撤销遗留或人工登记。异步撤销只提供补充防护，
 精确 head 的合入保障由上述原生命令提供。
 
-### 9.1 PR #5218 历史合入的单次处置
-
-按 [§6](#6-本地实现与验证)，负责人于 2026-12-07 批准本次处置，见 [#5280](https://github.com/AgoraIO-Extensions/agent-infra/issues/5280)。
-处置仅适用于 [PR #5218](https://github.com/AgoraIO-Extensions/agent-infra/pull/5218)，受评 head 为
-`01cb1a898f12bde042e7f6c82475be0f00b3c363`，合入提交为 `033017939090a1b3ce729306c544be78fb4204f0`。
-原独立只读评审通过后，由 Kiro 协调会话执行合入，属于 §6 和 §9 的执行者角色偏差。保留该历史事实及原验收 FAIL 记录。
-
-本条款生效后，独立验收可沿用 AC-1 至 AC-5 的开发结论，并凭现存证据复核签收
-[#5214 AC-6](https://github.com/AgoraIO-Extensions/agent-infra/issues/5214#issuecomment-7453339518)。
-复核包括[独立评审及讨论处理](https://github.com/AgoraIO-Extensions/agent-infra/pull/5218#issuecomment-7453241722)、
-[同一 head 的 CI](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/47610336482/attempts/3) 和必需检查，
-以及[原生固定 SHA 合入证据](https://github.com/AgoraIO-Extensions/agent-infra/issues/5214#issuecomment-7455050886)。
-
-后续合入按 §6、§9 的角色、guard 及其他门禁执行。
-[#4520](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520) 的实际资格、采用、恢复、回退与回收按原 AC 取证。
-旧资格和 C1 unknown 只按原操作查询，保留原记录、UID 与绑定。该历史处置沿用当时一次新测量的预算。
-
-[#4520 后续授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7473480611)
-另批准原发布者在同一具名隔离安装追加一次合成资格测量，前两次资格登记和 unknown 保留。
-原发布者在 [#5309](https://github.com/AgoraIO-Extensions/agent-infra/issues/5309) 正常交付、评审、
-合入及签收后，沿原受保护维护入口派发全新 run 的 attempt 1，至多发送一次请求，按
-[隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)收口。后续评审、合入角色以及
-隔离安装的身份与权限沿用现行规则。
-
-[#4520 当前授权](https://github.com/AgoraIO-Extensions/agent-infra/issues/4520#issuecomment-7500455894)
-取消后续独立资格的总次数配额。保留先前三次单次授权及对应 claimed/unknown 记录。
-原发布者在前次窗口收口后，沿同一受保护入口和同一具名安装登记全新 run 的 attempt 1 和唯一 scope。
-每条 operation 至多发送一次，失败或未知按[隔离安装操作说明](../../deploy/ack/ACK-REDEPLOY-WORKFLOW.md)
-对账和收口。后续独立意图无需另行确认次数，继续执行原资格窗口、来源与正式采用门禁。
-
 ## 10. 安全与验证
 
 本节的发布与部署流程适用于 agent-infra 自身的生产与预览部署。
@@ -357,230 +330,21 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 
 ### 10.2 现场 AC 签收与版本回归
 
-现场 AC（[§5.1](#51-issue-创建与确认)）不是 Issue 的关闭条件，也不阻塞依赖（[§5.4](#54-依赖)）。
-代码合入且非现场 AC 均有证据时关闭 Issue；此时仍有未验证的现场 AC，Issue 带 `acceptance:pending` 关闭。
-PR 合入时由评审 Agent 添加（[§9](#9-合并)），手动关闭时由关闭者添加。交付物本身就是现场操作、没有代码改动的
-Issue（例如运维清理、部署配置）在操作完成并取证后关闭，不使用该标签；需要部署写操作（例如回滚演练、销毁后重建）
-才能取证的验证也按这类 Issue 处理。这类 Issue 与为下游取证而保持开放的验收 Issue（[§5.4](#54-依赖)）统称未关闭的现场 Issue，
-由负责会话派验收 Agent 验证。不新建只做现场验收的 Issue，现场 AC 写在交付该能力的 Issue 中。
+现场 AC（[§5.1](#51-issue-创建与确认)）不是 Issue 的关闭条件，也不阻塞依赖（[§5.4](#54-依赖)）。代码合入且非现场 AC 均有证据时
+关闭 Issue；仍有未验证的现场 AC 时带 `acceptance:pending` 关闭，PR 合入时由评审 Agent 添加（[§9](#9-合并)），手动关闭时由关闭者添加。
+交付物本身是现场操作的 Issue 在操作完成并取证后关闭，不用该标签；它与为下游取证保持开放的验收 Issue（[§5.4](#54-依赖)）统称
+未关闭的现场 Issue，由负责会话派验收 Agent 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
 
-Daily 验收会话是负责人开启、专门执行现场验收的主会话，由该对话上的 Codex Desktop 定时任务在北京时间 10:00–22:00
-每小时叫醒一次，每次按当前状态判断，设置见 [deliver](../../.agents/skills/deliver/DAILY.md)。当日候选是当天第一次唤醒时最近一次
-成功的定时 Daily Gate 的受测提交，当天不再更换。生产有 [§10](#10-安全与验证) 所列运行中或排队的写入时，本次结束。
-按 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态) 查完整队列、实际写入 attempt 与 Helm 回读。
-最后一次确认的版本变更为 rollback 时暂停发版，直到确认后续 deploy 成功。版本或顺序待核实则先补读。
-在检查生产是否包含候选之前，按 [release 的写入阶段核对](../../.agents/skills/release/SKILL.md#核对生产写入阶段)读取维护队列、
-实际写入 attempt 和受保护 Verify 的已采用版本、App、镜像、安装、revision 与运行阶段。已采用兼容阶段时，即使当日候选已包含
-或跨日更新，继续同一版本和 App。确认健康及原门禁通过后，发布 Agent 另起 `deploy` 显式请求启用，各自走 Plan、审批、Apply、
-读回和 Verify。以独立 Verify 回读的启用阶段判定这次升级已完成。生产未包含当日候选且没有待启用的兼容部署时，按冻结提交
-派发布 Agent，沿用已有 tag 以及对应发布与镜像同步回执。
-部署链失败或候选发布、同步失败时派发布 Agent 排查，同一失败 attempt 只派一次。
-输入已修正且完整 attempt 记录能证明生产 Plan 失败后未执行 Apply 时，沿用原发版授权和目标，用失败之后的独立 Verify
-及实际采用结果重新判断，操作见 [release 排查部署链失败](../../.agents/skills/release/SKILL.md#3-排查部署链失败)。
-若历史中已有失败 Apply，按同次受保护回执和完整 attempt 顺序核对版本连续性与原操作边界。核验安装、实际 Helm 历史、原采用来源
-和失败之后的独立 Verify。用成功 Apply 的原采用回执锚定同一安装和 Helm revision 存储对象。原记录缺少该证据，
-或可能提交的版本、密钥基准、预检采用或标准模板激活仍待核实时，继续排查。历史测量效果按
-[工程 Spec §10.4.1](SPEC-agent-infra-M1-engineering-architecture.md#1041-标准模板验证生命周期)保留其未知状态。
-仅 [#5758](https://github.com/AgoraIO-Extensions/agent-infra/issues/5758) 固定的历史窗口适用一次性确认。
-成功锚点 `49325066018/1` 缺原生采用快照时，可从 ACK 审计及原受保护执行原件独立证实同一安装、r176 历史对象
-和连续性。适用的失败 Apply 仅为 `49489674128/1`、`49535013176/1`、`49666752955/1` 的组合，仍须核对所有相关
-attempt 及末次 Plan 失败 `49718697384/1` 的修正。原失败、原件、已发生的效果和历史未知均保留。读面必须按
-[工程 Spec §10.4.4](SPEC-agent-infra-M1-engineering-architecture.md#1044-旧生产-apply-的效果与终态)核验旧操作的效果、终态与
-仅适用于该三次普通回读的替代证明边界。
-仅在用户明确委托本次例外、委托覆盖当日冻结提交且既有发布授权和暂停条件满足时，为同一个获原审批的指定新 Plan 按
-[§10.3.4](#1034-plan-与-apply-的分工)确认前后各执行一次独立 Verify，并在首个部署副作用前消费一次。
-缺少本次委托时 Daily 只报告原失败与证据缺口。
-旧执行器、其他 attempt、回滚、基线或来源漂移及任一证据不明均不能用此例外继续。其他历史失败和普通发布沿用原标准。
-实施经独立评审后由同一 Issue 交付。实施及现场证据齐备前保持停止。
+Daily 验收会话按 [deliver 的 Daily](../../.agents/skills/deliver/DAILY.md) 定时唤醒，只验带 `acceptance:pending` 的已关闭 Issue。
+AC 所需的提交已部署到 AC 要求的环境时，派非实现者的验收 Agent 验证。通过的勾选并附证据。失败的标为「失败，转 #<新 Issue>」，
+新 Issue 链接原 Issue、部署版本和失败证据，安全类失败为 `priority:P0`，原 Issue 不重开，回滚按[失败处理](#8-失败处理)决定。
+环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与的步骤按 Daily 的[汇总规则](../../.agents/skills/deliver/DAILY.md#验收轮)只提醒新出现的事项，不登记为卡点。
 
-次日冻结新候选且生产尚未进入兼容阶段时，按新候选重新派发 Daily 发版。发布 Agent 复用同一失败的诊断，
-为新候选复核输入后按原门禁继续。已有兼容部署时沿用已采用的同一版本和 App。
-发版完成、失败、暂停，或北京时间 18:00 仍未完成时，
-在已核实的当前生产版本上继续验收，同一生产版本每天冒烟一次。生产和 p1 分别按北京时间首个符合条件的时段全量核对，
-同日后续时段根据实际证据选择受影响的现场 AC，次日重新全量核对。只能在预览验证的现场 AC 仍在 p1 验证。
-其他主会话仅在[根规则](../../AGENTS.md#codex-agents)所列紧急修复场景派发布 Agent 发生产版本，照常走 Release Queue。
-每个验收轮：
+Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.yml` 每天移除标签并留言，其中未验的现场 AC 不再跟踪；
+属于试点环境的能力由试点环境的现场 AC 覆盖。CI、单元测试、本地 Harness、kind 和 fixture 只用于开发验证，不作现场证据。
 
-1. 同一已核实生产版本每天冒烟一次。仅在无已受理或受理未知的原冒烟请求，且完整生产队列无进行中或排队的写入时，
-   才派 `accept` 冒烟。受理未知先核实原请求和副作用。每次运行生产 `accept` 前同样核对队列。
-   核对后仍被新请求取代的尚未开始的运行，按上文 Release Queue 规则由原请求方从取消原因回读后重新提交。
-2. 查询 `is:issue is:closed label:acceptance:pending` 的完整待验清单。按实际版本、来源和 revision、AC 要求及所需提交
-   （含 sub-issue 的交付 PR 合入提交）、相关前置、阻塞、证据及其有效期核对。Daily 在派非实现者的验收 Agent 前运行
-   [验收选择入口](../../.agents/skills/deliver/DAILY.md#选择与接续)。已确认仍有效的原证据逐项保留来源，在本轮结果标为沿用。
-   资料读取不全时保留未知和待办。未部署或前置能力未就绪时保留原因，不算失败。p1 未包含所需提交时沿用
-   [release 第 4 步](../../.agents/skills/release/SKILL.md#4-部署) 和原发布检查，在满足条件的下一次唤醒中验证。
-   同一 AC 在派单前按 Issue、AC 和环境预留；跨会话或换日接续前对账在途、暂停、受理未知和可能的副作用。
-   使用原日记录和时段证据。沿用项不计入本轮取证，已移除项不计为通过。增量选择沿用已有发布和冒烟条件。
-3. 通过的 AC 勾选并附证据。失败的 AC 标为「失败，转 #<新 Issue>」：新 Issue 链接原 Issue、部署版本和失败证据，
-   优先级按影响确定，安全类现场 AC 失败时为 `priority:P0`；原 Issue 不重开，
-   是否回滚按[失败处理](#8-失败处理)和 [§10.3](#103-生产部署执行器) 决定。
-4. Issue 的现场 AC 均已通过或转出新 Issue 后，移除 `acceptance:pending`。
-5. 例行汇总留在 Daily 会话和时段证据。需要人参与的步骤写明做什么、在哪做、截止时间，只按既有通知边界提醒新出现且需本人处理的事项。
-   已关闭 Issue 上的现场 AC 不阻塞任何 Issue，不登记为卡点；其他卡点的人工事项仍按
-   [ADR-0062](../adr/0062-blockers-declare-a-wait-condition.md) 推送。
-
-可在正式预览槽位验证的现场 AC，使用同一槽位的 `status`、`accept` 与回执签收。明确要求生产部署、生产数据或生产运行结果的
-AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
-Harness、kind 和 fixture 用于开发验证。决定见 [ADR-0063](../adr/0063-field-acceptance-does-not-block-closing.md)。
-
-验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
-Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
-
-维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
-在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
-`preview` 身份读取本次运行的配置包，用按下述规则选定的公有执行器完成 bootstrap、模板预检、部署和回读。
-所有命令都运行[派单提交](#103-生产部署执行器)的执行器，派单提交只须在受保护 main 的历史中。`deploy` 按 [§10.3](#103-生产部署执行器)
-「源码传输」的同一规则，只从本次所选的 exact SHA 加载 chart、预检 Pod 渲染与 `template-validation.mjs`；缺失、越出检出、导入失败或
-不兼容时，执行器以 `PREVIEW_APP_SOURCE_UNSUPPORTED`、预检工具以 `PREFLIGHT_APP_SOURCE_UNSUPPORTED` 拒绝。`accept`、`prepare-namespace`、`destroy` 与
-`status` 不从 App 源提交加载模块。
-输入投递记录所读私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的
-对应路径时继续，涉及时拒绝，须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
-空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
-只投递所选槽位的 lane 和安装身份。执行器持同槽位写锁，只创建具名 namespace 或回读同一安装，
-并用真实 namespace UID 写入准备回执。此阶段不触发镜像构建、替换或销毁，不部署业务、数据库或 PVC。
-准备回执和 `status` 的 `incomplete` / `namespacePrepared` 表示此槽位尚不能验收。
-随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
-部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
-原发布方可用同一入口[只读核对 p3 输入来源](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-输入来源只读核对)。
-
-p2 或 p3 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`，
-p3 还须显式声明 `agentWorkloadScheduling.compute: eci`。既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-与-p3-agent-workload-eci)
-为明确选择的槽位独立供应 `agent-infra-preview-<slot>-agent-workload-eci` 的验证 Policy 和 Binding。
-发布身份只读核对同一安装的外置归属和候选要求的完整定义，核对失败在数据库迁移和业务 Helm 写入前停止。
-实际网络行为证据仍须独立核验。已验证的数据库专用 revision 可作为原地升级的回滚目标。
-p1 沿用原安装者归属合同。p4、p5 和生产各自保留原准入合同。
-
-已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
-该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
-执行器用原 `preview` 身份只读核对同一安装、原失败 Apply、历史来源和槽位内完整的业务与 PVC 清单。
-派发前确认最新 main 提交的 CI 已通过，并将该完整 SHA 作为本次候选，由原流程验证。
-输入投递和镜像准备沿原权限与来源门禁。
-正常部署的首笔槽位写入前重新核对历史与本次来源、槽位业务清单及允许保留对象的存在状态和版本，任何漂移或必查项不可读均拒绝。
-准入保持 `freshDestroy=false`，回执单独记录历史及本次来源、目标和 attempt。操作和拒绝条件见[预览输入与准入](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)。
-
-配置包绑定运行编号和 attempt。普通部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
-显式恢复出现部分写入或响应未知时，先回读原运行和同一目标，再决定是否重新派发。
-若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
-运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
-新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份
-投递到具名控制 Secret。部署 writer 在核实本次归档后读取原值，只投影该槽位批准的文件和版本。
-镜像 Prepare 和输入 publisher 不读取该源。企微消息和 Connection 关闭时，
-部署按所选配置实际启用的功能取材，仍校验 OIDC、身份映射、权威目录和基础安装凭据。
-私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
-同一分支再次部署会原地升级并保留数据。其他分支占用所选槽位时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 对不同分支勾选 `replace` 后，执行器核对旧目标 UID、归属和 Helm 历史，将本次替换绑定到旧 UID、安装 ID 及已批准的新分支和 source。按原销毁流程保存证书和清空旧数据后，先创建空 namespace 并输出 `replacement-prepared` 和新 UID。此时 `status` 为 `incomplete`，待取证期间不装配业务资源。维护者取得新 UID 的有效网络证据并投递新私有配置后，从同一分支和 source 发起新的 `deploy`，不再勾选 `replace`。只有原替换运行可续做已绑定的旧 UID 销毁或凭旧销毁回执补建空 namespace。替换清理或补建期间不要求为旧 UID 重新采集网络证据。首次尝试未绑定、材料仍固定旧 UID 或槽位已经换人时，须重新核对目标。
-
-维护者选择 `accept` 后，执行器读取所选槽位当前已部署的 Helm revision 与来源运行，核对原部署 attempt
-的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体执行四模板业务验收。
-主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。
-逐模板核对正式 Task 的原业务主体、Agent Owner 与当前权限、
-模型完成及持久化回复、实际运行镜像与发布 digest；主体、Owner、版本绑定或任一模板业务结果缺失时验收失败。
-「新建 Agent」是额外覆盖路径，不替代上述四模板核验。记录本次可靠受理的新 Agent 及后续
-执行证据，回执绑定所选槽位、source SHA 和 Helm revision。
-使用既有的 `agent-infra-preview-control/<slot>-input-source` Secret 投递验收输入。
-`oidc-acceptance.json` 与 `task-acceptance.json` 分别写入归档中的
-`environments/<slot>/oidc-acceptance.json` 与 `.secrets/<slot>/material/task-acceptance.json`。
-Secret 中提供的键优先。p1 保留历史私有 main Task 输入回退。p2–p5 的 Task 输入须通过具名控制 Secret 提供，
-OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样本或所选证书数据时，在建立验收 claim 前拒绝。
-保留原 Task 的定位信息只存入本次安装的具名 Secret。
-每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
-`recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
-公开回执记录源码、revision、实际业务主体数、通过的模板数和四模板结论；业务主体计数与 Owner
-证据分离沿用 [§10.3](#103-生产部署执行器) 的回执口径。
-
-隔离 p1 的 [Pi 检查点故障验收](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md) 通过 `accept` 的
-`pi_checkpoint_sample_sha256` 显式选择，仍使用 p1 原写入队列和身份。首次 attempt 的派发摘要须精确匹配
-受保护材料中的专用样本，且该次材料不能同时指定 `recheck`。配置包沿原运行编号、attempt、私有提交
-和摘要校验。专用样本只携带独立只读数据库 Secret 的 UID 和 resourceVersion，并将两项纳入派发摘要。
-凭据只由核对完样本和实际部署的受保护 `preview` 执行步骤读取，无需经过共享投递源、配置包或 Registry 准备。
-执行器经过仅绑定本机回环的 Kubernetes API 隧道访问具名 p1 PostgreSQL，核对目标 Pod，
-在同一 TLS 连接上按服务 DNS 完成 `verify-full` 后使用专用角色做 SCRAM 认证。
-省略摘要时继续原四模板验收或原样本只读复核。
-
-维护者选择 `destroy` 并输入所选槽位名确认后，执行器按现场 namespace UID 销毁该槽位。
-
-`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。p1–p5 共用受保护的部署、验收与销毁入口。所选命令需要的槽位配置、身份权限、Registry、证书、OIDC 或业务材料缺失时，工作流报告该槽位未就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
-`empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
-创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
-部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
-OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
-
-受保护预览部署可为已授权的浏览器候选安装[具名合成验收站点](../../deploy/ack/PREVIEW-BROWSER-ACCEPTANCE.md)。
-所选槽位的私有配置和集群中独立的 host 登记须一致。站点与 Platform/OIDC 路由分别校验，站点只接收
-登记的 Sandbox 和 operator 来源地址，仅暴露具名 run 路径。槽位 writer 复用同次发布中已验证的
-Node 24 API 镜像摘要，并投影受保护执行器源码的固定程序。具名站点随同一次槽位写入部署和销毁，
-从同一 Helm chart 渲染，仅绑定实际通过校验的 Platform revision。Platform 的 Helm 历史只保存
-Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 和具名资源所有权退役旧站点及读权限；
-当前登记仍有效且 Platform 完成验证后，才装配本次站点。失败恢复继续核对已验证 Platform 的来源、UID 和
-历史快照；回滚不会重新安装旧站点、旧接入规则或旧 operator 权限。过期或撤销的站点不能提供新证据。
-写入完成前验证实际 namespace UID、容器与程序、HTTPS、路由和实例；任一校验失败须保留未完成状态。
-验收人员按槽位读取具名合成证据，槽位状态、公开日志和 Summary
-不承载证据全文。真实 Sandbox 浏览器结果仍按[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)验收。
-
-#### 预览浏览器站点供应顺序
-
-1. 维护者在原受保护 `Deploy preview` 选择登记前来源采样，提交所选槽位和原部署要求的 App exact SHA。
-   该分支进入同一槽位写队列。在原 `preview-inputs` 身份下复用
-   `preview-deployment-inputs.ts` 核实该槽现有 Platform origin、输入来源和安装身份，
-   只投递采样所需的具名材料，不要求站点配置、登记、证书或 operator。执行器、App 及镜像
-   仍沿原受保护来源、镜像发布回执与实际摘要门禁。采样开始前核实已可用的原 Platform 入口。
-2. 部署验证端的取样在复用 `preview-writer.yml` 的受保护部署 runner 发起，核实与正常站点
-   部署后验证使用同一网络放置。原 `preview` writer 在相同安装内负责合成候选放置。复用
-   `prepare-template-preflight.ts` 的受信布局投影和 `template-model-preflight-runner.mts`
-   的实际放置回读，在模型阶段之前切出网络采样。HTTPS 复用
-   `preview-browser-acceptance-evidence.ts` 的严格 TLS 校验和有界读取。生产模型预检、
-   `status`、通用 NetworkPolicy TCP 探针和托管镜像资格各沿其原用途。
-   三条采样路径和控制器日志匹配按
-   [工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#预览浏览器站点登记前的入口来源采样)
-   取证。控制器日志由原有获准读取者对账，部署 runner、采样 Pod 与后续站点 operator
-   不需要新增入口控制器日志访问权。原读取权限不足时保留未知。
-3. writer 在同一槽位和原 namespace UID 围栏内，仅按 run/attempt 建立受原准入限制的具名
-   临时 Pod 和所需的探针输入、NetworkPolicy。核对清单、所有权和实际对象 UID/RV 后受限启动，
-   由执行器在固定期限内停止采样、回读取证并清理。Pod 设置执行上限，临时对象记录过期时间
-   及原操作归属。清理各对象使用其实际 UID/RV 前置条件。超时、部分写入或响应未知时，先按
-   同一原操作回读目标、对象和日志，确认原运行已结束再收口。对象归属或版本无法证实时保留
-   待处理，不换名重建或删除。采样阶段保持当前 Helm revision，并保留原 namespace、站点、
-   PVC 及数据库。所需准入调整仅覆盖本次采样对象及原身份，禁止扩大云权限。记录仅存受保护
-   回执，公开输出保留脱敏状态。
-4. 只对可区分且通过核验的来源提交所选槽位的私有配置，使用精确地址及原有效期合同。
-   原 ACK 安装者可先预留 operator 名称，回读私有 main 已独立审合后，才正式签发短期
-   operator 并供应同槽登记。所选私有提交、已核实来源、安装和短期用途须一致。
-   初样缺失、共享出口或配置漂移时保留未完成，不提交占位来源。
-5. 经原已登记站点路径运行正式 `deploy`。writer 核对同一登记、配置来源、当前 UID 和已验证
-   Platform 发布，再部署站点。正式验证 runner 核对实际 HTTPS 入口和站点实例，获授权会话
-   再取得该候选 Sandbox 的 Browser 正例与独立规则外来源的拒绝回执，均按工程 Spec 的事实
-   边界签收。回滚和失效沿本站点原退役流程。
-
-生产验收用部署配置中登记的专用应用主体，经正式 API 创建 Agent 和提交任务。每个标准模板首次预置一个
-固定验收 Agent，按同一主体、请求和模板专属的固定 `Idempotency-Key` 重放，记录原 Agent ID。
-后续验收复用原 Agent。验收前通过
-[标准模板自动发布流程](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布)
-将已有 Agent 升级到本次发布的模板版本，逐模板核对发布结果与 Agent 实际采用的版本。版本无法确认时停止
-该模板验收。核对通过后，通过正式 Task API 在该 Agent 上新建会话，完成执行并回读结果。
-
-专用应用流程须由私有部署执行器负责人交付并独立评审：支持应用凭据、固定 Agent 重放及
-应用业务主体与人类 Owner 证据的分离核验后才启用。接线或必要证据缺失时，不签收该流程，
-也不以文档修订替代实际执行器交付。
-
-[验收资源](../../CONTEXT.md#验收资源)以创建时的权威主体记录识别。Agent 使用保存的 API 创建主体，
-会话使用保存的会话主体，两者均精确匹配部署登记的应用类型和稳定 ID。平台按
-[PRD §12.2](../prd/PRD-agent-platform-M1.md#122-会话历史)仅向人类用户列出本人的默认会话。
-验收资源的回收期限可按部署数据政策单独配置，配置接入见 [#4983](https://github.com/AgoraIO-Extensions/agent-infra/issues/4983)。
-[#4423](https://github.com/AgoraIO-Extensions/agent-infra/issues/4423) 修复前逐次创建的历史验收资源，
-沿 [#4978](https://github.com/AgoraIO-Extensions/agent-infra/issues/4978) 记录的流程清理。
-
-两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
-升级时，保留已签收的版本与回执及其当时的实际主体数。验收资源清理须走主 Owner 已获授权的正式入口。
-需要其他 Owner 权限的资源保留，由其 Owner 按正式流程处理。
-
-之后的版本只做一次回归冒烟，不因升级重新执行已签收 AC 的整套矩阵。最小冒烟包含：
-
-1. 在该部署通过正式业务验收入口新建 Session，完成一次执行并回读 `completed` 和结果；
-   生产使用 `Deploy production` workflow 的 `accept` 命令，预览使用目标槽位的 `accept`。
-2. 按该 Issue 已批准的场景、权限和样本约束，执行一条关键路径并保存可回读结果。
-
-升级冒烟按上述环境规则记录本次部署的版本标识、Helm revision、Session/Execution、关键路径和结果，
-原 AC 的签收记录和证据继续绑定当时的部署。冒烟不代替尚未完成的 AC；失败时按
-[失败处理](#8-失败处理)记录回归并安排修复或回退，不宣称该版本冒烟通过。
+旧生产 lane（namespace/release 均为 `agent-infra`）冻结在 r176 / v0.1.27。冻结期间 Daily 不派生产发版，也不在旧生产上验收。
+预览槽位与旧生产 `accept` 的操作规则见 [§10.5](#105-预览槽位部署与旧生产验收)。
 
 ### 10.3 生产部署执行器
 
@@ -1136,3 +900,170 @@ attempt、制品和摘要校验、身份、来源读取预算与目标写入规�
   每个 digest 都已存在于内部 Registry，缺失即失败，不回退到 GHCR。Custom Agent 镜像的 Registry
   准入不在本节范围。
 - 显式销毁预览槽位时，首次尝试在写入前记录当次安装及其保留的 Helm 成功版本实际采用的镜像。清理端核对安装时的物理仓库前缀指纹、镜像名和摘要。重试核对原目标。确认 namespace 已移除后，执行器持有槽位写锁，按该安装的仓库和 digest 回收仅带自身摘要标签的 manifest，并逐项回读。缺少已安装版本的所选槽位专仓引用时，镜像清理为空。生产、保留模板和其他槽位使用各自的仓库。分支替换只清理原槽位的数据。
+
+### 10.5 预览槽位部署与旧生产验收
+
+以下是预览槽位与旧生产 `accept` 的操作规则。旧生产冻结期间，其中针对旧生产的条款不执行；本节随旧发布链一起退役。
+
+可在正式预览槽位验证的现场 AC，使用同一槽位的 `status`、`accept` 与回执签收。明确要求生产部署、生产数据或生产运行结果的
+AC，在 ACK 生产 lane（namespace/release 均为 `agent-infra`）验证。CI、单元测试、本地
+Harness、kind 和 fixture 用于开发验证。决定见 [ADR-0063](../adr/0063-field-acceptance-does-not-block-closing.md)。
+
+验收前回读部署回执与实际运行版本，核对目标提交包含所需修复。生产验收记录具名正式版本与
+Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
+
+维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
+在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
+`preview` 身份读取本次运行的配置包，用按下述规则选定的公有执行器完成 bootstrap、模板预检、部署和回读。
+所有命令都运行[派单提交](#103-生产部署执行器)的执行器，派单提交只须在受保护 main 的历史中。`deploy` 按 [§10.3](#103-生产部署执行器)
+「源码传输」的同一规则，只从本次所选的 exact SHA 加载 chart、预检 Pod 渲染与 `template-validation.mjs`；缺失、越出检出、导入失败或
+不兼容时，执行器以 `PREVIEW_APP_SOURCE_UNSUPPORTED`、预检工具以 `PREFLIGHT_APP_SOURCE_UNSUPPORTED` 拒绝。`accept`、`prepare-namespace`、`destroy` 与
+`status` 不从 App 源提交加载模块。
+输入投递记录所读私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的
+对应路径时继续，涉及时拒绝，须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
+空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
+只投递所选槽位的 lane 和安装身份。执行器持同槽位写锁，只创建具名 namespace 或回读同一安装，
+并用真实 namespace UID 写入准备回执。此阶段不触发镜像构建、替换或销毁，不部署业务、数据库或 PVC。
+准备回执和 `status` 的 `incomplete` / `namespacePrepared` 表示此槽位尚不能验收。
+随后由部署负责人按现有网络探针流程采集该 UID 的新鲜证据，提供给正常 `deploy`。
+部署重新校验集群、namespace UID、证据有效期及适用的网络行为。证据缺失、过期或绑定不符时停止业务写入。
+原发布方可用同一入口[只读核对 p3 输入来源](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-输入来源只读核对)。
+
+p2 或 p3 启用 Agent Workload ECI 时，私有 Helm 配置须显式声明 `agentWorkloadScheduling.manageAdmissionPolicy: false`，
+p3 还须显式声明 `agentWorkloadScheduling.compute: eci`。既有集群安装者按[预览准入供应](../../deploy/ack/PREVIEW-SESSION-ECI.md#p2-与-p3-agent-workload-eci)
+为明确选择的槽位独立供应 `agent-infra-preview-<slot>-agent-workload-eci` 的验证 Policy 和 Binding。
+发布身份只读核对同一安装的外置归属和候选要求的完整定义，核对失败在数据库迁移和业务 Helm 写入前停止。
+实际网络行为证据仍须独立核验。已验证的数据库专用 revision 可作为原地升级的回滚目标。
+p1 沿用原安装者归属合同。p4、p5 和生产各自保留原准入合同。
+
+已完成引导的槽位遇到失败首装并且 Helm 历史已为空时，维护者可在同一受保护 `deploy` 填写 `recovery_target`。
+该输入固定 namespace UID、原状态 Secret UID 和 resourceVersion，且不能与 `replace` 同用。
+执行器用原 `preview` 身份只读核对同一安装、原失败 Apply、历史来源和槽位内完整的业务与 PVC 清单。
+派发前确认最新 main 提交的 CI 已通过，并将该完整 SHA 作为本次候选，由原流程验证。
+输入投递和镜像准备沿原权限与来源门禁。
+正常部署的首笔槽位写入前重新核对历史与本次来源、槽位业务清单及允许保留对象的存在状态和版本，任何漂移或必查项不可读均拒绝。
+准入保持 `freshDestroy=false`，回执单独记录历史及本次来源、目标和 attempt。操作和拒绝条件见[预览输入与准入](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#空历史失败首装恢复)。
+
+配置包绑定运行编号和 attempt。普通部署失败或已记录销毁目标后失败，选择 `Re-run all jobs`，重新投递本次 attempt 的配置。
+显式恢复出现部分写入或响应未知时，先回读原运行和同一目标，再决定是否重新派发。
+若首次尝试在保存 `preview-destroy-target` 之前失败，重新发起一次显式销毁以确认当前目标。
+运行摘要记录 source SHA、Helm revision 和日志分片数，完整命令输出保存在槽位专用的集群日志 Secret。
+新槽位的[非 Git 部署材料](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)由获准的预览输入装配身份
+投递到具名控制 Secret。部署 writer 在核实本次归档后读取原值，只投影该槽位批准的文件和版本。
+镜像 Prepare 和输入 publisher 不读取该源。企微消息和 Connection 关闭时，
+部署按所选配置实际启用的功能取材，仍校验 OIDC、身份映射、权威目录和基础安装凭据。
+私有安装材料显式固定 namespace UID 时，部署只接受该 UID 对应的现场 namespace。槽位已销毁时，配置所有者须先更新或移除固定值。省略 UID 的槽位沿用正常的重建和证书恢复流程。
+同一分支再次部署会原地升级并保留数据。其他分支占用所选槽位时默认拒绝。首装未留下 Helm revision 时，读取 namespace 创建时登记的分支指纹。旧安装仅登记创建运行时，从该运行的受保护 Prepare 回执恢复指纹，原运行重试也可用固定的派发输入确认分支。无法确认归属时，部署在写入前停止。首装在初始化期间中断时，同分支或显式替换可在原 UID 上补齐部署身份读取 Helm 历史所需的 RoleBinding。显式替换经核实无历史且状态 Secret 缺失时，先补建该 UID 的首装状态记录，再按既有销毁流程处理。维护者在 `deploy` 对不同分支勾选 `replace` 后，执行器核对旧目标 UID、归属和 Helm 历史，将本次替换绑定到旧 UID、安装 ID 及已批准的新分支和 source。按原销毁流程保存证书和清空旧数据后，先创建空 namespace 并输出 `replacement-prepared` 和新 UID。此时 `status` 为 `incomplete`，待取证期间不装配业务资源。维护者取得新 UID 的有效网络证据并投递新私有配置后，从同一分支和 source 发起新的 `deploy`，不再勾选 `replace`。只有原替换运行可续做已绑定的旧 UID 销毁或凭旧销毁回执补建空 namespace。替换清理或补建期间不要求为旧 UID 重新采集网络证据。首次尝试未绑定、材料仍固定旧 UID 或槽位已经换人时，须重新核对目标。
+
+维护者选择 `accept` 后，执行器读取所选槽位当前已部署的 Helm revision 与来源运行，核对原部署 attempt
+的公开镜像制品，再由槽位配置的一名具名、已授权的主验收主体执行四模板业务验收。
+主体验证须匹配槽位的实际 OIDC origin 和已部署的身份。
+逐模板核对正式 Task 的原业务主体、Agent Owner 与当前权限、
+模型完成及持久化回复、实际运行镜像与发布 digest；主体、Owner、版本绑定或任一模板业务结果缺失时验收失败。
+「新建 Agent」是额外覆盖路径，不替代上述四模板核验。记录本次可靠受理的新 Agent 及后续
+执行证据，回执绑定所选槽位、source SHA 和 Helm revision。
+使用既有的 `agent-infra-preview-control/<slot>-input-source` Secret 投递验收输入。
+`oidc-acceptance.json` 与 `task-acceptance.json` 分别写入归档中的
+`environments/<slot>/oidc-acceptance.json` 与 `.secrets/<slot>/material/task-acceptance.json`。
+Secret 中提供的键优先。p1 保留历史私有 main Task 输入回退。p2–p5 的 Task 输入须通过具名控制 Secret 提供，
+OIDC 样本可来自所选槽位的受保护配置。缺 Task 输入、OIDC 样本或所选证书数据时，在建立验收 claim 前拒绝。
+保留原 Task 的定位信息只存入本次安装的具名 Secret。
+每收到一项受理回执，执行器即在该 Secret 中登记原 Task。同一运行重试或通过受保护输入
+`recheck.run` 和 `recheck.attempt` 复核时，只读取已有样本；缺少受理记录的模板保留未验收。
+公开回执记录源码、revision、实际业务主体数、通过的模板数和四模板结论；业务主体计数与 Owner
+证据分离沿用 [§10.3](#103-生产部署执行器) 的回执口径。
+
+隔离 p1 的 [Pi 检查点故障验收](../../deploy/ack/PI-CHECKPOINT-POD-LOSS.md) 通过 `accept` 的
+`pi_checkpoint_sample_sha256` 显式选择，仍使用 p1 原写入队列和身份。首次 attempt 的派发摘要须精确匹配
+受保护材料中的专用样本，且该次材料不能同时指定 `recheck`。配置包沿原运行编号、attempt、私有提交
+和摘要校验。专用样本只携带独立只读数据库 Secret 的 UID 和 resourceVersion，并将两项纳入派发摘要。
+凭据只由核对完样本和实际部署的受保护 `preview` 执行步骤读取，无需经过共享投递源、配置包或 Registry 准备。
+执行器经过仅绑定本机回环的 Kubernetes API 隧道访问具名 p1 PostgreSQL，核对目标 Pod，
+在同一 TLS 连接上按服务 DNS 完成 `verify-full` 后使用专用角色做 SCRAM 认证。
+省略摘要时继续原四模板验收或原样本只读复核。
+
+维护者选择 `destroy` 并输入所选槽位名确认后，执行器按现场 namespace UID 销毁该槽位。
+
+`status` 根据 `slot` 读取 p1–p5 中选定的槽位，默认 p1。查询身份缺少所选槽位的读取权限时报告失败。p1–p5 共用受保护的部署、验收与销毁入口。所选命令需要的槽位配置、身份权限、Registry、证书、OIDC 或业务材料缺失时，工作流报告该槽位未就绪。配置投递和读取核对所选槽位、运行编号、attempt、私有提交和归档摘要。槽位 namespace 不存在时返回
+`empty`；部署完成后返回占用分支名的 SHA-256 指纹、source SHA、提交与来源部署运行链接、Helm revision、
+创建时间和控制器的就绪副本数。维护者可用 `printf '%s' "$branch" | shasum -a 256` 核对分支。
+部署写入期间、最新 Helm 尝试未完成或槽位初始化中返回 `incomplete`，销毁中的 namespace 返回 `terminating`。
+OIDC 读取受限于具名槽位对象，公开日志与 Summary 只记录上述字段。
+
+受保护预览部署可为已授权的浏览器候选安装[具名合成验收站点](../../deploy/ack/PREVIEW-BROWSER-ACCEPTANCE.md)。
+所选槽位的私有配置和集群中独立的 host 登记须一致。站点与 Platform/OIDC 路由分别校验，站点只接收
+登记的 Sandbox 和 operator 来源地址，仅暴露具名 run 路径。槽位 writer 复用同次发布中已验证的
+Node 24 API 镜像摘要，并投影受保护执行器源码的固定程序。具名站点随同一次槽位写入部署和销毁，
+从同一 Helm chart 渲染，仅绑定实际通过校验的 Platform revision。Platform 的 Helm 历史只保存
+Platform 发布资源。升级开始写入时，槽位 writer 按 namespace UID 和具名资源所有权退役旧站点及读权限；
+当前登记仍有效且 Platform 完成验证后，才装配本次站点。失败恢复继续核对已验证 Platform 的来源、UID 和
+历史快照；回滚不会重新安装旧站点、旧接入规则或旧 operator 权限。过期或撤销的站点不能提供新证据。
+写入完成前验证实际 namespace UID、容器与程序、HTTPS、路由和实例；任一校验失败须保留未完成状态。
+验收人员按槽位读取具名合成证据，槽位状态、公开日志和 Summary
+不承载证据全文。真实 Sandbox 浏览器结果仍按[工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#115-browser-capability-边界)验收。
+
+#### 预览浏览器站点供应顺序
+
+1. 维护者在原受保护 `Deploy preview` 选择登记前来源采样，提交所选槽位和原部署要求的 App exact SHA。
+   该分支进入同一槽位写队列。在原 `preview-inputs` 身份下复用
+   `preview-deployment-inputs.ts` 核实该槽现有 Platform origin、输入来源和安装身份，
+   只投递采样所需的具名材料，不要求站点配置、登记、证书或 operator。执行器、App 及镜像
+   仍沿原受保护来源、镜像发布回执与实际摘要门禁。采样开始前核实已可用的原 Platform 入口。
+2. 部署验证端的取样在复用 `preview-writer.yml` 的受保护部署 runner 发起，核实与正常站点
+   部署后验证使用同一网络放置。原 `preview` writer 在相同安装内负责合成候选放置。复用
+   `prepare-template-preflight.ts` 的受信布局投影和 `template-model-preflight-runner.mts`
+   的实际放置回读，在模型阶段之前切出网络采样。HTTPS 复用
+   `preview-browser-acceptance-evidence.ts` 的严格 TLS 校验和有界读取。生产模型预检、
+   `status`、通用 NetworkPolicy TCP 探针和托管镜像资格各沿其原用途。
+   三条采样路径和控制器日志匹配按
+   [工程 Spec §11.5](SPEC-agent-infra-M1-engineering-architecture.md#预览浏览器站点登记前的入口来源采样)
+   取证。控制器日志由原有获准读取者对账，部署 runner、采样 Pod 与后续站点 operator
+   不需要新增入口控制器日志访问权。原读取权限不足时保留未知。
+3. writer 在同一槽位和原 namespace UID 围栏内，仅按 run/attempt 建立受原准入限制的具名
+   临时 Pod 和所需的探针输入、NetworkPolicy。核对清单、所有权和实际对象 UID/RV 后受限启动，
+   由执行器在固定期限内停止采样、回读取证并清理。Pod 设置执行上限，临时对象记录过期时间
+   及原操作归属。清理各对象使用其实际 UID/RV 前置条件。超时、部分写入或响应未知时，先按
+   同一原操作回读目标、对象和日志，确认原运行已结束再收口。对象归属或版本无法证实时保留
+   待处理，不换名重建或删除。采样阶段保持当前 Helm revision，并保留原 namespace、站点、
+   PVC 及数据库。所需准入调整仅覆盖本次采样对象及原身份，禁止扩大云权限。记录仅存受保护
+   回执，公开输出保留脱敏状态。
+4. 只对可区分且通过核验的来源提交所选槽位的私有配置，使用精确地址及原有效期合同。
+   原 ACK 安装者可先预留 operator 名称，回读私有 main 已独立审合后，才正式签发短期
+   operator 并供应同槽登记。所选私有提交、已核实来源、安装和短期用途须一致。
+   初样缺失、共享出口或配置漂移时保留未完成，不提交占位来源。
+5. 经原已登记站点路径运行正式 `deploy`。writer 核对同一登记、配置来源、当前 UID 和已验证
+   Platform 发布，再部署站点。正式验证 runner 核对实际 HTTPS 入口和站点实例，获授权会话
+   再取得该候选 Sandbox 的 Browser 正例与独立规则外来源的拒绝回执，均按工程 Spec 的事实
+   边界签收。回滚和失效沿本站点原退役流程。
+
+生产验收用部署配置中登记的专用应用主体，经正式 API 创建 Agent 和提交任务。每个标准模板首次预置一个
+固定验收 Agent，按同一主体、请求和模板专属的固定 `Idempotency-Key` 重放，记录原 Agent ID。
+后续验收复用原 Agent。验收前通过
+[标准模板自动发布流程](SPEC-agent-infra-M1-engineering-architecture.md#1042-标准模板自动发布)
+将已有 Agent 升级到本次发布的模板版本，逐模板核对发布结果与 Agent 实际采用的版本。版本无法确认时停止
+该模板验收。核对通过后，通过正式 Task API 在该 Agent 上新建会话，完成执行并回读结果。
+
+专用应用流程须由私有部署执行器负责人交付并独立评审：支持应用凭据、固定 Agent 重放及
+应用业务主体与人类 Owner 证据的分离核验后才启用。接线或必要证据缺失时，不签收该流程，
+也不以文档修订替代实际执行器交付。
+
+[验收资源](../../CONTEXT.md#验收资源)以创建时的权威主体记录识别。Agent 使用保存的 API 创建主体，
+会话使用保存的会话主体，两者均精确匹配部署登记的应用类型和稳定 ID。平台按
+[PRD §12.2](../prd/PRD-agent-platform-M1.md#122-会话历史)仅向人类用户列出本人的默认会话。
+验收资源的回收期限可按部署数据政策单独配置，配置接入见 [#4983](https://github.com/AgoraIO-Extensions/agent-infra/issues/4983)。
+[#4423](https://github.com/AgoraIO-Extensions/agent-infra/issues/4423) 修复前逐次创建的历史验收资源，
+沿 [#4978](https://github.com/AgoraIO-Extensions/agent-infra/issues/4978) 记录的流程清理。
+
+两种环境均记录实际镜像 digest，逐项关联适用的样本、Execution 和可回读结果。分支或槽位后续
+升级时，保留已签收的版本与回执及其当时的实际主体数。验收资源清理须走主 Owner 已获授权的正式入口。
+需要其他 Owner 权限的资源保留，由其 Owner 按正式流程处理。
+
+之后的版本只做一次回归冒烟，不因升级重新执行已签收 AC 的整套矩阵。最小冒烟包含：
+
+1. 在该部署通过正式业务验收入口新建 Session，完成一次执行并回读 `completed` 和结果；
+   生产使用 `Deploy production` workflow 的 `accept` 命令，预览使用目标槽位的 `accept`。
+2. 按该 Issue 已批准的场景、权限和样本约束，执行一条关键路径并保存可回读结果。
+
+升级冒烟按上述环境规则记录本次部署的版本标识、Helm revision、Session/Execution、关键路径和结果，
+原 AC 的签收记录和证据继续绑定当时的部署。冒烟不代替尚未完成的 AC；失败时按
+[失败处理](#8-失败处理)记录回归并安排修复或回退，不宣称该版本冒烟通过。

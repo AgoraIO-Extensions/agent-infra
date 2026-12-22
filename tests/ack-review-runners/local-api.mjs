@@ -72,6 +72,8 @@ export async function localApi(t, assets) {
 			"1",
 			"-subj",
 			"/CN=localhost",
+			"-addext",
+			"subjectAltName=DNS:localhost,IP:127.0.0.1",
 			"-keyout",
 			"key.pem",
 			"-out",
@@ -87,6 +89,29 @@ export async function localApi(t, assets) {
 		{ mode: 0o600 },
 	);
 	const [apiPort, etcdPort, peerPort] = await localPorts();
+	const kubeconfig = join(directory, "kubeconfig");
+	writeFileSync(
+		kubeconfig,
+		JSON.stringify({
+			apiVersion: "v1",
+			kind: "Config",
+			clusters: [
+				{
+					name: "local",
+					cluster: {
+						server: `https://${loopback}:${apiPort}`,
+						"certificate-authority-data": cert.toString("base64"),
+					},
+				},
+			],
+			users: [{ name: "local", user: { token } }],
+			contexts: [
+				{ name: "local", context: { cluster: "local", user: "local" } },
+			],
+			"current-context": "local",
+		}),
+		{ mode: 0o600 },
+	);
 	const etcd = `http://${loopback}:${etcdPort}`;
 	const peer = `http://${loopback}:${peerPort}`;
 	function start(binary, args) {
@@ -179,5 +204,5 @@ export async function localApi(t, assets) {
 			`${error.message}\n${processes.map(({ errors }) => errors).join("\n")}`,
 		);
 	}
-	return call;
+	return Object.assign(call, { kubeconfig });
 }

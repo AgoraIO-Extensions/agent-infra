@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | Draft for Review |
+| 状态 | 已冻结（2026-12-21，留档 tag [`docs-freeze-2026-12-21`](https://github.com/AgoraIO-Extensions/agent-infra/tree/docs-freeze-2026-12-21)），只作参考；与代码不一致时以代码和主 Issue 的 `AC-N` 为准 |
 | 适用范围 | Agent Platform M1 Runtime 与 Adapter |
 | 上位文档 | [企业级 Agent 平台 M1 产品需求](../prd/PRD-agent-platform-M1.md)、[M1 工程架构 Spec](SPEC-agent-infra-M1-engineering-architecture.md) |
 

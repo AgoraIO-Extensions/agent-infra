@@ -33,7 +33,7 @@ main、控制 namespace UID 和现役共享准入 policy UID。
 
 ## 执行顺序
 
-1. 由发布负责人按现有[部署工作流](../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)
+1. 由发布负责人按现有[部署工作流](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
    为所选槽位运行 `prepare-namespace`，取得该次来源和真实 namespace UID。
    已批准的槽位替换使用阶段一回读的 `replacement-prepared` 和其新 UID。保留创建该
    namespace 的原始运行号和 attempt。入口核对受保护记录已绑定新 UID，以及创建它的

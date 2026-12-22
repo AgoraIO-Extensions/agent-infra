@@ -1,0 +1,31 @@
+name: Expire field acceptance
+run-name: main | acceptance-expiry
+# Removes acceptance:pending from Issues closed more than 7 days ago (workflow Spec §10.2).
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: acceptance-expiry
+  cancel-in-progress: false
+jobs:
+  expire:
+    if: github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Remove expired acceptance:pending labels
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/acceptance-expiry.mjs

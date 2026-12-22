@@ -45,7 +45,7 @@ _Avoid_：发布、上线
 预览 lane 是使用受保护 `main` 上的执行器部署本仓库所选提交的固定槽位。普通部署的来源选择和逐个 PR 的回执核对见
 [release 第 4–5 步](.agents/skills/release/SKILL.md#4-部署)。
 每个槽位使用独立的 Kubernetes namespace、数据库和存储。预览验收与版本记录见
-[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
+[工作流 Spec §10.5](docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)。
 
 ## 渠道绑定
 
