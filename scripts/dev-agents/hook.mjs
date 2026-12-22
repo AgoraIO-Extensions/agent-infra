@@ -24,6 +24,10 @@ import {
 	evaluateIssueGate,
 	extractPrimaryIssueNumbers,
 } from "../../.github/scripts/pr-gates.mjs";
+import {
+	observeP3Caller,
+	renderCallerObservation,
+} from "./caller-diagnostic.mjs";
 import { evaluate } from "./guard.mjs";
 import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { legacyRunWait, legacyWaitHint } from "./pr-wait.mjs";
@@ -552,6 +556,8 @@ export async function handle(
 		queued = codexQueued(),
 		ownRoot = () =>
 			repositoryRoot(fileURLToPath(new URL(".", import.meta.url))),
+		observeCaller = ({ command, cwd: observationCwd }) =>
+			observeP3Caller({ command, cwd: observationCwd }),
 	} = {},
 ) {
 	const event = payload?.hook_event_name;
@@ -604,6 +610,17 @@ export async function handle(
 					permissionDecisionReason: reason,
 				},
 			};
+		let callerObservation = "";
+		try {
+			callerObservation = renderCallerObservation(
+				await observeCaller({
+					command: payload.tool_input?.command,
+					cwd,
+				}),
+			);
+		} catch {
+			callerObservation = "";
+		}
 		const inbox = preToolInbox(payload, dir, now);
 		let hint;
 		try {
@@ -611,8 +628,9 @@ export async function handle(
 		} catch {
 			return inbox;
 		}
-		if (!hint) return inbox;
+		if (!hint && !callerObservation) return inbox;
 		const additionalContext = [
+			callerObservation,
 			hint,
 			inbox?.hookSpecificOutput.additionalContext,
 		]
