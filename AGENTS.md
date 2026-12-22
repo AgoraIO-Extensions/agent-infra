@@ -50,18 +50,18 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 | 会话 | 职责 |
 | --- | --- |
 | `dev-<Issue>` | 交付协调为每张开发票开独立 worktree 和 Codex 会话，实现、验证、开非 Draft PR，处理 CI 和返工。 |
-| 独立评审 | 交付协调派给「独立评审」bot，每个 PR 一个新聊天。它的智能体与实现不同，当前用 Kiro。实现用 Kiro 时改开 Codex 评审会话。按 [CODING_STANDARDS.md](CODING_STANDARDS.md) 独立评审，按[工作流 §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。 |
+| 独立评审 | 交付协调把评审派给「独立评审」bot，它的智能体与实现不同。每个 PR 一个新聊天，模型冲突时按 [#6017 第 2 条](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)改派。按 [CODING_STANDARDS.md](CODING_STANDARDS.md) 独立评审，按[工作流 §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。 |
 | `release-<tag>` | 上线负责人为每次部署单开 Codex 发布会话，负责部署写操作和私有 Helm 仓库的 PR。[HCI 供应方部署](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)另有分工。 |
 | `accept-<tag>` | 部署成功后由上线负责人另开验收会话，默认用 Kiro，按[工作流 §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)取证。只在指定环境运行 `status`、`verify` 和业务 `accept`，集群只读。 |
 
 - 手动推进见 [deliver](.agents/skills/deliver/SKILL.md)。不派旧的仓库子 Agent，不给已停用的 bot 派任务。
   评审和验收不改实现、不推分支、不做部署写操作。Codex 的权限检查见[开发 Harness](docs/agents/development-harness.md#codex-hooks)。
-- 开会话前按任务和两机资源选择位置。开发优先放 129，评审和只读验收优先放本机。
-  发布、监督及使用本机已登录浏览器或桌面的验收只放本机。会话计数和重任务并发见
-  [#6017 第 5、7 条](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
-  开发会话上限、负载、可用内存和 swap 门槛在 AC-13 的脚本改动合入 main 前以该票第 7 条的表为准，
+- 按任务类型和两机运行中的开发会话数选择位置。开发优先放 129，评审和只读验收优先放本机。
+  发布、监督及使用本机已登录浏览器或桌面的验收只放本机。计数与资源冲突时的让步见
+  [#6017 第 5、7 条](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)，让步由交付协调执行。
+  [#6040](https://github.com/AgoraIO-Extensions/agent-infra/issues/6040) 的脚本改动合入 main 前，开发会话上限和排队以 #6017 第 7 条的表为准，
   合入后以 [`coordinate-check.mjs` 的 `limits` 和 `placement`](scripts/dev-agents/coordinate-check.mjs)为准。
-  机器资源不足时由调度者负责协调清理 bot 释放闲置资源，清理后按实际读数复核，依据见
+- 机器资源巡检只告警，不限制开会话。调度者协调清理 bot 的职责和清理后的安排见
   [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
 - 远程派单只写 Issue、PR、分支和提交，不传本机路径或凭据。远程会话只在自己的 worktree 提交，不 push、不用 `gh`。
   交付协调在本机取回提交。Git 推送和 GitHub 操作都在本机完成。
@@ -71,7 +71,7 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
   保留在途 PR 的作者和 Issue 认领。独立认领按[工作流 §5.3](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)处理。
   对应 PR 合入或验收结束后，先确认任务工作区干净且没有未推送的提交，再清理。
 - 监督者只报告异常，信号阈值、去重和推送上限见 [`supervise.mjs` 的 `limits`](scripts/dev-agents/supervise.mjs)。
-  交付协调、监督者、每日上线和上线周报的运行时间以 Orca 中各自的 automation 定义为准。
+  交付协调、机器资源巡检、监督者、每日上线和上线周报的运行时间以 Orca 中各自的 automation 定义为准。
   每日上线的版本选择和故障处理见 [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
 - 本地只跑改动涉及的测试，全量测试交给 CI。按[本地验证](#本地验证)核对预检结果。
 - 用户定下的长期规则当轮写入对应的权威文档、脚本或配置。相关 skill 和 bot 的 `SOUL.md` 写职责和指针。

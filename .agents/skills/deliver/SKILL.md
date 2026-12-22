@@ -53,7 +53,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
 
 开发、评审、发布、验收分别开独立的 Orca 会话，完成即关。交付协调只管开发和评审。上线负责人协调发布、部署问题和部署后验收。
 只经 GitHub 的 Issue、PR、评审和运行结果交接。评审和验收各用与实现不同的模型，都不读开发会话。
-派单前按[交付方式](../../../AGENTS.md#交付方式)核对当前适用的资源门槛和两机读数，保留在途安排。
+派单前按[交付方式](../../../AGENTS.md#交付方式)核对两机的会话列表、开发会话上限和让步规则，保留在途安排。
 远程只在自己的 worktree 提交，交回分支、worktree 和完整 SHA，推送和 GitHub 操作在本机完成。
 
 - 开发用 Codex、`dev-<Issue>` 和独立 worktree。按[开发 Harness](../../../docs/agents/development-harness.md#创建-worktree)核对起点，
@@ -62,8 +62,8 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
   已有共享等待记录的，由原负责会话按[开发 Harness](../../../docs/agents/development-harness.md#共享-pr-等待)确认处理结果。
 - 按 [PR 模板](../../../.github/PULL_REQUEST_TEMPLATE.md) 核对主 Issue、来源、AC 和验证证据，部分交付用 `Refs`。
   认领与[原生门禁](../../../docs/architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)冲突时，保留已验证的提交并交回限制，不借用会话 ID。
-- 交付协调把每个 PR 派给「独立评审」bot，用一个新聊天，给出 PR 链接和完整 head。复审沿用该 PR 的聊天。
-  评审智能体与实现不同。bot 当前用 Kiro，实现用 Kiro 时改开 Codex 评审会话。
+- 交付协调把评审派给「独立评审」bot，它的智能体与实现不同。每个 PR 一个新聊天，给出 PR 链接和完整 head。
+  复审沿用该 PR 的聊天。模型冲突时按[交付方式](../../../AGENTS.md#交付方式)改派。
   评审会话按[工作流 §7.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review)处理讨论，
   按 [§9](../../../docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)独立评审和合入。
 - 上线负责人按授权为每次部署开 Codex 会话 `release-<tag>`，指定目标与版本。部署问题按
