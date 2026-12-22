@@ -819,14 +819,20 @@ describe("original p3 candidate manual Connection delivery", {
 			agentId,
 			`conn_consumer_${randomBytes(32).toString("base64url")}`,
 		);
-		const deployment = workloadDesiredFixture(1, agentId, "internal-only");
+		// Keep the Workload and current Agent revisions distinct from the
+		// original Session's Runtime revision (ADR-0028).
+		const deployment = {
+			...workloadDesiredFixture(1, agentId, "internal-only"),
+			workloadRevision: 2,
+		};
+		const configurationRevision = 3;
 		const fixture = await previewCandidateAdoptionFixtureV1({
 			slot: "p3",
 			agentId,
 			userId: "alice",
 			stdioProvider: provider,
-			configurationRevision: 1,
-			runtimeRevision: 1,
+			configurationRevision,
+			runtimeRevision: deployment.configRevision,
 			imageDigest: deployment.imageDigest,
 			time: Date.now(),
 			validUntil: Date.now() + 5 * 60_000,
@@ -843,14 +849,14 @@ describe("original p3 candidate manual Connection delivery", {
 		const binding = installedPaseoStdioModelBindingV1(stdio, [base]);
 		const modelProjection = sessionSandboxModelProjectionFixture({
 			agentId,
-			configurationRevision: 1,
+			configurationRevision: deployment.configRevision,
 			...binding,
 		});
 		await client`update platform.session_sandbox_allocations
 			set resource_policy=${client.json({
 				namespace: p3Namespace,
-				configurationRevision: 1,
-				workloadRevision: 1,
+				configurationRevision: deployment.configRevision,
+				workloadRevision: deployment.workloadRevision,
 				imageDigest: deployment.imageDigest,
 			})}, resource_observation=replace(resource_observation::text,
 				${namespace},${p3Namespace})::jsonb
@@ -872,19 +878,23 @@ describe("original p3 candidate manual Connection delivery", {
 					deployment,
 					modelProjection,
 				})},'succeeded','trace-p3')`;
-		await client`insert into platform.agent_configuration_revisions
-			(agent_id, revision, runtime_revision, source_reference, configuration, created_at)
-			values (${agentId},1,1,'stdio-installation-fixture',${client.json({
-				schemaVersion: 2,
-				agentId,
-				revision: 1,
-				source: {
-					kind: "standard",
-					templateId: provider,
-					imageDigest: deployment.imageDigest,
-				},
-			})},now())`;
-		await client`update platform.agents set current_configuration_revision=1 where id=${agentId}`;
+		for (const revision of [deployment.configRevision, configurationRevision]) {
+			await client`insert into platform.agent_configuration_revisions
+				(agent_id, revision, runtime_revision, source_reference, configuration, created_at)
+				values (${agentId},${revision},${deployment.configRevision},'stdio-installation-fixture',${client.json(
+					{
+						schemaVersion: 2,
+						agentId,
+						revision,
+						source: {
+							kind: "standard",
+							templateId: provider,
+							imageDigest: deployment.imageDigest,
+						},
+					},
+				)},now())`;
+		}
+		await client`update platform.agents set current_configuration_revision=${configurationRevision} where id=${agentId}`;
 		await client`update platform.conversation_executions set status='completed',
 			accepted_original_host_session_ref=original_submit_host_session_ref
 			where execution_id=${`execution-${suffix}`}`;
@@ -1128,49 +1138,56 @@ describe("original p3 candidate manual Connection delivery", {
 	);
 
 	it.each([
-		"closed",
-		"withdrawn",
-		"expired",
-		"stale deployment",
-		"wrong user",
-		"wrong scope user",
-		"wrong selected Agent",
-		"wrong Agent",
-		"wrong generation",
-		"missing evidence",
-	])("terminates a queued candidate before supply when %s", async (mode) => {
-		const row = await queueOriginalInstallation("codex");
-		if (mode === "closed") row.fixture.close();
-		if (mode === "expired")
-			row.fixture.assumptions.time = row.stdio.scope.validUntil + 1;
-		if (mode === "stale deployment") row.fixture.assumptions.stale = true;
-		if (mode === "wrong user")
-			await client`update platform.conversation_audit_events set actor_id='bob' where conversation_id=${row.conversationId}`;
-		if (mode === "wrong Agent")
-			await client`update platform.conversation_audit_events set agent_id='agent-b' where conversation_id=${row.conversationId}`;
-		if (mode === "wrong generation")
-			await client`update platform.conversation_audit_events set details=jsonb_set(details,'{sessionGeneration}','2')
+		...providers.map((provider) => [provider, "withdrawn"] as const),
+		["codex", "closed"],
+		["codex", "expired"],
+		["codex", "stale deployment"],
+		["codex", "wrong workload revision"],
+		["codex", "wrong user"],
+		["codex", "wrong scope user"],
+		["codex", "wrong selected Agent"],
+		["codex", "wrong Agent"],
+		["codex", "wrong generation"],
+		["codex", "missing evidence"],
+	] as const)(
+		"terminates a queued %s candidate before supply when %s",
+		async (provider, mode) => {
+			const row = await queueOriginalInstallation(provider);
+			if (mode === "closed") row.fixture.close();
+			if (mode === "expired")
+				row.fixture.assumptions.time = row.stdio.scope.validUntil + 1;
+			if (mode === "stale deployment") row.fixture.assumptions.stale = true;
+			if (mode === "wrong workload revision")
+				await client`update platform.outbox_items set payload=jsonb_set(payload,'{deployment,workloadRevision}','1')
+				where id=${row.prepareId}`;
+			if (mode === "wrong user")
+				await client`update platform.conversation_audit_events set actor_id='bob' where conversation_id=${row.conversationId}`;
+			if (mode === "wrong Agent")
+				await client`update platform.conversation_audit_events set agent_id='agent-b' where conversation_id=${row.conversationId}`;
+			if (mode === "wrong generation")
+				await client`update platform.conversation_audit_events set details=jsonb_set(details,'{sessionGeneration}','2')
 					where conversation_id=${row.conversationId}`;
-		if (mode === "missing evidence") {
-			await client`delete from platform.conversation_audit_events where conversation_id=${row.conversationId}`;
-			await client`delete from platform.outbox_items where id=${row.prepareId}`;
-		}
-		const worker = await candidateWorker(row, {
-			withdrawn: mode === "withdrawn",
-			selectDifferentAgent: mode === "wrong selected Agent",
-			selectDifferentUser: mode === "wrong scope user",
-		});
-		try {
-			await worker.tick();
-			expect(worker.decrypt).toHaveBeenCalledTimes(0);
-			expect(worker.supply).toHaveBeenCalledTimes(0);
-			expect(worker.command).toHaveBeenCalledTimes(0);
-			expect(row.fixture.decisions).toHaveLength(0);
-			expect((await commandState(row))?.status).toBe("rejected");
-		} finally {
-			await worker.close();
-		}
-	});
+			if (mode === "missing evidence") {
+				await client`delete from platform.conversation_audit_events where conversation_id=${row.conversationId}`;
+				await client`delete from platform.outbox_items where id=${row.prepareId}`;
+			}
+			const worker = await candidateWorker(row, {
+				withdrawn: mode === "withdrawn",
+				selectDifferentAgent: mode === "wrong selected Agent",
+				selectDifferentUser: mode === "wrong scope user",
+			});
+			try {
+				await worker.tick();
+				expect(worker.decrypt).toHaveBeenCalledTimes(0);
+				expect(worker.supply).toHaveBeenCalledTimes(0);
+				expect(worker.command).toHaveBeenCalledTimes(0);
+				expect(row.fixture.decisions).toHaveLength(0);
+				expect((await commandState(row))?.status).toBe("rejected");
+			} finally {
+				await worker.close();
+			}
+		},
+	);
 
 	it.each([
 		["agent-infra-preview-p3", "rejected", 0],
@@ -1200,163 +1217,172 @@ describe("original p3 candidate manual Connection delivery", {
 		},
 	);
 
-	it("keeps the original authorization and revokes its registered key after candidate withdrawal", async () => {
-		const row = await queueOriginalInstallation("opencode");
-		const authorizationId = row.installation.authorizationId;
-		const worker = await candidateWorker(row, {
-			async command(input) {
-				if (input.command === "prepare") return registered(input);
-				expect(input).toMatchObject({
-					command: "revoke",
-					expected: {
-						consumerId: "fixture-consumer",
-						clientId: "fixture-client",
-						instanceId: "fixture-instance",
-					},
-				});
-				return {
-					schemaVersion: 1,
-					commandId: input.commandId,
-					outcome: "revoked",
-				};
-			},
-			async firstBegin(input) {
-				expect(row.fixture.decisions).toHaveLength(1);
-				const configuration = input.configuration;
-				const url = new URL(configuration.authorizationEndpoint);
-				url.search = new URLSearchParams({
-					client_id: configuration.clientId,
-					code_challenge: "a".repeat(43),
-					code_challenge_method: "S256",
-					redirect_uri: configuration.callbackUrl,
-					resource: configuration.resource,
-					response_type: "code",
-					scope: configuration.scope,
-					state: "b".repeat(64),
-				}).toString();
-				return {
-					schemaVersion: 1,
-					authorizationId,
-					phase: "awaiting_callback",
-					expiresAt: input.authorizationExpiresAt,
-					authorizationUrl: url.href,
-				};
-			},
-		});
-		try {
-			await worker.tick();
-			await worker.tick();
-			expect((await commandState(row, "begin"))?.status).toBe("completed");
-			const [stored] =
-				await client`select binding->'callback'->>'stateHash' as state_hash
-				from platform.connection_installation_authorizations where id=${authorizationId}`;
-			const stateHash = stored?.state_hash as string;
-			const claimed = await use.callback.claim({ stateHash, now: Date.now() });
-			expect(
-				await use.callback.settle({
-					stateHash,
-					attemptId: claimed?.attemptId as string,
-					now: Date.now(),
-					status: "delivered",
-				}),
-			).toBe(true);
-			await use.executeInstallation({
-				userId: "alice",
-				identityRevision: "identity-r1",
-				command: "confirm",
-				authorizationId,
-				idempotencyKey: randomUUID(),
-				requestId: "request",
-				traceId: "trace",
+	it.each(providers)(
+		"keeps the original %s authorization and revokes its registered key after candidate withdrawal",
+		async (provider) => {
+			const row = await queueOriginalInstallation(provider);
+			const authorizationId = row.installation.authorizationId;
+			const worker = await candidateWorker(row, {
+				async command(input) {
+					if (input.command === "prepare") return registered(input);
+					expect(input).toMatchObject({
+						command: "revoke",
+						expected: {
+							consumerId: "fixture-consumer",
+							clientId: "fixture-client",
+							instanceId: "fixture-instance",
+						},
+					});
+					return {
+						schemaVersion: 1,
+						commandId: input.commandId,
+						outcome: "revoked",
+					};
+				},
+				async firstBegin(input) {
+					expect(row.fixture.decisions).toHaveLength(1);
+					const configuration = input.configuration;
+					const url = new URL(configuration.authorizationEndpoint);
+					url.search = new URLSearchParams({
+						client_id: configuration.clientId,
+						code_challenge: "a".repeat(43),
+						code_challenge_method: "S256",
+						redirect_uri: configuration.callbackUrl,
+						resource: configuration.resource,
+						response_type: "code",
+						scope: configuration.scope,
+						state: "b".repeat(64),
+					}).toString();
+					return {
+						schemaVersion: 1,
+						authorizationId,
+						phase: "awaiting_callback",
+						expiresAt: input.authorizationExpiresAt,
+						authorizationUrl: url.href,
+					};
+				},
 			});
-			row.fixture.close();
-			await worker.tick();
-			expect((await commandState(row, "confirm"))?.status).toBe("rejected");
-			expect(worker.confirmBindingReadback).toHaveBeenCalledTimes(0);
-			expect(worker.confirmExchange).toHaveBeenCalledTimes(0);
-			const [before] =
-				await client`select status, expires_at from platform.connection_installation_authorizations
+			try {
+				await worker.tick();
+				await worker.tick();
+				expect((await commandState(row, "begin"))?.status).toBe("completed");
+				const [stored] =
+					await client`select binding->'callback'->>'stateHash' as state_hash
+				from platform.connection_installation_authorizations where id=${authorizationId}`;
+				const stateHash = stored?.state_hash as string;
+				const claimed = await use.callback.claim({
+					stateHash,
+					now: Date.now(),
+				});
+				expect(
+					await use.callback.settle({
+						stateHash,
+						attemptId: claimed?.attemptId as string,
+						now: Date.now(),
+						status: "delivered",
+					}),
+				).toBe(true);
+				await use.executeInstallation({
+					userId: "alice",
+					identityRevision: "identity-r1",
+					command: "confirm",
+					authorizationId,
+					idempotencyKey: randomUUID(),
+					requestId: "request",
+					traceId: "trace",
+				});
+				row.fixture.close();
+				await worker.tick();
+				expect((await commandState(row, "confirm"))?.status).toBe("rejected");
+				expect(worker.confirmBindingReadback).toHaveBeenCalledTimes(0);
+				expect(worker.confirmExchange).toHaveBeenCalledTimes(0);
+				const [before] =
+					await client`select status, expires_at from platform.connection_installation_authorizations
 				where id=${authorizationId}`;
-			expect(before?.status).toBe("confirmed");
-			const [permits] =
-				await client`select count(*)::int as permits from platform.connection_manual_install_permits
+				expect(before?.status).toBe("confirmed");
+				const [permits] =
+					await client`select count(*)::int as permits from platform.connection_manual_install_permits
 				where authorization_id=${authorizationId}`;
-			expect(permits?.permits).toBe(0);
-			// Seed the authority's already-enqueued compensating revoke, then exercise
-			// the real dispatch, original Session predicates and terminal receipt.
-			await client.begin(async (tx) => {
-				await tx`update platform.connection_manual_installations set revoke_state='pending'
+				expect(permits?.permits).toBe(0);
+				// Seed the authority's already-enqueued compensating revoke, then exercise
+				// the real dispatch, original Session predicates and terminal receipt.
+				await client.begin(async (tx) => {
+					await tx`update platform.connection_manual_installations set revoke_state='pending'
 					where authorization_id=${authorizationId}`;
-				await tx`insert into platform.connection_installation_commands
+					await tx`insert into platform.connection_installation_commands
 					(id, authorization_id, command, idempotency_key, request_digest, status)
 					values (${randomUUID()},${authorizationId},'revoke','fixture-revoke',${"f".repeat(64)},'pending')`;
-			});
-			await worker.tick();
-			expect((await commandState(row, "revoke"))?.status).toBe("completed");
-			const [after] =
-				await client`select a.expires_at, m.revoke_state from platform.connection_installation_authorizations a
+				});
+				await worker.tick();
+				expect((await commandState(row, "revoke"))?.status).toBe("completed");
+				const [after] =
+					await client`select a.expires_at, m.revoke_state from platform.connection_installation_authorizations a
 				join platform.connection_manual_installations m on m.authorization_id=a.id where a.id=${authorizationId}`;
-			expect(after).toMatchObject({
-				expires_at: before?.expires_at,
-				revoke_state: "revoked",
-			});
-			expect(worker.command.mock.calls.map(([input]) => input.command)).toEqual(
-				["prepare", "revoke"],
-			);
-			expect(worker.firstBegin).toHaveBeenCalledTimes(1);
-			expect(row.fixture.decisions).toHaveLength(0);
-		} finally {
-			await worker.close();
-		}
-	});
+				expect(after).toMatchObject({
+					expires_at: before?.expires_at,
+					revoke_state: "revoked",
+				});
+				expect(
+					worker.command.mock.calls.map(([input]) => input.command),
+				).toEqual(["prepare", "revoke"]);
+				expect(worker.firstBegin).toHaveBeenCalledTimes(1);
+				expect(row.fixture.decisions).toHaveLength(0);
+			} finally {
+				await worker.close();
+			}
+		},
+	);
 
-	it("holds the original decision through a concurrent close and reconciles a lost registration reply", async () => {
-		const row = await queueOriginalInstallation("pi");
-		const started = Promise.withResolvers<void>();
-		const finish = Promise.withResolvers<void>();
-		const worker = await candidateWorker(row, {
-			supply: async () => {
-				started.resolve();
-				await finish.promise;
-			},
-			command: async (input) => {
-				if (input.command === "prepare")
-					throw new Error("controlled lost reply");
-				expect(input.command).toBe("status");
-				return registered(input);
-			},
-		});
-		try {
-			const pending = worker.tick();
-			await Promise.race([
-				started.promise,
-				pending.then(() => {
-					throw new Error("supply was not reached");
-				}),
-			]);
-			row.fixture.close();
-			expect(row.fixture.decisions).toHaveLength(1);
-			finish.resolve();
-			await pending;
-			expect((await commandState(row))?.status).toBe("unknown");
-			expect(row.fixture.decisions).toHaveLength(1);
-			await status(row.installation.authorizationId);
-			await worker.tick();
-			expect((await commandState(row, "status"))?.status).toBe("completed");
-			expect(row.fixture.decisions).toHaveLength(0);
-			await worker.tick();
-			expect((await commandState(row, "begin"))?.status).toBe("rejected");
-			expect(worker.decrypt).toHaveBeenCalledTimes(1);
-			expect(worker.supply).toHaveBeenCalledTimes(1);
-			expect(worker.command.mock.calls.map(([input]) => input.command)).toEqual(
-				["prepare", "status"],
-			);
-			expect(worker.firstBegin).toHaveBeenCalledTimes(0);
-		} finally {
-			finish.resolve();
-			await worker.close();
-		}
-	});
+	it.each(providers)(
+		"holds the original %s decision through a concurrent close and reconciles a lost registration reply",
+		async (provider) => {
+			const row = await queueOriginalInstallation(provider);
+			const started = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const worker = await candidateWorker(row, {
+				supply: async () => {
+					started.resolve();
+					await finish.promise;
+				},
+				command: async (input) => {
+					if (input.command === "prepare")
+						throw new Error("controlled lost reply");
+					expect(input.command).toBe("status");
+					return registered(input);
+				},
+			});
+			try {
+				const pending = worker.tick();
+				await Promise.race([
+					started.promise,
+					pending.then(() => {
+						throw new Error("supply was not reached");
+					}),
+				]);
+				row.fixture.close();
+				expect(row.fixture.decisions).toHaveLength(1);
+				finish.resolve();
+				await pending;
+				expect((await commandState(row))?.status).toBe("unknown");
+				expect(row.fixture.decisions).toHaveLength(1);
+				await status(row.installation.authorizationId);
+				await worker.tick();
+				expect((await commandState(row, "status"))?.status).toBe("completed");
+				expect(row.fixture.decisions).toHaveLength(0);
+				await worker.tick();
+				expect((await commandState(row, "begin"))?.status).toBe("rejected");
+				expect(worker.decrypt).toHaveBeenCalledTimes(1);
+				expect(worker.supply).toHaveBeenCalledTimes(1);
+				expect(
+					worker.command.mock.calls.map(([input]) => input.command),
+				).toEqual(["prepare", "status"]);
+				expect(worker.firstBegin).toHaveBeenCalledTimes(0);
+			} finally {
+				finish.resolve();
+				await worker.close();
+			}
+		},
+	);
 });
 
 describe("first manual Owner EP-1060 install over real TLS, Store and Host (§13.5.5–§13.5.7)", () => {
