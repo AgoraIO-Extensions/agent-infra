@@ -53,6 +53,7 @@ import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
 } from "./postgres-test.js";
+import type { CandidateAdmission } from "./preview-candidate-admission.js";
 import {
 	markSessionSandboxReadyFixture,
 	seedClaudeSessionDeploymentFixture,
@@ -110,6 +111,7 @@ function resolvedAccess(
 /** Swapped only while a test drives a second issuer's installation. */
 let access = resolvedAccess(system, systemApproval);
 let beforeResolveUser: (() => Promise<void>) | undefined;
+let decideCandidate: CandidateAdmission | undefined;
 const directory = {
 	resolveUser: async (userId: string) => {
 		await beforeResolveUser?.();
@@ -176,6 +178,8 @@ beforeAll(async () => {
 		databaseUrl: database.databaseUrl,
 		directory,
 		manualInstallation: policy,
+		candidateAdmission: (input: Parameters<CandidateAdmission>[0]) =>
+			decideCandidate?.(input) ?? Promise.resolve(undefined),
 	});
 	manual = new PostgresConnectionManualInstallationStoreV1({
 		databaseUrl: database.databaseUrl,
@@ -289,26 +293,40 @@ it("preserves the original begin receipt and ignores a different generation's bi
 describe("original p3 stdio Session installation", () => {
 	let originalPolicy: postgres.JSONValue;
 	let originalObservation: postgres.JSONValue;
+	let originalConfigurationRevision: string | null;
 	beforeEach(async () => {
 		const [row] =
 			await client`select resource_policy, resource_observation from platform.session_sandbox_allocations where conversation_id='conversation-a'`;
 		originalPolicy = row?.resource_policy ?? null;
 		originalObservation = row?.resource_observation ?? null;
+		const [agent] =
+			await client`select current_configuration_revision::text from platform.agents where id='agent-a'`;
+		originalConfigurationRevision =
+			agent?.current_configuration_revision ?? null;
 	});
 	afterEach(async () => {
+		decideCandidate = undefined;
+		await client`update platform.agents set current_configuration_revision=${originalConfigurationRevision}::bigint where id='agent-a'`;
+		await client`delete from platform.agent_configuration_revisions where agent_id='agent-a' and source_reference='stdio-install-fixture'`;
 		await client`delete from platform.conversation_audit_events where conversation_id='conversation-a' and trace_id='stdio-install-fixture'`;
 		await client`update platform.session_sandbox_allocations set resource_policy=${originalPolicy === null ? null : client.json(originalPolicy)}::jsonb, resource_observation=${originalObservation === null ? null : client.json(originalObservation)}::jsonb where conversation_id='conversation-a'`;
 	});
 
 	async function seedStdio(
 		provider: "codex" | "claude" | "pi" | "opencode",
-		options: { expired?: boolean; noSource?: boolean } = {},
+		options: {
+			expired?: boolean;
+			noSource?: boolean;
+			lifetimeMs?: number;
+		} = {},
 	) {
 		const deployment = workloadDesiredFixture(1, "agent-a", "internal-only");
 		const candidate = {
 			sha256: "d".repeat(64),
 			provider,
-			validUntil: Date.now() + (options.expired ? -60_000 : 60_000),
+			validUntil:
+				Date.now() +
+				(options.lifetimeMs ?? (options.expired ? -60_000 : 60_000)),
 			...(!options.noSource && { sourceCommit: "a".repeat(40) }),
 		};
 		const projection = sessionSandboxModelProjectionFixture({
@@ -334,7 +352,18 @@ describe("original p3 stdio Session installation", () => {
 			from platform.session_sandbox_allocations where conversation_id='conversation-a'`;
 		await client`insert into platform.outbox_items (id,scope_type,scope_id,operation,payload,status,trace_id)
 			values ('stdio-prepare','conversation','conversation-a','conversation.sandbox.reconcile.v1',${client.json({ schemaVersion: 1, conversationId: "conversation-a", sessionGeneration: 1, deployment, modelProjection: projection })},'succeeded','stdio-install-fixture')`;
+		await client`insert into platform.agent_configuration_revisions (agent_id,revision,runtime_revision,source_reference,configuration,created_at)
+			values ('agent-a',1,1,'stdio-install-fixture',${client.json({ schemaVersion: 2, agentId: "agent-a", revision: 1, source: { kind: "standard", templateId: provider, imageDigest: deployment.imageDigest } })},now())`;
+		await client`update platform.agents set current_configuration_revision=1 where id='agent-a'`;
 		await completeOriginalTurn("a");
+		decideCandidate = async () => ({
+			configurationRevision: 1,
+			runtimeRevision: 1,
+			imageDigest: deployment.imageDigest,
+			validUntil: candidate.validUntil,
+			paseoStdioCandidate: candidate,
+			release: async () => {},
+		});
 		return projection;
 	}
 
@@ -531,6 +560,166 @@ describe("original p3 stdio Session installation", () => {
 		await seedStdio("claude");
 		await client`update platform.session_sandbox_allocations set resource_policy=jsonb_set(resource_policy,'{namespace}','"agent-infra-preview-p2"') where conversation_id='conversation-a'`;
 		await expectNoNewInstallation();
+	});
+
+	it.each(["closed", "mismatched", "unconfigured"] as const)(
+		"refuses new install when current candidate admission is %s",
+		async (state) => {
+			await seedStdio("claude");
+			const approved = decideCandidate;
+			decideCandidate =
+				state === "unconfigured"
+					? undefined
+					: vi.fn(async (input) => {
+							if (state === "closed")
+								throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+							const admission = await approved?.(input);
+							return (
+								admission && {
+									...admission,
+									imageDigest: `sha256:${"e".repeat(64)}`,
+								}
+							);
+						});
+			await expectNoNewInstallation();
+		},
+	);
+
+	it("holds the decision through commit, and an original receipt skips a closed coordinator", async () => {
+		const projection = await seedStdio("claude");
+		const approved = decideCandidate;
+		let commandsOnRelease: number | undefined;
+		const release = vi.fn(async () => {
+			commandsOnRelease = (
+				await client`select id from platform.connection_installation_commands`
+			).length;
+		});
+		const acquire = vi.fn(async (input: Parameters<CandidateAdmission>[0]) => {
+			expect(input).toEqual({
+				agentId: "agent-a",
+				actorId: "alice",
+				principalKind: "user",
+				operation: "connection.installation.begin",
+				session: {
+					paseoStdioCandidate:
+						projection.standardTemplateBinding.paseoStdioCandidate,
+				},
+			});
+			expect(
+				await client`select id from platform.connection_installation_commands`,
+			).toHaveLength(0);
+			const admission = await approved?.(input);
+			return admission && { ...admission, release };
+		});
+		decideCandidate = acquire;
+		const key = randomUUID();
+		const receipt = await begin("alice", "a", key);
+		expect(acquire).toHaveBeenCalledOnce();
+		expect(release).toHaveBeenCalledOnce();
+		expect(commandsOnRelease).toBe(1);
+		const closed = vi.fn(async () => {
+			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+		});
+		decideCandidate = closed;
+		expect(await begin("alice", "a", key)).toEqual(receipt);
+		expect(closed).not.toHaveBeenCalled();
+	});
+
+	it("rolls back when the candidate expires while begin waits for an employee pin", {
+		timeout: 12_000,
+	}, async () => {
+		const projection = await seedStdio("claude", { lifetimeMs: 3_000 });
+		const approved = decideCandidate;
+		let commandsOnRelease: number | undefined;
+		const release = vi.fn(async () => {
+			commandsOnRelease = (
+				await client`select id from platform.connection_installation_commands`
+			).length;
+		});
+		decideCandidate = async (input) => {
+			const admission = await approved?.(input);
+			return admission && { ...admission, release };
+		};
+		const cutoff =
+			projection.standardTemplateBinding.paseoStdioCandidate?.validUntil;
+		if (!cutoff) throw new Error("missing candidate cutoff");
+		await client`insert into platform.connection_principal_pins(id,issuer,principal_id,user_id,policy_ref,policy_revision,verification_deadline)
+			values ('stdio-pin',${system.issuer},'stdio-principal','alice','consistency-exception-v1','r1',clock_timestamp()+interval '1 day')`;
+		let result: ReturnType<typeof begin> | undefined;
+		await client.begin(async (tx) => {
+			const [session] = await tx`select pg_backend_pid() as pid`;
+			await tx`select id from platform.connection_principal_pins where id='stdio-pin' for update`;
+			result = begin();
+			void result.catch(() => {});
+			await vi.waitFor(
+				async () => {
+					const [state] =
+						await tx`select exists(select 1 from pg_stat_activity where ${session?.pid} = any(pg_blocking_pids(pid))) as blocked,
+					clock_timestamp() < to_timestamp(${cutoff}::double precision/1000) as live`;
+					expect(state).toEqual({ blocked: true, live: true });
+				},
+				{ timeout: 2500 },
+			);
+			expect(release).not.toHaveBeenCalled();
+			await tx`select pg_sleep_until(to_timestamp(${cutoff}::double precision/1000)+interval '100 milliseconds')`;
+		});
+		await expect(result).rejects.toMatchObject({ code: "unsupported_session" });
+		expect(release).toHaveBeenCalledOnce();
+		expect(commandsOnRelease).toBe(0);
+		expect(
+			await client`select id from platform.connection_installation_authorizations`,
+		).toHaveLength(0);
+		expect(
+			await client`select id from platform.connection_installation_commands`,
+		).toHaveLength(0);
+		expect(
+			await client`select id from platform.idempotency_records where scope_type='connection_installation'`,
+		).toHaveLength(0);
+	});
+
+	it("denies a current decision whose configuration became stale before the transaction", async () => {
+		await seedStdio("claude");
+		const approved = decideCandidate;
+		const release = vi.fn(async () => {});
+		decideCandidate = async (input) => {
+			const admission = await approved?.(input);
+			await client`update platform.agent_configuration_revisions
+				set configuration=jsonb_set(configuration,'{source,imageDigest}',to_jsonb(${`sha256:${"e".repeat(64)}`}::text))
+				where agent_id='agent-a' and revision=1`;
+			return admission && { ...admission, release };
+		};
+		await expectNoNewInstallation();
+		expect(release).toHaveBeenCalledOnce();
+	});
+
+	it("keeps the decision occupied when the database connection is lost at commit", async () => {
+		await seedStdio("claude");
+		const approved = decideCandidate;
+		const release = vi.fn(async () => {});
+		const acquire = vi.fn(async (input: Parameters<CandidateAdmission>[0]) => {
+			const admission = await approved?.(input);
+			return admission && { ...admission, release };
+		});
+		decideCandidate = acquire;
+		await client`create function platform.test_stdio_commit_disconnect() returns trigger language plpgsql as $$ begin
+			perform pg_terminate_backend(pg_backend_pid()); return new; end $$`;
+		await client`create constraint trigger stdio_commit_disconnect after insert on platform.idempotency_records
+			deferrable initially deferred for each row when (new.scope_type='connection_installation')
+			execute function platform.test_stdio_commit_disconnect()`;
+		try {
+			await expect(begin()).rejects.toMatchObject({ code: "unavailable" });
+			expect(acquire).toHaveBeenCalledOnce();
+			expect(release).not.toHaveBeenCalled();
+			expect(
+				await client`select id from platform.connection_installation_authorizations`,
+			).toHaveLength(0);
+			expect(
+				await client`select id from platform.connection_installation_commands`,
+			).toHaveLength(0);
+		} finally {
+			await client`drop trigger stdio_commit_disconnect on platform.idempotency_records`;
+			await client`drop function platform.test_stdio_commit_disconnect()`;
+		}
 	});
 
 	it("keeps an unknown supply on the original prepare instead of sending it again", async () => {
