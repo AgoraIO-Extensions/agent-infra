@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -350,6 +351,86 @@ test("p3 accepts deployment evidence by application SHA and rejects unknown path
 				).toString("base64"),
 			}),
 		);
+});
+
+test("p3 manifests preserve optional boolean keep on material references", () => {
+	const path = ".secrets/p3/secrets.json";
+	const parse = (keep) => {
+		const value = base();
+		const oidc = {
+			type: "Opaque",
+			keep,
+			keys: { secret: "material/oidc-client-secret" },
+		};
+		value.files[path] = Buffer.from(
+			JSON.stringify({ items: { oidc } }),
+		).toString("base64");
+		return parsePreviewConfigurationPackage(value).files[path];
+	};
+	for (const keep of [undefined, false, true]) {
+		const { items } = JSON.parse(Buffer.from(parse(keep), "base64"));
+		assert.equal(items.oidc.keep, keep);
+	}
+	for (const bad of [null, 0, "false", {}]) assert.throws(() => parse(bad));
+});
+
+test("manifest role paths require a separately registered material", () => {
+	const value = base();
+	const client = "config/api/wecom-userid-app.json";
+	value.files[".secrets/p3/secrets.json"] = Buffer.from(
+		JSON.stringify({ items: { directory: { keys: { client } } } }),
+	).toString("base64");
+	assert.throws(() => parsePreviewConfigurationPackage(value));
+	value.files["environments/p3/deploy-materials.json"] = Buffer.from(
+		JSON.stringify({ files: { [client]: "json" } }),
+	).toString("base64");
+	assert.doesNotThrow(() => parsePreviewConfigurationPackage(value));
+});
+
+test("p3 File Exchange admits only referenced configuration public keys", () => {
+	const key = (algorithm) =>
+		generateKeyPairSync(algorithm).publicKey.export({
+			type: "spki",
+			format: "pem",
+		});
+	const publicKey = key("ed25519");
+	const name = "file-runtime-custom.pub";
+	const parse = ({
+		role = "signing",
+		file = name,
+		declared,
+		content = publicKey,
+		missing,
+	} = {}) => {
+		const value = base();
+		const api = ".secrets/p3/config/api/";
+		const encode = (input) =>
+			Buffer.from(JSON.stringify(input)).toString("base64");
+		value.files[api + "file-deployment.json"] = encode({
+			[role]: { publicKeys: [{ publicKeyFile: "/app/deployment/" + file }] },
+		});
+		if (!missing)
+			value.files[api + file] = Buffer.from(content).toString("base64");
+		if (declared)
+			value.files["environments/p3/deploy-materials.json"] = encode({
+				files: { ["config/api/" + file]: declared },
+			});
+		return parsePreviewConfigurationPackage(value);
+	};
+	for (const role of ["signing", "runtime"])
+		assert.doesNotThrow(() => parse({ role }));
+	assert.doesNotThrow(() => parse({ declared: "pem", missing: true }));
+	for (const bad of [
+		{ role: "other" },
+		{ missing: true },
+		{ declared: "pem" },
+		{ declared: "text", missing: true },
+		{ content: "not a public key" },
+		{ content: key("ed448") },
+		{ file: "bad.mjs" },
+		{ file: "nested/file.pub" },
+	])
+		assert.throws(() => parse(bad));
 });
 
 test("p3 provision checks the real owner-only inbox before contacting the cluster", (t) => {

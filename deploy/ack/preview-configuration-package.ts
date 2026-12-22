@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
@@ -43,6 +43,44 @@ export const modelEvidenceFiles = new Map([
 	["api", ["template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json", "template-validation-pi.json"]],
 	["worker", ["execution-capacity-profiles.json"]],
 ]);
+
+export const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
+
+// Keep the protected p3 package and all slots' publishers on the same File Exchange contract.
+// Private mounts must come from the separate materials source. Only public keys may
+// be projected from configuration, and only when explicitly referenced.
+export function fileDeploymentPublicKeys(fileConfig: Buffer | undefined, materials: Record<string, unknown>) {
+	const check = (ok: unknown) => assert(ok, "PREVIEW_DEPLOY_INPUT_INVALID");
+	const publicKeys = new Set<string>();
+	const projectedRole = (reference: unknown) => {
+		const mount = "/app/deployment/";
+		if (typeof reference !== "string" || !reference.startsWith(mount)) return;
+		const file = "config/api/" + reference.slice(mount.length);
+		check(materialTarget.test(file) && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(file));
+		return file;
+	};
+	if (fileConfig) {
+		const files = JSON.parse(fileConfig.toString("utf8"));
+		for (const [reference, format] of [
+			[files.storage?.credentialsFile, "json"], [files.checkpoints?.credentialsFile, "json"],
+			[files.signing?.privateKeyFile, "pem"], ...(files.services ?? []).map((service: { tokenFile?: string }) => [service.tokenFile, "text"]),
+		]) {
+			const file = projectedRole(reference);
+			if (file) check(Object.hasOwn(materials, file) && materials[file] === format);
+		}
+		for (const entry of [...(files.signing?.publicKeys ?? []), ...(files.runtime?.publicKeys ?? [])]) {
+			const file = projectedRole(entry.publicKeyFile);
+			if (file && Object.hasOwn(materials, file)) check(materials[file] === "pem");
+			else if (file) publicKeys.add(file);
+		}
+	}
+	return publicKeys;
+}
+
+export function checkFileDeploymentPublicKey(bytes: Buffer) {
+	assert(bytes.length <= 1024 && /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(bytes.toString("utf8")) &&
+		createPublicKey(bytes).asymmetricKeyType === "ed25519", "PREVIEW_DEPLOY_INPUT_INVALID");
+}
 
 const allowedPaths = new Set([
 	...fixed,
@@ -112,7 +150,7 @@ function packagePath(path: string) {
 	return path;
 }
 
-function assertPackageFiles(files: unknown): asserts files is PackageFiles {
+function checkedPackageFiles(files: unknown) {
 	assert(object(files) && Object.keys(files).length > 0 && Object.keys(files).length <= 512);
 	let size = 0;
 	for (const [path, encoded] of Object.entries(files)) {
@@ -125,15 +163,18 @@ function assertPackageFiles(files: unknown): asserts files is PackageFiles {
 		size += bytes.length;
 		assert(size <= maxPackageBytes);
 	}
+	let materials: Record<string, unknown> = {};
 	const descriptor = files["environments/p3/deploy-materials.json"];
 	if (descriptor !== undefined) {
 		const value = JSON.parse(base64(descriptor).toString("utf8"));
 		assert(object(value?.files));
-		for (const path of Object.keys(value.files)) {
+		materials = value.files;
+		for (const path of Object.keys(materials)) {
 			const target = ".secrets/p3/" + path;
 			assert(!Object.hasOwn(files, target) && !Object.keys(files).some(name => name.startsWith(target + "/") || target.startsWith(name + "/")));
 		}
 	}
+	return { files: files as PackageFiles, materials };
 }
 
 export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigurationPackageV1 {
@@ -146,19 +187,26 @@ export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigu
 		typeof parsed.version === "string" && uuid.test(parsed.version) && typeof parsed.sourceSha === "string" && sha40.test(parsed.sourceSha) &&
 		parsed.namespace === previewNamespace("p3") && typeof parsed.installationId === "string" && uuid.test(parsed.installationId) &&
 		(parsed.namespaceUid === undefined || typeof parsed.namespaceUid === "string" && uuid.test(parsed.namespaceUid)));
-	assertPackageFiles(parsed.files);
-	for (const path of Object.keys(parsed.files)) assert(registeredConfigurationPath(path));
+	const { files, materials } = checkedPackageFiles(parsed.files);
+	const secrets = ".secrets/p3/";
+	const fileConfig = files[secrets + "config/api/file-deployment.json"];
+	const publicKeys = fileDeploymentPublicKeys(fileConfig ? base64(fileConfig) : undefined, materials);
+	for (const path of publicKeys) checkFileDeploymentPublicKey(base64(files[secrets + path]));
+	for (const path of Object.keys(files))
+		assert(registeredConfigurationPath(path) || path.startsWith(secrets) && publicKeys.has(path.slice(secrets.length)));
 	for (const path of ["values-p3.yaml", "values-generic-chart-p3.yaml", "environments/p3/lane.json", ".secrets/p3/secrets.json", ".secrets/p3/material/installation.json"])
-		assert(Object.hasOwn(parsed.files, path));
-	const lane = JSON.parse(base64(parsed.files["environments/p3/lane.json"]).toString("utf8"));
-	const identity = JSON.parse(base64(parsed.files[".secrets/p3/material/installation.json"]).toString("utf8"));
-	const manifest = JSON.parse(base64(parsed.files[".secrets/p3/secrets.json"]).toString("utf8"));
+		assert(Object.hasOwn(files, path));
+	const lane = JSON.parse(base64(files["environments/p3/lane.json"]).toString("utf8"));
+	const identity = JSON.parse(base64(files[".secrets/p3/material/installation.json"]).toString("utf8"));
+	const manifest = JSON.parse(base64(files[".secrets/p3/secrets.json"]).toString("utf8"));
 	assert(object(manifest) && Object.keys(manifest).every(key => key === "items") && object(manifest.items));
 	for (const item of Object.values(manifest.items)) {
-		assert(object(item) && Object.keys(item).every(key => key === "type" || key === "keys") &&
-			(item.type === undefined || typeof item.type === "string") && object(item.keys));
+		assert(object(item) && Object.keys(item).every(key => key === "type" || key === "keep" || key === "keys") &&
+			(item.type === undefined || typeof item.type === "string") &&
+			(item.keep === undefined || typeof item.keep === "boolean") && object(item.keys));
 		for (const path of Object.values(item.keys))
-			assert(typeof path === "string" && /^material\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(path) &&
+			assert(typeof path === "string" && materialTarget.test(path) &&
+				(path.startsWith("material/") || Object.hasOwn(materials, path)) &&
 				path !== "material/installation.json");
 	}
 	assert(lane?.environment === "p3" && lane.namespace === parsed.namespace && lane.release === "agent-infra" &&
@@ -172,7 +220,7 @@ export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigu
 
 export function encodePreviewConfigurationPackage(value: PreviewConfigurationPackageV1): Buffer {
 	assert(value.schemaVersion === previewConfigurationPackageSchemaVersion && value.slot === "p3");
-	assertPackageFiles(value.files);
+	checkedPackageFiles(value.files);
 	const text = JSON.stringify(value);
 	assert(Buffer.byteLength(text) <= maxPackageBytes);
 	return gzipSync(text, { level: 9 });

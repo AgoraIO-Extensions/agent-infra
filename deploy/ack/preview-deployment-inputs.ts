@@ -25,6 +25,9 @@ import { matchesPreviewCandidateInstallation, previewNamespace, previewSiteCheck
 import {
 	configurationVersionBytes,
 	configurationFiles,
+	materialTarget,
+	fileDeploymentPublicKeys,
+	checkFileDeploymentPublicKey,
 	roleFiles,
 	modelEvidenceFiles,
 	configurationArchiveBytes,
@@ -544,7 +547,6 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 	}
 }
 
-const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
 const identityPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
 function verifyBrowserCandidate(bytes: Buffer, namespace: string, source: unknown, env: NodeJS.ProcessEnv, withdrawalEligible: boolean) {
@@ -733,36 +735,10 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const fileConfigPath = "config/api/file-deployment.json";
 		check(!Object.hasOwn(descriptor.files, fileConfigPath));
 		const fileConfig = read(paths.secrets + fileConfigPath);
-		const publicKeys = new Set<string>();
-		const projectedRole = (reference: unknown) => {
-			const mount = "/app/deployment/";
-			if (typeof reference !== "string" || !reference.startsWith(mount)) return;
-			const file = "config/api/" + reference.slice(mount.length);
-			check(materialTarget.test(file) && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(file));
-			return file;
-		};
-		if (fileConfig) {
-			const files = JSON.parse(fileConfig.toString("utf8"));
-			for (const [reference, format] of [
-				[files.storage?.credentialsFile, "json"], [files.checkpoints?.credentialsFile, "json"],
-				[files.signing?.privateKeyFile, "pem"], ...(files.services ?? []).map((service: { tokenFile?: string }) => [service.tokenFile, "text"]),
-			]) {
-				const file = projectedRole(reference);
-				if (file) check(Object.hasOwn(descriptor.files, file) && descriptor.files[file] === format);
-			}
-			for (const entry of [...(files.signing?.publicKeys ?? []), ...(files.runtime?.publicKeys ?? [])]) {
-				const file = projectedRole(entry.publicKeyFile);
-				if (file && Object.hasOwn(descriptor.files, file)) check(descriptor.files[file] === "pem");
-				else if (file) publicKeys.add(file);
-			}
-		}
+		const publicKeys = fileDeploymentPublicKeys(fileConfig, descriptor.files);
 		check([...required].every(path => Object.hasOwn(descriptor.files, path)));
 		for (const path of targets) check(!data.contains(paths.secrets + path));
-		for (const path of publicKeys) {
-			const bytes = read(paths.secrets + path, true)!;
-			check(bytes.length <= 1024 && /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(bytes.toString("utf8")) &&
-				createPublicKey(bytes).asymmetricKeyType === "ed25519");
-		}
+		for (const path of publicKeys) checkFileDeploymentPublicKey(read(paths.secrets + path, true)!);
 		const initialization = descriptor.files["material/postgres-initialization.sql"];
 		check((initialization === undefined || initialization === "role-passwords") &&
 			!data.contains(environment + "postgres-initialization.sql"));

@@ -1991,61 +1991,87 @@ test("non-p1 publication archives structured database input and refuses a Git SQ
 	);
 });
 
-test("custom File Exchange public keys are delivered without fetching checkpoint credential bytes", (t) => {
-	const f = publisher(t, "p2", "deploy");
-	const config = ".secrets/p2/config/api/";
-	const publicName = "file-runtime-custom.pub";
-	const credentialName = "checkpoint-identity.conf";
-	mkdirSync(f.file(config), { recursive: true });
-	const publicKey = generateKeyPairSync("ed25519").publicKey.export({
-		type: "spki",
-		format: "pem",
-	});
-	writeFileSync(f.file(config + publicName), publicKey);
-	writeFileSync(
-		f.file(config + "file-deployment.json"),
-		JSON.stringify({
-			storage: {},
-			checkpoints: { credentialsFile: "/app/deployment/" + credentialName },
-			signing: {
-				publicKeys: [{ publicKeyFile: "/app/deployment/" + publicName }],
-			},
-		}),
+for (const slot of ["p2", "p3"]) {
+	test(
+		slot +
+			" custom File Exchange public keys are delivered without fetching checkpoint credential bytes",
+		(t) => {
+			const f = publisher(t, slot, "deploy");
+			const config = ".secrets/" + slot + "/config/api/";
+			const publicName = "file-runtime-custom.pub";
+			const credentialName = "checkpoint-identity.conf";
+			mkdirSync(f.file(config), { recursive: true });
+			const publicKey = generateKeyPairSync("ed25519").publicKey.export({
+				type: "spki",
+				format: "pem",
+			});
+			writeFileSync(f.file(config + publicName), publicKey);
+			writeFileSync(
+				f.file(config + "file-deployment.json"),
+				JSON.stringify({
+					storage: {},
+					checkpoints: { credentialsFile: "/app/deployment/" + credentialName },
+					signing: {
+						publicKeys: [{ publicKeyFile: "/app/deployment/" + publicName }],
+					},
+				}),
+			);
+			const descriptor = f.file(
+				"environments/" + slot + "/deploy-materials.json",
+			);
+			const before = readFileSync(f.secretFile);
+			const approved = JSON.parse(readFileSync(descriptor));
+			f.commit();
+			if (slot === "p3") {
+				assert.throws(
+					() => checkBrowserSiteBeforeImages(f.env),
+					/PREVIEW_DEPLOY_INPUT_INVALID/,
+				);
+			} else {
+				assert.throws(
+					() => publishInputs(f.env),
+					/PREVIEW_DEPLOY_INPUT_INVALID/,
+				);
+			}
+			assert.deepEqual(readFileSync(f.secretFile), before);
+			approved.files["config/api/" + credentialName] = "json";
+			writeFileSync(descriptor, JSON.stringify(approved));
+			const source = f.commit();
+			if (slot === "p3")
+				f.env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(f.env);
+			assert.equal(publishInputs(f.env).commit, source);
+			const archived = JSON.parse(
+				gunzipSync(
+					Buffer.from(
+						JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+						"base64",
+					),
+				),
+			);
+			assert.equal(archived[config + publicName], b64(publicKey));
+			assert.equal(archived[config + credentialName], undefined);
+			if (slot === "p3") {
+				assert.equal(existsSync(f.requests), false);
+				return;
+			}
+			const credential = "agent-infra/" + config + credentialName;
+			const requests = readFileSync(f.requests, "utf8")
+				.trim()
+				.split("\n")
+				.map(JSON.parse);
+			assert.ok(
+				requests.some((args) =>
+					args.includes(":(exclude,literal)" + credential),
+				),
+			);
+			assert.ok(
+				requests
+					.filter((args) => args.includes(":(literal)" + credential))
+					.every((args) => args.includes(":(exclude,literal)" + credential)),
+			);
+		},
 	);
-	const descriptor = f.file("environments/p2/deploy-materials.json");
-	const before = readFileSync(f.secretFile);
-	const approved = JSON.parse(readFileSync(descriptor));
-	f.commit();
-	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
-	assert.deepEqual(readFileSync(f.secretFile), before);
-	approved.files["config/api/" + credentialName] = "json";
-	writeFileSync(descriptor, JSON.stringify(approved));
-	const source = f.commit();
-	assert.equal(publishInputs(f.env).commit, source);
-	const archived = JSON.parse(
-		gunzipSync(
-			Buffer.from(
-				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
-				"base64",
-			),
-		),
-	);
-	assert.equal(archived[config + publicName], b64(publicKey));
-	assert.equal(archived[config + credentialName], undefined);
-	const credential = "agent-infra/" + config + credentialName;
-	const requests = readFileSync(f.requests, "utf8")
-		.trim()
-		.split("\n")
-		.map(JSON.parse);
-	assert.ok(
-		requests.some((args) => args.includes(":(exclude,literal)" + credential)),
-	);
-	assert.ok(
-		requests
-			.filter((args) => args.includes(":(literal)" + credential))
-			.every((args) => args.includes(":(exclude,literal)" + credential)),
-	);
-});
+}
 
 test("published fixture inputs require approved host registration and reject a fixed-UID replacement before Secret access", (t) => {
 	const f = publisher(t, "p2", "deploy");
