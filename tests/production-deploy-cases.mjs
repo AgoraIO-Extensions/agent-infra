@@ -26,7 +26,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test from "node:test";
+import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, gunzipSync, gzipSync } from "node:zlib";
@@ -111,6 +111,16 @@ import {
 	productionReleaseFixture,
 	productionVerifyAttemptJobs,
 } from "./support/production-release-fixture.mjs";
+
+const registeredTests = [];
+const register =
+	(method) =>
+	(...args) =>
+		registeredTests.push({ method, args });
+const test = register(nodeTest);
+test.skip = register(nodeTest.skip);
+test.only = register(nodeTest.only);
+test.todo = register(nodeTest.todo);
 
 const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
@@ -18320,3 +18330,9 @@ test("#5785 same-source Daily already converged without starting Plan", (t) =>
 
 test("#5785 protected CLI rejects a measured origin with replaced identity and approval", (t) =>
 	protectHistoricalBaselineThroughCli(t, { measurementOriginDrift: true }));
+
+export function registerProductionDeployTests(shard) {
+	const selected = registeredTests.filter((_, index) => index % 3 === shard);
+	for (const { method, args } of selected) method(...args);
+	return selected.length;
+}
