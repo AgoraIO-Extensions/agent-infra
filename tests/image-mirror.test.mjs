@@ -1451,12 +1451,14 @@ test("classifies one timed-out copy and continues the remaining images", async (
 	);
 });
 
-test("stops starting images after the bounded mirror budget", async () => {
+test("keeps a slow progressing first image and follows with the remaining image", async () => {
 	let clock = 0;
 	const registry = fakeRegistry();
+	const copy = registry.copy;
+	const costs = [10 * mirrorCommandTimeoutMs, mirrorCommandTimeoutMs];
 	registry.copy = (...args) => {
-		clock = mirrorBudgetMs;
-		fakeRegistry().copy(...args);
+		clock += costs.shift();
+		copy(...args);
 	};
 	const planned = ["web", "platform-api"].map((name) => ({
 		name,
@@ -1469,12 +1471,107 @@ test("stops starting images after the bounded mirror budget", async () => {
 		registry,
 		() => clock,
 	);
+	assert.deepEqual(
+		receipt.images.map(({ name, status }) => [name, status]),
+		[
+			["web", "copied"],
+			["platform-api", "copied"],
+		],
+	);
+});
+
+test("stops starting images after the bounded mirror budget", async () => {
+	let clock = 0;
+	const registry = fakeRegistry();
+	registry.copy = (...args) => {
+		clock = mirrorBudgetMs;
+		fakeRegistry().copy(...args);
+	};
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const reports = [];
+	const receipt = await mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => clock,
+		undefined,
+		(name, status, durationSeconds, reason) =>
+			reports.push({ name, status, durationSeconds, reason }),
+	);
 	assert.equal(receipt.status, "failed");
 	assert.deepEqual(
 		receipt.images.map(({ status, reason }) => [status, reason]),
 		[
 			["failed", "MIRROR_TOTAL_TIMEOUT"],
+			["failed", "MIRROR_NOT_STARTED"],
+		],
+	);
+	assert.deepEqual(
+		reports.map(({ name, status, reason }) => [name, status, reason]),
+		[
+			["web", "processing", undefined],
+			["web", "failed", "MIRROR_TOTAL_TIMEOUT"],
+			["platform-api", "failed", "MIRROR_NOT_STARTED"],
+		],
+	);
+});
+
+test("keeps two completed images before a middle total timeout and marks the rest unstarted", async () => {
+	let clock = 0;
+	let copies = 0;
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	registry.copy = (...args) => {
+		copies++;
+		if (copies === 3) {
+			clock = mirrorBudgetMs;
+			throw new Error("MIRROR_TOTAL_TIMEOUT");
+		}
+		clock += 20_000;
+		copy(...args);
+	};
+	const planned = Array.from({ length: 12 }, (_, index) => {
+		const name = `image-${index + 1}`;
+		const digest = digestOf(`manifest-of-${name}`);
+		return { name, digest, source: `${ghcr}/${name}@${digest}` };
+	});
+	const reports = [];
+	const receipt = await mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => clock,
+		undefined,
+		(name, status, durationSeconds, reason) =>
+			reports.push({ name, status, durationSeconds, reason }),
+	);
+	assert.equal(receipt.status, "failed");
+	assert.deepEqual(
+		receipt.images.map(({ status, reason }) => [status, reason]),
+		[
+			["copied", undefined],
+			["copied", undefined],
 			["failed", "MIRROR_TOTAL_TIMEOUT"],
+			...Array.from({ length: 9 }, () => ["failed", "MIRROR_NOT_STARTED"]),
+		],
+	);
+	assert.deepEqual(
+		reports.map(({ name, status }) => [name, status]),
+		[
+			["image-1", "processing"],
+			["image-1", "copied"],
+			["image-2", "processing"],
+			["image-2", "copied"],
+			["image-3", "processing"],
+			["image-3", "failed"],
+			...Array.from({ length: 9 }, (_, index) => [
+				`image-${index + 4}`,
+				"failed",
+			]),
 		],
 	);
 });
@@ -2087,8 +2184,8 @@ test("copy CLI kills an active stream at the total budget with no retry or targe
 	assert.deepEqual(
 		rows
 			.filter(({ name }) => name === "platform-api")
-			.map(({ status }) => status),
-		["failed"],
+			.map(({ status, reason }) => [status, reason]),
+		[["failed", "MIRROR_NOT_STARTED"]],
 	);
 });
 
@@ -2810,6 +2907,158 @@ function blobRegistry({ mount = "mount", present = [], shared = 2 } = {}) {
 	return { registry, plan, prefix, reads, mounts, blob, stored, images };
 }
 
+function publicationBlobRegistry({
+	mount = "mount",
+	imageNames = ["agent-runtime-host", "agent-runtime-codex"],
+	targetShared = true,
+} = {}) {
+	const digest = (text) =>
+		`sha256:${createHash("sha256").update(text).digest("hex")}`;
+	const blob = (name) => digest(`publication blob ${name}`);
+	const sharedSmall = blob("shared-small");
+	const shared = blob("shared");
+	const layers = Object.fromEntries(
+		imageNames.map((name) => [
+			name,
+			name === "agent-runtime-host"
+				? ["shared-small", "shared", "host"]
+				: name === "agent-runtime-codex"
+					? ["shared-small", "shared", "codex"]
+					: [name],
+		]),
+	);
+	const manifests = Object.fromEntries(
+		Object.entries(layers).map(([name, parts]) => {
+			const manifest = JSON.stringify({
+				schemaVersion: 2,
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				config: { digest: blob(`${name} config`), size: 100 },
+				layers: parts.map((part) => ({
+					digest: blob(part),
+					size: part === "shared" ? 600 : part === "shared-small" ? 100 : 2_000,
+				})),
+			});
+			return [name, manifest];
+		}),
+	);
+	const images = Object.entries(manifests).map(([name, text]) => ({
+		name,
+		digest: digest(text),
+		source: `${ghcr}/${name}@${digest(text)}`,
+	}));
+	const prefix = "registry.example/project/agent";
+	const stored = new Map();
+	const repositories = new Map();
+	const holds = (repository) => {
+		if (!repositories.has(repository)) repositories.set(repository, new Set());
+		return repositories.get(repository);
+	};
+	const nameOf = (reference) => reference.split("@")[0].split("/").at(-1);
+	const allBlobs = (name) => [
+		JSON.parse(manifests[name]).config.digest,
+		...JSON.parse(manifests[name]).layers.map((layer) => layer.digest),
+	];
+	if (targetShared) {
+		holds(`${prefix}/agent-runtime-codex`).add(sharedSmall);
+		holds(`${prefix}/agent-runtime-codex`).add(shared);
+	}
+	const reads = [];
+	const mounts = [];
+	const platformReads = [];
+	const progressEvents = [];
+	let clock = 0;
+	const registry = {
+		manifest(reference) {
+			return stored.get(reference);
+		},
+		platform(reference) {
+			const name = nameOf(reference);
+			platformReads.push(name);
+			if (name === "agent-runtime-codex") clock += 2_000;
+			const bytes = manifests[name];
+			return {
+				mediaType: "application/vnd.oci.image.manifest.v1+json",
+				os: "linux",
+				architecture: "amd64",
+				blobs: allBlobs(name),
+				manifest: bytes,
+			};
+		},
+		copy(source, _tag, pinned, deadline, progress) {
+			const name = nameOf(source);
+			const repository = pinned.split("@")[0];
+			const missing = allBlobs(name).filter(
+				(item) => !holds(repository).has(item),
+			);
+			const copyStarted = clock;
+			const advance = (duration) => {
+				let remaining = duration;
+				while (remaining > 0) {
+					const step = Math.min(60_000, remaining);
+					if (clock + step > deadline) {
+						clock = deadline;
+						throw new Error("MIRROR_TOTAL_TIMEOUT");
+					}
+					clock += step;
+					remaining -= step;
+					if (name === "agent-runtime-host") {
+						const event = {
+							elapsedMs: clock - copyStarted,
+							processRead: "advanced",
+						};
+						progressEvents.push({ name, ...event });
+						progress?.(event);
+					}
+				}
+			};
+			if (name === "agent-runtime-host" && missing.includes(shared)) {
+				advance(600_000);
+				reads.push(`${name} ${shared}`);
+				holds(repository).add(shared);
+			}
+			advance(name === "agent-runtime-host" ? 4_100_000 : 20_000);
+			for (const item of missing) {
+				if (item === shared) continue;
+				reads.push(`${name} ${item}`);
+				holds(repository).add(item);
+			}
+			stored.set(pinned, manifests[name]);
+		},
+	};
+	if (mount !== "none") {
+		registry.mount = (repository, item, from) => {
+			clock += 1_000;
+			mounts.push({ repository, item, from, result: mount });
+			if (mount === "throws") throw new Error("fixture mount failure");
+			if (mount === "202" || !holds(from).has(item)) return false;
+			holds(repository).add(item);
+			return true;
+		};
+	}
+	return {
+		registry,
+		plan: {
+			schemaVersion: 1,
+			status: "planned",
+			publication: { run: "1", attempt: "1" },
+			sourceSha: "a".repeat(40),
+			images,
+		},
+		prefix,
+		clock: () => clock,
+		setClock: (value) => {
+			clock = value;
+		},
+		reads,
+		mounts,
+		platformReads,
+		progressEvents,
+		shared,
+		sharedSmall,
+		images,
+	};
+}
+
 const receiptRows = (receipt) => ({
 	status: receipt.status,
 	images: receipt.images.map(({ name, digest, status, reason }) => ({
@@ -2855,6 +3104,216 @@ test("layers a sibling repository already holds are mounted, not read from the s
 					.digest("hex"),
 				image.digest.slice(7),
 			);
+	}
+});
+
+test("a publication host pre-mounts the largest shared layer from the next runtime", async () => {
+	const imageNames = [
+		"agent-runtime-host",
+		"agent-runtime-codex",
+		"agent-runtime-claude",
+		"agent-runtime-opencode",
+		"agent-runtime-pi",
+		"custom-agent-base",
+		"web",
+		"platform-api",
+		"platform-worker",
+		"enterprise-directory-sync",
+		"agents-anywhere-adapter",
+		"ack-4438-receiver",
+	];
+	const before = publicationBlobRegistry({ mount: "none", imageNames });
+	const beforeReceipt = await mirrorImages(
+		before.plan,
+		before.prefix,
+		before.registry,
+		before.clock,
+		undefined,
+		undefined,
+		() => {},
+	);
+	assert.equal(beforeReceipt.status, "failed");
+	assert.deepEqual(
+		beforeReceipt.images.map(({ name, status, reason }) => [
+			name,
+			status,
+			reason,
+		]),
+		[
+			["agent-runtime-host", "failed", "MIRROR_TOTAL_TIMEOUT"],
+			...imageNames
+				.slice(1)
+				.map((name) => [name, "failed", "MIRROR_NOT_STARTED"]),
+		],
+	);
+	assert.equal(before.clock(), mirrorBudgetMs);
+	assert.ok(before.progressEvents.length >= 70, before.progressEvents.length);
+
+	const after = publicationBlobRegistry({ imageNames });
+	const afterReceipt = await mirrorImages(
+		after.plan,
+		after.prefix,
+		after.registry,
+		after.clock,
+		undefined,
+		undefined,
+		() => {},
+	);
+	assert.equal(afterReceipt.status, "passed");
+	assert.equal(after.clock(), 4_325_000);
+	assert.ok(after.progressEvents.length >= 68, after.progressEvents.length);
+	assert.equal(
+		after.platformReads.filter((name) => name === "agent-runtime-codex").length,
+		1,
+	);
+	const hostMounts = after.mounts.filter(
+		({ repository }) => repository === `${after.prefix}/agent-runtime-host`,
+	);
+	assert.equal(hostMounts.length, 1);
+	assert.equal(hostMounts[0].from, `${after.prefix}/agent-runtime-codex`);
+	assert.equal(hostMounts[0].item, after.shared);
+	assert.equal(hostMounts[0].result, "mount");
+	assert.equal(
+		hostMounts.some(({ item }) => item === after.sharedSmall),
+		false,
+	);
+	assert.equal(
+		after.reads.some((read) => read === `agent-runtime-host ${after.shared}`),
+		false,
+	);
+	assert.equal(
+		after.reads.some(
+			(read) => read === `agent-runtime-host ${after.sharedSmall}`,
+		),
+		true,
+	);
+	for (const image of after.images) {
+		const result = afterReceipt.images.find(({ name }) => name === image.name);
+		assert.equal(result?.digest, image.digest);
+		assert.equal(result?.status, "copied");
+		assert.equal(
+			digestOf(
+				after.registry.manifest(
+					`${after.prefix}/${image.name}@${image.digest}`,
+				),
+			),
+			image.digest,
+		);
+	}
+});
+
+test("a pre-mount 202 falls back to the original host copy and leaves later items unstarted", async () => {
+	const world = publicationBlobRegistry({ mount: "202" });
+	const receipt = await mirrorImages(
+		world.plan,
+		world.prefix,
+		world.registry,
+		world.clock,
+	);
+	assert.equal(receipt.status, "failed");
+	assert.deepEqual(
+		receipt.images.map(({ name, status, reason }) => [name, status, reason]),
+		[
+			["agent-runtime-host", "failed", "MIRROR_TOTAL_TIMEOUT"],
+			["agent-runtime-codex", "failed", "MIRROR_NOT_STARTED"],
+		],
+	);
+	assert.equal(world.mounts.length, 1);
+	assert.equal(world.mounts[0].result, "202");
+});
+
+test("publication prefetch failures are bounded, classified and visible without raw details", async () => {
+	for (const [label, configure, expected] of [
+		[
+			"target layer missing",
+			(world) => publicationBlobRegistry({ targetShared: false }),
+			"fallback",
+		],
+		[
+			"source unreadable",
+			(world) => {
+				const original = world.registry.platform;
+				world.registry.platform = (reference, deadline) =>
+					reference.includes("agent-runtime-codex@")
+						? (() => {
+								throw new Error("fixture source failure");
+							})()
+						: original(reference, deadline);
+				return world;
+			},
+			"source_unreadable",
+		],
+		[
+			"source timeout",
+			(world) => {
+				const original = world.registry.platform;
+				world.registry.platform = (reference, deadline) => {
+					if (reference.includes("agent-runtime-codex@")) {
+						world.setClock(deadline);
+						throw new Error("fixture source timeout");
+					}
+					return original(reference, deadline);
+				};
+				return world;
+			},
+			"source_timeout",
+		],
+		[
+			"manifest mismatch",
+			(world) => {
+				const original = world.registry.platform;
+				world.registry.platform = (reference, deadline) =>
+					reference.includes("agent-runtime-codex@")
+						? {
+								...original(reference, deadline),
+								manifest: "fixture wrong manifest",
+							}
+						: original(reference, deadline);
+				return world;
+			},
+			"manifest_invalid",
+		],
+		[
+			"platform mismatch",
+			(world) => {
+				const original = world.registry.platform;
+				world.registry.platform = (reference, deadline) =>
+					reference.includes("agent-runtime-codex@")
+						? { ...original(reference, deadline), architecture: "arm64" }
+						: original(reference, deadline);
+				return world;
+			},
+			"platform_invalid",
+		],
+		[
+			"mount failure",
+			(world) => publicationBlobRegistry({ mount: "throws" }),
+			"fallback",
+		],
+	]) {
+		const seed = publicationBlobRegistry();
+		const world = configure(seed);
+		const events = [];
+		const receipt = await mirrorImages(
+			world.plan,
+			world.prefix,
+			world.registry,
+			world.clock,
+			undefined,
+			undefined,
+			(_name, progress) => {
+				if (progress.event === "mirror_prefetch") events.push(progress);
+			},
+		);
+		assert.equal(receipt.status, "failed", label);
+		assert.equal(events.length, 1, label);
+		assert.equal(events[0].status, expected, label);
+		assert.deepEqual(
+			Object.keys(events[0]).sort(),
+			["event", "source", "status"],
+			label,
+		);
+		assert.ok(!JSON.stringify(events).includes("fixture"), label);
 	}
 });
 

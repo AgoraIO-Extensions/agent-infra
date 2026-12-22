@@ -41,6 +41,7 @@ type CopyObservation = { approvedBlobs: string[]; report: (diagnostic: CopyDiagn
 type MirrorProgress =
 	| ({ event: "mirror_operation" } & MirrorOperation)
 	| ({ event: "mirror_copy_progress"; stage: "copy"; source: number; attempt: number } & CopyProgress)
+	| { event: "mirror_prefetch"; source: number; status: "not_applicable" | "source_unreadable" | "source_timeout" | "manifest_invalid" | "platform_invalid" | "no_common_layer" | "mounted" | "fallback" }
 	| { event: "mirror_mount_result"; source: number; status: "mounted" | "fallback" }
 	| ({ event: "mirror_copy_diagnostic"; source: number; attempt: number } & CopyDiagnostic);
 type ReportProgress = (name: string, progress: MirrorProgress) => void;
@@ -82,6 +83,23 @@ export function manifestBlobs(bytes: Buffer | string | undefined): string[] {
 	if (!imageManifestTypes.has(manifest?.mediaType) && manifest?.schemaVersion !== 2) return [];
 	const digests = [manifest.config?.digest, ...(Array.isArray(manifest.layers) ? manifest.layers.map((layer: { digest?: string }) => layer?.digest) : [])];
 	return [...new Set(digests.filter((digest): digest is string => typeof digest === "string" && digestPattern.test(digest)))];
+}
+type ManifestLayer = { digest: string; size: number };
+function manifestDataLayers(bytes: Buffer | string | undefined): ManifestLayer[] {
+	if (bytes === undefined) return [];
+	let manifest;
+	try { manifest = JSON.parse(bytes.toString()); } catch { return []; }
+	if (!imageManifestTypes.has(manifest?.mediaType) && manifest?.schemaVersion !== 2) return [];
+	return (Array.isArray(manifest.layers) ? manifest.layers : [])
+		.filter((layer: { digest?: unknown; size?: unknown }): layer is { digest: string; size: number } =>
+			digestPattern.test(String(layer?.digest ?? "")) && Number.isSafeInteger(layer?.size) && Number(layer.size) >= 0)
+		.map((layer) => ({ digest: layer.digest, size: layer.size }));
+}
+function largestCommonDataLayer(first: Buffer | string | undefined, second: Buffer | string | undefined): ManifestLayer | undefined {
+	const secondLayers = new Map(manifestDataLayers(second).map((layer) => [layer.digest, layer]));
+	return manifestDataLayers(first)
+		.filter((layer) => secondLayers.has(layer.digest))
+		.sort((a, b) => b.size - a.size)[0];
 }
 export const mirrorCommandTimeoutMs = 5 * 60_000;
 const mirrorProgressPollMs = 1_000;
@@ -357,7 +375,7 @@ export function parseSourcePrefixes(text: string | undefined, mode?: unknown) {
 	return [selected];
 }
 
-type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number) => void;
+type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number, reason?: string) => void;
 
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
 export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix],
@@ -371,6 +389,11 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	const deadline = started + mirrorBudgetMs;
 	// The repository of the destination that already holds each blob: from images found present or copied in this run.
 	const held = new Map<string, string>();
+	const prefetchedPlatforms = new Map<string, ReturnType<MirrorRegistry["platform"]>>();
+	const hostIndex = plan.status === "planned" ? plan.images.findIndex((image) => image.name === "agent-runtime-host") : -1;
+	const nextRuntimeImage = plan.status === "planned" && plan.publication && plan.previewSlot === undefined && hostIndex >= 0
+		? plan.images.slice(hostIndex + 1).find((image) => standardRuntimeNames.includes(image.name))
+		: undefined;
 	const hold = (manifest: Buffer | string | undefined, repository: string) => {
 		for (const digest of manifestBlobs(manifest)) if (!held.has(digest)) held.set(digest, repository);
 	};
@@ -384,11 +407,11 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	let declined = 0;
 	let mounting = Boolean(registry.mount);
 	async function mountShared(blobs: string[] | undefined, repository: string, reportStart: () => void,
-		reportOutcome?: (status: "mounted" | "fallback") => void) {
+		reportOutcome?: (status: "mounted" | "fallback") => void, fromOverride?: string) {
 		let reported = false;
 		for (const digest of blobs ?? []) {
 			if (!mounting || !registry.mount) return;
-			const from = reuse ? `${prefix}/${reuse.from}` : held.get(digest);
+			const from = fromOverride ?? (reuse ? `${prefix}/${reuse.from}` : held.get(digest));
 			if (!from || from === repository) continue;
 			const begin = now();
 			const limit = begin + mirrorMountBudgetMs - mountSpent;
@@ -410,6 +433,66 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			reportOutcome?.(mounted ? "mounted" : "fallback");
 			if (mountSpent >= mirrorMountBudgetMs || now() >= limit) mounting = false;
 		}
+	}
+	async function prefetchHostLayer(host: MirrorImage, hostPlatform: ReturnType<MirrorRegistry["platform"]>, sourceNumber: number,
+		repository: string, reportMount: () => void) {
+		const reportPrefetch = (status: Extract<MirrorProgress, { event: "mirror_prefetch" }>["status"]) =>
+			reportProgress?.(host.name, { event: "mirror_prefetch", source: sourceNumber, status });
+		if (!nextRuntimeImage || host.name !== "agent-runtime-host" || !registry.mount) {
+			reportPrefetch("not_applicable");
+			return;
+		}
+		if (hostPlatform.manifest === undefined || sha256(hostPlatform.manifest) !== host.digest) {
+			reportPrefetch("manifest_invalid");
+			return;
+		}
+		const source = sources[sourceNumber - 1];
+		if (source === undefined) {
+			reportPrefetch("source_unreadable");
+			return;
+		}
+		const key = `${nextRuntimeImage.name}:${sourceNumber}`;
+		let nextPlatform = prefetchedPlatforms.get(key);
+		if (nextPlatform === undefined) {
+			const reference = `${source}/${nextRuntimeImage.name}@${nextRuntimeImage.digest}`;
+			const prefetchDeadline = Math.min(copyDeadline(), now() + mirrorSourceReadTimeoutMs);
+			for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
+				if (now() >= prefetchDeadline) {
+					reportPrefetch("source_timeout");
+					return;
+				}
+				try {
+					nextPlatform = registry.platform(reference, prefetchDeadline);
+					break;
+				} catch {
+					nextPlatform = undefined;
+				}
+			}
+			if (nextPlatform === undefined) {
+				reportPrefetch(now() >= prefetchDeadline ? "source_timeout" : "source_unreadable");
+				return;
+			}
+			prefetchedPlatforms.set(key, nextPlatform);
+		}
+		if (!isLinuxAmd64Manifest(nextPlatform)) {
+			reportPrefetch("platform_invalid");
+			return;
+		}
+		if (nextPlatform.manifest === undefined || sha256(nextPlatform.manifest) !== nextRuntimeImage.digest) {
+			reportPrefetch("manifest_invalid");
+			return;
+		}
+		const layer = largestCommonDataLayer(hostPlatform.manifest, nextPlatform.manifest);
+		if (layer === undefined) {
+			reportPrefetch("no_common_layer");
+			return;
+		}
+		await mountShared([layer.digest], repository, reportMount,
+			(status) => {
+				reportProgress?.(host.name, { event: "mirror_mount_result", source: sourceNumber, status });
+				reportPrefetch(status);
+			},
+			`${destination}/${nextRuntimeImage.name}`);
 	}
 	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {
 		const begin = now();
@@ -445,15 +528,22 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			const reference = `${source}/${image.name}@${image.digest}`;
 			let platform;
 			let sourceReadError: unknown;
-			for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
-				try {
-					reportOperation({ stage: "source_platform", source: sourceNumber, attempt: attempt + 1 });
-					platform = registry.platform(reference, copyDeadline());
-					sourceReadError = undefined;
-					break;
-				} catch (error) {
-					sourceReadError = error;
-					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+			const cachedPlatform = prefetchedPlatforms.get(`${image.name}:${sourceNumber}`);
+			if (cachedPlatform !== undefined) {
+				reportOperation({ stage: "source_platform", source: sourceNumber, attempt: 1 });
+				platform = cachedPlatform;
+				sourceReadError = undefined;
+			} else {
+				for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
+					try {
+						reportOperation({ stage: "source_platform", source: sourceNumber, attempt: attempt + 1 });
+						platform = registry.platform(reference, copyDeadline());
+						sourceReadError = undefined;
+						break;
+					} catch (error) {
+						sourceReadError = error;
+						if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+					}
 				}
 			}
 			if (sourceReadError !== undefined || platform === undefined) {
@@ -469,6 +559,10 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				return result("failed", "MIRROR_DIGEST_MISMATCH");
 			if (!isLinuxAmd64Manifest(platform)) return result("failed", "MIRROR_PLATFORM_INVALID");
 			const reportMount = () => reportOperation({ stage: "mount", source: sourceNumber });
+			if (image.name === "agent-runtime-host") {
+				await prefetchHostLayer(image, platform, sourceNumber, repository, reportMount);
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+			}
 			if (reuse && bytes !== undefined) {
 				const manifest = JSON.parse(bytes.toString());
 				if (manifest?.config?.digest === reuse.layer || !Array.isArray(manifest?.layers) ||
@@ -525,11 +619,25 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		return result("failed", reason);
 	}
 	const images: MirrorResult[] = [];
+	let totalTimedOut = false;
 	for (const image of plan.images) {
-		if (now() < copyDeadline()) report?.(image.name, "processing", 0);
+		if (totalTimedOut || now() >= copyDeadline()) {
+			const result: MirrorResult = {
+				name: image.name,
+				digest: image.digest,
+				status: "failed",
+				reason: "MIRROR_NOT_STARTED",
+				durationSeconds: 0,
+			};
+			images.push(result);
+			report?.(result.name, result.status, result.durationSeconds, result.reason);
+			continue;
+		}
+		report?.(image.name, "processing", 0);
 		const result = await mirrorImage(image);
 		images.push(result);
-		report?.(result.name, result.status, result.durationSeconds);
+		report?.(result.name, result.status, result.durationSeconds, result.reason);
+		if (result.reason === "MIRROR_TOTAL_TIMEOUT" || now() >= copyDeadline()) totalTimedOut = true;
 	}
 	const receiverRuntime = plan.publication && images.some(({ name }) => name === receiverRuntimeImageName)
 		? { publication: plan.publication, prefixSha256: sha256(prefix).slice(7), platform: "linux/amd64" as const }
@@ -983,7 +1091,8 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(bytes), manifest: bytes };
 			},
 			copy(source, tag, _pinned, deadline, reportProgress, observation) {
-				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts, reportProgress, observation);
+				return copyWithDeadline(crane, source, tag, env, deadline,
+					prefix.split("/")[0] as string, sourceHosts, reportProgress, observation);
 			},
 			mount(repository, digest, from, deadline) {
 				return mountBlob(repository, digest, from, {
@@ -991,7 +1100,7 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				}, deadline, now);
 			},
 		}, now, sources,
-		(name, status, durationSeconds) => console.info(JSON.stringify({ name, status, durationSeconds })),
+		(name, status, durationSeconds, reason) => console.info(JSON.stringify({ name, status, durationSeconds, ...(reason ? { reason } : {}) })),
 		(name, progress) => console.info(JSON.stringify({ name, ...progress })));
 	} finally {
 		await rm(config, { recursive: true, force: true });
