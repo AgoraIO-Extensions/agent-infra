@@ -10,216 +10,50 @@ import {
 	limits,
 	placement,
 	readGitHubRound,
-	readResources,
 } from "../scripts/dev-agents/coordinate-check.mjs";
 
 const remote = "10.90.0.129";
 
-test("development caps and resource thresholds match the current table in #6017", () => {
+test("development caps match the current table in #6017", () => {
 	assert.deepEqual(limits, {
 		developers: { local: 10, [remote]: 5 },
-		loadPerCore: 0.75,
-		minAvailableRatio: 0.15,
-		maxSwapRatio: 0.75,
 	});
 });
 
-const healthy = {
-	developers: 0,
-	load: 3,
-	cores: 14,
-	availableBytes: 15,
-	memoryBytes: 100,
-	swapUsed: 74,
-	swapTotal: 100,
-};
+function host(developers, resources = {}) {
+	return { developers, ...resources };
+}
 
-test("placement prefers 129 for development and keeps local-only work off it", () => {
+test("placement uses only development caps and ignores load, memory and swap", () => {
 	const dev = { role: "dev" };
-	const hosts = {
-		local: { ...healthy },
-		[remote]: { ...healthy, cores: 8 },
+	const resources = {
+		load: Number.POSITIVE_INFINITY,
+		cores: 0,
+		availableBytes: 0,
+		memoryBytes: 0,
+		swapUsed: Number.POSITIVE_INFINITY,
+		swapTotal: 0,
 	};
-	assert.equal(placement(dev, hosts), remote);
-	hosts.local.developers = 10;
+	const hosts = {
+		local: host(0, resources),
+		[remote]: host(0, resources),
+	};
 	assert.equal(placement(dev, hosts), remote);
 	hosts[remote].developers = 5;
+	assert.equal(placement(dev, hosts), "local");
+	hosts.local.developers = 10;
 	assert.equal(placement(dev, hosts), "queue");
-	for (const role of ["review", "accept", "release", "supervise"])
+
+	for (const role of ["review", "accept"]) {
 		assert.equal(placement({ role }, hosts), "local");
-	assert.equal(placement({ role: "accept", readOnly: true }, hosts), "local");
-	hosts.local.load = 10.5;
-	assert.equal(placement({ role: "review" }, hosts), remote);
-	assert.equal(placement({ role: "accept", readOnly: true }, hosts), remote);
-	assert.equal(
-		placement({ role: "accept", readOnly: "false" }, hosts),
-		"queue",
-	);
-	for (const role of ["release", "accept", "supervise"]) {
-		assert.equal(placement({ role }, hosts), "queue");
-	}
-	hosts.local = { ...healthy, developers: 9, load: 10.49 };
-	assert.equal(placement(dev, hosts), "local");
-	hosts[remote] = { ...healthy, cores: 8, load: 6 };
-	assert.equal(placement(dev, hosts), "local");
-	delete hosts[remote];
-	assert.equal(placement(dev, hosts), "local");
-	hosts.local.load = null;
-	assert.equal(placement(dev, hosts), "queue");
-});
-
-test("each host uses its own cores and unrounded memory and swap ratios for every role", () => {
-	for (const role of ["dev", "review", "accept", "release", "supervise"]) {
-		const place = (values) =>
-			placement({ role }, { local: { ...healthy, ...values } });
-		for (const [cores, cutoff] of [
-			[14, 10.5],
-			[8, 6],
-			[4, 3],
-		]) {
-			assert.equal(place({ cores, load: cutoff - 0.01 }), "local");
-			assert.equal(place({ cores, load: cutoff }), "queue");
-			assert.equal(place({ cores, load: cutoff + 0.01 }), "queue");
-		}
-		assert.equal(place({ availableBytes: 1499, memoryBytes: 10000 }), "queue");
-		assert.equal(place({ availableBytes: 1500, memoryBytes: 10000 }), "local");
-		assert.equal(place({ swapUsed: 7499, swapTotal: 10000 }), "local");
-		assert.equal(place({ swapUsed: 7500, swapTotal: 10000 }), "queue");
-		assert.equal(place({ swapUsed: 0, swapTotal: 0 }), "local");
-		assert.equal(place({ swapUsed: 1, swapTotal: 0 }), "queue");
+		assert.equal(placement({ role, readOnly: true }, hosts), "local");
 	}
 });
 
-test("missing or impossible readings cannot acquire a slot", () => {
-	const place = (values) =>
-		placement({ role: "dev" }, { local: { ...healthy, ...values } });
-	for (const key of Object.keys(healthy)) {
-		for (const value of [
-			undefined,
-			null,
-			"1",
-			-1,
-			Number.NaN,
-			Number.POSITIVE_INFINITY,
-			Number.MAX_SAFE_INTEGER + 1,
-		])
-			assert.equal(place({ [key]: value }), "queue", `${key}=${value}`);
-	}
-	for (const values of [
-		{ developers: 0.5 },
-		{ cores: 0 },
-		{ cores: 2.5 },
-		{ memoryBytes: 0, availableBytes: 0 },
-		{ availableBytes: 101 },
-		{ swapUsed: 101 },
-		{ swapTotal: undefined, swapUsed: 0 },
-	])
-		assert.equal(place(values), "queue");
-});
-
-function sysctl(
-	load,
-	cores = 14,
-	memory = 38654705664,
-	swap = "total = 2.00G  used = 512.00M  free = 1.50G  (encrypted)",
-) {
-	return `{ 99.99 ${load} 55.55 }\n${cores}\n${memory}\n${swap}\n`;
-}
-
-function vmStat(size) {
-	return `Mach Virtual Memory Statistics: (page size of ${size} bytes)
-Pages free:                90000.
-Pages inactive:          1200000.
-Pages speculative:          1000.
-Pages purgeable:           45000.
-File-backed pages:        600000.
-`;
-}
-
-test("bounded macOS reads use the middle load and actual page size, without double counting inactive or speculative pages", () => {
-	for (const [name, cores, bytes, size] of [
-		["local", 14, 38654705664, 16384],
-		[remote, 8, 17179869184, 4096],
-	]) {
-		const calls = [];
-		const raw = sysctl(3.25, cores, bytes);
-		const result = readResources(name, (bin, args, maxBuffer) => {
-			assert.equal(maxBuffer, 65536);
-			calls.push([bin, ...args].join(" "));
-			return { sysctl: raw, vm_stat: vmStat(size), ssh: raw + vmStat(size) }[
-				bin
-			];
-		});
-		const command =
-			"sysctl -n vm.loadavg hw.logicalcpu hw.memsize vm.swapusage";
-		assert.deepEqual(
-			calls,
-			name === "local"
-				? [command, "vm_stat"]
-				: [
-						`ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UpdateHostKeys=no ${remote} ${command} && vm_stat`,
-					],
-		);
-		assert.equal(result.load, 3.25);
-		assert.equal(result.cores, cores);
-		assert.equal(result.memoryBytes, bytes);
-		assert.equal(result.availableBytes, 735000 * size);
-		assert.equal(result.swapUsed / result.swapTotal, 0.25);
-	}
-});
-
-test("mixed swap units, an explicit zero allocation and memory page boundaries affect placement", () => {
-	const place = (swap, pages = 4900000) => {
-		const raw = sysctl(2, 8, 4096 * pages, swap) + vmStat(4096);
-		return placement(
-			{ role: "review" },
-			{ [remote]: readResources(remote, () => raw) },
-		);
-	};
-	assert.equal(place("total = 1GiB used = 786432K free = 256M"), "queue");
-	assert.equal(place("total = 1G used = 767.99M free = 256.01M"), remote);
-	assert.equal(place("total = 0.40G used = 0.30G free = 0.10G"), "queue");
-	assert.equal(place("total = 1024.00M used = 722.38M free = 301.63M"), remote);
-	assert.equal(place("total = 0.00M used = 0.00M free = 0.00M"), remote);
-	assert.equal(place(undefined, 4900001), "queue");
-});
-
-test("malformed or incomplete macOS output fails closed", () => {
-	const raw = sysctl(3) + vmStat(16384);
-	for (const [from, to] of [
-		["99.99 3 55.55", "99.99 55.55"],
-		["{", ""],
-		[" 3 ", " -3 "],
-		[" 3 ", " NaN "],
-		["14\n", "0\n"],
-		["14\n", "8.5\n"],
-		["38654705664", "0"],
-		["38654705664", "1024"],
-		["38654705664", ""],
-		["16384", "0"],
-		["16384", "1234"],
-		["16384", "bytes"],
-		["90000.", "-1."],
-		["Pages purgeable:", "Unknown:"],
-		["Pages free:", "Pages free: 10.\nPages free:"],
-		["File-backed pages:", "Pages free:"],
-		["512.00M", "3.0G"],
-		["1.50G", "1.25G"],
-		["1.50G", "NaN"],
-		["512.00M", "9007199254740992T"],
-		["2.00G", "0M"],
-		["2.00G", "2.00"],
-		["512.00M", "NaN"],
-		["512.00M", "-1M"],
-		["512.00M", "512P"],
-		["512.00M", ""],
-	]) {
-		assert.throws(
-			() => readResources(remote, () => raw.replace(from, to)),
-			/missing-or-invalid-fields/,
-			`${from} -> ${to}`,
-		);
-	}
+test("an unreadable host is skipped while the other host remains eligible", () => {
+	assert.equal(placement({ role: "dev" }, { [remote]: host(0) }), remote);
+	assert.equal(placement({ role: "dev" }, { local: host(0) }), "local");
+	assert.equal(placement({ role: "dev" }, {}), "queue");
 });
 
 const start = Date.parse("2026-12-22T15:30:00Z");
@@ -286,7 +120,6 @@ function fixture(t) {
 		now: start,
 		calls: [],
 		agents: { local: [], [remote]: [] },
-		loads: { local: 3, [remote]: 2 },
 		routes: {
 			[children]: [],
 			[open]: [],
@@ -332,10 +165,6 @@ function fixture(t) {
 				result: { truncated: false, agents: f.agents[host] },
 			});
 		}
-		if (bin === "sysctl") return sysctl(f.loads.local);
-		if (bin === "vm_stat") return vmStat(16384);
-		if (bin === "ssh")
-			return sysctl(f.loads[remote], 8, 17179869184) + vmStat(4096);
 		throw new Error("PRIVATE unknown command");
 	};
 	f.next = () => {
@@ -401,6 +230,12 @@ function agent(workspace, state = "working") {
 	};
 }
 
+function fillDevelopers(f, name, count, start = name === remote ? 1000 : 2000) {
+	f.agents[name] = Array.from({ length: count }, (_, i) =>
+		agent(`dev-${start + i}`),
+	);
+}
+
 test("new readiness is edge triggered, reserves slots for the whole batch and retries only queued work across midnight", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(1, false), issue(2, false)];
@@ -453,54 +288,43 @@ test("a batch can use five remote and ten local development slots, including rew
 	);
 });
 
-test("a load or agent read failure disables 129 without guessing its capacity", (t) => {
-	const f = fixture(t);
-	f.next();
-	f.loads[remote] = "not-a-number";
-	f.routes[children] = [issue(1)];
-	assert.equal(f.next().sessions[0].placement, "local");
-	delete f.agents[remote];
-	f.loads[remote] = 0;
-	f.routes[children].push(issue(2));
-	assert.equal(f.next().sessions[0].placement, "local");
-});
-
-test("a failed SSH probe or partial local snapshot isolates that host and only queued work resumes", (t) => {
+test("an agent list read failure disables 129 without guessing its capacity", (t) => {
 	const f = fixture(t);
 	f.next();
 	const run = f.run;
-	let disconnect = true;
-	let partial = false;
 	f.run = (bin, args) => {
-		if (bin === "ssh" && disconnect) throw new Error("PRIVATE timeout");
-		if (bin === "vm_stat" && partial) return "PRIVATE";
+		if (
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === remote
+		)
+			throw new Error("PRIVATE remote agent list unavailable");
 		return run(bin, args);
 	};
 	f.routes[children] = [issue(1)];
-	const local = f.next();
-	assert.equal(local.sessions[0].placement, "local");
-	assert.deepEqual(local.held, [
-		{ item: remote, reason: "resources-unreadable" },
-	]);
-	partial = true;
+	assert.equal(f.next().sessions[0].placement, "local");
 	f.routes[children].push(issue(2));
-	const blocked = f.next();
-	assert.equal(blocked.sessions[0].placement, "queue");
-	assert.deepEqual(
-		blocked.held.map((h) => h.item),
-		["local", remote],
+	assert.equal(f.next().sessions[0].placement, "local");
+	assert.deepEqual(f.next().held, [
+		{ item: remote, reason: "agents-unreadable" },
+	]);
+});
+
+test("coordinate-check reads session lists without resource probes", (t) => {
+	const f = fixture(t);
+	f.next();
+	assert.equal(
+		f.calls.some(
+			([bin, ...args]) =>
+				["sysctl", "vm_stat", "ssh"].includes(bin) ||
+				args.some((arg) =>
+					["vm.loadavg", "vm.swapusage"].some((field) =>
+						String(arg).includes(field),
+					),
+				),
+		),
+		false,
 	);
-	assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE/);
-	assert.deepEqual(f.next().sessions, []);
-	disconnect = false;
-	const restored = f.next();
-	assert.deepEqual(
-		restored.sessions.map((s) => [s.workspace, s.placement]),
-		[["dev-2", remote]],
-	);
-	assert.equal(restored.events[0].type, "capacity-available");
-	partial = false;
-	assert.deepEqual(f.next().sessions, []);
 });
 
 test("only native #6015 children can become work; dependency, ownership and other projects are respected", (t) => {
@@ -690,10 +514,10 @@ test("a fork run on the same SHA cannot wake or hold a trusted PR", (t) => {
 
 test("a previously tracked PR that loses trust does not become a missing PR or replay queued work", (t) => {
 	const f = reviewFixture(t);
-	f.loads = { local: 10.5, [remote]: 6 };
+	fillDevelopers(f, remote, 5);
+	fillDevelopers(f, "local", 10);
 	f.routes["pulls/8/reviews"] = [review(1, sha)];
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 1;
 	f.routes[open][0].author_association = "NONE";
 	const facts = readGitHubRound(f);
 	assert.deepEqual(facts.held, []);
@@ -857,10 +681,10 @@ test("the latest verdict on the same head wins even out of order and cancels que
 	const comments = f.routes["issues/8/comments"];
 	comments.push(comment(3, "PASS"), comment(2, "BLOCK"));
 	assert.deepEqual(f.next().events, []);
-	f.loads = { local: 10.5, [remote]: 6 };
+	fillDevelopers(f, remote, 5);
+	fillDevelopers(f, "local", 10);
 	comments.push(comment(4, "BLOCK"));
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 1;
 	comments.unshift({
 		...comment(5, "PASS"),
 		created_at: comment(4).created_at,
@@ -1060,13 +884,24 @@ test("a merged PR that loses trust cannot resume a queued release or demand a ta
 	const f = fixture(t);
 	f.routes[children] = [issue(1)];
 	f.next();
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	const pr = merged(8, 1, f.now);
 	f.routes[closed] = [pr];
 	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
-	f.loads.local = 11;
 	assert.equal(f.next().sessions[0].placement, "queue");
+	localUnavailable = false;
 	pr.author_association = "NONE";
-	f.loads.local = 1;
 	delete f.routes.tags;
 	const result = f.next();
 	assert.deepEqual(result.held, []);
@@ -1106,11 +941,22 @@ test("an open PR is merged once; a queued release is cancelled if deployment is 
 	f.routes[open] = [];
 	f.routes[closed] = [pr];
 	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
-	f.loads.local = 11;
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	const complete = f.next();
 	assert.equal(complete.events[0].type, "pr-merged");
 	assert.equal(complete.sessions[0].placement, "queue");
-	f.loads.local = 3;
+	localUnavailable = false;
 	f.routes[pilot] = [deployment(71)];
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[pilot] = [deployment(71, "completed", "success")];
@@ -1302,9 +1148,6 @@ function cliFixture(t) {
 		"orca",
 		`printf '%s' '{"ok":true,"result":{"agents":[],"truncated":false}}'`,
 	);
-	bin("sysctl", `printf '%s' '${sysctl(2)}'`);
-	bin("vm_stat", `printf '%s' '${vmStat(16384)}'`);
-	bin("ssh", `printf '%s' '${sysctl(2, 8, 17179869184)}${vmStat(4096)}'`);
 	bin(
 		"gh",
 		`for arg do last="$arg"; done
@@ -1580,11 +1423,22 @@ test("a broken later attempt suspends only its tag, including an older result wa
 	const f = fixture(t);
 	f.routes[children] = [issue(6001)];
 	f.next();
-	f.loads.local = 11;
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	const first = deployment(90, "completed", "success");
 	f.routes[pilot] = [first];
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 1;
+	localUnavailable = false;
 	const damaged = { ...deployment(91), run_attempt: null };
 	const other = {
 		...deployment(92, "completed", "success"),
@@ -1611,9 +1465,20 @@ test("a queue cannot silently switch tags; disappearance or conflicting deployme
 	const pr = merged(6004, 6001);
 	f.routes[closed] = [pr];
 	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
-	f.loads.local = 10.5;
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 2;
+	localUnavailable = false;
 	f.routes.tags[0].name = "v1.2.4";
 	const changed = f.next();
 	assert.equal(changed.sessions.length, 0);
