@@ -46,6 +46,7 @@ const workflowMutation =
 	"评审和验收会话不能重跑或取消 workflow run；请交原负责人处理。";
 const ghWriteDenied =
 	"Kiro 会话拒绝未明确允许的 GitHub 写操作，包括部署写入；请交原负责人处理。";
+const CURRENT_REPOSITORY = "AgoraIO-Extensions/agent-infra";
 
 const GH_READ_COMMANDS = new Map([
 	["auth", new Set(["status"])],
@@ -163,34 +164,87 @@ function staticArgv(argv) {
 	return !argv.some((word) => /[$`]|<\(|>\(|\$\(/.test(word));
 }
 
-function bodyOption(argv) {
-	return hasOption(argv, [
-		"--body",
-		"--body-file",
-		"-f",
-		"-F",
-		"--field",
-		"--raw-field",
-		"--input",
-	]);
+function hasRepoSelector(argv) {
+	return argv.some(
+		(word) =>
+			word === "-R" ||
+			word === "--repo" ||
+			word.startsWith("-R") ||
+			word.startsWith("--repo="),
+	);
+}
+
+function inputFields(argv) {
+	const fields = [];
+	let invalid = false;
+	for (let index = 0; index < argv.length; index += 1) {
+		const word = argv[index];
+		let value = "";
+		if (["-f", "-F", "--field", "--raw-field"].includes(word)) {
+			value = argv[++index] ?? "";
+		} else if (word.startsWith("--field="))
+			value = word.slice("--field=".length);
+		else if (word.startsWith("--raw-field="))
+			value = word.slice("--raw-field=".length);
+		else if (/^-f.+/.test(word)) value = word.slice(2);
+		else if (/^-F.+/.test(word)) value = word.slice(2);
+		else continue;
+		const separator = value.indexOf("=");
+		if (separator <= 0) invalid = true;
+		else fields.push([value.slice(0, separator), value.slice(separator + 1)]);
+	}
+	return { fields, invalid };
+}
+
+function optionValuesByName(argv, names) {
+	const values = [];
+	for (let index = 0; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (names.includes(word)) values.push(argv[++index] ?? "");
+		else
+			for (const name of names)
+				if (word.startsWith(`${name}=`))
+					values.push(word.slice(name.length + 1));
+	}
+	return values;
+}
+
+function commentOptions(args, start, requireComment) {
+	let bodyCount = 0;
+	let commentCount = 0;
+	for (let index = start; index < args.length; index += 1) {
+		const word = args[index];
+		if (word === "--comment") {
+			commentCount += 1;
+			continue;
+		}
+		if (word === "--body" || word === "--body-file") {
+			if (!args[++index] || args[index].startsWith("-")) return false;
+			bodyCount += 1;
+			continue;
+		}
+		if (word.startsWith("--body=") || word.startsWith("--body-file=")) {
+			if (!word.slice(word.indexOf("=") + 1)) return false;
+			bodyCount += 1;
+			continue;
+		}
+		return false;
+	}
+	return bodyCount === 1 && (!requireComment || commentCount === 1);
 }
 
 function exactCommentCommand(argv, actor) {
 	const args = ghArguments(argv);
+	if (hasRepoSelector(argv)) return false;
 	const group = args[0];
 	const action = args[1];
 	if ((group === "issue" || group === "pr") && action === "comment")
-		return (
-			/^\d+$/.test(args[2] ?? "") &&
-			bodyOption(argv) &&
-			!hasOption(argv, ["--delete-last", "--edit-last", "--yes"])
-		);
+		return /^\d+$/.test(args[2] ?? "") && commentOptions(args, 3, false);
 	if (group === "pr" && action === "review")
 		return (
 			actor === "reviewer" &&
 			/^\d+$/.test(args[2] ?? "") &&
-			hasOption(argv, ["--comment"]) &&
-			bodyOption(argv)
+			commentOptions(args, 3, true)
 		);
 	return false;
 }
@@ -199,6 +253,7 @@ function exactIssueLabelCommand(argv, actor) {
 	const args = ghArguments(argv);
 	return (
 		actor === "reviewer" &&
+		!hasRepoSelector(argv) &&
 		args[0] === "issue" &&
 		args[1] === "edit" &&
 		/^\d+$/.test(args[2] ?? "") &&
@@ -217,6 +272,7 @@ function exactMergeCommand(argv, actor) {
 	const args = ghArguments(argv);
 	if (
 		actor !== "reviewer" ||
+		hasRepoSelector(argv) ||
 		args[0] !== "pr" ||
 		args[1] !== "merge" ||
 		!/^\d+$/.test(args[2] ?? "")
@@ -240,6 +296,7 @@ function exactDisableAutoMerge(argv, actor) {
 	const args = ghArguments(argv);
 	return (
 		actor === "reviewer" &&
+		!hasRepoSelector(argv) &&
 		JSON.stringify(args) ===
 			JSON.stringify(["pr", "merge", args[2], "--disable-auto"]) &&
 		/^\d+$/.test(args[2] ?? "")
@@ -270,10 +327,48 @@ function apiMethod(argv) {
 }
 
 function graphqlQuery(argv) {
+	if (hasOption(argv, ["--input", "-F", "--raw-field"])) return "";
 	const fields = optionValues(argv, ["-f", "--field"]);
 	const queries = fields.filter((field) => field.startsWith("query="));
 	if (queries.length !== 1 || fields.length !== 1) return "";
 	return queries[0].slice("query=".length);
+}
+
+function graphqlTopLevelFields(query) {
+	const source = query
+		.replace(/"(?:\\.|[^"\\])*"/g, "")
+		.replace(/#[^\n]*/g, "");
+	const open = source.indexOf("{");
+	if (open < 0) return [];
+	const fields = [];
+	let depth = 0;
+	let parentheses = 0;
+	for (let index = open; index < source.length; index += 1) {
+		const char = source[index];
+		if (char === "{") {
+			depth += 1;
+			continue;
+		}
+		if (char === "}") {
+			depth -= 1;
+			continue;
+		}
+		if (depth !== 1) continue;
+		if (char === "(") {
+			parentheses += 1;
+			continue;
+		}
+		if (char === ")") {
+			parentheses -= 1;
+			continue;
+		}
+		if (parentheses !== 0 || !/[A-Za-z_]/.test(char)) continue;
+		const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(index));
+		if (!match) continue;
+		fields.push(match[0]);
+		index += match[0].length - 1;
+	}
+	return fields;
 }
 
 function graphqlAllowed(argv) {
@@ -292,14 +387,13 @@ function graphqlAllowed(argv) {
 function graphqlReviewMutationAllowed(argv, actor) {
 	if (actor !== "reviewer" || !staticArgv(argv)) return false;
 	const query = graphqlQuery(argv);
-	if (
-		!query ||
-		!/\bmutation\b/i.test(query) ||
-		!/\bresolveReviewThread\b/.test(query)
-	)
+	if (!query || !/\bmutation\b/i.test(query) || !/^\s*mutation\b/i.test(query))
+		return false;
+	if ((query.match(/\b(?:query|mutation|subscription)\b/gi) ?? []).length !== 1)
 		return false;
 	return (
-		(query.match(/\b(?:query|mutation|subscription)\b/gi) ?? []).length === 1
+		JSON.stringify(graphqlTopLevelFields(query)) ===
+		JSON.stringify(["resolveReviewThread"])
 	);
 }
 
@@ -319,6 +413,12 @@ function apiWriteAllowed(argv, actor) {
 	if (method === "GET" && !body) return true;
 	if (!staticArgv(argv)) return false;
 	if (method === "GET") return false;
+	if (
+		!new RegExp(`^/?repos/${CURRENT_REPOSITORY.replace("/", "\\/")}/`).test(
+			path,
+		)
+	)
+		return false;
 	if (/\/actions\/|\/check-suites\/|\/check-runs\//.test(path)) return false;
 	if (
 		/\/issues\/\d+\/comments$/.test(path) ||
@@ -328,6 +428,33 @@ function apiWriteAllowed(argv, actor) {
 	if (/\/pulls\/comments\/\d+\/replies$/.test(path))
 		return actor === "reviewer" && body;
 	return false;
+}
+
+function workflowRunAllowed(argv, actor) {
+	if (hasRepoSelector(argv)) return false;
+	const workflow = firstPositional(argv, 3);
+	const refValues = optionValuesByName(argv, ["--ref"]);
+	if (
+		refValues.length > 1 ||
+		(refValues.length === 1 && refValues[0] !== "main")
+	)
+		return false;
+	const parsed = inputFields(argv);
+	if (parsed.invalid) return false;
+	const fields = new Map();
+	for (const [key, value] of parsed.fields) {
+		if (!new Set(["command", "slot"]).has(key) || fields.has(key)) return false;
+		fields.set(key, value);
+	}
+	const command = fields.get("command") ?? "";
+	if (
+		!command ||
+		(fields.has("slot") && !/^[A-Za-z0-9._-]+$/.test(fields.get("slot")))
+	)
+		return false;
+	return (
+		isDeployWorkflow(workflow) && deployCommandAllowed(workflow, command, actor)
+	);
 }
 
 function ghAllowed(argv, actor) {
@@ -341,15 +468,7 @@ function ghAllowed(argv, actor) {
 	if (exactMergeCommand(argv, actor) || exactDisableAutoMerge(argv, actor))
 		return true;
 	if (group === "workflow" && action === "run") {
-		const workflow = firstPositional(argv, 3);
-		const field = optionValue(argv, ["-f", "-F", "--field", "--raw-field"]);
-		const command = field.startsWith("command=")
-			? field.slice("command=".length)
-			: "";
-		return (
-			isDeployWorkflow(workflow) &&
-			deployCommandAllowed(workflow, command, actor)
-		);
+		return workflowRunAllowed(argv, actor);
 	}
 	if (GH_READ_COMMANDS.get(group)?.has(action)) return true;
 	return false;

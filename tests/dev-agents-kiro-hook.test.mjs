@@ -345,8 +345,20 @@ test("Kiro gh policy allows only explicit reads, comments, review operations and
 		["reviewer", "gh issue comment 6028 --body noted"],
 		["verifier", "gh issue comment 6028 --body noted"],
 		["reviewer", "gh pr review 6028 --comment --body noted"],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -f slot=p1 -f command=status",
+		],
+		[
+			"verifier",
+			"gh workflow run deploy-preview.yml -f slot=p1 -f command=accept",
+		],
 		["reviewer", "gh api repos/o/r/issues/1"],
 		["reviewer", "gh api -X GET repos/o/r/actions/jobs/1"],
+		[
+			"reviewer",
+			"gh api -X POST repos/AgoraIO-Extensions/agent-infra/issues/1/comments -f body=noted",
+		],
 		["reviewer", "gh api graphql -f 'query={ viewer { login } }'"],
 		[
 			"reviewer",
@@ -365,7 +377,25 @@ test("Kiro gh policy allows only explicit reads, comments, review operations and
 		["reviewer", "gh pr merge 6028 --squash --match-head-commit abc"],
 		["reviewer", "gh issue edit 6028 --add-label other"],
 		["reviewer", "gh pr review 6028 --approve --body noted"],
+		["reviewer", "gh pr review 6028 --comment=false --approve --body noted"],
+		["reviewer", "gh pr review 6028 --comment --request-changes --body noted"],
 		["reviewer", "gh workflow run ci.yml"],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -f command=status -f command=deploy",
+		],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -fcommand=status -fcommand=deploy",
+		],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -R other/repo -f command=status",
+		],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml --ref feature -f command=status",
+		],
 		["reviewer", "gh api -X POST repos/o/r/actions/jobs/1/rerun"],
 		["reviewer", "gh api -X POST repos/o/r/check-suites/1/rerequest"],
 		["reviewer", "gh api -X POST repos/o/r/check-runs/1/rerequest"],
@@ -381,11 +411,27 @@ test("Kiro gh policy allows only explicit reads, comments, review operations and
 		["reviewer", "gh api -X POST repos/o/r/unknown -f body=bad"],
 		[
 			"reviewer",
+			"gh api -X POST repos/other/repo/issues/1/comments -f body=bad",
+		],
+		[
+			"reviewer",
 			"gh api graphql -f 'query=mutation { deleteSomething(input: {}) { clientMutationId } }'",
 		],
 		[
 			"reviewer",
 			"gh api graphql -f 'query=query One { viewer { login } } query Two { viewer { login } }'",
+		],
+		[
+			"reviewer",
+			"gh api graphql -f 'query=mutation { resolveReviewThread(input:{}) { id } deleteIssue(input:{}) { id } }'",
+		],
+		[
+			"reviewer",
+			"gh api graphql -f 'query=mutation { deleteIssue(input:{}) { id } }'",
+		],
+		[
+			"reviewer",
+			"gh api graphql -f 'query=mutation { resolveReviewThread(input:{}) { id } }' --input /tmp/query.json",
 		],
 	];
 	for (const [role, command] of denied) {
