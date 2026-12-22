@@ -494,6 +494,13 @@ test("the protected Prepare resolver hashes the selected lane and rejects a fore
 			.update("registry.example/project/agent-infra/preview/p2")
 			.digest("hex"),
 	});
+	if (slot === "p3") {
+		assert.match(
+			binding.configurationVersion,
+			/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u,
+		);
+		assert.match(binding.configurationSha256, /^[a-f0-9]{64}$/u);
+	}
 	const lanePath = file("environments/p2/lane.json");
 	const lane = JSON.parse(readFileSync(lanePath));
 	for (const prefix of [
@@ -560,20 +567,33 @@ function checkSelectedAcceptanceInputs(slot, t) {
 		}),
 		"",
 	);
-	assert.equal(readFileSync(output, "utf8"), `private_sha=${source}\n`);
+	assert.match(
+		readFileSync(output, "utf8"),
+		slot === "p3"
+			? new RegExp(
+					`^private_sha=${source}\\nconfiguration_version=[a-f0-9-]+\\n$`,
+				)
+			: new RegExp(`^private_sha=${source}\\n$`),
+	);
 	const saved = readFileSync(secretFile);
 	const target = JSON.parse(saved);
 	const packed = Buffer.from(target.data["inputs.gz"], "base64");
-	assert.deepEqual(
-		JSON.parse(Buffer.from(target.data["binding.json"], "base64")),
-		{
-			run: env.GITHUB_RUN_ID,
-			attempt: env.GITHUB_RUN_ATTEMPT,
-			slot,
-			commit: source,
-			sha256: createHash("sha256").update(packed).digest("hex"),
-		},
+	const binding = JSON.parse(
+		Buffer.from(target.data["binding.json"], "base64"),
 	);
+	assert.deepEqual(binding, {
+		run: env.GITHUB_RUN_ID,
+		attempt: env.GITHUB_RUN_ATTEMPT,
+		slot,
+		commit: source,
+		sha256: createHash("sha256").update(packed).digest("hex"),
+		...(slot === "p3"
+			? {
+					configurationVersion: binding.configurationVersion,
+					configurationSha256: binding.configurationSha256,
+				}
+			: {}),
+	});
 	assert.deepEqual(JSON.parse(gunzipSync(packed)), {
 		...gitFiles,
 		[oidcPath]: b64(oidc),

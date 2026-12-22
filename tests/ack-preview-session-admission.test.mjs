@@ -290,6 +290,8 @@ function installation(t, slot = "p2", scenario = {}) {
 		slot,
 		...scenario.descriptor,
 	});
+	let packagePath;
+	let packageValue;
 	const { kubeconfig } = protectedFiles;
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
@@ -387,11 +389,11 @@ function installation(t, slot = "p2", scenario = {}) {
 			state.certificate ?? {},
 	};
 	if (slot === "p3") {
-		const packagePath = join(
+		packagePath = join(
 			work,
 			".local/state/agent-infra/private/inbox/p3-configuration-package.json",
 		);
-		const packageValue = {
+		packageValue = {
 			schemaVersion: 1,
 			slot: "p3",
 			version: randomUUID(),
@@ -669,6 +671,22 @@ function installation(t, slot = "p2", scenario = {}) {
 		protectedFiles,
 		out,
 		plan() {
+			if (slot === "p3") {
+				writeFileSync(
+					packagePath,
+					JSON.stringify({
+						...packageValue,
+						sourceSha: state.remote,
+						files: Object.fromEntries(
+							Object.entries(files).map(([path, read]) => [
+								path.replace(/^agent-infra\//u, ""),
+								Buffer.from(JSON.stringify(read())).toString("base64"),
+							]),
+						),
+					}),
+					{ mode: 0o600 },
+				);
+			}
 			const planned = main(
 				[
 					"plan",
