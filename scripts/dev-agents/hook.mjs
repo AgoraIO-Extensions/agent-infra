@@ -201,7 +201,7 @@ export async function checkPullRequestCreate(
 	return null;
 }
 
-function workflowPathOfRun(runId) {
+export function workflowPathOfRun(runId) {
 	return ghJson(["api", `repos/${REPOSITORY}/actions/runs/${runId}`]).path;
 }
 

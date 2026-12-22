@@ -20,7 +20,10 @@ function runConfigured(role, input) {
 	const config = JSON.parse(
 		readFileSync(`${root}/.kiro/agents/${role}.json`, "utf8"),
 	);
-	const command = config.hooks.preToolUse[0].command.split(" ");
+	const hookConfig = config.hooks.find(
+		({ trigger }) => trigger.toLowerCase() === "pretooluse",
+	);
+	const command = hookConfig.action.command.split(" ");
 	const result = spawnSync(process.execPath, [hook, command.at(-1)], {
 		cwd: root,
 		encoding: "utf8",
@@ -36,10 +39,18 @@ test("Kiro reviewer and verifier configs connect their role to PreToolUse", () =
 			payload("execute_bash", "git status"),
 		);
 		assert.equal(config.name, role);
-		assert.equal(config.hooks.preToolUse.length, 1);
-		assert.match(config.hooks.preToolUse[0].matcher, /execute_bash/);
+		assert.ok(Array.isArray(config.tools));
+		assert.ok(config.tools.includes("shell"));
+		assert.ok(config.tools.includes("read"));
+		assert.equal(config.tools.includes("write"), false);
+		assert.ok(Array.isArray(config.hooks));
+		assert.equal(config.hooks.length, 1);
+		assert.equal(config.hooks[0].trigger, "preToolUse");
+		assert.equal(config.hooks[0].matcher, "*");
+		assert.equal(config.hooks[0].timeout, 10);
+		assert.ok(config.kiroUpgrade?.fingerprint);
 		assert.equal(
-			config.hooks.preToolUse[0].command,
+			config.hooks[0].action.command,
 			`node scripts/dev-agents/kiro-hook.mjs ${role}`,
 		);
 	}
@@ -131,10 +142,15 @@ test("verifier Kiro hook is read-only while allowing status and acceptance check
 			tool_name,
 		);
 	}
-	assert.equal(await evaluateKiro(payload("fs_write"), "reviewer"), null);
+	assert.match(await evaluateKiro(payload("fs_write"), "reviewer"), /未知工具/);
+	assert.match(await evaluateKiro(payload("write"), "reviewer"), /未知工具/);
+	assert.equal(
+		await evaluateKiro(payload("write"), "verifier"),
+		"验收会话只允许只读检查，不能修改代码或 Git 工作区。",
+	);
 });
 
-test("Kiro hook rejects an unknown role, malformed JSON, and incomplete shell payload", async () => {
+test("Kiro hook rejects unknown roles, events, tools, and incomplete payloads", async () => {
 	assert.match(
 		(
 			await runHook(
@@ -151,6 +167,104 @@ test("Kiro hook rejects an unknown role, malformed JSON, and incomplete shell pa
 	assert.match(
 		(await runHook(JSON.stringify(payload("execute_bash")), "reviewer")).reason,
 		/缺少.*command/,
+	);
+	assert.match(
+		(
+			await runHook(
+				JSON.stringify(
+					payload("execute_bash", "git push", {
+						hook_event_name: "preToolUse",
+					}),
+				),
+				"reviewer",
+			)
+		).reason,
+		/不能.*git push/,
+	);
+	for (const event of [undefined, "PostToolUse", "other"]) {
+		const input = payload("execute_bash", "git status");
+		if (event === undefined) delete input.hook_event_name;
+		else input.hook_event_name = event;
+		assert.match(
+			(await runHook(JSON.stringify(input), "reviewer")).reason,
+			/PreToolUse/,
+		);
+	}
+	for (const role of ["reviewer", "verifier"]) {
+		assert.match(
+			(
+				await runHook(
+					JSON.stringify(payload("execute_pwsh", "git status")),
+					role,
+				)
+			).reason,
+			/execute_pwsh/,
+		);
+	}
+	assert.match(
+		(
+			await runHook(
+				JSON.stringify(
+					payload("write", undefined, { hook_event_name: "preToolUse" }),
+				),
+				"verifier",
+			)
+		).reason,
+		/只允许只读检查/,
+	);
+	assert.match(
+		(
+			await runHook(
+				JSON.stringify(
+					payload("shell", "git push origin main", {
+						hook_event_name: "preToolUse",
+					}),
+				),
+				"reviewer",
+			)
+		).reason,
+		/不能.*git push/,
+	);
+	assert.match(
+		(
+			await runHook(
+				JSON.stringify(payload("mystery_tool", "git status")),
+				"reviewer",
+			)
+		).reason,
+		/未知工具/,
+	);
+});
+
+test("Kiro deployment run mutations reuse workflow classification", async () => {
+	const deployContext = {
+		workflowPathOfRun: async () => ".github/workflows/deploy-preview.yml",
+	};
+	for (const role of ["reviewer", "verifier"]) {
+		for (const command of [
+			"gh run rerun 123",
+			"gh run cancel 123",
+			"gh api -X POST repos/o/r/actions/runs/123/rerun",
+		]) {
+			const result = await runHook(
+				JSON.stringify(payload("shell", command)),
+				role,
+				deployContext,
+			);
+			assert.equal(result.blocked, true, `${role}: ${command}`);
+			assert.match(result.reason, /部署|发布 Agent/, `${role}: ${command}`);
+		}
+	}
+	const ordinaryContext = {
+		workflowPathOfRun: async () => ".github/workflows/ci.yml",
+	};
+	assert.deepEqual(
+		await runHook(
+			JSON.stringify(payload("shell", "gh run rerun 123")),
+			"reviewer",
+			ordinaryContext,
+		),
+		{ blocked: false, reason: null },
 	);
 });
 
