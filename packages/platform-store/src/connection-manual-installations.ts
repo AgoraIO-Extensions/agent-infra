@@ -756,7 +756,7 @@ export interface ConnectionManualInstallationClaimV1 {
 	readonly current: ConnectionManualInstallationCurrentV1;
 	/** Worker-only evidence of the original receiver, for commands that can start new work. */
 	readonly receiver?:
-		| { readonly kind: "ordinary" | "legacy" | "denied" }
+		| { readonly kind: "ordinary" | "legacy" | "other-candidate" | "denied" }
 		| {
 				readonly kind: "p3-stdio";
 				readonly candidate: PaseoStdioCandidateIdentityV1;

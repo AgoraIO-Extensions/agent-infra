@@ -174,13 +174,13 @@ async function readDispatchReceiver(
 			and s.session_generation=${reference.sessionGeneration}
 	`);
 	if (!source) return { kind: "denied" };
-	// Ordinary receivers outside p3 retain the historical path, including rows without a frozen projection.
+	// Leave other installations on their historical path. A p3 Worker must
+	// still distinguish another slot's candidate from an ordinary receiver.
 	if (
-		!source.candidate_marked &&
 		source.policy?.namespace !== "agent-infra-preview-p3" &&
 		!source.pod_in_p3
 	)
-		return { kind: "legacy" };
+		return { kind: source.candidate_marked ? "other-candidate" : "legacy" };
 	const [prepare] = source.prepares;
 	const payload = prepare?.payload;
 	const policy = source.policy;

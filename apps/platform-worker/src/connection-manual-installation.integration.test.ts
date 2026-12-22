@@ -801,7 +801,9 @@ async function restartHost() {
 	await startHost();
 }
 
-describe("original p3 candidate manual Connection delivery", () => {
+describe("original p3 candidate manual Connection delivery", {
+	timeout: 20_000,
+}, () => {
 	const providers = ["codex", "claude", "pi", "opencode"] as const;
 	type Provider = (typeof providers)[number];
 
@@ -928,6 +930,7 @@ describe("original p3 candidate manual Connection delivery", () => {
 	async function candidateWorker(
 		row: Queued,
 		options: {
+			workerNamespace?: string;
 			withdrawn?: boolean;
 			selectDifferentAgent?: boolean;
 			firstBegin?: installHost.ConnectionInstallHostClientV1["firstBegin"];
@@ -991,7 +994,7 @@ describe("original p3 candidate manual Connection delivery", () => {
 				},
 				databaseUrl: database.databaseUrl,
 				directory,
-				namespace: p3Namespace,
+				namespace: options.workerNamespace ?? p3Namespace,
 				signing,
 				serviceToken: deploymentServiceToken,
 				attemptOwner: "worker-a",
@@ -1127,6 +1130,34 @@ describe("original p3 candidate manual Connection delivery", () => {
 			await worker.close();
 		}
 	});
+
+	it.each([
+		["agent-infra-preview-p3", "rejected", 0],
+		["agent-infra-preview-p2", "completed", 1],
+	] as const)(
+		"keeps the scope of a p2 original receiver when draining from %s",
+		async (workerNamespace, expectedStatus, sends) => {
+			const row = await queueOriginalInstallation("codex");
+			await client`update platform.session_sandbox_allocations
+			set resource_policy=jsonb_set(resource_policy,'{namespace}','"agent-infra-preview-p2"'::jsonb),
+				resource_observation=replace(resource_observation::text,${p3Namespace},'agent-infra-preview-p2')::jsonb
+			where conversation_id=${row.conversationId}`;
+			const worker = await candidateWorker(row, {
+				workerNamespace,
+				withdrawn: true,
+			});
+			try {
+				await worker.tick();
+				expect((await commandState(row))?.status).toBe(expectedStatus);
+				expect(worker.decrypt).toHaveBeenCalledTimes(sends);
+				expect(worker.supply).toHaveBeenCalledTimes(sends);
+				expect(worker.command).toHaveBeenCalledTimes(sends);
+				expect(row.fixture.decisions).toHaveLength(0);
+			} finally {
+				await worker.close();
+			}
+		},
+	);
 
 	it("keeps the original authorization and revokes its registered key after candidate withdrawal", async () => {
 		const row = await queueOriginalInstallation("opencode");

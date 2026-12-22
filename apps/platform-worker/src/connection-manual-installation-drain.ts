@@ -194,6 +194,8 @@ export function createConnectionManualInstallationDrainV1(
 		}
 		if (
 			receiver?.kind === "denied" ||
+			(receiver?.kind === "other-candidate" &&
+				options.namespace === "agent-infra-preview-p3") ||
 			(receiver?.kind !== "ordinary" &&
 				claim.authorization.reference.agentId === options.candidateAgentId)
 		)
