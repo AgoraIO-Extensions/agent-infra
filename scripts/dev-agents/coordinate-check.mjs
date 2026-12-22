@@ -19,27 +19,10 @@ const remote = "10.90.0.129";
 const env = process.env;
 export const limits = {
 	developers: { local: 10, [remote]: 5 },
-	loadPerCore: 0.75,
-	minAvailableRatio: 0.15,
-	maxSwapRatio: 0.75,
 };
 
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const nonnegative = (n) => Number.isSafeInteger(n) && n >= 0;
-
-function validResources(host) {
-	return (
-		Number.isFinite(host?.load) &&
-		host.load >= 0 &&
-		positive(host.cores) &&
-		positive(host.memoryBytes) &&
-		nonnegative(host.availableBytes) &&
-		host.availableBytes <= host.memoryBytes &&
-		nonnegative(host.swapUsed) &&
-		nonnegative(host.swapTotal) &&
-		host.swapUsed <= host.swapTotal
-	);
-}
 
 // A session slot never grants permission to run concurrent heavy jobs.
 // The coordinator serializes multi-process tests and builds on each host.
@@ -53,15 +36,7 @@ export function placement(task, hosts) {
 				: ["local"];
 	for (const name of order) {
 		const host = hosts[name];
-		if (
-			!validResources(host) ||
-			host.load >= host.cores * limits.loadPerCore ||
-			host.availableBytes / host.memoryBytes < limits.minAvailableRatio ||
-			// macOS can report zero allocated swap. Only an explicit 0/0 is idle.
-			(host.swapTotal > 0 &&
-				host.swapUsed / host.swapTotal >= limits.maxSwapRatio)
-		)
-			continue;
+		if (!host) continue;
 		if (
 			task.role !== "dev" ||
 			(nonnegative(host.developers) &&
@@ -740,111 +715,6 @@ export function readGitHubRound({ dir, now = Date.now(), run = execute } = {}) {
 	});
 }
 
-// Normalize sysctl's two-decimal readings to hundredths of a byte so that
-// the ratio stays exact at the cutoff even with mixed units.
-function swapAmount(text) {
-	const match = /^(\d+)(?:\.(\d{1,2}))?(B|[KMGT](?:i?B)?)$/.exec(text);
-	check(match);
-	const amount = Number(match[1] + (match[2] ?? "").padEnd(2, "0"));
-	const step = 1024 ** "BKMGT".indexOf(match[3][0]);
-	const value = amount * step;
-	check(nonnegative(value));
-	return { value, step };
-}
-
-function swapUsage(line) {
-	const amounts =
-		/^total\s*=\s*(\S+)\s+used\s*=\s*(\S+)\s+free\s*=\s*(\S+)(?:\s+\(encrypted\))?$/.exec(
-			line,
-		);
-	check(amounts);
-	const [total, used, free] = amounts.slice(1).map(swapAmount);
-	// Allow a single display step for rounding of separately printed amounts.
-	check(
-		free.value <= total.value &&
-			Math.abs(total.value - used.value - free.value) <=
-				Math.max(total.step, used.step, free.step),
-	);
-	return { swapTotal: total.value, swapUsed: used.value };
-}
-
-// Estimate reclaimable memory from vm_stat's free, file-backed and purgeable
-// pages. Inactive and speculative pages can overlap those counts. Reclaiming
-// the full estimate may take time.
-function availableMemory(header, lines) {
-	const size =
-		/^Mach Virtual Memory Statistics: \(page size of (\d+) bytes\)$/.exec(
-			header,
-		);
-	const pageBytes = Number(size?.[1]);
-	check(positive(pageBytes) && Number.isInteger(Math.log2(pageBytes)));
-	function pages(label) {
-		const rows = lines.filter((line) => line.startsWith(`${label}:`));
-		check(rows.length === 1);
-		const count = /^\s*(\d+)\.$/.exec(rows[0].slice(label.length + 1));
-		check(count);
-		return Number(count[1]);
-	}
-	return (
-		(pages("Pages free") +
-			pages("File-backed pages") +
-			pages("Pages purgeable")) *
-		pageBytes
-	);
-}
-
-export function readResources(name, run = execute) {
-	check(name === "local" || name === remote);
-	const args = [
-		"-n",
-		"vm.loadavg",
-		"hw.logicalcpu",
-		"hw.memsize",
-		"vm.swapusage",
-	];
-	const maxBuffer = 64 * 1024;
-	const raw =
-		name === "local"
-			? `${run("sysctl", args, maxBuffer).trim()}\n${run("vm_stat", [], maxBuffer)}`
-			: run(
-					"ssh",
-					[
-						"-o",
-						"BatchMode=yes",
-						"-o",
-						"ConnectTimeout=10",
-						"-o",
-						"StrictHostKeyChecking=yes",
-						"-o",
-						"UpdateHostKeys=no",
-						remote,
-						`sysctl ${args.join(" ")} && vm_stat`,
-					],
-					maxBuffer,
-				);
-	const [loads, cores, memory, swap, header, ...lines] = raw
-		.trim()
-		.split(/\r?\n/);
-	check(/^\d+$/.test(cores) && /^\d+$/.test(memory));
-	check(loads.startsWith("{") && loads.endsWith("}"));
-	const values = loads.slice(1, -1).trim().split(/\s+/);
-	check(
-		values.length === 3 &&
-			values.every(
-				(v) => /^\d+(?:\.\d+)?$/.test(v) && Number.isFinite(Number(v)),
-			),
-	);
-	const resources = {
-		load: Number(values[1]),
-		cores: Number(cores),
-		memoryBytes: Number(memory),
-		availableBytes: availableMemory(header, lines),
-		...swapUsage(swap),
-	};
-	check(validResources(resources));
-	return resources;
-}
-
 function machines(run, held, previous) {
 	const cli =
 		env.ORCA_CLI_COMMAND ||
@@ -894,11 +764,7 @@ function machines(run, held, previous) {
 			];
 			continue;
 		}
-		try {
-			hosts[name] = { developers, ...readResources(name, run) };
-		} catch {
-			held.push({ item: name, reason: "resources-unreadable" });
-		}
+		hosts[name] = { developers };
 	}
 	return {
 		hosts,
