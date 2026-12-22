@@ -13,16 +13,21 @@ type Target = { sourceCommit: string; namespace: string; namespaceUid: string; c
 type Deployment = {
 	app: string; chart: string; work: string; attempt: string; prefix: string;
 	context: Target; release: PilotRelease;
-	run: (command: string, args: string[]) => string;
+	codex: { modelId: string; configurationRevision: string }; evaluationRuntime?: string;
+	run: (command: string, args: string[], input?: string) => string;
 };
 const name = "agent-infra";
 const renderer = fileURLToPath(new URL("./pilot-images.ts", import.meta.url));
 const timeout = ["--timeout", "15m"];
 
-export async function deployPilot({ app, chart, work, attempt, prefix, context, release, run }: Deployment) {
+export async function deployPilot({ app, chart, work, attempt, prefix, context, release, codex, evaluationRuntime, run }: Deployment) {
 	const helm = (...args: string[]) => run("helm", [...args, "--namespace", context.namespace]);
-	const script = (file: string, ...args: string[]) => run("node", [join(chart, "scripts", file), ...args]);
 	const kubectl = (args: string[]) => run("kubectl", ["-n", context.namespace, ...args]);
+	const scripts = join(chart, "scripts");
+	const rows = JSON.parse(helm("list", "--all", "--filter", "^agent-infra$", "--output", "json"));
+	assert(Array.isArray(rows) && rows.length === 1 && rows[0].name === name && rows[0].status === "deployed" &&
+		/^[1-9]\d*$/u.test(rows[0].revision), "PILOT_RELEASE_NOT_DEPLOYED");
+	const previous = String(rows[0].revision);
 	// The chart selects admission resources by server version. Helm's offline
 	// default may predate their GA even when the target cluster supports them.
 	const server = JSON.parse(run("kubectl", ["version", "-o", "json"])).serverVersion.gitVersion;
@@ -30,39 +35,30 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	assert(version, "PILOT_CLUSTER_VERSION_INVALID");
 	const template = (...args: string[]) => checkPilotImages(
 		helm("template", name, chart, "--kube-version", version, ...args), release, prefix);
-	const revision = () => {
-		const rows = JSON.parse(helm("list", "--all", "--filter", "^agent-infra$", "--output", "json"));
-		assert(Array.isArray(rows) && rows.length <= 1, "PILOT_RELEASE_INVALID");
-		if (!rows.length) return;
-		assert(rows[0].name === name && rows[0].status === "deployed" && /^[1-9]\d*$/u.test(rows[0].revision), "PILOT_RELEASE_NOT_DEPLOYED");
-		return String(rows[0].revision);
-	};
 	const valuesFile = join(work, "generated.json");
-	const layers = ["--values", join(chart, "values-pilot.yaml"), "--values", valuesFile,
+	const layers = ["--values", join(chart, "values-prod.yaml"), "--values", valuesFile,
 		"--set", "smokeTest.enabled=true,migrations.enabled=true,chartSecrets.enabled=true,configuration.enabled=true"];
 	const guarded = ["--atomic", "--wait", ...timeout, "--post-renderer", renderer];
 	const render = (pending: boolean) => {
-		const text = script("render-values.mjs", "--env", "pilot", ...(pending ? ["--preflight-pending"] : []));
+		const text = run("node", [join(scripts, "render-values.mjs"), "--env", "prod",
+			...(pending ? ["--preflight-pending"] : [])], evaluationRuntime);
 		writeFileSync(valuesFile, text, { mode: 0o600 });
 		const docs = template("--is-upgrade", ...layers);
 		assert(docs.some(item => item.metadata?.annotations?.["helm.sh/hook"] === "test"), "PILOT_SMOKE_MISSING");
-		return { configuration: JSON.parse(text).configuration, targets: pilotMigrationTargets(docs, context.namespace) };
+		const { configuration } = JSON.parse(text);
+		const records = Object.keys(configuration.api).filter(file => file.startsWith("template-validation-"));
+		if (pending) {
+			assert(!records.length && !Object.hasOwn(configuration.worker, "execution-capacity-profiles.json"), "PILOT_PREVIOUS_ADOPTION");
+		} else {
+			assert(records.length === 1 && records[0] === "template-validation-codex.json", "PILOT_ADOPTION_INVALID");
+		}
+		for (const check of pilotMigrationTargets(docs, context.namespace)) check(kubectl);
+		return configuration;
 	};
 	const upgrade = () => helm("upgrade", "--install", ...guarded, name, chart, ...layers);
 
-	// The migration hooks need an existing PostgreSQL server and its Secrets. Install
-	// the chart's DB-only revision once. Never upgrade an existing DB before backup.
-	const pending = render(true);
-	assert(!pending.configuration.api["template-validation-codex.json"], "PILOT_PREVIOUS_ADOPTION");
-	let previous = revision();
-	if (!previous) {
-		const db = [...layers, "--set", "bootstrap.databaseOnly=true"];
-		template(...db);
-		helm("install", name, chart, ...guarded, ...db);
-		previous = revision();
-		assert(previous, "PILOT_DATABASE_INSTALL_FAILED");
-	}
-	for (const check of pending.targets) check(kubectl);
+	// Only upgrade the existing release. Database or namespace recovery is a separate operation.
+	render(true);
 	backupPilotMigrations(app, attempt, kubectl);
 
 	console.info(`Deploying ${release.version} from revision ${previous}`);
@@ -73,23 +69,25 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		helm("test", name, ...timeout);
 		const rendered = join(work, "deployed.yaml");
 		writeFileSync(rendered, helm("get", "manifest", name), { mode: 0o600 });
-		// This existing selector rejects the four-template path before any model call.
-		script("template-placement.mjs", rendered, context.namespace);
-		script("template-preflight.mjs", "--env", "pilot", "--rendered", rendered);
-		const { configuration, targets } = render(false);
-		for (const check of targets) check(kubectl);
+		const started = Date.now();
+		run("node", [join(scripts, "template-preflight.mjs"), "--env", "prod", "--rendered", rendered]);
+		const configuration = render(false);
 		const decode = (data: string) => JSON.parse(Buffer.from(data, "base64").toString("utf8"));
 		const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(app, "packages/model-catalog/dist/index.mjs")).href);
 		const validation = decode(configuration.api["template-validation-codex.json"]);
 		const { candidate } = parseAdoptedTemplateValidationV2(validation, context, Date.now());
-		assert(candidate.templateId === "codex" && candidate.status === "passed" && candidate.evidenceKind === "real-runtime-model" &&
+		const capacity = decode(configuration.worker["execution-capacity-profiles.json"]);
+		assert(candidate.templateId === "codex" && candidate.driver === "codex" &&
+			candidate.status === "passed" && candidate.evidenceKind === "real-runtime-model" &&
+			candidate.validatedAt >= started && candidate.modelId === codex.modelId && candidate.configurationRevision === codex.configurationRevision &&
 			candidate.imageDigest === release.manifests["templates-amd64"]!.images.codex!.digest &&
-			decode(configuration.worker["execution-capacity-profiles.json"]).sourceSha === context.sourceCommit, "PILOT_ADOPTION_INVALID");
+			capacity.sourceSha === context.sourceCommit && Array.isArray(capacity.profiles) && capacity.profiles.length &&
+			capacity.profiles.every((profile: { imageDigest: string }) => profile.imageDigest === candidate.imageDigest), "PILOT_ADOPTION_INVALID");
 		// Publishing the content-addressed API and Worker Secrets rolls the catalog out.
 		upgrade();
 		helm("test", name, ...timeout);
 	} catch (error) {
-		console.error(`Restoring pilot revision ${previous}`);
+		console.error(`Restoring prod revision ${previous}`);
 		helm("rollback", name, previous, "--wait", ...timeout);
 		throw error;
 	}
@@ -109,13 +107,14 @@ async function main() {
 		const attempt = `${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`;
 		const kubeconfig = join(work, "kubeconfig");
 		const credential = fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url));
-		const identity = (as?: string) => writeFileSync(kubeconfig,
-			oidcKubeconfig(audience, credential, kubernetesRunnerCaFile, process.execPath, as), { mode: 0o600 });
+		const identity = pilotIdentity(env.PRODUCTION_DEPLOY_IDENTITY ?? "");
+		writeFileSync(kubeconfig, oidcKubeconfig(audience, credential, kubernetesRunnerCaFile, process.execPath, identity), { mode: 0o600 });
 		const clientEnv: NodeJS.ProcessEnv = {
 			PATH: env.PATH, HOME: env.HOME, RUNNER_TEMP: env.RUNNER_TEMP,
 			ACTIONS_ID_TOKEN_REQUEST_TOKEN: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
 			ACTIONS_ID_TOKEN_REQUEST_URL: env.ACTIONS_ID_TOKEN_REQUEST_URL,
 			KUBECONFIG: kubeconfig, AGENT_INFRA_KUBECONFIG: kubeconfig,
+			AGENT_INFRA_EVALUATION_RENDERER_MODULE: fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url)),
 			AGENT_INFRA_RELEASE_FILE: releaseFile, AGENT_INFRA_SOURCE_WORKTREE: app, AGENT_INFRA_STATE_DIR: work,
 		};
 		const run = (command: string, args: string[], input?: string, ssh?: string) => {
@@ -134,16 +133,14 @@ async function main() {
 			}
 		};
 		assert(run("git", ["-C", app, "rev-parse", "HEAD"]).trim() === release.source.sha, "PILOT_SOURCE_MISMATCH");
-		identity();
-		const kubectl = (args: string[], input?: string) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], input);
-		const chart = checkoutPilotChart(work, env.PILOT_HELM_COMMIT ?? "", kubectl,
+		const kubectl = (args: string[]) => run("kubectl", ["--kubeconfig", kubeconfig, ...args]);
+		const { chart, relayFile } = checkoutPilotChart(work, env.PILOT_HELM_COMMIT ?? "", kubectl,
 			(args, ssh) => run("git", args, undefined, ssh));
-		const { context, prefix } = preparePilot(chart, release, kubectl);
+		const inputs = preparePilot(chart, release, kubectl);
 		console.info(`Pilot app ${release.source.sha}, chart ${env.PILOT_HELM_COMMIT}`);
-		identity(pilotIdentity);
-		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = join(chart, ".secrets/pilot/material/relay-key");
-		clientEnv.PILOT_REGISTRY = prefix;
-		await deployPilot({ app, chart, work, attempt, prefix, context, release, run });
+		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;
+		clientEnv.PILOT_REGISTRY = inputs.prefix;
+		await deployPilot({ app, chart, work, attempt, release, run, ...inputs });
 	} finally {
 		rmSync(work, { recursive: true, force: true });
 	}

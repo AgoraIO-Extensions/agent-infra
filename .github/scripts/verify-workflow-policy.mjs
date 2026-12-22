@@ -779,10 +779,10 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only protected production, preview, pilot, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
       // GitHub Environment names are case-insensitive, so "Production" is the same protected Environment.
       const environmentName = typeof environment === "string" ? environment.toLowerCase() : environment;
-      if (environmentName === "pilot" && !pilotJob)
-        errors.push(`${name}/${jobName}: only the fixed pilot deployment may use the pilot Environment`);
-      if (environmentName === "production" && !deployJob && !volumeJob && !opsJob)
-        errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment`);
+      if (environmentName === "pilot")
+        errors.push(`${name}/${jobName}: do not create a pilot Environment, the pilot deploys to production`);
+      if (environmentName === "production" && !pilotJob && !deployJob && !volumeJob && !opsJob)
+        errors.push(`${name}/${jobName}: only the fixed production deployment, operations and volume maintenance jobs may use the production Environment`);
       if (environmentName === "production-approval" && !approvalJob && !volumeApprovalJob)
         errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance approve jobs may use the production-approval Environment`);
     }

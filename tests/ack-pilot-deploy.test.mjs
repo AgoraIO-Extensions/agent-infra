@@ -4,6 +4,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -13,17 +14,17 @@ import test from "node:test";
 import { deployPilot } from "../deploy/ack/pilot-deploy.ts";
 import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 
-const namespace = "agent-infra-pilot";
+const namespace = "agent-infra";
 const sha = "a".repeat(40);
 const digest = `sha256:${"b".repeat(64)}`;
-const prefix = "registry.example/pilot";
+const prefix = "registry.example/prod";
 const attempt = "124-2";
 const context = {
 	sourceCommit: sha,
 	clusterUid: "cluster",
 	namespace,
 	namespaceUid: "ns-uid",
-	installationId: "pilot-install",
+	installationId: "prod-install",
 };
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64");
 const image = (name) => ({
@@ -78,7 +79,7 @@ function fixture(t, options = {}) {
 		join(app, "packages/model-catalog"),
 	);
 	const calls = [];
-	let revision = options.fresh ? 0 : 9;
+	const revision = options.fresh ? 0 : 9;
 	let adopted;
 	const urls = (db, ns = namespace) =>
 		Buffer.from(
@@ -88,14 +89,25 @@ function fixture(t, options = {}) {
 		calls.push(step);
 		if (step === options.fail) throw new Error(`failed at ${step}`);
 	};
-	const run = (cmd, args) => {
+	const run = (cmd, args, input) => {
 		if (cmd === "helm") {
 			const [command] = args;
-			assert.ok(args.includes(namespace));
+			assert.deepEqual(args.slice(-2), ["--namespace", namespace]);
+			if (command === "template" || command === "upgrade") {
+				assert.ok(args.includes(join(chart, "values-prod.yaml")));
+				assert.ok(!args.includes("--create-namespace"));
+				assert.ok(!args.includes("bootstrap.databaseOnly=true"));
+			}
 			if (command === "list")
 				return JSON.stringify(
 					revision
-						? [{ name: "agent-infra", status: "deployed", revision }]
+						? [
+								{
+									name: "agent-infra",
+									status: options.status ?? "deployed",
+									revision,
+								},
+							]
 						: [],
 				);
 			if (command === "template" || command === "get") {
@@ -170,15 +182,9 @@ function fixture(t, options = {}) {
 						"/pilot-images.ts",
 					),
 				);
-				if (command === "install") {
-					assert.ok(args.includes("bootstrap.databaseOnly=true"));
-					record("install database");
-				} else {
-					assert.equal(command, "upgrade");
-					assert.ok(args.includes("--install"));
-					record(adopted ? "publish catalog" : "upgrade app");
-				}
-				revision++;
+				assert.equal(command, "upgrade");
+				assert.ok(args.includes("--install"));
+				record(adopted ? "publish catalog" : "upgrade app");
 			}
 			return "";
 		}
@@ -187,51 +193,65 @@ function fixture(t, options = {}) {
 				return JSON.stringify({
 					serverVersion: { gitVersion: "v1.36.2-ack.1" },
 				});
-			assert.ok(args.includes(namespace));
+			assert.deepEqual(args.slice(0, 2), ["-n", namespace]);
 			if (args.includes("secret"))
 				return urls(
 					args[args.indexOf("secret") + 1].slice(6),
 					options.liveNamespace,
 				);
 			if (args.includes("exec")) {
+				assert.deepEqual(args.slice(2, 6), [
+					"exec",
+					"agent-infra-postgres-0",
+					"-c",
+					"postgres",
+				]);
 				if (args.at(-1).endsWith(".dump")) record(`backup ${args.at(-2)}`);
 				return options.current ? "[11]" : "[]";
 			}
 		}
 		if (cmd === "node") {
 			if (args[0].endsWith("render-values.mjs")) {
+				assert.deepEqual(args.slice(1, 3), ["--env", "prod"]);
+				assert.equal(input, "evaluation-input");
 				assert.equal(args.includes("--preflight-pending"), !adopted);
 				const api = adopted
 					? { "template-validation-codex.json": encode(adopted) }
 					: {};
+				if (adopted ? options.otherTemplate : options.previous)
+					api["template-validation-claude.json"] = encode({});
 				const worker = adopted
-					? { "execution-capacity-profiles.json": encode({ sourceSha: sha }) }
+					? {
+							"execution-capacity-profiles.json": encode({
+								sourceSha: options.capacitySha ?? sha,
+								profiles: options.profiles ?? [{ imageDigest: digest }],
+							}),
+						}
 					: {};
+				if (!adopted && options.previousCapacity)
+					worker["execution-capacity-profiles.json"] = encode({
+						sourceSha: sha,
+					});
 				return JSON.stringify({ configuration: { api, worker } });
 			}
-			if (args[0].endsWith("template-placement.mjs")) {
-				assert.equal(args[2], namespace);
-				record("codex only");
-				return "";
-			}
 			assert.ok(args[0].endsWith("template-preflight.mjs"));
-			assert.deepEqual(args.slice(1, 4), ["--env", "pilot", "--rendered"]);
+			assert.deepEqual(args.slice(1, 4), ["--env", "prod", "--rendered"]);
 			assert.ok(readFileSync(args.at(-1), "utf8").includes("sha256:"));
 			record("measure");
-			const now = Date.now();
+			const now = Date.now() - (options.stale ? 60_000 : 0);
 			adopted = adoptTemplateValidationV2({
 				candidate: {
 					schemaVersion: 1,
 					templateId: "codex",
 					sourceCommit: sha,
 					imageDigest: digest,
-					driver: "codex",
-					configurationRevision: "cfg1",
+					driver: options.driver ?? "codex",
+					configurationRevision: options.configurationRevision ?? "cfg1",
 					status: "passed",
 					evidenceKind: "real-runtime-model",
 					executionId: "run1",
-					modelId: "model1",
-					validatedAt: now - 1000,
+					modelId: options.modelId ?? "model1",
+					validatedAt: now,
 					validUntil: now + 60000,
 				},
 				context: options.target ?? context,
@@ -246,24 +266,45 @@ function fixture(t, options = {}) {
 	return {
 		calls,
 		start: () =>
-			deployPilot({ work, app, chart, context, release, attempt, prefix, run }),
+			deployPilot({
+				work,
+				app,
+				chart,
+				context,
+				release,
+				attempt,
+				prefix,
+				run,
+				evaluationRuntime: "evaluation-input",
+				codex: { modelId: "model1", configurationRevision: "cfg1" },
+			}),
 	};
 }
 
-test("pilot bootstraps an empty database, backs up before hooks and publishes the adopted Codex record", async (t) => {
-	const { calls, start } = fixture(t, { fresh: true });
+test("pilot backs up both existing prod stores before hooks and publishes only the newly adopted Codex record", async (t) => {
+	const { calls, start } = fixture(t);
 	await start();
 	assert.deepEqual(calls, [
-		"install database",
 		"backup agent_infra_platform",
 		"backup agent_infra_directory",
 		"upgrade app",
 		"test app",
-		"codex only",
 		"measure",
 		"publish catalog",
 		"test catalog",
 	]);
+});
+
+test("missing or unhealthy prod release never starts an install or database bootstrap", async (t) => {
+	for (const options of [
+		{ fresh: true },
+		{ status: "pending-upgrade" },
+		{ status: "failed" },
+	]) {
+		const { calls, start } = fixture(t, options);
+		await assert.rejects(start(), /PILOT_RELEASE_NOT_DEPLOYED/);
+		assert.deepEqual(calls, []);
+	}
 });
 
 test("a failed backup for either migration store prevents all upgrades", async (t) => {
@@ -276,8 +317,8 @@ test("a failed backup for either migration store prevents all upgrades", async (
 
 test("both the existing and newly rendered migration URLs must point to the database being backed up", async (t) => {
 	for (const options of [
-		{ secretNamespace: "agent-infra", fresh: true },
-		{ liveNamespace: "agent-infra" },
+		{ secretNamespace: "agent-infra-pilot" },
+		{ liveNamespace: "agent-infra-preview-p1" },
 	]) {
 		const { calls, start } = fixture(t, options);
 		await assert.rejects(start(), /PILOT_MIGRATION_TARGET_INVALID/);
@@ -289,7 +330,6 @@ test("an atomic upgrade error stops immediately, later errors roll back to the o
 	const stages = [
 		"upgrade app",
 		"test app",
-		"codex only",
 		"measure",
 		"publish catalog",
 		"test catalog",
@@ -304,16 +344,42 @@ test("an atomic upgrade error stops immediately, later errors roll back to the o
 	}
 });
 
-test("the deployment never publishes a production adoption or proceeds with an unpinned hook", async (t) => {
+test("old results cannot enter the pending upgrade or the Codex publication even on the same prod installation", async (t) => {
+	for (const options of [{ previous: true }, { previousCapacity: true }]) {
+		const { calls, start } = fixture(t, options);
+		await assert.rejects(start(), /PILOT_PREVIOUS_ADOPTION/);
+		assert.deepEqual(calls, []);
+	}
+	for (const options of [
+		{ stale: true },
+		{ otherTemplate: true },
+		{ capacitySha: "f".repeat(40) },
+		{ profiles: [] },
+		{
+			profiles: [
+				{ imageDigest: digest },
+				{ imageDigest: `sha256:${"d".repeat(64)}` },
+			],
+		},
+		{ configurationRevision: "old" },
+		{ driver: "pi" },
+		{ modelId: "other" },
+	]) {
+		const { calls, start } = fixture(t, { current: true, ...options });
+		await assert.rejects(start(), /PILOT_ADOPTION_INVALID/);
+		assert.deepEqual(calls, ["upgrade app", "test app", "measure", "rollback"]);
+	}
+});
+
+test("the deployment never publishes an adoption from a different target or proceeds with an unpinned hook", async (t) => {
 	const wrong = fixture(t, {
 		current: true,
-		target: { ...context, namespace: "agent-infra" },
+		target: { ...context, namespaceUid: "retired-namespace" },
 	});
 	await assert.rejects(wrong.start(), /TEMPLATE_ADOPTION_INVALID/);
 	assert.deepEqual(wrong.calls, [
 		"upgrade app",
 		"test app",
-		"codex only",
 		"measure",
 		"rollback",
 	]);
@@ -326,50 +392,76 @@ function setup(t) {
 	const chart = mkdtempSync(join(tmpdir(), "pilot-chart-"));
 	t.after(() => rmSync(chart, { recursive: true, force: true }));
 	const lane = {
-		environment: "pilot",
+		environment: "prod",
 		namespace,
 		release: "agent-infra",
 		cluster: { kubeSystemUid: "cluster" },
-		images: { pullPrefix: prefix, pullSecret: "pilot-pull" },
+		images: { pullPrefix: prefix, pullSecret: "prod-pull" },
 		productionHosts: ["prod.example"],
 	};
 	const values = {
-		publicOrigin: "https://pilot.example",
-		ingress: { enabled: true, host: "pilot.example", tlsSecret: "pilot-tls" },
-		certificates: [{ secretName: "pilot-tls", dnsNames: ["pilot.example"] }],
+		publicOrigin: "https://prod.example",
+		ingress: { enabled: true, host: "prod.example", tlsSecret: "prod-tls" },
+		certificates: [{ secretName: "prod-tls", dnsNames: ["prod.example"] }],
 		postgres: { enabled: true },
 	};
 	const material = {
 		namespace,
-		environment: "pilot",
+		environment: "prod",
 		installationId: context.installationId,
+		namespaceUid: context.namespaceUid,
 	};
-	const writes = [];
-	let current;
-	function kubectl(args, stdin) {
-		if (args.includes("kube-system")) return "cluster";
-		if (args[0] === "get") return current ? JSON.stringify(current) : "";
-		const doc = JSON.parse(stdin);
-		writes.push(doc);
-		if (doc.kind === "Namespace") {
-			current = doc;
-			current.metadata.uid = context.namespaceUid;
-			return JSON.stringify(current);
-		}
-		return "";
+	const metadata = {
+		name: namespace,
+		uid: context.namespaceUid,
+		labels: {
+			"agent-infra.agora.io/environment": "prod",
+			"agent-infra.agora.io/bootstrap-id": context.installationId,
+		},
+	};
+	const templates = {
+		codex: { modelId: "model1", configurationRevision: "cfg1" },
+	};
+	const calls = [];
+	function kubectl(args) {
+		calls.push(args);
+		assert.equal(args[0], "get");
+		assert.equal(args[1], "namespace");
+		if (args[2] === "kube-system") return "cluster";
+		assert.deepEqual(args, ["get", "namespace", namespace, "-o", "json"]);
+		return JSON.stringify({ metadata });
 	}
+	const baseDigest = `sha256:${"5".repeat(64)}`;
+	const row = {
+		templateId: "codex",
+		imageDigest: baseDigest,
+		transport: "paseo-sdk-pod",
+	};
+	const pins = {
+		digests: Object.fromEntries(
+			["CLAUDE", "CODEX", "OPENCODE", "PI", "WORKER", "RUNTIME_HOST"].map(
+				(key) => [key, baseDigest],
+			),
+		),
+		bindings: { api: [row], worker: [row] },
+	};
 	return {
 		chart,
 		lane,
 		values,
 		material,
-		writes,
+		metadata,
+		templates,
+		calls,
 		async start() {
 			const { preparePilot } = await import("../deploy/ack/pilot-bootstrap.ts");
 			for (const [path, doc] of [
-				["environments/pilot/lane.json", lane],
-				["values-pilot.yaml", values],
-				[".secrets/pilot/material/installation.json", material],
+				["environments/prod/lane.json", lane],
+				["environments/prod/template-preflight.json", { templates }],
+				["values-prod.yaml", values],
+				[".secrets/prod/material/installation.json", material],
+				[".secrets/prod/image-bindings.json", pins],
+				[".secrets/prod/secrets.json", { items: {} }],
 			]) {
 				const file = join(chart, path);
 				mkdirSync(dirname(file), { recursive: true });
@@ -380,94 +472,127 @@ function setup(t) {
 	};
 }
 
-test("pilot first install binds the namespace UID and creates only pilot access for the deployer", async (t) => {
+test("the current prod cluster, namespace and installation are read-only inputs, with bindings for the selected tag", async (t) => {
 	const f = setup(t);
 	const inputs = await f.start();
 	assert.deepEqual(inputs.context, context);
 	assert.equal(inputs.prefix, prefix);
-	assert.equal(f.writes[0].kind, "Namespace");
-	assert.equal(f.writes[0].metadata.name, namespace);
+	assert.deepEqual(inputs.codex, f.templates.codex);
+	assert.equal(f.calls.length, 2);
 	assert.deepEqual(
-		f.writes[1].items.map((item) => item.kind),
-		["ServiceAccount", "RoleBinding"],
-	);
-	assert.ok(
-		f.writes[1].items.every((item) => item.metadata.namespace === namespace),
-	);
-	assert.equal(f.writes[1].items[1].subjects[0].namespace, namespace);
-	const material = JSON.parse(
-		readFileSync(
-			join(f.chart, ".secrets/pilot/material/installation.json"),
-			"utf8",
+		JSON.parse(
+			readFileSync(
+				join(f.chart, ".secrets/prod/material/installation.json"),
+				"utf8",
+			),
 		),
+		f.material,
 	);
-	assert.equal(material.namespaceUid, context.namespaceUid);
 	const pins = JSON.parse(
-		readFileSync(join(f.chart, ".secrets/pilot/image-bindings.json"), "utf8"),
+		readFileSync(join(f.chart, ".secrets/prod/image-bindings.json"), "utf8"),
 	);
 	assert.equal(pins.digests.CODEX, digest);
-	f.material.installationId = "other-install";
-	await assert.rejects(f.start(), /PILOT_NAMESPACE_INVALID/);
-	assert.equal(f.writes.length, 2);
+	for (const role of ["api", "worker"])
+		assert.ok(
+			pins.bindings[role].some(
+				(b) => b.imageDigest === digest && b.transport === "paseo-sdk-pod",
+			),
+		);
 });
 
-test("production hosts, other namespaces and cluster drift never receive a pilot write", async (t) => {
+test("missing, terminating, foreign or rebound prod targets and extra preflight models stop before any write", async (t) => {
 	for (const change of [
 		(f) => {
-			f.lane.namespace = "agent-infra";
+			f.lane.namespace = "agent-infra-pilot";
+		},
+		(f) => {
+			f.lane.release = "another";
+		},
+		(f) => {
+			f.lane.environment = "pilot";
 		},
 		(f) => {
 			f.lane.cluster.kubeSystemUid = "different";
 		},
 		(f) => {
-			f.values.ingress.host = "prod.example";
-			f.values.publicOrigin = "https://prod.example";
-			f.values.certificates[0].dnsNames = ["prod.example"];
+			f.lane.productionHosts = [];
 		},
 		(f) => {
 			f.lane.images.pullPrefix = "ghcr.io/agoraio-extensions/agent-infra";
 		},
 		(f) => {
-			f.material.environment = "prod";
+			f.material.environment = "pilot";
+		},
+		(f) => {
+			delete f.material.namespaceUid;
+		},
+		(f) => {
+			f.material.installationId = "other";
+		},
+		(f) => {
+			f.metadata.uid = "other";
+		},
+		(f) => {
+			f.metadata.name = "agent-infra-pilot";
+		},
+		(f) => {
+			f.metadata.deletionTimestamp = "now";
+		},
+		(f) => {
+			f.metadata.labels["agent-infra.agora.io/environment"] = "preview";
+		},
+		(f) => {
+			f.values.postgres.enabled = false;
+		},
+		(f) => {
+			f.templates.pi = {};
+		},
+		(f) => {
+			delete f.templates.codex;
 		},
 	]) {
 		const f = setup(t);
 		change(f);
-		await assert.rejects(f.start());
-		assert.deepEqual(f.writes, []);
+		await assert.rejects(f.start(), /PILOT_/);
+		assert.ok(f.calls.every((args) => args[0] === "get"));
 	}
 });
 
-test("the protected runner requires a full private commit and fetches no branch or previous environment", async (t) => {
+test("production deploy identity matches the existing OIDC mode and never selects a pilot ServiceAccount", async () => {
+	const { pilotIdentity } = await import("../deploy/ack/pilot-bootstrap.ts");
+	assert.equal(pilotIdentity(""), undefined);
+	assert.equal(
+		pilotIdentity("service-account"),
+		"system:serviceaccount:agent-infra-deployer:production-deployer",
+	);
+	assert.throws(() => pilotIdentity("untrusted"), /PILOT_IDENTITY_INVALID/);
+});
+
+test("the protected runner uses production-deployer and a fixed prod checkout without old results", async (t) => {
 	const { checkoutPilotChart } = await import(
 		"../deploy/ack/pilot-bootstrap.ts"
 	);
 	const work = mkdtempSync(join(tmpdir(), "pilot-access-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
-	const material = join(work, "helm/agent-infra/.secrets/pilot/material");
-	mkdirSync(material, { recursive: true });
-	writeFileSync(join(material, "relay-key"), "");
 	const calls = [];
 	let repository = "ssh://git@git.example/ai/helm.git";
+	let acceptance = { relayKey: "fixture" };
 	const kubectl = (args) => {
-		assert.deepEqual(args, [
+		assert.deepEqual(args.slice(0, -1), [
 			"get",
 			"secret",
-			"pilot-deployer",
+			"production-deployer",
 			"-n",
 			"agent-infra-deployer",
 			"-o",
-			"json",
 		]);
-		return JSON.stringify({
-			data: Object.fromEntries(
-				Object.entries({
-					"helm-repository": repository,
-					"known-hosts": "example",
-					"helm-deploy-key": "fixture",
-				}).map(([name, text]) => [name, Buffer.from(text).toString("base64")]),
-			),
-		});
+		assert.equal(
+			args.at(-1),
+			String.raw`jsonpath={.data.helm-repository}{"\n"}{.data.helm-deploy-key}{"\n"}{.data.known-hosts}{"\n"}{.data.acceptance\.json}`,
+		);
+		return [repository, "fixture", "example", JSON.stringify(acceptance)]
+			.map((text) => Buffer.from(text).toString("base64"))
+			.join("\n");
 	};
 	const git = (args, ssh) => {
 		assert.match(ssh, /StrictHostKeyChecking=yes/);
@@ -483,12 +608,39 @@ test("the protected runner requires a full private commit and fetches no branch 
 		/PILOT_HELM_COMMIT_MISMATCH/,
 	);
 	assert.ok(!calls.some((args) => args.includes("checkout")));
-	checkoutPilotChart(work, sha, kubectl, git);
+	const { chart, relayFile } = checkoutPilotChart(work, sha, kubectl, git);
+	assert.equal(chart, join(work, "helm/agent-infra"));
+	assert.equal(statSync(relayFile).mode & 0o777, 0o600);
+	assert.equal(readFileSync(relayFile, "utf8"), "fixture");
 	assert.equal(calls.findLast((args) => args.includes("fetch")).at(-1), sha);
-	assert.ok(calls.at(-1).includes("agent-infra/values-pilot.yaml"));
-	assert.ok(calls.at(-1).includes(sha));
+	const checkout = calls.at(-1);
+	assert.ok(checkout.includes(sha));
+	for (const input of [
+		"values-prod.yaml",
+		"environments/prod",
+		".secrets/prod",
+	])
+		assert.ok(checkout.includes(`agent-infra/${input}`));
+	for (const old of [
+		"release-config",
+		"evidence",
+		"config/api/template-validation-*.json",
+		"config/worker/execution-capacity-profiles.json",
+	])
+		assert.ok(checkout.includes(`:(exclude)agent-infra/.secrets/prod/${old}`));
 	assert.ok(
-		!calls.flat().some((arg) => arg.includes("prod") || arg === "main"),
+		!calls
+			.flat()
+			.some(
+				(arg) =>
+					(arg.includes("/pilot") && arg.startsWith("agent-infra/")) ||
+					arg === "main",
+			),
+	);
+	acceptance = {};
+	assert.throws(
+		() => checkoutPilotChart(work, sha, kubectl, git),
+		/PILOT_RELAY_MISSING/,
 	);
 	repository = "ssh://git@git.example/ai/other.git";
 	assert.throws(

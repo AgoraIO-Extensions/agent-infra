@@ -56,7 +56,7 @@ export function checkPilotImages(rendered: string, release: PilotRelease, prefix
 	}).filter(Boolean);
 	assert(documents.length, "PILOT_MANIFEST_EMPTY");
 	for (const doc of documents) {
-		assert(!doc.metadata?.namespace || doc.metadata.namespace === namespace, "PILOT_NAMESPACE_INVALID");
+		assert(doc.kind !== "Namespace" && (!doc.metadata?.namespace || doc.metadata.namespace === namespace), "PILOT_NAMESPACE_INVALID");
 		visit(doc, doc.metadata?.name);
 	}
 	return documents;

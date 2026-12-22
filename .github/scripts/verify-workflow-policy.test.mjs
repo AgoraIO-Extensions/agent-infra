@@ -1140,7 +1140,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only protected production, preview, pilot, isolated maintenance and isolated publication assembly jobs") ||
-      error.includes("only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment")), name);
+      error.includes("may use the production Environment")), name);
   }
 });
 
@@ -1583,15 +1583,16 @@ test("only the fixed protected source probe receives the source configuration", 
   }
 });
 
-test("pilot is a single protected dispatch with immutable source, digest checking, OIDC and serialized writes", async () => {
+test("pilot uses the existing production Environment, identity and write queue for one protected tag dispatch", async () => {
   const source = await actualWorkflows();
   const pilot = source["deploy-pilot.yml"];
   assert.ok(pilot);
   const job = pilot.jobs.deploy;
   assert.equal(job["runs-on"], "agent-infra-deploy");
-  assert.equal(job.environment, "pilot");
+  assert.equal(job.environment, "production");
   assert.equal(job.permissions["id-token"], "write");
-  assert.deepEqual(pilot.concurrency, {group: "deploy-pilot", queue: "max", "cancel-in-progress": false});
+  assert.equal(job.steps.at(-1).env.PRODUCTION_DEPLOY_IDENTITY, "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}");
+  assert.deepEqual(pilot.concurrency, {group: "deploy-production", queue: "max", "cancel-in-progress": false});
   assert.deepEqual(Object.keys(pilot.on.workflow_dispatch.inputs), ["tag"]);
   const changes = [
     workflow => { workflow.on.push = {branches: ["main"]}; },
@@ -1599,17 +1600,21 @@ test("pilot is a single protected dispatch with immutable source, digest checkin
     workflow => { workflow.on.workflow_dispatch.inputs.tag.required = false; },
     workflow => { workflow.jobs.deploy.if = "github.ref == 'refs/heads/main'"; },
     workflow => { workflow.jobs.deploy.if = "github.ref_protected"; },
-    workflow => { workflow.jobs.deploy.environment = "production"; },
+    workflow => { workflow.jobs.deploy.environment = "pilot"; },
+    workflow => { workflow.jobs.deploy.environment = "production-approval"; },
     workflow => { workflow.jobs.deploy["runs-on"] = "ubuntu-24.04"; },
     workflow => { delete workflow.jobs.deploy.permissions["id-token"]; },
     workflow => { workflow.jobs.deploy.steps[0].with.ref = "main"; },
     workflow => { workflow.jobs.deploy.steps.find(step => step.id === "release").env.PILOT_TAG = "v1.2.3"; },
     workflow => { workflow.jobs.deploy.steps.find(step => step.with?.path === "app").with.ref = "${{ inputs.tag }}"; },
     workflow => { workflow.jobs.deploy.steps.at(-1).env.PILOT_HELM_COMMIT = "main"; },
+    workflow => { workflow.jobs.deploy.steps.at(-1).env.PRODUCTION_DEPLOY_IDENTITY = "service-account"; },
+    workflow => { delete workflow.jobs.deploy.steps.at(-1).env.KUBERNETES_OIDC_AUDIENCE; },
     workflow => { workflow.jobs.deploy.steps.at(-1).run = "helm upgrade --install --atomic --wait"; },
     workflow => { workflow.jobs.deploy.steps.at(-1)["continue-on-error"] = true; },
     workflow => { workflow.jobs.deploy.steps.push({run: "echo untrusted"}); },
     workflow => { workflow.concurrency.group = "pilot-${{ inputs.tag }}"; },
+    workflow => { workflow.concurrency.group = "deploy-pilot"; },
     workflow => { workflow.concurrency["cancel-in-progress"] = true; },
     workflow => { delete workflow.concurrency.queue; },
   ];
@@ -1618,7 +1623,9 @@ test("pilot is a single protected dispatch with immutable source, digest checkin
     change(workflows["deploy-pilot.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some(error => error.startsWith("Deploy pilot")), String(change));
   }
-  const other = structuredClone(source);
-  other["ci.yml"].jobs.ci.environment = "PILOT";
-  assert.ok(validateWorkflowDocuments(other).some(error => error.includes("pilot Environment")));
+  for (const environment of ["PILOT", "PRODUCTION"]) {
+    const other = structuredClone(source);
+    other["ci.yml"].jobs.ci.environment = environment;
+    assert.ok(validateWorkflowDocuments(other).some(error => error.includes(environment.toLowerCase() + " Environment")));
+  }
 });

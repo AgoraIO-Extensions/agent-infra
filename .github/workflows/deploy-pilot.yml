@@ -11,7 +11,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: deploy-pilot
+  group: deploy-production
   queue: max
   cancel-in-progress: false
 
@@ -22,7 +22,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: agent-infra-deploy
-    environment: pilot
+    environment: production
     timeout-minutes: 120
     permissions:
       contents: read
@@ -67,4 +67,5 @@ jobs:
         env:
           PILOT_HELM_COMMIT: ${{ vars.PILOT_HELM_COMMIT }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
+          PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
         run: node deploy/ack/pilot-deploy.ts

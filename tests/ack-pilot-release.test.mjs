@@ -203,13 +203,14 @@ spec:
 `;
 	checkPilotImages(manifest, release, registry);
 	for (const invalid of [
+		`${manifest}---\nkind: Namespace\nmetadata: {name: agent-infra}\n`,
 		manifest.replace(image("postgres"), "postgres:16"),
 		manifest.replace(image("platform-api"), "private.invalid/api:latest"),
 		manifest.replace(image("platform-api"), image("unrelated")),
 		manifest.replace(image("platform-api"), image("platform-worker")),
 		manifest.replace(
 			"annotations: {helm.sh/hook: test}",
-			"namespace: agent-infra",
+			"namespace: agent-infra-pilot",
 		),
 		manifest.replace(
 			image("platform-worker"),

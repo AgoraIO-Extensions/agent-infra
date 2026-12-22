@@ -11,12 +11,12 @@ export function validatePilotWorkflow(errors, workflow) {
     "run-name": "${{ github.event_name }} | deploy-pilot | ${{ inputs.tag }}",
     on: {workflow_dispatch: {inputs: {tag: {description: "Published version tag", type: "string", required: true}}}},
     permissions: {},
-    concurrency: {group: "deploy-pilot", queue: "max", "cancel-in-progress": false},
+    concurrency: {group: "deploy-production", queue: "max", "cancel-in-progress": false},
     jobs: {
       deploy: {
         if: "github.repository == 'AgoraIO-Extensions/agent-infra' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected",
         "runs-on": "agent-infra-deploy",
-        environment: "pilot",
+        environment: "production",
         "timeout-minutes": 120,
         permissions: {contents: "read", actions: "read", "id-token": "write"},
         steps: [
@@ -31,7 +31,8 @@ export function validatePilotWorkflow(errors, workflow) {
               "pnpm install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...\n" +
               "pnpm --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build\n"},
           {name: "Deploy digest-pinned images and publish Codex",
-            env: {PILOT_HELM_COMMIT: "${{ vars.PILOT_HELM_COMMIT }}", KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}"},
+            env: {PILOT_HELM_COMMIT: "${{ vars.PILOT_HELM_COMMIT }}", KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
+              PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}"},
             run: "node deploy/ack/pilot-deploy.ts"},
         ],
       },
