@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+	commentRejectionReason,
 	extractPrimaryIssueNumbers,
 	parseReviewBlock,
 } from "../../.github/scripts/pr-gates.mjs";
@@ -101,6 +102,24 @@ function check(ok) {
 	if (!ok) throw new Error("missing-or-invalid-fields");
 }
 
+// The REST reviews list omits edit history. Read the verdict and edit marker
+// together, once per PR, including IDs beyond GraphQL's 32-bit Int range.
+const reviewQuery = `query($number: Int!, $endCursor: String) {
+  repository(owner: "AgoraIO-Extensions", name: "agent-infra") {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          fullDatabaseId state body submitted_at: submittedAt lastEditedAt
+          author_association: authorAssociation
+          user: author { type: __typename ... on User { id: databaseId } ... on Bot { id: databaseId } }
+          commit { oid }
+        }
+      }
+    }
+  }
+}`;
+
 // Memoize failures too. Two PRs can legitimately have the same head.
 function github(run) {
 	const results = new Map();
@@ -108,6 +127,7 @@ function github(run) {
 	return (path, singlePage = false) => {
 		if (!results.has(path)) {
 			try {
+				const review = /^pulls\/(\d+)\/reviews$/.exec(path);
 				const suffix = singlePage
 					? ""
 					: `${path.includes("?") ? "&" : "?"}per_page=100`;
@@ -120,12 +140,30 @@ function github(run) {
 						"--cache",
 						"5m",
 						...(singlePage ? [] : ["--paginate", "--slurp"]),
-						repo + path + suffix,
+						...(review
+							? [
+									"graphql",
+									"-f",
+									`query=${reviewQuery}`,
+									"-F",
+									`number=${review[1]}`,
+								]
+							: [repo + path + suffix]),
 					]),
 				);
 				const pages = singlePage ? [result] : result;
 				check(Array.isArray(pages) && pages.length);
 				const rows = pages.flatMap((page) => {
+					if (review) {
+						check(!page.errors?.length);
+						return page.data.repository.pullRequest.reviews.nodes.map(
+							({ fullDatabaseId, commit, ...row }) => ({
+								...row,
+								id: Number(fullDatabaseId),
+								commit_id: commit?.oid,
+							}),
+						);
+					}
 					const data = path.startsWith("actions/") ? page.workflow_runs : page;
 					check(Array.isArray(data));
 					return data;
@@ -316,7 +354,10 @@ function validate(facts, previous, now) {
 	return facts;
 }
 
-function rework(reviews, comments, head) {
+function rework(reviews, comments, pr) {
+	const head = pr.head.sha;
+	const trusted = (row) =>
+		row?.user?.type === "User" && !commentRejectionReason(pr, row);
 	// A verdict can be posted as a regular PR comment or a submitted review.
 	// Compare creation times, not pagination order or later prose edits.
 	let latest;
@@ -331,6 +372,7 @@ function rework(reviews, comments, head) {
 	}
 	const commentIds = new Set();
 	for (const row of comments) {
+		if (!trusted(row)) continue;
 		check(positive(row.id) && typeof row.body === "string");
 		conflict(!commentIds.has(row.id));
 		commentIds.add(row.id);
@@ -339,10 +381,12 @@ function rework(reviews, comments, head) {
 	const decisions = new Map();
 	const seen = new Set();
 	for (const row of reviews) {
+		if (row.state === "PENDING" || row.state === "DISMISSED") continue;
+		const readVerdict = row.lastEditedAt === null && trusted(row);
+		if (!readVerdict && row.state === "COMMENTED") continue;
 		conflict(!seen.has(row.id));
 		seen.add(row.id);
-		if (row.state === "PENDING" || row.state === "DISMISSED") continue;
-		consider(row, "review", row.submitted_at);
+		if (readVerdict) consider(row, "review", row.submitted_at);
 		if (row.state === "COMMENTED") continue;
 		check(
 			["CHANGES_REQUESTED", "APPROVED"].includes(row.state) &&
@@ -410,7 +454,7 @@ function pullFacts(get, pr, issue) {
 	const changes = rework(
 		get(`pulls/${number}/reviews`),
 		get(`issues/${number}/comments`),
-		head,
+		pr,
 	);
 	const runs = get(
 		`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}`,

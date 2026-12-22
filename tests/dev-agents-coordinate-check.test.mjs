@@ -74,6 +74,7 @@ const issue = (number, ready = true) => ({
 });
 const pull = (number, primary, head = sha) => ({
 	number,
+	user: { id: 17, type: "User", login: "author" },
 	body: `Refs #${primary}\n\nPRIVATE`,
 	head: { sha: head },
 	state: "open",
@@ -114,6 +115,19 @@ function fixture(t) {
 	f.run = (bin, args) => {
 		f.calls.push([bin, ...args]);
 		if (bin === "gh") {
+			if (args.includes("graphql")) {
+				const number = args.at(-1).match(/^number=(\d+)$/)[1];
+				const nodes = f.routes[`pulls/${number}/reviews`].map(
+					({ id, commit_id, ...row }) => ({
+						...row,
+						fullDatabaseId: String(id),
+						commit: { oid: commit_id },
+					}),
+				);
+				return JSON.stringify([
+					{ data: { repository: { pullRequest: { reviews: { nodes } } } } },
+				]);
+			}
 			const path = args
 				.at(-1)
 				.replace(api, "")
@@ -161,11 +175,21 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
 	const paths = f.calls.map((call) => call.at(-1));
 	assert.equal(paths.length, new Set(paths).size);
+	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 2);
 	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 2);
 	assert.ok(paths.some((path) => path.includes("deploy-pilot.yml")));
 	for (const [bin, command, ...args] of f.calls) {
 		assert.equal(bin, "gh");
 		assert.equal(command, "api");
+		if (args.includes("graphql")) {
+			const query = args[args.indexOf("-f") + 1];
+			assert.match(query, /^query=query\(/);
+			assert.match(query, /lastEditedAt/);
+			assert.match(query, /pageInfo \{ hasNextPage endCursor \}/);
+			assert.doesNotMatch(query, /\bmutation\b/i);
+			assert.ok(args.includes("--paginate") && args.includes("--slurp"));
+			continue;
+		}
 		assert.ok(args.at(-1).startsWith(api));
 		assert.equal(
 			args.some((flag) =>
@@ -277,7 +301,9 @@ test("only native #6015 children can become work; dependency, ownership and othe
 
 const review = (id, head, state = "CHANGES_REQUESTED", user = 1) => ({
 	id,
-	user: { id: user },
+	user: { id: user, type: "User" },
+	author_association: "MEMBER",
+	lastEditedAt: null,
 	commit_id: head,
 	state,
 	body: "PRIVATE",
@@ -296,11 +322,95 @@ function reviewFixture(t) {
 
 const comment = (id, verdict, head = sha) => ({
 	id,
+	user: { id: 23, type: "User" },
+	author_association: "COLLABORATOR",
 	created_at: new Date(start + id * 1000).toISOString(),
+	updated_at: new Date(start + id * 1000).toISOString(),
 	body: `PRIVATE\n\n<!-- agent-review:start -->
 Verdict: ${verdict}
 Head: ${head}
 <!-- agent-review:end -->`,
+});
+
+for (const source of ["comment", "review"]) {
+	test(`external, Bot and edited ${source} blocks cannot start or cancel rework or hold the PR`, (t) => {
+		const f = reviewFixture(t);
+		const rows =
+			f.routes[source === "comment" ? "issues/8/comments" : "pulls/8/reviews"];
+		const add = (verdict, fields) => {
+			const id = rows.length + 1;
+			const row = comment(id, verdict);
+			rows.push({
+				...(source === "comment"
+					? row
+					: { ...review(id, sha, "COMMENTED"), body: row.body }),
+				...fields,
+			});
+		};
+		const ignored = [
+			{
+				author_association: "CONTRIBUTOR",
+				user: { type: "User", id: 18, login: "author" },
+			},
+			{ author_association: "NONE", user: { type: "User", id: "17" } },
+			{ author_association: "OWNER", user: { type: "Bot", id: 17 } },
+			{ author_association: "MEMBER", user: null },
+			source === "comment"
+				? { updated_at: new Date(start + interval).toISOString() }
+				: { lastEditedAt: new Date(start + interval).toISOString() },
+		];
+		for (const fields of ignored) {
+			add("BLOCK", fields);
+			add("BLOCK", { ...fields, body: "<!-- agent-review:start -->" });
+		}
+		const quiet = f.next();
+		assert.deepEqual(quiet.held, []);
+		assert.deepEqual(quiet.events, []);
+		assert.deepEqual(quiet.sessions, []);
+		add("BLOCK", { author_association: "OWNER" });
+		for (const fields of ignored) add("PASS", fields);
+		const blocked = f.next();
+		assert.deepEqual(blocked.held, []);
+		assert.deepEqual(
+			blocked.sessions.map((s) => s.workspace),
+			["dev-1"],
+		);
+		add("PASS", { author_association: "MEMBER" });
+		assert.deepEqual(readGitHubRound(f).pulls[8].changes, []);
+		assert.deepEqual(f.next().sessions, []);
+	});
+
+	test(`a PR author's unchanged ${source} is trusted by immutable User ID despite a different login`, (t) => {
+		const f = reviewFixture(t);
+		const block = comment(1, "BLOCK");
+		const row = {
+			...(source === "comment"
+				? block
+				: { ...review(1, sha, "COMMENTED"), body: block.body }),
+			author_association: "NONE",
+			user: { id: 17, type: "User", login: "renamed" },
+		};
+		f.routes[
+			source === "comment" ? "issues/8/comments" : "pulls/8/reviews"
+		].push(row);
+		assert.deepEqual(
+			f.next().sessions.map((s) => s.workspace),
+			["dev-1"],
+		);
+	});
+}
+
+test("a trusted reviewer can quote the marker inline before the real verdict", (t) => {
+	const f = reviewFixture(t);
+	const row = comment(1, "BLOCK");
+	row.body = `See \`<!-- agent-review\` in the diff.\n\n${row.body}`;
+	f.routes["issues/8/comments"].push(row);
+	const result = f.next();
+	assert.deepEqual(result.held, []);
+	assert.deepEqual(
+		result.sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
 });
 
 test("a current-head BLOCK in a PR comment proposes rework once, including across a shared round", (t) => {
@@ -326,7 +436,15 @@ test("a current-head BLOCK in a PR comment proposes rework once, including acros
 	const nextHead = "c".repeat(40);
 	f.routes[open][0].head.sha = nextHead;
 	f.routes[ci(nextHead)] = [];
-	f.routes["issues/8/comments"][0] = comment(1, "BLOCK", nextHead);
+	f.routes["issues/8/comments"][0] = {
+		...comment(1, "BLOCK", nextHead),
+		updated_at: new Date(f.now).toISOString(),
+	};
+	assert.deepEqual(
+		f.next().events.map((e) => e.type),
+		["pr-head"],
+	);
+	f.routes["issues/8/comments"].push(comment(3, "BLOCK", nextHead));
 	assert.deepEqual(
 		f.next().events.map((e) => [e.type, e.head]),
 		[["changes-requested", nextHead]],
@@ -361,6 +479,7 @@ test("the latest verdict on the same head wins even out of order and cancels que
 	comments.unshift({
 		...comment(5, "PASS"),
 		created_at: comment(4).created_at,
+		updated_at: comment(4).updated_at,
 	});
 	assert.deepEqual(f.next().sessions, []);
 	assert.deepEqual(f.next().sessions, []);
@@ -407,13 +526,16 @@ test("a structured review body also counts and PASS cannot override native CHANG
 	const reviews = f.routes["pulls/8/reviews"];
 	reviews.push({
 		...review(1, "b".repeat(40), "COMMENTED"),
+		id: 6_000_000_001,
 		body: comment(1, "BLOCK").body,
 	});
 	assert.deepEqual(f.next().held, [
 		{ item: "pr:8", issue: 1, reason: "conflict" },
 	]);
 	reviews[0].commit_id = sha;
-	assert.equal(f.next().events[0].type, "changes-requested");
+	const result = f.next();
+	assert.equal(result.events[0].type, "changes-requested");
+	assert.deepEqual(result.events[0].changes, ["review:6000000001"]);
 	f.routes["issues/8/comments"].push(comment(2, "PASS"));
 	assert.deepEqual(f.next().sessions, []);
 	reviews.push(review(2, sha));
