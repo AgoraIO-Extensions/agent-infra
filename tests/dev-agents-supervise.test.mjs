@@ -387,6 +387,10 @@ test("simultaneous host failures retain distinct numeric source IDs without reco
 			first.hits.map((h) => h.source),
 			["orca-list", "remote-list"],
 		);
+		assert.equal(
+			f.calls.some((call) => call[0] === "gh"),
+			false,
+		);
 		assert.ok(first.hits.every((h) => h.signal === "supervisor-unreadable"));
 		const saved = readFileSync(f.state, "utf8");
 		const { history, summary } = JSON.parse(saved);
@@ -409,6 +413,44 @@ test("simultaneous host failures retain distinct numeric source IDs without reco
 		assert.equal(f.scan(), null);
 		assert.equal(readFileSync(f.state, "utf8"), saved);
 	}
+});
+
+test("a shared round retains distinct host failures without rebuilding candidates", (t) => {
+	const f = fixture(t);
+	f.agents = new Error("PRIVATE");
+	f.remoteAgents = new Error("PRIVATE");
+	coordinateCheck(f);
+	const calls = f.calls.length;
+	const first = f.scan();
+	assert.deepEqual(
+		first.hits.map((hit) => hit.source),
+		["orca-list", "remote-list"],
+	);
+	assert.equal(first.summary.sent, 2);
+	assert.equal(f.calls.length, calls);
+	assert.equal(f.scan(), null);
+});
+
+test("a damaged same-round lane cache reports only its cache source and does not rebuild candidates", (t) => {
+	const f = fixture(t);
+	coordinateCheck(f);
+	damage(f, (facts) => {
+		facts.lanes.sessions = null;
+	});
+	const calls = f.calls.length;
+	const first = f.scan();
+	assert.deepEqual(first.hits, [
+		{ signal: "supervisor-unreadable", source: "github-cache" },
+	]);
+	assert.equal(first.summary.sent, 1);
+	assert.equal(
+		JSON.parse(readFileSync(f.state, "utf8")).history[0].sourceId,
+		9,
+	);
+	assert.equal(f.calls.length, calls);
+	const saved = readFileSync(f.state, "utf8");
+	assert.equal(f.scan(), null);
+	assert.equal(readFileSync(f.state, "utf8"), saved);
 });
 
 test("a GitHub round hold and remote outage never mask each other, in either order or together", (t) => {

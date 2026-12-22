@@ -114,6 +114,7 @@ const sourceIds = new Map([
 	["owners", 6],
 	["orca-worktrees", 7],
 	["data", 8],
+	["github-cache", 9],
 ]);
 
 // The rolling cooldown and the calendar-day budget are independent. Count a
@@ -557,11 +558,22 @@ function collect(run, findings, home, now, dir) {
 		}
 	}
 	const sessions = [];
-	const cachedLanes = attempt("github-cache", () =>
-		readCachedLanes({ dir, now }),
-	);
+	let cachedLanes;
+	let cacheUnreadable = false;
+	try {
+		cachedLanes = readCachedLanes({ dir, now });
+	} catch {
+		findings.push({ signal: "supervisor-unreadable", source: "github-cache" });
+		cacheUnreadable = true;
+	}
+	if (cacheUnreadable) return;
 	const unreadableHosts = [];
 	if (cachedLanes?.sessions) {
+		for (const host of cachedLanes.unreadableHosts ?? [])
+			findings.push({
+				signal: "supervisor-unreadable",
+				source: host === remote ? "remote-list" : "orca-list",
+			});
 		for (const session of cachedLanes.sessions)
 			sessions.push({
 				host: session.host,
@@ -577,11 +589,21 @@ function collect(run, findings, home, now, dir) {
 				unreadableHosts.push(host);
 				continue;
 			}
-			if (!Array.isArray(list.agents) || list.truncated)
+			if (!Array.isArray(list.agents) || list.truncated) {
 				findings.push({ signal: "supervisor-unreadable", source });
-			if (Array.isArray(list.agents))
-				for (const session of list.agents)
-					sessions.push({ host, session, source });
+				if (!Array.isArray(list.agents)) continue;
+			}
+			for (const session of list.agents) {
+				if (
+					!session ||
+					typeof session !== "object" ||
+					!UUID.test(session.orcaSessionId)
+				) {
+					findings.push({ signal: "supervisor-unreadable", source });
+					continue;
+				}
+				sessions.push({ host, session, source });
+			}
 		}
 	}
 	const trees = sessions.some(({ host }) => host === "local")

@@ -15,6 +15,7 @@ import {
 	coordinateCheck,
 	limits,
 	placement,
+	readCachedLanes,
 	readGitHubRound,
 } from "../scripts/dev-agents/coordinate-check.mjs";
 
@@ -1910,6 +1911,78 @@ test("B8 an old Issue snapshot migrates once and does not permanently hold", (t)
 	);
 	assert.equal(result.sessions[0].workspace, "dev-6016");
 	assert.equal(f.next().events.length, 0);
+});
+
+test("B3 unreadable claimant status holds the complete mapped unit", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.routes["issues?state=open"][0].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: remote-claimer-session\n<!-- agent-provenance:end -->";
+	f.next();
+	f.routes["issues?state=open"][1].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [];
+	f.agents[remote] = new Error("synthetic remote list unavailable");
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+	assert.ok(result.held.some((held) => held.issue === 6015));
+});
+
+test("B4 previous remote workspace remains occupied when the remote list is unreadable", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.routes["issues?state=open"] = [f.routes["issues?state=open"][3]];
+	f.routes["issues?state=open"][0].labels = [];
+	f.agents.local = [];
+	f.agents[remote] = [agent("dev-6029")];
+	f.next();
+	f.routes["issues?state=open"][0].labels = [{ name: "ready-for-agent" }];
+	f.agents[remote] = new Error("synthetic remote list unavailable");
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.ok(result.held.some((held) => held.issue === 6029));
+});
+
+test("B5 delegated exemption is tied to the original K claim, not a handoff successor", (t) => {
+	const f = fullRepositoryFixture(t);
+	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
+	const x = "22222222-2222-4222-8222-222222222222";
+	f.routes["issues?state=open"][1].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->\n主会话 \`${k}\` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
+	f.agents[remote] = [
+		{ ...agent("dev-6029"), orcaSessionId: x, agent: "codex" },
+	];
+	f.next();
+	f.routes["issues/6029/comments"] = [handoffComment(9901, x, k)];
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [agent(k)];
+	f.agents[remote] = new Error("synthetic remote list unavailable");
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.ok(result.held.some((held) => held.issue === 6029));
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6018"),
+	);
+});
+
+test("S4 malformed cached lanes are rejected before supervisor candidate construction", (t) => {
+	const f = fixture(t);
+	f.next();
+	corrupt(f, (facts) => {
+		facts.lanes = { ...(facts.lanes ?? {}), sessions: [{}] };
+	});
+	assert.throws(() => readCachedLanes({ ...f, now: f.now - interval }));
 });
 
 test("B7 a merged PR still emits release, and reopening a ready Issue retriggers once", (t) => {

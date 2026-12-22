@@ -792,6 +792,7 @@ function collect(run, now, previous) {
 		observed: {},
 		units: {},
 		coordinatorIssues: [],
+		coordinatorClaims: [],
 		deployments: {},
 		held: [],
 	};
@@ -930,6 +931,8 @@ function collect(run, now, previous) {
 		if (number === 6017 && typeof row.body === "string") {
 			for (const line of row.body.split(/\r?\n/)) {
 				if (!/交给交付协调调度/.test(line)) continue;
+				const coordinator = /主会话\s+`?([^`\s]+)`?/.exec(line)?.[1];
+				if (coordinator) facts.coordinatorClaims.push(coordinator);
 				for (const id of line.matchAll(/#([1-9]\d*)/g))
 					facts.coordinatorIssues.push(Number(id[1]));
 			}
@@ -1083,7 +1086,27 @@ export function readCachedLanes({ dir, now = Date.now() } = {}) {
 	return transaction(dir, (read) => {
 		const facts = read("github");
 		if (!facts || facts.round < Math.floor(now / interval)) return null;
-		return hydrateLanes(facts.lanes);
+		const lanes = facts.lanes;
+		check(
+			lanes &&
+				typeof lanes === "object" &&
+				Array.isArray(lanes.sessions) &&
+				Array.isArray(lanes.unreadableHosts) &&
+				lanes.unreadableHosts.every(
+					(host) => host === "local" || host === remote,
+				) &&
+				lanes.hosts &&
+				lanes.workspaces &&
+				lanes.sessions.every(
+					(row) =>
+						row &&
+						typeof row.orcaSessionId === "string" &&
+						typeof row.state === "string" &&
+						typeof row.workspace === "string" &&
+						(row.host === "local" || row.host === remote),
+				),
+		);
+		return hydrateLanes(lanes);
 	});
 }
 
@@ -1174,7 +1197,10 @@ function machines(run, held, previous, home = homedir()) {
 			held.push({ item: name, reason: "agents-unreadable" });
 			unreadableHosts.push(name);
 			workspaces[name] = [
-				...new Set([...active.values(), ...(previous?.[name] ?? [])]),
+				...new Set([
+					...active.values(),
+					...(previous?.workspaces?.[name] ?? previous?.[name] ?? []),
+				]),
 			];
 			continue;
 		}
@@ -1264,7 +1290,7 @@ function laneFacts(facts, lanes) {
 	}
 	const delegated = new Set(facts.coordinatorIssues ?? []);
 	const delegatedClaims = new Set(
-		[facts.issues[6017]?.claim, env.CODEX_THREAD_ID].filter(Boolean),
+		[...(facts.coordinatorClaims ?? []), env.CODEX_THREAD_ID].filter(Boolean),
 	);
 	const activeIssues = new Set();
 	const activeMaps = new Set();
@@ -1272,7 +1298,7 @@ function laneFacts(facts, lanes) {
 	const laneHeld = [];
 	const graph = unitGraph(facts.issues);
 	const hold = (number, reason = "agents-unreadable") => {
-		if (!positive(number) || delegated.has(number)) return;
+		if (!positive(number)) return;
 		const item = `issue:${number}`;
 		if (!laneHeld.some((row) => row.item === item))
 			laneHeld.push({ item, issue: number, reason });
@@ -1295,10 +1321,12 @@ function laneFacts(facts, lanes) {
 			continue;
 		if (running.has(row.claim)) {
 			mark(row.number, runningByIdentity.get(row.claim));
-		} else if (unknownStatus && !facts.units[graph.rootOf(row.number)]?.map) {
-			hold(row.number);
 		} else if (unknownStatus) {
-			hold(row.number);
+			const root = graph.rootOf(row.number);
+			const unit = facts.units[root];
+			if (unit?.map && root === row.number)
+				for (const member of unit.members) hold(member);
+			else hold(row.number);
 		}
 	}
 	for (const row of Object.values(facts.observed)) {
@@ -1730,6 +1758,7 @@ function decide(facts, previous, run) {
 		round,
 		readAt,
 		workspaces,
+		lanes: serializeLanes(lanes),
 		issues: { ...previous?.issues },
 		pulls: priorPulls(facts, previous),
 		deployments: { ...previous?.deployments },
