@@ -111,6 +111,17 @@ function fixture(t) {
 			if (args[1] === "read")
 				return JSON.stringify({ ok: true, result: { entries: data.entries } });
 		}
+		if (
+			args.slice(0, 3).join(" ") === "bot item list" &&
+			args.includes("独立评审") &&
+			args.includes(
+				"https://github.com/AgoraIO-Extensions/agent-infra/pull/6050",
+			)
+		)
+			return JSON.stringify({
+				ok: true,
+				result: { botName: "独立评审", botId: "review-bot", items: [] },
+			});
 		if (bin === "gh" && args[0] === "api") {
 			if (args.includes("graphql"))
 				return JSON.stringify([
@@ -988,6 +999,7 @@ test("either first reader shares each GitHub object once without consuming the c
 		const after = first === "coordinate" ? f.scan() : coordinateCheck(f);
 		const found = first === "coordinate" ? after : before;
 		assert.deepEqual((first === "coordinate" ? before : after).held, []);
+		assert.equal(f.calls.filter(([, command]) => command === "bot").length, 1);
 		assert.deepEqual(
 			found.hits.map((h) => h.signal),
 			["loop"],

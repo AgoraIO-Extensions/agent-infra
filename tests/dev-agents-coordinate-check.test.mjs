@@ -120,6 +120,8 @@ function fixture(t) {
 		now: start,
 		calls: [],
 		agents: { local: [], [remote]: [] },
+		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
+		reviewChats: [],
 		routes: {
 			[children]: [],
 			[open]: [],
@@ -128,6 +130,15 @@ function fixture(t) {
 			[ci(sha)]: [],
 		},
 	};
+	// Orca's agent list contains open chats, including those with a done turn.
+	f.openAgents = (host) =>
+		f.agents[host].filter(
+			(row) =>
+				row.kind !== "chat" ||
+				f.reviewChats.some(
+					(c) => c.id === row.orcaSessionId && c.closed === false,
+				),
+		);
 	f.run = (bin, args) => {
 		f.calls.push([bin, ...args]);
 		if (bin === "gh") {
@@ -162,8 +173,16 @@ function fixture(t) {
 			if (!f.agents[host]) throw new Error("PRIVATE");
 			return JSON.stringify({
 				ok: true,
-				result: { truncated: false, agents: f.agents[host] },
+				result: { truncated: false, agents: f.openAgents(host) },
 			});
+		}
+		if (args.slice(0, 3).join(" ") === "bot item list") {
+			const url = args[args.indexOf("--link") + 1];
+			const ref = url.replace("https://github.com/", "").replace("/pull/", "#");
+			const items = f.reviewer.items.filter((item) =>
+				item.links.some((link) => link.kind === "pr" && link.ref === ref),
+			);
+			return JSON.stringify({ ok: true, result: { ...f.reviewer, items } });
 		}
 		throw new Error("PRIVATE unknown command");
 	};
@@ -769,6 +788,351 @@ test("a BLOCK during review is handed to development only after the reviewer lea
 	assert.deepEqual(f.next().sessions, []);
 });
 
+const chatId = "10000000-0000-4000-8000-000000000008";
+function openReviews(t, ...numbers) {
+	const f = fixture(t);
+	f.next();
+	for (const [i, number] of numbers.entries()) {
+		f.routes[children].push(issue(i + 1));
+		f.routes[open].push(pull(number, i + 1));
+		f.routes[`pulls/${number}/reviews`] = [];
+	}
+	return f;
+}
+
+function linkReview(f, number, id = chatId) {
+	const { botId, botName: name } = f.reviewer;
+	const ref = `AgoraIO-Extensions/agent-infra#${number}`;
+	const url = `https://github.com/AgoraIO-Extensions/agent-infra/pull/${number}`;
+	const item = {
+		owner: { botId, name },
+		assignee: { kind: "bot", botId, name },
+		chat: { kind: "chat", id, title: "PRIVATE" },
+		status: "waiting",
+		closedAt: null,
+		links: [{ kind: "pr", ref, pr: { number, ref, url } }],
+		description: "PRIVATE",
+	};
+	f.reviewer.items.push(item);
+	f.reviewChats.push({ id, closed: false });
+	f.agents.local.push({
+		...agent(name, "done"),
+		repo: undefined,
+		kind: "chat",
+		agent: "dsh",
+		orcaSessionId: id,
+	});
+	return item;
+}
+
+test("an open dsh chat with a done turn keeps its PR across a GitHub BLOCK and a new head", (t) => {
+	const f = openReviews(t, 8);
+	const [pr] = f.routes[open];
+	linkReview(f, 8);
+	const opened = f.next();
+	assert.deepEqual(opened.sessions, []);
+	assert.deepEqual(opened.held, []);
+	const calls = f.calls.filter(([, command]) => command === "bot");
+	assert.equal(calls.length, 1);
+	assert.equal(
+		calls[0].slice(1).join(" "),
+		"bot item list --bot 独立评审 --all --link https://github.com/AgoraIO-Extensions/agent-infra/pull/8 --environment local --json",
+	);
+	f.routes[ci(sha)] = [workflow(1)];
+	assert.deepEqual(f.next().events, []);
+	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	pr.head.sha = "b".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	const updated = f.next();
+	assert.deepEqual(updated.sessions, []);
+	assert.deepEqual(
+		updated.events.map((e) => [e.type, e.issue, e.pr, e.head, e.bot, e.chat]),
+		[["pr-head", 1, 8, pr.head.sha, "独立评审", chatId]],
+	);
+	assert.doesNotMatch(JSON.stringify(updated), /PRIVATE/);
+	assert.deepEqual(f.next().events, []);
+	pr.draft = true;
+	pr.head.sha = "c".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	assert.deepEqual(f.next().events, []);
+	pr.draft = false;
+	assert.deepEqual(
+		f.next().events.map((e) => [e.head, e.chat]),
+		[[pr.head.sha, chatId]],
+	);
+});
+
+for (const [status, cache] of [
+	["in_progress", "present"],
+	["needs_you", "present"],
+	["waiting", "null"],
+	["in_progress", "null"],
+	["needs_you", "absent"],
+	["planned", "absent"],
+]) {
+	test(`open review item ${status} with ${cache} PR snapshot reuses its chat once per head`, (t) => {
+		const f = openReviews(t, 8);
+		const item = linkReview(f, 8);
+		item.status = status;
+		if (cache === "null") item.links[0].pr = null;
+		if (cache === "absent") delete item.links[0].pr;
+		const opened = f.next();
+		assert.deepEqual(opened.held, []);
+		assert.deepEqual(opened.sessions, []);
+		assert.deepEqual(opened.events, []);
+		const head = "b".repeat(40);
+		f.routes[open][0].head.sha = head;
+		f.routes[ci(head)] = [];
+		const updated = f.next();
+		assert.deepEqual(updated.held, []);
+		assert.deepEqual(updated.sessions, []);
+		assert.deepEqual(
+			updated.events.map((e) => [e.type, e.pr, e.head, e.bot, e.chat]),
+			[["pr-head", 8, head, "独立评审", chatId]],
+		);
+		const repeated = f.next();
+		assert.deepEqual(repeated.events, []);
+		assert.deepEqual(repeated.sessions, []);
+	});
+}
+
+test("a chat first seen during BLOCK remains reserved when its link disappears at the next head", (t) => {
+	const f = openReviews(t, 8);
+	const [pr] = f.routes[open];
+	pr.labels = [{ name: "agent:kiro" }];
+	const item = linkReview(f, 8);
+	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	pr.head.sha = "b".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	f.reviewer.items = [];
+	const missing = f.next();
+	assert.deepEqual(missing.sessions, []);
+	assert.deepEqual(missing.held, [
+		{ item: "pr:8", issue: 1, reason: "review-chat-missing" },
+	]);
+	f.reviewer.items = [item];
+	assert.deepEqual(
+		f.next().events.map((e) => [e.type, e.head, e.chat]),
+		[["pr-head", pr.head.sha, chatId]],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("a review source failure cannot suppress GitHub rework or assign dsh to review its own PR", (t) => {
+	const f = openReviews(t, 8, 9);
+	f.routes["issues/8/comments"] = [comment(1, "BLOCK")];
+	f.routes[open][1].labels = [{ name: "agent:dsh" }];
+	linkReview(f, 9);
+	const local = f.agents.local;
+	delete f.agents.local;
+	const rework = f.next();
+	assert.deepEqual(
+		rework.sessions.map((s) => [s.workspace, s.placement]),
+		[["dev-1", remote]],
+	);
+	f.agents.local = local;
+	const conflict = f.next();
+	assert.deepEqual(conflict.held, [
+		{ item: "pr:9", issue: 2, reason: "review-chat-conflict" },
+	]);
+	assert.deepEqual(conflict.sessions, []);
+	assert.deepEqual(conflict.events, []);
+});
+
+test("only a unique open review item can route a new head; bad records hold that PR until recovery", (t) => {
+	const f = openReviews(t, 8);
+	const item = linkReview(f, 8);
+	f.next();
+	const head = "b".repeat(40);
+	f.routes[open][0].head.sha = head;
+	f.routes[ci(head)] = [];
+	f.routes[children].push(issue(2));
+	f.routes[open].push(pull(9, 2));
+	f.routes["pulls/9/reviews"] = [];
+	const link = item.links[0];
+	// Inject bad results even when the caller used the correct --link filter.
+	const run = f.run;
+	f.run = (bin, args) =>
+		args[0] === "bot" && args.includes(link.pr.url)
+			? JSON.stringify({ ok: true, result: f.reviewer })
+			: run(bin, args);
+	const unaffected = [];
+	function expectHold(reason, ...items) {
+		f.reviewer.items = items;
+		const result = f.next();
+		assert.deepEqual(result.held, [
+			{ item: "pr:8", issue: 1, reason: `review-chat-${reason}` },
+		]);
+		assert.equal(
+			result.events.some((e) => e.pr === 8),
+			false,
+		);
+		unaffected.push(...result.sessions.map((s) => s.pr));
+		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+	}
+	for (const status of ["done", "canceled"]) {
+		expectHold("closed", { ...item, status, closedAt: start });
+		expectHold("closed", { ...item, status, links: [{ ...link, pr: null }] });
+	}
+	expectHold("missing");
+	expectHold("conflict", item, item);
+	for (const patch of [
+		{ owner: { ...item.owner, botId: "other" } },
+		{ owner: { ...item.owner, name: "独立评审助手" } },
+		{ assignee: { ...item.assignee, name: "独立评审助手" } },
+		{ links: [{ ...link, ref: undefined }] },
+		{ links: [{ kind: "pr", pr: null }] },
+		{ links: [{ ...link, ref: `${link.ref}0`, pr: null }] },
+		{ links: [{ ...link, kind: "url" }] },
+		{ links: [link, { ...link, pr: null }] },
+		{ links: [{ ...link, ref: "other/agent-infra#8" }] },
+		{ links: [{ ...link, ref: "other/agent-infra#8", pr: null }] },
+		{ links: [{ ...link, pr: { ...link.pr, ref: "other/agent-infra#8" } }] },
+		{ links: [{ ...link, pr: { ...link.pr, url: `${link.pr.url}0` } }] },
+		{ links: [{ ...link, pr: { ...link.pr, number: 80 } }] },
+		{ chat: { ...item.chat, kind: "home" } },
+		{ chat: { ...item.chat, id: "20000000-0000-4000-8000-000000000008" } },
+	])
+		expectHold("conflict", { ...item, ...patch });
+	for (const status of ["unknown", "in-progress", "needs-you"])
+		expectHold("unreadable", { ...item, status });
+	const [chat] = f.reviewChats;
+	chat.closed = true;
+	expectHold("missing", item);
+	chat.closed = false;
+	f.agents.local[0].agent = "codex";
+	expectHold("missing", item);
+	f.agents.local[0].agent = "dsh";
+	f.agents.local[0].workspace = "独立评审助手";
+	expectHold("missing", item);
+	f.agents.local[0].workspace = "独立评审";
+	assert.deepEqual(unaffected, [9]);
+	f.reviewer.items = [
+		{ ...item, status: "needs_you", links: [{ ...link, pr: null }] },
+	];
+	const recovered = f.next();
+	assert.deepEqual(
+		recovered.events.map((e) => [e.pr, e.head, e.chat]),
+		[[8, head, chatId]],
+	);
+	assert.deepEqual(recovered.sessions, []);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("an unconfirmed chat is never recreated on CI, rework or a new head", (t) => {
+	const f = openReviews(t, 8);
+	// An unrelated item, identical titles and prefix matches are not links.
+	const unrelated = linkReview(f, 80);
+	unrelated.chat.title = "agent-infra PR #8";
+	f.agents.local.push(agent("review-80"), agent("review-8.other"));
+	const opened = f.next();
+	assert.deepEqual(
+		opened.sessions.map((s) => [s.bot, s.chat]),
+		[["独立评审", "new"]],
+	);
+	f.routes[ci(sha)] = [workflow(1)];
+	assert.deepEqual(f.next().sessions, []);
+	f.routes["pulls/8/reviews"].push(review(1, sha));
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	const head = "b".repeat(40);
+	f.routes[open][0].head.sha = head;
+	f.routes[ci(head)] = [];
+	const unconfirmed = f.next();
+	assert.deepEqual(unconfirmed.sessions, []);
+	assert.equal(unconfirmed.held[0].reason, "review-chat-missing");
+	const id = "10000000-0000-4000-8000-000000000009";
+	linkReview(f, 8, id);
+	assert.deepEqual(
+		f.next().events.map((e) => [e.type, e.chat]),
+		[["pr-head", id]],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("one chat cannot own two PRs or compete with a live legacy reviewer", (t) => {
+	const f = openReviews(t, 8, 9);
+	f.routes[children].push(issue(3));
+	linkReview(f, 8);
+	linkReview(f, 9);
+	f.agents.local.pop();
+	f.reviewChats.pop();
+	const shared = f.next();
+	assert.deepEqual(
+		shared.held.map((h) => h.item),
+		["pr:8", "pr:9"],
+	);
+	assert.deepEqual(
+		shared.sessions.map((s) => s.workspace),
+		["dev-3"],
+	);
+	f.reviewer.items.pop();
+	f.agents[remote].push(agent("review-8"), agent("review-9"));
+	const legacy = f.next();
+	assert.deepEqual(legacy.held, [
+		{ item: "pr:8", issue: 1, reason: "review-chat-conflict" },
+	]);
+	assert.deepEqual(legacy.sessions, []);
+});
+
+test("a closed first record disappearing cannot authorize a replacement after a deferred handoff", (t) => {
+	const f = openReviews(t, 8);
+	f.agents[remote] = [agent("dev-1")];
+	assert.deepEqual(f.next().sessions, []);
+	const item = linkReview(f, 8);
+	item.closedAt = start;
+	item.status = "done";
+	assert.equal(f.next().held[0].reason, "review-chat-closed");
+	f.agents[remote] = [];
+	f.reviewer.items = [];
+	const missing = f.next();
+	assert.deepEqual(missing.sessions, []);
+	assert.equal(missing.held[0].reason, "review-chat-missing");
+});
+
+test("incomplete bot reads isolate the affected PR without exposing messages or replaying the other PR", (t) => {
+	const f = openReviews(t, 8, 9);
+	const run = f.run;
+	let broken = true;
+	f.run = (bin, args) => {
+		if (
+			args[0] !== "bot" ||
+			!args.includes("https://github.com/AgoraIO-Extensions/agent-infra/pull/8")
+		)
+			return run(bin, args);
+		if (broken) throw new Error("PRIVATE");
+		return JSON.stringify({
+			ok: true,
+			result: { ...f.reviewer, nextCursor: "PRIVATE" },
+		});
+	};
+	for (const expected of [[9], []]) {
+		const result = f.next();
+		assert.deepEqual(result.held, [
+			{ item: "pr:8", issue: 1, reason: "review-chat-unreadable" },
+		]);
+		assert.deepEqual(
+			result.sessions.map((s) => s.pr),
+			expected,
+		);
+		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+		broken = false;
+	}
+	f.run = run;
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.pr),
+		[8],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
 test("opening, updating, requesting changes and reviewing again use the current head and separate models", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(6017)];
@@ -784,8 +1148,9 @@ test("opening, updating, requesting changes and reviewing again use the current 
 	);
 	assert.deepEqual(
 		opened.sessions.map((s) => [s.workspace, s.agent, s.head, s.placement]),
-		[["review-6024", "kiro", sha, "local"]],
+		[["review-6024", "dsh", sha, "local"]],
 	);
+	linkReview(f, 6024);
 	assert.equal(f.next().events.length, 0);
 	const newHead = "b".repeat(40);
 	pr.head.sha = newHead;
@@ -796,8 +1161,9 @@ test("opening, updating, requesting changes and reviewing again use the current 
 		updated.events.map((e) => e.type),
 		["pr-head"],
 	);
-	assert.equal(updated.sessions[0].head, newHead);
-	assert.equal(updated.sessions[0].role, "review");
+	assert.equal(updated.events[0].head, newHead);
+	assert.equal(updated.events[0].chat, chatId);
+	assert.deepEqual(updated.sessions, []);
 	reviews.push(review(2, newHead), review(3, newHead, "COMMENTED"));
 	const rework = f.next();
 	assert.deepEqual(
@@ -810,16 +1176,26 @@ test("opening, updating, requesting changes and reviewing again use the current 
 	);
 	assert.equal(f.next().events.length, 0);
 	reviews.push(review(4, newHead, "APPROVED"));
-	assert.equal(f.next().sessions[0].workspace, "review-6024");
-	f.routes[children].push(issue(6021));
+	const resumed = f.next();
+	assert.deepEqual(
+		resumed.events.map((e) => [e.type, e.chat]),
+		[["review-updated", chatId]],
+	);
+	assert.deepEqual(resumed.sessions, []);
+	f.routes[children].push(issue(6021), issue(6022));
 	f.routes[open].push({
 		...pull(6026, 6021),
 		labels: [{ name: "agent:kiro" }],
 	});
 	f.routes["pulls/6026/reviews"] = [];
+	f.routes[open].push({ ...pull(6027, 6022), labels: [{ name: "agent:dsh" }] });
+	f.routes["pulls/6027/reviews"] = [];
 	assert.deepEqual(
-		f.next().sessions.map((s) => [s.workspace, s.agent]),
-		[["review-6026", "codex"]],
+		f.next().sessions.map((s) => [s.workspace, s.agent, s.bot, s.chat]),
+		[
+			["review-6026", "dsh", "独立评审", "new"],
+			["review-6027", "codex", undefined, undefined],
+		],
 	);
 });
 
@@ -827,7 +1203,7 @@ test("an active owner takes PR and CI changes without another session; hand off 
 	const f = fixture(t);
 	f.next();
 	f.routes[children] = [issue(6017)];
-	f.routes[open] = [pull(6024, 6017)];
+	f.routes[open] = [{ ...pull(6024, 6017), labels: [{ name: "agent:dsh" }] }];
 	f.routes["pulls/6024/reviews"] = [];
 	f.agents[remote] = [agent("dev-6017-coordinate")];
 	assert.deepEqual(f.next().sessions, []);
@@ -1144,10 +1520,16 @@ function cliFixture(t) {
 	const f = fixture(t);
 	const bin = (name, body) =>
 		writeFileSync(join(f.dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
-	bin(
-		"orca",
-		`printf '%s' '{"ok":true,"result":{"agents":[],"truncated":false}}'`,
-	);
+	f.publishOrca = () =>
+		bin(
+			"orca",
+			`case "$1 $2" in
+  "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
+  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.openAgents("local"), truncated: false } })}' ;;
+  *) exit 2 ;;
+esac`,
+		);
+	f.publishOrca();
 	bin(
 		"gh",
 		`for arg do last="$arg"; done
@@ -1334,16 +1716,22 @@ test("precheck CLI wakes on each supported PR and pilot transition using the pub
 		assert.equal(result.code, 0, result.stdout);
 		const { events, sessions } = JSON.parse(result.stdout);
 		assert.equal(events[0].type, name);
-		assert.equal(sessions[0].workspace, workspace);
+		if (workspace) assert.equal(sessions[0].workspace, workspace);
+		else {
+			assert.deepEqual(sessions, []);
+			assert.equal(events[0].chat, chatId);
+		}
 		f.now += interval;
 	}
 	const pr = pull(6004, 6001);
 	f.routes[open] = [pr];
 	f.routes["pulls/6004/reviews"] = [];
 	await expectEvent("pr-opened", "review-6004");
+	linkReview(f, 6004);
+	f.publishOrca();
 	pr.head.sha = "b".repeat(40);
 	f.routes[ci(pr.head.sha)] = [];
-	await expectEvent("pr-head", "review-6004");
+	await expectEvent("pr-head");
 	f.routes["issues/6004/comments"] = [comment(8, "BLOCK", pr.head.sha)];
 	await expectEvent("changes-requested", "dev-6001");
 	f.routes["pulls/6004/reviews"] = [review(8, pr.head.sha)];
