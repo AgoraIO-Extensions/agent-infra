@@ -14,42 +14,46 @@ import {
 
 const remote = "10.90.0.129";
 
-test("the current development caps and five-minute thresholds are those in #6017", () => {
+test("development caps match the current table in #6017", () => {
 	assert.deepEqual(limits, {
-		local: { developers: 2, load: 10 },
-		[remote]: { developers: 1, load: 6 },
+		developers: { local: 10, [remote]: 5 },
 	});
 });
 
-test("placement prefers 129 for development and keeps local-only work off it", () => {
+function host(developers, resources = {}) {
+	return { developers, ...resources };
+}
+
+test("placement uses only development caps and ignores load, memory and swap", () => {
 	const dev = { role: "dev" };
+	const resources = {
+		load: Number.POSITIVE_INFINITY,
+		cores: 0,
+		availableBytes: 0,
+		memoryBytes: 0,
+		swapUsed: Number.POSITIVE_INFINITY,
+		swapTotal: 0,
+	};
 	const hosts = {
-		local: { developers: 0, load: 3 },
-		[remote]: { developers: 0, load: 4 },
+		local: host(0, resources),
+		[remote]: host(0, resources),
 	};
 	assert.equal(placement(dev, hosts), remote);
-	assert.equal(placement({ role: "review" }, hosts), "local");
-	assert.equal(placement({ role: "accept", readOnly: true }, hosts), "local");
-	assert.equal(placement({ role: "release" }, hosts), "local");
-	hosts.local.developers = 2;
-	assert.equal(placement(dev, hosts), remote);
-	hosts.local.load = 10;
-	assert.equal(placement(dev, hosts), remote);
-	assert.equal(placement({ role: "review" }, hosts), remote);
-	assert.equal(placement({ role: "accept", readOnly: true }, hosts), remote);
-	for (const role of ["release", "accept", "supervise"]) {
-		assert.equal(placement({ role }, hosts), "queue");
+	hosts[remote].developers = 5;
+	assert.equal(placement(dev, hosts), "local");
+	hosts.local.developers = 10;
+	assert.equal(placement(dev, hosts), "queue");
+
+	for (const role of ["review", "accept"]) {
+		assert.equal(placement({ role }, hosts), "local");
+		assert.equal(placement({ role, readOnly: true }, hosts), "local");
 	}
-	hosts[remote].developers = 1;
-	assert.equal(placement(dev, hosts), "queue");
-	hosts.local = { developers: 1, load: 9.99 };
-	assert.equal(placement(dev, hosts), "local");
-	hosts[remote] = { developers: 0, load: 6 };
-	assert.equal(placement(dev, hosts), "local");
-	delete hosts[remote];
-	assert.equal(placement(dev, hosts), "local");
-	hosts.local.load = null;
-	assert.equal(placement(dev, hosts), "queue");
+});
+
+test("an unreadable host is skipped while the other host remains eligible", () => {
+	assert.equal(placement({ role: "dev" }, { [remote]: host(0) }), remote);
+	assert.equal(placement({ role: "dev" }, { local: host(0) }), "local");
+	assert.equal(placement({ role: "dev" }, {}), "queue");
 });
 
 const start = Date.parse("2026-12-22T15:30:00Z");
@@ -117,7 +121,7 @@ function fixture(t) {
 		calls: [],
 		agents: { local: [], [remote]: [] },
 		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
-		loads: { local: 3, [remote]: 2 },
+		reviewChats: [],
 		routes: {
 			[children]: [],
 			[open]: [],
@@ -126,6 +130,15 @@ function fixture(t) {
 			[ci(sha)]: [],
 		},
 	};
+	// Orca's agent list contains open chats, including those with a done turn.
+	f.openAgents = (host) =>
+		f.agents[host].filter(
+			(row) =>
+				row.kind !== "chat" ||
+				f.reviewChats.some(
+					(c) => c.id === row.orcaSessionId && c.closed === false,
+				),
+		);
 	f.run = (bin, args) => {
 		f.calls.push([bin, ...args]);
 		if (bin === "gh") {
@@ -160,7 +173,7 @@ function fixture(t) {
 			if (!f.agents[host]) throw new Error("PRIVATE");
 			return JSON.stringify({
 				ok: true,
-				result: { truncated: false, agents: f.agents[host] },
+				result: { truncated: false, agents: f.openAgents(host) },
 			});
 		}
 		if (args.slice(0, 3).join(" ") === "bot item list") {
@@ -170,8 +183,6 @@ function fixture(t) {
 			);
 			return JSON.stringify({ ok: true, result: { ...f.reviewer, items } });
 		}
-		if (bin === "sysctl" || bin === "ssh")
-			return `{ 99.99 ${f.loads[bin === "ssh" ? remote : "local"]} 55.55 }\n`;
 		throw new Error("PRIVATE unknown command");
 	};
 	f.next = () => {
@@ -237,9 +248,22 @@ function agent(workspace, state = "working") {
 	};
 }
 
+function fillDevelopers(f, name, count, start = name === remote ? 1000 : 2000) {
+	f.agents[name] = Array.from({ length: count }, (_, i) =>
+		agent(`dev-${start + i}`),
+	);
+}
+
 test("new readiness is edge triggered, reserves slots for the whole batch and retries only queued work across midnight", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(1, false), issue(2, false)];
+	f.agents[remote] = Array.from({ length: 4 }, (_, i) =>
+		agent(`dev-${100 + i}`),
+	);
+	f.agents.local = Array.from({ length: 8 }, (_, i) => agent(`dev-${200 + i}`));
+	for (const agents of Object.values(f.agents)) {
+		agents.push(agent("review-100"), agent("accept-v1.2.3"));
+	}
 	assert.equal(f.next().events.length, 0);
 	f.routes[children] = [issue(1), issue(2), issue(3), issue(4)];
 	const ready = f.next();
@@ -256,8 +280,8 @@ test("new readiness is edge triggered, reserves slots for the whole batch and re
 			["dev-4", "queue"],
 		],
 	);
-	f.agents[remote] = [agent("dev-1")];
-	f.agents.local = [agent("dev-2"), agent("dev-3-coordination")];
+	f.agents[remote].push(agent("dev-1"));
+	f.agents.local.push(agent("dev-2"), agent("dev-3-coordination"));
 	const full = f.next();
 	assert.equal(full.events.length, 0);
 	assert.equal(full.sessions.length, 0);
@@ -268,25 +292,57 @@ test("new readiness is edge triggered, reserves slots for the whole batch and re
 		[["dev-4", "local"]],
 	);
 	assert.equal(f.next().events.length, 0);
-	assert.ok(
-		f.calls.some(
-			(call) =>
-				call.join(" ") ===
-				"ssh -o BatchMode=yes -o ConnectTimeout=10 10.90.0.129 sysctl -n vm.loadavg",
-		),
+});
+
+test("a batch can use five remote and ten local development slots, including rework", (t) => {
+	const f = reviewFixture(t);
+	f.routes["pulls/8/reviews"] = [review(1, sha)];
+	for (let id = 2; id <= 16; id++) f.routes[children].push(issue(id));
+	const result = f.next();
+	assert.equal(result.sessions[0].pr, 8);
+	assert.deepEqual(
+		result.sessions.map((s) => s.placement),
+		[...Array(5).fill(remote), ...Array(10).fill("local"), "queue"],
 	);
 });
 
-test("a load or agent read failure disables 129 without guessing its capacity", (t) => {
+test("an agent list read failure disables 129 without guessing its capacity", (t) => {
 	const f = fixture(t);
 	f.next();
-	f.loads[remote] = "not-a-number";
+	const run = f.run;
+	f.run = (bin, args) => {
+		if (
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === remote
+		)
+			throw new Error("PRIVATE remote agent list unavailable");
+		return run(bin, args);
+	};
 	f.routes[children] = [issue(1)];
 	assert.equal(f.next().sessions[0].placement, "local");
-	delete f.agents[remote];
-	f.loads[remote] = 0;
 	f.routes[children].push(issue(2));
 	assert.equal(f.next().sessions[0].placement, "local");
+	assert.deepEqual(f.next().held, [
+		{ item: remote, reason: "agents-unreadable" },
+	]);
+});
+
+test("coordinate-check reads session lists without resource probes", (t) => {
+	const f = fixture(t);
+	f.next();
+	assert.equal(
+		f.calls.some(
+			([bin, ...args]) =>
+				["sysctl", "vm_stat", "ssh"].includes(bin) ||
+				args.some((arg) =>
+					["vm.loadavg", "vm.swapusage"].some((field) =>
+						String(arg).includes(field),
+					),
+				),
+		),
+		false,
+	);
 });
 
 test("only native #6015 children can become work; dependency, ownership and other projects are respected", (t) => {
@@ -310,7 +366,7 @@ test("only native #6015 children can become work; dependency, ownership and othe
 	const result = f.next();
 	assert.deepEqual(
 		result.sessions.map((s) => [s.workspace, s.placement]),
-		[["dev-2", "local"]],
+		[["dev-2", remote]],
 	);
 	assert.doesNotMatch(JSON.stringify(result), /PRIVATE|6025|9876/);
 	f.routes[children][2].issue_dependencies_summary.blocked_by = 0;
@@ -476,10 +532,10 @@ test("a fork run on the same SHA cannot wake or hold a trusted PR", (t) => {
 
 test("a previously tracked PR that loses trust does not become a missing PR or replay queued work", (t) => {
 	const f = reviewFixture(t);
-	f.loads = { local: 10, [remote]: 6 };
+	fillDevelopers(f, remote, 5);
+	fillDevelopers(f, "local", 10);
 	f.routes["pulls/8/reviews"] = [review(1, sha)];
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 1;
 	f.routes[open][0].author_association = "NONE";
 	const facts = readGitHubRound(f);
 	assert.deepEqual(facts.held, []);
@@ -643,10 +699,10 @@ test("the latest verdict on the same head wins even out of order and cancels que
 	const comments = f.routes["issues/8/comments"];
 	comments.push(comment(3, "PASS"), comment(2, "BLOCK"));
 	assert.deepEqual(f.next().events, []);
-	f.loads = { local: 10, [remote]: 6 };
+	fillDevelopers(f, remote, 5);
+	fillDevelopers(f, "local", 10);
 	comments.push(comment(4, "BLOCK"));
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 1;
 	comments.unshift({
 		...comment(5, "PASS"),
 		created_at: comment(4).created_at,
@@ -757,17 +813,18 @@ function linkReview(f, number, id = chatId) {
 		description: "PRIVATE",
 	};
 	f.reviewer.items.push(item);
+	f.reviewChats.push({ id, closed: false });
 	f.agents.local.push({
 		...agent(name, "done"),
 		repo: undefined,
 		kind: "chat",
-		agent: "kiro",
+		agent: "dsh",
 		orcaSessionId: id,
 	});
 	return item;
 }
 
-test("a linked bot chat owns the PR between turns and gets a new head once, without another session", (t) => {
+test("an open dsh chat with a done turn keeps its PR across a GitHub BLOCK and a new head", (t) => {
 	const f = openReviews(t, 8);
 	const [pr] = f.routes[open];
 	linkReview(f, 8);
@@ -782,13 +839,18 @@ test("a linked bot chat owns the PR between turns and gets a new head once, with
 	);
 	f.routes[ci(sha)] = [workflow(1)];
 	assert.deepEqual(f.next().events, []);
+	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
 	pr.head.sha = "b".repeat(40);
 	f.routes[ci(pr.head.sha)] = [];
 	const updated = f.next();
 	assert.deepEqual(updated.sessions, []);
 	assert.deepEqual(
-		updated.events.map((e) => [e.type, e.pr, e.head, e.bot, e.chat]),
-		[["pr-head", 8, pr.head.sha, "独立评审", chatId]],
+		updated.events.map((e) => [e.type, e.issue, e.pr, e.head, e.bot, e.chat]),
+		[["pr-head", 1, 8, pr.head.sha, "独立评审", chatId]],
 	);
 	assert.doesNotMatch(JSON.stringify(updated), /PRIVATE/);
 	assert.deepEqual(f.next().events, []);
@@ -801,6 +863,53 @@ test("a linked bot chat owns the PR between turns and gets a new head once, with
 		f.next().events.map((e) => [e.head, e.chat]),
 		[[pr.head.sha, chatId]],
 	);
+});
+
+test("a chat first seen during BLOCK remains reserved when its link disappears at the next head", (t) => {
+	const f = openReviews(t, 8);
+	const [pr] = f.routes[open];
+	pr.labels = [{ name: "agent:kiro" }];
+	const item = linkReview(f, 8);
+	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	pr.head.sha = "b".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	f.reviewer.items = [];
+	const missing = f.next();
+	assert.deepEqual(missing.sessions, []);
+	assert.deepEqual(missing.held, [
+		{ item: "pr:8", issue: 1, reason: "review-chat-missing" },
+	]);
+	f.reviewer.items = [item];
+	assert.deepEqual(
+		f.next().events.map((e) => [e.type, e.head, e.chat]),
+		[["pr-head", pr.head.sha, chatId]],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("a review source failure cannot suppress GitHub rework or assign dsh to review its own PR", (t) => {
+	const f = openReviews(t, 8, 9);
+	f.routes["issues/8/comments"] = [comment(1, "BLOCK")];
+	f.routes[open][1].labels = [{ name: "agent:dsh" }];
+	linkReview(f, 9);
+	const local = f.agents.local;
+	delete f.agents.local;
+	const rework = f.next();
+	assert.deepEqual(
+		rework.sessions.map((s) => [s.workspace, s.placement]),
+		[["dev-1", remote]],
+	);
+	f.agents.local = local;
+	const conflict = f.next();
+	assert.deepEqual(conflict.held, [
+		{ item: "pr:9", issue: 2, reason: "review-chat-conflict" },
+	]);
+	assert.deepEqual(conflict.sessions, []);
+	assert.deepEqual(conflict.events, []);
 });
 
 test("only a unique open review item can route a new head; bad records hold that PR until recovery", (t) => {
@@ -830,13 +939,23 @@ test("only a unique open review item can route a new head; bad records hold that
 	expectHold("conflict", item, item);
 	for (const patch of [
 		{ owner: { ...item.owner, botId: "other" } },
+		{ owner: { ...item.owner, name: "独立评审助手" } },
+		{ assignee: { ...item.assignee, name: "独立评审助手" } },
 		{ links: [{ ...link, ref: "other/agent-infra#8" }] },
+		{ links: [{ ...link, pr: { ...link.pr, ref: "other/agent-infra#8" } }] },
 		{ links: [{ ...link, pr: { ...link.pr, number: 80 } }] },
 		{ chat: { ...item.chat, kind: "home" } },
 		{ chat: { ...item.chat, id: "20000000-0000-4000-8000-000000000008" } },
 	])
 		expectHold("conflict", { ...item, ...patch });
 	expectHold("unreadable", { ...item, status: "unknown" });
+	const [chat] = f.reviewChats;
+	chat.closed = true;
+	expectHold("missing", item);
+	chat.closed = false;
+	f.agents.local[0].agent = "codex";
+	expectHold("missing", item);
+	f.agents.local[0].agent = "dsh";
 	f.agents.local[0].workspace = "独立评审助手";
 	expectHold("missing", item);
 	f.agents.local[0].workspace = "独立评审";
@@ -887,6 +1006,7 @@ test("one chat cannot own two PRs or compete with a live legacy reviewer", (t) =
 	linkReview(f, 8);
 	linkReview(f, 9);
 	f.agents.local.pop();
+	f.reviewChats.pop();
 	const shared = f.next();
 	assert.deepEqual(
 		shared.held.map((h) => h.item),
@@ -905,16 +1025,15 @@ test("one chat cannot own two PRs or compete with a live legacy reviewer", (t) =
 	assert.deepEqual(legacy.sessions, []);
 });
 
-test("a closed first record disappearing cannot authorize a replacement, even after a queue clears", (t) => {
+test("a closed first record disappearing cannot authorize a replacement after a deferred handoff", (t) => {
 	const f = openReviews(t, 8);
-	f.loads.local = 90;
-	f.loads[remote] = 90;
-	assert.equal(f.next().sessions[0].placement, "queue");
+	f.agents[remote] = [agent("dev-1")];
+	assert.deepEqual(f.next().sessions, []);
 	const item = linkReview(f, 8);
 	item.closedAt = start;
 	item.status = "done";
 	assert.equal(f.next().held[0].reason, "review-chat-closed");
-	f.loads.local = 1;
+	f.agents[remote] = [];
 	f.reviewer.items = [];
 	const missing = f.next();
 	assert.deepEqual(missing.sessions, []);
@@ -972,7 +1091,7 @@ test("opening, updating, requesting changes and reviewing again use the current 
 	);
 	assert.deepEqual(
 		opened.sessions.map((s) => [s.workspace, s.agent, s.head, s.placement]),
-		[["review-6024", "kiro", sha, "local"]],
+		[["review-6024", "dsh", sha, "local"]],
 	);
 	linkReview(f, 6024);
 	assert.equal(f.next().events.length, 0);
@@ -1006,15 +1125,20 @@ test("opening, updating, requesting changes and reviewing again use the current 
 		[["review-updated", chatId]],
 	);
 	assert.deepEqual(resumed.sessions, []);
-	f.routes[children].push(issue(6021));
+	f.routes[children].push(issue(6021), issue(6022));
 	f.routes[open].push({
 		...pull(6026, 6021),
 		labels: [{ name: "agent:kiro" }],
 	});
 	f.routes["pulls/6026/reviews"] = [];
+	f.routes[open].push({ ...pull(6027, 6022), labels: [{ name: "agent:dsh" }] });
+	f.routes["pulls/6027/reviews"] = [];
 	assert.deepEqual(
-		f.next().sessions.map((s) => [s.workspace, s.agent]),
-		[["review-6026", "codex"]],
+		f.next().sessions.map((s) => [s.workspace, s.agent, s.bot, s.chat]),
+		[
+			["review-6026", "dsh", "独立评审", "new"],
+			["review-6027", "codex", undefined, undefined],
+		],
 	);
 });
 
@@ -1022,7 +1146,7 @@ test("an active owner takes PR and CI changes without another session; hand off 
 	const f = fixture(t);
 	f.next();
 	f.routes[children] = [issue(6017)];
-	f.routes[open] = [{ ...pull(6024, 6017), labels: [{ name: "agent:kiro" }] }];
+	f.routes[open] = [{ ...pull(6024, 6017), labels: [{ name: "agent:dsh" }] }];
 	f.routes["pulls/6024/reviews"] = [];
 	f.agents[remote] = [agent("dev-6017-coordinate")];
 	assert.deepEqual(f.next().sessions, []);
@@ -1079,13 +1203,24 @@ test("a merged PR that loses trust cannot resume a queued release or demand a ta
 	const f = fixture(t);
 	f.routes[children] = [issue(1)];
 	f.next();
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	const pr = merged(8, 1, f.now);
 	f.routes[closed] = [pr];
 	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
-	f.loads.local = 11;
 	assert.equal(f.next().sessions[0].placement, "queue");
+	localUnavailable = false;
 	pr.author_association = "NONE";
-	f.loads.local = 1;
 	delete f.routes.tags;
 	const result = f.next();
 	assert.deepEqual(result.held, []);
@@ -1125,11 +1260,22 @@ test("an open PR is merged once; a queued release is cancelled if deployment is 
 	f.routes[open] = [];
 	f.routes[closed] = [pr];
 	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
-	f.loads.local = 11;
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	const complete = f.next();
 	assert.equal(complete.events[0].type, "pr-merged");
 	assert.equal(complete.sessions[0].placement, "queue");
-	f.loads.local = 3;
+	localUnavailable = false;
 	f.routes[pilot] = [deployment(71)];
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[pilot] = [deployment(71, "completed", "success")];
@@ -1320,15 +1466,13 @@ function cliFixture(t) {
 	f.publishOrca = () =>
 		bin(
 			"orca",
-			`case "$1" in
-  bot) printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
-  agent) printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.agents.local, truncated: false } })}' ;;
+			`case "$1 $2" in
+  "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
+  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.openAgents("local"), truncated: false } })}' ;;
   *) exit 2 ;;
 esac`,
 		);
 	f.publishOrca();
-	bin("sysctl", "printf '{ 40 2 40 }'");
-	bin("ssh", "printf '{ 40 2 40 }'");
 	bin(
 		"gh",
 		`for arg do last="$arg"; done
@@ -1610,11 +1754,22 @@ test("a broken later attempt suspends only its tag, including an older result wa
 	const f = fixture(t);
 	f.routes[children] = [issue(6001)];
 	f.next();
-	f.loads.local = 11;
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	const first = deployment(90, "completed", "success");
 	f.routes[pilot] = [first];
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 1;
+	localUnavailable = false;
 	const damaged = { ...deployment(91), run_attempt: null };
 	const other = {
 		...deployment(92, "completed", "success"),
@@ -1641,9 +1796,20 @@ test("a queue cannot silently switch tags; disappearance or conflicting deployme
 	const pr = merged(6004, 6001);
 	f.routes[closed] = [pr];
 	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
-	f.loads.local = 10;
+	const run = f.run;
+	let localUnavailable = true;
+	f.run = (bin, args) => {
+		if (
+			localUnavailable &&
+			args[0] === "agent" &&
+			args.includes("--environment") &&
+			args[args.indexOf("--environment") + 1] === "local"
+		)
+			throw new Error("PRIVATE local agent list unavailable");
+		return run(bin, args);
+	};
 	assert.equal(f.next().sessions[0].placement, "queue");
-	f.loads.local = 2;
+	localUnavailable = false;
 	f.routes.tags[0].name = "v1.2.4";
 	const changed = f.next();
 	assert.equal(changed.sessions.length, 0);

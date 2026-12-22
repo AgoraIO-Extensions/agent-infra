@@ -79,14 +79,15 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 
 ## 适用性
 
-本仓库的本地开发由人发起的主会话驱动，可派出 `.codex/agents/` 定义的四个 Codex Agent，规则见
-[AGENTS.md](../../AGENTS.md#codex-agents)。巡检为归档、找不到或租约过期且通知积压的主会话开出的接替会话按
-[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 视同由人发起。外部要求后台
-implementer/merger subagent、无人值守修复或自动合并的通用 skill 仍不适用，除非负责人另行确认并更新本仓库 workflow Spec。
+交付协调和上线负责人按 [AGENTS.md「交付方式」](../../AGENTS.md#交付方式) 安排独立的 Orca 会话。授权范围和停用的旧流程见
+[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)。
+下文涉及旧巡检、接替和通知的说明仅供核对既有记录。当前任务按 [deliver 第 3 步](../../.agents/skills/deliver/SKILL.md#3-接手)交接。
 
 ## 共享 PR 等待
 
-主会话和评审 Agent 共用 `scripts/dev-agents/pr-wait.mjs`。先按当前 Issue 认领和工作流核对
+在途 PR 的接续按[工作流 Spec §2.1](../architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)执行。
+下文说明原负责会话如何核对 `scripts/dev-agents/pr-wait.mjs` 的已有记录。脚本的监听与缓存期限不改变工作流的复查时间。
+先按当前 Issue 认领和工作流核对
 PR 的完整 head，选原生 CI 或已经关联到此 PR 的 PR-Agent 运行。已知运行时给完整 run ID 和 attempt。
 新发的评论请求也可按 GitHub 评论 ID 等运行出现。以下为合成示例，从最新 main checkout 执行：
 
@@ -130,9 +131,10 @@ check run ID 和结果均匹配时消除对应通知。确认后返回 `handled`
 收件、活动、时间、相似文字、发布或预览回执并不形成确认。仍在负责的开放 PR 上，缺少结构化凭据的旧检查通知跨等待轮保留；并发发布和确认用同一结果锁核对，
 保留组合通知里的其他事项及连续尝试中未取件的独立结果；唤醒前在收件箱锁内再次检查本轮实际触发的事项仍未处理。主会话实际处理前仍可收到结果通知。不能核实确认或读取失败时如实留待处理。
 
-监督和跨角色接续按 [AGENTS.md](../../AGENTS.md#codex-agents) 复用已经核实的证据。只等待时共用已登记的信号、相关事件或复查期限，
-不从聊天记录、Issue 日志、PR、CI 状态或混合命令反复取数。事件或期限接续只读匹配增量，首次取证、事实变化、
-读取错误的处置和明确的工作流门禁仍正常核实。
+核对共享等待记录时，按事件或复查期限只读匹配的变化。交接证据按
+[AGENTS.md「交付方式」](../../AGENTS.md#交付方式)留在 GitHub。独立评审与合入按
+[工作流 §7.3](../architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review) 和
+[§9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)核实原生结果。
 
 旧回合的 Bash 工具仍可正常首读。已登记并读到排队状态后，Hook 可拦下可确定的独立重复轮询并给出共享入口。
 需要即时取证时显式加 `--method GET`。明确用于轮询的旧独立命令，以及混合命令里的受支持状态投影，
@@ -398,9 +400,9 @@ HEAD。这一步运行的是本地 `main` 里的 hook，所以本地 `main` 至�
 重排条件取决于发送路径；未 resume 的唤醒不记入错误，由之后一轮的 Codex 唤醒一项报给人。排队期间状态变动时，
 会话的 hook 注入当时有效的通知。
 
-主会话之间用 `state.mjs notify` 传话，消息也写成负责会话的本地通知，不直接排进 Codex 线程：key 由发送方、Issue 和可选的
-`--key <话题>` 组成，同 key 的未读通知被新的替换，缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃，因此内容按
-[AGENTS.md「Codex Agents」](../../AGENTS.md#codex-agents)写当前完整状态，不写增量。话题与内容一样经凭证检查才写入本地状态。
+旧流程用 `state.mjs notify` 写入本地通知，当前会话交接只用 [GitHub](../../AGENTS.md#交付方式)。
+旧通知以发送方、Issue 和可选的 `--key <话题>` 为键，同键新通知替换未读旧通知，因此每条记录写完整状态。
+通知缺省 24 小时（`--ttl <小时>`，最长 168）后过期丢弃。话题与内容一样经凭证检查才写入本地状态。
 `notify` 的通知和巡检按 Issue 负责关系发的通知记下它们关于哪些 Issue。`state.mjs own <n> --session <新会话> --force` 换掉负责会话时，原会话
 关于 #n 的未读通知转给新会话：只关于 #n 的从原会话移走，同时关于原会话其他 Issue 的两边都留；新会话自己发给原会话的不转回，留在原会话。
 命令输出的 `moved` 是转过去的条数；转交失败时负责关系照样生效，输出带 `moveError`。
@@ -450,8 +452,8 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `state.mjs inbox [--session <id>]` 列出某会话未读、未过期的通知，在 Codex 会话里省略时取本会话。已经排进 Codex 队列的旧消息
 由用户在 Codex Desktop 处理。
 
-满足[工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证) 的接替条件时，
-巡检先把请求写进 `patrol/takeover-waiting.json` 等 30 分钟。租约过期且通知积压时，原因写「租约过期且有积压通知」。
+旧巡检的接替记录仅供对账（见[适用性](#适用性)）。旧流程先把请求写进 `patrol/takeover-waiting.json` 等 30 分钟。
+租约过期且通知积压时，原因写「租约过期且有积压通知」。
 等待期间按下列规则复查。
 其间有会话按 §5.3 认领了这些 Issue（例如用户刚开的会话执行了 `/deliver #N`），原会话不再算失效，请求随之取消。30 分钟内
 有过 §5.3 认领（交接评论或 Issue 创建）的 Issue 不进请求，认领满 30 分钟后再纳入。写入前巡检重新读取这些 Issue 的认领（不用评论缓存）与本地
@@ -461,16 +463,14 @@ Codex 队列里（只读查询 `$CODEX_HOME/queue_1.sqlite`，不写入）时不
 `patrol.mjs --takeover-done <原会话> <新对话>` 记下；新会话认领这些 Issue 后请求完成，原会话未读的通知在完成的那一轮转给接手这些 Issue 的会话。请求处理期间，这个会话的 PR 与卡点
 发现不转给人。请求移进 `takeover.json` 或对话开出 60 分钟后仍未被接手，或同一 Issue 24 小时内第二次需要接替，转给人一项。
 
-巡检由 Codex Desktop 的 heartbeat 定时任务每 15 分钟运行一次。每人在 Codex Desktop 新开一个专用对话执行 `/deliver setup`，
-按 [Setup](../../.agents/skills/deliver/SETUP.md) 登记 hooks、巡检用的 main checkout 和定时任务。heartbeat 每次是一轮
-模型调用，要求 Desktop 保持打开；`automation_update` 工具登记的定时任务才会生效，直接写 `$CODEX_HOME/automations/` 下的
-文件不会。不用 Codex Desktop 时，用系统定时器（macOS launchd、Linux systemd 用户定时器）每 15 分钟运行同一条命令。
+旧 heartbeat 的登记方式见 [Setup](../../.agents/skills/deliver/SETUP.md)，不重新登记巡检或改用系统定时器。
+机器资源不足时，调度者安排清理 bot 的依据见 [AGENTS.md「交付方式」](../../AGENTS.md#交付方式)。
 
 清理用 `node scripts/dev-agents/cleanup.mjs [--kubeconfig <文件>]`：它扫描 worktree、本地分支与对应 PR 的状态，以及集群中的
 namespace 和 PVC，默认只输出清单。`--apply` 只删除没有未提交改动、3 天内没有切换或提交、对应 PR 已合入（或提交已在
 main 中的 detached checkout）的 worktree，已合入 PR 且提交一致的本地分支，以及目录已不存在的 worktree 记录；未归档、7 天内
 有活动的 Codex 会话最后一个回合的工作目录（等于或位于该 worktree 内）始终保留，因为工作目录不存在时 Codex 启动不了它的 hook。这些安全项
-不逐次等用户确认，可用空间不足 50 GiB 时由巡检执行 `--apply`（见上文全局一项）。namespace 与 PVC 只列出，删除需要人确认，
+不逐次等用户确认。旧巡检在可用空间不足 50 GiB 时执行 `--apply`（见上文全局一项）。namespace 与 PVC 只列出，删除需要人确认，
 生产与预览 namespace 不会出现在清单中。
 
 本地状态（进度、Issue 负责关系、卡点记录）用 `node scripts/dev-agents/state.mjs --help` 查看用法，目录默认

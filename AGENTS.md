@@ -42,51 +42,39 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 ### 交付方式
 
-下文有关派工、通知和本地状态的旧规则与本节冲突时，以本节为准。旧流程在 [#6017] 中退役。
+开发、评审、发布、验收按任务分别开独立的 Orca 会话，完成即关。交付协调只管开发和评审。
+上线负责人协调发布、部署问题和部署后的现场验收。需要改代码或配置时，开 Issue 交给交付协调安排修复。
+各会话只通过 GitHub 的 Issue、PR、评审和运行结果交接。评审与验收各用不同于实现的模型，彼此独立，都不读开发会话。
+在途 PR、返工、异常恢复、送审验证和提交按[工作流 Spec §2.1 五项交付规则](docs/architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)执行。
 
-- 开发、评审、发布、验收分别开独立的 Orca 会话，一个任务一个会话，完成即关。会话之间只通过 GitHub 上的
-  Issue、PR、评审和运行结果交接。评审和验收不读开发会话。
-- 评审和验收都用与实现不同的模型。Codex 实现的 PR 交给不同的 Kiro 会话评审和验收，不派 `reviewer`、`verifier`。
-- 交付协调按任务类型和两台机器的负载选择本机或 `10.90.0.129`，开发优先放在 129。
-  发布、监督和需要使用本机已登录浏览器或桌面会话的验收只在本机进行。容量和阈值以 [#6017] 为准。
-- 远程会话只在自己的 worktree 里提交，不执行 `git push`，不用 `gh`。Git 推送和 GitHub 操作都在本机完成。
-- 其他工作可以并发，前提是不影响正在推进的任务。给这些任务留足本机和 129 的容量，不挤占 CI，不改动它们在用的环境。
-- 本地只跑改动涉及的测试，全量测试交给 CI。预检规则调整见 [#6021](https://github.com/AgoraIO-Extensions/agent-infra/issues/6021)。
-- 用户定下的长期规则要在当轮写进本文件、相关 skill 或 bot 的 `SOUL.md`，不能只通知会话。
-
-[#6017]: https://github.com/AgoraIO-Extensions/agent-infra/issues/6017
-
-### 过渡期的派工与协作
-
-主会话按 [deliver](.agents/skills/deliver/SKILL.md) 推进一个 Issue 或一张地图，派出
-`.codex/agents/` 下的四个 Agent，边界见
-[ADR-0059](docs/adr/0059-repository-codex-agents-guarded-by-hooks.md)：
-
-| Agent | 何时派出 |
+| 会话 | 职责 |
 | --- | --- |
-| `implementer` | 主 Issue 符合[工作流 Spec §5.1](docs/architecture/SPEC-ai-native-development-workflow.md#51-issue-创建与确认)，需要实现改动并开 PR |
-| `reviewer` | PR 已开出，需要处理 PR-Agent 讨论、独立评审并按[工作流 Spec §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入 |
-| `releaser` | agent-infra 预览部署或紧急修复发版；负责私有 helm 仓库 PR |
-| `verifier` | 需要在真实环境按现场 AC 取证：Daily 验收会话本次选中的 AC，或未关闭的现场 Issue（交付物是现场操作，或为下游取证而保持开放） |
+| `dev-<Issue>` | 交付协调为每张开发票开独立 worktree 和 Codex 会话，实现、验证、开非 Draft PR，处理 CI 和返工。 |
+| 独立评审 | 交付协调把评审派给「独立评审」bot，它的智能体与实现不同。每个 PR 一个新聊天，模型冲突时按 [#6017 第 2 条](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)改派。按 [CODING_STANDARDS.md](CODING_STANDARDS.md) 独立评审，按[工作流 §9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。 |
+| `release-<tag>` | 上线负责人为每次部署单开 Codex 发布会话，负责部署写操作和私有 Helm 仓库的 PR。[HCI 供应方部署](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)另有分工。 |
+| `accept-<tag>` | 部署成功后由上线负责人另开验收会话，默认用 Kiro，按[工作流 §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)取证。只在指定环境运行 `status`、`verify` 和业务 `accept`，集群只读。 |
 
-- 本平台的部署写操作由发布 Agent 执行。验收 Agent 可运行 `status`、`verify`、限定环境的业务 `accept`，集群只读。
-  HCI 部署职责见[工程 Spec §21.2.2](docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#2122-agents-anywhere-供应方部署)。
-- 现场 AC 随 Issue 关闭后由 Daily 验收会话验证，规则见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-- 派单显式传 `agent_type` 和 `fork_turns: "none"`。普通派单只写 Issue 或 PR 链接和要执行的 skill，Daily 等 p1 部署也写在等的 Issue。
-  指定验收另写本轮 AC 编号和环境，Daily 派现场验收时同时附预留编号。紧急修复的派单独立于 Issue：给发布 Agent，写明要交付的修复及生产故障或安全问题。
-- 同一个 Issue 同一时间只由一个主会话负责；跨会话的结论写进 Issue 评论。
-- 主会话的监督和跨角色接续复用已经核实的同一事实，交回时带证据和等待条件。纯等待使用已有共享信号、相关事件或明确复查期限，
-  不通过反复读取聊天、Issue 日志、PR、CI 或混合命令绕过等待。通知或到期接续只读取匹配增量；首次核实、事实变化、读取异常、
-  明确门禁以及工作流 §7.3、§9 的原生核实与独立评审照常执行。当前负责主会话处理原生 PR 运行结果后，按
-  [共享 PR 等待](docs/agents/development-harness.md#共享-pr-等待)明确确认该事实。
-- 要其他会话做事，用 `node scripts/dev-agents/state.mjs notify <issue> <内容> --from <本会话 ID>` 交给该 Issue
-  的负责会话，不用 Codex 的会话间消息工具，也不等用户授权。只是让对方知道的事实写进该 Issue 的评论，不发通知。内容写当前
-  完整状态，不写增量：同一发送方关于同一 Issue 只保留最新一条未读通知，同一 Issue 上的不同事情用 `--key <话题>` 区分；
-  通知缺省 24 小时过期。
-- 不同 Issue 的会话可以改同一个文件：各自在独立 worktree 从最新 main 开发，冲突由后合入方 `git merge origin/main` 解决。
-  会话之间不申请、授予或等待文件写窗口。
-- 进度、Issue 负责关系和卡点记录写进本地状态（`node scripts/dev-agents/state.mjs --help`）；compact 后的任务卡来自这里，巡检通知也按负责关系送到主会话。卡点的登记与排查按 [deliver](.agents/skills/deliver/SKILL.md#5-卡住)。
-- 评审规则见 [CODING_STANDARDS.md](CODING_STANDARDS.md)；hook 登记见[开发 Harness](docs/agents/development-harness.md#codex-hooks)。
+- 手动推进见 [deliver](.agents/skills/deliver/SKILL.md)。不派旧的仓库子 Agent，不给已停用的 bot 派任务。
+  评审和验收不改实现、不推分支、不做部署写操作。Codex 的权限检查见[开发 Harness](docs/agents/development-harness.md#codex-hooks)。
+- 按任务类型和两机运行中的开发会话数选择位置。开发优先放 129，评审和只读验收优先放本机。
+  发布、监督及使用本机已登录浏览器或桌面的验收只放本机。计数与资源冲突时的让步见
+  [#6017 第 5、7 条](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)，让步由交付协调执行。
+  [#6040](https://github.com/AgoraIO-Extensions/agent-infra/issues/6040) 的脚本改动合入 main 前，开发会话上限和排队以 #6017 第 7 条的表为准，
+  合入后以 [`coordinate-check.mjs` 的 `limits` 和 `placement`](scripts/dev-agents/coordinate-check.mjs)为准。
+- 机器资源巡检只告警，不限制开会话。调度者协调清理 bot 的职责和清理后的安排见
+  [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
+- 远程派单只写 Issue、PR、分支和提交，不传本机路径或凭据。远程会话只在自己的 worktree 提交，不 push、不用 `gh`。
+  交付协调在本机取回提交。Git 推送和 GitHub 操作都在本机完成。
+- 并行任务各从最新 `origin/main` 开独立 worktree，不叠加在途分支。同一文件可以并行修改，后合入方用
+  `git merge origin/main` 解决冲突并复验。给在途任务留足两机和 CI 容量，不动它们的环境。共享仓库不用 `git stash`。
+- 同票获准并行时，按 Issue 记录的分工给 `dev-<Issue>` 加工作区后缀，每个 PR 分别评审。
+  保留在途 PR 的作者和 Issue 认领。独立认领按[工作流 §5.3](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)处理。
+  对应 PR 合入或验收结束后，先确认任务工作区干净且没有未推送的提交，再清理。
+- 监督者只报告异常，信号阈值、去重和推送上限见 [`supervise.mjs` 的 `limits`](scripts/dev-agents/supervise.mjs)。
+  交付协调、机器资源巡检、监督者、每日上线和上线周报的运行时间以 Orca 中各自的 automation 定义为准。
+  每日上线的版本选择和故障处理见 [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
+- 本地只跑改动涉及的测试，全量测试交给 CI。按[本地验证](#本地验证)核对预检结果。
+- 用户定下的长期规则当轮写入对应的权威文档、脚本或配置。相关 skill 和 bot 的 `SOUL.md` 写职责和指针。
 
 ### 何时停下来问人
 
@@ -94,8 +82,10 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 - 不可逆操作需要用户确认：删除带 PVC 的资源、生产或预览 namespace、数据库数据。
 - 只有用户本人能做的身份动作：需要用户手机或本人到场的 MFA、扫码和当面确认。
-- 需要改试点切片范围的决定。切片内的 AC 取舍和其他未知不是等人的理由：可以按 deliver 第 5 步问用户，但必须写推荐答案和
-  答复期限（缺省 24 小时），到期没有答复就按推荐执行，并写进该 Issue 正文的「已定 / 不做」。
+- 要增加 [M1 PRD](docs/prd/PRD-agent-platform-M1.md) 之外的能力，必须先问用户，不能按超时同意处理。
+  上线负责人只能在 M1 PRD 内删减或延后试点范围。把决定发给用户后，24 小时内没有反对即生效，用户随时可以推翻。
+  生效范围见 [#6015「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6015)。
+  切片内的 AC 取舍和其他未知不阻塞工作，按下文的答复期限规则给出推荐方案。
 - 外部方的交付或回复，例如其他团队的接口、材料或权限。Codex 服务端拒绝（例如安全策略 403、请求被拦截）不是外部方，
   不登记人工事项：记在本地状态，继续其他可执行的工作。
 
@@ -103,11 +93,11 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 信息里能在这些会话中查到的部分（用户 2026-12-13 决定，#5578）。工具中出现凭据时，只在普通本地状态记脱敏事件和必要的原路径引用，
 无需登记人工事项。普通状态、通知和共享证据禁止写入凭据值、含密截图和用户会话正文。
 
-属于其中一种时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项，由巡检推送给用户；只在自己的对话里问，
-用户收不到。人工事项的写法、外部依赖与答复期限按 [ADR-0064](docs/adr/0064-human-asks-are-written-for-the-user.md)：外部方的依赖先问用户
-是否保留，用户保留后才登记外部方事项。用户在对话里做的决定，当轮写进该 Issue 正文的「已定 / 不做」一节。已关闭 Issue 上现场 AC 的人工步骤不是卡点，不登记人工事项，由 Daily 验收会话每天汇总给用户。
-不属于时自己继续：问之前先查过仓库文档、Issue 与 PR、用户级共享信息和本地状态；
-自己选的方案带来的审批、证明或改造条件撤回，沿原路继续；评审第 2 轮仍不通过由主会话决定，见 deliver 第 4 步。
+确需等人时，按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)登记人工事项。
+旧巡检停用期间，登记不代表用户已收到通知。人工事项的写法、外部依赖与一般答复期限按
+[ADR-0064](docs/adr/0064-human-asks-are-written-for-the-user.md)执行。用户在对话里做的决定，当轮写进对应 Issue 正文的「已定 / 不做」。
+已关闭 Issue 的现场 AC 需要人工参与时按[工作流 §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)汇总，不登记卡点。
+问之前先查仓库文档、Issue 与 PR、用户级共享信息和本地状态。自行引入的审批、证明或改造条件撤回，沿原路继续。
 
 主会话及其派出的 Agent 不以用户名义联系任何人：不给他人发企微、邮件或即时消息，不在 Jira 等外部工单里向他人提问或催办。
 需要外部方时按 [deliver 第 5 步](.agents/skills/deliver/SKILL.md#5-卡住)先问用户是否保留这个依赖，保留后再登记外部方人工事项，

@@ -17,44 +17,46 @@ const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
 const remote = "10.90.0.129";
 const env = process.env;
+const reviewBot = "独立评审";
+const reviewAgent = "dsh";
+const pullAgents = ["codex", "kiro", reviewAgent];
 export const limits = {
-	local: { developers: 2, load: 10 },
-	[remote]: { developers: 1, load: 6 },
+	developers: { local: 10, [remote]: 5 },
 };
 
+const positive = (n) => Number.isSafeInteger(n) && n > 0;
+const nonnegative = (n) => Number.isSafeInteger(n) && n >= 0;
+
+// A session slot never grants permission to run concurrent heavy jobs.
+// The coordinator serializes multi-process tests and builds on each host.
 export function placement(task, hosts) {
 	const order =
 		task.role === "dev"
 			? [remote, "local"]
-			: task.role === "review" || (task.role === "accept" && task.readOnly)
+			: task.role === "review" ||
+					(task.role === "accept" && task.readOnly === true)
 				? ["local", remote]
 				: ["local"];
 	for (const name of order) {
 		const host = hosts[name];
-		if (
-			!Number.isFinite(host?.load) ||
-			host.load < 0 ||
-			host.load >= limits[name].load
-		)
-			continue;
+		if (!host) continue;
 		if (
 			task.role !== "dev" ||
-			(Number.isSafeInteger(host.developers) &&
-				host.developers >= 0 &&
-				host.developers < limits[name].developers)
+			(nonnegative(host.developers) &&
+				host.developers < limits.developers[name])
 		)
 			return name;
 	}
 	return "queue";
 }
 
-function execute(bin, args) {
+function execute(bin, args, maxBuffer = 32 * 1024 * 1024) {
 	return execFileSync(bin, args, {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
 		timeout: 20000,
 		killSignal: "SIGKILL",
-		maxBuffer: 32 * 1024 * 1024,
+		maxBuffer,
 	});
 }
 
@@ -92,7 +94,6 @@ function transaction(dir, fn) {
 	}
 }
 
-const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const sha = (s) => typeof s === "string" && /^[0-9a-f]{40}$/.test(s);
 const version = (s) =>
 	typeof s === "string" &&
@@ -242,7 +243,7 @@ function verifyPull(row, prior) {
 		positive(row.issue) &&
 			sha(row.head) &&
 			typeof row.draft === "boolean" &&
-			["kiro", "codex"].includes(row.agent),
+			pullAgents.includes(row.agent),
 	);
 	if (prior)
 		conflict(
@@ -467,7 +468,7 @@ function pullFacts(get, pr, issue) {
 			sha(head) &&
 			typeof draft === "boolean" &&
 			agents.length === 1 &&
-			["codex", "kiro"].includes(agents[0]),
+			pullAgents.includes(agents[0]),
 	);
 	const base = {
 		number,
@@ -724,13 +725,12 @@ const cli =
 		: process.platform === "linux"
 			? "orca-ide"
 			: "orca");
-const reviewBot = "独立评审";
 
 function machines(run, held, previous) {
 	const hosts = {};
 	const workspaces = {};
 	let chats;
-	for (const name of Object.keys(limits)) {
+	for (const name of Object.keys(limits.developers)) {
 		let developers = 0;
 		const active = new Map();
 		try {
@@ -761,7 +761,8 @@ function machines(run, held, previous) {
 				active.set(row.orcaSessionId, workspace);
 			}
 			check(!result.truncated);
-			// "done" describes the last turn, not the lifetime of the chat.
+			// agent list includes open chats even when their last turn is done.
+			// Avoid bot chats, which also returns message excerpts.
 			if (name === "local")
 				chats = result.agents
 					.filter(
@@ -769,7 +770,7 @@ function machines(run, held, previous) {
 							row.hostId === "local" &&
 							row.workspace === reviewBot &&
 							row.kind === "chat" &&
-							row.agent === "kiro",
+							row.agent === reviewAgent,
 					)
 					.map((row) => row.orcaSessionId);
 			workspaces[name] = [...active.values()];
@@ -781,32 +782,7 @@ function machines(run, held, previous) {
 			];
 			continue;
 		}
-		try {
-			const args = ["sysctl", "-n", "vm.loadavg"];
-			const raw =
-				name === "local"
-					? run("sysctl", args.slice(1))
-					: run("ssh", [
-							"-o",
-							"BatchMode=yes",
-							"-o",
-							"ConnectTimeout=10",
-							name,
-							...args,
-						]);
-			const values = raw
-				.trim()
-				.replace(/^\{\s*|\s*\}$/g, "")
-				.split(/\s+/)
-				.map(Number);
-			check(
-				values.length === 3 &&
-					values.every((v) => Number.isFinite(v) && v >= 0),
-			);
-			hosts[name] = { developers, load: values[1] };
-		} catch {
-			held.push({ item: name, reason: "load-unreadable" });
-		}
+		hosts[name] = { developers };
 	}
 	return {
 		hosts,
@@ -885,14 +861,12 @@ function reviewBindings(active, run, chats, owners, previous) {
 	const bindings = new Map();
 	const byChat = new Map();
 	for (const row of active) {
-		if (row.draft || row.changes.length) continue;
+		if (row.draft) continue;
 		const prior = previous?.pulls[row.number];
 		const reserved = prior?.reviewChat || prior?.reviewReserved;
-		if (row.agent !== "codex" && !reserved) continue;
 		const binding = {};
 		bindings.set(row.number, binding);
 		try {
-			conflict(row.agent === "codex");
 			check(chats);
 			const url = `https://github.com/AgoraIO-Extensions/agent-infra/pull/${row.number}`;
 			const result = reviewItems(run, url);
@@ -908,6 +882,7 @@ function reviewBindings(active, run, chats, owners, previous) {
 				continue;
 			}
 			binding.observed = true;
+			conflict(row.agent !== reviewAgent);
 			const id = reviewChat(result, row.number, url, chats, prior);
 			const other = byChat.get(id);
 			if (other) other.reason = "review-chat-conflict";
@@ -1067,9 +1042,9 @@ function planOpenPull(row, prior, owners, propose, events) {
 		: {
 				role: "review",
 				workspace: review,
-				...(row.agent === "kiro"
+				...(row.agent === reviewAgent
 					? { agent: "codex" }
-					: { agent: "kiro", bot: reviewBot, chat: "new" }),
+					: { agent: reviewAgent, bot: reviewBot, chat: "new" }),
 			};
 	if (owners.has(dev) || owners.has(review)) {
 		// A developer may still be finishing when the PR opens. Defer only
@@ -1145,9 +1120,12 @@ function decide(facts, previous, run) {
 	for (const row of [...Object.values(facts.pulls), ...pending]) {
 		const prior = previous?.pulls[row.number];
 		const binding = bindings.get(row.number);
+		// Record a chat first seen during BLOCK, but only GitHub decides rework.
+		const rework = row.changes?.length;
+		const reviewError = !rework && binding?.reason;
 		if (
-			binding?.reason ||
-			(row.changes?.length &&
+			reviewError ||
+			(rework &&
 				active.some(
 					(p) => p !== row && p.issue === row.issue && p.changes.length,
 				))
@@ -1159,7 +1137,7 @@ function decide(facts, previous, run) {
 			held.push({
 				item: `pr:${row.number}`,
 				issue: row.issue,
-				reason: binding?.reason ?? "conflict",
+				reason: reviewError || "conflict",
 			});
 			continue;
 		}
@@ -1167,8 +1145,8 @@ function decide(facts, previous, run) {
 			...row,
 			queued: false,
 			waitTag: false,
-			reviewChat: binding?.id ?? prior?.reviewChat,
-			reviewReserved: prior?.reviewReserved,
+			reviewChat: (!binding?.reason && binding?.id) || prior?.reviewChat,
+			reviewReserved: prior?.reviewReserved || binding?.observed,
 		};
 		next.pulls[row.number] = current;
 		if (row.state === "merged")
