@@ -40,6 +40,24 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 ## Codex Agents
 
+### 交付方式
+
+下文有关派工、通知和本地状态的旧规则与本节冲突时，以本节为准。旧流程在 [#6017] 中退役。
+
+- 开发、评审、发布、验收分别开独立的 Orca 会话，一个任务一个会话，完成即关。会话之间只通过 GitHub 上的
+  Issue、PR、评审和运行结果交接。评审和验收不读开发会话。
+- 评审和验收都用与实现不同的模型。Codex 实现的 PR 交给不同的 Kiro 会话评审和验收，不派 `reviewer`、`verifier`。
+- 交付协调按任务类型和两台机器的负载选择本机或 `10.90.0.129`，开发优先放在 129。
+  发布、监督和需要使用本机已登录浏览器或桌面会话的验收只在本机进行。容量和阈值以 [#6017] 为准。
+- 远程会话只在自己的 worktree 里提交，不执行 `git push`，不用 `gh`。Git 推送和 GitHub 操作都在本机完成。
+- 其他工作可以并发，前提是不影响正在推进的任务。给这些任务留足本机和 129 的容量，不挤占 CI，不改动它们在用的环境。
+- 本地只跑改动涉及的测试，全量测试交给 CI。预检规则调整见 [#6021](https://github.com/AgoraIO-Extensions/agent-infra/issues/6021)。
+- 用户定下的长期规则要在当轮写进本文件、相关 skill 或 bot 的 `SOUL.md`，不能只通知会话。
+
+[#6017]: https://github.com/AgoraIO-Extensions/agent-infra/issues/6017
+
+### 过渡期的派工与协作
+
 主会话按 [deliver](.agents/skills/deliver/SKILL.md) 推进一个 Issue 或一张地图，派出
 `.codex/agents/` 下的四个 Agent，边界见
 [ADR-0059](docs/adr/0059-repository-codex-agents-guarded-by-hooks.md)：
@@ -151,7 +169,7 @@ ADR 只在一项决定同时满足三条时才写：难以逆转、有真实的�
 
 ## 本地验证
 
-提交前运行 `node scripts/dev-preflight.mjs plan`，按 receipt 执行 required 项并记录 skipped 的理由。
+测试范围见[交付方式](#交付方式)。提交前运行 `node scripts/dev-preflight.mjs plan`，按 receipt 执行 required 项并记录 skipped 的理由。
 验证命令、适用范围及本地 Docker 的用途见[开发 Harness](docs/agents/development-harness.md#验证计划)。
 
 ## Local E2E Harness
