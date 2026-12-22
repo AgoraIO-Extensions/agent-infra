@@ -81,6 +81,7 @@ const binding = {
 
 export async function previewCandidateAdoptionFixtureV1(
 	input: {
+		slot?: "p2" | "p3";
 		agentId?: string;
 		userId?: string;
 		configurationRevision?: number;
@@ -95,22 +96,26 @@ export async function previewCandidateAdoptionFixtureV1(
 		>;
 	} = {},
 ) {
+	const slot = input.slot ?? "p2";
+	const namespace = `agent-infra-preview-${slot}`;
 	const image = input.imageDigest ?? fixtureImage;
 	const configurationRevision = input.configurationRevision ?? 8;
 	const runtimeRevision = input.runtimeRevision ?? 7;
 	const claude: ClaudePaseoCandidateBindingV1 = {
 		...binding,
 		...(input.stdioProvider === "claude" && {
-			imageRepository: "registry.example/preview/p2/agent-runtime-claude",
+			imageRepository: `registry.example/preview/${slot}/agent-runtime-claude`,
 		}),
 		target: {
 			...binding.target,
+			slot,
 			imageDigest: image,
 			agentId: input.agentId ?? binding.target.agentId,
 			configurationRevision,
 		},
 		scope: {
 			...binding.scope,
+			namespace,
 			userIds: input.userId ? [input.userId] : binding.scope.userIds,
 			validUntil: input.validUntil ?? binding.scope.validUntil,
 		},
@@ -119,7 +124,7 @@ export async function previewCandidateAdoptionFixtureV1(
 	const provider = input.stdioProvider;
 	const time = input.time ?? now;
 	const target = {
-		slot: "p2",
+		slot,
 		namespaceUid: uid,
 		clusterUid: uid,
 		installationId: uid,
@@ -177,7 +182,7 @@ export async function previewCandidateAdoptionFixtureV1(
 		schemaVersion: 1,
 		target,
 		scope: claude.scope,
-		imageRepository: `registry.example/preview/p2/agent-runtime-${provider}`,
+		imageRepository: `registry.example/preview/${slot}/agent-runtime-${provider}`,
 		validation: adoptTemplateValidationV2({
 			candidate: {
 				...evidence,
@@ -275,7 +280,7 @@ export async function previewCandidateAdoptionFixtureV1(
 	};
 	const receipt: PreviewCandidateAdoptionReceiptV1 = {
 		schemaVersion: 1,
-		slot: "p2",
+		slot,
 		namespace,
 		namespaceUid: uid,
 		installationId: uid,
@@ -313,7 +318,7 @@ export async function previewCandidateAdoptionFixtureV1(
 						info: { status: "deployed" },
 						manifest: "live manifest",
 						config: {
-							previewSlot: { ...wire, slot: "p2", sourceSha: receipt.source },
+							previewSlot: { ...wire, slot, sourceSha: receipt.source },
 							deploymentPreflightResults: "verified archive",
 						},
 					}),
