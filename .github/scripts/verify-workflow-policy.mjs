@@ -937,8 +937,9 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       metaRuns[0]?.run !== "pnpm test:meta -- --test-shard=${{ matrix.shard }}/3" ||
       metaRuns[0]?.env?.PLATFORM_LOCAL_DOCKER_CONTEXT !== "default" ||
       meta?.["timeout-minutes"] > 45 ||
+      meta?.strategy?.["fail-fast"] !== false ||
       !isDeepStrictEqual(metaShards, [1, 2, 3])) {
-    errors.push("CI repository meta tests and image validation must run independently on hosted runners, use the same event source, and report all three shards; meta tests must build and run once per shard");
+    errors.push("CI repository meta tests and image validation must run independently on hosted runners and use the same event source. Meta tests must set fail-fast: false, build and run once per shard, and report all three results");
   }
   const waiver = workflows["ci-waiver.yml"];
   const waiverJob = waiver?.jobs?.rerun;

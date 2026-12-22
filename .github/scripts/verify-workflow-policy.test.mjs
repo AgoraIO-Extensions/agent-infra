@@ -740,6 +740,21 @@ test("CI policy rejects label triggers, dynamic names and weakened guards", asyn
   }
 });
 
+test("CI policy requires all repository meta shards to finish and failures to count", async () => {
+  const source = await actualWorkflows();
+  for (const mutate of [
+    (job) => { delete job.strategy["fail-fast"]; },
+    (job) => { job.strategy["fail-fast"] = true; },
+    (job) => { job.strategy["fail-fast"] = "false"; },
+    (job) => { job["continue-on-error"] = true; },
+    (job) => { job.steps.find((step) => step.run?.startsWith("pnpm test:meta"))["continue-on-error"] = true; },
+  ]) {
+    const workflows = structuredClone(source);
+    mutate(workflows["ci.yml"].jobs["repository-meta"]);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI repository meta")), String(mutate));
+  }
+});
+
 test("CI policy rejects coupled, unpinned, and unreported repository meta tests", async () => {
   for (const mutate of [
     (jobs) => { jobs["repository-meta"].needs.push("ci_heavy"); },
