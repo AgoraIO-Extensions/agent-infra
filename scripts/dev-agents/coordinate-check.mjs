@@ -7,7 +7,10 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { extractPrimaryIssueNumbers } from "../../.github/scripts/pr-gates.mjs";
+import {
+	extractPrimaryIssueNumbers,
+	parseReviewBlock,
+} from "../../.github/scripts/pr-gates.mjs";
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
@@ -196,7 +199,11 @@ function verifyPull(row, prior) {
 	if (row.state === "closed") return;
 	check(
 		row.state === "open" &&
-			row.changes.every(positive) &&
+			row.changes.every(
+				(id) =>
+					positive(id) ||
+					(typeof id === "string" && /^(comment|review):[1-9]\d*$/.test(id)),
+			) &&
 			Array.isArray(row.ci),
 	);
 	const old = prior?.head === row.head ? (prior.ci ?? []) : [];
@@ -309,18 +316,34 @@ function validate(facts, previous, now) {
 	return facts;
 }
 
-function rework(reviews, head) {
+function rework(reviews, comments, head) {
+	// A verdict can be posted as a regular PR comment or a submitted review.
+	// Compare creation times, not pagination order or later prose edits.
+	let latest;
+	function consider(row, source, timestamp) {
+		const block = parseReviewBlock(row.body);
+		if (block?.head !== head) return;
+		if (source === "review") conflict(row.commit_id === head);
+		const at = Date.parse(timestamp);
+		check(positive(row.id) && Number.isFinite(at));
+		if (!latest || at > latest.at || (at === latest.at && row.id > latest.id))
+			latest = { at, id: row.id, source, verdict: block.verdict };
+	}
+	const commentIds = new Set();
+	for (const row of comments) {
+		check(positive(row.id) && typeof row.body === "string");
+		conflict(!commentIds.has(row.id));
+		commentIds.add(row.id);
+		consider(row, "comment", row.created_at);
+	}
 	const decisions = new Map();
 	const seen = new Set();
 	for (const row of reviews) {
 		conflict(!seen.has(row.id));
 		seen.add(row.id);
-		if (
-			row.state === "PENDING" ||
-			row.state === "COMMENTED" ||
-			row.state === "DISMISSED"
-		)
-			continue;
+		if (row.state === "PENDING" || row.state === "DISMISSED") continue;
+		consider(row, "review", row.submitted_at);
+		if (row.state === "COMMENTED") continue;
 		check(
 			["CHANGES_REQUESTED", "APPROVED"].includes(row.state) &&
 				sha(row.commit_id),
@@ -339,10 +362,15 @@ function rework(reviews, head) {
 		)
 			decisions.set(row.user.id, row);
 	}
-	return [...decisions.values()]
+	const changes = [...decisions.values()]
 		.filter((row) => row.state === "CHANGES_REQUESTED")
 		.map((row) => row.id)
 		.sort((a, b) => a - b);
+	// Keep the block distinct from native numeric review IDs. PASS can
+	// supersede a block but never cancels another reviewer's native request.
+	if (latest?.verdict === "BLOCK")
+		changes.push(`${latest.source}:${latest.id}`);
+	return changes;
 }
 
 function pullFacts(get, pr, issue) {
@@ -379,7 +407,11 @@ function pullFacts(get, pr, issue) {
 		};
 	}
 	check(state === "open" && pr.merged_at === null);
-	const changes = rework(get(`pulls/${number}/reviews`), head);
+	const changes = rework(
+		get(`pulls/${number}/reviews`),
+		get(`issues/${number}/comments`),
+		head,
+	);
 	const runs = get(
 		`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}`,
 	);
@@ -505,6 +537,7 @@ function collect(run, now, previous) {
 				issue,
 				reason: [
 					"conflict",
+					"invalid-review-block",
 					"github-unreadable",
 					"github-auth-or-quota",
 				].includes(e.message)
@@ -677,13 +710,14 @@ function machines(run, held, previous) {
 function pullEvent(row, prior) {
 	if (
 		row.changes.length &&
-		(!prior?.changes || row.changes.some((n) => !prior.changes.includes(n)))
+		(row.head !== prior?.head ||
+			row.changes.some((id) => !prior.changes?.includes(id)))
 	)
 		return "changes-requested";
 	if (prior?.state !== "open" || prior.draft) return "pr-opened";
 	if (row.head !== prior.head) return "pr-head";
 	if (row.changes.length) return null;
-	if (prior.changes.length) return "review-updated";
+	if (prior.changes.some(positive)) return "review-updated";
 	if (
 		row.ci.some(({ id, attempt, status, conclusion }, i) => {
 			const old = prior.ci[i];
@@ -788,6 +822,8 @@ function planRelease(row, prior, facts, previous, output, propose) {
 
 function planOpenPull(row, prior, owners, propose) {
 	const type = pullEvent(row, prior);
+	// A superseded block also cancels any queued or deferred rework.
+	if (!type && !row.changes.length && prior?.changes?.length) return;
 	const refs = { issue: row.issue, pr: row.number, head: row.head };
 	const dev = `dev-${row.issue}`;
 	const review = `review-${row.number}`;

@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 const PRIMARY_ISSUE_KEYWORD = /^\s*(?:(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)|refs)\s+#(\d+)\b/gim;
 const PROVENANCE_BLOCK = /<!--\s*agent-provenance:start\s*-->\s*([\s\S]*?)\s*<!--\s*agent-provenance:end\s*-->/g;
 const CLAIM_BLOCK = /<!--\s*agent-claim:start\s*-->\s*([\s\S]*?)\s*<!--\s*agent-claim:end\s*-->/g;
+const REVIEW_BLOCK = /(?:^|\n)[ \t]*<!--\s*agent-review:start\s*-->[ \t]*\r?\n([^\r\n]+\r?\n[^\r\n]+)\r?\n[ \t]*<!--\s*agent-review:end\s*-->\s*$/g;
 const CLAIM_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 function labelNames(labels = []) {
@@ -30,6 +31,19 @@ export function extractAgentSessionId(body) {
   const values = parseKeyValueBlock(body, PROVENANCE_BLOCK);
   const session = values?.["Agent-Session-ID"];
   return typeof session === "string" && session.length > 0 ? session : null;
+}
+
+// Ordinary discussion has no verdict. An attempted but broken footer is ambiguous.
+export function parseReviewBlock(body) {
+  const markers = String(body ?? "").match(/<!--\s*agent-review\b/gi);
+  if (!markers) return null;
+  const values = parseKeyValueBlock(body, REVIEW_BLOCK);
+  if (
+    markers.length !== 2 ||
+    !["BLOCK", "PASS"].includes(values?.Verdict) ||
+    !/^[0-9a-f]{40}$/.test(values?.Head ?? "")
+  ) throw new Error("invalid-review-block");
+  return { verdict: values.Verdict, head: values.Head };
 }
 
 function authorizedClaimAuthor(issue, comment) {

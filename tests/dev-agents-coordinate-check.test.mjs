@@ -118,7 +118,9 @@ function fixture(t) {
 				.at(-1)
 				.replace(api, "")
 				.replace(/[?&]per_page=100(?:&page=1)?$/, "");
-			const data = f.routes[path];
+			const data =
+				f.routes[path] ??
+				(/^issues\/\d+\/comments$/.test(path) ? [] : undefined);
 			if (!Array.isArray(data)) throw new Error("PRIVATE unknown read");
 			const page = path.includes("/runs?")
 				? { total_count: data.length, workflow_runs: data }
@@ -159,6 +161,7 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
 	const paths = f.calls.map((call) => call.at(-1));
 	assert.equal(paths.length, new Set(paths).size);
+	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 2);
 	assert.ok(paths.some((path) => path.includes("deploy-pilot.yml")));
 	for (const [bin, command, ...args] of f.calls) {
 		assert.equal(bin, "gh");
@@ -279,6 +282,160 @@ const review = (id, head, state = "CHANGES_REQUESTED", user = 1) => ({
 	state,
 	body: "PRIVATE",
 	submitted_at: new Date(start + id).toISOString(),
+});
+
+function reviewFixture(t) {
+	const f = fixture(t);
+	f.routes[children] = [issue(1)];
+	f.routes[open] = [pull(8, 1)];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes["issues/8/comments"] = [];
+	f.next();
+	return f;
+}
+
+const comment = (id, verdict, head = sha) => ({
+	id,
+	created_at: new Date(start + id * 1000).toISOString(),
+	body: `PRIVATE\n\n<!-- agent-review:start -->
+Verdict: ${verdict}
+Head: ${head}
+<!-- agent-review:end -->`,
+});
+
+test("a current-head BLOCK in a PR comment proposes rework once, including across a shared round", (t) => {
+	const f = reviewFixture(t);
+	f.routes["issues/8/comments"] = [
+		comment(1, "BLOCK"),
+		comment(2, "PASS", "b".repeat(40)),
+	];
+	const facts = readGitHubRound(f);
+	const reads = f.calls.length;
+	const result = f.next();
+	assert.equal(f.calls.slice(reads).filter(([bin]) => bin === "gh").length, 0);
+	assert.doesNotMatch(JSON.stringify([facts, result]), /PRIVATE|agent-review:/);
+	assert.deepEqual(
+		result.events.map((e) => e.type),
+		["changes-requested"],
+	);
+	assert.deepEqual(
+		result.sessions.map((s) => [s.workspace, s.pr, s.head]),
+		[["dev-1", 8, sha]],
+	);
+	assert.deepEqual(f.next().events, []);
+	const nextHead = "c".repeat(40);
+	f.routes[open][0].head.sha = nextHead;
+	f.routes[ci(nextHead)] = [];
+	f.routes["issues/8/comments"][0] = comment(1, "BLOCK", nextHead);
+	assert.deepEqual(
+		f.next().events.map((e) => [e.type, e.head]),
+		[["changes-requested", nextHead]],
+	);
+});
+
+test("no block, old-head BLOCK and current-head PASS never request rework", (t) => {
+	const f = reviewFixture(t);
+	const comments = f.routes["issues/8/comments"];
+	for (const row of [
+		{ ...comment(1), body: `**BLOCK** Head: ${sha}` },
+		comment(2, "BLOCK", "b".repeat(40)),
+		comment(3, "PASS"),
+	]) {
+		comments.push(row);
+		const result = f.next();
+		assert.deepEqual(result.held, []);
+		assert.deepEqual(result.events, []);
+		assert.deepEqual(result.sessions, []);
+	}
+});
+
+test("the latest verdict on the same head wins even out of order and cancels queued rework", (t) => {
+	const f = reviewFixture(t);
+	const comments = f.routes["issues/8/comments"];
+	comments.push(comment(3, "PASS"), comment(2, "BLOCK"));
+	assert.deepEqual(f.next().events, []);
+	f.loads = { local: 10, [remote]: 6 };
+	comments.push(comment(4, "BLOCK"));
+	assert.equal(f.next().sessions[0].placement, "queue");
+	f.loads.local = 1;
+	comments.unshift({
+		...comment(5, "PASS"),
+		created_at: comment(4).created_at,
+	});
+	assert.deepEqual(f.next().sessions, []);
+	assert.deepEqual(f.next().sessions, []);
+});
+
+test("malformed verdicts hold only the affected PR and recover without replaying other work", (t) => {
+	const f = reviewFixture(t);
+	f.routes[children].push(issue(2));
+	f.routes[open].push(pull(9, 2));
+	f.routes["pulls/9/reviews"] = [];
+	f.routes["issues/9/comments"] = [comment(7, "BLOCK")];
+	const good = comment(1, "BLOCK");
+	for (const [i, body] of [
+		comment(1, "REJECT").body,
+		comment(1, "BLOCK", sha.slice(0, 7)).body,
+		good.body.replace("Verdict: BLOCK", "Verdict: BLOCK\nVerdict: PASS"),
+		good.body.replace("<!-- agent-review:end -->", ""),
+		`${good.body}\n${good.body}`,
+	].entries()) {
+		f.routes["issues/8/comments"] = [{ ...good, body }];
+		const result = f.next();
+		assert.deepEqual(result.held, [
+			{ item: "pr:8", issue: 1, reason: "invalid-review-block" },
+		]);
+		assert.deepEqual(
+			result.sessions.map((s) => s.workspace),
+			i === 0 ? ["dev-2"] : [],
+		);
+		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+	}
+	f.routes["issues/8/comments"] = [good, comment(good.id, "PASS")];
+	assert.deepEqual(f.next().held, [
+		{ item: "pr:8", issue: 1, reason: "conflict" },
+	]);
+	f.routes["issues/8/comments"] = [good];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+});
+
+test("a structured review body also counts and PASS cannot override native CHANGES_REQUESTED", (t) => {
+	const f = reviewFixture(t);
+	const reviews = f.routes["pulls/8/reviews"];
+	reviews.push({
+		...review(1, "b".repeat(40), "COMMENTED"),
+		body: comment(1, "BLOCK").body,
+	});
+	assert.deepEqual(f.next().held, [
+		{ item: "pr:8", issue: 1, reason: "conflict" },
+	]);
+	reviews[0].commit_id = sha;
+	assert.equal(f.next().events[0].type, "changes-requested");
+	f.routes["issues/8/comments"].push(comment(2, "PASS"));
+	assert.deepEqual(f.next().sessions, []);
+	reviews.push(review(2, sha));
+	const native = f.next();
+	assert.deepEqual(
+		native.events.map((e) => e.type),
+		["changes-requested"],
+	);
+	assert.equal(native.sessions[0].workspace, "dev-1");
+});
+
+test("a BLOCK during review is handed to development only after the reviewer leaves", (t) => {
+	const f = reviewFixture(t);
+	f.agents.local = [agent("review-8")];
+	f.routes["issues/8/comments"].push(comment(1, "BLOCK"));
+	assert.deepEqual(f.next().sessions, []);
+	f.agents.local = [];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	assert.deepEqual(f.next().sessions, []);
 });
 
 test("opening, updating, requesting changes and reviewing again use the current head and separate models", (t) => {
@@ -816,6 +973,8 @@ test("precheck CLI wakes on each supported PR and pilot transition using the pub
 	pr.head.sha = "b".repeat(40);
 	f.routes[ci(pr.head.sha)] = [];
 	await expectEvent("pr-head", "review-6004");
+	f.routes["issues/6004/comments"] = [comment(8, "BLOCK", pr.head.sha)];
+	await expectEvent("changes-requested", "dev-6001");
 	f.routes["pulls/6004/reviews"] = [review(8, pr.head.sha)];
 	await expectEvent("changes-requested", "dev-6001");
 	f.routes[open] = [];
