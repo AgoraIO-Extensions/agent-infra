@@ -178,8 +178,9 @@ function fixture(t) {
 		}
 		if (args.slice(0, 3).join(" ") === "bot item list") {
 			const url = args[args.indexOf("--link") + 1];
+			const ref = url.replace("https://github.com/", "").replace("/pull/", "#");
 			const items = f.reviewer.items.filter((item) =>
-				item.links.some((link) => link.pr.url === url),
+				item.links.some((link) => link.kind === "pr" && link.ref === ref),
 			);
 			return JSON.stringify({ ok: true, result: { ...f.reviewer, items } });
 		}
@@ -865,6 +866,40 @@ test("an open dsh chat with a done turn keeps its PR across a GitHub BLOCK and a
 	);
 });
 
+for (const [status, cache] of [
+	["in_progress", "present"],
+	["needs_you", "present"],
+	["waiting", "null"],
+	["in_progress", "null"],
+	["needs_you", "absent"],
+	["planned", "absent"],
+]) {
+	test(`open review item ${status} with ${cache} PR snapshot reuses its chat once per head`, (t) => {
+		const f = openReviews(t, 8);
+		const item = linkReview(f, 8);
+		item.status = status;
+		if (cache === "null") item.links[0].pr = null;
+		if (cache === "absent") delete item.links[0].pr;
+		const opened = f.next();
+		assert.deepEqual(opened.held, []);
+		assert.deepEqual(opened.sessions, []);
+		assert.deepEqual(opened.events, []);
+		const head = "b".repeat(40);
+		f.routes[open][0].head.sha = head;
+		f.routes[ci(head)] = [];
+		const updated = f.next();
+		assert.deepEqual(updated.held, []);
+		assert.deepEqual(updated.sessions, []);
+		assert.deepEqual(
+			updated.events.map((e) => [e.type, e.pr, e.head, e.bot, e.chat]),
+			[["pr-head", 8, head, "独立评审", chatId]],
+		);
+		const repeated = f.next();
+		assert.deepEqual(repeated.events, []);
+		assert.deepEqual(repeated.sessions, []);
+	});
+}
+
 test("a chat first seen during BLOCK remains reserved when its link disappears at the next head", (t) => {
 	const f = openReviews(t, 8);
 	const [pr] = f.routes[open];
@@ -923,6 +958,12 @@ test("only a unique open review item can route a new head; bad records hold that
 	f.routes[open].push(pull(9, 2));
 	f.routes["pulls/9/reviews"] = [];
 	const link = item.links[0];
+	// Inject bad results even when the caller used the correct --link filter.
+	const run = f.run;
+	f.run = (bin, args) =>
+		args[0] === "bot" && args.includes(link.pr.url)
+			? JSON.stringify({ ok: true, result: f.reviewer })
+			: run(bin, args);
 	const unaffected = [];
 	function expectHold(reason, ...items) {
 		f.reviewer.items = items;
@@ -930,25 +971,39 @@ test("only a unique open review item can route a new head; bad records hold that
 		assert.deepEqual(result.held, [
 			{ item: "pr:8", issue: 1, reason: `review-chat-${reason}` },
 		]);
+		assert.equal(
+			result.events.some((e) => e.pr === 8),
+			false,
+		);
 		unaffected.push(...result.sessions.map((s) => s.pr));
 		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
 	}
-	for (const status of ["done", "canceled"])
+	for (const status of ["done", "canceled"]) {
 		expectHold("closed", { ...item, status, closedAt: start });
+		expectHold("closed", { ...item, status, links: [{ ...link, pr: null }] });
+	}
 	expectHold("missing");
 	expectHold("conflict", item, item);
 	for (const patch of [
 		{ owner: { ...item.owner, botId: "other" } },
 		{ owner: { ...item.owner, name: "独立评审助手" } },
 		{ assignee: { ...item.assignee, name: "独立评审助手" } },
+		{ links: [{ ...link, ref: undefined }] },
+		{ links: [{ kind: "pr", pr: null }] },
+		{ links: [{ ...link, ref: `${link.ref}0`, pr: null }] },
+		{ links: [{ ...link, kind: "url" }] },
+		{ links: [link, { ...link, pr: null }] },
 		{ links: [{ ...link, ref: "other/agent-infra#8" }] },
+		{ links: [{ ...link, ref: "other/agent-infra#8", pr: null }] },
 		{ links: [{ ...link, pr: { ...link.pr, ref: "other/agent-infra#8" } }] },
+		{ links: [{ ...link, pr: { ...link.pr, url: `${link.pr.url}0` } }] },
 		{ links: [{ ...link, pr: { ...link.pr, number: 80 } }] },
 		{ chat: { ...item.chat, kind: "home" } },
 		{ chat: { ...item.chat, id: "20000000-0000-4000-8000-000000000008" } },
 	])
 		expectHold("conflict", { ...item, ...patch });
-	expectHold("unreadable", { ...item, status: "unknown" });
+	for (const status of ["unknown", "in-progress", "needs-you"])
+		expectHold("unreadable", { ...item, status });
 	const [chat] = f.reviewChats;
 	chat.closed = true;
 	expectHold("missing", item);
@@ -960,7 +1015,9 @@ test("only a unique open review item can route a new head; bad records hold that
 	expectHold("missing", item);
 	f.agents.local[0].workspace = "独立评审";
 	assert.deepEqual(unaffected, [9]);
-	f.reviewer.items = [item];
+	f.reviewer.items = [
+		{ ...item, status: "needs_you", links: [{ ...link, pr: null }] },
+	];
 	const recovered = f.next();
 	assert.deepEqual(
 		recovered.events.map((e) => [e.pr, e.head, e.chat]),

@@ -885,17 +885,19 @@ function reviewChat(result, number, url, chats, prior) {
 			assignee.botId === result.botId &&
 			assignee.name === reviewBot &&
 			link.ref === ref &&
-			link.pr.ref === ref &&
-			link.pr.url === url &&
-			link.pr.number === number &&
 			chat.kind === "chat" &&
 			(!prior?.reviewChat || prior.reviewChat === chat.id),
 	);
+	// The PR link owns the ref. Orca can omit its cached GitHub snapshot.
+	if (link.pr != null)
+		conflict(
+			link.pr.ref === ref && link.pr.url === url && link.pr.number === number,
+		);
 	if (status === "done" || status === "canceled" || positive(closedAt))
 		throw new Error("closed");
 	check(
 		closedAt === null &&
-			["planned", "in-progress", "waiting", "needs-you"].includes(status) &&
+			["planned", "in_progress", "waiting", "needs_you"].includes(status) &&
 			typeof chat.id === "string" &&
 			/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(chat.id),
 	);
