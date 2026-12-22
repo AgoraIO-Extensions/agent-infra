@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | Draft for Review |
+| 状态 | 已冻结（2026-12-21，留档 tag [`docs-freeze-2026-12-21`](https://github.com/AgoraIO-Extensions/agent-infra/tree/docs-freeze-2026-12-21)）。只在改变 [AGENTS.md](../../AGENTS.md#engineering-baseline) 列出的六类边界时修改；其余小节只作参考，与代码不一致时以代码和主 Issue 的 `AC-N` 为准 |
 | 版本 | v0.2 |
 | 日期 | 2026-09-13 |
 | 适用范围 | Agent 平台 M1、Connection M1 |
@@ -904,8 +904,7 @@ Host 将原请求取消、固定 deadline、本机生命周期及当前确认失
 
 结果按 [§18.5](#185-runtime-安全验收证据) 保存为 `original_admission_check` 证据。实际 wire、
 公开入口与字段编码由实现 primary 在本节约束内固定。实现时序见
-[Runtime HLD §8.5.6](HLD-agent-runtime-M1.md#856-安全验收证据的实现时序)，取舍见
-[ADR-0050](../adr/0050-export-fixed-safety-evidence-without-native-content-or-replay.md)。
+[Runtime HLD §8.5.6](HLD-agent-runtime-M1.md#856-安全验收证据的实现时序)。
 
 #### 9.3.3 原 Turn 控制归档只读 Readiness
 
@@ -3365,7 +3364,7 @@ Browser Capability 复用 Platform Conversation Contract、Session-owned Sandbox
 沿原受保护预览部署和所选槽位的具名材料入口，在登记合成站点前取样。原 writer 在同槽写队列内
 核对现有安装、候选来源和不可变镜像，分开记录部署验证 runner、候选网络放置和获授权操作者
 的实际入口来源。业务 Web/API 入口无此用途。发布、材料审批和登记顺序见
-[工作流 Spec §10.2](SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
+[工作流 Spec §10.5](SPEC-ai-native-development-workflow.md#预览浏览器站点供应顺序)。
 
 各路径在各自有路由的地址族逐次执行固定 `GET /healthz`，仅向所选安装已回读的 Platform HTTPS
 origin 发送，查询串只带本次生成的高熵、短期一次性关联标记。原受保护材料入口将各标记绑定
@@ -6195,8 +6194,7 @@ query_too_large，不能截断后给出部分反馈率。私有 API 的 `evaluat
 [PRD §7.2](../prd/PRD-agent-platform-M1.md#72-多用户隔离) 与验收矩阵“权限与隔离”的现场取证。
 隔离观察与准入核验只在获批的合成验收场景中产生，控制时序诊断对每次正式控制输出固定元数据。
 这些证据只有固定结果，不是业务事实、授权来源或通用原生输出接口，不改变 §10.14 的原生工具准入，
-也不增加执行前屏障。取舍见
-[ADR-0050](../adr/0050-export-fixed-safety-evidence-without-native-content-or-replay.md)，实现时序见
+也不增加执行前屏障。实现时序见
 [Runtime HLD §8.5.6](HLD-agent-runtime-M1.md#856-安全验收证据的实现时序)，验证矩阵见
 [Runtime HLD §11.1](HLD-agent-runtime-M1.md#111-通用-runtime-与-driver-验证)。
 

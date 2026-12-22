@@ -2,6 +2,8 @@
 
 ## 1. 状态与权威
 
+本文已冻结（2026-12-21，留档 tag [`docs-freeze-2026-12-21`](https://github.com/AgoraIO-Extensions/agent-infra/tree/docs-freeze-2026-12-21)），只作参考；与代码不一致时以代码和主 Issue 的 `AC-N` 为准，授权与隔离边界见 [AGENTS.md](../../AGENTS.md#source-of-truth)。
+
 本文定义 Connection M1 的独立 Direct MCP/API GitHub Pilot。产品行为以 [Connection M1 产品需求](../prd/PRD-connection-M1.md) 和 [Agent 平台 M1 产品需求](../prd/PRD-agent-platform-M1.md) 为准；跨系统工程边界以 [M1 工程架构 Spec](SPEC-agent-infra-M1-engineering-architecture.md) 为准。
 
 Connection 是独立系统、独立部署单元、独立数据库和独立授权权威。Agent Platform 通过各 Agent 的 Consumer 使用 Connection，不是其代理、issuer、Grant store、Provider executor 或审计权威。旧 Platform Tool Gateway、delegated assertion 和 Platform policy fence 不属于当前架构。
