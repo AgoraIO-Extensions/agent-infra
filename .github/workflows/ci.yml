@@ -480,6 +480,7 @@ jobs:
     if: ${{ always() && !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && needs.changes.outputs.source == 'true' }}
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         shard: [1, 2, 3]
     timeout-minutes: 45
