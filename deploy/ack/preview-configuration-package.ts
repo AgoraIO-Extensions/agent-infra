@@ -6,14 +6,16 @@ import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
+import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 
 /** The p3 configuration is delivered as an immutable, versioned package. */
 export const previewConfigurationPackageKey = "configuration-package";
 export const previewConfigurationBindingKey = "configuration-binding.json";
 export const previewConfigurationVersionPath = "environments/p3/configuration-version.json";
+export const previewConfigurationArchivePath = "environments/p3/configuration-package.json";
 export const previewConfigurationSourceName = "p3-input-source";
-export const previewConfigurationMarker = "agent-infra.agora.io/preview-input";
+export const previewConfigurationMarker = previewInputInstallationMarker;
 export const previewConfigurationControlNamespace = "agent-infra-preview-control";
 export const previewConfigurationPackageSchemaVersion = 1 as const;
 
@@ -81,7 +83,7 @@ function assertPackageFiles(files: unknown): asserts files is PackageFiles {
 	for (const [path, encoded] of Object.entries(files)) {
 		packagePath(path);
 		if (path.startsWith(".secrets/p3/material/")) assert(path === ".secrets/p3/material/installation.json");
-		assert(path !== previewConfigurationVersionPath);
+		assert(path !== previewConfigurationVersionPath && path !== previewConfigurationArchivePath);
 		const bytes = base64(encoded);
 		size += bytes.length;
 		assert(size <= maxPackageBytes);
@@ -154,6 +156,16 @@ export function decodePreviewConfigurationPackage(encoded: string): { package: P
 export function configurationVersionBytes(value: PreviewConfigurationPackageV1, bytes = encodePreviewConfigurationPackage(value)) {
 	const binding = previewConfigurationPackageBinding(value, bytes);
 	return Buffer.from(JSON.stringify(binding));
+}
+
+export function configurationArchiveBytes(value: PreviewConfigurationPackageV1, bytes = encodePreviewConfigurationPackage(value)) {
+	return Buffer.from(JSON.stringify({ schemaVersion: 1, package: bytes.toString("base64") }));
+}
+
+export function readConfigurationArchive(value: Uint8Array | string) {
+	const parsed = JSON.parse(Buffer.from(value).toString("utf8"));
+	assert(parsed?.schemaVersion === 1 && typeof parsed.package === "string");
+	return decodePreviewConfigurationPackage(parsed.package);
 }
 
 export function readPreviewConfigurationPackageFile(path: string): PreviewConfigurationPackageV1 {
@@ -259,8 +271,19 @@ export function provisionPreviewConfigurationPackage(
 		annotations: { ...(before?.metadata?.annotations ?? {}), [previewConfigurationMarker]: before?.metadata?.annotations?.[previewConfigurationMarker] ?? previewConfigurationSourceName },
 		...(before ? { uid: before.metadata!.uid, resourceVersion: before.metadata!.resourceVersion } : {}),
 	}, data };
-	kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(object));
-	const after = sourceSecret(kube);
+	let after: Secret | undefined;
+	try {
+		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(object));
+	} catch (error) {
+		// A write response is not proof of rejection. Read the same named Secret once
+		// and accept only the exact UID and package bytes.
+		after = sourceSecret(kube);
+		if (after && (!before || after.metadata!.uid === before.metadata!.uid) && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
+			after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey])
+			return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
+		throw error;
+	}
+	after ??= sourceSecret(kube);
 	assert(after && (!before || after.metadata!.uid === before.metadata!.uid) && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
 		after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey]);
 	return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;

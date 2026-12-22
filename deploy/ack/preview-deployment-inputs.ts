@@ -24,9 +24,11 @@ import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import {
 	configurationVersionBytes,
+	configurationArchiveBytes,
 	decodePreviewConfigurationPackage,
 	previewConfigurationBindingKey,
 	previewConfigurationPackageKey,
+	previewConfigurationArchivePath,
 	previewConfigurationVersionPath,
 } from "./preview-configuration-package.ts";
 
@@ -400,6 +402,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			};
 			const read = (path: string) => {
 				if (path === previewConfigurationVersionPath) return metadata;
+				if (path === previewConfigurationArchivePath) return configurationArchiveBytes(decoded.package, decoded.bytes);
 				const encoded = files[path];
 				return encoded === undefined ? undefined : decode(encoded);
 			};
@@ -797,7 +800,10 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 			if (!oidc && !Object.hasOwn(acceptance, "oidc-acceptance.json")) throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 		}
 	}
-	if (data.configurationVersion) read(previewConfigurationVersionPath, true);
+	if (data.configurationVersion) {
+		read(previewConfigurationVersionPath, true);
+		read(previewConfigurationArchivePath, true);
+	}
 	for (const path of paths.required) if (!Object.hasOwn(files, path)) read(path, true);
 	return packedInputs(files, slot, acceptance);
 }
@@ -981,6 +987,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		const metadata = JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"));
 		check(metadata?.schemaVersion === 1 && metadata.slot === slot && metadata.version === bind.configurationVersion &&
 			metadata.sourceSha === bind.commit && metadata.packageSha256 && /^[a-f0-9]{64}$/u.test(metadata.packageSha256));
+		check(Object.hasOwn(files, previewConfigurationArchivePath));
 	}
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);

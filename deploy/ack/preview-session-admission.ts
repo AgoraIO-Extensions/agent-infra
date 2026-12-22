@@ -15,6 +15,7 @@ import { previewReplacementRecord } from "./preview-replacement.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
 import { previewRun } from "./preview-status.ts";
 import { isPreviewSlot, previewNamespace, type PreviewSlot } from "./preview-slot.ts";
+import { encodePreviewConfigurationPackage, readPreviewConfigurationPackageFile } from "./preview-configuration-package.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const chart = join(root, "deploy/ack/chart");
@@ -58,6 +59,7 @@ type Request = {
 	installationId: string;
 	branch: string;
 	prepareAttempt: string;
+	configurationVersion?: string;
 	admission?: "agent";
 };
 type InputDescriptor = {
@@ -82,12 +84,13 @@ function keys(value: Record<string, any>, expected: string[]) {
 function request(input: unknown): Request {
 	const value = record(input);
 	keys(value, ["slot", "executorSha", "sourceSha", "privateSha", "namespaceUid", "installationId", "branch", "prepareAttempt",
-		...(Object.hasOwn(value, "admission") ? ["admission"] : [])]);
+		...(Object.hasOwn(value, "admission") ? ["admission"] : []), ...(Object.hasOwn(value, "configurationVersion") ? ["configurationVersion"] : [])]);
 	assert(Object.values(value).every(field => typeof field === "string") && isPreviewSlot(value.slot) && value.slot !== "p1" &&
 		(value.admission === undefined || (value.admission === "agent" && isAgentAdmissionSlot(value.slot))) &&
 		sha.test(value.executorSha) && sha.test(value.sourceSha) && sha.test(value.privateSha) &&
 		uid.test(value.namespaceUid) && uid.test(value.installationId) &&
-		/^[1-9][0-9]{0,15}\/[1-9][0-9]{0,8}$/u.test(value.prepareAttempt), "SESSION_ECI_INPUT_INVALID");
+		/^[1-9][0-9]{0,15}\/[1-9][0-9]{0,8}$/u.test(value.prepareAttempt) &&
+		(value.configurationVersion === undefined || uid.test(value.configurationVersion)), "SESSION_ECI_INPUT_INVALID");
 	return value as Request;
 }
 
@@ -358,7 +361,7 @@ function sshRemote(value: string) {
 	return remote;
 }
 
-function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command) {
+function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command, env: NodeJS.ProcessEnv) {
 	const git = (directory: string, ...args: string[]) => run("git", ["--no-replace-objects", "-C", directory, ...args]);
 	const main = (remote: string) => {
 		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(git("/", "ls-remote", "--exit-code", remote, "refs/heads/main").trim());
@@ -366,6 +369,40 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		return match[1]!;
 	};
 	const mainSha = main(publicRemote);
+	const packagePath = env.AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE;
+	if (input.slot === "p3") {
+		assert(packagePath, "SESSION_ECI_SOURCE_UNVERIFIED");
+		const inbox = realpathSync(join(userInfo().homedir, ".local/state/agent-infra/private/inbox"));
+		const protectedPackage = inboxFile(inbox, packagePath);
+		const firstBytes = readFileSync(protectedPackage);
+		const packageValue = readPreviewConfigurationPackageFile(protectedPackage);
+		const packageBytes = encodePreviewConfigurationPackage(packageValue);
+		assert(packageValue.sourceSha === input.privateSha && packageValue.installationId === input.installationId &&
+			(!packageValue.namespaceUid || packageValue.namespaceUid === input.namespaceUid) &&
+			(!input.configurationVersion || packageValue.version === input.configurationVersion), "SESSION_ECI_SOURCE_TARGET_MISMATCH");
+		const privateFile = (path: string) => {
+			const encoded = packageValue.files[path];
+			assert(encoded, "SESSION_ECI_SOURCE_UNVERIFIED");
+			return Buffer.from(encoded, "base64").toString("utf8");
+		};
+		const lane = record(JSON.parse(privateFile("environments/p3/lane.json")));
+		const installation = record(JSON.parse(privateFile(".secrets/p3/material/installation.json")));
+		const clusterUid = lane.cluster?.kubeSystemUid;
+		assert(lane.namespace === previewNamespace("p3") && lane.release === "agent-infra" && lane.environment === "p3" &&
+			typeof clusterUid === "string" && uid.test(clusterUid) && installation.schemaVersion === 1 &&
+			installation.namespace === lane.namespace && installation.environment === "p3" && installation.installationId === input.installationId &&
+			(installation.namespaceUid === undefined || installation.namespaceUid === input.namespaceUid), "SESSION_ECI_SOURCE_TARGET_MISMATCH");
+		const overlays = ["values-p3.yaml", "values-generic-chart-p3.yaml", "environments/p3/certificate.json"].map(path => {
+			const document = parseDocument(privateFile(path), { uniqueKeys: true, logLevel: "silent" });
+			assert(!document.errors.length && document.contents, "SESSION_ECI_VALUES_INVALID");
+			return document.toJS();
+		});
+		const verifyPackage = () => {
+			const current = readFileSync(protectedPackage);
+			assert(current.equals(firstBytes) && isDeepStrictEqual(readPreviewConfigurationPackageFile(protectedPackage), packageValue), "SESSION_ECI_SOURCE_UNVERIFIED");
+		};
+		return { clusterUid, overlays, verifyPrivate: verifyPackage, privateSource: hash(packageBytes) };
+	}
 	const readRemote = () => sshRemote(git("/", "config", "--no-includes", "--file",
 		protectedFile(files.gitConfig), "--get-all", "remote.origin.url").trimEnd());
 	const privateRemote = readRemote();
@@ -722,7 +759,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 		assert(configDigest() === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
 		return run("kubectl", ["--kubeconfig", files.kubeconfig, "--request-timeout=30s", ...command], bytes);
 	};
-	const source = approvedSources(input, files, run);
+	const source = approvedSources(input, files, run, env);
 	assert(!plan || plan.privateSource === source.privateSource, "SESSION_ECI_SOURCE_UNVERIFIED");
 	const identity = review(kube, "authentication.k8s.io/v1", "SelfSubjectReview", "selfsubjectreviews");
 	const { username, groups } = identity.userInfo ?? {};

@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   decodePreviewConfigurationPackage,
+  configurationArchiveBytes,
   encodePreviewConfigurationPackage,
   parsePreviewConfigurationPackage,
   previewConfigurationBindingKey,
   previewConfigurationPackageBinding,
   previewConfigurationPackageKey,
+  readConfigurationArchive,
   provisionPreviewConfigurationPackage,
 } from "../deploy/ack/preview-configuration-package.ts";
+import { marker } from "../deploy/ack/preview-input-guards.ts";
 
 const base = () => ({
   schemaVersion: 1,
@@ -32,6 +35,7 @@ test("p3 configuration packages are canonical, versioned and reject unsafe conte
   const parsed = parsePreviewConfigurationPackage(bytes.toString("base64"));
   assert.deepEqual(parsed, value);
   assert.equal(decodePreviewConfigurationPackage(bytes.toString("base64")).binding.packageSha256, previewConfigurationPackageBinding(value, bytes).packageSha256);
+  assert.deepEqual(readConfigurationArchive(configurationArchiveBytes(value, bytes)).package, value);
   for (const [name, change] of [
     ["wrong slot", { slot: "p2" }],
     ["path traversal", { files: { ...value.files, "environments/p3/../p2/lane.json": "eA==" } }],
@@ -62,4 +66,32 @@ test("the protected p3 source is conditionally replaced and a stale version is r
   assert.equal(updated.version, changed.version);
   assert.ok(current.data[previewConfigurationPackageKey]);
   assert.ok(current.data[previewConfigurationBindingKey]);
+});
+
+test("the original installation marker and acceptance fields survive an uncertain CAS write", () => {
+  const value = base();
+  const original = {
+    apiVersion: "v1", kind: "Secret", type: "Opaque",
+    metadata: { name: "p3-input-source", namespace: "agent-infra-preview-control", uid: "11111111-1111-1111-1111-111111111111", resourceVersion: "7", annotations: { [marker]: value.installationId } },
+    data: { "helm-repository": "old", "helm-deploy-key": "old", "known-hosts": "old", "oidc-acceptance.json": Buffer.from("{}").toString("base64") },
+  };
+  let live = structuredClone(original);
+  let reads = 0;
+  let writes = 0;
+  const kube = (args, input) => {
+    if (args[0] === "get") { reads++; return JSON.stringify(live); }
+    if (args[0] === "replace") {
+      writes++;
+      live = { ...JSON.parse(input), metadata: { ...JSON.parse(input).metadata, uid: original.metadata.uid, resourceVersion: "8" } };
+      throw new Error("lost response");
+    }
+    throw new Error("unexpected kube call");
+  };
+  const result = provisionPreviewConfigurationPackage(value, kube, { resourceVersion: "7" });
+  assert.equal(result.version, value.version);
+  assert.equal(reads, 2);
+  assert.equal(writes, 1);
+  assert.equal(live.metadata.annotations[marker], value.installationId);
+  assert.equal(live.data["helm-repository"], undefined);
+  assert.equal(live.data["oidc-acceptance.json"], original.data["oidc-acceptance.json"]);
 });

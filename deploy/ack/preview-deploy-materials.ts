@@ -11,6 +11,7 @@ import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes } from "./private-input.ts";
 import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { previewConfigurationArchivePath, readConfigurationArchive } from "./preview-configuration-package.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
 const control = "agent-infra-preview-control";
@@ -248,20 +249,6 @@ function readerPermission(target: Profile, kube: Kube) {
 	};
 }
 
-function approvedPreviewConfigurationPackage(slot: PreviewSlot, laneRoot: string, privateCommit: string) {
-	assert(slot === "p3" && commit.test(privateCommit) && isAbsolute(laneRoot), invalid);
-	const root = realpathSync(laneRoot);
-	assert(realpathSync(join(root, "environments", "p3", "configuration-version.json")));
-	const metadata = json(readFileSync(join(root, "environments", "p3", "configuration-version.json")));
-	assert(metadata?.schemaVersion === 1 && metadata.slot === "p3" && metadata.sourceSha === privateCommit && uuid.test(metadata.version));
-	return (path: string) => {
-		assert(path.startsWith("environments/p3/") || path.startsWith(".secrets/p3/") || path === "values-p3.yaml" || path === "values-generic-chart-p3.yaml", invalid);
-		const file = join(root, path);
-		assert(realpathSync(file) === file && lstatSync(file).isFile() && (lstatSync(file).mode & 0o077) === 0, invalid);
-		return readFileSync(file);
-	};
-}
-
 export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube, approved?: (path: string) => Buffer) {
 	try {
 		assert(commit.test(privateCommit), invalid);
@@ -296,6 +283,18 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 
 export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, privateCommit: string, historicalRevoke = false) {
 	assert(commit.test(privateCommit), invalid);
+	if (slot === "p3") {
+		const archivePath = join(realpathSync(laneRoot), previewConfigurationArchivePath);
+		const archiveBytes = readFileSync(archivePath);
+		const archive = readConfigurationArchive(archiveBytes);
+		assert(archive.package.sourceSha === privateCommit);
+		return (path: string) => {
+			assert(readFileSync(archivePath).equals(archiveBytes), invalid);
+			const encoded = archive.package.files[path];
+			assert(encoded, invalid);
+			return Buffer.from(encoded, "base64");
+		};
+	}
 	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", laneRoot, ...args], {
 		encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
 	}).trim();
@@ -327,9 +326,7 @@ if (import.meta.main) {
 		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
 		assert(process.argv.length === 7 && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) && privateCommit && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
 		const slot = previewSlot(id);
-		const approved = slot === "p3"
-			? approvedPreviewConfigurationPackage(slot, laneRoot, privateCommit)
-			: approvedPreviewConfig(slot, laneRoot, privateCommit);
+		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit);
 		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 		const directory = lstatSync(inbox);
 		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);

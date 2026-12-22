@@ -7,26 +7,23 @@
 
 ## 安装身份和来源
 
-沿用私有 Helm 仓库 `agent-infra/runners/install.sh preview-deploy` 所用的集群安装者身份、
+沿用 `agent-infra/runners/install.sh preview-deploy` 所用的集群安装者身份、
 受控本机和原 kubeconfig。该入口适用 Kubernetes 1.36 及以上和与服务端版本匹配的 kubectl。
 普通预览部署身份读取平台对象，集群安装者负责写入。入口从当前操作系统用户的既有、仅所有者
 可访问的 ACK 安装目录读取原 kubeconfig。该目录须只有一份配置文件，额外路径或多份配置会使
-检查停止。使用 [预装入口](PREVIEW-INPUT-INSTALLATION.md#输入) 已获准的本槽位原描述文件。
+检查停止。使用 [预装入口](PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包) 已获准的本槽位配置包或同版恢复材料。
 计划和执行都将 Kubernetes SelfSubjectReview 的实际用户名和排序后的 groups 与该文件
-既有的摘要核对，并绑定原 kubeconfig 与描述文件摘要。入口同时核对描述文件的槽位、私有
-main、控制 namespace UID 和现役共享准入 policy UID。
+既有的摘要核对，并绑定原 kubeconfig 与描述文件摘要。入口同时核对配置版本、控制 namespace UID
+和现役共享准入 policy UID。
 首次写入前用 SelfSubjectAccessReview 核对这次所需的 `create` 和具名 `update` 权限。
 已存在且完全匹配的对象只会被读取。批准窗口内保持目标槽位的唯一发布负责人和
 无运行中的部署、替换或销毁。namespace 与两件集群对象分属不同 Kubernetes 请求，每次写入前
 会重新读目标 namespace 和两件对象。
 
-从经独立评审已合入公共 main 的干净 checkout 运行。预先从公有仓库更新本地 main 对象，
-并在现有私有 Helm checkout 获取独立评审后合入私有 main 的已批准提交。
+从经独立评审已合入公共 main 的干净 checkout 运行。p3 使用受保护配置包，其他槽位沿原来源合同。
 本机使用 Node.js 24 和仓库固定的 pnpm 版本，先执行 `pnpm install --frozen-lockfile`。
-入口核对公有 GitHub HTTPS 来源和既有私有 Helm checkout 的 `origin`，使用现有部署 SSH
-密钥和已知主机文件，以描述文件原值核对仓库、公钥指纹和主机信任。Git URL 或 SSH 重写
-无法改变已核对的来源。计划绑定该来源和主机信任摘要。
-只从精确私有 Git 对象读取所选槽位的 lane、安装标记、两份 Helm values 与证书叠层。
+入口核对公有 GitHub HTTPS 来源和受保护配置包的摘要，不读取私有 Helm Git、SSH 密钥或已知主机文件。
+只从精确配置包读取所选槽位的 lane、安装标记、两份 Helm values 与证书叠层。
 公共 Chart 和正式网络探针的 reader、placement parser 检查完整放置配置，包含维护工作负载。
 只有显式启用 Agent 和 Session 的 ECI/amd64 放置、Agent 拒绝旧未放置配置且 Session 策略
 由集群安装者管理时，才进入供应。
@@ -52,6 +49,7 @@ main、控制 namespace UID 和现役共享准入 policy UID。
    p1 继续沿既有安装入口。
 
    ```bash
+   export AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE=/absolute/path/private/inbox/p3-configuration-package.json
    node deploy/ack/preview-session-admission.ts plan "$APPROVAL_FILE" "$PLAN_DIR" "$INPUT_DESCRIPTOR"
    node deploy/ack/preview-session-admission.ts install "$PLAN_DIR" "$APPROVED_PLAN_SHA256" "$INPUT_DESCRIPTOR"
    ```

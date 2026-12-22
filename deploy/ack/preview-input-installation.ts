@@ -37,10 +37,12 @@ import {
 import { isPreviewSlot, type PreviewSlot } from "./preview-slot.ts";
 export {
 	configurationVersionBytes,
+	configurationArchiveBytes,
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
 	packageFilesFromDirectory,
 	parsePreviewConfigurationPackage,
+	readConfigurationArchive,
 	previewConfigurationPackageBinding,
 	provisionPreviewConfigurationPackage,
 } from "./preview-configuration-package.ts";
