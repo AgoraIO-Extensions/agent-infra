@@ -362,7 +362,7 @@ function sshRemote(value: string) {
 	return remote;
 }
 
-function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command, env: NodeJS.ProcessEnv) {
+function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command, env: NodeJS.ProcessEnv, installerHome: string) {
 	const git = (directory: string, ...args: string[]) => run("git", ["--no-replace-objects", "-C", directory, ...args]);
 	const main = (remote: string) => {
 		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(git("/", "ls-remote", "--exit-code", remote, "refs/heads/main").trim());
@@ -379,7 +379,7 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 	const packagePath = env.AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE;
 	if (input.slot === "p3") {
 		assert(packagePath, "SESSION_ECI_SOURCE_UNVERIFIED");
-		const inbox = realpathSync(join(userInfo().homedir, ".local/state/agent-infra/private/inbox"));
+		const inbox = realpathSync(join(installerHome, ".local/state/agent-infra/private/inbox"));
 		const protectedPackage = inboxFile(inbox, packagePath);
 		const firstBytes = readFileSync(protectedPackage);
 		const packageValue = readPreviewConfigurationPackageFile(protectedPackage);
@@ -760,7 +760,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 		assert(configDigest() === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
 		return run("kubectl", ["--kubeconfig", files.kubeconfig, "--request-timeout=30s", ...command], bytes);
 	};
-	const source = approvedSources(input, files, run, env);
+	const source = approvedSources(input, files, run, env, installerHome);
 	assert(!plan || plan.privateSource === source.privateSource, "SESSION_ECI_SOURCE_UNVERIFIED");
 	const identity = review(kube, "authentication.k8s.io/v1", "SelfSubjectReview", "selfsubjectreviews");
 	const { username, groups } = identity.userInfo ?? {};

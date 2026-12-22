@@ -146,8 +146,10 @@ function diagnosedInputSource(config: string, slot: PreviewSlot, env: NodeJS.Pro
 
 function inputSourceSecret(config: string, slot: PreviewSlot, env: NodeJS.ProcessEnv, diagnostics: boolean) {
 	const resource = slot + "-input-source";
-	const response = kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env));
-	return inputBoundary("input", "KUBERNETES_INPUT_INVALID", () => parseSecret(response, resource));
+	const response = diagnostics
+		? kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env))
+		: readSecret(config, resource, env);
+	return (diagnostics ? inputBoundary : withoutDiagnostics)("input", "KUBERNETES_INPUT_INVALID", () => parseSecret(response, resource));
 }
 
 function slotPaths(slot: PreviewSlot) {
@@ -864,9 +866,7 @@ function checkInputSource(env: NodeJS.ProcessEnv) {
 			const decoded = decodePreviewConfigurationPackage(source.data[previewConfigurationPackageKey]);
 			const encoded = source.data[previewConfigurationBindingKey];
 			check(encoded && isDeepStrictEqual(JSON.parse(decode(encoded).toString("utf8")), decoded.binding));
-		} else {
-			privateMain(work, privateGitSource(work, config, "p3", env, true, source.data), true, "check");
-		}
+		} else throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 		return id;
 	} finally {
 		rmSync(work, { recursive: true, force: true });

@@ -173,8 +173,12 @@ export function readPreviewConfigurationPackageFile(path: string): PreviewConfig
 	const stat = lstatSync(path);
 	assert(stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0 && stat.size <= maxPackageBytes);
 	const bytes = readFileSync(path);
-	try { return parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8"))); }
-	catch { return parsePreviewConfigurationPackage(bytes.toString("base64")); }
+	try {
+		return parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8")));
+	} catch (error) {
+		if (error instanceof SyntaxError) return parsePreviewConfigurationPackage(bytes.toString("base64"));
+		throw error;
+	}
 }
 
 export function packageFilesFromDirectory(root: string, value: { slot?: unknown; version?: unknown; sourceSha?: unknown; namespaceUid?: unknown } = {}): PreviewConfigurationPackageV1 {
