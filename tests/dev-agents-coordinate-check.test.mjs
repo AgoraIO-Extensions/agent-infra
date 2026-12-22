@@ -1,0 +1,939 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import {
+	coordinateCheck,
+	limits,
+	placement,
+	readGitHubRound,
+} from "../scripts/dev-agents/coordinate-check.mjs";
+
+const remote = "10.90.0.129";
+
+test("the current development caps and five-minute thresholds are those in #6017", () => {
+	assert.deepEqual(limits, {
+		local: { developers: 2, load: 10 },
+		[remote]: { developers: 1, load: 6 },
+	});
+});
+
+test("placement prefers 129 for development and keeps local-only work off it", () => {
+	const dev = { role: "dev" };
+	const hosts = {
+		local: { developers: 0, load: 3 },
+		[remote]: { developers: 0, load: 4 },
+	};
+	assert.equal(placement(dev, hosts), remote);
+	assert.equal(placement({ role: "review" }, hosts), "local");
+	assert.equal(placement({ role: "accept", readOnly: true }, hosts), "local");
+	assert.equal(placement({ role: "release" }, hosts), "local");
+	hosts.local.developers = 2;
+	assert.equal(placement(dev, hosts), remote);
+	hosts.local.load = 10;
+	assert.equal(placement(dev, hosts), remote);
+	assert.equal(placement({ role: "review" }, hosts), remote);
+	assert.equal(placement({ role: "accept", readOnly: true }, hosts), remote);
+	for (const role of ["release", "accept", "supervise"]) {
+		assert.equal(placement({ role }, hosts), "queue");
+	}
+	hosts[remote].developers = 1;
+	assert.equal(placement(dev, hosts), "queue");
+	hosts.local = { developers: 1, load: 9.99 };
+	assert.equal(placement(dev, hosts), "local");
+	hosts[remote] = { developers: 0, load: 6 };
+	assert.equal(placement(dev, hosts), "local");
+	delete hosts[remote];
+	assert.equal(placement(dev, hosts), "local");
+	hosts.local.load = null;
+	assert.equal(placement(dev, hosts), "queue");
+});
+
+const start = Date.parse("2026-12-22T15:30:00Z");
+const interval = 30 * 60 * 1000;
+const sha = "a".repeat(40);
+const api = "repos/AgoraIO-Extensions/agent-infra/";
+const children = "issues/6015/sub_issues";
+const open = "pulls?state=open";
+const closed = "pulls?state=closed&sort=updated&direction=desc";
+const pilot =
+	"actions/workflows/deploy-pilot.yml/runs?event=workflow_dispatch&branch=main";
+const ci = (head) =>
+	`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}`;
+const issue = (number, ready = true) => ({
+	number,
+	state: "open",
+	updated_at: new Date(start).toISOString(),
+	repository_url: "https://api.github.com/repos/AgoraIO-Extensions/agent-infra",
+	labels: ready ? [{ name: "ready-for-agent" }] : [],
+	body: "PRIVATE",
+	issue_dependencies_summary: { blocked_by: 0 },
+});
+const pull = (number, primary, head = sha) => ({
+	number,
+	body: `Refs #${primary}\n\nPRIVATE`,
+	head: { sha: head },
+	state: "open",
+	draft: false,
+	updated_at: new Date(start).toISOString(),
+	labels: [{ name: "agent:codex" }],
+	merged_at: null,
+});
+function workflow(id, status = "in_progress", conclusion = null) {
+	return {
+		id,
+		head_sha: sha,
+		run_attempt: 1,
+		status,
+		conclusion,
+		updated_at: new Date(start).toISOString(),
+		pull_requests: [],
+	};
+}
+
+function fixture(t) {
+	const dir = mkdtempSync(join(tmpdir(), "coordinate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const f = {
+		dir,
+		now: start,
+		calls: [],
+		agents: { local: [], [remote]: [] },
+		loads: { local: 3, [remote]: 2 },
+		routes: {
+			[children]: [],
+			[open]: [],
+			[closed]: [],
+			[pilot]: [],
+			[ci(sha)]: [],
+		},
+	};
+	f.run = (bin, args) => {
+		f.calls.push([bin, ...args]);
+		if (bin === "gh") {
+			const path = args
+				.at(-1)
+				.replace(api, "")
+				.replace(/[?&]per_page=100(?:&page=1)?$/, "");
+			const data = f.routes[path];
+			if (!Array.isArray(data)) throw new Error("PRIVATE unknown read");
+			const page = path.includes("/runs?")
+				? { total_count: data.length, workflow_runs: data }
+				: data;
+			return JSON.stringify(args.includes("--slurp") ? [page] : page);
+		}
+		if (args[0] === "agent" && args[1] === "list") {
+			const host = args[args.indexOf("--environment") + 1];
+			if (!f.agents[host]) throw new Error("PRIVATE");
+			return JSON.stringify({
+				ok: true,
+				result: { truncated: false, agents: f.agents[host] },
+			});
+		}
+		if (bin === "sysctl" || bin === "ssh")
+			return `{ 99.99 ${f.loads[bin === "ssh" ? remote : "local"]} 55.55 }\n`;
+		throw new Error("PRIVATE unknown command");
+	};
+	f.next = () => {
+		const output = coordinateCheck(f);
+		f.now += interval;
+		return output;
+	};
+	return f;
+}
+
+test("one shared read per round, including PRs on the same head; no prose or raw errors in the result", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6017), issue(6021)];
+	f.routes[open] = [pull(6024, 6017), pull(6026, 6021)];
+	f.routes["pulls/6024/reviews"] = [];
+	f.routes["pulls/6026/reviews"] = [];
+	f.routes[ci(sha)] = [workflow(7)];
+	const facts = readGitHubRound(f);
+	assert.equal(facts.readAt, start);
+	assert.equal(facts.pulls[6024].ci[0].id, 7);
+	assert.equal(facts.pulls[6026].ci[0].attempt, 1);
+	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
+	const paths = f.calls.map((call) => call.at(-1));
+	assert.equal(paths.length, new Set(paths).size);
+	assert.ok(paths.some((path) => path.includes("deploy-pilot.yml")));
+	for (const [bin, command, ...args] of f.calls) {
+		assert.equal(bin, "gh");
+		assert.equal(command, "api");
+		assert.ok(args.at(-1).startsWith(api));
+		assert.equal(
+			args.some((flag) =>
+				["-X", "--method", "--input", "-f", "-F"].includes(flag),
+			),
+			false,
+		);
+	}
+	assert.deepEqual(readGitHubRound({ ...f, now: start + 5000 }), facts);
+	assert.equal(f.calls.length, paths.length);
+	f.now += interval;
+	assert.notEqual(readGitHubRound(f).round, facts.round);
+	assert.equal(f.calls.length, paths.length * 2);
+});
+
+function agent(workspace, state = "working") {
+	return {
+		workspace,
+		state,
+		repo: "agent-infra",
+		hostId: "local",
+		orcaSessionId: workspace,
+		lastAssistantMessage: "PRIVATE",
+	};
+}
+
+test("new readiness is edge triggered, reserves slots for the whole batch and retries only queued work across midnight", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(1, false), issue(2, false)];
+	assert.equal(f.next().events.length, 0);
+	f.routes[children] = [issue(1), issue(2), issue(3), issue(4)];
+	const ready = f.next();
+	assert.deepEqual(
+		ready.events.map((e) => e.type),
+		Array(4).fill("issue-ready"),
+	);
+	assert.deepEqual(
+		ready.sessions.map((s) => [s.workspace, s.placement]),
+		[
+			["dev-1", remote],
+			["dev-2", "local"],
+			["dev-3", "local"],
+			["dev-4", "queue"],
+		],
+	);
+	f.agents[remote] = [agent("dev-1")];
+	f.agents.local = [agent("dev-2"), agent("dev-3-coordination")];
+	const full = f.next();
+	assert.equal(full.events.length, 0);
+	assert.equal(full.sessions.length, 0);
+	f.agents.local[0].state = "done";
+	const retry = f.next();
+	assert.deepEqual(
+		retry.sessions.map((s) => [s.workspace, s.placement]),
+		[["dev-4", "local"]],
+	);
+	assert.equal(f.next().events.length, 0);
+	assert.ok(
+		f.calls.some(
+			(call) =>
+				call.join(" ") ===
+				"ssh -o BatchMode=yes -o ConnectTimeout=10 10.90.0.129 sysctl -n vm.loadavg",
+		),
+	);
+});
+
+test("a load or agent read failure disables 129 without guessing its capacity", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.loads[remote] = "not-a-number";
+	f.routes[children] = [issue(1)];
+	assert.equal(f.next().sessions[0].placement, "local");
+	delete f.agents[remote];
+	f.loads[remote] = 0;
+	f.routes[children].push(issue(2));
+	assert.equal(f.next().sessions[0].placement, "local");
+});
+
+test("only native #6015 children can become work; dependency, ownership and other projects are respected", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [
+		issue(1),
+		issue(2),
+		{ ...issue(3), issue_dependencies_summary: { blocked_by: 1 } },
+		{
+			...issue(4),
+			repository_url: "https://api.github.com/repos/other/agent-infra",
+		},
+	];
+	f.routes[open] = [pull(80, 6025), pull(81, 9876)];
+	f.agents[remote] = [agent("dev-1-rework")];
+	f.agents.local = [
+		{ ...agent("dev-2"), repo: "unrelated" },
+		agent("dev-2", "done"),
+	];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((s) => [s.workspace, s.placement]),
+		[["dev-2", "local"]],
+	);
+	assert.doesNotMatch(JSON.stringify(result), /PRIVATE|6025|9876/);
+	f.routes[children][2].issue_dependencies_summary.blocked_by = 0;
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-3"],
+	);
+});
+
+const review = (id, head, state = "CHANGES_REQUESTED", user = 1) => ({
+	id,
+	user: { id: user },
+	commit_id: head,
+	state,
+	body: "PRIVATE",
+	submitted_at: new Date(start + id).toISOString(),
+});
+
+test("opening, updating, requesting changes and reviewing again use the current head and separate models", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6017)];
+	f.next();
+	const pr = pull(6024, 6017);
+	f.routes[open] = [pr];
+	const reviews = [];
+	f.routes["pulls/6024/reviews"] = reviews;
+	const opened = f.next();
+	assert.deepEqual(
+		opened.events.map((e) => e.type),
+		["pr-opened"],
+	);
+	assert.deepEqual(
+		opened.sessions.map((s) => [s.workspace, s.agent, s.head, s.placement]),
+		[["review-6024", "kiro", sha, "local"]],
+	);
+	assert.equal(f.next().events.length, 0);
+	const newHead = "b".repeat(40);
+	pr.head.sha = newHead;
+	f.routes[ci(newHead)] = [];
+	reviews.push(review(1, sha));
+	const updated = f.next();
+	assert.deepEqual(
+		updated.events.map((e) => e.type),
+		["pr-head"],
+	);
+	assert.equal(updated.sessions[0].head, newHead);
+	assert.equal(updated.sessions[0].role, "review");
+	reviews.push(review(2, newHead), review(3, newHead, "COMMENTED"));
+	const rework = f.next();
+	assert.deepEqual(
+		rework.events.map((e) => e.type),
+		["changes-requested"],
+	);
+	assert.deepEqual(
+		rework.sessions.map((s) => [s.workspace, s.pr, s.head, s.placement]),
+		[["dev-6017", 6024, newHead, remote]],
+	);
+	assert.equal(f.next().events.length, 0);
+	reviews.push(review(4, newHead, "APPROVED"));
+	assert.equal(f.next().sessions[0].workspace, "review-6024");
+	f.routes[children].push(issue(6021));
+	f.routes[open].push({
+		...pull(6026, 6021),
+		labels: [{ name: "agent:kiro" }],
+	});
+	f.routes["pulls/6026/reviews"] = [];
+	assert.deepEqual(
+		f.next().sessions.map((s) => [s.workspace, s.agent]),
+		[["review-6026", "codex"]],
+	);
+});
+
+test("an active owner takes PR and CI changes without another session; hand off after development ends", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [issue(6017)];
+	f.routes[open] = [pull(6024, 6017)];
+	f.routes["pulls/6024/reviews"] = [];
+	f.agents[remote] = [agent("dev-6017-coordinate")];
+	assert.deepEqual(f.next().sessions, []);
+	f.agents[remote] = [];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["review-6024"],
+	);
+	f.agents.local = [agent("review-6024", "idle")];
+	f.routes[ci(sha)] = [workflow(9)];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[ci(sha)] = [workflow(9, "completed", "success")];
+	assert.equal(f.next().sessions.length, 0);
+	f.agents.local = [];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[ci(sha)] = [{ ...workflow(9), run_attempt: 2 }];
+	const ciChange = f.next();
+	assert.equal(ciChange.events[0].type, "ci-changed");
+	assert.deepEqual(
+		ciChange.events[0].ci.map((r) => [r.id, r.attempt, r.status]),
+		[[9, 2, "in_progress"]],
+	);
+	assert.equal(ciChange.sessions[0].workspace, "review-6024");
+});
+
+test("draft PRs suppress duplicate development and do not start review until ready", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [issue(6017)];
+	f.routes[open] = [{ ...pull(6024, 6017), draft: true }];
+	f.routes["pulls/6024/reviews"] = [];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[open][0].draft = false;
+	assert.equal(f.next().sessions[0].workspace, "review-6024");
+});
+
+const merged = (number, primary, at = start + interval) => ({
+	...pull(number, primary),
+	state: "closed",
+	merged_at: new Date(at).toISOString(),
+	updated_at: new Date(at).toISOString(),
+	merge_commit_sha: "e".repeat(40),
+});
+const tag = "v1.2.3-pilot.4";
+const deployment = (id, status = "in_progress", conclusion = null) => ({
+	...workflow(id, status, conclusion),
+	run_number: id,
+	event: "workflow_dispatch",
+	head_branch: "main",
+	display_title: `workflow_dispatch | deploy-pilot | ${tag}`,
+});
+
+test("merges use a unique tag at the merge commit, including a PR opened and merged between rounds", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.next();
+	const pr = merged(6004, 6001);
+	f.routes[closed] = [pr];
+	f.routes.tags = [{ name: "v2.0.0", commit: { sha } }];
+	const pending = f.next();
+	assert.equal(pending.events[0].type, "pr-merged");
+	assert.equal(pending.events[0].merge, pr.merge_commit_sha);
+	assert.equal(pending.sessions.length, 0);
+	assert.equal(pending.held[0].reason, "release-tag-missing");
+	f.routes.tags.push({ name: tag, commit: { sha: pr.merge_commit_sha } });
+	const tagged = f.next();
+	assert.deepEqual(
+		tagged.sessions.map((s) => [s.workspace, s.placement, s.agent, s.merge]),
+		[[`release-${tag}`, "local", "codex", pr.merge_commit_sha]],
+	);
+	assert.equal(f.next().events.length, 0);
+});
+
+test("an open PR is merged once; a queued release is cancelled if deployment is underway", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.routes[open] = [pull(6004, 6001)];
+	f.routes["pulls/6004/reviews"] = [];
+	f.next();
+	const pr = merged(6004, 6001);
+	f.routes[open] = [];
+	f.routes[closed] = [pr];
+	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
+	f.loads.local = 11;
+	const complete = f.next();
+	assert.equal(complete.events[0].type, "pr-merged");
+	assert.equal(complete.sessions[0].placement, "queue");
+	f.loads.local = 3;
+	f.routes[pilot] = [deployment(71)];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[pilot] = [deployment(71, "completed", "success")];
+	const success = f.next();
+	assert.deepEqual(
+		success.events.map((e) => [e.type, e.run, e.attempt, e.conclusion]),
+		[["deploy-pilot-completed", 71, 1, "success"]],
+	);
+	assert.deepEqual(
+		success.sessions.map((s) => [s.workspace, s.agent, s.issue, s.placement]),
+		[[`accept-${tag}`, "kiro", 6001, "local"]],
+	);
+	assert.equal(f.next().events.length, 0);
+});
+
+test("failed deployment proposes investigation only; a later successful attempt is separate", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.next();
+	f.routes[pilot] = [deployment(40, "completed", "failure")];
+	const failed = f.next();
+	assert.equal(failed.sessions[0].workspace, `release-${tag}`);
+	assert.equal(failed.sessions[0].action, "investigate");
+	f.routes[pilot] = [
+		{ ...deployment(40, "completed", "success"), run_attempt: 2 },
+	];
+	f.agents.local = [agent(`accept-${tag}`)];
+	assert.equal(f.next().sessions.length, 0);
+	f.agents.local = [];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[children] = [];
+	f.routes[pilot] = [deployment(41, "completed", "success")];
+	assert.equal(f.next().sessions.length, 0);
+});
+
+function corrupt(f, change, name = "github") {
+	const db = new DatabaseSync(join(f.dir, "coordinate", "rounds.sqlite"));
+	try {
+		const row = JSON.parse(
+			db.prepare("SELECT data FROM records WHERE name=?").get(name).data,
+		);
+		change(row);
+		db.prepare("UPDATE records SET data=? WHERE name=?").run(
+			JSON.stringify(row),
+			name,
+		);
+	} finally {
+		db.close();
+	}
+}
+
+test("missing, stale or conflicting shared fields freeze only affected items, then resume from their last good facts", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [1, 2, 3, 4, 5].map((n) => issue(n, false));
+	f.next();
+	f.routes[children] = [1, 2, 3, 4, 5].map((n) => issue(n));
+	f.routes[open] = [pull(8, 3), pull(9, 4)];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes["pulls/9/reviews"] = [];
+	readGitHubRound(f);
+	const reads = f.calls.length;
+	corrupt(f, (data) => {
+		data.issues[1].readAt -= interval;
+		delete data.issues[2].ready;
+		delete data.pulls[8].head;
+		data.pulls[9].ci = [{ id: 44, status: "completed", conclusion: null }];
+	});
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((s) => s.workspace),
+		["dev-5"],
+	);
+	assert.deepEqual(result.held.map((h) => h.item).sort(), [
+		"issue:1",
+		"issue:2",
+		"pr:8",
+		"pr:9",
+	]);
+	assert.ok(result.held.every((h) => h.reason));
+	assert.equal(f.calls.slice(reads).filter((c) => c[0] === "gh").length, 0);
+	const recovery = f.next();
+	assert.deepEqual(recovery.sessions.map((s) => s.workspace).sort(), [
+		"dev-1",
+		"dev-2",
+		"review-8",
+		"review-9",
+	]);
+	assert.equal(f.next().events.length, 0);
+});
+
+test("an unreadable PR or missing membership cannot turn an active PR back into ready work", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6017), issue(6021, false)];
+	f.routes[open] = [pull(6024, 6017)];
+	f.routes["pulls/6024/reviews"] = [];
+	f.next();
+	f.routes[children] = [issue(6017), issue(6021)];
+	delete f.routes["pulls/6024/reviews"];
+	const bad = f.next();
+	assert.deepEqual(
+		bad.sessions.map((s) => s.workspace),
+		["dev-6021"],
+	);
+	assert.equal(bad.held[0].item, "pr:6024");
+	assert.doesNotMatch(JSON.stringify(bad), /PRIVATE/);
+	f.routes["pulls/6024/reviews"] = [];
+	assert.equal(f.next().sessions.length, 0);
+	delete f.routes[children];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[children] = [issue(6017), issue(6021)];
+	assert.equal(f.next().sessions.length, 0);
+	delete f.routes[open];
+	f.routes[children].push(issue(6001));
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[open] = [pull(6024, 6017)];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.workspace),
+		["dev-6001"],
+	);
+});
+
+test("conflicts, old attempts and missing evidence never replay a deployment or a CI result", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001), issue(6017)];
+	f.routes[open] = [pull(6024, 6017)];
+	f.routes["pulls/6024/reviews"] = [];
+	f.routes[ci(sha)] = [
+		{ ...workflow(9, "completed", "failure"), run_attempt: 2 },
+	];
+	f.routes[pilot] = [
+		{ ...deployment(40, "completed", "success"), run_attempt: 2 },
+	];
+	f.next();
+	f.routes[pilot] = [deployment(40, "completed", "failure")];
+	f.routes[ci(sha)] = [workflow(9, "completed", "success")];
+	f.routes[children].push(issue(6021), issue(42), issue(42, false), issue(42));
+	const bad = f.next();
+	assert.deepEqual(
+		bad.sessions.map((s) => s.workspace),
+		["dev-6021"],
+	);
+	assert.deepEqual(bad.held.map((h) => h.item).sort(), [
+		"deploy:40",
+		"issue:42",
+		"pr:6024",
+	]);
+	f.routes[pilot] = [
+		{ ...deployment(40, "completed", "success"), run_attempt: 2 },
+	];
+	f.routes[ci(sha)] = [
+		{ ...workflow(9, "completed", "failure"), run_attempt: 2 },
+	];
+	f.routes[children].length = 3;
+	assert.equal(f.next().events.length, 0);
+	f.routes[pilot] = [
+		{ ...deployment(40, "completed", "failure"), run_attempt: 2 },
+	];
+	f.routes[ci(sha)] = [];
+	const conflicts = f.next();
+	assert.deepEqual(conflicts.sessions, []);
+	assert.deepEqual(conflicts.held.map((h) => h.item).sort(), [
+		"deploy:40",
+		"pr:6024",
+	]);
+});
+
+test("an incomplete merge read is retried even when the merge falls outside the next polling window", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.routes[open] = [pull(6004, 6001)];
+	f.routes["pulls/6004/reviews"] = [];
+	f.next();
+	const pr = merged(6004, 6001, start + 100);
+	f.routes[open] = [];
+	delete f.routes[closed];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[closed] = [pr];
+	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
+	assert.equal(f.next().sessions[0].workspace, `release-${tag}`);
+	assert.equal(f.next().events.length, 0);
+});
+
+function cliFixture(t) {
+	const f = fixture(t);
+	const bin = (name, body) =>
+		writeFileSync(join(f.dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+	bin(
+		"orca",
+		`printf '%s' '{"ok":true,"result":{"agents":[],"truncated":false}}'`,
+	);
+	bin("sysctl", "printf '{ 40 2 40 }'");
+	bin("ssh", "printf '{ 40 2 40 }'");
+	bin(
+		"gh",
+		`for arg do last="$arg"; done
+printf '%s\\n' "$last" >> "$HOME/reads"
+case "$last" in
+  *sub_issues*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
+  *deploy-pilot*) printf '%s' '[{"total_count":0,"workflow_runs":[]}]' ;;
+  *state=closed*) printf '%s' '[]' ;;
+  *state=open*) printf '%s' '[[]]' ;;
+  *) exit 2 ;;
+esac`,
+	);
+	f.cli = (now) =>
+		new Promise((resolve, reject) => {
+			const child = spawn(
+				process.execPath,
+				[
+					"--import",
+					`data:text/javascript,Date.now=()=>${now}`,
+					join(
+						import.meta.dirname,
+						"../scripts/dev-agents/coordinate-check.mjs",
+					),
+				],
+				{
+					timeout: 10000,
+					env: {
+						HOME: f.dir,
+						PATH: f.dir,
+						DEV_AGENTS_STATE_DIR: f.dir,
+						ORCA_CLI_COMMAND: join(f.dir, "orca"),
+					},
+				},
+			);
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (b) => {
+				stdout += b;
+			});
+			child.stderr.on("data", (b) => {
+				stderr += b;
+			});
+			child.once("error", reject);
+			child.once("close", (code) => resolve({ code, stdout, stderr }));
+		});
+	return f;
+}
+
+test("CLI returns 0 once, concurrent and unchanged checks return 1, and both readers share one round", async (t) => {
+	const f = cliFixture(t);
+	f.next();
+	const pair = await Promise.all([f.cli(f.now), f.cli(f.now)]);
+	assert.deepEqual(pair.map((p) => p.code).sort(), [0, 1]);
+	const first = pair.find((p) => p.code === 0);
+	assert.equal(JSON.parse(first.stdout).sessions[0].workspace, "dev-6017");
+	assert.equal(pair.find((p) => p.code === 1).stdout, "");
+	assert.doesNotMatch(JSON.stringify(pair), /PRIVATE/);
+	const reads = readFileSync(join(f.dir, "reads"), "utf8").trim().split("\n");
+	assert.equal(reads.length, 4);
+	assert.equal(new Set(reads).size, 4);
+	assert.deepEqual(await f.cli(f.now + interval), {
+		code: 1,
+		stdout: "",
+		stderr: "",
+	});
+});
+
+test("interruption after publishing GitHub facts rolls back only the checkpoint; recovery makes no duplicate reads", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [issue(6017)];
+	readGitHubRound(f);
+	const result = spawnSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import {coordinateCheck} from "../scripts/dev-agents/coordinate-check.mjs";
+		coordinateCheck({dir:${JSON.stringify(f.dir)},now:${f.now},run:()=>process.kill(process.pid,"SIGKILL")});
+	`,
+		],
+		{ cwd: import.meta.dirname, timeout: 10000 },
+	);
+	assert.equal(result.signal, "SIGKILL");
+	f.calls.length = 0;
+	assert.equal(coordinateCheck(f).sessions[0].workspace, "dev-6017");
+	assert.equal(coordinateCheck(f).events.length, 0);
+	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 0);
+});
+
+test("a lost or conflicting primary reference freezes that PR and its Issue without masking other work", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(1, false), issue(2, false)];
+	f.routes[open] = [pull(8, 1)];
+	f.routes["pulls/8/reviews"] = [];
+	f.next();
+	f.routes[children] = [issue(1), issue(2)];
+	f.routes[open][0].body = "PRIVATE";
+	const lost = f.next();
+	assert.deepEqual(
+		lost.sessions.map((s) => s.workspace),
+		["dev-2"],
+	);
+	assert.ok(lost.held.some((h) => h.item === "pr:8"));
+	f.routes[open] = [pull(8, 2)];
+	const moved = f.next();
+	assert.deepEqual(moved.sessions, []);
+	assert.ok(moved.held.some((h) => h.item === "pr:8"));
+	f.routes[open] = [pull(8, 1)];
+	assert.deepEqual(f.next().sessions, []);
+	f.routes[open] = [];
+	assert.ok(f.next().held.some((h) => h.item === "pr:8"));
+});
+
+test("a CI timestamp alone is not a new result; conflicting run or review identities are isolated", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(1)];
+	f.routes[open] = [pull(8, 1)];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes[ci(sha)] = [workflow(17)];
+	f.next();
+	f.routes[ci(sha)][0].updated_at = new Date(start + interval).toISOString();
+	assert.deepEqual(f.next().events, []);
+	f.routes[ci(sha)][0].pull_requests = [
+		{ number: 8, head: { sha: "c".repeat(40) } },
+	];
+	assert.ok(f.next().held.some((h) => h.item === "pr:8"));
+	f.routes[ci(sha)][0].pull_requests = [];
+	f.routes["pulls/8/reviews"] = [review(9, sha), review(9, sha, "APPROVED")];
+	const result = f.next();
+	assert.equal(result.sessions.length, 0);
+	assert.equal(result.held[0].item, "pr:8");
+});
+
+test("a damaged deployment cannot unlock a release on that tag, and a later run supersedes an older completion", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.next();
+	const pr = merged(6004, 6001);
+	f.routes[closed] = [pr];
+	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
+	f.routes[pilot] = [
+		{ ...deployment(91, "completed", "success"), run_attempt: null },
+	];
+	const unknown = f.next();
+	assert.deepEqual(unknown.sessions, []);
+	assert.ok(unknown.held.some((h) => h.item === "deploy:91"));
+	f.routes[pilot] = [
+		deployment(91, "completed", "success"),
+		deployment(92, "in_progress"),
+	];
+	assert.deepEqual(f.next().sessions, []);
+	f.routes[pilot] = [
+		deployment(92, "completed", "success"),
+		deployment(91, "completed", "success"),
+	];
+	const current = f.next();
+	assert.deepEqual(
+		current.sessions.map((s) => s.run),
+		[92],
+	);
+});
+
+test("multiple pending results for the same workspace cannot create duplicate workers", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [issue(1)];
+	f.routes[open] = [pull(8, 1), pull(9, 1)];
+	f.routes["pulls/8/reviews"] = [review(3, sha)];
+	f.routes["pulls/9/reviews"] = [review(4, sha)];
+	const result = f.next();
+	assert.ok(result.sessions.length <= 1);
+	assert.ok(result.held.some((h) => h.reason === "conflict"));
+});
+
+test("precheck CLI wakes on each supported PR and pilot transition using the published round", async (t) => {
+	const f = cliFixture(t);
+	f.routes[children] = [issue(6001)];
+	f.next();
+	async function expectEvent(name, workspace) {
+		readGitHubRound(f);
+		const result = await f.cli(f.now);
+		assert.equal(result.code, 0, result.stdout);
+		const { events, sessions } = JSON.parse(result.stdout);
+		assert.equal(events[0].type, name);
+		assert.equal(sessions[0].workspace, workspace);
+		f.now += interval;
+	}
+	const pr = pull(6004, 6001);
+	f.routes[open] = [pr];
+	f.routes["pulls/6004/reviews"] = [];
+	await expectEvent("pr-opened", "review-6004");
+	pr.head.sha = "b".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	await expectEvent("pr-head", "review-6004");
+	f.routes["pulls/6004/reviews"] = [review(8, pr.head.sha)];
+	await expectEvent("changes-requested", "dev-6001");
+	f.routes[open] = [];
+	f.routes[closed] = [{ ...merged(6004, 6001, f.now), head: pr.head }];
+	f.routes.tags = [
+		{ name: tag, commit: { sha: f.routes[closed][0].merge_commit_sha } },
+	];
+	await expectEvent("pr-merged", `release-${tag}`);
+	f.routes[pilot] = [deployment(90, "completed", "success")];
+	await expectEvent("deploy-pilot-completed", `accept-${tag}`);
+});
+
+test("a partial prior checkpoint never proves work is new, and a broken item does not hide its neighbor", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(1), issue(2), issue(3, false)];
+	f.routes[open] = [pull(8, 2)];
+	f.routes["pulls/8/reviews"] = [];
+	f.next();
+	corrupt(
+		f,
+		(data) => {
+			delete data.issues[1].ready;
+			delete data.pulls[8].changes;
+		},
+		"snapshot",
+	);
+	f.routes[children][2] = issue(3);
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((s) => s.workspace),
+		["dev-3"],
+	);
+	assert.deepEqual(result.held.map((h) => h.item).sort(), ["issue:1", "pr:8"]);
+});
+
+test("the same failed head read is not repeated and a GitHub auth or quota failure stops further requests", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(1), issue(2)];
+	f.routes[open] = [pull(8, 1), pull(9, 2)];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes["pulls/9/reviews"] = [];
+	delete f.routes[ci(sha)];
+	const facts = readGitHubRound(f);
+	assert.equal(facts.held.length, 2);
+	assert.equal(f.calls.filter((c) => c.at(-1).includes(ci(sha))).length, 1);
+	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
+	let calls = 0;
+	const blocked = readGitHubRound({
+		...f,
+		now: f.now + interval,
+		run: () => {
+			calls++;
+			throw Object.assign(new Error("PRIVATE"), { stderr: "HTTP 401 PRIVATE" });
+		},
+	});
+	assert.equal(calls, 1);
+	assert.ok(blocked.held.every((h) => h.reason === "github-auth-or-quota"));
+	assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE/);
+});
+
+test("rechecking CI cannot replay a previously offered request for changes", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [issue(1)];
+	f.routes[open] = [pull(8, 1)];
+	f.routes["pulls/8/reviews"] = [review(1, sha)];
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	f.routes[ci(sha)] = [workflow(17)];
+	assert.deepEqual(f.next().sessions, []);
+	f.routes["pulls/8/reviews"].push(review(2, sha));
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+});
+
+test("a broken later attempt suspends only its tag, including an older result waiting for a local slot", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.next();
+	f.loads.local = 11;
+	const first = deployment(90, "completed", "success");
+	f.routes[pilot] = [first];
+	assert.equal(f.next().sessions[0].placement, "queue");
+	f.loads.local = 1;
+	const damaged = { ...deployment(91), run_attempt: null };
+	const other = {
+		...deployment(92, "completed", "success"),
+		display_title: "workflow_dispatch | deploy-pilot | v2.0.0",
+	};
+	f.routes[pilot] = [first, damaged, other];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((s) => s.run),
+		[92],
+	);
+	assert.ok(result.held.some((h) => h.item === "deploy:91"));
+	f.routes[pilot] = [first, deployment(91, "completed", "failure"), other];
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.run),
+		[91],
+	);
+});
+
+test("a queue cannot silently switch tags; disappearance or conflicting deployment inputs keep a release on hold", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6001)];
+	f.next();
+	const pr = merged(6004, 6001);
+	f.routes[closed] = [pr];
+	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
+	f.loads.local = 10;
+	assert.equal(f.next().sessions[0].placement, "queue");
+	f.loads.local = 2;
+	f.routes.tags[0].name = "v1.2.4";
+	const changed = f.next();
+	assert.equal(changed.sessions.length, 0);
+	assert.equal(changed.held[0].reason, "release-tag-conflict");
+	f.routes.tags[0].name = tag;
+	f.routes[pilot] = [{ ...deployment(44), inputs: { tag: "v1.2.4" } }];
+	assert.equal(f.next().sessions.length, 0);
+	f.routes[pilot] = [deployment(44)];
+	assert.equal(f.next().sessions.length, 0);
+});
