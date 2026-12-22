@@ -47,7 +47,11 @@ test("p3 configuration packages are canonical, versioned and reject unsafe conte
 
 test("the protected p3 source is conditionally replaced and a stale version is rejected", () => {
   const value = base();
-  let current;
+  let current = {
+    apiVersion: "v1", kind: "Secret", type: "Opaque",
+    metadata: { name: "p3-input-source", namespace: "agent-infra-preview-control", uid: "11111111-1111-1111-1111-111111111111", resourceVersion: "7", annotations: { "agent-infra.agora.io/preview-input-installation": value.installationId } },
+    data: { "helm-repository": "old", "helm-deploy-key": "old", "known-hosts": "old" },
+  };
   let nextUid = 0;
   const kube = (args, input) => {
     if (args[0] === "get") return current ? JSON.stringify(current) : "";
@@ -58,7 +62,7 @@ test("the protected p3 source is conditionally replaced and a stale version is r
     }
     throw new Error("unexpected kube call");
   };
-  const first = provisionPreviewConfigurationPackage(value, kube);
+  const first = provisionPreviewConfigurationPackage(value, kube, { resourceVersion: "7" });
   assert.equal(first.version, value.version);
   const changed = { ...value, version: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee" };
   assert.throws(() => provisionPreviewConfigurationPackage(changed, kube), /AssertionError/);
@@ -66,6 +70,7 @@ test("the protected p3 source is conditionally replaced and a stale version is r
   assert.equal(updated.version, changed.version);
   assert.ok(current.data[previewConfigurationPackageKey]);
   assert.ok(current.data[previewConfigurationBindingKey]);
+  assert.throws(() => provisionPreviewConfigurationPackage({ ...changed, files: { ...changed.files, "values-p3.yaml": Buffer.from("changed").toString("base64") } }, kube, { version: changed.version, resourceVersion: current.metadata.resourceVersion }));
 });
 
 test("the original installation marker and acceptance fields survive an uncertain CAS write", () => {
@@ -94,4 +99,15 @@ test("the original installation marker and acceptance fields survive an uncertai
   assert.equal(live.metadata.annotations[marker], value.installationId);
   assert.equal(live.data["helm-repository"], undefined);
   assert.equal(live.data["oidc-acceptance.json"], original.data["oidc-acceptance.json"]);
+});
+
+test("a missing named source is never created", () => {
+  const value = base();
+  let writes = 0;
+  assert.throws(() => provisionPreviewConfigurationPackage(value, (args) => {
+    if (args[0] === "get") return "";
+    writes++;
+    return "";
+  }, { resourceVersion: "7" }));
+  assert.equal(writes, 0);
 });

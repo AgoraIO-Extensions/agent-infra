@@ -30,6 +30,7 @@ import {
 	previewConfigurationPackageKey,
 	previewConfigurationArchivePath,
 	previewConfigurationVersionPath,
+	previewConfigurationMarker,
 } from "./preview-configuration-package.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -379,6 +380,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		const secret = p3Secret;
 		if (secret.data?.[previewConfigurationPackageKey]) {
 			const decoded = decodePreviewConfigurationPackage(secret.data[previewConfigurationPackageKey]!);
+			check(secret.metadata.annotations?.[previewConfigurationMarker] === decoded.package.installationId);
 			const bindingEncoded = secret.data[previewConfigurationBindingKey];
 			check(bindingEncoded);
 			const binding = JSON.parse(decode(bindingEncoded).toString("utf8"));
@@ -420,6 +422,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			};
 		}
 	}
+	if (slot === "p3") throw new Error("PREVIEW_SLOT_CONFIGURATION_NOT_READY");
 	const gitSource = privateGitSource(work, config, slot, env, diagnostics, p3Secret?.data);
 	const { source, remote, gitEnv } = gitSource;
 	const atBoundary = diagnostics ? inputBoundary : withoutDiagnostics;
@@ -923,7 +926,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		data.current();
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
-			...(data.configurationVersion ? { configurationVersion: data.configurationVersion } : {}),
+			...(data.configurationVersion ? { configurationVersion: data.configurationVersion, configurationSha256: (data.source as Record<string, string>).configurationSha256 } : {}),
 			...(recovery ? { recovery } : {}),
 			...(sourceCleanup ? { sourceCleanup } : {}),
 			...(checkpoint === undefined ? {} : { piCheckpointSampleSha256: checkpoint }),
@@ -936,6 +939,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256 &&
+					last.configurationVersion === bind.configurationVersion && last.configurationSha256 === bind.configurationSha256 &&
 					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery) && isDeepStrictEqual(last.sourceCleanup, sourceCleanup)))));
 		});
 		const patch = join(work, "patch.json");
@@ -986,7 +990,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	if (slot === "p3" && bind.configurationVersion !== undefined && Object.hasOwn(files, previewConfigurationVersionPath)) {
 		const metadata = JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"));
 		check(metadata?.schemaVersion === 1 && metadata.slot === slot && metadata.version === bind.configurationVersion &&
-			metadata.sourceSha === bind.commit && metadata.packageSha256 && /^[a-f0-9]{64}$/u.test(metadata.packageSha256));
+			metadata.sourceSha === bind.commit && metadata.packageSha256 === bind.configurationSha256 && /^[a-f0-9]{64}$/u.test(metadata.packageSha256));
 		check(Object.hasOwn(files, previewConfigurationArchivePath));
 	}
 	if (checkpoint !== undefined) {

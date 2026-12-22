@@ -317,14 +317,15 @@ function installationFiles(home: string, env: NodeJS.ProcessEnv, descriptorPath:
 		/^SHA256:[A-Za-z0-9+/]{43}$/u.test(value.keyFingerprint) && isPreviewInputStorageClass(value.storageClass),
 	"SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 	const descriptor = value as InputDescriptor;
+	const packageMode = descriptor.slot === "p3" && Boolean(env.AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE);
 	return {
 		kubeconfig, helmRoot, descriptor, descriptorDigest: hash(bytes),
 		verifyDescriptor() {
 			assert(readDescriptor() === bytes, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 		},
-		gitConfig: protectedFile(join(helmRoot, ".git/config")),
-		knownHosts: inboxFile(inbox, descriptor.knownHostsFile),
-		deployKey: inboxFile(inbox, descriptor.keyFile),
+		gitConfig: packageMode ? undefined : protectedFile(join(helmRoot, ".git/config")),
+		knownHosts: packageMode ? undefined : inboxFile(inbox, descriptor.knownHostsFile),
+		deployKey: packageMode ? undefined : inboxFile(inbox, descriptor.keyFile),
 	};
 }
 
@@ -337,7 +338,7 @@ function command(env: NodeJS.ProcessEnv, files: ReturnType<typeof installationFi
 	const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
 	gitEnv.GIT_SSH_COMMAND = "ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none " +
 		"-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=" +
-		quote(files.knownHosts) + " -i " + quote(files.deployKey);
+		quote(files.knownHosts ?? "/dev/null") + " -i " + quote(files.deployKey ?? "/dev/null");
 	return (program, args, input) => {
 		const result = spawnSync(program, args, {
 			env: program === "git" ? gitEnv : env,
@@ -369,6 +370,12 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		return match[1]!;
 	};
 	const mainSha = main(publicRemote);
+	assert(git(root, "rev-parse", "--show-toplevel").trim() === realpathSync(root) &&
+		git(root, "rev-parse", "HEAD").trim() === input.executorSha &&
+		git(root, "status", "--porcelain", "--untracked-files=all").trim() === "", "SESSION_ECI_SOURCE_UNVERIFIED");
+	git(root, "merge-base", "--is-ancestor", input.executorSha, mainSha);
+	git(root, "merge-base", "--is-ancestor", input.sourceSha, input.executorSha);
+	git(root, "check-ref-format", "refs/heads/" + input.branch);
 	const packagePath = env.AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE;
 	if (input.slot === "p3") {
 		assert(packagePath, "SESSION_ECI_SOURCE_UNVERIFIED");
@@ -404,17 +411,17 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		return { clusterUid, overlays, verifyPrivate: verifyPackage, privateSource: hash(packageBytes) };
 	}
 	const readRemote = () => sshRemote(git("/", "config", "--no-includes", "--file",
-		protectedFile(files.gitConfig), "--get-all", "remote.origin.url").trimEnd());
+		protectedFile(files.gitConfig!), "--get-all", "remote.origin.url").trimEnd());
 	const privateRemote = readRemote();
 	const { descriptor } = files;
 	assert(descriptor.slot === input.slot && descriptor.privateSource === input.privateSha &&
 		descriptor.repository === privateRemote, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 	const keyFingerprint = () => {
-		const key = run("ssh-keygen", ["-y", "-P", "", "-f", privatePath(files.deployKey)]).trim().split(/\s+/u)[1];
+		const key = run("ssh-keygen", ["-y", "-P", "", "-f", privatePath(files.deployKey!)]).trim().split(/\s+/u)[1];
 		assert(key && "SHA256:" + createHash("sha256").update(Buffer.from(key, "base64")).digest("base64").replace(/=+$/u, "") === descriptor.keyFingerprint,
 			"SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 	};
-	const hostsSha = () => hash(readFileSync(protectedFile(files.knownHosts)));
+	const hostsSha = () => hash(readFileSync(protectedFile(files.knownHosts!)));
 	const trustedHosts = hostsSha();
 	const verifyPrivate = () => {
 		files.verifyDescriptor();
@@ -422,12 +429,6 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		assert(readRemote() === privateRemote && hostsSha() === trustedHosts &&
 			main(privateRemote) === input.privateSha && hostsSha() === trustedHosts, "SESSION_ECI_SOURCE_UNVERIFIED");
 	};
-	assert(git(root, "rev-parse", "--show-toplevel").trim() === realpathSync(root) &&
-		git(root, "rev-parse", "HEAD").trim() === input.executorSha &&
-		git(root, "status", "--porcelain", "--untracked-files=all").trim() === "", "SESSION_ECI_SOURCE_UNVERIFIED");
-	git(root, "merge-base", "--is-ancestor", input.executorSha, mainSha);
-	git(root, "merge-base", "--is-ancestor", input.sourceSha, input.executorSha);
-	git(root, "check-ref-format", "refs/heads/" + input.branch);
 	verifyPrivate();
 	const privateFile = (path: string) => {
 		const file = "agent-infra/" + path;

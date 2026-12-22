@@ -249,13 +249,18 @@ export function provisionPreviewConfigurationPackage(
 	const value = packageInput instanceof Uint8Array ? parsePreviewConfigurationPackage(gunzipSync(bytes).toString("utf8")) : packageInput;
 	assert(value.slot === "p3" && value.namespace === previewNamespace("p3"));
 	const before = sourceSecret(kube);
+	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
 	if (expected?.version) assert(uuid.test(expected.version));
 	if (expected?.resourceVersion) assert(expected.resourceVersion === before?.metadata?.resourceVersion);
 	if (before) {
+		assert(before.metadata?.annotations?.[previewConfigurationMarker] === value.installationId);
 		const oldEncoded = before.data?.[previewConfigurationPackageKey];
 		if (oldEncoded) {
 			const old = decodePreviewConfigurationPackage(oldEncoded);
-			if (old.binding.version === value.version && old.binding.packageSha256 === packageSha256(bytes)) return old.binding;
+			if (old.binding.version === value.version) {
+				assert(old.binding.packageSha256 === packageSha256(bytes));
+				return old.binding;
+			}
 			assert(expected?.version === old.binding.version);
 		}
 		if (before.data?.["helm-repository"] || before.data?.["helm-deploy-key"] || before.data?.["known-hosts"])
