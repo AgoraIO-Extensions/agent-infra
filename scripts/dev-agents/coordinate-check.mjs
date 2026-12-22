@@ -1113,7 +1113,10 @@ function machines(run, held, previous, home = homedir()) {
 				if (
 					row.state === "done" ||
 					(row.repo !== "agent-infra" &&
-						!(row.kind === "chat" && row.workspace === reviewBot)) ||
+						!(
+							row.kind === "chat" &&
+							[reviewBot, "交付协调"].includes(row.workspace)
+						)) ||
 					(row.hostId && row.hostId !== "local")
 				)
 					continue;
@@ -1232,7 +1235,12 @@ function laneFacts(facts, lanes) {
 	};
 	const activeWorkspaces = new Map();
 	for (const row of lanes?.sessions ?? []) {
-		if (row.state === "done" || coordinatorSession(row)) continue;
+		if (row.state === "done") continue;
+		const own = coordinatorSession(row);
+		const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace ?? "");
+		if (match)
+			activeWorkspaces.set(`${match[1]}-${match[2]}`, row.orcaSessionId);
+		if (own) continue;
 		if (typeof row.orcaSessionId === "string") {
 			running.add(row.orcaSessionId);
 			runningByIdentity.set(row.orcaSessionId, row.orcaSessionId);
@@ -1253,9 +1261,6 @@ function laneFacts(facts, lanes) {
 				runningByHash.set(identityKey(identity), row.orcaSessionId);
 			}
 		}
-		const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace ?? "");
-		if (match)
-			activeWorkspaces.set(`${match[1]}-${match[2]}`, row.orcaSessionId);
 	}
 	const delegated = new Set(facts.coordinatorIssues ?? []);
 	const delegatedClaims = new Set(
@@ -1370,6 +1375,8 @@ function serializeLanes(lanes) {
 				kind,
 				parentSessionId,
 				parent_orca_session_id,
+				originChatSessionId,
+				botOwner,
 				namedIssue,
 				namedPr,
 				thread,
@@ -1389,6 +1396,8 @@ function serializeLanes(lanes) {
 				kind,
 				parentSessionId,
 				parent_orca_session_id,
+				originChatSessionId,
+				botOwner,
 				namedIssue,
 				namedPr,
 				thread,
