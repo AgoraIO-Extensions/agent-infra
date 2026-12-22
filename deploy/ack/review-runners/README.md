@@ -94,15 +94,27 @@ Kubernetes API 实时查询指定 ImageCache，拒绝源、UID、ID、完整镜�
 
 专用 job namespace 的准入以实时 ImageCache 为参数，限定原 hook 身份、无 token 的 job ServiceAccount、
 固定镜像和清理标签。拒绝请求自行携带缓存 ID（包括已验证 ID）、缓存选择标签、其他组的 ID 与自动匹配；继续由原验证策略核对
-全部隔离字段。Ready 状态改变、来源字段失配或源对象消失时，有效的原请求不注入缓存 ID，保留原冷拉路径。
-已选择的源在准入过程中失效或有效期不足时失败关闭，避免使用陈旧或无法验证的缓存。此时及时按回退操作恢复冷拉。
+全部隔离字段。Ready 状态改变、来源字段失配、源对象消失或有效期自然不足时，有效的原请求不注入缓存 ID，保留原冷拉路径。
+变更准入在 CREATE 阶段使用 API server 维护的 managedFields 时间作提前筛选，预留两秒边界余量；缺时钟时直接冷拉。
+最终验证仍以 API server 生成的 creationTimestamp 核对剩余完整有效期。已经选择的源在准入过程中失效时失败关闭。
 缓存选择只在 CREATE 注入，UPDATE 不可新增或更换缓存 ID；原有 RBAC、模板与工作流保持。
 
-回退先让新评审走托管并等在途专用评审结束，再移除 `jobImageCaches` 与 `--cache-kubeconfig`，
-重新渲染原策略，移除各 `-cache-job`、`-cache-action` 的 MutatingAdmissionPolicyBinding、
-ValidatingAdmissionPolicyBinding 及对应策略，恢复 `-job-pods` 禁止缓存 ID 的验证。
-服务端 dry-run 两类 Pod 应保留原镜像和 `eci-auto-imc=false`，拒绝显式 ID，再按原现场流程恢复评审。
-只停止配置或删除 ImageCache 对象不会自动移除对应准入，发布时须核对旧绑定已删除。缓存回收由原受控运维入口处理。
+启用或回退前，先让新评审走托管并等在途专用评审结束。缓存准入分阶段生效，不能把整组清单的一次 apply 当成原子切换。
+
+1. 启用时保持 `-job-pods` 原禁缓存验证。先安装每组 `-cache-job` / `-cache-action` 的
+   ValidatingAdmissionPolicy 及 Binding，回读配置，并以原 hook 身份提交仅预填本组选择标签、无缓存 ID 的服务端 dry-run，
+   核对专用验证策略已拒绝该样本。原通用禁缓存验证仍拒绝任何预填 ID。
+2. 再安装每组 MutatingAdmissionPolicy 及 Binding，核对已配置组的官方无凭据 Pod 服务端 dry-run
+   因注入 ID 而被原 `-job-pods` 拒绝，证明专用变更已生效。
+3. 最后放宽 `-job-pods` 至渲染后的策略。已配置组的官方样本须注入已核对的 ID，未配置组须冷拉，预填 ID 和标签的样本须拒绝，
+   再按原现场流程开展有界测试。
+
+回退先移除 `jobImageCaches` 与 `--cache-kubeconfig`，重新渲染并恢复 `-job-pods` 禁止缓存 ID 的验证。
+保持专用策略和绑定就位，通过服务端 dry-run 确认预填选择被通用策略拒绝；若原有效源仍就绪，其正常注入也应被通用策略拒绝；
+随后移除各 MutatingAdmissionPolicyBinding，再移除 ValidatingAdmissionPolicyBinding 与对应策略。
+确认两类 Pod 保留原镜像和 `eci-auto-imc=false`、拒绝显式 ID 后，按原现场流程恢复评审。
+只停止配置或删除 ImageCache 对象不会自动移除对应准入，发布时须核对旧绑定已删除。
+缓存回收由原受控运维入口处理。
 
 ## 离线验证和现场交接
 

@@ -230,8 +230,7 @@ function cacheValidation(
 	pullImage: string,
 	caches: VerifiedCache[],
 ) {
-	const disabled =
-		"!has(object.metadata.annotations) || !('k8s.aliyun.com/eci-imc-id' in object.metadata.annotations)";
+	const disabled = `!(${hasCacheId})`;
 	if (!caches.length) return disabled;
 	const selections = caches
 		.map(
@@ -286,12 +285,48 @@ function cacheAdmission(
 		],
 	};
 	const source = verifiedCacheSource(config, cache);
+	// The API server has not filled creationTimestamp when mutation runs.
+	// Its field manager supplies the CREATE time on normal hook requests.
+	// Use that time only to skip an unsuitable cache early; validation still
+	// checks the authoritative, server-filled creationTimestamp.
+	const selectionTime = `has(object.metadata.managedFields) && object.metadata.managedFields.size() > 0 && object.metadata.managedFields.all(f, has(f.time) && timestamp('${cache.expiresAt}') > timestamp(f.time) + duration('${cacheDeadlineSeconds + 2}s'))`;
 	const identity = `request.namespace == '${config.jobs}' && request.userInfo.username == '${hookIdentity(config)}' && object.spec.serviceAccountName == '${jobAccount}' && has(object.metadata.labels) && 'runner-pod' in object.metadata.labels`;
 	const podImages = cachePodImages(config, cache, reviewImage);
 	const targetImages = cachePodImages(config, cache, pullImage);
 	const patchPath = "/metadata/annotations/k8s.aliyun.com~1eci-imc-id";
 	const labelPath = "/metadata/labels/agent-infra.agora.io~1review-cache-kind";
 	return [
+		{
+			apiVersion: admissionApiVersion,
+			kind: "ValidatingAdmissionPolicy",
+			metadata,
+			spec: {
+				failurePolicy: "Fail",
+				paramKind,
+				matchConstraints: {
+					...matchConstraints,
+					objectSelector: { matchLabels: { [cacheKindLabel]: cache.kind } },
+				},
+				validations: [
+					{
+						expression: `(${hasCacheId}) && ${selectedCacheId} == '${cache.id}' && ${identity} && ${targetImages} && ${source} && has(object.metadata.creationTimestamp) && timestamp('${cache.expiresAt}') > timestamp(object.metadata.creationTimestamp) + duration('${cacheDeadlineSeconds}s')`,
+						message:
+							"The dedicated review ImageCache must have a valid live source and exact images.",
+					},
+				],
+			},
+		},
+		{
+			apiVersion: admissionApiVersion,
+			kind: "ValidatingAdmissionPolicyBinding",
+			metadata,
+			spec: {
+				policyName: name,
+				validationActions: ["Deny"],
+				matchResources: jobNamespaceMatch(config),
+				paramRef: { name: cache.name, parameterNotFoundAction: "Deny" },
+			},
+		},
 		{
 			apiVersion: admissionApiVersion,
 			kind: "MutatingAdmissionPolicy",
@@ -318,7 +353,7 @@ function cacheAdmission(
 						patchType: "JSONPatch",
 						jsonPatch: {
 							// An incoming ID, even the selected ID, is rejected by the validating policy.
-							expression: `((${hasCacheId}) || (${hasCacheKind})) ? [JSONPatch{op: "add", path: "${patchPath}", value: "rejected"}] : ((${source}) ? [JSONPatch{op: "add", path: "${patchPath}", value: "${cache.id}"}, JSONPatch{op: "add", path: "${labelPath}", value: "${cache.kind}"}] : [])`,
+							expression: `((${hasCacheId}) || (${hasCacheKind})) ? [JSONPatch{op: "add", path: "${patchPath}", value: "rejected"}] : ((${source}) && (${selectionTime}) ? [JSONPatch{op: "add", path: "${patchPath}", value: "${cache.id}"}, JSONPatch{op: "add", path: "${labelPath}", value: "${cache.kind}"}] : [])`,
 						},
 					},
 				],
@@ -332,43 +367,6 @@ function cacheAdmission(
 				policyName: name,
 				matchResources: jobNamespaceMatch(config),
 				paramRef: { name: cache.name, parameterNotFoundAction: "Allow" },
-			},
-		},
-		{
-			apiVersion: admissionApiVersion,
-			kind: "ValidatingAdmissionPolicy",
-			metadata,
-			spec: {
-				failurePolicy: "Fail",
-				paramKind,
-				matchConstraints: {
-					...matchConstraints,
-					objectSelector: { matchLabels: { [cacheKindLabel]: cache.kind } },
-				},
-				matchConditions: [
-					{
-						name: "selected-cache",
-						expression: `(${hasCacheId}) && ${selectedCacheId} == '${cache.id}'`,
-					},
-				],
-				validations: [
-					{
-						expression: `${identity} && ${targetImages} && ${source} && has(object.metadata.creationTimestamp) && timestamp('${cache.expiresAt}') > timestamp(object.metadata.creationTimestamp) + duration('${cacheDeadlineSeconds}s')`,
-						message:
-							"The dedicated review ImageCache must have a valid live source and exact images.",
-					},
-				],
-			},
-		},
-		{
-			apiVersion: admissionApiVersion,
-			kind: "ValidatingAdmissionPolicyBinding",
-			metadata,
-			spec: {
-				policyName: name,
-				validationActions: ["Deny"],
-				matchResources: jobNamespaceMatch(config),
-				paramRef: { name: cache.name, parameterNotFoundAction: "Deny" },
 			},
 		},
 	];
@@ -548,8 +546,8 @@ export function reviewBoundary(
 		namespace(config.jobs),
 		networkPolicy(config, config.registration, config.registrationHttpsCidrs),
 		networkPolicy(config, config.jobs, config.jobHttpsCidrs),
-		...jobAdmission(config, pullImage, caches),
 		...caches.flatMap((cache) => cacheAdmission(config, pullImage, cache)),
+		...jobAdmission(config, pullImage, caches),
 		...(config.jobImageRegistryHost ? jobImageMutation(config, pullImage) : []),
 		serviceAccount(hookAccount, config.registration, true),
 		serviceAccount(jobAccount, config.jobs, false),
