@@ -12,6 +12,7 @@ import {
 	type ConnectionRegistrationTemplateV1,
 	ConnectionRegistrationTemplateV1Schema,
 	connectionManualSupplyReferenceV1,
+	type PaseoStdioCandidateIdentityV1,
 	type RuntimeOAuthConfigurationV1,
 	RuntimeOAuthConfigurationV1Schema,
 } from "@agent-infra/contracts/runtime";
@@ -20,6 +21,7 @@ import {
 	resolveConnectionManualDynamicApprovalV1,
 	verifyConnectionRegistrationTemplateV1,
 } from "@agent-infra/contracts/runtime/connection-install-node";
+import type { StandardTemplateModelBindingV1 } from "@agent-infra/model-catalog";
 import {
 	type ConnectionInstallationCommandFactV1,
 	ConnectionInstallationErrorV1,
@@ -752,6 +754,15 @@ export interface ConnectionManualInstallationClaimV1 {
 		readonly expiresAt: number;
 	};
 	readonly current: ConnectionManualInstallationCurrentV1;
+	/** Worker-only evidence of the original receiver, for commands that can start new work. */
+	readonly receiver?:
+		| { readonly kind: "ordinary" | "legacy" | "denied" }
+		| {
+				readonly kind: "p3-stdio";
+				readonly candidate: PaseoStdioCandidateIdentityV1;
+				readonly templateBinding: StandardTemplateModelBindingV1;
+				readonly runtimeRevision: number;
+		  };
 	readonly installation: {
 		readonly template?: ConnectionRegistrationTemplateV1;
 		readonly registrationKey?: string;

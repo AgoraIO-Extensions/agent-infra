@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { isDeepStrictEqual } from "node:util";
 import {
 	type WorkspaceCheckpointPodProfileV1,
 	WorkspaceCheckpointPodProfileV1Schema,
@@ -15,14 +14,12 @@ import { resolveCurrentTaskUserV1 } from "@agent-infra/identity";
 import { bindStandardTemplateRegistryDeploymentV1 } from "@agent-infra/image-registry/deployment";
 import {
 	type AgentDefaultRelayKeyEndpointPolicyV1,
-	paseoStdioCandidateIdentityV1,
 	previewCandidateDecisionTokenFile,
 	previewCandidateSha256,
 	readSdkSessionWriteApprovalsV1,
 } from "@agent-infra/model-catalog";
 import { requireEvaluationObjectStorageV1 } from "@agent-infra/object-storage";
 import {
-	ConversationRuntimeHostError,
 	captureConnectionConsumerRegistrationPolicyV1,
 	ordinaryWorkerCapacitySha256V1,
 	parseEvaluationExperimentPolicyV1,
@@ -71,6 +68,7 @@ import {
 	assembleConnectionManualInstallationWorkerV1,
 	ConnectionManualInstallationWorkerUnavailableErrorV1,
 	connectionManualInstallationBootstrapV1,
+	connectionManualInstallationCandidateDecisionV1,
 } from "./connection-manual-installation-deployment.js";
 import {
 	type ConnectionManualPublicationV1,
@@ -102,6 +100,7 @@ import type { WecomEmployeeConfiguration } from "./oidc-wecom-identity.js";
 import { verifyPaseoStdioWithdrawalHostsV1 } from "./paseo-stdio-withdrawal.js";
 import {
 	createPreviewCandidateDecisionApp,
+	createWorkerCandidateDecisionHoldV1,
 	createWorkerPreviewCandidateAdoptionV1,
 } from "./preview-candidate-adoption.js";
 import {
@@ -1304,50 +1303,12 @@ async function createPreparedOwning(
 					candidateCredential,
 				)
 			: undefined;
-	const holdCandidateDecision: ConversationRuntimeOptionsV2["holdCandidateDecision"] =
-		candidate || expectedCandidateTarget
-			? async ({ agentId, actorId, principalKind, operation, session }) => {
-					if (
-						agentId !== (candidate?.target.agentId ?? expectedCandidateTarget)
-					)
-						return undefined;
-					if (stdio && session && !session.paseoStdioCandidate)
-						return undefined;
-					if (
-						session?.paseoStdioCandidate &&
-						(!stdio ||
-							!isDeepStrictEqual(
-								session.paseoStdioCandidate,
-								paseoStdioCandidateIdentityV1(stdio),
-							))
-					)
-						throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
-					if (
-						!candidate ||
-						!candidateAdoption ||
-						(!(operation === "session.reserve" && principalKind === "worker") &&
-							(principalKind !== "user" ||
-								!candidate.scope.userIds.includes(actorId)))
-					)
-						throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
-					const owner = candidateAdoption.localOwner(operation);
-					const { receipt } = await candidateAdoption.acquire(owner);
-					return Object.assign(
-						(assertReleaseCurrent?: () => Promise<void>) =>
-							candidateAdoption.release(owner, undefined, assertReleaseCurrent),
-						{
-							assertCurrent() {
-								if (receipt.validUntil <= Date.now())
-									throw new ConversationRuntimeHostError(
-										"RUNTIME_CANDIDATE_RENEWAL_REVOKED",
-										true,
-										{ notSent: true },
-									);
-							},
-						},
-					);
-				}
-			: undefined;
+	const holdCandidateDecision = createWorkerCandidateDecisionHoldV1({
+		stdio,
+		candidate,
+		expectedCandidateTarget,
+		adoption: candidateAdoption,
+	});
 
 	const workload = {
 		...productionWorkload,
@@ -1581,6 +1542,15 @@ async function createPreparedOwning(
 					signing,
 					serviceToken,
 					attemptOwner: instanceId,
+					candidateAgentId:
+						workload.policy.namespace === "agent-infra-preview-p3"
+							? (stdio?.target.agentId ?? expectedCandidateTarget)
+							: undefined,
+					holdCandidateDecision:
+						connectionManualInstallationCandidateDecisionV1(
+							workload,
+							holdCandidateDecision,
+						),
 				})
 			: undefined;
 	if (manualWorker)

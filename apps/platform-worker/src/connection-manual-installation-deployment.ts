@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { connectionHostDeploymentIdentityV1 } from "@agent-infra/contracts/runtime";
 import {
 	type ConnectionManualInstallationDeploymentV1,
@@ -12,7 +13,15 @@ import {
 	createConnectionInstallHostClientV1,
 } from "./connection-install-host-client.js";
 import { createConnectionInstallReadbackServerV1 } from "./connection-install-readback-server.js";
-import { createConnectionManualInstallationDrainV1 } from "./connection-manual-installation-drain.js";
+import {
+	type ConnectionManualInstallationDrainOptionsV1,
+	createConnectionManualInstallationDrainV1,
+} from "./connection-manual-installation-drain.js";
+import type { ConversationRuntimeOptionsV2 } from "./conversation-runtime.js";
+import {
+	type WorkerTemplateBindingSourceV1,
+	workerTemplateBindingsForAgentV1,
+} from "./single-agent-template-binding.js";
 
 type Enabled = Extract<
 	ConnectionManualInstallationDeploymentV1,
@@ -112,6 +121,39 @@ export interface ConnectionManualInstallationWorkerV1 {
 	close(): Promise<void>;
 }
 
+/** Use the same installed selection and deployment decision as ordinary Worker dispatch. */
+export function connectionManualInstallationCandidateDecisionV1(
+	workload: WorkerTemplateBindingSourceV1,
+	holdCandidateDecision: ConversationRuntimeOptionsV2["holdCandidateDecision"],
+): NonNullable<
+	ConnectionManualInstallationDrainOptionsV1["holdCandidateDecision"]
+> {
+	return async (claim, receiver) => {
+		const stdio = workload.paseoStdioCandidate;
+		const { reference, principal } = claim.authorization;
+		if (
+			!stdio ||
+			stdio.target.agentId !== reference.agentId ||
+			stdio.target.runtimeRevision !== receiver.runtimeRevision ||
+			!workerTemplateBindingsForAgentV1(
+				workload,
+				reference.agentId,
+				stdio.target.configurationRevision,
+			).some((binding) => isDeepStrictEqual(binding, receiver.templateBinding))
+		)
+			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+		const hold = await holdCandidateDecision?.({
+			agentId: reference.agentId,
+			actorId: principal.id,
+			principalKind: principal.kind,
+			operation: `connection.manual-install.${claim.command.command}`,
+			session: { paseoStdioCandidate: receiver.candidate },
+		});
+		if (!hold) throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+		return hold;
+	};
+}
+
 /**
  * #4199 C2 D5: the Worker production assembly of the exception route, from the
  * same enabled gate decision as the API. It builds the manual install Store,
@@ -133,6 +175,8 @@ export async function assembleConnectionManualInstallationWorkerV1(input: {
 	readonly serviceToken: string;
 	/** This process's outbox claim owner. */
 	readonly attemptOwner: string;
+	readonly candidateAgentId?: string;
+	readonly holdCandidateDecision?: ConnectionManualInstallationDrainOptionsV1["holdCandidateDecision"];
 	/** Listen address of the readback server; all interfaces when absent. */
 	readonly readbackHost?: string;
 }): Promise<ConnectionManualInstallationWorkerV1> {
@@ -186,6 +230,8 @@ export async function assembleConnectionManualInstallationWorkerV1(input: {
 			receiverPort: input.bootstrap.port,
 			deploymentWorkerId: input.signing.workerId,
 			attemptOwner: input.attemptOwner,
+			candidateAgentId: input.candidateAgentId,
+			holdCandidateDecision: input.holdCandidateDecision,
 		});
 		readback = createConnectionInstallReadbackServerV1({
 			key: key as string,

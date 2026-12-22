@@ -23,6 +23,21 @@ import type {
 } from "@agent-infra/platform-store";
 import type { SecretKeyringDecryptorV1 } from "@agent-infra/secret-store/worker";
 import type { ConnectionInstallHostClientV1 } from "./connection-install-host-client.js";
+import type { CandidateDecisionHoldV1 } from "./conversation-runtime.js";
+
+type CandidateReceiver = Extract<
+	NonNullable<ConnectionManualInstallationClaimV1["receiver"]>,
+	{ kind: "p3-stdio" }
+>;
+
+type DeliveryPhase = "supply" | "prepare" | "begin" | "confirm";
+type CandidateDelivery = {
+	readonly hold: CandidateDecisionHoldV1;
+	readonly commandId: string;
+	readonly authorizationId: string;
+	readonly validUntil: number;
+	phase?: DeliveryPhase;
+};
 
 type ExchangeInput = Parameters<
 	ConnectionInstallHostClientV1["confirmExchange"]
@@ -32,6 +47,7 @@ type Store = Pick<
 	PostgresConnectionManualInstallationStoreV1,
 	| "listPending"
 	| "claim"
+	| "rejectUndelivered"
 	| "fixSupply"
 	| "settleSupply"
 	| "recoverSupply"
@@ -63,6 +79,12 @@ export interface ConnectionManualInstallationDrainOptionsV1 {
 	readonly deploymentWorkerId: string;
 	/** Original outbox claim owner of this Worker process. */
 	readonly attemptOwner: string;
+	/** Candidate selection and registration belong to this Worker's deployment. */
+	readonly candidateAgentId?: string;
+	readonly holdCandidateDecision?: (
+		claim: ConnectionManualInstallationClaimV1,
+		receiver: CandidateReceiver,
+	) => Promise<CandidateDecisionHoldV1>;
 }
 
 function credentialRecordMatches(
@@ -110,6 +132,94 @@ export function createConnectionManualInstallationDrainV1(
 	});
 	const { store, host } = options;
 	const owner = options.attemptOwner;
+	// The coordinator keeps the original registration if its process is lost.
+	// A recovery response can only release this process's own handoff.
+	const uncertain = new Map<string, CandidateDelivery>();
+
+	function canSend(
+		decision: CandidateDelivery | undefined,
+		signal: AbortSignal,
+	) {
+		if (!decision) return true;
+		try {
+			signal.throwIfAborted();
+			decision.hold.assertCurrent();
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	function sending(
+		decision: CandidateDelivery | undefined,
+		phase: DeliveryPhase,
+	) {
+		if (!decision) return;
+		decision.phase = phase;
+		uncertain.set(decision.authorizationId, decision);
+	}
+
+	function delivered(decision: CandidateDelivery | undefined) {
+		if (!decision) return;
+		decision.phase = undefined;
+		if (uncertain.get(decision.authorizationId) === decision)
+			uncertain.delete(decision.authorizationId);
+	}
+
+	async function releaseRecovered(
+		authorizationId: string,
+		phase: DeliveryPhase,
+		commandId?: string,
+	) {
+		const decision = uncertain.get(authorizationId);
+		if (
+			decision?.phase !== phase ||
+			(commandId && decision.commandId !== commandId)
+		)
+			return;
+		await decision.hold();
+		delivered(decision);
+	}
+
+	async function acquireCandidate(claim: ConnectionManualInstallationClaimV1) {
+		const receiver = claim.receiver;
+		if (receiver?.kind === "p3-stdio") {
+			if (
+				options.namespace !== "agent-infra-preview-p3" ||
+				receiver.candidate.validUntil <= Date.now() ||
+				!options.holdCandidateDecision
+			)
+				throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+			return options.holdCandidateDecision(claim, receiver);
+		}
+		if (
+			receiver?.kind === "denied" ||
+			(receiver?.kind !== "ordinary" &&
+				claim.authorization.reference.agentId === options.candidateAgentId)
+		)
+			throw new Error("PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
+		return undefined;
+	}
+
+	async function rejectBeforeDispatch(
+		claim: ConnectionManualInstallationClaimV1,
+		kind: "prepare" | "begin" | "confirm",
+	) {
+		const { commandId, attemptId } = claim.command;
+		const attempt = {
+			commandId,
+			attemptId,
+			attemptOwner: owner,
+			authorizationId: claim.authorization.authorizationId,
+		};
+		if (kind === "prepare")
+			return store.settleRegistration({
+				...attempt,
+				command: kind,
+				response: { schemaVersion: 1, commandId, outcome: "rejected" },
+			});
+		return store.rejectUndelivered({ ...attempt, command: kind });
+	}
 
 	/** One delivery. Losing confirmation is a separate recovery state. */
 	async function supply(
@@ -118,6 +228,7 @@ export function createConnectionManualInstallationDrainV1(
 		registrationKey: string,
 		supplyAttemptId: string,
 		signal: AbortSignal,
+		decision?: CandidateDelivery,
 	): Promise<"confirmed" | "unknown" | "not_sent"> {
 		const attempt = {
 			commandId: claimed.command.commandId,
@@ -131,11 +242,15 @@ export function createConnectionManualInstallationDrainV1(
 			registrationKey,
 			supplyAttemptId,
 		});
-		if (!fixed || !credentialRecordMatches(fixed.ciphertext, fixed.binding))
+		if (
+			!fixed ||
+			!credentialRecordMatches(fixed.ciphertext, fixed.binding) ||
+			!canSend(decision, signal)
+		)
 			return "not_sent";
 		let credential: Uint8Array | undefined;
 		let deliveryStarted = false;
-		let delivered = false;
+		let acknowledged = false;
 		try {
 			const decrypted = await options.decryptor.decrypt({
 				encryptedRecord: fixed.ciphertext,
@@ -143,15 +258,17 @@ export function createConnectionManualInstallationDrainV1(
 			});
 			if (decrypted.outcome !== "decrypted") return "not_sent";
 			credential = decrypted.plaintext;
+			if (!canSend(decision, signal)) return "not_sent";
 			const { runtimeOrigin: _origin, ...target } = template.target;
 			deliveryStarted = true;
+			sending(decision, "supply");
 			await host.supply(
 				{ template, attemptId: supplyAttemptId, credential, target },
 				signal,
 			);
-			delivered = true;
+			acknowledged = true;
 		} catch {
-			delivered = false;
+			acknowledged = false;
 			// Fixed code only: the cause may quote TLS, request or credential data.
 			console.warn(
 				JSON.stringify({
@@ -168,14 +285,17 @@ export function createConnectionManualInstallationDrainV1(
 			command: "prepare",
 			authorizationId: claimed.authorization.authorizationId,
 			supplyAttemptId,
-			outcome: delivered ? "confirmed" : "unknown",
+			outcome: acknowledged ? "confirmed" : "unknown",
 		});
-		return settled && delivered ? "confirmed" : "unknown";
+		if (!settled || !acknowledged) return "unknown";
+		delivered(decision);
+		return "confirmed";
 	}
 
 	async function prepare(
 		claimed: ConnectionManualInstallationClaimV1,
 		signal: AbortSignal,
+		decision?: CandidateDelivery,
 	) {
 		const attempt = {
 			commandId: claimed.command.commandId,
@@ -229,6 +349,7 @@ export function createConnectionManualInstallationDrainV1(
 				registrationKey,
 				supplyAttemptId,
 				signal,
+				decision,
 			);
 			if (supplied === "unknown") return;
 			if (supplied !== "confirmed") return rejected();
@@ -248,16 +369,19 @@ export function createConnectionManualInstallationDrainV1(
 			registrationKey,
 		});
 		if (
+			!canSend(decision, signal) ||
 			!(await store.commitDelivery({
 				...attempt,
 				command: "prepare",
 				authorizationId: authorization.authorizationId,
 				deliveryDigest,
-			}))
+			})) ||
+			!canSend(decision, signal)
 		)
 			return rejected();
 		let response: ConnectionInstallCommandResponseV1 | undefined;
 		try {
+			sending(decision, "prepare");
 			response = await host.command(
 				{
 					authorizationExpiresAt: claimed.authorization.expiresAt,
@@ -272,12 +396,14 @@ export function createConnectionManualInstallationDrainV1(
 		} catch {
 			response = undefined;
 		}
-		return store.settleRegistration({
+		const settled = await store.settleRegistration({
 			...attempt,
 			command: "prepare",
 			authorizationId: authorization.authorizationId,
 			...(response ? { response } : {}),
 		});
+		if (settled !== "unknown" && settled !== "stale") delivered(decision);
+		return settled;
 	}
 
 	async function command(
@@ -365,14 +491,25 @@ export function createConnectionManualInstallationDrainV1(
 		} catch {
 			response = undefined;
 		}
-		if (originalSupplyUnknown)
-			return store.recoverSupply({
+		if (originalSupplyUnknown) {
+			const originalId = await store.recoverSupply({
 				...attempt,
 				authorizationId: claimed.authorization.authorizationId,
 				supplyAttemptId,
 				confirmed: response?.outcome === "supply_confirmed",
 			});
-		return settle(response);
+			if (originalId)
+				await releaseRecovered(
+					claimed.authorization.authorizationId,
+					"supply",
+					originalId,
+				);
+			return;
+		}
+		const settled = await settle(response);
+		if (kind === "status" && settled === "registered")
+			await releaseRecovered(claimed.authorization.authorizationId, "prepare");
+		return settled;
 	}
 
 	/**
@@ -384,6 +521,7 @@ export function createConnectionManualInstallationDrainV1(
 	async function confirm(
 		claimed: ConnectionManualInstallationClaimV1,
 		signal: AbortSignal,
+		decision?: CandidateDelivery,
 	) {
 		const authorizationId = claimed.authorization.authorizationId;
 		const attempt = {
@@ -434,6 +572,7 @@ export function createConnectionManualInstallationDrainV1(
 			}))
 		)
 			return;
+		if (!canSend(decision, signal)) return settle("rejected");
 		let response: ConnectionInstallConfirmBindingReadbackResponseV1 | undefined;
 		try {
 			response = await host.confirmBindingReadback(
@@ -444,11 +583,13 @@ export function createConnectionManualInstallationDrainV1(
 			response = undefined;
 		}
 		if (response?.outcome === "candidate") {
+			if (!canSend(decision, signal)) return settle("rejected");
 			const pinned = await store.commitConfirmPin({
 				...attempt,
 				confirmCommandId: claimed.command.commandId,
 				phaseCommandId: phase.phaseCommandId,
 				candidate: response.candidate,
+				...(decision && { candidateValidUntil: decision.validUntil }),
 			});
 			if (pinned.outcome !== "pinned") return;
 			const { commandId: _phase1, ...fixedInput } = request;
@@ -459,6 +600,7 @@ export function createConnectionManualInstallationDrainV1(
 				response.candidate,
 				claimed.authorization.expiresAt,
 				signal,
+				decision,
 			);
 		}
 		return settle(response?.outcome === "rejected" ? "rejected" : "unknown");
@@ -485,6 +627,7 @@ export function createConnectionManualInstallationDrainV1(
 		candidate: ExchangeInput["candidate"],
 		authorizationExpiresAt: number,
 		signal: AbortSignal,
+		decision?: CandidateDelivery,
 	) {
 		const phase = await store.openConfirmPhase({
 			...attempt,
@@ -517,8 +660,17 @@ export function createConnectionManualInstallationDrainV1(
 			}))
 		)
 			return;
+		if (!canSend(decision, signal))
+			return store.settleConfirmPhase({
+				...attempt,
+				confirmCommandId: fixedInput.confirmCommandId,
+				phaseCommandId: phase.phaseCommandId,
+				phase: "confirm_exchange",
+				outcome: "unknown",
+			});
 		let response: ConnectionInstallConfirmExchangeResponseV1 | undefined;
 		try {
+			sending(decision, "confirm");
 			response = await host.confirmExchange(
 				{ ...request, authorizationExpiresAt },
 				signal,
@@ -538,22 +690,31 @@ export function createConnectionManualInstallationDrainV1(
 		});
 		// §13.5.6 启用许可: only this exchange's own committed publication
 		// evidence, while the same attempt and installation Session binding still hold.
+		if (settled === "rejected") delivered(decision);
 		if (settled !== "exchanged") return settled;
 		const source = {
 			...attempt,
 			confirmCommandId: fixedInput.confirmCommandId,
 			exchangeCommandId: phase.phaseCommandId,
 		};
-		if (response?.publication) {
+		if (response?.publication && canSend(decision, signal)) {
 			const permitted = await store
-				.commitPermit({ ...source, publication: response.publication })
+				.commitPermit({
+					...source,
+					publication: response.publication,
+					...(decision && { candidateValidUntil: decision.validUntil }),
+				})
 				.catch(() => undefined);
-			if (permitted === "permitted") return permitted;
+			if (permitted === "permitted") {
+				delivered(decision);
+				return permitted;
+			}
 		}
 		// Only this attempt may write the permit and nothing is re-exchanged, so
 		// without one now none can follow: end the confirm at once so the
 		// original key is revoked while the installation Session binding still holds.
-		await store.endConfirmWithoutPermit(source);
+		if ((await store.endConfirmWithoutPermit(source)) === "unknown")
+			delivered(decision);
 		return settled;
 	}
 
@@ -561,6 +722,7 @@ export function createConnectionManualInstallationDrainV1(
 		claimed: ConnectionManualInstallationClaimV1,
 		kind: "begin" | "begin_status",
 		signal: AbortSignal,
+		decision?: CandidateDelivery,
 	) {
 		const attempt = {
 			commandId: claimed.command.commandId,
@@ -608,15 +770,18 @@ export function createConnectionManualInstallationDrainV1(
 				request,
 			});
 			if (
+				!canSend(decision, signal) ||
 				!(await store.commitDelivery({
 					...attempt,
 					command: "begin",
 					authorizationId,
 					deliveryDigest,
-				}))
+				})) ||
+				!canSend(decision, signal)
 			)
 				return unknown();
 			try {
+				sending(decision, "begin");
 				result = await host.firstBegin(
 					{
 						authorizationExpiresAt: claimed.authorization.expiresAt,
@@ -670,12 +835,22 @@ export function createConnectionManualInstallationDrainV1(
 				result = undefined;
 			}
 		}
-		return store.settleBegin({
+		const settled = await store.settleBegin({
 			...attempt,
 			command: kind,
 			authorizationId,
 			...(result ? { result } : {}),
 		});
+		if (settled === "mapped") {
+			delivered(decision);
+			if (kind === "begin_status" && context.beginCommandId)
+				await releaseRecovered(
+					authorizationId,
+					"begin",
+					context.beginCommandId,
+				);
+		}
+		return settled;
 	}
 
 	return {
@@ -700,20 +875,43 @@ export function createConnectionManualInstallationDrainV1(
 				if (!claimed) continue;
 				const bounded = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
 				try {
-					switch (claimed.command.command) {
+					const kind = claimed.command.command;
+					switch (kind) {
 						case "prepare":
-							await prepare(claimed, bounded);
+						case "begin":
+						case "confirm": {
+							let hold: CandidateDecisionHoldV1 | undefined;
+							try {
+								hold = await acquireCandidate(claimed);
+							} catch {
+								await rejectBeforeDispatch(claimed, kind);
+								break;
+							}
+							const decision: CandidateDelivery | undefined =
+								hold && claimed.receiver?.kind === "p3-stdio"
+									? {
+											hold,
+											commandId: claimed.command.commandId,
+											authorizationId: claimed.authorization.authorizationId,
+											validUntil: claimed.receiver.candidate.validUntil,
+										}
+									: undefined;
+							if (!canSend(decision, bounded))
+								await rejectBeforeDispatch(claimed, kind);
+							else if (kind === "prepare")
+								await prepare(claimed, bounded, decision);
+							else if (kind === "begin")
+								await begin(claimed, kind, bounded, decision);
+							else await confirm(claimed, bounded, decision);
+							if (decision && !decision.phase) await decision.hold();
 							break;
+						}
 						case "status":
 						case "revoke":
-							await command(claimed, claimed.command.command, bounded);
+							await command(claimed, kind, bounded);
 							break;
-						case "begin":
 						case "begin_status":
-							await begin(claimed, claimed.command.command, bounded);
-							break;
-						case "confirm":
-							await confirm(claimed, bounded);
+							await begin(claimed, kind, bounded);
 							break;
 					}
 					drained++;
