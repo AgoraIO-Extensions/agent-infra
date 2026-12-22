@@ -352,7 +352,8 @@ ConfigMap 的具名 `get`，首次交付还需在生产 workload namespace 创�
 pnpm build
 HISTORY_RECEIPT_TEST_IMAGE='sha256:<已核对的 API 镜像 ID>' \
 HISTORY_RECEIPT_TEST_DOCKER_CONTEXT='<本地 Docker context>' \
-node --test --test-name-pattern='exact API image reads the signed bytes' tests/production-deploy.test.mjs
+node --test --test-name-pattern='exact API image reads the signed bytes' \
+  tests/production-deploy-1.test.mjs tests/production-deploy-2.test.mjs tests/production-deploy-3.test.mjs
 ```
 
 ## 正式普通生产部署
