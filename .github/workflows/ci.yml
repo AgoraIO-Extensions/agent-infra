@@ -475,12 +475,14 @@ jobs:
         run: pnpm test:packages:serial:contracts
 
   repository-meta:
-    name: Repository meta tests
+    name: Repository meta tests (${{ matrix.shard }}/3)
     needs: [ci-exemption, changes]
     if: ${{ always() && !cancelled() && (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && needs.changes.outputs.source == 'true' }}
     runs-on: ubuntu-24.04
-    # Includes a workspace build and the full meta suite, which can exceed an hour.
-    timeout-minutes: 90
+    strategy:
+      matrix:
+        shard: [1, 2, 3]
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -510,7 +512,7 @@ jobs:
       - name: Run repository meta tests
         env:
           PLATFORM_LOCAL_DOCKER_CONTEXT: default
-        run: pnpm test:meta
+        run: pnpm test:meta -- --test-shard=${{ matrix.shard }}/3
 
   ci_heavy:
     name: CI heavy validation

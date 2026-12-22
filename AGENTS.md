@@ -151,7 +151,7 @@ ADR 只在一项决定同时满足三条时才写：难以逆转、有真实的�
 
 ## 本地验证
 
-提交前运行 `node scripts/dev-preflight.mjs plan`，按 receipt 执行 required 项并记录 skipped 的理由。
+提交前运行 `node scripts/dev-preflight.mjs plan`，按 receipt 执行 required 项并记录 skipped 的理由。`pnpm test:meta` 由 CI 运行，本地列入 `skipped`，理由为「由 CI 运行」。
 验证命令、适用范围及本地 Docker 的用途见[开发 Harness](docs/agents/development-harness.md#验证计划)。
 
 ## Local E2E Harness

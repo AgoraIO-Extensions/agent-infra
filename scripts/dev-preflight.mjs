@@ -274,7 +274,11 @@ export function validationPlan(files, sourceSha, options = {}) {
 				required.add("focused tests for changed modules");
 			}
 		}
-		if (codeChanged || scriptChanged) required.add("pnpm test:meta");
+		if (codeChanged || scriptChanged)
+			skipped.push({
+				command: "pnpm test:meta",
+				reason: "由 CI 运行",
+			});
 		else
 			skipped.push({
 				command: "pnpm test:meta",

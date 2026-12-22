@@ -141,11 +141,12 @@ test("the receiver verifies an archive that keeps progressing beyond the old att
     }
     response.writeHead(200, { "content-length": tar.length });
     let offset = 0;
+    const chunkSize = Math.ceil(tar.length / 4);
     const chunks = setInterval(() => {
-      response.write(tar.subarray(offset, offset + 4096));
-      offset += 4096;
+      response.write(tar.subarray(offset, offset + chunkSize));
+      offset += chunkSize;
       if (offset >= tar.length) response.end();
-    }, 225);
+    }, 400);
     response.on("close", () => clearInterval(chunks));
   });
 
