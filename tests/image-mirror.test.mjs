@@ -1451,12 +1451,14 @@ test("classifies one timed-out copy and continues the remaining images", async (
 	);
 });
 
-test("stops starting images after the bounded mirror budget", async () => {
+test("keeps a slow progressing first image and follows with the remaining image", async () => {
 	let clock = 0;
 	const registry = fakeRegistry();
+	const copy = registry.copy;
+	const costs = [10 * mirrorCommandTimeoutMs, mirrorCommandTimeoutMs];
 	registry.copy = (...args) => {
-		clock = mirrorBudgetMs;
-		fakeRegistry().copy(...args);
+		clock += costs.shift();
+		copy(...args);
 	};
 	const planned = ["web", "platform-api"].map((name) => ({
 		name,
@@ -1469,14 +1471,46 @@ test("stops starting images after the bounded mirror budget", async () => {
 		registry,
 		() => clock,
 	);
+	assert.deepEqual(
+		receipt.images.map(({ name, status }) => [name, status]),
+		[["web", "copied"], ["platform-api", "copied"]],
+	);
+});
+
+test("stops starting images after the bounded mirror budget", async () => {
+	let clock = 0;
+	const registry = fakeRegistry();
+	registry.copy = (...args) => {
+		clock = mirrorBudgetMs;
+		fakeRegistry().copy(...args);
+	};
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const reports = [];
+	const receipt = await mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		() => clock,
+		undefined,
+		(name, status, durationSeconds, reason) => reports.push({ name, status, durationSeconds, reason }),
+	);
 	assert.equal(receipt.status, "failed");
 	assert.deepEqual(
 		receipt.images.map(({ status, reason }) => [status, reason]),
 		[
 			["failed", "MIRROR_TOTAL_TIMEOUT"],
-			["failed", "MIRROR_TOTAL_TIMEOUT"],
+			["failed", "MIRROR_NOT_STARTED"],
 		],
 	);
+	assert.deepEqual(reports.map(({ name, status, reason }) => [name, status, reason]), [
+		["web", "processing", undefined],
+		["web", "failed", "MIRROR_TOTAL_TIMEOUT"],
+		["platform-api", "failed", "MIRROR_NOT_STARTED"],
+	]);
 });
 
 test("stops retrying copy when the mirror budget is exhausted", async () => {
@@ -2087,8 +2121,8 @@ test("copy CLI kills an active stream at the total budget with no retry or targe
 	assert.deepEqual(
 		rows
 			.filter(({ name }) => name === "platform-api")
-			.map(({ status }) => status),
-		["failed"],
+			.map(({ status, reason }) => [status, reason]),
+		[["failed", "MIRROR_NOT_STARTED"]],
 	);
 });
 

@@ -357,7 +357,7 @@ export function parseSourcePrefixes(text: string | undefined, mode?: unknown) {
 	return [selected];
 }
 
-type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number) => void;
+type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number, reason?: string) => void;
 
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
 export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix],
@@ -497,7 +497,7 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				};
 				try {
 					reportOperation({ stage: "copy", ...sequence });
-					await registry.copy(reference, target.tag, target.pinned, copyDeadline(),
+				await registry.copy(reference, target.tag, target.pinned, copyDeadline(),
 						reportProgress && ((progress) =>
 							reportProgress(image.name, { event: "mirror_copy_progress", stage: "copy", ...sequence, ...progress })),
 						observation);
@@ -525,11 +525,25 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		return result("failed", reason);
 	}
 	const images: MirrorResult[] = [];
+	let totalTimedOut = false;
 	for (const image of plan.images) {
-		if (now() < copyDeadline()) report?.(image.name, "processing", 0);
+		if (totalTimedOut || now() >= copyDeadline()) {
+			const result: MirrorResult = {
+				name: image.name,
+				digest: image.digest,
+				status: "failed",
+				reason: "MIRROR_NOT_STARTED",
+				durationSeconds: 0,
+			};
+			images.push(result);
+			report?.(result.name, result.status, result.durationSeconds, result.reason);
+			continue;
+		}
+		report?.(image.name, "processing", 0);
 		const result = await mirrorImage(image);
 		images.push(result);
-		report?.(result.name, result.status, result.durationSeconds);
+		report?.(result.name, result.status, result.durationSeconds, result.reason);
+		if (result.reason === "MIRROR_TOTAL_TIMEOUT" || now() >= copyDeadline()) totalTimedOut = true;
 	}
 	const receiverRuntime = plan.publication && images.some(({ name }) => name === receiverRuntimeImageName)
 		? { publication: plan.publication, prefixSha256: sha256(prefix).slice(7), platform: "linux/amd64" as const }
@@ -983,7 +997,8 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				return { mediaType: manifest.mediaType, os: config.os, architecture: config.architecture, blobs: manifestBlobs(bytes), manifest: bytes };
 			},
 			copy(source, tag, _pinned, deadline, reportProgress, observation) {
-				return copyWithDeadline(crane, source, tag, env, deadline, prefix.split("/")[0] as string, sourceHosts, reportProgress, observation);
+				return copyWithDeadline(crane, source, tag, env, deadline,
+					prefix.split("/")[0] as string, sourceHosts, reportProgress, observation);
 			},
 			mount(repository, digest, from, deadline) {
 				return mountBlob(repository, digest, from, {
@@ -991,7 +1006,7 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 				}, deadline, now);
 			},
 		}, now, sources,
-		(name, status, durationSeconds) => console.info(JSON.stringify({ name, status, durationSeconds })),
+		(name, status, durationSeconds, reason) => console.info(JSON.stringify({ name, status, durationSeconds, ...(reason ? { reason } : {}) })),
 		(name, progress) => console.info(JSON.stringify({ name, ...progress })));
 	} finally {
 		await rm(config, { recursive: true, force: true });
