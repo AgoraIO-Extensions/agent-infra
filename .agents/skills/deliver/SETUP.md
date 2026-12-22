@@ -1,9 +1,9 @@
 # 本机设置
 
-为本机启用巡检定时任务和 Codex hooks。每人每台机器执行一次；换了 checkout 位置、通知方式或重装 Codex 后再执行一次。
-只写用户级配置，不改仓库。
+旧巡检已按[工作流 §6](../../../docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)停用。
+下文仅供核对旧配置，不执行巡检设置或恢复定时任务。当前手动交付见 [deliver](SKILL.md)。
 
-在 Codex Desktop 里新开一个专用对话执行。巡检 heartbeat 挂在这个对话上，每 15 分钟在这里跑一轮，这个对话只用于巡检。
+旧巡检的 heartbeat 挂在 Codex Desktop 的专用对话上。
 巡检的行为和 hooks 的入口见[开发 Harness](../../../docs/agents/development-harness.md#codex-hooks)。
 
 ## 1. 探查

@@ -24,14 +24,6 @@ import { supervise } from "../scripts/dev-agents/supervise.mjs";
 const now = Date.parse("2026-12-22T15:00:00Z");
 const hour = 3_600_000;
 const remote = "10.90.0.129";
-// Only the coordinator probes hosts. A readable fixture keeps a queued
-// proposal from looking like a successful handoff in the shared-round tests.
-const sysctl = "{ 1 2 3 }\n8\n8589934592\ntotal = 0M used = 0M free = 0M\n";
-const vmStat = `Mach Virtual Memory Statistics: (page size of 4096 bytes)
-Pages free: 500000.
-Pages purgeable: 10000.
-File-backed pages: 200000.
-`;
 const repository = {
 	id: 13,
 	full_name: "AgoraIO-Extensions/agent-infra",
@@ -99,10 +91,6 @@ function fixture(t) {
 	};
 	function run(bin, args, input) {
 		data.calls.push([bin, ...args]);
-		if (bin === "sysctl") return sysctl;
-		if (bin === "vm_stat") return vmStat;
-		if (bin === "ssh" && args.at(-1).startsWith("sysctl "))
-			return sysctl + vmStat;
 		if (bin === "ssh") return data.ssh(args, input);
 		if (bin === "git" && args[0] === "worktree") return data.git;
 		if (bin === "git" && args[0] === "log")
@@ -1048,12 +1036,6 @@ test("concurrent coordinator and supervisor processes share one read across midn
 	const install = (name, body) =>
 		writeFileSync(join(f.home, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
 	install("git", `printf '%s' '${f.git}'`);
-	install("sysctl", `printf '%s' '${sysctl}'`);
-	install("vm_stat", `printf '%s' '${vmStat}'`);
-	install(
-		"ssh",
-		`case "$*" in *"sysctl -n vm.loadavg"*) printf '%s' '${sysctl + vmStat}' ;; *) exit 2 ;; esac`,
-	);
 	install(
 		"gh",
 		`for arg do last="$arg"; done

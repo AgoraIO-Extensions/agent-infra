@@ -17,9 +17,24 @@ Agent Runtime 或 Connection 的运行职责。
   Blocker Reconciler 和 Workflow Outcome 通知/自动重开 Issue 链路均退役。
 - 本地验证、受控 fixture 与真实外部验收分别记录；未执行、失败或跳过不能描述为完成。
 
-本地开发可使用仓库定义的 Codex Agent（实现、评审、发布、验收），定义与派单规则见
-[`AGENTS.md`](../../AGENTS.md#codex-agents) 和 [ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md)。
-GitHub Issue、依赖、PR、CI 和 Project 仍是事实源；本地记录不替代权威状态或人工门禁。
+交付协调和上线负责人按 [AGENTS.md 的职责划分](../../AGENTS.md#交付方式) 安排独立的 Orca 会话。
+项目范围和决定记在 Issue，手动推进见 [deliver](../../.agents/skills/deliver/SKILL.md)。
+
+### 2.1 五项交付规则
+
+1. **在途 PR**。交付协调的定时检查只发现空闲和新事件。每个在途 PR 由唯一的负责会话按 GitHub 原生结果接续。
+   核对当前完整 head、对应请求、workflow run ID 和 attempt，同一结果只处理一次。发出请求后第 6 分钟首次复查，
+   之后每 10 分钟复查一次。不多头轮询，不重复请求。独立评审和合入前仍须按 [§7.3](#73-automated-pr-review)
+   和 [§9](#9-合并) 核实原生证据。
+2. **反复返工**。同类问题连续两轮未通过时，暂停逐条打补丁。先归因，由交付协调组织重看设计、缩小范围或拆分，
+   再集中复审。独立评审和全部门禁照常执行，不按轮数放行。
+3. **异常恢复**。只依赖结构化记录和原回执。缺证或冲突时只挂起受影响的部分，写明缺什么、到哪里对账，
+   继续其他独立工作。结果未知的操作不重放，不从残缺的 Markdown 推断成功或自动恢复。
+4. **首次送审**。涉及状态、并发、跨日、中断或恢复的改动，首次送审前集中验证正常、并发、跨日、中断、
+   缺损或乱序、结果未知、恢复后继续这些场景。同类问题成组修复后一次交回。
+5. **提交与 CI**。同一轮修复先在本地验证，再合成一次 push，避免中间版本反复触发 CI。最终 head 仍跑全量 CI。
+   具体作业由 [CI](../../.github/workflows/ci.yml) 按变更路径选择，按 [§7.2](#72-基础-gate) 区分执行、跳过和豁免。
+   本地验证范围见 [AGENTS.md](../../AGENTS.md#本地验证)。
 
 ## 3. 需求与文档依据
 
@@ -30,7 +45,7 @@ GitHub Issue、依赖、PR、CI 和 Project 仍是事实源；本地记录不替
 ## 4. 身份与配置
 
 - `CODEOWNERS` 使用 `@AgoraIO-Extensions/agent-infra-owners` 进行责任路由。人工 Approve 不是
-  合并前置条件；现场 AC 由 Daily 验收会话验证，见 [§10.2](#102-现场-ac-签收与版本回归)。
+  合并前置条件。现场 AC 由独立验收会话验证，见 [§10.2](#102-现场-ac-签收与版本回归)。
 - Issue Gate 直接使用 GitHub Actions 原生 job 结果，不调用 Check Run 写接口。
 - `main` 唯一的 required status check 是 GitHub Actions App `15368` 的 `PR Gate`。
   GitHub 另行要求所有 review thread 已解决。看到 `All comments must be resolved` 时，处理并解决相应讨论。
@@ -77,8 +92,9 @@ Handoff-From: <当前认领会话 ID 或 none>
 不可变用户 ID 逐值相同；后一种核对不依赖 Actions token 对私有组织成员身份的可见性。
 只比较 API 的实际作者身份，不采信评论正文、用户名相似性或自报来源；缺失、非法 ID、Bot 或
 其他作者不能凭 `CONTRIBUTOR` / `NONE` 取得交接权。读取身份或评论失败时 fail closed。
-无效评论不改变认领；认领会话需要并行拆成 GitHub sub-issue。会话 ID 仅作追踪标识，不得包含
-凭证或会话正文。
+无效评论不改变认领。一个 Issue 可由多个 PR 交付（[§7.1](#71-pr-内容)），所有 Agent PR 适用同一认领检查
+（[§7.2](#72-基础-gate)）。并行工作需要各自认领时，拆成 GitHub sub-issue。
+会话 ID 仅作追踪标识，不得包含凭证或会话正文。
 
 ### 5.4 依赖
 
@@ -97,13 +113,11 @@ required、skipped 和 reason；跳过不等于通过。开发、重试和修复
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
-例外是仓库 `.codex/agents/` 定义的四个 Codex Agent：它们由人发起的主会话派出，按
-[ADR-0059](../adr/0059-repository-codex-agents-guarded-by-hooks.md) 的边界工作，评审 Agent 按
-[§9](#9-合并) 执行原生合入。用户执行 `/deliver setup` 登记的巡检 heartbeat 可为仍负责未关闭 Issue 的主会话开出接替会话，视同由人发起。
-适用条件为原会话已归档或找不到（#5175），或者 Codex 主会话租约已过期且有超过 2 小时未读的通知（#5317）。
-巡检先等待 30 分钟，重新核对有效认领与本地负责关系，开会话前再次复查。接替会话沿用原 goal，按
-[§5.3](#53-issue-认领与交接) 认领原会话负责的 Issue。封禁只提示用户（#5226）。执行细节见
-[开发 Harness](../agents/development-harness.md#codex-hooks)。其他例外须取得负责人确认，一次性例外写在对应 Issue 正文的
+经用户授权的交付按 [AGENTS.md](../../AGENTS.md#交付方式) 分派，独立评审会话按
+[§9](#9-合并) 执行原生合入。旧巡检和 Daily 验收定时任务按
+[#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。交付协调的定时检查不授权接替已有会话。
+确需交接时先核实授权，再按 [§5.3](#53-issue-认领与交接) 变更认领。
+一次性例外须取得负责人确认，写在对应 Issue 正文的
 「已定 / 不做」，不写进本 Spec；skill 的默认行为不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
@@ -236,12 +250,12 @@ Daily 回执绑定受测 SHA、验证器 SHA、run 和 attempt；每个 release 
 ### 7.4 人工处理标记
 
 自动化不能覆盖真实环境、视觉、权限或外部系统验收时，写成主 Issue 的现场 AC（[§5.1](#51-issue-创建与确认)），
-由 Daily 验收会话验证；需要人工处理时在 PR 正文写清内容并添加 `ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
+由独立验收会话按 [§10.2](#102-现场-ac-签收与版本回归) 验证。需要人工处理时在 PR 正文写清内容并添加 `ready-for-human`。该标签表示事后人工处理或验证的可见标记，不触发 workflow，不产生 required
 check，也不会因添加、移除或新 commit 阻塞合并。事后复核记录不改变人工 Approve 的可选性质。
 
 ## 8. 失败处理
 
-CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评论，修复后重新提交或重跑。
+CI 或实现验证失败时，负责会话查看原生日志和评论，按 [§2.1](#21-五项交付规则) 排查并处理。
 不通过后台 Worker 自动重试、修复、创建 blocker、发布派生终态 Check 或发送专用终态通知。
 合入后发现问题由负责人创建或重开 Issue，决定修复或回退，不自动改动 Issue 生命周期。
 
@@ -251,7 +265,7 @@ CI 或实现验证失败时由负责人、本地 Agent 查看原生日志和评�
 人工事前评审和 CODEOWNER approval 都不是合并条件。同仓库、目标为默认分支的非 Draft PR
 由独立评审 Agent 等待当前完整 head 的 PR-Agent 评审，按 [§7.3](#73-automated-pr-review) 处理讨论，
 再完成同一 head 的 Standards 和 Spec 独立评审。
-required checks 尚未通过时，主会话等待并在检查通过后唤醒同一评审 Agent。等待期间不登记 auto-merge。
+required checks 尚未通过时，由 PR 负责会话按 [§2.1](#21-五项交付规则) 接续，检查通过后由原评审会话继续。等待期间不登记 auto-merge。
 评审 Agent 合入前回读当前完整 head、评审 PASS、讨论状态和全部 required checks。确认条件均满足后，
 执行 `gh pr merge <PR> --squash --match-head-commit <已评审的完整 head SHA>`。
 PR 写 `Closes` 且主 Issue 仍有未勾选的现场 AC 时，评审 Agent 在执行合入命令前给主 Issue 加 `acceptance:pending`。
@@ -335,8 +349,9 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 交付物本身是现场操作的 Issue 在操作完成并取证后关闭，不用该标签；它与为下游取证保持开放的验收 Issue（[§5.4](#54-依赖)）统称
 未关闭的现场 Issue，由负责会话派验收 Agent 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
 
-Daily 验收会话按 [deliver 的 Daily](../../.agents/skills/deliver/DAILY.md) 定时唤醒，只验带 `acceptance:pending` 的已关闭 Issue。
-AC 所需的提交已部署到 AC 要求的环境时，派非实现者的验收 Agent 验证。通过的勾选并附证据。失败的标为「失败，转 #<新 Issue>」，
+部署成功后由上线负责人按 [AGENTS.md](../../AGENTS.md#交付方式) 开独立验收会话。已关闭 Issue 只验带 `acceptance:pending` 的项。
+旧 [Daily 验收](../../.agents/skills/deliver/DAILY.md)的停用范围见 [§6](#6-本地实现与验证)。
+确认 AC 所需的提交已部署到要求的环境再验证。通过的勾选并附证据。失败的标为「失败，转 #<新 Issue>」，
 新 Issue 链接原 Issue、部署版本和失败证据，安全类失败为 `priority:P0`，原 Issue 不重开，回滚按[失败处理](#8-失败处理)决定。
 环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与的步骤按 Daily 的[汇总规则](../../.agents/skills/deliver/DAILY.md#验收轮)只提醒新出现的事项，不登记为卡点。
 
