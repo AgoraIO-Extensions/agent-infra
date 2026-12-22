@@ -55,10 +55,11 @@ Issue 认领、交接和 Issue Gate 的会话一致性规则见[工作流 Spec �
 
 - 手动推进见 [deliver](.agents/skills/deliver/SKILL.md)。不把上述工作交给常驻专业 bot 或旧的仓库子 Agent。
   评审和验收不改实现、不推分支、不做部署写操作。角色权限检查见[开发 Harness](docs/agents/development-harness.md#codex-hooks)。
-- 开会话前按任务和两机负载选择位置。开发优先放 129，评审和只读验收优先放本机。
-  发布、监督及使用本机已登录浏览器或桌面的验收只放本机。以
-  [`coordinate-check.mjs` 的 `placement` 和 `limits`](scripts/dev-agents/coordinate-check.mjs) 判断容量与排队，
-  上限切换条件和证据见 [#6017 第 7 条及「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
+- 开会话前按任务和两机资源选择位置。开发优先放 129，评审和只读验收优先放本机。
+  发布、监督及使用本机已登录浏览器或桌面的验收只放本机。会话计数和重任务并发见
+  [#6017 第 5、7 条](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)。
+  开发会话上限、负载、可用内存和 swap 门槛在 AC-13 的脚本改动合入 main 前以该票第 7 条的表为准，
+  合入后以 [`coordinate-check.mjs` 的 `limits` 和 `placement`](scripts/dev-agents/coordinate-check.mjs)为准。
 - 远程派单只写 Issue、PR、分支和提交，不传本机路径或凭据。远程会话只在自己的 worktree 提交，不 push、不用 `gh`。
   交付协调在本机取回提交。Git 推送和 GitHub 操作都在本机完成。
 - 并行任务各从最新 `origin/main` 开独立 worktree，不叠加在途分支。同一文件可以并行修改，后合入方用

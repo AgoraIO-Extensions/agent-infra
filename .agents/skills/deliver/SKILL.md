@@ -47,10 +47,10 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
 
 ## 4. 推进
 
-交付协调按 [AGENTS.md](../../../AGENTS.md#交付方式) 为开发、评审、发布、验收分别开独立的 Orca 会话，完成即关。
+交付协调为开发、评审、发布、验收分别开独立的 Orca 会话，完成即关。
 只经 GitHub 的 Issue、PR、评审和运行结果交接。评审和验收各用与实现不同的模型，都不读开发会话。
-派单前核对 [`coordinate-check.mjs` 的 `placement` 和 `limits`](../../../scripts/dev-agents/coordinate-check.mjs)，
-保留在途安排。远程只在自己的 worktree 提交，交回分支、worktree 和完整 SHA，推送和 GitHub 操作在本机完成。
+派单前按[交付方式](../../../AGENTS.md#交付方式)核对当前适用的资源门槛和两机读数，保留在途安排。
+远程只在自己的 worktree 提交，交回分支、worktree 和完整 SHA，推送和 GitHub 操作在本机完成。
 
 - 开发用 Codex、`dev-<Issue>` 和独立 worktree。按[开发 Harness](../../../docs/agents/development-harness.md#创建-worktree)核对起点，
   按[本地验证](../../../AGENTS.md#本地验证)留存预检结果。送审、提交、在途 PR、返工与恢复均按
