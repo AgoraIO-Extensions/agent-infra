@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-	isP3StatusCommand,
+	isP3ObservationCommand,
 	observeP3Caller,
 	renderCallerObservation,
 } from "../scripts/dev-agents/caller-diagnostic.mjs";
@@ -65,28 +65,30 @@ const env = {
 	ORCA_ENVIRONMENT: "",
 };
 
-test("only the explicit local p3 status command participates", () => {
+test("only the explicit local p3 observation command participates", () => {
 	assert.equal(
-		isP3StatusCommand(
-			"gh workflow run deploy-preview.yml -f slot=p3 -f command=status",
+		isP3ObservationCommand(
+			"node scripts/dev-agents/caller-diagnostic.mjs --observe-p3",
 		),
 		true,
 	);
 	for (const command of [
+		"gh workflow run deploy-preview.yml -f slot=p3 -f command=status",
+		"node scripts/dev-agents/caller-diagnostic.mjs",
+		"node scripts/dev-agents/caller-diagnostic.mjs --observe-p3 extra",
 		"gh workflow run deploy-preview.yml -f slot=p2 -f command=status",
 		"gh workflow run deploy-preview.yml -f slot=p3 -f command=deploy",
 		"gh workflow run deploy-production.yml -f slot=p3 -f command=status",
 		"gh workflow run deploy-preview.yml -f slot=p3 -f command=status && git status",
 	])
-		assert.equal(isP3StatusCommand(command), false, command);
+		assert.equal(isP3ObservationCommand(command), false, command);
 });
 
 test("one observation reads caller, place, task and worker records and returns only match/count", () => {
 	const calls = [];
 	const observed = observeP3Caller(
 		{
-			command:
-				"gh workflow run deploy-preview.yml -f slot=p3 -f command=status",
+			command: "node scripts/dev-agents/caller-diagnostic.mjs --observe-p3",
 			cwd,
 			env,
 			now,
@@ -106,8 +108,7 @@ test("one observation reads caller, place, task and worker records and returns o
 });
 
 test("missing, ambiguous and timeout reads stay unverified without throwing", () => {
-	const command =
-		"gh workflow run deploy-preview.yml -f slot=p3 -f command=status";
+	const command = "node scripts/dev-agents/caller-diagnostic.mjs --observe-p3";
 	const missing = observeP3Caller({ command, cwd, env, now }, () => null);
 	assert.deepEqual(missing, {
 		status: "unverified",
@@ -141,8 +142,7 @@ test("ordinary environments and calls are untouched", () => {
 	assert.equal(
 		observeP3Caller(
 			{
-				command:
-					"gh workflow run deploy-preview.yml -f slot=p3 -f command=status",
+				command: "node scripts/dev-agents/caller-diagnostic.mjs --observe-p3",
 				cwd,
 				env: { ...env, ORCA_ENVIRONMENT: "remote" },
 				now,
@@ -176,7 +176,7 @@ test("the hook can use a synthetic callback without requiring shared state", asy
 		tool_input: { command },
 	});
 	const result = await handle(
-		payload("gh workflow run deploy-preview.yml -f slot=p3 -f command=status"),
+		payload("node scripts/dev-agents/caller-diagnostic.mjs --observe-p3"),
 		{
 			dir,
 			queued: [],

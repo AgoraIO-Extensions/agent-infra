@@ -1,11 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { observeCallerDispatch } from "./caller-observation.mjs";
-import { optionValues, shellCommands } from "./shell.mjs";
+import { shellCommands } from "./shell.mjs";
 
-const WORKFLOW = "deploy-preview.yml";
 const CLI_TIMEOUT_MS = 5_000;
-const FIELD_FLAGS = ["-f", "-F", "--field", "--raw-field"];
 const DIAGNOSTIC_ENVIRONMENT_KEYS = [
 	"HOME",
 	"PATH",
@@ -47,28 +45,17 @@ function jsonRead(executable, args, env) {
 	}
 }
 
-function field(argv, key) {
-	const values = optionValues(argv, FIELD_FLAGS);
-	return (
-		values
-			.find((value) => value.startsWith(`${key}=`))
-			?.slice(key.length + 1) ?? ""
-	);
-}
-
-export function isP3StatusCommand(command) {
+export function isP3ObservationCommand(command) {
 	if (typeof command !== "string") return false;
 	const commands = shellCommands(command);
 	if (commands.length !== 1 || commands[0].script || commands[0].compound)
 		return false;
-	const [program, group, action, workflow] = commands[0].argv;
+	const [program, entry, flag] = commands[0].argv;
 	return (
-		program === "gh" &&
-		group === "workflow" &&
-		action === "run" &&
-		workflow?.toLowerCase().split("@")[0].split("/").at(-1) === WORKFLOW &&
-		field(commands[0].argv, "slot") === "p3" &&
-		field(commands[0].argv, "command") === "status"
+		program === "node" &&
+		entry === "scripts/dev-agents/caller-diagnostic.mjs" &&
+		flag === "--observe-p3" &&
+		commands[0].argv.length === 3
 	);
 }
 
@@ -112,14 +99,14 @@ function normalizeCaller(caller) {
 }
 
 /**
- * Run one read-only p3 status comparison after the synchronous guard has
+ * Run one read-only p3 observation after the synchronous guard has
  * completed. The CLI records are held in memory and reduced to status/count.
  */
 export function observeP3Caller(
 	{ command, cwd, env = process.env, now = Date.now() } = {},
 	read = jsonRead,
 ) {
-	if (!isP3StatusCommand(command)) return null;
+	if (!isP3ObservationCommand(command)) return null;
 	if (env?.ORCA_ENVIRONMENT && env.ORCA_ENVIRONMENT !== "local")
 		return unknown(now);
 	if (
@@ -170,7 +157,7 @@ export function observeP3Caller(
 			dispatches: [],
 			scope: {
 				repository: "AgoraIO-Extensions/agent-infra",
-				workflow: WORKFLOW,
+				workflow: "deploy-preview.yml",
 				slot: "p3",
 				command: "status",
 			},
@@ -236,7 +223,7 @@ export function observeP3Caller(
 		],
 		scope: {
 			repository: "AgoraIO-Extensions/agent-infra",
-			workflow: WORKFLOW,
+			workflow: "deploy-preview.yml",
 			slot: "p3",
 			command: "status",
 		},
