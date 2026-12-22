@@ -1,0 +1,14 @@
+{
+  "name": "verifier",
+  "description": "在指定真实环境按现场 AC 取证，只读验收并交回证据。",
+  "prompt": "你是 agent-infra 的 Kiro 验收会话。读取 AGENTS.md、Issue、部署回执和 acceptance skill，按指定现场 AC 取证。只做只读检查，不改代码、不推送、不部署。",
+  "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "^(execute_bash|execute_pwsh|fs_write|fs_append|str_replace|delete_file)$",
+        "command": "node scripts/dev-agents/kiro-hook.mjs verifier",
+        "timeout_ms": 30
+      }
+    ]
+  }
+}

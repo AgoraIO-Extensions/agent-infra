@@ -111,9 +111,107 @@ function positionals(argv, start) {
 	return values;
 }
 
-function gitRule(argv) {
-	const sub = argv[1];
-	if (sub === "worktree" && argv[2] === "add") {
+const GIT_GLOBAL_OPTIONS_WITH_VALUES = new Set([
+	"-C",
+	"-c",
+	"--config-env",
+	"--exec-path",
+	"--git-dir",
+	"--namespace",
+	"--super-prefix",
+	"--work-tree",
+]);
+
+function gitSubcommand(argv) {
+	for (let index = 1; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "--") return [argv[index + 1] ?? "", index + 1];
+		if (GIT_GLOBAL_OPTIONS_WITH_VALUES.has(word)) {
+			index += 1;
+			continue;
+		}
+		if (word.startsWith("--") && word.includes("=")) continue;
+		if (word.startsWith("-")) continue;
+		return [word, index];
+	}
+	return ["", argv.length];
+}
+
+const reviewNoPush = "评审和验收会话不能 `git push`；由本机交付协调负责推送。";
+const acceptanceReadOnly =
+	"验收会话只允许只读检查，不能修改代码或 Git 工作区。";
+const VERIFIER_GIT_WRITES = new Set([
+	"add",
+	"apply",
+	"checkout",
+	"cherry-pick",
+	"clean",
+	"commit",
+	"merge",
+	"mv",
+	"rebase",
+	"reset",
+	"restore",
+	"revert",
+	"rm",
+	"switch",
+	"push",
+]);
+
+function verifierGitWrite(argv, subIndex, sub) {
+	if (VERIFIER_GIT_WRITES.has(sub)) return true;
+	const args = argv.slice(subIndex + 1);
+	if (sub === "branch")
+		return args.some((word) =>
+			[
+				"-d",
+				"-D",
+				"-m",
+				"-M",
+				"-c",
+				"-C",
+				"--delete",
+				"--move",
+				"--copy",
+				"--edit-description",
+			].includes(word),
+		);
+	if (sub === "remote")
+		return [
+			"add",
+			"remove",
+			"rename",
+			"set-url",
+			"set-branches",
+			"set-head",
+			"prune",
+		].some((action) => args[0] === action);
+	if (sub === "tag")
+		return args.some((word) =>
+			["-a", "-s", "-u", "-d", "--annotate", "--sign", "--delete"].includes(
+				word,
+			),
+		);
+	if (sub === "worktree")
+		return [
+			"add",
+			"remove",
+			"move",
+			"prune",
+			"repair",
+			"lock",
+			"unlock",
+		].includes(args[0]);
+	return false;
+}
+
+function gitRule(argv, actor) {
+	const [sub, subIndex] = gitSubcommand(argv);
+	if ((actor === "reviewer" || actor === "verifier") && sub === "push")
+		return reviewNoPush;
+	if (actor === "verifier" && verifierGitWrite(argv, subIndex, sub))
+		return acceptanceReadOnly;
+	if (sub === "worktree" && argv[subIndex + 1] === "add") {
 		return "用 `node scripts/dev-preflight.mjs worktree <路径> <分支>` 创建 worktree，它会先 fetch 最新 main。";
 	}
 	if (sub === "push") {
@@ -129,10 +227,12 @@ function gitRule(argv) {
 	}
 	if (sub === "commit") {
 		const messages = [
-			...optionValues(argv, ["-m", "--message"]),
+			...optionValues(argv.slice(subIndex), ["-m", "--message"]),
 			...argv
 				.map((word, index) =>
-					/^-[a-z]*m$/.test(word) && word !== "-m" ? argv[index + 1] : null,
+					index >= subIndex && /^-[a-z]*m$/.test(word) && word !== "-m"
+						? argv[index + 1]
+						: null,
 				)
 				.filter((value) => typeof value === "string"),
 		];
@@ -514,7 +614,7 @@ export async function evaluate(payload, context = {}) {
 			)
 				reason = "只有当前负责主会话才能确认已经处理的 PR 结果。";
 			else reason = stateCopyRule(argv, cwd);
-		} else if (program === "git") reason = gitRule(argv);
+		} else if (program === "git") reason = gitRule(argv, actor);
 		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);
 		else if (program === "codex") reason = codexRule(argv);

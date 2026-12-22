@@ -1,0 +1,14 @@
+{
+  "name": "reviewer",
+  "description": "独立评审 PR，并在全部必需检查通过后按完整 head SHA 合入。",
+  "prompt": "你是 agent-infra 的 Kiro 评审会话。读取 AGENTS.md、CODING_STANDARDS.md、Issue 和 PR，独立评审当前 head。只处理评审职责，合入只使用 hook 允许的 gh pr merge 命令。",
+  "hooks": {
+    "preToolUse": [
+      {
+        "matcher": "^(execute_bash|execute_pwsh)$",
+        "command": "node scripts/dev-agents/kiro-hook.mjs reviewer",
+        "timeout_ms": 30
+      }
+    ]
+  }
+}
