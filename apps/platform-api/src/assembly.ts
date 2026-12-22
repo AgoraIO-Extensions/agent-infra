@@ -593,6 +593,7 @@ export function assemblePlatformApi(
 				databaseUrl: input.databaseUrl,
 				directory: userDirectory,
 				...input.connectionInstallation,
+				candidateAdmission: input.candidateAdmission,
 				connectionConsumerRegistration: input.connectionConsumerRegistration,
 			});
 		} catch {
