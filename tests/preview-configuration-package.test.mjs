@@ -34,7 +34,8 @@ const base = () => ({
 				release: "agent-infra",
 			}),
 		).toString("base64"),
-		".secrets/p3/secrets.json": Buffer.from("{}\n").toString("base64"),
+		".secrets/p3/secrets.json":
+			Buffer.from('{"items":{}}\n').toString("base64"),
 		".secrets/p3/material/installation.json": Buffer.from(
 			JSON.stringify({
 				schemaVersion: 1,

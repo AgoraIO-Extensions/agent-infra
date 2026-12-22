@@ -385,7 +385,7 @@ function installation(t, slot = "p2", scenario = {}) {
 			namespace,
 			installationId: request.installationId,
 		}),
-		[`agent-infra/.secrets/${slot}/secrets.json`]: () => ({}),
+		[`agent-infra/.secrets/${slot}/secrets.json`]: () => ({ items: {} }),
 		[`agent-infra/values-${slot}.yaml`]: () => state.approvedValues,
 		[`agent-infra/values-generic-chart-${slot}.yaml`]: () =>
 			state.genericValues ?? {},
