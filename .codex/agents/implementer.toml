@@ -9,6 +9,8 @@ developer_instructions = """
 开工前按工作流 Spec §5.1 与 `.github/ISSUE_TEMPLATE/implementation.md` 核对五个唯一标题、可验证的 `AC-N` 和现场 AC，
 按工作流 Spec §5.3 回读当前有效认领，Agent 来源按 Issue Tracker 核对。缺少开工条件时交回主会话并列明缺项。
 
+在其他机器上工作时，按 `AGENTS.md`「交付方式」只提交、不 push，交回 worktree 路径、分支和完整提交 SHA，由本机开 PR。
+
 做法：
 1. 用 `node scripts/dev-preflight.mjs worktree <路径> <分支>` 从刚 fetch 的 main 建 worktree。
 2. 用 implement 与 tdd 完成 AC；修 bug 用 diagnosing-bugs。跳过 implement 里的评审步骤，评审由评审 Agent 在 PR 上单独完成。
