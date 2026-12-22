@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -14,7 +13,6 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -36,9 +34,11 @@ import {
 	provisionPreviewDeployMaterials,
 } from "../deploy/ack/preview-deploy-materials.ts";
 import {
+	checkBrowserSiteBeforeImages,
 	packInputs,
 	publishInputs,
 	readInputs,
+	readPreviewRegistryBinding,
 } from "../deploy/ack/preview-deployment-inputs.ts";
 import {
 	verifyPreviewMaterialProjection,
@@ -560,25 +560,52 @@ function checkSelectedAcceptanceInputs(slot, t) {
 		}),
 		"",
 	);
-	assert.equal(readFileSync(output, "utf8"), `private_sha=${source}\n`);
+	assert.match(
+		readFileSync(output, "utf8"),
+		slot === "p3"
+			? new RegExp(
+					`^private_sha=${source}\\nconfiguration_version=[a-f0-9-]+\\n$`,
+				)
+			: new RegExp(`^private_sha=${source}\\n$`),
+	);
 	const saved = readFileSync(secretFile);
 	const target = JSON.parse(saved);
 	const packed = Buffer.from(target.data["inputs.gz"], "base64");
-	assert.deepEqual(
-		JSON.parse(Buffer.from(target.data["binding.json"], "base64")),
-		{
-			run: env.GITHUB_RUN_ID,
-			attempt: env.GITHUB_RUN_ATTEMPT,
-			slot,
-			commit: source,
-			sha256: createHash("sha256").update(packed).digest("hex"),
-		},
+	const binding = JSON.parse(
+		Buffer.from(target.data["binding.json"], "base64"),
 	);
-	assert.deepEqual(JSON.parse(gunzipSync(packed)), {
-		...gitFiles,
-		[oidcPath]: b64(oidc),
-		[taskPath]: b64(task),
+	assert.deepEqual(binding, {
+		run: env.GITHUB_RUN_ID,
+		attempt: env.GITHUB_RUN_ATTEMPT,
+		slot,
+		commit: source,
+		sha256: createHash("sha256").update(packed).digest("hex"),
+		...(slot === "p3"
+			? {
+					configurationVersion: binding.configurationVersion,
+					configurationSha256: binding.configurationSha256,
+				}
+			: {}),
 	});
+	const unpackedFiles = JSON.parse(gunzipSync(packed));
+	if (slot === "p3") {
+		for (const path of Object.keys(gitFiles))
+			if (!path.includes("lane.json"))
+				assert.equal(unpackedFiles[path], gitFiles[path], path);
+		assert.match(
+			unpackedFiles["environments/p3/configuration-version.json"],
+			/^[A-Za-z0-9+/=]+$/u,
+		);
+		assert.match(
+			unpackedFiles["environments/p3/configuration-package.json"],
+			/^[A-Za-z0-9+/=]+$/u,
+		);
+	} else
+		assert.deepEqual(unpackedFiles, {
+			...gitFiles,
+			[oidcPath]: b64(oidc),
+			[taskPath]: b64(task),
+		});
 	const unpack = (path, runEnv) => {
 		const work = join(dir, path);
 		mkdirSync(work);
@@ -615,6 +642,8 @@ function checkSelectedAcceptanceInputs(slot, t) {
 	writeSource({ [oidcKey]: "not-base64!" });
 	writeFileSync(event, JSON.stringify({ inputs: { command: "deploy", slot } }));
 	const deployEnv = { ...env, GITHUB_RUN_ID: "44" };
+	if (slot === "p3")
+		deployEnv.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(deployEnv);
 	assert.equal(publishInputs(deployEnv).commit, source);
 	const deploy = unpack("deploy", deployEnv);
 	if (slot === "p1")
@@ -628,7 +657,9 @@ function checkSelectedAcceptanceInputs(slot, t) {
 		writeFileSync(evidencePath, JSON.stringify(evidence));
 		commit();
 		const deployed = readFileSync(secretFile);
-		assert.throws(() => publishInputs({ ...deployEnv, GITHUB_RUN_ID: "45" }), {
+		const after = { ...deployEnv, GITHUB_RUN_ID: "45" };
+		after.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(after);
+		assert.throws(() => publishInputs(after), {
 			code: "EVIDENCE_INVALID",
 		});
 		assert.deepEqual(readFileSync(secretFile), deployed);
@@ -884,9 +915,9 @@ for (const scenario of ["missing", "omitted", "committed"]) {
 	});
 }
 
-function namespacePublisherCli(t) {
-	const fixture = publisher(t, "p3", "prepare-namespace");
-	const lane = fixture.file("environments/p3/lane.json");
+function namespacePublisherCli(t, slot = "p3") {
+	const fixture = publisher(t, slot, "prepare-namespace");
+	const lane = fixture.file(`environments/${slot}/lane.json`);
 	writeFileSync(
 		lane,
 		JSON.stringify({
@@ -976,35 +1007,41 @@ function p3SourceCheck(t) {
 	return { ...f, output, invoke, env };
 }
 
-test("p3 source check uses only the publisher's named GET and one private main query", (t) => {
-	const f = p3SourceCheck(t);
-	const exe = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-	const git = join(f.dir, "fake-bin", "git");
-	renameSync(git, git + "-fixture");
-	symlinkSync(exe, git);
-	const remote = "ssh://git@example.invalid/project/config.git";
-	execFileSync(exe, [
-		"-C",
-		f.dir,
-		"config",
-		"url.file:///nonexistent.insteadOf",
-		remote,
-	]);
-	const sshLog = join(f.dir, "ssh-log");
-	writeFileSync(
-		join(f.dir, "fake-bin", "ssh"),
-		`#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-const key = args.at(args.indexOf("-i") + 1);
-const hosts = args.find(arg => arg.startsWith("UserKnownHostsFile=")).split("=")[1];
-const modes = [key, hosts].map(path => fs.statSync(path).mode & 0o777);
-fs.appendFileSync(${JSON.stringify(sshLog)}, JSON.stringify({args, modes}) + "\\n");
-const result = require("node:child_process").spawnSync(${JSON.stringify(exe)}, ["upload-pack", ${JSON.stringify(f.dir)}], { stdio: "inherit" });
-process.exit(result.status ?? 1);
-`,
-		{ mode: 0o700 },
+test("p3 binds the pre-image check to the version and package even when there is no browser site", (t) => {
+	const f = publisher(t, "p3", "deploy");
+	f.commit();
+	const check = checkBrowserSiteBeforeImages(f.env);
+	const identity = { run: "42", attempt: "2" };
+	const registry = () => readPreviewRegistryBinding("p3", f.env, identity);
+	const first = registry();
+	assert.equal(
+		check,
+		`42/2/none~${first.configurationVersion}~${first.configurationSha256}`,
 	);
+	assert.throws(() => publishInputs(f.env), /PREVIEW_BROWSER_SITE_INVALID/u);
+	assert.throws(
+		() => publishInputs({ ...f.env, PREVIEW_SITE_PRECHECK: "42/2/none" }),
+		/PREVIEW_BROWSER_SITE_INVALID/u,
+	);
+	tamperSource(f, (source) => {
+		alterPackage(source, (v) => {
+			v.files["values-p3.yaml"] = b64("site: changed");
+		});
+	});
+	const next = registry();
+	assert.equal(next.prefixSha256, first.prefixSha256);
+	assert.equal(next.configurationVersion, first.configurationVersion);
+	assert.notEqual(next.configurationSha256, first.configurationSha256);
+	assert.throws(
+		() => publishInputs({ ...f.env, PREVIEW_SITE_PRECHECK: check }),
+		/PREVIEW_BROWSER_SITE_INVALID/u,
+	);
+	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+	assert.equal(existsSync(f.requests), false);
+});
+
+test("p3 source check validates only the current named package and performs no private Git operations", (t) => {
+	const f = p3SourceCheck(t);
 	const result = f.invoke();
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(
@@ -1014,101 +1051,111 @@ process.exit(result.status ?? 1);
 	assert.equal(result.stderr, "");
 	assert.equal(existsSync(f.output), false);
 	assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
-	const { args, modes } = JSON.parse(readFileSync(sshLog, "utf8"));
-	assert.deepEqual(modes, [0o600, 0o600]);
-	for (const arg of [
-		"/dev/null",
-		"IdentitiesOnly=yes",
-		"IdentityAgent=none",
-		"BatchMode=yes",
-		"StrictHostKeyChecking=yes",
-		"GlobalKnownHostsFile=/dev/null",
-		"ConnectTimeout=30",
-		"ConnectionAttempts=1",
-		"git@example.invalid",
-		"git-upload-pack '/project/config.git'",
-	]) {
-		assert.ok(args.includes(arg), arg);
-	}
 	assert.equal(existsSync(f.requests), false);
 	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 	f.assertClean();
 });
 
-test("p3 source check returns the native banner timeout before Git's deadline", async (t) => {
-	const f = p3SourceCheck(t);
-	const git = join(f.dir, "fake-bin", "git");
-	rmSync(git);
-	symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), git);
-	let connections = 0;
-	const listener = createServer((socket) => {
-		connections++;
-		// Accept TCP without sending an SSH version. Bound the fixture even
-		// if a regression leaves SSH waiting after Git's outer timeout.
-		socket.setTimeout(7_000, () => socket.destroy());
-		socket.resume();
-	}).listen(0, "127.0.0.1");
-	t.after(() => listener.close());
-	await once(listener, "listening");
-	f.writeSource({
-		"helm-repository": b64(
-			`ssh://git@127.0.0.1:${listener.address().port}/fixture`,
-		),
-	});
-	const preload = join(f.dir, "shorten-source-budgets.cjs");
-	writeFileSync(
-		preload,
-		`
-const children = require("node:child_process");
-const original = children.execFileSync;
-children.execFileSync = (command, args, options) => {
-	if (command !== "git" || args[0] !== "ls-remote") return original(command, args, options);
-	require("node:assert/strict").equal(options.timeout, 120000);
-	const shorten = process.env.PREVIEW_FIXTURE_USE_SYSTEM_SSH_TIMEOUT ? "" : " -o ConnectTimeout=1";
-	const ssh = options.env.GIT_SSH_COMMAND.replace(/ -o ConnectTimeout=\\d+/, shorten);
-	return original(command, args, { ...options, timeout: 5000, env: { ...options.env, GIT_SSH_COMMAND: ssh } });
-};
-require("node:module").syncBuiltinESMExports();
-`,
+function tamperSource(f, change) {
+	const source = JSON.parse(readFileSync(f.sourceFile));
+	change(source);
+	writeFileSync(f.sourceFile, JSON.stringify(source));
+}
+function alterPackage(source, change) {
+	const value = JSON.parse(
+		gunzipSync(Buffer.from(source.data["configuration-package"], "base64")),
 	);
-	const launch = async (command, args, options) => {
-		const child = spawn(command, args, options);
-		let stdout = "";
-		let stderr = "";
-		child.stdout.setEncoding("utf8").on("data", (data) => {
-			stdout += data;
-		});
-		child.stderr.setEncoding("utf8").on("data", (data) => {
-			stderr += data;
-		});
-		const [status, signal] = await once(child, "close");
-		return { stdout, stderr, status, signal };
-	};
-	for (const [systemTimeout, reason] of [
-		["1", "PRIVATE_MAIN_READ_TIMEOUT"],
-		["", "PRIVATE_MAIN_HANDSHAKE_TIMEOUT"],
-	]) {
-		const result = await f.invoke(
-			{},
-			{ PREVIEW_FIXTURE_USE_SYSTEM_SSH_TIMEOUT: systemTimeout },
-			["check-input-source"],
-			["--require", preload],
-			launch,
-		);
+	change(value);
+	const bytes = gzipSync(JSON.stringify(value));
+	source.data["configuration-package"] = bytes.toString("base64");
+	const binding = JSON.parse(
+		Buffer.from(source.data["configuration-binding.json"], "base64"),
+	);
+	binding.packageSha256 = createHash("sha256").update(bytes).digest("hex");
+	source.data["configuration-binding.json"] = Buffer.from(
+		JSON.stringify(binding),
+	).toString("base64");
+}
+
+for (const [defect, change] of [
+	[
+		"unmigrated source",
+		(s) => {
+			s.data = {
+				"helm-repository": b64("ssh://git@example.invalid/project/config.git"),
+				"helm-deploy-key": b64(diagnosticMarker),
+				"known-hosts": b64(diagnosticMarker),
+			};
+		},
+	],
+	["missing package", (s) => delete s.data["configuration-package"]],
+	["missing binding", (s) => delete s.data["configuration-binding.json"]],
+	[
+		"corrupt package",
+		(s) => {
+			s.data["configuration-package"] = b64(diagnosticMarker);
+		},
+	],
+	[
+		"mixed source",
+		(s) => {
+			s.data["helm-deploy-key"] = b64(diagnosticMarker);
+		},
+	],
+	[
+		"wrong installation",
+		(s) => {
+			s.metadata.annotations[
+				"agent-infra.agora.io/preview-input-installation"
+			] = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+		},
+	],
+	[
+		"edited binding",
+		(s) => {
+			const b = JSON.parse(
+				Buffer.from(s.data["configuration-binding.json"], "base64"),
+			);
+			b.sourceSha = "a".repeat(40);
+			s.data["configuration-binding.json"] = b64(JSON.stringify(b));
+		},
+	],
+	[
+		"wrong slot",
+		(s) =>
+			alterPackage(s, (v) => {
+				v.slot = "p4";
+			}),
+	],
+	[
+		"unbound application material",
+		(s) =>
+			alterPackage(s, (v) => {
+				v.files[".secrets/p3/material/extra"] = b64(diagnosticMarker);
+			}),
+	],
+	[
+		"path traversal",
+		(s) =>
+			alterPackage(s, (v) => {
+				v.files["environments/p3/../prod/unexpected"] = b64(diagnosticMarker);
+			}),
+	],
+]) {
+	test(`p3 source check rejects ${defect} before private Git or a write`, (t) => {
+		const f = p3SourceCheck(t);
+		tamperSource(f, change);
 		assertCliFailure(
-			result,
-			`PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=private_git reason=${reason} read=check`,
+			f.invoke(),
+			"PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=input reason=KUBERNETES_INPUT_INVALID",
 		);
-		assert.equal(connections, 1);
 		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
 		assert.equal(existsSync(f.requests), false);
 		assert.equal(existsSync(f.output), false);
 		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 		f.assertClean();
-		rmSync(f.reads);
-		connections = 0;
-	}
-});
+	});
+}
 
 test("p3 source check rejects mixed, wrong-slot, unadmitted and replayed dispatches before reading", (t) => {
 	const f = p3SourceCheck(t);
@@ -1149,219 +1196,6 @@ test("p3 source check rejects mixed, wrong-slot, unadmitted and replayed dispatc
 	assertCliFailure(f.invoke({}, {}, []), "PREVIEW_INPUT_PUBLICATION_FAILED");
 	assert.equal(existsSync(f.kubeRequests), false);
 	assert.equal(existsSync(f.requests), false);
-	assert.equal(existsSync(f.output), false);
-	f.assertClean();
-});
-
-test("p3 source check reports only bounded native evidence for a single private ref read", (t) => {
-	const f = p3SourceCheck(t);
-	const git = join(f.dir, "fake-bin", "git");
-	for (const [status, stderr, stdout, diagnostic] of [
-		[
-			128,
-			"ssh: connect to host hidden.invalid port 22: Connection refused",
-			"",
-			"stage=private_git reason=PRIVATE_MAIN_CONNECTION_FAILED read=check",
-		],
-		[
-			128,
-			"Host key verification failed.",
-			"",
-			"stage=private_git reason=PRIVATE_MAIN_HOST_VERIFICATION_FAILED read=check",
-		],
-		[
-			128,
-			"git@hidden.invalid: Permission denied (publickey).",
-			"",
-			"stage=private_git reason=PRIVATE_MAIN_ACCESS_DENIED read=check",
-		],
-		[
-			128,
-			"ERROR: Repository not found.",
-			"",
-			"stage=private_git reason=PRIVATE_MAIN_ACCESS_DENIED read=check",
-		],
-		[2, "", "", "stage=private_git reason=PRIVATE_MAIN_REF_MISSING read=check"],
-		[
-			0,
-			"",
-			`${f.privateSha}\trefs/heads/main\n\n`,
-			"stage=source reason=PRIVATE_MAIN_REF_INVALID read=check",
-		],
-		[
-			0,
-			"",
-			`${f.privateSha}\trefs/heads/other\n`,
-			"stage=source reason=PRIVATE_MAIN_REF_INVALID read=check",
-		],
-		[
-			128,
-			"fatal: Could not read from remote repository. Connection timed out or permission denied.",
-			diagnosticMarker,
-			"stage=private_git reason=PRIVATE_MAIN_READ_UNKNOWN read=check outcome=unknown",
-		],
-	]) {
-		writeFileSync(
-			git,
-			`#!${process.execPath}
-require("node:fs").appendFileSync(${JSON.stringify(f.requests)}, JSON.stringify(process.argv.slice(2)) + "\\n");
-console.error(${JSON.stringify(stderr + "\n" + diagnosticMarker)});
-process.stdout.write(${JSON.stringify(stdout)});
-process.exitCode = ${status};
-`,
-		);
-		assertCliFailure(
-			f.invoke(),
-			"PREVIEW_INPUT_SOURCE_CHECK_FAILED " + diagnostic,
-		);
-		assert.deepEqual(JSON.parse(readFileSync(f.requests, "utf8")), [
-			"ls-remote",
-			"--exit-code",
-			"ssh://git@example.invalid/project/config.git",
-			"refs/heads/main",
-		]);
-		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
-		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
-		assert.equal(existsSync(f.output), false);
-		f.assertClean();
-		rmSync(f.requests);
-		rmSync(f.reads);
-	}
-});
-
-test("p3 source check and namespace preparation classify only unambiguous SSH failures", (t) => {
-	const f = p3SourceCheck(t);
-	const git = join(f.dir, "fake-bin", "git");
-	rmSync(git);
-	symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), git);
-	const ssh = join(f.dir, "fake-bin", "ssh");
-	const sshLog = join(f.dir, "ssh-log");
-	for (const [stderr, reason, outcome] of [
-		[
-			"ssh: connect to host hidden.invalid port 22: Connection reset by peer",
-			"PRIVATE_MAIN_CONNECTION_FAILED",
-			"",
-		],
-		[
-			"ssh: connect to host hidden.invalid port 22: Operation timed out",
-			"PRIVATE_MAIN_CONNECT_TIMEOUT",
-			"",
-		],
-		[
-			"ssh: connect to host hidden.invalid port 22: Connection timed out",
-			"PRIVATE_MAIN_CONNECT_TIMEOUT",
-			"",
-		],
-		[
-			"Connection timed out during banner exchange\nConnection to hidden.invalid port 22 timed out",
-			"PRIVATE_MAIN_HANDSHAKE_TIMEOUT",
-			"",
-		],
-		[
-			"Connection to hidden.invalid port 22 timed out",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-		[
-			"ssh_dispatch_run_fatal: Connection to hidden.invalid port 22: Connection timed out",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-		[
-			"Connection timed out during banner exchange\ngit@hidden.invalid: Permission denied (publickey).",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-		[
-			"ssh: connect to host hidden.invalid port 22: Connection timed out\nHost key verification failed.",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-		[
-			"Connection to hidden.invalid port 22 timed out\nHost key verification failed.",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-		[
-			"ssh: connect to host hidden.invalid port 22: Operation timed out or connection was denied",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-		[
-			"Connection reset by peer",
-			"PRIVATE_MAIN_READ_UNKNOWN",
-			" outcome=unknown",
-		],
-	]) {
-		writeFileSync(
-			ssh,
-			`#!${process.execPath}
-require("node:fs").appendFileSync(${JSON.stringify(sshLog)}, "ssh\\n");
-console.error(${JSON.stringify(stderr)});
-process.exit(255);
-`,
-			{ mode: 0o700 },
-		);
-		for (const [command, read, prefix, args] of [
-			[
-				"check-input-source",
-				"check",
-				"PREVIEW_INPUT_SOURCE_CHECK_FAILED",
-				["check-input-source"],
-			],
-			["prepare-namespace", "initial", "PREVIEW_INPUT_PUBLICATION_FAILED", []],
-		]) {
-			assertCliFailure(
-				f.invoke({ command }, {}, args),
-				`${prefix} stage=private_git reason=${reason} read=${read}${outcome}`,
-			);
-			assert.equal(readFileSync(sshLog, "utf8"), "ssh\n");
-			assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
-			assert.equal(existsSync(f.output), false);
-			assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
-			f.assertClean();
-			rmSync(sshLog);
-			rmSync(f.reads);
-		}
-	}
-});
-
-test("p3 source check attributes a native execution timeout and does not retry", (t) => {
-	const f = p3SourceCheck(t);
-	writeFileSync(
-		join(f.dir, "fake-bin", "git"),
-		`#!/bin/sh
-exec sleep 10
-`,
-	);
-	const preload = join(f.dir, "shorten-native-test-budget.cjs");
-	writeFileSync(
-		preload,
-		`
-const children = require("node:child_process");
-const original = children.execFileSync;
-children.execFileSync = (command, args, options) => {
-	if (command === "git" && args[0] === "ls-remote") {
-		require("node:assert/strict").equal(options.timeout, 120000);
-		require("node:fs").appendFileSync(${JSON.stringify(f.requests)}, JSON.stringify(args) + "\\n");
-		return original(command, args, { ...options, timeout: 1000 });
-	}
-	return original(command, args, options);
-};
-require("node:module").syncBuiltinESMExports();
-`,
-	);
-	assertCliFailure(
-		f.invoke({}, {}, ["check-input-source"], ["--require", preload]),
-		"PREVIEW_INPUT_SOURCE_CHECK_FAILED stage=private_git reason=PRIVATE_MAIN_READ_TIMEOUT read=check",
-	);
-	assert.deepEqual(JSON.parse(readFileSync(f.requests, "utf8")), [
-		"ls-remote",
-		"--exit-code",
-		"ssh://git@example.invalid/project/config.git",
-		"refs/heads/main",
-	]);
-	assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
 	assert.equal(existsSync(f.output), false);
 	f.assertClean();
 });
@@ -1426,110 +1260,78 @@ test("the namespace publisher CLI distinguishes identity preparation, invalid pr
 });
 
 for (const [command, expected] of [
-	["ls-remote", "PRIVATE_MAIN_READ_UNKNOWN read=initial outcome=unknown"],
+	["ls-remote", "PRIVATE_MAIN_READ_FAILED"],
 	["archive", "PRIVATE_ARCHIVE_READ_FAILED"],
 ]) {
-	test(`the namespace publisher CLI distinguishes private Git ${command} failure`, (t) => {
-		const f = namespacePublisherCli(t);
+	test(`the namespace publisher CLI retains p2 private Git ${command} diagnostics`, (t) => {
+		const f = namespacePublisherCli(t, "p2");
 		const git = join(f.dir, "fake-bin", "git");
 		renameSync(git, git + "-fixture");
 		writeFileSync(
 			git,
 			`#!/bin/sh
-if [ "$1" = "${command}" ]; then
-	printf '%s\\n' '${diagnosticMarker}'
-	printf '%s\\n' '${diagnosticMarker}' >&2
-	exit 128
+if [ "$1" = "${command}" ];then
+ printf '%s\\n' '${diagnosticMarker}' >&2
+ exit 128
 fi
 exec "$0-fixture" "$@"
 `,
 			{ mode: 0o700 },
 		);
 		f.assertFailure(f.invoke(), " stage=private_git reason=" + expected);
-		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+		assert.equal(readFileSync(f.reads, "utf8"), "p2-input-source\n");
 		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 	});
 }
 
-test("p3 prepare labels the second private ref failure before any patch", (t) => {
+test("p3 prepare checks the same source again before patching even when the private base is unchanged", (t) => {
 	const f = namespacePublisherCli(t);
-	const git = join(f.dir, "fake-bin", "git");
-	const seen = join(f.dir, "initial-read-seen");
-	renameSync(git, git + "-fixture");
+	const kube = join(f.dir, "fake-bin", "kubectl");
+	renameSync(kube, kube + "-fixture");
 	writeFileSync(
-		git,
-		`#!/bin/sh
-if [ "$1" = "ls-remote" ]; then
-	read_phase=initial
-	if [ -f '${seen}' ]; then read_phase=pre_patch; fi
-	printf '%s %s\\n' "$read_phase" "$GIT_SSH_COMMAND" >> '${seen}'
-	if [ "$read_phase" = pre_patch ]; then
-		echo 'Connection timed out during banner exchange' >&2
-		exit 128
-	fi
-fi
-exec "$0-fixture" "$@"
+		kube,
+		`#!${process.execPath}
+const fs=require('node:fs'), src=${JSON.stringify(f.sourceFile)}, args=process.argv.slice(2);
+if(args[5]==='get'&&args[7]==='p3-deploy-input'){
+ const s=JSON.parse(fs.readFileSync(src));s.metadata.resourceVersion='8';fs.writeFileSync(src,JSON.stringify(s));
+}
+const r=require('node:child_process').spawnSync(process.argv[1]+'-fixture',args,{stdio:'inherit'});process.exit(r.status??1);
 `,
 		{ mode: 0o700 },
 	);
-	f.assertFailure(
-		f.invoke(),
-		" stage=private_git reason=PRIVATE_MAIN_HANDSHAKE_TIMEOUT read=pre_patch",
-	);
-	const commands = readFileSync(seen, "utf8").trimEnd().split("\n");
-	assert.deepEqual(
-		commands.map((command) => command.split(" ")[0]),
-		["initial", "pre_patch"],
-	);
-	for (const command of commands) {
-		assert.match(command, / -o ConnectTimeout=30 -o ConnectionAttempts=1$/u);
-	}
+	f.assertFailure(f.invoke());
 	assert.equal(
 		readFileSync(f.reads, "utf8"),
-		"p3-input-source\np3-deploy-input\n",
+		"p3-input-source\np3-deploy-input\np3-input-source\n",
 	);
-	assert.ok(readFileSync(f.requests, "utf8").includes('"archive"'));
 	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
+	assert.equal(existsSync(f.requests), false);
 });
 
-test("the namespace publisher CLI distinguishes malformed content, missing inputs and private source drift", (t) => {
-	const f = namespacePublisherCli(t);
-	const lane = f.file("environments/p3/lane.json");
-	const original = readFileSync(lane);
-	const invalid = `{ "${diagnosticMarker}"`;
-	writeFileSync(lane, invalid);
-	f.commit();
-	f.assertFailure(
-		f.invoke(),
-		" stage=source reason=PREVIEW_NAMESPACE_INPUT_INVALID",
-	);
-
-	rmSync(lane);
-	f.commit();
-	assertCliFailure(f.invoke(), "PREVIEW_SLOT_CONFIGURATION_NOT_READY");
-	assert.equal(existsSync(f.output), false);
-	f.assertClean();
-
-	writeFileSync(lane, original);
-	f.commit();
-	privateMainMove(f, {
-		on: "ls-remote",
-		at: 2,
-		path: "environments/p3/lane.json",
+for (const [problem, mutate] of [
+	["missing", (v) => delete v.files["environments/p3/lane.json"]],
+	[
+		"malformed",
+		(v) => {
+			v.files["environments/p3/lane.json"] = b64("{" + diagnosticMarker);
+		},
+	],
+	[
+		"wrong namespace",
+		(v) => {
+			v.namespace = "agent-infra-preview-p2";
+		},
+	],
+]) {
+	test(`the namespace publisher CLI rejects ${problem} p3 inputs before reaching the writer`, (t) => {
+		const f = namespacePublisherCli(t);
+		tamperSource(f, (s) => alterPackage(s, mutate));
+		f.assertFailure(f.invoke(), " stage=input reason=KUBERNETES_INPUT_INVALID");
+		assert.equal(readFileSync(f.reads, "utf8"), "p3-input-source\n");
+		assert.equal(existsSync(f.requests), false);
+		assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 	});
-	f.assertFailure(
-		f.invoke(),
-		" stage=source reason=PREVIEW_PRIVATE_MAIN_MOVED",
-	);
-	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
-	assert.ok(
-		readFileSync(f.kubeRequests, "utf8")
-			.trim()
-			.split("\n")
-			.map(JSON.parse)
-			.every((args) => args[5] === "get"),
-	);
-});
+}
 
 test("the namespace publisher CLI publishes only the selected inputs with the current run binding", (t) => {
 	const f = namespacePublisherCli(t);
@@ -1538,7 +1340,17 @@ test("the namespace publisher CLI publishes only the selected inputs with the cu
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.stderr, "");
 	assert.equal(result.stdout, "");
-	assert.equal(readFileSync(f.output, "utf8"), `private_sha=${f.privateSha}\n`);
+	const conf = JSON.parse(
+		Buffer.from(
+			JSON.parse(readFileSync(f.sourceFile)).data["configuration-binding.json"],
+			"base64",
+		),
+	);
+	assert.equal(
+		readFileSync(f.output, "utf8"),
+		`private_sha=${f.privateSha}\nconfiguration_version=${conf.version}\n`,
+	);
+
 	f.assertClean();
 	const saved = readFileSync(f.secretFile);
 	const { data } = JSON.parse(saved);
@@ -1546,6 +1358,8 @@ test("the namespace publisher CLI publishes only the selected inputs with the cu
 	assert.deepEqual(bindingOf(f), {
 		slot: "p3",
 		commit: f.privateSha,
+		configurationVersion: conf.version,
+		configurationSha256: conf.packageSha256,
 		run: "42",
 		attempt: "2",
 		sha256: createHash("sha256").update(bytes).digest("hex"),
@@ -1555,17 +1369,7 @@ test("the namespace publisher CLI publishes only the selected inputs with the cu
 		"environments/p3/lane.json",
 	];
 	assert.deepEqual(Object.keys(JSON.parse(gunzipSync(bytes))).sort(), inputs);
-	const git = readFileSync(f.requests, "utf8")
-		.trim()
-		.split("\n")
-		.map(JSON.parse);
-	assert.deepEqual(
-		git
-			.filter((args) => args[0] === "archive")
-			.map((args) => args.at(-1))
-			.sort(),
-		inputs.map((path) => ":(literal)agent-infra/" + path),
-	);
+	assert.equal(existsSync(f.requests), false);
 	const kube = () =>
 		readFileSync(f.kubeRequests, "utf8").trim().split("\n").map(JSON.parse);
 	assert.ok(
@@ -1578,6 +1382,7 @@ test("the namespace publisher CLI publishes only the selected inputs with the cu
 		[
 			["get", "secret", "p3-input-source"],
 			["get", "secret", "p3-deploy-input"],
+			["get", "secret", "p3-input-source"],
 			["patch", "secret", "p3-deploy-input"],
 			["get", "secret", "p3-deploy-input"],
 		],
@@ -1716,7 +1521,10 @@ process.exit(result.status ?? 1);
 				["get", "secret", "p3-deploy-input"],
 				...(scenario === "target read failed" || authFailure?.stage === "target"
 					? []
-					: [["patch", "secret", "p3-deploy-input"]]),
+					: [
+							["get", "secret", "p3-input-source"],
+							["patch", "secret", "p3-deploy-input"],
+						]),
 				...(targetReads === 2 ? [["get", "secret", "p3-deploy-input"]] : []),
 			],
 		);
@@ -2183,61 +1991,87 @@ test("non-p1 publication archives structured database input and refuses a Git SQ
 	);
 });
 
-test("custom File Exchange public keys are delivered without fetching checkpoint credential bytes", (t) => {
-	const f = publisher(t, "p2", "deploy");
-	const config = ".secrets/p2/config/api/";
-	const publicName = "file-runtime-custom.pub";
-	const credentialName = "checkpoint-identity.conf";
-	mkdirSync(f.file(config), { recursive: true });
-	const publicKey = generateKeyPairSync("ed25519").publicKey.export({
-		type: "spki",
-		format: "pem",
-	});
-	writeFileSync(f.file(config + publicName), publicKey);
-	writeFileSync(
-		f.file(config + "file-deployment.json"),
-		JSON.stringify({
-			storage: {},
-			checkpoints: { credentialsFile: "/app/deployment/" + credentialName },
-			signing: {
-				publicKeys: [{ publicKeyFile: "/app/deployment/" + publicName }],
-			},
-		}),
+for (const slot of ["p2", "p3"]) {
+	test(
+		slot +
+			" custom File Exchange public keys are delivered without fetching checkpoint credential bytes",
+		(t) => {
+			const f = publisher(t, slot, "deploy");
+			const config = ".secrets/" + slot + "/config/api/";
+			const publicName = "file-runtime-custom.pub";
+			const credentialName = "checkpoint-identity.conf";
+			mkdirSync(f.file(config), { recursive: true });
+			const publicKey = generateKeyPairSync("ed25519").publicKey.export({
+				type: "spki",
+				format: "pem",
+			});
+			writeFileSync(f.file(config + publicName), publicKey);
+			writeFileSync(
+				f.file(config + "file-deployment.json"),
+				JSON.stringify({
+					storage: {},
+					checkpoints: { credentialsFile: "/app/deployment/" + credentialName },
+					signing: {
+						publicKeys: [{ publicKeyFile: "/app/deployment/" + publicName }],
+					},
+				}),
+			);
+			const descriptor = f.file(
+				"environments/" + slot + "/deploy-materials.json",
+			);
+			const before = readFileSync(f.secretFile);
+			const approved = JSON.parse(readFileSync(descriptor));
+			f.commit();
+			if (slot === "p3") {
+				assert.throws(
+					() => checkBrowserSiteBeforeImages(f.env),
+					/PREVIEW_DEPLOY_INPUT_INVALID/,
+				);
+			} else {
+				assert.throws(
+					() => publishInputs(f.env),
+					/PREVIEW_DEPLOY_INPUT_INVALID/,
+				);
+			}
+			assert.deepEqual(readFileSync(f.secretFile), before);
+			approved.files["config/api/" + credentialName] = "json";
+			writeFileSync(descriptor, JSON.stringify(approved));
+			const source = f.commit();
+			if (slot === "p3")
+				f.env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(f.env);
+			assert.equal(publishInputs(f.env).commit, source);
+			const archived = JSON.parse(
+				gunzipSync(
+					Buffer.from(
+						JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
+						"base64",
+					),
+				),
+			);
+			assert.equal(archived[config + publicName], b64(publicKey));
+			assert.equal(archived[config + credentialName], undefined);
+			if (slot === "p3") {
+				assert.equal(existsSync(f.requests), false);
+				return;
+			}
+			const credential = "agent-infra/" + config + credentialName;
+			const requests = readFileSync(f.requests, "utf8")
+				.trim()
+				.split("\n")
+				.map(JSON.parse);
+			assert.ok(
+				requests.some((args) =>
+					args.includes(":(exclude,literal)" + credential),
+				),
+			);
+			assert.ok(
+				requests
+					.filter((args) => args.includes(":(literal)" + credential))
+					.every((args) => args.includes(":(exclude,literal)" + credential)),
+			);
+		},
 	);
-	const descriptor = f.file("environments/p2/deploy-materials.json");
-	const before = readFileSync(f.secretFile);
-	const approved = JSON.parse(readFileSync(descriptor));
-	f.commit();
-	assert.throws(() => publishInputs(f.env), /PREVIEW_DEPLOY_INPUT_INVALID/);
-	assert.deepEqual(readFileSync(f.secretFile), before);
-	approved.files["config/api/" + credentialName] = "json";
-	writeFileSync(descriptor, JSON.stringify(approved));
-	const source = f.commit();
-	assert.equal(publishInputs(f.env).commit, source);
-	const archived = JSON.parse(
-		gunzipSync(
-			Buffer.from(
-				JSON.parse(readFileSync(f.secretFile)).data["inputs.gz"],
-				"base64",
-			),
-		),
-	);
-	assert.equal(archived[config + publicName], b64(publicKey));
-	assert.equal(archived[config + credentialName], undefined);
-	const credential = "agent-infra/" + config + credentialName;
-	const requests = readFileSync(f.requests, "utf8")
-		.trim()
-		.split("\n")
-		.map(JSON.parse);
-	assert.ok(
-		requests.some((args) => args.includes(":(exclude,literal)" + credential)),
-	);
-	assert.ok(
-		requests
-			.filter((args) => args.includes(":(literal)" + credential))
-			.every((args) => args.includes(":(exclude,literal)" + credential)),
-	);
-});
+}
 
 test("published fixture inputs require approved host registration and reject a fixed-UID replacement before Secret access", (t) => {
 	const f = publisher(t, "p2", "deploy");

@@ -105,6 +105,8 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		if (field("state") !== "deployed" || !Number.isSafeInteger(revision) || revision < 1 ||
 			!createdAt || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/u.test(createdAt)) throw new Error();
 		const { branch, sourceSha } = previewSource(field("branch"), field("sourceSha"));
+		const configurationVersion = field("configurationVersion");
+		if (configurationVersion && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(configurationVersion)) throw new Error();
 		const verified = previewRun(field("runId"), field("attempt"));
 		const installedRunId = field("installedRunId");
 		const installedAttempt = field("installedAttempt");
@@ -149,6 +151,7 @@ export function main(phase: string, env: NodeJS.ProcessEnv) {
 		return {
 			slot, state: "deployed", branchSha256: createHash("sha256").update(branch).digest("hex"),
 			sourceSha, commit: repository + "/commit/" + sourceSha, sourceRun: runUrl(installed),
+			...(configurationVersion ? { configurationVersion } : {}),
 			...(installed.runId !== verified.runId || installed.attempt !== verified.attempt
 				? { verificationRun: runUrl(verified) } : {}),
 			revision, createdAt, workloads,

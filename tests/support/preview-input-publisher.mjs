@@ -9,7 +9,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { piCheckpointSqlKey } from "../../deploy/ack/pi-checkpoint-readonly.ts";
+import {
+	encodePreviewConfigurationPackage,
+	previewConfigurationPackageBinding,
+} from "../../deploy/ack/preview-configuration-package.ts";
+import { packInputs } from "../../deploy/ack/preview-deployment-inputs.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const b64 = (value) => Buffer.from(value).toString("base64");
@@ -74,6 +80,7 @@ export function inputs(t, slots = ["p1"]) {
 export function publisher(t, slot, command) {
 	const fixture = inputs(t, [...new Set(["p1", "p2", slot])]);
 	const { dir, file } = fixture;
+	const originalCommit = fixture.commit;
 	const requests = join(dir, "git-requests");
 	const kubeRequests = join(dir, "kube-requests");
 	if (slot !== "p1") {
@@ -211,18 +218,76 @@ export function publisher(t, slot, command) {
 				}),
 			),
 		);
-	const writeSource = (extra = {}) =>
-		writeFileSync(
-			sourceFile,
-			JSON.stringify(
-				obj(`${slot}-input-source`, {
-					"helm-repository": b64(remote),
-					"helm-deploy-key": b64("fixture"),
-					"known-hosts": b64("fixture"),
-					...extra,
-				}),
-			),
-		);
+	const writeSource = (extra = {}) => {
+		const data =
+			slot === "p3" && latestPackage
+				? {
+						"configuration-package": latestPackage.bytes.toString("base64"),
+						"configuration-binding.json": Buffer.from(
+							JSON.stringify(latestPackage.binding),
+						).toString("base64"),
+						...extra,
+					}
+				: {
+						"helm-repository": b64(remote),
+						"helm-deploy-key": b64("fixture"),
+						"known-hosts": b64("fixture"),
+						...extra,
+					};
+		const source = obj(`${slot}-input-source`, data);
+		if (slot === "p3") {
+			source.metadata.uid = "33333333-3333-3333-3333-333333333333";
+			source.metadata.annotations = {
+				"agent-infra.agora.io/preview-input-installation":
+					"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+			};
+		}
+		writeFileSync(sourceFile, JSON.stringify(source));
+	};
+	let latestPackage;
+	fixture.commit = () => {
+		const sha = originalCommit();
+		if (slot === "p3") {
+			const files = JSON.parse(gunzipSync(packInputs(dir, sha, "p3")));
+			delete files[".secrets/p3/same-material"];
+			for (const path of Object.keys(files))
+				if (
+					path.startsWith(".secrets/p3/material/") &&
+					path !== ".secrets/p3/material/installation.json"
+				)
+					delete files[path];
+			const lanePath = "environments/p3/lane.json";
+			const lane = JSON.parse(Buffer.from(files[lanePath], "base64"));
+			lane.release = "agent-infra";
+			files[lanePath] = Buffer.from(JSON.stringify(lane)).toString("base64");
+			const version =
+				sha.slice(0, 8) +
+				"-" +
+				sha.slice(8, 12) +
+				"-" +
+				sha.slice(12, 16) +
+				"-" +
+				sha.slice(16, 20) +
+				"-" +
+				sha.slice(20, 32);
+			const value = {
+				schemaVersion: 1,
+				slot: "p3",
+				version,
+				sourceSha: sha,
+				namespace: "agent-infra-preview-p3",
+				installationId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+				files,
+			};
+			const bytes = encodePreviewConfigurationPackage(value);
+			latestPackage = {
+				bytes,
+				binding: previewConfigurationPackageBinding(value, bytes),
+			};
+			writeSource();
+		}
+		return sha;
+	};
 	writeSource();
 	writeFileSync(secretFile, JSON.stringify(obj(`${slot}-deploy-input`, {})));
 	writeFileSync(
@@ -288,6 +353,7 @@ export function publisher(t, slot, command) {
 		env,
 		event,
 		secretFile,
+		sourceFile,
 		writeSource,
 		requests,
 		kubeRequests,

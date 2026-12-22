@@ -1,0 +1,433 @@
+import assert from "node:assert/strict";
+import { createHash, createPublicKey } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
+import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
+import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
+import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+
+/** The p3 configuration is delivered as an immutable, versioned package. */
+export const previewConfigurationPackageKey = "configuration-package";
+export const previewConfigurationBindingKey = "configuration-binding.json";
+export const previewConfigurationVersionPath = "environments/p3/configuration-version.json";
+export const previewConfigurationArchivePath = "environments/p3/configuration-package.json";
+export const previewConfigurationSourceName = "p3-input-source";
+export const previewConfigurationMarker = previewInputInstallationMarker;
+export const previewConfigurationControlNamespace = "agent-infra-preview-control";
+export const previewConfigurationPackageSchemaVersion = 1 as const;
+
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+const sha40 = /^[a-f0-9]{40}$/u;
+const maxPackageBytes = 12 * 1024 * 1024;
+const maxFileBytes = 512 * 1024;
+const fixed = new Set(["values-p3.yaml", "values-generic-chart-p3.yaml"]);
+const directories = ["environments/p3/", ".secrets/p3/"];
+const textPath = /^[A-Za-z0-9.][A-Za-z0-9._/-]*$/u;
+export const configurationFiles = [
+	"deploy-access.yaml", "status-access.yaml", "template-preflight.json",
+	"browser-acceptance-site.json", "postgres-initialization.json", "operator/single-agent-template-release.json",
+	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
+];
+export const roleFiles = [
+	"configuration.mjs", "oidc.json", "encryption-public.json", "session-capacity.json",
+	"session-reserves.json", "single-agent-release-reader.mjs", "skill-hub-api.mjs", "skill-hub-worker.mjs",
+	"skill-policy.mjs", "skill-scanner.mjs", "worker-network.mjs", "wecom-production.mjs",
+	"template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json",
+	"template-validation-pi.json", "execution-capacity-profiles.json", "file-signing-public.pem",
+	"file-runtime-grant-public.pem", "skill-signer-public.pem",
+];
+export const modelEvidenceFiles = new Map([
+	["api", ["template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json", "template-validation-pi.json"]],
+	["worker", ["execution-capacity-profiles.json"]],
+]);
+
+export const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
+
+// Keep the protected p3 package and all slots' publishers on the same File Exchange contract.
+// Private mounts must come from the separate materials source. Only public keys may
+// be projected from configuration, and only when explicitly referenced.
+export function fileDeploymentPublicKeys(fileConfig: Buffer | undefined, materials: Record<string, unknown>) {
+	const check = (ok: unknown) => assert(ok, "PREVIEW_DEPLOY_INPUT_INVALID");
+	const publicKeys = new Set<string>();
+	const projectedRole = (reference: unknown) => {
+		const mount = "/app/deployment/";
+		if (typeof reference !== "string" || !reference.startsWith(mount)) return;
+		const file = "config/api/" + reference.slice(mount.length);
+		check(materialTarget.test(file) && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(file));
+		return file;
+	};
+	if (fileConfig) {
+		const files = JSON.parse(fileConfig.toString("utf8"));
+		for (const [reference, format] of [
+			[files.storage?.credentialsFile, "json"], [files.checkpoints?.credentialsFile, "json"],
+			[files.signing?.privateKeyFile, "pem"], ...(files.services ?? []).map((service: { tokenFile?: string }) => [service.tokenFile, "text"]),
+		]) {
+			const file = projectedRole(reference);
+			if (file) check(Object.hasOwn(materials, file) && materials[file] === format);
+		}
+		for (const entry of [...(files.signing?.publicKeys ?? []), ...(files.runtime?.publicKeys ?? [])]) {
+			const file = projectedRole(entry.publicKeyFile);
+			if (file && Object.hasOwn(materials, file)) check(materials[file] === "pem");
+			else if (file) publicKeys.add(file);
+		}
+	}
+	return publicKeys;
+}
+
+export function checkFileDeploymentPublicKey(bytes: Buffer) {
+	assert(bytes.length <= 1024 && /^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*$/u.test(bytes.toString("utf8")) &&
+		createPublicKey(bytes).asymmetricKeyType === "ed25519", "PREVIEW_DEPLOY_INPUT_INVALID");
+}
+
+const allowedPaths = new Set([
+	...fixed,
+	...["lane.json", "certificate.json", "deploy-materials.json", "oidc-acceptance.json", "operator/preview-source-sampling.json",
+		"operator/paseo-stdio-candidate.json", ...configurationFiles].map(path => "environments/p3/" + path),
+	...["secrets.json", "material/installation.json", "evidence.json", "networkpolicy-config.json",
+		"config/api/deployment-identities.json", "config/api/file-deployment.json", "config/operations/configuration.json",
+		"config/worker/browser-conformance-candidate.json"].map(path => ".secrets/p3/" + path),
+	...["api", "worker"].flatMap(role => roleFiles.map(name => ".secrets/p3/config/" + role + "/" + name)),
+]);
+
+function registeredConfigurationPath(path: string) {
+	if (allowedPaths.has(path)) return true;
+	// A template evidence path uses the public application SHA. The package
+	// source identifies its configuration and can differ from that application.
+	const release = /^\.secrets\/p3\/release-config\/[a-f0-9]{40}\/(api|worker)\/([^/]+)$/u.exec(path);
+	return !!release && modelEvidenceFiles.get(release[1])?.includes(release[2]);
+}
+
+type PackageFiles = Record<string, string>;
+
+export type PreviewConfigurationPackageV1 = {
+	schemaVersion: typeof previewConfigurationPackageSchemaVersion;
+	slot: "p3";
+	version: string;
+	sourceSha: string;
+	namespace: string;
+	installationId: string;
+	namespaceUid?: string;
+	files: PackageFiles;
+};
+
+export type PreviewConfigurationBindingV1 = {
+	schemaVersion: typeof previewConfigurationPackageSchemaVersion;
+	slot: "p3";
+	version: string;
+	sourceSha: string;
+	packageSha256: string;
+	namespace: string;
+	installationId: string;
+	namespaceUid?: string;
+};
+
+export function packageSha256(bytes: Uint8Array) {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function base64(value: unknown) {
+	assert(typeof value === "string" && value.length > 0 && value.length <= Math.ceil(maxPackageBytes / 3) * 4);
+	const bytes = Buffer.from(value, "base64");
+	assert(bytes.toString("base64") === value && bytes.length > 0 && bytes.length <= maxFileBytes);
+	return bytes;
+}
+
+function packagePath(path: string) {
+	assert(typeof path === "string" && path.length > 0 && path.length <= 255 && textPath.test(path));
+	const parts = path.split("/");
+	assert(parts.every(part => part && part !== "." && part !== ".." && !/[\\\0\u0000-\u001f\u007f\ufffd]/u.test(part)));
+	assert(!path.toLowerCase().includes(".git"));
+	assert(fixed.has(path) || directories.some(prefix => path.startsWith(prefix)));
+	assert(!deploymentScriptOutsideAdapters("agent-infra/" + path, () => false));
+	assert(!path.split("/").slice(0, -1).includes("templates"));
+	return path;
+}
+
+function checkedPackageFiles(files: unknown) {
+	assert(object(files) && Object.keys(files).length > 0 && Object.keys(files).length <= 512);
+	let size = 0;
+	for (const [path, encoded] of Object.entries(files)) {
+		packagePath(path);
+		// Unregistered files must never become deployment input merely because they are beneath a slot prefix.
+		// The source SHA is validated by the package schema before this set is used by callers.
+		if (path.startsWith(".secrets/p3/material/")) assert(path === ".secrets/p3/material/installation.json");
+		assert(path !== previewConfigurationVersionPath && path !== previewConfigurationArchivePath);
+		const bytes = base64(encoded);
+		size += bytes.length;
+		assert(size <= maxPackageBytes);
+	}
+	let materials: Record<string, unknown> = {};
+	const descriptor = files["environments/p3/deploy-materials.json"];
+	if (descriptor !== undefined) {
+		const value = JSON.parse(base64(descriptor).toString("utf8"));
+		assert(object(value?.files));
+		materials = value.files;
+		for (const path of Object.keys(materials)) {
+			const target = ".secrets/p3/" + path;
+			assert(!Object.hasOwn(files, target) && !Object.keys(files).some(name => name.startsWith(target + "/") || target.startsWith(name + "/")));
+		}
+	}
+	return { files: files as PackageFiles, materials };
+}
+
+export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigurationPackageV1 {
+	const parsed = typeof value === "string"
+		? JSON.parse(gunzipSync(Buffer.from(value, "base64"), { maxOutputLength: maxPackageBytes }).toString("utf8"))
+		: value;
+	assert(object(parsed) && Object.keys(parsed).sort().join(",") === "files,installationId,namespace,schemaVersion,slot,sourceSha,version" ||
+		object(parsed) && Object.keys(parsed).sort().join(",") === "files,installationId,namespace,namespaceUid,schemaVersion,slot,sourceSha,version");
+	assert(parsed.schemaVersion === previewConfigurationPackageSchemaVersion && parsed.slot === "p3" &&
+		typeof parsed.version === "string" && uuid.test(parsed.version) && typeof parsed.sourceSha === "string" && sha40.test(parsed.sourceSha) &&
+		parsed.namespace === previewNamespace("p3") && typeof parsed.installationId === "string" && uuid.test(parsed.installationId) &&
+		(parsed.namespaceUid === undefined || typeof parsed.namespaceUid === "string" && uuid.test(parsed.namespaceUid)));
+	const { files, materials } = checkedPackageFiles(parsed.files);
+	const secrets = ".secrets/p3/";
+	const fileConfig = files[secrets + "config/api/file-deployment.json"];
+	const publicKeys = fileDeploymentPublicKeys(fileConfig ? base64(fileConfig) : undefined, materials);
+	for (const path of publicKeys) checkFileDeploymentPublicKey(base64(files[secrets + path]));
+	for (const path of Object.keys(files))
+		assert(registeredConfigurationPath(path) || path.startsWith(secrets) && publicKeys.has(path.slice(secrets.length)));
+	for (const path of ["values-p3.yaml", "values-generic-chart-p3.yaml", "environments/p3/lane.json", ".secrets/p3/secrets.json", ".secrets/p3/material/installation.json"])
+		assert(Object.hasOwn(files, path));
+	const lane = JSON.parse(base64(files["environments/p3/lane.json"]).toString("utf8"));
+	const identity = JSON.parse(base64(files[".secrets/p3/material/installation.json"]).toString("utf8"));
+	const manifest = JSON.parse(base64(files[".secrets/p3/secrets.json"]).toString("utf8"));
+	assert(object(manifest) && Object.keys(manifest).every(key => key === "items") && object(manifest.items));
+	for (const item of Object.values(manifest.items)) {
+		assert(object(item) && Object.keys(item).every(key => key === "type" || key === "keep" || key === "keys") &&
+			(item.type === undefined || typeof item.type === "string") &&
+			(item.keep === undefined || typeof item.keep === "boolean") && object(item.keys));
+		for (const path of Object.values(item.keys))
+			assert(typeof path === "string" && materialTarget.test(path) &&
+				(path.startsWith("material/") || Object.hasOwn(materials, path)) &&
+				path !== "material/installation.json");
+	}
+	assert(lane?.environment === "p3" && lane.namespace === parsed.namespace && lane.release === "agent-infra" &&
+		identity?.schemaVersion === 1 && identity.environment === "p3" && identity.namespace === parsed.namespace &&
+		identity.installationId === parsed.installationId && (identity.namespaceUid === parsed.namespaceUid ||
+			identity.namespaceUid === undefined && parsed.namespaceUid === undefined));
+	const packageBytes = encodePreviewConfigurationPackage(parsed as PreviewConfigurationPackageV1);
+	assert(packageBytes.length <= maxPackageBytes);
+	return parsed as PreviewConfigurationPackageV1;
+}
+
+export function encodePreviewConfigurationPackage(value: PreviewConfigurationPackageV1): Buffer {
+	assert(value.schemaVersion === previewConfigurationPackageSchemaVersion && value.slot === "p3");
+	checkedPackageFiles(value.files);
+	const text = JSON.stringify(value);
+	assert(Buffer.byteLength(text) <= maxPackageBytes);
+	return gzipSync(text, { level: 9 });
+}
+
+export function previewConfigurationPackageBinding(value: PreviewConfigurationPackageV1, bytes = encodePreviewConfigurationPackage(value)): PreviewConfigurationBindingV1 {
+	return {
+		schemaVersion: previewConfigurationPackageSchemaVersion,
+		slot: "p3",
+		version: value.version,
+		sourceSha: value.sourceSha,
+		packageSha256: packageSha256(bytes),
+		namespace: value.namespace,
+		installationId: value.installationId,
+		...(value.namespaceUid ? { namespaceUid: value.namespaceUid } : {}),
+	};
+}
+
+export function decodePreviewConfigurationPackage(encoded: string): { package: PreviewConfigurationPackageV1; bytes: Buffer; binding: PreviewConfigurationBindingV1 } {
+	assert(typeof encoded === "string");
+	const bytes = Buffer.from(encoded, "base64");
+	assert(bytes.toString("base64") === encoded && bytes.length > 0 && bytes.length <= maxPackageBytes);
+	const value = parsePreviewConfigurationPackage(encoded);
+	const binding = previewConfigurationPackageBinding(value, bytes);
+	return { package: value, bytes, binding };
+}
+
+export function configurationVersionBytes(value: PreviewConfigurationPackageV1, bytes = encodePreviewConfigurationPackage(value)) {
+	const binding = previewConfigurationPackageBinding(value, bytes);
+	return Buffer.from(JSON.stringify(binding));
+}
+
+export function configurationArchiveBytes(value: PreviewConfigurationPackageV1, bytes = encodePreviewConfigurationPackage(value)) {
+	return Buffer.from(JSON.stringify({ schemaVersion: 1, package: bytes.toString("base64") }));
+}
+
+export function readConfigurationArchive(value: Uint8Array | string) {
+	const parsed = JSON.parse(Buffer.from(value).toString("utf8"));
+	assert(parsed?.schemaVersion === 1 && typeof parsed.package === "string");
+	return decodePreviewConfigurationPackage(parsed.package);
+}
+
+export function readPreviewConfigurationPackageFile(path: string): PreviewConfigurationPackageV1 {
+	assert(isAbsolute(path));
+	const stat = lstatSync(path);
+	assert(stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0 && stat.size <= maxPackageBytes);
+	const bytes = readFileSync(path);
+	try {
+		return parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8")));
+	} catch (error) {
+		if (error instanceof SyntaxError) return parsePreviewConfigurationPackage(bytes.toString("base64"));
+		throw error;
+	}
+}
+
+export function packageFilesFromDirectory(root: string, value: { slot?: unknown; version?: unknown; sourceSha?: unknown; namespaceUid?: unknown } = {}): PreviewConfigurationPackageV1 {
+	const directory = realpathSync(root);
+	const slot = previewSlot(value.slot ?? "p3");
+	assert(slot === "p3");
+	const read = (path: string) => {
+		packagePath(path);
+		const full = join(directory, path);
+		assert(realpathSync(dirname(full)) === dirname(full));
+		const stat = lstatSync(full);
+		assert(stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0 && stat.size > 0 && stat.size <= maxFileBytes);
+		return readFileSync(full).toString("base64");
+	};
+	const files: PackageFiles = Object.create(null);
+	for (const path of [...fixed, ...directories.flatMap(prefix => {
+		const base = join(directory, prefix);
+		const result: string[] = [];
+		const walk = (current: string) => {
+			for (const entry of readdirSync(current)) {
+				const full = join(current, entry);
+				const relativePath = relative(directory, full).split(sep).join("/");
+				if (entry === "templates" || deploymentScriptOutsideAdapters("agent-infra/" + relativePath, () => false)) continue;
+				if (relativePath === previewConfigurationVersionPath || relativePath === previewConfigurationArchivePath) continue;
+				if (relativePath.startsWith(".secrets/p3/material/") && relativePath !== ".secrets/p3/material/installation.json") continue;
+				if (lstatSync(full).isDirectory()) walk(full);
+				else result.push(relativePath);
+			}
+		};
+		if (lstatSync(base).isDirectory()) walk(base);
+		return result;
+	})]) files[path] = read(path);
+	const lane = JSON.parse(Buffer.from(files["environments/p3/lane.json"], "base64").toString("utf8"));
+	const identity = JSON.parse(Buffer.from(files[".secrets/p3/material/installation.json"], "base64").toString("utf8"));
+	assert(lane?.namespace === previewNamespace("p3") && identity?.namespace === lane.namespace && uuid.test(identity.installationId));
+	const sourceSha = value.sourceSha;
+	assert(typeof sourceSha === "string" && sha40.test(sourceSha));
+	const version = value.version;
+	assert(typeof version === "string" && uuid.test(version));
+	return {
+		schemaVersion: 1, slot: "p3", version, sourceSha, namespace: lane.namespace, installationId: identity.installationId,
+		...(typeof value.namespaceUid === "string" ? { namespaceUid: value.namespaceUid } : {}), files,
+	};
+}
+
+function protectedPath(path: string) {
+	const inbox = join(realpathSync(homedir()), ".local/state/agent-infra/private/inbox");
+	assert(realpathSync(inbox) === inbox);
+	for (const parent of [dirname(inbox), inbox]) {
+		const directory = lstatSync(parent);
+		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0);
+	}
+	assert(isAbsolute(path) && dirname(path) === inbox && realpathSync(path) === path);
+	const stat = lstatSync(path);
+	assert(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0 && stat.size <= maxPackageBytes);
+}
+
+type Kube = (args: string[], input?: string) => string;
+type Secret = { apiVersion?: string; kind?: string; type?: string; metadata?: { name?: string; namespace?: string; uid?: string; resourceVersion?: string; annotations?: Record<string, string>; deletionTimestamp?: string }; data?: Record<string, string> };
+
+function sourceSecret(kube: Kube): Secret | undefined {
+	const raw = kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "--ignore-not-found", "-o", "json"]);
+	if (!raw.trim()) return;
+	const secret = JSON.parse(raw) as Secret;
+	assert(secret.apiVersion === "v1" && secret.kind === "Secret" && secret.type === "Opaque" && secret.metadata?.name === previewConfigurationSourceName &&
+		secret.metadata.namespace === previewConfigurationControlNamespace && typeof secret.metadata.annotations?.[previewConfigurationMarker] === "string" && secret.metadata.annotations[previewConfigurationMarker] &&
+		typeof secret.metadata.uid === "string" && typeof secret.metadata.resourceVersion === "string" && !secret.metadata.deletionTimestamp && secret.data);
+	return secret;
+}
+
+function currentConfiguration(secret: Secret) {
+	const data = secret.data!;
+	assert(!["helm-repository", "helm-deploy-key", "known-hosts"].some(key => Object.hasOwn(data, key)));
+	const decoded = decodePreviewConfigurationPackage(data[previewConfigurationPackageKey]);
+	assert(secret.metadata?.annotations?.[previewConfigurationMarker] === decoded.binding.installationId);
+	assert.deepEqual(JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")), decoded.binding);
+	return decoded;
+}
+
+/** The original installer reuses the same named input as the p3 publisher. */
+export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewConfigurationBindingV1, historicalRevoke = false) {
+	const secret = sourceSecret(kube);
+	assert(secret);
+	const current = currentConfiguration(secret);
+	assert(binding.installationId === current.binding.installationId);
+	if (!historicalRevoke) assert.deepEqual(binding, current.binding);
+	return secret.metadata!.uid;
+}
+
+export function provisionPreviewConfigurationPackage(
+	packageInput: PreviewConfigurationPackageV1 | Uint8Array,
+	kube: Kube,
+	expected?: { version?: string; resourceVersion?: string },
+) {
+	const bytes = packageInput instanceof Uint8Array ? Buffer.from(packageInput) : encodePreviewConfigurationPackage(packageInput);
+	const value = parsePreviewConfigurationPackage(bytes.toString("base64"));
+	assert(value.slot === "p3" && value.namespace === previewNamespace("p3"));
+	const before = sourceSecret(kube);
+	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
+	if (expected?.version) assert(uuid.test(expected.version));
+	if (expected?.resourceVersion) assert(expected.resourceVersion === before?.metadata?.resourceVersion);
+	if (before) {
+		assert(before.metadata?.annotations?.[previewConfigurationMarker] === value.installationId);
+		const oldEncoded = before.data?.[previewConfigurationPackageKey];
+		if (oldEncoded) {
+			const old = currentConfiguration(before);
+			if (old.binding.version === value.version) {
+				assert(old.binding.packageSha256 === packageSha256(bytes));
+				return old.binding;
+			}
+			assert(expected?.version === old.binding.version);
+		}
+		if (!oldEncoded) assert(!expected?.version && expected?.resourceVersion && expected.resourceVersion === before.metadata?.resourceVersion);
+	}
+	const data = {
+		...Object.fromEntries(Object.entries(before?.data ?? {}).filter(([key]) => !["helm-repository", "helm-deploy-key", "known-hosts"].includes(key))),
+		[previewConfigurationPackageKey]: bytes.toString("base64"),
+		[previewConfigurationBindingKey]: Buffer.from(JSON.stringify(previewConfigurationPackageBinding(value, bytes))).toString("base64"),
+	};
+	const object = { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {
+		name: previewConfigurationSourceName, namespace: previewConfigurationControlNamespace,
+		...before.metadata,
+	}, data };
+	let after: Secret | undefined;
+	try {
+		kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(object));
+	} catch (error) {
+		// A write response is not proof of rejection. Read the same named Secret once
+		// and accept only the exact UID and package bytes.
+		after = sourceSecret(kube);
+		if (after && after.metadata!.uid === before.metadata!.uid && after.metadata?.annotations?.[previewConfigurationMarker] === value.installationId && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
+			after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey])
+			return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
+		throw error;
+	}
+	after ??= sourceSecret(kube);
+	assert(after && after.metadata!.uid === before.metadata!.uid && after.metadata?.annotations?.[previewConfigurationMarker] === value.installationId && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
+		after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey]);
+	return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
+}
+
+if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {
+	try {
+		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion] = process.argv.slice(2);
+		assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
+		protectedPath(packageFile);
+		const value = readPreviewConfigurationPackageFile(packageFile);
+		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
+		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion
+			? { ...(expectedVersion ? { version: expectedVersion } : {}), ...(expectedResourceVersion ? { resourceVersion: expectedResourceVersion } : {}) }
+			: undefined);
+		console.log("PREVIEW_CONFIGURATION_PACKAGE_PROVISIONED");
+	} catch {
+		console.error("PREVIEW_CONFIGURATION_PACKAGE_UNAVAILABLE");
+		process.exitCode = 1;
+	}
+}

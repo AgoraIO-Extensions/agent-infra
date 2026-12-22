@@ -700,7 +700,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   })) errors.push("Preview preparation must resolve the verified release from trusted main on the hosted runner");
   if (!isDeepStrictEqual(writer?.jobs?.publish_inputs, {
     if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
-    permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
+    permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", configuration_version: "${{ steps.publish.outputs.configuration_version }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
     steps: [
       TRUSTED_EXECUTOR_BOOTSTRAP,
       {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"},
@@ -723,7 +723,7 @@ function validatePreviewDeployment(errors, preview, writer) {
     outputs: {attempt: "${{ steps.apply.outputs.attempt }}", cleanup_images: "${{ steps.apply.outputs.cleanup_images }}"},
     steps: [...deploySetupSteps, {
       name: "Record preview destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
-      env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}"},
+      env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}", PREVIEW_CONFIGURATION_VERSION: "${{ needs.publish_inputs.outputs.configuration_version }}"},
       run: "exec node deploy/ack/preview-deploy.ts plan-destroy",
     }, {
       name: "Upload preview destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
@@ -731,7 +731,7 @@ function validatePreviewDeployment(errors, preview, writer) {
       with: {name: "preview-destroy-target", path: "${{ runner.temp }}/preview-destroy-target.json", "if-no-files-found": "error"},
     }, {name: "Apply preview command", id: "apply", env: {
       ENSURED_ATTEMPT: "${{ needs.ensure_images.outputs.attempt }}",
-      GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}",
+      GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}", PREVIEW_CONFIGURATION_VERSION: "${{ needs.publish_inputs.outputs.configuration_version }}",
       PREVIEW_RELEASE: "${{ inputs.release }}",
     }, run: [
       "set -euo pipefail", `if [[ "\${{ (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') }}" == true && "$ENSURED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then`,

@@ -1,6 +1,7 @@
 # 预览部署的非 Git 材料
 
 此供应路径沿用 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)。
+配置与候选由 p3 版本化配置包选定，材料 Secret 仍独立供应，包只保留安装身份，不包含材料 Secret 的原始内容。
 新槽位的 Git 配置只提交配置和具名材料引用。p1 历史的 Git 材料仍可被原安装读取。
 
 ## 受保护配置引用
