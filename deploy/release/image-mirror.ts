@@ -41,6 +41,7 @@ type CopyObservation = { approvedBlobs: string[]; report: (diagnostic: CopyDiagn
 type MirrorProgress =
 	| ({ event: "mirror_operation" } & MirrorOperation)
 	| ({ event: "mirror_copy_progress"; stage: "copy"; source: number; attempt: number } & CopyProgress)
+	| { event: "mirror_prefetch"; source: number; status: "not_applicable" | "source_unreadable" | "source_timeout" | "manifest_invalid" | "platform_invalid" | "no_common_layer" | "mounted" | "fallback" }
 	| { event: "mirror_mount_result"; source: number; status: "mounted" | "fallback" }
 	| ({ event: "mirror_copy_diagnostic"; source: number; attempt: number } & CopyDiagnostic);
 type ReportProgress = (name: string, progress: MirrorProgress) => void;
@@ -435,17 +436,31 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 	}
 	async function prefetchHostLayer(host: MirrorImage, hostPlatform: ReturnType<MirrorRegistry["platform"]>, sourceNumber: number,
 		repository: string, reportMount: () => void) {
-		if (!nextRuntimeImage || host.name !== "agent-runtime-host" || !registry.mount || hostPlatform.manifest === undefined ||
-			sha256(hostPlatform.manifest) !== host.digest) return;
+		const reportPrefetch = (status: Extract<MirrorProgress, { event: "mirror_prefetch" }>["status"]) =>
+			reportProgress?.(host.name, { event: "mirror_prefetch", source: sourceNumber, status });
+		if (!nextRuntimeImage || host.name !== "agent-runtime-host" || !registry.mount) {
+			reportPrefetch("not_applicable");
+			return;
+		}
+		if (hostPlatform.manifest === undefined || sha256(hostPlatform.manifest) !== host.digest) {
+			reportPrefetch("manifest_invalid");
+			return;
+		}
 		const source = sources[sourceNumber - 1];
-		if (source === undefined) return;
+		if (source === undefined) {
+			reportPrefetch("source_unreadable");
+			return;
+		}
 		const key = `${nextRuntimeImage.name}:${sourceNumber}`;
 		let nextPlatform = prefetchedPlatforms.get(key);
 		if (nextPlatform === undefined) {
 			const reference = `${source}/${nextRuntimeImage.name}@${nextRuntimeImage.digest}`;
 			const prefetchDeadline = Math.min(copyDeadline(), now() + mirrorSourceReadTimeoutMs);
 			for (let attempt = 0; attempt < mirrorSourceReadAttempts; attempt++) {
-				if (now() >= prefetchDeadline) return;
+				if (now() >= prefetchDeadline) {
+					reportPrefetch("source_timeout");
+					return;
+				}
 				try {
 					nextPlatform = registry.platform(reference, prefetchDeadline);
 					break;
@@ -453,15 +468,30 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 					nextPlatform = undefined;
 				}
 			}
-			if (nextPlatform === undefined) return;
+			if (nextPlatform === undefined) {
+				reportPrefetch(now() >= prefetchDeadline ? "source_timeout" : "source_unreadable");
+				return;
+			}
 			prefetchedPlatforms.set(key, nextPlatform);
 		}
-		if (!isLinuxAmd64Manifest(nextPlatform) || nextPlatform.manifest === undefined ||
-			sha256(nextPlatform.manifest) !== nextRuntimeImage.digest) return;
+		if (!isLinuxAmd64Manifest(nextPlatform)) {
+			reportPrefetch("platform_invalid");
+			return;
+		}
+		if (nextPlatform.manifest === undefined || sha256(nextPlatform.manifest) !== nextRuntimeImage.digest) {
+			reportPrefetch("manifest_invalid");
+			return;
+		}
 		const layer = largestCommonDataLayer(hostPlatform.manifest, nextPlatform.manifest);
-		if (layer === undefined) return;
+		if (layer === undefined) {
+			reportPrefetch("no_common_layer");
+			return;
+		}
 		await mountShared([layer.digest], repository, reportMount,
-			(status) => reportProgress?.(host.name, { event: "mirror_mount_result", source: sourceNumber, status }),
+			(status) => {
+				reportProgress?.(host.name, { event: "mirror_mount_result", source: sourceNumber, status });
+				reportPrefetch(status);
+			},
 			`${destination}/${nextRuntimeImage.name}`);
 	}
 	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {

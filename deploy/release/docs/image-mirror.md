@@ -96,6 +96,7 @@ registry_target 10 分钟、build 45 分钟，另有 10 分钟供排队以及 5 
 日志在每个镜像开始时记录逻辑名称和 `processing`，结束时记录 `present`、`copied` 或 `failed` 及耗时。
 正式 Publish 的 `agent-runtime-host` 目标缺失时，执行器至多预读同批下一标准运行时 60 秒，核对两份原始 manifest、平台和最大共同数据层后，向 host 尝试一次 OCI 挂载。
 只有 HTTP 201 表示复用成功，202 关闭本次上传并沿原复制回退；预读计入 75 分钟总预算，挂载共用额外 2 分钟上限。
+预读未命中或失败会输出脱敏的 `mirror_prefetch` 状态及 source 序号，固定状态包括 `not_applicable`、`source_unreadable`、`source_timeout`、`manifest_invalid`、`platform_invalid`、`no_common_layer`、`mounted` 和 `fallback`。
 达到共享复制总时限时，实际耗时的镜像保留 `MIRROR_TOTAL_TIMEOUT`，尚未开始的镜像记为
 `MIRROR_NOT_STARTED`，两者均写入进度行和镜像回执。该失败状态会阻止部署。
 `mirror_copy_diagnostic` 记录镜像名、来源和尝试序号、观测到的方向与阶段，以及已批准的对象摘要。
