@@ -170,6 +170,8 @@ function fixture(t) {
 				.replace("repos/AgoraIO-Extensions/agent-infra/", "");
 			const query = raw.includes("?") ? raw.slice(raw.indexOf("?") + 1) : "";
 			if (path === "issues" && query.includes("state=open"))
+				if (data.pages[path] instanceof Error) throw data.pages[path];
+			if (path === "issues" && query.includes("state=open"))
 				return JSON.stringify(
 					path in data.pages ? data.pages[path] : [issueList()],
 				);
@@ -1440,7 +1442,7 @@ test("open outside-map work keeps closure, PR and overreach signals independent"
 });
 
 test("failure to read map or PR data is not proof of drift or a stall", (t) => {
-	for (const key of ["issues/6015/sub_issues", "pulls"]) {
+	for (const key of ["issues", "pulls"]) {
 		const f = development(t);
 		f.pages[key] = new Error("HTTP 401 PRIVATE");
 		f.commit = now - 3 * hour;
@@ -1450,7 +1452,7 @@ test("failure to read map or PR data is not proof of drift or a stall", (t) => {
 			["supervisor-unreadable"],
 		);
 		const calls = f.calls.filter((c) => c[0] === "gh");
-		assert.ok(calls.at(-1).at(-1).includes(key));
+		assert.ok(calls.some((call) => call.at(-1).includes(key)));
 		assert.doesNotMatch(JSON.stringify(hits), /PRIVATE/);
 	}
 });

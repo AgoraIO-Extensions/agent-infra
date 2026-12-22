@@ -17,12 +17,13 @@ function check(ok) {
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
-export function github(run, dir, now, findings, lanes) {
+export function github(run, dir, now, findings, lanes, home) {
 	const reads = roundReads();
 	const facts = readGitHubRound({
 		dir,
 		now,
 		lanes,
+		home,
 		run: (...args) => reads.request(() => run(...args)),
 	});
 	if (

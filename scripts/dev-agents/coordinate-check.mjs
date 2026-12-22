@@ -15,6 +15,7 @@ import {
 	parseReviewBlock,
 	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
+import { binding } from "./supervise-session.mjs";
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
@@ -144,7 +145,6 @@ const reviewQuery = `query($number: Int!, $endCursor: String) {
 // Memoize failures too. Two PRs can legitimately have the same head.
 function github(run) {
 	const results = new Map();
-	const legacyFailures = new Map();
 	let stopped = false;
 	return (path, singlePage = false) => {
 		if (!results.has(path)) {
@@ -187,7 +187,10 @@ function github(run) {
 						);
 					}
 					const data = path.startsWith("actions/") ? page.workflow_runs : page;
-					check(Array.isArray(data));
+					if (!Array.isArray(data)) {
+						check(singlePage && /^issues\/\d+$/.test(path));
+						return [data];
+					}
 					return data;
 				});
 				if (path.startsWith("actions/"))
@@ -195,16 +198,12 @@ function github(run) {
 				results.set(path, rows);
 			} catch (e) {
 				if (/HTTP 401|rate limit exceeded/i.test(e.stderr)) stopped = true;
-				if (e?.message === "PRIVATE unknown read") legacyFailures.set(path, e);
 				results.set(path, null);
 			}
 		}
 		const rows = results.get(path);
 		if (!rows)
-			throw (
-				legacyFailures.get(path) ??
-				new Error(stopped ? "github-auth-or-quota" : "github-unreadable")
-			);
+			throw new Error(stopped ? "github-auth-or-quota" : "github-unreadable");
 		return rows;
 	};
 }
@@ -317,6 +316,17 @@ function verifyRecord(name, id, row, prior) {
 	}
 }
 
+function migrateIssueSnapshot(row) {
+	return {
+		priority: null,
+		milestone: null,
+		parent: null,
+		claim: null,
+		claimComplete: false,
+		...row,
+	};
+}
+
 // A known PR that no longer passes the source checks is neither missing
 // nor eligible for a queued handoff. Retain genuine read failures for retry.
 function priorPulls(facts, previous) {
@@ -357,8 +367,10 @@ function validate(facts, previous, now) {
 			const prior = previous?.[name][id];
 			try {
 				if (row?.readAt !== readAt) throw new Error("stale");
-				if (prior) verifyRecord(name, id, prior);
-				verifyRecord(name, id, row, prior);
+				const migratedPrior =
+					name === "issues" && prior ? migrateIssueSnapshot(prior) : prior;
+				if (migratedPrior) verifyRecord(name, id, migratedPrior);
+				verifyRecord(name, id, row, migratedPrior);
 				if (name === "pulls") check(facts.issues[row.issue]);
 			} catch (e) {
 				delete rows[id];
@@ -635,6 +647,7 @@ function positiveNumber(value) {
 
 function unitGraph(issues) {
 	const children = new Map();
+	const cycles = new Set();
 	for (const row of Object.values(issues)) {
 		if (!positive(row.parent) || !issues[row.parent]) continue;
 		const list = children.get(row.parent) ?? [];
@@ -647,7 +660,11 @@ function unitGraph(issues) {
 		const seen = new Set();
 		let current = number;
 		while (issues[current]?.parent && issues[issues[current].parent]) {
-			if (seen.has(current)) break;
+			if (seen.has(current)) {
+				cycles.add(current);
+				for (const number of seen) cycles.add(number);
+				break;
+			}
 			seen.add(current);
 			current = issues[current].parent;
 		}
@@ -685,7 +702,7 @@ function unitGraph(issues) {
 				null,
 		};
 	}
-	return { units, rootOf };
+	return { units, rootOf, cycles };
 }
 
 const priorityRank = (value) =>
@@ -711,6 +728,22 @@ export function compareUnits(a, b) {
 	if (a?.milestone !== b?.milestone)
 		return String(a?.milestone ?? "").localeCompare(String(b?.milestone ?? ""));
 	return (a?.root ?? 0) - (b?.root ?? 0);
+}
+
+function compareIssueRows(a, b, issues, units, graph) {
+	const issueA = issues[a.issue ?? a.number];
+	const issueB = issues[b.issue ?? b.number];
+	const rootA = graph.rootOf(a.issue ?? a.number);
+	const rootB = graph.rootOf(b.issue ?? b.number);
+	const unitOrder = compareUnits(units[rootA], units[rootB]);
+	if (unitOrder) return unitOrder;
+	const milestone =
+		milestoneRank(issueA?.milestone) - milestoneRank(issueB?.milestone);
+	if (milestone) return milestone;
+	const priority =
+		priorityRank(issueA?.priority) - priorityRank(issueB?.priority);
+	if (priority) return priority;
+	return (a.issue ?? a.number) - (b.issue ?? b.number);
 }
 
 function deploymentFacts(row) {
@@ -802,10 +835,10 @@ function collect(run, now, previous) {
 	}
 	const rawIssues = new Map();
 	const children = new Map();
-	const sameRepository = (row) =>
+	const validRepository = (row) =>
 		!row?.pull_request &&
-		row?.state === "open" &&
 		row?.repository_url === `https://api.github.com/${repo.slice(0, -1)}`;
+	const sameRepository = (row) => validRepository(row) && row?.state === "open";
 	const addRaw = (row, parent = null) => {
 		if (!trusted(row) || !sameRepository(row) || !positive(row?.number)) return;
 		const number = Number(row.number);
@@ -847,43 +880,21 @@ function collect(run, now, previous) {
 		}
 	};
 	let globalIssues;
-	let legacyMap = false;
 	try {
 		globalIssues = get("issues?state=open");
 	} catch (error) {
-		// Older test doubles expose only the original map endpoint. Production
-		// GitHub reads still fail closed through the held collection below.
-		if (
-			error?.message !== "PRIVATE unknown read" &&
-			error?.message !== "github-unreadable"
-		) {
-			held.push({
-				item: "issues",
-				reason:
-					error?.message === "github-auth-or-quota"
-						? error.message
-						: "github-unreadable",
-			});
-			globalIssues = [];
-		} else {
-			try {
-				globalIssues = get("issues/6015/sub_issues");
-				legacyMap = true;
-			} catch (fallbackError) {
-				held.push({
-					item: "issues",
-					reason:
-						fallbackError?.message === "github-auth-or-quota"
-							? fallbackError.message
-							: "github-unreadable",
-				});
-				globalIssues = [];
-			}
-		}
+		held.push({
+			item: "issues",
+			reason:
+				error?.message === "github-auth-or-quota"
+					? error.message
+					: "github-unreadable",
+		});
+		globalIssues = [];
 	}
 	for (const row of globalIssues) addRaw(row);
 	const pending = [...rawIssues.keys()];
-	for (let index = 0; !legacyMap && index < pending.length; index++) {
+	for (let index = 0; index < pending.length; index++) {
 		const number = pending[index];
 		const rows = list(`sub_issues:${number}`, () =>
 			get(`issues/${number}/sub_issues`),
@@ -926,6 +937,8 @@ function collect(run, now, previous) {
 	}
 	const graph = unitGraph(issues);
 	facts.units = graph.units;
+	for (const number of graph.cycles)
+		held.push({ item: `issue:${number}`, issue: number, reason: "conflict" });
 	const open = list("pulls", () => get("pulls?state=open"));
 	const closed = list("closed", () =>
 		// Allow for gh's five-minute read cache and second-resolution timestamps.
@@ -943,6 +956,35 @@ function collect(run, now, previous) {
 		const refs = extractPrimaryIssueNumbers(
 			typeof pr?.body === "string" ? pr.body : "",
 		);
+		for (const ref of refs) {
+			if (!positive(ref) || issues[ref]) continue;
+			try {
+				const [detail] = get(`issues/${ref}`, true);
+				if (!trusted(detail) || !validRepository(detail))
+					throw new Error("github-unreadable");
+				const comments = get(`issues/${ref}/comments`);
+				record(
+					issues,
+					"issue",
+					ref,
+					() => ({
+						...issueFacts({ ...detail, parent: parentNumber(detail) }),
+						...claimFacts(detail, comments),
+					}),
+					ref,
+				);
+			} catch (error) {
+				held.push({
+					item: `issue:${ref}`,
+					issue: ref,
+					reason: ["github-auth-or-quota", "github-unreadable"].includes(
+						error?.message,
+					)
+						? error.message
+						: "missing-or-invalid-fields",
+				});
+			}
+		}
 		if (positive(pr.number)) {
 			const row = observedPull(pr, now);
 			const prior = facts.observed[pr.number];
@@ -1005,6 +1047,7 @@ export function readGitHubRound({
 	now = Date.now(),
 	run = execute,
 	lanes,
+	home = homedir(),
 } = {}) {
 	return transaction(dir, (read, write) => {
 		const last = read("github");
@@ -1015,7 +1058,7 @@ export function readGitHubRound({
 			if (!cached.lanes) {
 				cached.lanes = laneFacts(
 					cached,
-					lanes ?? machines(run, cached.held, previous?.lanes),
+					lanes ?? machines(run, cached.held, previous?.lanes, home),
 				);
 				cached.held.push(...cached.lanes.laneHeld);
 				write("github", {
@@ -1028,7 +1071,7 @@ export function readGitHubRound({
 		const facts = validate(collect(run, now, previous), previous, now);
 		facts.lanes = laneFacts(
 			facts,
-			lanes ?? machines(run, facts.held, previous?.lanes),
+			lanes ?? machines(run, facts.held, previous?.lanes, home),
 		);
 		facts.held.push(...facts.lanes.laneHeld);
 		write("github", { ...facts, lanes: serializeLanes(facts.lanes) });
@@ -1052,7 +1095,7 @@ const cli =
 			? "orca-ide"
 			: "orca");
 
-function machines(run, held, previous) {
+function machines(run, held, previous, home = homedir()) {
 	const hosts = {};
 	const workspaces = {};
 	const sessions = [];
@@ -1069,7 +1112,8 @@ function machines(run, held, previous) {
 			for (const row of result.agents) {
 				if (
 					row.state === "done" ||
-					row.repo !== "agent-infra" ||
+					(row.repo !== "agent-infra" &&
+						!(row.kind === "chat" && row.workspace === reviewBot)) ||
 					(row.hostId && row.hostId !== "local")
 				)
 					continue;
@@ -1077,10 +1121,21 @@ function machines(run, held, previous) {
 				if (match?.[1] === "review" && match[0] !== row.workspace) continue;
 				const workspace = match ? `${match[1]}-${match[2]}` : row.workspace;
 				check(row.orcaSessionId && typeof workspace === "string");
+				let thread = null;
+				let bindingError = false;
+				if (row.agent === "codex") {
+					try {
+						thread = binding(home, row).thread;
+					} catch {
+						bindingError = true;
+					}
+				}
 				sessions.push({
 					host: name,
 					...row,
 					workspace,
+					thread,
+					bindingError,
 					namedIssue:
 						Number(/\bIssue\s*#(\d+)\b/i.exec(row.title ?? "")?.[1]) || null,
 					namedPr:
@@ -1134,6 +1189,7 @@ function machines(run, held, previous) {
 
 function laneFacts(facts, lanes) {
 	const running = new Set();
+	const runningByIdentity = new Map();
 	const runningHashes = new Set();
 	const runningByHash = new Map();
 	const coordinatorIds = new Set(
@@ -1143,21 +1199,34 @@ function laneFacts(facts, lanes) {
 				.filter(
 					(row) =>
 						row.workspace === "交付协调" ||
+						(row.kind === "chat" && row.bot === "交付协调") ||
 						(typeof row.title === "string" && row.title.includes("交付协调")),
 				)
-				.map((row) => row.orcaSessionId),
+				.flatMap((row) =>
+					[
+						row.orcaSessionId,
+						row.botOwner?.originChatSessionId,
+						row.originChatSessionId,
+					].filter(Boolean),
+				),
 		].filter(Boolean),
 	);
 	const coordinatorSession = (row) => {
 		if (coordinatorIds.has(row.orcaSessionId)) return true;
-		let parent = row.parentSessionId ?? row.parent_orca_session_id;
+		let parent =
+			row.parentSessionId ??
+			row.parent_orca_session_id ??
+			row.originChatSessionId ??
+			row.botOwner?.originChatSessionId;
 		const seen = new Set();
 		while (parent && !seen.has(parent)) {
 			if (coordinatorIds.has(parent)) return true;
 			seen.add(parent);
-			parent = lanes.sessions?.find(
-				(candidate) => candidate.orcaSessionId === parent,
-			)?.parentSessionId;
+			parent =
+				lanes.sessions?.find((candidate) => candidate.orcaSessionId === parent)
+					?.parentSessionId ??
+				lanes.sessions?.find((candidate) => candidate.orcaSessionId === parent)
+					?.originChatSessionId;
 		}
 		return false;
 	};
@@ -1166,8 +1235,23 @@ function laneFacts(facts, lanes) {
 		if (row.state === "done" || coordinatorSession(row)) continue;
 		if (typeof row.orcaSessionId === "string") {
 			running.add(row.orcaSessionId);
-			runningHashes.add(identityKey(row.orcaSessionId));
-			runningByHash.set(identityKey(row.orcaSessionId), row.orcaSessionId);
+			runningByIdentity.set(row.orcaSessionId, row.orcaSessionId);
+			if (row.thread) {
+				running.add(row.thread);
+				runningByIdentity.set(row.thread, row.orcaSessionId);
+			}
+			if (row.agent === "kiro") {
+				running.add(`kiro-${row.orcaSessionId}`);
+				runningByIdentity.set(`kiro-${row.orcaSessionId}`, row.orcaSessionId);
+			}
+			for (const identity of [
+				row.orcaSessionId,
+				row.thread,
+				row.agent === "kiro" ? `kiro-${row.orcaSessionId}` : null,
+			].filter(Boolean)) {
+				runningHashes.add(identityKey(identity));
+				runningByHash.set(identityKey(identity), row.orcaSessionId);
+			}
 		}
 		const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace ?? "");
 		if (match)
@@ -1205,7 +1289,7 @@ function laneFacts(facts, lanes) {
 		)
 			continue;
 		if (running.has(row.claim)) {
-			mark(row.number, row.claim);
+			mark(row.number, runningByIdentity.get(row.claim));
 		} else if (unknownStatus && !facts.units[graph.rootOf(row.number)]?.map) {
 			hold(row.number);
 		} else if (unknownStatus) {
@@ -1288,6 +1372,8 @@ function serializeLanes(lanes) {
 				parent_orca_session_id,
 				namedIssue,
 				namedPr,
+				thread,
+				bindingError,
 			} = row;
 			return {
 				host,
@@ -1305,6 +1391,8 @@ function serializeLanes(lanes) {
 				parent_orca_session_id,
 				namedIssue,
 				namedPr,
+				thread,
+				bindingError,
 			};
 		}),
 		activeIssues: [...(lanes.activeIssues ?? [])],
@@ -1640,6 +1728,19 @@ function decide(facts, previous, run) {
 			? (previous?.closedSince ?? readAt)
 			: readAt,
 	};
+	if (
+		!held.some(
+			(entry) =>
+				entry.item === "issues" || entry.item.startsWith("sub_issues:"),
+		)
+	) {
+		for (const number of Object.keys(next.issues))
+			if (
+				!facts.issues[number] &&
+				!held.some((entry) => entry.issue === Number(number))
+			)
+				delete next.issues[number];
+	}
 	function propose(row, prior, event, task) {
 		if (task.issue && blocked(task.issue)) {
 			if (event) output.events.push(event);
@@ -1679,9 +1780,7 @@ function decide(facts, previous, run) {
 			facts.issues[p.issue],
 	);
 	for (const row of [...Object.values(facts.pulls), ...pending].sort((a, b) => {
-		const unitA = facts.units[graph.rootOf(a.issue)];
-		const unitB = facts.units[graph.rootOf(b.issue)];
-		return compareUnits(unitA, unitB) || a.number - b.number;
+		return compareIssueRows(a, b, facts.issues, facts.units, graph);
 	})) {
 		const prior = previous?.pulls[row.number];
 		const binding = bindings.get(row.number);
@@ -1720,9 +1819,7 @@ function decide(facts, previous, run) {
 			planOpenPull(current, prior, owners, propose, output.events);
 	}
 	for (const row of Object.values(facts.issues).sort((a, b) => {
-		const unitA = facts.units[graph.rootOf(a.number)];
-		const unitB = facts.units[graph.rootOf(b.number)];
-		return compareUnits(unitA, unitB) || a.number - b.number;
+		return compareIssueRows(a, b, facts.issues, facts.units, graph);
 	})) {
 		if (held.some((h) => h.item === "pulls" || h.issue === row.number))
 			continue;
@@ -1734,7 +1831,7 @@ function decide(facts, previous, run) {
 			continue;
 		}
 		const event =
-			prior?.ready && !prior?.laneBlocked
+			prior?.ready && prior.state === "open" && !prior?.laneBlocked
 				? null
 				: { type: "issue-ready", issue: row.number };
 		propose(next.issues[row.number], prior, event, {
@@ -1747,8 +1844,13 @@ function decide(facts, previous, run) {
 	return { next, output };
 }
 
-export function coordinateCheck({ dir, now = Date.now(), run = execute } = {}) {
-	const facts = readGitHubRound({ dir, now, run });
+export function coordinateCheck({
+	dir,
+	now = Date.now(),
+	run = execute,
+	home = homedir(),
+} = {}) {
+	const facts = readGitHubRound({ dir, now, run, home });
 	return transaction(dir, (read, write) => {
 		const previous = read("snapshot");
 		const { round, readAt } = facts;

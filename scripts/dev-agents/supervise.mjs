@@ -636,7 +636,7 @@ function collect(run, findings, home, now, dir) {
 		),
 	};
 	const api = attempt("github", () =>
-		github(run, dir, now, findings, laneInput),
+		github(run, dir, now, findings, laneInput, home),
 	);
 	const candidates = new Map();
 	let folders;

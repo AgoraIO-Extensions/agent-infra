@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -162,6 +168,12 @@ function fixture(t) {
 			const data =
 				f.routes[path] ??
 				(/^issues\/\d+\/comments$/.test(path) ? [] : undefined);
+			if (/^issues\/\d+$/.test(path) && data && !Array.isArray(data))
+				return JSON.stringify(data);
+			if (path === "issues?state=open" && !(path in f.routes))
+				return JSON.stringify([f.routes[children]]);
+			if (/^issues\/\d+\/sub_issues$/.test(path) && !(path in f.routes))
+				return JSON.stringify([[]]);
 			if (!Array.isArray(data)) throw new Error("PRIVATE unknown read");
 			const page = path.includes("/runs?")
 				? { total_count: data.length, workflow_runs: data }
@@ -208,7 +220,7 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
 	const githubCalls = f.calls.filter((call) => call[0] === "gh");
 	const paths = githubCalls.map((call) => call.at(-1));
-	assert.equal(paths.length, 12);
+	assert.equal(paths.length, 13);
 	assert.equal(paths.length, new Set(paths).size);
 	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 2);
 	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 4);
@@ -376,7 +388,7 @@ test("only native #6015 children can become work; dependency, ownership and othe
 		result.sessions.map((s) => [s.workspace, s.placement]),
 		[["dev-2", remote]],
 	);
-	assert.doesNotMatch(JSON.stringify(result), /PRIVATE|6025|9876/);
+	assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
 	f.routes[children][2].issue_dependencies_summary.blocked_by = 0;
 	assert.deepEqual(
 		f.next().sessions.map((s) => s.workspace),
@@ -1536,7 +1548,8 @@ esac`,
 		`for arg do last="$arg"; done
 printf '%s\\n' "$last" >> "$HOME/reads"
 case "$last" in
-  *issues?state=open*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
+  *issues\\?state=open*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
+  *issues/6017/sub_issues*) printf '%s' '[[]]' ;;
   *comments*) printf '%s' '[[]]' ;;
   *sub_issues*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
   *deploy-pilot*) printf '%s' '[{"total_count":0,"workflow_runs":[]}]' ;;
@@ -1856,6 +1869,119 @@ test("a broken later attempt suspends only its tag, including an older result wa
 	);
 });
 
+test("B6 a full Issue list failure is held and never falls back to the old map", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6016)];
+	const run = f.run;
+	f.run = (bin, args) => {
+		if (bin === "gh" && args.at(-1).includes("issues?state=open"))
+			throw new Error("HTTP 502 synthetic");
+		return run(bin, args);
+	};
+	const result = f.next();
+	assert.ok(result.held.some((held) => held.item === "issues"));
+	assert.deepEqual(result.sessions, []);
+	assert.equal(
+		f.calls.some((call) => call.at(-1).includes("issues/6015/sub_issues")),
+		false,
+	);
+});
+
+test("B8 an old Issue snapshot migrates once and does not permanently hold", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6016, false)];
+	f.next();
+	corrupt(
+		f,
+		(snapshot) => {
+			delete snapshot.issues[6016].priority;
+			delete snapshot.issues[6016].milestone;
+			delete snapshot.issues[6016].parent;
+			delete snapshot.issues[6016].claim;
+			delete snapshot.issues[6016].claimComplete;
+		},
+		"snapshot",
+	);
+	f.routes[children] = [issue(6016)];
+	const result = f.next();
+	assert.equal(
+		result.held.some((held) => held.issue === 6016),
+		false,
+	);
+	assert.equal(result.sessions[0].workspace, "dev-6016");
+	assert.equal(f.next().events.length, 0);
+});
+
+test("B7 a merged PR still emits release, and reopening a ready Issue retriggers once", (t) => {
+	const f = fixture(t);
+	const openIssue = issue(1, true);
+	f.routes["issues?state=open"] = [openIssue];
+	f.routes["issues/1/sub_issues"] = [];
+	f.routes["issues/1/comments"] = [];
+	const pr = pull(8, 1);
+	f.routes[open] = [pr];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	f.next();
+	const mergedPr = merged(8, 1, f.now);
+	f.routes[open] = [];
+	f.routes["issues?state=open"] = [];
+	f.routes[closed] = [mergedPr];
+	f.routes["issues/1"] = {
+		...openIssue,
+		state: "closed",
+		closed_at: new Date(f.now).toISOString(),
+		updated_at: new Date(f.now).toISOString(),
+	};
+	f.routes.tags = [{ name: tag, commit: { sha: mergedPr.merge_commit_sha } }];
+	const mergedRound = f.next();
+	assert.ok(mergedRound.events.some((event) => event.type === "pr-merged"));
+	assert.ok(
+		mergedRound.sessions.some(
+			(session) => session.workspace === `release-${tag}`,
+		),
+	);
+	f.routes["issues?state=open"] = [openIssue];
+	f.routes["issues/1"] = {
+		...openIssue,
+		state: "open",
+		closed_at: null,
+		updated_at: new Date(f.now + interval).toISOString(),
+	};
+	f.now += interval * 2;
+	const reopened = f.next();
+	assert.ok(reopened.events.some((event) => event.type === "issue-ready"));
+	assert.ok(reopened.sessions.some((session) => session.workspace === "dev-1"));
+});
+
+test("S1 a parent cycle holds every affected Issue instead of dispatching", (t) => {
+	const f = fixture(t);
+	const a = {
+		...issue(701, true),
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/702",
+	};
+	const b = {
+		...issue(702, true),
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/701",
+	};
+	f.routes["issues?state=open"] = [a, b];
+	f.routes["issues/701/sub_issues"] = [b];
+	f.routes["issues/702/sub_issues"] = [a];
+	f.routes["issues/701/comments"] = [];
+	f.routes["issues/702/comments"] = [];
+	const result = f.next();
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(
+		result.held
+			.filter((held) => held.reason === "conflict")
+			.map((held) => held.issue)
+			.sort((x, y) => x - y),
+		[701, 702],
+	);
+});
+
 test("a queue cannot silently switch tags; disappearance or conflicting deployment inputs keep a release on hold", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(6001)];
@@ -2053,7 +2179,7 @@ test("same-priority units use milestone and number ordering after inherited prio
 	const result = f.next();
 	assert.deepEqual(
 		result.sessions.map((session) => session.workspace),
-		["dev-6029", "dev-6017", "dev-6018"],
+		["dev-6029", "dev-6018", "dev-6017"],
 	);
 });
 
@@ -2211,5 +2337,57 @@ test("AC-3 coordinator-owned worker occupancy blocks only its child", (t) => {
 	assert.deepEqual(
 		result.sessions.map((session) => session.issue).sort((a, b) => a - b),
 		[6017, 6029, 6039],
+	);
+});
+
+test("B1 maps Codex thread provenance to its running Orca session", (t) => {
+	const f = fullRepositoryFixture(t);
+	const orcaId = "5b2f286d-1111-4222-8333-444444444444";
+	const thread = "01a29f46-2222-7333-8444-555555555555";
+	f.next();
+	f.routes["issues?state=open"][1].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const home = join(f.dir, "binding-home");
+	mkdirSync(join(home, "Library", "Application Support", "orca"), {
+		recursive: true,
+	});
+	const db = new DatabaseSync(
+		join(
+			home,
+			"Library",
+			"Application Support",
+			"orca",
+			"agent-session-domain.db",
+		),
+	);
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT,adopted_native_id TEXT,record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: {
+				workspaceId: "repo::/project",
+				executionHostId: "local",
+			},
+			adopted_native_id: thread,
+		}),
+	);
+	db.close();
+	f.routes["issues/6017/comments"] = [handoffComment(9917, thread, "none")];
+	const result = coordinateCheck({ ...f, home });
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
 	);
 });
