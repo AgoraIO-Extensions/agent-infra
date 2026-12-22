@@ -111,7 +111,6 @@ test("verifier Kiro hook is read-only while allowing status and acceptance check
 		"git status",
 		"git diff --check",
 		"git branch --show-current",
-		"git remote -v",
 		"git tag --list",
 		"git worktree list",
 		"gh workflow run deploy-preview.yml -f command=status",
@@ -181,6 +180,39 @@ test("V2 and V3 read-only tool names are allowed for both roles", async () => {
 	}
 });
 
+test("shell execution is a read-only allowlist for both roles", async () => {
+	for (const role of ["reviewer", "verifier"]) {
+		for (const command of [
+			"git status --short",
+			"git rev-parse HEAD",
+			"pwd",
+			"rg --files scripts/dev-agents",
+		]) {
+			assert.deepEqual(
+				await runHook(JSON.stringify(payload("shell", command)), role),
+				{ blocked: false, reason: null },
+				`${role}: ${command}`,
+			);
+		}
+		for (const command of [
+			"rm README.md",
+			"touch probe.txt",
+			"printf probe > probe.txt",
+			"sed -i s/a/b/ README.md",
+			'python3 -c \'open("probe.txt","w").write("x")\'',
+			"git stash",
+			"git pull --ff-only",
+			"bash -c 'git status'",
+		]) {
+			const result = await runHook(
+				JSON.stringify(payload("shell", command)),
+				role,
+			);
+			assert.equal(result.blocked, true, `${role}: ${command}`);
+		}
+	}
+});
+
 test("Kiro hook rejects unknown roles, events, tools, and incomplete payloads", async () => {
 	assert.match(
 		(
@@ -210,7 +242,7 @@ test("Kiro hook rejects unknown roles, events, tools, and incomplete payloads", 
 				"reviewer",
 			)
 		).reason,
-		/不能.*git push/,
+		/Kiro 会话拒绝/,
 	);
 	for (const event of [undefined, "PostToolUse", "other"]) {
 		const input = payload("execute_bash", "git status");
@@ -254,7 +286,7 @@ test("Kiro hook rejects unknown roles, events, tools, and incomplete payloads", 
 				"reviewer",
 			)
 		).reason,
-		/不能.*git push/,
+		/Kiro 会话拒绝/,
 	);
 	assert.match(
 		(
@@ -283,14 +315,10 @@ test("Kiro workflow run mutations are rejected locally without a workflow query"
 				role,
 			);
 			assert.equal(result.blocked, true, `${role}: ${command}`);
-			assert.match(result.reason, /不能重跑或取消/, `${role}: ${command}`);
+			assert.match(result.reason, /Kiro 会话拒绝/, `${role}: ${command}`);
 		}
 	}
-	for (const command of [
-		"gh run view 111",
-		"gh run list",
-		"gh api -X GET repos/o/r/actions/runs/111",
-	])
+	for (const command of ["gh run view 111", "gh run list"])
 		assert.deepEqual(
 			await runHook(JSON.stringify(payload("shell", command)), "reviewer"),
 			{ blocked: false, reason: null },
@@ -303,7 +331,8 @@ test("Kiro workflow run mutations are rejected locally without a workflow query"
 		),
 		{
 			blocked: true,
-			reason: "评审和验收会话不能重跑或取消 workflow run；请交原负责人处理。",
+			reason:
+				"Kiro 会话拒绝未明确允许的 GitHub 写操作，包括部署写入；请交原负责人处理。",
 		},
 	);
 });
@@ -336,33 +365,20 @@ test("workflow mutation rejection does not invoke a slow gh substitute", () => {
 	}
 });
 
-test("Kiro gh policy allows only explicit reads, comments, review operations and exact merge", async () => {
+test("Kiro gh policy keeps only role-specific reads, comments, acceptance and exact merge", async () => {
 	const sha = "a".repeat(40);
 	const allowed = [
 		["reviewer", `gh pr merge 6028 --squash --match-head-commit ${sha}`],
-		["reviewer", "gh pr merge 6028 --disable-auto"],
-		["reviewer", "gh issue edit 6028 --add-label acceptance:pending"],
-		["reviewer", "gh issue comment 6028 --body noted"],
-		["verifier", "gh issue comment 6028 --body noted"],
-		["reviewer", "gh pr review 6028 --comment --body noted"],
+		["reviewer", "gh pr comment 6028 --body noted"],
+		["reviewer", "gh pr view 6028"],
+		["verifier", "gh run view 123"],
 		[
-			"reviewer",
+			"verifier",
 			"gh workflow run deploy-preview.yml -f slot=p1 -f command=status",
 		],
 		[
 			"verifier",
 			"gh workflow run deploy-preview.yml -f slot=p1 -f command=accept",
-		],
-		["reviewer", "gh api repos/o/r/issues/1"],
-		["reviewer", "gh api -X GET repos/o/r/actions/jobs/1"],
-		[
-			"reviewer",
-			"gh api -X POST repos/AgoraIO-Extensions/agent-infra/issues/1/comments -f body=noted",
-		],
-		["reviewer", "gh api graphql -f 'query={ viewer { login } }'"],
-		[
-			"reviewer",
-			"gh api graphql -f 'query=mutation { resolveReviewThread(input: {}) { clientMutationId } }'",
 		],
 	];
 	for (const [role, command] of allowed)
@@ -375,6 +391,11 @@ test("Kiro gh policy allows only explicit reads, comments, review operations and
 	const denied = [
 		["verifier", `gh pr merge 6028 --squash --match-head-commit ${sha}`],
 		["reviewer", "gh pr merge 6028 --squash --match-head-commit abc"],
+		["reviewer", "gh pr merge 6028 --disable-auto"],
+		["reviewer", "gh issue edit 6028 --add-label acceptance:pending"],
+		["reviewer", "gh issue comment 6028 --body noted"],
+		["verifier", "gh pr comment 6028 --body noted"],
+		["reviewer", "gh pr review 6028 --comment --body noted"],
 		["reviewer", "gh issue edit 6028 --add-label other"],
 		["reviewer", "gh pr review 6028 --approve --body noted"],
 		["reviewer", "gh pr review 6028 --comment=false --approve --body noted"],
@@ -395,6 +416,30 @@ test("Kiro gh policy allows only explicit reads, comments, review operations and
 		[
 			"reviewer",
 			"gh workflow run deploy-preview.yml --ref feature -f command=status",
+		],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -r feature -f command=status",
+		],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -r=feature -f command=status",
+		],
+		[
+			"reviewer",
+			"gh workflow run deploy-preview.yml -rfeature -f command=status",
+		],
+		[
+			"reviewer",
+			"GH_REPO=evil/repo gh workflow run deploy-preview.yml -f command=status",
+		],
+		[
+			"verifier",
+			"env GH_REPO=evil/repo gh workflow run deploy-preview.yml -f command=accept",
+		],
+		[
+			"reviewer",
+			`GH_HOST=evil.example gh pr merge 6028 --squash --match-head-commit ${sha}`,
 		],
 		["reviewer", "gh api -X POST repos/o/r/actions/jobs/1/rerun"],
 		["reviewer", "gh api -X POST repos/o/r/check-suites/1/rerequest"],
@@ -456,7 +501,7 @@ test("the role configs trigger the real hook process", () => {
 		payload("execute_bash", "git push origin main"),
 	);
 	assert.equal(blocked.result.status, 2);
-	assert.match(blocked.result.stderr, /不能.*git push/);
+	assert.match(blocked.result.stderr, /Kiro 会话拒绝/);
 
 	const verifier = runConfigured("verifier", payload("fs_write"));
 	assert.equal(verifier.result.status, 2);

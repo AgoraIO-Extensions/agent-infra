@@ -6,7 +6,7 @@
 // the Codex and Kiro roles share one policy implementation.
 
 import { readFileSync } from "node:fs";
-import { deployCommandAllowed, evaluate, isDeployWorkflow } from "./guard.mjs";
+import { deployCommandAllowed, isDeployWorkflow } from "./guard.mjs";
 import { optionValues, shellCommands } from "./shell.mjs";
 
 const ROLES = new Set(["reviewer", "verifier"]);
@@ -42,14 +42,10 @@ const unsupportedPowerShell =
 const unknownTool = "Kiro hook 收到未知工具载荷，已拒绝执行。";
 const invalidEvent =
 	"Kiro hook 只处理 PreToolUse 事件，缺少或不支持的事件已拒绝执行。";
-const workflowMutation =
-	"评审和验收会话不能重跑或取消 workflow run；请交原负责人处理。";
 const ghWriteDenied =
 	"Kiro 会话拒绝未明确允许的 GitHub 写操作，包括部署写入；请交原负责人处理。";
-const CURRENT_REPOSITORY = "AgoraIO-Extensions/agent-infra";
 
 const GH_READ_COMMANDS = new Map([
-	["auth", new Set(["status"])],
 	["issue", new Set(["list", "view"])],
 	["label", new Set(["list"])],
 	["pr", new Set(["checks", "diff", "list", "status", "view"])],
@@ -71,61 +67,6 @@ function ghArguments(argv) {
 		args.push(word);
 	}
 	return args;
-}
-
-function workflowMutationCommand(argv) {
-	if (argv[0]?.split("/").at(-1) !== "gh") return false;
-	const args = ghArguments(argv);
-	if (args[0] === "run" && ["rerun", "cancel"].includes(args[1])) return true;
-	if (args[0] !== "api") return false;
-	const method = (
-		optionValues(argv, ["-X", "--method"])[0] ?? "GET"
-	).toUpperCase();
-	const hasFields = argv.some((word) =>
-		["-f", "-F", "--field", "--raw-field", "--input"].some(
-			(name) => word === name || word.startsWith(`${name}=`),
-		),
-	);
-	if (method === "GET" && !hasFields) return false;
-	return argv.some((word) =>
-		/\/actions\/runs(?:\/[^/]+)?\/?(?:rerun|cancel|force-cancel|rerun-failed-jobs)(?:[/?#]|$)/.test(
-			word,
-		),
-	);
-}
-
-function workflowMutationInCommand(command) {
-	const visit = (commands) =>
-		commands.some(
-			({ argv, script }) =>
-				workflowMutationCommand(argv) || (script && visit(script)),
-		);
-	return visit(shellCommands(command));
-}
-
-function ghDeniedInCommand(command, actor) {
-	const visit = (commands) =>
-		commands.some(({ argv, script }) => {
-			const program = argv[0]?.split("/").at(-1);
-			return (
-				(program === "gh" && !ghAllowed(argv, actor)) ||
-				(script && visit(script))
-			);
-		});
-	return visit(shellCommands(command));
-}
-
-function hasOption(argv, names) {
-	return argv.some((word) =>
-		names.some(
-			(name) =>
-				word === name ||
-				word.startsWith(`${name}=`) ||
-				(["-f", "-F"].includes(name) &&
-					word.startsWith(name) &&
-					word.length > name.length),
-		),
-	);
 }
 
 function optionValue(argv, names) {
@@ -196,15 +137,15 @@ function inputFields(argv) {
 	return { fields, invalid };
 }
 
-function optionValuesByName(argv, names) {
+function workflowRefValues(argv) {
 	const values = [];
 	for (let index = 0; index < argv.length; index += 1) {
 		const word = argv[index];
-		if (names.includes(word)) values.push(argv[++index] ?? "");
-		else
-			for (const name of names)
-				if (word.startsWith(`${name}=`))
-					values.push(word.slice(name.length + 1));
+		if (word === "--ref" || word === "-r") values.push(argv[++index] ?? "");
+		else if (word.startsWith("--ref="))
+			values.push(word.slice("--ref=".length));
+		else if (word.startsWith("-r=")) values.push(word.slice(3));
+		else if (/^-r[^-]/.test(word)) values.push(word.slice(2));
 	}
 	return values;
 }
@@ -238,34 +179,13 @@ function exactCommentCommand(argv, actor) {
 	if (hasRepoSelector(argv)) return false;
 	const group = args[0];
 	const action = args[1];
-	if ((group === "issue" || group === "pr") && action === "comment")
-		return /^\d+$/.test(args[2] ?? "") && commentOptions(args, 3, false);
-	if (group === "pr" && action === "review")
+	if (group === "pr" && action === "comment")
 		return (
 			actor === "reviewer" &&
 			/^\d+$/.test(args[2] ?? "") &&
-			commentOptions(args, 3, true)
+			commentOptions(args, 3, false)
 		);
 	return false;
-}
-
-function exactIssueLabelCommand(argv, actor) {
-	const args = ghArguments(argv);
-	return (
-		actor === "reviewer" &&
-		!hasRepoSelector(argv) &&
-		args[0] === "issue" &&
-		args[1] === "edit" &&
-		/^\d+$/.test(args[2] ?? "") &&
-		JSON.stringify(args) ===
-			JSON.stringify([
-				"issue",
-				"edit",
-				args[2],
-				"--add-label",
-				"acceptance:pending",
-			])
-	);
 }
 
 function exactMergeCommand(argv, actor) {
@@ -292,148 +212,10 @@ function exactMergeCommand(argv, actor) {
 	);
 }
 
-function exactDisableAutoMerge(argv, actor) {
-	const args = ghArguments(argv);
-	return (
-		actor === "reviewer" &&
-		!hasRepoSelector(argv) &&
-		JSON.stringify(args) ===
-			JSON.stringify(["pr", "merge", args[2], "--disable-auto"]) &&
-		/^\d+$/.test(args[2] ?? "")
-	);
-}
-
-function apiPath(argv) {
-	return firstPositional(argv, argv.indexOf("api") + 1);
-}
-
-function apiMethod(argv) {
-	const methods = [];
-	for (let index = 0; index < argv.length; index += 1) {
-		const word = argv[index];
-		if (word === "-X" || word === "--method")
-			methods.push(argv[index + 1] ?? "");
-		else if (word.startsWith("--method="))
-			methods.push(word.slice("--method=".length));
-		else if (/^-X=/.test(word)) methods.push(word.slice(3));
-		else if (/^-X[A-Za-z]/.test(word)) methods.push(word.slice(2));
-	}
-	if (
-		methods.length > 1 &&
-		new Set(methods.map((method) => method.toUpperCase())).size > 1
-	)
-		return "";
-	return (methods[0] || "GET").toUpperCase();
-}
-
-function graphqlQuery(argv) {
-	if (hasOption(argv, ["--input", "-F", "--raw-field"])) return "";
-	const fields = optionValues(argv, ["-f", "--field"]);
-	const queries = fields.filter((field) => field.startsWith("query="));
-	if (queries.length !== 1 || fields.length !== 1) return "";
-	return queries[0].slice("query=".length);
-}
-
-function graphqlTopLevelFields(query) {
-	const source = query
-		.replace(/"(?:\\.|[^"\\])*"/g, "")
-		.replace(/#[^\n]*/g, "");
-	const open = source.indexOf("{");
-	if (open < 0) return [];
-	const fields = [];
-	let depth = 0;
-	let parentheses = 0;
-	for (let index = open; index < source.length; index += 1) {
-		const char = source[index];
-		if (char === "{") {
-			depth += 1;
-			continue;
-		}
-		if (char === "}") {
-			depth -= 1;
-			continue;
-		}
-		if (depth !== 1) continue;
-		if (char === "(") {
-			parentheses += 1;
-			continue;
-		}
-		if (char === ")") {
-			parentheses -= 1;
-			continue;
-		}
-		if (parentheses !== 0 || !/[A-Za-z_]/.test(char)) continue;
-		const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(index));
-		if (!match) continue;
-		fields.push(match[0]);
-		index += match[0].length - 1;
-	}
-	return fields;
-}
-
-function graphqlAllowed(argv) {
-	const query = graphqlQuery(argv);
-	if (
-		!query ||
-		!staticArgv(argv) ||
-		/\b(?:mutation|subscription)\b/i.test(query)
-	)
-		return false;
-	const operations = query.match(/\b(?:query|mutation|subscription)\b/gi) ?? [];
-	if (operations.length > 1) return false;
-	return true;
-}
-
-function graphqlReviewMutationAllowed(argv, actor) {
-	if (actor !== "reviewer" || !staticArgv(argv)) return false;
-	const query = graphqlQuery(argv);
-	if (!query || !/\bmutation\b/i.test(query) || !/^\s*mutation\b/i.test(query))
-		return false;
-	if ((query.match(/\b(?:query|mutation|subscription)\b/gi) ?? []).length !== 1)
-		return false;
-	return (
-		JSON.stringify(graphqlTopLevelFields(query)) ===
-		JSON.stringify(["resolveReviewThread"])
-	);
-}
-
-function apiWriteAllowed(argv, actor) {
-	const path = apiPath(argv);
-	const method = apiMethod(argv);
-	const body = hasOption(argv, [
-		"-f",
-		"-F",
-		"--field",
-		"--raw-field",
-		"--input",
-	]);
-	if (!method) return false;
-	if (path === "graphql")
-		return graphqlAllowed(argv) || graphqlReviewMutationAllowed(argv, actor);
-	if (method === "GET" && !body) return true;
-	if (!staticArgv(argv)) return false;
-	if (method === "GET") return false;
-	if (
-		!new RegExp(`^/?repos/${CURRENT_REPOSITORY.replace("/", "\\/")}/`).test(
-			path,
-		)
-	)
-		return false;
-	if (/\/actions\/|\/check-suites\/|\/check-runs\//.test(path)) return false;
-	if (
-		/\/issues\/\d+\/comments$/.test(path) ||
-		/\/pulls\/\d+\/comments$/.test(path)
-	)
-		return body;
-	if (/\/pulls\/comments\/\d+\/replies$/.test(path))
-		return actor === "reviewer" && body;
-	return false;
-}
-
 function workflowRunAllowed(argv, actor) {
 	if (hasRepoSelector(argv)) return false;
 	const workflow = firstPositional(argv, 3);
-	const refValues = optionValuesByName(argv, ["--ref"]);
+	const refValues = workflowRefValues(argv);
 	if (
 		refValues.length > 1 ||
 		(refValues.length === 1 && refValues[0] !== "main")
@@ -462,16 +244,140 @@ function ghAllowed(argv, actor) {
 	const args = ghArguments(argv);
 	const group = args[0];
 	const action = args[1];
-	if (group === "api") return apiWriteAllowed(argv, actor);
 	if (exactCommentCommand(argv, actor)) return true;
-	if (exactIssueLabelCommand(argv, actor)) return true;
-	if (exactMergeCommand(argv, actor) || exactDisableAutoMerge(argv, actor))
-		return true;
+	if (exactMergeCommand(argv, actor)) return true;
 	if (group === "workflow" && action === "run") {
-		return workflowRunAllowed(argv, actor);
+		return actor === "verifier" && workflowRunAllowed(argv, actor);
 	}
 	if (GH_READ_COMMANDS.get(group)?.has(action)) return true;
 	return false;
+}
+
+const READ_SHELL_COMMANDS = new Set([
+	"awk",
+	"cat",
+	"cut",
+	"file",
+	"find",
+	"grep",
+	"head",
+	"ls",
+	"pwd",
+	"realpath",
+	"rg",
+	"sed",
+	"sort",
+	"stat",
+	"tail",
+	"wc",
+	"which",
+	"command",
+]);
+const READ_GIT_COMMANDS = new Set([
+	"branch",
+	"cat-file",
+	"check-ignore",
+	"describe",
+	"diff",
+	"log",
+	"ls-files",
+	"ls-tree",
+	"merge-base",
+	"rev-parse",
+	"show",
+	"status",
+	"tag",
+	"worktree",
+]);
+
+function safeReadArgument(word) {
+	return (
+		!["$", "`"].some((marker) => word.includes(marker)) &&
+		!/^\/(?!Volumes\/T7\/orca\/workspaces\/agent-infra\/dev-6017)/.test(word) &&
+		!/^~/.test(word) &&
+		!/(?:^|\/)(?:\.ssh|\.aws|\.config|\.env(?:\.|$)|credentials?|secrets?)(?:\/|$)/i.test(
+			word,
+		)
+	);
+}
+
+function gitReadAllowed(argv) {
+	if (
+		argv[0]?.split("/").at(-1) !== "git" ||
+		!argv[1] ||
+		argv[1].startsWith("-")
+	)
+		return false;
+	const sub = argv[1];
+	if (!READ_GIT_COMMANDS.has(sub)) return false;
+	if (
+		argv
+			.slice(2)
+			.some((word) =>
+				["-C", "--git-dir", "--work-tree", "--output", "-o"].includes(word),
+			)
+	)
+		return false;
+	if (
+		sub === "branch" &&
+		argv.slice(2).some((word) => /^-(?:d|D|m|M|c|C)$/.test(word))
+	)
+		return false;
+	if (
+		sub === "remote" &&
+		argv
+			.slice(2)
+			.some((word) => /^(?:add|remove|rename|set-|prune|update)/.test(word))
+	)
+		return false;
+	if (
+		sub === "diff" &&
+		argv.slice(2).some((word) => ["--output", "-o"].includes(word))
+	)
+		return false;
+	if (
+		sub === "tag" &&
+		argv
+			.slice(2)
+			.some((word) => /^(?:-a|-s|-u|-d|--annotate|--sign|--delete)/.test(word))
+	)
+		return false;
+	if (
+		sub === "worktree" &&
+		argv
+			.slice(2)
+			.some((word) =>
+				/^(?:add|remove|move|prune|repair|lock|unlock)$/.test(word),
+			)
+	)
+		return false;
+	return argv.slice(2).every(safeReadArgument);
+}
+
+function shellReadAllowed(command) {
+	if (
+		/^\s*(?:env|command|exec|nohup|sudo|time)\b/.test(command) ||
+		/^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(command)
+	)
+		return false;
+	const parsed = shellCommands(command);
+	if (
+		parsed.length !== 1 ||
+		parsed[0].op !== "" ||
+		parsed[0].script ||
+		parsed[0].compound
+	)
+		return false;
+	const argv = parsed[0].argv;
+	if (argv.some((word) => [">", ">>", "<", "|", "&", ";"].includes(word)))
+		return false;
+	if (!argv.every(safeReadArgument)) return false;
+	const program = argv[0]?.split("/").at(-1);
+	if (program === "sed" && argv.slice(1).some((word) => /^-i/.test(word)))
+		return false;
+	if (program === "git") return gitReadAllowed(argv);
+	if (program === "gh") return false;
+	return READ_SHELL_COMMANDS.has(program);
 }
 
 export async function evaluateKiro(payload, role) {
@@ -489,17 +395,21 @@ export async function evaluateKiro(payload, role) {
 		const command = payload?.tool_input?.command;
 		if (typeof command !== "string")
 			return "Kiro shell 工具缺少可检查的 command，已阻止执行。";
-		if (workflowMutationInCommand(command)) return workflowMutation;
-		if (ghDeniedInCommand(command, role)) return ghWriteDenied;
-		return evaluate(
-			{
-				...payload,
-				tool_name: "Bash",
-				tool_input: { ...payload.tool_input, command },
-				agent_type: role,
-			},
-			{},
-		);
+		if (
+			/^\s*(?:env|command|exec|nohup|sudo|time)\b/.test(command) ||
+			/^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(command)
+		)
+			return ghWriteDenied;
+		const parsed = shellCommands(command);
+		const program = parsed[0]?.argv[0]?.split("/").at(-1);
+		if (
+			parsed.length === 1 &&
+			program === "gh" &&
+			ghAllowed(parsed[0].argv, role)
+		)
+			return null;
+		if (shellReadAllowed(command)) return null;
+		return ghWriteDenied;
 	}
 	if (role === "verifier" && WRITE_TOOLS.has(tool)) return acceptanceReadOnly;
 	if (READ_ONLY_TOOLS.has(tool)) return null;
