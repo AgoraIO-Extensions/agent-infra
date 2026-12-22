@@ -23,7 +23,11 @@ import {
 	readPlatformSessionAdmissionV1,
 	renderedWorkloadPlacementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
-import { encodePreviewConfigurationPackage } from "../deploy/ack/preview-configuration-package.ts";
+import {
+	encodePreviewConfigurationPackage,
+	previewConfigurationPackageBinding,
+} from "../deploy/ack/preview-configuration-package.ts";
+import { marker } from "../deploy/ack/preview-input-guards.ts";
 import {
 	main,
 	renderSessionAdmission,
@@ -550,6 +554,35 @@ function installation(t, slot = "p2", scenario = {}) {
 						uid: state.legacyUid ?? protectedFiles.legacyUid,
 					},
 				});
+			if (
+				resource === "secret" &&
+				slot === "p3" &&
+				objectName === "p3-input-source"
+			) {
+				const selected = JSON.parse(readFileSync(packagePath, "utf8"));
+				if (state.reselected) selected.version = randomUUID();
+				const bytes = encodePreviewConfigurationPackage(selected);
+				return JSON.stringify({
+					apiVersion: "v1",
+					kind: "Secret",
+					type: "Opaque",
+					metadata: {
+						name: objectName,
+						namespace: "agent-infra-preview-control",
+						uid: clusterUid,
+						resourceVersion: "8",
+						annotations: { [marker]: selected.installationId },
+					},
+					data: {
+						"configuration-package": bytes.toString("base64"),
+						"configuration-binding.json": Buffer.from(
+							JSON.stringify(
+								previewConfigurationPackageBinding(selected, bytes),
+							),
+						).toString("base64"),
+					},
+				});
+			}
 			if (resource === "secret") {
 				assert.equal(objectName, slot + "-certificate-backup");
 				assert.deepEqual(args.slice(6, 9), [
@@ -1645,3 +1678,11 @@ async function verifyAgentResponses(t, slot) {
 		});
 	}
 }
+
+test("p3 ECI refuses a different protected version before writing admission", (t) => {
+	const f = installation(t, "p3");
+	f.plan();
+	f.state.reselected = true;
+	assert.throws(() => f.install());
+	assert.equal(f.state.writes.length, 0);
+});

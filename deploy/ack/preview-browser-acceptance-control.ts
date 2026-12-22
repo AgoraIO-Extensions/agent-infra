@@ -403,7 +403,7 @@ async function approvedInputDescriptor(slot: InputSlot, descriptorPath: string, 
 	const parsed = parsePreviewInputDescriptor(JSON.parse((await privateBytes(descriptorPath)).toString("utf8")), slot);
 	assert(parsed?.host === "git.agoralab.co", invalid);
 	const { descriptor } = parsed;
-	if (descriptor.privateSource !== source) {
+	if (slot !== "p3" && descriptor.privateSource !== source) {
 		const history = execFileSync("git", ["--no-replace-objects", "-C", laneRoot, "rev-list", "--first-parent", source], {
 			encoding: "utf8", timeout: 15_000, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"],
 		});
@@ -430,7 +430,8 @@ if (import.meta.main) {
 			assert((operation === "configure" || operation === "revoke" || preparation) &&
 				laneRoot && isAbsolute(laneRoot) && privateCommit && recordPath && isAbsolute(recordPath) &&
 				kubeconfig && isAbsolute(kubeconfig), invalid);
-			const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, historical);
+			const kube = browserKubectl(kubeconfig);
+			const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, historical, kube);
 			const base = `environments/${slot}/`;
 			const lane = JSON.parse(approved(base + "lane.json").toString("utf8"));
 			const config = JSON.parse(approved(base + "browser-acceptance-site.json").toString("utf8"));
@@ -439,7 +440,6 @@ if (import.meta.main) {
 				historical ? Date.parse(config.expiresAt) - 1000 : Date.now());
 			assert(site.namespace === previewNamespace(slot), invalid);
 			const reserved = isReservedBrowserOperator(site.registration.operatorUser);
-			const kube = browserKubectl(kubeconfig);
 			const installation = reserved && operation !== "revoke" ?
 				JSON.parse(approved(`.secrets/${slot}/material/installation.json`).toString("utf8")) : undefined;
 			const checkInstallation = (uid: string) => {
@@ -466,7 +466,7 @@ if (import.meta.main) {
 				const fence = () => {
 					checkInstallation(uid);
 					// Recheck that the same reviewed source is still authoritative before each mutation.
-					if (!historical) approvedPreviewConfig(slot, laneRoot, privateCommit);
+					if (!historical) approvedPreviewConfig(slot, laneRoot, privateCommit, false, kube);
 					if (descriptor) {
 						const issuer = operatorWhoami(kube);
 						const hash = (value: string) => createHash("sha256").update(value).digest("hex");

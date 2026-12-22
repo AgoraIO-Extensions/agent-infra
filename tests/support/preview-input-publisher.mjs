@@ -235,11 +235,13 @@ export function publisher(t, slot, command) {
 						...extra,
 					};
 		const source = obj(`${slot}-input-source`, data);
-		if (slot === "p3")
+		if (slot === "p3") {
+			source.metadata.uid = "33333333-3333-3333-3333-333333333333";
 			source.metadata.annotations = {
 				"agent-infra.agora.io/preview-input-installation":
 					"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
 			};
+		}
 		writeFileSync(sourceFile, JSON.stringify(source));
 	};
 	let latestPackage;
@@ -350,6 +352,7 @@ export function publisher(t, slot, command) {
 		env,
 		event,
 		secretFile,
+		sourceFile,
 		writeSource,
 		requests,
 		kubeRequests,

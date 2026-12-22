@@ -101,7 +101,7 @@ function assertPackageFiles(files: unknown): asserts files is PackageFiles {
 
 export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigurationPackageV1 {
 	const parsed = typeof value === "string"
-		? JSON.parse(gunzipSync(Buffer.from(value, "base64")).toString("utf8"))
+		? JSON.parse(gunzipSync(Buffer.from(value, "base64"), { maxOutputLength: maxPackageBytes }).toString("utf8"))
 		: value;
 	assert(object(parsed) && Object.keys(parsed).sort().join(",") === "files,installationId,namespace,schemaVersion,slot,sourceSha,version" ||
 		object(parsed) && Object.keys(parsed).sort().join(",") === "files,installationId,namespace,namespaceUid,schemaVersion,slot,sourceSha,version");
@@ -202,7 +202,7 @@ export function packageFilesFromDirectory(root: string, value: { slot?: unknown;
 				const full = join(current, entry);
 				const relativePath = relative(directory, full).split(sep).join("/");
 				if (entry === "templates" || deploymentScriptOutsideAdapters("agent-infra/" + relativePath, () => false)) continue;
-				if (relativePath === previewConfigurationVersionPath) continue;
+				if (relativePath === previewConfigurationVersionPath || relativePath === previewConfigurationArchivePath) continue;
 				if (relativePath.startsWith(".secrets/p3/material/") && relativePath !== ".secrets/p3/material/installation.json") continue;
 				if (lstatSync(full).isDirectory()) walk(full);
 				else result.push(relativePath);
@@ -244,13 +244,32 @@ function sourceSecret(kube: Kube): Secret | undefined {
 	return secret;
 }
 
+function currentConfiguration(secret: Secret) {
+	const data = secret.data!;
+	assert(!["helm-repository", "helm-deploy-key", "known-hosts"].some(key => Object.hasOwn(data, key)));
+	const decoded = decodePreviewConfigurationPackage(data[previewConfigurationPackageKey]);
+	assert(secret.metadata?.annotations?.[previewConfigurationMarker] === decoded.binding.installationId);
+	assert.deepEqual(JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")), decoded.binding);
+	return decoded;
+}
+
+/** The original installer reuses the same named input as the p3 publisher. */
+export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewConfigurationBindingV1, historicalRevoke = false) {
+	const secret = sourceSecret(kube);
+	assert(secret);
+	const current = currentConfiguration(secret);
+	assert(binding.installationId === current.binding.installationId);
+	if (!historicalRevoke) assert.deepEqual(binding, current.binding);
+	return secret.metadata!.uid;
+}
+
 export function provisionPreviewConfigurationPackage(
 	packageInput: PreviewConfigurationPackageV1 | Uint8Array,
 	kube: Kube,
 	expected?: { version?: string; resourceVersion?: string },
 ) {
 	const bytes = packageInput instanceof Uint8Array ? Buffer.from(packageInput) : encodePreviewConfigurationPackage(packageInput);
-	const value = packageInput instanceof Uint8Array ? parsePreviewConfigurationPackage(gunzipSync(bytes).toString("utf8")) : packageInput;
+	const value = parsePreviewConfigurationPackage(bytes.toString("base64"));
 	assert(value.slot === "p3" && value.namespace === previewNamespace("p3"));
 	const before = sourceSecret(kube);
 	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
@@ -260,15 +279,14 @@ export function provisionPreviewConfigurationPackage(
 		assert(before.metadata?.annotations?.[previewConfigurationMarker] === value.installationId);
 		const oldEncoded = before.data?.[previewConfigurationPackageKey];
 		if (oldEncoded) {
-			const old = decodePreviewConfigurationPackage(oldEncoded);
+			const old = currentConfiguration(before);
 			if (old.binding.version === value.version) {
 				assert(old.binding.packageSha256 === packageSha256(bytes));
 				return old.binding;
 			}
 			assert(expected?.version === old.binding.version);
 		}
-		if (before.data?.["helm-repository"] || before.data?.["helm-deploy-key"] || before.data?.["known-hosts"])
-			assert(!oldEncoded && expected?.resourceVersion === before.metadata?.resourceVersion);
+		if (!oldEncoded) assert(!expected?.version && expected?.resourceVersion && expected.resourceVersion === before.metadata?.resourceVersion);
 	}
 	const data = {
 		...Object.fromEntries(Object.entries(before?.data ?? {}).filter(([key]) => !["helm-repository", "helm-deploy-key", "known-hosts"].includes(key))),
@@ -277,23 +295,22 @@ export function provisionPreviewConfigurationPackage(
 	};
 	const object = { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {
 		name: previewConfigurationSourceName, namespace: previewConfigurationControlNamespace,
-		annotations: { ...(before?.metadata?.annotations ?? {}), [previewConfigurationMarker]: before?.metadata?.annotations?.[previewConfigurationMarker] ?? previewConfigurationSourceName },
-		...(before ? { uid: before.metadata!.uid, resourceVersion: before.metadata!.resourceVersion } : {}),
+		...before.metadata,
 	}, data };
 	let after: Secret | undefined;
 	try {
-		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(object));
+		kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(object));
 	} catch (error) {
 		// A write response is not proof of rejection. Read the same named Secret once
 		// and accept only the exact UID and package bytes.
 		after = sourceSecret(kube);
-		if (after && (!before || after.metadata!.uid === before.metadata!.uid) && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
+		if (after && after.metadata!.uid === before.metadata!.uid && after.metadata?.annotations?.[previewConfigurationMarker] === value.installationId && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
 			after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey])
 			return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
 		throw error;
 	}
 	after ??= sourceSecret(kube);
-	assert(after && (!before || after.metadata!.uid === before.metadata!.uid) && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
+	assert(after && after.metadata!.uid === before.metadata!.uid && after.metadata?.annotations?.[previewConfigurationMarker] === value.installationId && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
 		after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey]);
 	return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
 }

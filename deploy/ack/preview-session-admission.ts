@@ -15,7 +15,7 @@ import { previewReplacementRecord } from "./preview-replacement.ts";
 import { completedAttempt } from "./preview-slot-writer.ts";
 import { previewRun } from "./preview-status.ts";
 import { isPreviewSlot, previewNamespace, type PreviewSlot } from "./preview-slot.ts";
-import { encodePreviewConfigurationPackage, readPreviewConfigurationPackageFile } from "./preview-configuration-package.ts";
+import { encodePreviewConfigurationPackage, previewConfigurationPackageBinding, readPreviewConfigurationPackageFile, verifyPreviewConfigurationSource } from "./preview-configuration-package.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const chart = join(root, "deploy/ack/chart");
@@ -362,13 +362,14 @@ function sshRemote(value: string) {
 	return remote;
 }
 
-function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command, env: NodeJS.ProcessEnv, installerHome: string) {
+function approvedSources(input: Request, files: ReturnType<typeof installationFiles>, run: Command, env: NodeJS.ProcessEnv, installerHome: string, kube: Kube) {
 	const git = (directory: string, ...args: string[]) => run("git", ["--no-replace-objects", "-C", directory, ...args]);
 	const main = (remote: string) => {
 		const match = /^([a-f0-9]{40})\trefs\/heads\/main$/u.exec(git("/", "ls-remote", "--exit-code", remote, "refs/heads/main").trim());
 		assert(match, "SESSION_ECI_SOURCE_UNVERIFIED");
 		return match[1]!;
 	};
+	assert(input.slot === files.descriptor.slot, "SESSION_ECI_DESCRIPTOR_UNVERIFIED");
 	const mainSha = main(publicRemote);
 	assert(git(root, "rev-parse", "--show-toplevel").trim() === realpathSync(root) &&
 		git(root, "rev-parse", "HEAD").trim() === input.executorSha &&
@@ -384,7 +385,8 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		const firstBytes = readFileSync(protectedPackage);
 		const packageValue = readPreviewConfigurationPackageFile(protectedPackage);
 		const packageBytes = encodePreviewConfigurationPackage(packageValue);
-		assert(packageValue.sourceSha === input.privateSha && packageValue.installationId === input.installationId &&
+		assert(packageValue.sourceSha === input.privateSha, "SESSION_ECI_SOURCE_UNVERIFIED");
+		assert(packageValue.installationId === input.installationId &&
 			(!packageValue.namespaceUid || packageValue.namespaceUid === input.namespaceUid) &&
 			(!input.configurationVersion || packageValue.version === input.configurationVersion), "SESSION_ECI_SOURCE_TARGET_MISMATCH");
 		const privateFile = (path: string) => {
@@ -404,11 +406,15 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 			assert(!document.errors.length && document.contents, "SESSION_ECI_VALUES_INVALID");
 			return document.toJS();
 		});
+		const binding = previewConfigurationPackageBinding(packageValue, packageBytes);
+		const sourceUid = verifyPreviewConfigurationSource(kube, binding);
 		const verifyPackage = () => {
+			files.verifyDescriptor();
+			assert(verifyPreviewConfigurationSource(kube, binding) === sourceUid, "SESSION_ECI_SOURCE_UNVERIFIED");
 			const current = readFileSync(protectedPackage);
 			assert(current.equals(firstBytes) && isDeepStrictEqual(readPreviewConfigurationPackageFile(protectedPackage), packageValue), "SESSION_ECI_SOURCE_UNVERIFIED");
 		};
-		return { clusterUid, overlays, verifyPrivate: verifyPackage, privateSource: hash(packageBytes) };
+		return { clusterUid, overlays, verifyPrivate: verifyPackage, privateSource: hash(JSON.stringify([sourceUid, binding])) };
 	}
 	const readRemote = () => sshRemote(git("/", "config", "--no-includes", "--file",
 		protectedFile(files.gitConfig!), "--get-all", "remote.origin.url").trimEnd());
@@ -760,7 +766,7 @@ export function main(args: string[], env: NodeJS.ProcessEnv, execute?: Command, 
 		assert(configDigest() === kubeconfigDigest, "SESSION_ECI_INSTALLER_UNVERIFIED");
 		return run("kubectl", ["--kubeconfig", files.kubeconfig, "--request-timeout=30s", ...command], bytes);
 	};
-	const source = approvedSources(input, files, run, env, installerHome);
+	const source = approvedSources(input, files, run, env, installerHome, kube);
 	assert(!plan || plan.privateSource === source.privateSource, "SESSION_ECI_SOURCE_UNVERIFIED");
 	const identity = review(kube, "authentication.k8s.io/v1", "SelfSubjectReview", "selfsubjectreviews");
 	const { username, groups } = identity.userInfo ?? {};

@@ -1,7 +1,7 @@
 # 预装选定预览槽位的输入与准入
 
 由负责现场发布的维护者使用原 ACK 预览安装者 kubeconfig。从已审合的公共 main 启动 Node.js 24，
-并核对准确 source 的必需检查。公共多槽位 writer 和槽位配置须已审合。p3 使用上面的版本化配置包，
+并核对准确 source 的必需检查。公共多槽位 writer 和槽位配置须已审合。p3 使用下述版本化配置包，
 其他槽位继续沿用私有 helm 环境数据。相关发布操作遵循
 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
 和 [ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
@@ -16,7 +16,7 @@ namespace UID 和本槽位文件的规范 Base64 映射。文件只能位于 `va
 `values-generic-chart-p3.yaml`、`environments/p3/` 或 `.secrets/p3/`，拒绝路径越界、脚本、模板、
 `.git`、符号链接和与 `deploy-materials.json` 声明材料冲突的路径。
 
-安装者使用现有具名 `p3-input-source` 的受保护 patch 权限投递包，命令只读取本地 0600 文件，按
+安装者使用现有具名 `p3-input-source` 的受保护 update 权限投递包，命令只读取本地 0600 文件，按
 UID、resourceVersion 和上一个配置版本做条件替换，并回读同一 UID、版本及 SHA-256。失败或响应未知时
 只读回该 Secret，不重试写入。后续更新必须提供当前版本，能够更新现场 namespace UID、网络、容量和一个具名候选，
 版本摘要随包进入同次运行的输入绑定。publisher、writer、材料供应、ECI 准入和浏览器控制都只能使用这份绑定。
@@ -24,8 +24,14 @@ UID、resourceVersion 和上一个配置版本做条件替换，并回读同一 
 ```bash
 umask 077
 node deploy/ack/preview-configuration-package.ts provision p3 \
-  /absolute/path/approved-p3-configuration.json [current-version] [current-resourceVersion]
+  "$APPROVED_PACKAGE" "${CURRENT_VERSION:-}" "$CURRENT_RESOURCE_VERSION"
 ```
+
+首次从旧来源切换时 `CURRENT_VERSION` 留空，填写具名来源的当前 resourceVersion。
+以后的更新同时提供原版本和当前 resourceVersion。安装者应保留原审批及恢复材料。
+材料和浏览器命令使用受保护的本地目录，按包内相对路径还原必要文件，并用
+`configurationArchiveBytes` 在 `environments/p3/configuration-package.json` 写入 0600 归档。
+正常操作会比对当前具名来源的安装标记、版本和包摘要。历史撤回仍需匹配同一安装及原现场记录。
 
 首次 `prepare-namespace` 只投递 lane 和安装身份两个文件。完整部署要求新鲜 NetworkPolicy 证据，
 包缺失、版本漂移、错槽、错误安装、材料冲突或 UID 不一致均在写入前拒绝。
@@ -108,7 +114,7 @@ readback 返回 `PREVIEW_INPUT_INSTALLATION_INCOMPLETE`，可沿原计划续做 
 
 ### p3 轮换同一仓库的只读授权
 
-该历史入口只服务于旧安装的审计和撤回。新建或更新的 p3 使用上面的版本化配置包，
+该历史入口只服务于旧安装的审计和撤回。新建或更新的 p3 使用下述版本化配置包，
 不再读取、保留或轮换私有 Helm SSH 凭据。
 
 同槽位写队列空闲时，由原安装者在受保护环境操作。先在 Bitbucket 核实新公钥指纹及其权限，
@@ -183,28 +189,10 @@ p2 或 p3 启用 Agent Workload ECI 时，另由原安装者沿[有限准入入�
 
 原发布方从受保护 `main` 手动运行 `Deploy preview`，选择 `p3` 和 `check-input-source`。
 填写按普通准备流程准入的公有仓库分支和完整 `source_sha`，保持 `replace` 与 `check_access` 为 false，其他选项留空。
-本次派单进入原 p3 队列，来源验证与私有引用读取都绑定到本次派单的执行器和首次 attempt；重跑会拒绝。
-
-原发布 runner 在 `preview-inputs` 环境中具名读取 `p3-input-source`，用该来源的 SSH 身份和主机记录查询一次
-`refs/heads/main`。成功只记录 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、run 和 attempt。
-所有结果均跳过归档、目标 Secret 读取、输入投递、镜像和 Apply，也不生成部署制品或回执。成功只证明本次主线引用读取，
-不会更新以前的准备结果或通过正式发布门禁。凭据文件随临时目录清理。
-
-核对与 p3 `prepare-namespace` 的主线读取保留 Git 的 120 秒执行预算。每次读取发出一条 Git 查询，
-OpenSSH 只尝试建立一次连接，连接和初始 SSH 握手使用 `ConnectTimeout=30`。名称解析和后续 Git 操作仍受外层预算约束。
-日志中的 `read=check`、`read=initial`、`read=pre_patch` 分别表示只读核对、准备初读和 patch 前复核。
-准备阶段的任一主线读取失败都会终止发布。旧运行缺少 `read` 字段时，无法区分初读与提交前复核。
-
-| 原因 | 排查方向 |
-| --- | --- |
-| `PRIVATE_MAIN_READ_TIMEOUT` | Git 执行预算耗尽，底层所处阶段未知。由原发布方检查对应 attempt 的 runner。 |
-| `PRIVATE_MAIN_CONNECT_TIMEOUT` | OpenSSH 明确报告建立连接超时。由原发布方核对 runner 到已登记目标的网络路径。 |
-| `PRIVATE_MAIN_HANDSHAKE_TIMEOUT` | OpenSSH 明确报告 SSH 版本交换超时。由原发布方确认已登记目标的 SSH 服务响应情况。 |
-| `PRIVATE_MAIN_CONNECTION_FAILED` | OpenSSH 明确报告名称解析或其他连接失败。由原发布方核对名称解析和路由。 |
-| `PRIVATE_MAIN_HOST_VERIFICATION_FAILED` | OpenSSH 报告主机验证失败。由原发布方将已登记的主机记录与仓库提供方的可信记录比对。 |
-| `PRIVATE_MAIN_ACCESS_DENIED` | OpenSSH 或仓库服务报告拒绝访问或仓库不可用。由原发布方核对原部署身份的读取授权和仓库状态。 |
-| `PRIVATE_MAIN_REF_MISSING` / `PRIVATE_MAIN_REF_INVALID` | 由仓库维护方确认主线分支存在并返回单条有效引用。 |
-| `PRIVATE_MAIN_READ_UNKNOWN` | 终态信息不足、阶段不明或证据冲突。由原发布方记录 run、attempt 和读取阶段，按原发布流程接续。 |
+本次派单进入原 p3 队列，仅首次 attempt 有效。原发布 runner 在 `preview-inputs` 环境具名读取
+`p3-input-source`，核对安装标记、版本绑定、内容摘要及槽位。成功只记录
+`PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、run 和 attempt。来源核对不访问私有 Git，
+也不读取目标 Secret、投递输入、构建镜像或执行 Apply。部署与验收仍须分别取得现场回执。
 
 ## 空历史失败首装恢复
 
@@ -212,7 +200,7 @@ OpenSSH 只尝试建立一次连接，连接和初始 SSH 握手使用 `ConnectT
 发布方先确认最新 main 提交的 CI 已通过，再从受保护 `main` 的 `Deploy preview` 选择 `deploy`。
 填写明确的槽位、失败派发的同一分支及最新 main 的完整 SHA，并将 `recovery_target` 填为
 `<namespace UID>/<preview-slot-status UID>/<resourceVersion>`。保持 `replace` 为 false。
-输入包使用私有 main 的准确提交，并绑定本次派发的槽位、目标、来源和 attempt。仍需通过正常的镜像、材料和网络证据门禁。
+p3 输入使用核准的配置版本，其他槽位使用私有 main 的准确提交，并绑定本次派发的槽位、目标、来源和 attempt。仍需通过正常的镜像、材料和网络证据门禁。
 
 `preview` 身份回读同一集群、namespace、安装身份、状态 Secret 和材料 Secret。执行器验证状态 Secret 指向的精确失败
 Apply attempt。如果重跑替换或沿用了制品，以同一派发的原生 Prepare 制品证明历史 App SHA，并核对它属于当时的 main、

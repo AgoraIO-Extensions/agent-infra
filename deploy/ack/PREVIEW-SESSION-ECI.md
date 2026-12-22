@@ -40,7 +40,8 @@
    写入 `slot`、`executorSha`、`sourceSha`、`privateSha`、`namespaceUid`、
    `installationId`、`branch`、`prepareAttempt`。
    `slot` 显式选 p2 到 p5，`executorSha` 为公共 checkout 的批准提交，`sourceSha`
-   为创建所用的候选提交，`privateSha` 为批准的私有 main 提交。`installationId`
+   为创建所用的候选提交。p3 的 `privateSha` 取包内 `sourceSha`，同时填入包的 `configurationVersion`。
+   原安装者在 plan、install 及写入前核对具名来源与本地包。其他槽位的 `privateSha` 为批准的私有 main 提交。`installationId`
    来自该提交所选槽位的安装标记，`branch` 为准备时提交的分支，`prepareAttempt` 的格式为
    `运行号/attempt`。
 3. 保持同一 cluster-owner 窗口，在上述公有 checkout 执行以下命令。所有路径用解析后的绝对路径。

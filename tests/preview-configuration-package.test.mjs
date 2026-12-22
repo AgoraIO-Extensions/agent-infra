@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import {
 	configurationArchiveBytes,
@@ -11,6 +14,7 @@ import {
 	provisionPreviewConfigurationPackage,
 	readConfigurationArchive,
 } from "../deploy/ack/preview-configuration-package.ts";
+import { approvedPreviewConfig } from "../deploy/ack/preview-deploy-materials.ts";
 import { marker } from "../deploy/ack/preview-input-guards.ts";
 
 const base = () => ({
@@ -134,9 +138,13 @@ test("the protected p3 source is conditionally replaced and a stale version is r
 		}
 		throw new Error("unexpected kube call");
 	};
-	const first = provisionPreviewConfigurationPackage(value, kube, {
-		resourceVersion: "7",
-	});
+	const first = provisionPreviewConfigurationPackage(
+		encodePreviewConfigurationPackage(value),
+		kube,
+		{
+			resourceVersion: "7",
+		},
+	);
 	assert.equal(first.version, value.version);
 	const changed = { ...value, version: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee" };
 	assert.throws(
@@ -238,4 +246,52 @@ test("a missing named source is never created", () => {
 		),
 	);
 	assert.equal(writes, 0);
+});
+
+test("installer material and browser reads reject local configuration drift without Git", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "p3-installer-"));
+	t.after(() => rmSync(dir, { force: true, recursive: true }));
+	const archive = join(dir, "environments/p3/configuration-package.json");
+	mkdirSync(dirname(archive), { recursive: true, mode: 0o700 });
+	const value = base();
+	writeFileSync(archive, configurationArchiveBytes(value), { mode: 0o600 });
+	let selected = value;
+	const kube = (args) => {
+		assert.deepEqual(args, [
+			"get",
+			"secret",
+			"p3-input-source",
+			"-n",
+			"agent-infra-preview-control",
+			"--ignore-not-found",
+			"-o",
+			"json",
+		]);
+		return JSON.stringify({
+			apiVersion: "v1",
+			kind: "Secret",
+			type: "Opaque",
+			metadata: {
+				name: "p3-input-source",
+				namespace: "agent-infra-preview-control",
+				uid: value.installationId,
+				resourceVersion: "9",
+				annotations: { [marker]: value.installationId },
+			},
+			data: {
+				[previewConfigurationPackageKey]:
+					encodePreviewConfigurationPackage(selected).toString("base64"),
+				[previewConfigurationBindingKey]: Buffer.from(
+					JSON.stringify(previewConfigurationPackageBinding(selected)),
+				).toString("base64"),
+			},
+		});
+	};
+	const read = () =>
+		approvedPreviewConfig("p3", dir, value.sourceSha, false, kube);
+	assert.equal(read()("values-p3.yaml").toString(), "values");
+	selected = { ...value, version: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee" };
+	assert.throws(read);
+	selected = { ...value, files: { ...value.files, "values-p3.yaml": "eA==" } };
+	assert.throws(read);
 });

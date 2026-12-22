@@ -11,7 +11,7 @@ import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes } from "./private-input.ts";
 import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
-import { previewConfigurationArchivePath, readConfigurationArchive } from "./preview-configuration-package.ts";
+import { previewConfigurationArchivePath, readConfigurationArchive, verifyPreviewConfigurationSource } from "./preview-configuration-package.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
 const control = "agent-infra-preview-control";
@@ -281,13 +281,17 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 	} catch { throw new Error(invalid); }
 }
 
-export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, privateCommit: string, historicalRevoke = false) {
+export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, privateCommit: string, historicalRevoke = false, kube?: Kube) {
 	assert(commit.test(privateCommit), invalid);
 	if (slot === "p3") {
 		const archivePath = join(realpathSync(laneRoot), previewConfigurationArchivePath);
+		const info = lstatSync(archivePath);
+		assert(kube && realpathSync(archivePath) === archivePath && info.isFile() && info.nlink === 1 &&
+			info.uid === process.getuid?.() && (info.mode & 0o077) === 0, invalid);
 		const archiveBytes = readFileSync(archivePath);
 		const archive = readConfigurationArchive(archiveBytes);
-		assert(archive.package.sourceSha === privateCommit);
+		assert(archive.package.sourceSha === privateCommit, invalid);
+		verifyPreviewConfigurationSource(kube, archive.binding, historicalRevoke);
 		return (path: string) => {
 			assert(readFileSync(archivePath).equals(archiveBytes), invalid);
 			const encoded = archive.package.files[path];
@@ -326,7 +330,6 @@ if (import.meta.main) {
 		const kubeconfig = process.env.AGENT_INFRA_KUBECONFIG;
 		assert(process.argv.length === 7 && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) && privateCommit && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
 		const slot = previewSlot(id);
-		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit);
 		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 		const directory = lstatSync(inbox);
 		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);
@@ -337,6 +340,7 @@ if (import.meta.main) {
 		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", kubeconfig, "--request-timeout=20s", ...args], {
 			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 		}).trim();
+		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, false, kube);
 		await provisionPreviewDeployMaterials({ id: slot, laneRoot, kubeconfig }, privateCommit, json(await privateBytes(inboxFile)), kube, approved);
 		console.log("PREVIEW_DEPLOY_MATERIAL_PROVISIONED");
 	} catch {
