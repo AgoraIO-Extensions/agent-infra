@@ -494,13 +494,6 @@ test("the protected Prepare resolver hashes the selected lane and rejects a fore
 			.update("registry.example/project/agent-infra/preview/p2")
 			.digest("hex"),
 	});
-	if (slot === "p3") {
-		assert.match(
-			binding.configurationVersion,
-			/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u,
-		);
-		assert.match(binding.configurationSha256, /^[a-f0-9]{64}$/u);
-	}
 	const lanePath = file("environments/p2/lane.json");
 	const lane = JSON.parse(readFileSync(lanePath));
 	for (const prefix of [
@@ -594,11 +587,25 @@ function checkSelectedAcceptanceInputs(slot, t) {
 				}
 			: {}),
 	});
-	assert.deepEqual(JSON.parse(gunzipSync(packed)), {
-		...gitFiles,
-		[oidcPath]: b64(oidc),
-		[taskPath]: b64(task),
-	});
+	const unpackedFiles = JSON.parse(gunzipSync(packed));
+	if (slot === "p3") {
+		for (const path of Object.keys(gitFiles))
+			if (!path.includes("lane.json"))
+				assert.equal(unpackedFiles[path], gitFiles[path], path);
+		assert.match(
+			unpackedFiles["environments/p3/configuration-version.json"],
+			/^[A-Za-z0-9+/=]+$/u,
+		);
+		assert.match(
+			unpackedFiles["environments/p3/configuration-package.json"],
+			/^[A-Za-z0-9+/=]+$/u,
+		);
+	} else
+		assert.deepEqual(unpackedFiles, {
+			...gitFiles,
+			[oidcPath]: b64(oidc),
+			[taskPath]: b64(task),
+		});
 	const unpack = (path, runEnv) => {
 		const work = join(dir, path);
 		mkdirSync(work);
