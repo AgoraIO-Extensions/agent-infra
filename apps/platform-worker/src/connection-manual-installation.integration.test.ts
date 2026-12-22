@@ -699,8 +699,8 @@ beforeEach(async () => {
 			await rm(join(records, name), { force: true });
 });
 
-async function begin(user = "alice", suffix = "a") {
-	return use.executeInstallation({
+async function begin(user = "alice", suffix = "a", authorization = use) {
+	return authorization.executeInstallation({
 		userId: user,
 		identityRevision: "identity-r1",
 		command: "begin",
@@ -807,10 +807,7 @@ describe("original p3 candidate manual Connection delivery", {
 	const providers = ["codex", "claude", "pi", "opencode"] as const;
 	type Provider = (typeof providers)[number];
 
-	async function queueOriginalInstallation(
-		provider: Provider,
-		scopeUser = "alice",
-	) {
+	async function queueOriginalInstallation(provider: Provider) {
 		const suffix = `p3-${provider}-${randomBytes(5).toString("hex")}`;
 		const agentId = `agent-${suffix}`;
 		const conversationId = `conversation-${suffix}`;
@@ -826,7 +823,7 @@ describe("original p3 candidate manual Connection delivery", {
 		const fixture = await previewCandidateAdoptionFixtureV1({
 			slot: "p3",
 			agentId,
-			userId: scopeUser,
+			userId: "alice",
 			stdioProvider: provider,
 			configurationRevision: 1,
 			runtimeRevision: 1,
@@ -849,16 +846,6 @@ describe("original p3 candidate manual Connection delivery", {
 			configurationRevision: 1,
 			...binding,
 		});
-		await client`update platform.conversation_executions set status='completed',
-			accepted_original_host_session_ref=original_submit_host_session_ref
-			where execution_id=${`execution-${suffix}`}`;
-		await client`update platform.outbox_items set status='succeeded',
-			lease_owner=null,lease_expires_at=null where id=${`item-${suffix}`}`;
-		await client`update platform.conversations set status='ready' where id=${conversationId}`;
-		// Claude's separate API admission is delivered by its own Issue. Initialize
-		// its queued request before adding the frozen receiver projection on this baseline.
-		const queuedClaude =
-			provider === "claude" ? await begin("alice", suffix) : undefined;
 		await client`update platform.session_sandbox_allocations
 			set resource_policy=${client.json({
 				namespace: p3Namespace,
@@ -885,8 +872,60 @@ describe("original p3 candidate manual Connection delivery", {
 					deployment,
 					modelProjection,
 				})},'succeeded','trace-p3')`;
-		const installation = queuedClaude ?? (await begin("alice", suffix));
+		await client`insert into platform.agent_configuration_revisions
+			(agent_id, revision, runtime_revision, source_reference, configuration, created_at)
+			values (${agentId},1,1,'stdio-installation-fixture',${client.json({
+				schemaVersion: 2,
+				agentId,
+				revision: 1,
+				source: {
+					kind: "standard",
+					templateId: provider,
+					imageDigest: deployment.imageDigest,
+				},
+			})},now())`;
+		await client`update platform.agents set current_configuration_revision=1 where id=${agentId}`;
+		await client`update platform.conversation_executions set status='completed',
+			accepted_original_host_session_ref=original_submit_host_session_ref
+			where execution_id=${`execution-${suffix}`}`;
+		await client`update platform.outbox_items set status='succeeded',
+			lease_owner=null,lease_expires_at=null where id=${`item-${suffix}`}`;
+		await client`update platform.conversations set status='ready' where id=${conversationId}`;
+		const releaseReadbacks: { occupancy: number; prepareStatus: unknown }[] =
+			[];
+		const candidateAdmission = await fixture.apiAdmission(async () => {
+			const [prepare] =
+				await client`select c.status from platform.connection_installation_commands c
+				join platform.connection_installation_authorizations a on a.id=c.authorization_id
+				where a.execution_id=${`execution-${suffix}`} and c.command='prepare'`;
+			releaseReadbacks.push({
+				occupancy: fixture.decisions.length,
+				prepareStatus: prepare?.status,
+			});
+		});
+		const options = {
+			databaseUrl: database.databaseUrl,
+			directory,
+			manualInstallation: policy,
+			candidateAdmission,
+		};
+		const applicant =
+			new PostgresConnectionInstallationAuthorizationTransactionV1(options);
+		let installation: Awaited<ReturnType<typeof begin>>;
+		try {
+			installation = await begin(
+				"alice",
+				suffix,
+				createConnectionInstallationAuthorizationV1({ store: applicant }),
+			);
+		} finally {
+			await applicant.close();
+		}
 		expect(installation.status).toBe("awaiting_confirmation");
+		expect(releaseReadbacks).toEqual([
+			{ occupancy: 1, prepareStatus: "pending" },
+		]);
+		expect(fixture.decisions).toHaveLength(0);
 		return {
 			fixture,
 			stdio,
@@ -933,6 +972,7 @@ describe("original p3 candidate manual Connection delivery", {
 			workerNamespace?: string;
 			withdrawn?: boolean;
 			selectDifferentAgent?: boolean;
+			selectDifferentUser?: boolean;
 			firstBegin?: installHost.ConnectionInstallHostClientV1["firstBegin"];
 			supply?: () => Promise<void>;
 			command?: (
@@ -941,6 +981,9 @@ describe("original p3 candidate manual Connection delivery", {
 		} = {},
 	) {
 		const { fixture, stdio, base, agentId } = row;
+		const activeStdio = options.selectDifferentUser
+			? { ...stdio, scope: { ...stdio.scope, userIds: ["bob"] } }
+			: stdio;
 		const decrypt = vi.fn(async () => ({
 			outcome: "decrypted" as const,
 			plaintext: new Uint8Array(64),
@@ -1007,12 +1050,12 @@ describe("original p3 candidate manual Connection delivery", {
 							? undefined
 							: options.selectDifferentAgent
 								? { ...stdio, target: { ...stdio.target, agentId: "agent-b" } }
-								: stdio,
+								: activeStdio,
 						templateModelBindings: [base],
 					},
 					createWorkerCandidateDecisionHoldV1({
-						stdio,
-						candidate: stdio,
+						stdio: activeStdio,
+						candidate: activeStdio,
 						adoption: fixture.adoption,
 					}),
 				),
@@ -1096,10 +1139,7 @@ describe("original p3 candidate manual Connection delivery", {
 		"wrong generation",
 		"missing evidence",
 	])("terminates a queued candidate before supply when %s", async (mode) => {
-		const row = await queueOriginalInstallation(
-			"codex",
-			mode === "wrong scope user" ? "bob" : "alice",
-		);
+		const row = await queueOriginalInstallation("codex");
 		if (mode === "closed") row.fixture.close();
 		if (mode === "expired")
 			row.fixture.assumptions.time = row.stdio.scope.validUntil + 1;
@@ -1118,6 +1158,7 @@ describe("original p3 candidate manual Connection delivery", {
 		const worker = await candidateWorker(row, {
 			withdrawn: mode === "withdrawn",
 			selectDifferentAgent: mode === "wrong selected Agent",
+			selectDifferentUser: mode === "wrong scope user",
 		});
 		try {
 			await worker.tick();
