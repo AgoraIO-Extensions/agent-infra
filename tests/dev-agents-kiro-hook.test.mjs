@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { evaluateKiro, runHook } from "../scripts/dev-agents/kiro-hook.mjs";
@@ -150,6 +159,26 @@ test("verifier Kiro hook is read-only while allowing status and acceptance check
 	);
 });
 
+test("V2 and V3 read-only tool names are allowed for both roles", async () => {
+	for (const role of ["reviewer", "verifier"]) {
+		for (const tool_name of [
+			"read",
+			"glob",
+			"grep",
+			"read_file",
+			"list_directory",
+			"file_search",
+			"grep_search",
+		]) {
+			assert.deepEqual(
+				await runHook(JSON.stringify(payload(tool_name)), role),
+				{ blocked: false, reason: null },
+				`${role}: ${tool_name}`,
+			);
+		}
+	}
+});
+
 test("Kiro hook rejects unknown roles, events, tools, and incomplete payloads", async () => {
 	assert.match(
 		(
@@ -236,36 +265,73 @@ test("Kiro hook rejects unknown roles, events, tools, and incomplete payloads", 
 	);
 });
 
-test("Kiro deployment run mutations reuse workflow classification", async () => {
-	const deployContext = {
-		workflowPathOfRun: async () => ".github/workflows/deploy-preview.yml",
-	};
+test("Kiro workflow run mutations are rejected locally without a workflow query", async () => {
 	for (const role of ["reviewer", "verifier"]) {
 		for (const command of [
-			"gh run rerun 123",
-			"gh run cancel 123",
+			"gh run rerun 111",
+			"gh run cancel 111",
+			"gh run rerun",
+			"gh run cancel",
 			"gh api -X POST repos/o/r/actions/runs/123/rerun",
+			"gh api -X POST repos/o/r/actions/runs/rerun",
+			"gh api -X POST repos/o/r/actions/runs/123/force-cancel",
 		]) {
 			const result = await runHook(
 				JSON.stringify(payload("shell", command)),
 				role,
-				deployContext,
 			);
 			assert.equal(result.blocked, true, `${role}: ${command}`);
-			assert.match(result.reason, /部署|发布 Agent/, `${role}: ${command}`);
+			assert.match(result.reason, /不能重跑或取消/, `${role}: ${command}`);
 		}
 	}
-	const ordinaryContext = {
-		workflowPathOfRun: async () => ".github/workflows/ci.yml",
-	};
+	for (const command of [
+		"gh run view 111",
+		"gh run list",
+		"gh api -X GET repos/o/r/actions/runs/111",
+	])
+		assert.deepEqual(
+			await runHook(JSON.stringify(payload("shell", command)), "reviewer"),
+			{ blocked: false, reason: null },
+			command,
+		);
 	assert.deepEqual(
 		await runHook(
-			JSON.stringify(payload("shell", "gh run rerun 123")),
+			JSON.stringify(payload("shell", "git status && gh run rerun 111")),
 			"reviewer",
-			ordinaryContext,
 		),
-		{ blocked: false, reason: null },
+		{
+			blocked: true,
+			reason: "评审和验收会话不能重跑或取消 workflow run；请交原负责人处理。",
+		},
 	);
+});
+
+test("workflow mutation rejection does not invoke a slow gh substitute", () => {
+	const fixture = mkdtempSync(join(tmpdir(), "kiro-hook-gh-"));
+	const gh = join(fixture, "gh");
+	const calls = join(fixture, "calls");
+	writeFileSync(
+		gh,
+		`#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nsleep 25\n`,
+	);
+	chmodSync(gh, 0o755);
+	try {
+		const started = Date.now();
+		const result = spawnSync(process.execPath, [hook, "reviewer"], {
+			cwd: root,
+			encoding: "utf8",
+			input: JSON.stringify(payload("shell", "gh run rerun 555")),
+			env: {
+				...process.env,
+				PATH: `${fixture}:${process.env.PATH}`,
+			},
+		});
+		assert.equal(result.status, 2);
+		assert.ok(Date.now() - started < 3_000);
+		assert.equal(existsSync(calls), false);
+	} finally {
+		rmSync(fixture, { recursive: true, force: true });
+	}
 });
 
 test("the role configs trigger the real hook process", () => {
