@@ -358,6 +358,8 @@ export function parseSourcePrefixes(text: string | undefined, mode?: unknown) {
 }
 
 type ReportImage = (name: string, status: "processing" | MirrorResult["status"], durationSeconds: number, reason?: string) => void;
+const mirrorParallelStartMs = 2 * mirrorCommandTimeoutMs;
+const mirrorParallelSlots = 2;
 
 /** Results never carry the internal prefix, a source mirror or registry output: the receipt and summary are public. */
 export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: MirrorRegistry, now = Date.now, sources = [sourcePrefix],
@@ -411,8 +413,9 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			if (mountSpent >= mirrorMountBudgetMs || now() >= limit) mounting = false;
 		}
 	}
-	async function mirrorImage(image: MirrorImage): Promise<MirrorResult> {
+	async function mirrorImage(image: MirrorImage, onSustainedProgress?: () => void): Promise<MirrorResult> {
 		const begin = now();
+		let sustainedProgressReported = false;
 		const reportOperation = (operation: MirrorOperation) =>
 			reportProgress?.(image.name, { event: "mirror_operation", ...operation });
 		const result = (status: MirrorResult["status"], reason?: string): MirrorResult =>
@@ -497,9 +500,15 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 				};
 				try {
 					reportOperation({ stage: "copy", ...sequence });
-				await registry.copy(reference, target.tag, target.pinned, copyDeadline(),
-						reportProgress && ((progress) =>
-							reportProgress(image.name, { event: "mirror_copy_progress", stage: "copy", ...sequence, ...progress })),
+					const copyProgress = (progress: CopyProgress) => {
+						reportProgress?.(image.name, { event: "mirror_copy_progress", stage: "copy", ...sequence, ...progress });
+						if (!sustainedProgressReported && progress.elapsedMs >= mirrorParallelStartMs) {
+							sustainedProgressReported = true;
+							onSustainedProgress?.();
+						}
+					};
+					await registry.copy(reference, target.tag, target.pinned, copyDeadline(),
+						(reportProgress || onSustainedProgress) ? copyProgress : undefined,
 						observation);
 				} catch (error) {
 					if ((error instanceof Error && error.message === "MIRROR_TOTAL_TIMEOUT") ||
@@ -524,27 +533,60 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		}
 		return result("failed", reason);
 	}
-	const images: MirrorResult[] = [];
+	const images: MirrorResult[] = Array(plan.images.length);
+	let nextImage = 0;
+	let active = 0;
 	let totalTimedOut = false;
-	for (const image of plan.images) {
-		if (totalTimedOut || now() >= copyDeadline()) {
-			const result: MirrorResult = {
-				name: image.name,
-				digest: image.digest,
-				status: "failed",
-				reason: "MIRROR_NOT_STARTED",
-				durationSeconds: 0,
-			};
-			images.push(result);
-			report?.(result.name, result.status, result.durationSeconds, result.reason);
-			continue;
-		}
-		report?.(image.name, "processing", 0);
-		const result = await mirrorImage(image);
-		images.push(result);
+	let parallel = false;
+	let fatalError: unknown;
+	let resolveDone!: () => void;
+	const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+	const reportNotStarted = (image: MirrorImage, index: number) => {
+		const result: MirrorResult = {
+			name: image.name,
+			digest: image.digest,
+			status: "failed",
+			reason: "MIRROR_NOT_STARTED",
+			durationSeconds: 0,
+		};
+		images[index] = result;
 		report?.(result.name, result.status, result.durationSeconds, result.reason);
-		if (result.reason === "MIRROR_TOTAL_TIMEOUT" || now() >= copyDeadline()) totalTimedOut = true;
-	}
+	};
+	const pump = () => {
+		const limit = parallel ? mirrorParallelSlots : 1;
+		while (!fatalError && !totalTimedOut && active < limit && nextImage < plan.images.length && now() < copyDeadline()) {
+			const index = nextImage++;
+			const image = plan.images[index] as MirrorImage;
+			active++;
+			report?.(image.name, "processing", 0);
+			void mirrorImage(image, () => {
+				if (!parallel) {
+					parallel = true;
+					pump();
+				}
+			}).then((result) => {
+				images[index] = result;
+				report?.(result.name, result.status, result.durationSeconds, result.reason);
+				active--;
+				if (result.reason === "MIRROR_TOTAL_TIMEOUT" || now() >= copyDeadline()) totalTimedOut = true;
+				pump();
+			}).catch((error) => {
+				fatalError = error;
+				active--;
+				pump();
+			});
+		}
+		if (active === 0 && (fatalError || totalTimedOut || nextImage >= plan.images.length || now() >= copyDeadline())) {
+			while (nextImage < plan.images.length) {
+				reportNotStarted(plan.images[nextImage] as MirrorImage, nextImage);
+				nextImage++;
+			}
+			resolveDone();
+		}
+	};
+	pump();
+	await done;
+	if (fatalError) throw fatalError;
 	const receiverRuntime = plan.publication && images.some(({ name }) => name === receiverRuntimeImageName)
 		? { publication: plan.publication, prefixSha256: sha256(prefix).slice(7), platform: "linux/amd64" as const }
 		: undefined;

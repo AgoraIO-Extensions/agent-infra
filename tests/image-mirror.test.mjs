@@ -1477,6 +1477,72 @@ test("keeps a slow progressing first image and follows with the remaining image"
 	);
 });
 
+test("starts a bounded second copy after sustained progress and verifies both digests", async () => {
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	let active = 0;
+	let maximumActive = 0;
+	registry.copy = async (source, tag, pinned, deadline, progress, observation) => {
+		active++;
+		maximumActive = Math.max(maximumActive, active);
+		if (source.includes("/web@")) {
+			progress?.({ elapsedMs: 2 * mirrorCommandTimeoutMs, processRead: "advanced" });
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		copy(source, tag, pinned, deadline, progress, observation);
+		active--;
+	};
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const receipt = await mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		Date.now,
+		[ghcr],
+		undefined,
+		() => {},
+	);
+	assert.equal(maximumActive, 2);
+	assert.deepEqual(
+		receipt.images.map(({ name, digest, status }) => [name, digest, status]),
+		planned.map(({ name, digest }) => [name, digest, "copied"]),
+	);
+});
+
+test("does not open a parallel slot without sustained progress", async () => {
+	const registry = fakeRegistry();
+	const copy = registry.copy;
+	let active = 0;
+	let maximumActive = 0;
+	registry.copy = async (source, tag, pinned, deadline, progress, observation) => {
+		active++;
+		maximumActive = Math.max(maximumActive, active);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		copy(source, tag, pinned, deadline, progress, observation);
+		active--;
+	};
+	const planned = ["web", "platform-api"].map((name) => ({
+		name,
+		digest: digestOf(`manifest-of-${name}`),
+		source: `${ghcr}/${name}@${digestOf(`manifest-of-${name}`)}`,
+	}));
+	const receipt = await mirrorImages(
+		{ schemaVersion: 1, status: "planned", sourceSha: sha, images: planned },
+		"registry.example/x",
+		registry,
+		Date.now,
+		[ghcr],
+		undefined,
+		() => {},
+	);
+	assert.equal(maximumActive, 1);
+	assert.deepEqual(receipt.images.map(({ status }) => status), ["copied", "copied"]);
+});
+
 test("stops starting images after the bounded mirror budget", async () => {
 	let clock = 0;
 	const registry = fakeRegistry();
