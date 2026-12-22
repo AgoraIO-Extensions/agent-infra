@@ -31,6 +31,7 @@ node deploy/ack/review-runners/render.ts \
 | `registrationHttpsCidrs` | 注册 Pod 使用的 GitHub HTTPS 公开地址范围。 |
 | `jobHttpsCidrs` | 作业容器使用的 GitHub 和模型服务 HTTPS 公开地址范围。 |
 | `jobDnsAddresses` | 作业使用的一至三个公开 IPv4 DNS 解析器。 |
+| `jobImageCaches` | 可选。仅含 `job` 和/或 `action` 两项，分别指定专用 ImageCache 的 `name`、Kubernetes `uid` 和云侧 `id`。无配置默认禁用。 |
 | `jobImageRegistryHost` | 可选。专用作业拉取 PR-Agent 镜像的分发主机，使用小写多段 DNS 主机名。端口、协议、路径、凭据、通配符、标签和表达式均会被拒绝。 |
 
 ## 隔离边界
@@ -42,7 +43,7 @@ node deploy/ack/review-runners/render.ts \
 - 默认拒绝入站流量。作业出口仅允许指定公网 DNS 和 HTTPS。注册命名空间另开放专用 DNS 和明确列出的 Kubernetes API
   地址。渲染在任何公开地址范围与内部、元数据或 API 地址交叉时失败。
 - 控制器、监听器、runner 和作业使用 ACK ECI 的独立容器实例。准入拒绝作业直接指定节点，要求 ECI 调度和禁用 ECI
-  镜像缓存。实际使用的 ECI 落点须通过网络行为验证。相关集群现状与取舍见 [ADR-0049](../../../docs/adr/0049-run-agent-workloads-where-networkpolicy-is-enforced.md)。
+  自动镜像缓存，默认同时拒绝显式缓存 ID。显式专用缓存的条件见下文。实际使用的 ECI 落点须通过网络行为验证。相关集群现状与取舍见 [ADR-0049](../../../docs/adr/0049-run-agent-workloads-where-networkpolicy-is-enforced.md)。
 - 每个临时 runner 接一个任务，scale set 上限为 2，空闲为 0。官方钩子按 `runner-pod` 标签清理该次作业的 Pod 和临时
   Secret。作业 Pod 到 960 秒停止运行，Quota 限制残留对象数量。runner 或控制器异常失联时，发布 Agent 先核对
   GitHub 上的在途任务与同标签的 runner，再清除已经结束任务的残留 Pod 和临时 Secret。
@@ -74,6 +75,35 @@ GitHub 工作流与官方 Docker Action 保留上游引用。注册侧镜像和�
 MutatingAdmissionPolicy，恢复对应的验证策略。只删除改写绑定时，验证策略仍会拒绝原镜像引用。
 用两类专用 Pod 的服务端 dry-run 核对恢复后的原始镜像，再按现场验收安排后续操作。
 
+## 专用作业的显式镜像缓存
+
+默认关闭。启用前由发布 Agent 核实缓存来源仅服务于评审、公开且固定摘要的镜像内容、完整镜像引用、
+供应商的只读快照和消费者隔离语义，以及是否会被其他机池自动匹配或复用。ImageCache 为集群级资源，
+owner 标签与显式 ID 只能限制本机池选择，不能保证其他池不引用该缓存。尚未证明跨池边界时保持默认关闭，
+不创建或接入共享缓存。控制器、监听器和临时 runner 继续关闭缓存。
+
+专用来源由受控运维入口独立准备，两类 Pod 分开绑定：job 为实际拉取的 PR-Agent 镜像与
+`fs-init` 的 runner 镜像，Action 只有实际拉取的 PR-Agent 镜像。配置分发主机时以最终拉取引用为准。
+每组的 ImageCache 名称以 `<name>-job-` 或 `<name>-action-` 开头，标签
+`agent-infra.agora.io/cache-owner` 为输入的 `name`，注解 `k8s.aliyun.com/imc-enable-reuse` 为
+`"false"`，不用 flash 临时快照或 pull secret。两组不得共享缓存 ID 或 UID。
+
+选用上述缓存时，渲染命令额外指定 `--cache-kubeconfig "$review_kubeconfig"`。渲染器通过该目标的
+Kubernetes API 实时查询指定 ImageCache，拒绝源、UID、ID、完整镜像集不符、删除中、非 Ready 100%、
+缺失有效期或剩余时间不足 960 秒的材料。配置中不能自报状态或提供任意镜像。私有目标、引用与凭据均保存在发布环境。
+
+专用 job namespace 的准入以实时 ImageCache 为参数，限定原 hook 身份、无 token 的 job ServiceAccount、
+固定镜像和清理标签。拒绝请求自行携带缓存 ID（包括已验证 ID）、缓存选择标签、其他组的 ID 与自动匹配；继续由原验证策略核对
+全部隔离字段。Ready 状态改变、来源字段失配或源对象消失时，有效的原请求不注入缓存 ID，保留原冷拉路径。
+已选择的源在准入过程中失效或有效期不足时失败关闭，避免使用陈旧或无法验证的缓存。此时及时按回退操作恢复冷拉。
+缓存选择只在 CREATE 注入，UPDATE 不可新增或更换缓存 ID；原有 RBAC、模板与工作流保持。
+
+回退先让新评审走托管并等在途专用评审结束，再移除 `jobImageCaches` 与 `--cache-kubeconfig`，
+重新渲染原策略，移除各 `-cache-job`、`-cache-action` 的 MutatingAdmissionPolicyBinding、
+ValidatingAdmissionPolicyBinding 及对应策略，恢复 `-job-pods` 禁止缓存 ID 的验证。
+服务端 dry-run 两类 Pod 应保留原镜像和 `eci-auto-imc=false`，拒绝显式 ID，再按原现场流程恢复评审。
+只停止配置或删除 ImageCache 对象不会自动移除对应准入，发布时须核对旧绑定已删除。缓存回收由原受控运维入口处理。
+
 ## 离线验证和现场交接
 
 使用固定归档运行合成测试。`review_hook_zip` 指向 v0.9.1 官方 `k8s-novolume` 发布 ZIP，
@@ -81,7 +111,8 @@ MutatingAdmissionPolicy，恢复对应的验证策略。只删除改写绑定时
 完整验证缺少任一输入即失败。清理测试将固定钩子的 Kubernetes 请求发送到本地替身。准入测试使用仅监听回环地址的本地 API
 和服务端 dry-run，验证原生作业与 Action 的 Pod 形态，并拒绝普通和初始化容器的 root、升权、额外 capability 和 seccomp
 覆盖。配置分发主机的测试将固定钩子生成的两类 Pod 请求送入本地 API，核对最终镜像、隔离范围、拒绝样本和回退。
-测试使用临时 HOME 和 kubeconfig。
+显式缓存测试在同一本地 API 安装合成 ImageCache CRD，核对实时来源、精确缓存选择、来源失效、伪造、
+其他 namespace 和关闭恢复。测试使用临时 HOME 和 kubeconfig。
 
 ```sh
 ARC_REVIEW_VERIFY=1 \

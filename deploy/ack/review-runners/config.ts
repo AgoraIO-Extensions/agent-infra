@@ -61,6 +61,48 @@ function jobImageRegistryHost(value: unknown): string | undefined {
 	throw new Error("invalid DNS host for jobImageRegistryHost");
 }
 
+export type CacheKind = "job" | "action";
+export type CacheReference = { name: string; uid: string; id: string };
+
+function cacheReferences(
+	value: unknown,
+	pool: string,
+): Partial<Record<CacheKind, CacheReference>> {
+	if (value === undefined) return {};
+	const references = record(value);
+	if (
+		!Object.keys(references).length ||
+		Object.keys(references).some((key) => key !== "job" && key !== "action")
+	) {
+		throw new Error("provide only job or action review image cache references");
+	}
+	const result: Partial<Record<CacheKind, CacheReference>> = {};
+	for (const kind of ["job", "action"] as const) {
+		if (!Object.hasOwn(references, kind)) continue;
+		const ref = record(references[kind]);
+		const name = label(ref.name, "image cache name");
+		if (
+			Object.keys(ref).length !== 3 ||
+			!name.startsWith(`${pool}-${kind}-`) ||
+			typeof ref.uid !== "string" ||
+			!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(ref.uid) ||
+			typeof ref.id !== "string" ||
+			!/^imc-[a-z0-9]{1,64}$/u.test(ref.id)
+		) {
+			throw new Error("invalid dedicated review image cache reference");
+		}
+		result[kind] = { name, uid: ref.uid, id: ref.id };
+	}
+	if (
+		result.job &&
+		result.action &&
+		(result.job.id === result.action.id || result.job.uid === result.action.uid)
+	) {
+		throw new Error("review job and action require distinct image caches");
+	}
+	return result;
+}
+
 function ipv4Number(address: string): number {
 	return address
 		.split(".")
@@ -147,6 +189,7 @@ export function reviewRunnerConfig(input: unknown) {
 		"jobHttpsCidrs",
 		"jobDnsAddresses",
 		"jobImageRegistryHost",
+		"jobImageCaches",
 	];
 	if (Object.keys(values).some((key) => !fields.includes(key))) {
 		throw new Error("unknown review runner input");
@@ -185,6 +228,7 @@ export function reviewRunnerConfig(input: unknown) {
 	return {
 		jobDnsAddresses: dns as string[],
 		jobImageRegistryHost: jobImageRegistryHost(values.jobImageRegistryHost),
+		jobImageCaches: cacheReferences(values.jobImageCaches, name),
 		name,
 		registration,
 		jobs,

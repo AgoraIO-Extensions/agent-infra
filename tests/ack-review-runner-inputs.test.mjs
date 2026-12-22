@@ -68,6 +68,7 @@ function render(
 	t,
 	config = fixture,
 	charts = [controllerChart, scaleSetChart],
+	cacheKubeconfig = undefined,
 ) {
 	const scratch = mkdtempSync(join(tmpdir(), "review-runner-render-"));
 	t.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -83,6 +84,7 @@ function render(
 			charts[0] ?? configPath,
 			"--scale-set-chart",
 			charts[1] ?? configPath,
+			...(cacheKubeconfig ? ["--cache-kubeconfig", cacheKubeconfig] : []),
 		],
 		{
 			env: {
@@ -99,8 +101,8 @@ function render(
 	);
 }
 
-function documents(t, config) {
-	const result = render(t, config);
+function documents(t, config, cacheKubeconfig) {
+	const result = render(t, config, undefined, cacheKubeconfig);
 	assert.equal(result.status, 0, result.stderr);
 	return parseAllDocuments(result.stdout)
 		.map((doc) => {
@@ -948,5 +950,460 @@ test("Kubernetes rewrites only the pinned review image in both official hook req
 		const rejected = await submit(mirrorPod);
 		assert.equal(rejected.status, 422, rejected.text);
 		assert.match(rejected.text, /pinned PR-Agent container/u);
+	}
+});
+
+test("explicit review image caches require a live, separately selected Kubernetes source", (t) => {
+	const result = render(
+		t,
+		{
+			...fixture,
+			jobImageCaches: {
+				action: {
+					name: "fixture-review-action-cache",
+					uid: "1b7f352f-5dc0-4577-9222-dbcbf63a1979",
+					id: "imc-fixtureaction",
+				},
+			},
+		},
+		[],
+	);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.match(result.stderr, /provide --cache-kubeconfig/u);
+});
+
+test("rejects self-reported cache material and foreign reference shapes before making a request", (t) => {
+	const ref = {
+		name: "fixture-review-action-cache",
+		uid: "1b7f352f-5dc0-4577-9222-dbcbf63a1979",
+		id: "imc-fixtureaction",
+	};
+	for (const jobImageCaches of [
+		{},
+		{ runner: ref },
+		{ action: { ...ref, name: "ordinary-build-cache" } },
+		{ action: { ...ref, id: "imc-foo';bar" } },
+		{ action: { ...ref, uid: "unknown" } },
+		{ action: { ...ref, phase: "Ready" } },
+		{ action: ref, job: { ...ref, name: "fixture-review-job-cache" } },
+	]) {
+		const rejected = render(t, { ...fixture, jobImageCaches }, []);
+		assert.equal(rejected.status, 1);
+		assert.equal(rejected.stdout, "");
+		assert.match(
+			rejected.stderr,
+			/review image cache reference|review job and action require distinct/u,
+		);
+	}
+});
+
+const cacheApi = "/apis/eci.alibabacloud.com/v1/imagecaches";
+const cacheKey = "k8s.aliyun.com/eci-imc-id";
+const autoCacheKey = "k8s.aliyun.com/eci-auto-imc";
+const cacheOwner = "agent-infra.agora.io/cache-owner";
+
+async function installImageCacheApi(call) {
+	const reply = await call(
+		"/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+		{
+			apiVersion: "apiextensions.k8s.io/v1",
+			kind: "CustomResourceDefinition",
+			metadata: { name: "imagecaches.eci.alibabacloud.com" },
+			spec: {
+				group: "eci.alibabacloud.com",
+				scope: "Cluster",
+				names: {
+					kind: "ImageCache",
+					plural: "imagecaches",
+					singular: "imagecache",
+				},
+				versions: [
+					{
+						name: "v1",
+						served: true,
+						storage: true,
+						schema: {
+							openAPIV3Schema: {
+								type: "object",
+								properties: {
+									spec: {
+										type: "object",
+										properties: {
+											images: { type: "array", items: { type: "string" } },
+											imagePullSecrets: {
+												type: "array",
+												items: { type: "string" },
+											},
+										},
+									},
+									status: {
+										type: "object",
+										properties: {
+											phase: { type: "string" },
+											progress: { type: "string" },
+											imageCacheId: { type: "string" },
+											expireDateTime: { type: "string" },
+										},
+									},
+								},
+							},
+						},
+					},
+				],
+			},
+		},
+	);
+	assert.equal(reply.status, 201, reply.text);
+	await eventually(
+		async () => (await call(cacheApi)).status === 200,
+		"the synthetic ImageCache API was not established",
+	);
+}
+
+async function createCache(call, kind, changes = {}) {
+	const source = {
+		apiVersion: "eci.alibabacloud.com/v1",
+		kind: "ImageCache",
+		metadata: {
+			name: `fixture-review-${kind}-cache`,
+			labels: { [cacheOwner]: "fixture-review" },
+			annotations: { "k8s.aliyun.com/imc-enable-reuse": "false" },
+		},
+		spec: {
+			images:
+				kind === "job"
+					? [distributedImage, images.runnerImage]
+					: [distributedImage],
+		},
+		status: {
+			phase: "Ready",
+			progress: "100%",
+			imageCacheId: `imc-fixture${kind}`,
+			expireDateTime: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+		},
+	};
+	for (const field of Object.keys(changes))
+		Object.assign(source[field], changes[field]);
+	const result = await call(cacheApi, source);
+	assert.equal(result.status, 201, result.text);
+	return JSON.parse(result.text);
+}
+
+function cacheRef(source) {
+	return {
+		name: source.metadata.name,
+		uid: source.metadata.uid,
+		id: source.status.imageCacheId,
+	};
+}
+
+async function updateCache(call, source, change) {
+	const current = await call(`${cacheApi}/${source.metadata.name}`);
+	assert.equal(current.status, 200, current.text);
+	const next = JSON.parse(current.text);
+	change(next);
+	const result = await call(
+		`${cacheApi}/${source.metadata.name}`,
+		next,
+		undefined,
+		"PUT",
+	);
+	assert.equal(result.status, 200, result.text);
+	return JSON.parse(result.text);
+}
+
+test("Kubernetes admits exact dedicated cache selections from live sources and retains the cold path", {
+	skip:
+		(!controllerChart || !scaleSetChart || !hookZip || !kubeAssets) &&
+		"requires the pinned local ARC charts, hook ZIP and Kubernetes API assets",
+	timeout: 120_000,
+}, async (t) => {
+	const call = await localApi(t, kubeAssets);
+	await installImageCacheApi(call);
+	const jobSource = await createCache(call, "job");
+	const actionSource = await createCache(call, "action");
+	const cacheConfig = {
+		...registryConfig,
+		jobImageCaches: {
+			job: cacheRef(jobSource),
+			action: cacheRef(actionSource),
+		},
+	};
+	// Render must reject invalid source data without emitting a partial manifest.
+	for (const [label, change, restore, error] of [
+		[
+			"foreign owner",
+			(cache) => {
+				cache.metadata.labels[cacheOwner] = "build-pool";
+			},
+			(cache) => {
+				cache.metadata.labels[cacheOwner] = "fixture-review";
+			},
+			/source or images mismatch/u,
+		],
+		[
+			"layer reuse",
+			(cache) => {
+				cache.metadata.annotations["k8s.aliyun.com/imc-enable-reuse"] = "true";
+			},
+			(cache) => {
+				cache.metadata.annotations["k8s.aliyun.com/imc-enable-reuse"] = "false";
+			},
+			/source or images mismatch/u,
+		],
+		[
+			"wrong digest",
+			(cache) => {
+				cache.spec.images = [reviewImage];
+			},
+			(cache) => {
+				cache.spec.images = [distributedImage, images.runnerImage];
+			},
+			/source or images mismatch/u,
+		],
+		[
+			"not ready",
+			(cache) => {
+				cache.status.phase = "Pending";
+			},
+			(cache) => {
+				cache.status.phase = "Ready";
+			},
+			/not ready/u,
+		],
+		[
+			"expired",
+			(cache) => {
+				cache.status.expireDateTime = "2020-01-01T00:00:00Z";
+			},
+			(cache) => {
+				cache.status.expireDateTime = jobSource.status.expireDateTime;
+			},
+			/expired/u,
+		],
+	]) {
+		await t.test(`refuses ${label} cache source`, async () => {
+			await updateCache(call, jobSource, change);
+			try {
+				const rejected = render(t, cacheConfig, undefined, call.kubeconfig);
+				assert.equal(rejected.status, 1);
+				assert.equal(rejected.stdout, "");
+				assert.match(rejected.stderr, error);
+			} finally {
+				await updateCache(call, jobSource, restore);
+			}
+		});
+	}
+	const docs = documents(t, cacheConfig, call.kubeconfig);
+	const originalDocs = documents(t, registryConfig);
+	assert.deepEqual(
+		docs.filter((doc) =>
+			[
+				"Deployment",
+				"AutoscalingRunnerSet",
+				"Role",
+				"RoleBinding",
+				"ServiceAccount",
+				"NetworkPolicy",
+				"ConfigMap",
+			].includes(doc.kind),
+		),
+		originalDocs.filter((doc) =>
+			[
+				"Deployment",
+				"AutoscalingRunnerSet",
+				"Role",
+				"RoleBinding",
+				"ServiceAccount",
+				"NetworkPolicy",
+				"ConfigMap",
+			].includes(doc.kind),
+		),
+	);
+	await installAdmission(call, docs);
+	const jobs = "fixture-review-jobs";
+	const hook = "system:serviceaccount:fixture-review-registration:review-hook";
+	const policyApi = "/apis/admissionregistration.k8s.io/v1";
+	const path = `/api/v1/namespaces/${jobs}/pods?dryRun=All`;
+	const template = docs.find(({ kind }) => kind === "ConfigMap").data[
+		"pod.yaml"
+	];
+	const [job, action] = await captureHookPods(
+		t,
+		hookZip,
+		template,
+		{ review: reviewImage, runner: images.runnerImage },
+		jobs,
+	);
+	const submit = (pod, user = hook) => call(path, pod, user);
+	for (const [pod, source] of [
+		[job, jobSource],
+		[action, actionSource],
+	]) {
+		await eventually(async () => {
+			const reply = await submit(pod);
+			assert.equal(reply.status, 201, reply.text);
+			const admitted = JSON.parse(reply.text);
+			assert.equal(
+				admitted.metadata.annotations[cacheKey],
+				source.status.imageCacheId,
+			);
+			assert.equal(admitted.metadata.annotations[autoCacheKey], "false");
+			assert.equal(
+				admitted.metadata.labels["agent-infra.agora.io/review-cache-kind"],
+				source.metadata.name.includes("-job-") ? "job" : "action",
+			);
+			assert.equal(admitted.spec.containers[0].image, distributedImage);
+			return true;
+		}, "the exact dedicated cache did not bind");
+		for (const id of [
+			source.status.imageCacheId,
+			"imc-foreign",
+			"imc-fixturejob",
+			"imc-fixtureaction",
+		]) {
+			const forged = structuredClone(pod);
+			forged.metadata.annotations[cacheKey] = id;
+			const reply = await submit(forged);
+			assert.equal(reply.status, 422, reply.text);
+			assert.match(reply.text, /cannot access the ECI image cache/u);
+		}
+	}
+	const peer = "fixture-peer";
+	await installAdmission(call, [
+		{ apiVersion: "v1", kind: "Namespace", metadata: { name: peer } },
+		...docs
+			.filter(
+				(doc) =>
+					doc.kind === "ServiceAccount" && doc.metadata.namespace === jobs,
+			)
+			.map((doc) => ({
+				...doc,
+				metadata: { ...doc.metadata, namespace: peer },
+			})),
+	]);
+	const peerPod = { ...job, metadata: { ...job.metadata, namespace: peer } };
+	const untouched = await call(
+		`/api/v1/namespaces/${peer}/pods?dryRun=All`,
+		peerPod,
+	);
+	assert.equal(untouched.status, 201, untouched.text);
+	assert.equal(
+		Object.hasOwn(JSON.parse(untouched.text).metadata.annotations, cacheKey),
+		false,
+	);
+	assert.equal(
+		JSON.parse(untouched.text).spec.containers[0].image,
+		reviewImage,
+	);
+	for (const key of [
+		autoCacheKey,
+		"k8s.aliyun.com/imc-perfect-match",
+		"k8s.aliyun.com/imc-match-count-request",
+		"k8s.aliyun.com/eci-image-cache",
+	]) {
+		const overridden = structuredClone(job);
+		overridden.metadata.annotations[key] = "true";
+		const rejected = await submit(overridden);
+		assert.equal(rejected.status, 422, rejected.text);
+		assert.match(rejected.text, /cannot access the ECI image cache/u);
+	}
+	const wrongUser = await submit(job, "");
+	assert.equal(wrongUser.status, 422, wrongUser.text);
+	const wrongImage = structuredClone(job);
+	wrongImage.spec.initContainers[0].image = images.runnerImage.replace(
+		/b{64}$/u,
+		"c".repeat(64),
+	);
+	assert.equal((await submit(wrongImage)).status, 422);
+
+	// Re-read source state for each admission. An unavailable cache leaves the
+	// original digest-pinned cold pull path intact.
+	await updateCache(call, jobSource, (cache) => {
+		cache.status.phase = "Pending";
+	});
+	await eventually(async () => {
+		const reply = await submit(job);
+		assert.equal(reply.status, 201, reply.text);
+		return !Object.hasOwn(
+			JSON.parse(reply.text).metadata.annotations,
+			cacheKey,
+		);
+	}, "the job did not return to cold pulls when its cache became unavailable");
+	const before = await submit(action);
+	assert.equal(
+		JSON.parse(before.text).metadata.annotations[cacheKey],
+		actionSource.status.imageCacheId,
+	);
+	const deleted = await call(
+		`${cacheApi}/${actionSource.metadata.name}`,
+		undefined,
+		undefined,
+		"DELETE",
+	);
+	assert.equal(deleted.status, 200, deleted.text);
+	await eventually(async () => {
+		const reply = await submit(action);
+		assert.equal(reply.status, 201, reply.text);
+		return !Object.hasOwn(
+			JSON.parse(reply.text).metadata.annotations,
+			cacheKey,
+		);
+	}, "a disappeared cache source did not restore the cold path");
+	const forged = structuredClone(action);
+	forged.metadata.annotations[cacheKey] = actionSource.status.imageCacheId;
+	assert.equal((await submit(forged)).status, 422);
+	forged.metadata.labels["agent-infra.agora.io/review-cache-kind"] = "action";
+	assert.equal((await submit(forged)).status, 422);
+
+	// Disable both cache policies while retaining the existing registry policy.
+	for (const doc of docs.filter(
+		(doc) =>
+			doc.kind.endsWith("PolicyBinding") &&
+			doc.metadata.name.includes("-cache-"),
+	)) {
+		const collection =
+			doc.kind === "MutatingAdmissionPolicyBinding"
+				? "mutatingadmissionpolicybindings"
+				: "validatingadmissionpolicybindings";
+		assert.equal(
+			(
+				await call(
+					`${policyApi}/${collection}/${doc.metadata.name}`,
+					undefined,
+					undefined,
+					"DELETE",
+				)
+			).status,
+			200,
+		);
+	}
+	const original = originalDocs.find(
+		(doc) => doc.kind === "ValidatingAdmissionPolicy",
+	);
+	const policyPath = `${policyApi}/validatingadmissionpolicies/${original.metadata.name}`;
+	const current = await call(policyPath);
+	original.metadata.resourceVersion = JSON.parse(
+		current.text,
+	).metadata.resourceVersion;
+	assert.equal(
+		(await call(policyPath, original, undefined, "PUT")).status,
+		200,
+	);
+	await eventually(async () => {
+		const reply = await submit(forged);
+		return (
+			reply.status === 422 &&
+			reply.text.includes("cannot access the ECI image cache")
+		);
+	}, "the disabled cache policy did not restore the original rejection");
+	for (const pod of [job, action]) {
+		const reply = await submit(pod);
+		assert.equal(reply.status, 201, reply.text);
+		assert.equal(
+			Object.hasOwn(JSON.parse(reply.text).metadata.annotations, cacheKey),
+			false,
+		);
 	}
 });
