@@ -31,9 +31,21 @@ test("Eval provisioning and IAM use the pinned MinIO image in the declared Docke
 				reportFile,
 			],
 			{ timeout: 80_000 },
-		).catch(() => {
+		).catch((error) => {
+			const message = error instanceof Error ? error.message : String(error);
+			const stderr =
+				error && typeof error === "object" && "stderr" in error
+					? String(error.stderr).trim()
+					: "";
 			throw new Error(
-				"Eval MinIO integration failed in the declared test context",
+				[
+					"Eval MinIO integration failed in the declared test context",
+					message,
+					stderr,
+				]
+					.filter(Boolean)
+					.join("\n"),
+				{ cause: error },
 			);
 		});
 		const report = await readFile(reportFile, "utf8")

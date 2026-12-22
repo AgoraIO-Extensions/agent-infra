@@ -93,7 +93,11 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 		sourceSha,
 	);
 	assert.ok(scripts.required.includes("pnpm check"));
-	assert.ok(scripts.required.includes("pnpm test:meta"));
+	assert.equal(scripts.required.includes("pnpm test:meta"), false);
+	assert.deepEqual(
+		scripts.skipped.find((item) => item.command === "pnpm test:meta"),
+		{ command: "pnpm test:meta", reason: "由 CI 运行" },
+	);
 	assert.ok(scripts.required.includes("focused tests for changed modules"));
 	for (const command of [...localChecks, "pnpm docker:build"]) {
 		assert.ok(!scripts.required.includes(command), command);
@@ -186,7 +190,11 @@ test("validation plan keeps Markdown checks for mixed changes", () => {
 		plan.skipped.some((entry) => entry.command === "markdownlint"),
 		false,
 	);
-	assert.ok(plan.required.includes("pnpm test:meta"));
+	assert.equal(plan.required.includes("pnpm test:meta"), false);
+	assert.deepEqual(
+		plan.skipped.find((entry) => entry.command === "pnpm test:meta"),
+		{ command: "pnpm test:meta", reason: "由 CI 运行" },
+	);
 	assert.ok(plan.required.includes("pnpm check-types"));
 	assert.ok(plan.required.includes("workflow policy and actionlint"));
 	assertImagesBuiltInCi(plan);
@@ -214,7 +222,11 @@ test("deployment Markdown does not trigger Docker in mixed non-deployment work",
 	);
 	assert.ok(plan.required.includes("markdownlint"));
 	assert.ok(plan.required.includes("markdown-link-check"));
-	assert.ok(plan.required.includes("pnpm test:meta"));
+	assert.equal(plan.required.includes("pnpm test:meta"), false);
+	assert.deepEqual(
+		plan.skipped.find((entry) => entry.command === "pnpm test:meta"),
+		{ command: "pnpm test:meta", reason: "由 CI 运行" },
+	);
 	assert.equal(plan.required.includes("pnpm docker:build"), false);
 });
 

@@ -35,7 +35,7 @@ node scripts/dev-preflight.mjs plan
   仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
 - 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。例如同时修改受检 Markdown 和角色 TOML，仍须运行上述三项检查，
   receipt 同时列出应用构建和本地 Docker 构建等跳过项。
-- 只改仓库脚本及其测试时，执行 `pnpm check`、针对性测试与 `pnpm test:meta`，类型检查、构建和 smoke 列为跳过项。
+- 只改仓库脚本及其测试时，执行 `pnpm check` 与针对性测试，`pnpm test:meta` 由 CI 运行并列入 `skipped`，类型检查、构建和 smoke 列为跳过项。
   脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
   其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
   加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。

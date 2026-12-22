@@ -83,17 +83,27 @@ it("provisions and verifies only the approved versioned Eval storage and runtime
 	try {
 		const { stdout } = await docker(["port", name, "9000/tcp"]);
 		const endpoint = `http://127.0.0.1:${stdout.trim().split(":").at(-1)}`;
-		for (let attempt = 0; attempt < 80; attempt++) {
+		let consecutiveReady = 0;
+		for (let attempt = 0; attempt < 120; attempt++) {
 			if (
 				await fetch(`${endpoint}/minio/health/ready`, {
 					signal: AbortSignal.timeout(1000),
 				})
 					.then((response) => response.ok)
 					.catch(() => false)
-			)
-				break;
+			) {
+				consecutiveReady++;
+				if (consecutiveReady >= 3) break;
+			} else {
+				consecutiveReady = 0;
+			}
 			await setTimeout(100);
 		}
+		if (consecutiveReady < 3)
+			throw new Error(
+				"MinIO fixture did not become ready before the test deadline",
+			);
+		await setTimeout(250);
 		const root = evaluationStorageS3Client(endpoint, admin);
 		const runtime = new S3Client({
 			endpoint,
