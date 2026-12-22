@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import YAML from "yaml";
 import { receiverEnvironment, receiverWorkflow, validReceiverWorkflow } from "./ack-4438-receiver-policy.mjs";
 import { directoryTlsWorkflow, validateDirectoryTlsWorkflow } from "./ack-directory-tls-policy.mjs";
+import { pilotWorkflow, validatePilotWorkflow } from "./pilot-deploy-policy.mjs";
 import { agentVolumeWorkflow, validateAgentVolumeWorkflow } from "./agent-volume-maintenance-policy.mjs";
 
 import { mirrorMinutes, previewPrepareMinutes } from "../../deploy/release/image-mirror-budgets.ts";
@@ -18,7 +19,7 @@ const PR_AGENT_RUN_NAME = `\${{
   format('PR #{0} | pr-agent-review | created | comment:{1}', github.event.issue.number, github.event.comment.id) ||
   format('PR #{0} | pr-agent-review | {1} | head:{2}', github.event.pull_request.number, github.event.action, github.event.pull_request.head.sha)
 }}`;
-const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "check-mirror-sources.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
+const REQUIRED_WORKFLOWS = ["ack-image-cache.yml", assemblyWorkflow, "auto-merge.yml", "check-mirror-sources.yml", "ci-runner-image.yml", "ci-runner.yml", "ci-waiver.yml", "ci.yml", "connection-github-e2e.yml", "daily-gate.yml", pilotWorkflow, "deploy-preview.yml", "deploy-production.yml", "maintain-ack-4405.yml", agentVolumeWorkflow, "mirror-images.yml", "pr-agent-review.yml", "pr-gate-refresh.yml", "pr-gates.yml", "prepare-preview-images.yml", "preview-writer.yml", "production-ops.yml", "publish-images.yml", "publish-signed-own-entry.yml", "qualify-runtime-file-bridge.yml", "release-admission.yml", directoryTlsWorkflow, receiverWorkflow, "secret-scan.yml"];
 
 // Label events must never start a CI run: a newer run without the required CI
 // check hides the passing one and leaves the PR BLOCKED (#3935). ci:skip
@@ -744,6 +745,7 @@ function validateDeployProduction(errors, workflows) {
   for (const [name, workflow] of Object.entries(workflows)) {
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
+      const pilotJob = name === pilotWorkflow && jobName === "deploy";
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
       const approvalJob = name === "deploy-production.yml" && jobName === "approve";
       const volumeJob = name === agentVolumeWorkflow && (jobName === "plan" || jobName === "apply");
@@ -773,10 +775,12 @@ function validateDeployProduction(errors, workflows) {
         errors.push(`${name}/${jobName}: only protected preview inputs and Registry target jobs may use the preview-inputs Environment`);
       if (typeof environment === "string" && environment.includes("${{"))
         errors.push(`${name}/${jobName}: protected deployment Environments require static names`);
-      if (onDeployRunner && !deployJob && !approvalJob && !volumeJob && !volumeApprovalJob && !opsJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
-        errors.push(`${name}/${jobName}: only protected production, preview, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
+      if (onDeployRunner && !pilotJob && !deployJob && !approvalJob && !volumeJob && !volumeApprovalJob && !opsJob && !previewJob && !maintenanceJob && !assemblyJob && !receiverJob)
+        errors.push(`${name}/${jobName}: only protected production, preview, pilot, isolated maintenance and isolated publication assembly jobs or the isolated receiver job may use the ${DEPLOY_RUNNER} runner`);
       // GitHub Environment names are case-insensitive, so "Production" is the same protected Environment.
       const environmentName = typeof environment === "string" ? environment.toLowerCase() : environment;
+      if (environmentName === "pilot" && !pilotJob)
+        errors.push(`${name}/${jobName}: only the fixed pilot deployment may use the pilot Environment`);
       if (environmentName === "production" && !deployJob && !volumeJob && !opsJob)
         errors.push(`${name}/${jobName}: only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment`);
       if (environmentName === "production-approval" && !approvalJob && !volumeApprovalJob)
@@ -1273,6 +1277,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
         permissions: {contents: "read", actions: "read", packages: "read"}, steps: sourceCheckSteps,
       }}))
     errors.push("Mirror source checks require protected main, the fixed read-only entry, and their own result artifact");
+  validatePilotWorkflow(errors, workflows[pilotWorkflow]);
   validateDeployProduction(errors, workflows);
   const publish = workflows["publish-images.yml"];
   if (publish?.name !== "Publish images" ||
@@ -1283,7 +1288,26 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   }
   const templates = publish?.jobs?.infrastructure;
   const templateBuild = templates?.steps?.find((step) => step.run?.includes("--images="));
-  const templateMatrix = templates?.strategy?.matrix?.include;
+  const builders = ["infrastructure", "platform", "own-entry-fixture"];
+  if (!sameObjectKeys(publish?.jobs, [...builders, "infrastructure-index", "platform-index"]) ||
+      builders.some(name => {
+        const job = publish?.jobs?.[name];
+        const steps = job?.steps?.filter(step => step.run?.includes("build-images.mjs"));
+        return job?.["runs-on"] !== "ubuntu-24.04" || job.strategy !== undefined ||
+          steps?.length !== 1 || steps[0].env?.PLATFORM !== "linux/amd64" ||
+          /\bPLATFORM=|--platform\b/u.test(steps[0].run);
+      }))
+    errors.push("Publish images must build standard templates and all other images only for linux/amd64");
+  const templateReceipts = "template-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}";
+  const templateIndexSteps = publish?.jobs?.["infrastructure-index"]?.steps ?? [];
+  const templateDownload = templateIndexSteps.find(step => step.uses?.startsWith("actions/download-artifact@"));
+  const templateUpload = templateIndexSteps.find(step => step.uses?.startsWith("actions/upload-artifact@"));
+  if (templates?.steps?.find(step => step.uses?.startsWith("actions/upload-artifact@"))?.with?.name !== templateReceipts ||
+      templateDownload?.with?.pattern !== templateReceipts || templateDownload?.with?.["run-id"] !== undefined ||
+      templateUpload?.with?.name !== "published-indexes-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}" ||
+      templateUpload?.with?.path !== "${{ runner.temp }}/published-indexes.jsonl" ||
+      templateUpload?.with?.["if-no-files-found"] !== "error" || templateUpload?.if !== undefined)
+    errors.push("Publish images must retain attempt-bound amd64 Template receipts");
   const dispatchInputs = publish?.on?.workflow_dispatch?.inputs;
   const smokeInput = dispatchInputs?.smoke;
   const fullReleaseInput = dispatchInputs?.full_release;
@@ -1313,11 +1337,6 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       smokeInput?.type !== "boolean" ||
       smokeInput?.default !== false ||
       !publish?.jobs?.["infrastructure-index"]?.steps?.some((step) => step.run?.includes("published-indexes.jsonl")) ||
-      templates?.["runs-on"] !== "${{ matrix.runner }}" ||
-      JSON.stringify(templateMatrix) !== JSON.stringify([
-        {platform: "linux/amd64", architecture: "amd64", runner: "ubuntu-24.04"},
-        {platform: "linux/arm64", architecture: "arm64", runner: "ubuntu-24.04-arm"},
-      ]) ||
       Object.values(publish?.jobs ?? {}).some((job) => (job.steps ?? []).some((step) =>
         step.uses?.startsWith("actions/setup-node@") &&
         step.uses !== "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020"))) {
@@ -1339,8 +1358,8 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       !sameObject(job?.steps?.[0]?.env, {
         FULL_RELEASE: "${{ inputs.full_release }}", INPUT_SOURCE_SHA: "${{ inputs.source_sha }}",
       })) ||
-      platformUpload?.with?.name !== "platform-images-${{ matrix.architecture }}-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}" ||
-      platformDownload?.with?.pattern !== "platform-images-*-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}" ||
+      platformUpload?.with?.name !== "platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}" ||
+      platformDownload?.with?.pattern !== "platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}" ||
       platformDownload?.with?.["run-id"] !== undefined ||
       platformIndexUpload?.with?.name !== "published-platform-indexes-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}" ||
       platformIndexUpload?.with?.path !== "${{ runner.temp }}/published-platform-indexes.jsonl" ||

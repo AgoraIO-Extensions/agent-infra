@@ -425,16 +425,14 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 		if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
 		if (existing !== undefined) {
 			if (sha256(existing) !== image.digest) return result("failed", "MIRROR_DIGEST_MISMATCH");
-			if (image.name === receiverRuntimeImageName) {
-				try {
-					reportOperation({ stage: "target_platform" });
-					const platform = registry.platform(target.pinned, copyDeadline());
-					if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
-					if (!isLinuxAmd64Manifest(platform))
-						return result("failed", "MIRROR_PLATFORM_INVALID");
-				} catch {
-					return result("failed", now() >= copyDeadline() ? "MIRROR_TOTAL_TIMEOUT" : "MIRROR_TARGET_UNREADABLE");
-				}
+			try {
+				reportOperation({ stage: "target_platform" });
+				const platform = registry.platform(target.pinned, copyDeadline());
+				if (now() >= copyDeadline()) return result("failed", "MIRROR_TOTAL_TIMEOUT");
+				if (!isLinuxAmd64Manifest(platform))
+					return result("failed", "MIRROR_PLATFORM_INVALID");
+			} catch {
+				return result("failed", now() >= copyDeadline() ? "MIRROR_TOTAL_TIMEOUT" : "MIRROR_TARGET_UNREADABLE");
 			}
 			hold(existing, repository);
 			return result("present");

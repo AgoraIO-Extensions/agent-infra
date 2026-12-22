@@ -129,7 +129,13 @@ test("release catalog plans the six immutable amd64 caches from each publisher s
 	};
 	for (const count of [6, 7, 8]) {
 		const stable = publishedIndexes(count, "v1.2.3");
+		const amd64 = publishedIndexes(count, "v1.2.3");
+		for (const entry of amd64) {
+			// The publisher emits both aliases with the same single child.
+			delete entry.platformDigests["linux/arm64"];
+		}
 		for (const rows of [
+			[...amd64, ...promotedIndexes(amd64)],
 			publishedIndexes(count, `release-${sha}`),
 			publishedIndexes(count, "v1.2.3-rc.1"),
 			stable,

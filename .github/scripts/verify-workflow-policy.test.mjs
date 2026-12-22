@@ -490,13 +490,41 @@ test("main image publication rejects business images, ambiguous tags and invalid
       workflow.jobs.infrastructure.steps.find((step) => step.uses?.startsWith("actions/setup-node@"))
         .uses = "actions/setup-node@820762786026740c76f36085b0efc47a31fe5028";
     },
-    (workflow) => { workflow.jobs.infrastructure.strategy.matrix.include[1].runner = "ubuntu-24.04"; },
+    (workflow) => { workflow.jobs.infrastructure["runs-on"] = "ubuntu-24.04-arm"; },
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["publish-images.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some((error) =>
       error.includes("standard templates") || error.includes("source-bound full release"),
     ));
+  }
+});
+
+test("Publish images builds only linux/amd64 on every release route", async () => {
+  const source = await actualWorkflows();
+  for (const name of ["platform", "infrastructure", "own-entry-fixture"]) {
+    const job = source["publish-images.yml"].jobs[name];
+    assert.equal(job.strategy, undefined);
+    assert.equal(job.steps.find(step => step.run?.includes("build-images.mjs")).env.PLATFORM, "linux/amd64");
+    for (const change of [
+      job => { job.strategy = {matrix: {platform: ["linux/amd64", "linux/arm64"]}}; },
+      job => { job.steps.find(step => step.env?.PLATFORM).env.PLATFORM = "linux/arm64"; },
+      job => { job.steps.find(step => step.env?.PLATFORM).run += "PLATFORM=linux/s390x node deploy/release/build-images.mjs other.json\n"; },
+      job => { job["runs-on"] = "ubuntu-24.04-arm"; },
+    ]) {
+      const workflows = structuredClone(source);
+      change(workflows["publish-images.yml"].jobs[name]);
+      assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("linux/amd64")));
+    }
+  }
+  for (const mutate of [
+    jobs => { jobs.infrastructure.steps.find(step => step.uses?.startsWith("actions/upload-artifact@")).with.name = "template-images"; },
+    jobs => { jobs["infrastructure-index"].steps.find(step => step.uses?.startsWith("actions/download-artifact@")).with.pattern = "template-images-*"; },
+    jobs => { jobs["infrastructure-index"].steps.find(step => step.uses?.startsWith("actions/upload-artifact@")).with.name = "published-indexes"; },
+  ]) {
+    const workflows = structuredClone(source);
+    mutate(workflows["publish-images.yml"].jobs);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("Template receipts")));
   }
 });
 
@@ -635,7 +663,7 @@ test("release jobs reject invalid raw source input before checkout and accept a 
 test("Platform index publication retains JSONL and propagates publisher failure through tee", async () => {
   const publish = (await actualWorkflows())["publish-images.yml"];
   const steps = publish.jobs["platform-index"].steps;
-  const publication = steps.find((step) => step.name === "Publish multi-architecture Platform indexes");
+  const publication = steps.find((step) => step.name === "Publish amd64 Platform indexes");
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "platform-index-workflow-"));
   try {
     const source = "b".repeat(40);
@@ -659,8 +687,8 @@ test("Platform index publication retains JSONL and propagates publisher failure 
     assert.equal(upload.with.name, "published-platform-indexes-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}");
     const architectureUpload = publish.jobs.platform.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
     const download = steps.find((step) => step.uses?.startsWith("actions/download-artifact@"));
-    assert.equal(architectureUpload.with.name, "platform-images-${{ matrix.architecture }}-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}");
-    assert.equal(download.with.pattern, "platform-images-*-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}");
+    assert.equal(architectureUpload.with.name, "platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}");
+    assert.equal(download.with.pattern, "platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}-${{ github.run_attempt }}");
     assert.equal(download.with["run-id"], undefined, "receipts must come from this run");
   } finally {
     await fs.rm(temp, { recursive: true, force: true });
@@ -673,11 +701,11 @@ test("release policy rejects missing input validation and unbound Platform artif
     (workflow) => { workflow.jobs.platform.steps[0].env.INPUT_SOURCE_SHA = "${{ env.RELEASE_SOURCE_SHA }}"; },
     (workflow) => {
       workflow.jobs.platform.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"))
-        .with.name = "platform-images-${{ matrix.architecture }}-${{ env.RELEASE_SOURCE_SHA }}";
+        .with.name = "platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}";
     },
     (workflow) => {
       workflow.jobs["platform-index"].steps.find((step) => step.uses?.startsWith("actions/download-artifact@"))
-        .with.pattern = "platform-images-*-${{ env.RELEASE_SOURCE_SHA }}";
+        .with.pattern = "platform-images-amd64-${{ env.RELEASE_SOURCE_SHA }}";
     },
     (workflow) => { workflow.jobs["platform-index"].steps.pop(); },
   ]) {
@@ -1111,7 +1139,7 @@ test("production deploy runs only trusted main code with OIDC on the deploy runn
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
-    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only protected production, preview, isolated maintenance and isolated publication assembly jobs") ||
+    assert.ok(validateWorkflowDocuments(workflows).some((error) => error.includes("only protected production, preview, pilot, isolated maintenance and isolated publication assembly jobs") ||
       error.includes("only the deploy-production and Agent volume maintenance plan and apply jobs may use the production Environment")), name);
   }
 });
@@ -1553,4 +1581,44 @@ test("only the fixed protected source probe receives the source configuration", 
     mutate(workflows["check-mirror-sources.yml"]);
     assert.ok(validateWorkflowDocuments(workflows).some(error => error.includes("Mirror source checks require protected main")));
   }
+});
+
+test("pilot is a single protected dispatch with immutable source, digest checking, OIDC and serialized writes", async () => {
+  const source = await actualWorkflows();
+  const pilot = source["deploy-pilot.yml"];
+  assert.ok(pilot);
+  const job = pilot.jobs.deploy;
+  assert.equal(job["runs-on"], "agent-infra-deploy");
+  assert.equal(job.environment, "pilot");
+  assert.equal(job.permissions["id-token"], "write");
+  assert.deepEqual(pilot.concurrency, {group: "deploy-pilot", queue: "max", "cancel-in-progress": false});
+  assert.deepEqual(Object.keys(pilot.on.workflow_dispatch.inputs), ["tag"]);
+  const changes = [
+    workflow => { workflow.on.push = {branches: ["main"]}; },
+    workflow => { workflow.on.workflow_dispatch.inputs.sha = {type: "string"}; },
+    workflow => { workflow.on.workflow_dispatch.inputs.tag.required = false; },
+    workflow => { workflow.jobs.deploy.if = "github.ref == 'refs/heads/main'"; },
+    workflow => { workflow.jobs.deploy.if = "github.ref_protected"; },
+    workflow => { workflow.jobs.deploy.environment = "production"; },
+    workflow => { workflow.jobs.deploy["runs-on"] = "ubuntu-24.04"; },
+    workflow => { delete workflow.jobs.deploy.permissions["id-token"]; },
+    workflow => { workflow.jobs.deploy.steps[0].with.ref = "main"; },
+    workflow => { workflow.jobs.deploy.steps.find(step => step.id === "release").env.PILOT_TAG = "v1.2.3"; },
+    workflow => { workflow.jobs.deploy.steps.find(step => step.with?.path === "app").with.ref = "${{ inputs.tag }}"; },
+    workflow => { workflow.jobs.deploy.steps.at(-1).env.PILOT_HELM_COMMIT = "main"; },
+    workflow => { workflow.jobs.deploy.steps.at(-1).run = "helm upgrade --install --atomic --wait"; },
+    workflow => { workflow.jobs.deploy.steps.at(-1)["continue-on-error"] = true; },
+    workflow => { workflow.jobs.deploy.steps.push({run: "echo untrusted"}); },
+    workflow => { workflow.concurrency.group = "pilot-${{ inputs.tag }}"; },
+    workflow => { workflow.concurrency["cancel-in-progress"] = true; },
+    workflow => { delete workflow.concurrency.queue; },
+  ];
+  for (const change of changes) {
+    const workflows = structuredClone(source);
+    change(workflows["deploy-pilot.yml"]);
+    assert.ok(validateWorkflowDocuments(workflows).some(error => error.startsWith("Deploy pilot")), String(change));
+  }
+  const other = structuredClone(source);
+  other["ci.yml"].jobs.ci.environment = "PILOT";
+  assert.ok(validateWorkflowDocuments(other).some(error => error.includes("pilot Environment")));
 });
