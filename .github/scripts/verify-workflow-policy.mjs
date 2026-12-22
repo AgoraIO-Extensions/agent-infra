@@ -917,9 +917,10 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
     .map((step) => step.run);
   const install = metaCommands.indexOf("pnpm install --frozen-lockfile");
   const build = metaCommands.indexOf("pnpm build");
-  const tests = metaCommands.indexOf("pnpm test:meta");
+  const tests = metaCommands.indexOf("pnpm test:meta -- --test-shard=${{ matrix.shard }}/3");
   const metaRuns = Object.values(ci?.jobs ?? {}).flatMap((job) => job.steps ?? [])
-    .filter((step) => step.run === "pnpm test:meta");
+    .filter((step) => typeof step.run === "string" && /^pnpm test:meta(?:\s|$)/u.test(step.run));
+  const metaShards = meta?.strategy?.matrix?.shard;
   if (!sameObject(ci?.permissions, {contents: "read", "pull-requests": "read"}) ||
       [meta, heavy].some((job) =>
         !isDeepStrictEqual(job?.needs, ["ci-exemption", "changes"]) ||
@@ -931,9 +932,13 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
           step.with?.["persist-credentials"] === false)) ||
       !isDeepStrictEqual(ci?.jobs?.ci?.needs, ["ci-exemption", "changes", "web-tests", "backend-tests",
         "backend-package-tests", "backend-contracts-tests", "repository-meta", "ci_heavy"]) ||
-      install < 0 || build <= install || tests <= build || metaRuns.length !== 1 ||
-      metaRuns[0]?.env?.PLATFORM_LOCAL_DOCKER_CONTEXT !== "default") {
-    errors.push("CI repository meta tests and image validation must run independently on hosted runners, use the same event source, and report both results; meta tests must build and run once");
+      install < 0 || build <= install || tests <= build ||
+      metaRuns.length !== 1 ||
+      metaRuns[0]?.run !== "pnpm test:meta -- --test-shard=${{ matrix.shard }}/3" ||
+      metaRuns[0]?.env?.PLATFORM_LOCAL_DOCKER_CONTEXT !== "default" ||
+      meta?.["timeout-minutes"] > 45 ||
+      !isDeepStrictEqual(metaShards, [1, 2, 3])) {
+    errors.push("CI repository meta tests and image validation must run independently on hosted runners, use the same event source, and report all three shards; meta tests must build and run once per shard");
   }
   const waiver = workflows["ci-waiver.yml"];
   const waiverJob = waiver?.jobs?.rerun;

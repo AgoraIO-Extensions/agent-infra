@@ -46,7 +46,9 @@
 ```bash
 node --test --test-name-pattern='fixed history|production queue|release and Daily|staging' \
   tests/production-baseline-confirmation.test.mjs tests/production-baseline-staging-history.test.mjs
-node --test --test-name-pattern='#5785' tests/production-deploy.test.mjs tests/ack-preflight-attempts.test.mjs
+node --test --test-name-pattern='#5785' \
+  tests/production-deploy-1.test.mjs tests/production-deploy-2.test.mjs tests/production-deploy-3.test.mjs \
+  tests/ack-preflight-attempts.test.mjs
 ```
 
 原生公开 ZIP 可以逐个按上表工件编号读取。例如

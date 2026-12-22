@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+	cleanup,
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { client } from "../../pilot/generated-v2/client.gen.js";
 import { EvaluationRun } from "./evaluation-experiments.js";
@@ -174,10 +180,12 @@ it("keeps the accepted experiment mounted until an uncertain cancel is resolved"
 	fireEvent.click(screen.getByRole("button", { name: "创建实验" }));
 	fireEvent.click(await screen.findByRole("button", { name: "取消实验" }));
 	await screen.findByText(/操作未确认/);
-	expect(
-		(screen.getByRole("button", { name: "创建实验" }) as HTMLButtonElement)
-			.disabled,
-	).toBe(true);
+	await waitFor(() => {
+		expect(
+			(screen.getByRole("button", { name: "创建实验" }) as HTMLButtonElement)
+				.disabled,
+		).toBe(true);
+	});
 	fireEvent.click(screen.getByRole("button", { name: "重试原操作" }));
 	await screen.findByText(/操作未确认/);
 	expect(cancels).toHaveLength(2);
