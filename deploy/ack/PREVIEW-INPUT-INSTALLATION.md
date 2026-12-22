@@ -2,7 +2,7 @@
 
 由负责现场发布的维护者使用原 ACK 预览安装者 kubeconfig。从已审合的公共 main 启动 Node.js 24，
 并核对准确 source 的必需检查。公共多槽位 writer 和私有 helm 环境数据须已审合。相关发布操作遵循
-[工作流 Spec §10.2](../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)
+[工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
 和 [ADR-0061](../../docs/adr/0061-keep-deploy-logic-in-this-repository.md)。
 
 ## 输入

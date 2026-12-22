@@ -17,6 +17,7 @@ import {
 	reviewBoundary,
 } from "./boundary.ts";
 import { type ReviewRunnerConfig, reviewRunnerConfig } from "./config.ts";
+import { verifyReviewCaches } from "./image-cache.ts";
 
 const controllerChartChecksum =
 	"248807b8ff55fd1a5cc7bb5250558092a162637cfb875ba041eddeeaa51cd747";
@@ -144,6 +145,7 @@ function render() {
 			config: { type: "string" },
 			"controller-chart": { type: "string" },
 			"scale-set-chart": { type: "string" },
+			"cache-kubeconfig": { type: "string" },
 		},
 	});
 	const {
@@ -157,6 +159,7 @@ function render() {
 		);
 	}
 	const config = reviewRunnerConfig(JSON.parse(readFileSync(path, "utf8")));
+	const caches = verifyReviewCaches(config, values["cache-kubeconfig"]);
 	const controller = resolve(controllerChart);
 	const scaleSet = resolve(scaleSetChart);
 	const sha = createHash("sha256")
@@ -177,7 +180,7 @@ function render() {
 		config.registration,
 		scaleSetValues(config),
 	);
-	const rendered = reviewBoundary(config)
+	const rendered = reviewBoundary(config, caches)
 		.map((document) => `---\n${stringify(document)}`)
 		.join("");
 	process.stdout.write(rendered + manager + runners);

@@ -1,6 +1,6 @@
 # 预览浏览器验收站点
 
-部署负责人沿 [工作流 Spec §10.2](../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)
+部署负责人沿 [工作流 Spec §10.5](../../docs/architecture/SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
 在所选预览槽位启用合成站点。省略 `environments/<slot>/browser-acceptance-site.json` 时原流程保持不变。
 站点的 origin 和证书需有实际登记。站点和业务 API 使用独立 HTTPS origin。
 

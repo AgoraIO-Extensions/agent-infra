@@ -9,10 +9,14 @@ import {
 	ConnectionInstallationCallbackV1Schema,
 	ConnectionInstallationCommandV1Schema,
 	type ConnectionInstallationReferenceV1,
+	type PaseoStdioCandidateIdentityV1,
+	PaseoStdioCandidateIdentityV1Schema,
 	type RuntimeOAuthConfigurationV1,
 	RuntimeOAuthConfigurationV1Schema,
 } from "@agent-infra/contracts/runtime";
 import { parseRuntimeOAuthConfigurationsByAgentAndPrincipalV1 } from "@agent-infra/contracts/runtime/oauth-installation-node";
+import { validateAgentWorkloadDesiredV1 } from "@agent-infra/contracts/workload";
+import { validateRuntimeModelProjectionV4 } from "@agent-infra/model-catalog";
 import {
 	type ConnectionConsumerRegistrationPolicyV1,
 	type ConnectionInstallationCommandDrainStoreV1,
@@ -21,6 +25,7 @@ import {
 	type ConnectionInstallationSavedV1,
 	type ConnectionInstallationStoreV1,
 	type ConnectionInstallationTransactionV1,
+	type ConnectionManualInstallationSavedV1,
 	captureConnectionConsumerRegistrationPolicyV1,
 	connectionInstallationCallbackLeaseMs,
 	isAgentAccessAllowedV1,
@@ -48,6 +53,10 @@ import {
 } from "./connection-manual-installations.js";
 import postgres from "./observed-postgres.js";
 import {
+	type CandidateAdmission,
+	paseoStdioSessionBindingMatchesV1,
+} from "./preview-candidate-admission.js";
+import {
 	connectionInstallationAuthorizations as authorizations,
 	connectionInstallationCommands as commands,
 } from "./schema-connection-installation.js";
@@ -59,6 +68,32 @@ import {
 type Transaction = Parameters<
 	Parameters<ReturnType<typeof drizzle>["transaction"]>[0]
 >[0];
+type StdioReceiver = {
+	readonly candidate: PaseoStdioCandidateIdentityV1;
+	readonly imageDigest: string;
+	readonly runtimeRevision: number;
+	readonly projectionFingerprint: string;
+};
+
+class StdioAdmissionRequired extends Error {
+	constructor(
+		readonly record: ConnectionManualInstallationSavedV1,
+		readonly receiver: StdioReceiver,
+	) {
+		super("STDIO_INSTALLATION_ADMISSION_REQUIRED");
+	}
+}
+
+type StdioInstallationAdmission = {
+	readonly original: StdioAdmissionRequired;
+	readonly current: NonNullable<Awaited<ReturnType<CandidateAdmission>>>;
+	recheck?: () => Promise<void>;
+};
+
+function unsupportedInstallationReceiver(): never {
+	throw new ConnectionInstallationErrorV1("unsupported_session");
+}
+
 /** The existing begin link/state parser; the manual first begin persists the same mapping. */
 export function parseConnectionInstallationAuthorizationRedirectV1(
 	value: string,
@@ -176,6 +211,7 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 		| undefined;
 	/** Explicit manual EP-1060 rollout (§13.5.7); absent keeps manual Agents unavailable. */
 	readonly #manualPolicy: ConnectionManualInstallationPolicyV1 | undefined;
+	readonly #candidateAdmission: CandidateAdmission | undefined;
 	constructor(options: {
 		databaseUrl: string;
 		directory: TaskUserDirectoryV1;
@@ -194,8 +230,10 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 			>
 		>;
 		manualInstallation?: ConnectionManualInstallationPolicyInputV1;
+		candidateAdmission?: CandidateAdmission;
 	}) {
 		this.#directory = options.directory;
+		this.#candidateAdmission = options.candidateAdmission;
 		this.#manualPolicy =
 			options.manualInstallation === undefined
 				? undefined
@@ -338,18 +376,73 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 	async transaction<T>(
 		work: (tx: ConnectionInstallationTransactionV1) => Promise<T>,
 	): Promise<T> {
+		const run = async (tx: Transaction, stdio?: StdioInstallationAdmission) => {
+			await tx.execute(sql`set local lock_timeout = '5s'`);
+			await tx.execute(sql`set local statement_timeout = '15s'`);
+			const result = await work(this.#operations(tx, stdio));
+			await stdio?.recheck?.();
+			return result;
+		};
 		try {
-			return await this.#database.transaction(async (tx) => {
-				await tx.execute(sql`set local lock_timeout = '5s'`);
-				await tx.execute(sql`set local statement_timeout = '15s'`);
-				return work(this.#operations(tx));
-			});
+			try {
+				return await this.#database.transaction((tx) => run(tx));
+			} catch (error) {
+				if (!(error instanceof StdioAdmissionRequired)) throw error;
+				// Only a new candidate reaches this point. The probe rolled back;
+				// replay, caller authority and eligibility are checked again under the decision.
+				return await this.#runWithStdioAdmission(error, run);
+			}
 		} catch (error) {
 			if (error instanceof ConnectionInstallationErrorV1) throw error;
 			throw new ConnectionInstallationErrorV1("unavailable");
 		}
 	}
-	#operations(tx: Transaction): ConnectionInstallationTransactionV1 {
+
+	async #runWithStdioAdmission<T>(
+		original: StdioAdmissionRequired,
+		work: (tx: Transaction, stdio: StdioInstallationAdmission) => Promise<T>,
+	): Promise<T> {
+		const current = await this.#candidateAdmission?.({
+			agentId: original.record.reference.agentId,
+			actorId: original.record.principal.id,
+			principalKind: "user",
+			operation: "connection.installation.begin",
+			session: { paseoStdioCandidate: original.receiver.candidate },
+		}).catch(() => unsupportedInstallationReceiver());
+		if (!current) unsupportedInstallationReceiver();
+		if (
+			!isDeepStrictEqual(
+				current.paseoStdioCandidate,
+				original.receiver.candidate,
+			) ||
+			current.imageDigest !== original.receiver.imageDigest ||
+			current.runtimeRevision !== original.receiver.runtimeRevision ||
+			current.validUntil !== original.receiver.candidate.validUntil
+		) {
+			await current.release().catch(() => {});
+			unsupportedInstallationReceiver();
+		}
+		// An acknowledged outer commit establishes the savepoint's disposition.
+		// If the outer transaction fails, keep the decision for terminal readback.
+		const settled = await this.#database.transaction(async (tx) => {
+			try {
+				const value = await tx.transaction((savepoint) =>
+					work(savepoint, { original, current }),
+				);
+				return { outcome: "success" as const, value };
+			} catch (error) {
+				return { outcome: "failure" as const, error };
+			}
+		});
+		await current.release().catch(() => {});
+		if (settled.outcome === "failure") throw settled.error;
+		return settled.value;
+	}
+
+	#operations(
+		tx: Transaction,
+		stdio?: StdioInstallationAdmission,
+	): ConnectionInstallationTransactionV1 {
 		const manualPolicy = this.#manualPolicy;
 		const databaseMilliseconds = sql`(extract(epoch from clock_timestamp()) * 1000)::bigint`;
 		/** Manual callback deadlines use the database clock; other rows keep the caller time. */
@@ -446,6 +539,143 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 			);
 			return rows.length > 0;
 		};
+		// A selected candidate cannot fall back to the ordinary receiver decision when
+		// either half of its allocation/prepare evidence is absent or inconsistent.
+		const readManualStdioReceiver = async (
+			record: ConnectionManualInstallationSavedV1,
+		): Promise<StdioReceiver | undefined> => {
+			const { reference, principal, preparation } = record;
+			const [source] = await tx.execute<{
+				policy: {
+					namespace?: string;
+					configurationRevision?: number;
+					workloadRevision?: number;
+					imageDigest?: string;
+				} | null;
+				requires_receiver_evidence: boolean;
+				pod_in_p3: boolean | null;
+				audits: {
+					agentId: string;
+					actorId: string;
+					details: {
+						sandboxId?: string;
+						sessionGeneration?: number;
+						paseoStdioCandidate?: unknown;
+					} | null;
+				}[];
+				preparations: {
+					status: string;
+					payload: {
+						schemaVersion?: number;
+						conversationId?: string;
+						sessionGeneration?: number;
+						deployment?: unknown;
+						modelProjection?: unknown;
+					} | null;
+				}[];
+				checked_at: number;
+			}>(sql`
+				select s.resource_policy as policy,
+					(exists (select 1 from platform.conversation_audit_events a
+						where a.conversation_id=s.conversation_id and a.action='conversation.sandbox.allocated'
+							and a.details ? 'paseoStdioCandidate')
+					or exists (select 1 from platform.outbox_items o
+						where o.scope_type='conversation' and o.scope_id=s.conversation_id
+							and o.operation='conversation.sandbox.reconcile.v1'
+							and (o.payload #> '{modelProjection,standardTemplateBinding,paseoStdioCandidate}' is not null
+								or o.payload #> '{lifecycle,source,modelProjection,standardTemplateBinding,paseoStdioCandidate}' is not null
+								or (o.payload->'sessionGeneration'=to_jsonb(s.session_generation)
+									and (o.payload #> '{modelProjection,standardTemplateBinding,claudePaseoScope}' is not null
+										or (o.payload #>> '{modelProjection,standardTemplateBinding,driver}'='claude'
+											and o.payload #>> '{modelProjection,standardTemplateBinding,transport}'='paseo-sdk-pod')))))) as requires_receiver_evidence,
+					s.resource_observation->'resources' @> jsonb_build_array(jsonb_build_object(
+						'kind','Pod','namespace','agent-infra-preview-p3','uid',${preparation.podUid}::text)) as pod_in_p3,
+					array(select jsonb_build_object('agentId',a.agent_id,'actorId',a.actor_id,'details',a.details)
+						from platform.conversation_audit_events a
+						where a.conversation_id=s.conversation_id and a.action='conversation.sandbox.allocated' limit 2) as audits,
+					array(select jsonb_build_object('status',o.status,'payload',o.payload)
+						from platform.outbox_items o where o.scope_type='conversation' and o.scope_id=s.conversation_id
+							and o.operation='conversation.sandbox.reconcile.v1'
+							and o.payload->'sessionGeneration'=to_jsonb(s.session_generation) limit 2) as preparations,
+					floor(extract(epoch from clock_timestamp()) * 1000)::double precision as checked_at
+				from platform.session_sandbox_allocations s
+				where s.sandbox_id=${preparation.sandboxId} and s.conversation_id=${reference.conversationId}
+					and s.actor_id=${principal.id} and s.agent_id=${reference.agentId}
+					and s.session_generation=${reference.sessionGeneration}
+			`);
+			if (source && !source.requires_receiver_evidence) return undefined;
+			if (source?.audits.length !== 1 || source.preparations.length !== 1)
+				unsupportedInstallationReceiver();
+			const [audit] = source.audits;
+			const [prepared] = source.preparations;
+			const candidate = PaseoStdioCandidateIdentityV1Schema.safeParse(
+				audit?.details?.paseoStdioCandidate,
+			);
+			const payload = prepared?.payload;
+			if (
+				!candidate.success ||
+				!candidate.data.sourceCommit ||
+				candidate.data.validUntil <= source.checked_at ||
+				audit?.agentId !== reference.agentId ||
+				audit.actorId !== principal.id ||
+				audit.details?.sandboxId !== preparation.sandboxId ||
+				audit.details.sessionGeneration !== reference.sessionGeneration ||
+				prepared?.status !== "succeeded" ||
+				payload?.schemaVersion !== 1 ||
+				payload.conversationId !== reference.conversationId ||
+				payload.sessionGeneration !== reference.sessionGeneration ||
+				source.policy?.namespace !== "agent-infra-preview-p3" ||
+				source.pod_in_p3 !== true
+			)
+				unsupportedInstallationReceiver();
+			try {
+				const deployment = validateAgentWorkloadDesiredV1(payload.deployment);
+				const projection = validateRuntimeModelProjectionV4(
+					payload.modelProjection,
+				);
+				if (
+					deployment.agentId === reference.agentId &&
+					deployment.desiredState === "running" &&
+					deployment.runtimeManifest.interactionMode === "platform-adapter" &&
+					deployment.configRevision === source.policy.configurationRevision &&
+					deployment.workloadRevision === source.policy.workloadRevision &&
+					deployment.imageDigest === source.policy.imageDigest &&
+					projection.agentId === reference.agentId &&
+					projection.configurationRevision ===
+						source.policy.configurationRevision &&
+					projection.standardTemplateBinding.imageDigest ===
+						source.policy.imageDigest &&
+					paseoStdioSessionBindingMatchesV1(candidate.data, projection)
+				)
+					return {
+						candidate: candidate.data,
+						imageDigest: deployment.imageDigest,
+						runtimeRevision: projection.configurationRevision,
+						projectionFingerprint: projection.fingerprint,
+					};
+			} catch {
+				// Unreadable or invalid persisted deployment/projection cannot admit a receiver.
+			}
+			unsupportedInstallationReceiver();
+		};
+		const requireCurrentStdioAdmission = async (
+			admission: StdioInstallationAdmission,
+		) => {
+			const { original, current } = admission;
+			const [authorized] = await tx.execute(sql`
+				select clock_timestamp() < ${new Date(current.validUntil).toISOString()}::timestamptz as live
+				from platform.agents a join platform.agent_configuration_revisions c
+					on c.agent_id=a.id and c.revision=a.current_configuration_revision
+				where a.id=${original.record.reference.agentId}
+					and c.revision=${current.configurationRevision}
+					and c.runtime_revision=${current.runtimeRevision}
+					and c.configuration #>> '{source,kind}'='standard'
+					and c.configuration #>> '{source,templateId}'=${original.receiver.candidate.provider}
+					and c.configuration #>> '{source,imageDigest}'=${original.receiver.imageDigest}
+				for share of a, c
+			`);
+			if (authorized?.live !== true) unsupportedInstallationReceiver();
+		};
 		const requireInstallationReceiver = async (
 			reference: ConnectionInstallationReferenceV1,
 		) => {
@@ -518,7 +748,41 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 							>[1],
 							key: string,
 						) => {
-							await requireInstallationReceiver(record.reference);
+							const receiver = await readManualStdioReceiver(record);
+							if (receiver && !stdio)
+								throw new StdioAdmissionRequired(record, receiver);
+							if (stdio) {
+								const original = stdio.original;
+								if (
+									!isDeepStrictEqual(receiver, original.receiver) ||
+									!isDeepStrictEqual(
+										record.reference,
+										original.record.reference,
+									) ||
+									!isDeepStrictEqual(
+										record.principal,
+										original.record.principal,
+									) ||
+									!isDeepStrictEqual(
+										record.preparation,
+										original.record.preparation,
+									)
+								)
+									unsupportedInstallationReceiver();
+								await requireCurrentStdioAdmission(stdio);
+								stdio.recheck = async () => {
+									if (
+										!isDeepStrictEqual(
+											await readManualStdioReceiver(record),
+											receiver,
+										)
+									)
+										unsupportedInstallationReceiver();
+									await requireCurrentStdioAdmission(stdio);
+								};
+							} else {
+								await requireInstallationReceiver(record.reference);
+							}
 							return createConnectionManualInstallationV1(
 								tx,
 								manualPolicy,
@@ -985,6 +1249,7 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 							),
 						);
 				} else {
+					if (stdio) unsupportedInstallationReceiver();
 					await requireInstallationReceiver(value.reference);
 					await tx.insert(authorizations).values({
 						id: value.authorizationId,
@@ -1045,7 +1310,8 @@ export class PostgresConnectionInstallationAuthorizationTransactionV1
 		};
 	}
 	async close() {
-		await this.#client.end();
+		// A lost transaction connection can leave the driver waiting during shutdown.
+		await this.#client.end({ timeout: 5 });
 	}
 	async listPending(
 		limit: number,
