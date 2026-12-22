@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,6 +44,7 @@ function fixture(t) {
 		state,
 		now,
 		agents: [agent],
+		worktrees: [],
 		entries: [],
 		calls: [],
 		pages: { "issues/6015/sub_issues": [[]], pulls: [[]] },
@@ -56,6 +58,13 @@ function fixture(t) {
 		if (bin === "git" && args[0] === "worktree") return data.git;
 		if (bin === "git" && args[0] === "log")
 			return data.commit ? String(data.commit / 1000) : "";
+		if (args[0] === "worktree" && args[1] === "ps") {
+			if (data.worktrees instanceof Error) throw data.worktrees;
+			return JSON.stringify({
+				ok: true,
+				result: { worktrees: data.worktrees, truncated: data.truncated },
+			});
+		}
 		if (args[0] === "agent") {
 			if (args[1] === "list")
 				return JSON.stringify({ ok: true, result: { agents: data.agents } });
@@ -161,7 +170,7 @@ test("a list failure is one redacted, deduplicated unreadable hit", (t) => {
 	);
 });
 
-test("scope is checked before history reads, including the named delivery bot", (t) => {
+test("a session title or workspace label never grants access to other projects", (t) => {
 	const f = fixture(t);
 	f.agents = [
 		{
@@ -174,7 +183,7 @@ test("scope is checked before history reads, including the named delivery bot", 
 		{
 			...agent,
 			repo: "agent-infra-test",
-			title: "agent-infra 交付 bot extra",
+			title: "agent-infra 交付协调",
 			worktreeId: null,
 		},
 		{
@@ -185,23 +194,129 @@ test("scope is checked before history reads, including the named delivery bot", 
 		},
 	];
 	f.entries = failures(5);
-	assert.equal(f.scan().hits[0].signal, "loop");
-	const reads = f.calls.filter((c) => c[2] === "read");
-	assert.deepEqual(
-		reads.map((c) => c.slice(1)),
-		[
-			[
-				"agent",
-				"read",
-				`orca_session_id:${sessionId}`,
-				"--limit",
-				"100",
-				"--environment",
-				"local",
-				"--json",
-			],
-		],
+	assert.equal(f.scan(), null);
+	assert.equal(
+		f.calls.some((c) => c[2] === "read" || c[2] === "ps"),
+		false,
 	);
+});
+
+function folderAgent(f, name, directory) {
+	const n = f.worktrees.length;
+	const worktreeId = `folder:${n}`;
+	const path =
+		directory ?? join(f.home, ".orca", "bots", n ? `bot-${n}` : "bot");
+	mkdirSync(path, { recursive: true });
+	writeFileSync(join(path, "bot.json"), JSON.stringify({ name }));
+	f.worktrees.push({ hostId: "local", worktreeId, path });
+	return {
+		...agent,
+		repo: undefined,
+		worktreeId,
+		workspace: "PRIVATE",
+		orcaSessionId: sessionId.slice(0, -2) + String(n).padStart(2, "0"),
+		createdAt: now - 50 * hour,
+	};
+}
+
+test("only the seven delivery bots qualify by folder path and bot.json name", (t) => {
+	const f = fixture(t);
+	const team = [
+		"交付协调",
+		"方案架构",
+		"开发实现",
+		"独立评审",
+		"发布核查",
+		"验收核查",
+		"CI核查",
+	].map((name) => folderAgent(f, name));
+	f.worktrees[0].path += "/";
+	f.agents = [
+		{ ...folderAgent(f, "Orca"), title: "agent-infra 交付 bot" },
+		{ ...folderAgent(f, "工作区清理"), workspace: "交付协调" },
+		folderAgent(f, "交付协调副本"),
+		folderAgent(f, "交付协调", join(f.home, "other-project")),
+		folderAgent(f, "交付协调", join(f.home, ".orca", "bots", "bot", "nested")),
+		{ ...folderAgent(f, "开发实现"), hostId: "remote" },
+		{ ...folderAgent(f, "开发实现"), state: "done" },
+		...team,
+	];
+	const result = f.scan();
+	assert.equal(result.hits[0].sessionId, team[0].orcaSessionId);
+	assert.equal(result.hits[0].signal, "context-degradation");
+	assert.equal(result.hits[0].ageMs, 50 * hour);
+	assert.equal(result.summary.suppressed, 2);
+	assert.deepEqual(
+		f.calls.filter((c) => c[2] === "ps").map((c) => c.slice(1)),
+		[["worktree", "ps", "--environment", "local", "--json"]],
+	);
+	assert.deepEqual(
+		f.calls.filter((c) => c[2] === "read").map((c) => c.slice(1)),
+		team.map((a) => [
+			"agent",
+			"read",
+			`orca_session_id:${a.orcaSessionId}`,
+			"--limit",
+			"100",
+			"--environment",
+			"local",
+			"--json",
+		]),
+	);
+	assert.doesNotMatch(
+		JSON.stringify(result) + readFileSync(f.state, "utf8"),
+		/PRIVATE|交付协调|工作区清理|bot\.json|folder:|\.orca/,
+	);
+});
+
+test("unreadable folder metadata never opens that chat or hides repository work", (t) => {
+	for (const scenario of [
+		"command",
+		"truncated",
+		"missing",
+		"ambiguous",
+		"directory",
+		"config",
+		"json",
+		"name",
+		"link",
+	]) {
+		const f = fixture(t);
+		const bot = folderAgent(f, "交付协调");
+		const [{ path }] = f.worktrees;
+		const config = join(path, "bot.json");
+		if (scenario === "command") f.worktrees = new Error("PRIVATE");
+		if (scenario === "truncated") f.truncated = true;
+		if (scenario === "missing") f.worktrees = [];
+		if (scenario === "ambiguous") f.worktrees.push({ ...f.worktrees[0] });
+		if (scenario === "directory") rmSync(path, { recursive: true });
+		if (scenario === "config") rmSync(config);
+		if (scenario === "json") writeFileSync(config, "PRIVATE");
+		if (scenario === "name") writeFileSync(config, "{}");
+		if (scenario === "link") {
+			const other = join(f.home, "other.json");
+			writeFileSync(other, JSON.stringify({ name: "交付协调" }));
+			rmSync(config);
+			symlinkSync(other, config);
+		}
+		f.agents = [bot, agent];
+		f.entries = failures(5);
+		const result = f.scan();
+		assert.deepEqual(
+			result.hits.map((h) => h.signal),
+			["supervisor-unreadable", "loop"],
+			scenario,
+		);
+		assert.deepEqual(
+			f.calls.filter((c) => c[2] === "read").map((c) => c[3]),
+			[`orca_session_id:${sessionId}`],
+			scenario,
+		);
+		assert.doesNotMatch(
+			JSON.stringify(result) + readFileSync(f.state, "utf8"),
+			/PRIVATE|other\.json|\.orca|bot\.json/,
+		);
+	}
 });
 
 const nativeId = "22222222-2222-4222-8222-222222222222";
@@ -231,6 +346,26 @@ function codex(t, lines) {
 }
 
 const compact = { type: "compacted" };
+
+test("each chat in a shared delivery folder uses its own identity and rollout", (t) => {
+	const f = codex(t, [compact, compact, compact]);
+	const bot = folderAgent(f, "交付协调");
+	f.agents = [
+		{ ...bot, orcaSessionId: sessionId, agent: "codex", createdAt: undefined },
+		bot,
+	];
+	const { hits } = f.scan();
+	assert.deepEqual(
+		hits.map((h) => h.sessionId),
+		[sessionId, bot.orcaSessionId],
+	);
+	assert.equal(hits[0].compactions, 3);
+	assert.equal(hits[0].ageMs, hour);
+	assert.equal(hits[1].ageMs, 50 * hour);
+	assert.equal(hits[1].compactions, undefined);
+	assert.equal(f.calls.filter((c) => c[2] === "ps").length, 1);
+});
+
 const tokens = (input_tokens) => ({
 	type: "event_msg",
 	payload: {

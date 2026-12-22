@@ -4,13 +4,14 @@
 import { execFileSync } from "node:child_process";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	renameSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
 	extractAgentSessionId,
@@ -32,6 +33,15 @@ import {
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const deliveryBots = new Set([
+	"交付协调",
+	"方案架构",
+	"开发实现",
+	"独立评审",
+	"发布核查",
+	"验收核查",
+	"CI核查",
+]);
 const limits = {
 	tools: 100,
 	failedTools: 5,
@@ -70,7 +80,7 @@ function orca(run, ...args) {
 				? "orca-ide"
 				: "orca");
 	const { ok, result } = JSON.parse(
-		run(bin, ["agent", ...args, "--environment", "local", "--json"]),
+		run(bin, [...args, "--environment", "local", "--json"]),
 	);
 	if (!ok || !result) throw new Error("Orca unavailable");
 	return result;
@@ -137,16 +147,32 @@ function publish(findings, dir, now) {
 	});
 }
 
-function inScope(session, tree) {
-	if (session.hostId && session.hostId !== "local") return false;
-	if (session.state === "done") return false;
-	if (
-		[session.title, session.workspace].some((name) =>
-			/^agent-infra 交付(?: bot|协调)$/i.test(name),
-		)
-	)
-		return true;
-	return session.repo ? session.repo === "agent-infra" : Boolean(tree);
+function folderPaths(run) {
+	const { worktrees, truncated } = orca(run, "worktree", "ps");
+	if (!Array.isArray(worktrees) || truncated) throw new Error();
+	const paths = new Map();
+	for (const { worktreeId, hostId, path } of worktrees) {
+		if (hostId && hostId !== "local") continue;
+		if (!worktreeId?.startsWith("folder:")) continue;
+		paths.set(worktreeId, paths.has(worktreeId) ? null : path);
+	}
+	return paths;
+}
+
+// Display names are editable. Check only the direct bot home and its own
+// regular config file before asking Orca for any history.
+function isDeliveryBot(home, path) {
+	if (typeof path !== "string" || !isAbsolute(path)) throw new Error();
+	const root = join(home, ".orca", "bots");
+	const leaf = basename(path);
+	if (dirname(path) !== root || leaf === "." || leaf === "..") return false;
+	const folder = join(root, leaf);
+	const config = join(folder, "bot.json");
+	if (!lstatSync(folder).isDirectory() || !lstatSync(config).isFile())
+		throw new Error();
+	const { name } = JSON.parse(readFileSync(config, "utf8"));
+	if (typeof name !== "string" || !name) throw new Error();
+	return deliveryBots.has(name);
 }
 
 function binding(home, session) {
@@ -590,7 +616,7 @@ function collect(run, findings, home, now, dir) {
 			return null;
 		}
 	}
-	const list = attempt("orca-list", () => orca(run, "list"));
+	const list = attempt("orca-list", () => orca(run, "agent", "list"));
 	if (!list) return;
 	if (!Array.isArray(list.agents) || list.truncated)
 		findings.push({ signal: "supervisor-unreadable", source: "orca-list" });
@@ -599,6 +625,7 @@ function collect(run, findings, home, now, dir) {
 		parseWorktrees(run("git", ["worktree", "list", "--porcelain"])),
 	);
 	const seen = new Set();
+	let folders;
 	let files;
 	let api;
 	const owners = attempt("owners", () => readOwners({ dir }));
@@ -607,16 +634,31 @@ function collect(run, findings, home, now, dir) {
 			findings.push({ signal: "supervisor-unreadable", source: "orca-list" });
 			continue;
 		}
-		const tree = trees?.find(
-			(t) => t.path === session.worktreeId?.split?.("::")[1],
-		);
-		if (!inScope(session, tree)) continue;
-		const sessionId = session.orcaSessionId;
+		if (session.hostId && session.hostId !== "local") continue;
+		if (session.state === "done") continue;
+		const { orcaSessionId: sessionId, worktreeId } = session;
+		if (session.repo && session.repo !== "agent-infra") continue;
+		const folder = worktreeId?.startsWith?.("folder:");
+		const tree = trees?.find((t) => t.path === worktreeId?.split?.("::")[1]);
+		if (!session.repo && !tree && !folder) continue;
 		if (!UUID.test(sessionId)) {
 			findings.push({ signal: "supervisor-unreadable", source: "orca-list" });
 			continue;
 		}
 		if (seen.has(sessionId)) continue;
+		if (folder) {
+			if (folders === undefined)
+				folders = attempt("orca-worktrees", () => folderPaths(run));
+			if (
+				!folders ||
+				!attempt(
+					"bot-config",
+					() => isDeliveryBot(home, folders.get(worktreeId)),
+					sessionId,
+				)
+			)
+				continue;
+		}
 		seen.add(sessionId);
 		const record = attempt("orca-db", () => binding(home, session), sessionId);
 		if (
@@ -636,6 +678,7 @@ function collect(run, findings, home, now, dir) {
 			() => {
 				const result = orca(
 					run,
+					"agent",
 					"read",
 					`orca_session_id:${sessionId}`,
 					"--limit",
