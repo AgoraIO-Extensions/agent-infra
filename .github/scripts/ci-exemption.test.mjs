@@ -234,6 +234,7 @@ test("repository meta tests build and run once per shard on a hosted runner inde
   assert.notEqual(id, "ci_heavy", "meta tests and image validation need independent job timeouts");
   const meta = workflow.jobs[id];
   const heavy = workflow.jobs.ci_heavy;
+  assert.equal(meta.strategy["fail-fast"], false);
   assert.deepEqual(meta.strategy.matrix.shard, [1, 2, 3]);
   assert.equal(metaTest.run, "pnpm test:meta -- --test-shard=${{ matrix.shard }}/3");
   for (const job of [meta, heavy]) {

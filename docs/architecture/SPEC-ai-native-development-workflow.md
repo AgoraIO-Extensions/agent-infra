@@ -928,13 +928,15 @@ Harness、kind 和 fixture 用于开发验证。决定见 [ADR-0063](../adr/0063
 Helm revision。预览验收记录槽位、本仓库分支的 source SHA 与该次部署的 Helm revision。
 
 维护者从受保护的 `main` 手动运行 `Deploy preview`。`deploy` 接受本仓具名分支中已合入 main 的 exact SHA，
-在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递私有 main 中所选槽位的配置与部署材料，
+在 GitHub 托管 runner 上准备并验证镜像。受保护的 `preview-inputs` 身份投递所选槽位的配置与部署材料。
+p3 使用原安装者投递到具名 `p3-input-source` 的版本化配置包，包内包含本槽位的完整配置、安装身份和配置版本摘要，
+发布器与后续 writer 只读取该包，不连接私有 Git 远端。
 `preview` 身份读取本次运行的配置包，用按下述规则选定的公有执行器完成 bootstrap、模板预检、部署和回读。
 所有命令都运行[派单提交](#103-生产部署执行器)的执行器，派单提交只须在受保护 main 的历史中。`deploy` 按 [§10.3](#103-生产部署执行器)
 「源码传输」的同一规则，只从本次所选的 exact SHA 加载 chart、预检 Pod 渲染与 `template-validation.mjs`；缺失、越出检出、导入失败或
 不兼容时，执行器以 `PREVIEW_APP_SOURCE_UNSUPPORTED`、预检工具以 `PREFLIGHT_APP_SOURCE_UNSUPPORTED` 拒绝。`accept`、`prepare-namespace`、`destroy` 与
 `status` 不从 App 源提交加载模块。
-输入投递记录所读私有 main 的提交，本次运行的后续步骤都使用这一提交。之后私有 main 的改动不涉及该槽位的
+输入投递记录所读配置版本，本次运行的后续步骤都使用这一版本。之后的配置更新不涉及该槽位的
 对应路径时继续，涉及时拒绝，须重新派发。对应路径按 [§10.3](#103-生产部署执行器)「部署输入」的生产路径清单换成该槽位的文件与目录。
 空槽可先选择 `prepare-namespace`，填写同样的分支和 exact SHA。来源通过只读验证后，既有输入 publisher
 只投递所选槽位的 lane 和安装身份。执行器持同槽位写锁，只创建具名 namespace 或回读同一安装，

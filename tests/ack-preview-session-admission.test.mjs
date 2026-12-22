@@ -24,6 +24,11 @@ import {
 	renderedWorkloadPlacementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import {
+	encodePreviewConfigurationPackage,
+	previewConfigurationPackageBinding,
+} from "../deploy/ack/preview-configuration-package.ts";
+import { marker } from "../deploy/ack/preview-input-guards.ts";
+import {
 	main,
 	renderSessionAdmission,
 } from "../deploy/ack/preview-session-admission.ts";
@@ -289,6 +294,8 @@ function installation(t, slot = "p2", scenario = {}) {
 		slot,
 		...scenario.descriptor,
 	});
+	let packagePath;
+	let packageValue;
 	const { kubeconfig } = protectedFiles;
 	const env = {
 		AGENT_INFRA_KUBECONFIG: kubeconfig,
@@ -371,6 +378,7 @@ function installation(t, slot = "p2", scenario = {}) {
 				namespace: "agent-infra-preview-control",
 				name: slot + "-certificate-backup",
 			},
+			...scenario.lane,
 		}),
 		[`agent-infra/.secrets/${slot}/material/installation.json`]: () => ({
 			schemaVersion: 1,
@@ -378,12 +386,41 @@ function installation(t, slot = "p2", scenario = {}) {
 			namespace,
 			installationId: request.installationId,
 		}),
+		[`agent-infra/.secrets/${slot}/secrets.json`]: () => ({ items: {} }),
 		[`agent-infra/values-${slot}.yaml`]: () => state.approvedValues,
 		[`agent-infra/values-generic-chart-${slot}.yaml`]: () =>
 			state.genericValues ?? {},
 		[`agent-infra/environments/${slot}/certificate.json`]: () =>
 			state.certificate ?? {},
 	};
+	if (slot === "p3") {
+		packagePath = join(
+			work,
+			".local/state/agent-infra/private/inbox/p3-configuration-package.json",
+		);
+		packageValue = {
+			schemaVersion: 1,
+			slot: "p3",
+			version: randomUUID(),
+			sourceSha: request.privateSha,
+			namespace,
+			installationId: request.installationId,
+			files: Object.fromEntries(
+				Object.entries(files).map(([path, read]) => [
+					path.replace(/^agent-infra\//u, ""),
+					Buffer.from(JSON.stringify(read())).toString("base64"),
+				]),
+			),
+		};
+		writeFileSync(packagePath, JSON.stringify(packageValue), { mode: 0o600 });
+		env.AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE = packagePath;
+		request.configurationVersion = packageValue.version;
+		writeFileSync(
+			approval,
+			JSON.stringify({ ...request, ...scenario.approval }),
+			{ mode: 0o600 },
+		);
+	}
 	function run(program, args, input) {
 		if (program === "helm") return helm(args);
 		if (program === "ssh-keygen") {
@@ -518,6 +555,35 @@ function installation(t, slot = "p2", scenario = {}) {
 						uid: state.legacyUid ?? protectedFiles.legacyUid,
 					},
 				});
+			if (
+				resource === "secret" &&
+				slot === "p3" &&
+				objectName === "p3-input-source"
+			) {
+				const selected = JSON.parse(readFileSync(packagePath, "utf8"));
+				if (state.reselected) selected.version = randomUUID();
+				const bytes = encodePreviewConfigurationPackage(selected);
+				return JSON.stringify({
+					apiVersion: "v1",
+					kind: "Secret",
+					type: "Opaque",
+					metadata: {
+						name: objectName,
+						namespace: "agent-infra-preview-control",
+						uid: clusterUid,
+						resourceVersion: "8",
+						annotations: { [marker]: selected.installationId },
+					},
+					data: {
+						"configuration-package": bytes.toString("base64"),
+						"configuration-binding.json": Buffer.from(
+							JSON.stringify(
+								previewConfigurationPackageBinding(selected, bytes),
+							),
+						).toString("base64"),
+					},
+				});
+			}
 			if (resource === "secret") {
 				assert.equal(objectName, slot + "-certificate-backup");
 				assert.deepEqual(args.slice(6, 9), [
@@ -639,6 +705,22 @@ function installation(t, slot = "p2", scenario = {}) {
 		protectedFiles,
 		out,
 		plan() {
+			if (slot === "p3") {
+				writeFileSync(
+					packagePath,
+					JSON.stringify({
+						...packageValue,
+						sourceSha: state.remote,
+						files: Object.fromEntries(
+							Object.entries(files).map(([path, read]) => [
+								path.replace(/^agent-infra\//u, ""),
+								Buffer.from(JSON.stringify(read())).toString("base64"),
+							]),
+						),
+					}),
+					{ mode: 0o600 },
+				);
+			}
 			const planned = main(
 				[
 					"plan",
@@ -1596,4 +1678,34 @@ async function verifyAgentResponses(t, slot) {
 			assert.equal(childProcess.spawnSync, original);
 		});
 	}
+}
+
+test("p3 ECI refuses a different protected version before writing admission", (t) => {
+	const f = installation(t, "p3");
+	f.plan();
+	f.state.reselected = true;
+	assert.throws(() => f.install());
+	assert.equal(f.state.writes.length, 0);
+});
+
+for (const [name, previewCertificateBackup] of [
+	["missing", undefined],
+	[
+		"other namespace",
+		{ namespace: "agent-infra-preview-p3", name: "p3-certificate-backup" },
+	],
+	[
+		"other slot",
+		{ namespace: "agent-infra-preview-control", name: "p2-certificate-backup" },
+	],
+]) {
+	test(
+		"p3 ECI rejects a certificate backup with " + name + " before planning",
+		(t) => {
+			const f = installation(t, "p3", { lane: { previewCertificateBackup } });
+			assert.throws(() => f.plan(), /SESSION_ECI_SOURCE_TARGET_MISMATCH/);
+			assert.equal(f.state.writes.length, 0);
+			assert.equal(fs.existsSync(join(f.out, "session-eci-plan.json")), false);
+		},
+	);
 }

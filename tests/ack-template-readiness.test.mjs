@@ -14,7 +14,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -2565,6 +2565,8 @@ for (const scenario of [
 			nativeModelDiagnosticScenarios,
 			scenario,
 		);
+		const ambiguous = scenario === "ready-terminal-native-diagnostic-ambiguous";
+		const forwardSocket = join(directory, "forward.sock");
 		const job = {
 			...baseJob,
 			...(sdk && {
@@ -2694,8 +2696,10 @@ if(args.includes('port-forward')){
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
- require('node:http').createServer((req,res)=>{
+ const runtime=require('node:http').createServer((req,res)=>{
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
+  // Round up the fixture Host clock: HTTP Date truncates milliseconds, but the signed grant does not.
+  if(nativeDiagnostic && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
   if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
   if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
@@ -2790,7 +2794,15 @@ if(args.includes('port-forward')){
   }
   res.writeHead(req.method==='POST'?503:200,{'content-type':'application/json'});
   res.end('{}');
- }).listen(port,'127.0.0.1',()=>console.log('Forwarding from 127.0.0.1:'+port+' -> 3003'));
+ });
+ const announce=()=>console.log('Forwarding from 127.0.0.1:'+port+' -> 3003');
+ if(nativeDiagnostic){
+  process.once('SIGTERM',()=>{runtime.close();runtime.closeAllConnections();});
+  const listen=()=>runtime.listen(${JSON.stringify(forwardSocket)},announce);
+  // Exercise slow startup across multiple readiness polls without using a timer to decide readiness.
+  if(diagnosticCase==='diagnostic-ambiguous')setTimeout(listen,500);
+  else listen();
+ }else runtime.listen(port,'127.0.0.1',announce);
 }
 
 `,
@@ -2800,6 +2812,7 @@ if(args.includes('port-forward')){
 		const interrupted = scenario === "ready-forward-interrupted";
 		let foreignRequests = 0;
 		let port;
+		let forward;
 		if (
 			occupied ||
 			interrupted ||
@@ -2822,10 +2835,34 @@ if(args.includes('port-forward')){
 					listener.close();
 					listener.closeAllConnections();
 				});
+			} else if (nativeDiagnostic) {
+				// Keep ownership from port selection through the runner's final request.
+				// kubectl announces readiness only once its private HTTP endpoint is listening.
+				forward = listener;
+				t.after(() => {
+					if (listener.listening) listener.close();
+				});
+				listener.on("connection", (client) => {
+					const runtime = createConnection(forwardSocket);
+					client.on("error", () => runtime.destroy());
+					runtime.on("error", () => client.destroy());
+					client.pipe(runtime).pipe(client);
+				});
 			} else {
 				listener.close();
 				await once(listener, "close");
 			}
+		}
+		// Compete for the port before kubectl starts, while the real runner checks the Pod.
+		if (ambiguous) {
+			const competitor = createServer();
+			t.after(() => {
+				if (competitor.listening) competitor.close();
+			});
+			competitor.listen(port, "127.0.0.1");
+			await assert.rejects(once(competitor, "listening"), {
+				code: "EADDRINUSE",
+			});
 		}
 		const previewFailures = {
 			"ready-continues": [
@@ -2950,6 +2987,11 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				code: "ENOENT",
 			});
 		}
+		if (forward) {
+			await assert.rejects(stat(forwardSocket), { code: "ENOENT" });
+			forward.close();
+			await once(forward, "close");
+		}
 		if (port !== undefined && !occupied) {
 			const probe = createServer();
 			probe.listen(port, "127.0.0.1");
@@ -2967,6 +3009,18 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.split("\n")
 			.map((line) => JSON.parse(line));
 		if (nativeDiagnostic) {
+			if (ambiguous) {
+				assert.deepEqual(
+					calls.filter(([method]) => method === "GET" || method === "POST"),
+					[
+						["GET", "/healthz"],
+						["GET", "/healthz"],
+						["POST", "/internal/runtime/v4/turns"],
+						["GET", "/healthz"],
+						["POST", "/internal/runtime/v4/events/read"],
+					],
+				);
+			}
 			const diagnosticReads = calls.filter((args) =>
 				args.includes("unknown-model-diagnostic"),
 			);

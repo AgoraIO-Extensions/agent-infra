@@ -9,7 +9,7 @@ import { previewPrepareMinutes } from "../release/image-mirror-budgets.ts";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { dispatchSha } from "./app-executor.ts";
-import { matchesInstalledPreviewSlot, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as planSource } from "./preview-source.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -234,7 +234,7 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 	const browserDeclarationSha256 = previewBrowserBinding(inputs.browser_declaration, slot);
 	let samplingRelease: { run: number; attempt: number } | undefined;
 	if (inputs.command === "sample-browser-source") {
-		const [run, attempt, mode, source, releaseRun, releaseAttempt, ...extra] = (env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		const [run, attempt, mode, source, releaseRun, releaseAttempt, ...extra] = (previewSiteCheck(slot, env.PREVIEW_SITE_PRECHECK) ?? "").split("/");
 		assert(run === String(parentRunId) && attempt === String(parentAttempt) && mode === "sample" && sha40.test(source ?? "") &&
 			positive(Number(releaseRun)) && String(Number(releaseRun)) === releaseRun &&
 			positive(Number(releaseAttempt)) && String(Number(releaseAttempt)) === releaseAttempt && !extra.length,
@@ -748,7 +748,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	Promise.resolve().then(() => {
 		const { parentRunId, parentAttempt } = protectedExecutor(process.argv.at(-1) ?? "", process.env);
 		const { inputs } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
-		const [run, attempt, site, source, ...extra] = (process.env.PREVIEW_SITE_PRECHECK ?? "").split("/");
+		const [run, attempt, site, source, ...extra] = (previewSiteCheck(previewSlot(inputs?.slot), process.env.PREVIEW_SITE_PRECHECK) ?? "").split("/");
 		const matched = inputs?.command === "sample-browser-source"
 			? site === "sample" && sha40.test(source ?? "") && extra.length === 2
 			: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;

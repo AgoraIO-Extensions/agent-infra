@@ -3,19 +3,21 @@
 // The first run establishes a baseline. A changed round or a newly available
 // slot exits 0 with JSON. Quiet rounds exit 1; held items include a reason.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
 	commentRejectionReason,
+	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
 	parseReviewBlock,
 } from "../../.github/scripts/pr-gates.mjs";
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
-const remote = "10.90.0.129";
+export const remote = "10.90.0.129";
 const env = process.env;
 const reviewBot = "独立评审";
 const reviewAgent = "dsh";
@@ -209,6 +211,8 @@ function workflow(run) {
 		attempt,
 		status,
 		conclusion,
+		requestedAt:
+			Date.parse(attempt === 1 ? run.created_at : run.run_started_at) || null,
 		updatedAt: Date.parse(run.updated_at),
 	};
 }
@@ -217,7 +221,7 @@ function conflict(ok) {
 	if (!ok) throw new Error("conflict");
 }
 
-function verifyRun(row, prior) {
+export function verifyRun(row, prior) {
 	const { id, head, attempt, status, conclusion, updatedAt } = row;
 	check(positive(id) && sha(head) && positive(attempt) && positive(updatedAt));
 	const ongoing = /^(queued|requested|waiting|pending|in_progress)$/.test(
@@ -457,6 +461,34 @@ function rework(reviews, comments, pr) {
 	return { changes, clearedRequests: [...requests] };
 }
 
+// Supplement the same trusted reads for supervision only. Branch and owner
+// are equality keys. Never persist PR prose or offer off-map PRs to decide().
+export function identityKey(value) {
+	return typeof value === "string" && value
+		? createHash("sha256").update(value).digest("hex")
+		: null;
+}
+
+export function observedPull(pr, readAt) {
+	if (!trusted(pr) || !localHead(pr.head?.repo, pr.base?.repo))
+		throw new Error();
+	const refs = extractPrimaryIssueNumbers(
+		typeof pr.body === "string" ? pr.body : "",
+	);
+	return {
+		number: pr.number,
+		state: ["open", "closed"].includes(pr.state) ? pr.state : null,
+		readAt,
+		head: sha(pr.head.sha) ? pr.head.sha : null,
+		repository: pr.head.repo.id,
+		issue: refs.length === 1 ? refs[0] : null,
+		branch: identityKey(pr.head.ref),
+		owner: identityKey(extractAgentSessionId(pr.body)),
+		createdAt: Date.parse(pr.created_at) || null,
+		updatedAt: Date.parse(pr.updated_at) || null,
+	};
+}
+
 function pullFacts(get, pr, issue) {
 	const { number, state, draft } = pr;
 	const head = pr.head?.sha;
@@ -499,10 +531,15 @@ function pullFacts(get, pr, issue) {
 	const runs = get(
 		`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}`,
 	);
-	const ci = runs
+	const ci = pullRuns(runs, number, head, pr.base.repo.id);
+	return { ...base, state, ...reviews, ci };
+}
+
+export function pullRuns(runs, number, head, repository) {
+	return runs
 		.filter((run) => {
 			// A fork may run CI on this exact SHA without a linked PR.
-			if (!localHead(run.head_repository, pr.base.repo)) return false;
+			if (!localHead(run.head_repository, { id: repository })) return false;
 			check(
 				Array.isArray(run.pull_requests) &&
 					run.pull_requests.every((p) => positive(p.number)),
@@ -516,7 +553,6 @@ function pullFacts(get, pr, issue) {
 			return workflow(run);
 		})
 		.sort((a, b) => a.id - b.id);
-	return { ...base, state, ...reviews, ci };
 }
 
 function issueFacts(row) {
@@ -543,6 +579,8 @@ function issueFacts(row) {
 	return {
 		number: row.number,
 		state: row.state,
+		closedAt: Date.parse(row.closed_at) || null,
+		notPlanned: row.state_reason === "not_planned",
 		ready,
 		updatedAt: Date.parse(row.updated_at),
 	};
@@ -591,6 +629,7 @@ function collect(run, now, previous) {
 		readAt: now,
 		issues: {},
 		pulls: {},
+		observed: {},
 		deployments: {},
 		held: [],
 	};
@@ -658,6 +697,16 @@ function collect(run, now, previous) {
 		const refs = extractPrimaryIssueNumbers(
 			typeof pr?.body === "string" ? pr.body : "",
 		);
+		if (positive(pr.number)) {
+			const row = observedPull(pr, now);
+			const prior = facts.observed[pr.number];
+			facts.observed[pr.number] =
+				(prior === undefined ||
+					JSON.stringify(prior) === JSON.stringify(row)) &&
+				pr.state === (open.includes(pr) ? "open" : "closed")
+					? row
+					: { number: pr.number, conflict: true };
+		}
 		const children = refs.filter((n) => issues[n]);
 		if (!children.length) continue;
 		if (refs.length !== 1) {

@@ -24,3 +24,17 @@ export function matchesPreviewCandidateInstallation(
 	return target.slot === installation.slot && target.clusterUid === installation.clusterUid &&
 		target.namespaceUid === installation.namespaceUid && target.installationId === installation.installationId;
 }
+
+/** p3's pre-image check identifies the configuration independently of its Git base, even with no browser site. */
+export function previewSiteCheck(
+	slot: PreviewSlot, raw: string | undefined,
+	expected?: { configurationVersion?: string; configurationSha256?: string },
+) {
+	if (slot !== "p3") return raw;
+	const [site, version, digest, ...rest] = (raw ?? "").split("~");
+	if (!site || !version || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(version) ||
+		!digest || !/^[a-f0-9]{64}$/u.test(digest) || rest.length ||
+		(expected && (version !== expected.configurationVersion || digest !== expected.configurationSha256)))
+		throw new Error("PREVIEW_BROWSER_SITE_INVALID");
+	return site;
+}
