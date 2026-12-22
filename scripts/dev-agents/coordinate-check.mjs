@@ -102,6 +102,23 @@ function check(ok) {
 	if (!ok) throw new Error("missing-or-invalid-fields");
 }
 
+// Only comments and reviews have a parent author to compare with. Issues
+// and PRs may be edited and cannot authorize themselves by matching their ID.
+function trusted(row, parent) {
+	if (row?.user?.type !== "User") return false;
+	const input = parent ? row : { author_association: row.author_association };
+	return !commentRejectionReason(parent, input);
+}
+
+function localHead(head, base) {
+	return (
+		head?.fork === false &&
+		positive(head.id) &&
+		head.id === base?.id &&
+		`repos/${head.full_name}/` === repo
+	);
+}
+
 // The REST reviews list omits edit history. Read the verdict and edit marker
 // together, once per PR, including IDs beyond GraphQL's 32-bit Int range.
 const reviewQuery = `query($number: Int!, $endCursor: String) {
@@ -242,6 +259,8 @@ function verifyPull(row, prior) {
 					positive(id) ||
 					(typeof id === "string" && /^(comment|review):[1-9]\d*$/.test(id)),
 			) &&
+			(row.clearedRequests === undefined ||
+				row.clearedRequests.every(positive)) &&
 			Array.isArray(row.ci),
 	);
 	const old = prior?.head === row.head ? (prior.ci ?? []) : [];
@@ -280,6 +299,17 @@ function verifyRecord(name, id, row, prior) {
 			conflict(row.tag === prior.tag && row.sequence === prior.sequence);
 		verifyRun(row, prior);
 	}
+}
+
+// A known PR that no longer passes the source checks is neither missing
+// nor eligible for a queued handoff. Retain genuine read failures for retry.
+function priorPulls(facts, previous) {
+	const pulls = { ...previous?.pulls };
+	if (Array.isArray(facts.ignoredPulls)) {
+		for (const number of facts.ignoredPulls)
+			if (positive(number) && !facts.pulls?.[number]) delete pulls[number];
+	}
+	return pulls;
 }
 
 // Check the same projection on first read and on reuse. An item's source
@@ -331,7 +361,7 @@ function validate(facts, previous, now) {
 		}
 	}
 	// Absence from the open list proves neither closure nor a free developer.
-	for (const prior of Object.values(previous?.pulls ?? {})) {
+	for (const prior of Object.values(priorPulls(facts, previous))) {
 		const item = `pr:${prior.number}`;
 		if (
 			prior.state !== "open" ||
@@ -356,8 +386,6 @@ function validate(facts, previous, now) {
 
 function rework(reviews, comments, pr) {
 	const head = pr.head.sha;
-	const trusted = (row) =>
-		row?.user?.type === "User" && !commentRejectionReason(pr, row);
 	// A verdict can be posted as a regular PR comment or a submitted review.
 	// Compare creation times, not pagination order or later prose edits.
 	let latest;
@@ -372,17 +400,24 @@ function rework(reviews, comments, pr) {
 	}
 	const commentIds = new Set();
 	for (const row of comments) {
-		if (!trusted(row)) continue;
+		if (!trusted(row, pr)) continue;
 		check(positive(row.id) && typeof row.body === "string");
 		conflict(!commentIds.has(row.id));
 		commentIds.add(row.id);
 		consider(row, "comment", row.created_at);
 	}
 	const decisions = new Map();
+	const requests = new Set();
 	const seen = new Set();
 	for (const row of reviews) {
-		if (row.state === "PENDING" || row.state === "DISMISSED") continue;
-		const readVerdict = row.lastEditedAt === null && trusted(row);
+		if (!trusted(row, pr)) continue;
+		if (row.state === "PENDING") continue;
+		if (row.state === "DISMISSED") {
+			if (row.commit_id === head && positive(row.id)) requests.add(row.id);
+			continue;
+		}
+		// Editing the body invalidates its block, not GitHub's native state.
+		const readVerdict = row.lastEditedAt === null;
 		if (!readVerdict && row.state === "COMMENTED") continue;
 		conflict(!seen.has(row.id));
 		seen.add(row.id);
@@ -398,6 +433,7 @@ function rework(reviews, comments, pr) {
 				positive(row.user?.id) &&
 				Number.isFinite(Date.parse(row.submitted_at)),
 		);
+		if (row.state === "CHANGES_REQUESTED") requests.add(row.id);
 		const prev = decisions.get(row.user.id);
 		if (
 			!prev ||
@@ -410,11 +446,14 @@ function rework(reviews, comments, pr) {
 		.filter((row) => row.state === "CHANGES_REQUESTED")
 		.map((row) => row.id)
 		.sort((a, b) => a - b);
+	// A previous request can resume review only if we still see it from a
+	// trusted reviewer and it was dismissed or superseded by an approval.
+	for (const id of changes) requests.delete(id);
 	// Keep the block distinct from native numeric review IDs. PASS can
 	// supersede a block but never cancels another reviewer's native request.
 	if (latest?.verdict === "BLOCK")
 		changes.push(`${latest.source}:${latest.id}`);
-	return changes;
+	return { changes, clearedRequests: [...requests] };
 }
 
 function pullFacts(get, pr, issue) {
@@ -451,7 +490,7 @@ function pullFacts(get, pr, issue) {
 		};
 	}
 	check(state === "open" && pr.merged_at === null);
-	const changes = rework(
+	const reviews = rework(
 		get(`pulls/${number}/reviews`),
 		get(`issues/${number}/comments`),
 		pr,
@@ -461,6 +500,8 @@ function pullFacts(get, pr, issue) {
 	);
 	const ci = runs
 		.filter((run) => {
+			// A fork may run CI on this exact SHA without a linked PR.
+			if (!localHead(run.head_repository, pr.base.repo)) return false;
 			check(
 				Array.isArray(run.pull_requests) &&
 					run.pull_requests.every((p) => positive(p.number)),
@@ -474,7 +515,7 @@ function pullFacts(get, pr, issue) {
 			return workflow(run);
 		})
 		.sort((a, b) => a.id - b.id);
-	return { ...base, state, changes, ci };
+	return { ...base, state, ...reviews, ci };
 }
 
 function issueFacts(row) {
@@ -591,6 +632,7 @@ function collect(run, now, previous) {
 		}
 	}
 	for (const row of list("issues", () => get("issues/6015/sub_issues"))) {
+		if (!trusted(row)) continue;
 		if (
 			row?.repository_url &&
 			row.repository_url !== `https://api.github.com/${repo.slice(0, -1)}`
@@ -603,7 +645,13 @@ function collect(run, now, previous) {
 		// Allow for gh's five-minute read cache and second-resolution timestamps.
 		closedSince(get, (previous?.closedSince ?? now) - 5 * 60 * 1000),
 	);
+	const ignored = new Set();
 	for (const pr of [...open, ...closed]) {
+		if (!trusted(pr) || !localHead(pr.head?.repo, pr.base?.repo)) {
+			if (positive(pr?.number) && previous?.pulls?.[pr.number])
+				ignored.add(pr.number);
+			continue;
+		}
 		// Use the same machine-readable primary reference as Issue Gate.
 		// Do not infer progress or review outcomes from the rest of the body.
 		const refs = extractPrimaryIssueNumbers(
@@ -629,6 +677,7 @@ function collect(run, now, previous) {
 			issue,
 		);
 	}
+	if (ignored.size) facts.ignoredPulls = [...ignored].filter((n) => !pulls[n]);
 	const runs = list("deployments", () =>
 		get(
 			"actions/workflows/deploy-pilot.yml/runs?event=workflow_dispatch&branch=main",
@@ -638,7 +687,7 @@ function collect(run, now, previous) {
 		record(deployments, "deploy", row?.id, () => deploymentFacts(row));
 	const merged = [
 		...Object.values(pulls),
-		...Object.values(previous?.pulls ?? {}).filter(
+		...Object.values(priorPulls(facts, previous)).filter(
 			(p) => p.waitTag || p.queued,
 		),
 	].filter((p) => p.state === "merged");
@@ -761,7 +810,8 @@ function pullEvent(row, prior) {
 	if (prior?.state !== "open" || prior.draft) return "pr-opened";
 	if (row.head !== prior.head) return "pr-head";
 	if (row.changes.length) return null;
-	if (prior.changes.some(positive)) return "review-updated";
+	if (prior.changes.some((id) => row.clearedRequests?.includes(id)))
+		return "review-updated";
 	if (
 		row.ci.some(({ id, attempt, status, conclusion }, i) => {
 			const old = prior.ci[i];
@@ -909,7 +959,7 @@ function decide(facts, previous, run) {
 		readAt,
 		workspaces,
 		issues: { ...previous?.issues },
-		pulls: { ...previous?.pulls },
+		pulls: priorPulls(facts, previous),
 		deployments: { ...previous?.deployments },
 		closedSince: held.some((h) => /^(issues?|closed|pr)(:|$)/.test(h.item))
 			? (previous?.closedSince ?? readAt)
@@ -939,7 +989,7 @@ function decide(facts, previous, run) {
 
 	planDeployments(facts, previous, next, propose);
 	const active = Object.values(facts.pulls).filter((p) => p.state === "open");
-	const pending = Object.values(previous?.pulls ?? {}).filter(
+	const pending = Object.values(next.pulls).filter(
 		(p) =>
 			p.state === "merged" &&
 			(p.waitTag || p.queued) &&

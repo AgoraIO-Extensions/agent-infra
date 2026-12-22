@@ -63,8 +63,17 @@ const pilot =
 	"actions/workflows/deploy-pilot.yml/runs?event=workflow_dispatch&branch=main";
 const ci = (head) =>
 	`actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head}`;
+const repository = {
+	id: 101,
+	full_name: "AgoraIO-Extensions/agent-infra",
+	fork: false,
+};
+const fork = { id: 102, full_name: "other/agent-infra", fork: true };
 const issue = (number, ready = true) => ({
 	number,
+	user: { id: 13, type: "User" },
+	author_association: "MEMBER",
+	created_at: new Date(start - interval).toISOString(),
 	state: "open",
 	updated_at: new Date(start).toISOString(),
 	repository_url: "https://api.github.com/repos/AgoraIO-Extensions/agent-infra",
@@ -75,8 +84,11 @@ const issue = (number, ready = true) => ({
 const pull = (number, primary, head = sha) => ({
 	number,
 	user: { id: 17, type: "User", login: "author" },
+	author_association: "COLLABORATOR",
+	created_at: new Date(start - interval).toISOString(),
 	body: `Refs #${primary}\n\nPRIVATE`,
-	head: { sha: head },
+	head: { sha: head, repo: repository },
+	base: { repo: repository },
 	state: "open",
 	draft: false,
 	updated_at: new Date(start).toISOString(),
@@ -87,6 +99,7 @@ function workflow(id, status = "in_progress", conclusion = null) {
 	return {
 		id,
 		head_sha: sha,
+		head_repository: repository,
 		run_attempt: 1,
 		status,
 		conclusion,
@@ -310,6 +323,60 @@ const review = (id, head, state = "CHANGES_REQUESTED", user = 1) => ({
 	submitted_at: new Date(start + id).toISOString(),
 });
 
+test("untrusted Issues and Issue discussions cannot create work or hold a map child", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [
+		{ ...issue(1), author_association: "NONE" },
+		{ ...issue(2), user: { id: 13, type: "Bot" }, labels: null },
+		issue(3, false),
+	];
+	f.routes["issues/3/comments"] = [comment(1, "BLOCK")];
+	const result = f.next();
+	assert.deepEqual(result.events, []);
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(result.held, []);
+	assert.ok(!f.calls.some((call) => call.at(-1).includes("issues/3/comments")));
+});
+
+test("external, Bot and fork PRs are ignored before references, labels, downstream reads and merge events", (t) => {
+	const f = fixture(t);
+	f.next();
+	f.routes[children] = [issue(1), issue(2, false)];
+	f.routes[open] = [
+		{ ...pull(8, 1), author_association: "NONE", labels: [] },
+		{ ...pull(9, 1), user: { id: 17, type: "Bot" }, body: "Refs #1\nRefs #2" },
+		{ ...pull(10, 1), head: { sha, repo: fork } },
+		{ ...pull(11, 1), head: { sha, repo: { ...repository, id: 102 } } },
+		{ ...pull(12, 1), head: { sha, repo: null } },
+		{ ...pull(15, 1), head: { sha, repo: { ...repository, fork: true } } },
+	];
+	f.routes[closed] = [
+		{ ...merged(13, 1, f.now), author_association: "CONTRIBUTOR" },
+		{ ...merged(14, 1, f.now), head: { sha, repo: fork } },
+	];
+	const facts = readGitHubRound(f);
+	assert.deepEqual(facts.pulls, {});
+	assert.deepEqual(facts.held, []);
+	assert.ok(
+		!f.calls.some(
+			(call) =>
+				call.includes("graphql") ||
+				/comments\?|ci\.yml|\/tags\?/.test(call.at(-1)),
+		),
+	);
+	const result = f.next();
+	assert.deepEqual(
+		result.events.map((e) => e.type),
+		["issue-ready"],
+	);
+	assert.deepEqual(
+		result.sessions.map((s) => s.workspace),
+		["dev-1"],
+	);
+	assert.deepEqual(result.held, []);
+});
+
 function reviewFixture(t) {
 	const f = fixture(t);
 	f.routes[children] = [issue(1)];
@@ -319,6 +386,102 @@ function reviewFixture(t) {
 	f.next();
 	return f;
 }
+
+test("untrusted native requests cannot trigger development or freeze the PR, even with a trusted PASS", (t) => {
+	const f = reviewFixture(t);
+	f.routes["issues/8/comments"].push(comment(1, "PASS"));
+	f.routes["pulls/8/reviews"] = [
+		{ ...review(2, sha), author_association: "NONE" },
+		{ ...review(3, sha), user: { type: "Bot", id: 17 } },
+		{
+			...review(4, sha),
+			author_association: "CONTRIBUTOR",
+			user: { type: "User", id: 5, login: "author" },
+		},
+	];
+	const quiet = f.next();
+	assert.deepEqual(quiet.events, []);
+	assert.deepEqual(quiet.sessions, []);
+	assert.deepEqual(quiet.held, []);
+	f.routes["pulls/8/reviews"].push({
+		...review(2, "broken", "APPROVED"),
+		author_association: "NONE",
+	});
+	assert.deepEqual(f.next().held, []);
+});
+
+test("an external approval cannot cancel a trusted request; trusted native states survive body edits", (t) => {
+	const f = reviewFixture(t);
+	const reviews = f.routes["pulls/8/reviews"];
+	const edit = {
+		lastEditedAt: new Date(start + interval).toISOString(),
+		body: "<!-- agent-review:start -->",
+	};
+	reviews.push({ ...review(1, sha), ...edit });
+	const requested = f.next();
+	assert.deepEqual(
+		requested.events.map((e) => e.type),
+		["changes-requested"],
+	);
+	assert.equal(requested.sessions[0].workspace, "dev-1");
+	reviews.push({ ...review(2, sha, "APPROVED"), author_association: "NONE" });
+	reviews.push({ ...review(3, sha, "APPROVED"), user: { type: "Bot", id: 1 } });
+	assert.deepEqual(readGitHubRound(f).pulls[8].changes, [1]);
+	assert.deepEqual(f.next().events, []);
+	reviews.push({ ...review(4, sha, "APPROVED"), ...edit });
+	const approved = f.next();
+	assert.deepEqual(
+		approved.events.map((e) => e.type),
+		["review-updated"],
+	);
+	assert.equal(approved.sessions[0].workspace, "review-8");
+});
+
+test("losing trust in a native request is not an approval or a dismissal", (t) => {
+	const f = reviewFixture(t);
+	const request = review(1, sha);
+	f.routes["pulls/8/reviews"].push(request);
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	request.author_association = "NONE";
+	const lost = f.next();
+	assert.deepEqual(lost.held, []);
+	assert.deepEqual(lost.events, []);
+	assert.deepEqual(lost.sessions, []);
+	f.routes["pulls/8/reviews"].push(review(2, sha));
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	f.routes["pulls/8/reviews"][1].state = "DISMISSED";
+	assert.equal(f.next().sessions[0].workspace, "review-8");
+});
+
+test("a fork run on the same SHA cannot wake or hold a trusted PR", (t) => {
+	const f = reviewFixture(t);
+	f.routes[ci(sha)] = [{ ...workflow(7), head_repository: fork }];
+	assert.deepEqual(f.next().events, []);
+	f.routes[ci(sha)][0].pull_requests = null;
+	assert.deepEqual(f.next().held, []);
+	f.routes[ci(sha)].push(workflow(8));
+	assert.deepEqual(
+		f.next().events[0].ci.map((run) => run.id),
+		[8],
+	);
+});
+
+test("a previously tracked PR that loses trust does not become a missing PR or replay queued work", (t) => {
+	const f = reviewFixture(t);
+	f.loads = { local: 10, [remote]: 6 };
+	f.routes["pulls/8/reviews"] = [review(1, sha)];
+	assert.equal(f.next().sessions[0].placement, "queue");
+	f.loads.local = 1;
+	f.routes[open][0].author_association = "NONE";
+	const facts = readGitHubRound(f);
+	assert.deepEqual(facts.held, []);
+	assert.deepEqual(facts.pulls, {});
+	const result = f.next();
+	assert.deepEqual(result.held, []);
+	assert.deepEqual(result.sessions, []);
+	f.routes[open] = [];
+	assert.deepEqual(f.next().held, []);
+});
 
 const comment = (id, verdict, head = sha) => ({
 	id,
@@ -671,6 +834,25 @@ const deployment = (id, status = "in_progress", conclusion = null) => ({
 	display_title: `workflow_dispatch | deploy-pilot | ${tag}`,
 });
 
+test("a merged PR that loses trust cannot resume a queued release or demand a tag", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(1)];
+	f.next();
+	const pr = merged(8, 1, f.now);
+	f.routes[closed] = [pr];
+	f.routes.tags = [{ name: tag, commit: { sha: pr.merge_commit_sha } }];
+	f.loads.local = 11;
+	assert.equal(f.next().sessions[0].placement, "queue");
+	pr.author_association = "NONE";
+	f.loads.local = 1;
+	delete f.routes.tags;
+	const result = f.next();
+	assert.deepEqual(result.held, []);
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(result.events, []);
+	assert.deepEqual(f.next().held, []);
+});
+
 test("merges use a unique tag at the merge commit, including a PR opened and merged between rounds", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(6001)];
@@ -769,6 +951,7 @@ test("missing, stale or conflicting shared fields freeze only affected items, th
 	readGitHubRound(f);
 	const reads = f.calls.length;
 	corrupt(f, (data) => {
+		data.ignoredPulls = {};
 		data.issues[1].readAt -= interval;
 		delete data.issues[2].ready;
 		delete data.pulls[8].head;
