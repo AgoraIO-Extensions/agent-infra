@@ -4,7 +4,8 @@ import { pathToFileURL } from "node:url";
 const PRIMARY_ISSUE_KEYWORD = /^\s*(?:(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)|refs)\s+#(\d+)\b/gim;
 const PROVENANCE_BLOCK = /<!--\s*agent-provenance:start\s*-->\s*([\s\S]*?)\s*<!--\s*agent-provenance:end\s*-->/g;
 const CLAIM_BLOCK = /<!--\s*agent-claim:start\s*-->\s*([\s\S]*?)\s*<!--\s*agent-claim:end\s*-->/g;
-const CLAIM_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const REVIEW_BLOCK = /(?:^|\n)[ \t]*<!--\s*agent-review:start\s*-->[ \t]*\r?\n([^\r\n]+\r?\n[^\r\n]+)\r?\n[ \t]*<!--\s*agent-review:end\s*-->\s*$/g;
+const COMMENT_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 function labelNames(labels = []) {
   return labels
@@ -32,14 +33,33 @@ export function extractAgentSessionId(body) {
   return typeof session === "string" && session.length > 0 ? session : null;
 }
 
-function authorizedClaimAuthor(issue, comment) {
-  if (CLAIM_ASSOCIATIONS.has(comment?.author_association)) return true;
-  const author = issue?.user;
+// Ordinary discussion has no verdict. An attempted but broken footer is ambiguous.
+export function parseReviewBlock(body) {
+  const markers = String(body ?? "").match(/^[ \t]*<!--\s*agent-review\b/gim);
+  if (!markers) return null;
+  const values = parseKeyValueBlock(body, REVIEW_BLOCK);
+  if (
+    markers.length !== 2 ||
+    !["BLOCK", "PASS"].includes(values?.Verdict) ||
+    !/^[0-9a-f]{40}$/.test(values?.Head ?? "")
+  ) throw new Error("invalid-review-block");
+  return { verdict: values.Verdict, head: values.Head };
+}
+
+// Shared by Issue handoffs and PR verdicts. Keep the reason for Issue Gate diagnostics.
+export function commentRejectionReason(subject, comment) {
+  const author = subject?.user;
   const commenter = comment?.user;
   // API-owned immutable IDs survive the installation token's private-membership filtering.
-  return author?.type === "User" && commenter?.type === "User" &&
+  const sameAuthor = author?.type === "User" && commenter?.type === "User" &&
     Number.isSafeInteger(author.id) && author.id > 0 &&
     Number.isSafeInteger(commenter.id) && commenter.id === author.id;
+  if (!COMMENT_ASSOCIATIONS.has(comment?.author_association) && !sameAuthor) {
+    const association = ["CONTRIBUTOR", "NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN"].includes(comment?.author_association)
+      ? comment.author_association : "OTHER";
+    return `association=${association}`;
+  }
+  return comment.updated_at !== comment.created_at ? "edited" : null;
 }
 
 // The two values of a comment's one well-formed claim block, or null.
@@ -55,15 +75,6 @@ export function parseClaimBlock(body) {
   return { claimed, from };
 }
 
-function parseClaimComment(comment, issue) {
-  if (
-    !comment ||
-    !authorizedClaimAuthor(issue, comment) ||
-    comment.updated_at !== comment.created_at
-  ) return null;
-  return parseClaimBlock(comment.body);
-}
-
 export function resolveIssueClaimDiagnostics(issue, comments = []) {
   let current = extractAgentSessionId(issue?.body);
   // When the current claim took effect: the Issue's creation for its
@@ -75,14 +86,9 @@ export function resolveIssueClaimDiagnostics(issue, comments = []) {
   const ordered = [...comments].sort((a, b) => Date.parse(a.created_at ?? "") - Date.parse(b.created_at ?? ""));
   for (const comment of ordered) {
     if (typeof comment?.body !== "string" || !comment.body.includes("agent-claim:")) continue;
-    if (!authorizedClaimAuthor(issue, comment)) {
-      const association = ["CONTRIBUTOR", "NONE", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN"].includes(comment.author_association)
-        ? comment.author_association : "OTHER";
-      count(`association=${association}`);
-      continue;
-    }
-    if (comment.updated_at !== comment.created_at) { count("edited"); continue; }
-    const claim = parseClaimComment(comment, issue);
+    const rejection = commentRejectionReason(issue, comment);
+    if (rejection) { count(rejection); continue; }
+    const claim = parseClaimBlock(comment.body);
     if (!claim) { count("format"); continue; }
     if (claim.from !== (current ?? "none")) { count("handoff_from"); continue; }
     current = claim.claimed;
