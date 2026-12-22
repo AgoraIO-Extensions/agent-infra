@@ -225,15 +225,17 @@ test("CI validates source events in one validation group per PR (#3935, #4934)",
   assert.equal(workflow.jobs["backend-tests"].name, "Backend integration tests");
 });
 
-test("repository meta tests build and run once on a hosted runner independently of image validation", () => {
+test("repository meta tests build and run once per shard on a hosted runner independently of image validation", () => {
   const metaRuns = Object.entries(workflow.jobs).flatMap(([id, job]) =>
-    (job.steps ?? []).filter((step) => step.run === "pnpm test:meta").map((step) => ({ id, step })),
+    (job.steps ?? []).filter((step) => step.run === "pnpm test:meta -- --test-shard=${{ matrix.shard }}/3").map((step) => ({ id, step })),
   );
   assert.equal(metaRuns.length, 1);
   const [{ id, step: metaTest }] = metaRuns;
   assert.notEqual(id, "ci_heavy", "meta tests and image validation need independent job timeouts");
   const meta = workflow.jobs[id];
   const heavy = workflow.jobs.ci_heavy;
+  assert.deepEqual(meta.strategy.matrix.shard, [1, 2, 3]);
+  assert.equal(metaTest.run, "pnpm test:meta -- --test-shard=${{ matrix.shard }}/3");
   for (const job of [meta, heavy]) {
     assert.deepEqual(job.needs, ["ci-exemption", "changes"]);
     assert.equal(job["runs-on"], "ubuntu-24.04");

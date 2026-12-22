@@ -146,7 +146,7 @@ test("the receiver verifies an archive that keeps progressing beyond the old att
       response.write(tar.subarray(offset, offset + chunkSize));
       offset += chunkSize;
       if (offset >= tar.length) response.end();
-    }, 400);
+    }, 650);
     response.on("close", () => clearInterval(chunks));
   });
 
