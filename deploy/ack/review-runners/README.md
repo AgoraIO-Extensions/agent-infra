@@ -116,6 +116,49 @@ Kubernetes API 实时查询指定 ImageCache，拒绝源、UID、ID、完整镜�
 只停止配置或删除 ImageCache 对象不会自动移除对应准入，发布时须核对旧绑定已删除。
 缓存回收由原受控运维入口处理。
 
+## 专用缓存逐代续期和恢复
+
+ImageCache 的有效期以 ACK 返回的 `status.expireDateTime` 为准。受控维护入口可以在正常维护周期内调用
+`renew.ts`，默认在任一组距离真实到期日 30 天时开始准备下一代。入口不安装 timer，也不读取 GitHub
+Issue、PR 内容或工作流身份。它只接受独立保存的维护输入，其中包含评审池名称、固定 runner 镜像摘要和
+当前 `job`、`action` 两组的 `name`、UID 与云侧 ID。
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "example-review",
+  "runnerImage": "registry.example.invalid/arc/runner@sha256:<digest>",
+  "caches": {
+    "job": { "name": "example-review-job-<generation>", "uid": "<uid>", "id": "imc-<id>" },
+    "action": { "name": "example-review-action-<generation>", "uid": "<uid>", "id": "imc-<id>" }
+  }
+}
+```
+
+入口使用确定性的 `<pool>-job-gN` 和 `<pool>-action-gN` 名称。每组只创建一次，云侧失败时最多使用一个
+`-retry1` generation；重入会回读已有对象，不会重复创建。两组都通过来源、owner、完整镜像集合、无
+pull secret、Ready、100% 和新的真实有效期检查后，才将两个引用写入可重装的 selection 文件。提交回调失败
+会保留 `committing` 状态，下一轮可以重做同一个提交。当前 selection 在提交前保持不变，在途评审不会被删除或
+重启。
+
+受控入口示例：
+
+```sh
+node deploy/ack/review-runners/renew.ts \
+  --action renew \
+  --input "$REVIEW_CACHE_MAINTENANCE_INPUT" \
+  --kubeconfig "$REVIEW_KUBECONFIG" \
+  --state "$REVIEW_CACHE_STATE" \
+  --selection-output "$REVIEW_CACHE_SELECTION" \
+  --output "$REVIEW_CACHE_RECEIPT"
+```
+
+`--action status` 只读当前两组并输出下一次续期时间，`--action recover` 在再次进入续期窗口后继续处理已保存的在途 generation。
+`current` 表示尚未进入窗口且没有替换，`preparing` 或 `ready` 表示下一代仍在受控准备，`switched` 表示
+selection 已提交。`blocked` 和 `failed` 只输出脱敏 reason 与下一次安全处理方式。任何一组来源变化、错组、
+非 Ready、有效期不足或目标占用都会停止换代并保持当前选择。可用 `--controlled-drill` 标记受控演练结果，
+现场验收必须单独记录，不把演练当作现场生效证据。
+
 ## 离线验证和现场交接
 
 使用固定归档运行合成测试。`review_hook_zip` 指向 v0.9.1 官方 `k8s-novolume` 发布 ZIP，
