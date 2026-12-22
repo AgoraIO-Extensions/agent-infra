@@ -398,6 +398,8 @@ function approvedSources(input: Request, files: ReturnType<typeof installationFi
 		const installation = record(JSON.parse(privateFile(".secrets/p3/material/installation.json")));
 		const clusterUid = lane.cluster?.kubeSystemUid;
 		assert(lane.namespace === previewNamespace("p3") && lane.release === "agent-infra" && lane.environment === "p3" &&
+			lane.previewCertificateBackup?.namespace === controlNamespace &&
+			lane.previewCertificateBackup?.name === input.slot + "-certificate-backup" &&
 			typeof clusterUid === "string" && uid.test(clusterUid) && installation.schemaVersion === 1 &&
 			installation.namespace === lane.namespace && installation.environment === "p3" && installation.installationId === input.installationId &&
 			(installation.namespaceUid === undefined || installation.namespaceUid === input.namespaceUid), "SESSION_ECI_SOURCE_TARGET_MISMATCH");

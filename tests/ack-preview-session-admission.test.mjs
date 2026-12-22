@@ -378,6 +378,7 @@ function installation(t, slot = "p2", scenario = {}) {
 				namespace: "agent-infra-preview-control",
 				name: slot + "-certificate-backup",
 			},
+			...scenario.lane,
 		}),
 		[`agent-infra/.secrets/${slot}/material/installation.json`]: () => ({
 			schemaVersion: 1,
@@ -1686,3 +1687,25 @@ test("p3 ECI refuses a different protected version before writing admission", (t
 	assert.throws(() => f.install());
 	assert.equal(f.state.writes.length, 0);
 });
+
+for (const [name, previewCertificateBackup] of [
+	["missing", undefined],
+	[
+		"other namespace",
+		{ namespace: "agent-infra-preview-p3", name: "p3-certificate-backup" },
+	],
+	[
+		"other slot",
+		{ namespace: "agent-infra-preview-control", name: "p2-certificate-backup" },
+	],
+]) {
+	test(
+		"p3 ECI rejects a certificate backup with " + name + " before planning",
+		(t) => {
+			const f = installation(t, "p3", { lane: { previewCertificateBackup } });
+			assert.throws(() => f.plan(), /SESSION_ECI_SOURCE_TARGET_MISMATCH/);
+			assert.equal(f.state.writes.length, 0);
+			assert.equal(fs.existsSync(join(f.out, "session-eci-plan.json")), false);
+		},
+	);
+}

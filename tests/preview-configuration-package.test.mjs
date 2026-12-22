@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -295,4 +305,113 @@ test("installer material and browser reads reject local configuration drift with
 	assert.throws(read);
 	selected = { ...value, files: { ...value.files, "values-p3.yaml": "eA==" } };
 	assert.throws(read);
+});
+
+test("p3 accepts deployment evidence by application SHA and rejects unknown paths or inline material", () => {
+	const value = base();
+	const data = Buffer.from("{}").toString("base64");
+	const prefix = ".secrets/p3/release-config/" + "c".repeat(40);
+	const parse = (extra) =>
+		parsePreviewConfigurationPackage({
+			...value,
+			files: { ...value.files, ...extra },
+		});
+	const additions = {
+		".secrets/p3/evidence.json": data,
+		".secrets/p3/networkpolicy-config.json": data,
+		".secrets/p3/config/api/deployment-identities.json": data,
+		".secrets/p3/config/worker/session-capacity.json": data,
+		"environments/p3/operator/paseo-stdio-candidate.json": data,
+		"environments/p3/browser-acceptance-site.json": data,
+		[prefix + "/api/template-validation-pi.json"]: data,
+		[prefix + "/worker/execution-capacity-profiles.json"]: data,
+	};
+	assert.doesNotThrow(() => parse(additions));
+	for (const path of [
+		".secrets/p3/unregistered.json",
+		".secrets/p3/config/api/unregistered.json",
+		"environments/p3/unregistered.txt",
+		"environments/p3/evidence.json",
+		prefix + "/worker/template-validation-pi.json",
+		".secrets/p3/config/api/browser-conformance-candidate.json",
+		".secrets/p3/same-material",
+	]) {
+		assert.throws(() => parse({ [path]: data }), path);
+	}
+	for (const manifest of [
+		{ items: {}, token: "unexpected" },
+		{ items: { oidc: { keys: {}, token: "unexpected" } } },
+		{ items: { oidc: { keys: { clientSecret: "unregistered" } } } },
+	])
+		assert.throws(() =>
+			parse({
+				".secrets/p3/secrets.json": Buffer.from(
+					JSON.stringify(manifest),
+				).toString("base64"),
+			}),
+		);
+});
+
+test("p3 provision checks the real owner-only inbox before contacting the cluster", (t) => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "preview-inbox-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const dir = join(home, ".local", "state", "agent-infra", "private", "inbox");
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const write = (d) => {
+		const path = join(d, "package.json");
+		writeFileSync(path, JSON.stringify(base()), { mode: 0o600 });
+		return path;
+	};
+	const file = write(dir);
+	const called = join(home, "called");
+	writeFileSync(
+		join(home, "kubectl"),
+		'#!/bin/sh\n: > "$HOME/called"\nexit 1\n',
+		{ mode: 0o700 },
+	);
+	const attempt = (home, path) => {
+		const res = spawnSync(
+			process.execPath,
+			[
+				"deploy/ack/preview-configuration-package.ts",
+				"provision",
+				"p3",
+				path,
+				"",
+				"7",
+			],
+			{
+				env: {
+					HOME: home,
+					PATH: home,
+					AGENT_INFRA_KUBECONFIG: join(home, "synthetic.config"),
+				},
+				encoding: "utf8",
+				timeout: 15000,
+			},
+		);
+		assert.equal(res.status, 1);
+		assert.equal(
+			res.stderr.trim(),
+			"PREVIEW_CONFIGURATION_PACKAGE_UNAVAILABLE",
+		);
+	};
+	chmodSync(dirname(dir), 0o775);
+	attempt(home, file);
+	assert.equal(existsSync(called), false);
+	chmodSync(dirname(dir), 0o700);
+	chmodSync(dir, 0o775);
+	attempt(home, file);
+	assert.equal(existsSync(called), false);
+	chmodSync(dir, 0o700);
+	attempt(home, file);
+	assert.equal(existsSync(called), true);
+	rmSync(called);
+	const other = join(home, "other");
+	mkdirSync(other, { mode: 0o700 });
+	const alt = write(other);
+	rmSync(dir, { recursive: true });
+	symlinkSync(other, dir, "dir");
+	attempt(home, alt);
+	assert.equal(existsSync(called), false);
 });

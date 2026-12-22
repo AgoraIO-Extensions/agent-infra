@@ -249,6 +249,7 @@ export function publisher(t, slot, command) {
 		const sha = originalCommit();
 		if (slot === "p3") {
 			const files = JSON.parse(gunzipSync(packInputs(dir, sha, "p3")));
+			delete files[".secrets/p3/same-material"];
 			for (const path of Object.keys(files))
 				if (
 					path.startsWith(".secrets/p3/material/") &&

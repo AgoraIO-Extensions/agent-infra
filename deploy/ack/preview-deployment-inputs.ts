@@ -24,6 +24,9 @@ import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import {
 	configurationVersionBytes,
+	configurationFiles,
+	roleFiles,
+	modelEvidenceFiles,
 	configurationArchiveBytes,
 	decodePreviewConfigurationPackage,
 	previewConfigurationBindingKey,
@@ -541,23 +544,6 @@ export function readPreviewRegistryBinding(slot: PreviewSlot, env: NodeJS.Proces
 	}
 }
 
-const configurationFiles = [
-	"deploy-access.yaml", "status-access.yaml", "template-preflight.json",
-	"browser-acceptance-site.json", "postgres-initialization.json", "operator/single-agent-template-release.json",
-	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
-];
-const roleFiles = [
-	"configuration.mjs", "oidc.json", "encryption-public.json", "session-capacity.json",
-	"session-reserves.json", "single-agent-release-reader.mjs", "skill-hub-api.mjs", "skill-hub-worker.mjs",
-	"skill-policy.mjs", "skill-scanner.mjs", "worker-network.mjs", "wecom-production.mjs",
-	"template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json",
-	"template-validation-pi.json", "execution-capacity-profiles.json", "file-signing-public.pem",
-	"file-runtime-grant-public.pem", "skill-signer-public.pem",
-];
-const modelEvidenceFiles = new Map([
-	["api", ["template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json", "template-validation-pi.json"]],
-	["worker", ["execution-capacity-profiles.json"]],
-]);
 const materialTarget = /^(?:material|config\/(?:api|worker))\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u;
 const identityPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 

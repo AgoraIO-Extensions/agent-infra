@@ -26,31 +26,40 @@ const maxFileBytes = 512 * 1024;
 const fixed = new Set(["values-p3.yaml", "values-generic-chart-p3.yaml"]);
 const directories = ["environments/p3/", ".secrets/p3/"];
 const textPath = /^[A-Za-z0-9.][A-Za-z0-9._/-]*$/u;
-const allowedEnvironmentFiles = new Set([
-	"lane.json", "certificate.json", "deploy-materials.json", "evidence.json", "networkpolicy-config.json",
-	"template-preflight.json", "browser-acceptance-site.json", "postgres-initialization.json", "deploy-access.yaml", "status-access.yaml",
-	"oidc-acceptance.json", "directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
-	"operator/preview-source-sampling.json", "operator/paseo-stdio-candidate.json", "operator/single-agent-template-release.json",
+export const configurationFiles = [
+	"deploy-access.yaml", "status-access.yaml", "template-preflight.json",
+	"browser-acceptance-site.json", "postgres-initialization.json", "operator/single-agent-template-release.json",
+	"directory-source/adapter.ts", "directory-source/package.json", "directory-source/source.ts",
+];
+export const roleFiles = [
+	"configuration.mjs", "oidc.json", "encryption-public.json", "session-capacity.json",
+	"session-reserves.json", "single-agent-release-reader.mjs", "skill-hub-api.mjs", "skill-hub-worker.mjs",
+	"skill-policy.mjs", "skill-scanner.mjs", "worker-network.mjs", "wecom-production.mjs",
+	"template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json",
+	"template-validation-pi.json", "execution-capacity-profiles.json", "file-signing-public.pem",
+	"file-runtime-grant-public.pem", "skill-signer-public.pem",
+];
+export const modelEvidenceFiles = new Map([
+	["api", ["template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json", "template-validation-pi.json"]],
+	["worker", ["execution-capacity-profiles.json"]],
 ]);
-const allowedRoleFiles = new Set([
-	"configuration.mjs", "oidc.json", "encryption-public.json", "session-capacity.json", "session-reserves.json",
-	"single-agent-release-reader.mjs", "skill-hub-api.mjs", "skill-hub-worker.mjs", "skill-policy.mjs", "skill-scanner.mjs",
-	"worker-network.mjs", "wecom-production.mjs", "template-validation-codex.json", "template-validation-claude.json",
-	"template-validation-opencode.json", "template-validation-pi.json", "execution-capacity-profiles.json", "file-signing-public.pem",
-	"file-runtime-grant-public.pem", "skill-signer-public.pem", "browser-conformance-candidate.json", "file-deployment.json",
+
+const allowedPaths = new Set([
+	...fixed,
+	...["lane.json", "certificate.json", "deploy-materials.json", "oidc-acceptance.json", "operator/preview-source-sampling.json",
+		"operator/paseo-stdio-candidate.json", ...configurationFiles].map(path => "environments/p3/" + path),
+	...["secrets.json", "material/installation.json", "evidence.json", "networkpolicy-config.json",
+		"config/api/deployment-identities.json", "config/api/file-deployment.json", "config/operations/configuration.json",
+		"config/worker/browser-conformance-candidate.json"].map(path => ".secrets/p3/" + path),
+	...["api", "worker"].flatMap(role => roleFiles.map(name => ".secrets/p3/config/" + role + "/" + name)),
 ]);
-function registeredConfigurationPath(path: string, sourceSha: string) {
-	if (fixed.has(path)) return true;
-	if (path === ".secrets/p3/secrets.json" || path === ".secrets/p3/material/installation.json") return true;
-	if (path.startsWith("environments/p3/") && allowedEnvironmentFiles.has(path.slice("environments/p3/".length))) return true;
-	for (const role of ["api", "worker"]) {
-		if (path.startsWith(`.secrets/p3/config/${role}/`) && allowedRoleFiles.has(path.slice(`.secrets/p3/config/${role}/`.length))) return true;
-		if (path.startsWith(`.secrets/p3/release-config/${sourceSha}/${role}/`)) {
-			const name = path.slice(`.secrets/p3/release-config/${sourceSha}/${role}/`.length);
-			return ["template-validation-codex.json", "template-validation-claude.json", "template-validation-opencode.json", "template-validation-pi.json", "execution-capacity-profiles.json"].includes(name);
-		}
-	}
-	return path === ".secrets/p3/config/operations/configuration.json";
+
+function registeredConfigurationPath(path: string) {
+	if (allowedPaths.has(path)) return true;
+	// A template evidence path uses the public application SHA. The package
+	// source identifies its configuration and can differ from that application.
+	const release = /^\.secrets\/p3\/release-config\/[a-f0-9]{40}\/(api|worker)\/([^/]+)$/u.exec(path);
+	return !!release && modelEvidenceFiles.get(release[1])?.includes(release[2]);
 }
 
 type PackageFiles = Record<string, string>;
@@ -138,13 +147,20 @@ export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigu
 		parsed.namespace === previewNamespace("p3") && typeof parsed.installationId === "string" && uuid.test(parsed.installationId) &&
 		(parsed.namespaceUid === undefined || typeof parsed.namespaceUid === "string" && uuid.test(parsed.namespaceUid)));
 	assertPackageFiles(parsed.files);
-	for (const path of Object.keys(parsed.files)) assert(registeredConfigurationPath(path, parsed.sourceSha));
+	for (const path of Object.keys(parsed.files)) assert(registeredConfigurationPath(path));
 	for (const path of ["values-p3.yaml", "values-generic-chart-p3.yaml", "environments/p3/lane.json", ".secrets/p3/secrets.json", ".secrets/p3/material/installation.json"])
 		assert(Object.hasOwn(parsed.files, path));
 	const lane = JSON.parse(base64(parsed.files["environments/p3/lane.json"]).toString("utf8"));
 	const identity = JSON.parse(base64(parsed.files[".secrets/p3/material/installation.json"]).toString("utf8"));
 	const manifest = JSON.parse(base64(parsed.files[".secrets/p3/secrets.json"]).toString("utf8"));
 	assert(object(manifest) && Object.keys(manifest).every(key => key === "items") && object(manifest.items));
+	for (const item of Object.values(manifest.items)) {
+		assert(object(item) && Object.keys(item).every(key => key === "type" || key === "keys") &&
+			(item.type === undefined || typeof item.type === "string") && object(item.keys));
+		for (const path of Object.values(item.keys))
+			assert(typeof path === "string" && /^material\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(path) &&
+				path !== "material/installation.json");
+	}
 	assert(lane?.environment === "p3" && lane.namespace === parsed.namespace && lane.release === "agent-infra" &&
 		identity?.schemaVersion === 1 && identity.environment === "p3" && identity.namespace === parsed.namespace &&
 		identity.installationId === parsed.installationId && (identity.namespaceUid === parsed.namespaceUid ||
@@ -256,10 +272,13 @@ export function packageFilesFromDirectory(root: string, value: { slot?: unknown;
 }
 
 function protectedPath(path: string) {
-	const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
-	const directory = lstatSync(inbox);
-	assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0);
-	assert(isAbsolute(path) && path.startsWith(inbox + "/") && dirname(path) === inbox && realpathSync(path) === path);
+	const inbox = join(realpathSync(homedir()), ".local/state/agent-infra/private/inbox");
+	assert(realpathSync(inbox) === inbox);
+	for (const parent of [dirname(inbox), inbox]) {
+		const directory = lstatSync(parent);
+		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0);
+	}
+	assert(isAbsolute(path) && dirname(path) === inbox && realpathSync(path) === path);
 	const stat = lstatSync(path);
 	assert(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0 && stat.size <= maxPackageBytes);
 }
