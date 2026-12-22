@@ -8,8 +8,8 @@ description: "手动推进 GitHub Issue 或地图。用户要求 /deliver #N、�
 ## 本轮如何继续
 
 先确认用户授权、指定的 Issue、AC、环境和暂停项。`/deliver #N 只列计划` 只读执行第 1、2 步并报告。
-续办时从第 1 步回读当前事实，保留原分工、延期和实际等待。旧巡检和 Daily 验收保持停用，
-不因缺少调度、收到转述或任务空闲而启动它们或接管工作。
+续办时从第 1 步回读当前事实，保留原分工、延期和实际等待。旧巡检和 Daily 验收按
+[工作流 §6](../../../docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)保持停用，不因缺少调度、收到转述或任务空闲而接管工作。
 
 ## 1. 身份与入口
 
@@ -38,7 +38,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
 
 ## 3. 接手
 
-1. 交付协调按[工作流 §5.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)核对 GitHub 有效认领，
+1. 按[工作流 §5.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)核对 GitHub 有效认领，
    与 `node scripts/dev-agents/state.mjs owner <N>` 比对。不一致时先查明原因，空闲或租约到期本身不授权接管。
 2. 只在已获授权且确需交接时，在 Issue 评论写明在途工作、下一步和 §5.3 交接块。
    回读生效后用 `node scripts/dev-agents/state.mjs own <N> --session <ID>` 同步本地负责关系，核实两处一致。
@@ -47,7 +47,7 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
 
 ## 4. 推进
 
-交付协调为开发、评审、发布、验收分别开独立的 Orca 会话，完成即关。
+开发、评审、发布、验收分别开独立的 Orca 会话，完成即关。交付协调只管开发和评审。上线负责人协调发布、部署问题和部署后验收。
 只经 GitHub 的 Issue、PR、评审和运行结果交接。评审和验收各用与实现不同的模型，都不读开发会话。
 派单前按[交付方式](../../../AGENTS.md#交付方式)核对当前适用的资源门槛和两机读数，保留在途安排。
 远程只在自己的 worktree 提交，交回分支、worktree 和完整 SHA，推送和 GitHub 操作在本机完成。
@@ -58,10 +58,13 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
   已有共享等待记录的，由原负责会话按[开发 Harness](../../../docs/agents/development-harness.md#共享-pr-等待)确认处理结果。
 - 按 [PR 模板](../../../.github/PULL_REQUEST_TEMPLATE.md) 核对主 Issue、来源、AC 和验证证据，部分交付用 `Refs`。
   认领与[原生门禁](../../../docs/architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)冲突时，保留已验证的提交并交回限制，不借用会话 ID。
-- 每个 PR 单开 `review-<PR>`。Codex 实现交 Kiro 评审，Kiro 实现交 Codex 评审。
+- 交付协调把每个 PR 派给「独立评审」bot，用一个新聊天，给出 PR 链接和完整 head。复审沿用该 PR 的聊天。
+  评审智能体与实现不同。bot 当前用 Kiro，实现用 Kiro 时改开 Codex 评审会话。
   评审会话按[工作流 §7.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review)处理讨论，
   按 [§9](../../../docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)独立评审和合入。
-- 获部署授权后每次开 Codex 会话 `release-<tag>`，指定目标与版本。部署后另开 `accept-<tag>`，默认用 Kiro，指定现场 AC 和环境，
+- 上线负责人按授权为每次部署开 Codex 会话 `release-<tag>`，指定目标与版本。部署问题按
+  [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)处理，需要开发修复时开 Issue 交给交付协调。
+  部署成功后由上线负责人另开 `accept-<tag>`，默认用 Kiro，指定现场 AC 和环境，
   按[工作流 §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)记录证据。
   分开报告合入、部署和现场结果。
 

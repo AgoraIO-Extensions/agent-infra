@@ -30,21 +30,19 @@
 
 **环境适配代码** 是对接某个部署环境专有外部系统或账号的少量代码，例如员工目录源，以及 API 与 Worker 的环境配置模块。它随环境数据保存在**部署仓库**。
 
-**主会话** 是由人发起、负责推进 Issue 或地图的 Codex 会话，按 [deliver](.agents/skills/deliver/SKILL.md) 派出实现、评审、发布和验收 Agent。工作会话不称为 lane；lane 只指部署环境，例如生产 lane、预览 lane。
+**主会话** 是获授权推进 Issue 或地图的会话。任务分工见 [AGENTS.md「交付方式」](AGENTS.md#交付方式)。lane 只指生产、预览等部署环境。
 
 **地图** 是带 `wayfinder:map` 标签、子项为 GitHub sub-issue 的 Issue。子项分为**决策票**（正文没有 `AC-N`，解决一个待定问题）和**交付票**（正文有 `AC-N`，交付并验收一项改动）。
 
 **负责会话** 是按认领规则当前负责某个 Issue 的**主会话**。一个 Issue 同一时间只有一个负责会话。
 
-**接替会话** 是巡检为仍负责未关闭 Issue 的会话开出的**主会话**，沿用原会话的 goal。
-原会话归档、找不到，或 Codex **租约**到期且有超过 2 小时未读通知时可进入等待及复查。封禁只提示用户。
-触发与交接见[工作流 Spec §6](docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)。
+**接替会话** 是获授权接手原会话工作的会话。认领与交接见[工作流 Spec §5.3](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)。
 
-**租约** 是**负责会话**仍在推进的凭据：主会话的每个 hook 事件都续约，2 小时没有续约即为 idle。排进队列的消息不续约，接手条件见 [deliver 第 2 步](.agents/skills/deliver/SKILL.md#2-计算-frontier)。
+**租约** 记录**负责会话**的活动。主会话的每个 hook 事件都续约，2 小时没有续约即为 idle。排进队列的消息不续约，接手条件见 [deliver 第 3 步](.agents/skills/deliver/SKILL.md#3-接手)。
 
-**Daily 验收会话** 是由人发起、专门执行 Field Acceptance 的**主会话**。它按 [Daily 流程](.agents/skills/deliver/DAILY.md) 处理当日生产候选和已关闭 Issue 上待验的**现场 AC**。
+**Daily 验收会话** 是旧 [Daily 流程](.agents/skills/deliver/DAILY.md)中定时执行 Field Acceptance 的会话。当前验收分工见[工作流 Spec §10.2](docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
 
-**巡检** 是在本机定时运行的检查：读取 PR、**卡点**、部署目标和全局状况，把发现通知给**负责会话**或人，并在卡点解除后唤醒等待它的会话。它不派单，也不写入环境。
+**巡检** 是旧流程中检查 PR、**卡点**与部署状态并通知**负责会话**的定时任务。停用范围见[工作流 Spec §6](docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)。
 
 **卡点** 是让一个或多个 Issue 无法继续推进的单个原因，由一个**等待条件**和等待它的 Issue 组成。不称为 blocker 记录或阻塞项。
 

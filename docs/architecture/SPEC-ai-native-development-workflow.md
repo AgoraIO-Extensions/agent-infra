@@ -17,7 +17,7 @@ Agent Runtime 或 Connection 的运行职责。
   Blocker Reconciler 和 Workflow Outcome 通知/自动重开 Issue 链路均退役。
 - 本地验证、受控 fixture 与真实外部验收分别记录；未执行、失败或跳过不能描述为完成。
 
-交付协调按 [AGENTS.md 的职责划分](../../AGENTS.md#交付方式) 开独立的 Orca 会话。
+交付协调和上线负责人按 [AGENTS.md 的职责划分](../../AGENTS.md#交付方式) 安排独立的 Orca 会话。
 项目范围和决定记在 Issue，手动推进见 [deliver](../../.agents/skills/deliver/SKILL.md)。
 
 ### 2.1 五项交付规则
@@ -33,6 +33,7 @@ Agent Runtime 或 Connection 的运行职责。
 4. **首次送审**。涉及状态、并发、跨日、中断或恢复的改动，首次送审前集中验证正常、并发、跨日、中断、
    缺损或乱序、结果未知、恢复后继续这些场景。同类问题成组修复后一次交回。
 5. **提交与 CI**。同一轮修复先在本地验证，再合成一次 push，避免中间版本反复触发 CI。最终 head 仍跑全量 CI。
+   具体作业由 [CI](../../.github/workflows/ci.yml) 按变更路径选择，按 [§7.2](#72-基础-gate) 区分执行、跳过和豁免。
    本地验证范围见 [AGENTS.md](../../AGENTS.md#本地验证)。
 
 ## 3. 需求与文档依据
@@ -112,14 +113,11 @@ required、skipped 和 reason；跳过不等于通过。开发、重试和修复
 GitHub 不自动生成 Patch、维护 checkpoint 或推送修复。
 
 本仓库不适用要求后台 implementer/merger subagent、无人值守修复或自动合并的通用开发 skill。
-经用户授权的交付由交付协调按 [AGENTS.md](../../AGENTS.md#交付方式) 分派，独立评审会话按
-[§9](#9-合并) 执行原生合入。交付协调的定时检查不授权接替已有会话。
-
-以下接替条件仅适用于用户另行启用的旧巡检。用户执行 `/deliver setup` 登记的巡检 heartbeat 可为仍负责未关闭 Issue 的主会话开出接替会话，视同由人发起。
-适用条件为原会话已归档或找不到（#5175），或者 Codex 主会话租约已过期且有超过 2 小时未读的通知（#5317）。
-巡检先等待 30 分钟，重新核对有效认领与本地负责关系，开会话前再次复查。接替会话沿用原 goal，按
-[§5.3](#53-issue-认领与交接) 认领原会话负责的 Issue。封禁只提示用户（#5226）。执行细节见
-[开发 Harness](../agents/development-harness.md#codex-hooks)。其他例外须取得负责人确认，一次性例外写在对应 Issue 正文的
+经用户授权的交付按 [AGENTS.md](../../AGENTS.md#交付方式) 分派，独立评审会话按
+[§9](#9-合并) 执行原生合入。旧巡检和 Daily 验收定时任务按
+[#6017](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017) 保持停用。交付协调的定时检查不授权接替已有会话。
+确需交接时先核实授权，再按 [§5.3](#53-issue-认领与交接) 变更认领。
+一次性例外须取得负责人确认，写在对应 Issue 正文的
 「已定 / 不做」，不写进本 Spec；skill 的默认行为不能改变本仓库的 Issue → 实现与验证 → PR 流程。
 
 ## 7. Pull Request
@@ -351,8 +349,8 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 交付物本身是现场操作的 Issue 在操作完成并取证后关闭，不用该标签；它与为下游取证保持开放的验收 Issue（[§5.4](#54-依赖)）统称
 未关闭的现场 Issue，由负责会话派验收 Agent 验证。现场 AC 写在交付该能力的 Issue 中，不新建只做现场验收的 Issue。
 
-部署后由交付协调按 [AGENTS.md](../../AGENTS.md#交付方式) 开独立验收会话。已关闭 Issue 只验带 `acceptance:pending` 的项。
-旧 [Daily 验收](../../.agents/skills/deliver/DAILY.md) 停用期间不依赖它派单。
+部署成功后由上线负责人按 [AGENTS.md](../../AGENTS.md#交付方式) 开独立验收会话。已关闭 Issue 只验带 `acceptance:pending` 的项。
+旧 [Daily 验收](../../.agents/skills/deliver/DAILY.md)的停用范围见 [§6](#6-本地实现与验证)。
 确认 AC 所需的提交已部署到要求的环境再验证。通过的勾选并附证据。失败的标为「失败，转 #<新 Issue>」，
 新 Issue 链接原 Issue、部署版本和失败证据，安全类失败为 `priority:P0`，原 Issue 不重开，回滚按[失败处理](#8-失败处理)决定。
 环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与的步骤按 Daily 的[汇总规则](../../.agents/skills/deliver/DAILY.md#验收轮)只提醒新出现的事项，不登记为卡点。

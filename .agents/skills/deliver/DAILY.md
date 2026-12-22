@@ -1,8 +1,8 @@
 # Daily 验收
 
-**Daily 验收会话**每天执行 Field Acceptance，规则见
+旧 Daily 验收定时任务已按[工作流 §6](../../../docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)停用。
+下文保留旧设置供核对，不恢复定时任务。部署后的验收分工与仍适用的汇总规则见
 [工作流 Spec §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)。
-它是主会话，按 [SKILL.md](SKILL.md) 的身份规则派 Agent，只处理带 `acceptance:pending` 的已关闭 Issue，不认领其他 Issue。
 
 ## 设置
 
