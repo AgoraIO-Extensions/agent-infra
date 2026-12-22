@@ -32,9 +32,13 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
 - 已关闭项记录关闭原因。未关闭的原生依赖和子项先行。没有 AC 的决策票交 wayfinder，子项全部关闭的地图转第 7 步。
   对其余票核对[分诊标签](../../../docs/agents/triage-labels.md)、负责关系和可执行动作。
   `needs-triage` 先补齐契约。保留 `session-owned`、已有人推进和明确暂停的工作，`ready-for-agent` 本身不授权派单。
-- 仅将已获授权、依赖满足且有可执行动作的交付票列入 frontier，按 milestone、优先级排序。
-  列明本轮范围、在途 PR、下一步和仍在等待的条件。
-  并行安排按[交付方式](../../../AGENTS.md#交付方式)和对应 Issue 的决定执行。
+- 仅将已获授权、依赖满足且有可执行动作的交付票列入 frontier。全仓调度单元的排序与活跃任务避让见
+  [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)指向的「推进哪些 Issue」。
+- 地图内先按 milestone 排序，`M1 - …` 先于 `Post-M1 (deferred)`，无 milestone 的最后。
+  同一 milestone 内依次排 `priority:P0`、`P1`、`P2`。全仓单元同优先级时也用上述 milestone 顺序。
+- 按顺序分批。用子项 Scope 的文件、目录和部署资源核对范围，已有 PR 时加看 `gh pr diff <PR> --name-only`。
+  默认将范围不重叠的子项放入同一批，范围不明的单独成批。已明确并行的按[交付方式](../../../AGENTS.md#交付方式)和对应 Issue 的决定执行。
+  列明本轮首批、在途 PR、下一步和仍在等待的条件。
 
 ## 3. 接手
 
