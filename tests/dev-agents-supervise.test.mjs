@@ -24,6 +24,14 @@ import { supervise } from "../scripts/dev-agents/supervise.mjs";
 const now = Date.parse("2026-12-22T15:00:00Z");
 const hour = 3_600_000;
 const remote = "10.90.0.129";
+// Only the coordinator probes hosts. A readable fixture keeps a queued
+// proposal from looking like a successful handoff in the shared-round tests.
+const sysctl = "{ 1 2 3 }\n8\n8589934592\ntotal = 0M used = 0M free = 0M\n";
+const vmStat = `Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free: 500000.
+Pages purgeable: 10000.
+File-backed pages: 200000.
+`;
 const repository = {
 	id: 13,
 	full_name: "AgoraIO-Extensions/agent-infra",
@@ -91,8 +99,10 @@ function fixture(t) {
 	};
 	function run(bin, args, input) {
 		data.calls.push([bin, ...args]);
-		if (bin === "sysctl" || (bin === "ssh" && args.includes("sysctl")))
-			return "{ 1 2 3 }";
+		if (bin === "sysctl") return sysctl;
+		if (bin === "vm_stat") return vmStat;
+		if (bin === "ssh" && args.at(-1).startsWith("sysctl "))
+			return sysctl + vmStat;
 		if (bin === "ssh") return data.ssh(args, input);
 		if (bin === "git" && args[0] === "worktree") return data.git;
 		if (bin === "git" && args[0] === "log")
@@ -580,8 +590,20 @@ test("129 reads only the bound agent-infra Codex rollout over read-only SSH", (t
 	assert.equal(hits[0].compactions, 3);
 	assert.equal(hits[0].contextPercent, 93);
 	assert.deepEqual(
-		f.calls.filter((c) => c[0] === "ssh").map((c) => c.slice(1, 6)),
-		[["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", remote]],
+		f.calls.filter((c) => c[0] === "ssh").map((c) => c.slice(1, 10)),
+		[
+			[
+				"-o",
+				"BatchMode=yes",
+				"-o",
+				"ConnectTimeout=10",
+				"-o",
+				"StrictHostKeyChecking=yes",
+				"-o",
+				"UpdateHostKeys=no",
+				remote,
+			],
+		],
 	);
 	assert.equal(
 		f.calls.filter((c) => c[2] === "read" && c.includes(remote)).length,
@@ -812,6 +834,7 @@ test("either first reader shares each GitHub object once without consuming the c
 		const before = first === "coordinate" ? coordinateCheck(f) : f.scan();
 		const after = first === "coordinate" ? f.scan() : coordinateCheck(f);
 		const found = first === "coordinate" ? after : before;
+		assert.deepEqual((first === "coordinate" ? before : after).held, []);
 		assert.deepEqual(
 			found.hits.map((h) => h.signal),
 			["loop"],
@@ -860,10 +883,11 @@ test("concurrent coordinator and supervisor processes share one read across midn
 	const install = (name, body) =>
 		writeFileSync(join(f.home, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
 	install("git", `printf '%s' '${f.git}'`);
-	install("sysctl", "printf '{ 1 2 3 }'");
+	install("sysctl", `printf '%s' '${sysctl}'`);
+	install("vm_stat", `printf '%s' '${vmStat}'`);
 	install(
 		"ssh",
-		'if [ "$6" = sysctl ]; then printf "{ 1 2 3 }"; else exit 2; fi',
+		`case "$*" in *"sysctl -n vm.loadavg"*) printf '%s' '${sysctl + vmStat}' ;; *) exit 2 ;; esac`,
 	);
 	install(
 		"gh",
@@ -912,9 +936,10 @@ esac`,
 		cli("coordinate-check"),
 		cli("supervise"),
 	]);
+	assert.deepEqual(plan.held, []);
 	assert.deepEqual(
-		plan.sessions.map((s) => s.workspace),
-		["dev-6021"],
+		plan.sessions.map((s) => [s.workspace, s.placement]),
+		[["dev-6021", remote]],
 	);
 	assert.deepEqual(
 		report.hits.map((h) => h.signal),
@@ -943,9 +968,11 @@ test("an interrupted findings write preserves the round and never advances or re
 	]);
 	assert.equal(existsSync(f.state), false);
 	rmSync(temp, { recursive: true });
+	const plan = coordinateCheck(f);
+	assert.deepEqual(plan.held, []);
 	assert.deepEqual(
-		coordinateCheck(f).sessions.map((s) => s.workspace),
-		["dev-6021"],
+		plan.sessions.map((s) => [s.workspace, s.placement]),
+		[["dev-6021", remote]],
 	);
 	assert.equal(f.scan().hits[0].signal, "loop");
 	assert.equal(f.scan(), null);
