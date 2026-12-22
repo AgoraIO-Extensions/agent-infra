@@ -23,11 +23,11 @@ import {
 	readPlatformSessionAdmissionV1,
 	renderedWorkloadPlacementV1,
 } from "../deploy/ack/networkpolicy-enforcement.mjs";
+import { encodePreviewConfigurationPackage } from "../deploy/ack/preview-configuration-package.ts";
 import {
 	main,
 	renderSessionAdmission,
 } from "../deploy/ack/preview-session-admission.ts";
-import { encodePreviewConfigurationPackage } from "../deploy/ack/preview-configuration-package.ts";
 
 const approved = {
 	agentWorkloadScheduling: {
@@ -387,16 +387,32 @@ function installation(t, slot = "p2", scenario = {}) {
 			state.certificate ?? {},
 	};
 	if (slot === "p3") {
-		const packagePath = join(work, ".local/state/agent-infra/private/inbox/p3-configuration-package.json");
+		const packagePath = join(
+			work,
+			".local/state/agent-infra/private/inbox/p3-configuration-package.json",
+		);
 		const packageValue = {
-			schemaVersion: 1, slot: "p3", version: randomUUID(), sourceSha: request.privateSha,
-			namespace, installationId: request.installationId,
-			files: Object.fromEntries(Object.entries(files).map(([path, read]) => [path.replace(/^agent-infra\//u, ""), Buffer.from(JSON.stringify(read())).toString("base64")])),
+			schemaVersion: 1,
+			slot: "p3",
+			version: randomUUID(),
+			sourceSha: request.privateSha,
+			namespace,
+			installationId: request.installationId,
+			files: Object.fromEntries(
+				Object.entries(files).map(([path, read]) => [
+					path.replace(/^agent-infra\//u, ""),
+					Buffer.from(JSON.stringify(read())).toString("base64"),
+				]),
+			),
 		};
 		writeFileSync(packagePath, JSON.stringify(packageValue), { mode: 0o600 });
 		env.AGENT_INFRA_PREVIEW_CONFIGURATION_PACKAGE = packagePath;
 		request.configurationVersion = packageValue.version;
-		writeFileSync(approval, JSON.stringify({ ...request, ...scenario.approval }), { mode: 0o600 });
+		writeFileSync(
+			approval,
+			JSON.stringify({ ...request, ...scenario.approval }),
+			{ mode: 0o600 },
+		);
 	}
 	function run(program, args, input) {
 		if (program === "helm") return helm(args);
