@@ -1598,6 +1598,7 @@ test("pilot uses the existing production Environment, identity and write queue f
     workflow => { workflow.on.push = {branches: ["main"]}; },
     workflow => { workflow.on.workflow_dispatch.inputs.sha = {type: "string"}; },
     workflow => { workflow.on.workflow_dispatch.inputs.tag.required = false; },
+    workflow => { workflow.jobs.deploy.if = workflow.jobs.deploy.if.split(" && github.workflow_ref")[0]; },
     workflow => { workflow.jobs.deploy.if = "github.ref == 'refs/heads/main'"; },
     workflow => { workflow.jobs.deploy.if = "github.ref_protected"; },
     workflow => { workflow.jobs.deploy.environment = "pilot"; },

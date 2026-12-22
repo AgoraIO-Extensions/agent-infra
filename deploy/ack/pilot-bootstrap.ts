@@ -7,7 +7,6 @@ import type { PilotRelease } from "./pilot-release.ts";
 import { previewInputRepositoryHost } from "./preview-input-guards.ts";
 import { productionEvaluationReference, readProductionEvaluationInput } from "./production-evaluation-input.ts";
 import { productionDeployServiceAccount } from "./production-receiver-permissions.ts";
-import { deriveImageBindings, releaseImageDigests } from "./release-image-bindings.ts";
 
 export const namespace = "agent-infra";
 const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
@@ -75,20 +74,9 @@ export function preparePilot(chart: string, release: PilotRelease, kubectl: Kube
 		metadata.labels?.["agent-infra.agora.io/environment"] === "prod" &&
 		metadata.labels["agent-infra.agora.io/bootstrap-id"] === installationId, "PILOT_NAMESPACE_INVALID");
 	const context = { sourceCommit: release.source.sha, clusterUid, namespace, namespaceUid, installationId };
-	const { templates } = json(join(chart, "environments/prod/template-preflight.json"));
-	const codex = templates.codex;
-	assert(Object.keys(templates).length === 1 && codex?.modelId && codex.configurationRevision, "PILOT_CODEX_ONLY");
+	const { codex } = json(join(chart, "environments/prod/template-preflight.json")).templates;
+	assert(codex?.modelId && codex.configurationRevision, "PILOT_CODEX_ONLY");
 	const reference = productionEvaluationReference(json(join(secrets, "secrets.json")));
 	const evaluationRuntime = reference && readProductionEvaluationInput(reference, kubectl).runtime;
-
-	// Bind the reviewed prod configuration to this publication in the temporary
-	// checkout, without consulting the historical baseline or release archives.
-	const file = join(secrets, "image-bindings.json");
-	const pins = deriveImageBindings(readFileSync(file), releaseImageDigests(release.manifests));
-	const registry = prefix.split("/")[0]!;
-	writeFileSync(file, JSON.stringify({
-		...JSON.parse(pins.bytes.toString("utf8")),
-		registry: { endpoint: "https://" + registry, imageReferencePrefix: registry },
-	}), { mode: 0o600 });
 	return { context, prefix, codex, evaluationRuntime };
 }

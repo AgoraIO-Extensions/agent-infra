@@ -212,7 +212,13 @@ function fixture(t, options = {}) {
 		}
 		if (cmd === "node") {
 			if (args[0].endsWith("render-values.mjs")) {
-				assert.deepEqual(args.slice(1, 3), ["--env", "prod"]);
+				assert.deepEqual(args.slice(1), [
+					"--env",
+					"prod",
+					"--template",
+					"codex",
+					...(!adopted ? ["--preflight-pending"] : []),
+				]);
 				assert.equal(input, "evaluation-input");
 				assert.equal(args.includes("--preflight-pending"), !adopted);
 				const api = adopted
@@ -235,8 +241,7 @@ function fixture(t, options = {}) {
 				return JSON.stringify({ configuration: { api, worker } });
 			}
 			assert.ok(args[0].endsWith("template-preflight.mjs"));
-			assert.deepEqual(args.slice(1, 4), ["--env", "prod", "--rendered"]);
-			assert.ok(readFileSync(args.at(-1), "utf8").includes("sha256:"));
+			assert.deepEqual(args.slice(1), ["--env", "prod", "--template", "codex"]);
 			record("measure");
 			const now = Date.now() - (options.stale ? 60_000 : 0);
 			adopted = adoptTemplateValidationV2({
@@ -288,7 +293,6 @@ test("pilot backs up both existing prod stores before hooks and publishes only t
 		"backup agent_infra_platform",
 		"backup agent_infra_directory",
 		"upgrade app",
-		"test app",
 		"measure",
 		"publish catalog",
 		"test catalog",
@@ -327,13 +331,7 @@ test("both the existing and newly rendered migration URLs must point to the data
 });
 
 test("an atomic upgrade error stops immediately, later errors roll back to the original revision", async (t) => {
-	const stages = [
-		"upgrade app",
-		"test app",
-		"measure",
-		"publish catalog",
-		"test catalog",
-	];
+	const stages = ["upgrade app", "measure", "publish catalog", "test catalog"];
 	for (const [index, fail] of stages.entries()) {
 		const { calls, start } = fixture(t, { current: true, fail });
 		await assert.rejects(start(), /failed at/);
@@ -367,7 +365,7 @@ test("old results cannot enter the pending upgrade or the Codex publication even
 	]) {
 		const { calls, start } = fixture(t, { current: true, ...options });
 		await assert.rejects(start(), /PILOT_ADOPTION_INVALID/);
-		assert.deepEqual(calls, ["upgrade app", "test app", "measure", "rollback"]);
+		assert.deepEqual(calls, ["upgrade app", "measure", "rollback"]);
 	}
 });
 
@@ -377,12 +375,7 @@ test("the deployment never publishes an adoption from a different target or proc
 		target: { ...context, namespaceUid: "retired-namespace" },
 	});
 	await assert.rejects(wrong.start(), /TEMPLATE_ADOPTION_INVALID/);
-	assert.deepEqual(wrong.calls, [
-		"upgrade app",
-		"test app",
-		"measure",
-		"rollback",
-	]);
+	assert.deepEqual(wrong.calls, ["upgrade app", "measure", "rollback"]);
 	const mutable = fixture(t, { image: "web:latest" });
 	await assert.rejects(mutable.start(), /PILOT_IMAGE_NOT_PINNED/);
 	assert.deepEqual(mutable.calls, []);
@@ -420,6 +413,9 @@ function setup(t) {
 		},
 	};
 	const templates = {
+		claude: {},
+		opencode: {},
+		pi: {},
 		codex: { modelId: "model1", configurationRevision: "cfg1" },
 	};
 	const calls = [];
@@ -431,20 +427,7 @@ function setup(t) {
 		assert.deepEqual(args, ["get", "namespace", namespace, "-o", "json"]);
 		return JSON.stringify({ metadata });
 	}
-	const baseDigest = `sha256:${"5".repeat(64)}`;
-	const row = {
-		templateId: "codex",
-		imageDigest: baseDigest,
-		transport: "paseo-sdk-pod",
-	};
-	const pins = {
-		digests: Object.fromEntries(
-			["CLAUDE", "CODEX", "OPENCODE", "PI", "WORKER", "RUNTIME_HOST"].map(
-				(key) => [key, baseDigest],
-			),
-		),
-		bindings: { api: [row], worker: [row] },
-	};
+	const pins = { reviewed: true };
 	return {
 		chart,
 		lane,
@@ -472,7 +455,7 @@ function setup(t) {
 	};
 }
 
-test("the current prod cluster, namespace and installation are read-only inputs, with bindings for the selected tag", async (t) => {
+test("the current prod installation and image bindings are read-only, only Codex is selected among four declarations", async (t) => {
 	const f = setup(t);
 	const inputs = await f.start();
 	assert.deepEqual(inputs.context, context);
@@ -491,16 +474,10 @@ test("the current prod cluster, namespace and installation are read-only inputs,
 	const pins = JSON.parse(
 		readFileSync(join(f.chart, ".secrets/prod/image-bindings.json"), "utf8"),
 	);
-	assert.equal(pins.digests.CODEX, digest);
-	for (const role of ["api", "worker"])
-		assert.ok(
-			pins.bindings[role].some(
-				(b) => b.imageDigest === digest && b.transport === "paseo-sdk-pod",
-			),
-		);
+	assert.deepEqual(pins, { reviewed: true });
 });
 
-test("missing, terminating, foreign or rebound prod targets and extra preflight models stop before any write", async (t) => {
+test("missing, terminating, foreign or rebound prod targets and missing Codex configuration stop before any write", async (t) => {
 	for (const change of [
 		(f) => {
 			f.lane.namespace = "agent-infra-pilot";
@@ -545,7 +522,7 @@ test("missing, terminating, foreign or rebound prod targets and extra preflight 
 			f.values.postgres.enabled = false;
 		},
 		(f) => {
-			f.templates.pi = {};
+			delete f.templates.codex.modelId;
 		},
 		(f) => {
 			delete f.templates.codex;

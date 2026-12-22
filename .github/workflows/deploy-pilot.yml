@@ -20,7 +20,8 @@ jobs:
     if: >-
       github.repository == 'AgoraIO-Extensions/agent-infra' &&
       github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' && github.ref_protected
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-pilot.yml@refs/heads/main'
     runs-on: agent-infra-deploy
     environment: production
     timeout-minutes: 120
@@ -58,10 +59,10 @@ jobs:
         env:
           pnpm_config_registry: https://registry.npmmirror.com
         run: |
-          pnpm install --frozen-lockfile --ignore-scripts --filter agent-infra
-          cd app
-          pnpm install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...
-          pnpm --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build
+          for root in . app; do
+            pnpm -C "$root" install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...
+            pnpm -C "$root" --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build
+          done
 
       - name: Deploy digest-pinned images and publish Codex
         env:

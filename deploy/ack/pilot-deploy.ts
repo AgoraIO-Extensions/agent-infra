@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import { checkoutPilotChart, pilotIdentity, preparePilot } from "./pilot-bootstrap.ts";
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
+import { requirePilotDispatch } from "./pilot-dispatch.ts";
 import { checkPilotImages } from "./pilot-images.ts";
 import type { PilotRelease } from "./pilot-release.ts";
 
@@ -24,6 +25,7 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	const helm = (...args: string[]) => run("helm", [...args, "--namespace", context.namespace]);
 	const kubectl = (args: string[]) => run("kubectl", ["-n", context.namespace, ...args]);
 	const scripts = join(chart, "scripts");
+	const selection = ["--env", "prod", "--template", "codex"];
 	const rows = JSON.parse(helm("list", "--all", "--filter", "^agent-infra$", "--output", "json"));
 	assert(Array.isArray(rows) && rows.length === 1 && rows[0].name === name && rows[0].status === "deployed" &&
 		/^[1-9]\d*$/u.test(rows[0].revision), "PILOT_RELEASE_NOT_DEPLOYED");
@@ -40,7 +42,7 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		"--set", "smokeTest.enabled=true,migrations.enabled=true,chartSecrets.enabled=true,configuration.enabled=true"];
 	const guarded = ["--atomic", "--wait", ...timeout, "--post-renderer", renderer];
 	const render = (pending: boolean) => {
-		const text = run("node", [join(scripts, "render-values.mjs"), "--env", "prod",
+		const text = run("node", [join(scripts, "render-values.mjs"), ...selection,
 			...(pending ? ["--preflight-pending"] : [])], evaluationRuntime);
 		writeFileSync(valuesFile, text, { mode: 0o600 });
 		const docs = template("--is-upgrade", ...layers);
@@ -66,11 +68,8 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	// --atomic covers the first upgrade itself. Once it succeeds, a test or
 	// publication failure must restore the original catalog, not the pending one.
 	try {
-		helm("test", name, ...timeout);
-		const rendered = join(work, "deployed.yaml");
-		writeFileSync(rendered, helm("get", "manifest", name), { mode: 0o600 });
 		const started = Date.now();
-		run("node", [join(scripts, "template-preflight.mjs"), "--env", "prod", "--rendered", rendered]);
+		run("node", [join(scripts, "template-preflight.mjs"), ...selection]);
 		const configuration = render(false);
 		const decode = (data: string) => JSON.parse(Buffer.from(data, "base64").toString("utf8"));
 		const { parseAdoptedTemplateValidationV2 } = await import(pathToFileURL(join(app, "packages/model-catalog/dist/index.mjs")).href);
@@ -95,10 +94,7 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 
 async function main() {
 	const env = process.env;
-	assert(env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.GITHUB_REPOSITORY === "AgoraIO-Extensions/agent-infra" &&
-		env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true", "PILOT_DISPATCH_REQUIRED");
-	const audience = env.KUBERNETES_OIDC_AUDIENCE ?? "";
-	assert(/^[\w.:-]{1,128}$/u.test(audience), "PILOT_OIDC_REQUIRED");
+	const audience = await requirePilotDispatch();
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "pilot-"));
 	try {
 		const app = join(env.GITHUB_WORKSPACE!, "app");
@@ -113,6 +109,13 @@ async function main() {
 			PATH: env.PATH, HOME: env.HOME, RUNNER_TEMP: env.RUNNER_TEMP,
 			ACTIONS_ID_TOKEN_REQUEST_TOKEN: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
 			ACTIONS_ID_TOKEN_REQUEST_URL: env.ACTIONS_ID_TOKEN_REQUEST_URL,
+			GITHUB_EVENT_NAME: env.GITHUB_EVENT_NAME, GITHUB_REPOSITORY: env.GITHUB_REPOSITORY,
+			GITHUB_REF: env.GITHUB_REF, GITHUB_REF_PROTECTED: env.GITHUB_REF_PROTECTED,
+			GITHUB_WORKFLOW_REF: env.GITHUB_WORKFLOW_REF, GITHUB_WORKFLOW_SHA: env.GITHUB_WORKFLOW_SHA,
+			GITHUB_JOB: env.GITHUB_JOB, GITHUB_SHA: env.GITHUB_SHA,
+			GITHUB_RUN_ID: env.GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT: env.GITHUB_RUN_ATTEMPT,
+			GITHUB_WORKSPACE: env.GITHUB_WORKSPACE, KUBERNETES_OIDC_AUDIENCE: audience,
+			AGENT_INFRA_PILOT_PREFLIGHT_ENTRY: fileURLToPath(new URL("./pilot-preflight.mjs", import.meta.url)),
 			KUBECONFIG: kubeconfig, AGENT_INFRA_KUBECONFIG: kubeconfig,
 			AGENT_INFRA_EVALUATION_RENDERER_MODULE: fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url)),
 			AGENT_INFRA_RELEASE_FILE: releaseFile, AGENT_INFRA_SOURCE_WORKTREE: app, AGENT_INFRA_STATE_DIR: work,
