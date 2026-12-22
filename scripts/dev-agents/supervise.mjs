@@ -102,6 +102,20 @@ function failureStreak(entries) {
 	return longest;
 }
 
+// Stable numbers for faults without a session. Never store the source text in
+// history. Legacy rows without a source still consume budget but cannot prove
+// that any particular source was already reported.
+const sourceIds = new Map([
+	["orca-list", 1],
+	["remote-list", 2],
+	["github-round", 3],
+	["github", 4],
+	["git", 5],
+	["owners", 6],
+	["orca-worktrees", 7],
+	["data", 8],
+]);
+
 // The rolling cooldown and the calendar-day budget are independent. Count a
 // surplus pair once per Shanghai day, even if every precheck sees it again.
 const day = (time) => Math.floor((time + 8 * HOUR) / DAY);
@@ -124,14 +138,24 @@ function publish(findings, dir, now) {
 		const initial = history.length;
 		for (const hit of findings) {
 			const { sessionId, signal } = hit;
+			const sourceId = sessionId ? undefined : sourceIds.get(hit.source);
 			if (
 				history.some(
-					(row) => row.sessionId === sessionId && row.signal === signal,
+					(row) =>
+						row.sessionId === sessionId &&
+						row.signal === signal &&
+						row.sourceId === sourceId,
 				)
 			)
 				continue;
 			const deliver = sent < limits.daily;
-			history.push({ sessionId, signal, at: now, sent: Number(deliver) });
+			history.push({
+				sessionId,
+				signal,
+				sourceId,
+				at: now,
+				sent: Number(deliver),
+			});
 			if (deliver) {
 				hits.push(hit);
 				sent++;
@@ -536,7 +560,8 @@ function collect(run, findings, home, now, dir) {
 		if (!Array.isArray(list.agents) || list.truncated)
 			findings.push({ signal: "supervisor-unreadable", source });
 		if (Array.isArray(list.agents))
-			for (const session of list.agents) sessions.push({ host, session });
+			for (const session of list.agents)
+				sessions.push({ host, session, source });
 	}
 	if (!sessions.length) return;
 	const trees = sessions.some(({ host }) => host === "local")
@@ -549,9 +574,9 @@ function collect(run, findings, home, now, dir) {
 	let files;
 	let api;
 	const owners = attempt("owners", () => readOwners({ dir }));
-	for (const { host, session } of sessions) {
+	for (const { host, session, source } of sessions) {
 		if (!session || typeof session !== "object") {
-			findings.push({ signal: "supervisor-unreadable", source: "orca-list" });
+			findings.push({ signal: "supervisor-unreadable", source });
 			continue;
 		}
 		if (session.hostId && session.hostId !== "local" && session.hostId !== host)
@@ -570,7 +595,7 @@ function collect(run, findings, home, now, dir) {
 			typeof session.agent !== "string" ||
 			typeof session.workspace !== "string"
 		) {
-			findings.push({ signal: "supervisor-unreadable", source: "orca-list" });
+			findings.push({ signal: "supervisor-unreadable", source });
 			continue;
 		}
 		if (folder) {

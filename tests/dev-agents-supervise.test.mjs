@@ -227,21 +227,186 @@ test("24-hour per-session cooldown crosses midnight independently of the daily c
 
 test("a list failure is one redacted, deduplicated unreadable hit", (t) => {
 	const f = fixture(t);
-	const fail = () =>
-		supervise({
-			dir: f.dir,
-			now,
-			run() {
-				throw new Error("PRIVATE");
-			},
-		});
-	const result = fail();
+	f.agents = new Error("PRIVATE");
+	const result = f.scan();
+	assert.equal(result.hits.length, 1);
+	assert.equal(result.hits[0].source, "orca-list");
 	assert.equal(result.hits[0].signal, "supervisor-unreadable");
-	assert.equal(fail(), null);
+	assert.equal(f.scan(), null);
 	assert.doesNotMatch(
 		JSON.stringify(result) + readFileSync(f.state, "utf8"),
 		/PRIVATE/,
 	);
+});
+
+test("CLI keeps local and 129 list outages independent across rounds and cools down each source", (t) => {
+	const f = fixture(t);
+	const orca = join(f.home, "orca");
+	writeFileSync(
+		orca,
+		`#!/bin/sh
+if [ "$4" = "$OFFLINE" ]; then echo PRIVATE >&2; exit 1; fi
+printf '%s' '{"ok":true,"result":{"agents":[]}}'
+`,
+		{ mode: 0o700 },
+	);
+	const scan = (host, at, source) => {
+		const result = spawnSync(
+			process.execPath,
+			[
+				"--import",
+				`data:text/javascript,Date.now=()=>${at}`,
+				join(import.meta.dirname, "../scripts/dev-agents/supervise.mjs"),
+			],
+			{
+				env: {
+					HOME: f.home,
+					PATH: f.home,
+					ORCA_CLI_COMMAND: orca,
+					DEV_AGENTS_STATE_DIR: f.dir,
+					OFFLINE: host,
+				},
+				encoding: "utf8",
+				timeout: 10000,
+			},
+		);
+		assert.equal(result.stderr, "");
+		assert.equal(result.status, source ? 0 : 1);
+		if (source)
+			assert.deepEqual(JSON.parse(result.stdout).hits, [
+				{ signal: "supervisor-unreadable", source },
+			]);
+		else assert.equal(result.stdout, "");
+	};
+	scan("local", now, "orca-list");
+	scan(remote, now + hour / 2, "remote-list");
+	scan(remote, now + hour);
+	scan("local", now + 24 * hour, "orca-list");
+	scan(remote, now + 24 * hour);
+	scan(remote, now + 24.5 * hour, "remote-list");
+});
+
+test("simultaneous host failures retain distinct numeric source IDs without recording source strings", (t) => {
+	for (const bad of [
+		new Error("PRIVATE"),
+		[null, null, { ...agent, orcaSessionId: "PRIVATE" }],
+	]) {
+		const f = fixture(t);
+		f.agents = bad;
+		f.remoteAgents = bad;
+		const first = f.scan();
+		assert.deepEqual(
+			first.hits.map((h) => h.source),
+			["orca-list", "remote-list"],
+		);
+		assert.ok(first.hits.every((h) => h.signal === "supervisor-unreadable"));
+		const saved = readFileSync(f.state, "utf8");
+		const { history, summary } = JSON.parse(saved);
+		assert.equal(history.length, 2);
+		assert.equal(new Set(history.map((h) => h.sourceId)).size, 2);
+		for (const row of history) {
+			assert.deepEqual(Object.keys(row).sort(), [
+				"at",
+				"sent",
+				"signal",
+				"sourceId",
+			]);
+			assert.equal(row.signal, "supervisor-unreadable");
+			assert.ok([row.at, row.sent, row.sourceId].every(Number.isSafeInteger));
+		}
+		assert.ok(Object.values(summary).every(Number.isSafeInteger));
+		assert.doesNotMatch(saved, /PRIVATE|orca-list|remote-list|10\.90\.0\.129/);
+		assert.equal(f.scan(), null);
+		f.now += hour / 2;
+		assert.equal(f.scan(), null);
+		assert.equal(readFileSync(f.state, "utf8"), saved);
+	}
+});
+
+test("a GitHub round hold and remote outage never mask each other, in either order or together", (t) => {
+	for (const first of ["remote-list", "github-round", "both"]) {
+		const f = fixture(t);
+		function faults(source) {
+			f.remoteAgents = source === "github-round" ? [] : new Error("PRIVATE");
+			f.pages["issues/6015/sub_issues"] =
+				source === "remote-list" ? [[]] : new Error("PRIVATE");
+		}
+		faults(first);
+		const sources = ["remote-list", "github-round"];
+		assert.deepEqual(
+			f.scan().hits.map((h) => h.source),
+			first === "both" ? sources : [first],
+		);
+		f.now += hour / 2;
+		faults("both");
+		const second = f.scan();
+		if (first === "both") assert.equal(second, null);
+		else
+			assert.deepEqual(
+				second.hits.map((h) => h.source),
+				sources.filter((s) => s !== first),
+			);
+		f.now += hour / 2;
+		assert.equal(f.scan(), null);
+		assert.equal(JSON.parse(readFileSync(f.state, "utf8")).history.length, 2);
+	}
+});
+
+test("per-session unreadable still deduplicates across sources and all sources share the daily cap", (t) => {
+	const one = codex(t, [compact]);
+	one.entries = "PRIVATE";
+	writeFileSync(one.rollout, "{");
+	assert.deepEqual(
+		one.scan().hits.map((h) => h.source),
+		["orca-read"],
+	);
+	one.entries = [];
+	one.now += hour / 2;
+	assert.equal(one.scan(), null);
+	const [row] = JSON.parse(readFileSync(one.state, "utf8")).history;
+	assert.deepEqual(Object.keys(row).sort(), [
+		"at",
+		"sent",
+		"sessionId",
+		"signal",
+	]);
+	const f = fixture(t);
+	f.agents = Array.from({ length: 4 }, (_, i) => ({
+		...agent,
+		orcaSessionId: sessionId.slice(0, -1) + i,
+	}));
+	f.entries = failures(5);
+	f.remoteAgents = new Error("PRIVATE");
+	f.pages["issues/6015/sub_issues"] = new Error("PRIVATE");
+	const first = f.scan();
+	assert.equal(first.hits.length, 5);
+	assert.equal(first.summary.sent, 5);
+	assert.equal(first.summary.suppressed, 1);
+	assert.equal(f.scan(), null);
+	f.now += hour;
+	assert.deepEqual(
+		f.scan().hits.map((h) => h.sessionId),
+		[f.agents.at(-1).orcaSessionId],
+	);
+});
+
+test("a pre-upgrade unscoped fault still counts toward the budget without masking a known source", (t) => {
+	const f = fixture(t);
+	mkdirSync(join(f.dir, "supervise"), { recursive: true });
+	const legacy = { signal: "supervisor-unreadable", at: now - 1000, sent: 1 };
+	writeFileSync(f.state, JSON.stringify({ history: [legacy] }));
+	f.remoteAgents = new Error("PRIVATE");
+	const result = f.scan();
+	assert.deepEqual(
+		result.hits.map((h) => h.source),
+		["remote-list"],
+	);
+	assert.equal(result.summary.sent, 2);
+	assert.deepEqual(
+		JSON.parse(readFileSync(f.state, "utf8")).history[0],
+		legacy,
+	);
+	assert.equal(f.scan(), null);
 });
 
 test("a session title or workspace label never grants access to other projects", (t) => {
@@ -1318,6 +1483,21 @@ test("only the owner's live head/run/attempt and scheduled checks excuse a stall
 		entry.command =
 			"gh api --cache 5m repos/AgoraIO-Extensions/agent-infra/actions/runs/7788/attempts/2/jobs";
 	assert.equal(api.scan(), null);
+});
+
+test("after a 6 and 7 minute burst, checks at minutes 17 and 27 resume the normal cadence", (t) => {
+	const f = waiting(t);
+	f.entries = [6, 7, 17, 27].map((offset) => ({
+		...f.entries[0],
+		timestamp: time(requestedAt + offset * minute),
+	}));
+	f.entries.push(...failures(5));
+	const { hits } = f.scan();
+	assert.deepEqual(
+		hits.map((h) => h.signal),
+		["stalled", "loop"],
+	);
+	assert.equal(hits[1].repeats, 2);
 });
 
 test("unrelated repetitions, failed tools, failed jobs and overreach remain visible during a CI wait", (t) => {
