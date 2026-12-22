@@ -16,7 +16,7 @@
       "matcher": "*",
       "action": {
         "type": "command",
-        "command": "node scripts/dev-agents/kiro-hook.mjs verifier"
+        "command": "node scripts/dev-agents/kiro-hook.mjs verifier || exit 2"
       },
       "timeout": 10
     }

@@ -32,8 +32,10 @@ function runConfigured(role, input) {
 	const hookConfig = config.hooks.find(
 		({ trigger }) => trigger.toLowerCase() === "pretooluse",
 	);
-	const command = hookConfig.action.command.split(" ");
-	const result = spawnSync(process.execPath, [hook, command.at(-1)], {
+	const configuredRole = ["reviewer", "verifier"].find((name) =>
+		hookConfig.action.command.split(" ").includes(name),
+	);
+	const result = spawnSync(process.execPath, [hook, configuredRole], {
 		cwd: root,
 		encoding: "utf8",
 		input: JSON.stringify(input),
@@ -60,7 +62,7 @@ test("Kiro reviewer and verifier configs connect their role to PreToolUse", () =
 		assert.ok(config.kiroUpgrade?.fingerprint);
 		assert.equal(
 			config.hooks[0].action.command,
-			`node scripts/dev-agents/kiro-hook.mjs ${role}`,
+			`node scripts/dev-agents/kiro-hook.mjs ${role} || exit 2`,
 		);
 	}
 });
@@ -334,6 +336,67 @@ test("workflow mutation rejection does not invoke a slow gh substitute", () => {
 	}
 });
 
+test("Kiro gh policy allows only explicit reads, comments, review operations and exact merge", async () => {
+	const sha = "a".repeat(40);
+	const allowed = [
+		["reviewer", `gh pr merge 6028 --squash --match-head-commit ${sha}`],
+		["reviewer", "gh pr merge 6028 --disable-auto"],
+		["reviewer", "gh issue edit 6028 --add-label acceptance:pending"],
+		["reviewer", "gh issue comment 6028 --body noted"],
+		["verifier", "gh issue comment 6028 --body noted"],
+		["reviewer", "gh pr review 6028 --comment --body noted"],
+		["reviewer", "gh api repos/o/r/issues/1"],
+		["reviewer", "gh api -X GET repos/o/r/actions/jobs/1"],
+		["reviewer", "gh api graphql -f 'query={ viewer { login } }'"],
+		[
+			"reviewer",
+			"gh api graphql -f 'query=mutation { resolveReviewThread(input: {}) { clientMutationId } }'",
+		],
+	];
+	for (const [role, command] of allowed)
+		assert.deepEqual(
+			await runHook(JSON.stringify(payload("shell", command)), role),
+			{ blocked: false, reason: null },
+			`${role}: ${command}`,
+		);
+
+	const denied = [
+		["verifier", `gh pr merge 6028 --squash --match-head-commit ${sha}`],
+		["reviewer", "gh pr merge 6028 --squash --match-head-commit abc"],
+		["reviewer", "gh issue edit 6028 --add-label other"],
+		["reviewer", "gh pr review 6028 --approve --body noted"],
+		["reviewer", "gh workflow run ci.yml"],
+		["reviewer", "gh api -X POST repos/o/r/actions/jobs/1/rerun"],
+		["reviewer", "gh api -X POST repos/o/r/check-suites/1/rerequest"],
+		["reviewer", "gh api -X POST repos/o/r/check-runs/1/rerequest"],
+		["reviewer", "gh api -X POST repos/o/r/actions/runs/1/pending_deployments"],
+		["reviewer", "gh api -X POST repos/o/r/actions/runs/1/approve"],
+		["reviewer", "gh api -X DELETE repos/o/r/actions/runs/1"],
+		["reviewer", "gh api -XPOST repos/o/r/actions/jobs/1/rerun"],
+		[
+			"reviewer",
+			"gh api -X GET -X POST repos/o/r/issues/1/comments -f body=bad",
+		],
+		["reviewer", "gh api repos/o/r/issues/1 -fquery=dynamic"],
+		["reviewer", "gh api -X POST repos/o/r/unknown -f body=bad"],
+		[
+			"reviewer",
+			"gh api graphql -f 'query=mutation { deleteSomething(input: {}) { clientMutationId } }'",
+		],
+		[
+			"reviewer",
+			"gh api graphql -f 'query=query One { viewer { login } } query Two { viewer { login } }'",
+		],
+	];
+	for (const [role, command] of denied) {
+		const result = await runHook(
+			JSON.stringify(payload("shell", command)),
+			role,
+		);
+		assert.equal(result.blocked, true, `${role}: ${command}`);
+	}
+});
+
 test("the role configs trigger the real hook process", () => {
 	const allowed = runConfigured(
 		"reviewer",
@@ -352,4 +415,11 @@ test("the role configs trigger the real hook process", () => {
 	const verifier = runConfigured("verifier", payload("fs_write"));
 	assert.equal(verifier.result.status, 2);
 	assert.match(verifier.result.stderr, /只允许只读检查/);
+
+	const startupFailure = spawnSync(
+		"/bin/sh",
+		["-c", "node scripts/dev-agents/missing-hook.mjs reviewer || exit 2"],
+		{ cwd: root, encoding: "utf8" },
+	);
+	assert.equal(startupFailure.status, 2);
 });

@@ -6,7 +6,7 @@
 // the Codex and Kiro roles share one policy implementation.
 
 import { readFileSync } from "node:fs";
-import { evaluate } from "./guard.mjs";
+import { deployCommandAllowed, evaluate, isDeployWorkflow } from "./guard.mjs";
 import { optionValues, shellCommands } from "./shell.mjs";
 
 const ROLES = new Set(["reviewer", "verifier"]);
@@ -44,6 +44,19 @@ const invalidEvent =
 	"Kiro hook 只处理 PreToolUse 事件，缺少或不支持的事件已拒绝执行。";
 const workflowMutation =
 	"评审和验收会话不能重跑或取消 workflow run；请交原负责人处理。";
+const ghWriteDenied =
+	"Kiro 会话拒绝未明确允许的 GitHub 写操作，包括部署写入；请交原负责人处理。";
+
+const GH_READ_COMMANDS = new Map([
+	["auth", new Set(["status"])],
+	["issue", new Set(["list", "view"])],
+	["label", new Set(["list"])],
+	["pr", new Set(["checks", "diff", "list", "status", "view"])],
+	["release", new Set(["list", "view"])],
+	["repo", new Set(["view"])],
+	["run", new Set(["list", "view"])],
+	["workflow", new Set(["list", "view"])],
+]);
 
 function ghArguments(argv) {
 	const args = [];
@@ -89,6 +102,259 @@ function workflowMutationInCommand(command) {
 	return visit(shellCommands(command));
 }
 
+function ghDeniedInCommand(command, actor) {
+	const visit = (commands) =>
+		commands.some(({ argv, script }) => {
+			const program = argv[0]?.split("/").at(-1);
+			return (
+				(program === "gh" && !ghAllowed(argv, actor)) ||
+				(script && visit(script))
+			);
+		});
+	return visit(shellCommands(command));
+}
+
+function hasOption(argv, names) {
+	return argv.some((word) =>
+		names.some(
+			(name) =>
+				word === name ||
+				word.startsWith(`${name}=`) ||
+				(["-f", "-F"].includes(name) &&
+					word.startsWith(name) &&
+					word.length > name.length),
+		),
+	);
+}
+
+function optionValue(argv, names) {
+	return optionValues(argv, names)[0] ?? "";
+}
+
+function firstPositional(argv, start = 1) {
+	for (let index = start; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "--") return argv[index + 1] ?? "";
+		if (word.startsWith("-")) {
+			if (
+				[
+					"-X",
+					"--method",
+					"-H",
+					"--header",
+					"-f",
+					"-F",
+					"--field",
+					"--raw-field",
+					"--input",
+					"--body",
+					"--body-file",
+				].includes(word)
+			)
+				index += 1;
+			continue;
+		}
+		return word;
+	}
+	return "";
+}
+
+function staticArgv(argv) {
+	return !argv.some((word) => /[$`]|<\(|>\(|\$\(/.test(word));
+}
+
+function bodyOption(argv) {
+	return hasOption(argv, [
+		"--body",
+		"--body-file",
+		"-f",
+		"-F",
+		"--field",
+		"--raw-field",
+		"--input",
+	]);
+}
+
+function exactCommentCommand(argv, actor) {
+	const args = ghArguments(argv);
+	const group = args[0];
+	const action = args[1];
+	if ((group === "issue" || group === "pr") && action === "comment")
+		return (
+			/^\d+$/.test(args[2] ?? "") &&
+			bodyOption(argv) &&
+			!hasOption(argv, ["--delete-last", "--edit-last", "--yes"])
+		);
+	if (group === "pr" && action === "review")
+		return (
+			actor === "reviewer" &&
+			/^\d+$/.test(args[2] ?? "") &&
+			hasOption(argv, ["--comment"]) &&
+			bodyOption(argv)
+		);
+	return false;
+}
+
+function exactIssueLabelCommand(argv, actor) {
+	const args = ghArguments(argv);
+	return (
+		actor === "reviewer" &&
+		args[0] === "issue" &&
+		args[1] === "edit" &&
+		/^\d+$/.test(args[2] ?? "") &&
+		JSON.stringify(args) ===
+			JSON.stringify([
+				"issue",
+				"edit",
+				args[2],
+				"--add-label",
+				"acceptance:pending",
+			])
+	);
+}
+
+function exactMergeCommand(argv, actor) {
+	const args = ghArguments(argv);
+	if (
+		actor !== "reviewer" ||
+		args[0] !== "pr" ||
+		args[1] !== "merge" ||
+		!/^\d+$/.test(args[2] ?? "")
+	)
+		return false;
+	const sha = optionValue(argv, ["--match-head-commit"]);
+	return (
+		JSON.stringify(args) ===
+			JSON.stringify([
+				"pr",
+				"merge",
+				args[2],
+				"--squash",
+				"--match-head-commit",
+				sha,
+			]) && /^[0-9a-f]{40}$/i.test(sha)
+	);
+}
+
+function exactDisableAutoMerge(argv, actor) {
+	const args = ghArguments(argv);
+	return (
+		actor === "reviewer" &&
+		JSON.stringify(args) ===
+			JSON.stringify(["pr", "merge", args[2], "--disable-auto"]) &&
+		/^\d+$/.test(args[2] ?? "")
+	);
+}
+
+function apiPath(argv) {
+	return firstPositional(argv, argv.indexOf("api") + 1);
+}
+
+function apiMethod(argv) {
+	const methods = [];
+	for (let index = 0; index < argv.length; index += 1) {
+		const word = argv[index];
+		if (word === "-X" || word === "--method")
+			methods.push(argv[index + 1] ?? "");
+		else if (word.startsWith("--method="))
+			methods.push(word.slice("--method=".length));
+		else if (/^-X=/.test(word)) methods.push(word.slice(3));
+		else if (/^-X[A-Za-z]/.test(word)) methods.push(word.slice(2));
+	}
+	if (
+		methods.length > 1 &&
+		new Set(methods.map((method) => method.toUpperCase())).size > 1
+	)
+		return "";
+	return (methods[0] || "GET").toUpperCase();
+}
+
+function graphqlQuery(argv) {
+	const fields = optionValues(argv, ["-f", "--field"]);
+	const queries = fields.filter((field) => field.startsWith("query="));
+	if (queries.length !== 1 || fields.length !== 1) return "";
+	return queries[0].slice("query=".length);
+}
+
+function graphqlAllowed(argv) {
+	const query = graphqlQuery(argv);
+	if (
+		!query ||
+		!staticArgv(argv) ||
+		/\b(?:mutation|subscription)\b/i.test(query)
+	)
+		return false;
+	const operations = query.match(/\b(?:query|mutation|subscription)\b/gi) ?? [];
+	if (operations.length > 1) return false;
+	return true;
+}
+
+function graphqlReviewMutationAllowed(argv, actor) {
+	if (actor !== "reviewer" || !staticArgv(argv)) return false;
+	const query = graphqlQuery(argv);
+	if (
+		!query ||
+		!/\bmutation\b/i.test(query) ||
+		!/\bresolveReviewThread\b/.test(query)
+	)
+		return false;
+	return (
+		(query.match(/\b(?:query|mutation|subscription)\b/gi) ?? []).length === 1
+	);
+}
+
+function apiWriteAllowed(argv, actor) {
+	const path = apiPath(argv);
+	const method = apiMethod(argv);
+	const body = hasOption(argv, [
+		"-f",
+		"-F",
+		"--field",
+		"--raw-field",
+		"--input",
+	]);
+	if (!method) return false;
+	if (path === "graphql")
+		return graphqlAllowed(argv) || graphqlReviewMutationAllowed(argv, actor);
+	if (method === "GET" && !body) return true;
+	if (!staticArgv(argv)) return false;
+	if (method === "GET") return false;
+	if (/\/actions\/|\/check-suites\/|\/check-runs\//.test(path)) return false;
+	if (
+		/\/issues\/\d+\/comments$/.test(path) ||
+		/\/pulls\/\d+\/comments$/.test(path)
+	)
+		return body;
+	if (/\/pulls\/comments\/\d+\/replies$/.test(path))
+		return actor === "reviewer" && body;
+	return false;
+}
+
+function ghAllowed(argv, actor) {
+	if (!staticArgv(argv)) return false;
+	const args = ghArguments(argv);
+	const group = args[0];
+	const action = args[1];
+	if (group === "api") return apiWriteAllowed(argv, actor);
+	if (exactCommentCommand(argv, actor)) return true;
+	if (exactIssueLabelCommand(argv, actor)) return true;
+	if (exactMergeCommand(argv, actor) || exactDisableAutoMerge(argv, actor))
+		return true;
+	if (group === "workflow" && action === "run") {
+		const workflow = firstPositional(argv, 3);
+		const field = optionValue(argv, ["-f", "-F", "--field", "--raw-field"]);
+		const command = field.startsWith("command=")
+			? field.slice("command=".length)
+			: "";
+		return (
+			isDeployWorkflow(workflow) &&
+			deployCommandAllowed(workflow, command, actor)
+		);
+	}
+	if (GH_READ_COMMANDS.get(group)?.has(action)) return true;
+	return false;
+}
+
 export async function evaluateKiro(payload, role) {
 	if (!ROLES.has(role))
 		return "Kiro hook 必须由 reviewer 或 verifier 角色配置调用。";
@@ -105,6 +371,7 @@ export async function evaluateKiro(payload, role) {
 		if (typeof command !== "string")
 			return "Kiro shell 工具缺少可检查的 command，已阻止执行。";
 		if (workflowMutationInCommand(command)) return workflowMutation;
+		if (ghDeniedInCommand(command, role)) return ghWriteDenied;
 		return evaluate(
 			{
 				...payload,
