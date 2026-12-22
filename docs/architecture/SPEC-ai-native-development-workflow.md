@@ -338,7 +338,7 @@ Custom 最终镜像与 init 容器组合由原部署入口生成有界不可变�
 Daily 验收会话按 [deliver 的 Daily](../../.agents/skills/deliver/DAILY.md) 定时唤醒，只验带 `acceptance:pending` 的已关闭 Issue。
 AC 所需的提交已部署到 AC 要求的环境时，派非实现者的验收 Agent 验证。通过的勾选并附证据。失败的标为「失败，转 #<新 Issue>」，
 新 Issue 链接原 Issue、部署版本和失败证据，安全类失败为 `priority:P0`，原 Issue 不重开，回滚按[失败处理](#8-失败处理)决定。
-环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与的步骤汇总成一条消息发给负责人，不登记为卡点。
+环境或前置能力未就绪的下次再验，不算失败。现场 AC 均已通过或转出后移除标签。需要人参与的步骤按 Daily 的[汇总规则](../../.agents/skills/deliver/DAILY.md#验收轮)只提醒新出现的事项，不登记为卡点。
 
 Issue 关闭 7 天后仍带 `acceptance:pending` 的，由 `acceptance-expiry.yml` 每天移除标签并留言，其中未验的现场 AC 不再跟踪；
 属于试点环境的能力由试点环境的现场 AC 覆盖。CI、单元测试、本地 Harness、kind 和 fixture 只用于开发验证，不作现场证据。
