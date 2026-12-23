@@ -236,7 +236,7 @@ test("the existing precheck derives initial p3 installation from protected names
 	assert.equal(x.dispatches.length, 1);
 	assert.deepEqual(x.mirrorDispatches, []);
 	assert.equal(publishInputs(env).registryBinding.p3Stage, "install");
-	await checkInitialCandidates(f, env, x, network);
+	await checkInitialCandidates(f, env, x, network, t);
 	env.GITHUB_RUN_ID = "44";
 	assert.throws(
 		() => checkBrowserSiteBeforeImages(env),

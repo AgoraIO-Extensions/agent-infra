@@ -79,7 +79,7 @@ function materialOf(secret: Secret, target: Target): Material {
 	return validateMaterial({ data: secret.data, annotations }, target);
 }
 
-export function runPreviewCertificate(args: string[], env: NodeJS.ProcessEnv) {
+export function runPreviewCertificate(args: string[], env: NodeJS.ProcessEnv, beforeRestoreCreate?: () => void) {
 	const [action = "", slot, namespace, file, sourceNamespaceUid] = args;
 	if (!["check", "save", "save-fresh", "resume", "restore"].includes(action) || !isPreviewSlot(slot) || namespace !== previewNamespace(slot) || !file ||
 		(!["check", "restore"].includes(action) && !sourceNamespaceUid))
@@ -142,6 +142,7 @@ export function runPreviewCertificate(args: string[], env: NodeJS.ProcessEnv) {
 		if (archived.sourceNamespaceUid !== sourceNamespaceUid) throw new CertificateError("SOURCE_NAMESPACE_CHANGED");
 		return receipt(backup, "saved");
 	}
+	beforeRestoreCreate?.();
 	kubectl(env, ["create", "-f", "-", "-o", "name"], {
 		apiVersion: "v1", kind: "Secret", type: tlsType, data: material.data,
 		metadata: { namespace, name: target.name, annotations: material.annotations },

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
-import { p3Application } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 
 export const initialEvidenceFile = ".secrets/p3/evidence.json";
 export const initialInvalid = "PREVIEW_INITIAL_NETWORK_INVALID";
@@ -28,4 +28,20 @@ export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, appl
 		verifyNetworkPolicyEvidenceTime(evidence, Date.now());
 		return evidence;
 	} catch { throw new Error(initialInvalid); }
+}
+
+// This is an upper bound for starting a new operation. Never shorten a
+// submitted operation's own wait, result readback or ownership cleanup.
+export function initialWriteWindow(deadline: number) {
+	const check = () => assert(Number.isSafeInteger(deadline) && deadline <= p3Deadline && Date.now() < deadline, initialInvalid);
+	check();
+	return { deadline, check };
+}
+
+// Only the protected preview measurement and its private runner receive this
+// bound. A child can stop a write, never renew the parent's window.
+export function initialPreflightWindow(job: { namespace: string; sourceCommit: string }, value: string) {
+	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application &&
+		/^[1-9]\d{12}$/u.test(value), initialInvalid);
+	return initialWriteWindow(Number(value));
 }

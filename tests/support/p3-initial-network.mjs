@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	cpSync,
 	mkdirSync,
 	readFileSync,
 	realpathSync,
@@ -11,8 +12,12 @@ import { join } from "node:path";
 import { parse, stringify } from "yaml";
 import { deriveNetworkPolicyDeploymentConfigV1 } from "../../deploy/ack/networkpolicy-enforcement.mjs";
 import {
+	assembleEvidenceV1,
+	cleanup,
 	loadRun,
 	main as probe,
+	probePlanV1,
+	recordProbeStepV1,
 } from "../../deploy/ack/networkpolicy-probe.mjs";
 import {
 	previewChartDocuments,
@@ -49,6 +54,7 @@ import {
 	workerConfigurationSource,
 } from "./networkpolicy-evidence.mjs";
 import { cluster } from "./networkpolicy-probe-cluster.mjs";
+import { checkInitialWriteDeadline } from "./p3-initial-deadline.mjs";
 import { fixtureClusterUid } from "./preview-input-publisher.mjs";
 
 const ns = "agent-infra-preview-p3";
@@ -220,6 +226,45 @@ function liveCluster(value, world) {
 	return { kubectl, objects, meta };
 }
 
+const autoCache = "k8s.aliyun.com/eci-auto-imc";
+const explicitCache = "k8s.aliyun.com/eci-imc-id";
+const noCache = { [autoCache]: "false" };
+function probeMetadata(world, names) {
+	return [
+		world.objects.get("deployment/" + names.target).spec.template.metadata,
+		world.objects.get("pod/" + names.target + "-pod").metadata,
+		world.objects.get("pod/" + names.sourceWorker).metadata,
+		world.objects.get("pod/" + names.sourceOther).metadata,
+	];
+}
+
+async function refuseCacheDrift(world, names, attempt) {
+	for (const meta of probeMetadata(world, names)) {
+		const saved = meta.annotations;
+		assert.equal(saved[autoCache], "false");
+		assert(!Object.hasOwn(saved, explicitCache));
+		try {
+			for (const drift of [
+				undefined,
+				{},
+				{ [autoCache]: false },
+				{ [autoCache]: "true" },
+				{ ...noCache, [explicitCache]: "" },
+				{ ...noCache, [explicitCache]: "imc-synthetic" },
+				{ ...noCache, "k8s.aliyun.com/imc-perfect-match": "true" },
+			]) {
+				meta.annotations = drift;
+				await assert.rejects(
+					async () => attempt(),
+					/PROBE_IMAGE_CACHE_UNPROVEN/,
+				);
+			}
+		} finally {
+			meta.annotations = saved;
+		}
+	}
+}
+
 export async function measureInitialNetwork(t, f, env) {
 	const root = realpathSync(f.dir);
 	const inbox = join(root, ".local/state/agent-infra/private/inbox");
@@ -383,6 +428,24 @@ export async function measureInitialNetwork(t, f, env) {
 	assert.equal(rendered.files, 10);
 	const plan = loadRun(dir, ns);
 	assert.equal(plan.nodes.length, 2);
+	// The old manifest-based path in the same namespace keeps its defaults.
+	const ordinaryPlan = probePlanV1({
+		...projected,
+		...projected.observed,
+		namespace: ns,
+		runId: "normal66",
+		image,
+	});
+	for (const [path, bytes] of Object.entries(ordinaryPlan.files)) {
+		assert(!bytes.includes(autoCache));
+		const doc = parse(readFileSync(join(dir, path), "utf8"));
+		if (doc.kind === "Deployment") {
+			assert.equal(doc.metadata.annotations, undefined);
+			assert.deepEqual(doc.spec.template.metadata.annotations, noCache);
+		} else if (doc.kind === "Pod")
+			assert.deepEqual(doc.metadata.annotations, noCache);
+		else assert.equal(doc.metadata.annotations, undefined);
+	}
 	assert.equal(plan.workerConfigurationSha256, undefined);
 	assert.match(plan.workerNetworkSha256, /^[a-f0-9]{64}$/);
 	assert.equal(plan.initialNetwork.probeImage, image);
@@ -416,6 +479,17 @@ export async function measureInitialNetwork(t, f, env) {
 		apply("source-worker.pod");
 		apply("source-other.pod");
 		apply("policy-original");
+		await refuseCacheDrift(world, names, () =>
+			recordProbeStepV1({
+				dir,
+				namespace: ns,
+				index: i,
+				step: "allow",
+				kubectl,
+				exec: () => assert.fail("drift before exec"),
+				sleep: async () => {},
+			}),
+		);
 		await step(i, "allow");
 		await step(i, "nonWorker");
 		kubectl(["delete", "networkpolicy", names.original]);
@@ -432,6 +506,59 @@ export async function measureInitialNetwork(t, f, env) {
 	agent.uid = value.namespaceUid;
 	await assert.rejects(run("assemble"), /INPUTS_CHANGED_SINCE_RENDER/);
 	agent.uid = agentUid;
+	for (const { names } of plan.nodes) {
+		await refuseCacheDrift(world, names, () =>
+			assembleEvidenceV1({
+				dir,
+				namespace: ns,
+				kubectl,
+				inputs: projected,
+				clusterId: "fixture",
+			}),
+		);
+	}
+	// Unknown cache state must not disable UID-checked cleanup or touch a cache.
+	const isolated = cluster();
+	isolated.state.kubeSystemUid = fixtureClusterUid;
+	for (const [key, item] of world.objects)
+		isolated.objects.set(key, structuredClone(item));
+	const cleanupDir = join(root, "uncertain-cache-cleanup");
+	mkdirSync(cleanupDir, { mode: 0o700 });
+	cpSync(join(dir, "run.json"), join(cleanupDir, "run.json"));
+	cpSync(join(dir, "manifests"), join(cleanupDir, "manifests"), {
+		recursive: true,
+	});
+	const live = liveCluster(value, isolated);
+	isolated.state.kubeSystemUid = fixtureClusterUid;
+	const metadata = probeMetadata(isolated, plan.nodes[0].names);
+	await assert.rejects(
+		recordProbeStepV1({
+			dir: cleanupDir,
+			namespace: ns,
+			index: 0,
+			step: "allow",
+			kubectl: live.kubectl,
+			async exec(args) {
+				const result = await isolated.exec(args);
+				metadata[3].annotations[explicitCache] = "imc-drift";
+				return result;
+			},
+			sleep: async () => {},
+		}),
+		/PROBE_IMAGE_CACHE_UNPROVEN/,
+	);
+	for (const meta of metadata) delete meta.annotations;
+	assert.equal(
+		cleanup({ dir: cleanupDir, kubectl: isolated.kubectl, namespace: ns })
+			.deleted.length,
+		8,
+	);
+	assert.equal(isolated.objects.size, 0);
+	assert(
+		!isolated.state.calls.some((args) =>
+			args.some((arg) => arg.includes("imagecache")),
+		),
+	);
 	const assembled = await run("assemble");
 	assert.equal(assembled.gate, "passed");
 	const output = join(inbox, "ordinary.json");
@@ -536,7 +663,7 @@ export async function measureInitialNetwork(t, f, env) {
 	return { kubectl, chart, binding, world };
 }
 
-export async function checkInitialCandidates(f, env, x, network) {
+export async function checkInitialCandidates(f, env, x, network, t) {
 	const { kubectl, chart, binding, world } = network;
 	const root = realpathSync(f.dir);
 	const work = join(root, "writer");
@@ -650,6 +777,18 @@ export async function checkInitialCandidates(f, env, x, network) {
 	assert.notEqual(
 		candidates[0].candidate.manifest,
 		candidates[1].candidate.manifest,
+	);
+	await checkInitialWriteDeadline(
+		t,
+		{
+			slot,
+			env: current,
+			namespaceUid: binding.namespaceUid,
+			kube,
+			initialConfigurationSha256: recorded.configuration,
+			work,
+		},
+		candidates,
 	);
 	for (const { pending, candidate } of candidates) {
 		const verify = (extra = {}) =>

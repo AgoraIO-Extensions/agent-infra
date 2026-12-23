@@ -18,8 +18,8 @@ import {
 	packageSha256, previewConfigurationArchivePath, previewConfigurationVersionPath, protectedPackagePath,
 	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
-import { p3Application, p3Branch, p3PackageStage } from "./preview-p3-sequence.ts";
-import { initialEvidenceFile, initialInputsSha256, initialInvalid, verifyInitialEvidence } from "./preview-initial-evidence.ts";
+import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
+import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialWriteWindow, verifyInitialEvidence } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
@@ -272,6 +272,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 			isDeepStrictEqual(archive.binding, JSON.parse(privateBytesSync(file(previewConfigurationVersionPath)).toString())) &&
 			file(initialEvidenceFile) === env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE &&
 			privateBytesSync(file(initialEvidenceFile)).toString("base64") === value.files[initialEvidenceFile], initialInvalid);
+		const window = initialWriteWindow(Math.min(p3Deadline, Date.parse(evidence.expiresAt)));
 		const renderedManifest = readFileSync(manifestPath, "utf8");
 		const projected = project(value, env.AGENT_INFRA_CHART_DIR!, { release, pending });
 		const actual = mountedModules(renderedManifest);
@@ -285,5 +286,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 		validateNetworkPolicyEnforcementV1({ ...scope, evidence, renderedManifest, deploymentConfig: derived.config,
 			workerConfigurationSha256: derived.workerConfigurationSha256 });
 		assert(readFileSync(manifestPath, "utf8") === renderedManifest, initialInvalid);
+		window.check();
+		return window;
 	} catch { throw new Error(initialInvalid); }
 }

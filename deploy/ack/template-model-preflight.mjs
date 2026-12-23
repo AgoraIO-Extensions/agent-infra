@@ -1046,6 +1046,11 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
 	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage,
 } = {}) {
+	// Only the dispatch executor runs the preview job. The pinned App still
+	// supplies its original renderer and validator.
+	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
+	const initial = until === undefined ? undefined :
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until);
 	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || (app && (setProductionStage || pilot)), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const scope = qualification?.scope;
@@ -1162,6 +1167,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered } = prepared;
 	const { pod, binding, pvc, serviceAccount, networkPolicy, attestation } = rendered;
 	let portForward;
+	let untrackedSecretAttempted = false, untrackedPodAttempted = false;
 	let firstFailure;
 	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(reservation, { ...job, name, identityFile, publicKey });
 	const persistIdentities = async () => {
@@ -1185,10 +1191,18 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const secret = run([...kubeArgs, "create", "secret", "generic", secretName, `--from-file=service-token=${serviceTokenFile}`, ...(attestation === undefined ? [] : [`--from-file=attestation=${attestationFile}`]), ...(legacyMountedCredential ? [`--from-file=model-credential=${modelCredentialFile}`] : []), "--dry-run=client", "-o", "json"]);
 		if (trackOwnedResources) {
 			const createOwned = async (object) => {
+				initial?.check();
 				identities.set(object.kind, { kind: object.kind, name, uid: null, state: "create-attempted" });
 				await persistIdentities();
 				const resource = scope && qualificationResources.find(entry => entry.kind === object.kind);
 				const collection = resource && `${resource.group ? "/apis/" : "/api/"}${resource.apiVersion}/namespaces/${job.namespace}/${resource.resource}`;
+				// Time may pass during the durable intent write. A request stopped
+				// here was never sent, so it must not block cleanup of earlier UIDs.
+				try { initial?.check(); } catch (error) {
+					identities.delete(object.kind);
+					await persistIdentities();
+					throw error;
+				}
 				const created = JSON.parse(collection
 					? scopedKube(["create", "--raw", collection, "-f", "-"], JSON.stringify(object))
 					: run([...kubeArgs, "create", "-f", "-", "-o", "json"], JSON.stringify(object)));
@@ -1219,7 +1233,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			if (mirror) assertQualificationPodImage(scope, createdPod);
 			pod.metadata.uid = createdPod.metadata.uid;
 		} else {
+			initial?.check();
+			untrackedSecretAttempted = true;
 			run([...kubeArgs, "apply", "-f", "-"], secret);
+			initial?.check();
+			untrackedPodAttempted = true;
 			run([...kubeArgs, "create", "-f", "-"], JSON.stringify(pod));
 		}
 		try {
@@ -1333,6 +1351,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		let runnerDiagnostic;
 		const runRunner = async () => {
+			initial?.check();
 			runnerDiagnostic = undefined;
 			portForward = undefined;
 			if (protectedMeasurement) {
@@ -1513,8 +1532,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				}
 				if (cleanupFailed) throw new Error("PREFLIGHT_CLEANUP_FAILED");
 			} else {
-				try { run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
-				try { run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
+				try { if (!initial || untrackedPodAttempted) run([...kubeArgs, "delete", "pod", name, "--ignore-not-found", "--wait=false"]); } catch {}
+				try { if (!initial || untrackedSecretAttempted) run([...kubeArgs, "delete", "secret", secretName, "--ignore-not-found"]); } catch {}
 			}
 			if (!await privateCleanup) throw new Error("PREFLIGHT_PRIVATE_CLEANUP_FAILED");
 			await lifecycle?.storeCleanup();

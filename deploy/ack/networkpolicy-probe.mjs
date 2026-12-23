@@ -321,7 +321,14 @@ export function probeNodePlanV1({
 }
 
 /** The full plan: run description plus every manifest file, keyed by relative path. */
-export function probePlanV1({
+export function probePlanV1(options) {
+	return buildProbePlan(options, false);
+}
+
+const autoCache = "k8s.aliyun.com/eci-auto-imc";
+const eci = entry => (entry.compute ?? "eci") === "eci";
+
+function buildProbePlan({
 	runId,
 	namespace,
 	config,
@@ -340,7 +347,7 @@ export function probePlanV1({
 	image,
 	pullSecret,
 	now = Date.now(),
-}) {
+}, initial) {
 	if (!runIdPattern.test(runId ?? "")) fail("RUN_ID_INVALID");
 	if (!imagePattern.test(image ?? "")) fail("PROBE_IMAGE_NOT_PINNED");
 	if (pullSecret !== undefined && !secretNamePattern.test(pullSecret))
@@ -384,11 +391,19 @@ export function probePlanV1({
 			}),
 		);
 	const files = {};
-	for (const plan of plans)
+	for (const plan of plans) {
+		// Only initialPlan, after the p3 App, package and admission checks.
+		// Set this on the Pod template, not the Deployment's own annotations.
+		if (initial && eci(plan.entry)) {
+			const { target, sourceWorker, sourceOther } = plan.objects;
+			for (const pod of [target.spec.template, sourceWorker, sourceOther])
+				pod.metadata.annotations = { ...pod.metadata.annotations, [autoCache]: "false" };
+		}
 		for (const [file, object] of Object.entries(plan.files))
 			files[`manifests/n${plan.entry.index}/${file}`] = stringify(object, {
 				aliasDuplicateObjects: false,
 			});
+	}
 	const platformSessionAdmissionSha256 = platformAdmissionDigest(platformSessionAdmission, atomicPeer);
 	return {
 		run: {
@@ -574,11 +589,46 @@ const getRequired = (kubectl, args) => {
 	return value;
 };
 
-function verifyInitialPod(run, pod) {
+function verifyInitialCache(metadata) {
+	const annotations = metadata?.annotations;
+	if (annotations?.[autoCache] !== "false" ||
+		Object.keys(annotations).some(key => /^k8s\.aliyun\.com\/(?:eci-)?(?:imc|image-cache)(?:-|$)/u.test(key)))
+		fail("PROBE_IMAGE_CACHE_UNPROVEN");
+}
+
+function verifyInitialPod(run, entry, pod) {
+	if (eci(entry)) verifyInitialCache(pod?.metadata);
 	if (!pod?.metadata?.uid || pod.metadata.namespace !== run.namespace || pod.metadata.deletionTimestamp ||
 		pod.metadata.labels?.[probeLabelKeysV1.run] !== run.runId ||
 		pod.spec?.containers?.length !== 1 || pod.spec.containers[0].name !== "probe" ||
 		pod.spec.containers[0].image !== run.initialNetwork.probeImage) fail("PROBE_POD_CHANGED");
+}
+
+function probeController(run, entry, pod, live) {
+	const replicaSet = live.replicaSets.find(
+		item => item.metadata?.uid === pod.metadata.ownerReferences?.[0]?.uid,
+	);
+	const deployment = live.deployments.find(item =>
+		item.metadata?.uid === replicaSet?.metadata?.ownerReferences?.[0]?.uid &&
+		item.metadata?.name === entry.names.target);
+	if (!deployment) fail("PROBE_CONTROLLER_MISSING");
+	if (run.initialNetwork) {
+		verifyInitialPod(run, entry, pod);
+		if (pod.metadata.ownerReferences[0].kind !== "ReplicaSet" ||
+			replicaSet.metadata.ownerReferences[0].kind !== "Deployment" ||
+			deployment.spec.template.spec.containers[0].image !== run.image) fail("PROBE_CONTROLLER_MISSING");
+		if (eci(entry)) {
+			const meta = deployment.metadata;
+			const template = deployment.spec.template.metadata;
+			if (!meta.uid || meta.namespace !== run.namespace || meta.deletionTimestamp ||
+				meta.labels?.[probeLabelKeysV1.run] !== run.runId ||
+				template?.labels?.[probeLabelKeysV1.run] !== run.runId ||
+				template.labels[probeLabelKeysV1.agent] !== entry.agentSelector.value)
+				fail("PROBE_CONTROLLER_MISSING");
+			verifyInitialCache(template);
+		}
+	}
+	return deployment;
 }
 
 function targetPod(kubectl, run, entry) {
@@ -589,7 +639,7 @@ function targetPod(kubectl, run, entry) {
 	]);
 	if (list.items?.length !== 1) fail("PROBE_TARGET_NOT_UNIQUE");
 	const pod = list.items[0];
-	if (run.initialNetwork) verifyInitialPod(run, pod);
+	if (run.initialNetwork) verifyInitialPod(run, entry, pod);
 	if (
 		pod.status?.phase !== "Running" ||
 		pod.spec?.nodeName !== entry.node.name ||
@@ -632,17 +682,29 @@ export async function recordProbeStepV1({
 	if ((snapshot.restartCount ?? 0) !== 0) fail("PROBE_TARGET_CHANGED");
 	if (!results.target) results.target = snapshot;
 	else if (results.target.uid !== snapshot.uid) fail("PROBE_TARGET_CHANGED");
-	for (const source of ["sourceWorker", "sourceOther"]) {
-		const live = getRequired(kubectl, ["pod", entry.names[source]]);
-		if (live.status?.phase !== "Running") fail("PROBE_SOURCE_NOT_READY");
-		if (run.initialNetwork) {
-			verifyInitialPod(run, live);
-			if (live.metadata.ownerReferences?.length || live.metadata.name !== entry.names[source]) fail("PROBE_SOURCE_NOT_READY");
-			const key = source + "Uid";
-			if (results[key] && results[key] !== live.metadata.uid) fail("PROBE_SOURCE_CHANGED");
-			results[key] = live.metadata.uid;
+	const verifySources = (current) => {
+		if (run.initialNetwork && eci(entry)) {
+			// Use the same run-scoped lists and owner chain as assemble.
+			const select = kind => getRequired(kubectl, [kind, "-l", probeLabelKeysV1.run + "=" + run.runId]).items;
+			const deployment = probeController(run, entry, current, {
+				deployments: select("deployments"), replicaSets: select("replicasets"),
+			});
+			if (results.deploymentUid && results.deploymentUid !== deployment.metadata.uid) fail("PROBE_CONTROLLER_MISSING");
+			results.deploymentUid = deployment.metadata.uid;
 		}
-	}
+		for (const source of ["sourceWorker", "sourceOther"]) {
+			const live = getRequired(kubectl, ["pod", entry.names[source]]);
+			if (live.status?.phase !== "Running") fail("PROBE_SOURCE_NOT_READY");
+			if (run.initialNetwork) {
+				verifyInitialPod(run, entry, live);
+				if (live.metadata.ownerReferences?.length || live.metadata.name !== entry.names[source]) fail("PROBE_SOURCE_NOT_READY");
+				const key = source + "Uid";
+				if (results[key] && results[key] !== live.metadata.uid) fail("PROBE_SOURCE_CHANGED");
+				results[key] = live.metadata.uid;
+			}
+		}
+	};
+	verifySources(pod);
 
 	// Which policy objects must exist at this step.
 	const original = getOptional(kubectl, [
@@ -670,6 +732,7 @@ export async function recordProbeStepV1({
 	const sourcePodName = entry.names[source];
 	const verifyTarget = () => {
 		const after = targetPod(kubectl, run, entry);
+		if (run.initialNetwork && eci(entry)) verifySources(after);
 		const afterRestartCount = after.status.containerStatuses?.[0]?.restartCount;
 		if (after.metadata.uid !== snapshot.uid || (afterRestartCount ?? 0) !== 0)
 			fail("PROBE_TARGET_CHANGED");
@@ -780,22 +843,9 @@ export function buildEvidenceV1({
 			)
 				fail("PROBE_COMPUTE_MISMATCH");
 		}
-		const replicaSet = live.replicaSets.find(
-			(item) => item.metadata?.uid === pod.metadata.ownerReferences?.[0]?.uid,
-		);
-		const deployment = live.deployments.find(
-			(item) =>
-				item.metadata?.uid ===
-					replicaSet?.metadata?.ownerReferences?.[0]?.uid &&
-				item.metadata?.name === entry.names.target,
-		);
-		if (!deployment) fail("PROBE_CONTROLLER_MISSING");
-		if (run.initialNetwork) {
-			verifyInitialPod(run, pod);
-			if (pod.metadata.ownerReferences[0].kind !== "ReplicaSet" ||
-				replicaSet.metadata.ownerReferences[0].kind !== "Deployment" ||
-				deployment.spec.template.spec.containers[0].image !== run.image) fail("PROBE_CONTROLLER_MISSING");
-		}
+		const deployment = probeController(run, entry, pod, live);
+		if (run.initialNetwork && eci(entry) && deployment.metadata.uid !== results.deploymentUid)
+			fail("PROBE_CONTROLLER_MISSING");
 		const policy = live.policies.find(
 			(item) => item.metadata?.name === entry.names.original,
 		);
@@ -823,7 +873,7 @@ export function buildEvidenceV1({
 			);
 			if (!item) fail("PROBE_OBJECT_MISSING");
 			if (run.initialNetwork) {
-				verifyInitialPod(run, item);
+				verifyInitialPod(run, entry, item);
 				const uid = name === entry.names.sourceWorker ? results.sourceWorkerUid : results.sourceOtherUid;
 				if (item.metadata.uid !== uid || item.metadata.ownerReferences?.length) fail("PROBE_SOURCE_CHANGED");
 			}
@@ -1007,9 +1057,9 @@ const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 function initialPlan(prepared, settings) {
 	const { observed, initialNetwork, config, renderedManifest, workerNetworkSha256,
 		platformSessionAdmission, platformAgentAdmissionSha256 } = prepared;
-	const plan = probePlanV1({ ...settings, ...observed, config, renderedManifest,
+	const plan = buildProbePlan({ ...settings, ...observed, config, renderedManifest,
 		platformSessionAdmission, platformAgentAdmissionSha256, namespace: observed.namespace.name,
-		image: initialNetwork.probeImage, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined });
+		image: initialNetwork.probeImage, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined }, true);
 	plan.run.workerNetworkSha256 = workerNetworkSha256;
 	plan.run.initialNetwork = initialNetwork;
 	plan.run.initialTarget = { namespace: observed.namespace, clusterUid: observed.kubeSystemNamespaceUid };
