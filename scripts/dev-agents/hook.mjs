@@ -29,6 +29,7 @@ import {
 	renderCallerObservation,
 } from "./caller-diagnostic.mjs";
 import { evaluate } from "./guard.mjs";
+import { bindingHint } from "./p3-caller.mjs";
 import { MAX_BEHIND } from "./pr-blockers.mjs";
 import { legacyRunWait, legacyWaitHint } from "./pr-wait.mjs";
 import { hasFlag, optionValues } from "./shell.mjs";
@@ -558,6 +559,7 @@ export async function handle(
 			repositoryRoot(fileURLToPath(new URL(".", import.meta.url))),
 		observeCaller = ({ command, cwd: observationCwd }) =>
 			observeP3Caller({ command, cwd: observationCwd }),
+		p3Sources,
 	} = {},
 ) {
 	const event = payload?.hook_event_name;
@@ -593,6 +595,7 @@ export async function handle(
 	if (event === "PreToolUse") {
 		const guardReason = await evaluate(payload, {
 			workflowPathOfRun,
+			p3Sources,
 			checkPullRequestCreate: (argv) => checkPullRequestCreate(argv, cwd),
 		});
 		// The wait hint never grants permissions or takes pending notices.
@@ -628,8 +631,10 @@ export async function handle(
 		} catch {
 			return inbox;
 		}
-		if (!hint && !callerObservation) return inbox;
+		const fingerprint = bindingHint(payload, root, p3Sources);
+		if (!hint && !callerObservation && !fingerprint) return inbox;
 		const additionalContext = [
+			fingerprint,
 			callerObservation,
 			hint,
 			inbox?.hookSpecificOutput.additionalContext,

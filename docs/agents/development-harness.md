@@ -481,6 +481,37 @@ PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试
 从 [release 第 1 步](../../.agents/skills/release/SKILL.md#1-读目标状态)查看目标队列和实际部署。
 脚本的发现文案供巡检定位，预览源按 release 第 4 步选，PR 覆盖按第 5 步逐一核对。
 
+### p3 单次发布的双侧核对
+
+[#6045](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045) 的软件先独立合入。原上线负责人核实受信主线入口已更新、原组只读准备已结束，
+再从原发布组创建唯一的本机独立 Codex 发布任务，等待单独的许可 PR。原工作流、CI、队列、Environment、RBAC 和
+[发布回执](../../.agents/skills/release/SKILL.md)仍逐项核查。旧单、重试、续办及 #6047 的对照提示均无发布权。
+
+1. 正式 Worker 在本仓工作树根目录用普通 Bash 工具单独执行一次 `true # agent-infra p3 6045 binding`。
+   原 PreToolUse 先判定，再在附加提示中给出 `p3 binding` 与指纹。Shell 自身不生成指纹。
+2. 上线负责人在原派单聊天中从受审主线根目录执行 `node scripts/dev-agents/p3-caller.mjs --verify-source`。
+   [核对程序](../../scripts/dev-agents/p3-caller.mjs)从本机 Orca 的 `status` 核实调用者，按 `worker-list`、`dispatch-show`、
+   `agent show`、`task-list` 和 `worker-show` 核对唯一在场位置、创建聊天、发布 Run、当前 Task 和 Dispatch。
+   派单方须是实际创建者，Worker 须是实际受派者。只读投影当前原生绑定的 `adopted_native_id` 并反查唯一聊天，
+   Worker 侧还须等于回调 `session_id`。终端创建回执中的 Orca 会话号不能填在线程位置。
+3. 指纹为以下有序数组经 `JSON.stringify` 后 UTF-8 字节的 SHA-256 小写十六进制，无尾换行。
+   依次取 `creator_orca_session_id`、`run_id`、`task_id`、`id`（Dispatch）、`assignee_orca_session_id`、
+   `adopted_native_id`、`worktreeId`、`assignee_handle`、`dispatched_at`（UTC 原串）。
+   双侧结果须相同。无提示、`unverified`、多项、缺页、超时或冲突均停止。仅共享指纹和核对结论。
+   独评用 `node --test tests/dev-agents-p3-release.test.mjs` 复算[合成向量和声明](../../tests/dev-agents-p3-release.test.mjs)。
+4. 原上线负责人核对原组、正式用途及[交接范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-7961847925)。
+   许可 PR 只首次添加 `.github/p3-release-6045.json`，按 [reviewedPermit](../../scripts/dev-agents/p3-release.mjs) 的
+   `expected` 字段顺序用两空格缩进和一个尾换行，`bindingSha256` 取本次双侧实核值。走[同头独评与合入](../architecture/SPEC-ai-native-development-workflow.md#9-合并)。
+   每次从 GitHub 重新读取受保护 main 和唯一新增记录，核对合入 PR、受评 head 的 PR Gate 及同一文件 blob。
+   从首次合入时间和派单开始时间的较晚者起计 24 小时。删去记录即撤销，变更或恢复旧记录、任务结束、撤权或改绑均拒绝。
+5. 只在原受保护 `deploy-preview.yml` 的原生 API 入口按 [p3Request](../../scripts/dev-agents/p3-release.mjs) 的固定参数逐步提交。
+   应用固定为 `510c6e9f731700ef4689ea7ead376f42ce6974b6`。仅 `deploy` 必填
+   [核定的 457 字节构建声明](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7989977840)，按
+   `BrowserCapabilityDeclarationV1Schema` 解析后用 `JSON.stringify` 一次定序。核对原 Prepare、父运行、attempt、十镜像计划、
+   Pi、Claude、OpenCode 的声明摘要和实际镜像与修订。Codex 镜像省略摘要。[具名 Scope 与撤下](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md)独立核验。
+6. 每步独占预留在 `~/.local/state/dev-agents/agent-infra/p3-6045/`。只用原生响应的 `workflow_run_id` 定位同次运行，
+   按原队列与首次 attempt 回读成功后才继续。若进程中断、编号缺失或写入结果未知，保留预留，只对账，禁止重投或手填回执。
+
 ## 部署与镜像同步 runner 镜像
 
 合入后，从对应 main 提交的 [CI runner image 工作流](../../.github/workflows/ci-runner-image.yml)

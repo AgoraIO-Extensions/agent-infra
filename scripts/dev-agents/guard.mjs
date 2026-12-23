@@ -7,6 +7,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { reserveP3Step } from "./p3-release.mjs";
 import { hasFlag, optionValues, shellCommands } from "./shell.mjs";
 
 const STATE_SCRIPT = /\/scripts\/dev-agents\/state\.mjs$/;
@@ -81,10 +82,29 @@ export function deployCommandAllowed(workflow, command, actor) {
 	return command === "accept" && actor === "verifier";
 }
 
-function dispatchCommand(argv, key = "command") {
-	const fields = optionValues(argv, ["-f", "-F", "--field", "--raw-field"]);
-	const match = fields.find((field) => field.startsWith(`${key}=`));
-	return match ? match.slice(key.length + 1) : "";
+function dispatchCommand(fields, key = "command") {
+	const matches = fields.filter((field) => field.startsWith(`${key}=`));
+	return matches.length === 1 ? matches[0].slice(key.length + 1) : "";
+}
+
+function dispatchFields(argv) {
+	return optionValues(argv, ["-f", "-F", "--field", "--raw-field"]);
+}
+
+function p3Dispatch(workflow, fields, field) {
+	const name = workflow.toLowerCase().split("@")[0].split("/").at(-1);
+	return (
+		["deploy-preview.yml", "deploy preview"].includes(name) &&
+		fields.includes(`${field}=p3`)
+	);
+}
+
+// gh also accepts attached short options. Keep them in duplicate-field checks.
+function dispatchArgs(args) {
+	return args.flatMap((word) => {
+		const attached = /^(-[fFX])=?(.+)$/.exec(word);
+		return attached?.[2] ? attached.slice(1) : [word];
+	});
 }
 
 const releaseOnly =
@@ -144,10 +164,11 @@ function gitRule(argv) {
 	return null;
 }
 
-async function ghRule(argv, actor, context) {
+async function ghRule(argv, actor, context, payload) {
 	const [, group, action] = argv;
-	const [mergeGroup, mergeAction, ...args] = ghArgsWithoutRepository(argv);
-	if (mergeGroup === "pr" && mergeAction === "merge") {
+	const [selectedGroup, selectedAction, ...args] =
+		ghArgsWithoutRepository(argv);
+	if (selectedGroup === "pr" && selectedAction === "merge") {
 		if (args[0] && !args[0].startsWith("-")) args.shift();
 		if (args.length === 1 && args[0] === "--disable-auto")
 			return actor === "" || actor === "reviewer"
@@ -172,11 +193,19 @@ async function ghRule(argv, actor, context) {
 	if (group === "pr" && action === "create" && context.checkPullRequestCreate) {
 		return context.checkPullRequestCreate(argv);
 	}
-	if (group === "workflow" && action === "run" && actor !== "releaser") {
-		const [workflow] = positionals(argv, 3);
+	if (selectedGroup === "workflow" && selectedAction === "run") {
+		const inputs = dispatchArgs(args);
+		const [workflow] = positionals(
+			inputs.filter((word) => word !== "--json"),
+			0,
+		);
+		if (!isDeployWorkflow(workflow)) return null;
+		const fields = dispatchFields(inputs);
+		const p3 = p3Dispatch(workflow, fields, "slot");
 		if (
-			isDeployWorkflow(workflow) &&
-			!deployCommandAllowed(workflow, dispatchCommand(argv), actor)
+			(actor !== "releaser" || p3) &&
+			((p3 && hasFlag(inputs, ["--json"])) ||
+				!deployCommandAllowed(workflow, dispatchCommand(fields), actor))
 		)
 			return releaseOnly;
 	}
@@ -188,11 +217,17 @@ async function ghRule(argv, actor, context) {
 		const [runId] = positionals(argv, 3);
 		return deployRunRule(runId, context);
 	}
-	if (group === "api") return apiRule(argv, actor, context);
+	if (selectedGroup === "api" && selectedAction)
+		return apiRule(
+			["gh", "api", ...dispatchArgs([selectedAction, ...args])],
+			actor,
+			context,
+			payload,
+		);
 	return null;
 }
 
-// GitHub CLI inherits repository selection at any level of the PR command.
+// GitHub CLI inherits repository selection at any level of a command.
 function ghArgsWithoutRepository(argv) {
 	const args = [];
 	for (let index = 1; index < argv.length; index += 1) {
@@ -215,8 +250,19 @@ async function deployRunRule(runId, context) {
 	}
 }
 
-async function apiRule(argv, actor, context) {
-	const [path = ""] = positionals(argv, 2);
+async function apiRule(argv, actor, context, payload) {
+	const flags = [
+		"--silent",
+		"-i",
+		"--include",
+		"--paginate",
+		"--slurp",
+		"--verbose",
+	];
+	const [path = ""] = positionals(
+		argv.filter((word) => !flags.includes(word)),
+		2,
+	);
 	const method = (
 		optionValues(argv, ["-X", "--method"])[0] ?? ""
 	).toUpperCase();
@@ -235,18 +281,31 @@ async function apiRule(argv, actor, context) {
 			))
 	)
 		return mergeOnly;
-	if (actor === "releaser") return null;
-	const dispatch = /\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
-	if (
-		dispatch &&
-		isDeployWorkflow(decodeURIComponent(dispatch[1])) &&
-		!deployCommandAllowed(
-			decodeURIComponent(dispatch[1]),
-			dispatchCommand(argv, "inputs[command]"),
-			actor,
+	const dispatch =
+		/\/actions\/workflows\/([^/]+)\/dispatches\/?(?:[?#].*)?$/.exec(path);
+	if (dispatch) {
+		let workflow;
+		try {
+			workflow = decodeURIComponent(dispatch[1]);
+		} catch {
+			return releaseOnly;
+		}
+		if (!isDeployWorkflow(workflow)) return null;
+		const fields = dispatchFields(argv);
+		const p3 = p3Dispatch(workflow, fields, "inputs[slot]");
+		if (actor === "releaser" && !p3) return null;
+		if (p3 && hasFlag(argv, ["--input"])) return releaseOnly;
+		if (
+			deployCommandAllowed(
+				workflow,
+				dispatchCommand(fields, "inputs[command]"),
+				actor,
+			)
 		)
-	)
-		return releaseOnly;
+			return null;
+		return p3 && reserveP3Step(payload, context.p3Sources) ? null : releaseOnly;
+	}
+	if (actor === "releaser") return null;
 	const run =
 		/\/actions\/runs\/(\d+)\/(cancel|force-cancel|rerun|rerun-failed-jobs)$/.exec(
 			path,
@@ -515,7 +574,8 @@ export async function evaluate(payload, context = {}) {
 				reason = "只有当前负责主会话才能确认已经处理的 PR 结果。";
 			else reason = stateCopyRule(argv, cwd);
 		} else if (program === "git") reason = gitRule(argv);
-		else if (program === "gh") reason = await ghRule(argv, actor, context);
+		else if (program === "gh")
+			reason = await ghRule(argv, actor, context, payload);
 		else if (program === "helm") reason = helmRule(argv, actor);
 		else if (program === "codex") reason = codexRule(argv);
 		if (reason) return reason;
