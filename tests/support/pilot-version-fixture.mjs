@@ -12,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { pilotDigest } from "../../deploy/ack/pilot-version.ts";
-import { pilotRegistration } from "../../deploy/ack/runners/pilot-registration.ts";
 
 const repository = "ssh://git@fixture.invalid/ai/helm.git";
 const prod = ".secrets/prod/";
@@ -290,12 +289,19 @@ export function fixture(t, noisy = false) {
 			),
 		},
 	};
-	const witness = pilotRegistration(
-		records,
-		binding.version,
-		plan.operation,
-		() => ({ sequence: 0, sha256: "0".repeat(64) }),
-	).reserve();
+	const original = JSON.stringify({
+		sequence: 1,
+		sha256: "0".repeat(64),
+		event: {
+			version: binding.version,
+			operation: plan.operation,
+			state: "reserved",
+		},
+	});
+	writeFileSync(join(records, "pilot-history-000000000001.json"), original, {
+		mode: 0o600,
+	});
+	const witness = { sequence: 1, sha256: pilotDigest(original) };
 	const planPath = join(store, "plan");
 	const save = () =>
 		writeFileSync(planPath, JSON.stringify(plan), { mode: 0o600 });
@@ -309,6 +315,14 @@ export function fixture(t, noisy = false) {
 	const app = join(dir, "app");
 	git("init", "-q", "-b", "main", app);
 	git("-C", app, "config", "user.name", "fixture");
+	git(
+		"-C",
+		app,
+		"remote",
+		"add",
+		"origin",
+		"https://github.com/AgoraIO-Extensions/agent-infra.git",
+	);
 	git("-C", app, "config", "user.email", "fixture@example.invalid");
 	const selectionFile = join(app, "deploy/ack/pilot-selection.json");
 	mkdirSync(dirname(selectionFile), { recursive: true });
@@ -351,6 +365,7 @@ export function fixture(t, noisy = false) {
 	const bytes = reference();
 	const approved = { version: binding.version, sha256: pilotDigest(bytes) };
 	const sourceSha = publish(JSON.stringify(approved));
+	git("-C", app, "update-ref", "refs/remotes/origin/main", sourceSha);
 	selection.app = app;
 	plan.sha256 = approved.sha256;
 	plan.scopeSha256 = privateScope(plan);

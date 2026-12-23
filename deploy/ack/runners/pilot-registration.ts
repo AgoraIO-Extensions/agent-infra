@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { protectedSource } from "./history-install-client.ts";
 import { pilotDigest, pilotJson, pilotKey, pilotSha256 } from "../pilot-version.ts";
+import { currentPilotEvidence } from "../pilot-current.ts";
 import { readPilotAuthority } from "../pilot-authority.ts";
 
 const invalid = "RUNNER_INSTALL_PILOT_RECORD_UNKNOWN";
@@ -12,7 +13,7 @@ const operationPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const recordName = /^pilot-history-[0-9]{12}\.json$/u;
 type Witness = { sequence: number; sha256: string };
 type Identity = { version: string; operation: string };
-type State = Identity & { state: "reserved" | "void" | "submitted" | "observed" | "confirmed"; intent?: string; uid?: string };
+export type State = Identity & { state: "reserved" | "void" | "submitted" | "observed" | "confirmed"; intent?: string; uid?: string };
 type RecordEntry = Witness & { event: State };
 
 export function localSource(path: string) {
@@ -39,18 +40,19 @@ function directory(path: string) {
 		(stat.mode & 0o7777) === 0o700, invalid);
 }
 
-function apply(current: Map<string, State>, operations: Map<string, string>, event: State) {
+export function applyPilotEvent(current: Map<string, State>, operations: Map<string, string>, event: State) {
 	const { version, operation, state, intent, uid } = event;
 	pilotKey(version);
-	assert(operationPattern.test(operation));
+	assert(typeof operation === "string" && operationPattern.test(operation) && isDeepStrictEqual(event, {version, operation, state,
+		...(intent !== undefined && {intent}), ...(uid !== undefined && {uid})}));
 	const old = current.get(version);
 	if (!old) {
 		assert(!operations.has(operation) && state === "reserved" && intent === undefined && uid === undefined);
 		operations.set(operation, version);
 	} else {
 		assert(old.operation === operation && operations.get(operation) === version);
-		if (state === "void") assert(old.state === "reserved" && !intent && !uid);
-		else if (state === "submitted") assert(old.state === "reserved" && intent && pilotSha256.test(intent) && !uid);
+		if (state === "void") assert(old.state === "reserved" && intent === undefined && uid === undefined);
+		else if (state === "submitted") assert(old.state === "reserved" && typeof intent === "string" && pilotSha256.test(intent) && uid === undefined);
 		else if (state === "observed") assert(old.state === "submitted" && old.intent === intent &&
 			typeof uid === "string" && /^[a-zA-Z0-9-]{1,128}$/u.test(uid));
 		else assert(state === "confirmed" && old.state === "observed" && old.intent === intent && old.uid === uid);
@@ -62,9 +64,11 @@ function apply(current: Map<string, State>, operations: Map<string, string>, eve
 // witnessed tip, including after restoring a snapshot or migrating old receipts.
 export function pilotRegistration(root: string, version: string, operation: string, witness: () => Witness) {
 	pilotKey(version);
-	assert(operationPattern.test(operation), invalid);
+	assert(typeof operation === "string" && operationPattern.test(operation), invalid);
 	directory(root);
 	directory(join(root, operation));
+	// The local intent is durable, the privilege to attempt a CREATE is not.
+	let pending: Witness | undefined;
 	const files = () => readdirSync(root).filter(file => file.startsWith("pilot-history-")).sort();
 	function load() {
 		const entries = new Map<string, State>();
@@ -75,7 +79,7 @@ export function pilotRegistration(root: string, version: string, operation: stri
 			const { sequence, sha256, event }: RecordEntry = pilotJson(text);
 			assert(recordName.test(file) && sequence === tip.sequence + 1 && file === filename(sequence) &&
 				sha256 === tip.sha256 && text === JSON.stringify({ sequence, sha256, event }), invalid);
-			apply(entries, operations, event);
+			applyPilotEvent(entries, operations, event);
 			tip = { sequence, sha256: pilotDigest(text) };
 		}
 		return { tip, entries, operations };
@@ -87,24 +91,36 @@ export function pilotRegistration(root: string, version: string, operation: stri
 		return history;
 	};
 	function append(event: State, ownIntent?: Witness) {
-		const { tip, entries, operations } = ownIntent ? load() : checked();
+		const { tip, entries, operations } = checked();
 		if (ownIntent) assert(isDeepStrictEqual(tip, ownIntent) && ["observed", "confirmed"].includes(event.state), invalid);
-		apply(entries, operations, event);
+		applyPilotEvent(entries, operations, event);
 		const sequence = tip.sequence + 1;
 		const text = JSON.stringify({ sequence, sha256: tip.sha256, event });
+		currentPilotEvidence(event.state, operation, version, tip, {
+			...(event.intent && { intent: event.intent }), ...(event.uid && { uid: event.uid }),
+		});
 		createOnce(join(root, filename(sequence)), text);
 		const next = { sequence, sha256: pilotDigest(text) };
 		assert(isDeepStrictEqual(load().tip, next), invalid);
 		return next;
 	}
 	function read() {
-		const { entries, operations } = checked();
+		const { entries, operations, tip } = checked();
 		const entry = entries.get(version);
 		assert((!entry || entry.operation === operation) && (!operations.has(operation) || operations.get(operation) === version), invalid);
-		return entry;
+		return { entry, tip };
 	}
 	return {
-		status: () => read()?.state ?? "absent",
+		status() {
+			const {entry, tip} = read();
+			currentPilotEvidence("status", operation, version, tip);
+			return entry?.state ?? "absent";
+		},
+		requireReserved(action: string, records: Record<string, string>) {
+			const { entry, tip } = read();
+			assert(entry?.state === "reserved", invalid);
+			currentPilotEvidence(action, operation, version, tip, records);
+		},
 		// One-time import of records reconstructed and witnessed by the
 		// original custodian. An interrupted import is never restarted here.
 		migrate(events: State[]) {
@@ -114,28 +130,41 @@ export function pilotRegistration(root: string, version: string, operation: stri
 			let sequence = 0;
 			let sha256 = "0".repeat(64);
 			const records = events.map(event => {
-				apply(owners, ids, event);
+				applyPilotEvent(owners, ids, event);
 				const text = JSON.stringify({ sequence: ++sequence, sha256, event });
 				sha256 = pilotDigest(text);
 				return text;
 			});
 			assert(isDeepStrictEqual(witness(), { sequence, sha256 }), invalid);
-			for (const [i, text] of records.entries()) createOnce(join(root, filename(i + 1)), text);
+			for (const [i, text] of records.entries()) {
+				currentPilotEvidence("migrate", operation, version, { sequence, sha256 });
+				createOnce(join(root, filename(i + 1)), text);
+			}
 			checked();
 		},
 		reserve: () => append({ version, operation, state: "reserved" }),
 		void: () => append({ version, operation, state: "void" }),
-		start: (intent: string) => append({ version, operation, state: "submitted", intent }),
+		start(intent: string) {
+			pending = Object.freeze(append({ version, operation, state: "submitted", intent }));
+			return pending;
+		},
 		observe: (intent: string, uid: string, ownIntent: Witness) => append({ version, operation, state: "observed", intent, uid }, ownIntent),
 		confirm: (intent: string, uid: string, ownIntent: Witness) => append({ version, operation, state: "confirmed", intent, uid }, ownIntent),
 		requireOriginal(intent: string) {
-			const entry = read();
+			const {entry, tip} = read();
+			currentPilotEvidence("requireOriginal", operation, version, tip, { intent });
 			assert(entry && ["submitted", "observed", "confirmed"].includes(entry.state) && entry.intent === intent, invalid);
 			return entry.uid;
 		},
 		// In-flight receipt for this process only. It never authorizes a fresh
 		// invocation to repeat a CREATE after an ambiguous response.
-		requireTip(expected: Witness) { assert(isDeepStrictEqual(load().tip, expected), invalid); },
+		requireTip(expected: Witness) {
+			assert(pending && pending === expected, invalid);
+			pending = undefined;
+			const { entry, tip } = read();
+			assert(entry?.state === "submitted" && entry.intent && isDeepStrictEqual(tip, expected), invalid);
+			currentPilotEvidence("requireTip", operation, version, tip, { intent: entry.intent });
+		},
 	};
 }
 
@@ -147,6 +176,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const { version, operation } = pilotJson(localSource(path).text);
 		const root = dirname(dirname(path));
 		assert(path === join(root, operation, "version.json"));
+		assert(["migrate", "reserve", "void", "status"].includes(action!));
 		const record = pilotRegistration(root, version, operation, () => readPilotAuthority("witness.json"));
 		if (action === "migrate") record.migrate(readPilotAuthority("legacy.json"));
 		else if (action === "reserve") record.reserve();

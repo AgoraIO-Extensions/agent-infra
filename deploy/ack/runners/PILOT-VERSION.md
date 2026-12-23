@@ -9,7 +9,7 @@
 node --test tests/ack-pilot-version.test.mjs tests/ack-pilot-registration.test.mjs
 ```
 
-[离线核验入口](pilot-version-check.ts) 不接收命令行参数，使用以下定位信息。
+[离线核验入口](pilot-version-check.ts) 的静态核验使用以下定位信息。
 
 - DEPLOYMENT_ROOT 是选定的私有部署根，AGENT_INFRA_SOURCE_WORKTREE 是已核准的公开应用检出。
   原权限方核实受保护主线与评审记录后才可出具选版依据。
@@ -20,16 +20,35 @@ node --test tests/ack-pilot-version.test.mjs tests/ack-pilot-registration.test.m
   目录及祖先由系统管理且组和其他用户不可写，文件由系统管理，仅授权组可读，不接受调用者所有的副本、
   可写路径、链接或缺失原件。执行者使用非 root 身份。原权限方必须只提供唯一当前见证，不能让执行者挑选旧快照。
 - 原操作 UUID 加 .review.json 绑定 installer、planSha256、sha256、scopeSha256，分别核对原维护者、
-  完整原计划 UTF-8 字节摘要、H 和 D。原操作 UUID 加 .selection.json 绑定 operation、approvedAppSha、
+  完整原计划 UTF-8 字节摘要、H 和 D。原操作 UUID 加 .selection.json 绑定 operation、approvedAppSha、approvedMainSha、
   version 和 sha256。应用提交中的 deploy/ack/pilot-selection.json 是 100644 普通文件，紧凑 JSON
   按 version、sha256 顺序写两个字符串，可选一个末尾 LF。只能在独评及受保护主线评审后公布这两项。
 
 ```sh
-node deploy/ack/runners/pilot-version-check.ts
+node deploy/ack/runners/pilot-version-check.ts --static-only
 ```
 
-核验成功退出 0，仅输出 PILOT_VERSION_CHECK_PASSED。拒绝退出 1，仅输出 PILOT_VERSION_CHECK_FAILED。
-不写文件、不占号、不输出包。仅原权限方和原发布方可在后续窗口使用以下会改变原记录的动作。
+静态核验成功退出 0，仅输出 PILOT_STATIC_MATCH_NO_AUTHORIZATION。失败退出 1，
+仅输出 PILOT_VERSION_CHECK_FAILED。核验前后均不写文件。计划采用 Unix 毫秒时间，包含 notBefore，
+不含 expires。两者必须是非负安全整数且前者严格小于后者。进入核验及完成核验时均须在窗口内。
+外层 namespaceUid 是原材料空间 UID，不能和业务空间或集群 UID 混同。离线只检查其格式和经独评固定的原文，
+目标实况由原安装方另核。选版原件还须有 approvedMainSha，核对应用仓地址及原应用提交至核准 main
+再至本地 origin/main 的祖先关系。这些检查不证明远端分支保护或实际授信。
+
+## 当前授权和见证的停止点
+
+不带参数的正式检查、登记变更和登记状态结论均需独立的当前查询。**当前没有经核实的独立保管方和查询工具**，
+[正式查询边界](../pilot-current-source.ts) 固定拒绝。缺证、超时、撤销或冲突时均不能授权、占号、作废、提交、
+确认或报告仍在登记中。允许保留原记录和只读静态核对，不能把未知当作未发生。
+
+- 原私有评审和同树提交只能证明来源。原独评方基于最终合入值核此次用途和版本，原权限方另保管新的审批原件及当前撤销状态。
+  角色名、同账号其他会话、本地目录或恢复的历史副本都不能证明当前许可。
+- [查询与条件推进合同](../pilot-current.ts) 仅向写端之外的权威来源传原操作号、动作和一次随机挑战。
+  核原始授权、唯一匹配、当前动作、窗口、记录摘要和最新链头。登记前不要求最终包审批。
+  每次查询必须重新判定，不得让调用者选择实现。测试替身只在隔离子进程或测试模块加载器中装配。
+- 见证位置须独立于本机及备份，且仅原权限方可推进。推进者从自身历史核实完整前缀与下一事件，
+  在旧 UID、资源版本、序号及摘要均一致时只推进一项，回读同一位置和新资源版本。
+  返回未知只能按原位置核对。仍见旧值不能排除迟到写，不能重投。无独立记录、无唯一推进者或无法排除共同回退时保持停用。
 
 ## 私下定版和独评
 
@@ -42,7 +61,7 @@ node deploy/ack/runners/pilot-version-check.ts
 仅定位原操作目录的 version.json，内容只有 version 和 operation。目录名等于操作 UUID。
 原权限方须在独立只读位置提供 witness.json，包含最新 sequence 和 sha256，不能由登记者自行指定最新状态。
 每项按序排他追加，保存序号、前项 SHA-256 和事件，落盘后复验完整链。版本和操作一一对应。
-新进程须等独立见证核对最新序号及原始记录摘要后再操作。不可用空库代替历史，整体回退也要与外部见证比较。
+登记、原操作核对和后续每个阶段均须独立核对最新序号及原始记录摘要。不可用空库代替历史，整体回退也要与外部见证比较。
 
 ```sh
 node deploy/ack/runners/pilot-registration.ts reserve
@@ -53,7 +72,8 @@ node deploy/ack/runners/pilot-registration.ts status
 把历史操作、已用号及所有永久作废号整理成 legacy.json 的事件数组，独立计算迁入后的见证。
 仅空目录可用同一入口的 migrate 一次性迁入，原留痕此后只读。记录不完整、并发冲突或迁移中断只对账。
 同一入口的 void 只允许已登记且未产生提交意图的原操作，作废后不可复用。
-产生提交意图后，创建响应的 UID 及确认结果沿原历史追加，不双写另一份登记簿。
+产生提交意图后，只有原进程持有的一次性凭据可以核实该意图用于当次提交。
+凭据首次核对时即消耗，核对不明时只能另查原操作。创建响应的 UID 及确认结果沿原历史追加，不双写另一份登记簿。
 
 私有独评方和原维护者分别按最终合入的完整私有提交复算，验证该提交在获准的 origin/main 历史中。
 同树的评审提交不能替代最终合入值。按固定提交读取 Git blob，禁止读取工作区内容。

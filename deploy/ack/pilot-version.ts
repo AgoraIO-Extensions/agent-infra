@@ -75,15 +75,22 @@ export function checkPilotBinding(value: PilotBinding) {
 
 // The reviewed application commit contains only the opaque version and whole-package digest.
 // Resolve the blob from HEAD, never from a mutable workspace file or a branch name.
-export function pilotSelection(app: string, expectedCommit: string): PilotSelection {
+export function pilotSelection(app: string, expectedCommit: string, approvedMain?: string): PilotSelection {
 	try {
 		assert(commit.test(expectedCommit));
 		const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", app, ...args], {
 			env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-				GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0" },
+				GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_GRAFT_FILE: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
 			stdio: ["ignore", "pipe", "pipe"], timeout: 10_000, maxBuffer: 1024,
 		}).toString("utf8");
 		assert(git("rev-parse", "HEAD").trim() === expectedCommit);
+		if (approvedMain !== undefined) {
+			assert(commit.test(approvedMain) && git("cat-file", "-t", approvedMain).trim() === "commit");
+			const origin = git("config", "--local", "--no-includes", "--null", "--get-all", "remote.origin.url");
+			assert(/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)AgoraIO-Extensions\/agent-infra(?:\.git)?\0$/u.test(origin));
+			git("merge-base", "--is-ancestor", expectedCommit, approvedMain);
+			git("merge-base", "--is-ancestor", approvedMain, "refs/remotes/origin/main");
+		}
 		const path = "deploy/ack/pilot-selection.json";
 		const row = git("ls-tree", "-z", expectedCommit, "--", path);
 		assert(/^100644 blob [a-f0-9]{40}\tdeploy\/ack\/pilot-selection\.json\0$/u.test(row));

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -61,6 +67,24 @@ test("selection is one reviewed blob, never a worktree value, duplicate, symlink
 	writeFileSync(f.selectionFile, "uncommitted");
 	assert.deepEqual(pilotSelection(f.app, f.sourceSha), f.approved);
 	assert.throws(() => pilotSelection(f.app, "main"));
+	assert.deepEqual(pilotSelection(f.app, f.sourceSha, f.sourceSha), f.approved);
+	f.git(
+		"-C",
+		f.app,
+		"remote",
+		"set-url",
+		"origin",
+		"https://fixture.invalid/unrelated.git",
+	);
+	assert.throws(() => pilotSelection(f.app, f.sourceSha, f.sourceSha));
+	f.git(
+		"-C",
+		f.app,
+		"remote",
+		"set-url",
+		"origin",
+		"https://github.com/AgoraIO-Extensions/agent-infra.git",
+	);
 	for (const raw of [
 		"{}",
 		"[]",
@@ -359,15 +383,32 @@ test("offline verifier checks independent protected approval, exact source and s
 	evidence(`${operation}.selection.json`, {
 		operation,
 		approvedAppSha: f.sourceSha,
+		approvedMainSha: f.sourceSha,
 		...f.approved,
 	});
-	const run = () =>
-		spawnSync(
+	const snapshot = () =>
+		readdirSync(f.dir, { recursive: true, withFileTypes: true })
+			.filter((d) => d.isFile())
+			.map((d) => {
+				const path = join(d.parentPath, d.name);
+				return [path, pilotDigest(readFileSync(path))];
+			})
+			.sort();
+	const run = (staticOnly = true, live = false) => {
+		const earlier = snapshot();
+		const status = spawnSync(
 			process.execPath,
 			[
 				"--import",
 				join(import.meta.dirname, "support/pilot-authority-fs.mjs"),
+				...(live
+					? [
+							"--import",
+							join(import.meta.dirname, "support/pilot-check-owner.mjs"),
+						]
+					: []),
 				"deploy/ack/runners/pilot-version-check.ts",
+				...(staticOnly ? ["--static-only"] : []),
 			],
 			{
 				env: {
@@ -380,10 +421,157 @@ test("offline verifier checks independent protected approval, exact source and s
 				encoding: "utf8",
 			},
 		);
+		assert.deepEqual(snapshot(), earlier);
+		return status;
+	};
 	const before = readdirSync(f.records, { recursive: true });
 	const result = run();
 	assert.equal(result.status, 0, result.stderr);
-	assert.equal(result.stdout, "PILOT_VERSION_CHECK_PASSED\n");
+	assert.equal(result.stdout, "PILOT_STATIC_MATCH_NO_AUTHORIZATION\n");
+	assert.equal(run(false).status, 1);
+	const owner = {
+		operation,
+		version: f.binding.version,
+		witness: f.witness,
+		decision: "approved",
+		records: {
+			plan: pilotDigest(JSON.stringify(f.plan)),
+			approval: scopeSha256,
+			selection: pilotDigest(
+				JSON.stringify({
+					operation,
+					approvedAppSha: f.sourceSha,
+					approvedMainSha: f.sourceSha,
+					...f.approved,
+				}),
+			),
+		},
+	};
+	writeFileSync(join(f.dir, "outside"), JSON.stringify(owner));
+	assert.equal(run(false, true).status, 0);
+	for (const changed of [
+		{ decision: "revoked" },
+		{ decision: "superseded" },
+		{ witness: { sequence: 2, sha256: "b".repeat(64) } },
+		{ operation: "another" },
+	]) {
+		writeFileSync(
+			join(f.dir, "outside"),
+			JSON.stringify({ ...owner, ...changed }),
+		);
+		assert.equal(run(false, true).status, 1);
+		assert.deepEqual(readdirSync(f.records, { recursive: true }), before);
+	}
+	rmSync(join(f.dir, "outside"));
+	assert.equal(run(false, true).status, 1);
+	const original = structuredClone(f.plan);
+	const role = JSON.parse(
+		readFileSync(join(control, `${operation}.review.json`), "utf8"),
+	);
+	rmSync(join(control, `${operation}.review.json`));
+	assert.equal(run(false, true).status, 1);
+	evidence(`${operation}.review.json`, role);
+	writeFileSync(
+		join(f.dir, "outside"),
+		JSON.stringify({ ...owner, decision: "revoked" }),
+	);
+	assert.equal(run(false, true).status, 1);
+	const oldCommit = f.binding.helmCommit;
+	const identicalTree = f.git("rev-parse", `${oldCommit}^{tree}`);
+	const sameTreeCommit = f.git(
+		"commit-tree",
+		identicalTree,
+		"-p",
+		oldCommit,
+		"-m",
+		"different review",
+	);
+	assert.notEqual(sameTreeCommit, oldCommit);
+	f.plan.binding.helmCommit = sameTreeCommit;
+	f.plan.helmMain = sameTreeCommit;
+	f.git("update-ref", "refs/remotes/origin/main", sameTreeCommit);
+	f.save();
+	evidence(`${operation}.review.json`, {
+		...role,
+		planSha256: pilotDigest(JSON.stringify(f.plan)),
+	});
+	assert.equal(run().status, 1);
+	f.plan.binding.helmCommit = oldCommit;
+	f.plan.helmMain = original.helmMain;
+	f.git("update-ref", "refs/remotes/origin/main", original.helmMain);
+	f.save();
+	evidence(`${operation}.review.json`, role);
+	evidence(`${operation}.selection.json`, {
+		operation,
+		approvedAppSha: f.sourceSha,
+		approvedMainSha: "b".repeat(40),
+		...f.approved,
+	});
+	assert.equal(run().status, 1);
+	evidence(`${operation}.selection.json`, {
+		operation,
+		approvedAppSha: f.sourceSha,
+		approvedMainSha: f.sourceSha,
+		...f.approved,
+	});
+
+	for (const namespaceUid of [
+		undefined,
+		"",
+		f.binding.namespaceUid,
+		f.binding.clusterUid,
+	]) {
+		f.plan.namespaceUid = namespaceUid;
+		f.save();
+		evidence(`${operation}.review.json`, {
+			installer,
+			sha256,
+			scopeSha256,
+			planSha256: pilotDigest(JSON.stringify(f.plan)),
+		});
+		assert.equal(run().status, 1);
+	}
+	Object.assign(f.plan, original);
+	const now = Date.now();
+	for (const [notBefore, expires] of [
+		[now - 7200000, now - 3600000],
+		[now + 60000, now + 120000],
+		[now, now],
+		[now, now - 1],
+		[undefined, now + 50000],
+		[now - 1, undefined],
+		[String(now - 1), now + 50000],
+		[now - 100, Number.MAX_SAFE_INTEGER + 1],
+	]) {
+		f.plan.notBefore = notBefore;
+		f.plan.expires = expires;
+		f.save();
+		evidence(`${operation}.review.json`, {
+			installer,
+			sha256,
+			scopeSha256,
+			planSha256: pilotDigest(JSON.stringify(f.plan)),
+		});
+		const failure = run();
+		assert.equal(failure.status, 1);
+		assert.equal(failure.stderr, "PILOT_VERSION_CHECK_FAILED\n");
+		assert.equal(failure.stdout, "");
+		assert.deepEqual(readdirSync(f.records, { recursive: true }), before);
+	}
+	Object.assign(f.plan, original);
+	f.save();
+	evidence(`${operation}.review.json`, {
+		installer,
+		sha256,
+		scopeSha256,
+		planSha256: pilotDigest(JSON.stringify(f.plan)),
+	});
+	assert.equal(run(false).status, 1);
+	evidence(`${operation}.review.json`, {
+		previousReview: "PASS",
+		tree: "same",
+	});
+	assert.equal(run().status, 1);
 	assert.equal(result.stderr, "");
 	const full = direct(f);
 	assert.ok(full.equals(f.bytes));
@@ -436,4 +624,13 @@ test("both independently computed private scope vectors preserve tuple ordering"
 		hash(),
 		"5e70b9e80af6b9e5393a0602cdc9957dc79bf6e3099f47fcd2877ded72d292f0",
 	);
+});
+
+test("pilot plan authorization interval includes notBefore and excludes expires", async (t) => {
+	const { checkPilotWindow } = await import("../deploy/ack/pilot-current.ts");
+	t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+	assert.doesNotThrow(() => checkPilotWindow(1000, 1001));
+	assert.throws(() => checkPilotWindow(1001, 1002));
+	t.mock.timers.tick(1);
+	assert.throws(() => checkPilotWindow(1000, 1001));
 });
