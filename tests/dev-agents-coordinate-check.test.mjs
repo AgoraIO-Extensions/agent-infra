@@ -190,7 +190,7 @@ function fixture(t) {
 			return JSON.stringify({
 				ok: true,
 				result: {
-					hostScope: host,
+					hostScope: { hostIds: ["local"], omittedHostIds: [] },
 					truncated: false,
 					agents: f.openAgents(host),
 				},
@@ -1556,7 +1556,7 @@ function cliFixture(t) {
 			"orca",
 			`case "$1 $2" in
   "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
-  "agent list") case "$*" in *10.90.0.129*) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: remote, agents: f.openAgents("local"), truncated: false } })}' ;; *) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: "local", agents: f.openAgents("local"), truncated: false } })}' ;; esac ;;
+  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: f.openAgents("local"), truncated: false } })}' ;;
   *) exit 2 ;;
 esac`,
 		);

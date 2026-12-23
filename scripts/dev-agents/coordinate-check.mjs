@@ -107,6 +107,28 @@ function check(ok) {
 	if (!ok) throw new Error("missing-or-invalid-fields");
 }
 
+export function validHostScope(scope) {
+	if (!scope || typeof scope !== "object") return false;
+	if (
+		!Array.isArray(scope.hostIds) ||
+		!scope.hostIds.length ||
+		!scope.hostIds.every((id) => typeof id === "string" && id)
+	)
+		return false;
+	if (
+		!Array.isArray(scope.omittedHostIds) ||
+		!scope.omittedHostIds.every((id) => typeof id === "string" && id)
+	)
+		return false;
+	return (
+		scope.omittedHostSelectors === undefined ||
+		(Array.isArray(scope.omittedHostSelectors) &&
+			scope.omittedHostSelectors.every(
+				(selector) => selector && typeof selector === "object",
+			))
+	);
+}
+
 // Only comments and reviews have a parent author to compare with. Issues
 // and PRs may be edited and cannot authorize themselves by matching their ID.
 function trusted(row, parent) {
@@ -793,6 +815,7 @@ function collect(run, now, previous) {
 		units: {},
 		coordinatorIssues: [],
 		coordinatorClaims: [],
+		delegationInvalid: false,
 		deployments: {},
 		held: [],
 	};
@@ -931,10 +954,16 @@ function collect(run, now, previous) {
 		if (number === 6017 && typeof row.body === "string") {
 			for (const line of row.body.split(/\r?\n/)) {
 				if (!/交给交付协调调度/.test(line)) continue;
-				const coordinator = /主会话\s+`?([^`\s]+)`?/.exec(line)?.[1];
-				if (coordinator) facts.coordinatorClaims.push(coordinator);
-				for (const id of line.matchAll(/#([1-9]\d*)/g))
-					facts.coordinatorIssues.push(Number(id[1]));
+				const match =
+					/^主会话\s+`([^`]+)`\s+名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。$/u.exec(
+						line.trim(),
+					);
+				if (!match) {
+					facts.delegationInvalid = true;
+					continue;
+				}
+				facts.coordinatorClaims.push(match[1]);
+				facts.coordinatorIssues.push(6015, 6029, 6039);
 			}
 		}
 	}
@@ -1068,7 +1097,10 @@ export function readGitHubRound({
 					...cached,
 					lanes: serializeLanes(cached.lanes),
 				});
-			} else cached.lanes = hydrateLanes(cached.lanes);
+			} else {
+				if (!validLanes(cached.lanes)) throw new Error("github-cache");
+				cached.lanes = hydrateLanes(cached.lanes);
+			}
 			return cached;
 		}
 		const facts = validate(collect(run, now, previous), previous, now);
@@ -1087,32 +1119,77 @@ export function readCachedLanes({ dir, now = Date.now() } = {}) {
 		const facts = read("github");
 		if (!facts || facts.round < Math.floor(now / interval)) return null;
 		const lanes = facts.lanes;
-		check(
-			lanes &&
-				typeof lanes === "object" &&
-				Array.isArray(lanes.sessions) &&
-				Array.isArray(lanes.unreadableHosts) &&
-				lanes.unreadableHosts.every(
-					(host) => host === "local" || host === remote,
-				) &&
-				(lanes.identityUnreadable === undefined ||
-					(Array.isArray(lanes.identityUnreadable) &&
-						lanes.identityUnreadable.every(
-							(host) => host === "local" || host === remote,
-						))) &&
-				lanes.hosts &&
-				lanes.workspaces &&
-				lanes.sessions.every(
-					(row) =>
-						row &&
-						typeof row.orcaSessionId === "string" &&
-						typeof row.state === "string" &&
-						typeof row.workspace === "string" &&
-						(row.host === "local" || row.host === remote),
-				),
-		);
+		check(validLanes(lanes));
 		return hydrateLanes(lanes);
 	});
+}
+
+function validLanes(lanes) {
+	return (
+		lanes &&
+		typeof lanes === "object" &&
+		Array.isArray(lanes.sessions) &&
+		Array.isArray(lanes.unreadableHosts) &&
+		lanes.unreadableHosts.every(
+			(host) => host === "local" || host === remote,
+		) &&
+		(lanes.identityUnreadable === undefined ||
+			(Array.isArray(lanes.identityUnreadable) &&
+				lanes.identityUnreadable.every(
+					(host) => host === "local" || host === remote,
+				))) &&
+		(lanes.missingIdentities === undefined ||
+			(Array.isArray(lanes.missingIdentities) &&
+				lanes.missingIdentities.every(
+					(identity) => typeof identity === "string",
+				))) &&
+		lanes.hosts &&
+		lanes.workspaces &&
+		lanes.sessions.every(
+			(row) =>
+				row &&
+				typeof row.orcaSessionId === "string" &&
+				typeof row.state === "string" &&
+				typeof row.workspace === "string" &&
+				(row.host === "local" || row.host === remote),
+		) &&
+		["local", remote].every((host) => {
+			const value = lanes.hosts?.[host];
+			if (!value && lanes.unreadableHosts.includes(host)) return true;
+			return (
+				value && Number.isSafeInteger(value.developers) && value.developers >= 0
+			);
+		}) &&
+		["local", remote].every(
+			(host) =>
+				Array.isArray(lanes.workspaces?.[host]) &&
+				lanes.workspaces[host].every(
+					(workspace) => typeof workspace === "string",
+				),
+		) &&
+		Array.isArray(lanes.owners) &&
+		lanes.owners.every((owner) => typeof owner === "string") &&
+		Array.isArray(lanes.running) &&
+		lanes.running.every((identity) => typeof identity === "string") &&
+		Array.isArray(lanes.coordinatorSessions ?? []) &&
+		Array.isArray(lanes.coordinatorWorkers ?? []) &&
+		Array.isArray(lanes.activeIssues) &&
+		lanes.activeIssues.every(positive) &&
+		Array.isArray(lanes.activeMaps) &&
+		lanes.activeMaps.every(positive) &&
+		lanes.laneOwners &&
+		typeof lanes.laneOwners === "object" &&
+		Object.entries(lanes.laneOwners).every(
+			([number, owners]) =>
+				positive(Number(number)) &&
+				Array.isArray(owners) &&
+				owners.every((owner) => typeof owner === "string"),
+		) &&
+		Array.isArray(lanes.laneHeld) &&
+		lanes.laneHeld.every(
+			(row) => typeof row?.item === "string" && typeof row.reason === "string",
+		)
+	);
 }
 
 const cli =
@@ -1210,6 +1287,7 @@ function machines(run, held, previous, home = homedir()) {
 	const coordinatorSessions = new Set();
 	const coordinatorWorkers = new Set();
 	const identityUnreadable = new Set();
+	const missingIdentities = new Set();
 	let chats;
 	for (const name of Object.keys(limits.developers)) {
 		let developers = 0;
@@ -1218,7 +1296,9 @@ function machines(run, held, previous, home = homedir()) {
 			const { ok, result } = JSON.parse(
 				run(cli, ["agent", "list", "--environment", name, "--json"]),
 			);
-			check(ok && result.hostScope === name && Array.isArray(result.agents));
+			check(
+				ok && validHostScope(result.hostScope) && Array.isArray(result.agents),
+			);
 			for (const row of result.agents) {
 				if (
 					(row.state === "done" &&
@@ -1327,6 +1407,23 @@ function machines(run, held, previous, home = homedir()) {
 			];
 			continue;
 		}
+		const currentIds = new Set(
+			sessions
+				.filter(({ host: current }) => current === name)
+				.map((row) => row.orcaSessionId),
+		);
+		for (const row of previous?.sessions ?? []) {
+			if (
+				row.host !== name ||
+				!row.orcaSessionId ||
+				currentIds.has(row.orcaSessionId) ||
+				row.state === "done"
+			)
+				continue;
+			if (row.thread) missingIdentities.add(row.thread);
+			if (row.agent === "kiro")
+				missingIdentities.add(`kiro-${row.orcaSessionId}`);
+		}
 		hosts[name] = { developers };
 	}
 	return {
@@ -1338,6 +1435,7 @@ function machines(run, held, previous, home = homedir()) {
 		coordinatorSessions,
 		coordinatorWorkers,
 		identityUnreadable,
+		missingIdentities,
 		owners: new Set(Object.values(workspaces).flat()),
 	};
 }
@@ -1385,7 +1483,7 @@ function laneFacts(facts, lanes) {
 		...(lanes.coordinatorWorkers ?? []),
 	]);
 	const delegatedClaims = new Set(
-		[...(facts.coordinatorClaims ?? []), env.CODEX_THREAD_ID].filter(Boolean),
+		(facts.coordinatorClaims ?? []).filter(Boolean),
 	);
 	const activeIssues = new Set();
 	const activeMaps = new Set();
@@ -1412,7 +1510,12 @@ function laneFacts(facts, lanes) {
 		lanes?.identityUnreadable instanceof Set
 			? lanes.identityUnreadable.size > 0
 			: (lanes?.identityUnreadable ?? []).length > 0;
+	const missingIdentities = new Set(lanes?.missingIdentities ?? []);
 	for (const row of Object.values(facts.issues)) {
+		if (facts.delegationInvalid && delegated.has(row.number)) {
+			hold(row.number, "delegation-unreadable");
+			continue;
+		}
 		if (
 			!row.claim ||
 			coordinatorOwned.has(row.claim) ||
@@ -1421,6 +1524,8 @@ function laneFacts(facts, lanes) {
 			continue;
 		if (running.has(row.claim)) {
 			mark(row.number, runningByIdentity.get(row.claim));
+		} else if (missingIdentities.has(row.claim)) {
+			hold(row.number, "session-missing");
 		} else if (unknownStatus || unknownIdentity) {
 			const root = graph.rootOf(row.number);
 			const unit = facts.units[root];
@@ -1431,17 +1536,12 @@ function laneFacts(facts, lanes) {
 	}
 	for (const row of Object.values(facts.observed)) {
 		const owner = row?.owner;
-		if (
-			!owner ||
-			!positive(row?.issue) ||
-			coordinatorOwned.has(owner) ||
-			(delegated.has(row.issue) &&
-				delegatedClaims.has(facts.issues[row.issue]?.claim))
-		)
+		if (!owner || !positive(row?.issue) || coordinatorOwned.has(owner))
 			continue;
 		if (runningHashes.has(owner)) {
 			mark(row.issue, runningByHash.get(owner));
-		} else if (unknownStatus || unknownIdentity) hold(row.issue);
+		} else if (missingIdentities.has(owner)) hold(row.issue, "session-missing");
+		else if (unknownStatus || unknownIdentity) hold(row.issue);
 	}
 	for (const [workspace, sessionId] of activeWorkspaces) {
 		const match = /^(dev|review)-(\d+)$/.exec(workspace);
@@ -1546,6 +1646,7 @@ function serializeLanes(lanes) {
 		coordinatorSessions: [...(lanes.coordinatorSessions ?? [])],
 		coordinatorWorkers: [...(lanes.coordinatorWorkers ?? [])],
 		identityUnreadable: [...(lanes.identityUnreadable ?? [])],
+		missingIdentities: [...(lanes.missingIdentities ?? [])],
 	};
 }
 
@@ -1566,6 +1667,7 @@ function hydrateLanes(lanes) {
 		coordinatorSessions: new Set(lanes.coordinatorSessions ?? []),
 		coordinatorWorkers: new Set(lanes.coordinatorWorkers ?? []),
 		identityUnreadable: new Set(lanes.identityUnreadable ?? []),
+		missingIdentities: new Set(lanes.missingIdentities ?? []),
 	};
 }
 
@@ -1995,7 +2097,20 @@ export function coordinateCheck({
 	run = execute,
 	home = homedir(),
 } = {}) {
-	const facts = readGitHubRound({ dir, now, run, home });
+	let facts;
+	try {
+		facts = readGitHubRound({ dir, now, run, home });
+	} catch (error) {
+		if (error?.message === "github-cache")
+			return {
+				round: Math.floor(now / interval),
+				readAt: now,
+				events: [],
+				sessions: [],
+				held: [{ item: "github-cache", reason: "cache-unreadable" }],
+			};
+		throw error;
+	}
 	return transaction(dir, (read, write) => {
 		const previous = read("snapshot");
 		const { round, readAt } = facts;

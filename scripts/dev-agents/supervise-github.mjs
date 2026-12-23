@@ -71,6 +71,12 @@ export function github(run, dir, now, findings, lanes, home) {
 			signal: "supervisor-unreadable",
 			source: host === "10.90.0.129" ? "remote-list" : "orca-list",
 		});
+	for (const host of facts.lanes?.identityUnreadable ?? [])
+		findings.push({
+			signal: "supervisor-unreadable",
+			source: "orca-binding",
+			host,
+		});
 	const affected = new Set(
 		facts.held.map((h) => h.issue).filter(positiveNumber),
 	);

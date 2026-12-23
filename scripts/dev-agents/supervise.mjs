@@ -13,7 +13,12 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { issueOf, parseWorktrees } from "./cleanup.mjs";
-import { identityKey, readCachedLanes, remote } from "./coordinate-check.mjs";
+import {
+	identityKey,
+	readCachedLanes,
+	remote,
+	validHostScope,
+} from "./coordinate-check.mjs";
 import { linesBackward } from "./hook.mjs";
 import { simpleCommands } from "./shell.mjs";
 import {
@@ -589,7 +594,11 @@ function collect(run, findings, home, now, dir) {
 				unreadableHosts.push(host);
 				continue;
 			}
-			if (!Array.isArray(list.agents) || list.truncated) {
+			if (
+				!validHostScope(list.hostScope) ||
+				!Array.isArray(list.agents) ||
+				list.truncated
+			) {
 				findings.push({ signal: "supervisor-unreadable", source });
 				if (!Array.isArray(list.agents)) continue;
 			}
@@ -625,8 +634,28 @@ function collect(run, findings, home, now, dir) {
 	);
 	sessions.splice(0, sessions.length, ...eligibleSessions);
 	if (!sessions.length) return;
+	const projectedSessions = sessions.map(({ host, session }) => {
+		const projected = { host, ...session, thread: null, bindingError: false };
+		if (host === "local" && session.agent === "codex") {
+			try {
+				const record = binding(home, session);
+				if (
+					record.provider !== session.agent ||
+					record.workspace !== session.worktreeId ||
+					record.host !== "local" ||
+					!Number.isSafeInteger(record.createdAt) ||
+					record.createdAt <= 0
+				)
+					throw new Error();
+				projected.thread = record.thread;
+			} catch {
+				projected.bindingError = true;
+			}
+		}
+		return projected;
+	});
 	const laneInput = cachedLanes ?? {
-		sessions: sessions.map(({ host, session }) => ({ host, ...session })),
+		sessions: projectedSessions,
 		unreadableHosts,
 		hosts: Object.fromEntries(
 			["local", remote].map((host) => [
@@ -654,7 +683,7 @@ function collect(run, findings, home, now, dir) {
 			]),
 		),
 		owners: new Set(
-			sessions.map(({ session }) => session?.workspace).filter(Boolean),
+			projectedSessions.map((session) => session?.workspace).filter(Boolean),
 		),
 	};
 	const api = attempt("github", () =>

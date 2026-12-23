@@ -138,7 +138,7 @@ function fixture(t) {
 				return JSON.stringify({
 					ok: true,
 					result: {
-						hostScope: args.includes(remote) ? remote : "local",
+						hostScope: { hostIds: ["local"], omittedHostIds: [] },
 						agents,
 					},
 				});
@@ -326,7 +326,7 @@ test("CLI keeps local and 129 list outages independent across rounds and cools d
 		orca,
 		`#!/bin/sh
 if [ "$4" = "$OFFLINE" ]; then echo PRIVATE >&2; exit 1; fi
-printf '%s' '{"ok":true,"result":{"agents":[]}}'
+printf '%s' '{"ok":true,"result":{"hostScope":{"hostIds":["local"],"omittedHostIds":[]},"agents":[]}}'
 `,
 		{ mode: 0o700 },
 	);
@@ -1221,8 +1221,8 @@ esac`,
 		"orca",
 		`printf '%s orca %s %s %s\\n' "$PPID" "$1" "$2" "$4" >> "$HOME/reads"
 case "$1 $2 $4" in
-"agent list local") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: "local", agents: [agent] } })}' ;;
-"agent list ${remote}") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: remote, agents: [] } })}' ;;
+"agent list local") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: [agent] } })}' ;;
+"agent list ${remote}") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: [] } })}' ;;
 "agent read --limit") printf '%s' '${JSON.stringify({ ok: true, result: { entries: failures(5) } })}' ;;
 	*) exit 2 ;;
 esac`,
@@ -2052,11 +2052,14 @@ esac`,
 	);
 	const list = JSON.stringify({
 		ok: true,
-		result: { agents: [{ ...agent, createdAt: Date.now() }] },
+		result: {
+			hostScope: { hostIds: ["local"], omittedHostIds: [] },
+			agents: [{ ...agent, createdAt: Date.now() }],
+		},
 	});
 	install(
 		"orca",
-		`if [ "$4" = ${remote} ]; then printf '%s' '{"ok":true,"result":{"agents":[]}}'; elif [ "$2" = list ]; then printf '%s' '${list}'; else printf '%s' "$ENTRIES"; fi`,
+		`if [ "$4" = ${remote} ]; then printf '%s' '{"ok":true,"result":{"hostScope":{"hostIds":["local"],"omittedHostIds":[]},"agents":[]}}'; elif [ "$2" = list ]; then printf '%s' '${list}'; else printf '%s' "$ENTRIES"; fi`,
 	);
 	function cli(entries) {
 		const result = spawnSync(
