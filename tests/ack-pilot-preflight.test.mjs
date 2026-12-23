@@ -377,45 +377,78 @@ test("the protected pilot CLI submits once without a production ledger and write
 	assert.deepEqual(read(directory, "kube.json").resources, {});
 });
 
-test("the signed pilot dispatch uses the delivered version with private Git blocked and fails closed without independent approval", async (t) => {
+test("the signed pilot CLI selects the published app blob and consumes only the isolated immutable version", async (t) => {
 	const f = inputFixture(t);
-	const app = join(f.dir, "app");
-	f.git("init", "-q", "-b", "main", app);
-	f.git(
-		"-C",
-		app,
-		"-c",
-		"user.name=fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"commit",
-		"-qm",
-		"application",
-		"--allow-empty",
-	);
-	f.binding.sourceSha = f.git("-C", app, "rev-parse", "HEAD");
+	const absent = f.cli("prepare", "normal", false);
+	assert.equal(absent.status, 1);
+	assert.equal(absent.stderr.trim(), "RUNNER_INSTALL_PILOT_INPUT_INVALID");
+	assert.deepEqual(f.state.trace, []);
 	for (const step of ["prepare", "submit"]) {
 		const result = f.cli(step);
 		assert.equal(result.status, 0, result.stderr);
 	}
+	const release = resolvePilotRelease(
+		"v1.2.3",
+		dispatch,
+		pilotPublication(f.sourceSha, dispatch, "v1.2.3").api,
+	);
+	const publication = JSON.stringify(release);
+	const { pilotDigest } = await import("../deploy/ack/pilot-version.ts");
+	const releaseSha256 = pilotDigest(publication);
+	const execution = {
+		workflowSha: dispatch,
+		run: "111",
+		attempt: "2",
+		job: "77",
+		tag: release.version,
+		sourceSha: f.sourceSha,
+		releaseSha256,
+	};
+	f.state.authority.execution = execution;
+	f.state.role = "pilot-read";
 	const git = childProcess
 		.execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" })
 		.trim();
 	writeFileSync(
 		join(f.bin, "git"),
-		`#!/bin/sh\nif [ "$1" = init ]; then exit 0; fi\nif [ "$3" = fetch ]; then echo blocked-fetch >> "${f.dir}/trace"; exit 1; fi\nif [ "$*" != "-C ${app} rev-parse HEAD" ]; then echo denied >> "${f.dir}/trace"; exit 1; fi\nexec "${git}" "$@"\n`,
+		`#!/bin/sh\nif [ "$1" != --no-replace-objects ] || [ "$3" != "${f.app}" ]; then echo forbidden >> "${f.dir}/git"; exit 1; fi\ncase "$4" in rev-parse|ls-tree|cat-file) exec "${git}" "$@";; *) echo forbidden >> "${f.dir}/git"; exit 1;; esac\n`,
 		{ mode: 0o700 },
 	);
-	writeFileSync(
-		join(f.dir, "pilot-release.json"),
-		JSON.stringify(
-			resolvePilotRelease(
-				f.binding.tag,
-				dispatch,
-				pilotPublication(f.binding.sourceSha, dispatch, f.binding.tag).api,
-			),
-		),
+	writeFileSync(join(f.dir, "git"), "");
+	writeFileSync(join(f.dir, "pilot-release.json"), publication);
+	// A later workspace edit must not replace the reviewed selection.
+	writeFileSync(f.selectionFile, '{"version":"latest"}');
+	const { issuedGrant } = await import("./support/pilot-service.mjs");
+	const { pilotReaderSubject } = await import("../deploy/ack/pilot-access.ts");
+	f.state.authority.expires = Date.now() + 25 * 60 * 60 * 1000;
+	const grant = issuedGrant(f.state);
+	writeFileSync(join(f.independent, "approval.json"), JSON.stringify(grant), {
+		mode: 0o600,
+	});
+	const certificate = childProcess.execFileSync(
+		"openssl",
+		[
+			"req",
+			"-config",
+			"/dev/null",
+			"-x509",
+			"-newkey",
+			"ec",
+			"-pkeyopt",
+			"ec_paramgen_curve:prime256v1",
+			"-nodes",
+			"-keyout",
+			"/dev/null",
+			"-days",
+			"1",
+			"-subj",
+			`/CN=${pilotReaderSubject(grant)}`,
+			"-addext",
+			"basicConstraints=critical,CA:FALSE",
+		],
+		{ stdio: ["ignore", "pipe", "pipe"] },
 	);
+	writeFileSync(join(f.independent, "tls.crt"), certificate, { mode: 0o600 });
 	const endpoints = localIssuer(f.dir, await authorized(t));
 	const env = {
 		...process.env,
@@ -423,64 +456,74 @@ test("the signed pilot dispatch uses the delivered version with private Git bloc
 		HOME: f.dir,
 		RUNNER_TEMP: f.dir,
 		GITHUB_WORKSPACE: f.dir,
-		PILOT_HELM_COMMIT: f.binding.helmCommit,
+		PILOT_TAG: release.version,
+		PILOT_JOB_ID: execution.job,
+		PILOT_PUBLICATION_SHA256: releaseSha256,
 	};
-	const run = (args) =>
-		childProcess.spawnSync(process.execPath, ["--import", endpoints, ...args], {
-			env,
-			encoding: "utf8",
-			timeout: 30000,
-		});
-	// Same signed job, release and private pin, with the existing Git entry blocked.
-	const direct = run(["deploy/ack/pilot-deploy.ts"]);
-	assert.equal(direct.status, 1);
-	assert.match(
-		direct.stderr,
-		/PILOT_HELM_FIXED_FETCH_FAILED stage=helm-fixed-fetch/,
+	const run = (change = {}, syntheticOwner = true) => {
+		f.flush();
+		const result = childProcess.spawnSync(
+			process.execPath,
+			[
+				"--import",
+				join(import.meta.dirname, "support/pilot-authority-fs.mjs"),
+				...(syntheticOwner
+					? [
+							"--import",
+							join(import.meta.dirname, "support/pilot-delivery-process.mjs"),
+						]
+					: []),
+				"--import",
+				endpoints,
+				"deploy/ack/pilot-deploy.ts",
+			],
+			{ env: { ...env, ...change }, encoding: "utf8", timeout: 60000 },
+		);
+		f.reload();
+		assert.equal(result.status, 1, result.stderr);
+		assert.doesNotMatch(
+			result.stdout + result.stderr,
+			/synthetic-private|fixture\.invalid|\.secrets|material\/|helm-repository/,
+		);
+		assert.equal(readFileSync(join(f.dir, "git"), "utf8"), "");
+		return result;
+	};
+	for (const change of [
+		{ PILOT_JOB_ID: "78" },
+		{ PILOT_PUBLICATION_SHA256: "0".repeat(64) },
+		{ PILOT_TAG: "v1.2.4" },
+	]) {
+		assert.match(run(change).stderr, /PILOT_(RELEASE|HELM_INPUTS)_INVALID/);
+	}
+	writeFileSync(
+		join(f.independent, "approval.json"),
+		JSON.stringify({ ...grant, operation: "synthetic-private" }),
 	);
-	const denied = run([
-		"--input-type=module",
-		"-e",
-		'import {runPilot} from "./deploy/ack/pilot-deploy.ts"; await runPilot(undefined);',
+	assert.match(run().stderr, /PILOT_EXECUTION_UNVERIFIED/);
+	writeFileSync(join(f.independent, "approval.json"), JSON.stringify(grant));
+	assert.equal(run({}, false).stderr.trim(), "PILOT_EXECUTION_UNVERIFIED");
+	f.state.scenario = "normal-runner";
+	assert.equal(run().stderr.trim(), "PILOT_EXECUTION_UNVERIFIED");
+	const originalCertificate = readFileSync(join(f.independent, "tls.crt"));
+	f.state.scenario = "normal";
+	writeFileSync(join(f.independent, "tls.crt"), "synthetic-private");
+	assert.equal(run().stderr.trim(), "PILOT_READER_CREDENTIAL_INVALID");
+	writeFileSync(join(f.independent, "tls.crt"), originalCertificate);
+	f.state.scenario = "broad";
+	assert.match(run().stderr, /PILOT_HELM_INPUTS_INVALID/);
+	assert.deepEqual(f.state.trace, ["attempt", "created", "verify"]);
+	f.state.scenario = "normal";
+	const result = run();
+	assert.match(result.stdout, /^PILOT_INPUT_VERIFIED\n$/);
+	// No real Helm, database or installation action. Stop at the first read.
+	assert.match(result.stderr, /Pilot step failed: list/);
+	assert.deepEqual(f.state.trace, [
+		"attempt",
+		"created",
+		"verify",
+		"consume",
+		"helm list",
 	]);
-	assert.equal(denied.status, 1);
-	assert.match(denied.stderr, /PILOT_INPUT_AUTHORIZATION_REQUIRED/);
-	const invoke = () =>
-		run([
-			"--input-type=module",
-			"-e",
-			`
-		import { runPilot } from "./deploy/ack/pilot-deploy.ts";
-		import { simulatedDelivery } from "./tests/support/pilot-input-fixture.mjs";
-		import { readFileSync } from "node:fs";
-		const read=(file)=>JSON.parse(readFileSync(process.env.HOME+"/"+file));
-		await runPilot(simulatedDelivery(read("proof"),read("object")));
-	`,
-		]);
-	const wrong = { ...f.approval("read"), expectedSha256: "1".repeat(64) };
-	writeFileSync(join(f.dir, "proof"), JSON.stringify(wrong));
-	const refused = invoke();
-	assert.match(refused.stderr, /PILOT_HELM_INPUTS_INVALID/);
-	assert.equal(
-		readFileSync(join(f.dir, "trace"), "utf8"),
-		"switch\nblocked-fetch\n",
-	);
-	writeFileSync(join(f.dir, "proof"), JSON.stringify(f.approval("read")));
-	const accepted = invoke();
-	// The synthetic Helm boundary intentionally stops at its first read.
-	assert.match(
-		accepted.stdout,
-		new RegExp(
-			`Pilot app ${f.binding.sourceSha}, chart ${f.binding.helmCommit}`,
-		),
-	);
-	assert.match(accepted.stderr, /Pilot step failed: list/);
-	assert.doesNotMatch(
-		accepted.stderr + accepted.stdout + refused.stderr + direct.stderr,
-		/synthetic-private|fixture\.invalid/,
-	);
-	assert.equal(
-		readFileSync(join(f.dir, "trace"), "utf8"),
-		"switch\nblocked-fetch\nhelm list\n",
-	);
+	assert.match(run().stderr, /PILOT_EXECUTION_UNVERIFIED/);
+	assert.equal(f.state.trace.filter((item) => item === "consume").length, 1);
 });

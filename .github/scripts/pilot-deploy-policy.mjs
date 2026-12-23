@@ -31,7 +31,9 @@ export function validatePilotWorkflow(errors, workflow) {
               '  pnpm -C "$root" install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...\n' +
               '  pnpm -C "$root" --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build\ndone\n'},
           {name: "Deploy digest-pinned images and publish Codex",
-            env: {PILOT_HELM_COMMIT: "${{ vars.PILOT_HELM_COMMIT }}", KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
+            env: {PILOT_TAG: "${{ inputs.tag }}",
+              PILOT_JOB_ID: "${{ steps.release.outputs.job }}",
+              PILOT_PUBLICATION_SHA256: "${{ steps.release.outputs.publication }}", KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
               PRODUCTION_DEPLOY_IDENTITY: "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}"},
             run: "node deploy/ack/pilot-deploy.ts"},
         ],

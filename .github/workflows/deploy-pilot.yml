@@ -66,7 +66,9 @@ jobs:
 
       - name: Deploy digest-pinned images and publish Codex
         env:
-          PILOT_HELM_COMMIT: ${{ vars.PILOT_HELM_COMMIT }}
+          PILOT_TAG: ${{ inputs.tag }}
+          PILOT_JOB_ID: ${{ steps.release.outputs.job }}
+          PILOT_PUBLICATION_SHA256: ${{ steps.release.outputs.publication }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
         run: node deploy/ack/pilot-deploy.ts

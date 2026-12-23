@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { resolvePilotRelease } from "../deploy/ack/pilot-release.ts";
+import { pilotJob, resolvePilotRelease } from "../deploy/ack/pilot-release.ts";
 
 import {
 	digest,
@@ -198,4 +198,44 @@ test("Helm's executable post-renderer preserves exact YAML and never prints a re
 	assert.equal(rejected.status, 1);
 	assert.equal(rejected.stdout, "");
 	assert.equal(rejected.stderr, "PILOT_IMAGE_CHECK_FAILED\n");
+});
+
+test("pilot requires one live deployment job and one matching publication", () => {
+	const env = {
+		GITHUB_RUN_ID: "11",
+		GITHUB_RUN_ATTEMPT: "2",
+		GITHUB_SHA: main,
+	};
+	const job = {
+		name: "deploy",
+		id: 77,
+		status: "in_progress",
+		run_id: 11,
+		run_attempt: 2,
+		head_sha: main,
+	};
+	const read = (jobs) =>
+		pilotJob(env, {
+			json(path) {
+				assert.equal(path, "actions/runs/11/attempts/2/jobs?per_page=100");
+				return { total_count: jobs.length, jobs };
+			},
+		});
+	assert.equal(read([job]), "77");
+	for (const jobs of [
+		[],
+		[job, job],
+		[{ ...job, run_attempt: 1 }],
+		[{ ...job, head_sha: sha }],
+		[{ ...job, name: "other" }],
+		[{ ...job, status: "completed" }],
+	])
+		assert.throws(() => read(jobs));
+	const { api, run } = publication();
+	const original = api.json;
+	api.json = (path) =>
+		path.startsWith("actions/workflows/")
+			? { total_count: 2, workflow_runs: [run, { ...run, id: 124 }] }
+			: original(path);
+	assert.throws(() => resolvePilotRelease(tag, main, api), /AMBIGUOUS/);
 });

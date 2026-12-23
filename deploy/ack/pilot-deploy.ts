@@ -3,21 +3,18 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
+import { inClusterKubernetesServer, kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import {
 	bootstrapPilot,
-	checkoutPilotChart,
 	PILOT_HELM_READ_TIMEOUT_MS,
 	PilotFailure,
-	pilotFailureCategory,
 	pilotIdentity,
-	preparePilot,
-	verifyPilotSource,
 } from "./pilot-bootstrap.ts";
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
 import { checkPilotImages } from "./pilot-images.ts";
-import type { PilotDelivery } from "./pilot-input.ts";
+import { pilotReadApproval } from "./pilot-access.ts";
+import { pilotDigest } from "./pilot-version.ts";
 import type { PilotRelease } from "./pilot-release.ts";
 
 type Target = { sourceCommit: string; namespace: string; namespaceUid: string; clusterUid: string; installationId: string };
@@ -73,7 +70,7 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	render(true);
 	backupPilotMigrations(app, attempt, kubectl);
 
-	console.info(`Deploying ${release.version} from revision ${previous}`);
+	console.info("PILOT_UPGRADE_STARTED");
 	upgrade();
 	// --atomic covers the first upgrade itself. Once it succeeds, a test or
 	// publication failure must restore the original catalog, not the pending one.
@@ -96,22 +93,27 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 		upgrade();
 		helm("test", name, ...timeout);
 	} catch (error) {
-		console.error(`Restoring prod revision ${previous}`);
+		console.error("PILOT_RESTORE_STARTED");
 		helm("rollback", name, previous, "--wait", ...timeout);
 		throw error;
 	}
 }
 
-// The CLI retains the existing Git flow. An offline delivery has no live
-// adapter or dispatch switch and cannot silently change its source.
-export async function runPilot(source: "git" | PilotDelivery) {
+async function runPilot() {
 	const env = process.env;
 	const audience = await requirePilotDispatch();
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "pilot-"));
 	try {
 		const app = join(env.GITHUB_WORKSPACE!, "app");
 		const releaseFile = join(env.RUNNER_TEMP!, "pilot-release.json");
-		const release: PilotRelease = JSON.parse(readFileSync(releaseFile, "utf8"));
+		const text = readFileSync(releaseFile, "utf8");
+		const release: PilotRelease = JSON.parse(text);
+		const job = env.PILOT_JOB_ID ?? "";
+		const releaseSha256 = pilotDigest(text);
+		assert(/^[1-9]\d*$/u.test(job) && releaseSha256 === env.PILOT_PUBLICATION_SHA256 &&
+			release.source.repository === "AgoraIO-Extensions/agent-infra" && release.version === env.PILOT_TAG, "PILOT_RELEASE_INVALID");
+		const execution = { workflowSha: env.GITHUB_WORKFLOW_SHA!, run: env.GITHUB_RUN_ID!, attempt: env.GITHUB_RUN_ATTEMPT!,
+			job, tag: release.version, sourceSha: release.source.sha, releaseSha256 };
 		const attempt = `${env.GITHUB_RUN_ID}-${env.GITHUB_RUN_ATTEMPT}`;
 		const kubeconfig = join(work, "kubeconfig");
 		const credential = fileURLToPath(new URL("./github-oidc-credential.ts", import.meta.url));
@@ -132,14 +134,14 @@ export async function runPilot(source: "git" | PilotDelivery) {
 			AGENT_INFRA_EVALUATION_RENDERER_MODULE: fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url)),
 			AGENT_INFRA_RELEASE_FILE: releaseFile, AGENT_INFRA_SOURCE_WORKTREE: app, AGENT_INFRA_STATE_DIR: work,
 		};
-		const run = (command: string, args: string[], input?: string, ssh?: string, timeoutMs?: number) => {
+		const readerConfig = join(work, "pilot-reader");
+		const run = (command: string, args: string[], input?: string, timeoutMs?: number) => {
 			try {
 				return execFileSync(command, args, {
 					input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
 					timeout: timeoutMs,
-					env: command === "git" ? {
-						PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: ssh,
-					} : clientEnv,
+					env: command === "kubectl" && args[1] === readerConfig ?
+						{ PATH: env.PATH, HOME: env.HOME, KUBECTL_KUBERC: "false" } : clientEnv,
 				});
 			} catch (error) {
 				// Helm, kubectl and private scripts may include Secret values in diagnostics.
@@ -149,33 +151,22 @@ export async function runPilot(source: "git" | PilotDelivery) {
 				throw new Error("PILOT_COMMAND_FAILED");
 			}
 		};
-		const runGit = (args: string[], ssh: string | undefined, timeoutMs = PILOT_HELM_READ_TIMEOUT_MS, input?: string) => execFileSync("git", args, {
-			input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
-			env: { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: ssh },
-			timeout: timeoutMs,
-		});
-		const readHead = () => runGit(["-C", app, "rev-parse", "HEAD"], undefined, PILOT_HELM_READ_TIMEOUT_MS);
-		const kubectl = (args: string[], timeoutMs = PILOT_HELM_READ_TIMEOUT_MS) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], undefined, undefined, timeoutMs);
-		const commit = env.PILOT_HELM_COMMIT ?? "";
-		const fromGit = () => {
-			verifyPilotSource(release.source.sha, readHead);
-			const { chart, relayFile } = checkoutPilotChart(work, commit, kubectl, runGit);
-			try {
-				return { chart, relayFile, inputs: preparePilot(chart, release, kubectl) };
-			} catch (error) {
-				if (error instanceof PilotFailure) throw error;
-				const value = error as { code?: unknown } | undefined;
-				throw new PilotFailure("PILOT_HELM_INPUTS_INVALID", "helm-input-validation",
-					value?.code === "ENOENT" ? "missing-path" : pilotFailureCategory(error, 0, PILOT_HELM_READ_TIMEOUT_MS));
-			}
-		};
-		if (source !== "git") {
-			assert(source?.dispatch?.workflowSha === env.GITHUB_WORKFLOW_SHA && source.dispatch.runId === env.GITHUB_RUN_ID &&
-				source.dispatch.attempt === env.GITHUB_RUN_ATTEMPT, "PILOT_INPUT_AUTHORIZATION_REQUIRED");
-		}
-		const { chart, relayFile, inputs } = source === "git" ? fromGit() :
-			bootstrapPilot(work, release, commit, source, identity, readHead, kubectl);
-		console.info(`Pilot app ${release.source.sha}, chart ${env.PILOT_HELM_COMMIT}`);
+		// The release authority must provision a short-lived client for this
+		// single isolated process. Never inherit an arbitrary kubeconfig or
+		// derive reader authority from the shared GitHub OIDC bearer.
+		const directory = "/etc/agent-infra/pilot-reader";
+		const approval = pilotReadApproval(directory);
+		writeFileSync(readerConfig, JSON.stringify({
+			apiVersion: "v1", kind: "Config", "current-context": "pilot",
+			clusters: [{ name: "ack", cluster: { server: inClusterKubernetesServer, "certificate-authority": kubernetesRunnerCaFile } }],
+			contexts: [{ name: "pilot", context: { cluster: "ack", user: "reader" } }],
+			users: [{ name: "reader", user: { "client-certificate": join(directory, "tls.crt"), "client-key": join(directory, "tls.key") } }],
+		}), { mode: 0o600, flag: "wx" });
+		const client = (config: string) => (args: string[], timeoutMs = PILOT_HELM_READ_TIMEOUT_MS, input?: string) =>
+			run("kubectl", ["--kubeconfig", config, ...args], input, timeoutMs);
+		const { chart, relayFile, inputs } = bootstrapPilot(work, app, release, execution, identity, client(kubeconfig), client(readerConfig), approval);
+		rmSync(readerConfig);
+		console.info("PILOT_INPUT_VERIFIED");
 		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;
 		clientEnv.PILOT_REGISTRY = inputs.prefix;
 		await deployPilot({ app, chart, work, attempt, release, run, ...inputs });
@@ -186,8 +177,8 @@ export async function runPilot(source: "git" | PilotDelivery) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	process.umask(0o077);
-	runPilot("git").catch(error => {
-		console.error(error instanceof PilotFailure || error instanceof Error && /^PILOT_[A-Z_]+(?:\s|$)/u.test(error.message) ? error.message : "PILOT_DEPLOY_FAILED");
+	runPilot().catch(error => {
+		console.error(error instanceof PilotFailure || error instanceof Error && /^PILOT_[A-Z_]+$/u.test(error.message) ? error.message : "PILOT_DEPLOY_FAILED");
 		process.exitCode = 1;
 	});
 }

@@ -1,57 +1,34 @@
 import assert from "node:assert/strict";
-import { closeSync, fsyncSync, lstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-	checkPilotBinding, checkPilotPaths, pilotActive, pilotBytes, pilotDigest, pilotKey, pilotPrefix,
-	pilotSha256, readPilotInput, requirePilotApproval, type PilotApproval, type PilotBinding,
-} from "../pilot-input.ts";
-import { protectedSource, type historyInstallClient } from "./history-install-client.ts";
-import { buildPilotInput } from "./pilot-source.ts";
+	currentWindow, pilotGrant, pilotReview, pilotReviews, pilotSecret, pilotSubject, verifyPilotSecret, type PilotGrant,
+} from "../pilot-access.ts";
+import {
+	checkPilotBinding, pilotRepositorySha256, pilotDigest, pilotJson, pilotKey, pilotMaxBytes, pilotNamespace, pilotSha256, pilotSelection,
+	readPilotInput,
+} from "../pilot-version.ts";
+import { checkPilotWindow, currentPilotEvidence } from "../pilot-current.ts";
+import { checkPrivateReview, type PilotPlan } from "./pilot-version-check.ts";
+import { createOnce, localSource, pilotRegistration } from "./pilot-registration.ts";
+import { type historyInstallClient } from "./history-install-client.ts";
+import { denied, negativePilotSubjects, pilotAdmission } from "./pilot-input-policy.ts";
+import { buildPilotInput } from "./pilot-version-source.ts";
 
 const invalid = "RUNNER_INSTALL_PILOT_INPUT_INVALID";
 const unknown = "RUNNER_INSTALL_PILOT_RESULT_UNKNOWN";
-// Only the isolated test boundary implements these operations. No cluster
-// client or production object is selected as an offline transport.
-export type PilotMaintenance = {
-	readCurrent(name: string, operation: string): Promise<{
-		name: string; uid: string; resourceVersion: string; data: Record<string, string>;
-	}>;
-	compareAndSwitch(input: {
-		name: string; uid: string; resourceVersion: string; previous: string | null;
-		operation: string; key: string; payload: string; digest: string;
-	}): Promise<void>;
+type Client = Pick<Awaited<ReturnType<typeof historyInstallClient>>, "kubectl"> & {
+	readAuthority(name: string): unknown;
 };
-type Client = Pick<Awaited<ReturnType<typeof historyInstallClient>>, "kubectl"> & PilotMaintenance;
-type Plan = {
-	binding: PilotBinding; installer: string; resourceVersion: string; capacityBytes: number;
-	files: string[]; aliasTargets: string[];
-};
+export type PilotAction = "pilot-policy" | "pilot-prepare" | "pilot-submit" | "pilot-status" | "pilot-revoked";
+type Plan = PilotPlan;
 type Selection = {
-	approval?: PilotApproval;
-	action: "pilot-prepare" | "pilot-submit" | "pilot-status";
-	root: string; planPath: string; repository: string; clusterUid: string; username: string;
+	action: PilotAction;
+	app?: string; root: string; planPath: string; repository: string; clusterUid: string; username: string;
 };
 
-function localSource(path: string) {
-	const source = protectedSource(path, invalid);
-	const stat = lstatSync(path);
-	assert(source.path === path && stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o600);
-	return source;
-}
-
-function createOnce(file: string, contents: string) {
-	const fd = openSync(file, "wx", 0o600);
-	try {
-		writeFileSync(fd, contents);
-		fsyncSync(fd);
-	} finally { closeSync(fd); }
-	const parent = openSync(dirname(file), "r");
-	try { fsyncSync(parent); } finally { closeSync(parent); }
-}
-
-function approvedPlan(input: Selection) {
-	const proof = requirePilotApproval(input.approval, input.action === "pilot-prepare");
+function approvedPlan(input: Selection, io: Client) {
 	const { planPath, root, clusterUid, repository, username } = input;
 	const directory = dirname(planPath);
 	const stat = lstatSync(directory);
@@ -59,111 +36,196 @@ function approvedPlan(input: Selection) {
 		(stat.mode & 0o7777) === 0o700 && stat.uid === process.getuid?.() &&
 		!planPath.startsWith(dirname(root) + sep) && !planPath.startsWith(realpathSync(process.cwd()) + sep));
 	const source = localSource(planPath);
-	assert(pilotDigest(source.text) === proof.planSha256);
-	const plan: Plan = JSON.parse(source.text);
-	const { installer, resourceVersion, capacityBytes, files, aliasTargets } = plan;
+	const plan: Plan = pilotJson(source.text);
+	const { installer, operation, helmMain, capacityBytes, files, aliasTargets, references, sha256, scopeSha256, namespaceUid, notBefore, expires } = plan;
 	const binding = checkPilotBinding(plan.binding);
-	assert(isDeepStrictEqual(plan, { binding, installer, resourceVersion, capacityBytes, files, aliasTargets }) &&
-		isDeepStrictEqual(binding, proof.binding) && installer === username && installer === proof.installer && binding.clusterUid === clusterUid &&
-		pilotDigest(repository) === binding.repositorySha256 && typeof resourceVersion === "string" &&
-		/^[\w.-]{1,128}$/u.test(resourceVersion) && capacityBytes === proof.capacityBytes);
-	checkPilotPaths(files, aliasTargets);
-	const receipt = join(directory, binding.operation);
-	return { plan, source, proof, digestPath: receipt + ".sha256", marker: receipt + ".submitted" };
+	assert(isDeepStrictEqual(plan, { binding, installer, operation, helmMain, capacityBytes, files, aliasTargets, references, sha256, scopeSha256, namespaceUid, notBefore, expires }) &&
+		installer === username && binding.clusterUid === clusterUid && pilotRepositorySha256(repository) === binding.repositorySha256 && typeof sha256 === "string" && pilotSha256.test(sha256) &&
+		typeof scopeSha256 === "string" && pilotSha256.test(scopeSha256) &&
+		typeof operation === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(operation) &&
+		typeof helmMain === "string" && /^[a-f0-9]{40}$/u.test(helmMain) &&
+		Number.isSafeInteger(capacityBytes) && capacityBytes > 0 && capacityBytes <= pilotMaxBytes);
+	const rootPath = dirname(directory);
+	assert(directory === join(rootPath, operation) && typeof namespaceUid === "string" &&
+		/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u.test(namespaceUid) && namespaceUid !== clusterUid && namespaceUid !== binding.namespaceUid);
+	if (!["pilot-status", "pilot-revoked"].includes(input.action)) checkPilotWindow(notBefore, expires);
+	const registration = pilotRegistration(rootPath, binding.version, operation, () =>
+		io.readAuthority("witness.json") as { sequence: number; sha256: string });
+	const receipt = join(directory, binding.version);
+	return { registration, plan, source, planSha256: pilotDigest(source.text), digestPath: receipt + ".sha256",
+		policyPath: receipt + ".policy.json" };
 }
 
-async function inspect(io: Client, plan: Plan) {
-	const read = async (...args: string[]) => {
-		const result = await io.kubectl(["get", ...args, "-o", "json"]);
+async function checkIsolation(io: Client, plan: Plan, purpose: PilotGrant["purpose"] | "revoked") {
+	for (const review of pilotReviews(plan.binding.version, purpose)) {
+		const result = await io.kubectl(review.args, review.input);
 		assert(result.status === 0);
-		return JSON.parse(result.stdout);
-	};
-	const { binding } = plan;
-	const { metadata: ns } = await read("namespace", "agent-infra");
-	assert(ns.name === "agent-infra" && ns.uid === binding.namespaceUid && !ns.deletionTimestamp &&
-		ns.labels["agent-infra.agora.io/environment"] === "prod" &&
-		ns.labels["agent-infra.agora.io/bootstrap-id"] === binding.installationId);
-	const { name, uid, resourceVersion, data } = await io.readCurrent(binding.objectName, binding.operation);
-	assert(name === binding.objectName && uid === binding.secretUid && typeof resourceVersion === "string" &&
-		resourceVersion && data && typeof data === "object" && !Array.isArray(data));
-	const size = Object.values(data).reduce((sum, value) => sum + pilotBytes(value).length, 0);
-	assert(size <= plan.capacityBytes);
-	const active = Object.hasOwn(data, pilotActive) ? pilotBytes(data[pilotActive]!).toString("utf8") : null;
-	const versions = new Map<string, PilotBinding>();
-	const operations = new Set<string>();
-	for (const [key, value] of Object.entries(data)) {
-		if (!key.startsWith(pilotPrefix)) continue;
-		const digest = pilotDigest(pilotBytes(value));
-		const { binding: old } = readPilotInput(value, digest);
-		assert(key === pilotKey(old.tag) && !operations.has(old.operation) && old.secretUid === binding.secretUid && old.objectName === binding.objectName &&
-			old.clusterUid === binding.clusterUid && old.namespaceUid === binding.namespaceUid &&
-			old.installationId === binding.installationId && old.repositorySha256 === binding.repositorySha256);
-		versions.set(digest, old);
-		operations.add(old.operation);
+		review.verify(result.stdout);
 	}
-	// A missing predecessor or an orphaned version is never a clean first use.
-	for (let current = active; current !== null;) {
-		const old = versions.get(current);
-		assert(old);
-		versions.delete(current);
-		current = old.previous;
+	for (const spec of negativePilotSubjects(plan.binding.version, plan.installer)) {
+		const apiVersion = "authorization.k8s.io/v1";
+		const kind = "SubjectAccessReview";
+		const result = await io.kubectl(["create", "--raw", "/apis/" + apiVersion + "/subjectaccessreviews", "-f", "-"],
+			JSON.stringify({ apiVersion, kind, spec }));
+		assert(result.status === 0);
+		const reply = JSON.parse(result.stdout);
+		assert(reply.kind === kind && reply.apiVersion === apiVersion && isDeepStrictEqual(reply.spec, spec) &&
+			reply.status?.allowed === false && !reply.status.evaluationError && reply.status.conditionalDecision === undefined);
 	}
-	assert(versions.size === 0);
-	return { active, data, operations, size, resourceVersion };
+}
+
+// The independently installed policy locks the plan bytes. The principal
+// presenting that plan may not change or replace the approval itself.
+async function checkAdmission(io: Client, plan: Plan, digest: string) {
+	for (const expected of pilotAdmission(plan.binding.version, plan.installer, plan.operation, digest)) {
+		for (const verb of ["patch", "update", "delete"]) {
+			const review = pilotReview({ group: "admissionregistration.k8s.io", resource: expected.kind === "ValidatingAdmissionPolicy" ? "validatingadmissionpolicies" : "validatingadmissionpolicybindings",
+				name: expected.metadata.name, verb }, false);
+			const response = await io.kubectl(review.args, review.input);
+			assert(response.status === 0);
+			review.verify(response.stdout);
+		}
+		const result = await io.kubectl(["get", expected.kind.toLowerCase(), expected.metadata.name, "-o", "json"]);
+		assert(result.status === 0);
+		const actual = JSON.parse(result.stdout);
+		assert(actual.apiVersion === expected.apiVersion && actual.kind === expected.kind &&
+			actual.metadata.name === expected.metadata.name && !actual.metadata.deletionTimestamp &&
+			isDeepStrictEqual(actual.spec, expected.spec));
+		if (expected.kind === "ValidatingAdmissionPolicy") {
+			assert(actual.metadata.generation > 0 && actual.status?.observedGeneration === actual.metadata.generation &&
+				actual.status.typeChecking && !actual.status.typeChecking.expressionWarnings?.length);
+		}
+	}
+}
+async function denialProbe(io: Client, candidate: ReturnType<typeof pilotSecret>) {
+	// No payload in the denial probe. An arbitrary forbidden response is insufficient.
+	const rejected = await io.kubectl(["create", "--dry-run=server", "-f", "-", "-o", "name"],
+		JSON.stringify({ ...candidate, immutable: false, data: { package: "AA==" } }));
+	assert(rejected.status !== 0 && rejected.stderr.includes("ValidatingAdmissionPolicy 'agent-infra-pilot-versioned-input'") &&
+		rejected.stderr.trimEnd().endsWith(denied));
 }
 
 export async function installPilotInput(input: Selection, io: Client) {
 	let attempted = input.action === "pilot-status";
 	try {
-		const { plan, source, proof, digestPath, marker } = approvedPlan(input);
-		const { binding, resourceVersion } = plan;
-		const key = pilotKey(binding.tag);
-		const receipt = (digest: string) => JSON.stringify({
-			operation: binding.operation, planSha256: proof.planSha256, expectedSha256: digest,
-		});
-		const verify = async (digest: string) => {
-			const state = await inspect(io, plan);
+		const { registration, plan, source, planSha256, digestPath, policyPath } = approvedPlan(input, io);
+		const { binding, installer, operation } = plan;
+		const { version } = binding;
+		const name = pilotKey(version);
+		const recheck = (permit?: PilotGrant) => {
 			source.requireUnchanged();
-			assert(localSource(digestPath).text === digest && localSource(marker).text === receipt(digest) &&
-				state.active === digest && state.resourceVersion !== resourceVersion &&
-				isDeepStrictEqual(readPilotInput(state.data[key]!, digest).binding, binding));
-			return "PILOT_INPUT_CONFIRMED\n";
+			checkPrivateReview(plan, source.text, key => io.readAuthority(key));
+			currentPilotEvidence(input.action, operation, version,
+				io.readAuthority("witness.json") as {sequence:number; sha256:string},
+				{ plan: planSha256, ...(permit && { permit: pilotDigest(JSON.stringify(permit)) }) });
+			if (permit) currentWindow(permit);
+			if (!["pilot-status", "pilot-revoked"].includes(input.action)) checkPilotWindow(plan.notBefore, plan.expires);
 		};
-		if (input.action === "pilot-status") {
-			const digest = localSource(digestPath).text;
-			assert(pilotSha256.test(digest) && digest === proof.expectedSha256 && localSource(marker).text === receipt(digest));
-			return await verify(digest);
+		if (input.action === "pilot-revoked") {
+			recheck();
+			await checkIsolation(io, plan, "revoked");
+			recheck();
+			return "PILOT_UNBOUND_ACCESS_DENIED\n";
 		}
-		assert(!lstatSync(marker, { throwIfNoEntry: false }));
-		const before = await inspect(io, plan);
-		assert(before.active === binding.previous && before.resourceVersion === resourceVersion &&
-			!Object.hasOwn(before.data, key) && !before.operations.has(binding.operation));
-		const bytes = buildPilotInput(input.root, binding, plan.files, plan.aliasTargets);
-		const digest = pilotDigest(bytes);
-		const payload = bytes.toString("base64");
-		assert(isDeepStrictEqual(readPilotInput(payload, digest).binding, binding) &&
-			before.size + bytes.length + (before.active === null ? digest.length : 0) <= plan.capacityBytes);
-		source.requireUnchanged();
+		const state = registration.status();
+		assert(attempted ? ["submitted", "observed", "confirmed"].includes(state) : state === "reserved");
+		if (input.action === "pilot-policy") {
+			recheck();
+			createOnce(policyPath, JSON.stringify({ apiVersion: "v1", kind: "List",
+				items: pilotAdmission(version, installer, operation, planSha256) }));
+			return "PILOT_POLICY_PROPOSED\n";
+		}
+		const { sha256, scopeSha256, namespaceUid, notBefore, expires } = plan;
+		const purpose = input.action === "pilot-status" ? "pilot-status" : input.action === "pilot-prepare" ? "pilot-prepare" : "pilot-create";
+		const checked = async (args: string[]) => {
+			const result = await io.kubectl(args);
+			assert(result.status === 0);
+			return result.stdout;
+		};
+		const authorize = async () => {
+			const actor = pilotSubject(await checked(["auth", "whoami", "-o", "json"]));
+			const permit = io.readAuthority(operation + "." + purpose + ".json") as PilotGrant & { approvedAppSha?: string; approvedMainSha?: string };
+			const auth = pilotGrant(actor, purpose, { version, sha256 }, permit);
+			assert(auth.scopeSha256 === scopeSha256 && auth.namespaceUid === namespaceUid);
+			if (purpose !== "pilot-status") assert(auth.notBefore === notBefore && auth.expires === expires);
+			if (purpose === "pilot-create") {
+				assert(input.app && permit.approvedAppSha && permit.approvedMainSha &&
+					isDeepStrictEqual(pilotSelection(input.app, permit.approvedAppSha, permit.approvedMainSha), { version, sha256 }));
+			}
+			assert(actor.username === installer && isDeepStrictEqual(auth.binding, binding) &&
+				auth.operation === operation && auth.planSha256 === planSha256);
+			recheck(auth);
+			return auth;
+		};
+		const grant = await authorize();
+		if (purpose !== "pilot-status") await checkAdmission(io, plan, planSha256);
+		const selection = { version, sha256, scopeSha256: grant.scopeSha256 };
+		const build = () => buildPilotInput(input.root, binding, plan.helmMain, plan.files, plan.aliasTargets, plan.references, selection);
 		if (input.action === "pilot-prepare") {
-			createOnce(digestPath, digest);
+			const bytes = build();
+			assert(bytes.length <= plan.capacityBytes);
+			readPilotInput(bytes, selection);
+			source.requireUnchanged();
+			recheck(grant);
+			createOnce(digestPath, sha256);
 			return "PILOT_INPUT_PREPARED\n";
 		}
-		const expected = localSource(digestPath);
-		assert(input.action === "pilot-submit" && input.approval && expected.text === digest && digest === proof.expectedSha256);
+		const prepared = localSource(digestPath);
+		assert(prepared.text === sha256);
+		const getNamespace = async (key: string) => JSON.parse(await checked(["get", "namespace", key, "-o", "json"])).metadata;
+		const materials = await getNamespace(pilotNamespace);
+		const ns = await getNamespace("agent-infra");
+		assert(materials.name === pilotNamespace && materials.uid === grant.namespaceUid && !materials.deletionTimestamp &&
+			ns.name === "agent-infra" && ns.uid === binding.namespaceUid && !ns.deletionTimestamp &&
+			ns.labels["agent-infra.agora.io/environment"] === "prod" &&
+			ns.labels["agent-infra.agora.io/bootstrap-id"] === binding.installationId);
+		await checkIsolation(io, plan, purpose);
+		const intent = JSON.stringify({ name, operation, planSha256, sha256, scopeSha256: grant.scopeSha256, namespaceUid: grant.namespaceUid });
+		const get = ["get", "secret", name, "-n", pilotNamespace, "-o", "json"];
+		const intentHash = pilotDigest(intent);
+		const verify = async (originalUid?: string) => {
+			assert(!originalUid || !grant.createdUid || grant.createdUid === originalUid);
+			currentWindow(grant);
+			const live = await checked(get);
+			// The original response or an independent audit binding may attest
+			// the UID. Never promote the UID supplied by this GET itself.
+			const uid = originalUid ?? grant.createdUid;
+			assert(uid);
+			verifyPilotSecret(live, grant, uid);
+			assert(isDeepStrictEqual(grant, await authorize()));
+			source.requireUnchanged();
+			prepared.requireUnchanged();
+			return "PILOT_INPUT_CONFIRMED\n";
+		};
+		if (purpose === "pilot-status") return await verify(registration.requireOriginal(intentHash));
+		assert(input.action === "pilot-submit");
+		const bytes = build();
+		assert(bytes.length <= plan.capacityBytes && isDeepStrictEqual(readPilotInput(bytes, selection).binding, binding));
+		const candidate = pilotSecret(selection, operation, bytes, planSha256);
+		await denialProbe(io, candidate);
+		currentWindow(grant);
+		assert(await checked([...get, "--ignore-not-found"]) === "");
+		assert(isDeepStrictEqual(grant, await authorize()));
 		source.requireUnchanged();
-		expected.requireUnchanged();
-		// A crash after this durable intent permits only readback of the same operation.
-		createOnce(marker, receipt(digest));
+		prepared.requireUnchanged();
+		currentWindow(grant);
 		attempted = true;
-		try {
-			await io.compareAndSwitch({
-				name: binding.objectName, uid: binding.secretUid, resourceVersion, previous: binding.previous,
-				operation: binding.operation, key, payload, digest,
-			});
-		} catch {
-			// A failed response cannot establish whether the conditional update committed.
-		}
-		return await verify(digest);
+		const ownIntent = registration.start(intentHash);
+		registration.requireTip(ownIntent);
+		recheck(grant);
+		const result = await io.kubectl(["create", "--raw", "/api/v1/namespaces/" + pilotNamespace + "/secrets", "-f", "-"],
+			JSON.stringify(candidate));
+		// A later GET cannot identify the original create after a lost response.
+		// Missing original evidence is left for independent reconciliation.
+		assert(result.status === 0);
+		const uid = JSON.parse(result.stdout)?.metadata?.uid;
+		assert(typeof uid === "string" && /^[a-zA-Z0-9-]{1,128}$/u.test(uid));
+		const observed = registration.observe(intentHash, uid, ownIntent);
+		verifyPilotSecret(result.stdout, grant, uid);
+		const resultText = await verify(uid);
+		registration.confirm(intentHash, uid, observed);
+		assert(registration.status() === "confirmed");
+		return resultText;
 	} catch {
 		throw new Error(attempted ? unknown : invalid);
 	}

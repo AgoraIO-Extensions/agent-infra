@@ -3,8 +3,6 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
-import type { PilotApproval } from "../pilot-input.ts";
-import type { PilotMaintenance } from "./pilot-input-installation.ts";
 import { historyInstallClient, protectedSource } from "./history-install-client.ts";
 import { installProductionRead, installPreviewCertificate, installPreviewLogs, installPreviewStatus } from "./install-access.ts";
 import { installProductionHelmHistory } from "./install-storage.ts";
@@ -49,22 +47,18 @@ async function approvedRepository(root: string) {
 	return installationRepository(root);
 }
 
-export async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
-	offline?: { approval: PilotApproval; maintenance: PilotMaintenance }) {
+async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
-	const pilot = command === "pilot-prepare" || command === "pilot-submit" || command === "pilot-status";
-	if (pilot) {
-		const { requirePilotApproval } = await import("../pilot-input.ts");
-		requirePilotApproval(offline?.approval, command === "pilot-prepare");
-		assert(offline?.maintenance, "RUNNER_INSTALL_PILOT_AUTHORIZATION_REQUIRED");
-	}
+	const lease = command === "pilot-reader-verify" || command === "pilot-reader-withdraw" || command === "pilot-reader-reconcile";
+	const pilot = command === "pilot-policy" || command === "pilot-prepare" || command === "pilot-submit" || command === "pilot-status" || command === "pilot-revoked";
+	if (pilot) assert(env.PILOT_INPUT_PLAN, "RUNNER_INSTALL_PILOT_PLAN_REQUIRED");
 	const fourEntry = command === "four-entry-check" || command === "four-entry-install" ||
 		command === "four-entry-verify" || command === "four-entry-reconcile";
 	const access = accessCommands.get(command ?? "");
 	const arcAction = command === "apply" || command === "ci-runners";
 	const production = command === "production-caches" || command === "production-workloads" || command === "production-secrets";
 	assert(command === "production-history" || command === "status" || command === "preview-deploy" ||
-		command === "preview-inputs" || command === "secrets" || pilot || production || arcAction || fourEntry || access, invalidArguments);
+		command === "preview-inputs" || command === "secrets" || pilot || production || arcAction || fourEntry || lease || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -120,20 +114,26 @@ export async function install(args: string[], env: NodeJS.ProcessEnv, signal: Ab
 				identity.status.userInfo.groups.every(atom) && !identity.status.userInfo.groups.includes("system:unauthenticated"))),
 		invalidIdentity);
 		if (pilot) {
-			assert(repository && offline, "RUNNER_INSTALL_REPOSITORY_INVALID");
+			assert(repository, "RUNNER_INSTALL_REPOSITORY_INVALID");
 			const { installPilotInput } = await import("./pilot-input-installation.ts");
+			const { readPilotAuthority } = await import("../pilot-authority.ts");
 			report = await installPilotInput({
 				action: command, root, clusterUid, username: identity.status.userInfo.username,
-				repository: repository.repository, planPath: env.PILOT_INPUT_PLAN ?? "", approval: offline.approval,
-			}, {
-				kubectl: io.kubectl,
-				readCurrent: (name, operation) => offline.maintenance.readCurrent(name, operation),
-				compareAndSwitch(change) {
-					signal.throwIfAborted();
-					requireUnchanged();
-					return offline.maintenance.compareAndSwitch(change);
-				},
-			});
+				repository: repository.repository, planPath: env.PILOT_INPUT_PLAN!, app: env.AGENT_INFRA_SOURCE_WORKTREE,
+			}, { kubectl: io.kubectl, readAuthority: readPilotAuthority });
+		} else if (lease) {
+			const { pilotReaderLease } = await import("./pilot-reader-access.ts");
+			const { readPilotAuthority } = await import("../pilot-authority.ts");
+			const { grant, receipt } = readPilotAuthority(command + ".json");
+			assert(grant.binding.clusterUid === clusterUid && receipt.owner === identity.status.userInfo.username &&
+				Array.isArray(identity.status.userInfo.groups) && !identity.status.userInfo.groups.includes("system:masters") &&
+				env.PILOT_WITHDRAWAL_DIRECTORY, invalidIdentity);
+			const response = await io.kubectl(["get", "namespace", "agent-infra-deployer", "-o", "json"]);
+			assert(response.status === 0, invalidTarget);
+			const ns = JSON.parse(response.stdout).metadata;
+			assert(ns.name === "agent-infra-deployer" && ns.uid === grant.namespaceUid && !ns.deletionTimestamp, invalidTarget);
+			const action = command === "pilot-reader-verify" ? "verify" : command === "pilot-reader-withdraw" ? "withdraw" : "reconcile";
+			report = await pilotReaderLease(action, grant, receipt, env.PILOT_WITHDRAWAL_DIRECTORY, io) + "\n";
 		} else if (fourEntry) {
 			const { fourEntryAccess } = await import("./four-entry-access.ts");
 			const { readPilotAuthority } = await import("../pilot-authority.ts");
