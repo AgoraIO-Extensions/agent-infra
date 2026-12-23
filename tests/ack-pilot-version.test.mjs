@@ -448,6 +448,21 @@ test("offline verifier checks independent protected approval, exact source and s
 		},
 	};
 	writeFileSync(join(f.dir, "outside"), JSON.stringify(owner));
+	writeFileSync(
+		join(control, `${operation}.selection.json`),
+		JSON.stringify(
+			{
+				sha256,
+				version: f.binding.version,
+				approvedMainSha: f.sourceSha,
+				approvedAppSha: f.sourceSha,
+				operation,
+			},
+			null,
+			2,
+		) + "\n",
+		{ mode: 0o600 },
+	);
 	assert.equal(run(false, true).status, 0);
 	for (const changed of [
 		{ decision: "revoked" },

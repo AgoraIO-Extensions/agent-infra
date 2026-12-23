@@ -15,7 +15,7 @@ const atom = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u;
 
 // Only an independently authenticated observation from outside the job can
 // bind a native attempt to a process. No file, PID or job claim alone is
-// evidence of isolation. The installed source currently refuses all calls.
+// evidence of isolation. Missing live custody or launch evidence always stops consumption.
 export function verifyPilotExecution(grant: PilotGrant, phase: "launch" | "receive" | "closed", prior?: string) {
 	try {
 		const { useOperation: operation, execution, witness, binding } = grant;

@@ -1,0 +1,60 @@
+# 试点批准与登记见证
+
+仅供原配置独评方和原集群安装方在试点内分权操作。须先独立检查声明、实权与拒绝路径，现场安装和切换由上线负责人安排。
+批准只覆盖当前目标和用途。旧私有评审只证来源，首个候选号永久作废。不得在私有 Helm 或公开代码中记录批准流水。
+
+## 信任边界
+
+[受控客户端](pilot-control.ts) 从系统管理的 /etc/agent-infra/pilot-control 读取 control.json、client.json。
+目录及祖先均由系统控制，拒绝链接和执行者可替换的原件。前者固定 API 地址、CA 和工具摘要、集群和材料空间 UID、
+安装标识、两份记录的 UID、四种用途的独立登录及完整组。后者为唯一 control 上下文，使用同目录的受限 tokenFile。
+不接受命令行指定的配置、普通作业环境、动态认证插件、共享管理员或本机历史副本。每次核实登录、组和集群，按实际身份查权。
+
+| 用途 | 权限边界 |
+| --- | --- |
+| custodian | 原配置独评方保管两类记录，只能具名 GET、按原资源版本更新。不得控制执行授权 |
+| installer | 原安装方只能读取前两类记录，独立核当次派发、维护试点执行租约和核销授权。不得批准版本或推进见证 |
+| writer | 原维护者仅使用判定所需的只读视图。部署材料写入另核指定版本许可 |
+| observer | 仅独占执行程序的局部只读投射。不能据此读取版本内容、维护记录或领取另一次授权 |
+
+后两种用途都没有管理权。控制对象只保存核验需要的限制和整体验证值，不保存原包、逐项私有清单或登录材料。
+[角色生成](pilot-control.ts) 只描述这两份记录及临时执行租约的限定操作。给角色加规则不能消除其他绑定。
+原权限方须在安装前核对全部直接、组、代行、令牌、挂载、备份、工作负载、准入和原生管理权限，
+确认两套身份不能互相代行，执行程序不能修改保管输入，且实际控制点独立于原写者及其备份。
+两份文件、两个会话、同一管理员或模拟的权限判断无法证明隔离。未满足时不安装、不制包、不投递。
+
+## 初始化与变更
+
+仅在原材料空间安装两份专用的 Opaque Secret，分别为 pilot-version-approvals 和 pilot-installation-witness。
+每份只含 data.record，按 UTF-8 JSON 的标准 Base64 保存，解码总量不超过 1048576 字节。
+两份原件都须固定 installation、clusterUid、namespaceUid、custodian。独立保管方先核全量旧记录，保留所有作废项，
+将原始连续事件逐项迁入 events，记录 sequence 和末项 sha256。空记录、断档或缺原件一律拒绝。独立核准项存入 approvals，
+结构见 [Approval 与变更校验](pilot-custody.ts)。独评方按[冻结规则](PILOT-VERSION.md)核准原件后才能允许对应动作。
+本机先核实具名位置、UID、独立管理与全量历史，不得从新空库启动。
+
+每笔变更只给出独立变更 UUID 定位同目录中以该 UUID 加 .change.json 命名的受保护原件。变更含 change、operation、
+installation、kind、uid、resourceVersion、previousSha256、nextSha256、notBefore、expires。两个摘要覆盖整个旧记录与
+预期新记录的紧凑 JSON 字节。custody.json 的 directory 指向原保管方独立、不可与写者共同回退的 0700 操作目录。
+kind 为 reserve 时先保留版本和原操作，无需未来应用或整包审批。event 追加原文 record，复核唯一前序和合法状态变化。
+登记后 approve 固定审定内容和允许应用范围。revoke 或 supersede 保持历史，停止新的使用。每项权限限定角色、动作和
+独立原件摘要，证据不足时不发许可。按版批准与按次派发分别取证，不增加每日人审。
+
+```sh
+node deploy/ack/runners/pilot-custody.ts check "$change"
+node deploy/ack/runners/pilot-custody.ts apply "$change"
+node deploy/ack/runners/pilot-custody.ts reconcile "$change"
+```
+
+check 只读，成功退出 0 并报 PILOT_CUSTODY_CHECKED。apply 在保管方核准后排他记录意图，按原 UID 和资源版本
+只尝试一次条件替换，完整回读成功报 PILOT_CUSTODY_CONFIRMED。失败或未知退出 1，只报 PILOT_CUSTODY_UNCONFIRMED。
+中断、冲突或迟到写只允许 reconcile 按原号查证。旧值、替换件和任何不一致均不能确认，禁止重试或换号。
+本机历史和独立见证必须逐项一致才可执行下一动作。不得从当前 Secret 的 UID 反推此前丢失的创建响应。
+
+## 离线核对
+
+```sh
+node --test tests/ack-pilot-custody.test.mjs tests/ack-pilot-registration.test.mjs
+```
+
+替身只在合成环境模拟系统管理的挂载及原生客户端。核对真实保管程序的条件更新、权限分离、作废、失联与恢复。
+测试不能证明生产管理边界、备份独立性、剩余容量或执行器隔离。
