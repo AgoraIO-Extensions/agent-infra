@@ -25,7 +25,16 @@ export function checkPrivateReview(plan: PilotPlan, text: string, read: (name: s
 	assert(isDeepStrictEqual(review, { installer, planSha256: pilotDigest(text), sha256, scopeSha256 }));
 }
 
-// No client, network, registry append, artifact or deployment side effects.
+// The published selection has five fields and one canonical UTF-8 encoding.
+// Whitespace and JSON member order in a private transport are immaterial.
+export function selectionDigest(selection: Record<string,string>) {
+	const { operation, approvedAppSha, approvedMainSha, version, sha256 } = selection;
+	const canonical = { operation, approvedAppSha, approvedMainSha, version, sha256 };
+	assert(Object.values(canonical).every(v => typeof v === "string") && isDeepStrictEqual(selection, canonical));
+	return pilotDigest(JSON.stringify(canonical));
+}
+
+// Static mode is offline. Both modes are read-only.
 function verify(env: NodeJS.ProcessEnv, staticOnly: boolean) {
 	const root = env.DEPLOYMENT_ROOT;
 	const app = env.AGENT_INFRA_SOURCE_WORKTREE;
@@ -45,11 +54,12 @@ function verify(env: NodeJS.ProcessEnv, staticOnly: boolean) {
 	assert(release.operation === operation && release.version === binding.version && release.sha256 === sha256 &&
 		typeof release.approvedAppSha === "string" && typeof release.approvedMainSha === "string" &&
 		isDeepStrictEqual(pilotSelection(app, release.approvedAppSha, release.approvedMainSha), { version: binding.version, sha256 }));
+	const selected = selectionDigest(release);
 	const active = () => {
 		checkPilotWindow(plan.notBefore, plan.expires);
 		if (staticOnly) return;
 		record.requireReserved("verify", {
-			plan: pilotDigest(source.text), selection: pilotDigest(JSON.stringify(release)), approval: scopeSha256,
+			plan: pilotDigest(source.text), selection: selected, approval: scopeSha256,
 		});
 		checkPilotWindow(plan.notBefore, plan.expires);
 	};

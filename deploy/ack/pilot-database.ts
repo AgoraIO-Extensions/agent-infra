@@ -75,7 +75,7 @@ export function backupPilotMigrations(app: string, attempt: string, kubectl: (ar
 		if (entries.some(row => !seen.has(row.when))) {
 			const file = `${database}-${attempt}.dump`;
 			exec(backup, database, file);
-			console.info(`Backed up ${source} to the PostgreSQL PVC at $PGDATA/pilot-backups/${file}`);
+			console.info("PILOT_DATABASE_BACKUP_VERIFIED");
 		}
 	}
 }

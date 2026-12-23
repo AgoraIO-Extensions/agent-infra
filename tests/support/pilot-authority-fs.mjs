@@ -5,7 +5,11 @@ import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 
 const mapped = new Set();
-const roots = ["/synthetic-authority", "/etc/agent-infra/pilot-reader"];
+const roots = [
+	"/etc/agent-infra/pilot-control",
+	"/synthetic-authority",
+	"/etc/agent-infra/pilot-reader",
+];
 const primary = fs.realpathSync;
 const open = fs.openSync;
 const close = fs.closeSync;

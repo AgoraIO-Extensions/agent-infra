@@ -746,6 +746,8 @@ function validateDeployProduction(errors, workflows) {
     for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
       const onDeployRunner = JSON.stringify(job["runs-on"] ?? "").includes(DEPLOY_RUNNER);
       const pilotJob = name === pilotWorkflow && jobName === "deploy";
+      if (JSON.stringify(job["runs-on"] ?? "").toLowerCase().includes("agent-infra-pilot") && !pilotJob)
+        errors.push(`${name}/${jobName}: the temporary pilot runner is restricted to Deploy pilot`);
       const deployJob = name === "deploy-production.yml" && (jobName === "plan" || jobName === "apply");
       const approvalJob = name === "deploy-production.yml" && jobName === "approve";
       const volumeJob = name === agentVolumeWorkflow && (jobName === "plan" || jobName === "apply");

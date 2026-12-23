@@ -15,7 +15,7 @@
 [Approved](four-entry-access.ts)。窗口使用 Unix 毫秒。在只读授权目录中按命令名加 .json 定位，
 记录中的 action 必须与命令相同。operation 是原操作 UUID，witness 对应独立见证的当前序号和摘要。
 每一动作须按原操作号向[独立来源](../pilot-current-source.ts)重新核对当前动作、完整计划、窗口及未撤回状态。
-当前没有经核实的正式接线，四个动作均拒绝，不能用本机文件解除。原安装者只能读取原件，不能提供任意替代文件。
+[独立保管](PILOT-CUSTODY.md) 未核实前四个动作均拒绝，不能用本机文件解除。原安装者只能读取原件，不能提供任意替代文件。
 使用原 AGENT_INFRA_KUBECONFIG 和受保护部署根。FOUR_ENTRY_RECORD_DIRECTORY 指向本次受控的 0700 操作目录。
 目录和窗口不能由不同会话随意替换。权限方须先排除历史回退并确认当次授权未被撤销。
 

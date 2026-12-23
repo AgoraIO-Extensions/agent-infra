@@ -56,7 +56,7 @@ export function pilotPublication(sha, main, tag) {
 				path ===
 				`actions/workflows/publish-images.yml/runs?branch=${tag}&event=push&status=success&per_page=100`
 			)
-				return { workflow_runs: [run] };
+				return { total_count: 1, workflow_runs: [run] };
 			assert.fail(path);
 		},
 		read(id, name, file) {

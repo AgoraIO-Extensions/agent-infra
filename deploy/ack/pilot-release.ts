@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,8 +24,11 @@ export function resolvePilotRelease(tag: string, main: string, reader: Reader) {
 	assert(object?.type === "commit" && sha.test(object.sha), "PILOT_TAG_INVALID");
 	const sourceSha: string = object.sha;
 	assertSourceOnMain(reader.json(`compare/${sourceSha}...${main}`));
-	const { workflow_runs: runs } = reader.json(`actions/workflows/publish-images.yml/runs?branch=${tag}&event=push&status=success&per_page=100`);
-	const run = runs.find((row: { head_sha: string; head_branch: string }) => row.head_sha === sourceSha && row.head_branch === tag);
+	const { workflow_runs: runs, total_count } = reader.json(`actions/workflows/publish-images.yml/runs?branch=${tag}&event=push&status=success&per_page=100`);
+	assert(Array.isArray(runs) && total_count === runs.length, "PILOT_PUBLICATION_INCOMPLETE");
+	const matching = runs.filter((row: { head_sha: string; head_branch: string }) => row.head_sha === sourceSha && row.head_branch === tag);
+	assert(matching.length === 1, "PILOT_PUBLICATION_AMBIGUOUS");
+	const [run] = matching;
 	assert(run?.event === "push" && Number.isSafeInteger(run.id) && run.id > 0 &&
 		Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0 &&
 		validatePublicationRun(run, String(run.id), String(run.run_attempt)) === sourceSha, "PILOT_PUBLICATION_MISSING");
@@ -59,10 +63,33 @@ export function resolvePilotRelease(tag: string, main: string, reader: Reader) {
 
 export type PilotRelease = ReturnType<typeof resolvePilotRelease>;
 
+// Resolve the numeric job in this specific attempt. The generic jobs view can
+// include results inherited from an earlier attempt.
+export function pilotJob(env: NodeJS.ProcessEnv, reader: Pick<Reader, "json">) {
+	const { GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt, GITHUB_SHA: head } = env;
+	assert(run && attempt && head && /^[1-9]\d*$/u.test(run) && /^[1-9]\d*$/u.test(attempt) && sha.test(head));
+	const { total_count, jobs } = reader.json("actions/runs/" + run + "/attempts/" + attempt + "/jobs?per_page=100");
+	assert(total_count === 1 && Array.isArray(jobs) && jobs.length === 1);
+	const [job] = jobs;
+	assert(job.name === "deploy" && job.status === "in_progress" && job.head_sha === head &&
+		String(job.run_id) === run && String(job.run_attempt) === attempt &&
+		Number.isSafeInteger(job.id) && job.id > 0);
+	return String(job.id);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-	const env = process.env;
-	const release = resolvePilotRelease(env.PILOT_TAG ?? "", env.GITHUB_SHA ?? "", previewArtifactReader(env, env.GH_TOKEN));
-	writeFileSync(join(env.RUNNER_TEMP!, "pilot-release.json"), JSON.stringify(release), { flag: "wx", mode: 0o600 });
-	appendFileSync(env.GITHUB_OUTPUT!, `sha=${release.source.sha}\n`);
-	console.info(`${release.version} at ${release.source.sha} from Publish images ${release.source.releaseRun}/${release.source.attempt}`);
+	try {
+		const env = process.env;
+		const reader = previewArtifactReader(env, env.GH_TOKEN);
+		const job = pilotJob(env, reader);
+		const release = resolvePilotRelease(env.PILOT_TAG ?? "", env.GITHUB_SHA ?? "", reader);
+		const text = JSON.stringify(release);
+		const digest = createHash("sha256").update(text).digest("hex");
+		writeFileSync(join(env.RUNNER_TEMP!, "pilot-release.json"), text, { flag: "wx", mode: 0o600 });
+		appendFileSync(env.GITHUB_OUTPUT!, "sha=" + release.source.sha + "\njob=" + job + "\npublication=" + digest + "\n");
+		console.info("PILOT_RELEASE_VERIFIED");
+	} catch {
+		console.error("PILOT_RELEASE_INVALID");
+		process.exitCode = 1;
+	}
 }

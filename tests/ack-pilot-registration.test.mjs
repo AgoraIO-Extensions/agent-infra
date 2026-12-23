@@ -149,7 +149,7 @@ test("unwitnessed, rolled back, corrupt and reordered histories refuse recovery 
 	assert.equal(current.status(), "submitted");
 	assert.throws(() => entry(first).requireTip(sent));
 	assert.throws(() => current.requireTip(structuredClone(sent)));
-	current.requireTip(sent);
+	current.requireTip(current.ticket(intent));
 	assert.throws(() => current.requireTip(sent));
 	assert.throws(() => current.requireOriginal("b".repeat(64)));
 	assert.throws(() => current.start(intent));
@@ -367,7 +367,7 @@ test("each journal transition needs a fresh matching permission and an independe
 	const sent = current.start(intent);
 	ack(sent);
 	denied("requireOriginal", () => current.requireOriginal(intent), 3);
-	denied("requireTip", () => current.requireTip(sent), 3);
+	denied("requireTip", () => current.requireTip(current.ticket(intent)), 3);
 	assert.throws(() => current.requireTip(sent));
 	assert.equal(current.requireOriginal(intent), undefined);
 	denied("observed", () => current.observe(intent, "uid-1", sent), 3);
