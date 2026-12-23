@@ -572,14 +572,13 @@ test("the protected runner uses production-deployer and a fixed prod checkout wi
 			.map((text) => Buffer.from(text).toString("base64"))
 			.join("\n");
 	};
-	const git = (args, ssh) => {
+	const git = (args, ssh, _timeoutMs, input) => {
 		assert.match(ssh, /StrictHostKeyChecking=yes/);
 		calls.push(args);
-		if (
-			args.includes("cat-file") &&
-			args.includes(`${"b".repeat(40)}^{commit}`)
-		)
-			throw new Error("not a commit");
+		if (args.includes("cat-file"))
+			return input?.startsWith("b".repeat(40))
+				? `${"b".repeat(40)}^{commit} missing`
+				: `${sha} commit`;
 		return sha;
 	};
 	assert.throws(
@@ -723,7 +722,7 @@ test("protected source and Helm failures expose only a stage, duration, and safe
 			),
 	);
 	const missingCommitGit = (args) => {
-		if (args.includes("cat-file")) throw new Error("missing fixed commit");
+		if (args.includes("cat-file")) return `${sha} missing`;
 		return sha;
 	};
 	assert.throws(
@@ -733,9 +732,61 @@ test("protected source and Helm failures expose only a stage, duration, and safe
 				error.message,
 			),
 	);
+	for (const [commandName, failure, category, code] of [
+		[
+			"cat-file",
+			new Error("object database detail"),
+			"unknown",
+			"PILOT_HELM_VERSION_INVALID",
+		],
+		[
+			"cat-file",
+			Object.assign(new Error("object timeout detail"), { code: "ETIMEDOUT" }),
+			"timeout",
+			"PILOT_HELM_VERSION_INVALID",
+		],
+		[
+			"merge-base",
+			Object.assign(new Error("not an ancestor"), { status: 1 }),
+			"mismatch",
+			"PILOT_HELM_COMMIT_MISMATCH",
+		],
+		[
+			"merge-base",
+			new Error("merge-base detail"),
+			"unknown",
+			"PILOT_HELM_VERSION_INVALID",
+		],
+		[
+			"merge-base",
+			Object.assign(new Error("merge-base timeout detail"), {
+				code: "ETIMEDOUT",
+			}),
+			"timeout",
+			"PILOT_HELM_VERSION_INVALID",
+		],
+	]) {
+		const calls = [];
+		const versionGit = (args) => {
+			calls.push(args);
+			if (args.includes(commandName)) throw failure;
+			if (args.includes("cat-file")) return `${sha} commit`;
+			return sha;
+		};
+		assert.throws(
+			() => checkoutPilotChart(work, sha, kubectl, versionGit),
+			(error) =>
+				new RegExp(
+					`^${code} stage=helm-version-validation duration_ms=\\d+ category=${category}$`,
+					"u",
+				).test(error.message),
+		);
+		assert.ok(!calls.some((args) => args.includes("checkout")));
+	}
 	const checkoutGit = (args) => {
 		if (args.includes("checkout"))
 			throw Object.assign(new Error("pathspec detail"), { code: "ENOENT" });
+		if (args.includes("cat-file")) return `${sha} commit`;
 		return sha;
 	};
 	assert.throws(
@@ -812,13 +863,14 @@ test("old and protected checkout paths are compared on the same advanced-main in
 		[repository, "fixture", "example", JSON.stringify({ relayKey: "fixture" })]
 			.map((text) => Buffer.from(text).toString("base64"))
 			.join("\n");
-	const git = (args, ssh, timeoutMs) => {
+	const git = (args, ssh, timeoutMs, input) => {
 		if (args.includes("fetch") && args.at(-1) === "refs/heads/main")
 			assert.match(ssh, /StrictHostKeyChecking=yes/);
 		return execFileSync(
 			"git",
 			args.map((arg) => (arg === repository ? remote : arg)),
 			{
+				input,
 				encoding: "utf8",
 				timeout: timeoutMs,
 				env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
@@ -879,12 +931,12 @@ test("old and protected checkout paths are compared on the same advanced-main in
 		() => readFileSync(join(legacyChart, "main-only.txt"), "utf8"),
 		/ENOENT/,
 	);
-	const rejectingGit = (args, ssh, timeoutMs) => {
+	const rejectingGit = (args, ssh, timeoutMs, input) => {
 		if (args.includes("fetch") && args.at(-1) === pinned)
 			throw Object.assign(new Error("server rejected arbitrary SHA wants"), {
 				code: "EOPNOTSUPP",
 			});
-		return git(args, ssh, timeoutMs);
+		return git(args, ssh, timeoutMs, input);
 	};
 	assert.throws(
 		() => legacyCheckout(join(root, "legacy-rejected"), rejectingGit),

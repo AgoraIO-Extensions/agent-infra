@@ -13,7 +13,7 @@ export const PILOT_HELM_READ_TIMEOUT_MS = 120_000;
 const PILOT_COMMAND_TIMEOUT_MS = 30_000;
 const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 type Kubectl = (args: string[], timeoutMs?: number) => string;
-type PilotGit = (args: string[], ssh?: string, timeoutMs?: number) => string;
+type PilotGit = (args: string[], ssh?: string, timeoutMs?: number, input?: string) => string;
 const sha = /^[a-f0-9]{40}$/u;
 
 export type PilotFailureCategory = "invalid-input" | "missing-input" | "missing-path" |
@@ -22,12 +22,14 @@ export type PilotFailureCategory = "invalid-input" | "missing-input" | "missing-
 export class PilotFailure extends Error {
 	readonly stage: string;
 	readonly category: PilotFailureCategory;
+	readonly status?: number;
 
-	constructor(code: string, stage: string, category: PilotFailureCategory, startedAt = Date.now()) {
+	constructor(code: string, stage: string, category: PilotFailureCategory, startedAt = Date.now(), status?: number) {
 		super(`${code} stage=${stage} duration_ms=${Math.max(0, Date.now() - startedAt)} category=${category}`);
 		this.name = "PilotFailure";
 		this.stage = stage;
 		this.category = category;
+		this.status = status;
 	}
 }
 
@@ -41,8 +43,8 @@ export function pilotFailureCategory(error: unknown, elapsed: number, timeoutMs:
 	return "unknown";
 }
 
-function fail(code: string, stage: string, category: PilotFailureCategory, startedAt: number): never {
-	throw new PilotFailure(code, stage, category, startedAt);
+function fail(code: string, stage: string, category: PilotFailureCategory, startedAt: number, status?: number): never {
+	throw new PilotFailure(code, stage, category, startedAt, status);
 }
 
 export function verifyPilotSource(expected: string, read: () => string) {
@@ -77,16 +79,16 @@ export function checkoutPilotChart(work: string, commit: string, kubectl: Kubect
 		if (value <= 0) fail(code, stage, "timeout", startedAt);
 		return Math.min(PILOT_COMMAND_TIMEOUT_MS, value);
 	};
-	const command = (stage: string, code: string, args: string[], ssh: string) => {
+	const command = (stage: string, code: string, args: string[], ssh: string, input?: string) => {
 		const commandStartedAt = Date.now();
 		try {
-			return git(args, ssh, remaining(stage, code));
+			return git(args, ssh, remaining(stage, code), input);
 		} catch (error) {
 			if (error instanceof PilotFailure) throw error;
 			const value = error as { code?: unknown; status?: unknown } | undefined;
 			const category = stage === "helm-checkout" && (value?.code === "ENOENT" || value?.status === 1)
 				? "missing-path" : pilotFailureCategory(error, Date.now() - commandStartedAt, PILOT_COMMAND_TIMEOUT_MS);
-			fail(code, stage, category, commandStartedAt);
+			fail(code, stage, category, commandStartedAt, typeof value?.status === "number" ? value.status : undefined);
 		}
 	};
 	const projection = String.raw`jsonpath={.data.helm-repository}{"\n"}{.data.helm-deploy-key}{"\n"}{.data.known-hosts}{"\n"}{.data.acceptance\.json}`;
@@ -123,12 +125,19 @@ export function checkoutPilotChart(work: string, commit: string, kubectl: Kubect
 	command("helm-fixed-fetch", "PILOT_HELM_FIXED_FETCH_FAILED", ["-C", dir, "fetch", "--quiet", "--no-tags", repository, "refs/heads/main"], ssh);
 	const fetchedMain = command("helm-version-validation", "PILOT_HELM_VERSION_INVALID", ["-C", dir, "rev-parse", "FETCH_HEAD"], ssh).trim();
 	if (!sha.test(fetchedMain)) fail("PILOT_HELM_VERSION_INVALID", "helm-version-validation", "unknown", startedAt);
+	const objectFields = command("helm-version-validation", "PILOT_HELM_VERSION_INVALID",
+		["-C", dir, "cat-file", "--batch-check=%(objectname) %(objecttype)"], ssh, `${commit}^{commit}\n`).trim().split(/\s+/u);
+	const [objectName, objectType] = objectFields;
+	if (objectType === "missing") fail("PILOT_HELM_COMMIT_MISMATCH", "helm-version-validation", "mismatch", startedAt);
+	if (objectType !== "commit" || !sha.test(objectName ?? ""))
+		fail("PILOT_HELM_VERSION_INVALID", "helm-version-validation", "unknown", startedAt);
+	if (objectName !== commit) fail("PILOT_HELM_COMMIT_MISMATCH", "helm-version-validation", "mismatch", startedAt);
 	try {
-		command("helm-version-validation", "PILOT_HELM_VERSION_INVALID", ["-C", dir, "cat-file", "-e", `${commit}^{commit}`], ssh);
 		command("helm-version-validation", "PILOT_HELM_VERSION_INVALID", ["-C", dir, "merge-base", "--is-ancestor", commit, "FETCH_HEAD"], ssh);
 	} catch (error) {
-		if (error instanceof PilotFailure && error.category !== "unknown") throw error;
-		fail("PILOT_HELM_COMMIT_MISMATCH", "helm-version-validation", "mismatch", startedAt);
+		if (error instanceof PilotFailure && error.status === 1)
+			fail("PILOT_HELM_COMMIT_MISMATCH", "helm-version-validation", "mismatch", startedAt);
+		throw error;
 	}
 	// Even a redeploy of the same source must start with no previous measurements.
 	command("helm-checkout", "PILOT_HELM_CHECKOUT_FAILED", ["-C", dir, "checkout", "--quiet", commit, "--", ...[

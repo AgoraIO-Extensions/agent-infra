@@ -145,8 +145,8 @@ async function main() {
 				throw new Error("PILOT_COMMAND_FAILED");
 			}
 		};
-		const runGit = (args: string[], ssh: string | undefined, timeoutMs = PILOT_HELM_READ_TIMEOUT_MS) => execFileSync("git", args, {
-			input: undefined, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+		const runGit = (args: string[], ssh: string | undefined, timeoutMs = PILOT_HELM_READ_TIMEOUT_MS, input?: string) => execFileSync("git", args, {
+			input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
 			env: { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: ssh },
 			timeout: timeoutMs,
 		});
