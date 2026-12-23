@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
 import {
+	bootstrapPilot,
 	checkoutPilotChart,
 	PILOT_HELM_READ_TIMEOUT_MS,
 	PilotFailure,
@@ -16,6 +17,7 @@ import {
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
 import { checkPilotImages } from "./pilot-images.ts";
+import type { PilotDelivery } from "./pilot-input.ts";
 import type { PilotRelease } from "./pilot-release.ts";
 
 type Target = { sourceCommit: string; namespace: string; namespaceUid: string; clusterUid: string; installationId: string };
@@ -100,7 +102,9 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 	}
 }
 
-async function main() {
+// The CLI retains the existing Git flow. An offline delivery has no live
+// adapter or dispatch switch and cannot silently change its source.
+export async function runPilot(source: "git" | PilotDelivery) {
 	const env = process.env;
 	const audience = await requirePilotDispatch();
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "pilot-"));
@@ -150,18 +154,27 @@ async function main() {
 			env: { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: ssh },
 			timeout: timeoutMs,
 		});
-		verifyPilotSource(release.source.sha, () => runGit(["-C", app, "rev-parse", "HEAD"], undefined, PILOT_HELM_READ_TIMEOUT_MS));
+		const readHead = () => runGit(["-C", app, "rev-parse", "HEAD"], undefined, PILOT_HELM_READ_TIMEOUT_MS);
 		const kubectl = (args: string[], timeoutMs = PILOT_HELM_READ_TIMEOUT_MS) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], undefined, undefined, timeoutMs);
-		const { chart, relayFile } = checkoutPilotChart(work, env.PILOT_HELM_COMMIT ?? "", kubectl, runGit);
-		let inputs;
-		try {
-			inputs = preparePilot(chart, release, kubectl);
-		} catch (error) {
-			if (error instanceof PilotFailure) throw error;
-			const value = error as { code?: unknown } | undefined;
-			throw new PilotFailure("PILOT_HELM_INPUTS_INVALID", "helm-input-validation",
-				value?.code === "ENOENT" ? "missing-path" : pilotFailureCategory(error, 0, PILOT_HELM_READ_TIMEOUT_MS));
+		const commit = env.PILOT_HELM_COMMIT ?? "";
+		const fromGit = () => {
+			verifyPilotSource(release.source.sha, readHead);
+			const { chart, relayFile } = checkoutPilotChart(work, commit, kubectl, runGit);
+			try {
+				return { chart, relayFile, inputs: preparePilot(chart, release, kubectl) };
+			} catch (error) {
+				if (error instanceof PilotFailure) throw error;
+				const value = error as { code?: unknown } | undefined;
+				throw new PilotFailure("PILOT_HELM_INPUTS_INVALID", "helm-input-validation",
+					value?.code === "ENOENT" ? "missing-path" : pilotFailureCategory(error, 0, PILOT_HELM_READ_TIMEOUT_MS));
+			}
+		};
+		if (source !== "git") {
+			assert(source?.dispatch?.workflowSha === env.GITHUB_WORKFLOW_SHA && source.dispatch.runId === env.GITHUB_RUN_ID &&
+				source.dispatch.attempt === env.GITHUB_RUN_ATTEMPT, "PILOT_INPUT_AUTHORIZATION_REQUIRED");
 		}
+		const { chart, relayFile, inputs } = source === "git" ? fromGit() :
+			bootstrapPilot(work, release, commit, source, identity, readHead, kubectl);
 		console.info(`Pilot app ${release.source.sha}, chart ${env.PILOT_HELM_COMMIT}`);
 		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;
 		clientEnv.PILOT_REGISTRY = inputs.prefix;
@@ -173,7 +186,7 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	process.umask(0o077);
-	main().catch(error => {
+	runPilot("git").catch(error => {
 		console.error(error instanceof PilotFailure || error instanceof Error && /^PILOT_[A-Z_]+(?:\s|$)/u.test(error.message) ? error.message : "PILOT_DEPLOY_FAILED");
 		process.exitCode = 1;
 	});

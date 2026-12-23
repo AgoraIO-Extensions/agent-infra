@@ -3,6 +3,8 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
+import type { PilotApproval } from "../pilot-input.ts";
+import type { PilotMaintenance } from "./pilot-input-installation.ts";
 import { historyInstallClient, protectedSource } from "./history-install-client.ts";
 import { installProductionRead, installPreviewCertificate, installPreviewLogs, installPreviewStatus } from "./install-access.ts";
 import { installProductionHelmHistory } from "./install-storage.ts";
@@ -47,13 +49,20 @@ async function approvedRepository(root: string) {
 	return installationRepository(root);
 }
 
-async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
+export async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
+	offline?: { approval: PilotApproval; maintenance: PilotMaintenance }) {
 	const [command, ...options] = args;
+	const pilot = command === "pilot-prepare" || command === "pilot-submit" || command === "pilot-status";
+	if (pilot) {
+		const { requirePilotApproval } = await import("../pilot-input.ts");
+		requirePilotApproval(offline?.approval, command === "pilot-prepare");
+		assert(offline?.maintenance, "RUNNER_INSTALL_PILOT_AUTHORIZATION_REQUIRED");
+	}
 	const access = accessCommands.get(command ?? "");
 	const arcAction = command === "apply" || command === "ci-runners";
 	const production = command === "production-caches" || command === "production-workloads" || command === "production-secrets";
 	assert(command === "production-history" || command === "status" || command === "preview-deploy" ||
-		command === "preview-inputs" || command === "secrets" || production || arcAction || access, invalidArguments);
+		command === "preview-inputs" || command === "secrets" || pilot || production || arcAction || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -77,7 +86,7 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 	const config = resolve(env.AGENT_INFRA_KUBECONFIG);
 	const kubeconfig = protectedSource(config, invalidKubeconfig);
 	const previewInput = command === "preview-inputs" ? previewInputAction(env) : undefined;
-	const repository = command === "secrets" || previewInput?.kind === "repository"
+	const repository = pilot || command === "secrets" || previewInput?.kind === "repository"
 		? await approvedRepository(root) : undefined;
 	let productionSelected = false;
 	const requireUnchanged = () => {
@@ -108,7 +117,22 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 			(identity.status.userInfo.groups === undefined || (Array.isArray(identity.status.userInfo.groups) &&
 				identity.status.userInfo.groups.every(atom) && !identity.status.userInfo.groups.includes("system:unauthenticated"))),
 		invalidIdentity);
-		if (production) {
+		if (pilot) {
+			assert(repository && offline, "RUNNER_INSTALL_REPOSITORY_INVALID");
+			const { installPilotInput } = await import("./pilot-input-installation.ts");
+			report = await installPilotInput({
+				action: command, root, clusterUid, username: identity.status.userInfo.username,
+				repository: repository.repository, planPath: env.PILOT_INPUT_PLAN ?? "", approval: offline.approval,
+			}, {
+				kubectl: io.kubectl,
+				readCurrent: (name, operation) => offline.maintenance.readCurrent(name, operation),
+				compareAndSwitch(change) {
+					signal.throwIfAborted();
+					requireUnchanged();
+					return offline.maintenance.compareAndSwitch(change);
+				},
+			});
+		} else if (production) {
 			const { installProductionFromDeployment } = await import("./production-installation.ts");
 			requireUnchanged();
 			// After identification the lane is a deployment input. Only the original

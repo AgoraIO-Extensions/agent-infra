@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { parse } from "yaml";
-import { prefixPattern } from "../release/image-mirror.ts";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { PilotRelease } from "./pilot-release.ts";
+import {
+	pilotBytes, pilotConfiguration, pilotDigest, pilotKey, pilotOidcUser, readPilotInput, requirePilotApproval, type PilotDelivery,
+} from "./pilot-input.ts";
 import { previewInputRepositoryHost } from "./preview-input-guards.ts";
 import { productionEvaluationReference, readProductionEvaluationInput } from "./production-evaluation-input.ts";
 import { productionDeployServiceAccount } from "./production-receiver-permissions.ts";
@@ -62,7 +64,7 @@ export function verifyPilotSource(expected: string, read: () => string) {
 }
 
 // Use the same Environment selection as deploy-production for every request,
-// including access to the private repository and the evaluation runtime.
+// including the named input and the evaluation runtime.
 export function pilotIdentity(mode: string) {
 	if (mode !== "" && mode !== "service-account")
 		fail("PILOT_IDENTITY_INVALID", "identity-validation", "invalid-input", Date.now());
@@ -149,32 +151,79 @@ export function checkoutPilotChart(work: string, commit: string, kubectl: Kubect
 	return { chart: join(dir, "agent-infra"), relayFile };
 }
 
+// The offline path has no default transport and never falls back to Git.
+export function bootstrapPilot(work: string, release: PilotRelease, commit: string, delivery: PilotDelivery | undefined,
+	identity: string | undefined, readHead: () => string, kubectl: Kubectl) {
+	const startedAt = Date.now();
+	let proof;
+	try {
+		assert(delivery);
+		proof = requirePilotApproval(delivery.approval);
+		const { workflowSha, runId, attempt, processId } = proof.binding;
+		assert(isDeepStrictEqual(delivery.dispatch, {
+			program: "deploy/ack/pilot-deploy.ts", workflowSha, runId, attempt, processId,
+		}));
+	} catch { fail("PILOT_INPUT_AUTHORIZATION_REQUIRED", "helm-input-authorization", "auth", startedAt); }
+	const { binding, expectedSha256: expected, capacityBytes } = proof;
+	const reader = identity ?? pilotOidcUser;
+	if (!sha.test(commit) || release.source.repository !== "AgoraIO-Extensions/agent-infra" ||
+		binding.reader !== reader || binding.sourceSha !== release.source.sha || binding.tag !== release.version ||
+		binding.helmCommit !== commit || !expected)
+		fail("PILOT_INPUT_PIN_INVALID", "helm-version-validation", "invalid-input", startedAt);
+	verifyPilotSource(release.source.sha, readHead);
+	const read: Kubectl = args => {
+		const remaining = PILOT_HELM_READ_TIMEOUT_MS - (Date.now() - startedAt);
+		if (remaining <= 0) fail("PILOT_INPUT_TIMEOUT", "helm-input-read", "timeout", startedAt);
+		return kubectl(args, remaining);
+	};
+	try {
+		const who = JSON.parse(read(["auth", "whoami", "-o", "json"]));
+		assert((reader === pilotOidcUser || reader === productionDeployServiceAccount) &&
+			who.kind === "SelfSubjectReview" && /^authentication\.k8s\.io\/v1(?:beta1|alpha1)?$/u.test(who.apiVersion) &&
+			who.status.userInfo.username === reader && !who.status.userInfo.groups?.includes("system:unauthenticated"));
+		const version = pilotKey(release.version);
+		const { name, uid, active, payload, operation, key, occupiedBytes } =
+			delivery.readVersion(binding.objectName, version, binding.operation);
+		assert(name === binding.objectName && uid === binding.secretUid && active === expected &&
+			operation === binding.operation && key === version && Number.isSafeInteger(occupiedBytes) &&
+			Buffer.byteLength(payload, "base64") + 64 <= occupiedBytes && occupiedBytes <= capacityBytes);
+		const { binding: delivered, files } = readPilotInput(payload, expected);
+		assert(isDeepStrictEqual(delivered, binding));
+		// The shared object retains its original purposes. No package, pointer or approval is stored there.
+		const [repository, acceptance] = read(["get", "secret", "production-deployer", "-n", "agent-infra-deployer", "-o",
+			'jsonpath={.data.helm-repository}{"\\n"}{.data.acceptance\\.json}']).split("\n");
+		assert(binding.repositorySha256 === pilotDigest(pilotBytes(repository!)));
+		const { relayKey } = JSON.parse(pilotBytes(acceptance!).toString("utf8"));
+		assert(typeof relayKey === "string" && relayKey.trim());
+		const chart = join(work, "helm", "agent-infra");
+		mkdirSync(join(work, "helm"), { mode: 0o700 });
+		for (const [path, encoded] of Object.entries(files)) {
+			const file = join(chart, path);
+			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+			writeFileSync(file, pilotBytes(encoded), { flag: "wx", mode: 0o600 });
+		}
+		const inputs = preparePilot(chart, release, read);
+		const relayFile = join(work, "preflight-relay-key");
+		writeFileSync(relayFile, relayKey, { flag: "wx", mode: 0o600 });
+		return { chart, relayFile, inputs };
+	} catch (error) {
+		if (error instanceof PilotFailure) throw error;
+		fail("PILOT_HELM_INPUTS_INVALID", "helm-input-validation",
+			pilotFailureCategory(error, Date.now() - startedAt, PILOT_HELM_READ_TIMEOUT_MS), startedAt);
+	}
+}
+
 export function preparePilot(chart: string, release: PilotRelease, kubectl: Kubectl) {
-	const lane = json(join(chart, "environments/prod/lane.json"));
-	const values = parse(readFileSync(join(chart, "values-prod.yaml"), "utf8"));
-	const secrets = join(chart, ".secrets/prod");
-	const material = json(join(secrets, "material/installation.json"));
-	const { installationId, namespaceUid } = material;
-	const prefix: string = lane.images.pullPrefix;
-	const host = values.ingress.host;
-	assert(lane.environment === "prod" && lane.namespace === namespace && lane.release === "agent-infra" &&
-		(lane.helmHistoryNamespace ?? namespace) === namespace &&
-		material.environment === "prod" && material.namespace === namespace && installationId && namespaceUid &&
-		values.postgres.enabled === true && prefixPattern.test(prefix) && !prefix.startsWith("ghcr.io/") &&
-		lane.images.pullSecret, "PILOT_INPUTS_INVALID");
-	assert(values.ingress.enabled && host && values.publicOrigin === "https://" + host &&
-		lane.productionHosts.includes(host) && values.certificates.some((cert: { secretName: string; dnsNames: string[] }) =>
-			cert.secretName === values.ingress.tlsSecret && cert.dnsNames.includes(host)), "PILOT_HOST_INVALID");
+	const { installationId, namespaceUid, clusterUid: pinnedCluster, prefix, codex } =
+		pilotConfiguration(file => readFileSync(join(chart, file), "utf8"));
 	const clusterUid = kubectl(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"], PILOT_HELM_READ_TIMEOUT_MS).trim();
-	assert(clusterUid && clusterUid === lane.cluster.kubeSystemUid, "PILOT_CLUSTER_INVALID");
+	assert(clusterUid && clusterUid === pinnedCluster, "PILOT_CLUSTER_INVALID");
 	const { metadata } = JSON.parse(kubectl(["get", "namespace", namespace, "-o", "json"], PILOT_HELM_READ_TIMEOUT_MS));
 	assert(metadata?.name === namespace && metadata.uid === namespaceUid && !metadata.deletionTimestamp &&
 		metadata.labels?.["agent-infra.agora.io/environment"] === "prod" &&
 		metadata.labels["agent-infra.agora.io/bootstrap-id"] === installationId, "PILOT_NAMESPACE_INVALID");
 	const context = { sourceCommit: release.source.sha, clusterUid, namespace, namespaceUid, installationId };
-	const { codex } = json(join(chart, "environments/prod/template-preflight.json")).templates;
-	assert(codex?.modelId && codex.configurationRevision, "PILOT_CODEX_ONLY");
-	const reference = productionEvaluationReference(json(join(secrets, "secrets.json")));
+	const reference = productionEvaluationReference(json(join(chart, ".secrets/prod/secrets.json")));
 	const evaluationRuntime = reference && readProductionEvaluationInput(reference, kubectl).runtime;
 	return { context, prefix, codex, evaluationRuntime };
 }
