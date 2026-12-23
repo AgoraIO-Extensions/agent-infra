@@ -1095,6 +1095,11 @@ export function readCachedLanes({ dir, now = Date.now() } = {}) {
 				lanes.unreadableHosts.every(
 					(host) => host === "local" || host === remote,
 				) &&
+				(lanes.identityUnreadable === undefined ||
+					(Array.isArray(lanes.identityUnreadable) &&
+						lanes.identityUnreadable.every(
+							(host) => host === "local" || host === remote,
+						))) &&
 				lanes.hosts &&
 				lanes.workspaces &&
 				lanes.sessions.every(
@@ -1118,11 +1123,93 @@ const cli =
 			? "orca-ide"
 			: "orca");
 
+const coordinatorBot = "交付协调";
+
+function coordinatorChatSource(run, candidates) {
+	const chats = JSON.parse(
+		run(cli, [
+			"bot",
+			"chats",
+			"--bot",
+			coordinatorBot,
+			"--environment",
+			"local",
+			"--json",
+		]),
+	);
+	check(
+		chats.ok === true &&
+			chats.result &&
+			Array.isArray(chats.result.chats) &&
+			!chats.result.truncated,
+	);
+	const ids = new Set();
+	for (const row of chats.result.chats) {
+		check(typeof row?.id === "string" && row.id);
+		conflict(!ids.has(row.id));
+		ids.add(row.id);
+	}
+	const worktrees = JSON.parse(
+		run(cli, ["worktree", "ps", "--environment", "local", "--json"]),
+	);
+	check(
+		worktrees.ok === true &&
+			worktrees.result &&
+			Array.isArray(worktrees.result.worktrees) &&
+			!worktrees.result.truncated,
+	);
+	const botSessions = new Map();
+	for (const row of worktrees.result.worktrees) {
+		if (row?.botHome !== true || row.bot !== coordinatorBot) continue;
+		check(!row.hostId || row.hostId === "local");
+		check(typeof row.worktreeId === "string" && row.worktreeId);
+		check(Array.isArray(row.agents));
+		for (const agent of row.agents) {
+			check(typeof agent?.orcaSessionId === "string" && agent.orcaSessionId);
+			const worktreesForSession =
+				botSessions.get(agent.orcaSessionId) ?? new Set();
+			conflict(!worktreesForSession.has(row.worktreeId));
+			worktreesForSession.add(row.worktreeId);
+			botSessions.set(agent.orcaSessionId, worktreesForSession);
+		}
+	}
+	const coordinatorSessions = new Set(
+		[...ids].filter((id) =>
+			candidates.some(
+				(row) =>
+					row.orcaSessionId === id && botSessions.get(id)?.has(row.worktreeId),
+			),
+		),
+	);
+	const workers = new Set();
+	return { coordinatorSessions, workers };
+}
+
+function coordinatorOwnership(rows, source) {
+	for (const row of rows) {
+		const owner = row?.botOwner;
+		const handle = row?.launch?.outcome?.handle;
+		if (
+			typeof owner?.installationId === "string" &&
+			typeof owner?.botId === "string" &&
+			owner?.how === "created" &&
+			source.coordinatorSessions.has(owner.originChatSessionId) &&
+			handle === `orca_session_id:${row.orcaSessionId}` &&
+			typeof row.worktreeId === "string"
+		)
+			source.workers.add(row.orcaSessionId);
+	}
+	return source;
+}
+
 function machines(run, held, previous, home = homedir()) {
 	const hosts = {};
 	const workspaces = {};
 	const sessions = [];
 	const unreadableHosts = [];
+	const coordinatorSessions = new Set();
+	const coordinatorWorkers = new Set();
+	const identityUnreadable = new Set();
 	let chats;
 	for (const name of Object.keys(limits.developers)) {
 		let developers = 0;
@@ -1131,14 +1218,21 @@ function machines(run, held, previous, home = homedir()) {
 			const { ok, result } = JSON.parse(
 				run(cli, ["agent", "list", "--environment", name, "--json"]),
 			);
-			check(ok && Array.isArray(result.agents));
+			check(ok && result.hostScope === name && Array.isArray(result.agents));
 			for (const row of result.agents) {
 				if (
-					row.state === "done" ||
+					(row.state === "done" &&
+						!(
+							row.kind === "chat" &&
+							row.agent === "codex" &&
+							row.worktreeId?.startsWith?.("folder:")
+						)) ||
 					(row.repo !== "agent-infra" &&
 						!(
 							row.kind === "chat" &&
-							[reviewBot, "交付协调"].includes(row.workspace)
+							(row.workspace === reviewBot ||
+								(row.agent === "codex" &&
+									row.worktreeId?.startsWith?.("folder:")))
 						)) ||
 					(row.hostId && row.hostId !== "local")
 				)
@@ -1150,10 +1244,20 @@ function machines(run, held, previous, home = homedir()) {
 				let thread = null;
 				let bindingError = false;
 				if (row.agent === "codex") {
+					const coordinatorChat =
+						row.kind === "chat" && row.worktreeId?.startsWith?.("folder:");
 					try {
-						thread = binding(home, row).thread;
+						const bound = binding(home, row);
+						check(
+							bound.provider === row.agent &&
+								bound.workspace === row.worktreeId &&
+								bound.host === "local" &&
+								positive(bound.createdAt),
+						);
+						thread = bound.thread;
 					} catch {
 						bindingError = true;
+						if (!coordinatorChat) identityUnreadable.add(name);
 					}
 				}
 				sessions.push({
@@ -1179,6 +1283,25 @@ function machines(run, held, previous, home = homedir()) {
 				active.set(row.orcaSessionId, workspace);
 			}
 			check(!result.truncated);
+			const coordinatorCandidates = result.agents.filter(
+				(row) =>
+					row.kind === "chat" &&
+					row.agent === "codex" &&
+					row.worktreeId?.startsWith?.("folder:"),
+			);
+			if (
+				name === "local" &&
+				(coordinatorCandidates.length ||
+					result.agents.some((row) => row?.botOwner?.originChatSessionId))
+			) {
+				const source = coordinatorOwnership(
+					result.agents,
+					coordinatorChatSource(run, coordinatorCandidates),
+				);
+				for (const id of source.coordinatorSessions)
+					coordinatorSessions.add(id);
+				for (const id of source.workers) coordinatorWorkers.add(id);
+			}
 			// agent list includes open chats even when their last turn is done.
 			// Avoid bot chats, which also returns message excerpts.
 			if (name === "local")
@@ -1212,6 +1335,9 @@ function machines(run, held, previous, home = homedir()) {
 		sessions,
 		unreadableHosts,
 		chats,
+		coordinatorSessions,
+		coordinatorWorkers,
+		identityUnreadable,
 		owners: new Set(Object.values(workspaces).flat()),
 	};
 }
@@ -1221,43 +1347,9 @@ function laneFacts(facts, lanes) {
 	const runningByIdentity = new Map();
 	const runningHashes = new Set();
 	const runningByHash = new Map();
-	const coordinatorIds = new Set(
-		[
-			env.CODEX_THREAD_ID,
-			...(lanes.sessions ?? [])
-				.filter(
-					(row) =>
-						row.workspace === "交付协调" ||
-						(row.kind === "chat" && row.bot === "交付协调") ||
-						(typeof row.title === "string" && row.title.includes("交付协调")),
-				)
-				.flatMap((row) =>
-					[
-						row.orcaSessionId,
-						row.botOwner?.originChatSessionId,
-						row.originChatSessionId,
-					].filter(Boolean),
-				),
-		].filter(Boolean),
-	);
+	const liveSessions = new Set();
 	const coordinatorSession = (row) => {
-		if (coordinatorIds.has(row.orcaSessionId)) return true;
-		let parent =
-			row.parentSessionId ??
-			row.parent_orca_session_id ??
-			row.originChatSessionId ??
-			row.botOwner?.originChatSessionId;
-		const seen = new Set();
-		while (parent && !seen.has(parent)) {
-			if (coordinatorIds.has(parent)) return true;
-			seen.add(parent);
-			parent =
-				lanes.sessions?.find((candidate) => candidate.orcaSessionId === parent)
-					?.parentSessionId ??
-				lanes.sessions?.find((candidate) => candidate.orcaSessionId === parent)
-					?.originChatSessionId;
-		}
-		return false;
+		return lanes.coordinatorSessions?.has?.(row.orcaSessionId) === true;
 	};
 	const activeWorkspaces = new Map();
 	for (const row of lanes?.sessions ?? []) {
@@ -1268,18 +1360,17 @@ function laneFacts(facts, lanes) {
 			activeWorkspaces.set(`${match[1]}-${match[2]}`, row.orcaSessionId);
 		if (own) continue;
 		if (typeof row.orcaSessionId === "string") {
-			running.add(row.orcaSessionId);
-			runningByIdentity.set(row.orcaSessionId, row.orcaSessionId);
+			liveSessions.add(row.orcaSessionId);
 			if (row.thread) {
 				running.add(row.thread);
 				runningByIdentity.set(row.thread, row.orcaSessionId);
 			}
 			if (row.agent === "kiro") {
-				running.add(`kiro-${row.orcaSessionId}`);
-				runningByIdentity.set(`kiro-${row.orcaSessionId}`, row.orcaSessionId);
+				const identity = `kiro-${row.orcaSessionId}`;
+				running.add(identity);
+				runningByIdentity.set(identity, row.orcaSessionId);
 			}
 			for (const identity of [
-				row.orcaSessionId,
 				row.thread,
 				row.agent === "kiro" ? `kiro-${row.orcaSessionId}` : null,
 			].filter(Boolean)) {
@@ -1289,6 +1380,10 @@ function laneFacts(facts, lanes) {
 		}
 	}
 	const delegated = new Set(facts.coordinatorIssues ?? []);
+	const coordinatorOwned = new Set([
+		...(lanes.coordinatorSessions ?? []),
+		...(lanes.coordinatorWorkers ?? []),
+	]);
 	const delegatedClaims = new Set(
 		[...(facts.coordinatorClaims ?? []), env.CODEX_THREAD_ID].filter(Boolean),
 	);
@@ -1313,15 +1408,20 @@ function laneFacts(facts, lanes) {
 		laneOwners.set(map ? root : number, owners);
 	};
 	const unknownStatus = (lanes?.unreadableHosts ?? []).length > 0;
+	const unknownIdentity =
+		lanes?.identityUnreadable instanceof Set
+			? lanes.identityUnreadable.size > 0
+			: (lanes?.identityUnreadable ?? []).length > 0;
 	for (const row of Object.values(facts.issues)) {
 		if (
 			!row.claim ||
+			coordinatorOwned.has(row.claim) ||
 			(delegated.has(row.number) && delegatedClaims.has(row.claim))
 		)
 			continue;
 		if (running.has(row.claim)) {
 			mark(row.number, runningByIdentity.get(row.claim));
-		} else if (unknownStatus) {
+		} else if (unknownStatus || unknownIdentity) {
 			const root = graph.rootOf(row.number);
 			const unit = facts.units[root];
 			if (unit?.map && root === row.number)
@@ -1334,17 +1434,18 @@ function laneFacts(facts, lanes) {
 		if (
 			!owner ||
 			!positive(row?.issue) ||
+			coordinatorOwned.has(owner) ||
 			(delegated.has(row.issue) &&
 				delegatedClaims.has(facts.issues[row.issue]?.claim))
 		)
 			continue;
 		if (runningHashes.has(owner)) {
 			mark(row.issue, runningByHash.get(owner));
-		} else if (unknownStatus) hold(row.issue);
+		} else if (unknownStatus || unknownIdentity) hold(row.issue);
 	}
 	for (const [workspace, sessionId] of activeWorkspaces) {
 		const match = /^(dev|review)-(\d+)$/.exec(workspace);
-		if (!match || !running.has(sessionId)) continue;
+		if (!match || !liveSessions.has(sessionId)) continue;
 		const number = Number(match[2]);
 		const issue = workspace.startsWith("review-")
 			? (facts.pulls[number]?.issue ?? facts.observed[number]?.issue)
@@ -1442,6 +1543,9 @@ function serializeLanes(lanes) {
 		),
 		owners: [...(lanes.owners ?? [])],
 		running: [...(lanes.running ?? [])],
+		coordinatorSessions: [...(lanes.coordinatorSessions ?? [])],
+		coordinatorWorkers: [...(lanes.coordinatorWorkers ?? [])],
+		identityUnreadable: [...(lanes.identityUnreadable ?? [])],
 	};
 }
 
@@ -1459,6 +1563,9 @@ function hydrateLanes(lanes) {
 		),
 		owners: new Set(lanes.owners ?? []),
 		running: new Set(lanes.running ?? []),
+		coordinatorSessions: new Set(lanes.coordinatorSessions ?? []),
+		coordinatorWorkers: new Set(lanes.coordinatorWorkers ?? []),
+		identityUnreadable: new Set(lanes.identityUnreadable ?? []),
 	};
 }
 

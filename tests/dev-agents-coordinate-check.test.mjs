@@ -127,6 +127,8 @@ function fixture(t) {
 		now: start,
 		calls: [],
 		agents: { local: [], [remote]: [] },
+		botChats: [],
+		botWorktrees: [],
 		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
 		reviewChats: [],
 		routes: {
@@ -142,6 +144,7 @@ function fixture(t) {
 		f.agents[host].filter(
 			(row) =>
 				row.kind !== "chat" ||
+				(row.agent === "codex" && row.worktreeId?.startsWith?.("folder:")) ||
 				f.reviewChats.some(
 					(c) => c.id === row.orcaSessionId && c.closed === false,
 				),
@@ -186,9 +189,23 @@ function fixture(t) {
 			if (!f.agents[host]) throw new Error("PRIVATE");
 			return JSON.stringify({
 				ok: true,
-				result: { truncated: false, agents: f.openAgents(host) },
+				result: {
+					hostScope: host,
+					truncated: false,
+					agents: f.openAgents(host),
+				},
 			});
 		}
+		if (args[0] === "bot" && args[1] === "chats")
+			return JSON.stringify({
+				ok: true,
+				result: { truncated: false, chats: f.botChats },
+			});
+		if (args[0] === "worktree" && args[1] === "ps")
+			return JSON.stringify({
+				ok: true,
+				result: { truncated: false, worktrees: f.botWorktrees },
+			});
 		if (args.slice(0, 3).join(" ") === "bot item list") {
 			const url = args[args.indexOf("--link") + 1];
 			const ref = url.replace("https://github.com/", "").replace("/pull/", "#");
@@ -1539,7 +1556,7 @@ function cliFixture(t) {
 			"orca",
 			`case "$1 $2" in
   "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
-  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.openAgents("local"), truncated: false } })}' ;;
+  "agent list") case "$*" in *10.90.0.129*) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: remote, agents: f.openAgents("local"), truncated: false } })}' ;; *) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: "local", agents: f.openAgents("local"), truncated: false } })}' ;; esac ;;
   *) exit 2 ;;
 esac`,
 		);
@@ -2216,6 +2233,35 @@ test("full repository maps sort by unit priority and emit outside-map PR events"
 	);
 });
 
+test("map children sort M1 before unmilestoned work, then priority and number", (t) => {
+	const f = fullRepositoryFixture(t);
+	const map = { ...issue(6015, false), labels: [] };
+	const child = (number, labels, milestone) => ({
+		...issue(number, false),
+		labels,
+		milestone,
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	});
+	const first = child(6016, [{ name: "priority:P2" }], null);
+	const second = child(6017, [{ name: "priority:P0" }], { title: "M1 - Core" });
+	const standalone = { ...issue(6029, false), labels: [] };
+	f.routes["issues?state=open"] = [map, first, second, standalone];
+	for (const number of [6015, 6016, 6017, 6029]) {
+		f.routes[`issues/${number}/sub_issues`] = [];
+		f.routes[`issues/${number}/comments`] = [];
+	}
+	f.routes["issues/6015/sub_issues"] = [first, second];
+	f.next();
+	first.labels = [{ name: "priority:P2" }, { name: "ready-for-agent" }];
+	second.labels = [{ name: "priority:P0" }, { name: "ready-for-agent" }];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.issue),
+		[6017, 6016],
+	);
+});
+
 test("a non-6015 map keeps its PR open, head and merge events and then stops replaying", (t) => {
 	const f = fixture(t);
 	const map = { ...issue(700, false), labels: [] };
@@ -2280,8 +2326,10 @@ test("a mapped claim blocks descendants and releases the unit when the owner end
 	f.next();
 	const owner = "22222222-2222-4222-8222-222222222222";
 	f.routes["issues?state=open"][0].body =
-		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${owner}\n<!-- agent-provenance:end -->`;
-	f.agents.local = [{ ...agent("maintenance"), orcaSessionId: owner }];
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${owner}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: owner, agent: "kiro" },
+	];
 	for (const row of f.routes["issues?state=open"].slice(1))
 		row.labels = [{ name: "ready-for-agent" }];
 	const blocked = f.next();
@@ -2342,7 +2390,8 @@ const handoffComment = (id, claimed, from) => ({
 function ac3ClaimFixture(t, claimOverrides = {}) {
 	const f = fixture(t);
 	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
-	const other = "other-running-session";
+	const other = "kiro-other-running-session";
+	const otherNative = "other-running-session";
 	const map = {
 		...issue(6015, false),
 		labels: [],
@@ -2384,10 +2433,33 @@ function ac3ClaimFixture(t, claimOverrides = {}) {
 	}
 	f.routes["issues/6015/sub_issues"] = [rows[1], rows[2]];
 	f.agents.local = [
-		{ ...agent(k), orcaSessionId: k, workspace: "maintenance" },
-		{ ...agent(other), orcaSessionId: other, workspace: "maintenance" },
+		{
+			...agent(k),
+			orcaSessionId: k.slice(5),
+			workspace: "maintenance",
+			agent: "kiro",
+		},
+		{
+			...agent(other),
+			orcaSessionId: otherNative,
+			workspace: "maintenance",
+			agent: "kiro",
+		},
 	];
 	return { f, k, other };
+}
+
+function coordinatorSources(f, id) {
+	f.botChats = [{ id }];
+	f.botWorktrees = [
+		{
+			botHome: true,
+			bot: "交付协调",
+			hostId: "local",
+			worktreeId: "folder:coordinator",
+			agents: [{ orcaSessionId: id }],
+		},
+	];
 }
 
 test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff removes one", (t) => {
@@ -2396,7 +2468,7 @@ test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff remov
 			[number]: [
 				handoffComment(
 					9000 + number,
-					"other-running-session",
+					"kiro-other-running-session",
 					number === 6016
 						? "none"
 						: "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
@@ -2416,25 +2488,60 @@ test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff remov
 	}
 });
 
+test("AC-3 a valid handoff of the map claim blocks the whole map unit", (t) => {
+	const { f } = ac3ClaimFixture(t, {
+		6015: [
+			handoffComment(
+				15015,
+				"kiro-other-running-session",
+				"kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
+			),
+		],
+	});
+	f.next();
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.issue).sort((a, b) => a - b),
+		[6029, 6039],
+	);
+});
+
 test("AC-3 coordinator chat and delegated W do not block, outsider and W child occupancy do", (t) => {
 	const coordinator = "coordinator-chat";
+	const other = "kiro-other-running-session";
+	const otherNative = "other-running-session";
 	for (const mode of ["chat", "worker", "other"]) {
 		const { f } = ac3ClaimFixture(t);
 		f.routes["issues?state=open"][2].body = "";
 		f.routes["issues?state=open"][0].body =
-			`<!-- agent-provenance:start -->\nAgent-Session-ID: ${mode === "other" ? "other-running-session" : mode === "chat" ? coordinator : "worker-session"}\n<!-- agent-provenance:end -->`;
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: ${mode === "other" ? other : mode === "chat" ? coordinator : "worker-session"}\n<!-- agent-provenance:end -->`;
+		coordinatorSources(f, coordinator);
 		f.agents.local = [
 			{
-				...agent("交付协调"),
+				...agent("maintenance"),
 				orcaSessionId: coordinator,
-				workspace: "交付协调",
+				kind: "chat",
+				agent: "codex",
+				repo: undefined,
+				worktreeId: "folder:coordinator",
 			},
 			...(mode === "worker"
 				? [
 						{
 							...agent("maintenance"),
 							orcaSessionId: "worker-session",
-							parentSessionId: coordinator,
+							botOwner: {
+								installationId: "installation-coordinator",
+								botId: "coordinator-bot",
+								how: "created",
+								originChatSessionId: coordinator,
+							},
+							worktreeId: "repo::/project",
+							launch: {
+								outcome: { handle: "orca_session_id:worker-session" },
+							},
 						},
 					]
 				: []),
@@ -2442,7 +2549,8 @@ test("AC-3 coordinator chat and delegated W do not block, outsider and W child o
 				? [
 						{
 							...agent("other-running-session"),
-							orcaSessionId: "other-running-session",
+							orcaSessionId: otherNative,
+							agent: "kiro",
 						},
 					]
 				: []),
@@ -2465,16 +2573,29 @@ test("AC-3 coordinator-owned worker occupancy blocks only its child", (t) => {
 	const { f } = ac3ClaimFixture(t);
 	f.routes["issues?state=open"][0].body =
 		"<!-- agent-provenance:start -->\nAgent-Session-ID: worker-session\n<!-- agent-provenance:end -->";
+	coordinatorSources(f, "coordinator-chat");
 	f.agents.local = [
 		{
-			...agent("交付协调"),
+			...agent("maintenance"),
 			orcaSessionId: "coordinator-chat",
-			workspace: "交付协调",
+			kind: "chat",
+			agent: "codex",
+			repo: undefined,
+			worktreeId: "folder:coordinator",
 		},
 		{
 			...agent("dev-6016"),
 			orcaSessionId: "worker-session",
-			parentSessionId: "coordinator-chat",
+			botOwner: {
+				installationId: "installation-coordinator",
+				botId: "coordinator-bot",
+				how: "created",
+				originChatSessionId: "coordinator-chat",
+			},
+			worktreeId: "repo::/project",
+			launch: {
+				outcome: { handle: "orca_session_id:worker-session" },
+			},
 		},
 	];
 	f.next();
@@ -2484,6 +2605,49 @@ test("AC-3 coordinator-owned worker occupancy blocks only its child", (t) => {
 	assert.deepEqual(
 		result.sessions.map((session) => session.issue).sort((a, b) => a - b),
 		[6017, 6029, 6039],
+	);
+});
+
+test("B2 reads coordinator chat and bot-home ownership from production-shaped sources once per round", (t) => {
+	const f = fullRepositoryFixture(t);
+	const coordinator = "f5f5e2b6-a741-466e-9754-b8a402c4c8ae";
+	const worker = "5b2f286d-4444-4222-8333-444444444444";
+	coordinatorSources(f, coordinator);
+	f.routes["issues?state=open"][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${coordinator}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: coordinator,
+			kind: "chat",
+			agent: "codex",
+			repo: undefined,
+			worktreeId: "folder:coordinator",
+		},
+		{
+			...agent("dev-6017"),
+			orcaSessionId: worker,
+			botOwner: {
+				installationId: "installation-coordinator",
+				botId: "coordinator-bot",
+				how: "created",
+				originChatSessionId: coordinator,
+			},
+			worktreeId: "repo::/project",
+			launch: { outcome: { handle: `orca_session_id:${worker}` } },
+		},
+	];
+	const first = readGitHubRound(f);
+	assert.deepEqual([...first.lanes.coordinatorSessions], [coordinator]);
+	assert.deepEqual([...first.lanes.coordinatorWorkers], [worker]);
+	const sourceCalls = f.calls.filter((call) =>
+		["bot", "worktree"].includes(call[1]),
+	);
+	assert.equal(sourceCalls.length, 2);
+	assert.equal(readGitHubRound({ ...f, now: start + 5000 }).readAt, start);
+	assert.equal(
+		f.calls.filter((call) => ["bot", "worktree"].includes(call[1])).length,
+		2,
 	);
 });
 
@@ -2535,6 +2699,125 @@ test("B1 maps Codex thread provenance to its running Orca session", (t) => {
 	const result = coordinateCheck({ ...f, home });
 	assert.equal(
 		result.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+});
+
+test("B1 matches direct Codex claims by adopted thread and Kiro claims by native prefix", (t) => {
+	const f = fullRepositoryFixture(t);
+	const thread = "01a29f46-3333-7333-8444-555555555555";
+	const orcaId = "5b2f286d-3333-4222-8333-444444444444";
+	f.next();
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`;
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	const home = join(f.dir, "binding-home");
+	mkdirSync(join(home, "Library", "Application Support", "orca"), {
+		recursive: true,
+	});
+	const db = new DatabaseSync(
+		join(
+			home,
+			"Library",
+			"Application Support",
+			"orca",
+			"agent-session-domain.db",
+		),
+	);
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: { workspaceId: "repo::/project", executionHostId: "local" },
+		}),
+	);
+	db.close();
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const codex = coordinateCheck({ ...f, home });
+	assert.equal(
+		codex.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+
+	const kiro = "64655cbd-3333-4a8c-9c59-e23cfbe39b38";
+	const next = fullRepositoryFixture(t);
+	next.routes["issues?state=open"][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${kiro}\n<!-- agent-provenance:end -->`;
+	next.routes["issues?state=open"][1].labels = [{ name: "ready-for-agent" }];
+	next.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: kiro, agent: "kiro" },
+	];
+	next.next();
+	const map = next.next();
+	assert.equal(
+		map.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+});
+
+test("B1 maps a closed PR owner to the live Codex session before issue planning", (t) => {
+	const f = fullRepositoryFixture(t);
+	const thread = "01a29f46-5555-7333-8444-555555555555";
+	const orcaId = "5b2f286d-5555-4222-8333-444444444444";
+	f.next();
+	f.routes["issues?state=open"][3].body = "PRIVATE";
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	const closedPull = {
+		...pull(7100, 6029),
+		state: "closed",
+		merged_at: null,
+		body: `Refs #6029\n<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`,
+	};
+	f.routes[closed] = [closedPull];
+	const home = join(f.dir, "binding-home");
+	mkdirSync(join(home, "Library", "Application Support", "orca"), {
+		recursive: true,
+	});
+	const db = new DatabaseSync(
+		join(
+			home,
+			"Library",
+			"Application Support",
+			"orca",
+			"agent-session-domain.db",
+		),
+	);
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: { workspaceId: "repo::/project", executionHostId: "local" },
+		}),
+	);
+	db.close();
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const result = coordinateCheck({ ...f, home });
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
 		false,
 	);
 });

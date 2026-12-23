@@ -135,7 +135,13 @@ function fixture(t) {
 			if (args[1] === "list") {
 				const agents = args.includes(remote) ? data.remoteAgents : data.agents;
 				if (agents instanceof Error) throw agents;
-				return JSON.stringify({ ok: true, result: { agents } });
+				return JSON.stringify({
+					ok: true,
+					result: {
+						hostScope: args.includes(remote) ? remote : "local",
+						agents,
+					},
+				});
 			}
 			if (args[1] === "read")
 				return JSON.stringify({ ok: true, result: { entries: data.entries } });
@@ -1215,8 +1221,8 @@ esac`,
 		"orca",
 		`printf '%s orca %s %s %s\\n' "$PPID" "$1" "$2" "$4" >> "$HOME/reads"
 case "$1 $2 $4" in
-"agent list local") printf '%s' '${JSON.stringify({ ok: true, result: { agents: [agent] } })}' ;;
-"agent list ${remote}") printf '%s' '{"ok":true,"result":{"agents":[]}}' ;;
+"agent list local") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: "local", agents: [agent] } })}' ;;
+"agent list ${remote}") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: remote, agents: [] } })}' ;;
 "agent read --limit") printf '%s' '${JSON.stringify({ ok: true, result: { entries: failures(5) } })}' ;;
 	*) exit 2 ;;
 esac`,
@@ -2330,12 +2336,13 @@ test("supervise reports an open Issue claimed by another running lane as drift",
 	const other = {
 		...agent,
 		orcaSessionId: "22222222-2222-4222-8222-222222222222",
+		agent: "kiro",
 		workspace: "maintenance",
 	};
 	const target = {
 		...child(6020, time(now)),
 		created_at: time(now),
-		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${other.orcaSessionId}\n<!-- agent-provenance:end -->`,
+		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${other.orcaSessionId}\n<!-- agent-provenance:end -->`,
 	};
 	f.agents = [agent, other];
 	f.pages.issues = [[target]];
@@ -2351,9 +2358,10 @@ test("supervise emits drift for work under another active claim", (t) => {
 	const other = {
 		...agent,
 		orcaSessionId: "33333333-3333-4333-8333-333333333333",
+		agent: "kiro",
 		workspace: "maintenance",
 	};
-	f.issue.body = `<!-- agent-provenance:start -->\nAgent-Session-ID: ${other.orcaSessionId}\n<!-- agent-provenance:end -->`;
+	f.issue.body = `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${other.orcaSessionId}\n<!-- agent-provenance:end -->`;
 	f.agents.push(other);
 	f.entries = [{ ...tool("completed"), command: "git diff" }];
 	const result = f.scan();
