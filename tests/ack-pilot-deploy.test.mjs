@@ -665,39 +665,96 @@ test("protected source and Helm failures expose only a stage, duration, and safe
 		[repository, "fixture", "example", JSON.stringify({ relayKey: "fixture" })]
 			.map((text) => Buffer.from(text).toString("base64"))
 			.join("\n");
-	const git = (args) => {
-		if (args.includes("fetch"))
-			throw Object.assign(new Error("private remote detail"), {
-				code: "ECONNREFUSED",
-			});
+	for (const [code, category] of [
+		["EACCES", "auth"],
+		["ECONNREFUSED", "transport"],
+		["ENETUNREACH", "transport"],
+		["ETIMEDOUT", "timeout"],
+		["EUNKNOWN", "unknown"],
+	]) {
+		const git = (args) => {
+			if (args.includes("fetch"))
+				throw Object.assign(new Error("private remote detail"), { code });
+			return sha;
+		};
+		assert.throws(
+			() => checkoutPilotChart(work, sha, kubectl, git),
+			(error) =>
+				new RegExp(
+					`^PILOT_HELM_FIXED_FETCH_FAILED stage=helm-fixed-fetch duration_ms=\\d+ category=${category}$`,
+					"u",
+				).test(error.message),
+		);
+	}
+	const missingKubectl = () =>
+		[repository, "fixture", "example"]
+			.map((text) => Buffer.from(text).toString("base64"))
+			.join("\n");
+	assert.throws(
+		() => checkoutPilotChart(work, sha, missingKubectl, () => sha),
+		(error) =>
+			/^PILOT_HELM_ACCESS_MISSING stage=helm-repository-prepare duration_ms=\d+ category=missing-input$/u.test(
+				error.message,
+			),
+	);
+	const invalidKubectl = () =>
+		[
+			"ssh://git@git.example/ai/other.git",
+			"fixture",
+			"example",
+			JSON.stringify({ relayKey: "fixture" }),
+		]
+			.map((text) => Buffer.from(text).toString("base64"))
+			.join("\n");
+	assert.throws(
+		() => checkoutPilotChart(work, sha, invalidKubectl, () => sha),
+		(error) =>
+			/^PILOT_HELM_ACCESS_INVALID stage=helm-repository-prepare duration_ms=\d+ category=invalid-input$/u.test(
+				error.message,
+			),
+	);
+	const malformedVersionGit = (args) =>
+		args.includes("rev-parse") ? "malformed" : sha;
+	assert.throws(
+		() => checkoutPilotChart(work, sha, kubectl, malformedVersionGit),
+		(error) =>
+			/^PILOT_HELM_VERSION_INVALID stage=helm-version-validation duration_ms=\d+ category=unknown$/u.test(
+				error.message,
+			),
+	);
+	const missingCommitGit = (args) => {
+		if (args.includes("cat-file")) throw new Error("missing fixed commit");
 		return sha;
 	};
 	assert.throws(
-		() => checkoutPilotChart(work, sha, kubectl, git),
+		() => checkoutPilotChart(work, sha, kubectl, missingCommitGit),
 		(error) =>
-			/^PILOT_HELM_FIXED_FETCH_FAILED stage=helm-fixed-fetch duration_ms=\d+ category=transport$/u.test(
+			/^PILOT_HELM_COMMIT_MISMATCH stage=helm-version-validation duration_ms=\d+ category=mismatch$/u.test(
 				error.message,
 			),
 	);
 	const checkoutGit = (args) => {
-		if (args.includes("checkout")) throw new Error("pathspec detail");
+		if (args.includes("checkout"))
+			throw Object.assign(new Error("pathspec detail"), { code: "ENOENT" });
 		return sha;
 	};
 	assert.throws(
 		() => checkoutPilotChart(work, sha, kubectl, checkoutGit),
 		(error) =>
-			/^PILOT_HELM_CHECKOUT_FAILED stage=helm-checkout duration_ms=\d+ category=unknown$/u.test(
+			/^PILOT_HELM_CHECKOUT_FAILED stage=helm-checkout duration_ms=\d+ category=missing-path$/u.test(
 				error.message,
 			),
 	);
 });
 
-test("a fixed chart commit remains selectable when synthetic private main has advanced", async (t) => {
+test("old and protected checkout paths are compared on the same advanced-main input", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "pilot-git-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const source = join(root, "source");
 	const remote = join(root, "remote.git");
+	const legacyWork = join(root, "legacy-work");
 	const work = join(root, "work");
+	mkdirSync(legacyWork);
 	mkdirSync(work);
 	const gitAt = (...args) =>
 		execFileSync("git", args, {
@@ -738,12 +795,27 @@ test("a fixed chart commit remains selectable when synthetic private main has ad
 	gitAt("clone", "-q", "--bare", source, remote);
 
 	const repository = "ssh://git@git.example/ai/helm.git";
+	const checkoutPaths = [
+		".helmignore",
+		"Chart.yaml",
+		"values.yaml",
+		"values.schema.json",
+		"templates",
+		"files",
+		"scripts",
+		"values-prod.yaml",
+		"values-generic-chart-prod.yaml",
+		"environments/prod",
+		".secrets/prod",
+	];
 	const kubectl = () =>
 		[repository, "fixture", "example", JSON.stringify({ relayKey: "fixture" })]
 			.map((text) => Buffer.from(text).toString("base64"))
 			.join("\n");
-	const git = (args, _ssh, timeoutMs) =>
-		execFileSync(
+	const git = (args, ssh, timeoutMs) => {
+		if (args.includes("fetch") && args.at(-1) === "refs/heads/main")
+			assert.match(ssh, /StrictHostKeyChecking=yes/);
+		return execFileSync(
 			"git",
 			args.map((arg) => (arg === repository ? remote : arg)),
 			{
@@ -752,9 +824,75 @@ test("a fixed chart commit remains selectable when synthetic private main has ad
 				env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
 			},
 		);
+	};
+	const legacyCheckout = (target, execute) => {
+		execute(["init", "--quiet", target], undefined, 30_000);
+		execute(
+			[
+				"-C",
+				target,
+				"fetch",
+				"--quiet",
+				"--depth=1",
+				"--no-tags",
+				repository,
+				pinned,
+			],
+			undefined,
+			30_000,
+		);
+		assert.equal(
+			execute(
+				["-C", target, "rev-parse", "FETCH_HEAD"],
+				undefined,
+				30_000,
+			).trim(),
+			pinned,
+		);
+		execute(
+			[
+				"-C",
+				target,
+				"checkout",
+				"--quiet",
+				pinned,
+				"--",
+				...checkoutPaths.map((path) => `agent-infra/${path}`),
+				...[
+					"release-config",
+					"evidence",
+					"config/api/template-validation-*.json",
+					"config/worker/execution-capacity-profiles.json",
+				].map((path) => `:(exclude)agent-infra/.secrets/prod/${path}`),
+			],
+			undefined,
+			30_000,
+		);
+		return join(target, "agent-infra");
+	};
+	const legacyChart = legacyCheckout(legacyWork, git);
+	assert.equal(
+		readFileSync(join(legacyChart, "values-prod.yaml"), "utf8"),
+		"pinned\n",
+	);
+	assert.throws(
+		() => readFileSync(join(legacyChart, "main-only.txt"), "utf8"),
+		/ENOENT/,
+	);
+	const rejectingGit = (args, ssh, timeoutMs) => {
+		if (args.includes("fetch") && args.at(-1) === pinned)
+			throw Object.assign(new Error("server rejected arbitrary SHA wants"), {
+				code: "EOPNOTSUPP",
+			});
+		return git(args, ssh, timeoutMs);
+	};
+	assert.throws(
+		() => legacyCheckout(join(root, "legacy-rejected"), rejectingGit),
+		/server rejected arbitrary SHA wants/,
+	);
 	const result = (
 		await import("../deploy/ack/pilot-bootstrap.ts")
-	).checkoutPilotChart(work, pinned, kubectl, git);
+	).checkoutPilotChart(work, pinned, kubectl, rejectingGit);
 	assert.equal(
 		readFileSync(join(result.chart, "values-prod.yaml"), "utf8"),
 		"pinned\n",
@@ -763,6 +901,8 @@ test("a fixed chart commit remains selectable when synthetic private main has ad
 		readFileSync(join(result.chart, "Chart.yaml"), "utf8"),
 		"fixture\n",
 	);
+	for (const path of checkoutPaths)
+		assert.doesNotThrow(() => statSync(join(result.chart, path)));
 	assert.throws(
 		() => readFileSync(join(result.chart, "main-only.txt"), "utf8"),
 		/ENOENT/,

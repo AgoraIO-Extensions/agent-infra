@@ -17,7 +17,7 @@ type PilotGit = (args: string[], ssh?: string, timeoutMs?: number) => string;
 const sha = /^[a-f0-9]{40}$/u;
 
 export type PilotFailureCategory = "invalid-input" | "missing-input" | "missing-path" |
-	"mismatch" | "transport" | "timeout" | "unknown";
+	"mismatch" | "auth" | "transport" | "timeout" | "unknown";
 
 export class PilotFailure extends Error {
 	readonly stage: string;
@@ -36,6 +36,7 @@ export function pilotFailureCategory(error: unknown, elapsed: number, timeoutMs:
 	if (elapsed >= timeoutMs || value?.code === "ETIMEDOUT" || value?.signal || value?.killed) return "timeout";
 	if (value?.code === "ECONNRESET" || value?.code === "ECONNREFUSED" || value?.code === "ENETUNREACH" ||
 		value?.code === "EPIPE" || value?.code === "ENOTFOUND") return "transport";
+	if (value?.code === "EACCES" || value?.code === "EAUTH" || value?.code === "EPERM") return "auth";
 	if (value?.code === "ENOENT") return "missing-path";
 	return "unknown";
 }
@@ -82,7 +83,10 @@ export function checkoutPilotChart(work: string, commit: string, kubectl: Kubect
 			return git(args, ssh, remaining(stage, code));
 		} catch (error) {
 			if (error instanceof PilotFailure) throw error;
-			fail(code, stage, pilotFailureCategory(error, Date.now() - commandStartedAt, PILOT_COMMAND_TIMEOUT_MS), commandStartedAt);
+			const value = error as { code?: unknown; status?: unknown } | undefined;
+			const category = stage === "helm-checkout" && (value?.code === "ENOENT" || value?.status === 1)
+				? "missing-path" : pilotFailureCategory(error, Date.now() - commandStartedAt, PILOT_COMMAND_TIMEOUT_MS);
+			fail(code, stage, category, commandStartedAt);
 		}
 	};
 	const projection = String.raw`jsonpath={.data.helm-repository}{"\n"}{.data.helm-deploy-key}{"\n"}{.data.known-hosts}{"\n"}{.data.acceptance\.json}`;
