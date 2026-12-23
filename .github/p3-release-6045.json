@@ -1,0 +1,16 @@
+{
+  "purpose": "6045-p3-in-place-release",
+  "repository": "AgoraIO-Extensions/agent-infra",
+  "workflow": ".github/workflows/deploy-preview.yml",
+  "ref": "refs/heads/main",
+  "slot": "p3",
+  "sourceSha": "510c6e9f731700ef4689ea7ead376f42ce6974b6",
+  "steps": [
+    "check-input-source",
+    "prepare-namespace",
+    "deploy"
+  ],
+  "maxHours": 24,
+  "bindingSha256": "af7611205ce45b775bb6df360242d690cb6a61bac933facc7b73b085de9f1689",
+  "browserDeclarationSha256": "8048d618e5798748d080f29590a66e26e7199ca6a756f00622d5e5a775956110"
+}
