@@ -2093,6 +2093,28 @@ test("S4 malformed cached lanes are rejected before supervisor candidate constru
 	assert.throws(() => readCachedLanes({ ...f, now: f.now - interval }));
 });
 
+test("B15 coordinate reuses no damaged same-round lanes", (t) => {
+	for (const damage of [
+		(facts) => {
+			facts.lanes.sessions = null;
+		},
+		(facts) => {
+			delete facts.lanes.activeMaps;
+		},
+		(facts) => {
+			facts.lanes.laneOwners = { 6029: [null] };
+		},
+	]) {
+		const f = fixture(t);
+		f.next();
+		corrupt(f, damage);
+		const result = coordinateCheck({ ...f, now: f.now - interval });
+		assert.deepEqual(result.sessions, []);
+		assert.deepEqual(result.events, []);
+		assert.ok(result.held.some((held) => held.item === "github-cache"));
+	}
+});
+
 test("B7 a merged PR still emits release, and reopening a ready Issue retriggers once", (t) => {
 	const f = fixture(t);
 	const openIssue = issue(1, true);
