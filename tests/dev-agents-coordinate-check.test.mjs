@@ -2821,3 +2821,46 @@ test("B1 maps a closed PR owner to the live Codex session before issue planning"
 		false,
 	);
 });
+
+test("B11 projects Codex binding from the execution host without using the local database", (t) => {
+	const f = fullRepositoryFixture(t);
+	const orcaId = "5b2f286d-6666-4222-8333-444444444444";
+	const thread = "01a29f46-6666-7333-8444-555555555555";
+	f.next();
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`;
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	f.agents[remote] = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const original = f.run;
+	f.run = (bin, args, input) => {
+		if (bin === "ssh") {
+			f.calls.push([bin, ...args]);
+			assert.match(input, /agent-session-domain\.db/);
+			return JSON.stringify({
+				rows: [
+					{
+						thread,
+						provider: "codex",
+						workspace: "repo::/project",
+						host: "local",
+						createdAt: start,
+					},
+				],
+			});
+		}
+		return original(bin, args, input);
+	};
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.equal(f.calls.filter((call) => call[0] === "ssh").length, 1);
+});

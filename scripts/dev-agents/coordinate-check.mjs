@@ -15,6 +15,7 @@ import {
 	parseReviewBlock,
 	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
+import { readRemoteBinding } from "./agent-binding.mjs";
 import { binding } from "./supervise-session.mjs";
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
@@ -1327,7 +1328,10 @@ function machines(run, held, previous, home = homedir()) {
 					const coordinatorChat =
 						row.kind === "chat" && row.worktreeId?.startsWith?.("folder:");
 					try {
-						const bound = binding(home, row);
+						const bound =
+							name === remote
+								? readRemoteBinding(run, row, remote)
+								: binding(home, row);
 						check(
 							bound.provider === row.agent &&
 								bound.workspace === row.worktreeId &&

@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { readRemoteBinding } from "./agent-binding.mjs";
 import { issueOf, parseWorktrees } from "./cleanup.mjs";
 import {
 	identityKey,
@@ -638,7 +639,10 @@ function collect(run, findings, home, now, dir) {
 		const projected = { host, ...session, thread: null, bindingError: false };
 		if (host === "local" && session.agent === "codex") {
 			try {
-				const record = binding(home, session);
+				const record =
+					host === remote
+						? readRemoteBinding(run, session, remote)
+						: binding(home, session);
 				if (
 					record.provider !== session.agent ||
 					record.workspace !== session.worktreeId ||

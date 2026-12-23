@@ -17,14 +17,17 @@ import { DatabaseSync } from "node:sqlite";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function binding(home, session) {
+	const desktop = join(
+		home,
+		"Library",
+		"Application Support",
+		"orca",
+		"agent-session-domain.db",
+	);
 	const db = new DatabaseSync(
-		join(
-			home,
-			"Library",
-			"Application Support",
-			"orca",
-			"agent-session-domain.db",
-		),
+		statSync(desktop, { throwIfNoEntry: false })
+			? desktop
+			: join(home, ".orca", "agent-session-domain.db"),
 		{ readOnly: true, timeout: 250 },
 	);
 	try {
