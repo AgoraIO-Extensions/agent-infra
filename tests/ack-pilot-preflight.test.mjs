@@ -18,11 +18,14 @@ import {
 	readPilotCandidate,
 	requirePilotDispatch,
 } from "../deploy/ack/pilot-dispatch.ts";
+import { resolvePilotRelease } from "../deploy/ack/pilot-release.ts";
 import {
 	projectTemplatePreflightWorkerPolicy,
 	runDeployedTemplatePreflightJob,
 	runPilotTemplatePreflightJob,
 } from "../deploy/ack/template-model-preflight.mjs";
+import { fixture as inputFixture } from "./support/pilot-input-fixture.mjs";
+import { pilotPublication } from "./support/pilot-publication.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const workflow = `${repository}/.github/workflows/deploy-pilot.yml@refs/heads/main`;
@@ -285,6 +288,24 @@ test("pilot binds the private job to the prod Codex digest, source and the curre
 	}
 });
 
+function localIssuer(directory, signed) {
+	const endpoints = join(directory, "local-oidc.mjs");
+	writeFileSync(
+		endpoints,
+		`
+const local = globalThis.fetch;
+globalThis.fetch = async (url, options) => {
+	if (String(url) === "${tokenUrl}?audience=${audience}") return Response.json(${JSON.stringify(signed)});
+	if (String(url) === "${issuer}/.well-known/jwks") return Response.json({keys:[${JSON.stringify(key)}]});
+	if (new URL(url).hostname !== "127.0.0.1") throw new Error("UNEXPECTED_REQUEST");
+	return local(url, options);
+};
+`,
+		{ mode: 0o600 },
+	);
+	return endpoints;
+}
+
 test("the protected pilot CLI submits once without a production ledger and writes all three Codex artifacts", async (t) => {
 	const signed = await authorized(t);
 	const { file, input } = fixture(t);
@@ -306,20 +327,7 @@ test("the protected pilot CLI submits once without a production ledger and write
 		join(directory, "kube.json"),
 		JSON.stringify({ resources: {} }),
 	);
-	const endpoints = join(directory, "local-oidc.mjs");
-	writeFileSync(
-		endpoints,
-		`
-const local = globalThis.fetch;
-globalThis.fetch = async (url, options) => {
-	if (String(url) === "${tokenUrl}?audience=${audience}") return Response.json(${JSON.stringify(signed)});
-	if (String(url) === "${issuer}/.well-known/jwks") return Response.json({keys:[${JSON.stringify(key)}]});
-	if (new URL(url).hostname !== "127.0.0.1") throw new Error("UNEXPECTED_REQUEST");
-	return local(url, options);
-};
-`,
-		{ mode: 0o600 },
-	);
+	const endpoints = localIssuer(directory, signed);
 	const result = childProcess.spawnSync(
 		process.execPath,
 		["--import", endpoints, "deploy/ack/pilot-preflight.mjs", file],
@@ -367,4 +375,112 @@ globalThis.fetch = async (url, options) => {
 		rejected: 0,
 	});
 	assert.deepEqual(read(directory, "kube.json").resources, {});
+});
+
+test("the signed pilot dispatch uses the delivered version with private Git blocked and fails closed without independent approval", async (t) => {
+	const f = inputFixture(t);
+	const app = join(f.dir, "app");
+	f.git("init", "-q", "-b", "main", app);
+	f.git(
+		"-C",
+		app,
+		"-c",
+		"user.name=fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"commit",
+		"-qm",
+		"application",
+		"--allow-empty",
+	);
+	f.binding.sourceSha = f.git("-C", app, "rev-parse", "HEAD");
+	for (const step of ["prepare", "submit"]) {
+		const result = f.cli(step);
+		assert.equal(result.status, 0, result.stderr);
+	}
+	const git = childProcess
+		.execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" })
+		.trim();
+	writeFileSync(
+		join(f.bin, "git"),
+		`#!/bin/sh\nif [ "$1" = init ]; then exit 0; fi\nif [ "$3" = fetch ]; then echo blocked-fetch >> "${f.dir}/trace"; exit 1; fi\nif [ "$*" != "-C ${app} rev-parse HEAD" ]; then echo denied >> "${f.dir}/trace"; exit 1; fi\nexec "${git}" "$@"\n`,
+		{ mode: 0o700 },
+	);
+	writeFileSync(
+		join(f.dir, "pilot-release.json"),
+		JSON.stringify(
+			resolvePilotRelease(
+				f.binding.tag,
+				dispatch,
+				pilotPublication(f.binding.sourceSha, dispatch, f.binding.tag).api,
+			),
+		),
+	);
+	const endpoints = localIssuer(f.dir, await authorized(t));
+	const env = {
+		...process.env,
+		PATH: f.bin,
+		HOME: f.dir,
+		RUNNER_TEMP: f.dir,
+		GITHUB_WORKSPACE: f.dir,
+		PILOT_HELM_COMMIT: f.binding.helmCommit,
+	};
+	const run = (args) =>
+		childProcess.spawnSync(process.execPath, ["--import", endpoints, ...args], {
+			env,
+			encoding: "utf8",
+			timeout: 30000,
+		});
+	// Same signed job, release and private pin, with the existing Git entry blocked.
+	const direct = run(["deploy/ack/pilot-deploy.ts"]);
+	assert.equal(direct.status, 1);
+	assert.match(
+		direct.stderr,
+		/PILOT_HELM_FIXED_FETCH_FAILED stage=helm-fixed-fetch/,
+	);
+	const denied = run([
+		"--input-type=module",
+		"-e",
+		'import {runPilot} from "./deploy/ack/pilot-deploy.ts"; await runPilot(undefined);',
+	]);
+	assert.equal(denied.status, 1);
+	assert.match(denied.stderr, /PILOT_INPUT_AUTHORIZATION_REQUIRED/);
+	const invoke = () =>
+		run([
+			"--input-type=module",
+			"-e",
+			`
+		import { runPilot } from "./deploy/ack/pilot-deploy.ts";
+		import { simulatedDelivery } from "./tests/support/pilot-input-fixture.mjs";
+		import { readFileSync } from "node:fs";
+		const read=(file)=>JSON.parse(readFileSync(process.env.HOME+"/"+file));
+		await runPilot(simulatedDelivery(read("proof"),read("object")));
+	`,
+		]);
+	const wrong = { ...f.approval("read"), expectedSha256: "1".repeat(64) };
+	writeFileSync(join(f.dir, "proof"), JSON.stringify(wrong));
+	const refused = invoke();
+	assert.match(refused.stderr, /PILOT_HELM_INPUTS_INVALID/);
+	assert.equal(
+		readFileSync(join(f.dir, "trace"), "utf8"),
+		"switch\nblocked-fetch\n",
+	);
+	writeFileSync(join(f.dir, "proof"), JSON.stringify(f.approval("read")));
+	const accepted = invoke();
+	// The synthetic Helm boundary intentionally stops at its first read.
+	assert.match(
+		accepted.stdout,
+		new RegExp(
+			`Pilot app ${f.binding.sourceSha}, chart ${f.binding.helmCommit}`,
+		),
+	);
+	assert.match(accepted.stderr, /Pilot step failed: list/);
+	assert.doesNotMatch(
+		accepted.stderr + accepted.stdout + refused.stderr + direct.stderr,
+		/synthetic-private|fixture\.invalid/,
+	);
+	assert.equal(
+		readFileSync(join(f.dir, "trace"), "utf8"),
+		"switch\nblocked-fetch\nhelm list\n",
+	);
 });
