@@ -129,6 +129,7 @@ function fixture(t) {
 		agents: { local: [], [remote]: [] },
 		botChats: [],
 		botWorktrees: [],
+		botWork: [],
 		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
 		reviewChats: [],
 		routes: {
@@ -205,6 +206,11 @@ function fixture(t) {
 			return JSON.stringify({
 				ok: true,
 				result: { truncated: false, worktrees: f.botWorktrees },
+			});
+		if (args[0] === "bot" && args[1] === "work" && args[2] === "list")
+			return JSON.stringify({
+				ok: true,
+				result: { truncated: false, items: f.botWork },
 			});
 		if (args.slice(0, 3).join(" ") === "bot item list") {
 			const url = args[args.indexOf("--link") + 1];
@@ -2627,27 +2633,44 @@ test("B2 reads coordinator chat and bot-home ownership from production-shaped so
 		{
 			...agent("dev-6017"),
 			orcaSessionId: worker,
-			botOwner: {
-				installationId: "installation-coordinator",
-				botId: "coordinator-bot",
-				how: "created",
-				originChatSessionId: coordinator,
-			},
 			worktreeId: "repo::/project",
-			launch: { outcome: { handle: `orca_session_id:${worker}` } },
 		},
 	];
+	f.botWork = [{ id: "D0", server: "exec-host" }];
+	const originalRun = f.run;
+	f.run = (bin, args, input) => {
+		if (bin === "ssh") {
+			f.calls.push([bin, ...args]);
+			return JSON.stringify({
+				ok: true,
+				result: {
+					observation: { exactWorker: true },
+					dispatch: {
+						id: "D0",
+						processIncarnation: `structured:${worker}`,
+					},
+					worker: { dispatchId: "D0", worktreeId: "repo::/project" },
+					terminalResource: {
+						originDispatchId: "D0",
+						endpointIncarnation: `structured:${worker}`,
+					},
+				},
+			});
+		}
+		return originalRun(bin, args, input);
+	};
 	const first = readGitHubRound(f);
 	assert.deepEqual([...first.lanes.coordinatorSessions], [coordinator]);
 	assert.deepEqual([...first.lanes.coordinatorWorkers], [worker]);
 	const sourceCalls = f.calls.filter((call) =>
 		["bot", "worktree"].includes(call[1]),
 	);
-	assert.equal(sourceCalls.length, 2);
+	assert.equal(sourceCalls.length, 3);
+	assert.equal(f.calls.filter((call) => call[0] === "ssh").length, 1);
 	assert.equal(readGitHubRound({ ...f, now: start + 5000 }).readAt, start);
 	assert.equal(
 		f.calls.filter((call) => ["bot", "worktree"].includes(call[1])).length,
-		2,
+		3,
 	);
 });
 

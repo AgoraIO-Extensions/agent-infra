@@ -1280,6 +1280,75 @@ function coordinatorOwnership(rows, source) {
 	return source;
 }
 
+function coordinatorDispatchSource(run, sessions, coordinatorSessions) {
+	const listed = JSON.parse(
+		run(cli, [
+			"bot",
+			"work",
+			"list",
+			"--bot",
+			coordinatorBot,
+			"--all",
+			"--environment",
+			"local",
+			"--json",
+		]),
+	);
+	check(
+		listed.ok === true &&
+			listed.result &&
+			Array.isArray(listed.result.items) &&
+			!listed.result.truncated,
+	);
+	const workers = new Set();
+	for (const item of listed.result.items) {
+		if (typeof item?.server !== "string" || !item.server) continue;
+		const dispatchId = item.dispatchId ?? item.id;
+		if (typeof dispatchId !== "string" || !dispatchId) continue;
+		const output = JSON.parse(
+			run("ssh", [
+				"-o",
+				"BatchMode=yes",
+				"-o",
+				"StrictHostKeyChecking=yes",
+				item.server,
+				"orca",
+				"orchestration",
+				"worker-show",
+				"--full",
+				"--json",
+				"--id",
+				dispatchId,
+			]),
+		);
+		const observation = output.result?.observation;
+		const dispatch = output.result?.dispatch;
+		const worker = output.result?.worker;
+		const terminal = output.result?.terminalResource;
+		if (
+			output.ok === true &&
+			observation?.exactWorker === true &&
+			dispatch?.id === dispatchId &&
+			worker?.dispatchId === dispatchId &&
+			terminal?.originDispatchId === dispatchId &&
+			dispatch.processIncarnation === terminal.endpointIncarnation &&
+			/^structured:[0-9a-f-]+$/i.test(dispatch.processIncarnation) &&
+			typeof worker.worktreeId === "string"
+		) {
+			const [, orcaSessionId] = /^structured:(.+)$/i.exec(
+				dispatch.processIncarnation,
+			);
+			const session = sessions.find(
+				(row) =>
+					row.orcaSessionId === orcaSessionId &&
+					row.worktreeId === worker.worktreeId,
+			);
+			if (session) workers.add(session.orcaSessionId);
+		}
+	}
+	return workers;
+}
+
 function machines(run, held, previous, home = homedir()) {
 	const hosts = {};
 	const workspaces = {};
@@ -1373,15 +1442,17 @@ function machines(run, held, previous, home = homedir()) {
 					row.agent === "codex" &&
 					row.worktreeId?.startsWith?.("folder:"),
 			);
-			if (
-				name === "local" &&
-				(coordinatorCandidates.length ||
-					result.agents.some((row) => row?.botOwner?.originChatSessionId))
-			) {
+			if (name === "local" && coordinatorCandidates.length) {
 				const source = coordinatorOwnership(
 					result.agents,
 					coordinatorChatSource(run, coordinatorCandidates),
 				);
+				for (const id of coordinatorDispatchSource(
+					run,
+					result.agents,
+					source.coordinatorSessions,
+				))
+					source.workers.add(id);
 				for (const id of source.coordinatorSessions)
 					coordinatorSessions.add(id);
 				for (const id of source.workers) coordinatorWorkers.add(id);
