@@ -30,6 +30,15 @@ export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, appl
 	} catch { throw new Error(initialInvalid); }
 }
 
+// Each process starts from the same protected package. Only the original
+// install uses this bound. Later stages retain their own admission checks.
+export function initialPackageWindow(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string) {
+	const evidence = verifyInitialEvidence(value, applicationSha, executorSha);
+	return { evidence, window: initialWriteWindow(Math.min(p3Deadline, Date.parse(evidence.expiresAt))) };
+}
+
+export type InitialWindow = ReturnType<typeof initialWriteWindow>;
+
 // This is an upper bound for starting a new operation. Never shorten a
 // submitted operation's own wait, result readback or ownership cleanup.
 export function initialWriteWindow(deadline: number) {

@@ -19,6 +19,7 @@ import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
 import { p3Application } from "./preview-p3-sequence.ts";
+import type { InitialWindow } from "./preview-initial-evidence.ts";
 import { verifyInitialCandidate } from "./preview-initial-network.ts";
 import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
@@ -50,6 +51,7 @@ type Input = {
 	expiredCandidateScopeSha256?: string;
 	recovery?: PreviewRecoveryTarget;
 	initialConfigurationSha256?: string;
+	initialWindow?: InitialWindow;
 };
 
 const services = {
@@ -74,7 +76,7 @@ function adoptionAssemblySha256(valuesArgs: readonly string[]) {
 	return previewCandidateSha256(JSON.stringify(recipe));
 }
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256 }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256, initialWindow }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, readPreviewClaudePaseoCandidate, readPreviewPaseoStdioSelection, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -85,6 +87,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const lane = loadPreviewLane(slot);
 	const { namespace, release, productionHosts, cluster } = lane;
 	const invalid = "PREVIEW_HELM_TARGET_CHANGED";
+	assert((initialConfigurationSha256 !== undefined) === (initialWindow !== undefined), invalid);
+	initialWindow?.check();
 	const workspace = env.GITHUB_WORKSPACE;
 	const chart = env.AGENT_INFRA_CHART_DIR;
 	const releaseFile = env.AGENT_INFRA_RELEASE_FILE;
@@ -147,6 +151,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		mutationEnv.AGENT_INFRA_PREVIEW_WITHDRAWAL_HOSTS = record.hostSet;
 	};
 	const pending = selected !== "p1" && readPendingClaudePaseoWithdrawal(namespace, kube);
+	// The two pre-bootstrap reads admitted only the original installation.
+	// A concurrent change cannot transfer it into a different writer path.
+	assert(!initialWindow || !pending, invalid);
 	const valuesAt = (revision: number) =>
 		JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(revision), "-o", "json"]));
 	const manifestAt = (revision: number) =>
@@ -250,6 +257,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const pendingAdoption = selected !== "p1" && !withdrawalAdoption
 		? readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, true)
 		: undefined;
+	assert(!initialWindow || (!previousCandidate && !pendingAdoption && !withdrawalAdoption), invalid);
 	const parseCandidate = async (encoded: string, stdio: boolean) => {
 		const catalog = await import("../../packages/model-catalog/dist/index.mjs");
 		const bytes = Buffer.from(encoded, "base64");
@@ -501,9 +509,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending, candidateBinding, candidateAdoptionToken, paseoStdioBinding, paseoStdioWriter, expiredCandidateScopeSha256 }, provenance, kube, helm,
 		browserSite: pending ? undefined : fixture, browserSiteRevision,
 	});
-	// Pin the pending gate's verified bound for the whole install. A second
-	// read of the same package may never renew it.
-	type InitialWindow = Awaited<ReturnType<typeof verifyInitialCandidate>>;
+	// Apply already pinned the bound before bootstrap. Neither render may
+	// renew it, even if the same inputs are read again.
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>, pending: boolean, previous?: InitialWindow) => {
 		previous?.check();
 		let verified: InitialWindow | undefined;
@@ -541,7 +548,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	};
 	const single = staged.values.claudePaseoCandidate || stdioSelection || previousStdio || pendingInstall ? undefined :
 		await previewSingleAgentRelease(slot, staged, helm, kube, Boolean(installed));
-	const initial = await gate(staged, true);
+	const initial = await gate(staged, true, initialWindow);
 	const beforeWrite = () => initial?.check();
 	const markerWriter = initial && initialSlotWriter(initial.check);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };

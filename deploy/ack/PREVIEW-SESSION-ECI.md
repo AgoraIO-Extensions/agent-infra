@@ -133,19 +133,24 @@ attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安�
 
 2. 保持上述环境。按原[探针计划](RUNTIME-PREFLIGHT.md#networkpolicy-证据)复核
    `run.json` 和每个 `manifests/n<索引>/`。对每个节点按获批操作应用目标 Deployment、
-   两个来源 Pod 和原策略，确认就绪后依次记录。每次切换都先撤下上一条策略并核对对象 UID，
-   deny 时只留临时拒绝策略，恢复时只留重建的原策略。
+   两个来源 Pod 和原策略，确认就绪后依次记录。`retire-policy` 的 `--step` 指下一步。
+   该命令只撤下本节点上一阶段测得的策略。回执须为 `absent` 且名称、UID 与上一阶段一致，
+   才能按原许可应用下一条策略。deny 时只留临时拒绝策略，恢复时只留重建的原策略。
 
    ```bash
    node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step allow
    node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step nonWorker
-   # 撤下原策略，应用 policy-deny.yaml 并回读
+   node deploy/ack/networkpolicy-probe.mjs retire-policy --dir "$RUN_DIR" --node "$INDEX" --step deny
+   # 核实原策略撤下回执后，应用 policy-deny.yaml 并回读
    node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step deny
-   # 撤下拒绝策略，重新应用 policy-original.yaml 并回读
+   node deploy/ack/networkpolicy-probe.mjs retire-policy --dir "$RUN_DIR" --node "$INDEX" --step recovery
+   # 核实临时拒绝策略撤下回执后，重新应用 policy-original.yaml 并回读
    node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step recovery
    ```
 
 3. 全部节点完成后在清理前 assemble，独立复核其 `evidenceSha256`、有效期和观测结果。
+   `assemble` 从 `observedAt` 起算，默认及上限均为 7 天。获批期限更短时用
+   `--valid-hours` 指定正小时数，可用小数。以实证中的 `expiresAt` 和原许可截止取早。
    沿原 UID 清理流程确认所有对象消失，保留清理回执。再将同一份证据原样加入草稿，
    `APPROVED_PACKAGE` 必须是同一 inbox 内的新路径。
 
@@ -156,8 +161,15 @@ attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安�
      --evidence-sha256 "$EVIDENCE_SHA256" --out "$APPROVED_PACKAGE"
    ```
 
+   切换、正常及中止清理都用原目录。清理核对原集群和空间 UID、运行标签、对象类型、名称及归属，
+   比对已有探测记录。中止时尚未取样的对象以本次清单和运行标签列表确定 UID。逐件向服务端提交
+   带 UID 和最后回读的资源版本前提的前台删除，再按名核实消失。任何同名替换、冲突、失联或
+   结果不明均停止，保留原目录、请求记录和回执，由原组按原号核对。禁止重投、按名强删或换目录续跑。
+   中止也要清理，清理不依赖草稿仍可用、探测通过或证据仍有效。缺少逐项回执不得封包。
+
 4. 原安装者按原条件更新入口投递，核对回读版本和 seal 输出的整包 `packageSha256`。
-   普通 deploy 在 Prepare 前锁定此包。子运行、十镜像和自动 Mirror 通过后，pending 和 final
+   普通 deploy 在 GitHub 的 Prepare 镜像步骤前锁定此包。子运行、十镜像和自动 Mirror 通过后，
+   Apply 先做初始化和材料持久化，再进入 Helm。pending 和 final
    各从真实挂载读取两端模块、网络声明及断言，核对受保护归档、实际镜像替换、准入对象、
    选择器、有效出站和可落节点，继续通过原完整门禁。不得事后替换证据或换包。
 
@@ -165,8 +177,14 @@ attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安�
 保留受保护目录，由原负责人按原窗口处置遗留探针。不得用关闭配置的放置清单、占位镜像、
 试部署或已装 Worker 填补输入。现场探测、清理及普通部署复核回执另行验收。
 
-初装 pending 和 final 都在挂载复核前后核对同包证据有效期及原 p3 截止，取较早者。
-恰到截止即停止启动新操作。Registry 拉取 Secret、模板预检及其资源创建和模型提交、
+初装在镜像前预读、发布输入和 Apply 中均从同包实证取时限，与原 p3 截止取早，恰到即停新写。
+Apply 在需要时先建立部署绑定，再做两次撤下状态读取。绑定、空间 hold、状态授权、初始标记、
+证书恢复、空间 ready 和安装材料 Secret 每次新写前都再看时钟，包含已有绑定或标记时的继续步骤。
+pending 和 final 在挂载复核前后沿用同一截止。Registry 拉取 Secret、模板预检及其资源创建和模型提交、
 状态标记、证书恢复、数据库与业务 Helm 操作、Helm 测试各自在新写前复核。
 已发出的请求、已经启动的 Helm 命令及控制器在途工作不能由此撤回。沿原运行号和 attempt
 继续结果回读、已知归属的清理及状态对账。超时或结果不明时保留原记录，不重派、不补造成功回执。
+
+携带本次实证的后续候选与撤下仍要求同一应用、同一受保护执行器和原 Prepare。
+阶段变化时普通文件（包括实证字节）须保持一致。主线前移后能回读祖先运行，不代表新派发可复用它。
+原恢复条件和派发限制继续适用。

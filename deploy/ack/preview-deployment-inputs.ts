@@ -19,7 +19,7 @@ import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-ch
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
-import { initialEvidenceFile, verifyInitialEvidence } from "./preview-initial-evidence.ts";
+import { initialEvidenceFile, initialPackageWindow, type InitialWindow } from "./preview-initial-evidence.ts";
 import { p3Application, p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
@@ -822,12 +822,12 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 		prior = { value: old.package, stage: previous.p3Stage };
 	} else check(Object.keys(files).length === 2 && !Object.hasOwn(previous, "p3Stage"));
 	const stage = p3PackageStage(next, prior);
-	if (stage === "install") verifyInitialEvidence(next, p3Application, executorSha);
+	const initialWindow = stage === "install" ? initialPackageWindow(next, p3Application, executorSha).window : undefined;
 	const { prefixSha256 } = configuredRegistryBinding(data, "p3", id);
 	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous])));
 	const text = [stage, previous.run, prefixSha256, fingerprint].join("/");
 	p3Transition(text, Number(id.run));
-	return { text, stage, previousRun: Number(previous.run), previousVersion: previous.configurationVersion };
+	return { text, stage, initialWindow, previousRun: Number(previous.run), previousVersion: previous.configurationVersion };
 }
 
 export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
@@ -849,6 +849,7 @@ export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 		const sequence = p3SequenceRequest(inputs, id.attempt)
 			? sequenceInput(data, getSecret(config, "p3-deploy-input", env), id, dispatchSha(env)!) : undefined;
 		data.current();
+		sequence?.initialWindow?.check();
 		return `${id.run}/${id.attempt}/${site}${sequence ? "/" + sequence.text : ""}${pin}`;
 	} finally {
 		rmSync(work, {recursive:true,force:true});
@@ -958,6 +959,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
 				"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64")
 			}}), { mode: 0o600, flag: "wx" }));
+		// Finish preparing and re-reading the source before the last time check.
+		// The same write's readback is still mandatory if the response is late.
+		transition?.initialWindow?.check();
 		// A failed client call cannot prove whether the server applied the patch.
 		atKubectl("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
 			client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env));
@@ -973,7 +977,10 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	}
 }
 
-export type P3Input = { stage: string; previousRun: number; previousVersion: string; configuration: string; version: string };
+export type P3Input = { previousRun: number; previousVersion: string; configuration: string; version: string } & (
+	{ stage: "install"; initialWindow: InitialWindow } |
+	{ stage: Exclude<typeof p3Stages[number], "install">; initialWindow?: never }
+);
 
 export function readInputs(work: string, config: string, expectedCommit: string, env: NodeJS.ProcessEnv, expectedSlot: PreviewSlot = "p1",
 	onSequence?: (binding: P3Input) => void) {
@@ -1015,12 +1022,13 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		check(archived.binding.version === bind.configurationVersion && archived.binding.packageSha256 === bind.configurationSha256 &&
 			archived.binding.sourceSha === bind.commit && isDeepStrictEqual(archived.binding,
 				JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"))));
+		const previous = { previousRun: bind.previousRun, previousVersion: bind.previousVersion,
+			configuration: archived.binding.packageSha256, version: archived.binding.version };
 		if (bind.p3Stage === "install") {
-			verifyInitialEvidence(archived.package, p3Application, dispatchSha(env)!);
+			const { window } = initialPackageWindow(archived.package, p3Application, dispatchSha(env)!);
 			check(files[initialEvidenceFile] === archived.package.files[initialEvidenceFile]);
-		}
-		onSequence?.({ stage: bind.p3Stage, previousRun: bind.previousRun, previousVersion: bind.previousVersion,
-			configuration: archived.binding.packageSha256, version: archived.binding.version });
+			onSequence?.({ ...previous, stage: "install", initialWindow: window });
+		} else onSequence?.({ ...previous, stage: bind.p3Stage });
 	}
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);

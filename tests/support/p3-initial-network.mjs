@@ -55,6 +55,7 @@ import {
 } from "./networkpolicy-evidence.mjs";
 import { cluster } from "./networkpolicy-probe-cluster.mjs";
 import { checkInitialWriteDeadline } from "./p3-initial-deadline.mjs";
+import { checkInitialDeletes, initialApi } from "./p3-initial-delete.mjs";
 import { fixtureClusterUid } from "./preview-input-publisher.mjs";
 
 const ns = "agent-infra-preview-p3";
@@ -208,7 +209,8 @@ function liveCluster(value, world, creator) {
 	world.state.kubeSystemUid = JSON.parse(
 		Buffer.from(value.files["environments/p3/lane.json"], "base64"),
 	).cluster.kubeSystemUid;
-	const kubectl = (args) => {
+	const request = initialApi(world);
+	const kubectl = (args, body) => {
 		const [verb, resource, name] = args;
 		const object = objects[resource + "/" + name];
 		if (object) return JSON.stringify(object);
@@ -217,7 +219,7 @@ function liveCluster(value, world, creator) {
 			"secret",
 			"the probe must not read deployment material",
 		);
-		const result = world.kubectl(args);
+		const result = request(args, body);
 		if (verb === "get" && resource === "pods") {
 			const list = JSON.parse(result);
 			for (const item of list.items) item.metadata.namespace = ns;
@@ -269,7 +271,14 @@ async function refuseCacheDrift(world, names, attempt) {
 
 // Both the publisher and the installation fixture use the probe's exact
 // sealed bytes. The preparation attempt and installation belong to the caller.
-export async function measureInitialPackage(t, directory, env, input, creator) {
+export async function measureInitialPackage(
+	t,
+	directory,
+	env,
+	input,
+	creator,
+	{ validHours, checkDeletes = false } = {},
+) {
 	const root = realpathSync(directory);
 	const inbox = join(root, ".local/state/agent-infra/private/inbox");
 	const dir = join(root, "probe");
@@ -491,10 +500,21 @@ export async function measureInitialPackage(t, directory, env, input, creator) {
 		);
 		await step(i, "allow");
 		await step(i, "nonWorker");
-		kubectl(["delete", "networkpolicy", names.original]);
+		const retire = async (step, name) => {
+			const uid = world.objects.get("networkpolicy/" + name).metadata.uid;
+			const args = ["--node", String(i), "--step", step];
+			if (i === 0 && checkDeletes)
+				await checkInitialDeletes({ root, dir, world, io, step, args, name });
+			const receipt = await run("retire-policy", ...args);
+			assert.equal(receipt.uid, uid);
+			assert.equal(receipt.name, name);
+			assert.equal(receipt.status, "absent");
+			assert(!world.objects.has("networkpolicy/" + name));
+		};
+		await retire("deny", names.original);
 		apply("policy-deny");
 		await step(i, "deny");
-		kubectl(["delete", "networkpolicy", names.deny]);
+		await retire("recovery", names.deny);
 		apply("policy-original");
 		await step(i, "recovery");
 	}
@@ -546,8 +566,8 @@ export async function measureInitialPackage(t, directory, env, input, creator) {
 	);
 	for (const meta of metadata) delete meta.annotations;
 	assert.equal(
-		cleanup({ dir: cleanupDir, kubectl: isolated.kubectl, namespace: ns })
-			.deleted.length,
+		cleanup({ dir: cleanupDir, kubectl: live.kubectl, namespace: ns }).deleted
+			.length,
 		8,
 	);
 	assert.equal(isolated.objects.size, 0);
@@ -556,13 +576,34 @@ export async function measureInitialPackage(t, directory, env, input, creator) {
 			args.some((arg) => arg.includes("imagecache")),
 		),
 	);
-	const assembled = await run("assemble");
+	const assembled = await run(
+		"assemble",
+		...(validHours === undefined ? [] : ["--valid-hours", String(validHours)]),
+	);
 	assert.equal(assembled.gate, "passed");
+	if (checkDeletes)
+		await checkInitialDeletes({ root, dir, world, io, step: "cleanup" });
 	const output = join(inbox, "ordinary.json");
 	const seal = (sha) => run("seal", "--out", output, "--evidence-sha256", sha);
 	await assert.rejects(seal(assembled.evidenceSha256), /CLEANUP_NOT_COMPLETE/);
 	const cleaned = await run("cleanup");
 	assert.equal(cleaned.deleted.length, 8);
+	assert(cleaned.deleted.every((item) => item.status === "absent"));
+	assert.equal(world.state.deletes.length, 12);
+	assert.equal(world.objects.size, 0);
+	if (checkDeletes) {
+		assert.deepEqual(await run("cleanup"), cleaned);
+		assert.equal(world.state.deletes.length, 12);
+		const receipt = join(dir, "cleanup-receipt.json");
+		const changed = structuredClone(cleaned);
+		changed.deleted[0].uid = changed.deleted[1].uid;
+		writeFileSync(receipt, JSON.stringify(changed));
+		await assert.rejects(
+			seal(assembled.evidenceSha256),
+			/CLEANUP_NOT_COMPLETE/,
+		);
+		writeFileSync(receipt, JSON.stringify(cleaned));
+	}
 	await assert.rejects(seal("0".repeat(64)), /CLEANUP_NOT_COMPLETE/);
 	const path = join(dir, "evidence.json");
 	const bytesBefore = readFileSync(path);
@@ -647,6 +688,7 @@ export async function measureInitialNetwork(t, f, env) {
 				version: "44444444-4444-4444-8444-444444444444",
 			},
 			"42/1",
+			{ checkDeletes: true },
 		);
 	// Only the external storage is simulated. Exercise the normal conditional
 	// publisher and read the resulting named package in precheck and Apply.
@@ -747,6 +789,7 @@ export async function checkInitialCandidates(f, env, x, network, t) {
 				approved: { ingressClassName: "fixture-nginx", skillHubEnabled: false },
 				kube,
 				initialConfigurationSha256: recorded.configuration,
+				initialWindow: recorded.initialWindow,
 				helm: (args) => {
 					if (args[0] === "list") return "";
 					assert(["lint", "template"].includes(args[0]));
@@ -804,6 +847,7 @@ export async function checkInitialCandidates(f, env, x, network, t) {
 			namespaceUid: binding.namespaceUid,
 			kube,
 			initialConfigurationSha256: recorded.configuration,
+			initialWindow: recorded.initialWindow,
 			work,
 		},
 		candidates,

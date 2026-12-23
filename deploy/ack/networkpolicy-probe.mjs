@@ -6,15 +6,16 @@ import { acsPodMetadataV1, observedComputeInstanceIdV1 } from "../../packages/pl
 // assembles the evidence file that deploy/ack/networkpolicy-enforcement.mjs checks.
 //
 // Cluster writes are limited to what the operator applies from `render` output and
-// the UID-checked `cleanup`; every other command only runs `kubectl get` or
+// UID-checked cleanup and initial p3 policy retirement. Other commands only run `kubectl get` or
 // `kubectl exec` into probe Pods. Run it only in an approved window, with the
 // reviewed plan, from a pinned checkout.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse, stringify } from "yaml";
+import { uidPattern } from "./networkpolicy-evidence.ts";
 import {
 	canonicalJsonValueV1,
 	networkPolicyEvidenceSha256V1,
@@ -671,6 +672,8 @@ export async function recordProbeStepV1({
 	const previous = probeSteps[probeSteps.indexOf(step) - 1];
 	if (results.steps[step] || (previous && !results.steps[previous]))
 		fail("STEP_OUT_OF_ORDER");
+	if (run.initialNetwork && (step === "deny" || step === "recovery"))
+		requireRetirement(entry, results, step);
 
 	const pod = targetPod(kubectl, run, entry);
 	const snapshot = {
@@ -961,16 +964,16 @@ export function buildEvidenceV1({
 // ---------------------------------------------------------------------------
 
 function makeKubectl(namespace) {
-	return (args) =>
+	return (args, input) =>
 		execFileSync(
 			process.env.KUBECTL_BIN ?? "kubectl",
 			["--request-timeout=30s", "--namespace", namespace, ...args],
 			{
 				encoding: "utf8",
-				// Foreground deletion of an ECI Pod can take minutes; `cleanup` is safe to re-run.
+				input,
 				timeout: args[0] === "delete" ? 300_000 : 60_000,
 				maxBuffer: 64 * 1024 * 1024,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 			},
 		);
 }
@@ -1084,6 +1087,18 @@ async function sealInitialPackage(prepared, dir, run, argv) {
 	if (!run.initialNetwork || cleanup.status !== "cleaned" || cleanup.runId !== run.runId ||
 		evidenceSha256 !== option(argv, "evidence-sha256") || cleanup.evidenceSha256 !== evidenceSha256)
 		fail("CLEANUP_NOT_COMPLETE");
+	// An empty list after an interruption does not prove deletion of the
+	// measured objects. Seal only the original receipts for all four per node.
+	const targets = initialCleanupTargets(dir, run);
+	if (!Array.isArray(cleanup.deleted) || cleanup.deleted.length !== run.nodes.length * 4)
+		fail("CLEANUP_NOT_COMPLETE");
+	for (const { kind, name, uid, status, resourceVersion } of cleanup.deleted) {
+		const key = kind + "/" + name;
+		if (status !== "absent" || !resourceVersion || !uidPattern.test(uid) || targets.get(key)?.uid !== uid)
+			fail("CLEANUP_NOT_COMPLETE");
+		targets.delete(key);
+	}
+	if (targets.size) fail("CLEANUP_NOT_COMPLETE");
 	const value = parsePreviewConfigurationPackage({ ...prepared.value,
 		files: { ...prepared.value.files, [initialEvidenceFile]: bytes.toString("base64") } });
 	const evidence = verifyInitialEvidence(value, run.initialNetwork.applicationSha, run.initialNetwork.executorSha);
@@ -1134,6 +1149,13 @@ export async function main(argv, io = {}) {
 			})),
 			files: Object.keys(plan.files).length,
 		};
+	}
+	if (command === "retire-policy") {
+		const run = loadRun(dir, namespace);
+		if (!run.initialNetwork || !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
+		verifyInitialPlan(await inputs(namespace, kubectl, command, io.readChart), dir, run);
+		const { p3Deadline } = await import("./preview-p3-sequence.ts");
+		return retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), option(argv, "step"), p3Deadline);
 	}
 	if (command === "probe") {
 		if (checksAgentAdmission(namespace) || process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
@@ -1259,6 +1281,10 @@ function collectValidatedEvidence({
 	const resultsByIndex = new Map(
 		run.nodes.map((entry) => [entry.index, loadResults(dir, entry.index)]),
 	);
+	if (run.initialNetwork) for (const entry of run.nodes) {
+		const results = resultsByIndex.get(entry.index);
+		for (const step of ["deny", "recovery"]) requireRetirement(entry, results, step);
+	}
 	const evidence = buildEvidenceV1({
 		run,
 		resultsByIndex,
@@ -1299,6 +1325,114 @@ function writeAssembledEvidence(dir, evidence, summary) {
 	};
 }
 
+// The initial p3 probe has two generations of the allow policy. Only the
+// confirmed retirement of deny permits a second object under that name.
+const initialResources = {
+	deployment: ["Deployment", "/apis/apps/v1", "deployments"],
+	networkpolicy: ["NetworkPolicy", "/apis/networking.k8s.io/v1", "networkpolicies"],
+	pod: ["Pod", "/api/v1", "pods"],
+};
+
+function requireRetirement(entry, results, step) {
+	const prior = step === "deny" ? "nonWorker" : "deny";
+	const name = step === "deny" ? entry.names.original : entry.names.deny;
+	const receipt = results.retired?.[step];
+	if (receipt?.status !== "absent" || receipt.name !== name || !uidPattern.test(receipt.uid) ||
+		receipt.uid !== results.steps[prior]?.policyUid) fail("PROBE_POLICY_RETIREMENT_UNCONFIRMED");
+}
+
+function initialObject(kubectl, kind, name) {
+	// Only a successful, empty --ignore-not-found response proves absence.
+	const raw = kubectl(["get", kind, name, "--ignore-not-found", "-o", "json"]);
+	if (raw === "") return;
+	const object = JSON.parse(raw);
+	if (!object?.metadata?.uid) fail("READ_FAILED");
+	return object;
+}
+
+function deleteInitialObject(dir, run, kubectl, kind, name, uid, recovered, transition) {
+	const [expectedKind, base, plural] = initialResources[kind];
+	const object = initialObject(kubectl, kind, name);
+	const meta = object?.metadata;
+	if (!uidPattern.test(uid) || meta?.uid !== uid) fail("CLEANUP_UID_CHANGED");
+	if (object.kind !== expectedKind || meta.namespace !== run.namespace || meta.name !== name ||
+		meta.labels?.[probeLabelKeysV1.run] !== run.runId || meta.ownerReferences?.length ||
+		meta.deletionTimestamp || typeof meta.resourceVersion !== "string" || !meta.resourceVersion)
+		fail("CLEANUP_UNEXPECTED_OBJECT");
+	if (transition && !policySpecsMatch(object.spec, transition.spec)) fail("PROBE_POLICY_READBACK_MISMATCH");
+	const preconditions = { uid, resourceVersion: meta.resourceVersion };
+	const path = base + "/namespaces/" + run.namespace + "/" + plural + "/" + name;
+	const body = JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", propagationPolicy: "Foreground", preconditions });
+	// Share the one-shot intent across a switch and interrupted cleanup. Never
+	// retry a lost reply, including after process death or a same-name replacement.
+	const intent = join(dir, "delete-" + name + (recovered ? "-recovered" : "") + ".json");
+	try {
+		writeFileSync(intent, JSON.stringify({ path, preconditions }), { mode: 0o600, flag: "wx" });
+	} catch { fail("PROBE_DELETE_UNCONFIRMED"); }
+	if (transition && Date.now() >= transition.deadline) {
+		// No request was issued. Leave the object eligible for ordinary cleanup.
+		unlinkSync(intent);
+		fail("PREVIEW_INITIAL_NETWORK_INVALID");
+	}
+	let acknowledged = false;
+	try {
+		const reply = JSON.parse(kubectl(["delete", "--raw", path, "-f", "-"], body));
+		acknowledged = reply.kind === "Status"
+			? reply.status === "Success" && (!reply.details?.uid || reply.details.uid === uid) &&
+				(!reply.details?.name || reply.details.name === name)
+			: reply.kind === expectedKind && reply.metadata?.uid === uid && reply.metadata.name === name &&
+				reply.metadata.namespace === run.namespace;
+	} catch { /* Still read back the original name. Never repeat the request. */ }
+	const end = performance.now() + 240_000;
+	const delay = new Int32Array(new SharedArrayBuffer(4));
+	for (;;) {
+		const live = initialObject(kubectl, kind, name);
+		if (live && live.metadata.uid !== uid) fail("CLEANUP_UID_CHANGED");
+		if (!acknowledged || performance.now() >= end) fail("PROBE_DELETE_UNCONFIRMED");
+		if (!live) return { status: "absent", kind, name, ...preconditions };
+		Atomics.wait(delay, 0, 0, 1000);
+	}
+}
+
+function retireInitialPolicy(dir, run, kubectl, index, step, deadline) {
+	const entry = run.nodes.find(node => node.index === index);
+	if (!entry || !["deny", "recovery"].includes(step)) fail("STEP_INVALID");
+	const results = loadResults(dir, index);
+	const original = step === "deny";
+	const uid = results.steps[original ? "nonWorker" : "deny"]?.policyUid;
+	if (!uid || results.failed || results.steps[step] || results.retired?.[step] ||
+		(original && uid !== results.steps.allow?.policyUid)) fail("STEP_OUT_OF_ORDER");
+	if (!original) requireRetirement(entry, results, "deny");
+	const name = original ? entry.names.original : entry.names.deny;
+	if (initialObject(kubectl, "networkpolicy", original ? entry.names.deny : entry.names.original))
+		fail("PROBE_POLICY_STATE_INVALID");
+	const spec = readManifestSpec(dir, index, original ? "policy-original.yaml" : "policy-deny.yaml");
+	const receipt = deleteInitialObject(dir, run, kubectl, "networkpolicy", name, uid, false, { spec, deadline });
+	results.retired ??= {};
+	results.retired[step] = receipt;
+	writeJson(resultsFile(dir, index), results);
+	return receipt;
+}
+
+function initialCleanupTargets(dir, run) {
+	const targets = new Map();
+	for (const entry of run.nodes) {
+		if (!Number.isSafeInteger(entry.index) || entry.index < 0 || !same(entry.names, names(run.runId, entry.index)))
+			fail("RUN_FILE_INVALID");
+		const { deploymentUid, sourceWorkerUid, sourceOtherUid, steps, retired } = loadResults(dir, entry.index);
+		const add = (kind, name, uid, recovered = false) => targets.set(kind + "/" + name, { uid, recovered });
+		add("deployment", entry.names.target, deploymentUid);
+		add("pod", entry.names.sourceWorker, sourceWorkerUid);
+		add("pod", entry.names.sourceOther, sourceOtherUid);
+		if (retired?.recovery || steps.recovery) add("networkpolicy", entry.names.original, steps.recovery?.policyUid, true);
+		else {
+			if (!retired?.deny) add("networkpolicy", entry.names.original, steps.allow?.policyUid);
+			add("networkpolicy", entry.names.deny, steps.deny?.policyUid);
+		}
+	}
+	return targets;
+}
+
 /**
  * Deletes exactly the objects this run created: top-level probe objects carrying the
  * run label, whose names are in `run.json`. A live object with the label but an
@@ -1307,11 +1441,15 @@ function writeAssembledEvidence(dir, evidence, summary) {
  */
 export function cleanup({ dir, kubectl, namespace }) {
 	const run = loadRun(dir, namespace);
-	if (run.initialNetwork) {
+	let targets;
+	if (run.initialNetwork || run.initialTarget || (namespace === "agent-infra-preview-p3" && process.env.ACK_P3_INITIAL_PACKAGE !== undefined)) {
 		const ns = getRequired(kubectl, ["namespace", namespace]).metadata;
 		const system = getRequired(kubectl, ["namespace", "kube-system"]).metadata;
-		if (run.initialTarget?.clusterUid !== system.uid || run.initialTarget.namespace.uid !== ns.uid)
+		if (!run.initialNetwork || namespace !== "agent-infra-preview-p3" || run.initialTarget?.namespace?.name !== namespace ||
+			!uidPattern.test(ns.uid) || !uidPattern.test(system.uid) ||
+			run.initialTarget.clusterUid !== system.uid || run.initialTarget.namespace.uid !== ns.uid)
 			fail("RUN_NAMESPACE_MISMATCH");
+		targets = initialCleanupTargets(dir, run);
 	}
 	const expected = new Set(
 		run.nodes.flatMap((entry) => Object.values(entry.names)),
@@ -1325,10 +1463,21 @@ export function cleanup({ dir, kubectl, namespace }) {
 			.filter((item) => !item.metadata?.ownerReferences?.length)
 			.map((item) => ["pod", item]),
 	];
-	for (const [, item] of owned)
+	for (const [kind, item] of owned) {
 		if (!expected.has(item.metadata.name)) fail("CLEANUP_UNEXPECTED_OBJECT");
+		if (targets) {
+			const target = targets.get(kind + "/" + item.metadata.name);
+			if (!target) fail("CLEANUP_UNEXPECTED_OBJECT");
+			if (target.uid && target.uid !== item.metadata.uid) fail("CLEANUP_UID_CHANGED");
+		}
+	}
 	const deleted = [];
 	for (const [kind, item] of owned) {
+		if (targets) {
+			const { name, uid } = item.metadata;
+			deleted.push(deleteInitialObject(dir, run, kubectl, kind, name, uid, targets.get(kind + "/" + name).recovered));
+			continue;
+		}
 		const current = getOptional(kubectl, [kind, item.metadata.name]);
 		if (current === null) continue;
 		if (current.metadata.uid !== item.metadata.uid) fail("CLEANUP_UID_CHANGED");
@@ -1344,7 +1493,15 @@ export function cleanup({ dir, kubectl, namespace }) {
 	}
 	for (const kind of ["deployments", "replicasets", "pods", "networkpolicies"])
 		if (list(kind).length > 0) fail("CLEANUP_NOT_COMPLETE");
+	// A replacement or a label change can disappear from the run selector.
+	// Check exact names, including after a previous interrupted invocation.
+	if (targets) for (const key of targets.keys()) {
+		const [kind, name] = key.split("/");
+		if (initialObject(kubectl, kind, name)) fail("CLEANUP_NOT_COMPLETE");
+	}
 	const receipt = { status: "cleaned", runId: run.runId, deleted };
+	if (targets && !deleted.length && existsSync(join(dir, "cleanup-receipt.json")))
+		return readJson(join(dir, "cleanup-receipt.json"), "CLEANUP_NOT_COMPLETE");
 	if (run.initialNetwork && existsSync(join(dir, "evidence.json")))
 		receipt.evidenceSha256 = sha256(readFileSync(join(dir, "evidence.json")));
 	writeJson(join(dir, "cleanup-receipt.json"), receipt);

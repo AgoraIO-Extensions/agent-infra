@@ -18,8 +18,8 @@ import {
 	packageSha256, previewConfigurationArchivePath, previewConfigurationVersionPath, protectedPackagePath,
 	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
-import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
-import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialWriteWindow, verifyInitialEvidence } from "./preview-initial-evidence.ts";
+import { p3Application, p3Branch, p3PackageStage } from "./preview-p3-sequence.ts";
+import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
@@ -264,7 +264,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 		assert(stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 18 * 1024 * 1024, initialInvalid);
 		const archive = readConfigurationArchive(readFileSync(archivePath));
 		const value = archive.package;
-		const evidence = verifyInitialEvidence(value, release.source.sha, env.GITHUB_SHA!);
+		const { evidence, window } = initialPackageWindow(value, release.source.sha, env.GITHUB_SHA!);
 		assert(archive.binding.packageSha256 === configurationSha256 && p3PackageStage(value) === "install" &&
 			release.source.branch === "main" && release.source.repository === "AgoraIO-Extensions/agent-infra" &&
 			release.source.previewSlot === "p3" && archive.binding.sourceSha === env.PREVIEW_PRIVATE_SHA &&
@@ -272,7 +272,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 			isDeepStrictEqual(archive.binding, JSON.parse(privateBytesSync(file(previewConfigurationVersionPath)).toString())) &&
 			file(initialEvidenceFile) === env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE &&
 			privateBytesSync(file(initialEvidenceFile)).toString("base64") === value.files[initialEvidenceFile], initialInvalid);
-		const window = initialWriteWindow(Math.min(p3Deadline, Date.parse(evidence.expiresAt)));
+		window.check();
 		const renderedManifest = readFileSync(manifestPath, "utf8");
 		const projected = project(value, env.AGENT_INFRA_CHART_DIR!, { release, pending });
 		const actual = mountedModules(renderedManifest);
