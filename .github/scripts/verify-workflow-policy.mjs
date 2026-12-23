@@ -874,13 +874,56 @@ function validateDeployProduction(errors, workflows) {
     errors.push("Deploy production must run only trusted main code on the credential-free deploy runner with OIDC and separate approval");
 }
 
-export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8"), deployToolInstaller = readFileSync(DEPLOY_TOOL_INSTALLER, "utf8"), mirrorToolInstaller = readFileSync(MIRROR_TOOL_INSTALLER, "utf8")) {
+const DEV_PREFLIGHT = new URL("../../scripts/dev-preflight.mjs", import.meta.url);
+
+function validateImpactSelection(ci, errors, preflight) {
+  const changes = ci?.jobs?.changes;
+  const [checkout, setup, baseline, scope] = changes?.steps ?? [];
+  const outputs = Object.fromEntries(["source", "web", "runtime", "workload", "images", "markdown", "tests"]
+    .map((name) => [name, "${{ steps.scope.outputs." + name + " }}"]));
+  const heavy = ci?.jobs?.ci_heavy?.steps ?? [];
+  const required = [
+    {name: "Verify workflow policy", run: "node .github/scripts/verify-workflow-policy.mjs"},
+    {name: "Lint workflows", run: ".github/scripts/run-actionlint.sh"},
+    {
+      name: "Run affected delivery tests",
+      if: "${{ needs.changes.outputs.tests != '' }}",
+      env: {TEST_FILES: "${{ needs.changes.outputs.tests }}"},
+      shell: "bash",
+      run: 'read -r -a files <<< "$TEST_FILES"\nnode --test "${files[@]}"\n',
+    },
+  ];
+  if (!preflight.includes('import { validationScope } from "./validation-scope.mjs";') ||
+      !preflight.includes("const scope = validationScope({ files, ...options });") ||
+      !sameObjectKeys(ci?.on?.pull_request, ["types"]) || !sameObjectKeys(ci?.on?.push, ["branches"]) ||
+      changes?.name !== "Classify changes" || changes?.steps?.length !== 4 ||
+      !sameObject(changes?.outputs, outputs) ||
+      !checkout?.uses?.startsWith("actions/checkout@") || checkout.if !== undefined ||
+      checkout.with?.ref !== "${{ github.event.pull_request.head.sha || github.sha }}" ||
+      checkout.with?.["persist-credentials"] !== false ||
+      !setup?.uses?.startsWith("actions/setup-node@") || setup.with?.["node-version"] !== 24 ||
+      baseline?.name !== "Check stacked PR baseline" || baseline?.run?.includes("GITHUB_OUTPUT") ||
+      !isDeepStrictEqual(scope, {
+        name: "Classify changed paths", id: "scope",
+        env: {
+          EVENT_NAME: "${{ github.event_name }}",
+          BASE_SHA: "${{ github.event.pull_request.base.sha || github.event.before }}",
+          HEAD_SHA: "${{ github.event.pull_request.head.sha || github.sha }}",
+        },
+        run: "node scripts/validation-scope.mjs",
+      }) ||
+      required.some((expected) => !isDeepStrictEqual(heavy.find((step) => step.name === expected.name), expected)))
+    errors.push("CI impact selection must use the shared preflight entry on the event head, run the selected tests, policy and actionlint");
+}
+
+export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = readFileSync(DEPLOY_RUNNER_DOCKERFILE, "utf8"), deployToolInstaller = readFileSync(DEPLOY_TOOL_INSTALLER, "utf8"), mirrorToolInstaller = readFileSync(MIRROR_TOOL_INSTALLER, "utf8"), preflight = readFileSync(DEV_PREFLIGHT, "utf8")) {
   const errors = [];
   if (Object.keys(workflows).sort().join("\0") !== REQUIRED_WORKFLOWS.join("\0")) {
     errors.push(`Expected workflows: ${REQUIRED_WORKFLOWS.join(", ")}`);
   }
   const prAgentGroupJobs = validatePrAgentWorkflow(errors, workflows);
   const ci = workflows["ci.yml"];
+  validateImpactSelection(ci, errors, preflight);
   if (ci?.name !== "CI" || ci.jobs?.ci?.name !== "CI") {
     errors.push("CI workflow and required check must keep the fixed CI name");
   }

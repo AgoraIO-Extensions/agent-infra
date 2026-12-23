@@ -717,6 +717,8 @@ test("release policy rejects missing input validation and unbound Platform artif
 
 test("CI policy rejects label triggers, dynamic names and weakened guards", async () => {
   for (const mutate of [
+    (workflow) => { workflow.on.pull_request.paths = ["apps/**"]; },
+    (workflow) => { workflow.on.push["paths-ignore"] = ["docs/**"]; },
     (workflow) => { workflow.on.pull_request.types.push("labeled"); },
     (workflow) => { workflow.on.pull_request.types.push("unlabeled"); },
     (workflow) => { workflow.on.pull_request.types.push("edited"); },
@@ -737,6 +739,35 @@ test("CI policy rejects label triggers, dynamic names and weakened guards", asyn
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
     assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI")));
+  }
+});
+
+test("CI policy binds change selection to the shared preflight module and requires its checks", async () => {
+  const source = await actualWorkflows();
+  const preflight = await fs.readFile("scripts/dev-preflight.mjs", "utf8");
+  for (const changed of [preflight.replace("./validation-scope.mjs", "./another.mjs"),
+    preflight.replace("scope = validationScope(", "scope = localRules(")]) {
+    assert(validateWorkflowDocuments(source, undefined, undefined, undefined, changed)
+      .some((error) => error.startsWith("CI impact")));
+  }
+  for (const mutate of [
+    (job, scope) => { scope.run = "node other.mjs"; },
+    (job, scope) => { scope.run += '\ncase "$file" in *.md) exit 0;; esac'; },
+    (job, scope) => { scope.env.BASE_SHA = "${{ github.sha }}"; },
+    (job, scope) => { scope.env.EVENT_NAME = "pull_request"; },
+    (job, scope) => { scope.if = "false"; },
+    (job) => { job.steps.push({ run: "echo source=false >> $GITHUB_OUTPUT" }); },
+    (job) => { job.outputs.source = "false"; },
+    (job) => { delete job.outputs.tests; },
+    (job) => { job.steps[0].with.ref = "${{ github.sha }}"; },
+    (job, scope, steps) => { steps.find((step) => step.name === "Run affected delivery tests")["continue-on-error"] = true; },
+    (job, scope, steps) => { steps.find((step) => step.name === "Verify workflow policy").if = "false"; },
+    (job, scope, steps) => { steps.find((step) => step.name === "Lint workflows").run = "true"; },
+  ]) {
+    const workflows = structuredClone(source);
+    const jobs = workflows["ci.yml"].jobs;
+    mutate(jobs.changes, jobs.changes.steps.find((step) => step.id === "scope"), jobs.ci_heavy.steps);
+    assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI impact")), String(mutate));
   }
 });
 

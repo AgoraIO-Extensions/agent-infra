@@ -7,14 +7,18 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
-	importSpecifiers,
 	nodeVersionMismatch,
-	scriptTestClassifier,
 	validationPlan,
 	verifyWorktree,
 } from "../scripts/dev-preflight.mjs";
 
+import {
+	importSpecifiers,
+	scriptTestClassifier,
+} from "../scripts/validation-impact.mjs";
+
 const sourceSha = "a".repeat(40);
+const supervisor = "supervise";
 
 // Deployment images are built by CI heavy validation on the PR head, not by a
 // local `pnpm docker:build` (#5411).
@@ -57,6 +61,50 @@ test("skills and root guides each require the two Markdown checks", () => {
 	}
 });
 
+test("supervise and its test select only the real referring suite in this checkout", () => {
+	const suite = `tests/dev-agents-${supervisor}.test.mjs`;
+	for (const files of [
+		[`scripts/dev-agents/${supervisor}.mjs`, suite],
+		[suite],
+		[`scripts/dev-agents/${supervisor}.mjs`],
+	]) {
+		const plan = validationPlan(files, sourceSha);
+		assert.deepEqual(plan.impact.tests, [suite]);
+		assert.deepEqual(plan.required, [
+			"git diff --check",
+			"pnpm check",
+			`node --test ${suite}`,
+		]);
+	}
+});
+
+test("indeterminate and shared inputs require a complete plan", () => {
+	for (const files of [
+		[],
+		["scripts/dev-agents/state.mjs"],
+		["scripts/not-registered.mjs"],
+		["apps/web/index.ts", "pnpm-workspace.yaml"],
+		["packages/agent-runtime/src/index.ts"],
+		[
+			"scripts/dev-agents/patrol.mjs",
+			"tests/dev-agents-patrol.test.mjs",
+			"tests/dev-agents-patrol-harness.mjs",
+			"tests/dev-preflight.test.mjs",
+			"tests/connection-production-inputs.test.mjs",
+			"tests/poc-pr-material-preflight.test.mjs",
+			"tests/ack-publication-assembly-policy.test.mjs",
+		],
+		[".github/workflows/ci.yml"],
+		[".github/scripts/verify-workflow-policy.mjs"],
+	]) {
+		const plan = validationPlan(files, sourceSha);
+		assert.ok(plan.fullReason, files.join(","));
+		assert.ok(plan.impact.web && plan.impact.runtime && plan.impact.workload);
+		assert.ok(plan.required.includes("pnpm build"));
+		assert.ok(plan.required.includes("workflow policy and actionlint"));
+	}
+});
+
 test("validation plan selects code, workflow, and deploy checks", () => {
 	const plan = validationPlan(
 		[
@@ -82,9 +130,8 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 	// Classified by what they load in this checkout, whatever their names.
 	const scripts = validationPlan(
 		[
-			"scripts/dev-agents/patrol.mjs",
+			`scripts/dev-agents/${supervisor}-ci.mjs`,
 			"tests/dev-agents-patrol.test.mjs",
-			"tests/dev-agents-patrol-harness.mjs",
 			"tests/dev-preflight.test.mjs",
 			"tests/connection-production-inputs.test.mjs",
 			"tests/poc-pr-material-preflight.test.mjs",
@@ -98,7 +145,7 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 		scripts.skipped.find((item) => item.command === "pnpm test:meta"),
 		{ command: "pnpm test:meta", reason: "由 CI 运行" },
 	);
-	assert.ok(scripts.required.includes("focused tests for changed modules"));
+	assert.ok(scripts.required.some((item) => item.startsWith("node --test ")));
 	for (const command of [...localChecks, "pnpm docker:build"]) {
 		assert.ok(!scripts.required.includes(command), command);
 		const entry = scripts.skipped.find((item) => item.command === command);
@@ -111,6 +158,11 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 	// A test of an application, a package or a deployment keeps the rest:
 	// lifecycle loads only Node built-ins and runs deploy/local/platform.sh.
 	for (const file of [
+		// patrol also feeds tests/deploy-target-status.test.mjs, which loads deploy/.
+		"scripts/dev-agents/patrol.mjs",
+		// One harness consumer runs imports in a child Node process with a
+		// different resolution base. It cannot be proven isolated.
+		"tests/dev-agents-patrol-harness.mjs",
 		"tests/local-platform-lifecycle.test.mjs",
 		"apps/platform-api/src/app.test.ts",
 		"packages/example/src/index.ts",
@@ -131,14 +183,15 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 	const { sources, specifiers } = JSON.parse(
 		readFileSync("tests/fixtures/dev-preflight-script-tests.json", "utf8"),
 	);
-	const scriptTest = scriptTestClassifier({
+	const graph = {
 		read: (file) => sources[file] ?? null,
 		importers: (file) =>
 			Object.keys(sources).filter((other) =>
 				sources[other].includes(file.split("/").pop()),
 			),
-	});
-	const plan = (file) => validationPlan([file], sourceSha, { scriptTest });
+	};
+	const scriptTest = scriptTestClassifier(graph);
+	const plan = (file) => validationPlan([file], sourceSha, { graph });
 	for (const file of [
 		"tests/dev-agents-app.test.mjs",
 		"tests/dev-agents-package.test.mjs",
@@ -328,7 +381,17 @@ test("plan discovers unusual Markdown paths through Git in every change set", as
 	git("config", "user.email", "preflight@example.invalid");
 	git("config", "user.name", "Preflight Fixture");
 	await mkdir(join(root, "scripts"));
-	for (const script of ["dev-preflight.mjs", "markdown-files.mjs"]) {
+	await mkdir(join(root, "deploy/release"), { recursive: true });
+	await copyFile(
+		"deploy/release/image-manifest.mjs",
+		join(root, "deploy/release/image-manifest.mjs"),
+	);
+	for (const script of [
+		"dev-preflight.mjs",
+		"markdown-files.mjs",
+		"validation-scope.mjs",
+		"validation-impact.mjs",
+	]) {
 		await copyFile(
 			new URL(`../scripts/${script}`, import.meta.url),
 			join(root, "scripts", script),
