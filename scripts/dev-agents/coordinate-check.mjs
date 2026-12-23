@@ -1131,11 +1131,14 @@ export function readMachineRound({
 	now = Date.now(),
 	run = execute,
 	home = homedir(),
+	reuse = true,
+	bindRemote = true,
 } = {}) {
 	return transaction(dir, (read, write) => {
 		const round = Math.floor(now / interval);
 		const saved = read("machines");
 		if (
+			reuse &&
 			saved &&
 			saved.round === round &&
 			Number.isSafeInteger(saved.readAt) &&
@@ -1149,7 +1152,7 @@ export function readMachineRound({
 			return hydrateLanes(github.lanes);
 		}
 		const previous = read("snapshot");
-		const lanes = machines(run, [], previous?.lanes, home);
+		const lanes = machines(run, [], previous?.lanes, home, { bindRemote });
 		write("machines", { round, readAt: now, lanes: serializeLanes(lanes) });
 		return lanes;
 	});
@@ -1380,7 +1383,13 @@ function coordinatorDispatchSource(run, sessions, coordinatorSessions) {
 	return workers;
 }
 
-function machines(run, held, previous, home = homedir()) {
+function machines(
+	run,
+	held,
+	previous,
+	home = homedir(),
+	{ bindRemote = true } = {},
+) {
 	const hosts = {};
 	const workspaces = {};
 	const sessions = [];
@@ -1406,6 +1415,10 @@ function machines(run, held, previous, home = homedir()) {
 				if (row?.state === "done" && row.orcaSessionId)
 					endedIdentities.add(row.orcaSessionId);
 			for (const row of result.agents) {
+				if (!row || typeof row !== "object") {
+					if (!unreadableHosts.includes(name)) unreadableHosts.push(name);
+					continue;
+				}
 				if (
 					(row.state === "done" &&
 						!(
@@ -1415,10 +1428,9 @@ function machines(run, held, previous, home = homedir()) {
 						)) ||
 					(row.repo !== "agent-infra" &&
 						!(
-							row.kind === "chat" &&
-							(row.workspace === reviewBot ||
-								(row.agent === "codex" &&
-									row.worktreeId?.startsWith?.("folder:")))
+							(row.worktreeId?.startsWith?.("folder:") ||
+								row.worktreeId?.startsWith?.("repo::")) &&
+							row.hostId === "local"
 						)) ||
 					(row.hostId && row.hostId !== "local")
 				)
@@ -1426,10 +1438,13 @@ function machines(run, held, previous, home = homedir()) {
 				const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace);
 				if (match?.[1] === "review" && match[0] !== row.workspace) continue;
 				const workspace = match ? `${match[1]}-${match[2]}` : row.workspace;
-				check(row.orcaSessionId && typeof workspace === "string");
+				if (!row.orcaSessionId || typeof workspace !== "string") {
+					if (!unreadableHosts.includes(name)) unreadableHosts.push(name);
+					continue;
+				}
 				let thread = null;
 				let bindingError = false;
-				if (row.agent === "codex") {
+				if (row.agent === "codex" && (name !== remote || bindRemote)) {
 					const coordinatorChat =
 						row.kind === "chat" && row.worktreeId?.startsWith?.("folder:");
 					try {
@@ -1492,7 +1507,7 @@ function machines(run, held, previous, home = homedir()) {
 				for (const id of source.coordinatorSessions)
 					coordinatorSessions.add(id);
 				for (const id of source.workers) coordinatorWorkers.add(id);
-				for (const row of result.agents) {
+				for (const row of sessions) {
 					if (!source.workers.has(row.orcaSessionId)) continue;
 					if (row.thread) coordinatorWorkerIdentities.add(row.thread);
 					if (row.agent === "kiro")

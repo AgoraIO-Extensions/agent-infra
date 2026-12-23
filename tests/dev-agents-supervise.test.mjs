@@ -234,7 +234,7 @@ function fixture(t) {
 		}
 		throw new Error("PRIVATE unknown read");
 	}
-	data.scan = () => supervise({ home, dir, now: data.now, run });
+	data.scan = () => supervise({ home, dir, now: data.now, run: data.run });
 	data.run = run;
 	return data;
 }
@@ -264,6 +264,7 @@ test("B10 supervisor-first shared lanes preserve coordinator worker identity bef
 	const f = fixture(t);
 	coordinateCheck(f);
 	f.now += 30 * 60 * 1000;
+	const coordinator = "6c2f286d-bbbb-4222-8333-444444444444";
 	const orcaId = "5b2f286d-bbbb-4222-8333-444444444444";
 	const thread = "01a29f46-bbbb-7333-8444-555555555555";
 	const issue = {
@@ -273,6 +274,14 @@ test("B10 supervisor-first shared lanes preserve coordinator worker identity bef
 	};
 	f.pages["issues/6015/sub_issues"] = [[issue]];
 	f.agents = [
+		{
+			...agent,
+			orcaSessionId: coordinator,
+			agent: "codex",
+			kind: "chat",
+			repo: undefined,
+			worktreeId: "folder:coordinator",
+		},
 		{
 			...agent,
 			orcaSessionId: orcaId,
@@ -296,6 +305,54 @@ test("B10 supervisor-first shared lanes preserve coordinator worker identity bef
 		}),
 	);
 	db.close();
+	const originalRun = f.run;
+	f.run = (bin, args, input) => {
+		if (bin === "ssh") {
+			f.calls.push([bin, ...args]);
+			return JSON.stringify({
+				ok: true,
+				result: {
+					observation: { exactWorker: true },
+					dispatch: { id: "D0", processIncarnation: `structured:${orcaId}` },
+					worker: { dispatchId: "D0", worktreeId: agent.worktreeId },
+					terminalResource: {
+						originDispatchId: "D0",
+						endpointIncarnation: `structured:${orcaId}`,
+					},
+				},
+			});
+		}
+		if (args[0] === "bot" && args[1] === "chats")
+			return JSON.stringify({
+				ok: true,
+				result: { truncated: false, chats: [{ id: coordinator }] },
+			});
+		if (args[0] === "bot" && args[1] === "work" && args[2] === "list")
+			return JSON.stringify({
+				ok: true,
+				result: {
+					truncated: false,
+					items: [{ id: "D0", server: "exec-host" }],
+				},
+			});
+		if (args[0] === "worktree" && args[1] === "ps")
+			return JSON.stringify({
+				ok: true,
+				result: {
+					truncated: false,
+					worktrees: [
+						{
+							botHome: true,
+							bot: "交付协调",
+							hostId: "local",
+							worktreeId: "folder:coordinator",
+							agents: [{ orcaSessionId: coordinator }],
+						},
+					],
+				},
+			});
+		return originalRun(bin, args, input);
+	};
 	f.scan();
 	const plan = coordinateCheck(f);
 	assert.ok(plan.sessions.some((session) => session.workspace === "dev-6016"));

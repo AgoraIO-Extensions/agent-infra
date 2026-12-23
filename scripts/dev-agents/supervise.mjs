@@ -12,13 +12,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { readRemoteBinding } from "./agent-binding.mjs";
 import { issueOf, parseWorktrees } from "./cleanup.mjs";
 import {
 	identityKey,
 	readCachedLanes,
+	readMachineRound,
 	remote,
-	validHostScope,
 } from "./coordinate-check.mjs";
 import { linesBackward } from "./hook.mjs";
 import { simpleCommands } from "./shell.mjs";
@@ -564,57 +563,45 @@ function collect(run, findings, home, now, dir) {
 		}
 	}
 	const sessions = [];
-	let cachedLanes;
-	let cacheUnreadable = false;
+	let lanes;
 	try {
-		cachedLanes = readCachedLanes({ dir, now });
+		lanes = readCachedLanes({ dir, now });
 	} catch {
 		findings.push({ signal: "supervisor-unreadable", source: "github-cache" });
-		cacheUnreadable = true;
+		return;
 	}
-	if (cacheUnreadable) return;
-	const unreadableHosts = [];
-	if (cachedLanes?.sessions) {
-		for (const host of cachedLanes.unreadableHosts ?? [])
-			findings.push({
-				signal: "supervisor-unreadable",
-				source: host === remote ? "remote-list" : "orca-list",
-			});
-		for (const session of cachedLanes.sessions)
-			sessions.push({
-				host: session.host,
-				session,
-				source: session.host === remote ? "remote-list" : "orca-list",
-			});
-		unreadableHosts.push(...(cachedLanes.unreadableHosts ?? []));
-	} else {
-		for (const host of ["local", remote]) {
-			const source = host === remote ? "remote-list" : "orca-list";
-			const list = attempt(source, () => orca(run, host, "agent", "list"));
-			if (!list) {
-				unreadableHosts.push(host);
-				continue;
-			}
-			if (
-				!validHostScope(list.hostScope) ||
-				!Array.isArray(list.agents) ||
-				list.truncated
-			) {
-				findings.push({ signal: "supervisor-unreadable", source });
-				if (!Array.isArray(list.agents)) continue;
-			}
-			for (const session of list.agents) {
-				if (
-					!session ||
-					typeof session !== "object" ||
-					!UUID.test(session.orcaSessionId)
-				) {
-					findings.push({ signal: "supervisor-unreadable", source });
-					continue;
-				}
-				sessions.push({ host, session, source });
-			}
-		}
+	if (!lanes) {
+		lanes = attempt("data", () =>
+			readMachineRound({
+				dir,
+				now,
+				home,
+				run,
+				reuse: false,
+				bindRemote: false,
+			}),
+		);
+		if (!lanes) return;
+	}
+	for (const host of lanes.unreadableHosts ?? [])
+		findings.push({
+			signal: "supervisor-unreadable",
+			source: host === remote ? "remote-list" : "orca-list",
+		});
+	for (const session of lanes.sessions ?? [])
+		sessions.push({
+			host: session.host,
+			session,
+			source: session.host === remote ? "remote-list" : "orca-list",
+		});
+	for (let index = sessions.length - 1; index >= 0; index--) {
+		const row = sessions[index];
+		if (UUID.test(row.session?.orcaSessionId ?? "")) continue;
+		findings.push({
+			signal: "supervisor-unreadable",
+			source: row.source,
+		});
+		sessions.splice(index, 1);
 	}
 	const trees = sessions.some(({ host }) => host === "local")
 		? attempt("git", () =>
@@ -635,60 +622,13 @@ function collect(run, findings, home, now, dir) {
 	);
 	sessions.splice(0, sessions.length, ...eligibleSessions);
 	if (!sessions.length) return;
-	const projectedSessions = sessions.map(({ host, session }) => {
-		const projected = { host, ...session, thread: null, bindingError: false };
-		if (host === "local" && session.agent === "codex") {
-			try {
-				const record =
-					host === remote
-						? readRemoteBinding(run, session, remote)
-						: binding(home, session);
-				if (
-					record.provider !== session.agent ||
-					record.workspace !== session.worktreeId ||
-					record.host !== "local" ||
-					!Number.isSafeInteger(record.createdAt) ||
-					record.createdAt <= 0
-				)
-					throw new Error();
-				projected.thread = record.thread;
-			} catch {
-				projected.bindingError = true;
-			}
-		}
-		return projected;
-	});
-	const laneInput = cachedLanes ?? {
-		sessions: projectedSessions,
-		unreadableHosts,
-		hosts: Object.fromEntries(
-			["local", remote].map((host) => [
-				host,
-				{
-					developers: sessions.filter(
-						({ host: current, session }) =>
-							current === host &&
-							/^dev-[1-9]\d*\b/.test(session?.workspace ?? ""),
-					).length,
-				},
-			]),
-		),
-		workspaces: Object.fromEntries(
-			["local", remote].map((host) => [
-				host,
-				[
-					...new Set(
-						sessions
-							.filter(({ host: current }) => current === host)
-							.map(({ session }) => session?.workspace)
-							.filter(Boolean),
-					),
-				],
-			]),
-		),
-		owners: new Set(
-			projectedSessions.map((session) => session?.workspace).filter(Boolean),
-		),
+	const laneInput = {
+		...lanes,
+		// Supervisor validates each session while collecting evidence. A
+		// coordinator-only identity hold must not turn that local failure into
+		// a whole-round GitHub hold.
+		identityUnreadable: new Set(),
+		missingIdentities: new Set(),
 	};
 	const api = attempt("github", () =>
 		github(run, dir, now, findings, laneInput, home),
