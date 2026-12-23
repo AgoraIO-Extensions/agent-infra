@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runPreviewCertificate } from "./preview-certificate.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { fencePreviewNamespace } from "./preview-namespace-fence.ts";
+import { p3Application, p3Branch, p3Deadline, p3SequenceError, p3SequenceRequest } from "./preview-p3-sequence.ts";
 import type { PreviewRecoveryAdmission } from "./preview-recovery.ts";
 import type { PreviewReplacement } from "./preview-replacement.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
@@ -20,6 +21,7 @@ type Metadata = {
 	name: string;
 	uid: string;
 	resourceVersion: string;
+	creationTimestamp?: string;
 	deletionTimestamp?: string;
 	finalizers?: string[];
 	annotations?: Record<string, string>;
@@ -29,6 +31,15 @@ const key = "agent-infra.agora.io/";
 const invalid = "PREVIEW_BOOTSTRAP_TARGET_INVALID";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const field = (data: Record<string, string> | undefined, name: string) => Buffer.from(data?.[name] ?? "", "base64").toString("utf8");
+
+function isDeployBinding(binding: any, selected: string) {
+	const group = "rbac.authorization.k8s.io";
+	return binding?.apiVersion === group + "/v1" && binding.kind === "RoleBinding" &&
+		binding.roleRef?.apiGroup === group && binding.roleRef.kind === "ClusterRole" &&
+		binding.roleRef.name === `agent-infra-preview-${selected}-deployer` &&
+		binding.metadata?.name === binding.roleRef.name &&
+		isDeepStrictEqual(binding.subjects, [{ apiGroup: group, kind: "User", name: previewDeploymentPrincipal }]);
+}
 
 function readAccessFile(path: string, namespace: string, selected: string, mode: "deploy" | "status", kube: Client) {
 	const invalid = "PREVIEW_BOOTSTRAP_ACCESS_INVALID";
@@ -40,9 +51,7 @@ function readAccessFile(path: string, namespace: string, selected: string, mode:
 		object.metadata?.namespace === namespace), invalid);
 	const binding = objects.find(object => object.kind === "RoleBinding");
 	assert(binding?.roleRef?.apiGroup === "rbac.authorization.k8s.io" &&
-		(mode === "deploy" ? binding.roleRef.kind === "ClusterRole" && binding.roleRef.name === `agent-infra-preview-${selected}-deployer` &&
-			binding.metadata.name === binding.roleRef.name &&
-			isDeepStrictEqual(binding.subjects, [{ apiGroup: "rbac.authorization.k8s.io", kind: "User", name: previewDeploymentPrincipal }])
+		(mode === "deploy" ? isDeployBinding(binding, selected)
 			: binding.roleRef.kind === "Role" && objects.some(object => object.kind === "Role" && object.metadata.name === binding.roleRef.name)),
 		invalid);
 	return text;
@@ -153,7 +162,15 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 		live = createNamespace(installed, writer, branchHash, kube, sourceSha, replacement);
 	}
 	const current = read();
-	assert(live && current && live.uid === current.uid && current.resourceVersion &&
+	assert(live && current && live.uid === current.uid, "PREVIEW_NAMESPACE_PREPARE_INVALID");
+	assertPreparedNamespace(installed, current, branchHash, sourceSha, replacement);
+	return { slot: selected, state: replacement ? "replacement-prepared" as const : "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
+}
+
+function assertPreparedNamespace(installed: Installation, current: Metadata, branchHash: string, sourceSha: string,
+	replacement?: PreviewReplacement) {
+	const selected = installed.environment;
+	assert(current.resourceVersion &&
 		(!installed.namespaceUid || current.uid === installed.namespaceUid) &&
 		current.labels?.[key + "preview-status"] === "initializing" &&
 		current.finalizers?.includes(key + selected + "-bootstrap") &&
@@ -162,12 +179,106 @@ function prepareNamespace(slot: PreviewInstallationSlot, kube: Client, writer: W
 		current.annotations?.[key + selected + "-created-branch-sha256"] === branchHash &&
 		current.annotations[key + selected + "-prepared-source"] === sourceSha &&
 		current.annotations[key + selected + "-previous-uid"] === (replacement?.oldUid ?? "") &&
-		(!replacement || (current.uid !== replacement.oldUid && (!replacement.newUid || current.uid === replacement.newUid) && current.annotations[key + selected + "-created-attempt"]?.startsWith(writer.runId + "/"))), "PREVIEW_NAMESPACE_PREPARE_INVALID");
-	return { slot: selected, state: replacement ? "replacement-prepared" as const : "namespace-prepared" as const, namespace, namespaceUid: current.uid, sourceSha };
+		(!replacement || (current.uid !== replacement.oldUid && (!replacement.newUid || current.uid === replacement.newUid) && current.annotations[key + selected + "-created-attempt"]?.startsWith(replacement.runId + "/"))), "PREVIEW_NAMESPACE_PREPARE_INVALID");
 }
 
+// Only the original protected preparation may need the normal deploy binding before
+// the withdrawal readers. Neither bootstrap nor the deployer can GET that RoleBinding.
+export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
+	initial: Metadata, previousRun: number, recheck: () => void) {
+	const { namespace, cluster } = loadPreviewLane(slot);
+	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
+	const writer = hostedWriter(env);
+	const { value: installed } = installation(slot, "p3", namespace);
+	const annotations = initial.annotations;
+	assert(slot.id === "p3" && p3SequenceRequest(inputs, writer.attempt) &&
+		previousRun === 51381248649 && previousRun < Number(writer.runId) &&
+		annotations?.[key + "p3-created-attempt"] === previousRun + "/1" &&
+		!["p3-bootstrap-attempt", "p3-destroy-uid", "preview-replace-run"].some(name => Object.hasOwn(annotations, key + name)) &&
+		typeof initial.resourceVersion === "string" && Number.isFinite(Date.parse(initial.creationTimestamp ?? "")) &&
+		Array.isArray(initial.finalizers), invalid);
+	assertPreparedNamespace(installed, initial, p3Branch, p3Application);
+	const access = validatePreviewDeployRoleBinding(slot, kube);
+	const assertCurrent = () => {
+		recheck();
+		assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === cluster.kubeSystemUid, invalid);
+		const raw = kube(["get", "namespace", namespace, "-o", "json"]);
+		const object = JSON.parse(raw);
+		assert(object?.apiVersion === "v1" && object.kind === "Namespace" &&
+			isDeepStrictEqual(readNamespaceMetadata(raw, installed), initial), invalid);
+		assert(Date.now() < p3Deadline, p3SequenceError);
+	};
+	const apiVersion = "authorization.k8s.io/v1";
+	const kind = "SelfSubjectAccessReview";
+	const resourceAttributes = { namespace, verb: "get", resource: "secrets", name: "preview-slot-status" };
+	const response = JSON.parse(kube(["create", "--raw", "/apis/" + apiVersion + "/selfsubjectaccessreviews", "-f", "-"],
+		JSON.stringify({ apiVersion, kind, spec: { resourceAttributes } })));
+	assert(response?.apiVersion === apiVersion && response.kind === kind &&
+		isDeepStrictEqual(response.spec?.resourceAttributes, resourceAttributes) &&
+		typeof response.status?.allowed === "boolean" && [undefined, false].includes(response.status.denied) &&
+		[undefined, ""].includes(response.status.evaluationError), "PREVIEW_BOOTSTRAP_ACCESS_INVALID");
+	assertCurrent();
+	if (!response.status.allowed) {
+		assert(env.AGENT_INFRA_CHART_DIR, invalid);
+		await verifyPreviewPlatformAccess({ id: "p3", namespace, laneRoot: slot.laneRoot, namespaceUid: initial.uid },
+			env.AGENT_INFRA_CHART_DIR, work, env, kube);
+		// A previously committed binding can still be waiting for authorization
+		// to propagate. Do not repeat it on a negative access review alone.
+		const apply = (dryRun: boolean) => {
+			const object = JSON.parse(kube(["apply", "--server-side", "--field-manager=agent-infra-preview-deploy",
+				...(dryRun ? ["--dry-run=server"] : []), "-f", "-", "-o", "json"], access));
+			assert(isDeployBinding(object, "p3") && object.metadata.namespace === namespace &&
+				uuid.test(object.metadata.uid) && !object.metadata.deletionTimestamp &&
+				(dryRun ? !Object.hasOwn(object.metadata, "resourceVersion")
+					: typeof object.metadata.resourceVersion === "string" && object.metadata.resourceVersion),
+				"PREVIEW_BOOTSTRAP_ACCESS_INVALID");
+		};
+		apply(true);
+		assertCurrent();
+		apply(false);
+		assertCurrent();
+	}
+
+	return { initial, assertCurrent, access, ...initialMarkerChecks(namespace, initial.uid, kube) };
+}
+
+function initialMarkerChecks(namespace: string, uid: string, kube: Client) {
+	// Both readers must observe the same marker. Before the first hold the only
+	// compatible record is bootstrap's own fresh marker for this namespace.
+	let observed: string | undefined;
+	const read = (args: string[]) => {
+		const raw = kube(args);
+		if (args[0] === "get" && args[1] === "secret" && args[2] === "preview-slot-status") {
+			assert(typeof raw === "string" && (observed === undefined || observed === raw), "PREVIEW_SLOT_HISTORY_CHANGED");
+			assert(!raw || JSON.parse(raw)?.metadata, "PREVIEW_SLOT_HISTORY_INVALID");
+			observed = raw;
+		}
+		return raw;
+	};
+	const checkMarker = (raw: string) => {
+		assert(typeof raw === "string" && observed === raw, "PREVIEW_SLOT_HISTORY_CHANGED");
+	};
+	const assertInitial = () => {
+		assert(observed !== undefined, "PREVIEW_SLOT_HISTORY_INVALID");
+		if (observed) {
+			const object = JSON.parse(observed);
+			const meta = object?.metadata;
+			const expected = { state: "initializing", freshDestroy: "true", inventoryComplete: "true", slot: "p3", namespaceUid: uid };
+			assert(object?.apiVersion === "v1" && object.kind === "Secret" && object.type === "Opaque" &&
+				meta?.name === "preview-slot-status" && meta.namespace === namespace && uuid.test(meta.uid) &&
+				typeof meta.resourceVersion === "string" && meta.resourceVersion && !meta.deletionTimestamp &&
+				isDeepStrictEqual(meta.ownerReferences, [{ apiVersion: "v1", kind: "Namespace", name: namespace, uid }]) &&
+				isDeepStrictEqual(object.data, Object.fromEntries(Object.entries(expected).map(([name, value]) =>
+					[name, Buffer.from(value).toString("base64")]))), "PREVIEW_SLOT_HISTORY_INVALID");
+		}
+	};
+	return { read, checkMarker, assertInitial };
+}
+
+export type PreparedP3Access = Awaited<ReturnType<typeof prepareP3StatusAccess>>;
+
 export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
-	recheckRecovery?: () => PreviewRecoveryAdmission, beforeFirstWrite?: () => void) {
+	recheckRecovery?: () => PreviewRecoveryAdmission, beforeFirstWrite?: () => void, prepared?: PreparedP3Access) {
 	const selected = previewSlot(slot.id);
 	const { namespace, release, cluster, productionHosts } = loadPreviewLane(slot);
 	const writer = hostedWriter(env);
@@ -206,6 +317,11 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	};
 	let metadata = read();
 	if (selected === "p3" && externalAgentAdmission) assert(metadata && metadata.uid === preparedUid, invalid);
+	if (prepared) {
+		assert(selected === "p3" && isDeepStrictEqual(metadata, prepared.initial) && deployAccess === prepared.access, invalid);
+		prepared.checkMarker(kube(["get", "secret", "preview-slot-status", "-n", namespace, "--ignore-not-found", "-o", "json"]));
+		prepared.assertCurrent();
+	}
 	const recovery = recheckRecovery?.();
 	assert(!recovery || (metadata?.uid === recovery.namespaceUid && metadata.resourceVersion === recovery.namespaceResourceVersion), invalid);
 	const previousUid = installed.namespaceUid;
@@ -226,10 +342,12 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 	assert(read()?.uid === uid, invalid);
 
 	for (const [mode, data] of [["deploy", deployAccess], ["status", statusAccess]]) {
+		if (prepared && mode === "deploy") continue;
 		fencedClient(["apply", "--server-side", "--field-manager=agent-infra-preview-" + mode, "-f", "-", "-o", "name"], data);
 	}
 	const markerName = "preview-slot-status";
 	let marker = kube(["get", "secret", markerName, "-n", namespace, "--ignore-not-found", "-o", "json"]);
+	prepared?.checkMarker(marker);
 	if (recovery) {
 		const metadata = marker && JSON.parse(marker).metadata;
 		assert(metadata?.uid === recovery.markerUid && metadata.resourceVersion === recovery.resourceVersion, "PREVIEW_RECOVERY_TARGET_INVALID");

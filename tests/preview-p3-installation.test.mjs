@@ -1,0 +1,943 @@
+import assert from "node:assert/strict";
+import child from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { before, test } from "node:test";
+import { gzipSync } from "node:zlib";
+import { appSourceExports } from "../deploy/ack/app-executor.ts";
+import { readPreviewCandidateWithdrawalAdoption } from "../deploy/ack/preview-candidate-adoption.ts";
+import { readPendingClaudePaseoWithdrawal } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
+import {
+	configurationArchiveBytes,
+	previewConfigurationArchivePath,
+	previewConfigurationPackageBinding,
+	previewConfigurationVersionPath,
+} from "../deploy/ack/preview-configuration-package.ts";
+import {
+	installationObjects,
+	writer,
+} from "../deploy/ack/preview-input-guards.ts";
+import {
+	p3Branch,
+	p3Deadline,
+	p3Application as source,
+} from "../deploy/ack/preview-p3-sequence.ts";
+import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
+import { approvedBytes } from "./support/p3-preview-release.mjs";
+
+const namespace = "agent-infra-preview-p3";
+const key = "agent-infra.agora.io/";
+const preparation = 51381248649;
+const repository = "AgoraIO-Extensions/agent-infra";
+const uid = "11111111-1111-4111-8111-111111111111";
+const clusterUid = "22222222-2222-4222-8222-222222222222";
+const installationId = "33333333-3333-4333-8333-333333333333";
+const control = "agent-infra-preview-control";
+const sha = (value) => createHash("sha256").update(value).digest("hex");
+const encode = (value) =>
+	Buffer.from(
+		typeof value === "string" ? value : JSON.stringify(value),
+	).toString("base64");
+const data = (values) =>
+	Object.fromEntries(Object.entries(values).map(([k, v]) => [k, encode(v)]));
+const group = "rbac.authorization.k8s.io";
+const deployer = `${namespace}-deployer`;
+const markerName = "preview-slot-status";
+const access = (kind, name) => ({
+	apiVersion: `${group}/v1`,
+	kind: "RoleBinding",
+	metadata: { name, namespace },
+	roleRef: { apiGroup: group, kind, name },
+	subjects: [{ kind: "User", apiGroup: group, name: writer }],
+});
+
+// Exercise the writer, both withdrawal readers, installation, fence and bootstrap.
+// End at the business Helm boundary. No checkout, certificate, registry or cluster IO.
+export function checkoutSource(_sha, dir) {
+	const root = join(dir, "deploy/ack");
+	mkdirSync(join(root, "chart"), { recursive: true });
+	writeFileSync(join(root, "chart/Chart.yaml"), "");
+	for (const [file, names] of Object.entries(appSourceExports))
+		writeFileSync(
+			join(dir, file),
+			names.map((name) => `export function ${name}(){}`).join("\n"),
+		);
+	const stub = (file, body) => writeFileSync(join(root, `${file}.ts`), body);
+	stub(
+		"preview-material",
+		"export const verifyPreviewSlotMaterial=()=>{}, verifyPreviewMaterialProjection=()=>({});",
+	);
+	stub("preview-registry-pull", "export const verifyPreviewPullImages=()=>{};");
+	for (const name of [
+		"preview-claude-paseo-withdrawal",
+		"preview-single-agent",
+	])
+		stub(
+			name,
+			`export * from "${new URL(`../deploy/ack/${name}.ts`, import.meta.url).href}";`,
+		);
+	stub(
+		"preview-helm-write",
+		'export function applyPreviewHelm({kube,namespaceUid}){kube(["fixture-helm",namespaceUid]);return {revision:1}}',
+	);
+}
+
+const mocks = {
+	"./source-checkout.ts": `export {checkoutSource} from "${import.meta.url}"`,
+	"./preview-platform-access.ts":
+		"export const verifyPreviewPlatformAccess=()=>true;",
+	"./preview-certificate.ts": "export const runPreviewCertificate=()=>{};",
+};
+let deployPreview;
+let previewAppSourceIo;
+before(async () => {
+	const hooks = registerHooks({
+		resolve(name, ctx, next) {
+			return Object.hasOwn(mocks, name)
+				? next(`data:text/javascript,${encodeURIComponent(mocks[name])}`, ctx)
+				: next(name, ctx);
+		},
+	});
+	try {
+		({ deployPreview, previewAppSourceIo } = await import(
+			"../deploy/ack/preview-deploy.ts"
+		));
+	} finally {
+		hooks.deregister();
+	}
+});
+
+async function fixture(t) {
+	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 3600000 });
+	const root = mkdtempSync(join(tmpdir(), "p3-install-"));
+	t.after(() => rmSync(root, { force: true, recursive: true }));
+	await writeNetworkPolicyEvidence(root, {
+		namespace,
+		namespaceUid: uid,
+		kubeSystemNamespaceUid: clusterUid,
+	});
+	const evidence = JSON.parse(
+		readFileSync(join(root, "networkpolicy-evidence.json")),
+	);
+	evidence.namespace.platformAgentAdmissionSha256 = sha("synthetic");
+	const env = {
+		GITHUB_REPOSITORY: repository,
+		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy-preview.yml@refs/heads/main`,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_SHA: "c".repeat(40),
+		GITHUB_RUN_ID: "51381248655",
+		GITHUB_RUN_ATTEMPT: "1",
+		GITHUB_EVENT_PATH: join(root, "event.json"),
+		RUNNER_TEMP: root,
+		KUBERNETES_OIDC_AUDIENCE: "test",
+		PREVIEW_PRIVATE_SHA: "d".repeat(40),
+		PREVIEW_CONFIGURATION_VERSION: clusterUid,
+		PREVIEW_RELEASE: encode({
+			source: {
+				repository,
+				previewSlot: "p3",
+				branchSha256: p3Branch,
+				sha: source,
+			},
+		}),
+	};
+	writeFileSync(
+		env.GITHUB_EVENT_PATH,
+		JSON.stringify({
+			inputs: {
+				command: "deploy",
+				branch: "main",
+				source_sha: source,
+				slot: "p3",
+				browser_declaration: approvedBytes(),
+			},
+		}),
+	);
+	const metadata = {
+		name: namespace,
+		uid,
+		creationTimestamp: "2026-12-23T17:00:00Z",
+		resourceVersion: "42",
+		labels: {
+			[`${key}bootstrap-id`]: installationId,
+			[`${key}environment`]: "p3",
+			[`${key}preview-status`]: "initializing",
+		},
+		annotations: {
+			[`${key}p3-created-attempt`]: "51381248649/1",
+			[`${key}p3-created-branch-sha256`]: p3Branch,
+			[`${key}p3-previous-uid`]: "",
+			[`${key}p3-prepared-source`]: source,
+		},
+		finalizers: [`${key}p3-bootstrap`],
+	};
+	const profile = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		namespaceUid: uid,
+		version: clusterUid,
+	};
+	const materials = { "material/relay-key": "text" };
+	const files = {
+		"values-p3.yaml": "{}",
+		"values-generic-chart-p3.yaml": "{}",
+		"environments/p3/lane.json": {
+			environment: "p3",
+			namespace,
+			release: "agent-infra",
+			cluster: { kubeSystemUid: clusterUid },
+			productionHosts: [],
+			images: {
+				pullPrefix: "fixture",
+				releasePullPrefix: "fixture/preview/p3",
+			},
+		},
+		"environments/p3/certificate.json": {
+			ingress: { host: "p3.invalid" },
+			publicOrigin: "https://p3.invalid",
+		},
+		"environments/p3/deploy-access.yaml": access("ClusterRole", deployer),
+		"environments/p3/status-access.yaml": [
+			{
+				apiVersion: `${group}/v1`,
+				kind: "Role",
+				metadata: { namespace, name: markerName },
+			},
+			access("Role", markerName),
+		]
+			.map((x) => JSON.stringify(x))
+			.join("\n---\n"),
+		"environments/p3/deploy-materials.json": { ...profile, files: materials },
+		".secrets/p3/secrets.json": { items: {} },
+		".secrets/p3/material/installation.json": {
+			schemaVersion: 1,
+			environment: "p3",
+			namespace,
+			installationId,
+			namespaceUid: uid,
+		},
+		".secrets/p3/evidence.json": evidence,
+	};
+	const objects = installationObjects(profile, {});
+	const rules = (name) =>
+		objects.find((o) => o.kind === "ClusterRole" && o.metadata.name === name)
+			.rules;
+	const permits = (role, resource, verb, name) =>
+		rules(role).some(
+			(rule) =>
+				rule.resources.includes(resource) &&
+				rule.verbs.includes(verb) &&
+				(!rule.resourceNames || rule.resourceNames.includes(name)),
+		);
+	const events = [];
+	const state = {
+		bound: false,
+		metadata,
+		files,
+		events,
+		stage: "install",
+		previousRun: preparation,
+		previousVersion: installationId,
+		reads: 0,
+	};
+	const allowed = () =>
+		permits(`${namespace}-bootstrap`, "secrets", "get", markerName) ||
+		(state.bound && permits(deployer, "secrets", "get", markerName));
+	function kube(args, stdin) {
+		const start = args.findIndex((a) =>
+			["get", "auth", "create", "apply", "patch", "fixture-helm"].includes(a),
+		);
+		const [op, kind, name] = args.slice(start);
+		if (op === "auth") return "yes";
+		if (op === "get" && kind === "namespace") {
+			assert.ok([namespace, "kube-system"].includes(name));
+			const meta = name === namespace ? metadata : { uid: clusterUid };
+			return args.at(-1).startsWith("jsonpath")
+				? meta.uid
+				: JSON.stringify({
+						apiVersion: "v1",
+						kind: "Namespace",
+						metadata: meta,
+					});
+		}
+		if (op === "get" && args.includes(control)) {
+			const meta = {
+				name,
+				namespace: control,
+				uid: installationId,
+				resourceVersion: "12",
+			};
+			if (name === "p3-deploy-input") {
+				const config = {
+					...profile,
+					sourceSha: env.PREVIEW_PRIVATE_SHA,
+					files: data(files),
+				};
+				const binding = previewConfigurationPackageBinding(config);
+				const packed = gzipSync(
+					JSON.stringify({
+						...config.files,
+						[previewConfigurationVersionPath]: encode(binding),
+						[previewConfigurationArchivePath]:
+							configurationArchiveBytes(config).toString("base64"),
+					}),
+				);
+				return JSON.stringify({
+					type: "Opaque",
+					metadata: meta,
+					data: {
+						"inputs.gz": packed.toString("base64"),
+						"binding.json": encode({
+							slot: "p3",
+							commit: env.PREVIEW_PRIVATE_SHA,
+							run: env.GITHUB_RUN_ID,
+							attempt: env.GITHUB_RUN_ATTEMPT,
+							sha256: sha(packed),
+							configurationVersion: binding.version,
+							configurationSha256: binding.packageSha256,
+							p3Stage: state.stage,
+							previousRun: state.previousRun,
+							previousVersion: state.previousVersion,
+						}),
+					},
+				});
+			}
+			assert.equal(name, "p3-deploy-material-source");
+			if (state.changedMaterials) meta.resourceVersion = "13";
+			return JSON.stringify({
+				apiVersion: "v1",
+				kind: "Secret",
+				type: "Opaque",
+				metadata: {
+					...meta,
+					annotations: { [`${key}preview-deploy-material-source`]: "p3" },
+				},
+				data: data({
+					"binding.json": {
+						...profile,
+						clusterUid,
+						configSha256: sha(
+							JSON.stringify({ files: Object.entries(materials), keys: [] }),
+						),
+					},
+					"material.json": data({ "material/relay-key": "synthetic" }),
+				}),
+			});
+		}
+		if (op === "create" && args.includes("--dry-run=client")) return stdin;
+		if (op === "create" && args.includes(`${namespace}-logs`)) return "logged";
+		if (op === "create" && kind === "--raw") {
+			assert.equal(
+				name,
+				"/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+			);
+			const request = JSON.parse(stdin);
+			assert.deepEqual(request.spec.resourceAttributes, {
+				namespace,
+				resource: "secrets",
+				name: markerName,
+				verb: "get",
+			});
+			return JSON.stringify({
+				...request,
+				status: state.status ?? { allowed: allowed() },
+			});
+		}
+		if (op === "apply") {
+			assert.ok(args.includes("--server-side"));
+			if (args.includes("--field-manager=agent-infra-preview-deploy")) {
+				assert.ok(
+					permits(`${namespace}-bootstrap`, "rolebindings", "patch", deployer),
+				);
+				assert.ok(
+					permits(`${namespace}-bootstrap`, "clusterroles", "bind", deployer),
+				);
+				const object = JSON.parse(stdin);
+				assert.deepEqual(object, access("ClusterRole", deployer));
+				const dry = args.includes("--dry-run=server");
+				if (dry) state.preview?.();
+				if (!dry) {
+					events.push("bind");
+					if (state.refuse) throw Error("apply refused");
+					state.bound = true;
+					state.afterBind?.();
+				}
+				if (!dry && state.applyReply !== undefined) return state.applyReply;
+				return JSON.stringify({
+					...object,
+					metadata: {
+						...object.metadata,
+						uid: clusterUid,
+						...(state.bound ? { resourceVersion: "3" } : {}),
+					},
+				});
+			}
+			assert.ok(args.includes("--field-manager=agent-infra-preview-status"));
+			events.push("status-access");
+			return "applied";
+		}
+		if (op === "get" && name === markerName) {
+			assert.equal(kind, "secret");
+			assert.ok(args.includes(namespace));
+			events.push("marker");
+			state.reads++;
+			state.onRead?.(state.reads);
+			if (!allowed() || state.denied === state.reads)
+				throw new Error("Forbidden GET secret/preview-slot-status");
+			return (
+				state.markerReply ?? (state.marker ? JSON.stringify(state.marker) : "")
+			);
+		}
+		assert.ok(allowed(), args.join(" "));
+		if (op === "get" && kind === "secrets") {
+			events.push("history");
+			assert.ok(permits(deployer, "secrets", "list"));
+			return "";
+		}
+		if (
+			op === "get" &&
+			kind === "configmap" &&
+			name === "preview-claude-paseo-decisions"
+		) {
+			events.push("coordinator");
+			return "";
+		}
+		if (op === "get" && name === "preview-installation-material")
+			return state.store ? JSON.stringify(state.store) : "";
+		if (op === "get" && kind.endsWith(".admissionregistration.k8s.io"))
+			return "";
+		if (op === "patch" && kind === "namespace") {
+			events.push("fence");
+			for (const { op, path, value } of JSON.parse(
+				args[args.indexOf("-p") + 1],
+			)) {
+				const [, , field, label] = path.split("/");
+				if (op === "test") assert.equal(metadata[field], value);
+				else if (label) metadata[field][label.replace("~1", "/")] = value;
+				else metadata[field] = value;
+			}
+			metadata.resourceVersion = String(Number(metadata.resourceVersion) + 1);
+			return namespace;
+		}
+		if (op === "create") {
+			const object = JSON.parse(stdin);
+			events.push(object.metadata.name);
+			if (object.metadata.name === markerName) {
+				assert.equal(state.marker, undefined);
+				state.marker = {
+					...object,
+					metadata: {
+						...object.metadata,
+						uid: installationId,
+						resourceVersion: "9",
+					},
+					data: data(object.stringData),
+				};
+				return JSON.stringify(state.marker);
+			}
+			assert.equal(object.metadata.name, "preview-installation-material");
+			state.store = object;
+			return object.metadata.name;
+		}
+		if (op === "fixture-helm") {
+			assert.equal(kind, uid);
+			assert.equal(metadata.labels[`${key}preview-status`], "ready");
+			events.push("helm");
+			state.marker.data = data({
+				state: "deployed",
+				slot: "p3",
+				namespaceUid: uid,
+				branch: "main",
+				sourceSha: source,
+				runId: env.GITHUB_RUN_ID,
+				attempt: "1",
+				revision: "1",
+				configurationVersion:
+					state.rolloutVersion ?? env.PREVIEW_CONFIGURATION_VERSION,
+			});
+			return "";
+		}
+		if (op === "get" && kind === "--raw")
+			return JSON.stringify({
+				metadata: { name: name.split("/").at(-2), namespace, generation: 1 },
+				spec: { replicas: 1 },
+				status: { observedGeneration: 1, readyReplicas: 1 },
+			});
+		assert.fail(args.join(" "));
+	}
+	t.mock.method(previewAppSourceIo, "onMain", (value) => value === source);
+	t.mock.method(child, "execFileSync", (cmd, args, opts) => {
+		if (cmd === "pnpm") return;
+		assert.equal(cmd, "kubectl");
+		return Buffer.from(kube(args, opts.input));
+	});
+	t.mock.method(child, "spawnSync", (cmd, args, opts) => {
+		if (cmd === "git" && args[0] === "check-ref-format") return { status: 0 };
+		if (cmd === "helm") {
+			assert.ok(allowed() && args.includes("list"));
+			return { status: 0, stdout: Buffer.from("[]") };
+		}
+		assert.equal(cmd, "kubectl");
+		const response = kube(args, opts.input);
+		return {
+			status: 0,
+			stdout: opts.encoding ? response : Buffer.from(response),
+		};
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	t.mock.method(console, "log", (text) => {
+		state.result = JSON.parse(text);
+	});
+	return Object.assign(state, {
+		kube,
+		expire: () => t.mock.timers.setTime(p3Deadline),
+		run: () => deployPreview(env, { kube }),
+	});
+}
+
+test("the preparation grant alone cannot read either withdrawal record", async (t) => {
+	const f = await fixture(t);
+	assert.throws(
+		() => readPendingClaudePaseoWithdrawal(namespace, f.kube),
+		/Forbidden GET/,
+	);
+	assert.throws(
+		() => readPreviewCandidateWithdrawalAdoption(namespace, uid, f.kube),
+		/Forbidden GET/,
+	);
+	assert.deepEqual(f.events, ["marker", "marker"]);
+});
+
+test("p3 prepared only with bootstrap access reaches both withdrawal reads and ordinary install", async (t) => {
+	const f = await fixture(t);
+	const { events } = f;
+	await f.run();
+	assert.equal(f.result.passed, true);
+	assert.equal(f.result.p3.stage, "install");
+	assert.equal(f.result.p3.previousRun, preparation);
+	assert.deepEqual(events.slice(0, 4), ["bind", "marker", "marker", "history"]);
+	assert.equal(events.filter((e) => e === "bind").length, 1);
+	assert.deepEqual(events.slice(-3), ["helm", "marker", "marker"]);
+});
+
+function freshMarker() {
+	return {
+		kind: "Secret",
+		apiVersion: "v1",
+		type: "Opaque",
+		metadata: {
+			name: markerName,
+			namespace,
+			uid: installationId,
+			resourceVersion: "7",
+			ownerReferences: [
+				{ kind: "Namespace", apiVersion: "v1", name: namespace, uid },
+			],
+		},
+		data: data({
+			state: "initializing",
+			freshDestroy: "true",
+			inventoryComplete: "true",
+			namespaceUid: uid,
+			slot: "p3",
+		}),
+	};
+}
+
+test("an existing binding and same installation marker need neither another grant nor marker creation", async (t) => {
+	const f = await fixture(t);
+	f.bound = true;
+	f.marker = freshMarker();
+	await f.run();
+	assert.deepEqual(f.events.slice(0, 3), ["marker", "marker", "history"]);
+	assert.ok(!f.events.includes("bind") && !f.events.includes(markerName));
+	assert.equal(f.result.passed, true);
+});
+
+test("a lost binding response stops immediately and reentry reads instead of replaying the write", async (t) => {
+	const f = await fixture(t);
+	f.afterBind = () => {
+		throw Error("lost response");
+	};
+	await assert.rejects(f.run, /lost response/);
+	assert.deepEqual(f.events, ["bind"]);
+	f.status = { allowed: false };
+	await assert.rejects(f.run, /PREVIEW_BOOTSTRAP_ACCESS_INVALID/);
+	assert.deepEqual(f.events, ["bind"]);
+	delete f.status;
+	await f.run();
+	assert.deepEqual(f.events.slice(0, 4), [
+		"bind",
+		"marker",
+		"marker",
+		"history",
+	]);
+	assert.equal(f.events.filter((e) => e === "bind").length, 1);
+	assert.equal(f.result.passed, true);
+});
+
+test("only the protected initial stage may bind, with stable inputs and an unambiguous access decision", async (t) => {
+	const cases = {
+		installation: (f) => {
+			f.metadata.labels[`${key}bootstrap-id`] = uid;
+		},
+		"evidence UID": (f) => {
+			f.files[".secrets/p3/evidence.json"].namespace.uid = clusterUid;
+		},
+		"live UID": (f) => {
+			f.metadata.uid = installationId;
+		},
+		source: (f) => {
+			f.metadata.annotations[`${key}p3-prepared-source`] = "a".repeat(40);
+		},
+		branch: (f) => {
+			f.metadata.annotations[`${key}p3-created-branch-sha256`] = sha("other");
+		},
+		creator: (f) => {
+			f.metadata.annotations[`${key}p3-created-attempt`] = `${preparation}/2`;
+		},
+		"other prior publication": (f) => {
+			f.previousRun--;
+		},
+		"no finalizer": (f) => {
+			f.metadata.finalizers = [];
+		},
+		"missing predecessor": (f) => {
+			delete f.metadata.annotations[`${key}p3-previous-uid`];
+		},
+		destroy: (f) => {
+			f.metadata.annotations[`${key}p3-destroy-uid`] = uid;
+		},
+		"active bootstrap": (f) => {
+			f.metadata.annotations[`${key}p3-bootstrap-attempt`] = "11/1";
+		},
+		terminating: (f) => {
+			f.metadata.deletionTimestamp = new Date().toISOString();
+		},
+		"unknown phase": (f) => {
+			delete f.metadata.labels[`${key}preview-status`];
+		},
+		"invalid deploy role": (f) => {
+			f.files["environments/p3/deploy-access.yaml"].roleRef.name = "elsewhere";
+		},
+		"review error": (f) => {
+			f.status = { allowed: false, evaluationError: "unknown" };
+		},
+		"explicit denial": (f) => {
+			f.status = { allowed: false, denied: true };
+		},
+		"ambiguous review": (f) => {
+			f.status = { allowed: "false" };
+		},
+		"changed before apply": (f) => {
+			f.preview = () => {
+				f.metadata.resourceVersion = "43";
+			};
+		},
+		"changed materials": (f) => {
+			f.preview = () => {
+				f.changedMaterials = true;
+			};
+		},
+		"temporary agent": (f) => {
+			f.files["environments/p3/operator/single-agent-template-release.json"] =
+				{};
+		},
+		"window closed": (f) => {
+			f.preview = f.expire;
+		},
+	};
+	for (const [name, mutate] of Object.entries(cases)) {
+		await t.test(name, async (scenario) => {
+			const f = await fixture(scenario);
+			mutate(f);
+			await assert.rejects(f.run, /PREVIEW_/);
+			assert.deepEqual(f.events, []);
+		});
+	}
+});
+
+test("binding and withdrawal failures cannot reach the hold or mutate the marker", async (t) => {
+	const cases = {
+		"rejected apply": { refuse: true },
+		"bad acknowledgment": { applyReply: "{}" },
+		"Claude GET denied": { denied: 1 },
+		"generic GET denied": { denied: 2 },
+		"malformed response": { markerReply: "null" },
+	};
+	for (const [name, change] of Object.entries(cases)) {
+		await t.test(name, async (scenario) => {
+			const f = Object.assign(await fixture(scenario), change);
+			await assert.rejects(f.run, /PREVIEW_|apply refused|Forbidden GET/);
+			const reads = change.denied ?? (change.markerReply ? 1 : 0);
+			assert.deepEqual(f.events, ["bind", ...Array(reads).fill("marker")]);
+		});
+	}
+});
+
+test("a change after binding, between the two withdrawal checks, during history or before hold stops installation", async (t) => {
+	for (const when of [
+		"after binding",
+		"UID lost",
+		"malformed second read",
+		"second read",
+		"history",
+		"before hold",
+	]) {
+		await t.test(when, async (scenario) => {
+			const f = await fixture(scenario);
+			f.afterBind = () => {
+				if (when === "after binding") f.metadata.uid = clusterUid;
+			};
+			f.onRead = (n) => {
+				if (n === 1 && when === "UID lost") f.metadata.uid = "";
+				if (n === 2 && when === "malformed second read") f.markerReply = "{}";
+				if (
+					(n === 2 && when === "second read") ||
+					(n === 3 && when === "history") ||
+					(n === 5 && when === "before hold")
+				)
+					f.marker = freshMarker();
+			};
+			await assert.rejects(f.run, /PREVIEW_/);
+			assert.deepEqual(
+				f.events.filter((e) => !["marker", "history"].includes(e)),
+				["bind"],
+			);
+		});
+	}
+});
+
+test("the existing Claude and generic readers still reject contradictory candidate or withdrawal state without reapplying access", async (t) => {
+	for (const [field, state, reads] of [
+		["claudePaseoWithdrawal", "changing", 1],
+		["claudePaseoAdoption", "deployed", 3],
+		["previousClaudePaseoAdoption", "changing", 2],
+		["claudePaseoPlan", "initializing", 2],
+		["previousDeployment", "initializing", 2],
+		["namespaceUid", "initializing", 2],
+	]) {
+		await t.test(field, async (scenario) => {
+			const f = await fixture(scenario);
+			f.bound = true;
+			f.marker = freshMarker();
+			Object.assign(f.marker.data, data({ state, [field]: "{}" }));
+			const before = structuredClone(f.marker);
+			await assert.rejects(f.run, /PREVIEW_/);
+			assert.deepEqual(f.marker, before);
+			assert.deepEqual(f.events, Array(reads).fill("marker"));
+		});
+	}
+});
+
+test("an existing deployment or an unreachable status cannot fall back to the preparation grant", async (t) => {
+	for (const [stage, bound] of [
+		["install", true],
+		["withdraw-codex", true],
+		["withdraw-codex", false],
+	]) {
+		await t.test(`${stage} bound=${bound}`, async (scenario) => {
+			const f = await fixture(scenario);
+			f.stage = stage;
+			f.bound = bound;
+			f.metadata.labels[`${key}preview-status`] = "ready";
+			f.marker = freshMarker();
+			f.marker.data = data({
+				state: "deployed",
+				slot: "p3",
+				namespaceUid: uid,
+				branch: "main",
+				sourceSha: source,
+				runId: String(preparation),
+				attempt: "1",
+				revision: "1",
+				configurationVersion: f.previousVersion,
+			});
+			await assert.rejects(
+				f.run,
+				bound ? /PREVIEW_P3_SEQUENCE_UNVERIFIED/ : /PREVIEW_STATUS_UNAVAILABLE/,
+			);
+			assert.deepEqual(f.events, bound ? ["marker", "marker"] : ["marker"]);
+		});
+	}
+});
+
+function candidateMarker() {
+	const run = { runId: String(preparation + 1), attempt: "1" };
+	const hash = sha("candidate");
+	const role = {
+		image: `registry.invalid/test@sha256:${hash}`,
+		assemblySha256: hash,
+		configurationUid: uid,
+	};
+	const receipt = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		namespaceUid: uid,
+		installationId,
+		clusterUid,
+		markerUid: installationId,
+		release: "agent-infra",
+		revision: 2,
+		source,
+		agentId: "test-agent",
+		configurationRevision: 1,
+		runtimeRevision: 1,
+		imageDigest: `sha256:${hash}`,
+		scopeSha256: hash,
+		validUntil: Date.now() - 1000,
+		bindingSha256: hash,
+		archiveSha256: hash,
+		manifestSha256: hash,
+		plan: run,
+		installed: run,
+		verified: run,
+		scopeRelease: run,
+		api: role,
+		worker: role,
+	};
+	const withdrawal = {
+		scope: {
+			namespace,
+			validUntil: receipt.validUntil,
+			sha256: hash,
+			identitySha256: hash,
+			claudePaseo: {
+				slot: "p3",
+				namespaceUid: uid,
+				installationId,
+				clusterUid,
+				agentId: receipt.agentId,
+				configurationRevision: 1,
+				templateId: "claude",
+				transport: "paseo-sdk-pod",
+				imageDigest: receipt.imageDigest,
+				browserDeclarationSha256: sha(approvedBytes()),
+			},
+		},
+		writer: run,
+		target: { branch: "main", sourceSha: source },
+		priorRevision: 1,
+		revision: 2,
+		deploymentUid: uid,
+		worker: { name: "worker", uid, containerId: "container" },
+		replicaSet: { name: "worker", uid },
+		archive: "synthetic",
+		manifestSha256: hash,
+	};
+	return { run, receipt, withdrawal };
+}
+
+test("a failed install readback cannot confirm the next p3 version", async (t) => {
+	const f = await fixture(t);
+	f.rolloutVersion = f.previousVersion;
+	await assert.rejects(f.run, /PREVIEW_P3_SEQUENCE_UNVERIFIED/);
+	assert.equal(f.result.passed, false);
+	assert.equal(f.result.p3, undefined);
+	assert.equal(f.events.filter((event) => event === "bind").length, 1);
+});
+
+test("a prior candidate from another publication or version is refused before withdrawal", async (t) => {
+	for (const field of ["previousRun", "previousVersion"]) {
+		await t.test(field, async (scenario) => {
+			const f = await fixture(scenario);
+			const { run, receipt } = candidateMarker();
+			f.bound = true;
+			f.stage = "withdraw-codex";
+			f.previousRun = Number(run.runId);
+			f.metadata.labels[`${key}preview-status`] = "ready";
+			f.marker = freshMarker();
+			f.marker.data = data({
+				state: "deployed",
+				slot: "p3",
+				namespaceUid: uid,
+				branch: "main",
+				sourceSha: source,
+				...run,
+				revision: "2",
+				configurationVersion: f.previousVersion,
+				claudePaseoAdoption: receipt,
+			});
+			f[field] = field === "previousRun" ? preparation : uid;
+			await assert.rejects(f.run, /PREVIEW_P3_SEQUENCE_UNVERIFIED/);
+			assert.deepEqual(f.events, ["marker", "marker"]);
+		});
+	}
+});
+
+for (const claude of [false, true]) {
+	const stage = claude ? "withdraw-claude" : "withdraw-codex";
+	test(`${stage} retains its existing path and cannot become an initial install`, async (t) => {
+		const f = await fixture(t);
+		const { run, receipt, withdrawal } = candidateMarker();
+		f.bound = true;
+		f.stage = stage;
+		f.previousRun = Number(run.runId);
+		f.metadata.labels[`${key}preview-status`] = "ready";
+		f.marker = freshMarker();
+		f.marker.data = data({
+			state: "deployed",
+			slot: "p3",
+			namespaceUid: uid,
+			branch: "main",
+			sourceSha: source,
+			...run,
+			revision: "2",
+			configurationVersion: f.previousVersion,
+			claudePaseoAdoption: receipt,
+			...(claude && { claudePaseoWithdrawal: withdrawal }),
+		});
+		await f.run();
+		assert.equal(f.result.p3.stage, stage);
+		assert.deepEqual(
+			f.events.filter((e) => e !== "marker"),
+			claude ? ["helm"] : ["coordinator", "helm"],
+		);
+	});
+	test(
+		stage +
+			" recorded in an initializing namespace prevents ordinary installation",
+		async (t) => {
+			const f = await fixture(t);
+			const { run, receipt, withdrawal } = candidateMarker();
+			f.bound = true;
+			f.marker = freshMarker();
+			f.marker.data = data({
+				state: "deployed",
+				slot: "p3",
+				namespaceUid: uid,
+				sourceSha: source,
+				...run,
+				revision: "2",
+				claudePaseoAdoption: receipt,
+				...(claude && { claudePaseoWithdrawal: withdrawal }),
+			});
+			await assert.rejects(
+				f.run,
+				/PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE/,
+			);
+			assert.deepEqual(
+				f.events,
+				claude ? ["marker"] : ["marker", "marker", "marker", "coordinator"],
+			);
+		},
+	);
+}
