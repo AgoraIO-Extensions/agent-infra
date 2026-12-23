@@ -687,7 +687,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					import(pathToFileURL(join(checkout, "deploy/ack/preview-single-agent.ts")).href);
 				if (sequence?.stage === "install") assert(!(await singleAgent()).hasPreviewSingleAgentInput(slot), p3SequenceError);
 				const preparedAccess = sequence?.stage === "install"
-					? await prepareP3StatusAccess(slot, work, env, kube, p3Namespace, sequence.previousRun, () => {
+					? await prepareP3StatusAccess(slot, work, env, kube, p3Namespace, sequence.previousRun, sequence.initialWindow.check, () => {
 						assertMaterialsCurrent?.();
 						assertEvidenceCurrent();
 					}) : undefined;
@@ -817,8 +817,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				logsReady = true;
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();
-				persistPreviewMaterial(slot, prepared);
+				persistPreviewMaterial(slot, prepared, preparedAccess?.beforeWrite);
+				preparedAccess?.beforeWrite();
 				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent,
+					initialConfigurationSha256: sequence?.stage === "install" ? sequence.configuration : undefined, initialWindow: sequence?.initialWindow,
 					assertCandidateMaterialsCurrent: (claudePaseo || stdio) ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
 			}
 		}

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
+import { initialPreflightWindow } from "./preview-initial-evidence.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -34,6 +35,7 @@ type Input = {
 	kube: Client;
 	log?: number;
 	assertMaterialsCurrent?: () => void;
+	initialDeadline?: number;
 	assertCandidateCurrent?: () => void;
 	installedWithdrawalArchive?: string;
 	paseoStdioWriter?: { runId: string; attempt: string };
@@ -79,7 +81,7 @@ function verifyPreflightCaches(namespace: string, images: string[], documents: R
 	assert(images.every(image => groups.at(-1)!.some(group => group.length === 1 && group[0] === image)), invalid);
 }
 
-export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, sessionCompute }: {
+export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, initialDeadline, sessionCompute }: {
 	prepared: string[];
 	stage: string;
 	workspace: string;
@@ -88,6 +90,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	attempts: number;
 	check(): void;
 	assertMaterialsCurrent?: () => void;
+	initialDeadline?: number;
 	sessionCompute?: "eci" | "acs";
 }) {
 	const measurements: Measurement[] = [];
@@ -98,8 +101,10 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 			const directory = job.outputDirectory + "-r" + attempt;
 			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory }));
 			assertMaterialsCurrent?.();
+			const until = initialDeadline === undefined ? undefined : String(initialDeadline);
+			if (until !== undefined) initialPreflightWindow(job, until);
 			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run, "--preview-diagnostics"], {
-				cwd: workspace, env, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
+				cwd: workspace, env: { ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until }, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
 			});
 			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + (sessionCompute ? " session=" + sessionCompute : "") + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
 			if (result.status === 0) {
@@ -111,7 +116,10 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 				{ stage: "unknown", code: result.error?.code === "ETIMEDOUT" ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" };
 			if (log !== undefined) writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
 			// An interrupted runner or incomplete cleanup can leave owned objects. Do not start another mutation.
-			if (!(result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
+			// A lost submit response must not become a second turn in a new attempt.
+			const retryable = until === undefined || (["input-preparation", "pod-startup", "port-forward"].includes(diagnostic.stage) &&
+				diagnostic.code !== "UNKNOWN" && !lstatSync(join(directory, "submit-intent.json"), { throwIfNoEntry: false }));
+			if (!(retryable && result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
 				!result.stdout?.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
 				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", {
 					cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" },
@@ -121,7 +129,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	return measurements;
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
 	const { namespace, cluster } = lane;
@@ -313,7 +321,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			return measurePreparedPreviewJobs({
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
-				assertMaterialsCurrent, sessionCompute: compute?.session,
+				assertMaterialsCurrent, initialDeadline, sessionCompute: compute?.session,
 			});
 		} finally {
 			rmSync(grantFile, { force: true });

@@ -6,15 +6,16 @@ import { acsPodMetadataV1, observedComputeInstanceIdV1 } from "../../packages/pl
 // assembles the evidence file that deploy/ack/networkpolicy-enforcement.mjs checks.
 //
 // Cluster writes are limited to what the operator applies from `render` output and
-// the UID-checked `cleanup`; every other command only runs `kubectl get` or
+// UID-checked cleanup and initial p3 policy retirement. Other commands only run `kubectl get` or
 // `kubectl exec` into probe Pods. Run it only in an approved window, with the
 // reviewed plan, from a pinned checkout.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse, stringify } from "yaml";
+import { uidPattern } from "./networkpolicy-evidence.ts";
 import {
 	canonicalJsonValueV1,
 	networkPolicyEvidenceSha256V1,
@@ -321,7 +322,14 @@ export function probeNodePlanV1({
 }
 
 /** The full plan: run description plus every manifest file, keyed by relative path. */
-export function probePlanV1({
+export function probePlanV1(options) {
+	return buildProbePlan(options, false);
+}
+
+const autoCache = "k8s.aliyun.com/eci-auto-imc";
+const eci = entry => (entry.compute ?? "eci") === "eci";
+
+function buildProbePlan({
 	runId,
 	namespace,
 	config,
@@ -340,7 +348,7 @@ export function probePlanV1({
 	image,
 	pullSecret,
 	now = Date.now(),
-}) {
+}, initial) {
 	if (!runIdPattern.test(runId ?? "")) fail("RUN_ID_INVALID");
 	if (!imagePattern.test(image ?? "")) fail("PROBE_IMAGE_NOT_PINNED");
 	if (pullSecret !== undefined && !secretNamePattern.test(pullSecret))
@@ -384,11 +392,19 @@ export function probePlanV1({
 			}),
 		);
 	const files = {};
-	for (const plan of plans)
+	for (const plan of plans) {
+		// Only initialPlan, after the p3 App, package and admission checks.
+		// Set this on the Pod template, not the Deployment's own annotations.
+		if (initial && eci(plan.entry)) {
+			const { target, sourceWorker, sourceOther } = plan.objects;
+			for (const pod of [target.spec.template, sourceWorker, sourceOther])
+				pod.metadata.annotations = { ...pod.metadata.annotations, [autoCache]: "false" };
+		}
 		for (const [file, object] of Object.entries(plan.files))
 			files[`manifests/n${plan.entry.index}/${file}`] = stringify(object, {
 				aliasDuplicateObjects: false,
 			});
+	}
 	const platformSessionAdmissionSha256 = platformAdmissionDigest(platformSessionAdmission, atomicPeer);
 	return {
 		run: {
@@ -574,6 +590,48 @@ const getRequired = (kubectl, args) => {
 	return value;
 };
 
+function verifyInitialCache(metadata) {
+	const annotations = metadata?.annotations;
+	if (annotations?.[autoCache] !== "false" ||
+		Object.keys(annotations).some(key => /^k8s\.aliyun\.com\/(?:eci-)?(?:imc|image-cache)(?:-|$)/u.test(key)))
+		fail("PROBE_IMAGE_CACHE_UNPROVEN");
+}
+
+function verifyInitialPod(run, entry, pod) {
+	if (eci(entry)) verifyInitialCache(pod?.metadata);
+	if (!pod?.metadata?.uid || pod.metadata.namespace !== run.namespace || pod.metadata.deletionTimestamp ||
+		pod.metadata.labels?.[probeLabelKeysV1.run] !== run.runId ||
+		pod.spec?.containers?.length !== 1 || pod.spec.containers[0].name !== "probe" ||
+		pod.spec.containers[0].image !== run.initialNetwork.probeImage) fail("PROBE_POD_CHANGED");
+}
+
+function probeController(run, entry, pod, live) {
+	const replicaSet = live.replicaSets.find(
+		item => item.metadata?.uid === pod.metadata.ownerReferences?.[0]?.uid,
+	);
+	const deployment = live.deployments.find(item =>
+		item.metadata?.uid === replicaSet?.metadata?.ownerReferences?.[0]?.uid &&
+		item.metadata?.name === entry.names.target);
+	if (!deployment) fail("PROBE_CONTROLLER_MISSING");
+	if (run.initialNetwork) {
+		verifyInitialPod(run, entry, pod);
+		if (pod.metadata.ownerReferences[0].kind !== "ReplicaSet" ||
+			replicaSet.metadata.ownerReferences[0].kind !== "Deployment" ||
+			deployment.spec.template.spec.containers[0].image !== run.image) fail("PROBE_CONTROLLER_MISSING");
+		if (eci(entry)) {
+			const meta = deployment.metadata;
+			const template = deployment.spec.template.metadata;
+			if (!meta.uid || meta.namespace !== run.namespace || meta.deletionTimestamp ||
+				meta.labels?.[probeLabelKeysV1.run] !== run.runId ||
+				template?.labels?.[probeLabelKeysV1.run] !== run.runId ||
+				template.labels[probeLabelKeysV1.agent] !== entry.agentSelector.value)
+				fail("PROBE_CONTROLLER_MISSING");
+			verifyInitialCache(template);
+		}
+	}
+	return deployment;
+}
+
 function targetPod(kubectl, run, entry) {
 	const list = getRequired(kubectl, [
 		"pods",
@@ -582,6 +640,7 @@ function targetPod(kubectl, run, entry) {
 	]);
 	if (list.items?.length !== 1) fail("PROBE_TARGET_NOT_UNIQUE");
 	const pod = list.items[0];
+	if (run.initialNetwork) verifyInitialPod(run, entry, pod);
 	if (
 		pod.status?.phase !== "Running" ||
 		pod.spec?.nodeName !== entry.node.name ||
@@ -613,6 +672,8 @@ export async function recordProbeStepV1({
 	const previous = probeSteps[probeSteps.indexOf(step) - 1];
 	if (results.steps[step] || (previous && !results.steps[previous]))
 		fail("STEP_OUT_OF_ORDER");
+	if (run.initialNetwork && (step === "deny" || step === "recovery"))
+		requireRetirement(entry, results, step);
 
 	const pod = targetPod(kubectl, run, entry);
 	const snapshot = {
@@ -624,10 +685,29 @@ export async function recordProbeStepV1({
 	if ((snapshot.restartCount ?? 0) !== 0) fail("PROBE_TARGET_CHANGED");
 	if (!results.target) results.target = snapshot;
 	else if (results.target.uid !== snapshot.uid) fail("PROBE_TARGET_CHANGED");
-	for (const source of ["sourceWorker", "sourceOther"]) {
-		const live = getRequired(kubectl, ["pod", entry.names[source]]);
-		if (live.status?.phase !== "Running") fail("PROBE_SOURCE_NOT_READY");
-	}
+	const verifySources = (current) => {
+		if (run.initialNetwork && eci(entry)) {
+			// Use the same run-scoped lists and owner chain as assemble.
+			const select = kind => getRequired(kubectl, [kind, "-l", probeLabelKeysV1.run + "=" + run.runId]).items;
+			const deployment = probeController(run, entry, current, {
+				deployments: select("deployments"), replicaSets: select("replicasets"),
+			});
+			if (results.deploymentUid && results.deploymentUid !== deployment.metadata.uid) fail("PROBE_CONTROLLER_MISSING");
+			results.deploymentUid = deployment.metadata.uid;
+		}
+		for (const source of ["sourceWorker", "sourceOther"]) {
+			const live = getRequired(kubectl, ["pod", entry.names[source]]);
+			if (live.status?.phase !== "Running") fail("PROBE_SOURCE_NOT_READY");
+			if (run.initialNetwork) {
+				verifyInitialPod(run, entry, live);
+				if (live.metadata.ownerReferences?.length || live.metadata.name !== entry.names[source]) fail("PROBE_SOURCE_NOT_READY");
+				const key = source + "Uid";
+				if (results[key] && results[key] !== live.metadata.uid) fail("PROBE_SOURCE_CHANGED");
+				results[key] = live.metadata.uid;
+			}
+		}
+	};
+	verifySources(pod);
 
 	// Which policy objects must exist at this step.
 	const original = getOptional(kubectl, [
@@ -655,6 +735,7 @@ export async function recordProbeStepV1({
 	const sourcePodName = entry.names[source];
 	const verifyTarget = () => {
 		const after = targetPod(kubectl, run, entry);
+		if (run.initialNetwork && eci(entry)) verifySources(after);
 		const afterRestartCount = after.status.containerStatuses?.[0]?.restartCount;
 		if (after.metadata.uid !== snapshot.uid || (afterRestartCount ?? 0) !== 0)
 			fail("PROBE_TARGET_CHANGED");
@@ -765,20 +846,17 @@ export function buildEvidenceV1({
 			)
 				fail("PROBE_COMPUTE_MISMATCH");
 		}
-		const replicaSet = live.replicaSets.find(
-			(item) => item.metadata?.uid === pod.metadata.ownerReferences?.[0]?.uid,
-		);
-		const deployment = live.deployments.find(
-			(item) =>
-				item.metadata?.uid ===
-					replicaSet?.metadata?.ownerReferences?.[0]?.uid &&
-				item.metadata?.name === entry.names.target,
-		);
-		if (!deployment) fail("PROBE_CONTROLLER_MISSING");
+		const deployment = probeController(run, entry, pod, live);
+		if (run.initialNetwork && eci(entry) && deployment.metadata.uid !== results.deploymentUid)
+			fail("PROBE_CONTROLLER_MISSING");
 		const policy = live.policies.find(
 			(item) => item.metadata?.name === entry.names.original,
 		);
 		if (!policy) fail("PROBE_OBJECT_MISSING");
+		if (run.initialNetwork && (policy.metadata.uid !== results.steps.recovery.policyUid ||
+			new Set([results.steps.allow.policyUid, results.steps.deny.policyUid, policy.metadata.uid]).size !== 3 ||
+			!(results.steps.allow.at < results.steps.nonWorker.at && results.steps.nonWorker.at < results.steps.deny.at)))
+			fail("PROBE_POLICY_STATE_INVALID");
 		const instantiated = networkPolicySpecV1({
 			variant: entry.variant,
 			config,
@@ -797,6 +875,11 @@ export function buildEvidenceV1({
 				(candidate) => candidate.metadata?.name === name,
 			);
 			if (!item) fail("PROBE_OBJECT_MISSING");
+			if (run.initialNetwork) {
+				verifyInitialPod(run, entry, item);
+				const uid = name === entry.names.sourceWorker ? results.sourceWorkerUid : results.sourceOtherUid;
+				if (item.metadata.uid !== uid || item.metadata.ownerReferences?.length) fail("PROBE_SOURCE_CHANGED");
+			}
 			return { ...item.metadata.labels };
 		};
 		const step = (name) => ({
@@ -845,6 +928,7 @@ export function buildEvidenceV1({
 			name: live.namespace.name,
 			uid: live.namespace.uid,
 			...(run.platformAgentAdmissionSha256 && { platformAgentAdmissionSha256: run.platformAgentAdmissionSha256 }),
+			...(run.initialNetwork && { initialNetwork: run.initialNetwork }),
 		},
 		enforcer: {
 			runtime: probedRuntime(probes),
@@ -880,16 +964,16 @@ export function buildEvidenceV1({
 // ---------------------------------------------------------------------------
 
 function makeKubectl(namespace) {
-	return (args) =>
+	return (args, input) =>
 		execFileSync(
 			process.env.KUBECTL_BIN ?? "kubectl",
 			["--request-timeout=30s", "--namespace", namespace, ...args],
 			{
 				encoding: "utf8",
-				// Foreground deletion of an ECI Pod can take minutes; `cleanup` is safe to re-run.
+				input,
 				timeout: args[0] === "delete" ? 300_000 : 60_000,
 				maxBuffer: 64 * 1024 * 1024,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 			},
 		);
 }
@@ -925,7 +1009,13 @@ function checksAgentAdmission(namespace) {
 	return verifyAgentAdmissionSlot(namespace, process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION) === "p3";
 }
 
-async function inputs(namespace, kubectl, command) {
+async function inputs(namespace, kubectl, command, readChart) {
+	if (process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
+		try {
+			const { initialProbeInputs } = await import("./preview-initial-network.ts");
+			return initialProbeInputs(process.env, kubectl, readChart);
+		} catch { fail("PREVIEW_INITIAL_NETWORK_INVALID"); }
+	}
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
 	if (!rendered) fail("RENDERED_MANIFEST_REQUIRED");
 	let renderedManifest;
@@ -967,36 +1057,83 @@ async function inputs(namespace, kubectl, command) {
 
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 
-export async function main(argv) {
+function initialPlan(prepared, settings) {
+	const { observed, initialNetwork, config, renderedManifest, workerNetworkSha256,
+		platformSessionAdmission, platformAgentAdmissionSha256 } = prepared;
+	const plan = buildProbePlan({ ...settings, ...observed, config, renderedManifest,
+		platformSessionAdmission, platformAgentAdmissionSha256, namespace: observed.namespace.name,
+		image: initialNetwork.probeImage, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined }, true);
+	plan.run.workerNetworkSha256 = workerNetworkSha256;
+	plan.run.initialNetwork = initialNetwork;
+	plan.run.initialTarget = { namespace: observed.namespace, clusterUid: observed.kubeSystemNamespaceUid };
+	return plan;
+}
+
+function verifyInitialPlan(prepared, dir, run) {
+	if (!prepared.initialNetwork && !run.initialNetwork) return;
+	if (!prepared.initialNetwork || !run.initialNetwork) fail("INPUTS_CHANGED_SINCE_RENDER");
+	const expected = initialPlan(prepared, { runId: run.runId, variant: run.variant, port: run.port, now: Date.parse(run.createdAt) });
+	if (!same(expected.run, run) || Object.entries(expected.files).some(([path, bytes]) =>
+		readFileSync(join(dir, path), "utf8") !== bytes)) fail("INPUTS_CHANGED_SINCE_RENDER");
+}
+
+async function sealInitialPackage(prepared, dir, run, argv) {
+	// Production and historical probe archives do not include the p3 publisher.
+	const { initialEvidenceFile, verifyInitialEvidence } = await import("./preview-initial-evidence.ts");
+	const { parsePreviewConfigurationPackage, previewConfigurationPackageBinding } = await import("./preview-configuration-package.ts");
+	const cleanup = readJson(join(dir, "cleanup-receipt.json"), "CLEANUP_NOT_COMPLETE");
+	const bytes = readFileSync(join(dir, "evidence.json"));
+	const evidenceSha256 = sha256(bytes);
+	if (!run.initialNetwork || cleanup.status !== "cleaned" || cleanup.runId !== run.runId ||
+		evidenceSha256 !== option(argv, "evidence-sha256") || cleanup.evidenceSha256 !== evidenceSha256)
+		fail("CLEANUP_NOT_COMPLETE");
+	// An empty list after an interruption does not prove deletion of the
+	// measured objects. Seal only the original receipts for all four per node.
+	const targets = initialCleanupTargets(dir, run);
+	if (!Array.isArray(cleanup.deleted) || cleanup.deleted.length !== run.nodes.length * 4)
+		fail("CLEANUP_NOT_COMPLETE");
+	for (const { kind, name, uid, status, resourceVersion } of cleanup.deleted) {
+		const key = kind + "/" + name;
+		if (status !== "absent" || !resourceVersion || !uidPattern.test(uid) || targets.get(key)?.uid !== uid)
+			fail("CLEANUP_NOT_COMPLETE");
+		targets.delete(key);
+	}
+	if (targets.size) fail("CLEANUP_NOT_COMPLETE");
+	const value = parsePreviewConfigurationPackage({ ...prepared.value,
+		files: { ...prepared.value.files, [initialEvidenceFile]: bytes.toString("base64") } });
+	const evidence = verifyInitialEvidence(value, run.initialNetwork.applicationSha, run.initialNetwork.executorSha);
+	if (!same(evidence.namespace.initialNetwork, run.initialNetwork)) fail("INPUTS_CHANGED_SINCE_RENDER");
+	const summary = validateNetworkPolicyEnforcementV1({ ...prepared, evidence, deploymentConfig: prepared.config });
+	const output = option(argv, "out");
+	if (!output || dirname(output) !== dirname(process.env.ACK_P3_INITIAL_PACKAGE)) fail("OUTPUT_INVALID");
+	writeFileSync(output, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+	return { status: "sealed", packageSha256: previewConfigurationPackageBinding(value).packageSha256,
+		evidenceSha256, fieldAcceptanceSigned: summary.fieldAcceptanceSigned };
+}
+
+export async function main(argv, io = {}) {
 	const [command] = argv;
 	const namespace = process.env.ACK_NAMESPACE ?? "agent-infra";
 	if (!option(argv, "dir")) fail("DIR_REQUIRED");
 	const dir = resolve(option(argv, "dir"));
-	const kubectl = makeKubectl(namespace);
+	const kubectl = io.kubectl ?? makeKubectl(namespace);
+	if (process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
+		const stat = lstatSync(dir);
+		if (!stat.isDirectory() || realpathSync(dir) !== dir || stat.uid !== process.getuid() || (stat.mode & 0o077) ||
+			(command === "render" && readdirSync(dir).length))
+			fail("DIR_INVALID");
+	}
 	if (command === "render") {
 		if (existsSync(join(dir, "run.json"))) fail("RUN_EXISTS");
-		const { config, workerConfigurationSha256, renderedManifest, platformSessionAdmission, platformAgentAdmissionSha256, atomicPeer } =
-			await inputs(namespace, kubectl, command);
-		const observed = collectNetworkPolicyObservedV1(namespace, kubectl, renderedWorkloadPlacementV1(renderedManifest, namespace, platformSessionAdmission), false, atomicPeer);
-		const nodes = observed.nodes;
-		const plan = probePlanV1({
-			runId: option(argv, "run-id"),
-			namespace,
-			config,
-			workerConfigurationSha256,
-			renderedManifest,
-			platformSessionAdmission,
-			platformAgentAdmissionSha256,
-			atomicPeer,
-			nodes,
-			controllers: observed.controllers,
-			workers: observed.workers,
-			sessions: observed.sessions,
-			liveAdmission: observed.liveAdmission,
-			variant: option(argv, "variant") ?? "internal-only",
+		const prepared = await inputs(namespace, kubectl, command, io.readChart);
+		const settings = {
+			runId: option(argv, "run-id"), variant: option(argv, "variant") ?? "internal-only",
 			port: Number(option(argv, "port") ?? 18080),
-			image: process.env.NP_PROBE_IMAGE,
-			pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined,
+		};
+		const plan = prepared.initialNetwork ? initialPlan(prepared, settings) : probePlanV1({
+			...prepared, ...settings, ...collectNetworkPolicyObservedV1(namespace, kubectl,
+				renderedWorkloadPlacementV1(prepared.renderedManifest, namespace, prepared.platformSessionAdmission), false, prepared.atomicPeer),
+			namespace, image: process.env.NP_PROBE_IMAGE, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined,
 		});
 		for (const [file, content] of Object.entries(plan.files)) {
 			mkdirSync(dirname(join(dir, file)), { recursive: true });
@@ -1013,10 +1150,18 @@ export async function main(argv) {
 			files: Object.keys(plan.files).length,
 		};
 	}
+	if (command === "retire-policy") {
+		const run = loadRun(dir, namespace);
+		if (!run.initialNetwork || !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
+		verifyInitialPlan(await inputs(namespace, kubectl, command, io.readChart), dir, run);
+		const { p3Deadline } = await import("./preview-p3-sequence.ts");
+		return retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), option(argv, "step"), p3Deadline);
+	}
 	if (command === "probe") {
-		if (checksAgentAdmission(namespace)) {
+		if (checksAgentAdmission(namespace) || process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 			const run = loadRun(dir, namespace);
-			const current = await inputs(namespace, kubectl, command);
+			const current = await inputs(namespace, kubectl, command, io.readChart);
+			verifyInitialPlan(current, dir, run);
 			if (run.platformAgentAdmissionSha256 !== current.platformAgentAdmissionSha256 ||
 				run.renderedManifestSha256 !== sha256(current.renderedManifest)) fail("INPUTS_CHANGED_SINCE_RENDER");
 		}
@@ -1027,9 +1172,9 @@ export async function main(argv) {
 			index,
 			step,
 			kubectl,
-			exec: makeExec(namespace),
+			exec: io.exec ?? makeExec(namespace),
 			namespace,
-			sleep: delay,
+			sleep: io.sleep ?? delay,
 			settleMs: option(argv, "settle-seconds")
 				? Number(option(argv, "settle-seconds")) * 1000
 				: undefined,
@@ -1043,8 +1188,12 @@ export async function main(argv) {
 			samples: result.samples.length,
 		};
 	}
-	if (command === "assemble") {
-		const prepared = await inputs(namespace, kubectl, command);
+	if (command === "assemble" || command === "seal") {
+		if (command === "seal" && !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
+		const prepared = await inputs(namespace, kubectl, command, io.readChart);
+		const run = loadRun(dir, namespace);
+		verifyInitialPlan(prepared, dir, run);
+		if (command === "seal") return sealInitialPackage(prepared, dir, run, argv);
 		const { evidence, summary } = collectValidatedEvidence({
 			dir,
 			kubectl,
@@ -1132,6 +1281,10 @@ function collectValidatedEvidence({
 	const resultsByIndex = new Map(
 		run.nodes.map((entry) => [entry.index, loadResults(dir, entry.index)]),
 	);
+	if (run.initialNetwork) for (const entry of run.nodes) {
+		const results = resultsByIndex.get(entry.index);
+		for (const step of ["deny", "recovery"]) requireRetirement(entry, results, step);
+	}
 	const evidence = buildEvidenceV1({
 		run,
 		resultsByIndex,
@@ -1172,6 +1325,114 @@ function writeAssembledEvidence(dir, evidence, summary) {
 	};
 }
 
+// The initial p3 probe has two generations of the allow policy. Only the
+// confirmed retirement of deny permits a second object under that name.
+const initialResources = {
+	deployment: ["Deployment", "/apis/apps/v1", "deployments"],
+	networkpolicy: ["NetworkPolicy", "/apis/networking.k8s.io/v1", "networkpolicies"],
+	pod: ["Pod", "/api/v1", "pods"],
+};
+
+function requireRetirement(entry, results, step) {
+	const prior = step === "deny" ? "nonWorker" : "deny";
+	const name = step === "deny" ? entry.names.original : entry.names.deny;
+	const receipt = results.retired?.[step];
+	if (receipt?.status !== "absent" || receipt.name !== name || !uidPattern.test(receipt.uid) ||
+		receipt.uid !== results.steps[prior]?.policyUid) fail("PROBE_POLICY_RETIREMENT_UNCONFIRMED");
+}
+
+function initialObject(kubectl, kind, name) {
+	// Only a successful, empty --ignore-not-found response proves absence.
+	const raw = kubectl(["get", kind, name, "--ignore-not-found", "-o", "json"]);
+	if (raw === "") return;
+	const object = JSON.parse(raw);
+	if (!object?.metadata?.uid) fail("READ_FAILED");
+	return object;
+}
+
+function deleteInitialObject(dir, run, kubectl, kind, name, uid, recovered, transition) {
+	const [expectedKind, base, plural] = initialResources[kind];
+	const object = initialObject(kubectl, kind, name);
+	const meta = object?.metadata;
+	if (!uidPattern.test(uid) || meta?.uid !== uid) fail("CLEANUP_UID_CHANGED");
+	if (object.kind !== expectedKind || meta.namespace !== run.namespace || meta.name !== name ||
+		meta.labels?.[probeLabelKeysV1.run] !== run.runId || meta.ownerReferences?.length ||
+		meta.deletionTimestamp || typeof meta.resourceVersion !== "string" || !meta.resourceVersion)
+		fail("CLEANUP_UNEXPECTED_OBJECT");
+	if (transition && !policySpecsMatch(object.spec, transition.spec)) fail("PROBE_POLICY_READBACK_MISMATCH");
+	const preconditions = { uid, resourceVersion: meta.resourceVersion };
+	const path = base + "/namespaces/" + run.namespace + "/" + plural + "/" + name;
+	const body = JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", propagationPolicy: "Foreground", preconditions });
+	// Share the one-shot intent across a switch and interrupted cleanup. Never
+	// retry a lost reply, including after process death or a same-name replacement.
+	const intent = join(dir, "delete-" + name + (recovered ? "-recovered" : "") + ".json");
+	try {
+		writeFileSync(intent, JSON.stringify({ path, preconditions }), { mode: 0o600, flag: "wx" });
+	} catch { fail("PROBE_DELETE_UNCONFIRMED"); }
+	if (transition && Date.now() >= transition.deadline) {
+		// No request was issued. Leave the object eligible for ordinary cleanup.
+		unlinkSync(intent);
+		fail("PREVIEW_INITIAL_NETWORK_INVALID");
+	}
+	let acknowledged = false;
+	try {
+		const reply = JSON.parse(kubectl(["delete", "--raw", path, "-f", "-"], body));
+		acknowledged = reply.kind === "Status"
+			? reply.status === "Success" && (!reply.details?.uid || reply.details.uid === uid) &&
+				(!reply.details?.name || reply.details.name === name)
+			: reply.kind === expectedKind && reply.metadata?.uid === uid && reply.metadata.name === name &&
+				reply.metadata.namespace === run.namespace;
+	} catch { /* Still read back the original name. Never repeat the request. */ }
+	const end = performance.now() + 240_000;
+	const delay = new Int32Array(new SharedArrayBuffer(4));
+	for (;;) {
+		const live = initialObject(kubectl, kind, name);
+		if (live && live.metadata.uid !== uid) fail("CLEANUP_UID_CHANGED");
+		if (!acknowledged || performance.now() >= end) fail("PROBE_DELETE_UNCONFIRMED");
+		if (!live) return { status: "absent", kind, name, ...preconditions };
+		Atomics.wait(delay, 0, 0, 1000);
+	}
+}
+
+function retireInitialPolicy(dir, run, kubectl, index, step, deadline) {
+	const entry = run.nodes.find(node => node.index === index);
+	if (!entry || !["deny", "recovery"].includes(step)) fail("STEP_INVALID");
+	const results = loadResults(dir, index);
+	const original = step === "deny";
+	const uid = results.steps[original ? "nonWorker" : "deny"]?.policyUid;
+	if (!uid || results.failed || results.steps[step] || results.retired?.[step] ||
+		(original && uid !== results.steps.allow?.policyUid)) fail("STEP_OUT_OF_ORDER");
+	if (!original) requireRetirement(entry, results, "deny");
+	const name = original ? entry.names.original : entry.names.deny;
+	if (initialObject(kubectl, "networkpolicy", original ? entry.names.deny : entry.names.original))
+		fail("PROBE_POLICY_STATE_INVALID");
+	const spec = readManifestSpec(dir, index, original ? "policy-original.yaml" : "policy-deny.yaml");
+	const receipt = deleteInitialObject(dir, run, kubectl, "networkpolicy", name, uid, false, { spec, deadline });
+	results.retired ??= {};
+	results.retired[step] = receipt;
+	writeJson(resultsFile(dir, index), results);
+	return receipt;
+}
+
+function initialCleanupTargets(dir, run) {
+	const targets = new Map();
+	for (const entry of run.nodes) {
+		if (!Number.isSafeInteger(entry.index) || entry.index < 0 || !same(entry.names, names(run.runId, entry.index)))
+			fail("RUN_FILE_INVALID");
+		const { deploymentUid, sourceWorkerUid, sourceOtherUid, steps, retired } = loadResults(dir, entry.index);
+		const add = (kind, name, uid, recovered = false) => targets.set(kind + "/" + name, { uid, recovered });
+		add("deployment", entry.names.target, deploymentUid);
+		add("pod", entry.names.sourceWorker, sourceWorkerUid);
+		add("pod", entry.names.sourceOther, sourceOtherUid);
+		if (retired?.recovery || steps.recovery) add("networkpolicy", entry.names.original, steps.recovery?.policyUid, true);
+		else {
+			if (!retired?.deny) add("networkpolicy", entry.names.original, steps.allow?.policyUid);
+			add("networkpolicy", entry.names.deny, steps.deny?.policyUid);
+		}
+	}
+	return targets;
+}
+
 /**
  * Deletes exactly the objects this run created: top-level probe objects carrying the
  * run label, whose names are in `run.json`. A live object with the label but an
@@ -1180,6 +1441,16 @@ function writeAssembledEvidence(dir, evidence, summary) {
  */
 export function cleanup({ dir, kubectl, namespace }) {
 	const run = loadRun(dir, namespace);
+	let targets;
+	if (run.initialNetwork || run.initialTarget || (namespace === "agent-infra-preview-p3" && process.env.ACK_P3_INITIAL_PACKAGE !== undefined)) {
+		const ns = getRequired(kubectl, ["namespace", namespace]).metadata;
+		const system = getRequired(kubectl, ["namespace", "kube-system"]).metadata;
+		if (!run.initialNetwork || namespace !== "agent-infra-preview-p3" || run.initialTarget?.namespace?.name !== namespace ||
+			!uidPattern.test(ns.uid) || !uidPattern.test(system.uid) ||
+			run.initialTarget.clusterUid !== system.uid || run.initialTarget.namespace.uid !== ns.uid)
+			fail("RUN_NAMESPACE_MISMATCH");
+		targets = initialCleanupTargets(dir, run);
+	}
 	const expected = new Set(
 		run.nodes.flatMap((entry) => Object.values(entry.names)),
 	);
@@ -1192,10 +1463,21 @@ export function cleanup({ dir, kubectl, namespace }) {
 			.filter((item) => !item.metadata?.ownerReferences?.length)
 			.map((item) => ["pod", item]),
 	];
-	for (const [, item] of owned)
+	for (const [kind, item] of owned) {
 		if (!expected.has(item.metadata.name)) fail("CLEANUP_UNEXPECTED_OBJECT");
+		if (targets) {
+			const target = targets.get(kind + "/" + item.metadata.name);
+			if (!target) fail("CLEANUP_UNEXPECTED_OBJECT");
+			if (target.uid && target.uid !== item.metadata.uid) fail("CLEANUP_UID_CHANGED");
+		}
+	}
 	const deleted = [];
 	for (const [kind, item] of owned) {
+		if (targets) {
+			const { name, uid } = item.metadata;
+			deleted.push(deleteInitialObject(dir, run, kubectl, kind, name, uid, targets.get(kind + "/" + name).recovered));
+			continue;
+		}
 		const current = getOptional(kubectl, [kind, item.metadata.name]);
 		if (current === null) continue;
 		if (current.metadata.uid !== item.metadata.uid) fail("CLEANUP_UID_CHANGED");
@@ -1211,7 +1493,17 @@ export function cleanup({ dir, kubectl, namespace }) {
 	}
 	for (const kind of ["deployments", "replicasets", "pods", "networkpolicies"])
 		if (list(kind).length > 0) fail("CLEANUP_NOT_COMPLETE");
+	// A replacement or a label change can disappear from the run selector.
+	// Check exact names, including after a previous interrupted invocation.
+	if (targets) for (const key of targets.keys()) {
+		const [kind, name] = key.split("/");
+		if (initialObject(kubectl, kind, name)) fail("CLEANUP_NOT_COMPLETE");
+	}
 	const receipt = { status: "cleaned", runId: run.runId, deleted };
+	if (targets && !deleted.length && existsSync(join(dir, "cleanup-receipt.json")))
+		return readJson(join(dir, "cleanup-receipt.json"), "CLEANUP_NOT_COMPLETE");
+	if (run.initialNetwork && existsSync(join(dir, "evidence.json")))
+		receipt.evidenceSha256 = sha256(readFileSync(join(dir, "evidence.json")));
 	writeJson(join(dir, "cleanup-receipt.json"), receipt);
 	return receipt;
 }

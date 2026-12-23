@@ -20,6 +20,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
+import {
+	p3Application,
+	p3Deadline,
+} from "../deploy/ack/preview-p3-sequence.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import {
@@ -2513,6 +2517,7 @@ const terminalDiagnostics = {
 	"ready-terminal-model-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
 	"ready-terminal-reply": "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
 	"ready-terminal-read": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
+	"ready-terminal-p3-after-submit": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
 	"ready-terminal-replay": "TEMPLATE_RUNTIME_REPLAY_INVALID",
 	"ready-terminal-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
@@ -2525,6 +2530,7 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-p3-before-submit",
 	"ready-forward-after-submit",
 	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
@@ -2560,6 +2566,9 @@ for (const scenario of [
 			mode: 0o600,
 		});
 		const output = join(directory, "output");
+		const beforeSubmit = scenario === "ready-p3-before-submit";
+		const afterSubmit = scenario === "ready-terminal-p3-after-submit";
+		const initial = beforeSubmit || afterSubmit;
 		const sdk = scenario.startsWith("ready-terminal-sdk-");
 		const nativeDiagnostic = Object.hasOwn(
 			nativeModelDiagnosticScenarios,
@@ -2569,6 +2578,10 @@ for (const scenario of [
 		const forwardSocket = join(directory, "forward.sock");
 		const job = {
 			...baseJob,
+			...(initial && {
+				namespace: "agent-infra-preview-p3",
+				sourceCommit: p3Application,
+			}),
 			...(sdk && {
 				templateId: "pi",
 				driver: "pi",
@@ -2692,14 +2705,14 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
  const runtime=require('node:http').createServer((req,res)=>{
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   // Round up the fixture Host clock: HTTP Date truncates milliseconds, but the signed grant does not.
-  if(nativeDiagnostic && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
+  if((nativeDiagnostic || ${initial}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
   if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
   if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
@@ -2751,7 +2764,7 @@ if(args.includes('port-forward')){
      res.end(JSON.stringify({schemaVersion:4,hostSessionRef,operationId,result:{outcome:'accepted',status}}));
      return;
     }
-    if(scenario==='ready-terminal-read'){
+    if(scenario==='ready-terminal-read'||scenario==='ready-terminal-p3-after-submit'){
      res.statusCode=503;
      res.end(JSON.stringify({code: secret}));
      return;
@@ -2816,6 +2829,7 @@ if(args.includes('port-forward')){
 		if (
 			occupied ||
 			interrupted ||
+			initial ||
 			Object.hasOwn(terminalDiagnostics, scenario) ||
 			[
 				"ready-continues",
@@ -2865,6 +2879,7 @@ if(args.includes('port-forward')){
 			});
 		}
 		const previewFailures = {
+			"ready-p3-before-submit": ["runtime-submit", "UNKNOWN"],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -2891,6 +2906,27 @@ if(args.includes('port-forward')){
 		const exhaustBudget =
 			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
+		if (initial) {
+			// Expire at the durable intent, or on receipt of the original submit.
+			const boundary = beforeSubmit
+				? join(output, "submit-intent.json")
+				: join(directory, "received");
+			await writeFile(
+				preload,
+				`
+import fs from "node:fs";
+Date.now=()=>fs.existsSync(${JSON.stringify(boundary)}) ? ${p3Deadline} : ${p3Deadline - 1000};
+if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner.mts")){
+ const request=globalThis.fetch;
+ globalThis.fetch=async (url,init)=>{
+  const response=await request(url,init);
+  if(url.pathname==="/internal/runtime/v4/turns")fs.writeFileSync(${JSON.stringify(boundary)},"received");
+  return response;
+ };
+}
+`,
+			);
+		}
 		if (exhaustBudget)
 			await writeFile(
 				preload,
@@ -2949,7 +2985,10 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					...(port === undefined
 						? {}
 						: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
-					...(controlledRunner || exhaustBudget
+					...(initial && {
+						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
+					}),
+					...(controlledRunner || exhaustBudget || initial
 						? { NODE_OPTIONS: `--import=${preload}` }
 						: {}),
 				},
@@ -3093,7 +3132,22 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				if (args[0] === "GET" || args[0] === "POST") return [args[0]];
 				return [];
 			});
-			if (scenario === "ready-continues") {
+			if (initial) {
+				await stat(join(output, "submit-intent.json"));
+				const posts = calls
+					.filter(([method]) => method === "POST")
+					.map(([, route]) => route);
+				assert.deepEqual(
+					posts,
+					beforeSubmit
+						? []
+						: [
+								"/internal/runtime/v4/turns",
+								"/internal/runtime/v4/events/read",
+							],
+				);
+				if (afterSubmit) await stat(join(directory, "received"));
+			} else if (scenario === "ready-continues") {
 				assert.deepEqual(ordered.slice(0, 8), [
 					"hash",
 					"hash",
@@ -4410,8 +4464,10 @@ for (const scenario of [
 	"foreign-pvc-cleanup",
 	"foreign-secret-cleanup",
 	"private-file-cleanup",
+	"p3-expiry-after-secret",
 ])
 	test(`executor CLI creates and safely cleans owned resources: ${scenario}`, async (t) => {
+		const initial = scenario === "p3-expiry-after-secret";
 		const directory = await mkdtemp(join(tmpdir(), "ack-executor-ready-"));
 		t.after(() => rm(directory, { recursive: true, force: true }));
 		const bin = join(directory, "bin");
@@ -4440,6 +4496,11 @@ for (const scenario of [
 			file,
 			JSON.stringify({
 				...executorJob,
+				...(initial && {
+					namespace: "agent-infra-preview-p3",
+					sourceCommit: p3Application,
+					worktree: join(import.meta.dirname, ".."),
+				}),
 				...(scenario === "ready-failed"
 					? { podReadyTimeoutSeconds: 2_700 }
 					: {}),
@@ -4472,6 +4533,14 @@ process.exit(5);
 			{ mode: 0o700 },
 		);
 		const nodeArgs = [];
+		if (initial) {
+			const clock = join(directory, "clock.cjs");
+			await writeFile(
+				clock,
+				`const fs=require("node:fs"); Date.now=()=>fs.existsSync(${JSON.stringify(state)})?${p3Deadline}:${p3Deadline - 1};`,
+			);
+			nodeArgs.push("--require", clock);
+		}
 		if (scenario === "private-file-cleanup") {
 			const fault = join(directory, "fail-private-cleanup.cjs");
 			await writeFile(
@@ -4491,16 +4560,54 @@ require("node:module").syncBuiltinESMExports();
 			);
 			nodeArgs.push("--require", fault);
 		}
-		const result = spawnSync(process.execPath, [...nodeArgs, script, file], {
-			encoding: "utf8",
-			timeout: 15000,
-			env: {
-				...process.env,
-				TMPDIR: directory,
-				PATH: `${bin}:${process.env.PATH}`,
+		const result = spawnSync(
+			process.execPath,
+			[
+				...nodeArgs,
+				script,
+				file,
+				...(initial ? ["--preview-diagnostics"] : []),
+			],
+			{
+				encoding: "utf8",
+				timeout: 15000,
+				env: {
+					...process.env,
+					...(initial && {
+						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
+					}),
+					TMPDIR: directory,
+					PATH: `${bin}:${process.env.PATH}`,
+				},
 			},
-		});
+		);
 		assert.equal(result.status, 1);
+		if (initial) {
+			const calls = (await readFile(log, "utf8"))
+				.trim()
+				.split("\n")
+				.map(JSON.parse);
+			assert.deepEqual(Object.keys(JSON.parse(await readFile(state, "utf8"))), [
+				"Secret",
+			]);
+			assert.deepEqual(
+				calls.filter((entry) => entry.deleteUid),
+				[{ deleteUid: "Secret-owned-uid" }],
+			);
+			assert.equal(
+				calls.some(
+					(args) => Array.isArray(args) && args.includes("port-forward"),
+				),
+				false,
+			);
+			assert.equal(
+				(await readdir(directory)).some((name) =>
+					name.startsWith("ack-template-private-"),
+				),
+				false,
+			);
+			return;
+		}
 		assert.match(
 			result.stderr,
 			scenario === "ready-failed"

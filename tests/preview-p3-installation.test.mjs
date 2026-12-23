@@ -1,17 +1,12 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { before, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { readPreviewCandidateWithdrawalAdoption } from "../deploy/ack/preview-candidate-adoption.ts";
@@ -22,6 +17,7 @@ import {
 	previewConfigurationPackageBinding,
 	previewConfigurationVersionPath,
 } from "../deploy/ack/preview-configuration-package.ts";
+import { initialEvidenceFile } from "../deploy/ack/preview-initial-evidence.ts";
 import {
 	installationObjects,
 	writer,
@@ -31,7 +27,6 @@ import {
 	p3Deadline,
 	p3Application as source,
 } from "../deploy/ack/preview-p3-sequence.ts";
-import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 import { approvedBytes } from "./support/p3-preview-release.mjs";
 
 const namespace = "agent-infra-preview-p3";
@@ -91,11 +86,17 @@ export function checkoutSource(_sha, dir) {
 	);
 }
 
+const certificateRestores = new Map();
+export function runPreviewCertificate([action], env, beforeCreate) {
+	if (action === "restore")
+		certificateRestores.get(env.GITHUB_EVENT_PATH)?.(beforeCreate);
+}
+
 const mocks = {
 	"./source-checkout.ts": `export {checkoutSource} from "${import.meta.url}"`,
 	"./preview-platform-access.ts":
 		"export const verifyPreviewPlatformAccess=()=>true;",
-	"./preview-certificate.ts": "export const runPreviewCertificate=()=>{};",
+	"./preview-certificate.ts": `export {runPreviewCertificate} from "${import.meta.url}"`,
 };
 let deployPreview;
 let previewAppSourceIo;
@@ -116,19 +117,12 @@ before(async () => {
 	}
 });
 
-async function fixture(t) {
+const packages = new Map();
+async function fixture(t, earlier = "outer") {
+	let sealed = packages.get(earlier);
 	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 3600000 });
 	const root = mkdtempSync(join(tmpdir(), "p3-install-"));
 	t.after(() => rmSync(root, { force: true, recursive: true }));
-	await writeNetworkPolicyEvidence(root, {
-		namespace,
-		namespaceUid: uid,
-		kubeSystemNamespaceUid: clusterUid,
-	});
-	const evidence = JSON.parse(
-		readFileSync(join(root, "networkpolicy-evidence.json")),
-	);
-	evidence.namespace.platformAgentAdmissionSha256 = sha("synthetic");
 	const env = {
 		GITHUB_REPOSITORY: repository,
 		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy-preview.yml@refs/heads/main`,
@@ -191,7 +185,7 @@ async function fixture(t) {
 		version: clusterUid,
 	};
 	const materials = { "material/relay-key": "text" };
-	const files = {
+	const inputs = {
 		"values-p3.yaml": "{}",
 		"values-generic-chart-p3.yaml": "{}",
 		"environments/p3/lane.json": {
@@ -201,8 +195,8 @@ async function fixture(t) {
 			cluster: { kubeSystemUid: clusterUid },
 			productionHosts: [],
 			images: {
-				pullPrefix: "fixture",
-				releasePullPrefix: "fixture/preview/p3",
+				pullPrefix: "registry.example/project/agent-infra",
+				releasePullPrefix: "registry.example/project/agent-infra/preview/p3",
 			},
 		},
 		"environments/p3/certificate.json": {
@@ -229,8 +223,55 @@ async function fixture(t) {
 			installationId,
 			namespaceUid: uid,
 		},
-		".secrets/p3/evidence.json": evidence,
 	};
+	// Measure once before the first writer's clock, then isolate every case's
+	// mutable fields. Never refresh the evidence when a test changes an input.
+	if (!sealed) {
+		const { measureInitialPackage } = await import(
+			"./support/p3-initial-network.mjs"
+		);
+		const now = Date.now();
+		t.mock.timers.setTime(now - 60_000);
+		const { complete } = await measureInitialPackage(
+			t,
+			root,
+			env,
+			{
+				...profile,
+				sourceSha: env.PREVIEW_PRIVATE_SHA,
+				files: data(inputs),
+			},
+			metadata.annotations[key + "p3-created-attempt"],
+			{ validHours: earlier === "evidence" ? 0.5 : undefined },
+		);
+		t.mock.timers.setTime(now);
+		packages.set(earlier, complete);
+		sealed = complete;
+	}
+	const files = Object.fromEntries(
+		Object.entries(sealed.files).map(([path, bytes]) => {
+			const text = Buffer.from(bytes, "base64").toString();
+			return [
+				path,
+				path === initialEvidenceFile ||
+				path === "environments/p3/deploy-access.yaml"
+					? JSON.parse(text)
+					: text,
+			];
+		}),
+	);
+	const original = structuredClone(files);
+	// Preserve the sealed archive even in negative cases. Only the delivered
+	// inputs explicitly mutated by the scenario differ from its exact bytes.
+	const delivered = () =>
+		Object.fromEntries(
+			Object.entries(files).map(([path, value]) => [
+				path,
+				isDeepStrictEqual(original[path], value)
+					? sealed.files[path]
+					: encode(value),
+			]),
+		);
 	const objects = installationObjects(profile, {});
 	const rules = (name) =>
 		objects.find((o) => o.kind === "ClusterRole" && o.metadata.name === name)
@@ -256,7 +297,16 @@ async function fixture(t) {
 	const allowed = () =>
 		permits(`${namespace}-bootstrap`, "secrets", "get", markerName) ||
 		(state.bound && permits(deployer, "secrets", "get", markerName));
+	certificateRestores.set(env.GITHUB_EVENT_PATH, (check) =>
+		state.restore?.(check),
+	);
+	t.after(() => certificateRestores.delete(env.GITHUB_EVENT_PATH));
 	function kube(args, stdin) {
+		const result = respond(args, stdin);
+		state.afterRequest?.(args);
+		return result;
+	}
+	function respond(args, stdin) {
 		const start = args.findIndex((a) =>
 			["get", "auth", "create", "apply", "patch", "fixture-helm"].includes(a),
 		);
@@ -281,18 +331,13 @@ async function fixture(t) {
 				resourceVersion: "12",
 			};
 			if (name === "p3-deploy-input") {
-				const config = {
-					...profile,
-					sourceSha: env.PREVIEW_PRIVATE_SHA,
-					files: data(files),
-				};
-				const binding = previewConfigurationPackageBinding(config);
+				const binding = previewConfigurationPackageBinding(sealed);
 				const packed = gzipSync(
 					JSON.stringify({
-						...config.files,
+						...delivered(),
 						[previewConfigurationVersionPath]: encode(binding),
 						[previewConfigurationArchivePath]:
-							configurationArchiveBytes(config).toString("base64"),
+							configurationArchiveBytes(sealed).toString("base64"),
 					}),
 				);
 				return JSON.stringify({
@@ -937,6 +982,243 @@ for (const claude of [false, true]) {
 			assert.deepEqual(
 				f.events,
 				claude ? ["marker"] : ["marker", "marker", "marker", "coordinator"],
+			);
+		},
+	);
+}
+
+// All boundaries below use deployPreview, including its real access decision,
+// both withdrawal readers, namespace fences and protected material readback.
+for (const earlier of ["outer", "evidence"]) {
+	test(
+		"initial Apply uses the earlier " +
+			earlier +
+			" deadline throughout bootstrap",
+		async (t) => {
+			const writes = [
+				"bind",
+				"fence",
+				"status-access",
+				markerName,
+				"tls",
+				"fence",
+				"preview-installation-material",
+				"helm",
+			];
+			const setup = async (scenario) => {
+				const f = await fixture(scenario, earlier);
+				const expires = Date.parse(f.files[initialEvidenceFile].expiresAt);
+				assert.equal(expires < p3Deadline, earlier === "evidence");
+				const end = Math.min(expires, p3Deadline);
+				scenario.mock.timers.setTime(end - 1);
+				const expire = (late = 0) => scenario.mock.timers.setTime(end + late);
+				const issued = () => f.events.filter((event) => writes.includes(event));
+				f.restore = (check) => {
+					check();
+					f.events.push("tls");
+				};
+				return { f, expire, issued };
+			};
+			for (const [point, count] of [
+				["on entry", 0],
+				["last read before deploy binding", 0],
+				["after binding", 1],
+				["hold internal GET", 1],
+				["after hold", 2],
+				["read before status access", 2],
+				["after status access", 3],
+				["last namespace read before marker", 3],
+				["after marker", 4],
+				["certificate internal read", 4],
+				["after certificate", 5],
+				["ready internal GET", 5],
+				["after ready", 6],
+				["material identity read", 6],
+				["after material", 7],
+				["after accepted Helm", 8],
+			]) {
+				await t.test(point, async (scenario) => {
+					const { f, expire, issued } = await setup(scenario);
+					let crossed = false;
+					let dry = false;
+					let holdReads = 0;
+					const cross = () => {
+						crossed = true;
+						expire();
+					};
+					if (point === "on entry") cross();
+					f.preview = () => {
+						dry = true;
+					};
+					f.restore = (check) => {
+						if (point === "certificate internal read") cross();
+						check();
+						f.events.push("tls");
+						if (point === "after certificate") cross();
+						f.events.push("tls-readback");
+					};
+					f.afterRequest = (args) => {
+						if (crossed) return;
+						const raw =
+							args.join(" ") === "get namespace " + namespace + " -o json";
+						const last = f.events.at(-1);
+						const ready = f.metadata.labels[key + "preview-status"] === "ready";
+						if (
+							point === "last read before deploy binding" &&
+							dry &&
+							!f.bound &&
+							raw
+						)
+							cross();
+						if (point === "after binding" && last === "bind") cross();
+						if (
+							point === "hold internal GET" &&
+							raw &&
+							f.reads === 5 &&
+							++holdReads === 2
+						)
+							cross();
+						if (point === "after hold" && last === "fence" && !ready) cross();
+						if (
+							point === "read before status access" &&
+							last === "fence" &&
+							!ready &&
+							args[0] === "get"
+						)
+							cross();
+						if (point === "after status access" && last === "status-access")
+							cross();
+						if (
+							point === "last namespace read before marker" &&
+							f.reads === 6 &&
+							args[1] === "namespace" &&
+							args[2] === namespace
+						)
+							cross();
+						if (point === "after marker" && last === markerName) cross();
+						if (
+							point === "ready internal GET" &&
+							raw &&
+							last === "tls-readback"
+						)
+							cross();
+						if (point === "after ready" && last === "fence" && ready) cross();
+						if (
+							point === "material identity read" &&
+							ready &&
+							args[0] === "--kubeconfig" &&
+							args.includes("namespace") &&
+							args.includes(namespace)
+						)
+							cross();
+						if (
+							point === "after material" &&
+							last === "preview-installation-material"
+						)
+							cross();
+						if (point === "after accepted Helm" && last === "helm") cross();
+					};
+					if (count === writes.length) {
+						await f.run();
+						assert.equal(f.result.passed, true);
+						assert.deepEqual(f.events.slice(-3), ["helm", "marker", "marker"]);
+					} else {
+						await assert.rejects(
+							f.run,
+							/PREVIEW_(INITIAL_NETWORK_INVALID|DEPLOY_INPUT_INVALID|P3_SEQUENCE_UNVERIFIED|NETWORKPOLICY_INPUT_INVALID)/,
+						);
+						assert.equal(f.result.passed, false);
+					}
+					assert(crossed, point);
+					assert.deepEqual(issued(), writes.slice(0, count));
+					if (count >= 5) assert(f.events.includes("tls-readback"));
+				});
+			}
+			const expiredInput =
+				earlier === "outer"
+					? /PREVIEW_DEPLOY_INPUT_INVALID/
+					: /PREVIEW_INITIAL_NETWORK_INVALID/;
+			for (const [name, count] of [
+				["hold", 2],
+				["status access", 3],
+				["marker", 4],
+				["ready", 6],
+			]) {
+				await t.test(
+					`timeout after accepted ${name} keeps the original attempt and stops re-entry`,
+					async (scenario) => {
+						const { f, expire, issued } = await setup(scenario);
+						f.afterRequest = () => {
+							if (issued().length !== count) return;
+							delete f.afterRequest;
+							expire(1);
+							throw Error("request timed out");
+						};
+						await assert.rejects(f.run, /request timed out/);
+						assert.equal(f.result.passed, false);
+						assert(f.result.logParts > 0);
+						await assert.rejects(f.run, expiredInput);
+						assert.deepEqual(issued(), writes.slice(0, count));
+						if (count >= 4) assert.equal(f.marker.metadata.uid, installationId);
+					},
+				);
+			}
+			await t.test(
+				"unacknowledged binding cannot be replayed after expiry",
+				async (scenario) => {
+					const { f, expire, issued } = await setup(scenario);
+					f.afterBind = () => {
+						expire();
+						throw Error("lost response");
+					};
+					await assert.rejects(f.run, /lost response/);
+					delete f.afterBind;
+					await assert.rejects(f.run, expiredInput);
+					assert.deepEqual(issued(), ["bind"]);
+					assert.equal(f.reads, 0);
+				},
+			);
+			await t.test(
+				"resumed marker still checks the ready fence after its read",
+				async (scenario) => {
+					const { f, expire, issued } = await setup(scenario);
+					f.bound = true;
+					f.marker = freshMarker();
+					f.afterRequest = (args) => {
+						if (f.events.at(-1) === "tls" && args[1] === "namespace") expire();
+					};
+					await assert.rejects(f.run, /PREVIEW_INITIAL_NETWORK_INVALID/);
+					assert.deepEqual(issued(), ["fence", "status-access", "tls"]);
+					assert.deepEqual(f.events.slice(0, 3), [
+						"marker",
+						"marker",
+						"history",
+					]);
+				},
+			);
+			await t.test(
+				"late material create with lost response is read back once and never resent",
+				async (scenario) => {
+					const { f, expire, issued } = await setup(scenario);
+					let readbacks = 0;
+					f.afterRequest = (args) => {
+						if (!f.store) return;
+						if (args.includes("create") && args.includes(namespace)) {
+							expire();
+							throw Error("response lost");
+						}
+						if (
+							args.includes("get") &&
+							args.includes("preview-installation-material")
+						)
+							readbacks++;
+					};
+					await assert.rejects(f.run, /PREVIEW_INITIAL_NETWORK_INVALID/);
+					assert.equal(readbacks, 1);
+					assert.deepEqual(issued(), writes.slice(0, 7));
+					await assert.rejects(f.run, expiredInput);
+					assert.deepEqual(issued(), writes.slice(0, 7));
+				},
 			);
 		},
 	);

@@ -90,6 +90,9 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	setStage("configuration");
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
+	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
+	const initial = until === undefined ? undefined :
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
 	const protectedSubmit = c.namespace === "agent-infra";
 	if (protectedSubmit !== Boolean(protection) || (protection &&
 		(process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") ||
@@ -364,6 +367,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	}
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
+		// Reads and renewals for an already submitted turn keep their original deadlines.
+		if (path === "/internal/runtime/v4/turns") initial?.check();
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
 			headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
@@ -387,6 +392,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
         const submittedAt = resume?.submittedAt ?? Date.now();
 		const original = { sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, frozen, authorizationRecordId, submittedAt };
 		if (!resume) {
+			initial?.check();
 			await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
 			const intent = {
 				...original, configurationRevision: c.configurationRevision, namespace: c.namespace,

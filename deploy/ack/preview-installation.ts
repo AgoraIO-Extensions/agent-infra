@@ -358,7 +358,7 @@ export function restorePreviewMaterial(slot: Slot, expectedUid?: string | null):
 }
 
 // Keep the bytes generated between projection and bootstrap. Source credentials always come from the protected input.
-export function persistPreviewMaterial(slot: Slot, prepared: Prepared): void {
+export function persistPreviewMaterial(slot: Slot, prepared: Prepared, beforeCreate?: () => void): void {
 	const { namespace } = loadPreviewLane(slot);
 	const dir = materialDir(slot);
 	const id = identity(slot);
@@ -407,12 +407,12 @@ export function persistPreviewMaterial(slot: Slot, prepared: Prepared): void {
 			},
 			data,
 		};
+		const input = JSON.stringify(body);
+		// A local refusal must not enter the lost-response path. Once sent, the
+		// exact Secret and installation still have to be read back.
+		beforeCreate?.();
 		try {
-			kube(
-				slot,
-				["-n", namespace, "create", "-f", "-", "-o", "name"],
-				JSON.stringify(body),
-			);
+			kube(slot, ["-n", namespace, "create", "-f", "-", "-o", "name"], input);
 		} catch {
 			/* The API may have committed before the acknowledgement arrived. Read back the same named object. */
 		}

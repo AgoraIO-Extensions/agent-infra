@@ -185,7 +185,7 @@ function assertPreparedNamespace(installed: Installation, current: Metadata, bra
 // Only the original protected preparation may need the normal deploy binding before
 // the withdrawal readers. Neither bootstrap nor the deployer can GET that RoleBinding.
 export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
-	initial: Metadata, previousRun: number, recheck: () => void) {
+	initial: Metadata, previousRun: number, beforeWrite: () => void, recheck: () => void) {
 	const { namespace, cluster } = loadPreviewLane(slot);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	const writer = hostedWriter(env);
@@ -225,6 +225,7 @@ export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work:
 		// A previously committed binding can still be waiting for authorization
 		// to propagate. Do not repeat it on a negative access review alone.
 		const apply = (dryRun: boolean) => {
+			if (!dryRun) beforeWrite();
 			const object = JSON.parse(kube(["apply", "--server-side", "--field-manager=agent-infra-preview-deploy",
 				...(dryRun ? ["--dry-run=server"] : []), "-f", "-", "-o", "json"], access));
 			assert(isDeployBinding(object, "p3") && object.metadata.namespace === namespace &&
@@ -239,7 +240,7 @@ export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work:
 		assertCurrent();
 	}
 
-	return { initial, assertCurrent, access, ...initialMarkerChecks(namespace, initial.uid, kube) };
+	return { initial, assertCurrent, beforeWrite, access, ...initialMarkerChecks(namespace, initial.uid, kube) };
 }
 
 function initialMarkerChecks(namespace: string, uid: string, kube: Client) {
@@ -309,9 +310,12 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 
 	let writeChecked = false;
 	const fencedClient: Client = (args, input) => {
-		if (!writeChecked && ["patch", "create", "apply"].includes(args[0] ?? "")) {
-			beforeFirstWrite?.();
+		if (["patch", "create", "apply"].includes(args[0] ?? "")) {
+			if (!writeChecked) beforeFirstWrite?.();
 			writeChecked = true;
+			// Keep this after all reads, including the fence's internal GET.
+			// Reads and finalization of requests already sent use the normal client.
+			prepared?.beforeWrite();
 		}
 		return kube(args, input);
 	};
@@ -357,7 +361,7 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 		const live = read();
 		assert(live?.uid === uid, invalid);
 		fresh = String(live.labels?.[key + "preview-status"] === "initializing");
-		marker = kube(["create", "-f", "-", "-o", "json"], JSON.stringify({
+		marker = fencedClient(["create", "-f", "-", "-o", "json"], JSON.stringify({
 			apiVersion: "v1", kind: "Secret", type: "Opaque",
 			metadata: {
 				name: markerName, namespace,
@@ -375,7 +379,8 @@ export async function bootstrapPreviewInstallation(slot: PreviewInstallationSlot
 		["initializing", "changing", "deployed"].includes(field(data, "state")) &&
 		(fresh === undefined || (field(data, "state") === "initializing" && field(data, "freshDestroy") === fresh &&
 			field(data, "inventoryComplete") === fresh)), invalid);
-	runPreviewCertificate(["restore", selected, namespace, certificate], env);
-	fencePreviewNamespace("ready", target(uid), env, kube);
+	prepared?.beforeWrite();
+	runPreviewCertificate(["restore", selected, namespace, certificate], env, prepared?.beforeWrite);
+	fencePreviewNamespace("ready", target(uid), env, fencedClient);
 	return uid;
 }

@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	decodePreviewConfigurationPackage,
+	encodePreviewConfigurationPackage,
+	previewConfigurationPackageBinding,
+	provisionPreviewConfigurationPackage,
+} from "../deploy/ack/preview-configuration-package.ts";
+import {
 	checkBrowserSiteBeforeImages,
 	publishInputs,
+	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
 import {
 	p3Application,
@@ -21,6 +28,10 @@ import {
 	requireDaily,
 	reuseP3Admission,
 } from "../deploy/release/release-candidate.mjs";
+import {
+	checkInitialCandidates,
+	measureInitialNetwork,
+} from "./support/p3-initial-network.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
 import { publisher } from "./support/preview-input-publisher.mjs";
 import { main, repository } from "./support/preview-release-fixture.mjs";
@@ -179,7 +190,7 @@ for (const [reason, change] of [
 		await assert.rejects(f.x.execute(), /PREVIEW_|MIRROR_/u);
 	});
 
-test("the existing precheck derives initial p3 installation from protected namespace inputs and rechecks them before patch", (t) => {
+test("the existing precheck derives initial p3 installation from protected namespace inputs and rechecks them before patch", async (t) => {
 	t.mock.timers.enable({ apis: ["Date"], now: start });
 	const x = p3Release(t);
 	const f = publisher(t, "p3", "prepare-namespace");
@@ -202,6 +213,13 @@ test("the existing precheck derives initial p3 installation from protected names
 	writeFileSync(f.secretFile, JSON.stringify(target));
 	writeFileSync(f.event, JSON.stringify({ inputs: x.inputs }));
 	env.GITHUB_RUN_ID = "43";
+	assert.throws(
+		() => checkBrowserSiteBeforeImages(env),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	const network = await measureInitialNetwork(t, f, env);
+	assert.deepEqual(x.dispatches, []);
+	assert.deepEqual(x.prior, []);
 	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
 	assert.match(env.PREVIEW_SITE_PRECHECK, /^43\/1\/none\/install\/42\//u);
 	writeFileSync(
@@ -214,13 +232,128 @@ test("the existing precheck derives initial p3 installation from protected names
 	assert.throws(() => publishInputs(env));
 	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, target.data);
 	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
+	x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
+	const registry = x.prepareArtifacts.find(
+		(item) => item.name === "preview-registry-target-1",
+	);
+	x.files.get(registry.id).value.prefixSha256 =
+		env.PREVIEW_SITE_PRECHECK.split("/")[5];
+	await x.execute();
+	assert.equal(x.dispatches.length, 1);
+	assert.deepEqual(x.mirrorDispatches, []);
+	// The final protected-source GET can cross the boundary even though the
+	// package passed selection. Neither precheck nor publish may proceed.
+	for (const operation of [checkBrowserSiteBeforeImages, publishInputs]) {
+		const offset = readFileSync(f.reads, "utf8").length;
+		const before = readFileSync(f.secretFile);
+		const clock = t.mock.method(Date, "now", () => {
+			const reads = readFileSync(f.reads, "utf8").slice(offset);
+			return reads.split("p3-input-source").length >= 3
+				? p3Deadline
+				: p3Deadline - 1;
+		});
+		try {
+			assert.throws(() => operation(env), /PREVIEW_INITIAL_NETWORK_INVALID/);
+			assert.deepEqual(readFileSync(f.secretFile), before);
+		} finally {
+			clock.mock.restore();
+		}
+	}
 	assert.equal(publishInputs(env).registryBinding.p3Stage, "install");
+	await checkInitialCandidates(f, env, x, network, t);
 	env.GITHUB_RUN_ID = "44";
 	assert.throws(
 		() => checkBrowserSiteBeforeImages(env),
 		new RegExp(p3SequenceError),
 	);
+	checkFollowOnInputs(f, env, t);
 });
+
+function checkFollowOnInputs(f, env, t) {
+	const source = JSON.parse(readFileSync(f.sourceFile));
+	const ordinary = decodePreviewConfigurationPackage(
+		source.data["configuration-package"],
+	).package;
+	const until = Date.now() + 60_000;
+	const active = structuredClone(ordinary);
+	active.version = "55555555-5555-4555-8555-555555555555";
+	active.files["environments/p3/operator/paseo-stdio-candidate.json"] =
+		Buffer.from(
+			JSON.stringify({
+				target: {
+					templateId: "codex",
+					provider: "codex",
+					slot: "p3",
+					namespaceUid: active.namespaceUid,
+					installationId: active.installationId,
+					clusterUid: JSON.parse(
+						Buffer.from(active.files["environments/p3/lane.json"], "base64"),
+					).cluster.kubeSystemUid,
+				},
+				scope: {
+					source: p3Application,
+					namespace: active.namespace,
+					userIds: ["fixture"],
+					validUntil: until,
+				},
+			}),
+		).toString("base64");
+	// A hypothetical input is not evidence of actual recovery coverage.
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(active, () =>
+				assert.fail("no write"),
+			),
+		/PREVIEW_P3_RECOVERY_UNPROVEN/,
+	);
+	const select = (value) => {
+		source.data["configuration-package"] =
+			encodePreviewConfigurationPackage(value).toString("base64");
+		source.data["configuration-binding.json"] = Buffer.from(
+			JSON.stringify(previewConfigurationPackageBinding(value)),
+		).toString("base64");
+		writeFileSync(f.sourceFile, JSON.stringify(source));
+		return checkBrowserSiteBeforeImages(env);
+	};
+	const changed = structuredClone(active);
+	changed.files[".secrets/p3/evidence.json"] = Buffer.from(
+		Buffer.from(changed.files[".secrets/p3/evidence.json"], "base64") + " ",
+	).toString("base64");
+	assert.throws(() => select(changed), new RegExp(p3SequenceError));
+	for (const [stage, value] of [
+		["codex", active],
+		[
+			"withdraw-codex",
+			{ ...ordinary, version: "66666666-6666-4666-8666-666666666666" },
+		],
+	]) {
+		env.PREVIEW_SITE_PRECHECK = select(value);
+		const before = readFileSync(f.secretFile);
+		assert.throws(
+			() => publishInputs({ ...env, GITHUB_SHA: "9".repeat(40) }),
+			/PREVIEW_DEPLOY_INPUT_INVALID/,
+		);
+		assert.deepEqual(readFileSync(f.secretFile), before);
+		assert.equal(publishInputs(env).registryBinding.p3Stage, stage);
+		let recorded;
+		mkdirSync(join(f.dir, stage));
+		readInputs(
+			join(f.dir, stage),
+			"fixture",
+			value.sourceSha,
+			{ ...env, PREVIEW_CONFIGURATION_VERSION: value.version },
+			"p3",
+			(input) => {
+				recorded = input;
+			},
+		);
+		assert.equal(recorded.stage, stage);
+		assert(!Object.hasOwn(recorded, "initialWindow"));
+		t.mock.timers.setTime(until);
+		env.GITHUB_RUN_ID = "45";
+	}
+}
 
 test("p3 Daily verifies the exact successful attempt and never watches or dispatches a replacement", () => {
 	const definition = { id: 61, path: ".github/workflows/daily-gate.yml" };

@@ -29,6 +29,15 @@ function execute(tool: string, args: string[]): string {
 	return result.stdout;
 }
 
+// The initial writer rechecks the window after the marker and namespace
+// reads, immediately before transmission. Reconcile uses the normal executor.
+export function initialSlotWriter(check: () => void, run: Execute = execute): Execute {
+	return (tool, args) => {
+		if (tool === "kubectl" && args[2] !== "get") check();
+		return run(tool, args);
+	};
+}
+
 export function hostedWriter(env: NodeJS.ProcessEnv) {
 	if (env.GITHUB_WORKFLOW_REF !== repository + "/" + workflow + "@refs/heads/main" ||
 		env.GITHUB_REPOSITORY !== repository || env.GITHUB_REF !== "refs/heads/main" ||
