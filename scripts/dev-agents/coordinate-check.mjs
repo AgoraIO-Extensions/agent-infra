@@ -1125,6 +1125,35 @@ export function readCachedLanes({ dir, now = Date.now() } = {}) {
 	});
 }
 
+export function readMachineRound({
+	dir,
+	now = Date.now(),
+	run = execute,
+	home = homedir(),
+} = {}) {
+	return transaction(dir, (read, write) => {
+		const round = Math.floor(now / interval);
+		const saved = read("machines");
+		if (
+			saved &&
+			saved.round === round &&
+			Number.isSafeInteger(saved.readAt) &&
+			saved.readAt <= now &&
+			validLanes(saved.lanes)
+		)
+			return hydrateLanes(saved.lanes);
+		const github = read("github");
+		if (github && github.round === round && validLanes(github.lanes)) {
+			write("machines", { round, readAt: github.readAt, lanes: github.lanes });
+			return hydrateLanes(github.lanes);
+		}
+		const previous = read("snapshot");
+		const lanes = machines(run, [], previous?.lanes, home);
+		write("machines", { round, readAt: now, lanes: serializeLanes(lanes) });
+		return lanes;
+	});
+}
+
 function validLanes(lanes) {
 	return (
 		lanes &&
@@ -1512,6 +1541,11 @@ function machines(run, held, previous, home = homedir()) {
 		identityUnreadable,
 		missingIdentities,
 		owners: new Set(Object.values(workspaces).flat()),
+		activeIssues: new Set(),
+		activeMaps: new Set(),
+		laneOwners: new Map(),
+		laneHeld: [],
+		running: new Set(),
 	};
 }
 
