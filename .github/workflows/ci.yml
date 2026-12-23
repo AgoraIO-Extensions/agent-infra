@@ -43,6 +43,8 @@ jobs:
       runtime: ${{ steps.scope.outputs.runtime }}
       workload: ${{ steps.scope.outputs.workload }}
       images: ${{ steps.scope.outputs.images }}
+      markdown: ${{ steps.scope.outputs.markdown }}
+      tests: ${{ steps.scope.outputs.tests }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,8 +54,7 @@ jobs:
           filter: blob:none
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Set up Node.js on self-hosted runners
-        if: runner.environment == 'self-hosted'
+      - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
@@ -88,136 +89,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          source=false
-          web=false
-          runtime=false
-          workload=false
-          all_images=$(node --input-type=module -e 'import { imageNames } from "./deploy/release/image-manifest.mjs"; process.stdout.write(imageNames.join(","))')
-          images=''
-          add_image() {
-            for image in "$@"; do
-              if [[ ",$images," != *",$image,"* ]]; then
-                images="${images:+$images,}$image"
-              fi
-            done
-          }
-          if [[ "$EVENT_NAME" == push ]]; then
-            source=true
-            web=true
-            runtime=true
-            workload=true
-            images="$all_images"
-          else
-            if ! files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA"); then
-              echo '::warning::Unable to classify changed paths; running full validation.'
-              source=true
-              web=true
-              runtime=true
-              workload=true
-              images="$all_images"
-            else
-              while IFS= read -r path; do
-                case "$path" in
-                  *.md) ;;
-                  .github/workflows/*|package.json)
-                    # CI orchestration and root scripts do not change Workload code;
-                    # main pushes still run the complete acceptance set.
-                    source=true
-                    web=true
-                    runtime=true
-                    images="$all_images"
-                    ;;
-                  pnpm-lock.yaml|turbo.json|tsconfig*.json)
-                    # Dependency/build graph changes can invalidate every surface.
-                    source=true
-                    web=true
-                    runtime=true
-                    workload=true
-                    images="$all_images"
-                    ;;
-                  packages/config/*|packages/contracts/*|packages/test-support/*)
-                    # Shared packages feed multiple deployed surfaces.
-                    source=true
-                    web=true
-                    runtime=true
-                    workload=true
-                    images="$all_images"
-                    ;;
-                  apps/web/*)
-                    source=true
-                    web=true
-                    add_image web agent-runtime-host
-                    ;;
-                  apps/platform-api/*)
-                    source=true
-                    add_image platform-api
-                    ;;
-                  apps/platform-worker/*)
-                    source=true
-                    workload=true
-                    add_image platform-worker
-                    ;;
-                  apps/enterprise-directory-sync/*)
-                    source=true
-                    add_image enterprise-directory-sync
-                    ;;
-                  apps/agents-anywhere-adapter/*)
-                    source=true
-                    add_image agents-anywhere-adapter
-                    ;;
-                  deploy/images/*|deploy/release/*)
-                    # Release/image tooling changes can affect every image surface.
-                    source=true
-                    web=true
-                    runtime=true
-                    workload=true
-                    images="$all_images"
-                    ;;
-                  apps/agent-runtime-host/*|deploy/runtime/*)
-                    source=true
-                    runtime=true
-                    add_image agent-runtime-host custom-agent-base
-                    ;;
-                  packages/agent-runtime/*|scripts/split-pnpm-deployment.mjs)
-                    source=true
-                    runtime=true
-                    workload=true
-                    add_image agent-runtime-host custom-agent-base platform-worker
-                    ;;
-                  packages/platform-core/*|packages/platform-store/*|packages/observability/*|packages/identity/*|packages/image-registry/*|packages/model-catalog/*|packages/object-storage/*|packages/secret-store/*|packages/wecom/*)
-                    source=true
-                    workload=true
-                    add_image platform-api platform-worker
-                    ;;
-                  deploy/kind/*|tests/workload-fixture.test.mjs|tests/fixtures/workload/*)
-                    source=true
-                    workload=true
-                    ;;
-                  .github/scripts/*)
-                    # CI helper tests are covered by the policy checks below.
-                    ;;
-                  *)
-                    # Unknown source paths fail closed to complete validation.
-                    source=true
-                    web=true
-                    runtime=true
-                    workload=true
-                    images="$all_images"
-                    ;;
-                esac
-              done <<< "$files"
-            fi
-          fi
-          {
-            echo "source=$source"
-            echo "web=$web"
-            echo "runtime=$runtime"
-            echo "workload=$workload"
-            echo "images=$images"
-          } >> "$GITHUB_OUTPUT"
+        run: node scripts/validation-scope.mjs
 
   prepare-web-browser:
     name: Prepare Chromium for ECI
@@ -609,9 +481,20 @@ jobs:
           if-no-files-found: warn
 
       - name: Check formatting and lint
+        if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.tests != '' }}
         run: pnpm check
 
+      - name: Run affected delivery tests
+        if: ${{ needs.changes.outputs.tests != '' }}
+        env:
+          TEST_FILES: ${{ needs.changes.outputs.tests }}
+        shell: bash
+        run: |
+          read -r -a files <<< "$TEST_FILES"
+          node --test "${files[@]}"
+
       - name: Verify ACK Connection deployment
+        if: ${{ needs.changes.outputs.source == 'true' }}
         run: |
           helm version --short
           node --test tests/ack-connection-callback.test.mjs tests/ack-worker-internal-service.test.mjs
@@ -1225,9 +1108,11 @@ jobs:
           retention-days: 14
 
       - name: Lint Markdown
+        if: ${{ needs.changes.outputs.markdown == 'true' }}
         run: npx --yes markdownlint-cli2@0.23.2
 
       - name: Check Markdown links
+        if: ${{ needs.changes.outputs.markdown == 'true' }}
         shell: bash
         run: |
           npx --yes --package=markdown-link-check@3.15.0 -c \

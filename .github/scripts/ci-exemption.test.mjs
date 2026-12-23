@@ -20,6 +20,10 @@ const step = exemption.steps.find((value) => value.id === "label");
 
 async function runScopeStep({
   changedPath = "docs/change.md",
+  files = [changedPath],
+  fixture = {},
+  rename,
+  brokenClassifier,
   event = "pull_request",
   invalidHead = false,
   unrelated = false,
@@ -31,8 +35,17 @@ async function runScopeStep({
     await git("config", "user.name", "CI fixture");
     await git("config", "user.email", "ci-fixture@example.invalid");
     await git("config", "core.hooksPath", "/dev/null");
-    await fs.mkdir(path.join(directory, "deploy/release"), { recursive: true });
-    await fs.copyFile("deploy/release/image-manifest.mjs", path.join(directory, "deploy/release/image-manifest.mjs"));
+    const write = async (file, body) => {
+      const target = path.join(directory, file);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, body);
+    };
+    for (const file of [
+      "deploy/release/image-manifest.mjs", "scripts/dev-preflight.mjs", "scripts/markdown-files.mjs",
+      "scripts/validation-scope.mjs", "scripts/validation-impact.mjs",
+    ]) await write(file, await fs.readFile(file));
+    for (const [file, content] of Object.entries(fixture)) await write(file, content);
+    if (brokenClassifier) await write("scripts/validation-impact.mjs", brokenClassifier);
     await git("add", ".");
     await git("commit", "--quiet", "-m", "common base");
     await git("branch", "pr");
@@ -43,12 +56,15 @@ async function runScopeStep({
     const base = (await git("rev-parse", "HEAD")).stdout.trim();
     if (unrelated) await git("checkout", "--quiet", "--orphan", "unrelated");
     else await git("checkout", "--quiet", "pr");
-    await fs.mkdir(path.dirname(path.join(directory, changedPath)), { recursive: true });
-    await fs.writeFile(path.join(directory, changedPath), "PR change\n");
+    await git("update-ref", "refs/remotes/origin/main", base);
+    for (const file of files) await write(file, (fixture[file] ?? "") + "// PR change\n");
+    if (rename) await git("mv", ...rename);
     await git("add", ".");
     await git("commit", "--quiet", "-m", "PR change");
     const head = (await git("rev-parse", "HEAD")).stdout.trim();
-    const output = path.join(directory, "output");
+    const plan = JSON.parse((await exec(process.execPath, ["scripts/dev-preflight.mjs", "plan"], { cwd: directory })).stdout);
+    const output = path.join(directory, ".git/output");
+    const summary = path.join(directory, ".git/summary");
     const scope = workflow.jobs.changes.steps.find((value) => value.id === "scope");
     const { stdout } = await exec("bash", ["--noprofile", "--norc", "-c", scope.run], {
       cwd: directory,
@@ -58,34 +74,133 @@ async function runScopeStep({
         BASE_SHA: base,
         HEAD_SHA: invalidHead ? "0".repeat(40) : head,
         GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: summary,
       },
     });
-    return { stdout, output: await fs.readFile(output, "utf8") };
+    const result = await fs.readFile(output, "utf8");
+    const outputs = scopeOutputs(result);
+    if (event === "pull_request" && !invalidHead) {
+      assert.deepEqual(outputs, {
+        source: String(plan.impact.source), web: String(plan.impact.web),
+        runtime: String(plan.impact.runtime), workload: String(plan.impact.workload),
+        images: plan.impact.images.join(","), markdown: String(plan.impact.markdown),
+        tests: plan.impact.tests.join(" "),
+      });
+    }
+    return { stdout, output: result, outputs, plan, summary: await fs.readFile(summary, "utf8") };
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
 }
 
+const minimal = { source: "false", web: "false", runtime: "false", workload: "false", images: "", markdown: "false", tests: "" };
+const web = { ...minimal, source: "true", web: "true", images: "web,agent-runtime-host" };
+const full = { ...web, runtime: "true", workload: "true", images: imageNames.join(","), markdown: "true" };
+const delivery = "supervise";
+const script = `scripts/dev-agents/${delivery}.mjs`;
+const suite = `tests/dev-agents-${delivery}.test.mjs`;
+const fixture = {
+  [script]: 'import { readFileSync } from "node:fs";\n',
+  [suite]: `import "../${script}";\n`,
+};
+
+for (const [name, options, expected] of [
+  ["#6024", { files: ["AGENTS.md", ".codex/agents/implementer.toml"] }, { ...minimal, markdown: "true" }],
+  ["roles", { files: [".codex/agents/reviewer.toml"] }, minimal],
+  ["#6022", { files: [script, suite], fixture }, { ...minimal, tests: suite }],
+  ["reverse dependencies", { files: [script], fixture: {
+    ...fixture, "tests/other.test.mjs": `import "../${script}";`,
+    "tests/indirect.test.mjs": 'import "./other.test.mjs";',
+    "tests/unused.test.mjs": 'import "node:test";',
+  } }, { ...minimal, tests: [suite, "tests/indirect.test.mjs", "tests/other.test.mjs"].join(" ") }],
+  ["docs and Web", { files: ["docs/说明\n更新.md", "apps/web/index.ts"] }, { ...web, markdown: "true" }],
+  ["docs and script", { files: ["README.md", script], fixture }, { ...minimal, markdown: "true", tests: suite }],
+  ["installed skill", { files: ["deploy/runtime/skills/workspace-summary/SKILL.md"] },
+    { ...minimal, source: "true", runtime: "true", markdown: "true", images: "agent-runtime-host,custom-agent-base" }],
+  ["adapter", { files: ["apps/agents-anywhere-adapter/index.ts"] }, { ...minimal, source: "true", images: "agents-anywhere-adapter" }],
+  ["unknown", { files: ["unregistered.md"] }, full],
+  ["unknown script", { files: ["scripts/dev-agents/unregistered.mjs"] }, full],
+  ["untested second script", { files: [script, "scripts/dev-agents/untested.mjs"],
+    fixture: { ...fixture, "scripts/dev-agents/untested.mjs": `import "./${delivery}.mjs";\n` } }, full],
+  ["dynamic import", { files: [script], fixture: { ...fixture, [script]: "await import(name);\n" } }, full],
+  ["missing dependency", { files: [script], fixture: { ...fixture, [script]: 'import "./missing.mjs";\n' } }, full],
+  ["application consumer", { files: [script], fixture: { ...fixture, "apps/web/main.ts": `import "../../${script}";` } }, full],
+  ["removed input", { files: [], fixture: { "old.bin": "file" }, rename: ["old.bin", "README.md"] }, full],
+  ...[".github/workflows/ci.yml", "pnpm-lock.yaml", "turbo.json", "packages/platform-core/src/index.ts",
+    "apps/web/package.json", "apps/web/tsconfig.json"].map((file) => [file, { files: [file] }, full]),
+]) {
+  test(`CI and preflight agree on ${name} and keep the mandatory gates`, async () => {
+    const { outputs, plan } = await runScopeStep(options);
+    assert.deepEqual(outputs, expected);
+    assert.deepEqual(plan.gates, ["CI", "PR Gate", "Issue Gate", "secret scan", "independent review"]);
+    const { jobs } = routeEvent({ scope: outputs });
+    const failed = routeEvent({ scope: outputs, results: { ci_heavy: "failure" } });
+    assert.equal(failed.jobs.find((job) => job.id === "ci").steps["Require CI lanes"], true);
+    const runs = (id) => jobs.find((job) => job.id === id).run;
+    for (const id of ["ci", "ci_heavy", "secret-scan", "pr-gate"]) assert.equal(runs(id), true, id);
+    for (const id of ["backend-tests", "backend-package-tests", "backend-contracts-tests", "repository-meta"])
+      assert.equal(runs(id), expected.source === "true", id);
+    assert.equal(runs("web-tests"), expected.web === "true");
+    assert.equal(runs("workload-kind"), expected.workload === "true");
+    const { condition } = evaluator({ event_name: "pull_request" }, { changes: { outputs } });
+    const enabled = (name) => condition(workflow.jobs.ci_heavy.steps.find((step) => step.name === name).if);
+    for (const name of ["Verify workflow policy", "Lint workflows", "Check whitespace errors"]) assert.equal(enabled(name), true);
+    assert.equal(enabled("Check formatting and lint"), expected.source === "true" || Boolean(expected.tests));
+    assert.equal(enabled("Verify ACK Connection deployment"), expected.source === "true");
+    assert.equal(enabled("Run affected delivery tests"), Boolean(expected.tests));
+    for (const name of ["Lint Markdown", "Check Markdown links"]) assert.equal(enabled(name), expected.markdown === "true");
+    if (expected === full) assert(plan.required.includes("workflow policy and actionlint"));
+    if (expected.tests) assert(plan.required.includes("node --test " + expected.tests));
+  });
+}
+
+test("the delivery step executes the exact selected files and propagates failures", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "ci-selected-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  await fs.mkdir(path.join(directory, "tests"));
+  await fs.writeFile(path.join(directory, "tests/one.test.mjs"), 'console.log("selected");');
+  await fs.writeFile(path.join(directory, "tests/two.test.mjs"), 'throw new Error("failure");');
+  const step = workflow.jobs.ci_heavy.steps.find((item) => item.name === "Run affected delivery tests");
+  const run = (files) => exec("bash", ["-eo", "pipefail", "-c", step.run],
+    { cwd: directory, env: { PATH: process.env.PATH, TEST_FILES: files } });
+  assert.match((await run("tests/one.test.mjs")).stdout, /selected/);
+  await assert.rejects(run("tests/one.test.mjs tests/two.test.mjs"), { code: 1 });
+});
+
+for (const [failure, brokenClassifier] of [
+  ["load", "invalid syntax!"],
+  ["execution", 'export function classifyChanges() { throw new Error("fixture"); }'],
+  ["malformed result", "export function classifyChanges() { return { impact: {} }; }"],
+]) {
+  test(`classifier ${failure} failure runs everything and records the reason`, async () => {
+    const result = await runScopeStep({ brokenClassifier });
+    assert.deepEqual(result.outputs, full);
+    assert.match(result.summary, /full validation.*classifier/i);
+    assert.match(result.plan.fullReason, /classifier/i);
+    assert.ok(result.summary.includes(result.plan.fullReason));
+  });
+}
+
 test("PR documentation excludes source changes made only on main", async () => {
   const result = await runScopeStep();
-  assert.equal(result.output, "source=false\nweb=false\nruntime=false\nworkload=false\nimages=\n");
+  assert.deepEqual(result.outputs, { ...minimal, markdown: "true" });
   assertValidationRoute({ scope: scopeOutputs(result.output) }, { meta: false, images: false });
 });
 
 test("PR Web changes retain their lanes and images without main-only Worker changes", async () => {
   const result = await runScopeStep({ changedPath: "apps/web/pr-change.ts" });
-  assert.equal(result.output, "source=true\nweb=true\nruntime=false\nworkload=false\nimages=web,agent-runtime-host\n");
+  assert.deepEqual(result.outputs, web);
   assertValidationRoute({ scope: scopeOutputs(result.output) }, { meta: true, images: true });
 });
 
 test("shared pnpm deployment script selects Worker and all images required by runtime probes", async () => {
   const result = await runScopeStep({ changedPath: "scripts/split-pnpm-deployment.mjs" });
-  assert.equal(result.output, "source=true\nweb=false\nruntime=true\nworkload=true\nimages=agent-runtime-host,custom-agent-base,platform-worker\n");
+  assert.deepEqual(result.outputs, { ...minimal, source: "true", runtime: "true", workload: "true", images: "agent-runtime-host,custom-agent-base,platform-worker" });
 });
 
 test("main pushes retain full validation regardless of PR path scope", async () => {
   const result = await runScopeStep({ event: "push" });
-  assert.equal(result.output, `source=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);
+  assert.deepEqual(result.outputs, full);
   assertValidationRoute({ event: "push", scope: scopeOutputs(result.output) }, { meta: true, images: true });
 });
 
@@ -96,7 +211,8 @@ for (const [name, options] of [
   test(`PR classification falls back to full validation for ${name}`, async () => {
     const result = await runScopeStep(options);
     assert.match(result.stdout, /Unable to classify changed paths; running full validation/);
-    assert.equal(result.output, `source=true\nweb=true\nruntime=true\nworkload=true\nimages=${imageNames.join(",")}\n`);
+    assert.match(result.summary, /full validation.*diff/i);
+    assert.deepEqual(result.outputs, full);
   });
 }
 
@@ -209,10 +325,7 @@ test("CI validates source events in one validation group per PR (#3935, #4934)",
   assert.deepEqual(workflow.jobs["ci_heavy"].needs, ["ci-exemption", "changes"]);
 	assert.equal(workflow.jobs.changes.outputs.images, "${{ steps.scope.outputs.images }}");
 	const classifier = workflow.jobs.changes.steps.find((value) => value.id === "scope").run;
-	assert.match(classifier, /all_images=\$\(node --input-type=module -e/);
-	assert.match(classifier, /add_image web agent-runtime-host/);
-	assert.match(classifier, /add_image agent-runtime-host custom-agent-base platform-worker/);
-	assert.match(classifier, /add_image agents-anywhere-adapter/);
+	assert.equal(classifier, "node scripts/validation-scope.mjs");
 	const imageBuild = workflow.jobs["ci_heavy"].steps.find((value) => value.id === "images");
 	assert.equal(imageBuild.if, "${{ needs.changes.outputs.images != '' }}");
 	assert.equal(imageBuild.env.IMAGE_NAMES, "${{ needs.changes.outputs.images }}");
@@ -268,7 +381,7 @@ function routeEvent({
   event = "pull_request", action = "opened", exemptionResult = "success", liveSkip = "false",
   scope = { source: "true", web: "true", workload: "true", images: "web,agent-runtime-host" }, results = {},
 } = {}) {
-  const github = { event_name: event, event: { action, pull_request: event === "pull_request" ? { number: 3845 } : {} }, ref: "refs/heads/main" };
+  const github = { event_name: event, base_ref: "main", event: { action, pull_request: event === "pull_request" ? { number: 3845 } : {} }, ref: "refs/heads/main" };
   const needs = Object.fromEntries(Object.keys(workflow.jobs).map((name) => [name, {
     result: name === "ci-exemption" ? exemptionResult : results[name] ?? "success",
     outputs: { skip: liveSkip, ...scope },

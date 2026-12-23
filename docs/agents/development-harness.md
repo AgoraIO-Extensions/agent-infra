@@ -29,16 +29,15 @@ node scripts/dev-preflight.mjs plan
 ```
 
 按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
-跳过的项目不能作为通过证据。常用情形如下。
+跳过的项目不能作为通过证据。`impact` 是[本地和 CI 共用的判定结果](../../scripts/validation-scope.mjs)，
+`gates` 列出 PR 仍需满足的门禁和评审要求。全量验证时，`fullReason` 给出原因，范围见[工作流 §2.1](../architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)。
 
-- 改动全部符合[共享 Markdown 路径规则](../../scripts/markdown-files.mjs)时，
-  仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
-- 其他改动按实际路径和依赖选择检查，并列出相应的跳过项。例如同时修改受检 Markdown 和角色 TOML，仍须运行上述三项检查，
-  receipt 同时列出应用构建和本地 Docker 构建等跳过项。
-- 只改仓库脚本及其测试时，执行 `pnpm check` 与针对性测试，`pnpm test:meta` 由 CI 运行并列入 `skipped`，类型检查、构建和 smoke 列为跳过项。
-  脚本测试按实际加载的模块判断。`tests/` 下的 JavaScript 模块须加载 `scripts/` 或 `.github/scripts/`，
-  其余只加载 Node 内置模块、第三方包和同类测试模块，并且只被同类测试或脚本加载。
-  加载工作区包、`apps/`、`packages/` 或 `deploy/` 的模块，或被应用测试加载的测试，按应用测试处理。
+- 只改[受检文档](../../scripts/markdown-files.mjs)时，本地仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
+  随运行时镜像安装的 Skill 文件还须验证镜像。
+- 同时修改受检文档和角色 TOML，仍须运行上述三项检查，receipt 同时列出应用构建和本地 Docker 构建等跳过项。
+- 只改能确定独立的交付脚本及其测试时，执行 `pnpm check` 和 receipt 列出的 `node --test` 命令。
+  [判定模块](../../scripts/validation-impact.mjs)检查脚本依赖，并沿引用关系收集受影响的测试。无法确定依赖或找不到测试时跑全量。
+  `pnpm test:meta` 由 CI 运行，本地列入 `skipped`。
 
 receipt 要求 Markdown 检查时，在仓库根目录执行下列命令。新 worktree 或锁文件变化后，先运行
 `pnpm install --frozen-lockfile` 安装链接检查所需的解析依赖。

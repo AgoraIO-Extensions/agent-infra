@@ -1,5 +1,6 @@
 {
 	"sources": {
+		"scripts/dev-agents/state.mjs": "export const state = {};\n",
 		"tests/dev-agents-app.test.mjs": "import \"../scripts/dev-agents/state.mjs\";\nimport { app } from \"../apps/platform-api/src/app.ts\";\n",
 		"tests/dev-agents-package.test.mjs": "import \"../scripts/dev-agents/state.mjs\";\nimport core from \"@agent-infra/platform-core\";\n",
 		"tests/dev-agents-deploy.test.mjs": "export * from \"../.github/scripts/pr-gates.mjs\";\nconst d = await import(\"../deploy/ack/x.ts\");\n",
