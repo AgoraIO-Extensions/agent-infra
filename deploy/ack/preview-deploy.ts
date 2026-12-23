@@ -13,7 +13,7 @@ import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./n
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
-import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { bootstrapPreviewInstallation, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
@@ -421,6 +421,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		};
 		let resumePreparation: PreviewReplacement | undefined;
 		let continuedUid: string | undefined;
+		let p3Namespace: ReturnType<typeof readNamespace>;
 		const assertEvidenceCurrent = () => {
 			if (!network || inputs.command !== "deploy") return;
 			const metadata = readNamespace();
@@ -451,6 +452,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		if (inputs.command === "deploy") {
 			const live = readNamespace();
 			const predecessor = live?.annotations?.[annotation("previous-uid")];
+			if (sequence) p3Namespace = live;
 			const preparedSource = live?.annotations?.[annotation("prepared-source")];
 			assert(inputs.replace || !live?.annotations?.["agent-infra.agora.io/preview-replace-run"], "PREVIEW_REPLACE_TARGET_CHANGED");
 			// The backup claim survives the gap between deleting the old namespace and creating the replacement.
@@ -577,7 +579,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 						(stage === "install" || withdrawal ? !stdio && !claudePaseo : stdio?.target.templateId === stage), p3SequenceError);
 					const current = previewStatus("status", env);
 					if (stage === "install") {
-						assert(current.state === "incomplete" && current.namespacePrepared && !current.replacementPrepared, p3SequenceError);
+						assert(p3Namespace && "namespacePrepared" in current && current.state === "incomplete" && current.namespacePrepared && !current.replacementPrepared &&
+							!candidatePresent && !stdioPresent, p3SequenceError);
 					} else {
 						assert(current.state === "deployed" && current.configurationVersion === previousVersion &&
 							current.sourceSha === inputs.sourceSha && current.branchSha256 === branchHash(inputs.branch) &&
@@ -680,9 +683,22 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return;
 				}
 				const { readPendingClaudePaseoWithdrawal, withdrawalNamespaceUid } = await import(pathToFileURL(join(checkout, "deploy/ack/preview-claude-paseo-withdrawal.ts")).href);
-				const pendingWithdrawal = inputs.slot !== "p1" && liveUid() && readPendingClaudePaseoWithdrawal(namespace, kube);
+				const singleAgent = (): Promise<typeof import("./preview-single-agent.ts")> =>
+					import(pathToFileURL(join(checkout, "deploy/ack/preview-single-agent.ts")).href);
+				if (sequence?.stage === "install") assert(!(await singleAgent()).hasPreviewSingleAgentInput(slot), p3SequenceError);
+				const preparedAccess = sequence?.stage === "install"
+					? await prepareP3StatusAccess(slot, work, env, kube, p3Namespace, sequence.previousRun, () => {
+						assertMaterialsCurrent?.();
+						assertEvidenceCurrent();
+					}) : undefined;
+				const withdrawalUid = () => {
+					const uid = liveUid();
+					assert(!sequence || (uid && uid === p3Namespace?.uid), "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
+					return uid;
+				};
+				const pendingWithdrawal = inputs.slot !== "p1" && withdrawalUid() && readPendingClaudePaseoWithdrawal(namespace, preparedAccess?.read ?? kube);
 				if (pendingWithdrawal) {
-					assert(!inputs.replace && !inputs.recovery && !claudePaseo && !stdio && !browserSite, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
+					assert(!preparedAccess && !inputs.replace && !inputs.recovery && !claudePaseo && !stdio && !browserSite, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 					assertMaterialsCurrent?.();
 					assertEvidenceCurrent();
 					const uid = withdrawalNamespaceUid(pendingWithdrawal.scope);
@@ -695,13 +711,14 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					result.passed = true;
 					return;
 				}
-				const currentUid = inputs.slot !== "p1" && liveUid();
+				const currentUid = inputs.slot !== "p1" && withdrawalUid();
 				const withdrawing = !claudePaseo && !stdio && !inputs.replace && !inputs.recovery && !browserSite && currentUid &&
-					readPreviewCandidateWithdrawalAdoption(namespace, currentUid, kube);
+					readPreviewCandidateWithdrawalAdoption(namespace, currentUid, preparedAccess?.read ?? kube);
 				assert(!expiredCandidateScopeSha256 || withdrawing, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
 				if (withdrawing) {
+					assert(!preparedAccess, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 					const uid = withdrawing.receipt.namespaceUid;
 					assert(withdrawing.branch !== undefined
 						? before.state === "incomplete" && withdrawing.branch === inputs.branch
@@ -719,6 +736,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return;
 				}
 				assert(!expiredCandidateScopeSha256, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
+				preparedAccess?.assertInitial();
 				if (before.state !== "deployed" && !continuedUid && !resumePreparation) {
 					const live = readNamespace();
 					if (live?.annotations?.[annotation("previous-uid")] && live.annotations[annotation("prepared-source")]) {
@@ -734,8 +752,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assertEvidenceCurrent();
 				checkCandidate();
 				if (browserSite) assert(precheckBrowserSite(browserSite, inputs.branch, inputs.replace, kube) === fixtureUid, "PREVIEW_BROWSER_SITE_INVALID");
-				const { hasPreviewSingleAgentInput, readInstalledPreviewSingleAgentRelease, previewSingleAgentRelease }:
-					typeof import("./preview-single-agent.ts") = await import(pathToFileURL(join(checkout, "deploy/ack/preview-single-agent.ts")).href);
+				const { hasPreviewSingleAgentInput, readInstalledPreviewSingleAgentRelease, previewSingleAgentRelease } = await singleAgent();
 				const lookupCreatorBranch = (runId: string, attempt: string) => bootstrapBranchHash(runId, attempt, original, undefined, inputs.slot);
 				const liveBeforeWrite = readNamespace();
 				const auditFailureLogs = logsReady;
@@ -777,7 +794,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					replacement = record.reserve({ slot: inputs.slot, namespace, oldUid: uid, installationId: installed.installationId,
 						branchSha256: branchHash(inputs.branch), sourceSha: inputs.sourceSha, ...writer });
 					destroy(uid);
-				}, lookupCreatorBranch, fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo));
+				}, lookupCreatorBranch, fixtureUid ?? claudePaseo?.claudePaseo.namespaceUid, admitted, Boolean(claudePaseo), preparedAccess);
 				if (replacement) {
 					prepareReplacement(replacement);
 					return;
@@ -796,7 +813,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					Object.assign(recovery, admitted, { outcome: "admitted" });
 					return admitted;
 				} : undefined;
-				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery, (claudePaseo || stdio) ? checkCandidate : undefined);
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery, (claudePaseo || stdio) ? checkCandidate : undefined, preparedAccess);
 				logsReady = true;
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();

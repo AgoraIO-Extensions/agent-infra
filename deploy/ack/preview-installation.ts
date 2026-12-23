@@ -29,6 +29,7 @@ import {
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { prefixPattern } from "../release/image-mirror.ts";
+import type { PreparedP3Access } from "./preview-bootstrap.ts";
 import type { PreviewRecoveryAdmission } from "./preview-recovery.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { matchesInstalledPreviewSlot, previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -709,12 +710,14 @@ function validWriter(runId: unknown, attempt: unknown): boolean {
 	);
 }
 
-function readStatusMarker(slot: Slot) {
-	return json(kube(slot, ["get", "secret", "preview-slot-status", "-n", loadPreviewLane(slot).namespace, "--ignore-not-found", "-o", "json"]));
+function readStatusMarker(slot: Slot, checkMarker?: (raw: string) => void) {
+	const raw = kube(slot, ["get", "secret", "preview-slot-status", "-n", loadPreviewLane(slot).namespace, "--ignore-not-found", "-o", "json"]);
+	checkMarker?.(raw);
+	return json(raw);
 }
 
 /** The namespace's data belongs to a branch until the namespace is destroyed. */
-export function assertPreviewBranch(slot: Slot, expected?: string, initial = liveNamespace(slot)): string | undefined {
+export function assertPreviewBranch(slot: Slot, expected?: string, initial = liveNamespace(slot), checkMarker?: (raw: string) => void): string | undefined {
 	const { namespace } = loadPreviewLane(slot);
 	if (!initial) return;
 	const id = namespaceIdentity(slot, initial);
@@ -786,7 +789,7 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 		);
 	} else {
 		check(!records.length, "PREVIEW_SLOT_HISTORY_INVALID");
-		const status = readStatusMarker(slot);
+		const status = readStatusMarker(slot, checkMarker);
 		emptyMarker = status;
 		const field = (name: string) =>
 			Buffer.from(status?.data?.[name] ?? "", "base64").toString("utf8");
@@ -812,7 +815,7 @@ export function assertPreviewBranch(slot: Slot, expected?: string, initial = liv
 			last?.revision === row?.revision &&
 			last?.status === row?.status &&
 			isDeepStrictEqual(records, helmRecords(slot)) &&
-			(row || isDeepStrictEqual(emptyMarker, readStatusMarker(slot))),
+			(row || isDeepStrictEqual(emptyMarker, readStatusMarker(slot, checkMarker))),
 		"PREVIEW_SLOT_HISTORY_CHANGED",
 	);
 	return branch;
@@ -838,8 +841,9 @@ function initialBranchHash(
 
 function deploymentOwnerHash(slot: Slot, meta: NonNullable<ReturnType<typeof liveNamespace>>, requestedHash: string,
 	status: { branchSha256?: string }, writer: { runId: string; attempt: string },
-	creatorBranchHash: (runId: string, attempt: string) => string, expected?: string, creatorHash?: string) {
-	const owner = assertPreviewBranch(slot, expected, meta);
+	creatorBranchHash: (runId: string, attempt: string) => string, expected?: string, creatorHash?: string,
+	checkMarker?: (raw: string) => void) {
+	const owner = assertPreviewBranch(slot, expected, meta, checkMarker);
 	if (owner) check(spawnSync("git", ["check-ref-format", "refs/heads/" + owner], { stdio: "ignore" }).status === 0, "PREVIEW_SLOT_HISTORY_INVALID");
 	const ownerHash = owner ? createHash("sha256").update(owner).digest("hex") :
 		(creatorHash ?? initialBranchHash(selection(slot), meta, writer, requestedHash, creatorBranchHash));
@@ -869,10 +873,13 @@ export function preparePreviewDeployment(
 	requiredUid?: string,
 	recovery?: PreviewRecoveryAdmission,
 	requireReadyInstallation = false,
+	prepared?: PreparedP3Access,
 ): string | null {
 	const { namespace } = loadPreviewLane(slot);
 	const selected = selection(slot);
 	const meta = liveNamespace(slot);
+	if (prepared) check(selected === "p3" && !replace && !recovery && status.state === "incomplete" &&
+		isDeepStrictEqual(meta, prepared.initial), "PREVIEW_SLOT_HISTORY_CHANGED");
 	check(!requireReadyInstallation || (status.state === "deployed" &&
 		meta?.labels["agent-infra.agora.io/preview-status"] === "ready" && meta.uid === requiredUid),
 		"PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
@@ -923,11 +930,12 @@ export function preparePreviewDeployment(
 			check(meta.finalizers?.includes(`agent-infra.agora.io/${selected}-bootstrap`) &&
 				!meta.annotations?.[`agent-infra.agora.io/${selected}-destroy-uid`] &&
 				isDeepStrictEqual(meta, liveNamespace(slot)), "PREVIEW_SLOT_HISTORY_CHANGED");
-			kube(slot, ["apply", "--server-side", "--field-manager=agent-infra-preview-deploy", "-f",
+			if (!prepared) kube(slot, ["apply", "--server-side", "--field-manager=agent-infra-preview-deploy", "-f",
 				join(slot.laneRoot, "environments", selected, "deploy-access.yaml")]);
 		}
 		const { owner, ownerHash } = deploymentOwnerHash(slot, meta, requestedHash, status, writer, creatorBranchHash,
-			replace ? undefined : branch, creatorHash);
+			replace ? undefined : branch, creatorHash, prepared?.checkMarker);
+		if (prepared) check(!owner, "PREVIEW_SLOT_HISTORY_INVALID");
 		if (ownerHash === requestedHash) return id.uid;
 		check(!requiredUid, "PREVIEW_INSTALLATION_ID_MISMATCH");
 		check(replace, "PREVIEW_SLOT_OCCUPIED");
