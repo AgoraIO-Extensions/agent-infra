@@ -73,7 +73,6 @@ function ordinary(value, uid) {
 	const read = (path) => JSON.parse(Buffer.from(value.files[path], "base64"));
 	delete value.files[initialEvidenceFile];
 	value.namespaceUid = uid;
-	value.version = "44444444-4444-4444-8444-444444444444";
 	for (const path of [
 		".secrets/p3/material/installation.json",
 		"environments/p3/deploy-materials.json",
@@ -180,7 +179,7 @@ function ordinary(value, uid) {
 	return value;
 }
 
-function liveCluster(value, world) {
+function liveCluster(value, world, creator) {
 	const objects = previewAdmissionResponses(
 		"p3",
 		value.namespaceUid,
@@ -190,7 +189,7 @@ function liveCluster(value, world) {
 	meta.labels[label + "preview-status"] = "initializing";
 	meta.finalizers = [label + "p3-bootstrap"];
 	meta.annotations = {
-		[label + "p3-created-attempt"]: "42/1",
+		[label + "p3-created-attempt"]: creator,
 		[label + "p3-prepared-source"]: p3Application,
 		[label + "p3-created-branch-sha256"]: p3Branch,
 		[label + "p3-previous-uid"]: "",
@@ -205,7 +204,10 @@ function liveCluster(value, world) {
 			[label + "session-eci-plan"]: "3".repeat(64),
 		});
 	}
-	world.state.kubeSystemUid = fixtureClusterUid;
+	world.state.namespaceUid = value.namespaceUid;
+	world.state.kubeSystemUid = JSON.parse(
+		Buffer.from(value.files["environments/p3/lane.json"], "base64"),
+	).cluster.kubeSystemUid;
 	const kubectl = (args) => {
 		const [verb, resource, name] = args;
 		const object = objects[resource + "/" + name];
@@ -265,20 +267,17 @@ async function refuseCacheDrift(world, names, attempt) {
 	}
 }
 
-export async function measureInitialNetwork(t, f, env) {
-	const root = realpathSync(f.dir);
+// Both the publisher and the installation fixture use the probe's exact
+// sealed bytes. The preparation attempt and installation belong to the caller.
+export async function measureInitialPackage(t, directory, env, input, creator) {
+	const root = realpathSync(directory);
 	const inbox = join(root, ".local/state/agent-infra/private/inbox");
 	const dir = join(root, "probe");
 	for (const path of [inbox, dir])
 		mkdirSync(path, { recursive: true, mode: 0o700 });
-	const source = JSON.parse(readFileSync(f.sourceFile));
 	const world = cluster();
-	const value = ordinary(
-		decodePreviewConfigurationPackage(source.data["configuration-package"])
-			.package,
-		world.state.namespaceUid,
-	);
-	const { kubectl, objects, meta } = liveCluster(value, world);
+	const value = ordinary(input, input.namespaceUid ?? world.state.namespaceUid);
+	const { kubectl, objects, meta } = liveCluster(value, world, creator);
 	const draft = join(inbox, "draft.json");
 	writeFileSync(draft, JSON.stringify(value), { mode: 0o600 });
 	const home = process.env.HOME;
@@ -519,7 +518,6 @@ export async function measureInitialNetwork(t, f, env) {
 	}
 	// Unknown cache state must not disable UID-checked cleanup or touch a cache.
 	const isolated = cluster();
-	isolated.state.kubeSystemUid = fixtureClusterUid;
 	for (const [key, item] of world.objects)
 		isolated.objects.set(key, structuredClone(item));
 	const cleanupDir = join(root, "uncertain-cache-cleanup");
@@ -528,8 +526,7 @@ export async function measureInitialNetwork(t, f, env) {
 	cpSync(join(dir, "manifests"), join(cleanupDir, "manifests"), {
 		recursive: true,
 	});
-	const live = liveCluster(value, isolated);
-	isolated.state.kubeSystemUid = fixtureClusterUid;
+	const live = liveCluster(value, isolated, creator);
 	const metadata = probeMetadata(isolated, plan.nodes[0].names);
 	await assert.rejects(
 		recordProbeStepV1({
@@ -617,6 +614,11 @@ export async function measureInitialNetwork(t, f, env) {
 		(v) => {
 			delete v.files[initialEvidenceFile];
 		},
+		(v) => {
+			const legacy = structuredClone(evidence);
+			delete legacy.namespace.initialNetwork;
+			v.files[initialEvidenceFile] = b64(JSON.stringify(legacy));
+		},
 	]) {
 		const other = structuredClone(complete);
 		change(other);
@@ -625,12 +627,30 @@ export async function measureInitialNetwork(t, f, env) {
 			/PREVIEW_INITIAL_NETWORK_INVALID/,
 		);
 	}
+	process.env = original;
+	process.env.HOME = home;
+	return { kubectl, chart, binding, world, complete, meta };
+}
+
+export async function measureInitialNetwork(t, f, env) {
+	const source = JSON.parse(readFileSync(f.sourceFile));
+	const previous = decodePreviewConfigurationPackage(
+		source.data["configuration-package"],
+	);
+	const { kubectl, chart, binding, world, complete, meta } =
+		await measureInitialPackage(
+			t,
+			f.dir,
+			env,
+			{
+				...previous.package,
+				version: "44444444-4444-4444-8444-444444444444",
+			},
+			"42/1",
+		);
 	// Only the external storage is simulated. Exercise the normal conditional
 	// publisher and read the resulting named package in precheck and Apply.
 	let stored = { apiVersion: "v1", kind: "Secret", ...source };
-	const previous = decodePreviewConfigurationPackage(
-		source.data["configuration-package"],
-	).binding;
 	const operations = [];
 	const result = provisionPreviewConfigurationPackage(
 		complete,
@@ -649,15 +669,13 @@ export async function measureInitialNetwork(t, f, env) {
 			return "secret/p3-input-source";
 		},
 		{
-			version: previous.version,
+			version: previous.binding.version,
 			resourceVersion: source.metadata.resourceVersion,
 		},
 	);
 	assert.deepEqual(operations, ["get", "replace", "get"]);
 	assert.deepEqual(result, binding);
 	writeFileSync(f.sourceFile, JSON.stringify(stored));
-	process.env = original;
-	process.env.HOME = home;
 	meta.labels[label + "preview-status"] = "ready";
 	meta.finalizers = [];
 	return { kubectl, chart, binding, world };

@@ -1,17 +1,12 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { before, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import { appSourceExports } from "../deploy/ack/app-executor.ts";
 import { readPreviewCandidateWithdrawalAdoption } from "../deploy/ack/preview-candidate-adoption.ts";
@@ -22,6 +17,7 @@ import {
 	previewConfigurationPackageBinding,
 	previewConfigurationVersionPath,
 } from "../deploy/ack/preview-configuration-package.ts";
+import { initialEvidenceFile } from "../deploy/ack/preview-initial-evidence.ts";
 import {
 	installationObjects,
 	writer,
@@ -31,7 +27,6 @@ import {
 	p3Deadline,
 	p3Application as source,
 } from "../deploy/ack/preview-p3-sequence.ts";
-import { writeNetworkPolicyEvidence } from "./support/networkpolicy-evidence.mjs";
 import { approvedBytes } from "./support/p3-preview-release.mjs";
 
 const namespace = "agent-infra-preview-p3";
@@ -116,19 +111,11 @@ before(async () => {
 	}
 });
 
+let sealed;
 async function fixture(t) {
 	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 3600000 });
 	const root = mkdtempSync(join(tmpdir(), "p3-install-"));
 	t.after(() => rmSync(root, { force: true, recursive: true }));
-	await writeNetworkPolicyEvidence(root, {
-		namespace,
-		namespaceUid: uid,
-		kubeSystemNamespaceUid: clusterUid,
-	});
-	const evidence = JSON.parse(
-		readFileSync(join(root, "networkpolicy-evidence.json")),
-	);
-	evidence.namespace.platformAgentAdmissionSha256 = sha("synthetic");
 	const env = {
 		GITHUB_REPOSITORY: repository,
 		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy-preview.yml@refs/heads/main`,
@@ -191,7 +178,7 @@ async function fixture(t) {
 		version: clusterUid,
 	};
 	const materials = { "material/relay-key": "text" };
-	const files = {
+	const inputs = {
 		"values-p3.yaml": "{}",
 		"values-generic-chart-p3.yaml": "{}",
 		"environments/p3/lane.json": {
@@ -201,8 +188,8 @@ async function fixture(t) {
 			cluster: { kubeSystemUid: clusterUid },
 			productionHosts: [],
 			images: {
-				pullPrefix: "fixture",
-				releasePullPrefix: "fixture/preview/p3",
+				pullPrefix: "registry.example/project/agent-infra",
+				releasePullPrefix: "registry.example/project/agent-infra/preview/p3",
 			},
 		},
 		"environments/p3/certificate.json": {
@@ -229,8 +216,53 @@ async function fixture(t) {
 			installationId,
 			namespaceUid: uid,
 		},
-		".secrets/p3/evidence.json": evidence,
 	};
+	// Measure once before the first writer's clock, then isolate every case's
+	// mutable fields. Never refresh the evidence when a test changes an input.
+	if (!sealed) {
+		const { measureInitialPackage } = await import(
+			"./support/p3-initial-network.mjs"
+		);
+		const now = Date.now();
+		t.mock.timers.setTime(now - 60_000);
+		const { complete } = await measureInitialPackage(
+			t,
+			root,
+			env,
+			{
+				...profile,
+				sourceSha: env.PREVIEW_PRIVATE_SHA,
+				files: data(inputs),
+			},
+			metadata.annotations[key + "p3-created-attempt"],
+		);
+		t.mock.timers.setTime(now);
+		sealed = complete;
+	}
+	const files = Object.fromEntries(
+		Object.entries(sealed.files).map(([path, bytes]) => {
+			const text = Buffer.from(bytes, "base64").toString();
+			return [
+				path,
+				path === initialEvidenceFile ||
+				path === "environments/p3/deploy-access.yaml"
+					? JSON.parse(text)
+					: text,
+			];
+		}),
+	);
+	const original = structuredClone(files);
+	// Preserve the sealed archive even in negative cases. Only the delivered
+	// inputs explicitly mutated by the scenario differ from its exact bytes.
+	const delivered = () =>
+		Object.fromEntries(
+			Object.entries(files).map(([path, value]) => [
+				path,
+				isDeepStrictEqual(original[path], value)
+					? sealed.files[path]
+					: encode(value),
+			]),
+		);
 	const objects = installationObjects(profile, {});
 	const rules = (name) =>
 		objects.find((o) => o.kind === "ClusterRole" && o.metadata.name === name)
@@ -281,18 +313,13 @@ async function fixture(t) {
 				resourceVersion: "12",
 			};
 			if (name === "p3-deploy-input") {
-				const config = {
-					...profile,
-					sourceSha: env.PREVIEW_PRIVATE_SHA,
-					files: data(files),
-				};
-				const binding = previewConfigurationPackageBinding(config);
+				const binding = previewConfigurationPackageBinding(sealed);
 				const packed = gzipSync(
 					JSON.stringify({
-						...config.files,
+						...delivered(),
 						[previewConfigurationVersionPath]: encode(binding),
 						[previewConfigurationArchivePath]:
-							configurationArchiveBytes(config).toString("base64"),
+							configurationArchiveBytes(sealed).toString("base64"),
 					}),
 				);
 				return JSON.stringify({
