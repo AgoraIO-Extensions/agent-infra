@@ -512,6 +512,23 @@ PR Gate 的跳过理由见该 PR 的 GitHub Actions Summary。复现性质测试
 6. 每步独占预留在 `~/.local/state/dev-agents/agent-infra/p3-6045/`。只用原生响应的 `workflow_run_id` 定位同次运行，
    按原队列与首次 attempt 回读成功后才继续。若进程中断、编号缺失或写入结果未知，保留预留，只对账，禁止重投或手填回执。
 
+#### 原 p3 来源检查的下载失败接续
+
+[#6061](https://github.com/AgoraIO-Extensions/agent-infra/issues/6061) 仅适用于
+[51348330462/1](https://github.com/AgoraIO-Extensions/agent-infra/actions/runs/51348330462/attempts/1)。
+[重跑](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)沿用原派发提交与工作流，
+attempt 递增，无法通过[首次检查绑定](../../deploy/ack/preview-source-check.ts)。接续使用合入修复后的受保护 main，
+每笔运行仍用各自预留的执行头，应用版本、派单和许可沿用上文。最晚北京时间 2026-12-24 21:38:29 失效。
+
+1. 原发布组核对已加载的守卫、原许可、任务、队列和原件。原检查的 `.intent` 和 `.run` 只读保留。
+   守卫按原生运行及首次 attempt 核对原执行头、发起者、全部十项作业、来源准入成功及下载步骤失败，
+   核实安装、投递、检查、镜像和 Apply 均未执行。
+2. 仅此一次，原 `check-input-source` 请求的单一标准输出重定向只把末名换成
+   `check-input-source.51348330462-1.run`。守卫独占创建同干名 `.intent`，绑定原运行、attempt 和新派发头。
+   任一文件已存在、回读有冲突或结果未知时停止并对账。
+3. 新编号的首次 attempt 成功后，核对同次检查作业的 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、运行和 attempt。
+   原失败与新成功均须可回读，才按原顺序继续 `prepare-namespace` 和 `deploy`。后续每步重新核对，失败不追加接续。
+
 ## 部署与镜像同步 runner 镜像
 
 合入后，从对应 main 提交的 [CI runner image 工作流](../../.github/workflows/ci-runner-image.yml)

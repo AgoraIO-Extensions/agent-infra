@@ -77,16 +77,23 @@ jobs:
       - name: Download trusted executor code
         env:
           EXECUTOR_SOURCE_SHA: ${{ github.sha }}
+          P3_ARCHIVE_BUDGET: ${{ github.event.inputs.slot == 'p3' && github.event.inputs.branch == 'main' && github.event.inputs.source_sha == '510c6e9f731700ef4689ea7ead376f42ce6974b6' && github.run_attempt == 1 && github.event.inputs.parent_run_id != '' && github.event.inputs.parent_attempt == '1' }}
         run: |
           set -euo pipefail
           [[ "$EXECUTOR_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          archive_options=(--max-time 60)
+          metadata_options=(--max-time 20)
+          if [[ "$P3_ARCHIVE_BUDGET" == true ]]; then
+            archive_options=(--speed-limit 4096 --speed-time 60 --max-time 180 --retry-max-time 120)
+            metadata_options+=(--retry-max-time 65)
+          fi
           archive="$RUNNER_TEMP/executor.tar.gz"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors \
+            --connect-timeout 10 "${archive_options[@]}" --retry 3 --retry-all-errors \
             "https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/$EXECUTOR_SOURCE_SHA" --output "$archive"
           metadata="$RUNNER_TEMP/executor-commit.json"
           curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            --connect-timeout 10 --max-time 20 --retry 3 --retry-all-errors \
+            --connect-timeout 10 "${metadata_options[@]}" --retry 3 --retry-all-errors \
             "https://api.github.com/repos/AgoraIO-Extensions/agent-infra/git/commits/$EXECUTOR_SOURCE_SHA" --output "$metadata"
           expected_tree=$(/home/runner/externals/node24/bin/node -e '
             const m=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));

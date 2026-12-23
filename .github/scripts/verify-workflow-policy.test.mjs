@@ -1272,6 +1272,54 @@ test("isolated maintenance bounds download and retry time and requires trusted c
 });
 
 test("isolated bootstrap downloads a progressing archive and fails closed on stalled or untrusted source", async (t) => {
+  const workflow = YAML.parse(await fs.readFile(path.join(workflowDirectory, "maintain-ack-4405.yml"), "utf8"));
+  await exerciseBootstrap(t, workflow.jobs.maintain.steps[0].run);
+});
+
+test("p3 executor gives progressing downloads time without exceeding the shortest bootstrap budget", async (t) => {
+  const workflows = await actualWorkflows();
+  const writer = workflows["preview-writer.yml"].jobs;
+  const script = writer.publish_inputs.steps[0].run;
+  const sites = [writer.publish_inputs, writer.apply, writer.ensure_images,
+    workflows["deploy-preview.yml"].jobs.precheck_browser_site, workflows["prepare-preview-images.yml"].jobs.registry_target];
+  const [archive, metadata] = script.split("\nmetadata=");
+  const duration = (part, key) => Number(part.match(new RegExp("--" + key + " (\\d+)"))?.[1]);
+  const maximum = duration(archive.split("then\n")[1], "max-time");
+  const estimate = 60 * 17076994 / 12139733;
+  assert.ok(estimate > 60 && maximum > estimate);
+  assert.match(archive, /--speed-limit 4096 --speed-time 60/);
+  assert.match(archive, /archive_options=\(--max-time 60\)/);
+  assert.match(archive, /metadata_options=\(--max-time 20\)/);
+  assert.match(metadata, /"\$\{metadata_options\[@\]\}" --retry 3 --retry-all-errors/);
+  // A transfer may start just before curl's retry window closes.
+  const transfer = maximum + duration(archive, "retry-max-time");
+  const metadataFetch = duration(archive.split("metadata_options=(")[1], "max-time") +
+    duration(archive.split("metadata_options+=")[1], "retry-max-time");
+  assert.equal(transfer + metadataFetch, 385);
+  for (const job of sites) {
+    const step = job.steps[0];
+    assert.equal(step.run, script);
+    assert.equal(step.env.EXECUTOR_SOURCE_SHA, "${{ github.sha }}");
+    assert.match(step.env.P3_ARCHIVE_BUDGET, /slot == 'p3'.*branch == 'main'.*source_sha == '510c6e9f731700ef4689ea7ead376f42ce6974b6'.*github.run_attempt == 1/);
+    assert.ok(transfer + metadataFetch + 30 < (step["timeout-minutes"] ?? job["timeout-minutes"]) * 60);
+  }
+  for (const mutate of [
+    step => { step.env.P3_ARCHIVE_BUDGET = "true"; },
+    step => { step.run = step.run.replace("--retry-max-time 120", "--retry-max-time 600"); },
+    step => { step.run = step.run.replace("--max-time 180", "--max-time 60"); },
+    step => { step.run = step.run.replace("--retry-max-time 65", "--retry-max-time 0"); },
+    step => { step.run = step.run.replace("--proto '=https'", "--insecure"); },
+    step => { step.run = step.run.replace("m.sha!==process.env.EXECUTOR_SOURCE_SHA||", ""); },
+    step => { step.run = step.run.replace('!= "$expected_tree"', '!= "$expected_tree" && false'); },
+  ]) {
+    const changed = structuredClone(workflows);
+    mutate(changed["preview-writer.yml"].jobs.publish_inputs.steps[0]);
+    assert.ok(validateWorkflowDocuments(changed).some(error => error.startsWith("Preview ")));
+  }
+  await exerciseBootstrap(t, script, true);
+});
+
+async function exerciseBootstrap(t, bootstrap, preview = false) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "maintenance-bootstrap-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const fixture = path.join(root, "fixture");
@@ -1288,8 +1336,6 @@ test("isolated bootstrap downloads a progressing archive and fails closed on sta
   const mismatch = "b".repeat(40);
   const download = "/AgoraIO-Extensions/agent-infra/tar.gz/" + source;
   const metadata = "/repos/AgoraIO-Extensions/agent-infra/git/commits/" + source;
-  const workflow = YAML.parse(await fs.readFile(path.join(workflowDirectory, "maintain-ack-4405.yml"), "utf8"));
-
   for (const [name, failure, fetchedMetadata] of [
     ["progress", undefined, true],
     ["stall", /curl: \(28\).*Operation too slow/, false],
@@ -1297,6 +1343,12 @@ test("isolated bootstrap downloads a progressing archive and fails closed on sta
     ["bad-commit", /EXECUTOR_SOURCE_COMMIT_MISMATCH/, true],
     ["bad-archive", /tar:/, true],
     ["bad-tree", /EXECUTOR_SOURCE_TREE_MISMATCH/, true],
+    ...(preview ? [
+      ["truncated", /curl: \(18\)/, false],
+      ["metadata-truncated", /curl: \(18\)/, true],
+      ["truncated-retry", undefined, true],
+      ["wrong-retry-tree", /EXECUTOR_SOURCE_TREE_MISMATCH/, true],
+    ] : []),
   ]) {
     await t.test(name, async () => {
       const workspace = await fs.mkdtemp(path.join(root, "workspace-"));
@@ -1306,12 +1358,20 @@ test("isolated bootstrap downloads a progressing archive and fails closed on sta
       const server = createServer((request, response) => {
         requests.push(request.url);
         if (request.url === metadata) {
+          if (name === "metadata-truncated") {
+            response.writeHead(200, { "Content-Length": 100, Connection: "close" });
+            response.end("{");
+            return;
+          }
           response.end(JSON.stringify({
             sha: name === "bad-commit" ? mismatch : source,
-            tree: { sha: name === "bad-tree" ? mismatch : tree },
+            tree: { sha: name === "bad-tree" || name === "wrong-retry-tree" ? mismatch : tree },
           }));
         } else if (request.url === download && name !== "http-error") {
-          if (name === "progress" || name === "stall") {
+          if ((name === "truncated" || name.includes("retry")) && requests.length === 1) {
+            response.writeHead(200, { "Content-Length": content.length, Connection: "close" });
+            response.end(content.subarray(0, content.length / 2));
+          } else if (name === "progress" || name === "stall") {
             response.setHeader("Content-Length", content.length);
             response.write(content.subarray(0, 1));
             if (name === "progress") {
@@ -1338,17 +1398,17 @@ test("isolated bootstrap downloads a progressing archive and fails closed on sta
         const origin = "http://127.0.0.1:" + server.address().port;
         // Run the real bootstrap against fixture endpoints with a 60x faster archive clock.
         // The policy tests above pin production TLS and retry settings.
-        const script = workflow.jobs.maintain.steps[0].run
+        const script = bootstrap
           .replaceAll(/https:\/\/(?:codeload|api)\.github\.com/g, origin)
           .replaceAll("--proto '=https'", "--proto '=http'")
-          .replace(/--max-time (\d+)/, (_, seconds) => "--max-time " + Number(seconds) / 60)
+          .replace(/--max-time (60|180|480)\b/g, (_, seconds) => "--max-time " + Number(seconds) / 60)
           .replace("--speed-time 60", "--speed-time 1")
           .replace("--speed-limit 4096", "--speed-limit 1")
-          .replaceAll("--retry 3", "--retry 0")
+          .replaceAll("--retry 3", name.includes("retry") ? "--retry 1" : "--retry 0")
           .replaceAll("/home/runner/externals/node24/bin", path.dirname(process.execPath));
         const result = promisify(execFile)("bash", ["--noprofile", "--norc", "-c", script], {
           env: {
-            ...env, RUNNER_TEMP: runnerTemp, GITHUB_WORKSPACE: workspace,
+            ...env, P3_ARCHIVE_BUDGET: String(preview), RUNNER_TEMP: runnerTemp, GITHUB_WORKSPACE: workspace,
             GITHUB_PATH: receipt, EXECUTOR_SOURCE_SHA: source,
           },
           timeout: 12_000,
@@ -1360,14 +1420,14 @@ test("isolated bootstrap downloads a progressing archive and fails closed on sta
           await result;
           assert.equal((await fs.readFile(receipt, "utf8")).trim(), path.dirname(process.execPath));
         }
-        assert.deepEqual(requests, fetchedMetadata ? [download, metadata] : [download]);
+        assert.deepEqual(requests, [download, ...(name.includes("retry") ? [download] : []), ...(fetchedMetadata ? [metadata] : [])]);
       } finally {
         server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
       }
     });
   }
-});
+}
 
 test("Agent volume maintenance runs only from protected main, keeps its Environments and shares the production write queue", async () => {
   const original = await actualWorkflows();
