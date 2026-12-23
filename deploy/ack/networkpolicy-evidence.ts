@@ -91,7 +91,16 @@ export function parseNetworkPolicyEvidence(value: unknown) {
 	text(evidence.cluster.kubeSystemNamespaceUid, uidPattern, "EVIDENCE_INVALID");
 	text(evidence.cluster.clusterId, /^[A-Za-z0-9-]{1,64}$/, "EVIDENCE_INVALID");
 	const p3 = evidence.namespace?.name === "agent-infra-preview-p3";
-	record(evidence.namespace, ["name", "uid", ...(p3 ? ["platformAgentAdmissionSha256"] : [])], "EVIDENCE_INVALID");
+	const initial = p3 && Object.hasOwn(evidence.namespace, "initialNetwork");
+	record(evidence.namespace, ["name", "uid", ...(p3 ? ["platformAgentAdmissionSha256"] : []),
+		...(initial ? ["initialNetwork"] : [])], "EVIDENCE_INVALID");
+	if (initial) {
+		const binding = record(evidence.namespace.initialNetwork,
+			["applicationSha", "executorSha", "inputsSha256", "networkSha256", "probeImage"], "EVIDENCE_INVALID");
+		for (const key of ["applicationSha", "executorSha"]) text(binding[key], /^[a-f0-9]{40}$/u, "EVIDENCE_INVALID");
+		for (const key of ["inputsSha256", "networkSha256"]) text(binding[key], hex64, "EVIDENCE_INVALID");
+		text(binding.probeImage, /^[a-z0-9][a-z0-9./_:-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/u, "EVIDENCE_INVALID");
+	}
 	if (p3) text(evidence.namespace.platformAgentAdmissionSha256, hex64, "EVIDENCE_INVALID");
 	text(
 		evidence.namespace.name,

@@ -1067,7 +1067,7 @@ function importsEnvironment(container, keys) {
 	return container.envFrom?.some((source) => keys.some((key) =>
 		!explicit.has(key) && key.startsWith(source.prefix ?? "")));
 }
-function workerNetworkEnvironmentV1(container, namespace) {
+export function workerNetworkEnvironmentV1(container, namespace) {
 	if (!container || importsEnvironment(container, workerNetworkEnvironment))
 		fail("WORKER_CONFIGURATION_UNVERIFIABLE");
 	const environment = {};
@@ -1286,7 +1286,7 @@ export function projectNamedWorkerNetworkConfigV1(network, worker, namespace) {
 }
 
 /** The Worker pod labels, rendered Deployment selector and every Service that selects the Worker. */
-function workerSelectors(rendered) {
+export function workerSelectors(rendered) {
 	const podLabels = rendered.worker.spec?.template?.metadata?.labels ?? {};
 	const selectors = [];
 	const deploymentSelector = rendered.worker.spec?.selector;

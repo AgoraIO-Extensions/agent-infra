@@ -18,6 +18,8 @@ import { captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendi
 import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
+import { p3Application } from "./preview-p3-sequence.ts";
+import { verifyInitialCandidate } from "./preview-initial-network.ts";
 import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
 import { bootstrapPreviewRegistryPull, verifyRenderedPreviewRegistry } from "./preview-registry-bootstrap.ts";
@@ -47,6 +49,7 @@ type Input = {
 	checkCandidateApp?: (stdio?: boolean) => Promise<void>;
 	expiredCandidateScopeSha256?: string;
 	recovery?: PreviewRecoveryTarget;
+	initialConfigurationSha256?: string;
 };
 
 const services = {
@@ -71,7 +74,7 @@ function adoptionAssemblySha256(valuesArgs: readonly string[]) {
 	return previewCandidateSha256(JSON.stringify(recipe));
 }
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256 }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, readPreviewClaudePaseoCandidate, readPreviewPaseoStdioSelection, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -498,9 +501,13 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		postgresInitializationSecret: approved.postgresInitializationSecret, options: { expectedUid: namespaceUid, pending, candidateBinding, candidateAdoptionToken, paseoStdioBinding, paseoStdioWriter, expiredCandidateScopeSha256 }, provenance, kube, helm,
 		browserSite: pending ? undefined : fixture, browserSiteRevision,
 	});
-	const gate = async (candidate: Awaited<ReturnType<typeof render>>) => {
+	const gate = async (candidate: Awaited<ReturnType<typeof render>>, pending: boolean) => {
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
 		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage });
+		if (initialConfigurationSha256 !== undefined || (selected === "p3" && target.source.sha === p3Application && target.source.branch === "main" && !installed && !recovery)) {
+			assert(selected === "p3" && initialConfigurationSha256 && externalAgentAdmission, "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
+			await verifyInitialCandidate({ laneRoot: slot.laneRoot, env, manifestPath: candidate.manifestPath, release: target, pending, kube, configurationSha256: initialConfigurationSha256 });
+		}
 		runPreviewNetworkPolicy({ slot, workspace, work, manifestPath: candidate.manifestPath, env, helm, externalAgentAdmission });
 		checkState();
 	};
@@ -525,7 +532,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	};
 	const single = staged.values.claudePaseoCandidate || stdioSelection || previousStdio || pendingInstall ? undefined :
 		await previewSingleAgentRelease(slot, staged, helm, kube, Boolean(installed));
-	await gate(staged);
+	await gate(staged, true);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	checkCandidate();
 	let archive: string;
@@ -561,7 +568,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const final = await render(false);
 	const manifestSha256 = createHash("sha256").update(final.manifest).digest("hex");
 	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
-	await gate(final);
+	await gate(final, false);
 	if (activeBinding) {
 		const api = current?.configuration?.api ?? {};
 		assert(installed && !Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);

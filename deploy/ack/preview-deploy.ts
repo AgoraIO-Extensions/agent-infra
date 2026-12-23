@@ -802,6 +802,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared);
 				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent,
+					initialConfigurationSha256: sequence?.stage === "install" ? sequence.configuration : undefined,
 					assertCandidateMaterialsCurrent: (claudePaseo || stdio) ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
 			}
 		}

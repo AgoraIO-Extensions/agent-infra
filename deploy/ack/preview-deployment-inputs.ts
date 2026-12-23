@@ -19,7 +19,8 @@ import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-ch
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
-import { p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
+import { initialEvidenceFile, verifyInitialEvidence } from "./preview-initial-evidence.ts";
+import { p3Application, p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -685,6 +686,8 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const evidenceFile = read(paths.secrets + "evidence.json", !replacing);
 		const evidence = evidenceFile && parseNetworkPolicyEvidence(JSON.parse(evidenceFile.toString("utf8")));
 		if (evidence) {
+			if (evidence.namespace.initialNetwork)
+				check(sourceSha === p3Application && evidence.namespace.initialNetwork.executorSha === dispatchSha(env));
 			check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
 			if (!replacing) verifyNetworkPolicyEvidenceTime(evidence, Date.now());
 		}
@@ -796,7 +799,7 @@ function checkedBrowserSiteConfig(data: ReturnType<typeof previewData>, slot: Pr
 
 // The same preview-inputs identity owns both reads. Bind the previous
 // protected target to precheck and compare again before the conditional patch.
-function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<typeof getSecret>, id: { run: string; attempt: string }) {
+function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<typeof getSecret>, id: { run: string; attempt: string }, executorSha: string) {
 	const previous = JSON.parse(decode(target.data["binding.json"]).toString("utf8"));
 	const bytes = decode(target.data["inputs.gz"]);
 	check(previous.slot === "p3" && previous.attempt === "1" && previous.sha256 === sha(bytes) &&
@@ -819,6 +822,7 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 		prior = { value: old.package, stage: previous.p3Stage };
 	} else check(Object.keys(files).length === 2 && !Object.hasOwn(previous, "p3Stage"));
 	const stage = p3PackageStage(next, prior);
+	if (stage === "install") verifyInitialEvidence(next, p3Application, executorSha);
 	const { prefixSha256 } = configuredRegistryBinding(data, "p3", id);
 	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous])));
 	const text = [stage, previous.run, prefixSha256, fingerprint].join("/");
@@ -843,7 +847,7 @@ export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 		}
 		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
 		const sequence = p3SequenceRequest(inputs, id.attempt)
-			? sequenceInput(data, getSecret(config, "p3-deploy-input", env), id) : undefined;
+			? sequenceInput(data, getSecret(config, "p3-deploy-input", env), id, dispatchSha(env)!) : undefined;
 		data.current();
 		return `${id.run}/${id.attempt}/${site}${sequence ? "/" + sequence.text : ""}${pin}`;
 	} finally {
@@ -924,7 +928,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
 		const targetResponse = atKubectl("target", "KUBERNETES_TARGET_READ_FAILED", () => readSecret(config, name, env));
 		const target = atBoundary("target", "KUBERNETES_TARGET_INVALID", () => parseSecret(targetResponse, name));
-		const transition = sequence ? sequenceInput(data, target, id) : undefined;
+		const transition = sequence ? sequenceInput(data, target, id, dispatchSha(env)!) : undefined;
 		if (transition) {
 			check(siteCheck === `${id.run}/${id.attempt}/none/${transition.text}` && registryBinding);
 			Object.assign(registryBinding, { p3Stage: transition.stage });
@@ -1011,6 +1015,10 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		check(archived.binding.version === bind.configurationVersion && archived.binding.packageSha256 === bind.configurationSha256 &&
 			archived.binding.sourceSha === bind.commit && isDeepStrictEqual(archived.binding,
 				JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"))));
+		if (bind.p3Stage === "install") {
+			verifyInitialEvidence(archived.package, p3Application, dispatchSha(env)!);
+			check(files[initialEvidenceFile] === archived.package.files[initialEvidenceFile]);
+		}
 		onSequence?.({ stage: bind.p3Stage, previousRun: bind.previousRun, previousVersion: bind.previousVersion,
 			configuration: archived.binding.packageSha256, version: archived.binding.version });
 	}

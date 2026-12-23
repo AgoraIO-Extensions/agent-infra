@@ -321,7 +321,7 @@ export function packageFilesFromDirectory(root: string, value: { slot?: unknown;
 	};
 }
 
-function protectedPath(path: string) {
+export function protectedPackagePath(path: string) {
 	const inbox = join(realpathSync(homedir()), ".local/state/agent-infra/private/inbox");
 	assert(realpathSync(inbox) === inbox);
 	for (const parent of [dirname(inbox), inbox]) {
@@ -421,7 +421,7 @@ if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.
 	try {
 		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion] = process.argv.slice(2);
 		assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
-		protectedPath(packageFile);
+		protectedPackagePath(packageFile);
 		const value = readPreviewConfigurationPackageFile(packageFile);
 		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
 		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion

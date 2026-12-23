@@ -21,6 +21,10 @@ import {
 	requireDaily,
 	reuseP3Admission,
 } from "../deploy/release/release-candidate.mjs";
+import {
+	checkInitialCandidates,
+	measureInitialNetwork,
+} from "./support/p3-initial-network.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
 import { publisher } from "./support/preview-input-publisher.mjs";
 import { main, repository } from "./support/preview-release-fixture.mjs";
@@ -179,7 +183,7 @@ for (const [reason, change] of [
 		await assert.rejects(f.x.execute(), /PREVIEW_|MIRROR_/u);
 	});
 
-test("the existing precheck derives initial p3 installation from protected namespace inputs and rechecks them before patch", (t) => {
+test("the existing precheck derives initial p3 installation from protected namespace inputs and rechecks them before patch", async (t) => {
 	t.mock.timers.enable({ apis: ["Date"], now: start });
 	const x = p3Release(t);
 	const f = publisher(t, "p3", "prepare-namespace");
@@ -202,6 +206,13 @@ test("the existing precheck derives initial p3 installation from protected names
 	writeFileSync(f.secretFile, JSON.stringify(target));
 	writeFileSync(f.event, JSON.stringify({ inputs: x.inputs }));
 	env.GITHUB_RUN_ID = "43";
+	assert.throws(
+		() => checkBrowserSiteBeforeImages(env),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	const network = await measureInitialNetwork(t, f, env);
+	assert.deepEqual(x.dispatches, []);
+	assert.deepEqual(x.prior, []);
 	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
 	assert.match(env.PREVIEW_SITE_PRECHECK, /^43\/1\/none\/install\/42\//u);
 	writeFileSync(
@@ -214,7 +225,18 @@ test("the existing precheck derives initial p3 installation from protected names
 	assert.throws(() => publishInputs(env));
 	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, target.data);
 	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
+	x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
+	const registry = x.prepareArtifacts.find(
+		(item) => item.name === "preview-registry-target-1",
+	);
+	x.files.get(registry.id).value.prefixSha256 =
+		env.PREVIEW_SITE_PRECHECK.split("/")[5];
+	await x.execute();
+	assert.equal(x.dispatches.length, 1);
+	assert.deepEqual(x.mirrorDispatches, []);
 	assert.equal(publishInputs(env).registryBinding.p3Stage, "install");
+	await checkInitialCandidates(f, env, x, network);
 	env.GITHUB_RUN_ID = "44";
 	assert.throws(
 		() => checkBrowserSiteBeforeImages(env),

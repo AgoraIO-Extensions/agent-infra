@@ -86,10 +86,75 @@ p4、p5 和生产没有这个选项。预装只允许部署身份具名 GET，pu
 4. 来源、权限、槽位或安装身份不明、对象漂移和写入结果未知时停止，保留原计划与现场。
    只按上文的拒绝回执或同 UID 回读规则恢复，不能另起计划重发未知写入。
 5. 两类准入就绪后，由原发布负责人按[网络探针流程](RUNTIME-PREFLIGHT.md#networkpolicy-证据)采集实际行为证据。
-   p3 的 `render`、`probe` 和 `assemble` 都传入 `ACK_NAMESPACE=agent-infra-preview-p3`、
+   p3 固定应用首次普通安装按[首次 Prepare 前的网络探针](#首次-prepare-前的网络探针)执行。
+   已有候选的原探针路径在 `render`、`probe` 和 `assemble` 都传入 `ACK_NAMESPACE=agent-infra-preview-p3`、
    `ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION=p3` 和指向同一候选清单的 `ACK_RENDERED_MANIFEST_FILE`。
    p3 的 `evidence.json` 在 `namespace.platformAgentAdmissionSha256` 中绑定本槽位、namespace UID、
    安装 ID 和两件对象各自的 UID 与计划摘要。候选与回滚都要按实物再次比对。缺少摘要的旧证据、
    安装或对象身份改变时，停止使用原记录，按上述流程重新测量。准入回执不能替代网络证据。
 6. 由受保护部署重新核对本次安装、两件对象及候选与回滚清单。已验证的数据库专用 revision
    可原地升级，保留原 Helm 历史和数据库。成功后核对 Helm revision 与部署回执。
+
+## 首次 Prepare 前的网络探针
+
+仅限原发布组在原许可和截止时间内办理 p3 的 `install`。先核对 `prepare-namespace` 的创建
+attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安装 ID、集群、
+实际 namespace UID 和两对 ECI 的安装回执。此时空间仍为 `initializing`，没有 Worker。
+由原安装者分别核准探针镜像的可拉取完整引用（含真实 SHA-256）、权限和各节点容量。
+使用批准的 kubeconfig 和独占窗口。此处不增加写权限或工作流次数。
+
+1. 保留原准备包和回执。按[版本化配置包](PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)
+   在受保护 inbox 另备 0600 普通包 JSON，固定新版本、配置来源、安装标记、实际 UID、三层 values、
+   两端配置模板、具名 `worker-network.mjs`、容量和材料描述。只缺 `.secrets/p3/evidence.json`。
+   私有材料仍由原独立来源交付。核对批准的草稿文件 SHA-256 和干净的受审 main 执行器 SHA，
+   本地 Git 须含固定应用。使用 Node 24、已安装的仓库依赖和 Helm。下列值来自本次审批。
+
+   ```bash
+   umask 077
+   export ACK_NAMESPACE=agent-infra-preview-p3 ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION=p3
+   export ACK_P3_INITIAL_PACKAGE="$APPROVED_DRAFT" ACK_P3_DRAFT_SHA256="$APPROVED_DRAFT_SHA256"
+   export ACK_P3_EXECUTOR_SHA="$EXECUTOR_SHA" ACK_CLUSTER_ID NP_PROBE_IMAGE
+   unset ACK_RENDERED_MANIFEST_FILE ACK_BOOTSTRAP_INPUTS_FILE ACK_ATOMIC_PEER_MANIFEST_FILE
+   mkdir -m 700 "$RUN_DIR"
+   node deploy/ack/networkpolicy-probe.mjs render --dir "$RUN_DIR" --run-id "$RUN_ID"
+   ```
+
+   使用解析后的绝对路径和新的 6 至 12 位小写字母数字 run ID。若需拉取 Secret，
+   在 render 前设置获批的 `NP_PROBE_PULL_SECRET` 名称并全程保持。程序从固定应用提取 Worker
+   模板、Service 和网络策略，在不提供应用镜像的情况下读取标签、选择器、放置和出站环境。
+   具名模块按安装身份展开并内联容量，正式网络函数生成策略。投影只在内存中使用，
+   不能部署，也不证明业务隔离。此时只生成探针清单，不会派发 Prepare。
+
+2. 保持上述环境。按原[探针计划](RUNTIME-PREFLIGHT.md#networkpolicy-证据)复核
+   `run.json` 和每个 `manifests/n<索引>/`。对每个节点按获批操作应用目标 Deployment、
+   两个来源 Pod 和原策略，确认就绪后依次记录。每次切换都先撤下上一条策略并核对对象 UID，
+   deny 时只留临时拒绝策略，恢复时只留重建的原策略。
+
+   ```bash
+   node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step allow
+   node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step nonWorker
+   # 撤下原策略，应用 policy-deny.yaml 并回读
+   node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step deny
+   # 撤下拒绝策略，重新应用 policy-original.yaml 并回读
+   node deploy/ack/networkpolicy-probe.mjs probe --dir "$RUN_DIR" --node "$INDEX" --step recovery
+   ```
+
+3. 全部节点完成后在清理前 assemble，独立复核其 `evidenceSha256`、有效期和观测结果。
+   沿原 UID 清理流程确认所有对象消失，保留清理回执。再将同一份证据原样加入草稿，
+   `APPROVED_PACKAGE` 必须是同一 inbox 内的新路径。
+
+   ```bash
+   node deploy/ack/networkpolicy-probe.mjs assemble --dir "$RUN_DIR"
+   node deploy/ack/networkpolicy-probe.mjs cleanup --dir "$RUN_DIR"
+   node deploy/ack/networkpolicy-probe.mjs seal --dir "$RUN_DIR" \
+     --evidence-sha256 "$EVIDENCE_SHA256" --out "$APPROVED_PACKAGE"
+   ```
+
+4. 原安装者按原条件更新入口投递，核对回读版本和 seal 输出的整包 `packageSha256`。
+   普通 deploy 在 Prepare 前锁定此包。子运行、十镜像和自动 Mirror 通过后，pending 和 final
+   各从真实挂载读取两端模块、网络声明及断言，核对受保护归档、实际镜像替换、准入对象、
+   选择器、有效出站和可落节点，继续通过原完整门禁。不得事后替换证据或换包。
+
+来源、归属、模板、权限、镜像或节点变化，证据缺项、过期或清理不明时立即停止发布。
+保留受保护目录，由原负责人按原窗口处置遗留探针。不得用关闭配置的放置清单、占位镜像、
+试部署或已装 Worker 填补输入。现场探测、清理及普通部署复核回执另行验收。
