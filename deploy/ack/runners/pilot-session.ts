@@ -31,7 +31,7 @@ export function executionEvidence(io: Client,request: OwnerQuery,approval: Retur
 	const {grant,approved,observed,nativeAttempt,previous} = value;
 	const operation = request.operation;
 	assert(operation === value.operation && grant.useOperation === operation && grant.operation !== operation &&
-		approved.leaseUid === lease.metadata.uid && isDeepStrictEqual(history.location.tip,grant.witness));
+		value.leaseUid === lease.metadata.uid && approved.leaseUid === value.receipt.uid && isDeepStrictEqual(history.location.tip,grant.witness));
 	const entry = history.versions.get(grant.binding.version);
 	const item = approvedVersion(approval,grant.operation);
 	const content = item.content;
@@ -48,7 +48,7 @@ export function executionEvidence(io: Client,request: OwnerQuery,approval: Retur
 		return {...request,decision:"approved",issuedAt,expires:issuedAt+15000,witness,version:item.version,
 			records:{permit,receipt:pilotDigest(JSON.stringify(value.receipt))}};
 	}
-	assert(io.role === "observer" && item.state === "approved" && value.state === "active" &&
+	assert(io.role === "observer" && approved.pid===1 && item.state === "approved" && value.state === "active" &&
 		["launch","receive","closed"].includes(request.action.split("-")[1]!));
 	const phase = request.action.split("-")[1]!;
 	const expires = Math.min(item.expires,grant.expires,Date.parse(lease.spec.renewTime)+lease.spec.leaseDurationSeconds*1000);

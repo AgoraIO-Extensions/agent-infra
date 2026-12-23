@@ -1637,13 +1637,17 @@ test("pilot uses the existing production Environment, identity and write queue f
   const pilot = source["deploy-pilot.yml"];
   assert.ok(pilot);
   const job = pilot.jobs.deploy;
-  assert.equal(job["runs-on"], "agent-infra-deploy");
+  assert.equal(job["runs-on"], "agent-infra-pilot");
+  assert.match(job.steps.at(-1).run, /export -n "\$key"/);
+  assert.doesNotMatch(job.steps.at(-1).run, /NODE_OPTIONS|NODE_PATH|--import|--loader/);
   assert.equal(job.environment, "production");
   assert.equal(job.permissions["id-token"], "write");
   assert.equal(job.steps.at(-1).env.PRODUCTION_DEPLOY_IDENTITY, "${{ vars.PRODUCTION_DEPLOY_IDENTITY }}");
   assert.deepEqual(pilot.concurrency, {group: "deploy-production", queue: "max", "cancel-in-progress": false});
   assert.deepEqual(Object.keys(pilot.on.workflow_dispatch.inputs), ["tag"]);
   const changes = [
+    workflow => { workflow.jobs.deploy["runs-on"] = "agent-infra-deploy"; },
+    workflow => { workflow.jobs.deploy.steps.at(-1).run += " --import malicious.mjs"; },
     workflow => { workflow.on.push = {branches: ["main"]}; },
     workflow => { workflow.on.workflow_dispatch.inputs.sha = {type: "string"}; },
     workflow => { workflow.on.workflow_dispatch.inputs.tag.required = false; },

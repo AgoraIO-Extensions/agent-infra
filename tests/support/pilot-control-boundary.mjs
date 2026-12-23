@@ -44,6 +44,17 @@ cp.execFileSync = (bin, args, opts) => {
 				},
 			},
 		});
+	if (state.override) {
+		const result = state.override(
+			command,
+			resource,
+			name,
+			args.slice(3),
+			opts.input,
+		);
+		if (result !== undefined)
+			return typeof result === "string" ? result : JSON.stringify(result);
+	}
 	if (command === "get" && resource === "namespace")
 		return JSON.stringify({
 			metadata: {

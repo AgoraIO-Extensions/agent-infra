@@ -58,6 +58,8 @@ export function controlClient(expected?: ControlRole) {
 	const client = readPilotAuthority("client.json", controlRoot);
 	const target = client.clusters?.[0]?.cluster;
 	const auth = client.users?.[0]?.user;
+	const tokenFile = auth?.tokenFile;
+	assert(tokenFile === join(controlRoot,"token") || tokenFile === "/run/pilot-observation/token");
 	assert(/^https:\/\/[a-z0-9.-]+(?::[1-9]\d{0,4})?$/u.test(config.server));
 	assert(typeof target?.["certificate-authority-data"] === "string" &&
 		pilotDigest(Buffer.from(target["certificate-authority-data"], "base64")) === config.caSha256);
@@ -65,7 +67,7 @@ export function controlClient(expected?: ControlRole) {
 		apiVersion: "v1", kind: "Config", "current-context": "control",
 		clusters: [{ name: "control", cluster: { server: config.server, "certificate-authority-data": target["certificate-authority-data"] } }],
 		contexts: [{ name: "control", context: { cluster: "control", user: "control" } }],
-		users: [{ name: "control", user: { tokenFile: join(controlRoot, "token") } }],
+		users: [{ name: "control", user: { tokenFile } }],
 	}) && auth.tokenFile);
 	const binary = requireTool("kubectl", config.kubectlSha256);
 	const call = (args: string[], input?: string) => {
@@ -82,6 +84,7 @@ export function controlClient(expected?: ControlRole) {
 	const role = roles.find(key => config.subjects[key] === user?.username);
 	assert(identity.kind === "SelfSubjectReview" && identity.apiVersion === "authentication.k8s.io/v1" && role &&
 		(!expected || role === expected) && isDeepStrictEqual(user.groups,config.groups[role]));
+	assert(role === "observer" || tokenFile !== "/run/pilot-observation/token");
 	for (const [ns,uid] of [["kube-system",config.clusterUid],[pilotNamespace,config.namespaceUid]]) {
 		const meta = get("namespace",ns!).metadata;
 		assert(meta.name === ns && meta.uid === uid && !meta.deletionTimestamp);

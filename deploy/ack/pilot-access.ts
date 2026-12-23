@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, X509Certificate } from "node:crypto";
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
 	checkPilotBinding, pilotBytes, pilotDigest, pilotJson, pilotKey, pilotNamespace, pilotOidcUser, pilotSha256,
@@ -7,28 +7,7 @@ import {
 } from "./pilot-version.ts";
 import { productionDeployServiceAccount } from "./production-receiver-permissions.ts";
 
-import { verifyPilotExecution } from "./pilot-execution.ts";
 import { checkPilotWindow } from "./pilot-current.ts";
-import { authorityText, readPilotAuthority } from "./pilot-authority.ts";
-
-export function pilotReadApproval(directory: string) {
-	try {
-		const grant: PilotGrant = readPilotAuthority("approval.json", directory);
-		// Ordinary runner processes stop before opening even the certificate.
-		verifyPilotExecution(grant, "launch");
-		const certificate = new X509Certificate(authorityText("tls.crt", directory));
-		currentWindow(grant);
-		// The API server validates the certificate and proof of possession.
-		// The certificate itself must expire even if the runner disappears.
-		assert(!certificate.ca && certificate.subject === "CN=" + pilotReaderSubject(grant) &&
-			certificate.validFromDate.getTime() >= grant.notBefore && certificate.validFromDate.getTime() <= Date.now() &&
-			certificate.validToDate.getTime() > Date.now() && certificate.validToDate.getTime() <= grant.expires);
-		return grant;
-	} catch (error) {
-		if (error instanceof Error && error.message === "PILOT_EXECUTION_UNVERIFIED") throw error;
-		throw new Error("PILOT_READER_CREDENTIAL_INVALID");
-	}
-}
 
 export const pilotApproval = "agent-infra.agora.io/pilot-review";
 export const pilotOperation = "agent-infra.agora.io/pilot-operation";

@@ -13,7 +13,6 @@ import {
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
 import { checkPilotImages } from "./pilot-images.ts";
-import { pilotReadApproval } from "./pilot-access.ts";
 import { pilotDigest } from "./pilot-version.ts";
 import type { PilotRelease } from "./pilot-release.ts";
 
@@ -101,6 +100,10 @@ export async function deployPilot({ app, chart, work, attempt, prefix, context, 
 
 async function runPilot() {
 	const env = process.env;
+	if (process.pid === 1) {
+		const { receiveDispatch } = await import("./pilot-handoff.ts");
+		await receiveDispatch();
+	}
 	const audience = await requirePilotDispatch();
 	const work = mkdtempSync(join(env.RUNNER_TEMP!, "pilot-"));
 	try {
@@ -154,17 +157,29 @@ async function runPilot() {
 		// The release authority must provision a short-lived client for this
 		// single isolated process. Never inherit an arbitrary kubeconfig or
 		// derive reader authority from the shared GitHub OIDC bearer.
-		const directory = "/etc/agent-infra/pilot-reader";
-		const approval = pilotReadApproval(directory);
+		const projection = (await import("./pilot-projection.ts")).projectPilotCredential(work, execution);
+		const approval = projection.grant;
 		writeFileSync(readerConfig, JSON.stringify({
 			apiVersion: "v1", kind: "Config", "current-context": "pilot",
 			clusters: [{ name: "ack", cluster: { server: inClusterKubernetesServer, "certificate-authority": kubernetesRunnerCaFile } }],
 			contexts: [{ name: "pilot", context: { cluster: "ack", user: "reader" } }],
-			users: [{ name: "reader", user: { "client-certificate": join(directory, "tls.crt"), "client-key": join(directory, "tls.key") } }],
+			users: [{ name: "reader", user: { "client-certificate": projection.fileCert, "client-key": projection.fileKey } }],
 		}), { mode: 0o600, flag: "wx" });
 		const client = (config: string) => (args: string[], timeoutMs = PILOT_HELM_READ_TIMEOUT_MS, input?: string) =>
 			run("kubectl", ["--kubeconfig", config, ...args], input, timeoutMs);
-		const { chart, relayFile, inputs } = bootstrapPilot(work, app, release, execution, identity, client(kubeconfig), client(readerConfig), approval);
+		let consumed = false;
+		const once = (args:string[], timeoutMs?:number, input?:string) => {
+			const get = args[0] === "get";
+			if (get) {
+				assert(!consumed);
+				consumed = true;
+			}
+			const output = client(readerConfig)(args,timeoutMs,input);
+			if (get) projection.received();
+			return output;
+		};
+		const { chart, relayFile, inputs } = bootstrapPilot(work, app, release, execution, identity, client(kubeconfig), once, approval);
+		projection.close();
 		rmSync(readerConfig);
 		console.info("PILOT_INPUT_VERIFIED");
 		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;

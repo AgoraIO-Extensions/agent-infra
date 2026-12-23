@@ -501,7 +501,7 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 	);
 	assert.match(run().stderr, /PILOT_EXECUTION_UNVERIFIED/);
 	writeFileSync(join(f.independent, "approval.json"), JSON.stringify(grant));
-	assert.equal(run({}, false).stderr.trim(), "PILOT_EXECUTION_UNVERIFIED");
+	assert.equal(run({}, false).stderr.trim(), "PILOT_PROJECTION_UNCONFIRMED");
 	f.state.scenario = "normal-runner";
 	assert.equal(run().stderr.trim(), "PILOT_EXECUTION_UNVERIFIED");
 	const originalCertificate = readFileSync(join(f.independent, "tls.crt"));

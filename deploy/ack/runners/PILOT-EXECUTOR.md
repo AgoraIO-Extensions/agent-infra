@@ -1,0 +1,105 @@
+# 试点单次执行与核销
+
+仅用于 [Deploy pilot](../../../.github/workflows/deploy-pilot.yml)。原上线会话仍从受保护 main 只传 tag，
+沿用 production 环境、生产 OIDC 和串行队列。没有新定时器、人工审批或外部监听服务。
+配置按[独立保管规则](PILOT-CUSTODY.md)核准，按次重新核发布和执行程序。未达到下列前提时不安装或切换。
+
+## 安装方与配置独评方
+
+配置独评方只维护按版本的批准、撤回和跨版本见证。安装方使用另一受限身份和固定控制客户端，只有两份记录的具名读权。
+本机受控安装记录中 executor.json 固定 operation、original、run、attempt、tag、runtime、notBefore、expires、
+directory、binding、leaseUid 和 approvalHash。operation 是本次唯一使用号，original 是原创建号。approvalHash
+是保管方批准项按原始字段顺序紧凑 JSON 的 UTF-8 整体摘要。directory 为原安装方 0700 目录。只使用核实过的原件。
+GitHub 查询凭据仅从同一受控边界的 github 文件给原只读客户端，不能由作业选择或通过命令参数传入。
+
+首次需要原权限方在既有范围内安装两类专用记录、具名的执行 Lease、受限身份及准入。
+Lease 使用原材料空间的 pilot-deployment-execution，承载当前使用号、状态、活跃授权、核销明细和已结束的使用号。
+首用须独立核全量历史，状态 clean，previous 保留完整核销项；首次空列表只允许经独立证明没有旧授权和迟到写时使用。
+绑定原生 UID，资源版本条件替换，每步回读。Lease 只管理执行和撤除，不选择配置版本或替代核准。
+实际初装、保护 UID、审批原件、防回退和急停由上线负责人安排，软件不会从空状态推断可首次启动。
+
+## 安装前查验
+
+以下命令分别调用[受限安装入口](pilot-executor.ts)。文中的环境与路径是接口说明，不包含现场输入。
+在系统管理的只读工具检出内以固定 Node 24 命令和清空继承变量的环境调用，不加载工作区插件、启动参数或用户配置。
+
+```sh
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-executor.ts inspect
+```
+
+inspect 仅使用原生身份、授权查询和只读资源，不提交安装、不触发工作流。check 另做服务端 dry-run。
+[判定程序](pilot-install-check.ts) 要求受保护的 arc-evidence.json 绑定集群、runner 空间、采样时刻和失效时间。
+全部步骤须在同一窗口完成。已知不足退出 2 并报对应阶段的 INSUFFICIENT，缺证或未知退出 1 并报 UNKNOWN
+或 PILOT_EXECUTOR_UNCONFIRMED。满足退出 0，只报 PILOT_EXECUTOR_INSPECT_CONFIRMED 或相应命令的固定结论。
+
+1. 核实原控制器 Deployment UID、镜像摘要、代数、就绪及有效监听参数。核原执行空间对应的现有
+   AutoscalingRunnerSet UID 与状态。未声明单空间时还须有原安装方独立获取的有效监听范围，不能用控制器存在替代。
+2. 原安装方通过既有 App 具名元数据固定 Secret 名称、UID、空间、App ID、安装 ID 和授权仓库。
+   原 App 保管方用现有只读途径取 repos/AgoraIO-Extensions/agent-infra/installation 的原生响应，在独立受控目录提供
+   app-installation.json。核对 repository、path、observedAt、expires 及 installation，不向安装程序传 App 私钥。
+   交叉核对原仓库安装授权、未暂停、仓库 runner 管理读写能力及完整注册列表，拒绝同名存量或分页不全。
+   若现有只读客户端无法获取 App 安装详情，按缺证停止，不借管理员或增加通用凭据。实际定向注册与注销还要分别回读。
+3. 分别读取 arc-systems、agent-infra-runners 的 ResourceQuota 和完整已用量。另需原容量查询提供同一时段、
+   可同时调度的独立可用槽位 slots，逐项列出 cpu、memory、pods。只有配额而没有实际库存时为未知。
+   本模板给监听器 250m、256Mi，给一个双容器执行单元合计 3 CPU、6Gi。需能同时放入两个 Pod，
+   共 3250m、6400Mi。它们是待核的资源请求，不是生产容量实测。未识别的资源维度或范围按未知停止。
+4. 原生 GitHub 分支保护、主线祖先、工作流、仓库、派发、完整尝试作业列表、唯一排队任务、实际 tag、
+   发布记录与 amd64 镜像、发布应用选版和独立授权须逐项吻合。Git 工作区或分支名不足以授权。
+   旧收权、清理、撤销或原操作结论未核清时不启动。
+
+## 专用镜像与入口
+
+[专用镜像](pilot-execution.Dockerfile) 只接受受审、固定摘要的 PILOT_BASE、pilot-tools、pilot-code、pilot-app
+构建上下文。原安装方在私有受控边界准备已校验的 kubectl、Helm、CA、指向局部投射的 client.json、
+不含凭据的 control.json，以及受保护执行代码和发布应用的已构建依赖。应用须有可核的只读 Git 检出，
+不含凭据、私有部署仓库、包或控制令牌。不得使用未筛选的开发工作区。镜像和入口摘要由独立发布记录固定。
+镜像不继承共用执行器的启动权限，不修改原镜像或共用池。
+
+[运行模板](pilot-runtime.ts) 限原仓库的 agent-infra-pilot，最小 0 最大 1。仅启动本次原生规模集及其监听器，
+不替换控制器，不重装其他池。一个 Pod 内 runner 和 pilot 分离 PID、用户、目录和挂载。原单用户模板不满足。
+runner 只持有本 Pod 具名读取和标准输入连接所需、绑定实际 UID 的短期身份，不能 exec 或读取工作容器的材料。
+原工作流用[固定交接程序](../pilot-handoff.ts)校验派发后通过一次性标准输入交给已启动的受审进程。
+只传复核原生产 OIDC 所需的任务上下文和发布证明，不传脚本、工作目录或取包凭据。部署容器重新验签，
+只接受自己的固定应用、实际发布及独立核准。连接中断不自动重连。
+
+部署程序作为独立 PID 1、UID 1002 运行。私有工作目录为内存卷，专用身份的局部投射只挂在部署容器。
+[进程核对](pilot-process.ts) 从受审镜像读取当前进程、程序摘要、启动实例及已解除目录链接的公开 CSR 记录。
+安装方必须限制本次具名 Pod 的 exec 只准指定容器和固定核对命令，不得有通用容器执行能力。
+[本次申请](../pilot-projection.ts) 只在私有目录生成新密钥，CSR 仅含受限取包身份和 client auth，
+请求 600 秒。原安装方比对原生作业、ARC 所有者链、Pod UID、容器、进程和 CSR 原始字节。
+准入只允许 Lease 核定的本次申请名，审批角色限定原生单一名称及客户端 signer。不能使用通用签发。
+本次授予的 Role 仅有原材料空间指定版本的 GET。领取后先撤回并核实原身份无法再读，再展开和执行部署。
+证书及私钥在进入原部署逻辑前移除。程序中断仍依赖服务端证书时效，不能将进程退出当作权限已撤回。
+
+## 操作次序与异常
+
+以下顺序由原上线会话和原安装方按已有自动化职责执行。每次调用只接受一个动作，均使用上面的固定环境和命令前缀。
+各动作不要求新增人工审批。render 与 permissions 只在原受控目录排他生成声明文件，不能直接整包 apply。
+
+1. render 生成限定角色、独占身份及定向规模集声明。原权限方先核实应用授权、控制器既有权限、限定的准入、
+   客户端证书签发及撤回能力，再运行 inspect 和 check。start 原子占用原 Lease 后只尝试创建本次规模集。
+2. 原生任务进入运行后，permissions 根据真实 Pod 名和本次使用号生成临时授权。
+   install-rights 检查既有准入，拒绝无限制 bind 或 escalate，按需逐件条件创建并回读。
+   不得向普通主体授权申请、代行、读取控制记录或发放证书。若需要集群级通用授权，停止并交回差额。
+3. bridge 只投射本次具名连接身份，短期 TokenRequest 绑定实际 Pod UID。
+   临时只读投射对象限原 runner 空间并绑定该 Pod，不包含配置包、私有仓材料或部署凭据。
+   原生会话和容器同时匹配后，issue 核实一次请求并限名发放。monitor 在本次调用中核对接收、取消、
+   进程退出或超时，执行撤回，不建立常驻进程。未确认接收时禁止进入后续部署。
+4. 异常时 withdraw 只撤销原绑定。记录已存在时只能核对。发布结束后 finish 先核注销权、原运行结果、
+   连接投射，再按 UID 和资源版本条件撤除原规模集，复查执行 Pod、EphemeralRunner、监听器和 GitHub 注册均已消失，
+   按原回执清理临时角色并记录核销。历史已确认版本与安装见证保留。
+5. 响应丢失、并发冲突、控制器失联、迟到写或替换件均不重投。reconcile 只读原状态，不能确认时保留未决状态。
+   授权到期和资源确已清理必须分别证明。没有原生 UID 的中断、部分安装、缺前序或无法排除重建时由原安装方按原记录核对，
+   不接受新使用号覆盖，不自动清空。原始证据不可得时保持暂停。
+
+## 合成复核
+
+```sh
+node --test tests/ack-pilot-executor.test.mjs tests/ack-pilot-custody.test.mjs
+node --test --test-concurrency=2 tests/ack-pilot-*.test.mjs tests/ack-four-entry-access.test.mjs
+node --test tests/ack-pilot-database.test.mjs
+```
+
+最后一组的完整恢复测试需要非 root 用户和同一版本的 initdb、pg_ctl、createdb、psql、pg_dump、pg_restore。
+测试自行创建临时数据库，禁用 TCP，通过本地 Unix socket 恢复两个副本并验证无差异时不重复备份。
+合成程序和接口替身不代表真实 ARC、签发、Pod 隔离、注销、容量和恢复已经验收。

@@ -22,7 +22,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' && github.ref_protected &&
       github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-pilot.yml@refs/heads/main'
-    runs-on: agent-infra-deploy
+    runs-on: agent-infra-pilot
     environment: production
     timeout-minutes: 120
     permissions:
@@ -46,7 +46,16 @@ jobs:
         env:
           PILOT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: node deploy/ack/pilot-release.ts
+        shell: bash
+        run: |
+          while IFS= read -r key; do
+            case "$key" in
+              HOME|RUNNER_TEMP|GITHUB_WORKSPACE|GITHUB_EVENT_NAME|GITHUB_REPOSITORY|GITHUB_REF|GITHUB_REF_PROTECTED|GITHUB_WORKFLOW_REF|GITHUB_WORKFLOW_SHA|GITHUB_JOB|GITHUB_SHA|GITHUB_RUN_ID|GITHUB_RUN_ATTEMPT|PILOT_TAG|GH_TOKEN|GITHUB_OUTPUT) ;;
+              *) export -n "$key" ;;
+            esac
+          done < <(compgen -e)
+          export PATH="/home/runner/externals/node24/bin:$RUNNER_TEMP/deploy-tools/bin:/usr/local/bin:/usr/bin:/bin"
+          exec /home/runner/externals/node24/bin/node deploy/ack/pilot-release.ts
 
       - name: Checkout published application
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,4 +80,13 @@ jobs:
           PILOT_PUBLICATION_SHA256: ${{ steps.release.outputs.publication }}
           KUBERNETES_OIDC_AUDIENCE: ${{ vars.KUBERNETES_OIDC_AUDIENCE }}
           PRODUCTION_DEPLOY_IDENTITY: ${{ vars.PRODUCTION_DEPLOY_IDENTITY }}
-        run: node deploy/ack/pilot-deploy.ts
+        shell: bash
+        run: |
+          while IFS= read -r key; do
+            case "$key" in
+              HOME|RUNNER_TEMP|GITHUB_WORKSPACE|GITHUB_EVENT_NAME|GITHUB_REPOSITORY|GITHUB_REF|GITHUB_REF_PROTECTED|GITHUB_WORKFLOW_REF|GITHUB_WORKFLOW_SHA|GITHUB_JOB|GITHUB_SHA|GITHUB_RUN_ID|GITHUB_RUN_ATTEMPT|PILOT_TAG|PILOT_RUNNER_POD|PILOT_RUNNER_UID|PILOT_JOB_ID|PILOT_PUBLICATION_SHA256|ACTIONS_ID_TOKEN_REQUEST_TOKEN|ACTIONS_ID_TOKEN_REQUEST_URL|KUBERNETES_OIDC_AUDIENCE|PRODUCTION_DEPLOY_IDENTITY) ;;
+              *) export -n "$key" ;;
+            esac
+          done < <(compgen -e)
+          export PATH="/home/runner/externals/node24/bin:$RUNNER_TEMP/deploy-tools/bin:/usr/local/bin:/usr/bin:/bin"
+          exec /home/runner/externals/node24/bin/node deploy/ack/pilot-handoff.ts
