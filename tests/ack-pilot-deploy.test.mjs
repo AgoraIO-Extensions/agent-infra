@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -574,6 +575,11 @@ test("the protected runner uses production-deployer and a fixed prod checkout wi
 	const git = (args, ssh) => {
 		assert.match(ssh, /StrictHostKeyChecking=yes/);
 		calls.push(args);
+		if (
+			args.includes("cat-file") &&
+			args.includes(`${"b".repeat(40)}^{commit}`)
+		)
+			throw new Error("not a commit");
 		return sha;
 	};
 	assert.throws(
@@ -589,7 +595,10 @@ test("the protected runner uses production-deployer and a fixed prod checkout wi
 	assert.equal(chart, join(work, "helm/agent-infra"));
 	assert.equal(statSync(relayFile).mode & 0o777, 0o600);
 	assert.equal(readFileSync(relayFile, "utf8"), "fixture");
-	assert.equal(calls.findLast((args) => args.includes("fetch")).at(-1), sha);
+	assert.equal(
+		calls.findLast((args) => args.includes("fetch")).at(-1),
+		"refs/heads/main",
+	);
 	const checkout = calls.at(-1);
 	assert.ok(checkout.includes(sha));
 	for (const input of [
@@ -623,6 +632,140 @@ test("the protected runner uses production-deployer and a fixed prod checkout wi
 	assert.throws(
 		() => checkoutPilotChart(work, sha, kubectl, git),
 		/PILOT_HELM_ACCESS_INVALID/,
+	);
+});
+
+test("protected source and Helm failures expose only a stage, duration, and safe category", async (t) => {
+	const { checkoutPilotChart, verifyPilotSource } = await import(
+		"../deploy/ack/pilot-bootstrap.ts"
+	);
+	assert.throws(
+		() => verifyPilotSource(sha, () => "b".repeat(40)),
+		(error) =>
+			/^PILOT_SOURCE_MISMATCH stage=application-version-validation duration_ms=\d+ category=mismatch$/u.test(
+				error.message,
+			),
+	);
+	assert.throws(
+		() =>
+			verifyPilotSource(sha, () => {
+				throw Object.assign(new Error("private transport detail"), {
+					code: "ETIMEDOUT",
+				});
+			}),
+		(error) =>
+			/^PILOT_SOURCE_READ_FAILED stage=application-version-read duration_ms=\d+ category=timeout$/u.test(
+				error.message,
+			),
+	);
+	const work = mkdtempSync(join(tmpdir(), "pilot-failure-"));
+	t.after(() => rmSync(work, { recursive: true, force: true }));
+	const repository = "ssh://git@git.example/ai/helm.git";
+	const kubectl = () =>
+		[repository, "fixture", "example", JSON.stringify({ relayKey: "fixture" })]
+			.map((text) => Buffer.from(text).toString("base64"))
+			.join("\n");
+	const git = (args) => {
+		if (args.includes("fetch"))
+			throw Object.assign(new Error("private remote detail"), {
+				code: "ECONNREFUSED",
+			});
+		return sha;
+	};
+	assert.throws(
+		() => checkoutPilotChart(work, sha, kubectl, git),
+		(error) =>
+			/^PILOT_HELM_FIXED_FETCH_FAILED stage=helm-fixed-fetch duration_ms=\d+ category=transport$/u.test(
+				error.message,
+			),
+	);
+	const checkoutGit = (args) => {
+		if (args.includes("checkout")) throw new Error("pathspec detail");
+		return sha;
+	};
+	assert.throws(
+		() => checkoutPilotChart(work, sha, kubectl, checkoutGit),
+		(error) =>
+			/^PILOT_HELM_CHECKOUT_FAILED stage=helm-checkout duration_ms=\d+ category=unknown$/u.test(
+				error.message,
+			),
+	);
+});
+
+test("a fixed chart commit remains selectable when synthetic private main has advanced", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pilot-git-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const source = join(root, "source");
+	const remote = join(root, "remote.git");
+	const work = join(root, "work");
+	mkdirSync(work);
+	const gitAt = (...args) =>
+		execFileSync("git", args, {
+			encoding: "utf8",
+			env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
+		}).trim();
+	gitAt("init", "-q", "-b", "main", source);
+	gitAt("-C", source, "config", "user.email", "fixture@example.invalid");
+	gitAt("-C", source, "config", "user.name", "fixture");
+	const chart = join(source, "agent-infra");
+	for (const file of [
+		".helmignore",
+		"Chart.yaml",
+		"values.yaml",
+		"values.schema.json",
+		"templates/test.yaml",
+		"files/test",
+		"scripts/test",
+		"values-prod.yaml",
+		"values-generic-chart-prod.yaml",
+		"environments/prod/lane.json",
+		".secrets/prod/material/installation.json",
+		".secrets/prod/secrets.json",
+	]) {
+		mkdirSync(dirname(join(chart, file)), { recursive: true });
+		writeFileSync(
+			join(chart, file),
+			file === "values-prod.yaml" ? "pinned\n" : "fixture\n",
+		);
+	}
+	gitAt("-C", source, "add", "agent-infra");
+	gitAt("-C", source, "commit", "-qm", "pinned");
+	const pinned = gitAt("-C", source, "rev-parse", "HEAD");
+	writeFileSync(join(chart, "values-prod.yaml"), "advanced\n");
+	writeFileSync(join(chart, "main-only.txt"), "main\n");
+	gitAt("-C", source, "add", "agent-infra");
+	gitAt("-C", source, "commit", "-qm", "advanced main");
+	gitAt("clone", "-q", "--bare", source, remote);
+
+	const repository = "ssh://git@git.example/ai/helm.git";
+	const kubectl = () =>
+		[repository, "fixture", "example", JSON.stringify({ relayKey: "fixture" })]
+			.map((text) => Buffer.from(text).toString("base64"))
+			.join("\n");
+	const git = (args, _ssh, timeoutMs) =>
+		execFileSync(
+			"git",
+			args.map((arg) => (arg === repository ? remote : arg)),
+			{
+				encoding: "utf8",
+				timeout: timeoutMs,
+				env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" },
+			},
+		);
+	const result = (
+		await import("../deploy/ack/pilot-bootstrap.ts")
+	).checkoutPilotChart(work, pinned, kubectl, git);
+	assert.equal(
+		readFileSync(join(result.chart, "values-prod.yaml"), "utf8"),
+		"pinned\n",
+	);
+	assert.equal(
+		readFileSync(join(result.chart, "Chart.yaml"), "utf8"),
+		"fixture\n",
+	);
+	assert.throws(
+		() => readFileSync(join(result.chart, "main-only.txt"), "utf8"),
+		/ENOENT/,
 	);
 });
 

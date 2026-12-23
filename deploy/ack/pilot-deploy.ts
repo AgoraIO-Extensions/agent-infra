@@ -4,7 +4,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { kubernetesRunnerCaFile, oidcKubeconfig } from "./github-oidc-credential.ts";
-import { checkoutPilotChart, pilotIdentity, preparePilot } from "./pilot-bootstrap.ts";
+import {
+	checkoutPilotChart,
+	PILOT_HELM_READ_TIMEOUT_MS,
+	PilotFailure,
+	pilotFailureCategory,
+	pilotIdentity,
+	preparePilot,
+	verifyPilotSource,
+} from "./pilot-bootstrap.ts";
 import { backupPilotMigrations, pilotMigrationTargets } from "./pilot-database.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
 import { checkPilotImages } from "./pilot-images.ts";
@@ -120,26 +128,40 @@ async function main() {
 			AGENT_INFRA_EVALUATION_RENDERER_MODULE: fileURLToPath(new URL("./production-evaluation-input.ts", import.meta.url)),
 			AGENT_INFRA_RELEASE_FILE: releaseFile, AGENT_INFRA_SOURCE_WORKTREE: app, AGENT_INFRA_STATE_DIR: work,
 		};
-		const run = (command: string, args: string[], input?: string, ssh?: string) => {
+		const run = (command: string, args: string[], input?: string, ssh?: string, timeoutMs?: number) => {
 			try {
 				return execFileSync(command, args, {
 					input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+					timeout: timeoutMs,
 					env: command === "git" ? {
 						PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: ssh,
 					} : clientEnv,
 				});
-			} catch {
+			} catch (error) {
 				// Helm, kubectl and private scripts may include Secret values in diagnostics.
 				const step = command === "node" ? basename(args[0]!) : command === "helm" ? args[0] : command;
 				console.error(`Pilot step failed: ${step}`);
+				if (command === "kubectl" && timeoutMs !== undefined) throw error;
 				throw new Error("PILOT_COMMAND_FAILED");
 			}
 		};
-		assert(run("git", ["-C", app, "rev-parse", "HEAD"]).trim() === release.source.sha, "PILOT_SOURCE_MISMATCH");
-		const kubectl = (args: string[]) => run("kubectl", ["--kubeconfig", kubeconfig, ...args]);
-		const { chart, relayFile } = checkoutPilotChart(work, env.PILOT_HELM_COMMIT ?? "", kubectl,
-			(args, ssh) => run("git", args, undefined, ssh));
-		const inputs = preparePilot(chart, release, kubectl);
+		const runGit = (args: string[], ssh: string | undefined, timeoutMs = PILOT_HELM_READ_TIMEOUT_MS) => execFileSync("git", args, {
+			input: undefined, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+			env: { PATH: env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_SSH_COMMAND: ssh },
+			timeout: timeoutMs,
+		});
+		verifyPilotSource(release.source.sha, () => runGit(["-C", app, "rev-parse", "HEAD"], undefined, PILOT_HELM_READ_TIMEOUT_MS));
+		const kubectl = (args: string[], timeoutMs = PILOT_HELM_READ_TIMEOUT_MS) => run("kubectl", ["--kubeconfig", kubeconfig, ...args], undefined, undefined, timeoutMs);
+		const { chart, relayFile } = checkoutPilotChart(work, env.PILOT_HELM_COMMIT ?? "", kubectl, runGit);
+		let inputs;
+		try {
+			inputs = preparePilot(chart, release, kubectl);
+		} catch (error) {
+			if (error instanceof PilotFailure) throw error;
+			const value = error as { code?: unknown } | undefined;
+			throw new PilotFailure("PILOT_HELM_INPUTS_INVALID", "helm-input-validation",
+				value?.code === "ENOENT" ? "missing-path" : pilotFailureCategory(error, 0, PILOT_HELM_READ_TIMEOUT_MS));
+		}
 		console.info(`Pilot app ${release.source.sha}, chart ${env.PILOT_HELM_COMMIT}`);
 		clientEnv.AGENT_INFRA_RELAY_KEY_FILE = relayFile;
 		clientEnv.PILOT_REGISTRY = inputs.prefix;
@@ -152,7 +174,7 @@ async function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	process.umask(0o077);
 	main().catch(error => {
-		console.error(error instanceof Error && /^PILOT_[A-Z_]+$/u.test(error.message) ? error.message : "PILOT_DEPLOY_FAILED");
+		console.error(error instanceof PilotFailure || error instanceof Error && /^PILOT_[A-Z_]+(?:\s|$)/u.test(error.message) ? error.message : "PILOT_DEPLOY_FAILED");
 		process.exitCode = 1;
 	});
 }
