@@ -59,10 +59,18 @@ function github(args) {
 		const name = new URL(`https://synthetic.invalid/${path}`).searchParams.get(
 			"name",
 		);
-		state.member = name.startsWith("published-platform")
-			? "published-platform-indexes.jsonl"
-			: "published-indexes.jsonl";
-		state.archive = Buffer.from(state.api.read(123, name, state.member));
+		state.member = name.startsWith("mirror-receipt-")
+			? "mirror-receipt.json"
+			: name.startsWith("published-platform")
+				? "published-platform-indexes.jsonl"
+				: "published-indexes.jsonl";
+		state.archive = Buffer.from(
+			state.api.read(
+				name.startsWith("mirror-receipt-") ? 321 : 123,
+				name,
+				state.member,
+			),
+		);
 		return json({
 			total_count: 1,
 			artifacts: [

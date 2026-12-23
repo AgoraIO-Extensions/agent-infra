@@ -22,6 +22,28 @@
 [独评合成镜像](PILOT-IMAGE-REVIEW.md)使用合成选版和临时应用提交，只能作验证。正式入口拒绝该选版，
 既不接收任意现成镜像或目录，也不采信本地标签、镜像配置 ID 或调用者声明的“已验证”。
 
+## 派发前只读复核发布
+
+配置交付已确认后，原发布方在受保护工具检出运行[发布核验](pilot-publication.ts)。
+通过受保护 control 根的 publication.json 固定 original、workflowSha、sourceSha、tag、mirrorRun、
+mirrorAttempt、notBefore、expires 和 directory。original 指原配置创建号，镜像同步工作流的运行号和尝试是正整数。
+directory 是本次私有临时目录。仅用原发布只读客户端和当前独立批准，不要求部署作业、离线库、专用镜像或临时执行器。
+
+```sh
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-publication.ts
+```
+
+核受保护远端 main 与固定提交完全相同，解开 tag、核祖先、唯一成功 Publish 及尝试，复算同一发布结果。
+另读实际 Mirror 的工作流、原生尝试和唯一成功作业。核对应发布运行和尝试、已校验归档的 mirror-receipt、
+12 个 linux/amd64 子清单逐项同名同摘要且状态为 copied 或 present，目标前缀摘要须与配置独立复算值一致。
+只读回执证明该次同步记录，不能代替部署时实际可拉取的验证。成功退出 0，
+只输出 PILOT_PUBLICATION_VERIFIED、releaseSha256 和 mirrorSha256，后者覆盖原始 Mirror 回执字节。
+失败退出 1，报 PILOT_PUBLICATION_UNCONFIRMED。不以 Publish 成功替代 Mirror，不生成镜像计划或触发部署。
+
+镜像 check、publish、verify、派发前 ready 和派发后的执行端均重取两份来源。
+排队时和实际运行时按固定派发提交及当前受保护主线祖先关系复核，不允许换用其他同步尝试或修改回执。
+运行中的安装方向原生来源核对，普通 Runner 不获得控制对象的读权限。
+
 ## 公开原件和离线材料
 
 备料端使用已批准的公开来源和受信工具。只带出固定的公开 Git 对象、锁文件、基础镜像、工具、包库和校验记录。
@@ -82,7 +104,7 @@ tar -C "$STORE" -cf "$ASSETS/store.tar" v11
 - purpose 为 pilot-execution-v1。writer 对应原 writer 真实登录。builderUid 和 writerUid 分别约束两端非 root 账户。
   notBefore、expires、readUntil 为 Unix 毫秒，左闭右开。readUntil 只延长原操作查证，不延长发布和使用。
 - [source](pilot-image-binding.ts) 包含镜像操作 operation、已确认配置的 original、installation、
-  workflowSha、sourceSha、tag、releaseSha256、version、sha256。releaseSha256 覆盖原发布程序复算的
+  workflowSha、sourceSha、tag、releaseSha256、mirrorRun、mirrorAttempt、mirrorSha256、version、sha256。releaseSha256 覆盖原发布程序复算的
   完整紧凑 JSON。approvalHash 和 controlSha256 分别绑定原配置批准项和控制记录，均按原字段顺序取紧凑 JSON 摘要。
 - [inputs](pilot-image-source.ts) 固定基底 base、唯一专用目标 repository、明确命名的 context 和 builder、
   公开 checkout、assets、store 和原保护记录根 directory。store 必须为 assets 下的 store.tar。

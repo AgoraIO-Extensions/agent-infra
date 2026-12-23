@@ -20,7 +20,42 @@ Lease 使用原材料空间的 pilot-deployment-execution，承载当前使用�
 绑定原生 UID，资源版本条件替换，每步回读。Lease 只管理执行和撤除，不选择配置版本或替代核准。
 实际初装、保护 UID、审批原件、防回退和急停由上线负责人安排，软件不会从空状态推断可首次启动。
 
-## 安装前查验
+## 首次和次日的顺序
+
+1. 原管理者先走[首装准备和三方核对](PILOT-CUSTODY.md)，首个永久作废号必须在原历史中。
+   初装只使用 pilot-initial，不提前运行按次 render。原安装方使用下文 capacity 检查实际余量及前次清理。
+   另核[四入口兼容](FOUR-ENTRY-ACCESS.md)、直接和间接授权。未通过不进入配置交付。
+2. 首次使用新配置时，先预留、迁入旧历史、登记和独立见证，再做[两方复算](PILOT-VERSION.md)。
+   双方一致才上受保护主线选版，绑定最终应用与主线提交后做独立批准、准入和[一次提交](PILOT-INPUT.md)。
+   每次追加等见证，创建后核审计和原操作。已确认版本在原目标、用途、应用范围和时效内且未撤回时可复用。
+3. 按受保护主线和已发布应用核[发布与 Mirror](PILOT-IMAGE-RELEASE.md)。备料及原件核对前置，
+   原发布方 check、隔离端 build、原发布方 publish 和 verify，完成回执交接。
+4. 原安装方在派发前运行 ready，复核同一主线、发布、Mirror、独立批准、专用镜像及同时余量。
+   只有通过后才从受保护 main 以单 tag 派发一次。按真实 run、attempt 和唯一排队 job 走下文完整检查。
+5. 次日须先实核前次运行终态、拒权与清理，不能复用旧使用号、作业、单元、授权和回执。
+   重新核当日应用、发布、Mirror 与镜像。配置不变时不重复登记和写包，不新增逐次人工审批。
+   窗口失效、主线变化、回执缺失或前次未决时停在相应步骤。
+
+## 派发前核对
+
+安装方通过既有受控核销记录单独提供 execution-clean.json。含 installation、issuer、operation、
+uid、resourceVersion、observedAt、expires、previousSha256。按实际已清理 Lease 的 UID 和资源版本、
+最新原号及完整 previous 数组的紧凑 JSON UTF-8 摘要固定。先由原权限管理边界核清原生结果与全部历史，
+不能从待核本机租约自行导出作为证据。过期、前序缺损、无原记录或尚有迟到写时拒绝。
+原安装方在同一受控根提供 capacity.json 和 ready.json。两者只需 directory、leaseUid 和 runtime，
+前者 runtime 只需 runnerUid，后者使用已核实的本次完整镜像配置。不得带派发后才产生的运行、作业或使用号。
+两项只读，不创建资源或授权，不生成派发。缺原件时不得临时拼造运行号。
+
+```sh
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-executor.ts capacity
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-executor.ts ready
+```
+
+capacity 不依赖已发布镜像或包。ready 要求已核实的专用镜像及配置。两者都核下述前三项与前次清理，
+分别成功报 PILOT_EXECUTOR_CAPACITY_CONFIRMED 和 PILOT_EXECUTOR_READY_CONFIRMED。
+首次 render、inspect、check、start 均在派发后。inspect 和 start 都重新读原生排队作业，不采信派发前的静态结果。
+
+## 派发后完整查验
 
 以下命令分别调用[受限安装入口](pilot-executor.ts)。文中的环境与路径是接口说明，不包含现场输入。
 在系统管理的只读工具检出内以固定 Node 24 命令和清空继承变量的环境调用，不加载工作区插件、启动参数或用户配置。
@@ -104,10 +139,34 @@ runner 只持有本 Pod 具名读取和标准输入连接所需、绑定实际 U
    授权到期和资源确已清理必须分别证明。没有原生 UID 的中断、部分安装、缺前序或无法排除重建时由原安装方按原记录核对，
    不接受新使用号覆盖，不自动清空。原始证据不可得时保持暂停。
 
+## 发权前中断
+
+先按原 executor.json 及其原使用号执行下列第一条。仅在前一条证实可撤除且撤除已获准时，才可使用第二条。
+
+```sh
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-executor.ts reconcile
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-executor.ts abort
+```
+
+- starting 表示已占用租约，未确认创建闭环。started 表示已记下原规模集 UID。创建成功响应单独落盘。
+  响应未知时只能回读；必须另由原管理方从唯一原生创建审计投射受保护的使用号加 .scale.json。
+  [核对程序](pilot-executor.ts)要求 auditId、stage 为 ResponseComplete、verb 为 create、code 为 201、
+  user、clusterUid、namespaceUid、namespace、resource、name、operation、uid、resourceVersion、
+  createdAt 和 templateSha256。模板摘要覆盖原始声明的紧凑 JSON 字节。现存对象或同名标签不能替代创建证据。
+- reconcile 仅核对，不重投或改租约。原任务已终止且未成功、执行单元与所有者链或已留存原件可核、
+  具名读绑定不存在、实际读权被拒、尚无发放意图，已有临时权限和连接对象也能按原件核清时，
+  报 PILOT_EXECUTOR_ABORTABLE。仍在分配、未能确定执行单元、原响应和审计均缺、部分安装、连接投射未决、
+  已进入签发或可能迟到时退出 1。只查原件，不换号、不自行撤除替换件。
+- abort 再核上述事实，按原资源版本将执行租约条件切到 aborting，先封住发放再按原 UID 和资源版本撤除。
+  未确认的撤除不重复发送。reconcile 处于该阶段只报 PILOT_EXECUTOR_CLEANUP_PENDING，
+  要等原注册、监听器、执行单元、连接、临时授权和实际拒权都核清，才能由原 abort 继续核销。
+  成功只记 not-issued 和实际撤除的 UID，不补造读授权或撤权回执。已激活的使用号仍走 withdraw 和 finish。
+  无论何种路径，下一次均须有新的独立核销原件。
+
 ## 合成复核
 
 ```sh
-node --test tests/ack-pilot-executor.test.mjs tests/ack-pilot-custody.test.mjs
+node --test tests/ack-pilot-initial.test.mjs tests/ack-pilot-executor.test.mjs tests/ack-pilot-custody.test.mjs
 node --test --test-concurrency=2 tests/ack-pilot-*.test.mjs tests/ack-four-entry-access.test.mjs
 node --test tests/ack-pilot-database.test.mjs
 ```

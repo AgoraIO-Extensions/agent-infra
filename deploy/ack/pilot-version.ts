@@ -161,6 +161,12 @@ export function pilotScopeDigest(binding: PilotBinding, sha256: string, paths: s
 
 export function reviewedMaterials(binding: PilotBinding, paths: string[], references: PilotReference[], review: PilotReview) {
 	assert(pilotScopeDigest(binding, review.sha256, paths, references) === review.scopeSha256);
+	return materialInventory(paths, references);
+}
+
+// This validates the shape of an independently supplied inventory. It
+// confers no approval, even if the resulting package is self-consistent.
+export function materialInventory(paths: string[], references: PilotReference[]) {
 	const exceptions = new Set<string>();
 	const referenced = new Set<string>();
 	for (const [, , relative] of references) {

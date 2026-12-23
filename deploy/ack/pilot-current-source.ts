@@ -30,6 +30,8 @@ export function queryPilotCustodian(request: OwnerQuery): unknown {
 			const records = {...requested[0]!.records};
 			const entry = history.versions.get(item.version);
 			assert(!entry || entry.operation === item.operation);
+			if (request.action === "calculate") assert(item.state === "reserved" && entry?.state === "reserved" &&
+				(io.role === "custodian" || io.role === "writer"));
 			if (request.action === "reserved") assert(!entry && item.state === "reserved" && !history.operations.has(item.operation));
 			if (["submitted","verify","pilot-policy","pilot-prepare","pilot-intent","pilot-submit","pilot-observe","pilot-confirm"].includes(request.action)) {
 				assert(item.state === "approved" && item.content);

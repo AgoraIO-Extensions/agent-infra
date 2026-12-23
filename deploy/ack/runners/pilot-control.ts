@@ -19,6 +19,7 @@ export type Control = {
 	clusterUid: string; namespaceUid: string; installation: string;
 	server: string; caSha256: string; kubectlSha256: string;
 	approvalUid: string; journalUid: string;
+	initialTip: {sequence:number;sha256:string};
 	subjects: Record<ControlRole, string>;
 	groups: Record<ControlRole, string[]>;
 };
@@ -28,7 +29,17 @@ export const atom = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 export function installation() {
 	const control: Control = readPilotAuthority("control.json", controlRoot);
+	validatePrincipals(control);
 	const ids = [control.clusterUid, control.namespaceUid, control.approvalUid, control.journalUid];
+	assert(ids.every(value => typeof value === "string" && atom.test(value)) && new Set(ids).size === ids.length);
+	return control;
+}
+
+export function validatePrincipals(control: Omit<Control,"approvalUid"|"journalUid">) {
+	const ids = [control.clusterUid, control.namespaceUid];
+	const {sequence,sha256}=control.initialTip;
+	assert(Number.isSafeInteger(sequence) && sequence>=2 && /^[a-f0-9]{64}$/u.test(sha256) &&
+		sha256!=="0".repeat(64) && isDeepStrictEqual(control.initialTip,{sequence,sha256}));
 	assert(ids.every(value => typeof value === "string" && atom.test(value)) &&
 		new Set(ids).size === ids.length && atom.test(control.installation));
 	const subjects = roles.map(role => control.subjects[role]);
@@ -132,12 +143,17 @@ export function controlClient(expected?: ControlRole) {
 		const value = pilotJson(new TextDecoder("utf-8",{fatal:true}).decode(raw));
 		assert(value.installation === config.installation && value.clusterUid === config.clusterUid &&
 			value.namespaceUid === config.namespaceUid && value.custodian === config.subjects.custodian);
+		if(name===journalName) {
+			const {sequence,sha256}=config.initialTip;
+			assert(Array.isArray(value.events) && value.events.length>=sequence &&
+				pilotDigest(value.events[sequence-1])===sha256);
+		}
 		return {object, value};
 	}
 	return {config,role,read,call,get,review,isolation};
 }
 
-export function controlRoles(config: Control) {
+export function controlRoles(config: Pick<Control,"subjects">) {
 	const apiGroup = "rbac.authorization.k8s.io";
 	return roles.flatMap(role => {
 		const name = "pilot-control-" + role;

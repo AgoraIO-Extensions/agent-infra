@@ -85,7 +85,7 @@ function setup(t) {
 	write("deploy/ack/pilot-deploy.ts", "untrusted local edit");
 	write("synthetic-private", "never include");
 	const tag = "v1.2.3";
-	const { api } = pilotPublication(source, main, tag);
+	const { api, receipt } = pilotPublication(source, main, tag);
 	const releaseSha256 = hash(resolvePilotRelease(tag, main, api));
 	const base = `images.invalid/base@sha256:${"f".repeat(64)}`;
 	const repository = "images.invalid/approved/pilot-execution";
@@ -113,6 +113,7 @@ function setup(t) {
 		expires,
 		permissions: [],
 		content: {
+			prefixSha256: "5".repeat(64),
 			sha256: selection.sha256,
 			scopeSha256: "4".repeat(64),
 			planSha256: "5".repeat(64),
@@ -170,6 +171,9 @@ function setup(t) {
 			workflowSha: main,
 			sourceSha: source,
 			releaseSha256,
+			mirrorRun: 321,
+			mirrorAttempt: 3,
+			mirrorSha256: hash(receipt),
 			tag,
 			...selection,
 		},
@@ -189,6 +193,17 @@ function setup(t) {
 			pnpmSha256: pilotDigest("pnpm.tgz"),
 		},
 	};
+	mount("publication.json", {
+		tag,
+		workflowSha: main,
+		sourceSha: source,
+		original,
+		notBefore,
+		expires,
+		mirrorRun: 321,
+		mirrorAttempt: 3,
+		directory,
+	});
 	const save = () => mount(`${name}.json`, plan);
 	save();
 	const file = (key) => join(directory, operation, key);

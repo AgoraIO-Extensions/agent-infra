@@ -107,6 +107,8 @@ export function fixture(t) {
 	});
 	const tip = { sequence: 2, sha256: pilotDigest(two) };
 	const journal = { ...base, ...tip, events: [one, two] };
+	control.initialTip = tip;
+	mount("control.json", control);
 	const objects = {
 		[approvalName]: obj(approvalName, "approval", approval),
 		[journalName]: obj(journalName, "journal", journal),

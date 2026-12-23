@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, posix } from "node:path";
-import { checkPilotPaths, packPilotInput, pilotMaxExpandedBytes, checkPilotBinding, reviewedMaterials, type PilotReference, type PilotReview, type PilotBinding } from "../pilot-version.ts";
+import { checkPilotPaths, packPilotInput, encodePilotPackage, pilotDigest, pilotScopeDigest, pilotConfiguration, materialInventory, pilotMaxExpandedBytes, checkPilotBinding, reviewedMaterials, type PilotReference, type PilotReview, type PilotBinding } from "../pilot-version.ts";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const secrets = ".secrets/prod/";
@@ -12,6 +12,28 @@ const secrets = ".secrets/prod/";
 export function buildPilotInput(root: string, binding: PilotBinding, helmMain: string, files: string[], aliasTargets: string[],
 	references: PilotReference[], review: PilotReview) {
 	const exceptions = reviewedMaterials(binding, files, references, review);
+	const source = originalFiles(root, binding, helmMain, files, aliasTargets, exceptions);
+	return packPilotInput(binding, source.values, source.aliases, review);
+}
+
+// The pre-selection calculation returns only private commitments. The
+// authorization path above still requires an independent H and D up front.
+export function measurePilotInput(root: string, binding: PilotBinding, helmMain: string, files: string[], aliasTargets: string[],
+	references: PilotReference[], capacity: number) {
+	const exceptions = materialInventory(files, references);
+	const {values, aliases} = originalFiles(root, binding, helmMain, files, aliasTargets, exceptions);
+	const bytes = encodePilotPackage(binding, values, aliases);
+	assert(bytes.length <= capacity);
+	const sha256 = pilotDigest(bytes);
+	const scopeSha256 = pilotScopeDigest(binding, sha256, files, references);
+	// Independently parse keys in the fixed source before returning either digest.
+	packPilotInput(binding, values, aliases, {sha256, scopeSha256});
+	const {prefix} = pilotConfiguration(path => utf8.decode(values[path]!));
+	return {sha256, scopeSha256, prefixSha256: pilotDigest(prefix)};
+}
+
+function originalFiles(root: string, binding: PilotBinding, helmMain: string, files: string[], aliasTargets: string[],
+	exceptions: Set<string>) {
 	checkPilotPaths(files, aliasTargets, exceptions);
 	const run = (args: string[], input?: string) => execFileSync("git", ["--no-replace-objects", "-C", dirname(root), ...args], {
 		env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -88,5 +110,5 @@ export function buildPilotInput(root: string, binding: PilotBinding, helmMain: s
 	}
 	const values = Object.fromEntries([...files].sort().map(file => [file, resolveFile(file)]));
 	assert(aliasTargets.every(file => used.has(file)));
-	return packPilotInput(binding, values, aliases, review);
+	return {values, aliases};
 }

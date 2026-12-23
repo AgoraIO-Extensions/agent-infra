@@ -124,7 +124,7 @@ export function projectedTools(plan:ImageInputs,control:Control,work:string) {
 	const subjects=Object.fromEntries(roles.map(role=>[role,control.subjects[role]]));
 	const groups=Object.fromEntries(roles.map(role=>[role,control.groups[role]]));
 	write(join(dir,"control.json"),JSON.stringify({clusterUid,namespaceUid,installation,server,caSha256,
-		kubectlSha256:plan.kubectlSha256,approvalUid,journalUid,subjects,groups}));
+		kubectlSha256:plan.kubectlSha256,approvalUid,journalUid,initialTip:control.initialTip,subjects,groups}));
 	write(join(dir,"ca.crt"),ca);
 	write(join(dir,"client.json"),JSON.stringify({apiVersion:"v1",kind:"Config","current-context":"control",
 		clusters:[{name:"control",cluster:{server,"certificate-authority-data":Buffer.from(ca).toString("base64")}}],
