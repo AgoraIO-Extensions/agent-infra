@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -18,6 +19,12 @@ import {
 	readCachedLanes,
 	readGitHubRound,
 } from "../scripts/dev-agents/coordinate-check.mjs";
+import {
+	coordinator,
+	publish,
+	receipt,
+	startRecord,
+} from "./support/dev-agents-origin-fixture.mjs";
 
 const remote = "10.90.0.129";
 
@@ -124,12 +131,10 @@ function fixture(t) {
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const f = {
 		dir,
+		home: dir,
 		now: start,
 		calls: [],
 		agents: { local: [], [remote]: [] },
-		botChats: [],
-		botWorktrees: [],
-		botWork: [],
 		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
 		reviewChats: [],
 		routes: {
@@ -144,11 +149,7 @@ function fixture(t) {
 	f.openAgents = (host) =>
 		f.agents[host].filter(
 			(row) =>
-				row.kind !== "chat" ||
-				(row.agent === "codex" && row.worktreeId?.startsWith?.("folder:")) ||
-				f.reviewChats.some(
-					(c) => c.id === row.orcaSessionId && c.closed === false,
-				),
+				!f.reviewChats.some((c) => c.id === row?.orcaSessionId && c.closed),
 		);
 	f.run = (bin, args) => {
 		f.calls.push([bin, ...args]);
@@ -197,21 +198,6 @@ function fixture(t) {
 				},
 			});
 		}
-		if (args[0] === "bot" && args[1] === "chats")
-			return JSON.stringify({
-				ok: true,
-				result: { truncated: false, chats: f.botChats },
-			});
-		if (args[0] === "worktree" && args[1] === "ps")
-			return JSON.stringify({
-				ok: true,
-				result: { truncated: false, worktrees: f.botWorktrees },
-			});
-		if (args[0] === "bot" && args[1] === "work" && args[2] === "list")
-			return JSON.stringify({
-				ok: true,
-				result: { truncated: false, items: f.botWork },
-			});
 		if (args.slice(0, 3).join(" ") === "bot item list") {
 			const url = args[args.indexOf("--link") + 1];
 			const ref = url.replace("https://github.com/", "").replace("/pull/", "#");
@@ -287,7 +273,11 @@ function agent(workspace, state = "working") {
 		state,
 		repo: "agent-infra",
 		hostId: "local",
-		orcaSessionId: workspace,
+		orcaSessionId: randomUUID(),
+		agent: "kiro",
+		worktreeId: `${randomUUID()}::/project`,
+		createdAt: start - interval,
+		kind: "chat",
 		lastAssistantMessage: "PRIVATE",
 	};
 }
@@ -857,6 +847,7 @@ function linkReview(f, number, id = chatId) {
 		repo: undefined,
 		kind: "chat",
 		agent: "dsh",
+		worktreeId: `folder:${id}`,
 		orcaSessionId: id,
 	});
 	return item;
@@ -1249,7 +1240,7 @@ test("an active owner takes PR and CI changes without another session; hand off 
 		f.next().sessions.map((s) => s.workspace),
 		["review-6024"],
 	);
-	f.agents.local = [agent("review-6024", "idle")];
+	f.agents.local = [agent("review-6024", "waiting")];
 	f.routes[ci(sha)] = [workflow(9)];
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[ci(sha)] = [workflow(9, "completed", "success")];
@@ -1562,7 +1553,11 @@ function cliFixture(t) {
 			"orca",
 			`case "$1 $2" in
   "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
-  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: f.openAgents("local"), truncated: false } })}' ;;
+  "agent list") case "$4" in
+    local) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: f.openAgents("local") } })}' ;;
+    ${remote}) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: f.openAgents(remote) } })}' ;;
+    *) exit 2 ;;
+    esac ;;
   *) exit 2 ;;
 esac`,
 		);
@@ -1642,24 +1637,26 @@ test("interruption after publishing GitHub facts rolls back only the checkpoint;
 	f.next();
 	f.routes[children] = [issue(6017)];
 	readGitHubRound(f);
-	f.now += interval;
-	const result = spawnSync(
-		process.execPath,
-		[
-			"--input-type=module",
-			"-e",
-			`
-		import {coordinateCheck} from "../scripts/dev-agents/coordinate-check.mjs";
-		coordinateCheck({dir:${JSON.stringify(f.dir)},now:${f.now},run:()=>process.kill(process.pid,"SIGKILL")});
-	`,
-		],
-		{ cwd: import.meta.dirname, timeout: 10000 },
-	);
-	assert.equal(result.signal, "SIGKILL");
-	f.calls.length = 0;
-	assert.equal(coordinateCheck(f).sessions[0].workspace, "dev-6017");
-	assert.equal(coordinateCheck(f).events.length, 0);
-	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 6);
+	const db = new DatabaseSync(join(f.dir, "coordinate/rounds.sqlite"));
+	try {
+		db.exec(
+			"CREATE TRIGGER interrupt_snapshot BEFORE INSERT ON records WHEN NEW.name='snapshot' BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+		);
+		f.calls.length = 0;
+		assert.throws(() => coordinateCheck(f), /interrupted/);
+		assert.equal(
+			JSON.parse(
+				db.prepare("SELECT data FROM records WHERE name='snapshot'").get().data,
+			).round,
+			Math.floor(start / interval),
+		);
+		db.exec("DROP TRIGGER interrupt_snapshot");
+		assert.equal(coordinateCheck(f).sessions[0].workspace, "dev-6017");
+		assert.equal(coordinateCheck(f).events.length, 0);
+		assert.deepEqual(f.calls, []);
+	} finally {
+		db.close();
+	}
 });
 
 test("a lost or conflicting primary reference freezes that PR and its Issue without masking other work", (t) => {
@@ -1974,7 +1971,7 @@ test("B5 delegated exemption is tied to the original K claim, not a handoff succ
 	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
 	const x = "22222222-2222-4222-8222-222222222222";
 	f.routes["issues?state=open"][1].body =
-		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->\n主会话 \`${k}\` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->\n## 已定 / 不做\n主会话 \`${k}\` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
 	f.routes["issues?state=open"][3].body =
 		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
 	f.agents[remote] = [
@@ -1984,7 +1981,7 @@ test("B5 delegated exemption is tied to the original K claim, not a handoff succ
 	f.routes["issues/6029/comments"] = [handoffComment(9901, x, k)];
 	f.routes["issues?state=open"][3].body =
 		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
-	f.agents.local = [agent(k)];
+	f.agents.local = [{ ...agent("maintenance"), orcaSessionId: k.slice(5) }];
 	f.agents[remote] = new Error("synthetic remote list unavailable");
 	for (const row of f.routes["issues?state=open"].slice(1))
 		row.labels = [{ name: "ready-for-agent" }];
@@ -2026,6 +2023,7 @@ test("B12 a disappeared running claimant is held instead of becoming idle", (t) 
 	f.agents.local = [
 		{ ...agent("maintenance"), orcaSessionId: native, agent: "kiro" },
 	];
+	publish(f, [startRecord(f.agents.local[0])]);
 	f.next();
 	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
 	f.agents.local = [];
@@ -2050,11 +2048,10 @@ test("B12 an explicitly done claimant releases only after its end is visible", (
 	f.agents.local = [
 		{ ...agent("maintenance"), orcaSessionId: native, agent: "kiro" },
 	];
+	publish(f, [startRecord(f.agents.local[0])]);
 	f.next();
 	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
-	f.agents.local = [
-		{ ...agent("maintenance", "done"), orcaSessionId: native, agent: "kiro" },
-	];
+	f.agents.local = [{ ...f.agents.local[0], state: "done" }];
 	const result = f.next();
 	assert.ok(
 		result.sessions.some((session) => session.workspace === "dev-6029"),
@@ -2315,6 +2312,7 @@ function fullRepositoryFixture(t) {
 	const child = {
 		...issue(6017, false),
 		labels: [],
+		body: "## 已定 / 不做\n主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。",
 		parent_issue_url:
 			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
 	};
@@ -2463,7 +2461,9 @@ test("a mapped claim blocks descendants and releases the unit when the owner end
 	];
 	for (const row of f.routes["issues?state=open"].slice(1))
 		row.labels = [{ name: "ready-for-agent" }];
+	publish(f, [startRecord(f.agents.local[0])]);
 	const blocked = f.next();
+	assert.deepEqual(blocked.held, []);
 	assert.deepEqual(
 		blocked.sessions.map((session) => session.workspace),
 		["dev-6029"],
@@ -2521,8 +2521,8 @@ const handoffComment = (id, claimed, from) => ({
 function ac3ClaimFixture(t, claimOverrides = {}) {
 	const f = fixture(t);
 	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
-	const other = "kiro-other-running-session";
-	const otherNative = "other-running-session";
+	const otherNative = "92655cbd-90ea-4a8c-9c59-e23cfbe39b38";
+	const other = `kiro-${otherNative}`;
 	const map = {
 		...issue(6015, false),
 		labels: [],
@@ -2555,7 +2555,7 @@ function ac3ClaimFixture(t, claimOverrides = {}) {
 	];
 	const delegated =
 		"主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。";
-	rows[2].body += `\n${delegated}`;
+	rows[2].body += `\n## 已定 / 不做\n${delegated}`;
 	f.routes["issues?state=open"] = rows;
 	for (const row of rows) {
 		f.routes[`issues/${row.number}/sub_issues`] = [];
@@ -2580,26 +2580,13 @@ function ac3ClaimFixture(t, claimOverrides = {}) {
 	return { f, k, other };
 }
 
-function coordinatorSources(f, id) {
-	f.botChats = [{ id }];
-	f.botWorktrees = [
-		{
-			botHome: true,
-			bot: "交付协调",
-			hostId: "local",
-			worktreeId: "folder:coordinator",
-			agents: [{ orcaSessionId: id }],
-		},
-	];
-}
-
 test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff removes one", (t) => {
 	for (const number of [6016, 6029, 6039]) {
 		const comments = {
 			[number]: [
 				handoffComment(
 					9000 + number,
-					"kiro-other-running-session",
+					"kiro-92655cbd-90ea-4a8c-9c59-e23cfbe39b38",
 					number === 6016
 						? "none"
 						: "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
@@ -2608,6 +2595,10 @@ test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff remov
 		};
 		const { f } = ac3ClaimFixture(t, comments);
 		f.next();
+		publish(
+			f,
+			f.agents.local.map((s) => startRecord(s)),
+		);
 		for (const row of f.routes["issues?state=open"].slice(1))
 			row.labels = [{ name: "ready-for-agent" }];
 		const result = f.next();
@@ -2624,12 +2615,16 @@ test("AC-3 a valid handoff of the map claim blocks the whole map unit", (t) => {
 		6015: [
 			handoffComment(
 				15015,
-				"kiro-other-running-session",
+				"kiro-92655cbd-90ea-4a8c-9c59-e23cfbe39b38",
 				"kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
 			),
 		],
 	});
 	f.next();
+	publish(
+		f,
+		f.agents.local.map((s) => startRecord(s)),
+	);
 	for (const row of f.routes["issues?state=open"].slice(1))
 		row.labels = [{ name: "ready-for-agent" }];
 	const result = f.next();
@@ -2639,163 +2634,88 @@ test("AC-3 a valid handoff of the map claim blocks the whole map unit", (t) => {
 	);
 });
 
-test("AC-3 coordinator chat and delegated W do not block, outsider and W child occupancy do", (t) => {
-	const coordinator = "coordinator-chat";
-	const other = "kiro-other-running-session";
-	const otherNative = "other-running-session";
-	for (const mode of ["chat", "worker", "other"]) {
-		const { f } = ac3ClaimFixture(t);
-		f.routes["issues?state=open"][2].body = "";
-		f.routes["issues?state=open"][0].body =
-			`<!-- agent-provenance:start -->\nAgent-Session-ID: ${mode === "other" ? other : mode === "chat" ? coordinator : "worker-session"}\n<!-- agent-provenance:end -->`;
-		coordinatorSources(f, coordinator);
-		f.agents.local = [
-			{
-				...agent("maintenance"),
-				orcaSessionId: coordinator,
-				kind: "chat",
-				agent: "codex",
-				repo: undefined,
-				worktreeId: "folder:coordinator",
-			},
-			...(mode === "worker"
-				? [
-						{
-							...agent("maintenance"),
-							orcaSessionId: "worker-session",
-							botOwner: {
-								installationId: "installation-coordinator",
-								botId: "coordinator-bot",
-								how: "created",
-								originChatSessionId: coordinator,
-							},
-							worktreeId: "repo::/project",
-							launch: {
-								outcome: { handle: "orca_session_id:worker-session" },
-							},
-						},
-					]
-				: []),
-			...(mode === "other"
-				? [
-						{
-							...agent("other-running-session"),
-							orcaSessionId: otherNative,
-							agent: "kiro",
-						},
-					]
-				: []),
-		];
-		f.next();
-		for (const row of f.routes["issues?state=open"].slice(1))
-			row.labels = [{ name: "ready-for-agent" }];
+function startMap(t, mode) {
+	const { f } = ac3ClaimFixture(t);
+	const chat = { ...agent("bot"), repo: undefined, worktreeId: "folder:home" };
+	const worker = { ...agent(mode === "occupied" ? "dev-6016" : "ordinary") };
+	const holder = mode === "chat" ? chat : worker;
+	const rows = f.routes["issues?state=open"];
+	rows[2].body = rows[2].body.slice(rows[2].body.indexOf("## 已定"));
+	rows[0].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-" +
+		holder.orcaSessionId +
+		"\n<!-- agent-provenance:end -->";
+	f.agents.local.push(chat, worker);
+	f.next();
+	for (const row of rows.slice(1)) row.labels = [{ name: "ready-for-agent" }];
+	const root = startRecord(chat, "local", coordinator);
+	const start = startRecord(
+		worker,
+		"local",
+		mode === "external" ? "other" : coordinator,
+		"D0",
+	);
+	const calls = publish(
+		f,
+		[...f.agents.local.slice(0, 2).map((s) => startRecord(s)), root, start],
+		{
+			chats: [{ id: chat.orcaSessionId }],
+			worktrees: [
+				{
+					hostId: "local",
+					worktreeId: chat.worktreeId,
+					botHome: true,
+					bot: coordinator,
+					agents: [{ orcaSessionId: chat.orcaSessionId }],
+				},
+			],
+			items: [{ dispatchId: "D0", server: "local" }],
+			receipts: { D0: receipt(worker) },
+		},
+	);
+	return { f, chat, worker, calls };
+}
+
+test("AC-3 independently confirmed chat and worker exemption never applies to an outsider", (t) => {
+	for (const mode of ["chat", "worker", "external"]) {
+		const { f } = startMap(t, mode);
 		const result = f.next();
-		const actual = result.sessions
-			.map((session) => session.issue)
-			.sort((a, b) => a - b);
+		assert.deepEqual(result.held, []);
 		assert.deepEqual(
-			actual,
-			mode === "other" ? [6029, 6039] : [6016, 6017, 6029, 6039],
+			result.sessions.map((s) => s.issue),
+			mode === "external" ? [6029, 6039] : [6016, 6017, 6029, 6039],
 		);
 	}
 });
-
-test("AC-3 coordinator-owned worker occupancy blocks only its child", (t) => {
-	const { f } = ac3ClaimFixture(t);
-	f.routes["issues?state=open"][0].body =
-		"<!-- agent-provenance:start -->\nAgent-Session-ID: worker-session\n<!-- agent-provenance:end -->";
-	coordinatorSources(f, "coordinator-chat");
-	f.agents.local = [
-		{
-			...agent("maintenance"),
-			orcaSessionId: "coordinator-chat",
-			kind: "chat",
-			agent: "codex",
-			repo: undefined,
-			worktreeId: "folder:coordinator",
-		},
-		{
-			...agent("dev-6016"),
-			orcaSessionId: "worker-session",
-			botOwner: {
-				installationId: "installation-coordinator",
-				botId: "coordinator-bot",
-				how: "created",
-				originChatSessionId: "coordinator-chat",
-			},
-			worktreeId: "repo::/project",
-			launch: {
-				outcome: { handle: "orca_session_id:worker-session" },
-			},
-		},
-	];
-	f.next();
-	for (const row of f.routes["issues?state=open"].slice(1))
-		row.labels = [{ name: "ready-for-agent" }];
+test("AC-3 coordinator worker occupancy blocks only its child", (t) => {
+	const { f } = startMap(t, "occupied");
 	const result = f.next();
+	assert.deepEqual(result.held, []);
 	assert.deepEqual(
-		result.sessions.map((session) => session.issue).sort((a, b) => a - b),
+		result.sessions.map((s) => s.issue),
 		[6017, 6029, 6039],
 	);
 });
-
-test("B2 reads coordinator chat and bot-home ownership from production-shaped sources once per round", (t) => {
-	const f = fullRepositoryFixture(t);
-	const coordinator = "f5f5e2b6-a741-466e-9754-b8a402c4c8ae";
-	const worker = "5b2f286d-4444-4222-8333-444444444444";
-	coordinatorSources(f, coordinator);
-	f.routes["issues?state=open"][0].body =
-		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${coordinator}\n<!-- agent-provenance:end -->`;
-	f.agents.local = [
-		{
-			...agent("maintenance"),
-			orcaSessionId: coordinator,
-			kind: "chat",
-			agent: "codex",
-			repo: undefined,
-			worktreeId: "folder:coordinator",
-		},
-		{
-			...agent("dev-6017"),
-			orcaSessionId: worker,
-			worktreeId: "repo::/project",
-		},
-	];
-	f.botWork = [{ id: "D0", server: "exec-host" }];
-	const originalRun = f.run;
-	f.run = (bin, args, input) => {
-		if (bin === "ssh") {
-			f.calls.push([bin, ...args]);
-			return JSON.stringify({
-				ok: true,
-				result: {
-					observation: { exactWorker: true },
-					dispatch: {
-						id: "D0",
-						processIncarnation: `structured:${worker}`,
-					},
-					worker: { dispatchId: "D0", worktreeId: "repo::/project" },
-					terminalResource: {
-						originDispatchId: "D0",
-						endpointIncarnation: `structured:${worker}`,
-					},
-				},
-			});
-		}
-		return originalRun(bin, args, input);
-	};
+test("B2 authorized chat, original dispatch and exact endpoint are projected once before both consumers", (t) => {
+	const { f, chat, worker, calls } = startMap(t, "worker");
 	const first = readGitHubRound(f);
-	assert.deepEqual([...first.lanes.coordinatorSessions], [coordinator]);
-	assert.deepEqual([...first.lanes.coordinatorWorkers], [worker]);
-	const sourceCalls = f.calls.filter((call) =>
-		["bot", "worktree"].includes(call[1]),
+	assert.deepEqual(
+		[...first.lanes.coordinatorSessions],
+		[`local/local/${chat.orcaSessionId}`],
 	);
-	assert.equal(sourceCalls.length, 3);
-	assert.equal(f.calls.filter((call) => call[0] === "ssh").length, 1);
-	assert.equal(readGitHubRound({ ...f, now: start + 5000 }).readAt, start);
+	assert.deepEqual(
+		[...first.lanes.coordinatorWorkers],
+		[`local/local/${worker.orcaSessionId}`],
+	);
+	assert.deepEqual(
+		calls.map((c) => c.slice(1, 3).join(" ")),
+		["worktree ps", "bot chats", "bot work", "orchestration worker-show"],
+	);
+	assert.equal(readGitHubRound({ ...f, now: f.now + 5000 }).readAt, f.now);
 	assert.equal(
-		f.calls.filter((call) => ["bot", "worktree"].includes(call[1])).length,
-		3,
+		f.calls.filter((c) => c.includes("bot") || c.includes("worker-show"))
+			.length,
+		0,
 	);
 });
 
@@ -2844,7 +2764,10 @@ test("B1 maps Codex thread provenance to its running Orca session", (t) => {
 	);
 	db.close();
 	f.routes["issues/6017/comments"] = [handoffComment(9917, thread, "none")];
+	publish(f, [startRecord({ ...f.agents.local[0], createdAt: start })]);
 	const result = coordinateCheck({ ...f, home });
+	assert.deepEqual(result.held, []);
+	assert.ok(readCachedLanes(f).activeIssues.has(6017));
 	assert.equal(
 		result.sessions.some((session) => session.workspace === "dev-6017"),
 		false,
@@ -2893,7 +2816,10 @@ test("B1 matches direct Codex claims by adopted thread and Kiro claims by native
 			worktreeId: "repo::/project",
 		},
 	];
+	publish(f, [startRecord({ ...f.agents.local[0], createdAt: start })]);
 	const codex = coordinateCheck({ ...f, home });
+	assert.deepEqual(codex.held, []);
+	assert.ok(readCachedLanes(f).activeIssues.has(6029));
 	assert.equal(
 		codex.sessions.some((session) => session.workspace === "dev-6029"),
 		false,
@@ -2908,7 +2834,11 @@ test("B1 matches direct Codex claims by adopted thread and Kiro claims by native
 		{ ...agent("maintenance"), orcaSessionId: kiro, agent: "kiro" },
 	];
 	next.next();
+	next.routes["issues?state=open"][1].body =
+		"## 已定 / 不做\n主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。";
+	publish(next, [startRecord(next.agents.local[0])]);
 	const map = next.next();
+	assert.deepEqual(map.held, []);
 	assert.equal(
 		map.sessions.some((session) => session.workspace === "dev-6017"),
 		false,
@@ -2986,29 +2916,295 @@ test("B11 projects Codex binding from the execution host without using the local
 			worktreeId: "repo::/project",
 		},
 	];
+	const home = join(f.dir, "remote");
+	mkdirSync(join(home, ".orca"), { recursive: true });
+	const db = new DatabaseSync(join(home, ".orca/agent-session-domain.db"));
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: { workspaceId: "repo::/project", executionHostId: "local" },
+		}),
+	);
+	db.close();
+	publish(f, [
+		startRecord({ ...f.agents[remote][0], createdAt: start }, remote),
+	]);
 	const original = f.run;
 	f.run = (bin, args, input) => {
-		if (bin === "ssh") {
-			f.calls.push([bin, ...args]);
-			assert.match(input, /agent-session-domain\.db/);
-			return JSON.stringify({
-				rows: [
-					{
-						thread,
-						provider: "codex",
-						workspace: "repo::/project",
-						host: "local",
-						createdAt: start,
-					},
-				],
-			});
-		}
-		return original(bin, args, input);
+		if (bin !== "ssh") return original(bin, args, input);
+		f.calls.push([bin, ...args]);
+		const child = spawnSync(
+			process.execPath,
+			["--input-type=module", "-", args.at(-1)],
+			{ input, encoding: "utf8", env: { HOME: home, PATH: home } },
+		);
+		assert.equal(child.status, 0);
+		return child.stdout;
 	};
 	const result = f.next();
-	assert.equal(
-		result.sessions.some((session) => session.workspace === "dev-6029"),
-		false,
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(result.held, []);
+	assert.ok(
+		readCachedLanes({ ...f, now: f.now - interval }).activeIssues.has(6029),
 	);
-	assert.equal(f.calls.filter((call) => call[0] === "ssh").length, 1);
+	assert.equal(f.calls.filter((c) => c[0] === "ssh").length, 1);
+});
+
+test("AC-2 rework and new issues compete for the same last slot in unit order", (t) => {
+	const f = reviewFixture(t);
+	fillDevelopers(f, remote, 4);
+	fillDevelopers(f, "local", 10);
+	const high = issue(3);
+	high.labels.push({ name: "priority:P0" });
+	f.routes[children].push(high);
+	f.routes["pulls/8/reviews"] = [review(1, sha)];
+	const plan = f.next();
+	assert.deepEqual(
+		plan.sessions.map((s) => [s.issue, s.placement]),
+		[
+			[3, remote],
+			[1, "queue"],
+		],
+	);
+	assert.deepEqual(plan.held, []);
+	assert.deepEqual(
+		readCachedLanes({ ...f, now: f.now - interval }).hosts[remote],
+		{ developers: 4 },
+	);
+});
+
+test("AC-3 an active external claim defers ready, review, blocked rework and queue recovery alike", (t) => {
+	for (const mode of ["ready", "review", "rework", "queued", "queued-rework"]) {
+		const f = fixture(t);
+		f.routes[children] = [issue(1, false), issue(2, false)];
+		f.next();
+		const queued = mode.startsWith("queued");
+		if (queued) {
+			fillDevelopers(f, remote, 5);
+			fillDevelopers(f, "local", 10);
+		}
+		f.routes[children][0] = issue(1);
+		if (["review", "rework", "queued-rework"].includes(mode)) {
+			f.routes[open] = [pull(8, 1)];
+			f.routes["pulls/8/reviews"] = mode === "review" ? [] : [review(1, sha)];
+		}
+		if (queued) {
+			assert.deepEqual(
+				f.next().sessions.map((s) => s.placement),
+				["queue"],
+			);
+			f.agents[remote] = [];
+		}
+		const actor = agent("maintenance", "blocked");
+		f.agents.local = [actor];
+		f.routes[children][0].body =
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+		f.routes[children][1] = issue(2);
+		publish(f, [startRecord(actor)]);
+		const blocked = f.next();
+		assert.deepEqual(blocked.held, [], mode);
+		assert.deepEqual(
+			blocked.sessions.map((s) => s.issue),
+			[2],
+			mode,
+		);
+		actor.state = "done";
+		const resumed = f.next();
+		assert.deepEqual(
+			resumed.sessions.map((s) => [s.issue, s.role]),
+			[[1, mode === "review" ? "review" : "dev"]],
+			mode,
+		);
+		assert.deepEqual(f.next().sessions, [], mode);
+	}
+});
+
+test("incomplete comment pages retain a non-authoritative claim and freeze only the dependent map", (t) => {
+	for (const mode of ["error", "missing", "duplicate", "truncated"]) {
+		const f = fixture(t);
+		const root = issue(10, false);
+		const child = issue(11, false);
+		const neighbor = issue(12, false);
+		f.routes["issues?state=open"] = [root, child, neighbor];
+		f.routes["issues/10/sub_issues"] = [child];
+		f.next();
+		const valid = handoffComment(12, `kiro-${randomUUID()}`, "none");
+		const route = "issues/10/comments";
+		root.comments = 2;
+		f.routes[route] =
+			mode === "error"
+				? new Error("PRIVATE")
+				: mode === "missing"
+					? [valid]
+					: mode === "duplicate"
+						? [valid, valid]
+						: [valid, { ...valid, id: 13, truncated: true }];
+		for (const row of [child, neighbor])
+			row.labels = [{ name: "ready-for-agent" }];
+		const facts = readGitHubRound(f);
+		assert.equal(facts.issues[10].claimComplete, false);
+		const decision = f.next();
+		assert.deepEqual(
+			decision.sessions.map((s) => s.issue),
+			[12],
+		);
+		assert.deepEqual(
+			decision.held
+				.filter((h) => h.reason === "claim-unreadable")
+				.map((h) => h.issue),
+			[10, 11],
+		);
+		root.comments = 0;
+		f.routes[route] = [];
+		assert.deepEqual(
+			f.next().sessions.map((s) => s.issue),
+			[11],
+		);
+		assert.deepEqual(f.next().sessions, []);
+	}
+});
+
+test("a cycle holds its descendants too, leaving independent units eligible", (t) => {
+	const f = fixture(t);
+	f.next();
+	const [a, b, c, d, neighbor] = [701, 702, 703, 704, 705].map((n) => issue(n));
+	f.routes["issues?state=open"] = [a, b, c, d, neighbor];
+	f.routes["issues/701/sub_issues"] = [b, c];
+	f.routes["issues/702/sub_issues"] = [a];
+	f.routes["issues/703/sub_issues"] = [d];
+	const plan = f.next();
+	assert.deepEqual(
+		plan.sessions.map((s) => s.issue),
+		[705],
+	);
+	assert.deepEqual(plan.held.map((h) => h.issue).sort(), [701, 702, 703, 704]);
+});
+
+test("R1 every receipt equality is necessary and cannot affect unrelated work", (t) => {
+	for (const edit of [
+		(r) => {
+			r.dispatch.id = "other";
+		},
+		(r) => {
+			r.worker.dispatchId = "other";
+		},
+		(r) => {
+			r.terminalResource.originDispatchId = "other";
+		},
+		(r) => {
+			r.dispatch.processIncarnation = "other";
+		},
+		(r) => {
+			r.terminalResource.endpointIncarnation = "other";
+		},
+		(r) => {
+			r.worker.worktreeId = "other";
+		},
+		(r) => {
+			r.terminalResource.endpointWorktreeId = "other";
+		},
+		(r) => {
+			delete r.terminalResource.endpointWorktreeId;
+		},
+		(r) => {
+			r.dispatch.followUpOf = "older";
+		},
+		(r) => {
+			r.observation.exactWorker = false;
+		},
+		() => Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+	]) {
+		const f = fixture(t);
+		f.next();
+		const actor = agent("ordinary");
+		f.agents.local = [actor];
+		f.routes[children] = [issue(1), issue(2)];
+		f.routes[children][0].body =
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+		const proof = receipt(actor);
+		const result = edit(proof);
+		const calls = publish(f, [startRecord(actor, "local", coordinator, "D0")], {
+			items: [{ dispatchId: "D0", server: "local" }],
+			receipts: { D0: result ?? proof },
+		});
+		const plan = f.next();
+		assert.equal(calls.length, 2);
+		assert.deepEqual(
+			plan.sessions.map((s) => s.issue),
+			[2],
+		);
+		assert.deepEqual(
+			plan.held.map((h) => [h.issue, h.reason]),
+			[[1, "ownership-unreadable"]],
+		);
+	}
+});
+
+test("R4 a truncated table cannot clear a previously confirmed claim with a partial done row", (t) => {
+	const f = fixture(t);
+	const actor = agent("maintenance");
+	f.routes[children] = [issue(1, false), issue(2, false)];
+	f.routes[children][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+	f.agents[remote] = [actor];
+	publish(f, [startRecord(actor, remote)]);
+	assert.deepEqual(f.next().held, []);
+	for (const row of f.routes[children])
+		row.labels = [{ name: "ready-for-agent" }];
+	actor.state = "done";
+	const original = f.run;
+	f.run = (bin, args, input) => {
+		const value = original(bin, args, input);
+		if (args[0] !== "agent" || !args.includes(remote)) return value;
+		const partial = JSON.parse(value);
+		partial.result.truncated = true;
+		return JSON.stringify(partial);
+	};
+	const plan = f.next();
+	assert.deepEqual(
+		plan.sessions.map((s) => [s.issue, s.placement]),
+		[[2, "local"]],
+	);
+	assert.deepEqual(
+		plan.held.map((h) => [h.item, h.reason]),
+		[
+			[remote, "agents-unreadable"],
+			["issue:1", "agents-unreadable"],
+		],
+	);
+	f.run = original;
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.issue),
+		[1],
+	);
+});
+
+test("R0 missing delegation cannot turn a separately confirmed end or coordinator origin into a competing lane", (t) => {
+	for (const done of [true, false]) {
+		const f = fullRepositoryFixture(t);
+		f.next();
+		const actor = agent("maintenance", done ? "done" : "working");
+		f.agents.local = [actor];
+		if (!done)
+			publish(f, [startRecord(actor, "local", coordinator, "D0")], {
+				items: [{ dispatchId: "D0", server: "local" }],
+				receipts: { D0: receipt(actor) },
+			});
+		const rows = f.routes["issues?state=open"];
+		rows[1].body = "## 已定 / 不做\n没有可用委派。";
+		rows[3].body = `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+		rows[3].labels = [{ name: "ready-for-agent" }];
+		const plan = f.next();
+		assert.deepEqual(plan.held, []);
+		assert.deepEqual(
+			plan.sessions.map((s) => s.issue),
+			[6029],
+		);
+	}
 });

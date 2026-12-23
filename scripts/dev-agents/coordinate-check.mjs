@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-// #6017 precheck. Proposals only: no worker creation, notifications or GitHub writes.
-// The first run establishes a baseline. A changed round or a newly available
-// slot exits 0 with JSON. Quiet rounds exit 1; held items include a reason.
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+// #6017 precheck. Proposals only: no worker creation, notifications or GitHub writes.
+// The first run establishes a baseline. A changed round or a newly available
+// slot exits 0 with JSON. Quiet rounds exit 1; held items include a reason.
+import { isDeepStrictEqual } from "node:util";
 import {
 	commentRejectionReason,
 	extractAgentSessionId,
@@ -15,12 +14,22 @@ import {
 	parseReviewBlock,
 	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
-import { readRemoteBinding } from "./agent-binding.mjs";
-import { binding } from "./supervise-session.mjs";
+import { execute, identityKey, remote } from "./agent-binding.mjs";
+import {
+	identity,
+	machineLanes,
+	readMachines,
+	validMachineInput,
+} from "./agent-machines.mjs";
+import { projectOrigins } from "./agent-ownership.mjs";
+import { UUID } from "./state.mjs";
+
+export { validHostScope } from "./agent-machines.mjs";
+export { identityKey, remote };
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
-export const remote = "10.90.0.129";
+
 const env = process.env;
 const reviewBot = "独立评审";
 const reviewAgent = "dsh";
@@ -55,16 +64,6 @@ export function placement(task, hosts) {
 	return "queue";
 }
 
-function execute(bin, args, maxBuffer = 32 * 1024 * 1024) {
-	return execFileSync(bin, args, {
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-		timeout: 20000,
-		killSignal: "SIGKILL",
-		maxBuffer,
-	});
-}
-
 // Serialize both first readers and checkpoint updates. A process that dies
 // inside a transaction cannot leave a partial round or a stale lock behind.
 function transaction(dir, fn) {
@@ -91,7 +90,61 @@ function transaction(dir, fn) {
 			db
 				.prepare("INSERT OR REPLACE INTO records VALUES (?,?)")
 				.run(name, JSON.stringify(data));
-		const result = fn(read, write);
+		// A rollback cannot undo a CLI request. Flush a tiny intent while the
+		// same SQLite writer lock is held, before crossing an external boundary.
+		// A waiting reader sees either the committed result or an unresolved
+		// intent. No PID, timeout or retry can convert the latter into a miss.
+		const journal = join(folder, "started");
+		const intent = () => {
+			if (!existsSync(journal)) return null;
+			try {
+				const prior = JSON.parse(readFileSync(journal, "utf8"));
+				cache(
+					nonnegative(prior.round) &&
+						["M", "G", "review"].includes(prior.stage) &&
+						Array.isArray(prior.details),
+				);
+				return prior;
+			} catch {
+				throw new Error("github-cache");
+			}
+		};
+		const mark = (round, stage, detail) => {
+			const prior = intent();
+			if (detail) {
+				cache(
+					prior?.round === round &&
+						["G", "review"].includes(prior.stage) &&
+						!prior.details?.includes(detail),
+				);
+				writeFileSync(
+					journal,
+					JSON.stringify({
+						...prior,
+						details: [...(prior.details ?? []), detail],
+					}),
+					{ mode: 0o600, flush: true },
+				);
+				return;
+			}
+			if (
+				prior &&
+				(!nonnegative(prior.round) ||
+					prior.round > round ||
+					(prior.round === round && !laterStage(prior.stage, stage)))
+			)
+				throw new Error(stage === "G" ? "github" : "github-cache");
+			writeFileSync(
+				journal,
+				JSON.stringify({
+					round,
+					stage,
+					details: prior?.round === round ? prior.details : [],
+				}),
+				{ mode: 0o600, flush: true },
+			);
+		};
+		const result = fn(read, write, mark, intent);
 		db.exec("COMMIT");
 		return result;
 	} finally {
@@ -106,28 +159,6 @@ const version = (s) =>
 	/^v\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?$/.test(s);
 function check(ok) {
 	if (!ok) throw new Error("missing-or-invalid-fields");
-}
-
-export function validHostScope(scope) {
-	if (!scope || typeof scope !== "object") return false;
-	if (
-		!Array.isArray(scope.hostIds) ||
-		!scope.hostIds.length ||
-		!scope.hostIds.every((id) => typeof id === "string" && id)
-	)
-		return false;
-	if (
-		!Array.isArray(scope.omittedHostIds) ||
-		!scope.omittedHostIds.every((id) => typeof id === "string" && id)
-	)
-		return false;
-	return (
-		scope.omittedHostSelectors === undefined ||
-		(Array.isArray(scope.omittedHostSelectors) &&
-			scope.omittedHostSelectors.every(
-				(selector) => selector && typeof selector === "object",
-			))
-	);
 }
 
 // Only comments and reviews have a parent author to compare with. Issues
@@ -220,7 +251,12 @@ function github(run) {
 					check(pages.every((page) => page.total_count === rows.length));
 				results.set(path, rows);
 			} catch (e) {
-				if (/HTTP 401|rate limit exceeded/i.test(e.stderr)) stopped = true;
+				if (
+					/HTTP 401|rate limit exceeded|secondary rate limit/i.test(
+						String(e.stderr ?? "") + e.message,
+					)
+				)
+					stopped = true;
 				results.set(path, null);
 			}
 		}
@@ -509,12 +545,6 @@ function rework(reviews, comments, pr) {
 
 // Supplement the same trusted reads for supervision only. Branch and owner
 // are equality keys. Never persist PR prose or offer off-map PRs to decide().
-export function identityKey(value) {
-	return typeof value === "string" && value
-		? createHash("sha256").update(value).digest("hex")
-		: null;
-}
-
 export function observedPull(pr, readAt) {
 	if (!trusted(pr) || !localHead(pr.head?.repo, pr.base?.repo))
 		throw new Error();
@@ -632,7 +662,9 @@ function issueFacts(row) {
 		priority: priorities[0] ?? null,
 		milestone:
 			row.milestone && typeof row.milestone.title === "string"
-				? row.milestone.title
+				? milestoneRank(row.milestone.title) === 0
+					? "M1"
+					: "Post-M1"
 				: null,
 		parent: positive(row.parent) ? row.parent : null,
 		ready,
@@ -641,18 +673,69 @@ function issueFacts(row) {
 }
 
 function claimFacts(issue, comments) {
-	const { current, ignored } = resolveIssueClaimDiagnostics(issue, comments);
-	const user = issue?.user;
+	// Compare the paginated count before interpreting a negative result.
+	// A duplicate ID cannot stand in for a missing page.
+	const valid =
+		Array.isArray(comments) &&
+		(issue.comments === undefined ||
+			(nonnegative(issue.comments) && comments.length === issue.comments)) &&
+		comments.every(
+			(c) =>
+				typeof c?.body === "string" &&
+				!c.truncated &&
+				(!c.body.includes("agent-claim:") ||
+					(positive(Date.parse(c.created_at)) &&
+						positive(Date.parse(c.updated_at)) &&
+						(c.node_id || positive(c.id)))),
+		) &&
+		new Set(comments.map((c) => c.node_id ?? c.id).filter(Boolean)).size ===
+			comments.filter((c) => c.node_id || c.id).length;
+	const { current, claimedAt, claimPeriod, ignored } =
+		resolveIssueClaimDiagnostics(issue, valid ? comments : []);
+	const safe = !current || /^[a-zA-Z0-9_.:-]{1,128}$/.test(current);
 	return {
-		claim: current ?? null,
-		claimComplete:
-			typeof issue?.body === "string" &&
-			typeof user?.type === "string" &&
-			Number.isSafeInteger(user.id) &&
-			user.id > 0 &&
-			Array.isArray(comments),
+		// Keep the snapshot's existing field name for Issue Gate's current.
+		claim: safe ? (current ?? null) : null,
+		claimPeriod: claimPeriod ?? null,
+		claimedAt: Date.parse(claimedAt) || null,
+		claimComplete: !!(
+			valid &&
+			safe &&
+			!issue.truncated &&
+			(typeof issue.body === "string" || issue.body === null) &&
+			typeof issue.user?.type === "string" &&
+			positive(issue.user.id) &&
+			(!current || (claimPeriod && positive(Date.parse(claimedAt))))
+		),
 		claimIgnored: ignored,
 	};
+}
+
+const delegatedNumbers = [6015, 6029, 6039];
+function delegation(issue) {
+	if (typeof issue?.body !== "string" || issue.truncated) return null;
+	const sections = issue.body
+		.replace(/```[\s\S]*?```/g, "")
+		.split(/^#{1,6}[ \t]+/m)
+		.slice(1)
+		.filter((section) =>
+			/^已定\s*\/\s*不做\s*$/u.test(section.split(/\r?\n/)[0]),
+		);
+	if (sections.length !== 1) return null;
+	// Keep the terminator to distinguish a complete sentence from a
+	// truncated clause. References in neighboring sentences grant nothing.
+	const sentences = sections[0]
+		.split(/(?<=[。！？；：])|[\r\n]/u)
+		.map((p) => p.trim().replace(/^[-*]\s+/, ""));
+	const relevant = sentences.filter(
+		(p) => p.includes("交给交付协调调度") && /#(?:6015|6029|6039)\b/.test(p),
+	);
+	if (relevant.length !== 1) return null;
+	const id =
+		/^主会话\s+`(kiro-[a-fA-F0-9-]+)`\s+名下的认领（#6015 地图、#6029、#6039）交给交付协调调度(?:，不算活跃\s+lane)?[。；]$/u.exec(
+			relevant[0],
+		)?.[1];
+	return id && UUID.test(id.slice(5)) ? id : null;
 }
 
 function parentNumber(row) {
@@ -708,7 +791,9 @@ function unitGraph(issues) {
 		const source = issues[root];
 		const priorities = [
 			source?.priority,
-			...descendants.map((n) => issues[n]?.priority),
+			...descendants
+				.filter((n) => issues[n]?.state === "open")
+				.map((n) => issues[n]?.priority),
 		].filter(Boolean);
 		const priority =
 			source?.priority ??
@@ -814,9 +899,7 @@ function collect(run, now, previous) {
 		pulls: {},
 		observed: {},
 		units: {},
-		coordinatorIssues: [],
-		coordinatorClaims: [],
-		delegationInvalid: false,
+		delegatedClaim: null,
 		deployments: {},
 		held: [],
 	};
@@ -859,7 +942,6 @@ function collect(run, now, previous) {
 		}
 	}
 	const rawIssues = new Map();
-	const children = new Map();
 	const validRepository = (row) =>
 		!row?.pull_request &&
 		row?.repository_url === `https://api.github.com/${repo.slice(0, -1)}`;
@@ -898,11 +980,6 @@ function collect(run, now, previous) {
 					parent_issue_url: value.parent_issue_url,
 				});
 		}
-		if (parent) {
-			const list = children.get(parent) ?? [];
-			if (!list.includes(number)) list.push(number);
-			children.set(parent, list);
-		}
 	};
 	let globalIssues;
 	try {
@@ -935,13 +1012,10 @@ function collect(run, now, previous) {
 		const comments = list(`comments:${number}`, () =>
 			get(`issues/${number}/comments`),
 		);
-		if (held.length !== heldBeforeComments)
-			held.push({
-				item: `issue:${number}`,
-				issue: number,
-				reason: "github-unreadable",
-			});
-		const claim = claimFacts(row, comments);
+		const claim = claimFacts(
+			row,
+			held.length === heldBeforeComments ? comments : null,
+		);
 		record(
 			issues,
 			"issue",
@@ -952,22 +1026,7 @@ function collect(run, now, previous) {
 			}),
 			number,
 		);
-		if (number === 6017 && typeof row.body === "string") {
-			for (const line of row.body.split(/\r?\n/)) {
-				if (!/交给交付协调调度/.test(line)) continue;
-				const match =
-					/^主会话\s+`([^`]+)`\s+名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。$/u.exec(
-						line.trim(),
-					);
-				if (!match) {
-					facts.delegationInvalid = true;
-					facts.coordinatorIssues.push(6015, 6029, 6039);
-					continue;
-				}
-				facts.coordinatorClaims.push(match[1]);
-				facts.coordinatorIssues.push(6015, 6029, 6039);
-			}
-		}
+		if (number === 6017) facts.delegatedClaim = delegation(row);
 	}
 	const graph = unitGraph(issues);
 	facts.units = graph.units;
@@ -1060,7 +1119,7 @@ function collect(run, now, previous) {
 	const merged = [
 		...Object.values(pulls),
 		...Object.values(priorPulls(facts, previous)).filter(
-			(p) => p.waitTag || p.queued,
+			(p) => p.waitTag || p.queued || p.handoff,
 		),
 	].filter((p) => p.state === "merged");
 	if (merged.length) {
@@ -1074,159 +1133,6 @@ function collect(run, now, previous) {
 	return facts;
 }
 
-// Shared, read-only GitHub projection. Consumers use the same half-hour slot,
-// without advancing the coordinator's independent event checkpoint.
-export function readGitHubRound({
-	dir,
-	now = Date.now(),
-	run = execute,
-	lanes,
-	home = homedir(),
-} = {}) {
-	return transaction(dir, (read, write) => {
-		const last = read("github");
-		const previous = read("snapshot");
-		if (last) check(Number.isSafeInteger(last.round));
-		if (last && last.round >= Math.floor(now / interval)) {
-			const cached = validate(last, previous, now);
-			if (!cached.lanes) {
-				cached.lanes = laneFacts(
-					cached,
-					lanes ?? machines(run, cached.held, previous?.lanes, home),
-				);
-				cached.held.push(...cached.lanes.laneHeld);
-				write("github", {
-					...cached,
-					lanes: serializeLanes(cached.lanes),
-				});
-			} else {
-				if (!validLanes(cached.lanes)) throw new Error("github-cache");
-				cached.lanes = hydrateLanes(cached.lanes);
-			}
-			return cached;
-		}
-		const facts = validate(collect(run, now, previous), previous, now);
-		facts.lanes = laneFacts(
-			facts,
-			lanes ?? machines(run, facts.held, previous?.lanes, home),
-		);
-		facts.held.push(...facts.lanes.laneHeld);
-		write("github", { ...facts, lanes: serializeLanes(facts.lanes) });
-		return facts;
-	});
-}
-
-export function readCachedLanes({ dir, now = Date.now() } = {}) {
-	return transaction(dir, (read) => {
-		const facts = read("github");
-		if (!facts || facts.round < Math.floor(now / interval)) return null;
-		const lanes = facts.lanes;
-		check(validLanes(lanes));
-		return hydrateLanes(lanes);
-	});
-}
-
-export function readMachineRound({
-	dir,
-	now = Date.now(),
-	run = execute,
-	home = homedir(),
-	reuse = true,
-	bindRemote = true,
-} = {}) {
-	return transaction(dir, (read, write) => {
-		const round = Math.floor(now / interval);
-		const saved = read("machines");
-		if (
-			reuse &&
-			saved &&
-			saved.round === round &&
-			Number.isSafeInteger(saved.readAt) &&
-			saved.readAt <= now &&
-			validLanes(saved.lanes)
-		)
-			return hydrateLanes(saved.lanes);
-		const github = read("github");
-		if (github && github.round === round && validLanes(github.lanes)) {
-			write("machines", { round, readAt: github.readAt, lanes: github.lanes });
-			return hydrateLanes(github.lanes);
-		}
-		const previous = read("snapshot");
-		const lanes = machines(run, [], previous?.lanes, home, { bindRemote });
-		write("machines", { round, readAt: now, lanes: serializeLanes(lanes) });
-		return lanes;
-	});
-}
-
-function validLanes(lanes) {
-	return (
-		lanes &&
-		typeof lanes === "object" &&
-		Array.isArray(lanes.sessions) &&
-		Array.isArray(lanes.unreadableHosts) &&
-		lanes.unreadableHosts.every(
-			(host) => host === "local" || host === remote,
-		) &&
-		(lanes.identityUnreadable === undefined ||
-			(Array.isArray(lanes.identityUnreadable) &&
-				lanes.identityUnreadable.every(
-					(host) => host === "local" || host === remote,
-				))) &&
-		(lanes.missingIdentities === undefined ||
-			(Array.isArray(lanes.missingIdentities) &&
-				lanes.missingIdentities.every(
-					(identity) => typeof identity === "string",
-				))) &&
-		lanes.hosts &&
-		lanes.workspaces &&
-		lanes.sessions.every(
-			(row) =>
-				row &&
-				typeof row.orcaSessionId === "string" &&
-				typeof row.state === "string" &&
-				typeof row.workspace === "string" &&
-				(row.host === "local" || row.host === remote),
-		) &&
-		["local", remote].every((host) => {
-			const value = lanes.hosts?.[host];
-			if (!value && lanes.unreadableHosts.includes(host)) return true;
-			return (
-				value && Number.isSafeInteger(value.developers) && value.developers >= 0
-			);
-		}) &&
-		["local", remote].every(
-			(host) =>
-				Array.isArray(lanes.workspaces?.[host]) &&
-				lanes.workspaces[host].every(
-					(workspace) => typeof workspace === "string",
-				),
-		) &&
-		Array.isArray(lanes.owners) &&
-		lanes.owners.every((owner) => typeof owner === "string") &&
-		Array.isArray(lanes.running) &&
-		lanes.running.every((identity) => typeof identity === "string") &&
-		Array.isArray(lanes.coordinatorSessions ?? []) &&
-		Array.isArray(lanes.coordinatorWorkers ?? []) &&
-		Array.isArray(lanes.coordinatorWorkerIdentities ?? []) &&
-		Array.isArray(lanes.activeIssues) &&
-		lanes.activeIssues.every(positive) &&
-		Array.isArray(lanes.activeMaps) &&
-		lanes.activeMaps.every(positive) &&
-		lanes.laneOwners &&
-		typeof lanes.laneOwners === "object" &&
-		Object.entries(lanes.laneOwners).every(
-			([number, owners]) =>
-				positive(Number(number)) &&
-				Array.isArray(owners) &&
-				owners.every((owner) => typeof owner === "string"),
-		) &&
-		Array.isArray(lanes.laneHeld) &&
-		lanes.laneHeld.every(
-			(row) => typeof row?.item === "string" && typeof row.reason === "string",
-		)
-	);
-}
-
 const cli =
 	env.ORCA_CLI_COMMAND ||
 	(env.ORCA_DEV_REPO_ROOT
@@ -1235,583 +1141,664 @@ const cli =
 			? "orca-ide"
 			: "orca");
 
-const coordinatorBot = "交付协调";
-
-function coordinatorChatSource(run, candidates) {
-	const chats = JSON.parse(
-		run(cli, [
-			"bot",
-			"chats",
-			"--bot",
-			coordinatorBot,
-			"--environment",
-			"local",
-			"--json",
-		]),
-	);
-	check(
-		chats.ok === true &&
-			chats.result &&
-			Array.isArray(chats.result.chats) &&
-			!chats.result.truncated,
-	);
-	const ids = new Set();
-	for (const row of chats.result.chats) {
-		check(typeof row?.id === "string" && row.id);
-		conflict(!ids.has(row.id));
-		ids.add(row.id);
-	}
-	const worktrees = JSON.parse(
-		run(cli, ["worktree", "ps", "--environment", "local", "--json"]),
-	);
-	check(
-		worktrees.ok === true &&
-			worktrees.result &&
-			Array.isArray(worktrees.result.worktrees) &&
-			!worktrees.result.truncated,
-	);
-	const botSessions = new Map();
-	for (const row of worktrees.result.worktrees) {
-		if (row?.botHome !== true || row.bot !== coordinatorBot) continue;
-		check(!row.hostId || row.hostId === "local");
-		check(typeof row.worktreeId === "string" && row.worktreeId);
-		check(Array.isArray(row.agents));
-		for (const agent of row.agents) {
-			check(typeof agent?.orcaSessionId === "string" && agent.orcaSessionId);
-			const worktreesForSession =
-				botSessions.get(agent.orcaSessionId) ?? new Set();
-			conflict(!worktreesForSession.has(row.worktreeId));
-			worktreesForSession.add(row.worktreeId);
-			botSessions.set(agent.orcaSessionId, worktreesForSession);
-		}
-	}
-	const coordinatorSessions = new Set(
-		[...ids].filter((id) =>
-			candidates.some(
-				(row) =>
-					row.orcaSessionId === id && botSessions.get(id)?.has(row.worktreeId),
-			),
-		),
-	);
-	const workers = new Set();
-	return { coordinatorSessions, workers };
+// One record advances M -> G. A pre-dispatch proof is published only by an
+// authorized source for the NEXT slot, never by a supervisor reading M.
+const schema = 2;
+const slot = (time) => Math.floor(time / interval);
+const clean = (value) => JSON.parse(JSON.stringify(value));
+const fingerprint = (value) => identityKey(JSON.stringify(value));
+const laterStage = (previous, next) =>
+	(previous === "M" && next === "G") || (previous === "G" && next === "review");
+const object = (value) =>
+	value && typeof value === "object" && !Array.isArray(value);
+function cache(ok) {
+	if (!ok) throw new Error("github-cache");
 }
-
-function coordinatorOwnership(rows, source) {
-	for (const row of rows) {
-		const owner = row?.botOwner;
-		const handle = row?.launch?.outcome?.handle;
-		if (
-			typeof owner?.installationId === "string" &&
-			typeof owner?.botId === "string" &&
-			owner?.how === "created" &&
-			source.coordinatorSessions.has(owner.originChatSessionId) &&
-			handle === `orca_session_id:${row.orcaSessionId}` &&
-			typeof row.worktreeId === "string"
+function validTime(row, now) {
+	return (
+		row.round === slot(now) &&
+		positive(row.readAt) &&
+		row.readAt <= now &&
+		slot(row.readAt) === row.round
+	);
+}
+function envelope({ round, readAt, held }) {
+	return fingerprint({ round, readAt, held });
+}
+function validHeld(held) {
+	return (
+		Array.isArray(held) &&
+		held.every(
+			(h) =>
+				typeof h?.item === "string" &&
+				h.item &&
+				typeof h.reason === "string" &&
+				h.reason &&
+				(h.issue === undefined || positive(h.issue)),
 		)
-			source.workers.add(row.orcaSessionId);
-	}
-	return source;
+	);
 }
 
-function coordinatorDispatchSource(run, sessions, coordinatorSessions) {
-	const listed = JSON.parse(
-		run(cli, [
-			"bot",
-			"work",
-			"list",
-			"--bot",
-			coordinatorBot,
-			"--all",
-			"--environment",
-			"local",
-			"--json",
-		]),
-	);
-	check(
-		listed.ok === true &&
-			listed.result &&
-			Array.isArray(listed.result.items) &&
-			!listed.result.truncated,
-	);
-	const workers = new Set();
-	for (const item of listed.result.items) {
-		if (typeof item?.server !== "string" || !item.server) continue;
-		const dispatchId = item.dispatchId ?? item.id;
-		if (typeof dispatchId !== "string" || !dispatchId) continue;
-		const output = JSON.parse(
-			run("ssh", [
-				"-o",
-				"BatchMode=yes",
-				"-o",
-				"StrictHostKeyChecking=yes",
-				item.server,
-				"orca",
-				"orchestration",
-				"worker-show",
-				"--full",
-				"--json",
-				"--id",
-				dispatchId,
-			]),
-		);
-		const observation = output.result?.observation;
-		const dispatch = output.result?.dispatch;
-		const worker = output.result?.worker;
-		const terminal = output.result?.terminalResource;
-		if (
-			output.ok === true &&
-			observation?.exactWorker === true &&
-			dispatch?.id === dispatchId &&
-			worker?.dispatchId === dispatchId &&
-			terminal?.originDispatchId === dispatchId &&
-			dispatch.processIncarnation === terminal.endpointIncarnation &&
-			/^structured:[0-9a-f-]+$/i.test(dispatch.processIncarnation) &&
-			typeof worker.worktreeId === "string"
-		) {
-			const [, orcaSessionId] = /^structured:(.+)$/i.exec(
-				dispatch.processIncarnation,
-			);
-			const session = sessions.find(
-				(row) =>
-					row.orcaSessionId === orcaSessionId &&
-					row.worktreeId === worker.worktreeId,
-			);
-			if (session) workers.add(session.orcaSessionId);
-		}
-	}
-	return workers;
-}
-
-function machines(
-	run,
-	held,
-	previous,
+export function publishOrigins({
+	dir,
+	now = Date.now(),
 	home = homedir(),
-	{ bindRemote = true } = {},
-) {
-	const hosts = {};
-	const workspaces = {};
-	const sessions = [];
-	const unreadableHosts = [];
-	const coordinatorSessions = new Set();
-	const coordinatorWorkers = new Set();
-	const coordinatorWorkerIdentities = new Set();
-	const identityUnreadable = new Set();
-	const missingIdentities = new Set();
-	const endedIdentities = new Set();
-	let chats;
-	for (const name of Object.keys(limits.developers)) {
-		let developers = 0;
-		const active = new Map();
-		try {
-			const { ok, result } = JSON.parse(
-				run(cli, ["agent", "list", "--environment", name, "--json"]),
-			);
-			check(
-				ok && validHostScope(result.hostScope) && Array.isArray(result.agents),
-			);
-			for (const row of result.agents)
-				if (row?.state === "done" && row.orcaSessionId)
-					endedIdentities.add(row.orcaSessionId);
-			for (const row of result.agents) {
-				if (!row || typeof row !== "object") {
-					if (!unreadableHosts.includes(name)) unreadableHosts.push(name);
-					continue;
-				}
-				if (
-					(row.state === "done" &&
-						!(
-							row.kind === "chat" &&
-							row.agent === "codex" &&
-							row.worktreeId?.startsWith?.("folder:")
-						)) ||
-					(row.repo !== "agent-infra" &&
-						!(
-							(row.worktreeId?.startsWith?.("folder:") ||
-								row.worktreeId?.startsWith?.("repo::")) &&
-							row.hostId === "local"
-						)) ||
-					(row.hostId && row.hostId !== "local")
-				)
-					continue;
-				const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace);
-				if (match?.[1] === "review" && match[0] !== row.workspace) continue;
-				const workspace = match ? `${match[1]}-${match[2]}` : row.workspace;
-				if (!row.orcaSessionId || typeof workspace !== "string") {
-					if (!unreadableHosts.includes(name)) unreadableHosts.push(name);
-					continue;
-				}
-				let thread = null;
-				let bindingError = false;
-				if (row.agent === "codex" && (name !== remote || bindRemote)) {
-					const coordinatorChat =
-						row.kind === "chat" && row.worktreeId?.startsWith?.("folder:");
-					try {
-						const bound =
-							name === remote
-								? readRemoteBinding(run, row, remote)
-								: binding(home, row);
-						check(
-							bound.provider === row.agent &&
-								bound.workspace === row.worktreeId &&
-								bound.host === "local" &&
-								positive(bound.createdAt),
-						);
-						thread = bound.thread;
-					} catch {
-						bindingError = true;
-						if (!coordinatorChat) identityUnreadable.add(name);
-					}
-				}
-				sessions.push({
-					host: name,
-					...row,
-					workspace,
-					thread,
-					bindingError,
-					namedIssue:
-						Number(/\bIssue\s*#(\d+)\b/i.exec(row.title ?? "")?.[1]) || null,
-					namedPr:
-						Number(/\bPR\s*#(\d+)\b/i.exec(row.title ?? "")?.[1]) || null,
-				});
-				if (
-					!match &&
-					!version(/^(?:accept|release)-(.+)$/.exec(workspace)?.[1])
-				)
-					continue;
-				conflict(
-					!active.has(row.orcaSessionId) ||
-						active.get(row.orcaSessionId) === workspace,
-				);
-				active.set(row.orcaSessionId, workspace);
-			}
-			check(!result.truncated);
-			const coordinatorCandidates = result.agents.filter(
-				(row) =>
-					row.kind === "chat" &&
-					row.agent === "codex" &&
-					row.worktreeId?.startsWith?.("folder:"),
-			);
-			if (name === "local" && coordinatorCandidates.length) {
-				const source = coordinatorOwnership(
-					result.agents,
-					coordinatorChatSource(run, coordinatorCandidates),
-				);
-				for (const id of coordinatorDispatchSource(
-					run,
-					result.agents,
-					source.coordinatorSessions,
-				))
-					source.workers.add(id);
-				for (const id of source.coordinatorSessions)
-					coordinatorSessions.add(id);
-				for (const id of source.workers) coordinatorWorkers.add(id);
-				for (const row of sessions) {
-					if (!source.workers.has(row.orcaSessionId)) continue;
-					if (row.thread) coordinatorWorkerIdentities.add(row.thread);
-					if (row.agent === "kiro")
-						coordinatorWorkerIdentities.add(`kiro-${row.orcaSessionId}`);
-				}
-			}
-			// agent list includes open chats even when their last turn is done.
-			// Avoid bot chats, which also returns message excerpts.
-			if (name === "local")
-				chats = result.agents
-					.filter(
-						(row) =>
-							row.hostId === "local" &&
-							row.workspace === reviewBot &&
-							row.kind === "chat" &&
-							row.agent === reviewAgent,
-					)
-					.map((row) => row.orcaSessionId);
-			workspaces[name] = [...active.values()];
-			developers = workspaces[name].filter((w) => w.startsWith("dev-")).length;
-		} catch {
-			held.push({ item: name, reason: "agents-unreadable" });
-			unreadableHosts.push(name);
-			workspaces[name] = [
-				...new Set([
-					...active.values(),
-					...(previous?.workspaces?.[name] ?? previous?.[name] ?? []),
-				]),
-			];
-			continue;
-		}
-		const currentIds = new Set(
-			sessions
-				.filter(({ host: current }) => current === name)
-				.map((row) => row.orcaSessionId),
-		);
-		for (const row of previous?.sessions ?? []) {
-			if (
-				row.host !== name ||
-				!row.orcaSessionId ||
-				currentIds.has(row.orcaSessionId) ||
-				endedIdentities.has(row.orcaSessionId) ||
-				row.state === "done"
-			)
-				continue;
-			if (row.thread) missingIdentities.add(row.thread);
-			if (row.agent === "kiro")
-				missingIdentities.add(`kiro-${row.orcaSessionId}`);
-		}
-		hosts[name] = { developers };
+	source,
+}) {
+	const round = slot(now) + 1;
+	return (
+		transaction(dir, (read, write) => {
+			const prior = read("origin");
+			if (prior?.round >= round) return false;
+			// Publishing for the next slot can precede this slot's first
+			// precheck. Keep its already-committed proof through that race.
+			if (prior?.round === round - 1 && !prior.pending)
+				write("origin-current", prior);
+			// Refuse a second private query even when the source timed out.
+			write("origin", { round, version: 1, pending: true });
+			return true;
+		}) &&
+		transaction(dir, (read, write) => {
+			const prior = read("origin");
+			if (prior?.round !== round || !prior.pending) return false;
+			const record = projectOrigins(source, home, now, round);
+			write("origin", { ...record, checksum: fingerprint(record) });
+			return true;
+		})
+	);
+}
+
+function eligibleProjection(record, round) {
+	return (
+		record?.version === 1 &&
+		record.source === "origin" &&
+		record.round === round &&
+		positive(record.generatedAt) &&
+		slot(record.generatedAt) === round - 1 &&
+		Array.isArray(record.proofs) &&
+		(record.folders === null || Array.isArray(record.folders))
+	);
+}
+function projection(read, round) {
+	try {
+		const latest = read("origin");
+		const { checksum, ...record } =
+			latest?.round === round + 1 ? read("origin-current") : latest;
+		if (eligibleProjection(record, round) && checksum === fingerprint(record))
+			return record;
+	} catch {
+		/* A private record failure has no bearing on public listing. */
 	}
-	return {
-		hosts,
-		workspaces,
-		sessions,
-		unreadableHosts,
-		chats,
+	return null;
+}
+
+function serializeLanes(lanes) {
+	const {
+		owners,
 		coordinatorSessions,
 		coordinatorWorkers,
-		coordinatorWorkerIdentities,
-		identityUnreadable,
-		missingIdentities,
-		owners: new Set(Object.values(workspaces).flat()),
-		activeIssues: new Set(),
-		activeMaps: new Set(),
-		laneOwners: new Map(),
-		laneHeld: [],
-		running: new Set(),
+		external,
+		running,
+		activeIssues,
+		activeMaps,
+		laneOwners,
+		...rest
+	} = lanes;
+	const base = {
+		...rest,
+		owners: [...owners],
+		coordinatorSessions: [...coordinatorSessions],
+		coordinatorWorkers: [...coordinatorWorkers],
+		external: [...external],
 	};
+	if (!laneOwners) return base;
+	return {
+		...base,
+		running: [...running],
+		activeIssues: [...activeIssues],
+		activeMaps: [...activeMaps],
+		laneOwners: Object.fromEntries(
+			[...laneOwners].map(([n, ids]) => [n, [...ids]]),
+		),
+	};
+}
+
+// Verify before constructing any supervisor candidate. Return fresh sets and
+// maps recomputed exclusively from the recorded facts. Never hydrate defaults.
+function inspectRound(read, now) {
+	const round = slot(now);
+	const row = read("github");
+	const legacy = read("machines");
+	if (legacy && (!nonnegative(legacy.round) || legacy.round >= round))
+		cache(false);
+	if (!row) return null;
+	if (row.slot === undefined) {
+		cache(
+			nonnegative(row.round) &&
+				row.round < round &&
+				positive(row.readAt) &&
+				slot(row.readAt) === row.round,
+		);
+		return null;
+	}
+	cache(nonnegative(row.slot) && row.slot <= round);
+	const m = row.machine;
+	if (row.slot < round) {
+		cache(m?.round === row.slot && slot(m.readAt) === row.slot);
+		return null;
+	}
+	cache(
+		row.version === schema &&
+			["M", "G"].includes(row.stage) &&
+			m?.version === schema &&
+			m.stage === "M" &&
+			validTime(m, now) &&
+			(m.projection === null || eligibleProjection(m.projection, round)) &&
+			row.machineKey === fingerprint(m) &&
+			validMachineInput(m) &&
+			validHeld(m.held),
+	);
+	const lanes = machineLanes(m);
+	cache(isDeepStrictEqual(m.held, lanes.held));
+	if (row.stage === "M") {
+		cache(
+			validTime(row, now) &&
+				m.readAt === row.readAt &&
+				isDeepStrictEqual(row.held, m.held) &&
+				isDeepStrictEqual(row.lanes, serializeLanes(lanes)),
+		);
+		return { row, lanes };
+	}
+	// Damage confined to G's envelope must leave local evidence usable.
+	if (
+		!validTime(row, now) ||
+		row.readAt < m.readAt ||
+		!validHeld(row.held) ||
+		row.envelope !== envelope(row)
+	)
+		return { row, lanes, githubError: true };
+	cache(
+		[
+			row.issues,
+			row.observed,
+			row.pulls,
+			row.deployments,
+			row.units,
+			row.history?.known,
+			row.history?.refs,
+			row.history?.parents,
+		].every(object),
+	);
+	cache(row.historyKey === fingerprint(row.history));
+	cache(isDeepStrictEqual(row.units, unitGraph(row.issues).units));
+	const computed = laneFacts(row, lanes);
+	cache(isDeepStrictEqual(row.lanes, serializeLanes(computed)));
+	return { row, lanes: computed };
+}
+
+function inspect(read, now) {
+	try {
+		return inspectRound(read, now);
+	} catch {
+		throw new Error("github-cache");
+	}
+}
+
+function checkPrevious(previous, round) {
+	if (previous)
+		cache(
+			nonnegative(previous.round) &&
+				previous.round <= round &&
+				[previous.issues, previous.pulls, previous.deployments].every(object),
+		);
+}
+
+function shared(
+	{ dir, now = Date.now(), run = execute, home = homedir() },
+	mode,
+) {
+	return transaction(dir, (read, write, mark, intent) => {
+		const round = slot(now);
+		let current = inspect(read, now);
+		if (!current) {
+			const previous = read("snapshot");
+			checkPrevious(previous, round);
+			cache(!previous || previous.round < round);
+			const prior = intent();
+			cache(!prior || (nonnegative(prior.round) && prior.round < round));
+			if (mode === "cached") return null;
+			cache(mode === "machines");
+			mark(round, "M");
+			const input = readMachines(
+				run,
+				cli,
+				home,
+				previous,
+				projection(read, round),
+			);
+			const lanes = machineLanes(input);
+			const machine = {
+				version: schema,
+				stage: "M",
+				round,
+				readAt: now,
+				held: lanes.held,
+				...input,
+			};
+			write("github", {
+				version: schema,
+				stage: "M",
+				slot: round,
+				round,
+				readAt: now,
+				machine,
+				machineKey: fingerprint(machine),
+				held: lanes.held,
+				lanes: serializeLanes(lanes),
+			});
+			current = inspect(read, now);
+		}
+		if (mode === "machines")
+			return current.githubError
+				? { ...current.lanes, githubError: true }
+				: current.lanes;
+		if (current.githubError) throw new Error("github");
+		if (mode === "cached") return current.lanes;
+		const previous = read("snapshot");
+		checkPrevious(previous, round);
+		if (current.row.stage === "M") {
+			cache(!previous || previous.round < round);
+			mark(round, "G");
+			const facts = validate(clean(collect(run, now, previous)), previous, now);
+			facts.units = unitGraph(facts.issues).units;
+			const { machine, machineKey } = current.row;
+			const history = historyOf(previous);
+			const row = {
+				...facts,
+				version: schema,
+				stage: "G",
+				slot: round,
+				machine,
+				machineKey,
+				checkpoint: fingerprint(previous),
+				history,
+				historyKey: fingerprint(history),
+				envelope: envelope(facts),
+			};
+			write("github", {
+				...row,
+				lanes: serializeLanes(laneFacts(row, current.lanes)),
+			});
+			current = inspect(read, now);
+		}
+		return verifiedFacts(current, previous, now);
+	});
+}
+
+function verifiedFacts(current, previous, now) {
+	if (current.githubError) throw new Error("github");
+	const { row, lanes } = current;
+	cache(
+		row.stage === "G" &&
+			(previous?.round === row.round ||
+				row.checkpoint === fingerprint(previous)),
+	);
+	const factsKey = fingerprint(row);
+	const facts = validate(row, previous, now);
+	const githubHeld = [...facts.held];
+	const held = [...githubHeld, ...lanes.held];
+	for (const h of lanes.laneHeld)
+		if (
+			!held.some(
+				(entry) =>
+					entry.item === h.item &&
+					entry.issue === h.issue &&
+					entry.reason === h.reason,
+			)
+		)
+			held.push(h);
+	return { ...facts, githubHeld, held, lanes, factsKey };
+}
+
+export function readMachineRound(options = {}) {
+	return shared(options, "machines");
+}
+export function readCachedLanes(options = {}) {
+	return shared(options, "cached");
+}
+export function readGitHubRound(options = {}) {
+	const now = options.now ?? Date.now();
+	const input = { ...options, now };
+	readMachineRound(input);
+	return shared(input, "github");
+}
+
+// Supplemental GitHub reads use stable API keys. Only reduced facts are
+// eligible here, never raw files, commit messages or supervisor evidence.
+export function readDetail(dir, now, route, fetch) {
+	const key = identityKey(route);
+	const result = transaction(dir, (read, write, mark) => {
+		const current = inspect(read, now);
+		cache(current?.row.stage === "G" && !current.githubError);
+		const { round, machineKey } = current.row;
+		const saved = read("details");
+		const details =
+			saved?.round === round ? saved : { round, machineKey, values: {} };
+		cache(details.machineKey === machineKey);
+		if (Object.hasOwn(details.values, key)) return details.values[key];
+		if (
+			details.stopped ||
+			current.row.held.some((h) => h.reason === "github-auth-or-quota")
+		)
+			return null;
+		mark(round, "detail", key);
+		try {
+			details.values[key] = clean(fetch());
+		} catch (error) {
+			if (
+				/HTTP 401|rate limit exceeded|secondary rate limit/i.test(
+					String(error.stderr ?? "") + error.message,
+				)
+			)
+				details.stopped = true;
+			details.values[key] = null;
+		}
+		write("details", details);
+		return details.values[key];
+	});
+	if (result === null) throw new Error("github-unreadable");
+	return result;
+}
+
+// A previous association can locate a missing subject. It cannot prove
+// current activity, completion, or a coordinator exemption.
+function historyOf(previous) {
+	const known = { ...previous?.lanes?.associations };
+	const refs = { ...previous?.lanes?.refs };
+	for (const pr of Object.values(previous?.pulls ?? {}))
+		if (positive(pr.issue)) refs[pr.number] = pr.issue;
+	const parents = {};
+	for (const row of Object.values(previous?.issues ?? {})) {
+		if (positive(row.parent)) parents[row.number] = row.parent;
+		if (!row.claim || known[`issue:${row.number}`]) continue;
+		const sessions = (previous?.lanes?.sessions ?? []).filter(
+			(s) => identity(s) === row.claim,
+		);
+		if (sessions.length !== 1) continue;
+		const [s] = sessions;
+		known[`issue:${row.number}`] = {
+			issue: row.number,
+			subject: identityKey(row.claim),
+			period: row.claimPeriod ?? null,
+			key: s.key ?? `${s.host}/local/${s.orcaSessionId}`,
+			createdAt: s.createdAt ?? null,
+			workspaceKey: s.workspaceKey ?? identityKey(s.worktreeId),
+		};
+	}
+	return { known, refs, parents };
 }
 
 function laneFacts(facts, lanes) {
+	const { issues, units, observed, history } = facts;
+	const graph = unitGraph(issues);
 	const running = new Set();
-	const runningByIdentity = new Map();
-	const runningHashes = new Set();
-	const runningByHash = new Map();
-	const liveSessions = new Set();
-	const coordinatorSession = (row) => {
-		return lanes.coordinatorSessions?.has?.(row.orcaSessionId) === true;
-	};
-	const activeWorkspaces = new Map();
-	for (const row of lanes?.sessions ?? []) {
-		if (row.state === "done") continue;
-		const own = coordinatorSession(row);
-		const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace ?? "");
-		if (match)
-			activeWorkspaces.set(`${match[1]}-${match[2]}`, row.orcaSessionId);
-		if (own) continue;
-		if (typeof row.orcaSessionId === "string") {
-			liveSessions.add(row.orcaSessionId);
-			if (row.thread) {
-				running.add(row.thread);
-				runningByIdentity.set(row.thread, row.orcaSessionId);
-			}
-			if (row.agent === "kiro") {
-				const identity = `kiro-${row.orcaSessionId}`;
-				running.add(identity);
-				runningByIdentity.set(identity, row.orcaSessionId);
-			}
-			for (const identity of [
-				row.thread,
-				row.agent === "kiro" ? `kiro-${row.orcaSessionId}` : null,
-			].filter(Boolean)) {
-				runningHashes.add(identityKey(identity));
-				runningByHash.set(identityKey(identity), row.orcaSessionId);
-			}
-		}
-	}
-	const delegated = new Set(facts.coordinatorIssues ?? []);
-	const coordinatorOwned = new Set([
-		...(lanes.coordinatorSessions ?? []),
-		...(lanes.coordinatorWorkers ?? []),
-		...(lanes.coordinatorWorkerIdentities ?? []),
-	]);
-	const delegatedClaims = new Set(
-		(facts.coordinatorClaims ?? []).filter(Boolean),
-	);
 	const activeIssues = new Set();
 	const activeMaps = new Set();
 	const laneOwners = new Map();
 	const laneHeld = [];
-	const graph = unitGraph(facts.issues);
-	const hold = (number, reason = "agents-unreadable") => {
-		if (!positive(number)) return;
-		const item = `issue:${number}`;
-		if (!laneHeld.some((row) => row.item === item))
-			laneHeld.push({ item, issue: number, reason });
+	const associations = {};
+	const refs = { ...history.refs };
+	for (const pr of Object.values(facts.pulls))
+		if (positive(pr?.issue)) refs[pr.number] = pr.issue;
+	const byIdentity = new Map();
+	const byKey = new Map();
+	for (const session of lanes.sessions) {
+		byKey.set(session.key, session);
+		const id = identity(session);
+		if (!id) continue;
+		const hash = identityKey(id);
+		const matches = byIdentity.get(hash) ?? [];
+		matches.push(session);
+		byIdentity.set(hash, matches);
+		if (["working", "waiting", "blocked"].includes(session.state))
+			running.add(id);
+	}
+	const hold = (number, reason, source = "lane", sessionId = null) => {
+		const affected = units[number]?.members ?? [number];
+		for (const issue of affected) {
+			if (
+				!issues[issue] ||
+				laneHeld.some(
+					(h) =>
+						h.issue === issue && h.reason === reason && h.source === source,
+				)
+			)
+				continue;
+			laneHeld.push({
+				item: `issue:${issue}`,
+				issue,
+				reason,
+				source,
+				...(sessionId ? { sessionId } : {}),
+			});
+		}
 	};
-	const mark = (number, sessionId) => {
-		const root = graph.rootOf(number);
-		const map = facts.units[root]?.map && root === number;
-		const target = map ? activeMaps : activeIssues;
-		target.add(map ? root : number);
-		const owners = laneOwners.get(map ? root : number) ?? new Set();
-		if (sessionId) owners.add(sessionId);
-		laneOwners.set(map ? root : number, owners);
+	const block = (number, owner) => {
+		if (!issues[number]) return;
+		if (owner) {
+			const owners = laneOwners.get(number) ?? new Set();
+			owners.add(owner.key);
+			laneOwners.set(number, owners);
+			if (units[number]?.map) {
+				activeMaps.add(number);
+				return;
+			}
+		}
+		activeIssues.add(number);
 	};
-	const unknownStatus = (lanes?.unreadableHosts ?? []).length > 0;
-	const unknownIdentity =
-		lanes?.identityUnreadable instanceof Set
-			? lanes.identityUnreadable.size > 0
-			: (lanes?.identityUnreadable ?? []).length > 0;
-	const missingIdentities = new Set(lanes?.missingIdentities ?? []);
-	for (const row of Object.values(facts.issues)) {
-		if (facts.delegationInvalid && delegated.has(row.number)) {
-			hold(row.number, "delegation-unreadable");
+	const resolve = (name, number, subject, period, claim) => {
+		const prior = history.known[name];
+		const last =
+			prior?.subject === subject &&
+			prior.issue === number &&
+			prior.period === period
+				? prior
+				: null;
+		if (last) associations[name] = last;
+		const matches = byIdentity.get(subject) ?? [];
+		const session = matches.length === 1 ? matches[0] : null;
+		if (!session || (claim && identity(session) !== claim)) {
+			const uncertain = last
+				? byKey.get(last.key)
+				: claim?.startsWith("kiro-")
+					? lanes.sessions.find(
+							(s) => `kiro-${s.orcaSessionId}` === claim && s.ambiguous,
+						)
+					: lanes.sessions.find((s) => s.bindingError || s.ambiguous);
+			if (matches.length > 1 || uncertain) {
+				const source = uncertain?.bindingError || "orca-binding";
+				hold(number, "binding-unreadable", source, uncertain?.orcaSessionId);
+			} else if (lanes.unreadableHosts.length) {
+				const host =
+					lanes.unreadableHosts.find((host) =>
+						last?.key.startsWith(`${host}/`),
+					) ?? lanes.unreadableHosts[0];
+				hold(
+					number,
+					"agents-unreadable",
+					host === remote ? "remote-list" : "orca-list",
+				);
+			} else hold(number, "session-missing");
+			return;
+		}
+		const { key, workspaceKey, createdAt, state, orcaSessionId } = session;
+		if (
+			!createdAt ||
+			state === "unknown" ||
+			(last &&
+				(last.key !== key ||
+					(last.createdAt && last.createdAt !== createdAt) ||
+					(last.workspaceKey && last.workspaceKey !== workspaceKey)))
+		) {
+			hold(number, "session-unreadable", "lane", orcaSessionId);
+			return;
+		}
+		if (state === "done") {
+			if (lanes.unreadableHosts.includes(session.host)) {
+				hold(
+					number,
+					"agents-unreadable",
+					session.host === remote ? "remote-list" : "orca-list",
+				);
+				return;
+			}
+			delete associations[name];
+			return;
+		}
+		associations[name] = {
+			issue: number,
+			subject,
+			period,
+			key,
+			workspaceKey,
+			createdAt,
+		};
+		if (!claim) {
+			block(number);
+			return;
+		}
+		if (lanes.coordinatorSessions.has(key) || lanes.coordinatorWorkers.has(key))
+			return;
+		if (!lanes.external.has(key)) {
+			hold(number, "ownership-unreadable", "ownership", orcaSessionId);
+			return;
+		}
+		block(number, session);
+	};
+
+	for (const row of Object.values(issues)) {
+		const { number, claim, claimPeriod } = row;
+		if (!row.claimComplete) {
+			hold(number, "claim-unreadable", "github-round");
+			const last = history.known[`issue:${number}`];
+			if (last) associations[`issue:${number}`] = last;
 			continue;
 		}
+		if (!claim) continue;
+		if (delegatedNumbers.includes(number) && claim === facts.delegatedClaim)
+			continue;
 		if (
-			!row.claim ||
-			coordinatorOwned.has(row.claim) ||
-			(delegated.has(row.number) && delegatedClaims.has(row.claim))
+			delegatedNumbers.includes(number) &&
+			!facts.delegatedClaim &&
+			claim.startsWith("kiro-") &&
+			!claimPeriod?.startsWith("handoff:")
+		) {
+			const matches = byIdentity.get(identityKey(claim));
+			const actor = matches?.length === 1 ? matches[0] : null;
+			if (
+				!actor ||
+				(actor.state !== "done" &&
+					!lanes.coordinatorSessions.has(actor.key) &&
+					!lanes.coordinatorWorkers.has(actor.key))
+			) {
+				hold(number, "delegation-unreadable", "github-round");
+				const last = history.known[`issue:${number}`];
+				if (last) associations[`issue:${number}`] = last;
+				continue;
+			}
+		}
+		resolve(`issue:${number}`, number, identityKey(claim), claimPeriod, claim);
+	}
+	for (const [id, pr] of Object.entries(observed)) {
+		if (!pr || pr.conflict || !positive(pr.issue)) {
+			if (refs[id]) hold(refs[id], "pr-unreadable", "github-round");
+			delete refs[id];
+			continue;
+		}
+		refs[id] = pr.issue;
+		if (pr.owner && issues[pr.issue])
+			resolve(`pr:${id}`, pr.issue, pr.owner, null, null);
+	}
+	// A closed PR can fall below the query watermark while its owner is
+	// still working. Preserve the association until an explicit end.
+	for (const [name, prior] of Object.entries(history.known)) {
+		if (
+			name.startsWith("pr:") &&
+			!observed[name.slice(3)] &&
+			issues[prior.issue]
+		)
+			resolve(name, prior.issue, prior.subject, null, null);
+	}
+	function workspaceIssue(name) {
+		const match = /^(dev|review)-(\d+)$/.exec(name);
+		return match && (match[1] === "dev" ? Number(match[2]) : refs[match[2]]);
+	}
+	for (const session of lanes.sessions) {
+		const issue = workspaceIssue(session.workspace);
+		if (!issue || session.state === "done") continue;
+		if (
+			session.ambiguous ||
+			session.bindingError ||
+			session.state === "unknown"
+		)
+			hold(
+				issue,
+				"session-unreadable",
+				session.bindingError || "lane",
+				session.orcaSessionId,
+			);
+		else block(issue);
+	}
+	for (const host of lanes.unreadableHosts) {
+		for (const name of lanes.workspaces[host]) {
+			const issue = workspaceIssue(name);
+			if (issue)
+				hold(
+					issue,
+					"agents-unreadable",
+					host === remote ? "remote-list" : "orca-list",
+				);
+		}
+	}
+	for (const entry of facts.held) {
+		const number = Number(
+			/^(?:sub_issues|issue|comments):(\d+)$/.exec(entry.item)?.[1],
+		);
+		if (
+			!positive(number) ||
+			(entry.item.startsWith("comments:") && issues[number])
 		)
 			continue;
-		if (running.has(row.claim)) {
-			mark(row.number, runningByIdentity.get(row.claim));
-		} else if (missingIdentities.has(row.claim)) {
-			hold(row.number, "session-missing");
-		} else if (unknownStatus || unknownIdentity) {
-			const root = graph.rootOf(row.number);
-			const unit = facts.units[root];
-			if (unit?.map && root === row.number)
-				for (const member of unit.members) hold(member);
-			else hold(row.number);
-		}
-	}
-	for (const row of Object.values(facts.observed)) {
-		const owner = row?.owner;
-		if (!owner || !positive(row?.issue) || coordinatorOwned.has(owner))
-			continue;
-		if (runningHashes.has(owner)) {
-			mark(row.issue, runningByHash.get(owner));
-		} else if (missingIdentities.has(owner)) hold(row.issue, "session-missing");
-		else if (unknownStatus || unknownIdentity) hold(row.issue);
-	}
-	for (const [workspace, sessionId] of activeWorkspaces) {
-		const match = /^(dev|review)-(\d+)$/.exec(workspace);
-		if (!match || !liveSessions.has(sessionId)) continue;
-		const number = Number(match[2]);
-		const issue = workspace.startsWith("review-")
-			? (facts.pulls[number]?.issue ?? facts.observed[number]?.issue)
-			: number;
-		if (!positive(issue)) continue;
-		mark(issue, sessionId);
-	}
-	if (unknownStatus) {
-		for (const host of lanes.unreadableHosts ?? []) {
-			for (const workspace of lanes.workspaces?.[host] ?? []) {
-				const match = /^(dev|review)-(\d+)\b/.exec(workspace);
-				if (!match) continue;
-				const number = Number(match[2]);
-				const issue = workspace.startsWith("review-")
-					? (facts.pulls[number]?.issue ?? facts.observed[number]?.issue)
-					: number;
-				if (positive(issue)) hold(issue);
+		if (units[number]?.map || entry.item.startsWith("sub_issues:"))
+			hold(number, entry.reason, "github-round");
+		for (const row of Object.values(issues)) {
+			const visited = new Set();
+			let parent = row.parent ?? history.parents[row.number];
+			while (parent && !visited.has(parent)) {
+				if (parent === number) hold(row.number, entry.reason, "github-round");
+				visited.add(parent);
+				parent = issues[parent]?.parent ?? history.parents[parent];
 			}
 		}
 	}
+	// A missing issue object must not erase a known identity. The first
+	// later complete claim revalidates its own period before using it.
+	for (const [name, prior] of Object.entries(history.known))
+		if (
+			!issues[prior.issue] &&
+			facts.held.some((h) => h.item === "issues" || h.issue === prior.issue)
+		)
+			associations[name] = prior;
+	for (const number of graph.cycles) hold(number, "conflict", "github-round");
 	return {
 		...lanes,
-		chats:
-			lanes.chats ??
-			(lanes.sessions ?? [])
-				.filter(
-					(row) =>
-						row.workspace === reviewBot &&
-						row.kind === "chat" &&
-						row.agent === reviewAgent,
-				)
-				.map((row) => row.orcaSessionId),
+		running,
 		activeIssues,
 		activeMaps,
 		laneOwners,
 		laneHeld,
-		running,
-	};
-}
-
-function serializeLanes(lanes) {
-	return {
-		...lanes,
-		sessions: (lanes.sessions ?? []).map((row) => {
-			const {
-				host,
-				orcaSessionId,
-				agent,
-				state,
-				hostId,
-				repo,
-				workspace,
-				worktreeId,
-				createdAt,
-				updatedAt,
-				kind,
-				parentSessionId,
-				parent_orca_session_id,
-				originChatSessionId,
-				botOwner,
-				namedIssue,
-				namedPr,
-				thread,
-				bindingError,
-			} = row;
-			return {
-				host,
-				orcaSessionId,
-				agent,
-				state,
-				hostId,
-				repo,
-				workspace,
-				worktreeId,
-				createdAt,
-				updatedAt,
-				kind,
-				parentSessionId,
-				parent_orca_session_id,
-				originChatSessionId,
-				botOwner,
-				namedIssue,
-				namedPr,
-				thread,
-				bindingError,
-			};
-		}),
-		activeIssues: [...(lanes.activeIssues ?? [])],
-		activeMaps: [...(lanes.activeMaps ?? [])],
-		laneOwners: Object.fromEntries(
-			[...(lanes.laneOwners ?? new Map())].map(([number, owners]) => [
-				number,
-				[...owners],
-			]),
-		),
-		owners: [...(lanes.owners ?? [])],
-		running: [...(lanes.running ?? [])],
-		coordinatorSessions: [...(lanes.coordinatorSessions ?? [])],
-		coordinatorWorkers: [...(lanes.coordinatorWorkers ?? [])],
-		coordinatorWorkerIdentities: [...(lanes.coordinatorWorkerIdentities ?? [])],
-		identityUnreadable: [...(lanes.identityUnreadable ?? [])],
-		missingIdentities: [...(lanes.missingIdentities ?? [])],
-	};
-}
-
-function hydrateLanes(lanes) {
-	if (!lanes) return lanes;
-	return {
-		...lanes,
-		activeIssues: new Set(lanes.activeIssues ?? []),
-		activeMaps: new Set(lanes.activeMaps ?? []),
-		laneOwners: new Map(
-			Object.entries(lanes.laneOwners ?? {}).map(([number, owners]) => [
-				Number(number),
-				new Set(owners),
-			]),
-		),
-		owners: new Set(lanes.owners ?? []),
-		running: new Set(lanes.running ?? []),
-		coordinatorSessions: new Set(lanes.coordinatorSessions ?? []),
-		coordinatorWorkers: new Set(lanes.coordinatorWorkers ?? []),
-		coordinatorWorkerIdentities: new Set(
-			lanes.coordinatorWorkerIdentities ?? [],
-		),
-		identityUnreadable: new Set(lanes.identityUnreadable ?? []),
-		missingIdentities: new Set(lanes.missingIdentities ?? []),
+		associations,
+		refs,
 	};
 }
 
@@ -2003,7 +1990,7 @@ function planRelease(row, prior, facts, previous, output, propose) {
 	const fresh =
 		prior?.state === "open" ||
 		(!prior && row.mergedAt >= previous?.closedSince);
-	if (!fresh && !prior?.waitTag && !prior?.queued) return;
+	if (!fresh && !prior?.waitTag && !prior?.queued && !prior?.handoff) return;
 	const refs = { issue: row.issue, pr: row.number, merge: row.merge };
 	const tags = facts.tags?.[row.merge] ?? [];
 	const [tag] = Array.isArray(tags) ? tags : [];
@@ -2087,24 +2074,21 @@ function planOpenPull(row, prior, owners, propose, events) {
 	propose(row, prior, event, { ...task, ...refs });
 }
 
-function decide(facts, previous, run) {
+function decide(facts, previous, bindings) {
 	const { round, readAt } = facts;
 	const held = [...facts.held];
 	const output = { round, readAt, events: [], sessions: [], held };
-	const lanes =
-		facts.lanes ?? laneFacts(facts, machines(run, held, previous?.lanes));
-	const { hosts, workspaces, owners, chats } = lanes;
-	for (const row of lanes.laneHeld ?? [])
-		if (
-			!held.some(
-				(entry) => entry.item === row.item && entry.reason === row.reason,
-			)
-		)
-			held.push(row);
+	const { lanes } = facts;
+	const { workspaces, owners } = lanes;
+	const hosts = structuredClone(lanes.hosts);
 	const graph = unitGraph(facts.issues);
 	const blocked = (number) => {
 		const root = graph.rootOf(number);
-		return lanes.activeMaps?.has(root) || lanes.activeIssues?.has(number);
+		return (
+			lanes.activeMaps.has(root) ||
+			lanes.activeIssues.has(number) ||
+			held.some((h) => h.issue === number)
+		);
 	};
 	// Carry forward only known observations when an item is unreadable.
 	const next = {
@@ -2132,13 +2116,19 @@ function decide(facts, previous, run) {
 			)
 				delete next.issues[number];
 	}
+	// Decide eligibility first. A rework request and new ready work share
+	// both the same unit ordering and the same limited development slots.
+	const proposals = [];
 	function propose(row, prior, event, task) {
+		if (previous) proposals.push({ row, prior, event, task });
+	}
+	function reserve({ row, prior, event, task }) {
 		if (task.issue && blocked(task.issue)) {
 			if (event) output.events.push(event);
+			if (event || prior?.handoff || prior?.queued) row.handoff = true;
 			return;
 		}
 		if (
-			!previous ||
 			!(event || prior?.queued || prior?.handoff) ||
 			output.sessions.some((s) => s.workspace === task.workspace) ||
 			owners.has(task.workspace)
@@ -2161,11 +2151,10 @@ function decide(facts, previous, run) {
 
 	planDeployments(facts, previous, next, propose);
 	const active = Object.values(facts.pulls).filter((p) => p.state === "open");
-	const bindings = reviewBindings(active, run, chats, owners, previous);
 	const pending = Object.values(next.pulls).filter(
 		(p) =>
 			p.state === "merged" &&
-			(p.waitTag || p.queued) &&
+			(p.waitTag || p.queued || p.handoff) &&
 			!facts.pulls[p.number] &&
 			!held.some((h) => h.item === `pr:${p.number}`) &&
 			facts.issues[p.issue],
@@ -2174,6 +2163,10 @@ function decide(facts, previous, run) {
 		return compareIssueRows(a, b, facts.issues, facts.units, graph);
 	})) {
 		const prior = previous?.pulls[row.number];
+		if (
+			held.some((h) => h.issue === row.issue && h.item === `issue:${row.issue}`)
+		)
+			continue;
 		const binding = bindings.get(row.number);
 		// Record a chat first seen during BLOCK, but only GitHub decides rework.
 		const rework = row.changes?.length;
@@ -2232,6 +2225,10 @@ function decide(facts, previous, run) {
 			issue: row.number,
 		});
 	}
+	proposals.sort((a, b) =>
+		compareIssueRows(a.task, b.task, facts.issues, facts.units, graph),
+	);
+	for (const proposal of proposals) reserve(proposal);
 	return { next, output };
 }
 
@@ -2241,29 +2238,82 @@ export function coordinateCheck({
 	run = execute,
 	home = homedir(),
 } = {}) {
-	let facts;
 	try {
-		facts = readGitHubRound({ dir, now, run, home });
+		const { round, readAt, machineKey, checkpoint, factsKey } = readGitHubRound(
+			{ dir, now, run, home },
+		);
+		const quiet = { round, readAt, events: [], sessions: [], held: [] };
+		function load(read) {
+			const previous = read("snapshot");
+			const current = inspect(read, now);
+			cache(
+				current?.row.machineKey === machineKey &&
+					current.row.checkpoint === checkpoint &&
+					current.row.readAt === readAt &&
+					fingerprint(current.row) === factsKey,
+			);
+			if (previous?.round >= round) return null;
+			return { previous, facts: verifiedFacts(current, previous, now) };
+		}
+		// A failed snapshot write must not issue a second review item lookup.
+		const decisions = transaction(dir, (read, write, mark) => {
+			const state = load(read);
+			if (!state) return null;
+			const { facts, previous } = state;
+			const active = Object.values(facts.pulls).filter(
+				(p) => p.state === "open" && !p.draft,
+			);
+			if (!active.length) return [];
+			const saved = read("review");
+			if (saved?.round === round) {
+				cache(
+					saved.checkpoint === checkpoint &&
+						saved.machineKey === machineKey &&
+						saved.key === fingerprint(saved.entries),
+				);
+				return saved.entries;
+			}
+			mark(round, "review");
+			const entries = clean([
+				...reviewBindings(
+					active,
+					run,
+					facts.lanes.chats,
+					facts.lanes.owners,
+					previous,
+				),
+			]);
+			write("review", {
+				round,
+				machineKey,
+				checkpoint,
+				entries,
+				key: fingerprint(entries),
+			});
+			return entries;
+		});
+		if (!decisions) return quiet;
+		return transaction(dir, (read, write) => {
+			const state = load(read);
+			if (!state) return quiet;
+			const { next, output } = decide(
+				state.facts,
+				state.previous,
+				new Map(decisions),
+			);
+			write("snapshot", next);
+			return output;
+		});
 	} catch (error) {
-		if (error?.message === "github-cache")
-			return {
-				round: Math.floor(now / interval),
-				readAt: now,
-				events: [],
-				sessions: [],
-				held: [{ item: "github-cache", reason: "cache-unreadable" }],
-			};
-		throw error;
+		if (!["github-cache", "github"].includes(error?.message)) throw error;
+		return {
+			round: slot(now),
+			readAt: now,
+			events: [],
+			sessions: [],
+			held: [{ item: error.message, reason: "cache-unreadable" }],
+		};
 	}
-	return transaction(dir, (read, write) => {
-		const previous = read("snapshot");
-		const { round, readAt } = facts;
-		if (previous?.round >= round)
-			return { round, readAt, events: [], sessions: [], held: [] };
-		const { next, output } = decide(facts, previous, run);
-		write("snapshot", next);
-		return output;
-	});
 }
 
 if (import.meta.main) {

@@ -12,46 +12,8 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function binding(home, session) {
-	const desktop = join(
-		home,
-		"Library",
-		"Application Support",
-		"orca",
-		"agent-session-domain.db",
-	);
-	const db = new DatabaseSync(
-		statSync(desktop, { throwIfNoEntry: false })
-			? desktop
-			: join(home, ".orca", "agent-session-domain.db"),
-		{ readOnly: true, timeout: 250 },
-	);
-	try {
-		const rows = db
-			.prepare(`SELECT adopted_native_id AS thread,
-			json_extract(record_json,'$.provider') AS provider,
-			json_extract(record_json,'$.location.workspaceId') AS workspace,
-			json_extract(record_json,'$.location.executionHostId') AS host,
-			json_extract(record_json,'$.createdAt') AS createdAt
-			FROM agent_session_records WHERE session_id=?`)
-			.all(session.orcaSessionId);
-		const [row] = rows;
-		if (
-			rows.length !== 1 ||
-			!Number.isSafeInteger(row.createdAt) ||
-			row.createdAt <= 0 ||
-			(session.agent === "codex" && !UUID.test(row.thread))
-		)
-			throw new Error();
-		return row;
-	} finally {
-		db.close();
-	}
-}
 
 // Stop as soon as older data cannot affect any threshold. The backwards reader
 // also caps individual lines (huge tool outputs) and never loads a whole file.
@@ -204,8 +166,8 @@ export function normalizedCommand(input) {
 
 // SSH carries only counts, times and per-read group numbers. No command,
 // transcript, tool result or checkout path leaves the remote reader.
-function remoteStats(thread, limits, simpleCommands) {
-	const stats = rolloutStats(remoteLines(thread, limits.tailBytes), limits);
+function remoteStats(lines, limits, simpleCommands) {
+	const stats = rolloutStats(lines, limits);
 	const groups = new Map();
 	const commands = [];
 	let overreach = 0;
@@ -230,47 +192,73 @@ function remoteStats(thread, limits, simpleCommands) {
 	return { ...stats, commands, overreach };
 }
 
+// Paths are never sent by the shared round. Accept only a local checkout
+// whose digest matches the path taken from this session's workspace ID.
 function remoteSession({ session, limits }, simpleCommands) {
-	const record = binding(homedir(), session);
+	const { agent, thread, createdAt, workspaceKey, pathKey, orcaSessionId } =
+		session;
 	if (
-		record.workspace !== session.worktreeId ||
-		record.host !== "local" ||
-		record.provider !== session.agent
+		!UUID.test(orcaSessionId) ||
+		!Number.isSafeInteger(createdAt) ||
+		createdAt <= 0 ||
+		!pathKey ||
+		!workspaceKey ||
+		(agent === "codex" && !UUID.test(thread))
 	)
 		throw new Error();
-	const path = record.workspace.split("::")[1];
-	if (!path || !isAbsolute(path)) throw new Error();
+	const result = {
+		sessionId: orcaSessionId,
+		workspaceKey,
+		record: { provider: agent, host: "local", thread, createdAt },
+	};
+	const matches = (path) =>
+		typeof path === "string" &&
+		isAbsolute(path) &&
+		createHash("sha256").update(path).digest("hex") === pathKey;
+	let path;
+	if (agent === "codex") {
+		try {
+			const lines = function* () {
+				for (const line of remoteLines(thread, limits.tailBytes)) {
+					if (line && !path) {
+						const { type, payload } = JSON.parse(line);
+						if (
+							(type === "session_meta" || type === "turn_context") &&
+							matches(payload?.cwd)
+						)
+							path = payload.cwd;
+					}
+					yield line;
+				}
+			};
+			result.stats = remoteStats(lines(), limits, simpleCommands);
+		} catch {
+			/* Report a missing rollout independently. */
+		}
+	}
 	const git = (...args) =>
-		execFileSync("git", ["--no-optional-locks", "-C", path, ...args], {
+		execFileSync("git", ["--no-optional-locks", ...args], {
 			encoding: "utf8",
 			env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
 			stdio: ["ignore", "pipe", "pipe"],
 			timeout: 3000,
 		}).trim();
-	const { workspace, ...identity } = record;
-	const result = {
-		sessionId: session.orcaSessionId,
-		record: identity,
-		workspaceKey: createHash("sha256").update(workspace).digest("hex"),
-	};
+	// The bound rollout is the sole source of a path on this host. A
+	// different checkout, a missing record, or an unlocatable workspace
+	// must never trigger enumeration, a second DB lookup or host fallback.
+	if (!path) throw new Error();
 	try {
-		const branch = git("rev-parse", "--abbrev-ref", "HEAD");
-		const head = branch === "main" ? null : git("rev-parse", "HEAD");
+		const branch = git("-C", path, "rev-parse", "--abbrev-ref", "HEAD");
+		const head =
+			branch === "main" ? null : git("-C", path, "rev-parse", "HEAD");
 		if (branch !== "main" && !/^[0-9a-f]{40}$/.test(head)) throw new Error();
 		const seconds =
 			branch === "main"
 				? ""
-				: git("log", "-1", "--format=%ct", `origin/main..${head}`);
+				: git("-C", path, "log", "-1", "--format=%ct", `origin/main..${head}`);
 		result.tree = { branch, head, seconds };
 	} catch {
-		// A missing git ref must not hide a readable rollout (or vice versa).
-	}
-	if (record.provider === "codex") {
-		try {
-			result.stats = remoteStats(record.thread, limits, simpleCommands);
-		} catch {
-			// The caller reports this source as unreadable, without raw errors.
-		}
+		/* A bad git ref need not hide a healthy rollout. */
 	}
 	return result;
 }

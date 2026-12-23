@@ -1,26 +1,35 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 import {
 	coordinateCheck,
+	readCachedLanes,
 	readGitHubRound,
+	readMachineRound,
 } from "../scripts/dev-agents/coordinate-check.mjs";
 import { supervise } from "../scripts/dev-agents/supervise.mjs";
 import { github as superviseGithub } from "../scripts/dev-agents/supervise-github.mjs";
+
+import {
+	coordinator,
+	publish,
+	receipt,
+	startRecord,
+} from "./support/dev-agents-origin-fixture.mjs";
 
 const now = Date.parse("2026-12-22T15:00:00Z");
 const hour = 3_600_000;
@@ -38,6 +47,8 @@ const child = (number, updated_at) => ({
 	...trusted,
 	number,
 	state: "open",
+	body: "",
+	created_at: new Date(now - 12 * hour).toISOString(),
 	updated_at,
 	repository_url: "https://api.github.com/repos/AgoraIO-Extensions/agent-infra",
 	labels: [],
@@ -99,11 +110,6 @@ function fixture(t) {
 	const requestKey = (value) => {
 		const input = String(value);
 		return input.replace(/^https?:\/\/[^/]+\//, "");
-	};
-	const pageRows = (value) => {
-		if (value instanceof Error) throw value;
-		if (!Array.isArray(value)) return value;
-		return value;
 	};
 	const issueList = () => {
 		if (data.openPages) return data.openPages;
@@ -260,102 +266,237 @@ test("only consecutive tool failures count, and a quiet precheck writes nothing"
 	);
 });
 
-test("B10 supervisor-first shared lanes preserve coordinator worker identity before coordinate planning", (t) => {
-	const f = fixture(t);
-	coordinateCheck(f);
-	f.now += 30 * 60 * 1000;
-	const coordinator = "6c2f286d-bbbb-4222-8333-444444444444";
-	const orcaId = "5b2f286d-bbbb-4222-8333-444444444444";
-	const thread = "01a29f46-bbbb-7333-8444-555555555555";
-	const issue = {
-		...child(6016, time(f.now)),
-		labels: [{ name: "ready-for-agent" }],
-		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`,
-	};
-	f.pages["issues/6015/sub_issues"] = [[issue]];
-	f.agents = [
-		{
-			...agent,
-			orcaSessionId: coordinator,
-			agent: "codex",
-			kind: "chat",
-			repo: undefined,
-			worktreeId: "folder:coordinator",
-		},
-		{
-			...agent,
-			orcaSessionId: orcaId,
-			agent: "codex",
-			workspace: "maintenance",
-		},
-	];
-	const folder = join(f.home, "Library", "Application Support", "orca");
-	mkdirSync(folder, { recursive: true });
-	const db = new DatabaseSync(join(folder, "agent-session-domain.db"));
-	db.exec(
-		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
-	);
-	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
-		orcaId,
-		thread,
-		JSON.stringify({
-			provider: "codex",
-			createdAt: f.now - 60_000,
-			location: { workspaceId: agent.worktreeId, executionHostId: "local" },
-		}),
-	);
-	db.close();
-	const originalRun = f.run;
-	f.run = (bin, args, input) => {
-		if (bin === "ssh") {
-			f.calls.push([bin, ...args]);
-			return JSON.stringify({
-				ok: true,
-				result: {
-					observation: { exactWorker: true },
-					dispatch: { id: "D0", processIncarnation: `structured:${orcaId}` },
-					worker: { dispatchId: "D0", worktreeId: agent.worktreeId },
-					terminalResource: {
-						originDispatchId: "D0",
-						endpointIncarnation: `structured:${orcaId}`,
-					},
-				},
-			});
-		}
-		if (args[0] === "bot" && args[1] === "chats")
-			return JSON.stringify({
-				ok: true,
-				result: { truncated: false, chats: [{ id: coordinator }] },
-			});
-		if (args[0] === "bot" && args[1] === "work" && args[2] === "list")
-			return JSON.stringify({
-				ok: true,
-				result: {
-					truncated: false,
-					items: [{ id: "D0", server: "exec-host" }],
-				},
-			});
-		if (args[0] === "worktree" && args[1] === "ps")
-			return JSON.stringify({
-				ok: true,
-				result: {
-					truncated: false,
-					worktrees: [
-						{
-							botHome: true,
-							bot: "交付协调",
-							hostId: "local",
-							worktreeId: "folder:coordinator",
-							agents: [{ orcaSessionId: coordinator }],
+function checkpoint(f) {
+	const db = new DatabaseSync(join(f.dir, "coordinate/rounds.sqlite"), {
+		readOnly: true,
+	});
+	try {
+		return db.prepare("SELECT data FROM records WHERE name='snapshot'").get()
+			.data;
+	} finally {
+		db.close();
+	}
+}
+
+test("R6 both stages fail closed on contradictory sources, derived occupancy and references before reading a candidate", (t) => {
+	for (const stage of ["M", "G"]) {
+		for (const edit of [
+			(g) => {
+				g.version--;
+			},
+			(g) => {
+				g.stage = "old";
+			},
+			(g) => {
+				g.slot++;
+			},
+			(g) => {
+				g.machine.readAt++;
+			},
+			(g) => {
+				g.machine.round++;
+			},
+			(g) => {
+				g.machine.stage = "G";
+			},
+			(g) => {
+				g.machine.held = [{ item: "local", reason: "agents-unreadable" }];
+			},
+			(g) => {
+				delete g.machine.sources[remote];
+			},
+			(g) => {
+				g.machine.sources.local.sessions.push(
+					g.machine.sources.local.sessions[0],
+				);
+			},
+			(g) => {
+				g.lanes.hosts.local.developers++;
+			},
+			(g) => {
+				g.lanes.sessions.push(g.lanes.sessions[0]);
+			},
+			(g) => {
+				g.lanes.workspaces.local = [];
+			},
+			(g) => {
+				g.lanes.coordinatorWorkers.push(`local/local/${sessionId}`);
+			},
+			(g) => {
+				delete g.lanes.owners;
+			},
+			...(stage === "G"
+				? [
+						(g) => {
+							g.lanes.laneOwners[6016] = [`local/local/${nativeId}`];
 						},
-					],
-				},
-			});
-		return originalRun(bin, args, input);
-	};
-	f.scan();
+						(g) => {
+							g.units[6016].members.push(999);
+						},
+						(g) => {
+							g.history.refs[1] = 999;
+						},
+						(g) => {
+							delete g.units;
+						},
+						(g) => {
+							delete g.lanes.running;
+						},
+						(g) => {
+							delete g.observed;
+						},
+					]
+				: [
+						(g) => {
+							g.round--;
+						},
+						(g) => {
+							g.readAt--;
+						},
+						(g) => {
+							delete g.held;
+						},
+					]),
+		]) {
+			const f = development(t);
+			coordinateCheck(f);
+			f.now += hour / 2;
+			const prior = checkpoint(f);
+			if (stage === "M") readMachineRound(f);
+			else readGitHubRound(f);
+			damage(f, edit);
+			f.calls.length = 0;
+			f.entries = failures(5);
+			assert.deepEqual(
+				f.scan().hits,
+				[{ source: "github-cache", signal: "supervisor-unreadable" }],
+				String(edit),
+			);
+			const plan = coordinateCheck(f);
+			assert.deepEqual(plan.held, [
+				{ item: "github-cache", reason: "cache-unreadable" },
+			]);
+			assert.deepEqual(plan.sessions, []);
+			assert.deepEqual(f.calls, []);
+			assert.equal(checkpoint(f), prior);
+			assert.equal(
+				JSON.parse(readFileSync(f.state, "utf8")).history[0].sourceId,
+				9,
+			);
+		}
+	}
+});
+
+test("R6 only a bad G envelope is source 4 and retains local overreach without advancing delivery", (t) => {
+	for (const change of [
+		(g) => {
+			g.round++;
+		},
+		(g) => {
+			g.readAt++;
+		},
+		(g) => {
+			delete g.held;
+		},
+		(g) => {
+			g.held = [{ item: "issues", reason: "conflict" }];
+		},
+	]) {
+		const f = fixture(t);
+		coordinateCheck(f);
+		f.now += hour / 2;
+		const prior = checkpoint(f);
+		readGitHubRound(f);
+		damage(f, change);
+		f.entries = [{ ...tool("completed"), command: "git stash" }];
+		f.calls.length = 0;
+		const plan = coordinateCheck(f);
+		assert.deepEqual(plan.held, [
+			{ item: "github", reason: "cache-unreadable" },
+		]);
+		assert.deepEqual(plan.sessions, []);
+		assert.deepEqual(
+			f.scan().hits.map((h) => h.source ?? h.signal),
+			["github", "overreach"],
+		);
+		assert.deepEqual(
+			f.calls.map((c) => c[1]),
+			["worktree", "agent"],
+		);
+		assert.equal(checkpoint(f), prior);
+		assert.equal(
+			JSON.parse(readFileSync(f.state, "utf8")).history[0].sourceId,
+			4,
+		);
+	}
+});
+
+test("R1 the first reader freezes missing authority until a freshly published later slot", (t) => {
+	const f = development(t);
+	f.issue.body = `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${sessionId}\n<!-- agent-provenance:end -->`;
+	readMachineRound(f);
+	publish(f, [startRecord(f.agents[0])]);
+	assert.deepEqual(
+		f.scan().hits.map((h) => h.source),
+		["ownership"],
+	);
+	assert.deepEqual(
+		coordinateCheck(f).held.map((h) => h.reason),
+		["ownership-unreadable"],
+	);
+	f.now += hour / 2;
+	assert.deepEqual(
+		coordinateCheck(f).held.map((h) => h.reason),
+		["ownership-unreadable"],
+	);
+	f.now += hour / 2;
+	publish(f, [startRecord(f.agents[0])]);
+	const shared = readGitHubRound(f);
+	assert.deepEqual(shared.held, []);
+	assert.deepEqual(
+		[...shared.lanes.laneOwners.get(6016)],
+		[`local/local/${sessionId}`],
+	);
+	assert.deepEqual(coordinateCheck(f).held, []);
+});
+
+test("B10 supervisor-first shared lanes preserve coordinator worker identity before coordinate planning", (t) => {
+	const f = codex(t, [compact]);
+	const [worker] = f.agents;
+	f.agents = [];
+	coordinateCheck(f);
+	f.now += hour / 2;
+	f.pages["issues/6015/sub_issues"] = [
+		[
+			{
+				...child(6016, time(f.now)),
+				labels: [{ name: "ready-for-agent" }],
+				body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${nativeId}\n<!-- agent-provenance:end -->`,
+			},
+		],
+	];
+	f.agents = [{ ...worker, workspace: "maintenance", createdAt: now - hour }];
+	const reads = publish(
+		f,
+		[startRecord(f.agents[0], "local", coordinator, "D0")],
+		{
+			items: [{ dispatchId: "D0", server: "local" }],
+			receipts: { D0: receipt(worker) },
+		},
+	);
+	assert.equal(reads.length, 2);
+	assert.equal(f.scan(), null);
+	assert.deepEqual(
+		[...readCachedLanes(f).coordinatorWorkers],
+		[`local/local/${sessionId}`],
+	);
 	const plan = coordinateCheck(f);
-	assert.ok(plan.sessions.some((session) => session.workspace === "dev-6016"));
+	assert.deepEqual(
+		plan.sessions.map((s) => s.workspace),
+		["dev-6016"],
+	);
+	assert.deepEqual(plan.held, []);
+	assert.ok(!f.calls.some((c) => ["bot", "orchestration"].includes(c[1])));
 });
 
 test("24-hour per-session cooldown crosses midnight independently of the daily cap", (t) => {
@@ -561,6 +702,7 @@ test("a GitHub round hold and remote outage never mask each other, in either ord
 	for (const first of ["remote-list", "github-round", "both"]) {
 		const f = fixture(t);
 		function faults(source) {
+			f.openPages = [child(6015, time(f.now))];
 			f.remoteAgents = source === "github-round" ? [] : new Error("PRIVATE");
 			f.pages["issues/6015/sub_issues"] =
 				source === "remote-list" ? [[]] : new Error("PRIVATE");
@@ -611,6 +753,7 @@ test("per-session unreadable still deduplicates across sources and all sources s
 	}));
 	f.entries = failures(5);
 	f.remoteAgents = new Error("PRIVATE");
+	f.openPages = [child(6015, time(f.now))];
 	f.pages["issues/6015/sub_issues"] = new Error("PRIVATE");
 	const first = f.scan();
 	assert.equal(first.hits.length, 5);
@@ -667,7 +810,10 @@ test("a session title or workspace label never grants access to other projects",
 		},
 	];
 	f.entries = failures(5);
-	assert.equal(f.scan(), null);
+	assert.deepEqual(
+		f.scan().hits.map((h) => h.source),
+		["orca-list"],
+	);
 	assert.equal(
 		f.calls.some((c) => c[2] === "read" || c[2] === "ps"),
 		false,
@@ -692,6 +838,15 @@ function folderAgent(f, name, directory) {
 	};
 }
 
+function publishFolders(f) {
+	const starts = f.agents
+		.filter((s) => s.worktreeId.startsWith("folder:"))
+		.map((s) => startRecord({ ...s, createdAt: s.createdAt ?? now - hour }));
+	f.calls.push(
+		...publish(f, starts, { worktrees: f.worktrees, truncated: f.truncated }),
+	);
+}
+
 test("only the seven delivery bots qualify by folder path and bot.json name", (t) => {
 	const f = fixture(t);
 	const team = [
@@ -710,10 +865,11 @@ test("only the seven delivery bots qualify by folder path and bot.json name", (t
 		folderAgent(f, "交付协调副本"),
 		folderAgent(f, "交付协调", join(f.home, "other-project")),
 		folderAgent(f, "交付协调", join(f.home, ".orca", "bots", "bot", "nested")),
-		{ ...folderAgent(f, "开发实现"), hostId: "remote" },
+		{ ...folderAgent(f, "开发实现"), repo: "other" },
 		{ ...folderAgent(f, "开发实现"), state: "done" },
 		...team,
 	];
+	publishFolders(f);
 	const result = f.scan();
 	assert.equal(result.hits[0].sessionId, team[0].orcaSessionId);
 	assert.equal(result.hits[0].signal, "context-degradation");
@@ -773,6 +929,7 @@ test("unreadable folder metadata never opens that chat or hides repository work"
 			symlinkSync(other, config);
 		}
 		f.agents = [bot, agent];
+		publishFolders(f);
 		f.entries = failures(5);
 		const result = f.scan();
 		assert.deepEqual(
@@ -805,7 +962,11 @@ function codex(t, lines) {
 	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
 		sessionId,
 		nativeId,
-		JSON.stringify({ createdAt: now - hour }),
+		JSON.stringify({
+			createdAt: now - hour,
+			provider: "codex",
+			location: { workspaceId: agent.worktreeId, executionHostId: "local" },
+		}),
 	);
 	db.close();
 	const day = join(f.home, ".codex", "sessions", "2026", "12", "22");
@@ -838,23 +999,10 @@ test("129 is isolated from local sessions and an unavailable host does not hide 
 	assert.doesNotMatch(JSON.stringify(hits), /PRIVATE/);
 });
 
-function remoteKiro(t) {
-	const f = fixture(t);
-	f.agents = [];
-	f.remoteAgents = [{ ...agent, workspace: "dev-6016" }];
-	f.pages["issues/6015/sub_issues"] = [[child(6016, time(now))]];
-	f.ssh = () =>
-		JSON.stringify({
-			sessionId,
-			workspaceKey: createHash("sha256").update(agent.worktreeId).digest("hex"),
-			record: { createdAt: now - hour, host: "local", provider: "kiro" },
-			tree: { branch: "feature/dev-6016", seconds: "" },
-		});
-	return f;
-}
-
 test("remote Git reads stay on 129 and forbidden GitHub or push activity is reported", (t) => {
-	const f = remoteKiro(t);
+	const f = remoteCodex(t, undefined, [compact]);
+	f.remoteAgents[0].workspace = "dev-6016";
+	f.pages["issues/6015/sub_issues"] = [[child(6016, time(now))]];
 	f.entries = [
 		"git diff",
 		"git push origin topic",
@@ -875,8 +1023,8 @@ test("remote Git reads stay on 129 and forbidden GitHub or push activity is repo
 });
 
 test("conflicting Orca identities do not pick a host or open another session", (t) => {
-	const f = remoteKiro(t);
-	f.agents = [agent];
+	const f = fixture(t);
+	f.remoteAgents = [{ ...agent, workspace: "dev-6016" }];
 	f.entries = failures(5);
 	const found = f.scan();
 	assert.deepEqual(
@@ -896,6 +1044,14 @@ test("each chat in a shared delivery folder uses its own identity and rollout", 
 		{ ...bot, orcaSessionId: sessionId, agent: "codex", createdAt: undefined },
 		bot,
 	];
+	const db = new DatabaseSync(
+		join(f.home, "Library/Application Support/orca/agent-session-domain.db"),
+	);
+	db.prepare(
+		"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId',?)",
+	).run(bot.worktreeId);
+	db.close();
+	publishFolders(f);
 	const { hits } = f.scan();
 	assert.deepEqual(
 		hits.map((h) => h.sessionId),
@@ -923,8 +1079,10 @@ const command = (input) => ({
 	payload: { type: "custom_tool_call", name: "exec", input },
 });
 
-function remoteCodex(t, workspace = "repo::/project") {
-	const source = codex(t, [
+function remoteCodex(
+	t,
+	workspace = "repo::/project",
+	lines = [
 		{ type: "response_item", payload: { type: "message", content: "PRIVATE" } },
 		compact,
 		compact,
@@ -934,6 +1092,11 @@ function remoteCodex(t, workspace = "repo::/project") {
 		...Array.from({ length: 20 }, (_, index) =>
 			command(`echo PRIVATE-${index}`),
 		),
+	],
+) {
+	const source = codex(t, [
+		{ type: "session_meta", payload: { cwd: "/project" } },
+		...lines,
 	]);
 	const db = new DatabaseSync(
 		join(
@@ -949,12 +1112,20 @@ function remoteCodex(t, workspace = "repo::/project") {
 		}),
 	);
 	db.close();
+	mkdirSync(join(source.home, ".orca"));
+	renameSync(
+		join(
+			source.home,
+			"Library/Application Support/orca/agent-session-domain.db",
+		),
+		join(source.home, ".orca/agent-session-domain.db"),
+	);
 	const f = fixture(t);
 	f.agents = [];
 	f.remoteAgents = [
 		...source.agents,
-		{ ...agent, repo: "other" },
-		{ ...agent, state: "done" },
+		{ ...agent, orcaSessionId: nativeId, repo: "other" },
+		{ ...agent, orcaSessionId: `${sessionId.slice(0, -1)}9`, state: "done" },
 	];
 	writeFileSync(
 		join(source.home, "git"),
@@ -990,19 +1161,17 @@ test("129 reads only the bound agent-infra Codex rollout over read-only SSH", (t
 	assert.equal(hits[0].contextPercent, 93);
 	assert.deepEqual(
 		f.calls.filter((c) => c[0] === "ssh").map((c) => c.slice(1, 10)),
-		[
-			[
-				"-o",
-				"BatchMode=yes",
-				"-o",
-				"ConnectTimeout=10",
-				"-o",
-				"StrictHostKeyChecking=yes",
-				"-o",
-				"UpdateHostKeys=no",
-				remote,
-			],
-		],
+		Array.from({ length: 2 }, () => [
+			"-o",
+			"BatchMode=yes",
+			"-o",
+			"ConnectTimeout=10",
+			"-o",
+			"StrictHostKeyChecking=yes",
+			"-o",
+			"UpdateHostKeys=no",
+			remote,
+		]),
 	);
 	assert.equal(
 		f.calls.filter((c) => c[2] === "read" && c.includes(remote)).length,
@@ -1494,6 +1663,9 @@ test("closed, not planned and outside-map issues require an actual commit or PR 
 	f.issue.closed_at = time(now - 2 * hour);
 	assert.equal(f.scan(), null);
 	f.pages["pulls/6050/commits"] = [[commit("feat: late")]];
+	f.now += hour / 2;
+	assert.equal(f.scan(), null);
+	f.commit = now - 1000;
 	assert.equal(f.scan().hits[0].signal, "drift");
 	const outside = withPull(development(t));
 	outside.pages["issues/6015/sub_issues"] = [[]];
@@ -1613,6 +1785,8 @@ test("fix count is per PR, with an inclusive threshold of eight conventional fix
 	];
 	assert.equal(f.scan(), null);
 	f.pages["pulls/6050/commits"].push([commit("fix: eighth")]);
+	assert.equal(f.scan(), null);
+	f.now += hour / 2;
 	const hit = f.scan().hits[0];
 	assert.equal(hit.signal, "drift");
 	assert.equal(hit.fixes, 8);
@@ -1629,6 +1803,8 @@ test("documentation counts additions across files, with a strict 800-line limit"
 	f.pages["pulls/6050/files"] = [docs];
 	assert.equal(f.scan(), null);
 	docs[0].additions++;
+	assert.equal(f.scan(), null);
+	f.now += hour / 2;
 	const hit = f.scan().hits[0];
 	assert.equal(hit.signal, "drift");
 	assert.equal(hit.docLines, 801);
@@ -1655,6 +1831,7 @@ for (const filename of [
 			f.pages["pulls/6050/files"] = [[file]];
 			assert.equal(f.scan(), null);
 			file.patch = "@@ -1 +1 @@\n+### New section";
+			f.now += hour / 2;
 			assert.equal(f.scan().hits[0].signal, "drift");
 			const added = withPull(development(t));
 			added.pages["pulls/6050/files"] = [
@@ -1818,8 +1995,10 @@ test("an issue number is not PR ownership; rapid, mixed, unknown-time, foreign a
 		if (mode === "sibling") f.pull.head.ref = "other/6016";
 		if (mode === "different-branch-head")
 			f.git = f.git.replace(f.pull.head.sha, "c".repeat(40));
-		if (mode === "identity")
-			f.pull.body += `\n<!-- agent-provenance:start -->\nAgent: codex\nAgent-Session-ID: ${nativeId}\n<!-- agent-provenance:end -->`;
+		if (mode === "identity") {
+			f.agents.push({ ...agent, orcaSessionId: nativeId, state: "done" });
+			f.pull.body += `\n<!-- agent-provenance:start -->\nAgent: kiro\nAgent-Session-ID: kiro-${nativeId}\n<!-- agent-provenance:end -->`;
+		}
 		if (mode === "other-head") f.running.head_sha = "c".repeat(40);
 		if (mode === "out-of-order") f.entries.reverse();
 		for (const [i, entry] of f.entries.entries()) {
@@ -1986,7 +2165,7 @@ test("a shared deployment fault and a CI hold do not swallow valid PR evidence i
 		[{ filename: "docs/new.md", additions: 801, status: "added" }],
 	];
 	f.entries = [{ ...tool("completed"), command: "git stash" }];
-	const facts = readGitHubRound(f);
+	readGitHubRound(f);
 	damage(f, (facts) => {
 		delete facts.pulls[6050].ci[0].requestedAt;
 	});
@@ -2011,30 +2190,31 @@ test("a missing map decision cannot hide a separate PR anomaly on the affected s
 	assert.equal(hits[0].pr, 6050);
 });
 
+function waitingCodex(t, offset, step, createdAt = now - 6 * hour) {
+	const data = waiting(t);
+	const f = codex(
+		t,
+		Array.from({ length: 20 }, (_, i) => ({
+			...command(
+				'text(await tools.exec_command({cmd:"gh run view 7788 --attempt 2 --json status"}))',
+			),
+			timestamp: time(requestedAt + offset + i * step),
+		})),
+	);
+	f.pages = data.pages;
+	f.git = data.git;
+	f.agents[0].workspace = "dev-6016";
+	const db = new DatabaseSync(
+		join(f.home, "Library/Application Support/orca/agent-session-domain.db"),
+	);
+	db.prepare(
+		"UPDATE agent_session_records SET record_json=json_set(record_json,'$.createdAt',?)",
+	).run(createdAt);
+	db.close();
+	return f;
+}
 test("Codex rollout timestamps anchor the 6 and 10 minute boundaries, independent of the newer Orca window", (t) => {
-	const configure = (offset, step) => {
-		const data = waiting(t);
-		const f = codex(
-			t,
-			Array.from({ length: 20 }, (_, i) => ({
-				...command(
-					'text(await tools.exec_command({cmd:"gh run view 7788 --attempt 2 --json status"}))',
-				),
-				timestamp: time(requestedAt + offset + i * step),
-			})),
-		);
-		f.pages = data.pages;
-		f.git = data.git;
-		f.agents[0].workspace = "dev-6016";
-		const db = new DatabaseSync(
-			join(f.home, "Library/Application Support/orca/agent-session-domain.db"),
-		);
-		db.prepare("UPDATE agent_session_records SET record_json=?").run(
-			JSON.stringify({ createdAt: now - 6 * hour }),
-		);
-		db.close();
-		return f;
-	};
+	const configure = (offset, step) => waitingCodex(t, offset, step);
 	assert.equal(configure(6 * minute, 10 * minute).scan(), null);
 	assert.equal(
 		configure(6 * minute - 1, 10 * minute).scan().hits[0].signal,
@@ -2044,6 +2224,74 @@ test("Codex rollout timestamps anchor the 6 and 10 minute boundaries, independen
 		configure(6 * minute, 10 * minute - 1).scan().hits[1].repeats,
 		20,
 	);
+});
+test("R2 equivalent JSON timestamps preserve bindings and both rollout boundaries", (t) => {
+	const read = StatementSync.prototype.all;
+	const batches = [];
+	t.mock.method(StatementSync.prototype, "all", function (...args) {
+		if (/FROM agent_session_records/.test(this.sourceSQL))
+			batches.push(JSON.parse(args[0]));
+		return read.apply(this, args);
+	});
+	const ms = now - 6 * hour;
+	let firstKeys;
+	for (const [offset, step, signals] of [
+		[6 * minute, 10 * minute, []],
+		[6 * minute - 1, 10 * minute, ["stalled"]],
+		[6 * minute, 10 * minute - 1, ["stalled", "loop"]],
+	]) {
+		// node:sqlite binds a BigInt as INTEGER and a Number as REAL.
+		for (const [value, kind, token] of [
+			[BigInt(ms), "integer", String(ms)],
+			[ms, "real", `${ms}.0`],
+		]) {
+			const f = waitingCodex(t, offset, step, value);
+			const db = new DatabaseSync(
+				join(
+					f.home,
+					"Library/Application Support/orca/agent-session-domain.db",
+				),
+				{ readOnly: true },
+			);
+			try {
+				const row = db
+					.prepare(`SELECT record_json -> '$.createdAt' AS token,
+					json_type(record_json,'$.createdAt') AS kind,
+					typeof(json_extract(record_json,'$.createdAt')) AS storage,
+					json_extract(record_json,'$.createdAt') AS ms FROM agent_session_records`)
+					.get();
+				assert.deepEqual({ ...row }, { token, kind, storage: kind, ms });
+			} finally {
+				db.close();
+			}
+			const before = batches.length;
+			const report = f.scan();
+			const [s] = readCachedLanes(f).sessions;
+			assert.deepEqual(batches.slice(before), [[sessionId]]);
+			assert.deepEqual(
+				[s.createdAt, s.thread, s.bindingError],
+				[ms, nativeId, null],
+			);
+			assert.deepEqual(report?.hits.map((hit) => hit.signal) ?? [], signals);
+			if (signals.includes("loop")) assert.equal(report.hits[1].repeats, 20);
+			const keys = f.calls
+				.map(([bin, ...argv]) => (bin === "gh" ? argv.at(-1) : argv.join(" ")))
+				.sort();
+			firstKeys ??= keys;
+			assert.deepEqual(keys, firstKeys);
+			assert.equal(new Set(keys).size, 17);
+			assert.equal(keys.length, 17);
+			assert.equal(f.requestCounts.size, 12);
+			assert.deepEqual(
+				keys.filter((k) => k.startsWith("agent ")),
+				[
+					`agent list --environment ${remote} --json`,
+					"agent list --environment local --json",
+					`agent read orca_session_id:${sessionId} --limit 100 --environment local --json`,
+				],
+			);
+		}
+	}
 });
 test("CI failures stay within one PR and one job, including earlier attempts and pages", (t) => {
 	const f = withPull(development(t));
@@ -2209,6 +2457,7 @@ test("native owner and PR provenance resolve work independently of the workspace
 	];
 	f.pull.body += `\n<!-- agent-provenance:start -->\nAgent: codex\nAgent-Session-ID: ${nativeId}\n<!-- agent-provenance:end -->`;
 	mkdirSync(f.dir);
+	publish(f, [startRecord({ ...f.agents[0], createdAt: now - hour })]);
 	writeFileSync(
 		join(f.dir, "owners.json"),
 		JSON.stringify({ 6018: { session: nativeId }, 6100: { session: "other" } }),
@@ -2238,9 +2487,14 @@ test("native owner and PR provenance resolve work independently of the workspace
 test("local-only scope excludes unrelated and finished sessions without reading history", (t) => {
 	const f = fixture(t);
 	f.agents = [
-		{ ...agent, repo: "other", workspace: "dev-6016" },
+		{ ...agent, orcaSessionId: nativeId, repo: "other", workspace: "dev-6016" },
 		{ ...agent, state: "done" },
-		{ ...agent, repo: "other", worktreeId: "repo::/some/other-agent-infra" },
+		{
+			...agent,
+			orcaSessionId: `${sessionId.slice(0, -1)}8`,
+			repo: "other",
+			worktreeId: "repo::/some/other-agent-infra",
+		},
 	];
 	assert.equal(f.scan(), null);
 	assert.equal(
@@ -2249,6 +2503,8 @@ test("local-only scope excludes unrelated and finished sessions without reading 
 	);
 	f.agents = [{ ...agent, repo: undefined }];
 	f.entries = failures(5);
+	assert.equal(f.scan(), null);
+	f.now += hour / 2;
 	assert.equal(f.scan().hits[0].signal, "loop");
 });
 
@@ -2449,7 +2705,8 @@ test("supervise reports an open Issue claimed by another running lane as drift",
 	f.pages.issues = [[target]];
 	f.pages["issues/6020/sub_issues"] = [[]];
 	f.pages["issues/6020/comments"] = [[]];
-	const api = superviseGithub(f.run, f.dir, f.now, []);
+	publish(f, [startRecord(other)]);
+	const api = superviseGithub(f.run, f.dir, f.now, [], f.home);
 	assert.equal(api.active(6020, agent.orcaSessionId), true);
 	assert.equal(api.active(6020, other.orcaSessionId), false);
 });
@@ -2464,6 +2721,8 @@ test("supervise emits drift for work under another active claim", (t) => {
 	};
 	f.issue.body = `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${other.orcaSessionId}\n<!-- agent-provenance:end -->`;
 	f.agents.push(other);
+	publish(f, [startRecord(other)]);
+	f.pull.body += `\n<!-- agent-provenance:start -->\nAgent: kiro\nAgent-Session-ID: kiro-${sessionId}\n<!-- agent-provenance:end -->`;
 	f.entries = [{ ...tool("completed"), command: "git diff" }];
 	const result = f.scan();
 	assert.equal(result.hits.find((hit) => hit.signal === "drift")?.issue, 6016);
@@ -2471,4 +2730,121 @@ test("supervise emits drift for work under another active claim", (t) => {
 		result.hits.find((hit) => hit.signal === "drift")?.pr,
 		undefined,
 	);
+});
+
+test("R3 the root and item have independent claim periods and self-exclusion", (t) => {
+	for (const [ownRoot, ownItem] of [
+		[true, false],
+		[false, true],
+		[true, true],
+	]) {
+		const f = development(t);
+		const other = {
+			...agent,
+			orcaSessionId: nativeId,
+			worktreeId: "repo::/two",
+			workspace: "maintenance",
+		};
+		f.agents.push(other);
+		const claim = (own) =>
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${own ? sessionId : nativeId}\n<!-- agent-provenance:end -->`;
+		const root = { ...child(6060, time(now)), body: claim(ownRoot) };
+		f.issue.body = claim(ownItem);
+		f.pages.issues = [[root, f.issue]];
+		f.children.set(6060, [f.issue]);
+		publish(
+			f,
+			f.agents.map((s) => startRecord(s)),
+		);
+		f.commit = now - 1000;
+		const api = superviseGithub(f.run, f.dir, now, [], f.home);
+		assert.equal(api.active(6016, sessionId), !(ownRoot && ownItem));
+		assert.equal(api.active(6060, sessionId), !ownRoot);
+		assert.equal(api.active(6016, nativeId), true);
+		assert.equal(api.active(6016, sessionId, now - 13 * hour), false);
+		assert.deepEqual(
+			f.scan()?.hits.map((h) => [h.sessionId, h.signal, h.issue]) ?? [],
+			ownRoot && ownItem ? [] : [[sessionId, "drift", 6016]],
+		);
+	}
+});
+
+test("R2 a shared native thread never authorizes opening either session", (t) => {
+	const f = codex(t, [command("git stash")]);
+	const other = "33333333-3333-4333-8333-333333333333";
+	f.agents.push({ ...f.agents[0], orcaSessionId: other });
+	const db = new DatabaseSync(
+		join(f.home, "Library/Application Support/orca/agent-session-domain.db"),
+	);
+	db.prepare(
+		"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records WHERE session_id=?",
+	).run(other, sessionId);
+	db.close();
+	assert.deepEqual(
+		f.scan().hits.map((h) => [h.sessionId, h.source]),
+		[
+			[sessionId, "orca-binding"],
+			[other, "orca-binding"],
+		],
+	);
+	assert.equal(f.calls.length, 2);
+	assert.equal(readCachedLanes(f).hosts.local.developers, 0);
+});
+
+test("R5 unknown or absent owner state suppresses drift and stall without suppressing other signals", (t) => {
+	for (const mode of ["absent", "state", "origin"]) {
+		const f = development(t);
+		const other = {
+			...agent,
+			orcaSessionId: nativeId,
+			worktreeId: "repo::/two",
+			workspace: "maintenance",
+		};
+		if (mode === "state") delete other.state;
+		if (mode !== "absent") f.agents.push(other);
+		f.issue.body = `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${nativeId}\n<!-- agent-provenance:end -->`;
+		f.commit = now - 3 * hour;
+		f.entries = failures(5);
+		const result = f.scan();
+		assert.deepEqual(
+			result.hits.filter((h) => h.sessionId === sessionId).map((h) => h.signal),
+			["loop"],
+		);
+		assert.equal(
+			result.hits.filter((h) => h.signal === "supervisor-unreadable").length,
+			1,
+		);
+		const plan = coordinateCheck(f);
+		assert.deepEqual(
+			plan.held.map((h) => [h.issue, h.reason]),
+			[
+				[
+					6016,
+					{
+						absent: "session-missing",
+						state: "session-unreadable",
+						origin: "ownership-unreadable",
+					}[mode],
+				],
+			],
+		);
+	}
+});
+
+test("a missing claim page does not mask independent PR evidence or turn it into a lane claim", (t) => {
+	const f = withPull(development(t));
+	f.issue.comments = 1;
+	f.pages["pulls/6050/files"] = [
+		[{ filename: "docs/guide.md", additions: 801, status: "added" }],
+	];
+	f.entries = failures(5);
+	const hits = f.scan().hits;
+	assert.deepEqual(
+		hits.map((h) => h.source ?? h.signal),
+		["github-round", "drift", "loop"],
+	);
+	assert.equal(hits[1].pr, 6050);
+	assert.equal(hits[1].docLines, 801);
+	assert.equal(hits[1].actionAt, undefined);
+	assert.deepEqual(coordinateCheck(f).sessions, []);
 });
