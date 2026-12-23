@@ -5,13 +5,16 @@ import { isDeepStrictEqual } from "node:util";
 import { previewArtifactReader } from "../../release/preview-artifact.ts";
 import { authorityText, readPilotAuthority } from "../pilot-authority.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
-import { pilotJob, resolvePilotRelease } from "../pilot-release.ts";
-import { checkPilotBinding, pilotDigest, pilotJson, pilotNamespace, pilotSha256 } from "../pilot-version.ts";
+import { verifySharedPool } from "./pilot-cutover.ts";
+import { requireCleanCheckpoint } from "./pilot-initial.ts";
+import { beforeDispatch, publicationProof } from "./pilot-publication.ts";
+import { pilotJob, type resolvePilotRelease } from "../pilot-release.ts";
+import { checkPilotBinding, pilotDigest, pilotJson, pilotNamespace } from "../pilot-version.ts";
 import { pilotProgram, type PilotGrant } from "../pilot-access.ts";
 import { localSource, createOnce } from "./pilot-registration.ts";
 import { approvalName, controlClient, controlRoot, journalName, pilotPool, runnerNamespace, uuid } from "./pilot-control.ts";
 import { approvedVersion, checkedHistory } from "./pilot-custody.ts";
-import { approvedCsr, bridgeRules, csrAccess, exactReader, pilotDeclarations, pilotScaleSet, repository, verifyRunner, workflow, type Runtime } from "./pilot-runtime.ts";
+import { approvedCsr, bridgeRules, csrAccess, exactReader, pilotDeclarations, pilotScaleSet, repository, runnerLineage, verifyRunner, workflow, type Runtime } from "./pilot-runtime.ts";
 import { requirePublishedImage } from "./pilot-image-binding.ts";
 import { installationChecks } from "./pilot-install-check.ts";
 import { session, sessionKey } from "./pilot-session.ts";
@@ -32,23 +35,14 @@ export function publication(request:Request, api:Reader, queued:boolean) {
 	assert(/^[1-9]\d*$/u.test(run) && /^[1-9]\d*$/u.test(attempt));
 	const path = "actions/runs/" + run + "/attempts/" + attempt;
 	const native = api.json(path);
-	const branch = api.json("branches/main");
-	assert(branch.name === "main" && branch.protected === true && /^[a-f0-9]{40}$/u.test(branch.commit.sha));
 	assert(native.repository.full_name === repository && native.head_repository.full_name === repository &&
 		native.event === "workflow_dispatch" && native.head_branch === "main" && native.path === ".github/workflows/deploy-pilot.yml" &&
 		native.display_title === "workflow_dispatch | deploy-pilot | "+tag && String(native.id) === run &&
 		String(native.run_attempt) === attempt && /^[a-f0-9]{40}$/u.test(native.head_sha) &&
 		(native.status === "in_progress" || (queued && native.status === "queued")));
-	const compare = api.json("compare/"+native.head_sha+"..."+branch.commit.sha);
-	assert(["ahead","identical"].includes(compare.status));
-	const release = resolvePilotRelease(tag,native.head_sha,api);
-	const selected = api.json("contents/deploy/ack/pilot-selection.json?ref="+release.source.sha);
-	assert(selected.type === "file" && selected.encoding === "base64" &&
-		selected.path === "deploy/ack/pilot-selection.json" && selected.size>0 && selected.size<256);
-	const raw = Buffer.from(selected.content,"base64");
-	const selection = pilotJson(raw.toString("utf8"));
-	assert(raw.length === selected.size && selection.version === request.binding.version && pilotSha256.test(selection.sha256) &&
-		raw.toString("utf8").replace(/\n$/u,"") === JSON.stringify({version:selection.version,sha256:selection.sha256}));
+	const {workflowSha,sourceSha,releaseSha256,selection,original,prefixSha256,mirrorRun,mirrorAttempt,mirrorSha256,tag:publishedTag}=publicationProof(api,true);
+	assert(native.head_sha===workflowSha && tag===publishedTag && original===request.original &&
+		selection.version===request.binding.version);
 	const nativeAttempt = api.json(path + "/jobs?per_page=100");
 	const [job] = nativeAttempt.jobs;
 	assert(nativeAttempt.total_count===1 && nativeAttempt.jobs.length===1 && job.name==="deploy" &&
@@ -56,9 +50,8 @@ export function publication(request:Request, api:Reader, queued:boolean) {
 		job.labels?.includes(pilotPool) && Number.isSafeInteger(job.id) && job.id>0);
 	if (queued) assert(job.status==="queued" && !job.runner_id);
 	else pilotJob({GITHUB_RUN_ID:run,GITHUB_RUN_ATTEMPT:attempt,GITHUB_SHA:native.head_sha},{json:()=>nativeAttempt});
-	const execution = {workflowSha:native.head_sha,run,attempt,job:String(job.id),tag,sourceSha:release.source.sha,
-		releaseSha256:digest(release)};
-	return {execution,nativeAttempt,job,selection};
+	const execution = {workflowSha,run,attempt,job:String(job.id),tag,sourceSha,releaseSha256};
+	return {execution,nativeAttempt,job,selection,prefixSha256,mirror:{mirrorRun,mirrorAttempt,mirrorSha256}};
 }
 
 function approved(io:Client,request:Request,release:ReturnType<typeof publication>) {
@@ -70,7 +63,8 @@ function approved(io:Client,request:Request,release:ReturnType<typeof publicatio
 	assert(version.state==="approved" && version.content && version.version===binding.version &&
 		digest(version)===request.approvalHash && entry?.state==="confirmed" && entry.uid &&
 		entry.operation===version.operation && binding.installationId===io.config.installation &&
-		binding.clusterUid===io.config.clusterUid && version.content.sha256===release.selection.sha256);
+		binding.clusterUid===io.config.clusterUid && version.content.sha256===release.selection.sha256 &&
+		version.content.prefixSha256===release.prefixSha256);
 	checkPilotWindow(version.notBefore,version.expires);
 	const {scope,sha256,scopeSha256,planSha256}=version.content;
 	assert(request.notBefore>=version.notBefore && request.expires<=version.expires &&
@@ -79,7 +73,7 @@ function approved(io:Client,request:Request,release:ReturnType<typeof publicatio
 	const {workflowSha,sourceSha,tag,releaseSha256}=release.execution;
 	assert(request.operation!==request.runtime.imageOperation);
 	requirePublishedImage(request.runtime,{original:request.original,installation:io.config.installation,
-		workflowSha,sourceSha,tag,releaseSha256,version:binding.version,sha256},io.config);
+		workflowSha,sourceSha,tag,releaseSha256,...release.mirror,version:binding.version,sha256},io.config);
 	const grant:PilotGrant = {purpose:"pilot-read",binding,sha256,scopeSha256,namespaceUid:io.config.namespaceUid,
 		operation:version.operation,useOperation:request.operation,notBefore:request.notBefore,expires:request.expires,
 		planSha256,execution:release.execution,witness:history.location.tip,program:pilotProgram,createdUid:entry.uid};
@@ -125,24 +119,49 @@ function scale(io:Client,request:Request) {
 	return actual;
 }
 
-function begin(io:Client,request:Request,api:Reader,action:string) {
+type Readiness = {runtime:Pick<Runtime,"runnerUid">;leaseUid:string};
+function prerequisites(io:Client,request:Readiness,api:Reader,queued?:Request) {
 	const original=session(io);
-	const {value}=original;
-	assert(original.lease.metadata.uid===request.leaseUid && value.state==="clean" &&
-		Array.isArray(value.previous) && new Set(value.previous.map((item:any)=>item.operation)).size===value.previous.length &&
-		value.previous.every((item:any)=>uuid.test(item.operation) && item.operation!==request.operation &&
-			typeof item.podUid==="string" && item.podUid && typeof item.leaseUid==="string" && item.leaseUid &&
-			["success","failure","cancelled","timed_out"].includes(item.conclusion) &&
-			(item.run!==request.run || item.attempt!==request.attempt) && item.removedPodUid===item.podUid &&
-			item.removedLeaseUid===item.leaseUid && (item.authorization==="withdrawn" ||
-				(item.authorization==="expired" && item.expires<=Date.now()))));
+	requireCleanCheckpoint(original);
+	const journal = checkedHistory(io.read(journalName));
+	assert(digest(readPilotAuthority("initial-cleanup.json",controlRoot))===journal.origin.cutoverSha256);
+	if(!original.value.previous.length)assert(original.value.cutoverSha256===journal.origin.cutoverSha256);
+	verifySharedPool(io,api,journal.origin.cutoverSha256,original.value.previous,queued);
+	assert(original.lease.metadata.uid===request.leaseUid);
 	const namespace=io.get("namespace",runnerNamespace).metadata;
 	assert(namespace.name===runnerNamespace && namespace.uid===request.runtime.runnerUid && !namespace.deletionTimestamp);
 	installationChecks(io,api,request.runtime);
+	assert(io.call(["get","autoscalingrunnerset",pilotPool,"-n",runnerNamespace,"--ignore-not-found","-o","json"])==="");
+	assert(isDeepStrictEqual(original,session(io)));
+	return original;
+}
+
+export function readiness(action:"capacity"|"ready",api:Reader) {
+	const io=controlClient("installer");
+	io.isolation();
+	const read=()=>readPilotAuthority(action+".json",controlRoot);
+	const request=read();
+	assert(["capacity","ready"].includes(action) && !["run","job","attempt","operation"].some(field=>Object.hasOwn(request,field)));
+	const original=prerequisites(io,request,api);
+	if(action==="ready"){
+		const proof=beforeDispatch(io,api);
+		const {workflowSha,sourceSha,tag,original:creation,selection,releaseSha256,mirrorRun,mirrorAttempt,mirrorSha256}=proof;
+		requirePublishedImage(request.runtime,{original:creation,installation:io.config.installation,
+			workflowSha,sourceSha,tag,releaseSha256,mirrorRun,mirrorAttempt,mirrorSha256,...selection},io.config);
+	}
+	assert(isDeepStrictEqual(request,read()) && isDeepStrictEqual(original,session(io)));
+	requireCleanCheckpoint(original);
+}
+
+function begin(io:Client,request:Request,api:Reader,action:string) {
+	const original=prerequisites(io,request,api,request);
+	const {value}=original;
+	assert(request.operation!==value.operation && value.previous.every((item:any)=>item.operation!==request.operation &&
+		(item.run!==request.run || item.attempt!==request.attempt)));
 	const native=publication(request,api,true);
 	const grant=approved(io,request,native);
 	const declaration=pilotScaleSet(request.runtime,request.operation);
-	assert(io.call(["get","autoscalingrunnerset",pilotPool,"-n",runnerNamespace,"--ignore-not-found","-o","json"])==="");
+	requireCleanCheckpoint(original);
 	if(action==="inspect")return;
 	const dry=pilotJson(io.call(["create","--dry-run=server","-f","-","-o","json"],JSON.stringify(declaration)));
 	assert(isDeepStrictEqual(dry.spec,declaration.spec) && dry.metadata.name===pilotPool);
@@ -152,7 +171,11 @@ function begin(io:Client,request:Request,api:Reader,action:string) {
 		operation:request.operation,leaseUid:request.leaseUid,state:"starting",grant,previous:value.previous});
 	assert(isDeepStrictEqual(approved(io,request,publication(request,api,true)),grant));
 	const created=pilotJson(io.call(["create","-f","-","-o","json"],JSON.stringify(declaration)));
-	assert(created.metadata.uid && isDeepStrictEqual(created,scale(io,request)));
+	assert(created.metadata.uid && created.metadata.resourceVersion && created.metadata.name===pilotPool &&
+		created.metadata.namespace===runnerNamespace && created.metadata.annotations?.["agent-infra.agora.io/pilot-attempt"]===request.operation &&
+		isDeepStrictEqual(created.spec,declaration.spec));
+	recordIntent(request,"scale-created",{uid:created.metadata.uid,resourceVersion:created.metadata.resourceVersion});
+	assert(scale(io,request).metadata.uid===created.metadata.uid);
 	compareAndWrite(io,starting,{...starting.value,state:"started",scaleUid:created.metadata.uid});
 }
 
@@ -186,6 +209,8 @@ export function pilotExecutor(action:string,request:Request,api:Reader) {
 	const {value}=before;
 	assert(before.lease.metadata.uid===request.leaseUid && value.operation===request.operation);
 	if (action==="reconcile" && value.state==="clean") {
+		requireCleanCheckpoint(before);
+		assert(pilotJson(localSource(receiptPath(request,"start")).text).request===digest(request));
 		assert(value.previous.at(-1)?.operation===request.operation && value.previous.at(-1)?.run===request.run &&
 			value.previous.at(-1)?.attempt===request.attempt);
 		return;
@@ -194,7 +219,11 @@ export function pilotExecutor(action:string,request:Request,api:Reader) {
 		value.grant.operation===request.original && value.grant.execution.run===request.run &&
 		value.grant.execution.attempt===request.attempt);
 	const path=receiptPath(request,"start");
-	assert(pilotJson(localSource(path).text).request===digest(request));
+	const start=pilotJson(localSource(path).text);
+	assert(start.request===digest(request) && isDeepStrictEqual(start.value.grant,value.grant) &&
+		start.value.template===digest(pilotScaleSet(request.runtime,request.operation)));
+	if(action==="abort" || (action==="reconcile" && ["starting","started","aborting"].includes(value.state)))
+		return unissued(io,request,before,api,action==="reconcile");
 	if(action==="reconcile") {
 		const observed=scale(io,request);
 		assert(value.scaleUid && observed.metadata.uid===value.scaleUid);
@@ -205,9 +234,25 @@ export function pilotExecutor(action:string,request:Request,api:Reader) {
 				isDeepStrictEqual(result.subjects,binding.subjects) && isDeepStrictEqual(result.roleRef,binding.roleRef));
 		}
 		if(value.state==="connecting")io.get("secret","pilot-bridge-"+request.operation,runnerNamespace);
+		if(value.state==="installing-rights") {
+			const rules=[...bridgeRules("pilot-bridge-"+request.operation,value.instance.runnerName),...csrAccess(value.grant,io.config)];
+			const intent=pilotJson(localSource(receiptPath(request,"install-rights")).text);
+			assert(isDeepStrictEqual(intent,{request:digest(request),value:digest(rules)}));
+			// Read every original name even for an incomplete installation.
+			// An observed object cannot supply a missing CREATE receipt.
+			for(const [i,rule] of rules.entries()) {
+				if(rule.kind.startsWith("ValidatingAdmission"))continue;
+				const ns="namespace" in rule.metadata && typeof rule.metadata.namespace==="string" ? ["-n",rule.metadata.namespace] : [];
+				const raw=io.call(["get",rule.kind.toLowerCase(),rule.metadata.name,...ns,"--ignore-not-found","-o","json"]);
+				const path=receiptPath(request,"right-"+i);
+				if(!lstatSync(path,{throwIfNoEntry:false}))continue;
+				const {uid,resourceVersion}=pilotJson(raw).metadata;
+				assert(isDeepStrictEqual(pilotJson(localSource(path).text),{request:digest(request),value:{uid,resourceVersion}}));
+			}
+		}
 		throw new Error("PILOT_EXECUTOR_UNSETTLED");
 	}
-	if(action==="finish")return finish(io,request,before,api);
+	if(action==="finish"){assert(value.state==="active");return finish(io,request,before,api);}
 	if(["bridge","permissions","install-rights"].includes(action))return connect(io,request,before,api,action);
 	if(action==="withdraw")return withdraw(io,request,before);
 	if(action==="monitor")return monitor(io,request,before,api);
@@ -216,6 +261,7 @@ export function pilotExecutor(action:string,request:Request,api:Reader) {
 	const grant=approved(io,request,native);
 	assert(isDeepStrictEqual(grant,value.grant));
 	const {instance,probe}=verifyUnit(io,request,native,value.scaleUid);
+	assert(isDeepStrictEqual(instance,value.instance));
 	assert(instance.podUid===value.bridge.podUid && instance.runnerName===value.bridge.pod);
 	assert(isDeepStrictEqual(probe.credentialReaders,[probe.processId]));
 	const {binding,role}=exactReader(grant,io.config.namespaceUid);
@@ -262,19 +308,148 @@ async function withdraw(io:Client,request:Request,before:ReturnType<typeof sessi
 	compareAndWrite(io,before,{...value,usage:"withdrawn",observed:{...value.observed,state:received?"running":"revoked",credentialReaders:[],leaseState:"withdrawn"}});
 }
 
+// A terminal native attempt and a witnessed scale-set creation are required.
+// A locally prepared declaration, a missing object, or an in-flight approval
+// cannot establish that the reader was never issued.
+function noReader(io:Client,grant:PilotGrant) {
+	const {binding,role}=exactReader(grant,io.config.namespaceUid);
+	assert(io.call(["get","rolebinding",binding.metadata.name,"-n",pilotNamespace,
+		"--ignore-not-found","-o","json"])==="");
+	const spec={user:binding.subjects[0]!.name,groups:["system:authenticated"],resourceAttributes:{
+		namespace:pilotNamespace,resource:"secrets",verb:"get",name:role.rules[0]!.resourceNames[0],
+	}};
+	const apiVersion="authorization.k8s.io/v1";
+	const kind="SubjectAccessReview";
+	const review=pilotJson(io.call(["create","--raw","/apis/"+apiVersion+"/subjectaccessreviews","-f","-"],
+		JSON.stringify({apiVersion,kind,spec})));
+	assert(review.apiVersion===apiVersion && review.kind===kind && isDeepStrictEqual(review.spec,spec) &&
+		review.status?.allowed===false && !review.status.evaluationError && review.status.conditionalDecision===undefined);
+}
+
+function terminal(io:Client,request:Request,value:any,api:Reader) {
+	const {run,attempt,tag}=request;
+	const path="actions/runs/"+run+"/attempts/"+attempt;
+	const result=api.json(path);
+	const listing=api.json(path+"/jobs?per_page=100");
+	const [job]=listing.jobs;
+	assert(result.repository.full_name===repository && result.head_repository.full_name===repository &&
+		result.event==="workflow_dispatch" && result.head_branch==="main" && result.path===".github/workflows/deploy-pilot.yml" &&
+		result.display_title==="workflow_dispatch | deploy-pilot | "+tag && String(result.id)===run &&
+		String(result.run_attempt)===attempt && result.head_sha===value.grant.execution.workflowSha &&
+		result.status==="completed" && ["success","failure","cancelled","timed_out"].includes(result.conclusion) &&
+		listing.total_count===1 && listing.jobs.length===1 && job.name==="deploy" && job.labels.includes(pilotPool) &&
+		job.status==="completed" && job.conclusion && String(job.id)===value.grant.execution.job &&
+		String(job.run_id)===run && String(job.run_attempt)===attempt && job.head_sha===result.head_sha);
+	noReader(io,value.grant);
+	return {job,conclusion:result.conclusion};
+}
+
+// A lost CREATE cannot be inferred from the object currently under that
+// name. With no original response, require an independent, successful API
+// audit projection pinned to the original operation and template.
+function scaleCreation(io:Client,request:Request) {
+	const file=receiptPath(request,"scale-created");
+	if(lstatSync(file,{throwIfNoEntry:false})) {
+		const receipt=pilotJson(localSource(file).text);
+		assert(receipt.request===digest(request) && receipt.value.uid && receipt.value.resourceVersion);
+		return {scaleUid:receipt.value.uid,creation:digest(receipt)};
+	}
+	const audit=readPilotAuthority(request.operation+".scale.json",controlRoot);
+	const {auditId,uid,resourceVersion,createdAt}=audit;
+	assert(uuid.test(auditId) && typeof uid==="string" && uid && typeof resourceVersion==="string" && resourceVersion &&
+		Number.isSafeInteger(createdAt) && createdAt>=request.notBefore && createdAt<request.expires && createdAt<=Date.now() &&
+		isDeepStrictEqual(audit,{
+			auditId,uid,resourceVersion,createdAt,stage:"ResponseComplete",verb:"create",code:201,
+			user:io.config.subjects.installer,clusterUid:io.config.clusterUid,namespaceUid:request.runtime.runnerUid,
+			namespace:runnerNamespace,resource:"autoscalingrunnersets",name:pilotPool,operation:request.operation,
+			templateSha256:digest(pilotScaleSet(request.runtime,request.operation)),
+		}));
+	return {scaleUid:uid,creation:digest(audit)};
+}
+
+function unissued(io:Client,request:Request,before:ReturnType<typeof session>,api:Reader,readOnly:boolean) {
+	const {value}=before;
+	assert(["starting","started","aborting"].includes(value.state) && !value.receipt && !value.approved && !value.usage &&
+		!value.csr && !lstatSync(receiptPath(request,"issue"),{throwIfNoEntry:false}));
+	const current=value.state==="aborting"?undefined:scale(io,request);
+	const proof=scaleCreation(io,request);
+	if(current)assert(current.metadata.uid===proof.scaleUid);
+	const {job,conclusion}=terminal(io,request,value,api);
+	assert(conclusion!=="success" && /^[a-z0-9][a-z0-9-]{0,62}$/u.test(job.runner_name) &&
+		Number.isSafeInteger(job.runner_id) && job.runner_id>0);
+	if(value.state==="starting") assert(!value.scaleUid && !value.rights && !value.instance && !value.bridge);
+	else assert(proof.scaleUid===value.scaleUid);
+	if(value.state==="aborting"){
+		assert(value.instance.runnerName===job.runner_name && value.instance.runnerId===job.runner_id &&
+			value.conclusion===conclusion && value.creation===proof.creation);
+		if(readOnly) {
+			const pending=io.call(["get","autoscalingrunnerset",pilotPool,"-n",runnerNamespace,"--ignore-not-found","-o","json"]);
+			if(pending)assert(pilotJson(pending).metadata.uid===value.scaleUid);
+			return "PILOT_EXECUTOR_CLEANUP_PENDING";
+		}
+		return finish(io,request,before,api);
+	}
+	assert(current);
+	let instance=value.instance;
+	const pod=io.call(["get","pod",job.runner_name,"-n",runnerNamespace,"--ignore-not-found","-o","json"]);
+	const runner=io.call(["get","ephemeralrunner",job.runner_name,"-n",runnerNamespace,"--ignore-not-found","-o","json"]);
+	if(pod || runner) {
+		const actual=pilotJson(runner);
+		const parent=actual.metadata.ownerReferences[0].name;
+		assert(/^[a-z0-9][a-z0-9-]{0,62}$/u.test(parent));
+		const set=io.get("ephemeralrunnerset",parent,runnerNamespace);
+		// Do not require a live process for teardown. Only the original ARC
+		// ownership chain and Pod identity can establish the removal target.
+		const observed=runnerLineage(pilotScaleSet(request.runtime,request.operation),current,set,actual,pilotJson(pod),job);
+		assert(!instance || (instance.podUid===observed.podUid && instance.runnerId===observed.runnerId &&
+			instance.runnerName===observed.runnerName));
+		instance=observed;
+	}
+	assert(instance?.podUid && instance.runnerName===job.runner_name && instance.runnerId===job.runner_id);
+	const key="pilot-bridge-"+request.operation;
+	const rights=[...bridgeRules(key,job.runner_name),...csrAccess(value.grant,io.config)];
+	if(value.rights) assert(isDeepStrictEqual(verifyRules(io,rights),value.rights));
+	else {
+		assert(!value.bridge && !lstatSync(receiptPath(request,"install-rights"),{throwIfNoEntry:false}));
+		for(const rule of rights) {
+			if(rule.kind.startsWith("ValidatingAdmission"))continue;
+			const ns="namespace" in rule.metadata && typeof rule.metadata.namespace==="string" ? ["-n",rule.metadata.namespace] : [];
+			assert(io.call(["get",rule.kind.toLowerCase(),rule.metadata.name,...ns,"--ignore-not-found","-o","json"])==="");
+		}
+	}
+	const projection=io.call(["get","secret",key,"-n",runnerNamespace,"--ignore-not-found","-o","json"]);
+	if(value.bridge) {
+		assert(value.bridge.podUid===instance.podUid && value.bridge.pod===job.runner_name);
+		if(projection) {
+			const meta=pilotJson(projection).metadata;
+			assert(meta.uid===value.bridge.uid && meta.resourceVersion===value.bridge.resourceVersion &&
+				meta.ownerReferences[0].uid===instance.podUid);
+		}
+	} else assert(!projection && !lstatSync(receiptPath(request,"bridge"),{throwIfNoEntry:false}));
+	assert(isDeepStrictEqual(session(io),before) && isDeepStrictEqual(proof,scaleCreation(io,request)) &&
+		scale(io,request).metadata.uid===proof.scaleUid);
+	if(readOnly)return "PILOT_EXECUTOR_ABORTABLE";
+	// Fence issue/bridge/install-rights before any DELETE. CAS losers cannot
+	// send those requests, and the CSR approval admission pin is cleared.
+	const stopped=compareAndWrite(io,before,{...value,...proof,state:"aborting",instance,conclusion});
+	return finish(io,request,stopped,api);
+}
+
 function finish(io:Client,request:Request,before:ReturnType<typeof session>,api:Reader) {
 	const {value}=before;
-	assert(value.state==="active" && value.usage==="withdrawn");
+	const aborted=value.state==="aborting";
+	assert(aborted || (value.state==="active" && value.usage==="withdrawn"));
 	const {run,attempt}=request;
-	const attemptResult=api.json("actions/runs/"+run+"/attempts/"+attempt);
-	assert(String(attemptResult.id)===run && String(attemptResult.run_attempt)===attempt &&
-		attemptResult.status==="completed" && ["success","failure","cancelled","timed_out"].includes(attemptResult.conclusion));
+	const {job,conclusion}=terminal(io,request,value,api);
+	assert(value.instance.runnerName===job.runner_name && value.instance.runnerId===job.runner_id &&
+		(!aborted || value.conclusion===conclusion));
 	const {binding}=exactReader(value.grant,io.config.namespaceUid);
 	const missing=(resource:string,name:string,namespace:string)=>io.call(["get",resource,name,"-n",namespace,
 		"--ignore-not-found","-o","json"])==="";
 	assert(missing("rolebinding",binding.metadata.name,pilotNamespace));
 	const path=receiptPath(request,"remove");
-	removeBridge(io,request,value);
+	if(value.bridge)removeBridge(io,request,value);
+	assert(missing("secret","pilot-bridge-"+request.operation,runnerNamespace));
 	if(!lstatSync(path,{throwIfNoEntry:false})) {
 		const current=scale(io,request);
 		assert(current.metadata.uid===value.scaleUid);
@@ -283,7 +458,10 @@ function finish(io:Client,request:Request,before:ReturnType<typeof session>,api:
 		try { io.call(["delete","--raw","/apis/actions.github.com/v1alpha1/namespaces/"+runnerNamespace+
 			"/autoscalingrunnersets/"+pilotPool,"-f","-"],JSON.stringify({apiVersion:"v1",kind:"DeleteOptions",preconditions,
 			propagationPolicy:"Foreground"})); } catch { /* read only below */ }
-	} else assert(pilotJson(localSource(path).text).value.uid===value.scaleUid);
+	} else {
+		const record=pilotJson(localSource(path).text);
+		assert(record.request===digest(request) && record.value.uid===value.scaleUid);
+	}
 	assert(missing("autoscalingrunnerset",pilotPool,runnerNamespace) && missing("pod",value.instance.runnerName,runnerNamespace) &&
 		missing("ephemeralrunner",value.instance.runnerName,runnerNamespace));
 	const registered=api.json("actions/runners?per_page=100");
@@ -292,10 +470,11 @@ function finish(io:Client,request:Request,before:ReturnType<typeof session>,api:
 	const listeners=pilotJson(io.call(["get","autoscalinglisteners","-n","arc-systems","-l",
 		"actions.github.com/scale-set-name="+pilotPool,"-o","json"]));
 	assert(!listeners.metadata?.continue && listeners.items.length===0);
-	removeRights(io,request,value);
-	const item={operation:request.operation,run,attempt,leaseUid:value.receipt.uid,podUid:value.instance.podUid,
-		authorization:"withdrawn",removedPodUid:value.instance.podUid,removedLeaseUid:value.receipt.uid,
-		conclusion:attemptResult.conclusion};
+	if(value.rights)removeRights(io,request,value);
+	noReader(io,value.grant);
+	const item={operation:request.operation,run,attempt,podUid:value.instance.podUid,removedPodUid:value.instance.podUid,conclusion,
+		...(aborted ? {authorization:"not-issued",scaleUid:value.scaleUid,removedScaleUid:value.scaleUid} :
+			{authorization:"withdrawn",leaseUid:value.receipt.uid,removedLeaseUid:value.receipt.uid})};
 	compareAndWrite(io,before,{installation:value.installation,issuer:value.issuer,state:"clean",operation:value.operation,
 		previous:[...value.previous,item]});
 }
@@ -324,7 +503,8 @@ if(import.meta.main) {
 	try {
 		const [action]=process.argv.slice(2);
 		assert(action && process.argv.length===3);
-		const request:Request=readPilotAuthority("executor.json",controlRoot);
+		const early=action==="ready" || action==="capacity";
+		const request:Request=readPilotAuthority(early?action+".json":"executor.json",controlRoot);
 		if(action==="render") {
 			const io=controlClient("installer");
 			io.isolation();
@@ -344,8 +524,8 @@ if(import.meta.main) {
 				assert(result.repository===repository && result.path==="repos/"+repository+"/installation");
 				return result.installation;
 			}};
-			await pilotExecutor(action,request,api);
-			console.info("PILOT_EXECUTOR_"+action.toUpperCase()+"_CONFIRMED");
+			const result=early ? readiness(action,api) : await pilotExecutor(action,request,api);
+			console.info(result ?? "PILOT_EXECUTOR_"+action.toUpperCase()+"_CONFIRMED");
 		}
 	} catch (error) {
 		const code=error instanceof Error && /^PILOT_(CONTROLLER|REGISTRATION|CAPACITY)_(UNKNOWN|INSUFFICIENT)$/u.test(error.message) ?
@@ -392,7 +572,9 @@ function connect(io:Client,request:Request,before:ReturnType<typeof session>,api
 	const set=io.get("ephemeralrunnerset",parent,runnerNamespace);
 	const instance=verifyRunner(pilotScaleSet(request.runtime,request.operation),scaleSet,set,runner,
 		io.get("pod",pod,runnerNamespace),native.job);
-	if(action==="install-rights")return installRights(io,request,before,rules);
+	assert(!value.previous.some((item:any)=>item.podUid===instance.podUid));
+	if(action==="install-rights")return installRights(io,request,before,rules,instance);
+	assert(isDeepStrictEqual(instance,value.instance));
 	const installed=verifyRules(io,rules);
 	assert(isDeepStrictEqual(value.rights,installed));
 	recordIntent(request,"bridge",{pod,uid:instance.podUid});
@@ -431,7 +613,7 @@ function removeBridge(io:Client,request:Request,value:any) {
 // Materialize only this mechanically derived attempt's declarations.
 // Fixed admission must be in force before any CSR or attach grant. The
 // installer cannot bootstrap itself through an unconstrained binding.
-function installRights(io:Client,request:Request,before:ReturnType<typeof session>,rules:any[]) {
+function installRights(io:Client,request:Request,before:ReturnType<typeof session>,rules:any[],instance:ReturnType<typeof verifyRunner>) {
 	const {value}=before;
 	assert(!value.rights && isDeepStrictEqual(pilotJson(localSource(receiptPath(request,"rights")).text),
 		{apiVersion:"v1",kind:"List",items:rules}));
@@ -446,23 +628,34 @@ function installRights(io:Client,request:Request,before:ReturnType<typeof sessio
 			isDeepStrictEqual(dry.rules,rule.rules) && isDeepStrictEqual(dry.subjects,rule.subjects) && isDeepStrictEqual(dry.roleRef,rule.roleRef));
 	}
 	recordIntent(request,"install-rights",digest(rules));
-	const pending=compareAndWrite(io,before,{...value,state:"installing-rights"});
-	for(const rule of access) {
+	const pending=compareAndWrite(io,before,{...value,state:"installing-rights",instance});
+	for(const [i,rule] of rules.entries()) {
+		if(rule.kind.startsWith("ValidatingAdmission"))continue;
 		checkPilotWindow(request.notBefore,request.expires);
 		const created=pilotJson(io.call(["create","-f","-","-o","json"],JSON.stringify(rule)));
-		assert(created.metadata.uid && created.metadata.name===rule.metadata.name);
+		const {uid,resourceVersion}=created.metadata;
+		assert(uid && resourceVersion && created.metadata.name===rule.metadata.name);
+		recordIntent(request,"right-"+i,{uid,resourceVersion});
 	}
 	const rights=verifyRules(io,rules);
-	compareAndWrite(io,pending,{...value,rights});
+	for(const [i,item] of rights.entries()){
+		if(item.kind.startsWith("ValidatingAdmission"))continue;
+		const {uid,resourceVersion}=item;
+		assert(isDeepStrictEqual(pilotJson(localSource(receiptPath(request,"right-"+i)).text),
+			{request:digest(request),value:{uid,resourceVersion}}));
+	}
+	compareAndWrite(io,pending,{...value,rights,instance});
 }
 
 function removeRights(io:Client,request:Request,value:any) {
-	const expected=[...bridgeRules("pilot-bridge-"+request.operation,value.bridge.pod),
+	const expected=[...bridgeRules("pilot-bridge-"+request.operation,value.instance.runnerName),
 		...csrAccess(value.grant,io.config)];
 	assert(Array.isArray(value.rights) && value.rights.length===expected.length);
 	for(const [index,rule] of expected.entries()) {
 		if(rule.kind.startsWith("ValidatingAdmission"))continue;
 		const item=value.rights[index];
+		const proof=pilotJson(localSource(receiptPath(request,"right-"+index)).text);
+		assert(isDeepStrictEqual(proof,{request:digest(request),value:{uid:item.uid,resourceVersion:item.resourceVersion}}));
 		assert(item.uid && item.resourceVersion && item.kind===rule.kind && item.name===rule.metadata.name &&
 			item.namespace===("namespace" in rule.metadata?rule.metadata.namespace:"") && item.apiVersion==="rbac.authorization.k8s.io/v1");
 		const query=()=>io.call(["get",item.kind.toLowerCase(),item.name,...(item.namespace?["-n",item.namespace]:[]),

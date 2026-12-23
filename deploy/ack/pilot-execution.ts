@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { checkPilotWindow, currentPilotEvidence } from "./pilot-current.ts";
 import { queryPilotCustodian } from "./pilot-current-source.ts";
+import { checkPastExecutions } from "./pilot-history.ts";
 import { pilotJob } from "./pilot-release.ts";
 import { pilotDigest } from "./pilot-version.ts";
 import type { PilotGrant } from "./pilot-access.ts";
@@ -46,18 +47,11 @@ export function verifyPilotExecution(grant: PilotGrant, phase: "launch" | "recei
 		assert(usage.operation === operation && usage.installationId === binding.installationId &&
 			usage.state === (phase === "closed" ? "withdrawn" : "claimed") &&
 			isDeepStrictEqual(usage.attempt, execution) && Array.isArray(usage.previous));
-		const seen = new Set([operation, grant.operation]);
-		for (const item of usage.previous) {
-			assert(typeof item.operation === "string" && operationId.test(item.operation) && !seen.has(item.operation) &&
-				typeof item.run === "string" && /^[1-9]\d*$/u.test(item.run) &&
-				typeof item.attempt === "string" && /^[1-9]\d*$/u.test(item.attempt) &&
-				typeof item.leaseUid === "string" && atom.test(item.leaseUid) && item.leaseUid !== row.approved.leaseUid &&
-				typeof item.podUid === "string" && atom.test(item.podUid) && item.podUid !== row.approved.podUid &&
-				(item.authorization === "withdrawn" || (item.authorization === "expired" &&
-					Number.isSafeInteger(item.expires) && item.expires > 0 && item.expires <= Date.now())) &&
-				item.removedPodUid === item.podUid && item.removedLeaseUid === item.leaseUid &&
-				(item.run !== execution.run || item.attempt !== execution.attempt));
-			seen.add(item.operation);
+		checkPastExecutions(usage.previous);
+		for(const item of usage.previous) {
+			assert(item.operation!==operation && item.operation!==grant.operation &&
+				item.leaseUid!==row.approved.leaseUid && item.podUid!==row.approved.podUid &&
+				(item.run!==execution.run || item.attempt!==execution.attempt));
 		}
 		const job = pilotJob({ GITHUB_RUN_ID: execution.run, GITHUB_RUN_ATTEMPT: execution.attempt,
 			GITHUB_SHA: execution.workflowSha }, { json: () => row.nativeAttempt });

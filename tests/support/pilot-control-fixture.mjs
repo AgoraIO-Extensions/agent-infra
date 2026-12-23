@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attach, mount } from "./pilot-control-boundary.mjs";
+import { oldBoundary, originFor } from "./pilot-cutover-fixture.mjs";
 
 const { pilotDigest, pilotNamespace } = await import(
 	"../../deploy/ack/pilot-version.ts"
@@ -106,7 +107,10 @@ export function fixture(t) {
 		event: { ...old, state: "void" },
 	});
 	const tip = { sequence: 2, sha256: pilotDigest(two) };
-	const journal = { ...base, ...tip, events: [one, two] };
+	const boundary = oldBoundary(control);
+	const origin = originFor(control, boundary, tip);
+	const journal = { ...base, ...tip, origin, events: [one, two] };
+	mount("control.json", control);
 	const objects = {
 		[approvalName]: obj(approvalName, "approval", approval),
 		[journalName]: obj(journalName, "journal", journal),
@@ -137,5 +141,15 @@ export function fixture(t) {
 		approval: item,
 	};
 	mount(`${change}.change.json`, proposal);
-	return { state, item, objects, tip, proposal, control, journal, approval };
+	return {
+		state,
+		item,
+		objects,
+		tip,
+		proposal,
+		control,
+		journal,
+		approval,
+		boundary,
+	};
 }

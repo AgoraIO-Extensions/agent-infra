@@ -13,6 +13,10 @@ type Reader = Pick<ReturnType<typeof previewArtifactReader>, "json" | "read">;
 // Use the same child manifests as Mirror images. Neither a mutable Registry tag nor
 // an index digest is a runtime image, even for a single-platform index.
 export function resolvePilotRelease(tag: string, main: string, reader: Reader) {
+	return resolvePilotPublication(tag,main,reader).release;
+}
+
+export function resolvePilotPublication(tag:string, main:string, reader:Reader) {
 	assert(/^v\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?$/u.test(tag) && tag.length <= 115 && sha.test(main), "PILOT_TAG_INVALID");
 	const ref = reader.json(`git/ref/tags/${tag}`);
 	assert(ref.ref === `refs/tags/${tag}`, "PILOT_TAG_INVALID");
@@ -57,8 +61,8 @@ export function resolvePilotRelease(tag: string, main: string, reader: Reader) {
 			return [role, { repository: image.source.split("@")[0]!, digest: image.digest }];
 		})),
 	}]));
-	return { version: tag, source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha,
-		releaseRun: run.id as number, attempt: run.run_attempt as number }, manifests };
+	return {images:plan.images,release:{ version: tag, source: { repository: "AgoraIO-Extensions/agent-infra", sha: sourceSha,
+		releaseRun: run.id as number, attempt: run.run_attempt as number }, manifests }};
 }
 
 export type PilotRelease = ReturnType<typeof resolvePilotRelease>;

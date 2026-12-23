@@ -74,8 +74,14 @@ export function pilotRegistration(root: string, version: string, operation: stri
 	function load() {
 		const entries = new Map<string, State>();
 		const operations = new Map<string, string>();
-		let tip = { sequence: 0, sha256: "0".repeat(64) };
-		for (const file of files()) {
+		const names=files();
+		// The local initial predecessor is only a candidate. checked() and
+		// the live owner must both agree before a single append is possible.
+		const first=names[0];
+		const seed=first ? pilotJson(localSource(join(root,first)).text).sha256 : witness().sha256;
+		assert(typeof seed==="string" && pilotSha256.test(seed) && (first || seed!=="0".repeat(64)),invalid);
+		let tip = { sequence: 0, sha256: seed };
+		for (const file of names) {
 			const text = localSource(join(root, file)).text;
 			const { sequence, sha256, event }: RecordEntry = pilotJson(text);
 			assert(recordName.test(file) && sequence === tip.sequence + 1 && file === filename(sequence) &&

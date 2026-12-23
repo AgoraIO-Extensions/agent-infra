@@ -18,7 +18,7 @@ export const sourceId = /^[a-f0-9]{40}$/u;
 
 export type ImageSource = {
 	operation:string; original:string; installation:string; workflowSha:string; sourceSha:string;
-	tag:string; releaseSha256:string; version:string; sha256:string;
+	tag:string; releaseSha256:string; mirrorRun:number; mirrorAttempt:number; mirrorSha256:string; version:string; sha256:string;
 };
 export type ImageArtifact = {
 	purpose:typeof imagePurpose; platform:typeof platform; source:ImageSource; base:string;

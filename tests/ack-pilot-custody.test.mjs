@@ -76,7 +76,19 @@ test("unknown PUT never retries an old value, a broken history and a reused tomb
 });
 
 test("approved transition is ordered after reservation, revocation survives restoring local inputs", (t) => {
-	const { state, tip, objects, journal, approval, item, control } = fixture(t);
+	const { state, tip, objects, journal, approval, item, control, proposal } =
+		fixture(t);
+	const inventory = "9".repeat(64);
+	for (const role of ["writer", "custodian"])
+		item.permissions.push({
+			action: "calculate",
+			role,
+			records: { inventory },
+		});
+	proposal.nextSha256 = pilotDigest(
+		JSON.stringify({ ...approval, approvals: [item] }),
+	);
+	mount(change + ".change.json", proposal);
 	custody("apply", change);
 	const reserved = { ...approval, approvals: [item] };
 	const record = JSON.stringify({
@@ -97,6 +109,7 @@ test("approved transition is ordered after reservation, revocation survives rest
 			{ role: "writer", action: "verify", records: { plan: "a".repeat(64) } },
 		],
 		content: {
+			prefixSha256: "5".repeat(64),
 			sha256: "7".repeat(64),
 			scopeSha256: "8".repeat(64),
 			planSha256: "a".repeat(64),
@@ -130,6 +143,27 @@ test("approved transition is ordered after reservation, revocation survives rest
 	const step = "55555555-1111-4111-8111-111111111111";
 	prepare(step, "event", objects[journalName], journal, witnessed, { record });
 	custody("apply", step);
+	assert.throws(() => custody("apply", id));
+	const { sha256, scopeSha256, prefixSha256, planSha256 } = verified.content;
+	const copy = {
+		operation,
+		version,
+		installation: control.installation,
+		subject: control.subjects.writer,
+		witness: { sequence: 3, sha256: pilotDigest(record) },
+		inventory,
+		sha256,
+		scopeSha256,
+		prefixSha256,
+		planSha256,
+	};
+	mount(operation + ".writer.measured.json", copy);
+	mount(operation + ".custodian.measured.json", copy);
+	assert.throws(() => custody("apply", id));
+	mount(operation + ".custodian.measured.json", {
+		...copy,
+		subject: control.subjects.custodian,
+	});
 	custody("apply", id);
 	state.role = "writer";
 	const read = () =>
@@ -192,6 +226,7 @@ test("the protected permission binds only the intent; native after-create audit 
 		"../deploy/ack/pilot-version.ts"
 	);
 	const content = {
+		prefixSha256: "5".repeat(64),
 		installer: control.subjects.writer,
 		scope: { sourceSha: "1".repeat(40) },
 		planSha256: "2".repeat(64),

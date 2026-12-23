@@ -56,12 +56,16 @@ export function pilotScaleSet(runtime:Runtime,operation:string) {
 	};
 }
 
-export function pilotDeclarations(control:Control,runtime:Runtime,operation:string) {
-	const observer = "system:serviceaccount:"+runnerNamespace+":"+runtime.account;
+export function initialAccounts(control:Pick<Control,"subjects">) {
+	const observer = "system:serviceaccount:"+runnerNamespace+":pilot-execution-observer";
 	assert(control.subjects.observer === observer);
-	const account = {apiVersion:"v1",kind:"ServiceAccount",metadata:{name:runtime.account,namespace:runnerNamespace},
+	const account = {apiVersion:"v1",kind:"ServiceAccount",metadata:{name:"pilot-execution-observer",namespace:runnerNamespace},
 		automountServiceAccountToken:false};
-	return {apiVersion:"v1",kind:"List",items:[...controlRoles(control),account,{...account,metadata:{name:"pilot-dispatch-bridge",namespace:runnerNamespace}},pilotScaleSet(runtime,operation)]};
+	return [account,{...account,metadata:{name:"pilot-dispatch-bridge",namespace:runnerNamespace}}];
+}
+
+export function pilotDeclarations(control:Control,runtime:Runtime,operation:string) {
+	return {apiVersion:"v1",kind:"List",items:[...controlRoles(control),...initialAccounts(control),pilotScaleSet(runtime,operation)]};
 }
 
 // Restrict the approver to the one immutable request. Both permissions
@@ -99,7 +103,7 @@ export function approvedCsr(csr:any,grant:PilotGrant,request:{uid:string;resourc
 		message:"Restricted pilot execution",lastUpdateTime:new Date().toISOString()}]}};
 }
 
-export function verifyRunner(template:ReturnType<typeof pilotScaleSet>,scale:any,set:any,runner:any,pod:any,job:any) {
+export function runnerLineage(template:ReturnType<typeof pilotScaleSet>,scale:any,set:any,runner:any,pod:any,job:any) {
 	const owned=(child:any,parent:any)=>{
 		const owners=child.metadata.ownerReferences;
 		assert(owners?.length===1 && owners[0].controller===true && owners[0].uid===parent.metadata.uid &&
@@ -111,13 +115,19 @@ export function verifyRunner(template:ReturnType<typeof pilotScaleSet>,scale:any
 		scale.metadata.annotations[marker]===template.metadata.annotations[marker] && isDeepStrictEqual(scale.spec,template.spec));
 	assert(set.kind==="EphemeralRunnerSet" && runner.kind==="EphemeralRunner" && pod.kind==="Pod");
 	owned(set,scale);owned(runner,set);owned(pod,runner);
+	assert(job.runner_name===runner.metadata.name && String(job.runner_id)===String(runner.status.runnerId) &&
+		job.runner_name===pod.metadata.name);
+	return {runnerId:job.runner_id, runnerName:job.runner_name, podUid:pod.metadata.uid};
+}
+
+export function verifyRunner(template:ReturnType<typeof pilotScaleSet>,scale:any,set:any,runner:any,pod:any,job:any) {
+	const identity=runnerLineage(template,scale,set,runner,pod,job);
 	const spec=pod.spec;
 	const container=spec.containers.find((item:any)=>item.name==="pilot");
 	const status=pod.status.containerStatuses.find((item:any)=>item.name==="pilot");
 	const host=spec.containers.find((item:any)=>item.name==="runner");
 	const expected=template.spec.template.spec;
-	assert(job.runner_name===runner.metadata.name && String(job.runner_id)===String(runner.status.runnerId) &&
-		job.runner_name===pod.metadata.name && spec.serviceAccountName===expected.serviceAccountName &&
+	assert(spec.serviceAccountName===expected.serviceAccountName &&
 		!spec.hostPID && !spec.hostNetwork && !spec.hostIPC && !spec.shareProcessNamespace && spec.automountServiceAccountToken===false &&
 		!spec.initContainers?.length && !spec.ephemeralContainers?.length && spec.containers.length===2 &&
 		pod.status.phase==="Running" && pod.status.containerStatuses.length===2 && status.ready &&
@@ -136,7 +146,7 @@ export function verifyRunner(template:ReturnType<typeof pilotScaleSet>,scale:any
 		isDeepStrictEqual(spec.volumes,expected.volumes));
 	const id=/^[a-z0-9-]+:\/\/([a-f0-9]{64})$/u.exec(status.containerID);
 	assert(id);
-	return {runnerId:job.runner_id,runnerName:job.runner_name,podUid:pod.metadata.uid,containerId:id[1]!,
+	return {...identity,containerId:id[1]!,
 		image:container.image.split("@")[1]};
 }
 
@@ -168,6 +178,10 @@ export function csrAccess(grant:PilotGrant,control:Control) {
 	const requestBinding={apiVersion,kind:"ClusterRoleBinding",metadata:requestRole.metadata,
 		roleRef:{apiGroup:rbac,kind:"ClusterRole",name:requestRole.metadata.name},
 		subjects:[{kind:"ServiceAccount",name:"pilot-execution-observer",namespace:runnerNamespace}]};
+	return [role,requestRole,requestBinding,...approvalRole(control.subjects.installer,name),...csrFence(control)];
+}
+
+export function csrFence(control:Pick<Control,"subjects">) {
 	const api="admissionregistration.k8s.io/v1";
 	const actor=JSON.stringify(control.subjects.observer);
 	const installer=JSON.stringify(control.subjects.installer);
@@ -190,7 +204,7 @@ export function csrAccess(grant:PilotGrant,control:Control) {
 			" && size(object.status.conditions) == 1 && object.status.conditions[0].type == 'Approved'"+
 			" && object.status.conditions[0].status == 'True'))",
 			message:"PILOT_CSR_SCOPE_DENIED"}]}};
-	return [role,requestRole,requestBinding,...approvalRole(control.subjects.installer,name),policy,
+	return [policy,
 		{apiVersion:api,kind:"ValidatingAdmissionPolicyBinding",metadata:policy.metadata,
 			spec:{policyName:policy.metadata.name,paramRef:{name:"pilot-deployment-execution",namespace:pilotNamespace,parameterNotFoundAction:"Deny"},validationActions:["Deny"]}}];
 }

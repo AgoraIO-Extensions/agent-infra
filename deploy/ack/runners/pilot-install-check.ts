@@ -54,7 +54,7 @@ export function capacity(quotas:any,available:any,listenerQuotas?:any) {
 		(i!==j || (r.cpu>=total("cpu") && r.memory>=total("memory") && r.pods>=2))));
 }
 
-export function installationChecks(io:Client,api:Reader,runtime:Runtime) {
+export function installationChecks(io:Client,api:Reader,runtime:Pick<Runtime,"runnerUid">) {
 	const evidence=readPilotAuthority("arc-evidence.json",controlRoot);
 	assert(evidence.clusterUid===io.config.clusterUid && evidence.runnerUid===runtime.runnerUid);
 	checkPilotWindow(evidence.observedAt,evidence.expires);

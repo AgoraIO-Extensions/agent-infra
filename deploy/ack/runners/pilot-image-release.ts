@@ -5,10 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { previewArtifactReader } from "../../release/preview-artifact.ts";
 import { readPilotAuthority, authorityText } from "../pilot-authority.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
-import { resolvePilotRelease } from "../pilot-release.ts";
+import { beforeDispatch } from "./pilot-publication.ts";
 import { pilotDigest, pilotJson, pilotKey, pilotSha256 } from "../pilot-version.ts";
-import { approvalName, controlClient, controlRoot, installation, journalName, requireTool, uuid } from "./pilot-control.ts";
-import { checkedHistory, approvedVersion } from "./pilot-custody.ts";
+import { controlClient, controlRoot, installation, requireTool, uuid } from "./pilot-control.ts";
 import { createOnce, localSource } from "./pilot-registration.ts";
 import { imageByDigest } from "./scale-set-contract.ts";
 import { hash, imagePurpose, platform, program, recipe, sourceId, targetRepository,
@@ -24,7 +23,7 @@ type Plan = {
 	notBefore:number; expires:number; readUntil:number;
 };
 type Build = {artifact:ImageArtifact; planSha256:string; archiveSha256:string};
-type Api = Parameters<typeof resolvePilotRelease>[2];
+type Api = Parameters<typeof beforeDispatch>[1];
 const sha=(value:unknown)=>typeof value==="string" && pilotSha256.test(value);
 const record=(file:string)=>pilotJson(localSource(file).text);
 
@@ -40,10 +39,11 @@ function rootPlan(operation:string,action:Action) {
 	assert(sourceId.test(source.workflowSha) && sourceId.test(source.sourceSha) &&
 		/^v\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?$/u.test(source.tag) && source.tag.length<=115);
 	pilotKey(source.version);
+	assert([source.mirrorRun,source.mirrorAttempt].every(n=>Number.isSafeInteger(n) && n>0));
 	targetRepository(inputs.repository);
 	assert(imageByDigest.test(inputs.base) && !inputs.base.startsWith(inputs.repository+"@") &&
 		[inputs.dockerSha256,inputs.skopeoSha256,inputs.kubectlSha256,inputs.helmSha256,inputs.pnpmSha256,
-			source.sha256,source.releaseSha256,plan.approvalHash,plan.storeSha256].every(sha));
+			source.sha256,source.releaseSha256,source.mirrorSha256,plan.approvalHash,plan.storeSha256].every(sha));
 	for(const value of [inputs.context,inputs.builder])
 		assert(typeof value==="string" && /^[a-z0-9][a-z0-9-]{0,62}$/u.test(value) && value!=="default");
 	const dir=physicalDirectory(inputs.directory);
@@ -64,25 +64,11 @@ function rootPlan(operation:string,action:Action) {
 function release(plan:Plan,api:Api) {
 	const {source}=plan;
 	const io=controlClient("writer");
-	io.isolation();
-	const branch=api.json("branches/main");
-	assert(branch.name==="main" && branch.protected===true && sourceId.test(branch.commit.sha));
-	assert(["identical","ahead"].includes(api.json("compare/"+source.workflowSha+"..."+branch.commit.sha).status));
-	const publication=resolvePilotRelease(source.tag,source.workflowSha,api);
-	assert(publication.source.sha===source.sourceSha && hash(publication)===source.releaseSha256);
-	const selected=api.json("contents/deploy/ack/pilot-selection.json?ref="+source.sourceSha);
-	const expected=JSON.stringify({version:source.version,sha256:source.sha256});
-	const bytes=Buffer.from(selected.content,"base64");
-	assert(selected.type==="file" && selected.encoding==="base64" && selected.path==="deploy/ack/pilot-selection.json" &&
-		selected.size===bytes.length && bytes.toString().replace(/\n$/u,"")===expected);
-	const version=approvedVersion(io.read(approvalName),source.original);
-	const item=checkedHistory(io.read(journalName)).versions.get(source.version);
-	assert(item?.state==="confirmed" && item.operation===source.original && item.uid &&
-		hash(version)===plan.approvalHash && version.state==="approved" && version.version===source.version &&
-		version.content?.sha256===source.sha256 && version.content.installer===plan.writer);
-	checkPilotWindow(version.notBefore,version.expires);
-	const scope=version.content.scope;
-	if("sourceSha" in scope)assert(scope.sourceSha===source.sourceSha);
+	const proof=beforeDispatch(io,api);
+	assert(proof.original===source.original && proof.workflowSha===source.workflowSha && proof.tag===source.tag &&
+		proof.sourceSha===source.sourceSha && proof.releaseSha256===source.releaseSha256 &&
+		proof.mirrorRun===source.mirrorRun && proof.mirrorAttempt===source.mirrorAttempt && proof.mirrorSha256===source.mirrorSha256 &&
+		proof.approvalHash===plan.approvalHash && proof.selection.version===source.version && proof.selection.sha256===source.sha256);
 }
 
 function expectedImage(plan:Plan,pinned=checkPublicSources(plan.inputs,plan.source)) {

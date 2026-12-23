@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { initialPin, validDigest } from "./pilot-origin.ts";
 import { readPilotAuthority } from "../pilot-authority.ts";
 import { pilotDigest, pilotJson, pilotNamespace, pilotOidcUser } from "../pilot-version.ts";
 
@@ -19,6 +20,7 @@ export type Control = {
 	clusterUid: string; namespaceUid: string; installation: string;
 	server: string; caSha256: string; kubectlSha256: string;
 	approvalUid: string; journalUid: string;
+	initialTip: {sequence:number;sha256:string;originSha256:string};
 	subjects: Record<ControlRole, string>;
 	groups: Record<ControlRole, string[]>;
 };
@@ -28,7 +30,18 @@ export const atom = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 
 export function installation() {
 	const control: Control = readPilotAuthority("control.json", controlRoot);
+	validatePrincipals(control);
 	const ids = [control.clusterUid, control.namespaceUid, control.approvalUid, control.journalUid];
+	assert(ids.every(value => typeof value === "string" && atom.test(value)) && new Set(ids).size === ids.length);
+	return control;
+}
+
+export function validatePrincipals(control: Omit<Control,"approvalUid"|"journalUid">) {
+	const ids = [control.clusterUid, control.namespaceUid];
+	const {sequence,sha256,originSha256}=control.initialTip;
+	assert(Number.isSafeInteger(sequence) && (sequence===0 || sequence>=2) && validDigest(sha256) &&
+		validDigest(originSha256) && (sequence!==0 || sha256===originSha256) &&
+		isDeepStrictEqual(control.initialTip,{sequence,sha256,originSha256}));
 	assert(ids.every(value => typeof value === "string" && atom.test(value)) &&
 		new Set(ids).size === ids.length && atom.test(control.installation));
 	const subjects = roles.map(role => control.subjects[role]);
@@ -51,10 +64,13 @@ export function requireTool(tool: string, sha256: string) {
 	return path;
 }
 
-export function controlClient(expected?: ControlRole) {
+// The original manager needs the same pinned native client before object
+// UIDs exist. The only two sources are fixed protected files.
+function pinnedClient<T extends Omit<Control,"approvalUid"|"journalUid">>(load:()=>T) {
 	assert(!process.env.NODE_OPTIONS && !process.env.NODE_PATH && !process.env.LD_PRELOAD &&
 		!process.execArgv.some(value => /^--(?:experimental-)?(?:loader|import|require|eval|inspect|inspect-brk)(?:=|$)|^-[re]/u.test(value)));
-	const config = installation();
+	const config = load();
+	validatePrincipals(config);
 	const client = readPilotAuthority("client.json", controlRoot);
 	const target = client.clusters?.[0]?.cluster;
 	const auth = client.users?.[0]?.user;
@@ -71,7 +87,7 @@ export function controlClient(expected?: ControlRole) {
 	}) && auth.tokenFile);
 	const binary = requireTool("kubectl", config.kubectlSha256);
 	const call = (args: string[], input?: string) => {
-		assert(isDeepStrictEqual(config, installation()) && isDeepStrictEqual(client, readPilotAuthority("client.json",controlRoot)));
+		assert(isDeepStrictEqual(config, load()) && isDeepStrictEqual(client, readPilotAuthority("client.json",controlRoot)));
 		return execFileSync(binary, ["--kubeconfig", join(controlRoot, "client.json"), "--request-timeout=15s", ...args], {
 			cwd: "/", env: { HOME: "/nonexistent", KUBECTL_KUBERC: "false" },
 			encoding: "utf8", stdio: ["pipe","pipe","pipe"], input, timeout: 20_000, maxBuffer: 4*1024*1024,
@@ -81,10 +97,8 @@ export function controlClient(expected?: ControlRole) {
 		["get", resource, name, ...(namespace ? ["-n",namespace] : []), "-o","json"]));
 	const identity = pilotJson(call(["auth","whoami","-o","json"]));
 	const user = identity.status?.userInfo;
-	const role = roles.find(key => config.subjects[key] === user?.username);
-	assert(identity.kind === "SelfSubjectReview" && identity.apiVersion === "authentication.k8s.io/v1" && role &&
-		(!expected || role === expected) && isDeepStrictEqual(user.groups,config.groups[role]));
-	assert(role === "observer" || tokenFile !== "/run/pilot-observation/token");
+	assert(identity.kind === "SelfSubjectReview" && identity.apiVersion === "authentication.k8s.io/v1" &&
+		typeof user?.username==="string" && Array.isArray(user.groups));
 	for (const [ns,uid] of [["kube-system",config.clusterUid],[pilotNamespace,config.namespaceUid]]) {
 		const meta = get("namespace",ns!).metadata;
 		assert(meta.name === ns && meta.uid === uid && !meta.deletionTimestamp);
@@ -100,6 +114,20 @@ export function controlClient(expected?: ControlRole) {
 			result.status?.allowed === allowed && !result.status.evaluationError && result.status.conditionalDecision === undefined &&
 			(!allowed || !result.status.denied));
 	};
+	return {config,user,tokenFile,call,get,review};
+}
+
+export function initialClient() {
+	const io=pinnedClient<Omit<Control,"approvalUid"|"journalUid">>(()=>readPilotAuthority("initial.json",controlRoot).control);
+	assert(io.tokenFile===join(controlRoot,"token"));
+	return io;
+}
+
+export function controlClient(expected?: ControlRole) {
+	const {config,user,tokenFile,call,get,review}=pinnedClient(installation);
+	const role = roles.find(key => config.subjects[key] === user.username);
+	assert(role && (!expected || role === expected) && isDeepStrictEqual(user.groups,config.groups[role]));
+	assert(role === "observer" || tokenFile !== "/run/pilot-observation/token");
 	const isolation = () => {
 		for (const name of controlNames) {
 			review("get","secrets",true,name,pilotNamespace);
@@ -132,12 +160,15 @@ export function controlClient(expected?: ControlRole) {
 		const value = pilotJson(new TextDecoder("utf-8",{fatal:true}).decode(raw));
 		assert(value.installation === config.installation && value.clusterUid === config.clusterUid &&
 			value.namespaceUid === config.namespaceUid && value.custodian === config.subjects.custodian);
+		if(name===journalName) {
+			assert(Array.isArray(value.events) && isDeepStrictEqual(initialPin(value),config.initialTip));
+		}
 		return {object, value};
 	}
 	return {config,role,read,call,get,review,isolation};
 }
 
-export function controlRoles(config: Control) {
+export function controlRoles(config: Pick<Control,"subjects">) {
 	const apiGroup = "rbac.authorization.k8s.io";
 	return roles.flatMap(role => {
 		const name = "pilot-control-" + role;

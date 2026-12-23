@@ -9,6 +9,32 @@
 node --test tests/ack-pilot-version.test.mjs tests/ack-pilot-registration.test.mjs
 ```
 
+## 选版前独立复算
+
+仅在[首装和预留](PILOT-CUSTODY.md)已完成、原维护者的登记和独立见证一致后使用。
+此步骤核原生当前许可，需要受控客户端。原配置独评方和原维护者各自在其受信边界下从同一固定提交独立读取，
+不要求应用提交、应用选版、预期 H/D、整包文件或已有写权。
+
+受保护 control 根下的原操作 UUID 加 .inventory.json 提供 root、directory 和 plan。
+root 指向各自已核的固定部署根。directory 为各自独占的仓库外 0700 目录。
+plan 只含 binding、installer、operation、helmMain、capacityBytes、files、aliasTargets、references、
+namespaceUid、notBefore、expires，按此顺序和下文编码的 binding 顺序，紧凑 JSON UTF-8，无末尾换行。
+预留权限 inventory 为该 plan 的 SHA-256。两方须先独立核定私有路径和用途，不能从待核整包生成预期清单。
+
+```sh
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-measure.ts "$operation"
+```
+
+[复算程序](pilot-measure.ts)按冻结文法从固定 Git 对象展开，只在内存中编码并核真实用途和容量。
+分别排他生成原操作 UUID 加 .writer.measured.json 和 .custodian.measured.json，权限 0600。
+成功仅报 PILOT_MEASURED_NO_AUTHORIZATION。失败报 PILOT_MEASUREMENT_UNCONFIRMED，退出 1。
+输出只在各自的受控通道交接，含主体、版号、原操作、安装、最新见证、inventory、H、D、
+配置中目标镜像前缀 UTF-8 摘要和完整计划摘要。完整计划按上述 plan 原序末尾追加 sha256 和 scopeSha256。
+两份输出须由各自的独立保管途径装入批准端的受保护 control 根，不接受同一写者自备两份文件。
+只在双方核齐后提交受保护主线选版文件。确认应用与 main 原生提交后再绑定独立许可，复算本身不产生发布授权。
+
+## 选版后核验
+
 [离线核验入口](pilot-version-check.ts) 的静态核验使用以下定位信息。
 
 - DEPLOYMENT_ROOT 是选定的私有部署根，AGENT_INFRA_SOURCE_WORKTREE 是已核准的公开应用检出。
@@ -69,9 +95,11 @@ node deploy/ack/runners/pilot-registration.ts reserve
 node deploy/ack/runners/pilot-registration.ts status
 ```
 
-只有权限方证明从未有历史时才允许零序号和 64 个零。现有记录由原权限方先完整回溯，
-把历史操作、已用号及所有永久作废号整理成 legacy.json 的事件数组，独立计算迁入后的见证。
-仅空目录可用同一入口的 migrate 一次性迁入，原留痕此后只读。记录不完整、并发冲突或迁移中断只对账。
+首号在启用登记机制前已永久禁用，禁止补造操作号或登记作废事件。
+按[受保护起点](PILOT-CUSTODY.md)核实实际历史。只有原件明确证实无登记、无未决，且独立见证的
+零序号对应非零起点摘要时，才跳过迁入并以该摘要为首笔真实登记的前驱。全零值、空目录和缺证均不成立。
+有真实链时保留原序号、原操作及摘要。仅空目录可按原 legacy.json 事件数组执行一次 migrate。
+已有记录只比对，断档、并发、回退或迁入中断只查原操作。
 同一入口的 void 只允许已登记且未产生提交意图的原操作，作废后不可复用。
 产生提交意图后先等独立见证。[提交入口](PILOT-INPUT.md)只对匹配的新协议意图排他占用一次尝试，
 尝试记录不可随本机快照恢复或清除。旧意图、是否发送不明、原记录缺损时只核原操作。

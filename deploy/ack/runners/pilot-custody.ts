@@ -7,6 +7,7 @@ import { checkPilotWindow, type WitnessLocation, type WitnessOwner } from "../pi
 import { pilotDigest, pilotJson, pilotKey, pilotSha256 } from "../pilot-version.ts";
 import { approvalName, controlClient, controlRoot, journalName, roles, uuid, type ControlRole } from "./pilot-control.ts";
 import { creationIntent, originalCreation } from "./pilot-creation.ts";
+import { checkUnregistered, originOf } from "./pilot-origin.ts";
 import { applyPilotEvent, createOnce, localSource, type State } from "./pilot-registration.ts";
 
 type Client = ReturnType<typeof controlClient>;
@@ -15,7 +16,7 @@ export type Permission = { action: string; role: ControlRole; records: Record<st
 export type Approval = {
 	operation: string; version: string; state: "reserved" | "approved" | "revoked" | "superseded";
 	notBefore: number; expires: number; permissions: Permission[];
-	content?: { sha256: string; scopeSha256: string; planSha256: string; installer: string;
+	content?: { prefixSha256: string; sha256: string; scopeSha256: string; planSha256: string; installer: string;
 		scope: {sourceSha:string} | {repository:string;ref:string;version:string} };
 };
 
@@ -32,7 +33,7 @@ export function checkApproval(item: Approval) {
 		if (["submitted","requireTip","observed","confirmed"].includes(rule.action))
 			assert(rule.role === "writer" && pilotSha256.test(rule.records.intent!) &&
 				isDeepStrictEqual(rule.records,{intent:rule.records.intent}));
-		if (item.state === "reserved") assert(["status","reserved","void","migrate"].includes(rule.action));
+		if (item.state === "reserved") assert(["status","reserved","void","migrate","calculate"].includes(rule.action));
 		if (["revoked","superseded"].includes(item.state))
 			assert(["status","requireOriginal","pilot-status","pilot-revoked","lease-reconcile","lease-withdraw"].includes(rule.action));
 		assert(rule.records && Object.values(rule.records).every(value => typeof value === "string" && value.length <= 256));
@@ -40,13 +41,32 @@ export function checkApproval(item: Approval) {
 	if (item.state === "reserved") assert(!item.content);
 	else {
 		const content = item.content;
-		assert(content && [content.sha256,content.scopeSha256,content.planSha256].every(value =>
+		assert(content && [content.sha256,content.scopeSha256,content.planSha256,content.prefixSha256].every(value =>
 			typeof value === "string" && pilotSha256.test(value)));
 		const scope = content.scope;
 		assert(("sourceSha" in scope && typeof scope.sourceSha === "string" && /^[a-f0-9]{40}$/u.test(scope.sourceSha) &&
 			isDeepStrictEqual(scope,{sourceSha:scope.sourceSha})) || isDeepStrictEqual(scope,{
 			repository:"AgoraIO-Extensions/agent-infra",ref:"refs/heads/main",version:item.version,
 		}));
+	}
+}
+
+// These two outputs must be delivered by their respective original
+// custodians into separate, non-substitutable protected locations.
+function compareCalculations(io:Client,reservation:Approval,item:Approval,witness:WitnessLocation["tip"]) {
+	const {operation,version,content} = item;
+	assert(content);
+	const {sha256,scopeSha256,prefixSha256,planSha256} = content;
+	const {installation,subjects} = io.config;
+	const inventory = reservation.permissions.filter(rule => rule.action === "calculate");
+	assert(inventory.length === 2 && inventory[0]!.records.inventory === inventory[1]!.records.inventory &&
+		pilotSha256.test(inventory[0]!.records.inventory!));
+	for (const role of ["custodian","writer"] as const) {
+		const rule = inventory.find(row => row.role === role);
+		assert(rule);
+		const proof = readPilotAuthority(operation+"."+role+".measured.json",controlRoot);
+		assert(isDeepStrictEqual(proof,{operation,version,installation,subject:subjects[role],witness,
+			inventory:rule.records.inventory,sha256,scopeSha256,prefixSha256,planSha256}));
 	}
 }
 
@@ -63,11 +83,13 @@ export function checkedHistory(snapshot: Snapshot) {
 	const {object,value} = snapshot;
 	const versions = new Map<string, State>();
 	const operations = new Map<string,string>();
-	let sha256 = "0".repeat(64);
-	assert(Array.isArray(value.events) && value.events.length && value.events.length === value.sequence);
+	assert(Array.isArray(value.events) && value.events.length === value.sequence);
+	const {origin,seed} = originOf(value);
+	let sha256 = seed;
 	for (const [i,text] of value.events.entries()) {
 		const {sequence,sha256: previous,event} = pilotJson(text);
 		assert(sequence === i+1 && previous === sha256 && JSON.stringify({sequence,sha256,event}) === text);
+		checkUnregistered(origin,event.version);
 		applyPilotEvent(versions,operations,event);
 		sha256 = pilotDigest(text);
 	}
@@ -75,7 +97,7 @@ export function checkedHistory(snapshot: Snapshot) {
 	const tip = { sequence: value.sequence, sha256 };
 	const location: WitnessLocation = {name:journalName,uid:object.metadata.uid,resourceVersion:object.metadata.resourceVersion,
 		owner:value.custodian,tip};
-	return {location, versions, operations};
+	return {location, versions, operations, origin, seed};
 }
 
 export function approvedVersion(snapshot: Snapshot, operation: string): Approval {
@@ -136,6 +158,7 @@ export function custody(action: "check" | "apply" | "reconcile", change: string)
 	const history = checkedHistory(io.read(journalName));
 	if (proposal.kind === "event") {
 		const { sequence, sha256, event } = pilotJson(proposal.record);
+		checkUnregistered(history.origin,event.version);
 		const approval = approvedVersion(io.read(approvalName),event.operation);
 		checkPilotWindow(approval.notBefore,approval.expires);
 		assert(approval.version === event.version && proposal.operation === event.operation &&
@@ -159,6 +182,7 @@ export function custody(action: "check" | "apply" | "reconcile", change: string)
 		checkedHistory({object:snapshot.object,value:next});
 	} else {
 		const item: Approval = proposal.approval;
+		checkUnregistered(history.origin,item.version);
 		checkApproval(item);
 		assert(proposal.operation === item.operation && item.operation !== change &&
 			(!item.content || item.content.installer === io.config.subjects.writer));
@@ -169,7 +193,10 @@ export function custody(action: "check" | "apply" | "reconcile", change: string)
 			next.approvals.push(item);
 		} else {
 			assert(old && old.version === item.version && state?.operation === item.operation);
-			if (proposal.kind === "approve") assert(state.state === "reserved" && old.state === "reserved" && item.state === "approved");
+			if (proposal.kind === "approve") {
+				assert(state.state === "reserved" && old.state === "reserved" && item.state === "approved");
+				compareCalculations(io,old,item,history.location.tip);
+			}
 			else assert(["revoke","supersede"].includes(proposal.kind) && old.state === "approved" &&
 				item.state === (proposal.kind === "revoke" ? "revoked" : "superseded") && isDeepStrictEqual(old.content,item.content));
 			next.approvals[next.approvals.indexOf(old)] = item;

@@ -59,7 +59,9 @@ export async function advancePilotWitness(mode: "advance" | "reconcile", origina
 		assert(previous.length === expected.tip.sequence &&
 			[expected.name, expected.uid, expected.resourceVersion, expected.owner].every(v => typeof v === "string" && v) &&
 			pilotSha256.test(expected.tip.sha256));
-		let head = "0".repeat(64);
+		// The authority already checked the full prefix against its fixed origin.
+		let head = previous.length ? pilotJson(previous[0]!).sha256 : expected.tip.sha256;
+		assert(typeof head==="string" && pilotSha256.test(head) && (previous.length || head!=="0".repeat(64)));
 		const versions = new Map();
 		const operations = new Map();
 		for (const [index,text] of [...previous, record].entries()) {
