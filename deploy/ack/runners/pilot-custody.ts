@@ -7,6 +7,7 @@ import { checkPilotWindow, type WitnessLocation, type WitnessOwner } from "../pi
 import { pilotDigest, pilotJson, pilotKey, pilotSha256 } from "../pilot-version.ts";
 import { approvalName, controlClient, controlRoot, journalName, roles, uuid, type ControlRole } from "./pilot-control.ts";
 import { creationIntent, originalCreation } from "./pilot-creation.ts";
+import { checkUnregistered, originOf } from "./pilot-origin.ts";
 import { applyPilotEvent, createOnce, localSource, type State } from "./pilot-registration.ts";
 
 type Client = ReturnType<typeof controlClient>;
@@ -82,11 +83,13 @@ export function checkedHistory(snapshot: Snapshot) {
 	const {object,value} = snapshot;
 	const versions = new Map<string, State>();
 	const operations = new Map<string,string>();
-	let sha256 = "0".repeat(64);
-	assert(Array.isArray(value.events) && value.events.length && value.events.length === value.sequence);
+	assert(Array.isArray(value.events) && value.events.length === value.sequence);
+	const {origin,seed} = originOf(value);
+	let sha256 = seed;
 	for (const [i,text] of value.events.entries()) {
 		const {sequence,sha256: previous,event} = pilotJson(text);
 		assert(sequence === i+1 && previous === sha256 && JSON.stringify({sequence,sha256,event}) === text);
+		checkUnregistered(origin,event.version);
 		applyPilotEvent(versions,operations,event);
 		sha256 = pilotDigest(text);
 	}
@@ -94,7 +97,7 @@ export function checkedHistory(snapshot: Snapshot) {
 	const tip = { sequence: value.sequence, sha256 };
 	const location: WitnessLocation = {name:journalName,uid:object.metadata.uid,resourceVersion:object.metadata.resourceVersion,
 		owner:value.custodian,tip};
-	return {location, versions, operations};
+	return {location, versions, operations, origin, seed};
 }
 
 export function approvedVersion(snapshot: Snapshot, operation: string): Approval {
@@ -155,6 +158,7 @@ export function custody(action: "check" | "apply" | "reconcile", change: string)
 	const history = checkedHistory(io.read(journalName));
 	if (proposal.kind === "event") {
 		const { sequence, sha256, event } = pilotJson(proposal.record);
+		checkUnregistered(history.origin,event.version);
 		const approval = approvedVersion(io.read(approvalName),event.operation);
 		checkPilotWindow(approval.notBefore,approval.expires);
 		assert(approval.version === event.version && proposal.operation === event.operation &&
@@ -178,6 +182,7 @@ export function custody(action: "check" | "apply" | "reconcile", change: string)
 		checkedHistory({object:snapshot.object,value:next});
 	} else {
 		const item: Approval = proposal.approval;
+		checkUnregistered(history.origin,item.version);
 		checkApproval(item);
 		assert(proposal.operation === item.operation && item.operation !== change &&
 			(!item.content || item.content.installer === io.config.subjects.writer));

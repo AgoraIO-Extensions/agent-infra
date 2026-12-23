@@ -40,7 +40,7 @@ const quotas = { kind: "ResourceQuotaList", items: [] };
 const available = { slots: [{ cpu: "3250m", memory: "6400Mi", pods: "2" }] };
 
 function simulation(t, projection = false) {
-	const { state, objects, control, approval, journal } = fixture(t);
+	const { state, objects, control, approval, journal, boundary } = fixture(t);
 	state.role = "installer";
 	let jobName = "agent-infra-pilot-x-runner-123";
 	const source = "1".repeat(40);
@@ -142,7 +142,8 @@ function simulation(t, projection = false) {
 		journal.sha256 = pilotDigest(text);
 	}
 	objects[journalName].data.record = encode(journal);
-	const existing = "99999999-1111-4111-8111-111111111111";
+	const initial = { control };
+	mount("initial.json", initial);
 	let lease = {
 		apiVersion: sessionApi,
 		kind: "Lease",
@@ -152,8 +153,9 @@ function simulation(t, projection = false) {
 			uid: request.leaseUid,
 			resourceVersion: "10",
 			annotations: {
+				"agent-infra.agora.io/pilot-initial": hash(initial),
 				[sessionKey]: JSON.stringify({
-					operation: existing,
+					cutoverSha256: hash(boundary.scope),
 					installation: "install",
 					issuer: "executor",
 					state: "clean",
@@ -161,15 +163,17 @@ function simulation(t, projection = false) {
 				}),
 			},
 		},
-		spec: { holderIdentity: existing },
+		spec: {},
 	};
 	const current = () => JSON.parse(lease.metadata.annotations[sessionKey]);
 	const publication = pilotPublication(source, head, tag);
 	const { api: published } = publication;
-	const checkpoint = () =>
+	const checkpoint = () => {
+		boundary.refresh();
 		mount("execution-clean.json", {
 			installation: control.installation,
 			issuer: control.subjects.installer,
+			cutoverSha256: hash(boundary.scope),
 			operation: current().operation,
 			uid: lease.metadata.uid,
 			resourceVersion: lease.metadata.resourceVersion,
@@ -177,6 +181,7 @@ function simulation(t, projection = false) {
 			expires: Date.now() + 60000,
 			previousSha256: hash(current().previous),
 		});
+	};
 	checkpoint();
 	mount("capacity.json", {
 		runtime: { runnerUid: runtime.runnerUid },
@@ -246,6 +251,19 @@ function simulation(t, projection = false) {
 	const api = {
 		read: published.read,
 		json(path) {
+			if (
+				path.startsWith("actions/workflows/deploy-pilot") ||
+				path.startsWith("actions/runs/81/") ||
+				path.startsWith("actions/runs/83/") ||
+				(request.run === "102" && path.startsWith("actions/runs/101/"))
+			) {
+				const queued =
+					status.dispatched &&
+					!current().previous.some((r) => r.run === request.run)
+						? request
+						: undefined;
+				return boundary.api(path, current().previous, queued);
+			}
 			if (path === "branches/main")
 				return {
 					name: "main",
@@ -272,6 +290,7 @@ function simulation(t, projection = false) {
 			if (path === `actions/runs/${request.run}/attempts/${request.attempt}`)
 				return {
 					id: Number(request.run),
+					workflow_id: 18,
 					run_attempt: Number(request.attempt),
 					head_sha: head,
 					head_branch: "main",
@@ -295,8 +314,8 @@ function simulation(t, projection = false) {
 									...job,
 									status: "completed",
 									conclusion: "cancelled",
-									runner_id: 52,
-									runner_name: jobName,
+									runner_id: status.blocked === "unassigned" ? null : 52,
+									runner_name: status.blocked === "unassigned" ? null : jobName,
 								}
 							: status.queued
 								? { ...job, status: "queued" }
@@ -361,6 +380,8 @@ function simulation(t, projection = false) {
 	};
 	state.override = (cmd, resource, key, _args, input) => {
 		const kind = cmd === "get" ? resource.toLowerCase() : resource;
+		if (cmd === "get" && kind === "namespace" && key === "agent-infra")
+			return boundary.target;
 		if (cmd === "get" && kind === "namespace" && key === runnerNamespace)
 			return { metadata: { name: key, uid: runtime.runnerUid } };
 		if (cmd === "get" && kind === "lease") {
@@ -503,7 +524,7 @@ function simulation(t, projection = false) {
 			cmd === "get" &&
 			["pod", "ephemeralrunner", "ephemeralrunnerset"].includes(kind)
 		) {
-			if (!scale) return "";
+			if (!scale || status.blocked === "vanished") return "";
 			const set = instance("EphemeralRunnerSet", "set", scale);
 			const runner = {
 				...instance("EphemeralRunner", jobName, set),
@@ -680,7 +701,11 @@ function simulation(t, projection = false) {
 				};
 		}
 	};
-	const run = (action) => pilotExecutor(action, request, api);
+	const run = (action) => {
+		if (["start", "inspect", "check"].includes(action))
+			status.dispatched = true;
+		return pilotExecutor(action, request, api);
+	};
 	return {
 		state,
 		run,
@@ -1417,3 +1442,17 @@ test("queued inspect and running issue each read actual Mirror again and reject 
 	run("issue");
 	assert.equal(status.writes.filter((w) => w === "approve").length, 1);
 });
+
+for (const stage of ["unassigned", "vanished"]) {
+	test(`pre-grant cancellation with ${stage} unit and no saved identity stays pending, never reports clean`, (t) => {
+		const { run, status, current } = simulation(t);
+		run("start");
+		status.finished = true;
+		status.blocked = stage;
+		const writes = status.writes.length;
+		for (const action of ["reconcile", "abort", "finish", "start"])
+			assert.throws(() => run(action));
+		assert.equal(current().state, "started");
+		assert.equal(status.writes.length, writes);
+	});
+}

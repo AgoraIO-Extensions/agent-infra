@@ -8,7 +8,7 @@
 [受控客户端](pilot-control.ts) 从系统管理的 /etc/agent-infra/pilot-control 读取 control.json、client.json。
 目录及祖先均由系统控制，拒绝链接和执行者可替换的原件。前者固定 API 地址、CA 和工具摘要、集群和材料空间 UID、
 安装标识、两份记录的 UID、初装时独立核实的 initialTip 和四种用途的独立登录及完整组。
-initialTip 含初始 sequence 和 sha256，原生查询同时校验此历史前缀，不能用一条另起的新链覆盖作废号。后者为唯一 control 上下文，使用同目录的受限 tokenFile。
+initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校验此历史前缀，不能用一条另起的新链覆盖作废号。后者为唯一 control 上下文，使用同目录的受限 tokenFile。
 不接受命令行指定的配置、普通作业环境、动态认证插件、共享管理员或本机历史副本。每次核实登录、组和集群，按实际身份查权。
 
 | 用途 | 权限边界 |
@@ -26,45 +26,120 @@ initialTip 含初始 sequence 和 sha256，原生查询同时校验此历史前�
 
 ## 首次装配
 
-[首次装配工具](pilot-initial.ts)与按次 render 分开。先由原权限管理者核定受控目录中的三份外部原件，
-再在已受审的只读软件检出中执行。以下命令只说明获准后的步骤。开发、独评与普通 Runner 不操作现场。
+在受保护的受审检出内以非 root 的原受限身份运行。每端只装配自己现有的控制客户端。
+初装不能调用依赖实际对象 UID 的按次 render。以下命令只说明获准后的步骤，开发和独评仅在隔离环境使用合成材料。
 
-- initial.json 由原权限管理者保管，含不带 approvalUid 和 journalUid 的 control、directory、notBefore、
-  expires、firstVoid、sequence、sha256、historySha256、cleanupSha256。control.initialTip 必须匹配 sequence 和 sha256。firstVoid 指向首个永久作废的
-  version 和 operation。sequence 与 sha256 锚定已经独立核过的最后一项。后两个整体摘要分别覆盖下列原件
-  保持字段顺序的紧凑 JSON UTF-8 字节，事先从各自的保管途径核准，不能从候选文件一起认领。
-- initial-history.json 由配置独评方按既有完整记录给出，结构与下述见证原件一致。
-  保留首号作废及历次确认、作废事件。缺历史、断档、未决事件或两份历史不能独立于写者及其恢复副本时停下。
-- initial-cleanup.json 由原安装方根据原生运行、注册、绑定和清理记录给出，含 installation、namespaceUid、
-  clusterUid、issuer、operation、previous、observedAt、expires。operation 是清理核对原号。
-  仅在确证本试点从无运行、授权、迟到写或待清资源时允许首次空 previous。既有安装不得走初始化覆盖。
-  两份原件均只传达原权限方已核的事实，不能据此推断实际身份隔离。
+### 独立核清起点
+
+1. 原配置独评方在私有边界按原记录固定 initial-bar.json，只含 version、checkSha256、reviewSha256、
+   decisionSha256。分别指真实候选、查重记录、阻断记录和永久禁用决定。此号未经登记，未产生原操作，
+   不生成 reserved 或 void，不写入业务事件，不占序号。不能把未知结果归入这个类别。
+2. 独立核全目标安装的既有事件和未决写入。initial-history.json 保存 installation、namespaceUid、
+   clusterUid、custodian、origin、events、sequence、sha256。[起点](pilot-origin.ts) origin 重复前四项，
+   另含 count、head、unresolved、inventorySha256、cutoverSha256、barredSha256 和上述三份依据的摘要。
+   inventorySha256 指向独立全量清点原件，cutoverSha256 固定下述交接记录。barredSha256 覆盖版本原串 UTF-8。
+   unresolved 必须有完整证据支持的空数组。仅当确无既有登记时 count 为 0、head 为 null、events 为空，
+   sequence 为 0，sha256 为 origin 的非零整体摘要。首笔真实登记沿用该摘要作为前驱。
+   有原登记时按原序保留所有记录及其原始摘要，count 和 head 对齐原末项。不能截断、重排或补造缺失流水。
+3. 原安装方按下节核旧共用池。原管理者从分别保管的原件交叉核准 initial.json，包括 control、operator、
+   change、runnerUid、directory、notBefore、expires、historySha256、cleanupSha256。
+   change 为此次初装变更的唯一原号，与禁号及部署尝试无关。operator 仅固定既有受控管理主体的 username 和 groups，
+   不得兼任运行角色、写者或配置保管者。control 无尚未产生的 approvalUid 和 journalUid。
+   initialTip 固定 sequence、sha256、originSha256。末项是 origin 的独立整体摘要，非空历史也须固定它。
+   两份原件摘要分别覆盖 initial-history.json 和 initial-cleanup.json。整体摘要沿原字段顺序取紧凑 JSON UTF-8。
+   不能用同目录自填值、同备份的旧副本或单个操作者的自述代替独立原件。
+
+### 共用池和专用执行分别核销
+
+[旧池查验](pilot-cutover.ts)用原安装方的 initial-cleanup.json 绑定目标 installation、clusterUid、
+材料 namespaceUid、业务 businessUid、issuer、workflowId、完整 attempts、交接时刻 through、inventorySha256、
+以及真实专用执行 previous。逐次从原始记录区分旧任务的目标、注册、绑定、授权终态和清理。无法归属的记录不忽略。
+
+- attempts 按实际次序列出每个原生 run 和 attempt、job、head、runnerId、started、ended、conclusion、
+  before 和 after 的原 Helm revision、outcome、settledAt、receiptSha256。
+  access 保存原池、安装及业务空间、注册、绑定和清理回执的独立摘要。只有确证未领取专用授权、
+  无在途请求、无待清项，才能写 dedicated 为 not-issued，inFlight 和 pending 均为空。
+  检出失败、Git 失败、超时或未进入 Helm 均不足以推导这些结论。
+- cutover-current.json 交叉核 scopeSha256、clusterUid、businessUid、installation、authorityClosedAt、
+  observedThrough、observedAt、expires、revisionNow、comparisonSha256 和 unsettled。原权限方先核原授权
+  确已结束或收回，实际部署、注册、绑定、对象和迟到写均已对账。缺证、错目标、存在未决项或观测已过期即停。
+- previous 只保留同一安装的专用使用号和真实的撤除记录。旧池运行不补写专用 Pod、Lease 或撤权。
+  已有专用执行时只核原租约及其末项，不再首装。已证专用使用为零时，初始 Lease 不设置 holderIdentity、
+  不填 operation，保留 cutoverSha256。不能从空列表推断从未部署。
+
+原安装方先核原生工作流、完整派发和全部尝试、实际目标及每次终态。成功只报 PILOT_SHARED_POOL_SETTLED。
+首次启动及后续按次检查仍须重新读取，不能以首次核销替代当前证据。
+
+```sh
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial-install.ts pool
+```
+
+### 按原名逐件限创
+
+[离线准备](pilot-initial.ts)仅在既有受控 0700 目录排他写 0600 的 pilot-initial.json。成功报
+PILOT_INITIAL_PROPOSAL_ONLY。它不创建身份或授予权限。保管和审批入口不接收普通调用方的路径、对象和登录参数。
 
 ```sh
 /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial.ts prepare
 ```
 
-该动作不需要集群登录，只在独占 0700 目录排他产生 0600 的 pilot-initial.json，报 PILOT_INITIAL_PROPOSAL_ONLY。
-原管理者先审查具名角色、局部账号、CSR 准入、两个记录及首次 Lease。此提案既不包含登录凭据，也不申请或授予权限。
-原管理者沿现有受控安装边界分步核实原件和真实主体，先确保控制记录与准入受保护再开放对应受限角色。
-不能用自授、管理员兜底、整体 apply、覆盖旧记录或重装恢复。只要不能独立保管、需要额外权限或有中断，
-就停止相应步骤，按原名核对每一项。由原方从实际创建回执另行固定两个记录的 UID 和执行 Lease 的 UID、资源版本。
+原权限管理者使用[逐件受控入口](pilot-initial-install.ts)复核同一提案、原生主体、组、目标和有效窗口。
+先核独占变更窗口与原管理端确有的限创能力。绝不整包 apply、不向运行角色授权创建、不借管理员兜底。
+既有受限管理途径须能拒绝未准名称。尤其原生准入不能保护自身的创建，程序对准入对象做获准名与
+越界名的服务端 dry-run 对照，不能证明外层限制时停在首件前。[具名保护](pilot-initial-policy.ts)
+仅限本试点。须另核其对原管理主体的限制不影响其他职责；有冲突即停。命名空间内的对象还须实测
+错误标记被指定保护拒绝。RBAC 集合授权或任意 403 均不足以单独证明限名。
+
+```sh
+pilot_initial_record() {
+  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial-install.ts "$@"
+}
+pilot_initial_record inspect
+```
+
+固定顺序为前置准入及其绑定、登记见证、空批准记录、初始 Lease、两个局部账号、CSR 准入及其绑定、
+四个角色、四个对应的受限绑定。只能用上一步核实的下一件标识，格式为小写 kind、点和公开对象名。
+每件发送前排他落盘原变更号、提案摘要、件名与内容摘要，条件创建一次，立即按原名回读。
+不接受替换、删除重建或重投。下列动作分别执行，不能串成自动重试。
+
+```sh
+pilot_initial_record create "$slot"
+pilot_initial_record reconcile
+pilot_initial_record verify
+```
+
+原权限方在独立受保护位置保管 initial-pins.json，固定 change、planSha256、receipts、observedAt、
+expires、unsettled 和 next。必须先查完整原记录和未决事项。仅在确证下一件从未发送时指定 next，
+有未决时或全部完成后为 null。receipts 只含已创建并回读的连续前缀。每件由[回执核对](pilot-initial-records.ts)
+核原生 ResponseComplete 创建事件、审计号、主体、变更号、目标、件名、完整提案字节摘要、UID、
+资源版本与时间。只有准入策略控制器确实只更新 status 时，才能另凭独立审计绑定 statusUpdate 的
+createdResourceVersion 和 auditSha256，且仍须核 UID、当前版本、完整 spec 和类型检查。
+不得从同名 GET 反推原创建。持久化的逐件意图、回执和独立记录不能共同回退。
+
+| 结果 | 下一步 |
+| --- | --- |
+| PILOT_INITIAL_NOT_INSTALLED_NEXT | 核确无历史意图及存量后，仅可处理所列第一件 |
+| PILOT_INITIAL_PARTIAL_NEXT | 前缀与独立回执一致，只允许所列未发送的下一件 |
+| PILOT_INITIAL_AWAITING_ORIGINAL | 仅表示收到响应并按名回读。等原权限方核实创建后的原件 |
+| PILOT_INITIAL_RESULT_UNKNOWN 或 PILOT_INITIAL_UNCONFIRMED | 退出 1。保留原记录，只按原名及独立回执查证。暂时查无、冲突、替换和迟到不明均不补发 |
+| PILOT_INITIAL_RECORDS_CONFIRMED | 已逐项核实管理端记录。固定两份记录的实际 UID，再由安装方独立固定原租约与完整核销原件 |
+
+只有全部回读且没有未决时，配置独评方、原维护者和原安装方才分别用各自身份执行以下命令。
+每方核主体与组、实际授权和两类记录；安装方还核全部声明及独立 UID 和资源版本、Lease 和核销原件。
+成功仅报 PILOT_INITIAL_ROLE_VERIFIED，不能用管理端成功代替各方真实身份验证。
 
 ```sh
 /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial.ts verify
 ```
 
-配置独评方、原维护者、原安装方分别以各自受限身份运行。均核主体及完整组、授权矩阵、两类记录及原生 UID。
-仅安装方另核两套局部账号、角色、准入、原 Lease 和[核销原件](PILOT-EXECUTOR.md)。
-成功仅报 PILOT_INITIAL_ROLE_VERIFIED，不能用一次成功代替三方核对。缺件、越权、替换或不一致均退出 1，
-报 PILOT_INITIAL_UNCONFIRMED。装配通过后先用安装方 capacity 做无派发的只读检查，再按下文预留、迁入和登记。
+随后由安装方完成 [capacity](PILOT-EXECUTOR.md) 及[四入口兼容核验](FOUR-ENTRY-ACCESS.md)。不通过不得办理新登记。
 
 ## 初始化与变更
 
 仅在原材料空间安装两份专用的 Opaque Secret，分别为 pilot-version-approvals 和 pilot-installation-witness。
 每份只含 data.record，按 UTF-8 JSON 的标准 Base64 保存，解码总量不超过 1048576 字节。
 两份原件都须固定 installation、clusterUid、namespaceUid、custodian。独立保管方先核全量旧记录，保留所有作废项，
-将原始连续事件逐项迁入 events，记录 sequence 和末项 sha256。空记录、断档或缺原件一律拒绝。独立核准项存入 approvals，
+将原始连续事件逐项迁入 events，记录 sequence 和末项 sha256。缺清点原件或链条断档时拒绝。独立核准项存入 approvals，
 结构见 [Approval 与变更校验](pilot-custody.ts)。独评方按[冻结规则](PILOT-VERSION.md)核准原件后才能允许对应动作。
 本机先核实具名位置、UID、独立管理与全量历史，不得从新空库启动。
 
@@ -72,9 +147,9 @@ initialTip 含初始 sequence 和 sha256，原生查询同时校验此历史前�
 installation、kind、uid、resourceVersion、previousSha256、nextSha256、notBefore、expires。两个摘要覆盖整个旧记录与
 预期新记录的紧凑 JSON 字节。custody.json 的 directory 指向原保管方独立、不可与写者共同回退的 0700 操作目录。
 kind 为 reserve 时先保留版本和原操作，无需未来应用或整包审批。event 追加原文 record，复核唯一前序和合法状态变化。
-预留项权限由原独评方独立固定。writer 需要首次 migrate、reserved、status 和必要的 void，
+预留项权限由原独评方独立固定。writer 需要 reserved、status 和必要的 void。有真实历史需要迁入时才需 migrate。
 writer 与 custodian 各有一条 calculate，records 只有相同的 inventory 摘要。
-写方用该原号将旧事件一次迁入空记录目录，和保管方全历史核齐后再排他追加新 reserved，等待保管方见证。
+写方在有真实旧链且本地记录为空时一次迁入。确无登记则跳过迁入，核齐独立起点后追加首笔真实 reserved，等待保管方见证。
 双方完成[选版前复算](PILOT-VERSION.md)后，只有受保护主线已选版且两份独立输出一致，
 才能用 approve 固定审定内容、目标前缀摘要 prefixSha256 和允许应用范围。revoke 或 supersede 保持历史，停止新的使用。每项权限限定角色、动作和
 独立原件摘要，证据不足时不发许可。按版批准与按次派发分别取证，不增加每日人审。
@@ -100,7 +175,7 @@ observed 和 confirmed 的 UID 由受控客户端从创建后的独立审计取�
 ## 离线核对
 
 ```sh
-node --test tests/ack-pilot-custody.test.mjs tests/ack-pilot-registration.test.mjs
+node --test tests/ack-pilot-initial.test.mjs tests/ack-pilot-custody.test.mjs tests/ack-pilot-registration.test.mjs
 ```
 
 替身只在合成环境模拟系统管理的挂载及原生客户端。核对真实保管程序的条件更新、权限分离、作废、失联与恢复。

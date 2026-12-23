@@ -127,7 +127,11 @@ function tools(stage, cache) {
 			namespaceUid: "materials",
 			approvalUid: "approval",
 			journalUid: "journal",
-			initialTip: { sequence: 2, sha256: hash("synthetic-initial") },
+			initialTip: {
+				sequence: 2,
+				sha256: hash("synthetic-initial"),
+				originSha256: hash("synthetic-origin"),
+			},
 			installation: "review",
 			server,
 			caSha256: hash(ca),

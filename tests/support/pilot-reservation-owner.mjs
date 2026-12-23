@@ -5,7 +5,7 @@ selectCustodian((request) => {
 	return [
 		reply(request, `pv1-${"7".repeat(32)}`, {
 			sequence: 0,
-			sha256: "0".repeat(64),
+			sha256: "e".repeat(64),
 		}),
 	];
 });

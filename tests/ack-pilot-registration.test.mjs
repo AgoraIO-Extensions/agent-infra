@@ -27,7 +27,7 @@ const version = `pv1-${"7".repeat(32)}`;
 const first = "11111111-1111-4111-8111-111111111111";
 const other = "22222222-2222-4222-8222-222222222222";
 const intent = "a".repeat(64);
-const empty = { sequence: 0, sha256: "0".repeat(64) };
+const empty = { sequence: 0, sha256: "e".repeat(64) };
 function setup(t) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "pilot-register-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -180,7 +180,7 @@ test("legacy tombstones migrate once only against the original external tip", (t
 		operation: first,
 		state,
 	}));
-	let tip = empty;
+	let tip = { sequence: 0, sha256: "0".repeat(64) };
 	for (const event of events) {
 		const sequence = tip.sequence + 1;
 		const sha256 = pilotDigest(
@@ -389,7 +389,7 @@ test("revocation stops migration before the first append", (t) => {
 	ack({
 		sequence: 1,
 		sha256: pilotDigest(
-			JSON.stringify({ sequence: 1, sha256: empty.sha256, event }),
+			JSON.stringify({ sequence: 1, sha256: "0".repeat(64), event }),
 		),
 	});
 	block("migrate");

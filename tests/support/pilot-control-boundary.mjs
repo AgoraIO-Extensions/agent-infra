@@ -38,7 +38,7 @@ cp.execFileSync = (bin, args, opts) => {
 			apiVersion: "authentication.k8s.io/v1",
 			kind: "SelfSubjectReview",
 			status: {
-				userInfo: {
+				userInfo: state.manager ?? {
 					username: control.subjects[role],
 					groups: control.groups[role],
 				},

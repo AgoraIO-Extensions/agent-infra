@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { previewArtifactReader } from "../../release/preview-artifact.ts";
 import { authorityText, readPilotAuthority } from "../pilot-authority.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
+import { verifySharedPool } from "./pilot-cutover.ts";
 import { requireCleanCheckpoint } from "./pilot-initial.ts";
 import { beforeDispatch, publicationProof } from "./pilot-publication.ts";
 import { pilotJob, type resolvePilotRelease } from "../pilot-release.ts";
@@ -119,9 +120,13 @@ function scale(io:Client,request:Request) {
 }
 
 type Readiness = {runtime:Pick<Runtime,"runnerUid">;leaseUid:string};
-function prerequisites(io:Client,request:Readiness,api:Reader) {
+function prerequisites(io:Client,request:Readiness,api:Reader,queued?:Request) {
 	const original=session(io);
 	requireCleanCheckpoint(original);
+	const journal = checkedHistory(io.read(journalName));
+	assert(digest(readPilotAuthority("initial-cleanup.json",controlRoot))===journal.origin.cutoverSha256);
+	if(!original.value.previous.length)assert(original.value.cutoverSha256===journal.origin.cutoverSha256);
+	verifySharedPool(io,api,journal.origin.cutoverSha256,original.value.previous,queued);
 	assert(original.lease.metadata.uid===request.leaseUid);
 	const namespace=io.get("namespace",runnerNamespace).metadata;
 	assert(namespace.name===runnerNamespace && namespace.uid===request.runtime.runnerUid && !namespace.deletionTimestamp);
@@ -149,7 +154,7 @@ export function readiness(action:"capacity"|"ready",api:Reader) {
 }
 
 function begin(io:Client,request:Request,api:Reader,action:string) {
-	const original=prerequisites(io,request,api);
+	const original=prerequisites(io,request,api,request);
 	const {value}=original;
 	assert(request.operation!==value.operation && value.previous.every((item:any)=>item.operation!==request.operation &&
 		(item.run!==request.run || item.attempt!==request.attempt)));

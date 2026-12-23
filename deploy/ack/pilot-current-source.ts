@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { checkPilotWindow } from "./pilot-current.ts";
 import { approvedVersion, checkedHistory, installedWitness, witnessedCreation } from "./runners/pilot-custody.ts";
 import { approvalName, controlClient, journalName, uuid } from "./runners/pilot-control.ts";
+import { checkUnregistered } from "./runners/pilot-origin.ts";
 import { executionEvidence } from "./runners/pilot-session.ts";
 
 export type OwnerQuery = { operation: string; action: string; nonce: string };
@@ -24,12 +25,18 @@ export function queryPilotCustodian(request: OwnerQuery): unknown {
 			reply = executionEvidence(io,request,first,history);
 		} else {
 			const item = approvedVersion(first,request.operation);
+			checkUnregistered(history.origin,item.version);
 			checkPilotWindow(item.notBefore,item.expires);
 			const requested = item.permissions.filter(p => p.action === request.action && p.role === io.role);
 			assert(requested.length === 1 && (!item.content || item.content.installer === io.config.subjects.writer));
 			const records = {...requested[0]!.records};
 			const entry = history.versions.get(item.version);
 			assert(!entry || entry.operation === item.operation);
+			if (request.action === "migrate") {
+				assert(item.state==="reserved" && !entry && history.location.tip.sequence===history.origin.count &&
+					io.role==="writer" && !Object.keys(records).length);
+				assert(history.origin.count>0);
+			}
 			if (request.action === "calculate") assert(item.state === "reserved" && entry?.state === "reserved" &&
 				(io.role === "custodian" || io.role === "writer"));
 			if (request.action === "reserved") assert(!entry && item.state === "reserved" && !history.operations.has(item.operation));

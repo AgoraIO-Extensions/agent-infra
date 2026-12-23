@@ -22,10 +22,10 @@ Lease 使用原材料空间的 pilot-deployment-execution，承载当前使用�
 
 ## 首次和次日的顺序
 
-1. 原管理者先走[首装准备和三方核对](PILOT-CUSTODY.md)，首个永久作废号必须在原历史中。
-   初装只使用 pilot-initial，不提前运行按次 render。原安装方使用下文 capacity 检查实际余量及前次清理。
+1. 原管理者先走[首装准备和三方核对](PILOT-CUSTODY.md)，首号由独立禁用原件保护，不补造登记流水。
+   初装用专用的逐件入口，不提前运行按次 render。原安装方使用下文 capacity 检查实际余量及前次清理。
    另核[四入口兼容](FOUR-ENTRY-ACCESS.md)、直接和间接授权。未通过不进入配置交付。
-2. 首次使用新配置时，先预留、迁入旧历史、登记和独立见证，再做[两方复算](PILOT-VERSION.md)。
+2. 首次使用新配置时，先预留、按实际历史核对或迁入、登记和独立见证，再做[两方复算](PILOT-VERSION.md)。
    双方一致才上受保护主线选版，绑定最终应用与主线提交后做独立批准、准入和[一次提交](PILOT-INPUT.md)。
    每次追加等见证，创建后核审计和原操作。已确认版本在原目标、用途、应用范围和时效内且未撤回时可复用。
 3. 按受保护主线和已发布应用核[发布与 Mirror](PILOT-IMAGE-RELEASE.md)。备料及原件核对前置，
@@ -38,9 +38,10 @@ Lease 使用原材料空间的 pilot-deployment-execution，承载当前使用�
 
 ## 派发前核对
 
-安装方通过既有受控核销记录单独提供 execution-clean.json。含 installation、issuer、operation、
+安装方通过既有受控核销记录提供 execution-clean.json，含 installation、issuer、cutoverSha256、
 uid、resourceVersion、observedAt、expires、previousSha256。按实际已清理 Lease 的 UID 和资源版本、
-最新原号及完整 previous 数组的紧凑 JSON UTF-8 摘要固定。先由原权限管理边界核清原生结果与全部历史，
+完整 previous 数组的紧凑 JSON UTF-8 摘要固定。有专用前序时另含末项 operation。
+无专用前序时只核原交接摘要，不填部署号。共用池的每次尝试和真实目标按[原交接范围](PILOT-CUSTODY.md)复查。先由原权限管理边界核清原生结果与全部历史，
 不能从待核本机租约自行导出作为证据。过期、前序缺损、无原记录或尚有迟到写时拒绝。
 原安装方在同一受控根提供 capacity.json 和 ready.json。两者只需 directory、leaseUid 和 runtime，
 前者 runtime 只需 runnerUid，后者使用已核实的本次完整镜像配置。不得带派发后才产生的运行、作业或使用号。
