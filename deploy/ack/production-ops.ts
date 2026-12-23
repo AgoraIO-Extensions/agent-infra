@@ -121,7 +121,7 @@ async function publicationIdentity(kube: Kube) {
 	if (readback.status !== 200 || !validStandingIdentity(stored?.deployment) ||
 		JSON.stringify(stored.publications) !== JSON.stringify(doc.publications))
 		throw new OpsError("PRODUCTION_OPS_AUTHORITY_READBACK_FAILED");
-	console.log(`deployment publication identity: ok (provisioned for ${stored.deployment.deploymentRef}, expires ${stored.deployment.expiresAt})`);
+	console.log("PRODUCTION_OPS_PUBLICATION_IDENTITY_READY");
 }
 
 /** Hybrid encryption: AES-256-GCM content key wrapped with RSA-OAEP-SHA256 for the dispatcher's key. */
@@ -160,8 +160,14 @@ export async function readLog(kube: Kube, name: string, recipient: string, temp 
 		if (found.status === 404) continue;
 		if (found.status !== 200) throw new OpsError(`PRODUCTION_OPS_LOG_UNREADABLE (HTTP ${found.status})`);
 		const data = found.json?.data ?? {};
-		const files = Object.fromEntries(Object.entries(data).map(([field, value]) => [field, String(value)]));
-		if (!files["output.log.gz"]) throw new OpsError("PRODUCTION_OPS_LOG_EMPTY");
+		if (logNamespace === "agent-infra-deployer") {
+			const meta = found.json?.metadata;
+			if (found.json?.kind !== "Secret" || meta?.name !== name || meta.namespace !== logNamespace ||
+				meta.deletionTimestamp || meta.labels?.["agent-infra.agora.io/deploy-log"] !== "true")
+				throw new OpsError("PRODUCTION_OPS_LOG_UNREADABLE");
+		}
+		const files = { "output.log.gz": data["output.log.gz"] };
+		if (typeof files["output.log.gz"] !== "string" || !files["output.log.gz"]) throw new OpsError("PRODUCTION_OPS_LOG_EMPTY");
 		const envelope = sealForRecipient(Buffer.from(JSON.stringify(files)), recipient);
 		const dir = join(temp, "production-ops");
 		mkdirSync(dir, { mode: 0o700 });
@@ -187,7 +193,6 @@ async function diagnose(kube: Kube, recipient: string) {
 			.map((item: any) => ({ namespace: historyNamespace, revision: Number(item.metadata.labels?.version), status: item.metadata.labels?.status,
 				created: item.metadata.creationTimestamp, modified: item.metadata.labels?.modifiedAt }))
 			.sort((a: any, b: any) => a.revision - b.revision).slice(-8));
-	for (const row of history) console.log(`helm ${row.namespace} revision ${row.revision}: ${row.status} (created ${row.created})`);
 	const deployments = (await list(`/apis/apps/v1/namespaces/${namespace}/deployments`)).map((item: any) => ({
 		name: item.metadata.name, generation: item.metadata.generation, observed: item.status?.observedGeneration,
 		replicas: item.spec?.replicas, ready: item.status?.readyReplicas ?? 0, updated: item.status?.updatedReplicas ?? 0,
@@ -195,7 +200,6 @@ async function diagnose(kube: Kube, recipient: string) {
 		conditions: (item.status?.conditions ?? []).map((c: any) => `${c.type}=${c.status} ${c.reason ?? ""}: ${c.message ?? ""}`),
 		images: (item.spec?.template?.spec?.containers ?? []).map((c: any) => `${c.name}=${String(c.image).split("@")[1]?.slice(7, 19) ?? c.image}`),
 	}));
-	for (const d of deployments) console.log(`deployment ${d.name}: ready ${d.ready}/${d.replicas}, updated ${d.updated}, available ${d.available}`);
 	const jobs = (await list(`/apis/batch/v1/namespaces/${namespace}/jobs`)).map((item: any) => ({
 		name: item.metadata.name, active: item.status?.active ?? 0, succeeded: item.status?.succeeded ?? 0, failed: item.status?.failed ?? 0,
 		conditions: (item.status?.conditions ?? []).map((c: any) => `${c.type}=${c.status} ${c.reason ?? ""}: ${c.message ?? ""}`),
@@ -224,13 +228,27 @@ async function diagnose(kube: Kube, recipient: string) {
 	emitSealed("diagnose", Buffer.from(JSON.stringify({ history, deployments, jobs, pods, events, logs }, null, 1)), recipient);
 }
 
-async function main(argv: string[]) {
-	const [task, ...args] = argv;
-	const audience = process.env.KUBERNETES_OIDC_AUDIENCE ?? "";
-	const kube = kubeClient(await kubernetesOidcToken(audience), readFileSync(process.env.KUBERNETES_CA_FILE || kubernetesRunnerCaFile));
+export async function requireOpsIdentity(kube: Kube) {
 	const review = await kube("POST", "/apis/authentication.k8s.io/v1/selfsubjectreviews",
 		{ apiVersion: "authentication.k8s.io/v1", kind: "SelfSubjectReview" });
-	console.log(`identity: ${review.json?.status?.userInfo?.username ?? `unknown (HTTP ${review.status})`}`);
+	const actor = review.json?.status?.userInfo;
+	if (review.status !== 201 || review.json?.apiVersion !== "authentication.k8s.io/v1" || review.json.kind !== "SelfSubjectReview" ||
+		actor?.username !== "github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production" ||
+		!Array.isArray(actor.groups) || !actor.groups.includes("system:authenticated") ||
+		actor.groups.includes("system:masters") || actor.groups.includes("system:unauthenticated"))
+		throw new OpsError("PRODUCTION_OPS_IDENTITY_UNVERIFIED");
+}
+
+async function main(argv: string[]) {
+	const audience = process.env.KUBERNETES_OIDC_AUDIENCE ?? "";
+	const kube = kubeClient(await kubernetesOidcToken(audience), readFileSync(process.env.KUBERNETES_CA_FILE || kubernetesRunnerCaFile));
+	return runProductionOps(kube, argv);
+}
+
+export async function runProductionOps(kube: Kube, argv: string[]) {
+	const [task, ...args] = argv;
+	await requireOpsIdentity(kube);
+	console.log("PRODUCTION_OPS_IDENTITY_VERIFIED");
 	if (task === "publication-identity") return publicationIdentity(kube);
 	if (task === "read-log") return readLog(kube, args[0] ?? "", args[1] ?? "");
 	if (task === "diagnose") return diagnose(kube, args[0] ?? "");
@@ -240,7 +258,7 @@ async function main(argv: string[]) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	main(process.argv.slice(2)).catch((error) => {
 		// Fixed codes only; Kubernetes response bodies can carry Secret data.
-		console.error(error instanceof OpsError ? error.message : `PRODUCTION_OPS_FAILED: ${(error as Error)?.name ?? "error"}`);
+		console.error(error instanceof OpsError ? error.message : "PRODUCTION_OPS_FAILED");
 		process.exitCode = 1;
 	});
 }

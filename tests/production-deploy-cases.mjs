@@ -915,7 +915,7 @@ function harness({
 	sameInstallation = true,
 	revisionChangesDuringMeasurement = false,
 	livePreflightMismatch = false,
-	logStorage = false,
+	logStorage = true,
 	racedLog = false,
 	historyInput,
 	historyManifest,
@@ -2423,8 +2423,8 @@ case "$*" in
   *"auth can-i list secrets -n agent-infra-deploy-logs"*) [[ "$LOG_LIST_ALLOWED" == yes || "$(cat ${JSON.stringify(logState)})" == ready ]] && echo yes || exit 1 ;;
   *"get secrets -l"*) echo "$*" >> ${JSON.stringify(logCalls)}
     case "$*" in
-    *"-n agent-infra-deploy-logs "*) printf '%s' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ;;
-    *"-n agent-infra-deployer "*) printf '%s\n' '2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77' '2026-11-01T00:00:00Z unrelated test-uid-x 88' ${racedLog ? "'2026-10-01T00:00:00Z deploy-log-41-2-plan test-uid-41 3'" : ""} ;;
+    *"-n agent-infra-deploy-logs "*) printf '%b' '${Array.from({ length: 30 }, (_, i) => `2026-11-02T00:00:00Z deploy-log-${i + 1}-1-plan test-uid 1`).join("\n")}' ${racedLog ? "'\\n2026-11-01T00:00:00Z deploy-log-42-2-plan test-uid-42 77\\n2026-10-01T00:00:00Z deploy-log-41-2-plan test-uid-41 3'" : ""} ;;
+    *"-n agent-infra-deployer "*) exit 1 ;;
     esac ;;
   *"delete --raw"*) echo "$*" >> ${JSON.stringify(logCalls)}; cat >> ${JSON.stringify(logCalls)}
     ${racedLog ? '[[ "$*" != *"/deploy-log-42-2-plan "* ]]' : "true"} ;;
@@ -5128,7 +5128,7 @@ test("#5067 independent Verify uses the pinned reads under both production ident
 			verifyInstallation: true,
 			helmHistoryNamespace: history,
 			ordinaryReadback: scoped,
-			logStorage: scoped,
+			logStorage: true,
 		});
 		t.after(h.cleanup);
 		assert.equal(
@@ -5245,7 +5245,7 @@ test("#5067 independent Verify stops on a failed UID read even when stdout match
 		const h = harness({
 			helmHistoryNamespace: history,
 			ordinaryReadback: scoped,
-			logStorage: scoped,
+			logStorage: true,
 		});
 		t.after(h.cleanup);
 		assert.equal(
@@ -8152,7 +8152,7 @@ test("#5067 production status preserves the pinned reads and stores raw output o
 	]) {
 		const h = harness({
 			helmHistoryNamespace: history,
-			logStorage: identity === "service-account",
+			logStorage: true,
 		});
 		t.after(h.cleanup);
 		assert.equal(
@@ -8197,10 +8197,7 @@ test("#5067 production status preserves the pinned reads and stores raw output o
 		);
 		assert.doesNotMatch(statusPublicOutput(h), statusPrivateOutput);
 		const log = h.logSecret();
-		assert.equal(
-			log.metadata.namespace,
-			identity ? "agent-infra-deploy-logs" : "agent-infra-deployer",
-		);
+		assert.equal(log.metadata.namespace, "agent-infra-deploy-logs");
 		const protectedOutput = gunzipSync(
 			Buffer.from(log.data["output.log.gz"], "base64"),
 		).toString();
@@ -8432,7 +8429,7 @@ test("#4975 the layout check uses entry types, does not follow symlinks and neve
 	}
 });
 
-test("separate log storage retains 30 across locations during the transition", (t) => {
+test("direct OIDC stores and prunes only in the dedicated log namespace", (t) => {
 	const h = harness({ acceptance: true, logStorage: true });
 	t.after(h.cleanup);
 	assert.equal(h.run("plan", { DEPLOY_COMMAND: "accept" }), 0);
@@ -8442,17 +8439,17 @@ test("separate log storage retains 30 across locations during the transition", (
 		/Secret agent-infra-deploy-logs\/deploy-log-42-1-plan/u,
 	);
 	assert.equal(h.logSecret().metadata.namespace, "agent-infra-deploy-logs");
-	const deletes = h
-		.logCalls()
-		.split("\n")
-		.filter((line) => line.includes("delete --raw"));
-	assert.match(
-		h.logCalls(),
-		/"preconditions":\{"uid":"test-uid-42","resourceVersion":"77"\}/u,
-	);
-	assert.deepEqual(deletes, [
-		"--request-timeout=30s delete --raw /api/v1/namespaces/agent-infra-deployer/secrets/deploy-log-42-2-plan -f -",
-	]);
+	assert.match(h.logCalls(), /-n agent-infra-deploy-logs get secrets/u);
+	assert.doesNotMatch(h.logCalls(), /-n agent-infra-deployer |delete --raw/u);
+});
+
+test("missing dedicated storage never sends logs to the material namespace", (t) => {
+	const h = harness({ logStorage: false });
+	t.after(h.cleanup);
+	assert.equal(h.run("plan", { DEPLOY_COMMAND: "status" }), 1);
+	assert.match(h.receipt().error, /DEPLOY_LOG_STORAGE_UNAVAILABLE/u);
+	assert.throws(h.logSecret, { code: "ENOENT" });
+	assert.equal(h.logCalls(), "");
 });
 
 test("a raced log deletion keeps its preconditions and continues pruning older logs", (t) => {
@@ -16212,7 +16209,7 @@ test("#5067 ordinary ready gate and internal diff keep their Plan and Apply orde
 			appSource: { productionRenderer: true },
 			helmHistoryNamespace: history,
 			ordinaryReadback: Boolean(identity),
-			logStorage: Boolean(identity),
+			logStorage: true,
 		});
 		t.after(h.cleanup);
 		const privateRoot = configureSelectedProductionRender(h);

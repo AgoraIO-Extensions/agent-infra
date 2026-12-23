@@ -58,11 +58,13 @@ export async function install(args: string[], env: NodeJS.ProcessEnv, signal: Ab
 		requirePilotApproval(offline?.approval, command === "pilot-prepare");
 		assert(offline?.maintenance, "RUNNER_INSTALL_PILOT_AUTHORIZATION_REQUIRED");
 	}
+	const fourEntry = command === "four-entry-check" || command === "four-entry-install" ||
+		command === "four-entry-verify" || command === "four-entry-reconcile";
 	const access = accessCommands.get(command ?? "");
 	const arcAction = command === "apply" || command === "ci-runners";
 	const production = command === "production-caches" || command === "production-workloads" || command === "production-secrets";
 	assert(command === "production-history" || command === "status" || command === "preview-deploy" ||
-		command === "preview-inputs" || command === "secrets" || pilot || production || arcAction || access, invalidArguments);
+		command === "preview-inputs" || command === "secrets" || pilot || production || arcAction || fourEntry || access, invalidArguments);
 	let root: string;
 	try {
 		const { values } = parseArgs({ args: options, options: { "deployment-root": { type: "string" } } });
@@ -132,6 +134,14 @@ export async function install(args: string[], env: NodeJS.ProcessEnv, signal: Ab
 					return offline.maintenance.compareAndSwitch(change);
 				},
 			});
+		} else if (fourEntry) {
+			const { fourEntryAccess } = await import("./four-entry-access.ts");
+			const { readPilotAuthority } = await import("../pilot-authority.ts");
+			assert(env.FOUR_ENTRY_RECORD_DIRECTORY, invalidArguments);
+			report = await fourEntryAccess(command, {
+				username: identity.status.userInfo.username, clusterUid, recordDirectory: env.FOUR_ENTRY_RECORD_DIRECTORY,
+				readApproval: () => readPilotAuthority(command + ".json"),
+			}, io);
 		} else if (production) {
 			const { installProductionFromDeployment } = await import("./production-installation.ts");
 			requireUnchanged();

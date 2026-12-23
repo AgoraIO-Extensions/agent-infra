@@ -159,3 +159,136 @@ test("read-log refuses an empty protected log and never publishes stale or empty
 		/ARTIFACT_INVALID/,
 	);
 });
+
+test("production operations verify the direct actor and reject the pilot reader or an unverifiable login", async () => {
+	const username =
+		"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production";
+	const review =
+		(user, groups = ["system:authenticated"]) =>
+		async () => ({
+			status: 201,
+			json: {
+				apiVersion: "authentication.k8s.io/v1",
+				kind: "SelfSubjectReview",
+				status: { userInfo: { username: user, groups } },
+			},
+		});
+	await ops.requireOpsIdentity(review(username));
+	for (const bad of [
+		review("pilot-reader-wrong"),
+		review("synthetic-private"),
+		review(username, ["system:masters"]),
+		review(username, []),
+	]) {
+		await assert.rejects(
+			ops.requireOpsIdentity(bad),
+			(e) => e.message === "PRODUCTION_OPS_IDENTITY_UNVERIFIED",
+		);
+	}
+});
+
+test("the historical log fallback is a named GET only after dedicated 404, never a material-space listing", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "ops-named-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const calls = [];
+	await ops.readLog(
+		async (method, path) => {
+			assert.equal(method, "GET");
+			calls.push(path);
+			if (calls.length === 1) return { status: 404 };
+			return {
+				status: 200,
+				json: {
+					kind: "Secret",
+					metadata: {
+						namespace: "agent-infra-deployer",
+						name,
+						labels: { "agent-infra.agora.io/deploy-log": "true" },
+					},
+					data: { "output.log.gz": "YQ==" },
+				},
+			};
+		},
+		name,
+		recipient,
+		dir,
+	);
+	assert.deepEqual(
+		calls,
+		["agent-infra-deploy-logs", "agent-infra-deployer"].map(
+			(ns) => "/api/v1/namespaces/" + ns + "/secrets/" + name,
+		),
+	);
+	await assert.rejects(
+		ops.readLog(async () => ({ status: 403 }), name, recipient, dir),
+		/UNREADABLE/,
+	);
+	await assert.rejects(
+		ops.readLog(assert.fail, "pilot-input-fake", recipient, dir),
+		/LOG_NAME_INVALID/,
+	);
+});
+
+test("identity maintenance and diagnosis keep their original targets without reading pilot inputs", async (t) => {
+	const prior = process.env.RUNNER_TEMP;
+	const temp = mkdtempSync(join(tmpdir(), "ops-compat-"));
+	process.env.RUNNER_TEMP = temp;
+	t.after(() => {
+		if (prior === undefined) delete process.env.RUNNER_TEMP;
+		else process.env.RUNNER_TEMP = prior;
+		rmSync(temp, { recursive: true, force: true });
+	});
+	const logs = t.mock.method(console, "log", () => {});
+	const requests = [];
+	const doc = {
+		schemaVersion: 1,
+		publications: [{ binding: { deploymentRef: "fixture" } }],
+	};
+	const material = {
+		"publications.json": Buffer.from(JSON.stringify(doc)).toString("base64"),
+	};
+	const kube = async (method, path, body) => {
+		requests.push([method, path]);
+		assert.doesNotMatch(path, /pilot-input-|agent-infra-deployer/);
+		if (method === "POST")
+			return {
+				status: 201,
+				json: {
+					apiVersion: "authentication.k8s.io/v1",
+					kind: "SelfSubjectReview",
+					status: {
+						userInfo: {
+							username:
+								"github:repo:AgoraIO-Extensions@110235789/agent-infra@1316991471:environment:production",
+							groups: ["system:authenticated"],
+						},
+					},
+				},
+			};
+		if (path.endsWith("/agent-infra-template-publication-authority")) {
+			if (method === "PUT") {
+				assert.equal(body.metadata.resourceVersion, "5");
+				Object.assign(material, body.data);
+			}
+			return {
+				status: 200,
+				json: { metadata: { resourceVersion: "5" }, data: material },
+			};
+		}
+		assert.equal(method, "GET");
+		return { status: 200, json: { items: [] } };
+	};
+	await ops.runProductionOps(kube, ["publication-identity"]);
+	await ops.runProductionOps(kube, ["diagnose", recipient]);
+	assert.equal(requests.filter(([method]) => method === "PUT").length, 1);
+	assert.ok(
+		requests.some(([, path]) =>
+			path.includes("/agent-infra/secrets?labelSelector="),
+		),
+	);
+	assert.ok(requests.some(([, path]) => path.includes("/deployments")));
+	assert.doesNotMatch(
+		JSON.stringify(logs.mock.calls.map((c) => c.arguments)),
+		/fixture|keyBase64|publications\.json/,
+	);
+});
