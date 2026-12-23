@@ -29,6 +29,11 @@ import {
 } from "../deploy/ack/preflight-results.ts";
 import { renderPreviewChart } from "../deploy/ack/preview-chart.ts";
 import { restoreClaudePaseoWithdrawalArchive } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
+import {
+	parsePreviewConfigurationPackage,
+	provisionPreviewConfigurationPackage,
+} from "../deploy/ack/preview-configuration-package.ts";
+import { p3PackageStage, p3Stages } from "../deploy/ack/preview-p3-sequence.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
@@ -45,10 +50,14 @@ import {
 } from "../deploy/ack/template-validation.mjs";
 import {
 	adoptTemplateValidationV2,
+	assertPaseoStdioBrowserScopeV1,
+	parseClaudePaseoCandidateBindingV1,
+	parsePaseoStdioCandidateBindingV1,
 	readClaudePaseoCandidateBindingV1,
 	resolveClaudePaseoCandidateModelBindingV1,
 } from "../packages/model-catalog/dist/index.mjs";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
+import { p3Release } from "./support/p3-preview-release.mjs";
 
 const chart = fileURLToPath(new URL("../deploy/ack/chart/", import.meta.url));
 const sha = "b".repeat(40);
@@ -2964,7 +2973,24 @@ test("preview selects one protected p3 stdio target without declaring it to a pe
 test("the real preview Chart mounts the exact named stdio binding and restores ordinary roles", async (t) => {
 	const bindingFile = "paseo-stdio-candidate-binding.json";
 	const approvalFile = "environments/p3/operator/paseo-stdio-candidate.json";
-	for (const templateId of templateIds)
+	t.mock.timers.enable({
+		apis: ["Date"],
+		now: Date.parse("2026-12-23T15:00:00Z"),
+	});
+	const clock = t.mock.timers;
+	const selectedRelease = p3Release(t);
+	selectedRelease.prior.push(selectedRelease.prepare);
+	await selectedRelease.execute();
+	assert.deepEqual(selectedRelease.dispatches, []);
+	assert.deepEqual(selectedRelease.mirrorDispatches, []);
+	const release = JSON.parse(readFileSync(selectedRelease.output));
+	const { sha, releaseRun, attempt } = release.source;
+	const parent = JSON.parse(readFileSync(selectedRelease.parentFile));
+	assert.equal(parent.prepareRunId, releaseRun);
+	assert.equal(parent.mainSha, selectedRelease.prepare.head_sha);
+	assert.equal(parent.sourceSha, sha);
+	assert.equal(attempt, selectedRelease.prepare.run_attempt);
+	for (const templateId of ["codex", "claude", "pi", "opencode"])
 		await t.test(templateId, async (t) => {
 			const f = fixture(t, "p3");
 			const host = "p3.example.test";
@@ -3004,13 +3030,15 @@ test("the real preview Chart mounts the exact named stdio binding and restores o
 					},
 				],
 			});
-			Object.assign(f.release.source, { releaseRun: 123, attempt: 1 });
+			f.release = structuredClone(release);
+			const digest =
+				release.manifests["templates-amd64"].images[templateId].digest;
 			const scope = {
 				schemaVersion: 1,
 				namespace: f.namespace,
 				source: sha,
-				releaseRun: 123,
-				attempt: 1,
+				releaseRun,
+				attempt,
 				validUntil: Date.now() + 600_000,
 				userIds: ["test-user"],
 			};
@@ -3142,7 +3170,7 @@ test("the real preview Chart mounts the exact named stdio binding and restores o
 					templateId,
 					transport: target.transport,
 					imageDigest: digest,
-					browserDeclarationSha256: "f".repeat(64),
+					browserDeclarationSha256: parent.browserDeclarationSha256,
 				};
 				browserPath = f.material(
 					"config/worker/browser-conformance-candidate.json",
@@ -3192,9 +3220,23 @@ test("the real preview Chart mounts the exact named stdio binding and restores o
 				target,
 				readOnlyConnectionAction,
 			});
+			// Identical images do not establish the Prepare run or attempt.
+			for (const drift of [
+				{ releaseRun: releaseRun + 1 },
+				{ attempt: attempt + 1 },
+			]) {
+				await assert.rejects(
+					renderPreviewValues(
+						f.slot,
+						{ ...release, source: { ...release.source, ...drift } },
+						{ pending: true, expectedUid: uid },
+					),
+					/PREVIEW_(?:CLAUDE_PASEO|PASEO_STDIO)_CANDIDATE_INVALID/u,
+				);
+			}
 			const expectedBinding = encode({
 				schemaVersion: 1,
-				target: { ...target, installedRun: 321, installedAttempt: 2 },
+				target: { ...target, installedRun: 321, installedAttempt: 1 },
 				scope,
 				imageRepository,
 				capacity,
@@ -3225,11 +3267,11 @@ test("the real preview Chart mounts the exact named stdio binding and restores o
 			const valid = {
 				candidateBinding: browserBinding,
 				paseoStdioBinding: expectedBinding,
-				paseoStdioWriter: { runId: "321", attempt: "2" },
+				paseoStdioWriter: { runId: "321", attempt: "1" },
 				candidateAdoptionToken: "8".repeat(64),
 			};
 			await assert.rejects(
-				render({ ...valid, paseoStdioWriter: { runId: "320", attempt: "2" } }),
+				render({ ...valid, paseoStdioWriter: { runId: "320", attempt: "1" } }),
 				/PREVIEW_PASEO_STDIO_CANDIDATE_INVALID/u,
 			);
 			const deployed = await render(valid);
@@ -3247,6 +3289,114 @@ test("the real preview Chart mounts the exact named stdio binding and restores o
 				assert.equal(
 					config.includes("paseoReadOnlyConnectionAction"),
 					secret.metadata.name.includes("-worker-"),
+				);
+			}
+			const version = (n) =>
+				"aaaaaaaa-aaaa-aaaa-aaaa-" + String(n).padStart(12, "0");
+			const index = p3Stages.indexOf(templateId);
+			const base = parsePreviewConfigurationPackage({
+				schemaVersion: 1,
+				slot: "p3",
+				version: version(index),
+				sourceSha: "c".repeat(40),
+				namespace: f.namespace,
+				namespaceUid: uid,
+				installationId,
+				files: Object.fromEntries(
+					[
+						"values-p3.yaml",
+						"values-generic-chart-p3.yaml",
+						"environments/p3/lane.json",
+						".secrets/p3/secrets.json",
+						".secrets/p3/material/installation.json",
+					].map((file) => [file, readFileSync(join(f.root, file), "base64")]),
+				),
+			});
+			const browserFile =
+				".secrets/p3/config/worker/browser-conformance-candidate.json";
+			const named = parsePreviewConfigurationPackage({
+				...base,
+				version: version(index + 1),
+				files: {
+					...base.files,
+					[approvalFile]: readFileSync(selected, "base64"),
+					...(browserPath && {
+						[browserFile]: readFileSync(browserPath, "base64"),
+					}),
+				},
+			});
+			const previous = { value: base, stage: p3Stages[index - 1] };
+			const active = { value: named, stage: templateId };
+			const withdrawn = { ...base, version: version(index + 2) };
+			assert.equal(p3PackageStage(named, previous), templateId);
+			assert.throws(() => p3PackageStage(named));
+			assert.throws(() =>
+				p3PackageStage(named, { ...previous, stage: "withdraw-opencode" }),
+			);
+			assert.throws(() =>
+				p3PackageStage(
+					{
+						...withdrawn,
+						files: { ...withdrawn.files, "values-p3.yaml": "ZHg=" },
+					},
+					active,
+				),
+			);
+			let writes = 0;
+			assert.throws(
+				() =>
+					provisionPreviewConfigurationPackage(named, () => {
+						writes++;
+					}),
+				/PREVIEW_P3_RECOVERY_UNPROVEN/u,
+			);
+			assert.equal(writes, 0);
+			clock.setTime(scope.validUntil - 1);
+			assert.throws(() => p3PackageStage(withdrawn, active));
+			for (const time of [scope.validUntil, scope.validUntil + 1]) {
+				clock.setTime(time);
+				assert.throws(() => p3PackageStage(named, previous));
+				assert.equal(
+					p3PackageStage(withdrawn, active),
+					"withdraw-" + templateId,
+				);
+				// Installed record parsing uses the original adoption time. The
+				// expired candidate must not be admitted again as a new selection.
+				const installed = parsePaseoStdioCandidateBindingV1(
+					JSON.parse(Buffer.from(expectedBinding, "base64")),
+				);
+				const browser =
+					browserBinding &&
+					parseClaudePaseoCandidateBindingV1(
+						JSON.parse(Buffer.from(browserBinding, "base64")),
+					);
+				assertPaseoStdioBrowserScopeV1(installed, browser);
+				if (browser) {
+					assert.throws(() =>
+						assertPaseoStdioBrowserScopeV1(installed, {
+							...browser,
+							scope: { ...browser.scope, validUntil: time + 1 },
+						}),
+					);
+					assert.throws(() =>
+						p3PackageStage(
+							{
+								...withdrawn,
+								files: {
+									...withdrawn.files,
+									[browserFile]: named.files[browserFile],
+								},
+							},
+							active,
+						),
+					);
+				}
+				await assert.rejects(
+					renderPreviewValues(f.slot, release, {
+						pending: true,
+						expectedUid: uid,
+					}),
+					/CANDIDATE_INVALID/u,
 				);
 			}
 			unlinkSync(selected);

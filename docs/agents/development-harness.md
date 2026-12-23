@@ -529,6 +529,30 @@ attempt 递增，无法通过[首次检查绑定](../../deploy/ack/preview-sourc
 3. 新编号的首次 attempt 成功后，核对同次检查作业的 `PREVIEW_INPUT_SOURCE_CHECK_OK`、槽位、运行和 attempt。
    原失败与新成功均须可回读，才按原顺序继续 `prepare-namespace` 和 `deploy`。后续每步重新核对，失败不追加接续。
 
+#### p3 逐版复用和撤下
+
+[核准的顺序和固定末名](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7997074572)
+沿用上述任务、许可、截止和同一份构建声明。普通初装仍为 `deploy.run`。后续仅依次为
+`codex`、`withdraw-codex`、`claude`、`withdraw-claude`、`pi`、`withdraw-pi`、`opencode`、`withdraw-opencode`。
+每次仅用 `deploy.<前一成功部署运行号>-1.<阶段>.run` 及同干名独占预留。核对全部旧原件、首次 attempt、
+实际 Apply、安装版本和修订。名称只区分原件。其他普通配置改版和最终撤权另行逐版核准。
+
+**目前停在首款采用的来源更新及预留之前。** 当前可查的成功回执无法保证撤下时主线仍可选中原 Prepare，
+排队、原操作对账、回读和撤权也缺完整上界。安装者和守卫均拒绝新增采用，不能用手填数据或评论解除。
+原组核对[分段时间](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7996992434)时，
+以停止新增业务并完成原操作对账和本款 Scope 到期两者的较晚者为撤下最早时刻。撤下及各项收尾必须严格早于
+各自外层截止。[时间计算](../../deploy/ack/preview-p3-sequence.ts)只用于排除不足的排程，不赋权。
+
+- 原安装者沿[版本包流程](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md)保留普通原件，复算拟采用与专用撤下
+  两个不同版本并按[具名配置](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md#p3-具名-paseo-stdio-候选)分别渲染。
+  撤下用新版本移除选择，Claude 同时移除具名 Scope。来源更新和输入投递分别对账，已上传不等于已生效。
+- 受保护预检与投递对照前次目标绑定及配置包。后续只允许当前主线真实选择命中原 Prepare、attempt、
+  Registry 和十镜像，必须有匹配的自动 Mirror。原 PR Gate 与 Daily 准入逐次核，Daily 首 100 项之外、
+  过期或待完成均不补派、不等待。ensure 仅核现存目标摘要和平台。投递后任何不明只对账。
+- 原 writer 核实际安装、版本、修订、两角色与登记。已证采用后，业务失败也须按时撤下，仍需满足技术前提。
+  旧签发端退出、原 Host 集及失效终验均需证据，Claude 分别核两集合及组合。独立 Kiro 只在原产品入口核验
+  本人、旧会话和新会话回退。未核清不进下一款。
+
 ## 部署与镜像同步 runner 镜像
 
 合入后，从对应 main 提交的 [CI runner image 工作流](../../.github/workflows/ci-runner-image.yml)

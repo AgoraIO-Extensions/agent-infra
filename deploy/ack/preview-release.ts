@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { p3Application, p3Branch, p3Deadline, p3Declaration, p3SequenceError, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { previewPrepareMinutes } from "../release/image-mirror-budgets.ts";
@@ -162,7 +164,9 @@ function mainHead(actions: Actions): string {
 	return ref.object.sha;
 }
 
-async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId, browserDeclarationSha256 }: ParentRequest["binding"]) {
+type Selection = Pick<ParentRequest["binding"], "slot" | "mainSha" | "sourceSha" | "browserDeclarationSha256"> & { parentRunId?: number };
+
+async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId, browserDeclarationSha256 }: Selection) {
 	const list = (filter: string): Run[] => {
 		const pages = actions.api(`actions/workflows/${definition.id}/runs?event=workflow_dispatch&branch=main&${filter}&per_page=100`, true);
 		return pages.flatMap((page: { workflow_runs: Run[] }) => page.workflow_runs);
@@ -170,6 +174,7 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 	const runs = list("head_sha=" + mainSha).filter((run) => run.head_sha === mainSha);
 	const tip = mainHead(actions);
 	if (tip !== mainSha) {
+		assert(parentRunId, p3SequenceError);
 		// A previous dispatch from this parent can have started on a later main.
 		const parent = actions.api(`actions/runs/${parentRunId}`);
 		assert(parent.id === parentRunId && parent.head_sha === mainSha && Number.isFinite(Date.parse(parent.created_at)), "PREVIEW_PARENT_SOURCE_INVALID");
@@ -241,7 +246,14 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 		"PREVIEW_BROWSER_SITE_INVALID");
 		samplingRelease = { run: Number(releaseRun), attempt: Number(releaseAttempt) };
 	}
-	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, binding: { slot, ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+	let sequence;
+	if (p3SequenceRequest(inputs, env.GITHUB_RUN_ATTEMPT)) {
+		const [run, attempt, site, ...transition] = previewSiteCheck(slot, env.PREVIEW_SITE_PRECHECK)!.split("/");
+		assert(run === String(parentRunId) && attempt === "1" && site === "none" && Date.now() < p3Deadline, p3SequenceError);
+		sequence = p3Transition(transition.join("/"), parentRunId);
+	}
+	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence,
+		binding: { slot, ...(sequence && { p3Stage: sequence.stage, previousRun: sequence.previous, registry: sequence.registry }), ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
@@ -274,6 +286,62 @@ function dispatchMirror(actions: Actions, env: NodeJS.ProcessEnv, binding: Paren
 	}
 	writeJson(checkpoint, { ...binding, prepareRunId: prepare.id, prepareAttempt: prepare.run_attempt, workflowId: workflow.id, dispatchedAt });
 	return dispatchedAt;
+}
+
+// A later dispatch must reach the previous release through the normal
+// selector at the current tip. No checkpoint, dispatch or polling fallback.
+export async function existingP3Release(actions: Actions, head: string, sequence: { previous: number; stage: string; registry?: string }) {
+	const binding = { slot: "p3" as const, mainSha: head, sourceSha: p3Application,
+		branchSha256: p3Branch, browserDeclarationSha256: p3Declaration };
+	assert(sequence.stage !== "install" && mainHead(actions) === head && positive(sequence.previous), p3SequenceError);
+	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p3 | deploy");
+	const route = "actions/runs/" + sequence.previous;
+	const run: Run = actions.api(route);
+	const attempt: Run = actions.api(route + "/attempts/1");
+	for (const row of [run, attempt]) assert(trusted(row, definition) && row.id === sequence.previous &&
+		row.run_attempt === 1 && row.head_sha === run.head_sha && completed(row), p3SequenceError);
+	if (run.head_sha !== binding.mainSha) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${binding.mainSha}`));
+	assert(installedPrepareAttempt(run, definition, actions) === 1, p3SequenceError);
+	const listed = artifacts(actions, run);
+	const parent = jsonObject(readReceipt(actions, run, listed, "preview-parent-source-1", parentFile), p3SequenceError);
+	const release = JSON.parse(readReceipt(actions, run, listed, "preview-release-1", "preview-release.json"));
+	const index = p3Stages.findIndex(stage => stage === sequence.stage);
+	assert(index > 0 && parent.p3Stage === p3Stages[index - 1] && parent.parentRunId === run.id &&
+		parent.parentAttempt === 1 && parent.branchSha256 === binding.branchSha256 &&
+		matchesSource(parent, "p3", run.head_sha, binding.sourceSha, binding.browserDeclarationSha256) &&
+		release.source?.sha === binding.sourceSha && release.source.repository === repository &&
+		release.source.previewSlot === "p3" && release.source.branchSha256 === binding.branchSha256 &&
+		release.source.releaseRun === parent.prepareRunId && positive(parent.prepareRunId) && positive(release.source.attempt),
+		p3SequenceError);
+	installedManifestImages(release.manifests, binding.sourceSha);
+	const build = prepareWorkflow(actions, "p3");
+	const id = await reusable(actions, build, binding);
+	assert(id === parent.prepareRunId && mainHead(actions) === binding.mainSha, p3SequenceError);
+	assert(positive(id), p3SequenceError);
+	const selected: Run = actions.api("actions/runs/" + id);
+	assert(trusted(selected, build) && selected.id === id && selected.head_sha === binding.mainSha &&
+		selected.run_attempt === release.source.attempt && completed(selected), p3SequenceError);
+	const plan = await preparePlan(actions, selected, artifacts(actions, selected), "p3", p3Application, p3Declaration);
+	assert(plan.status === "planned" && plan.previewRegistryPrefixSha256 && plan.previewRegistryPrefixSha256 === parent.registry &&
+		(!sequence.registry || parent.registry === sequence.registry), p3SequenceError);
+	const finished = Math.max(...previewAttemptJobs(id, selected.run_attempt, actions.api).map(job => Date.parse(job.completed_at ?? "")));
+	assert(Number.isFinite(finished) && finished >= Date.parse(selected.run_started_at), p3SequenceError);
+	const mirror = workflow(actions, "mirror-images.yml", "Mirror images", "workflow_run", `workflow_run | mirror-images | main | ${id}`);
+	const created = encodeURIComponent(">=" + new Date(finished).toISOString());
+	const pages = actions.api(`actions/workflows/${mirror.id}/runs?event=workflow_run&branch=main&created=${created}&per_page=100`, true);
+	const rows: Run[] = pages.flatMap((page: {workflow_runs: Run[]}) => page.workflow_runs);
+	const matches = rows.filter(row => row.display_title === mirror.title);
+	const automatic = matches[0];
+	assert(matches.length === 1 && automatic && trusted(automatic, mirror) && completed(automatic) &&
+		Date.parse(automatic.created_at) >= finished, p3SequenceError);
+	assertSourceOnMain(actions.api(`compare/${automatic.head_sha}...${head}`));
+	const producer = mirrorProducer(actions, automatic, mirror, selected, undefined, false);
+	assert(producer && producer !== failedAutomaticMirror && producer.uploadStatus === "success", p3SequenceError);
+	const receipt = JSON.parse(readReceipt(actions, automatic, artifacts(actions, automatic),
+		`mirror-receipt-${producer.attempt}`, "mirror-receipt.json"));
+	const current = deploymentRelease(p3Branch, p3Application, selected, plan, receipt);
+	assert(isDeepStrictEqual(current, release) && mainHead(actions) === head, p3SequenceError);
+	return { id, release: current, mirrorRun: automatic.id, mirrorAttempt: producer.attempt };
 }
 
 async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration }: ParentRequest, wait: Wait, remaining: () => number) {
@@ -600,6 +668,8 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 			release.status === "completed" && completed(release), "PREVIEW_PREPARE_UNTRUSTED");
 		if (release.head_sha !== binding.mainSha) assertSourceOnMain(reader.api(`compare/${release.head_sha}...${binding.mainSha}`));
 		await preparePlan(reader, release, artifacts(reader, release), binding.slot, binding.sourceSha, binding.browserDeclarationSha256);
+	} else if (request.sequence && request.sequence.stage !== "install") {
+		id = (await existingP3Release(reader, binding.mainSha, request.sequence)).id;
 	} else id = await prepareId(reader, env, request, wait, remaining);
 	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
 	writeJson(output, { ...request.binding, branchTipSha: source.branchTipSha, prepareRunId: id });
@@ -607,7 +677,8 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 }
 
 async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedActions: Actions | undefined, wait: Wait, now: () => number) {
-	const { binding, samplingRelease } = parentRequest(output, env);
+	const request = parentRequest(output, env);
+	const { binding, samplingRelease, sequence } = request;
 	const path = join(env.RUNNER_TEMP!, parentFile);
 	assert(existsSync(path), "PREVIEW_PARENT_SOURCE_MISSING");
 	const selected = jsonObject(readFileSync(path, "utf8"), "PREVIEW_PARENT_SOURCE_INVALID");
@@ -620,6 +691,14 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	const buildStarted = now();
 	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
 	const actions = injectedActions ?? github(env, () => remaining());
+	if (sequence && sequence.stage !== "install") {
+		const prior = await existingP3Release(actions, binding.mainSha, sequence);
+		assert(prior.id === id && remaining() > 0, p3SequenceError);
+		writeJson(output, prior.release);
+		console.info(JSON.stringify({ prepareRun: id, attempt: prior.release.source.attempt,
+			mirrorRun: prior.mirrorRun, mirrorAttempt: prior.mirrorAttempt, status: "passed" }));
+		return;
+	}
 	const build = prepareWorkflow(actions, binding.slot);
 	const prepare = await poll(() => {
 		const run: Run = actions.api(`actions/runs/${id}`);
@@ -633,6 +712,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	remaining = remainingTime(previewPrepareMinutes.buildReadback, now);
 	const listed = artifacts(actions, prepare);
 	const plan = await preparePlan(actions, prepare, listed, binding.slot, sourceSha, binding.browserDeclarationSha256);
+	if (sequence) assert(plan.status === "planned" && plan.previewRegistryPrefixSha256 === sequence.registry, p3SequenceError);
 	const jobs = previewAttemptJobs(id, prepare.run_attempt, actions.api);
 	const finished = Math.max(...jobs.map((job) => Date.parse(job.completed_at ?? "")));
 	assert(Number.isFinite(finished) && finished >= Date.parse(prepare.run_started_at), "PREVIEW_PREPARE_TIME_INVALID");
@@ -713,6 +793,11 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 			if (receipt || pendingMirror) return receipt;
 		}
 		const runs = runsSince(mirror, finished);
+		if (sequence) {
+			const matching = runs.filter(run => run.display_title === mirror.title);
+			assert(matching.length <= 1 && (!matching.length || trusted(matching[0]!, mirror)), p3SequenceError);
+			return findReceipt(matching, mirror);
+		}
 		const mayReadHistorical = !dispatchedAt && binding.parentAttempt > 1;
 		const automatic = findReceipt(runs, mirror, mayReadHistorical ? "automatic-retry" : "current");
 		const automaticFailed = automatic === failedAutomaticMirror;
@@ -751,7 +836,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const [run, attempt, site, source, ...extra] = (previewSiteCheck(previewSlot(inputs?.slot), process.env.PREVIEW_SITE_PRECHECK) ?? "").split("/");
 		const matched = inputs?.command === "sample-browser-source"
 			? site === "sample" && sha40.test(source ?? "") && extra.length === 2
-			: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;
+			: p3SequenceRequest(inputs, process.env.GITHUB_RUN_ATTEMPT)
+				? site === "none" && source && extra.length === 3
+				: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;
 		assert(run === String(parentRunId) && attempt === String(parentAttempt) && matched, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {
 			assert(process.argv.length === 4, "PREVIEW_ARGUMENTS_INVALID");

@@ -163,8 +163,14 @@ test("the protected p3 source is conditionally replaced and a stale version is r
 		() => provisionPreviewConfigurationPackage(changed, kube),
 		/AssertionError/,
 	);
+	assert.throws(() =>
+		provisionPreviewConfigurationPackage(changed, kube, {
+			version: value.version,
+		}),
+	);
 	const updated = provisionPreviewConfigurationPackage(changed, kube, {
 		version: value.version,
+		resourceVersion: current.metadata.resourceVersion,
 	});
 	assert.equal(updated.version, changed.version);
 	assert.ok(current.data[previewConfigurationPackageKey]);

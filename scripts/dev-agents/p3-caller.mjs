@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { userInfo } from "node:os";
-import { join } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { orcaWake } from "./orca-wake.mjs";
 import { UUID } from "./state.mjs";
@@ -44,6 +44,74 @@ export function localSources() {
 				["api", "--hostname", "github.com", "--method", "GET", path],
 				env,
 			),
+		async p3Reuse(head, previous, stage) {
+			const { previewArtifactReader } = await import(
+				"../../deploy/release/preview-artifact.ts"
+			);
+			const { existingP3Release } = await import(
+				"../../deploy/ack/preview-release.ts"
+			);
+			const { requireDaily } = await import(
+				"../../deploy/release/release-candidate.mjs"
+			);
+			const reader = previewArtifactReader(
+				{ ...env, PATH: dirname(gh) + ":" + env.PATH },
+				undefined,
+				tmpdir(),
+				(limit) => {
+					const ms = Math.min(
+						5000,
+						limit,
+						Math.floor(deadline - performance.now()),
+					);
+					assert(ms > 0);
+					return ms;
+				},
+			);
+			const actions = {
+				api: reader.json,
+				read(artifact, file) {
+					const verified = reader.readVerified(
+						artifact.workflow_run.id,
+						artifact.name,
+						file,
+					);
+					assert(
+						verified &&
+							verified.id === artifact.id &&
+							verified.digest === artifact.digest,
+					);
+					return verified.text;
+				},
+			};
+			const { release } = await existingP3Release(actions, head, {
+				previous,
+				stage,
+			});
+			requireDaily(release.source.sha, release.source.repository, {
+				api: reader.json,
+				reader,
+				reuseOnly: true,
+			});
+			return true;
+		},
+		p3Deployment(jobId) {
+			const path = `repos/AgoraIO-Extensions/agent-infra/actions/jobs/${jobId}/logs`;
+			return read(
+				gh,
+				[
+					"api",
+					"--hostname",
+					"github.com",
+					"--method",
+					"GET",
+					"--allow-escape-sequences",
+					path,
+				],
+				env,
+				p3Deployment,
+			);
+		},
 		sourceCheckPassed(jobId, runId) {
 			// Discard the entire log at the reader boundary; only a single
 			// successful result for this exact first attempt may advance p3.
@@ -78,6 +146,19 @@ export function localSources() {
 			return output.result;
 		},
 	};
+}
+
+// Keep the Apply job log inside the reader. Only the writer's single
+// structured deployment result can describe a prior installation.
+export function p3Deployment(text) {
+	const rows = text
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, ""))
+		.filter((line) => line.startsWith('{"slot":"p3","command":"deploy",'));
+	assert(rows.length === 1);
+	const { passed, command, slot, sourceSha, executor, revision, p3 } =
+		JSON.parse(rows[0]);
+	return { passed, command, slot, sourceSha, executor, revision, p3 };
 }
 
 export function sourceCheckPassed(text, runId) {

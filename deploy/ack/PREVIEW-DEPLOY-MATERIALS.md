@@ -117,8 +117,8 @@ Worker 从固定标记读回部署完成回执。原始 Scope 仅挂载到 Worke
 ### p3 具名 Paseo stdio 候选
 
 从已核准且可用的 p3 普通安装开始。先核对同一 Preview Prepare 发布、正式目录和目标 Agent 当前修订。
-由发布方沿受保护的 `preview-inputs` 在私有部署仓库提交
-`agent-infra/environments/p3/operator/paseo-stdio-candidate.json`，然后按原 `deploy` 流程逐个选择具名 Agent。
+由原安装者沿[版本包流程](PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)核对
+`environments/p3/operator/paseo-stdio-candidate.json`。本次按[逐版复用和撤下](../../docs/agents/development-harness.md#p3-逐版复用和撤下)核对启用条件。
 同一份材料只选择一个目标。
 
 | 对象 | 内容 |

@@ -16,7 +16,8 @@ import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdop
 import { bootstrapPreviewInstallation, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
-import { readInputs, slotKubeconfig } from "./preview-deployment-inputs.ts";
+import { p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
+import { readInputs, slotKubeconfig, type P3Input } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, previewReadyReplacement, restorePreviewMaterial } from "./preview-installation.ts";
 import { previewReplacementRecord, type PreviewReplacement } from "./preview-replacement.ts";
@@ -303,7 +304,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		assert(kube(["auth", "can-i", "create", "secrets", "-n", logNamespace]) === "yes", "PREVIEW_LOG_STORAGE_UNAVAILABLE");
 		logsReady = !recovery;
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
-		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot);
+		let sequence: P3Input | undefined;
+		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot, value => { sequence = value; });
 		const slot = { id: inputs.slot, laneRoot, kubeconfig: config };
 		const lane = loadPreviewLane(slot);
 		assert(lane.namespace === namespace && kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === lane.cluster.kubeSystemUid,
@@ -568,6 +570,22 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				const stdio = stdioPresent && await candidateRender.readPreviewPaseoStdioSelection(slot, target, undefined, claudePaseo || undefined);
 				assert(Boolean(stdioPresent) === Boolean(stdioBytes && stdio), "PREVIEW_PASEO_STDIO_CANDIDATE_INVALID");
 				if (stdio) logsReady = false;
+				if (sequence) {
+					const { stage, previousRun, previousVersion } = sequence;
+					const withdrawal = stage.startsWith("withdraw-");
+					assert(!browserSite && !recovery && !inputs.replace && !expiredCandidateScopeSha256 &&
+						(stage === "install" || withdrawal ? !stdio && !claudePaseo : stdio?.target.templateId === stage), p3SequenceError);
+					const current = previewStatus("status", env);
+					if (stage === "install") {
+						assert(current.state === "incomplete" && current.namespacePrepared && !current.replacementPrepared, p3SequenceError);
+					} else {
+						assert(current.state === "deployed" && current.configurationVersion === previousVersion &&
+							current.sourceSha === inputs.sourceSha && current.branchSha256 === branchHash(inputs.branch) &&
+							current.sourceRun === `https://github.com/${repository}/actions/runs/${previousRun}/attempts/1` &&
+							!current.verificationRun && (withdrawal ? current.candidate?.state === "expired" : !current.candidate), p3SequenceError);
+					}
+					assert(Date.now() < p3Deadline, p3SequenceError);
+				}
 				const checkCandidate = await (async () => {
 					if (!claudePaseo && !stdio) return () => {};
 					const verifyDeclaration = claudePaseo && await candidateRender.previewClaudePaseoDeclarationVerifier();
@@ -624,6 +642,15 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 						after.branchSha256 === branchHash(inputs.branch) && after.revision === revision && (after.verificationRun ?? after.sourceRun) ===
 						"https://github.com/" + repository + "/actions/runs/" + verificationRun.runId + "/attempts/" + verificationRun.attempt,
 						"PREVIEW_DEPLOYMENT_NOT_VERIFIED");
+					if (sequence) {
+						const { stage, previousRun, version, configuration } = sequence;
+						assert(after.configurationVersion === version && !after.verificationRun &&
+							after.sourceRun === `https://github.com/${repository}/actions/runs/${writer.runId}/attempts/1` &&
+							(stdio ? after.candidate?.state === "recorded" && after.candidate.validUntil === stdio.scope.validUntil : !after.candidate),
+							p3SequenceError);
+						Object.assign(result, { p3: { stage, previousRun, run: Number(writer.runId), attempt: 1, configuration,
+							...(after.candidate && { validUntil: after.candidate.validUntil }) } });
+					}
 					result.revision = after.revision;
 					result.sourceSha = after.sourceSha;
 				};

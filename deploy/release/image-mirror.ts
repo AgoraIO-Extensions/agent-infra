@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, previewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
+import { p3Application, p3Branch, p3SequenceRequest, p3Stages } from "../ack/preview-p3-sequence.ts";
 import { mirrorMinutes } from "./image-mirror-budgets.ts";
 import { diagnoseCopy, type CopyDiagnostic } from "./image-mirror-diagnostics.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
@@ -520,6 +521,8 @@ export async function mirrorImages(plan: MirrorPlan, prefix: string, registry: M
 			hold(existing, repository);
 			return result("present");
 		}
+		// The p3 follow-on writer may verify the existing destination only.
+		if (sources.length === 0) return result("failed", "MIRROR_TARGET_UNREADABLE");
 		let reason = "MIRROR_SOURCE_UNREADABLE";
 		let reuseAttempted = false;
 		for (const [index, source] of sources.entries()) {
@@ -1035,6 +1038,12 @@ function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.Pr
 	assert(binding?.slot === slot && binding.run === env.GITHUB_RUN_ID && binding.attempt === env.GITHUB_RUN_ATTEMPT &&
 		/^[1-9]\d{0,15}$/u.test(binding.run) && /^[1-9]\d{0,8}$/u.test(binding.attempt) &&
 		binding.prefixSha256 === expected, error);
+	if (slot === "p3" && plan.sourceSha === p3Application &&
+		JSON.parse(Buffer.from(env.PREVIEW_RELEASE ?? "", "base64").toString("utf8")).source.branchSha256 === p3Branch) {
+		if (!p3SequenceRequest(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs, env.GITHUB_RUN_ATTEMPT)) return;
+		assert(binding.attempt === "1" && p3Stages.some(stage => stage === binding.p3Stage), error);
+		return binding.p3Stage !== "install";
+	}
 }
 
 async function copyCommand(plan: MirrorPlan, output: string) {
@@ -1053,8 +1062,8 @@ async function copyCommand(plan: MirrorPlan, output: string) {
 		assert(admitted.images[0]?.source === plan.images[0]?.source, "MIRROR_REUSE_INVALID");
 	}
 	const prefix = process.env.MIRROR_REPOSITORY_PREFIX ?? "";
-	requireRegistryBinding(plan, prefix, process.env);
-	const sources = parseSourcePrefixes(process.env.MIRROR_SOURCE_PREFIXES, plan.sourceMode);
+	const reuseOnly = requireRegistryBinding(plan, prefix, process.env);
+	const sources = reuseOnly ? [] : parseSourcePrefixes(process.env.MIRROR_SOURCE_PREFIXES, plan.sourceMode);
 	const sourceHosts = sources.map((source) => source.split("/")[0] as string);
 	const crane = process.env.CRANE_BIN ?? "crane";
 	const config = await mkdtemp(join(tmpdir(), "image-mirror-auth-"));
