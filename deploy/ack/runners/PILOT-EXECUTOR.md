@@ -49,6 +49,8 @@ inspect 仅使用原生身份、授权查询和只读资源，不提交安装、
 
 ## 专用镜像与入口
 
+[离线组装与镜像检查](PILOT-IMAGE-REVIEW.md)给出独立复核的输入、命令和停止条件。
+
 [专用镜像](pilot-execution.Dockerfile) 只接受受审、固定摘要的 PILOT_BASE、pilot-tools、pilot-code、pilot-app
 构建上下文。原安装方在私有受控边界准备已校验的 kubectl、Helm、CA、指向局部投射的 client.json、
 不含凭据的 control.json，以及受保护执行代码和发布应用的已构建依赖。应用须有可核的只读 Git 检出，

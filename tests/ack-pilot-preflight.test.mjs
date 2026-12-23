@@ -384,7 +384,20 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 	assert.equal(absent.stderr.trim(), "RUNNER_INSTALL_PILOT_INPUT_INVALID");
 	assert.deepEqual(f.state.trace, []);
 	for (const step of ["prepare", "submit"]) {
+		const start = performance.now();
 		const result = f.cli(step);
+		t.diagnostic(
+			JSON.stringify({
+				synthetic: true,
+				step,
+				durationMs: Math.round(performance.now() - start),
+				status: result.status,
+				timedOut: result.error?.code === "ETIMEDOUT",
+				interrupted: result.signal !== null,
+				attempts: f.state.trace.filter((event) => event === "attempt").length,
+				created: f.state.trace.filter((event) => event === "created").length,
+			}),
+		);
 		assert.equal(result.status, 0, result.stderr);
 	}
 	const release = resolvePilotRelease(
