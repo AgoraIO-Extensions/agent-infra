@@ -20,10 +20,10 @@ export function localSources() {
 	const gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find(existsSync);
 
 	const deadline = performance.now() + 55_000;
-	function read(program, args, environment) {
+	function read(program, args, environment, parse = JSON.parse) {
 		const timeout = Math.min(5000, Math.floor(deadline - performance.now()));
 		assert(timeout > 0);
-		return JSON.parse(
+		return parse(
 			execFileSync(program, args, {
 				env: environment,
 				cwd: home,
@@ -44,6 +44,25 @@ export function localSources() {
 				["api", "--hostname", "github.com", "--method", "GET", path],
 				env,
 			),
+		sourceCheckPassed(jobId, runId) {
+			// Discard the entire log at the reader boundary; only a single
+			// successful result for this exact first attempt may advance p3.
+			const path = `repos/AgoraIO-Extensions/agent-infra/actions/jobs/${jobId}/logs`;
+			return read(
+				gh,
+				[
+					"api",
+					"--hostname",
+					"github.com",
+					"--method",
+					"GET",
+					"--allow-escape-sequences",
+					path,
+				],
+				env,
+				(text) => sourceCheckPassed(text, runId),
+			);
+		},
 		orca(...args) {
 			const output = read(
 				"/Applications/Orca.app/Contents/Resources/bin/orca",
@@ -59,6 +78,18 @@ export function localSources() {
 			return output.result;
 		},
 	};
+}
+
+export function sourceCheckPassed(text, runId) {
+	const results = text
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, ""))
+		.filter((line) => line.startsWith("PREVIEW_INPUT_SOURCE_CHECK_"));
+	return (
+		results.length === 1 &&
+		results[0] ===
+			`PREVIEW_INPUT_SOURCE_CHECK_OK slot=p3 run=${runId} attempt=1`
+	);
 }
 
 // Only this ordered digest goes into the independently reviewed permission.

@@ -22,6 +22,10 @@ const source = "510c6e9f731700ef4689ea7ead376f42ce6974b6";
 const browserDeclarationSha256 =
 	"8048d618e5798748d080f29590a66e26e7199ca6a756f00622d5e5a775956110";
 const steps = ["check-input-source", "prepare-namespace", "deploy"];
+const originalHead = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
+const originalRun = 51348330462;
+const recoveryStem = `check-input-source.${originalRun}-1`;
+const deadline = Date.parse("2026-12-24T13:38:29Z");
 const folder = ".local/state/dev-agents/agent-infra/p3-6045";
 const day = 86_400_000;
 const sha = /^[a-f0-9]{40}$/;
@@ -38,6 +42,12 @@ export function p3Request(command) {
 	if (!command.startsWith(prefix)) return;
 	for (const step of steps) {
 		const start = `${prefix} -f 'inputs[command]=${step}' -f 'inputs[branch]=main' -f 'inputs[source_sha]=${source}'`;
+		if (
+			step === steps[0] &&
+			command ===
+				`${start} --jq .workflow_run_id > ~/${folder}/${recoveryStem}.run`
+		)
+			return { step, recovery: true };
 		const end = ` --jq .workflow_run_id > ~/${folder}/${step}.run`;
 		if (!command.startsWith(start) || !command.endsWith(end)) continue;
 		const extra = command.slice(start.length, -end.length);
@@ -175,64 +185,253 @@ function checkApplication(get) {
 	);
 }
 
-// Local markers only prevent replay and identify the native response to
-// reconcile. All positive evidence must still be read from Orca and GitHub.
-function priorSteps(get, dir, index, permit, actor, now) {
-	if (index > 0) checkDirectory(dir);
+// The native run and attempt responses lack workflow inputs. Pin the original
+// run, job identities and exact pre-write boundary instead of matching by time.
+const originalJobs = new Map([
+	["namespace_source", 158637135151],
+	["invalid_slot", 158637138169],
+	["prepare", 158637139228],
+	["precheck_browser_site", 158637139328],
+	["candidate", 158637143597],
+	["status", 158637241128],
+	["write / publish_inputs", 158637290232],
+	["write / ensure_images", 158640673927],
+	["write / apply", 158640675181],
+	["write / cleanup_images", 158640676313],
+]);
+
+function checkSourceJobs(get, run, failed, live) {
+	const { total_count, jobs } = get(
+		`actions/runs/${run.id}/attempts/1/jobs?per_page=100`,
+	);
+	assert(
+		Array.isArray(jobs) &&
+			total_count === originalJobs.size &&
+			jobs.length === total_count,
+	);
+	assert(new Set(jobs.map((job) => job.id)).size === total_count);
+	const names = new Set();
+	for (const job of jobs) {
+		assert(
+			originalJobs.has(job.name) &&
+				!names.has(job.name) &&
+				positive(job.id) &&
+				job.run_id === run.id &&
+				job.run_attempt === 1 &&
+				job.head_sha === run.head_sha &&
+				job.status === "completed" &&
+				Array.isArray(job.steps),
+		);
+		names.add(job.name);
+		if (failed) assert(job.id === originalJobs.get(job.name));
+		if (job.name === "namespace_source") {
+			assert(
+				job.conclusion === "success" &&
+					job.steps.length === 7 &&
+					job.steps.every(
+						(step) =>
+							step.status === "completed" && step.conclusion === "success",
+					),
+			);
+			assert.deepEqual(
+				job.steps.map((step) => step.number),
+				[1, 2, 3, 4, 7, 8, 9],
+			);
+			assert(
+				job.steps[3].name ===
+					"Verify the namespace preparation or p3 input check source",
+			);
+		} else if (job.name === "write / publish_inputs") {
+			assert(job.conclusion === run.conclusion);
+			const expected = [
+				["Set up job", "success"],
+				["Download trusted executor code", failed ? "failure" : "success"],
+				["Install kubectl and pnpm", failed ? "skipped" : "success"],
+				["Publish selected preview inputs", "skipped"],
+				["Check the p3 private main reference", failed ? "skipped" : "success"],
+				["Complete job", "success"],
+			];
+			assert(job.steps.length === expected.length);
+			for (const [index, step] of job.steps.entries()) {
+				assert(
+					step.status === "completed" &&
+						step.number === index + 1 &&
+						step.name === expected[index][0] &&
+						step.conclusion === expected[index][1],
+				);
+			}
+			if (!failed) assert(live.sourceCheckPassed(job.id, run.id) === true);
+		} else assert(job.conclusion === "skipped" && job.steps.length === 0);
+	}
+}
+
+function checkRun(row, id, intent, actor, conclusion, now) {
+	assert(
+		row.repository.full_name === repo &&
+			row.head_repository.full_name === repo &&
+			row.id === id &&
+			row.head_branch === "main" &&
+			row.head_sha === intent.head &&
+			row.path === workflow &&
+			row.event === "workflow_dispatch" &&
+			row.run_attempt === 1 &&
+			row.actor.id === actor &&
+			row.display_title === `deploy-preview | p3 | ${intent.step}` &&
+			row.status === "completed" &&
+			row.conclusion === conclusion &&
+			Date.parse(row.created_at) >= Math.floor(intent.at / 1000) * 1000 &&
+			Date.parse(row.updated_at) >= Date.parse(row.created_at) &&
+			Date.parse(row.updated_at) <= now,
+	);
+}
+
+function writeQueue(get, start) {
 	const listing = get(
 		"actions/workflows/deploy-preview.yml/runs?branch=main&event=workflow_dispatch&per_page=100&created=" +
 			encodeURIComponent(
-				`>=${new Date(permit.start).toISOString().replace(".000Z", "Z")}`,
+				`>=${new Date(start).toISOString().replace(".000Z", "Z")}`,
 			),
 	);
 	assert(
 		Array.isArray(listing.workflow_runs) &&
-			listing.total_count === listing.workflow_runs.length,
+			listing.total_count === listing.workflow_runs.length &&
+			listing.workflow_runs.every(
+				(run) =>
+					positive(run.id) &&
+					/^deploy-preview \| p[1-5] \| [a-z-]+$/.test(run.display_title),
+			) &&
+			new Set(listing.workflow_runs.map((run) => run.id)).size ===
+				listing.total_count,
 	);
-	const writes = listing.workflow_runs.filter(
+	return listing.workflow_runs.filter(
 		(run) =>
 			run.display_title.startsWith("deploy-preview | p3 | ") &&
 			run.display_title !== "deploy-preview | p3 | status",
 	);
-	assert(writes.length === index);
+}
+
+// An attempt of an older run may hold the slot even when its creation was
+// before the permit. Read all live writers independently of creation time.
+function checkIdle(get) {
+	for (const status of [
+		"queued",
+		"in_progress",
+		"waiting",
+		"pending",
+		"requested",
+	]) {
+		const page = get(
+			`actions/workflows/deploy-preview.yml/runs?branch=main&status=${status}&per_page=100`,
+		);
+		assert(
+			Array.isArray(page.workflow_runs) &&
+				page.workflow_runs.length === page.total_count,
+		);
+		for (const row of page.workflow_runs) {
+			assert(
+				row.status === status &&
+					/^deploy-preview \| p[1-5] \| [a-z-]+$/.test(row.display_title),
+			);
+			assert(
+				!row.display_title.startsWith("deploy-preview | p3 | ") ||
+					row.display_title === "deploy-preview | p3 | status",
+			);
+		}
+	}
+}
+
+function checkRecoveryHead(get, head) {
+	assert(head !== originalHead);
+	const path = "scripts/dev-agents/p3-release.mjs";
+	const file = get(`contents/${path}?ref=${head}`);
+	assert(
+		file.type === "file" &&
+			file.path === path &&
+			file.encoding === "base64" &&
+			Buffer.from(file.content, "base64").equals(
+				readFileSync(new URL(import.meta.url)),
+			),
+	);
+}
+
+function requireUnused(dir, stem) {
+	for (const extension of ["intent", "run"]) {
+		assert(
+			!lstatSync(join(dir, `${stem}.${extension}`), { throwIfNoEntry: false }),
+		);
+	}
+}
+
+// Each entry is the preceding dispatch's own exclusive reservation, native
+// response and exact executor SHA. The failed check never substitutes for a
+// successful check, even after the new run has completed.
+function priorSteps(get, dir, request, permit, actor, live, head) {
+	const index = steps.indexOf(request.step);
+	const recovery = permit.merge === originalHead;
+	const prior = steps.slice(0, index).map((step) => ({ step, stem: step }));
+	if (recovery) {
+		assert(Boolean(request.recovery) === (index === 0));
+		assert(live.now() < deadline);
+		checkRecoveryHead(get, head);
+		if (index > 0) prior[0].stem = recoveryStem;
+		prior.unshift({ step: steps[0], stem: steps[0], failed: true });
+	} else assert(!request.recovery);
+	if (prior.length) checkDirectory(dir);
+	const writes = writeQueue(get, permit.start);
+	assert(writes.length === prior.length);
+	if (recovery)
+		assert(writes.every((row) => row.workflow_id === writes[0].workflow_id));
+	const now = live.now();
 	let last = permit.start;
-	for (const step of steps.slice(0, index)) {
-		const intent = JSON.parse(readMarker(join(dir, `${step}.intent`)));
-		const receipt = readMarker(join(dir, `${step}.run`));
+	for (const { step, stem, failed = false } of prior) {
+		const intent = JSON.parse(readMarker(join(dir, `${stem}.intent`)));
+		const receipt = readMarker(join(dir, `${stem}.run`));
 		const id = Number(receipt);
 		assert(positive(id) && receipt === `${id}\n`);
 		assert(
 			intent.merge === permit.merge &&
 				intent.actorDigest === actorDigest(actor) &&
 				intent.step === step &&
+				typeof intent.head === "string" &&
 				sha.test(intent.head) &&
 				Number.isSafeInteger(intent.at) &&
 				intent.at >= last &&
 				intent.at <= now,
 		);
-		const listed = writes.filter((run) => run.id === id);
-		assert(listed.length === 1);
-		const run = get(`actions/runs/${id}`);
-		for (const row of [listed[0], run]) {
+		if (failed) assert(id === originalRun && intent.head === originalHead);
+		if (stem === recoveryStem)
 			assert(
-				row.repository.full_name === repo &&
-					row.head_repository.full_name === repo &&
-					row.id === id &&
-					row.head_branch === "main" &&
-					row.head_sha === intent.head &&
-					row.path === workflow &&
-					row.event === "workflow_dispatch" &&
-					row.run_attempt === 1 &&
-					row.actor.id === actor &&
-					row.display_title === `deploy-preview | p3 | ${step}` &&
-					row.status === "completed" &&
-					row.conclusion === "success" &&
-					Date.parse(row.created_at) >= Math.floor(intent.at / 1000) * 1000 &&
-					Date.parse(row.updated_at) >= Date.parse(row.created_at) &&
-					Date.parse(row.updated_at) <= now,
+				id !== originalRun &&
+					intent.head !== originalHead &&
+					intent.previousRun === originalRun &&
+					intent.previousAttempt === 1,
 			);
+		const listed = writes.filter((row) => row.id === id);
+		assert(listed.length === 1);
+		const route = `actions/runs/${id}`;
+		const run = get(route);
+		const outcome = failed ? "failure" : "success";
+		checkRun(listed[0], id, intent, actor, outcome, now);
+		checkRun(run, id, intent, actor, outcome, now);
+		if (recovery) {
+			const attempt = get(`${route}/attempts/1`);
+			checkRun(attempt, id, intent, actor, outcome, now);
+			assert(
+				positive(run.workflow_id) &&
+					run.workflow_id === attempt.workflow_id &&
+					run.workflow_id === listed[0].workflow_id &&
+					run.triggering_actor.id === actor &&
+					attempt.triggering_actor.id === actor &&
+					run.created_at === attempt.created_at &&
+					run.created_at === listed[0].created_at,
+			);
+			if (step === steps[0]) checkSourceJobs(get, run, failed, live);
 		}
 		last = Date.parse(run.updated_at);
+	}
+	if (recovery) {
+		checkIdle(get);
+		assert.deepEqual(writeQueue(get, permit.start), writes);
 	}
 }
 
@@ -251,8 +450,8 @@ export function reserveP3Step(payload, sources) {
 		const actor = live.github("user").id;
 		assert(positive(actor));
 		const dir = join(live.home, folder);
-		const index = steps.indexOf(request.step);
-		priorSteps(get, dir, index, permit, actor, live.now());
+		const stem = request.recovery ? recoveryStem : request.step;
+		priorSteps(get, dir, request, permit, actor, live, head);
 		assert.deepEqual(
 			readP3Caller(live, payload.session_id, payload.cwd),
 			caller,
@@ -260,15 +459,22 @@ export function reserveP3Step(payload, sources) {
 		assert(mainHead(get) === head);
 		const at = live.now();
 		checkTime(at, permit.start);
+		if (permit.merge === originalHead) assert(at < deadline);
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		checkDirectory(dir);
-		assert(
-			!lstatSync(join(dir, `${request.step}.run`), { throwIfNoEntry: false }),
-		);
+		requireUnused(dir, stem);
+		if (permit.merge === originalHead) {
+			for (const later of steps.slice(steps.indexOf(request.step) + 1))
+				requireUnused(dir, later);
+		}
 		writeFileSync(
-			join(dir, `${request.step}.intent`),
+			join(dir, `${stem}.intent`),
 			JSON.stringify({
 				step: request.step,
+				...(request.recovery && {
+					previousRun: originalRun,
+					previousAttempt: 1,
+				}),
 				merge: permit.merge,
 				head,
 				actorDigest: actorDigest(actor),

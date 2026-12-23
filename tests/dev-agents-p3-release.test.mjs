@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
-import {
+import fs, {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -10,7 +11,8 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -21,6 +23,8 @@ import { handle } from "../scripts/dev-agents/hook.mjs";
 import {
 	dispatchFingerprint,
 	issuerFingerprint,
+	localSources,
+	sourceCheckPassed,
 } from "../scripts/dev-agents/p3-caller.mjs";
 import { p3Request } from "../scripts/dev-agents/p3-release.mjs";
 import { fixture } from "./support/preview-release-fixture.mjs";
@@ -116,7 +120,7 @@ function payload(text) {
 		cwd: process.cwd(),
 	};
 }
-function setup(t) {
+function setup(t, permitMerge = merge) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "p3-guard-")));
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	const dir = join(home, folder);
@@ -174,8 +178,8 @@ function setup(t) {
 			runId: dispatch.run_id,
 		},
 		tasks: [{ id: dispatch.task_id, status: "dispatched" }],
-		branch: { name: "main", protected: true, commit: { sha: merge } },
-		history: [{ sha: merge }],
+		branch: { name: "main", protected: true, commit: { sha: permitMerge } },
+		history: [{ sha: permitMerge }],
 		ci: {
 			id: 123,
 			run_attempt: 1,
@@ -192,7 +196,7 @@ function setup(t) {
 			number: 77,
 			state: "closed",
 			merged_at: "2026-12-22T23:59:00Z",
-			merge_commit_sha: merge,
+			merge_commit_sha: permitMerge,
 			base: { ref: "main", repo: { full_name: repo } },
 			head: { sha: reviewed, repo: { full_name: repo } },
 		},
@@ -262,7 +266,7 @@ function setup(t) {
 				return { total_count: 1, workflow_runs: [facts.ci] };
 			if (path === `commits?sha=${head}&path=${permit}&per_page=2`)
 				return facts.history;
-			if (path === `commits/${merge}/pulls?per_page=2`) return [facts.pr];
+			if (path === `commits/${permitMerge}/pulls?per_page=2`) return [facts.pr];
 			if (
 				path ===
 				`commits/${reviewed}/check-runs?check_name=PR%20Gate&filter=latest`
@@ -732,5 +736,534 @@ test("the real Prepare selector requires matching declaration receipts on exactl
 		assert.equal(parent.parentAttempt, 1);
 		assert.equal(parent.prepareRunId, changed === "none" ? 70 : 71, changed);
 		assert.equal(x.dispatches.length, changed === "none" ? 0 : 1, changed);
+	}
+});
+
+const firstHead = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
+const failedRun = 51348330462;
+const recoveredRun = 60000000001;
+const recovery = "check-input-source.51348330462-1";
+const resume = command(steps[0]).replace(
+	"check-input-source.run",
+	`${recovery}.run`,
+);
+const markerLine = `PREVIEW_INPUT_SOURCE_CHECK_OK slot=p3 run=${recoveredRun} attempt=1`;
+const cutoff = Date.parse("2026-12-24T13:38:29Z");
+
+function sourceJobs(run) {
+	const failed = run.id === failedRun;
+	const entries = [
+		[158637135151, "namespace_source"],
+		[158637138169, "invalid_slot"],
+		[158637139228, "prepare"],
+		[158637139328, "precheck_browser_site"],
+		[158637143597, "candidate"],
+		[158637241128, "status"],
+		[158637290232, "write / publish_inputs"],
+		[158640673927, "write / ensure_images"],
+		[158640675181, "write / apply"],
+		[158640676313, "write / cleanup_images"],
+	];
+	const jobs = entries.map(([id, name]) => ({
+		id: failed ? id : id + 100000000,
+		name,
+		run_id: run.id,
+		run_attempt: 1,
+		head_sha: run.head_sha,
+		status: "completed",
+		conclusion: "skipped",
+		steps: [],
+	}));
+	jobs[0].conclusion = "success";
+	jobs[0].steps = [1, 2, 3, 4, 7, 8, 9].map((number) => ({
+		name:
+			number === 4
+				? "Verify the namespace preparation or p3 input check source"
+				: "fixture",
+		number,
+		status: "completed",
+		conclusion: "success",
+	}));
+	jobs[6].conclusion = failed ? "failure" : "success";
+	jobs[6].steps = [
+		"Set up job",
+		"Download trusted executor code",
+		"Install kubectl and pnpm",
+		"Publish selected preview inputs",
+		"Check the p3 private main reference",
+		"Complete job",
+	].map((name, index) => ({
+		name,
+		number: index + 1,
+		status: "completed",
+		conclusion: (failed
+			? ["success", "failure", "skipped", "skipped", "skipped", "success"]
+			: ["success", "success", "success", "skipped", "success", "success"])[
+			index
+		],
+	}));
+	return { total_count: 10, jobs };
+}
+
+function failedCheck(t) {
+	const f = setup(t, firstHead);
+	const { dir, facts, sources } = f;
+	facts.pr.merged_at = "2026-12-23T13:38:29Z";
+	facts.branch.commit.sha = reviewed;
+	facts.now = Date.parse("2026-12-23T14:05:00Z");
+	const old = {
+		id: failedRun,
+		workflow_id: 11,
+		run_attempt: 1,
+		actor: { id: 9 },
+		triggering_actor: { id: 9 },
+		repository: { full_name: repo },
+		head_repository: { full_name: repo },
+		head_sha: firstHead,
+		head_branch: "main",
+		path: workflow,
+		event: "workflow_dispatch",
+		display_title: "deploy-preview | p3 | check-input-source",
+		created_at: "2026-12-23T13:50:00Z",
+		updated_at: "2026-12-23T13:55:31Z",
+		status: "completed",
+		conclusion: "failure",
+	};
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const original = JSON.stringify({
+		step: steps[0],
+		merge: firstHead,
+		head: firstHead,
+		actorDigest: createHash("sha256").update("github.com/user/9").digest("hex"),
+		at: Date.parse(old.created_at) - 1000,
+	});
+	writeFileSync(join(dir, "check-input-source.intent"), original);
+	writeFileSync(join(dir, "check-input-source.run"), `${String(failedRun)}\n`);
+	facts.runs.push(old);
+	const jobs = sourceJobs(old);
+	const attempts = new Map([[failedRun, structuredClone(old)]]);
+	const baseRead = sources.github;
+	const installed = "scripts/dev-agents/p3-release.mjs";
+	const github = {
+		log: `2026-12-23T14:07:00.0000000Z ${markerLine}\n`,
+		code: readFileSync(installed, "base64"),
+		busy: [],
+	};
+	sources.sourceCheckPassed = (job, id) =>
+		job === 158737290232 && sourceCheckPassed(github.log, id);
+	sources.github = (route) => {
+		const path = route.slice(repo.length + 7);
+		if (path === `contents/${installed}?ref=${facts.branch.commit.sha}`)
+			return {
+				path: installed,
+				type: "file",
+				encoding: "base64",
+				content: github.code,
+			};
+		if (
+			path.startsWith(
+				"actions/workflows/deploy-preview.yml/runs?branch=main&status=",
+			)
+		) {
+			const status = new URLSearchParams(path.split("?")[1]).get("status");
+			const rows = github.busy.filter((r) => r.status === status);
+			return { total_count: rows.length, workflow_runs: rows };
+		}
+		const match =
+			/^actions\/runs\/(\d+)\/attempts\/1(\/jobs\?per_page=100)?$/.exec(path);
+		if (match) {
+			const id = Number(match[1]);
+			if (!match[2]) return attempts.get(id);
+			return id === failedRun ? jobs : github.newJobs;
+		}
+		return baseRead(route);
+	};
+	function finish(step = steps[0]) {
+		const id = step === steps[0] ? recoveredRun : recoveredRun + 1;
+		const run = {
+			...old,
+			id,
+			head_sha: facts.branch.commit.sha,
+			display_title: `deploy-preview | p3 | ${step}`,
+			conclusion: "success",
+			created_at: new Date(facts.now + 1000).toISOString(),
+			updated_at: new Date(facts.now + 120_000).toISOString(),
+		};
+		facts.now += 130_000;
+		facts.runs.unshift(run);
+		attempts.set(id, structuredClone(run));
+		if (step === steps[0]) github.newJobs = sourceJobs(run);
+		writeFileSync(
+			join(dir, `${step === steps[0] ? recovery : step}.run`),
+			`${String(id)}\n`,
+		);
+		return run;
+	}
+	return { ...f, old, original, attempts, jobs, github, finish };
+}
+
+test("6061 uses a separate exclusive response only after the complete original pre-write failure", async (t) => {
+	const f = failedCheck(t);
+	const { facts, dir, call } = f;
+	const retry = () => call(resume);
+	denied(await call(command(steps[0])));
+	denied(await call(command(steps[1])));
+	denied(await call(command(steps[2])));
+	const pair = await Promise.all([retry(), retry()]);
+	assert.equal(pair.filter((r) => r === null).length, 1);
+	denied(pair.find(Boolean));
+	const intent = JSON.parse(readFileSync(join(dir, `${recovery}.intent`)));
+	assert.equal(intent.previousRun, failedRun);
+	assert.equal(intent.previousAttempt, 1);
+	assert.equal(intent.head, reviewed);
+	assert.equal(intent.merge, firstHead);
+	// Starting another request after a crash or a lost response is forbidden.
+	denied(await retry());
+	denied(await call(command(steps[1])));
+	f.finish();
+	denied(await retry());
+	denied(await call(command(steps[2])));
+	facts.branch.commit.sha = "d".repeat(40);
+	assert.equal(await call(command(steps[1])), null);
+	denied(await call(command(steps[1])));
+	denied(await call(command(steps[2])));
+	f.finish(steps[1]);
+	facts.branch.commit.sha = "e".repeat(40);
+	assert.equal(await call(command(steps[2])), null);
+	denied(await call(command(steps[2])));
+	assert.equal(
+		readFileSync(join(dir, "check-input-source.run"), "utf8"),
+		`${String(failedRun)}\n`,
+	);
+	assert.equal(
+		readFileSync(join(dir, "check-input-source.intent"), "utf8"),
+		f.original,
+	);
+	assert.equal(f.old.conclusion, "failure");
+	assert.equal(facts.runs.length, 3);
+});
+
+test("6061 rejects alternate redirects, wrong scope, foreign callers, revoked or conflicting records", async (t) => {
+	const f = failedCheck(t);
+	for (const text of [
+		resume.replace("51348330462-1", "51348330462-2"),
+		resume.replace("51348330462", "51348330463"),
+		resume.replace(" > ", " >> "),
+		resume.replace(" > ", " >| "),
+		`${resume} 2>&1`,
+		`${resume} && true`,
+		resume.replace("p3-6045", "other"),
+		resume.replace("check-input-source.513", "../check-input-source.513"),
+		resume.replace("slot]=p3", "slot]=p2"),
+		resume.replace(source, reviewed),
+		resume.replace("ref=main", "ref=other"),
+		resume.replace("command]=check-input-source", "command]=deploy"),
+		resume.replace(" --jq", " -f 'inputs[replace]=true' --jq"),
+	])
+		denied(await f.call(text));
+	for (const extra of [
+		{ session_id: turn },
+		{ agent_type: "releaser" },
+		{ agent_type: "verifier" },
+		{ tool_target_is_remote: true },
+	])
+		denied(await f.call(resume, extra));
+	for (const suffix of [".run", ".intent"]) {
+		const file = join(f.dir, recovery + suffix);
+		symlinkSync(join(f.dir, "missing"), file);
+		denied(await f.call(resume));
+		assert(!existsSync(join(f.dir, "missing")));
+		rmSync(file);
+		writeFileSync(file, "unknown");
+		denied(await f.call(resume));
+		assert.equal(readFileSync(file, "utf8"), "unknown");
+		rmSync(file);
+	}
+	for (const change of [
+		({ facts }) => {
+			facts.dispatch.capability_revoked_at = "revoked";
+		},
+		({ facts }) => {
+			facts.dispatch.creator_orca_session_id = turn;
+		},
+		({ facts }) => {
+			facts.approval.bindingSha256 = "0".repeat(64);
+		},
+		({ facts }) => {
+			facts.tasks[0].status = "completed";
+		},
+		({ facts }) => {
+			facts.now = cutoff;
+			facts.pr.merged_at = "2026-12-23T13:39:00Z";
+		},
+		({ facts }) => {
+			facts.branch.commit.sha = firstHead;
+		},
+		({ github }) => {
+			github.code = "wrong";
+		},
+		({ github }) => {
+			github.busy = [
+				{
+					status: "in_progress",
+					display_title: "deploy-preview | p3 | accept",
+				},
+			];
+		},
+		({ facts }) => {
+			facts.runs.push({ ...facts.runs[0], id: 999 });
+		},
+		({ dir }) => {
+			rmSync(join(dir, "check-input-source.intent"));
+		},
+		({ dir }) => {
+			writeFileSync(join(dir, "check-input-source.run"), "123\n");
+		},
+		({ dir }) => {
+			writeFileSync(join(dir, "prepare-namespace.intent"), "unknown");
+		},
+		({ dir }) => {
+			writeFileSync(join(dir, "deploy.run"), "999\n");
+		},
+	]) {
+		const bad = failedCheck(t);
+		change(bad);
+		denied(await bad.call(resume));
+		assert(!existsSync(join(bad.dir, `${recovery}.intent`)));
+	}
+});
+
+test("6061 checks fresh evidence again before reserving, including a queue or task change", async (t) => {
+	for (const change of [
+		(f) => {
+			f.facts.runs.push({ ...f.old, id: 999, status: "queued" });
+		},
+		(f) => {
+			f.facts.dispatch.capability_revoked_at = "revoked";
+		},
+		(f) => {
+			f.facts.branch.commit.sha = blob;
+		},
+		(f) => {
+			f.facts.now = cutoff;
+		},
+	]) {
+		const f = failedCheck(t);
+		const read = f.sources.github;
+		f.sources.github = (route) => {
+			const result = read(route);
+			if (route.includes("status=requested")) change(f);
+			return result;
+		};
+		denied(await f.call(resume));
+		assert(!existsSync(join(f.dir, `${recovery}.intent`)));
+	}
+});
+
+test("6061 requires the original run and attempt, all ten jobs and all skipped operations", async (t) => {
+	for (const change of [
+		({ old }) => {
+			old.run_attempt = 2;
+		},
+		({ old }) => {
+			old.head_sha = reviewed;
+		},
+		({ old }) => {
+			old.triggering_actor = { id: 10 };
+		},
+		({ old }) => {
+			old.actor = { id: 10 };
+		},
+		({ old }) => {
+			old.status = "queued";
+		},
+		({ old }) => {
+			old.conclusion = "success";
+		},
+		({ attempts }) => {
+			attempts.clear();
+		},
+		({ attempts }) => {
+			attempts.get(failedRun).workflow_id = 12;
+		},
+		({ attempts }) => {
+			attempts.get(failedRun).run_attempt = 2;
+		},
+		({ jobs }) => {
+			jobs.total_count++;
+		},
+		({ jobs }) => {
+			jobs.jobs.splice(8, 1);
+		},
+		({ jobs }) => {
+			jobs.jobs[8].conclusion = "success";
+		},
+		({ jobs }) => {
+			jobs.jobs[7].steps.push({});
+		},
+		({ jobs }) => {
+			jobs.jobs[0].steps[3].conclusion = "skipped";
+		},
+		({ jobs }) => {
+			jobs.jobs[6].id = 1;
+		},
+		({ jobs }) => {
+			jobs.jobs[6].run_id = 1;
+		},
+		({ jobs }) => {
+			jobs.jobs[6].run_attempt = 2;
+		},
+		({ jobs }) => {
+			jobs.jobs[6].steps[1].name = "other";
+		},
+		({ jobs }) => {
+			jobs.jobs[6].steps.pop();
+		},
+		({ jobs }) => {
+			jobs.jobs[6].steps[2].conclusion = "success";
+		},
+		({ jobs }) => {
+			jobs.jobs[6].steps[3].conclusion = "success";
+		},
+		({ jobs }) => {
+			jobs.jobs[6].steps[4].conclusion = "success";
+		},
+		({ jobs }) => {
+			jobs.jobs[3].name = jobs.jobs[2].name;
+		},
+		({ jobs }) => {
+			jobs.jobs[6].head_sha = reviewed;
+		},
+	]) {
+		const f = failedCheck(t);
+		change(f);
+		denied(await f.call(resume));
+		assert(!existsSync(join(f.dir, `${recovery}.intent`)));
+	}
+});
+
+test("6061 requires an independent successful check result and still checks the old failure before preparation", async (t) => {
+	const f = failedCheck(t);
+	assert.equal(await f.call(resume), null);
+	const run = f.finish();
+	const prepare = () => f.call(command(steps[1]));
+	for (const log of [
+		"",
+		`${markerLine}\n${markerLine}`,
+		markerLine.replace("p3", "p2"),
+		markerLine.replace("attempt=1", "attempt=2"),
+		markerLine.replace(String(recoveredRun), "1"),
+		`echo ${markerLine}`,
+	]) {
+		f.github.log = log;
+		denied(await prepare());
+	}
+	f.github.log = markerLine;
+	for (const change of [
+		{ status: "queued" },
+		{ conclusion: "failure" },
+		{ run_attempt: 2 },
+		{ head_sha: firstHead },
+		{ id: failedRun },
+	]) {
+		f.facts.runs[0] = { ...run, ...change };
+		denied(await prepare());
+	}
+	f.facts.runs[0] = run;
+	f.attempts.get(recoveredRun).triggering_actor.id = 10;
+	denied(await prepare());
+	f.attempts.get(recoveredRun).triggering_actor.id = 9;
+	f.github.newJobs.jobs[6].steps[3].conclusion = "success";
+	denied(await prepare());
+	f.github.newJobs.jobs[6].steps[3].conclusion = "skipped";
+	f.github.newJobs.jobs[6].steps[4].conclusion = "skipped";
+	denied(await prepare());
+	f.github.newJobs.jobs[6].steps[4].conclusion = "success";
+	f.jobs.jobs[8].conclusion = "success";
+	denied(await prepare());
+	f.jobs.jobs[8].conclusion = "skipped";
+	const path = join(f.dir, `${recovery}.intent`);
+	const intent = JSON.parse(readFileSync(path));
+	writeFileSync(path, JSON.stringify({ ...intent, previousAttempt: 2 }));
+	denied(await prepare());
+	writeFileSync(path, JSON.stringify(intent));
+	assert.equal(await prepare(), null);
+});
+
+test("6061 reads ANSI-bearing native job logs privately and admits only the exact successful marker", async (t) => {
+	const f = failedCheck(t);
+	assert.equal(await f.call(resume), null);
+	f.finish();
+	const binary = "/opt/homebrew/bin/gh";
+	const endpoint = `repos/${repo}/actions/jobs/158737290232/logs`;
+	const flag = "--allow-escape-sequences";
+	const base = ["api", "--hostname", "github.com", "--method", "GET"];
+	const ansi = "2026-12-23T14:06:00.0000000Z \u001b[36;1msetup\u001b[0m\r\n";
+	let log = ansi + f.github.log;
+	let failure = false;
+	const requests = [];
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const originalExists = fs.existsSync;
+	const exec = childProcess.execFileSync;
+	const run = t.mock.method(
+		childProcess,
+		"execFileSync",
+		(program, args, options) => {
+			if (program === "git") return exec(program, args, options);
+			assert.equal(program, binary);
+			assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
+			assert.equal(options.encoding, "utf8");
+			assert(options.timeout > 0 && options.timeout <= 5000);
+			requests.push(args);
+			if (args.at(-1) === "user") {
+				assert.deepEqual(args, [...base, "user"]);
+				return '{"id":9}';
+			}
+			if (failure || (log.includes("\u001b") && !args.includes(flag)))
+				throw Error("native reader refused response");
+			assert.deepEqual(args, [...base, flag, endpoint]);
+			return log;
+		},
+	);
+	const paths = t.mock.method(
+		fs,
+		"existsSync",
+		(path) => path === binary || originalExists(path),
+	);
+	const user = t.mock.method(os, "userInfo", () => ({
+		homedir: process.env.HOME,
+	}));
+	try {
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		syncBuiltinESMExports();
+		const live = localSources();
+		assert.deepEqual(live.github("user"), { id: 9 });
+		f.sources.sourceCheckPassed = live.sourceCheckPassed;
+		const prepare = () => f.call(command(steps[1]));
+		for (const line of [
+			"",
+			markerLine + "\n" + markerLine,
+			markerLine.replace("attempt=1", "attempt=2"),
+			"\u001b[32m" + markerLine + "\u001b[0m",
+			markerLine + "\u001b[0m",
+		]) {
+			log = ansi + line + "\n";
+			denied(await prepare());
+		}
+		log = ansi + f.github.log;
+		failure = true;
+		denied(await prepare());
+		assert(!existsSync(join(f.dir, "prepare-namespace.intent")));
+		failure = false;
+		assert.equal(await prepare(), null);
+		f.finish(steps[1]);
+		assert.equal(await f.call(command(steps[2])), null);
+		assert.equal(requests.length, 9);
+	} finally {
+		Object.defineProperty(process, "platform", platform);
+		run.mock.restore();
+		paths.mock.restore();
+		user.mock.restore();
+		syncBuiltinESMExports();
 	}
 });

@@ -519,6 +519,29 @@ const deploySetupSteps = [
 ];
 // Use the same sustained low-speed detection as production (#5590).
 const SLOW_EXECUTOR_ARCHIVE_OPTIONS = "--connect-timeout 10 --speed-limit 4096 --speed-time 60";
+// The shortest shared preview bootstrap has seven minutes, including the
+// independent metadata fetch, unpacking and verification of the whole tree.
+const p3Release = "github.event.inputs.slot == 'p3' && github.event.inputs.branch == 'main' && github.event.inputs.source_sha == '510c6e9f731700ef4689ea7ead376f42ce6974b6' && github.run_attempt == 1";
+function previewBootstrap(condition) {
+  return {
+    ...TRUSTED_EXECUTOR_BOOTSTRAP,
+    env: {...TRUSTED_EXECUTOR_BOOTSTRAP.env, P3_ARCHIVE_BUDGET: "${{ " + p3Release + " && " + condition + " }}"},
+    run: TRUSTED_EXECUTOR_BOOTSTRAP.run
+      .replace('archive="$RUNNER_TEMP/executor.tar.gz"', [
+        "archive_options=(--max-time 60)",
+        "metadata_options=(--max-time 20)",
+        'if [[ "$P3_ARCHIVE_BUDGET" == true ]]; then',
+        "  archive_options=(--speed-limit 4096 --speed-time 60 --max-time 180 --retry-max-time 120)",
+        "  metadata_options+=(--retry-max-time 65)",
+        "fi",
+        'archive="$RUNNER_TEMP/executor.tar.gz"',
+      ].join("\n"))
+      .replace("--max-time 60 --retry", '"${archive_options[@]}" --retry')
+      .replace("--max-time 20 --retry", '"${metadata_options[@]}" --retry'),
+  };
+}
+const previewExecutor = previewBootstrap("(github.event.inputs.command == 'check-input-source' || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'deploy')");
+const previewRegistryExecutor = previewBootstrap("github.event.inputs.parent_run_id != '' && github.event.inputs.parent_attempt == '1'");
 const DEPLOY_EXECUTOR_BOOTSTRAP = {...TRUSTED_EXECUTOR_BOOTSTRAP, run: TRUSTED_EXECUTOR_BOOTSTRAP.run.replace(
   "--connect-timeout 10 --max-time 60 --retry 3", `${SLOW_EXECUTOR_ARCHIVE_OPTIONS} --max-time 1800 --retry 3`)};
 const MAINTENANCE_EXECUTOR_BOOTSTRAP = {
@@ -632,7 +655,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   const oidcOnly = {"id-token": "write"};
   const sitePrecheckEnv = {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, PREVIEW_SITE_PRECHECK: "${{ needs.precheck_browser_site.outputs.site_precheck }}"};
   const deployGuard = guarded + " && " + enabled + " && (inputs.command == 'deploy' || inputs.command == 'sample-browser-source')";
-  const kubectlSetup = [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
+  const kubectlSetup = [previewExecutor, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"}];
   const statusStep = {name: "Read preview slot status or check access", env: {...oidcEnv, PREVIEW_SLOT: "${{ inputs.slot || 'p1' }}", PREVIEW_QUERY: "${{ inputs.check_access && 'access' || 'status' }}"}, run: 'exec node deploy/ack/preview-status.ts "$PREVIEW_QUERY"'};
   const inputs = {
     slot: {description: "Preview slot", type: "choice", options: ["p1","p2","p3","p4","p5"], default: "p1"},
@@ -671,7 +694,7 @@ function validatePreviewDeployment(errors, preview, writer) {
   if (!isDeepStrictEqual(jobs?.precheck_browser_site, {
     if: deployGuard, "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 10,
     permissions: oidcOnly, outputs: {site_precheck: "${{ steps.site.outputs.site_precheck }}"},
-    steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"}, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
+    steps: [previewExecutor, {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"}, {name: "Check the selected browser site before preparing images", id: "site", env: oidcEnv, run: "exec node deploy/ack/preview-deployment-inputs.ts precheck"}],
   })) errors.push("Preview browser site must be checked read-only from trusted main before preview image writes");
   if (!isDeepStrictEqual(jobs?.namespace_source, {
     if: guarded + " && " + enabled + " && " + namespaceSource, "runs-on": "ubuntu-24.04", "timeout-minutes": 10,
@@ -702,7 +725,7 @@ function validatePreviewDeployment(errors, preview, writer) {
     if: guarded + " && github.workflow_ref == 'AgoraIO-Extensions/agent-infra/.github/workflows/deploy-preview.yml@refs/heads/main'" + " && " + "contains(fromJSON('[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]'), github.event.inputs.slot || 'p1')", "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 15,
     permissions: oidcOnly, outputs: {private_sha: "${{ steps.publish.outputs.private_sha }}", configuration_version: "${{ steps.publish.outputs.configuration_version }}", registry_binding: "${{ steps.publish.outputs.registry_binding }}"},
     steps: [
-      TRUSTED_EXECUTOR_BOOTSTRAP,
+      previewExecutor,
       {name: "Install kubectl and pnpm", run: "bash deploy/ack/install-deploy-tools.sh kubectl-pnpm"},
       {name: "Publish selected preview inputs", if: "github.event.inputs.command != 'check-input-source'", id: "publish", env: {...oidcEnv, PREVIEW_SITE_PRECHECK: "${{ inputs.site_precheck }}"}, run: "exec node deploy/ack/preview-deployment-inputs.ts"},
       {name: "Check the p3 private main reference", if: "github.event.inputs.command == 'check-input-source'", env: {...oidcEnv, EXECUTOR_SOURCE_SHA: "${{ github.sha }}", PREVIEW_INPUT_SOURCE_CHECK: "${{ inputs.source_check }}"}, run: "exec node deploy/ack/preview-deployment-inputs.ts check-input-source"},
@@ -712,16 +735,16 @@ function validatePreviewDeployment(errors, preview, writer) {
   const registryJob = {"runs-on": "agent-infra-mirror", environment: "internal-registry-mirror", concurrency: {group: "registry-preview-p1", queue: "max", "cancel-in-progress": false}};
   if (!isDeepStrictEqual(writer?.jobs?.ensure_images, {
     ...registryJob, needs: "publish_inputs", if: writerGuard + " && (github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source')", "timeout-minutes": mirrorMinutes.ensureJob, permissions: {packages: "read"},
-    outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [{...TRUSTED_EXECUTOR_BOOTSTRAP, "timeout-minutes": mirrorMinutes.source}, {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
+    outputs: {attempt: "${{ steps.ensure.outputs.attempt }}"}, steps: [{...previewExecutor, "timeout-minutes": mirrorMinutes.source}, {name: "Install mirror tools", "timeout-minutes": mirrorMinutes.tools, run: "bash .github/scripts/install-mirror-tools.sh"}, PREVIEW_ENSURE_STEP],
   }) || !isDeepStrictEqual(writer?.jobs?.cleanup_images, {
     ...registryJob, needs: "apply", if: writerGuard + " && github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1') && !cancelled() && needs.apply.result == 'success'",
-    "timeout-minutes": 30, permissions: {}, steps: [TRUSTED_EXECUTOR_BOOTSTRAP, PREVIEW_CLEANUP_STEP],
+    "timeout-minutes": 30, permissions: {}, steps: [previewExecutor, PREVIEW_CLEANUP_STEP],
   })) errors.push("Preview registry jobs must use the shared preview Registry queue, admitted images and the confirmed destroy result");
   if (!isDeepStrictEqual(writer?.jobs?.apply, {
     needs: ["publish_inputs", "ensure_images"], if: "!cancelled() && needs.publish_inputs.result == 'success' && (((github.event.inputs.command == 'deploy' || github.event.inputs.command == 'sample-browser-source') && needs.ensure_images.result == 'success') || github.event.inputs.command == 'prepare-namespace' || github.event.inputs.command == 'accept' || github.event.inputs.command == 'cleanup-browser-source' || (github.event.inputs.command == 'destroy' && github.event.inputs.confirm_slot == (github.event.inputs.slot || 'p1')))",
     "runs-on": DEPLOY_RUNNER, environment: "preview", "timeout-minutes": 120, permissions: DEPLOY_JOB_PERMISSIONS,
     outputs: {attempt: "${{ steps.apply.outputs.attempt }}", cleanup_images: "${{ steps.apply.outputs.cleanup_images }}"},
-    steps: [...deploySetupSteps, {
+    steps: [previewExecutor, deploySetupSteps[1], {
       name: "Record preview destroy target", if: "github.event.inputs.command == 'destroy' && github.run_attempt == 1",
       env: {GH_TOKEN: DEPLOY_INPUT_ENV.GH_TOKEN, ...oidcEnv, PREVIEW_PRIVATE_SHA: "${{ needs.publish_inputs.outputs.private_sha }}", PREVIEW_CONFIGURATION_VERSION: "${{ needs.publish_inputs.outputs.configuration_version }}"},
       run: "exec node deploy/ack/preview-deploy.ts plan-destroy",
@@ -1192,7 +1215,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
     needs: "plan",
     if: "github.repository == 'AgoraIO-Extensions/agent-infra' && github.ref == 'refs/heads/main' && github.ref_protected",
     "runs-on": DEPLOY_RUNNER, environment: "preview-inputs", "timeout-minutes": 10, permissions: {"id-token": "write"},
-    steps: [TRUSTED_EXECUTOR_BOOTSTRAP, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"},
+    steps: [previewRegistryExecutor, {name: "Install kubectl", run: "bash deploy/ack/install-deploy-tools.sh kubectl"},
       {name: "Read the protected preview Registry binding", env: {
         KUBERNETES_OIDC_AUDIENCE: "${{ vars.KUBERNETES_OIDC_AUDIENCE }}",
         PREVIEW_SHA: "${{ needs.plan.outputs.source_sha }}",
