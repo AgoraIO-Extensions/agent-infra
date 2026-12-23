@@ -1816,13 +1816,11 @@ function prepareRelease(context: Context, lane: ProductionLane): void {
 
 function resolveLogNamespace(context: Context): string {
 	try {
-		const dedicated = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
 		const state = capture(context, "kubectl", ["--request-timeout=30s", "get", "namespace", logNamespace, "--ignore-not-found",
 			"-o", 'go-template={{.metadata.name}}/{{index .metadata.labels "agent-infra.agora.io/log-owner"}}/{{index .metadata.labels "agent-infra.agora.io/role"}}',
 		]).trim();
-		if (!state && !dedicated && context.initialLogNamespace !== logNamespace) return secretNamespace;
 		if (state === logNamespace + "/production-deployer/deploy-executor-logs") {
-			if (!dedicated || capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]).trim() === "yes") return logNamespace;
+			if (capture(context, "kubectl", ["--request-timeout=30s", "auth", "can-i", "list", "secrets", "-n", logNamespace]).trim() === "yes") return logNamespace;
 		}
 	} catch (error) {
 		if (error instanceof DeployError && error.code === "DEPLOY_PRODUCTION_RENDER_INPUTS_CHANGED") throw error;
@@ -4931,7 +4929,6 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 	const name = `deploy-log-${run.id}-${run.attempt}-${context.phase}`;
 	let target = context.initialLogNamespace;
 	try {
-		const dedicatedIdentity = context.env.PRODUCTION_DEPLOY_IDENTITY === "service-account";
 		target = resolveLogNamespace(context);
 		// A Secret holds at most 1 MiB; keep the tail of the output that fits.
 		const full = readFileSync(context.log);
@@ -4947,15 +4944,17 @@ async function storeLog(context: Context, prune = true): Promise<void> {
 		context.receipt.log = name;
 		context.receipt.logNamespace = target;
 		if (!prune || !usesProductionWriteQueue(context.inputs.command, context.env.GITHUB_REF)) return;
-		const locations = target === logNamespace && !dedicatedIdentity ? [target, secretNamespace] : [target];
-		const logs = locations.flatMap(namespace => {
+		// Historical material-namespace logs are eligible only for exact-name
+		// readback. Never enumerate or prune that namespace.
+		const logs = (() => {
+			const namespace = logNamespace;
 			const output = capture(context, "kubectl", ["--request-timeout=30s", "-n", namespace, "get", "secrets", "-l", "agent-infra.agora.io/deploy-log=true",
 				"--no-headers", "-o", "custom-columns=CREATED:.metadata.creationTimestamp,NAME:.metadata.name,UID:.metadata.uid,VERSION:.metadata.resourceVersion"]);
 			return output.trim().split("\n").flatMap(line => {
 				const [created, log, uid, resourceVersion] = line.trim().split(/\s+/u);
 				return /^deploy-log-\d+-\d+-(?:plan|apply)$/u.test(log) && uid && resourceVersion ? [{ created, log, namespace, uid, resourceVersion }] : [];
 			});
-		});
+		})();
 		if (logs.length <= keptLogs) return;
 		logs.sort((a, b) => b.created.localeCompare(a.created) || b.log.localeCompare(a.log));
 		const ordinary = logs.filter(old => old.namespace !== target || old.log !== name);
