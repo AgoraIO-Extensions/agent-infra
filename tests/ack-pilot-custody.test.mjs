@@ -164,3 +164,149 @@ test("approved transition is ordered after reservation, revocation survives rest
 	assert.throws(read);
 	assert.equal(state.attempts, 4);
 });
+
+test("even an otherwise valid control client rejects caller Node hooks", (t) => {
+	const { state } = fixture(t);
+	custody("check", change);
+	for (const [key, value] of [
+		["NODE_OPTIONS", "--no-warnings"],
+		["NODE_PATH", "/synthetic-modules"],
+		["LD_PRELOAD", "synthetic"],
+	]) {
+		process.env[key] = value;
+		try {
+			assert.throws(() => custody("apply", change));
+		} finally {
+			delete process.env[key];
+		}
+	}
+	assert.equal(state.attempts, 0);
+});
+
+test("the protected permission binds only the intent; native after-create audit supplies the original UID to writer and custodian", async (t) => {
+	const { state, control, objects, journal, approval, item } = fixture(t);
+	const { creationIntent } = await import(
+		"../deploy/ack/runners/pilot-creation.ts"
+	);
+	const { pilotNamespace, pilotKey } = await import(
+		"../deploy/ack/pilot-version.ts"
+	);
+	const content = {
+		installer: control.subjects.writer,
+		scope: { sourceSha: "1".repeat(40) },
+		planSha256: "2".repeat(64),
+		sha256: "3".repeat(64),
+		scopeSha256: "4".repeat(64),
+	};
+	const intent = creationIntent({
+		...content,
+		operation,
+		version,
+		namespaceUid: control.namespaceUid,
+		clusterUid: control.clusterUid,
+	});
+	const rules = ["observed", "confirmed"].map((action) => ({
+		action,
+		role: "writer",
+		records: { intent },
+	}));
+	const authorize = (permissions) => {
+		objects[approvalName].data.record = encode({
+			...approval,
+			approvals: [{ ...item, content, state: "approved", permissions }],
+		});
+	};
+	authorize(rules);
+	function append(previous, event) {
+		const sequence = previous.sequence + 1;
+		const record = JSON.stringify({
+			sequence,
+			sha256: previous.sha256,
+			event: { version, operation, ...event },
+		});
+		return {
+			...previous,
+			sequence,
+			sha256: pilotDigest(record),
+			events: [...previous.events, record],
+		};
+	}
+	const submitted = append(append(journal, { state: "reserved" }), {
+		state: "submitted",
+		intent,
+	});
+	objects[journalName].data.record = encode(submitted);
+	state.role = "writer";
+	const uid = "native-create";
+	const observed = append(submitted, { state: "observed", intent, uid });
+	const verify = (action, history) =>
+		currentPilotEvidence(
+			action,
+			operation,
+			version,
+			{ sequence: history.sequence, sha256: history.sha256 },
+			{ intent, uid },
+		);
+	assert.throws(() => verify("observed", submitted));
+	const audit = {
+		stage: "ResponseComplete",
+		verb: "create",
+		code: 201,
+		auditId: change,
+		clusterUid: control.clusterUid,
+		namespaceUid: control.namespaceUid,
+		namespace: pilotNamespace,
+		resource: "secrets",
+		name: pilotKey(version),
+		user: control.subjects.writer,
+		operation,
+		planSha256: content.planSha256,
+		uid,
+		resourceVersion: "42",
+		createdAt: Date.now(),
+	};
+	const project = (overrides) =>
+		mount(operation + ".creation.json", { ...audit, ...overrides });
+	for (const bad of [
+		{ code: 200 },
+		{ verb: "get" },
+		{ user: control.subjects.installer },
+		{ uid: "replacement" },
+		{ operation: change },
+		{ createdAt: 1 },
+	]) {
+		project(bad);
+		assert.throws(() => verify("observed", submitted));
+	}
+	project({});
+	authorize([{ ...rules[0], records: { intent, uid } }]);
+	assert.throws(() => verify("observed", submitted));
+	authorize(rules);
+	verify("observed", submitted);
+	assert.throws(() => verify("confirmed", submitted));
+	state.role = "custodian";
+	mount(change + ".change.json", {
+		change,
+		installation: control.installation,
+		operation,
+		kind: "event",
+		uid: objects[journalName].metadata.uid,
+		resourceVersion: objects[journalName].metadata.resourceVersion,
+		previousSha256: pilotDigest(JSON.stringify(submitted)),
+		nextSha256: pilotDigest(JSON.stringify(observed)),
+		notBefore: item.notBefore,
+		expires: item.expires,
+		record: observed.events.at(-1),
+	});
+	project({ uid: "replacement" });
+	assert.throws(() => custody("apply", change));
+	assert.equal(state.attempts, 0);
+	project({});
+	custody("apply", change);
+	assert.equal(state.attempts, 1);
+	state.role = "writer";
+	verify("confirmed", observed);
+	project({ uid: "replacement" });
+	assert.throws(() => verify("confirmed", observed));
+	assert.equal(state.attempts, 1);
+});

@@ -13,7 +13,7 @@ const launch = (program, extra) => {
     'while IFS= read -r key; do',
     '  case "$key" in',
     '    ' + names.join("|") + ') ;;',
-    '    *) export -n "$key" ;;',
+    '    *) unset -v "$key" ;;',
     '  esac',
     'done < <(compgen -e)',
     'export PATH="/home/runner/externals/node24/bin:$RUNNER_TEMP/deploy-tools/bin:/usr/local/bin:/usr/bin:/bin"',
@@ -41,12 +41,8 @@ export function validatePilotWorkflow(errors, workflow) {
           {name: "Install pinned clients", run: 'echo /home/runner/externals/node24/bin >> "$GITHUB_PATH"\nbash deploy/ack/install-deploy-tools.sh pilot\n'},
           {name: "Resolve tag and amd64 publication", id: "release",
             env: {PILOT_TAG: "${{ inputs.tag }}", GH_TOKEN: "${{ github.token }}"}, shell: "bash", run: launch("pilot-release.ts", ["GH_TOKEN", "GITHUB_OUTPUT"])},
-          {name: "Checkout published application", uses: checkout,
-            with: {path: "app", ref: "${{ steps.release.outputs.sha }}", "persist-credentials": false}},
-          {name: "Build template preflight dependencies", env: {pnpm_config_registry: "https://registry.npmmirror.com"},
-            run: "for root in . app; do\n" +
-              '  pnpm -C "$root" install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...\n' +
-              '  pnpm -C "$root" --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build\ndone\n'},
+          {name: "Prepare dispatch verifier dependencies", env: {pnpm_config_registry: "https://registry.npmmirror.com"},
+            run: "pnpm install --frozen-lockfile --ignore-scripts --filter agent-infra"},
           {name: "Deploy digest-pinned images and publish Codex",
             env: {PILOT_TAG: "${{ inputs.tag }}",
               PILOT_JOB_ID: "${{ steps.release.outputs.job }}",

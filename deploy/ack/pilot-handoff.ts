@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pilotIdentity } from "./pilot-bootstrap.ts";
 import { requirePilotDispatch } from "./pilot-dispatch.ts";
 import { pilotDigest, pilotJson } from "./pilot-version.ts";
 import { inClusterKubernetesServer, kubernetesRunnerCaFile } from "./github-oidc-credential.ts";
@@ -12,7 +13,8 @@ const keys = ["GITHUB_EVENT_NAME","GITHUB_REPOSITORY","GITHUB_REF","GITHUB_REF_P
 	"KUBERNETES_OIDC_AUDIENCE","PRODUCTION_DEPLOY_IDENTITY"];
 
 export function dispatchFrame(env: NodeJS.ProcessEnv,text:string) {
-	assert(pilotDigest(text)===env.PILOT_PUBLICATION_SHA256 && !env.PRODUCTION_DEPLOY_IDENTITY);
+	assert(pilotDigest(text)===env.PILOT_PUBLICATION_SHA256);
+	pilotIdentity(env.PRODUCTION_DEPLOY_IDENTITY??"");
 	const dispatch=Object.fromEntries(keys.map(key=>[key,env[key]??""]));
 	const endpoint=new URL(dispatch.ACTIONS_ID_TOKEN_REQUEST_URL!);
 	assert(endpoint.protocol==="https:" && endpoint.hostname.endsWith(".actions.githubusercontent.com") &&

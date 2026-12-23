@@ -51,27 +51,16 @@ jobs:
           while IFS= read -r key; do
             case "$key" in
               HOME|RUNNER_TEMP|GITHUB_WORKSPACE|GITHUB_EVENT_NAME|GITHUB_REPOSITORY|GITHUB_REF|GITHUB_REF_PROTECTED|GITHUB_WORKFLOW_REF|GITHUB_WORKFLOW_SHA|GITHUB_JOB|GITHUB_SHA|GITHUB_RUN_ID|GITHUB_RUN_ATTEMPT|PILOT_TAG|GH_TOKEN|GITHUB_OUTPUT) ;;
-              *) export -n "$key" ;;
+              *) unset -v "$key" ;;
             esac
           done < <(compgen -e)
           export PATH="/home/runner/externals/node24/bin:$RUNNER_TEMP/deploy-tools/bin:/usr/local/bin:/usr/bin:/bin"
           exec /home/runner/externals/node24/bin/node deploy/ack/pilot-release.ts
 
-      - name: Checkout published application
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: app
-          ref: ${{ steps.release.outputs.sha }}
-          persist-credentials: false
-
-      - name: Build template preflight dependencies
+      - name: Prepare dispatch verifier dependencies
         env:
           pnpm_config_registry: https://registry.npmmirror.com
-        run: |
-          for root in . app; do
-            pnpm -C "$root" install --frozen-lockfile --ignore-scripts --filter agent-infra --filter @agent-infra/platform-worker... --filter @agent-infra/image-registry...
-            pnpm -C "$root" --filter @agent-infra/model-catalog... --filter @agent-infra/image-registry... --filter @agent-infra/agent-runtime... --filter @agent-infra/platform-core... run build
-          done
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter agent-infra
 
       - name: Deploy digest-pinned images and publish Codex
         env:
@@ -85,7 +74,7 @@ jobs:
           while IFS= read -r key; do
             case "$key" in
               HOME|RUNNER_TEMP|GITHUB_WORKSPACE|GITHUB_EVENT_NAME|GITHUB_REPOSITORY|GITHUB_REF|GITHUB_REF_PROTECTED|GITHUB_WORKFLOW_REF|GITHUB_WORKFLOW_SHA|GITHUB_JOB|GITHUB_SHA|GITHUB_RUN_ID|GITHUB_RUN_ATTEMPT|PILOT_TAG|PILOT_RUNNER_POD|PILOT_RUNNER_UID|PILOT_JOB_ID|PILOT_PUBLICATION_SHA256|ACTIONS_ID_TOKEN_REQUEST_TOKEN|ACTIONS_ID_TOKEN_REQUEST_URL|KUBERNETES_OIDC_AUDIENCE|PRODUCTION_DEPLOY_IDENTITY) ;;
-              *) export -n "$key" ;;
+              *) unset -v "$key" ;;
             esac
           done < <(compgen -e)
           export PATH="/home/runner/externals/node24/bin:$RUNNER_TEMP/deploy-tools/bin:/usr/local/bin:/usr/bin:/bin"

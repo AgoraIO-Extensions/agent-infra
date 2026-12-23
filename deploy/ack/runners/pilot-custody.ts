@@ -6,6 +6,7 @@ import { readPilotAuthority } from "../pilot-authority.ts";
 import { checkPilotWindow, type WitnessLocation, type WitnessOwner } from "../pilot-current.ts";
 import { pilotDigest, pilotJson, pilotKey, pilotSha256 } from "../pilot-version.ts";
 import { approvalName, controlClient, controlRoot, journalName, roles, uuid, type ControlRole } from "./pilot-control.ts";
+import { creationIntent, originalCreation } from "./pilot-creation.ts";
 import { applyPilotEvent, createOnce, localSource, type State } from "./pilot-registration.ts";
 
 type Client = ReturnType<typeof controlClient>;
@@ -28,6 +29,9 @@ export function checkApproval(item: Approval) {
 		const key = rule.role + "/" + rule.action;
 		assert(roles.includes(rule.role) && !keys.has(key) && /^[a-zA-Z-]+$/u.test(rule.action));
 		keys.add(key);
+		if (["submitted","requireTip","observed","confirmed"].includes(rule.action))
+			assert(rule.role === "writer" && pilotSha256.test(rule.records.intent!) &&
+				isDeepStrictEqual(rule.records,{intent:rule.records.intent}));
 		if (item.state === "reserved") assert(["status","reserved","void","migrate"].includes(rule.action));
 		if (["revoked","superseded"].includes(item.state))
 			assert(["status","requireOriginal","pilot-status","pilot-revoked","lease-reconcile","lease-withdraw"].includes(rule.action));
@@ -44,6 +48,15 @@ export function checkApproval(item: Approval) {
 			repository:"AgoraIO-Extensions/agent-infra",ref:"refs/heads/main",version:item.version,
 		}));
 	}
+}
+
+export function witnessedCreation(io:Client,item:Approval,intent:string) {
+	const {operation,version,content}=item;
+	assert(content && content.installer===io.config.subjects.writer);
+	const audit=readPilotAuthority(operation+".creation.json",controlRoot);
+	assert(audit.createdAt>=item.notBefore && audit.createdAt<item.expires);
+	return originalCreation({...content,operation,version,clusterUid:io.config.clusterUid,
+		namespaceUid:io.config.namespaceUid},intent,audit);
 }
 
 export function checkedHistory(snapshot: Snapshot) {
@@ -130,6 +143,15 @@ export function custody(action: "check" | "apply" | "reconcile", change: string)
 			(approval.state === "approved" || ["reserved","void"].includes(event.state)));
 		assert(sequence === next.sequence+1 && sha256 === next.sha256 &&
 			proposal.record === JSON.stringify({sequence,sha256,event}));
+		if (event.state === "submitted") {
+			const {operation,version,content} = approval;
+			assert(content && content.installer === io.config.subjects.writer &&
+				event.intent === creationIntent({...content,operation,version,namespaceUid:io.config.namespaceUid,clusterUid:io.config.clusterUid}));
+		}
+		if (event.state==="observed" || event.state==="confirmed") {
+			const original=witnessedCreation(io,approval,event.intent);
+			assert(original.uid===event.uid);
+		}
 		applyPilotEvent(history.versions,history.operations,event);
 		next.events.push(proposal.record);
 		next.sequence = sequence;

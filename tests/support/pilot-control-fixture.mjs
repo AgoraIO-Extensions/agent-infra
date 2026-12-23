@@ -15,11 +15,18 @@ const change = "22222222-1111-4111-8111-111111111111";
 const version = `pv1-${"2".repeat(32)}`;
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64");
 export function fixture(t) {
-	const prev = process.env.HOME;
+	// Only the synthetic control client gets an isolated process environment.
+	// The CI harness may set either key. The production guard is tested below
+	// with each key deliberately reintroduced.
+	const inherited = process.env;
+	process.env = { PATH: inherited.PATH };
+	t.after(() => {
+		process.env = inherited;
+	});
+
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "pilot-owner-")));
 	process.env.HOME = directory;
 	t.after(() => {
-		process.env.HOME = prev;
 		rmSync(directory, { recursive: true, force: true });
 	});
 	mkdirSync(join(directory, "independent"));

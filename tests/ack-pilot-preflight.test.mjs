@@ -383,7 +383,10 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 	assert.equal(absent.status, 1);
 	assert.equal(absent.stderr.trim(), "RUNNER_INSTALL_PILOT_INPUT_INVALID");
 	assert.deepEqual(f.state.trace, []);
-	for (const step of ["prepare", "submit"]) {
+	const { witnessDelivery } = await import(
+		"./support/pilot-delivery-owner.mjs"
+	);
+	for (const step of ["prepare", "intent", "submit", "observe", "confirm"]) {
 		const start = performance.now();
 		const result = f.cli(step);
 		t.diagnostic(
@@ -399,6 +402,11 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 			}),
 		);
 		assert.equal(result.status, 0, result.stderr);
+		const expected = { intent: 2, observe: 3, confirm: 4 }[step];
+		if (expected) {
+			assert.equal(f.state.witness.sequence, expected - 1);
+			assert.equal(witnessDelivery(f.state, f.records).sequence, expected);
+		}
 	}
 	const release = resolvePilotRelease(
 		"v1.2.3",
@@ -438,29 +446,10 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 	writeFileSync(join(f.independent, "approval.json"), JSON.stringify(grant), {
 		mode: 0o600,
 	});
-	const certificate = childProcess.execFileSync(
-		"openssl",
-		[
-			"req",
-			"-config",
-			"/dev/null",
-			"-x509",
-			"-newkey",
-			"ec",
-			"-pkeyopt",
-			"ec_paramgen_curve:prime256v1",
-			"-nodes",
-			"-keyout",
-			"/dev/null",
-			"-days",
-			"1",
-			"-subj",
-			`/CN=${pilotReaderSubject(grant)}`,
-			"-addext",
-			"basicConstraints=critical,CA:FALSE",
-		],
-		{ stdio: ["ignore", "pipe", "pipe"] },
-	);
+	const { testRequest } = await import("./support/pilot-test-csr.mjs");
+	const certificate = testRequest(f.independent, pilotReaderSubject(grant), {
+		certificate: true,
+	});
 	writeFileSync(join(f.independent, "tls.crt"), certificate, { mode: 0o600 });
 	const endpoints = localIssuer(f.dir, await authorized(t));
 	const env = {
@@ -524,7 +513,7 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 	writeFileSync(join(f.independent, "tls.crt"), originalCertificate);
 	f.state.scenario = "broad";
 	assert.match(run().stderr, /PILOT_HELM_INPUTS_INVALID/);
-	assert.deepEqual(f.state.trace, ["attempt", "created", "verify"]);
+	assert.deepEqual(f.state.trace, ["attempt", "created", "verify", "verify"]);
 	f.state.scenario = "normal";
 	const result = run();
 	assert.match(result.stdout, /^PILOT_INPUT_VERIFIED\n$/);
@@ -533,6 +522,7 @@ test("the signed pilot CLI selects the published app blob and consumes only the 
 	assert.deepEqual(f.state.trace, [
 		"attempt",
 		"created",
+		"verify",
 		"verify",
 		"consume",
 		"helm list",

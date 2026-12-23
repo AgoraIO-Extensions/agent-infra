@@ -9,8 +9,13 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { consume, publish, run, witness } from "./support/pilot-delivery.mjs";
-import { witnessDelivery } from "./support/pilot-delivery-owner.mjs";
+import {
+	beginRead,
+	consume,
+	publish,
+	run,
+	witness,
+} from "./support/pilot-delivery.mjs";
 
 const { pilotOperation } = await import("../deploy/ack/pilot-access.ts");
 
@@ -67,7 +72,13 @@ test("create the approved fixed version once, retain its predecessor, verify all
 	await publish(f);
 	assert.equal(await run(f, "status"), "PILOT_INPUT_CONFIRMED\n");
 	assert.deepEqual(f.state.objects[previous], before);
-	assert.deepEqual(f.state.trace, ["attempt", "created", "verify", "verify"]);
+	assert.deepEqual(f.state.trace, [
+		"attempt",
+		"created",
+		"verify",
+		"verify",
+		"verify",
+	]);
 	assert.ok(bytes(f).equals(f.bytes));
 	const { chart, inputs, relayFile } = consume(f);
 	assert.equal(inputs.context.sourceCommit, f.sourceSha);
@@ -185,10 +196,11 @@ test("low compressibility is immaterial, exact per-version capacity fits, one by
 test("one CREATE on response loss never replays and only independent audit can supply the lost original UID", async (t) => {
 	const f = fixture(t);
 	await run(f, "prepare");
-	await assert.rejects(run(f, "submit", "lost"), unknown);
+	await run(f, "intent");
 	witness(f, 2);
+	await assert.rejects(run(f, "submit", "lost"), unknown);
 	assert.equal(
-		lstatSync(receipt(f, ".uid"), { throwIfNoEntry: false }),
+		lstatSync(receipt(f, ".created"), { throwIfNoEntry: false }),
 		undefined,
 	);
 	await assert.rejects(run(f, "submit"), invalid);
@@ -210,6 +222,8 @@ test("one CREATE on response loss never replays and only independent audit can s
 test("same version conflicts, simultaneous submits and pre-existing objects cannot be overwritten", async (t) => {
 	const f = fixture(t);
 	await run(f, "prepare");
+	await run(f, "intent");
+	witness(f, 2);
 	const name = keyOf(f);
 	f.state.objects[name] = { immutable: true, data: { package: "YQ==" } };
 	await assert.rejects(run(f, "submit"), invalid);
@@ -217,18 +231,16 @@ test("same version conflicts, simultaneous submits and pre-existing objects cann
 	delete f.state.objects[name];
 	assert.ok(!f.state.trace.includes("attempt"));
 	await assert.rejects(run(f, "submit", "race"), unknown);
-	witness(f, 2);
 	await assert.rejects(run(f, "status"), unknown);
 	await assert.rejects(run(f, "submit"), invalid);
 	assert.equal(f.state.trace.filter((v) => v === "attempt").length, 1);
 	const g = fixture(t);
 	await run(g, "prepare");
+	await run(g, "intent");
+	witness(g, 2);
 	g.state.role = "pilot-create";
 	const io = {
-		readAuthority: (name) =>
-			name === "witness.json"
-				? witnessDelivery(g.state, g.records)
-				: readAuthority(g.state, name),
+		readAuthority: (name) => readAuthority(g.state, name),
 		kubectl: async (args, input) => service(g.state, "writer", args, input),
 	};
 	const submit = () =>
@@ -298,6 +310,8 @@ test("known UID and original create record, complete immutable content and indep
 test("same identity without the authorized channel, shared privileges, indirect access, bad windows and unknown authorization refuse creation", async (t) => {
 	const f = fixture(t);
 	await run(f, "prepare");
+	await run(f, "intent");
+	witness(f, 2);
 	const original = structuredClone(f.state.authority);
 	const originalPlan = structuredClone(f.plan);
 	for (const scenario of [
@@ -306,6 +320,7 @@ test("same identity without the authorized channel, shared privileges, indirect 
 		"broad",
 		"indirect",
 		"impersonate",
+		"installer-read",
 		"uncertain",
 		"missing-fence",
 		"no-owner",
@@ -519,6 +534,8 @@ test("both layers require the same independently reviewed 16+3 inventory and all
 test("writer denies a same-size content substitution and a changed plan approved only by the caller", async (t) => {
 	const f = fixture(t);
 	await run(f, "prepare");
+	await run(f, "intent");
+	witness(f, 2);
 	const approved = readFileSync(receipt(f, ".sha256"), "utf8");
 	assert.equal(approved, f.approved.sha256);
 	writeFileSync(receipt(f, ".sha256"), "0".repeat(64));
@@ -647,7 +664,7 @@ test("owner verifies named reader access, removes by UID and resourceVersion and
 	);
 	const f = fixture(t);
 	await publish(f);
-	consume(f);
+	beginRead(f);
 	const grant = issuedGrant(f.state);
 	const { role, binding } = pilotReaderAccess(grant);
 	assert.deepEqual(role.rules, [
@@ -682,7 +699,19 @@ test("owner verifies named reader access, removes by UID and resourceVersion and
 				status: 0,
 				stdout: value ? JSON.stringify(value) : "",
 			});
-			if (args[0] === "get") return json(args[1] === "Role" ? role : live);
+			if (args[0] === "get")
+				return json(
+					args[1] === "Role"
+						? {
+								...role,
+								metadata: {
+									...role.metadata,
+									uid: "role",
+									resourceVersion: "9",
+								},
+							}
+						: live,
+				);
 			if (args[0] === "create") {
 				const review = JSON.parse(input);
 				assert.equal(review.spec.user, binding.subjects[0].name);
@@ -715,6 +744,8 @@ test("owner verifies named reader access, removes by UID and resourceVersion and
 	const check = (action, record = receipt) =>
 		pilotReaderLease(action, grant, record, f.store, io);
 	assert.equal(await check("verify"), "PILOT_READER_BOUND");
+	consume(f);
+	await assert.rejects(check("verify"), /UNCONFIRMED/);
 	f.state.scenario = "no-owner";
 	await assert.rejects(check("withdraw"), /UNCONFIRMED/);
 	f.state.scenario = "normal";
@@ -757,10 +788,7 @@ test("a sensitive source value or ambiguous spelling never appears in the public
 			installPilotInput(
 				{ ...selected, action: "pilot-prepare" },
 				{
-					readAuthority: (name) =>
-						name === "witness.json"
-							? witnessDelivery(f.state, f.records)
-							: readAuthority(f.state, name),
+					readAuthority: (name) => readAuthority(f.state, name),
 					kubectl: async (args, input) =>
 						service(f.state, "writer", args, input),
 				},
@@ -853,18 +881,39 @@ test("a second protected application needs reusable version scope, a fresh attem
 	assert.equal(f.state.trace.filter((x) => x === "attempt").length, 1);
 });
 
-test("a submission intent not yet matched by the installation witness cannot be used to create or retry", async (t) => {
+test("a witnessed intent can continue exactly once after restart, but neither a stale witness nor an uncertain attempt can submit", async (t) => {
 	const f = fixture(t);
 	await run(f, "prepare");
-	await assert.rejects(run(f, "submit", "witness-unavailable"), unknown);
+	assert.equal(await run(f, "intent"), "PILOT_INPUT_AWAITING_WITNESS\n");
+	for (let i = 0; i < 2; i++) await assert.rejects(run(f, "submit"), invalid);
 	assert.deepEqual(f.state.trace, []);
 	assert.equal(f.state.witness.sequence, 1);
-	f.state.scenario = "normal";
 	witness(f, 2);
-	await assert.rejects(run(f, "submit"), invalid);
-	await assert.rejects(run(f, "status"), unknown);
-	assert.deepEqual(f.state.trace, []);
+	assert.equal(await run(f, "submit"), "PILOT_INPUT_AWAITING_AUDIT\n");
 	assert.equal(f.state.witness.sequence, 2);
+	await assert.rejects(run(f, "submit"), invalid);
+	const audit = structuredClone(f.state.creation);
+	for (const bad of [
+		{ uid: "another" },
+		{ operation: "wrong" },
+		{ verb: "get" },
+		{ code: 200 },
+		{ name: "other" },
+		{ createdAt: 1 },
+		{ user: "other" },
+	]) {
+		f.state.creation = { ...audit, ...bad };
+		await assert.rejects(run(f, "observe"), unknown);
+	}
+	f.state.creation = audit;
+	assert.equal(await run(f, "observe"), "PILOT_INPUT_AWAITING_WITNESS\n");
+	await assert.rejects(run(f, "confirm"), unknown);
+	witness(f, 3);
+	assert.equal(await run(f, "confirm"), "PILOT_INPUT_AWAITING_WITNESS\n");
+	await assert.rejects(run(f, "status"), unknown);
+	witness(f, 4);
+	assert.equal(await run(f, "status"), "PILOT_INPUT_CONFIRMED\n");
+	assert.equal(f.state.trace.filter((x) => x === "attempt").length, 1);
 });
 
 test("writer policy is a private proposal and uses a reserved-name fence independently of the writer", async (t) => {
@@ -892,4 +941,52 @@ test("writer policy is a private proposal and uses a reserved-name fence indepen
 	);
 	await assert.rejects(run(f, "policy"), invalid);
 	assert.deepEqual(f.state.trace, []);
+});
+
+test("named GET access reviews agree for the same writer and deny each other role before creation", (t) => {
+	const f = fixture(t);
+	const control = readAuthority(f.state, "control.json");
+	const review = (user) => {
+		const kind = user ? "SubjectAccessReview" : "SelfSubjectAccessReview";
+		const spec = {
+			resourceAttributes: {
+				resource: "secrets",
+				name: keyOf(f),
+				namespace: "agent-infra-deployer",
+				verb: "get",
+			},
+			...(user && { user, groups: ["system:authenticated"] }),
+		};
+		const result = service(
+			f.state,
+			"writer",
+			[
+				"create",
+				"--raw",
+				"/apis/authorization.k8s.io/v1/" + kind.toLowerCase() + "s",
+			],
+			JSON.stringify({ kind, spec }),
+		);
+		return JSON.parse(result.stdout).status.allowed;
+	};
+	assert.equal(review(), true);
+	assert.equal(review(control.subjects.writer), true);
+	for (const role of ["installer", "observer", "custodian"])
+		assert.equal(review(control.subjects[role]), false);
+	f.state.scenario = "installer-read";
+	assert.equal(review(control.subjects.installer), true);
+	assert.deepEqual(f.state.trace, []);
+});
+
+test("the restricted OIDC mapping deploys through the existing account while only the independent reader consumes", async (t) => {
+	const f = fixture(t);
+	await publish(f);
+	const { pilotIdentity } = await import("../deploy/ack/pilot-bootstrap.ts");
+	f.state.selectedIdentity = pilotIdentity("service-account");
+	assert.throws(() => consume(f), refused);
+	assert.equal(f.state.claimed, undefined);
+	f.state.deployer = f.state.selectedIdentity;
+	assert.equal(consume(f).inputs.context.clusterUid, "cluster");
+	assert.equal(f.state.trace.filter((x) => x === "consume").length, 1);
+	assert.notEqual(f.state.claimed, f.state.deployer);
 });

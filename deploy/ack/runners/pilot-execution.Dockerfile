@@ -20,5 +20,5 @@ RUN test -x /home/runner/externals/node24/bin/node && test -x /usr/bin/openssl &
     install -m 0444 deploy/ack/runners/pilot-process.ts pilot-process.ts
 ENV HOME=/tmp PATH=/home/runner/externals/node24/bin:/usr/local/bin:/usr/bin:/bin
 USER 1002:1002
-RUN --network=none /home/runner/externals/node24/bin/node deploy/ack/runners/pilot-image-check.ts
+RUN --network=none result="$(/home/runner/externals/node24/bin/node deploy/ack/runners/pilot-image-check.ts)" && test "$result" = PILOT_IMAGE_CHECKED
 ENTRYPOINT ["/home/runner/externals/node24/bin/node","deploy/ack/pilot-deploy.ts"]

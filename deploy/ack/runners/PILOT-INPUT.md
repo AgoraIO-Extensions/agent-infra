@@ -33,6 +33,9 @@
 ## 安装与对账
 
 继续使用[原安装身份和目标](SECRET-INSTALLATION.md)。以下各命令分开执行，只有原授权方核准对应阶段后才能继续。
+计划中的 installer 是配置原维护者，对应 control.json 的 writer。控制记录中的 installer 是原集群安装方。
+原维护者在提交和原操作核对时须能具名 GET。其本人用 SelfSubjectAccessReview 验权，另按完整主体和组对安装方、
+保管方、观察身份、原部署 OIDC 和部署 ServiceAccount 做拒绝检查。一次性读者只在另行核定的取包窗口持有读权。
 PILOT_INPUT_PLAN 仅指向两个仓库之外、原维护者持有的 0700 私有目录内的 0600 普通文件。
 [计划结构](pilot-input-installation.ts) 含 binding、installer、operation、helmMain、capacityBytes、files、
 aliasTargets、references、sha256、scopeSha256、namespaceUid、notBefore、expires。
@@ -73,13 +76,40 @@ node deploy/ack/runners/install.ts pilot-prepare --deployment-root "$DEPLOYMENT_
 不得通过这里的程序变更控制面或共享权限。若无法执行现有的身份核查、授权审查、准入回读及服务端拒绝探针则停止。
 
 ```sh
+node deploy/ack/runners/install.ts pilot-intent --deployment-root "$DEPLOYMENT_ROOT"
+```
+
+先持久化 submitted 意图，成功只报 PILOT_INPUT_AWAITING_WITNESS，不提交对象。
+[独立保管方](PILOT-CUSTODY.md)核定这一项，条件推进、回读并将最新链头只读投射到 witness.json。
+每次等待见证都须按此顺序完成。投射不能由本机写者生成，双方未一致时下一步拒绝。
+
+```sh
 node deploy/ack/runners/install.ts pilot-submit --deployment-root "$DEPLOYMENT_ROOT"
 ```
 
-提交前按原计划重建，检查受限授权和准入，拒绝同名对象。先持久化提交意图，只允许一次原名 CREATE。
-意图与独立见证逐项相符后才可发送。失联后只能受限查证原操作，即使尚未收到创建响应也不得补送。
-不使用 apply、patch 或更新。保留所有前版。正常响应记录 UID，并立即具名 GET 比对完整不可变内容。
-若进程中断、冲突、响应丢失或状态不明，只允许下面的只读对账。
+提交前按原计划重建，复查受限授权和准入，拒绝同名对象。仅匹配已见证的新协议意图时，
+在原操作目录排他写入版号加 .attempt 并同步落盘，随后只允许一次原名 CREATE。该目录须保留完整且不能回退。
+旧协议、已占用或不确定时不能重提。成功将响应 UID 和资源版本留在 .created，报 PILOT_INPUT_AWAITING_AUDIT。
+保留所有前版。禁止 apply、patch、删除或重试。失联后只按原操作对账。
+
+原权限方只在能独立核实唯一成功的原生创建事件时，按[审计投射](pilot-creation.ts)在受保护 control 根下
+提供原操作 UUID 加 .creation.json。取原 API 审计的 auditId、stage、verb、响应 code、创建时刻 createdAt、
+user、namespace、resource、name、响应 UID 和 resourceVersion，联合固定的 clusterUid、namespaceUid、
+原操作与计划摘要。仅保留这些核对字段，不投射请求正文。缺原事件、缺响应元数据或不能排除重建均保持未知。
+静态批准、写者回执和现存对象的 UID 均不能替代该原件。
+
+```sh
+node deploy/ack/runners/install.ts pilot-observe --deployment-root "$DEPLOYMENT_ROOT"
+```
+
+独立审计、已有原响应与首次具名回读一致，才记录 observed。收到 PILOT_INPUT_AWAITING_WITNESS 后等独立见证。
+
+```sh
+node deploy/ack/runners/install.ts pilot-confirm --deployment-root "$DEPLOYMENT_ROOT"
+```
+
+重新核对同一原件和完整内容，记录 confirmed 并再次等待独立见证。只有两端最新历史都确认后，执行端才可取用。
+不能把下列只读查询的成功用于推进历史。
 
 ```sh
 node deploy/ack/runners/install.ts pilot-status --deployment-root "$DEPLOYMENT_ROOT"
@@ -155,7 +185,9 @@ node deploy/ack/runners/install.ts pilot-reader-withdraw --deployment-root "$DEP
 node deploy/ack/runners/install.ts pilot-reader-reconcile --deployment-root "$DEPLOYMENT_ROOT"
 ```
 
-只允许对原绑定按 UID 和资源版本提交一次条件撤回。未知时保留原意图，reconcile 只回读原绑定及主体权限。
+verify 在当前独立批准、见证、运行中的原任务和原执行单元、有效续租、未领取、无撤回意图、
+原生角色和绑定及具名权限前后复核一致时才报 PILOT_READER_BOUND。撤回、已领取、过期、替代或残缺时拒绝。
+原批准失效不会授予读权，也不妨碍原安装方撤除已核明的原绑定。只允许对原绑定按 UID 和资源版本提交一次条件撤回。未知时保留原意图，reconcile 只回读原绑定及主体权限。
 PILOT_READER_WITHDRAWN 仅表示原绑定已消失且该次具名 GET 被拒，执行资源撤除另核。
 各命令成功退出 0，拒绝或未知退出 1，只输出固定结论。现有正式来源未接通时不能取得成功结论。
 

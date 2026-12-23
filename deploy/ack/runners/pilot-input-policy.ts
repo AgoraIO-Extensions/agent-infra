@@ -1,3 +1,4 @@
+import type {Control} from "./pilot-control.ts";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -132,9 +133,13 @@ export function authorizePilotRequest(window: PilotWindow | undefined, actor: Pi
 
 // Check the effective API decisions, not just a list of Roles. The ordinary
 // deployment principal may access its existing materials, never this input.
-export function negativePilotSubjects(version: string, writer: string) {
+export function negativePilotSubjects(version: string, control: Control) {
 	const name = pilotKey(version);
-	return [writer, pilotOidcUser, productionDeployServiceAccount].flatMap(user => [
+	const {writer,installer,observer,custodian}=control.subjects;
+	assert(new Set([writer,installer,observer,custodian,pilotOidcUser,productionDeployServiceAccount]).size===6);
+	const profiles=new Map([[installer,control.groups.installer],[observer,control.groups.observer],[custodian,control.groups.custodian]]);
+	for(const [user,groups] of profiles)assert(user && groups?.includes("system:authenticated"));
+	return [installer,observer,custodian,pilotOidcUser,productionDeployServiceAccount].flatMap(user => [
 		{ user, resourceAttributes: { namespace: pilotNamespace, resource: "secrets", verb: "get", name } },
 		{ user, resourceAttributes: { namespace: pilotNamespace, resource: "secrets", verb: "list" } },
 		{ user, resourceAttributes: { namespace: pilotNamespace, resource: "secrets", verb: "watch" } },
@@ -147,6 +152,6 @@ export function negativePilotSubjects(version: string, writer: string) {
 		{ user, resourceAttributes: { namespace: pilotNamespace, resource: "pods", subresource: "exec", verb: "create" } },
 		{ user, resourceAttributes: { namespace: pilotNamespace, resource: "serviceaccounts", subresource: "token", verb: "create" } },
 		{ user, resourceAttributes: { resource: "users", verb: "impersonate" } },
-	]).map(spec => ({ ...spec, groups: spec.user === productionDeployServiceAccount ?
-		["system:authenticated", "system:serviceaccounts", "system:serviceaccounts:" + pilotNamespace] : ["system:authenticated"] }));
+	]).map(spec => ({ ...spec, groups: profiles.get(spec.user) ?? (spec.user === productionDeployServiceAccount ?
+		["system:authenticated", "system:serviceaccounts", "system:serviceaccounts:" + pilotNamespace] : ["system:authenticated"]) }));
 }

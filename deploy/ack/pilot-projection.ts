@@ -32,8 +32,8 @@ export function projectPilotCredential(work:string,execution:PilotExecution) {
 		const fileKey=join(work,"tls.key");
 		writeFileSync(fileKey,key,{flag:"wx",mode:0o600});
 		const config=join(work,"request.cnf");
-		writeFileSync(config,"[req]\ndistinguished_name=dn\n[dn]\n",{flag:"wx",mode:0o600});
-		const csr=execFileSync("/usr/bin/openssl",["req","-new","-config",config,"-key",fileKey,
+		writeFileSync(config,"[req]\nstring_mask=utf8only\ndistinguished_name=dn\n[dn]\n",{flag:"wx",mode:0o600});
+		const csr=execFileSync("/usr/bin/openssl",["req","-new","-sha256","-config",config,"-key",fileKey,
 			"-subj","/CN="+pilotReaderSubject(grant)],{env:{},cwd:"/",stdio:["ignore","pipe","pipe"],timeout:5000});
 		const body={apiVersion:"certificates.k8s.io/v1",kind:"CertificateSigningRequest",metadata:{name},
 			spec:{request:csr.toString("base64"),signerName:"kubernetes.io/kube-apiserver-client",expirationSeconds:600,usages:["client auth"]}};

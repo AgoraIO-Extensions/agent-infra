@@ -53,9 +53,10 @@ test("the execution image includes the deployment commit's Worker dependency and
 		"package.json",
 		"packages",
 	]);
-	assert.match(
-		dockerfile,
-		/USER 1002:1002\nRUN --network=none \/home\/runner\/externals\/node24\/bin\/node deploy\/ack\/runners\/pilot-image-check.ts\nENTRYPOINT/,
+	assert.ok(
+		dockerfile.includes(
+			'USER 1002:1002\nRUN --network=none result="$(/home/runner/externals/node24/bin/node deploy/ack/runners/pilot-image-check.ts)" && test "$result" = PILOT_IMAGE_CHECKED\nENTRYPOINT',
+		),
 	);
 	const load = () =>
 		spawnSync(
@@ -166,4 +167,41 @@ test("image review exports only a fixed public tree, creates an isolated synthet
 	assert.equal(bad.status, 1);
 	assert.equal(bad.stderr, "PILOT_REVIEW_CONTEXT_INVALID\n");
 	assert.equal(bad.stdout, "");
+});
+
+test("a missing import.meta.main or missing probe receipt cannot make a build green", (t) => {
+	const options = scratch(t);
+	const path = join(options.cwd, "probe.ts");
+	const source = readFileSync(
+		"deploy/ack/runners/pilot-image-check.ts",
+		"utf8",
+	);
+	for (const main of ["undefined", "false", "true"]) {
+		writeFileSync(path, source.replaceAll("import.meta.main", main));
+		const result = spawnSync(process.execPath, [path], options);
+		assert.equal(result.status, 1);
+		assert.equal(result.stdout, "");
+		assert.equal(result.stderr, "PILOT_IMAGE_INVALID\n");
+	}
+	const step = dockerfile
+		.split("\n")
+		.find((line) => line.startsWith("RUN --network=none result="))
+		.slice("RUN --network=none ".length)
+		.replace(
+			"/home/runner/externals/node24/bin/node deploy/ack/runners/pilot-image-check.ts",
+			"probe",
+		);
+	for (const [cmd, expected] of [
+		["true", 1],
+		["echo WRONG", 1],
+		["echo PILOT_IMAGE_CHECKED; return 1", 1],
+		["echo PILOT_IMAGE_CHECKED", 0],
+	]) {
+		const result = spawnSync(
+			"/bin/sh",
+			["-c", `probe() { ${cmd}; }; ${step}`],
+			options,
+		);
+		assert.equal(result.status, expected);
+	}
 });

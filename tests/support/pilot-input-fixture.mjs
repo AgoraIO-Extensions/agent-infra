@@ -78,7 +78,7 @@ export function fixture(t, noisy = false) {
 		state.role =
 			action === "prepare"
 				? "pilot-prepare"
-				: action === "status"
+				: ["status", "observe", "confirm"].includes(action)
 					? "pilot-status"
 					: action === "revoked"
 						? "revoked"
@@ -88,6 +88,8 @@ export function fixture(t, noisy = false) {
 		const { readAuthority } = serviceModule;
 		for (const name of [
 			"witness.json",
+			"control.json",
+			...(state.creation ? [`${plan.operation}.creation.json`] : []),
 			`${plan.operation}.review.json`,
 			`${plan.operation}.${state.role}.json`,
 		]) {

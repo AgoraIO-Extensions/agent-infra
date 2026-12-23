@@ -121,6 +121,11 @@ export function pilotReviews(version: string, purpose: PilotGrant["purpose"] | "
 	for (const verb of ["list", "watch", "deletecollection"]) checks.push(pilotReview({ ...secret, verb }, false));
 	for (const verb of ["list", "watch", "patch", "update", "delete"]) checks.push(pilotReview({ ...secret, verb, name }, false));
 	checks.push(pilotReview({ ...secret, verb: "create" }, purpose === "pilot-create"));
+	if (purpose !== "pilot-read") {
+		for(const [resource, subresource] of [["pods"],["pods","exec"],["serviceaccounts","token"]])
+			checks.push(pilotReview({namespace:pilotNamespace,verb:"create",resource,...(subresource&&{subresource})},false));
+		checks.push(pilotReview({resource:"users",verb:"impersonate"},false));
+	}
 	if (purpose === "pilot-read") {
 		// A named GET must not silently turn the reader into a deployment client.
 		for (const access of [

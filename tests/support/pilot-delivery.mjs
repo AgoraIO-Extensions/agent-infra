@@ -21,16 +21,13 @@ export function run(f, action, scenario = "normal") {
 			? "pilot-prepare"
 			: action === "revoked"
 				? "revoked"
-				: action === "status"
+				: ["status", "observe", "confirm"].includes(action)
 					? "pilot-status"
 					: "pilot-create";
 	return installPilotInput(
 		{ ...f.selection, action: `pilot-${action}` },
 		{
-			readAuthority: (name) =>
-				name === "witness.json"
-					? witnessDelivery(f.state, f.records)
-					: readAuthority(f.state, name),
+			readAuthority: (name) => readAuthority(f.state, name),
 			kubectl: async (args, input) => service(f.state, "writer", args, input),
 		},
 	);
@@ -40,17 +37,17 @@ export function witness(f, n) {
 }
 export async function publish(f) {
 	assert.equal(await run(f, "prepare"), "PILOT_INPUT_PREPARED\n");
-	assert.equal(await run(f, "submit"), "PILOT_INPUT_CONFIRMED\n");
+	assert.equal(await run(f, "intent"), "PILOT_INPUT_AWAITING_WITNESS\n");
+	witness(f, 2);
+	assert.equal(await run(f, "submit"), "PILOT_INPUT_AWAITING_AUDIT\n");
+	assert.equal(await run(f, "observe"), "PILOT_INPUT_AWAITING_WITNESS\n");
+	witness(f, 3);
+	assert.equal(await run(f, "confirm"), "PILOT_INPUT_AWAITING_WITNESS\n");
 	witness(f, 4);
 }
-export function consume(
-	f,
-	changes = {},
-	scenario = "normal",
-	publication = undefined,
-) {
+export function beginRead(f, publication, scenario = "normal") {
 	useDeliveryOwner(() => f.state);
-	const work = mkdtempSync(join(f.dir, "reader-"));
+
 	const execution = {
 		workflowSha: "1".repeat(40),
 		run: "111",
@@ -66,6 +63,16 @@ export function consume(
 	f.state.role = "pilot-read";
 	f.state.authority.execution = execution;
 	f.state.scenario = scenario;
+	return execution;
+}
+export function consume(
+	f,
+	changes = {},
+	scenario = "normal",
+	publication = undefined,
+) {
+	const execution = beginRead(f, publication, scenario);
+	const work = mkdtempSync(join(f.dir, "reader-"));
 	const kube = (client) => (args, timeout, input) => {
 		assert.ok(timeout > 0 && timeout <= 30000);
 		const result = service(f.state, client, args, input);
@@ -77,7 +84,7 @@ export function consume(
 		f.app,
 		publication ?? { source: { sha: f.sourceSha } },
 		{ ...execution, ...changes },
-		undefined,
+		f.state.selectedIdentity,
 		kube("ordinary"),
 		kube("reader"),
 		issuedGrant(f.state),

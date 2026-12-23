@@ -41,12 +41,17 @@ async function verify() {
 	assert(typeof catalog.parseAdoptedTemplateValidationV2 === "function");
 }
 
-if (import.meta.main) {
-	try {
-		await verify();
-		console.info("PILOT_IMAGE_CHECKED");
-	} catch {
-		console.error("PILOT_IMAGE_INVALID");
-		process.exitCode = 1;
-	}
+// This file is a command only. An unsupported runtime must fail explicitly,
+// even when it does not expose import.meta.main.
+try {
+	assert(import.meta.main === true && process.argv.length === 2 && process.execArgv.length === 0 &&
+		process.execPath === "/home/runner/externals/node24/bin/node" &&
+		process.argv[1] === "/opt/pilot/deploy/ack/runners/pilot-image-check.ts" &&
+		pathToFileURL(process.argv[1]).href === import.meta.url &&
+		Number(process.versions.node.split(".")[1]) >= 2);
+	await verify();
+	console.info("PILOT_IMAGE_CHECKED");
+} catch {
+	console.error("PILOT_IMAGE_INVALID");
+	process.exitCode = 1;
 }

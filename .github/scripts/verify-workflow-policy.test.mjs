@@ -1638,7 +1638,8 @@ test("pilot uses the existing production Environment, identity and write queue f
   assert.ok(pilot);
   const job = pilot.jobs.deploy;
   assert.equal(job["runs-on"], "agent-infra-pilot");
-  assert.match(job.steps.at(-1).run, /export -n "\$key"/);
+  assert.match(job.steps.at(-1).run, /unset -v "\$key"/);
+  assert.ok(!job.steps.some(step => step.with?.path === "app" || step.run?.includes("run build")));
   assert.doesNotMatch(job.steps.at(-1).run, /NODE_OPTIONS|NODE_PATH|--import|--loader/);
   assert.equal(job.environment, "production");
   assert.equal(job.permissions["id-token"], "write");
@@ -1660,7 +1661,7 @@ test("pilot uses the existing production Environment, identity and write queue f
     workflow => { delete workflow.jobs.deploy.permissions["id-token"]; },
     workflow => { workflow.jobs.deploy.steps[0].with.ref = "main"; },
     workflow => { workflow.jobs.deploy.steps.find(step => step.id === "release").env.PILOT_TAG = "v1.2.3"; },
-    workflow => { workflow.jobs.deploy.steps.find(step => step.with?.path === "app").with.ref = "${{ inputs.tag }}"; },
+    workflow => { workflow.jobs.deploy.steps.push({run: "pnpm -C app run build"}); },
     workflow => { workflow.jobs.deploy.steps.at(-1).env.PILOT_HELM_COMMIT = "main"; },
     workflow => { delete workflow.jobs.deploy.steps.at(-1).env.PILOT_JOB_ID; },
     workflow => { workflow.jobs.deploy.steps.at(-1).env.PILOT_PUBLICATION_SHA256 = "self-reported"; },

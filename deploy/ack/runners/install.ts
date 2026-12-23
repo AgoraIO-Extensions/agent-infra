@@ -50,7 +50,8 @@ async function approvedRepository(root: string) {
 async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
 	const [command, ...options] = args;
 	const lease = command === "pilot-reader-verify" || command === "pilot-reader-withdraw" || command === "pilot-reader-reconcile";
-	const pilot = command === "pilot-policy" || command === "pilot-prepare" || command === "pilot-submit" || command === "pilot-status" || command === "pilot-revoked";
+	const pilot = command === "pilot-policy" || command === "pilot-prepare" || command === "pilot-intent" || command === "pilot-submit" ||
+		command === "pilot-observe" || command === "pilot-confirm" || command === "pilot-status" || command === "pilot-revoked";
 	if (pilot) assert(env.PILOT_INPUT_PLAN, "RUNNER_INSTALL_PILOT_PLAN_REQUIRED");
 	const fourEntry = command === "four-entry-check" || command === "four-entry-install" ||
 		command === "four-entry-verify" || command === "four-entry-reconcile";
@@ -116,11 +117,13 @@ async function install(args: string[], env: NodeJS.ProcessEnv, signal: AbortSign
 		if (pilot) {
 			assert(repository, "RUNNER_INSTALL_REPOSITORY_INVALID");
 			const { installPilotInput } = await import("./pilot-input-installation.ts");
+			const {controlRoot}=await import("./pilot-control.ts");
 			const { readPilotAuthority } = await import("../pilot-authority.ts");
 			report = await installPilotInput({
 				action: command, root, clusterUid, username: identity.status.userInfo.username,
 				repository: repository.repository, planPath: env.PILOT_INPUT_PLAN!, app: env.AGENT_INFRA_SOURCE_WORKTREE,
-			}, { kubectl: io.kubectl, readAuthority: readPilotAuthority });
+			}, { kubectl: io.kubectl, readAuthority: key => readPilotAuthority(key,
+				key==="control.json" || key.endsWith(".creation.json") ? controlRoot : undefined) });
 		} else if (lease) {
 			const { pilotReaderLease } = await import("./pilot-reader-access.ts");
 			const { readPilotAuthority } = await import("../pilot-authority.ts");

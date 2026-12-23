@@ -52,6 +52,8 @@ export async function pilotReaderLease(action: "verify" | "withdraw" | "reconcil
 		};
 		current();
 		const record = join(recordDirectory, name + ".withdraw");
+		const pending = () => lstatSync(record,{throwIfNoEntry:false}) ||
+			lstatSync(join(recordDirectory,"pilot-"+grant.useOperation+"-withdraw"),{throwIfNoEntry:false});
 		const intent = JSON.stringify({ name, uid: receipt.uid, resourceVersion: receipt.resourceVersion, marker: receipt.marker });
 		const read = async (kind: string) => {
 			const result = await io.kubectl(["get", kind, name, "-n", namespace, "--ignore-not-found", "-o", "json"]);
@@ -79,6 +81,7 @@ export async function pilotReaderLease(action: "verify" | "withdraw" | "reconcil
 		const reconcile = async () => {
 			assert(localSource(record).text === intent && !await read("RoleBinding"));
 			await allowed(false);
+			assert(!await read("RoleBinding"));
 			current();
 			return "PILOT_READER_WITHDRAWN";
 		};
@@ -89,9 +92,13 @@ export async function pilotReaderLease(action: "verify" | "withdraw" | "reconcil
 		if (action === "verify") {
 			pilotGrant({ username: subject, groups: allGroups }, "pilot-read",
 				{ version: grant.binding.version, sha256: grant.sha256 }, grant, grant.execution);
-			assert(isDeepStrictEqual((await read("Role"))?.rules, role.rules));
+			const original = await read("Role");
+			assert(!pending() && original?.metadata.uid && original.metadata.resourceVersion &&
+				isDeepStrictEqual(original.rules, role.rules));
 			await allowed(true);
+			assert(isDeepStrictEqual(original, await read("Role")) && isDeepStrictEqual(live, await read("RoleBinding")));
 			current();
+			assert(!pending());
 			return "PILOT_READER_BOUND";
 		}
 		assert(action === "withdraw");

@@ -48,7 +48,14 @@ node deploy/ack/runners/pilot-custody.ts reconcile "$change"
 check 只读，成功退出 0 并报 PILOT_CUSTODY_CHECKED。apply 在保管方核准后排他记录意图，按原 UID 和资源版本
 只尝试一次条件替换，完整回读成功报 PILOT_CUSTODY_CONFIRMED。失败或未知退出 1，只报 PILOT_CUSTODY_UNCONFIRMED。
 中断、冲突或迟到写只允许 reconcile 按原号查证。旧值、替换件和任何不一致均不能确认，禁止重试或换号。
-本机历史和独立见证必须逐项一致才可执行下一动作。不得从当前 Secret 的 UID 反推此前丢失的创建响应。
+本机历史和独立见证必须逐项一致才可执行下一动作。保管方按 [写端次序](PILOT-INPUT.md)
+分别处理 submitted、observed、confirmed。每次从自己的前序、原始批准及原操作证据复算下一项，
+完成条件更新和独立回读后才更新写方只读的 witness.json。写方读取见证本身不推进记录。
+writer 的 pilot-intent、pilot-submit 核同一创建许可，pilot-observe、pilot-confirm、pilot-status 核原操作查询许可。
+这些动作的 records 为 plan 与 permit 两个摘要。submitted、requireTip、requireOriginal、observed、confirmed
+只预先绑定 [creationIntent](pilot-creation.ts) 计算的 intent，不在批准时预填 UID。
+observed 和 confirmed 的 UID 由受控客户端从创建后的独立审计取出，再由保管方推进时复核。
+不得从当前 Secret 的 UID 反推此前丢失的创建响应。
 
 ## 离线核对
 

@@ -11,6 +11,8 @@ import {
 } from "../pilot-version.ts";
 import { checkPilotWindow, currentPilotEvidence } from "../pilot-current.ts";
 import { checkPrivateReview, type PilotPlan } from "./pilot-version-check.ts";
+import { creationIntent, originalCreation } from "./pilot-creation.ts";
+import type { Control } from "./pilot-control.ts";
 import { createOnce, localSource, pilotRegistration } from "./pilot-registration.ts";
 import { type historyInstallClient } from "./history-install-client.ts";
 import { denied, negativePilotSubjects, pilotAdmission } from "./pilot-input-policy.ts";
@@ -21,7 +23,7 @@ const unknown = "RUNNER_INSTALL_PILOT_RESULT_UNKNOWN";
 type Client = Pick<Awaited<ReturnType<typeof historyInstallClient>>, "kubectl"> & {
 	readAuthority(name: string): unknown;
 };
-export type PilotAction = "pilot-policy" | "pilot-prepare" | "pilot-submit" | "pilot-status" | "pilot-revoked";
+export type PilotAction = "pilot-policy" | "pilot-prepare" | "pilot-intent" | "pilot-submit" | "pilot-observe" | "pilot-confirm" | "pilot-status" | "pilot-revoked";
 type Plan = PilotPlan;
 type Selection = {
 	action: PilotAction;
@@ -48,7 +50,7 @@ function approvedPlan(input: Selection, io: Client) {
 	const rootPath = dirname(directory);
 	assert(directory === join(rootPath, operation) && typeof namespaceUid === "string" &&
 		/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u.test(namespaceUid) && namespaceUid !== clusterUid && namespaceUid !== binding.namespaceUid);
-	if (!["pilot-status", "pilot-revoked"].includes(input.action)) checkPilotWindow(notBefore, expires);
+	if (!["pilot-status", "pilot-observe","pilot-confirm","pilot-revoked"].includes(input.action)) checkPilotWindow(notBefore, expires);
 	const registration = pilotRegistration(rootPath, binding.version, operation, () =>
 		io.readAuthority("witness.json") as { sequence: number; sha256: string });
 	const receipt = join(directory, binding.version);
@@ -62,7 +64,10 @@ async function checkIsolation(io: Client, plan: Plan, purpose: PilotGrant["purpo
 		assert(result.status === 0);
 		review.verify(result.stdout);
 	}
-	for (const spec of negativePilotSubjects(plan.binding.version, plan.installer)) {
+	const control=io.readAuthority("control.json") as Control;
+	assert(control.subjects.writer===plan.installer && control.clusterUid===plan.binding.clusterUid &&
+		control.namespaceUid===plan.namespaceUid && control.installation===plan.binding.installationId);
+	for (const spec of negativePilotSubjects(plan.binding.version, control)) {
 		const apiVersion = "authorization.k8s.io/v1";
 		const kind = "SubjectAccessReview";
 		const result = await io.kubectl(["create", "--raw", "/apis/" + apiVersion + "/subjectaccessreviews", "-f", "-"],
@@ -106,7 +111,8 @@ async function denialProbe(io: Client, candidate: ReturnType<typeof pilotSecret>
 }
 
 export async function installPilotInput(input: Selection, io: Client) {
-	let attempted = input.action === "pilot-status";
+	const auditAction=["pilot-status","pilot-observe","pilot-confirm"].includes(input.action);
+	let attempted = auditAction;
 	try {
 		const { registration, plan, source, planSha256, digestPath, policyPath } = approvedPlan(input, io);
 		const { binding, installer, operation } = plan;
@@ -119,7 +125,7 @@ export async function installPilotInput(input: Selection, io: Client) {
 				io.readAuthority("witness.json") as {sequence:number; sha256:string},
 				{ plan: planSha256, ...(permit && { permit: pilotDigest(JSON.stringify(permit)) }) });
 			if (permit) currentWindow(permit);
-			if (!["pilot-status", "pilot-revoked"].includes(input.action)) checkPilotWindow(plan.notBefore, plan.expires);
+			if (!["pilot-status", "pilot-observe","pilot-confirm","pilot-revoked"].includes(input.action)) checkPilotWindow(plan.notBefore, plan.expires);
 		};
 		if (input.action === "pilot-revoked") {
 			recheck();
@@ -128,7 +134,10 @@ export async function installPilotInput(input: Selection, io: Client) {
 			return "PILOT_UNBOUND_ACCESS_DENIED\n";
 		}
 		const state = registration.status();
-		assert(attempted ? ["submitted", "observed", "confirmed"].includes(state) : state === "reserved");
+		if(input.action==="pilot-status")assert(["submitted","observed","confirmed"].includes(state));
+		else if(input.action==="pilot-submit" || input.action==="pilot-observe")assert(state==="submitted");
+		else if(input.action==="pilot-confirm")assert(state==="observed");
+		else assert(state==="reserved");
 		if (input.action === "pilot-policy") {
 			recheck();
 			createOnce(policyPath, JSON.stringify({ apiVersion: "v1", kind: "List",
@@ -136,7 +145,7 @@ export async function installPilotInput(input: Selection, io: Client) {
 			return "PILOT_POLICY_PROPOSED\n";
 		}
 		const { sha256, scopeSha256, namespaceUid, notBefore, expires } = plan;
-		const purpose = input.action === "pilot-status" ? "pilot-status" : input.action === "pilot-prepare" ? "pilot-prepare" : "pilot-create";
+		const purpose = auditAction ? "pilot-status" : input.action === "pilot-prepare" ? "pilot-prepare" : "pilot-create";
 		const checked = async (args: string[]) => {
 			const result = await io.kubectl(args);
 			assert(result.status === 0);
@@ -152,13 +161,15 @@ export async function installPilotInput(input: Selection, io: Client) {
 				assert(input.app && permit.approvedAppSha && permit.approvedMainSha &&
 					isDeepStrictEqual(pilotSelection(input.app, permit.approvedAppSha, permit.approvedMainSha), { version, sha256 }));
 			}
-			assert(actor.username === installer && isDeepStrictEqual(auth.binding, binding) &&
+			const control = io.readAuthority("control.json") as Control;
+			assert(actor.username === installer && actor.username === control.subjects.writer &&
+				isDeepStrictEqual(actor.groups,control.groups.writer) && isDeepStrictEqual(auth.binding, binding) &&
 				auth.operation === operation && auth.planSha256 === planSha256);
 			recheck(auth);
 			return auth;
 		};
 		const grant = await authorize();
-		if (purpose !== "pilot-status") await checkAdmission(io, plan, planSha256);
+		if (purpose !== "pilot-status" && input.action!=="pilot-intent") await checkAdmission(io, plan, planSha256);
 		const selection = { version, sha256, scopeSha256: grant.scopeSha256 };
 		const build = () => buildPilotInput(input.root, binding, plan.helmMain, plan.files, plan.aliasTargets, plan.references, selection);
 		if (input.action === "pilot-prepare") {
@@ -172,6 +183,15 @@ export async function installPilotInput(input: Selection, io: Client) {
 		}
 		const prepared = localSource(digestPath);
 		assert(prepared.text === sha256);
+		const original={operation,version,installer,planSha256,sha256,scopeSha256,namespaceUid,clusterUid:binding.clusterUid};
+		const intentHash=creationIntent(original);
+		if (input.action==="pilot-intent") {
+			prepared.requireUnchanged();
+			recheck(grant);
+			registration.start(intentHash);
+			return "PILOT_INPUT_AWAITING_WITNESS\n";
+		}
+		const ticket = input.action==="pilot-submit" ? registration.ticket(intentHash) : undefined;
 		const getNamespace = async (key: string) => JSON.parse(await checked(["get", "namespace", key, "-o", "json"])).metadata;
 		const materials = await getNamespace(pilotNamespace);
 		const ns = await getNamespace("agent-infra");
@@ -180,25 +200,32 @@ export async function installPilotInput(input: Selection, io: Client) {
 			ns.labels["agent-infra.agora.io/environment"] === "prod" &&
 			ns.labels["agent-infra.agora.io/bootstrap-id"] === binding.installationId);
 		await checkIsolation(io, plan, purpose);
-		const intent = JSON.stringify({ name, operation, planSha256, sha256, scopeSha256: grant.scopeSha256, namespaceUid: grant.namespaceUid });
 		const get = ["get", "secret", name, "-n", pilotNamespace, "-o", "json"];
-		const intentHash = pilotDigest(intent);
-		const verify = async (originalUid?: string) => {
-			assert(!originalUid || !grant.createdUid || grant.createdUid === originalUid);
+		const responseFile=join(dirname(input.planPath),version+".created");
+		if (auditAction) {
+			registration.requireAttempt(intentHash);
+			const recorded=registration.requireOriginal(intentHash);
+			const readAudit=()=>io.readAuthority(operation+".creation.json") as {createdAt:number};
+			const audit=readAudit();
+			const created=originalCreation(original,intentHash,audit);
+			assert(audit.createdAt>=notBefore && audit.createdAt<expires &&
+				(!recorded || created.uid===recorded) && (!grant.createdUid || created.uid===grant.createdUid));
+			if(lstatSync(responseFile,{throwIfNoEntry:false}))
+				assert(isDeepStrictEqual(pilotJson(localSource(responseFile).text),created));
 			currentWindow(grant);
-			const live = await checked(get);
-			// The original response or an independent audit binding may attest
-			// the UID. Never promote the UID supplied by this GET itself.
-			const uid = originalUid ?? grant.createdUid;
-			assert(uid);
-			verifyPilotSecret(live, grant, uid);
-			assert(isDeepStrictEqual(grant, await authorize()));
+			const live=await checked(get);
+			verifyPilotSecret(live,grant,created.uid);
+			assert(pilotJson(live).metadata.resourceVersion===created.resourceVersion &&
+				isDeepStrictEqual(grant,await authorize()) && isDeepStrictEqual(audit,readAudit()));
 			source.requireUnchanged();
 			prepared.requireUnchanged();
-			return "PILOT_INPUT_CONFIRMED\n";
-		};
-		if (purpose === "pilot-status") return await verify(registration.requireOriginal(intentHash));
-		assert(input.action === "pilot-submit");
+			if(input.action==="pilot-status")return "PILOT_INPUT_CONFIRMED\n";
+			const witness=io.readAuthority("witness.json") as {sequence:number;sha256:string};
+			if(input.action==="pilot-observe")registration.observe(intentHash,created.uid,witness);
+			else registration.confirm(intentHash,created.uid,witness);
+			return "PILOT_INPUT_AWAITING_WITNESS\n";
+		}
+		assert(input.action==="pilot-submit" && ticket);
 		const bytes = build();
 		assert(bytes.length <= plan.capacityBytes && isDeepStrictEqual(readPilotInput(bytes, selection).binding, binding));
 		const candidate = pilotSecret(selection, operation, bytes, planSha256);
@@ -210,8 +237,7 @@ export async function installPilotInput(input: Selection, io: Client) {
 		prepared.requireUnchanged();
 		currentWindow(grant);
 		attempted = true;
-		const ownIntent = registration.start(intentHash);
-		registration.requireTip(ownIntent);
+		registration.requireTip(ticket);
 		recheck(grant);
 		const result = await io.kubectl(["create", "--raw", "/api/v1/namespaces/" + pilotNamespace + "/secrets", "-f", "-"],
 			JSON.stringify(candidate));
@@ -220,12 +246,10 @@ export async function installPilotInput(input: Selection, io: Client) {
 		assert(result.status === 0);
 		const uid = JSON.parse(result.stdout)?.metadata?.uid;
 		assert(typeof uid === "string" && /^[a-zA-Z0-9-]{1,128}$/u.test(uid));
-		const observed = registration.observe(intentHash, uid, ownIntent);
 		verifyPilotSecret(result.stdout, grant, uid);
-		const resultText = await verify(uid);
-		registration.confirm(intentHash, uid, observed);
-		assert(registration.status() === "confirmed");
-		return resultText;
+		const resourceVersion=pilotJson(result.stdout).metadata.resourceVersion;
+		createOnce(responseFile,JSON.stringify({uid,resourceVersion}));
+		return "PILOT_INPUT_AWAITING_AUDIT\n";
 	} catch {
 		throw new Error(attempted ? unknown : invalid);
 	}

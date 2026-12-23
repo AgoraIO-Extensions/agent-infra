@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { pilotNamespace, pilotDigest, pilotKey, pilotSha256 } from "../pilot-version.ts";
+import { verifyReaderRequest } from "./pilot-csr.ts";
 import { pilotReaderAccess } from "./pilot-reader-access.ts";
 import type { PilotGrant } from "../pilot-access.ts";
 import { atom, controlRoles, pilotPool, runnerNamespace, type Control } from "./pilot-control.ts";
@@ -84,7 +85,8 @@ export function approvalRole(subject:string,name:string) {
 export function approvedCsr(csr:any,grant:PilotGrant,request:{uid:string;resourceVersion:string;sha256:string},subject:string) {
 	const {binding}=pilotReaderAccess(grant);
 	assert(csr.kind==="CertificateSigningRequest" && csr.apiVersion==="certificates.k8s.io/v1" &&
-		csr.metadata.name===binding.metadata.name && csr.metadata.uid===request.uid &&
+		csr.metadata.name===binding.metadata.name && typeof request.uid==="string" && request.uid &&
+		typeof request.resourceVersion==="string" && request.resourceVersion && csr.metadata.uid===request.uid &&
 		csr.metadata.resourceVersion===request.resourceVersion && !csr.metadata.deletionTimestamp &&
 		csr.spec.signerName==="kubernetes.io/kube-apiserver-client" && csr.spec.username===subject &&
 		isDeepStrictEqual(csr.spec.usages,["client auth"]) && !csr.status?.conditions?.length && !csr.status?.certificate &&
@@ -92,6 +94,7 @@ export function approvedCsr(csr:any,grant:PilotGrant,request:{uid:string;resourc
 		Date.now()+600000<=grant.expires);
 	const bytes=Buffer.from(csr.spec.request,"base64");
 	assert(bytes.length>0 && bytes.toString("base64")===csr.spec.request && pilotDigest(bytes)===request.sha256);
+	verifyReaderRequest(bytes,grant);
 	return {...csr,status:{conditions:[{type:"Approved",status:"True",reason:"PilotExecutionVerified",
 		message:"Restricted pilot execution",lastUpdateTime:new Date().toISOString()}]}};
 }
@@ -172,13 +175,20 @@ export function csrAccess(grant:PilotGrant,control:Control) {
 		failurePolicy:"Fail",paramKind:{apiVersion:"coordination.k8s.io/v1",kind:"Lease"},matchConstraints:{matchPolicy:"Equivalent",namespaceSelector:{},objectSelector:{},resourceRules:[{apiGroups:["certificates.k8s.io"],apiVersions:["v1"],scope:"Cluster",
 			resources:["certificatesigningrequests","certificatesigningrequests/approval"],operations:["CREATE","UPDATE"]}]},
 		matchConditions:[{name:"pilot-only",expression:"request.userInfo.username == "+actor+
-			" || (request.userInfo.username == "+installer+" && request.subResource == 'approval')"}],
+			" || (request.subResource == 'approval' && (request.userInfo.username == "+installer+
+			" || object.spec.username == "+actor+"))"}],
 		validations:[{expression:"params != null && has(params.metadata.annotations) && "+
 			"'agent-infra.agora.io/pilot-csr' in params.metadata.annotations && "+
 			"object.metadata.name == params.metadata.annotations['agent-infra.agora.io/pilot-csr'] && object.spec.signerName == 'kubernetes.io/kube-apiserver-client'"+
 			" && object.spec.expirationSeconds == 600 && object.spec.usages == ['client auth'] && "+
 			"((request.operation == 'CREATE' && request.userInfo.username == "+actor+") || "+
-			"(request.subResource == 'approval' && request.userInfo.username == "+installer+" && object.spec.username == "+actor+"))",
+			"(request.subResource == 'approval' && request.userInfo.username == "+installer+" && object.spec.username == "+actor+
+			" && object.metadata.uid == params.metadata.annotations['agent-infra.agora.io/pilot-csr-uid']"+
+			" && object.metadata.resourceVersion == params.metadata.annotations['agent-infra.agora.io/pilot-csr-rv']"+
+			" && object.spec.request == oldObject.spec.request"+
+			" && string(object.spec.request) == params.metadata.annotations['agent-infra.agora.io/pilot-csr-pem']"+
+			" && size(object.status.conditions) == 1 && object.status.conditions[0].type == 'Approved'"+
+			" && object.status.conditions[0].status == 'True'))",
 			message:"PILOT_CSR_SCOPE_DENIED"}]}};
 	return [role,requestRole,requestBinding,...approvalRole(control.subjects.installer,name),policy,
 		{apiVersion:api,kind:"ValidatingAdmissionPolicyBinding",metadata:policy.metadata,

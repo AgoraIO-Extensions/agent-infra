@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { checkPilotWindow } from "./pilot-current.ts";
-import { approvedVersion, checkedHistory, installedWitness } from "./runners/pilot-custody.ts";
+import { approvedVersion, checkedHistory, installedWitness, witnessedCreation } from "./runners/pilot-custody.ts";
 import { approvalName, controlClient, journalName, uuid } from "./runners/pilot-control.ts";
 import { executionEvidence } from "./runners/pilot-session.ts";
 
@@ -27,13 +27,23 @@ export function queryPilotCustodian(request: OwnerQuery): unknown {
 			checkPilotWindow(item.notBefore,item.expires);
 			const requested = item.permissions.filter(p => p.action === request.action && p.role === io.role);
 			assert(requested.length === 1 && (!item.content || item.content.installer === io.config.subjects.writer));
-			const {records} = requested[0]!;
+			const records = {...requested[0]!.records};
 			const entry = history.versions.get(item.version);
 			assert(!entry || entry.operation === item.operation);
 			if (request.action === "reserved") assert(!entry && item.state === "reserved" && !history.operations.has(item.operation));
-			if (["submitted","verify","pilot-policy","pilot-prepare","pilot-submit"].includes(request.action)) {
+			if (["submitted","verify","pilot-policy","pilot-prepare","pilot-intent","pilot-submit","pilot-observe","pilot-confirm"].includes(request.action)) {
 				assert(item.state === "approved" && item.content);
 				if (request.action !== "submitted") assert(records.plan === item.content.planSha256);
+			}
+			if (["pilot-intent","submitted"].includes(request.action)) assert(entry?.state === "reserved");
+			if (["pilot-submit","pilot-observe"].includes(request.action)) assert(entry?.state === "submitted");
+			if (request.action === "pilot-confirm") assert(entry?.state === "observed");
+			if (["observed","confirmed"].includes(request.action)) {
+				assert(item.state==="approved" && entry?.state===(request.action==="observed"?"submitted":"observed") &&
+					entry.intent===records.intent);
+				const created=witnessedCreation(io,item,entry.intent!);
+				assert(!entry.uid || entry.uid===created.uid);
+				records.uid=created.uid;
 			}
 			if (request.action === "requireTip") assert(entry?.state === "submitted" && entry.intent === records.intent);
 			reply = { ...request, version:item.version, records, witness:history.location.tip,

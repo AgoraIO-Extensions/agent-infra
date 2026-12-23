@@ -94,12 +94,15 @@ function compareAndWrite(io:Client, before:ReturnType<typeof session>, value:any
 	const csrName=value.grant && ["started","connecting","installing-rights","issuing"].includes(value.state) ?
 		exactReader(value.grant,io.config.namespaceUid).binding.metadata.name : "";
 	const next={...lease,metadata:{...lease.metadata,annotations:{...lease.metadata.annotations,[sessionKey]:encoded,
-		"agent-infra.agora.io/pilot-csr":csrName}},
+		"agent-infra.agora.io/pilot-csr":csrName,
+		"agent-infra.agora.io/pilot-csr-uid":value.csr?.uid??"",
+		"agent-infra.agora.io/pilot-csr-rv":value.csr?.resourceVersion??"",
+		"agent-infra.agora.io/pilot-csr-pem":value.csr?.pem??""}},
 		spec:{...lease.spec,holderIdentity:value.operation,renewTime:new Date().toISOString().replace("Z","000Z"),leaseDurationSeconds:60}};
 	try { io.call(["replace","-f","-","-o","json"],JSON.stringify(next)); } catch { /* read only */ }
 	const read=session(io);
 	assert(read.lease.metadata.uid===lease.metadata.uid && read.lease.metadata.resourceVersion!==lease.metadata.resourceVersion &&
-		isDeepStrictEqual(read.value,value));
+		isDeepStrictEqual(read.value,value) && isDeepStrictEqual(read.lease.metadata.annotations,next.metadata.annotations));
 	return read;
 }
 
@@ -227,9 +230,12 @@ export function pilotExecutor(action:string,request:Request,api:Reader) {
 	}
 	assert(isDeepStrictEqual(io.get("role",name,pilotNamespace).rules,role.rules));
 	recordIntent(request,"issue",{csr:probe.csr,podUid:instance.podUid,scaleUid:value.scaleUid});
-	const issuing=compareAndWrite(io,before,{...value,state:"issuing",instance});
+	const issuing=compareAndWrite(io,before,{...value,state:"issuing",instance,csr:{
+		uid:csr.metadata.uid,resourceVersion:csr.metadata.resourceVersion,pem:Buffer.from(csr.spec.request,"base64").toString("utf8"),
+	}});
 	assert(isDeepStrictEqual(approved(io,request,publication(request,api,false)),grant));
 	assert(isDeepStrictEqual(verifyUnit(io,request,native,value.scaleUid),{instance,probe}));
+	assert(isDeepStrictEqual(session(io),issuing) && isDeepStrictEqual(io.get("certificatesigningrequest",name),csr));
 	io.call(["replace","--raw","/apis/certificates.k8s.io/v1/certificatesigningrequests/"+name+"/approval","-f","-"],JSON.stringify(approval));
 	assert(isDeepStrictEqual(approved(io,request,publication(request,api,false)),grant));
 	const actual=pilotJson(io.call(["create","-f","-","-o","json"],JSON.stringify(binding)));
@@ -239,7 +245,7 @@ export function pilotExecutor(action:string,request:Request,api:Reader) {
 		isDeepStrictEqual(actual.roleRef,binding.roleRef) && isDeepStrictEqual(actual.metadata.annotations,binding.metadata.annotations));
 	const unit={mode:"dedicated-temporary",...instance,processId:probe.processId,pid:probe.pid,program:pilotProgram,
 		programSha256:request.runtime.programSha256,leaseUid:receipt.uid};
-	compareAndWrite(io,issuing,{...issuing.value,state:"active",usage:"claimed",repository,workflow,
+	compareAndWrite(io,issuing,{...value,instance,state:"active",usage:"claimed",repository,workflow,
 		approved:unit,observed:{unit,state:"running",sharedMounts:[],materialReaders:probe.materialReaders,
 			credentialReaders:probe.credentialReaders,leaseState:"unclaimed"},nativeAttempt:native.nativeAttempt,receipt});
 }

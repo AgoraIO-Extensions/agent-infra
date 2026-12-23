@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import type { OwnerQuery } from "../pilot-current-source.ts";
+import { pilotReaderAccess } from "./pilot-reader-access.ts";
+import { pilotJob } from "../pilot-release.ts";
 import { checkPilotWindow } from "../pilot-current.ts";
 import { pilotDigest, pilotJson, pilotNamespace } from "../pilot-version.ts";
 import { approvedVersion, type checkedHistory } from "./pilot-custody.ts";
@@ -43,18 +45,49 @@ export function executionEvidence(io: Client,request: OwnerQuery,approval: Retur
 	const issuedAt = Date.now();
 	const witness = history.location.tip;
 	const permit = pilotDigest(JSON.stringify(grant));
-	if (request.action.startsWith("lease-")) {
-		assert(io.role === "installer" && ["lease-verify","lease-withdraw","lease-reconcile"].includes(request.action));
-		return {...request,decision:"approved",issuedAt,expires:issuedAt+15000,witness,version:item.version,
+	const leaseQuery = request.action.startsWith("lease-");
+	const cleanup = ["lease-withdraw","lease-reconcile"].includes(request.action);
+	assert(value.state === "active" && value.receipt.owner === io.config.subjects.installer &&
+		approved.pid === 1 && approved.program === grant.program);
+	// Withdrawal is an independent, narrowly scoped cleanup. Revoking the
+	// version or losing the heartbeat must never turn it into a new grant.
+	let expires = issuedAt + 15000;
+	if (!cleanup) {
+		assert(item.state === "approved" && Number.isSafeInteger(lease.spec.leaseDurationSeconds) &&
+			lease.spec.leaseDurationSeconds > 0 && lease.spec.leaseDurationSeconds <= 60);
+		const renewal = Date.parse(lease.spec.renewTime);
+		assert(renewal <= issuedAt && renewal >= grant.notBefore &&
+			grant.notBefore >= item.notBefore && grant.expires <= item.expires);
+		expires = Math.min(item.expires,grant.expires,renewal+lease.spec.leaseDurationSeconds*1000);
+		checkPilotWindow(grant.notBefore,expires);
+	}
+	if (leaseQuery) {
+		assert(io.role === "installer" && (cleanup || request.action === "lease-verify"));
+		if (!cleanup) {
+			const {role} = pilotReaderAccess(grant);
+			const original = value.rights.filter((r:{kind:string;name:string;namespace:string}) =>
+				r.kind === role.kind && r.name === role.metadata.name && r.namespace === pilotNamespace);
+			const live = io.get("role",role.metadata.name,pilotNamespace);
+			assert(original.length === 1 && live.metadata.uid === original[0].uid &&
+				live.metadata.resourceVersion === original[0].resourceVersion && !live.metadata.deletionTimestamp &&
+				isDeepStrictEqual(live.rules,role.rules));
+			const execution = grant.execution;
+			const job = pilotJob({GITHUB_RUN_ID:execution.run,GITHUB_RUN_ATTEMPT:execution.attempt,
+				GITHUB_SHA:execution.workflowSha},{json:()=>nativeAttempt});
+			assert(job === execution.job && nativeAttempt.jobs[0].runner_id === approved.runnerId &&
+				nativeAttempt.jobs[0].runner_name === approved.runnerName &&
+				value.usage === "claimed" && observed.state === "running" && observed.leaseState === "unclaimed" &&
+				isDeepStrictEqual(observed.unit,approved) && value.instance.podUid === approved.podUid &&
+				value.instance.containerId === approved.containerId && value.bridge.podUid === approved.podUid &&
+				isDeepStrictEqual(observed.credentialReaders,[approved.processId]) &&
+				isDeepStrictEqual(observed.materialReaders,[approved.processId]) && isDeepStrictEqual(observed.sharedMounts,[]));
+		} else assert(value.usage === "claimed" || (request.action === "lease-reconcile" && value.usage === "withdrawn"));
+		assert(isDeepStrictEqual(lease,session(io).lease));
+		return {...request,decision:"approved",issuedAt,expires,witness,version:item.version,
 			records:{permit,receipt:pilotDigest(JSON.stringify(value.receipt))}};
 	}
-	assert(io.role === "observer" && approved.pid===1 && item.state === "approved" && value.state === "active" &&
-		["launch","receive","closed"].includes(request.action.split("-")[1]!));
+	assert(io.role === "observer" && ["launch","receive","closed"].includes(request.action.split("-")[1]!));
 	const phase = request.action.split("-")[1]!;
-	const expires = Math.min(item.expires,grant.expires,Date.parse(lease.spec.renewTime)+lease.spec.leaseDurationSeconds*1000);
-	assert(Number.isSafeInteger(lease.spec.leaseDurationSeconds) && lease.spec.leaseDurationSeconds > 0 &&
-		lease.spec.leaseDurationSeconds <= 60 && Date.parse(lease.spec.renewTime) <= issuedAt);
-	checkPilotWindow(Math.max(item.notBefore,grant.notBefore),expires);
 	const versionApproval = {original:{operation:grant.operation,binding:grant.binding,sha256:grant.sha256,
 		scopeSha256:grant.scopeSha256,planSha256:grant.planSha256,namespaceUid:grant.namespaceUid,uid:entry.uid},
 		decision:item.state,notBefore:item.notBefore,expires:item.expires,scope:content.scope};

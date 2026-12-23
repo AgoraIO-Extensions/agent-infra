@@ -20,6 +20,7 @@ function original(state) {
 	const namespaceUid = "materials-uid";
 	const intent = pilotDigest(
 		JSON.stringify({
+			protocol: "pilot-create-v2",
 			name,
 			operation,
 			planSha256,
@@ -41,10 +42,11 @@ export function witnessDelivery(state, root) {
 	];
 	let tip = state.witness;
 	if (state.scenario === "witness-unavailable") return structuredClone(tip);
-	while (tip.sequence < events.length) {
+	if (tip.sequence < events.length) {
 		const event = events[tip.sequence];
-		if (tip.sequence >= 2 && !uid) break;
-		if (tip.sequence === 3 && !state.trace.includes("verify")) break;
+		if (tip.sequence >= 2 && !uid) return structuredClone(tip);
+		if (tip.sequence === 3 && !state.trace.includes("verify"))
+			return structuredClone(tip);
 		const sequence = tip.sequence + 1;
 		const text = JSON.stringify({ sequence, sha256: tip.sha256, event });
 		try {
@@ -57,9 +59,9 @@ export function witnessDelivery(state, root) {
 					"utf8",
 				) !== text
 			)
-				break;
+				return structuredClone(tip);
 		} catch {
-			break;
+			return structuredClone(tip);
 		}
 		tip = { sequence, sha256: pilotDigest(text) };
 	}
@@ -229,7 +231,10 @@ export function useDeliveryOwner(read) {
 			if (["observed", "confirmed"].includes(action)) records.uid = uid;
 		} else if (
 			[
+				"pilot-intent",
 				"pilot-submit",
+				"pilot-observe",
+				"pilot-confirm",
 				"pilot-prepare",
 				"pilot-status",
 				"pilot-policy",
@@ -264,6 +269,7 @@ export function useDeliveryOwner(read) {
 			["lease-verify", "lease-withdraw", "lease-reconcile"].includes(action)
 		) {
 			records.permit = pilotDigest(JSON.stringify(issuedGrant(state)));
+			if (action === "lease-verify" && state.claimed) return [];
 			records.receipt = pilotDigest(JSON.stringify(state.leaseReceipt));
 		} else if (action !== "status") return [];
 		return [

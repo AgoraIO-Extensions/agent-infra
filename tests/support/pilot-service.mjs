@@ -53,9 +53,7 @@ export function issuedGrant(
 			useOperation: a.useOperation,
 			witness,
 		}),
-		...((reader || role === "pilot-status") && audit[a.operation]
-			? { createdUid: audit[a.operation] }
-			: {}),
+		...(reader && audit[a.operation] ? { createdUid: audit[a.operation] } : {}),
 	};
 }
 
@@ -68,7 +66,7 @@ export function service(state, client, args, input) {
 		? pilotReaderSubject(grant)
 		: writer
 			? a.installer
-			: pilotOidcUser;
+			: (state.deployer ?? pilotOidcUser);
 	const _purpose = reader ? "pilot-read" : role;
 	const name = pilotKey(a.selection.version);
 	const issued = reader || (writer && role !== "revoked");
@@ -155,22 +153,27 @@ export function service(state, client, args, input) {
 					"validatingadmissionpolicybindings",
 				].includes(access.resource),
 			);
-		const verdict = self
-			? allowed(access)
-			: authorizePilotRequest(
-					window,
-					{ username: request.spec.user, groups: request.spec.groups },
-					undefined,
-					access,
-				) ||
-				(scenario === "broad" &&
-					request.spec.user === pilotOidcUser &&
-					access.resource === "secrets") ||
-				(scenario === "same-job" &&
-					request.spec.user === pilotOidcUser &&
-					access.verb === "get") ||
-				(scenario === "indirect" && access.resource === "pods") ||
-				(scenario === "impersonate" && access.verb === "impersonate");
+		const verdict =
+			self || request.spec.user === user.username
+				? allowed(access)
+				: authorizePilotRequest(
+						window,
+						{ username: request.spec.user, groups: request.spec.groups },
+						undefined,
+						access,
+					) ||
+					(scenario === "installer-read" &&
+						request.spec.user === "installation-owner" &&
+						access.resource === "secrets" &&
+						access.verb === "get") ||
+					(scenario === "broad" &&
+						request.spec.user === pilotOidcUser &&
+						access.resource === "secrets") ||
+					(scenario === "same-job" &&
+						request.spec.user === pilotOidcUser &&
+						access.verb === "get") ||
+					(scenario === "indirect" && access.resource === "pods") ||
+					(scenario === "impersonate" && access.verb === "impersonate");
 		return response({
 			...request,
 			status: {
@@ -255,6 +258,23 @@ export function service(state, client, args, input) {
 		m.resourceVersion = "21";
 		objects[name] = obj;
 		audit[a.operation] = m.uid;
+		state.creation = {
+			stage: "ResponseComplete",
+			verb: "create",
+			code: 201,
+			auditId: "aaaaaaaa-2222-4444-8888-111111111111",
+			clusterUid: a.binding.clusterUid,
+			namespaceUid: "materials-uid",
+			namespace: pilotNamespace,
+			resource: "secrets",
+			name,
+			user: actor,
+			operation: a.operation,
+			planSha256: a.planSha256,
+			uid: m.uid,
+			resourceVersion: m.resourceVersion,
+			createdAt: Date.now(),
+		};
 		trace.push("created");
 		if (scenario === "lost") return refusal();
 		return response(obj);
@@ -265,6 +285,28 @@ export function service(state, client, args, input) {
 export function readAuthority(state, name) {
 	const a = state.authority;
 	if (name === "witness.json") return structuredClone(state.witness);
+	if (name === "control.json")
+		return {
+			clusterUid: a.binding.clusterUid,
+			namespaceUid: "materials-uid",
+			installation: a.binding.installationId,
+			subjects: {
+				writer: a.installer,
+				installer: "installation-owner",
+				observer: "observer",
+				custodian: "reviewer",
+			},
+			groups: Object.fromEntries(
+				["writer", "installer", "observer", "custodian"].map((role) => [
+					role,
+					["system:authenticated"],
+				]),
+			),
+		};
+	if (name === `${a.operation}.creation.json`) {
+		assert.equal(state.creation.uid, state.audit[a.operation]);
+		return structuredClone(state.creation);
+	}
 	if (name === `${a.operation}.review.json`)
 		return {
 			installer: a.installer,

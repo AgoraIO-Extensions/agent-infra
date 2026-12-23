@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
 import { pilotPublication } from "./support/pilot-publication.mjs";
+import { testRequest } from "./support/pilot-test-csr.mjs";
 
 const { resolvePilotRelease } = await import("../deploy/ack/pilot-release.ts");
 const { verifyPilotExecution } = await import(
@@ -294,7 +294,7 @@ function simulation(t, projection = false) {
 			],
 		},
 	});
-	let csr = Buffer.from("synthetic-csr");
+	let csr;
 	const probe = {
 		program: "deploy/ack/pilot-deploy.ts",
 		programSha256: runtime.programSha256,
@@ -304,13 +304,14 @@ function simulation(t, projection = false) {
 		credentialReaders: ["1-22"],
 		materialReaders: ["1-22"],
 		sharedMounts: [],
-		csr: { uid: "csr", resourceVersion: "1", sha256: pilotDigest(csr) },
+		csr: { uid: "csr", resourceVersion: "1", sha256: "" },
 	};
 	const write = (name, value) => {
 		status.writes.push(name);
 		return value;
 	};
-	state.override = (cmd, kind, key, _args, input) => {
+	state.override = (cmd, resource, key, _args, input) => {
+		const kind = cmd === "get" ? resource.toLowerCase() : resource;
 		if (cmd === "get" && kind === "namespace" && key === runnerNamespace)
 			return { metadata: { name: key, uid: runtime.runnerUid } };
 		if (cmd === "get" && kind === "lease") {
@@ -463,25 +464,10 @@ function simulation(t, projection = false) {
 		if (cmd === "get" && kind === "certificatesigningrequest") {
 			const issued =
 				state.role === "observer" && status.work
-					? execFileSync(
-							"openssl",
-							[
-								"req",
-								"-new",
-								"-x509",
-								"-config",
-								join(status.work, "request.cnf"),
-								"-key",
-								join(status.work, "tls.key"),
-								"-subj",
-								`/CN=${pilotReaderSubject(current().grant)}`,
-								"-days",
-								"1",
-								"-addext",
-								"basicConstraints=critical,CA:FALSE",
-							],
-							{ stdio: ["ignore", "pipe", "pipe"] },
-						)
+					? testRequest(status.work, pilotReaderSubject(current().grant), {
+							key: join(status.work, "tls.key"),
+							certificate: true,
+						})
 					: undefined;
 			return {
 				...(issued
@@ -503,6 +489,10 @@ function simulation(t, projection = false) {
 					usages: ["client auth"],
 				},
 			};
+		}
+		if (cmd === "exec" && !csr) {
+			csr = testRequest(process.env.HOME, pilotReaderSubject(current().grant));
+			probe.csr.sha256 = pilotDigest(csr);
 		}
 		if (cmd === "exec")
 			return status.blocked === "other-process"
@@ -538,8 +528,24 @@ function simulation(t, projection = false) {
 					},
 				};
 		}
-		if (cmd === "replace" && key.endsWith("/approval"))
-			return write("approve", JSON.parse(input));
+		if (cmd === "replace" && key.endsWith("/approval")) {
+			const approval = JSON.parse(input);
+			const annotations = lease.metadata.annotations;
+			assert.equal(current().state, "issuing");
+			assert.equal(
+				annotations["agent-infra.agora.io/pilot-csr-pem"],
+				Buffer.from(approval.spec.request, "base64").toString(),
+			);
+			assert.equal(
+				annotations["agent-infra.agora.io/pilot-csr-uid"],
+				approval.metadata.uid,
+			);
+			assert.equal(
+				annotations["agent-infra.agora.io/pilot-csr-rv"],
+				approval.metadata.resourceVersion,
+			);
+			return write("approve", approval);
+		}
 		if (cmd === "delete" && kind === "--raw") {
 			const id = key.split("/").slice(-2);
 			const ref = `${id[0].slice(0, -1)}/${id[1]}`;
@@ -601,6 +607,17 @@ function simulation(t, projection = false) {
 		request,
 		api,
 		imageRecord,
+		changeRequest(value) {
+			csr = value;
+			probe.csr.sha256 = pilotDigest(csr);
+		},
+		lease: () => lease,
+		approval(value) {
+			objects[approvalName].data.record = encode({
+				...approval,
+				approvals: [{ ...item, ...value }],
+			});
+		},
 	};
 }
 
@@ -747,6 +764,18 @@ test("handoff accepts only the fixed dispatch fields and unmodified publication 
 		PILOT_INPUT_PLAN: "synthetic-private",
 	};
 	const frame = dispatchFrame(env, text);
+	assert.equal(
+		JSON.parse(
+			dispatchFrame(
+				{ ...env, PRODUCTION_DEPLOY_IDENTITY: "service-account" },
+				text,
+			),
+		).dispatch.PRODUCTION_DEPLOY_IDENTITY,
+		"service-account",
+	);
+	assert.throws(() =>
+		dispatchFrame({ ...env, PRODUCTION_DEPLOY_IDENTITY: "pilot-reader" }, text),
+	);
 	assert.doesNotMatch(frame, /synthetic-private|NODE_OPTIONS/);
 	assert.throws(() => dispatchFrame(env, `${text}x`));
 	assert.throws(() =>
@@ -835,4 +864,134 @@ test("executor refuses an image selected only by the caller, a different publica
 	request.runtime.imageOperation = "bbbbbbbb-0000-4000-8000-111111111111";
 	assert.throws(() => run("start"));
 	assert.deepEqual(status.writes, []);
+});
+
+test("approval rejects even probe-matched wrong CN, extra organization, extensions, broken signature and appended requests", (t) => {
+	const { run, status, current, changeRequest, lease, state } = simulation(t);
+	run("start");
+	status.queued = false;
+	run("permissions");
+	run("install-rights");
+	run("bridge");
+	const grant = current().grant;
+	const name = pilotReaderSubject(grant);
+	const generate = (subject, options) =>
+		testRequest(process.env.HOME, subject, options);
+	const good = generate(name);
+	const damaged = Buffer.from(good);
+	damaged[damaged.length - 50] = damaged[damaged.length - 50] === 65 ? 66 : 65;
+	const count = status.writes.length;
+	for (const bad of [
+		generate("other"),
+		generate(name + "/O=synthetic"),
+		generate(name + "/OU=synthetic"),
+		generate(name, { attributes: true }),
+		damaged,
+		Buffer.concat([good, good]),
+	]) {
+		changeRequest(bad);
+		assert.throws(() => run("issue"));
+		assert.equal(status.writes.length, count);
+	}
+	const policy = csrAccess(grant, state.control).find(
+		(r) => r.kind === "ValidatingAdmissionPolicy",
+	);
+	const scope = policy.spec.validations[0].expression;
+	for (const part of [
+		"pilot-csr-uid",
+		"pilot-csr-rv",
+		"pilot-csr-pem",
+		"oldObject.spec.request",
+		"object.spec.username",
+		"'client auth'",
+	])
+		assert.ok(scope.includes(part));
+	changeRequest(good);
+	run("issue");
+	assert.equal(status.writes.filter((w) => w === "approve").length, 1);
+	assert.equal(
+		lease().metadata.annotations["agent-infra.agora.io/pilot-csr-pem"],
+		"",
+	);
+});
+
+test("lease verification needs current approval, original binding, native attempt and live unclaimed process; expired and revoked rights still clean up", async (t) => {
+	const { run, status, current, approval, lease, request } = simulation(t);
+	const { controlClient } = await import(
+		"../deploy/ack/runners/pilot-control.ts"
+	);
+	const { pilotReaderLease } = await import(
+		"../deploy/ack/runners/pilot-reader-access.ts"
+	);
+	run("start");
+	status.queued = false;
+	run("permissions");
+	run("install-rights");
+	run("bridge");
+	run("issue");
+	const io = controlClient("installer");
+	const { grant, receipt } = current();
+	const check = () =>
+		pilotReaderLease("verify", grant, receipt, request.directory, {
+			kubectl: async (args, input) => ({
+				status: 0,
+				stdout: io.call(args, input),
+			}),
+		});
+	assert.equal(await check(), "PILOT_READER_BOUND");
+	const count = status.writes.length;
+	const meta = lease().metadata;
+	const saved = meta.annotations[sessionKey];
+	for (const replace of [
+		(x) => {
+			x.usage = "withdrawn";
+		},
+		(x) => {
+			x.observed.leaseState = "withdrawn";
+		},
+		(x) => {
+			x.observed.state = "revoked";
+		},
+		(x) => {
+			x.instance.podUid = "other";
+		},
+		(x) => {
+			x.rights = [];
+		},
+		(x) => {
+			x.receipt.owner = "other";
+		},
+		(x) => {
+			x.nativeAttempt.jobs = [];
+		},
+		(x) => {
+			delete x.observed.credentialReaders;
+		},
+	]) {
+		const record = JSON.parse(saved);
+		replace(record);
+		meta.annotations[sessionKey] = JSON.stringify(record);
+		await assert.rejects(check(), /UNCONFIRMED/);
+	}
+	meta.annotations[sessionKey] = saved;
+	for (const change of [
+		{ state: "revoked" },
+		{ state: "superseded" },
+		{ expires: Date.now() - 1 },
+	]) {
+		approval(change);
+		await assert.rejects(check(), /UNCONFIRMED/);
+	}
+	approval({});
+	lease().spec.renewTime = new Date(Date.now() - 61000).toISOString();
+	await assert.rejects(check(), /UNCONFIRMED/);
+	assert.equal(status.writes.length, count);
+	approval({ state: "revoked" });
+	await run("withdraw");
+	assert.equal(current().usage, "withdrawn");
+	await assert.rejects(check(), /UNCONFIRMED/);
+	assert.equal(
+		status.writes.filter((w) => w === "remove-RoleBinding").length,
+		1,
+	);
 });

@@ -69,6 +69,7 @@ export function pilotRegistration(root: string, version: string, operation: stri
 	directory(join(root, operation));
 	// The local intent is durable, the privilege to attempt a CREATE is not.
 	let pending: Witness | undefined;
+	const attempt = join(root,operation,version+".attempt");
 	const files = () => readdirSync(root).filter(file => file.startsWith("pilot-history-")).sort();
 	function load() {
 		const entries = new Map<string, State>();
@@ -145,8 +146,19 @@ export function pilotRegistration(root: string, version: string, operation: stri
 		reserve: () => append({ version, operation, state: "reserved" }),
 		void: () => append({ version, operation, state: "void" }),
 		start(intent: string) {
-			pending = Object.freeze(append({ version, operation, state: "submitted", intent }));
+			return append({ version, operation, state: "submitted", intent });
+		},
+		// A different process may continue only after independent witnessing.
+		// The exclusive attempt file is never cleared, including on timeout.
+		ticket(intent: string) {
+			const {entry,tip}=read();
+			assert(entry?.state==="submitted" && entry.intent===intent &&
+				!lstatSync(attempt,{throwIfNoEntry:false}),invalid);
+			pending=Object.freeze(tip);
 			return pending;
+		},
+		requireAttempt(intent:string) {
+			assert(localSource(attempt).text===JSON.stringify({operation,version,intent}),invalid);
 		},
 		observe: (intent: string, uid: string, ownIntent: Witness) => append({ version, operation, state: "observed", intent, uid }, ownIntent),
 		confirm: (intent: string, uid: string, ownIntent: Witness) => append({ version, operation, state: "confirmed", intent, uid }, ownIntent),
@@ -164,6 +176,7 @@ export function pilotRegistration(root: string, version: string, operation: stri
 			const { entry, tip } = read();
 			assert(entry?.state === "submitted" && entry.intent && isDeepStrictEqual(tip, expected), invalid);
 			currentPilotEvidence("requireTip", operation, version, tip, { intent: entry.intent });
+			createOnce(attempt,JSON.stringify({operation,version,intent:entry.intent}));
 		},
 	};
 }
