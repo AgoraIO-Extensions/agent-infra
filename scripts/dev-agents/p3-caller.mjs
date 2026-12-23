@@ -50,7 +50,15 @@ export function localSources() {
 			const path = `repos/AgoraIO-Extensions/agent-infra/actions/jobs/${jobId}/logs`;
 			return read(
 				gh,
-				["api", "--hostname", "github.com", "--method", "GET", path],
+				[
+					"api",
+					"--hostname",
+					"github.com",
+					"--method",
+					"GET",
+					"--allow-escape-sequences",
+					path,
+				],
 				env,
 				(text) => sourceCheckPassed(text, runId),
 			);

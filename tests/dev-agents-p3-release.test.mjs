@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
-import {
+import fs, {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -10,7 +11,8 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -21,6 +23,7 @@ import { handle } from "../scripts/dev-agents/hook.mjs";
 import {
 	dispatchFingerprint,
 	issuerFingerprint,
+	localSources,
 	sourceCheckPassed,
 } from "../scripts/dev-agents/p3-caller.mjs";
 import { p3Request } from "../scripts/dev-agents/p3-release.mjs";
@@ -1185,4 +1188,82 @@ test("6061 requires an independent successful check result and still checks the 
 	denied(await prepare());
 	writeFileSync(path, JSON.stringify(intent));
 	assert.equal(await prepare(), null);
+});
+
+test("6061 reads ANSI-bearing native job logs privately and admits only the exact successful marker", async (t) => {
+	const f = failedCheck(t);
+	assert.equal(await f.call(resume), null);
+	f.finish();
+	const binary = "/opt/homebrew/bin/gh";
+	const endpoint = `repos/${repo}/actions/jobs/158737290232/logs`;
+	const flag = "--allow-escape-sequences";
+	const base = ["api", "--hostname", "github.com", "--method", "GET"];
+	const ansi = "2026-12-23T14:06:00.0000000Z \u001b[36;1msetup\u001b[0m\r\n";
+	let log = ansi + f.github.log;
+	let failure = false;
+	const requests = [];
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const originalExists = fs.existsSync;
+	const exec = childProcess.execFileSync;
+	const run = t.mock.method(
+		childProcess,
+		"execFileSync",
+		(program, args, options) => {
+			if (program === "git") return exec(program, args, options);
+			assert.equal(program, binary);
+			assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
+			assert.equal(options.encoding, "utf8");
+			assert(options.timeout > 0 && options.timeout <= 5000);
+			requests.push(args);
+			if (args.at(-1) === "user") {
+				assert.deepEqual(args, [...base, "user"]);
+				return '{"id":9}';
+			}
+			if (failure || (log.includes("\u001b") && !args.includes(flag)))
+				throw Error("native reader refused response");
+			assert.deepEqual(args, [...base, flag, endpoint]);
+			return log;
+		},
+	);
+	const paths = t.mock.method(
+		fs,
+		"existsSync",
+		(path) => path === binary || originalExists(path),
+	);
+	const user = t.mock.method(os, "userInfo", () => ({
+		homedir: process.env.HOME,
+	}));
+	try {
+		Object.defineProperty(process, "platform", { value: "darwin" });
+		syncBuiltinESMExports();
+		const live = localSources();
+		assert.deepEqual(live.github("user"), { id: 9 });
+		f.sources.sourceCheckPassed = live.sourceCheckPassed;
+		const prepare = () => f.call(command(steps[1]));
+		for (const line of [
+			"",
+			markerLine + "\n" + markerLine,
+			markerLine.replace("attempt=1", "attempt=2"),
+			"\u001b[32m" + markerLine + "\u001b[0m",
+			markerLine + "\u001b[0m",
+		]) {
+			log = ansi + line + "\n";
+			denied(await prepare());
+		}
+		log = ansi + f.github.log;
+		failure = true;
+		denied(await prepare());
+		assert(!existsSync(join(f.dir, "prepare-namespace.intent")));
+		failure = false;
+		assert.equal(await prepare(), null);
+		f.finish(steps[1]);
+		assert.equal(await f.call(command(steps[2])), null);
+		assert.equal(requests.length, 9);
+	} finally {
+		Object.defineProperty(process, "platform", platform);
+		run.mock.restore();
+		paths.mock.restore();
+		user.mock.restore();
+		syncBuiltinESMExports();
+	}
 });

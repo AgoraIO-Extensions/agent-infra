@@ -1344,6 +1344,7 @@ async function exerciseBootstrap(t, bootstrap, preview = false) {
     ["bad-archive", /tar:/, true],
     ["bad-tree", /EXECUTOR_SOURCE_TREE_MISMATCH/, true],
     ...(preview ? [
+      ["total-timeout", /curl: \(28\).*timed out/i, false],
       ["truncated", /curl: \(18\)/, false],
       ["metadata-truncated", /curl: \(18\)/, true],
       ["truncated-retry", undefined, true],
@@ -1371,7 +1372,7 @@ async function exerciseBootstrap(t, bootstrap, preview = false) {
           if ((name === "truncated" || name.includes("retry")) && requests.length === 1) {
             response.writeHead(200, { "Content-Length": content.length, Connection: "close" });
             response.end(content.subarray(0, content.length / 2));
-          } else if (name === "progress" || name === "stall") {
+          } else if (name === "progress" || name === "stall" || name === "total-timeout") {
             response.setHeader("Content-Length", content.length);
             response.write(content.subarray(0, 1));
             if (name === "progress") {
@@ -1396,14 +1397,18 @@ async function exerciseBootstrap(t, bootstrap, preview = false) {
       await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
       try {
         const origin = "http://127.0.0.1:" + server.address().port;
-        // Run the real bootstrap against fixture endpoints with a 60x faster archive clock.
-        // The policy tests above pin production TLS and retry settings.
+        // Keep the two curl deadlines independent in the loopback fixture.
+        // For a stall keep the real speed threshold and allow multiple curl
+        // sampling ticks. For a total timeout keep the 60 s low-speed window.
+        // The policy tests above pin the unscaled production arguments.
+        const stall = preview && name === "stall";
+        const timeout = name === "total-timeout";
         const script = bootstrap
           .replaceAll(/https:\/\/(?:codeload|api)\.github\.com/g, origin)
           .replaceAll("--proto '=https'", "--proto '=http'")
-          .replace(/--max-time (60|180|480)\b/g, (_, seconds) => "--max-time " + Number(seconds) / 60)
-          .replace("--speed-time 60", "--speed-time 1")
-          .replace("--speed-limit 4096", "--speed-limit 1")
+          .replace(/--max-time (60|180|480)\b/g, (_, seconds) => "--max-time " + (stall ? 8 : timeout ? 1 : Number(seconds) / 60))
+          .replace("--speed-time 60", timeout ? "--speed-time 60" : "--speed-time 1")
+          .replace("--speed-limit 4096", stall || timeout ? "--speed-limit 4096" : "--speed-limit 1")
           .replaceAll("--retry 3", name.includes("retry") ? "--retry 1" : "--retry 0")
           .replaceAll("/home/runner/externals/node24/bin", path.dirname(process.execPath));
         const result = promisify(execFile)("bash", ["--noprofile", "--norc", "-c", script], {
