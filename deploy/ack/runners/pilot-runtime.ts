@@ -8,7 +8,7 @@ import {limits} from "./pilot-install-check.ts";
 import { imageByDigest } from "./scale-set-contract.ts";
 
 export type Runtime = {
-	image: string; workerImage: string; programSha256: string; group: string; runnerUid: string;
+	image: string; workerImage: string; imageOperation:string; programSha256: string; group: string; runnerUid: string;
 	account: string; controlAudience: string; observerGid: number;
 };
 const arcApi = "actions.github.com/v1alpha1";

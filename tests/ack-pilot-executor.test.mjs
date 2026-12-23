@@ -7,6 +7,7 @@ import { mount } from "./support/pilot-control-boundary.mjs";
 import { fixture } from "./support/pilot-control-fixture.mjs";
 import { pilotPublication } from "./support/pilot-publication.mjs";
 
+const { resolvePilotRelease } = await import("../deploy/ack/pilot-release.ts");
 const { verifyPilotExecution } = await import(
 	"../deploy/ack/pilot-execution.ts"
 );
@@ -50,7 +51,8 @@ function simulation(t, projection = false) {
 	const operation = "88888888-1111-4111-8111-111111111111";
 	const runtime = {
 		image: `images.invalid/runner@sha256:${"1".repeat(64)}`,
-		workerImage: `images.invalid/pilot@sha256:${"2".repeat(64)}`,
+		imageOperation: "aaaaaaaa-0000-4000-8000-111111111111",
+		workerImage: `images.invalid/pilot-execution@sha256:${"2".repeat(64)}`,
 		programSha256: pilotDigest(readFileSync("deploy/ack/pilot-deploy.ts")),
 		runnerUid: "runner-namespace",
 		group: pilotPool,
@@ -162,6 +164,32 @@ function simulation(t, projection = false) {
 	};
 	const current = () => JSON.parse(lease.metadata.annotations[sessionKey]);
 	const { api: published } = pilotPublication(source, head, tag);
+	const imageRecord = {
+		publisher: control.subjects.writer,
+		notBefore: item.notBefore,
+		expires: item.expires,
+		artifact: {
+			purpose: "pilot-execution-v1",
+			platform: "linux/amd64",
+			base: `images.invalid/base@sha256:${"9".repeat(64)}`,
+			workerImage: runtime.workerImage,
+			programSha256: runtime.programSha256,
+			inputsSha256: "a".repeat(64),
+			configDigest: `sha256:${"b".repeat(64)}`,
+			source: {
+				operation: runtime.imageOperation,
+				original,
+				installation: control.installation,
+				workflowSha: head,
+				sourceSha: source,
+				tag,
+				releaseSha256: hash(resolvePilotRelease(tag, head, published)),
+				version,
+				sha256: item.content.sha256,
+			},
+		},
+	};
+	mount(`pilot-image-${runtime.imageOperation}.verified.json`, imageRecord);
 	const status = {
 		queued: true,
 		finished: false,
@@ -563,7 +591,17 @@ function simulation(t, projection = false) {
 		}
 	};
 	const run = (action) => pilotExecutor(action, request, api);
-	return { state, run, status, probe, current, evidence, request, api };
+	return {
+		state,
+		run,
+		status,
+		probe,
+		current,
+		evidence,
+		request,
+		api,
+		imageRecord,
+	};
 }
 
 test("capacity needs both an independent live inventory and headroom for the listener and the isolated two-container pod", () => {
@@ -776,4 +814,25 @@ test("cancellation before receipt revokes the original grant but cannot authoriz
 	);
 	run("finish");
 	assert.equal(current().state, "clean");
+});
+
+test("executor refuses an image selected only by the caller, a different publication or an expired receipt before starting ARC", (t) => {
+	const { run, status, request, imageRecord } = simulation(t);
+	const path = `pilot-image-${request.runtime.imageOperation}.verified.json`;
+	const image = imageRecord.artifact;
+	for (const change of [
+		{ platform: "linux/arm64" },
+		{ workerImage: request.runtime.image },
+		{ programSha256: "7".repeat(64) },
+		{ source: { ...image.source, sourceSha: "b".repeat(40) } },
+		{ source: { ...image.source, releaseSha256: "f".repeat(64) } },
+	]) {
+		mount(path, { ...imageRecord, artifact: { ...image, ...change } });
+		assert.throws(() => run("start"));
+	}
+	mount(path, { ...imageRecord, expires: 1 });
+	assert.throws(() => run("start"));
+	request.runtime.imageOperation = "bbbbbbbb-0000-4000-8000-111111111111";
+	assert.throws(() => run("start"));
+	assert.deepEqual(status.writes, []);
 });

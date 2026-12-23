@@ -12,6 +12,7 @@ import { localSource, createOnce } from "./pilot-registration.ts";
 import { approvalName, controlClient, controlRoot, journalName, pilotPool, runnerNamespace, uuid } from "./pilot-control.ts";
 import { approvedVersion, checkedHistory } from "./pilot-custody.ts";
 import { approvedCsr, bridgeRules, csrAccess, exactReader, pilotDeclarations, pilotScaleSet, repository, verifyRunner, workflow, type Runtime } from "./pilot-runtime.ts";
+import { requirePublishedImage } from "./pilot-image-binding.ts";
 import { installationChecks } from "./pilot-install-check.ts";
 import { session, sessionKey } from "./pilot-session.ts";
 import { pilotReaderLease } from "./pilot-reader-access.ts";
@@ -75,6 +76,10 @@ function approved(io:Client,request:Request,release:ReturnType<typeof publicatio
 	assert(request.notBefore>=version.notBefore && request.expires<=version.expires &&
 		("sourceSha" in scope ? scope.sourceSha===release.execution.sourceSha :
 			scope.repository===repository && scope.ref===main && scope.version===binding.version));
+	const {workflowSha,sourceSha,tag,releaseSha256}=release.execution;
+	assert(request.operation!==request.runtime.imageOperation);
+	requirePublishedImage(request.runtime,{original:request.original,installation:io.config.installation,
+		workflowSha,sourceSha,tag,releaseSha256,version:binding.version,sha256},io.config);
 	const grant:PilotGrant = {purpose:"pilot-read",binding,sha256,scopeSha256,namespaceUid:io.config.namespaceUid,
 		operation:version.operation,useOperation:request.operation,notBefore:request.notBefore,expires:request.expires,
 		planSha256,execution:release.execution,witness:history.location.tip,program:pilotProgram,createdUid:entry.uid};

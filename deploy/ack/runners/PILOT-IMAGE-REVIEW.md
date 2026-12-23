@@ -69,5 +69,5 @@ docker --context "$REVIEW_CONTEXT" run --rm --pull=never --network=none --read-o
 `node --test tests/ack-pilot-image.test.mjs` 复核缺件及补齐对照，该测试不调用 Docker。
 只有本地镜像构建和容器复验均成功才可记录合成镜像验证完成。不得发布、部署或登记这个合成镜像。
 
-正式镜像仍须由原安装方独立固定执行器及实际应用的不同提交、受保护选版、真实工具和控制引用，
+[正式镜像](PILOT-IMAGE-RELEASE.md)仍须由原安装方独立固定执行器及实际应用的不同提交、受保护选版、真实工具和控制引用，
 核对构建上下文无凭据、无私有部署文件或开发缓存，另核[进程隔离、权限和核销](PILOT-EXECUTOR.md)。
