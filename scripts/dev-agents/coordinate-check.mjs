@@ -1204,6 +1204,7 @@ function validLanes(lanes) {
 		lanes.running.every((identity) => typeof identity === "string") &&
 		Array.isArray(lanes.coordinatorSessions ?? []) &&
 		Array.isArray(lanes.coordinatorWorkers ?? []) &&
+		Array.isArray(lanes.coordinatorWorkerIdentities ?? []) &&
 		Array.isArray(lanes.activeIssues) &&
 		lanes.activeIssues.every(positive) &&
 		Array.isArray(lanes.activeMaps) &&
@@ -1386,6 +1387,7 @@ function machines(run, held, previous, home = homedir()) {
 	const unreadableHosts = [];
 	const coordinatorSessions = new Set();
 	const coordinatorWorkers = new Set();
+	const coordinatorWorkerIdentities = new Set();
 	const identityUnreadable = new Set();
 	const missingIdentities = new Set();
 	const endedIdentities = new Set();
@@ -1490,6 +1492,12 @@ function machines(run, held, previous, home = homedir()) {
 				for (const id of source.coordinatorSessions)
 					coordinatorSessions.add(id);
 				for (const id of source.workers) coordinatorWorkers.add(id);
+				for (const row of result.agents) {
+					if (!source.workers.has(row.orcaSessionId)) continue;
+					if (row.thread) coordinatorWorkerIdentities.add(row.thread);
+					if (row.agent === "kiro")
+						coordinatorWorkerIdentities.add(`kiro-${row.orcaSessionId}`);
+				}
 			}
 			// agent list includes open chats even when their last turn is done.
 			// Avoid bot chats, which also returns message excerpts.
@@ -1544,6 +1552,7 @@ function machines(run, held, previous, home = homedir()) {
 		chats,
 		coordinatorSessions,
 		coordinatorWorkers,
+		coordinatorWorkerIdentities,
 		identityUnreadable,
 		missingIdentities,
 		owners: new Set(Object.values(workspaces).flat()),
@@ -1596,6 +1605,7 @@ function laneFacts(facts, lanes) {
 	const coordinatorOwned = new Set([
 		...(lanes.coordinatorSessions ?? []),
 		...(lanes.coordinatorWorkers ?? []),
+		...(lanes.coordinatorWorkerIdentities ?? []),
 	]);
 	const delegatedClaims = new Set(
 		(facts.coordinatorClaims ?? []).filter(Boolean),
@@ -1760,6 +1770,7 @@ function serializeLanes(lanes) {
 		running: [...(lanes.running ?? [])],
 		coordinatorSessions: [...(lanes.coordinatorSessions ?? [])],
 		coordinatorWorkers: [...(lanes.coordinatorWorkers ?? [])],
+		coordinatorWorkerIdentities: [...(lanes.coordinatorWorkerIdentities ?? [])],
 		identityUnreadable: [...(lanes.identityUnreadable ?? [])],
 		missingIdentities: [...(lanes.missingIdentities ?? [])],
 	};
@@ -1781,6 +1792,9 @@ function hydrateLanes(lanes) {
 		running: new Set(lanes.running ?? []),
 		coordinatorSessions: new Set(lanes.coordinatorSessions ?? []),
 		coordinatorWorkers: new Set(lanes.coordinatorWorkers ?? []),
+		coordinatorWorkerIdentities: new Set(
+			lanes.coordinatorWorkerIdentities ?? [],
+		),
 		identityUnreadable: new Set(lanes.identityUnreadable ?? []),
 		missingIdentities: new Set(lanes.missingIdentities ?? []),
 	};

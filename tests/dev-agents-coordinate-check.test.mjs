@@ -1999,6 +1999,24 @@ test("B5 delegated exemption is tied to the original K claim, not a handoff succ
 	);
 });
 
+test("B9 real hostScope objects keep a busy local ticket out of the queue", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6016, false), issue(6021, false)];
+	f.agents.local = [agent("dev-6016")];
+	f.next();
+	f.routes[children][0].labels = [{ name: "ready-for-agent" }];
+	f.routes[children][1].labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6016"),
+		false,
+	);
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6021"),
+	);
+	assert.ok(result.sessions.every((session) => session.placement !== "queue"));
+});
+
 test("B12 a disappeared running claimant is held instead of becoming idle", (t) => {
 	const f = fullRepositoryFixture(t);
 	const native = "64655cbd-7777-4a8c-9c59-e23cfbe39b38";
