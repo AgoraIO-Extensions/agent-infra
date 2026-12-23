@@ -7,6 +7,7 @@ import {
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	writeFileSync,
@@ -24,6 +25,17 @@ const browserDeclarationSha256 =
 const steps = ["check-input-source", "prepare-namespace", "deploy"];
 const originalHead = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
 const originalRun = 51348330462;
+const stages = [
+	"install",
+	"codex",
+	"withdraw-codex",
+	"claude",
+	"withdraw-claude",
+	"pi",
+	"withdraw-pi",
+	"opencode",
+	"withdraw-opencode",
+];
 const recoveryStem = `check-input-source.${originalRun}-1`;
 const deadline = Date.parse("2026-12-24T13:38:29Z");
 const folder = ".local/state/dev-agents/agent-infra/p3-6045";
@@ -48,7 +60,18 @@ export function p3Request(command) {
 				`${start} --jq .workflow_run_id > ~/${folder}/${recoveryStem}.run`
 		)
 			return { step, recovery: true };
-		const end = ` --jq .workflow_run_id > ~/${folder}/${step}.run`;
+		let next;
+		if (step === "deploy") {
+			const suffix = /\/deploy\.([1-9]\d*)-1\.([a-z-]+)\.run$/.exec(command);
+			if (suffix) {
+				const previousRun = Number(suffix[1]);
+				const stage = suffix[2];
+				if (!positive(previousRun) || stages.indexOf(stage) < 1) return;
+				next = { previousRun, stage };
+			}
+		}
+		const name = next ? `deploy.${next.previousRun}-1.${next.stage}` : step;
+		const end = ` --jq .workflow_run_id > ~/${folder}/${name}.run`;
 		if (!command.startsWith(start) || !command.endsWith(end)) continue;
 		const extra = command.slice(start.length, -end.length);
 		if (step !== "deploy") return extra ? undefined : { step };
@@ -62,7 +85,7 @@ export function p3Request(command) {
 			createHash("sha256").update(text).digest("hex") ===
 				browserDeclarationSha256
 		)
-			return { step, browserDeclarationSha256 };
+			return { step, browserDeclarationSha256, ...next };
 	}
 }
 
@@ -362,6 +385,115 @@ function requireUnused(dir, stem) {
 	}
 }
 
+function deployStem(run, stage) {
+	return `deploy.${run}-1.${stage}`;
+}
+
+function precedingDeployments(dir, request) {
+	let stem = "deploy";
+	const prior = [];
+	const files = new Set();
+	for (const stage of stages) {
+		if (stage === request.stage) break;
+		const raw = readMarker(join(dir, stem + ".run"));
+		const id = Number(raw);
+		assert(positive(id) && raw === `${id}\n`);
+		prior.push({
+			step: "deploy",
+			stage,
+			stem,
+			id,
+			previousRun: prior.at(-1)?.id,
+		});
+		files.add(stem + ".intent");
+		files.add(stem + ".run");
+		stem = deployStem(id, stages[prior.length]);
+	}
+	assert(
+		prior.at(-1)?.id === request.previousRun &&
+			stem === deployStem(request.previousRun, request.stage),
+	);
+	const actual = readdirSync(dir).filter((name) => name.startsWith("deploy."));
+	assert.deepEqual(new Set(actual), files);
+	return prior;
+}
+
+function confirmedDeployment(get, run, stage, live) {
+	const { total_count, jobs } = get(
+		`actions/runs/${run.id}/attempts/1/jobs?per_page=100`,
+	);
+	assert(
+		total_count === 10 &&
+			jobs.length === total_count &&
+			new Set(jobs.map((job) => job.id)).size === total_count,
+	);
+	const success = new Set([
+		"precheck_browser_site",
+		"prepare",
+		"candidate / candidate",
+		"write / publish_inputs",
+		"write / ensure_images",
+		"write / apply",
+	]);
+	const skipped = new Set([
+		"invalid_slot",
+		"namespace_source",
+		"status",
+		"write / cleanup_images",
+	]);
+	let apply;
+	for (const job of jobs) {
+		assert(
+			positive(job.id) &&
+				job.run_id === run.id &&
+				job.run_attempt === 1 &&
+				job.head_sha === run.head_sha &&
+				job.status === "completed" &&
+				Array.isArray(job.steps),
+		);
+		if (success.delete(job.name)) {
+			assert(
+				job.conclusion === "success" &&
+					job.steps.length > 0 &&
+					job.steps.every(
+						(step) =>
+							step.status === "completed" &&
+							["success", "skipped"].includes(step.conclusion),
+					),
+			);
+			if (job.name === "write / apply") {
+				const steps = job.steps.filter(
+					(step) => step.name === "Apply preview command",
+				);
+				assert(steps.length === 1 && steps[0].conclusion === "success");
+				apply = job.id;
+			}
+		} else
+			assert(
+				skipped.delete(job.name) &&
+					job.conclusion === "skipped" &&
+					job.steps.length === 0,
+			);
+	}
+	assert(apply && !success.size && !skipped.size);
+	const receipt = live.p3Deployment(apply);
+	assert(
+		receipt?.passed === true &&
+			receipt.command === "deploy" &&
+			receipt.slot === "p3" &&
+			receipt.sourceSha === source &&
+			receipt.executor?.dispatchSha === run.head_sha &&
+			receipt.executor.sha === run.head_sha &&
+			receipt.executor.relation === "dispatch" &&
+			receipt.p3?.stage === stage &&
+			receipt.p3.run === run.id &&
+			receipt.p3.attempt === 1 &&
+			positive(receipt.revision) &&
+			/^[0-9a-f]{64}$/.test(receipt.p3.configuration),
+	);
+	return receipt;
+}
+
 // Each entry is the preceding dispatch's own exclusive reservation, native
 // response and exact executor SHA. The failed check never substitutes for a
 // successful check, even after the new run has completed.
@@ -377,13 +509,27 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 		prior.unshift({ step: steps[0], stem: steps[0], failed: true });
 	} else assert(!request.recovery);
 	if (prior.length) checkDirectory(dir);
+	if (request.stage) {
+		assert(recovery && request.step === "deploy");
+		prior.push(...precedingDeployments(dir, request));
+	}
 	const writes = writeQueue(get, permit.start);
 	assert(writes.length === prior.length);
 	if (recovery)
 		assert(writes.every((row) => row.workflow_id === writes[0].workflow_id));
 	const now = live.now();
 	let last = permit.start;
-	for (const { step, stem, failed = false } of prior) {
+	let previous;
+	let namespaceRun;
+	const packages = new Set();
+	for (const {
+		step,
+		stem,
+		failed = false,
+		stage,
+		id: previousId,
+		previousRun,
+	} of prior) {
 		const intent = JSON.parse(readMarker(join(dir, `${stem}.intent`)));
 		const receipt = readMarker(join(dir, `${stem}.run`));
 		const id = Number(receipt);
@@ -426,6 +572,35 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 					run.created_at === listed[0].created_at,
 			);
 			if (step === steps[0]) checkSourceJobs(get, run, failed, live);
+			if (step === steps[1] && request.stage) namespaceRun = run.id;
+			if (stage) {
+				assert(
+					id === previousId &&
+						intent.head === head &&
+						intent.previousRun === previousRun,
+				);
+				if (stage !== "install")
+					assert(intent.stage === stage && intent.previousAttempt === 1);
+				const receipt = confirmedDeployment(get, run, stage, live);
+				if (stage === "install")
+					assert(receipt.p3.previousRun === namespaceRun);
+				if (stage === "install" || stage.startsWith("withdraw-"))
+					assert(receipt.p3.validUntil === undefined);
+				else
+					assert(
+						positive(receipt.p3.validUntil) &&
+							receipt.p3.validUntil > intent.at &&
+							receipt.p3.validUntil < deadline,
+					);
+				assert(!packages.has(receipt.p3.configuration));
+				packages.add(receipt.p3.configuration);
+				if (previous)
+					assert(
+						receipt.revision === previous.revision + 1 &&
+							receipt.p3.previousRun === previous.p3.run,
+					);
+				previous = receipt;
+			}
 		}
 		last = Date.parse(run.updated_at);
 	}
@@ -433,9 +608,24 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 		checkIdle(get);
 		assert.deepEqual(writeQueue(get, permit.start), writes);
 	}
+	if (request.stage) {
+		assert(previous?.p3.run === request.previousRun);
+		if (request.stage.startsWith("withdraw-")) {
+			assert(
+				Number.isSafeInteger(previous.p3.validUntil) &&
+					previous.p3.validUntil > 0 &&
+					now >= previous.p3.validUntil &&
+					now < deadline,
+			);
+		} else {
+			// No protected bound for the whole recovery or guarantee of a
+			// reusable tip at expiry exists. A correct name cannot enable adoption.
+			assert.fail("P3_RECOVERY_UNPROVEN");
+		}
+	}
 }
 
-export function reserveP3Step(payload, sources) {
+export async function reserveP3Step(payload, sources) {
 	try {
 		if (!workerCallback(payload)) return false;
 		const request = p3Request(payload.tool_input.command);
@@ -450,8 +640,18 @@ export function reserveP3Step(payload, sources) {
 		const actor = live.github("user").id;
 		assert(positive(actor));
 		const dir = join(live.home, folder);
-		const stem = request.recovery ? recoveryStem : request.step;
+		const stem = request.stage
+			? deployStem(request.previousRun, request.stage)
+			: request.recovery
+				? recoveryStem
+				: request.step;
 		priorSteps(get, dir, request, permit, actor, live, head);
+		if (request.stage) {
+			assert(
+				(await live.p3Reuse(head, request.previousRun, request.stage)) === true,
+			);
+			priorSteps(get, dir, request, permit, actor, live, head);
+		}
 		assert.deepEqual(
 			readP3Caller(live, payload.session_id, payload.cwd),
 			caller,
@@ -464,6 +664,8 @@ export function reserveP3Step(payload, sources) {
 		checkDirectory(dir);
 		requireUnused(dir, stem);
 		if (permit.merge === originalHead) {
+			if (request.stage) precedingDeployments(dir, request);
+			else assert(!readdirSync(dir).some((name) => name.startsWith("deploy.")));
 			for (const later of steps.slice(steps.indexOf(request.step) + 1))
 				requireUnused(dir, later);
 		}
@@ -471,6 +673,11 @@ export function reserveP3Step(payload, sources) {
 			join(dir, `${stem}.intent`),
 			JSON.stringify({
 				step: request.step,
+				...(request.stage && {
+					stage: request.stage,
+					previousRun: request.previousRun,
+					previousAttempt: 1,
+				}),
 				...(request.recovery && {
 					previousRun: originalRun,
 					previousAttempt: 1,

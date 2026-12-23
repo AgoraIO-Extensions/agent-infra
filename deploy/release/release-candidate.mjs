@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { p3Application, p3Branch, p3Declaration, p3SequenceError, p3SequenceRequest, p3Stages } from "../ack/preview-p3-sequence.ts";
 import { isPreviewSlot } from "../ack/preview-slot.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { github, inspectPull } from "./pr-gate-receipt.mjs";
@@ -106,6 +107,7 @@ export function requireDaily(sha, repo, options = {}) {
 	const definition = api("actions/workflows/daily-gate.yml");
 	assert.equal(definition.path, dailyFile);
 	const runs = dailyRuns(definition, api);
+	if (options.reuseOnly) assert(runs.length <= 100, "Daily Gate invalid first page");
 	const artifactFor = item => {
 		const name = `daily-gate-${sha}-${item.run_attempt}`;
 		return api("actions/runs/" + item.id + "/artifacts?name=" + name + "&per_page=2").artifacts.find(a => a.name === name && !a.expired);
@@ -116,6 +118,9 @@ export function requireDaily(sha, repo, options = {}) {
 	let id = run?.id;
 	if (run?.status === "completed" && (run.conclusion === "cancelled" || run.conclusion === "timed_out" ||
 		(run.conclusion === "success" && !artifactFor(run)))) id = undefined;
+	if (options.reuseOnly) assert(id && run.status === "completed" && run.conclusion === "success" &&
+		id === run.id && run.workflow_id === definition.id && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0,
+		"Daily Gate reuse unavailable");
 	if (!id) {
 		const result = api("actions/workflows/" + definition.id + "/dispatches", ["-H", "X-GitHub-Api-Version: 2026-03-10", "-f", "ref=main", "-f", "inputs[source_sha]=" + sha]);
 		id = result?.workflow_run_id;
@@ -131,12 +136,32 @@ export function requireDaily(sha, repo, options = {}) {
 	}
 	const finished = api("actions/runs/" + id);
 	assert(finished.workflow_id === definition.id && matchesDaily(finished, sha, repo) && finished.status === "completed" && finished.conclusion === "success", "Daily Gate has not passed on this source: " + id);
+	if (options.reuseOnly) assert(finished.id === id && finished.head_sha === run.head_sha && finished.run_attempt === run.run_attempt,
+		"Daily Gate changed during reuse");
 	const artifact = artifactFor(finished);
 	assert(artifact, "Daily Gate exact-source receipt missing: " + id);
-	const receipt = JSON.parse(receiptFor(finished));
+	const verified = options.reuseOnly && reader.readVerified(id, artifact.name, "daily.json");
+	if (options.reuseOnly) assert(verified && artifact.id === verified.id && artifact.digest === verified.digest,
+		"Daily Gate artifact changed during reuse");
+	const receipt = JSON.parse(verified ? verified.text : receiptFor(finished));
 	assert(receipt.sourceSha === sha && receipt.validatorSha === finished.head_sha && receipt.result === "success" &&
 		receipt.run === String(id) && receipt.attempt === String(finished.run_attempt), "Daily Gate receipt binding mismatch");
 	return { run: id, attempt: finished.run_attempt, artifact: artifact.id, validatorSha: finished.head_sha };
+}
+
+// Use the protected parent artifact, never a workflow input or local flag.
+export function reuseP3Admission(release, env, reader) {
+	const source = release.source;
+	if (source.previewSlot !== "p3" || source.sha !== p3Application || source.branchSha256 !== p3Branch) return false;
+	if (!p3SequenceRequest(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8")).inputs, env.GITHUB_RUN_ATTEMPT)) return false;
+	const id = Number(env.GITHUB_RUN_ID);
+	assert(Number.isSafeInteger(id) && id > 0 && env.GITHUB_RUN_ATTEMPT === "1", p3SequenceError);
+	const parent = JSON.parse(reader.read(id, "preview-parent-source-1", "preview-parent-source.json"));
+	assert(parent.parentRunId === id && parent.parentAttempt === 1 && parent.mainSha === env.GITHUB_SHA &&
+		parent.slot === "p3" && parent.previewSlot === "p3" && parent.sourceSha === source.sha &&
+		parent.branchSha256 === p3Branch && parent.prepareRunId === source.releaseRun &&
+		parent.browserDeclarationSha256 === p3Declaration && p3Stages.includes(parent.p3Stage), p3SequenceError);
+	return parent.p3Stage !== "install";
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -146,7 +171,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	const output = join(process.env.RUNNER_TEMP, "release-candidate.json");
 	try {
 		candidate.prGate = mergedPull(candidate.sourceSha, repo);
-		candidate.dailyGate = requireDaily(candidate.sourceSha, repo);
+		const reader = previewArtifactReader(process.env, process.env.GH_TOKEN);
+		candidate.dailyGate = requireDaily(candidate.sourceSha, repo, {
+			reader, reuseOnly: reuseP3Admission(release, process.env, reader),
+		});
 		candidate.status = "queued";
 	} catch (error) {
 		candidate.status = "failed";

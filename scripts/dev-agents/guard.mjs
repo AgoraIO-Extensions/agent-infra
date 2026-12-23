@@ -303,7 +303,9 @@ async function apiRule(argv, actor, context, payload) {
 			)
 		)
 			return null;
-		return p3 && reserveP3Step(payload, context.p3Sources) ? null : releaseOnly;
+		return p3 && (await reserveP3Step(payload, context.p3Sources))
+			? null
+			: releaseOnly;
 	}
 	if (actor === "releaser") return null;
 	const run =

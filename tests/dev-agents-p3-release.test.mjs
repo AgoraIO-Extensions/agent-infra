@@ -17,17 +17,17 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { previewBrowserBinding } from "../deploy/release/standard-browser.mjs";
-import { BrowserCapabilityDeclarationV1Schema } from "../packages/contracts/src/runtime/browser-capability.ts";
 import { evaluate } from "../scripts/dev-agents/guard.mjs";
 import { handle } from "../scripts/dev-agents/hook.mjs";
 import {
 	dispatchFingerprint,
 	issuerFingerprint,
 	localSources,
+	p3Deployment,
 	sourceCheckPassed,
 } from "../scripts/dev-agents/p3-caller.mjs";
 import { p3Request } from "../scripts/dev-agents/p3-release.mjs";
-import { fixture } from "./support/preview-release-fixture.mjs";
+import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -68,22 +68,6 @@ const blob = "c".repeat(40);
 const folder = ".local/state/dev-agents/agent-infra/p3-6045";
 const marker = "true # agent-infra p3 6045 binding";
 
-// Extract only the approved object literal, without executing the recovery CLI
-// or keeping another copy of the declaration.
-function approvedBytes() {
-	const file = readFileSync(
-		new URL("./preview-recovery.test.mjs", import.meta.url),
-		"utf8",
-	);
-	const scenario = file.split(
-		'test("the real preview CLI rechecks recovery before the original first write and reports both outcomes"',
-	)[1];
-	const literal = /const declaration = (\{[\s\S]*?\n\t\});/.exec(scenario)[1];
-	const input = JSON.parse(
-		literal.replace(/(\w+):/g, '"$1":').replace(/,\s*}/g, "}"),
-	);
-	return JSON.stringify(BrowserCapabilityDeclarationV1Schema.parse(input));
-}
 const bytes = approvedBytes();
 
 function command(step, declaration = step === "deploy" ? bytes : null) {
@@ -703,6 +687,10 @@ test("deploy requires the precise reviewed declaration and original key order", 
 });
 
 test("the real Prepare selector requires matching declaration receipts on exactly three browser images", async (t) => {
+	t.mock.timers.enable({
+		apis: ["Date"],
+		now: Date.parse("2026-12-23T15:00:00Z"),
+	});
 	for (const changed of [
 		"none",
 		"pi",
@@ -711,22 +699,11 @@ test("the real Prepare selector requires matching declaration receipts on exactl
 		"codex",
 		"missing",
 	]) {
-		const x = fixture(t);
-		const inputs = { ...x.inputs, slot: "p3", browser_declaration: bytes };
-		writeFileSync(x.env.GITHUB_EVENT_PATH, JSON.stringify({ inputs }));
-		x.prepare.display_title = "preview-images | p3";
-		Object.assign(x.files.get(x.prepareArtifacts[0].id).value, {
-			slot: "p3",
-			previewSlot: "p3",
-			browserDeclarationSha256: digest,
-		});
-		for (const row of x.rows) {
-			const template = row.name.replace("agent-runtime-", "");
-			if (["pi", "claude", "opencode"].includes(template))
-				row.browserDeclarationSha256 = digest;
-			if (template === changed) row.browserDeclarationSha256 = "0".repeat(64);
-		}
+		const x = p3Release(t);
+		const row = x.rows.find((item) => item.name === `agent-runtime-${changed}`);
+		if (row) row.browserDeclarationSha256 = "0".repeat(64);
 		const previous = x.previousPrepare();
+		x.files.get(previous.at(-1).id).value.run = "70";
 		if (changed === "missing")
 			delete x.files.get(previous[0].id).value.browserDeclarationSha256;
 		await x.select();
@@ -1140,6 +1117,211 @@ test("6061 requires the original run and attempt, all ten jobs and all skipped o
 		denied(await f.call(resume));
 		assert(!existsSync(join(f.dir, `${recovery}.intent`)));
 	}
+});
+
+function nextDeploy(id, stage) {
+	return command("deploy").replace(
+		"/deploy.run",
+		`/deploy.${id}-1.${stage}.run`,
+	);
+}
+
+test("only the eight fixed p3 follow-on receipt names match the unchanged native command", () => {
+	for (const stage of [
+		"codex",
+		"withdraw-codex",
+		"claude",
+		"withdraw-claude",
+		"pi",
+		"withdraw-pi",
+		"opencode",
+		"withdraw-opencode",
+	]) {
+		assert.deepEqual(p3Request(nextDeploy(541, stage)), {
+			step: "deploy",
+			previousRun: 541,
+			stage,
+			browserDeclarationSha256: digest,
+		});
+	}
+	const request = nextDeploy(541, "codex");
+	for (const command of [
+		request.replace("541-1", "0541-1"),
+		request.replace("541-1", "541-2"),
+		request.replace("541-1", "0-1"),
+		request.replace(" > ", " >> "),
+		request.replace("/deploy.", "/other/deploy."),
+		request.replace(".codex.", ".install."),
+		request.replace(".codex.", ".other."),
+		request + "\n",
+		request.replace(".run", ".intent"),
+	])
+		assert.equal(p3Request(command), undefined);
+});
+
+async function stagedInstallation(t) {
+	const f = failedCheck(t);
+	assert.equal(await f.call(resume), null);
+	f.finish();
+	assert.equal(await f.call(command("prepare-namespace")), null);
+	const namespace = f.finish("prepare-namespace");
+	assert.equal(await f.call(command("deploy")), null);
+	const deployments = new Map();
+	const jobs = new Map();
+	const read = f.sources.github;
+	f.sources.github = (route) => {
+		const match =
+			/actions\/runs\/(\d+)\/attempts\/1\/jobs\?per_page=100$/u.exec(route);
+		return (match && jobs.get(Number(match[1]))) || read(route);
+	};
+	const results = [];
+	f.sources.p3Deployment = (id) => {
+		results.push(id);
+		const text = JSON.stringify(deployments.get(id));
+		return p3Deployment(
+			"2026-12-23T14:30:01Z \u001b[36;1msetup\u001b[0m\n2026-12-23T14:31:00Z " +
+				text +
+				"\n",
+		);
+	};
+	function record(stage, previous, revision, validUntil) {
+		const id = previous.id + 1;
+		const run = {
+			...namespace,
+			id,
+			display_title: "deploy-preview | p3 | deploy",
+			created_at: new Date(f.facts.now + 1000).toISOString(),
+			updated_at: new Date(f.facts.now + 20_000).toISOString(),
+		};
+		f.facts.now += 25_000;
+		f.facts.runs.unshift(run);
+		f.attempts.set(id, structuredClone(run));
+		const entry = sourceJobs(run);
+		for (const job of entry.jobs) {
+			job.id += revision * 1000;
+			if (job.name === "candidate") job.name = "candidate / candidate";
+			const skipped = [
+				"invalid_slot",
+				"namespace_source",
+				"status",
+				"write / cleanup_images",
+			].includes(job.name);
+			job.conclusion = skipped ? "skipped" : "success";
+			job.steps = skipped
+				? []
+				: [
+						{
+							status: "completed",
+							conclusion: "success",
+							name:
+								job.name === "write / apply"
+									? "Apply preview command"
+									: "Set up job",
+						},
+					];
+		}
+		jobs.set(id, entry);
+		const receipt = {
+			slot: "p3",
+			command: "deploy",
+			passed: true,
+			executor: { dispatchSha: reviewed, sha: reviewed, relation: "dispatch" },
+			revision,
+			sourceSha: source,
+			p3: {
+				stage,
+				run: id,
+				attempt: 1,
+				previousRun: previous.id,
+				configuration: String(revision).repeat(64),
+				validUntil,
+			},
+		};
+		deployments.set(entry.jobs[8].id, receipt);
+		let stem = "deploy";
+		if (stage !== "install") {
+			stem = `deploy.${previous.id}-1.${stage}`;
+			const initial = JSON.parse(readFileSync(join(f.dir, "deploy.intent")));
+			writeFileSync(
+				join(f.dir, stem + ".intent"),
+				JSON.stringify({
+					...initial,
+					stage,
+					previousRun: previous.id,
+					previousAttempt: 1,
+					at: Date.parse(run.created_at) - 500,
+				}),
+			);
+		}
+		writeFileSync(join(f.dir, stem + ".run"), id + "\n");
+		return { run, receipt, jobs: entry.jobs };
+	}
+	return { ...f, record, results, first: record("install", namespace, 2) };
+}
+
+test("a real-looking initial writer receipt cannot authorize a first adoption without recovery coverage", async (t) => {
+	const f = await stagedInstallation(t);
+	const id = f.first.run.id;
+	denied(await f.call(nextDeploy(id, "codex")));
+	assert.equal(f.results.length, 1);
+	assert.equal(existsSync(join(f.dir, `deploy.${id}-1.codex.intent`)), false);
+	denied(await f.call(nextDeploy(id, "pi")));
+	denied(await f.call(nextDeploy(id + 1, "codex")));
+	assert.equal(f.results.length, 1);
+});
+
+test("a confirmed installation with failed business acceptance can be withdrawn once, at expiry, from the exact successful attempt", async (t) => {
+	const f = await stagedInstallation(t);
+	const expires = f.facts.now + 40_000;
+	const active = f.record("codex", f.first.run, 3, expires);
+	const id = active.run.id;
+	const withdrawal = () => f.call(nextDeploy(id, "withdraw-codex"));
+	f.facts.now = expires - 1;
+	denied(await withdrawal());
+	f.facts.now = expires;
+	for (const [object, key, invalid] of [
+		[active.run, "run_attempt", 2],
+		[active.jobs[8], "conclusion", "failure"],
+		[active.jobs[6], "run_id", id + 1],
+		[active.receipt, "passed", false],
+		[active.receipt.p3, "stage", "pi"],
+		[active.receipt.p3, "configuration", f.first.receipt.p3.configuration],
+		[active.receipt.p3, "previousRun", id - 2],
+		[active.receipt, "revision", 4],
+		[f.facts.branch.commit, "sha", "a".repeat(40)],
+		[f.facts, "now", cutoff],
+	]) {
+		const saved = object[key];
+		object[key] = invalid;
+		denied(await withdrawal());
+		object[key] = saved;
+	}
+	denied(await withdrawal());
+	f.sources.p3Reuse = async (head, run, stage) =>
+		head === reviewed && run === id && stage === "withdraw-codex";
+	const pair = await Promise.all([withdrawal(), withdrawal()]);
+	assert.equal(pair.filter((result) => result === null).length, 1);
+	denied(pair.find(Boolean));
+	const path = join(f.dir, `deploy.${id}-1.withdraw-codex.intent`);
+	const before = readFileSync(path);
+	denied(await withdrawal());
+	denied(await f.call(nextDeploy(id, "claude")));
+	assert.deepEqual(readFileSync(path), before);
+});
+
+test("later responses, linked names and duplicate Apply results cannot be reconciled by renaming", async (t) => {
+	const f = await stagedInstallation(t);
+	const active = f.record("codex", f.first.run, 3, f.facts.now + 10_000);
+	const id = active.run.id;
+	const name = `deploy.${id}-1.withdraw-codex.run`;
+	symlinkSync("deploy.run", join(f.dir, name));
+	denied(await f.call(nextDeploy(id, "withdraw-codex")));
+	assert.equal(f.results.length, 0);
+	assert.throws(() =>
+		p3Deployment(
+			JSON.stringify(active.receipt) + "\n" + JSON.stringify(active.receipt),
+		),
+	);
 });
 
 test("6061 requires an independent successful check result and still checks the old failure before preparation", async (t) => {

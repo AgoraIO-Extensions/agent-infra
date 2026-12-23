@@ -14,7 +14,9 @@ export const digestOf = (value) =>
 export const repository = "AgoraIO-Extensions/agent-infra";
 export const prefix = "ghcr.io/agoraio-extensions/agent-infra/";
 export const main = "a".repeat(40);
-export const sha = "b".repeat(40);
+const fixtureSha = "b".repeat(40);
+
+export { fixtureSha as sha };
 export const names = [
 	"web",
 	"platform-api",
@@ -29,12 +31,15 @@ export const names = [
 ];
 export const at = (minute, second = 0) =>
 	new Date(Date.UTC(2026, 0, 1, 0, minute, second)).toISOString();
-export function fixture(t) {
+export function fixture(t, { sha = fixtureSha, branch = "feature/p1" } = {}) {
+	assert.match(sha, /^[a-f0-9]{40}$/u);
+	assert(["feature/p1", "main"].includes(branch));
+	const tip = branch === "main" ? main : sha;
 	const temp = mkdtempSync(join(tmpdir(), "preview-release-"));
 	t.after(() => rmSync(temp, { recursive: true, force: true }));
 	const output = join(temp, "preview-release.json");
 	const parentFile = join(temp, "preview-parent-source.json");
-	const inputs = { command: "deploy", branch: "feature/p1", source_sha: sha };
+	const inputs = { command: "deploy", branch, source_sha: sha };
 	const env = {
 		GITHUB_REPOSITORY: repository,
 		GITHUB_REF: "refs/heads/main",
@@ -56,10 +61,10 @@ export function fixture(t) {
 		`#!/bin/sh
 case "$*" in
 "rev-parse HEAD") echo ${main};;
-"rev-parse --verify FETCH_HEAD^{commit}") echo ${sha};;
+"rev-parse --verify FETCH_HEAD^{commit}") echo ${tip};;
 "cat-file -t ${sha}") echo commit;;
-"check-ref-format refs/heads/feature/p1"|"merge-base --is-ancestor ${sha} ${main}"|"merge-base --is-ancestor ${sha} ${sha}") exit 0;;
-"fetch --quiet --no-tags --no-recurse-submodules --filter=tree:0 https://github.com/${repository}.git refs/heads/feature/p1") exit 0;;
+"check-ref-format refs/heads/${branch}"|"merge-base --is-ancestor ${sha} ${main}"|"merge-base --is-ancestor ${sha} ${sha}") exit 0;;
+"fetch --quiet --no-tags --no-recurse-submodules --filter=tree:0 https://github.com/${repository}.git refs/heads/${branch}") exit 0;;
 *) exit 1;;
 esac\n`,
 		{ mode: 0o700 },
@@ -201,7 +206,7 @@ esac\n`,
 				previewSlot: "p1",
 				mainSha: main,
 				sourceSha: sha,
-				branchTipSha: sha,
+				branchTipSha: tip,
 			},
 		],
 		...rows.map((row) => [

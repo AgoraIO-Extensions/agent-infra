@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { isDeepStrictEqual } from "node:util";
+import { p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -371,10 +373,13 @@ export function provisionPreviewConfigurationPackage(
 	const bytes = packageInput instanceof Uint8Array ? Buffer.from(packageInput) : encodePreviewConfigurationPackage(packageInput);
 	const value = parsePreviewConfigurationPackage(bytes.toString("base64"));
 	assert(value.slot === "p3" && value.namespace === previewNamespace("p3"));
+	const choice = value.files["environments/p3/operator/paseo-stdio-candidate.json"];
+	if (choice && JSON.parse(base64(choice).toString("utf8")).scope?.source === p3Application)
+		requireP3RecoveryCoverage();
 	const before = sourceSecret(kube);
 	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
 	if (expected?.version) assert(uuid.test(expected.version));
-	if (expected?.resourceVersion) assert(expected.resourceVersion === before?.metadata?.resourceVersion);
+	assert(before.metadata?.uid && expected?.resourceVersion && expected.resourceVersion === before.metadata.resourceVersion);
 	if (before) {
 		assert(before.metadata?.annotations?.[previewConfigurationMarker] === value.installationId);
 		const oldEncoded = before.data?.[previewConfigurationPackageKey];
@@ -397,22 +402,19 @@ export function provisionPreviewConfigurationPackage(
 		name: previewConfigurationSourceName, namespace: previewConfigurationControlNamespace,
 		...before.metadata,
 	}, data };
-	let after: Secret | undefined;
+	// A lost response and a normal return both require the same complete
+	// readback. Never repeat the write, including on an unavailable read.
 	try {
 		kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(object));
-	} catch (error) {
-		// A write response is not proof of rejection. Read the same named Secret once
-		// and accept only the exact UID and package bytes.
-		after = sourceSecret(kube);
-		if (after && after.metadata!.uid === before.metadata!.uid && after.metadata?.annotations?.[previewConfigurationMarker] === value.installationId && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
-			after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey])
-			return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
-		throw error;
+	} catch {
+		// Reconcile only the original conditional write below.
 	}
-	after ??= sourceSecret(kube);
-	assert(after && after.metadata!.uid === before.metadata!.uid && after.metadata?.annotations?.[previewConfigurationMarker] === value.installationId && after.data?.[previewConfigurationPackageKey] === data[previewConfigurationPackageKey] &&
-		after.data?.[previewConfigurationBindingKey] === data[previewConfigurationBindingKey]);
-	return JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")) as PreviewConfigurationBindingV1;
+	const after = sourceSecret(kube);
+	assert(after && after.metadata!.uid === before.metadata.uid && after.metadata!.resourceVersion &&
+		after.metadata!.resourceVersion !== before.metadata.resourceVersion &&
+		after.metadata!.annotations?.[previewConfigurationMarker] === value.installationId &&
+		isDeepStrictEqual(after.data, data));
+	return currentConfiguration(after).binding;
 }
 
 if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {

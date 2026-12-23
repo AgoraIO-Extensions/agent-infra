@@ -2576,6 +2576,7 @@ test("stdio withdrawal seals each original Host set and also checks Claude brows
 	};
 	const calls = [];
 	let unknown = false;
+	let empty = false;
 	const kube = (args) => {
 		if (args[0] === "exec") {
 			const [expectation, kind] = args.slice(-2);
@@ -2583,8 +2584,8 @@ test("stdio withdrawal seals each original Host set and also checks Claude brows
 			if (unknown && kind === "claude-paseo") return "";
 			return JSON.stringify(
 				kind === "paseo-stdio"
-					? { sha256: expected.stdio, checked: 2 }
-					: { sha256: expected.browser, checked: 1 },
+					? { sha256: expected.stdio, checked: empty ? 0 : 2 }
+					: { sha256: expected.browser, checked: empty ? 0 : 1 },
 			);
 		}
 		if (args[1] === "pods") return JSON.stringify({ items: [replacement] });
@@ -2621,6 +2622,44 @@ test("stdio withdrawal seals each original Host set and also checks Claude brows
 		["paseo-stdio", expected.stdio],
 		["claude-paseo", expected.browser],
 	]);
+	empty = true;
+	assert.throws(() =>
+		readClaudePaseoWithdrawalHosts(
+			{ ...record, hostSet: combined },
+			kube,
+			true,
+		),
+	);
+	const zero = readClaudePaseoWithdrawalHosts(record, kube, false);
+	assert.notEqual(zero, combined);
+	assert.equal(
+		readClaudePaseoWithdrawalHosts({ ...record, hostSet: zero }, kube, true),
+		zero,
+	);
+	for (const provider of ["codex", "pi", "opencode"]) {
+		const one = {
+			...record,
+			scope: {
+				...record.scope,
+				paseoStdio: { provider },
+				claudePaseo: undefined,
+				browserIdentitySha256: undefined,
+			},
+		};
+		for (const noHosts of [true, false]) {
+			empty = noHosts;
+			const first = calls.length;
+			const hostSet = readClaudePaseoWithdrawalHosts(one, kube, false);
+			assert.equal(
+				readClaudePaseoWithdrawalHosts({ ...one, hostSet }, kube, true),
+				hostSet,
+			);
+			assert.deepEqual(calls.slice(first), [
+				["paseo-stdio", ""],
+				["paseo-stdio", expected.stdio],
+			]);
+		}
+	}
 	unknown = true;
 	assert.throws(() =>
 		readClaudePaseoWithdrawalHosts(
