@@ -1999,6 +1999,91 @@ test("B5 delegated exemption is tied to the original K claim, not a handoff succ
 	);
 });
 
+test("B12 a disappeared running claimant is held instead of becoming idle", (t) => {
+	const f = fullRepositoryFixture(t);
+	const native = "64655cbd-7777-4a8c-9c59-e23cfbe39b38";
+	const claim = `kiro-${native}`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${claim}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: native, agent: "kiro" },
+	];
+	f.next();
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [];
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.ok(
+		result.held.some(
+			(held) => held.issue === 6029 && held.reason === "session-missing",
+		),
+	);
+});
+
+test("B12 an explicitly done claimant releases only after its end is visible", (t) => {
+	const f = fullRepositoryFixture(t);
+	const native = "64655cbd-8888-4a8c-9c59-e23cfbe39b38";
+	const claim = `kiro-${native}`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${claim}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: native, agent: "kiro" },
+	];
+	f.next();
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [
+		{ ...agent("maintenance", "done"), orcaSessionId: native, agent: "kiro" },
+	];
+	const result = f.next();
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+	);
+});
+
+test("B14 missing coordinator identity evidence holds only the delegated dependencies", (t) => {
+	const f = fullRepositoryFixture(t);
+	const k = "kiro-64655cbd-9999-4a8c-9c59-e23cfbe39b38";
+	f.routes["issues?state=open"][1].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->\n名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
+	f.next();
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.ok(
+		result.held.some(
+			(held) => held.issue === 6029 && held.reason === "delegation-unreadable",
+		),
+	);
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+});
+
+test("B14 CODEX_THREAD_ID does not grant a delegated exemption", (t) => {
+	const previous = process.env.CODEX_THREAD_ID;
+	const f = fullRepositoryFixture(t);
+	const k = "kiro-64655cbd-aaaa-4a8c-9c59-e23cfbe39b38";
+	try {
+		process.env.CODEX_THREAD_ID = "environment-only-identity";
+		f.routes["issues?state=open"][1].body =
+			`主会话 \`${k}\` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+		f.routes["issues?state=open"][3].body =
+			"<!-- agent-provenance:start -->\nAgent-Session-ID: environment-only-identity\n<!-- agent-provenance:end -->";
+		f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+		f.agents[remote] = new Error("synthetic remote unavailable");
+		const result = f.next();
+		assert.ok(result.held.some((held) => held.issue === 6029));
+	} finally {
+		if (previous === undefined) delete process.env.CODEX_THREAD_ID;
+		else process.env.CODEX_THREAD_ID = previous;
+	}
+});
+
 test("S4 malformed cached lanes are rejected before supervisor candidate construction", (t) => {
 	const f = fixture(t);
 	f.next();

@@ -961,6 +961,7 @@ function collect(run, now, previous) {
 					);
 				if (!match) {
 					facts.delegationInvalid = true;
+					facts.coordinatorIssues.push(6015, 6029, 6039);
 					continue;
 				}
 				facts.coordinatorClaims.push(match[1]);
@@ -1387,6 +1388,7 @@ function machines(run, held, previous, home = homedir()) {
 	const coordinatorWorkers = new Set();
 	const identityUnreadable = new Set();
 	const missingIdentities = new Set();
+	const endedIdentities = new Set();
 	let chats;
 	for (const name of Object.keys(limits.developers)) {
 		let developers = 0;
@@ -1398,6 +1400,9 @@ function machines(run, held, previous, home = homedir()) {
 			check(
 				ok && validHostScope(result.hostScope) && Array.isArray(result.agents),
 			);
+			for (const row of result.agents)
+				if (row?.state === "done" && row.orcaSessionId)
+					endedIdentities.add(row.orcaSessionId);
 			for (const row of result.agents) {
 				if (
 					(row.state === "done" &&
@@ -1521,6 +1526,7 @@ function machines(run, held, previous, home = homedir()) {
 				row.host !== name ||
 				!row.orcaSessionId ||
 				currentIds.has(row.orcaSessionId) ||
+				endedIdentities.has(row.orcaSessionId) ||
 				row.state === "done"
 			)
 				continue;
