@@ -260,6 +260,47 @@ test("only consecutive tool failures count, and a quiet precheck writes nothing"
 	);
 });
 
+test("B10 supervisor-first shared lanes preserve coordinator worker identity before coordinate planning", (t) => {
+	const f = fixture(t);
+	coordinateCheck(f);
+	f.now += 30 * 60 * 1000;
+	const orcaId = "5b2f286d-bbbb-4222-8333-444444444444";
+	const thread = "01a29f46-bbbb-7333-8444-555555555555";
+	const issue = {
+		...child(6016, time(f.now)),
+		labels: [{ name: "ready-for-agent" }],
+		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`,
+	};
+	f.pages["issues/6015/sub_issues"] = [[issue]];
+	f.agents = [
+		{
+			...agent,
+			orcaSessionId: orcaId,
+			agent: "codex",
+			workspace: "maintenance",
+		},
+	];
+	const folder = join(f.home, "Library", "Application Support", "orca");
+	mkdirSync(folder, { recursive: true });
+	const db = new DatabaseSync(join(folder, "agent-session-domain.db"));
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: f.now - 60_000,
+			location: { workspaceId: agent.worktreeId, executionHostId: "local" },
+		}),
+	);
+	db.close();
+	f.scan();
+	const plan = coordinateCheck(f);
+	assert.ok(plan.sessions.some((session) => session.workspace === "dev-6016"));
+});
+
 test("24-hour per-session cooldown crosses midnight independently of the daily cap", (t) => {
 	const f = fixture(t);
 	f.entries = failures(5);
