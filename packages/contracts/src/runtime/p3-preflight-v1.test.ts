@@ -4,6 +4,7 @@ import {
 	P3PreflightAnswerV1Schema,
 	P3PreflightCheckRequestV1Schema,
 	P3PreflightCheckResultV1Schema,
+	P3PreflightRecordV1Schema,
 	P3PreflightScopeV1Schema,
 	p3PreflightCanonicalV1,
 	p3PreflightCheckSha256V1,
@@ -142,4 +143,46 @@ it("digests the de-duplicated, sorted trust roots", () => {
 	expect(p3PreflightTrustSha256V1(["b", "a", "b"])).toBe(
 		p3PreflightTrustSha256V1(["a", "b"]),
 	);
+});
+
+it("defines the operation record and refuses an expected length as receipt", () => {
+	const base = {
+		v: 1,
+		handoffSha256: "a".repeat(64),
+		operationRef: "operation-1",
+		attemptRef: "attempt-1",
+		seq: 1,
+		at: 1,
+	};
+	const write = { socketRef: "s", writeSeq: 1, checkSha256: "b".repeat(64) };
+	expect(
+		P3PreflightRecordV1Schema.safeParse({
+			...base,
+			stage: "flushed",
+			...write,
+			acceptedBytes: 10,
+		}).success,
+	).toBe(true);
+	expect(
+		P3PreflightRecordV1Schema.safeParse({
+			...base,
+			stage: "rejected",
+			code: "c",
+			check: write,
+			authorizationBytes: 1,
+			bodyBytes: 0,
+		}).success,
+	).toBe(false);
+	expect(
+		P3PreflightRecordV1Schema.safeParse({
+			...base,
+			stage: "terminal",
+			outcome: "unknown",
+			code: null,
+			status: null,
+		}).success,
+	).toBe(true);
+	expect(
+		P3PreflightRecordV1Schema.safeParse({ ...base, stage: "written" }).success,
+	).toBe(false);
 });

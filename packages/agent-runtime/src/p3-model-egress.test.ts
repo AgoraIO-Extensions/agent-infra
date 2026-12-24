@@ -1,5 +1,16 @@
-import type { P3PreflightAnswerV1 } from "@agent-infra/contracts/runtime/p3-preflight-v1";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+	type P3PreflightAnswerV1,
+	P3PreflightRecordV1Schema,
+} from "@agent-infra/contracts/runtime/p3-preflight-v1";
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import {
 	compareP3AnswersV1,
 	createP3ModelEgressV1,
@@ -34,7 +45,8 @@ function egress(
 		check: (request) => fixture.writer(request),
 		assertHostCurrent: () => {},
 		ordering: fixture.ordering,
-		record: (entry) => records.push(entry),
+		// Every record must satisfy the shared contract exactly.
+		record: (entry) => records.push(P3PreflightRecordV1Schema.parse(entry)),
 		resolvers: () => [fixture.resolver],
 		...patch,
 	});
@@ -74,16 +86,27 @@ async function refused(
 	expect(totals.requests).toBe(0);
 	expect(totals.authorizationHeaders).toBe(0);
 	expect(totals.bodyBytes).toBe(0);
-	if (records)
-		expect(records).toEqual([
-			expect.objectContaining({
-				stage: "rejected",
-				code,
-				authorizationBytes: 0,
-				bodyBytes: 0,
-			}),
-		]);
+	if (records) {
+		// Exactly one completion record, the refusal; nothing was handed off.
+		expect(records.at(-1)).toMatchObject({
+			stage: "rejected",
+			code,
+			authorizationBytes: 0,
+			bodyBytes: 0,
+		});
+		expect(
+			records.filter((entry) =>
+				["handed-off", "flushed", "terminal", "rejected"].includes(entry.stage),
+			),
+		).toHaveLength(1);
+		expect(records.map((entry) => entry.seq)).toEqual(
+			records.map((_entry, index) => index + 1),
+		);
+	}
 }
+
+const stages = (records: P3EgressRecordV1[]) =>
+	records.map((entry) => entry.stage);
 
 describe("p3 model egress success", () => {
 	it("writes once on the verified socket of the first current address", async () => {
@@ -104,18 +127,31 @@ describe("p3 model egress success", () => {
 			bodyBytes: 0,
 		});
 		expect(fixture.authority.commits).toBe(1);
-		expect(records).toEqual([
-			expect.objectContaining({
-				stage: "written",
-				writeSeq: 1,
-				bodyBytes: 13,
-				authorizationBytes: Buffer.byteLength(
-					`authorization: Bearer ${credential}`,
-				),
-			}),
-		]);
+		expect(stages(records).slice(0, 3)).toEqual(["dns", "check", "handed-off"]);
+		expect(new Set(stages(records))).toEqual(
+			new Set(["dns", "check", "handed-off", "flushed", "terminal"]),
+		);
+		const handedOff = records.find((entry) => entry.stage === "handed-off");
+		const flushed = records.find((entry) => entry.stage === "flushed");
+		expect(handedOff).toMatchObject({
+			writeSeq: 1,
+			bodyBytes: 13,
+			authorizationBytes: Buffer.byteLength(
+				`authorization: Bearer ${credential}`,
+			),
+		});
+		// Acceptance is the confirmed flush, the same socket and check.
+		expect(flushed).toMatchObject({
+			socketRef: (handedOff as { socketRef: string }).socketRef,
+			checkSha256: (handedOff as { checkSha256: string }).checkSha256,
+			acceptedBytes: (handedOff as { bytes: number }).bytes,
+		});
+		expect(records.at(-1)).toMatchObject({
+			stage: "terminal",
+			outcome: "completed",
+			status: 200,
+		});
 		expect(JSON.stringify(records)).not.toContain(credential);
-		expect(JSON.stringify(records)).not.toContain("127.0.0.1");
 	});
 
 	it("accepts a reordered address set and follows the current order", async () => {
@@ -449,9 +485,75 @@ describe("dispatch revocation is the only difference", () => {
 						: "P3_EGRESS_AUTHORITY_REVOKED",
 				written: false,
 			});
-		expect(records.map((entry) => entry.stage)).toEqual([
-			writes ? "written" : "rejected",
-		]);
+		expect(stages(records).at(-1)).toBe(writes ? "terminal" : "rejected");
+		expect(stages(records).includes("handed-off")).toBe(Boolean(writes));
+		if (!writes)
+			// The refusal happened after the check and names it.
+			expect(records.at(-1)).toMatchObject({
+				check: { writeSeq: 1, checkSha256: expect.any(String) },
+			});
+	});
+});
+
+describe("protected records of facts that happened", () => {
+	it("keeps zero-TTL answers of a refused round", async () => {
+		fixture.dns.A = {
+			addresses: [
+				{ ip: "127.0.0.1", ttl: 300 },
+				{ ip: "127.0.0.1", ttl: 0 },
+			],
+		};
+		const { value, records } = egress();
+		await refused(send(value), "P3_EGRESS_DNS_ZERO_TTL", records);
+		expect(records[0]).toMatchObject({
+			stage: "dns",
+			failure: { code: "P3_EGRESS_DNS_ZERO_TTL" },
+		});
+		const answers = (records[0] as { answers: P3PreflightAnswerV1[] }).answers;
+		expect(answers.filter((answer) => answer.ttlSeconds === 0)).toHaveLength(1);
+		expect(answers).toHaveLength(3);
+	});
+
+	it("keeps the answers of successful queries when another query fails", async () => {
+		fixture.dns.AAAA = { addresses: [], omitSoa: true };
+		const { value, records } = egress();
+		await refused(send(value), "P3_EGRESS_DNS_UNAVAILABLE", records);
+		expect(records[0]).toMatchObject({
+			stage: "dns",
+			answers: [expect.objectContaining({ family: "A", value: "127.0.0.1" })],
+			failure: {
+				queries: [
+					{
+						resolver: fixture.resolver,
+						family: "AAAA",
+						code: "P3_EGRESS_DNS_UNAVAILABLE",
+					},
+				],
+			},
+		});
+	});
+
+	it("records an unconfirmed ordering after the write callback as unknown", async () => {
+		const { value, records } = egress({
+			ordering: {
+				commit(_key, write) {
+					write();
+					throw new Error("lost after the callback");
+				},
+			},
+		});
+		const error = await send(value).catch((reason) => reason);
+		expect(error).toMatchObject({ written: true });
+		expect(stages(records)).not.toContain("rejected");
+		expect(records.find((entry) => entry.stage === "handed-off")).toBeDefined();
+		expect(records.at(-1)).toMatchObject({
+			stage: "terminal",
+			outcome: "unknown",
+			code: "P3_EGRESS_ORDERING_UNAVAILABLE",
+		});
+		// The endpoint may or may not have received the handed-off bytes; wait
+		// for its own count so the next case starts from zero.
+		await vi.waitFor(() => expect(fixture.totals().requests).toBe(1));
 	});
 });
 
@@ -462,8 +564,15 @@ describe("p3 model egress after W", () => {
 				`HTTP/1.1 307 Temporary Redirect\r\nlocation: https://[::1]:${fixture.port}/next\r\ncontent-length: 0\r\n\r\n`,
 			),
 		);
-		const error = await send(egress().value).catch((reason) => reason);
+		const { value: redirectEgress, records: redirectRecords } = egress();
+		const error = await send(redirectEgress).catch((reason) => reason);
 		expect(error).toMatchObject({ code: "P3_EGRESS_REDIRECT", written: true });
+		expect(redirectRecords.at(-1)).toMatchObject({
+			stage: "terminal",
+			outcome: "failed",
+			code: "P3_EGRESS_REDIRECT",
+			status: 307,
+		});
 		expect(fixture.observations.get("127.0.0.1")?.requests).toBe(1);
 		expect(fixture.observations.get("::1")?.requests).toBe(0);
 	});

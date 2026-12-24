@@ -237,14 +237,19 @@ describe("write checks through the Host entry", () => {
 			requests: 1,
 			authorizationHeaders: 1,
 		});
-		expect(target.readback(sha)).toEqual([
-			expect.objectContaining({
-				stage: "written",
+		const records = target.readback(sha);
+		expect(records.every((entry) => entry.handoffSha256 === sha)).toBe(true);
+		expect(records.find((entry) => entry.stage === "handed-off")).toMatchObject(
+			{
 				operationRef: "operation-1",
 				attemptRef: "attempt-1",
 				writeSeq: 1,
-			}),
-		]);
+			},
+		);
+		expect(records.at(-1)).toMatchObject({
+			stage: "terminal",
+			outcome: "completed",
+		});
 		expect(() => target.readback("0".repeat(64))).toThrow(
 			P3PreflightRejectedV1,
 		);
@@ -276,13 +281,12 @@ describe("write checks through the Host entry", () => {
 			authorizationHeaders: 0,
 			bodyBytes: 0,
 		});
-		expect(target.readback(sha)).toEqual([
-			expect.objectContaining({
-				stage: "rejected",
-				authorizationBytes: 0,
-				bodyBytes: 0,
-			}),
-		]);
+		expect(target.readback(sha).at(-1)).toMatchObject({
+			stage: "rejected",
+			authorizationBytes: 0,
+			bodyBytes: 0,
+			check: { writeSeq: 1 },
+		});
 	});
 
 	it("rejects an undelivered or replayed result", async () => {

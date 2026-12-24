@@ -71,7 +71,11 @@ import {
 	WorkloadReadinessRequestV2Schema,
 	workloadReadinessV2Path,
 } from "@agent-infra/contracts/runtime";
-import { P3PreflightCheckPullRequestV1Schema } from "@agent-infra/contracts/runtime/p3-preflight-v1";
+import {
+	P3PreflightCheckPullRequestV1Schema,
+	P3PreflightNonceRequestV1Schema,
+	parseP3PreflightJsonV1,
+} from "@agent-infra/contracts/runtime/p3-preflight-v1";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -877,16 +881,32 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			if (Buffer.byteLength(body) > p3PreflightBodyLimitV1) throw rejected();
 			return body;
 		};
-		const handoffSha256 = async (request: Request) => {
-			const parsed = P3PreflightCheckPullRequestV1Schema.safeParse(
-				await request.json().catch(() => undefined),
-			);
+		// Every preflight body goes through the duplicate-key-rejecting parser.
+		const strict = async <T>(
+			request: Request,
+			schema: { safeParse(value: unknown): { success: boolean; data?: T } },
+		) => {
+			let value: unknown;
+			try {
+				value = parseP3PreflightJsonV1(await text(request));
+			} catch {
+				throw rejected();
+			}
+			const parsed = schema.safeParse(value);
 			if (!parsed.success) throw rejected();
-			return parsed.data.handoffSha256;
+			return parsed.data as T;
 		};
-		app.post(p3PreflightPathsV1.nonce, (context) =>
-			context.json({ v: 1, hostNonce: p3Preflight.hostNonce }),
-		);
+		const handoffSha256 = async (request: Request) =>
+			(
+				await strict<{ handoffSha256: string }>(
+					request,
+					P3PreflightCheckPullRequestV1Schema,
+				)
+			).handoffSha256;
+		app.post(p3PreflightPathsV1.nonce, async (context) => {
+			await strict(context.req.raw, P3PreflightNonceRequestV1Schema);
+			return context.json({ v: 1, hostNonce: p3Preflight.hostNonce });
+		});
 		app.post(p3PreflightPathsV1.turns, async (context) => {
 			let handoff: ReturnType<P3PreflightHostV1["parse"]>;
 			try {

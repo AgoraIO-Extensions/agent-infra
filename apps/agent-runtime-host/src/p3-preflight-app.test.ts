@@ -92,3 +92,27 @@ it("rejects a duplicated key before verifying the Grant", async () => {
 	expect((await post(p3PreflightPathsV1.turns, text)).status).toBe(403);
 	expect(submitTurnV4).not.toHaveBeenCalled();
 });
+
+it("parses every preflight body strictly", async () => {
+	const { post, preflight } = setup();
+	expect((await post(p3PreflightPathsV1.nonce, {})).status).toBe(200);
+	expect((await post(p3PreflightPathsV1.nonce, { v: 1 })).status).toBe(403);
+	expect((await post(p3PreflightPathsV1.nonce, "")).status).toBe(403);
+	const handoff = fixture.handoff(p3Submit(), () => {}, preflight.hostNonce);
+	await post(p3PreflightPathsV1.turns, handoff);
+	const sha = fixture.handoffSha256(handoff);
+	for (const path of [
+		p3PreflightPathsV1.records,
+		p3PreflightPathsV1.checksNext,
+	]) {
+		const duplicate = `{"v":1,"handoffSha256":"${"0".repeat(64)}","handoffSha256":"${sha}"}`;
+		expect((await post(path, duplicate)).status).toBe(403);
+		expect(
+			(await post(path, { v: 1, handoffSha256: sha, extra: true })).status,
+		).toBe(403);
+	}
+	expect(
+		(await post(p3PreflightPathsV1.records, { v: 1, handoffSha256: sha }))
+			.status,
+	).toBe(200);
+});

@@ -176,6 +176,91 @@ export const P3PreflightCheckResultV1Schema = z.strictObject({
 	signature: Sig,
 });
 
+/**
+ * Host operation record of one model attempt, read back by the executor
+ * before cleanup (§10.4.1 "回读与验证"). Records only facts that happened:
+ *
+ * - `dns`: one resolution round, every legal answer already obtained
+ *   (including zero TTLs) and, when the round failed, the failed queries.
+ * - `check`: a write check was issued for this socket and sequence.
+ * - `rejected`: refused before any HTTP byte reached the TLS layer; carries the
+ *   issued check, if any. Authentication and body bytes sent are zero.
+ * - `handed-off`: the one write was handed to the TLS layer. This is not
+ *   receipt; `bytes` is what was handed off.
+ * - `flushed`: the write callback succeeded; `acceptedBytes` left the process.
+ *   Neither implies the peer received or accepted the request.
+ * - `terminal`: the attempt's transport result. `unknown` is reconciled only
+ *   against the original operation, never resent.
+ *
+ * An attempt is complete only with `rejected` or `terminal`. A `handed-off`
+ * without `flushed` has an unknown accepted prefix. Missing records are never
+ * zero writes. Records stay in this Host process; they do not survive restart.
+ */
+const RecordBase = {
+	v: z.literal(1),
+	handoffSha256: H,
+	operationRef: S,
+	attemptRef: S,
+	seq: N,
+	at: T,
+};
+const WriteRef = { socketRef: S, writeSeq: N, checkSha256: H };
+export const P3PreflightRecordV1Schema = z.discriminatedUnion("stage", [
+	z.strictObject({
+		...RecordBase,
+		stage: z.literal("dns"),
+		answers: z.array(P3PreflightAnswerV1Schema),
+		failure: z
+			.strictObject({
+				code: S,
+				queries: z.array(
+					z.strictObject({
+						resolver: S,
+						family: z.enum(["A", "AAAA"]),
+						code: S,
+					}),
+				),
+			})
+			.nullable(),
+	}),
+	z.strictObject({ ...RecordBase, stage: z.literal("check"), ...WriteRef }),
+	z.strictObject({
+		...RecordBase,
+		stage: z.literal("rejected"),
+		code: S,
+		check: z.strictObject(WriteRef).nullable(),
+		authorizationBytes: z.literal(0),
+		bodyBytes: z.literal(0),
+	}),
+	z.strictObject({
+		...RecordBase,
+		stage: z.literal("handed-off"),
+		...WriteRef,
+		bytes: N,
+		authorizationBytes: N0,
+		bodyBytes: N0,
+	}),
+	z.strictObject({
+		...RecordBase,
+		stage: z.literal("flushed"),
+		...WriteRef,
+		acceptedBytes: N0,
+	}),
+	z.strictObject({
+		...RecordBase,
+		stage: z.literal("terminal"),
+		outcome: z.enum(["completed", "failed", "unknown"]),
+		code: S.nullable(),
+		status: z.number().int().min(100).max(599).nullable(),
+	}),
+]);
+export type P3PreflightRecordV1 = z.infer<typeof P3PreflightRecordV1Schema>;
+export const P3PreflightNonceRequestV1Schema = z.strictObject({});
+export const P3PreflightRecordsResponseV1Schema = z.strictObject({
+	v: z.literal(1),
+	records: z.array(P3PreflightRecordV1Schema),
+});
+
 /** Host entry envelopes for the runner's pull of pending write checks. */
 export const P3PreflightNonceResponseV1Schema = z.strictObject({
 	v: z.literal(1),
@@ -211,6 +296,9 @@ export const P3PreflightV1SchemaDefinitions = {
 	P3PreflightCheckPullRequestV1: P3PreflightCheckPullRequestV1Schema,
 	P3PreflightCheckPullResponseV1: P3PreflightCheckPullResponseV1Schema,
 	P3PreflightCheckAcceptedV1: P3PreflightCheckAcceptedV1Schema,
+	P3PreflightNonceRequestV1: P3PreflightNonceRequestV1Schema,
+	P3PreflightRecordV1: P3PreflightRecordV1Schema,
+	P3PreflightRecordsResponseV1: P3PreflightRecordsResponseV1Schema,
 };
 
 export type P3PreflightTemplateV1 = z.infer<typeof P3PreflightTemplateV1Schema>;

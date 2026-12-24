@@ -1060,7 +1060,7 @@ function buildArtifacts() {
 			"/internal/runtime/p3-preflight/v1/nonce": {
 				post: postOperation(
 					"readP3PreflightNonceV1",
-					z.strictObject({}),
+					p3.P3PreflightNonceRequestV1,
 					p3.P3PreflightNonceResponseV1,
 					"application/json",
 				),
@@ -1093,7 +1093,7 @@ function buildArtifacts() {
 				post: postOperation(
 					"readP3PreflightRecordsV1",
 					p3.P3PreflightCheckPullRequestV1,
-					z.strictObject({ v: z.literal(1), records: z.array(z.unknown()) }),
+					p3.P3PreflightRecordsResponseV1,
 					"application/json",
 				),
 			},

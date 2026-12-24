@@ -15,6 +15,7 @@ import {
 	type P3PreflightCheckResultV1,
 	P3PreflightCheckResultV1Schema,
 	type P3PreflightHandoffV1,
+	type P3PreflightRecordV1,
 	type P3PreflightTargetV1,
 	p3PreflightCheckSha256V1,
 	p3PreflightTrustSha256V1,
@@ -75,29 +76,17 @@ export interface P3WriteOrderingV1 {
 	commit(key: P3WriteKeyV1, write: () => void): boolean;
 }
 
-/** Private, redacted operation-record entries. No addresses, hosts or bytes. */
-export type P3EgressRecordV1 =
-	| {
-			readonly stage: "rejected";
-			readonly code: P3EgressFailureV1;
-			readonly operationRef: string;
-			readonly attemptRef: string;
-			readonly authorizationBytes: 0;
-			readonly bodyBytes: 0;
-	  }
-	| {
-			readonly stage: "written";
-			readonly operationRef: string;
-			readonly attemptRef: string;
-			readonly socketRef: string;
-			readonly writeSeq: number;
-			readonly checkSha256: string;
-			readonly dnsDeadline: number;
-			readonly checkedAt: number;
-			readonly writtenAt: number;
-			readonly authorizationBytes: number;
-			readonly bodyBytes: number;
-	  };
+/** Protected operation records; shape and completion rules are in the shared contract. */
+export type P3EgressRecordV1 = P3PreflightRecordV1;
+
+type RecordInput = P3PreflightRecordV1 extends infer R
+	? R extends P3PreflightRecordV1
+		? Omit<
+				R,
+				"v" | "handoffSha256" | "operationRef" | "attemptRef" | "seq" | "at"
+			>
+		: never
+	: never;
 
 export interface P3ModelEgressRequestV1 {
 	readonly url: string;
@@ -734,7 +723,15 @@ function bounded<T>(
 }
 
 /** Minimal HTTP/1.1 response reader over the one verified socket. */
-export function readP3HttpResponseV1(socket: TLSSocket, signal: AbortSignal) {
+export function readP3HttpResponseV1(
+	socket: TLSSocket,
+	signal: AbortSignal,
+	settle: (
+		outcome: "completed" | "failed" | "unknown",
+		code: string | null,
+		status: number | null,
+	) => void = () => {},
+) {
 	return new Promise<Response>((resolve, reject) => {
 		let head = Buffer.alloc(0);
 		let settled = false;
@@ -742,6 +739,7 @@ export function readP3HttpResponseV1(socket: TLSSocket, signal: AbortSignal) {
 			socket.destroy();
 			if (!settled) {
 				settled = true;
+				settle("unknown", "P3_EGRESS_RESPONSE_INVALID", null);
 				reject(new P3EgressError("P3_EGRESS_RESPONSE_INVALID", true));
 			}
 		};
@@ -750,6 +748,7 @@ export function readP3HttpResponseV1(socket: TLSSocket, signal: AbortSignal) {
 			if (settled) return;
 			settled = true;
 			socket.destroy();
+			settle("unknown", "P3_EGRESS_RESPONSE_INVALID", null);
 			reject(new P3EgressError("P3_EGRESS_RESPONSE_INVALID", true));
 		};
 		const onClose = () => failHead();
@@ -781,6 +780,7 @@ export function readP3HttpResponseV1(socket: TLSSocket, signal: AbortSignal) {
 			if (code >= 300 && code < 400) {
 				settled = true;
 				socket.destroy();
+				settle("failed", "P3_EGRESS_REDIRECT", code);
 				reject(new P3EgressError("P3_EGRESS_REDIRECT", true));
 				return;
 			}
@@ -810,6 +810,12 @@ export function readP3HttpResponseV1(socket: TLSSocket, signal: AbortSignal) {
 								? Number(lengthHeader)
 								: "close",
 						signal,
+						(error) =>
+							settle(
+								error ? "unknown" : "completed",
+								error ? "P3_EGRESS_RESPONSE_INVALID" : null,
+								code,
+							),
 					),
 					{ status: code, headers },
 				),
@@ -824,6 +830,7 @@ function bodyStream(
 	initial: Buffer,
 	framing: "chunked" | "close" | number,
 	signal: AbortSignal,
+	onEnd: (error: boolean) => void,
 ) {
 	let buffer = initial;
 	let remaining = typeof framing === "number" ? framing : 0;
@@ -836,6 +843,7 @@ function bodyStream(
 		finished = true;
 		signal.removeEventListener("abort", abort);
 		socket.destroy();
+		onEnd(Boolean(error));
 		if (error) controller.error(error);
 		else controller.close();
 	};
@@ -930,6 +938,8 @@ function bodyStream(
 			socket.resume();
 		},
 		cancel() {
+			// The consumer stopped reading: the result is not confirmed.
+			if (!finished) onEnd(true);
 			finished = true;
 			signal.removeEventListener("abort", abort);
 			socket.destroy();
@@ -948,19 +958,45 @@ export function createP3ModelEgressV1(
 	const monotonic = options.monotonic ?? (() => performance.now());
 	const resolvers = options.resolvers ?? getServers;
 	let used = false;
-	const reject = (code: P3EgressFailureV1): never => {
+	let seq = 0;
+	let issued: {
+		socketRef: string;
+		writeSeq: number;
+		checkSha256: string;
+	} | null = null;
+	let terminal = false;
+	const emit = (entry: RecordInput) => {
 		try {
 			options.record({
-				stage: "rejected",
-				code,
+				v: 1,
+				handoffSha256: options.handoffSha256,
 				operationRef: options.operationRef,
 				attemptRef: options.attemptRef,
-				authorizationBytes: 0,
-				bodyBytes: 0,
-			});
+				seq: ++seq,
+				at: now(),
+				...entry,
+			} as P3PreflightRecordV1);
 		} catch {
 			// The record is observational; the refusal stands either way.
 		}
+	};
+	const settle = (
+		outcome: "completed" | "failed" | "unknown",
+		code: string | null,
+		status: number | null,
+	) => {
+		if (terminal) return;
+		terminal = true;
+		emit({ stage: "terminal", outcome, code, status });
+	};
+	const reject = (code: P3EgressFailureV1): never => {
+		emit({
+			stage: "rejected",
+			code,
+			check: issued,
+			authorizationBytes: 0,
+			bodyBytes: 0,
+		});
 		fail(code);
 	};
 	return {
@@ -1009,23 +1045,60 @@ export function createP3ModelEgressV1(
 					servers.some((server) => !expectedResolvers.has(server))
 				)
 					fail("P3_EGRESS_RESOLVER_DRIFT");
-				const rounds = await Promise.all(
-					servers.flatMap((resolver) =>
-						(["A", "AAAA"] as const).map((family) =>
-							queryOnce(
-								resolver,
-								host,
-								family,
-								remaining(binding.deadline),
-								now,
-								request.signal,
-							),
-						),
+				const queries = servers.flatMap((resolver) =>
+					(["A", "AAAA"] as const).map((family) => ({ resolver, family })),
+				);
+				const budget = remaining(binding.deadline);
+				const rounds = await Promise.allSettled(
+					queries.map(({ resolver, family }) =>
+						queryOnce(resolver, host, family, budget, now, request.signal),
 					),
 				);
-				const answers = rounds.flat();
-				const dnsDeadline = p3AnswerDeadlineV1(answers);
-				const addresses = compareP3AnswersV1(baseline.answers, answers);
+				// Keep every legal answer already obtained, zero TTLs included.
+				const answers = rounds.flatMap((round) =>
+					round.status === "fulfilled" ? round.value : [],
+				);
+				const failed = rounds.flatMap((round, index) =>
+					round.status === "rejected"
+						? [
+								{
+									...queries[index]!,
+									code:
+										round.reason instanceof P3EgressError
+											? round.reason.code
+											: "P3_EGRESS_DNS_UNAVAILABLE",
+								},
+							]
+						: [],
+				);
+				if (failed.length) {
+					emit({
+						stage: "dns",
+						answers,
+						failure: { code: failed[0]!.code, queries: failed },
+					});
+					fail(failed[0]!.code as P3EgressFailureV1);
+				}
+				let dnsDeadline: number;
+				let addresses: string[];
+				try {
+					dnsDeadline = p3AnswerDeadlineV1(answers);
+					addresses = compareP3AnswersV1(baseline.answers, answers);
+				} catch (error) {
+					emit({
+						stage: "dns",
+						answers,
+						failure: {
+							code:
+								error instanceof P3EgressError
+									? error.code
+									: "P3_EGRESS_DNS_UNAVAILABLE",
+							queries: [],
+						},
+					});
+					throw error;
+				}
+				emit({ stage: "dns", answers, failure: null });
 				remaining(dnsDeadline);
 
 				// 2. Trust roots and per-address certificate baseline.
@@ -1105,6 +1178,12 @@ export function createP3ModelEgressV1(
 					deadline: writeDeadline,
 				};
 				const checkSha256 = p3PreflightCheckSha256V1(checkRequest);
+				issued = {
+					socketRef: key.socketRef,
+					writeSeq: key.writeSeq,
+					checkSha256,
+				};
+				emit({ stage: "check", ...issued });
 				const issuedAt = monotonic();
 				const issuedWall = now();
 				let result: P3PreflightCheckResultV1;
@@ -1174,7 +1253,23 @@ export function createP3ModelEgressV1(
 						accepted = options.ordering.commit(key, () => {
 							committed = true;
 							written = true;
-							socket.write(bytes);
+							const write = issued as NonNullable<typeof issued>;
+							socket.write(bytes, (error) => {
+								// Only a successful callback confirms the bytes left this process.
+								if (!error)
+									emit({
+										stage: "flushed",
+										...write,
+										acceptedBytes: bytes.length,
+									});
+							});
+							emit({
+								stage: "handed-off",
+								...write,
+								bytes: bytes.length,
+								authorizationBytes,
+								bodyBytes: body.length,
+							});
 						});
 					} catch {
 						// Lost or failed ordering cannot order R against W.
@@ -1184,24 +1279,19 @@ export function createP3ModelEgressV1(
 						fail("P3_EGRESS_AUTHORITY_REVOKED", written);
 					return at;
 				};
-				const writtenAt = commit();
-				options.record({
-					stage: "written",
-					operationRef: options.operationRef,
-					attemptRef: options.attemptRef,
-					socketRef: key.socketRef,
-					writeSeq: key.writeSeq,
-					checkSha256,
-					dnsDeadline,
-					checkedAt: result.checkedAt,
-					writtenAt,
-					authorizationBytes,
-					bodyBytes: body.length,
-				});
-				return await readP3HttpResponseV1(socket, request.signal);
+				commit();
+				return await readP3HttpResponseV1(socket, request.signal, settle);
 			} catch (error) {
 				for (const socket of sockets) socket.destroy();
 				if (written) {
+					// Handed off, result not confirmed: reconcile the original operation only.
+					settle(
+						"unknown",
+						error instanceof P3EgressError
+							? error.code
+							: "P3_EGRESS_RESPONSE_INVALID",
+						null,
+					);
 					if (error instanceof P3EgressError && error.written) throw error;
 					throw new P3EgressError("P3_EGRESS_RESPONSE_INVALID", true);
 				}

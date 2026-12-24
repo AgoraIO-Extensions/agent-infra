@@ -154,7 +154,11 @@ it("Messages: sends the real request through the constrained socket", async () =
 		authorizationHeaders: 1,
 		paths: ["/v1/messages"],
 	});
-	expect(records.map((entry) => entry.stage)).toEqual(["written"]);
+	expect(records.map((entry) => entry.stage)).toContain("handed-off");
+	expect(records.at(-1)).toMatchObject({
+		stage: "terminal",
+		outcome: "completed",
+	});
 	expect(transport.failure()).toBeUndefined();
 });
 
@@ -176,9 +180,10 @@ it("Messages: a refusal before W is a failed, unsent request", async () => {
 		authorizationHeaders: 0,
 		bodyBytes: 0,
 	});
-	expect(records).toEqual([
-		expect.objectContaining({ code: "P3_EGRESS_ORDERING_UNAVAILABLE" }),
-	]);
+	expect(records.at(-1)).toMatchObject({
+		stage: "rejected",
+		code: "P3_EGRESS_ORDERING_UNAVAILABLE",
+	});
 	expect(transport.failure()).toBe("failed");
 });
 
@@ -272,7 +277,11 @@ it("Responses: sends the real request through the constrained socket", async () 
 		authorizationHeaders: 1,
 		paths: ["/responses"],
 	});
-	expect(records.map((entry) => entry.stage)).toEqual(["written"]);
+	expect(records.map((entry) => entry.stage)).toContain("handed-off");
+	expect(records.at(-1)).toMatchObject({
+		stage: "terminal",
+		outcome: "completed",
+	});
 	expect(finished).toEqual([expect.objectContaining({ phase: "succeeded" })]);
 });
 

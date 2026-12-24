@@ -257,7 +257,7 @@ export class P3PreflightHostV1 {
 		entry.resolve(value);
 	}
 
-	/** Redacted operation records of this instance for the executor's readback. */
+	/** Protected operation records of this instance, read back by the executor before cleanup. */
 	readback(handoffSha256: string) {
 		if (!this.admitted || this.admitted.sha256 !== handoffSha256)
 			throw new P3PreflightRejectedV1();
