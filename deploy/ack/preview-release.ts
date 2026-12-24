@@ -380,6 +380,13 @@ function completed(run: Run) {
 	return false;
 }
 
+/** The p3 precheck carries three fields after the stage, or one extra digest
+ * for the ordinary transition. Both Freeze and Resolve consume this shape. */
+export function isPreviewP3SequenceSiteCheck(raw: string | undefined) {
+	const [, , site, source, ...extra] = (raw ?? "").split("/");
+	return site === "none" && typeof source === "string" && source.length > 0 && [3, 4].includes(extra.length);
+}
+
 type Wait = (ms: number) => Promise<void>;
 async function poll<T>(read: () => T | undefined | Promise<T | undefined>, wait: Wait, remaining: () => number): Promise<T> {
 	while (remaining() > 0) {
@@ -838,7 +845,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const matched = inputs?.command === "sample-browser-source"
 			? site === "sample" && sha40.test(source ?? "") && extra.length === 2
 			: p3SequenceRequest(inputs, process.env.GITHUB_RUN_ATTEMPT)
-				? site === "none" && source && extra.length === 3
+				? isPreviewP3SequenceSiteCheck([run, attempt, site, source, ...extra].join("/"))
 				: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;
 		assert(run === String(parentRunId) && attempt === String(parentAttempt) && matched, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {

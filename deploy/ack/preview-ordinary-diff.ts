@@ -13,6 +13,10 @@ export const previewOrdinaryDiffPath = "environments/p3/ordinary-diff.json";
 export const previewOrdinaryReclaimAnnotation = "agent-infra.agora.io/p3-ordinary-reclaim";
 export const previewOrdinaryDiffError = "PREVIEW_ORDINARY_DIFF_UNAVAILABLE";
 export const previewOrdinaryDiffSchemaVersion = 1 as const;
+// Ordinary writes and every follow-on stage must finish before the protected
+// p3 release window closes.  Keep the boundary in the descriptor parser so a
+// package cannot pass one boundary and fail only at the next dispatch.
+export const previewOrdinaryDiffDeadline = Date.parse("2026-12-24T13:38:29Z");
 
 const sha256 = /^[a-f0-9]{64}$/u;
 const sha40 = /^[a-f0-9]{40}$/u;
@@ -153,7 +157,7 @@ export function parsePreviewOrdinaryDiff(value: unknown): PreviewOrdinaryDiffV1 
 	assert(parsed.schemaVersion === previewOrdinaryDiffSchemaVersion && parsed.kind === "p3-ordinary-diff", previewOrdinaryDiffError);
 	checkApply(parsed.previousApply);
 	assert(sha256.test(parsed.diffDigest as string) && typeof parsed.purpose === "string" && parsed.purpose.length > 0 && parsed.purpose.length <= 256 &&
-		positive(parsed.startsAt) && positive(parsed.expiresAt) && parsed.startsAt < parsed.expiresAt, previewOrdinaryDiffError);
+		positive(parsed.startsAt) && positive(parsed.expiresAt) && parsed.startsAt < parsed.expiresAt && parsed.expiresAt < previewOrdinaryDiffDeadline, previewOrdinaryDiffError);
 	return parsed as PreviewOrdinaryDiffV1;
 }
 

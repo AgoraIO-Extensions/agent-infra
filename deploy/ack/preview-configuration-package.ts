@@ -6,7 +6,7 @@ import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
-import { p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -362,11 +362,15 @@ function deployInputBinding(kube: Kube) {
 	let binding: Record<string, unknown>;
 	try { binding = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")); } catch { throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE"); }
 	const stage = binding.p3Stage;
+	const run = binding.run;
+	const attempt = binding.attempt;
 	const previousRun = binding.previousRun;
 	const previousAttempt = binding.previousAttempt;
-	assert(typeof stage === "string" && Number.isSafeInteger(previousRun) && previousRun > 0 &&
+	assert(typeof stage === "string" && typeof run === "string" && /^[1-9]\d{0,15}$/u.test(run) &&
+		typeof attempt === "string" && /^[1-9]\d{0,8}$/u.test(attempt) && Number.isSafeInteger(previousRun) && previousRun > 0 &&
+		Number(run) > previousRun &&
 		Number.isSafeInteger(previousAttempt) && previousAttempt > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
-	return { stage, previousRun, previousAttempt, binding };
+	return { stage, run: Number(run), attempt: Number(attempt), previousRun, previousAttempt, binding };
 }
 
 function currentConfiguration(secret: Secret) {
@@ -409,13 +413,13 @@ export function provisionPreviewConfigurationPackage(
 		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
 		// A source write is admitted only against the protected deploy-input
 		// binding, never against stage or previous-run values from the caller.
-		const { stage, previousRun, previousAttempt, binding } = deployInputBinding(kube);
+		const { stage, run, attempt, previousAttempt, binding } = deployInputBinding(kube);
 		ordinaryDiffStage(stage);
 		const old = currentConfiguration(before).package;
 		const previousEncoded = old.files[previewOrdinaryDiffPath];
 		if (previousEncoded) {
-			assert(stage !== "ordinary" && stage !== "install", "PREVIEW_ORDINARY_STAGE_INVALID");
-			assert(ordinary.previousApply.run < previousRun, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			assert(stage !== "install", "PREVIEW_ORDINARY_STAGE_INVALID");
+			assert(ordinary.previousApply.run < run, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 			assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
 				binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");
 			assert(ordinary.previousApply.source.uid === before.metadata.uid);
@@ -424,8 +428,9 @@ export function provisionPreviewConfigurationPackage(
 			ordinaryStarts = true;
 			// The first ordinary package is published from the install receipt. That
 			// receipt cannot already contain an ordinary descriptor, so bind only the
-			// predecessor run and attempt here.
-			assert(ordinary.previousApply.run === previousRun && ordinary.previousApply.attempt === previousAttempt,
+			// current install run and attempt here. The binding's previousRun is the
+			// namespace-preparation run and is not the Apply predecessor.
+			assert(stage === "install" && ordinary.previousApply.run === run && ordinary.previousApply.attempt === attempt && previousAttempt === 1,
 				"PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 			assert(ordinary.previousApply.source.uid === before.metadata.uid && ordinary.previousApply.source.resourceVersion === before.metadata.resourceVersion);
 			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old, after: value });

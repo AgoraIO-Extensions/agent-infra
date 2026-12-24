@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, verifyPreviewOrdinaryDiff } from "./preview-ordinary-diff.ts";
+import { parsePreviewOrdinaryDiff, previewOrdinaryDiffDeadline, previewOrdinaryDiffPath, verifyPreviewOrdinaryDiff } from "./preview-ordinary-diff.ts";
 
 // This only narrows the executor for the reviewed application. It grants no
 // dispatch authority and accepts no new workflow inputs.
@@ -37,7 +37,7 @@ export function p3Transition(text: string, run: number) {
 	return { stage: stage!, previous: Number(previous), registry: registry!, binding: binding!, ...(ordinaryDigest ? { ordinaryDigest } : {}) };
 }
 
-export const p3Deadline = Date.parse("2026-12-24T13:38:29Z");
+export const p3Deadline = previewOrdinaryDiffDeadline;
 const selection = "environments/p3/operator/paseo-stdio-candidate.json";
 const browser = ".secrets/p3/config/worker/browser-conformance-candidate.json";
 

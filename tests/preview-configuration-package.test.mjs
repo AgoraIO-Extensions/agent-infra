@@ -372,8 +372,10 @@ test("ordinary source writes require the selected stage and previous Apply befor
 	deployInput.data["binding.json"] = Buffer.from(
 		JSON.stringify({
 			slot: "p3",
+			run: "42",
+			attempt: "1",
 			p3Stage: "install",
-			previousRun: 42,
+			previousRun: 41,
 			previousAttempt: 1,
 		}),
 	).toString("base64");
@@ -382,6 +384,55 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		resourceVersion: before.metadata.resourceVersion,
 	});
 	assert.equal(writes, 2);
+
+	// The next package is published after the ordinary deployment. Its binding
+	// names that dispatch as the current run and carries the same protected
+	// ordinary descriptor forward.
+	deployInput.data["binding.json"] = Buffer.from(
+		JSON.stringify({
+			slot: "p3",
+			run: "43",
+			attempt: "1",
+			p3Stage: "ordinary",
+			previousRun: 42,
+			previousAttempt: 1,
+			ordinaryDiffDigest: descriptor.diffDigest,
+			ordinarySource: descriptor.previousApply.source,
+		}),
+	).toString("base64");
+	const continuation = {
+		...next,
+		version: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+	};
+	provisionPreviewConfigurationPackage(continuation, kube, {
+		version: next.version,
+		resourceVersion: current.metadata.resourceVersion,
+	});
+	assert.equal(writes, 3);
+
+	// A replay using a binding older than the Apply predecessor is rejected
+	// before the source Secret replace.
+	deployInput.data["binding.json"] = Buffer.from(
+		JSON.stringify({
+			slot: "p3",
+			run: "41",
+			attempt: "1",
+			p3Stage: "ordinary",
+			previousRun: 40,
+			previousAttempt: 1,
+			ordinaryDiffDigest: descriptor.diffDigest,
+			ordinarySource: descriptor.previousApply.source,
+		}),
+	).toString("base64");
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(continuation, kube, {
+				version: continuation.version,
+				resourceVersion: current.metadata.resourceVersion,
+			}),
+		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+	);
+	assert.equal(writes, 3);
 });
 
 test("a missing named source is never created", () => {

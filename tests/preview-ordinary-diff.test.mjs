@@ -272,6 +272,14 @@ test("descriptor parsing rejects unknown fields and malformed windows", () => {
 		/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
 	);
 	assert.throws(
+		() =>
+			parsePreviewOrdinaryDiff({
+				...descriptor,
+				expiresAt: Date.parse("2026-12-24T13:38:29Z"),
+			}),
+		/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
+	);
+	assert.throws(
 		() => parsePreviewOrdinaryDiff({ ...descriptor, extra: true }),
 		/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
 	);
