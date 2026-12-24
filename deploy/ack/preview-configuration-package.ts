@@ -363,8 +363,10 @@ function deployInputBinding(kube: Kube) {
 	try { binding = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")); } catch { throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE"); }
 	const stage = binding.p3Stage;
 	const previousRun = binding.previousRun;
-	assert(typeof stage === "string" && Number.isSafeInteger(previousRun) && previousRun > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
-	return { stage, previousRun, binding };
+	const previousAttempt = binding.previousAttempt;
+	assert(typeof stage === "string" && Number.isSafeInteger(previousRun) && previousRun > 0 &&
+		Number.isSafeInteger(previousAttempt) && previousAttempt > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	return { stage, previousRun, previousAttempt, binding };
 }
 
 function currentConfiguration(secret: Secret) {
@@ -405,24 +407,26 @@ export function provisionPreviewConfigurationPackage(
 	let ordinaryStarts = false;
 	if (ordinaryEncoded) {
 		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
-		// A source write is never allowed to establish an ordinary stage by
-		// itself. Read the protected deploy-input binding rather than accepting
-		// stage or previousRun from a caller-controlled CLI argument.
-		const { stage, previousRun, binding } = deployInputBinding(kube);
+		// A source write is admitted only against the protected deploy-input
+		// binding, never against stage or previous-run values from the caller.
+		const { stage, previousRun, previousAttempt, binding } = deployInputBinding(kube);
 		ordinaryDiffStage(stage);
-		assert(stage === "ordinary"
-			? ordinary.previousApply.run === previousRun
-			: ordinary.previousApply.run < previousRun, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
-		assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
-			binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");
 		const old = currentConfiguration(before).package;
 		const previousEncoded = old.files[previewOrdinaryDiffPath];
 		if (previousEncoded) {
-			assert(stage !== "ordinary", "PREVIEW_ORDINARY_STAGE_INVALID");
+			assert(stage !== "ordinary" && stage !== "install", "PREVIEW_ORDINARY_STAGE_INVALID");
+			assert(ordinary.previousApply.run < previousRun, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
+				binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");
 			assert(ordinary.previousApply.source.uid === before.metadata.uid);
 			verifyPreviewOrdinaryDiffContinuation({ descriptor: ordinary, previousDescriptor: JSON.parse(base64(previousEncoded).toString("utf8")), before: old, after: value });
 		} else {
 			ordinaryStarts = true;
+			// The first ordinary package is published from the install receipt. That
+			// receipt cannot already contain an ordinary descriptor, so bind only the
+			// predecessor run and attempt here.
+			assert(ordinary.previousApply.run === previousRun && ordinary.previousApply.attempt === previousAttempt,
+				"PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 			assert(ordinary.previousApply.source.uid === before.metadata.uid && ordinary.previousApply.source.resourceVersion === before.metadata.resourceVersion);
 			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old, after: value });
 		}

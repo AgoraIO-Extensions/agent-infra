@@ -1055,7 +1055,7 @@ test("p3 binds the pre-image check to the version and package even when there is
 	assert.equal(existsSync(f.requests), false);
 });
 
-test("p3 readInputs takes ordinary reclaim only from the current input source", (t) => {
+test("p3 readInputs takes ordinary reclaim only from the projected input binding", (t) => {
 	const f = publisher(t, "p3", "deploy");
 	f.commit();
 	const source = JSON.parse(readFileSync(f.sourceFile));
@@ -1131,9 +1131,13 @@ test("p3 readInputs takes ordinary reclaim only from the current input source", 
 		sha256: createHash("sha256").update(packed).digest("hex"),
 		p3Stage: "codex",
 		previousRun: 42,
+		previousAttempt: 1,
 		previousVersion: after.version,
 		ordinaryDiffDigest: descriptor.diffDigest,
-		ordinarySource: { uid: source.metadata.uid, resourceVersion: "8" },
+		ordinarySource: { uid: source.metadata.uid, resourceVersion: "7" },
+		sourceIdentity: { uid: source.metadata.uid, resourceVersion: "8" },
+		ordinaryReclaim:
+			source.metadata.annotations["agent-infra.agora.io/p3-ordinary-reclaim"],
 		configurationVersion: after.version,
 		configurationSha256: packageBinding.packageSha256,
 	};
@@ -1171,17 +1175,20 @@ test("p3 readInputs takes ordinary reclaim only from the current input source", 
 			},
 		}),
 	);
-	const wrongSource = structuredClone(source);
-	delete wrongSource.metadata.annotations[
-		"agent-infra.agora.io/p3-ordinary-reclaim"
-	];
-	writeFileSync(f.sourceFile, JSON.stringify(wrongSource));
+	const wrongTarget = structuredClone(target);
+	const wrongBinding = JSON.parse(
+		Buffer.from(wrongTarget.data["binding.json"], "base64"),
+	);
+	delete wrongBinding.ordinaryReclaim;
+	wrongTarget.data["binding.json"] = b64(JSON.stringify(wrongBinding));
+	writeFileSync(f.secretFile, JSON.stringify(wrongTarget));
+	mkdirSync(join(f.dir, "wrong-source"));
 	assert.throws(
 		() =>
 			readInputs(join(f.dir, "wrong-source"), "fake", p3Application, env, "p3"),
 		/PREVIEW_(?:ORDINARY_DIFF_UNAVAILABLE|DEPLOY_INPUT_INVALID)/u,
 	);
-	writeFileSync(f.sourceFile, JSON.stringify(source));
+	writeFileSync(f.secretFile, JSON.stringify(target));
 	mkdirSync(join(f.dir, "current-source"));
 	const root = readInputs(
 		join(f.dir, "current-source"),

@@ -18,7 +18,7 @@ const sha256 = /^[a-f0-9]{64}$/u;
 const sha40 = /^[a-f0-9]{40}$/u;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const resourceVersion = /^[1-9]\d{0,30}$/u;
-const ordinaryStages = new Set(["ordinary", "codex", "withdraw-codex", "claude", "withdraw-claude", "pi", "withdraw-pi", "opencode", "withdraw-opencode"]);
+const ordinaryStages = new Set(["install", "ordinary", "codex", "withdraw-codex", "claude", "withdraw-claude", "pi", "withdraw-pi", "opencode", "withdraw-opencode"]);
 
 export type OrdinaryPackage = {
 	sourceSha: string;

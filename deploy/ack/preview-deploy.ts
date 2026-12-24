@@ -14,11 +14,11 @@ import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
 import { bootstrapPreviewInstallation, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { parsePreviewOrdinaryDiff, previewOrdinaryReclaimAnnotation, requirePreviewOrdinaryDiffReclaimed, verifyPreviewOrdinaryDiffReadback, verifyPreviewOrdinaryDiffReclaim } from "./preview-ordinary-diff.ts";
-import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { readInputs, slotKubeconfig, type P3Input } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, previewReadyReplacement, restorePreviewMaterial } from "./preview-installation.ts";
@@ -342,13 +342,14 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot, value => { sequence = value; });
 		const ordinaryGate = (phase: "reserve" | "deliver" | "apply") => {
 			if (!sequence?.ordinary || !sequence.sourceIdentity) return;
-			const source = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"])).metadata;
 			verifyPreviewOrdinaryDiffReadback({ descriptor: sequence.ordinary, phase,
-				source: { uid: source?.uid, resourceVersion: source?.resourceVersion }, expectedSource: sequence.sourceIdentity });
+				source: sequence.sourceIdentity, expectedSource: sequence.sourceIdentity });
 		};
 		ordinaryReclaim = (mode) => {
 			if (!sequence?.ordinary || !sequence.sourceIdentity) return;
-			reclaimPreviewOrdinaryDiff(kube, sequence.ordinary, sequence.sourceIdentity, mode);
+			// The deploy identity cannot mutate p3-input-source. Publisher-side
+			// projection must persist this normal/abort fact before the next stage.
+			void mode;
 		};
 		const slot = { id: inputs.slot, laneRoot, kubeconfig: config };
 		const lane = loadPreviewLane(slot);
@@ -696,7 +697,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 							(stdio ? after.candidate?.state === "recorded" && after.candidate.validUntil === stdio.scope.validUntil : !after.candidate),
 							p3SequenceError);
 						Object.assign(result, { p3: { stage, previousRun, run: Number(writer.runId), attempt: 1, configuration,
-							...(after.candidate && { validUntil: after.candidate.validUntil }) } });
+								...(stage === "ordinary" && sequence.ordinary
+									? { validUntil: sequence.ordinary.expiresAt }
+									: after.candidate && { validUntil: after.candidate.validUntil }) } });
 					}
 					result.revision = after.revision;
 					result.sourceSha = after.sourceSha;

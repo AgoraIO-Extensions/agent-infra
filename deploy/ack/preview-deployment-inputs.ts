@@ -837,7 +837,7 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous])));
 	const text = [stage, previous.run, prefixSha256, fingerprint, ...(ordinary ? [ordinary.diffDigest] : [])].join("/");
 	p3Transition(text, Number(id.run));
-	return { text, stage, initialWindow, ordinary, sourceIdentity: data.sourceIdentity!, previousRun: Number(previous.run), previousVersion: previous.configurationVersion };
+	return { text, stage, initialWindow, ordinary, sourceIdentity: data.sourceIdentity!, previousRun: Number(previous.run), previousAttempt: Number(previous.attempt), previousVersion: previous.configurationVersion };
 }
 
 export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
@@ -949,8 +949,13 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		data.current();
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
-			...(transition && { p3Stage: transition.stage, previousRun: transition.previousRun, previousVersion: transition.previousVersion,
-				...(transition.ordinary && { ordinaryDiffDigest: transition.ordinary.diffDigest, ordinarySource: transition.sourceIdentity }) }),
+			...(transition && { p3Stage: transition.stage, previousRun: transition.previousRun, previousAttempt: transition.previousAttempt, previousVersion: transition.previousVersion,
+				...(transition.sourceIdentity && { sourceIdentity: transition.sourceIdentity }),
+				...(transition.ordinary && {
+					ordinaryDiffDigest: transition.ordinary.diffDigest,
+					ordinarySource: transition.ordinary.previousApply.source,
+					...(data.sourceAnnotations?.[previewOrdinaryReclaimAnnotation] && { ordinaryReclaim: data.sourceAnnotations[previewOrdinaryReclaimAnnotation] }),
+				}) }),
 			...(data.configurationVersion ? { configurationVersion: data.configurationVersion, configurationSha256: data.configurationSha256 } : {}),
 			...(recovery ? { recovery } : {}),
 			...(sourceCleanup ? { sourceCleanup } : {}),
@@ -967,6 +972,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 					last.configurationVersion === bind.configurationVersion && last.configurationSha256 === bind.configurationSha256 &&
 					last.ordinaryDiffDigest === bind.ordinaryDiffDigest &&
 					isDeepStrictEqual(last.ordinarySource, bind.ordinarySource) &&
+					isDeepStrictEqual(last.sourceIdentity, bind.sourceIdentity) &&
+					last.ordinaryReclaim === bind.ordinaryReclaim &&
 					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery) && isDeepStrictEqual(last.sourceCleanup, sourceCleanup)))));
 		});
 		const patch = join(work, "patch.json");
@@ -992,7 +999,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	}
 }
 
-export type P3Input = { previousRun: number; previousVersion: string; configuration: string; version: string; ordinary?: PreviewOrdinaryDiffV1; sourceIdentity?: { uid: string; resourceVersion: string } } & (
+export type P3Input = { previousRun: number; previousAttempt: number; previousVersion: string; configuration: string; version: string; ordinary?: PreviewOrdinaryDiffV1; sourceIdentity?: { uid: string; resourceVersion: string } } & (
 	{ stage: "install"; initialWindow: InitialWindow } |
 	{ stage: "ordinary"; ordinary: PreviewOrdinaryDiffV1; sourceIdentity: { uid: string; resourceVersion: string }; initialWindow?: never } |
 	{ stage: Exclude<typeof p3Stages[number], "install">; initialWindow?: never; ordinary?: PreviewOrdinaryDiffV1; sourceIdentity?: { uid: string; resourceVersion: string } }
@@ -1013,15 +1020,6 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	// Sequence reclaim belongs to the protected p3 input source. The deploy
 	// input Secret only carries the consumer binding and must never be treated
 	// as the source object or its annotations.
-	const sourceSecret = slot === "p3" && p3SequenceRequest(inputs, id.attempt)
-		? inputSourceSecret(config, slot, env, true)
-		: undefined;
-	if (sourceSecret) protectedConfiguration(sourceSecret, true);
-	const sourceIdentity = sourceSecret && {
-		uid: sourceSecret.metadata.uid,
-		resourceVersion: sourceSecret.metadata.resourceVersion,
-	};
-	const sourceAnnotations = sourceSecret?.metadata.annotations;
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
 	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint &&
 		isDeepStrictEqual(bind.recovery, recovery) && isDeepStrictEqual(bind.sourceCleanup, sourceCleanup));
@@ -1045,7 +1043,10 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	if (p3SequenceRequest(inputs, id.attempt)) {
 		check(Date.now() < p3Deadline && (p3Stages.some(stage => stage === bind.p3Stage) || bind.p3Stage === "ordinary") &&
 			Number.isSafeInteger(bind.previousRun) && bind.previousRun > 0 && bind.previousRun < Number(id.run) &&
-			identityPattern.test(bind.previousVersion) && bind.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION);
+			Number.isSafeInteger(bind.previousAttempt) && bind.previousAttempt > 0 &&
+			identityPattern.test(bind.previousVersion) && bind.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION &&
+			bind.sourceIdentity && typeof bind.sourceIdentity.uid === "string" && bind.sourceIdentity.uid.length > 0 &&
+			typeof bind.sourceIdentity.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(bind.sourceIdentity.resourceVersion));
 		const archived = readConfigurationArchive(decode(files[previewConfigurationArchivePath]));
 		const hasOrdinary = Object.hasOwn(archived.package.files, previewOrdinaryDiffPath);
 		check(bind.p3Stage !== "ordinary" || hasOrdinary);
@@ -1063,16 +1064,17 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		} else if (bind.ordinaryDiffDigest) {
 			const ordinary = parsePreviewOrdinaryDiff(JSON.parse(decode(archived.package.files[previewOrdinaryDiffPath]!).toString("utf8")));
 			check(bind.ordinaryDiffDigest === ordinary.diffDigest && bind.ordinarySource?.uid === ordinary.previousApply.source.uid &&
-				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion !== ordinary.previousApply.source.resourceVersion);
+				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion === ordinary.previousApply.source.resourceVersion &&
+				bind.sourceIdentity.uid === ordinary.previousApply.source.uid && bind.sourceIdentity.resourceVersion !== ordinary.previousApply.source.resourceVersion);
 			if (bind.p3Stage !== "ordinary") {
 				let reclaim;
-				try { reclaim = JSON.parse(sourceAnnotations?.[previewOrdinaryReclaimAnnotation] ?? ""); } catch { reclaim = undefined; }
+				try { reclaim = JSON.parse(bind.ordinaryReclaim ?? ""); } catch { reclaim = undefined; }
 				check(reclaim && (reclaim.mode === "normal" || reclaim.mode === "abort"));
 				verifyPreviewOrdinaryDiffReclaim({ descriptor: ordinary, readback: {
-					...reclaim, uid: sourceIdentity!.uid, resourceVersion: sourceIdentity!.resourceVersion,
-				}, mode: reclaim.mode, expectedSource: sourceIdentity });
+					...reclaim, uid: bind.sourceIdentity.uid, resourceVersion: bind.sourceIdentity.resourceVersion,
+				}, mode: reclaim.mode, expectedSource: bind.sourceIdentity });
 			}
-			onSequence?.({ ...previous, stage: bind.p3Stage, ordinary, sourceIdentity: bind.ordinarySource });
+			onSequence?.({ ...previous, stage: bind.p3Stage, ordinary, sourceIdentity: bind.sourceIdentity });
 		} else {
 			// Direct install-to-codex remains the pre-existing path. Ordinary
 			// itself was rejected above when its descriptor was absent.

@@ -287,7 +287,7 @@ test("ordinary source writes require the selected stage and previous Apply befor
 	};
 	let writes = 0;
 	let nextResourceVersion = 7;
-	let deployInput = {
+	const deployInput = {
 		apiVersion: "v1",
 		kind: "Secret",
 		type: "Opaque",
@@ -372,10 +372,9 @@ test("ordinary source writes require the selected stage and previous Apply befor
 	deployInput.data["binding.json"] = Buffer.from(
 		JSON.stringify({
 			slot: "p3",
-			p3Stage: "ordinary",
+			p3Stage: "install",
 			previousRun: 42,
-			ordinaryDiffDigest: descriptor.diffDigest,
-			ordinarySource: descriptor.previousApply.source,
+			previousAttempt: 1,
 		}),
 	).toString("base64");
 	provisionPreviewConfigurationPackage(next, kube, {
