@@ -513,7 +513,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	// renew it, even if the same inputs are read again.
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>, pending: boolean, previous?: InitialWindow) => {
 		previous?.check();
-		let verified: InitialWindow | undefined;
+		let verified: Awaited<ReturnType<typeof verifyInitialCandidate>> | undefined;
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
 		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage });
 		if (initialConfigurationSha256 !== undefined || (selected === "p3" && target.source.sha === p3Application && target.source.branch === "main" && !installed && !recovery)) {
@@ -549,6 +549,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const single = staged.values.claudePaseoCandidate || stdioSelection || previousStdio || pendingInstall ? undefined :
 		await previewSingleAgentRelease(slot, staged, helm, kube, Boolean(installed));
 	const initial = await gate(staged, true, initialWindow);
+	const initialRelay = initial && { ...initial.approval, pendingAt: Date.now() };
 	const beforeWrite = () => initial?.check();
 	const markerWriter = initial && initialSlotWriter(initial.check);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
@@ -577,7 +578,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		beforeWrite();
 		archive = await measurePreviewTemplatePreflight({
 			slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
-			...(initial && { initialDeadline: initial.deadline }),
+			...(initial && { initialDeadline: initial.deadline, initialRelay }),
 			assertCandidateCurrent: staged.values.claudePaseoCandidate || stdioSelection ? checkCandidate : undefined,
 			installedWithdrawalArchive, paseoStdioWriter,
 		});

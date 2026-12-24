@@ -93,6 +93,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
+	if ((initial === undefined) !== (c.initialRelay === undefined)) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	const protectedSubmit = c.namespace === "agent-infra";
 	if (protectedSubmit !== Boolean(protection) || (protection &&
 		(process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") ||
@@ -117,10 +118,10 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		["localhost", "127.0.0.1", "::1"].includes(relay.hostname) ||
 		relay.hostname.endsWith(".invalid")) fail();
 	setStage("ack-pod-image-source-check");
-	const runKubectl = (args: string[], timeout?: number) => execFileSync("kubectl", [
+	const runKubectl = (args: string[], timeout?: number, input?: string) => execFileSync("kubectl", [
 		"--kubeconfig", c.kubeconfig, "-n", c.namespace,
 		...(args[0] === "exec" && args[2] !== "-c" ? [args[0], args[1], "-c", "runtime", ...args.slice(2)] : args),
-	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, timeout, killSignal: "SIGKILL" }).trim();
+	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, input, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
 	const mirrorPull = c.qualificationMirrorPullSecret;
@@ -368,7 +369,11 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
 		// Reads and renewals for an already submitted turn keep their original deadlines.
-		if (path === "/internal/runtime/v4/turns") initial?.check();
+		if (path === "/internal/runtime/v4/turns" && initial) {
+			initial.check();
+			const { checkInitialModelEgress } = await import("./template-model-egress.ts");
+			return checkInitialModelEgress(c, id, initial.deadline, runKubectl);
+		}
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
 			headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
@@ -397,6 +402,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			const intent = {
 				...original, configurationRevision: c.configurationRevision, namespace: c.namespace,
 				podUid: pod.metadata.uid, grantId: claims.grantId, requestDigest: claims.requestDigest,
+				...(initial && { initialRelay: c.initialRelay }),
 			};
 			try {
 				await writeFile(join(c.outputDirectory, "submit-intent.json"), JSON.stringify(intent) + "\n", {
@@ -684,6 +690,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			});
 			if (proof !== "1") rejectEvidence("bindingInvalid");
 		}
+		// A previously accepted operation may be read to terminal, but a
+		// legacy checkpoint cannot certify the first-use connection.
+		if (initial && resume) rejectEvidence("bindingInvalid");
 		setStage("evidence-write");
 		await withEvidenceDiagnostic("evidenceWriteFailed", () => mkdir(c.outputDirectory, { recursive: true, mode: 0o700 }));
 		const validatedAt = Date.now();
