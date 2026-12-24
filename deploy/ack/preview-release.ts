@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { p3Application, p3Branch, p3Deadline, p3Declaration, p3SequenceError, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
+import { p3Application, p3Branch, p3Deadline, p3Declaration, p3SequenceError, p3SequenceRequest, p3SequenceStages, p3Transition } from "./preview-p3-sequence.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { previewPrepareMinutes } from "../release/image-mirror-budgets.ts";
@@ -253,7 +253,7 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 		sequence = p3Transition(transition.join("/"), parentRunId);
 	}
 	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence,
-		binding: { slot, ...(sequence && { p3Stage: sequence.stage, previousRun: sequence.previous, registry: sequence.registry }), ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
+		binding: { slot, ...(sequence && { p3Stage: sequence.stage, previousRun: sequence.previous, registry: sequence.registry, ...(sequence.ordinaryDigest ? { ordinaryDiffDigest: sequence.ordinaryDigest } : {}) }), ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
 
@@ -290,7 +290,7 @@ function dispatchMirror(actions: Actions, env: NodeJS.ProcessEnv, binding: Paren
 
 // A later dispatch must reach the previous release through the normal
 // selector at the current tip. No checkpoint, dispatch or polling fallback.
-export async function existingP3Release(actions: Actions, head: string, sequence: { previous: number; stage: string; registry?: string }) {
+export async function existingP3Release(actions: Actions, head: string, sequence: { previous: number; stage: string; registry?: string; ordinaryDigest?: string }) {
 	const binding = { slot: "p3" as const, mainSha: head, sourceSha: p3Application,
 		branchSha256: p3Branch, browserDeclarationSha256: p3Declaration };
 	assert(sequence.stage !== "install" && mainHead(actions) === head && positive(sequence.previous), p3SequenceError);
@@ -305,8 +305,9 @@ export async function existingP3Release(actions: Actions, head: string, sequence
 	const listed = artifacts(actions, run);
 	const parent = jsonObject(readReceipt(actions, run, listed, "preview-parent-source-1", parentFile), p3SequenceError);
 	const release = JSON.parse(readReceipt(actions, run, listed, "preview-release-1", "preview-release.json"));
-	const index = p3Stages.findIndex(stage => stage === sequence.stage);
-	assert(index > 0 && parent.p3Stage === p3Stages[index - 1] && parent.parentRunId === run.id &&
+	const index = p3SequenceStages.findIndex(stage => stage === sequence.stage);
+	const expectedPrior = sequence.stage === "ordinary" ? "install" : sequence.stage === "codex" && parent.p3Stage === "install" ? "install" : p3SequenceStages[index - 1];
+	assert(index > 0 && parent.p3Stage === expectedPrior && (sequence.stage === "ordinary" || !sequence.ordinaryDigest || parent.ordinaryDiffDigest === sequence.ordinaryDigest) && parent.parentRunId === run.id &&
 		parent.parentAttempt === 1 && parent.branchSha256 === binding.branchSha256 &&
 		matchesSource(parent, "p3", run.head_sha, binding.sourceSha, binding.browserDeclarationSha256) &&
 		release.source?.sha === binding.sourceSha && release.source.repository === repository &&
@@ -377,6 +378,13 @@ function completed(run: Run) {
 	}
 	assert(["requested", "queued", "pending", "waiting", "in_progress"].includes(run.status) && run.conclusion == null, "PREVIEW_CHILD_INVALID");
 	return false;
+}
+
+/** The p3 precheck carries three fields after the stage, or one extra digest
+ * for the ordinary transition. Both Freeze and Resolve consume this shape. */
+export function isPreviewP3SequenceSiteCheck(raw: string | undefined) {
+	const [, , site, source, ...extra] = (raw ?? "").split("/");
+	return site === "none" && typeof source === "string" && source.length > 0 && [3, 4].includes(extra.length);
 }
 
 type Wait = (ms: number) => Promise<void>;
@@ -837,7 +845,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		const matched = inputs?.command === "sample-browser-source"
 			? site === "sample" && sha40.test(source ?? "") && extra.length === 2
 			: p3SequenceRequest(inputs, process.env.GITHUB_RUN_ATTEMPT)
-				? site === "none" && source && extra.length === 3
+				? isPreviewP3SequenceSiteCheck([run, attempt, site, source, ...extra].join("/"))
 				: (site === "none" || typeof site === "string" && sha40.test(site)) && source === undefined;
 		assert(run === String(parentRunId) && attempt === String(parentAttempt) && matched, "PREVIEW_BROWSER_SITE_INVALID");
 		if (process.argv[2] === "prepare") {

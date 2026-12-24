@@ -16,6 +16,7 @@ import { parse } from "yaml";
 import {
 	bootstrapBranchHash,
 	installedPreviewRelease,
+	isPreviewP3SequenceSiteCheck,
 	preparePreviewRelease,
 	previewRelease,
 	readDestroyTarget,
@@ -43,6 +44,13 @@ const dispatchBody = {
 		parent_attempt: "1",
 	},
 };
+
+test("p3 Freeze and Resolve accept the ordinary transition digest segment", () => {
+	const base = `51/1/none/ordinary/42/${"a".repeat(64)}/${"b".repeat(64)}`;
+	assert.equal(isPreviewP3SequenceSiteCheck(base), true);
+	assert.equal(isPreviewP3SequenceSiteCheck(`${base}/${"c".repeat(64)}`), true);
+	assert.equal(isPreviewP3SequenceSiteCheck(`${base}/extra/too-many`), false);
+});
 
 test("a protected deploy dispatches one prepare run and writes three GHCR manifests after its automatic mirror", async (t) => {
 	const f = fixture(t);

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isPreviewSlot, previewSlot, type PreviewSlot } from "../ack/preview-slot.ts";
-import { p3Application, p3Branch, p3SequenceRequest, p3Stages } from "../ack/preview-p3-sequence.ts";
+import { p3Application, p3Branch, p3SequenceRequest, p3SequenceStages } from "../ack/preview-p3-sequence.ts";
 import { mirrorMinutes } from "./image-mirror-budgets.ts";
 import { diagnoseCopy, type CopyDiagnostic } from "./image-mirror-diagnostics.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
@@ -1041,7 +1041,7 @@ function requireRegistryBinding(plan: MirrorPlan, prefix: string, env: NodeJS.Pr
 	if (slot === "p3" && plan.sourceSha === p3Application &&
 		JSON.parse(Buffer.from(env.PREVIEW_RELEASE ?? "", "base64").toString("utf8")).source.branchSha256 === p3Branch) {
 		if (!p3SequenceRequest(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8")).inputs, env.GITHUB_RUN_ATTEMPT)) return;
-		assert(binding.attempt === "1" && p3Stages.some(stage => stage === binding.p3Stage), error);
+		assert(binding.attempt === "1" && p3SequenceStages.some(stage => stage === binding.p3Stage), error);
 		return binding.p3Stage !== "install";
 	}
 }

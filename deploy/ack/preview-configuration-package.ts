@@ -6,10 +6,11 @@ import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
-import { p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline, p3PackageStage, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { ordinaryDiffStage, parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
 /** The p3 configuration is delivered as an immutable, versioned package. */
 export const previewConfigurationPackageKey = "configuration-package";
@@ -87,7 +88,7 @@ export function checkFileDeploymentPublicKey(bytes: Buffer) {
 const allowedPaths = new Set([
 	...fixed,
 	...["lane.json", "certificate.json", "deploy-materials.json", "oidc-acceptance.json", "operator/preview-source-sampling.json",
-		"operator/paseo-stdio-candidate.json", ...configurationFiles].map(path => "environments/p3/" + path),
+		"operator/paseo-stdio-candidate.json", ...configurationFiles, previewOrdinaryDiffPath.slice("environments/p3/".length)].map(path => "environments/p3/" + path),
 	...["secrets.json", "material/installation.json", "evidence.json", "networkpolicy-config.json",
 		"config/api/deployment-identities.json", "config/api/file-deployment.json", "config/operations/configuration.json",
 		"config/worker/browser-conformance-candidate.json"].map(path => ".secrets/p3/" + path),
@@ -164,6 +165,9 @@ function checkedPackageFiles(files: unknown) {
 		const bytes = base64(encoded);
 		size += bytes.length;
 		assert(size <= maxPackageBytes);
+	}
+	if (Object.hasOwn(files, previewOrdinaryDiffPath)) {
+		parsePreviewOrdinaryDiff(JSON.parse(base64(files[previewOrdinaryDiffPath]!).toString("utf8")));
 	}
 	let materials: Record<string, unknown> = {};
 	const descriptor = files["environments/p3/deploy-materials.json"];
@@ -346,6 +350,29 @@ function sourceSecret(kube: Kube): Secret | undefined {
 	return secret;
 }
 
+function deployInputBinding(kube: Kube) {
+	const raw = kube(["get", "secret", "p3-deploy-input", "-n", previewConfigurationControlNamespace, "-o", "json"]);
+	let secret: Secret & { data?: Record<string, string> };
+	try { secret = JSON.parse(raw); } catch { throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE"); }
+	assert(secret.apiVersion === "v1" && secret.kind === "Secret" && secret.type === "Opaque" &&
+		secret.metadata?.name === "p3-deploy-input" && secret.metadata.namespace === previewConfigurationControlNamespace,
+		"PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	const encoded = secret.data?.["binding.json"];
+	if (!encoded) throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	let binding: Record<string, unknown>;
+	try { binding = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")); } catch { throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE"); }
+	const stage = binding.p3Stage;
+	const run = binding.run;
+	const attempt = binding.attempt;
+	const previousRun = binding.previousRun;
+	const previousAttempt = binding.previousAttempt;
+	assert(typeof stage === "string" && typeof run === "string" && /^[1-9]\d{0,15}$/u.test(run) &&
+		typeof attempt === "string" && /^[1-9]\d{0,8}$/u.test(attempt) && Number.isSafeInteger(previousRun) && previousRun > 0 &&
+		Number(run) > previousRun &&
+		Number.isSafeInteger(previousAttempt) && previousAttempt > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	return { stage, run: Number(run), attempt: Number(attempt), previousRun, previousAttempt, binding };
+}
+
 function currentConfiguration(secret: Secret) {
 	const data = secret.data!;
 	assert(!["helm-repository", "helm-deploy-key", "known-hosts"].some(key => Object.hasOwn(data, key)));
@@ -380,6 +407,37 @@ export function provisionPreviewConfigurationPackage(
 	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
 	if (expected?.version) assert(uuid.test(expected.version));
 	assert(before.metadata?.uid && expected?.resourceVersion && expected.resourceVersion === before.metadata.resourceVersion);
+	const ordinaryEncoded = value.files[previewOrdinaryDiffPath];
+	let ordinaryStarts = false;
+	if (ordinaryEncoded) {
+		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
+		// A source write is admitted only against the protected deploy-input
+		// binding, never against stage or previous-run values from the caller.
+		const { stage, run, attempt, previousAttempt, binding } = deployInputBinding(kube);
+		ordinaryDiffStage(stage);
+		const old = currentConfiguration(before).package;
+		const previousEncoded = old.files[previewOrdinaryDiffPath];
+		if (previousEncoded) {
+			assert(stage !== "install", "PREVIEW_ORDINARY_STAGE_INVALID");
+			assert(stage !== "ordinary" || choice, "PREVIEW_ORDINARY_CONTINUATION_INVALID");
+			if (stage === "ordinary") assert(p3PackageStage(value, { value: old, stage }) === "codex", "PREVIEW_ORDINARY_CONTINUATION_INVALID");
+			assert(ordinary.previousApply.run < run, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
+				binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");
+			assert(ordinary.previousApply.source.uid === before.metadata.uid);
+			verifyPreviewOrdinaryDiffContinuation({ descriptor: ordinary, previousDescriptor: JSON.parse(base64(previousEncoded).toString("utf8")), before: old, after: value });
+		} else {
+			ordinaryStarts = true;
+			// The first ordinary package is published from the install receipt. That
+			// receipt cannot already contain an ordinary descriptor, so bind only the
+			// current install run and attempt here. The binding's previousRun is the
+			// namespace-preparation run and is not the Apply predecessor.
+			assert(stage === "install" && ordinary.previousApply.run === run && ordinary.previousApply.attempt === attempt && previousAttempt === 1,
+				"PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			assert(ordinary.previousApply.source.uid === before.metadata.uid && ordinary.previousApply.source.resourceVersion === before.metadata.resourceVersion);
+			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old, after: value });
+		}
+	}
 	if (before) {
 		assert(before.metadata?.annotations?.[previewConfigurationMarker] === value.installationId);
 		const oldEncoded = before.data?.[previewConfigurationPackageKey];
@@ -402,6 +460,12 @@ export function provisionPreviewConfigurationPackage(
 		name: previewConfigurationSourceName, namespace: previewConfigurationControlNamespace,
 		...before.metadata,
 	}, data };
+	if (ordinaryStarts) {
+		const annotations = { ...(object.metadata.annotations ?? {}) };
+		delete annotations[previewOrdinaryReclaimAnnotation];
+		if (Object.keys(annotations).length) object.metadata.annotations = annotations;
+		else delete object.metadata.annotations;
+	}
 	// A lost response and a normal return both require the same complete
 	// readback. Never repeat the write, including on an unavailable read.
 	try {

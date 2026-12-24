@@ -14,9 +14,11 @@ import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
 import { bootstrapPreviewInstallation, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
+import { parsePreviewOrdinaryDiff, previewOrdinaryReclaimAnnotation, requirePreviewOrdinaryDiffReclaimed, verifyPreviewOrdinaryDiffReadback, verifyPreviewOrdinaryDiffReclaim } from "./preview-ordinary-diff.ts";
 import { readInputs, slotKubeconfig, type P3Input } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
 import { installedPreviewImages, loadPreviewLane, observeDestroyTarget, persistPreviewMaterial, preparePreviewDeployment, preparePreviewDestroy, previewReadyReplacement, restorePreviewMaterial } from "./preview-installation.ts";
@@ -272,6 +274,37 @@ type PreviewWriterIo = {
 	samplingNetwork?: Parameters<typeof samplePreviewBrowserSources>[0]["external"];
 };
 
+export function reclaimPreviewOrdinaryDiff(
+	kube: (args: string[], input?: string) => string,
+	descriptor: unknown,
+	expectedSource: { uid: string; resourceVersion: string },
+	mode: "normal" | "abort",
+) {
+	const object = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"]));
+	const source = object.metadata;
+	assert(source?.uid === expectedSource.uid && source?.resourceVersion === expectedSource.resourceVersion, "PREVIEW_ORDINARY_RECLAIM_SOURCE_CHANGED");
+	const existing = source.annotations?.[previewOrdinaryReclaimAnnotation];
+	if (existing) {
+		let saved;
+		try { saved = JSON.parse(existing); } catch { saved = undefined; }
+		assert(saved?.mode === "normal" || saved?.mode === "abort", "PREVIEW_ORDINARY_RECLAIM_CONFLICT");
+		assert(saved.complete === true && saved.mode === mode, "PREVIEW_ORDINARY_RECLAIM_CONFLICT");
+		const readback = { ...saved, uid: source.uid, resourceVersion: source.resourceVersion };
+		verifyPreviewOrdinaryDiffReclaim({ descriptor, readback, mode, expectedSource: { uid: source.uid, resourceVersion: source.resourceVersion } });
+		requirePreviewOrdinaryDiffReclaimed(readback);
+		return readback;
+	}
+	const annotation = JSON.stringify({ schemaVersion: 1, mode, uid: source.uid, resourceVersion: source.resourceVersion, creator: parsePreviewOrdinaryDiff(descriptor).previousApply.creator, complete: true });
+	object.metadata.annotations = { ...(source.annotations ?? {}), [previewOrdinaryReclaimAnnotation]: annotation };
+	kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(object));
+	const after = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"])).metadata;
+	const saved = JSON.parse(after?.annotations?.[previewOrdinaryReclaimAnnotation] ?? "");
+	const readback = { ...saved, uid: after?.uid, resourceVersion: after?.resourceVersion };
+	verifyPreviewOrdinaryDiffReclaim({ descriptor, readback, mode, expectedSource: { uid: after?.uid, resourceVersion: after?.resourceVersion } });
+	requirePreviewOrdinaryDiffReclaimed(readback);
+	return readback;
+}
+
 export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWriterIo = {}): Promise<void> {
 	const inputs = previewCommand(original);
 	const dispatch = dispatchSha(original)!;
@@ -293,6 +326,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 	const kube = io.kube ?? ((args: string[], input?: string) => execFileSync("kubectl",
 		["--kubeconfig", config!, "--request-timeout=30s", ...args], { input, env: original, encoding: "utf8",
 			timeout: 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim());
+	let ordinaryReclaim: (mode: "normal" | "abort") => void = () => {};
 	try {
 		config = slotKubeconfig(work, original);
 		if (inputs.command === "prepare-namespace") {
@@ -306,6 +340,17 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
 		let sequence: P3Input | undefined;
 		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot, value => { sequence = value; });
+		const ordinaryGate = (phase: "reserve" | "deliver" | "apply") => {
+			if (!sequence?.ordinary || !sequence.sourceIdentity) return;
+			verifyPreviewOrdinaryDiffReadback({ descriptor: sequence.ordinary, phase,
+				source: sequence.sourceIdentity, expectedSource: sequence.sourceIdentity });
+		};
+		ordinaryReclaim = (mode) => {
+			if (!sequence?.ordinary || !sequence.sourceIdentity) return;
+			// The deploy identity cannot mutate p3-input-source. Publisher-side
+			// projection must persist this normal/abort fact before the next stage.
+			void mode;
+		};
 		const slot = { id: inputs.slot, laneRoot, kubeconfig: config };
 		const lane = loadPreviewLane(slot);
 		assert(lane.namespace === namespace && kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === lane.cluster.kubeSystemUid,
@@ -576,7 +621,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					const { stage, previousRun, previousVersion } = sequence;
 					const withdrawal = stage.startsWith("withdraw-");
 					assert(!browserSite && !recovery && !inputs.replace && !expiredCandidateScopeSha256 &&
-						(stage === "install" || withdrawal ? !stdio && !claudePaseo : stdio?.target.templateId === stage), p3SequenceError);
+						(stage === "install" || stage === "ordinary" || withdrawal ? !stdio && !claudePaseo : stdio?.target.templateId === stage), p3SequenceError);
 					const current = previewStatus("status", env);
 					if (stage === "install") {
 						assert(p3Namespace && "namespacePrepared" in current && current.state === "incomplete" && current.namespacePrepared && !current.replacementPrepared &&
@@ -652,7 +697,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 							(stdio ? after.candidate?.state === "recorded" && after.candidate.validUntil === stdio.scope.validUntil : !after.candidate),
 							p3SequenceError);
 						Object.assign(result, { p3: { stage, previousRun, run: Number(writer.runId), attempt: 1, configuration,
-							...(after.candidate && { validUntil: after.candidate.validUntil }) } });
+								...(stage === "ordinary" && sequence.ordinary
+									? { validUntil: sequence.ordinary.expiresAt }
+									: after.candidate && { validUntil: after.candidate.validUntil }) } });
 					}
 					result.revision = after.revision;
 					result.sourceSha = after.sourceSha;
@@ -787,7 +834,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return;
 				}
 				let replacement: PreviewReplacement | undefined;
+				ordinaryGate("reserve");
 				const expectedUid = preparePreviewDeployment(slot, inputs.branch, before, inputs.replace, writer, uid => {
+					ordinaryGate("reserve");
 					assertMaterialsCurrent?.();
 					const installed = JSON.parse(readFileSync(join(laneRoot, ".secrets", inputs.slot, "material", "installation.json"), "utf8"));
 					assert(installed.namespaceUid === uid, "PREVIEW_REPLACE_TARGET_CHANGED");
@@ -806,6 +855,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assert(!checkedMaterials || expectedUid === liveBeforeWrite?.uid, "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
 				const prepared = checkedMaterials ?? restorePreviewMaterial(slot, expectedUid);
 				appendFileSync(fd, "bootstrap\n");
+				ordinaryGate("deliver");
 				assertMaterialsCurrent?.();
 				const recheckRecovery = recovery && admitted ? () => {
 					assertMaterialsCurrent?.();
@@ -819,13 +869,16 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assertEvidenceCurrent();
 				persistPreviewMaterial(slot, prepared, preparedAccess?.beforeWrite);
 				preparedAccess?.beforeWrite();
+				ordinaryGate("apply");
 				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent,
 					initialConfigurationSha256: sequence?.stage === "install" ? sequence.configuration : undefined, initialWindow: sequence?.initialWindow,
 					assertCandidateMaterialsCurrent: (claudePaseo || stdio) ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
+				ordinaryReclaim("normal");
 			}
 		}
 		result.passed = true;
 	} catch (error) {
+		try { ordinaryReclaim("abort"); } catch {}
 		const codes = previewStepErrorCodes(error);
 		if (codes) result.errorCodes = codes;
 		try {
