@@ -6,7 +6,7 @@ import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
-import { p3Application, p3Deadline, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline, p3PackageStage, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
@@ -420,6 +420,7 @@ export function provisionPreviewConfigurationPackage(
 		if (previousEncoded) {
 			assert(stage !== "install", "PREVIEW_ORDINARY_STAGE_INVALID");
 			assert(stage !== "ordinary" || choice, "PREVIEW_ORDINARY_CONTINUATION_INVALID");
+			if (stage === "ordinary") assert(p3PackageStage(value, { value: old, stage }) === "codex", "PREVIEW_ORDINARY_CONTINUATION_INVALID");
 			assert(ordinary.previousApply.run < run, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 			assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
 				binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");

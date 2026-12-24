@@ -453,6 +453,27 @@ test("ordinary source writes require the selected stage and previous Apply befor
 			).toString("base64"),
 		},
 	};
+	const unboundCodex = {
+		...codex,
+		files: {
+			...codex.files,
+			"environments/p3/operator/paseo-stdio-candidate.json": Buffer.from(
+				JSON.stringify({
+					...candidate,
+					scope: { ...candidate.scope, source: "0".repeat(40) },
+				}),
+			).toString("base64"),
+		},
+	};
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(unboundCodex, kube, {
+				version: next.version,
+				resourceVersion: current.metadata.resourceVersion,
+			}),
+		/PREVIEW_P3_SEQUENCE_UNVERIFIED/,
+	);
+	assert.equal(writes, 2);
 	assert.throws(
 		() =>
 			provisionPreviewConfigurationPackage(codex, kube, {
