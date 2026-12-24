@@ -33,7 +33,7 @@ export function p3Transition(text: string, run: number) {
 	assert(!extra.length && p3SequenceStages.some(name => name === stage) && /^[1-9]\d*$/u.test(previous ?? "") &&
 		Number.isSafeInteger(Number(previous)) && Number(previous) < run &&
 		/^[a-f0-9]{64}$/u.test(registry ?? "") && /^[a-f0-9]{64}$/u.test(binding ?? "") &&
-		(stage === "ordinary" ? /^[a-f0-9]{64}$/u.test(ordinaryDigest ?? "") : ordinaryDigest === undefined || /^[a-f0-9]{64}$/u.test(ordinaryDigest)), p3SequenceError);
+		(stage === "ordinary" ? /^[a-f0-9]{64}$/u.test(ordinaryDigest ?? "") : stage === "install" ? ordinaryDigest === undefined : ordinaryDigest === undefined || /^[a-f0-9]{64}$/u.test(ordinaryDigest)), p3SequenceError);
 	return { stage: stage!, previous: Number(previous), registry: registry!, binding: binding!, ...(ordinaryDigest ? { ordinaryDigest } : {}) };
 }
 

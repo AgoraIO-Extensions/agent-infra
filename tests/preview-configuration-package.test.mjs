@@ -32,6 +32,10 @@ import {
 	ordinaryPackageSnapshot,
 	previewOrdinaryDiffPath,
 } from "../deploy/ack/preview-ordinary-diff.ts";
+import {
+	p3Application,
+	p3Deadline,
+} from "../deploy/ack/preview-p3-sequence.ts";
 
 const base = () => ({
 	schemaVersion: 1,
@@ -254,7 +258,8 @@ test("the original installation marker and acceptance fields survive an uncertai
 	);
 });
 
-test("ordinary source writes require the selected stage and previous Apply before CAS", () => {
+test("ordinary source writes require the selected stage and previous Apply before CAS", (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
 	const value = base();
 	value.namespaceUid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 	value.files["environments/p3/deploy-materials.json"] =
@@ -404,7 +409,91 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		...next,
 		version: "ffffffff-ffff-4fff-8fff-ffffffffffff",
 	};
-	provisionPreviewConfigurationPackage(continuation, kube, {
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(continuation, kube, {
+				version: next.version,
+				resourceVersion: current.metadata.resourceVersion,
+			}),
+		/PREVIEW_ORDINARY_CONTINUATION_INVALID/,
+	);
+	assert.equal(writes, 2);
+
+	// A real codex candidate is recognized as the next stage, then stops at
+	// the fixed recovery gate before any source replacement.
+	const lane = JSON.parse(
+		Buffer.from(value.files["environments/p3/lane.json"], "base64"),
+	);
+	lane.cluster = { kubeSystemUid: "99999999-9999-4999-8999-999999999999" };
+	const candidate = {
+		target: {
+			templateId: "codex",
+			provider: "codex",
+			slot: "p3",
+			namespaceUid: value.namespaceUid,
+			installationId: value.installationId,
+			clusterUid: lane.cluster.kubeSystemUid,
+		},
+		scope: {
+			source: p3Application,
+			namespace: value.namespace,
+			userIds: ["fixture"],
+			validUntil: p3Deadline - 60_000,
+		},
+	};
+	const codex = {
+		...continuation,
+		files: {
+			...continuation.files,
+			"environments/p3/lane.json": Buffer.from(JSON.stringify(lane)).toString(
+				"base64",
+			),
+			"environments/p3/operator/paseo-stdio-candidate.json": Buffer.from(
+				JSON.stringify(candidate),
+			).toString("base64"),
+		},
+	};
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(codex, kube, {
+				version: next.version,
+				resourceVersion: current.metadata.resourceVersion,
+			}),
+		/PREVIEW_P3_RECOVERY_UNPROVEN/,
+	);
+	assert.equal(writes, 2);
+
+	// Replaying the same ordinary descriptor with only a new package version
+	// is not a codex continuation and is rejected before CAS.
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(continuation, kube, {
+				version: next.version,
+				resourceVersion: current.metadata.resourceVersion,
+			}),
+		/PREVIEW_ORDINARY_CONTINUATION_INVALID/,
+	);
+	assert.equal(writes, 2);
+
+	// A later approved withdrawal may carry the ordinary descriptor without a
+	// candidate and remains outside this ordinary-stage replay guard.
+	deployInput.data["binding.json"] = Buffer.from(
+		JSON.stringify({
+			slot: "p3",
+			run: "44",
+			attempt: "1",
+			p3Stage: "withdraw-codex",
+			previousRun: 43,
+			previousAttempt: 1,
+			ordinaryDiffDigest: descriptor.diffDigest,
+			ordinarySource: descriptor.previousApply.source,
+		}),
+	).toString("base64");
+	const withdrawal = {
+		...continuation,
+		version: "11111111-1111-4111-8111-111111111111",
+	};
+	provisionPreviewConfigurationPackage(withdrawal, kube, {
 		version: next.version,
 		resourceVersion: current.metadata.resourceVersion,
 	});
@@ -417,7 +506,7 @@ test("ordinary source writes require the selected stage and previous Apply befor
 			slot: "p3",
 			run: "41",
 			attempt: "1",
-			p3Stage: "ordinary",
+			p3Stage: "withdraw-codex",
 			previousRun: 40,
 			previousAttempt: 1,
 			ordinaryDiffDigest: descriptor.diffDigest,
@@ -427,7 +516,7 @@ test("ordinary source writes require the selected stage and previous Apply befor
 	assert.throws(
 		() =>
 			provisionPreviewConfigurationPackage(continuation, kube, {
-				version: continuation.version,
+				version: withdrawal.version,
 				resourceVersion: current.metadata.resourceVersion,
 			}),
 		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,

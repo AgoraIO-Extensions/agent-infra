@@ -419,6 +419,7 @@ export function provisionPreviewConfigurationPackage(
 		const previousEncoded = old.files[previewOrdinaryDiffPath];
 		if (previousEncoded) {
 			assert(stage !== "install", "PREVIEW_ORDINARY_STAGE_INVALID");
+			assert(stage !== "ordinary" || choice, "PREVIEW_ORDINARY_CONTINUATION_INVALID");
 			assert(ordinary.previousApply.run < run, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 			assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
 				binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");

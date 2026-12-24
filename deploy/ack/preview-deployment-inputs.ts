@@ -1055,7 +1055,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		check(archived.binding.version === bind.configurationVersion && archived.binding.packageSha256 === bind.configurationSha256 &&
 			archived.binding.sourceSha === bind.commit && isDeepStrictEqual(archived.binding,
 				JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"))));
-		const previous = { previousRun: bind.previousRun, previousVersion: bind.previousVersion,
+		const previous = { previousRun: bind.previousRun, previousAttempt: bind.previousAttempt, previousVersion: bind.previousVersion,
 			configuration: archived.binding.packageSha256, version: archived.binding.version };
 		if (bind.p3Stage === "install") {
 			const { window } = initialPackageWindow(archived.package, p3Application, dispatchSha(env)!);

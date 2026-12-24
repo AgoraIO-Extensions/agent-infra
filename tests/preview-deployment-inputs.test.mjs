@@ -58,7 +58,10 @@ import {
 	ordinaryPackageSnapshot,
 	previewOrdinaryDiffPath,
 } from "../deploy/ack/preview-ordinary-diff.ts";
-import { p3Application } from "../deploy/ack/preview-p3-sequence.ts";
+import {
+	p3Application,
+	p3Deadline,
+} from "../deploy/ack/preview-p3-sequence.ts";
 import { resolvePreviewRegistryTarget } from "../deploy/ack/preview-registry-target.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewOidcEvidence } from "../deploy/ack/preview-task-evidence.ts";
@@ -1056,6 +1059,7 @@ test("p3 binds the pre-image check to the version and package even when there is
 });
 
 test("p3 readInputs takes ordinary reclaim only from the projected input binding", (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
 	const f = publisher(t, "p3", "deploy");
 	f.commit();
 	const source = JSON.parse(readFileSync(f.sourceFile));
@@ -1190,17 +1194,23 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 	);
 	writeFileSync(f.secretFile, JSON.stringify(target));
 	mkdirSync(join(f.dir, "current-source"));
+	let sequence;
 	const root = readInputs(
 		join(f.dir, "current-source"),
 		"fake",
 		p3Application,
 		env,
 		"p3",
+		(value) => {
+			sequence = value;
+		},
 	);
+	assert.equal(sequence.previousAttempt, 1);
 	assert.equal(
 		existsSync(join(root, "environments/p3/ordinary-diff.json")),
 		true,
 	);
+	t.mock.timers.reset();
 });
 
 test("p3 source check validates only the current named package and performs no private Git operations", (t) => {

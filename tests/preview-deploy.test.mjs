@@ -31,6 +31,7 @@ import {
 	writeRelease,
 } from "../deploy/ack/preview-deploy.ts";
 import { previewOrdinaryReclaimAnnotation } from "../deploy/ack/preview-ordinary-diff.ts";
+import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
 
 function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-apply-"));
@@ -54,7 +55,8 @@ function fixture(t) {
 	return { dir, repository, env, event };
 }
 
-test("ordinary reclaim writes one mode with a resourceVersion CAS and rejects the opposite mode", () => {
+test("ordinary reclaim writes one mode with a resourceVersion CAS and rejects the opposite mode", (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
 	const uid = "11111111-1111-4111-8111-111111111111";
 	const descriptor = {
 		schemaVersion: 1,

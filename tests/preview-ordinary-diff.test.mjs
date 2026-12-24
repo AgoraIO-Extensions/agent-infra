@@ -13,6 +13,7 @@ import {
 	verifyPreviewOrdinaryDiffReclaim,
 } from "../deploy/ack/preview-ordinary-diff.ts";
 import {
+	p3Deadline,
 	p3PackageStage,
 	p3SequenceError,
 	p3Transition,
@@ -285,7 +286,8 @@ test("descriptor parsing rejects unknown fields and malformed windows", () => {
 	);
 });
 
-test("p3 admits one ordinary stage after install and keeps the adoption transition separate", () => {
+test("p3 admits one ordinary stage after install and keeps the adoption transition separate", (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
 	const { before, after, descriptor } = fixture();
 	const base = {
 		schemaVersion: 1,
@@ -322,6 +324,14 @@ test("p3 admits one ordinary stage after install and keeps the adoption transiti
 			43,
 		).ordinaryDigest,
 		/^[a-f0-9]{64}$/u,
+	);
+	assert.throws(
+		() =>
+			p3Transition(
+				`install/42/${"a".repeat(64)}/${"b".repeat(64)}/${descriptor.diffDigest}`,
+				43,
+			),
+		new RegExp(p3SequenceError),
 	);
 	assert.throws(
 		() => p3Transition(`ordinary/42/${"a".repeat(64)}/${"b".repeat(64)}`, 43),
