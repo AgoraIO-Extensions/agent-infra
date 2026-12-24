@@ -22,7 +22,7 @@ import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { initialEvidenceFile, initialPackageWindow, type InitialWindow } from "./preview-initial-evidence.ts";
 import { p3Application, p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
-import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, type PreviewOrdinaryDiffV1 } from "./preview-ordinary-diff.ts";
+import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffReclaim, type PreviewOrdinaryDiffV1 } from "./preview-ordinary-diff.ts";
 import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import {
@@ -430,6 +430,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			commit: decoded.package.sourceSha,
 			source,
 			sourceIdentity: { uid: secret.metadata.uid, resourceVersion: secret.metadata.resourceVersion },
+			sourceAnnotations: { ...(secret.metadata.annotations ?? {}) },
 			configurationSha256: packageDigest,
 			configurationVersion: packageVersion,
 			current: samePackage,
@@ -516,7 +517,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		unchangedSince(commit, head);
 		return { repo, head };
 	};
-	return { commit, source, configurationVersion: undefined, configurationSha256: undefined, current, unchangedSince, legacy, read, contains };
+	return { commit, source, sourceAnnotations: undefined, configurationVersion: undefined, configurationSha256: undefined, current, unchangedSince, legacy, read, contains };
 }
 
 function configuredRegistryBinding(data: ReturnType<typeof previewData>, slot: PreviewSlot, id: { run: string; attempt: string }) {
@@ -826,7 +827,12 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	const stage = p3PackageStage(next, prior);
 	const initialWindow = stage === "install" ? initialPackageWindow(next, p3Application, executorSha).window : undefined;
 	const ordinary = next.files[previewOrdinaryDiffPath] === undefined ? undefined : parsePreviewOrdinaryDiff(JSON.parse(decode(next.files[previewOrdinaryDiffPath]!).toString("utf8")));
-	if (ordinary) check(ordinary.previousApply.run === Number(previous.run) && ordinary.previousApply.attempt === 1);
+	// The descriptor is created from the last successful Apply. It is bound to
+	// the install run for the ordinary write and remains unchanged through each
+	// later adoption or withdrawal. Only the ordinary transition itself may
+	// equal the immediately preceding run.
+	if (ordinary) check(ordinary.previousApply.attempt === 1 &&
+		(stage === "ordinary" ? ordinary.previousApply.run === Number(previous.run) : ordinary.previousApply.run < Number(previous.run)));
 	const { prefixSha256 } = configuredRegistryBinding(data, "p3", id);
 	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous])));
 	const text = [stage, previous.run, prefixSha256, fingerprint, ...(ordinary ? [ordinary.diffDigest] : [])].join("/");
@@ -1029,6 +1035,10 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			Number.isSafeInteger(bind.previousRun) && bind.previousRun > 0 && bind.previousRun < Number(id.run) &&
 			identityPattern.test(bind.previousVersion) && bind.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION);
 		const archived = readConfigurationArchive(decode(files[previewConfigurationArchivePath]));
+		const hasOrdinary = Object.hasOwn(archived.package.files, previewOrdinaryDiffPath);
+		check(bind.p3Stage !== "ordinary" || hasOrdinary);
+		check(!hasOrdinary || (typeof bind.ordinaryDiffDigest === "string" && bind.ordinarySource &&
+			typeof bind.ordinarySource.uid === "string" && typeof bind.ordinarySource.resourceVersion === "string"));
 		check(archived.binding.version === bind.configurationVersion && archived.binding.packageSha256 === bind.configurationSha256 &&
 			archived.binding.sourceSha === bind.commit && isDeepStrictEqual(archived.binding,
 				JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8"))));
@@ -1042,8 +1052,21 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			const ordinary = parsePreviewOrdinaryDiff(JSON.parse(decode(archived.package.files[previewOrdinaryDiffPath]!).toString("utf8")));
 			check(bind.ordinaryDiffDigest === ordinary.diffDigest && bind.ordinarySource?.uid === ordinary.previousApply.source.uid &&
 				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion !== ordinary.previousApply.source.resourceVersion);
+			if (bind.p3Stage !== "ordinary") {
+				let reclaim;
+				try { reclaim = JSON.parse(data.sourceAnnotations?.[previewOrdinaryReclaimAnnotation] ?? ""); } catch { reclaim = undefined; }
+				check(reclaim && (reclaim.mode === "normal" || reclaim.mode === "abort"));
+				verifyPreviewOrdinaryDiffReclaim({ descriptor: ordinary, readback: {
+					...reclaim, uid: data.sourceIdentity!.uid, resourceVersion: data.sourceIdentity!.resourceVersion,
+				}, mode: reclaim.mode, expectedSource: data.sourceIdentity });
+			}
 			onSequence?.({ ...previous, stage: bind.p3Stage, ordinary, sourceIdentity: bind.ordinarySource });
-		} else onSequence?.({ ...previous, stage: bind.p3Stage });
+		} else {
+			// Direct install-to-codex remains the pre-existing path. Ordinary
+			// itself was rejected above when its descriptor was absent.
+			check(bind.p3Stage !== "ordinary");
+			onSequence?.({ ...previous, stage: bind.p3Stage });
+		}
 	}
 	if (checkpoint !== undefined) {
 		previewPiCheckpointSample(JSON.parse(decode(files[".secrets/p1/material/task-acceptance.json"]).toString("utf8")), checkpoint);

@@ -1126,8 +1126,9 @@ function nextDeploy(id, stage) {
 	);
 }
 
-test("only the eight fixed p3 follow-on receipt names match the unchanged native command", () => {
+test("only the nine fixed p3 follow-on receipt names match the unchanged native command", () => {
 	for (const stage of [
+		"ordinary",
 		"codex",
 		"withdraw-codex",
 		"claude",

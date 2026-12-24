@@ -10,7 +10,7 @@ import { p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
-import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
+import { ordinaryDiffStage, parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
 /** The p3 configuration is delivered as an immutable, versioned package. */
 export const previewConfigurationPackageKey = "configuration-package";
@@ -372,7 +372,7 @@ export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewCon
 export function provisionPreviewConfigurationPackage(
 	packageInput: PreviewConfigurationPackageV1 | Uint8Array,
 	kube: Kube,
-	expected?: { version?: string; resourceVersion?: string },
+	expected?: { version?: string; resourceVersion?: string; stage?: string; previousRun?: number },
 ) {
 	const bytes = packageInput instanceof Uint8Array ? Buffer.from(packageInput) : encodePreviewConfigurationPackage(packageInput);
 	const value = parsePreviewConfigurationPackage(bytes.toString("base64"));
@@ -385,14 +385,27 @@ export function provisionPreviewConfigurationPackage(
 	if (expected?.version) assert(uuid.test(expected.version));
 	assert(before.metadata?.uid && expected?.resourceVersion && expected.resourceVersion === before.metadata.resourceVersion);
 	const ordinaryEncoded = value.files[previewOrdinaryDiffPath];
+	let ordinaryStarts = false;
 	if (ordinaryEncoded) {
 		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
+		// A source write is never allowed to establish an ordinary stage by
+		// itself. The caller must bind it to the deploy input that selected the
+		// stage and the immediately preceding run before this function can CAS.
+		const stage = expected?.stage;
+		const previousRun = expected?.previousRun;
+		assert(stage && Number.isSafeInteger(previousRun) && previousRun > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+		ordinaryDiffStage(stage);
+		assert(stage === "ordinary"
+			? ordinary.previousApply.run === previousRun
+			: ordinary.previousApply.run < previousRun, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 		const old = currentConfiguration(before).package;
 		const previousEncoded = old.files[previewOrdinaryDiffPath];
 		if (previousEncoded) {
+			assert(stage !== "ordinary", "PREVIEW_ORDINARY_STAGE_INVALID");
 			assert(ordinary.previousApply.source.uid === before.metadata.uid);
 			verifyPreviewOrdinaryDiffContinuation({ descriptor: ordinary, previousDescriptor: JSON.parse(base64(previousEncoded).toString("utf8")), before: old, after: value });
 		} else {
+			ordinaryStarts = true;
 			assert(ordinary.previousApply.source.uid === before.metadata.uid && ordinary.previousApply.source.resourceVersion === before.metadata.resourceVersion);
 			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old, after: value });
 		}
@@ -419,6 +432,12 @@ export function provisionPreviewConfigurationPackage(
 		name: previewConfigurationSourceName, namespace: previewConfigurationControlNamespace,
 		...before.metadata,
 	}, data };
+	if (ordinaryStarts) {
+		const annotations = { ...(object.metadata.annotations ?? {}) };
+		delete annotations[previewOrdinaryReclaimAnnotation];
+		if (Object.keys(annotations).length) object.metadata.annotations = annotations;
+		else delete object.metadata.annotations;
+	}
 	// A lost response and a normal return both require the same complete
 	// readback. Never repeat the write, including on an unavailable read.
 	try {
@@ -436,13 +455,14 @@ export function provisionPreviewConfigurationPackage(
 
 if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {
 	try {
-		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion] = process.argv.slice(2);
+		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion, expectedStage, expectedPreviousRun] = process.argv.slice(2);
 		assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
 		protectedPackagePath(packageFile);
 		const value = readPreviewConfigurationPackageFile(packageFile);
 		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
-		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion
-			? { ...(expectedVersion ? { version: expectedVersion } : {}), ...(expectedResourceVersion ? { resourceVersion: expectedResourceVersion } : {}) }
+		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion || expectedStage || expectedPreviousRun
+			? { ...(expectedVersion ? { version: expectedVersion } : {}), ...(expectedResourceVersion ? { resourceVersion: expectedResourceVersion } : {}),
+				...(expectedStage ? { stage: expectedStage } : {}), ...(expectedPreviousRun ? { previousRun: Number(expectedPreviousRun) } : {}) }
 			: undefined);
 		console.log("PREVIEW_CONFIGURATION_PACKAGE_PROVISIONED");
 	} catch {

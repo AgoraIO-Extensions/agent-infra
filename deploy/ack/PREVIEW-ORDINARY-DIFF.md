@@ -6,4 +6,4 @@
 
 普通差异最多产生一个 `ordinary` 阶段，批准记录在后续 adoption/withdraw 包中原样保留，直到独立回收完成。既有 `install -> codex -> withdraw-codex -> claude -> withdraw-claude -> pi -> withdraw-pi -> opencode -> withdraw-opencode` 顺序保持不变。普通阶段不能夹带候选采用，候选采用或撤下也不能夹带普通文件变化。
 
-正常和 abort 收尾都必须回读原 UID、原 RV 和原创建者条件，并确认回收完成后才能进入下一款。模块只做离线结构与回读校验，不连接 Harbor、私有远端、真实集群或凭据。实际 Helm revision、Apply 回执、业务停点和现场回退仍需独立发布与验收会话取证。
+正常和 abort 收尾都必须回读原 UID、写回后实际 RV 和原创建者条件，并确认回收完成后才能进入下一款。原 RV 只用于来源写入前的 CAS，写回成功后采用新的实际 RV，避免要求一个已经消耗的版本号。模块只做离线结构与回读校验，不连接 Harbor、私有远端、真实集群或凭据。实际 Helm revision、Apply 回执、业务停点和现场回退仍需独立发布与验收会话取证。

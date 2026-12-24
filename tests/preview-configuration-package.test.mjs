@@ -27,6 +27,11 @@ import {
 } from "../deploy/ack/preview-configuration-package.ts";
 import { approvedPreviewConfig } from "../deploy/ack/preview-deploy-materials.ts";
 import { marker } from "../deploy/ack/preview-input-guards.ts";
+import {
+	createPreviewOrdinaryDiff,
+	ordinaryPackageSnapshot,
+	previewOrdinaryDiffPath,
+} from "../deploy/ack/preview-ordinary-diff.ts";
 
 const base = () => ({
 	schemaVersion: 1,
@@ -247,6 +252,117 @@ test("the original installation marker and acceptance fields survive an uncertai
 		live.data["oidc-acceptance.json"],
 		original.data["oidc-acceptance.json"],
 	);
+});
+
+test("ordinary source writes require the selected stage and previous Apply before CAS", () => {
+	const value = base();
+	value.namespaceUid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+	value.files["environments/p3/deploy-materials.json"] =
+		Buffer.from('{"files":{}}').toString("base64");
+	value.files[".secrets/p3/material/installation.json"] = Buffer.from(
+		JSON.stringify({
+			schemaVersion: 1,
+			environment: "p3",
+			namespace: value.namespace,
+			installationId: value.installationId,
+			namespaceUid: value.namespaceUid,
+		}),
+	).toString("base64");
+	let current = {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name: "p3-input-source",
+			namespace: "agent-infra-preview-control",
+			uid: "11111111-1111-4111-8111-111111111111",
+			resourceVersion: "7",
+			annotations: { [marker]: value.installationId },
+		},
+		data: {
+			"helm-repository": "old",
+			"helm-deploy-key": "old",
+			"known-hosts": "old",
+		},
+	};
+	let writes = 0;
+	let nextResourceVersion = 7;
+	const kube = (args, input) => {
+		if (args[0] === "get") return current ? JSON.stringify(current) : "";
+		if (args[0] === "replace") {
+			writes++;
+			const object = JSON.parse(input);
+			current = {
+				...object,
+				metadata: {
+					...object.metadata,
+					uid: "11111111-1111-4111-8111-111111111111",
+					resourceVersion: String(++nextResourceVersion),
+				},
+			};
+			return "secret/p3-input-source";
+		}
+		throw new Error("unexpected kube call");
+	};
+	provisionPreviewConfigurationPackage(value, kube, { resourceVersion: "7" });
+	const before = JSON.parse(JSON.stringify(current));
+	const beforePackage = {
+		sourceSha: value.sourceSha,
+		namespace: value.namespace,
+		installationId: value.installationId,
+		namespaceUid: value.namespaceUid,
+		files: value.files,
+	};
+	const afterPackage = {
+		...beforePackage,
+		files: {
+			...value.files,
+			"values-p3.yaml": Buffer.from("ordinary").toString("base64"),
+		},
+	};
+	const descriptor = createPreviewOrdinaryDiff({
+		before: beforePackage,
+		after: afterPackage,
+		previousApply: {
+			run: 42,
+			attempt: 1,
+			creator: { run: 42, attempt: 1 },
+			source: {
+				uid: current.metadata.uid,
+				resourceVersion: current.metadata.resourceVersion,
+			},
+			snapshot: ordinaryPackageSnapshot(beforePackage, 9),
+		},
+		purpose: "ordinary test",
+		startsAt: Date.now() - 1000,
+		expiresAt: Date.now() + 60_000,
+	});
+	const next = {
+		...value,
+		version: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+		files: {
+			...afterPackage.files,
+			[previewOrdinaryDiffPath]: Buffer.from(
+				JSON.stringify(descriptor),
+			).toString("base64"),
+		},
+	};
+	assert.throws(
+		() =>
+			provisionPreviewConfigurationPackage(next, kube, {
+				version: value.version,
+				resourceVersion: current.metadata.resourceVersion,
+			}),
+		/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/,
+	);
+	assert.equal(writes, 1);
+	provisionPreviewConfigurationPackage(next, kube, {
+		version: value.version,
+		resourceVersion: before.metadata.resourceVersion,
+		stage: "ordinary",
+		previousRun: 42,
+	});
+	assert.equal(writes, 2);
 });
 
 test("a missing named source is never created", () => {

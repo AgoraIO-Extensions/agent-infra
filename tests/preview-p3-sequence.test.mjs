@@ -103,6 +103,12 @@ test("a later p3 release reuses the selected parent, all twelve receipts and the
 		reuseP3Admission(release, x.env, { read: () => JSON.stringify(current) }),
 		true,
 	);
+	assert.equal(
+		reuseP3Admission(release, x.env, {
+			read: () => JSON.stringify({ ...current, p3Stage: "ordinary" }),
+		}),
+		true,
+	);
 	assert.throws(() => reuseP3Admission(release, x.env, reader));
 });
 

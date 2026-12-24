@@ -97,7 +97,7 @@ export function p3PackageStage(next: Package, prior?: { value: Package; stage: s
 	// Existing installs may proceed directly to the first adoption. The
 	// ordinary stage is inserted only when its signed descriptor is present.
 	const stage = prior.stage === "install" && after.template && !after.ordinaryDiff
-		? after.template
+		? after.template === "codex" ? "codex" : undefined
 		: p3SequenceStages[index + 1];
 	assert(index >= 0 && stage && next.version !== prior.value.version &&
 		next.installationId === prior.value.installationId && next.namespaceUid &&

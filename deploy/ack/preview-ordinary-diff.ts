@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
  * predecessor are hashed again at each boundary.
  */
 export const previewOrdinaryDiffPath = "environments/p3/ordinary-diff.json";
+export const previewOrdinaryReclaimAnnotation = "agent-infra.agora.io/p3-ordinary-reclaim";
 export const previewOrdinaryDiffError = "PREVIEW_ORDINARY_DIFF_UNAVAILABLE";
 export const previewOrdinaryDiffSchemaVersion = 1 as const;
 
@@ -246,6 +247,7 @@ export function verifyPreviewOrdinaryDiffReadback(input: {
 	const now = input.now ?? Date.now();
 	assert(["source", "reserve", "deliver", "apply"].includes(input.phase) && now >= descriptor.startsAt && now < descriptor.expiresAt &&
 		input.source.uid === descriptor.previousApply.source.uid && resourceVersion.test(input.source.resourceVersion) &&
+		input.source.resourceVersion !== descriptor.previousApply.source.resourceVersion &&
 		(!input.expectedSource || isDeepStrictEqual(input.source, input.expectedSource)), previewOrdinaryDiffError);
 	return descriptor;
 }
@@ -255,12 +257,16 @@ export function verifyPreviewOrdinaryDiffReclaim(input: {
 	readback: OrdinaryReadbackV1;
 	mode: "normal" | "abort";
 	complete?: boolean;
+	expectedSource?: { uid: string; resourceVersion: string };
 }) {
 	const descriptor = parsePreviewOrdinaryDiff(input.descriptor);
 	const readback = input.readback;
 	assert(input.mode === "normal" || input.mode === "abort", previewOrdinaryDiffError);
 	assert(typeof readback.uid === "string" && readback.uid === descriptor.previousApply.source.uid &&
-		typeof readback.resourceVersion === "string" && readback.resourceVersion === descriptor.previousApply.source.resourceVersion &&
+		typeof readback.resourceVersion === "string" && resourceVersion.test(readback.resourceVersion) &&
+		(!input.expectedSource
+			? readback.resourceVersion === descriptor.previousApply.source.resourceVersion
+			: isDeepStrictEqual({ uid: readback.uid, resourceVersion: readback.resourceVersion }, input.expectedSource)) &&
 		readback.creator.run === descriptor.previousApply.creator.run && readback.creator.attempt === descriptor.previousApply.creator.attempt &&
 		readback.complete === true && input.complete !== false, previewOrdinaryDiffError);
 	return true;

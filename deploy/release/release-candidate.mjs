@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { p3Application, p3Branch, p3Declaration, p3SequenceError, p3SequenceRequest, p3Stages } from "../ack/preview-p3-sequence.ts";
+import { p3Application, p3Branch, p3Declaration, p3SequenceError, p3SequenceRequest, p3SequenceStages } from "../ack/preview-p3-sequence.ts";
 import { isPreviewSlot } from "../ack/preview-slot.ts";
 import { previewArtifactReader } from "./preview-artifact.ts";
 import { github, inspectPull } from "./pr-gate-receipt.mjs";
@@ -160,7 +160,7 @@ export function reuseP3Admission(release, env, reader) {
 	assert(parent.parentRunId === id && parent.parentAttempt === 1 && parent.mainSha === env.GITHUB_SHA &&
 		parent.slot === "p3" && parent.previewSlot === "p3" && parent.sourceSha === source.sha &&
 		parent.branchSha256 === p3Branch && parent.prepareRunId === source.releaseRun &&
-		parent.browserDeclarationSha256 === p3Declaration && p3Stages.includes(parent.p3Stage), p3SequenceError);
+		parent.browserDeclarationSha256 === p3Declaration && p3SequenceStages.includes(parent.p3Stage), p3SequenceError);
 	return parent.p3Stage !== "install";
 }
 
