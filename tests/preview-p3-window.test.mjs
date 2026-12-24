@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { openPreviewLog } from "../deploy/ack/preview-deploy.ts";
 import {
 	initialPreflightWindow,
 	initialWriteWindow,
@@ -18,10 +26,27 @@ import {
 	updateSlot,
 } from "../deploy/ack/preview-slot-writer.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import { initialTarget, p3Run } from "./support/p3-model-egress.mjs";
 
 const namespace = "agent-infra-preview-p3";
 const job = { namespace, sourceCommit: p3Application, templateId: "codex" };
 const end = p3Deadline - 60_000;
+
+test("the initial window and its relay approval must arrive together before starting a template", () => {
+	const { initialRelay } = initialTarget(end);
+	for (const input of [
+		{ initialDeadline: end },
+		{ initialRelay },
+		{ initialDeadline: end, initialRelay: null },
+		{ initialDeadline: end + 1, initialRelay },
+	]) {
+		assert.throws(
+			() => measurePreparedPreviewJobs({ prepared: [], ...input }),
+			/PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+		);
+	}
+});
+
 function setup(t) {
 	t.mock.timers.enable({ apis: ["Date"], now: end - 1 });
 	const root = mkdtempSync(join(tmpdir(), "p3-window-"));
@@ -151,16 +176,23 @@ for (const mode of [
 	"unknown",
 	"unknown-submit",
 	"intent",
+	"forward-interrupted",
 	"after-clean-failure",
 ]) {
 	test("initial preflight starts no new operation on " + mode, (t) => {
 		const root = setup(t);
+		const path = join(root, "preview.log");
+		const log = openPreviewLog(path);
+		t.after(() => closeSync(log));
+		writeFileSync(log, "prior step\n");
+		const { initialRelay, ...target } = initialTarget(end);
 		const prepared = ["codex", "pi"].map((id) => {
 			const file = join(root, id + ".json");
 			writeFileSync(
 				file,
 				JSON.stringify({
 					...job,
+					...target,
 					templateId: id,
 					outputDirectory: join(root, id),
 				}),
@@ -186,7 +218,7 @@ for (const mode of [
 				const output = join(root, "codex-r1");
 				mkdirSync(output);
 				writeFileSync(join(output, "submit-intent.json"), "{}");
-			} else t.mock.timers.tick(1);
+			} else if (mode !== "forward-interrupted") t.mock.timers.tick(1);
 			if (mode === "next-template") return { status: 0 };
 			return {
 				status: 1,
@@ -203,9 +235,11 @@ for (const mode of [
 			() =>
 				measurePreparedPreviewJobs({
 					prepared,
+					log,
 					stage: join(root, "stage"),
 					workspace: root,
-					env: {},
+					env: p3Run,
+					initialRelay,
 					attempts: 2,
 					check() {},
 					assertMaterialsCurrent() {
@@ -213,10 +247,17 @@ for (const mode of [
 					},
 					initialDeadline: end,
 				}),
-			["before-spawn", "next-template", "after-clean-failure"].includes(mode)
+			["before-spawn", "next-template"].includes(mode)
 				? /PREVIEW_INITIAL_NETWORK_INVALID/
 				: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
 		);
 		assert.equal(started, mode === "before-spawn" ? 0 : 1);
+		if (mode === "unknown-submit")
+			assert.equal(
+				readFileSync(path, "utf8"),
+				"prior step\nmodel preflight codex attempt 1 failed\n" +
+					"initial-model-egress unavailable\n" +
+					"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n",
+			);
 	});
 }

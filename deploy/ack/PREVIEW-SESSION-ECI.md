@@ -113,23 +113,32 @@ attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安�
    umask 077
    export ACK_NAMESPACE=agent-infra-preview-p3 ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION=p3
    export ACK_P3_INITIAL_PACKAGE="$APPROVED_DRAFT" ACK_P3_DRAFT_SHA256="$APPROVED_DRAFT_SHA256"
-   export ACK_P3_EXECUTOR_SHA="$EXECUTOR_SHA" ACK_CLUSTER_ID NP_PROBE_IMAGE
+   export ACK_P3_EXECUTOR_SHA="$EXECUTOR_SHA" ACK_CLUSTER_ID NP_PROBE_IMAGE NP_PROBE_PULL_SECRET
    unset ACK_RENDERED_MANIFEST_FILE ACK_BOOTSTRAP_INPUTS_FILE ACK_ATOMIC_PEER_MANIFEST_FILE
    mkdir -m 700 "$RUN_DIR"
    node deploy/ack/networkpolicy-probe.mjs render --dir "$RUN_DIR" --run-id "$RUN_ID"
    ```
 
-   使用解析后的绝对路径和新的 6 至 12 位小写字母数字 run ID。若需拉取 Secret，
-   在 render 前设置获批的 `NP_PROBE_PULL_SECRET` 名称并全程保持。程序从固定应用提取 Worker
+   使用解析后的绝对路径和新的 6 至 12 位小写字母数字 run ID。初装只核
+   [已固定的 linux/amd64 子清单和 config](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-8005495298)。
+   `NP_PROBE_IMAGE` 须等于受保护草稿的 `images.pullPrefix` 加上
+   `/ack-4438-receiver@sha256:149a5a3398faae28915644e6cda909b01b2f7e3dbd30f03b1fed1cfd6e162621`，
+   `NP_PROBE_PULL_SECRET` 须等于同槽 `images.pullSecret`，全程保持。探针不创建、读取或删除
+   拉取项，不改变普通十镜像的路径。正式项、制品、用途及隔离未另行核准时不得应用清单。
+   程序从固定应用提取 Worker
    模板、Service 和网络策略，在不提供应用镜像的情况下读取标签、选择器、放置和出站环境。
    具名模块按安装身份展开并内联容量，正式网络函数生成策略。投影只在内存中使用，
    不能部署，也不证明业务隔离。此时只生成探针清单，不会派发 Prepare。
 
    仅本次初装 ECI 探针在各节点目标 Deployment 的 `spec.template.metadata.annotations`
    和两类来源 Pod 的 `metadata.annotations` 中生成 `k8s.aliyun.com/eci-auto-imc: "false"`。
-   每步探测前后及组装时回读目标模板、其实际 Pod 和两类来源 Pod。缺项、非字符串、开启自动缓存或
-   出现 `k8s.aliyun.com/eci-imc-id` 等显式缓存选择均停止。不得手改清单。仍按原 UID 清理探针，
-   清理回执只覆盖探针对象。平台缓存事件、缓存终态及费用由原组另核。
+   每步探测前后及组装时用原有读回逐件比对 Deployment 和 ReplicaSet 模板、目标 Pod 与两类来源 Pod。
+   只允许清单指定的拉取引用、镜像、命令、放置和安全配置，以及已知的 API 默认值。
+   缺少关闭注解、开启自动缓存或出现 `k8s.aliyun.com/eci-imc-id` 等显式缓存选择均停止。
+   每个 Pod 须运行就绪、无重启，归属链、UID 和运行实例保持一致。运行时 `imageID` 须明确对应
+   同仓子清单或其已核 config，不能仅比摘要后缀。缺证、漂移或本步中断时停止测量，保留原目录清退。
+   封包复核每步与本组运行记录及清理回执的对应。清理回执只覆盖探针对象。
+   原生事件、实际取件渠道、缓存终态及费用由原组另核。
 
 2. 保持上述环境。按原[探针计划](RUNTIME-PREFLIGHT.md#networkpolicy-证据)复核
    `run.json` 和每个 `manifests/n<索引>/`。对每个节点按获批操作应用目标 Deployment、

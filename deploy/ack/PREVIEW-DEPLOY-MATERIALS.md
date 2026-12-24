@@ -41,6 +41,38 @@ AGENT_INFRA_KUBECONFIG=/absolute/path/authorized-kubeconfig node deploy/ack/prev
 私有配置目录为已批准提交的 `agent-infra` 子目录。命令核对私有 helm SSH origin、受信远端 `main` 的当前提交、所选槽位的干净配置和受信集群 UID，并从已批准的 Git 对象读取配置引用。inbox 文件为 `files` 所列的接收路径到规范 Base64 的
 JSON 映射。命令与状态只输出是否成功。供应方保管业务材料，不发送到 GitHub 输入、日志、Artifact 或任务目录。
 
+## p3 首装原件的离线核对
+
+仅由原安装者在受保护本机核对[本次 p3 分供](https://github.com/AgoraIO-Extensions/agent-infra/issues/6069#issuecomment-8019519026)。
+只读入口不调用 `provision`、Git、集群或 Registry，不修补读取权限，不创建或投影材料，不接收认证参数。
+来源和授权须由原端独立确认。使用原审批已固定的索引和 SHA-256，禁止现场重算一个摘要代替审批。
+
+```bash
+node deploy/ack/preview-material-audit.ts check-p3 "$APPROVED_INDEX" "$APPROVED_INDEX_SHA256"
+```
+
+索引只引用本机原件和已核准的元数据。索引、安装描述、配置包和原交付均在原安装者的 private inbox 直属目录。
+使用原用户主目录下的规范绝对路径，目录为 0700，文件为单链接 0600。不得把材料、摘要或原件路径写入共享证据。
+
+| 索引字段 | 从原件核对的内容 |
+| --- | --- |
+| `schemaVersion`、`slot`、`purpose`、`pullPrefix` | 固定为 1、p3、`node-pull` 和已批准项目的基础路径。 |
+| `node`、`application` | 分别给出原批准的 `name`、`key`、`path`。节点键为 `.dockerconfigjson`，应用另有 `purpose: application`。核对 lane 选择和清单中唯一的对应关系。 |
+| `descriptor`、`installerSha256`、`installerGroupsSha256`、`controlUid` | 原安装描述文件及安装者、组和控制空间身份。两份准入计划必须绑定同一描述原文和安装者配置摘要。 |
+| `configuration`、`configurationUid`、`packageSha256`、`clusterUid`、`installationId` | [19 份配置的首包](PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)、其控制源 UID、原压缩包摘要、kube-system UID 和安装标识。 |
+| `delivery`、`materialVersion`、`supply` | 原 v1 inbox 文件和材料版本。供应回执引用包含 `path`、`sha256`、控制材料源 `uid` 和 `resourceVersion`。 |
+| `prepare` | 原 `namespace-prepared` 成功记录的 `path`、`sha256`、`attempt`（运行号/尝试号）和实际 `namespaceUid`。 |
+| `session`、`agent` | 各给出[独立准入计划](PREVIEW-SESSION-ECI.md)的 `directory`、`planSha256` 和按策略、绑定排列的 `uids`。逐件核对原 `.uid` 回执。 |
+
+供应回执核对原记录中的 `state`（`PREVIEW_DEPLOY_MATERIAL_PROVISIONED`）、`sourceSha`、控制材料源
+`namespace`、`name`、`uid`、`resourceVersion`、原 `binding` 以及独立回读的 `readback`（21 个登记路径到原字节 SHA-256）。
+只保留命令成功标志或映射摘要时，缺逐项依据，不能从待核交付反填。离线核对不证明当前线上状态或认证权限。
+
+命令只输出 `nodeUnique`、`deliveryMatches`、`applicationIndependent`、`deploymentBound` 和 `reason`。
+无法判定的分项为 `null`。缺原件时按部位返回 `*_MISSING` 或 `*_INCOMPLETE`，内容、绑定、审批或 UID 不符时拒绝。
+中断或原件变化后不沿用结果。退出码 0 只表示原分供核对一致，仍返回 `V1_WITHOUT_NAMESPACE_UID` 与
+`deploymentBound: false`。准备 UID 不写回 v1。本命令不要求正式节点项、Pod、运行时或清退记录，不能用于认证、建项或部署放行。
+
 ## 部署核对
 
 受保护 writer 验证自己的 GitHub slot、run、attempt 和私有 Git commit 归档后，按安装 ID、已固定的
@@ -206,6 +238,24 @@ File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材
 分类来自[固定白名单](template-preflight-failure-codes.mjs)。信号中止报告 `ABORTED`，
 执行器等待预检进程超时报告 `TIMEOUT`，其他没有有效诊断的子进程失败报告 `CHILD_EXIT`。
 分类行不含预检进程原始输出、路径、模型响应或凭据。公开结果沿用现有步骤错误码字段。
+
+[#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070) 仅适用于 p3 固定应用
+`510c6e9f731700ef4689ea7ead376f42ce6974b6` 的[首次普通安装](PREVIEW-SESSION-ECI.md#首次-prepare-前的网络探针)。
+pending 通过后，runner 在原提交意图落盘和提交轮次之间，在该模型 Pod 的 runtime 容器内逐解析器
+复核原主机的 A、AAAA 全集。地址记录不含 CNAME 的 TTL，因此在查询两族地址前后均向同一解析器
+查原主机的 CNAME。只接受无别名的答复（空列表或 `ENODATA`）。发现别名、主机不存在或查询失败时，
+在 TLS 握手前按 `PREFLIGHT_NETWORK_DRIFT` 停止。每条地址记录从对应的查询起点计算 TTL，
+最早一条到期前须按原端口逐地址核对 TLS、SNI 和证书。
+解析器无法从 `dnsEgress` 确认为原 IP、缺少任一地址族的有效期（含无负缓存 TTL 的空答复）、
+集合或对端不符、超时、Pod 或策略变化均按 `PREFLIGHT_NETWORK_DRIFT` 停止。DNS 复核不延长策略实证或发布许可。
+
+执行器在清理前核对私有的 `initial-model-egress.receipt.json` 和提交意图。在原 run 和 attempt
+的受保护预览日志中查看 `initial-model-egress` 行，核对安装、版本包、策略、Pod、执行及逐地址证书
+摘要。`unavailable` 表示无法核实回执，保留未知。原包缺少逐地址证书基线。探针在回读后关闭连接，
+固定版 Codex 的 Responses 和 Claude Code、OpenCode、Pi 的 Messages 由 Runtime 自行发出 HTTPS 请求。
+探针无法在发送前回读并约束实际套接字，实际发送由 [#6074](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074) 跟进。复核通过仍报
+`PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED`，保留 `modelConnection=unproven`，不提交模型请求。
+中断后只对账原运行和已受理轮次，不补派、不换包、不用浏览器采样或历史归档补证。
 
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、

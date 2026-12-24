@@ -142,8 +142,22 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 									client,
 								);
 						},
-						measurePreviewTemplatePreflight({ initialDeadline }) {
+						measurePreviewTemplatePreflight({ initialDeadline, initialRelay }) {
 							assert.equal(initialDeadline, end);
+							assert.equal(phase, "pending");
+							assert.equal(initialRelay.pendingAt, end - 1);
+							assert.equal(initialRelay.runId, input.env.GITHUB_RUN_ID);
+							assert.equal(initialRelay.attempt, "1");
+							assert.equal(initialRelay.executorSha, input.env.GITHUB_SHA);
+							assert.equal(
+								initialRelay.configurationSha256,
+								input.initialConfigurationSha256,
+							);
+							assert.equal(
+								initialRelay.networkSha256,
+								evidence.namespace.initialNetwork.networkSha256,
+							);
+							assert.match(initialRelay.targetSha256, /^[a-f0-9]{64}$/);
 							step("measure");
 							return join(work, "archive");
 						},

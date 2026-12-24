@@ -19,13 +19,14 @@ import {
 	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
 import { p3Application, p3Branch, p3PackageStage } from "./preview-p3-sequence.ts";
-import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow } from "./preview-initial-evidence.ts";
+import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow, initialProbeSource } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
 import { inlinePreviewWorkerNetwork, projectPreviewPlacementTokens, projectPreviewRoleConfiguration } from "./preview-render-values.ts";
 import { previewNamespace } from "./preview-slot.ts";
 import { privateBytesSync } from "./private-input.ts";
+import { initialRelayBinding } from "./template-model-egress.ts";
 
 type Kube = (args: string[]) => string;
 type Release = { source: { sha: string; branch: string; previewSlot: string; repository: string }; manifests: unknown };
@@ -64,7 +65,8 @@ function project(value: PreviewConfigurationPackageV1, chart: string, candidate?
 		assert(uidPattern.test(tokens.AGENT_INFRA_CLUSTER_UID) && uidPattern.test(value.namespaceUid!), initialInvalid);
 		const placement = (path: string) => projectPreviewPlacementTokens(read(path), tokens);
 		const capacity = JSON.parse(placement(workerRoot + "session-capacity.json"));
-		validatePreviewCapacity(capacity, JSON.parse(read("environments/p3/template-preflight.json")));
+		const settings = JSON.parse(read("environments/p3/template-preflight.json"));
+		validatePreviewCapacity(capacity, settings);
 		const network = inlinePreviewWorkerNetwork(placement(workerRoot + "worker-network.mjs"), () => capacity);
 		assert(!network.includes("@@IMAGE_"), initialInvalid);
 		const images = candidate && new Map(installedManifestImages(candidate.release.manifests, p3Application)
@@ -121,7 +123,8 @@ function project(value: PreviewConfigurationPackageV1, chart: string, candidate?
 			agent.legacyUnplaced === "reject" && !session.runtimeClassName && !session.retainBothComputes, initialInvalid);
 		if (!candidate || candidate.pending) args.push("--set-json", 'automaticTemplatePublication={"enabled":false}', "--set-json", "publicationAdminIngress=null");
 		const renderedManifest = helm(args);
-		return { renderedManifest, network, capacity, chartSha256, clusterUid: tokens.AGENT_INFRA_CLUSTER_UID,
+		return { renderedManifest, network, capacity, approvedRelayOrigin: settings.approvedRelayOrigin,
+			chartSha256, clusterUid: tokens.AGENT_INFRA_CLUSTER_UID,
 			workerImage: images && registry + "/platform-worker@" + images.get("platform-worker"),
 			apiImage: images && registry + "/platform-api@" + images.get("platform-api") };
 	} finally { rmSync(work, { recursive: true, force: true }); }
@@ -209,10 +212,12 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 		assert(hash(bytes) === env.ACK_P3_DRAFT_SHA256, initialInvalid);
 		const value = parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8")));
 		assert(p3PackageStage(value) === "install" && !Object.hasOwn(value.files, initialEvidenceFile), initialInvalid);
+		const { pull } = initialProbeSource(value);
+		assert(probeImage === pull.probeImage && env.NP_PROBE_PULL_SECRET === pull.probePullSecret, initialInvalid);
 		const projected = project(value, readChart(work, executorSha));
 		const scope = networkScope(value, projected, projected.renderedManifest, kube, probeImage, env.ACK_CLUSTER_ID!, true);
 		const initialNetwork = { applicationSha: p3Application, executorSha, inputsSha256: initialInputsSha256(value),
-			networkSha256: scope.networkSha256, probeImage };
+			networkSha256: scope.networkSha256, ...pull };
 		return { ...scope, initialNetwork, value, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }
@@ -287,6 +292,15 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 			workerConfigurationSha256: derived.workerConfigurationSha256 });
 		assert(readFileSync(manifestPath, "utf8") === renderedManifest, initialInvalid);
 		window.check();
-		return window;
+		// Bind the preflight to the sealed inputs checked against this render.
+		// The measurement process must not choose a replacement from its own DNS.
+		const approval = initialRelayBinding({
+			approvedRelayOrigin: projected.approvedRelayOrigin, modelEgress: projected.capacity.modelEgress,
+			dnsEgress: projected.capacity.dnsEgress, validationContext: {
+				sourceCommit: p3Application, namespace, namespaceUid: value.namespaceUid,
+				clusterUid: projected.clusterUid, installationId: value.installationId,
+			},
+		}, env, configurationSha256, scope.networkSha256, window.deadline);
+		return { ...window, approval };
 	} catch { throw new Error(initialInvalid); }
 }
