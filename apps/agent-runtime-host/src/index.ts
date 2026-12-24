@@ -56,6 +56,7 @@ import {
 	supportsPaseoSessionBrowser,
 	supportsProtectedOpenCodeMcpTransport,
 	supportsProtectedPiMcpTransport,
+	verifyCodexContainerBoundaryAdmissionV1,
 	verifyCodexPilotInstallation,
 } from "@agent-infra/agent-runtime";
 import type {
@@ -496,6 +497,38 @@ export function startRuntimeHost(options: StartOptions) {
 	return server;
 }
 
+/**
+ * Native Claude Code, Pi and OpenCode template preflight Pods carry the same
+ * Worker-issued container-boundary scope proof as native Codex. Only the p3
+ * entry checks it, with the existing verifier, as its identity proof.
+ */
+function verifiesNativeP3ContainerBoundary(
+	environment: NodeJS.ProcessEnv,
+	binding: string,
+	paseoSdk: boolean,
+	serviceToken: string,
+) {
+	if (
+		paseoSdk ||
+		binding === "codex" ||
+		environment.AGENT_INFRA_RUNTIME_ISOLATION_MODE !== "container-boundary" ||
+		environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ENABLED !== "worker-v1"
+	)
+		return false;
+	try {
+		verifyCodexContainerBoundaryAdmissionV1({
+			agentId: environment.AGENT_INFRA_RUNTIME_AGENT_ID ?? "",
+			scope: environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE ?? "",
+			attestation:
+				environment.AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION ?? "",
+			serviceToken,
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export async function assembleRuntimeHost(
 	environment: NodeJS.ProcessEnv,
 	filesystem?: RuntimeLegacyMigrationFilesystem,
@@ -694,7 +727,13 @@ export async function assembleRuntimeHost(
 			).test(environment.AGENT_INFRA_RUNTIME_AGENT_ID ?? "") ||
 			(sessionScope === undefined &&
 				codexIsolationMode !== "container-boundary" &&
-				codexIsolationMode !== "session-executor"))
+				codexIsolationMode !== "session-executor" &&
+				!verifiesNativeP3ContainerBoundary(
+					environment,
+					binding,
+					paseoSdk,
+					serviceToken,
+				)))
 	)
 		runtimeConfigurationInvalid();
 	const p3PreflightV1 = p3PreflightStartup

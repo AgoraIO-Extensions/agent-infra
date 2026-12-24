@@ -1,10 +1,9 @@
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeRuntimeDriver } from "@agent-infra/agent-runtime";
 import { afterEach, expect, it, vi } from "vitest";
-import { sessionScopeAttestationV1 } from "../../platform-worker/src/container-boundary-attestation.js";
 
 /**
  * #6074: the dedicated p3 preflight entry assembles through the real
@@ -20,8 +19,12 @@ vi.mock("./process-protection.js", () => ({
 vi.mock("@agent-infra/agent-runtime", async (importOriginal) => {
 	const actual =
 		await importOriginal<typeof import("@agent-infra/agent-runtime")>();
+	class MockCodexRuntimeDriver extends actual.CodexRuntimeDriver {}
+	Object.defineProperty(MockCodexRuntimeDriver, "open", { value: mocks.open });
 	return {
 		...actual,
+		CodexRuntimeDriver: MockCodexRuntimeDriver,
+		verifyCodexPilotInstallation: vi.fn(),
 		openPaseoRuntime: mocks.open,
 		openOpenCodeRuntime: mocks.open,
 		openPiRuntime: mocks.open,
@@ -30,6 +33,10 @@ vi.mock("@agent-infra/agent-runtime", async (importOriginal) => {
 });
 const { assembleRuntimeHost } = await import("./index.js");
 const { createRuntimeHostApp, p3PreflightPathsV1 } = await import("./app.js");
+const { renderTemplatePreflightPod } = await import(
+	new URL("../../../deploy/ack/template-model-preflight.mjs", import.meta.url)
+		.href
+);
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -38,61 +45,104 @@ afterEach(async () => {
 		await rm(directory, { recursive: true, force: true });
 });
 
-const templates = [
-	["codex", "codex", "openai-responses-v1"],
-	["claude", "claude", "anthropic-messages-v1"],
-	["opencode", "acp", "anthropic-messages-v1"],
-	["pi", "pi", "anthropic-messages-v1"],
+/** The eight p3 rows: four templates, each native and Paseo SDK. */
+const rows = [
+	["codex", "codex", "openai-responses-v1", undefined],
+	["codex", "codex", "openai-responses-v1", "paseo-sdk-pod"],
+	["claude", "claude", "anthropic-messages-v1", undefined],
+	["claude", "claude", "anthropic-messages-v1", "paseo-sdk-pod"],
+	["opencode", "acp", "anthropic-messages-v1", undefined],
+	["opencode", "acp", "anthropic-messages-v1", "paseo-sdk-pod"],
+	["pi", "pi", "anthropic-messages-v1", undefined],
+	["pi", "pi", "anthropic-messages-v1", "paseo-sdk-pod"],
 ] as const;
 
-async function p3Environment(
+/**
+ * Environment of the actual rendered template preflight runtime container
+ * for a p3 job. Secret references resolve to the synthetic values the
+ * renderer itself derived; no other field is added or changed.
+ */
+async function renderedEnvironment(
 	templateId: string,
 	driver: string,
 	protocol: string,
+	transport: string | undefined,
 ) {
 	const directory = await mkdtemp(join(tmpdir(), "p3-preflight-assembly-"));
 	directories.push(directory);
 	mocks.open.mockImplementation(async () =>
 		FakeRuntimeDriver.open(join(directory, "fake-driver.json")),
 	);
-	const serviceToken = `synthetic-${templateId}-service`;
-	const agentId = `template-validation-agent-${templateId}-0123abcd`;
-	const scope = `${agentId}:sandbox-preflight-0123abcd`;
-	const values: NodeJS.ProcessEnv = {
-		AGENT_INFRA_RUNTIME_DRIVER: driver,
-		AGENT_INFRA_RUNTIME_TRANSPORT: "paseo-sdk-pod",
-		AGENT_INFRA_RUNTIME_DATA_DIR: directory,
-		AGENT_INFRA_RUNTIME_AGENT_ID: agentId,
-		AGENT_INFRA_RUNTIME_WORKER_ID: "ack-template-validator",
-		AGENT_INFRA_RUNTIME_GRANT_ISSUER: "ack-template-validation",
-		AGENT_INFRA_RUNTIME_GRANT_KEY_ID: "ack-validation-v1",
-		AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY: generateKeyPairSync("ed25519")
+	const serviceToken = `synthetic-${templateId}-${randomBytes(8).toString("hex")}`;
+	const imageDigest = `sha256:${"a".repeat(64)}`;
+	const job = {
+		schemaVersion: 1,
+		scope: "isolated-template-real-model",
+		templateId,
+		driver,
+		protocol,
+		...(transport ? { transport } : {}),
+		namespace: "agent-infra-preview-p3",
+		kubeconfig: "/fixture/kubeconfig",
+		worktree: "/fixture/source",
+		outputDirectory: "/fixture/output",
+		grantPrivateKeyFile: "/fixture/signing",
+		runtimeServiceTokenFile: "/fixture/service",
+		relayKeyFile: "/fixture/relay",
+		operatorApprovalRef: "fixture",
+		imageDigest,
+		imageReference: `ghcr.io/agoraio-extensions/agent-infra/agent-runtime@${imageDigest}`,
+		sourceCommit: "a".repeat(40),
+		modelId: "synthetic-model",
+		modelOptionId: "primary",
+		reasoningLevel: "high",
+		configurationRevision: "r1",
+		runtimeConfigVersion: "p3-preflight-fixture",
+		approvedRelayOrigin: "https://models.example.test",
+		expectedResourceLimits: { cpu: "1", memory: "2Gi" },
+		resourceProfileRef: "sdk",
+		placement: { nodeSelector: { type: "virtual-kubelet" } },
+		storageClassName: "disk",
+		storageSize: "20Gi",
+		modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
+		dnsEgress: [{ ip: "192.0.2.2" }],
+	};
+	const modelConfig = JSON.stringify({
+		schemaVersion: 4,
+		configVersion: "p3-preflight-fixture",
+		defaultModelOptionId: "primary",
+		defaultReasoningLevel: "high",
+		modelOptions: [
+			{
+				modelOptionId: "primary",
+				protocol,
+				authentication: "bearer",
+				endpoint: "https://models.example.test",
+				model: "synthetic-model",
+				reasoningLevels: ["high"],
+			},
+		],
+	});
+	const { pod, attestation } = renderTemplatePreflightPod({
+		job,
+		owner: "0123abcd",
+		publicKey: generateKeyPairSync("ed25519")
 			.publicKey.export({ type: "spki", format: "pem" })
 			.toString(),
-		AGENT_INFRA_RUNTIME_SERVICE_TOKEN: serviceToken,
-		AGENT_INFRA_RUNTIME_SESSION_SCOPE: scope,
-		AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: sessionScopeAttestationV1(
-			serviceToken,
-			scope,
-		),
-		AGENT_INFRA_RUNTIME_MODEL_CONFIG: JSON.stringify({
-			schemaVersion: 4,
-			configVersion: "p3-preflight-fixture",
-			defaultModelOptionId: "primary",
-			defaultReasoningLevel: "high",
-			modelOptions: [
-				{
-					modelOptionId: "primary",
-					protocol,
-					authentication: "bearer",
-					endpoint: "https://models.example.test",
-					model: "synthetic-model",
-					reasoningLevels: ["high"],
-				},
-			],
-		}),
-	};
-	return values;
+		modelConfig,
+		serviceToken,
+	});
+	const env: NodeJS.ProcessEnv = {};
+	for (const { name, value, valueFrom } of pod.spec.containers[0].env) {
+		if (value !== undefined) env[name] = value;
+		else if (valueFrom?.secretKeyRef?.key === "service-token")
+			env[name] = serviceToken;
+		else if (valueFrom?.secretKeyRef?.key === "attestation")
+			env[name] = attestation;
+		else throw new Error("Unexpected preflight Pod input");
+	}
+	env.AGENT_INFRA_RUNTIME_DATA_DIR = directory;
+	return env;
 }
 
 const startup = (templateId: string) => ({
@@ -102,10 +152,16 @@ const startup = (templateId: string) => ({
 	measureId: "measure-1",
 });
 
-it.each(templates)(
-	"assembles the p3 entry for the %s template preflight identity",
-	async (templateId, driver, protocol) => {
-		const values = await p3Environment(templateId, driver, protocol);
+it.each(rows)(
+	"assembles the p3 entry from the rendered %s (%s, %s) preflight Pod, transport %s",
+	async (templateId, driver, protocol, transport) => {
+		const values = await renderedEnvironment(
+			templateId,
+			driver,
+			protocol,
+			transport,
+		);
+		expect(values.AGENT_INFRA_RUNTIME_TEMPLATE_VALIDATION_POD).toBeUndefined();
 		const runtime = await assembleRuntimeHost(values, undefined, {
 			p3PreflightStartup: startup(templateId),
 		});
@@ -144,30 +200,64 @@ it.each([
 	["an ordinary issuer", { AGENT_INFRA_RUNTIME_GRANT_ISSUER: "platform" }],
 	["an ordinary key", { AGENT_INFRA_RUNTIME_GRANT_KEY_ID: "synthetic-key" }],
 	[
-		"no attested Session scope",
-		{
-			AGENT_INFRA_RUNTIME_SESSION_SCOPE: undefined,
-			AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: undefined,
-		},
+		"a forged scope proof",
+		{ AGENT_INFRA_RUNTIME_SESSION_SCOPE_ATTESTATION: "A".repeat(43) },
 	],
-])("refuses the p3 entry with %s", async (_name, patch) => {
+])("refuses the SDK p3 entry with %s", async (_name, patch) => {
 	const values = {
-		...(await p3Environment("codex", "codex", "openai-responses-v1")),
+		...(await renderedEnvironment(
+			"claude",
+			"claude",
+			"anthropic-messages-v1",
+			"paseo-sdk-pod",
+		)),
 		...patch,
 	};
 	await expect(
 		assembleRuntimeHost(values, undefined, {
-			p3PreflightStartup: startup("codex"),
+			p3PreflightStartup: startup("claude"),
+		}),
+	).rejects.toThrow();
+	expect(mocks.open).not.toHaveBeenCalled();
+});
+
+it.each([
+	[
+		"a forged container-boundary proof",
+		{ AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_ATTESTATION: "A".repeat(43) },
+	],
+	["no container boundary", { AGENT_INFRA_RUNTIME_ISOLATION_MODE: undefined }],
+	[
+		"a scope for another Agent",
+		{
+			AGENT_INFRA_RUNTIME_CONTAINER_BOUNDARY_SCOPE:
+				"template-validation-agent-pi-0123abcd:x",
+		},
+	],
+])("refuses the native p3 entry with %s", async (_name, patch) => {
+	const values = {
+		...(await renderedEnvironment(
+			"pi",
+			"pi",
+			"anthropic-messages-v1",
+			undefined,
+		)),
+		...patch,
+	};
+	await expect(
+		assembleRuntimeHost(values, undefined, {
+			p3PreflightStartup: startup("pi"),
 		}),
 	).rejects.toThrow();
 	expect(mocks.open).not.toHaveBeenCalled();
 });
 
 it("refuses a startup template that differs from the Driver", async () => {
-	const values = await p3Environment(
+	const values = await renderedEnvironment(
 		"claude",
 		"claude",
 		"anthropic-messages-v1",
+		undefined,
 	);
 	await expect(
 		assembleRuntimeHost(values, undefined, {
@@ -176,11 +266,12 @@ it("refuses a startup template that differs from the Driver", async () => {
 	).rejects.toThrow("RUNTIME_CONFIGURATION_INVALID");
 });
 
-it("keeps the same identity on the ordinary path without the p3 entry", async () => {
-	const values = await p3Environment(
+it("keeps the rendered Pod on its ordinary path without the p3 entry", async () => {
+	const values = await renderedEnvironment(
 		"claude",
 		"claude",
 		"anthropic-messages-v1",
+		"paseo-sdk-pod",
 	);
 	const runtime = await assembleRuntimeHost(values);
 	try {
