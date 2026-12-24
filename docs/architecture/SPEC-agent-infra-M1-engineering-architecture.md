@@ -2121,6 +2121,105 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 模板目录就绪不证明这些门禁或真实业务已通过。本契约不延长候选 TTL，不新增定时器、
 服务、后台执行身份或权限。平台团队仍通过原正式预检和配置发布路径维护验证结论。
 
+##### p3 首装预检的模型 HTTPS 目的核验
+
+仅限 [#5810](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810) 本次 p3 首装四个标准模板的真实模型预检。
+以下契约待执行器与 Runtime 共同实现。原应用 `510c6e9f` 的两处发送入口不能证明实际连接受约束，
+保留 [#6070 的拒绝](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070#issuecomment-8019114034)
+`PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED`。不变更[现行许可](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045)
+和应用，不影响普通会话、其他环境、后续候选、浏览器采样或下文的生产测量规则。
+
+###### 批准与受保护交接
+
+1. **原发布组唯一确认目的。** 锁包前根据另行核准的同放置取证，确认原安装、与模型目录一致的
+   `approvedRelayOrigin`（精确 HTTPS 主机与端口）、实际解析器、完整别名链与分族地址集、
+   逐地址证书指纹及信任要求。预检专用 V1 原件保留各查询起点、TTL、核验时间、适用范围与期限。
+   原发布组保管原件，在原审批记录中确认原件字节的 SHA-256、适用安装和期限，保留撤回记录。
+   过期回答只作历史，获准目的不因此变更。派单许可、`operatorApprovalRef`、应用观测或验证回执均不能代替批准。
+2. **原件与预期摘要分路交付。** 原安装者据此把批准引用和预期摘要固定在本槽[版本包](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)
+   的 `template-preflight.json`。按[工作流 §10.5](SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)，
+   `preview-inputs` 从 `p3-input-source` 将配置版本、整包摘要与 run/attempt 绑定到 `p3-deploy-input`。
+   原材料供应方按同安装的 `deploy-materials.json` 经[独立材料源](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md#部署核对)
+   `p3-deploy-material-source` 只向受保护的 `preview` writer 提供原件。writer 核回归档、材料版本、
+   来源 UID 与 resourceVersion，复算原件摘要，逐项核对原审批记录、锁定的批准引用与预期摘要、
+   同包 `session-capacity.json` 的 `dnsEgress`、`modelEgress` 和正式策略实证。
+   两路供应只证明交付。未能独立核回原组确认即停，不接受自附摘要、改包、换件或把原件挂入业务 Pod。
+3. **必验条件独立于载体。** 原发布组只接受已核实支持本契约的执行器与 App 组合。执行器从受保护
+   派单、原安装及前驱、`p3Stage=install` 与首装实况确定必验，固定本次 runner 和受审 App 渲染的
+   专用 Host 启动入口。该入口只接受预检 V1 提交。执行器交付 Turn 和 Key 前按[实际 Pod 布局](#预检-pod-布局回读)
+   核回启动命令、镜像、预检公钥与实例。Host 从该启动绑定构造仅能受限发送的 Driver，拒绝裸 V4。
+   整件或标记被删、旧消费者、任一跳无法确认版本或绑定，均在交付或写出前拒绝，不能退到普通路径。
+   调用方、环境开关、测试标记或应用自报不能选路。
+4. **执行器按产生时点绑定。** [#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070)
+   在 `preview-helm-write.ts` 的 pending 渲染核验通过后，记录通过时间，关联批准引用与摘要、派单和许可、
+   workflow run/attempt、执行器与 App 各自的完整 SHA、包版本与摘要、集群与业务 namespace UID、
+   安装 ID、放置、准入、网络与策略摘要及各自期限。`preview-template-preflight.ts` 逐款绑定测量尝试、
+   模板、镜像 Digest、Driver、transport、协议和配置修订，经受保护 job 交
+   `template-model-preflight.mjs`，待 Ready 核回实际 Pod UID、容器实例及策略 UID 与规则摘要。
+   `template-model-preflight-runner.mts` 生成提交后，绑定原主体、Agent、Conversation、代次、Turn、
+   Execution、`operation.id`、`deliveryFence`、`executionDeliveryFence`、选择、Key 绑定、
+   `authorizationRecordId`、`grantId` 与 `requestDigest`，持久记录 `submit-intent.json`。
+   每跳与父进程锁定的原输入核对，拒绝替换、串次和重放。不得预填后续模型操作、连接或结果。
+5. **执行器向 Host 交付约束。** 提交前，执行器在该 Pod 按下文核验出口、解析和逐地址 TLS，
+   将这一轮观测与批准基线分列。沿原服务认证和指向该 Pod 的端口转发，以预检专用严格 V1 外层传递
+   原样的 [V4 提交](../../packages/contracts/src/runtime/host-v4.ts)和独立约束。仅受审执行器使用本次
+   预检临时 Ed25519 私钥，对专用用途、版本、接收实例、上述绑定、基线和观测作独立签名。
+   Host 只用经受保护渲染注入并回读的对应公钥验签，核同一提交，照常验 Grant 与私有 Key 绑定。
+   服务令牌只认证调用方。签名只证明交接来源和完整性，与 [Grant](#93-服务端授权上下文) 不互认。
+   按[§6.4](#64-contract-schema-authority)版本化，缺项、重复、未知版本或用途不符即拒绝。
+   不扩展[模型配置 V4](../../packages/contracts/src/runtime/configuration-v4.ts)、
+   Submit、Grant 或私有 Key 字段。沿用[§10.7](#107-标准模板模型配置)的选择、付费主体和凭据隔离。
+   签名私钥不进 Pod，约束不含凭据，不交给原生客户端、模型或工作区。
+
+###### 实际写出前的顺序
+
+[#6074](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074) 由 Host 在受保护进程内将已验约束随原执行
+交给两处实际写出点。Codex 的原 Driver 与 Paseo SDK 走 [Responses](../../packages/agent-runtime/src/codex-model-transport.ts)，
+Claude Code、Pi、OpenCode 的两种装配走 [Messages](../../packages/agent-runtime/src/messages-model-transport.ts)。
+保留[原 Turn](#108-codex-原生模型传输边界)和[原 Query](#1010-claude-原生模型传输边界)的准入。
+回环受理、独立握手和不暴露实际连接的 `fetch` 均不能放行模型请求。
+
+1. Host 持久受理原提交后，Driver 在原 Execution 下持久记录每次模型请求的意图，将实际
+   `operationRef`、`attemptRef` 与同次约束绑定。核当前授权、原模型选择、协议路径、HTTPS 主机和端口。
+   执行器须核正式策略实证适用且 `observedAt ≤ now < expiresAt`，证明该 Pod 的 DNS 与模型出口
+   按原规则精确生效，覆盖实际放置、地址族、叠加放行与地址转换。
+   NetworkPolicy 对象或其他 Pod 的探测不能单独证明该连接受限。
+2. 发送方核验 pending 后同 Pod、同网络空间内每个原解析器对原主机的完整 A、AAAA 和全部别名链。
+   各解析器的分族地址集须一致，解析器身份、各自的链和地址集须与批准基线相符，地址顺序可变。
+   有可靠无记录依据和有效否定 TTL 才能判空族，全集不得为空。缺族、失败、超时、截断未解、
+   别名或时效不可证均拒绝。每轮取各次查询起点加对应 TTL 的最早截止，包含每跳 CNAME、
+   每条地址和有据否定。所有回答须有共同有效窗，精确放行、逐地址 TLS 核验和写出均须在窗内。
+   过期回答不得续用，仅可在用址前原位完整重核同一目的，不延长策略实证、许可或操作期限。
+3. 逐地址以原主机作 SNI，核实际对端、信任链、有效期、主机名和该地址的批准证书指纹。
+   实际请求只直连已核集合内的精确地址和端口，在**将写入的同一 socket** 上核对端地址、族、端口、
+   出口约束、TLS、SNI 和对应证书。HTTP Host 保持原主机和端口。禁止隐式重解析、代理、换址及早期业务数据。
+   重连或复用前须从头核验并绑定实际 socket，做不到即禁用。
+4. 首次 HTTP 写入及后续每次写入前，写出点重验同一请求、socket、当前授权与撤回状态。
+   执行器从原受保护来源复核批准、策略、许可与撤回，沿同一 V1 通道向 Host 交付签名核验结果，
+   追加绑定此时已有的模型操作、尝试和本次核验请求，不能跨写入复用。
+   静态签名不能证明尚未撤回。等待后重验，失联或不能证明持续有效至写出即停。
+   以批准、DNS、证书、策略实证、许可、授权和操作期限中最早者为界，恰到即停。缺证、漂移、撤回、取消或
+   超时即阻断，未核验目的不得收到认证头或正文。重定向即失败，不跟随。已写出或受理而结果不明，
+   保留原号和已知效果，只沿原操作对账，不重发、不补派。
+
+###### 回读与验证
+
+- Host/Driver 按[原模型事实](HLD-agent-runtime-M1.md#85-实际模型工具事实与必要审计)在受保护 journal
+  关联意图、核验时刻与截止、实际连接、写出计数和结果。执行器在清理前从同一实例取回脱敏记录，
+  按 run/attempt、安装与策略、模板与测量尝试、原提交、模型操作及尝试逐项核回终态，
+  在本槽受保护预览日志留存关联与判定。原发布组保管现场原件，逐款对账。公开回执只给不透明引用、
+  阶段、计数和脱敏结论，不含凭据、内部主机或地址、证书、原始响应或正文。缺证不能倒推成功或零写入。
+- 隔离联验逐款覆盖原生和 SDK 的真实装配。合法多地址换序、旧回答过期后原位重核通过，须能在受控端
+  收到原请求并核回结果。反例包括删整件、替换、串次、旧端、解析器漂移、地址增减或换族、否定失据、
+  CNAME 先于地址到期（如同起点分别为 30 秒和 300 秒，第 30 秒即拒绝旧结果）或改指但地址未变、
+  出口未证、证书或对端不符、跨截止、撤回、重连或复用失证及跳转。
+  在实际写出点和隔离接收端按尝试、连接、目的分别计认证头和正文的写入次数与字节数。
+  未核验目的各为零。已核首跳如实计数，拒绝的下一跳为零。中途失效保留已写计数，后续新增为零。
+  另验未知不重放、未启用路径不变。
+- 当前[独立材料清单](../../deploy/ack/preview-deploy-materials.ts)未接纳此专用原件，V4 也无上述交接。
+  未能在原权限内核实原件、同放置逐地址基线、实际出口或直至写入的撤回状态时，在对应边界拒绝，
+  交回原发布组，不增权。两端程序联验、候选重新核准及四款真实现场分别待证，拒绝或事后观察不能代替成功路径。
+
 ##### 受保护生产预检的测量提交与恢复
 
 受保护生产 Apply 补测沿用现有持久 `preflight-results`、真实模型验证与容量采用流程，按至少一次执行：
