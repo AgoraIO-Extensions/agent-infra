@@ -103,6 +103,8 @@ export function validationScope({
 			!impact.tests.every((file) => /^tests\/[\w.-]+\.test\.mjs$/.test(file))
 		)
 			return complete(paths, "invalid classifier result");
+		// Keep the classifier's diagnostics in CI. Only local preflight narrows checks.
+		if (event === "pull_request") return complete(paths, "pull request");
 		return { files: paths, gates, impact, docsOnly };
 	} catch {
 		return complete(paths, `impact classifier ${stage} failed`);
@@ -124,7 +126,10 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
 	const summary = fullReason
 		? `Running full validation — ${fullReason}.`
 		: `Affected checks: source=${impact.source}, web=${impact.web}, runtime=${impact.runtime}, workload=${impact.workload}, markdown=${impact.markdown}, delivery tests=${impact.tests.length}.`;
-	if (fullReason && !["main push", "global input"].includes(fullReason))
+	if (
+		fullReason &&
+		!["pull request", "main push", "global input"].includes(fullReason)
+	)
 		console.log(
 			`::warning::Unable to classify changed paths; running full validation (${fullReason}).`,
 		);

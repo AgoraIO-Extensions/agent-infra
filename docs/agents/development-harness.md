@@ -29,8 +29,9 @@ node scripts/dev-preflight.mjs plan
 ```
 
 按 receipt 的 `required` 执行检查，记录 `sourceSha` 和 `skipped` 中每项的 reason。
-跳过的项目不能作为通过证据。`impact` 是[本地和 CI 共用的判定结果](../../scripts/validation-scope.mjs)，
-`gates` 列出 PR 仍需满足的门禁和评审要求。全量验证时，`fullReason` 给出原因，范围见[工作流 §2.1](../architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)。
+跳过的项目不能作为通过证据。`impact` 是[共享判定入口](../../scripts/validation-scope.mjs)给出的本地影响范围，
+`fullReason` 说明采用完整本地计划的原因，`gates` 列出 PR 仍需满足的门禁和评审要求。
+CI 的全量验证范围见[工作流 §2.1](../architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)。
 
 - 只改[受检文档](../../scripts/markdown-files.mjs)时，本地仅要求空白检查、Markdown lint 和链接检查，`skipped` 为空。
   随运行时镜像安装的 Skill 文件还须验证镜像。
@@ -53,7 +54,7 @@ npx --yes --package=markdown-link-check@3.15.0 -c \
 其余检查按 receipt 使用仓库的 `pnpm` 脚本和 [CI 的工作流检查命令](../../.github/workflows/ci.yml)。
 
 `pnpm docker:build` 用于本地排查镜像问题。纯文档 receipt 省略该命令，其他 receipt 把它列为跳过项。
-受影响的部署镜像由 CI heavy validation 在当前 PR head 构建，PR Gate 核对其结果。
+CI heavy validation 在当前 PR head 构建全部部署镜像，PR Gate 通过 CI 汇总结果核对。
 
 本机 Node 主版本与 `.node-version` 不一致时，receipt 多一个 `node` 字段（期望与实际版本、切换方式），stderr 同时提示。
 CI 用 `.node-version` 的版本；带 `node` 字段时的本机检查结果不能记为通过，按 `node.fix` 切换版本再重跑，例如用 nvm 时：

@@ -29,7 +29,7 @@ function assertImagesBuiltInCi(plan) {
 	);
 	assert.match(
 		entry?.reason ?? "",
-		/CI heavy validation builds the affected deployment images on the PR head/,
+		/CI heavy validation builds all deployment images on the PR head/,
 	);
 }
 
@@ -253,7 +253,7 @@ test("validation plan keeps Markdown checks for mixed changes", () => {
 	assertImagesBuiltInCi(plan);
 });
 
-test("deployment Markdown uses documentation checks without image builds", () => {
+test("deployment Markdown uses documentation checks without local image builds", () => {
 	const plan = validationPlan(
 		[
 			"deploy/ack/ACK-REDEPLOY-WORKFLOW.md",

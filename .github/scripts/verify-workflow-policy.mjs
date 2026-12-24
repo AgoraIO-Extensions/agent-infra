@@ -970,7 +970,7 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
   if (ci?.jobs?.ci?.if !== "${{ always() && !cancelled() }}")
     errors.push("CI aggregate must always run to report waivers and failed lanes");
   const aggregateConditions = {
-    "Require CI lanes": `\${{ (${CI_NOT_WAIVED}) && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && (needs.repository-meta.result != 'success' || (needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}`,
+    "Require CI lanes": `\${{ (${CI_NOT_WAIVED}) && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || needs.repository-meta.result != 'success' || needs.web-tests.result != 'success' || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success') }}`,
     "Report completed CI lanes": `\${{ ${CI_NOT_WAIVED} }}`,
     "Report CI waiver": "${{ needs.ci-exemption.result == 'success' && needs.ci-exemption.outputs.skip == 'true' }}",
   };
@@ -1136,7 +1136,10 @@ export function validateWorkflowDocuments(workflows, deployRunnerDockerfile = re
       !sameObject(summary?.permissions, {contents: "read", issues: "read", "pull-requests": "read"}) ||
       summary?.steps[0]?.with?.ref !== "${{ github.event.repository.default_branch }}" ||
       !summary?.steps?.some((step) => step.env?.CI_RESULT === "${{ needs.ci.result }}" &&
-        step.run?.includes("env.CI_RESULT !== 'success'")) ||
+        step.env.WORKLOAD_RESULT === "${{ needs.workload-kind.result }}" &&
+        step.env.WAIVED === "${{ needs.ci-exemption.outputs.skip }}" &&
+        step.run?.includes("const expected = env.WAIVED === 'true' ? 'skipped' : 'success';") &&
+        step.run.includes("env.CI_RESULT !== 'success'") && step.run.includes("env.WORKLOAD_RESULT !== expected")) ||
       !daily?.on?.schedule || !daily?.on?.workflow_dispatch ||
       daily?.jobs?.gate?.permissions || !sameObject(daily?.permissions, {contents: "read"}) ||
       !daily?.jobs?.gate?.steps?.some(step => step.run?.includes('git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"')) ||
