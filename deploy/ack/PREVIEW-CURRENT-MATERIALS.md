@@ -30,7 +30,27 @@
 缺少上述独立依据、原件不全或格式不明时停止，不猜测旧格式。索引、原安装描述、配置包和原交付限原安装者 inbox。
 所有原件限该用户主目录内的规范绝对路径、0700 父目录和单链接 0600 文件，不接受路径或文件身份复用。
 两套原审批须逐件匹配各自的计划、策略与绑定回执。用原计划中的配置源 UID 与包绑定的组合摘要关联同一次安装。
-业务空间 UID 来自原准备记录，只与两套准入及批准值核对，不回填到配置包或 v1 绑定。
+
+## 首包的安装标记与两份绑定
+
+按[本次批准的样本范围](https://github.com/AgoraIO-Extensions/agent-infra/issues/6069#issuecomment-8021707870)，
+[首包](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-7995040471)在业务空间创建前已投递。
+[组包程序](https://github.com/AgoraIO-Extensions/agent-infra/blob/510c6e9f731700ef4689ea7ead376f42ce6974b6/deploy/ack/preview-configuration-package.ts#L279-L319)
+将原安装标记的字节编码到 `files[".secrets/p3/material/installation.json"]`。本次[核对](preview-current-materials.ts#L224-L234)要求标记恰有四个字段。
+其中 `schemaVersion` 为 `1`，`environment` 为 `p3`，`namespace` 为该槽的 `agent-infra-preview-p3`，
+`installationId` 来自原安装标记，须与包顶层和材料声明一致。
+
+- [原供应 v1](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-7943382500) 的
+  [材料绑定（`572a9a97`）](https://github.com/AgoraIO-Extensions/agent-infra/blob/572a9a97fa574260644f4823cddfff6914336da3/deploy/ack/preview-deploy-materials.ts#L124-L127)
+  仅在 `deploy-materials.json` 已声明业务 `namespaceUid` 时将其写入 `data["binding.json"]`。
+- [首包配置绑定（`510c6e9f`）](https://github.com/AgoraIO-Extensions/agent-infra/blob/510c6e9f731700ef4689ea7ead376f42ce6974b6/deploy/ack/preview-configuration-package.ts#L229-L240)
+  仅在包顶层已有 `namespaceUid` 时将其写入 `data["configuration-binding.json"]`。本次两份绑定都没有业务 UID，也都不生成 `createdAt`。
+
+两件 Secret 各自的 `metadata.uid`、`metadata.resourceVersion` 和 `metadata.creationTimestamp` 属于对象元数据。
+[首次生成安装材料](installation-material.ts#L79-L85)可写入 `createdAt`，[按已有空间补建安装标记](preview-installation.ts#L292-L320)也可写入该字段。
+这两种生成规则[不适用于本次首包](https://github.com/AgoraIO-Extensions/agent-infra/issues/6069#issuecomment-8021805690)。
+[准备回执](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-8000357169)中的业务 UID 只与两套准入及批准值核对，
+不回填首包、安装标记或 v1 绑定。即使在原配置各处补入同一业务 UID，也须在读取控制源前拒绝。
 
 ## 读取顺序和判定
 

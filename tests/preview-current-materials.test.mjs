@@ -380,6 +380,7 @@ function fixture(change = {}) {
 		slot: "p3",
 		namespace,
 		installationId,
+		...(spec.namespaceUid ? { namespaceUid: spec.namespaceUid } : {}),
 		version: spec.version,
 		clusterUid,
 		configSha256: change.profile
@@ -418,8 +419,15 @@ function fixture(change = {}) {
 			return result ?? bytes(secret);
 		},
 	};
+	// Count even an attempted write or fallback that the checker catches.
+	const reader = new Proxy(Object.freeze(io), {
+		get(target, key) {
+			if (!Object.hasOwn(target, key)) unexpected++;
+			return Reflect.get(target, key);
+		},
+	});
 	const result = checkCurrentP3Materials(
-		io,
+		reader,
 		indexPath,
 		change.pin ?? approved,
 		controller.signal,
@@ -427,7 +435,7 @@ function fixture(change = {}) {
 	return { result, gets, originals, unexpected };
 }
 
-function scenario(title, change, expected, amount = 0) {
+function scenario(title, change, expected, amount = 0, originalCount = null) {
 	test(title, () => {
 		const { result, gets, originals, unexpected } = fixture(change);
 		const passed = expected === "CURRENT_ONLY";
@@ -449,7 +457,7 @@ function scenario(title, change, expected, amount = 0) {
 			originals,
 			[...originalOrder, ...originalOrder, ...originalOrder].slice(
 				0,
-				originals.length,
+				originalCount ?? originals.length,
 			),
 		);
 		if (passed) assert.equal(originals.length, originalOrder.length * 3);
@@ -537,6 +545,46 @@ scenario(
 	"APPROVAL_CHANGED",
 );
 scenario("aborted before reading inputs", { cancel: true }, "INTERRUPTED");
+
+// Recompute the package and plan digests before invoking the checker. All
+// three refusals must stop after the index, descriptor and original package.
+scenario(
+	"first package rejects pkg.namespaceUid even when every UID agrees",
+	{
+		package({ identity, spec }) {
+			identity.namespaceUid = id(5);
+			spec.namespaceUid = id(5);
+		},
+		configuration(pkg) {
+			pkg.namespaceUid = id(5);
+		},
+	},
+	"CONFIGURATION_MISMATCH",
+	0,
+	3,
+);
+scenario(
+	"first package rejects installation.json namespaceUid alone",
+	{
+		package({ identity }) {
+			identity.namespaceUid = id(5);
+		},
+	},
+	"CONFIGURATION_INVALID",
+	0,
+	3,
+);
+scenario(
+	"first package rejects installation.json createdAt from material generation",
+	{
+		package({ identity }) {
+			identity.createdAt = "2026-12-17T08:35:10.012Z";
+		},
+	},
+	"INSTALLATION_MISMATCH",
+	0,
+	3,
+);
 
 // Mutate the approved originals (including their independent pins). Detect
 // cross-record inconsistencies even when each individual hash still matches.
