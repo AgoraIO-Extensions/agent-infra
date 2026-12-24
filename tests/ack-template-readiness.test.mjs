@@ -2561,6 +2561,10 @@ for (const scenario of [
 	"ready-p3-intent-reentry",
 	"ready-named-stdio",
 	"ready-named-companion",
+	"ready-named-claude-stdio",
+	"ready-named-stdio-forward-lost",
+	"ready-named-companion-forward-lost",
+	"ready-named-checkpoint-only",
 	"ready-p3-forward-lost",
 	"ready-p3-before-submit",
 	"ready-p3-egress",
@@ -2599,13 +2603,15 @@ for (const scenario of [
 		const relayKey = join(directory, "relay-key");
 		let output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
-		const forwardLost = scenario === "ready-p3-forward-lost";
+		const forwardLost = scenario.endsWith("-forward-lost");
 		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
 		const wrongAttempt = scenario === "ready-terminal-p3-wrong-attempt";
 		const selector = scenario === "ready-p3-egress-selector";
 		const nativeInitial = scenario === "ready-p3-native-egress";
-		const namedStdio = scenario === "ready-named-stdio";
-		const named = namedStdio || scenario === "ready-named-companion";
+		const named = scenario.startsWith("ready-named-");
+		const namedCheckpoint = scenario === "ready-named-checkpoint-only";
+		const namedStdio = named && !scenario.includes("companion");
+		const claudeStdio = scenario === "ready-named-claude-stdio";
 		const egress = scenario === "ready-p3-egress" || selector || nativeInitial;
 		const initial = afterSubmit || scenario.startsWith("ready-p3-");
 		const nonFixed = scenario === "ready-p3-nonfixed";
@@ -2654,8 +2660,9 @@ for (const scenario of [
 				validationContext,
 				...(namedStdio
 					? {
+							...(claudeStdio && { templateId: "claude", driver: "claude" }),
 							paseoStdioCandidate: {
-								provider: "pi",
+								provider: claudeStdio ? "claude" : "pi",
 								sourceCommit: validationContext.sourceCommit,
 								sha256: "f".repeat(64),
 								validUntil: p3Deadline - 1,
@@ -2812,7 +2819,7 @@ if(args.includes('port-forward')){
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   // Round up the fixture Host clock: HTTP Date truncates milliseconds, but the signed grant does not.
   if((nativeDiagnostic || ${initial || named || ordinaryResume}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
-  if((scenario==='ready-continues'||scenario==='ready-p3-forward-lost') && !retry && ++requests===2)process.exit(1);
+  if((scenario==='ready-continues'||${forwardLost}) && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
   if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
    let body='';req.on('data',chunk=>{body+=chunk;});
@@ -2996,6 +3003,19 @@ if(args.includes('port-forward')){
 				"runtime-submit",
 				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
 			],
+			"ready-named-claude-stdio": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
+			"ready-named-stdio-forward-lost": ["port-forward", "CONNECTION_ERROR"],
+			"ready-named-companion-forward-lost": [
+				"port-forward",
+				"CONNECTION_ERROR",
+			],
+			"ready-named-checkpoint-only": [
+				"runtime-submit",
+				"PREFLIGHT_NETWORK_DRIFT",
+			],
 			"ready-p3-wrong-signer": ["input-preparation", "PREFLIGHT_NETWORK_DRIFT"],
 			"ready-p3-wrong-ready-key": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
 			"ready-p3-wrong-container": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
@@ -3061,6 +3081,7 @@ const boundary=runner && ${beforeSubmit} ? JSON.parse(fs.readFileSync(process.ar
 if(${initial || named}) Date.now=()=>fs.existsSync(boundary) ? ${p3Deadline} : ${p3Deadline - 10000};
 if(runner){
  fs.appendFileSync(${JSON.stringify(join(directory, "runner-starts"))},"1");
+ if(${initial || named} && Object.hasOwn(JSON.parse(fs.readFileSync(process.argv[2])), "relayKeyFile")) process.exit(81);
  if(${swappedRunner}){
   const job=JSON.parse(fs.readFileSync(process.argv[2]));
   fs.writeFileSync(process.argv[2],JSON.stringify({...job,configurationRevision:"different"}));
@@ -3080,7 +3101,7 @@ if(runner){
   (await import("node:module")).syncBuiltinESMExports();
  }
 }
-if(${afterSubmit || reentry || ordinaryResume} && runner){
+if(${afterSubmit || reentry || ordinaryResume || namedCheckpoint} && runner){
  const job=JSON.parse(fs.readFileSync(process.argv[2]));
  const executionId="template-validation-"+randomUUID();
  const frozen={
@@ -3095,7 +3116,7 @@ if(${afterSubmit || reentry || ordinaryResume} && runner){
  if(${scenario === "ready-terminal-p3-completed"}) accepted.result.status="completed";
  if(${scenario === "ready-terminal-p3-wrong-session"}) accepted.hostSessionRef="other-host";
  if(${scenario === "ready-terminal-p3-wrong-operation"}) accepted.operationId="another-operation";
- if(${ordinaryResume}){
+ if(${ordinaryResume || namedCheckpoint}){
   fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted})+"\\n",{mode:0o600,flag:"wx"});
  }else{
  const {runtimeRequestDigestV4}=await import(${JSON.stringify(new URL("../packages/contracts/src/runtime/index.ts", import.meta.url).href)});
@@ -3570,16 +3591,32 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			} else if (named) {
 				for (const path of ["runner-starts", "measurement-starts"])
 					assert.equal(await readFile(join(directory, path), "utf8"), "1");
-				assert.equal(ordered.filter((op) => op === "forward").length, 1);
+				assert.equal(
+					ordered.filter((op) => op === "forward").length,
+					namedCheckpoint ? 0 : 1,
+				);
 				assert.equal(
 					ordered.filter((op) => op === "stdio").length,
-					namedStdio ? 1 : 0,
+					namedStdio && !namedCheckpoint ? 1 : 0,
 				);
 				assert.equal(ordered.filter((op) => op === "POST").length, 0);
-				await stat(join(output, "submit-intent.json"));
-				await assert.rejects(stat(join(output, "in-flight.json")), {
-					code: "ENOENT",
-				});
+				if (namedCheckpoint) assert(!ordered.includes("GET"));
+				if (forwardLost || namedCheckpoint)
+					await assert.rejects(stat(join(output, "submit-intent.json")), {
+						code: "ENOENT",
+					});
+				else {
+					const intent = JSON.parse(
+						await readFile(join(output, "submit-intent.json")),
+					);
+					assert.equal(intent.frozen.executionId, intent.frozen.operation.id);
+					assert.equal(intent.frozen.executionSource, "eval");
+				}
+				if (namedCheckpoint) await stat(join(output, "in-flight.json"));
+				else
+					await assert.rejects(stat(join(output, "in-flight.json")), {
+						code: "ENOENT",
+					});
 			} else if (ordinaryResume) {
 				assert.deepEqual(
 					calls.filter(([method]) => method === "POST"),

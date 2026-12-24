@@ -8,7 +8,7 @@ import { initialMeasurement } from "../deploy/ack/preview-initial-measurement.ts
 import {
 	checkInitialModelEgress,
 	checkInitialRelayBinding,
-	previewMeasurementResult,
+	previewMeasurementIntentLog,
 } from "../deploy/ack/template-model-egress.ts";
 import { initialTarget, origin, p3Run } from "./support/p3-model-egress.mjs";
 
@@ -228,16 +228,13 @@ for (const mode of [
 		} else assert.throws(verify, mode === "timeout" ? /lost read/ : drift);
 		if (mode !== "bound") return;
 		const result = () =>
-			previewMeasurementResult(job, job.initialRelay, outputDirectory, false);
+			previewMeasurementIntentLog(job, job.initialRelay, outputDirectory);
 		const unknown = result();
-		assert.equal(unknown.original, undefined);
 		assert.doesNotMatch(
-			unknown.log,
+			unknown,
 			/example\.test|192\.0\.2|test-(pod|runtime|execution|policy)|lost read/,
 		);
-		const record = JSON.parse(
-			unknown.log.slice("initial-model-egress ".length),
-		);
+		const record = JSON.parse(unknown.slice("initial-model-egress ".length));
 		assert.equal(record.scope.executionSha256, hash("test-execution"));
 		assert.equal(record.submitted, "unknown");
 		reads.length = 0;
@@ -265,7 +262,7 @@ for (const mode of [
 				JSON.stringify({ ...intent, ...change }) + "\n",
 			);
 			assert.throws(verify, drift);
-			assert.equal(result().log, "initial-model-egress unavailable\n");
+			assert.equal(result(), "initial-model-egress unavailable\n");
 		}
 		assert.equal(reads.length, 0);
 		writeFileSync(intentFile, intentBytes);
@@ -278,6 +275,6 @@ for (const mode of [
 			JSON.stringify({ accepted: { hostSessionRef: "other" } }),
 			{ mode: 0o600 },
 		);
-		assert.equal(result().log, "initial-model-egress unavailable\n");
+		assert.equal(result(), "initial-model-egress unavailable\n");
 	});
 }

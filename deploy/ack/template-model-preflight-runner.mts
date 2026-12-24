@@ -95,6 +95,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
 	const named = previewDiagnostics && c.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).isNamedP3Measurement(c);
+	const intentOnly = Boolean(initial || named);
 	if ((initial === undefined) !== (c.initialRelay === undefined) ||
 		(initial === undefined) !== (c.initialMeasurement === undefined) ||
 		(initial && (!managedForward || !process.connected))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
@@ -137,9 +138,9 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 			digest => typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	}
 	const checkpointPath = join(c.outputDirectory, "in-flight.json");
-	// The initial writer has neither an independent Host acceptance nor a
-	// purpose for recovery. A checkpoint cannot select a session to read.
-	if ((initial || named) && lstatSync(checkpointPath, { throwIfNoEntry: false })) {
+	// Neither p3 writer has an independent Host acceptance or authority for
+	// recovery. A checkpoint cannot select a session to read.
+	if (intentOnly && lstatSync(checkpointPath, { throwIfNoEntry: false })) {
 		setStage("original-runtime-submit-unconfirmed");
 		throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	}
@@ -257,7 +258,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
 			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
-			process.send({ podUid: pod.metadata.uid, ...((initial || named) && { jobSha256: hash(jobBytes) }) },
+			process.send({ podUid: pod.metadata.uid, ...(intentOnly && { jobSha256: hash(jobBytes) }) },
 				(error: Error | null) => { if (error) reject(error); });
 		});
 		process.disconnect();
@@ -272,9 +273,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
 	setStage("private-inputs-check");
 	const serviceToken = await readTemplateServiceToken(c);
-	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
+	const relayKey = protectedSubmit || intentOnly ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
-	if (!initial && !named) {
+	if (!intentOnly) {
 		try {
 			resume = JSON.parse(await privateFile(checkpointPath));
 			if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
@@ -310,7 +311,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	const claims = signer.verify(grant);
 	const businessRequest = { ...unsigned, grant };
 	setStage("private-key-context-schema");
-	const privateKeyField = protectedSubmit ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
+	const privateKeyField = relayKey === undefined ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
 		schemaVersion: 1,
 		context: { ...frozen, grantId: claims.grantId, requestDigest: claims.requestDigest },
 		keyDelivery: { relayKey },
@@ -391,17 +392,16 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	let intentSha256: string | undefined;
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
-		if (path === "/internal/runtime/v4/turns" && (initial || named)) {
+		if (path === "/internal/runtime/v4/turns" && intentOnly) {
 			if (initial) {
 				initial.check();
 				if (!intentSha256) fail();
 				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
 				checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
 			}
-			// The eval signer binds the ordinary V4 request and its private
-			// field. It has no authority over the payer or the ordering of
-			// dispatch revocation at acceptance. Stop before handing either
-			// headers or body to fetch. Reads of an accepted Turn are separate.
+			// The eval signature binds the intent. It cannot establish model
+			// use, payer or ordering with revocation at acceptance. Do not hand
+			// headers or body to fetch, even inside the original window.
 			throw new Error("PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN");
 		}
 		const response = await fetch(new URL(path, origin), {

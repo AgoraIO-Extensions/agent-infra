@@ -27,7 +27,10 @@ import {
 	p3Application,
 	p3Deadline,
 } from "../deploy/ack/preview-p3-sequence.ts";
-import { measurePreviewTemplatePreflight } from "../deploy/ack/preview-template-preflight.ts";
+import {
+	measurePreparedPreviewJobs,
+	measurePreviewTemplatePreflight,
+} from "../deploy/ack/preview-template-preflight.ts";
 import { initialRelayBinding } from "../deploy/ack/template-model-egress.ts";
 import { assertTemplateCapacityReceipt } from "../deploy/ack/template-validation.mjs";
 import {
@@ -39,6 +42,7 @@ import {
 } from "./support/p3-model-egress.mjs";
 import {
 	installation,
+	installedArchive,
 	ordinaryDeployment,
 } from "./support/p3-ordinary-deploy.mjs";
 
@@ -55,11 +59,8 @@ const row = (id, stage = "install") =>
 	["outer", "inner", "intent", "host", "model", "terminal", "cleanup"].map(
 		(phase) => [id, stage, phase],
 	);
-const batch = ids.flatMap((id) => row(id));
-
-// Only replace the selected child program and the Helm reader. Use the real
-// writer, preparer, App renderer, adoption, capacity gate and archive codec.
-// The IPC peer counts each synthetic acceptance, independently of file reads.
+// Historical evidence is independent of the child. A new launch hits a
+// failure-only IPC observer. The real CLI refusal is in ack-template-readiness.
 async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 	const root = mkdtempSync(join(realpathSync(tmpdir()), "p3-batch-"));
 	const log = openSync(join(root, "private.log"), "wx", 0o600);
@@ -193,7 +194,7 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 				),
 			);
 			const result = originalSpawn(cmd, args, options);
-			if (result.status && !state.fault) assert.fail(result.stderr.toString());
+			if (result.status) assert.equal(result.stderr.toString(), "");
 			state.onReturn?.();
 			return result;
 		}
@@ -262,13 +263,12 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 			AGENT_INFRA_SOURCE_WORKTREE: p3AppSource,
 		},
 		assertMaterialsCurrent() {
-			if (input.initialRelay)
-				state.now =
-					start + events().filter((e) => e.phase === "cleanup").length * 10000;
 			state.onMaterials?.();
 			clock();
 		},
 	});
+	state.prior = (selected) =>
+		installedArchive(input, job.validationContext, transports, start, selected);
 	state.run = async () => read(await measurePreviewTemplatePreflight(input));
 	let run = 421;
 	state.named = (id, archive) => {
@@ -320,8 +320,8 @@ for (const [name, transports] of [
 			" reuses only the previous Apply through the deployment writer",
 		async (t) => {
 			const state = await fixture(t, { transports, ordinary: installation });
-			const archive = await state.run();
-			state.check(batch);
+			const archive = state.prior();
+			state.check([]);
 			const previous = state.events();
 			const originalLog = state.log();
 			const [snapshot] = unpack(archive);
@@ -334,7 +334,7 @@ for (const [name, transports] of [
 			);
 			assert.deepEqual(
 				candidates.map((c) => c.executionId),
-				previous.filter((e) => e.phase === "intent").map((e) => e.id),
+				ids.map((id) => "prior-421-1-" + id),
 			);
 			assert.deepEqual(
 				candidates.map((c) => c.validatedAt),
@@ -377,8 +377,9 @@ for (const [name, transports] of [
 					state.reused,
 					reached.includes("final") ? archive : undefined,
 				);
-				state.check(batch);
+				state.check([]);
 				assert.deepEqual(state.events(), previous);
+				assert.equal(state.mounted, archive);
 				assert.equal(state.log(), originalLog);
 			}
 			// Exercise the real --set-file consumer and the writer's original
@@ -505,7 +506,7 @@ for (const [name, transports] of [
 				);
 				// This receiver fault only fires after actual IPC. It must never
 				// fire here, even with attempts=2 and no receipt for a new attempt.
-				const fault = { template: "codex", stage: "sdk", kind: "lost" };
+				const fault = { template: "codex", stage: "ordinary", kind: "lost" };
 				await verify(expired, { now: cutoff, fault });
 				await verify(
 					mismatch,
@@ -522,6 +523,54 @@ for (const [name, transports] of [
 	);
 }
 
+// Calibrate the same loss hook separately on the unprotected scheduler.
+// The p3 assertions above all go through the full deploy and Helm writers.
+test("a separate p2 scheduler control counts both attempts when the model IPC acknowledgement is lost", async (t) => {
+	const state = await fixture(t, {
+		fault: { template: "codex", stage: "ordinary", kind: "lost" },
+	});
+	const { work: stage, env, assertMaterialsCurrent } = state.input;
+	const file = join(stage, "control.json");
+	writeFileSync(
+		file,
+		JSON.stringify({
+			namespace: "agent-infra-preview-p2",
+			templateId: "codex",
+			sourceCommit: p3Application,
+			imageDigest: digest("codex"),
+			configurationRevision: "rev-1",
+			outputDirectory: join(stage, "control"),
+		}),
+	);
+	assert.throws(
+		() =>
+			measurePreparedPreviewJobs({
+				prepared: [file],
+				stage,
+				workspace: env.GITHUB_WORKSPACE,
+				env,
+				assertMaterialsCurrent,
+				attempts: 2,
+				check() {},
+			}),
+		/PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+	);
+	const events = state.events();
+	const steps = row("codex", "ordinary").slice(0, 5);
+	assert.deepEqual(
+		events.map(({ templateId, stage, phase }) => [templateId, stage, phase]),
+		[...steps, ...steps],
+	);
+	for (const start of [0, 5]) {
+		const original = events[start + 1].id;
+		assert(
+			original &&
+				events.slice(start + 1, start + 5).every((e) => e.id === original),
+		);
+	}
+	assert.notEqual(events[1].id, events[6].id);
+});
+
 test("p3 first install rejects Claude SDK at the four-template rule before either process or any receiver", async (t) => {
 	const state = await fixture(t, { transports: { codex: sdk, claude: sdk } });
 	await assert.rejects(state.run, /CLAUDE_SDK_SINGLE_AGENT_ONLY/);
@@ -531,90 +580,45 @@ test("p3 first install rejects Claude SDK at the four-template rule before eithe
 	state.check([]);
 });
 
-test("p3 initial batch binds ECI Codex SDK capacity to the same deployment and adopts all four originals", async (t) => {
-	const state = await fixture(t, { transports: { codex: sdk, opencode: sdk } });
-	const [snapshot] = unpack(await state.run());
-	state.check(batch);
-	assert.equal(state.reads, 0);
-	const idsOnDisk = ids.map(
-		(id) =>
-			decode(snapshot.files["api/template-validation-" + id + ".json"])
-				.candidate.executionId,
+for (const kind of ["no-answer", "empty-exit"]) {
+	test(
+		"p3 first install ignores old results and stops on the first unconfirmed child: " +
+			kind,
+		async (t) => {
+			const state = await fixture(t, {
+				transports: { codex: sdk },
+				fault: { kind },
+			});
+			state.archive = state.prior();
+			state.now = cutoff - 1;
+			await assert.rejects(state.run, /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/);
+			assert.equal(state.reads, 0);
+			const original = state.log();
+			assert.match(original, /run=421\/1 measure=/);
+			assert.match(original, /"submitted":"unknown"/);
+			assert.doesNotMatch(original, /"completed"|passed|attempt 2/);
+			if (kind === "empty-exit")
+				assert.match(original, /TEMPLATE_PREFLIGHT_BINDING_INVALID/);
+			await assert.rejects(state.run, { code: "EEXIST" });
+			assert.equal(state.log(), original);
+			state.check(row("codex").slice(0, 3));
+		},
 	);
-	assert.deepEqual(
-		idsOnDisk,
-		state
-			.events()
-			.filter((e) => e.phase === "model")
-			.map((e) => e.id),
-	);
-	const profiles = decode(
-		snapshot.files["worker/execution-capacity-profiles.json"],
-	).profiles;
-	const receipt = decode(
-		snapshot.files[
-			"evidence/capacity/" +
-				profiles.find((p) => p.imageDigest === digest("codex"))
-					.conformanceEvidenceHash +
-				".json"
-		],
-	);
-	const actual = decode(
-		snapshot.files["evidence/template-validation/codex/preflight.json"],
-	);
-	assert.throws(
-		() =>
-			assertTemplateCapacityReceipt(
-				receipt,
-				actual,
-				actual,
-				p3Application,
-				undefined,
-			),
-		/RUNTIME_INPUT_CAPACITY_TUPLE_INVALID/,
-	);
-	assert.equal(state.log().match(/run=421\/1 measure=/g).length, 4);
-	await assert.rejects(state.run, { code: "EEXIST" });
-	state.check(batch);
-});
+}
 
-test("p3 adoption reuses the original four, enforces each clock, and never refreshes on withdrawal", async (t) => {
-	const state = await fixture(t);
-	const original = await state.run();
-	const [snapshot] = unpack(original);
-	assert.deepEqual(
-		ids.map(
-			(id) =>
-				decode(
-					snapshot.files[
-						"evidence/template-validation/" + id + "/candidate.json"
-					],
-				).validatedAt,
-		),
-		ids.map((_, i) => start + i * 10000),
-	);
-	const expected = [...batch];
+test("p3 named use requires the four originals and cannot proceed from an unconfirmed child", async (t) => {
+	const state = await fixture(t, { fault: { kind: "empty-exit" } });
+	const original = state.prior();
+	const expected = [];
 	for (const id of ids) {
 		state.now = cutoff - 1;
 		state.named(id, original);
-		const selected = await state.run();
-		if (id === "claude") expected.push(...row(id, "sdk"));
-		expected.push(...row(id, "stdio"));
+		await assert.rejects(state.run, /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/);
+		expected.push(...row(id, id === "claude" ? "sdk" : "stdio").slice(0, 3));
 		state.check(expected);
-		const file = decode(previewPaseoStdioBindingFromArchive(selected));
-		assert.equal(file.target.templateId, id);
-		assert.equal(
-			String(file.target.installedRun),
-			state.input.env.GITHUB_RUN_ID,
-		);
-		assert.equal(file.target.installedAttempt, 1);
-		assert.equal(
-			Boolean(previewClaudePaseoBindingFromArchive(selected)),
-			id === "claude",
-		);
-		const [installed] = unpack(selected);
-		for (const [key, value] of Object.entries(snapshot.files))
-			assert.equal(installed.files[key], value);
+		assert.match(state.log(), /"submitted":"unknown"/);
+		assert.doesNotMatch(state.log(), /"completed"|passed|attempt 2/);
+		await assert.rejects(state.run, { code: "EEXIST" });
 		state.now = cutoff;
 		state.named(id, original);
 		await assert.rejects(
@@ -622,6 +626,23 @@ test("p3 adoption reuses the original four, enforces each clock, and never refre
 			/PREVIEW_PREFLIGHT_MEASUREMENT_FAILED|VALIDATION_EXPIRED_OR_CLOCK_INVALID/,
 		);
 		state.check(expected);
+	}
+});
+
+test("p3 same-version withdrawal matches the installed candidate without applying the adoption clock", async (t) => {
+	const state = await fixture(t);
+	const original = state.prior();
+	for (const id of ids) {
+		state.named(id, original);
+		const selected = state.prior(id);
+		assert.equal(
+			decode(previewPaseoStdioBindingFromArchive(selected)).target.templateId,
+			id,
+		);
+		assert.equal(
+			Boolean(previewClaudePaseoBindingFromArchive(selected)),
+			id === "claude",
+		);
 		state.now = cutoff + 61 * 60000;
 		state.archive = selected;
 		state.withdraw("");
@@ -632,7 +653,10 @@ test("p3 adoption reuses the original four, enforces each clock, and never refre
 		const removed = await state.run();
 		assert.equal(previewPaseoStdioBindingFromArchive(removed), undefined);
 		assert.equal(previewClaudePaseoBindingFromArchive(removed), undefined);
-		state.check(expected);
+		const [retained] = unpack(removed);
+		for (const [key, bytes] of Object.entries(unpack(original)[0].files))
+			assert.equal(retained.files[key], bytes);
+		state.check([]);
 	}
 });
 
@@ -713,53 +737,80 @@ for (const [kind, expected] of [
 	["storage", /CAPACITY_STORAGE_CLASS_DRIFT/],
 ]) {
 	test(
-		"p3 rejects Codex SDK " +
+		"p3 rejects an archived Codex SDK " +
 			kind +
-			" drift in the final four-template validation without a retry",
+			" mismatch against the deployment policy",
 		async (t) => {
 			const state = await fixture(t, {
 				transports: { codex: sdk },
-				fault: { stage: "install", template: "codex", kind },
+				ordinary: installation,
 			});
-			await assert.rejects(state.run, expected);
-			assert.equal(state.log().match(/"cleanup":"verified"/g).length, 4);
-			await assert.rejects(state.run, { code: "EEXIST" });
-			state.check(batch);
-		},
-	);
-}
-for (const kind of ["lost", "wrong-operation", "cleanup"]) {
-	test(
-		"p3 retains only proven facts and cannot restart the current or next job on " +
-			kind,
-		async (t) => {
-			const state = await fixture(t, {
-				fault: { stage: "install", template: "claude", kind },
-			});
-			await assert.rejects(state.run, /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/);
-			await assert.rejects(state.run, { code: "EEXIST" });
-			state.check([
-				...row("codex"),
-				...row("claude").slice(
-					0,
-					kind === "lost" ? 5 : kind === "cleanup" ? 6 : 7,
-				),
-			]);
-			assert.equal(state.log().match(/"cleanup":"verified"/g).length, 1);
-			assert.match(
-				state.log(),
-				kind === "cleanup"
-					? /"modelOperationCount":1,"cleanup":"unknown"/
-					: /"submitted":"unknown"/,
+			const [snapshot] = unpack(state.prior());
+			const profileKey = "worker/execution-capacity-profiles.json";
+			const profiles = decode(snapshot.files[profileKey]);
+			const profile = profiles.profiles.find(
+				(item) => item.imageDigest === digest("codex"),
 			);
-			assert.equal(state.log().match(/run=421\/1 measure=/g).length, 2);
+			const key =
+				"evidence/capacity/" + profile.conformanceEvidenceHash + ".json";
+			const receipt = decode(snapshot.files[key]);
+			const preflight = decode(
+				snapshot.files["evidence/template-validation/codex/preflight.json"],
+			);
+			const policy = JSON.parse(
+				read(
+					join(
+						state.input.slot.laneRoot,
+						".secrets/p3/config/worker/session-capacity.json",
+					),
+				),
+			);
+			assert.throws(
+				() =>
+					assertTemplateCapacityReceipt(
+						receipt,
+						preflight,
+						preflight,
+						p3Application,
+						undefined,
+					),
+				/RUNTIME_INPUT_CAPACITY_TUPLE_INVALID/,
+			);
+			assertTemplateCapacityReceipt(
+				receipt,
+				preflight,
+				preflight,
+				p3Application,
+				undefined,
+				policy,
+			);
+			// Keep the archive internally consistent. Only the deployment-owned
+			// policy can distinguish the changed measurement from the original.
+			if (kind === "storage") receipt.storageClassName = "different";
+			else receipt.resourceConfigurationHash = "0".repeat(64);
+			const changed = Buffer.from(JSON.stringify(receipt));
+			delete snapshot.files[key];
+			profile.conformanceEvidenceHash = createHash("sha256")
+				.update(changed)
+				.digest("hex");
+			snapshot.files[
+				"evidence/capacity/" + profile.conformanceEvidenceHash + ".json"
+			] = changed.toString("base64");
+			snapshot.files[profileKey] = Buffer.from(
+				JSON.stringify(profiles),
+			).toString("base64");
+			state.now = cutoff - 1;
+			const deploy = await ordinaryDeployment(t, state, pack(snapshot, []));
+			await assert.rejects(deploy({}), expected);
+			assert.deepEqual(state.steps, ["helm", "pending", "measure"]);
+			state.check([]);
 		},
 	);
 }
 
-test("p3 rechecks scope, original archive and time before every named start, including the Claude pair", async (t) => {
+test("p3 rechecks scope and archive before a named start and never starts Claude stdio after an unknown companion", async (t) => {
 	const state = await fixture(t);
-	const original = await state.run();
+	const original = state.prior();
 	const [snapshot] = unpack(original);
 	state.now = cutoff - 1;
 	state.named("codex", undefined);
@@ -794,49 +845,33 @@ test("p3 rechecks scope, original archive and time before every named start, inc
 	state.named("opencode", original);
 	state.now = cutoff + 3600000;
 	await assert.rejects(state.run, /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/);
-	state.check(batch);
+	state.check([]);
 	state.named("claude", original);
 	state.now = cutoff - 1;
 	state.onReturn = () => {
 		state.now = cutoff;
 	};
-	await assert.rejects(state.run, /VALIDATION_EXPIRED_OR_CLOCK_INVALID/);
-	assert.match(state.log(), /claude-paseo .*"cleanup":"verified"/);
-	await assert.rejects(state.run, { code: "EEXIST" });
-	state.check([...batch, ...row("claude", "sdk")]);
-});
-
-test("p3 never dispatches stdio after an unretired Claude SDK or falls back to ordinary measurement", async (t) => {
-	const state = await fixture(t, {
-		fault: { stage: "sdk", template: "claude", kind: "cleanup" },
-	});
-	const archive = await state.run();
-	state.named("claude", archive);
 	await assert.rejects(state.run, /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/);
-	assert.match(state.log(), /claude-paseo .*"cleanup":"unknown"/);
+	assert.equal(state.now, cutoff);
+	assert.match(state.log(), /claude-paseo .*"submitted":"unknown"/);
+	assert.doesNotMatch(state.log(), /paseo-stdio/);
 	await assert.rejects(state.run, { code: "EEXIST" });
-	state.check([...batch, ...row("claude", "sdk").slice(0, 6)]);
+	state.check(row("claude", "sdk").slice(0, 3));
 });
 
 for (const stop of ["expired", "withdrawn"]) {
-	test(
-		"p3 does not launch the second template after the first cleanup when " +
-			stop,
-		async (t) => {
-			const state = await fixture(t);
-			state.onMaterials = () => {
-				if (!state.events().some((event) => event.phase === "cleanup")) return;
-				if (stop === "expired") state.now = p3Deadline;
-				else throw Error("synthetic authorization withdrawn");
-			};
-			await assert.rejects(
-				state.run,
-				stop === "expired"
-					? /PREVIEW_INITIAL_NETWORK_INVALID/
-					: /synthetic authorization withdrawn/,
-			);
-			assert.match(state.log(), /initial-model-egress .*"cleanup":"verified"/);
-			state.check(row("codex"));
-		},
-	);
+	test("p3 does not launch the first template when " + stop, async (t) => {
+		const state = await fixture(t);
+		state.onMaterials = () => {
+			if (stop === "expired") state.now = p3Deadline;
+			else throw Error("synthetic authorization withdrawn");
+		};
+		await assert.rejects(
+			state.run,
+			stop === "expired"
+				? /PREVIEW_INITIAL_NETWORK_INVALID/
+				: /synthetic authorization withdrawn/,
+		);
+		state.check([]);
+	});
 }

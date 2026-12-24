@@ -1201,8 +1201,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		// Mount and authenticate with the same validated bytes, including across input rotation.
 		await writeFile(serviceTokenFile, serviceToken, { mode: 0o600, flag: "wx" });
 		if (attestation !== undefined) await writeFile(attestationFile, attestation, { mode: 0o600, flag: "wx" });
-		// The original private V4 field carries this Turn's key.
-		const legacyMountedCredential = !initial && !protectedMeasurement && !job.transport;
+		// Neither a legacy mount nor the runner may deliver a p3 model key.
+		const legacyMountedCredential = !initial && !named && !protectedMeasurement && !job.transport;
 		if (legacyMountedCredential) await writeFile(modelCredentialFile, modelCredential, { mode: 0o600, flag: "wx" });
 		const secret = run([...kubeArgs, "create", "secret", "generic", secretName, `--from-file=service-token=${serviceTokenFile}`, ...(attestation === undefined ? [] : [`--from-file=attestation=${attestationFile}`]), ...(legacyMountedCredential ? [`--from-file=model-credential=${modelCredentialFile}`] : []), "--dry-run=client", "-o", "json"]);
 		if (trackOwnedResources) {
@@ -1348,7 +1348,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			workerId: "ack-template-validator", grantKeyId: "ack-validation-v1",
 			runtimeServiceTokenFile: serviceTokenFile,
 			...(protectedMeasurement ? { protectedValidationId: protectedMeasurement.validationId } :
-				{ relayKeyFile: job.relayKeyFile, grantPrivateKeyFile: job.grantPrivateKeyFile }),
+				{ grantPrivateKeyFile: job.grantPrivateKeyFile, ...(!initial && !named && { relayKeyFile: job.relayKeyFile }) }),
 			outputDirectory: job.outputDirectory,
 			expectedResourceLimits: job.expectedResourceLimits, expectedNodePrefix,
 			transport: job.transport, companionCpuLimitPercent: job.companionCpuLimitPercent, placement: job.placement, codexSessionExecutor: job.codexSessionExecutor,

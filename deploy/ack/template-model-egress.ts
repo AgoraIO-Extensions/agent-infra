@@ -7,7 +7,6 @@ import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-cor
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 import { checkInitialMeasurement, checkInitialRuntime, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
-import { protectedEvidenceFiles, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -50,7 +49,7 @@ export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, ap
 type Measurement = Target & {
 	templateId: string; imageDigest: string; configurationRevision: string; initialMeasurement?: InitialMeasurement;
 	namespace: string; sourceCommit: string; paseoStdioCandidate?: unknown;
-	driver: string; transport?: string; modelId: string; runtimeConfigVersion: string; operatorApprovalRef: string;
+	transport?: string;
 };
 type Runner = Measurement & {
 	initialRelay: InitialRelay; initialMeasurement: InitialMeasurement; containerName: string; imageReference: string; outputDirectory: string;
@@ -150,88 +149,15 @@ export function checkInitialModelEgress(job: Runner, intentSha256: string, deadl
 	current();
 }
 
-// A successful private child must have returned all of this operation's
-// original evidence, including retirement of the same owned Pod. Never use
-// a checkpoint to resume a call or to choose a Host session for reads.
-function completedMeasurement(job: Measurement, directory: string, intent: any) {
-	const files = protectedEvidenceFiles(job.templateId);
-	const read = (name: string) => privateBytesSync(join(directory, name));
-	const parse = (bytes: Buffer) => JSON.parse(bytes.toString("utf8"));
-	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = intent;
-	const { accepted, ...original } = parse(read("in-flight.json"));
-	assert(isDeepStrictEqual(original, { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt }) &&
-		typeof accepted.hostSessionRef === "string" && accepted.hostSessionRef &&
-		["running", "completed"].includes(accepted.result?.status) && isDeepStrictEqual(accepted, {
-			schemaVersion: 4, operationId: frozen.executionId, hostSessionRef: accepted.hostSessionRef,
-			result: { outcome: "accepted", status: accepted.result.status },
-		}), drift);
-	const model = parse(read(files.model));
-	const candidate = read(files.candidate), preflight = read(files.validation), capacity = read(files.capacity);
-	const validated = parse(candidate), projected = parse(preflight), measured = parse(capacity);
-	for (const item of [model, validated, projected])
-		assert(item.templateId === job.templateId && item.sourceCommit === sourceCommit && item.imageDigest === imageDigest &&
-			item.configurationRevision === job.configurationRevision && item.modelId === job.modelId &&
-			item.executionId === frozen.executionId && item.validatedAt === model.validatedAt, drift);
-	assert(model.schemaVersion === 1 && model.scope === "isolated-template-real-model" &&
-		model.resumedExistingExecution === false && model.hostSessionRefSha256 === hash(accepted.hostSessionRef) &&
-		model.operatorApprovalRef === job.operatorApprovalRef && model.runtimeConfigVersion === job.runtimeConfigVersion &&
-		model.approvedRelayOriginSha256 === hash(new URL(job.approvedRelayOrigin).origin) &&
-		model.submittedAt === submittedAt && Number.isSafeInteger(model.validatedAt) && submittedAt <= model.validatedAt &&
-		model.validatedAt <= Date.now() && model.replySha256 === hash(templatePreflightExpectedReply) &&
-		model.replyMatched === true && model.terminalStatus === "completed" && model.transport === job.transport &&
-		model.modelFactSource === "protected-driver-journal" && Number.isSafeInteger(model.modelOperationCount) &&
-		model.modelOperationCount > 0 && model.modelOperationRefs?.length === model.modelOperationCount &&
-		Array.isArray(model.modelOperationRefs) && model.modelOperationRefs.every(sha) &&
-		new Set(model.modelOperationRefs).size === model.modelOperationCount && projected.modelOperationCount === model.modelOperationCount &&
-		projected.terminalStatus === "completed" && projected.transport === job.transport &&
-		isDeepStrictEqual(projected.validationTarget, job.validationContext) &&
-		validated.driver === job.driver && validated.status === "passed" && validated.evidenceKind === "real-runtime-model" &&
-		measured.submittedAt === submittedAt && measured.completedAt === model.validatedAt &&
-		measured.modelOperationCount === model.modelOperationCount && measured.terminalStatus === "completed" &&
-		measured.replyMatched === true && sha(measured.networkPolicyUidSha256) && sha(measured.networkPolicySpecSha256) &&
-		(!job.initialMeasurement || (measured.networkPolicyUidSha256 === intent.networkPolicyUidSha256 &&
-			measured.networkPolicySpecSha256 === intent.networkPolicySpecSha256)), drift);
-	return { original: { candidate: hash(candidate), preflight: hash(preflight), capacity: hash(capacity) },
-		modelOperationCount: model.modelOperationCount, policy: measured.networkPolicyUidSha256 };
-}
-
-function retiredMeasurement(job: Measurement, directory: string, intent: any, policy: string) {
-	const { sourceCommit, imageDigest, frozen } = intent;
-	const owned = JSON.parse(privateBytesSync(join(directory, protectedEvidenceFiles(job.templateId).ownership)).toString());
-	const kinds = ["Pod", "Secret", "PersistentVolumeClaim", "ServiceAccount", "NetworkPolicy"];
-	assert(owned.schemaVersion === 1 && owned.kind === "ack-template-owned-resources" && owned.templateId === job.templateId &&
-		owned.namespace === intent.namespace && owned.sourceCommit === sourceCommit && owned.imageDigest === imageDigest &&
-		typeof owned.owner === "string" && owned.owner && frozen.agentId === "template-validation-agent-" + job.templateId + "-" + owned.owner.slice(0, 8) &&
-		Array.isArray(owned.resources) && owned.resources.length === kinds.length, drift);
-	for (const kind of kinds) {
-		const resource = owned.resources.find((item: { kind: string }) => item.kind === kind);
-		assert(typeof resource?.uid === "string" && resource.uid && resource.name === "ack-preflight-" + job.templateId + "-" + owned.owner.slice(0, 8) &&
-			(resource.state === "deleted" || resource.state === "absent"), drift);
-		if (kind === "Pod") {
-			assert(resource.uid === intent.podUid, drift);
-			if (job.transport || job.driver === "codex") assert(frozen.conversationId === resource.name, drift);
-		}
-		if (kind === "NetworkPolicy") assert(hash(resource.uid) === policy, drift);
-	}
-}
-
-// The writer retains a verified prefix even if the process dies during cleanup.
-// The private files are evidence only for this fresh invocation, not a restart.
-export function previewMeasurementResult(job: Measurement, approval: Attempt, directory: string, exited: boolean) {
+// No authorised acceptance can be recovered from the child directory.
+// Keep the original attempt for reconciliation, even if the child exits zero
+// or writes a checkpoint or a complete-looking set of local results.
+export function previewMeasurementIntentLog(job: Measurement, approval: Attempt, directory: string) {
 	const label = "pendingAt" in approval ? "initial-model-egress" : job.paseoStdioCandidate ? "paseo-stdio" : "claude-paseo";
-	const line = (record: object) => label + " " + JSON.stringify(record) + "\n";
-	let log = label + " unavailable\n";
 	try {
-		const { intent, scope } = readIntent(job, approval, directory);
-		log = line({ scope, submitted: "unknown" });
-		const { original, modelOperationCount, policy } = completedMeasurement(job, directory, intent);
-		const completed = { scope, terminalStatus: "completed", modelOperationCount };
-		log = line({ ...completed, cleanup: "unknown" });
-		retiredMeasurement(job, directory, intent, policy);
-		log = line({ ...completed, cleanup: "verified" });
-		if (exited) return { original, log };
+		const { scope } = readIntent(job, approval, directory);
+		return label + " " + JSON.stringify({ scope, submitted: "unknown" }) + "\n";
 	} catch {
-		// A checkpoint by itself is never evidence of Host or model acceptance.
+		return label + " unavailable\n";
 	}
-	return { log, original: undefined };
 }

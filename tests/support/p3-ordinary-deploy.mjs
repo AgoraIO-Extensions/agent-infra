@@ -5,8 +5,11 @@ import { readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { paseoTemplateBinding } from "../../deploy/ack/paseo-template.mjs";
 import {
 	adoptionKeys,
+	pack,
+	preflightCapacityInputSha256,
 	profileKey,
 } from "../../deploy/ack/preflight-results.ts";
 import {
@@ -26,6 +29,12 @@ import {
 	p3Branch,
 } from "../../deploy/ack/preview-p3-sequence.ts";
 import { measurePreviewTemplatePreflight } from "../../deploy/ack/preview-template-preflight.ts";
+import { templatePreflightValidationReceipt } from "../../deploy/ack/template-validation.mjs";
+import { adoptTemplateValidationV2 } from "../../packages/model-catalog/dist/index.mjs";
+import {
+	piContainerResources,
+	workloadResourceConfigurationHashV1,
+} from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { writeNetworkPolicyEvidence } from "./networkpolicy-evidence.mjs";
 import { p3AppSource, p3Run, validationContext } from "./p3-model-egress.mjs";
 import { approvedBytes } from "./p3-preview-release.mjs";
@@ -46,6 +55,150 @@ const encoded = (obj) =>
 	Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, encode(v)]));
 const moduleUrl = (name) =>
 	new URL(`../../deploy/ack/${name}.ts`, import.meta.url).href;
+
+// An existing synthetic Helm revision, built independently of the writer.
+// It is input to reuse/withdrawal only. No child produces a successful Turn.
+export function installedArchive(input, context, transports, start, selected) {
+	const source = context.sourceCommit;
+	const bytes = readFileSync(
+		join(
+			input.slot.laneRoot,
+			".secrets/p3/config/worker/session-capacity.json",
+		),
+	);
+	const policy = JSON.parse(bytes);
+	const { resources, storageSize, storageClassName, resourceProfileRef } =
+		policy;
+	const images = input.release.manifests["templates-amd64"].images;
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const files = {};
+	const record = (templateId, validatedAt, kind) => {
+		const transport = kind ? "paseo-sdk-pod" : transports[templateId];
+		const sdk = transport && paseoTemplateBinding(templateId, transport);
+		const driver = templateId === "opencode" ? "acp" : templateId;
+		const imageDigest = images[templateId].digest;
+		const executionId = "prior-" + (kind ?? "421-1") + "-" + templateId;
+		const candidate = {
+			schemaVersion: 1,
+			sourceCommit: source,
+			templateId,
+			driver,
+			imageDigest,
+			configurationRevision: "rev-1",
+			modelId: "test-model",
+			executionId,
+			status: "passed",
+			evidenceKind: "real-runtime-model",
+			validatedAt,
+			validUntil: validatedAt + 3600000,
+		};
+		const terminal = { terminalStatus: "completed", modelOperationCount: 1 };
+		const preflight = templatePreflightValidationReceipt({
+			...candidate,
+			...terminal,
+			scope: "isolated-template-real-model",
+			modelFactSource: "protected-driver-journal",
+			validationTarget: context,
+			transport,
+			transportEvidence: sdk?.evidence,
+			...(kind === "paseo-stdio" && {
+				provider: templateId,
+				paseoVersion: "0.17.4",
+				sessionLayout: "session-sandbox",
+				stdioRelaySha256: hash("prior"),
+			}),
+		});
+		const validation = adoptTemplateValidationV2({
+			candidate,
+			context,
+			adoptedAt: start + 60000,
+			candidateFileSha256: hash(JSON.stringify(candidate)),
+			preflightFileSha256: hash(JSON.stringify(preflight)),
+		});
+		const resourceConfigurationHash =
+			workloadResourceConfigurationHashV1(policy);
+		const receipt = {
+			schemaVersion: 1,
+			scope: "ack-runtime-capacity",
+			sourceCommit: source,
+			imageDigest,
+			...terminal,
+			transport,
+			maximumConcurrentExecutions: 1,
+			submittedAt: validatedAt,
+			completedAt: validatedAt,
+			replyMatched: true,
+			storageSize,
+			storageClassName,
+			resourceConfigurationHash,
+			observedResources: resources,
+			...(sdk && {
+				observedContainerResources: [
+					{
+						name: "runtime",
+						resources: piContainerResources(resources, "host"),
+					},
+					{
+						name: sdk.companionName,
+						resources: piContainerResources(resources, "pi"),
+					},
+				],
+			}),
+		};
+		const conformanceEvidenceHash = hash(JSON.stringify(receipt));
+		const profile = {
+			schemaVersion: 1,
+			imageDigest,
+			resourceProfileRef,
+			resourceConfigurationHash,
+			maximumConcurrentExecutions: 1,
+			conformanceEvidenceHash,
+		};
+		const folder = "evidence/" + (kind ?? "template-validation/" + templateId);
+		files[folder + "/candidate.json"] = encode(candidate);
+		files[folder + "/preflight.json"] = encode(preflight);
+		files["evidence/capacity/" + conformanceEvidenceHash + ".json"] =
+			encode(receipt);
+		if (!kind)
+			files["api/template-validation-" + templateId + ".json"] =
+				encode(validation);
+		else {
+			const { paseoStdioSelection, claudePaseoCandidate } = input.chart.values;
+			const stdio = kind === "paseo-stdio";
+			const { claudePaseo, ...scope } = claudePaseoCandidate ?? {};
+			const binding = encode({
+				schemaVersion: 1,
+				validation,
+				capacity: profile,
+				preflight: encode(preflight),
+				scope: stdio ? paseoStdioSelection.scope : scope,
+				target: stdio
+					? {
+							...paseoStdioSelection.target,
+							installedRun: Number(input.env.GITHUB_RUN_ID),
+							installedAttempt: 1,
+						}
+					: claudePaseo,
+				imageRepository:
+					"registry.example.test/project/agent-infra/preview/p3/agent-runtime-" +
+					templateId,
+			});
+			for (const role of ["api", "worker"])
+				files[role + "/" + kind + "-candidate-binding.json"] = binding;
+		}
+		return profile;
+	};
+	const profiles = ["codex", "claude", "opencode", "pi"].map((id, i) =>
+		record(id, start + i * 10000),
+	);
+	files[profileKey] = encode({ schemaVersion: 1, profiles });
+	if (selected === "claude") record(selected, start + 40000, "claude-paseo");
+	if (selected) record(selected, start + 50000, "paseo-stdio");
+	return pack(
+		{ source, capacity: preflightCapacityInputSha256(bytes), files },
+		[],
+	);
+}
 
 // Dispatch checkout, material projection and cluster mutations are isolated.
 // Keep the input reader, status checks, both real writers and the App validator.
