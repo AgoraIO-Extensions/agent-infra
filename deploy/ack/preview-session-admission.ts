@@ -145,6 +145,8 @@ function admissionResources(input: Request) {
 	return input.admission === "agent" ? agentAdmissionResources : resources;
 }
 
+export { parsePlan as parseSessionAdmissionPlan, admissionResources as sessionAdmissionResources };
+
 function verifyAgentPair(objects: Admission[], desired: Admission[]) {
 	const spec = (object: Admission) => {
 		const value = structuredClone(record(object.spec));
