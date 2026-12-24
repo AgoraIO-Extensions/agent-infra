@@ -2590,8 +2590,6 @@ const terminalDiagnostics = {
 	"ready-terminal-model-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
 	"ready-terminal-reply": "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
 	"ready-terminal-read": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
-	"ready-terminal-p3-after-submit": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
-	"ready-terminal-p3-completed": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-replay": "TEMPLATE_RUNTIME_REPLAY_INVALID",
 	"ready-terminal-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
@@ -2608,6 +2606,10 @@ for (const scenario of [
 	"ready-p3-egress",
 	"ready-p3-egress-cname",
 	"ready-terminal-p3-wrong-attempt",
+	"ready-terminal-p3-after-submit",
+	"ready-terminal-p3-completed",
+	"ready-terminal-p3-wrong-session",
+	"ready-terminal-p3-wrong-operation",
 	"ready-forward-after-submit",
 	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
@@ -2816,24 +2818,7 @@ if(args.includes('port-forward')){
     const {businessRequest}=payload;
     const hostSessionRef='fixture-host-ref';
     res.setHeader('content-type','application/json');
-    if(${afterSubmit}){
-     const original=JSON.parse(fs.readFileSync(${JSON.stringify(join(output, "in-flight.json"))}));
-     if(payload.executionId!==original.frozen.executionId)process.exit(76);
-     if(req.url.endsWith('/authorizations/renew')){
-      res.end(JSON.stringify({schemaVersion:3,executionId:payload.executionId,expiresAt:Date.now()+30000}));
-      return;
-     }
-     if(scenario==='ready-terminal-p3-completed'){
-      const {agentId,conversationId,sessionGeneration,executionId,turnId}=original.frozen;
-      const ref='22222222-2222-4222-8222-222222222222';
-      const binding={ref,agentId,conversationId,sessionGeneration};
-      const turn={executionId,turnId,status:'completed',configVersion:model.configVersion,
-       operationFacts:[{...modelFact,phase:'completed',startedAt,finishedAt,durationMs:100}]};
-      fs.mkdirSync(path.join(journalRoot,ref),{recursive:true});
-      fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({schemaVersion:1,sessions:[binding]}));
-      fs.writeFileSync(path.join(journalRoot,ref,'state.json'),JSON.stringify({schemaVersion:1,binding,nativeId:'paseo:'+ref,turns:[turn]}));
-     }
-    }
+    if(${afterSubmit})process.exit(76);
     if(businessRequest){
      if(sdk||nativeDiagnostic){
       const ref='22222222-2222-4222-8222-222222222222';
@@ -2876,7 +2861,7 @@ if(args.includes('port-forward')){
      res.end(JSON.stringify({schemaVersion:4,hostSessionRef,operationId,result:{outcome:'accepted',status}}));
      return;
     }
-    if(scenario==='ready-terminal-read'||scenario==='ready-terminal-p3-after-submit'){
+    if(scenario==='ready-terminal-read'){
      res.statusCode=503;
      res.end(JSON.stringify({code: secret}));
      return;
@@ -2997,10 +2982,6 @@ if(args.includes('port-forward')){
 				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
 			],
 			"ready-p3-egress-cname": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
-			"ready-terminal-p3-wrong-attempt": [
-				"input-preparation",
-				"PREFLIGHT_NETWORK_DRIFT",
-			],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -3015,9 +2996,11 @@ if(args.includes('port-forward')){
 			"ready-wrong-runner-uid": ["pod-startup", "PREFLIGHT_POD_IDENTITY_DRIFT"],
 			"ready-forward-interrupted": ["port-forward", "PORT_FORWARD_FAILED"],
 		};
-		const diagnostic = Object.hasOwn(terminalDiagnostics, scenario)
-			? ["terminal-evidence", terminalDiagnostics[scenario]]
-			: previewFailures[scenario];
+		const diagnostic = afterSubmit
+			? ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"]
+			: Object.hasOwn(terminalDiagnostics, scenario)
+				? ["terminal-evidence", terminalDiagnostics[scenario]]
+				: previewFailures[scenario];
 		const controlledRunner = [
 			"ready-missing-result",
 			"ready-invalid-diagnostic",
@@ -3029,7 +3012,7 @@ if(args.includes('port-forward')){
 		const preload = join(directory, "runner-fixture.mjs");
 		if (initial) {
 			// Expire at durable intent, or start from a synthetic historical
-			// acceptance. Only event readback can follow the latter.
+			// acceptance. A checkpoint alone cannot select even a read session.
 			const boundary = beforeSubmit
 				? join(output, "submit-intent.json")
 				: join(directory, "received");
@@ -3057,6 +3040,9 @@ if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner
  };
  const original={sourceCommit:job.sourceCommit,imageDigest:job.imageDigest,frozen,authorizationRecordId:randomUUID(),submittedAt:Date.now()};
  const accepted={schemaVersion:4,hostSessionRef:"fixture-host-ref",operationId:executionId,result:{outcome:"accepted",status:"running"}};
+ if(${scenario === "ready-terminal-p3-completed"}) accepted.result.status="completed";
+ if(${scenario === "ready-terminal-p3-wrong-session"}) accepted.hostSessionRef="other-host";
+ if(${scenario === "ready-terminal-p3-wrong-operation"}) accepted.operationId="another-operation";
  const {runtimeRequestDigestV4}=await import(${JSON.stringify(new URL("../packages/contracts/src/runtime/index.ts", import.meta.url).href)});
  const hash=value=>createHash("sha256").update(value).digest("hex");
  const requestDigest=await runtimeRequestDigestV4({
@@ -3070,7 +3056,7 @@ if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner
   initialMeasurement:job.initialMeasurement,templateId:job.templateId,containerSha256:hash(job.initialContainerId),
   networkPolicyUidSha256:job.networkPolicyUidSha256,networkPolicySpecSha256:job.networkPolicySpecSha256})+"\\n";
  fs.writeFileSync(job.outputDirectory+"/submit-intent.json",intent,{mode:0o600,flag:"wx"});
- fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted,intentSha256:hash(intent)}),{mode:0o600,flag:"wx"});
+ fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted,intentSha256:hash(intent)})+"\\n",{mode:0o600,flag:"wx"});
  const originalRead=fs.promises.readFile;
  fs.promises.readFile=async(file,...args)=>{
   const result=await originalRead(file,...args);
@@ -3327,14 +3313,10 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				const posts = calls
 					.filter(([method]) => method === "POST")
 					.map(([, route]) => route);
-				assert.deepEqual(
-					posts,
-					afterSubmit && !wrongAttempt
-						? ["/internal/runtime/v4/events/read"]
-						: [],
-				);
-				if (afterSubmit) await stat(join(directory, "received"));
-				if (wrongAttempt) {
+				assert.deepEqual(posts, []);
+				if (afterSubmit) {
+					await stat(join(directory, "received"));
+					assert(!calls.some((args) => args.includes("preview-binding")));
 					assert.equal(
 						writerLog.split("\n")[1],
 						"initial-model-egress unavailable",
@@ -3354,14 +3336,6 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						createHash("sha256")
 							.update(await readFile(join(output, "submit-intent.json")))
 							.digest("hex"),
-					);
-				}
-				if (scenario === "ready-terminal-p3-completed") {
-					assert.deepEqual(
-						calls
-							.filter((args) => args.includes("preview-binding"))
-							.map((args) => args.at(-3)),
-						["model-facts", "count"],
 					);
 				}
 				assert.equal(

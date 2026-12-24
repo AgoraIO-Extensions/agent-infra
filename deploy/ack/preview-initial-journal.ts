@@ -9,11 +9,11 @@ const hash = (value: string | Buffer) => createHash("sha256").update(value).dige
 const same = (left: unknown, right: unknown) => assert(isDeepStrictEqual(left, right), drift);
 type Original = ReturnType<typeof initialHostIntent>;
 type Reference = { operationRef: string; attemptRef: string };
-type Attempt = Reference & { kind: "model"; executionId: string };
+export type InitialAttempt = Reference & { kind: "model"; executionId: string };
 type Check = Reference & { socketRef: string; writeSeq: number; checkSha256: string; deadline: number };
 const key = ({ operationRef, attemptRef }: Reference) => JSON.stringify([operationRef, attemptRef]);
 const path = "/internal/runtime/p3-preflight/v1/";
-type Read = (path: string, body: object) => Promise<string>;
+export type ReadInitialHost = (path: string, body: object) => Promise<string>;
 
 // Load only the shared contract in the executor's own tree. The fixed release
 // has no such consumer. Never evaluate a schema supplied by a Pod or a Job.
@@ -29,13 +29,13 @@ async function contract() {
 // This reader does not issue approvals, send V4 or sign an allow decision.
 export async function initialHostJournal(readOriginal: () => Original, publicKey: KeyObject, hostNonce: string, handoff: unknown) {
 	const v1 = await contract();
-	const original = readOriginal();
+	const original = structuredClone(readOriginal());
 	const { scope, binding, submittedAt } = original;
 	assert(publicKey.type === "public" && publicKey.asymmetricKeyType === "ed25519" &&
 		hash(publicKey.export({ type: "spki", format: "pem" })) === scope.grantPublicKeySha256, drift);
 	const signed = v1.P3PreflightHandoffV1Schema.parse(handoff);
-	assert(v1.verifyP3PreflightHandoffV1(signed, publicKey) && signed.binding.hostNonce === hostNonce, drift);
-	for (const [name, value] of Object.entries(binding)) same(signed.binding[name], value);
+	assert(v1.verifyP3PreflightHandoffV1(signed, publicKey), drift);
+	same(signed.binding, { ...binding, hostNonce });
 	for (const target of [signed.baseline, signed.observed]) {
 		assert(target.templateId === binding.template.templateId && hash(target.origin) === original.originSha256, drift);
 		same(target.peers.map(({ address }: { address: string }) => hash(address)).sort(), original.addresses);
@@ -50,7 +50,7 @@ export async function initialHostJournal(readOriginal: () => Original, publicKey
 	const sockets = new Set<string>();
 	const nonces = new Set<string>();
 	let reconciling = false;
-	function check(text: string, attempt: Attempt) {
+	function check(text: string, attempt: InitialAttempt) {
 		assert(!reconciling, drift);
 		const { request } = v1.P3PreflightCheckPullResponseV1Schema.parse(v1.parseP3PreflightJsonV1(text));
 		if (!request) return null;
@@ -74,7 +74,7 @@ export async function initialHostJournal(readOriginal: () => Original, publicKey
 	// not a list inferred from Host records. A missing row is not zero bytes.
 	const known = new Map<string, ReturnType<typeof initialAttemptEffect>>();
 	let prefix = { length: 0, digest: hash("[]") };
-	function read(text: string, attempts: readonly Attempt[]) {
+	function read(text: string, attempts: readonly InitialAttempt[]) {
 		const { records } = v1.P3PreflightRecordsResponseV1Schema.parse(v1.parseP3PreflightJsonV1(text));
 		assert(records.length >= prefix.length && hash(JSON.stringify(records.slice(0, prefix.length))) === prefix.digest, drift);
 		const groups = new Map(attempts.map(attempt => [key(attempt), [] as typeof records]));
@@ -92,23 +92,33 @@ export async function initialHostJournal(readOriginal: () => Original, publicKey
 		});
 		return { effects, prefix: { length: records.length, digest: hash(JSON.stringify(records)) } };
 	}
-	async function beforeCleanup(post: Read, attempts: readonly Attempt[]) {
+	const verifyNonce = (text: string) => {
+		assert(v1.P3PreflightNonceResponseV1Schema.parse(v1.parseP3PreflightJsonV1(text)).hostNonce === hostNonce, drift);
+	};
+	async function next(post: ReadInitialHost, attempt: InitialAttempt) {
+		same(readOriginal(), original);
+		verifyNonce(await post(path + "nonce", {}));
+		return check(await post(path + "checks/next", pull), attempt);
+	}
+	async function beforeCleanup(post: ReadInitialHost, attempts: readonly InitialAttempt[]) {
 		reconciling = true;
 		const ids = new Set(attempts.map(key));
 		assert(attempts.every(item => item.kind === "model" && item.executionId === binding.executionId &&
 			item.operationRef && item.attemptRef) && ids.size > 0 && ids.size === attempts.length &&
 			[...checks.keys(), ...known.keys()].every(id => ids.has(id)), drift);
-		const current = async () => {
-			same(readOriginal(), original);
-			const text = await post(path + "nonce", {});
-			assert(v1.P3PreflightNonceResponseV1Schema.parse(v1.parseP3PreflightJsonV1(text)).hostNonce === hostNonce, drift);
-		};
 		try {
-			await current();
+			same(readOriginal(), original);
+			verifyNonce(await post(path + "nonce", {}));
 			const result = read(await post(path + "records", pull), attempts);
-			await current();
+			same(readOriginal(), original);
+			// A lost final reply cannot erase the already matched write. A
+			// returned but invalid nonce (or a changed instance) is different:
+			// never attribute the new rows to the original Host in that case.
+			const nonce = await post(path + "nonce", {}).catch(() => undefined);
+			if (nonce !== undefined) verifyNonce(nonce);
 			prefix = result.prefix;
 			attempts.forEach((attempt, index) => known.set(key(attempt), { ...result.effects[index]! }));
+			if (nonce === undefined) throw new Error(drift);
 			return { scope, handoffSha256, recordsAvailable: true, effects: result.effects };
 		} catch {
 			// Lost tunnel, restarted Host, malformed or truncated records: never
@@ -121,7 +131,7 @@ export async function initialHostJournal(readOriginal: () => Original, publicKey
 			return { scope, handoffSha256, recordsAvailable: false, effects };
 		}
 	}
-	return { pull, check, beforeCleanup };
+	return { next, beforeCleanup };
 }
 
 // This reducer only sees records parsed by the canonical contract. It cannot

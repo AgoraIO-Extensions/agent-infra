@@ -16,6 +16,7 @@ import {
 	checkInitialModelEgress,
 	checkInitialReadback,
 	checkInitialRelayBinding,
+	initialAcceptance,
 	initialEgressLog,
 } from "../deploy/ack/template-model-egress.ts";
 import { observeRelay } from "../deploy/ack/template-model-egress-pod.mts";
@@ -385,7 +386,15 @@ for (const mode of [
 				submittedAt,
 				requestDigest,
 			} = intent;
+			const accepted = {
+				schemaVersion: 4,
+				hostSessionRef: "original-session",
+				operationId: frozen.executionId,
+				result: { outcome: "accepted", status: "running" },
+			};
+			const original = initialAcceptance(hash(intentBytes), accepted);
 			const checkpoint = {
+				accepted,
 				sourceCommit,
 				imageDigest,
 				frozen,
@@ -393,8 +402,31 @@ for (const mode of [
 				submittedAt,
 				intentSha256: hash(intentBytes),
 			};
-			checkInitialReadback(job, checkpoint, requestDigest);
+			assert.deepEqual(
+				checkInitialReadback(job, checkpoint, requestDigest, original),
+				accepted,
+			);
+			assert.throws(
+				() => checkInitialReadback(job, checkpoint, requestDigest),
+				drift,
+			);
+			const other = { ...accepted, operationId: "other" };
+			assert.throws(
+				() =>
+					checkInitialReadback(
+						job,
+						{ ...checkpoint, accepted: other },
+						requestDigest,
+						initialAcceptance(hash(intentBytes), other),
+					),
+				drift,
+			);
 			for (const change of [
+				{ accepted: undefined },
+				{ accepted: { ...accepted, hostSessionRef: "attacker-session" } },
+				{ accepted: { ...accepted, operationId: "wrong-execution" } },
+				{ accepted: { ...accepted, extra: true } },
+				{ acceptedSha256: original.acceptedSha256 },
 				{ frozen: { executionId: "other" } },
 				{ intentSha256: hash("other") },
 				{ intentSha256: undefined },
@@ -407,12 +439,13 @@ for (const mode of [
 							job,
 							{ ...checkpoint, ...change },
 							requestDigest,
+							original,
 						),
 					drift,
 				);
 			}
 			assert.throws(
-				() => checkInitialReadback(job, checkpoint, hash("other")),
+				() => checkInitialReadback(job, checkpoint, hash("other"), original),
 				drift,
 			);
 			for (const change of [
@@ -430,6 +463,7 @@ for (const mode of [
 							{ ...job, ...change },
 							checkpoint,
 							requestDigest,
+							original,
 						),
 					drift,
 				);
@@ -438,6 +472,10 @@ for (const mode of [
 				initialEgressLog(job, job.initialRelay, outputDirectory);
 			const absent = "initial-model-egress unavailable\n";
 			rmSync(file);
+			const inFlight = join(outputDirectory, "in-flight.json");
+			writeFileSync(inFlight, JSON.stringify(checkpoint), { mode: 0o600 });
+			assert.equal(line(), absent);
+			rmSync(inFlight);
 			assert.deepEqual(
 				JSON.parse(line().slice("initial-model-egress ".length)),
 				{

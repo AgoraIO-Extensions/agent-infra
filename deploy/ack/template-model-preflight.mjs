@@ -1136,11 +1136,14 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
 			}],
 		});
-		const rendered = (app?.render ?? renderTemplatePreflightPod)({
+		const input = {
 			job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
 			...(scope && { qualificationScope: scope }),
-		});
-		measurement?.checkInitialGrant(initialMeasurement, rendered.pod);
+		};
+		const render = app?.render ?? renderTemplatePreflightPod;
+		const rendered = measurement
+			? measurement.renderInitialTemplatePreflightPod(render, input, initialRelay, initialMeasurement)
+			: render(input);
 		return { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered };
 	})();
 	setProductionStage?.("measurement-reservation");
@@ -1280,8 +1283,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
 		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
 		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
+		const agentId = `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`;
+		const instance = initial && {
+			initialRelay, initialMeasurement, initialPodUid: measurementPod.metadata.uid,
+			initialContainerId: measurementPod.status.containerStatuses.find(item => item.name === "runtime")?.containerID,
+		};
 		const readLayout = (observed) => {
-			measurement?.checkInitialGrant(initialMeasurement, observed);
+			measurement?.checkInitialInstance({ ...job, ...instance, agentId }, observed);
 			if (!pvc) return { layout: {}, node: readNode(observed) };
 			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
 			assertQualificationServiceAccount(scope, facts.account);
@@ -1325,12 +1333,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
 			containerName: name, imageReference: podImageReference, imageDigest: job.imageDigest,
 			...(mirror && { qualificationMirrorPullSecret: mirror.pullSecretName }),
-			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
+			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			...(initial && {
-				initialRelay, initialMeasurement, modelEgress: job.modelEgress, dnsEgress: job.dnsEgress, validationContext: validationTarget,
-				initialPodUid: measurementPod.metadata.uid,
-				initialContainerId: measurementPod.status.containerStatuses.find(item => item.name === "runtime")?.containerID,
+				...instance, modelEgress: job.modelEgress, dnsEgress: job.dnsEgress, validationContext: validationTarget,
 				networkPolicyUidSha256: startingLayout.layout.networkPolicyUidSha256,
 				networkPolicySpecSha256: startingLayout.layout.networkPolicySpecSha256,
 			}),
@@ -1421,12 +1427,21 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 				if (initial) assert(verified?.jobSha256 === createHash("sha256").update(runnerBytes).digest("hex") &&
 					process.connected, "PREFLIGHT_NETWORK_DRIFT");
+				let readback;
+				if (initial) child.on("message", message => {
+					readback = readback === undefined ? message : null;
+				});
 				runnerStage = "runtime-submit";
 				setQualificationStage?.(runnerStage);
 				setPreviewStage?.("port-forward");
 				portForward = await startPortForward();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
-				return await exited;
+				const code = await exited;
+				if (initial && readback !== undefined) {
+					assert(measurement.isInitialReadback(initialMeasurement, readback), "PREFLIGHT_NETWORK_DRIFT");
+					await new Promise((resolve, reject) => process.send(readback, error => error ? reject(error) : resolve()));
+				}
+				return code;
 			} finally {
 				child.kill();
 			}

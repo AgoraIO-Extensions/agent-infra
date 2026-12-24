@@ -189,6 +189,10 @@ for (const mode of [
 	"job-changed",
 	"repeat",
 	"unsigned-exit",
+	"readback",
+	"readback-other-measure",
+	"readback-extra-field",
+	"readback-repeated",
 ]) {
 	test("initial preflight starts no new operation on " + mode, async (t) => {
 		const root = setup(t);
@@ -217,6 +221,7 @@ for (const mode of [
 		});
 		if (mode === "reordered-jobs") prepared.reverse();
 		let started = 0;
+		let stopped = false;
 		let received;
 		t.mock.method(child, "fork", (_cmd, [run], options) => {
 			assert.match(readFileSync(path, "utf8"), /attempt 1 run=421\/1 measure=/);
@@ -228,7 +233,10 @@ for (const mode of [
 			const worker = new EventEmitter();
 			worker.connected = true;
 			worker.stderr = new PassThrough();
-			worker.kill = () => worker.emit("close", null, "SIGTERM");
+			worker.kill = () => {
+				stopped = true;
+				worker.emit("close", null, "SIGTERM");
+			};
 			const digest = createHash("sha256")
 				.update(readFileSync(run))
 				.digest("hex");
@@ -237,6 +245,20 @@ for (const mode of [
 				sent(null);
 				if (mode === "timeout") return t.mock.timers.tick(20 * 60_000);
 				if (mode === "repeat") return worker.emit("message", digest);
+				if (mode.startsWith("readback")) {
+					const notice = {
+						measureId: measurement.measureId,
+						readbackSha256: createHash("sha256")
+							.update("receipt")
+							.digest("hex"),
+					};
+					if (mode === "readback-other-measure") notice.measureId = "other";
+					if (mode === "readback-extra-field") notice.extra = "writer-only";
+					worker.emit("message", notice);
+					if (mode === "readback-repeated") worker.emit("message", notice);
+					if (!stopped) worker.emit("close", 0, null);
+					return;
+				}
 				if (mode === "intent") {
 					const output = join(root, "codex-r1");
 					mkdirSync(output);
@@ -306,6 +328,10 @@ for (const mode of [
 			assert.equal(received, undefined);
 		const record = readFileSync(path, "utf8");
 		assert.doesNotMatch(record, /passed|writer-only|unrecognized response/);
+		if (mode.startsWith("readback")) {
+			assert.equal(stopped, mode !== "readback");
+			assert.match(record, /initial-model-egress unavailable/);
+		}
 		if (mode === "next-template")
 			assert.match(record, /PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED/);
 		if (mode === "timeout") assert.match(record, /code=TIMEOUT/);

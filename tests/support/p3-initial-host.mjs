@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { initialAttemptEffect } from "../../deploy/ack/preview-initial-journal.ts";
 import {
-	checkInitialHostLaunch,
-	initialHostLaunch,
+	checkInitialInstance,
 	initialMeasurement,
+	renderInitialTemplatePreflightPod,
 } from "../../deploy/ack/preview-initial-measurement.ts";
 import { effectiveTemplatePreflightRuntimeInputs } from "../../deploy/ack/production-template-measurement.ts";
 import { renderTemplatePreflightPod } from "../../deploy/ack/template-model-preflight.mjs";
@@ -79,6 +79,7 @@ export function initialHostFixture({
 	deadline,
 	outputDirectory,
 	serviceToken = "isolated-service-fixture",
+	render = renderTemplatePreflightPod,
 }) {
 	const codex = templateId === "codex";
 	const imageDigest = "sha256:" + hash(templateId + (transport ?? "native"));
@@ -178,7 +179,7 @@ export function initialHostFixture({
 		},
 	};
 	const { modelEndpoint } = effectiveTemplatePreflightRuntimeInputs(job);
-	const rendered = renderTemplatePreflightPod({
+	const parameters = {
 		job,
 		owner,
 		publicKey: publicKey.export({ type: "spki", format: "pem" }),
@@ -199,16 +200,20 @@ export function initialHostFixture({
 			],
 		}),
 		serviceToken,
-	});
+	};
+	const ordinary = render(parameters);
+	const rendered = renderInitialTemplatePreflightPod(
+		render,
+		parameters,
+		initial.initialRelay,
+		initial.initialMeasurement,
+	);
 	const { pod, networkPolicy } = structuredClone(rendered);
-	const runtime = pod.spec.containers[0];
-	assert.equal(runtime.command, undefined);
-	assert.equal(runtime.args, undefined);
-	Object.assign(runtime, initialHostLaunch(initial));
-	checkInitialHostLaunch(initial, pod);
+	assert.equal(ordinary.pod.spec.containers[0].command, undefined);
+	assert.equal(ordinary.pod.spec.containers[0].args, undefined);
 	assert.deepEqual(
 		pod.spec.containers.slice(1),
-		rendered.pod.spec.containers.slice(1),
+		ordinary.pod.spec.containers.slice(1),
 	);
 	const containerID = "containerd://" + hash(owner);
 	pod.metadata.uid = randomUUID();
@@ -229,5 +234,12 @@ export function initialHostFixture({
 		networkPolicyUidSha256: hash(networkPolicy.metadata.uid),
 		networkPolicySpecSha256: hash(JSON.stringify(networkPolicy.spec)),
 	};
-	return { runner, pod, networkPolicy, binding: rendered.binding };
+	checkInitialInstance(runner, pod);
+	return {
+		runner,
+		pod,
+		networkPolicy,
+		binding: rendered.binding,
+		attestation: rendered.attestation,
+	};
 }

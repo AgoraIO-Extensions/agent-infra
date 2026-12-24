@@ -134,7 +134,7 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	const diagnostic = readPreviewPreflightFailure(result.status, result.stderr) ??
 		(result.status === 0 ? { stage: "runtime-submit", code: "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED" } :
 			{ stage: "unknown", code: result.timedOut ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" });
-	writeFileSync(log, initialEgressLog({ ...job, initialMeasurement: measurement }, approval, directory));
+	writeFileSync(log, initialEgressLog({ ...job, initialMeasurement: measurement }, approval, directory, result.readbackSha256));
 	writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
 	throw new Error(failure, { cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" } });
 }

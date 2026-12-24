@@ -32,6 +32,15 @@ export function checkInitialSigner(measurement: InitialMeasurement, key: KeyObje
 		hash(createPublicKey(key).export({ type: "spki", format: "pem" })) === measurement.grantPublicKeySha256, drift);
 }
 
+// Only this digest and the original measurement ID may return on the two
+// private IPC hops. The digest conveys no permission to start another step.
+export function isInitialReadback(measurement: InitialMeasurement, value: unknown):
+	value is { measureId: string; readbackSha256: string } {
+	return !!value && typeof value === "object" && "readbackSha256" in value &&
+		typeof value.readbackSha256 === "string" && /^[a-f0-9]{64}$/u.test(value.readbackSha256) &&
+		isDeepStrictEqual(value, { measureId: measurement.measureId, readbackSha256: value.readbackSha256 });
+}
+
 type Container = {
 	name: string; image?: string; command?: string[]; args?: string[];
 	env?: { name: string; value?: string }[]; envFrom?: unknown[];
@@ -64,7 +73,7 @@ export function checkInitialGrant(measurement: InitialMeasurement, pod: Pod) {
 }
 
 export type InitialHostJob = {
-	namespace: string; sourceCommit: string; templateId: string; driver: string; transport?: string; protocol: string;
+	namespace: string; sourceCommit: string; templateId: string; agentId: string; driver: string; transport?: string; protocol: string;
 	imageReference: string; imageDigest: string; configurationRevision: string; runtimeConfigVersion: string;
 	modelId: string; modelOptionId: string; reasoningLevel: string;
 	initialRelay: { runId?: string; attempt?: string; executorSha?: string; pendingAt: number; deadline: number };
@@ -98,10 +107,34 @@ export function checkInitialHostLaunch(job: InitialHostJob, pod: Pod) {
 	const expected = expectedHostLaunch(job);
 	const { runtime, literal } = initialContainer(job.initialMeasurement, pod);
 	assert(/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && job.imageReference.endsWith("@" + job.imageDigest) &&
+		literal("AGENT_INFRA_RUNTIME_AGENT_ID") === job.agentId &&
 		runtime.image === job.imageReference && isDeepStrictEqual(runtime.command, expected.command) &&
 		isDeepStrictEqual(runtime.args, expected.args) && literal("AGENT_INFRA_RUNTIME_DRIVER") === job.driver &&
+		!runtime.env?.some(item => item.name === "AGENT_INFRA_RUNTIME_TEMPLATE_VALIDATION_POD" ||
+			item.name === "AGENT_INFRA_RUNTIME_TEXT_ONLY") &&
 		(job.transport === undefined ? !runtime.env?.some(item => item.name === "AGENT_INFRA_RUNTIME_TRANSPORT") :
 			literal("AGENT_INFRA_RUNTIME_TRANSPORT") === job.transport), drift);
+}
+
+// The dispatch executor composes the original App render. Keep the protected
+// measurement out of the App Job and never overwrite an unexpected entrypoint.
+type RenderInput = {
+	job: Omit<InitialHostJob, "initialRelay" | "initialMeasurement" | "agentId">;
+	owner: string; textOnly?: boolean; qualificationScope?: unknown;
+};
+export function renderInitialTemplatePreflightPod<I extends RenderInput, R extends { pod: Pod }>(
+	render: (input: I) => R, input: I, initialRelay: InitialHostJob["initialRelay"], measurement: InitialMeasurement,
+) {
+	const agentId = "template-validation-agent-" + input.job.templateId + "-" + input.owner.slice(0, 8);
+	const job = { ...input.job, initialRelay, initialMeasurement: measurement, agentId };
+	assert(job.namespace === "agent-infra-preview-p3" && !input.textOnly && !input.qualificationScope, drift);
+	const rendered = render(input);
+	checkInitialGrant(measurement, rendered.pod);
+	if (job.sourceCommit === p3Application) return rendered;
+	const { runtime } = initialContainer(measurement, rendered.pod);
+	Object.assign(runtime, initialHostLaunch(job));
+	checkInitialHostLaunch(job, rendered.pod);
+	return rendered;
 }
 
 type Instance = { initialMeasurement: InitialMeasurement; initialPodUid: string; initialContainerId: string };
@@ -125,6 +158,13 @@ export function checkInitialRuntime(job: Instance, pod: RunningPod) {
 export function checkInitialHostInstance(job: Instance & InitialHostJob, pod: RunningPod) {
 	checkInitialHostLaunch(job, pod);
 	checkInstance(job, pod);
+}
+
+// Both Ready and final readback use the first observed identity. Neither the
+// Pod's argv nor an App renderer gets to choose the expected entry.
+export function checkInitialInstance(job: Instance & InitialHostJob, pod: RunningPod) {
+	if (job.sourceCommit === p3Application) checkInitialRuntime(job, pod);
+	else checkInitialHostInstance(job, pod);
 }
 
 // The job and the writer's expectation travel separately. The private pipe
@@ -155,6 +195,7 @@ export async function runInitialMeasurement(workspace: string, file: string, job
 	const expected = hash(job);
 	let stderr = "";
 	let matched = false;
+	let readbackSha256: string | undefined;
 	let timedOut = false;
 	let failed = false;
 	function stop() {
@@ -169,12 +210,17 @@ export async function runInitialMeasurement(workspace: string, file: string, job
 		});
 		child.on("error", stop);
 		child.on("message", received => {
+			if (matched && !failed && readbackSha256 === undefined && isInitialReadback(measurement, received)) {
+				readbackSha256 = received.readbackSha256;
+				return;
+			}
 			if (matched || received !== expected || failed || !child.connected) return stop();
 			matched = true;
 			child.send(measurement, (error: Error | null) => { if (error) stop(); });
 		});
-		return await new Promise<{ status: number | null; signal: NodeJS.Signals | null; stderr: string; timedOut: boolean }>(resolve => {
-			child.once("close", (status, signal) => resolve({ status: failed || !matched ? null : status, signal, stderr, timedOut }));
+		return await new Promise<{ status: number | null; signal: NodeJS.Signals | null; stderr: string; timedOut: boolean; readbackSha256?: string }>(resolve => {
+			child.once("close", (status, signal) => resolve({ status: failed || !matched ? null : status, signal, stderr, timedOut,
+				readbackSha256: failed ? undefined : readbackSha256 }));
 		});
 	} finally {
 		clearTimeout(timer);
