@@ -3160,6 +3160,7 @@ test("published historical Workers pass explicit and atomic rollback without a D
 		"deploy/ack/worker-network-source.ts",
 		probe,
 		"deploy/ack/networkpolicy-evidence.ts",
+		"deploy/ack/preview-initial-probe.ts",
 		"deploy/ack/preview-agent-admission.ts",
 		"deploy/ack/postgres-hba.ts",
 		"deploy/ack/file-storage-secret.ts",

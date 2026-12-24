@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { cpSync, mkdtempSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+	cleanup,
+	recordProbeStepV1,
+} from "../../deploy/ack/networkpolicy-probe.mjs";
+import { cluster } from "./networkpolicy-probe-cluster.mjs";
+import { initialApi } from "./p3-initial-delete.mjs";
+
+export const initialImage =
+	"registry.example/project/agent-infra/ack-4438-receiver@sha256:149a5a3398faae28915644e6cda909b01b2f7e3dbd30f03b1fed1cfd6e162621";
+const config =
+	"sha256:71e04869b201d10e41141e34aa58c258ab30c41b7ce2b8c4d981f471a9e7989a";
+
+export function measurementCopy(root, dir, index) {
+	const copy = mkdtempSync(join(root, "measurement-"));
+	for (const file of ["run.json", "manifests/n" + index])
+		cpSync(join(dir, file), join(copy, file), { recursive: true });
+	return copy;
+}
+
+function workloads(world, names) {
+	const get = (kind, name) => world.objects.get(kind + "/" + name);
+	const deployment = get("deployment", names.target);
+	const rs = get("replicaset", names.target + "-rs");
+	const target = get("pod", names.target + "-pod");
+	const worker = get("pod", names.sourceWorker);
+	const other = get("pod", names.sourceOther);
+	return {
+		deployment,
+		template: deployment.spec.template,
+		rs,
+		target,
+		worker,
+		other,
+	};
+}
+
+// The generic network fixture has no registry or controller status. Supply
+// independent API snapshots only for the initial p3 path.
+export function initialStatus(world, names, namespace) {
+	const { deployment, rs, target, worker, other } = workloads(world, names);
+	const owner = ({ apiVersion, kind, metadata }) => [
+		{
+			apiVersion,
+			kind,
+			name: metadata.name,
+			uid: metadata.uid,
+			controller: true,
+		},
+	];
+	rs.kind = "ReplicaSet";
+	rs.apiVersion = "apps/v1";
+	rs.metadata.namespace = namespace;
+	rs.metadata.ownerReferences = owner(deployment);
+	rs.spec = {
+		replicas: 1,
+		template: structuredClone(deployment.spec.template),
+	};
+	target.kind = "Pod";
+	target.apiVersion = "v1";
+	target.metadata.namespace = namespace;
+	target.metadata.ownerReferences = owner(rs);
+	target.spec = structuredClone(target.spec);
+	for (const [pod, imageID] of [
+		[target, "docker-pullable://" + initialImage],
+		[worker, "containerd://" + config],
+		[other, initialImage],
+	]) {
+		const uid = pod.metadata.uid;
+		pod.metadata.annotations["k8s.aliyun.com/eci-instance-id"] =
+			"eci-test" + uid.split("-")[0];
+		Object.assign(pod.spec, {
+			serviceAccountName: "default",
+			serviceAccount: "default",
+			dnsPolicy: "ClusterFirst",
+			restartPolicy: "Always",
+			schedulerName: "default-scheduler",
+			terminationGracePeriodSeconds: 30,
+		});
+		pod.spec.tolerations.push(
+			...["not-ready", "unreachable"].map((condition) => ({
+				key: "node.kubernetes.io/" + condition,
+				operator: "Exists",
+				effect: "NoExecute",
+				tolerationSeconds: 300,
+			})),
+		);
+		assert.deepEqual(pod.spec.imagePullSecrets, [{ name: "registry-reader" }]);
+		const [container] = pod.spec.containers;
+		assert.equal(container.image, initialImage);
+		container.imagePullPolicy = "IfNotPresent";
+		pod.status.conditions = [{ type: "Ready", status: "True" }];
+		Object.assign(pod.status.containerStatuses[0], {
+			name: container.name,
+			state: { running: { startedAt: new Date().toISOString() } },
+			image: initialImage,
+			imageID,
+			containerID: "containerd://" + uid,
+		});
+	}
+}
+
+const status = (pod) => pod.status.containerStatuses[0];
+const wrongImage = initialImage.replace("/project/", "/elsewhere/");
+const roles = ["template", "target", "worker", "other"];
+
+// Each case begins with the original live identities and the same approved
+// manifests. No changes to the draft, renderer or invocation are involved.
+export async function checkInitialReadback({ root, dir, world, plan }) {
+	const { namespace, nodes, initialTarget } = plan;
+	const { names } = nodes[0];
+	const attempt = async (mutate, error, after = false, abort = false) => {
+		const copy = measurementCopy(root, dir, 0);
+		const isolated = cluster();
+		isolated.state.namespaceUid = initialTarget.namespace.uid;
+		isolated.state.kubeSystemUid = initialTarget.clusterUid;
+		for (const [key, item] of world.objects)
+			isolated.objects.set(key, structuredClone(item));
+		const kubectl = initialApi(isolated);
+		const live = workloads(isolated, names);
+		if (!after) mutate(live);
+		let sent = 0;
+		const measure = () =>
+			recordProbeStepV1({
+				dir: copy,
+				namespace,
+				index: 0,
+				step: "allow",
+				kubectl,
+				async exec(args) {
+					sent++;
+					assert(after);
+					const response = await isolated.exec(args);
+					mutate(live);
+					return response;
+				},
+			});
+		await assert.rejects(measure, error);
+		assert.equal(sent, after ? 1 : 0);
+		if (!abort) return;
+		const result = JSON.parse(readFileSync(join(copy, "results/n0.json")));
+		assert.deepEqual(result.steps, {});
+		assert.equal(result.failed.step, "allow");
+		assert.equal(result.sourceWorkerUid, live.worker.metadata.uid);
+		await assert.rejects(measure, /STEP_OUT_OF_ORDER/);
+		const clear = () => cleanup({ dir: copy, namespace, kubectl });
+		live.worker.metadata.uid = initialTarget.namespace.uid;
+		assert.throws(clear, /CLEANUP_UID_CHANGED/);
+		assert.equal(isolated.state.deletes.length, 0);
+		live.worker.metadata.uid = result.sourceWorkerUid;
+		const receipt = clear();
+		assert.equal(receipt.status, "cleaned");
+		assert.equal(receipt.deleted.length, 4);
+		assert(receipt.deleted.every((item) => item.resourceVersion === "41"));
+		assert.equal(isolated.objects.size, 0);
+		assert.deepEqual(clear(), receipt);
+		assert.equal(isolated.state.deletes.length, 4);
+	};
+	for (const role of roles) {
+		for (const change of [
+			(spec) => delete spec.imagePullSecrets,
+			(spec) => (spec.imagePullSecrets = [{ name: "unapproved" }]),
+			(spec) => spec.imagePullSecrets.push({ name: "additional" }),
+			(spec) => (spec.containers[0].image = wrongImage),
+			(spec) => (spec.containers[0].command = ["node", "--version"]),
+			(spec) => (spec.containers[0].args = ["other"]),
+		])
+			await attempt((live) => change(live[role].spec), /PROBE_POD_CHANGED/);
+	}
+	for (const mutate of [
+		({ worker }) => (worker.spec.automountServiceAccountToken = true),
+		({ other }) => (other.spec.serviceAccountName = "different"),
+		({ template }) => (template.spec.nodeSelector.type = "ecs"),
+		({ worker }) => (worker.spec.initContainers = [{}]),
+		({ worker }) => (worker.spec.volumes = [{ name: "extra" }]),
+		({ other }) => (other.spec.containers[0].envFrom = [{ secretRef: {} }]),
+		({ target }) => delete target.spec.containers[0].securityContext,
+		({ rs }) => delete rs.spec.template.spec.imagePullSecrets,
+	])
+		await attempt(mutate, /PROBE_POD_CHANGED/);
+	for (const mutate of [
+		({ target }) => (target.metadata.ownerReferences[0].controller = false),
+		({ target }) => (target.metadata.ownerReferences[0].name = "foreign"),
+		({ rs }) =>
+			(rs.metadata.ownerReferences[0].uid = initialTarget.namespace.uid),
+		({ rs }) => (rs.metadata.namespace = "foreign"),
+		({ deployment }) => (deployment.metadata.deletionTimestamp = "unknown"),
+		({ other }) => (other.metadata.ownerReferences = [{}]),
+	])
+		await attempt(mutate, /PROBE_CONTROLLER_MISSING/);
+	for (const role of ["target", "worker", "other"]) {
+		for (const value of [
+			undefined,
+			wrongImage,
+			"unknown://" + initialImage,
+			initialImage.split("@")[1], // bare child is not a config ID
+			initialImage.split("@")[0] + "@" + config, // config is not a repo digest
+			"containerd://sha256:" + "e".repeat(64),
+		])
+			await attempt(
+				(live) => (status(live[role]).imageID = value),
+				/PROBE_RUNTIME_UNPROVEN/,
+			);
+	}
+	for (const mutate of [
+		({ other }) => (other.status.phase = "Pending"),
+		({ other }) => (other.status.conditions[0].status = "False"),
+		({ worker }) => delete worker.status.conditions,
+		({ worker }) => (worker.status.containerStatuses = []),
+		({ worker }) => (status(worker).ready = false),
+		({ target }) => (status(target).started = false),
+		({ worker }) => delete status(worker).state.running.startedAt,
+		({ worker }) => (status(worker).restartCount = 1),
+		({ other }) => (status(other).state = { waiting: {} }),
+		({ other }) => delete status(other).containerID,
+		({ worker }) => (status(worker).image = wrongImage),
+		({ worker }) => (worker.spec.nodeName = "foreign"),
+	])
+		await attempt(mutate, /PROBE_RUNTIME_UNPROVEN/);
+	await attempt(
+		({ worker }) => delete worker.spec.imagePullSecrets,
+		/PROBE_POD_CHANGED/,
+		false,
+		true,
+	);
+	// The replacement digest representation is valid in isolation but cannot
+	// describe the same observation across the exec boundary.
+	await attempt(
+		({ worker }) => (status(worker).imageID = initialImage),
+		/PROBE_RUNTIME_CHANGED/,
+		true,
+		true,
+	);
+	await attempt(
+		({ other }) => (status(other).containerID = "containerd://changed"),
+		/PROBE_RUNTIME_CHANGED/,
+		true,
+	);
+	await attempt(
+		({ rs, target }) => {
+			rs.metadata.uid = initialTarget.namespace.uid;
+			target.metadata.ownerReferences[0].uid = rs.metadata.uid;
+		},
+		/PROBE_RUNTIME_CHANGED/,
+		true,
+	);
+}
+
+export function checkInitialAssembly(world, plan, assemble) {
+	assert.equal(plan.nodes.length, 4);
+	for (const [index, role] of roles.entries()) {
+		const live = workloads(world, plan.nodes[index].names);
+		const ref = live[role].spec.imagePullSecrets[0];
+		const approved = ref.name;
+		ref.name = "unapproved";
+		assert.throws(assemble, /PROBE_POD_CHANGED/);
+		ref.name = approved;
+		if (role === "template") continue;
+		const state = status(live[role]);
+		const id = state.imageID;
+		delete state.imageID;
+		assert.throws(assemble, /PROBE_RUNTIME_UNPROVEN/);
+		state.imageID = id;
+		const uid = live[role].metadata.uid;
+		live[role].metadata.uid = plan.initialTarget.namespace.uid;
+		assert.throws(assemble, /PROBE_RUNTIME_CHANGED|PROBE_TARGET_CHANGED/);
+		live[role].metadata.uid = uid;
+	}
+}
