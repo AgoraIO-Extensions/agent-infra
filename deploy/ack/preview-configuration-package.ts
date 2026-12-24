@@ -350,6 +350,23 @@ function sourceSecret(kube: Kube): Secret | undefined {
 	return secret;
 }
 
+function deployInputBinding(kube: Kube) {
+	const raw = kube(["get", "secret", "p3-deploy-input", "-n", previewConfigurationControlNamespace, "-o", "json"]);
+	let secret: Secret & { data?: Record<string, string> };
+	try { secret = JSON.parse(raw); } catch { throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE"); }
+	assert(secret.apiVersion === "v1" && secret.kind === "Secret" && secret.type === "Opaque" &&
+		secret.metadata?.name === "p3-deploy-input" && secret.metadata.namespace === previewConfigurationControlNamespace,
+		"PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	const encoded = secret.data?.["binding.json"];
+	if (!encoded) throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	let binding: Record<string, unknown>;
+	try { binding = JSON.parse(Buffer.from(encoded, "base64").toString("utf8")); } catch { throw new Error("PREVIEW_ORDINARY_STAGE_UNAVAILABLE"); }
+	const stage = binding.p3Stage;
+	const previousRun = binding.previousRun;
+	assert(typeof stage === "string" && Number.isSafeInteger(previousRun) && previousRun > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+	return { stage, previousRun, binding };
+}
+
 function currentConfiguration(secret: Secret) {
 	const data = secret.data!;
 	assert(!["helm-repository", "helm-deploy-key", "known-hosts"].some(key => Object.hasOwn(data, key)));
@@ -372,7 +389,7 @@ export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewCon
 export function provisionPreviewConfigurationPackage(
 	packageInput: PreviewConfigurationPackageV1 | Uint8Array,
 	kube: Kube,
-	expected?: { version?: string; resourceVersion?: string; stage?: string; previousRun?: number },
+	expected?: { version?: string; resourceVersion?: string },
 ) {
 	const bytes = packageInput instanceof Uint8Array ? Buffer.from(packageInput) : encodePreviewConfigurationPackage(packageInput);
 	const value = parsePreviewConfigurationPackage(bytes.toString("base64"));
@@ -389,15 +406,15 @@ export function provisionPreviewConfigurationPackage(
 	if (ordinaryEncoded) {
 		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
 		// A source write is never allowed to establish an ordinary stage by
-		// itself. The caller must bind it to the deploy input that selected the
-		// stage and the immediately preceding run before this function can CAS.
-		const stage = expected?.stage;
-		const previousRun = expected?.previousRun;
-		assert(stage && Number.isSafeInteger(previousRun) && previousRun > 0, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+		// itself. Read the protected deploy-input binding rather than accepting
+		// stage or previousRun from a caller-controlled CLI argument.
+		const { stage, previousRun, binding } = deployInputBinding(kube);
 		ordinaryDiffStage(stage);
 		assert(stage === "ordinary"
 			? ordinary.previousApply.run === previousRun
 			: ordinary.previousApply.run < previousRun, "PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+		assert(binding.ordinaryDiffDigest === ordinary.diffDigest && binding.ordinarySource?.uid === ordinary.previousApply.source.uid &&
+			binding.ordinarySource?.resourceVersion === ordinary.previousApply.source.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");
 		const old = currentConfiguration(before).package;
 		const previousEncoded = old.files[previewOrdinaryDiffPath];
 		if (previousEncoded) {
@@ -455,14 +472,13 @@ export function provisionPreviewConfigurationPackage(
 
 if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {
 	try {
-		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion, expectedStage, expectedPreviousRun] = process.argv.slice(2);
+		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion] = process.argv.slice(2);
 		assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
 		protectedPackagePath(packageFile);
 		const value = readPreviewConfigurationPackageFile(packageFile);
 		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
-		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion || expectedStage || expectedPreviousRun
-			? { ...(expectedVersion ? { version: expectedVersion } : {}), ...(expectedResourceVersion ? { resourceVersion: expectedResourceVersion } : {}),
-				...(expectedStage ? { stage: expectedStage } : {}), ...(expectedPreviousRun ? { previousRun: Number(expectedPreviousRun) } : {}) }
+		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion
+			? { ...(expectedVersion ? { version: expectedVersion } : {}), ...(expectedResourceVersion ? { resourceVersion: expectedResourceVersion } : {}) }
 			: undefined);
 		console.log("PREVIEW_CONFIGURATION_PACKAGE_PROVISIONED");
 	} catch {

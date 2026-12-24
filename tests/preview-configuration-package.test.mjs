@@ -287,7 +287,20 @@ test("ordinary source writes require the selected stage and previous Apply befor
 	};
 	let writes = 0;
 	let nextResourceVersion = 7;
+	let deployInput = {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name: "p3-deploy-input",
+			namespace: "agent-infra-preview-control",
+			resourceVersion: "3",
+		},
+		data: {},
+	};
 	const kube = (args, input) => {
+		if (args[0] === "get" && args[2] === "p3-deploy-input")
+			return JSON.stringify(deployInput);
 		if (args[0] === "get") return current ? JSON.stringify(current) : "";
 		if (args[0] === "replace") {
 			writes++;
@@ -356,11 +369,18 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/,
 	);
 	assert.equal(writes, 1);
+	deployInput.data["binding.json"] = Buffer.from(
+		JSON.stringify({
+			slot: "p3",
+			p3Stage: "ordinary",
+			previousRun: 42,
+			ordinaryDiffDigest: descriptor.diffDigest,
+			ordinarySource: descriptor.previousApply.source,
+		}),
+	).toString("base64");
 	provisionPreviewConfigurationPackage(next, kube, {
 		version: value.version,
 		resourceVersion: before.metadata.resourceVersion,
-		stage: "ordinary",
-		previousRun: 42,
 	});
 	assert.equal(writes, 2);
 });

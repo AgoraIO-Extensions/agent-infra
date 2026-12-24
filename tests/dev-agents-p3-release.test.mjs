@@ -1185,7 +1185,7 @@ async function stagedInstallation(t) {
 				"\n",
 		);
 	};
-	function record(stage, previous, revision, validUntil) {
+	function record(stage, previous, revision, validUntil, writeMarkers = true) {
 		const id = previous.id + 1;
 		const run = {
 			...namespace,
@@ -1240,7 +1240,7 @@ async function stagedInstallation(t) {
 		};
 		deployments.set(entry.jobs[8].id, receipt);
 		let stem = "deploy";
-		if (stage !== "install") {
+		if (stage !== "install" && writeMarkers) {
 			stem = `deploy.${previous.id}-1.${stage}`;
 			const initial = JSON.parse(readFileSync(join(f.dir, "deploy.intent")));
 			writeFileSync(
@@ -1254,7 +1254,7 @@ async function stagedInstallation(t) {
 				}),
 			);
 		}
-		writeFileSync(join(f.dir, stem + ".run"), id + "\n");
+		if (writeMarkers) writeFileSync(join(f.dir, stem + ".run"), id + "\n");
 		return { run, receipt, jobs: entry.jobs };
 	}
 	return { ...f, record, results, first: record("install", namespace, 2) };
@@ -1269,6 +1269,48 @@ test("a real-looking initial writer receipt cannot authorize a first adoption wi
 	denied(await f.call(nextDeploy(id, "pi")));
 	denied(await f.call(nextDeploy(id + 1, "codex")));
 	assert.equal(f.results.length, 1);
+});
+
+test("ordinary has one real dispatch reservation and a bounded receipt before codex", async (t) => {
+	const f = await stagedInstallation(t);
+	const installId = f.first.run.id;
+	const ordinaryRequest = () => f.call(nextDeploy(installId, "ordinary"));
+	f.sources.p3Reuse = async (head, run, stage) =>
+		head === reviewed && run === installId && stage === "ordinary";
+	assert.equal(await ordinaryRequest(), null);
+	assert.equal(
+		existsSync(join(f.dir, `deploy.${installId}-1.ordinary.intent`)),
+		true,
+	);
+	const ordinary = f.record(
+		"ordinary",
+		f.first.run,
+		3,
+		f.facts.now + 60_000,
+		false,
+	);
+	writeFileSync(
+		join(f.dir, `deploy.${installId}-1.ordinary.run`),
+		ordinary.run.id + "\n",
+	);
+	f.sources.p3Reuse = async (head, run, stage) =>
+		head === reviewed && run === ordinary.run.id && stage === "codex";
+	assert.equal(await f.call(nextDeploy(ordinary.run.id, "codex")), null);
+	assert.equal(
+		existsSync(join(f.dir, `deploy.${ordinary.run.id}-1.codex.intent`)),
+		true,
+	);
+});
+
+test("ordinary remains denied when its candidate reuse proof is absent", async (t) => {
+	const f = await stagedInstallation(t);
+	const installId = f.first.run.id;
+	f.sources.p3Reuse = async () => false;
+	denied(await f.call(nextDeploy(installId, "ordinary")));
+	assert.equal(
+		existsSync(join(f.dir, `deploy.${installId}-1.ordinary.intent`)),
+		false,
+	);
 });
 
 test("a confirmed installation with failed business acceptance can be withdrawn once, at expiry, from the exact successful attempt", async (t) => {

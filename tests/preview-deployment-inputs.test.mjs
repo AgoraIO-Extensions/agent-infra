@@ -26,6 +26,15 @@ import { piCheckpointSqlPath } from "../deploy/ack/pi-checkpoint-readonly.ts";
 import { browserSiteAdmissionName } from "../deploy/ack/preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "../deploy/ack/preview-browser-operator.ts";
 import {
+	configurationArchiveBytes,
+	configurationVersionBytes,
+	decodePreviewConfigurationPackage,
+	encodePreviewConfigurationPackage,
+	previewConfigurationArchivePath,
+	previewConfigurationPackageBinding,
+	previewConfigurationVersionPath,
+} from "../deploy/ack/preview-configuration-package.ts";
+import {
 	networkPolicyEnvironment,
 	verifyPreviewEvidenceNamespace,
 } from "../deploy/ack/preview-deploy.ts";
@@ -44,11 +53,17 @@ import {
 	verifyPreviewMaterialProjection,
 	verifyPreviewSlotMaterial,
 } from "../deploy/ack/preview-material.ts";
+import {
+	createPreviewOrdinaryDiff,
+	ordinaryPackageSnapshot,
+	previewOrdinaryDiffPath,
+} from "../deploy/ack/preview-ordinary-diff.ts";
+import { p3Application } from "../deploy/ack/preview-p3-sequence.ts";
 import { resolvePreviewRegistryTarget } from "../deploy/ack/preview-registry-target.ts";
 import { renderPreviewValues } from "../deploy/ack/preview-render-values.ts";
 import { previewOidcEvidence } from "../deploy/ack/preview-task-evidence.ts";
 import { networkPolicyDeploymentConfig } from "./support/networkpolicy-evidence.mjs";
-
+import { approvedBytes } from "./support/p3-preview-release.mjs";
 import {
 	fixtureClusterUid,
 	fixtureNamespaceUid,
@@ -1038,6 +1053,147 @@ test("p3 binds the pre-image check to the version and package even when there is
 	);
 	assert.deepEqual(JSON.parse(readFileSync(f.secretFile)).data, {});
 	assert.equal(existsSync(f.requests), false);
+});
+
+test("p3 readInputs takes ordinary reclaim only from the current input source", (t) => {
+	const f = publisher(t, "p3", "deploy");
+	f.commit();
+	const source = JSON.parse(readFileSync(f.sourceFile));
+	const before = decodePreviewConfigurationPackage(
+		source.data["configuration-package"],
+	).package;
+	before.sourceSha = p3Application;
+	before.namespaceUid = fixtureNamespaceUid;
+	before.files[".secrets/p3/material/installation.json"] = b64(
+		JSON.stringify({
+			...JSON.parse(
+				Buffer.from(
+					before.files[".secrets/p3/material/installation.json"],
+					"base64",
+				),
+			),
+			namespaceUid: fixtureNamespaceUid,
+		}),
+	);
+	const after = {
+		...before,
+		files: { ...before.files, "values-p3.yaml": b64("ordinary-change") },
+	};
+	const previousApply = {
+		run: 42,
+		attempt: 1,
+		creator: { run: 42, attempt: 1 },
+		source: { uid: source.metadata.uid, resourceVersion: "7" },
+		snapshot: ordinaryPackageSnapshot(before, 9),
+	};
+	const descriptor = createPreviewOrdinaryDiff({
+		before,
+		after,
+		previousApply,
+		purpose: "readInputs integration",
+		startsAt: Date.now() - 1000,
+		expiresAt: Date.now() + 60_000,
+	});
+	after.files[previewOrdinaryDiffPath] = b64(JSON.stringify(descriptor));
+	const packageBytes = encodePreviewConfigurationPackage(after);
+	const packageBinding = previewConfigurationPackageBinding(
+		after,
+		packageBytes,
+	);
+	source.metadata.resourceVersion = "8";
+	source.metadata.annotations["agent-infra.agora.io/p3-ordinary-reclaim"] =
+		JSON.stringify({
+			schemaVersion: 1,
+			mode: "normal",
+			uid: source.metadata.uid,
+			resourceVersion: "7",
+			creator: previousApply.creator,
+			complete: true,
+		});
+	source.data["configuration-package"] = packageBytes.toString("base64");
+	source.data["configuration-binding.json"] = b64(
+		JSON.stringify(packageBinding),
+	);
+	writeFileSync(f.sourceFile, JSON.stringify(source));
+	const archive = configurationArchiveBytes(after, packageBytes);
+	const version = configurationVersionBytes(after, packageBytes);
+	const files = {
+		...after.files,
+		[previewConfigurationArchivePath]: archive.toString("base64"),
+		[previewConfigurationVersionPath]: version.toString("base64"),
+	};
+	const packed = gzipSync(JSON.stringify(files));
+	const binding = {
+		slot: "p3",
+		commit: p3Application,
+		run: "44",
+		attempt: "1",
+		sha256: createHash("sha256").update(packed).digest("hex"),
+		p3Stage: "codex",
+		previousRun: 42,
+		previousVersion: after.version,
+		ordinaryDiffDigest: descriptor.diffDigest,
+		ordinarySource: { uid: source.metadata.uid, resourceVersion: "8" },
+		configurationVersion: after.version,
+		configurationSha256: packageBinding.packageSha256,
+	};
+	const target = JSON.parse(readFileSync(f.secretFile));
+	target.metadata = {
+		name: "p3-deploy-input",
+		namespace: "agent-infra-preview-control",
+		uid: "44444444-4444-4444-8444-444444444444",
+		resourceVersion: "9",
+		annotations: {
+			"agent-infra.agora.io/p3-ordinary-reclaim":
+				source.metadata.annotations["agent-infra.agora.io/p3-ordinary-reclaim"],
+		},
+	};
+	target.data = {
+		"inputs.gz": packed.toString("base64"),
+		"binding.json": b64(JSON.stringify(binding)),
+	};
+	writeFileSync(f.secretFile, JSON.stringify(target));
+	const env = {
+		...f.env,
+		GITHUB_RUN_ID: "44",
+		GITHUB_RUN_ATTEMPT: "1",
+		PREVIEW_CONFIGURATION_VERSION: after.version,
+	};
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: {
+				command: "deploy",
+				slot: "p3",
+				branch: "main",
+				source_sha: p3Application,
+				browser_declaration: approvedBytes(),
+			},
+		}),
+	);
+	const wrongSource = structuredClone(source);
+	delete wrongSource.metadata.annotations[
+		"agent-infra.agora.io/p3-ordinary-reclaim"
+	];
+	writeFileSync(f.sourceFile, JSON.stringify(wrongSource));
+	assert.throws(
+		() =>
+			readInputs(join(f.dir, "wrong-source"), "fake", p3Application, env, "p3"),
+		/PREVIEW_(?:ORDINARY_DIFF_UNAVAILABLE|DEPLOY_INPUT_INVALID)/u,
+	);
+	writeFileSync(f.sourceFile, JSON.stringify(source));
+	mkdirSync(join(f.dir, "current-source"));
+	const root = readInputs(
+		join(f.dir, "current-source"),
+		"fake",
+		p3Application,
+		env,
+		"p3",
+	);
+	assert.equal(
+		existsSync(join(root, "environments/p3/ordinary-diff.json")),
+		true,
+	);
 });
 
 test("p3 source check validates only the current named package and performs no private Git operations", (t) => {

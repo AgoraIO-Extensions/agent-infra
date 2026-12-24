@@ -1010,6 +1010,18 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	check(slot === expectedSlot);
 	const paths = slotPaths(slot);
 	const data = getSecret(config, slot + "-deploy-input", env).data;
+	// Sequence reclaim belongs to the protected p3 input source. The deploy
+	// input Secret only carries the consumer binding and must never be treated
+	// as the source object or its annotations.
+	const sourceSecret = slot === "p3" && p3SequenceRequest(inputs, id.attempt)
+		? inputSourceSecret(config, slot, env, true)
+		: undefined;
+	if (sourceSecret) protectedConfiguration(sourceSecret, true);
+	const sourceIdentity = sourceSecret && {
+		uid: sourceSecret.metadata.uid,
+		resourceVersion: sourceSecret.metadata.resourceVersion,
+	};
+	const sourceAnnotations = sourceSecret?.metadata.annotations;
 	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
 	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint &&
 		isDeepStrictEqual(bind.recovery, recovery) && isDeepStrictEqual(bind.sourceCleanup, sourceCleanup));
@@ -1054,11 +1066,11 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion !== ordinary.previousApply.source.resourceVersion);
 			if (bind.p3Stage !== "ordinary") {
 				let reclaim;
-				try { reclaim = JSON.parse(data.sourceAnnotations?.[previewOrdinaryReclaimAnnotation] ?? ""); } catch { reclaim = undefined; }
+				try { reclaim = JSON.parse(sourceAnnotations?.[previewOrdinaryReclaimAnnotation] ?? ""); } catch { reclaim = undefined; }
 				check(reclaim && (reclaim.mode === "normal" || reclaim.mode === "abort"));
 				verifyPreviewOrdinaryDiffReclaim({ descriptor: ordinary, readback: {
-					...reclaim, uid: data.sourceIdentity!.uid, resourceVersion: data.sourceIdentity!.resourceVersion,
-				}, mode: reclaim.mode, expectedSource: data.sourceIdentity });
+					...reclaim, uid: sourceIdentity!.uid, resourceVersion: sourceIdentity!.resourceVersion,
+				}, mode: reclaim.mode, expectedSource: sourceIdentity });
 			}
 			onSequence?.({ ...previous, stage: bind.p3Stage, ordinary, sourceIdentity: bind.ordinarySource });
 		} else {

@@ -17,7 +17,7 @@ import { bootstrapPreviewInstallation, prepareP3StatusAccess, preparePreviewName
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
-import { previewOrdinaryReclaimAnnotation, requirePreviewOrdinaryDiffReclaimed, verifyPreviewOrdinaryDiffReadback, verifyPreviewOrdinaryDiffReclaim } from "./preview-ordinary-diff.ts";
+import { parsePreviewOrdinaryDiff, previewOrdinaryReclaimAnnotation, requirePreviewOrdinaryDiffReclaimed, verifyPreviewOrdinaryDiffReadback, verifyPreviewOrdinaryDiffReclaim } from "./preview-ordinary-diff.ts";
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { readInputs, slotKubeconfig, type P3Input } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
@@ -274,6 +274,37 @@ type PreviewWriterIo = {
 	samplingNetwork?: Parameters<typeof samplePreviewBrowserSources>[0]["external"];
 };
 
+export function reclaimPreviewOrdinaryDiff(
+	kube: (args: string[], input?: string) => string,
+	descriptor: unknown,
+	expectedSource: { uid: string; resourceVersion: string },
+	mode: "normal" | "abort",
+) {
+	const object = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"]));
+	const source = object.metadata;
+	assert(source?.uid === expectedSource.uid && source?.resourceVersion === expectedSource.resourceVersion, "PREVIEW_ORDINARY_RECLAIM_SOURCE_CHANGED");
+	const existing = source.annotations?.[previewOrdinaryReclaimAnnotation];
+	if (existing) {
+		let saved;
+		try { saved = JSON.parse(existing); } catch { saved = undefined; }
+		assert(saved?.mode === "normal" || saved?.mode === "abort", "PREVIEW_ORDINARY_RECLAIM_CONFLICT");
+		assert(saved.complete === true && saved.mode === mode, "PREVIEW_ORDINARY_RECLAIM_CONFLICT");
+		const readback = { ...saved, uid: source.uid, resourceVersion: source.resourceVersion };
+		verifyPreviewOrdinaryDiffReclaim({ descriptor, readback, mode, expectedSource: { uid: source.uid, resourceVersion: source.resourceVersion } });
+		requirePreviewOrdinaryDiffReclaimed(readback);
+		return readback;
+	}
+	const annotation = JSON.stringify({ schemaVersion: 1, mode, uid: source.uid, resourceVersion: source.resourceVersion, creator: parsePreviewOrdinaryDiff(descriptor).previousApply.creator, complete: true });
+	object.metadata.annotations = { ...(source.annotations ?? {}), [previewOrdinaryReclaimAnnotation]: annotation };
+	kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(object));
+	const after = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"])).metadata;
+	const saved = JSON.parse(after?.annotations?.[previewOrdinaryReclaimAnnotation] ?? "");
+	const readback = { ...saved, uid: after?.uid, resourceVersion: after?.resourceVersion };
+	verifyPreviewOrdinaryDiffReclaim({ descriptor, readback, mode, expectedSource: { uid: after?.uid, resourceVersion: after?.resourceVersion } });
+	requirePreviewOrdinaryDiffReclaimed(readback);
+	return readback;
+}
+
 export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWriterIo = {}): Promise<void> {
 	const inputs = previewCommand(original);
 	const dispatch = dispatchSha(original)!;
@@ -317,28 +348,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		};
 		ordinaryReclaim = (mode) => {
 			if (!sequence?.ordinary || !sequence.sourceIdentity) return;
-			const object = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"]));
-			const source = object.metadata;
-			const existing = source?.annotations?.[previewOrdinaryReclaimAnnotation];
-			if (existing) {
-				let saved;
-				try { saved = JSON.parse(existing); } catch { saved = undefined; }
-				if (saved?.mode === mode && saved.complete === true) {
-					const readback = { uid: source?.uid, resourceVersion: source?.resourceVersion,
-						creator: sequence.ordinary.previousApply.creator, complete: true };
-					verifyPreviewOrdinaryDiffReclaim({ descriptor: sequence.ordinary, readback, mode, expectedSource: { uid: source?.uid, resourceVersion: source?.resourceVersion } });
-					return;
-				}
-			}
-			const before = { uid: source?.uid, resourceVersion: source?.resourceVersion };
-			const annotation = JSON.stringify({ schemaVersion: 1, mode, uid: before.uid, resourceVersion: before.resourceVersion, creator: sequence.ordinary.previousApply.creator, complete: true });
-			object.metadata.annotations = { ...(source?.annotations ?? {}), [previewOrdinaryReclaimAnnotation]: annotation };
-			kube(["replace", "-f", "-", "-o", "name"], JSON.stringify(object));
-			const after = JSON.parse(kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "-o", "json"])).metadata;
-			const readback = { uid: after?.uid, resourceVersion: after?.resourceVersion,
-				creator: sequence.ordinary.previousApply.creator, complete: true };
-			verifyPreviewOrdinaryDiffReclaim({ descriptor: sequence.ordinary, readback, mode, expectedSource: { uid: after?.uid, resourceVersion: after?.resourceVersion } });
-			requirePreviewOrdinaryDiffReclaimed(readback);
+			reclaimPreviewOrdinaryDiff(kube, sequence.ordinary, sequence.sourceIdentity, mode);
 		};
 		const slot = { id: inputs.slot, laneRoot, kubeconfig: config };
 		const lane = loadPreviewLane(slot);

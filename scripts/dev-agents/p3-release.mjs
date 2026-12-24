@@ -619,7 +619,25 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 	}
 	if (request.stage) {
 		assert(previous?.p3.run === request.previousRun);
-		if (request.stage.startsWith("withdraw-")) {
+		if (request.stage === "ordinary") {
+			// The ordinary transition is the first post-install receipt. Its
+			// validity window is created by that receipt and is checked when the
+			// next adoption is scheduled, so the install predecessor has no window
+			// to inherit here.
+			assert(
+				previous.p3.stage === "install" &&
+					previous.p3.validUntil === undefined &&
+					now < deadline,
+			);
+		} else if (request.stage === "codex") {
+			assert(
+				previous.p3.stage === "ordinary" &&
+					Number.isSafeInteger(previous.p3.validUntil) &&
+					previous.p3.validUntil > 0 &&
+					now < previous.p3.validUntil &&
+					now < deadline,
+			);
+		} else if (request.stage.startsWith("withdraw-")) {
 			assert(
 				Number.isSafeInteger(previous.p3.validUntil) &&
 					previous.p3.validUntil > 0 &&
