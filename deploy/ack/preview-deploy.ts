@@ -17,7 +17,7 @@ import { bootstrapPreviewInstallation, prepareP3StatusAccess, preparePreviewName
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
-import { p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { parsePreviewOrdinaryDiff, previewOrdinaryReclaimAnnotation, requirePreviewOrdinaryDiffReclaimed, verifyPreviewOrdinaryDiffReadback, verifyPreviewOrdinaryDiffReclaim } from "./preview-ordinary-diff.ts";
 import { readInputs, slotKubeconfig, type P3Input } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
@@ -32,6 +32,7 @@ import type { samplePreviewBrowserSources } from "./preview-source-run.ts";
 import { previewPendingCleanupLog, previewSourceCleanupTarget, readPreviewSourceRecovery } from "./preview-source-sampling.ts";
 import { completedAttempt, updateSlot } from "./preview-slot-writer.ts";
 import { main as previewStatus, previewRun, previewSource } from "./preview-status.ts";
+import type { pinOrdinaryPreflight } from "./preview-template-preflight.ts";
 import { checkoutSource } from "./source-checkout.ts";
 import { stepErrorCodes, stepErrorCodesText } from "./step-error-codes.ts";
 
@@ -340,7 +341,11 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
 		let sequence: P3Input | undefined;
 		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot, value => { sequence = value; });
+		if (inputs.command === "deploy" && inputs.slot === "p3" && inputs.sourceSha === p3Application && inputs.branch === "main")
+			assert(sequence, p3SequenceError);
+		let ordinary: ReturnType<typeof pinOrdinaryPreflight> | undefined;
 		const ordinaryGate = (phase: "reserve" | "deliver" | "apply") => {
+			ordinary?.readCurrent();
 			if (!sequence?.ordinary || !sequence.sourceIdentity) return;
 			verifyPreviewOrdinaryDiffReadback({ descriptor: sequence.ordinary, phase,
 				source: sequence.sourceIdentity, expectedSource: sequence.sourceIdentity });
@@ -480,6 +485,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			}
 			assert(!continuedUid || metadata.uid === continuedUid, "PREVIEW_REPLACE_TARGET_CHANGED");
 			checkEvidence(metadata.uid);
+			return metadata;
 		};
 		function bindContinuation(live: ReturnType<typeof readNamespace>, claimed: PreviewReplacement | undefined) {
 			if (inputs.command !== "deploy" || !live?.annotations?.[annotation("previous-uid")] ||
@@ -627,10 +633,28 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 						assert(p3Namespace && "namespacePrepared" in current && current.state === "incomplete" && current.namespacePrepared && !current.replacementPrepared &&
 							!candidatePresent && !stdioPresent, p3SequenceError);
 					} else {
-						assert(current.state === "deployed" && current.configurationVersion === previousVersion &&
+						assert("revision" in current && current.state === "deployed" && current.configurationVersion === previousVersion &&
 							current.sourceSha === inputs.sourceSha && current.branchSha256 === branchHash(inputs.branch) &&
 							current.sourceRun === `https://github.com/${repository}/actions/runs/${previousRun}/attempts/1` &&
 							!current.verificationRun && (withdrawal ? current.candidate?.state === "expired" : !current.candidate), p3SequenceError);
+						if (stage === "ordinary") {
+							const { snapshot } = sequence.ordinary.previousApply;
+							assert(assertMaterialsCurrent && !candidatePresent && !stdioPresent && p3Namespace?.uid === snapshot.namespaceUid &&
+								p3Namespace.labels?.["agent-infra.agora.io/bootstrap-id"] === snapshot.installationId, p3SequenceError);
+							const { pinOrdinaryPreflight }: typeof import("./preview-template-preflight.ts") =
+								await import(pathToFileURL(join(checkout, "deploy/ack/preview-template-preflight.ts")).href);
+							ordinary = pinOrdinaryPreflight(slot, env, sequence, current.revision, () => {
+								assertMaterialsCurrent();
+								const live = assertEvidenceCurrent();
+								assert(live?.uid === snapshot.namespaceUid &&
+									live.labels?.["agent-infra.agora.io/bootstrap-id"] === snapshot.installationId, p3SequenceError);
+								const prior = previewStatus("status", env);
+								assert("revision" in prior && prior.state === "deployed" && !prior.candidate && !prior.verificationRun &&
+									prior.configurationVersion === current.configurationVersion && prior.revision === current.revision &&
+									prior.sourceRun === current.sourceRun && prior.sourceSha === current.sourceSha &&
+									prior.branchSha256 === current.branchSha256, p3SequenceError);
+							});
+						}
 					}
 					assert(Date.now() < p3Deadline, p3SequenceError);
 				}
@@ -744,6 +768,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					return uid;
 				};
 				const pendingWithdrawal = inputs.slot !== "p1" && withdrawalUid() && readPendingClaudePaseoWithdrawal(namespace, preparedAccess?.read ?? kube);
+				assert(!ordinary || !pendingWithdrawal, p3SequenceError);
 				if (pendingWithdrawal) {
 					assert(!preparedAccess && !inputs.replace && !inputs.recovery && !claudePaseo && !stdio && !browserSite, "PREVIEW_CLAUDE_PASEO_WITHDRAWAL_UNAVAILABLE");
 					assertMaterialsCurrent?.();
@@ -761,6 +786,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				const currentUid = inputs.slot !== "p1" && withdrawalUid();
 				const withdrawing = !claudePaseo && !stdio && !inputs.replace && !inputs.recovery && !browserSite && currentUid &&
 					readPreviewCandidateWithdrawalAdoption(namespace, currentUid, preparedAccess?.read ?? kube);
+				assert(!ordinary || !withdrawing, p3SequenceError);
 				assert(!expiredCandidateScopeSha256 || withdrawing, "PREVIEW_CLAUDE_PASEO_CANDIDATE_INVALID");
 				const before = previewStatus("status", env);
 				assert("state" in before && before.slot === inputs.slot, "PREVIEW_STATUS_UNAVAILABLE");
@@ -870,7 +896,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				persistPreviewMaterial(slot, prepared, preparedAccess?.beforeWrite);
 				preparedAccess?.beforeWrite();
 				ordinaryGate("apply");
-				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent,
+				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent, ordinary,
 					initialConfigurationSha256: sequence?.stage === "install" ? sequence.configuration : undefined, initialWindow: sequence?.initialWindow,
 					assertCandidateMaterialsCurrent: (claudePaseo || stdio) ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
 				ordinaryReclaim("normal");

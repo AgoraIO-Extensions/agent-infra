@@ -16,6 +16,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
 	pack,
 	previewClaudePaseoBindingFromArchive,
@@ -27,6 +28,7 @@ import {
 	p3Deadline,
 } from "../deploy/ack/preview-p3-sequence.ts";
 import { measurePreviewTemplatePreflight } from "../deploy/ack/preview-template-preflight.ts";
+import { initialRelayBinding } from "../deploy/ack/template-model-egress.ts";
 import { assertTemplateCapacityReceipt } from "../deploy/ack/template-validation.mjs";
 import {
 	initialPreviewInputs,
@@ -35,6 +37,10 @@ import {
 	p3Run,
 	validationContext,
 } from "./support/p3-model-egress.mjs";
+import {
+	installation,
+	ordinaryDeployment,
+} from "./support/p3-ordinary-deploy.mjs";
 
 const ids = ["codex", "claude", "opencode", "pi"];
 const sdk = "paseo-sdk-pod";
@@ -54,7 +60,7 @@ const batch = ids.flatMap((id) => row(id));
 // Only replace the selected child program and the Helm reader. Use the real
 // writer, preparer, App renderer, adoption, capacity gate and archive codec.
 // The IPC peer counts each synthetic acceptance, independently of file reads.
-async function fixture(t, { transports = {}, executor, fault } = {}) {
+async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 	const root = mkdtempSync(join(realpathSync(tmpdir()), "p3-batch-"));
 	const log = openSync(join(root, "private.log"), "wx", 0o600);
 	t.after(() => {
@@ -79,6 +85,16 @@ async function fixture(t, { transports = {}, executor, fault } = {}) {
 		placement: { nodeSelector: { type: "virtual-kubelet" } },
 		codexSessionExecutor: executor,
 	};
+	if (ordinary) {
+		job.validationContext = { ...validationContext, ...ordinary };
+		job.initialRelay = initialRelayBinding(
+			job,
+			p3Run,
+			"a".repeat(64),
+			"b".repeat(64),
+			p3Deadline,
+		);
+	}
 	job.initialRelay.pendingAt = start - 1;
 	const input = await initialPreviewInputs(root, job, transports);
 	const workspace = join(root, "executor");
@@ -108,6 +124,7 @@ async function fixture(t, { transports = {}, executor, fault } = {}) {
 	});
 	const state = {
 		now: start,
+		fault,
 		revision: 1,
 		reads: 0,
 		events,
@@ -164,14 +181,19 @@ async function fixture(t, { transports = {}, executor, fault } = {}) {
 	t.mock.method(Date, "now", () => state.now);
 	const originalSpawn = child.spawnSync;
 	t.mock.method(child, "spawnSync", (cmd, args, options) => {
+		if (state.command && (cmd === "git" || cmd === "kubectl"))
+			return state.command(cmd, args, options);
 		if (cmd === process.execPath) {
+			launches++;
 			assert.equal(
 				args[0],
-				join(workspace, "deploy/ack/template-model-preflight.mjs"),
+				join(
+					state.checkout ?? workspace,
+					"deploy/ack/template-model-preflight.mjs",
+				),
 			);
-			launches++;
 			const result = originalSpawn(cmd, args, options);
-			if (result.status && !fault) assert.fail(result.stderr.toString());
+			if (result.status && !state.fault) assert.fail(result.stderr.toString());
 			state.onReturn?.();
 			return result;
 		}
@@ -187,6 +209,7 @@ async function fixture(t, { transports = {}, executor, fault } = {}) {
 		});
 		if (args.includes("list")) {
 			state.reads++;
+			state.onArchiveRead?.();
 			return response(
 				state.archive
 					? [
@@ -209,21 +232,26 @@ async function fixture(t, { transports = {}, executor, fault } = {}) {
 				).toString("base64"),
 			},
 		};
-		for (const [key, value] of Object.entries(unpack(state.archive)[0].files)) {
+		const mounted = unpack(state.mounted ?? state.archive)[0].files;
+		for (const [key, value] of Object.entries(mounted)) {
 			const [role, name] = key.split("/");
 			if (configuration[role]) configuration[role][name] = value;
 		}
-		return response({
-			previewSlot: { slot: "p3", sourceSha: p3Application },
+		state.installed = {
+			previewSlot: { slot: "p3", sourceSha: p3Application, ...state.origin },
+			postgres: {
+				bootstrapInstallationId: job.validationContext.installationId,
+			},
 			configuration,
 			deploymentPreflightResults: state.archive,
-		});
+		};
+		return response(state.installed);
 	});
 	syncBuiltinESMExports();
 	const clock = () =>
 		writeFileSync(
 			join(workspace, "scenario.json"),
-			JSON.stringify({ now: state.now, fault }),
+			JSON.stringify({ now: state.now, fault: state.fault }),
 			{ mode: 0o600 },
 		);
 	Object.assign(input, {
@@ -280,6 +308,218 @@ async function fixture(t, { transports = {}, executor, fault } = {}) {
 		input.env.GITHUB_RUN_ID = String(++run);
 	};
 	return state;
+}
+
+for (const [name, transports] of [
+	["Native", {}],
+	["Codex SDK", { codex: sdk }],
+]) {
+	test(
+		"p3 ordinary " +
+			name +
+			" reuses only the previous Apply through the deployment writer",
+		async (t) => {
+			const state = await fixture(t, { transports, ordinary: installation });
+			const archive = await state.run();
+			state.check(batch);
+			const previous = state.events();
+			const originalLog = state.log();
+			const [snapshot] = unpack(archive);
+			const candidates = ids.map((id) =>
+				decode(
+					snapshot.files[
+						"evidence/template-validation/" + id + "/candidate.json"
+					],
+				),
+			);
+			assert.deepEqual(
+				candidates.map((c) => c.executionId),
+				previous.filter((e) => e.phase === "intent").map((e) => e.id),
+			);
+			assert.deepEqual(
+				candidates.map((c) => c.validatedAt),
+				ids.map((_, i) => start + i * 10000),
+			);
+			const changePi = (change) => {
+				const altered = structuredClone(snapshot);
+				altered.files["evidence/template-validation/pi/candidate.json"] =
+					Buffer.from(JSON.stringify({ ...candidates[3], ...change })).toString(
+						"base64",
+					);
+				return pack(altered, []);
+			};
+			const swapped = changePi({ modelId: "another" });
+			state.now = cutoff - 1;
+			const deploy = await ordinaryDeployment(t, state, archive);
+			const expired = /VALIDATION_EXPIRED_OR_CLOCK_INVALID/;
+			const mismatch = /PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH/;
+			const sequence = /PREVIEW_P3_SEQUENCE_UNVERIFIED/;
+			const invalid = /PREVIEW_DEPLOY_INPUT_INVALID/;
+			const approval = /PREVIEW_ORDINARY_DIFF_UNAVAILABLE/;
+			const stop = /ISOLATED_HELM_STOP/;
+			const stages = [
+				"helm",
+				"pending",
+				"measure",
+				"final",
+				"changing",
+				"helm-start",
+				"reconcile",
+			];
+			async function verify(reason, change, through) {
+				state.now = cutoff - 1;
+				await assert.rejects(deploy(change), reason);
+				assert.equal(state.result.passed, false);
+				const reached = stages.slice(0, stages.indexOf(through) + 1);
+				assert.deepEqual(state.steps, reached);
+				assert.equal(state.consumed, reason === stop ? archive : undefined);
+				assert.equal(
+					state.reused,
+					reached.includes("final") ? archive : undefined,
+				);
+				state.check(batch);
+				assert.deepEqual(state.events(), previous);
+				assert.equal(state.log(), originalLog);
+			}
+			// Exercise the real --set-file consumer and the writer's original
+			// reconciliation after the intercepted Helm command has no answer.
+			await verify(stop, {}, "reconcile");
+			await verify(expired, { now: cutoff });
+			await verify(expired, { now: start + 4000000 });
+			await verify(expired, {
+				archive: changePi({ validUntil: cutoff + 299999 }),
+			});
+			await verify(mismatch, { archive: undefined });
+			for (const id of ids) {
+				const incomplete = structuredClone(snapshot);
+				delete incomplete.files[
+					`evidence/template-validation/${id}/candidate.json`
+				];
+				await verify(/incomplete preflight results/, {
+					archive: gzipSync(JSON.stringify([incomplete])).toString("base64"),
+				});
+			}
+			await verify(mismatch, { origin: { runId: "419" } });
+			await verify(mismatch, { revision: 2 });
+			await verify(sequence, { status: { revision: "2" } });
+			await verify(
+				/PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+				{ archive: swapped },
+				"measure",
+			);
+			const during = (reason, atMeasure) =>
+				verify(reason, { atMeasure }, "measure");
+			await during(expired, () => {
+				state.now = cutoff;
+			});
+			await during(mismatch, () => {
+				state.archive = swapped;
+			});
+			await during(mismatch, () => {
+				state.revision++;
+			});
+			await during(/read unavailable/, () => {
+				state.onArchiveRead = () => {
+					throw new Error("read unavailable");
+				};
+			});
+			await during(sequence, (args) => {
+				args.ordinary = undefined;
+			});
+			await verify(
+				mismatch,
+				{ afterMeasure: (file) => writeFileSync(file, swapped) },
+				"final",
+			);
+			for (const [role, key] of [
+				["api", "template-validation-pi.json"],
+				["worker", "execution-capacity-profiles.json"],
+				["worker", "session-capacity.json"],
+			]) {
+				const atMarker = (phase) => {
+					if (phase !== "helm-start") return;
+					const values = JSON.parse(read(state.generated));
+					values.configuration[role][key] = "e30=";
+					writeFileSync(state.generated, JSON.stringify(values));
+				};
+				await verify(mismatch, { atMarker }, "reconcile");
+			}
+			await verify(
+				expired,
+				{
+					atMarker(phase) {
+						if (phase === "helm-start") state.now = cutoff;
+					},
+				},
+				"reconcile",
+			);
+			if (name === "Native") {
+				await verify(invalid, { binding: { p3Stage: undefined } });
+				await verify(invalid, { binding: { p3Stage: "claude" } });
+				await verify(invalid, { binding: { sourceIdentity: undefined } });
+				await verify(
+					/PREVIEW_HELM_TARGET_CHANGED/,
+					{
+						atHelm(input) {
+							input.ordinary = undefined;
+						},
+					},
+					"pending",
+				);
+				await verify(approval, { expiresAt: cutoff - 1 });
+				await verify(
+					approval,
+					{
+						now: cutoff - 2,
+						expiresAt: cutoff - 1,
+						atMeasure() {
+							state.now++;
+						},
+					},
+					"measure",
+				);
+				await verify(sequence, { installationId: installation.namespaceUid });
+				await verify(sequence, { binding: { previousAttempt: 2 } });
+				await during(sequence, () => {
+					state.status.runId = "423";
+				});
+				await during(/material unavailable/, () => {
+					state.checkMaterials = () => {
+						throw new Error("material unavailable");
+					};
+				});
+				await verify(
+					mismatch,
+					{
+						atHelm({ slot }) {
+							writeFileSync(
+								join(
+									slot.laneRoot,
+									".secrets/p3/config/worker/session-capacity.json",
+								),
+								"{}",
+							);
+						},
+					},
+					"helm",
+				);
+				// This receiver fault only fires after actual IPC. It must never
+				// fire here, even with attempts=2 and no receipt for a new attempt.
+				const fault = { template: "codex", stage: "sdk", kind: "lost" };
+				await verify(expired, { now: cutoff, fault });
+				await verify(
+					mismatch,
+					{
+						fault,
+						atMeasure() {
+							state.archive = undefined;
+						},
+					},
+					"measure",
+				);
+			}
+		},
+	);
 }
 
 test("p3 first install rejects Claude SDK at the four-template rule before either process or any receiver", async (t) => {

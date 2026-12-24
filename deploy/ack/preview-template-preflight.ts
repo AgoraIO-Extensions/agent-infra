@@ -6,11 +6,13 @@ import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
-import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { initialPreflightWindow } from "./preview-initial-evidence.ts";
 import { initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
-import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import type { P3Input } from "./preview-deployment-inputs.ts";
+import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
+import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { checkInitialRelayBinding, previewMeasurementResult, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
@@ -31,6 +33,76 @@ const save = (file: string, bytes: Buffer | string) => {
 type Client = (args: string[], input?: string) => string;
 type Measurement = { job: any; directory: string; original?: { candidate: string; preflight: string; capacity: string } };
 const templates = ["codex", "claude", "opencode", "pi"] as const;
+const minValidityMs = 300_000;
+type Validity = { validatedAt: number; validUntil: number };
+const reuseLimit = (candidate: Validity) =>
+	Math.min(candidate.validUntil, candidate.validatedAt + 3_600_000) - minValidityMs;
+
+// Only the protected install -> ordinary transition can select this archive.
+// The deployment has already checked sourceRun, configuration version and the
+// live namespace. A descriptor on a later candidate is not this transition.
+export function pinOrdinaryPreflight(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv,
+	input: Extract<P3Input, { stage: "ordinary" }>, revision: number, checkDeployment: () => void) {
+	const bound = structuredClone(input);
+	const { stage, previousRun, previousAttempt, previousVersion, version, ordinary, sourceIdentity } = bound;
+	const { snapshot, run, attempt } = ordinary.previousApply;
+	assert(stage === "ordinary" && slot.id === "p3" && run === previousRun && previousAttempt === 1 && attempt === 1 &&
+		env.GITHUB_RUN_ATTEMPT === "1" && Number(env.GITHUB_RUN_ID) > run && previousVersion !== version &&
+		version === env.PREVIEW_CONFIGURATION_VERSION && snapshot.revision === revision &&
+		snapshot.applicationSha === env.PREVIEW_PRIVATE_SHA && snapshot.namespace === "agent-infra-preview-p3", p3SequenceError);
+	const capacity = join(slot.laneRoot, ".secrets/p3/config/worker/session-capacity.json");
+	function checkInput() {
+		assert(isDeepStrictEqual(input, bound) && env.PREVIEW_CONFIGURATION_VERSION === version &&
+			env.PREVIEW_PRIVATE_SHA === snapshot.applicationSha && Date.now() < p3Deadline, p3SequenceError);
+		verifyPreviewOrdinaryDiffReadback({ descriptor: ordinary, phase: "apply", source: sourceIdentity });
+	}
+	const read = () => {
+		checkInput();
+		const prior = activeArchive(slot);
+		assert(prior && prior.revision === String(revision) && !prior.snapshot.codexOnly &&
+			prior.snapshot.source === p3Application && prior.origin.branch === "main" &&
+			prior.origin.runId === String(run) && prior.origin.attempt === "1" &&
+			prior.installationId === snapshot.installationId &&
+			prior.snapshot.capacity === preflightCapacityInputSha256(privateBytesSync(capacity)) &&
+			!Object.keys(prior.snapshot.files).some(name => name.includes("paseo-stdio") || name.includes("claude-paseo")),
+		"PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+		return prior;
+	};
+	const original = read();
+	const reuseBefore = Math.min(...templates.map(id => {
+		const candidate = json(Buffer.from(original.snapshot.files["evidence/template-validation/" + id + "/candidate.json"]!, "base64"));
+		assert(candidate.templateId === id && Number.isSafeInteger(candidate.validatedAt) && candidate.validatedAt <= Date.now() &&
+			Number.isSafeInteger(candidate.validUntil), p3SequenceError);
+		return reuseLimit(candidate);
+	}));
+	function checkTime() {
+		checkInput();
+		assert(Date.now() < reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+	}
+	checkTime();
+	function verifyArchive() {
+		const current = read();
+		assert(current.encoded === original.encoded, "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+		checkTime();
+		return current;
+	}
+	return {
+		stage, namespaceUid: snapshot.namespaceUid, installationId: snapshot.installationId, encoded: original.encoded,
+		checkDeployment,
+		readCurrent() {
+			checkDeployment();
+			return verifyArchive();
+		},
+		// The status marker changes to "changing" before Helm consumes the file.
+		// The installed Helm revision and its bytes must still be the original.
+		beforeHelm(file: string, configuration: Parameters<typeof checkArchiveProjection>[1]) {
+			assert(privateBytesSync(file).equals(Buffer.from(original.encoded)), "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+			checkArchiveProjection(original.snapshot, configuration);
+			verifyArchive();
+		},
+	};
+}
+
 type Input = {
 	slot: PreviewInstallationSlot;
 	release: Parameters<typeof previewImagePullContext>[1];
@@ -42,6 +114,7 @@ type Input = {
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
+	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
 	assertCandidateCurrent?: () => void;
 	installedWithdrawalArchive?: string;
 	paseoStdioWriter?: { runId: string; attempt: string };
@@ -213,7 +286,7 @@ export function measurePreparedPreviewJobs(input: Prepared) {
 	return measurements;
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, initialRelay, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, initialRelay, ordinary, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	assert(initialDeadline === undefined ? initialRelay === undefined : initialRelay?.deadline === initialDeadline, failure);
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
@@ -278,6 +351,14 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const stdioRow = stdioBase && { ...stdioBase, transport: "paseo-sdk-pod" };
 	const fixedP3 = selected === "p3" && sourceSha === p3Application;
 	const namedP3 = fixedP3 && Boolean(claudePaseo || stdio);
+	// A missing transition is not permission to start the ordinary refresh path.
+	if (fixedP3 && !initialRelay && !namedP3 && installedWithdrawalArchive === undefined) assert(ordinary, p3SequenceError);
+	if (ordinary) {
+		assert(ordinary.stage === "ordinary" && fixedP3 && !initialRelay && !compute && !namedP3 &&
+			installedWithdrawalArchive === undefined && !paseoStdioWriter && !assertCandidateCurrent &&
+			ordinary.namespaceUid === installed.namespaceUid && ordinary.installationId === installed.installationId, p3SequenceError);
+	}
+	const reuseOnly = Boolean(ordinary || namedP3);
 	if (selected === "p3" && (stdio?.scope.source === p3Application || claudePaseo?.source === p3Application))
 		assert(fixedP3, failure);
 	if (fixedP3 && installedWithdrawalArchive !== undefined) assert(installedWithdrawalArchive, failure);
@@ -299,7 +380,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const imagesToMeasure = new Set(Object.values(jobImages).map(image => image.repository + "@" + image.digest));
 	if (stdioRow) imagesToMeasure.add(stdioRow.image.repository + "@" + stdioRow.image.digest);
 	verifyPreflightCaches(namespace, [...imagesToMeasure], chart.documents, kube, env.ACK_IMAGE_CACHE_REQUIRED === "true");
-	if (initialRelay || namedP3) {
+	if (initialRelay || reuseOnly) {
 		// A matching digest or an optional cache cannot make a published
 		// Native executor image an image from the installation's Registry.
 		assert(!prefix.startsWith("ghcr.io/") && jobImages.codex?.repository === images.codex.repository,
@@ -318,7 +399,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const evidence = join(stage, "evidence");
 	mkdirSync(evidence, { mode: 0o700 });
 	// A cached validation cannot attest the first use after this pending render.
-	const prior = initialRelay ? undefined : activeArchive(slot);
+	const prior = initialRelay ? undefined : ordinary ? ordinary.readCurrent() : activeArchive(slot);
 	if (installedWithdrawalArchive)
 		assert(!claudePaseo && !stdio && prior?.encoded === installedWithdrawalArchive, failure);
 	let reusable: ResultSnapshot | undefined;
@@ -333,7 +414,6 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			preflightFile: join(directory, "template-model-validation.receipt.json"),
 		};
 	};
-	const minValidityMs = 300_000;
 	const approval = (templates: ReturnType<typeof expected>[]) => ({ schemaVersion: 1, sourceSha, minValidityMs, templates });
 	function profileFor(record: ReturnType<typeof expected>, bytes: Buffer) {
 		return {
@@ -350,8 +430,8 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	// The original four results are independent of Prepare and Mirror. A
 	// later deployment or a shorter remaining lifetime invalidates reuse.
 	function checkReuse() {
-		if (!namedP3) return;
-		const current = activeArchive(slot);
+		if (!reuseOnly) return;
+		const current = ordinary ? ordinary.readCurrent() : activeArchive(slot);
 		assert(prior && current && current.revision === prior.revision && current.encoded === prior.encoded &&
 			privateBytesSync(join(secrets, "config/worker/session-capacity.json")).equals(capacityBytes), failure);
 		assert(Date.now() < reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
@@ -364,7 +444,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		check();
 		checkReuse();
 		restore(secrets, sourceSha, true, snapshot);
-		return save(join(stage, "preflight-results"), pack(snapshot, []));
+		return save(join(stage, "preflight-results"), ordinary ? ordinary.encoded : pack(snapshot, []));
 	}
 	if (prior?.snapshot.source === sourceSha && prior.snapshot.capacity === inputHash && Boolean(prior.snapshot.codexOnly) === Boolean(compute)) {
 		try {
@@ -380,10 +460,10 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			if (!installedWithdrawalArchive)
 				assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
 			const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
-			if (namedP3) {
-				assert(stdio && adopted.length === templates.length, failure);
-				reuseBefore = Math.min(p3Deadline, stdio.scope.validUntil, claudePaseo?.validUntil ?? p3Deadline,
-					...adopted.map(({ candidate }) => Math.min(candidate.validUntil, candidate.validatedAt + 3_600_000) - minValidityMs));
+			if (reuseOnly) {
+				assert(adopted.length === templates.length, failure);
+				reuseBefore = Math.min(p3Deadline, stdio?.scope.validUntil ?? p3Deadline, claudePaseo?.validUntil ?? p3Deadline,
+					...adopted.map(({ candidate }: { candidate: Validity }) => reuseLimit(candidate)));
 			}
 			const profiles = json(read("worker/execution-capacity-profiles.json")).profiles;
 			for (const input of adopted) {
@@ -406,13 +486,13 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				assert(matches.length === 1 && /^[0-9a-f]{64}$/u.test(matches[0].conformanceEvidenceHash), failure);
 				const profile = matches[0];
 				const bytes = read("evidence/capacity/" + profile.conformanceEvidenceHash + ".json");
-				if (namedP3) assertTemplateCapacityReceipt(json(bytes), input.preflight, record, sourceSha, undefined, policy);
+				if (reuseOnly) assertTemplateCapacityReceipt(json(bytes), input.preflight, record, sourceSha, undefined, policy);
 				else if (compute) assertTemplateCapacityReceipt(json(bytes), json(read("evidence/template-validation/" + input.templateId + "/preflight.json")), record, sourceSha, compute.session);
 				checkCapacity(binding.find(row => row.id === input.templateId)!, profile, bytes);
 			}
 			reusable = snapshot;
 		} catch (error) {
-			if (namedP3) throw error;
+			if (reuseOnly) throw error;
 			// Other ordinary deployments retain their existing refresh policy.
 		}
 	}
@@ -515,7 +595,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		};
 	}
 	if (reusable) return archive(reusable);
-	if (installedWithdrawalArchive || namedP3) throw new Error(failure);
+	if (installedWithdrawalArchive || reuseOnly) throw new Error(failure);
 	const measurements = await measure(binding, stage);
 	assert(measurements.length === binding.length, failure);
 	const expectations = approval(measurements.map(item => expected(binding.find(row => row.id === item.job.templateId)!, item.directory)));
