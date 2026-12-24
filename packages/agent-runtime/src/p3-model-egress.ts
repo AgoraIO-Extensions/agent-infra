@@ -1169,12 +1169,19 @@ export function createP3ModelEgressV1(
 					}
 					if (!options.ordering) fail("P3_EGRESS_ORDERING_UNAVAILABLE");
 					let committed = false;
-					const accepted = options.ordering.commit(key, () => {
-						committed = true;
-						written = true;
-						socket.write(bytes);
-					});
-					if (!accepted || !committed) fail("P3_EGRESS_AUTHORITY_REVOKED");
+					let accepted: boolean;
+					try {
+						accepted = options.ordering.commit(key, () => {
+							committed = true;
+							written = true;
+							socket.write(bytes);
+						});
+					} catch {
+						// Lost or failed ordering cannot order R against W.
+						fail("P3_EGRESS_ORDERING_UNAVAILABLE", written);
+					}
+					if (!accepted || !committed)
+						fail("P3_EGRESS_AUTHORITY_REVOKED", written);
 					return at;
 				};
 				const writtenAt = commit();

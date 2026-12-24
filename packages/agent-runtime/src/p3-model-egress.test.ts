@@ -414,6 +414,47 @@ describe("p3 model egress refuses before any business byte", () => {
 	});
 });
 
+describe("dispatch revocation is the only difference", () => {
+	// Same handoff, DNS, certificates and signed allow in both runs; only the
+	// ordering authority's dispatch state differs at W.
+	it.each([
+		["not revoked", "none", 1],
+		["revoked after the last check, before W", "before", 0],
+		["revoked at the same instant as W", "same", 0],
+		["ordering authority unreachable", "lost", 0],
+	] as const)("%s", async (_name, mode, writes) => {
+		const handoff = fixture.handoff(submit);
+		const ordering = {
+			commit(_key: unknown, write: () => void) {
+				if (mode === "lost") throw new Error("unreachable");
+				// Same instant: R and W cannot be ordered, so W is refused.
+				if (mode === "before" || mode === "same") return false;
+				write();
+				return true;
+			},
+		};
+		const { value, records } = egress({ ordering }, handoff);
+		const result = await send(value).then(
+			async (response) => response.text(),
+			(error: P3EgressError) => error,
+		);
+		expect(fixture.totals().requests).toBe(writes);
+		expect(fixture.totals().authorizationHeaders).toBe(writes);
+		if (writes) expect(result).toBe("hello");
+		else
+			expect(result).toMatchObject({
+				code:
+					mode === "lost"
+						? "P3_EGRESS_ORDERING_UNAVAILABLE"
+						: "P3_EGRESS_AUTHORITY_REVOKED",
+				written: false,
+			});
+		expect(records.map((entry) => entry.stage)).toEqual([
+			writes ? "written" : "rejected",
+		]);
+	});
+});
+
 describe("p3 model egress after W", () => {
 	it("never follows a redirect and counts the first hop once", async () => {
 		fixture.setResponder((_path, socket) =>
