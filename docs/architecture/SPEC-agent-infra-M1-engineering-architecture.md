@@ -2131,45 +2131,123 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 
 ###### 批准与受保护交接
 
-1. **原发布组唯一确认目的。** 锁包前根据另行核准的同放置取证，确认原安装、与模型目录一致的
-   `approvedRelayOrigin`（精确 HTTPS 主机与端口）、实际解析器、完整别名链与分族地址集、
-   逐地址证书指纹及信任要求。预检专用 V1 原件保留各查询起点、TTL、核验时间、适用范围与期限。
-   原发布组保管原件，在原审批记录中确认原件字节的 SHA-256、适用安装和期限，保留撤回记录。
-   过期回答只作历史，获准目的不因此变更。派单许可、`operatorApprovalRef`、应用观测或验证回执均不能代替批准。
-2. **原件与预期摘要分路交付。** 原安装者据此把批准引用和预期摘要固定在本槽[版本包](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)
-   的 `template-preflight.json`。按[工作流 §10.5](SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)，
-   `preview-inputs` 从 `p3-input-source` 将配置版本、整包摘要与 run/attempt 绑定到 `p3-deploy-input`。
-   原材料供应方按同安装的 `deploy-materials.json` 经[独立材料源](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md#部署核对)
-   `p3-deploy-material-source` 只向受保护的 `preview` writer 提供原件。writer 核回归档、材料版本、
-   来源 UID 与 resourceVersion，复算原件摘要，逐项核对原审批记录、锁定的批准引用与预期摘要、
-   同包 `session-capacity.json` 的 `dnsEgress`、`modelEgress` 和正式策略实证。
-   两路供应只证明交付。未能独立核回原组确认即停，不接受自附摘要、改包、换件或把原件挂入业务 Pod。
-3. **必验条件独立于载体。** 原发布组只接受已核实支持本契约的执行器与 App 组合。执行器从受保护
+**本次新增、尚未启用。** 原发布组中创建唯一正式派单的上线负责人是唯一目的确认方。
+唯一签认对象为本仓受保护 `main` 的 `.github/p3-5810-model-purpose.v1.json`，只含下表的脱敏签认。
+仅原负责人可签发或撤销。仓库维护者按原权限经 PR、同头独评和受保护主线门禁发布，合入只交付字节。
+评论、共享账号、[发布许可](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-7989548766)、
+`operatorApprovalRef`、材料供应和应用回执都不能批准目的。
+
+1. **先核确认者。** 按[原派单双侧核对](../agents/development-harness.md#p3-单次发布的双侧核对)，
+   原负责人以 `issuerFingerprint`、原受派人以 `readP3Caller` 分别核实际身份、原组唯一在场 Task/Dispatch
+   和同一 `bindingSha256`。它只标识派单。启用前原组须独立核实原负责人已有且独占的签署身份，
+   在原派单入口见证其签署 `["p3-5810-enroll", bindingSha256, 新随机挑战]` 的规范字节。
+   维护者在派单执行器的 [`preview-p3-sequence.ts`](../../deploy/ack/preview-p3-sequence.ts) 单独固定该 Ed25519 公钥与派单指纹。
+   独评须经原 PR 核回原派单双侧各自实核的脱敏见证，独立核来源、归属、公钥指纹和挑战回签。
+   按原流程核评审身份、同头检查与合入记录，绑定须先于签认合入且不得替换。
+   自附公钥、同账号陈述或挑战回签本身均不证明归属。不能在签认和材料之外独立核权即停，不增发凭据。
+2. **先定目的，再签认输入。** 原负责人根据另行核准的同放置取证，核与目录一致的
+   `approvedRelayOrigin`（精确 HTTPS 主机和端口）、实际解析器、完整别名链与分族地址集、
+   逐地址证书指纹和信任要求。四款共用一个不透明 `approvalRef`、一份受保护原件和一次批准，
+   每款恰一项，禁止互换。原件逐款记录同放置取证结果，原组按引用保管原件、采样依据及撤销记录。
+   过期回答只作历史，获准目的不因此变更。
+   原安装者在[版本包](../../deploy/ack/PREVIEW-INPUT-INSTALLATION.md#p3-版本化配置包)
+   的 `environments/p3/template-preflight.json` 顶层新增 `p3ModelPurpose`（表中「引用」）。原负责人对照原件和安装草稿，
+   签认安装、应用、四款、材料版本、网络范围及除正式实证外的全部输入。包内不放签认。
+3. **writer 独立读权威。** [工作流 §10.5](SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)
+   的 [`preview` Apply](../../.github/workflows/preview-writer.yml) 在 `preview-deploy.ts` 父进程内用原
+   `GH_TOKEN` 的 `contents: read`，经 [`previewArtifactReader(…).json`](../../deploy/release/preview-artifact.ts)
+   对固定仓库 GET `branches/main`，核受保护和当前头，按完整 SHA 读 `contents/<固定路径>?ref=<SHA>`
+   和 `commits` 历史，核签认及原 `.github/p3-release-6045.json` 各自的固定路径、普通 blob、
+   签认与原许可的 `bindingSha256` 均须等于预置指纹。用预置公钥验签，核 `notBefore ≤ now < expiresAt`，前后核头一致。
+   部署派单头必须已含唯一首版，当前头须延续该提交。逐个核主线父提交上的路径变化，含合入与删除。
+   签认首添只许 `approve` 序号 1，唯一后继只许 `revoke` 序号 2，链接首版摘要并保持引用、范围、输入和期限不变。
+   撤销、替代、删后恢复、回退、分叉、历史不全或不可读均拒绝。不得采信来件给的路径、版本或公钥，
+   不要求 writer 读取 PR 或 Checks，也不能凭派单快照判定当前有效。
+4. **实证与交付分路核回。** 签认合入后，正式策略实证才绑定实际执行器头、应用和已签输入。
+   安装者只补入该实证后锁包。`preview-inputs` 从 `p3-input-source` 将版本及整包摘要随 run/attempt 绑定到
+   `p3-deploy-input`。原材料供应方以原安装者权限沿 `approvedPreviewConfig` 独立核回具名配置源的
+   同版整包并取其摘要，按 `deploy-materials.json` 新增的 `material/p3-5810-model-purpose.json`（`json`），
+   将表中「材料」经[独立材料源](../../deploy/ack/PREVIEW-DEPLOY-MATERIALS.md#部署核对) `p3-deploy-material-source` 交付。
+   writer 只用原具名 `get` 核材料绑定、版本、源 UID 和 resourceVersion，复算原件与整包摘要，
+   将实际用到的原始配置逐字节对回归档，核引用、输入和网络范围均与独立签认一致，含 `session-capacity.json`
+   的 `dnsEgress`、`modelEgress` 及正式实证。配置和材料即使同源且摘要相合也只证明交付。
+   拒绝同改配置与投递件、自附原件和摘要、改包或换件。原件不得挂入业务 Pod。
+
+###### 本次预检 V1
+
+本表是字段权威，后续按[§6.4](#64-contract-schema-authority)在 `packages/contracts/src/runtime/`
+单处用 Zod 4 定义，分别生成 OpenAPI 和 JSON Schema。每行是封闭对象，列出顺序即字段顺序，全部必填。
+`S` 为非空字符串，`N` 为正安全整数，`T` 为 UTC 毫秒时间戳（安全整数），`H` 为 64 位小写十六进制
+SHA-256，`Git` 为 40 位小写十六进制提交 SHA，`Sig` 为 Ed25519 签名的无填充 base64url。列表非空，
+`[4]` 固定为 `claude`、`codex`、`opencode`、`pi`，逐项同名对应。缺项、额外字段、重复键、类型或版本不符、未知用途均拒绝。
+
+| 对象 | 有序字段和类型 |
+| --- | --- |
+| 原件 | `v:1, approvalRef:S, scope:范围, targets:目标[4]` |
+| 范围 | `slot:"p3", stage:"install", clusterUid:S, namespaceUid:S, installationId:S, appSha:Git, configurationVersion:S, materialVersion:S, templates:模板[4]` |
+| 模板 | `templateId:S, driver:S, transport:null/"paseo-sdk-pod", protocol:S, configurationRevision:S, runtimeConfigVersion:S, modelId:S, modelOptionId:S, reasoningLevel:S` |
+| 目标 | `templateId:S, origin:S, trustSha256:H, answers:解析[], peers:证书[]` |
+| 解析 | `resolver:S, name:S, family:"A"/"AAAA", kind:"CNAME"/"address"/"NODATA", value:S, startedAt:T, ttlSeconds:N` |
+| 证书 | `address:S, leafSha256:H, verifiedAt:T, expiresAt:T` |
+| 引用 | `v:1, approvalRef:S, originalSha256:H` |
+| 签认 | `v:1, purpose:"p3-5810-approval", action:"approve"/"revoke", seq:N, previous:null/H, approvalRef:S, bindingSha256:H, originalSha256:H, inputsSha256:H, networkSha256:H, notBefore:T, expiresAt:T, signature:Sig` |
+| 材料 | `v:1, original:原件, packageSha256:H` |
+| 交接 | `v:1, purpose:"p3-5810-submit", submit:RuntimeSubmitTurnTransportV4, binding:绑定, baseline:目标, observed:目标, signature:Sig` |
+| 绑定 | `approvalRef:S, approvalSha256:H, runId:S, runAttempt:N, executorSha:Git, appSha:Git, packageSha256:H, evidenceSha256:H, pendingAt:T, measureId:S, template:模板, imageDigest:S, podUid:S, containerId:S, hostNonce:S, policyUid:S, rulesSha256:H, executionId:S, grantId:S, authorizationRecordId:S, requestDigest:H, deadline:T` |
+| 逐写请求 | `v:1, purpose:"p3-5810-check", handoffSha256:H, operationRef:S, attemptRef:S, socketRef:S, writeSeq:N, nonce:S, deadline:T` |
+| 逐写结果 | `v:1, purpose:"p3-5810-result", checkSha256:H, headSha:Git, checkedAt:T, expiresAt:T, decision:"allow"/"deny", signature:Sig` |
+
+- 按表中顺序对通过校验的值作 `JSON.stringify`，数组保留顺序，UTF-8 无 BOM、额外空白或尾换行。
+  原件、材料和签认须为规范字节。`transport` 仅在目录与渲染均确定原 Driver 时写 null。
+  `origin` 取同一批准 HTTPS origin，缺省端口为 443。`startedAt` 为每次查询的开始时刻。
+  `value` 分别为别名、地址或已验证否定响应原字节摘要，仅凭摘要不得判空。
+  `trustSha256` 取获准信任根 DER 摘要去重升序数组的规范摘要，`leafSha256` 取叶证书 DER 摘要。
+- 配置和材料先定版本号。原负责人独立生成随机 UUID `approvalRef`，再取原件规范字节的 `originalSha256`。
+  原件不依赖输入摘要、签认、执行器头或整包摘要。写入引用后取 [`initialInputsSha256`](../../deploy/ack/preview-initial-evidence.ts)
+  为 `inputsSha256`（只排除 `.secrets/p3/evidence.json`）。由先行受审执行器按
+  [`networkScope`](../../deploy/ack/preview-initial-network.ts) 投影放置、准入和策略。原负责人核与采样范围一致后
+  签认 `networkSha256` 和上述输入。正式实证须复现两值。
+  `evidenceSha256` 取实证文件原字节摘要，`packageSha256` 沿用最终压缩包字节摘要，
+  `rulesSha256` 取实读的 `networkPolicySpecSha256`。
+- 签认和逐写结果签除 `signature` 外的全部规范字节。交接签除 `signature`、`submit` 外的全部规范字节，
+  经 `grantId`、`authorizationRecordId`、`requestDigest` 和原 V4 校验绑定同一提交，不摘要私有 Key。
+  `previous` 首版为 null，撤销时取完整首版签认摘要。`approvalSha256` 同样取完整首版签认摘要。
+  `handoffSha256` 取去掉 `submit` 的已签交接摘要，`checkSha256` 取完整逐写请求摘要。
+  签认只验确认公钥，交接和结果只验本批预检公钥，各验固定用途，与 [Grant](#93-服务端授权上下文) 不互认。
+
+###### 执行器与 Host 接线
+
+1. **必验条件独立于载体。** 原组只接受已核实支持本契约的执行器与 App 组合。执行器从受保护
    派单、原安装及前驱、`p3Stage=install` 与首装实况确定必验，固定本次 runner 和受审 App 渲染的
-   专用 Host 启动入口。该入口只接受预检 V1 提交。执行器交付 Turn 和 Key 前按[实际 Pod 布局](#预检-pod-布局回读)
-   核回启动命令、镜像、预检公钥与实例。Host 从该启动绑定构造仅能受限发送的 Driver，拒绝裸 V4。
-   整件或标记被删、旧消费者、任一跳无法确认版本或绑定，均在交付或写出前拒绝，不能退到普通路径。
-   调用方、环境开关、测试标记或应用自报不能选路。
-4. **执行器按产生时点绑定。** [#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070)
-   在 `preview-helm-write.ts` 的 pending 渲染核验通过后，记录通过时间，关联批准引用与摘要、派单和许可、
-   workflow run/attempt、执行器与 App 各自的完整 SHA、包版本与摘要、集群与业务 namespace UID、
-   安装 ID、放置、准入、网络与策略摘要及各自期限。`preview-template-preflight.ts` 逐款绑定测量尝试、
-   模板、镜像 Digest、Driver、transport、协议和配置修订，经受保护 job 交
-   `template-model-preflight.mjs`，待 Ready 核回实际 Pod UID、容器实例及策略 UID 与规则摘要。
-   `template-model-preflight-runner.mts` 生成提交后，绑定原主体、Agent、Conversation、代次、Turn、
-   Execution、`operation.id`、`deliveryFence`、`executionDeliveryFence`、选择、Key 绑定、
-   `authorizationRecordId`、`grantId` 与 `requestDigest`，持久记录 `submit-intent.json`。
-   每跳与父进程锁定的原输入核对，拒绝替换、串次和重放。不得预填后续模型操作、连接或结果。
-5. **执行器向 Host 交付约束。** 提交前，执行器在该 Pod 按下文核验出口、解析和逐地址 TLS，
-   将这一轮观测与批准基线分列。沿原服务认证和指向该 Pod 的端口转发，以预检专用严格 V1 外层传递
-   原样的 [V4 提交](../../packages/contracts/src/runtime/host-v4.ts)和独立约束。仅受审执行器使用本次
-   预检临时 Ed25519 私钥，对专用用途、版本、接收实例、上述绑定、基线和观测作独立签名。
-   Host 只用经受保护渲染注入并回读的对应公钥验签，核同一提交，照常验 Grant 与私有 Key 绑定。
-   服务令牌只认证调用方。签名只证明交接来源和完整性，与 [Grant](#93-服务端授权上下文) 不互认。
-   按[§6.4](#64-contract-schema-authority)版本化，缺项、重复、未知版本或用途不符即拒绝。
-   不扩展[模型配置 V4](../../packages/contracts/src/runtime/configuration-v4.ts)、
-   Submit、Grant 或私有 Key 字段。沿用[§10.7](#107-标准模板模型配置)的选择、付费主体和凭据隔离。
-   签名私钥不进 Pod，约束不含凭据，不交给原生客户端、模型或工作区。
+   专用 Host 启动入口。按[实际 Pod 布局](#预检-pod-布局回读)核回启动命令、参数、镜像、预检公钥与实例。
+   Host 将交接与受保护启动参数中的 run/attempt、模板及 `measureId` 比对，只接受预检 V1，
+   据此构造仅能受限发送的 Driver。执行器交付 Turn 和 Key 前须确认该入口与本次绑定。
+   整件或标记被删、裸 V4、旧消费者、任一跳不能确认版本或绑定，均在交付或写出前拒绝。
+   禁止退到普通路径。调用方、环境开关、测试标记或应用自报不能选路。
+2. **按产生时点绑定。** [#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070)
+   在 [`preview-helm-write.ts`](../../deploy/ack/preview-helm-write.ts) 的 `applyPreviewHelm` 以 `staged = await render(true)`
+   调 `renderPreviewChart`，待 `initial = await gate(staged, true, initialWindow)` 成功返回原时限，
+   才记 `pendingAt`。其中 `verifyInitialCandidate` 核 `pending: true`、`configurationSha256: initialConfigurationSha256`，
+   再经 `runPreviewNetworkPolicy`、`checkState()` 及 `verified?.check()`。
+   核 `assertMaterialsCurrent?.()` 及 `beforeWrite()` 后以 `chart: staged` 和 `initialDeadline: initial.deadline` 进入
+   `measurePreviewTemplatePreflight`。测量后 `render(false)`、`gate(final, false, initial)` 不延长时限。
+3. 原组按本机 `reserveP3Step` 的唯一预留，取得实际 workflow run/attempt 后锁定批准引用，不能换运行或增派。
+   `preview-template-preflight.ts` 分列执行器与 App 的完整 SHA，按原许可锁定签认、整包、实证及各自适用期限，
+   逐款按模板、镜像 Digest、装配和修订核同一条目，逐次分配唯一 `measureId`，经受保护 job 交 `template-model-preflight.mjs`。
+   Ready 后核 Pod UID、运行容器 ID、策略 UID 和规则摘要，沿原端口转发取 Host 每次启动新生成的随机
+   `hostNonce`，只供对应实例核对。每跳与父进程锁定的原输入核对，拒绝替换或串用。
+   `template-model-preflight-runner.mts` 生成原提交并持久记录 `submit-intent.json`。提交前按下文在该 Pod
+   核出口、解析和逐地址 TLS，分列本款 `baseline` 和本轮 `observed`，不预填后续操作、连接或结果。
+   runner 通过下述私有管道交回提交绑定，writer 核实后签交接，runner 只与对应实例交换。
+4. 沿原服务认证和指向同一 Pod 的端口转发传递交接。新入口内的 [V4 提交](../../packages/contracts/src/runtime/host-v4.ts)
+   保持原样，不能把外层塞入现有 `/internal/runtime/v4/turns`。仅受审 writer 使用本批共享的预检临时
+   Ed25519 私钥签交接与逐写结果。Host 以回读过的受保护渲染公钥验签，核本次 `hostNonce`，另验原 Grant、
+   主体、Agent、Conversation、代次、Turn、Execution、`operation.id`、`deliveryFence`、
+   `executionDeliveryFence`、选择和私有 Key 绑定。原服务令牌只认证调用方，原装配证明仍必需。
+   本批签名只证明受审执行器交接，不能代替原组批准。禁止跨模板、测量、实例或操作复用交接或结果。
+   不扩展[模型配置 V4](../../packages/contracts/src/runtime/configuration-v4.ts)、Submit、Grant 或私有 Key 字段。
+   沿用[§10.7](#107-标准模板模型配置)的选择、付费主体和凭据隔离。签名私钥和 GitHub 读权限不进 Pod，
+   约束不含凭据，不交给原生客户端、模型或工作区。
 
 ###### 实际写出前的顺序
 
@@ -2187,38 +2265,48 @@ Claude Code、Pi、OpenCode 的两种装配走 [Messages](../../packages/agent-r
 2. 发送方核验 pending 后同 Pod、同网络空间内每个原解析器对原主机的完整 A、AAAA 和全部别名链。
    各解析器的分族地址集须一致，解析器身份、各自的链和地址集须与批准基线相符，地址顺序可变。
    有可靠无记录依据和有效否定 TTL 才能判空族，全集不得为空。缺族、失败、超时、截断未解、
-   别名或时效不可证均拒绝。每轮取各次查询起点加对应 TTL 的最早截止，包含每跳 CNAME、
+   别名或时效不可证均拒绝。每轮取各次 `startedAt + 1000 × ttlSeconds` 的最早截止，包含每跳 CNAME、
    每条地址和有据否定。所有回答须有共同有效窗，精确放行、逐地址 TLS 核验和写出均须在窗内。
    过期回答不得续用，仅可在用址前原位完整重核同一目的，不延长策略实证、许可或操作期限。
 3. 逐地址以原主机作 SNI，核实际对端、信任链、有效期、主机名和该地址的批准证书指纹。
    实际请求只直连已核集合内的精确地址和端口，在**将写入的同一 socket** 上核对端地址、族、端口、
    出口约束、TLS、SNI 和对应证书。HTTP Host 保持原主机和端口。禁止隐式重解析、代理、换址及早期业务数据。
    重连或复用前须从头核验并绑定实际 socket，做不到即禁用。
-4. 首次 HTTP 写入及后续每次写入前，写出点重验同一请求、socket、当前授权与撤回状态。
-   执行器从原受保护来源复核批准、策略、许可与撤回，沿同一 V1 通道向 Host 交付签名核验结果，
-   追加绑定此时已有的模型操作、尝试和本次核验请求，不能跨写入复用。
-   静态签名不能证明尚未撤回。等待后重验，失联或不能证明持续有效至写出即停。
-   以批准、DNS、证书、策略实证、许可、授权和操作期限中最早者为界，恰到即停。缺证、漂移、撤回、取消或
-   超时即阻断，未核验目的不得收到认证头或正文。重定向即失败，不跟随。已写出或受理而结果不明，
-   保留原号和已知效果，只沿原操作对账，不重发、不补派。
+4. **逐写复核。** 送出首批 HTTP 字节及每次后续写入前，写出点锁定同一未决操作、尝试与实际 socket，
+   由 Host 生成逐写请求。`socketRef` 唯一标识存活连接，每次操作尝试的 `writeSeq` 从 1 递增，
+   每次使用新随机 `nonce`。runner 沿同一预检 V1 通道主动取请求，逐级经父子进程私有双向管道交 writer，
+   不要求 Pod 回连。此路径须替换当前阻塞父进程的 `spawnSync`，GitHub 读权限只留在 writer。
+   writer 核回已签交接、原运行和逐写序号，按固定入口无缓存重读当前头 `headSha` 及签认，核原派单、材料、策略、
+   许可和撤回，签结果后原路交回。任一项失证即拒绝，不可用旧 run 快照、事件读取或授权续期替代。
+   写出点验结果签名，只为同一未决请求核 `checkSha256` 和 `checkedAt ≤ now < expiresAt` 后一次性消费 `allow`，
+   临写再核同一请求、socket、当前授权与撤回。等待后重验，失联、乱序、重放、漂移或不能证明持续有效至写入即停。
+5. 交接 `deadline` 不晚于批准、正式实证、许可与原授权截止。逐写请求还取当前 DNS、证书与操作的最早截止，
+   结果的 `expiresAt` 不得晚于请求 `deadline`，恰到即停。撤回、取消或超时即阻断，未核验目的不得收到认证头或正文。
+   重定向即失败，不跟随。任一进程重启即丢弃旧连接、交接和未消费结果，仅在原操作允许继续且已证未写时
+   重新取得约束，重新核原绑定和全部实时事实。无法核实原实例、原尝试或有效性，或已写、已受理而结果不明，
+   保留原号与已知效果，只对账，不重发、不补派。
 
 ###### 回读与验证
 
 - Host/Driver 按[原模型事实](HLD-agent-runtime-M1.md#85-实际模型工具事实与必要审计)在受保护 journal
   关联意图、核验时刻与截止、实际连接、写出计数和结果。执行器在清理前从同一实例取回脱敏记录，
   按 run/attempt、安装与策略、模板与测量尝试、原提交、模型操作及尝试逐项核回终态，
-  在本槽受保护预览日志留存关联与判定。原发布组保管现场原件，逐款对账。公开回执只给不透明引用、
-  阶段、计数和脱敏结论，不含凭据、内部主机或地址、证书、原始响应或正文。缺证不能倒推成功或零写入。
-- 隔离联验逐款覆盖原生和 SDK 的真实装配。合法多地址换序、旧回答过期后原位重核通过，须能在受控端
-  收到原请求并核回结果。反例包括删整件、替换、串次、旧端、解析器漂移、地址增减或换族、否定失据、
+  在本槽受保护预览日志留存关联与判定。原发布组保管现场原件，逐款对账。公开回执、日志和错误信息只给
+  不透明引用、阶段、计数和脱敏结论，不含凭据、内部主机或地址、完整 URL、查询串、证书、原始响应或正文。
+  缺证不能倒推成功或零写入。
+- 隔离联验逐款覆盖原生和 SDK 共八种真实装配。合法多地址换序、旧回答过期后原位重核通过，须能在受控端
+  收到原请求并核回结果。反例包括同改 `template-preflight.json` 与 `p3-deploy-input`，连同材料自附原件及摘要、
+  撤销后恢复旧签认、删整件、串款串次、旧端、重启复用旧约束、逐写结果重放、解析器漂移、地址增减或换族、否定失据、
   CNAME 先于地址到期（如同起点分别为 30 秒和 300 秒，第 30 秒即拒绝旧结果）或改指但地址未变、
   出口未证、证书或对端不符、跨截止、撤回、重连或复用失证及跳转。
   在实际写出点和隔离接收端按尝试、连接、目的分别计认证头和正文的写入次数与字节数。
   未核验目的各为零。已核首跳如实计数，拒绝的下一跳为零。中途失效保留已写计数，后续新增为零。
   另验未知不重放、未启用路径不变。
-- 当前[独立材料清单](../../deploy/ack/preview-deploy-materials.ts)未接纳此专用原件，V4 也无上述交接。
-  未能在原权限内核实原件、同放置逐地址基线、实际出口或直至写入的撤回状态时，在对应边界拒绝，
-  交回原发布组，不增权。两端程序联验、候选重新核准及四款真实现场分别待证，拒绝或事后观察不能代替成功路径。
+- 当前[独立材料清单](../../deploy/ack/preview-deploy-materials.ts)未接纳此材料。双侧派单核对不能证明签署身份，
+  尚无可独立核回的独占权见证，签认对象与 V1 通道未就绪。writer 不能凭现有 GitHub 读权实时核本机原派单，
+  主线快照也不能排除在途撤回。原权限下不能独立核回确认、同放置逐地址基线、实际出口，或不能证明许可与
+  撤回状态持续有效至写入时，在对应边界拒绝，交回原发布组，不增权。两端程序联验、候选重新核准及四款
+  真实现场分别待证，拒绝或事后观察不能代替成功路径。
 
 ##### 受保护生产预检的测量提交与恢复
 
