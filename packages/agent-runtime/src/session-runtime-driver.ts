@@ -61,6 +61,7 @@ import type {
 	RuntimeNativeSkillCommandV1,
 	RuntimeOperationFactInputV1,
 } from "./driver.js";
+import { runtimeModelAccessV1 } from "./driver.js";
 import {
 	driverRequestDigest as digest,
 	driverOperationKey as operationKey,
@@ -2503,7 +2504,10 @@ export class SessionRuntimeDriver implements RuntimeDriver {
 							revalidate: authorized.revalidate,
 							lastProgress: performance.now(),
 						};
-					return authorized.relayKey;
+					return runtimeModelAccessV1({
+						...authorized,
+						relayKey: authorized.relayKey,
+					});
 				}
 			: undefined;
 		const admission = new Promise<void>((resolve) => {

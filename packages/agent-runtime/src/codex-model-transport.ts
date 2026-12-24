@@ -20,6 +20,11 @@ import {
 	type ModelTransportDiagnostic,
 	modelTransportErrorClass,
 } from "./model-transport-diagnostic.js";
+import {
+	P3EgressError,
+	type P3ModelEgressV1,
+	p3PreflightLatchedV1,
+} from "./p3-model-egress.js";
 import { paseoPodConnectionServer } from "./paseo-pod-connection.js";
 
 const maximumRequestBytes = 8 * 1024 * 1024;
@@ -126,6 +131,8 @@ export function codexModelOperationFailure(
 export interface CodexModelRequestJournal {
 	/** Execution credential stays inside this actual request. */
 	readonly credential?: string;
+	/** #5810 p3 preflight only: the constrained sender bound by the Host. */
+	readonly modelEgress?: P3ModelEgressV1;
 	/** Synchronous original Driver state check at the actual fetch boundary. */
 	readonly assertCurrent?: () => void;
 	/** Durable dispatch barrier, awaited before the actual fetch is invoked. */
@@ -1921,6 +1928,15 @@ export async function openCodexModelTransport(
 				reject(response, 409);
 				return;
 			}
+			// The p3 preflight process never falls back to an unconstrained fetch.
+			if (p3PreflightLatchedV1() && !journal?.modelEgress) {
+				await recordOutcome({
+					phase: "failed",
+					failureCode: "request_not_started",
+				});
+				reject(response, 409);
+				return;
+			}
 			const requestStartedAt = new Date().toISOString();
 			if (journal) {
 				startedPersistence = journal.started(requestStartedAt);
@@ -1950,19 +1966,47 @@ export async function openCodexModelTransport(
 				headerTimedOut = !controller.signal.aborted;
 				upstreamAbort.abort();
 			}, responseHeaderTimeout);
-			upstreamResult = fetch(routed.route.target, {
-				method: "POST",
-				headers: {
-					authorization: `Bearer ${credential}`,
-					"content-type": "application/json",
-					...(contentEncoding ? { "content-encoding": contentEncoding } : {}),
-				},
-				body: routed.body,
-				redirect: "manual",
-				signal: AbortSignal.any([controller.signal, upstreamAbort.signal]),
-			}).then(
+			const modelEgress = journal?.modelEgress;
+			const upstreamHeaders = {
+				authorization: `Bearer ${credential}`,
+				"content-type": "application/json",
+				...(contentEncoding ? { "content-encoding": contentEncoding } : {}),
+			};
+			const upstreamSignal = AbortSignal.any([
+				controller.signal,
+				upstreamAbort.signal,
+			]);
+			upstreamResult = (
+				modelEgress
+					? modelEgress.send({
+							url: routed.route.target.href,
+							headers: upstreamHeaders,
+							body: routed.body,
+							signal: upstreamSignal,
+							assertCurrent: () => {
+								if (journal) assertCurrentModelRequest(journal);
+								if (
+									closing ||
+									controller.signal.aborted ||
+									revokedTurns.has(turnKey) ||
+									processAccess.get(conversationKey) !== authenticated[1]
+								)
+									throw new Error();
+							},
+						})
+					: fetch(routed.route.target, {
+							method: "POST",
+							headers: upstreamHeaders,
+							body: routed.body,
+							redirect: "manual",
+							signal: upstreamSignal,
+						})
+			).then(
 				(value) => ({ value }),
 				(error: unknown) => {
+					// Refused before W: the provider received nothing.
+					if (error instanceof P3EgressError && !error.written)
+						startedAt = undefined;
 					diagnostic = {
 						stage: "response_headers",
 						errorClass: headerTimedOut

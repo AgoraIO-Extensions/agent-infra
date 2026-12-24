@@ -6,6 +6,7 @@ import {
 	openCodexModelTransport,
 } from "./codex-model-transport.js";
 import type { RuntimeExternalActionAuthorizer } from "./driver.js";
+import type { P3ModelEgressV1 } from "./p3-model-egress.js";
 import type {
 	PaseoCodexCompactModelPermit,
 	PaseoCodexSkillModelPermit,
@@ -158,6 +159,7 @@ export function configurePaseoCodex(
 						assertSubmitted();
 						const request = await openRequest(source)("main");
 						let credential: string | undefined;
+						let modelEgress: P3ModelEgressV1 | undefined;
 						const assertCurrent = () => {
 							assertSubmitted();
 							nativePermit?.assertCurrent();
@@ -165,7 +167,11 @@ export function configurePaseoCodex(
 						};
 						try {
 							assertSubmitted();
-							credential = await request.resolveCredential?.();
+							const access = await request.resolveCredential?.();
+							credential =
+								typeof access === "object" ? access.credential : access;
+							modelEgress =
+								typeof access === "object" ? access.modelEgress : undefined;
 							assertCurrent();
 						} catch (error) {
 							await request.receipt?.("failed", false);
@@ -173,6 +179,7 @@ export function configurePaseoCodex(
 						}
 						return {
 							credential,
+							...(modelEgress ? { modelEgress } : {}),
 							assertCurrent,
 							...(request.completeToolUse && {
 								completeToolUse: (

@@ -6,11 +6,13 @@ import {
 } from "node:crypto";
 import { createServer as createHttpsServer } from "node:https";
 import { isAbsolute, join, resolve } from "node:path";
+import { getCACertificates } from "node:tls";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type {
 	CodexSessionExecutorAdmissionV1,
 	ExecutorIdentityV1,
+	P3PreflightStartupV1,
 	RuntimeBrowserCapabilityAssemblyV1,
 	RuntimeHostOptions,
 } from "@agent-infra/agent-runtime";
@@ -37,10 +39,13 @@ import {
 	executorRunnerControlOriginV1,
 	FakeRuntimeDriver,
 	FileRuntimeStore,
+	latchP3PreflightV1,
 	openCodexSessionExecutorAdmissionV1,
 	openOpenCodeRuntime,
 	openPaseoRuntime,
 	openPiRuntime,
+	P3PreflightHostV1,
+	parseP3PreflightStartupV1,
 	pinCodexSessionExecutorEpochV1,
 	providerEvidenceEnv,
 	providerImageEnv,
@@ -159,6 +164,7 @@ export { createRuntimeNativeMetadataCurrentClientV1 } from "./native-metadata-cu
 export { createRuntimeNativeMetadataProofVerifierV1 } from "./native-metadata-proof.js";
 
 interface StartOptions {
+	p3PreflightV1?: P3PreflightHostV1;
 	checkpoint?: Awaited<ReturnType<typeof openRuntimeWorkspaceCheckpoint>>;
 	capacityEvidence?: RuntimeCapacityEvidenceV1;
 	registeredPodUid?: string;
@@ -221,6 +227,8 @@ export type RuntimeHostAssemblyOptionsV1 = Pick<
 	RuntimeHostOptions,
 	"createBrowserExecutionContext" | "providerDeploymentBinding"
 > & {
+	/** Protected startup arguments of the dedicated p3 preflight entry (Spec §10.4.1). */
+	p3PreflightStartup?: P3PreflightStartupV1;
 	/** Deployment-owned Worker proof/current binding for native metadata reads. */
 	nativeMetadataRead?: RuntimeNativeMetadataReadAssemblyV1;
 	/** Explicit composition input only; no production caller supplies this before step 4. */
@@ -510,6 +518,17 @@ export async function assembleRuntimeHost(
 		transport !== "paseo-sdk-pod"
 	)
 		runtimeConfigurationInvalid();
+	const p3PreflightStartup = options.p3PreflightStartup;
+	if (p3PreflightStartup) {
+		if (
+			(
+				{ codex: "codex", claude: "claude", acp: "opencode", pi: "pi" } as const
+			)[binding as "codex"] !== p3PreflightStartup.templateId
+		)
+			runtimeConfigurationInvalid();
+		// Before any Driver or transport exists: no model request may use fetch.
+		latchP3PreflightV1();
+	}
 	const paseoSdk = transport === "paseo-sdk-pod";
 	if (
 		paseoSdk &&
@@ -658,6 +677,16 @@ export async function assembleRuntimeHost(
 		: candidateValidation
 			? ("agent-revision" as const)
 			: undefined;
+	// Only the template-validation Pod shape can carry the p3 preflight entry.
+	if (p3PreflightStartup && validationPurpose !== "template-model")
+		runtimeConfigurationInvalid();
+	const p3PreflightV1 = p3PreflightStartup
+		? new P3PreflightHostV1({
+				startup: p3PreflightStartup,
+				publicKey,
+				trustRoots: getCACertificates("default"),
+			})
+		: undefined;
 	if (sdkCodex && !sessionScope && !validationPurpose)
 		runtimeConfigurationInvalid();
 	// Only Worker-issued, Host-verified Session scope can admit non-dumpable
@@ -1682,6 +1711,7 @@ export async function assembleRuntimeHost(
 						});
 					})();
 		const host = await RuntimeHost.open({
+			...(p3PreflightV1 ? { p3PreflightV1 } : {}),
 			...(checkpoint && {
 				workspaceCheckpoint: checkpoint.workspaceCheckpoint,
 			}),
@@ -1837,6 +1867,7 @@ export async function assembleRuntimeHost(
 			host,
 			...(checkpoint && { checkpoint }),
 			...(validationPurpose ? { validationPurpose } : {}),
+			...(p3PreflightV1 ? { p3PreflightV1 } : {}),
 			...(environment.AGENT_INFRA_REGISTERED_SESSION_POD_UID
 				? {
 						registeredPodUid:
@@ -1966,7 +1997,12 @@ async function startFromEnvironment() {
 		!protectedHolder
 	)
 		runtimeConfigurationInvalid();
-	const runtime = await assembleRuntimeHost(process.env);
+	const p3PreflightStartup = parseP3PreflightStartupV1(process.argv.slice(2));
+	const runtime = await assembleRuntimeHost(
+		process.env,
+		undefined,
+		p3PreflightStartup ? { p3PreflightStartup } : {},
+	);
 	let server: ReturnType<typeof startRuntimeHost>;
 	try {
 		server = startRuntimeHost(runtime);

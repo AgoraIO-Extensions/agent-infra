@@ -185,6 +185,7 @@ import {
 	connectionInstallationOpenApiPathsV1,
 } from "./runtime/installation.ts";
 import { RuntimeOAuthV1SchemaDefinitions } from "./runtime/oauth.ts";
+import { P3PreflightV1SchemaDefinitions } from "./runtime/p3-preflight-v1.ts";
 import {
 	kubernetesWorkloadSchemasV1,
 	registryManifestSchemasV1,
@@ -393,6 +394,14 @@ const artifactPaths = {
 	runtimeConfigurationJsonSchemaV4: resolve(
 		artifactRoot,
 		"json-schema/runtime-configuration.v4.schema.json",
+	),
+	runtimeP3PreflightJsonSchemaV1: resolve(
+		artifactRoot,
+		"json-schema/runtime-p3-preflight.v1.schema.json",
+	),
+	runtimeP3PreflightOpenapiV1: resolve(
+		artifactRoot,
+		"openapi/runtime-host-p3-preflight.v1.openapi.json",
 	),
 	runtimeOpenapi: resolve(artifactRoot, "openapi/runtime-host.v1.openapi.json"),
 	runtimeOpenapiV2: resolve(
@@ -1038,6 +1047,68 @@ function buildArtifacts() {
 		},
 	});
 
+	// #5810 p3 initial-installation preflight entry only (engineering Spec §10.4.1).
+	const p3 = P3PreflightV1SchemaDefinitions;
+	const runtimeP3PreflightOpenapiV1 = createDocument({
+		openapi: "3.1.0",
+		info: {
+			title: "Agent Infra RuntimeHost p3 Preflight Contract",
+			version: "1.0.0",
+		},
+		security: [{ RuntimeServiceBearer: [] }],
+		paths: {
+			"/internal/runtime/p3-preflight/v1/nonce": {
+				post: postOperation(
+					"readP3PreflightNonceV1",
+					z.strictObject({}),
+					p3.P3PreflightNonceResponseV1,
+					"application/json",
+				),
+			},
+			"/internal/runtime/p3-preflight/v1/turns": {
+				post: postOperation(
+					"submitP3PreflightTurnV1",
+					p3.P3PreflightHandoffV1,
+					RuntimeOperationResponseV4Schema,
+					"application/json",
+				),
+			},
+			"/internal/runtime/p3-preflight/v1/checks/next": {
+				post: postOperation(
+					"pullP3PreflightCheckV1",
+					p3.P3PreflightCheckPullRequestV1,
+					p3.P3PreflightCheckPullResponseV1,
+					"application/json",
+				),
+			},
+			"/internal/runtime/p3-preflight/v1/checks/result": {
+				post: postOperation(
+					"returnP3PreflightCheckResultV1",
+					p3.P3PreflightCheckResultV1,
+					p3.P3PreflightCheckAcceptedV1,
+					"application/json",
+				),
+			},
+			"/internal/runtime/p3-preflight/v1/records": {
+				post: postOperation(
+					"readP3PreflightRecordsV1",
+					p3.P3PreflightCheckPullRequestV1,
+					z.strictObject({ v: z.literal(1), records: z.array(z.unknown()) }),
+					"application/json",
+				),
+			},
+		},
+		components: {
+			securitySchemes: {
+				RuntimeServiceBearer: { type: "http", scheme: "bearer" },
+			},
+			schemas: {
+				ProtocolErrorV1: ProtocolErrorV1Schema,
+				...P3PreflightV1SchemaDefinitions,
+			},
+		},
+	});
+
 	const pilotBrowserOpenapi = createDocument({
 		openapi: "3.1.0",
 		info: {
@@ -1542,6 +1613,12 @@ function buildArtifacts() {
 				RuntimeModelConfigurationV4: RuntimeModelConfigurationV4Schema,
 			},
 		}),
+		runtimeP3PreflightJsonSchemaV1: jsonSchemaDocument({
+			id: "https://github.com/AgoraIO-Extensions/agent-infra/schemas/runtime-p3-preflight.v1.schema.json",
+			title: "Agent Infra RuntimeHost p3 Preflight V1",
+			definitions: P3PreflightV1SchemaDefinitions,
+		}),
+		runtimeP3PreflightOpenapiV1,
 		runtimeOpenapi,
 		runtimeOpenapiV2,
 	};

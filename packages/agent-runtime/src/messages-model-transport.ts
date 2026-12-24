@@ -7,7 +7,9 @@ import {
 	type MessagesToolUse,
 } from "./claude-messages-stream.js";
 import { validateModelAccess } from "./codex-app-server-bridge.js";
+import type { RuntimeModelAccessV1 } from "./driver.js";
 import openCodeRelease from "./opencode-release.json" with { type: "json" };
+import { P3EgressError, p3PreflightLatchedV1 } from "./p3-model-egress.js";
 
 export type RuntimeMessagesTransportStage =
 	| "request"
@@ -45,7 +47,7 @@ export type RuntimeMessagesPurpose =
 	| "web-search"
 	| "count-tokens";
 export interface RuntimeMessagesRequest {
-	readonly resolveCredential?: () => Promise<string>;
+	readonly resolveCredential?: () => Promise<string | RuntimeModelAccessV1>;
 	readonly revalidate?: () => void;
 	readonly receipt?: RuntimeMessagesTransportOptions["receipt"];
 	/** Private parsed evidence for the original execution; never published as diagnostics. */
@@ -91,7 +93,7 @@ export interface RuntimeMessagesTransportOptions {
 	readonly endpoint: string;
 	readonly credential?: string;
 	/** V4 execution-key delivery. Resolved immediately before each upstream request. */
-	readonly resolveCredential?: () => Promise<string>;
+	readonly resolveCredential?: () => Promise<string | RuntimeModelAccessV1>;
 	readonly authentication: "api-key" | "bearer";
 	readonly model: string;
 	readonly effort: string;
@@ -530,15 +532,21 @@ export async function openRuntimeMessagesTransport(
 				stage = "credential";
 				const resolveCredential =
 					requestContext?.resolveCredential ?? options.resolveCredential;
-				const credential = resolveCredential
+				const resolved = resolveCredential
 					? await resolveCredential()
 					: options.credential;
+				const credential =
+					typeof resolved === "object" ? resolved.credential : resolved;
+				const modelEgress =
+					typeof resolved === "object" ? resolved.modelEgress : undefined;
 				assertOpen();
 				const requestAccess = validateModelAccess({
 					endpoint: options.endpoint,
 					credential,
 				});
 				if (!requestAccess) throw new Error();
+				// The p3 preflight process never falls back to an unconstrained fetch.
+				if (p3PreflightLatchedV1() && !modelEgress) throw new Error();
 				const headers: Record<string, string> = {
 					"content-type": "application/json",
 					"anthropic-version": "2023-06-01",
@@ -566,18 +574,36 @@ export async function openRuntimeMessagesTransport(
 				requestContext?.revalidate?.();
 				assertOpen();
 				sent = true;
-				const upstream = await (options.fetch ?? fetch)(
-					`${requestAccess.endpoint.replace(/\/$/, "")}${request.url}`,
-					{
-						method: "POST",
-						headers,
-						body: JSON.stringify(
-							options.clientModel ? { ...body, model: options.model } : body,
-						),
-						redirect: "error",
-						signal: controller.signal,
-					},
+				const url = `${requestAccess.endpoint.replace(/\/$/, "")}${request.url}`;
+				const upstreamBody = JSON.stringify(
+					options.clientModel ? { ...body, model: options.model } : body,
 				);
+				const upstream = modelEgress
+					? await modelEgress
+							.send({
+								url,
+								headers,
+								body: upstreamBody,
+								signal: controller.signal,
+								assertCurrent: () => {
+									assertOpen();
+									reads?.revalidate();
+									requestContext?.revalidate?.();
+								},
+							})
+							.catch((error: unknown) => {
+								// Refused before W: nothing was sent.
+								if (error instanceof P3EgressError && !error.written)
+									sent = false;
+								throw error;
+							})
+					: await (options.fetch ?? fetch)(url, {
+							method: "POST",
+							headers,
+							body: upstreamBody,
+							redirect: "error",
+							signal: controller.signal,
+						});
 
 				if (!upstream.ok) {
 					statusCode = upstream.status;

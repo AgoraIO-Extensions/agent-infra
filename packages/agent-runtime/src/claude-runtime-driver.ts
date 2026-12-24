@@ -93,6 +93,7 @@ import type {
 	RuntimeNativeSkillCommandV1,
 	RuntimeOperationFactInputV1,
 } from "./driver.js";
+import { runtimeModelAccessV1 } from "./driver.js";
 import {
 	driverRequestDigest as digest,
 	driverOperationKey as operationKey,
@@ -2088,7 +2089,10 @@ export class ClaudeRuntimeDriver implements RuntimeDriver {
 						if (!authorization?.relayKey)
 							throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 						revalidate = authorization.revalidate;
-						return authorization.relayKey;
+						return runtimeModelAccessV1({
+							...authorization,
+							relayKey: authorization.relayKey,
+						});
 					},
 					receipt: async (response, endTurn, diagnostic) => {
 						const now = Date.now();
