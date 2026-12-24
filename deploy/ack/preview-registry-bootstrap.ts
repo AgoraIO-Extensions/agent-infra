@@ -1,18 +1,105 @@
 import assert from "node:assert/strict";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { parseAcceptanceInputJson } from "./acceptance-source.ts";
 import type { renderPreviewChart } from "./preview-chart.ts";
+import { previewConfigurationArchivePath, readConfigurationArchive } from "./preview-configuration-package.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
-import { previewImagePullContext } from "./preview-render-values.ts";
+import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { isPreviewSlot, previewNamespace } from "./preview-slot.ts";
-import { bootstrapPreviewRegistrySecret } from "./registry-bootstrap.ts";
+import { bootstrapPreviewRegistrySecret, readInitialPreviewRegistrySecret, renderedInitialRegistrySecret } from "./registry-bootstrap.ts";
 
 type Client = (args: string[], input?: string) => string;
+type InitialSelection = { name: string; namespaceUid: string; configurationSha256: string };
+
+// Cover Pod templates, hooks and nested projections in this render only.
+// This cannot establish which live workloads have access to the item.
+function checkNodeReferences(value: any, name: string) {
+	if (!value || typeof value !== "object") return;
+	assert(value.secretName !== name && value.secret?.name !== name &&
+		value.secretKeyRef?.name !== name && value.secretRef?.name !== name);
+	if (value.kind === "ServiceAccount") {
+		for (const ref of [...(value.secrets ?? []), ...(value.imagePullSecrets ?? [])]) assert(ref.name !== name);
+	}
+	for (const child of Object.values(value)) checkNodeReferences(child, name);
+}
+
+// The sealed ordinary package fixes the two distinct selections. Only after
+// the network gate are their bytes available in the existing projection.
+export async function verifyInitialRegistrySelection(
+	slot: PreviewInstallationSlot, documents: Record<string, any>[], initial: InitialSelection,
+) {
+	try {
+		assert(slot.id === "p3");
+		const root = realpathSync(slot.laneRoot);
+		const path = join(root, previewConfigurationArchivePath);
+		const stat = lstatSync(path);
+		assert(realpathSync(path) === path && stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() &&
+			!(stat.mode & 0o077) && stat.size <= 18 * 1024 * 1024);
+		const { binding, package: pkg } = readConfigurationArchive(readFileSync(path));
+		assert(binding.packageSha256 === initial.configurationSha256 && binding.namespaceUid && binding.namespaceUid === initial.namespaceUid);
+		const environment = "environments/p3";
+		const secrets = ".secrets/p3";
+		const sealed = async (base: string, file: string) => {
+			const bytes = await readPreviewInput(join(root, base), file);
+			assert(bytes.toString("base64") === pkg.files[base + "/" + file]);
+			return parseAcceptanceInputJson(bytes.toString("utf8")) as Record<string, any>;
+		};
+		const lane = await sealed(environment, "lane.json");
+		const spec = await sealed(environment, "deploy-materials.json");
+		const { items } = await sealed(secrets, "secrets.json");
+		// bindInstallation rewrites the marker with indentation. The sealed
+		// version already has to contain this UID, with no added fields.
+		const marker = "material/installation.json";
+		const stored = await readPreviewInput(join(root, secrets), marker);
+		const original = Buffer.from(pkg.files[secrets + "/" + marker]!, "base64");
+		assert(isDeepStrictEqual(parseAcceptanceInputJson(stored.toString("utf8")), parseAcceptanceInputJson(original.toString("utf8"))));
+		assert(spec.schemaVersion === 1 && spec.slot === "p3" && spec.namespace === binding.namespace && spec.installationId === binding.installationId &&
+			spec.namespaceUid === binding.namespaceUid && typeof spec.version === "string" &&
+			/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(spec.version));
+		const name = lane.images.pullSecret;
+		const key = ".dockerconfigjson";
+		const type = "kubernetes.io/dockerconfigjson";
+		const entries = Object.values<Record<string, any>>(items);
+		const paths = entries.flatMap(item => Object.values(item.keys));
+		const unique = (file: string) => typeof file === "string" && Object.hasOwn(spec.files, file) && ["json", "text"].includes(spec.files[file]) &&
+			paths.filter(value => value === file).length === 1;
+		const node = items[name];
+		const file = node.keys[key];
+		const app = lane.standardTemplateRegistry.credentialsSecretRef;
+		const application = items[app.name];
+		const other = application.keys[app.key];
+		assert(typeof name === "string" && name === initial.name && /^[a-z0-9][a-z0-9.-]*$/u.test(name) &&
+			// config/api and config/worker are also projected into processes.
+			node.type === type && Object.keys(node.keys).length === 1 && unique(file) && file.startsWith("material/") &&
+			entries.filter(item => item.type === type || Object.hasOwn(item.keys, key)).length === 1 &&
+			typeof app.name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(app.name) &&
+			typeof app.key === "string" && /^[a-zA-Z0-9_.-]+$/u.test(app.key) &&
+			app.name !== name && (application.type === undefined || application.type === "Opaque") && unique(other) && file !== other);
+		const pull = renderedInitialRegistrySecret({ name, namespace: binding.namespace, release: lane.release }, documents);
+		checkNodeReferences(documents, name);
+		const matches = documents.filter(doc => doc.kind === "Secret" && doc.metadata.name === app.name);
+		const match = matches[0];
+		assert(matches.length === 1 && match && match.apiVersion === "v1" && match.type === "Opaque" &&
+			(match.metadata.namespace === undefined || match.metadata.namespace === binding.namespace) && !Object.hasOwn(match, "stringData"));
+		const projected = async (path: string) => (await readPreviewInput(join(root, secrets), path)).toString("base64");
+		const value = await projected(file);
+		const separate = await projected(other);
+		assert(value && separate && value !== separate && pull.data[key] === value && match.data?.[app.key] === separate);
+	} catch {
+		throw new Error("PREVIEW_INITIAL_REGISTRY_INVALID");
+	}
+}
 
 export async function verifyRenderedPreviewRegistry(
 	slot: PreviewInstallationSlot,
 	release: Parameters<typeof previewImagePullContext>[1],
 	chart: Awaited<ReturnType<typeof renderPreviewChart>>,
 	kube: Client,
+	initial?: InitialSelection,
 ) {
+	if (initial !== undefined) await verifyInitialRegistrySelection(slot, chart.documents, initial);
 	const { namespace, images } = loadPreviewLane(slot);
 	const { digests, prefix, registry } = await previewImagePullContext(slot, release);
 	const invalid = "PREVIEW_STANDARD_REGISTRY_INVALID";
@@ -21,6 +108,7 @@ export async function verifyRenderedPreviewRegistry(
 	assert(typeof name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(name) && typeof key === "string" && key && prefix === chart.values.prefix, invalid);
 	const documents = [...chart.documents];
 	if (!documents.some(document => document.kind === "Secret" && document.metadata.name === name)) {
+		assert(!initial, invalid);
 		const keys = kube(["get", "secret", name, "-n", namespace, "-o",
 			"go-template={{range $key, $value := .data}}{{println $key}}{{end}}"]).trim().split("\n");
 		assert(keys.includes(key), invalid);
@@ -43,22 +131,34 @@ export function bootstrapPreviewRegistryPull(
 	target: { namespace: string; release: string; name: string },
 	documents: Record<string, any>[],
 	kube: Client,
+	initial?: { phase: "pending" } | { phase: "final"; first: string | undefined },
 ) {
 	const { namespace, release, name } = target;
 	const slot = typeof namespace === "string" ? namespace.split("-").at(-1) : undefined;
 	assert(isPreviewSlot(slot) && namespace === previewNamespace(slot) && release === "agent-infra" &&
 		typeof name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(name), "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID");
 	try {
+		if (initial !== undefined) {
+			assert(slot === "p3" && (initial?.phase === "pending" || initial?.phase === "final" &&
+				typeof initial.first === "string" && /^[a-f0-9]{64}$/u.test(initial.first)), "REGISTRY_BOOTSTRAP_INPUT_INVALID");
+			const current = readInitialPreviewRegistrySecret(target, documents, kube);
+			if (initial.phase === "pending") return current;
+			assert(current === initial.first, "REGISTRY_BOOTSTRAP_READBACK_INVALID");
+			return;
+		}
 		bootstrapPreviewRegistrySecret(target, documents, kube);
 	} catch (error) {
 		const code = error instanceof Error ? error.message : undefined;
 		const previewCode = code === undefined ? undefined : previewBootstrapErrors.get(code);
 		if (previewCode) assert.fail(previewCode);
+		if (initial !== undefined) throw new Error("PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID");
 		throw error;
 	}
 }
 
 const previewBootstrapErrors = new Map([
+	["REGISTRY_BOOTSTRAP_READ_FAILED", "PREVIEW_REGISTRY_BOOTSTRAP_READ_FAILED"],
+	["REGISTRY_BOOTSTRAP_READBACK_INVALID", "PREVIEW_REGISTRY_BOOTSTRAP_READBACK_INVALID"],
 	["REGISTRY_BOOTSTRAP_INPUT_INVALID", "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID"],
 	["REGISTRY_BOOTSTRAP_OWNERSHIP_MISMATCH", "PREVIEW_REGISTRY_BOOTSTRAP_OWNERSHIP_INVALID"],
 	["REGISTRY_BOOTSTRAP_CREATE_FAILED", "PREVIEW_REGISTRY_BOOTSTRAP_CREATE_FAILED"],

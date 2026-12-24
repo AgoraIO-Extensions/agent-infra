@@ -88,7 +88,7 @@ export function validationPlan(files, sourceSha, options = {}) {
 		skipped.push({
 			command: "pnpm docker:build",
 			reason: impact.source
-				? "CI heavy validation builds the affected deployment images on the PR head, required through PR Gate; run it locally only to debug an image"
+				? "CI heavy validation builds all deployment images on the PR head, required through PR Gate; run it locally only to debug an image"
 				: impact.tests.length
 					? "only repository scripts and tests changed; image builder stages copy them with the checkout, but no build step runs them and no final image stage copies them"
 					: "no deploy, application, package, test, or dependency changes",

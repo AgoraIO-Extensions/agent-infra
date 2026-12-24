@@ -14,7 +14,10 @@ import { readPendingClaudePaseoWithdrawal } from "../deploy/ack/preview-claude-p
 import {
 	configurationArchiveBytes,
 	previewConfigurationArchivePath,
+	previewConfigurationBindingKey,
+	previewConfigurationMarker,
 	previewConfigurationPackageBinding,
+	previewConfigurationPackageKey,
 	previewConfigurationVersionPath,
 } from "../deploy/ack/preview-configuration-package.ts";
 import { initialEvidenceFile } from "../deploy/ack/preview-initial-evidence.ts";
@@ -330,6 +333,26 @@ async function fixture(t, earlier = "outer") {
 				uid: installationId,
 				resourceVersion: "12",
 			};
+			if (name === "p3-input-source") {
+				const archive = JSON.parse(
+					configurationArchiveBytes(sealed).toString("utf8"),
+				);
+				return JSON.stringify({
+					type: "Opaque",
+					metadata: {
+						...meta,
+						annotations: {
+							[previewConfigurationMarker]: sealed.installationId,
+						},
+					},
+					data: {
+						[previewConfigurationPackageKey]: archive.package,
+						[previewConfigurationBindingKey]: encode(
+							previewConfigurationPackageBinding(sealed),
+						),
+					},
+				});
+			}
 			if (name === "p3-deploy-input") {
 				const binding = previewConfigurationPackageBinding(sealed);
 				const packed = gzipSync(
@@ -355,7 +378,9 @@ async function fixture(t, earlier = "outer") {
 							configurationSha256: binding.packageSha256,
 							p3Stage: state.stage,
 							previousRun: state.previousRun,
+							previousAttempt: 1,
 							previousVersion: state.previousVersion,
+							sourceIdentity: { uid: installationId, resourceVersion: "12" },
 						}),
 					},
 				});

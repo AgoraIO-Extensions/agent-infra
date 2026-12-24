@@ -27,6 +27,7 @@ const originalHead = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
 const originalRun = 51348330462;
 const stages = [
 	"install",
+	"ordinary",
 	"codex",
 	"withdraw-codex",
 	"claude",
@@ -390,12 +391,20 @@ function deployStem(run, stage) {
 }
 
 function precedingDeployments(dir, request) {
+	const install = Number(readMarker(join(dir, "deploy.run")));
+	assert(positive(install));
+	const ordinaryMarker = join(dir, `${deployStem(install, "ordinary")}.run`);
+	const orderedStages =
+		lstatSync(ordinaryMarker, { throwIfNoEntry: false }) ||
+		request.stage === "ordinary"
+			? stages
+			: stages.filter((stage) => stage !== "ordinary");
 	let stem = "deploy";
 	const prior = [];
 	const files = new Set();
-	for (const stage of stages) {
+	for (const stage of orderedStages) {
 		if (stage === request.stage) break;
-		const raw = readMarker(join(dir, stem + ".run"));
+		const raw = readMarker(join(dir, `${stem}.run`));
 		const id = Number(raw);
 		assert(positive(id) && raw === `${id}\n`);
 		prior.push({
@@ -405,9 +414,9 @@ function precedingDeployments(dir, request) {
 			id,
 			previousRun: prior.at(-1)?.id,
 		});
-		files.add(stem + ".intent");
-		files.add(stem + ".run");
-		stem = deployStem(id, stages[prior.length]);
+		files.add(`${stem}.intent`);
+		files.add(`${stem}.run`);
+		stem = deployStem(id, orderedStages[prior.length]);
 	}
 	assert(
 		prior.at(-1)?.id === request.previousRun &&
@@ -610,7 +619,25 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 	}
 	if (request.stage) {
 		assert(previous?.p3.run === request.previousRun);
-		if (request.stage.startsWith("withdraw-")) {
+		if (request.stage === "ordinary") {
+			// The ordinary transition is the first post-install receipt. Its
+			// validity window is created by that receipt and is checked when the
+			// next adoption is scheduled, so the install predecessor has no window
+			// to inherit here.
+			assert(
+				previous.p3.stage === "install" &&
+					previous.p3.validUntil === undefined &&
+					now < deadline,
+			);
+		} else if (request.stage === "codex") {
+			assert(
+				previous.p3.stage === "ordinary" &&
+					Number.isSafeInteger(previous.p3.validUntil) &&
+					previous.p3.validUntil > 0 &&
+					now < previous.p3.validUntil &&
+					now < deadline,
+			);
+		} else if (request.stage.startsWith("withdraw-")) {
 			assert(
 				Number.isSafeInteger(previous.p3.validUntil) &&
 					previous.p3.validUntil > 0 &&

@@ -77,17 +77,15 @@ async function runScopeStep({
         GITHUB_STEP_SUMMARY: summary,
       },
     });
-    const result = await fs.readFile(output, "utf8");
-    const outputs = scopeOutputs(result);
-    if (event === "pull_request" && !invalidHead) {
-      assert.deepEqual(outputs, {
-        source: String(plan.impact.source), web: String(plan.impact.web),
-        runtime: String(plan.impact.runtime), workload: String(plan.impact.workload),
-        images: plan.impact.images.join(","), markdown: String(plan.impact.markdown),
-        tests: plan.impact.tests.join(" "),
-      });
-    }
-    return { stdout, output: result, outputs, plan, summary: await fs.readFile(summary, "utf8") };
+    const outputs = scopeOutputs(await fs.readFile(output, "utf8"));
+    const local = {
+      source: String(plan.impact.source), web: String(plan.impact.web),
+      runtime: String(plan.impact.runtime), workload: String(plan.impact.workload),
+      images: plan.impact.images.join(","), markdown: String(plan.impact.markdown),
+      tests: plan.impact.tests.join(" "),
+    };
+    assertFullValidation(event, outputs);
+    return { stdout, outputs, local, plan, summary: await fs.readFile(summary, "utf8") };
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -104,7 +102,29 @@ const fixture = {
   [suite]: `import "../${script}";\n`,
 };
 
+function assertFullValidation(event, outputs) {
+  assert.deepEqual(outputs, full);
+  const { jobs } = routeEvent({ event, scope: outputs });
+  const failed = routeEvent({ event, scope: outputs, results: { ci_heavy: "failure" } });
+  assert.equal(failed.jobs.find((job) => job.id === "ci").steps["Require CI lanes"], true);
+  const runs = (id) => jobs.find((job) => job.id === id).run;
+  for (const id of ["ci", "ci_heavy", "secret-scan", "web-tests", "backend-tests", "backend-package-tests",
+    "backend-contracts-tests", "repository-meta", "workload-kind"]) assert.equal(runs(id), true, id);
+  assert.equal(runs("pr-gate"), event === "pull_request");
+  const { condition } = evaluator({ event_name: event }, { changes: { outputs } });
+  const enabled = (name) => condition(workflow.jobs.ci_heavy.steps.find((step) => step.name === name).if);
+  for (const name of ["Verify workflow policy", "Lint workflows", "Check whitespace errors", "Check formatting and lint",
+    "Verify ACK Connection deployment", "Build applications and workspace packages", "Build pinned Codex native test environment",
+    "Build deployment images", "Lint Markdown", "Check Markdown links"]) assert.equal(enabled(name), true, name);
+  // The full meta shards already run the delivery tests.
+  assert.equal(enabled("Run affected delivery tests"), false);
+}
+
 for (const [name, options, expected] of [
+  ["docs only", {}, { ...minimal, markdown: "true" }],
+  ["Web only", { changedPath: "apps/web/pr-change.ts" }, web],
+  ["shared pnpm deployment script", { changedPath: "scripts/split-pnpm-deployment.mjs" },
+    { ...minimal, source: "true", runtime: "true", workload: "true", images: "agent-runtime-host,custom-agent-base,platform-worker" }],
   ["#6024", { files: ["AGENTS.md", ".codex/agents/implementer.toml"] }, { ...minimal, markdown: "true" }],
   ["roles", { files: [".codex/agents/reviewer.toml"] }, minimal],
   ["#6022", { files: [script, suite], fixture }, { ...minimal, tests: suite }],
@@ -129,26 +149,12 @@ for (const [name, options, expected] of [
   ...[".github/workflows/ci.yml", "pnpm-lock.yaml", "turbo.json", "packages/platform-core/src/index.ts",
     "apps/web/package.json", "apps/web/tsconfig.json"].map((file) => [file, { files: [file] }, full]),
 ]) {
-  test(`CI and preflight agree on ${name} and keep the mandatory gates`, async () => {
-    const { outputs, plan } = await runScopeStep(options);
-    assert.deepEqual(outputs, expected);
+  test(`full PR CI preserves local preflight scope for ${name}`, async () => {
+    const { local, plan, summary, stdout } = await runScopeStep(options);
+    assert.deepEqual(local, expected);
     assert.deepEqual(plan.gates, ["CI", "PR Gate", "Issue Gate", "secret scan", "independent review"]);
-    const { jobs } = routeEvent({ scope: outputs });
-    const failed = routeEvent({ scope: outputs, results: { ci_heavy: "failure" } });
-    assert.equal(failed.jobs.find((job) => job.id === "ci").steps["Require CI lanes"], true);
-    const runs = (id) => jobs.find((job) => job.id === id).run;
-    for (const id of ["ci", "ci_heavy", "secret-scan", "pr-gate"]) assert.equal(runs(id), true, id);
-    for (const id of ["backend-tests", "backend-package-tests", "backend-contracts-tests", "repository-meta"])
-      assert.equal(runs(id), expected.source === "true", id);
-    assert.equal(runs("web-tests"), expected.web === "true");
-    assert.equal(runs("workload-kind"), expected.workload === "true");
-    const { condition } = evaluator({ event_name: "pull_request" }, { changes: { outputs } });
-    const enabled = (name) => condition(workflow.jobs.ci_heavy.steps.find((step) => step.name === name).if);
-    for (const name of ["Verify workflow policy", "Lint workflows", "Check whitespace errors"]) assert.equal(enabled(name), true);
-    assert.equal(enabled("Check formatting and lint"), expected.source === "true" || Boolean(expected.tests));
-    assert.equal(enabled("Verify ACK Connection deployment"), expected.source === "true");
-    assert.equal(enabled("Run affected delivery tests"), Boolean(expected.tests));
-    for (const name of ["Lint Markdown", "Check Markdown links"]) assert.equal(enabled(name), expected.markdown === "true");
+    assert.equal(summary.trim(), `Running full validation — ${plan.fullReason ?? "pull request"}.`);
+    if (!plan.fullReason) assert.doesNotMatch(stdout, /::warning::/);
     if (expected === full) assert(plan.required.includes("workflow policy and actionlint"));
     if (expected.tests) assert(plan.required.includes("node --test " + expected.tests));
   });
@@ -174,34 +180,17 @@ for (const [failure, brokenClassifier] of [
 ]) {
   test(`classifier ${failure} failure runs everything and records the reason`, async () => {
     const result = await runScopeStep({ brokenClassifier });
-    assert.deepEqual(result.outputs, full);
+    assert.deepEqual(result.local, full);
     assert.match(result.summary, /full validation.*classifier/i);
     assert.match(result.plan.fullReason, /classifier/i);
     assert.ok(result.summary.includes(result.plan.fullReason));
   });
 }
 
-test("PR documentation excludes source changes made only on main", async () => {
-  const result = await runScopeStep();
-  assert.deepEqual(result.outputs, { ...minimal, markdown: "true" });
-  assertValidationRoute({ scope: scopeOutputs(result.output) }, { meta: false, images: false });
-});
-
-test("PR Web changes retain their lanes and images without main-only Worker changes", async () => {
-  const result = await runScopeStep({ changedPath: "apps/web/pr-change.ts" });
-  assert.deepEqual(result.outputs, web);
-  assertValidationRoute({ scope: scopeOutputs(result.output) }, { meta: true, images: true });
-});
-
-test("shared pnpm deployment script selects Worker and all images required by runtime probes", async () => {
-  const result = await runScopeStep({ changedPath: "scripts/split-pnpm-deployment.mjs" });
-  assert.deepEqual(result.outputs, { ...minimal, source: "true", runtime: "true", workload: "true", images: "agent-runtime-host,custom-agent-base,platform-worker" });
-});
-
 test("main pushes retain full validation regardless of PR path scope", async () => {
   const result = await runScopeStep({ event: "push" });
-  assert.deepEqual(result.outputs, full);
-  assertValidationRoute({ event: "push", scope: scopeOutputs(result.output) }, { meta: true, images: true });
+  assert.match(result.summary, /full validation.*main push/i);
+  assert.doesNotMatch(result.stdout, /::warning::/);
 });
 
 for (const [name, options] of [
@@ -212,7 +201,7 @@ for (const [name, options] of [
     const result = await runScopeStep(options);
     assert.match(result.stdout, /Unable to classify changed paths; running full validation/);
     assert.match(result.summary, /full validation.*diff/i);
-    assert.deepEqual(result.outputs, full);
+    if (options.unrelated) assert.deepEqual(result.local, full);
   });
 }
 
@@ -472,21 +461,13 @@ test("source events and the live waiver keep the real CI routing", () => {
   assert.equal(lookupFailed.steps["Report CI waiver"], false);
 });
 
-test("CI requires both results on source changes and accepts the classified path skip", () => {
-  for (const job of ["repository-meta", "ci_heavy"]) {
+test("CI requires every lane even if the old path selection returns a reduced scope", () => {
+  for (const job of ["repository-meta", "ci_heavy", "web-tests", "backend-tests", "backend-package-tests", "backend-contracts-tests"]) {
     for (const result of ["failure", "cancelled", "skipped", ""]) {
-      const route = routeEvent({ results: { [job]: result } });
+      const route = routeEvent({ scope: minimal, results: { [job]: result } });
       assert.equal(route.jobs.find(({ id }) => id === "ci").steps["Require CI lanes"], true, `${job}: ${result}`);
     }
   }
-
-  const docs = routeEvent({
-    scope: { source: "false", web: "false", workload: "false", images: "" },
-    results: { "repository-meta": "skipped" },
-  }).jobs;
-  assert.equal(docs.find(({ id }) => id === "repository-meta").run, false);
-  assert.equal(docs.find(({ id }) => id === "ci_heavy").run, true);
-  assert.equal(docs.find(({ id }) => id === "ci").steps["Require CI lanes"], false);
 });
 
 // Run the selection step against a fake REST API. `api` maps URL paths (after

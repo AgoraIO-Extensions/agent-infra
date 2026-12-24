@@ -27,6 +27,9 @@ node deploy/ack/preview-configuration-package.ts provision p3 \
   "$APPROVED_PACKAGE" "${CURRENT_VERSION:-}" "$CURRENT_RESOURCE_VERSION"
 ```
 
+ordinary diff 包含时，provision 命令不接受调用方填写的阶段或 previous Apply run。
+它从受保护的 `p3-deploy-input` binding.json 回读阶段、previousRun、diff digest 和来源 UID/RV，缺失或不一致时在写入前拒绝。
+
 首次从旧来源切换时 `CURRENT_VERSION` 留空，填写具名来源的当前 resourceVersion。
 以后的更新同时提供原版本和当前 resourceVersion。安装者应保留原审批及恢复材料。
 材料和浏览器命令使用受保护的本地目录，按包内相对路径还原必要文件，并用

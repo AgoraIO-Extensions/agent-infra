@@ -25,10 +25,13 @@ import {
 	previewCommand,
 	previewFailureCode,
 	previewStepErrorCodes,
+	reclaimPreviewOrdinaryDiff,
 	savePreviewLog,
 	selectPreviewAppSource,
 	writeRelease,
 } from "../deploy/ack/preview-deploy.ts";
+import { previewOrdinaryReclaimAnnotation } from "../deploy/ack/preview-ordinary-diff.ts";
+import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
 
 function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "preview-apply-"));
@@ -51,6 +54,93 @@ function fixture(t) {
 	};
 	return { dir, repository, env, event };
 }
+
+test("ordinary reclaim writes one mode with a resourceVersion CAS and rejects the opposite mode", (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
+	const uid = "11111111-1111-4111-8111-111111111111";
+	const descriptor = {
+		schemaVersion: 1,
+		kind: "p3-ordinary-diff",
+		previousApply: {
+			run: 42,
+			attempt: 1,
+			creator: { run: 42, attempt: 1 },
+			source: { uid, resourceVersion: "7" },
+			snapshot: {
+				namespace: "agent-infra-preview-p3",
+				installationId: "22222222-2222-4222-8222-222222222222",
+				namespaceUid: "33333333-3333-4333-8333-333333333333",
+				revision: 9,
+				applicationSha: "a".repeat(40),
+				ordinaryPackageSha256: "b".repeat(64),
+				materialsSha256: "c".repeat(64),
+				manifestSha256: "d".repeat(64),
+			},
+		},
+		diffDigest: "e".repeat(64),
+		purpose: "reclaim test",
+		startsAt: Date.now() - 1000,
+		expiresAt: Date.now() + 60_000,
+	};
+	let source = {
+		metadata: { uid, resourceVersion: "8", annotations: {} },
+	};
+	let replaces = 0;
+	const kube = (args, input) => {
+		if (args[0] === "get") return JSON.stringify({ ...source });
+		assert.equal(args[0], "replace");
+		replaces++;
+		const object = JSON.parse(input);
+		assert.equal(object.metadata.uid, uid);
+		assert.equal(object.metadata.resourceVersion, "8");
+		source = {
+			...object,
+			metadata: { ...object.metadata, resourceVersion: "9" },
+		};
+		return "secret/p3-input-source";
+	};
+	const normal = reclaimPreviewOrdinaryDiff(
+		kube,
+		descriptor,
+		{ uid, resourceVersion: "8" },
+		"normal",
+	);
+	assert.equal(normal.complete, true);
+	assert.equal(
+		JSON.parse(source.metadata.annotations[previewOrdinaryReclaimAnnotation])
+			.mode,
+		"normal",
+	);
+	assert.throws(
+		() =>
+			reclaimPreviewOrdinaryDiff(
+				kube,
+				descriptor,
+				{ uid, resourceVersion: "9" },
+				"abort",
+			),
+		/PREVIEW_ORDINARY_RECLAIM_CONFLICT/,
+	);
+	assert.equal(replaces, 1);
+	source = { metadata: { uid, resourceVersion: "8", annotations: {} } };
+	const abort = reclaimPreviewOrdinaryDiff(
+		kube,
+		descriptor,
+		{ uid, resourceVersion: "8" },
+		"abort",
+	);
+	assert.equal(abort.complete, true);
+	assert.throws(
+		() =>
+			reclaimPreviewOrdinaryDiff(
+				kube,
+				descriptor,
+				{ uid, resourceVersion: "9" },
+				"normal",
+			),
+		/PREVIEW_ORDINARY_RECLAIM_CONFLICT/,
+	);
+});
 
 test("a preview failure prints only its code and its child-process output error codes", () => {
 	const failed = Object.assign(
