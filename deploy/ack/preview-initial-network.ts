@@ -19,7 +19,7 @@ import {
 	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
 import { p3Application, p3Branch, p3PackageStage } from "./preview-p3-sequence.ts";
-import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow } from "./preview-initial-evidence.ts";
+import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow, initialProbeSource } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
@@ -209,10 +209,12 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 		assert(hash(bytes) === env.ACK_P3_DRAFT_SHA256, initialInvalid);
 		const value = parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8")));
 		assert(p3PackageStage(value) === "install" && !Object.hasOwn(value.files, initialEvidenceFile), initialInvalid);
+		const { pull } = initialProbeSource(value);
+		assert(probeImage === pull.probeImage && env.NP_PROBE_PULL_SECRET === pull.probePullSecret, initialInvalid);
 		const projected = project(value, readChart(work, executorSha));
 		const scope = networkScope(value, projected, projected.renderedManifest, kube, probeImage, env.ACK_CLUSTER_ID!, true);
 		const initialNetwork = { applicationSha: p3Application, executorSha, inputsSha256: initialInputsSha256(value),
-			networkSha256: scope.networkSha256, probeImage };
+			networkSha256: scope.networkSha256, ...pull };
 		return { ...scope, initialNetwork, value, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }

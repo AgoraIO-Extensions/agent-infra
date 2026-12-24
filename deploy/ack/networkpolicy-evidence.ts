@@ -41,6 +41,41 @@ function validateComputes(value: unknown) {
 }
 
 const hex64 = /^[a-f0-9]{64}$/;
+
+// The reviewed linux/amd64 child and its config are different OCI objects
+// (#6030, comment 8005495298). Neither digest comes from the probe operator.
+export const p3ProbePath = "/ack-4438-receiver@sha256:149a5a3398faae28915644e6cda909b01b2f7e3dbd30f03b1fed1cfd6e162621";
+export const p3ProbeConfig = "sha256:71e04869b201d10e41141e34aa58c258ab30c41b7ce2b8c4d981f471a9e7989a";
+
+export function initialImageIdMatches(image: string, imageID: unknown) {
+	// A repo digest must identify the child in the exact approved repository.
+	// An unqualified runtime image ID can only identify its known config.
+	return typeof imageID === "string" && image.endsWith(p3ProbePath) &&
+		(imageID.replace(/^(?:docker-pullable|containerd):\/\//u, "") === image ||
+			imageID.replace(/^(?:docker|containerd):\/\//u, "") === p3ProbeConfig);
+}
+
+function validateInitialRuntime(probe: Record<string, any>, evidence: Record<string, any>, seen: Set<string>) {
+	const code = "EVIDENCE_INVALID";
+	const runtime = record(probe.runtime, ["replicaSetUid", "target", "sourceWorker", "sourceOther"], code);
+	const unique = (uid: unknown) => {
+		const id = text(uid, uidPattern, code);
+		if (seen.has(id)) fail(code);
+		seen.add(id);
+	};
+	unique(probe.destination.controller.uid);
+	unique(runtime.replicaSetUid);
+	for (const role of ["target", "sourceWorker", "sourceOther"]) {
+		const pod = record(runtime[role], ["uid", "nodeName", "imageID", "identitySha256"], code);
+		unique(pod.uid);
+		text(pod.identitySha256, hex64, code);
+		if (!initialImageIdMatches(evidence.namespace.initialNetwork.probeImage, pod.imageID) ||
+			!evidence.nodes.some((node: { name: string }) => node.name === pod.nodeName)) fail(code);
+	}
+	if (probe.destination.controller.kind !== "Deployment" || runtime.target.uid !== probe.destination.uid ||
+		runtime.target.nodeName !== probe.destination.nodeName) fail(code);
+}
+
 const labelMap = (value: unknown, code: string) => {
 	if (
 		!value ||
@@ -96,10 +131,13 @@ export function parseNetworkPolicyEvidence(value: unknown) {
 		...(initial ? ["initialNetwork"] : [])], "EVIDENCE_INVALID");
 	if (initial) {
 		const binding = record(evidence.namespace.initialNetwork,
-			["applicationSha", "executorSha", "inputsSha256", "networkSha256", "probeImage"], "EVIDENCE_INVALID");
+			["applicationSha", "executorSha", "inputsSha256", "networkSha256", "probeImage", "probePullSecret", "probeConfigDigest"], "EVIDENCE_INVALID");
 		for (const key of ["applicationSha", "executorSha"]) text(binding[key], /^[a-f0-9]{40}$/u, "EVIDENCE_INVALID");
 		for (const key of ["inputsSha256", "networkSha256"]) text(binding[key], hex64, "EVIDENCE_INVALID");
 		text(binding.probeImage, /^[a-z0-9][a-z0-9./_:-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/u, "EVIDENCE_INVALID");
+		text(binding.probePullSecret, namePattern, "EVIDENCE_INVALID");
+		if (!binding.probeImage.endsWith(p3ProbePath) || binding.probeConfigDigest !== p3ProbeConfig)
+			fail("EVIDENCE_INVALID");
 	}
 	if (p3) text(evidence.namespace.platformAgentAdmissionSha256, hex64, "EVIDENCE_INVALID");
 	text(
@@ -146,10 +184,11 @@ export function parseNetworkPolicyEvidence(value: unknown) {
 	labelMap(evidence.networkPolicy.templateSha256, "EVIDENCE_INVALID");
 	for (const digest of Object.values(evidence.networkPolicy.templateSha256))
 		text(digest, hex64, "EVIDENCE_INVALID");
+	const initialUids = new Set<string>();
 	for (const probe of evidence.probes) {
 		record(
 			probe,
-			["destination", "policy", "allow", "deny", "recovery", "nonWorker"],
+			["destination", "policy", "allow", "deny", "recovery", "nonWorker", ...(initial ? ["runtime"] : [])],
 			"EVIDENCE_INVALID",
 		);
 		record(
@@ -204,6 +243,7 @@ export function parseNetworkPolicyEvidence(value: unknown) {
 			fail("EVIDENCE_INVALID");
 		text(probe.destination.controller.name, namePattern, "EVIDENCE_INVALID");
 		text(probe.destination.controller.uid, uidPattern, "EVIDENCE_INVALID");
+		if (initial) validateInitialRuntime(probe, evidence, initialUids);
 		record(
 			probe.policy,
 			[

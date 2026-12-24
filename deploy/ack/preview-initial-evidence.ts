@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
-import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
+import { p3ProbeConfig, p3ProbePath, parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import { previewReleasePullContext } from "./preview-release-pull.ts";
 
 export const initialEvidenceFile = ".secrets/p3/evidence.json";
 export const initialInvalid = "PREVIEW_INITIAL_NETWORK_INVALID";
@@ -14,17 +15,39 @@ export function initialInputsSha256(value: PreviewConfigurationPackageV1) {
 	return networkPolicySpecSha256V1({ ...value, files });
 }
 
+// This is the independent network receiver at the project root. Keep the
+// ten release images in their original /preview/p3 scope.
+export function initialProbeSource(value: PreviewConfigurationPackageV1) {
+	const lane = JSON.parse(Buffer.from(value.files["environments/p3/lane.json"]!, "base64").toString());
+	previewReleasePullContext(lane, "p3", "p3");
+	return {
+		clusterUid: lane.cluster.kubeSystemUid as string,
+		pull: {
+			probeImage: lane.images.pullPrefix + p3ProbePath,
+			probePullSecret: lane.images.pullSecret as string,
+			probeConfigDigest: p3ProbeConfig,
+		},
+	};
+}
+
 // Also used by the pre-Prepare job, which has no Helm or workspace dependencies.
 export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string) {
 	try {
 		const evidence = parseNetworkPolicyEvidence(JSON.parse(Buffer.from(value.files[initialEvidenceFile]!, "base64").toString()));
 		const binding = evidence.namespace.initialNetwork;
-		const lane = JSON.parse(Buffer.from(value.files["environments/p3/lane.json"]!, "base64").toString());
+		const { clusterUid, pull } = initialProbeSource(value);
+		// One ECI target per node. A partial set cannot stand in for the
+		// measured group when the package is reopened without the run directory.
+		const targets = new Set(evidence.probes.map(({ destination }: { destination: { nodeName: string } }) => destination.nodeName));
 		assert(applicationSha === p3Application && binding.applicationSha === applicationSha &&
+			evidence.placement.architecture === "amd64" && evidence.enforcer.runtime === "eci" &&
+			evidence.placement.legacyUnplaced === "reject" && evidence.placement.computes === undefined &&
+			binding.probeImage === pull.probeImage && binding.probePullSecret === pull.probePullSecret &&
+			binding.probeConfigDigest === pull.probeConfigDigest &&
 			binding.executorSha === executorSha && binding.inputsSha256 === initialInputsSha256(value) &&
-			evidence.cluster.kubeSystemNamespaceUid === lane.cluster.kubeSystemUid &&
+			evidence.cluster.kubeSystemNamespaceUid === clusterUid &&
 			evidence.namespace.name === value.namespace && evidence.namespace.uid === value.namespaceUid &&
-			evidence.probes.length && evidence.nodes.length);
+			targets.size && targets.size === evidence.probes.length && targets.size === evidence.nodes.length);
 		verifyNetworkPolicyEvidenceTime(evidence, Date.now());
 		return evidence;
 	} catch { throw new Error(initialInvalid); }
