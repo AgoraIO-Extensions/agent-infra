@@ -3,16 +3,14 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { RuntimeOperationResponseV4Schema } from "../../packages/contracts/src/runtime/index.ts";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
-import { checkInitialHostInstance, checkInitialMeasurement, checkInitialRuntime, type InitialHostJob, type InitialMeasurement } from "./preview-initial-measurement.ts";
+import { checkInitialMeasurement, checkInitialRuntime, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
-import type { initialHostJournal } from "./preview-initial-journal.ts";
 import type { observeRelay } from "./template-model-egress-pod.mts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const sha = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 type Target = {
 	approvedRelayOrigin: string; modelEgress: { destination: { ip: string }; port: number }[];
@@ -56,19 +54,23 @@ const encode = (scope: object, observation?: Observation) =>
 
 // This is the existing immutable intent, not evidence that a Host accepted it.
 // Hash the exact bytes (no token or private key is written to this file).
-function readIntent(job: Measurement, approval: InitialRelay, directory: string, application = p3Application) {
+function readIntent(job: Measurement, approval: InitialRelay, directory: string) {
+	// A checkpoint is not an independent Host response. Check it before
+	// both the observation and the log, including when a receipt is absent.
+	assert(!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false }), drift);
 	checkInitialMeasurement(job.initialMeasurement);
-	const bytes = privateBytesSync(join(directory, "submit-intent.json")).toString();
-	const intent = JSON.parse(bytes);
+	const bytes = privateBytesSync(join(directory, "submit-intent.json"));
+	const intent = JSON.parse(bytes.toString());
 	const { containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } = intent;
 	// Facts about Host acceptance, connections and writes do not exist at intent time.
 	assert(Object.keys(intent).every(key => [
 		"sourceCommit", "imageDigest", "frozen", "authorizationRecordId", "submittedAt", "configurationRevision",
 		"namespace", "podUid", "grantId", "requestDigest", "initialRelay", "initialMeasurement", "templateId",
 		"containerSha256", "networkPolicyUidSha256", "networkPolicySpecSha256",
-	].includes(key)) && bytes === JSON.stringify(intent) + "\n" && /^(codex|pi|claude|opencode)$/u.test(job.templateId) &&
+	].includes(key)) && bytes.equals(Buffer.from(JSON.stringify(intent) + "\n")) && /^(codex|pi|claude|opencode)$/u.test(job.templateId) &&
 		/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && intent.namespace === job.validationContext.namespace &&
-		intent.sourceCommit === application && intent.templateId === job.templateId && intent.imageDigest === job.imageDigest &&
+		job.validationContext.sourceCommit === p3Application && intent.sourceCommit === p3Application &&
+		intent.templateId === job.templateId && intent.imageDigest === job.imageDigest &&
 		intent.configurationRevision === job.configurationRevision && Number.isSafeInteger(intent.submittedAt) && intent.submittedAt <= Date.now() &&
 		approval.pendingAt <= intent.submittedAt && intent.submittedAt < approval.deadline &&
 		[intent.podUid, intent.frozen.executionId, intent.grantId, intent.authorizationRecordId].every(id => typeof id === "string" && id) &&
@@ -80,8 +82,8 @@ function readIntent(job: Measurement, approval: InitialRelay, directory: string,
 		containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } };
 }
 
-function runnerIntent(job: Runner, application = p3Application) {
-	const record = readIntent(job, job.initialRelay, job.outputDirectory, application);
+function runnerIntent(job: Runner) {
+	const record = readIntent(job, job.initialRelay, job.outputDirectory);
 	const { intent } = record;
 	assert(job.initialPodUid && job.initialContainerId && intent.podUid === job.initialPodUid &&
 		intent.containerSha256 === hash(job.initialContainerId) && intent.networkPolicyUidSha256 === job.networkPolicyUidSha256 &&
@@ -108,132 +110,6 @@ function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
 		hash(JSON.stringify({ ...policy.spec, ingress: policy.spec.ingress ?? [] })) === job.networkPolicySpecSha256, drift);
 }
 
-// This projection belongs to the writer. It must come from the independently
-// checked approval, sealed archive and raw evidence, never from the handoff,
-// operatorApprovalRef, or the network scope digest.
-export type InitialPurpose = {
-	approvalRef: string; approvalSha256: string; packageSha256: string; evidenceSha256: string;
-};
-
-// Project only facts that already exist at the original intent. In particular,
-// the service token, model key, later operation/attempt and socket are absent.
-// This is for joining records, never a substitute for independent approval.
-export function initialHostIntent(job: Runner & InitialHostJob, pod: Runtime, intentSha256: string, policy: Policy,
-	purpose: InitialPurpose) {
-	checkInitialHostInstance(job, pod);
-	checkNetwork(job, pod, policy);
-	const { pendingAt, targetSha256, ...scope } = job.initialRelay;
-	const { validationContext, approvedRelayOrigin, modelEgress, dnsEgress } = job;
-	const { intent, scope: original } = runnerIntent(job, job.sourceCommit);
-	assert(purpose && typeof purpose.approvalRef === "string" &&
-		/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(purpose.approvalRef) &&
-		sha(purpose.approvalSha256) && sha(purpose.evidenceSha256) && purpose.packageSha256 === scope.configurationSha256, drift);
-	const { approvalRef, approvalSha256, packageSha256, evidenceSha256 } = purpose;
-	assert(isDeepStrictEqual(purpose, { approvalRef, approvalSha256, packageSha256, evidenceSha256 }), drift);
-	assert(intentSha256 === original.intentSha256 && intent.frozen.agentId === job.agentId &&
-		intent.frozen.keyBinding?.subjectId === job.agentId && validationContext.sourceCommit === job.sourceCommit &&
-		validationContext.namespace === job.namespace && validationContext.namespaceUid &&
-		validationContext.clusterUid && validationContext.installationId && scope.installationSha256 === digest(validationContext) &&
-		sha(scope.networkSha256) && sha(scope.configurationSha256) &&
-		targetSha256 === digest({ scope, approvedRelayOrigin, modelEgress, dnsEgress }), drift);
-	const { templateId, driver, transport, protocol, configurationRevision, runtimeConfigVersion,
-		modelId, modelOptionId, reasoningLevel } = job;
-	const relay = new URL(approvedRelayOrigin);
-	assert(relay.protocol === "https:" && relay.origin === approvedRelayOrigin && modelEgress.length &&
-		modelEgress.every(entry => entry.port === Number(relay.port || 443)), drift);
-	return {
-		scope: original, submittedAt: intent.submittedAt,
-		originSha256: hash(approvedRelayOrigin), addresses: modelEgress.map(item => hash(item.destination.ip)).sort(),
-		binding: {
-			approvalRef, approvalSha256, packageSha256, evidenceSha256,
-			runId: scope.runId, runAttempt: Number(scope.attempt), executorSha: scope.executorSha, appSha: job.sourceCommit,
-			pendingAt, measureId: job.initialMeasurement.measureId,
-			template: { templateId, driver, transport: transport ?? null, protocol, configurationRevision, runtimeConfigVersion,
-				modelId, modelOptionId, reasoningLevel },
-			imageDigest: job.imageDigest, podUid: job.initialPodUid, containerId: job.initialContainerId,
-			policyUid: policy.metadata.uid, rulesSha256: job.networkPolicySpecSha256,
-			executionId: intent.frozen.executionId, grantId: intent.grantId, authorizationRecordId: intent.authorizationRecordId,
-			requestDigest: intent.requestDigest, deadline: scope.deadline,
-		},
-	};
-}
-
-// Capture the direct Host reply before writing in-flight.json. This binding is
-// held by the original runner, never supplied or reconstructed by a checkpoint.
-export function initialAcceptance(intentSha256: string, response: unknown) {
-	const parsed = RuntimeOperationResponseV4Schema.safeParse(response);
-	assert(sha(intentSha256) && parsed.success && parsed.data.result.outcome === "accepted", drift);
-	return Object.freeze({ intentSha256, acceptedSha256: hash(JSON.stringify(parsed.data)) });
-}
-
-// Only a newly observed direct response may create this checkpoint. A restart
-// has no retained copy of the response, so it cannot reconstruct the binding.
-export function persistInitialAcceptance(job: Runner, intentSha256: string, response: unknown) {
-	assert(job.validationContext.namespace === "agent-infra-preview-p3" &&
-		job.validationContext.sourceCommit !== p3Application, drift);
-	const { intent, scope } = runnerIntent(job, job.validationContext.sourceCommit);
-	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = intent;
-	const retained = initialAcceptance(intentSha256, response);
-	const accepted = RuntimeOperationResponseV4Schema.parse(response);
-	assert(scope.intentSha256 === intentSha256 && accepted.operationId === frozen.executionId, drift);
-	const bytes = JSON.stringify({ sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt, accepted, intentSha256 }) + "\n";
-	writeFileSync(join(job.outputDirectory, "in-flight.json"), bytes, { flag: "wx", mode: 0o600, flush: true });
-	return retained;
-}
-
-// Losing the independent binding leaves an unknown operation. Do not sign
-// even an event read for a session named only by a recovered checkpoint.
-export function checkInitialReadback(job: Runner, checkpoint: Record<string, unknown>, requestDigest: string,
-	original: ReturnType<typeof initialAcceptance> | undefined) {
-	return checkedAcceptance(runnerIntent(job, job.validationContext.sourceCommit), checkpoint, requestDigest, original);
-}
-
-function checkedAcceptance({ intent, scope }: ReturnType<typeof readIntent>, checkpoint: Record<string, unknown>,
-	requestDigest: string, original: ReturnType<typeof initialAcceptance> | undefined) {
-	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = intent;
-	const { accepted, ...recorded } = checkpoint;
-	const parsed = RuntimeOperationResponseV4Schema.safeParse(accepted);
-	assert(parsed.success && parsed.data.operationId === frozen.executionId &&
-		parsed.data.result.outcome === "accepted" && original?.intentSha256 === scope.intentSha256 &&
-		original.acceptedSha256 === hash(JSON.stringify(parsed.data)) &&
-		intent.requestDigest === requestDigest && isDeepStrictEqual(recorded,
-			{ sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt, intentSha256: scope.intentSha256 }), drift);
-	return parsed.data;
-}
-
-type Readback = Awaited<ReturnType<Awaited<ReturnType<typeof initialHostJournal>>["beforeCleanup"]>>;
-
-// Reconstruct a bounded, non-authorizing diagnostic. The original model
-// journal, raw answers, Host identities and signed submit stay with their owners.
-function encodeReadback(scope: object, acceptance: ReturnType<typeof initialAcceptance>, readback: Readback) {
-	const { handoffSha256, recordsAvailable, effects } = readback;
-	assert(sha(handoffSha256) && typeof recordsAvailable === "boolean" && Array.isArray(effects) &&
-		effects.length && isDeepStrictEqual(scope, readback.scope), drift);
-	const rows = effects.map(effect => {
-		const { operationSha256, attemptSha256, checkSha256, outcome, handedOffBytes, flushedBytes } = effect;
-		const { authorizationBytes, bodyBytes, status } = "bodyBytes" in effect ? effect : {};
-		assert(sha(operationSha256) && sha(attemptSha256) && (checkSha256 === undefined || sha(checkSha256)) &&
-			[handedOffBytes, flushedBytes, authorizationBytes, bodyBytes].every(value =>
-				value === undefined || (Number.isSafeInteger(value) && value >= 0)) &&
-			(status == null || (Number.isSafeInteger(status) && status >= 100 && status < 600)) &&
-			["rejected", "completed", "failed", "unknown"].includes(outcome) && (recordsAvailable || outcome === "unknown"), drift);
-		return { operationSha256, attemptSha256, checkSha256, handedOffBytes, flushedBytes, authorizationBytes, bodyBytes,
-			outcome, status };
-	});
-	return JSON.stringify({ scope, modelConnection: "unproven", submitted: true, acceptedSha256: acceptance.acceptedSha256,
-		handoffSha256, recordsAvailable, effects: rows }) + "\n";
-}
-
-export function saveInitialReadback(job: Runner, acceptance: ReturnType<typeof initialAcceptance>, readback: Readback) {
-	const { scope } = runnerIntent(job, job.validationContext.sourceCommit);
-	assert(acceptance.intentSha256 === scope.intentSha256, drift);
-	const file = join(job.outputDirectory, receiptFile);
-	const bytes = encodeReadback(scope, acceptance, readback);
-	writeFileSync(file, bytes, { flag: "wx", mode: 0o600, flush: true });
-	assert(privateBytesSync(file).toString() === bytes, drift);
-	return hash(bytes);
-}
-
 function checkedObservation(job: Target, result: Observation, bindingSha256: string, earliest: number, deadline: number) {
 	const { startedAt, checkedAt, dnsExpiresAt, peers } = result;
 	const addresses = job.modelEgress.map(entry => entry.destination.ip);
@@ -250,28 +126,13 @@ function checkedObservation(job: Target, result: Observation, bindingSha256: str
 // The deployment removes the measurement directory after saving its protected
 // log. Reconstruct only the fixed fields for that log. Never copy child output,
 // the intent, or a file supplied by a subprocess into it.
-export function initialEgressLog(job: Measurement, approval: InitialRelay, directory: string, readbackSha256?: string) {
+export function initialEgressLog(job: Measurement, approval: InitialRelay, directory: string) {
 	try {
-		const { intent, scope } = readIntent(job, approval, directory, job.validationContext.sourceCommit);
-		if (readbackSha256 !== undefined) {
-			assert(job.validationContext.sourceCommit !== p3Application && sha(readbackSha256), drift);
-			const saved = privateBytesSync(join(directory, "in-flight.json")).toString();
-			const checkpoint = JSON.parse(saved);
-			const bytes = privateBytesSync(join(directory, receiptFile)).toString();
-			assert(hash(bytes) === readbackSha256 && saved === JSON.stringify(checkpoint) + "\n", drift);
-			const verified = JSON.parse(bytes);
-			const acceptance = { intentSha256: scope.intentSha256, acceptedSha256: verified.acceptedSha256 };
-			checkedAcceptance({ intent, scope }, checkpoint, intent.requestDigest, acceptance);
-			const record = encodeReadback(scope, acceptance, verified);
-			assert(record === bytes, drift);
-			return "initial-model-egress " + record;
-		}
-		assert(!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false }), drift);
+		const { scope } = readIntent(job, approval, directory);
 		// A stopped child can leave only the intent. Keep its original identity
 		// without turning the missing observation into proof of zero writes.
 		if (!lstatSync(join(directory, receiptFile), { throwIfNoEntry: false }))
 			return "initial-model-egress " + JSON.stringify({ scope, modelConnection: "unproven", submitted: "unknown" }) + "\n";
-		assert(job.validationContext.sourceCommit === p3Application, drift);
 		const bytes = privateBytesSync(join(directory, receiptFile)).toString();
 		const { observation } = JSON.parse(bytes);
 		const record = encode(scope, observation === undefined ? undefined :

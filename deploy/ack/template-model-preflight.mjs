@@ -1136,14 +1136,14 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				reasoningLevels: [job.reasoningLevel, "high"].filter((value, index, values) => values.indexOf(value) === index),
 			}],
 		});
-		const input = {
+		const rendered = (app?.render ?? renderTemplatePreflightPod)({
 			job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
 			...(scope && { qualificationScope: scope }),
-		};
-		const render = app?.render ?? renderTemplatePreflightPod;
-		const rendered = measurement
-			? measurement.renderInitialTemplatePreflightPod(render, input, initialRelay, initialMeasurement)
-			: render(input);
+		});
+		if (measurement) {
+			assert(!trialImage && !scope, "PREFLIGHT_NETWORK_DRIFT");
+			measurement.checkInitialGrant(initialMeasurement, rendered.pod);
+		}
 		return { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered };
 	})();
 	setProductionStage?.("measurement-reservation");
@@ -1198,7 +1198,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		// Mount and authenticate with the same validated bytes, including across input rotation.
 		await writeFile(serviceTokenFile, serviceToken, { mode: 0o600, flag: "wx" });
 		if (attestation !== undefined) await writeFile(attestationFile, attestation, { mode: 0o600, flag: "wx" });
-		const legacyMountedCredential = !protectedMeasurement && !job.transport;
+		// The initial observation does not need the relay key in the Pod Secret.
+		const legacyMountedCredential = !initial && !protectedMeasurement && !job.transport;
 		if (legacyMountedCredential) await writeFile(modelCredentialFile, modelCredential, { mode: 0o600, flag: "wx" });
 		const secret = run([...kubeArgs, "create", "secret", "generic", secretName, `--from-file=service-token=${serviceTokenFile}`, ...(attestation === undefined ? [] : [`--from-file=attestation=${attestationFile}`]), ...(legacyMountedCredential ? [`--from-file=model-credential=${modelCredentialFile}`] : []), "--dry-run=client", "-o", "json"]);
 		if (trackOwnedResources) {
@@ -1283,13 +1284,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const readNode = (pod) => inheritsPlacement(job) ? JSON.parse(run([...kubeArgs, "get", "node", pod.spec.nodeName, "-o", "json"])) : undefined;
 		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
 		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
-		const agentId = `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`;
 		const instance = initial && {
 			initialRelay, initialMeasurement, initialPodUid: measurementPod.metadata.uid,
 			initialContainerId: measurementPod.status.containerStatuses.find(item => item.name === "runtime")?.containerID,
 		};
 		const readLayout = (observed) => {
-			measurement?.checkInitialInstance({ ...job, ...instance, agentId }, observed);
+			measurement?.checkInitialRuntime(instance, observed);
 			if (!pvc) return { layout: {}, node: readNode(observed) };
 			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
 			assertQualificationServiceAccount(scope, facts.account);
@@ -1333,7 +1333,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			operatorApprovalRef: job.operatorApprovalRef, worktree: job.worktree, sourceCommit: job.sourceCommit,
 			containerName: name, imageReference: podImageReference, imageDigest: job.imageDigest,
 			...(mirror && { qualificationMirrorPullSecret: mirror.pullSecretName }),
-			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId,
+			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			...(initial && {
 				...instance, modelEgress: job.modelEgress, dnsEgress: job.dnsEgress, validationContext: validationTarget,
@@ -1427,21 +1427,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
 				if (initial) assert(verified?.jobSha256 === createHash("sha256").update(runnerBytes).digest("hex") &&
 					process.connected, "PREFLIGHT_NETWORK_DRIFT");
-				let readback;
-				if (initial) child.on("message", message => {
-					readback = readback === undefined ? message : null;
-				});
 				runnerStage = "runtime-submit";
 				setQualificationStage?.(runnerStage);
 				setPreviewStage?.("port-forward");
 				portForward = await startPortForward();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
-				const code = await exited;
-				if (initial && readback !== undefined) {
-					assert(measurement.isInitialReadback(initialMeasurement, readback), "PREFLIGHT_NETWORK_DRIFT");
-					await new Promise((resolve, reject) => process.send(readback, error => error ? reject(error) : resolve()));
-				}
-				return code;
+				return await exited;
 			} finally {
 				child.kill();
 			}

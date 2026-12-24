@@ -2,13 +2,10 @@
 // Platform data, register templates, or publish releases. Run only against a
 // separately started, explicitly owned template-model validation container.
 import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mjs";
-import { createHash, createPrivateKey, createPublicKey, randomUUID, type KeyObject } from "node:crypto";
-import type { InitialAttempt, ReadInitialHost } from "./preview-initial-journal.ts";
-import type { initialHostIntent, InitialPurpose } from "./template-model-egress.ts";
-import { privateBytesSync } from "./private-input.ts";
+import { createHash, createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { writeSync } from "node:fs";
+import { lstatSync, writeSync } from "node:fs";
 import { readFile, mkdir, open, writeFile, lstat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -85,180 +82,6 @@ type ProtectedRun = {
 	submitReceivedAt?(): number | undefined;
 };
 
-// Keep the original V4 request and private intent identical for the preflight
-// Host and ordinary validation. Neither a V1 wrapper nor a readback changes V4.
-export function templatePreflightTurn(agentId: string, id: string, conversationId?: string) {
-	return {
-		requestId: randomUUID(), traceId: randomUUID(),
-		principal: { kind: "application", id: `isolated-validation-${randomUUID()}` },
-		executionSource: "eval", channelId: "isolated-template-validation",
-		agentId, conversationId: conversationId ?? `validation-conversation-${randomUUID()}`,
-		executionId: id, turnId: `validation-turn-${randomUUID()}`,
-		sessionGeneration: 1, hostSessionRef: null,
-		operation: { kind: "execution", id, deliveryFence: 1, executionDeliveryFence: 1 },
-		keyBinding: { purpose: "agent-default", subjectId: agentId,
-			ciphertextRef: `validation-key-${randomUUID()}`, version: 1 },
-	} as const;
-}
-
-export function templatePreflightRequest(frozen: ReturnType<typeof templatePreflightTurn>,
-	job: { modelOptionId: string; reasoningLevel: string }) {
-	return contracts.RuntimeSubmitTurnRequestV4Schema.parse({
-		schemaVersion: 4, ...frozen,
-		input: { text: `Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.`, attachments: [] },
-		selection: { schemaVersion: 1, modelOptionId: job.modelOptionId, reasoningLevel: job.reasoningLevel },
-		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
-	});
-}
-
-type SubmitIdentity = {
-	sourceCommit: string; imageDigest: string; frozen: ReturnType<typeof templatePreflightTurn>;
-	authorizationRecordId: string; submittedAt: number;
-};
-type IntentJob = {
-	outputDirectory: string; configurationRevision: string; namespace: string; templateId: string;
-	initialRelay?: import("./template-model-egress.ts").InitialRelay;
-	initialMeasurement?: import("./preview-initial-measurement.ts").InitialMeasurement;
-	initialContainerId?: string; networkPolicyUidSha256?: string; networkPolicySpecSha256?: string;
-};
-
-export async function persistTemplateSubmitIntent(job: IntentJob, original: SubmitIdentity, podUid: string,
-	claims: { grantId: string; requestDigest: string }) {
-	const { outputDirectory: directory, configurationRevision, namespace, initialRelay, initialMeasurement, templateId,
-		initialContainerId, networkPolicyUidSha256, networkPolicySpecSha256 } = job;
-	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = original;
-	if (initialRelay && (!initialMeasurement || !initialContainerId || !networkPolicyUidSha256 || !networkPolicySpecSha256)) fail();
-	const intent = {
-		sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt, configurationRevision, namespace,
-		podUid, grantId: claims.grantId, requestDigest: claims.requestDigest,
-		...(initialRelay && { initialRelay, initialMeasurement, templateId, containerSha256: hash(initialContainerId!),
-			networkPolicyUidSha256, networkPolicySpecSha256 }),
-	};
-	const bytes = JSON.stringify(intent) + "\n";
-	await writeFile(join(directory, "submit-intent.json"), bytes, {
-		flag: "wx", mode: 0o600, flush: true,
-	});
-	const handle = await open(directory, "r");
-	try {
-		await handle.sync();
-	} finally {
-		await handle.close();
-	}
-	return hash(bytes);
-}
-
-// These facts exist only in the original live exchange. Never read them from
-// a Job, replay, Pod, or checkpoint. The fixed sender cannot supply them.
-type InitialExchange = {
-	intentSha256: string;
-	response: contracts.RuntimeOperationResponseV4;
-	hostNonce: string;
-	handoff: unknown;
-};
-
-function runtimePost(origin: URL, serviceToken: string, path: string, body: unknown, signal: AbortSignal,
-	redirect: "manual" | "error") {
-	return fetch(new URL(path, origin), {
-		method: "POST", redirect, signal,
-		headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
-		body: JSON.stringify(body),
-	});
-}
-
-// This is the initial runner's read-only continuation. It has neither a
-// submitter nor a signer. The normal event reader and Driver journal provide
-// the attempt identities, independently of the Host's V1 records.
-type InitialReadbackInput = {
-	job: Parameters<typeof initialHostIntent>[0] & { runtimeBaseUrl: string };
-	requestDigest: string;
-	writer: { publicKey: KeyObject; purpose?: InitialPurpose };
-	instance: () => { pod: Parameters<typeof initialHostIntent>[1]; policy: Parameters<typeof initialHostIntent>[3] };
-	serviceToken: string;
-	exchange?: InitialExchange;
-};
-async function openInitialRuntimeReadback({ job, requestDigest, writer, instance, serviceToken, exchange }: InitialReadbackInput) {
-	const { checkInitialReadback, initialHostIntent, persistInitialAcceptance, saveInitialReadback } = await import("./template-model-egress.ts");
-	const acceptance = exchange && persistInitialAcceptance(job, exchange.intentSha256, exchange.response);
-	const checkpoint = () => {
-		const bytes = privateBytesSync(join(job.outputDirectory, "in-flight.json")).toString();
-		const saved = JSON.parse(bytes);
-		if (bytes !== JSON.stringify(saved) + "\n") throw new Error("PREFLIGHT_NETWORK_DRIFT");
-		return checkInitialReadback(job, saved, requestDigest, acceptance);
-	};
-	const accepted = checkpoint();
-	if (!exchange || !acceptance || !writer.purpose) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-	const { publicKey, purpose } = writer;
-	const { hostNonce, handoff } = exchange;
-	const readOriginal = () => {
-		checkpoint();
-		const { pod, policy } = instance();
-		return initialHostIntent(job, pod, acceptance.intentSha256, policy, purpose);
-	};
-	const { initialHostJournal } = await import("./preview-initial-journal.ts");
-	const journal = await initialHostJournal(readOriginal, publicKey, hostNonce, handoff);
-	const origin = new URL(job.runtimeBaseUrl);
-	if (!origin.port || job.runtimeBaseUrl !== "http://127.0.0.1:" + origin.port + "/") throw new Error("PREFLIGHT_NETWORK_DRIFT");
-	// Reuse the original authenticated forward. No new submission or decision
-	// is permitted. A protocol rejection is not a lost transport response.
-	const post: ReadInitialHost = async (path, body) => {
-		if (!["/internal/runtime/p3-preflight/v1/nonce", "/internal/runtime/p3-preflight/v1/checks/next",
-			"/internal/runtime/p3-preflight/v1/records"].includes(path)) return "";
-		const response = await runtimePost(origin, serviceToken, path, body, AbortSignal.timeout(10_000), "manual");
-		if (response.status !== 200 || response.headers.get("content-type")?.split(";")[0] !== "application/json") {
-			await response.body?.cancel().catch(() => {});
-			return "";
-		}
-		const text = await response.text();
-		return Buffer.byteLength(text) > 2 * 1024 * 1024 ? "" : text;
-	};
-	const attempts = new Map<string, InitialAttempt>();
-	async function observe(executionId: string, value: unknown) {
-		const fact = contracts.RuntimeOperationFactV2Schema.parse(value);
-		if (fact.kind !== "model" || executionId !== accepted.operationId ||
-			fact.model.configVersion !== job.runtimeConfigVersion || fact.model.modelOptionId !== job.modelOptionId ||
-			fact.model.modelId !== job.modelId || fact.model.reasoningLevel !== job.reasoningLevel)
-			throw new Error("PREFLIGHT_NETWORK_DRIFT");
-		const { kind, operationRef, attemptRef } = fact;
-		const key = JSON.stringify([operationRef, attemptRef]);
-		if (attempts.has(key)) return;
-		const attempt = { kind, executionId, operationRef, attemptRef };
-		attempts.set(key, attempt);
-		if (fact.phase === "intent" || fact.phase === "started") return journal.next(post, attempt);
-	}
-	const read = () => journal.beforeCleanup(post, [...attempts.values()]);
-	return {
-		session: { accepted, observe, read },
-		beforeCleanup: async () => {
-			// A checkpoint without an independently observed model attempt
-			// cannot select any rows, including an apparent zero-write result.
-			if (!attempts.size) return;
-			const result = await read();
-			return { measureId: job.initialMeasurement.measureId,
-				readbackSha256: saveInitialReadback(job, acceptance, result) };
-		},
-	};
-}
-
-type InitialSession = Awaited<ReturnType<typeof openInitialRuntimeReadback>>["session"];
-
-// The lifetime of the forward belongs to the parent. Finish reconciliation
-// here even when consuming the original events fails or loses confirmation.
-export async function runInitialRuntimeReadback(input: InitialReadbackInput, consume: (session: InitialSession) => Promise<void>,
-	publish: (value: { measureId: string; readbackSha256: string }) => Promise<void>) {
-	const { session, beforeCleanup } = await openInitialRuntimeReadback(input);
-	let recorded = false;
-	try {
-		await consume(session);
-	} finally {
-		const result = await beforeCleanup();
-		if (result) {
-			await publish(result);
-			recorded = true;
-		}
-	}
-	if (!recorded) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-}
-
 export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
 	const setStage = (value: string) => {
 		stage = value;
@@ -307,7 +130,16 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	if (initial && measurement) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
 		checkInitialRelayBinding(c, process.env, c.initialRelay, initial.deadline);
-		measurement.checkInitialInstance(c, pod);
+		measurement.checkInitialRuntime(c, pod);
+		if (![c.networkPolicyUidSha256, c.networkPolicySpecSha256].every(
+			digest => typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
+	}
+	const checkpointPath = join(c.outputDirectory, "in-flight.json");
+	// The initial writer has neither an independent Host acceptance nor a
+	// purpose for recovery. A checkpoint cannot select a session to read.
+	if (initial && lstatSync(checkpointPath, { throwIfNoEntry: false })) {
+		setStage("original-runtime-submit-unconfirmed");
+		throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	}
 	const mirrorPull = c.qualificationMirrorPullSecret;
 	if (mirrorPull !== undefined &&
@@ -426,7 +258,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.send({ podUid: pod.metadata.uid, ...(initial && { jobSha256: hash(jobBytes) }) },
 				(error: Error | null) => { if (error) reject(error); });
 		});
-		if (!initial) process.disconnect();
+		process.disconnect();
 	}
 	setStage("signer-load");
 
@@ -438,34 +270,45 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
 	setStage("private-inputs-check");
 	const serviceToken = await readTemplateServiceToken(c);
+	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
-    const checkpointPath = join(c.outputDirectory, "in-flight.json");
-    try {
-        resume = JSON.parse(await privateFile(checkpointPath));
-        if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
-    } catch(error: any) { if (error.code !== "ENOENT") throw error; }
+	if (!initial) {
+		try {
+			resume = JSON.parse(await privateFile(checkpointPath));
+			if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
+		} catch(error: any) { if (error.code !== "ENOENT") throw error; }
+	}
     const id = resume?.frozen.executionId ?? c.protectedValidationId ?? `template-validation-${randomUUID()}`;
 	if (protectedSubmit && resume) fail();
-	const initialReadback = Boolean(initial && resume);
-	const relayKey = protectedSubmit || initialReadback ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
+	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
 	const agentId = c.agentId;
 	// Use the Session named by the Worker-issued preflight scope.
 	const boundConversationId = executorBinding?.conversationId ?? (companionMode || c.driver === "codex" ? c.containerName : undefined);
-	const frozen = resume?.frozen ?? templatePreflightTurn(agentId, id, boundConversationId);
+	const frozen = resume?.frozen ?? {
+		requestId: randomUUID(), traceId: randomUUID(), principal,
+		executionSource: "eval", channelId: "isolated-template-validation",
+		agentId, conversationId: boundConversationId ?? `validation-conversation-${randomUUID()}`,
+		executionId: id, turnId: `validation-turn-${randomUUID()}`,
+		sessionGeneration: 1, hostSessionRef: null,
+		operation: { kind: "execution", id, deliveryFence: 1, executionDeliveryFence: 1 },
+		keyBinding: { purpose: "agent-default", subjectId: agentId,
+			ciphertextRef: `validation-key-${randomUUID()}`, version: 1 },
+	};
 	if (executorBinding && (frozen.agentId !== executorBinding.agentId || frozen.conversationId !== executorBinding.conversationId || frozen.sessionGeneration !== executorBinding.sessionGeneration)) fail();
-	if (initialReadback && (frozen.agentId !== agentId || frozen.keyBinding?.subjectId !== agentId ||
-		(boundConversationId && frozen.conversationId !== boundConversationId) || frozen.channelId !== "isolated-template-validation" ||
-		frozen.operation?.id !== id || frozen.sessionGeneration !== 1 || frozen.operation?.deliveryFence !== 1 ||
-		frozen.operation?.executionDeliveryFence !== 1)) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	setStage("turn-request-schema");
-	const unsigned = templatePreflightRequest(frozen, c);
+	const unsigned = contracts.RuntimeSubmitTurnRequestV4Schema.parse({
+		schemaVersion: 4, ...frozen,
+		input: { text: `Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.`, attachments: [] },
+		selection: { schemaVersion: 1, modelOptionId: c.modelOptionId, reasoningLevel: c.reasoningLevel },
+		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
+	});
 	setStage("sign-and-verify");
-	const grant = initialReadback ? undefined : signer.sign(unsigned, authorizationRecordId);
-	const claims = grant && signer.verify(grant);
-	const businessRequest = grant && { ...unsigned, grant };
+	const grant = signer.sign(unsigned, authorizationRecordId);
+	const claims = signer.verify(grant);
+	const businessRequest = { ...unsigned, grant };
 	setStage("private-key-context-schema");
-	const privateKeyField = protectedSubmit || !claims ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
+	const privateKeyField = protectedSubmit ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
 		schemaVersion: 1,
 		context: { ...frozen, grantId: claims.grantId, requestDigest: claims.requestDigest },
 		keyDelivery: { relayKey },
@@ -488,7 +331,6 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		});
 		if (observed?.metadata?.uid !== pod.metadata.uid || observed.metadata.deletionTimestamp)
 			rejectEvidence("bindingInvalid");
-		measurement?.checkInitialInstance(c, observed);
 	}
 	async function readSdkProof(reader: string, args: string[], output: "count" | "model-facts") {
 		const readFailure = output === "model-facts" ? "modelReadFailed" : "evidenceReadFailed";
@@ -544,13 +386,13 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		}
 		return rejectEvidence(kind);
 	}
-	let intentSha256: string | undefined;
-	async function post(path: string, body: unknown, signal?: AbortSignal) {
-		if (await privateFile(jobPath) !== jobBytes) fail();
-		// An initial measurement cannot use bare V4 submit, renewal or a
-		// write decision, even when the Host has accepted a prior operation.
-		if (initial && !(initialReadback && path === "/internal/runtime/v4/events/read")) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-		const response = await runtimePost(origin, serviceToken, path, body, signal ?? controller.signal, "error");
+ async function post(path: string, body: unknown, signal?: AbortSignal) {
+		if (initial || await privateFile(jobPath) !== jobBytes) fail();
+		const response = await fetch(new URL(path, origin), {
+			method: "POST", redirect: "error", signal: signal ?? controller.signal,
+			headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
+			body: JSON.stringify(body),
+		});
 		lastHttpStatus = response.status;
         if (!response.ok) {const err:any=await response.json().catch(()=>({}));lastProtocolCode=typeof err.code==="string"?err.code:JSON.stringify(Object.keys(err));fail();}
         if(!response.headers.get("content-type")?.includes("application/json")) fail();
@@ -563,60 +405,54 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		// The probe signer runs on macOS while Host runs in the owned VM. Wait
         // until the already-signed grant is valid there; do not backdate claims
         // or change any Runtime authorization gate/product deadline.
-        if (!resume && grant) await waitForHostGrant(grant);
+        if (!resume) await waitForHostGrant(grant);
         if (previewDiagnostics) setStage("actual-runtime-submit");
         if (resume && !Number.isSafeInteger(resume.submittedAt)) fail();
         const submittedAt = resume?.submittedAt ?? Date.now();
 		const original = { sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, frozen, authorizationRecordId, submittedAt };
+		let intentSha256: string | undefined;
 		if (!resume) {
-			if (!claims) return fail();
 			initial?.check();
 			await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
+			const intent = {
+				...original, configurationRevision: c.configurationRevision, namespace: c.namespace,
+				podUid: pod.metadata.uid, grantId: claims.grantId, requestDigest: claims.requestDigest,
+				...(initial && { initialRelay: c.initialRelay, initialMeasurement: c.initialMeasurement,
+					templateId: c.templateId, containerSha256: hash(c.initialContainerId),
+					networkPolicyUidSha256: c.networkPolicyUidSha256, networkPolicySpecSha256: c.networkPolicySpecSha256 }),
+			};
+			const bytes = JSON.stringify(intent) + "\n";
+			if (initial) intentSha256 = hash(bytes);
 			try {
-				const digest = await persistTemplateSubmitIntent(c, original, pod.metadata.uid, claims);
-				if (initial) intentSha256 = digest;
+				await writeFile(join(c.outputDirectory, "submit-intent.json"), bytes, {
+					flag: "wx", mode: 0o600, flush: true,
+				});
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "EEXIST") setStage("original-runtime-submit-unconfirmed");
 				throw error;
 			}
+			const directory = await open(c.outputDirectory, "r");
+			try {
+				await directory.sync();
+			} finally {
+				await directory.close();
+			}
 		}
 		if (initial) {
-			if (!resume) {
-				if (!intentSha256 || await privateFile(jobPath) !== jobBytes) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-				initial.check();
-				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-				// #6073 stops here. This App cannot return a verified V1 exchange.
-				return checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
-			}
-			// A restarted runner has no direct acceptance or writer handoff.
-			// Run the same reconciliation gate, never rebuild either from disk.
-			const resource = (name: string) => {
-				if (privateBytesSync(jobPath).toString() !== jobBytes) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-				return JSON.parse(runKubectl(["get", name, c.containerName, "-o", "json"], 10_000));
-			};
-			return await runInitialRuntimeReadback({
-				job: c, requestDigest: await contracts.runtimeRequestDigestV4(unsigned), serviceToken,
-				writer: { publicKey: createPublicKey(signing.privateKey) },
-				instance: () => ({ pod: resource("pod"), policy: resource("networkpolicy") }),
-			}, session => reconcile(original, session), result => new Promise<void>((resolve, reject) => {
-				if (!process.connected || !process.send) return reject(new Error("PREFLIGHT_NETWORK_DRIFT"));
-				process.send(result, (error: Error | null) => error ? reject(error) : resolve());
-			}));
+			if (!intentSha256 || await privateFile(jobPath) !== jobBytes) throw new Error("PREFLIGHT_NETWORK_DRIFT");
+			initial.check();
+			const { checkInitialModelEgress } = await import("./template-model-egress.ts");
+			// Even a verified observation cannot authorize the fixed App's separate connection.
+			return checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
 		}
-		await reconcile(original);
-	} finally { clearTimeout(timeout); controller.abort(); }
-
-	async function reconcile(original: SubmitIdentity, readback?: InitialSession) {
-		const { submittedAt } = original;
-		if (initial && !readback) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-		const accepted = readback?.accepted ?? contracts.RuntimeOperationResponseV4Schema.parse(
-			resume ? resume.accepted : !businessRequest ? fail() : protection ? await protection.submit(businessRequest, controller.signal) :
+		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
+			resume ? resume.accepted : protection ? await protection.submit(businessRequest, controller.signal) :
 				await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
 		);
 		// When the response itself reports a terminal, this is its first observation; later writes must not move it.
 		const acceptedAt = (resume ? undefined : protection?.submitReceivedAt?.()) ?? Date.now();
 		if (previewDiagnostics) setStage("terminal-evidence");
-		if (!resume && !readback) {
+		if (!resume) {
 			await withEvidenceDiagnostic("evidenceWriteFailed", () =>
 				writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" }));
 		}
@@ -637,16 +473,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			});
 			const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
 			await waitForHostGrant(eventGrant);
-			if (initialReadback) await verifyPreviewEvidencePod("evidenceReadFailed");
 			const response = await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant });
-			if (initialReadback) await verifyPreviewEvidencePod("evidenceReadFailed");
 			try {
-				const replay = contracts.validateRuntimeReplayResponseV4(response, read);
-				if (readback) for (const event of replay.events) {
-					if (event.type === "operation" && event.payload.kind === "model")
-						await readback.observe(event.executionId, event.payload);
-				}
-				return replay;
+				return contracts.validateRuntimeReplayResponseV4(response, read);
 			} catch (error) {
 				if (previewDiagnostics) rejectEvidence("replayInvalid");
 				throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
@@ -760,9 +589,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
 				fact.model.reasoningLevel === c.reasoningLevel;
 		}
-		const renew = initialReadback ? undefined : createTemplateExecutionRenewal({
+		const renew = createTemplateExecutionRenewal({
 			request: unsigned, hostSessionRef: accepted.hostSessionRef,
-			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims!.expiresAt,
+			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims.expiresAt,
 			signing: {
 				...signing,
 				now: () => Date.now(),
@@ -776,7 +605,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				setStage("terminal-wait");
 			}
 			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
-			await renew?.();
+			await renew();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
 			if (projectNativeClaudeDiagnostic) for (const event of replay.events) {
@@ -861,7 +690,6 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			for (const raw of durableFacts) {
 				const fact = await withEvidenceDiagnostic("modelReadFailed", () => contracts.RuntimeOperationFactV2Schema.parse(raw));
 				if (fact.kind !== "model") continue;
-				await readback?.observe(id, fact);
 				if (fact.phase === "failed" || fact.phase === "unknown") {
 					if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
 					await verifyPreviewEvidencePod();
@@ -888,9 +716,6 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			});
 			if (proof !== "1") rejectEvidence("bindingInvalid");
 		}
-		// A previously accepted operation may be read to terminal, but a
-		// legacy checkpoint cannot certify the first-use connection.
-		if (initial) rejectEvidence("bindingInvalid");
 		setStage("evidence-write");
 		await withEvidenceDiagnostic("evidenceWriteFailed", () => mkdir(c.outputDirectory, { recursive: true, mode: 0o700 }));
 		const validatedAt = Date.now();
@@ -913,7 +738,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), JSON.stringify(validation, null, 2) + "\n", { mode: 0o600, flag: "wx" });
 		});
 		console.log(JSON.stringify({ status: "passed", scope: c.scope, imageDigest: c.imageDigest, executionId: id, outputDirectory: c.outputDirectory }));
-	}
+	} finally { clearTimeout(timeout); controller.abort(); }
 }
 const qualificationDiagnostics = process.argv.length === 5 && process.argv[3] === "--managed-port-forward" &&
 	process.argv[4] === "--qualification-diagnostics";

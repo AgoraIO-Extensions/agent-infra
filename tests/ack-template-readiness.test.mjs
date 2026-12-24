@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
 	lstat,
 	mkdir,
@@ -17,13 +18,10 @@ import {
 import { createServer as createHttpServer } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import {
-	cacheIdForTemplatePreflight,
-	prepareTemplatePreflight,
-} from "../deploy/ack/prepare-template-preflight.ts";
+import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
 import {
 	checkInitialGrant,
 	checkInitialSigner,
@@ -31,7 +29,7 @@ import {
 	runInitialMeasurement,
 } from "../deploy/ack/preview-initial-measurement.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
-import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import { measurePreviewTemplatePreflight } from "../deploy/ack/preview-template-preflight.ts";
 import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
@@ -2521,55 +2519,166 @@ test("preview FD4 accepts the fixed Claude evidence code only on a complete term
 	);
 });
 
-// Use the real four-job preparation and writer. The first Pi measurement
-// must stop on the fixed App, even when two attempts were configured.
-async function prepareInitialBatch(stage, job, publicKey) {
-	const { initialRelay, ...original } = job;
-	const jobs = new Map();
-	const files = [];
-	const images = {};
+// Supply only synthetic deployment inputs. The production writer derives the
+// four jobs, order, batch key, measurement ID, runner job and intent itself.
+async function initialPreviewInputs(directory, job) {
+	const { candidateReleaseManifests } = await import(
+		"./support/preview-candidate-archive.mjs"
+	);
+	const {
+		namespace,
+		sourceCommit,
+		validationContext: target,
+		initialRelay,
+	} = job;
+	const ids = ["codex", "claude", "opencode", "pi"];
+	const prefix = "registry.example.test/project/agent-infra";
+	const releasePullPrefix = prefix + "/preview/p3";
+	const bindings = ids.map((templateId, index) => ({
+		templateId,
+		imageRepository: releasePullPrefix + "/agent-runtime-" + templateId,
+		imageDigest: index ? "sha256:" + String(index).repeat(64) : job.imageDigest,
+		transport: job.transport,
+	}));
 	const save = async (name, value) => {
-		const file = join(stage, name);
-		await writeFile(file, JSON.stringify(value), { mode: 0o600, flag: "wx" });
-		return file;
+		const file = join(directory, name);
+		await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+		await writeFile(
+			file,
+			typeof value === "string" ? value : JSON.stringify(value),
+			{ mode: 0o600, flag: "wx" },
+		);
 	};
 	await save("synthetic-cluster", {});
-	for (const templateId of ["pi", "codex", "opencode", "claude"]) {
-		const item = {
-			...original,
-			templateId,
-			driver: templateId === "opencode" ? "acp" : templateId,
-			protocol:
-				templateId === "codex" ? "openai-responses-v1" : baseJob.protocol,
-		};
-		files.push(await save(templateId + ".job.json", item));
-		jobs.set(templateId, validateTemplatePreflightJob(item));
-		images[templateId] = {
-			repository: item.imageReference.split("@")[0],
-			digest: item.imageDigest,
-		};
-	}
-	const prepared = await prepareTemplatePreflight(
-		await save("jobs.json", { schemaVersion: 1, jobs: files }),
-		await save("images.json", {
-			schemaVersion: 1,
-			commitSha: job.sourceCommit,
-			platform: "linux/amd64",
-			images,
-		}),
-		stage,
-		job.worktree,
-		job.sourceCommit,
-		job.kubeconfig,
-		job.namespace,
-		await save("target.json", job.validationContext),
+	await save("environments/p3/lane.json", {
+		namespace,
+		environment: "p3",
+		release: "agent-infra",
+		cluster: { kubeSystemUid: target.clusterUid },
+		images: {
+			pullPrefix: prefix,
+			releasePullPrefix,
+			pullSecret: "fixture-pull",
+			retainedTemplateReleases: [],
+		},
+		standardTemplateRegistry: {
+			repositories: ids.map((id) => "project/agent-infra/agent-runtime-" + id),
+		},
+	});
+	const {
+		modelId,
+		modelOptionId,
+		reasoningLevel,
+		configurationRevision,
+		runtimeConfigVersion,
+	} = job;
+	await save("environments/p3/template-preflight.json", {
+		schemaVersion: 1,
+		attempts: 2,
+		approvedRelayOrigin: job.approvedRelayOrigin,
+		placement: job.placement,
+		templates: Object.fromEntries(
+			ids.map((id) => [
+				id,
+				{
+					modelId,
+					modelOptionId,
+					reasoningLevel,
+					configurationRevision,
+					runtimeConfigVersion,
+				},
+			]),
+		),
+	});
+	await save(".secrets/p3/material/installation.json", target);
+	await save(
+		".secrets/p3/material/relay-key",
+		"synthetic-relay-credential-0123456789012345",
 	);
+	const {
+		resourceProfileRef,
+		storageSize,
+		storageClassName,
+		modelEgress,
+		dnsEgress,
+	} = job;
+	await save(".secrets/p3/config/worker/session-capacity.json", {
+		schemaVersion: 1,
+		resourceProfileRef,
+		storageSize,
+		storageClassName,
+		modelEgress,
+		dnsEgress,
+		codexSessionExecutor: job.codexSessionExecutor,
+		resources: {
+			requests: { cpu: "100m", memory: "128Mi" },
+			limits: job.expectedResourceLimits,
+		},
+	});
+	const config = (source) => ({
+		"configuration.mjs": Buffer.from(source).toString("base64"),
+	});
+	const templates = bindings.map((modelBinding) => ({
+		...modelBinding,
+		configurationRevision,
+		modelBinding,
+	}));
+	const worker = {
+		kind: "Deployment",
+		metadata: { name: "agent-infra-worker", namespace },
+		spec: { template: { spec: { containers: [{ name: "platform-worker" }] } } },
+	};
 	return {
-		stage,
-		prepared,
+		work: directory,
+		slot: { id: "p3", laneRoot: directory, kubeconfig: job.kubeconfig },
+		release: {
+			source: {
+				repository: "AgoraIO-Extensions/agent-infra",
+				sha: sourceCommit,
+				previewSlot: "p3",
+			},
+			manifests: candidateReleaseManifests(
+				sourceCommit,
+				Object.fromEntries(
+					bindings.map((row) => [row.templateId, row.imageDigest]),
+				),
+			),
+		},
+		chart: {
+			manifest: JSON.stringify(worker),
+			documents: [worker],
+			values: {
+				values: {
+					configuration: {
+						api: config(
+							"export const apiInput=" + JSON.stringify({ templates }) + ";",
+						),
+						worker: config(
+							"const templateModelBindings=" + JSON.stringify(bindings) + ";",
+						),
+					},
+				},
+			},
+		},
+		kube([method, resource, name]) {
+			assert.equal(method, "get");
+			if (resource === "validatingadmissionpolicy") return "";
+			assert.equal(resource, "namespace");
+			if (name === "kube-system") return target.clusterUid;
+			assert.equal(name, namespace);
+			return JSON.stringify({
+				metadata: {
+					name,
+					uid: target.namespaceUid,
+					labels: {
+						"agent-infra.agora.io/environment": "p3",
+						"agent-infra.agora.io/bootstrap-id": target.installationId,
+					},
+				},
+			});
+		},
 		initialRelay,
 		initialDeadline: p3Deadline,
-		initialBatch: { publicKey, jobs },
 	};
 }
 
@@ -2578,6 +2687,7 @@ const terminalDiagnostics = {
 	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-session-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
+	"ready-terminal-sdk-resume": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
 	"ready-terminal-unknown": "TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN",
 	"ready-terminal-failed": "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
 	"ready-terminal-cancelled": "TEMPLATE_PREFLIGHT_RUNTIME_CANCELLED",
@@ -2602,11 +2712,22 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-p3-nonfixed",
+	"ready-p3-wrong-signer",
+	"ready-p3-wrong-ready-key",
+	"ready-p3-wrong-container",
+	"ready-p3-swapped-runner",
+	"ready-p3-swapped-intent",
+	"ready-p3-intent-interrupted",
+	"ready-p3-intent-reentry",
 	"ready-p3-before-submit",
 	"ready-p3-egress",
+	"ready-p3-native-egress",
 	"ready-p3-egress-cname",
 	"ready-terminal-p3-wrong-attempt",
 	"ready-terminal-p3-after-submit",
+	"ready-terminal-p3-checkpoint-only",
+	"ready-terminal-p3-malformed",
 	"ready-terminal-p3-completed",
 	"ready-terminal-p3-wrong-session",
 	"ready-terminal-p3-wrong-operation",
@@ -2634,24 +2755,27 @@ for (const scenario of [
 		const grant = join(directory, "grant.pem");
 		const token = join(directory, "token");
 		const relayKey = join(directory, "relay-key");
-		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-		await writeFile(
-			grant,
-			privateKey.export({ type: "pkcs8", format: "pem" }),
-			{ mode: 0o600 },
-		);
-		await writeFile(token, secret, { mode: 0o600 });
-		await writeFile(relayKey, "synthetic-relay-credential-0123456789012345", {
-			mode: 0o600,
-		});
 		let output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
 		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
 		const wrongAttempt = scenario === "ready-terminal-p3-wrong-attempt";
 		const cname = scenario === "ready-p3-egress-cname";
-		const egress = scenario === "ready-p3-egress" || cname;
-		const initial = beforeSubmit || afterSubmit || egress;
-		const sdk = scenario.startsWith("ready-terminal-sdk-") || initial;
+		const nativeInitial = scenario === "ready-p3-native-egress";
+		const egress = scenario === "ready-p3-egress" || cname || nativeInitial;
+		const initial = afterSubmit || scenario.startsWith("ready-p3-");
+		const nonFixed = scenario === "ready-p3-nonfixed";
+		const ordinaryResume = scenario === "ready-terminal-sdk-resume";
+		const wrongSigner = scenario === "ready-p3-wrong-signer";
+		const wrongReadyKey = scenario === "ready-p3-wrong-ready-key";
+		const wrongContainer = scenario === "ready-p3-wrong-container";
+		const swappedRunner = scenario === "ready-p3-swapped-runner";
+		const swappedIntent = scenario === "ready-p3-swapped-intent";
+		const interruptedIntent = scenario === "ready-p3-intent-interrupted";
+		const reentry = scenario === "ready-p3-intent-reentry";
+		const checkpointOnly = scenario === "ready-terminal-p3-checkpoint-only";
+		const sdk =
+			scenario.startsWith("ready-terminal-sdk-") || (initial && !nativeInitial);
+		const managed = sdk || nativeInitial;
 		const nativeDiagnostic = Object.hasOwn(
 			nativeModelDiagnosticScenarios,
 			scenario,
@@ -2670,10 +2794,13 @@ for (const scenario of [
 				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
 				dnsEgress: [{ ip: "192.0.2.2" }],
 			}),
+			...(nativeInitial && executorJob),
 			...(initial && {
 				...initialTarget(),
+				...(nonFixed && { sourceCommit: "d".repeat(40) }),
 				kubeconfig: join(directory, "synthetic-cluster"),
 			}),
+			...(ordinaryResume && { namespace: "agent-infra-preview-p2" }),
 			// #5506: a preview measurement loads the render modules from this App source.
 			worktree: repositoryRoot,
 			outputDirectory: output,
@@ -2687,20 +2814,31 @@ for (const scenario of [
 				? { podReadyTimeoutSeconds: 2701 }
 				: {}),
 		};
-		const batch =
-			initial && (await prepareInitialBatch(directory, job, publicKey));
-		if (batch)
-			output =
-				JSON.parse(await readFile(batch.prepared[0], "utf8")).outputDirectory +
-				"-r1";
+		const preview = initial && (await initialPreviewInputs(directory, job));
 		const file = join(directory, "job.json");
-		await writeFile(file, JSON.stringify(job), { mode: 0o600 });
+		if (!initial) {
+			const { privateKey } = generateKeyPairSync("ed25519");
+			await writeFile(
+				grant,
+				privateKey.export({ type: "pkcs8", format: "pem" }),
+				{ mode: 0o600 },
+			);
+			await writeFile(token, secret, { mode: 0o600 });
+			await writeFile(relayKey, "synthetic-relay-credential-0123456789012345", {
+				mode: 0o600,
+			});
+			await writeFile(file, JSON.stringify(job), { mode: 0o600 });
+		}
 		await writeFile(
 			join(bin, "kubectl"),
 			`#!${process.execPath}
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
-const sdk=${sdk}, path=require('node:path');
+const sdk=${sdk}, managed=${managed}, path=require('node:path');
+const stage=()=>{
+ const root=path.dirname(state);
+ return path.join(root,fs.readdirSync(root).find(name=>name.startsWith("preview-template-preflight-")));
+};
 const nativeDiagnostic=${JSON.stringify(nativeDiagnostic)};
 const diagnosticCase=scenario.replace('ready-terminal-native-','');
 const journalDiagnostic=['http','missing-diagnostic'].includes(diagnosticCase);
@@ -2720,12 +2858,12 @@ fs.appendFileSync(log,JSON.stringify(args)+'\\n');
 ${p3NamespaceReadback}
 if(args.includes('create')&&args.includes('secret')){
  const mounted=args.find(a=>a.startsWith('--from-file=service-token=')).split('=').slice(2).join('=');
- fs.writeFileSync(${JSON.stringify(token)},'rotated-test-token');
- if(fs.readFileSync(mounted,'utf8')!==secret)process.exit(72);
- console.log(sdk?JSON.stringify({kind:'Secret',apiVersion:'v1',data:{}}):'{}');process.exit(0);
+ if(!${initial})fs.writeFileSync(${JSON.stringify(token)},'rotated-test-token');
+ if(fs.readFileSync(mounted,'utf8')!==(${initial}?fs.readFileSync(path.join(stage(),'service-token'),'utf8'):secret))process.exit(72);
+ console.log(managed?JSON.stringify({kind:'Secret',apiVersion:'v1',data:{}}):'{}');process.exit(0);
 }
 if(args.includes('apply')){fs.readFileSync(0);process.exit(0);}
-if(args.includes('create') && sdk){
+if(args.includes('create') && managed){
  const object=JSON.parse(fs.readFileSync(0));
  object.metadata.uid=object.kind==='Pod'?'fixture-pod-uid':'fixture-'+object.kind;
  if(object.kind==='PersistentVolumeClaim')object.status={phase:'Bound',capacity:{storage:object.spec.resources.requests.storage}};
@@ -2742,14 +2880,17 @@ if(args.includes('wait')){if(scenario.startsWith('ready-'))process.exit(0);conso
 if(args.includes('events')){if(scenario==='ready-events-unavailable'){console.error(secret);process.exit(1);}console.log(JSON.stringify({items:scenario==='ready-events-other-pod'?[{involvedObject:{kind:'Pod',uid:'other-pod'},type:'Normal',reason:'Pulled',message:secret}]:[]}));process.exit(0);}
 if(args.includes('get')){
  const requested=args[args.indexOf('get')+1];
- if(sdk && requested!=='pod' && requested!=='pods'){
+ if(managed && requested!=='pod' && requested!=='pods'){
   console.log(fs.readFileSync(record(resources[requested]),'utf8'));process.exit(0);
  }
  if(scenario==='readback-failed'){console.error(secret);process.exit(1);}
  const pod=JSON.parse(fs.readFileSync(state));pod.spec.nodeName='virtual-kubelet-test';pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
- if(sdk)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
+ if(managed)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
    containerID:'containerd://'+name,imageID:image,state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}));
+ if(${nativeInitial})pod.status.initContainerStatuses=pod.spec.initContainers.map(({name,image})=>({name,restartCount:0,imageID:image,state:{terminated:{exitCode:0}}}));
+ if(${wrongReadyKey})pod.spec.containers[0].env.find(item=>item.name==='AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY').value='other-key';
+ if(${wrongContainer} && fs.existsSync(state+'.hashed'))pod.status.containerStatuses[0].containerID='containerd://replacement';
  if(diagnosticCase==='diagnostic-pod-drift' && fs.existsSync(state+'.diagnostic-read') && !fs.existsSync(state+'.reported-drift')){
   fs.writeFileSync(state+'.reported-drift','yes');
   pod.metadata.uid='replacement-pod';
@@ -2759,7 +2900,8 @@ if(args.includes('get')){
 }
 if(args.includes('exec')){
  if(args.includes('--input-type=module-typescript')){
-  if(!args.includes('-i') || !fs.existsSync(${JSON.stringify(join(output, "submit-intent.json"))}))process.exit(74);
+  const run=JSON.parse(fs.readFileSync(path.join(stage(),"codex-r1.json")));
+  if(!args.includes('-i') || !fs.existsSync(path.join(run.outputDirectory,"submit-intent.json")))process.exit(74);
   const observation=require('node:child_process').spawnSync(process.execPath,args.slice(args.indexOf('--')+2),
     {input:fs.readFileSync(0),encoding:"utf8",timeout:5000});
   process.stdout.write(observation.stdout);process.exitCode=observation.status??1;return;
@@ -2801,14 +2943,14 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!scenario.startsWith('ready-terminal-')&&!${egress}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!${initial}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
  const runtime=require('node:http').createServer((req,res)=>{
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   // Round up the fixture Host clock: HTTP Date truncates milliseconds, but the signed grant does not.
-  if((nativeDiagnostic || ${initial}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
+  if((nativeDiagnostic || ${initial || ordinaryResume}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
   if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
   if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
@@ -2861,7 +3003,15 @@ if(args.includes('port-forward')){
      res.end(JSON.stringify({schemaVersion:4,hostSessionRef,operationId,result:{outcome:'accepted',status}}));
      return;
     }
-    if(scenario==='ready-terminal-read'){
+    if(${ordinaryResume}){
+     const saved=JSON.parse(fs.readFileSync(${JSON.stringify(join(output, "in-flight.json"))}));
+     if(payload.executionId!==saved.frozen.executionId || payload.hostSessionRef!==saved.accepted.hostSessionRef)process.exit(77);
+     if(req.url==='/internal/runtime/v3/authorizations/renew'){
+      res.end(JSON.stringify({schemaVersion:3,executionId:payload.executionId,expiresAt:Date.now()+25000}));
+      return;
+     }
+    }
+    if(scenario==='ready-terminal-read'||${ordinaryResume}){
      res.statusCode=503;
      res.end(JSON.stringify({code: secret}));
      return;
@@ -2976,8 +3126,19 @@ if(args.includes('port-forward')){
 			});
 		}
 		const previewFailures = {
+			"ready-p3-wrong-signer": ["input-preparation", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-wrong-ready-key": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-wrong-container": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-swapped-runner": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-swapped-intent": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-intent-interrupted": ["unknown", "ABORTED"],
+			"ready-p3-intent-reentry": ["runtime-submit", "ALREADY_EXISTS"],
 			"ready-p3-before-submit": ["runtime-submit", "UNKNOWN"],
 			"ready-p3-egress": [
+				"runtime-submit",
+				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
+			],
+			"ready-p3-native-egress": [
 				"runtime-submit",
 				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
 			],
@@ -3010,25 +3171,48 @@ if(args.includes('port-forward')){
 		const exhaustBudget =
 			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
-		if (initial) {
+		if (initial || ordinaryResume) {
 			// Expire at durable intent, or start from a synthetic historical
 			// acceptance. A checkpoint alone cannot select even a read session.
-			const boundary = beforeSubmit
-				? join(output, "submit-intent.json")
-				: join(directory, "received");
+			const boundary = join(directory, "received");
 			await writeFile(
 				preload,
 				`
 import fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-Date.now=()=>fs.existsSync(${JSON.stringify(boundary)}) ? ${p3Deadline} : ${p3Deadline - 10000};
+if(process.argv[1]?.endsWith("/template-model-preflight.mjs"))
+ fs.appendFileSync(${JSON.stringify(join(directory, "measurement-starts"))},"1");
+const runner=process.argv[1]?.endsWith("/template-model-preflight-runner.mts");
+const boundary=runner && ${beforeSubmit} ? JSON.parse(fs.readFileSync(process.argv[2])).outputDirectory+"/submit-intent.json" : ${JSON.stringify(boundary)};
+if(${initial}) Date.now=()=>fs.existsSync(boundary) ? ${p3Deadline} : ${p3Deadline - 10000};
 if(process.argv.length===1){
  Object.defineProperty(performance,"now",{value:Date.now});
  const {mock}=await import("node:test");
  const {mockPodNetwork}=await import(${JSON.stringify(new URL("./support/p3-model-egress.mjs", import.meta.url).href)});
  mockPodNetwork(mock, ${JSON.stringify(cname ? "cname-short" : "ok")});
 }
-if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner.mts")){
+if(runner){
+ fs.appendFileSync(${JSON.stringify(join(directory, "runner-starts"))},"1");
+ if(${swappedRunner}){
+  const job=JSON.parse(fs.readFileSync(process.argv[2]));
+  fs.writeFileSync(process.argv[2],JSON.stringify({...job,configurationRevision:"different"}));
+ }
+ if(${swappedIntent || interruptedIntent}){
+  const write=fs.promises.writeFile;
+  fs.promises.writeFile=async(file,bytes,...args)=>{
+   await write(file,bytes,...args);
+   if(!file.endsWith("/submit-intent.json"))return;
+   if(${interruptedIntent})process.kill(process.pid,"SIGTERM");
+   else{
+    const intent=JSON.parse(bytes);
+    intent.initialMeasurement.measureId=randomUUID();
+    fs.writeFileSync(file,JSON.stringify(intent)+"\\n");
+   }
+  };
+  (await import("node:module")).syncBuiltinESMExports();
+ }
+}
+if(${afterSubmit || reentry || ordinaryResume} && runner){
  const job=JSON.parse(fs.readFileSync(process.argv[2]));
  const executionId="template-validation-"+randomUUID();
  const frozen={
@@ -3043,6 +3227,9 @@ if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner
  if(${scenario === "ready-terminal-p3-completed"}) accepted.result.status="completed";
  if(${scenario === "ready-terminal-p3-wrong-session"}) accepted.hostSessionRef="other-host";
  if(${scenario === "ready-terminal-p3-wrong-operation"}) accepted.operationId="another-operation";
+ if(${ordinaryResume}){
+  fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted})+"\\n",{mode:0o600,flag:"wx"});
+ }else{
  const {runtimeRequestDigestV4}=await import(${JSON.stringify(new URL("../packages/contracts/src/runtime/index.ts", import.meta.url).href)});
  const hash=value=>createHash("sha256").update(value).digest("hex");
  const requestDigest=await runtimeRequestDigestV4({
@@ -3055,15 +3242,17 @@ if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner
   podUid:job.initialPodUid,grantId:randomUUID(),requestDigest,initialRelay:${wrongAttempt}?{...job.initialRelay,attempt:"2"}:job.initialRelay,
   initialMeasurement:job.initialMeasurement,templateId:job.templateId,containerSha256:hash(job.initialContainerId),
   networkPolicyUidSha256:job.networkPolicyUidSha256,networkPolicySpecSha256:job.networkPolicySpecSha256})+"\\n";
- fs.writeFileSync(job.outputDirectory+"/submit-intent.json",intent,{mode:0o600,flag:"wx"});
- fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted,intentSha256:hash(intent)})+"\\n",{mode:0o600,flag:"wx"});
+ const checkpoint=${scenario === "ready-terminal-p3-malformed"} ? "{" : JSON.stringify({...original,accepted,intentSha256:hash(intent)})+"\\n";
+ if(!${checkpointOnly}) fs.writeFileSync(job.outputDirectory+"/submit-intent.json",intent,{mode:0o600,flag:"wx"});
+ if(!${reentry}) fs.writeFileSync(job.outputDirectory+"/in-flight.json",checkpoint,{mode:0o600,flag:"wx"});
+ fs.writeFileSync(${JSON.stringify(join(directory, "original-digests"))},JSON.stringify([hash(intent),hash(checkpoint)]));
  const originalRead=fs.promises.readFile;
  fs.promises.readFile=async(file,...args)=>{
-  const result=await originalRead(file,...args);
-  if(file===job.outputDirectory+"/in-flight.json")fs.writeFileSync(${JSON.stringify(boundary)},"received");
-  return result;
+  if(file===job.outputDirectory+"/in-flight.json")fs.writeFileSync(${JSON.stringify(boundary)},"read");
+  return originalRead(file,...args);
  };
  (await import("node:module")).syncBuiltinESMExports();
+ }
 }
 `,
 			);
@@ -3116,39 +3305,107 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			);
 		let result;
 		let writerLog;
-		if (batch) {
+		let batchKey;
+		if (preview) {
 			t.mock.method(Date, "now", () => p3Deadline - 10000);
+			let stage;
 			const logFile = join(directory, "preview.log");
 			const handle = await open(logFile, "wx", 0o600);
 			try {
 				await assert.rejects(
-					measurePreparedPreviewJobs({
-						...batch,
-						workspace: repositoryRoot,
+					measurePreviewTemplatePreflight({
+						...preview,
 						log: handle.fd,
-						attempts: 2,
-						check() {},
-						assertMaterialsCurrent() {},
+						assertMaterialsCurrent() {
+							assert.equal(stage, undefined);
+							const stages = readdirSync(directory).filter((name) =>
+								name.startsWith("preview-template-preflight-"),
+							);
+							assert.equal(stages.length, 1);
+							stage = join(directory, stages[0]);
+							const signer = join(stage, "grant.pem");
+							batchKey = createHash("sha256")
+								.update(
+									createPublicKey(readFileSync(signer)).export({
+										type: "spki",
+										format: "pem",
+									}),
+								)
+								.digest("hex");
+							if (wrongSigner)
+								writeFileSync(
+									signer,
+									generateKeyPairSync("ed25519").privateKey.export({
+										type: "pkcs8",
+										format: "pem",
+									}),
+								);
+						},
 						env: {
 							...p3Run,
+							GITHUB_WORKSPACE: repositoryRoot,
+							AGENT_INFRA_SOURCE_WORKTREE: repositoryRoot,
 							PATH: `${bin}:${process.env.PATH}`,
 							AGENT_INFRA_PREFLIGHT_PORT: String(port),
 							NODE_OPTIONS: `--import=${preload}`,
 						},
 					}),
-					/PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+					nonFixed
+						? /PREVIEW_INITIAL_NETWORK_INVALID/
+						: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
 				);
 			} finally {
 				await handle.close();
 			}
 			writerLog = await readFile(logFile, "utf8");
+			const files = await readdir(stage);
+			assert.deepEqual(
+				files.filter((file) => file.endsWith(".job.json")).sort(),
+				[
+					"claude.job.json",
+					"codex.job.json",
+					"opencode.job.json",
+					"pi.job.json",
+				],
+			);
+			assert.deepEqual(
+				files.filter((file) => /-r\d+\.json$/.test(file)),
+				nonFixed ? [] : ["codex-r1.json"],
+			);
+			for (const name of ["grant.pem", "service-token"])
+				await assert.rejects(stat(join(stage, name)), { code: "ENOENT" });
+			const measurementStarts = join(directory, "measurement-starts");
+			if (nonFixed) {
+				assert.equal(writerLog, "");
+				for (const path of [
+					measurementStarts,
+					join(directory, "runner-starts"),
+					log,
+				])
+					await assert.rejects(stat(path), { code: "ENOENT" });
+				return;
+			}
+			assert.equal(await readFile(measurementStarts, "utf8"), "1");
+			assert.equal(writerLog.match(/model preflight /g)?.length, 1);
+			const run = JSON.parse(
+				await readFile(join(stage, "codex-r1.json"), "utf8"),
+			);
+			assert.equal(run.templateId, "codex");
+			assert.equal(run.transport, nativeInitial ? undefined : "paseo-sdk-pod");
+			assert.equal(Boolean(run.codexSessionExecutor), nativeInitial);
+			assert.equal(run.sourceCommit, job.sourceCommit);
+			output = run.outputDirectory;
+			const starts = join(directory, "runner-starts");
+			if (wrongSigner || wrongReadyKey)
+				await assert.rejects(stat(starts), { code: "ENOENT" });
+			else assert.equal(await readFile(starts, "utf8"), "1");
 			assert.doesNotMatch(
 				writerLog,
 				/fixture-secret|synthetic-relay|192\.0\.2|relay\.example|passed|attempt 2/,
 			);
 			assert.match(
 				writerLog,
-				/^model preflight pi attempt 1 run=421\/1 measure=[a-f0-9-]{36}\n/,
+				/^model preflight codex attempt 1 run=421\/1 measure=[a-f0-9-]{36}\n/,
 			);
 		} else {
 			result = await promisify(execFile)(
@@ -3163,7 +3420,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						...(port === undefined
 							? {}
 							: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
-						...(controlledRunner || exhaustBudget
+						...(ordinaryResume || controlledRunner || exhaustBudget
 							? { NODE_OPTIONS: `--import=${preload}` }
 							: {}),
 					},
@@ -3223,6 +3480,19 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
+		if (wrongSigner) {
+			assert.equal(
+				writerLog.split("\n")[1],
+				"initial-model-egress unavailable",
+			);
+			assert.equal(calls.length, 2);
+			assert(
+				calls.every(
+					(args) => args.includes("get") && args.includes("namespace"),
+				),
+			);
+			return;
+		}
 		if (nativeDiagnostic) {
 			if (ambiguous) {
 				assert.deepEqual(
@@ -3269,7 +3539,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.map((args) =>
 				args.slice(args.indexOf("delete") + 1, args.indexOf("delete") + 3),
 			);
-		if (sdk) {
+		if (managed) {
 			assert.deepEqual(
 				deleted,
 				[
@@ -3309,14 +3579,55 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				return [];
 			});
 			if (initial) {
-				await stat(join(output, "submit-intent.json"));
-				const posts = calls
-					.filter(([method]) => method === "POST")
-					.map(([, route]) => route);
-				assert.deepEqual(posts, []);
-				if (afterSubmit) {
-					await stat(join(directory, "received"));
-					assert(!calls.some((args) => args.includes("preview-binding")));
+				const intent = join(output, "submit-intent.json");
+				const checkpoint = join(output, "in-flight.json");
+				assert.equal(pod.spec.containers[0].command, undefined);
+				assert.equal(pod.spec.containers[0].args, undefined);
+				assert(
+					!calls
+						.flat()
+						.some((arg) => arg.startsWith("--from-file=model-credential=")),
+				);
+				const stoppedEarly = wrongReadyKey || wrongContainer || swappedRunner;
+				assert.deepEqual(
+					calls.filter(([method]) => method === "POST"),
+					[],
+				);
+				assert(!calls.some((args) => args.includes("preview-binding")));
+				assert.equal(
+					ordered.filter((op) => op === "forward").length,
+					stoppedEarly || afterSubmit ? 0 : 1,
+				);
+				if (stoppedEarly || afterSubmit) assert(!ordered.includes("GET"));
+				if (stoppedEarly || checkpointOnly)
+					await assert.rejects(stat(intent), { code: "ENOENT" });
+				else await stat(intent);
+				if (!afterSubmit)
+					await assert.rejects(stat(checkpoint), { code: "ENOENT" });
+				if (afterSubmit || reentry) {
+					// The original operation stays private and byte-identical. A checkpoint
+					// alone must not be consumed, even when it claims success.
+					const [originalIntent, originalCheckpoint] = JSON.parse(
+						await readFile(join(directory, "original-digests"), "utf8"),
+					);
+					const digest = async (file) =>
+						createHash("sha256")
+							.update(await readFile(file))
+							.digest("hex");
+					if (!checkpointOnly)
+						assert.equal(await digest(intent), originalIntent);
+					if (!reentry)
+						assert.equal(await digest(checkpoint), originalCheckpoint);
+					await assert.rejects(stat(join(directory, "received")), {
+						code: "ENOENT",
+					});
+				}
+				if (!egress)
+					await assert.rejects(
+						stat(join(output, "initial-model-egress.receipt.json")),
+						{ code: "ENOENT" },
+					);
+				if (stoppedEarly || afterSubmit || swappedIntent) {
 					assert.equal(
 						writerLog.split("\n")[1],
 						"initial-model-egress unavailable",
@@ -3358,21 +3669,30 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						writerLog.split("\n")[1],
 						"initial-model-egress " + bytes.trim(),
 					);
+					assert.equal(receipt.scope.templateId, "codex");
 					assert.equal(receipt.scope.runId, p3Run.GITHUB_RUN_ID);
 					assert.equal(receipt.scope.attempt, "1");
 					assert.equal(
 						receipt.scope.measureId,
 						writerLog.split("\n")[0].split("measure=")[1],
 					);
-					assert.equal(
-						receipt.scope.grantPublicKeySha256,
-						initialMeasurement(publicKey).grantPublicKeySha256,
-					);
+					assert.equal(receipt.scope.grantPublicKeySha256, batchKey);
 					if (cname) assert.equal(receipt.observation, undefined);
 					else assert.equal(receipt.observation.peers.length, 3);
 					assert.equal(receipt.modelConnection, "unproven");
 					assert.equal(receipt.submitted, false);
 				}
+			} else if (ordinaryResume) {
+				assert.deepEqual(
+					calls.filter(([method]) => method === "POST"),
+					[
+						["POST", "/internal/runtime/v3/authorizations/renew"],
+						["POST", "/internal/runtime/v4/events/read"],
+					],
+				);
+				await assert.rejects(stat(join(output, "submit-intent.json")), {
+					code: "ENOENT",
+				});
 			} else if (scenario === "ready-continues") {
 				assert.deepEqual(ordered.slice(0, 8), [
 					"hash",
@@ -3415,6 +3735,13 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				assert.deepEqual(ordered, ["hash", "hash"]);
 			} else {
 				assert.deepEqual(ordered, ["hash", "hash", "forward"]);
+			}
+			if (wrongReadyKey) {
+				assert.deepEqual(ordered, []);
+				await assert.rejects(stat(join(output, "pod-startup.receipt.json")), {
+					code: "ENOENT",
+				});
+				return;
 			}
 			const startup = JSON.parse(
 				await readFile(join(output, "pod-startup.receipt.json"), "utf8"),
@@ -4887,6 +5214,15 @@ require("node:module").syncBuiltinESMExports();
 				.trim()
 				.split("\n")
 				.map(JSON.parse);
+			assert(
+				!calls
+					.flat()
+					.some(
+						(arg) =>
+							typeof arg === "string" &&
+							arg.startsWith("--from-file=model-credential="),
+					),
+			);
 			assert.deepEqual(Object.keys(JSON.parse(await readFile(state, "utf8"))), [
 				"Secret",
 			]);
@@ -4930,6 +5266,15 @@ require("node:module").syncBuiltinESMExports();
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
+		assert(
+			calls
+				.flat()
+				.some(
+					(arg) =>
+						typeof arg === "string" &&
+						arg.startsWith("--from-file=model-credential="),
+				),
+		);
 		assert.equal(
 			calls.filter(
 				(args) =>

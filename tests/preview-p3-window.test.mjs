@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	closeSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -181,6 +182,15 @@ for (const mode of [
 	"intent",
 	"forward-interrupted",
 	"after-clean-failure",
+	"missing-job",
+	"missing-original",
+	"duplicate-job",
+	"another-directory",
+	"wrong-first",
+	"non-fixed-app",
+	"other-slot",
+	"other-run",
+	"other-attempt",
 	"missing-batch",
 	"missing-log",
 	"missing-material-check",
@@ -189,10 +199,9 @@ for (const mode of [
 	"job-changed",
 	"repeat",
 	"unsigned-exit",
-	"readback",
-	"readback-other-measure",
-	"readback-extra-field",
-	"readback-repeated",
+	"extra-message",
+	"lost-pipe",
+	"reentry",
 ]) {
 	test("initial preflight starts no new operation on " + mode, async (t) => {
 		const root = setup(t);
@@ -204,14 +213,23 @@ for (const mode of [
 		const { publicKey } = generateKeyPairSync("ed25519");
 		const jobs = new Map();
 		const prepared = ["codex", "pi", "opencode", "claude"].map((id) => {
-			const file = join(root, id + ".json");
+			const directory =
+				mode === "another-directory" && id === "claude"
+					? join(root, "another")
+					: root;
+			if (directory !== root) mkdirSync(directory);
+			const file = join(directory, id + ".job.json");
 			const item = {
 				...job,
 				...target,
 				templateId: id,
-				outputDirectory: join(root, id),
+				outputDirectory: join(directory, id),
+				...(mode === "non-fixed-app" && { sourceCommit: "d".repeat(40) }),
+				...(mode === "other-slot" && { namespace: "agent-infra-preview-p2" }),
 			};
 			jobs.set(id, structuredClone(item));
+			if (mode === "wrong-first" && id === "codex")
+				item.grantPrivateKeyFile = "other-batch";
 			if (mode === "later-job-swapped" && id === "claude")
 				item.configurationRevision = "swapped";
 			writeFileSync(file, JSON.stringify(item, null, 2) + "\n", {
@@ -220,6 +238,11 @@ for (const mode of [
 			return file;
 		});
 		if (mode === "reordered-jobs") prepared.reverse();
+		if (mode === "missing-job") prepared.pop();
+		if (mode === "missing-original") jobs.delete("claude");
+		if (mode === "duplicate-job") prepared[2] = prepared[1];
+		if (mode === "other-run") initialRelay.runId = "422";
+		if (mode === "other-attempt") initialRelay.attempt = "2";
 		let started = 0;
 		let stopped = false;
 		let received;
@@ -229,6 +252,7 @@ for (const mode of [
 			assert.equal(options.env.GH_TOKEN, undefined);
 			assert.equal(options.env.GITHUB_TOKEN, undefined);
 			assert.equal(options.stdio.at(-1), "ipc");
+			assert.equal(JSON.parse(readFileSync(run)).templateId, "codex");
 			started++;
 			const worker = new EventEmitter();
 			worker.connected = true;
@@ -241,29 +265,20 @@ for (const mode of [
 				.update(readFileSync(run))
 				.digest("hex");
 			worker.send = (measurement, sent) => {
+				assert.equal(received, undefined);
 				received = measurement;
+				if (mode === "lost-pipe") return sent(new Error("lost"));
 				sent(null);
 				if (mode === "timeout") return t.mock.timers.tick(20 * 60_000);
 				if (mode === "repeat") return worker.emit("message", digest);
-				if (mode.startsWith("readback")) {
-					const notice = {
-						measureId: measurement.measureId,
-						readbackSha256: createHash("sha256")
-							.update("receipt")
-							.digest("hex"),
-					};
-					if (mode === "readback-other-measure") notice.measureId = "other";
-					if (mode === "readback-extra-field") notice.extra = "writer-only";
-					worker.emit("message", notice);
-					if (mode === "readback-repeated") worker.emit("message", notice);
-					if (!stopped) worker.emit("close", 0, null);
-					return;
-				}
+				if (mode === "extra-message")
+					return worker.emit("message", { measureId: measurement.measureId });
 				if (mode === "intent") {
 					const output = join(root, "codex-r1");
 					mkdirSync(output);
 					writeFileSync(join(output, "submit-intent.json"), "{}");
-				} else if (mode !== "forward-interrupted") t.mock.timers.tick(1);
+				} else if (!["forward-interrupted", "reentry"].includes(mode))
+					t.mock.timers.tick(1);
 				if (mode === "next-template") return worker.emit("close", 0, null);
 				worker.stderr.write(
 					mode === "unknown"
@@ -286,52 +301,74 @@ for (const mode of [
 			t.mock.restoreAll();
 			syncBuiltinESMExports();
 		});
-		await assert.rejects(
-			async () =>
-				measurePreparedPreviewJobs({
-					prepared,
-					log: mode === "missing-log" ? undefined : log,
-					stage: join(root, "stage"),
-					workspace: root,
-					env: {
-						...p3Run,
-						GH_TOKEN: "writer-only",
-						GITHUB_TOKEN: "writer-only",
-					},
-					initialRelay,
-					initialBatch:
-						mode === "missing-batch" ? undefined : { publicKey, jobs },
-					attempts: 2,
-					check() {},
-					assertMaterialsCurrent:
-						mode === "missing-material-check"
-							? undefined
-							: () => {
-									if (mode === "before-spawn") t.mock.timers.tick(1);
-								},
-					initialDeadline: end,
-				}),
-			mode === "before-spawn"
-				? /PREVIEW_INITIAL_NETWORK_INVALID/
-				: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
-		);
-		const stoppedBeforeStart = [
+		const measure = async () =>
+			measurePreparedPreviewJobs({
+				prepared,
+				log: mode === "missing-log" ? undefined : log,
+				stage: join(root, "stage"),
+				workspace: root,
+				env: {
+					...p3Run,
+					GH_TOKEN: "writer-only",
+					GITHUB_TOKEN: "writer-only",
+				},
+				initialRelay,
+				initialBatch:
+					mode === "missing-batch" ? undefined : { publicKey, jobs },
+				attempts: 2,
+				check() {},
+				assertMaterialsCurrent:
+					mode === "missing-material-check"
+						? undefined
+						: () => {
+								if (mode === "before-spawn") t.mock.timers.tick(1);
+							},
+				initialDeadline: end,
+			});
+		const invalidWindow = [
 			"before-spawn",
-			"later-job-swapped",
-			"missing-batch",
-			"missing-log",
-			"missing-material-check",
-			"reordered-jobs",
+			"non-fixed-app",
+			"other-slot",
 		].includes(mode);
+		const invalidRun = ["other-run", "other-attempt"].includes(mode);
+		await assert.rejects(
+			measure,
+			invalidWindow
+				? /PREVIEW_INITIAL_NETWORK_INVALID/
+				: invalidRun
+					? /PREFLIGHT_NETWORK_DRIFT/
+					: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+		);
+		if (mode === "reentry") await assert.rejects(measure, { code: "EEXIST" });
+		const stoppedBeforeStart =
+			invalidWindow ||
+			invalidRun ||
+			[
+				"wrong-first",
+				"later-job-swapped",
+				"missing-batch",
+				"missing-original",
+				"missing-job",
+				"missing-log",
+				"missing-material-check",
+				"reordered-jobs",
+				"duplicate-job",
+				"another-directory",
+			].includes(mode);
 		assert.equal(started, stoppedBeforeStart ? 0 : 1);
 		if (["job-changed", "unsigned-exit"].includes(mode))
 			assert.equal(received, undefined);
 		const record = readFileSync(path, "utf8");
 		assert.doesNotMatch(record, /passed|writer-only|unrecognized response/);
-		if (mode.startsWith("readback")) {
-			assert.equal(stopped, mode !== "readback");
+		if (stoppedBeforeStart) {
+			assert.equal(record, "prior step\n");
+			assert(!existsSync(join(root, "stage", "codex-r1.json")));
+		} else {
+			assert.equal(record.match(/model preflight /g)?.length, 1);
 			assert.match(record, /initial-model-egress unavailable/);
 		}
+		if (["repeat", "extra-message", "lost-pipe", "job-changed"].includes(mode))
+			assert(stopped);
 		if (mode === "next-template")
 			assert.match(record, /PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED/);
 		if (mode === "timeout") assert.match(record, /code=TIMEOUT/);

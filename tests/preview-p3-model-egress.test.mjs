@@ -14,9 +14,7 @@ import test from "node:test";
 import { initialMeasurement } from "../deploy/ack/preview-initial-measurement.ts";
 import {
 	checkInitialModelEgress,
-	checkInitialReadback,
 	checkInitialRelayBinding,
-	initialAcceptance,
 	initialEgressLog,
 } from "../deploy/ack/template-model-egress.ts";
 import { observeRelay } from "../deploy/ack/template-model-egress-pod.mts";
@@ -294,6 +292,7 @@ for (const mode of [
 		const intentBytes = JSON.stringify(intent) + "\n";
 		writeFileSync(intentFile, intentBytes, { mode: 0o600, flag: "wx" });
 		let calls = 0;
+		let reads = 0;
 		const verify = () =>
 			checkInitialModelEgress(
 				job,
@@ -301,8 +300,10 @@ for (const mode of [
 				deadline,
 				(args, timeout, stdin) => {
 					assert(timeout > 0 && timeout <= 10000);
-					if (args[0] === "get")
+					if (args[0] === "get") {
+						reads++;
 						return JSON.stringify(args[1] === "pod" ? running : policy);
+					}
 					calls++;
 					assert.deepEqual(args.slice(0, 9), [
 						"exec",
@@ -354,6 +355,23 @@ for (const mode of [
 					});
 				},
 			);
+		if (mode === "observed") {
+			// A changed, well-formed intent or a late checkpoint both stop
+			// before the first observation read, even in the original instance.
+			writeFileSync(
+				intentFile,
+				JSON.stringify({ ...intent, requestDigest: hash("other request") }) +
+					"\n",
+			);
+			assert.throws(verify, drift);
+			writeFileSync(intentFile, intentBytes);
+			const pending = join(outputDirectory, "in-flight.json");
+			writeFileSync(pending, "{}", { mode: 0o600 });
+			assert.throws(verify, drift);
+			rmSync(pending);
+			assert.equal(reads, 0);
+			assert.equal(calls, 0);
+		}
 		assert.throws(
 			verify,
 			mode === "observed" ? /PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED/ : drift,
@@ -378,102 +396,13 @@ for (const mode of [
 		);
 		assert.equal(readFileSync(file, "utf8"), before);
 		if (mode === "observed") {
-			const {
-				sourceCommit,
-				imageDigest,
-				frozen,
-				authorizationRecordId,
-				submittedAt,
-				requestDigest,
-			} = intent;
-			const accepted = {
-				schemaVersion: 4,
-				hostSessionRef: "original-session",
-				operationId: frozen.executionId,
-				result: { outcome: "accepted", status: "running" },
-			};
-			const original = initialAcceptance(hash(intentBytes), accepted);
-			const checkpoint = {
-				accepted,
-				sourceCommit,
-				imageDigest,
-				frozen,
-				authorizationRecordId,
-				submittedAt,
-				intentSha256: hash(intentBytes),
-			};
-			assert.deepEqual(
-				checkInitialReadback(job, checkpoint, requestDigest, original),
-				accepted,
-			);
-			assert.throws(
-				() => checkInitialReadback(job, checkpoint, requestDigest),
-				drift,
-			);
-			const other = { ...accepted, operationId: "other" };
-			assert.throws(
-				() =>
-					checkInitialReadback(
-						job,
-						{ ...checkpoint, accepted: other },
-						requestDigest,
-						initialAcceptance(hash(intentBytes), other),
-					),
-				drift,
-			);
-			for (const change of [
-				{ accepted: undefined },
-				{ accepted: { ...accepted, hostSessionRef: "attacker-session" } },
-				{ accepted: { ...accepted, operationId: "wrong-execution" } },
-				{ accepted: { ...accepted, extra: true } },
-				{ acceptedSha256: original.acceptedSha256 },
-				{ frozen: { executionId: "other" } },
-				{ intentSha256: hash("other") },
-				{ intentSha256: undefined },
-				{ authorizationRecordId: "other" },
-				{ submittedAt: start + 1 },
-			]) {
-				assert.throws(
-					() =>
-						checkInitialReadback(
-							job,
-							{ ...checkpoint, ...change },
-							requestDigest,
-							original,
-						),
-					drift,
-				);
-			}
-			assert.throws(
-				() => checkInitialReadback(job, checkpoint, hash("other"), original),
-				drift,
-			);
-			for (const change of [
-				{ initialMeasurement: initialMeasurement(publicKey) },
-				{ initialRelay: { ...job.initialRelay, runId: "422" } },
-				{ initialRelay: { ...job.initialRelay, attempt: "2" } },
-				{ initialPodUid: "other" },
-				{ initialContainerId: "other" },
-				{ networkPolicyUidSha256: hash("other") },
-				{ networkPolicySpecSha256: hash("other") },
-			]) {
-				assert.throws(
-					() =>
-						checkInitialReadback(
-							{ ...job, ...change },
-							checkpoint,
-							requestDigest,
-							original,
-						),
-					drift,
-				);
-			}
 			const line = () =>
 				initialEgressLog(job, job.initialRelay, outputDirectory);
 			const absent = "initial-model-egress unavailable\n";
-			rmSync(file);
 			const inFlight = join(outputDirectory, "in-flight.json");
-			writeFileSync(inFlight, JSON.stringify(checkpoint), { mode: 0o600 });
+			writeFileSync(inFlight, "{}", { mode: 0o600 });
+			assert.equal(line(), absent);
+			rmSync(file);
 			assert.equal(line(), absent);
 			rmSync(inFlight);
 			assert.deepEqual(

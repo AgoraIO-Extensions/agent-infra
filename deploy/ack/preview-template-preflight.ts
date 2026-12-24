@@ -108,23 +108,26 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	assert(log !== undefined && assertMaterialsCurrent && prepared.length === 4 && batch.jobs.size === 4 &&
 		["codex", "claude", "opencode", "pi"].every(id => batch.jobs.has(id)), failure);
-	const originals = [...batch.jobs];
-	const [job] = prepared.map((file, index) => {
+	const batchDirectory = dirname(prepared[0]!);
+	const [job] = [...batch.jobs].map(([id, original], index) => {
+		const file = prepared[index];
+		assert(file === join(batchDirectory, id + ".job.json"), failure);
 		const bytes = privateBytesSync(file);
+		assert(bytes.equals(encodedJson({ ...original, outputDirectory: join(batchDirectory, id) })), failure);
 		const item = json(bytes);
-		const [id, original] = originals[index]!;
-		assert(item.templateId === id && bytes.equals(encodedJson({ ...original, outputDirectory: join(dirname(file), id) })), failure);
+		assert(item.templateId === id, failure);
 		return item;
 	});
 	check();
 	const directory = job.outputDirectory + "-r1";
 	const bytes = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
-	const run = save(join(stage, job.templateId + "-r1.json"), bytes);
 	const measurement = initialMeasurement(batch.publicKey);
 	assertMaterialsCurrent();
 	const until = String(approval.deadline);
-	initialPreflightWindow(job, until);
+	const window = initialPreflightWindow(job, until);
 	checkInitialRelayBinding(job, env, approval, approval.deadline);
+	const run = save(join(stage, job.templateId + "-r1.json"), bytes);
+	window.check();
 	writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + approval.runId +
 		"/" + approval.attempt + " measure=" + measurement.measureId + "\n");
 	const result = await runInitialMeasurement(workspace, run, bytes, measurement,
@@ -134,7 +137,7 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	const diagnostic = readPreviewPreflightFailure(result.status, result.stderr) ??
 		(result.status === 0 ? { stage: "runtime-submit", code: "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED" } :
 			{ stage: "unknown", code: result.timedOut ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" });
-	writeFileSync(log, initialEgressLog({ ...job, initialMeasurement: measurement }, approval, directory, result.readbackSha256));
+	writeFileSync(log, initialEgressLog({ ...job, initialMeasurement: measurement }, approval, directory));
 	writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
 	throw new Error(failure, { cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" } });
 }
