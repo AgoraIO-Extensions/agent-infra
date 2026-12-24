@@ -32,11 +32,11 @@ Agent Runtime 或 Connection 的运行职责。
    继续其他独立工作。结果未知的操作不重放，不从残缺的 Markdown 推断成功或自动恢复。
 4. **首次送审**。涉及状态、并发、跨日、中断或恢复的改动，首次送审前集中验证正常、并发、跨日、中断、
    缺损或乱序、结果未知、恢复后继续这些场景。同类问题成组修复后一次交回。
-5. **提交与 CI**。同一轮修复先在本地验证，再合成一次 push，避免中间版本反复触发 CI。PR 的最终 head
-   运行[共享影响判定](../../scripts/validation-scope.mjs)选出的验证集合，混合改动取并集。全局输入变更、路径未登记、
-   依赖不明或判定出错时跑全量 CI。`main` 的每次 push 都跑全量 CI。路径判定不改变必需门禁和独立评审要求。
-   [CI](../../.github/workflows/ci.yml) 按 [§7.2](#72-基础-gate) 区分执行、跳过和豁免。
-   本地验证范围见 [AGENTS.md](../../AGENTS.md#本地验证)。
+5. **提交与 CI**。同一轮修复先在本地验证，再合成一次 push，避免中间版本反复触发 CI。PR 的每个受检 head
+   和 `main` 的每次 push 都运行全量 [CI](../../.github/workflows/ci.yml)，包括 Web、后端、全部 meta 分片、
+   Workload kind 和重型验证。改动路径不缩减 CI，也不改变必需门禁和独立评审要求。PR 的明确豁免见
+   [§7.2.1](#721-ci-豁免)。[共享判定入口](../../scripts/validation-scope.mjs)仅为[本地预检](../agents/development-harness.md#验证计划)
+   按改动选择检查，混合改动取并集。全局输入变更、路径未登记、依赖不明或判定出错时采用完整本地计划。
 
 ## 3. 需求与文档依据
 
@@ -139,7 +139,7 @@ Issue。文档和普通代码 PR 使用同一规则。
 | --- | --- |
 | `CI` | 确定性构建、静态检查和测试通过，或按 §7.2.1 明确豁免 |
 | `Issue Gate` | 唯一主 Issue 存在、非 wontfix，创建时间早于 PR；带 `agent:*` 标签的 PR 还必须使正文 provenance 的 `Agent-Session-ID` 与主 Issue 当前认领会话逐字一致；写 `Closes` 时，主 Issue 中除现场 AC 外的每条 AC 在 PR 验收表中为 `pass`，表中没有的已在 Issue 中勾选（在 Issue 中勾选后编辑 PR 正文即可重跑） |
-| `PR Gate` | 汇总当前 PR head 的 CI、secret scan、适用的 Workload kind 和默认分支的 Issue Gate 认领检查。Summary 记录路径跳过或明确豁免的理由 |
+| `PR Gate` | 汇总当前 PR head 的 CI、secret scan、Workload kind 和默认分支的 Issue Gate 认领检查。Summary 记录检查结果及明确豁免 |
 
 `ready-for-human` 仅作为需要人工处理或验证的 label，不生成 required check，也不阻塞合并。
 

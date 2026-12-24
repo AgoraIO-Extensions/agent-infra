@@ -1145,7 +1145,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require CI lanes
-        if: ${{ (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || (needs.changes.outputs.source == 'true' && (needs.repository-meta.result != 'success' || (needs.changes.outputs.web == 'true' && needs.web-tests.result != 'success') || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success'))) }}
+        if: ${{ (needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true') && (needs.ci-exemption.result != 'success' || needs.changes.result != 'success' || needs.ci_heavy.result != 'success' || needs.repository-meta.result != 'success' || needs.web-tests.result != 'success' || needs.backend-tests.result != 'success' || needs.backend-package-tests.result != 'success' || needs.backend-contracts-tests.result != 'success') }}
         run: |
           echo "Required CI lane failed or was unavailable."
           echo "ci-exemption=${{ needs.ci-exemption.result }}"
@@ -1161,7 +1161,7 @@ jobs:
         if: ${{ needs.ci-exemption.result != 'success' || needs.ci-exemption.outputs.skip != 'true' }}
         run: |
           echo "CI lanes passed: web=${{ needs.web-tests.result }}, backend=${{ needs.backend-tests.result }}, backend-packages=${{ needs.backend-package-tests.result }}, backend-contracts=${{ needs.backend-contracts-tests.result }}, repository-meta=${{ needs.repository-meta.result }}, heavy=${{ needs.ci_heavy.result }}"
-          echo 'Repository meta tests: ${{ needs.repository-meta.result }}${{ needs.changes.outputs.source == 'false' && ' (unaffected paths)' || '' }}' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Repository meta tests: ${{ needs.repository-meta.result }}' >> "$GITHUB_STEP_SUMMARY"
           echo 'CI heavy validation: ${{ needs.ci_heavy.result }}' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report CI waiver
@@ -1217,7 +1217,6 @@ jobs:
           CI_RESULT: ${{ needs.ci.result }}
           SCAN_RESULT: ${{ needs.secret-scan.result }}
           WORKLOAD_RESULT: ${{ needs.workload-kind.result }}
-          WORKLOAD_REQUIRED: ${{ needs.changes.outputs.workload }}
           WAIVED: ${{ needs.ci-exemption.outputs.skip }}
         run: |
           node --input-type=module <<'JS'
@@ -1226,14 +1225,12 @@ jobs:
           const env = process.env;
           const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH));
           const issue = await runGate({ mode: 'issue', repository: env.GITHUB_REPOSITORY, event });
-          const skipped = env.WAIVED === 'true' || env.WORKLOAD_REQUIRED === 'false';
-          const expected = skipped ? 'skipped' : 'success';
-          const reason = env.WAIVED === 'true' ? 'ci:skip' : 'unaffected paths';
+          const expected = env.WAIVED === 'true' ? 'skipped' : 'success';
           const rows = [
             'CI | ' + (env.WAIVED === 'true' && env.CI_RESULT === 'success' ? 'waived by ci:skip' : env.CI_RESULT),
             'Issue Gate | ' + (issue.ok ? 'passed' : 'failed'),
             'Secret scan | ' + env.SCAN_RESULT,
-            'Workload kind | ' + env.WORKLOAD_RESULT + (skipped ? ' (' + reason + ')' : ''),
+            'Workload kind | ' + env.WORKLOAD_RESULT + (env.WAIVED === 'true' ? ' (ci:skip)' : ''),
           ];
           appendFileSync(env.GITHUB_STEP_SUMMARY, '| Check | Result |\n| --- | --- |\n' + rows.map(row => '| ' + row + ' |').join('\n') +
             '\n\nGitHub enforces conversation resolution on this PR.\n');
