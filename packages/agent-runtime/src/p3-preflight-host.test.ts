@@ -316,3 +316,29 @@ describe("write checks through the Host entry", () => {
 		expect(() => target.result("{}")).toThrow(P3PreflightRejectedV1);
 	});
 });
+
+describe("records across a Host restart", () => {
+	it("cannot read back the original attempt from a new instance", async () => {
+		const original = host();
+		const sha = original.admit(signed(original), claims);
+		const stop = new AbortController();
+		const relay = runner(original, sha, stop.signal);
+		await (
+			await original
+				.egressFor(action, () => {})
+				.send({
+					url: `${fixture.origin}/v1/responses`,
+					headers: {},
+					body: "{}",
+					signal: AbortSignal.timeout(10_000),
+					assertCurrent: () => {},
+				})
+		).text();
+		stop.abort();
+		await relay;
+		// Same instance before cleanup: the full record is available.
+		expect(original.readback(sha).at(-1)).toMatchObject({ stage: "terminal" });
+		// A restarted Host has no journal for it; the attempt is unknown.
+		expect(() => host().readback(sha)).toThrow(P3PreflightRejectedV1);
+	});
+});

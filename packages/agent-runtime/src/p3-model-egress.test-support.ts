@@ -262,6 +262,8 @@ export type EndpointObservation = {
 	requests: number;
 	authorizationHeaders: number;
 	bodyBytes: number;
+	/** Raw bytes the controlled endpoint actually received after the handshake. */
+	rawBytes: number;
 	paths: string[];
 };
 
@@ -312,6 +314,7 @@ export async function p3EgressFixture() {
 				requests: 0,
 				authorizationHeaders: 0,
 				bodyBytes: 0,
+				rawBytes: 0,
 				paths: [],
 			};
 			observations.set(address, observation);
@@ -327,6 +330,7 @@ export async function p3EgressFixture() {
 					onSecure(address);
 					let buffer = Buffer.alloc(0);
 					socket.on("data", (chunk: Buffer) => {
+						observation.rawBytes += chunk.length;
 						buffer = Buffer.concat([buffer, chunk]);
 						const end = buffer.indexOf("\r\n\r\n");
 						if (end < 0) return;
@@ -537,6 +541,7 @@ export async function p3EgressFixture() {
 				value.requests = 0;
 				value.authorizationHeaders = 0;
 				value.bodyBytes = 0;
+				value.rawBytes = 0;
 				value.paths = [];
 			}
 			dns.A = { addresses: [{ ip: "127.0.0.1", ttl: 300 }] };

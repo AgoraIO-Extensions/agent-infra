@@ -86,6 +86,8 @@ async function refused(
 	expect(totals.requests).toBe(0);
 	expect(totals.authorizationHeaders).toBe(0);
 	expect(totals.bodyBytes).toBe(0);
+	for (const observation of fixture.observations.values())
+		expect(observation.rawBytes).toBe(0);
 	if (records) {
 		// Exactly one completion record, the refusal; nothing was handed off.
 		expect(records.at(-1)).toMatchObject({
@@ -557,6 +559,42 @@ describe("protected records of facts that happened", () => {
 	});
 });
 
+describe("what was handed off, flushed and actually received", () => {
+	it("separates TLS hand-off, write callback and endpoint receipt for one operation", async () => {
+		const { value, records } = egress();
+		await (await send(value)).text();
+		const handedOff = records.find((entry) => entry.stage === "handed-off") as
+			| { bytes: number; socketRef: string }
+			| undefined;
+		const flushed = records.find((entry) => entry.stage === "flushed") as
+			| { acceptedBytes: number; socketRef: string }
+			| undefined;
+		expect(handedOff?.bytes).toBeGreaterThan(0);
+		expect(flushed?.socketRef).toBe(handedOff?.socketRef);
+		// Three separate observations; none is inferred from another.
+		await vi.waitFor(() =>
+			expect(fixture.observations.get("127.0.0.1")?.rawBytes).toBe(
+				handedOff?.bytes,
+			),
+		);
+		expect(flushed?.acceptedBytes).toBe(handedOff?.bytes);
+		expect(fixture.observations.get("::1")?.rawBytes).toBe(0);
+	});
+
+	it("has exactly one stoppable boundary: the single hand-off W", async () => {
+		// The request is one buffer and one socket.write. Revocation can only be
+		// ordered before that call; after it, no remainder is withheld. The
+		// spec's "revoke after the auth header and part of the body" control
+		// therefore cannot be built here and is left untested.
+		const { value, records } = egress();
+		await (await send(value)).text();
+		expect(
+			records.filter((entry) => entry.stage === "handed-off"),
+		).toHaveLength(1);
+		expect(records.filter((entry) => entry.stage === "check")).toHaveLength(1);
+	});
+});
+
 describe("p3 model egress after W", () => {
 	it("never follows a redirect and counts the first hop once", async () => {
 		fixture.setResponder((_path, socket) =>
@@ -575,6 +613,8 @@ describe("p3 model egress after W", () => {
 		});
 		expect(fixture.observations.get("127.0.0.1")?.requests).toBe(1);
 		expect(fixture.observations.get("::1")?.requests).toBe(0);
+		// The refused next hop received no byte at all.
+		expect(fixture.observations.get("::1")?.rawBytes).toBe(0);
 	});
 
 	it("keeps an unknown outcome when the response is lost after W", async () => {
