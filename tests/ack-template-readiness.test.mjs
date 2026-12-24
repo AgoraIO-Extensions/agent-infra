@@ -20,17 +20,20 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
-import {
-	p3Application,
-	p3Deadline,
-} from "../deploy/ack/preview-p3-sequence.ts";
+import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
+import { initialEgressLog } from "../deploy/ack/template-model-egress.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import {
 	productionTemplatePreflightFailureCodes,
 	readPreviewPreflightFailure,
 } from "../deploy/ack/template-preflight-failure-codes.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
+import {
+	initialTarget,
+	p3Run,
+	validationContext,
+} from "./support/p3-model-egress.mjs";
 
 const {
 	projectPodStartupReceipt,
@@ -46,6 +49,13 @@ const script = new URL(
 	import.meta.url,
 ).pathname;
 const repositoryRoot = new URL("..", import.meta.url).pathname;
+const p3NamespaceReadback = `
+if(args.includes("get") && args.includes("namespace")){
+ const target=${JSON.stringify(validationContext)};
+ const name=args[args.indexOf("namespace")+1];
+ console.log(JSON.stringify({metadata:{name,uid:name==="kube-system"?target.clusterUid:target.namespaceUid,
+  labels:{"agent-infra.agora.io/bootstrap-id":target.installationId}}}));process.exit(0);
+}`;
 
 test("the protected recovery preflight reports malformed private input at its real CLI boundary", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "template-recovery-diagnostics-"));
@@ -2518,6 +2528,7 @@ const terminalDiagnostics = {
 	"ready-terminal-reply": "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
 	"ready-terminal-read": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
 	"ready-terminal-p3-after-submit": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
+	"ready-terminal-p3-completed": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-replay": "TEMPLATE_RUNTIME_REPLAY_INVALID",
 	"ready-terminal-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
@@ -2531,6 +2542,7 @@ for (const scenario of [
 	"identity-drift",
 	"ready-continues",
 	"ready-p3-before-submit",
+	"ready-p3-egress",
 	"ready-forward-after-submit",
 	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
@@ -2567,9 +2579,10 @@ for (const scenario of [
 		});
 		const output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
-		const afterSubmit = scenario === "ready-terminal-p3-after-submit";
-		const initial = beforeSubmit || afterSubmit;
-		const sdk = scenario.startsWith("ready-terminal-sdk-");
+		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
+		const egress = scenario === "ready-p3-egress";
+		const initial = beforeSubmit || afterSubmit || egress;
+		const sdk = scenario.startsWith("ready-terminal-sdk-") || initial;
 		const nativeDiagnostic = Object.hasOwn(
 			nativeModelDiagnosticScenarios,
 			scenario,
@@ -2578,10 +2591,6 @@ for (const scenario of [
 		const forwardSocket = join(directory, "forward.sock");
 		const job = {
 			...baseJob,
-			...(initial && {
-				namespace: "agent-infra-preview-p3",
-				sourceCommit: p3Application,
-			}),
 			...(sdk && {
 				templateId: "pi",
 				driver: "pi",
@@ -2592,6 +2601,7 @@ for (const scenario of [
 				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
 				dnsEgress: [{ ip: "192.0.2.2" }],
 			}),
+			...(initial && initialTarget()),
 			// #5506: a preview measurement loads the render modules from this App source.
 			worktree: repositoryRoot,
 			outputDirectory: output,
@@ -2612,7 +2622,7 @@ for (const scenario of [
 			`#!${process.execPath}
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
-const sdk=scenario.startsWith('ready-terminal-sdk-'), path=require('node:path');
+const sdk=${sdk}, path=require('node:path');
 const nativeDiagnostic=${JSON.stringify(nativeDiagnostic)};
 const diagnosticCase=scenario.replace('ready-terminal-native-','');
 const journalDiagnostic=['http','missing-diagnostic'].includes(diagnosticCase);
@@ -2629,6 +2639,7 @@ const resources={secrets:'Secret',pvc:'PersistentVolumeClaim',
  networkpolicy:'NetworkPolicy',networkpolicies:'NetworkPolicy'};
 const record=kind=>state+'.'+kind;
 fs.appendFileSync(log,JSON.stringify(args)+'\\n');
+${p3NamespaceReadback}
 if(args.includes('create')&&args.includes('secret')){
  const mounted=args.find(a=>a.startsWith('--from-file=service-token=')).split('=').slice(2).join('=');
  fs.writeFileSync(${JSON.stringify(token)},'rotated-test-token');
@@ -2641,6 +2652,7 @@ if(args.includes('create') && sdk){
  object.metadata.uid=object.kind==='Pod'?'fixture-pod-uid':'fixture-'+object.kind;
  if(object.kind==='PersistentVolumeClaim')object.status={phase:'Bound',capacity:{storage:object.spec.resources.requests.storage}};
  if(object.kind==='Pod'){
+  object.spec.dnsPolicy="ClusterFirst";
   object.metadata.creationTimestamp='2026-10-30T00:00:00Z';
   object.metadata.annotations={...object.metadata.annotations,'k8s.aliyun.com/eci-instance-id':'eci-fixture'};
  }
@@ -2668,6 +2680,12 @@ if(args.includes('get')){
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
+ if(args.includes('--input-type=module-typescript')){
+  if(!args.includes('-i') || !fs.existsSync(${JSON.stringify(join(output, "submit-intent.json"))}))process.exit(74);
+  const observation=require('node:child_process').spawnSync(process.execPath,args.slice(args.indexOf('--')+2),
+    {input:fs.readFileSync(0),encoding:"utf8",timeout:5000});
+  process.stdout.write(observation.stdout);process.exitCode=observation.status??1;return;
+ }
  if((sdk||nativeDiagnostic) && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/'+journalDirectory){
   const index=args.indexOf('-e');
   if(args.includes('unknown-model-diagnostic'))fs.writeFileSync(state+'.diagnostic-read','yes');
@@ -2705,7 +2723,7 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit','ready-p3-egress'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
@@ -2722,6 +2740,24 @@ if(args.includes('port-forward')){
     const {businessRequest}=payload;
     const hostSessionRef='fixture-host-ref';
     res.setHeader('content-type','application/json');
+    if(${afterSubmit}){
+     const original=JSON.parse(fs.readFileSync(${JSON.stringify(join(output, "in-flight.json"))}));
+     if(payload.executionId!==original.frozen.executionId)process.exit(76);
+     if(req.url.endsWith('/authorizations/renew')){
+      res.end(JSON.stringify({schemaVersion:3,executionId:payload.executionId,expiresAt:Date.now()+30000}));
+      return;
+     }
+     if(scenario==='ready-terminal-p3-completed'){
+      const {agentId,conversationId,sessionGeneration,executionId,turnId}=original.frozen;
+      const ref='22222222-2222-4222-8222-222222222222';
+      const binding={ref,agentId,conversationId,sessionGeneration};
+      const turn={executionId,turnId,status:'completed',configVersion:model.configVersion,
+       operationFacts:[{...modelFact,phase:'completed',startedAt,finishedAt,durationMs:100}]};
+      fs.mkdirSync(path.join(journalRoot,ref),{recursive:true});
+      fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({schemaVersion:1,sessions:[binding]}));
+      fs.writeFileSync(path.join(journalRoot,ref,'state.json'),JSON.stringify({schemaVersion:1,binding,nativeId:'paseo:'+ref,turns:[turn]}));
+     }
+    }
     if(businessRequest){
      if(sdk||nativeDiagnostic){
       const ref='22222222-2222-4222-8222-222222222222';
@@ -2880,6 +2916,10 @@ if(args.includes('port-forward')){
 		}
 		const previewFailures = {
 			"ready-p3-before-submit": ["runtime-submit", "UNKNOWN"],
+			"ready-p3-egress": [
+				"runtime-submit",
+				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
+			],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -2907,7 +2947,8 @@ if(args.includes('port-forward')){
 			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
 		if (initial) {
-			// Expire at the durable intent, or on receipt of the original submit.
+			// Expire at durable intent, or resume an already accepted turn. A
+			// previous acceptance must never require a fresh model request.
 			const boundary = beforeSubmit
 				? join(output, "submit-intent.json")
 				: join(directory, "received");
@@ -2915,14 +2956,35 @@ if(args.includes('port-forward')){
 				preload,
 				`
 import fs from "node:fs";
-Date.now=()=>fs.existsSync(${JSON.stringify(boundary)}) ? ${p3Deadline} : ${p3Deadline - 1000};
+import { randomUUID } from "node:crypto";
+Date.now=()=>fs.existsSync(${JSON.stringify(boundary)}) ? ${p3Deadline} : ${p3Deadline - 10000};
+if(process.argv.length===1){
+ Object.defineProperty(performance,"now",{value:Date.now});
+ const {mock}=await import("node:test");
+ const {mockPodNetwork}=await import(${JSON.stringify(new URL("./support/p3-model-egress.mjs", import.meta.url).href)});
+ mockPodNetwork(mock);
+}
 if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner.mts")){
- const request=globalThis.fetch;
- globalThis.fetch=async (url,init)=>{
-  const response=await request(url,init);
-  if(url.pathname==="/internal/runtime/v4/turns")fs.writeFileSync(${JSON.stringify(boundary)},"received");
-  return response;
+ const job=JSON.parse(fs.readFileSync(process.argv[2]));
+ const executionId="template-validation-"+randomUUID();
+ const frozen={
+  requestId:randomUUID(), traceId:randomUUID(), principal:{kind:"application",id:"original"},
+  executionSource:"eval",channelId:"isolated-template-validation",agentId:job.agentId,conversationId:job.containerName,
+  executionId,turnId:randomUUID(),sessionGeneration:1,hostSessionRef:null,
+  operation:{kind:"execution",id:executionId,deliveryFence:1,executionDeliveryFence:1},
+  keyBinding:{purpose:"agent-default",subjectId:job.agentId,ciphertextRef:"fixture",version:1},
  };
+ const original={sourceCommit:job.sourceCommit,imageDigest:job.imageDigest,frozen,authorizationRecordId:randomUUID(),submittedAt:Date.now()};
+ const accepted={schemaVersion:4,hostSessionRef:"fixture-host-ref",operationId:executionId,result:{outcome:"accepted",status:"running"}};
+ fs.writeFileSync(job.outputDirectory+"/submit-intent.json",JSON.stringify(original),{mode:0o600,flag:"wx"});
+ fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted}),{mode:0o600,flag:"wx"});
+ const originalRead=fs.promises.readFile;
+ fs.promises.readFile=async(file,...args)=>{
+  const result=await originalRead(file,...args);
+  if(file===job.outputDirectory+"/in-flight.json")fs.writeFileSync(${JSON.stringify(boundary)},"received");
+  return result;
+ };
+ (await import("node:module")).syncBuiltinESMExports();
 }
 `,
 			);
@@ -2986,6 +3048,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						? {}
 						: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
 					...(initial && {
+						...p3Run,
 						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
 					}),
 					...(controlledRunner || exhaustBudget || initial
@@ -3139,14 +3202,50 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					.map(([, route]) => route);
 				assert.deepEqual(
 					posts,
-					beforeSubmit
-						? []
-						: [
-								"/internal/runtime/v4/turns",
+					afterSubmit
+						? [
+								"/internal/runtime/v3/authorizations/renew",
 								"/internal/runtime/v4/events/read",
-							],
+							]
+						: [],
 				);
 				if (afterSubmit) await stat(join(directory, "received"));
+				if (scenario === "ready-terminal-p3-completed") {
+					assert.deepEqual(
+						calls
+							.filter((args) => args.includes("preview-binding"))
+							.map((args) => args.at(-3)),
+						["model-facts", "count"],
+					);
+				}
+				assert.equal(
+					calls.filter((args) =>
+						args.includes("--input-type=module-typescript"),
+					).length,
+					egress ? 1 : 0,
+				);
+				if (egress) {
+					const bytes = await readFile(
+						join(output, "initial-model-egress.receipt.json"),
+						"utf8",
+					);
+					assert.doesNotMatch(
+						bytes,
+						/relay\.example|192\.0\.2|2001:db8|fixture-namespace|fixture-pod-uid/,
+					);
+					const receipt = JSON.parse(bytes);
+					// The parent reads after the child clock and resource cleanup.
+					t.mock.method(Date, "now", () => p3Deadline + 1);
+					assert.equal(
+						initialEgressLog(job, job.initialRelay, output),
+						`initial-model-egress ${bytes}`,
+					);
+					assert.equal(receipt.scope.runId, p3Run.GITHUB_RUN_ID);
+					assert.equal(receipt.scope.attempt, "1");
+					assert.equal(receipt.observation.peers.length, 3);
+					assert.equal(receipt.modelConnection, "unproven");
+					assert.equal(receipt.submitted, false);
+				}
 			} else if (scenario === "ready-continues") {
 				assert.deepEqual(ordered.slice(0, 8), [
 					"hash",
@@ -4497,8 +4596,7 @@ for (const scenario of [
 			JSON.stringify({
 				...executorJob,
 				...(initial && {
-					namespace: "agent-infra-preview-p3",
-					sourceCommit: p3Application,
+					...initialTarget(),
 					worktree: join(import.meta.dirname, ".."),
 				}),
 				...(scenario === "ready-failed"
@@ -4517,6 +4615,7 @@ for (const scenario of [
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},log=${JSON.stringify(log)},state=${JSON.stringify(state)};
 fs.appendFileSync(log,JSON.stringify(args)+'\\n');
 const plural={pods:'Pod',secrets:'Secret',pvc:'PersistentVolumeClaim',persistentvolumeclaims:'PersistentVolumeClaim',serviceaccounts:'ServiceAccount',serviceaccount:'ServiceAccount',networkpolicies:'NetworkPolicy',networkpolicy:'NetworkPolicy'};
+${p3NamespaceReadback}
 if(args.includes('create')&&args.includes('secret')){
  const prefix='--from-file=service-token=';
  const path=args.find(arg=>arg.startsWith(prefix)).slice(prefix.length);
@@ -4574,6 +4673,7 @@ require("node:module").syncBuiltinESMExports();
 				env: {
 					...process.env,
 					...(initial && {
+						...p3Run,
 						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
 					}),
 					TMPDIR: directory,

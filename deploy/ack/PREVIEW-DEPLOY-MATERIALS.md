@@ -207,6 +207,21 @@ File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材
 执行器等待预检进程超时报告 `TIMEOUT`，其他没有有效诊断的子进程失败报告 `CHILD_EXIT`。
 分类行不含预检进程原始输出、路径、模型响应或凭据。公开结果沿用现有步骤错误码字段。
 
+[#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070) 仅适用于 p3 固定应用
+`510c6e9f731700ef4689ea7ead376f42ce6974b6` 的[首次普通安装](PREVIEW-SESSION-ECI.md#首次-prepare-前的网络探针)。
+pending 通过后，runner 在原提交意图落盘和提交轮次之间，在该模型 Pod 的 runtime 容器内逐解析器
+复核原主机的 A、AAAA 全集。每条记录从对应的查询起点计算 TTL，最早一条到期前须按原端口
+逐地址核对 TLS、SNI 和证书。
+解析器无法从 `dnsEgress` 确认为原 IP、缺少任一地址族的有效期（含无负缓存 TTL 的空答复）、
+集合或对端不符、超时、Pod 或策略变化均按 `PREFLIGHT_NETWORK_DRIFT` 停止。DNS 复核不延长策略实证或发布许可。
+
+执行器在清理前核对私有的 `initial-model-egress.receipt.json` 和提交意图。在原 run 和 attempt
+的受保护预览日志中查看 `initial-model-egress` 行，核对安装、版本包、策略、Pod、执行及逐地址证书
+摘要。`unavailable` 表示无法核实回执，保留未知。原包缺少逐地址证书基线，固定版
+Runtime 另建 HTTPS 连接，无法在发送前回读并约束实际套接字。复核通过仍报
+`PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED`，保留 `modelConnection=unproven`，不提交模型请求。
+中断后只对账原运行和已受理轮次，不补派、不换包、不用浏览器采样或历史归档补证。
+
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、
 事件读取、重放或绑定校验失败，以及证据读写失败。

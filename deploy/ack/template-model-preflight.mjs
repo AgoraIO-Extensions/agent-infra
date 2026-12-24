@@ -1044,13 +1044,18 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage,
+	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage, initialRelay,
 } = {}) {
 	// Only the dispatch executor runs the preview job. The pinned App still
 	// supplies its original renderer and validator.
 	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until);
+	if (initial || initialRelay !== undefined) {
+		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
+		assert(initial && initialRelay, "PREFLIGHT_NETWORK_DRIFT");
+		checkInitialRelayBinding(job, process.env, initialRelay, initial?.deadline);
+	}
 	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || (app && (setProductionStage || pilot)), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
 	const scope = qualification?.scope;
@@ -1317,6 +1322,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			...(mirror && { qualificationMirrorPullSecret: mirror.pullSecretName }),
 			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
+			...(initial && {
+				initialRelay, modelEgress: job.modelEgress, dnsEgress: job.dnsEgress, validationContext: validationTarget,
+				initialPodUid: measurementPod.metadata.uid,
+				initialContainerId: measurementPod.status.containerStatuses.find(item => item.name === "runtime")?.containerID,
+				networkPolicyUidSha256: startingLayout.layout.networkPolicyUidSha256,
+				networkPolicySpecSha256: startingLayout.layout.networkPolicySpecSha256,
+			}),
 			reasoningLevel: job.reasoningLevel, runtimeConfigVersion: job.runtimeConfigVersion,
 			configurationRevision: job.configurationRevision, grantIssuer: "ack-template-validation",
 			workerId: "ack-template-validator", grantKeyId: "ack-validation-v1",
@@ -1414,7 +1426,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		try {
 			await runTemplateRunnerWithPortForwardRecovery({
 				run: runRunner,
-				canRetry: () => portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
+				canRetry: () => !initial && portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
 				hasSubmitted: async () => lifecycle?.sent || await hasSubmitted(),
 			});
 		} catch (error) {
@@ -1617,7 +1629,11 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 			assert(process.env.ACK_4405_COMMAND === "qualify-codex-recovery" && process.env.ACK_4405_ACTIVE_CODEX_IMAGE,
 				"PREFLIGHT_TRIAL_JOB_INVALID");
 		}
-		const job = validateTemplatePreflightJob(JSON.parse(await privateFile(path, "JOB")));
+		const input = JSON.parse(await privateFile(path, "JOB"));
+		// Dispatch-only metadata must not change the pinned App's Job contract.
+		const initialRelay = preview ? input.initialRelay : undefined;
+		if (preview) delete input.initialRelay;
+		const job = validateTemplatePreflightJob(input);
 		let qualification;
 		if (recovery) {
 			const { approved, claim, guardStamps } = JSON.parse(await privateFile(process.env.ACK_4405_QUALIFICATION_SCOPE_FILE, "QUALIFICATION_SCOPE"));
@@ -1649,6 +1665,7 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
 				qualification,
 				app,
+				initialRelay,
 				setQualificationStage: recovery ? setQualificationStage : undefined,
 				setPreviewStage: preview ? setPreviewStage : undefined,
 			});
