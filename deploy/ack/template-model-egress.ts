@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
-import { checkInitialMeasurement, checkInitialRuntime, type InitialMeasurement } from "./preview-initial-measurement.ts";
+import { checkInitialHostInstance, checkInitialMeasurement, checkInitialRuntime, type InitialHostJob, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 import type { observeRelay } from "./template-model-egress-pod.mts";
 
@@ -54,7 +54,7 @@ const encode = (scope: object, observation?: Observation) =>
 
 // This is the existing immutable intent, not evidence that a Host accepted it.
 // Hash the exact bytes (no token or private key is written to this file).
-function readIntent(job: Measurement, approval: InitialRelay, directory: string) {
+function readIntent(job: Measurement, approval: InitialRelay, directory: string, application = p3Application) {
 	checkInitialMeasurement(job.initialMeasurement);
 	const bytes = privateBytesSync(join(directory, "submit-intent.json")).toString();
 	const intent = JSON.parse(bytes);
@@ -66,7 +66,7 @@ function readIntent(job: Measurement, approval: InitialRelay, directory: string)
 		"containerSha256", "networkPolicyUidSha256", "networkPolicySpecSha256",
 	].includes(key)) && bytes === JSON.stringify(intent) + "\n" && /^(codex|pi|claude|opencode)$/u.test(job.templateId) &&
 		/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && intent.namespace === job.validationContext.namespace &&
-		intent.sourceCommit === p3Application && intent.templateId === job.templateId && intent.imageDigest === job.imageDigest &&
+		intent.sourceCommit === application && intent.templateId === job.templateId && intent.imageDigest === job.imageDigest &&
 		intent.configurationRevision === job.configurationRevision && Number.isSafeInteger(intent.submittedAt) && intent.submittedAt <= Date.now() &&
 		approval.pendingAt <= intent.submittedAt && intent.submittedAt < approval.deadline &&
 		[intent.podUid, intent.frozen.executionId, intent.grantId, intent.authorizationRecordId].every(id => typeof id === "string" && id) &&
@@ -78,13 +78,67 @@ function readIntent(job: Measurement, approval: InitialRelay, directory: string)
 		containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } };
 }
 
-function runnerIntent(job: Runner) {
-	const record = readIntent(job, job.initialRelay, job.outputDirectory);
+function runnerIntent(job: Runner, application = p3Application) {
+	const record = readIntent(job, job.initialRelay, job.outputDirectory, application);
 	const { intent } = record;
 	assert(job.initialPodUid && job.initialContainerId && intent.podUid === job.initialPodUid &&
 		intent.containerSha256 === hash(job.initialContainerId) && intent.networkPolicyUidSha256 === job.networkPolicyUidSha256 &&
 		intent.networkPolicySpecSha256 === job.networkPolicySpecSha256, drift);
 	return record;
+}
+
+type Resource = { metadata: { uid: string; name: string; namespace: string; deletionTimestamp?: string } };
+type Runtime = Resource & Parameters<typeof checkInitialRuntime>[1] & {
+	metadata: { labels: Record<string, string> };
+	spec: { hostNetwork?: boolean; hostAliases?: unknown[]; dnsConfig?: unknown; dnsPolicy: string };
+};
+type Policy = Resource & { spec: { ingress?: unknown[]; podSelector: { matchLabels: Record<string, string> } } };
+
+function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
+	for (const { metadata } of [pod, policy]) {
+		assert(metadata.name === job.containerName && metadata.namespace === job.validationContext.namespace &&
+			!metadata.deletionTimestamp, drift);
+	}
+	assert(!pod.spec.hostNetwork && !pod.spec.hostAliases?.length && !pod.spec.dnsConfig && pod.spec.dnsPolicy === "ClusterFirst", drift);
+	const labels = Object.entries(policy.spec.podSelector.matchLabels);
+	assert(labels.length && labels.every(([key, value]) => pod.metadata.labels[key] === value) &&
+		policy.metadata.uid && hash(policy.metadata.uid) === job.networkPolicyUidSha256 &&
+		hash(JSON.stringify({ ...policy.spec, ingress: policy.spec.ingress ?? [] })) === job.networkPolicySpecSha256, drift);
+}
+
+// Project only facts that already exist at the original intent. In particular,
+// the service token, model key, later operation/attempt and socket are absent.
+// This is for joining records, never a substitute for independent approval.
+export function initialHostIntent(job: Runner & InitialHostJob, pod: Runtime, intentSha256: string, policy: Policy) {
+	checkInitialHostInstance(job, pod);
+	checkNetwork(job, pod, policy);
+	const { pendingAt, targetSha256, ...scope } = job.initialRelay;
+	const { validationContext, approvedRelayOrigin, modelEgress, dnsEgress } = job;
+	const { intent, scope: original } = runnerIntent(job, job.sourceCommit);
+	assert(intentSha256 === original.intentSha256 && validationContext.sourceCommit === job.sourceCommit &&
+		validationContext.namespace === job.namespace && validationContext.namespaceUid &&
+		validationContext.clusterUid && validationContext.installationId && scope.installationSha256 === digest(validationContext) &&
+		sha(scope.networkSha256) && sha(scope.configurationSha256) &&
+		targetSha256 === digest({ scope, approvedRelayOrigin, modelEgress, dnsEgress }), drift);
+	const { templateId, driver, transport, protocol, configurationRevision, runtimeConfigVersion,
+		modelId, modelOptionId, reasoningLevel } = job;
+	const relay = new URL(approvedRelayOrigin);
+	assert(relay.protocol === "https:" && relay.origin === approvedRelayOrigin && modelEgress.length &&
+		modelEgress.every(entry => entry.port === Number(relay.port || 443)), drift);
+	return {
+		scope: original, submittedAt: intent.submittedAt,
+		originSha256: hash(approvedRelayOrigin), addresses: modelEgress.map(item => hash(item.destination.ip)).sort(),
+		binding: {
+			runId: scope.runId, runAttempt: Number(scope.attempt), executorSha: scope.executorSha, appSha: job.sourceCommit,
+			pendingAt, measureId: job.initialMeasurement.measureId,
+			template: { templateId, driver, transport: transport ?? null, protocol, configurationRevision, runtimeConfigVersion,
+				modelId, modelOptionId, reasoningLevel },
+			imageDigest: job.imageDigest, podUid: job.initialPodUid, containerId: job.initialContainerId,
+			policyUid: policy.metadata.uid, rulesSha256: job.networkPolicySpecSha256,
+			executionId: intent.frozen.executionId, grantId: intent.grantId, authorizationRecordId: intent.authorizationRecordId,
+			requestDigest: intent.requestDigest, deadline: scope.deadline,
+		},
+	};
 }
 
 // Recovery can only read the original execution. In particular, a checkpoint
@@ -138,7 +192,6 @@ export function checkInitialModelEgress(job: Runner, intentSha256: string, deadl
 	const approval = job.initialRelay;
 	assert(approval, drift);
 	checkInitialRelayBinding(job, process.env, approval, deadline);
-	const { networkPolicyUidSha256, networkPolicySpecSha256 } = job;
 	const { scope } = runnerIntent(job);
 	assert(scope.intentSha256 === intentSha256, drift);
 	const bindingSha256 = digest(scope);
@@ -148,20 +201,10 @@ export function checkInitialModelEgress(job: Runner, intentSha256: string, deadl
 		return Math.min(10_000, left);
 	};
 	const current = () => {
-		const read = (resource: string) => {
-			const value = JSON.parse(kube(["get", resource, job.containerName, "-o", "json"], timeout()));
-			assert(value.metadata.name === job.containerName && value.metadata.namespace === job.validationContext.namespace &&
-				!value.metadata.deletionTimestamp, drift);
-			return value;
-		};
+		const read = (resource: string) => JSON.parse(kube(["get", resource, job.containerName, "-o", "json"], timeout()));
 		const pod = read("pod");
 		checkInitialRuntime(job, pod);
-		assert(!pod.spec.hostNetwork && !pod.spec.hostAliases?.length && !pod.spec.dnsConfig && pod.spec.dnsPolicy === "ClusterFirst", drift);
-		const policy = read("networkpolicy");
-		const labels = Object.entries(policy.spec.podSelector.matchLabels);
-		assert(labels.length && labels.every(([key, value]) => pod.metadata.labels[key] === value) &&
-			hash(policy.metadata.uid) === networkPolicyUidSha256 &&
-			hash(JSON.stringify({ ...policy.spec, ingress: policy.spec.ingress ?? [] })) === networkPolicySpecSha256, drift);
+		checkNetwork(job, pod, read("networkpolicy"));
 	};
 	const file = join(job.outputDirectory, receiptFile);
 	assert(!lstatSync(file, { throwIfNoEntry: false }), drift);

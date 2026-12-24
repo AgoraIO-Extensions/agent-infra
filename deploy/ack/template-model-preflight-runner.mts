@@ -82,6 +82,68 @@ type ProtectedRun = {
 	submitReceivedAt?(): number | undefined;
 };
 
+// Keep the original V4 request and private intent identical for the preflight
+// Host and ordinary validation. Neither a V1 wrapper nor a readback changes V4.
+export function templatePreflightTurn(agentId: string, id: string, conversationId?: string) {
+	return {
+		requestId: randomUUID(), traceId: randomUUID(),
+		principal: { kind: "application", id: `isolated-validation-${randomUUID()}` },
+		executionSource: "eval", channelId: "isolated-template-validation",
+		agentId, conversationId: conversationId ?? `validation-conversation-${randomUUID()}`,
+		executionId: id, turnId: `validation-turn-${randomUUID()}`,
+		sessionGeneration: 1, hostSessionRef: null,
+		operation: { kind: "execution", id, deliveryFence: 1, executionDeliveryFence: 1 },
+		keyBinding: { purpose: "agent-default", subjectId: agentId,
+			ciphertextRef: `validation-key-${randomUUID()}`, version: 1 },
+	} as const;
+}
+
+export function templatePreflightRequest(frozen: ReturnType<typeof templatePreflightTurn>,
+	job: { modelOptionId: string; reasoningLevel: string }) {
+	return contracts.RuntimeSubmitTurnRequestV4Schema.parse({
+		schemaVersion: 4, ...frozen,
+		input: { text: `Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.`, attachments: [] },
+		selection: { schemaVersion: 1, modelOptionId: job.modelOptionId, reasoningLevel: job.reasoningLevel },
+		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
+	});
+}
+
+type SubmitIdentity = {
+	sourceCommit: string; imageDigest: string; frozen: ReturnType<typeof templatePreflightTurn>;
+	authorizationRecordId: string; submittedAt: number;
+};
+type IntentJob = {
+	outputDirectory: string; configurationRevision: string; namespace: string; templateId: string;
+	initialRelay?: import("./template-model-egress.ts").InitialRelay;
+	initialMeasurement?: import("./preview-initial-measurement.ts").InitialMeasurement;
+	initialContainerId?: string; networkPolicyUidSha256?: string; networkPolicySpecSha256?: string;
+};
+
+export async function persistTemplateSubmitIntent(job: IntentJob, original: SubmitIdentity, podUid: string,
+	claims: { grantId: string; requestDigest: string }) {
+	const { outputDirectory: directory, configurationRevision, namespace, initialRelay, initialMeasurement, templateId,
+		initialContainerId, networkPolicyUidSha256, networkPolicySpecSha256 } = job;
+	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = original;
+	if (initialRelay && (!initialMeasurement || !initialContainerId || !networkPolicyUidSha256 || !networkPolicySpecSha256)) fail();
+	const intent = {
+		sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt, configurationRevision, namespace,
+		podUid, grantId: claims.grantId, requestDigest: claims.requestDigest,
+		...(initialRelay && { initialRelay, initialMeasurement, templateId, containerSha256: hash(initialContainerId!),
+			networkPolicyUidSha256, networkPolicySpecSha256 }),
+	};
+	const bytes = JSON.stringify(intent) + "\n";
+	await writeFile(join(directory, "submit-intent.json"), bytes, {
+		flag: "wx", mode: 0o600, flush: true,
+	});
+	const handle = await open(directory, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+	return hash(bytes);
+}
+
 export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
 	const setStage = (value: string) => {
 		stage = value;
@@ -272,32 +334,17 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	const initialReadback = Boolean(initial && resume);
 	const relayKey = protectedSubmit || initialReadback ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
-	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
 	const agentId = c.agentId;
 	// Use the Session named by the Worker-issued preflight scope.
 	const boundConversationId = executorBinding?.conversationId ?? (companionMode || c.driver === "codex" ? c.containerName : undefined);
-	const frozen = resume?.frozen ?? {
-		requestId: randomUUID(), traceId: randomUUID(), principal,
-		executionSource: "eval", channelId: "isolated-template-validation",
-		agentId, conversationId: boundConversationId ?? `validation-conversation-${randomUUID()}`,
-		executionId: id, turnId: `validation-turn-${randomUUID()}`,
-		sessionGeneration: 1, hostSessionRef: null,
-		operation: { kind: "execution", id, deliveryFence: 1, executionDeliveryFence: 1 },
-		keyBinding: { purpose: "agent-default", subjectId: agentId,
-			ciphertextRef: `validation-key-${randomUUID()}`, version: 1 },
-	};
+	const frozen = resume?.frozen ?? templatePreflightTurn(agentId, id, boundConversationId);
 	if (executorBinding && (frozen.agentId !== executorBinding.agentId || frozen.conversationId !== executorBinding.conversationId || frozen.sessionGeneration !== executorBinding.sessionGeneration)) fail();
 	if (initialReadback && (frozen.agentId !== agentId || frozen.keyBinding?.subjectId !== agentId ||
 		(boundConversationId && frozen.conversationId !== boundConversationId) || frozen.channelId !== "isolated-template-validation" ||
 		frozen.operation?.id !== id || frozen.sessionGeneration !== 1 || frozen.operation?.deliveryFence !== 1 ||
 		frozen.operation?.executionDeliveryFence !== 1)) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	setStage("turn-request-schema");
-	const unsigned = contracts.RuntimeSubmitTurnRequestV4Schema.parse({
-		schemaVersion: 4, ...frozen,
-		input: { text: `Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.`, attachments: [] },
-		selection: { schemaVersion: 1, modelOptionId: c.modelOptionId, reasoningLevel: c.reasoningLevel },
-		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
-	});
+	const unsigned = templatePreflightRequest(frozen, c);
 	setStage("sign-and-verify");
 	if (initialReadback) {
 		const { checkInitialReadback } = await import("./template-model-egress.ts");
@@ -428,29 +475,13 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			if (!claims) return fail();
 			initial?.check();
 			await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
-			const intent = {
-				...original, configurationRevision: c.configurationRevision, namespace: c.namespace,
-				podUid: pod.metadata.uid, grantId: claims.grantId, requestDigest: claims.requestDigest,
-				...(initial && { initialRelay: c.initialRelay, initialMeasurement: c.initialMeasurement,
-					templateId: c.templateId, containerSha256: hash(c.initialContainerId),
-					networkPolicyUidSha256: c.networkPolicyUidSha256, networkPolicySpecSha256: c.networkPolicySpecSha256 }),
-			};
-			const intentBytes = JSON.stringify(intent) + "\n";
 			try {
-				await writeFile(join(c.outputDirectory, "submit-intent.json"), intentBytes, {
-					flag: "wx", mode: 0o600, flush: true,
-				});
+				const digest = await persistTemplateSubmitIntent(c, original, pod.metadata.uid, claims);
+				if (initial) intentSha256 = digest;
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "EEXIST") setStage("original-runtime-submit-unconfirmed");
 				throw error;
 			}
-			const directory = await open(c.outputDirectory, "r");
-			try {
-				await directory.sync();
-			} finally {
-				await directory.close();
-			}
-			if (initial) intentSha256 = hash(intentBytes);
 		}
 		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
 			resume ? resume.accepted : !businessRequest ? fail() : protection ? await protection.submit(businessRequest, controller.signal) :

@@ -3,6 +3,8 @@ import { fork } from "node:child_process";
 import { createHash, createPublicKey, type KeyObject, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { matchesTemplateDriverProtocol } from "./paseo-template.mjs";
+import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 import { preflightDiagnosticMaxLength } from "./template-preflight-failure-codes.mjs";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
@@ -30,10 +32,13 @@ export function checkInitialSigner(measurement: InitialMeasurement, key: KeyObje
 		hash(createPublicKey(key).export({ type: "spki", format: "pem" })) === measurement.grantPublicKeySha256, drift);
 }
 
-type Container = { name: string; env?: { name: string; value?: string }[]; envFrom?: unknown[] };
+type Container = {
+	name: string; image?: string; command?: string[]; args?: string[];
+	env?: { name: string; value?: string }[]; envFrom?: unknown[];
+};
 type Pod = { spec: { containers: Container[] } };
 
-export function checkInitialGrant(measurement: InitialMeasurement, pod: Pod) {
+function initialContainer(measurement: InitialMeasurement, pod: Pod) {
 	checkInitialMeasurement(measurement);
 	const runtimes = pod.spec.containers.filter(container => container.name === "runtime");
 	const runtime = runtimes[0];
@@ -48,16 +53,78 @@ export function checkInitialGrant(measurement: InitialMeasurement, pod: Pod) {
 		literal("AGENT_INFRA_RUNTIME_GRANT_KEY_ID") === "ack-validation-v1" &&
 		literal("AGENT_INFRA_RUNTIME_WORKER_ID") === "ack-template-validator" &&
 		hash(literal("AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY")) === measurement.grantPublicKeySha256, drift);
+	return { runtime, literal };
 }
 
-export function checkInitialRuntime(job: { initialMeasurement: InitialMeasurement; initialPodUid: string; initialContainerId: string },
-	pod: Pod & { metadata: { uid: string; deletionTimestamp?: string };
-		status: { containerStatuses: { name: string; containerID: string; ready: boolean; restartCount: number }[] } }) {
-	checkInitialGrant(job.initialMeasurement, pod);
+// The fixed #6073 entry has no dedicated Host. A replacement command on
+// that path must not be able to opt the Pod into another protocol.
+export function checkInitialGrant(measurement: InitialMeasurement, pod: Pod) {
+	const { runtime } = initialContainer(measurement, pod);
+	assert(runtime.command === undefined && runtime.args === undefined, drift);
+}
+
+export type InitialHostJob = {
+	namespace: string; sourceCommit: string; templateId: string; driver: string; transport?: string; protocol: string;
+	imageReference: string; imageDigest: string; configurationRevision: string; runtimeConfigVersion: string;
+	modelId: string; modelOptionId: string; reasoningLevel: string;
+	initialRelay: { runId?: string; attempt?: string; executorSha?: string; pendingAt: number; deadline: number };
+	initialMeasurement: InitialMeasurement;
+};
+
+// Only the executor supplies these arguments. They are not a selection flag,
+// approval, or permission to submit a Turn. Never change a sidecar's entry.
+function expectedHostLaunch(job: InitialHostJob) {
+	const { runId, attempt, executorSha, pendingAt, deadline } = job.initialRelay;
+	checkInitialMeasurement(job.initialMeasurement);
+	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit !== p3Application &&
+		/^[a-f0-9]{40}$/u.test(job.sourceCommit) && executorSha && /^[a-f0-9]{40}$/u.test(executorSha) &&
+		runId && /^[1-9]\d{0,15}$/u.test(runId) && attempt === "1" && matchesTemplateDriverProtocol(job) &&
+		(job.transport === undefined || job.transport === "paseo-sdk-pod") &&
+		Number.isSafeInteger(pendingAt) && pendingAt > 0 && pendingAt <= Date.now() &&
+		Number.isSafeInteger(deadline) && pendingAt < deadline && deadline <= p3Deadline, drift);
+	return {
+		command: ["/bin/sh", "/app/start-runtime-host.sh"],
+		args: ["--p3-preflight-v1", runId, attempt, job.templateId, job.initialMeasurement.measureId],
+	};
+}
+
+export function initialHostLaunch(job: InitialHostJob) {
+	const launch = expectedHostLaunch(job);
+	assert(Date.now() < job.initialRelay.deadline, drift);
+	return launch;
+}
+
+export function checkInitialHostLaunch(job: InitialHostJob, pod: Pod) {
+	const expected = expectedHostLaunch(job);
+	const { runtime, literal } = initialContainer(job.initialMeasurement, pod);
+	assert(/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && job.imageReference.endsWith("@" + job.imageDigest) &&
+		runtime.image === job.imageReference && isDeepStrictEqual(runtime.command, expected.command) &&
+		isDeepStrictEqual(runtime.args, expected.args) && literal("AGENT_INFRA_RUNTIME_DRIVER") === job.driver &&
+		(job.transport === undefined ? !runtime.env?.some(item => item.name === "AGENT_INFRA_RUNTIME_TRANSPORT") :
+			literal("AGENT_INFRA_RUNTIME_TRANSPORT") === job.transport), drift);
+}
+
+type Instance = { initialMeasurement: InitialMeasurement; initialPodUid: string; initialContainerId: string };
+type RunningPod = Pod & {
+	metadata: { uid: string; deletionTimestamp?: string };
+	status: { containerStatuses: { name: string; containerID: string; ready: boolean; restartCount: number }[] };
+};
+
+function checkInstance(job: Instance, pod: RunningPod) {
 	const statuses = pod.status?.containerStatuses?.filter(item => item.name === "runtime");
 	const runtime = statuses?.[0];
 	assert(job.initialPodUid && job.initialContainerId && pod.metadata?.uid === job.initialPodUid && !pod.metadata.deletionTimestamp &&
 		statuses?.length === 1 && runtime?.containerID === job.initialContainerId && runtime.ready === true && runtime.restartCount === 0, drift);
+}
+
+export function checkInitialRuntime(job: Instance, pod: RunningPod) {
+	checkInitialGrant(job.initialMeasurement, pod);
+	checkInstance(job, pod);
+}
+
+export function checkInitialHostInstance(job: Instance & InitialHostJob, pod: RunningPod) {
+	checkInitialHostLaunch(job, pod);
+	checkInstance(job, pod);
 }
 
 // The job and the writer's expectation travel separately. The private pipe
