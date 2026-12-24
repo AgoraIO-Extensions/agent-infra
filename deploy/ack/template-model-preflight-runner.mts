@@ -5,7 +5,7 @@ import { paseoTemplateBinding, paseoTemplateEvidence } from "./paseo-template.mj
 import { createHash, createPrivateKey, randomUUID, type KeyObject } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { writeSync } from "node:fs";
+import { lstatSync, writeSync } from "node:fs";
 import { readFile, mkdir, open, writeFile, lstat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -93,7 +93,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
-	if ((initial === undefined) !== (c.initialRelay === undefined)) throw new Error("PREFLIGHT_NETWORK_DRIFT");
+	const named = previewDiagnostics && c.namespace === "agent-infra-preview-p3" &&
+		(await import("./template-model-egress.ts")).isNamedP3Measurement(c);
+	const intentOnly = Boolean(initial || named);
+	if ((initial === undefined) !== (c.initialRelay === undefined) ||
+		(initial === undefined) !== (c.initialMeasurement === undefined) ||
+		(initial && (!managedForward || !process.connected))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	const protectedSubmit = c.namespace === "agent-infra";
 	if (protectedSubmit !== Boolean(protection) || (protection &&
 		(process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") ||
@@ -124,6 +129,21 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, input, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
+	const measurement = initial && await import("./preview-initial-measurement.ts");
+	if (initial && measurement) {
+		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
+		checkInitialRelayBinding(c, process.env, c.initialRelay, initial.deadline);
+		measurement.checkInitialRuntime(c, pod);
+		if (![c.networkPolicyUidSha256, c.networkPolicySpecSha256].every(
+			digest => typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
+	}
+	const checkpointPath = join(c.outputDirectory, "in-flight.json");
+	// Neither p3 writer has an independent Host acceptance or authority for
+	// recovery. A checkpoint cannot select a session to read.
+	if (intentOnly && lstatSync(checkpointPath, { throwIfNoEntry: false })) {
+		setStage("original-runtime-submit-unconfirmed");
+		throw new Error("PREFLIGHT_NETWORK_DRIFT");
+	}
 	const mirrorPull = c.qualificationMirrorPullSecret;
 	if (mirrorPull !== undefined &&
 		(!qualificationDiagnostics || c.namespace !== recoveryNamespace || c.templateId !== "codex" ||
@@ -238,7 +258,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
 			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
-			process.send({ podUid: pod.metadata.uid }, (error: Error | null) => { if (error) reject(error); });
+			process.send({ podUid: pod.metadata.uid, ...(intentOnly && { jobSha256: hash(jobBytes) }) },
+				(error: Error | null) => { if (error) reject(error); });
 		});
 		process.disconnect();
 	}
@@ -248,16 +269,18 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		issuer: c.grantIssuer, workerId: c.workerId, keyId: c.grantKeyId,
 		privateKey: protection?.signingKey ?? createPrivateKey(await privateFile(c.grantPrivateKeyFile)),
 	};
+	measurement?.checkInitialSigner(c.initialMeasurement, signing.privateKey);
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
 	setStage("private-inputs-check");
 	const serviceToken = await readTemplateServiceToken(c);
-	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
+	const relayKey = protectedSubmit || intentOnly ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
-    const checkpointPath = join(c.outputDirectory, "in-flight.json");
-    try {
-        resume = JSON.parse(await privateFile(checkpointPath));
-        if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
-    } catch(error: any) { if (error.code !== "ENOENT") throw error; }
+	if (!intentOnly) {
+		try {
+			resume = JSON.parse(await privateFile(checkpointPath));
+			if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
+		} catch(error: any) { if (error.code !== "ENOENT") throw error; }
+	}
     const id = resume?.frozen.executionId ?? c.protectedValidationId ?? `template-validation-${randomUUID()}`;
 	if (protectedSubmit && resume) fail();
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
@@ -288,7 +311,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	const claims = signer.verify(grant);
 	const businessRequest = { ...unsigned, grant };
 	setStage("private-key-context-schema");
-	const privateKeyField = protectedSubmit ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
+	const privateKeyField = relayKey === undefined ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
 		schemaVersion: 1,
 		context: { ...frozen, grantId: claims.grantId, requestDigest: claims.requestDigest },
 		keyDelivery: { relayKey },
@@ -366,13 +389,20 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		}
 		return rejectEvidence(kind);
 	}
+	let intentSha256: string | undefined;
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
-		// Reads and renewals for an already submitted turn keep their original deadlines.
-		if (path === "/internal/runtime/v4/turns" && initial) {
-			initial.check();
-			const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-			return checkInitialModelEgress(c, id, initial.deadline, runKubectl);
+		if (path === "/internal/runtime/v4/turns" && intentOnly) {
+			if (initial) {
+				initial.check();
+				if (!intentSha256) fail();
+				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
+				checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
+			}
+			// The eval signature binds the intent. It cannot establish model
+			// use, payer or ordering with revocation at acceptance. Do not hand
+			// headers or body to fetch, even inside the original window.
+			throw new Error("PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN");
 		}
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
@@ -402,10 +432,14 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			const intent = {
 				...original, configurationRevision: c.configurationRevision, namespace: c.namespace,
 				podUid: pod.metadata.uid, grantId: claims.grantId, requestDigest: claims.requestDigest,
-				...(initial && { initialRelay: c.initialRelay }),
+				...(initial && { initialRelay: c.initialRelay, initialMeasurement: c.initialMeasurement,
+					templateId: c.templateId, containerSha256: hash(c.initialContainerId),
+					networkPolicyUidSha256: c.networkPolicyUidSha256, networkPolicySpecSha256: c.networkPolicySpecSha256 }),
 			};
+			const bytes = JSON.stringify(intent) + "\n";
+			if (initial) intentSha256 = hash(bytes);
 			try {
-				await writeFile(join(c.outputDirectory, "submit-intent.json"), JSON.stringify(intent) + "\n", {
+				await writeFile(join(c.outputDirectory, "submit-intent.json"), bytes, {
 					flag: "wx", mode: 0o600, flush: true,
 				});
 			} catch (error) {
@@ -690,9 +724,6 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			});
 			if (proof !== "1") rejectEvidence("bindingInvalid");
 		}
-		// A previously accepted operation may be read to terminal, but a
-		// legacy checkpoint cannot certify the first-use connection.
-		if (initial && resume) rejectEvidence("bindingInvalid");
 		setStage("evidence-write");
 		await withEvidenceDiagnostic("evidenceWriteFailed", () => mkdir(c.outputDirectory, { recursive: true, mode: 0o700 }));
 		const validatedAt = Date.now();

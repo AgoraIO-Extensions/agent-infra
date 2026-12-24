@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
 	readdir,
 	readFile,
 	realpath,
@@ -20,9 +22,16 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
+import {
+	checkInitialGrant,
+	checkInitialSigner,
+	initialMeasurement,
+	runInitialMeasurement,
+} from "../deploy/ack/preview-initial-measurement.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
+import { measurePreviewTemplatePreflight } from "../deploy/ack/preview-template-preflight.ts";
+import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
-import { initialEgressLog } from "../deploy/ack/template-model-egress.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import {
 	productionTemplatePreflightFailureCodes,
@@ -30,7 +39,9 @@ import {
 } from "../deploy/ack/template-preflight-failure-codes.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 import {
+	initialPreviewInputs,
 	initialTarget,
+	p3AppSource,
 	p3Run,
 	validationContext,
 } from "./support/p3-model-egress.mjs";
@@ -2515,6 +2526,7 @@ const terminalDiagnostics = {
 	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-session-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-sdk-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
+	"ready-terminal-sdk-resume": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
 	"ready-terminal-unknown": "TEMPLATE_PREFLIGHT_RUNTIME_UNKNOWN",
 	"ready-terminal-failed": "TEMPLATE_PREFLIGHT_RUNTIME_FAILED",
 	"ready-terminal-cancelled": "TEMPLATE_PREFLIGHT_RUNTIME_CANCELLED",
@@ -2527,8 +2539,6 @@ const terminalDiagnostics = {
 	"ready-terminal-model-read": "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED",
 	"ready-terminal-reply": "TEMPLATE_PREFLIGHT_REPLY_MISMATCH",
 	"ready-terminal-read": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
-	"ready-terminal-p3-after-submit": "TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED",
-	"ready-terminal-p3-completed": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-replay": "TEMPLATE_RUNTIME_REPLAY_INVALID",
 	"ready-terminal-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
 	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
@@ -2541,9 +2551,32 @@ for (const scenario of [
 	"readback-failed",
 	"identity-drift",
 	"ready-continues",
+	"ready-p3-nonfixed",
+	"ready-p3-wrong-signer",
+	"ready-p3-wrong-ready-key",
+	"ready-p3-wrong-container",
+	"ready-p3-swapped-runner",
+	"ready-p3-swapped-intent",
+	"ready-p3-intent-interrupted",
+	"ready-p3-intent-reentry",
+	"ready-named-stdio",
+	"ready-named-companion",
+	"ready-named-claude-stdio",
+	"ready-named-stdio-forward-lost",
+	"ready-named-companion-forward-lost",
+	"ready-named-checkpoint-only",
+	"ready-p3-forward-lost",
 	"ready-p3-before-submit",
 	"ready-p3-egress",
-	"ready-p3-egress-cname",
+	"ready-p3-native-egress",
+	"ready-p3-egress-selector",
+	"ready-terminal-p3-wrong-attempt",
+	"ready-terminal-p3-after-submit",
+	"ready-terminal-p3-checkpoint-only",
+	"ready-terminal-p3-malformed",
+	"ready-terminal-p3-completed",
+	"ready-terminal-p3-wrong-session",
+	"ready-terminal-p3-wrong-operation",
 	"ready-forward-after-submit",
 	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
@@ -2568,23 +2601,34 @@ for (const scenario of [
 		const grant = join(directory, "grant.pem");
 		const token = join(directory, "token");
 		const relayKey = join(directory, "relay-key");
-		const { privateKey } = generateKeyPairSync("ed25519");
-		await writeFile(
-			grant,
-			privateKey.export({ type: "pkcs8", format: "pem" }),
-			{ mode: 0o600 },
-		);
-		await writeFile(token, secret, { mode: 0o600 });
-		await writeFile(relayKey, "synthetic-relay-credential-0123456789012345", {
-			mode: 0o600,
-		});
-		const output = join(directory, "output");
+		let output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
+		const forwardLost = scenario.endsWith("-forward-lost");
 		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
-		const cname = scenario === "ready-p3-egress-cname";
-		const egress = scenario === "ready-p3-egress" || cname;
-		const initial = beforeSubmit || afterSubmit || egress;
-		const sdk = scenario.startsWith("ready-terminal-sdk-") || initial;
+		const wrongAttempt = scenario === "ready-terminal-p3-wrong-attempt";
+		const selector = scenario === "ready-p3-egress-selector";
+		const nativeInitial = scenario === "ready-p3-native-egress";
+		const named = scenario.startsWith("ready-named-");
+		const namedCheckpoint = scenario === "ready-named-checkpoint-only";
+		const namedStdio = named && !scenario.includes("companion");
+		const claudeStdio = scenario === "ready-named-claude-stdio";
+		const egress = scenario === "ready-p3-egress" || selector || nativeInitial;
+		const initial = afterSubmit || scenario.startsWith("ready-p3-");
+		const nonFixed = scenario === "ready-p3-nonfixed";
+		const ordinaryResume = scenario === "ready-terminal-sdk-resume";
+		const wrongSigner = scenario === "ready-p3-wrong-signer";
+		const wrongReadyKey = scenario === "ready-p3-wrong-ready-key";
+		const wrongContainer = scenario === "ready-p3-wrong-container";
+		const swappedRunner = scenario === "ready-p3-swapped-runner";
+		const swappedIntent = scenario === "ready-p3-swapped-intent";
+		const interruptedIntent = scenario === "ready-p3-intent-interrupted";
+		const reentry = scenario === "ready-p3-intent-reentry";
+		const checkpointOnly = scenario === "ready-terminal-p3-checkpoint-only";
+		const sdk =
+			named ||
+			scenario.startsWith("ready-terminal-sdk-") ||
+			(initial && !nativeInitial);
+		const managed = sdk || nativeInitial;
 		const nativeDiagnostic = Object.hasOwn(
 			nativeModelDiagnosticScenarios,
 			scenario,
@@ -2603,9 +2647,32 @@ for (const scenario of [
 				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
 				dnsEgress: [{ ip: "192.0.2.2" }],
 			}),
-			...(initial && initialTarget()),
+			...(nativeInitial && { ...executorJob, codexSessionExecutor: undefined }),
+			...(initial && {
+				...initialTarget(p3Deadline, selector ? executorDnsEgress : undefined),
+				...(nonFixed && { sourceCommit: "d".repeat(40) }),
+				kubeconfig: join(directory, "synthetic-cluster"),
+			}),
+			...(named && {
+				kubeconfig: join(directory, "synthetic-cluster"),
+				sourceCommit: validationContext.sourceCommit,
+				namespace: validationContext.namespace,
+				validationContext,
+				...(namedStdio
+					? {
+							...(claudeStdio && { templateId: "claude", driver: "claude" }),
+							paseoStdioCandidate: {
+								provider: claudeStdio ? "claude" : "pi",
+								sourceCommit: validationContext.sourceCommit,
+								sha256: "f".repeat(64),
+								validUntil: p3Deadline - 1,
+							},
+						}
+					: { templateId: "claude", driver: "claude" }),
+			}),
+			...(ordinaryResume && { namespace: "agent-infra-preview-p2" }),
 			// #5506: a preview measurement loads the render modules from this App source.
-			worktree: repositoryRoot,
+			worktree: named ? p3AppSource : repositoryRoot,
 			outputDirectory: output,
 			grantPrivateKeyFile: grant,
 			runtimeServiceTokenFile: token,
@@ -2617,14 +2684,31 @@ for (const scenario of [
 				? { podReadyTimeoutSeconds: 2701 }
 				: {}),
 		};
+		const preview = initial && (await initialPreviewInputs(directory, job));
 		const file = join(directory, "job.json");
-		await writeFile(file, JSON.stringify(job), { mode: 0o600 });
+		if (!initial) {
+			const { privateKey } = generateKeyPairSync("ed25519");
+			await writeFile(
+				grant,
+				privateKey.export({ type: "pkcs8", format: "pem" }),
+				{ mode: 0o600 },
+			);
+			await writeFile(token, secret, { mode: 0o600 });
+			await writeFile(relayKey, "synthetic-relay-credential-0123456789012345", {
+				mode: 0o600,
+			});
+			await writeFile(file, JSON.stringify(job), { mode: 0o600 });
+		}
 		await writeFile(
 			join(bin, "kubectl"),
 			`#!${process.execPath}
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
-const sdk=${sdk}, path=require('node:path');
+const sdk=${sdk}, managed=${managed}, path=require('node:path');
+const stage=()=>{
+ const root=path.dirname(state);
+ return path.join(root,fs.readdirSync(root).find(name=>name.startsWith("preview-template-preflight-")));
+};
 const nativeDiagnostic=${JSON.stringify(nativeDiagnostic)};
 const diagnosticCase=scenario.replace('ready-terminal-native-','');
 const journalDiagnostic=['http','missing-diagnostic'].includes(diagnosticCase);
@@ -2644,12 +2728,12 @@ fs.appendFileSync(log,JSON.stringify(args)+'\\n');
 ${p3NamespaceReadback}
 if(args.includes('create')&&args.includes('secret')){
  const mounted=args.find(a=>a.startsWith('--from-file=service-token=')).split('=').slice(2).join('=');
- fs.writeFileSync(${JSON.stringify(token)},'rotated-test-token');
- if(fs.readFileSync(mounted,'utf8')!==secret)process.exit(72);
- console.log(sdk?JSON.stringify({kind:'Secret',apiVersion:'v1',data:{}}):'{}');process.exit(0);
+ if(!${initial})fs.writeFileSync(${JSON.stringify(token)},'rotated-test-token');
+ if(fs.readFileSync(mounted,'utf8')!==(${initial}?fs.readFileSync(path.join(stage(),'service-token'),'utf8'):secret))process.exit(72);
+ console.log(managed?JSON.stringify({kind:'Secret',apiVersion:'v1',data:{}}):'{}');process.exit(0);
 }
 if(args.includes('apply')){fs.readFileSync(0);process.exit(0);}
-if(args.includes('create') && sdk){
+if(args.includes('create') && managed){
  const object=JSON.parse(fs.readFileSync(0));
  object.metadata.uid=object.kind==='Pod'?'fixture-pod-uid':'fixture-'+object.kind;
  if(object.kind==='PersistentVolumeClaim')object.status={phase:'Bound',capacity:{storage:object.spec.resources.requests.storage}};
@@ -2666,14 +2750,17 @@ if(args.includes('wait')){if(scenario.startsWith('ready-'))process.exit(0);conso
 if(args.includes('events')){if(scenario==='ready-events-unavailable'){console.error(secret);process.exit(1);}console.log(JSON.stringify({items:scenario==='ready-events-other-pod'?[{involvedObject:{kind:'Pod',uid:'other-pod'},type:'Normal',reason:'Pulled',message:secret}]:[]}));process.exit(0);}
 if(args.includes('get')){
  const requested=args[args.indexOf('get')+1];
- if(sdk && requested!=='pod' && requested!=='pods'){
+ if(managed && requested!=='pod' && requested!=='pods'){
   console.log(fs.readFileSync(record(resources[requested]),'utf8'));process.exit(0);
  }
  if(scenario==='readback-failed'){console.error(secret);process.exit(1);}
  const pod=JSON.parse(fs.readFileSync(state));pod.spec.nodeName='virtual-kubelet-test';pod.status={phase:'Pending',containerStatuses:[{state:{waiting:{reason:scenario==='unsafe-reason'?secret:'ContainerCreating',message:secret}}}]};
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
- if(sdk)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
+ if(managed)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
    containerID:'containerd://'+name,imageID:image,state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}));
+ if(${nativeInitial || namedStdio} && pod.spec.initContainers)pod.status.initContainerStatuses=pod.spec.initContainers.map(({name,image})=>({name,restartCount:0,imageID:image,state:{terminated:{exitCode:0}}}));
+ if(${wrongReadyKey})pod.spec.containers[0].env.find(item=>item.name==='AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY').value='other-key';
+ if(${wrongContainer} && fs.existsSync(state+'.hashed'))pod.status.containerStatuses[0].containerID='containerd://replacement';
  if(diagnosticCase==='diagnostic-pod-drift' && fs.existsSync(state+'.diagnostic-read') && !fs.existsSync(state+'.reported-drift')){
   fs.writeFileSync(state+'.reported-drift','yes');
   pod.metadata.uid='replacement-pod';
@@ -2682,11 +2769,10 @@ if(args.includes('get')){
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
- if(args.includes('--input-type=module-typescript')){
-  if(!args.includes('-i') || !fs.existsSync(${JSON.stringify(join(output, "submit-intent.json"))}))process.exit(74);
-  const observation=require('node:child_process').spawnSync(process.execPath,args.slice(args.indexOf('--')+2),
-    {input:fs.readFileSync(0),encoding:"utf8",timeout:5000});
-  process.stdout.write(observation.stdout);process.exitCode=observation.status??1;return;
+ if(args.includes("--input-type=module-typescript"))process.exit(74);
+ if(${namedStdio} && args.some(arg=>arg.includes("verifyPaseoP3StdioRelay"))) {
+  console.log(JSON.stringify({version:"0.17.4",sha256:"a".repeat(64)}));
+  process.exit(0);
  }
  if((sdk||nativeDiagnostic) && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/'+journalDirectory){
   const index=args.indexOf('-e');
@@ -2725,15 +2811,15 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!scenario.startsWith('ready-terminal-')&&!${egress}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!${initial || named}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
  const runtime=require('node:http').createServer((req,res)=>{
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   // Round up the fixture Host clock: HTTP Date truncates milliseconds, but the signed grant does not.
-  if((nativeDiagnostic || ${initial}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
-  if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
+  if((nativeDiagnostic || ${initial || named || ordinaryResume}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
+  if((scenario==='ready-continues'||${forwardLost}) && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
   if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
    let body='';req.on('data',chunk=>{body+=chunk;});
@@ -2742,24 +2828,7 @@ if(args.includes('port-forward')){
     const {businessRequest}=payload;
     const hostSessionRef='fixture-host-ref';
     res.setHeader('content-type','application/json');
-    if(${afterSubmit}){
-     const original=JSON.parse(fs.readFileSync(${JSON.stringify(join(output, "in-flight.json"))}));
-     if(payload.executionId!==original.frozen.executionId)process.exit(76);
-     if(req.url.endsWith('/authorizations/renew')){
-      res.end(JSON.stringify({schemaVersion:3,executionId:payload.executionId,expiresAt:Date.now()+30000}));
-      return;
-     }
-     if(scenario==='ready-terminal-p3-completed'){
-      const {agentId,conversationId,sessionGeneration,executionId,turnId}=original.frozen;
-      const ref='22222222-2222-4222-8222-222222222222';
-      const binding={ref,agentId,conversationId,sessionGeneration};
-      const turn={executionId,turnId,status:'completed',configVersion:model.configVersion,
-       operationFacts:[{...modelFact,phase:'completed',startedAt,finishedAt,durationMs:100}]};
-      fs.mkdirSync(path.join(journalRoot,ref),{recursive:true});
-      fs.writeFileSync(path.join(journalRoot,'index.json'),JSON.stringify({schemaVersion:1,sessions:[binding]}));
-      fs.writeFileSync(path.join(journalRoot,ref,'state.json'),JSON.stringify({schemaVersion:1,binding,nativeId:'paseo:'+ref,turns:[turn]}));
-     }
-    }
+    if(${afterSubmit})process.exit(76);
     if(businessRequest){
      if(sdk||nativeDiagnostic){
       const ref='22222222-2222-4222-8222-222222222222';
@@ -2802,7 +2871,15 @@ if(args.includes('port-forward')){
      res.end(JSON.stringify({schemaVersion:4,hostSessionRef,operationId,result:{outcome:'accepted',status}}));
      return;
     }
-    if(scenario==='ready-terminal-read'||scenario==='ready-terminal-p3-after-submit'){
+    if(${ordinaryResume}){
+     const saved=JSON.parse(fs.readFileSync(${JSON.stringify(join(output, "in-flight.json"))}));
+     if(payload.executionId!==saved.frozen.executionId || payload.hostSessionRef!==saved.accepted.hostSessionRef)process.exit(77);
+     if(req.url==='/internal/runtime/v3/authorizations/renew'){
+      res.end(JSON.stringify({schemaVersion:3,executionId:payload.executionId,expiresAt:Date.now()+25000}));
+      return;
+     }
+    }
+    if(scenario==='ready-terminal-read'||${ordinaryResume}){
      res.statusCode=503;
      res.end(JSON.stringify({code: secret}));
      return;
@@ -2868,6 +2945,7 @@ if(args.includes('port-forward')){
 			occupied ||
 			interrupted ||
 			initial ||
+			named ||
 			Object.hasOwn(terminalDiagnostics, scenario) ||
 			[
 				"ready-continues",
@@ -2917,12 +2995,48 @@ if(args.includes('port-forward')){
 			});
 		}
 		const previewFailures = {
+			"ready-named-stdio": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
+			"ready-named-companion": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
+			"ready-named-claude-stdio": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
+			"ready-named-stdio-forward-lost": ["port-forward", "CONNECTION_ERROR"],
+			"ready-named-companion-forward-lost": [
+				"port-forward",
+				"CONNECTION_ERROR",
+			],
+			"ready-named-checkpoint-only": [
+				"runtime-submit",
+				"PREFLIGHT_NETWORK_DRIFT",
+			],
+			"ready-p3-wrong-signer": ["input-preparation", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-wrong-ready-key": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-wrong-container": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-swapped-runner": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-swapped-intent": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-intent-interrupted": ["unknown", "ABORTED"],
+			"ready-p3-intent-reentry": ["runtime-submit", "ALREADY_EXISTS"],
 			"ready-p3-before-submit": ["runtime-submit", "UNKNOWN"],
+			"ready-p3-forward-lost": ["port-forward", "CONNECTION_ERROR"],
 			"ready-p3-egress": [
 				"runtime-submit",
-				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
 			],
-			"ready-p3-egress-cname": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-native-egress": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
+			"ready-p3-egress-selector": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -2937,9 +3051,11 @@ if(args.includes('port-forward')){
 			"ready-wrong-runner-uid": ["pod-startup", "PREFLIGHT_POD_IDENTITY_DRIFT"],
 			"ready-forward-interrupted": ["port-forward", "PORT_FORWARD_FAILED"],
 		};
-		const diagnostic = Object.hasOwn(terminalDiagnostics, scenario)
-			? ["terminal-evidence", terminalDiagnostics[scenario]]
-			: previewFailures[scenario];
+		const diagnostic = afterSubmit
+			? ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"]
+			: Object.hasOwn(terminalDiagnostics, scenario)
+				? ["terminal-evidence", terminalDiagnostics[scenario]]
+				: previewFailures[scenario];
 		const controlledRunner = [
 			"ready-missing-result",
 			"ready-invalid-diagnostic",
@@ -2949,25 +3065,43 @@ if(args.includes('port-forward')){
 		const exhaustBudget =
 			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
-		if (initial) {
-			// Expire at durable intent, or resume an already accepted turn. A
-			// previous acceptance must never require a fresh model request.
-			const boundary = beforeSubmit
-				? join(output, "submit-intent.json")
-				: join(directory, "received");
+		if (initial || named || ordinaryResume) {
+			// Expire at durable intent, or start from a synthetic historical
+			// acceptance. A checkpoint alone cannot select even a read session.
+			const boundary = join(directory, "received");
 			await writeFile(
 				preload,
 				`
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
-Date.now=()=>fs.existsSync(${JSON.stringify(boundary)}) ? ${p3Deadline} : ${p3Deadline - 10000};
-if(process.argv.length===1){
- Object.defineProperty(performance,"now",{value:Date.now});
- const {mock}=await import("node:test");
- const {mockPodNetwork}=await import(${JSON.stringify(new URL("./support/p3-model-egress.mjs", import.meta.url).href)});
- mockPodNetwork(mock, ${JSON.stringify(cname ? "cname-short" : "ok")});
+import { createHash, randomUUID } from "node:crypto";
+if(process.argv[1]?.endsWith("/template-model-preflight.mjs"))
+ fs.appendFileSync(${JSON.stringify(join(directory, "measurement-starts"))},"1");
+const runner=process.argv[1]?.endsWith("/template-model-preflight-runner.mts");
+const boundary=runner && ${beforeSubmit} ? JSON.parse(fs.readFileSync(process.argv[2])).outputDirectory+"/submit-intent.json" : ${JSON.stringify(boundary)};
+if(${initial || named}) Date.now=()=>fs.existsSync(boundary) ? ${p3Deadline} : ${p3Deadline - 10000};
+if(runner){
+ fs.appendFileSync(${JSON.stringify(join(directory, "runner-starts"))},"1");
+ if(${initial || named} && Object.hasOwn(JSON.parse(fs.readFileSync(process.argv[2])), "relayKeyFile")) process.exit(81);
+ if(${swappedRunner}){
+  const job=JSON.parse(fs.readFileSync(process.argv[2]));
+  fs.writeFileSync(process.argv[2],JSON.stringify({...job,configurationRevision:"different"}));
+ }
+ if(${swappedIntent || interruptedIntent}){
+  const write=fs.promises.writeFile;
+  fs.promises.writeFile=async(file,bytes,...args)=>{
+   await write(file,bytes,...args);
+   if(!file.endsWith("/submit-intent.json"))return;
+   if(${interruptedIntent})process.kill(process.pid,"SIGTERM");
+   else{
+    const intent=JSON.parse(bytes);
+    intent.initialMeasurement.measureId=randomUUID();
+    fs.writeFileSync(file,JSON.stringify(intent)+"\\n");
+   }
+  };
+  (await import("node:module")).syncBuiltinESMExports();
+ }
 }
-if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner.mts")){
+if(${afterSubmit || reentry || ordinaryResume || namedCheckpoint} && runner){
  const job=JSON.parse(fs.readFileSync(process.argv[2]));
  const executionId="template-validation-"+randomUUID();
  const frozen={
@@ -2979,15 +3113,35 @@ if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner
  };
  const original={sourceCommit:job.sourceCommit,imageDigest:job.imageDigest,frozen,authorizationRecordId:randomUUID(),submittedAt:Date.now()};
  const accepted={schemaVersion:4,hostSessionRef:"fixture-host-ref",operationId:executionId,result:{outcome:"accepted",status:"running"}};
- fs.writeFileSync(job.outputDirectory+"/submit-intent.json",JSON.stringify(original),{mode:0o600,flag:"wx"});
- fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted}),{mode:0o600,flag:"wx"});
+ if(${scenario === "ready-terminal-p3-completed"}) accepted.result.status="completed";
+ if(${scenario === "ready-terminal-p3-wrong-session"}) accepted.hostSessionRef="other-host";
+ if(${scenario === "ready-terminal-p3-wrong-operation"}) accepted.operationId="another-operation";
+ if(${ordinaryResume || namedCheckpoint}){
+  fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted})+"\\n",{mode:0o600,flag:"wx"});
+ }else{
+ const {runtimeRequestDigestV4}=await import(${JSON.stringify(new URL("../packages/contracts/src/runtime/index.ts", import.meta.url).href)});
+ const hash=value=>createHash("sha256").update(value).digest("hex");
+ const requestDigest=await runtimeRequestDigestV4({
+  schemaVersion:4,...frozen,
+  input:{text:"Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.",attachments:[]},
+  selection:{schemaVersion:1,modelOptionId:job.modelOptionId,reasoningLevel:job.reasoningLevel},
+  grant:{schemaVersion:4,format:"runtime-execution-jws",token:"unsigned.unsigned.unsigned"},
+ });
+ const intent=JSON.stringify({...original,configurationRevision:job.configurationRevision,namespace:job.namespace,
+  podUid:job.initialPodUid,grantId:randomUUID(),requestDigest,initialRelay:${wrongAttempt}?{...job.initialRelay,attempt:"2"}:job.initialRelay,
+  initialMeasurement:job.initialMeasurement,templateId:job.templateId,containerSha256:hash(job.initialContainerId),
+  networkPolicyUidSha256:job.networkPolicyUidSha256,networkPolicySpecSha256:job.networkPolicySpecSha256})+"\\n";
+ const checkpoint=${scenario === "ready-terminal-p3-malformed"} ? "{" : JSON.stringify({...original,accepted,intentSha256:hash(intent)})+"\\n";
+ if(!${checkpointOnly}) fs.writeFileSync(job.outputDirectory+"/submit-intent.json",intent,{mode:0o600,flag:"wx"});
+ if(!${reentry}) fs.writeFileSync(job.outputDirectory+"/in-flight.json",checkpoint,{mode:0o600,flag:"wx"});
+ fs.writeFileSync(${JSON.stringify(join(directory, "original-digests"))},JSON.stringify([hash(intent),hash(checkpoint)]));
  const originalRead=fs.promises.readFile;
  fs.promises.readFile=async(file,...args)=>{
-  const result=await originalRead(file,...args);
-  if(file===job.outputDirectory+"/in-flight.json")fs.writeFileSync(${JSON.stringify(boundary)},"received");
-  return result;
+  if(file===job.outputDirectory+"/in-flight.json")fs.writeFileSync(${JSON.stringify(boundary)},"read");
+  return originalRead(file,...args);
  };
  (await import("node:module")).syncBuiltinESMExports();
+ }
 }
 `,
 			);
@@ -3038,31 +3192,140 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 }
 `,
 			);
-		const result = await promisify(execFile)(
-			process.execPath,
-			[script, file, ...(diagnostic ? ["--preview-diagnostics"] : [])],
-			{
-				encoding: "utf8",
-				timeout: 20_000,
-				env: {
-					...process.env,
-					PATH: `${bin}:${process.env.PATH}`,
-					...(port === undefined
-						? {}
-						: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
-					...(initial && {
-						...p3Run,
-						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
+		let result;
+		let writerLog;
+		let batchKey;
+		if (preview) {
+			t.mock.method(Date, "now", () => p3Deadline - 10000);
+			let stage;
+			const logFile = join(directory, "preview.log");
+			const handle = await open(logFile, "wx", 0o600);
+			try {
+				await assert.rejects(
+					measurePreviewTemplatePreflight({
+						...preview,
+						log: handle.fd,
+						assertMaterialsCurrent() {
+							assert.equal(stage, undefined);
+							const stages = readdirSync(directory).filter((name) =>
+								name.startsWith("preview-template-preflight-"),
+							);
+							assert.equal(stages.length, 1);
+							stage = join(directory, stages[0]);
+							const signer = join(stage, "grant.pem");
+							batchKey = createHash("sha256")
+								.update(
+									createPublicKey(readFileSync(signer)).export({
+										type: "spki",
+										format: "pem",
+									}),
+								)
+								.digest("hex");
+							if (wrongSigner)
+								writeFileSync(
+									signer,
+									generateKeyPairSync("ed25519").privateKey.export({
+										type: "pkcs8",
+										format: "pem",
+									}),
+								);
+						},
+						env: {
+							...p3Run,
+							GITHUB_WORKSPACE: repositoryRoot,
+							AGENT_INFRA_SOURCE_WORKTREE: p3AppSource,
+							PATH: `${bin}:${process.env.PATH}`,
+							AGENT_INFRA_PREFLIGHT_PORT: String(port),
+							NODE_OPTIONS: `--import=${preload}`,
+						},
 					}),
-					...(controlledRunner || exhaustBudget || initial
-						? { NODE_OPTIONS: `--import=${preload}` }
-						: {}),
+					nonFixed
+						? /PREVIEW_INITIAL_NETWORK_INVALID/
+						: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+				);
+			} finally {
+				await handle.close();
+			}
+			writerLog = await readFile(logFile, "utf8");
+			if (nonFixed) {
+				assert.equal(stage, undefined);
+				assert.equal(writerLog, "");
+				assert(
+					!readdirSync(directory).some((name) =>
+						name.startsWith("preview-template-preflight-"),
+					),
+				);
+				for (const path of [
+					join(directory, "measurement-starts"),
+					join(directory, "runner-starts"),
+					log,
+				])
+					await assert.rejects(stat(path), { code: "ENOENT" });
+				return;
+			}
+			const files = await readdir(stage);
+			assert.deepEqual(
+				files.filter((file) => file.endsWith(".job.json")).sort(),
+				[
+					"claude.job.json",
+					"codex.job.json",
+					"opencode.job.json",
+					"pi.job.json",
+				],
+			);
+			assert.deepEqual(
+				files.filter((file) => /-r\d+\.json$/.test(file)),
+				["codex-r1.json"],
+			);
+			for (const name of ["grant.pem", "service-token"])
+				await assert.rejects(stat(join(stage, name)), { code: "ENOENT" });
+			const measurementStarts = join(directory, "measurement-starts");
+			assert.equal(await readFile(measurementStarts, "utf8"), "1");
+			assert.equal(writerLog.match(/model preflight /g)?.length, 1);
+			const run = JSON.parse(
+				await readFile(join(stage, "codex-r1.json"), "utf8"),
+			);
+			assert.equal(run.templateId, "codex");
+			assert.equal(run.transport, nativeInitial ? undefined : "paseo-sdk-pod");
+			assert.equal(run.codexSessionExecutor, undefined);
+			assert.equal(run.imagePullSecret, "fixture-pull");
+			assert.equal(run.sourceCommit, job.sourceCommit);
+			output = run.outputDirectory;
+			const starts = join(directory, "runner-starts");
+			if (wrongSigner || wrongReadyKey)
+				await assert.rejects(stat(starts), { code: "ENOENT" });
+			else assert.equal(await readFile(starts, "utf8"), "1");
+			assert.doesNotMatch(
+				writerLog,
+				/fixture-secret|synthetic-relay|192\.0\.2|relay\.example|passed|attempt 2/,
+			);
+			assert.match(
+				writerLog,
+				/^model preflight codex attempt 1 run=421\/1 measure=[a-f0-9-]{36}\n/,
+			);
+		} else {
+			result = await promisify(execFile)(
+				process.execPath,
+				[script, file, ...(diagnostic ? ["--preview-diagnostics"] : [])],
+				{
+					encoding: "utf8",
+					timeout: 20_000,
+					env: {
+						...process.env,
+						PATH: `${bin}:${process.env.PATH}`,
+						...(port === undefined
+							? {}
+							: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
+						...(named || ordinaryResume || controlledRunner || exhaustBudget
+							? { NODE_OPTIONS: `--import=${preload}` }
+							: {}),
+					},
 				},
-			},
-		).catch((error) => error);
-		assert.equal(result.code, 1);
-		if (exhaustBudget) await stat(join(directory, "budget-exhausted"));
-		assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
+			).catch((error) => error);
+			assert.equal(result.code, 1);
+			if (exhaustBudget) await stat(join(directory, "budget-exhausted"));
+			assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
+		}
 		if (occupied) {
 			assert.equal(
 				foreignRequests,
@@ -3076,9 +3339,9 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			await health.body.cancel();
 		}
 		if (diagnostic) {
-			assert.equal(result.stdout, "");
+			if (!initial) assert.equal(result.stdout, "");
 			assert.equal(
-				result.stderr,
+				initial ? writerLog.split("\n").slice(-2).join("\n") : result.stderr,
 				`TEMPLATE_PREFLIGHT_FAILED stage=${diagnostic[0]} code=${diagnostic[1]}\n`,
 			);
 			await assert.rejects(
@@ -3113,6 +3376,19 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
+		if (wrongSigner) {
+			assert.equal(
+				writerLog.split("\n")[1],
+				"initial-model-egress unavailable",
+			);
+			assert.equal(calls.length, 2);
+			assert(
+				calls.every(
+					(args) => args.includes("get") && args.includes("namespace"),
+				),
+			);
+			return;
+		}
 		if (nativeDiagnostic) {
 			if (ambiguous) {
 				assert.deepEqual(
@@ -3159,7 +3435,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.map((args) =>
 				args.slice(args.indexOf("delete") + 1, args.indexOf("delete") + 3),
 			);
-		if (sdk) {
+		if (managed) {
 			assert.deepEqual(
 				deleted,
 				[
@@ -3187,6 +3463,13 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 		if (scenario.startsWith("ready-")) {
 			const ordered = calls.flatMap((args) => {
 				if (args.includes("exec")) {
+					if (
+						namedStdio &&
+						args.some((arg) => arg.includes("verifyPaseoP3StdioRelay"))
+					) {
+						assert(args.includes(pod.spec.containers[1].name));
+						return ["stdio"];
+					}
 					assert(args.includes("runtime") && args.includes(pod.metadata.name));
 					return ["hash"];
 				}
@@ -3199,57 +3482,152 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				return [];
 			});
 			if (initial) {
-				await stat(join(output, "submit-intent.json"));
-				const posts = calls
-					.filter(([method]) => method === "POST")
-					.map(([, route]) => route);
-				assert.deepEqual(
-					posts,
-					afterSubmit
-						? [
-								"/internal/runtime/v3/authorizations/renew",
-								"/internal/runtime/v4/events/read",
-							]
-						: [],
+				const intent = join(output, "submit-intent.json");
+				const checkpoint = join(output, "in-flight.json");
+				assert.equal(pod.spec.containers[0].command, undefined);
+				assert.equal(pod.spec.containers[0].args, undefined);
+				assert(
+					!calls
+						.flat()
+						.some((arg) => arg.startsWith("--from-file=model-credential=")),
 				);
-				if (afterSubmit) await stat(join(directory, "received"));
-				if (scenario === "ready-terminal-p3-completed") {
-					assert.deepEqual(
-						calls
-							.filter((args) => args.includes("preview-binding"))
-							.map((args) => args.at(-3)),
-						["model-facts", "count"],
+				const stoppedEarly = wrongReadyKey || wrongContainer || swappedRunner;
+				assert.deepEqual(
+					calls.filter(([method]) => method === "POST"),
+					[],
+				);
+				assert(!calls.some((args) => args.includes("preview-binding")));
+				assert.equal(
+					ordered.filter((op) => op === "forward").length,
+					stoppedEarly || afterSubmit ? 0 : 1,
+				);
+				if (stoppedEarly || afterSubmit) assert(!ordered.includes("GET"));
+				if (forwardLost)
+					assert.deepEqual(ordered.slice(-3), ["forward", "GET", "GET"]);
+				if (stoppedEarly || checkpointOnly || forwardLost)
+					await assert.rejects(stat(intent), { code: "ENOENT" });
+				else await stat(intent);
+				if (!afterSubmit)
+					await assert.rejects(stat(checkpoint), { code: "ENOENT" });
+				if (afterSubmit || reentry) {
+					// The original operation stays private and byte-identical. A checkpoint
+					// alone must not be consumed, even when it claims success.
+					const [originalIntent, originalCheckpoint] = JSON.parse(
+						await readFile(join(directory, "original-digests"), "utf8"),
 					);
+					const digest = async (file) =>
+						createHash("sha256")
+							.update(await readFile(file))
+							.digest("hex");
+					if (!checkpointOnly)
+						assert.equal(await digest(intent), originalIntent);
+					if (!reentry)
+						assert.equal(await digest(checkpoint), originalCheckpoint);
+					await assert.rejects(stat(join(directory, "received")), {
+						code: "ENOENT",
+					});
 				}
+				await assert.rejects(
+					stat(join(output, "initial-model-egress.receipt.json")),
+					{ code: "ENOENT" },
+				);
 				assert.equal(
 					calls.filter((args) =>
 						args.includes("--input-type=module-typescript"),
 					).length,
-					egress ? 1 : 0,
+					0,
 				);
-				if (egress) {
-					const bytes = await readFile(
-						join(output, "initial-model-egress.receipt.json"),
-						"utf8",
-					);
-					assert.doesNotMatch(
-						bytes,
-						/relay\.example|192\.0\.2|2001:db8|fixture-namespace|fixture-pod-uid/,
-					);
-					const receipt = JSON.parse(bytes);
-					// The parent reads after the child clock and resource cleanup.
-					t.mock.method(Date, "now", () => p3Deadline + 1);
+				const line = writerLog.split("\n")[1];
+				if (
+					stoppedEarly ||
+					wrongAttempt ||
+					checkpointOnly ||
+					swappedIntent ||
+					forwardLost
+				) {
+					assert.equal(line, "initial-model-egress unavailable");
+				} else {
+					const record = JSON.parse(line.slice("initial-model-egress ".length));
+					assert.equal(record.submitted, "unknown");
+					assert.equal(record.scope.runId, p3Run.GITHUB_RUN_ID);
+					assert.equal(record.scope.attempt, "1");
 					assert.equal(
-						initialEgressLog(job, job.initialRelay, output),
-						`initial-model-egress ${bytes}`,
+						record.scope.measureId,
+						writerLog.split("\n")[0].split("measure=")[1],
 					);
-					assert.equal(receipt.scope.runId, p3Run.GITHUB_RUN_ID);
-					assert.equal(receipt.scope.attempt, "1");
-					if (cname) assert.equal(receipt.observation, undefined);
-					else assert.equal(receipt.observation.peers.length, 3);
-					assert.equal(receipt.modelConnection, "unproven");
-					assert.equal(receipt.submitted, false);
+					assert.equal(record.scope.grantPublicKeySha256, batchKey);
+					assert.equal(
+						record.scope.intentSha256,
+						createHash("sha256")
+							.update(await readFile(intent))
+							.digest("hex"),
+					);
 				}
+				if (egress) {
+					const original = JSON.parse(await readFile(intent, "utf8"));
+					assert.equal(
+						original.frozen.executionId,
+						original.frozen.operation.id,
+					);
+					assert.equal(original.frozen.keyBinding.purpose, "agent-default");
+					assert.equal(original.frozen.executionSource, "eval");
+					assert.equal(original.frozen.principal.kind, "application");
+					assert.equal(
+						original.frozen.channelId,
+						"isolated-template-validation",
+					);
+					assert.equal(
+						original.frozen.keyBinding.subjectId,
+						original.frozen.agentId,
+					);
+					assert.match(original.requestDigest, /^[a-f0-9]{64}$/);
+					assert.equal(
+						calls.filter(
+							(args) => args.includes("get") && args.includes("networkpolicy"),
+						).length,
+						2,
+					);
+				}
+			} else if (named) {
+				for (const path of ["runner-starts", "measurement-starts"])
+					assert.equal(await readFile(join(directory, path), "utf8"), "1");
+				assert.equal(
+					ordered.filter((op) => op === "forward").length,
+					namedCheckpoint ? 0 : 1,
+				);
+				assert.equal(
+					ordered.filter((op) => op === "stdio").length,
+					namedStdio && !namedCheckpoint ? 1 : 0,
+				);
+				assert.equal(ordered.filter((op) => op === "POST").length, 0);
+				if (namedCheckpoint) assert(!ordered.includes("GET"));
+				if (forwardLost || namedCheckpoint)
+					await assert.rejects(stat(join(output, "submit-intent.json")), {
+						code: "ENOENT",
+					});
+				else {
+					const intent = JSON.parse(
+						await readFile(join(output, "submit-intent.json")),
+					);
+					assert.equal(intent.frozen.executionId, intent.frozen.operation.id);
+					assert.equal(intent.frozen.executionSource, "eval");
+				}
+				if (namedCheckpoint) await stat(join(output, "in-flight.json"));
+				else
+					await assert.rejects(stat(join(output, "in-flight.json")), {
+						code: "ENOENT",
+					});
+			} else if (ordinaryResume) {
+				assert.deepEqual(
+					calls.filter(([method]) => method === "POST"),
+					[
+						["POST", "/internal/runtime/v3/authorizations/renew"],
+						["POST", "/internal/runtime/v4/events/read"],
+					],
+				);
+				await assert.rejects(stat(join(output, "submit-intent.json")), {
+					code: "ENOENT",
+				});
 			} else if (scenario === "ready-continues") {
 				assert.deepEqual(ordered.slice(0, 8), [
 					"hash",
@@ -3292,6 +3670,13 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				assert.deepEqual(ordered, ["hash", "hash"]);
 			} else {
 				assert.deepEqual(ordered, ["hash", "hash", "forward"]);
+			}
+			if (wrongReadyKey) {
+				assert.deepEqual(ordered, []);
+				await assert.rejects(stat(join(output, "pod-startup.receipt.json")), {
+					code: "ENOENT",
+				});
+				return;
 			}
 			const startup = JSON.parse(
 				await readFile(join(output, "pod-startup.receipt.json"), "utf8"),
@@ -3440,6 +3825,77 @@ const executorJob = {
 		],
 	},
 };
+
+for (const transport of [undefined, "paseo-sdk-pod"]) {
+	test(`p3 writer key matches four real preflight renders with ${transport ?? "native"} jobs`, () => {
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const other = generateKeyPairSync("ed25519");
+		const ids = new Set();
+		for (const templateId of ["claude", "codex", "opencode", "pi"]) {
+			const { initialRelay: _relay, ...target } = initialTarget();
+			const job = {
+				...baseJob,
+				...target,
+				templateId,
+				driver: templateId === "opencode" ? "acp" : templateId,
+				protocol:
+					templateId === "codex" ? "openai-responses-v1" : baseJob.protocol,
+				transport,
+				resourceProfileRef: "fixture-profile",
+				storageSize: "20Gi",
+				storageClassName: "test-essd",
+				...(templateId === "codex" && {
+					codexSessionExecutor: executorJob.codexSessionExecutor,
+					imageReference: executorJob.imageReference,
+					placement: executorJob.placement,
+				}),
+			};
+			const measurement = initialMeasurement(publicKey);
+			ids.add(measurement.measureId);
+			const render = (key) =>
+				renderTemplatePreflightPod({
+					job,
+					owner: "initial-render",
+					publicKey: key.export({ type: "spki", format: "pem" }),
+					serviceToken: "synthetic-test-service-token",
+					modelConfig: "{}",
+				}).pod;
+			const pod = render(publicKey);
+			checkInitialSigner(measurement, privateKey);
+			checkInitialGrant(measurement, pod);
+			checkInitialGrant(measurement, structuredClone(pod));
+			const drift = /PREFLIGHT_NETWORK_DRIFT/;
+			assert.throws(
+				() => checkInitialSigner(measurement, other.privateKey),
+				drift,
+			);
+			// A matching App render and Pod can both carry the wrong batch key.
+			assert.throws(
+				() => checkInitialGrant(measurement, render(other.publicKey)),
+				drift,
+			);
+			for (const field of [
+				"GRANT_ISSUER",
+				"GRANT_KEY_ID",
+				"GRANT_PUBLIC_KEY",
+				"WORKER_ID",
+			]) {
+				const moved = structuredClone(pod);
+				const env = moved.spec.containers[0].env;
+				const name = "AGENT_INFRA_RUNTIME_" + field;
+				const original = env.find((item) => item.name === name);
+				env.push({ ...original });
+				assert.throws(() => checkInitialGrant(measurement, moved), drift);
+				env.splice(env.indexOf(original), 1);
+				env.at(-1).valueFrom = { secretKeyRef: { name: "unverified" } };
+				assert.throws(() => checkInitialGrant(measurement, moved), drift);
+				env.pop();
+				assert.throws(() => checkInitialGrant(measurement, moved), drift);
+			}
+		}
+		assert.equal(ids.size, 4);
+	});
+}
 
 test("Codex SDK preflight retains global Native policy without creating a Native executor", () => {
 	const fixture = executorFixture({
@@ -4580,7 +5036,7 @@ for (const scenario of [
 		const grant = join(directory, "grant.pem");
 		const token = join(directory, "token");
 		const relayKey = join(directory, "relay-key");
-		const { privateKey } = generateKeyPairSync("ed25519");
+		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 		await writeFile(
 			grant,
 			privateKey.export({ type: "pkcs8", format: "pem" }),
@@ -4663,34 +5119,45 @@ require("node:module").syncBuiltinESMExports();
 			);
 			nodeArgs.push("--require", fault);
 		}
-		const result = spawnSync(
-			process.execPath,
-			[
-				...nodeArgs,
-				script,
-				file,
-				...(initial ? ["--preview-diagnostics"] : []),
-			],
-			{
-				encoding: "utf8",
-				timeout: 15000,
-				env: {
-					...process.env,
-					...(initial && {
+		const result = initial
+			? await runInitialMeasurement(
+					repositoryRoot,
+					file,
+					await readFile(file),
+					initialMeasurement(publicKey),
+					{
+						...process.env,
 						...p3Run,
 						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
-					}),
-					TMPDIR: directory,
-					PATH: `${bin}:${process.env.PATH}`,
-				},
-			},
-		);
+						NODE_OPTIONS: `--require=${nodeArgs[1]}`,
+						TMPDIR: directory,
+						PATH: `${bin}:${process.env.PATH}`,
+					},
+				)
+			: spawnSync(process.execPath, [...nodeArgs, script, file], {
+					encoding: "utf8",
+					timeout: 15000,
+					env: {
+						...process.env,
+						TMPDIR: directory,
+						PATH: `${bin}:${process.env.PATH}`,
+					},
+				});
 		assert.equal(result.status, 1);
 		if (initial) {
 			const calls = (await readFile(log, "utf8"))
 				.trim()
 				.split("\n")
 				.map(JSON.parse);
+			assert(
+				!calls
+					.flat()
+					.some(
+						(arg) =>
+							typeof arg === "string" &&
+							arg.startsWith("--from-file=model-credential="),
+					),
+			);
 			assert.deepEqual(Object.keys(JSON.parse(await readFile(state, "utf8"))), [
 				"Secret",
 			]);
@@ -4734,6 +5201,15 @@ require("node:module").syncBuiltinESMExports();
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
+		assert(
+			calls
+				.flat()
+				.some(
+					(arg) =>
+						typeof arg === "string" &&
+						arg.startsWith("--from-file=model-credential="),
+				),
+		);
 		assert.equal(
 			calls.filter(
 				(args) =>

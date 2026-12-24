@@ -19,6 +19,7 @@ import { previewClusterInventory } from "./preview-cluster-objects.ts";
 import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
 import { p3Application } from "./preview-p3-sequence.ts";
+import { privateBytesSync } from "./private-input.ts";
 import type { InitialWindow } from "./preview-initial-evidence.ts";
 import { verifyInitialCandidate } from "./preview-initial-network.ts";
 import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
@@ -30,7 +31,7 @@ import { previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewSlot } from "./preview-slot.ts";
 import { paseoStdioBindingFile, previewClaudePaseoBindingFromArchive, previewPaseoStdioBindingFromArchive } from "./preflight-results.ts";
 import { hostedWriter, initialSlotWriter, updateSlot } from "./preview-slot-writer.ts";
-import { measurePreviewTemplatePreflight } from "./preview-template-preflight.ts";
+import { measurePreviewTemplatePreflight, type pinOrdinaryPreflight } from "./preview-template-preflight.ts";
 import { verifyLivePreviewClaudePaseo, verifyLivePreviewPaseoStdio, verifyPreviewClaudePaseoTarget, verifyPreviewPaseoStdioTarget, verifyPreviewWorkers } from "./preview-verify.ts";
 import { publicationPlan, publicationPlanForRender, type HelmValues } from "./template-publication-deploy.ts";
 
@@ -52,6 +53,7 @@ type Input = {
 	recovery?: PreviewRecoveryTarget;
 	initialConfigurationSha256?: string;
 	initialWindow?: InitialWindow;
+	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
 };
 
 // Neither the sealed package, run/attempt nor an unexpired model window
@@ -94,7 +96,7 @@ function adoptionAssemblySha256(valuesArgs: readonly string[]) {
 	return previewCandidateSha256(JSON.stringify(recipe));
 }
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256, initialWindow }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256, initialWindow, ordinary }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, readPreviewClaudePaseoCandidate, readPreviewPaseoStdioSelection, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -112,6 +114,12 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const releaseFile = env.AGENT_INFRA_RELEASE_FILE;
 	assert(chart && workspace && releaseFile && Array.isArray(productionHosts) && productionHosts.every(host => typeof host === "string"), invalid);
 	const target = JSON.parse(readFileSync(releaseFile, "utf8"));
+	if (ordinary) {
+		assert(ordinary.stage === "ordinary" && selected === "p3" && target.source.sha === p3Application &&
+			target.source.branch === "main" && namespaceUid === ordinary.namespaceUid && !initialWindow && initialConfigurationSha256 === undefined &&
+			!browserSite && !recovery && !assertCandidateMaterialsCurrent && !expiredCandidateScopeSha256, invalid);
+		ordinary.readCurrent();
+	}
 	const mutationEnv = { ...env, AGENT_INFRA_PREVIEW_NAMESPACE_UID: namespaceUid,
 		...(browserSite ? { AGENT_INFRA_PREVIEW_BROWSER_SITE_EXPECTED: "true" } : {}) };
 	const provenance = updateSlot("values", namespace, release, mutationEnv);
@@ -121,6 +129,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		const obj = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
 		assert(obj.name === namespace && obj.uid === namespaceUid && !obj.deletionTimestamp &&
 			obj.labels?.["agent-infra.agora.io/environment"] === selected &&
+			(!ordinary || obj.labels["agent-infra.agora.io/bootstrap-id"] === ordinary.installationId) &&
 			obj.labels["agent-infra.agora.io/preview-status"] === "ready", invalid);
 	};
 	const report = (message: string) => writeFileSync(log, message + "\n");
@@ -171,7 +180,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const pending = selected !== "p1" && readPendingClaudePaseoWithdrawal(namespace, kube);
 	// The two pre-bootstrap reads admitted only the original installation.
 	// A concurrent change cannot transfer it into a different writer path.
-	assert(!initialWindow || !pending, invalid);
+	assert(!(initialWindow || ordinary) || !pending, invalid);
 	const valuesAt = (revision: number) =>
 		JSON.parse(helm(["get", "values", release, ...namespaceArgs, "--revision", String(revision), "-o", "json"]));
 	const manifestAt = (revision: number) =>
@@ -276,6 +285,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		? readPendingPreviewCandidateAdoption(namespace, namespaceUid, kube, true)
 		: undefined;
 	assert(!initialWindow || (!previousCandidate && !pendingAdoption && !withdrawalAdoption), invalid);
+	if (ordinary) assert(installed && !previousCandidate && !pendingAdoption && !withdrawalAdoption && !stdioSelection &&
+		!authorized && current.deploymentPreflightResults === ordinary.encoded, invalid);
 	const parseCandidate = async (encoded: string, stdio: boolean) => {
 		const catalog = await import("../../packages/model-catalog/dist/index.mjs");
 		const bytes = Buffer.from(encoded, "base64");
@@ -596,11 +607,14 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, pendingInstall.target.sourceSha, pendingInstall.archive);
 	} else {
 		const installedWithdrawalArchive = withdrawing?.source === target.source.sha ? verifiedWithdrawal?.archive : undefined;
+		if (selected === "p3" && target.source.sha === p3Application && !initial && !stdioSelection &&
+			!staged.values.claudePaseoCandidate && !installedWithdrawalArchive) assert(ordinary, invalid);
+		ordinary?.readCurrent();
 		if (!installedWithdrawalArchive) bootstrapPull(staged.documents, "pending");
 		assertMaterialsCurrent?.();
 		beforeWrite();
 		archive = await measurePreviewTemplatePreflight({
-			slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent,
+			slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent, ordinary,
 			...(initial && { initialDeadline: initial.deadline, initialRelay }),
 			assertCandidateCurrent: staged.values.claudePaseoCandidate || stdioSelection ? checkCandidate : undefined,
 			installedWithdrawalArchive, paseoStdioWriter,
@@ -619,6 +633,18 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	beforeWrite();
 	report("deploy render");
 	const final = await render(false);
+	// Helm consumes the archive and the generated mounts as separate files.
+	const checkOrdinaryFiles = () => {
+		if (!ordinary) return;
+		const generated = final.valuesArgs.filter((file, i, args) => args[i - 1] === "-f" && basename(file) === "values.json");
+		assert(generated.length === 1, invalid);
+		let values;
+		try { values = JSON.parse(privateBytesSync(generated[0]!).toString("utf8")); }
+		catch { throw new Error(invalid); }
+		assert(values?.postgres?.bootstrapInstallationId === ordinary.installationId &&
+			isDeepStrictEqual(values.deploymentRelease, target), invalid);
+		ordinary.beforeHelm(archive, values.configuration);
+	};
 	const manifestSha256 = createHash("sha256").update(final.manifest).digest("hex");
 	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
 	const finalGate = await gate(final, false, initial);
@@ -674,6 +700,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	} else if (!pendingInstall) {
 		assertMaterialsCurrent?.();
 		checkState();
+		ordinary?.checkDeployment();
+		checkOrdinaryFiles();
 		if (withdrawing) assert(verifiedWithdrawal?.revision === deployedPreviewRevision(slot), withdrawalError);
 		beforeWrite();
 		version = updateSlot("changing", namespace, release, withdrawalAdoption ? {
@@ -746,6 +774,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		if (withdrawal) watchExit = watchClaudePaseoSignerExit(withdrawal, slot.kubeconfig, env);
 		try {
 			beforeWrite();
+			checkOrdinaryFiles();
 			helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
 		} finally {
 			if (withdrawal && watchExit) {

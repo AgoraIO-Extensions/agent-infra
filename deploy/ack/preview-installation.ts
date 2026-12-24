@@ -7,6 +7,7 @@ import {
 	parseStatus,
 	preflightCapacityInputSha256,
 	profileKey,
+	type ResultSnapshot,
 	restore,
 	snapshotAdoptionKeys,
 	unpack,
@@ -430,6 +431,17 @@ type Preflight = {
 	work: string;
 	env: NodeJS.ProcessEnv;
 };
+
+export function checkArchiveProjection(snapshot: ResultSnapshot, configuration: Record<string, Record<string, string>>,
+	compute?: Parameters<typeof preflightCapacityInputSha256>[1]) {
+	const capacity = configuration?.worker?.["session-capacity.json"];
+	check(typeof capacity === "string" && preflightCapacityInputSha256(Buffer.from(capacity, "base64"), compute) === snapshot.capacity &&
+		[profileKey, ...snapshotAdoptionKeys(snapshot)].every(key => {
+			const [role, name] = key.split("/");
+			return configuration[role!]?.[name!] === snapshot.files[key];
+		}), "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+}
+
 export function activeArchive(slot: Slot) {
 	const { namespace } = loadPreviewLane(slot);
 	const [row] = revisions(slot);
@@ -457,24 +469,22 @@ export function activeArchive(slot: Slot) {
 	if (values?.deploymentPreflightResults === undefined) return undefined;
 	const snapshots = unpack(values.deploymentPreflightResults);
 	const snapshot = snapshots[0];
-	const capacity = values.configuration?.worker?.["session-capacity.json"];
 	const agent = values.agentWorkloadScheduling?.enabled === true && values.agentWorkloadScheduling.compute === "acs" ? "acs" : "eci";
 	const session = values.sessionRuntimeScheduling?.enabled === true && values.sessionRuntimeScheduling.compute === "acs" ? "acs" : "eci";
 	check(
 		snapshots.length === 1 &&
 			snapshot &&
-			typeof capacity === "string" &&
+			typeof values.deploymentPreflightResults === "string" &&
 			matchesInstalledPreviewSlot(values.previewSlot?.slot, selection(slot)) &&
 			values.previewSlot?.sourceSha === snapshot.source &&
-			Boolean(snapshot.codexOnly) === (agent === "acs" || session === "acs") &&
-			preflightCapacityInputSha256(Buffer.from(capacity, "base64"), { agent, session }) === snapshot.capacity &&
-			[profileKey, ...snapshotAdoptionKeys(snapshot)].every((key) => {
-				const [role, name] = key.split("/");
-				return values.configuration?.[role!]?.[name!] === snapshot.files[key];
-			}),
+			Boolean(snapshot.codexOnly) === (agent === "acs" || session === "acs"),
 		"PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH",
 	);
-	return { revision, snapshot, encoded: values.deploymentPreflightResults };
+	checkArchiveProjection(snapshot, values.configuration, { agent, session });
+	return {
+		revision, snapshot, encoded: values.deploymentPreflightResults,
+		origin: values.previewSlot, installationId: values.postgres?.bootstrapInstallationId,
+	};
 }
 
 export function preparePreviewPreflight({

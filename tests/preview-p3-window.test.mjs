@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
 	closeSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -11,6 +14,7 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { openPreviewLog } from "../deploy/ack/preview-deploy.ts";
 import {
@@ -48,7 +52,7 @@ test("the initial window and its relay approval must arrive together before star
 });
 
 function setup(t) {
-	t.mock.timers.enable({ apis: ["Date"], now: end - 1 });
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: end - 1 });
 	const root = mkdtempSync(join(tmpdir(), "p3-window-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	return root;
@@ -178,84 +182,200 @@ for (const mode of [
 	"intent",
 	"forward-interrupted",
 	"after-clean-failure",
+	"missing-job",
+	"missing-original",
+	"duplicate-job",
+	"another-directory",
+	"wrong-first",
+	"non-fixed-app",
+	"other-slot",
+	"other-run",
+	"other-attempt",
+	"missing-batch",
+	"missing-log",
+	"missing-material-check",
+	"reordered-jobs",
+	"later-job-swapped",
+	"job-changed",
+	"repeat",
+	"unsigned-exit",
+	"extra-message",
+	"lost-pipe",
+	"reentry",
 ]) {
-	test("initial preflight starts no new operation on " + mode, (t) => {
+	test("initial preflight starts no new operation on " + mode, async (t) => {
 		const root = setup(t);
 		const path = join(root, "preview.log");
 		const log = openPreviewLog(path);
 		t.after(() => closeSync(log));
 		writeFileSync(log, "prior step\n");
 		const { initialRelay, ...target } = initialTarget(end);
-		const prepared = ["codex", "pi"].map((id) => {
-			const file = join(root, id + ".json");
-			writeFileSync(
-				file,
-				JSON.stringify({
-					...job,
-					...target,
-					templateId: id,
-					outputDirectory: join(root, id),
-				}),
-			);
+		const { publicKey } = generateKeyPairSync("ed25519");
+		const jobs = new Map();
+		const prepared = ["codex", "claude", "opencode", "pi"].map((id) => {
+			const directory =
+				mode === "another-directory" && id === "claude"
+					? join(root, "another")
+					: root;
+			if (directory !== root) mkdirSync(directory);
+			const file = join(directory, id + ".job.json");
+			const item = {
+				...job,
+				...target,
+				templateId: id,
+				outputDirectory: join(directory, id),
+				...(mode === "non-fixed-app" && { sourceCommit: "d".repeat(40) }),
+				...(mode === "other-slot" && { namespace: "agent-infra-preview-p2" }),
+			};
+			jobs.set(id, structuredClone(item));
+			if (mode === "wrong-first" && id === "codex")
+				item.grantPrivateKeyFile = "other-batch";
+			if (mode === "later-job-swapped" && id === "claude")
+				item.configurationRevision = "swapped";
+			writeFileSync(file, JSON.stringify(item, null, 2) + "\n", {
+				mode: 0o600,
+			});
 			return file;
 		});
+		if (mode === "reordered-jobs") prepared.reverse();
+		if (mode === "missing-job") prepared.pop();
+		if (mode === "missing-original") jobs.delete("claude");
+		if (mode === "duplicate-job") prepared[2] = prepared[1];
+		if (mode === "other-run") initialRelay.runId = "422";
+		if (mode === "other-attempt") initialRelay.attempt = "2";
 		let started = 0;
-		t.mock.method(child, "spawnSync", (_cmd, _args, options) => {
-			assert.equal(options.timeout, 20 * 60_000);
+		let stopped = false;
+		let received;
+		t.mock.method(child, "fork", (_cmd, [run], options) => {
+			assert.match(readFileSync(path, "utf8"), /attempt 1 run=421\/1 measure=/);
 			assert.equal(options.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL, String(end));
+			assert.equal(options.env.GH_TOKEN, undefined);
+			assert.equal(options.env.GITHUB_TOKEN, undefined);
+			assert.equal(options.stdio.at(-1), "ipc");
+			assert.equal(JSON.parse(readFileSync(run)).templateId, "codex");
 			started++;
-			if (mode === "timeout")
-				return { status: null, error: { code: "ETIMEDOUT" } };
-			if (mode === "unknown")
-				return { status: 1, stderr: "unrecognized response" };
-			if (mode === "unknown-submit")
-				return {
-					status: 1,
-					stderr:
-						"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n",
-				};
-			if (mode === "intent") {
-				const output = join(root, "codex-r1");
-				mkdirSync(output);
-				writeFileSync(join(output, "submit-intent.json"), "{}");
-			} else if (mode !== "forward-interrupted") t.mock.timers.tick(1);
-			if (mode === "next-template") return { status: 0 };
-			return {
-				status: 1,
-				stderr:
-					"TEMPLATE_PREFLIGHT_FAILED stage=port-forward code=PORT_FORWARD_FAILED\n",
+			const worker = new EventEmitter();
+			worker.connected = true;
+			worker.stderr = new PassThrough();
+			worker.kill = () => {
+				stopped = true;
+				worker.emit("close", null, "SIGTERM");
 			};
+			const digest = createHash("sha256")
+				.update(readFileSync(run))
+				.digest("hex");
+			worker.send = (measurement, sent) => {
+				assert.equal(received, undefined);
+				received = measurement;
+				if (mode === "lost-pipe") return sent(new Error("lost"));
+				sent(null);
+				if (mode === "timeout") return t.mock.timers.tick(20 * 60_000);
+				if (mode === "repeat") return worker.emit("message", digest);
+				if (mode === "extra-message")
+					return worker.emit("message", { measureId: measurement.measureId });
+				if (mode === "intent") {
+					const output = join(root, "codex-r1");
+					mkdirSync(output);
+					writeFileSync(join(output, "submit-intent.json"), "{}");
+				} else if (!["forward-interrupted", "reentry"].includes(mode))
+					t.mock.timers.tick(1);
+				if (mode === "next-template") return worker.emit("close", 0, null);
+				worker.stderr.write(
+					mode === "unknown"
+						? "unrecognized response"
+						: mode === "unknown-submit"
+							? "TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n"
+							: "TEMPLATE_PREFLIGHT_FAILED stage=port-forward code=PORT_FORWARD_FAILED\n",
+				);
+				worker.emit("close", 1, null);
+			};
+			queueMicrotask(() => {
+				if (mode === "unsigned-exit") worker.emit("close", 0, null);
+				else
+					worker.emit("message", mode === "job-changed" ? "different" : digest);
+			});
+			return worker;
 		});
 		syncBuiltinESMExports();
 		t.after(() => {
 			t.mock.restoreAll();
 			syncBuiltinESMExports();
 		});
-		assert.throws(
-			() =>
-				measurePreparedPreviewJobs({
-					prepared,
-					log,
-					stage: join(root, "stage"),
-					workspace: root,
-					env: p3Run,
-					initialRelay,
-					attempts: 2,
-					check() {},
-					assertMaterialsCurrent() {
-						if (mode === "before-spawn") t.mock.timers.tick(1);
-					},
-					initialDeadline: end,
-				}),
-			["before-spawn", "next-template"].includes(mode)
+		const measure = async () =>
+			measurePreparedPreviewJobs({
+				prepared,
+				log: mode === "missing-log" ? undefined : log,
+				stage: join(root, "stage"),
+				workspace: root,
+				env: {
+					...p3Run,
+					GH_TOKEN: "writer-only",
+					GITHUB_TOKEN: "writer-only",
+				},
+				initialRelay,
+				initialBatch:
+					mode === "missing-batch" ? undefined : { publicKey, jobs },
+				attempts: 2,
+				check() {},
+				assertMaterialsCurrent:
+					mode === "missing-material-check"
+						? undefined
+						: () => {
+								if (mode === "before-spawn") t.mock.timers.tick(1);
+							},
+				initialDeadline: end,
+			});
+		const invalidWindow = [
+			"before-spawn",
+			"non-fixed-app",
+			"other-slot",
+		].includes(mode);
+		const invalidRun = ["other-run", "other-attempt"].includes(mode);
+		await assert.rejects(
+			measure,
+			invalidWindow
 				? /PREVIEW_INITIAL_NETWORK_INVALID/
-				: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+				: invalidRun
+					? /PREFLIGHT_NETWORK_DRIFT/
+					: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
 		);
-		assert.equal(started, mode === "before-spawn" ? 0 : 1);
+		if (mode === "reentry") await assert.rejects(measure, { code: "EEXIST" });
+		const stoppedBeforeStart =
+			invalidWindow ||
+			invalidRun ||
+			[
+				"wrong-first",
+				"later-job-swapped",
+				"missing-batch",
+				"missing-original",
+				"missing-job",
+				"missing-log",
+				"missing-material-check",
+				"reordered-jobs",
+				"duplicate-job",
+				"another-directory",
+			].includes(mode);
+		assert.equal(started, stoppedBeforeStart ? 0 : 1);
+		if (["job-changed", "unsigned-exit"].includes(mode))
+			assert.equal(received, undefined);
+		const record = readFileSync(path, "utf8");
+		assert.doesNotMatch(record, /passed|writer-only|unrecognized response/);
+		if (stoppedBeforeStart) {
+			assert.equal(record, "prior step\n");
+			assert(!existsSync(join(root, "stage", "codex-r1.json")));
+		} else {
+			assert.equal(record.match(/model preflight /g)?.length, 1);
+			assert.match(record, /initial-model-egress unavailable/);
+		}
+		if (["repeat", "extra-message", "lost-pipe", "job-changed"].includes(mode))
+			assert(stopped);
+		if (mode === "next-template")
+			assert.match(record, /TEMPLATE_PREFLIGHT_BINDING_INVALID/);
+		if (mode === "timeout") assert.match(record, /code=TIMEOUT/);
 		if (mode === "unknown-submit")
 			assert.equal(
-				readFileSync(path, "utf8"),
-				"prior step\nmodel preflight codex attempt 1 failed\n" +
+				record,
+				`prior step\nmodel preflight codex attempt 1 run=421/1 measure=${received.measureId}\n` +
 					"initial-model-egress unavailable\n" +
 					"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n",
 			);

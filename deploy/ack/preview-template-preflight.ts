@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync, type KeyObject, randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
-import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { initialPreflightWindow } from "./preview-initial-evidence.ts";
-import { checkInitialRelayBinding, initialEgressLog, type InitialRelay } from "./template-model-egress.ts";
+import { initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
+import type { P3Input } from "./preview-deployment-inputs.ts";
+import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
+import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
+import { privateBytesSync } from "./private-input.ts";
+import { checkInitialRelayBinding, previewMeasurementIntentLog, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -27,6 +32,77 @@ const save = (file: string, bytes: Buffer | string) => {
 
 type Client = (args: string[], input?: string) => string;
 type Measurement = { job: any; directory: string };
+const templates = ["codex", "claude", "opencode", "pi"] as const;
+const minValidityMs = 300_000;
+type Validity = { validatedAt: number; validUntil: number };
+const reuseLimit = (candidate: Validity) =>
+	Math.min(candidate.validUntil, candidate.validatedAt + 3_600_000) - minValidityMs;
+
+// Only the protected install -> ordinary transition can select this archive.
+// The deployment has already checked sourceRun, configuration version and the
+// live namespace. A descriptor on a later candidate is not this transition.
+export function pinOrdinaryPreflight(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv,
+	input: Extract<P3Input, { stage: "ordinary" }>, revision: number, checkDeployment: () => void) {
+	const bound = structuredClone(input);
+	const { stage, previousRun, previousAttempt, previousVersion, version, ordinary, sourceIdentity } = bound;
+	const { snapshot, run, attempt } = ordinary.previousApply;
+	assert(stage === "ordinary" && slot.id === "p3" && run === previousRun && previousAttempt === 1 && attempt === 1 &&
+		env.GITHUB_RUN_ATTEMPT === "1" && Number(env.GITHUB_RUN_ID) > run && previousVersion !== version &&
+		version === env.PREVIEW_CONFIGURATION_VERSION && snapshot.revision === revision &&
+		snapshot.applicationSha === env.PREVIEW_PRIVATE_SHA && snapshot.namespace === "agent-infra-preview-p3", p3SequenceError);
+	const capacity = join(slot.laneRoot, ".secrets/p3/config/worker/session-capacity.json");
+	function checkInput() {
+		assert(isDeepStrictEqual(input, bound) && env.PREVIEW_CONFIGURATION_VERSION === version &&
+			env.PREVIEW_PRIVATE_SHA === snapshot.applicationSha && Date.now() < p3Deadline, p3SequenceError);
+		verifyPreviewOrdinaryDiffReadback({ descriptor: ordinary, phase: "apply", source: sourceIdentity });
+	}
+	const read = () => {
+		checkInput();
+		const prior = activeArchive(slot);
+		assert(prior && prior.revision === String(revision) && !prior.snapshot.codexOnly &&
+			prior.snapshot.source === p3Application && prior.origin.branch === "main" &&
+			prior.origin.runId === String(run) && prior.origin.attempt === "1" &&
+			prior.installationId === snapshot.installationId &&
+			prior.snapshot.capacity === preflightCapacityInputSha256(privateBytesSync(capacity)) &&
+			!Object.keys(prior.snapshot.files).some(name => name.includes("paseo-stdio") || name.includes("claude-paseo")),
+		"PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+		return prior;
+	};
+	const original = read();
+	const reuseBefore = Math.min(...templates.map(id => {
+		const candidate = json(Buffer.from(original.snapshot.files["evidence/template-validation/" + id + "/candidate.json"]!, "base64"));
+		assert(candidate.templateId === id && Number.isSafeInteger(candidate.validatedAt) && candidate.validatedAt <= Date.now() &&
+			Number.isSafeInteger(candidate.validUntil), p3SequenceError);
+		return reuseLimit(candidate);
+	}));
+	function checkTime() {
+		checkInput();
+		assert(Date.now() < reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+	}
+	checkTime();
+	function verifyArchive() {
+		const current = read();
+		assert(current.encoded === original.encoded, "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+		checkTime();
+		return current;
+	}
+	return {
+		stage, namespaceUid: snapshot.namespaceUid, installationId: snapshot.installationId, encoded: original.encoded,
+		checkDeployment,
+		readCurrent() {
+			checkDeployment();
+			return verifyArchive();
+		},
+		// The status marker changes to "changing" before Helm consumes the file.
+		// The installed Helm revision and its bytes must still be the original.
+		beforeHelm(file: string, configuration: Parameters<typeof checkArchiveProjection>[1]) {
+			assert(privateBytesSync(file).equals(Buffer.from(original.encoded)), "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
+			checkArchiveProjection(original.snapshot, configuration);
+			verifyArchive();
+		},
+	};
+}
+
 type Input = {
 	slot: PreviewInstallationSlot;
 	release: Parameters<typeof previewImagePullContext>[1];
@@ -38,6 +114,7 @@ type Input = {
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
+	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
 	assertCandidateCurrent?: () => void;
 	installedWithdrawalArchive?: string;
 	paseoStdioWriter?: { runId: string; attempt: string };
@@ -83,7 +160,7 @@ function verifyPreflightCaches(namespace: string, images: string[], documents: R
 	assert(images.every(image => groups.at(-1)!.some(group => group.length === 1 && group[0] === image)), invalid);
 }
 
-export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, initialDeadline, initialRelay, sessionCompute }: {
+type Prepared = {
 	prepared: string[];
 	stage: string;
 	workspace: string;
@@ -94,37 +171,108 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
+	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object> };
+	named?: { runId: string; attempt: string; job: object; reuseBefore: number };
 	sessionCompute?: "eci" | "acs";
-}) {
+};
+
+// The protected p3 runner can record an intent but has no authority to
+// establish acceptance. Neither a local file nor a zero exit can advance the
+// batch or the Claude pair. Other slots keep their normal result handling.
+function stopUnconfirmedMeasurement(log: number, result: Awaited<ReturnType<typeof runInitialMeasurement>>): never {
+	const { status, stderr, timedOut, signal } = result;
+	const diagnostic = readPreviewPreflightFailure(status, stderr) ??
+		(status === 0 ? { stage: "terminal-evidence", code: "TEMPLATE_PREFLIGHT_BINDING_INVALID" } :
+			{ stage: "unknown", code: timedOut ? "TIMEOUT" : signal ? "ABORTED" : "CHILD_EXIT" });
+	writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
+	throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", { cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" } });
+}
+
+async function measureInitial({ prepared, stage, workspace, env, log, check, assertMaterialsCurrent }: Prepared,
+	approval: InitialRelay, batch: NonNullable<Prepared["initialBatch"]>): Promise<never> {
+	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
+	assert(log !== undefined && assertMaterialsCurrent && prepared.length === templates.length &&
+		isDeepStrictEqual([...batch.jobs.keys()], templates), failure);
+	const batchDirectory = dirname(prepared[0]!);
+	const until = String(approval.deadline);
+	// Validate all four originals before the first launch. Without a
+	// confirmed first operation there is no next authorised template.
+	const jobs = templates.map((id, index) => {
+		const file = prepared[index];
+		assert(file === join(batchDirectory, id + ".job.json"), failure);
+		const bytes = privateBytesSync(file);
+		assert(bytes.equals(encodedJson({ ...batch.jobs.get(id), outputDirectory: join(batchDirectory, id) })), failure);
+		const job = json(bytes);
+		assert(job.templateId === id, failure);
+		const window = initialPreflightWindow(job, until);
+		checkInitialRelayBinding(job, env, approval, window.deadline);
+		const directory = job.outputDirectory + "-r1";
+		assert(!lstatSync(directory, { throwIfNoEntry: false }), failure);
+		return { file, bytes, job, directory, window };
+	});
+	const { file, bytes, job, directory, window } = jobs[0]!;
+	check();
+	assertMaterialsCurrent();
+	window.check();
+	checkInitialRelayBinding(job, env, approval, window.deadline);
+	assert(privateBytesSync(file).equals(bytes) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
+	const measurement = initialMeasurement(batch.publicKey);
+	const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
+	const run = save(join(stage, job.templateId + "-r1.json"), input);
+	writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + approval.runId +
+		"/" + approval.attempt + " measure=" + measurement.measureId + "\n");
+	window.check();
+	const result = await runInitialMeasurement(workspace, run, input, measurement,
+		{ ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until });
+	writeFileSync(log, previewMeasurementIntentLog({ ...job, initialMeasurement: measurement }, approval, directory));
+	return stopUnconfirmedMeasurement(log, result);
+}
+
+export function measurePreparedPreviewJobs(input: Prepared) {
+	const { prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, initialDeadline, initialRelay, initialBatch, sessionCompute } = input;
+	if (initialDeadline !== undefined || initialRelay !== undefined || initialBatch !== undefined) {
+		assert(initialRelay && initialBatch && initialRelay.deadline === initialDeadline && attempts >= 1, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+		return measureInitial(input, initialRelay, initialBatch);
+	}
+	const { named } = input;
+	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
+	if (named) assert(prepared.length === 1 && attempts === 1 && log !== undefined && assertMaterialsCurrent, failure);
 	const measurements: Measurement[] = [];
-	assert(initialDeadline === undefined ? initialRelay === undefined : initialRelay?.deadline === initialDeadline,
-		"PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 	for (const file of prepared) {
-		const job = json(readFileSync(file));
+		const bytes = named ? privateBytesSync(file) : readFileSync(file);
+		const job = json(bytes);
+		if (named) assert(bytes.equals(encodedJson({ ...named.job, outputDirectory: join(dirname(file), job.templateId) })), failure);
 		for (let attempt = 1; attempt <= attempts; attempt++) {
 			check();
 			const directory = job.outputDirectory + "-r" + attempt;
-			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory, initialRelay }));
+			const launch = encodedJson({ ...job, outputDirectory: directory });
+			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), launch);
 			assertMaterialsCurrent?.();
-			const until = initialDeadline === undefined ? undefined : String(initialDeadline);
-			if (until !== undefined) initialPreflightWindow(job, until);
-			if (initialRelay) checkInitialRelayBinding(job, env, initialRelay, initialDeadline);
+			if (named) {
+				assert(privateBytesSync(run).equals(launch) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
+				writeFileSync(log!, "model preflight " + job.templateId + " attempt 1 run=" + named.runId + "/" + named.attempt + "\n");
+			}
+			const startedAt = Date.now();
+			if (named) assert(startedAt < named.reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
 			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run, "--preview-diagnostics"], {
-				cwd: workspace, env: { ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until }, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
+				cwd: workspace, env: { ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: undefined }, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
 			});
+			const timedOut = Boolean(result.error && "code" in result.error && result.error.code === "ETIMEDOUT");
+			if (named) {
+				writeFileSync(log!, previewMeasurementIntentLog(job, { runId: named.runId, attempt: named.attempt, startedAt }, directory));
+				stopUnconfirmedMeasurement(log!, { status: result.error ? null : result.status, signal: result.signal,
+					stderr: result.stderr?.toString() ?? "", timedOut });
+			}
 			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + (sessionCompute ? " session=" + sessionCompute : "") + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
-			if (log !== undefined && initialRelay) writeFileSync(log, initialEgressLog(job, initialRelay, directory));
 			if (result.status === 0) {
 				measurements.push({ job, directory });
 				break;
 			}
 			const stderr = result.stderr?.toString() ?? "";
 			const diagnostic = (!result.error && !result.signal ? readPreviewPreflightFailure(result.status, stderr) : undefined) ??
-				{ stage: "unknown", code: result.error?.code === "ETIMEDOUT" ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" };
+				{ stage: "unknown", code: timedOut ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" };
 			if (log !== undefined) writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
-			// Even loss of the forwarding channel may follow a Pod-side
-			// observation. Preserve the initial run and attempt for readback.
-			if (!(until === undefined && result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
+			if (!(result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
 				!result.stdout?.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
 				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", {
 					cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" },
@@ -134,7 +282,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	return measurements;
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, initialRelay, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, initialRelay, ordinary, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	assert(initialDeadline === undefined ? initialRelay === undefined : initialRelay?.deadline === initialDeadline, failure);
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
@@ -183,8 +331,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const policy = { ...capacity, ...(sessionRuntimePlacement ? { sessionRuntimePlacement } : {}) };
 	const resourceHash = workloadResourceConfigurationHashV1(policy);
 	const inputHash = preflightCapacityInputSha256(capacityBytes, compute);
-	const all = ["codex", "claude", "opencode", "pi"] as const;
-	const images = Object.fromEntries(all.map(id => [id, {
+	const images = Object.fromEntries(templates.map(id => [id, {
 		repository: prefix + "/agent-runtime-" + id, digest: digests.get("agent-runtime-" + id)!,
 	}])) as Parameters<typeof previewTemplateBindings>[0]["images"];
 	const config = chart.values.values.configuration;
@@ -198,6 +345,30 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	assert(!stdio || (stdioBase && paseoStdioWriter && assertCandidateCurrent && !compute &&
 		stdioBase.image.digest === stdio.target.imageDigest), failure);
 	const stdioRow = stdioBase && { ...stdioBase, transport: "paseo-sdk-pod" };
+	const fixedP3 = selected === "p3" && sourceSha === p3Application;
+	const namedP3 = fixedP3 && Boolean(claudePaseo || stdio);
+	// A missing transition is not permission to start the ordinary refresh path.
+	if (fixedP3 && !initialRelay && !namedP3 && installedWithdrawalArchive === undefined) assert(ordinary, p3SequenceError);
+	if (ordinary) {
+		assert(ordinary.stage === "ordinary" && fixedP3 && !initialRelay && !compute && !namedP3 &&
+			installedWithdrawalArchive === undefined && !paseoStdioWriter && !assertCandidateCurrent &&
+			ordinary.namespaceUid === installed.namespaceUid && ordinary.installationId === installed.installationId, p3SequenceError);
+	}
+	const reuseOnly = Boolean(ordinary || namedP3);
+	if (selected === "p3" && (stdio?.scope.source === p3Application || claudePaseo?.source === p3Application))
+		assert(fixedP3, failure);
+	if (fixedP3 && installedWithdrawalArchive !== undefined) assert(installedWithdrawalArchive, failure);
+	if (initialRelay) {
+		initialPreflightWindow({ namespace, sourceCommit: sourceSha }, String(initialDeadline));
+		assert(selected === "p3" && !compute && !stdio && !claudePaseo && !installedWithdrawalArchive, failure);
+	}
+	if (namedP3) {
+		assert(log !== undefined && assertMaterialsCurrent && stdio && stdio.scope.source === sourceSha && stdio.scope.namespace === namespace &&
+			/^[1-9]\d{0,15}$/u.test(paseoStdioWriter?.runId ?? "") &&
+			!installedWithdrawalArchive && (stdio.target.templateId === "claude") === Boolean(claudePaseo) &&
+			paseoStdioWriter?.runId === env.GITHUB_RUN_ID && paseoStdioWriter?.attempt === "1" &&
+			env.GITHUB_RUN_ATTEMPT === "1", failure);
+	}
 	const jobImages: Record<string, { repository: string; digest: string }> = Object.fromEntries(binding.map(row => {
 		const publishedCodex = row.id === "codex" && row.transport === undefined && capacity.codexSessionExecutor !== undefined;
 		return [row.id, publishedCodex ? { ...row.image, repository: "ghcr.io/agoraio-extensions/agent-infra/agent-runtime-codex" } : row.image];
@@ -205,14 +376,30 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const imagesToMeasure = new Set(Object.values(jobImages).map(image => image.repository + "@" + image.digest));
 	if (stdioRow) imagesToMeasure.add(stdioRow.image.repository + "@" + stdioRow.image.digest);
 	verifyPreflightCaches(namespace, [...imagesToMeasure], chart.documents, kube, env.ACK_IMAGE_CACHE_REQUIRED === "true");
-	const stage = mkdtempSync(join(work, "preview-template-preflight-"));
+	if (initialRelay || reuseOnly) {
+		// A matching digest or an optional cache cannot make a published
+		// Native executor image an image from the installation's Registry.
+		assert(!prefix.startsWith("ghcr.io/") && jobImages.codex?.repository === images.codex.repository,
+			"PREVIEW_RENDER_REGISTRY_INVALID");
+	}
+	if (initialRelay) {
+		// The fixed App's parseExpectations rejects this in a four-template
+		// batch. Do not pay for a turn that cannot be adopted.
+		assert(!binding.some(row => row.id === "claude" && row.transport === "paseo-sdk-pod"), "CLAUDE_SDK_SINGLE_AGENT_ONLY");
+	}
+	// Re-entering this deployment cannot allocate a second empty attempt.
+	// The deployment's private work area does not survive a restart.
+	const stage = initialRelay || namedP3 ? join(work, "preview-template-preflight-p3") :
+		mkdtempSync(join(work, "preview-template-preflight-"));
+	if (initialRelay || namedP3) mkdirSync(stage, { mode: 0o700 });
 	const evidence = join(stage, "evidence");
 	mkdirSync(evidence, { mode: 0o700 });
 	// A cached validation cannot attest the first use after this pending render.
-	const prior = initialRelay ? undefined : activeArchive(slot);
+	const prior = initialRelay ? undefined : ordinary ? ordinary.readCurrent() : activeArchive(slot);
 	if (installedWithdrawalArchive)
 		assert(!claudePaseo && !stdio && prior?.encoded === installedWithdrawalArchive, failure);
 	let reusable: ResultSnapshot | undefined;
+	let reuseBefore = 0;
 	const expected = (record: typeof binding[number], directory: string) => {
 		const id = record.id;
 		return {
@@ -223,7 +410,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			preflightFile: join(directory, "template-model-validation.receipt.json"),
 		};
 	};
-	const approval = (templates: ReturnType<typeof expected>[]) => ({ schemaVersion: 1, sourceSha, minValidityMs: 300_000, templates });
+	const approval = (templates: ReturnType<typeof expected>[]) => ({ schemaVersion: 1, sourceSha, minValidityMs, templates });
 	function profileFor(record: ReturnType<typeof expected>, bytes: Buffer) {
 		return {
 			schemaVersion: 1, imageDigest: record.imageDigest, resourceProfileRef: policy.resourceProfileRef,
@@ -236,12 +423,22 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			[{ templateId: id, imageDigest: record.image.digest, ...(record.transport && { transport: record.transport }) }],
 			policy, [profile], new Map([[record.image.digest, bytes]]));
 	}
+	// The original four results are independent of Prepare and Mirror. A
+	// later deployment or a shorter remaining lifetime invalidates reuse.
+	function checkReuse() {
+		if (!reuseOnly) return;
+		const current = ordinary ? ordinary.readCurrent() : activeArchive(slot);
+		assert(prior && current && current.revision === prior.revision && current.encoded === prior.encoded &&
+			privateBytesSync(join(secrets, "config/worker/session-capacity.json")).equals(capacityBytes), failure);
+		assert(Date.now() < reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+	}
 	async function archive(snapshot: ResultSnapshot) {
 		const files = Object.fromEntries(Object.entries(snapshot.files).filter(([key]) => !key.includes("claude-paseo") && !key.includes("paseo-stdio")));
 		if (paseo && claudePaseo && singleValidator) Object.assign(files, await measurePaseo(paseo, "claude-paseo"));
 		if (stdioRow && stdio && singleValidator) Object.assign(files, await measurePaseo(stdioRow, "paseo-stdio"));
 		snapshot = { ...snapshot, files };
 		check();
+		checkReuse();
 		restore(secrets, sourceSha, true, snapshot);
 		return save(join(stage, "preflight-results"), pack(snapshot, []));
 	}
@@ -259,6 +456,11 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			if (!installedWithdrawalArchive)
 				assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
 			const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
+			if (reuseOnly) {
+				assert(adopted.length === templates.length, failure);
+				reuseBefore = Math.min(p3Deadline, stdio?.scope.validUntil ?? p3Deadline, claudePaseo?.validUntil ?? p3Deadline,
+					...adopted.map(({ candidate }: { candidate: Validity }) => reuseLimit(candidate)));
+			}
 			const profiles = json(read("worker/execution-capacity-profiles.json")).profiles;
 			for (const input of adopted) {
 				const applied = json(read("api/template-validation-" + input.templateId + ".json"));
@@ -280,23 +482,39 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				assert(matches.length === 1 && /^[0-9a-f]{64}$/u.test(matches[0].conformanceEvidenceHash), failure);
 				const profile = matches[0];
 				const bytes = read("evidence/capacity/" + profile.conformanceEvidenceHash + ".json");
-				if (compute) assertTemplateCapacityReceipt(json(bytes), json(read("evidence/template-validation/" + input.templateId + "/preflight.json")), record, sourceSha, compute.session);
+				if (reuseOnly) assertTemplateCapacityReceipt(json(bytes), input.preflight, record, sourceSha, undefined, policy);
+				else if (compute) assertTemplateCapacityReceipt(json(bytes), json(read("evidence/template-validation/" + input.templateId + "/preflight.json")), record, sourceSha, compute.session);
 				checkCapacity(binding.find(row => row.id === input.templateId)!, profile, bytes);
 			}
 			reusable = snapshot;
-		} catch {
-			// Expired, incomplete or stale evidence requires a fresh measurement for this exact installation.
+		} catch (error) {
+			if (reuseOnly) throw error;
+			// Other ordinary deployments retain their existing refresh policy.
 		}
 	}
 
+	// A registered ordinary change consumes the installed bytes directly.
+	// It has no candidate to measure and must never enter the launch path.
+	if (ordinary) {
+		assert(reusable, failure);
+		check();
+		checkReuse();
+		restore(secrets, sourceSha, true, reusable);
+		return save(join(stage, "preflight-results"), ordinary.encoded);
+	}
+
 	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void, stdioJob = false) {
-		const grantFile = save(join(directory, "grant.pem"), generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }));
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const grantFile = save(join(directory, "grant.pem"), privateKey.export({ type: "pkcs8", format: "pem" }));
+		const originals = new Map<string, object>();
 		const serviceFile = save(join(directory, "service-token"), randomBytes(32).toString("base64url"));
 		try {
+			const validator = initialRelay || namedP3 ? (await loadAppSourceModule(app, "deploy/ack/template-model-preflight.mjs",
+				["validateTemplatePreflightJob"], "PREVIEW_APP_SOURCE_UNSUPPORTED")).validateTemplatePreflightJob : undefined;
 			const jobs = rows.map(row => {
 				const { id, driver, protocol, transport, settings } = row;
 				const image = stdioJob ? row.image : jobImages[id]!;
-				return save(join(directory, id + ".job.json"), encodedJson({
+				const bytes = encodedJson({
 					schemaVersion: 1, scope: "isolated-template-real-model", kubeconfig: slot.kubeconfig, namespace, sourceCommit: sourceSha,
 					templateId: id, driver, protocol, operatorApprovalRef: "agent-infra-" + selected + "-template-preflight-" + Date.now(),
 					worktree: app, outputDirectory: join(directory, id + "-measure"),
@@ -316,7 +534,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 					storageSize: capacity.storageSize, storageClassName: capacity.storageClassName, modelEgress: capacity.modelEgress,
 					dnsEgress: capacity.dnsEgress, allowedPodTopologyLabelValues: capacity.allowedPodTopologyLabelValues,
 					codexSessionExecutor: capacity.codexSessionExecutor, workspaceSnapshotEgress: capacity.workspaceSnapshotEgress, validationContext: context,
-				}));
+				});
+				if (validator) originals.set(id, validator(json(bytes)));
+				return save(join(directory, id + ".job.json"), bytes);
 			});
 			const list = save(join(directory, "jobs.json"), encodedJson({ schemaVersion: 1, jobs }));
 			const manifest = save(join(directory, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64",
@@ -325,10 +545,13 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined,
 				chart.manifest, undefined, stdioJob && stdio ? { ...stdio.target, stdio: true } :
 					checkTarget ? claudePaseo?.claudePaseo : undefined);
-			return measurePreparedPreviewJobs({
+			return await measurePreparedPreviewJobs({
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
-				assertMaterialsCurrent, initialDeadline, initialRelay, sessionCompute: compute?.session,
+				assertMaterialsCurrent: namedP3 ? () => { assertMaterialsCurrent?.(); checkReuse(); } : assertMaterialsCurrent,
+				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals },
+				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore } : undefined,
+				sessionCompute: compute?.session,
 			});
 		} finally {
 			rmSync(grantFile, { force: true });
@@ -338,17 +561,21 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	async function measurePaseo(row: typeof binding[number], kind: "claude-paseo" | "paseo-stdio") {
 		assert(singleValidator && assertCandidateCurrent, failure);
 		assertCandidateCurrent();
+		checkReuse();
 		const stdioJob = kind === "paseo-stdio";
 		const scopedStage = join(stage, kind);
-		const [{ directory }] = await measure([row], scopedStage, assertCandidateCurrent, stdioJob);
+		const [measurement] = await measure([row], scopedStage, assertCandidateCurrent, stdioJob);
+		assert(measurement, failure);
+		const { directory } = measurement;
 		const expectedReceipt = { ...expected(row, directory), ...(stdioJob && { paseoStdio: true }) };
 		const record = await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), row.id, context);
 		const bytes = readFileSync(join(directory, "runtime-capacity.receipt.json"));
-		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)), expectedReceipt, sourceSha,
-			undefined, stdioJob ? policy : undefined);
+		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)),
+			expectedReceipt, sourceSha, undefined, stdioJob ? policy : undefined);
 		const profile = profileFor(expectedReceipt, bytes);
 		checkCapacity(row, profile, bytes);
 		assertCandidateCurrent();
+		checkReuse();
 		const adoptedAt = Date.now();
 		const { target, scope } = (() => {
 			if (stdioJob) {
@@ -373,7 +600,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		};
 	}
 	if (reusable) return archive(reusable);
-	if (installedWithdrawalArchive) throw new Error(failure);
+	if (installedWithdrawalArchive || reuseOnly) throw new Error(failure);
 	const measurements = await measure(binding, stage);
 	assert(measurements.length === binding.length, failure);
 	const expectations = approval(measurements.map(item => expected(binding.find(row => row.id === item.job.templateId)!, item.directory)));
@@ -389,7 +616,8 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		const bytes = readFileSync(join(measurement.directory, "runtime-capacity.receipt.json"));
 		const row = binding.find(row => row.id === id)!;
 		const record = expected(row, measurement.directory);
-		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(record.preflightFile)), record, sourceSha, compute?.session);
+		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(record.preflightFile)), record, sourceSha, compute?.session,
+			initialRelay ? policy : undefined);
 		const profile = profileFor(record, bytes);
 		checkCapacity(row, profile, bytes);
 		evidenceFile("api/template-validation-" + id + ".json", encodedJson(adoptTemplateValidationV2({ ...input, context, adoptedAt })));
