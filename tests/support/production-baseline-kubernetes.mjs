@@ -5,6 +5,7 @@ import {
 	appendFileSync,
 	existsSync,
 	readFileSync,
+	renameSync,
 	writeFileSync,
 } from "node:fs";
 import https from "node:https";
@@ -13,6 +14,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const directory = process.env.BASELINE_TEST_APIS;
+
+function publishObject(object) {
+	// Other Apply processes must see a complete snapshot even mid-write.
+	const next = join(directory, `object-${randomUUID()}.tmp`);
+	writeFileSync(next, JSON.stringify(object), { flag: "wx" });
+	renameSync(next, join(directory, "object.json"));
+}
+
 const originalRequest = https.request;
 const originalFetch = globalThis.fetch;
 globalThis.fetch = (url, options) => {
@@ -122,7 +131,7 @@ https.request = (url, options, callback) => {
 			current.metadata.annotations[
 				"agent-infra.agora.io/baseline-confirmation-5758"
 			] = patch[2].value;
-			writeFileSync(join(directory, "object.json"), JSON.stringify(current));
+			publishObject(current);
 		}
 		const id = winning
 			? "9eeff7b7-0860-465f-ad78-4ffbb9791e03"
@@ -160,7 +169,7 @@ https.request = (url, options, callback) => {
 			const drifted = structuredClone(current);
 			drifted.data["history.gz"] = "replacement-archive";
 			drifted.metadata.resourceVersion = "502";
-			writeFileSync(join(directory, "object.json"), JSON.stringify(drifted));
+			publishObject(drifted);
 		}
 		const response = new EventEmitter();
 		response.statusCode = code;

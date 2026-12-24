@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1376,6 +1376,8 @@ test("receiver decisions and downstream completion must independently match ever
 	}
 });
 
+const kubernetesFixture = "./tests/support/production-baseline-kubernetes.mjs";
+
 function simulatedClaims(t) {
 	const root = mkdtempSync(join(tmpdir(), "production-baseline-claim-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1388,7 +1390,7 @@ function simulatedClaims(t) {
 	const run = async (extras = {}) => {
 		const processArgs = [
 			"--import",
-			"./tests/support/production-baseline-kubernetes.mjs",
+			kubernetesFixture,
 			"--input-type=module",
 			"-e",
 			`
@@ -1402,7 +1404,8 @@ function simulatedClaims(t) {
 					marker: "${digest}", recordRequest: (hash) => console.log(hash), readObject,
 					readAudit: () => readFileSync(join(root, "audit.jsonl"), "utf8").trim().split("\\n").map(JSON.parse) });
 				console.log(result.result.state);
-			} catch {
+			} catch (error) {
+				if (error instanceof SyntaxError) throw error;
 				console.log("refused");
 			}`,
 		];
@@ -1436,7 +1439,75 @@ function simulatedClaims(t) {
 		}
 	};
 	const events = () => lines("audit.jsonl").map(JSON.parse);
-	return { run, events, submissions: () => lines("patch-submissions") };
+	return { root, run, events, submissions: () => lines("patch-submissions") };
+}
+
+function checkObjectPublication(t) {
+	const args = ["--import", kubernetesFixture, "--input-type=module", "-e"];
+	const patch = `
+		import https from "node:https";
+		const url = new URL("https://kubernetes.default.svc/api/v1/namespaces/agent-infra-deployer/secrets/production-secret-baseline");
+		const request = https.request(url, {
+			method: "PATCH", headers: { authorization: "Bearer synthetic-federated-credential" },
+		}, response => response.on("data", data => console.log(JSON.stringify([response.statusCode, JSON.parse(data)]))));
+		await request.end(JSON.stringify([
+			{ op: "test", path: "/metadata/uid", value: "${uid}" },
+			{ op: "test", path: "/metadata/resourceVersion", value: "500" },
+			{ op: "add", path: "/metadata/annotations/agent-infra.agora.io~1baseline-confirmation-5758", value: "${digest}" },
+		]));
+	`;
+	// Split the real fixture's JSON write in the writer process only. The other
+	// PATCH must finish reading while just the first byte is on disk.
+	const splitWrite = `
+		import fs from "node:fs";
+		import { syncBuiltinESMExports } from "node:module";
+		import { execFileSync } from "node:child_process";
+		const write = fs.writeFileSync;
+		fs.writeFileSync = (path, data, options) => {
+			if (typeof data !== "string" || !data.startsWith("{") || !JSON.parse(data).metadata)
+				return write(path, data, options);
+			write(path, "{", options);
+			if (process.env.INTERRUPT) process.exit(86);
+			execFileSync(process.execPath, ${JSON.stringify([...args, patch])}, { stdio: "inherit" });
+			fs.appendFileSync(path, data.slice(1));
+		};
+		syncBuiltinESMExports();
+	`;
+	const submit = (root, setup = "", interrupt = "") =>
+		spawnSync(process.execPath, [...args, setup + patch], {
+			env: { BASELINE_TEST_APIS: root, INTERRUPT: interrupt },
+			encoding: "utf8",
+		});
+	const { root } = simulatedClaims(t);
+	const read = (dir) =>
+		JSON.parse(readFileSync(join(dir, "object.json"), "utf8"));
+	const original = read(root);
+	const updated = structuredClone(original);
+	updated.metadata.resourceVersion = "501";
+	updated.metadata.annotations[
+		"agent-infra.agora.io/baseline-confirmation-5758"
+	] = digest;
+	const result = submit(root, splitWrite);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.stdout.trim().split("\n").map(JSON.parse), [
+		[409, original],
+		[200, updated],
+	]);
+	assert.deepEqual(read(root), updated);
+
+	const interrupted = simulatedClaims(t);
+	const stopped = submit(interrupted.root, splitWrite, "1");
+	assert.equal(stopped.status, 86, stopped.stderr);
+	assert.deepEqual(read(interrupted.root), original);
+	assert.deepEqual(interrupted.events(), []);
+
+	const corrupt = simulatedClaims(t);
+	writeFileSync(join(corrupt.root, "object.json"), "{");
+	const invalid = submit(corrupt.root);
+	assert.equal(invalid.status, 1);
+	assert.match(invalid.stderr, /SyntaxError/u);
+	assert.deepEqual(corrupt.submissions(), ["PATCH"]);
+	assert.deepEqual(corrupt.events(), []);
 }
 
 test("a same-job restart after an unaudited request timeout sends no second PATCH", async (t) => {
@@ -1474,10 +1545,11 @@ test("two independent Apply contexts cannot both consume the frozen Kubernetes o
 		1,
 	);
 	assert.equal(submissions().length, 2);
+	checkObjectPublication(t);
 });
 
 test("a lost successful response grants no write authority and is read back without another PATCH", async (t) => {
-	const { run, events } = simulatedClaims(t);
+	const { run, events, submissions } = simulatedClaims(t);
 	const [hash, outcome] = await run({ BASELINE_TEST_LOSE_RESPONSE: "1" });
 	assert.equal(outcome, "refused");
 	assert.equal(
@@ -1485,6 +1557,7 @@ test("a lost successful response grants no write authority and is read back with
 		"consumed",
 	);
 	assert.deepEqual(await run(), ["refused"]);
+	assert.equal(submissions().length, 1);
 	assert.equal(events().length, 1);
 });
 
