@@ -1,10 +1,14 @@
 import { P3PreflightHostV1 } from "@agent-infra/agent-runtime";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	p3EgressFixture,
 	p3Submit,
 } from "../../../packages/agent-runtime/src/p3-model-egress.test-support.js";
-import { createRuntimeHostApp, p3PreflightPathsV1 } from "./app.js";
+import {
+	createRuntimeHostApp,
+	p3PreflightPathsV1,
+	readP3PreflightBodyV1,
+} from "./app.js";
 
 let fixture: Awaited<ReturnType<typeof p3EgressFixture>>;
 beforeAll(async () => {
@@ -115,4 +119,101 @@ it("parses every preflight body strictly", async () => {
 		(await post(p3PreflightPathsV1.records, { v: 1, handoffSha256: sha }))
 			.status,
 	).toBe(200);
+});
+
+describe("bounded streaming body reads", () => {
+	const stream = (parts: Uint8Array[], onPull?: (index: number) => void) => {
+		let index = 0;
+		let cancelled = false;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				onPull?.(index);
+				const part = parts[index++];
+				if (part) controller.enqueue(part);
+				else controller.close();
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		return { body, cancelled: () => cancelled, pulled: () => index };
+	};
+	const bytes = (text: string) => new TextEncoder().encode(text);
+
+	it("reads up to the limit, including a UTF-8 sequence split across chunks", async () => {
+		const euro = bytes("€");
+		const source = stream([
+			bytes('{"a":"'),
+			euro.slice(0, 1),
+			euro.slice(1),
+			bytes('"}'),
+		]);
+		expect(await readP3PreflightBodyV1(source.body, 13)).toBe('{"a":"€"}');
+		expect(await readP3PreflightBodyV1(null, 13)).toBe("");
+		expect(await readP3PreflightBodyV1(stream([bytes("12345")]).body, 5)).toBe(
+			"12345",
+		);
+	});
+
+	it("cancels as soon as the running count exceeds the limit", async () => {
+		const source = stream([bytes("123"), bytes("456"), bytes("never read")]);
+		await expect(readP3PreflightBodyV1(source.body, 5)).rejects.toThrow(
+			"P3_PREFLIGHT_BODY_TOO_LARGE",
+		);
+		expect(source.pulled()).toBe(2);
+		expect(source.cancelled()).toBe(true);
+	});
+
+	it("refuses invalid UTF-8 and a failing stream", async () => {
+		await expect(
+			readP3PreflightBodyV1(
+				stream([new Uint8Array([0x7b, 0xff, 0x7d])]).body,
+				10,
+			),
+		).rejects.toThrow();
+		const failing = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				controller.error(new Error("read failed"));
+			},
+		});
+		await expect(readP3PreflightBodyV1(failing, 10)).rejects.toThrow(
+			"read failed",
+		);
+	});
+
+	it("refuses an oversized body without Content-Length before any processing", async () => {
+		const { preflight, submitTurnV4 } = setup();
+		const app = createRuntimeHostApp({
+			host: { submitTurnV4 } as never,
+			serviceToken: token,
+			verifyGrant: () => {
+				throw new Error("unused");
+			},
+			runtimeWorkerId: claims.workerId,
+			verifyGrantV4: vi.fn(),
+			validationPurpose: "template-model",
+			p3PreflightV1: preflight,
+		});
+		// A chunked body (no Content-Length) larger than the 1 MiB limit,
+		// produced lazily so the test never holds it whole.
+		let produced = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				produced++;
+				controller.enqueue(new Uint8Array(65_536).fill(0x20));
+			},
+		});
+		const response = await app.request(p3PreflightPathsV1.turns, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${token}`,
+				"content-type": "application/json",
+			},
+			body,
+			duplex: "half",
+		} as RequestInit);
+		expect(response.status).toBe(403);
+		expect(produced).toBeLessThanOrEqual(18);
+		expect(submitTurnV4).not.toHaveBeenCalled();
+	});
 });

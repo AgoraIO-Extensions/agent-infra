@@ -101,6 +101,39 @@ export const p3PreflightPathsV1 = {
 } as const;
 const p3PreflightBodyLimitV1 = 1_048_576;
 
+/**
+ * Read a preflight body incrementally. Raw bytes are counted as they arrive;
+ * the stream is cancelled as soon as the count exceeds `limit`, without
+ * reading the rest. Decoding happens once over the whole body, so a UTF-8
+ * sequence split across chunks is accepted and invalid UTF-8 is refused.
+ */
+export async function readP3PreflightBodyV1(
+	body: ReadableStream<Uint8Array> | null,
+	limit: number,
+) {
+	if (!body) return "";
+	const reader = body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > limit) throw new Error("P3_PREFLIGHT_BODY_TOO_LARGE");
+			chunks.push(value);
+		}
+	} catch (error) {
+		await reader.cancel().catch(() => {});
+		throw error;
+	} finally {
+		reader.releaseLock();
+	}
+	return new TextDecoder("utf-8", { fatal: true }).decode(
+		Buffer.concat(chunks),
+	);
+}
+
 interface RuntimeHostAppOptions {
 	/** Dedicated #5810 p3 preflight entry (Spec §10.4.1). */
 	p3PreflightV1?: P3PreflightHostV1;
@@ -877,9 +910,14 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			const length = Number(request.headers.get("content-length") ?? "0");
 			if (!Number.isSafeInteger(length) || length > p3PreflightBodyLimitV1)
 				throw rejected();
-			const body = await request.text();
-			if (Buffer.byteLength(body) > p3PreflightBodyLimitV1) throw rejected();
-			return body;
+			try {
+				return await readP3PreflightBodyV1(
+					request.body,
+					p3PreflightBodyLimitV1,
+				);
+			} catch {
+				throw rejected();
+			}
 		};
 		// Every preflight body goes through the duplicate-key-rejecting parser.
 		const strict = async <T>(
