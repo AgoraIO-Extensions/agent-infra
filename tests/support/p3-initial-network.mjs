@@ -53,14 +53,20 @@ import {
 	previewAdmissionResponses,
 	workerConfigurationSource,
 } from "./networkpolicy-evidence.mjs";
-import { cluster } from "./networkpolicy-probe-cluster.mjs";
+import { cluster, virtualNode } from "./networkpolicy-probe-cluster.mjs";
 import { checkInitialWriteDeadline } from "./p3-initial-deadline.mjs";
 import { checkInitialDeletes, initialApi } from "./p3-initial-delete.mjs";
+import {
+	checkInitialAssembly,
+	checkInitialReadback,
+	initialImage as image,
+	initialStatus,
+	measurementCopy,
+} from "./p3-initial-probe.mjs";
 import { fixtureClusterUid } from "./preview-input-publisher.mjs";
 
 const ns = "agent-infra-preview-p3";
 const label = "agent-infra.agora.io/";
-const image = "registry.example/approved-probe@sha256:" + "b".repeat(64);
 const b64 = (bytes) => Buffer.from(bytes).toString("base64");
 const templates = ["codex", "claude", "opencode", "pi"];
 const config = networkPolicyDeploymentConfig();
@@ -285,6 +291,12 @@ export async function measureInitialPackage(
 	for (const path of [inbox, dir])
 		mkdirSync(path, { recursive: true, mode: 0o700 });
 	const world = cluster();
+	if (checkDeletes)
+		world.nodes.push(
+			virtualNode("virtual-kubelet-cn-hangzhou-k", 3),
+			virtualNode("virtual-kubelet-cn-hangzhou-l", 4),
+		);
+	const count = checkDeletes ? 4 : 2;
 	const value = ordinary(input, input.namespaceUid ?? world.state.namespaceUid);
 	const { kubectl, objects, meta } = liveCluster(value, world, creator);
 	const draft = join(inbox, "draft.json");
@@ -302,6 +314,7 @@ export async function measureInitialPackage(
 		ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: "p3",
 		ACK_CLUSTER_ID: "fixture",
 		NP_PROBE_IMAGE: image,
+		NP_PROBE_PULL_SECRET: "registry-reader",
 	};
 	t.after(() => {
 		process.env = original;
@@ -432,10 +445,26 @@ export async function measureInitialPackage(
 		/PREVIEW_INITIAL_NETWORK_INVALID/,
 	);
 	process.env.NP_PROBE_IMAGE = image;
+	if (checkDeletes) {
+		for (const ref of [
+			image.replace("/project/", "/foreign/"),
+			image.replace("ack-4438-receiver", "preview/p3/ack-4438-receiver"),
+			image.replace(/@.+$/, "@sha256:" + "b".repeat(64)),
+		]) {
+			process.env.NP_PROBE_IMAGE = ref;
+			assert.throws(inputs, /PREVIEW_INITIAL_NETWORK_INVALID/);
+		}
+		process.env.NP_PROBE_IMAGE = image;
+		delete process.env.NP_PROBE_PULL_SECRET;
+		assert.throws(inputs, /PREVIEW_INITIAL_NETWORK_INVALID/);
+		process.env.NP_PROBE_PULL_SECRET = "other-source";
+		assert.throws(inputs, /PREVIEW_INITIAL_NETWORK_INVALID/);
+		process.env.NP_PROBE_PULL_SECRET = "registry-reader";
+	}
 	const rendered = await run("render", "--run-id", "init123");
-	assert.equal(rendered.files, 10);
+	assert.equal(rendered.files, 5 * count);
 	const plan = loadRun(dir, ns);
-	assert.equal(plan.nodes.length, 2);
+	assert.equal(plan.nodes.length, count);
 	// The old manifest-based path in the same namespace keeps its defaults.
 	const ordinaryPlan = probePlanV1({
 		...projected,
@@ -457,6 +486,7 @@ export async function measureInitialPackage(
 	assert.equal(plan.workerConfigurationSha256, undefined);
 	assert.match(plan.workerNetworkSha256, /^[a-f0-9]{64}$/);
 	assert.equal(plan.initialNetwork.probeImage, image);
+	assert.equal(plan.initialNetwork.probePullSecret, "registry-reader");
 	assert(!JSON.stringify(plan).includes("configuration.mjs"));
 	const step = (i, name) => {
 		t.mock.timers.tick(1000);
@@ -487,9 +517,12 @@ export async function measureInitialPackage(
 		apply("source-worker.pod");
 		apply("source-other.pod");
 		apply("policy-original");
+		initialStatus(world, names, ns);
+		if (checkDeletes && i === 0)
+			await checkInitialReadback({ root, dir, world, plan });
 		await refuseCacheDrift(world, names, () =>
 			recordProbeStepV1({
-				dir,
+				dir: measurementCopy(root, dir, i),
 				namespace: ns,
 				index: i,
 				step: "allow",
@@ -499,6 +532,24 @@ export async function measureInitialPackage(
 			}),
 		);
 		await step(i, "allow");
+		if (checkDeletes && i === 0) {
+			const copy = measurementCopy(root, dir, i);
+			const record = JSON.parse(readFileSync(join(dir, "results/n0.json")));
+			delete record.runtime;
+			mkdirSync(join(copy, "results"));
+			writeFileSync(join(copy, "results/n0.json"), JSON.stringify(record));
+			await assert.rejects(
+				recordProbeStepV1({
+					dir: copy,
+					namespace: ns,
+					index: i,
+					step: "nonWorker",
+					kubectl: () => assert.fail("missing previous runtime"),
+					exec: () => assert.fail("missing previous runtime"),
+				}),
+				/PROBE_RUNTIME_UNPROVEN/,
+			);
+		}
 		await step(i, "nonWorker");
 		const retire = async (step, name) => {
 			const uid = world.objects.get("networkpolicy/" + name).metadata.uid;
@@ -518,6 +569,10 @@ export async function measureInitialPackage(
 		apply("policy-original");
 		await step(i, "recovery");
 	}
+	assert.equal(
+		world.state.calls.filter(([verb]) => verb === "exec").length,
+		count * 8,
+	);
 	const agent =
 		objects["validatingadmissionpolicies/" + ns + "-agent-workload-eci"]
 			.metadata;
@@ -525,6 +580,16 @@ export async function measureInitialPackage(
 	agent.uid = value.namespaceUid;
 	await assert.rejects(run("assemble"), /INPUTS_CHANGED_SINCE_RENDER/);
 	agent.uid = agentUid;
+	if (checkDeletes)
+		checkInitialAssembly(world, plan, () =>
+			assembleEvidenceV1({
+				dir,
+				namespace: ns,
+				kubectl,
+				inputs: projected,
+				clusterId: "fixture",
+			}),
+		);
 	for (const { names } of plan.nodes) {
 		await refuseCacheDrift(world, names, () =>
 			assembleEvidenceV1({
@@ -568,7 +633,7 @@ export async function measureInitialPackage(
 	assert.equal(
 		cleanup({ dir: cleanupDir, kubectl: live.kubectl, namespace: ns }).deleted
 			.length,
-		8,
+		count * 4,
 	);
 	assert.equal(isolated.objects.size, 0);
 	assert(
@@ -587,13 +652,13 @@ export async function measureInitialPackage(
 	const seal = (sha) => run("seal", "--out", output, "--evidence-sha256", sha);
 	await assert.rejects(seal(assembled.evidenceSha256), /CLEANUP_NOT_COMPLETE/);
 	const cleaned = await run("cleanup");
-	assert.equal(cleaned.deleted.length, 8);
+	assert.equal(cleaned.deleted.length, count * 4);
 	assert(cleaned.deleted.every((item) => item.status === "absent"));
-	assert.equal(world.state.deletes.length, 12);
+	assert.equal(world.state.deletes.length, count * 6);
 	assert.equal(world.objects.size, 0);
 	if (checkDeletes) {
 		assert.deepEqual(await run("cleanup"), cleaned);
-		assert.equal(world.state.deletes.length, 12);
+		assert.equal(world.state.deletes.length, count * 6);
 		const receipt = join(dir, "cleanup-receipt.json");
 		const changed = structuredClone(cleaned);
 		changed.deleted[0].uid = changed.deleted[1].uid;
@@ -603,6 +668,16 @@ export async function measureInitialPackage(
 			/CLEANUP_NOT_COMPLETE/,
 		);
 		writeFileSync(receipt, JSON.stringify(cleaned));
+		const resultFile = join(dir, "results/n0.json");
+		const result = readFileSync(resultFile);
+		const missing = JSON.parse(result);
+		delete missing.steps.allow.runtimeSha256;
+		writeFileSync(resultFile, JSON.stringify(missing));
+		await assert.rejects(
+			seal(assembled.evidenceSha256),
+			/PROBE_RUNTIME_UNPROVEN/,
+		);
+		writeFileSync(resultFile, result);
 	}
 	await assert.rejects(seal("0".repeat(64)), /CLEANUP_NOT_COMPLETE/);
 	const path = join(dir, "evidence.json");
@@ -621,7 +696,39 @@ export async function measureInitialPackage(
 		p3Application,
 		env.GITHUB_SHA,
 	);
-	assert.equal(evidence.probes.length, 2);
+	assert.equal(evidence.probes.length, count);
+	if (checkDeletes) {
+		assert.equal(
+			evidence.namespace.initialNetwork.probePullSecret,
+			"registry-reader",
+		);
+		for (const change of [
+			(e) => (e.placement.architecture = "arm64"),
+			(e) => e.probes.pop(),
+			(e) => (e.nodes[1] = e.nodes[0]),
+			(e) => delete e.probes[0].runtime,
+			(e) => delete e.probes[1].runtime.sourceOther.imageID,
+			(e) =>
+				(e.probes[2].runtime.sourceWorker.uid = e.probes[0].destination.uid),
+			(e) =>
+				(e.probes[3].runtime.target.imageID = image.replace(
+					"project",
+					"other",
+				)),
+			(e) =>
+				(e.namespace.initialNetwork.probeConfigDigest = image.split("@")[1]),
+			(e) => (e.namespace.initialNetwork.probePullSecret = "different"),
+		]) {
+			const invalid = structuredClone(evidence);
+			change(invalid);
+			const copy = structuredClone(complete);
+			copy.files[initialEvidenceFile] = b64(JSON.stringify(invalid));
+			assert.throws(
+				() => verifyInitialEvidence(copy, p3Application, env.GITHUB_SHA),
+				/PREVIEW_INITIAL_NETWORK_INVALID/,
+			);
+		}
+	}
 	assert.throws(
 		() => verifyInitialEvidence(complete, "9".repeat(40), env.GITHUB_SHA),
 		/PREVIEW_INITIAL_NETWORK_INVALID/,

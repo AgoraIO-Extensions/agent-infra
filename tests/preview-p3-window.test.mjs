@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { openPreviewLog } from "../deploy/ack/preview-deploy.ts";
 import {
 	initialPreflightWindow,
 	initialWriteWindow,
@@ -173,6 +181,10 @@ for (const mode of [
 ]) {
 	test("initial preflight starts no new operation on " + mode, (t) => {
 		const root = setup(t);
+		const path = join(root, "preview.log");
+		const log = openPreviewLog(path);
+		t.after(() => closeSync(log));
+		writeFileSync(log, "prior step\n");
 		const { initialRelay, ...target } = initialTarget(end);
 		const prepared = ["codex", "pi"].map((id) => {
 			const file = join(root, id + ".json");
@@ -223,6 +235,7 @@ for (const mode of [
 			() =>
 				measurePreparedPreviewJobs({
 					prepared,
+					log,
 					stage: join(root, "stage"),
 					workspace: root,
 					env: p3Run,
@@ -239,5 +252,12 @@ for (const mode of [
 				: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
 		);
 		assert.equal(started, mode === "before-spawn" ? 0 : 1);
+		if (mode === "unknown-submit")
+			assert.equal(
+				readFileSync(path, "utf8"),
+				"prior step\nmodel preflight codex attempt 1 failed\n" +
+					"initial-model-egress unavailable\n" +
+					"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=CONNECTION_ERROR\n",
+			);
 	});
 }

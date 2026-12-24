@@ -54,7 +54,7 @@ export function initialTarget(
 // Only this test process substitutes the network built-ins. No DNS or TLS
 // call escapes to the machine, including when running the exact exec program.
 export function mockPodNetwork(mock, mode = "ok", advance = () => {}) {
-	const calls = { questions: [], sockets: [] };
+	const calls = { questions: [], aliases: [], sockets: [] };
 	mock.method(dns, "getServers", () =>
 		mode === "resolver" || (mode === "resolver-after" && calls.questions.length)
 			? ["192.0.2.9"]
@@ -71,6 +71,21 @@ export function mockPodNetwork(mock, mode = "ok", advance = () => {}) {
 			this.server = servers[0];
 		}
 		cancel() {}
+		async resolveCname(host) {
+			assert.equal(host, "relay.example.test");
+			const after = Boolean(this.queried);
+			calls.aliases.push([this.server, after]);
+			if (this.server === resolvers[0]) return [];
+			// resolveCname exposes only names, even for a 30s alias to 300s records.
+			if (mode === "cname-short" || (mode === "cname-added" && after))
+				return ["alias.example.test"];
+			if (mode === "cname-timeout" || mode === "cname-nxdomain")
+				throw Object.assign(Error(), {
+					code: mode === "cname-timeout" ? "ETIMEOUT" : "ENOTFOUND",
+				});
+			if (mode === "cname-late" && after) advance();
+			throw Object.assign(Error(), { code: "ENODATA" });
+		}
 		resolve4(host, options) {
 			return this.answer(host, options, 4, [addresses[2], addresses[0]]);
 		}
@@ -80,6 +95,7 @@ export function mockPodNetwork(mock, mode = "ok", advance = () => {}) {
 		async answer(host, options, family, rows) {
 			assert.equal(host, "relay.example.test");
 			assert.equal(options.ttl, true);
+			this.queried = true;
 			calls.questions.push([this.server, family]);
 			if (this.server === resolvers[1]) {
 				if (mode === "dns-timeout") throw Error("ETIMEOUT");
@@ -90,9 +106,10 @@ export function mockPodNetwork(mock, mode = "ok", advance = () => {}) {
 				if (mode === "extra" && family === 4) rows.push("192.0.2.20");
 				if (mode === "empty" && family === 6) return [];
 			}
+			const ttl = mode === "zero" ? 0 : family === 6 ? 1 : 60;
 			return rows.map((address) => ({
 				address,
-				ttl: mode === "zero" ? 0 : family === 6 ? 1 : 60,
+				ttl: mode === "cname-short" ? 300 : ttl,
 			}));
 		}
 	}

@@ -2543,6 +2543,7 @@ for (const scenario of [
 	"ready-continues",
 	"ready-p3-before-submit",
 	"ready-p3-egress",
+	"ready-p3-egress-cname",
 	"ready-forward-after-submit",
 	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
@@ -2580,7 +2581,8 @@ for (const scenario of [
 		const output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
 		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
-		const egress = scenario === "ready-p3-egress";
+		const cname = scenario === "ready-p3-egress-cname";
+		const egress = scenario === "ready-p3-egress" || cname;
 		const initial = beforeSubmit || afterSubmit || egress;
 		const sdk = scenario.startsWith("ready-terminal-sdk-") || initial;
 		const nativeDiagnostic = Object.hasOwn(
@@ -2723,7 +2725,7 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!scenario.startsWith('ready-terminal-')&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit','ready-p3-egress'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!${egress}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
@@ -2920,6 +2922,7 @@ if(args.includes('port-forward')){
 				"runtime-submit",
 				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
 			],
+			"ready-p3-egress-cname": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -2962,7 +2965,7 @@ if(process.argv.length===1){
  Object.defineProperty(performance,"now",{value:Date.now});
  const {mock}=await import("node:test");
  const {mockPodNetwork}=await import(${JSON.stringify(new URL("./support/p3-model-egress.mjs", import.meta.url).href)});
- mockPodNetwork(mock);
+ mockPodNetwork(mock, ${JSON.stringify(cname ? "cname-short" : "ok")});
 }
 if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner.mts")){
  const job=JSON.parse(fs.readFileSync(process.argv[2]));
@@ -3242,7 +3245,8 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					);
 					assert.equal(receipt.scope.runId, p3Run.GITHUB_RUN_ID);
 					assert.equal(receipt.scope.attempt, "1");
-					assert.equal(receipt.observation.peers.length, 3);
+					if (cname) assert.equal(receipt.observation, undefined);
+					else assert.equal(receipt.observation.peers.length, 3);
 					assert.equal(receipt.modelConnection, "unproven");
 					assert.equal(receipt.submitted, false);
 				}

@@ -49,8 +49,8 @@ function pod(t, mode, advance) {
 	return mockPodNetwork(t.mock, mode, advance);
 }
 
-test("a fresh Pod lookup after expiry checks both families on every approved resolver and each reviewed TLS peer", async (t) => {
-	const { questions, sockets } = pod(t);
+test("a fresh Pod lookup after expiry checks direct names, both families on every approved resolver and each reviewed TLS peer", async (t) => {
+	const { questions, aliases, sockets } = pod(t);
 	const first = await observeRelay(input);
 	assert.equal(first.dnsExpiresAt, start + 1000);
 	t.mock.timers.tick(1000);
@@ -72,9 +72,39 @@ test("a fresh Pod lookup after expiry checks both families on every approved res
 		[server, 6],
 	]);
 	assert.deepEqual(questions, [...each, ...each]);
+	for (const server of resolvers)
+		assert.deepEqual(
+			aliases.filter(([id]) => id === server).map(([, after]) => after),
+			[false, true, false, true],
+		);
 	assert.equal(sockets.length, addresses.length * 2);
 	assert(sockets.every((s) => s.destroyed));
 });
+
+for (const mode of [
+	"cname-short",
+	"cname-added",
+	"cname-timeout",
+	"cname-nxdomain",
+	"cname-late",
+]) {
+	test(`an unproven direct name stops before TLS on one resolver: ${mode}`, async (t) => {
+		const { questions, aliases, sockets } = pod(t, mode, () =>
+			t.mock.timers.tick(1000),
+		);
+		await assert.rejects(observeRelay(input));
+		const after = mode === "cname-added" || mode === "cname-late";
+		assert.deepEqual(
+			aliases.filter(([id]) => id === resolvers[1]).map(([, late]) => late),
+			after ? [false, true] : [false],
+		);
+		assert.equal(
+			questions.filter(([id]) => id === resolvers[1]).length,
+			after ? 2 : 0,
+		);
+		assert.equal(sockets.length, 0);
+	});
+}
 
 for (const mode of [
 	"resolver",

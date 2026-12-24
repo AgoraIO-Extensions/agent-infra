@@ -42,6 +42,18 @@ export async function observeRelay(input: Input) {
 	await Promise.all(servers.map(async server => {
 		const resolver = new Resolver({ tries: 1, timeout: Math.min(2_000, remaining()) });
 		resolver.setServers([server]);
+		// A/AAAA answers omit alias TTLs. Require a direct name on this
+		// resolver both before and after collecting the two address families.
+		const requireDirectName = async () => {
+			const before = now();
+			remaining();
+			const aliases = await resolver.resolveCname(host).catch((error: NodeJS.ErrnoException) => {
+				if (error.code !== "ENODATA") throw error;
+				return [];
+			});
+			assert(Array.isArray(aliases) && !aliases.length && now() - before < 2_000);
+			remaining();
+		};
 		const query = async (family: 4 | 6) => {
 			const before = now();
 			remaining();
@@ -57,7 +69,11 @@ export async function observeRelay(input: Input) {
 			assert.deepEqual([...new Set(observed)].sort(), addresses.filter(value => isIP(value) === family).sort());
 			remaining();
 		};
-		try { await Promise.all([query(4), query(6)]); }
+		try {
+			await requireDirectName();
+			await Promise.all([query(4), query(6)]);
+			await requireDirectName();
+		}
 		finally { resolver.cancel(); }
 	}));
 
