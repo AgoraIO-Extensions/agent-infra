@@ -10,6 +10,7 @@ import { p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
 /** The p3 configuration is delivered as an immutable, versioned package. */
 export const previewConfigurationPackageKey = "configuration-package";
@@ -87,7 +88,7 @@ export function checkFileDeploymentPublicKey(bytes: Buffer) {
 const allowedPaths = new Set([
 	...fixed,
 	...["lane.json", "certificate.json", "deploy-materials.json", "oidc-acceptance.json", "operator/preview-source-sampling.json",
-		"operator/paseo-stdio-candidate.json", ...configurationFiles].map(path => "environments/p3/" + path),
+		"operator/paseo-stdio-candidate.json", ...configurationFiles, previewOrdinaryDiffPath.slice("environments/p3/".length)].map(path => "environments/p3/" + path),
 	...["secrets.json", "material/installation.json", "evidence.json", "networkpolicy-config.json",
 		"config/api/deployment-identities.json", "config/api/file-deployment.json", "config/operations/configuration.json",
 		"config/worker/browser-conformance-candidate.json"].map(path => ".secrets/p3/" + path),
@@ -164,6 +165,9 @@ function checkedPackageFiles(files: unknown) {
 		const bytes = base64(encoded);
 		size += bytes.length;
 		assert(size <= maxPackageBytes);
+	}
+	if (Object.hasOwn(files, previewOrdinaryDiffPath)) {
+		parsePreviewOrdinaryDiff(JSON.parse(base64(files[previewOrdinaryDiffPath]!).toString("utf8")));
 	}
 	let materials: Record<string, unknown> = {};
 	const descriptor = files["environments/p3/deploy-materials.json"];
@@ -380,6 +384,19 @@ export function provisionPreviewConfigurationPackage(
 	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
 	if (expected?.version) assert(uuid.test(expected.version));
 	assert(before.metadata?.uid && expected?.resourceVersion && expected.resourceVersion === before.metadata.resourceVersion);
+	const ordinaryEncoded = value.files[previewOrdinaryDiffPath];
+	if (ordinaryEncoded) {
+		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
+		const old = currentConfiguration(before).package;
+		const previousEncoded = old.files[previewOrdinaryDiffPath];
+		if (previousEncoded) {
+			assert(ordinary.previousApply.source.uid === before.metadata.uid);
+			verifyPreviewOrdinaryDiffContinuation({ descriptor: ordinary, previousDescriptor: JSON.parse(base64(previousEncoded).toString("utf8")), before: old, after: value });
+		} else {
+			assert(ordinary.previousApply.source.uid === before.metadata.uid && ordinary.previousApply.source.resourceVersion === before.metadata.resourceVersion);
+			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old, after: value });
+		}
+	}
 	if (before) {
 		assert(before.metadata?.annotations?.[previewConfigurationMarker] === value.installationId);
 		const oldEncoded = before.data?.[previewConfigurationPackageKey];

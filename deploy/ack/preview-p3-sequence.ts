@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, verifyPreviewOrdinaryDiff } from "./preview-ordinary-diff.ts";
 
 // This only narrows the executor for the reviewed application. It grants no
 // dispatch authority and accepts no new workflow inputs.
@@ -21,16 +22,19 @@ export function p3SequenceRequest(inputs: Record<string, unknown>, attempt: stri
 
 export const p3Stages = ["install", "codex", "withdraw-codex", "claude", "withdraw-claude",
 	"pi", "withdraw-pi", "opencode", "withdraw-opencode"] as const;
+/** Includes the one post-install ordinary change without changing the public adoption order. */
+export const p3SequenceStages = ["install", "ordinary", ...p3Stages.slice(1)] as const;
 
 // The protected input publisher projects only the previous activation request,
 // public stage and digests into the existing precheck output. A previous input
 // is not evidence that Apply succeeded.
 export function p3Transition(text: string, run: number) {
-	const [stage, previous, registry, binding, ...extra] = text.split("/");
-	assert(!extra.length && p3Stages.some(name => name === stage) && /^[1-9]\d*$/u.test(previous ?? "") &&
+	const [stage, previous, registry, binding, ordinaryDigest, ...extra] = text.split("/");
+	assert(!extra.length && p3SequenceStages.some(name => name === stage) && /^[1-9]\d*$/u.test(previous ?? "") &&
 		Number.isSafeInteger(Number(previous)) && Number(previous) < run &&
-		/^[a-f0-9]{64}$/u.test(registry ?? "") && /^[a-f0-9]{64}$/u.test(binding ?? ""), p3SequenceError);
-	return { stage: stage!, previous: Number(previous), registry: registry!, binding: binding! };
+		/^[a-f0-9]{64}$/u.test(registry ?? "") && /^[a-f0-9]{64}$/u.test(binding ?? "") &&
+		(stage === "ordinary" ? /^[a-f0-9]{64}$/u.test(ordinaryDigest ?? "") : ordinaryDigest === undefined || /^[a-f0-9]{64}$/u.test(ordinaryDigest)), p3SequenceError);
+	return { stage: stage!, previous: Number(previous), registry: registry!, binding: binding!, ...(ordinaryDigest ? { ordinaryDigest } : {}) };
 }
 
 export const p3Deadline = Date.parse("2026-12-24T13:38:29Z");
@@ -40,12 +44,13 @@ const browser = ".secrets/p3/config/worker/browser-conformance-candidate.json";
 type Package = import("./preview-configuration-package.ts").PreviewConfigurationPackageV1;
 function candidate(files: Package["files"]) {
 	const read = (path: string) => JSON.parse(Buffer.from(files[path]!, "base64").toString("utf8"));
-	const { [selection]: chosen, [browser]: scope, ...ordinary } = files;
+	const { [selection]: chosen, [browser]: scope, [previewOrdinaryDiffPath]: diff, ...ordinary } = files;
 	assert(!ordinary["environments/p3/browser-acceptance-site.json"] &&
 		!ordinary["environments/p3/operator/single-agent-template-release.json"], p3SequenceError);
+	const ordinaryDiff = diff === undefined ? undefined : parsePreviewOrdinaryDiff(read(previewOrdinaryDiffPath));
 	if (!chosen) {
 		assert(!scope, p3SequenceError);
-		return { ordinary };
+		return { ordinary, ordinaryDiff };
 	}
 	const { target, scope: valid } = read(selection);
 	const identity = read(".secrets/p3/material/installation.json");
@@ -74,7 +79,7 @@ function candidate(files: Package["files"]) {
 			claudePaseo.clusterUid === target.clusterUid && claudePaseo.namespaceUid === target.namespaceUid &&
 			claudePaseo.installationId === target.installationId && isDeepStrictEqual(named, valid), p3SequenceError);
 	} else assert(!scope && !Object.hasOwn(target, "browserScopeSha256"), p3SequenceError);
-	return { ordinary, template: target.templateId, until: valid.validUntil };
+	return { ordinary, ordinaryDiff, template: target.templateId, until: valid.validUntil };
 }
 
 // Compare the protected preceding payload and the new package. This does not
@@ -84,15 +89,35 @@ export function p3PackageStage(next: Package, prior?: { value: Package; stage: s
 	assert(now < p3Deadline, p3SequenceError);
 	const after = candidate(next.files);
 	if (!prior) {
-		assert(!after.template, p3SequenceError);
+		assert(!after.template && !after.ordinaryDiff, p3SequenceError);
 		return "install";
 	}
 	const before = candidate(prior.value.files);
-	const index = p3Stages.findIndex(step => step === prior.stage);
-	const stage = p3Stages[index + 1];
+	const index = p3SequenceStages.findIndex(step => step === prior.stage);
+	// Existing installs may proceed directly to the first adoption. The
+	// ordinary stage is inserted only when its signed descriptor is present.
+	const stage = prior.stage === "install" && after.template && !after.ordinaryDiff
+		? after.template
+		: p3SequenceStages[index + 1];
 	assert(index >= 0 && stage && next.version !== prior.value.version &&
 		next.installationId === prior.value.installationId && next.namespaceUid &&
-		next.namespaceUid === prior.value.namespaceUid && isDeepStrictEqual(before.ordinary, after.ordinary), p3SequenceError);
+		next.namespaceUid === prior.value.namespaceUid, p3SequenceError);
+	if (prior.stage === "install" && after.ordinaryDiff) {
+		assert(!after.template && !before.ordinaryDiff && !isDeepStrictEqual(before.ordinary, after.ordinary), p3SequenceError);
+		try {
+			verifyPreviewOrdinaryDiff({ descriptor: after.ordinaryDiff, before: { ...prior.value, files: Object.fromEntries(Object.entries(prior.value.files)) }, after: next, now });
+		} catch {
+			throw new Error(p3SequenceError);
+		}
+		return "ordinary";
+	}
+	if (prior.stage === "ordinary") {
+		assert(after.template && after.ordinaryDiff && isDeepStrictEqual(after.ordinaryDiff, before.ordinaryDiff) && isDeepStrictEqual(before.ordinary, after.ordinary), p3SequenceError);
+	} else if (before.ordinaryDiff) {
+		// Keep the ordinary approval attached while each adoption and withdrawal
+		// runs. Dropping it would make the later reclaim unverifiable.
+		assert(after.ordinaryDiff && isDeepStrictEqual(after.ordinaryDiff, before.ordinaryDiff) && isDeepStrictEqual(before.ordinary, after.ordinary), p3SequenceError);
+	} else assert(!after.ordinaryDiff && isDeepStrictEqual(before.ordinary, after.ordinary), p3SequenceError);
 	if (before.template) {
 		// The replacement Worker immediately verifies the captured Host set,
 		// even when empty. Do not rely on queueing to reach the lower bound.

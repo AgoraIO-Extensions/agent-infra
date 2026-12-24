@@ -22,6 +22,7 @@ import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { initialEvidenceFile, initialPackageWindow, type InitialWindow } from "./preview-initial-evidence.ts";
 import { p3Application, p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
+import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, type PreviewOrdinaryDiffV1 } from "./preview-ordinary-diff.ts";
 import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
 import { matchesPreviewCandidateInstallation, previewNamespace, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import {
@@ -428,6 +429,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		return {
 			commit: decoded.package.sourceSha,
 			source,
+			sourceIdentity: { uid: secret.metadata.uid, resourceVersion: secret.metadata.resourceVersion },
 			configurationSha256: packageDigest,
 			configurationVersion: packageVersion,
 			current: samePackage,
@@ -823,11 +825,13 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	} else check(Object.keys(files).length === 2 && !Object.hasOwn(previous, "p3Stage"));
 	const stage = p3PackageStage(next, prior);
 	const initialWindow = stage === "install" ? initialPackageWindow(next, p3Application, executorSha).window : undefined;
+	const ordinary = next.files[previewOrdinaryDiffPath] === undefined ? undefined : parsePreviewOrdinaryDiff(JSON.parse(decode(next.files[previewOrdinaryDiffPath]!).toString("utf8")));
+	if (ordinary) check(ordinary.previousApply.run === Number(previous.run) && ordinary.previousApply.attempt === 1);
 	const { prefixSha256 } = configuredRegistryBinding(data, "p3", id);
 	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous])));
-	const text = [stage, previous.run, prefixSha256, fingerprint].join("/");
+	const text = [stage, previous.run, prefixSha256, fingerprint, ...(ordinary ? [ordinary.diffDigest] : [])].join("/");
 	p3Transition(text, Number(id.run));
-	return { text, stage, initialWindow, previousRun: Number(previous.run), previousVersion: previous.configurationVersion };
+	return { text, stage, initialWindow, ordinary, sourceIdentity: data.sourceIdentity!, previousRun: Number(previous.run), previousVersion: previous.configurationVersion };
 }
 
 export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
@@ -906,7 +910,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			if (siteCheck !== undefined) {
 				// The precheck may have read an earlier private main; it binds while the slot's inputs are unchanged.
 				const [precheckRun, precheckAttempt, checked, ...rest] = siteCheck.split("/");
-				if (precheckRun !== id.run || precheckAttempt !== id.attempt || rest.length !== (sequence ? 4 : 0) || checked === undefined ||
+				const ordinaryTransition = rest.length === 5;
+				if (precheckRun !== id.run || precheckAttempt !== id.attempt ||
+					(sequence ? (rest.length !== (ordinaryTransition ? 5 : 4)) : rest.length !== 0) || checked === undefined ||
 					(checked === "none") !== (site === "none") || (checked !== "none" && !/^[a-f0-9]{40}$/u.test(checked)))
 					throw new Error("PREVIEW_BROWSER_SITE_INVALID");
 				if (checked !== "none") data.unchangedSince(checked, site);
@@ -937,7 +943,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		data.current();
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
-			...(transition && { p3Stage: transition.stage, previousRun: transition.previousRun, previousVersion: transition.previousVersion }),
+			...(transition && { p3Stage: transition.stage, previousRun: transition.previousRun, previousVersion: transition.previousVersion,
+				...(transition.ordinary && { ordinaryDiffDigest: transition.ordinary.diffDigest, ordinarySource: transition.sourceIdentity }) }),
 			...(data.configurationVersion ? { configurationVersion: data.configurationVersion, configurationSha256: data.configurationSha256 } : {}),
 			...(recovery ? { recovery } : {}),
 			...(sourceCleanup ? { sourceCleanup } : {}),
@@ -952,6 +959,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256 &&
 					last.configurationVersion === bind.configurationVersion && last.configurationSha256 === bind.configurationSha256 &&
+					last.ordinaryDiffDigest === bind.ordinaryDiffDigest &&
+					isDeepStrictEqual(last.ordinarySource, bind.ordinarySource) &&
 					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery) && isDeepStrictEqual(last.sourceCleanup, sourceCleanup)))));
 		});
 		const patch = join(work, "patch.json");
@@ -977,9 +986,10 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 	}
 }
 
-export type P3Input = { previousRun: number; previousVersion: string; configuration: string; version: string } & (
+export type P3Input = { previousRun: number; previousVersion: string; configuration: string; version: string; ordinary?: PreviewOrdinaryDiffV1; sourceIdentity?: { uid: string; resourceVersion: string } } & (
 	{ stage: "install"; initialWindow: InitialWindow } |
-	{ stage: Exclude<typeof p3Stages[number], "install">; initialWindow?: never }
+	{ stage: "ordinary"; ordinary: PreviewOrdinaryDiffV1; sourceIdentity: { uid: string; resourceVersion: string }; initialWindow?: never } |
+	{ stage: Exclude<typeof p3Stages[number], "install">; initialWindow?: never; ordinary?: PreviewOrdinaryDiffV1; sourceIdentity?: { uid: string; resourceVersion: string } }
 );
 
 export function readInputs(work: string, config: string, expectedCommit: string, env: NodeJS.ProcessEnv, expectedSlot: PreviewSlot = "p1",
@@ -1015,7 +1025,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		check(Object.hasOwn(files, previewConfigurationArchivePath));
 	}
 	if (p3SequenceRequest(inputs, id.attempt)) {
-		check(Date.now() < p3Deadline && p3Stages.some(stage => stage === bind.p3Stage) &&
+		check(Date.now() < p3Deadline && (p3Stages.some(stage => stage === bind.p3Stage) || bind.p3Stage === "ordinary") &&
 			Number.isSafeInteger(bind.previousRun) && bind.previousRun > 0 && bind.previousRun < Number(id.run) &&
 			identityPattern.test(bind.previousVersion) && bind.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION);
 		const archived = readConfigurationArchive(decode(files[previewConfigurationArchivePath]));
@@ -1028,6 +1038,11 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			const { window } = initialPackageWindow(archived.package, p3Application, dispatchSha(env)!);
 			check(files[initialEvidenceFile] === archived.package.files[initialEvidenceFile]);
 			onSequence?.({ ...previous, stage: "install", initialWindow: window });
+		} else if (bind.ordinaryDiffDigest) {
+			const ordinary = parsePreviewOrdinaryDiff(JSON.parse(decode(archived.package.files[previewOrdinaryDiffPath]!).toString("utf8")));
+			check(bind.ordinaryDiffDigest === ordinary.diffDigest && bind.ordinarySource?.uid === ordinary.previousApply.source.uid &&
+				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion !== ordinary.previousApply.source.resourceVersion);
+			onSequence?.({ ...previous, stage: bind.p3Stage, ordinary, sourceIdentity: bind.ordinarySource });
 		} else onSequence?.({ ...previous, stage: bind.p3Stage });
 	}
 	if (checkpoint !== undefined) {
