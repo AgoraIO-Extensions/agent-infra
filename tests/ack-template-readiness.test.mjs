@@ -18,7 +18,7 @@ import {
 import { createServer as createHttpServer } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
@@ -39,7 +39,9 @@ import {
 } from "../deploy/ack/template-preflight-failure-codes.mjs";
 import { templatePreflightValidationReceipt } from "../deploy/ack/template-validation.mjs";
 import {
+	initialPreviewInputs,
 	initialTarget,
+	p3AppSource,
 	p3Run,
 	validationContext,
 } from "./support/p3-model-egress.mjs";
@@ -2519,169 +2521,6 @@ test("preview FD4 accepts the fixed Claude evidence code only on a complete term
 	);
 });
 
-// Supply only synthetic deployment inputs. The production writer derives the
-// four jobs, order, batch key, measurement ID, runner job and intent itself.
-async function initialPreviewInputs(directory, job) {
-	const { candidateReleaseManifests } = await import(
-		"./support/preview-candidate-archive.mjs"
-	);
-	const {
-		namespace,
-		sourceCommit,
-		validationContext: target,
-		initialRelay,
-	} = job;
-	const ids = ["codex", "claude", "opencode", "pi"];
-	const prefix = "registry.example.test/project/agent-infra";
-	const releasePullPrefix = prefix + "/preview/p3";
-	const bindings = ids.map((templateId, index) => ({
-		templateId,
-		imageRepository: releasePullPrefix + "/agent-runtime-" + templateId,
-		imageDigest: index ? "sha256:" + String(index).repeat(64) : job.imageDigest,
-		transport: job.transport,
-	}));
-	const save = async (name, value) => {
-		const file = join(directory, name);
-		await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-		await writeFile(
-			file,
-			typeof value === "string" ? value : JSON.stringify(value),
-			{ mode: 0o600, flag: "wx" },
-		);
-	};
-	await save("synthetic-cluster", {});
-	await save("environments/p3/lane.json", {
-		namespace,
-		environment: "p3",
-		release: "agent-infra",
-		cluster: { kubeSystemUid: target.clusterUid },
-		images: {
-			pullPrefix: prefix,
-			releasePullPrefix,
-			pullSecret: "fixture-pull",
-			retainedTemplateReleases: [],
-		},
-		standardTemplateRegistry: {
-			repositories: ids.map((id) => "project/agent-infra/agent-runtime-" + id),
-		},
-	});
-	const {
-		modelId,
-		modelOptionId,
-		reasoningLevel,
-		configurationRevision,
-		runtimeConfigVersion,
-	} = job;
-	await save("environments/p3/template-preflight.json", {
-		schemaVersion: 1,
-		attempts: 2,
-		approvedRelayOrigin: job.approvedRelayOrigin,
-		placement: job.placement,
-		templates: Object.fromEntries(
-			ids.map((id) => [
-				id,
-				{
-					modelId,
-					modelOptionId,
-					reasoningLevel,
-					configurationRevision,
-					runtimeConfigVersion,
-				},
-			]),
-		),
-	});
-	await save(".secrets/p3/material/installation.json", target);
-	await save(
-		".secrets/p3/material/relay-key",
-		"synthetic-relay-credential-0123456789012345",
-	);
-	const {
-		resourceProfileRef,
-		storageSize,
-		storageClassName,
-		modelEgress,
-		dnsEgress,
-	} = job;
-	await save(".secrets/p3/config/worker/session-capacity.json", {
-		schemaVersion: 1,
-		resourceProfileRef,
-		storageSize,
-		storageClassName,
-		modelEgress,
-		dnsEgress,
-		codexSessionExecutor: job.codexSessionExecutor,
-		resources: {
-			requests: { cpu: "100m", memory: "128Mi" },
-			limits: job.expectedResourceLimits,
-		},
-	});
-	const config = (source) => ({
-		"configuration.mjs": Buffer.from(source).toString("base64"),
-	});
-	const templates = bindings.map((modelBinding) => ({
-		...modelBinding,
-		configurationRevision,
-		modelBinding,
-	}));
-	const worker = {
-		kind: "Deployment",
-		metadata: { name: "agent-infra-worker", namespace },
-		spec: { template: { spec: { containers: [{ name: "platform-worker" }] } } },
-	};
-	return {
-		work: directory,
-		slot: { id: "p3", laneRoot: directory, kubeconfig: job.kubeconfig },
-		release: {
-			source: {
-				repository: "AgoraIO-Extensions/agent-infra",
-				sha: sourceCommit,
-				previewSlot: "p3",
-			},
-			manifests: candidateReleaseManifests(
-				sourceCommit,
-				Object.fromEntries(
-					bindings.map((row) => [row.templateId, row.imageDigest]),
-				),
-			),
-		},
-		chart: {
-			manifest: JSON.stringify(worker),
-			documents: [worker],
-			values: {
-				values: {
-					configuration: {
-						api: config(
-							"export const apiInput=" + JSON.stringify({ templates }) + ";",
-						),
-						worker: config(
-							"const templateModelBindings=" + JSON.stringify(bindings) + ";",
-						),
-					},
-				},
-			},
-		},
-		kube([method, resource, name]) {
-			assert.equal(method, "get");
-			if (resource === "validatingadmissionpolicy") return "";
-			assert.equal(resource, "namespace");
-			if (name === "kube-system") return target.clusterUid;
-			assert.equal(name, namespace);
-			return JSON.stringify({
-				metadata: {
-					name,
-					uid: target.namespaceUid,
-					labels: {
-						"agent-infra.agora.io/environment": "p3",
-						"agent-infra.agora.io/bootstrap-id": target.installationId,
-					},
-				},
-			});
-		},
-		initialRelay,
-		initialDeadline: p3Deadline,
-	};
-}
-
 const terminalDiagnostics = {
 	...nativeModelDiagnosticScenarios,
 	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
@@ -2720,10 +2559,13 @@ for (const scenario of [
 	"ready-p3-swapped-intent",
 	"ready-p3-intent-interrupted",
 	"ready-p3-intent-reentry",
+	"ready-named-stdio",
+	"ready-named-companion",
+	"ready-p3-forward-lost",
 	"ready-p3-before-submit",
 	"ready-p3-egress",
 	"ready-p3-native-egress",
-	"ready-p3-egress-cname",
+	"ready-p3-egress-selector",
 	"ready-terminal-p3-wrong-attempt",
 	"ready-terminal-p3-after-submit",
 	"ready-terminal-p3-checkpoint-only",
@@ -2757,11 +2599,14 @@ for (const scenario of [
 		const relayKey = join(directory, "relay-key");
 		let output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
+		const forwardLost = scenario === "ready-p3-forward-lost";
 		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
 		const wrongAttempt = scenario === "ready-terminal-p3-wrong-attempt";
-		const cname = scenario === "ready-p3-egress-cname";
+		const selector = scenario === "ready-p3-egress-selector";
 		const nativeInitial = scenario === "ready-p3-native-egress";
-		const egress = scenario === "ready-p3-egress" || cname || nativeInitial;
+		const namedStdio = scenario === "ready-named-stdio";
+		const named = namedStdio || scenario === "ready-named-companion";
+		const egress = scenario === "ready-p3-egress" || selector || nativeInitial;
 		const initial = afterSubmit || scenario.startsWith("ready-p3-");
 		const nonFixed = scenario === "ready-p3-nonfixed";
 		const ordinaryResume = scenario === "ready-terminal-sdk-resume";
@@ -2774,7 +2619,9 @@ for (const scenario of [
 		const reentry = scenario === "ready-p3-intent-reentry";
 		const checkpointOnly = scenario === "ready-terminal-p3-checkpoint-only";
 		const sdk =
-			scenario.startsWith("ready-terminal-sdk-") || (initial && !nativeInitial);
+			named ||
+			scenario.startsWith("ready-terminal-sdk-") ||
+			(initial && !nativeInitial);
 		const managed = sdk || nativeInitial;
 		const nativeDiagnostic = Object.hasOwn(
 			nativeModelDiagnosticScenarios,
@@ -2794,15 +2641,31 @@ for (const scenario of [
 				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
 				dnsEgress: [{ ip: "192.0.2.2" }],
 			}),
-			...(nativeInitial && executorJob),
+			...(nativeInitial && { ...executorJob, codexSessionExecutor: undefined }),
 			...(initial && {
-				...initialTarget(),
+				...initialTarget(p3Deadline, selector ? executorDnsEgress : undefined),
 				...(nonFixed && { sourceCommit: "d".repeat(40) }),
 				kubeconfig: join(directory, "synthetic-cluster"),
 			}),
+			...(named && {
+				kubeconfig: join(directory, "synthetic-cluster"),
+				sourceCommit: validationContext.sourceCommit,
+				namespace: validationContext.namespace,
+				validationContext,
+				...(namedStdio
+					? {
+							paseoStdioCandidate: {
+								provider: "pi",
+								sourceCommit: validationContext.sourceCommit,
+								sha256: "f".repeat(64),
+								validUntil: p3Deadline - 1,
+							},
+						}
+					: { templateId: "claude", driver: "claude" }),
+			}),
 			...(ordinaryResume && { namespace: "agent-infra-preview-p2" }),
 			// #5506: a preview measurement loads the render modules from this App source.
-			worktree: repositoryRoot,
+			worktree: named ? p3AppSource : repositoryRoot,
 			outputDirectory: output,
 			grantPrivateKeyFile: grant,
 			runtimeServiceTokenFile: token,
@@ -2888,7 +2751,7 @@ if(args.includes('get')){
  if(scenario.startsWith('ready-'))pod.status={phase:'Running',containerStatuses:[{name:'runtime',imageID:'docker-pullable://runtime@sha256:'+'c'.repeat(64),state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}],conditions:[{type:'Ready',status:'True',lastTransitionTime:'2026-10-30T00:00:12Z'}]};
  if(managed)pod.status.containerStatuses=pod.spec.containers.map(({name,image})=>({name,ready:true,restartCount:0,
    containerID:'containerd://'+name,imageID:image,state:{running:{startedAt:'2026-10-30T00:00:10Z'}}}));
- if(${nativeInitial})pod.status.initContainerStatuses=pod.spec.initContainers.map(({name,image})=>({name,restartCount:0,imageID:image,state:{terminated:{exitCode:0}}}));
+ if(${nativeInitial || namedStdio} && pod.spec.initContainers)pod.status.initContainerStatuses=pod.spec.initContainers.map(({name,image})=>({name,restartCount:0,imageID:image,state:{terminated:{exitCode:0}}}));
  if(${wrongReadyKey})pod.spec.containers[0].env.find(item=>item.name==='AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY').value='other-key';
  if(${wrongContainer} && fs.existsSync(state+'.hashed'))pod.status.containerStatuses[0].containerID='containerd://replacement';
  if(diagnosticCase==='diagnostic-pod-drift' && fs.existsSync(state+'.diagnostic-read') && !fs.existsSync(state+'.reported-drift')){
@@ -2899,12 +2762,10 @@ if(args.includes('get')){
  console.log(JSON.stringify(pod));process.exit(0);
 }
 if(args.includes('exec')){
- if(args.includes('--input-type=module-typescript')){
-  const run=JSON.parse(fs.readFileSync(path.join(stage(),"codex-r1.json")));
-  if(!args.includes('-i') || !fs.existsSync(path.join(run.outputDirectory,"submit-intent.json")))process.exit(74);
-  const observation=require('node:child_process').spawnSync(process.execPath,args.slice(args.indexOf('--')+2),
-    {input:fs.readFileSync(0),encoding:"utf8",timeout:5000});
-  process.stdout.write(observation.stdout);process.exitCode=observation.status??1;return;
+ if(args.includes("--input-type=module-typescript"))process.exit(74);
+ if(${namedStdio} && args.some(arg=>arg.includes("verifyPaseoP3StdioRelay"))) {
+  console.log(JSON.stringify({version:"0.17.4",sha256:"a".repeat(64)}));
+  process.exit(0);
  }
  if((sdk||nativeDiagnostic) && args[args.indexOf('-e')+2]==='/var/lib/agent-runtime/'+journalDirectory){
   const index=args.indexOf('-e');
@@ -2943,15 +2804,15 @@ if(args.includes('port-forward')){
   require('node:net').createServer().listen(port,'127.0.0.1',()=>process.kill(process.pid,'SIGINT'));
   return;
  }
- if(!scenario.startsWith('ready-terminal-')&&!${initial}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
+ if(!scenario.startsWith('ready-terminal-')&&!${initial || named}&&!['ready-continues','ready-forward-after-submit','ready-missing-result','ready-p3-before-submit'].includes(scenario)){console.error(secret);process.exit(1);}
  const retry=fs.existsSync(state+'.forwarded');
  fs.writeFileSync(state+'.forwarded','yes');
  let requests=0;
  const runtime=require('node:http').createServer((req,res)=>{
   fs.appendFileSync(log,JSON.stringify([req.method,req.url])+'\\n');
   // Round up the fixture Host clock: HTTP Date truncates milliseconds, but the signed grant does not.
-  if((nativeDiagnostic || ${initial || ordinaryResume}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
-  if(scenario==='ready-continues' && !retry && ++requests===2)process.exit(1);
+  if((nativeDiagnostic || ${initial || named || ordinaryResume}) && req.url==='/healthz')res.setHeader('Date',new Date(Date.now()+1000).toUTCString());
+  if((scenario==='ready-continues'||scenario==='ready-p3-forward-lost') && !retry && ++requests===2)process.exit(1);
   if(req.method==='POST' && scenario==='ready-forward-after-submit')process.exit(1);
   if(req.method==='POST' && scenario.startsWith('ready-terminal-')){
    let body='';req.on('data',chunk=>{body+=chunk;});
@@ -3077,6 +2938,7 @@ if(args.includes('port-forward')){
 			occupied ||
 			interrupted ||
 			initial ||
+			named ||
 			Object.hasOwn(terminalDiagnostics, scenario) ||
 			[
 				"ready-continues",
@@ -3126,6 +2988,14 @@ if(args.includes('port-forward')){
 			});
 		}
 		const previewFailures = {
+			"ready-named-stdio": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
+			"ready-named-companion": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
 			"ready-p3-wrong-signer": ["input-preparation", "PREFLIGHT_NETWORK_DRIFT"],
 			"ready-p3-wrong-ready-key": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
 			"ready-p3-wrong-container": ["pod-startup", "PREFLIGHT_NETWORK_DRIFT"],
@@ -3134,15 +3004,19 @@ if(args.includes('port-forward')){
 			"ready-p3-intent-interrupted": ["unknown", "ABORTED"],
 			"ready-p3-intent-reentry": ["runtime-submit", "ALREADY_EXISTS"],
 			"ready-p3-before-submit": ["runtime-submit", "UNKNOWN"],
+			"ready-p3-forward-lost": ["port-forward", "CONNECTION_ERROR"],
 			"ready-p3-egress": [
 				"runtime-submit",
-				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
 			],
 			"ready-p3-native-egress": [
 				"runtime-submit",
-				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
 			],
-			"ready-p3-egress-cname": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-p3-egress-selector": [
+				"runtime-submit",
+				"PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
+			],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -3171,7 +3045,7 @@ if(args.includes('port-forward')){
 		const exhaustBudget =
 			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
-		if (initial || ordinaryResume) {
+		if (initial || named || ordinaryResume) {
 			// Expire at durable intent, or start from a synthetic historical
 			// acceptance. A checkpoint alone cannot select even a read session.
 			const boundary = join(directory, "received");
@@ -3184,13 +3058,7 @@ if(process.argv[1]?.endsWith("/template-model-preflight.mjs"))
  fs.appendFileSync(${JSON.stringify(join(directory, "measurement-starts"))},"1");
 const runner=process.argv[1]?.endsWith("/template-model-preflight-runner.mts");
 const boundary=runner && ${beforeSubmit} ? JSON.parse(fs.readFileSync(process.argv[2])).outputDirectory+"/submit-intent.json" : ${JSON.stringify(boundary)};
-if(${initial}) Date.now=()=>fs.existsSync(boundary) ? ${p3Deadline} : ${p3Deadline - 10000};
-if(process.argv.length===1){
- Object.defineProperty(performance,"now",{value:Date.now});
- const {mock}=await import("node:test");
- const {mockPodNetwork}=await import(${JSON.stringify(new URL("./support/p3-model-egress.mjs", import.meta.url).href)});
- mockPodNetwork(mock, ${JSON.stringify(cname ? "cname-short" : "ok")});
-}
+if(${initial || named}) Date.now=()=>fs.existsSync(boundary) ? ${p3Deadline} : ${p3Deadline - 10000};
 if(runner){
  fs.appendFileSync(${JSON.stringify(join(directory, "runner-starts"))},"1");
  if(${swappedRunner}){
@@ -3344,7 +3212,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						env: {
 							...p3Run,
 							GITHUB_WORKSPACE: repositoryRoot,
-							AGENT_INFRA_SOURCE_WORKTREE: repositoryRoot,
+							AGENT_INFRA_SOURCE_WORKTREE: p3AppSource,
 							PATH: `${bin}:${process.env.PATH}`,
 							AGENT_INFRA_PREFLIGHT_PORT: String(port),
 							NODE_OPTIONS: `--import=${preload}`,
@@ -3358,6 +3226,22 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 				await handle.close();
 			}
 			writerLog = await readFile(logFile, "utf8");
+			if (nonFixed) {
+				assert.equal(stage, undefined);
+				assert.equal(writerLog, "");
+				assert(
+					!readdirSync(directory).some((name) =>
+						name.startsWith("preview-template-preflight-"),
+					),
+				);
+				for (const path of [
+					join(directory, "measurement-starts"),
+					join(directory, "runner-starts"),
+					log,
+				])
+					await assert.rejects(stat(path), { code: "ENOENT" });
+				return;
+			}
 			const files = await readdir(stage);
 			assert.deepEqual(
 				files.filter((file) => file.endsWith(".job.json")).sort(),
@@ -3370,21 +3254,11 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			);
 			assert.deepEqual(
 				files.filter((file) => /-r\d+\.json$/.test(file)),
-				nonFixed ? [] : ["codex-r1.json"],
+				["codex-r1.json"],
 			);
 			for (const name of ["grant.pem", "service-token"])
 				await assert.rejects(stat(join(stage, name)), { code: "ENOENT" });
 			const measurementStarts = join(directory, "measurement-starts");
-			if (nonFixed) {
-				assert.equal(writerLog, "");
-				for (const path of [
-					measurementStarts,
-					join(directory, "runner-starts"),
-					log,
-				])
-					await assert.rejects(stat(path), { code: "ENOENT" });
-				return;
-			}
 			assert.equal(await readFile(measurementStarts, "utf8"), "1");
 			assert.equal(writerLog.match(/model preflight /g)?.length, 1);
 			const run = JSON.parse(
@@ -3392,7 +3266,8 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			);
 			assert.equal(run.templateId, "codex");
 			assert.equal(run.transport, nativeInitial ? undefined : "paseo-sdk-pod");
-			assert.equal(Boolean(run.codexSessionExecutor), nativeInitial);
+			assert.equal(run.codexSessionExecutor, undefined);
+			assert.equal(run.imagePullSecret, "fixture-pull");
 			assert.equal(run.sourceCommit, job.sourceCommit);
 			output = run.outputDirectory;
 			const starts = join(directory, "runner-starts");
@@ -3420,7 +3295,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						...(port === undefined
 							? {}
 							: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
-						...(ordinaryResume || controlledRunner || exhaustBudget
+						...(named || ordinaryResume || controlledRunner || exhaustBudget
 							? { NODE_OPTIONS: `--import=${preload}` }
 							: {}),
 					},
@@ -3567,6 +3442,13 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 		if (scenario.startsWith("ready-")) {
 			const ordered = calls.flatMap((args) => {
 				if (args.includes("exec")) {
+					if (
+						namedStdio &&
+						args.some((arg) => arg.includes("verifyPaseoP3StdioRelay"))
+					) {
+						assert(args.includes(pod.spec.containers[1].name));
+						return ["stdio"];
+					}
 					assert(args.includes("runtime") && args.includes(pod.metadata.name));
 					return ["hash"];
 				}
@@ -3599,7 +3481,9 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					stoppedEarly || afterSubmit ? 0 : 1,
 				);
 				if (stoppedEarly || afterSubmit) assert(!ordered.includes("GET"));
-				if (stoppedEarly || checkpointOnly)
+				if (forwardLost)
+					assert.deepEqual(ordered.slice(-3), ["forward", "GET", "GET"]);
+				if (stoppedEarly || checkpointOnly || forwardLost)
 					await assert.rejects(stat(intent), { code: "ENOENT" });
 				else await stat(intent);
 				if (!afterSubmit)
@@ -3622,18 +3506,26 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						code: "ENOENT",
 					});
 				}
-				if (!egress)
-					await assert.rejects(
-						stat(join(output, "initial-model-egress.receipt.json")),
-						{ code: "ENOENT" },
-					);
-				if (stoppedEarly || afterSubmit || swappedIntent) {
-					assert.equal(
-						writerLog.split("\n")[1],
-						"initial-model-egress unavailable",
-					);
-				} else if (!egress) {
-					const line = writerLog.split("\n")[1];
+				await assert.rejects(
+					stat(join(output, "initial-model-egress.receipt.json")),
+					{ code: "ENOENT" },
+				);
+				assert.equal(
+					calls.filter((args) =>
+						args.includes("--input-type=module-typescript"),
+					).length,
+					0,
+				);
+				const line = writerLog.split("\n")[1];
+				if (
+					stoppedEarly ||
+					wrongAttempt ||
+					checkpointOnly ||
+					swappedIntent ||
+					forwardLost
+				) {
+					assert.equal(line, "initial-model-egress unavailable");
+				} else {
 					const record = JSON.parse(line.slice("initial-model-egress ".length));
 					assert.equal(record.submitted, "unknown");
 					assert.equal(record.scope.runId, p3Run.GITHUB_RUN_ID);
@@ -3642,46 +3534,52 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						record.scope.measureId,
 						writerLog.split("\n")[0].split("measure=")[1],
 					);
+					assert.equal(record.scope.grantPublicKeySha256, batchKey);
 					assert.equal(
 						record.scope.intentSha256,
 						createHash("sha256")
-							.update(await readFile(join(output, "submit-intent.json")))
+							.update(await readFile(intent))
 							.digest("hex"),
 					);
 				}
-				assert.equal(
-					calls.filter((args) =>
-						args.includes("--input-type=module-typescript"),
-					).length,
-					egress ? 1 : 0,
-				);
 				if (egress) {
-					const bytes = await readFile(
-						join(output, "initial-model-egress.receipt.json"),
-						"utf8",
-					);
-					assert.doesNotMatch(
-						bytes,
-						/relay\.example|192\.0\.2|2001:db8|fixture-namespace|fixture-pod-uid/,
-					);
-					const receipt = JSON.parse(bytes);
+					const original = JSON.parse(await readFile(intent, "utf8"));
 					assert.equal(
-						writerLog.split("\n")[1],
-						"initial-model-egress " + bytes.trim(),
+						original.frozen.executionId,
+						original.frozen.operation.id,
 					);
-					assert.equal(receipt.scope.templateId, "codex");
-					assert.equal(receipt.scope.runId, p3Run.GITHUB_RUN_ID);
-					assert.equal(receipt.scope.attempt, "1");
+					assert.equal(original.frozen.keyBinding.purpose, "agent-default");
+					assert.equal(original.frozen.executionSource, "eval");
+					assert.equal(original.frozen.principal.kind, "application");
 					assert.equal(
-						receipt.scope.measureId,
-						writerLog.split("\n")[0].split("measure=")[1],
+						original.frozen.channelId,
+						"isolated-template-validation",
 					);
-					assert.equal(receipt.scope.grantPublicKeySha256, batchKey);
-					if (cname) assert.equal(receipt.observation, undefined);
-					else assert.equal(receipt.observation.peers.length, 3);
-					assert.equal(receipt.modelConnection, "unproven");
-					assert.equal(receipt.submitted, false);
+					assert.equal(
+						original.frozen.keyBinding.subjectId,
+						original.frozen.agentId,
+					);
+					assert.match(original.requestDigest, /^[a-f0-9]{64}$/);
+					assert.equal(
+						calls.filter(
+							(args) => args.includes("get") && args.includes("networkpolicy"),
+						).length,
+						2,
+					);
 				}
+			} else if (named) {
+				for (const path of ["runner-starts", "measurement-starts"])
+					assert.equal(await readFile(join(directory, path), "utf8"), "1");
+				assert.equal(ordered.filter((op) => op === "forward").length, 1);
+				assert.equal(
+					ordered.filter((op) => op === "stdio").length,
+					namedStdio ? 1 : 0,
+				);
+				assert.equal(ordered.filter((op) => op === "POST").length, 0);
+				await stat(join(output, "submit-intent.json"));
+				await assert.rejects(stat(join(output, "in-flight.json")), {
+					code: "ENOENT",
+				});
 			} else if (ordinaryResume) {
 				assert.deepEqual(
 					calls.filter(([method]) => method === "POST"),

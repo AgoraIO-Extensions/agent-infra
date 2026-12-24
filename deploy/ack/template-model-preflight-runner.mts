@@ -93,6 +93,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
+	const named = previewDiagnostics && c.namespace === "agent-infra-preview-p3" &&
+		(await import("./template-model-egress.ts")).isNamedP3Measurement(c);
 	if ((initial === undefined) !== (c.initialRelay === undefined) ||
 		(initial === undefined) !== (c.initialMeasurement === undefined) ||
 		(initial && (!managedForward || !process.connected))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
@@ -137,7 +139,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const checkpointPath = join(c.outputDirectory, "in-flight.json");
 	// The initial writer has neither an independent Host acceptance nor a
 	// purpose for recovery. A checkpoint cannot select a session to read.
-	if (initial && lstatSync(checkpointPath, { throwIfNoEntry: false })) {
+	if ((initial || named) && lstatSync(checkpointPath, { throwIfNoEntry: false })) {
 		setStage("original-runtime-submit-unconfirmed");
 		throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	}
@@ -255,7 +257,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
 			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
-			process.send({ podUid: pod.metadata.uid, ...(initial && { jobSha256: hash(jobBytes) }) },
+			process.send({ podUid: pod.metadata.uid, ...((initial || named) && { jobSha256: hash(jobBytes) }) },
 				(error: Error | null) => { if (error) reject(error); });
 		});
 		process.disconnect();
@@ -272,7 +274,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	const serviceToken = await readTemplateServiceToken(c);
 	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
-	if (!initial) {
+	if (!initial && !named) {
 		try {
 			resume = JSON.parse(await privateFile(checkpointPath));
 			if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
@@ -386,8 +388,22 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		}
 		return rejectEvidence(kind);
 	}
+	let intentSha256: string | undefined;
  async function post(path: string, body: unknown, signal?: AbortSignal) {
-		if (initial || await privateFile(jobPath) !== jobBytes) fail();
+		if (await privateFile(jobPath) !== jobBytes) fail();
+		if (path === "/internal/runtime/v4/turns" && (initial || named)) {
+			if (initial) {
+				initial.check();
+				if (!intentSha256) fail();
+				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
+				checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
+			}
+			// The eval signer binds the ordinary V4 request and its private
+			// field. It has no authority over the payer or the ordering of
+			// dispatch revocation at acceptance. Stop before handing either
+			// headers or body to fetch. Reads of an accepted Turn are separate.
+			throw new Error("PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN");
+		}
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
 			headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
@@ -410,7 +426,6 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
         if (resume && !Number.isSafeInteger(resume.submittedAt)) fail();
         const submittedAt = resume?.submittedAt ?? Date.now();
 		const original = { sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, frozen, authorizationRecordId, submittedAt };
-		let intentSha256: string | undefined;
 		if (!resume) {
 			initial?.check();
 			await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
@@ -437,13 +452,6 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			} finally {
 				await directory.close();
 			}
-		}
-		if (initial) {
-			if (!intentSha256 || await privateFile(jobPath) !== jobBytes) throw new Error("PREFLIGHT_NETWORK_DRIFT");
-			initial.check();
-			const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-			// Even a verified observation cannot authorize the fixed App's separate connection.
-			return checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
 		}
 		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
 			resume ? resume.accepted : protection ? await protection.submit(businessRequest, controller.signal) :

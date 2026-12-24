@@ -1052,6 +1052,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until);
 	const measurement = initial && await import("./preview-initial-measurement.ts");
+	const named = setPreviewStage && job.namespace === "agent-infra-preview-p3" &&
+		(await import("./template-model-egress.ts")).isNamedP3Measurement(job);
 	if (initial || initialRelay !== undefined || initialMeasurement !== undefined) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
 		assert(initial && initialRelay && measurement && initialMeasurement, "PREFLIGHT_NETWORK_DRIFT");
@@ -1076,7 +1078,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			job.imageReference === manifest.images.codex.repository + "@" + job.imageDigest,
 			"PREFLIGHT_TRIAL_JOB_INVALID");
 	}
-	await mkdir(job.outputDirectory, { recursive: true, mode: 0o700 });
+	await mkdir(job.outputDirectory, { recursive: !initial && !named, mode: 0o700 });
 	const outputInfo = await lstat(job.outputDirectory);
 	if (!outputInfo.isDirectory() || outputInfo.isSymbolicLink() || outputInfo.uid !== process.getuid?.() || (outputInfo.mode & 0o077) !== 0) throw new Error("PREFLIGHT_OUTPUT_NOT_PRIVATE");
 	const owner = scope?.approved.owner ?? randomUUID();
@@ -1141,7 +1143,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			...(scope && { qualificationScope: scope }),
 		});
 		if (measurement) {
-			assert(!trialImage && !scope, "PREFLIGHT_NETWORK_DRIFT");
+			assert(!trialImage && !scope && rendered.pvc && rendered.networkPolicy && rendered.serviceAccount,
+				"PREFLIGHT_NETWORK_DRIFT");
 			measurement.checkInitialGrant(initialMeasurement, rendered.pod);
 		}
 		return { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered };
@@ -1198,7 +1201,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		// Mount and authenticate with the same validated bytes, including across input rotation.
 		await writeFile(serviceTokenFile, serviceToken, { mode: 0o600, flag: "wx" });
 		if (attestation !== undefined) await writeFile(attestationFile, attestation, { mode: 0o600, flag: "wx" });
-		// The initial observation does not need the relay key in the Pod Secret.
+		// The original private V4 field carries this Turn's key.
 		const legacyMountedCredential = !initial && !protectedMeasurement && !job.transport;
 		if (legacyMountedCredential) await writeFile(modelCredentialFile, modelCredential, { mode: 0o600, flag: "wx" });
 		const secret = run([...kubeArgs, "create", "secret", "generic", secretName, `--from-file=service-token=${serviceTokenFile}`, ...(attestation === undefined ? [] : [`--from-file=attestation=${attestationFile}`]), ...(legacyMountedCredential ? [`--from-file=model-credential=${modelCredentialFile}`] : []), "--dry-run=client", "-o", "json"]);
@@ -1425,8 +1428,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				if (typeof verified === "number") return 1;
 				setPreviewStage?.("pod-startup");
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
-				if (initial) assert(verified?.jobSha256 === createHash("sha256").update(runnerBytes).digest("hex") &&
-					process.connected, "PREFLIGHT_NETWORK_DRIFT");
+				if (initial || named) assert(verified?.jobSha256 === createHash("sha256").update(runnerBytes).digest("hex") &&
+					(!initial || process.connected), "PREFLIGHT_NETWORK_DRIFT");
 				runnerStage = "runtime-submit";
 				setQualificationStage?.(runnerStage);
 				setPreviewStage?.("port-forward");
@@ -1440,7 +1443,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		try {
 			await runTemplateRunnerWithPortForwardRecovery({
 				run: runRunner,
-				canRetry: () => !initial && portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
+				canRetry: () => !initial && !named && portForward !== undefined && (portForward.failed === true || portForward.child.exitCode !== null || portForward.child.signalCode !== null),
 				hasSubmitted: async () => lifecycle?.sent || await hasSubmitted(),
 			});
 		} catch (error) {
@@ -1545,7 +1548,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 						assert.equal(object.metadata?.uid, owned.get(kind), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 						assert.equal(object.metadata?.labels?.["agent-infra.validation-owner"], owner, "PREFLIGHT_CLEANUP_OWNER_DRIFT");
 						run([...kubeArgs, "delete", "--raw", `${kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1"}/namespaces/${job.namespace}/${plural}/${name}`, "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion } }));
-						if (kind !== "Secret" || singleAgent) run([...kubeArgs, "wait", "--for=delete", ...forName(plural), "--timeout=60s"], undefined, 65_000);
+						if (kind !== "Secret" || singleAgent || initial || named) run([...kubeArgs, "wait", "--for=delete", ...forName(plural), "--timeout=60s"], undefined, 65_000);
 						identities.get(kind).state = "deleted";
 						await persistIdentities();
 					} catch {

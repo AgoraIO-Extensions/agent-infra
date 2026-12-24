@@ -1,13 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import {
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,143 +8,14 @@ import { initialMeasurement } from "../deploy/ack/preview-initial-measurement.ts
 import {
 	checkInitialModelEgress,
 	checkInitialRelayBinding,
-	initialEgressLog,
+	previewMeasurementResult,
 } from "../deploy/ack/template-model-egress.ts";
-import { observeRelay } from "../deploy/ack/template-model-egress-pod.mts";
-import {
-	addresses,
-	initialTarget,
-	mockPodNetwork,
-	origin,
-	p3Run,
-	resolvers,
-} from "./support/p3-model-egress.mjs";
+import { initialTarget, origin, p3Run } from "./support/p3-model-egress.mjs";
 
 const start = Date.parse("2026-12-23T23:59:59Z");
 const deadline = start + 20_000;
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const drift = /PREFLIGHT_NETWORK_DRIFT/;
-const input = {
-	origin,
-	addresses,
-	resolvers,
-	pendingAt: start - 1,
-	deadline,
-	bindingSha256: hash("scope"),
-};
-
-function pod(t, mode, advance) {
-	t.mock.timers.enable({ apis: ["Date"], now: start });
-	t.mock.method(performance, "now", () => Date.now());
-	t.after(() => {
-		t.mock.restoreAll();
-		syncBuiltinESMExports();
-	});
-	return mockPodNetwork(t.mock, mode, advance);
-}
-
-test("a fresh Pod lookup after expiry checks direct names, both families on every approved resolver and each reviewed TLS peer", async (t) => {
-	const { questions, aliases, sockets } = pod(t);
-	const first = await observeRelay(input);
-	assert.equal(first.dnsExpiresAt, start + 1000);
-	t.mock.timers.tick(1000);
-	const fresh = await observeRelay(input);
-	assert.equal(fresh.startedAt, first.dnsExpiresAt);
-	assert.equal(fresh.dnsExpiresAt, start + 2000);
-	assert.equal(fresh.bindingSha256, first.bindingSha256);
-	assert.equal(fresh.originSha256, hash(origin));
-	assert.equal(fresh.port, 443);
-	assert.deepEqual(
-		fresh.peers,
-		addresses.map((ip) => ({
-			addressSha256: hash(ip),
-			certificateSha256: hash("fixture"),
-		})),
-	);
-	const each = resolvers.flatMap((server) => [
-		[server, 4],
-		[server, 6],
-	]);
-	assert.deepEqual(questions, [...each, ...each]);
-	for (const server of resolvers)
-		assert.deepEqual(
-			aliases.filter(([id]) => id === server).map(([, after]) => after),
-			[false, true, false, true],
-		);
-	assert.equal(sockets.length, addresses.length * 2);
-	assert(sockets.every((s) => s.destroyed));
-});
-
-for (const mode of [
-	"cname-short",
-	"cname-added",
-	"cname-timeout",
-	"cname-nxdomain",
-	"cname-late",
-]) {
-	test(`an unproven direct name stops before TLS on one resolver: ${mode}`, async (t) => {
-		const { questions, aliases, sockets } = pod(t, mode, () =>
-			t.mock.timers.tick(1000),
-		);
-		await assert.rejects(observeRelay(input));
-		const after = mode === "cname-added" || mode === "cname-late";
-		assert.deepEqual(
-			aliases.filter(([id]) => id === resolvers[1]).map(([, late]) => late),
-			after ? [false, true] : [false],
-		);
-		assert.equal(
-			questions.filter(([id]) => id === resolvers[1]).length,
-			after ? 2 : 0,
-		);
-		assert.equal(sockets.length, 0);
-	});
-}
-
-for (const mode of [
-	"resolver",
-	"resolver-after",
-	"missing",
-	"extra",
-	"family",
-	"empty",
-	"zero",
-	"no-ttl",
-	"dns-timeout",
-	"late-answer",
-]) {
-	test(`no TLS until complete answers agree: ${mode}`, async (t) => {
-		const { sockets } = pod(t, mode, () => t.mock.timers.tick(1000));
-		await assert.rejects(observeRelay(input));
-		assert.equal(sockets.length, 0);
-	});
-}
-
-for (const mode of [
-	"untrusted",
-	"peer",
-	"port",
-	"host",
-	"sni",
-	"certificate",
-	"expired",
-	"tls-timeout",
-	"ttl-equality",
-	"policy-equality",
-]) {
-	test(`the Pod closes all sockets without writing a request: ${mode}`, async (t) => {
-		const { sockets } = pod(t, mode, () =>
-			t.mock.timers.tick(mode === "ttl-equality" ? 1000 : 1),
-		);
-		await assert.rejects(
-			observeRelay({
-				...input,
-				deadline: mode === "policy-equality" ? start + 1 : deadline,
-			}),
-		);
-		assert.equal(sockets.length, addresses.length);
-		assert(sockets.every((s) => s.destroyed));
-	});
-}
 
 test("the sealed job cannot be moved to another target, installation, policy, run or window", (t) => {
 	t.mock.timers.enable({ apis: ["Date"], now: start });
@@ -193,24 +57,23 @@ test("the sealed job cannot be moved to another target, installation, policy, ru
 });
 
 for (const mode of [
-	"observed",
+	"bound",
 	"selector-only",
 	"dns-override",
 	"pod",
 	"labels",
 	"container",
+	"image",
 	"policy",
 	"grant",
 	"issuer",
 	"key-id",
 	"timeout",
-	"redirect",
-	"missing",
-	"foreign",
-	"late",
+	"intent-swap",
+	"checkpoint",
 	"cutoff",
 ]) {
-	test(`a private observation cannot authorize or repeat the model turn: ${mode}`, (t) => {
+	test(`the original intent, Pod and policy are checked without a second network client: ${mode}`, (t) => {
 		t.mock.timers.enable({ apis: ["Date"], now: start });
 		const env = process.env;
 		process.env = { ...env, ...p3Run };
@@ -243,11 +106,13 @@ for (const mode of [
 			["GRANT_KEY_ID", "ack-validation-v1"],
 			["WORKER_ID", "ack-template-validator"],
 		].map(([name, value]) => ({ name: "AGENT_INFRA_RUNTIME_" + name, value }));
+		const imageReference =
+			"registry.example.test/codex@sha256:" + hash("image");
 		const running = {
 			metadata: { ...meta, uid: "test-pod", labels: { ...labels } },
 			spec: {
 				dnsPolicy: "ClusterFirst",
-				containers: [{ name: "runtime", env: grantEnv }],
+				containers: [{ name: "runtime", env: grantEnv, image: imageReference }],
 			},
 			status: { containerStatuses: [runtime] },
 		};
@@ -264,6 +129,7 @@ for (const mode of [
 			outputDirectory,
 			templateId: "codex",
 			imageDigest: `sha256:${hash("image")}`,
+			imageReference,
 			containerName: meta.name,
 			initialPodUid: running.metadata.uid,
 			initialContainerId: runtime.containerID,
@@ -272,7 +138,31 @@ for (const mode of [
 		};
 		const intentFile = join(outputDirectory, "submit-intent.json");
 		const intent = {
-			frozen: { executionId: "test-execution" },
+			frozen: {
+				executionId: "test-execution",
+				agentId: "agent",
+				operation: {
+					kind: "execution",
+					id: "test-execution",
+					deliveryFence: 1,
+					executionDeliveryFence: 1,
+				},
+				executionSource: "eval",
+				channelId: "isolated-template-validation",
+				requestId: "test-request",
+				traceId: "test-trace",
+				turnId: "test-turn",
+				conversationId: meta.name,
+				sessionGeneration: 1,
+				hostSessionRef: null,
+				principal: { kind: "application", id: "isolated-test" },
+				keyBinding: {
+					purpose: "agent-default",
+					subjectId: "agent",
+					ciphertextRef: "test",
+					version: 1,
+				},
+			},
 			templateId: job.templateId,
 			containerSha256: hash(job.initialContainerId),
 			networkPolicyUidSha256: job.networkPolicyUidSha256,
@@ -291,161 +181,103 @@ for (const mode of [
 		};
 		const intentBytes = JSON.stringify(intent) + "\n";
 		writeFileSync(intentFile, intentBytes, { mode: 0o600, flag: "wx" });
-		let calls = 0;
-		let reads = 0;
+		const reads = [];
+		const checkpoint = join(outputDirectory, "in-flight.json");
 		const verify = () =>
 			checkInitialModelEgress(
 				job,
 				hash(intentBytes),
 				deadline,
-				(args, timeout, stdin) => {
-					assert(timeout > 0 && timeout <= 10000);
-					if (args[0] === "get") {
-						reads++;
-						return JSON.stringify(args[1] === "pod" ? running : policy);
-					}
-					calls++;
-					assert.deepEqual(args.slice(0, 9), [
-						"exec",
+				(args, timeout) => {
+					assert(timeout > 0 && timeout <= 10_000);
+					assert.deepEqual(args, [
+						"get",
+						reads.length ? "networkpolicy" : "pod",
 						meta.name,
-						"-c",
-						"runtime",
-						"-i",
-						"--",
-						"node",
-						"--input-type=module-typescript",
-						"-e",
+						"-o",
+						"json",
 					]);
-					const { bindingSha256, ...body } = JSON.parse(stdin);
-					assert.deepEqual(body, {
-						origin,
-						addresses,
-						resolvers,
-						pendingAt: job.initialRelay.pendingAt,
-						deadline,
-					});
-					if (mode === "timeout")
-						throw Error("native error should stay private");
+					reads.push(args[1]);
+					if (mode === "timeout") throw Error("lost read");
 					if (mode === "pod") running.metadata.uid = "other";
 					if (mode === "labels") running.metadata.labels.owner = "other";
 					if (mode === "container") runtime.containerID = "other";
+					if (mode === "image") running.spec.containers[0].image = "other";
 					if (mode === "policy") policy.spec.egress = [{}];
 					if (mode === "grant") grantEnv[0].value = "swapped";
 					if (mode === "issuer") grantEnv[1].value = "swapped";
 					if (mode === "key-id") grantEnv[2].value = "swapped";
-					if (mode === "late") t.mock.timers.tick(1000);
-					if (mode === "cutoff") t.mock.timers.tick(deadline - start);
-					return JSON.stringify({
-						bindingSha256: mode === "foreign" ? hash("other") : bindingSha256,
-						originSha256: hash(origin),
-						port: 443,
-						startedAt: start,
-						checkedAt: start,
-						dnsExpiresAt: start + 1000,
-						peers:
-							mode === "missing"
-								? []
-								: addresses.map((ip) => ({
-										addressSha256: hash(ip),
-										certificateSha256: hash("cert"),
-									})),
-						...(mode === "redirect" && {
-							redirect: "https://other.example.test",
-						}),
-					});
+					if (args[1] === "networkpolicy") {
+						if (mode === "cutoff") t.mock.timers.tick(deadline - start);
+						if (mode === "intent-swap")
+							writeFileSync(
+								intentFile,
+								JSON.stringify({ ...intent, requestDigest: hash("other") }) +
+									"\n",
+							);
+						if (mode === "checkpoint")
+							writeFileSync(checkpoint, "{}", { mode: 0o600 });
+					}
+					return JSON.stringify(args[1] === "pod" ? running : policy);
 				},
 			);
-		if (mode === "observed") {
-			// A changed, well-formed intent or a late checkpoint both stop
-			// before the first observation read, even in the original instance.
+		if (mode === "bound" || mode === "selector-only") {
+			assert.equal(verify(), undefined);
+			assert.deepEqual(reads, ["pod", "networkpolicy"]);
+			assert.deepEqual(readdirSync(outputDirectory), ["submit-intent.json"]);
+		} else assert.throws(verify, mode === "timeout" ? /lost read/ : drift);
+		if (mode !== "bound") return;
+		const result = () =>
+			previewMeasurementResult(job, job.initialRelay, outputDirectory, false);
+		const unknown = result();
+		assert.equal(unknown.original, undefined);
+		assert.doesNotMatch(
+			unknown.log,
+			/example\.test|192\.0\.2|test-(pod|runtime|execution|policy)|lost read/,
+		);
+		const record = JSON.parse(
+			unknown.log.slice("initial-model-egress ".length),
+		);
+		assert.equal(record.scope.executionSha256, hash("test-execution"));
+		assert.equal(record.submitted, "unknown");
+		reads.length = 0;
+		writeFileSync(checkpoint, "{}", { mode: 0o600 });
+		assert.throws(verify, drift);
+		assert.deepEqual(result(), unknown);
+		rmSync(checkpoint);
+		for (const change of [
+			{ initialMeasurement: initialMeasurement(publicKey) },
+			{ initialMeasurement: undefined },
+			{ frozen: { ...intent.frozen, executionId: "other" } },
+			{ frozen: { ...intent.frozen, executionSource: "user" } },
+			{
+				frozen: {
+					...intent.frozen,
+					keyBinding: { purpose: "other", subjectId: "agent" },
+				},
+			},
+			{ accepted: true },
+			{ operationRef: "invented" },
+			{ submittedAt: start + 1 },
+		]) {
 			writeFileSync(
 				intentFile,
-				JSON.stringify({ ...intent, requestDigest: hash("other request") }) +
-					"\n",
+				JSON.stringify({ ...intent, ...change }) + "\n",
 			);
 			assert.throws(verify, drift);
-			writeFileSync(intentFile, intentBytes);
-			const pending = join(outputDirectory, "in-flight.json");
-			writeFileSync(pending, "{}", { mode: 0o600 });
-			assert.throws(verify, drift);
-			rmSync(pending);
-			assert.equal(reads, 0);
-			assert.equal(calls, 0);
+			assert.equal(result().log, "initial-model-egress unavailable\n");
 		}
-		assert.throws(
-			verify,
-			mode === "observed" ? /PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED/ : drift,
-		);
-		const file = join(outputDirectory, "initial-model-egress.receipt.json");
-		const before = readFileSync(file, "utf8");
-		const receipt = JSON.parse(before);
-		assert.equal(statSync(file).mode & 0o777, 0o600);
-		assert.doesNotMatch(
-			before,
-			/example\.test|192\.0\.2|test-(pod|runtime|execution|policy)|native error/,
-		);
-		assert.equal(receipt.modelConnection, "unproven");
-		assert.equal(receipt.submitted, false);
-		assert.equal(receipt.scope.executionSha256, hash("test-execution"));
-		assert.equal(receipt.scope.targetSha256, job.initialRelay.targetSha256);
-		assert.equal(Boolean(receipt.observation), mode === "observed");
+		assert.equal(reads.length, 0);
+		writeFileSync(intentFile, intentBytes);
+		t.mock.timers.tick(deadline - start);
 		assert.throws(verify, drift);
-		assert.equal(
-			calls,
-			["selector-only", "dns-override"].includes(mode) ? 0 : 1,
+		assert.deepEqual(result(), unknown);
+		rmSync(intentFile);
+		writeFileSync(
+			checkpoint,
+			JSON.stringify({ accepted: { hostSessionRef: "other" } }),
+			{ mode: 0o600 },
 		);
-		assert.equal(readFileSync(file, "utf8"), before);
-		if (mode === "observed") {
-			const line = () =>
-				initialEgressLog(job, job.initialRelay, outputDirectory);
-			const absent = "initial-model-egress unavailable\n";
-			const inFlight = join(outputDirectory, "in-flight.json");
-			writeFileSync(inFlight, "{}", { mode: 0o600 });
-			assert.equal(line(), absent);
-			rmSync(file);
-			assert.equal(line(), absent);
-			rmSync(inFlight);
-			assert.deepEqual(
-				JSON.parse(line().slice("initial-model-egress ".length)),
-				{
-					scope: receipt.scope,
-					modelConnection: "unproven",
-					submitted: "unknown",
-				},
-			);
-			writeFileSync(file, before, { mode: 0o600 });
-			for (const change of [
-				{ frozen: { executionId: "another-execution" } },
-				{ grantId: "another-grant" },
-				{ requestDigest: hash("other request") },
-				{ authorizationRecordId: "another-authorization" },
-				{ initialMeasurement: initialMeasurement(publicKey) },
-				{ initialMeasurement: undefined },
-				{ accepted: true },
-				{ operationRef: "invented" },
-				{ submittedAt: start + 1 },
-			]) {
-				writeFileSync(
-					intentFile,
-					JSON.stringify({ ...intent, ...change }) + "\n",
-				);
-				assert.equal(line(), absent);
-			}
-			rmSync(intentFile);
-			assert.equal(line(), absent);
-			writeFileSync(intentFile, intentBytes, { mode: 0o600 });
-			// Expiry prevents new writes but cannot erase a historical observation.
-			t.mock.timers.tick(deadline - start);
-			assert.equal(line(), `initial-model-egress ${before}`);
-			for (const changed of [
-				{ ...receipt, submitted: true },
-				{ ...receipt, unexpected: "private fixture text" },
-				{ ...receipt, observation: { ...receipt.observation, peers: [] } },
-				{ ...receipt, scope: { ...receipt.scope, runId: "422" } },
-			]) {
-				writeFileSync(file, `${JSON.stringify(changed)}\n`);
-				assert.equal(line(), absent);
-			}
-		}
+		assert.equal(result().log, "initial-model-egress unavailable\n");
 	});
 }

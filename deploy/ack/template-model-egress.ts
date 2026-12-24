@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 import { checkInitialMeasurement, checkInitialRuntime, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
-import type { observeRelay } from "./template-model-egress-pod.mts";
+import { protectedEvidenceFiles, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -32,6 +32,14 @@ export function initialRelayBinding(target: Target, env: NodeJS.ProcessEnv, conf
 
 export type InitialRelay = ReturnType<typeof initialRelayBinding> & { pendingAt: number };
 
+// The Claude SDK companion and the stdio candidate are two independent
+// measurements. Neither is an ordinary batch retry.
+export function isNamedP3Measurement(job: { namespace: string; sourceCommit: string; templateId: string;
+	transport?: string; paseoStdioCandidate?: unknown }) {
+	return job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application &&
+		(Boolean(job.paseoStdioCandidate) || (job.templateId === "claude" && job.transport === "paseo-sdk-pod"));
+}
+
 export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, approval: InitialRelay, deadline?: number) {
 	const { pendingAt, ...binding } = approval;
 	assert(deadline !== undefined && Number.isSafeInteger(pendingAt) && pendingAt > 0 && pendingAt <= Date.now() &&
@@ -39,44 +47,55 @@ export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, ap
 			binding.networkSha256, deadline)), drift);
 }
 
-type Observation = Awaited<ReturnType<typeof observeRelay>>;
 type Measurement = Target & {
-	templateId: string; imageDigest: string; configurationRevision: string; initialMeasurement: InitialMeasurement;
+	templateId: string; imageDigest: string; configurationRevision: string; initialMeasurement?: InitialMeasurement;
+	namespace: string; sourceCommit: string; paseoStdioCandidate?: unknown;
+	driver: string; transport?: string; modelId: string; runtimeConfigVersion: string; operatorApprovalRef: string;
 };
 type Runner = Measurement & {
-	initialRelay: InitialRelay; containerName: string; outputDirectory: string;
+	initialRelay: InitialRelay; initialMeasurement: InitialMeasurement; containerName: string; imageReference: string; outputDirectory: string;
 	initialPodUid: string; initialContainerId: string; networkPolicyUidSha256: string; networkPolicySpecSha256: string;
 };
-type Kube = (args: string[], timeout: number, input?: string) => string;
-const receiptFile = "initial-model-egress.receipt.json";
-const encode = (scope: object, observation?: Observation) =>
-	JSON.stringify({ scope, observation, modelConnection: "unproven", submitted: false }) + "\n";
-
+type Kube = (args: string[], timeout: number) => string;
 // This is the existing immutable intent, not evidence that a Host accepted it.
 // Hash the exact bytes (no token or private key is written to this file).
-function readIntent(job: Measurement, approval: InitialRelay, directory: string) {
-	// A checkpoint is not an independent Host response. Check it before
-	// both the observation and the log, including when a receipt is absent.
-	assert(!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false }), drift);
-	checkInitialMeasurement(job.initialMeasurement);
+type Attempt = InitialRelay | { runId: string; attempt: string; startedAt: number };
+function readIntent(job: Measurement, approval: Attempt, directory: string) {
+	const initial = "pendingAt" in approval;
+	if (initial) {
+		assert(job.initialMeasurement, drift);
+		checkInitialMeasurement(job.initialMeasurement);
+	} else {
+		assert(isNamedP3Measurement(job) && approval.attempt === "1" && /^[1-9]\d{0,15}$/u.test(approval.runId), drift);
+	}
 	const bytes = privateBytesSync(join(directory, "submit-intent.json"));
 	const intent = JSON.parse(bytes.toString());
 	const { containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } = intent;
 	// Facts about Host acceptance, connections and writes do not exist at intent time.
 	assert(Object.keys(intent).every(key => [
 		"sourceCommit", "imageDigest", "frozen", "authorizationRecordId", "submittedAt", "configurationRevision",
-		"namespace", "podUid", "grantId", "requestDigest", "initialRelay", "initialMeasurement", "templateId",
-		"containerSha256", "networkPolicyUidSha256", "networkPolicySpecSha256",
+		"namespace", "podUid", "grantId", "requestDigest",
+		...(initial ? ["initialRelay", "initialMeasurement", "templateId", "containerSha256",
+			"networkPolicyUidSha256", "networkPolicySpecSha256"] : []),
 	].includes(key)) && bytes.equals(Buffer.from(JSON.stringify(intent) + "\n")) && /^(codex|pi|claude|opencode)$/u.test(job.templateId) &&
 		/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && intent.namespace === job.validationContext.namespace &&
 		job.validationContext.sourceCommit === p3Application && intent.sourceCommit === p3Application &&
-		intent.templateId === job.templateId && intent.imageDigest === job.imageDigest &&
+		intent.imageDigest === job.imageDigest &&
 		intent.configurationRevision === job.configurationRevision && Number.isSafeInteger(intent.submittedAt) && intent.submittedAt <= Date.now() &&
-		approval.pendingAt <= intent.submittedAt && intent.submittedAt < approval.deadline &&
-		[intent.podUid, intent.frozen.executionId, intent.grantId, intent.authorizationRecordId].every(id => typeof id === "string" && id) &&
-		[intent.requestDigest, containerSha256, networkPolicyUidSha256, networkPolicySpecSha256].every(sha) &&
-		isDeepStrictEqual(intent.initialRelay, approval) &&
-		isDeepStrictEqual(intent.initialMeasurement, job.initialMeasurement), drift);
+		(initial ? approval.pendingAt <= intent.submittedAt && intent.submittedAt < approval.deadline :
+			approval.startedAt <= intent.submittedAt && intent.submittedAt < p3Deadline) &&
+		[intent.podUid, intent.frozen.executionId, intent.grantId, intent.authorizationRecordId, intent.frozen.requestId,
+			intent.frozen.traceId, intent.frozen.principal?.id, intent.frozen.agentId, intent.frozen.turnId,
+			intent.frozen.conversationId, intent.frozen.keyBinding?.ciphertextRef].every(id => typeof id === "string" && id) &&
+		intent.frozen.sessionGeneration === 1 && intent.frozen.hostSessionRef === null && intent.frozen.keyBinding.version === 1 &&
+		sha(intent.requestDigest) && (!initial || (intent.templateId === job.templateId &&
+			[containerSha256, networkPolicyUidSha256, networkPolicySpecSha256].every(sha) &&
+			isDeepStrictEqual(intent.initialRelay, approval) && isDeepStrictEqual(intent.initialMeasurement, job.initialMeasurement))) &&
+		intent.frozen.operation?.kind === "execution" && intent.frozen.operation.id === intent.frozen.executionId &&
+		intent.frozen.operation.deliveryFence === 1 && intent.frozen.operation.executionDeliveryFence === 1 &&
+		intent.frozen.executionSource === "eval" && intent.frozen.channelId === "isolated-template-validation" &&
+		intent.frozen.principal?.kind === "application" && intent.frozen.keyBinding?.purpose === "agent-default" &&
+		intent.frozen.keyBinding.subjectId === intent.frozen.agentId, drift);
 	return { intent, scope: { ...approval, ...job.initialMeasurement, templateId: job.templateId, imageDigest: job.imageDigest,
 		intentSha256: hash(bytes), executionSha256: hash(intent.frozen.executionId), podUidSha256: hash(intent.podUid),
 		containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } };
@@ -94,7 +113,7 @@ function runnerIntent(job: Runner) {
 type Resource = { metadata: { uid: string; name: string; namespace: string; deletionTimestamp?: string } };
 type Runtime = Resource & Parameters<typeof checkInitialRuntime>[1] & {
 	metadata: { labels: Record<string, string> };
-	spec: { hostNetwork?: boolean; hostAliases?: unknown[]; dnsConfig?: unknown; dnsPolicy: string };
+	spec: { hostNetwork?: boolean; hostAliases?: unknown[]; dnsConfig?: unknown; dnsPolicy: string; containers: { image: string }[] };
 };
 type Policy = Resource & { spec: { ingress?: unknown[]; podSelector: { matchLabels: Record<string, string> } } };
 
@@ -103,6 +122,7 @@ function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
 		assert(metadata.name === job.containerName && metadata.namespace === job.validationContext.namespace &&
 			!metadata.deletionTimestamp, drift);
 	}
+	assert(pod.spec.containers[0]?.image === job.imageReference && job.imageReference.endsWith("@" + job.imageDigest), drift);
 	assert(!pod.spec.hostNetwork && !pod.spec.hostAliases?.length && !pod.spec.dnsConfig && pod.spec.dnsPolicy === "ClusterFirst", drift);
 	const labels = Object.entries(policy.spec.podSelector.matchLabels);
 	assert(labels.length && labels.every(([key, value]) => pod.metadata.labels[key] === value) &&
@@ -110,90 +130,108 @@ function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
 		hash(JSON.stringify({ ...policy.spec, ingress: policy.spec.ingress ?? [] })) === job.networkPolicySpecSha256, drift);
 }
 
-function checkedObservation(job: Target, result: Observation, bindingSha256: string, earliest: number, deadline: number) {
-	const { startedAt, checkedAt, dnsExpiresAt, peers } = result;
-	const addresses = job.modelEgress.map(entry => entry.destination.ip);
-	const port = Number(new URL(job.approvedRelayOrigin).port || 443);
-	assert([startedAt, checkedAt, dnsExpiresAt].every(Number.isSafeInteger) && earliest <= startedAt &&
-		startedAt <= checkedAt && checkedAt <= Date.now() && checkedAt < Math.min(deadline, dnsExpiresAt) &&
-		Array.isArray(peers) && peers.length === addresses.length && peers.every(peer => sha(peer.certificateSha256)), drift);
-	const expected = { bindingSha256, originSha256: hash(job.approvedRelayOrigin), port, startedAt, dnsExpiresAt, checkedAt,
-		peers: addresses.map((ip, i) => ({ addressSha256: hash(ip), certificateSha256: peers[i]!.certificateSha256 })) };
-	assert(isDeepStrictEqual(result, expected), drift);
-	return expected;
-}
-
-// The deployment removes the measurement directory after saving its protected
-// log. Reconstruct only the fixed fields for that log. Never copy child output,
-// the intent, or a file supplied by a subprocess into it.
-export function initialEgressLog(job: Measurement, approval: InitialRelay, directory: string) {
-	try {
-		const { scope } = readIntent(job, approval, directory);
-		// A stopped child can leave only the intent. Keep its original identity
-		// without turning the missing observation into proof of zero writes.
-		if (!lstatSync(join(directory, receiptFile), { throwIfNoEntry: false }))
-			return "initial-model-egress " + JSON.stringify({ scope, modelConnection: "unproven", submitted: "unknown" }) + "\n";
-		const bytes = privateBytesSync(join(directory, receiptFile)).toString();
-		const { observation } = JSON.parse(bytes);
-		const record = encode(scope, observation === undefined ? undefined :
-			checkedObservation(job, observation, digest(scope), approval.pendingAt, approval.deadline));
-		assert(record === bytes, drift);
-		return "initial-model-egress " + record;
-	} catch {
-		return "initial-model-egress unavailable\n";
-	}
-}
-
-// Called only for this first installation, after the durable submit intent and
-// immediately before handing a turn (including its credential) to the Host.
-export function checkInitialModelEgress(job: Runner, intentSha256: string, deadline: number, kube: Kube): never {
-	const approval = job.initialRelay;
-	assert(approval, drift);
-	checkInitialRelayBinding(job, process.env, approval, deadline);
-	const { scope } = runnerIntent(job);
-	assert(scope.intentSha256 === intentSha256, drift);
-	const bindingSha256 = digest(scope);
-	const timeout = () => {
+// Check the deployed policy and the actual instance against the original
+// layout. This is not a second DNS/TLS client or a grant to send a Turn.
+export function checkInitialModelEgress(job: Runner, intentSha256: string, deadline: number, kube: Kube) {
+	const current = () => {
+		checkInitialRelayBinding(job, process.env, job.initialRelay, deadline);
+		assert(!lstatSync(join(job.outputDirectory, "in-flight.json"), { throwIfNoEntry: false }), drift);
+		assert(runnerIntent(job).scope.intentSha256 === intentSha256, drift);
+	};
+	const read = (resource: string) => {
 		const left = deadline - Date.now();
 		assert(left > 0, drift);
-		return Math.min(10_000, left);
+		return JSON.parse(kube(["get", resource, job.containerName, "-o", "json"], Math.min(10_000, left)));
 	};
-	const current = () => {
-		const read = (resource: string) => JSON.parse(kube(["get", resource, job.containerName, "-o", "json"], timeout()));
-		const pod = read("pod");
-		checkInitialRuntime(job, pod);
-		checkNetwork(job, pod, read("networkpolicy"));
-	};
-	const file = join(job.outputDirectory, receiptFile);
-	assert(!lstatSync(file, { throwIfNoEntry: false }), drift);
-	let observation: Observation | undefined;
-	try {
-		current();
-		const { approvedRelayOrigin: origin, modelEgress, dnsEgress } = job;
-		const port = Number(new URL(origin).port || 443);
-		assert(modelEgress.every(entry => entry.port === port) && dnsEgress.every(entry => entry.ip), drift);
-		const addresses = modelEgress.map(entry => entry.destination.ip);
-		const resolvers = dnsEgress.map(entry => entry.ip);
-		const script = readFileSync(new URL("./template-model-egress-pod.mts", import.meta.url), "utf8") +
-			'\nimport { readFileSync } from "node:fs";\n' +
-			'try { process.stdout.write(JSON.stringify(await observeRelay(JSON.parse(readFileSync(0,"utf8"))))); } catch { process.exitCode = 1; }';
-		const sentAt = Date.now();
-		const result: Observation = JSON.parse(kube(["exec", job.containerName, "-c", "runtime", "-i", "--",
-			"node", "--input-type=module-typescript", "-e", script], timeout(),
-			JSON.stringify({ origin, addresses, resolvers, bindingSha256, pendingAt: approval.pendingAt, deadline })));
-		current();
-		const expected = checkedObservation(job, result, bindingSha256, sentAt, deadline);
-		assert(Date.now() < Math.min(deadline, expected.dnsExpiresAt), drift);
-		observation = expected;
-	} catch {
-		// Do not forward Pod output, DNS answers, addresses or native errors.
+	current();
+	const pod = read("pod");
+	checkInitialRuntime(job, pod);
+	checkNetwork(job, pod, read("networkpolicy"));
+	current();
+}
+
+// A successful private child must have returned all of this operation's
+// original evidence, including retirement of the same owned Pod. Never use
+// a checkpoint to resume a call or to choose a Host session for reads.
+function completedMeasurement(job: Measurement, directory: string, intent: any) {
+	const files = protectedEvidenceFiles(job.templateId);
+	const read = (name: string) => privateBytesSync(join(directory, name));
+	const parse = (bytes: Buffer) => JSON.parse(bytes.toString("utf8"));
+	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = intent;
+	const { accepted, ...original } = parse(read("in-flight.json"));
+	assert(isDeepStrictEqual(original, { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt }) &&
+		typeof accepted.hostSessionRef === "string" && accepted.hostSessionRef &&
+		["running", "completed"].includes(accepted.result?.status) && isDeepStrictEqual(accepted, {
+			schemaVersion: 4, operationId: frozen.executionId, hostSessionRef: accepted.hostSessionRef,
+			result: { outcome: "accepted", status: accepted.result.status },
+		}), drift);
+	const model = parse(read(files.model));
+	const candidate = read(files.candidate), preflight = read(files.validation), capacity = read(files.capacity);
+	const validated = parse(candidate), projected = parse(preflight), measured = parse(capacity);
+	for (const item of [model, validated, projected])
+		assert(item.templateId === job.templateId && item.sourceCommit === sourceCommit && item.imageDigest === imageDigest &&
+			item.configurationRevision === job.configurationRevision && item.modelId === job.modelId &&
+			item.executionId === frozen.executionId && item.validatedAt === model.validatedAt, drift);
+	assert(model.schemaVersion === 1 && model.scope === "isolated-template-real-model" &&
+		model.resumedExistingExecution === false && model.hostSessionRefSha256 === hash(accepted.hostSessionRef) &&
+		model.operatorApprovalRef === job.operatorApprovalRef && model.runtimeConfigVersion === job.runtimeConfigVersion &&
+		model.approvedRelayOriginSha256 === hash(new URL(job.approvedRelayOrigin).origin) &&
+		model.submittedAt === submittedAt && Number.isSafeInteger(model.validatedAt) && submittedAt <= model.validatedAt &&
+		model.validatedAt <= Date.now() && model.replySha256 === hash(templatePreflightExpectedReply) &&
+		model.replyMatched === true && model.terminalStatus === "completed" && model.transport === job.transport &&
+		model.modelFactSource === "protected-driver-journal" && Number.isSafeInteger(model.modelOperationCount) &&
+		model.modelOperationCount > 0 && model.modelOperationRefs?.length === model.modelOperationCount &&
+		Array.isArray(model.modelOperationRefs) && model.modelOperationRefs.every(sha) &&
+		new Set(model.modelOperationRefs).size === model.modelOperationCount && projected.modelOperationCount === model.modelOperationCount &&
+		projected.terminalStatus === "completed" && projected.transport === job.transport &&
+		isDeepStrictEqual(projected.validationTarget, job.validationContext) &&
+		validated.driver === job.driver && validated.status === "passed" && validated.evidenceKind === "real-runtime-model" &&
+		measured.submittedAt === submittedAt && measured.completedAt === model.validatedAt &&
+		measured.modelOperationCount === model.modelOperationCount && measured.terminalStatus === "completed" &&
+		measured.replyMatched === true && sha(measured.networkPolicyUidSha256) && sha(measured.networkPolicySpecSha256) &&
+		(!job.initialMeasurement || (measured.networkPolicyUidSha256 === intent.networkPolicyUidSha256 &&
+			measured.networkPolicySpecSha256 === intent.networkPolicySpecSha256)), drift);
+	return { original: { candidate: hash(candidate), preflight: hash(preflight), capacity: hash(capacity) },
+		modelOperationCount: model.modelOperationCount, policy: measured.networkPolicyUidSha256 };
+}
+
+function retiredMeasurement(job: Measurement, directory: string, intent: any, policy: string) {
+	const { sourceCommit, imageDigest, frozen } = intent;
+	const owned = JSON.parse(privateBytesSync(join(directory, protectedEvidenceFiles(job.templateId).ownership)).toString());
+	const kinds = ["Pod", "Secret", "PersistentVolumeClaim", "ServiceAccount", "NetworkPolicy"];
+	assert(owned.schemaVersion === 1 && owned.kind === "ack-template-owned-resources" && owned.templateId === job.templateId &&
+		owned.namespace === intent.namespace && owned.sourceCommit === sourceCommit && owned.imageDigest === imageDigest &&
+		typeof owned.owner === "string" && owned.owner && frozen.agentId === "template-validation-agent-" + job.templateId + "-" + owned.owner.slice(0, 8) &&
+		Array.isArray(owned.resources) && owned.resources.length === kinds.length, drift);
+	for (const kind of kinds) {
+		const resource = owned.resources.find((item: { kind: string }) => item.kind === kind);
+		assert(typeof resource?.uid === "string" && resource.uid && resource.name === "ack-preflight-" + job.templateId + "-" + owned.owner.slice(0, 8) &&
+			(resource.state === "deleted" || resource.state === "absent"), drift);
+		if (kind === "Pod") {
+			assert(resource.uid === intent.podUid, drift);
+			if (job.transport || job.driver === "codex") assert(frozen.conversationId === resource.name, drift);
+		}
+		if (kind === "NetworkPolicy") assert(hash(resource.uid) === policy, drift);
 	}
-	const bytes = encode(scope, observation);
-	writeFileSync(file, bytes, { mode: 0o600, flag: "wx", flush: true });
-	assert(privateBytesSync(file).toString() === bytes && observation &&
-		Date.now() < Math.min(deadline, observation.dnsExpiresAt), drift);
-	// 510c6e9f opens a different socket in codex-model-transport.ts or
-	// messages-model-transport.ts. Neither accepts this socket or exposes its
-	// own peer before sending. An exec observation can never authorize fetch.
-	throw new Error("PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED");
+}
+
+// The writer retains a verified prefix even if the process dies during cleanup.
+// The private files are evidence only for this fresh invocation, not a restart.
+export function previewMeasurementResult(job: Measurement, approval: Attempt, directory: string, exited: boolean) {
+	const label = "pendingAt" in approval ? "initial-model-egress" : job.paseoStdioCandidate ? "paseo-stdio" : "claude-paseo";
+	const line = (record: object) => label + " " + JSON.stringify(record) + "\n";
+	let log = label + " unavailable\n";
+	try {
+		const { intent, scope } = readIntent(job, approval, directory);
+		log = line({ scope, submitted: "unknown" });
+		const { original, modelOperationCount, policy } = completedMeasurement(job, directory, intent);
+		const completed = { scope, terminalStatus: "completed", modelOperationCount };
+		log = line({ ...completed, cleanup: "unknown" });
+		retiredMeasurement(job, directory, intent, policy);
+		log = line({ ...completed, cleanup: "verified" });
+		if (exited) return { original, log };
+	} catch {
+		// A checkpoint by itself is never evidence of Host or model acceptance.
+	}
+	return { log, original: undefined };
 }

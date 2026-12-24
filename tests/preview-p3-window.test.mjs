@@ -212,7 +212,7 @@ for (const mode of [
 		const { initialRelay, ...target } = initialTarget(end);
 		const { publicKey } = generateKeyPairSync("ed25519");
 		const jobs = new Map();
-		const prepared = ["codex", "pi", "opencode", "claude"].map((id) => {
+		const prepared = ["codex", "claude", "opencode", "pi"].map((id) => {
 			const directory =
 				mode === "another-directory" && id === "claude"
 					? join(root, "another")
@@ -370,7 +370,7 @@ for (const mode of [
 		if (["repeat", "extra-message", "lost-pipe", "job-changed"].includes(mode))
 			assert(stopped);
 		if (mode === "next-template")
-			assert.match(record, /PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED/);
+			assert.match(record, /TEMPLATE_PREFLIGHT_BINDING_INVALID/);
 		if (mode === "timeout") assert.match(record, /code=TIMEOUT/);
 		if (mode === "unknown-submit")
 			assert.equal(
