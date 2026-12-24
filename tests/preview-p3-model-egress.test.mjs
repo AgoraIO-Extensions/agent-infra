@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import {
 	mkdtempSync,
 	readFileSync,
@@ -11,8 +11,10 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { initialMeasurement } from "../deploy/ack/preview-initial-measurement.ts";
 import {
 	checkInitialModelEgress,
+	checkInitialReadback,
 	checkInitialRelayBinding,
 	initialEgressLog,
 } from "../deploy/ack/template-model-egress.ts";
@@ -199,6 +201,9 @@ for (const mode of [
 	"labels",
 	"container",
 	"policy",
+	"grant",
+	"issuer",
+	"key-id",
 	"timeout",
 	"redirect",
 	"missing",
@@ -232,9 +237,19 @@ for (const mode of [
 			restartCount: 0,
 			containerID: "test-runtime",
 		};
+		const { publicKey } = generateKeyPairSync("ed25519");
+		const grantEnv = [
+			["GRANT_PUBLIC_KEY", publicKey.export({ type: "spki", format: "pem" })],
+			["GRANT_ISSUER", "ack-template-validation"],
+			["GRANT_KEY_ID", "ack-validation-v1"],
+			["WORKER_ID", "ack-template-validator"],
+		].map(([name, value]) => ({ name: "AGENT_INFRA_RUNTIME_" + name, value }));
 		const running = {
 			metadata: { ...meta, uid: "test-pod", labels: { ...labels } },
-			spec: { dnsPolicy: "ClusterFirst" },
+			spec: {
+				dnsPolicy: "ClusterFirst",
+				containers: [{ name: "runtime", env: grantEnv }],
+			},
 			status: { containerStatuses: [runtime] },
 		};
 		if (mode === "dns-override")
@@ -245,6 +260,8 @@ for (const mode of [
 		};
 		const job = {
 			...target,
+			initialMeasurement: initialMeasurement(publicKey),
+			configurationRevision: "fixture-revision",
 			outputDirectory,
 			templateId: "codex",
 			imageDigest: `sha256:${hash("image")}`,
@@ -254,11 +271,32 @@ for (const mode of [
 			networkPolicyUidSha256: hash(policy.metadata.uid),
 			networkPolicySpecSha256: hash(JSON.stringify(policy.spec)),
 		};
+		const intentFile = join(outputDirectory, "submit-intent.json");
+		const intent = {
+			frozen: { executionId: "test-execution" },
+			templateId: job.templateId,
+			containerSha256: hash(job.initialContainerId),
+			networkPolicyUidSha256: job.networkPolicyUidSha256,
+			networkPolicySpecSha256: job.networkPolicySpecSha256,
+			sourceCommit: job.sourceCommit,
+			podUid: job.initialPodUid,
+			imageDigest: job.imageDigest,
+			namespace: job.namespace,
+			configurationRevision: job.configurationRevision,
+			initialRelay: job.initialRelay,
+			initialMeasurement: job.initialMeasurement,
+			requestDigest: hash("original request"),
+			grantId: "test-grant",
+			authorizationRecordId: "test-authorization",
+			submittedAt: start,
+		};
+		const intentBytes = JSON.stringify(intent) + "\n";
+		writeFileSync(intentFile, intentBytes, { mode: 0o600, flag: "wx" });
 		let calls = 0;
 		const verify = () =>
 			checkInitialModelEgress(
 				job,
-				"test-execution",
+				hash(intentBytes),
 				deadline,
 				(args, timeout, stdin) => {
 					assert(timeout > 0 && timeout <= 10000);
@@ -290,6 +328,9 @@ for (const mode of [
 					if (mode === "labels") running.metadata.labels.owner = "other";
 					if (mode === "container") runtime.containerID = "other";
 					if (mode === "policy") policy.spec.egress = [{}];
+					if (mode === "grant") grantEnv[0].value = "swapped";
+					if (mode === "issuer") grantEnv[1].value = "swapped";
+					if (mode === "key-id") grantEnv[2].value = "swapped";
 					if (mode === "late") t.mock.timers.tick(1000);
 					if (mode === "cutoff") t.mock.timers.tick(deadline - start);
 					return JSON.stringify({
@@ -336,28 +377,96 @@ for (const mode of [
 		);
 		assert.equal(readFileSync(file, "utf8"), before);
 		if (mode === "observed") {
+			const {
+				sourceCommit,
+				imageDigest,
+				frozen,
+				authorizationRecordId,
+				submittedAt,
+				requestDigest,
+			} = intent;
+			const checkpoint = {
+				sourceCommit,
+				imageDigest,
+				frozen,
+				authorizationRecordId,
+				submittedAt,
+				intentSha256: hash(intentBytes),
+			};
+			checkInitialReadback(job, checkpoint, requestDigest);
+			for (const change of [
+				{ frozen: { executionId: "other" } },
+				{ intentSha256: hash("other") },
+				{ intentSha256: undefined },
+				{ authorizationRecordId: "other" },
+				{ submittedAt: start + 1 },
+			]) {
+				assert.throws(
+					() =>
+						checkInitialReadback(
+							job,
+							{ ...checkpoint, ...change },
+							requestDigest,
+						),
+					drift,
+				);
+			}
+			assert.throws(
+				() => checkInitialReadback(job, checkpoint, hash("other")),
+				drift,
+			);
+			for (const change of [
+				{ initialMeasurement: initialMeasurement(publicKey) },
+				{ initialRelay: { ...job.initialRelay, runId: "422" } },
+				{ initialRelay: { ...job.initialRelay, attempt: "2" } },
+				{ initialPodUid: "other" },
+				{ initialContainerId: "other" },
+				{ networkPolicyUidSha256: hash("other") },
+				{ networkPolicySpecSha256: hash("other") },
+			]) {
+				assert.throws(
+					() =>
+						checkInitialReadback(
+							{ ...job, ...change },
+							checkpoint,
+							requestDigest,
+						),
+					drift,
+				);
+			}
 			const line = () =>
 				initialEgressLog(job, job.initialRelay, outputDirectory);
 			const absent = "initial-model-egress unavailable\n";
-			assert.equal(line(), absent);
-			const intentFile = join(outputDirectory, "submit-intent.json");
-			const writeIntent = (executionId) =>
+			rmSync(file);
+			assert.deepEqual(
+				JSON.parse(line().slice("initial-model-egress ".length)),
+				{
+					scope: receipt.scope,
+					modelConnection: "unproven",
+					submitted: "unknown",
+				},
+			);
+			writeFileSync(file, before, { mode: 0o600 });
+			for (const change of [
+				{ frozen: { executionId: "another-execution" } },
+				{ grantId: "another-grant" },
+				{ requestDigest: hash("other request") },
+				{ authorizationRecordId: "another-authorization" },
+				{ initialMeasurement: initialMeasurement(publicKey) },
+				{ initialMeasurement: undefined },
+				{ accepted: true },
+				{ operationRef: "invented" },
+				{ submittedAt: start + 1 },
+			]) {
 				writeFileSync(
 					intentFile,
-					JSON.stringify({
-						frozen: { executionId },
-						sourceCommit: job.sourceCommit,
-						podUid: job.initialPodUid,
-						imageDigest: job.imageDigest,
-						namespace: job.namespace,
-						initialRelay: job.initialRelay,
-						unrelated: "private fixture text",
-					}),
-					{ mode: 0o600 },
+					JSON.stringify({ ...intent, ...change }) + "\n",
 				);
-			writeIntent("another-execution");
+				assert.equal(line(), absent);
+			}
+			rmSync(intentFile);
 			assert.equal(line(), absent);
-			writeIntent("test-execution");
+			writeFileSync(intentFile, intentBytes, { mode: 0o600 });
 			// Expiry prevents new writes but cannot erase a historical observation.
 			t.mock.timers.tick(deadline - start);
 			assert.equal(line(), `initial-model-egress ${before}`);

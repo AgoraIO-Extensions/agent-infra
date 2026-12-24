@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import { checkInitialMeasurement, checkInitialRuntime, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 import type { observeRelay } from "./template-model-egress-pod.mts";
 
@@ -39,7 +40,9 @@ export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, ap
 }
 
 type Observation = Awaited<ReturnType<typeof observeRelay>>;
-type Measurement = Target & { templateId: string; imageDigest: string };
+type Measurement = Target & {
+	templateId: string; imageDigest: string; configurationRevision: string; initialMeasurement: InitialMeasurement;
+};
 type Runner = Measurement & {
 	initialRelay: InitialRelay; containerName: string; outputDirectory: string;
 	initialPodUid: string; initialContainerId: string; networkPolicyUidSha256: string; networkPolicySpecSha256: string;
@@ -48,6 +51,51 @@ type Kube = (args: string[], timeout: number, input?: string) => string;
 const receiptFile = "initial-model-egress.receipt.json";
 const encode = (scope: object, observation?: Observation) =>
 	JSON.stringify({ scope, observation, modelConnection: "unproven", submitted: false }) + "\n";
+
+// This is the existing immutable intent, not evidence that a Host accepted it.
+// Hash the exact bytes (no token or private key is written to this file).
+function readIntent(job: Measurement, approval: InitialRelay, directory: string) {
+	checkInitialMeasurement(job.initialMeasurement);
+	const bytes = privateBytesSync(join(directory, "submit-intent.json")).toString();
+	const intent = JSON.parse(bytes);
+	const { containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } = intent;
+	// Facts about Host acceptance, connections and writes do not exist at intent time.
+	assert(Object.keys(intent).every(key => [
+		"sourceCommit", "imageDigest", "frozen", "authorizationRecordId", "submittedAt", "configurationRevision",
+		"namespace", "podUid", "grantId", "requestDigest", "initialRelay", "initialMeasurement", "templateId",
+		"containerSha256", "networkPolicyUidSha256", "networkPolicySpecSha256",
+	].includes(key)) && bytes === JSON.stringify(intent) + "\n" && /^(codex|pi|claude|opencode)$/u.test(job.templateId) &&
+		/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && intent.namespace === job.validationContext.namespace &&
+		intent.sourceCommit === p3Application && intent.templateId === job.templateId && intent.imageDigest === job.imageDigest &&
+		intent.configurationRevision === job.configurationRevision && Number.isSafeInteger(intent.submittedAt) && intent.submittedAt <= Date.now() &&
+		approval.pendingAt <= intent.submittedAt && intent.submittedAt < approval.deadline &&
+		[intent.podUid, intent.frozen.executionId, intent.grantId, intent.authorizationRecordId].every(id => typeof id === "string" && id) &&
+		[intent.requestDigest, containerSha256, networkPolicyUidSha256, networkPolicySpecSha256].every(sha) &&
+		isDeepStrictEqual(intent.initialRelay, approval) &&
+		isDeepStrictEqual(intent.initialMeasurement, job.initialMeasurement), drift);
+	return { intent, scope: { ...approval, ...job.initialMeasurement, templateId: job.templateId, imageDigest: job.imageDigest,
+		intentSha256: hash(bytes), executionSha256: hash(intent.frozen.executionId), podUidSha256: hash(intent.podUid),
+		containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } };
+}
+
+function runnerIntent(job: Runner) {
+	const record = readIntent(job, job.initialRelay, job.outputDirectory);
+	const { intent } = record;
+	assert(job.initialPodUid && job.initialContainerId && intent.podUid === job.initialPodUid &&
+		intent.containerSha256 === hash(job.initialContainerId) && intent.networkPolicyUidSha256 === job.networkPolicyUidSha256 &&
+		intent.networkPolicySpecSha256 === job.networkPolicySpecSha256, drift);
+	return record;
+}
+
+// Recovery can only read the original execution. In particular, a checkpoint
+// for another Pod, grant, attempt or execution must not cause even a renewal.
+export function checkInitialReadback(job: Runner, checkpoint: Record<string, unknown>, requestDigest: string) {
+	const { intent, scope } = runnerIntent(job);
+	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = intent;
+	const { accepted: _accepted, ...recorded } = checkpoint;
+	assert(intent.requestDigest === requestDigest && isDeepStrictEqual(recorded,
+			{ sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt, intentSha256: scope.intentSha256 }), drift);
+}
 
 function checkedObservation(job: Target, result: Observation, bindingSha256: string, earliest: number, deadline: number) {
 	const { startedAt, checkedAt, dnsExpiresAt, peers } = result;
@@ -67,19 +115,16 @@ function checkedObservation(job: Target, result: Observation, bindingSha256: str
 // the intent, or a file supplied by a subprocess into it.
 export function initialEgressLog(job: Measurement, approval: InitialRelay, directory: string) {
 	try {
-		const intent = JSON.parse(privateBytesSync(join(directory, "submit-intent.json")).toString());
+		const { scope } = readIntent(job, approval, directory);
+		// A stopped child can leave only the intent. Keep its original identity
+		// without turning the missing observation into proof of zero writes.
+		if (!lstatSync(join(directory, receiptFile), { throwIfNoEntry: false }))
+			return "initial-model-egress " + JSON.stringify({ scope, modelConnection: "unproven", submitted: "unknown" }) + "\n";
+		assert(!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false }), drift);
 		const bytes = privateBytesSync(join(directory, receiptFile)).toString();
-		const { scope, observation } = JSON.parse(bytes);
-		const { containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 } = scope;
-		assert([containerSha256, networkPolicyUidSha256, networkPolicySpecSha256].every(sha) &&
-			/^(codex|pi|claude|opencode)$/u.test(job.templateId) && /^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) &&
-			intent.namespace === job.validationContext.namespace && intent.sourceCommit === p3Application &&
-			intent.imageDigest === job.imageDigest && isDeepStrictEqual(intent.initialRelay, approval), drift);
-		const expected = { ...approval, templateId: job.templateId, imageDigest: job.imageDigest,
-			executionSha256: hash(intent.frozen.executionId), podUidSha256: hash(intent.podUid),
-			containerSha256, networkPolicyUidSha256, networkPolicySpecSha256 };
-		const record = encode(expected, observation === undefined ? undefined :
-			checkedObservation(job, observation, digest(expected), approval.pendingAt, approval.deadline));
+		const { observation } = JSON.parse(bytes);
+		const record = encode(scope, observation === undefined ? undefined :
+			checkedObservation(job, observation, digest(scope), approval.pendingAt, approval.deadline));
 		assert(record === bytes, drift);
 		return "initial-model-egress " + record;
 	} catch {
@@ -89,14 +134,13 @@ export function initialEgressLog(job: Measurement, approval: InitialRelay, direc
 
 // Called only for this first installation, after the durable submit intent and
 // immediately before handing a turn (including its credential) to the Host.
-export function checkInitialModelEgress(job: Runner, executionId: string, deadline: number, kube: Kube): never {
+export function checkInitialModelEgress(job: Runner, intentSha256: string, deadline: number, kube: Kube): never {
 	const approval = job.initialRelay;
 	assert(approval, drift);
 	checkInitialRelayBinding(job, process.env, approval, deadline);
-	const { initialPodUid, initialContainerId, networkPolicyUidSha256, networkPolicySpecSha256 } = job;
-	assert(initialPodUid && initialContainerId && sha(networkPolicyUidSha256) && sha(networkPolicySpecSha256), drift);
-	const scope = { ...approval, templateId: job.templateId, imageDigest: job.imageDigest, executionSha256: hash(executionId),
-		podUidSha256: hash(initialPodUid), containerSha256: hash(initialContainerId), networkPolicyUidSha256, networkPolicySpecSha256 };
+	const { networkPolicyUidSha256, networkPolicySpecSha256 } = job;
+	const { scope } = runnerIntent(job);
+	assert(scope.intentSha256 === intentSha256, drift);
 	const bindingSha256 = digest(scope);
 	const timeout = () => {
 		const left = deadline - Date.now();
@@ -111,10 +155,8 @@ export function checkInitialModelEgress(job: Runner, executionId: string, deadli
 			return value;
 		};
 		const pod = read("pod");
-		const runtime = pod.status?.containerStatuses?.find((c: { name: string }) => c.name === "runtime");
-		assert(pod.metadata.uid === initialPodUid && !pod.spec.hostNetwork &&
-			!pod.spec.hostAliases?.length && !pod.spec.dnsConfig && pod.spec.dnsPolicy === "ClusterFirst" &&
-			runtime?.containerID === initialContainerId && runtime.ready && runtime.restartCount === 0, drift);
+		checkInitialRuntime(job, pod);
+		assert(!pod.spec.hostNetwork && !pod.spec.hostAliases?.length && !pod.spec.dnsConfig && pod.spec.dnsPolicy === "ClusterFirst", drift);
 		const policy = read("networkpolicy");
 		const labels = Object.entries(policy.spec.podSelector.matchLabels);
 		assert(labels.length && labels.every(([key, value]) => pod.metadata.labels[key] === value) &&

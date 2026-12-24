@@ -93,7 +93,9 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
-	if ((initial === undefined) !== (c.initialRelay === undefined)) throw new Error("PREFLIGHT_NETWORK_DRIFT");
+	if ((initial === undefined) !== (c.initialRelay === undefined) ||
+		(initial === undefined) !== (c.initialMeasurement === undefined) ||
+		(initial && (!managedForward || !process.connected))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	const protectedSubmit = c.namespace === "agent-infra";
 	if (protectedSubmit !== Boolean(protection) || (protection &&
 		(process.env.AGENT_INFRA_PRODUCTION_PHASE !== "apply" || !/^template-validation-[a-z0-9-]+$/u.test(c.protectedValidationId ?? "") ||
@@ -124,6 +126,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	], { encoding: "utf8", stdio: protection || timeout !== undefined ? "pipe" : undefined, input, timeout, killSignal: "SIGKILL" }).trim();
 	const kube = (...args: string[]) => runKubectl(args);
  const pod=JSON.parse(kube("get","pod",c.containerName,"-o","json"));
+	const measurement = initial && await import("./preview-initial-measurement.ts");
+	if (initial && measurement) {
+		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
+		checkInitialRelayBinding(c, process.env, c.initialRelay, initial.deadline);
+		measurement.checkInitialRuntime(c, pod);
+	}
 	const mirrorPull = c.qualificationMirrorPullSecret;
 	if (mirrorPull !== undefined &&
 		(!qualificationDiagnostics || c.namespace !== recoveryNamespace || c.templateId !== "codex" ||
@@ -238,7 +246,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
 			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
-			process.send({ podUid: pod.metadata.uid }, (error: Error | null) => { if (error) reject(error); });
+			process.send({ podUid: pod.metadata.uid, ...(initial && { jobSha256: hash(jobBytes) }) },
+				(error: Error | null) => { if (error) reject(error); });
 		});
 		process.disconnect();
 	}
@@ -248,10 +257,10 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		issuer: c.grantIssuer, workerId: c.workerId, keyId: c.grantKeyId,
 		privateKey: protection?.signingKey ?? createPrivateKey(await privateFile(c.grantPrivateKeyFile)),
 	};
+	measurement?.checkInitialSigner(c.initialMeasurement, signing.privateKey);
 	const signer = createWorkerRuntimeGrantSignerV4(signing);
 	setStage("private-inputs-check");
 	const serviceToken = await readTemplateServiceToken(c);
-	const relayKey = protectedSubmit ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	let resume: any;
     const checkpointPath = join(c.outputDirectory, "in-flight.json");
     try {
@@ -260,6 +269,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
     } catch(error: any) { if (error.code !== "ENOENT") throw error; }
     const id = resume?.frozen.executionId ?? c.protectedValidationId ?? `template-validation-${randomUUID()}`;
 	if (protectedSubmit && resume) fail();
+	const initialReadback = Boolean(initial && resume);
+	const relayKey = protectedSubmit || initialReadback ? undefined : (await privateFile(c.relayKeyFile)).trim();
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
 	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
 	const agentId = c.agentId;
@@ -276,6 +287,10 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			ciphertextRef: `validation-key-${randomUUID()}`, version: 1 },
 	};
 	if (executorBinding && (frozen.agentId !== executorBinding.agentId || frozen.conversationId !== executorBinding.conversationId || frozen.sessionGeneration !== executorBinding.sessionGeneration)) fail();
+	if (initialReadback && (frozen.agentId !== agentId || frozen.keyBinding?.subjectId !== agentId ||
+		(boundConversationId && frozen.conversationId !== boundConversationId) || frozen.channelId !== "isolated-template-validation" ||
+		frozen.operation?.id !== id || frozen.sessionGeneration !== 1 || frozen.operation?.deliveryFence !== 1 ||
+		frozen.operation?.executionDeliveryFence !== 1)) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	setStage("turn-request-schema");
 	const unsigned = contracts.RuntimeSubmitTurnRequestV4Schema.parse({
 		schemaVersion: 4, ...frozen,
@@ -284,11 +299,19 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
 	});
 	setStage("sign-and-verify");
-	const grant = signer.sign(unsigned, authorizationRecordId);
-	const claims = signer.verify(grant);
-	const businessRequest = { ...unsigned, grant };
+	if (initialReadback) {
+		const { checkInitialReadback } = await import("./template-model-egress.ts");
+		try {
+			checkInitialReadback(c, resume, await contracts.runtimeRequestDigestV4(unsigned));
+		} catch {
+			throw new Error("PREFLIGHT_NETWORK_DRIFT");
+		}
+	}
+	const grant = initialReadback ? undefined : signer.sign(unsigned, authorizationRecordId);
+	const claims = grant && signer.verify(grant);
+	const businessRequest = grant && { ...unsigned, grant };
 	setStage("private-key-context-schema");
-	const privateKeyField = protectedSubmit ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
+	const privateKeyField = protectedSubmit || !claims ? undefined : contracts.RuntimePrivateRelayKeyFieldV1Schema.parse({
 		schemaVersion: 1,
 		context: { ...frozen, grantId: claims.grantId, requestDigest: claims.requestDigest },
 		keyDelivery: { relayKey },
@@ -311,6 +334,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		});
 		if (observed?.metadata?.uid !== pod.metadata.uid || observed.metadata.deletionTimestamp)
 			rejectEvidence("bindingInvalid");
+		measurement?.checkInitialRuntime(c, observed);
 	}
 	async function readSdkProof(reader: string, args: string[], output: "count" | "model-facts") {
 		const readFailure = output === "model-facts" ? "modelReadFailed" : "evidenceReadFailed";
@@ -366,13 +390,17 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		}
 		return rejectEvidence(kind);
 	}
+	let intentSha256: string | undefined;
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
-		// Reads and renewals for an already submitted turn keep their original deadlines.
-		if (path === "/internal/runtime/v4/turns" && initial) {
+		// The fixed App has no ordered write path. A recorded acceptance
+		// permits reconciliation only, never another business grant or renewal.
+		if (initial && !(initialReadback && path === "/internal/runtime/v4/events/read")) {
+			if (initialReadback || path !== "/internal/runtime/v4/turns") throw new Error("PREFLIGHT_NETWORK_DRIFT");
 			initial.check();
 			const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-			return checkInitialModelEgress(c, id, initial.deadline, runKubectl);
+			if (!intentSha256) throw new Error("PREFLIGHT_NETWORK_DRIFT");
+			return checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
 		}
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
@@ -391,21 +419,25 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		// The probe signer runs on macOS while Host runs in the owned VM. Wait
         // until the already-signed grant is valid there; do not backdate claims
         // or change any Runtime authorization gate/product deadline.
-        if (!resume) await waitForHostGrant(grant);
+        if (!resume && grant) await waitForHostGrant(grant);
         if (previewDiagnostics) setStage("actual-runtime-submit");
         if (resume && !Number.isSafeInteger(resume.submittedAt)) fail();
         const submittedAt = resume?.submittedAt ?? Date.now();
 		const original = { sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, frozen, authorizationRecordId, submittedAt };
 		if (!resume) {
+			if (!claims) return fail();
 			initial?.check();
 			await mkdir(c.outputDirectory, { recursive: true, mode: 0o700 });
 			const intent = {
 				...original, configurationRevision: c.configurationRevision, namespace: c.namespace,
 				podUid: pod.metadata.uid, grantId: claims.grantId, requestDigest: claims.requestDigest,
-				...(initial && { initialRelay: c.initialRelay }),
+				...(initial && { initialRelay: c.initialRelay, initialMeasurement: c.initialMeasurement,
+					templateId: c.templateId, containerSha256: hash(c.initialContainerId),
+					networkPolicyUidSha256: c.networkPolicyUidSha256, networkPolicySpecSha256: c.networkPolicySpecSha256 }),
 			};
+			const intentBytes = JSON.stringify(intent) + "\n";
 			try {
-				await writeFile(join(c.outputDirectory, "submit-intent.json"), JSON.stringify(intent) + "\n", {
+				await writeFile(join(c.outputDirectory, "submit-intent.json"), intentBytes, {
 					flag: "wx", mode: 0o600, flush: true,
 				});
 			} catch (error) {
@@ -418,9 +450,10 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			} finally {
 				await directory.close();
 			}
+			if (initial) intentSha256 = hash(intentBytes);
 		}
 		const accepted = contracts.RuntimeOperationResponseV4Schema.parse(
-			resume ? resume.accepted : protection ? await protection.submit(businessRequest, controller.signal) :
+			resume ? resume.accepted : !businessRequest ? fail() : protection ? await protection.submit(businessRequest, controller.signal) :
 				await post("/internal/runtime/v4/turns", { businessRequest, privateKeyField }),
 		);
 		// When the response itself reports a terminal, this is its first observation; later writes must not move it.
@@ -428,7 +461,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		if (previewDiagnostics) setStage("terminal-evidence");
 		if (!resume) {
 			await withEvidenceDiagnostic("evidenceWriteFailed", () =>
-				writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" }));
+				writeFile(checkpointPath, JSON.stringify({ ...original, accepted, ...(initial && { intentSha256 }) }) + "\n", { mode: 0o600, flag: "wx" }));
 		}
 		if (accepted.operationId !== id) rejectEvidence("bindingInvalid");
 		if (accepted.result.outcome !== "accepted") {
@@ -447,7 +480,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			});
 			const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
 			await waitForHostGrant(eventGrant);
+			if (initialReadback) await verifyPreviewEvidencePod("evidenceReadFailed");
 			const response = await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant });
+			if (initialReadback) await verifyPreviewEvidencePod("evidenceReadFailed");
 			try {
 				return contracts.validateRuntimeReplayResponseV4(response, read);
 			} catch (error) {
@@ -563,9 +598,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
 				fact.model.reasoningLevel === c.reasoningLevel;
 		}
-		const renew = createTemplateExecutionRenewal({
+		const renew = initialReadback ? undefined : createTemplateExecutionRenewal({
 			request: unsigned, hostSessionRef: accepted.hostSessionRef,
-			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims.expiresAt,
+			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims!.expiresAt,
 			signing: {
 				...signing,
 				now: () => Date.now(),
@@ -579,7 +614,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				setStage("terminal-wait");
 			}
 			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
-			await renew();
+			await renew?.();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
 			if (projectNativeClaudeDiagnostic) for (const event of replay.events) {

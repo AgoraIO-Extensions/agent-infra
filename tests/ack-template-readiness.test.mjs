@@ -6,6 +6,7 @@ import {
 	lstat,
 	mkdir,
 	mkdtemp,
+	open,
 	readdir,
 	readFile,
 	realpath,
@@ -19,10 +20,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
+import {
+	cacheIdForTemplatePreflight,
+	prepareTemplatePreflight,
+} from "../deploy/ack/prepare-template-preflight.ts";
+import {
+	checkInitialGrant,
+	checkInitialSigner,
+	initialMeasurement,
+	runInitialMeasurement,
+} from "../deploy/ack/preview-initial-measurement.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
+import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import { templatePreflightExpectedReply } from "../deploy/ack/production-template-measurement.ts";
 import { publishSingleAgentTemplateValidation } from "../deploy/ack/runtime-inputs.ts";
-import { initialEgressLog } from "../deploy/ack/template-model-egress.ts";
 import * as preflight from "../deploy/ack/template-model-preflight.mjs";
 import {
 	productionTemplatePreflightFailureCodes,
@@ -2510,6 +2521,58 @@ test("preview FD4 accepts the fixed Claude evidence code only on a complete term
 	);
 });
 
+// Use the real four-job preparation and writer. The first Pi measurement
+// must stop on the fixed App, even when two attempts were configured.
+async function prepareInitialBatch(stage, job, publicKey) {
+	const { initialRelay, ...original } = job;
+	const jobs = new Map();
+	const files = [];
+	const images = {};
+	const save = async (name, value) => {
+		const file = join(stage, name);
+		await writeFile(file, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+		return file;
+	};
+	await save("synthetic-cluster", {});
+	for (const templateId of ["pi", "codex", "opencode", "claude"]) {
+		const item = {
+			...original,
+			templateId,
+			driver: templateId === "opencode" ? "acp" : templateId,
+			protocol:
+				templateId === "codex" ? "openai-responses-v1" : baseJob.protocol,
+		};
+		files.push(await save(templateId + ".job.json", item));
+		jobs.set(templateId, validateTemplatePreflightJob(item));
+		images[templateId] = {
+			repository: item.imageReference.split("@")[0],
+			digest: item.imageDigest,
+		};
+	}
+	const prepared = await prepareTemplatePreflight(
+		await save("jobs.json", { schemaVersion: 1, jobs: files }),
+		await save("images.json", {
+			schemaVersion: 1,
+			commitSha: job.sourceCommit,
+			platform: "linux/amd64",
+			images,
+		}),
+		stage,
+		job.worktree,
+		job.sourceCommit,
+		job.kubeconfig,
+		job.namespace,
+		await save("target.json", job.validationContext),
+	);
+	return {
+		stage,
+		prepared,
+		initialRelay,
+		initialDeadline: p3Deadline,
+		initialBatch: { publicKey, jobs },
+	};
+}
+
 const terminalDiagnostics = {
 	...nativeModelDiagnosticScenarios,
 	"ready-terminal-sdk-turn-binding": "TEMPLATE_PREFLIGHT_BINDING_INVALID",
@@ -2544,6 +2607,7 @@ for (const scenario of [
 	"ready-p3-before-submit",
 	"ready-p3-egress",
 	"ready-p3-egress-cname",
+	"ready-terminal-p3-wrong-attempt",
 	"ready-forward-after-submit",
 	...Object.keys(terminalDiagnostics),
 	"ready-missing-result",
@@ -2568,7 +2632,7 @@ for (const scenario of [
 		const grant = join(directory, "grant.pem");
 		const token = join(directory, "token");
 		const relayKey = join(directory, "relay-key");
-		const { privateKey } = generateKeyPairSync("ed25519");
+		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 		await writeFile(
 			grant,
 			privateKey.export({ type: "pkcs8", format: "pem" }),
@@ -2578,9 +2642,10 @@ for (const scenario of [
 		await writeFile(relayKey, "synthetic-relay-credential-0123456789012345", {
 			mode: 0o600,
 		});
-		const output = join(directory, "output");
+		let output = join(directory, "output");
 		const beforeSubmit = scenario === "ready-p3-before-submit";
 		const afterSubmit = scenario.startsWith("ready-terminal-p3-");
+		const wrongAttempt = scenario === "ready-terminal-p3-wrong-attempt";
 		const cname = scenario === "ready-p3-egress-cname";
 		const egress = scenario === "ready-p3-egress" || cname;
 		const initial = beforeSubmit || afterSubmit || egress;
@@ -2603,7 +2668,10 @@ for (const scenario of [
 				modelEgress: [{ destination: { ip: "192.0.2.1" }, port: 443 }],
 				dnsEgress: [{ ip: "192.0.2.2" }],
 			}),
-			...(initial && initialTarget()),
+			...(initial && {
+				...initialTarget(),
+				kubeconfig: join(directory, "synthetic-cluster"),
+			}),
 			// #5506: a preview measurement loads the render modules from this App source.
 			worktree: repositoryRoot,
 			outputDirectory: output,
@@ -2617,6 +2685,12 @@ for (const scenario of [
 				? { podReadyTimeoutSeconds: 2701 }
 				: {}),
 		};
+		const batch =
+			initial && (await prepareInitialBatch(directory, job, publicKey));
+		if (batch)
+			output =
+				JSON.parse(await readFile(batch.prepared[0], "utf8")).outputDirectory +
+				"-r1";
 		const file = join(directory, "job.json");
 		await writeFile(file, JSON.stringify(job), { mode: 0o600 });
 		await writeFile(
@@ -2923,6 +2997,10 @@ if(args.includes('port-forward')){
 				"PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED",
 			],
 			"ready-p3-egress-cname": ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"],
+			"ready-terminal-p3-wrong-attempt": [
+				"input-preparation",
+				"PREFLIGHT_NETWORK_DRIFT",
+			],
 			"ready-continues": [
 				"runtime-submit",
 				"TEMPLATE_REAL_MODEL_PREFLIGHT_REJECTED",
@@ -2950,8 +3028,8 @@ if(args.includes('port-forward')){
 			scenario === "ready-terminal-native-diagnostic-budget";
 		const preload = join(directory, "runner-fixture.mjs");
 		if (initial) {
-			// Expire at durable intent, or resume an already accepted turn. A
-			// previous acceptance must never require a fresh model request.
+			// Expire at durable intent, or start from a synthetic historical
+			// acceptance. Only event readback can follow the latter.
 			const boundary = beforeSubmit
 				? join(output, "submit-intent.json")
 				: join(directory, "received");
@@ -2959,7 +3037,7 @@ if(args.includes('port-forward')){
 				preload,
 				`
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 Date.now=()=>fs.existsSync(${JSON.stringify(boundary)}) ? ${p3Deadline} : ${p3Deadline - 10000};
 if(process.argv.length===1){
  Object.defineProperty(performance,"now",{value:Date.now});
@@ -2979,8 +3057,20 @@ if(${afterSubmit} && process.argv[1]?.endsWith("/template-model-preflight-runner
  };
  const original={sourceCommit:job.sourceCommit,imageDigest:job.imageDigest,frozen,authorizationRecordId:randomUUID(),submittedAt:Date.now()};
  const accepted={schemaVersion:4,hostSessionRef:"fixture-host-ref",operationId:executionId,result:{outcome:"accepted",status:"running"}};
- fs.writeFileSync(job.outputDirectory+"/submit-intent.json",JSON.stringify(original),{mode:0o600,flag:"wx"});
- fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted}),{mode:0o600,flag:"wx"});
+ const {runtimeRequestDigestV4}=await import(${JSON.stringify(new URL("../packages/contracts/src/runtime/index.ts", import.meta.url).href)});
+ const hash=value=>createHash("sha256").update(value).digest("hex");
+ const requestDigest=await runtimeRequestDigestV4({
+  schemaVersion:4,...frozen,
+  input:{text:"Reply with the single word ${templatePreflightExpectedReply}. Do not use tools.",attachments:[]},
+  selection:{schemaVersion:1,modelOptionId:job.modelOptionId,reasoningLevel:job.reasoningLevel},
+  grant:{schemaVersion:4,format:"runtime-execution-jws",token:"unsigned.unsigned.unsigned"},
+ });
+ const intent=JSON.stringify({...original,configurationRevision:job.configurationRevision,namespace:job.namespace,
+  podUid:job.initialPodUid,grantId:randomUUID(),requestDigest,initialRelay:${wrongAttempt}?{...job.initialRelay,attempt:"2"}:job.initialRelay,
+  initialMeasurement:job.initialMeasurement,templateId:job.templateId,containerSha256:hash(job.initialContainerId),
+  networkPolicyUidSha256:job.networkPolicyUidSha256,networkPolicySpecSha256:job.networkPolicySpecSha256})+"\\n";
+ fs.writeFileSync(job.outputDirectory+"/submit-intent.json",intent,{mode:0o600,flag:"wx"});
+ fs.writeFileSync(job.outputDirectory+"/in-flight.json",JSON.stringify({...original,accepted,intentSha256:hash(intent)}),{mode:0o600,flag:"wx"});
  const originalRead=fs.promises.readFile;
  fs.promises.readFile=async(file,...args)=>{
   const result=await originalRead(file,...args);
@@ -3038,31 +3128,65 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 }
 `,
 			);
-		const result = await promisify(execFile)(
-			process.execPath,
-			[script, file, ...(diagnostic ? ["--preview-diagnostics"] : [])],
-			{
-				encoding: "utf8",
-				timeout: 20_000,
-				env: {
-					...process.env,
-					PATH: `${bin}:${process.env.PATH}`,
-					...(port === undefined
-						? {}
-						: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
-					...(initial && {
-						...p3Run,
-						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
+		let result;
+		let writerLog;
+		if (batch) {
+			t.mock.method(Date, "now", () => p3Deadline - 10000);
+			const logFile = join(directory, "preview.log");
+			const handle = await open(logFile, "wx", 0o600);
+			try {
+				await assert.rejects(
+					measurePreparedPreviewJobs({
+						...batch,
+						workspace: repositoryRoot,
+						log: handle.fd,
+						attempts: 2,
+						check() {},
+						assertMaterialsCurrent() {},
+						env: {
+							...p3Run,
+							PATH: `${bin}:${process.env.PATH}`,
+							AGENT_INFRA_PREFLIGHT_PORT: String(port),
+							NODE_OPTIONS: `--import=${preload}`,
+						},
 					}),
-					...(controlledRunner || exhaustBudget || initial
-						? { NODE_OPTIONS: `--import=${preload}` }
-						: {}),
+					/PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
+				);
+			} finally {
+				await handle.close();
+			}
+			writerLog = await readFile(logFile, "utf8");
+			assert.doesNotMatch(
+				writerLog,
+				/fixture-secret|synthetic-relay|192\.0\.2|relay\.example|passed|attempt 2/,
+			);
+			assert.match(
+				writerLog,
+				/^model preflight pi attempt 1 run=421\/1 measure=[a-f0-9-]{36}\n/,
+			);
+		} else {
+			result = await promisify(execFile)(
+				process.execPath,
+				[script, file, ...(diagnostic ? ["--preview-diagnostics"] : [])],
+				{
+					encoding: "utf8",
+					timeout: 20_000,
+					env: {
+						...process.env,
+						PATH: `${bin}:${process.env.PATH}`,
+						...(port === undefined
+							? {}
+							: { AGENT_INFRA_PREFLIGHT_PORT: String(port) }),
+						...(controlledRunner || exhaustBudget
+							? { NODE_OPTIONS: `--import=${preload}` }
+							: {}),
+					},
 				},
-			},
-		).catch((error) => error);
-		assert.equal(result.code, 1);
-		if (exhaustBudget) await stat(join(directory, "budget-exhausted"));
-		assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
+			).catch((error) => error);
+			assert.equal(result.code, 1);
+			if (exhaustBudget) await stat(join(directory, "budget-exhausted"));
+			assert.equal(`${result.stdout}${result.stderr}`.includes(secret), false);
+		}
 		if (occupied) {
 			assert.equal(
 				foreignRequests,
@@ -3076,9 +3200,9 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			await health.body.cancel();
 		}
 		if (diagnostic) {
-			assert.equal(result.stdout, "");
+			if (!initial) assert.equal(result.stdout, "");
 			assert.equal(
-				result.stderr,
+				initial ? writerLog.split("\n").slice(-2).join("\n") : result.stderr,
 				`TEMPLATE_PREFLIGHT_FAILED stage=${diagnostic[0]} code=${diagnostic[1]}\n`,
 			);
 			await assert.rejects(
@@ -3205,14 +3329,33 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					.map(([, route]) => route);
 				assert.deepEqual(
 					posts,
-					afterSubmit
-						? [
-								"/internal/runtime/v3/authorizations/renew",
-								"/internal/runtime/v4/events/read",
-							]
+					afterSubmit && !wrongAttempt
+						? ["/internal/runtime/v4/events/read"]
 						: [],
 				);
 				if (afterSubmit) await stat(join(directory, "received"));
+				if (wrongAttempt) {
+					assert.equal(
+						writerLog.split("\n")[1],
+						"initial-model-egress unavailable",
+					);
+				} else if (!egress) {
+					const line = writerLog.split("\n")[1];
+					const record = JSON.parse(line.slice("initial-model-egress ".length));
+					assert.equal(record.submitted, "unknown");
+					assert.equal(record.scope.runId, p3Run.GITHUB_RUN_ID);
+					assert.equal(record.scope.attempt, "1");
+					assert.equal(
+						record.scope.measureId,
+						writerLog.split("\n")[0].split("measure=")[1],
+					);
+					assert.equal(
+						record.scope.intentSha256,
+						createHash("sha256")
+							.update(await readFile(join(output, "submit-intent.json")))
+							.digest("hex"),
+					);
+				}
 				if (scenario === "ready-terminal-p3-completed") {
 					assert.deepEqual(
 						calls
@@ -3237,14 +3380,20 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						/relay\.example|192\.0\.2|2001:db8|fixture-namespace|fixture-pod-uid/,
 					);
 					const receipt = JSON.parse(bytes);
-					// The parent reads after the child clock and resource cleanup.
-					t.mock.method(Date, "now", () => p3Deadline + 1);
 					assert.equal(
-						initialEgressLog(job, job.initialRelay, output),
-						`initial-model-egress ${bytes}`,
+						writerLog.split("\n")[1],
+						"initial-model-egress " + bytes.trim(),
 					);
 					assert.equal(receipt.scope.runId, p3Run.GITHUB_RUN_ID);
 					assert.equal(receipt.scope.attempt, "1");
+					assert.equal(
+						receipt.scope.measureId,
+						writerLog.split("\n")[0].split("measure=")[1],
+					);
+					assert.equal(
+						receipt.scope.grantPublicKeySha256,
+						initialMeasurement(publicKey).grantPublicKeySha256,
+					);
 					if (cname) assert.equal(receipt.observation, undefined);
 					else assert.equal(receipt.observation.peers.length, 3);
 					assert.equal(receipt.modelConnection, "unproven");
@@ -3440,6 +3589,77 @@ const executorJob = {
 		],
 	},
 };
+
+for (const transport of [undefined, "paseo-sdk-pod"]) {
+	test(`p3 writer key matches four real preflight renders with ${transport ?? "native"} jobs`, () => {
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const other = generateKeyPairSync("ed25519");
+		const ids = new Set();
+		for (const templateId of ["claude", "codex", "opencode", "pi"]) {
+			const { initialRelay: _relay, ...target } = initialTarget();
+			const job = {
+				...baseJob,
+				...target,
+				templateId,
+				driver: templateId === "opencode" ? "acp" : templateId,
+				protocol:
+					templateId === "codex" ? "openai-responses-v1" : baseJob.protocol,
+				transport,
+				resourceProfileRef: "fixture-profile",
+				storageSize: "20Gi",
+				storageClassName: "test-essd",
+				...(templateId === "codex" && {
+					codexSessionExecutor: executorJob.codexSessionExecutor,
+					imageReference: executorJob.imageReference,
+					placement: executorJob.placement,
+				}),
+			};
+			const measurement = initialMeasurement(publicKey);
+			ids.add(measurement.measureId);
+			const render = (key) =>
+				renderTemplatePreflightPod({
+					job,
+					owner: "initial-render",
+					publicKey: key.export({ type: "spki", format: "pem" }),
+					serviceToken: "synthetic-test-service-token",
+					modelConfig: "{}",
+				}).pod;
+			const pod = render(publicKey);
+			checkInitialSigner(measurement, privateKey);
+			checkInitialGrant(measurement, pod);
+			checkInitialGrant(measurement, structuredClone(pod));
+			const drift = /PREFLIGHT_NETWORK_DRIFT/;
+			assert.throws(
+				() => checkInitialSigner(measurement, other.privateKey),
+				drift,
+			);
+			// A matching App render and Pod can both carry the wrong batch key.
+			assert.throws(
+				() => checkInitialGrant(measurement, render(other.publicKey)),
+				drift,
+			);
+			for (const field of [
+				"GRANT_ISSUER",
+				"GRANT_KEY_ID",
+				"GRANT_PUBLIC_KEY",
+				"WORKER_ID",
+			]) {
+				const moved = structuredClone(pod);
+				const env = moved.spec.containers[0].env;
+				const name = "AGENT_INFRA_RUNTIME_" + field;
+				const original = env.find((item) => item.name === name);
+				env.push({ ...original });
+				assert.throws(() => checkInitialGrant(measurement, moved), drift);
+				env.splice(env.indexOf(original), 1);
+				env.at(-1).valueFrom = { secretKeyRef: { name: "unverified" } };
+				assert.throws(() => checkInitialGrant(measurement, moved), drift);
+				env.pop();
+				assert.throws(() => checkInitialGrant(measurement, moved), drift);
+			}
+		}
+		assert.equal(ids.size, 4);
+	});
+}
 
 test("Codex SDK preflight retains global Native policy without creating a Native executor", () => {
 	const fixture = executorFixture({
@@ -4580,7 +4800,7 @@ for (const scenario of [
 		const grant = join(directory, "grant.pem");
 		const token = join(directory, "token");
 		const relayKey = join(directory, "relay-key");
-		const { privateKey } = generateKeyPairSync("ed25519");
+		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 		await writeFile(
 			grant,
 			privateKey.export({ type: "pkcs8", format: "pem" }),
@@ -4663,28 +4883,30 @@ require("node:module").syncBuiltinESMExports();
 			);
 			nodeArgs.push("--require", fault);
 		}
-		const result = spawnSync(
-			process.execPath,
-			[
-				...nodeArgs,
-				script,
-				file,
-				...(initial ? ["--preview-diagnostics"] : []),
-			],
-			{
-				encoding: "utf8",
-				timeout: 15000,
-				env: {
-					...process.env,
-					...(initial && {
+		const result = initial
+			? await runInitialMeasurement(
+					repositoryRoot,
+					file,
+					await readFile(file),
+					initialMeasurement(publicKey),
+					{
+						...process.env,
 						...p3Run,
 						AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: String(p3Deadline),
-					}),
-					TMPDIR: directory,
-					PATH: `${bin}:${process.env.PATH}`,
-				},
-			},
-		);
+						NODE_OPTIONS: `--require=${nodeArgs[1]}`,
+						TMPDIR: directory,
+						PATH: `${bin}:${process.env.PATH}`,
+					},
+				)
+			: spawnSync(process.execPath, [...nodeArgs, script, file], {
+					encoding: "utf8",
+					timeout: 15000,
+					env: {
+						...process.env,
+						TMPDIR: directory,
+						PATH: `${bin}:${process.env.PATH}`,
+					},
+				});
 		assert.equal(result.status, 1);
 		if (initial) {
 			const calls = (await readFile(log, "utf8"))

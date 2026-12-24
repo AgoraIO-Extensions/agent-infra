@@ -1044,16 +1044,18 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage, initialRelay,
+	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage, initialRelay, initialMeasurement,
 } = {}) {
 	// Only the dispatch executor runs the preview job. The pinned App still
 	// supplies its original renderer and validator.
 	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until);
-	if (initial || initialRelay !== undefined) {
+	const measurement = initial && await import("./preview-initial-measurement.ts");
+	if (initial || initialRelay !== undefined || initialMeasurement !== undefined) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
-		assert(initial && initialRelay, "PREFLIGHT_NETWORK_DRIFT");
+		assert(initial && initialRelay && measurement && initialMeasurement, "PREFLIGHT_NETWORK_DRIFT");
+		measurement.checkInitialMeasurement(initialMeasurement);
 		checkInitialRelayBinding(job, process.env, initialRelay, initial?.deadline);
 	}
 	setProductionStage?.("runtime-inputs");
@@ -1113,6 +1115,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const preparePod = () => preparedPod ??= (async () => {
 		const privateKey = job.namespace === "agent-infra" ? createProductionPreflightSigningKey() :
 			createPrivateKey(await privateFile(job.grantPrivateKeyFile, "GRANT_KEY"));
+		measurement?.checkInitialSigner(initialMeasurement, privateKey);
 		const publicKey = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
 		const serviceToken = await readTemplateServiceToken(job);
 		const modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
@@ -1137,6 +1140,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			job, owner, publicKey, modelConfig, serviceToken, textOnly: Boolean(trialImage),
 			...(scope && { qualificationScope: scope }),
 		});
+		measurement?.checkInitialGrant(initialMeasurement, rendered.pod);
 		return { privateKey, publicKey, serviceToken, modelCredential, modelEndpoint, expectedNodePrefix, expectedReply, modelConfig, rendered };
 	})();
 	setProductionStage?.("measurement-reservation");
@@ -1277,6 +1281,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
 		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
 		const readLayout = (observed) => {
+			measurement?.checkInitialGrant(initialMeasurement, observed);
 			if (!pvc) return { layout: {}, node: readNode(observed) };
 			const facts = readCapacityResources(readCapacityResource, observed, inheritsPlacement(job) || protectedCapacity);
 			assertQualificationServiceAccount(scope, facts.account);
@@ -1323,7 +1328,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			runtimeBaseUrl: `http://${preflightLoopback}:${port}/`, agentId: `template-validation-agent-${job.templateId}-${owner.slice(0, 8)}`,
 			approvedRelayOrigin: job.approvedRelayOrigin, modelId: job.modelId, modelOptionId: job.modelOptionId,
 			...(initial && {
-				initialRelay, modelEgress: job.modelEgress, dnsEgress: job.dnsEgress, validationContext: validationTarget,
+				initialRelay, initialMeasurement, modelEgress: job.modelEgress, dnsEgress: job.dnsEgress, validationContext: validationTarget,
 				initialPodUid: measurementPod.metadata.uid,
 				initialContainerId: measurementPod.status.containerStatuses.find(item => item.name === "runtime")?.containerID,
 				networkPolicyUidSha256: startingLayout.layout.networkPolicyUidSha256,
@@ -1356,7 +1361,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				throw error;
 			}
 		};
-		await writeFile(generatedJob, JSON.stringify(runnerJob, null, 2), { mode: 0o600 });
+		const runnerBytes = JSON.stringify(runnerJob, null, 2);
+		await writeFile(generatedJob, runnerBytes, { mode: 0o600 });
 		if (protectedCapacity) {
 			assert(/^[a-f0-9]{64}$/u.test(startingLayout.sha256 ?? ""), "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
 			requireProtectedCapacity(projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout.layout, computeInstance));
@@ -1413,6 +1419,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				if (typeof verified === "number") return 1;
 				setPreviewStage?.("pod-startup");
 				assert(verified?.podUid === measurementPod.metadata.uid, "PREFLIGHT_POD_IDENTITY_DRIFT");
+				if (initial) assert(verified?.jobSha256 === createHash("sha256").update(runnerBytes).digest("hex") &&
+					process.connected, "PREFLIGHT_NETWORK_DRIFT");
 				runnerStage = "runtime-submit";
 				setQualificationStage?.(runnerStage);
 				setPreviewStage?.("port-forward");
@@ -1629,10 +1637,16 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 			assert(process.env.ACK_4405_COMMAND === "qualify-codex-recovery" && process.env.ACK_4405_ACTIVE_CODEX_IMAGE,
 				"PREFLIGHT_TRIAL_JOB_INVALID");
 		}
-		const input = JSON.parse(await privateFile(path, "JOB"));
+		const jobBytes = await privateFile(path, "JOB");
+		const input = JSON.parse(jobBytes);
 		// Dispatch-only metadata must not change the pinned App's Job contract.
 		const initialRelay = preview ? input.initialRelay : undefined;
 		if (preview) delete input.initialRelay;
+		let initialMeasurement;
+		if (preview && (process.connected || initialRelay !== undefined || process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined)) {
+			assert(initialRelay && process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined, "PREFLIGHT_NETWORK_DRIFT");
+			initialMeasurement = await (await import("./preview-initial-measurement.ts")).readInitialMeasurement(jobBytes);
+		}
 		const job = validateTemplatePreflightJob(input);
 		let qualification;
 		if (recovery) {
@@ -1665,7 +1679,7 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
 				qualification,
 				app,
-				initialRelay,
+				initialRelay, initialMeasurement,
 				setQualificationStage: recovery ? setQualificationStage : undefined,
 				setPreviewStage: preview ? setPreviewStage : undefined,
 			});

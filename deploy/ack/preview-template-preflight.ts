@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, type KeyObject, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { dirname, join } from "node:path";
@@ -9,6 +9,8 @@ import { workloadResourceConfigurationHashV1 } from "../../packages/platform-cor
 import { activeArchive, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { initialPreflightWindow } from "./preview-initial-evidence.ts";
+import { initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
+import { privateBytesSync } from "./private-input.ts";
 import { checkInitialRelayBinding, initialEgressLog, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
@@ -83,7 +85,7 @@ function verifyPreflightCaches(namespace: string, images: string[], documents: R
 	assert(images.every(image => groups.at(-1)!.some(group => group.length === 1 && group[0] === image)), invalid);
 }
 
-export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, initialDeadline, initialRelay, sessionCompute }: {
+type Prepared = {
 	prepared: string[];
 	stage: string;
 	workspace: string;
@@ -94,26 +96,67 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
+	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object> };
 	sessionCompute?: "eci" | "acs";
-}) {
+};
+
+async function measureInitial({ prepared, stage, workspace, env, log, check, assertMaterialsCurrent }: Prepared,
+	approval: InitialRelay, batch: NonNullable<Prepared["initialBatch"]>): Promise<never> {
+	// The preparer assigns the output directory. Check all four original
+	// jobs, including the template, revision, image and batch file, before
+	// starting even the first one. The fixed App cannot pass that first turn.
+	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
+	assert(log !== undefined && assertMaterialsCurrent && prepared.length === 4 && batch.jobs.size === 4 &&
+		["codex", "claude", "opencode", "pi"].every(id => batch.jobs.has(id)), failure);
+	const originals = [...batch.jobs];
+	const [job] = prepared.map((file, index) => {
+		const bytes = privateBytesSync(file);
+		const item = json(bytes);
+		const [id, original] = originals[index]!;
+		assert(item.templateId === id && bytes.equals(encodedJson({ ...original, outputDirectory: join(dirname(file), id) })), failure);
+		return item;
+	});
+	check();
+	const directory = job.outputDirectory + "-r1";
+	const bytes = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
+	const run = save(join(stage, job.templateId + "-r1.json"), bytes);
+	const measurement = initialMeasurement(batch.publicKey);
+	assertMaterialsCurrent();
+	const until = String(approval.deadline);
+	initialPreflightWindow(job, until);
+	checkInitialRelayBinding(job, env, approval, approval.deadline);
+	writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + approval.runId +
+		"/" + approval.attempt + " measure=" + measurement.measureId + "\n");
+	const result = await runInitialMeasurement(workspace, run, bytes, measurement,
+		{ ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until });
+	// A zero exit or an old terminal receipt cannot authorize a second
+	// measurement. Record only a bounded diagnostic and the original attempt.
+	const diagnostic = readPreviewPreflightFailure(result.status, result.stderr) ??
+		(result.status === 0 ? { stage: "runtime-submit", code: "PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED" } :
+			{ stage: "unknown", code: result.timedOut ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" });
+	writeFileSync(log, initialEgressLog({ ...job, initialMeasurement: measurement }, approval, directory));
+	writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
+	throw new Error(failure, { cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" } });
+}
+
+export function measurePreparedPreviewJobs(input: Prepared) {
+	const { prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, initialDeadline, initialRelay, initialBatch, sessionCompute } = input;
+	if (initialDeadline !== undefined || initialRelay !== undefined || initialBatch !== undefined) {
+		assert(initialRelay && initialBatch && initialRelay.deadline === initialDeadline && attempts >= 1, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+		return measureInitial(input, initialRelay, initialBatch);
+	}
 	const measurements: Measurement[] = [];
-	assert(initialDeadline === undefined ? initialRelay === undefined : initialRelay?.deadline === initialDeadline,
-		"PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 	for (const file of prepared) {
 		const job = json(readFileSync(file));
 		for (let attempt = 1; attempt <= attempts; attempt++) {
 			check();
 			const directory = job.outputDirectory + "-r" + attempt;
-			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory, initialRelay }));
+			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), encodedJson({ ...job, outputDirectory: directory }));
 			assertMaterialsCurrent?.();
-			const until = initialDeadline === undefined ? undefined : String(initialDeadline);
-			if (until !== undefined) initialPreflightWindow(job, until);
-			if (initialRelay) checkInitialRelayBinding(job, env, initialRelay, initialDeadline);
 			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run, "--preview-diagnostics"], {
-				cwd: workspace, env: { ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until }, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
+				cwd: workspace, env: { ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: undefined }, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
 			});
 			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + (sessionCompute ? " session=" + sessionCompute : "") + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
-			if (log !== undefined && initialRelay) writeFileSync(log, initialEgressLog(job, initialRelay, directory));
 			if (result.status === 0) {
 				measurements.push({ job, directory });
 				break;
@@ -122,9 +165,7 @@ export function measurePreparedPreviewJobs({ prepared, stage, workspace, env, lo
 			const diagnostic = (!result.error && !result.signal ? readPreviewPreflightFailure(result.status, stderr) : undefined) ??
 				{ stage: "unknown", code: result.error?.code === "ETIMEDOUT" ? "TIMEOUT" : result.signal ? "ABORTED" : "CHILD_EXIT" };
 			if (log !== undefined) writeFileSync(log, formatPreviewPreflightFailure(diagnostic.stage, diagnostic.code) + "\n");
-			// Even loss of the forwarding channel may follow a Pod-side
-			// observation. Preserve the initial run and attempt for readback.
-			if (!(until === undefined && result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
+			if (!(result.status !== null && !result.error && !stderr.includes("PREFLIGHT_CLEANUP_FAILED") &&
 				!result.stdout?.toString().includes("PREFLIGHT_CLEANUP_FAILED") && attempt < attempts))
 				throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", {
 					cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" },
@@ -290,13 +331,16 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	}
 
 	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void, stdioJob = false) {
-		const grantFile = save(join(directory, "grant.pem"), generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }));
+		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+		const grantFile = save(join(directory, "grant.pem"), privateKey.export({ type: "pkcs8", format: "pem" }));
+		const initialBatch = initialRelay && { publicKey, jobs: new Map<string, object>() };
 		const serviceFile = save(join(directory, "service-token"), randomBytes(32).toString("base64url"));
 		try {
+			const validator = initialBatch && (await import("./template-model-preflight.mjs")).validateTemplatePreflightJob;
 			const jobs = rows.map(row => {
 				const { id, driver, protocol, transport, settings } = row;
 				const image = stdioJob ? row.image : jobImages[id]!;
-				return save(join(directory, id + ".job.json"), encodedJson({
+				const bytes = encodedJson({
 					schemaVersion: 1, scope: "isolated-template-real-model", kubeconfig: slot.kubeconfig, namespace, sourceCommit: sourceSha,
 					templateId: id, driver, protocol, operatorApprovalRef: "agent-infra-" + selected + "-template-preflight-" + Date.now(),
 					worktree: app, outputDirectory: join(directory, id + "-measure"),
@@ -316,7 +360,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 					storageSize: capacity.storageSize, storageClassName: capacity.storageClassName, modelEgress: capacity.modelEgress,
 					dnsEgress: capacity.dnsEgress, allowedPodTopologyLabelValues: capacity.allowedPodTopologyLabelValues,
 					codexSessionExecutor: capacity.codexSessionExecutor, workspaceSnapshotEgress: capacity.workspaceSnapshotEgress, validationContext: context,
-				}));
+				});
+				if (initialBatch && validator) initialBatch.jobs.set(id, validator(json(bytes)));
+				return save(join(directory, id + ".job.json"), bytes);
 			});
 			const list = save(join(directory, "jobs.json"), encodedJson({ schemaVersion: 1, jobs }));
 			const manifest = save(join(directory, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64",
@@ -325,10 +371,10 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined,
 				chart.manifest, undefined, stdioJob && stdio ? { ...stdio.target, stdio: true } :
 					checkTarget ? claudePaseo?.claudePaseo : undefined);
-			return measurePreparedPreviewJobs({
+			return await measurePreparedPreviewJobs({
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
-				assertMaterialsCurrent, initialDeadline, initialRelay, sessionCompute: compute?.session,
+				assertMaterialsCurrent, initialDeadline, initialRelay, initialBatch, sessionCompute: compute?.session,
 			});
 		} finally {
 			rmSync(grantFile, { force: true });
