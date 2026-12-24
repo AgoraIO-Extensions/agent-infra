@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { parseAcceptanceInputJson } from "./acceptance-source.ts";
 
 type Kubectl = (args: string[], input?: string) => string;
 type Document = Record<string, any>;
@@ -14,7 +17,7 @@ const invalid = "REGISTRY_BOOTSTRAP_INPUT_INVALID";
 
 function renderedSecret(documents: Document[], name: string) {
 	const matches = documents.filter(document => document?.kind === "Secret" && document.metadata?.name === name);
-	assert(matches.length === 1, invalid);
+	assert(matches.length === 1 && matches[0], invalid);
 	return matches[0];
 }
 
@@ -86,6 +89,60 @@ export function bootstrapRegistryPull(
 		validateSecret(secret, namespace);
 		return secret;
 	});
+}
+
+export function renderedInitialRegistrySecret(
+	{ namespace, release, name }: { namespace: string; release: string; name: string },
+	documents: Document[],
+) {
+	const secret = renderedSecret(documents, name);
+	validateSecret(secret, namespace);
+	const key = ".dockerconfigjson";
+	const content = secret.data[key];
+	const { annotations } = secret.metadata;
+	const secrets = documents.filter(document => document?.kind === "Secret");
+	assert(Object.keys(secret.data).length === 1 && !Object.hasOwn(secret, "stringData") &&
+		["uid", "resourceVersion", "deletionTimestamp", "deletionGracePeriodSeconds", "ownerReferences", "finalizers"].every(k => !Object.hasOwn(secret.metadata, k)) &&
+		Buffer.from(content, "base64").toString("base64") === content &&
+		(annotations?.[releaseName] === undefined || annotations[releaseName] === release) &&
+		(annotations?.[releaseNamespace] === undefined || annotations[releaseNamespace] === namespace) &&
+		secrets.every(other => other === secret || (other.type !== type && !Object.hasOwn(other.data ?? {}, key) &&
+			!Object.hasOwn(other.stringData ?? {}, key) && !Object.values(other.data ?? {}).includes(content) &&
+			!Object.values(other.stringData ?? {}).some(value => typeof value === "string" && Buffer.from(value).toString("base64") === content))), invalid);
+	return secret;
+}
+
+// This comparison is local to one install. Neither GET attests to the
+// original creation or authorizes a create, replacement or handoff.
+export function readInitialPreviewRegistrySecret(
+	{ namespace, release, name }: { namespace: string; release: string; name: string },
+	documents: Document[],
+	kube: Kubectl,
+) {
+	const secret = renderedInitialRegistrySecret({ namespace, release, name }, documents);
+	const key = ".dockerconfigjson";
+	const content = secret.data[key];
+	const { labels, annotations } = secret.metadata;
+	let live: Document;
+	try {
+		live = parseAcceptanceInputJson(kube(["get", "secret", name, "-n", namespace, "-o", "json"])) as Document;
+	} catch {
+		throw new Error("REGISTRY_BOOTSTRAP_READ_FAILED");
+	}
+	const meta = live?.metadata;
+	const empty = (items: unknown) => items === undefined || Array.isArray(items) && items.length === 0;
+	const expected = { ...annotations, [releaseName]: release, [releaseNamespace]: namespace };
+	assert(live?.apiVersion === "v1" && live.kind === "Secret" && live.type === type &&
+		meta?.name === name && meta.namespace === namespace && typeof meta.uid === "string" &&
+		/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(meta.uid) &&
+		typeof meta.resourceVersion === "string" && /^\S+$/u.test(meta.resourceVersion) &&
+		meta.deletionTimestamp === undefined && meta.deletionGracePeriodSeconds === undefined &&
+		empty(meta.ownerReferences) && empty(meta.finalizers) &&
+		Object.entries(labels).every(([k, v]) => meta.labels?.[k] === v) &&
+		Object.entries(expected).every(([k, v]) => meta.annotations?.[k] === v) &&
+		meta.annotations?.["helm.sh/resource-policy"] === annotations?.["helm.sh/resource-policy"] &&
+		!Object.hasOwn(live, "stringData") && isDeepStrictEqual(live.data, { [key]: content }), "REGISTRY_BOOTSTRAP_READBACK_INVALID");
+	return createHash("sha256").update(JSON.stringify([namespace, release, name, meta.uid, meta.resourceVersion, content])).digest("hex");
 }
 
 export function bootstrapPreviewRegistrySecret(
