@@ -734,12 +734,24 @@ test("CI policy rejects label triggers, dynamic names and weakened guards", asyn
     (workflow) => { workflow.jobs.ci.if = workflow.jobs.ci_heavy.if; },
     (workflow) => { workflow.jobs.ci.steps.find((step) => step.name === "Report CI waiver").if = "${{ true }}"; },
     (workflow) => { workflow.jobs.ci.steps.find((step) => step.name === "Require CI lanes").if = "${{ false }}"; },
+    (workflow) => {
+      const required = workflow.jobs.ci.steps.find((step) => step.name === "Require CI lanes");
+      required.if = required.if.replace("needs.repository-meta.result", "needs.changes.outputs.source == 'true' && needs.repository-meta.result");
+    },
     (workflow) => { workflow.jobs.ci.steps[0] = workflow.jobs.ci.steps[1]; },
   ]) {
     const workflows = await actualWorkflows();
     mutate(workflows["ci.yml"]);
     assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("CI")));
   }
+});
+
+test("PR Gate policy rejects accepting a skipped Workload kind based on paths", async () => {
+  const workflows = await actualWorkflows();
+  const gate = workflows["ci.yml"].jobs["pr-gate"].steps.find((step) => step.env?.WORKLOAD_RESULT);
+  gate.env.WORKLOAD_REQUIRED = "${{ needs.changes.outputs.workload }}";
+  gate.run = gate.run.replace("const expected = ", "const expected = env.WORKLOAD_REQUIRED === 'false' || ");
+  assert(validateWorkflowDocuments(workflows).some((error) => error.startsWith("PR and Daily Gates")));
 });
 
 test("CI policy binds change selection to the shared preflight module and requires its checks", async () => {
