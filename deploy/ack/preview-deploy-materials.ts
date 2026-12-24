@@ -11,7 +11,7 @@ import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes } from "./private-input.ts";
 import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
-import { previewConfigurationArchivePath, readConfigurationArchive, verifyPreviewConfigurationSource } from "./preview-configuration-package.ts";
+import { previewConfigurationArchivePath, readConfigurationArchive, verifyPreviewConfigurationSource, type PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
 const control = "agent-infra-preview-control";
@@ -66,8 +66,15 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		return readFileSync(name);
 	};
 	if (approved) assert((await read(environment, "lane.json")).equals(readFileSync(join(environment, "lane.json"))), invalid);
-	const spec: Descriptor = json(await read(environment, file));
-	const identity = json(await read(materials, "material/installation.json"));
+	const registration = await materialRegistration(id, lane, path => read(environment, path), path => read(materials, path),
+		path => !!lstatSync(join(materials, path), { throwIfNoEntry: false }));
+	return { ...registration, materials };
+}
+
+async function materialRegistration(id: PreviewSlot, lane: ReturnType<typeof loadPreviewLane>,
+	configuration: (path: string) => Promise<Buffer>, material: (path: string) => Promise<Buffer>, present: (path: string) => boolean) {
+	const spec: Descriptor = json(await configuration("deploy-materials.json"));
+	const identity = json(await material("material/installation.json"));
 	assert(object(spec) && Object.keys(spec).every(key => ["schemaVersion", "slot", "namespace", "installationId", "namespaceUid", "version", "files"].includes(key)) &&
 		spec.schemaVersion === 1 && spec.slot === id && spec.namespace === lane.namespace && typeof spec.installationId === "string" && uuid.test(spec.installationId) &&
 		identity.schemaVersion === 1 && identity.environment === id && identity.namespace === lane.namespace && identity.installationId === spec.installationId &&
@@ -75,8 +82,8 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		typeof spec.version === "string" && uuid.test(spec.version) && object(spec.files) && Object.keys(spec.files).length > 0 && Object.keys(spec.files).length <= 64, invalid);
 	const allowedRole = new Map<string, Format>([["config/api/wecom-userid-app.json", "json"], ["config/worker/wecom-userid-app.json", "json"]]);
 	const fileConfig = "config/api/file-deployment.json";
-	if (lstatSync(join(materials, fileConfig), { throwIfNoEntry: false })) {
-		const cfg = json(await read(materials, fileConfig));
+	if (present(fileConfig)) {
+		const cfg = json(await material(fileConfig));
 		const candidates: [unknown, Format][] = [[cfg.storage?.credentialsFile, "json"],
 			[cfg.checkpoints?.credentialsFile, "json"], [cfg.signing?.privateKeyFile, "pem"],
 			...(cfg.signing?.publicKeys ?? []).map((entry: any): [unknown, Format] => [entry.publicKeyFile, "pem"]),
@@ -94,7 +101,7 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 			}
 		}
 	}
-	const manifest = json(await read(materials, "secrets.json"));
+	const manifest = json(await material("secrets.json"));
 	assert(object(manifest.items), invalid);
 	const referenced = new Set(Object.values(manifest.items).flatMap(item => object(item) && object(item.keys) ? Object.values(item.keys) : []));
 	for (const [path, format] of Object.entries(spec.files)) {
@@ -102,10 +109,10 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		const validMaterial = fileName.test(base) && base !== "installation.json" && !/\.(?:[cm]?js|tsx?|sh|py)$/iu.test(base) &&
 			(!base.endsWith(".sql") || base === "postgres-initialization.sql") && (referenced.has(path) || direct.has(path));
 		const expected = allowedRole.get(path) ?? (path === databaseInitializationTarget ? "role-passwords" : path.endsWith(".json") ? "json" : /\.(?:pem|crt|key)$/u.test(path) ? "pem" : "text");
-		assert((validMaterial || allowedRole.has(path)) && format === expected && !lstatSync(join(materials, path), { throwIfNoEntry: false }), invalid);
+		assert((validMaterial || allowedRole.has(path)) && format === expected && !present(path), invalid);
 	}
 	const initialization = Object.hasOwn(spec.files, databaseInitializationTarget)
-		? (await read(environment, "postgres-initialization.json")).toString("utf8")
+		? (await configuration("postgres-initialization.json")).toString("utf8")
 		: undefined;
 	const referencedKeys = Object.entries(manifest.items).flatMap(([name, item]) =>
 		object(item) && object(item.keys)
@@ -117,14 +124,23 @@ async function profile(slot: PreviewInstallationSlot, provisioning = false, appr
 		keys: referencedKeys.sort(),
 		initialization,
 	})).digest("hex");
-	return { spec, materials, initialization, configSha256, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source" };
+	return { spec, initialization, configSha256, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source" };
 }
 
-type Profile = NonNullable<Awaited<ReturnType<typeof profile>>>;
+type Profile = Awaited<ReturnType<typeof materialRegistration>>;
 
 function binding({ spec, configSha256, clusterUid }: Profile) {
 	const { schemaVersion, slot, namespace, installationId, namespaceUid, version } = spec;
 	return { schemaVersion, slot, namespace, installationId, ...(namespaceUid ? { namespaceUid } : {}), version, configSha256, clusterUid };
+}
+
+// Recompute the original binding from the package in memory. Never project files or repair the reader.
+export async function matchesP3MaterialBinding(pkg: PreviewConfigurationPackageV1, expected: unknown) {
+	const configuration = async (path: string) => bytes(pkg.files["environments/p3/" + path]);
+	const material = async (path: string) => bytes(pkg.files[".secrets/p3/" + path]);
+	const target = await materialRegistration("p3", json(await configuration("lane.json")), configuration, material,
+		path => Object.hasOwn(pkg.files, ".secrets/p3/" + path));
+	return isDeepStrictEqual(binding(target), expected);
 }
 
 function verifyCluster(target: Profile, kube: Kube) {
@@ -170,21 +186,31 @@ function postgresInitialization(input: string, configuration: string | undefined
 	return Buffer.from(script);
 }
 
-function validateFiles({ spec, initialization }: Profile, contents: unknown) {
-	assert(object(contents) && Object.keys(contents).length === Object.keys(spec.files).length, invalid);
-	const result = Object.entries(spec.files).map(([path, format]) => {
+function registeredFiles(files: Descriptor["files"], contents: unknown) {
+	assert(object(contents) && Object.keys(contents).length === Object.keys(files).length, invalid);
+	assert(Buffer.byteLength(JSON.stringify(contents)) <= maxBundle, invalid);
+	return Object.entries(files).map(([path, format]) => {
 		assert(Object.hasOwn(contents, path), invalid);
 		const value = bytes(contents[path]);
 		assert(value.length > 0 && value.length <= maxFile, invalid);
 		const text = new TextDecoder("utf-8", { fatal: true }).decode(value);
 		assert(text.trim() && !text.includes("\0"), invalid);
-		if (format === "json") assert(object(json(text)), invalid);
-		if (format === "role-passwords") return [path, postgresInitialization(text, initialization, spec.installationId, spec.namespace)] as const;
+		if (format === "json" || format === "role-passwords") assert(object(json(text)), invalid);
 		if (format === "pem") assert(/^-----BEGIN [A-Z0-9 ]+-----\r?\n/u.test(text) && /\r?\n-----END [A-Z0-9 ]+-----\s*$/u.test(text), invalid);
-		return [path, value] as const;
+		return { path, value, text, format };
 	});
-	assert(Buffer.byteLength(JSON.stringify(contents)) <= maxBundle, invalid);
-	return result;
+}
+
+function validateFiles({ spec, initialization }: Profile, contents: unknown) {
+	return registeredFiles(spec.files, contents).map(({ path, value, text, format }) => [path, format === "role-passwords"
+		? postgresInitialization(text, initialization, spec.installationId, spec.namespace)
+		: value] as const);
+}
+
+// Compare all original bytes before any deployment transformation. No material, derived password or digest is returned.
+export function matchesP3MaterialReadback(files: Descriptor["files"], contents: unknown, readback: Record<string, string>) {
+	return registeredFiles(files, contents).every(({ path, value }) =>
+		Object.hasOwn(readback, path) && readback[path] === createHash("sha256").update(value).digest("hex"));
 }
 
 export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Kube) {
