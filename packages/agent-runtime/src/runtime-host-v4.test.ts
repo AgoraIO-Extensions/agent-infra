@@ -4218,3 +4218,48 @@ it("releases a Connection result only after its original V4 event ACK commits", 
 		controller.abort();
 	}
 });
+
+// #6074: the dedicated p3 preflight Host releases the original Key only with
+// the constrained sender bound to that model operation/attempt.
+it.each(["bound", "refused"] as const)(
+	"p3 preflight model authorization: %s",
+	async (mode) => {
+		const f = await setup();
+		const egress = {
+			operationRef: "model-operation-1",
+			attemptRef: "attempt-1",
+		};
+		const egressFor = vi.fn(
+			(
+				input: RuntimeExternalActionAuthorization,
+				assertCurrent: () => void,
+			) => {
+				if (mode === "refused")
+					throw new Error("P3_PREFLIGHT_HANDOFF_REJECTED");
+				assertCurrent();
+				expect(input).toMatchObject({ kind: "model", attemptRef: "attempt-1" });
+				return egress;
+			},
+		);
+		const host = await f.reopen({
+			p3PreflightV1: { egressFor } as never,
+		});
+		const accepted = await host.submitTurnV4(f.transport);
+		const native = f.store.nativeSessionRef(accepted.hostSessionRef);
+		if (!native) throw new Error("Missing original native Session");
+		if (mode === "refused") {
+			await expect(
+				host.authorizeExternalAction(action(native)),
+			).rejects.toMatchObject({ code: "RUNTIME_GRANT_INVALID" });
+			return;
+		}
+		const authorized = await host.authorizeExternalAction(action(native));
+		expect(authorized?.relayKey).toBe("synthetic-pinned-key-k1");
+		expect(authorized?.modelEgress).toBe(egress);
+		expect(egressFor).toHaveBeenCalledOnce();
+		// Tool actions never receive a sender or a Key.
+		expect(
+			await host.authorizeExternalAction({ ...action(native), kind: "tool" }),
+		).toEqual({ revalidate: expect.any(Function) });
+	},
+);

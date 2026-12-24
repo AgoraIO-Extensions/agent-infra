@@ -63,6 +63,8 @@ export {
 	writeOpenCodePlatformInstructions,
 } from "./opencode-bootstrap.js";
 export * from "./opencode-installation.js";
+export * from "./p3-model-egress.js";
+export * from "./p3-preflight-host.js";
 export {
 	type PaseoConnectionOptions,
 	type PaseoConnectionToolExecution,

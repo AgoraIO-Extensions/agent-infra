@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { statfs } from "node:fs/promises";
 import {
 	discoverRuntimeBrowserCapabilityV1,
+	type P3PreflightHostV1,
 	type RuntimeBrowserCapabilityAssemblyV1,
 	type RuntimeHost,
 	RuntimeHostError,
@@ -70,6 +71,11 @@ import {
 	WorkloadReadinessRequestV2Schema,
 	workloadReadinessV2Path,
 } from "@agent-infra/contracts/runtime";
+import {
+	P3PreflightCheckPullRequestV1Schema,
+	P3PreflightNonceRequestV1Schema,
+	parseP3PreflightJsonV1,
+} from "@agent-infra/contracts/runtime/p3-preflight-v1";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -85,7 +91,19 @@ const readinessPath = "/internal/runtime/v1/readiness";
 const readinessTraceId =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+/** Dedicated preflight V1 entry; only mounted for the p3 preflight Host. */
+export const p3PreflightPathsV1 = {
+	nonce: "/internal/runtime/p3-preflight/v1/nonce",
+	turns: "/internal/runtime/p3-preflight/v1/turns",
+	checksNext: "/internal/runtime/p3-preflight/v1/checks/next",
+	checksResult: "/internal/runtime/p3-preflight/v1/checks/result",
+	records: "/internal/runtime/p3-preflight/v1/records",
+} as const;
+const p3PreflightBodyLimitV1 = 1_048_576;
+
 interface RuntimeHostAppOptions {
+	/** Dedicated #5810 p3 preflight entry (Spec §10.4.1). */
+	p3PreflightV1?: P3PreflightHostV1;
 	validationPurpose?: "agent-revision" | "template-model";
 	capacityEvidence?: RuntimeCapacityEvidenceV1;
 	sessionVolumeStatfs?: (
@@ -239,9 +257,16 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 			// Diagnostics are observational and must not change the response.
 		}
 	}
-	if (options.validationPurpose) {
-		const paths =
-			options.validationPurpose === "agent-revision"
+	const p3Preflight = options.p3PreflightV1;
+	if (options.validationPurpose || p3Preflight) {
+		// The p3 preflight entry never admits a bare V4 submit (Spec §10.4.1).
+		const paths = p3Preflight
+			? [
+					...Object.values(p3PreflightPathsV1),
+					"/internal/runtime/v4/events/read",
+					"/internal/runtime/v3/authorizations/renew",
+				]
+			: options.validationPurpose === "agent-revision"
 				? [readinessPath]
 				: [
 						"/internal/runtime/v4/turns",
@@ -840,6 +865,88 @@ export function createRuntimeHostApp(options: RuntimeHostAppOptions) {
 				403,
 			);
 		return verified;
+	}
+	if (p3Preflight) {
+		const rejected = () =>
+			new RuntimeHostError(
+				"RUNTIME_AUTHORIZATION_DENIED",
+				"Runtime authorization was denied",
+				403,
+			);
+		const text = async (request: Request) => {
+			const length = Number(request.headers.get("content-length") ?? "0");
+			if (!Number.isSafeInteger(length) || length > p3PreflightBodyLimitV1)
+				throw rejected();
+			const body = await request.text();
+			if (Buffer.byteLength(body) > p3PreflightBodyLimitV1) throw rejected();
+			return body;
+		};
+		// Every preflight body goes through the duplicate-key-rejecting parser.
+		const strict = async <T>(
+			request: Request,
+			schema: { safeParse(value: unknown): { success: boolean; data?: T } },
+		) => {
+			let value: unknown;
+			try {
+				value = parseP3PreflightJsonV1(await text(request));
+			} catch {
+				throw rejected();
+			}
+			const parsed = schema.safeParse(value);
+			if (!parsed.success) throw rejected();
+			return parsed.data as T;
+		};
+		const handoffSha256 = async (request: Request) =>
+			(
+				await strict<{ handoffSha256: string }>(
+					request,
+					P3PreflightCheckPullRequestV1Schema,
+				)
+			).handoffSha256;
+		app.post(p3PreflightPathsV1.nonce, async (context) => {
+			await strict(context.req.raw, P3PreflightNonceRequestV1Schema);
+			return context.json({ v: 1, hostNonce: p3Preflight.hostNonce });
+		});
+		app.post(p3PreflightPathsV1.turns, async (context) => {
+			let handoff: ReturnType<P3PreflightHostV1["parse"]>;
+			try {
+				handoff = p3Preflight.parse(await text(context.req.raw));
+			} catch {
+				throw rejected();
+			}
+			const verified = await verifyV4(handoff.submit.businessRequest);
+			try {
+				p3Preflight.admit(handoff, verified.claims);
+			} catch {
+				throw rejected();
+			}
+			return context.json(await options.host.submitTurnV4(handoff.submit));
+		});
+		app.post(p3PreflightPathsV1.checksNext, async (context) => {
+			const sha256 = await handoffSha256(context.req.raw);
+			try {
+				const request = await p3Preflight.next(sha256, context.req.raw.signal);
+				return context.json({ v: 1, request });
+			} catch {
+				throw rejected();
+			}
+		});
+		app.post(p3PreflightPathsV1.checksResult, async (context) => {
+			try {
+				p3Preflight.result(await text(context.req.raw));
+			} catch {
+				throw rejected();
+			}
+			return context.json({ v: 1 });
+		});
+		app.post(p3PreflightPathsV1.records, async (context) => {
+			const sha256 = await handoffSha256(context.req.raw);
+			try {
+				return context.json({ v: 1, records: p3Preflight.readback(sha256) });
+			} catch {
+				throw rejected();
+			}
+		});
 	}
 	app.post("/internal/runtime/v4/turns", async (context) => {
 		const request = await parseBody(
