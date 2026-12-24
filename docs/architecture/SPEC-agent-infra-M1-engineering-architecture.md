@@ -2153,8 +2153,10 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 3. **核实际决定。** 仅原负责人可确认或撤销。对照原件、采样依据和安装草稿，逐款核安装、应用、模板、
    材料版本、网络范围、期限及除正式实证外的全部输入，在原发布交接中明确本版动作及下表的内容摘要。
    原受派人须在原派单入口独立核实实际发出者，见证该负责人对这份确切内容的决定，并据原件和草稿复算摘要。
-   原负责人保管原始决定，原受派人独立保管见证，分别以 `decisionRef`、`witnessRef` 定位。两侧均须能核回
-   原角色、派单、发生时刻、动作、版本和同一内容摘要。仅转录引用、派单指纹或一方陈述均无效。
+   原负责人在创建侧的原发布交接中保管决定（`decisionRef`），原受派人在同一 Task/Dispatch 的原派单
+   受派侧独立保管见证（`witnessRef`）。双方各从本侧受保护入口按已核派单、`approvalRef`、动作和序号
+   调出本侧唯一原始记录，再比对引用，核原角色、发生时刻、确切版本、四款范围、期限及同一内容摘要。
+   不接受来件指定的读取地址，不以引用、评论、派单指纹或一方陈述自证。原权限下任一侧不能独立核回即停。
 4. **独评与主线接受。** 原负责人据此形成脱敏记录。维护者先在受审执行器
    [`preview-p3-sequence.ts`](../../deploy/ack/preview-p3-sequence.ts) 固定实核的派单指纹和完整首版 `approvalSha256`，
    仅防替换。再按原权限单独提交该确认记录，经同头独评和受保护主线门禁接受。独评须分别从原派单双侧核回
@@ -2172,6 +2174,7 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
    确认记录首添只许 `approve` 序号 1，唯一后继只许 `revoke` 序号 2，链接首版摘要，沿用批准引用、
    绑定、范围、输入和期限，附本次撤销的两项新引用。撤销、替代、删后恢复、回退、分叉、固定值改变、
    历史不全或不可读均拒绝。即使撤销记录不完整也不得沿用首版。
+   writer 核引用格式和记录绑定，确认两项引用互异且在本次历史中未被复用，不解引用或代读两侧原始记录。
    不采信来件指定的路径、版本或摘要，不要求 writer 读取 PR 或 Checks，不能凭派单快照判定当前有效。
 6. **实证与交付分路核回。** 确认合入后，正式策略实证才绑定实际执行器头、应用和已核输入。
    安装者只补入该实证后锁包。`preview-inputs` 从 `p3-input-source` 将版本及整包摘要随 run/attempt 绑定到
@@ -2187,7 +2190,8 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 
 本表是字段权威，后续按[§6.4](#64-contract-schema-authority)在 `packages/contracts/src/runtime/`
 单处用 Zod 4 定义，分别生成 OpenAPI 和 JSON Schema。每行是封闭对象，列出顺序即字段顺序，全部必填。
-`S` 为非空字符串，`N` 为正安全整数，`T` 为 UTC 毫秒时间戳（安全整数），`H` 为 64 位小写十六进制
+`S` 为非空字符串，`N` 为正安全整数。仅 `ttlSeconds` 用 `N0`，为非负安全整数。
+`T` 为 UTC 毫秒时间戳（安全整数），`H` 为 64 位小写十六进制
 SHA-256，`Git` 为 40 位小写十六进制提交 SHA，`Sig` 为 Ed25519 签名的无填充 base64url。列表非空，
 `[4]` 固定为 `claude`、`codex`、`opencode`、`pi`，逐项同名对应。缺项、额外字段、重复键、类型或版本不符、未知用途均拒绝。
 
@@ -2197,7 +2201,7 @@ SHA-256，`Git` 为 40 位小写十六进制提交 SHA，`Sig` 为 Ed25519 签�
 | 范围 | `slot:"p3", stage:"install", clusterUid:S, namespaceUid:S, installationId:S, appSha:Git, configurationVersion:S, materialVersion:S, templates:模板[4]` |
 | 模板 | `templateId:S, driver:S, transport:null/"paseo-sdk-pod", protocol:S, configurationRevision:S, runtimeConfigVersion:S, modelId:S, modelOptionId:S, reasoningLevel:S` |
 | 目标 | `templateId:S, origin:S, trustSha256:H, answers:解析[], peers:证书[]` |
-| 解析 | `resolver:S, name:S, family:"A"/"AAAA", kind:"CNAME"/"address"/"NODATA", value:S, startedAt:T, ttlSeconds:N` |
+| 解析 | `resolver:S, name:S, family:"A"/"AAAA", kind:"CNAME"/"address"/"NODATA", value:S, startedAt:T, ttlSeconds:N0` |
 | 证书 | `address:S, leafSha256:H, verifiedAt:T, expiresAt:T` |
 | 引用 | `v:1, approvalRef:S, originalSha256:H` |
 | 确认记录 | `v:1, purpose:"p3-5810-approval", action:"approve"/"revoke", seq:N, previous:null/H, approvalRef:S, bindingSha256:H, originalSha256:H, inputsSha256:H, networkSha256:H, notBefore:T, expiresAt:T, decisionRef:S, witnessRef:S` |
@@ -2211,9 +2215,13 @@ SHA-256，`Git` 为 40 位小写十六进制提交 SHA，`Sig` 为 Ed25519 签�
   原件、材料和确认记录须为规范字节。`transport` 仅在目录与渲染均确定原 Driver 时写 null。
   `origin` 取同一批准 HTTPS origin，缺省端口为 443。`startedAt` 为每次查询的开始时刻。
   `family` 指原查询类型 A 或 AAAA，每跳 CNAME 沿用所属查询族，地址须匹配该族，NODATA 只证明该族无记录。
-  `ttlSeconds` 仅收正值。DNS 可返回 TTL=0，此时截止即查询起点，整轮拒绝，不删该项、不改判为空族。
   `value` 分别为别名、地址或已验证否定响应原字节摘要，仅凭摘要不得判空。
   `trustSha256` 取获准信任根 DER 摘要去重升序数组的规范摘要，`leafSha256` 取叶证书 DER 摘要。
+- 批准取证、执行器实时核验和发送方复验均按下文查询时效逐项核原答，再比集合。
+  `ttlSeconds` 缺失、负数、小数、非数值或超出安全整数范围均拒绝，
+  不转换、取整或补零。TTL=0 是合法原答，按「解析」原样编码并单独保留，截止即该次查询的 `startedAt`。
+  A 或 AAAA 的地址、任一跳 CNAME 或有据 NODATA 中只要有一项为零，整轮在逐址 TLS 前拒绝。
+  即使与正值混排、重复或换序，也不得删除或合并掉零值、改判空族、即时放行或复用该轮回答。
 - 配置和材料先定版本号。原负责人独立生成随机 UUID `approvalRef`，再取原件规范字节的 `originalSha256`。
   原件不依赖输入摘要、确认记录、执行器头或整包摘要。写入引用后取 [`initialInputsSha256`](../../deploy/ack/preview-initial-evidence.ts)
   为 `inputsSha256`（只排除 `.secrets/p3/evidence.json`）。由先行受审执行器按
@@ -2222,8 +2230,11 @@ SHA-256，`Git` 为 40 位小写十六进制提交 SHA，`Sig` 为 Ed25519 签�
   `evidenceSha256` 取实证文件原字节摘要，`packageSha256` 沿用最终压缩包字节摘要，
   `rulesSha256` 取实读的 `networkPolicySpecSha256`。
 - 对确认记录中 `v` 至 `expiresAt` 的字段按序组成对象，取其规范字节的 SHA-256 作为决定的内容摘要。
-  确认和见证后才附两项不透明引用，再取完整首版记录的规范摘要 `approvalSha256`。`previous` 首版为 null，
-  撤销时取该首版摘要。记录不回填评审、合入、执行器头、正式实证或整包摘要。
+  `decisionRef`、`witnessRef` 由各保管方在实际决定、见证发生后分别随机生成，均为不透明 UUIDv4
+  （小写十六进制，连字符分隔为 8-4-4-4-12 位）。每项只对应一份原始记录，固定后不得改绑，
+  两者及 `approvalRef` 互异，跨动作或版本不得复用决定或见证引用。附两项引用后再取完整首版记录的规范摘要
+  `approvalSha256`。`previous` 首版为 null，撤销时取该首版摘要。
+  记录不回填评审、合入、执行器头、正式实证或整包摘要。
 - 逐写结果签除 `signature` 外的全部规范字节。交接签除 `signature`、`submit` 外的全部规范字节，
   经 `grantId`、`authorizationRecordId`、`requestDigest` 和原 V4 校验绑定同一提交，不摘要私有 Key。
   `handoffSha256` 取去掉 `submit` 的已签交接摘要，`checkSha256` 取完整逐写请求摘要。
@@ -2288,7 +2299,8 @@ Claude Code、Pi、OpenCode 的两种装配走 [Messages](../../packages/agent-r
    有可靠无记录依据和有效否定 TTL 才能判空族，全集不得为空。缺族、失败、超时、截断未解、
    别名或时效不可证均拒绝。按[查询时效](https://github.com/AgoraIO-Extensions/agent-infra/issues/6030#issuecomment-8007371083)
    取各次 `startedAt + 1000 × ttlSeconds` 的最早截止，包含每跳 CNAME、
-   每条地址和有据否定。所有回答须有共同有效窗，精确放行、逐地址 TLS 核验和写出均须在窗内。
+   每条地址和有据否定。秒转毫秒及相加均须能以安全整数精确表示，否则整轮拒绝。
+   即使全为正值，所有回答也须有共同有效窗，精确放行、逐地址 TLS 核验和写出均须在窗内，恰到截止即拒绝。
    过期回答不得续用，仅可在用址前原位完整重核同一目的，不延长策略实证、许可或操作期限。
 3. 逐地址以原主机作 SNI，核实际对端、信任链、有效期、主机名和该地址的批准证书指纹。
    实际请求只直连已核集合内的精确地址和端口，在**将写入的同一 socket** 上核对端地址、族、端口、
@@ -2329,8 +2341,18 @@ Claude Code、Pi、OpenCode 的两种装配走 [Messages](../../packages/agent-r
 
 ###### 回读与验证
 
+- **解析失败也须留证。** 在下列原有受保护记录内按轮次单独保存已取得的每条合法「解析」（含零）、
+  失败阶段和原因，按解析器、查询名、原查询族和起点关联私有原答。缺答、缺字段或非法值据实记缺口，
+  不造解析项，不抹去同轮已得项。「目标」仍须有非空 `answers` 和逐址核实的非空 `peers`。
+  在 TLS 前失败不得补造证书、目标、原件、`observed`、交接或后续执行与操作，不另建回执或批准来源。
+  原答仅在各自私有受保护处保存，不进入日志、事件或公开回执。清理前须按原权限核回并保全，不能做到即停。
+  - 批准取证由原发布组按采样核准、放置和模板保管同放置实测依据，仅关联已经产生的批准引用。
+  - pending 后由执行器在本次 job 的私有测量目录按 run/attempt、安装、策略、模板、`measureId`、
+    Pod 与容器核回，关联已落盘的 `submit-intent.json`，不改写意图或据此推断已受理。
+  - 发送方复验由 Host/Driver 在原执行的私有操作记录中按交接、Execution、`operationRef`、`attemptRef`
+    核回，只关联实际已产生的连接与逐写序号。
 - Host/Driver 按[原模型事实](HLD-agent-runtime-M1.md#85-实际模型工具事实与必要审计)在受保护 journal
-  关联意图、核验时刻与截止、实际连接、逐写请求摘要、定序依据、已受理区间、写出计数和结果。
+  仅关联已产生的意图、核验时刻与截止、实际连接、逐写请求摘要、定序依据、已受理区间、写出计数和结果。
   执行器在清理前从同一实例取回脱敏记录，原组按各自读权交叉核对同笔的生效记录，
   按 run/attempt、安装与策略、模板与测量尝试、原提交、模型操作及尝试逐项核回终态，
   在本槽受保护预览日志留存关联与判定。原发布组保管现场原件，逐款对账。公开回执、日志和错误信息只给
@@ -2339,12 +2361,12 @@ Claude Code、Pi、OpenCode 的两种装配走 [Messages](../../packages/agent-r
 - 以下为待验判据。隔离联验逐款覆盖原生和 SDK 共八种真实装配。合法多地址换序、旧回答过期后原位重核通过，须能在受控端
   收到原请求并核回结果。反例包括同改 `template-preflight.json` 与 `p3-deploy-input`，连同材料自附原件及摘要、
   错人、错版、仅见派单未见决定、撤销后恢复旧记录、删整件、串款串次、批次公钥被换、旧端、重启复用旧约束、
-  逐写结果重放、解析器漂移、地址增减或换族、否定失据、任一跳 TTL=0、
+  逐写结果重放、解析器漂移、地址增减或换族、否定失据、任一项 TTL=0（含与正值换序）、时限换算失真、
   CNAME 先于地址到期（如同起点分别为 30 秒和 300 秒，第 30 秒即拒绝旧结果）或改指但地址未变、
   出口未证、证书或对端不符、跨截止、撤回、重连或复用失证及跳转。
   在实际写出点和隔离接收端按尝试、连接、目的分别计认证头和正文的写入次数与字节数。
   未核验目的各为零。已核首跳如实计数，拒绝的下一跳为零。中途失效保留已写计数，后续新增为零。
-  另验未启用路径不变。
+  另验无答与 TLS 前已获零值的留证差异，以及未启用路径不变。
 - 用确定性屏障控制各权威失效与实际写点的交错，核同笔定序和两端计数，不能靠睡眠或只测超时。
   - 全部有效时 W 严格在先，须核实受控端实收。让撤回落在已写认证头及部分正文之后、下一笔之前，
     只计已写前缀，其余新增均为零。
@@ -2352,7 +2374,7 @@ Claude Code、Pi、OpenCode 的两种装配走 [Messages](../../packages/agent-r
     不触发排队或超时，首笔认证头和正文的次数与字节均为零。同刻、不可定序、失联、恰到上界和等待后复用同拒。
   - 若受理后丢失回执，保留原号和已知计数，未知部分只对账，不能记零或补发。
 - **当前停点。** [独立材料清单](../../deploy/ack/preview-deploy-materials.ts)未接纳此材料，实际决定的独立见证、
-  确认记录和 V1 通道尚未就绪。不能核实即停在真实登记和发送前。
+  确认记录和 V1 通道尚未就绪，三阶段失败原答的受保护保全与核回亦未证实。不能核实即停在真实登记和发送前。
   [仅撤回原派单](https://github.com/AgoraIO-Extensions/agent-infra/issues/6079#issuecomment-8022294545)与未撤回两种情形下，
   主线、Actions 以及配置源与材料源的 UID 和版本可以完全相同。writer 无权实时核本机派单，Host 无权核主线，
   现有入口不能将各方撤回与同一笔实际受理共同定序。来源首笔条件写、材料首笔条件写和独占预留，哪一步最早就停在其前。
