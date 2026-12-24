@@ -54,11 +54,29 @@ type Input = {
 	initialWindow?: InitialWindow;
 };
 
+// Neither the sealed package, run/attempt nor an unexpired model window
+// orders the dispatch owner's revocation against acceptance by a registry
+// or the Kubernetes API. No client-side recheck can resolve that race.
+function refuseUnorderedInitialRequest(window: InitialWindow): never {
+	window.check();
+	throw new Error("PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN");
+}
+
+function verifyApplyImages(
+	slot: PreviewInstallationSlot,
+	release: Parameters<typeof verifyPreviewPullImages>[1],
+	approval: Parameters<typeof verifyPreviewPullImages>[2],
+	initial?: InitialWindow,
+) {
+	if (initial) refuseUnorderedInitialRequest(initial);
+	return verifyPreviewPullImages(slot, release, approval);
+}
+
 const services = {
 	bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 	previewSingleAgentRelease, readPreviewClaudePaseoCandidate, readPreviewPaseoStdioSelection, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
 	installBrowserSite, retireBrowserSite, captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, readClaudePaseoSignerExit, watchClaudePaseoSignerExit,
-	verifyPreviewCandidateRecordProtection, verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyPreviewPaseoStdioTarget, verifyLivePreviewClaudePaseo, verifyLivePreviewPaseoStdio, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
+	verifyPreviewCandidateRecordProtection, verifyPreviewPlatformAccess, verifyPreviewPreflight, verifyPreviewPullImages: verifyApplyImages, verifyPreviewWorkers, verifyPreviewClaudePaseoTarget, verifyPreviewPaseoStdioTarget, verifyLivePreviewClaudePaseo, verifyLivePreviewPaseoStdio, verifyRenderedPreviewRegistry, verifyPreviewBrowserSite, verifyBrowserSiteAdmission, projectBrowserSite, previewImagePullContext,
 };
 
 function adoptionAssemblySha256(valuesArgs: readonly string[]) {
@@ -514,10 +532,13 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const gate = async (candidate: Awaited<ReturnType<typeof render>>, pending: boolean, previous?: InitialWindow) => {
 		previous?.check();
 		let verified: Awaited<ReturnType<typeof verifyInitialCandidate>> | undefined;
-		await verifyRenderedPreviewRegistry(slot, target, candidate, kube);
-		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage });
-		if (initialConfigurationSha256 !== undefined || (selected === "p3" && target.source.sha === p3Application && target.source.branch === "main" && !installed && !recovery)) {
-			assert(selected === "p3" && initialConfigurationSha256 && externalAgentAdmission, "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
+		const firstP3 = initialConfigurationSha256 !== undefined ||
+			(selected === "p3" && target.source.sha === p3Application && target.source.branch === "main" && !installed && !recovery);
+		if (firstP3) assert(selected === "p3" && initialConfigurationSha256 && previous && externalAgentAdmission, "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
+		await verifyRenderedPreviewRegistry(slot, target, candidate, kube, initialConfigurationSha256 === undefined ? undefined :
+			{ configurationSha256: initialConfigurationSha256, namespaceUid, name: lane.images.pullSecret });
+		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage }, previous);
+		if (initialConfigurationSha256 !== undefined) {
 			verified = await verifyInitialCandidate({ laneRoot: slot.laneRoot, env, manifestPath: candidate.manifestPath,
 				release: target, pending, kube, configurationSha256: initialConfigurationSha256 });
 			assert(!previous || previous.deadline === verified.deadline, invalid);
@@ -551,15 +572,17 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const initial = await gate(staged, true, initialWindow);
 	const initialRelay = initial && { ...initial.approval, pendingAt: Date.now() };
 	const beforeWrite = () => initial?.check();
-	const markerWriter = initial && initialSlotWriter(initial.check);
+	const beforeSubmission = initial && (() => refuseUnorderedInitialRequest(initial));
+	const markerWriter = beforeSubmission && initialSlotWriter(beforeSubmission);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
-	const bootstrapPull = (documents: typeof staged.documents) => {
+	let firstPull: string | undefined;
+	const bootstrapPull = (documents: typeof staged.documents, phase: "pending" | "final") => {
+		if (!initial) return bootstrapPreviewRegistryPull(pullSecret, documents, kube);
 		beforeWrite();
-		bootstrapPreviewRegistryPull(pullSecret, documents, initial ? (args, body) => {
-			// A lost create response still requires the ownership GET.
-			if (args[0] !== "get") beforeWrite();
-			return kube(args, body);
-		} : kube);
+		const observed = bootstrapPreviewRegistryPull(pullSecret, documents, kube,
+			phase === "pending" ? { phase } : { phase, first: firstPull });
+		beforeWrite();
+		if (phase === "pending") firstPull = observed;
 	};
 	checkCandidate();
 	let archive: string;
@@ -573,7 +596,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		restoreClaudePaseoWithdrawalArchive(slot.laneRoot, selected, pendingInstall.target.sourceSha, pendingInstall.archive);
 	} else {
 		const installedWithdrawalArchive = withdrawing?.source === target.source.sha ? verifiedWithdrawal?.archive : undefined;
-		if (!installedWithdrawalArchive) bootstrapPull(staged.documents);
+		if (!installedWithdrawalArchive) bootstrapPull(staged.documents, "pending");
 		assertMaterialsCurrent?.();
 		beforeWrite();
 		archive = await measurePreviewTemplatePreflight({
@@ -598,7 +621,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const final = await render(false);
 	const manifestSha256 = createHash("sha256").update(final.manifest).digest("hex");
 	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
-	await gate(final, false, initial);
+	const finalGate = await gate(final, false, initial);
+	if (initial) assert(isDeepStrictEqual(finalGate?.approval, initial.approval), invalid);
 	if (activeBinding) {
 		const api = current?.configuration?.api ?? {};
 		assert(installed && !Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);
@@ -674,11 +698,11 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			if (fixture || installed && previewBrowserSiteNeedsRetirement(namespace, namespaceUid, kube))
 				retireBrowserSite(namespace, namespaceUid, kube, checkState);
 			beforeWrite();
-			runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv, initial?.check);
+			runPreviewCertificate(["restore", selected, namespace, certificate, namespaceUid], mutationEnv, beforeSubmission);
 			beforeWrite();
 			single?.prepare(firstInstall);
 			checkCandidate();
-			bootstrapPull(final.documents);
+			bootstrapPull(final.documents, "final");
 			checkState();
 			withdrawal = previousCandidate
 				? captureClaudePaseoWithdrawal({ current, namespace, namespaceUid, priorRevision: deployedPreviewRevision(slot),
@@ -833,7 +857,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			// Rollback must leave candidate admission closed when the original evidence is missing or changed.
 			adoption = undefined;
 		}
-		try { updateSlot("reconcile", namespace, release, mutationEnv, undefined, version, verifiedRevision, browserSiteEvidence, adoption); }
+		// Unknown acceptance permits the original status reads, never a new
+		// marker patch or an inferred handoff after the authority has gone.
+		try { updateSlot("reconcile", namespace, release, mutationEnv, markerWriter, version, verifiedRevision, browserSiteEvidence, adoption); }
 		catch (error) { if (verifiedRevision !== undefined) throw error; }
 	}
 }
