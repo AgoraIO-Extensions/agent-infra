@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { setTimeout } from "node:timers/promises";
+import { inspect } from "node:util";
 import {
 	type GuardProfile,
 	installationObjects,
@@ -47,6 +48,85 @@ function kubectl(args: string[], input?: unknown) {
 function json(result: ReturnType<typeof kubectl>) {
 	assert.equal(result.status, 0, result.stderr);
 	return JSON.parse(result.stdout);
+}
+
+type StatusResult = { status: number | null; stdout: string; stderr: string };
+type Conditions = { uid?: unknown; resourceVersion?: unknown };
+
+// The existing kubectl invocation returns text, without an HTTP status code.
+// Only an explicit test failure identifies a failed JSON Patch precondition.
+function statusRejection(stderr: string) {
+	const line = stderr.trimEnd();
+	const failed =
+		/^The request is invalid: testing value \/metadata\/(uid|resourceVersion) failed: test failed$/u.exec(
+			line,
+		);
+	if (failed) return `stage=json-patch reason=Invalid failedTest=${failed[1]}`;
+	const policy = `${namespace}-resource-scope`;
+	if (
+		line ===
+		`The pods "${name}" is invalid: : ValidatingAdmissionPolicy '${policy}' with binding '${policy}' denied request: P2_SOURCE_SAMPLE_SCOPE`
+	) {
+		return "stage=admission reason=Invalid failedTest=unknown";
+	}
+	const reason = /^The request is invalid(?:: .+)?$/u.test(line)
+		? "Invalid"
+		: /^Error from server \((Invalid|Forbidden|Conflict|NotFound)\): .+$/u.exec(
+				line,
+			)?.[1];
+	return `stage=unknown reason=${reason ?? "unknown"} failedTest=unknown`;
+}
+
+function compareCondition(original: unknown, observed: unknown) {
+	if (typeof original !== "string" || !original) return "unknown";
+	if (typeof observed !== "string" || !observed) return "unknown";
+	return original === observed ? "equal" : "different";
+}
+
+function checkStatusDryRun(
+	request: () => StatusResult,
+	expected: unknown,
+	before: Conditions,
+	read: () => Conditions,
+) {
+	let result: StatusResult;
+	try {
+		result = request();
+	} catch {
+		// kubectl's spawn error can include the entire command and patch.
+		assert.fail("pod/status dry-run kubectl exception (exit unknown)");
+	}
+	if (result.status !== 0) {
+		let evidence = "stage=unknown reason=unknown failedTest=unknown";
+		let later = "uid=unknown resourceVersion=unknown";
+		try {
+			evidence = statusRejection(result.stderr);
+			const after = read();
+			const uid = compareCondition(before.uid, after.uid);
+			const version = compareCondition(
+				before.resourceVersion,
+				after.resourceVersion,
+			);
+			later = `uid=${uid} resourceVersion=${version}`;
+		} catch {
+			// Neither a failed GET nor its assertion details may replace the patch failure.
+		}
+		assert.equal(
+			result.status,
+			0,
+			`pod/status dry-run exit=${result.status} http=unknown ${evidence} | post-failure GET vs snapshot only (not at request) ${later}`,
+		);
+	}
+	let message: unknown;
+	try {
+		message = JSON.parse(result.stdout)?.status?.message;
+	} catch {
+		assert.fail("pod/status dry-run returned invalid JSON");
+	}
+	assert(
+		message === expected,
+		"pod/status dry-run returned an unexpected status message",
+	);
 }
 
 test("the generated source sample policy admits exactly the scheduler hint update", {
@@ -328,10 +408,11 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 			).metadata.annotations[hint],
 			addHint().value,
 		);
-		assert.equal(
-			json(patch(scheduler, before, [statusChange], true, "status")).status
-				.message,
+		checkStatusDryRun(
+			() => patch(scheduler, before, [statusChange], true, "status"),
 			statusChange.value,
+			before.metadata,
+			() => get().metadata,
 		);
 		json(bindPod(true));
 		assert.deepEqual(get("pod", otherPodName), ordinary);
@@ -619,4 +700,119 @@ test("the generated source sample policy admits exactly the scheduler hint updat
 		]).status,
 		0,
 	);
+});
+
+test("status dry-run distinguishes explicit rejection from ambiguous kubectl text", () => {
+	for (const key of ["uid", "resourceVersion"]) {
+		assert.equal(
+			statusRejection(
+				`The request is invalid: testing value /metadata/${key} failed: test failed\n`,
+			),
+			`stage=json-patch reason=Invalid failedTest=${key}`,
+		);
+	}
+	const policy = `${namespace}-resource-scope`;
+	assert.equal(
+		statusRejection(
+			`The pods "${name}" is invalid: : ValidatingAdmissionPolicy '${policy}' with binding '${policy}' denied request: P2_SOURCE_SAMPLE_SCOPE`,
+		),
+		"stage=admission reason=Invalid failedTest=unknown",
+	);
+	assert.equal(
+		statusRejection("Error from server (Conflict): redact-me-detail"),
+		"stage=unknown reason=Conflict failedTest=unknown",
+	);
+	for (const text of [
+		"redact-me-detail /metadata/resourceVersion P2_SOURCE_SAMPLE_SCOPE",
+		"Error from server (PrivateReason): redact-me-detail",
+		"Error from server (Forbidden): redact-me-detail\nThe request is invalid",
+	]) {
+		assert.equal(
+			statusRejection(text),
+			"stage=unknown reason=unknown failedTest=unknown",
+		);
+	}
+});
+
+test("status dry-run preserves the original exit and separates the later observation", () => {
+	const before = { uid: "redact-me-id", resourceVersion: "redact-me-version" };
+	for (const [status, stderr, reason, observe, comparison] of [
+		[
+			1,
+			"The request is invalid: the server rejected our request due to an error in our request\n",
+			"Invalid",
+			() => ({ ...before, resourceVersion: "redact-me-new-version" }),
+			"uid=equal resourceVersion=different",
+		],
+		[
+			7,
+			"Error from server (Forbidden): redact-me-detail",
+			"Forbidden",
+			() => assert.fail("redact-me-read error"),
+			"uid=unknown resourceVersion=unknown",
+		],
+		[
+			null,
+			"redact-me-detail",
+			"unknown",
+			() => ({ uid: "redact-me-replacement" }),
+			"uid=different resourceVersion=unknown",
+		],
+	] as const) {
+		const calls: string[] = [];
+		const patch = () => {
+			calls.push("patch");
+			return { status, stderr, stdout: "redact-me-output" };
+		};
+		const read = () => {
+			calls.push("get");
+			return observe();
+		};
+		assert.throws(
+			() => checkStatusDryRun(patch, "expected", before, read),
+			(error) => {
+				assert(error instanceof assert.AssertionError);
+				assert.equal(error.actual, status);
+				assert.equal(error.expected, 0);
+				assert.equal(error.operator, "strictEqual");
+				assert.equal(
+					error.message.split("\n")[0],
+					`pod/status dry-run exit=${status} http=unknown stage=unknown reason=${reason} failedTest=unknown | post-failure GET vs snapshot only (not at request) ${comparison}`,
+				);
+				assert.doesNotMatch(inspect(error), /redact-me/u);
+				return true;
+			},
+		);
+		assert.deepEqual(calls, ["patch", "get"]);
+	}
+});
+
+test("status dry-run checks the message without echoing payloads or reading on success", () => {
+	const calls: string[] = [];
+	const run = (request: () => StatusResult) =>
+		checkStatusDryRun(request, "expected", {}, () => {
+			calls.push("get");
+			return {};
+		});
+	const reply = (stdout: string) => () => {
+		calls.push("patch");
+		return { status: 0, stdout, stderr: "redact-me-warning" };
+	};
+	run(reply('{"status":{"message":"expected"}}'));
+	assert.deepEqual(calls, ["patch"]);
+	assert.throws(() => run(() => assert.fail("redact-me-patch")), {
+		message: "pod/status dry-run kubectl exception (exit unknown)",
+	});
+	assert.throws(() => run(reply("redact-me-invalid JSON")), {
+		message: "pod/status dry-run returned invalid JSON",
+	});
+	assert.throws(
+		() => run(reply('{"status":{"message":"redact-me-response"}}')),
+		{
+			message: "pod/status dry-run returned an unexpected status message",
+			actual: false,
+			expected: true,
+		},
+	);
+	assert.deepEqual(calls, ["patch", "patch", "patch"]);
 });
