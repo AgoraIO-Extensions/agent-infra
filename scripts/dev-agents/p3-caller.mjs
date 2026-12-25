@@ -404,12 +404,20 @@ export function readP3Owner({ orca, home }, thread, root, taskId) {
 	const dispatch = originalDispatch(orca, taskId);
 	const worker = dispatch.assignee_orca_session_id;
 	assert(actor === worker || actor === dispatch.creator_orca_session_id);
+	// A local issuer can have an opaque workspace id. Authenticate its own
+	// place and native thread independently of the checkout used to run the CLI.
+	assert(realpathSync(root) === root);
+	const suffix = `::${root}`;
 	const place = localChat(orca, actor);
 	assert(
 		place.state === "working" &&
-			place.worktreeId.endsWith(`::${realpathSync(root)}`) &&
+			place.worktreeId.trim() &&
+			(!place.worktreeId.includes("::/") ||
+				place.worktreeId.endsWith(suffix)) &&
 			nativeThread(home, actor, place.worktreeId) === thread,
 	);
+	// Both roles must use the original worker's checkout. Its full workspace
+	// and independently verified native thread are covered by the permit.
 	const current = orca(
 		"orchestration",
 		"worker-show",
@@ -423,6 +431,7 @@ export function readP3Owner({ orca, home }, thread, root, taskId) {
 			current.terminal === dispatch.assignee_handle &&
 			current.host === "local" &&
 			typeof current.workspace === "string" &&
+			current.workspace.endsWith(suffix) &&
 			(actor !== worker || current.workspace === place.worktreeId),
 	);
 	const listing = orca("orchestration", "task-list", "--run", dispatch.run_id);
@@ -432,6 +441,9 @@ export function readP3Owner({ orca, home }, thread, root, taskId) {
 	const original = nativeThread(home, worker, current.workspace);
 	assert(currentChat(orca) === actor);
 	return {
+		// Compared in memory across the lookup, never added to the permit or receipt.
+		caller: actor,
+		workspace: place.worktreeId,
 		taskId,
 		bindingSha256: dispatchFingerprint(dispatch, original, current.workspace),
 		start: dispatchTime(dispatch.dispatched_at),

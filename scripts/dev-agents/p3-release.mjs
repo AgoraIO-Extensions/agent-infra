@@ -711,10 +711,26 @@ function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
 	return { namespaceRun, validUntil: previous?.p3.validUntil };
 }
 
-function scope(live, thread = live.thread, root = process.cwd()) {
+function scope(live, callback) {
+	// The registered hook may live in a separate trusted checkout. The CLI
+	// itself must run from the checked directory, even for a pathless issuer.
+	const root = callback ? callback.cwd : process.cwd();
+	if (!callback) {
+		assert(
+			pathToFileURL(join(root, "scripts/dev-agents/p3-release.mjs")).href ===
+				import.meta.url,
+		);
+	}
+	for (const name of ["p3-release.mjs", "p3-caller.mjs", "p3-cancel.mjs"]) {
+		const file = join(root, "scripts/dev-agents", name);
+		assert(
+			realpathSync(file) === file &&
+				readFileSync(file).equals(readFileSync(new URL(name, import.meta.url))),
+		);
+	}
 	return {
 		live,
-		thread,
+		thread: callback ? callback.session_id : live.thread,
 		root,
 		dir: join(live.home, folder),
 		get: (path) => live.github(`repos/${repo}/${path}`),
@@ -935,6 +951,7 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 		id,
 		stem,
 		intent,
+		assignment: owner,
 		at,
 		actor,
 		revoked,
@@ -949,16 +966,7 @@ export async function admitP3Command(payload, sources, root = payload.cwd) {
 		if (!workerCallback(payload) || payload.cwd !== root) return false;
 		const command = parseCommand(payload.tool_input.command);
 		if (!command) return false;
-		for (const name of ["p3-release.mjs", "p3-caller.mjs", "p3-cancel.mjs"]) {
-			const file = join(root, "scripts/dev-agents", name);
-			assert(
-				realpathSync(file) === file &&
-					readFileSync(file).equals(
-						readFileSync(new URL(name, import.meta.url)),
-					),
-			);
-		}
-		const context = scope(sources ?? localSources(), payload.session_id, root);
+		const context = scope(sources ?? localSources(), payload);
 		if (command.action === "submit") await authorize(context, command, false);
 		else {
 			const owner = ownerOf(context, command);
@@ -1033,12 +1041,20 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 		submission: hash(readMarker(join(dir, `submit.${owner.stem}`))),
 	});
 	if (command.action === "cancel" && cancellation === "not-requested") {
+		const verifyOwnership = () =>
+			assert.deepEqual(
+				readP3Owner(live, context.thread, context.root, owner.intent.taskId),
+				owner.assignment,
+			);
 		try {
 			// Any interruption after this point leaves the original number
 			// exclusively reserved for reads, even if the POST reply was lost.
 			writeFileSync(claim, ticket, exclusive);
 			assert.deepEqual(ownerOf(context, command), owner);
 			const active = inFlight(get, owner);
+			// The remote lookup can outlive either local binding. Keep the
+			// original number reserved if the caller or worker changed.
+			verifyOwnership();
 			checkDirectory(dir);
 			assert(
 				readMarker(claim) === ticket &&
@@ -1053,7 +1069,8 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 				exclusive,
 			);
 		} catch {
-			// Lost race, disputed identity, or missing reply. Only read back.
+			// A lost race or reply permits only the original owner to read back.
+			verifyOwnership();
 		}
 	}
 	if (!absent(dir, `cancel.${id}.intent`)) {

@@ -1842,38 +1842,237 @@ for (const status of [202, 409, 403, 0]) {
 	});
 }
 
-test("the original issuer reconciles a stopped worker from native records, without acquiring its release role", async (t) => {
+const issuerThread = "66666666-6666-4666-8666-666666666666";
+function asIssuer(f) {
+	const place = {
+		kind: "chat",
+		state: "working",
+		agent: "codex",
+		hostId: "local",
+		worktreeId: "folder:synthetic-issuer",
+		orcaSessionId: creator,
+		paneKey: `structured-agent-session-${creator}:pane`,
+	};
+	f.db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)").run(
+		creator,
+		issuerThread,
+		JSON.stringify({
+			provider: "codex",
+			location: { workspaceId: place.worktreeId, executionHostId: "local" },
+			createdAt: start - 300000,
+		}),
+	);
+	const read = f.sources.orca;
+	f.sources.orca = (...args) =>
+		args[0] === "agent" &&
+		args[1] === "show" &&
+		args[2] === `orca_session_id:${creator}`
+			? { kind: "chat", orcaSessionId: creator, places: [place] }
+			: read(...args);
+	const env = process.env;
+	const switchTo = (id, native) => {
+		f.facts.actor = id;
+		env.CODEX_THREAD_ID = native;
+	};
+	switchTo(creator, issuerThread);
+	const hook = (text, extra = {}) =>
+		handle(
+			{ ...payload(text), session_id: issuerThread, ...extra },
+			{
+				dir: join(f.sources.home, "isolated"),
+				queued: [],
+			},
+		);
+	return { place, hook, switchTo };
+}
+
+async function stoppedWorker(t) {
 	const f = nativeCaller(t);
 	await f.reserve();
 	await f.submit();
 	f.revoke();
-	const issuerThread = "44444444-4444-4444-8444-444444444444";
-	const place = {
-		...f.facts.places[0],
-		orcaSessionId: creator,
-		paneKey: `structured-agent-session-${creator}:pane`,
-	};
-	f.db
-		.prepare(
-			"INSERT INTO agent_session_records SELECT ?,?,record_json FROM agent_session_records WHERE session_id=?",
-		)
-		.run(creator, issuerThread, chat);
-	const read = f.sources.orca;
-	f.sources.orca = (...args) =>
-		args[0] === "agent" && args[2] === `orca_session_id:${creator}`
-			? { kind: "chat", orcaSessionId: creator, places: [place] }
-			: read(...args);
-	f.facts.actor = creator;
-	process.env.CODEX_THREAD_ID = issuerThread;
-	denied(await f.call(command(steps[1]), { session_id: issuerThread }));
-	denied(await f.call(`${entry} cancel 9001`));
+	f.facts.places = [];
+	return { ...f, ...asIssuer(f) };
+}
+
+test("pathless issuer reaches the registered guard for the stopped worker's original number only", async (t) => {
+	const f = await stoppedWorker(t);
+	denied(await f.hook(command(steps[1])));
+	denied(await f.hook(`${entry} cancel 9001`, { session_id: thread }));
+	denied(await f.hook(`${entry} cancel 9002`));
+	assert.equal(await f.hook(`${entry} cancel 9001`), null);
+	assert.equal(await f.hook(`${entry} reconcile 9001`), null);
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("pathless issuer cancels once and independently reconciles after the worker has stopped", async (t) => {
+	const f = await stoppedWorker(t);
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(f.state.posts.length, 1);
+	const first = await f.cancel();
+	assert.equal(first.cancellation, "accepted");
+	assert.equal(first.terminal, false);
 	assert.equal(
-		await f.call(`${entry} cancel 9001`, { session_id: issuerThread }),
-		null,
+		f.state.posts[1].at(-1),
+		`repos/${repo}/actions/runs/9001/cancel`,
 	);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	f.finish("cancelled");
+	const result = await f.reconcile();
+	assert.equal(result.original, "cancelled");
+	assert.equal(result.terminal, true);
+	assert.equal(result.billing, "unknown");
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("the issuer cannot reserve, use the worker's reservation or cancel before withdrawal", async (t) => {
+	const f = nativeCaller(t);
+	const { hook, switchTo } = asIssuer(f);
+	denied(await hook(command(steps[0])));
+	assert(!existsSync(f.dir));
+	switchTo(chat, thread);
+	await f.reserve();
+	switchTo(creator, issuerThread);
+	await assert.rejects(f.submit());
+	assert(!existsSync(join(f.dir, "submit." + steps[0])));
+	assert.equal(f.state.posts.length, 0);
+	switchTo(chat, thread);
+	assert.equal((await f.submit()).id, 9001);
+	switchTo(creator, issuerThread);
+	denied(await hook(`${entry} cancel 9001`));
+	await assert.rejects(f.cancel());
+	assert.equal(f.state.posts.length, 1);
+	switchTo(chat, thread);
+	f.revoke();
+	assert.equal(await f.call(`${entry} cancel 9001`), null);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	switchTo(creator, issuerThread);
 	assert.equal((await f.cancel()).cancellation, "accepted");
 	assert.equal(f.state.posts.length, 2);
 });
+
+test("pathless issuer needs both independent unique native bindings and the exact task and dispatch", async (t) => {
+	const f = await stoppedWorker(t);
+	const { facts, place, db } = f;
+	const rejectBoth = async () => {
+		await assert.rejects(f.cancel());
+		await assert.rejects(f.reconcile());
+		assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	};
+	for (const [obj, key, value] of [
+		[facts, "actor", turn],
+		[facts, "callerLive", false],
+		[place, "state", "idle"],
+		[place, "worktreeId", workspace],
+		[place, "paneKey", `structured-agent-session-${chat}:pane`],
+		[place, "agent", "other"],
+		[place, "hostId", "remote"],
+		[facts.current, "workspace", place.worktreeId],
+		[facts.current, "dispatchId", "ctx_4444"],
+		[facts.current, "taskId", "task_4444"],
+		[facts.current, "terminal", "structworker_4444"],
+		[facts.current, "host", "remote"],
+		[facts.dispatch, "creator_orca_session_id", turn],
+		[facts.dispatch, "assignee_orca_session_id", turn],
+		[facts.dispatch, "follow_up_of_dispatch_id", "ctx_123"],
+		[facts, "tasks", []],
+		[facts, "tasks", [...facts.tasks, ...facts.tasks]],
+	]) {
+		const original = obj[key];
+		obj[key] = value;
+		await rejectBoth();
+		obj[key] = original;
+	}
+	for (const [id, native] of [
+		[creator, issuerThread],
+		[chat, thread],
+	]) {
+		db.prepare(
+			"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records WHERE session_id=?",
+		).run(turn, id);
+		denied(await f.hook(`${entry} cancel 9001`));
+		await rejectBoth();
+		db.prepare("DELETE FROM agent_session_records WHERE session_id=?").run(
+			turn,
+		);
+		const replace = db.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		);
+		replace.run(turn, id);
+		await rejectBoth();
+		replace.run(native, id);
+	}
+	const move = db.prepare(
+		"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId',?) WHERE session_id=?",
+	);
+	for (const other of ["", "repo::/different"]) {
+		place.worktreeId = other;
+		move.run(other, creator);
+		await rejectBoth();
+	}
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("the original worker's checkout is mandatory even for byte-identical copies and a pathless issuer", async (t) => {
+	const f = await stoppedWorker(t);
+	const copy = join(f.sources.home, "copy");
+	const scripts = "scripts/dev-agents";
+	mkdirSync(join(copy, scripts), { recursive: true });
+	for (const name of ["p3-release.mjs", "p3-caller.mjs", "p3-cancel.mjs"])
+		writeFileSync(join(copy, scripts, name), readFileSync(join(scripts, name)));
+	const text = `${entry} cancel 9001`;
+	denied(await f.hook(text, { cwd: join(process.cwd(), "tests") }));
+	const callback = { ...payload(text), cwd: copy, session_id: issuerThread };
+	assert.match(
+		await evaluate(callback, { p3Root: copy, p3Sources: f.sources }),
+		/releaser/,
+	);
+	const cwd = t.mock.method(process, "cwd", () => copy);
+	await assert.rejects(f.cancel());
+	await assert.rejects(f.reconcile());
+	cwd.mock.restore();
+	await assert.rejects(f.cancel(9002));
+	await assert.rejects(f.reconcile(9002));
+	assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	assert.equal(f.state.posts.length, 1);
+});
+
+for (const [role, id, native] of [
+	["issuer", creator, issuerThread],
+	["worker", chat, thread],
+	["issuer workspace", creator, null],
+]) {
+	test(`pathless issuer loses cancellation if the ${role} binding changes during the run lookup`, async (t) => {
+		const f = await stoppedWorker(t);
+		const original = f.place.worktreeId;
+		const replace = (value) => {
+			if (native)
+				f.db
+					.prepare(
+						"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+					)
+					.run(value, id);
+			else {
+				f.place.worktreeId = value;
+				f.db
+					.prepare(
+						"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId',?) WHERE session_id=?",
+					)
+					.run(value, id);
+			}
+		};
+		f.state.onRead = (path) => {
+			if (path.endsWith("/runs/9001")) replace(native ? turn : "folder:moved");
+		};
+		await assert.rejects(f.cancel());
+		assert.equal(f.state.posts.length, 1);
+		f.state.onRead = undefined;
+		replace(native ?? original);
+		assert.equal((await f.cancel()).cancellation, "unknown");
+		assert.equal((await f.reconcile()).current.status, "in_progress");
+		assert.equal(f.state.posts.length, 1);
+	});
+}
 
 test("a removed permit is checked at protected main but cancellation retains the original reviewed head", async (t) => {
 	const f = nativeCaller(t);
