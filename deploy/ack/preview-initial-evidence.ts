@@ -82,6 +82,15 @@ export type InitialWindow = { deadline: number; check: () => void; reviewId?: st
 // Helm and measurement must read their own scope, never import this grant.
 const applyPackages = new WeakMap<InitialWindow, P3Scope>();
 
+// A download locator only. Every consumer must authenticate the addition in
+// its own module root before opening a window.
+export function initialReviewedHead(window: InitialWindow, executorSha: string) {
+	const scope = applyPackages.get(window);
+	assert(scope && scope.executorSha === executorSha && scope.reviewId === window.reviewId, initialInvalid);
+	window.check();
+	return scope.reviewedHead;
+}
+
 export function checkInitialApply(window: InitialWindow, executorSha: string, clusterUid: string, namespaceUid: string, installationId: string) {
 	const scope = applyPackages.get(window);
 	if (scope) {
