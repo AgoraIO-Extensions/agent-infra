@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3ProbeConfig, p3ProbePath, parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
-import type { PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
-import { assertP3InstallInputs, p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import { previewConfigurationArchivePath, previewConfigurationVersionPath, readConfigurationArchive, type PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
+import { assertP3InstallInputs, p3Application, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
 import { checkP3Installation, currentP3Scope, reviewedP3Window, type P3Action, type P3Scope } from "./preview-p3-scope.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
+import { privateBytesSync } from "./private-input.ts";
+import type { InitialRelay } from "./template-model-egress.ts";
 
 export const initialEvidenceFile = ".secrets/p3/evidence.json";
 export const initialInvalid = "PREVIEW_INITIAL_NETWORK_INVALID";
@@ -100,9 +105,42 @@ export function initialPackageWindow(value: PreviewConfigurationPackageV1, appli
 	return { evidence, window };
 }
 
+// Reopen the original configuration archive and its measured evidence. The
+// separate deployment material source is never passed to a measurement.
+export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, applicationSha: string,
+	configurationSha256: string, reviewed?: P3Scope) {
+	let value: PreviewConfigurationPackageV1;
+	try {
+		const file = (name: string) => {
+			const path = join(laneRoot, name);
+			assert(realpathSync(path) === path && lstatSync(path).nlink === 1, initialInvalid);
+			return path;
+		};
+		const archivePath = file(previewConfigurationArchivePath);
+		const stat = lstatSync(archivePath);
+		assert(stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 18 * 1024 * 1024, initialInvalid);
+		const archive = readConfigurationArchive(readFileSync(archivePath));
+		const { binding } = archive;
+		value = archive.package;
+		assert(binding.packageSha256 === configurationSha256 && (reviewed || p3PackageStage(value) === "install") &&
+			binding.sourceSha === env.PREVIEW_PRIVATE_SHA && binding.version === env.PREVIEW_CONFIGURATION_VERSION &&
+			isDeepStrictEqual(binding, JSON.parse(privateBytesSync(file(previewConfigurationVersionPath)).toString())) &&
+			file(initialEvidenceFile) === env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, initialInvalid);
+		// Compare the projections used by the writer with the sealed package.
+		// The material descriptor identifies the version, not the secret values.
+		const originals = [initialEvidenceFile];
+		if (reviewed) originals.push("environments/p3/lane.json", "environments/p3/deploy-materials.json",
+			".secrets/p3/material/installation.json", "environments/p3/template-preflight.json",
+			".secrets/p3/config/worker/session-capacity.json");
+		for (const name of originals)
+			assert(privateBytesSync(file(name)).toString("base64") === value.files[name], initialInvalid);
+	} catch { throw new Error(initialInvalid); }
+	return { value, ...initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed) };
+}
+
 // This is an upper bound for starting a new operation. Never shorten a
 // submitted operation's own wait, result readback or ownership cleanup.
-export function initialWriteWindow(deadline: number) {
+export function initialWriteWindow(deadline: number): InitialWindow {
 	const check = () => assert(Number.isSafeInteger(deadline) && deadline <= p3Deadline && Date.now() < deadline, initialInvalid);
 	check();
 	return { deadline, check };
@@ -110,8 +148,22 @@ export function initialWriteWindow(deadline: number) {
 
 // Only the protected preview measurement and its private runner receive this
 // bound. A child can stop a write, never renew the parent's window.
-export function initialPreflightWindow(job: { namespace: string; sourceCommit: string }, value: string) {
+export function initialPreflightWindow(job: { namespace: string; sourceCommit: string }, value: string,
+	approval?: InitialRelay, env = process.env): InitialWindow & { reviewed?: P3Scope } {
 	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application &&
 		/^[1-9]\d{12}$/u.test(value), initialInvalid);
-	return initialWriteWindow(Number(value));
+	if (approval?.reviewId === undefined) return initialWriteWindow(Number(value));
+	assert(approval.executorSha === env.GITHUB_SHA && approval.runId === env.GITHUB_RUN_ID &&
+		approval.attempt === "1" && env.GITHUB_RUN_ATTEMPT === "1" && approval.deadline === Number(value), initialInvalid);
+	const reviewed = currentP3Scope(env.GITHUB_SHA!, "model");
+	assert(reviewed.reviewId === approval.reviewId && approval.pendingAt >= reviewed.start &&
+		approval.pendingAt <= Date.now(), initialInvalid);
+	const path = env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
+	assert(path && path.endsWith("/" + initialEvidenceFile), initialInvalid);
+	const laneRoot = path.slice(0, -initialEvidenceFile.length - 1);
+	const { window, evidence } = readInitialPackage(laneRoot, env, job.sourceCommit, approval.configurationSha256, reviewed);
+	assert(window.deadline === approval.deadline && evidence.namespace.initialNetwork.networkSha256 === approval.networkSha256 &&
+		evidence.namespace.uid === env.AGENT_INFRA_PREVIEW_NAMESPACE_UID, initialInvalid);
+	window.check();
+	return { ...window, reviewed };
 }

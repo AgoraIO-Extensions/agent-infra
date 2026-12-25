@@ -1050,7 +1050,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	// supplies its original renderer and validator.
 	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
-		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until);
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until, initialRelay);
 	const measurement = initial && await import("./preview-initial-measurement.ts");
 	const named = job.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).checkP3Measurement(job, Boolean(setPreviewStage), Boolean(initial));
@@ -1058,7 +1058,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
 		assert(initial && initialRelay && measurement && initialMeasurement, "PREFLIGHT_NETWORK_DRIFT");
 		measurement.checkInitialMeasurement(initialMeasurement);
-		checkInitialRelayBinding(job, process.env, initialRelay, initial?.deadline);
+		checkInitialRelayBinding(job, process.env, initialRelay, initial.deadline, initial.reviewed);
 	}
 	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || (app && (setProductionStage || pilot)), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
@@ -1399,6 +1399,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			setQualificationStage?.(runnerStage);
 			const io = singleAgent ? "ignore" : "inherit";
 			const diagnosticFlag = scope ? "--qualification-diagnostics" : setPreviewStage ? "--preview-diagnostics" : undefined;
+			initial?.check();
 			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob,
 				"--managed-port-forward", ...(diagnosticFlag ? [diagnosticFlag] : [])],
 				{ stdio: diagnosticFlag ? ["ignore", "ignore", "ignore", "ipc", "pipe"] : [io, io, io, "ipc"] });
@@ -1433,7 +1434,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				runnerStage = "runtime-submit";
 				setQualificationStage?.(runnerStage);
 				setPreviewStage?.("port-forward");
+				initial?.check();
 				portForward = await startPortForward();
+				initial?.check();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
 				return await exited;
 			} finally {

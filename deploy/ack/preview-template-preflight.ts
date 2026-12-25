@@ -171,7 +171,7 @@ type Prepared = {
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
-	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object> };
+	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow> };
 	named?: { runId: string; attempt: string; job: object; reuseBefore: number };
 	sessionCompute?: "eci" | "acs";
 };
@@ -203,18 +203,21 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		const bytes = privateBytesSync(file);
 		assert(bytes.equals(encodedJson({ ...batch.jobs.get(id), outputDirectory: join(batchDirectory, id) })), failure);
 		const job = json(bytes);
-		assert(job.templateId === id, failure);
-		const window = initialPreflightWindow(job, until);
-		checkInitialRelayBinding(job, env, approval, window.deadline);
+		assert(job.templateId === id && job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application, failure);
+		// All four files are static inputs to one batch, not four activations.
+		const window = batch.window?.reviewed ? batch.window : initialPreflightWindow(job, until);
+		checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
 		const directory = job.outputDirectory + "-r1";
 		assert(!lstatSync(directory, { throwIfNoEntry: false }), failure);
 		return { file, bytes, job, directory, window };
 	});
-	const { file, bytes, job, directory, window } = jobs[0]!;
+	const { file, bytes, job, directory, window: checked } = jobs[0]!;
+	// Open this template's own window only when it can actually start.
+	const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env) : checked;
 	check();
 	assertMaterialsCurrent();
 	window.check();
-	checkInitialRelayBinding(job, env, approval, window.deadline);
+	checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
 	assert(privateBytesSync(file).equals(bytes) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
 	const measurement = initialMeasurement(batch.publicKey);
 	const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
@@ -358,9 +361,11 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	if (selected === "p3" && (stdio?.scope.source === p3Application || claudePaseo?.source === p3Application))
 		assert(fixedP3, failure);
 	if (fixedP3 && installedWithdrawalArchive !== undefined) assert(installedWithdrawalArchive, failure);
+	const batchWindow = initialRelay && initialPreflightWindow(context, String(initialDeadline), initialRelay, env);
 	if (initialRelay) {
-		initialPreflightWindow({ namespace, sourceCommit: sourceSha }, String(initialDeadline));
 		assert(selected === "p3" && !compute && !stdio && !claudePaseo && !installedWithdrawalArchive, failure);
+		if (batchWindow?.reviewed) checkInitialRelayBinding({ validationContext: context, approvedRelayOrigin: setting.approvedRelayOrigin,
+			modelEgress: capacity.modelEgress, dnsEgress: capacity.dnsEgress }, env, initialRelay, batchWindow.deadline, batchWindow.reviewed);
 	}
 	if (namedP3) {
 		assert(log !== undefined && assertMaterialsCurrent && stdio && stdio.scope.source === sourceSha && stdio.scope.namespace === namespace &&
@@ -549,7 +554,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent: namedP3 ? () => { assertMaterialsCurrent?.(); checkReuse(); } : assertMaterialsCurrent,
-				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals },
+				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow },
 				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore } : undefined,
 				sessionCompute: compute?.session,
 			});

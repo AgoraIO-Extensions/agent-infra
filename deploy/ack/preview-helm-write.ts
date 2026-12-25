@@ -20,7 +20,7 @@ import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type 
 import type { PreviewMaterialProjection } from "./preview-material.ts";
 import { p3Application } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
-import type { InitialWindow } from "./preview-initial-evidence.ts";
+import { initialScope, readInitialPackage, type InitialWindow } from "./preview-initial-evidence.ts";
 import { verifyInitialCandidate } from "./preview-initial-network.ts";
 import { runPreviewNetworkPolicy } from "./preview-networkpolicy.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
@@ -133,6 +133,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		...(browserSite ? { AGENT_INFRA_PREVIEW_BROWSER_SITE_EXPECTED: "true" } : {}) };
 	const provenance = updateSlot("values", namespace, release, mutationEnv);
 	assert(provenance && typeof provenance !== "string", invalid);
+	let preparedInstallation: string | undefined;
 	const checkState = () => {
 		assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === cluster.kubeSystemUid, invalid);
 		const obj = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
@@ -140,6 +141,12 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			obj.labels?.["agent-infra.agora.io/environment"] === selected &&
 			(!ordinary || obj.labels["agent-infra.agora.io/bootstrap-id"] === ordinary.installationId) &&
 			obj.labels["agent-infra.agora.io/preview-status"] === "ready", invalid);
+		if (initialWindow?.reviewId) {
+			const installed = obj.labels["agent-infra.agora.io/bootstrap-id"];
+			assert(obj.annotations?.["agent-infra.agora.io/p3-created-attempt"] === "51381248649/1" &&
+				installed && (!preparedInstallation || preparedInstallation === installed), invalid);
+			preparedInstallation = installed;
+		}
 	};
 	const report = (message: string) => writeFileSync(log, message + "\n");
 	const namespaceArgs = ["-n", namespace];
@@ -555,13 +562,28 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		const firstP3 = initialConfigurationSha256 !== undefined ||
 			(selected === "p3" && target.source.sha === p3Application && target.source.branch === "main" && !installed && !recovery);
 		if (firstP3) assert(selected === "p3" && initialConfigurationSha256 && previous && externalAgentAdmission, "PREVIEW_NETWORKPOLICY_ADMISSION_INVALID");
+		// Apply opened its window in the bootstrap checkout. Verify the same
+		// addition in this executor before even the first registry challenge.
+		const reviewed = firstP3 ? initialScope(env.GITHUB_SHA!, pending ? "pending" : "final") : undefined;
+		let imageWindow = previous;
+		if (reviewed) {
+			const writer = provenance.previewSlot;
+			assert(previous && previous.reviewId === reviewed.reviewId && initialConfigurationSha256 &&
+				writer.slot === "p3" && writer.sourceSha === reviewed.sourceSha && writer.branch === "main" &&
+				writer.runId === env.GITHUB_RUN_ID && writer.attempt === "1" && env.GITHUB_RUN_ATTEMPT === writer.attempt, invalid);
+			const { window, value, evidence } = readInitialPackage(slot.laneRoot, env, target.source.sha, initialConfigurationSha256, reviewed);
+			assert(window.deadline === previous.deadline && value.namespaceUid === namespaceUid && value.installationId === preparedInstallation &&
+				evidence.cluster.kubeSystemNamespaceUid === cluster.kubeSystemUid, invalid);
+			imageWindow = window;
+		} else assert(previous?.reviewId === undefined, invalid);
 		await verifyRenderedPreviewRegistry(slot, target, candidate, kube, initialConfigurationSha256 === undefined ? undefined :
 			{ configurationSha256: initialConfigurationSha256, namespaceUid, name: lane.images.pullSecret });
-		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage }, previous);
+		await verifyPreviewPullImages(slot, target, { manifest: candidate.manifest, postgresImage: approved.postgresImage }, imageWindow);
 		if (initialConfigurationSha256 !== undefined) {
 			verified = await verifyInitialCandidate({ laneRoot: slot.laneRoot, env, manifestPath: candidate.manifestPath,
-				release: target, pending, kube, configurationSha256: initialConfigurationSha256 });
-			assert(!previous || previous.deadline === verified.deadline, invalid);
+				release: target, pending, kube, configurationSha256: initialConfigurationSha256, reviewed });
+			assert(previous && previous.deadline === verified.deadline && previous.reviewId === verified.reviewId &&
+				(!reviewed || verified.approval.runId === provenance.previewSlot.runId), invalid);
 		}
 		runPreviewNetworkPolicy({ slot, workspace, work, manifestPath: candidate.manifestPath, env, helm, externalAgentAdmission });
 		checkState();
@@ -591,8 +613,9 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		await previewSingleAgentRelease(slot, staged, helm, kube, Boolean(installed));
 	const initial = await gate(staged, true, initialWindow);
 	const initialRelay = initial && { ...initial.approval, pendingAt: Date.now() };
-	const beforeWrite = () => initial?.check();
-	const beforeSubmission = initial?.check;
+	let activeWindow: InitialWindow | undefined = initial;
+	const beforeWrite = () => activeWindow?.check();
+	const beforeSubmission = initial && beforeWrite;
 	const markerWriter = beforeSubmission && initialSlotWriter(beforeSubmission);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	let firstPull: string | undefined;
@@ -658,6 +681,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
 	const finalGate = await gate(final, false, initial);
 	if (initial) assert(isDeepStrictEqual(finalGate?.approval, initial.approval), invalid);
+	activeWindow = finalGate;
 	if (activeBinding) {
 		const api = current?.configuration?.api ?? {};
 		assert(installed && !Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);

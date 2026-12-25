@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { checkInitialRuntime, initialExecutionId, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 
@@ -17,14 +18,22 @@ type Target = {
 	validationContext: { namespace: string; namespaceUid?: string; clusterUid: string; installationId: string; sourceCommit: string };
 };
 
-export function initialRelayBinding(target: Target, env: NodeJS.ProcessEnv, configurationSha256: string, networkSha256: string, deadline: number) {
+export function initialRelayBinding(target: Target, env: NodeJS.ProcessEnv, configurationSha256: string, networkSha256: string,
+	deadline: number, reviewed?: P3Scope) {
 	const { validationContext, approvedRelayOrigin, modelEgress, dnsEgress } = target;
 	const { GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: attempt, GITHUB_SHA: executorSha } = env;
 	assert(/^[1-9]\d{0,15}$/u.test(runId ?? "") && attempt === "1" && /^[a-f0-9]{40}$/u.test(executorSha ?? "") &&
-		sha(configurationSha256) && sha(networkSha256) && Number.isSafeInteger(deadline) && deadline <= p3Deadline &&
+		sha(configurationSha256) && sha(networkSha256) && Number.isSafeInteger(deadline) &&
 		validationContext.sourceCommit === p3Application && validationContext.namespace === "agent-infra-preview-p3" &&
 		validationContext.namespaceUid && validationContext.clusterUid && validationContext.installationId, drift);
+	if (reviewed) {
+		assert(["pending", "model", "final"].includes(reviewed.action) && reviewed.executorSha === executorSha &&
+			reviewed.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION &&
+			reviewedP3Window(reviewed, deadline).deadline === deadline, drift);
+		checkP3Installation(reviewed, validationContext.clusterUid, validationContext.namespaceUid, validationContext.installationId);
+	} else assert(deadline <= p3Deadline, drift);
 	const scope = { runId, attempt, executorSha, configurationSha256, networkSha256, deadline,
+		...(reviewed && { reviewId: reviewed.reviewId }),
 		installationSha256: digest(validationContext) };
 	return { ...scope, targetSha256: digest({ scope, approvedRelayOrigin, modelEgress, dnsEgress }) };
 }
@@ -47,11 +56,12 @@ export function checkP3Measurement(job: Parameters<typeof isNamedP3Measurement>[
 	return named;
 }
 
-export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, approval: InitialRelay, deadline?: number) {
+export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, approval: InitialRelay, deadline?: number, reviewed?: P3Scope) {
 	const { pendingAt, ...binding } = approval;
 	assert(deadline !== undefined && Number.isSafeInteger(pendingAt) && pendingAt > 0 && pendingAt <= Date.now() &&
+		(!reviewed || (reviewed.action === "model" && pendingAt >= reviewed.start)) &&
 		Date.now() < deadline && isDeepStrictEqual(binding, initialRelayBinding(job, env, binding.configurationSha256,
-			binding.networkSha256, deadline)), drift);
+			binding.networkSha256, deadline, reviewed)), drift);
 }
 
 type Measurement = Target & {
@@ -137,9 +147,9 @@ function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
 
 // Check the deployed policy and the actual instance against the original
 // layout. This is not a second DNS/TLS client or a grant to send a Turn.
-export function checkInitialModelEgress(job: Runner, intentSha256: string, modelConfig: string, deadline: number, kube: Kube) {
+export function checkInitialModelEgress(job: Runner, intentSha256: string, modelConfig: string, deadline: number, kube: Kube, reviewed?: P3Scope) {
 	const current = () => {
-		checkInitialRelayBinding(job, process.env, job.initialRelay, deadline);
+		checkInitialRelayBinding(job, process.env, job.initialRelay, deadline, reviewed);
 		assert(!lstatSync(join(job.outputDirectory, "in-flight.json"), { throwIfNoEntry: false }), drift);
 		assert(runnerIntent(job).scope.intentSha256 === intentSha256, drift);
 	};

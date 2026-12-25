@@ -71,7 +71,7 @@ const b64 = (bytes) => Buffer.from(bytes).toString("base64");
 const templates = ["codex", "claude", "opencode", "pi"];
 const config = networkPolicyDeploymentConfig();
 
-function ordinary(value, uid) {
+export function ordinary(value, uid) {
 	const put = (path, data) => {
 		value.files[path] = b64(
 			typeof data === "string" ? data : JSON.stringify(data),
@@ -247,7 +247,7 @@ function ordinary(value, uid) {
 	return value;
 }
 
-function liveCluster(value, world, creator) {
+export function liveCluster(value, world, creator) {
 	const objects = previewAdmissionResponses(
 		"p3",
 		value.namespaceUid,

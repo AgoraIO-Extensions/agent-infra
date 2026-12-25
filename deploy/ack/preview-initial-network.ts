@@ -15,19 +15,17 @@ import {
 import { uidPattern } from "./networkpolicy-evidence.ts";
 import { previewChartDocuments } from "./preview-chart.ts";
 import {
-	packageSha256, previewConfigurationArchivePath, previewConfigurationVersionPath, protectedPackagePath,
-	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
+	packageSha256, protectedPackagePath, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
 import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
-import { checkProbeBudget, probeGitEnvironment, reviewedP3Window } from "./preview-p3-scope.ts";
-import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow,
+import { checkProbeBudget, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, readInitialPackage,
 	initialProbeSource, initialScope, initialWriteWindow } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
 import { inlinePreviewWorkerNetwork, projectPreviewPlacementTokens, projectPreviewRoleConfiguration } from "./preview-render-values.ts";
 import { previewNamespace } from "./preview-slot.ts";
-import { privateBytesSync } from "./private-input.ts";
 import { initialRelayBinding } from "./template-model-egress.ts";
 
 type Kube = (args: string[]) => string;
@@ -269,29 +267,15 @@ function mountedModules(manifest: string, projected = false) {
 // Called independently for pending and final. Rebuild only the expected modules
 // from the protected archive and the actual release. Always derive the effective
 // policy from the candidate's own volume, Secret, environment and selectors.
-export async function verifyInitialCandidate({ laneRoot, env, manifestPath, release, pending, kube, configurationSha256 }: Candidate & {
-	laneRoot: string; env: NodeJS.ProcessEnv; manifestPath: string; kube: Kube; configurationSha256: string;
+export async function verifyInitialCandidate({ laneRoot, env, manifestPath, release, pending, kube, configurationSha256, reviewed: admission }: Candidate & {
+	laneRoot: string; env: NodeJS.ProcessEnv; manifestPath: string; kube: Kube; configurationSha256: string; reviewed?: P3Scope;
 }) {
 	try {
-		const reviewed = initialScope(env.GITHUB_SHA!, pending ? "pending" : "final");
-		const file = (name: string) => {
-			const path = join(laneRoot, name);
-			assert(realpathSync(path) === path && lstatSync(path).nlink === 1, initialInvalid);
-			return path;
-		};
-		const archivePath = file(previewConfigurationArchivePath);
-		const stat = lstatSync(archivePath);
-		assert(stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 18 * 1024 * 1024, initialInvalid);
-		const archive = readConfigurationArchive(readFileSync(archivePath));
-		const value = archive.package;
-		const { evidence, window } = initialPackageWindow(value, release.source.sha, env.GITHUB_SHA!, reviewed);
-		assert(archive.binding.packageSha256 === configurationSha256 && (reviewed || p3PackageStage(value) === "install") &&
-			release.source.branch === "main" && release.source.repository === "AgoraIO-Extensions/agent-infra" &&
-			release.source.previewSlot === "p3" && archive.binding.sourceSha === env.PREVIEW_PRIVATE_SHA &&
-			archive.binding.version === env.PREVIEW_CONFIGURATION_VERSION &&
-			isDeepStrictEqual(archive.binding, JSON.parse(privateBytesSync(file(previewConfigurationVersionPath)).toString())) &&
-			file(initialEvidenceFile) === env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE &&
-			privateBytesSync(file(initialEvidenceFile)).toString("base64") === value.files[initialEvidenceFile], initialInvalid);
+		const action = pending ? "pending" : "final";
+		const reviewed = admission ?? initialScope(env.GITHUB_SHA!, action);
+		assert((!reviewed || reviewed.action === action) && release.source.branch === "main" &&
+			release.source.repository === "AgoraIO-Extensions/agent-infra" && release.source.previewSlot === "p3", initialInvalid);
+		const { evidence, value, window } = readInitialPackage(laneRoot, env, release.source.sha, configurationSha256, reviewed);
 		window.check();
 		const renderedManifest = readFileSync(manifestPath, "utf8");
 		const projected = project(value, env.AGENT_INFRA_CHART_DIR!, { release, pending });
@@ -315,7 +299,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 				sourceCommit: p3Application, namespace, namespaceUid: value.namespaceUid,
 				clusterUid: projected.clusterUid, installationId: value.installationId,
 			},
-		}, env, configurationSha256, scope.networkSha256, window.deadline);
+		}, env, configurationSha256, scope.networkSha256, window.deadline, reviewed);
 		return { ...window, approval };
 	} catch { throw new Error(initialInvalid); }
 }
