@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -9,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { previewChartDocuments } from "../deploy/ack/preview-chart.ts";
 import {
 	configurationArchiveBytes,
 	previewConfigurationArchivePath,
@@ -17,6 +19,7 @@ import {
 import {
 	bootstrapPreviewRegistryPull,
 	verifyInitialRegistrySelection,
+	verifyRenderedPreviewRegistry,
 } from "../deploy/ack/preview-registry-bootstrap.ts";
 
 const target = {
@@ -397,7 +400,7 @@ test("p3 final rejects replacement, a new revision or matching changes to both r
 	}
 });
 
-test("p3 initial selects the unique node and separate application from the sealed ordinary package", async (t) => {
+function initialRegistryFixture(t, name = p3.name) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "preview-pull-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const slot = { id: "p3", laneRoot: root };
@@ -417,7 +420,7 @@ test("p3 initial selects the unique node and separate application from the seale
 		namespace: p3.namespace,
 		release: p3.release,
 		cluster: { kubeSystemUid: "33333333-2222-4333-8444-555555555555" },
-		images: { pullSecret: p3.name },
+		images: { pullSecret: name },
 		standardTemplateRegistry: { credentialsSecretRef: app },
 	};
 	const identity = {
@@ -434,7 +437,7 @@ test("p3 initial selects the unique node and separate application from the seale
 	};
 	const manifest = {
 		items: {
-			[p3.name]: { type, keys: { ".dockerconfigjson": item } },
+			[name]: { type, keys: { ".dockerconfigjson": item } },
 			[app.name]: { keys: { [app.key]: separate } },
 		},
 	};
@@ -451,7 +454,7 @@ test("p3 initial selects the unique node and separate application from the seale
 		sourceSha: "a".repeat(40),
 		version: "55555555-2222-4333-8444-555555555555",
 		files: {
-			"values-p3.yaml": b64({}),
+			"values-p3.yaml": b64({ images: { pullSecrets: [name] } }),
 			"values-generic-chart-p3.yaml": b64({}),
 			"environments/p3/lane.json": b64(selected),
 			"environments/p3/deploy-materials.json": b64(materials),
@@ -462,11 +465,19 @@ test("p3 initial selects the unique node and separate application from the seale
 			}),
 		},
 	});
+	const node = { ...rendered, metadata: { ...rendered.metadata, name } };
+	const ref = { name };
+	const pod = {
+		kind: "Pod",
+		spec: { imagePullSecrets: [ref], containers: [{ image: "fixture" }] },
+	};
 	function select({
 		mapping = manifest,
 		materials = spec,
 		selected = lane,
-		docs = [rendered, application],
+		docs = [node, application],
+		consumers = [pod],
+		check = verifyInitialRegistrySelection,
 		override = {},
 		change,
 	} = {}) {
@@ -483,21 +494,26 @@ test("p3 initial selects the unique node and separate application from the seale
 			Buffer.from(application.data[app.key], "base64"),
 		);
 		change?.();
-		return verifyInitialRegistrySelection(slot, docs, {
-			name: p3.name,
+		return check(slot, [...docs, ...consumers], {
+			name,
 			namespaceUid,
 			configurationSha256:
 				previewConfigurationPackageBinding(value).packageSha256,
 			...override,
 		});
 	}
+	return { select, write, pod, identity, lane, spec, manifest, application };
+}
+
+test("p3 initial selects the unique node and separate application from the sealed ordinary package", async (t) => {
+	const { select, write, pod, identity, lane, spec, manifest, application } =
+		initialRegistryFixture(t);
+	const { namespaceUid, installationId } = identity;
+	const app = lane.standardTemplateRegistry.credentialsSecretRef;
+	const item = manifest.items[p3.name].keys[".dockerconfigjson"];
+	const separate = manifest.items[app.name].keys[app.key];
+	const [ref] = pod.spec.imagePullSecrets;
 	assert.equal(await select(), undefined);
-	const ref = { name: p3.name };
-	const pod = {
-		kind: "Pod",
-		spec: { imagePullSecrets: [ref], containers: [{}] },
-	};
-	assert.equal(await select({ docs: [rendered, application, pod] }), undefined);
 	for (const consumer of [
 		{
 			kind: "ServiceAccount",
@@ -505,18 +521,26 @@ test("p3 initial selects the unique node and separate application from the seale
 			imagePullSecrets: [ref],
 		},
 		{ kind: "ServiceAccount", secrets: [ref] },
-		{ kind: "Pod", spec: { containers: [{ envFrom: [{ secretRef: ref }] }] } },
+		{
+			kind: "Pod",
+			spec: { ...pod.spec, containers: [{ envFrom: [{ secretRef: ref }] }] },
+		},
 		{
 			kind: "Deployment",
 			spec: {
-				template: { spec: { volumes: [{ secret: { secretName: p3.name } }] } },
+				template: {
+					spec: { ...pod.spec, volumes: [{ secret: { secretName: p3.name } }] },
+				},
 			},
 		},
 		{
 			kind: "Job",
 			spec: {
 				template: {
-					spec: { volumes: [{ projected: { sources: [{ secret: ref }] } }] },
+					spec: {
+						...pod.spec,
+						volumes: [{ projected: { sources: [{ secret: ref }] } }],
+					},
 				},
 			},
 		},
@@ -527,6 +551,7 @@ test("p3 initial selects the unique node and separate application from the seale
 					spec: {
 						template: {
 							spec: {
+								...pod.spec,
 								initContainers: [
 									{ env: [{ valueFrom: { secretKeyRef: ref } }] },
 								],
@@ -622,4 +647,210 @@ test("p3 initial selects the unique node and separate application from the seale
 		await assert.rejects(select(change), {
 			message: "PREVIEW_INITIAL_REGISTRY_INVALID",
 		});
+});
+
+const invalidSelection = { message: "PREVIEW_INITIAL_REGISTRY_INVALID" };
+const qualified = `${p3.namespace}:${p3.name}`;
+
+function renderConsumers(application, ...overrides) {
+	const values = {
+		images: { pullSecrets: [p3.name] },
+		postgres: { enabled: true },
+		migrations: { enabled: true },
+		smokeTest: { enabled: true },
+		files: { enabled: true },
+		skillHub: { objectStorage: { enabled: true } },
+		chartSecrets: {
+			enabled: true,
+			items: {
+				[p3.name]: { type, data: rendered.data },
+				[application.metadata.name]: { data: application.data },
+			},
+		},
+		imageCaches: {
+			enabled: true,
+			pullSecret: p3.name,
+			images: [
+				"registry.example/project/preview/p3/platform-worker@sha256:" +
+					"a".repeat(64),
+			],
+		},
+	};
+	const args = ["template", p3.release, "deploy/ack/chart", "-n", p3.namespace];
+	const manifest = execFileSync("helm", [...args, "-f", "-", ...overrides], {
+		encoding: "utf8",
+		input: JSON.stringify(values),
+		env: { PATH: process.env.PATH, KUBECONFIG: "/dev/null" },
+	});
+	return previewChartDocuments(manifest, p3.namespace);
+}
+
+test("p3 merged pull selection checks each chart workload, hook and cache independently", async (t) => {
+	const { select, application } = initialRegistryFixture(t);
+	const verify = (docs) => select({ docs, consumers: [] });
+	const database = ["postgres", "minio", "minio-bucket"];
+	const full = [
+		...database,
+		"api",
+		"directory",
+		"web",
+		"worker",
+		"platform-migration",
+		"directory-migration",
+		"smoke",
+		"cache",
+	];
+	for (const [expected, opts] of [
+		[
+			full,
+			[
+				"--set-json",
+				'automaticTemplatePublication={"enabled":false}',
+				"--set-json",
+				"publicationAdminIngress=null",
+			],
+		],
+		[full, []],
+		[database, ["--set", "bootstrap.databaseOnly=true"]],
+	]) {
+		const docs = renderConsumers(application, ...opts);
+		await verify(docs);
+		const checked = [];
+		for (const resource of docs) {
+			const spec = resource.spec?.template?.spec ?? resource.spec;
+			if (!spec?.imagePullSecrets) continue;
+			checked.push(
+				resource.kind === "ImageCache"
+					? "cache"
+					: resource.metadata.name.slice("agent-infra-".length),
+			);
+			const original = spec.imagePullSecrets;
+			delete spec.imagePullSecrets;
+			await assert.rejects(
+				verify(docs),
+				invalidSelection,
+				resource.metadata.name,
+			);
+			spec.imagePullSecrets = original;
+		}
+		assert.deepEqual(checked.sort(), [...expected].sort());
+	}
+	// A later Helm layer can override the Pod helper without changing caches.
+	const changed = renderConsumers(
+		application,
+		"--set-json",
+		'images.pullSecrets=["another"]',
+	);
+	assert.deepEqual(
+		changed.find((doc) => doc.kind === "ImageCache").spec.imagePullSecrets,
+		[qualified],
+	);
+	let calls = 0;
+	await assert.rejects(
+		select({
+			docs: changed,
+			consumers: [],
+			check: (slot, documents, initial) =>
+				verifyRenderedPreviewRegistry(
+					slot,
+					{},
+					{ documents },
+					() => calls++,
+					initial,
+				),
+		}),
+		invalidSelection,
+	);
+	assert.equal(calls, 0);
+});
+
+test("p3 merged pull selection refuses matching loss of Helm retention before any node request", async (t) => {
+	const { select, application, manifest } = initialRegistryFixture(t);
+	const mapping = structuredClone(manifest);
+	mapping.items[p3.name].keep = false;
+	const docs = renderConsumers(
+		application,
+		"--set",
+		`chartSecrets.items.${p3.name}.keep=false`,
+	);
+	const node = docs.find(
+		(doc) => doc.kind === "Secret" && doc.metadata.name === p3.name,
+	);
+	assert.equal(
+		node.metadata.annotations?.["helm.sh/resource-policy"],
+		undefined,
+	);
+	const live = structuredClone(current);
+	live.metadata.labels = node.metadata.labels;
+	delete live.metadata.annotations["helm.sh/resource-policy"];
+	const { read, checkReads } = initialRead();
+	assert.throws(() => read(pending, live, docs), invalidInput);
+	checkReads(0);
+	await assert.rejects(
+		select({ docs, consumers: [], mapping }),
+		invalidSelection,
+	);
+	await assert.rejects(select({ mapping }), invalidSelection);
+});
+
+test("p3 merged pull selection refuses an empty consumer set, aliases and extra references", async (t) => {
+	const { select, pod, application } = initialRegistryFixture(t);
+	const app = application.metadata.name;
+	const [ref] = pod.spec.imagePullSecrets;
+	const cache = {
+		kind: "ImageCache",
+		spec: { images: ["fixture"], imagePullSecrets: [qualified] },
+	};
+	const cron = (spec) => ({
+		kind: "CronJob",
+		spec: { jobTemplate: { spec: { template: { spec } } } },
+	});
+	const verify = (...consumers) => select({ consumers });
+	await verify(pod, cache, cron(pod.spec));
+	for (const consumers of [
+		[],
+		[cache],
+		[pod, { kind: "Job", spec: {} }],
+		[pod, { ...pod, spec: { ...pod.spec, containers: [] } }],
+		[pod, { ...cache, spec: { ...cache.spec, images: [] } }],
+	])
+		await assert.rejects(verify(...consumers), invalidSelection);
+	for (const refs of [
+		undefined,
+		null,
+		[],
+		[p3.name],
+		[{ name: app }],
+		[{ name: "other" }],
+		[ref, ref],
+		[ref, { name: "other" }],
+		[{ ...ref, extra: true }],
+	]) {
+		const altered = { ...pod.spec, imagePullSecrets: refs };
+		await assert.rejects(verify(pod, cache, cron(altered)), invalidSelection);
+	}
+	for (const refs of [
+		undefined,
+		[],
+		[ref],
+		[p3.name],
+		[`other:${p3.name}`],
+		[`${p3.namespace}:${app}`],
+		[qualified, qualified],
+		[qualified, "other:pull"],
+	]) {
+		const spec = { ...cache.spec, imagePullSecrets: refs };
+		await assert.rejects(
+			verify(pod, cache, { ...cache, spec }),
+			invalidSelection,
+		);
+	}
+});
+
+test("p3 merged pull selection also has to be usable by the Worker", async (t) => {
+	const renamed = (name) => initialRegistryFixture(t, name).select();
+	await renamed("x");
+	await renamed("n".repeat(253));
+	for (const name of ["registry.reader", "node-", "n".repeat(254)])
+		await assert.rejects(renamed(name), invalidSelection);
 });
