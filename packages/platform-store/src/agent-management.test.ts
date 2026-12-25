@@ -31,7 +31,6 @@ import {
 } from "./agent-management.ts";
 import { PostgresConversationDispatchStoreV1 } from "./conversation-dispatch.js";
 import { migratePlatformDatabase } from "./migrate.ts";
-import { isPostgresError } from "./postgres-error.ts";
 import {
 	type PostgresTestDatabase,
 	startPostgresTestDatabase,
@@ -184,9 +183,16 @@ async function databaseSnapshot() {
 async function seedStates(states: readonly AgentManagementStateV1[]) {
 	await clearDatabase();
 	if (states.length === 0) return;
+	await insertStates(adminClient, states);
+}
+
+async function insertStates(
+	sql: postgres.ISql,
+	states: readonly AgentManagementStateV1[],
+) {
 	const createdAt = new Date("2026-08-31T00:00:00.000Z");
-	await adminClient`
-		insert into platform.agents ${adminClient(
+	await sql`
+		insert into platform.agents ${sql(
 			states.map((state) => ({
 				id: state.agentId,
 				current_configuration_revision: 1,
@@ -197,8 +203,8 @@ async function seedStates(states: readonly AgentManagementStateV1[]) {
 			"created_at",
 		)}
 	`;
-	await adminClient`
-		insert into platform.agent_applications ${adminClient(
+	await sql`
+		insert into platform.agent_applications ${sql(
 			states.map((state) => ({
 				id: state.applicationId,
 				agent_id: state.agentId,
@@ -220,8 +226,8 @@ async function seedStates(states: readonly AgentManagementStateV1[]) {
 			})),
 		)}
 	`;
-	await adminClient`
-		insert into platform.agent_configuration_revisions ${adminClient(
+	await sql`
+		insert into platform.agent_configuration_revisions ${sql(
 			states.map((state) => ({
 				agent_id: state.agentId,
 				revision: 1,
@@ -242,8 +248,8 @@ async function seedStates(states: readonly AgentManagementStateV1[]) {
 		})),
 	);
 	if (owners.length > 0) {
-		await adminClient`
-			insert into platform.agent_owners ${adminClient(
+		await sql`
+			insert into platform.agent_owners ${sql(
 				owners,
 				"agent_id",
 				"owner_id",
@@ -259,8 +265,8 @@ async function seedStates(states: readonly AgentManagementStateV1[]) {
 		})),
 	);
 	if (availability.length > 0) {
-		await adminClient`
-			insert into platform.agent_availability ${adminClient(
+		await sql`
+			insert into platform.agent_availability ${sql(
 				availability,
 				"agent_id",
 				"target_type",
@@ -268,6 +274,42 @@ async function seedStates(states: readonly AgentManagementStateV1[]) {
 			)}
 		`;
 	}
+}
+
+async function seedConformanceStates({
+	states = [],
+	faultyStateOnce,
+	failure,
+	now,
+}: AgentManagementConformanceOptionsV1) {
+	if (states.length !== 1 || faultyStateOnce || failure || now) {
+		await seedStates(states);
+		return faultyStateOnce && structuredClone(faultyStateOnce);
+	}
+
+	await clearDatabase();
+	let writeError: unknown;
+	try {
+		await adminClient.begin(async (sql) => {
+			try {
+				await insertStates(sql, states);
+			} catch (error) {
+				writeError = error;
+				throw error;
+			}
+		});
+	} catch (error) {
+		// postgres.js 在回滚成功后原样抛回写入错误。事务本身的失败不能触发故障注入。
+		if (
+			error !== writeError ||
+			!(error instanceof postgres.PostgresError) ||
+			(error.code !== "23514" && error.code !== "23505")
+		) {
+			throw error;
+		}
+		return structuredClone(states[0]);
+	}
+	return undefined;
 }
 
 async function waitForBlockedQuery(includes: readonly string[]): Promise<void> {
@@ -793,21 +835,7 @@ describe("PostgreSQL Agent-management Adapter", () => {
 		async (
 			options: AgentManagementConformanceOptionsV1,
 		): Promise<AgentManagementInterfaceV1> => {
-			let faultyState =
-				options.faultyStateOnce && structuredClone(options.faultyStateOnce);
-			try {
-				await seedStates(options.states ?? []);
-			} catch (error) {
-				if (
-					faultyState ||
-					options.states?.length !== 1 ||
-					(!isPostgresError(error, "23514") && !isPostgresError(error, "23505"))
-				) {
-					throw error;
-				}
-				await clearDatabase();
-				faultyState = structuredClone(options.states[0]);
-			}
+			let faultyState = await seedConformanceStates(options);
 			const adapter = new PostgresAgentManagementTransactionV1({ databaseUrl });
 			adapters.push(adapter);
 			const takeFaultyState = () => {
