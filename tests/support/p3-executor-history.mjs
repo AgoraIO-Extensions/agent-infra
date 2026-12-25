@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import child from "node:child_process";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const exec = child.execFileSync;
+const root = resolve(import.meta.dirname, "../..");
+const repository = "https://github.com/AgoraIO-Extensions/agent-infra.git";
+const identity = { NAME: "Fixture", EMAIL: "p3@example.invalid" };
+const env = {
+	PATH: "/usr/bin:/bin",
+	GIT_CONFIG_NOSYSTEM: "1",
+	GIT_CONFIG_GLOBAL: "/dev/null",
+	GIT_NO_LAZY_FETCH: "1",
+	GIT_ALLOW_PROTOCOL: "",
+	GIT_AUTHOR_NAME: identity.NAME,
+	GIT_COMMITTER_NAME: identity.NAME,
+	GIT_AUTHOR_EMAIL: identity.EMAIL,
+	GIT_COMMITTER_EMAIL: identity.EMAIL,
+};
+
+export const git = (cwd, ...args) =>
+	exec("git", args, { cwd, env, encoding: "utf8" }).trim();
+
+// The bootstrap archive has an index only. Exercise the second archive
+// either at the index boundary or from its actual source checkout.
+function createHistory(dir, f, archive) {
+	const source = join(dir, "origin");
+	const bootstrap = join(dir, "bootstrap");
+	const checkout = join(dir, "main");
+	const init = (path) => {
+		fs.mkdirSync(path, { mode: 0o700 });
+		git(path, "init", "-q", "-b", "main", "--template=");
+	};
+	init(source);
+	git(source, "config", "uploadpack.allowFilter", "true");
+	const commit = (label) => {
+		git(source, "add", "-A");
+		git(source, "commit", "-qm", label);
+		return git(source, "rev-parse", "HEAD");
+	};
+	fs.mkdirSync(join(source, "deploy/ack"), { recursive: true });
+	fs.writeFileSync(join(source, "deploy/ack/app"), "app");
+	const app = commit("app");
+	fs.mkdirSync(join(source, ".github"));
+	fs.writeFileSync(join(source, ".github/p3-release-6045.json"), "original");
+	const old = commit("old");
+	fs.writeFileSync(join(source, "deploy/ack/app"), "executor");
+	const base = commit("base");
+	fs.writeFileSync(join(source, ".github/p3-remaining-6045.json"), f.bytes);
+	let merge = commit("merge");
+	const tree = git(source, "rev-parse", "HEAD^{tree}");
+	let verification = { verified: false };
+	if (archive === "signed") {
+		const payload = git(source, "cat-file", "commit", merge) + "\n";
+		const signature = "fixture";
+		const input = payload.replace("\n\n", "\ngpgsig fixture\n\n");
+		merge = exec("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+			cwd: source,
+			env,
+			input,
+			encoding: "utf8",
+		}).trim();
+		git(source, "update-ref", "HEAD", merge);
+		verification = { verified: true, payload, signature };
+	}
+	const head = git(source, "commit-tree", tree, "-p", base, "-m", "reviewed");
+	git(source, "update-ref", "refs/pull/88/head", head);
+	for (const path of archive ? [bootstrap] : [bootstrap, checkout]) {
+		init(path);
+		for (const folder of ["deploy", ".github"])
+			fs.cpSync(join(source, folder), join(path, folder), { recursive: true });
+		git(path, "add", "--force", "--all");
+		assert.equal(git(path, "write-tree"), tree);
+	}
+	if (!archive) {
+		const input = exec("git", ["cat-file", "commit", merge], {
+			cwd: source,
+			env,
+		});
+		exec("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+			cwd: checkout,
+			env,
+			input,
+		});
+		git(checkout, "update-ref", "HEAD", merge);
+	}
+	const ids = { app, old, base, head, merge, tree, verification };
+	fs.writeFileSync(join(dir, "graph"), JSON.stringify(ids), {
+		flag: "wx",
+		mode: 0o600,
+	});
+	return ids;
+}
+
+// The Git upload-pack, filtering, indexing and local checks are real. The
+// transport cannot reach a network, and no test writes to the source tree.
+export function historyFixture(
+	directory,
+	f,
+	{ role = "writer", standalone = false, archive, native = false } = {},
+) {
+	const dir = join(directory, "history");
+	if (role === "writer") fs.mkdirSync(dir, { mode: 0o700 });
+	const ids =
+		role === "writer"
+			? createHistory(dir, f, archive)
+			: JSON.parse(fs.readFileSync(join(dir, "graph")));
+	const source = join(dir, "origin");
+	const bootstrap = join(dir, "bootstrap");
+	const checkout = join(dir, "main");
+	const executorSha = native ? ids.merge : f.executorSha;
+	const aliases = native
+		? []
+		: [
+				[f.record.sourceSha, ids.app],
+				[f.record.originalMerge, ids.old],
+				[f.reviewedHead, ids.head],
+				[f.executorSha, ids.merge],
+			];
+	const translated = (str, inverse = false) =>
+		aliases.reduce(
+			(out, [fixture, real]) =>
+				inverse ? out.replaceAll(real, fixture) : out.replaceAll(fixture, real),
+			str,
+		);
+	f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0].base.sha =
+		ids.base;
+	const location = () =>
+		standalone
+			? source
+			: role === "writer" && !f.reads.includes("branches/main")
+				? bootstrap
+				: checkout;
+	let bare;
+	const calls = [];
+	const downloads = [];
+	function restore(bin, args, opts) {
+		assert.equal(opts.cwd, checkout);
+		if (bin === "gh") {
+			assert.deepEqual(args, [
+				"api",
+				`repos/AgoraIO-Extensions/agent-infra/git/commits/${executorSha}`,
+			]);
+			downloads.push("metadata");
+			return JSON.stringify({
+				sha: executorSha,
+				tree: { sha: ids.tree },
+				verification: ids.verification,
+			});
+		}
+		if (bin === "curl") {
+			assert.equal(
+				args.at(-1),
+				`https://codeload.github.com/AgoraIO-Extensions/agent-infra/tar.gz/${executorSha}`,
+			);
+			downloads.push("archive");
+			return exec(
+				"git",
+				[
+					"archive",
+					"--format=tar.gz",
+					"--prefix=archive/",
+					"-o",
+					args[args.indexOf("--output") + 1],
+					ids.merge,
+				],
+				{ cwd: source, env },
+			);
+		}
+		assert(bin === "git" || bin === "tar");
+		assert(!args.includes("fetch"));
+		const output = exec(
+			bin,
+			args.map((arg) => translated(arg)),
+			{ ...opts, env },
+		);
+		return translated(output, true);
+	}
+	function run(args, opts) {
+		assert.deepEqual(args.slice(0, 2), ["--no-replace-objects", "-C"]);
+		assert.equal(opts.env.GIT_NO_LAZY_FETCH, "1");
+		assert.equal(
+			opts.env.GIT_ALLOW_PROTOCOL,
+			args.includes("fetch") ? "https" : "",
+		);
+		assert(!opts.env.GH_TOKEN && !opts.env.GITHUB_TOKEN);
+		assert(opts.timeout > 0 && opts.timeout <= 20_000);
+		const supply = args.includes("core.hooksPath=/dev/null");
+		const path = args[2] === root ? location() : args[2];
+		if (supply && args.includes("init")) {
+			assert.equal(role, "writer");
+			assert.equal(bare, undefined);
+			assert(path.startsWith(join(tmpdir(), "preview-history-")));
+			assert.deepEqual(fs.readdirSync(path), []);
+			bare = path;
+		}
+		assert(path === bare || path === location() || path === checkout);
+		const parameters = args.map((arg) => translated(arg));
+		parameters[2] = path;
+		if (args.includes("remote")) {
+			assert.equal(path, bare);
+			assert.deepEqual(args.slice(-4), ["remote", "add", "origin", repository]);
+			parameters[parameters.length - 1] = pathToFileURL(source).href;
+		}
+		if (args.includes("fetch")) {
+			assert.equal(path, bare);
+			assert(args.includes("origin"));
+			assert(
+				args.includes("--filter=tree:2") && args.includes("--filter=blob:none"),
+			);
+			assert(
+				args.includes("--no-recurse-submodules") && args.includes("--no-tags"),
+			);
+		}
+		const call = { supply, path, args, timeout: opts.timeout };
+		calls.push(call);
+		const start = performance.now();
+		const output = exec("git", parameters, {
+			...opts,
+			env: {
+				...opts.env,
+				GIT_ALLOW_PROTOCOL: args.includes("fetch") ? "file" : "",
+			},
+		});
+		call.ms = performance.now() - start;
+		if (
+			args.includes("blob") ||
+			args.includes("--git-common-dir") ||
+			args.includes("--git-path")
+		)
+			return output;
+		let text = translated(output.toString(), true);
+		if (args.includes("--show-toplevel"))
+			text = text.replace(path + "\n", root + "\n");
+		return Buffer.isBuffer(output) ? Buffer.from(text) : text;
+	}
+	return {
+		source,
+		bootstrap,
+		checkout,
+		ids,
+		calls,
+		run,
+		location,
+		restore,
+		downloads,
+	};
+}

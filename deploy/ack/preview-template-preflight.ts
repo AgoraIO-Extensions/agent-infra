@@ -296,7 +296,8 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	const confirmed: Measurement[] = [];
 	for (const { file, bytes, job, directory, window: checked } of jobs) {
 		// Open this template's own window only when it can actually start.
-		const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env) : checked;
+		const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env,
+			{ point: "writer", completed: confirmed.map(item => item.job.templateId) }) : checked;
 		check();
 		assertMaterialsCurrent();
 		window.check();
@@ -462,7 +463,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	if (selected === "p3" && (stdio?.scope.source === p3Application || claudePaseo?.source === p3Application))
 		assert(fixedP3, failure);
 	if (fixedP3 && installedWithdrawalArchive !== undefined) assert(installedWithdrawalArchive, failure);
-	const batchWindow = initialRelay && initialPreflightWindow(context, String(initialDeadline), initialRelay, env);
+	const batchWindow = initialRelay && initialPreflightWindow(context, String(initialDeadline), initialRelay, env, { point: "batch" });
 	if (initialRelay) {
 		assert(selected === "p3" && !compute && !stdio && !claudePaseo && !installedWithdrawalArchive, failure);
 		if (batchWindow?.reviewed) checkInitialRelayBinding({ validationContext: context, approvedRelayOrigin: setting.approvedRelayOrigin,

@@ -124,7 +124,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const c = JSON.parse(jobBytes);
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
-		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until, c.initialRelay);
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until, c.initialRelay, process.env, { point: "runner" });
 	const named = c.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).checkP3Measurement(c, previewDiagnostics, Boolean(initial));
 	const intentOnly = Boolean(initial || named);
