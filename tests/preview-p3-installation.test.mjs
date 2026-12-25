@@ -187,7 +187,6 @@ async function fixture(t, earlier = "outer") {
 		namespaceUid: uid,
 		version: clusterUid,
 	};
-	const materials = { "material/relay-key": "text" };
 	const inputs = {
 		"values-p3.yaml": "{}",
 		"values-generic-chart-p3.yaml": "{}",
@@ -217,7 +216,10 @@ async function fixture(t, earlier = "outer") {
 		]
 			.map((x) => JSON.stringify(x))
 			.join("\n---\n"),
-		"environments/p3/deploy-materials.json": { ...profile, files: materials },
+		"environments/p3/deploy-materials.json": {
+			...profile,
+			files: { "material/relay-key": "text" },
+		},
 		".secrets/p3/secrets.json": { items: {} },
 		".secrets/p3/material/installation.json": {
 			schemaVersion: 1,
@@ -292,6 +294,26 @@ async function fixture(t, earlier = "outer") {
 		metadata,
 		files,
 		events,
+		// The initial network package adds two separate Registry readers.
+		// Keep the source's registration independent of the delivered files.
+		materialRegistration: {
+			files: [
+				["material/app.json", "json"],
+				["material/node.json", "json"],
+				["material/relay-key", "text"],
+			],
+			keys: [
+				["application-reader", "credentials.json", "material/app.json"],
+				["registry-reader", ".dockerconfigjson", "material/node.json"],
+			],
+		},
+		materialContents: data({
+			"material/app.json": { synthetic: "application" },
+			"material/node.json": {
+				auths: { "registry.example": { auth: encode("isolated-node") } },
+			},
+			"material/relay-key": "synthetic",
+		}),
 		stage: "install",
 		previousRun: preparation,
 		previousVersion: installationId,
@@ -387,6 +409,7 @@ async function fixture(t, earlier = "outer") {
 			}
 			assert.equal(name, "p3-deploy-material-source");
 			if (state.changedMaterials) meta.resourceVersion = "13";
+			const { files, keys } = state.materialRegistration;
 			return JSON.stringify({
 				apiVersion: "v1",
 				kind: "Secret",
@@ -400,10 +423,13 @@ async function fixture(t, earlier = "outer") {
 						...profile,
 						clusterUid,
 						configSha256: sha(
-							JSON.stringify({ files: Object.entries(materials), keys: [] }),
+							JSON.stringify({
+								files,
+								keys: keys.map((key) => JSON.stringify(key)),
+							}),
 						),
 					},
-					"material.json": data({ "material/relay-key": "synthetic" }),
+					"material.json": state.materialContents,
 				}),
 			});
 		}
@@ -605,6 +631,26 @@ test("p3 prepared only with bootstrap access reaches both withdrawal reads and o
 	assert.deepEqual(events.slice(0, 4), ["bind", "marker", "marker", "history"]);
 	assert.equal(events.filter((e) => e === "bind").length, 1);
 	assert.deepEqual(events.slice(-3), ["helm", "marker", "marker"]);
+});
+
+test("p3 installation rejects a stale registration or missing Registry input before binding", async (t) => {
+	for (const fault of ["relay only", "shared node reader", "app", "node"]) {
+		await t.test(fault, async (scenario) => {
+			const f = await fixture(scenario);
+			if (fault === "relay only") {
+				f.materialRegistration = {
+					files: [["material/relay-key", "text"]],
+					keys: [],
+				};
+			} else if (fault === "shared node reader") {
+				f.materialRegistration.keys[0][2] = "material/node.json";
+			} else {
+				delete f.materialContents[`material/${fault}.json`];
+			}
+			await assert.rejects(f.run, /PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/);
+			assert.deepEqual(f.events, []);
+		});
+	}
 });
 
 function freshMarker() {
