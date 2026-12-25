@@ -35,8 +35,31 @@ export function localSources() {
 			}),
 		);
 	}
+	async function artifacts() {
+		const { previewArtifactReader } = await import(
+			"../../deploy/release/preview-artifact.ts"
+		);
+		return previewArtifactReader(
+			{ ...env, PATH: `${dirname(gh)}:${env.PATH}` },
+			undefined,
+			tmpdir(),
+			(limit) => {
+				const ms = Math.min(
+					5000,
+					limit,
+					Math.floor(deadline - performance.now()),
+				);
+				assert(ms > 0);
+				return ms;
+			},
+		);
+	}
 	return {
 		home,
+		gh,
+		env,
+		thread: context.CODEX_THREAD_ID,
+		artifacts,
 		now: Date.now,
 		github: (path) =>
 			read(
@@ -45,29 +68,13 @@ export function localSources() {
 				env,
 			),
 		async p3Reuse(head, previous, stage) {
-			const { previewArtifactReader } = await import(
-				"../../deploy/release/preview-artifact.ts"
-			);
 			const { existingP3Release } = await import(
 				"../../deploy/ack/preview-release.ts"
 			);
 			const { requireDaily } = await import(
 				"../../deploy/release/release-candidate.mjs"
 			);
-			const reader = previewArtifactReader(
-				{ ...env, PATH: dirname(gh) + ":" + env.PATH },
-				undefined,
-				tmpdir(),
-				(limit) => {
-					const ms = Math.min(
-						5000,
-						limit,
-						Math.floor(deadline - performance.now()),
-					);
-					assert(ms > 0);
-					return ms;
-				},
-			);
+			const reader = await artifacts();
 			const actions = {
 				api: reader.json,
 				read(artifact, file) {
@@ -95,7 +102,7 @@ export function localSources() {
 			});
 			return true;
 		},
-		p3Deployment(jobId) {
+		p3Deployment(jobId, command = "deploy") {
 			const path = `repos/AgoraIO-Extensions/agent-infra/actions/jobs/${jobId}/logs`;
 			return read(
 				gh,
@@ -109,7 +116,7 @@ export function localSources() {
 					path,
 				],
 				env,
-				p3Deployment,
+				(text) => p3Deployment(text, command),
 			);
 		},
 		sourceCheckPassed(jobId, runId) {
@@ -150,14 +157,24 @@ export function localSources() {
 
 // Keep the Apply job log inside the reader. Only the writer's single
 // structured deployment result can describe a prior installation.
-export function p3Deployment(text) {
+export function p3Deployment(text, command = "deploy") {
+	assert(["deploy", "prepare-namespace"].includes(command));
 	const rows = text
 		.split(/\r?\n/)
 		.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, ""))
-		.filter((line) => line.startsWith('{"slot":"p3","command":"deploy",'));
+		.filter((line) => line.startsWith(`{"slot":"p3","command":"${command}",`));
 	assert(rows.length === 1);
-	const { passed, command, slot, sourceSha, executor, revision, p3 } =
-		JSON.parse(rows[0]);
+	const row = JSON.parse(rows[0]);
+	assert(row.command === command);
+	const { passed, slot, sourceSha, executor, revision, p3 } = row;
+	if (command === "prepare-namespace") {
+		assert(
+			row.state === "namespace-prepared" &&
+				row.namespace === "agent-infra-preview-p3" &&
+				UUID.test(row.namespaceUid),
+		);
+		return { passed, command, slot, sourceSha, executor, state: row.state };
+	}
 	return { passed, command, slot, sourceSha, executor, revision, p3 };
 }
 
@@ -245,40 +262,31 @@ function currentChat(orca) {
 	return id;
 }
 
-function readAssignment({ orca, home }, root) {
-	const actor = currentChat(orca);
-	const worker = activeWorker(orca, root);
-	const { dispatch } = orca(
-		"orchestration",
-		"dispatch-show",
-		"--task",
-		worker.taskId,
-	);
+function originalDispatch(orca, taskId) {
+	assert(/^task_[a-f0-9]+$/.test(taskId));
+	const { dispatch } = orca("orchestration", "dispatch-show", "--task", taskId);
 	const id = dispatch.assignee_orca_session_id;
 	assert(
-		UUID.test(id) && actor === (root ? id : dispatch.creator_orca_session_id),
-	);
-	assert(
-		dispatch.id === worker.dispatchId &&
-			dispatch.task_id === worker.taskId &&
+		UUID.test(id) &&
+			/^ctx_[a-f0-9]+$/.test(dispatch.id) &&
+			dispatch.task_id === taskId &&
 			/^run_[a-f0-9]+$/.test(dispatch.run_id) &&
-			dispatch.status === "dispatched" &&
-			dispatch.assignee_handle === worker.terminal &&
+			/^structworker_[\da-f-]+$/.test(dispatch.assignee_handle) &&
 			UUID.test(dispatch.creator_orca_session_id) &&
 			dispatch.creator_orca_session_id !== id &&
 			dispatch.depth === 1 &&
 			dispatch.creator_dispatch_id === null &&
 			dispatch.follow_up_of_dispatch_id === null &&
-			dispatch.retry_of_dispatch_id === null &&
-			dispatch.completed_at === null &&
-			dispatch.capability_revoked_at === null &&
-			dispatch.termination_reason === null &&
-			dispatch.failure_count === 0,
+			dispatch.retry_of_dispatch_id === null,
 	);
 	assert.deepEqual(JSON.parse(dispatch.host_scope), {
 		kind: "local",
 		hostId: "local",
 	});
+	return dispatch;
+}
+
+function localChat(orca, id) {
 	const chat = orca("agent", "show", `orca_session_id:${id}`);
 	const place = only(chat.places);
 	const workspace = place.worktreeId;
@@ -287,12 +295,59 @@ function readAssignment({ orca, home }, root) {
 			chat.orcaSessionId === id &&
 			place.orcaSessionId === id &&
 			place.kind === "chat" &&
-			workspace === worker.workspace &&
+			typeof workspace === "string" &&
 			place.hostId === "local" &&
 			place.agent === "codex" &&
 			place.paneKey.startsWith(`structured-agent-session-${id}:`),
 	);
 
+	return place;
+}
+
+function nativeThread(home, id, workspace) {
+	const database = join(
+		home,
+		"Library/Application Support/orca/agent-session-domain.db",
+	);
+	const {
+		thread,
+		provider,
+		workspace: boundWorkspace,
+		host,
+	} = binding(home, { agent: "codex", orcaSessionId: id });
+	assert(
+		provider === "codex" &&
+			host === "local" &&
+			boundWorkspace === workspace &&
+			thread !== id,
+	);
+	assert(orcaWake({ database }).stillBound(thread, { chatId: id }));
+	return thread;
+}
+
+function activeDispatch(orca, worker) {
+	const dispatch = originalDispatch(orca, worker.taskId);
+	assert(
+		dispatch.id === worker.dispatchId &&
+			dispatch.status === "dispatched" &&
+			dispatch.assignee_handle === worker.terminal &&
+			dispatch.completed_at === null &&
+			dispatch.capability_revoked_at === null &&
+			dispatch.termination_reason === null &&
+			dispatch.failure_count === 0,
+	);
+	return dispatch;
+}
+
+function readAssignment({ orca, home }, root) {
+	const actor = currentChat(orca);
+	const worker = activeWorker(orca, root);
+	const dispatch = activeDispatch(orca, worker);
+	const id = dispatch.assignee_orca_session_id;
+	assert(actor === (root ? id : dispatch.creator_orca_session_id));
+	const place = localChat(orca, id);
+	const workspace = place.worktreeId;
+	assert(workspace === worker.workspace);
 	const listing = orca(
 		"orchestration",
 		"task-list",
@@ -325,29 +380,65 @@ function readAssignment({ orca, home }, root) {
 
 	// The CLI's historical aliases and the environment alone cannot establish
 	// which Codex thread is currently bound to this Orca chat.
-	const database = join(
-		home,
-		"Library/Application Support/orca/agent-session-domain.db",
-	);
-	const {
-		thread,
-		provider,
-		workspace: boundWorkspace,
-		host,
-	} = binding(home, place);
-	assert(
-		provider === "codex" &&
-			host === "local" &&
-			boundWorkspace === workspace &&
-			thread !== id,
-	);
-	assert(orcaWake({ database }).stillBound(thread, { chatId: id }));
+	const thread = nativeThread(home, id, workspace);
 	assert(currentChat(orca) === actor);
+	const latest = activeDispatch(orca, worker);
+	assert(
+		dispatchFingerprint(latest, thread, workspace) ===
+			dispatchFingerprint(dispatch, thread, workspace) &&
+			latest.expires_at === dispatch.expires_at,
+	);
 	return {
 		dispatch,
 		thread,
 		workspace,
 		start: dispatchTime(dispatch.dispatched_at),
+	};
+}
+
+// A stopped worker need no longer have an active terminal. Its immutable
+// assignment, native binding and original issuer must still be recoverable.
+// Neither a caller-provided worker id nor a new active assignment is evidence.
+export function readP3Owner({ orca, home }, thread, root, taskId) {
+	const actor = currentChat(orca);
+	const dispatch = originalDispatch(orca, taskId);
+	const worker = dispatch.assignee_orca_session_id;
+	assert(actor === worker || actor === dispatch.creator_orca_session_id);
+	const place = localChat(orca, actor);
+	assert(
+		place.state === "working" &&
+			place.worktreeId.endsWith(`::${realpathSync(root)}`) &&
+			nativeThread(home, actor, place.worktreeId) === thread,
+	);
+	const current = orca(
+		"orchestration",
+		"worker-show",
+		"--dispatch",
+		dispatch.id,
+	);
+	assert(
+		current.runId === dispatch.run_id &&
+			current.taskId === taskId &&
+			current.dispatchId === dispatch.id &&
+			current.terminal === dispatch.assignee_handle &&
+			current.host === "local" &&
+			typeof current.workspace === "string" &&
+			(actor !== worker || current.workspace === place.worktreeId),
+	);
+	const listing = orca("orchestration", "task-list", "--run", dispatch.run_id);
+	assert(!listing.truncated && !listing.nextCursor);
+	const task = only(listing.tasks.filter((task) => task.id === taskId));
+	assert(typeof task.status === "string" && task.status);
+	const original = nativeThread(home, worker, current.workspace);
+	assert(currentChat(orca) === actor);
+	return {
+		taskId,
+		bindingSha256: dispatchFingerprint(dispatch, original, current.workspace),
+		start: dispatchTime(dispatch.dispatched_at),
+		revokedAt:
+			dispatch.capability_revoked_at === null
+				? null
+				: dispatchTime(dispatch.capability_revoked_at),
 	};
 }
 
@@ -375,8 +466,11 @@ export function readP3Caller(sources, thread, root) {
 		start,
 	} = readAssignment(sources, realpathSync(root));
 	assert(bound === thread);
+	if (dispatch.expires_at != null)
+		assert(sources.now() < dispatchTime(dispatch.expires_at));
 	return {
 		bindingSha256: dispatchFingerprint(dispatch, thread, workspace),
+		taskId: dispatch.task_id,
 		start,
 	};
 }
@@ -418,4 +512,78 @@ if (
 		console.log("unverified");
 		process.exitCode = 1;
 	}
+}
+
+// Keep archive contents inside the reader. Bind even a digest-verified member
+// to the original producing run and executor before using any of its fields.
+export function p3Artifact(reader, run, name, member) {
+	const artifact = reader.readVerified(run.id, name, member);
+	if (!artifact) return;
+	assert(
+		Number.isSafeInteger(artifact.id) &&
+			artifact.id > 0 &&
+			artifact.run?.id === run.id &&
+			artifact.run.head_sha === run.head_sha &&
+			/^sha256:[a-f0-9]{64}$/.test(artifact.digest),
+	);
+	return {
+		id: artifact.id,
+		digest: artifact.digest,
+		value: JSON.parse(artifact.text),
+	};
+}
+
+export function p3Selection(
+	reader,
+	{ id, intent, source, browserDeclarationSha256 },
+) {
+	assert(intent.step === "deploy" && !intent.stage);
+	const artifact = p3Artifact(
+		reader,
+		{ id, head_sha: intent.head },
+		"preview-parent-source-1",
+		"preview-parent-source.json",
+	);
+	if (!artifact) return;
+	const { value: parent } = artifact;
+	assert(
+		parent.parentRunId === id &&
+			parent.parentAttempt === 1 &&
+			parent.slot === "p3" &&
+			parent.previewSlot === "p3" &&
+			parent.mainSha === intent.head &&
+			parent.sourceSha === source &&
+			parent.p3Stage === "install" &&
+			parent.previousRun === intent.namespaceRun &&
+			parent.branchSha256 ===
+				createHash("sha256").update("main").digest("hex") &&
+			/^[0-9a-f]{40}$/.test(parent.branchTipSha) &&
+			parent.browserDeclarationSha256 === browserDeclarationSha256 &&
+			/^[0-9a-f]{64}$/.test(parent.registry) &&
+			Number.isSafeInteger(parent.prepareRunId) &&
+			parent.prepareRunId > 0 &&
+			parent.prepareRunId !== id,
+	);
+	const selection = {
+		id: parent.prepareRunId,
+		artifactId: artifact.id,
+		digest: artifact.digest,
+	};
+	const fields = ["prepareOrigin", "prepareAttempt", "prepareHeadSha"];
+	if (fields.every((key) => !Object.hasOwn(parent, key)))
+		return { ...selection, origin: "unknown" };
+	assert(
+		["dispatched", "reused"].includes(parent.prepareOrigin) &&
+			Number.isSafeInteger(parent.prepareAttempt) &&
+			parent.prepareAttempt > 0 &&
+			(parent.prepareOrigin !== "dispatched" || parent.prepareAttempt === 1) &&
+			/^[0-9a-f]{40}$/.test(parent.prepareHeadSha),
+	);
+	return {
+		...selection,
+		origin: parent.prepareOrigin,
+		attempt: parent.prepareAttempt,
+		head: parent.prepareHeadSha,
+		registry: parent.registry,
+	};
 }
