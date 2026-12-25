@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
@@ -13,7 +14,14 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { localSources, readP3Caller, workerCallback } from "./p3-caller.mjs";
+import { pathToFileURL } from "node:url";
+import {
+	localSources,
+	readP3Caller,
+	readP3Owner,
+	workerCallback,
+} from "./p3-caller.mjs";
+import { inFlight, reconcileP3 } from "./p3-cancel.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -38,6 +46,14 @@ const stages = [
 	"withdraw-opencode",
 ];
 const recoveryStem = `check-input-source.${originalRun}-1`;
+// These three native pairs predate the local submitter. They remain bound
+// to their own executor, original permit and attempt. Never regenerate them.
+const recoveryHead = "61dfb4b85b0feb7b36d59202103a3cf1ffde0da0";
+const historicalPairs = new Map([
+	[originalRun, [steps[0], originalHead]],
+	[51377977567, [recoveryStem, recoveryHead]],
+	[51381248649, [steps[1], recoveryHead]],
+]);
 const deadline = Date.parse("2026-12-24T13:38:29Z");
 const folder = ".local/state/dev-agents/agent-infra/p3-6045";
 const day = 86_400_000;
@@ -46,48 +62,51 @@ const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const actorDigest = (id) =>
 	createHash("sha256").update(`github.com/user/${id}`).digest("hex");
 
-// Match the complete shell input. No prefixes, extra fields, expansions,
-// redirects to caller-selected files or mapping to a general release role.
+const entry = "node scripts/dev-agents/p3-release.mjs";
+const hash = (text) => createHash("sha256").update(text).digest("hex");
+const exclusive = { flag: "wx", mode: 0o600, flush: true };
+
+function stepFor(stem) {
+	if (stem === recoveryStem) return { step: steps[0], recovery: true };
+	if (steps.includes(stem)) return { step: stem };
+	const match = /^deploy\.([1-9]\d*)-1\.([a-z-]+)$/.exec(stem);
+	if (match && positive(Number(match[1])) && stages.indexOf(match[2]) > 0)
+		return { step: "deploy", previousRun: Number(match[1]), stage: match[2] };
+}
+
+// The only variable payload is the original reviewed browser declaration.
+// The CLI builds the native request itself and owns the exclusive response.
 export function p3Request(command) {
-	const prefix =
-		`gh api repos/${repo}/actions/workflows/deploy-preview.yml/dispatches` +
-		" --hostname github.com -X POST -H 'X-GitHub-Api-Version: 2026-03-10' -f ref=main -f 'inputs[slot]=p3'";
-	if (!command.startsWith(prefix)) return;
-	for (const step of steps) {
-		const start = `${prefix} -f 'inputs[command]=${step}' -f 'inputs[branch]=main' -f 'inputs[source_sha]=${source}'`;
-		if (
-			step === steps[0] &&
-			command ===
-				`${start} --jq .workflow_run_id > ~/${folder}/${recoveryStem}.run`
-		)
-			return { step, recovery: true };
-		let next;
-		if (step === "deploy") {
-			const suffix = /\/deploy\.([1-9]\d*)-1\.([a-z-]+)\.run$/.exec(command);
-			if (suffix) {
-				const previousRun = Number(suffix[1]);
-				const stage = suffix[2];
-				if (!positive(previousRun) || stages.indexOf(stage) < 1) return;
-				next = { previousRun, stage };
-			}
-		}
-		const name = next ? `deploy.${next.previousRun}-1.${next.stage}` : step;
-		const end = ` --jq .workflow_run_id > ~/${folder}/${name}.run`;
-		if (!command.startsWith(start) || !command.endsWith(end)) continue;
-		const extra = command.slice(start.length, -end.length);
-		if (step !== "deploy") return extra ? undefined : { step };
-		const match = /^ -f 'inputs\[browser_declaration\]=([^'\r\n]+)'$/.exec(
-			extra,
+	const match =
+		/^node scripts\/dev-agents\/p3-release\.mjs submit ([a-z.0-9-]+)(?: '([^'\r\n]+)')?$/.exec(
+			command,
 		);
-		if (!match) return;
-		const text = match[1];
-		if (
-			Buffer.byteLength(text) === 457 &&
-			createHash("sha256").update(text).digest("hex") ===
-				browserDeclarationSha256
-		)
-			return { step, browserDeclarationSha256, ...next };
-	}
+	if (!match) return;
+	const request = stepFor(match[1]);
+	if (!request) return;
+	if (request.step !== "deploy") return match[2] ? undefined : request;
+	if (
+		match[2] &&
+		Buffer.byteLength(match[2]) === 457 &&
+		hash(match[2]) === browserDeclarationSha256
+	)
+		return { ...request, browserDeclarationSha256 };
+}
+
+function parseCommand(command) {
+	const request = p3Request(command);
+	if (request)
+		return { action: "submit", request, stem: command.split(" ")[3] };
+	const match =
+		/^node scripts\/dev-agents\/p3-release\.mjs (cancel|reconcile) ([a-z.0-9-]+)$/.exec(
+			command,
+		);
+	if (!match) return;
+	const [, action, target] = match;
+	if (/^[1-9]\d*$/.test(target) && positive(Number(target)))
+		return { action, id: Number(target) };
+	if (action === "reconcile" && stepFor(target))
+		return { action, stem: target };
 }
 
 function mainHead(get) {
@@ -162,11 +181,21 @@ function reviewedPermit(get, head, caller) {
 		browserDeclarationSha256,
 	};
 	assert(text === `${JSON.stringify(expected, null, 2)}\n`);
-	return { merge, start: Math.max(mergedAt, caller.start) };
+	return {
+		merge,
+		start: Math.max(mergedAt, caller.start),
+		taskId: caller.taskId,
+		bindingSha256: caller.bindingSha256,
+	};
 }
 
 function checkTime(now, start) {
-	assert(Number.isSafeInteger(now) && now >= start && now < start + day);
+	assert(
+		Number.isSafeInteger(now) &&
+			now >= start &&
+			now < start + day &&
+			now < deadline,
+	);
 }
 
 function readMarker(path) {
@@ -177,7 +206,11 @@ function readMarker(path) {
 	try {
 		const file = fstatSync(fd);
 		assert(
-			file.isFile() && file.nlink === 1 && file.size > 0 && file.size <= 512,
+			file.isFile() &&
+				file.uid === process.getuid() &&
+				file.nlink === 1 &&
+				file.size > 0 &&
+				file.size <= 512,
 		);
 		return readFileSync(fd, "utf8");
 	} finally {
@@ -186,7 +219,13 @@ function readMarker(path) {
 }
 
 function checkDirectory(dir) {
-	assert(realpathSync(dir) === dir && !(lstatSync(dir).mode & 0o077));
+	const stat = lstatSync(dir);
+	assert(
+		stat.isDirectory() &&
+			stat.uid === process.getuid() &&
+			realpathSync(dir) === dir &&
+			!(stat.mode & 0o077),
+	);
 }
 
 function checkApplication(get) {
@@ -390,7 +429,7 @@ function deployStem(run, stage) {
 	return `deploy.${run}-1.${stage}`;
 }
 
-function precedingDeployments(dir, request) {
+function precedingDeployments(dir, request, reserved) {
 	const install = Number(readMarker(join(dir, "deploy.run")));
 	assert(positive(install));
 	const ordinaryMarker = join(dir, `${deployStem(install, "ordinary")}.run`);
@@ -422,6 +461,7 @@ function precedingDeployments(dir, request) {
 		prior.at(-1)?.id === request.previousRun &&
 			stem === deployStem(request.previousRun, request.stage),
 	);
+	if (reserved) files.add(`${stem}.intent`);
 	const actual = readdirSync(dir).filter((name) => name.startsWith("deploy."));
 	assert.deepEqual(new Set(actual), files);
 	return prior;
@@ -506,7 +546,7 @@ function confirmedDeployment(get, run, stage, live) {
 // Each entry is the preceding dispatch's own exclusive reservation, native
 // response and exact executor SHA. The failed check never substitutes for a
 // successful check, even after the new run has completed.
-function priorSteps(get, dir, request, permit, actor, live, head) {
+function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
 	const index = steps.indexOf(request.step);
 	const recovery = permit.merge === originalHead;
 	const prior = steps.slice(0, index).map((step) => ({ step, stem: step }));
@@ -520,7 +560,7 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 	if (prior.length) checkDirectory(dir);
 	if (request.stage) {
 		assert(recovery && request.step === "deploy");
-		prior.push(...precedingDeployments(dir, request));
+		prior.push(...precedingDeployments(dir, request, reserved));
 	}
 	const writes = writeQueue(get, permit.start);
 	assert(writes.length === prior.length);
@@ -540,9 +580,27 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 		previousRun,
 	} of prior) {
 		const intent = JSON.parse(readMarker(join(dir, `${stem}.intent`)));
-		const receipt = readMarker(join(dir, `${stem}.run`));
-		const id = Number(receipt);
-		assert(positive(id) && receipt === `${id}\n`);
+		const raw = readMarker(join(dir, `${stem}.run`));
+		const id = Number(raw);
+		assert(positive(id) && raw === `${id}\n`);
+		if (historicalPairs.has(id)) {
+			assert(
+				recovery &&
+					intent.taskId === undefined &&
+					intent.bindingSha256 === undefined,
+			);
+			assert.deepEqual(historicalPairs.get(id), [stem, intent.head]);
+			assert(absent(dir, `submit.${stem}`) && absent(dir, `response.${stem}`));
+		} else {
+			assert(
+				intent.bindingSha256 === permit.bindingSha256 &&
+					intent.taskId === permit.taskId,
+			);
+			assert(findReceipt(dir, id) === stem);
+			const submittedAt = receipt(dir, stem, id, intent);
+			checkTime(submittedAt, permit.start);
+			assert(submittedAt <= now);
+		}
 		assert(
 			intent.merge === permit.merge &&
 				intent.actorDigest === actorDigest(actor) &&
@@ -581,7 +639,6 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 					run.created_at === listed[0].created_at,
 			);
 			if (step === steps[0]) checkSourceJobs(get, run, failed, live);
-			if (step === steps[1] && request.stage) namespaceRun = run.id;
 			if (stage) {
 				assert(
 					id === previousId &&
@@ -611,6 +668,7 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 				previous = receipt;
 			}
 		}
+		if (step === steps[1]) namespaceRun = run.id;
 		last = Date.parse(run.updated_at);
 	}
 	if (recovery) {
@@ -650,75 +708,476 @@ function priorSteps(get, dir, request, permit, actor, live, head) {
 			assert.fail("P3_RECOVERY_UNPROVEN");
 		}
 	}
+	return { namespaceRun, validUntil: previous?.p3.validUntil };
 }
 
-export async function reserveP3Step(payload, sources) {
-	try {
-		if (!workerCallback(payload)) return false;
-		const request = p3Request(payload.tool_input.command);
-		if (!request) return false;
-		const live = sources ?? localSources();
-		const caller = readP3Caller(live, payload.session_id, payload.cwd);
-		const get = (path) => live.github(`repos/${repo}/${path}`);
-		const head = mainHead(get);
-		const permit = reviewedPermit(get, head, caller);
-		checkTime(live.now(), permit.start);
-		checkApplication(get);
-		const actor = live.github("user").id;
-		assert(positive(actor));
-		const dir = join(live.home, folder);
-		const stem = request.stage
-			? deployStem(request.previousRun, request.stage)
-			: request.recovery
-				? recoveryStem
-				: request.step;
-		priorSteps(get, dir, request, permit, actor, live, head);
-		if (request.stage) {
-			assert(
-				(await live.p3Reuse(head, request.previousRun, request.stage)) === true,
-			);
-			priorSteps(get, dir, request, permit, actor, live, head);
-		}
-		assert.deepEqual(
-			readP3Caller(live, payload.session_id, payload.cwd),
-			caller,
+function scope(live, callback) {
+	// The registered hook may live in a separate trusted checkout. The CLI
+	// itself must run from the checked directory, even for a pathless issuer.
+	const root = callback ? callback.cwd : process.cwd();
+	if (!callback) {
+		assert(
+			pathToFileURL(join(root, "scripts/dev-agents/p3-release.mjs")).href ===
+				import.meta.url,
 		);
-		assert(mainHead(get) === head);
+	}
+	for (const name of ["p3-release.mjs", "p3-caller.mjs", "p3-cancel.mjs"]) {
+		const file = join(root, "scripts/dev-agents", name);
+		assert(
+			realpathSync(file) === file &&
+				readFileSync(file).equals(readFileSync(new URL(name, import.meta.url))),
+		);
+	}
+	return {
+		live,
+		thread: callback ? callback.session_id : live.thread,
+		root,
+		dir: join(live.home, folder),
+		get: (path) => live.github(`repos/${repo}/${path}`),
+	};
+}
+
+function intentFor(request, caller, head, permit, actor, namespaceRun, at) {
+	return {
+		step: request.step,
+		...(request.stage && {
+			stage: request.stage,
+			previousRun: request.previousRun,
+			previousAttempt: 1,
+		}),
+		...(request.recovery && { previousRun: originalRun, previousAttempt: 1 }),
+		...(request.step === "deploy" && !request.stage && { namespaceRun }),
+		merge: permit.merge,
+		head,
+		actorDigest: actorDigest(actor),
+		taskId: caller.taskId,
+		bindingSha256: caller.bindingSha256,
+		at,
+	};
+}
+
+function absent(dir, name) {
+	return !lstatSync(join(dir, name), { throwIfNoEntry: false });
+}
+
+function checkOpen(dir, stem) {
+	checkDirectory(dir);
+	assert(absent(dir, `${stem}.run`) && absent(dir, `response.${stem}`));
+	assert(!readdirSync(dir).some((file) => file.startsWith("cancel.")));
+}
+
+// The hook exclusively reserves the step. The local submitter independently
+// repeats all checks against the same reservation, including reuse and order.
+async function authorize(context, { request, stem }, reserved) {
+	const { live, thread, root, dir, get } = context;
+	const caller = readP3Caller(live, thread, root);
+	const head = mainHead(get);
+	const permit = reviewedPermit(get, head, caller);
+	checkTime(live.now(), permit.start);
+	checkApplication(get);
+	const actor = live.github("user").id;
+	assert(positive(actor));
+	const checkPrior = () =>
+		priorSteps(get, dir, request, permit, actor, live, head, reserved);
+	const prior = checkPrior();
+	if (request.stage) {
+		assert(
+			(await live.p3Reuse(head, request.previousRun, request.stage)) === true,
+		);
+		assert.deepEqual(checkPrior(), prior);
+	}
+	function lastCheck() {
+		assert(mainHead(get) === head && live.github("user").id === actor);
+		assert.deepEqual(readP3Caller(live, thread, root), caller);
 		const at = live.now();
 		checkTime(at, permit.start);
-		if (permit.merge === originalHead) assert(at < deadline);
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		checkDirectory(dir);
-		requireUnused(dir, stem);
-		if (permit.merge === originalHead) {
-			if (request.stage) precedingDeployments(dir, request);
-			else assert(!readdirSync(dir).some((name) => name.startsWith("deploy.")));
-			for (const later of steps.slice(steps.indexOf(request.step) + 1))
-				requireUnused(dir, later);
+		if (request.stage === "codex") assert(at < prior.validUntil);
+		return at;
+	}
+	const now = lastCheck();
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	checkOpen(dir, stem);
+	assert(absent(dir, `submit.${stem}`));
+	if (permit.merge === originalHead) {
+		if (request.stage) precedingDeployments(dir, request, reserved);
+		else
+			assert(
+				!readdirSync(dir).some(
+					(name) =>
+						name.startsWith("deploy.") &&
+						!(reserved && name === `${stem}.intent`),
+				),
+			);
+		for (const later of steps.slice(steps.indexOf(request.step) + 1))
+			requireUnused(dir, later);
+	}
+	const file = join(dir, `${stem}.intent`);
+	const at = reserved ? JSON.parse(readMarker(file)).at : now;
+	assert(Number.isSafeInteger(at) && at >= permit.start && at <= now);
+	const text = JSON.stringify(
+		intentFor(request, caller, head, permit, actor, prior.namespaceRun, at),
+	);
+	if (!reserved) {
+		writeFileSync(file, text, exclusive);
+		return;
+	}
+	assert(readMarker(file) === text);
+	const submitted = JSON.stringify({ stem, intent: hash(text), at: now });
+	const submission = join(dir, `submit.${stem}`);
+	writeFileSync(submission, submitted, exclusive);
+	return {
+		submission: hash(submitted),
+		check() {
+			assert.deepEqual(reviewedPermit(get, head, caller), permit);
+			assert(lastCheck() >= now);
+			checkOpen(dir, stem);
+			assert(readMarker(file) === text && readMarker(submission) === submitted);
+		},
+	};
+}
+
+function receipt(dir, stem, id, intent, requireNumber = true) {
+	const raw = readMarker(join(dir, `submit.${stem}`));
+	const submit = JSON.parse(raw);
+	assert(
+		submit.stem === stem &&
+			readMarker(join(dir, `${stem}.intent`)) === JSON.stringify(intent) &&
+			submit.intent === hash(JSON.stringify(intent)) &&
+			Number.isSafeInteger(submit.at) &&
+			submit.at >= intent.at &&
+			readMarker(join(dir, `response.${stem}`)) ===
+				JSON.stringify({ submission: hash(raw), workflow_run_id: id }) &&
+			(!requireNumber || readMarker(join(dir, `${stem}.run`)) === `${id}\n`),
+	);
+	return submit.at;
+}
+
+function findReceipt(dir, id) {
+	const matches = [];
+	for (const file of readdirSync(dir)) {
+		if (file.startsWith("response.")) {
+			const response = JSON.parse(readMarker(join(dir, file)));
+			if (response.workflow_run_id === id)
+				matches.push(file.slice("response.".length));
 		}
-		writeFileSync(
-			join(dir, `${stem}.intent`),
-			JSON.stringify({
-				step: request.step,
-				...(request.stage && {
-					stage: request.stage,
-					previousRun: request.previousRun,
-					previousAttempt: 1,
-				}),
-				...(request.recovery && {
-					previousRun: originalRun,
-					previousAttempt: 1,
-				}),
-				merge: permit.merge,
-				head,
-				actorDigest: actorDigest(actor),
-				at,
-			}),
-			{ flag: "wx", mode: 0o600, flush: true },
+		if (!file.endsWith(".run")) continue;
+		const stem = file.slice(0, -4);
+		const raw = readMarker(join(dir, file));
+		assert(
+			stepFor(stem) && positive(Number(raw)) && raw === `${Number(raw)}\n`,
 		);
+		if (raw === `${id}\n`) matches.push(stem);
+	}
+	assert(matches.length === 2 && matches[0] === matches[1]);
+	return matches[0];
+}
+
+// A deleted permit is a positive withdrawal signal. A failed read, changed
+// file, expired clock or newly claimed task is not cancellation authority.
+function removed(get, merge) {
+	const head = mainHead(get);
+	const history = get(`commits?sha=${head}&path=${permitPath}&per_page=2`);
+	if (
+		history.length !== 2 ||
+		history[1].sha !== merge ||
+		!sha.test(history[0].sha)
+	)
+		return false;
+	const commit = get(`commits/${history[0].sha}`);
+	return (
+		commit.sha === history[0].sha &&
+		commit.files.filter(
+			(file) => file.filename === permitPath && file.status === "removed",
+		).length === 1 &&
+		mainHead(get) === head
+	);
+}
+
+function ownerOf({ live, thread, root, dir, get }, command) {
+	checkDirectory(dir);
+	const stem = command.stem ?? findReceipt(dir, command.id);
+	const request = stepFor(stem);
+	assert(request);
+	const raw = readMarker(join(dir, `${stem}.intent`));
+	const intent = JSON.parse(raw);
+	assert(sha.test(intent.head) && Number.isSafeInteger(intent.at));
+	const owner = readP3Owner(live, thread, root, intent.taskId);
+	const permit = reviewedPermit(get, intent.head, owner);
+	checkTime(intent.at, permit.start);
+	const actor = live.github("user").id;
+	assert(positive(actor));
+	const namespaceRun =
+		stem === "deploy"
+			? Number(readMarker(join(dir, "prepare-namespace.run")))
+			: undefined;
+	if (stem === "deploy") assert(positive(namespaceRun));
+	assert(
+		raw ===
+			JSON.stringify(
+				intentFor(
+					request,
+					owner,
+					intent.head,
+					permit,
+					actor,
+					namespaceRun,
+					intent.at,
+				),
+			),
+	);
+	// The response may have been flushed just before the process lost its
+	// numeric marker. Only reconcile may read that original response alone.
+	const missing = command.stem && absent(dir, `${stem}.run`);
+	if (missing && absent(dir, `response.${stem}`)) return { stem };
+	const id =
+		command.id ??
+		JSON.parse(readMarker(join(dir, `response.${stem}`))).workflow_run_id;
+	assert(
+		positive(id) &&
+			!historicalPairs.has(id) &&
+			(missing || findReceipt(dir, id) === stem),
+	);
+	if (request.previousRun) assert(id > request.previousRun);
+	if (namespaceRun) assert(id > namespaceRun);
+	const at = receipt(dir, stem, id, intent, !missing);
+	checkTime(at, permit.start);
+	assert(at <= live.now());
+	const revoked =
+		owner.revokedAt !== null
+			? owner.revokedAt >= Math.floor(at / 1000) * 1000 &&
+				owner.revokedAt <= live.now()
+			: command.action === "cancel" && removed(get, permit.merge);
+	return {
+		id,
+		stem,
+		intent,
+		assignment: owner,
+		at,
+		actor,
+		revoked,
+		repo,
+		source,
+		browserDeclarationSha256,
+	};
+}
+
+export async function admitP3Command(payload, sources, root = payload.cwd) {
+	try {
+		if (!workerCallback(payload) || payload.cwd !== root) return false;
+		const command = parseCommand(payload.tool_input.command);
+		if (!command) return false;
+		const context = scope(sources ?? localSources(), payload);
+		if (command.action === "submit") await authorize(context, command, false);
+		else {
+			const owner = ownerOf(context, command);
+			if (command.action === "cancel") assert(owner.revoked);
+		}
 		return true;
 	} catch {
 		// Keep denial local even if the generic hook catches internal errors.
 		return false;
+	}
+}
+
+// This transport is private to the authorized CLI. Neither the hook nor a
+// caller-supplied adapter can request an arbitrary write or supply the run id.
+function post({ gh, env, home }, path, flags) {
+	return execFileSync(
+		gh,
+		[
+			"api",
+			"--hostname",
+			"github.com",
+			"--method",
+			"POST",
+			"-H",
+			"X-GitHub-Api-Version: 2026-03-10",
+			...flags,
+			`repos/${repo}/actions/${path}`,
+		],
+		{
+			cwd: home,
+			env,
+			encoding: "utf8",
+			timeout: 10_000,
+			killSignal: "SIGKILL",
+			stdio: ["ignore", "pipe", "ignore"],
+			maxBuffer: 64 * 1024,
+		},
+	);
+}
+
+function cancelOnce(live, id) {
+	let response;
+	try {
+		response = post(live, `runs/${id}/cancel`, ["--include"]);
+	} catch (error) {
+		response = error.stdout;
+	}
+	const status = /^HTTP\/\d(?:\.\d)? (\d{3})\b/.exec(response ?? "")?.[1];
+	return status === "202"
+		? "accepted"
+		: status === "409"
+			? "conflict"
+			: status && Number(status) >= 400
+				? "refused"
+				: "unknown";
+}
+
+async function closeout(context, command, owner = ownerOf(context, command)) {
+	const { dir, get, live } = context;
+	if (owner.id === undefined)
+		return { stem: owner.stem, submission: "unconfirmed" };
+	const { id } = owner;
+	if (command.action === "cancel") assert(owner.revoked);
+	const claim = join(dir, `cancel.${id}.intent`);
+	const outcome = join(dir, `cancel.${id}.result`);
+	let cancellation = absent(dir, `cancel.${id}.intent`)
+		? "not-requested"
+		: "unknown";
+	const ticket = JSON.stringify({
+		id,
+		attempt: 1,
+		submission: hash(readMarker(join(dir, `submit.${owner.stem}`))),
+	});
+	// A remote lookup can outlive the original checkout or either binding.
+	// Repeat the same ownership check before cancellation and before recording
+	// a readback, including when reconcile was invoked on its own.
+	const verifyOwnership = () => {
+		assert(scope(live).root === context.root);
+		assert.deepEqual(
+			readP3Owner(live, context.thread, context.root, owner.intent.taskId),
+			owner.assignment,
+		);
+	};
+	if (command.action === "cancel" && cancellation === "not-requested") {
+		try {
+			// Any interruption after this point leaves the original number
+			// exclusively reserved for reads, even if the POST reply was lost.
+			writeFileSync(claim, ticket, exclusive);
+			assert.deepEqual(ownerOf(context, command), owner);
+			const active = inFlight(get, owner);
+			verifyOwnership();
+			checkDirectory(dir);
+			assert(
+				readMarker(claim) === ticket &&
+					absent(dir, `cancel.${id}.result`) &&
+					findReceipt(dir, id) === owner.stem &&
+					receipt(dir, owner.stem, id, owner.intent) === owner.at,
+			);
+			cancellation = active ? cancelOnce(live, id) : "not-sent";
+			writeFileSync(
+				outcome,
+				JSON.stringify({ ticket: hash(ticket), cancellation }),
+				exclusive,
+			);
+		} catch {
+			// A lost race or reply permits only the original owner to read back.
+			verifyOwnership();
+		}
+	}
+	if (!absent(dir, `cancel.${id}.intent`)) {
+		try {
+			assert(readMarker(claim) === ticket);
+			const recorded = JSON.parse(readMarker(outcome));
+			assert(recorded.ticket === hash(ticket));
+			assert(
+				["not-sent", "accepted", "conflict", "refused", "unknown"].includes(
+					recorded.cancellation,
+				),
+			);
+			cancellation = recorded.cancellation;
+		} catch {
+			cancellation = "unknown";
+		}
+	}
+	const observation = {
+		id,
+		cancellation,
+		...(await reconcileP3(get, live, owner)),
+	};
+	verifyOwnership();
+	checkDirectory(dir);
+	writeFileSync(
+		join(dir, `readback.${id}.${randomUUID()}`),
+		JSON.stringify({ ticket: hash(ticket), at: live.now(), ...observation }),
+		exclusive,
+	);
+	return observation;
+}
+
+async function submit(context, command, declaration) {
+	const { live, dir } = context;
+	const { stem, request } = command;
+	const fields = [
+		"ref=main",
+		"inputs[slot]=p3",
+		`inputs[command]=${request.step}`,
+		"inputs[branch]=main",
+		`inputs[source_sha]=${source}`,
+	];
+	if (request.step === "deploy")
+		fields.push(`inputs[browser_declaration]=${declaration}`);
+	const flags = fields.flatMap((field) => ["-f", field]);
+	const { submission, check } = await authorize(context, command, true);
+	let id;
+	check();
+	try {
+		id = JSON.parse(
+			post(live, "workflows/deploy-preview.yml/dispatches", flags),
+		).workflow_run_id;
+		assert(positive(id));
+		writeFileSync(
+			join(dir, `response.${stem}`),
+			JSON.stringify({ submission, workflow_run_id: id }),
+			exclusive,
+		);
+		writeFileSync(join(dir, `${stem}.run`), `${id}\n`, exclusive);
+	} catch {
+		return { stem, submission: "unconfirmed" };
+	}
+	// A withdrawal can arrive while the one native request is in flight.
+	// A later withdrawal uses the same CLI with the recorded run number.
+	try {
+		const cancel = { action: "cancel", id };
+		const fresh = scope(localSources());
+		const owner = ownerOf(fresh, cancel);
+		if (owner.revoked) return await closeout(fresh, cancel, owner);
+		return { id, submission: "received" };
+	} catch {
+		return { id, submission: "reconcile" };
+	}
+}
+
+export async function runP3(args) {
+	assert(args.length === 2 || args.length === 3);
+	const [action, target, declaration] = args;
+	const command = parseCommand(
+		`${entry} ${action} ${target}` +
+			(declaration === undefined ? "" : ` '${declaration}'`),
+	);
+	assert(
+		command &&
+			action === command.action &&
+			target === (command.stem ?? String(command.id)),
+	);
+	const context = scope(localSources());
+	return action === "submit"
+		? submit(context, command, declaration)
+		: closeout(context, command);
+}
+
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+	try {
+		const result = await runP3(process.argv.slice(2));
+		console.log(JSON.stringify(result));
+		if (result.submission !== "received" && result.terminal !== true)
+			process.exitCode = 1;
+	} catch {
+		console.error("P3_REQUEST_UNVERIFIED");
+		process.exitCode = 1;
 	}
 }

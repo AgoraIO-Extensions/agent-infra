@@ -35,8 +35,31 @@ export function localSources() {
 			}),
 		);
 	}
+	async function artifacts() {
+		const { previewArtifactReader } = await import(
+			"../../deploy/release/preview-artifact.ts"
+		);
+		return previewArtifactReader(
+			{ ...env, PATH: `${dirname(gh)}:${env.PATH}` },
+			undefined,
+			tmpdir(),
+			(limit) => {
+				const ms = Math.min(
+					5000,
+					limit,
+					Math.floor(deadline - performance.now()),
+				);
+				assert(ms > 0);
+				return ms;
+			},
+		);
+	}
 	return {
 		home,
+		gh,
+		env,
+		thread: context.CODEX_THREAD_ID,
+		artifacts,
 		now: Date.now,
 		github: (path) =>
 			read(
@@ -45,29 +68,13 @@ export function localSources() {
 				env,
 			),
 		async p3Reuse(head, previous, stage) {
-			const { previewArtifactReader } = await import(
-				"../../deploy/release/preview-artifact.ts"
-			);
 			const { existingP3Release } = await import(
 				"../../deploy/ack/preview-release.ts"
 			);
 			const { requireDaily } = await import(
 				"../../deploy/release/release-candidate.mjs"
 			);
-			const reader = previewArtifactReader(
-				{ ...env, PATH: dirname(gh) + ":" + env.PATH },
-				undefined,
-				tmpdir(),
-				(limit) => {
-					const ms = Math.min(
-						5000,
-						limit,
-						Math.floor(deadline - performance.now()),
-					);
-					assert(ms > 0);
-					return ms;
-				},
-			);
+			const reader = await artifacts();
 			const actions = {
 				api: reader.json,
 				read(artifact, file) {
@@ -95,7 +102,7 @@ export function localSources() {
 			});
 			return true;
 		},
-		p3Deployment(jobId) {
+		p3Deployment(jobId, command = "deploy") {
 			const path = `repos/AgoraIO-Extensions/agent-infra/actions/jobs/${jobId}/logs`;
 			return read(
 				gh,
@@ -109,7 +116,7 @@ export function localSources() {
 					path,
 				],
 				env,
-				p3Deployment,
+				(text) => p3Deployment(text, command),
 			);
 		},
 		sourceCheckPassed(jobId, runId) {
@@ -150,14 +157,24 @@ export function localSources() {
 
 // Keep the Apply job log inside the reader. Only the writer's single
 // structured deployment result can describe a prior installation.
-export function p3Deployment(text) {
+export function p3Deployment(text, command = "deploy") {
+	assert(["deploy", "prepare-namespace"].includes(command));
 	const rows = text
 		.split(/\r?\n/)
 		.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s+/, ""))
-		.filter((line) => line.startsWith('{"slot":"p3","command":"deploy",'));
+		.filter((line) => line.startsWith(`{"slot":"p3","command":"${command}",`));
 	assert(rows.length === 1);
-	const { passed, command, slot, sourceSha, executor, revision, p3 } =
-		JSON.parse(rows[0]);
+	const row = JSON.parse(rows[0]);
+	assert(row.command === command);
+	const { passed, slot, sourceSha, executor, revision, p3 } = row;
+	if (command === "prepare-namespace") {
+		assert(
+			row.state === "namespace-prepared" &&
+				row.namespace === "agent-infra-preview-p3" &&
+				UUID.test(row.namespaceUid),
+		);
+		return { passed, command, slot, sourceSha, executor, state: row.state };
+	}
 	return { passed, command, slot, sourceSha, executor, revision, p3 };
 }
 
@@ -224,6 +241,17 @@ function activeWorker(orca, root) {
 			? page.workers.filter((w) => w.workspace?.endsWith(`::${root}`))
 			: page.workers,
 	);
+	// A second location for the same assignment must not disappear when
+	// selecting the checkout. Other, unrelated tasks may share the page.
+	assert(
+		!page.workers.some(
+			(other) =>
+				other !== worker &&
+				(other.taskId === worker.taskId ||
+					other.dispatchId === worker.dispatchId ||
+					other.terminal === worker.terminal),
+		),
+	);
 	assert(
 		worker.host === "local" &&
 			worker.terminalState === "active" &&
@@ -245,40 +273,31 @@ function currentChat(orca) {
 	return id;
 }
 
-function readAssignment({ orca, home }, root) {
-	const actor = currentChat(orca);
-	const worker = activeWorker(orca, root);
-	const { dispatch } = orca(
-		"orchestration",
-		"dispatch-show",
-		"--task",
-		worker.taskId,
-	);
+function originalDispatch(orca, taskId) {
+	assert(/^task_[a-f0-9]+$/.test(taskId));
+	const { dispatch } = orca("orchestration", "dispatch-show", "--task", taskId);
 	const id = dispatch.assignee_orca_session_id;
 	assert(
-		UUID.test(id) && actor === (root ? id : dispatch.creator_orca_session_id),
-	);
-	assert(
-		dispatch.id === worker.dispatchId &&
-			dispatch.task_id === worker.taskId &&
+		UUID.test(id) &&
+			/^ctx_[a-f0-9]+$/.test(dispatch.id) &&
+			dispatch.task_id === taskId &&
 			/^run_[a-f0-9]+$/.test(dispatch.run_id) &&
-			dispatch.status === "dispatched" &&
-			dispatch.assignee_handle === worker.terminal &&
+			/^structworker_[\da-f-]+$/.test(dispatch.assignee_handle) &&
 			UUID.test(dispatch.creator_orca_session_id) &&
 			dispatch.creator_orca_session_id !== id &&
 			dispatch.depth === 1 &&
 			dispatch.creator_dispatch_id === null &&
 			dispatch.follow_up_of_dispatch_id === null &&
-			dispatch.retry_of_dispatch_id === null &&
-			dispatch.completed_at === null &&
-			dispatch.capability_revoked_at === null &&
-			dispatch.termination_reason === null &&
-			dispatch.failure_count === 0,
+			dispatch.retry_of_dispatch_id === null,
 	);
 	assert.deepEqual(JSON.parse(dispatch.host_scope), {
 		kind: "local",
 		hostId: "local",
 	});
+	return dispatch;
+}
+
+function localChat(orca, id) {
 	const chat = orca("agent", "show", `orca_session_id:${id}`);
 	const place = only(chat.places);
 	const workspace = place.worktreeId;
@@ -287,23 +306,67 @@ function readAssignment({ orca, home }, root) {
 			chat.orcaSessionId === id &&
 			place.orcaSessionId === id &&
 			place.kind === "chat" &&
-			workspace === worker.workspace &&
+			typeof workspace === "string" &&
 			place.hostId === "local" &&
 			place.agent === "codex" &&
 			place.paneKey.startsWith(`structured-agent-session-${id}:`),
 	);
 
-	const listing = orca(
-		"orchestration",
-		"task-list",
-		"--run",
-		dispatch.run_id,
-		"--status",
-		"dispatched",
+	return place;
+}
+
+function nativeBinding(home, id) {
+	const database = join(
+		home,
+		"Library/Application Support/orca/agent-session-domain.db",
 	);
-	assert(!listing.truncated && !listing.nextCursor);
-	const task = only(listing.tasks);
-	assert(task.id === dispatch.task_id && task.status === "dispatched");
+	const { thread, provider, workspace, host } = binding(home, {
+		agent: "codex",
+		orcaSessionId: id,
+	});
+	assert(
+		provider === "codex" &&
+			host === "local" &&
+			typeof workspace === "string" &&
+			workspace.trim() &&
+			thread !== id,
+	);
+	assert(orcaWake({ database }).stillBound(thread, { chatId: id }));
+	return { thread, workspace };
+}
+
+// The reviewed fingerprint covers the issuer chat and the worker's native
+// identity. The issuer's current native binding is only an in-memory snapshot.
+function originalBindings(home, dispatch, workspace) {
+	const issuer = nativeBinding(home, dispatch.creator_orca_session_id);
+	const worker = nativeBinding(home, dispatch.assignee_orca_session_id);
+	assert(worker.workspace === workspace && worker.thread !== issuer.thread);
+	return { issuer, worker };
+}
+
+function consistent(row, key, value) {
+	if (Object.hasOwn(row, key)) assert.equal(row[key], value);
+}
+
+function activeDispatch(orca, worker) {
+	const dispatch = originalDispatch(orca, worker.taskId);
+	consistent(worker, "runId", dispatch.run_id);
+	assert(
+		dispatch.id === worker.dispatchId &&
+			dispatch.status === "dispatched" &&
+			dispatch.assignee_handle === worker.terminal &&
+			dispatch.completed_at === null &&
+			dispatch.capability_revoked_at === null &&
+			dispatch.termination_reason === null &&
+			dispatch.failure_count === 0,
+	);
+	return dispatch;
+}
+
+// Only the active list supplies the host, outcome and liveness for admission.
+// The compact detail independently identifies the accepted input. Additional
+// fields, when present, must agree with the list and never replace it.
+function activeDetail(orca, dispatch, worker, place, root) {
 	const current = orca(
 		"orchestration",
 		"worker-show",
@@ -314,40 +377,160 @@ function readAssignment({ orca, home }, root) {
 		current.runId === dispatch.run_id &&
 			current.taskId === dispatch.task_id &&
 			current.dispatchId === dispatch.id &&
-			current.workspace === workspace &&
+			current.workspace === worker.workspace &&
 			current.terminal === worker.terminal &&
-			current.terminalState === "active" &&
-			current.state === worker.state &&
-			current.stage === "input_accepted" &&
-			current.liveness === "live",
+			current.stage === "input_accepted",
 	);
+	for (const key of ["host", "outcome", "terminalState", "state", "liveness"])
+		consistent(current, key, worker[key]);
+	consistent(worker, "stage", current.stage);
 	if (root) assert(place.state === "working" && current.activity === "working");
+	if (root) consistent(worker, "activity", current.activity);
+}
+
+function originalTask(orca, dispatch, active) {
+	const listing = orca(
+		"orchestration",
+		"task-list",
+		"--run",
+		dispatch.run_id,
+		...(active ? ["--status", "dispatched"] : []),
+	);
+	assert(!listing.truncated && !listing.nextCursor);
+	const task = only(
+		active
+			? listing.tasks
+			: listing.tasks.filter((item) => item.id === dispatch.task_id),
+	);
+	assert(task.id === dispatch.task_id && task.status === dispatch.status);
+	consistent(task, "runId", dispatch.run_id);
+	consistent(task, "dispatchId", dispatch.id);
+}
+
+function readAssignment({ orca, home }, root) {
+	const actor = currentChat(orca);
+	const worker = activeWorker(orca, root);
+	const dispatch = activeDispatch(orca, worker);
+	const id = dispatch.assignee_orca_session_id;
+	assert(actor === (root ? id : dispatch.creator_orca_session_id));
+	const place = localChat(orca, id);
+	const workspace = place.worktreeId;
+	assert(workspace === worker.workspace);
+	originalTask(orca, dispatch, true);
+	activeDetail(orca, dispatch, worker, place, root);
 
 	// The CLI's historical aliases and the environment alone cannot establish
 	// which Codex thread is currently bound to this Orca chat.
-	const database = join(
-		home,
-		"Library/Application Support/orca/agent-session-domain.db",
-	);
-	const {
-		thread,
-		provider,
-		workspace: boundWorkspace,
-		host,
-	} = binding(home, place);
-	assert(
-		provider === "codex" &&
-			host === "local" &&
-			boundWorkspace === workspace &&
-			thread !== id,
-	);
-	assert(orcaWake({ database }).stillBound(thread, { chatId: id }));
+	const { issuer, worker: bound } = originalBindings(home, dispatch, workspace);
+	const { thread } = bound;
+	if (!root) assert(localChat(orca, actor).worktreeId === issuer.workspace);
 	assert(currentChat(orca) === actor);
+	const latest = activeDispatch(orca, worker);
+	assert(
+		dispatchFingerprint(latest, thread, workspace) ===
+			dispatchFingerprint(dispatch, thread, workspace) &&
+			latest.expires_at === dispatch.expires_at,
+	);
 	return {
 		dispatch,
 		thread,
 		workspace,
+		issuer,
 		start: dispatchTime(dispatch.dispatched_at),
+	};
+}
+
+// The full view nests identity under projection and a separate dispatch.
+// Neither a compact response nor a live listing proves a stopped assignment.
+function originalWorkspace(orca, dispatch, root) {
+	const full = orca(
+		"orchestration",
+		"worker-show",
+		"--dispatch",
+		dispatch.id,
+		"--full",
+	);
+	const { projection, dispatch: record } = full;
+	assert(
+		projection.host.id === "local" &&
+			projection.host.kind === "local" &&
+			projection.runId === dispatch.run_id &&
+			projection.taskId === dispatch.task_id &&
+			projection.dispatchId === dispatch.id &&
+			record.runId === projection.runId &&
+			record.taskId === projection.taskId &&
+			record.id === projection.dispatchId &&
+			record.assigneeHandle === dispatch.assignee_handle,
+	);
+	assert.deepEqual(
+		typeof record.hostScope === "string"
+			? JSON.parse(record.hostScope)
+			: record.hostScope,
+		JSON.parse(dispatch.host_scope),
+	);
+	consistent(full, "host", "local");
+	consistent(record, "status", dispatch.status);
+	consistent(
+		record,
+		"assigneeOrcaSessionId",
+		dispatch.assignee_orca_session_id,
+	);
+	consistent(record, "creatorOrcaSessionId", dispatch.creator_orca_session_id);
+	const workspace = projection.workspace.id;
+	assert(typeof workspace === "string" && workspace.endsWith(`::${root}`));
+	return workspace;
+}
+
+// A stopped worker need no longer have an active terminal. Its immutable
+// assignment, native binding and original issuer must still be recoverable.
+// Neither a caller-provided worker id nor a new active assignment is evidence.
+export function readP3Owner({ orca, home }, thread, root, taskId) {
+	const actor = currentChat(orca);
+	const dispatch = originalDispatch(orca, taskId);
+	const worker = dispatch.assignee_orca_session_id;
+	assert(actor === worker || actor === dispatch.creator_orca_session_id);
+	// A local issuer can have an opaque workspace id. Authenticate its own
+	// place and native thread independently of the checkout used to run the CLI.
+	assert(realpathSync(root) === root);
+	const place = localChat(orca, actor);
+	assert(
+		place.state === "working" &&
+			place.worktreeId.trim() &&
+			(!place.worktreeId.includes("::/") ||
+				place.worktreeId.endsWith(`::${root}`)),
+	);
+	const workspace = originalWorkspace(orca, dispatch, root);
+	originalTask(orca, dispatch, false);
+	if (dispatch.status === "dispatched") {
+		assert(
+			dispatch.completed_at === null && dispatch.termination_reason === null,
+		);
+	} else {
+		assert(
+			["stopped", "completed", "failed", "abandoned"].includes(dispatch.status),
+		);
+	}
+	assert(currentChat(orca) === actor);
+	const { issuer, worker: original } = originalBindings(
+		home,
+		dispatch,
+		workspace,
+	);
+	const caller = actor === worker ? original : issuer;
+	assert(caller.workspace === place.worktreeId && caller.thread === thread);
+	return {
+		// Compared in memory across the lookup, never added to the permit or receipt.
+		caller: actor,
+		workspace: place.worktreeId,
+		issuer,
+		status: dispatch.status,
+		taskId,
+		bindingSha256: dispatchFingerprint(dispatch, original.thread, workspace),
+		start: dispatchTime(dispatch.dispatched_at),
+		revokedAt:
+			dispatch.capability_revoked_at === null
+				? null
+				: dispatchTime(dispatch.capability_revoked_at),
 	};
 }
 
@@ -371,12 +554,17 @@ export function readP3Caller(sources, thread, root) {
 	const {
 		dispatch,
 		workspace,
+		issuer,
 		thread: bound,
 		start,
 	} = readAssignment(sources, realpathSync(root));
 	assert(bound === thread);
+	if (dispatch.expires_at != null)
+		assert(sources.now() < dispatchTime(dispatch.expires_at));
 	return {
+		issuer,
 		bindingSha256: dispatchFingerprint(dispatch, thread, workspace),
+		taskId: dispatch.task_id,
 		start,
 	};
 }
@@ -418,4 +606,78 @@ if (
 		console.log("unverified");
 		process.exitCode = 1;
 	}
+}
+
+// Keep archive contents inside the reader. Bind even a digest-verified member
+// to the original producing run and executor before using any of its fields.
+export function p3Artifact(reader, run, name, member) {
+	const artifact = reader.readVerified(run.id, name, member);
+	if (!artifact) return;
+	assert(
+		Number.isSafeInteger(artifact.id) &&
+			artifact.id > 0 &&
+			artifact.run?.id === run.id &&
+			artifact.run.head_sha === run.head_sha &&
+			/^sha256:[a-f0-9]{64}$/.test(artifact.digest),
+	);
+	return {
+		id: artifact.id,
+		digest: artifact.digest,
+		value: JSON.parse(artifact.text),
+	};
+}
+
+export function p3Selection(
+	reader,
+	{ id, intent, source, browserDeclarationSha256 },
+) {
+	assert(intent.step === "deploy" && !intent.stage);
+	const artifact = p3Artifact(
+		reader,
+		{ id, head_sha: intent.head },
+		"preview-parent-source-1",
+		"preview-parent-source.json",
+	);
+	if (!artifact) return;
+	const { value: parent } = artifact;
+	assert(
+		parent.parentRunId === id &&
+			parent.parentAttempt === 1 &&
+			parent.slot === "p3" &&
+			parent.previewSlot === "p3" &&
+			parent.mainSha === intent.head &&
+			parent.sourceSha === source &&
+			parent.p3Stage === "install" &&
+			parent.previousRun === intent.namespaceRun &&
+			parent.branchSha256 ===
+				createHash("sha256").update("main").digest("hex") &&
+			/^[0-9a-f]{40}$/.test(parent.branchTipSha) &&
+			parent.browserDeclarationSha256 === browserDeclarationSha256 &&
+			/^[0-9a-f]{64}$/.test(parent.registry) &&
+			Number.isSafeInteger(parent.prepareRunId) &&
+			parent.prepareRunId > 0 &&
+			parent.prepareRunId !== id,
+	);
+	const selection = {
+		id: parent.prepareRunId,
+		artifactId: artifact.id,
+		digest: artifact.digest,
+	};
+	const fields = ["prepareOrigin", "prepareAttempt", "prepareHeadSha"];
+	if (fields.every((key) => !Object.hasOwn(parent, key)))
+		return { ...selection, origin: "unknown" };
+	assert(
+		["dispatched", "reused"].includes(parent.prepareOrigin) &&
+			Number.isSafeInteger(parent.prepareAttempt) &&
+			parent.prepareAttempt > 0 &&
+			(parent.prepareOrigin !== "dispatched" || parent.prepareAttempt === 1) &&
+			/^[0-9a-f]{40}$/.test(parent.prepareHeadSha),
+	);
+	return {
+		...selection,
+		origin: parent.prepareOrigin,
+		attempt: parent.prepareAttempt,
+		head: parent.prepareHeadSha,
+		registry: parent.registry,
+	};
 }

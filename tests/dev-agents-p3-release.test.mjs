@@ -24,9 +24,10 @@ import {
 	issuerFingerprint,
 	localSources,
 	p3Deployment,
+	p3Selection,
 	sourceCheckPassed,
 } from "../scripts/dev-agents/p3-caller.mjs";
-import { p3Request } from "../scripts/dev-agents/p3-release.mjs";
+import { p3Request, runP3 } from "../scripts/dev-agents/p3-release.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
@@ -37,6 +38,7 @@ const steps = ["check-input-source", "prepare-namespace", "deploy"];
 const digest =
 	"8048d618e5798748d080f29590a66e26e7199ca6a756f00622d5e5a775956110";
 const creator = "11111111-1111-4111-8111-111111111111";
+const issuerThread = "66666666-6666-4666-8666-666666666666";
 const chat = "22222222-2222-4222-8222-222222222222";
 const thread = "33333333-3333-4333-8333-333333333333";
 const terminal = "structworker_44444444-4444-4444-8444-444444444444";
@@ -70,7 +72,15 @@ const marker = "true # agent-infra p3 6045 binding";
 
 const bytes = approvedBytes();
 
-function command(step, declaration = step === "deploy" ? bytes : null) {
+const entry = "node scripts/dev-agents/p3-release.mjs";
+function command(stem, declaration = stem === "deploy" ? bytes : null) {
+	return (
+		`${entry} submit ${stem}` +
+		(declaration === null ? "" : ` '${declaration}'`)
+	);
+}
+
+function rawCommand(step, declaration = step === "deploy" ? bytes : null) {
 	const field =
 		declaration === null
 			? ""
@@ -104,6 +114,24 @@ function payload(text) {
 		cwd: process.cwd(),
 	};
 }
+// Existing sequencing fixtures represent completed protected requests.
+// New CLI tests below exercise the writer and its actual native response.
+function completedRequest(dir, stem, id) {
+	const raw = readFileSync(join(dir, `${stem}.intent`), "utf8");
+	const hash = (text) => createHash("sha256").update(text).digest("hex");
+	const ticket = JSON.stringify({
+		stem,
+		intent: hash(raw),
+		at: JSON.parse(raw).at,
+	});
+	writeFileSync(join(dir, `submit.${stem}`), ticket);
+	writeFileSync(
+		join(dir, `response.${stem}`),
+		JSON.stringify({ submission: hash(ticket), workflow_run_id: id }),
+	);
+	writeFileSync(join(dir, `${stem}.run`), `${id}\n`);
+}
+
 function setup(t, permitMerge = merge) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "p3-guard-")));
 	t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -128,17 +156,18 @@ function setup(t, permitMerge = merge) {
 			createdAt: start - 120000,
 		}),
 	);
-	const worker = {
-		host: "local",
-		terminalState: "active",
-		terminal,
-		workspace,
-		liveness: "live",
-		state: "ready",
-		outcome: "in_progress",
-		taskId: dispatch.task_id,
-		dispatchId: dispatch.id,
-	};
+	db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)").run(
+		creator,
+		issuerThread,
+		JSON.stringify({
+			provider: "codex",
+			location: {
+				workspaceId: "folder:synthetic-issuer",
+				executionHostId: "local",
+			},
+			createdAt: start - 300000,
+		}),
+	);
 	const place = {
 		kind: "chat",
 		state: "working",
@@ -153,13 +182,58 @@ function setup(t, permitMerge = merge) {
 		actor: chat,
 		callerLive: true,
 		places: [place],
-		workers: [{ ...worker }],
+		issuer: {
+			kind: "chat",
+			state: "working",
+			agent: "codex",
+			hostId: "local",
+			worktreeId: "folder:synthetic-issuer",
+			orcaSessionId: creator,
+			paneKey: `structured-agent-session-${creator}:pane`,
+		},
 		dispatch: { ...dispatch },
-		current: {
-			...worker,
+		// These are three independent CLI responses. In particular the compact
+		// view has neither the list's host/outcome nor the full projection.
+		workers: [
+			{
+				host: "local",
+				terminalState: "active",
+				terminal,
+				workspace,
+				liveness: "live",
+				state: "ready",
+				outcome: "in_progress",
+				taskId: dispatch.task_id,
+				dispatchId: dispatch.id,
+			},
+		],
+		compact: {
+			runId: dispatch.run_id,
+			taskId: dispatch.task_id,
+			dispatchId: dispatch.id,
+			terminal,
+			workspace,
+			terminalState: "active",
+			state: "ready",
+			liveness: "live",
 			activity: "working",
 			stage: "input_accepted",
-			runId: dispatch.run_id,
+		},
+		full: {
+			projection: {
+				runId: dispatch.run_id,
+				taskId: dispatch.task_id,
+				dispatchId: dispatch.id,
+				host: { id: "local", kind: "local" },
+				workspace: { id: workspace },
+			},
+			dispatch: {
+				runId: dispatch.run_id,
+				taskId: dispatch.task_id,
+				id: dispatch.id,
+				assigneeHandle: terminal,
+				hostScope: { kind: "local", hostId: "local" },
+			},
 		},
 		tasks: [{ id: dispatch.task_id, status: "dispatched" }],
 		branch: { name: "main", protected: true, commit: { sha: permitMerge } },
@@ -225,15 +299,42 @@ function setup(t, permitMerge = merge) {
 				args[2] === `orca_session_id:${chat}`
 			)
 				return { kind: "chat", orcaSessionId: chat, places: facts.places };
+			if (
+				args[0] === "agent" &&
+				args[1] === "show" &&
+				args[2] === `orca_session_id:${creator}`
+			)
+				return { kind: "chat", orcaSessionId: creator, places: [facts.issuer] };
 			if (args[0] !== "orchestration") throw Error();
-			if (args[1] === "worker-list")
+			if (args[1] === "worker-list") {
+				assert.deepEqual(args.slice(2), [
+					"--terminal-state",
+					"active",
+					"--limit",
+					"100",
+				]);
 				return { workers: facts.workers, nextCursor: facts.more };
-			if (args[1] === "dispatch-show" && args[3] === facts.dispatch.task_id)
+			}
+			if (args[1] === "dispatch-show" && args[3] === facts.dispatch.task_id) {
+				assert.deepEqual(args.slice(2), ["--task", facts.dispatch.task_id]);
 				return { dispatch: facts.dispatch };
-			if (args[1] === "task-list" && args[3] === facts.dispatch.run_id)
-				return { tasks: facts.tasks };
-			if (args[1] === "worker-show" && args[3] === facts.dispatch.id)
-				return facts.current;
+			}
+			if (args[1] === "task-list" && args[3] === facts.dispatch.run_id) {
+				assert.equal(args[2], "--run");
+				if (args.length > 4)
+					assert.deepEqual(args.slice(4), ["--status", "dispatched"]);
+				return {
+					tasks: facts.tasks,
+					nextCursor: facts.taskCursor,
+					truncated: facts.taskTruncated,
+				};
+			}
+			if (args[1] === "worker-show" && args[3] === facts.dispatch.id) {
+				assert.equal(args[2], "--dispatch");
+				if (args.length === 4) return facts.compact;
+				assert.deepEqual(args.slice(4), ["--full"]);
+				return facts.full;
+			}
 			throw Error();
 		},
 		github(route) {
@@ -281,9 +382,8 @@ function setup(t, permitMerge = merge) {
 	};
 	const call = (text, extra = {}) =>
 		handle({ ...payload(text), ...extra }, options);
-	function complete(step) {
-		const id = 100 + facts.runs.length;
-		writeFileSync(join(dir, `${step}.run`), `${String(id)}\n`);
+	function complete(step, id = 100 + facts.runs.length) {
+		completedRequest(dir, step, id);
 		const created_at = new Date(facts.now + 1000).toISOString();
 		facts.now += 90_000;
 		facts.runs.push({
@@ -347,8 +447,10 @@ test("the independent issuer and root callback reproduce the same ordered identi
 		null,
 	);
 	f.db
-		.prepare("UPDATE agent_session_records SET adopted_native_id=?")
-		.run(chat);
+		.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		)
+		.run(chat, chat);
 	denied(await f.call(command(steps[0])));
 	assert.equal(
 		(await f.call(marker)).hookSpecificOutput.additionalContext,
@@ -357,16 +459,63 @@ test("the independent issuer and root callback reproduce the same ordered identi
 	f.facts.actor = creator;
 	assert.throws(() => issuerFingerprint(f.sources));
 	f.db
-		.prepare("UPDATE agent_session_records SET adopted_native_id=?")
-		.run(thread);
+		.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		)
+		.run(thread, chat);
 	f.db
 		.prepare(
-			"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records",
+			"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records WHERE session_id=?",
 		)
-		.run(turn);
+		.run(turn, chat);
 	assert.throws(() => issuerFingerprint(f.sources));
 	f.facts.actor = chat;
 	denied(await f.call(command(steps[0])));
+});
+
+test("active admission takes host and outcome from the list and rejects conflicting compact facts", async (t) => {
+	const f = setup(t);
+	const { compact, workers, places } = f.facts;
+	const [worker] = workers;
+	assert(!Object.hasOwn(compact, "host") && !Object.hasOwn(compact, "outcome"));
+	for (const [obj, key, value] of [
+		[compact, "host", "remote"],
+		[compact, "host", null],
+		[compact, "outcome", "failed"],
+		[compact, "terminalState", "closed"],
+		[compact, "liveness", "stopped"],
+		[compact, "state", "stopped"],
+		[compact, "stage", undefined],
+		[compact, "activity", undefined],
+		[compact, "activity", "idle"],
+		[compact, "runId", "run_deaf"],
+		[compact, "dispatchId", "ctx_deaf"],
+		[worker, "host", "remote"],
+		[worker, "host", undefined],
+		[worker, "outcome", undefined],
+		[worker, "terminalState", undefined],
+		[worker, "liveness", undefined],
+		[worker, "state", undefined],
+		[worker, "runId", "run_deaf"],
+		[places[0], "state", "idle"],
+	]) {
+		const saved = Object.getOwnPropertyDescriptor(obj, key);
+		if (value === undefined) delete obj[key];
+		else obj[key] = value;
+		denied(await f.call(command(steps[0])));
+		if (saved) Object.defineProperty(obj, key, saved);
+		else delete obj[key];
+	}
+	workers.push({ ...worker, host: "remote", workspace: "other::/other" });
+	denied(await f.call(command(steps[0])));
+	workers.pop();
+	assert(!existsSync(f.dir));
+	// Changing the compact response into the full projection cannot supply
+	// the active input stage or the working worker.
+	f.facts.compact = f.facts.full;
+	denied(await f.call(command(steps[0])));
+	f.facts.compact = compact;
+	assert.equal(await f.call(command(steps[0])), null);
 });
 
 test("one reviewed dispatch admits exactly three steps across midnight, with fresh native receipts", async (t) => {
@@ -415,8 +564,9 @@ test("unrelated commands preserve existing decisions without reading authority",
 
 test("reject any drift from the fixed API request and any use of the legacy role for p3", async (t) => {
 	const f = setup(t);
-	const text = command(steps[0]);
+	const text = rawCommand(steps[0]);
 	for (const changed of [
+		text,
 		text.replace(repo, "other/project"),
 		text.replace("github.com", "other.test"),
 		text.replace("ref=main", "ref=dev"),
@@ -462,7 +612,10 @@ test("reject any drift from the fixed API request and any use of the legacy role
 		),
 		null,
 	);
-	assert.equal(await evaluate(payload(text), { p3Sources: f.sources }), null);
+	assert.equal(
+		await evaluate(payload(command(steps[0])), { p3Sources: f.sources }),
+		null,
+	);
 });
 
 test("incorrect identity, inactive task, ambiguity, follow-up, revoked authority and stale main all deny", async (t) => {
@@ -481,7 +634,7 @@ test("incorrect identity, inactive task, ambiguity, follow-up, revoked authority
 		{ tasks: [{ id: dispatch.task_id, status: "completed" }] },
 	];
 	for (const [name, changes] of Object.entries({
-		current: [
+		compact: [
 			{ stage: "settled" },
 			{ liveness: "exited" },
 			{ workspace: "other" },
@@ -574,12 +727,12 @@ test("later Task start anchors the window, a resumed session cannot inherit it",
 	assert.equal(await f.call(command(steps[0])), null);
 	const g = setup(t);
 	g.facts.dispatch.task_id =
-		g.facts.current.taskId =
+		g.facts.compact.taskId =
 		g.facts.tasks[0].id =
 		g.facts.workers[0].taskId =
 			"task_aaaa";
 	g.facts.dispatch.id =
-		g.facts.current.dispatchId =
+		g.facts.compact.dispatchId =
 		g.facts.workers[0].dispatchId =
 			"ctx_aaaa";
 	denied(await g.call(command(steps[0])));
@@ -745,10 +898,7 @@ const firstHead = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
 const failedRun = 51348330462;
 const recoveredRun = 60000000001;
 const recovery = "check-input-source.51348330462-1";
-const resume = command(steps[0]).replace(
-	"check-input-source.run",
-	`${recovery}.run`,
-);
+const resume = command(recovery);
 const markerLine = `PREVIEW_INPUT_SOURCE_CHECK_OK slot=p3 run=${recoveredRun} attempt=1`;
 const cutoff = Date.parse("2026-12-24T13:38:29Z");
 
@@ -880,8 +1030,10 @@ function failedCheck(t) {
 		}
 		return baseRead(route);
 	};
-	function finish(step = steps[0]) {
-		const id = step === steps[0] ? recoveredRun : recoveredRun + 1;
+	function finish(
+		step = steps[0],
+		id = step === steps[0] ? recoveredRun : recoveredRun + 1,
+	) {
 		const run = {
 			...old,
 			id,
@@ -895,10 +1047,7 @@ function failedCheck(t) {
 		facts.runs.unshift(run);
 		attempts.set(id, structuredClone(run));
 		if (step === steps[0]) github.newJobs = sourceJobs(run);
-		writeFileSync(
-			join(dir, `${step === steps[0] ? recovery : step}.run`),
-			`${String(id)}\n`,
-		);
+		completedRequest(dir, step === steps[0] ? recovery : step, id);
 		return run;
 	}
 	return { ...f, old, original, attempts, jobs, github, finish };
@@ -950,17 +1099,17 @@ test("6061 rejects alternate redirects, wrong scope, foreign callers, revoked or
 	for (const text of [
 		resume.replace("51348330462-1", "51348330462-2"),
 		resume.replace("51348330462", "51348330463"),
-		resume.replace(" > ", " >> "),
-		resume.replace(" > ", " >| "),
+		`${resume} >> file`,
+		`${resume} >| file`,
 		`${resume} 2>&1`,
 		`${resume} && true`,
-		resume.replace("p3-6045", "other"),
+		`HOME=/tmp ${resume}`,
 		resume.replace("check-input-source.513", "../check-input-source.513"),
-		resume.replace("slot]=p3", "slot]=p2"),
-		resume.replace(source, reviewed),
-		resume.replace("ref=main", "ref=other"),
-		resume.replace("command]=check-input-source", "command]=deploy"),
-		resume.replace(" --jq", " -f 'inputs[replace]=true' --jq"),
+		`${resume} --slot=p2`,
+		`${resume} --source=${reviewed}`,
+		`${resume} --ref=other`,
+		resume.replace("check-input-source", "deploy"),
+		`${resume} -f 'inputs[replace]=true'`,
 	])
 		denied(await f.call(text));
 	for (const extra of [
@@ -1145,10 +1294,7 @@ test("6061 requires the original run and attempt, all ten jobs and all skipped o
 });
 
 function nextDeploy(id, stage) {
-	return command("deploy").replace(
-		"/deploy.run",
-		`/deploy.${id}-1.${stage}.run`,
-	);
+	return command(`deploy.${id}-1.${stage}`, bytes);
 }
 
 test("only the nine fixed p3 follow-on receipt names match the unchanged native command", () => {
@@ -1175,12 +1321,12 @@ test("only the nine fixed p3 follow-on receipt names match the unchanged native 
 		request.replace("541-1", "0541-1"),
 		request.replace("541-1", "541-2"),
 		request.replace("541-1", "0-1"),
-		request.replace(" > ", " >> "),
-		request.replace("/deploy.", "/other/deploy."),
-		request.replace(".codex.", ".install."),
-		request.replace(".codex.", ".other."),
+		request + " >> file",
+		request.replace(" deploy.", " other/deploy."),
+		request.replace(".codex ", ".install "),
+		request.replace(".codex ", ".other "),
 		request + "\n",
-		request.replace(".run", ".intent"),
+		request.replace(".codex ", ".codex.intent "),
 	])
 		assert.equal(p3Request(command), undefined);
 });
@@ -1279,7 +1425,7 @@ async function stagedInstallation(t) {
 				}),
 			);
 		}
-		if (writeMarkers) writeFileSync(join(f.dir, stem + ".run"), id + "\n");
+		if (writeMarkers) completedRequest(f.dir, stem, id);
 		return { run, receipt, jobs: entry.jobs };
 	}
 	return { ...f, record, results, first: record("install", namespace, 2) };
@@ -1314,10 +1460,7 @@ test("ordinary has one real dispatch reservation and a bounded receipt before co
 		f.facts.now + 60_000,
 		false,
 	);
-	writeFileSync(
-		join(f.dir, `deploy.${installId}-1.ordinary.run`),
-		ordinary.run.id + "\n",
-	);
+	completedRequest(f.dir, `deploy.${installId}-1.ordinary`, ordinary.run.id);
 	f.sources.p3Reuse = async (head, run, stage) =>
 		head === reviewed && run === ordinary.run.id && stage === "codex";
 	assert.equal(await f.call(nextDeploy(ordinary.run.id, "codex")), null);
@@ -1516,4 +1659,1465 @@ test("6061 reads ANSI-bearing native job logs privately and admits only the exac
 		user.mock.restore();
 		syncBuiltinESMExports();
 	}
+});
+
+// Exercise the hook and the production CLI. Substitute only process boundaries:
+// an isolated Orca domain DB, the native CLI and GitHub's HTTP responses.
+function nativeCaller(t, f = setup(t)) {
+	const { facts, sources, dir } = f;
+	const env = process.env;
+	const state = {
+		id: 9001,
+		requests: [],
+		posts: [],
+		attempts: new Map(),
+		jobs: new Map(),
+		status: 202,
+		unexpected: [],
+		definition: { id: 11, name: "Deploy preview", path: workflow },
+	};
+	const original = {
+		platform: Object.getOwnPropertyDescriptor(process, "platform"),
+		home: env.HOME,
+		thread: env.CODEX_THREAD_ID,
+		exists: fs.existsSync,
+		exec: childProcess.execFileSync,
+	};
+	const gh = "/opt/homebrew/bin/gh";
+	const prefix = `repos/${repo}/actions/`;
+	const revoke = () => {
+		facts.dispatch.capability_revoked_at = new Date(facts.now).toISOString();
+		facts.dispatch.status = "stopped";
+		facts.tasks[0].status = "stopped";
+		facts.workers = [];
+		facts.compact = undefined;
+	};
+	const finish = (outcome) => {
+		for (const row of [state.current, state.first])
+			Object.assign(row, { status: "completed", conclusion: outcome });
+	};
+	function dispatchRun(args) {
+		const step = args
+			.find((a) => a.startsWith("inputs[command]="))
+			.split("=")[1];
+		const run = {
+			id: state.id,
+			workflow_id: 11,
+			repository: { full_name: repo },
+			head_repository: { full_name: repo },
+			path: workflow,
+			head_sha: facts.branch.commit.sha,
+			head_branch: "main",
+			event: "workflow_dispatch",
+			display_title: `deploy-preview | p3 | ${step}`,
+			run_attempt: 1,
+			actor: { id: 9 },
+			triggering_actor: { id: 9 },
+			status: "in_progress",
+			conclusion: null,
+			created_at: new Date(facts.now).toISOString(),
+			updated_at: new Date(facts.now).toISOString(),
+		};
+		state.current = run;
+		state.first = structuredClone(run);
+		facts.runs.push(run);
+		state.attempts.set(run.id, state.first);
+		state.jobs.set(run.id, { total_count: 0, jobs: [] });
+		state.onSubmit?.();
+		if (state.noReceipt) throw Error("response lost");
+		return JSON.stringify(state.response ?? { workflow_run_id: run.id });
+	}
+	function read(path) {
+		state.onRead?.(path);
+		if (path === prefix + "workflows/deploy-preview.yml")
+			return state.definition;
+		const attempt =
+			/\/actions\/runs\/(\d+)\/attempts\/1(\/jobs\?per_page=100)?$/.exec(path);
+		if (attempt && state.attempts.has(Number(attempt[1]))) {
+			const id = Number(attempt[1]);
+			return (attempt[2] ? state.jobs : state.attempts).get(id);
+		}
+		if (state.additional?.has(path)) return state.additional.get(path);
+		return sources.github(path);
+	}
+	function execute(program, args, options) {
+		if (
+			program === "git" &&
+			(args.includes("rev-parse") || args.includes("get-url"))
+		)
+			return original.exec(program, args, options);
+		state.requests.push({ program, args });
+		if (program === "/Applications/Orca.app/Contents/Resources/bin/orca") {
+			assert.deepEqual(args.slice(-3), ["--environment", "local", "--json"]);
+			state.onOrca?.(args);
+			return JSON.stringify({
+				ok: true,
+				result: sources.orca(...args.slice(0, -3)),
+			});
+		}
+		if (program === "gh" && state.artifacts) {
+			assert(
+				args[0] === "api" &&
+					!args.includes("POST") &&
+					options.env.HOME === sources.home,
+			);
+			return state.artifacts(args);
+		}
+		if (program === "unzip" && state.artifacts)
+			return original.exec(program, args, options);
+		if (
+			program !== gh ||
+			args[0] !== "api" ||
+			options.env.HOME !== sources.home
+		) {
+			state.unexpected.push({ program, args });
+			throw Error("unexpected external process");
+		}
+		assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
+		assert.deepEqual(args.slice(1, 3), ["--hostname", "github.com"]);
+		const path = args.at(-1);
+		if (args[4] === "GET") {
+			if (path.endsWith("/logs")) return state.log;
+			return JSON.stringify(read(path));
+		}
+		assert.equal(args[4], "POST");
+		state.posts.push(args);
+		if (path === prefix + "workflows/deploy-preview.yml/dispatches")
+			return dispatchRun(args);
+		if (path !== prefix + `runs/${state.id}/cancel`) {
+			state.unexpected.push(args);
+			throw Error("unexpected write");
+		}
+		state.onCancel?.();
+		const stdout = `HTTP/2.0 ${state.status} Synthetic\r\n\r\n{}`;
+		if (state.status !== 202)
+			throw Object.assign(Error("native failure"), {
+				stdout: state.status ? stdout : "",
+			});
+		return stdout;
+	}
+	const mocks = [
+		t.mock.method(childProcess, "execFileSync", execute),
+		t.mock.method(
+			fs,
+			"existsSync",
+			(path) => path === gh || original.exists(path),
+		),
+		t.mock.method(os, "userInfo", () => ({ homedir: sources.home })),
+		t.mock.method(Date, "now", () => facts.now),
+	];
+	env.HOME = sources.home;
+	env.CODEX_THREAD_ID = thread;
+	Object.defineProperty(process, "platform", { value: "darwin" });
+	syncBuiltinESMExports();
+	t.after(() => {
+		Object.defineProperty(process, "platform", original.platform);
+		env.HOME = original.home;
+		if (original.thread === undefined) delete env.CODEX_THREAD_ID;
+		else env.CODEX_THREAD_ID = original.thread;
+		for (const mock of mocks) mock.mock.restore();
+		syncBuiltinESMExports();
+		assert.deepEqual(state.unexpected, []);
+	});
+	const submit = (stem = steps[0]) =>
+		runP3(["submit", stem, ...(stem.startsWith("deploy") ? [bytes] : [])]);
+	const cancel = (id = state.id) => runP3(["cancel", String(id)]);
+	const reconcile = (id = state.id) => runP3(["reconcile", String(id)]);
+	const reserve = async (stem = steps[0]) => {
+		assert.equal(await f.call(command(stem)), null);
+		assert(existsSync(join(dir, stem + ".intent")));
+	};
+	return { ...f, state, revoke, finish, reserve, submit, cancel, reconcile };
+}
+
+test("the native submitter exclusively owns its response and checks the dispatch again at POST", async (t) => {
+	const f = nativeCaller(t);
+	const { state, dir } = f;
+	await assert.rejects(f.submit());
+	await f.reserve();
+	const attempts = await Promise.allSettled([f.submit(), f.submit()]);
+	assert.deepEqual(attempts.map((row) => row.status).sort(), [
+		"fulfilled",
+		"rejected",
+	]);
+	assert.deepEqual(attempts.find((row) => row.status === "fulfilled").value, {
+		id: 9001,
+		submission: "received",
+	});
+	assert.equal(readFileSync(join(dir, steps[0] + ".run"), "utf8"), "9001\n");
+	assert.equal(state.posts.length, 1);
+	assert.deepEqual(state.posts[0], [
+		"api",
+		"--hostname",
+		"github.com",
+		"--method",
+		"POST",
+		"-H",
+		"X-GitHub-Api-Version: 2026-03-10",
+		"-f",
+		"ref=main",
+		"-f",
+		"inputs[slot]=p3",
+		"-f",
+		"inputs[command]=check-input-source",
+		"-f",
+		"inputs[branch]=main",
+		"-f",
+		`inputs[source_sha]=${source}`,
+		`repos/${repo}/actions/workflows/deploy-preview.yml/dispatches`,
+	]);
+	denied(await f.call(`${entry} cancel 9001`));
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(state.posts.length, 1);
+	f.finish("success");
+	f.facts.now += 120_000;
+	await f.reserve(steps[1]);
+	f.revoke();
+	await assert.rejects(f.submit(steps[1]));
+	assert.equal(state.posts.length, 1);
+});
+
+for (const change of [
+	"revoked",
+	"expired",
+	"task expired",
+	"wrong main",
+	"wrong thread",
+	"actor changed",
+	"lost Orca",
+	"lost GitHub",
+	"expired at POST",
+	"permit changed at POST",
+	"revoked at POST",
+	"interrupted",
+]) {
+	test(`no submit after PreToolUse when ${change}`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		const { facts, state, dir } = f;
+		if (change === "revoked") f.revoke();
+		if (change === "expired") facts.now += 86_400_000;
+		if (change === "task expired")
+			facts.dispatch.expires_at = new Date(facts.now).toISOString();
+		if (change === "wrong main") facts.branch.commit.sha = reviewed;
+		if (change === "wrong thread") process.env.CODEX_THREAD_ID = turn;
+		if (change === "actor changed")
+			state.additional = new Map([["user", { id: 10 }]]);
+		if (change === "lost Orca")
+			state.onOrca = () => {
+				throw Error("unavailable");
+			};
+		if (change === "lost GitHub")
+			state.onRead = () => {
+				throw Error("unavailable");
+			};
+		const ticket = join(dir, `submit.${steps[0]}`);
+		if (change === "expired at POST")
+			state.onOrca = () => {
+				if (existsSync(ticket)) facts.now = cutoff;
+			};
+		if (change === "permit changed at POST")
+			state.onRead = () => {
+				if (existsSync(ticket)) facts.check.conclusion = "failure";
+			};
+		if (change === "revoked at POST")
+			state.onOrca = () => {
+				if (existsSync(ticket)) f.revoke();
+			};
+		if (change === "interrupted") writeFileSync(ticket, "");
+		await assert.rejects(f.submit());
+		assert.equal(state.posts.length, 0);
+		assert(!existsSync(join(dir, steps[0] + ".run")));
+		denied(await f.call(command(steps[0])));
+	});
+}
+
+test("withdrawal during dispatch automatically cancels just the native number and 202 still requires reconciliation", async (t) => {
+	const f = nativeCaller(t);
+	const { state } = f;
+	await f.reserve();
+	state.onSubmit = f.revoke;
+	const accepted = await f.submit();
+	assert.equal(accepted.cancellation, "accepted");
+	assert.equal(accepted.terminal, false);
+	assert.deepEqual(state.posts[1], [
+		"api",
+		"--hostname",
+		"github.com",
+		"--method",
+		"POST",
+		"-H",
+		"X-GitHub-Api-Version: 2026-03-10",
+		"--include",
+		`repos/${repo}/actions/runs/9001/cancel`,
+	]);
+	assert.equal(state.posts.length, 2);
+	f.finish("cancelled");
+	const result = await f.reconcile();
+	assert.equal(result.original, "cancelled");
+	assert.equal(result.terminal, true);
+	assert.equal(result.billing, "unknown");
+	assert.equal(result.helm, "unknown");
+	assert.equal(state.posts.length, 2);
+	denied(await f.call(command(steps[1])));
+});
+
+for (const status of [202, 409, 403, 0]) {
+	test(`cancel HTTP ${status || "lost"} is single-use under races, then only reads the original attempt`, async (t) => {
+		const f = nativeCaller(t);
+		const { state } = f;
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		f.facts.now = cutoff + 86400000;
+		state.status = status;
+		assert.equal(await f.call(`${entry} cancel 9001`), null);
+		const both = await Promise.all([f.cancel(), f.cancel()]);
+		const outcome = {
+			202: "accepted",
+			409: "conflict",
+			403: "refused",
+			0: "unknown",
+		}[status];
+		assert(both.every((row) => row.cancellation === outcome && !row.terminal));
+		f.finish(status === 202 ? "cancelled" : "success");
+		const result = await f.cancel();
+		assert(result.terminal);
+		assert.equal(result.original, state.first.conclusion);
+		assert.equal(result.cancellation, outcome);
+		assert.equal(state.posts.length, 2);
+	});
+}
+
+function asIssuer(f) {
+	const place = f.facts.issuer;
+	const env = process.env;
+	const switchTo = (id, native) => {
+		f.facts.actor = id;
+		env.CODEX_THREAD_ID = native;
+	};
+	switchTo(creator, issuerThread);
+	const hook = (text, extra = {}) =>
+		handle(
+			{ ...payload(text), session_id: issuerThread, ...extra },
+			{
+				dir: join(f.sources.home, "isolated"),
+				queued: [],
+			},
+		);
+	return { place, hook, switchTo };
+}
+
+async function stoppedWorker(t) {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	const [formerWorker] = f.facts.workers;
+	f.revoke();
+	f.facts.places = [];
+	return { ...f, formerWorker, ...asIssuer(f) };
+}
+
+test("the original active roles use independent compact and full views at the real hook and CLI", async (t) => {
+	const f = nativeCaller(t);
+	const { state, facts } = f;
+	const views = () =>
+		state.requests
+			.filter(({ args }) => args[1] === "worker-show")
+			.map(({ args }) => (args.includes("--full") ? "full" : "compact"));
+	const hook = (text) =>
+		handle(payload(text), {
+			dir: join(f.sources.home, "isolated"),
+			queued: [],
+		});
+	assert.equal(await hook(command(steps[0])), null);
+	assert.deepEqual(new Set(views()), new Set(["compact"]));
+	assert.deepEqual(await f.submit(), { id: 9001, submission: "received" });
+	assert.equal(views().at(-1), "full");
+	assert.equal(await hook(`${entry} reconcile 9001`), null);
+	denied(await hook(`${entry} cancel 9001`));
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	facts.tasks[0].status = "stopped";
+	await assert.rejects(f.reconcile());
+	facts.tasks[0].status = "dispatched";
+	const issuer = asIssuer(f);
+	assert.equal(await issuer.hook(`${entry} reconcile 9001`), null);
+	denied(await issuer.hook(`${entry} cancel 9001`));
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	await assert.rejects(f.cancel());
+	assert.equal(state.posts.length, 1);
+	assert(!Object.hasOwn(facts.compact, "host"));
+	assert(!Object.hasOwn(facts.compact, "outcome"));
+	assert(!Object.hasOwn(facts.full, "host"));
+});
+
+test("pathless issuer reaches the registered guard for the stopped worker's original number only", async (t) => {
+	const f = await stoppedWorker(t);
+	denied(await f.hook(command(steps[1])));
+	denied(await f.hook(`${entry} cancel 9001`, { session_id: thread }));
+	denied(await f.hook(`${entry} cancel 9002`));
+	assert.equal(await f.hook(`${entry} cancel 9001`), null);
+	assert.equal(await f.hook(`${entry} reconcile 9001`), null);
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("pathless issuer cancels once and independently reconciles after the worker has stopped", async (t) => {
+	const f = await stoppedWorker(t);
+	const start = f.state.requests.length;
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(f.state.posts.length, 1);
+	const first = await f.cancel();
+	assert.equal(first.cancellation, "accepted");
+	assert.equal(first.terminal, false);
+	assert.equal(
+		f.state.posts[1].at(-1),
+		`repos/${repo}/actions/runs/9001/cancel`,
+	);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	f.finish("cancelled");
+	const result = await f.reconcile();
+	assert.equal(result.original, "cancelled");
+	assert.equal(result.terminal, true);
+	assert.equal(result.billing, "unknown");
+	assert.equal(f.state.posts.length, 2);
+	const reads = f.state.requests.slice(start).map(({ args }) => args);
+	assert(!reads.some((args) => args[1] === "worker-list"));
+	assert(
+		!reads.some((args) => args[1] === "task-list" && args.includes("--status")),
+	);
+	const details = reads.filter((args) => args[1] === "worker-show");
+	assert(details.length > 1);
+	for (const args of details)
+		assert.deepEqual(args.slice(2, -3), ["--dispatch", dispatch.id, "--full"]);
+	denied(await f.hook(command(steps[1])));
+	await assert.rejects(f.submit(steps[1]));
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("the stopped assignment requires its own full local projection, dispatch and unique task", async (t) => {
+	const f = await stoppedWorker(t);
+	const { facts, state } = f;
+	const { full } = facts;
+	const { projection, dispatch: record } = full;
+	const [task] = facts.tasks;
+	const reject = async () => {
+		await assert.rejects(f.reconcile());
+		await assert.rejects(f.cancel());
+		assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	};
+	for (const [row, key, value] of [
+		[facts, "full", undefined],
+		[full, "projection", undefined],
+		[full, "dispatch", undefined],
+		[full, "host", "remote"],
+		[projection, "host", undefined],
+		[projection.host, "id", undefined],
+		[projection.host, "kind", undefined],
+		[projection.host, "kind", "remote"],
+		[projection, "runId", "run_bbbb"],
+		[projection, "workspace", undefined],
+		[projection.workspace, "id", "repo::/different"],
+		[projection.workspace, "id", `other::${process.cwd()}`],
+		[record, "runId", "run_bbbb"],
+		[record, "taskId", "task_bbbb"],
+		[record, "id", "ctx_bbbb"],
+		[record, "assigneeHandle", undefined],
+		[record, "hostScope", undefined],
+		[record.hostScope, "kind", "remote"],
+		[record.hostScope, "hostId", "remote"],
+		[record, "status", "dispatched"],
+		[record, "assigneeOrcaSessionId", turn],
+		[record, "creatorOrcaSessionId", turn],
+		[facts.dispatch, "host_scope", undefined],
+		[facts.dispatch, "host_scope", '{"kind":"remote","hostId":"local"}'],
+		[facts.dispatch, "capability_revoked_at", undefined],
+		[facts, "taskCursor", "more"],
+		[facts, "taskTruncated", true],
+		[task, "status", "dispatched"],
+		[task, "status", undefined],
+		[task, "runId", "run_bbbb"],
+		[task, "dispatchId", "ctx_bbbb"],
+	]) {
+		const saved = Object.getOwnPropertyDescriptor(row, key);
+		if (value === undefined) delete row[key];
+		else row[key] = value;
+		await reject();
+		if (saved) Object.defineProperty(row, key, saved);
+		else delete row[key];
+	}
+	// Neither a surviving list row nor the former top-level shape may fill
+	// in a missing projection. A stop alone is not positive withdrawal.
+	facts.full = {
+		runId: dispatch.run_id,
+		taskId: dispatch.task_id,
+		dispatchId: dispatch.id,
+		workspace,
+		terminal,
+		host: "local",
+	};
+	facts.workers = [f.formerWorker];
+	await reject();
+	facts.full = full;
+	facts.workers = [];
+	facts.dispatch.capability_revoked_at = null;
+	denied(await f.hook(`${entry} cancel 9001`));
+	await assert.rejects(f.cancel());
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(state.posts.length, 1);
+});
+
+test("both local native records must still exist even when the worker is the caller", async (t) => {
+	const f = nativeCaller(t);
+	const { db } = f;
+	const read = db.prepare(
+		"SELECT * FROM agent_session_records WHERE session_id=?",
+	);
+	const restore = db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)");
+	const remove = db.prepare(
+		"DELETE FROM agent_session_records WHERE session_id=?",
+	);
+	const changeHost = db.prepare(
+		"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.executionHostId',?) WHERE session_id=?",
+	);
+	const reject = async () => {
+		denied(await f.call(`${entry} cancel 9001`));
+		await assert.rejects(f.cancel());
+		await assert.rejects(f.reconcile());
+	};
+	for (const id of [creator, chat]) {
+		changeHost.run("remote", id);
+		denied(await f.call(command(steps[0])));
+		changeHost.run("local", id);
+	}
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	for (const id of [creator, chat]) {
+		const row = read.get(id);
+		remove.run(id);
+		await reject();
+		restore.run(id, row.adopted_native_id, row.record_json);
+		for (const host of [null, "remote"]) {
+			changeHost.run(host, id);
+			await reject();
+		}
+		changeHost.run("local", id);
+	}
+	assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("the issuer cannot reserve, use the worker's reservation or cancel before withdrawal", async (t) => {
+	const f = nativeCaller(t);
+	const { hook, switchTo } = asIssuer(f);
+	denied(await hook(command(steps[0])));
+	assert(!existsSync(f.dir));
+	switchTo(chat, thread);
+	await f.reserve();
+	switchTo(creator, issuerThread);
+	await assert.rejects(f.submit());
+	assert(!existsSync(join(f.dir, "submit." + steps[0])));
+	assert.equal(f.state.posts.length, 0);
+	switchTo(chat, thread);
+	assert.equal((await f.submit()).id, 9001);
+	switchTo(creator, issuerThread);
+	denied(await hook(`${entry} cancel 9001`));
+	await assert.rejects(f.cancel());
+	assert.equal(f.state.posts.length, 1);
+	switchTo(chat, thread);
+	f.revoke();
+	assert.equal(await f.call(`${entry} cancel 9001`), null);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	switchTo(creator, issuerThread);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("pathless issuer needs both independent unique native bindings and the exact task and dispatch", async (t) => {
+	const f = await stoppedWorker(t);
+	const { facts, place, db } = f;
+	const rejectBoth = async () => {
+		await assert.rejects(f.cancel());
+		await assert.rejects(f.reconcile());
+		assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	};
+	for (const [obj, key, value] of [
+		[facts, "actor", turn],
+		[facts, "callerLive", false],
+		[place, "state", "idle"],
+		[place, "worktreeId", workspace],
+		[place, "paneKey", `structured-agent-session-${chat}:pane`],
+		[place, "agent", "other"],
+		[place, "hostId", "remote"],
+		[facts.full.projection.workspace, "id", place.worktreeId],
+		[facts.full.projection, "dispatchId", "ctx_4444"],
+		[facts.full.projection, "taskId", "task_4444"],
+		[facts.full.dispatch, "assigneeHandle", "structworker_4444"],
+		[facts.full.projection.host, "id", "remote"],
+		[facts.dispatch, "creator_orca_session_id", turn],
+		[facts.dispatch, "assignee_orca_session_id", turn],
+		[facts.dispatch, "follow_up_of_dispatch_id", "ctx_123"],
+		[facts, "tasks", []],
+		[facts, "tasks", [...facts.tasks, ...facts.tasks]],
+	]) {
+		const original = obj[key];
+		obj[key] = value;
+		await rejectBoth();
+		obj[key] = original;
+	}
+	for (const [id, native] of [
+		[creator, issuerThread],
+		[chat, thread],
+	]) {
+		db.prepare(
+			"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records WHERE session_id=?",
+		).run(turn, id);
+		denied(await f.hook(`${entry} cancel 9001`));
+		await rejectBoth();
+		db.prepare("DELETE FROM agent_session_records WHERE session_id=?").run(
+			turn,
+		);
+		const replace = db.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		);
+		replace.run(turn, id);
+		await rejectBoth();
+		replace.run(native, id);
+	}
+	const move = db.prepare(
+		"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId',?) WHERE session_id=?",
+	);
+	for (const other of ["", "repo::/different"]) {
+		place.worktreeId = other;
+		move.run(other, creator);
+		await rejectBoth();
+	}
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("the original worker's checkout is mandatory even for byte-identical copies and a pathless issuer", async (t) => {
+	const f = await stoppedWorker(t);
+	const copy = join(f.sources.home, "copy");
+	const scripts = "scripts/dev-agents";
+	mkdirSync(join(copy, scripts), { recursive: true });
+	for (const name of ["p3-release.mjs", "p3-caller.mjs", "p3-cancel.mjs"])
+		writeFileSync(join(copy, scripts, name), readFileSync(join(scripts, name)));
+	const text = `${entry} cancel 9001`;
+	denied(await f.hook(text, { cwd: join(process.cwd(), "tests") }));
+	const callback = { ...payload(text), cwd: copy, session_id: issuerThread };
+	assert.match(
+		await evaluate(callback, { p3Root: copy, p3Sources: f.sources }),
+		/releaser/,
+	);
+	const cwd = t.mock.method(process, "cwd", () => copy);
+	await assert.rejects(f.cancel());
+	await assert.rejects(f.reconcile());
+	cwd.mock.restore();
+	await assert.rejects(f.cancel(9002));
+	await assert.rejects(f.reconcile(9002));
+	assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	assert.equal(f.state.posts.length, 1);
+});
+
+for (const [role, id, native] of [
+	["issuer", creator, issuerThread],
+	["worker", chat, thread],
+	["issuer workspace", creator, null],
+]) {
+	test(`pathless issuer loses cancellation if the ${role} binding changes during the run lookup`, async (t) => {
+		const f = await stoppedWorker(t);
+		const original = f.place.worktreeId;
+		const replace = (value) => {
+			if (native)
+				f.db
+					.prepare(
+						"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+					)
+					.run(value, id);
+			else {
+				f.place.worktreeId = value;
+				f.db
+					.prepare(
+						"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId',?) WHERE session_id=?",
+					)
+					.run(value, id);
+			}
+		};
+		f.state.onRead = (path) => {
+			if (path.endsWith("/runs/9001")) replace(native ? turn : "folder:moved");
+		};
+		await assert.rejects(f.cancel());
+		assert.equal(f.state.posts.length, 1);
+		f.state.onRead = undefined;
+		replace(native ?? original);
+		assert.equal((await f.cancel()).cancellation, "unknown");
+		assert.equal((await f.reconcile()).current.status, "in_progress");
+		assert.equal(f.state.posts.length, 1);
+	});
+}
+
+for (const change of [
+	"lost full view",
+	"foreign projection",
+	"task conflict",
+	"issuer rebind",
+	"changed root",
+]) {
+	test(`a last-read ${change} leaves the cancellation claim read-only`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		const { facts, state } = f;
+		const setIssuer = f.db.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		);
+		let moved;
+		state.onRead = (path) => {
+			if (!path.endsWith("/runs/9001")) return;
+			if (change === "lost full view")
+				state.onOrca = (args) => {
+					if (args.includes("--full")) throw Error("offline");
+				};
+			if (change === "foreign projection")
+				facts.full.projection.host.kind = "remote";
+			if (change === "task conflict") facts.tasks[0].status = "dispatched";
+			if (change === "issuer rebind") setIssuer.run(turn, creator);
+			if (change === "changed root")
+				moved = t.mock.method(process, "cwd", () => f.sources.home);
+		};
+		await assert.rejects(f.cancel());
+		assert(existsSync(join(f.dir, "cancel.9001.intent")));
+		assert(!existsSync(join(f.dir, "cancel.9001.result")));
+		state.onRead = state.onOrca = undefined;
+		facts.full.projection.host.kind = "local";
+		facts.tasks[0].status = "stopped";
+		setIssuer.run(issuerThread, creator);
+		moved?.mock.restore();
+		assert.equal((await f.cancel()).cancellation, "unknown");
+		assert.equal((await f.reconcile()).current.status, "in_progress");
+		assert.equal(state.posts.length, 1);
+	});
+}
+
+test("a standalone reconciliation cannot write a readback after losing the original full view", async (t) => {
+	const f = await stoppedWorker(t);
+	const { full } = f.facts;
+	f.state.onRead = (path) => {
+		if (path.endsWith("/attempts/1")) f.facts.full = undefined;
+	};
+	await assert.rejects(f.reconcile());
+	assert(!fs.readdirSync(f.dir).some((file) => file.startsWith("readback.")));
+	f.state.onRead = undefined;
+	f.facts.full = full;
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("a removed permit is checked at protected main but cancellation retains the original reviewed head", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	const original = f.sources.github;
+	f.facts.branch.commit.sha = blob;
+	const prefix = `repos/${repo}/`;
+	f.sources.github = (path) => {
+		if (path === prefix + `commits?sha=${blob}&path=${permit}&per_page=2`)
+			return [{ sha: blob }, { sha: merge }];
+		if (path === prefix + `commits/${blob}`)
+			return { sha: blob, files: [{ filename: permit, status: "removed" }] };
+		if (
+			path === prefix + `commits?sha=${merge}&path=${permit}&per_page=2` ||
+			path === prefix + `contents/${permit}?ref=${merge}`
+		)
+			return original(path.replace(merge, blob));
+		return original(path);
+	};
+	assert.equal(await f.call(`${entry} cancel 9001`), null);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	denied(await f.call(command(steps[1])));
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("neither an intent nor a lost or fabricated number can be used to claim a run or dispatch again", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	f.state.noReceipt = true;
+	assert.deepEqual(await f.submit(), {
+		stem: steps[0],
+		submission: "unconfirmed",
+	});
+	f.revoke();
+	assert.equal((await f.reconcile(steps[0])).submission, "unconfirmed");
+	assert(!existsSync(join(f.dir, steps[0] + ".run")));
+	await assert.rejects(f.cancel());
+	writeFileSync(join(f.dir, steps[0] + ".run"), "9001\n");
+	await assert.rejects(f.cancel());
+	await assert.rejects(f.submit());
+	denied(await f.call(command(steps[1])));
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("cancel and reconciliation accept only the original task, intent and unique response, even after stop", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	for (const text of [
+		"cancel 01",
+		"cancel 9001/attempts/1",
+		"cancel 9001 --force",
+		"cancel 9001 && true",
+		"cancel deploy",
+		"reconcile ../deploy",
+		"submit deploy",
+		"cancel 9002",
+		"cancel 9001 > result",
+		"rerun 9001",
+	]) {
+		denied(await f.call(`${entry} ${text}`));
+	}
+	for (const extra of [
+		{ agent_type: "releaser" },
+		{ agent_type: "reviewer" },
+		{ tool_target_is_remote: true },
+		{ session_id: turn },
+	])
+		denied(await f.call(`${entry} cancel 9001`, extra));
+	for (const [obj, key, value] of [
+		[f.facts, "actor", turn],
+		[f.facts, "callerLive", false],
+		[f.facts.dispatch, "creator_orca_session_id", turn],
+		[f.facts.dispatch, "id", "ctx_aca"],
+		[f.facts.dispatch, "retry_of_dispatch_id", "ctx_123"],
+		[f.facts.dispatch, "follow_up_of_dispatch_id", "ctx_123"],
+		[f.facts.full.projection.workspace, "id", "other"],
+		[f.facts, "tasks", []],
+		[f.facts, "tasks", [...f.facts.tasks, ...f.facts.tasks]],
+		[f.facts.approval, "bindingSha256", digest],
+		[f.facts.files[0], "status", "modified"],
+	]) {
+		const original = obj[key];
+		obj[key] = value;
+		await assert.rejects(f.cancel());
+		obj[key] = original;
+	}
+	for (const name of [
+		steps[0] + ".intent",
+		steps[0] + ".run",
+		"submit." + steps[0],
+		"response." + steps[0],
+	]) {
+		const file = join(f.dir, name);
+		const original = readFileSync(file);
+		writeFileSync(file, name.endsWith(".run") ? "9002\n" : "{}");
+		await assert.rejects(f.cancel());
+		writeFileSync(file, original);
+	}
+	const other = join(f.dir, "deploy.run");
+	writeFileSync(other, "9001\n");
+	await assert.rejects(f.cancel());
+	rmSync(other);
+	symlinkSync(steps[0] + ".run", other);
+	await assert.rejects(f.cancel());
+	assert.equal(f.state.posts.length, 1);
+});
+
+for (const [field, value] of [
+	["run_attempt", 2],
+	["head_sha", reviewed],
+	["actor", { id: 10 }],
+	["triggering_actor", { id: 10 }],
+	["workflow_id", 10],
+	["repository", { full_name: "other/project" }],
+	["head_repository", { full_name: "other/project" }],
+	["path", ".github/workflows/prepare-preview-images.yml"],
+	["event", "workflow_run"],
+	["display_title", "deploy-preview | p2 | check-input-source"],
+	["display_title", "deploy-preview | p3 | deploy"],
+	["head_branch", "dev"],
+	["id", 9002],
+	["created_at", "2020-01-01T00:00:00Z"],
+]) {
+	test(`mismatched current ${field}=${JSON.stringify(value)} can never trigger cancellation`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		const { current } = f.state;
+		const old = current[field];
+		current[field] = value;
+		const outcome = await f.cancel();
+		assert.equal(outcome.terminal, false);
+		assert.equal(outcome.original, "in_progress");
+		current[field] = old;
+		await f.cancel();
+		assert.equal(f.state.posts.length, 1);
+	});
+}
+
+test("the attempt can advance after the run-id-only POST, but original jobs and terminal status stay separate", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	const { state } = f;
+	state.onCancel = () => {
+		f.finish("cancelled");
+		Object.assign(state.current, { run_attempt: 2, conclusion: "success" });
+		state.jobs.set(9001, {
+			total_count: 1,
+			jobs: [
+				{
+					id: 123,
+					run_id: 9001,
+					run_attempt: 1,
+					head_sha: merge,
+					name: "write / publish_inputs",
+					status: "completed",
+					conclusion: "cancelled",
+					steps: [
+						{
+							name: "Check the p3 private main reference",
+							status: "completed",
+							conclusion: "success",
+						},
+					],
+				},
+			],
+		});
+		state.log = "PREVIEW_INPUT_SOURCE_CHECK_OK slot=p3 run=9001 attempt=1\n";
+	};
+	const result = await f.cancel();
+	assert.equal(result.cancellation, "accepted");
+	assert.equal(result.terminal, false);
+	assert.deepEqual(result.current, { attempt: 2, status: "success" });
+	assert.equal(result.original, "cancelled");
+	assert.equal(result.jobs[0].steps[0].status, "success");
+	assert.equal(result.sourceCheck, "passed");
+	assert(
+		!state.requests.some((r) => r.args.at(-1)?.includes("/attempts/2/jobs")),
+	);
+	state.jobs.get(9001).jobs[0].run_attempt = 2;
+	assert.equal((await f.cancel()).jobs, "unknown");
+	assert.equal(state.posts.length, 2);
+});
+
+for (const variant of [
+	"interrupted",
+	"ended",
+	"lost attempt",
+	"wrong original",
+	"lost jobs",
+	"lost status",
+]) {
+	test(`only reconcile on ${variant} without a second cancellation`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		const { state, dir } = f;
+		if (variant === "interrupted")
+			writeFileSync(join(dir, "cancel.9001.intent"), "");
+		if (variant === "ended") f.finish("success");
+		if (variant === "wrong original") state.first.run_attempt = 2;
+		if (variant === "lost attempt")
+			state.onRead = (path) => {
+				if (path.endsWith("/attempts/1")) throw Error("lost");
+			};
+		if (variant === "lost jobs")
+			state.onRead = (path) => {
+				if (path.endsWith("jobs?per_page=100")) throw Error("lost");
+			};
+		if (variant === "lost status")
+			state.onCancel = () => {
+				state.onRead = (path) => {
+					if (path.endsWith("/runs/9001")) throw Error("lost");
+				};
+			};
+		const result = await f.cancel();
+		if (variant === "ended") assert(result.terminal);
+		else assert(!result.terminal);
+		if (variant === "lost jobs") assert.equal(result.jobs, "unknown");
+		if (variant === "lost status") assert.equal(result.current, "unknown");
+		state.onRead = undefined;
+		state.first.run_attempt = 1;
+		await f.cancel();
+		assert.equal(
+			state.posts.length,
+			["lost jobs", "lost status"].includes(variant) ? 2 : 1,
+		);
+	});
+}
+
+function selectedParent() {
+	return {
+		slot: "p3",
+		previewSlot: "p3",
+		p3Stage: "install",
+		previousRun: 50,
+		parentRunId: 51,
+		parentAttempt: 1,
+		branchSha256: createHash("sha256").update("main").digest("hex"),
+		browserDeclarationSha256: digest,
+		branchTipSha: merge,
+		registry: "c".repeat(64),
+		mainSha: merge,
+		sourceSha: source,
+		prepareRunId: 71,
+		prepareAttempt: 1,
+		prepareOrigin: "dispatched",
+		prepareHeadSha: merge,
+	};
+}
+
+test("readVerified is bound to the original install and selection, old receipts never imply attempt 1", () => {
+	const owner = {
+		id: 51,
+		source,
+		browserDeclarationSha256: digest,
+		intent: { step: "deploy", namespaceRun: 50, head: merge },
+	};
+	const parent = selectedParent();
+	const artifact = {
+		id: 111,
+		digest: "sha256:" + digest,
+		run: { id: 51, head_sha: merge },
+	};
+	const reader = {
+		readVerified(...args) {
+			assert.deepEqual(args, [
+				51,
+				"preview-parent-source-1",
+				"preview-parent-source.json",
+			]);
+			return { ...artifact, text: JSON.stringify(parent) };
+		},
+	};
+	const read = () => p3Selection(reader, owner);
+	assert.equal(read().origin, "dispatched");
+	for (const [row, key, value] of [
+		[artifact.run, "head_sha", reviewed],
+		[artifact.run, "id", 52],
+		[artifact, "digest", "bad"],
+		[parent, "parentRunId", 52],
+		[parent, "parentAttempt", 2],
+		[parent, "slot", "p1"],
+		[parent, "previewSlot", "p2"],
+		[parent, "p3Stage", "ordinary"],
+		[parent, "previousRun", 49],
+		[parent, "branchSha256", digest],
+		[parent, "mainSha", reviewed],
+		[parent, "sourceSha", reviewed],
+		[parent, "browserDeclarationSha256", "d".repeat(64)],
+		[parent, "registry", "unknown"],
+		[parent, "prepareHeadSha", undefined],
+		[parent, "prepareOrigin", undefined],
+		[parent, "prepareAttempt", undefined],
+		[parent, "prepareHeadSha", merge.toUpperCase()],
+		[parent, "prepareAttempt", 2],
+		[parent, "prepareRunId", 51],
+		[parent, "prepareAttempt", 0],
+		[parent, "prepareOrigin", "new"],
+		[parent, "prepareRunId", 0],
+	]) {
+		const old = row[key];
+		row[key] = value;
+		assert.throws(read, key);
+		row[key] = old;
+	}
+	parent.prepareOrigin = "reused";
+	parent.prepareAttempt = 4;
+	assert.equal(read().attempt, 4);
+	for (const key of ["prepareAttempt", "prepareOrigin", "prepareHeadSha"])
+		delete parent[key];
+	assert.equal(read().origin, "unknown");
+	assert.equal(read().attempt, undefined);
+	assert.equal(
+		p3Selection({ readVerified: () => undefined }, owner),
+		undefined,
+	);
+});
+
+// Use real ZIP bytes, the production artifact reader and Prepare plan, with
+// only the external API boundary replaced by the isolated fixture.
+async function installFixture(t) {
+	const x = p3Release(t);
+	const now = t.mock.method(Date, "now", () => start);
+	try {
+		await x.select();
+	} finally {
+		now.mock.restore();
+	}
+	const parent = JSON.parse(readFileSync(x.parentFile));
+	assert.equal(x.dispatches.length, 1);
+	const selection = {
+		...parent,
+		prepareAttempt: 1,
+		prepareHeadSha: x.prepare.head_sha,
+		prepareOrigin: "dispatched",
+	};
+	assert.deepEqual(selection, selectedParent());
+	const [artifact] = x.artifacts({ id: 51 }, [
+		["preview-parent-source-1", "preview-parent-source.json", selection],
+	]);
+	const archives = new Map();
+	for (const entry of [artifact, ...x.prepareArtifacts, ...x.mirrorArtifacts]) {
+		const { file, value } = x.files.get(entry.id);
+		writeFileSync(join(x.env.RUNNER_TEMP, file), JSON.stringify(value));
+		const zip = childProcess.execFileSync("zip", ["-q", "-", file], {
+			cwd: x.env.RUNNER_TEMP,
+		});
+		entry.size_in_bytes = zip.length;
+		entry.digest = "sha256:" + createHash("sha256").update(zip).digest("hex");
+		archives.set(entry.id, zip);
+	}
+	const f = nativeCaller(t);
+	const { state } = f;
+	state.id = 51;
+	state.additional = new Map();
+	for (const [path, value] of x.replies) {
+		if (
+			path.startsWith("actions/workflows/") ||
+			/^actions\/runs\/(71|81)\b/.test(path)
+		)
+			state.additional.set(
+				`repos/${repo}/${path}`,
+				Array.isArray(value) ? value[0] : value,
+			);
+	}
+	state.artifacts = (args) => {
+		const path = args.at(-1).slice(repo.length + 7);
+		const zip = /^actions\/artifacts\/(\d+)\/zip$/.exec(path);
+		if (zip) return archives.get(Number(zip[1]));
+		const named =
+			/^actions\/runs\/(\d+)\/artifacts\?name=(.+)&per_page=2$/.exec(path);
+		let result;
+		if (named) {
+			const entries = x.replies.get(
+				`actions/runs/${named[1]}/artifacts?per_page=100`,
+			)[0].artifacts;
+			const artifacts = entries.filter((item) => item.name === named[2]);
+			result = { artifacts, total_count: artifacts.length };
+		} else if (path.startsWith("actions/workflows/62/runs?")) {
+			result = [{ workflow_runs: x.mirrors, total_count: x.mirrors.length }];
+		} else result = x.actions.api(path, args.includes("--paginate"));
+		return Buffer.from(JSON.stringify(result));
+	};
+	await f.reserve();
+	f.complete(steps[0], 49);
+	await f.reserve(steps[1]);
+	f.complete(steps[1], 50);
+	await f.reserve("deploy");
+	assert.deepEqual(await f.submit("deploy"), {
+		id: 51,
+		submission: "received",
+	});
+	assert(state.posts[0].includes(`inputs[browser_declaration]=${bytes}`));
+	f.revoke();
+	f.finish("cancelled");
+	return { f, x, artifact, archives };
+}
+
+test("the original install reads its verified parent, twelve Prepare items and automatic Mirror separately", async (t) => {
+	const { f, x, artifact, archives } = await installFixture(t);
+	const { state } = f;
+	const jobs = [
+		["prepare", "Freeze parent source", "success"],
+		["write / publish_inputs", "Publish selected preview inputs", "success"],
+		["write / ensure_images", "Ensure admitted preview images", "success"],
+		["write / apply", "Apply preview command", "cancelled"],
+	].map(([name, operation, conclusion], index) => ({
+		id: 800 + index,
+		name,
+		head_sha: merge,
+		run_id: 51,
+		run_attempt: 1,
+		status: "completed",
+		conclusion,
+		steps: [{ name: operation, status: "completed", conclusion }],
+	}));
+	state.jobs.set(51, { total_count: jobs.length, jobs });
+	state.log = JSON.stringify({
+		slot: "p3",
+		command: "deploy",
+		passed: false,
+		executor: { dispatchSha: merge, sha: merge, relation: "dispatch" },
+		sourceSha: source,
+		revision: 2,
+		p3: {
+			stage: "install",
+			previousRun: 50,
+			run: 51,
+			attempt: 1,
+			configuration: digest,
+		},
+	});
+	const result = await f.cancel();
+	assert.equal(result.terminal, true);
+	assert.equal(result.cancellation, "not-sent");
+	assert.equal(result.jobs.length, 4);
+	assert.equal(result.jobs[3].steps[0].status, "cancelled");
+	assert.deepEqual(result.writerReported, {
+		revision: 2,
+		passed: false,
+		stage: "install",
+	});
+	assert.equal(result.helm, "unknown");
+	assert.equal(result.model, "unknown");
+	assert.equal(result.prepare.origin, "dispatched");
+	assert.equal(result.prepare.id, 71);
+	assert.equal(result.prepare.plan, "verified");
+	assert.equal(result.prepare.jobs.length, 12);
+	assert.equal(result.prepare.images.length, 10);
+	assert(result.prepare.images.every((row) => row.status === "published"));
+	assert.equal(result.mirror.id, 81);
+	assert.equal(result.mirror.images.length, 10);
+	assert.equal(
+		result.mirror.images.filter((row) => row.status === "copied").length,
+		5,
+	);
+	assert.equal(
+		result.mirror.images.filter((row) => row.status === "present").length,
+		5,
+	);
+	state.log = state.log.replace('"previousRun":50', '"previousRun":49');
+	x.mirrorJob.name = "mirror preview 71 attempt 2";
+	const changed = await f.reconcile();
+	assert.equal(changed.writerReported, undefined);
+	assert.equal(changed.mirror, "unknown");
+	x.mirrorJob.name = "mirror preview 71 attempt 1";
+	const target = x.prepareArtifacts.find(
+		(entry) => entry.name === "preview-registry-target-1",
+	);
+	target.digest = "sha256:" + "f".repeat(64);
+	const noPlan = await f.reconcile();
+	assert.equal(noPlan.prepare.plan, "unknown");
+	assert.equal(noPlan.mirror.images, "unknown");
+	x.prepare.status = "in_progress";
+	x.prepare.conclusion = null;
+	const running = await f.reconcile();
+	assert.equal(running.prepare.status, "in_progress");
+	assert.equal(running.mirror, "unknown");
+	x.prepare.run_attempt = 2;
+	assert.equal((await f.reconcile()).prepare, "unknown");
+	x.prepare.run_attempt = 1;
+	archives.set(artifact.id, Buffer.from("not the original archive"));
+	assert.equal((await f.reconcile()).prepare, "unknown");
+	assert.equal(state.posts.length, 1);
+});
+
+test("the registered hook and production caller bind a recovery response, not the preceding id in the stem", async (t) => {
+	const f = nativeCaller(t, failedCheck(t));
+	const { state, dir } = f;
+	state.id = recoveredRun;
+	const hook = (text) =>
+		handle(payload(text), {
+			dir: join(f.sources.home, "isolated"),
+			queued: [],
+		});
+	assert.equal(await hook(resume), null);
+	assert.deepEqual(await f.submit(recovery), {
+		id: recoveredRun,
+		submission: "received",
+	});
+	assert.equal(
+		readFileSync(join(dir, recovery + ".run"), "utf8"),
+		`${recoveredRun}\n`,
+	);
+	f.revoke();
+	denied(await hook(`${entry} cancel ${failedRun}`));
+	await assert.rejects(f.cancel(failedRun));
+	assert.equal(await hook(`${entry} cancel ${recoveredRun}`), null);
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	assert.equal(
+		state.posts[1].at(-1),
+		`repos/${repo}/actions/runs/${recoveredRun}/cancel`,
+	);
+	assert.equal(
+		readFileSync(join(dir, "check-input-source.intent"), "utf8"),
+		f.original,
+	);
+	assert.equal(state.posts.length, 2);
+});
+
+test("the three historical pairs retain their own attempts, heads and old permit without authorizing the next window", async (t) => {
+	const f = failedCheck(t);
+	const { facts, dir } = f;
+	const head = "61dfb4b85b0feb7b36d59202103a3cf1ffde0da0";
+	const originals = new Map();
+	facts.branch.commit.sha = head;
+	for (const [step, stem, id] of [
+		[steps[0], recovery, 51377977567],
+		[steps[1], steps[1], 51381248649],
+	]) {
+		const intent = { ...JSON.parse(f.original), step, head, at: facts.now };
+		if (step === steps[0])
+			Object.assign(intent, { previousRun: failedRun, previousAttempt: 1 });
+		const path = join(dir, stem + ".intent");
+		writeFileSync(path, JSON.stringify(intent));
+		f.finish(step, id);
+		rmSync(join(dir, "submit." + stem));
+		rmSync(join(dir, "response." + stem));
+		f.github.log = markerLine.replace(String(recoveredRun), "51377977567");
+	}
+	for (const name of fs.readdirSync(dir))
+		originals.set(name, readFileSync(join(dir, name)));
+	assert.equal(originals.size, 6);
+	facts.branch.commit.sha = reviewed;
+	const before = facts.now;
+	facts.now = cutoff;
+	denied(await f.call(command("deploy")));
+	facts.now = before;
+	facts.history.unshift({ sha: blob });
+	denied(await f.call(command("deploy")));
+	facts.history.shift();
+	const run = facts.runs[0];
+	for (const key of ["head_sha", "run_attempt"]) {
+		const old = run[key];
+		run[key] = key === "head_sha" ? blob : 2;
+		denied(await f.call(command("deploy")));
+		run[key] = old;
+	}
+	assert.equal(await f.call(command("deploy")), null);
+	for (const [name, bytes] of originals)
+		assert.deepEqual(readFileSync(join(dir, name)), bytes);
+});
+
+test("a durable response without its number is read-only and cannot reserve or cancel", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	const marker = join(f.dir, steps[0] + ".run");
+	rmSync(marker);
+	const result = await f.reconcile(steps[0]);
+	assert.equal(result.id, 9001);
+	assert.equal(result.original, "in_progress");
+	assert(!existsSync(marker));
+	await assert.rejects(f.cancel());
+	await assert.rejects(f.submit());
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("cancellation keeps immutable readbacks even when the workflow lookup fails after acceptance", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	f.state.onCancel = () => {
+		f.state.onRead = (path) => {
+			if (path.endsWith("/workflows/deploy-preview.yml")) throw Error("lost");
+		};
+	};
+	const accepted = await f.cancel();
+	assert.equal(accepted.cancellation, "accepted");
+	assert.equal(accepted.original, "unknown");
+	assert(!accepted.terminal);
+	f.state.onRead = undefined;
+	f.finish("success");
+	const final = await f.reconcile();
+	assert(final.terminal);
+	const entries = fs
+		.readdirSync(f.dir)
+		.filter((name) => name.startsWith("readback.9001."));
+	assert.equal(entries.length, 2);
+	const reports = entries.map((name) => {
+		const file = join(f.dir, name);
+		assert.equal(fs.statSync(file).mode & 0o077, 0);
+		return JSON.parse(readFileSync(file));
+	});
+	assert(
+		reports.every(
+			(row) =>
+				row.id === 9001 &&
+				row.cancellation === "accepted" &&
+				row.ticket === reports[0].ticket,
+		),
+	);
+	assert.deepEqual(reports.map((row) => row.original).sort(), [
+		"success",
+		"unknown",
+	]);
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("namespace preparation is a separate writer report and never implies deployment or billing evidence", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	f.complete(steps[0]);
+	await f.reserve(steps[1]);
+	await f.submit(steps[1]);
+	f.revoke();
+	f.finish("cancelled");
+	f.state.jobs.set(9001, {
+		total_count: 1,
+		jobs: [
+			{
+				id: 123,
+				head_sha: merge,
+				run_id: 9001,
+				run_attempt: 1,
+				status: "completed",
+				conclusion: "success",
+				name: "write / apply",
+				steps: [
+					{
+						name: "Apply preview command",
+						status: "completed",
+						conclusion: "success",
+					},
+				],
+			},
+		],
+	});
+	f.state.log = JSON.stringify({
+		slot: "p3",
+		command: "prepare-namespace",
+		state: "namespace-prepared",
+		namespace: "agent-infra-preview-p3",
+		namespaceUid: turn,
+		passed: true,
+		sourceSha: source,
+		executor: { sha: merge, dispatchSha: merge, relation: "dispatch" },
+	});
+	const result = await f.cancel();
+	assert.deepEqual(result.writerReported, { state: "namespace-prepared" });
+	assert(!JSON.stringify(result).includes(turn));
+	assert.equal(result.helm, "unknown");
+	assert.equal(result.billing, "unknown");
+	assert.equal(result.prepare, undefined);
+	f.state.log = f.state.log.replace("preview-p3", "preview-p2");
+	assert.equal((await f.reconcile()).writerReported, undefined);
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("a concurrent replacement of the numeric response cannot redirect a cancellation", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	f.state.onRead = (path) => {
+		if (path.endsWith("/runs/9001"))
+			writeFileSync(join(f.dir, steps[0] + ".run"), "9010\n");
+	};
+	const result = await f.cancel();
+	assert.equal(result.cancellation, "unknown");
+	assert.equal(f.state.posts.length, 1);
+	await assert.rejects(f.cancel(9010));
+});
+
+test("an original response id cannot be rebound to a second intent even when the second number was lost", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	fs.copyFileSync(
+		join(f.dir, "response." + steps[0]),
+		join(f.dir, "response.deploy"),
+	);
+	await assert.rejects(f.cancel());
+	assert.equal(f.state.posts.length, 1);
 });

@@ -7,7 +7,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { reserveP3Step } from "./p3-release.mjs";
+import { admitP3Command } from "./p3-release.mjs";
 import { hasFlag, optionValues, shellCommands } from "./shell.mjs";
 
 const STATE_SCRIPT = /\/scripts\/dev-agents\/state\.mjs$/;
@@ -164,7 +164,7 @@ function gitRule(argv) {
 	return null;
 }
 
-async function ghRule(argv, actor, context, payload) {
+async function ghRule(argv, actor, context) {
 	const [, group, action] = argv;
 	const [selectedGroup, selectedAction, ...args] =
 		ghArgsWithoutRepository(argv);
@@ -222,7 +222,6 @@ async function ghRule(argv, actor, context, payload) {
 			["gh", "api", ...dispatchArgs([selectedAction, ...args])],
 			actor,
 			context,
-			payload,
 		);
 	return null;
 }
@@ -250,7 +249,7 @@ async function deployRunRule(runId, context) {
 	}
 }
 
-async function apiRule(argv, actor, context, payload) {
+async function apiRule(argv, actor, context) {
 	const flags = [
 		"--silent",
 		"-i",
@@ -303,9 +302,8 @@ async function apiRule(argv, actor, context, payload) {
 			)
 		)
 			return null;
-		return p3 && (await reserveP3Step(payload, context.p3Sources))
-			? null
-			: releaseOnly;
+		// A shell redirect cannot bind the response to the authorized request.
+		return releaseOnly;
 	}
 	if (actor === "releaser") return null;
 	const run =
@@ -567,6 +565,15 @@ export async function evaluate(payload, context = {}) {
 		let reason = null;
 		if (program === "node") {
 			const entry = nodeEntry(argv);
+			if (typeof entry === "string" && /(?:^|\/)p3-release\.mjs$/.test(entry)) {
+				return (await admitP3Command(
+					payload,
+					context.p3Sources,
+					context.p3Root,
+				))
+					? null
+					: releaseOnly;
+			}
 			if (
 				(actor || payload.agent_id || payload.parent_tool_use_id) &&
 				typeof entry === "string" &&
@@ -576,8 +583,7 @@ export async function evaluate(payload, context = {}) {
 				reason = "只有当前负责主会话才能确认已经处理的 PR 结果。";
 			else reason = stateCopyRule(argv, cwd);
 		} else if (program === "git") reason = gitRule(argv);
-		else if (program === "gh")
-			reason = await ghRule(argv, actor, context, payload);
+		else if (program === "gh") reason = await ghRule(argv, actor, context);
 		else if (program === "helm") reason = helmRule(argv, actor);
 		else if (program === "codex") reason = codexRule(argv);
 		if (reason) return reason;

@@ -596,6 +596,7 @@ export async function handle(
 		const guardReason = await evaluate(payload, {
 			workflowPathOfRun,
 			p3Sources,
+			p3Root: root,
 			checkPullRequestCreate: (argv) => checkPullRequestCreate(argv, cwd),
 		});
 		// The wait hint never grants permissions or takes pending notices.
