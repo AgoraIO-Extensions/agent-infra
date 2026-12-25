@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import child from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
@@ -20,6 +21,7 @@ import {
 } from "../deploy/ack/preview-deployment-inputs.ts";
 import { checkInitialApply } from "../deploy/ack/preview-initial-evidence.ts";
 import {
+	checkProbeBudget,
 	currentP3Scope,
 	p3NamespaceUidSha256,
 	readReviewedP3Scope,
@@ -38,17 +40,152 @@ import {
 const invalid = /PREVIEW_P3_SCOPE_UNVERIFIED/;
 const parent = "51381248650";
 
+// A real, isolated squash graph. Bind the fixture's four public commit names
+// at the Git boundary only. Trees, changes, parents and blobs are native Git.
+function probeCheckout(t, f, mode = "complete") {
+	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const execute = child.execFileSync;
+	const git = (...args) =>
+		execute("git", ["-C", root, ...args], {
+			env: {
+				PATH: process.env.PATH,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_ALLOW_PROTOCOL: "",
+				GIT_NO_LAZY_FETCH: "1",
+				GIT_AUTHOR_NAME: "Fixture",
+				GIT_AUTHOR_EMAIL: "p3@example.invalid",
+				GIT_COMMITTER_NAME: "Fixture",
+				GIT_COMMITTER_EMAIL: "p3@example.invalid",
+			},
+			encoding: "utf8",
+		}).trim();
+	git("init", "-q", "-b", "main", "--template=");
+	const file = join(root, ".github/p3-remaining-6045.json");
+	const original = join(root, ".github/p3-release-6045.json");
+	const commit = (label) => {
+		git("add", "-A");
+		git("commit", "-qm", label);
+		return git("rev-parse", "HEAD");
+	};
+	fs.mkdirSync(join(root, "deploy/ack/chart"), { recursive: true });
+	fs.writeFileSync(join(root, "deploy/ack/chart/Chart.yaml"), "fixture\n");
+	const app = commit("application");
+	fs.mkdirSync(join(root, ".github"));
+	fs.writeFileSync(original, "historical filename only\n");
+	const old = commit("original");
+	if (mode === "recreated") {
+		fs.writeFileSync(file, f.bytes);
+		commit("earlier");
+		fs.unlinkSync(file);
+		commit("removed");
+	}
+	if (mode === "old changed") fs.appendFileSync(original, "changed\n");
+	fs.writeFileSync(join(root, "base"), "main\n");
+	const base = commit("base");
+	fs.writeFileSync(file, mode === "wrong reviewed blob" ? "other" : f.bytes);
+	const extra = join(root, "extra");
+	if (mode === "extra reviewed file") fs.writeFileSync(extra, "other\n");
+	git("add", "-A");
+	const tree = git("write-tree");
+	const head =
+		mode === "wrong object type"
+			? tree
+			: git(
+					"commit-tree",
+					tree,
+					"-p",
+					mode === "wrong ancestor" ? old : base,
+					"-m",
+					"pr",
+				);
+	if (mode === "extra reviewed file") fs.unlinkSync(extra);
+	if (mode === "extra merged file") fs.writeFileSync(extra, "other\n");
+	fs.writeFileSync(file, f.bytes);
+	let merge = commit("squash");
+	if (mode === "two parents") {
+		const side = git(
+			"commit-tree",
+			git("rev-parse", base + "^{tree}"),
+			"-p",
+			base,
+			"-m",
+			"side",
+		);
+		merge = git("commit-tree", tree, "-p", base, "-p", side, "-m", "merge");
+		git("update-ref", "HEAD", merge);
+	}
+	const pr = f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0];
+	pr.base.sha = base;
+	if (mode === "wrong base") pr.base.sha = f.record.originalMerge;
+	if (mode === "unknown base") delete pr.base.sha;
+	const object = (id) =>
+		join(root, ".git/objects", id.slice(0, 2), id.slice(2));
+	if (mode === "missing head") fs.unlinkSync(object(head));
+	if (mode === "missing history") fs.unlinkSync(object(old));
+	if (mode === "missing original blob")
+		fs.unlinkSync(
+			object(git("rev-parse", old + ":.github/p3-release-6045.json")),
+		);
+	if (mode === "shallow")
+		fs.writeFileSync(join(root, ".git/shallow"), base + "\n");
+	if (mode === "untracked") fs.writeFileSync(extra, "untracked\n");
+	if (mode === "replace") git("update-ref", "refs/replace/" + head, merge);
+	if (mode === "graft") {
+		fs.mkdirSync(join(root, ".git/info"), { recursive: true });
+		fs.writeFileSync(join(root, ".git/info/grafts"), head + "\n");
+	}
+	const aliases = [
+		[f.record.sourceSha, app],
+		[f.record.originalMerge, old],
+		[f.reviewedHead, head],
+		[f.executorSha, merge],
+	];
+	const resolve = (value) =>
+		aliases.reduce((s, [from, to]) => s.replaceAll(from, to), value);
+	return (args, options) => {
+		assert.equal(options.env.GIT_NO_LAZY_FETCH, "1");
+		assert.equal(options.env.GIT_ALLOW_PROTOCOL, "");
+		assert.equal(options.env.GIT_GRAFT_FILE, "/dev/null");
+		const at = args.indexOf("-C") + 1;
+		assert(at > 0);
+		const command = args.map(resolve);
+		command[at] = root;
+		const raw = execute("git", command, options);
+		if (
+			args.includes("archive") ||
+			args.includes("--git-common-dir") ||
+			raw.equals(f.bytes)
+		)
+			return raw;
+		return Buffer.from(
+			aliases.reduce(
+				(s, [from, to]) => s.replaceAll(to, from),
+				raw.toString().replaceAll(root, args[at]),
+			),
+		);
+	};
+}
+
 // Intercept only at the filesystem and transport edges of the real executor.
 // No authority, origin, or test selector is passed to the reader.
-function protectedTree(t, f, local, lost) {
+function protectedTree(t, f, local, lost, checkout) {
 	t.mock.timers.enable({ apis: ["Date"], now: f.now });
 	const read = fs.readFileSync;
 	const tree = new URL("../.github/p3-remaining-6045.json", import.meta.url);
-	t.mock.method(fs, "readFileSync", (path, ...args) =>
-		path?.href === tree.href ? Buffer.from(f.bytes) : read(path, ...args),
-	);
+	t.mock.method(fs, "readFileSync", (path, ...args) => {
+		if (f.draft && path === f.draft) f.draftReads++;
+		return path?.href === tree.href
+			? Buffer.from(f.bytes)
+			: read(path, ...args);
+	});
 	const execute = child.execFileSync;
 	t.mock.method(child, "execFileSync", (bin, args, options) => {
+		if (checkout && bin === "git" && args.includes("--no-replace-objects"))
+			return checkout(args, options);
+		if (checkout && bin === "tar" && args[0] === "-xf")
+			return execute(bin, args, options);
 		if (bin === "kubectl" && lost && options.env.PATH === lost.env.PATH) {
 			const result = execute(bin, args, options);
 			if (args.includes("patch")) throw new Error("response lost");
@@ -70,7 +207,15 @@ function protectedTree(t, f, local, lost) {
 		const origin =
 			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/";
 		assert(args.at(-1).startsWith(origin));
-		return JSON.stringify(f.get(args.at(-1).slice(origin.length))) + "\n200";
+		const route = args.at(-1).slice(origin.length);
+		const json = JSON.stringify(f.get(route));
+		if (args.at(-2) === "\n%{http_code}") return json + "\n200";
+		assert.equal(
+			args.at(-2),
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
+		);
+		const remaining = 59 - probeRoutes(f).indexOf(route);
+		return json + "\n" + (f.quota?.(route) ?? "200 core 60 " + remaining);
 	});
 	syncBuiltinESMExports();
 	t.after(() => {
@@ -129,8 +274,166 @@ function publisherBatch(t, lost) {
 		).toString("base64"),
 	};
 	fs.writeFileSync(local.secretFile, JSON.stringify(target));
-	protectedTree(t, f, local, lost);
+	protectedTree(t, f, local, lost, probeCheckout(t, f));
 	return { x, f, local, env, previous };
+}
+
+function probeRoutes(f) {
+	return [
+		`commits/${f.executorSha}/pulls?per_page=2`,
+		`commits/${f.reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`,
+		"branches/main",
+	];
+}
+
+function assertPublicRound(f, start) {
+	const routes = [...f.responses.keys()].filter(
+		(route) => route !== "branches/main",
+	);
+	assert.equal(routes.length, 7);
+	assert.deepEqual(f.reads.slice(start), [...routes, "branches/main"]);
+}
+
+test("probe commands reconstruct both additions and the reviewed diff without reusing a live check", (t) => {
+	const f = reviewedP3Fixture();
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const reads = probeRoutes(f);
+	for (const action of ["probe", "retire-deny", "retire-recovery", "seal"]) {
+		const original = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
+		const start = f.reads.length;
+		const current = currentP3Scope(f.executorSha, action);
+		assert.deepEqual(current, original);
+		assert.deepEqual(f.reads.slice(start), reads);
+		if (action === "probe") {
+			checkProbeBudget(current, 8);
+			checkProbeBudget(current, 14);
+			assert.throws(() => checkProbeBudget(current, 20), invalid);
+			assert.throws(() => checkProbeBudget(original, 8), invalid);
+		}
+	}
+	for (const route of reads) {
+		const response = f.responses.get(route);
+		f.responses.delete(route);
+		const before = f.reads.length;
+		assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
+		assert.deepEqual(
+			f.reads.slice(before),
+			reads.slice(0, reads.indexOf(route) + 1),
+		);
+		f.responses.set(route, response);
+	}
+});
+
+test("probe render uses isolated Git even for the original chart and refuses a short or unknown read budget", async (t) => {
+	const f = reviewedP3Fixture();
+	const home = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-chart-")));
+	const original = process.env;
+	const previous = original.HOME;
+	t.after(() => {
+		process.env = original;
+		process.env.HOME = previous;
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+	const inbox = join(home, ".local/state/agent-infra/private/inbox");
+	const dir = join(home, "output");
+	for (const path of [inbox, dir])
+		fs.mkdirSync(path, { recursive: true, mode: 0o700 });
+	f.draft = join(inbox, "draft.json");
+	f.draftReads = 0;
+	fs.writeFileSync(f.draft, "invalid draft", { mode: 0o600 });
+	original.HOME = home;
+	process.env = {
+		PATH: original.PATH,
+		HOME: home,
+		ACK_NAMESPACE: "agent-infra-preview-p3",
+		ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: "p3",
+		ACK_P3_INITIAL_PACKAGE: f.draft,
+		ACK_P3_EXECUTOR_SHA: f.executorSha,
+		ACK_CLUSTER_ID: "fixture",
+		NP_PROBE_IMAGE: "example.invalid/probe@sha256:" + "1".repeat(64),
+	};
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const kube = t.mock.fn();
+	for (const [header, reads, drafts] of [
+		["200 core 60 1", 1, 0],
+		["200 core 60 ", 1, 0],
+		["304 core 60 58", 1, 0],
+		["200 core 60 57", 3, 1],
+	]) {
+		f.quota = () => header;
+		const start = f.reads.length;
+		await assert.rejects(
+			probe(["render", "--dir", dir, "--run-id", "init123"], { kubectl: kube }),
+			/PREVIEW_INITIAL_NETWORK_INVALID/,
+		);
+		assert.equal(f.reads.length - start, reads);
+		assert.equal(f.draftReads, drafts);
+		assert.deepEqual(fs.readdirSync(dir), []);
+		assert.equal(kube.mock.callCount(), 0);
+	}
+});
+
+test("probe render reserves all subsequent two-node checks before writing a plan", async (t) => {
+	const { f, local, env, previous } = publisherBatch(t);
+	f.quota = (route) => "200 core 60 " + (route === "branches/main" ? 41 : 57);
+	await assert.rejects(
+		measureInitialPackage(
+			t,
+			local.dir,
+			env,
+			{
+				...previous,
+				namespaceUid: f.namespaceUid,
+				version: f.record.configurationVersion,
+			},
+			"51381248649/1",
+		),
+		invalid,
+	);
+	assert.deepEqual(fs.readdirSync(join(local.dir, "probe")), []);
+	assert.equal(f.reads.at(-1), "branches/main");
+});
+
+for (const mode of [
+	"recreated",
+	"old changed",
+	"missing history",
+	"missing original blob",
+	"shallow",
+	"missing head",
+	"wrong object type",
+	"wrong base",
+	"unknown base",
+	"wrong ancestor",
+	"two parents",
+	"replace",
+	"graft",
+	"untracked",
+	"wrong reviewed blob",
+	"extra reviewed file",
+	"extra merged file",
+]) {
+	test(
+		"probe must reject local evidence before opening the draft: " + mode,
+		(t) => {
+			const f = reviewedP3Fixture();
+			protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+			assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
+			const live = [
+				"missing head",
+				"wrong object type",
+				"wrong base",
+				"unknown base",
+				"wrong ancestor",
+				"wrong reviewed blob",
+				"extra reviewed file",
+			];
+			assert.deepEqual(
+				f.reads,
+				probeRoutes(f).slice(0, live.includes(mode) ? 1 : 0),
+			);
+		},
+	);
 }
 
 // Branch from the real pre-delete state, before the production one-shot
@@ -189,7 +492,7 @@ async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
 	try {
 		previous.HOME = environment.HOME;
 		process.env = environment;
-		for (const outcome of ["at-deadline", "response-lost"]) {
+		for (const outcome of ["short-budget", "at-deadline", "response-lost"]) {
 			const dir = copy + "-" + outcome;
 			fs.cpSync(copy, dir, { recursive: true });
 			world.objects.set(key, structuredClone(policy));
@@ -214,16 +517,27 @@ async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
 				world.state.afterAccept = () => {
 					throw Error("lost reply");
 				};
+			const before = f.reads.length;
+			if (outcome === "short-budget") f.quota = () => "200 core 60 4";
 			try {
 				await assert.rejects(
 					probe(
 						["retire-policy", "--dir", dir, "--node", "0", "--step", step],
 						io,
 					),
-					outcome === "at-deadline"
-						? /PREVIEW_INITIAL_NETWORK_INVALID/
-						: /PROBE_DELETE_UNCONFIRMED/,
+					outcome === "short-budget"
+						? invalid
+						: outcome === "at-deadline"
+							? /PREVIEW_INITIAL_NETWORK_INVALID/
+							: /PROBE_DELETE_UNCONFIRMED/,
 				);
+				assert.deepEqual(f.reads.slice(before), probeRoutes(f));
+				if (outcome === "short-budget") {
+					assert.equal(world.state.deletes.length, sent);
+					assert(!fs.existsSync(intent));
+					assert(world.objects.has(key));
+					continue;
+				}
 				assert(
 					!JSON.parse(fs.readFileSync(join(dir, "results/n0.json"))).retired?.[
 						step
@@ -250,6 +564,7 @@ async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
 					preconditions,
 				);
 			} finally {
+				delete f.quota;
 				delete world.state.afterAccept;
 				clock.mock.restore();
 			}
@@ -320,6 +635,9 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 	const lost = publisher(t, "p3", "deploy");
 	const { x, f, local, env, previous } = publisherBatch(t, lost);
 	const switches = captureSwitches(t, local);
+	// The two-node render needs exactly 42 more reads. Negative fixture
+	// branches use independent responses, not a shared live quota.
+	f.quota = (route) => "200 core 60 " + (route === "branches/main" ? 42 : 57);
 	const network = await measureInitialPackage(
 		t,
 		local.dir,
@@ -332,6 +650,13 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		"51381248649/1",
 	);
 	const { complete, binding, world } = network;
+	delete f.quota;
+	assert(f.reads.length >= 15 * 3);
+	for (let i = 0; i < f.reads.length; i += 3)
+		assert.deepEqual(f.reads.slice(i, i + 3), probeRoutes(f));
+	t.diagnostic(
+		`Probe fixture including isolated rejections: ${f.reads.length / 3} independent three-read checks`,
+	);
 	assert.equal(world.state.deletes.length, 12);
 	const [deny, recovery] = switches();
 	await checkSwitch(t, f, network, deny, "deny");
@@ -343,7 +668,9 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 			"base64",
 		),
 	});
+	const beforePrecheck = f.reads.length;
 	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	assertPublicRound(f, beforePrecheck);
 	assert.match(env.PREVIEW_SITE_PRECHECK, /~[1-9]\d{12}\.[a-f0-9]{64}$/);
 	const original = { ...f };
 	for (const change of [
@@ -378,11 +705,15 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 	);
 	x.files.get(registry.id).value.prefixSha256 =
 		env.PREVIEW_SITE_PRECHECK.split("/")[5];
+	const beforeFreeze = f.reads.length;
 	const selected = await x.select();
+	assertPublicRound(f, beforeFreeze);
 	x.artifacts({ id: Number(parent) }, [
 		["preview-parent-source-1", "preview-parent-source.json", selected],
 	]);
+	const beforeResolve = f.reads.length;
 	await x.execute();
+	assertPublicRound(f, beforeResolve);
 	assert.equal(JSON.parse(fs.readFileSync(x.output)).source.releaseRun, 71);
 	assert.equal(x.dispatches.length, 1);
 	assert.equal(x.mirrorDispatches.length, 0);
@@ -410,14 +741,18 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		JSON.parse(Buffer.from(retained.data["binding.json"], "base64")).run,
 		parent,
 	);
+	const beforePublish = f.reads.length;
 	const published = publishInputs(env);
+	assertPublicRound(f, beforePublish);
 	assert.equal(published.registryBinding.p3Stage, "install");
 	const work = join(local.dir, "apply");
 	fs.mkdirSync(work);
 	let received;
+	const beforeApply = f.reads.length;
 	readInputs(work, "fixture", binding.sourceSha, env, "p3", (record) => {
 		received = record;
 	});
+	assertPublicRound(f, beforeApply);
 	assert.equal(received.configuration, binding.packageSha256);
 	assert.equal(received.previousRun, f.record.prepared.run);
 	assert.equal(received.previousAttempt, 1);
@@ -463,9 +798,13 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		fs.readFileSync(local.kubeRequests, "utf8").split('"patch"').length - 1,
 		1,
 	);
+	t.mock.timers.setTime(received.initialWindow.deadline - 90_000);
+	assert.throws(() => check(received.initialWindow), invalid);
 	t.mock.timers.setTime(received.initialWindow.deadline);
 	assert.throws(() => check(received.initialWindow), invalid);
 });
+
+const prepareRoom = 5 * 30_000 + 1;
 
 function installParent(t, f) {
 	const x = p3Release(t);
@@ -482,7 +821,7 @@ function installParent(t, f) {
 			"install/51381248649/",
 		) +
 		"~" +
-		(f.now + 120_000) +
+		(f.now + prepareRoom) +
 		"." +
 		reviewId;
 	return x;
@@ -508,9 +847,27 @@ test("a historical read, a copied scope or an expired final read cannot open an 
 	assert.throws(() => reviewedP3Window(historical), invalid);
 	const scope = currentP3Scope(f.executorSha, "apply");
 	assert.throws(() => reviewedP3Window({ ...scope }), invalid);
-	const until = f.now + 1500;
+	assert.throws(() => reviewedP3Window(scope, f.now + 1500), invalid);
+	const until = f.now + 90_001;
 	const current = reviewedP3Window(scope, until);
 	assert.equal(current.deadline, until);
+	const later = ["pending", "model", "final"].map((name, index) => {
+		const start = f.reads.length;
+		const step = currentP3Scope(f.executorSha, name);
+		assertPublicRound(f, start);
+		assert.equal(step.deadline, scope.deadline + (index + 1) * 30_000);
+		assert.equal(reviewedP3Window(step).deadline, scope.deadline);
+		return reviewedP3Window(step, until);
+	});
+	t.mock.timers.setTime(until - 90_000);
+	assert.throws(current.check, invalid);
+	for (const [i, window] of later.entries()) {
+		const last = until - (2 - i) * 30_000;
+		t.mock.timers.setTime(last - 1);
+		window.check();
+		t.mock.timers.setTime(last);
+		assert.throws(window.check, invalid);
+	}
 	t.mock.timers.setTime(until);
 	assert.throws(current.check, invalid);
 	const get = f.get;
@@ -544,7 +901,12 @@ test("a changed execution tree, branch, original or earlier bound stops before P
 		precheck.replace("51381248649", "51377977567"),
 		precheck.replace(f.record.configurationVersion, f.record.materialVersion),
 		precheck.replace(/\.[a-f0-9]{64}$/, "." + "6".repeat(64)),
-		precheck.replace(String(f.now + 120_000), String(f.now)),
+		precheck.replace(String(f.now + prepareRoom), String(f.now)),
+		precheck.replace(String(f.now + prepareRoom), String(f.now + 120_000)),
+		precheck.replace(
+			String(f.now + prepareRoom),
+			String(f.now + prepareRoom - 1),
+		),
 	]) {
 		x.env.PREVIEW_SITE_PRECHECK = changed;
 		await reject();
@@ -578,7 +940,7 @@ test("a changed execution tree, branch, original or earlier bound stops before P
 	x.actions.api = (...args) => {
 		const result = api(...args);
 		if (args[0].startsWith("actions/workflows/61/runs?"))
-			t.mock.timers.setTime(f.now + 120_000);
+			t.mock.timers.setTime(f.now + 1);
 		return result;
 	};
 	await reject();
@@ -609,7 +971,7 @@ for (const mode of ["lost reply", "changed head", "late acceptance", "reuse"]) {
 					x.replies.set(`compare/${f.executorSha}...${f.reviewedHead}`, {
 						status: "ahead",
 					});
-				} else t.mock.timers.setTime(f.now + 120_000);
+				} else t.mock.timers.setTime(f.now + prepareRoom);
 			}
 			return result;
 		};

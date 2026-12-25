@@ -1085,12 +1085,38 @@ function initialPlan(prepared, settings) {
 	return plan;
 }
 
-function verifyInitialPlan(prepared, dir, run) {
+// A budget observation cannot reserve other callers' traffic. Recount
+// unfinished steps after verifying this command's original plan. Cleanup
+// spends none of this allowance and remains available on interruption.
+function checkInitialReads(prepared, dir, run, command) {
+	if (!prepared.checkReads) return;
+	if (command === "seal") return prepared.checkReads(0);
+	if (command === "assemble") return prepared.checkReads(1);
+	// Four probes, two retirements per observed node, then assemble and seal.
+	let left = 6 * run.nodes.length + 2;
+	if (command !== "render") {
+		left--; // This command has already read its own review.
+		for (const entry of run.nodes) {
+			const result = loadResults(dir, entry.index);
+			const count = probeSteps.filter(step => result.steps?.[step]).length;
+			if (count) requireMeasuredRuntime(run, entry, result, result.runtime, probeSteps.slice(0, count));
+			left -= count;
+			for (const step of ["deny", "recovery"]) if (result.retired?.[step]) {
+				requireRetirement(entry, result, step);
+				left--;
+			}
+		}
+	}
+	prepared.checkReads(left);
+}
+
+function verifyInitialPlan(prepared, dir, run, command) {
 	if (!prepared.initialNetwork && !run.initialNetwork) return;
 	if (!prepared.initialNetwork || !run.initialNetwork) fail("INPUTS_CHANGED_SINCE_RENDER");
 	const expected = initialPlan(prepared, { runId: run.runId, variant: run.variant, port: run.port, now: Date.parse(run.createdAt) });
 	if (!same(expected.run, run) || Object.entries(expected.files).some(([path, bytes]) =>
 		readFileSync(join(dir, path), "utf8") !== bytes)) fail("INPUTS_CHANGED_SINCE_RENDER");
+	checkInitialReads(prepared, dir, run, command);
 }
 
 async function sealInitialPackage(prepared, dir, run, argv) {
@@ -1163,6 +1189,7 @@ export async function main(argv, io = {}) {
 				renderedWorkloadPlacementV1(prepared.renderedManifest, namespace, prepared.platformSessionAdmission), false, prepared.atomicPeer),
 			namespace, image: process.env.NP_PROBE_IMAGE, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined,
 		});
+		checkInitialReads(prepared, dir, plan.run, command);
 		prepared.window?.check();
 		for (const [file, content] of Object.entries(plan.files)) {
 			mkdirSync(dirname(join(dir, file)), { recursive: true });
@@ -1185,7 +1212,7 @@ export async function main(argv, io = {}) {
 		const step = option(argv, "step");
 		if (!["deny", "recovery"].includes(step)) fail("STEP_INVALID");
 		const prepared = await inputs(namespace, kubectl, "retire-" + step, io.readChart);
-		verifyInitialPlan(prepared, dir, run);
+		verifyInitialPlan(prepared, dir, run, command);
 		return retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), step, prepared.window);
 	}
 	if (command === "probe") {
@@ -1194,7 +1221,7 @@ export async function main(argv, io = {}) {
 			const run = loadRun(dir, namespace);
 			const current = await inputs(namespace, kubectl, command, io.readChart);
 			window = current.window;
-			verifyInitialPlan(current, dir, run);
+			verifyInitialPlan(current, dir, run, command);
 			if (run.platformAgentAdmissionSha256 !== current.platformAgentAdmissionSha256 ||
 				run.renderedManifestSha256 !== sha256(current.renderedManifest)) fail("INPUTS_CHANGED_SINCE_RENDER");
 		}
@@ -1229,7 +1256,7 @@ export async function main(argv, io = {}) {
 		if (command === "seal" && !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 		const prepared = await inputs(namespace, kubectl, command, io.readChart);
 		const run = loadRun(dir, namespace);
-		verifyInitialPlan(prepared, dir, run);
+		verifyInitialPlan(prepared, dir, run, command);
 		if (command === "seal") return sealInitialPackage(prepared, dir, run, argv);
 		const { evidence, summary } = collectValidatedEvidence({
 			dir,

@@ -19,7 +19,7 @@ import {
 	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
 import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
-import { reviewedP3Window } from "./preview-p3-scope.ts";
+import { checkProbeBudget, probeGitEnvironment, reviewedP3Window } from "./preview-p3-scope.ts";
 import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow,
 	initialProbeSource, initialScope, initialWriteWindow } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
@@ -191,8 +191,9 @@ function networkScope(value: PreviewConfigurationPackageV1, projected: ReturnTyp
 }
 
 function initialChart(work: string, executorSha: string) {
-	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", join(import.meta.dirname, "../.."), ...args],
-		{ timeout: 30_000, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
+	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", join(import.meta.dirname, "../.."),
+		"-c", "core.commitGraph=false", "-c", "core.fsmonitor=false", ...args],
+		{ env: probeGitEnvironment, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 8 * 1024 * 1024 });
 	assert(/^[a-f0-9]{40}$/u.test(executorSha) && git("rev-parse", "HEAD").toString().trim() === executorSha &&
 		!git("status", "--porcelain", "--untracked-files=all").length, initialInvalid);
 	git("merge-base", "--is-ancestor", p3Application, executorSha);
@@ -230,7 +231,8 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 		const initialNetwork = { applicationSha: p3Application, executorSha, inputsSha256: initialInputsSha256(value),
 			networkSha256: scope.networkSha256, ...pull };
 		window.check();
-		return { ...scope, initialNetwork, value, window, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
+		const checkReads = reviewed && ((subsequent: number) => checkProbeBudget(reviewed, subsequent));
+		return { ...scope, initialNetwork, value, window, checkReads, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }
 
