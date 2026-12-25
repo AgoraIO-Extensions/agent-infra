@@ -301,7 +301,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.send({ podUid: pod.metadata.uid, ...(intentOnly && { jobSha256: hash(jobBytes) }) },
 				(error: Error | null) => { if (error) reject(error); });
 		});
-		process.disconnect();
+		if (!initial) process.disconnect();
 	}
 	setStage("signer-load");
 
@@ -440,12 +440,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
 				checkInitialModelEgress(c, intentSha256, modelConfig, initial.deadline, runKubectl, initial.reviewed);
 			}
-			// An eval signature cannot confer business authority. The p3
-			// issuer has no approved payer, purpose and Key version to bind
-			// here. Never fall back to a mounted key or a caller's file.
 			if (!privateKeyField) {
 				if (measurement && intentSha256)
-					measurement.noteInitialDenial(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig);
+					return measurement.submitInitialTurn(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig, businessRequest);
 				throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 			}
 		}
@@ -774,10 +771,14 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime", modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: false, replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
 			modelId: c.modelId, runtimeConfigVersion: c.runtimeConfigVersion,
 			terminalStatus: "completed", cursorSha256: hash(cursor), submittedAt, validatedAt };
-		if (observation) await withEvidenceDiagnostic("bindingInvalid", () => observation.checkProjection(receipt.modelOperationRefs));
+		const rawBytes = JSON.stringify(receipt, null, 2) + "\n";
+		const candidateBytes = JSON.stringify(validation, null, 2) + "\n";
+		if (observation && measurement) await withEvidenceDiagnostic("bindingInvalid", () => measurement.sendInitialResult({
+			...observation.checkProjection(receipt.modelOperationRefs), rawSha256: hash(rawBytes), candidateSha256: hash(candidateBytes),
+		}));
 		await withEvidenceDiagnostic("evidenceWriteFailed", async () => {
-			await writeFile(join(c.outputDirectory, "template-model-preflight.receipt.json"), JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-			await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), JSON.stringify(validation, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+			await writeFile(join(c.outputDirectory, "template-model-preflight.receipt.json"), rawBytes, { mode: 0o600, flag: "wx" });
+			await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), candidateBytes, { mode: 0o600, flag: "wx" });
 		});
 		console.log(JSON.stringify({ status: "passed", scope: c.scope, imageDigest: c.imageDigest, executionId: id, outputDirectory: c.outputDirectory }));
 	} finally { clearTimeout(timeout); controller.abort(); }

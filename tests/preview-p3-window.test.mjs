@@ -212,6 +212,7 @@ for (const mode of [
 	"repeat",
 	"unsigned-exit",
 	"extra-message",
+	"partial-result",
 	"lost-pipe",
 	"reentry",
 ]) {
@@ -299,6 +300,10 @@ for (const mode of [
 		let started = 0;
 		let stopped = false;
 		let received;
+		let deliveryError;
+		const unexpected = ["repeat", "extra-message", "partial-result"].includes(
+			mode,
+		);
 		const fork = t.mock.method(child, "fork", (_cmd, [run], options) => {
 			assert.match(readFileSync(path, "utf8"), /attempt 1 run=421\/1 measure=/);
 			assert.equal(
@@ -326,9 +331,23 @@ for (const mode of [
 				if (mode === "lost-pipe") return sent(new Error("lost"));
 				sent(null);
 				if (mode === "timeout") return t.mock.timers.tick(20 * 60_000);
-				if (mode === "repeat") return worker.emit("message", digest);
-				if (mode === "extra-message")
-					return worker.emit("message", { measureId: measurement.measureId });
+				if (unexpected) {
+					const frame =
+						mode === "repeat"
+							? digest
+							: mode === "extra-message"
+								? { measureId: measurement.measureId }
+								: { turn: {}, cleanup: {}, preflightSha256: digest };
+					// A synchronous second send must fail the test, even with a
+					// frozen clock. Only the parent's kill can set stopped.
+					try {
+						worker.emit("message", frame);
+					} catch (error) {
+						deliveryError = error;
+					}
+					if (!stopped) worker.emit("close", 1, null);
+					return;
+				}
 				if (mode === "intent") {
 					const output = join(root, "codex-r1");
 					mkdirSync(output);
@@ -395,6 +414,7 @@ for (const mode of [
 					? { code: "ERR_ASSERTION", message: "PREFLIGHT_NETWORK_DRIFT" }
 					: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
 		);
+		assert.ifError(deliveryError);
 		if (mode === "reentry") await assert.rejects(measure, { code: "EEXIST" });
 		const stoppedBeforeStart =
 			invalidWindow ||
@@ -434,8 +454,19 @@ for (const mode of [
 			assert.equal(record.match(/model preflight /g)?.length, 1);
 			assert.match(record, /initial-model-egress unavailable/);
 		}
-		if (["repeat", "extra-message", "lost-pipe", "job-changed"].includes(mode))
+		if (unexpected || ["lost-pipe", "job-changed"].includes(mode))
 			assert(stopped);
+		if (unexpected) {
+			assert.equal(
+				record,
+				`prior step\nmodel preflight codex attempt 1 run=421/1 measure=${received.measureId}\n` +
+					"initial-model-egress unavailable\n" +
+					"TEMPLATE_PREFLIGHT_FAILED stage=unknown code=ABORTED\n",
+			);
+			await assert.rejects(measure, { code: "EEXIST" });
+			assert.equal(fork.mock.callCount(), 1);
+			assert.equal(readFileSync(path, "utf8"), record);
+		}
 		if (mode === "next-template")
 			assert.match(record, /TEMPLATE_PREFLIGHT_BINDING_INVALID/);
 		if (mode === "timeout") assert.match(record, /code=TIMEOUT/);

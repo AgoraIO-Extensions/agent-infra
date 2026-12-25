@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
-import { checkInitialRuntime, initialExecutionId, noteInitialProjection, type InitialMeasurement } from "./preview-initial-measurement.ts";
+import { checkInitialRuntime, initialExecutionId, noteInitialProjection, type InitialMeasurement, type observeInitialTurn } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
@@ -165,11 +165,36 @@ export async function readInitialRunnerResult(job: ResultJob & Runner & { agentI
 	assert(record.intent.frozen.agentId === job.agentId, drift);
 	const { raw, hashes } = await resultFiles(job, record);
 	noteInitialProjection(job.initialMeasurement, job.grantPrivateKeyFile, hashes);
-	return raw;
+	return { raw, hashes };
 }
 
-export function readInitialResultFiles(job: ResultJob) {
-	return resultFiles(job, readIntent(job, job.initialRelay, job.outputDirectory));
+export async function readInitialResultFiles(job: ResultJob) {
+	const record = readIntent(job, job.initialRelay, job.outputDirectory);
+	return { ...await resultFiles(job, record), scope: record.scope, cleanup: reportedCleanup(job.outputDirectory, job, record.intent) };
+}
+
+type Turn = ReturnType<ReturnType<typeof observeInitialTurn>["checkProjection"]>;
+type Files = Awaited<ReturnType<typeof resultFiles>>;
+
+// Reconstruct the binding from the current job, original intent, Host
+// response and exact bytes. Only the live reader knows the attempt and
+// its reported usage. Neither may be inferred from the operation count.
+export function checkInitialTurn(value: unknown, { raw, hashes }: Files, candidateSha256: string) {
+	const { operations } = value as Turn;
+	assert(Array.isArray(operations) && operations.length === raw.modelOperationCount, drift);
+	const attempts = new Set<string>();
+	const expected = operations.map(({ attemptSha256, usage }, index) => {
+		assert(sha(attemptSha256) && !attempts.has(attemptSha256), drift);
+		attempts.add(attemptSha256);
+		assert(usage === "unreported" || (usage && typeof usage === "object" && !Array.isArray(usage) &&
+			Object.entries(usage).every(([key, count]) => ["inputTokens", "outputTokens", "cachedInputTokens"].includes(key) &&
+				Number.isSafeInteger(count) && count >= 0)), drift);
+		return { operationSha256: raw.modelOperationRefs[index] as string, attemptSha256, usage };
+	});
+	const turn = { ...hashes, executionId: raw.executionId as string, hostSessionRefSha256: raw.hostSessionRefSha256 as string,
+		operations: expected, candidateSha256 };
+	assert(isDeepStrictEqual(value, turn), drift);
+	return turn;
 }
 
 type Resource = { metadata: { uid: string; name: string; namespace: string; deletionTimestamp?: string } };
