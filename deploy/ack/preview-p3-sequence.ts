@@ -82,16 +82,22 @@ function candidate(files: Package["files"]) {
 	return { ordinary, ordinaryDiff, template: target.templateId, until: valid.validUntil };
 }
 
+// Pure classification. Each caller must separately establish its window.
+export function assertP3InstallInputs(next: Package) {
+	const after = candidate(next.files);
+	assert(!after.template && !after.ordinaryDiff, p3SequenceError);
+}
+
 // Compare the protected preceding payload and the new package. This does not
 // substitute for rendering, live installation, owner or recovery checks.
 export function p3PackageStage(next: Package, prior?: { value: Package; stage: string }) {
 	const now = Date.now();
 	assert(now < p3Deadline, p3SequenceError);
-	const after = candidate(next.files);
 	if (!prior) {
-		assert(!after.template && !after.ordinaryDiff, p3SequenceError);
+		assertP3InstallInputs(next);
 		return "install";
 	}
+	const after = candidate(next.files);
 	const before = candidate(prior.value.files);
 	const index = p3SequenceStages.findIndex(step => step === prior.stage);
 	// Existing installs may proceed directly to the first adoption. The

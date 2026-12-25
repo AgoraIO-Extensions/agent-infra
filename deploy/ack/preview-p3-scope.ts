@@ -1,0 +1,265 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.ts";
+
+const repository = "AgoraIO-Extensions/agent-infra";
+const path = ".github/p3-remaining-6045.json";
+const originalPath = ".github/p3-release-6045.json";
+const originalMerge = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
+export const p3ScopeError = "PREVIEW_P3_SCOPE_UNVERIFIED";
+const invalid = p3ScopeError;
+const actions = [
+	"acquire", "probe", "retire-deny", "retire-recovery", "seal", "configuration", "materials",
+	"reserve", "deploy", "precheck", "prepare", "publish", "apply", "pending", "model", "final",
+] as const;
+export type P3Action = typeof actions[number];
+type Get = (path: string) => any;
+const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
+const commit = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/u.test(value);
+const uuid = (value: unknown) => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value);
+const digest = (tuple: string[]) => createHash("sha256").update(JSON.stringify(tuple)).digest("hex");
+const gitBlob = (bytes: Buffer) => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+
+export function p3NamespaceUidSha256(uid: string) {
+	assert(uuid(uid), invalid);
+	return digest(["p3", "namespace", uid]);
+}
+
+function timestamp(text: string) {
+	const at = Date.parse(text);
+	assert(positive(at) && new Date(at).toISOString().replace(".000Z", "Z") === text);
+	return at;
+}
+
+function only(rows: any) {
+	assert(Array.isArray(rows) && rows.length === 1);
+	return rows[0];
+}
+
+// The chart and the probe's scope must use the same local object store.
+// In particular, a promisor remote must never turn a read into a fetch.
+export const probeGitEnvironment = Object.freeze({
+	PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+	GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_GRAFT_FILE: "/dev/null",
+	GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
+});
+
+function probeAddition(executorSha: string, bytes: Buffer, end: number) {
+	const root = join(import.meta.dirname, "../..");
+	const git = (...args: string[]) => {
+		const timeout = Math.floor(end - performance.now());
+		assert(timeout > 0);
+		return execFileSync("git", ["--no-replace-objects", "-C", root, "-c", "core.commitGraph=false", "-c", "core.fsmonitor=false", ...args], {
+			env: probeGitEnvironment, timeout, killSignal: "SIGKILL", maxBuffer: 512 * 1024, stdio: ["ignore", "pipe", "ignore"],
+		});
+	};
+	const text = (...args: string[]) => git(...args).toString();
+	assert(commit(executorSha) && text("rev-parse", "--show-toplevel", "--is-shallow-repository", "HEAD") ===
+		`${root}\nfalse\n${executorSha}\n`);
+	const common = text("rev-parse", "--path-format=absolute", "--git-common-dir").trimEnd();
+	assert(isAbsolute(common) && !lstatSync(join(common, "info/grafts"), { throwIfNoEntry: false }) &&
+		!text("for-each-ref", "--count=1", "refs/replace/") && !text("status", "--porcelain", "--untracked-files=all"));
+	const parent = text("rev-parse", executorSha + "^@").trim();
+	assert(commit(parent) && text("cat-file", "-t", parent) === "commit\n");
+	const original = text("ls-tree", "-z", originalMerge, "--", originalPath);
+	assert(original.startsWith("100644 blob ") && original === text("ls-tree", "-z", parent, "--", originalPath) &&
+		text("cat-file", "-t", originalMerge + ":" + originalPath) === "blob\n");
+	const blob = gitBlob(bytes);
+	const singleAddition = (head: string) => {
+		assert(text("cat-file", "-t", head) === "commit\n");
+		// Two hits disprove uniqueness. With one hit, traverse to the roots,
+		// including merged side histories, on both sides of the squash.
+		const history = (file: string) => text("rev-list", "--full-history", "--max-count=2", head, "--", file);
+		assert(history(path) === head + "\n" && history(originalPath) === originalMerge + "\n");
+		assert(text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
+			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--") ===
+			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${path}\0`);
+	};
+	singleAddition(executorSha);
+	assert(git("cat-file", "blob", blob).equals(bytes));
+	// The live PR supplies both anchors. A squash checkout need not contain
+	// the reviewed head. Its absence must stop this command, never fetch it.
+	return (base: unknown, head: string) => {
+		assert(base === parent);
+		singleAddition(head);
+		assert(text("merge-base", "--all", head, executorSha) === parent + "\n");
+		return { blob, bytes };
+	};
+}
+
+function publicFiles(get: Get, number: number, reviewedHead: string, executorSha: string) {
+	const added = only(get(`pulls/${number}/files?per_page=2`));
+	const blob: string = added.sha;
+	assert(added.filename === path && added.status === "added" && commit(blob));
+	function content(ref: string) {
+		const file = get(`contents/${path}?ref=${ref}`);
+		assert(file.type === "file" && file.path === path && file.encoding === "base64" && file.sha === blob);
+		const encoded = file.content.replaceAll("\n", "");
+		const bytes = Buffer.from(encoded, "base64");
+		assert(bytes.toString("base64") === encoded && gitBlob(bytes) === blob);
+		return bytes;
+	}
+	const bytes = content(reviewedHead);
+	assert(bytes.equals(content(executorSha)));
+	return { blob, bytes };
+}
+
+// A later edit, deletion or re-addition cannot start another window. Only
+// this addition's own merge may execute it, so no record predicts its SHA.
+function reviewedAddition(get: Get, executorSha: string, probe?: ReturnType<typeof probeAddition>) {
+	assert(commit(executorSha));
+	const merge = executorSha;
+	if (!probe) {
+		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
+		assert(history(path) === merge && history(originalPath) === originalMerge);
+	}
+	const pr = only(get(`commits/${merge}/pulls?per_page=2`));
+	const reviewedHead: string = pr.head.sha;
+	assert(positive(pr.number) && pr.state === "closed" && pr.merge_commit_sha === merge &&
+		pr.base.ref === "main" && pr.base.repo.full_name === repository &&
+		pr.head.repo.full_name === repository && commit(reviewedHead));
+	const mergedAt = timestamp(pr.merged_at);
+	const local = probe?.(pr.base.sha, reviewedHead);
+	// A later rerun must not hide a different check for this head.
+	const checks = get(`commits/${reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`);
+	const gate = only(checks.check_runs);
+	const completedAt = timestamp(gate.completed_at);
+	assert(checks.total_count === 1 && positive(gate.id) && gate.head_sha === reviewedHead && gate.name === "PR Gate" &&
+		gate.app.id === 15368 && gate.status === "completed" && gate.conclusion === "success" &&
+		completedAt <= mergedAt);
+	const { blob, bytes } = local ?? publicFiles(get, pr.number, reviewedHead, executorSha);
+	// Public provenance only. Each executor instance must verify its own
+	// original before comparing this identifier across the existing handoff.
+	const reviewId = digest([repository, path, String(pr.number), reviewedHead, String(gate.id),
+		String(completedAt), merge, String(mergedAt), blob]);
+	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes };
+}
+
+// The local submitter supplies its original synchronous repository GET and
+// compares the native dispatch and prepared UID privately. A historical read
+// uses the original intent's time and head, never authority for a new write.
+export function readReviewedP3Scope(get: Get, executorSha: string, action: P3Action, now: number) {
+	return readScope(get, executorSha, action, now).scope;
+}
+
+// Distinguish finishing within the permit from starting the last send before
+// Apply's fixed upper bound. The latter covers work up to (not including)
+// final. It never adds a second closeout or moves the bound sent to Helm.
+function checkSchedule(scope: { start: number; deadline: number; applyDeadline: number }, beforeFinal: number,
+	now: number, until = scope.applyDeadline) {
+	assert(positive(until) && now >= scope.start && now < scope.deadline &&
+		now < Math.min(scope.applyDeadline, until) - beforeFinal, invalid);
+}
+
+function readScope(get: Get, executorSha: string, action: P3Action, now: number, probe?: ReturnType<typeof probeAddition>) {
+	try {
+		const first = actions.indexOf(action);
+		assert(first >= 0 && positive(now));
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, probe);
+		const record = JSON.parse(bytes.toString("utf8"));
+		const { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
+			start: requestedStart, expiresAt, closeoutMs } = record;
+		assert([bindingSha256, namespaceUidSha256, installationSha256].every(value =>
+			typeof value === "string" && /^[a-f0-9]{64}$/u.test(value)) &&
+			uuid(configurationVersion) && uuid(materialVersion) && positive(requestedStart) && requestedStart >= p3Deadline &&
+			positive(expiresAt) && positive(closeoutMs));
+		const workMs = Object.fromEntries(actions.map(name => [name, record.workMs[name]]));
+		const expected = {
+			purpose: "6045-p3-remaining-install", repository, workflow: ".github/workflows/deploy-preview.yml",
+			ref: "refs/heads/main", slot: "p3", namespace: "agent-infra-preview-p3", compute: { agent: "eci", session: "eci" },
+			originalMerge, prepared: { run: 51381248649, attempt: 1 }, sourceSha: p3Application, browserDeclarationSha256: p3Declaration,
+			bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
+			start: requestedStart, expiresAt, closeoutMs, workMs,
+		};
+		assert(bytes.equals(Buffer.from(JSON.stringify(expected, null, 2) + "\n")));
+		// Each value covers the entire reviewed step (including all nodes).
+		// Reserve the current step, its successors and exactly one closeout.
+		const start = Math.max(mergedAt, requestedStart);
+		const lead = (index: number) => actions.slice(index, -1).reduce((ms, name) => ms + workMs[name], 0);
+		const finalStart = expiresAt - closeoutMs - workMs.final;
+		const applyDeadline = finalStart - lead(actions.indexOf("apply"));
+		assert(Object.values(workMs).every(positive) && start < applyDeadline - lead(0));
+		const beforeFinal = lead(first);
+		const deadline = finalStart - beforeFinal;
+		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, bindingSha256,
+			namespaceUidSha256, installationSha256, configurationVersion, materialVersion, start, expiresAt, closeoutMs, deadline, applyDeadline });
+		checkSchedule(scope, beforeFinal, now);
+		return { scope, beforeFinal };
+	} catch { throw new Error(invalid); }
+}
+
+const current = new WeakMap<object, { remaining: number; beforeFinal: number }>();
+const probeReads = 3; // Associated PR, all matching gates, protected main.
+
+// Protected jobs have the verified executor tree but not necessarily Git
+// history. No caller-selected origin, credential, redirect or retry.
+export function currentP3Scope(executorSha: string, action: P3Action) {
+	try {
+		const tree = readFileSync(new URL("../../" + path, import.meta.url));
+		const end = performance.now() + 20_000;
+		const start = Date.now();
+		const probe = ["probe", "retire-deny", "retire-recovery", "seal"].includes(action)
+			? probeAddition(executorSha, tree, end) : undefined;
+		const footer = probe
+			? "\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}"
+			: "\n%{http_code}";
+		let remaining = 60;
+		let reads = 0;
+		const get: Get = route => {
+			const timeout = Math.min(5000, Math.floor(end - performance.now()));
+			assert(timeout > 0);
+			const output = execFileSync("/usr/bin/curl", ["-q", "--fail", "--silent", "--proto", "=https", "--tlsv1.2",
+				"--write-out", footer, `https://api.github.com/repos/${repository}/${route}`], {
+				env: {}, timeout, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 512 * 1024,
+			});
+			const at = output.lastIndexOf("\n");
+			assert(at > 0 && performance.now() < end);
+			const status = output.slice(at + 1);
+			if (probe) {
+				// Only the current response can lower the remaining allowance.
+				// No quota request, 304 credit, reset wait or cross-command cache.
+				const budget = /^200 core 60 (0|[1-9]\d?)$/u.exec(status);
+				assert(budget && Number(budget[1]) < 60);
+				remaining = Math.min(remaining - 1, Number(budget[1]));
+				reads++;
+				assert(remaining >= probeReads - reads);
+			} else assert(status === "200");
+			return JSON.parse(output.slice(0, at));
+		};
+		const { scope, beforeFinal } = readScope(get, executorSha, action, start, probe);
+		assert(gitBlob(tree) === scope.blob);
+		const branch = get("branches/main");
+		assert(branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
+		checkSchedule(scope, beforeFinal, Date.now());
+		assert(!probe || reads === probeReads);
+		current.set(scope, { remaining: probe ? remaining : -1, beforeFinal });
+		return scope;
+	} catch { throw new Error(invalid); }
+}
+
+export type P3Scope = ReturnType<typeof currentP3Scope>;
+
+export function checkProbeBudget(scope: P3Scope, subsequentCommands: number) {
+	assert(Number.isSafeInteger(subsequentCommands) && subsequentCommands >= 0 &&
+		(current.get(scope)?.remaining ?? -1) >= probeReads * subsequentCommands, invalid);
+}
+
+// Only the fixed production transport can open a window. A comparison with a
+// historical intent, a copied object or an earlier upper bound cannot do so.
+export function reviewedP3Window(scope: P3Scope, until = scope.applyDeadline) {
+	// Neither the pending nor the final render can renew Apply's original cap.
+	const deadline = Math.min(scope.deadline, scope.applyDeadline, until);
+	const budget = current.get(scope);
+	assert(budget, invalid);
+	const check = () => checkSchedule(scope, budget.beforeFinal, Date.now(), until);
+	check();
+	return Object.freeze({ deadline, check, reviewId: scope.reviewId });
+}
+
+export function checkP3Installation(scope: P3Scope, clusterUid: string, namespaceUid: string, installationId: string) {
+	assert(uuid(clusterUid) && uuid(installationId) && p3NamespaceUidSha256(namespaceUid) === scope.namespaceUidSha256 &&
+		digest(["p3", clusterUid, namespaceUid, installationId]) === scope.installationSha256, invalid);
+}

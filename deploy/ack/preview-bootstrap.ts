@@ -4,9 +4,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { runPreviewCertificate } from "./preview-certificate.ts";
+import { checkInitialApply, type InitialWindow } from "./preview-initial-evidence.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { fencePreviewNamespace } from "./preview-namespace-fence.ts";
-import { p3Application, p3Branch, p3Deadline, p3SequenceError, p3SequenceRequest } from "./preview-p3-sequence.ts";
+import { p3Application, p3Branch, p3SequenceRequest } from "./preview-p3-sequence.ts";
 import type { PreviewRecoveryAdmission } from "./preview-recovery.ts";
 import type { PreviewReplacement } from "./preview-replacement.ts";
 import { verifyPreviewPlatformAccess } from "./preview-platform-access.ts";
@@ -182,22 +183,31 @@ function assertPreparedNamespace(installed: Installation, current: Metadata, bra
 		(!replacement || (current.uid !== replacement.oldUid && (!replacement.newUid || current.uid === replacement.newUid) && current.annotations[key + selected + "-created-attempt"]?.startsWith(replacement.runId + "/"))), "PREVIEW_NAMESPACE_PREPARE_INVALID");
 }
 
+// Apply needs this same check before its first log access review, long
+// before installing the status binding.
+export function checkPreparedP3Namespace(slot: PreviewInstallationSlot, namespace: string, initial: Metadata) {
+	const { value: installed } = installation(slot, "p3", namespace);
+	const annotations = initial?.annotations;
+	assert(slot.id === "p3" && initial?.name === namespace && !initial.deletionTimestamp &&
+		initial.labels?.[key + "environment"] === "p3" && initial.labels[key + "bootstrap-id"] === installed.installationId &&
+		annotations?.[key + "p3-created-attempt"] === "51381248649/1" &&
+		!["p3-bootstrap-attempt", "p3-destroy-uid", "preview-replace-run"].some(name => Object.hasOwn(annotations, key + name)) &&
+		typeof initial.resourceVersion === "string" && Number.isFinite(Date.parse(initial.creationTimestamp ?? "")) &&
+		Array.isArray(initial.finalizers), "PREVIEW_NAMESPACE_PREPARE_INVALID");
+	assertPreparedNamespace(installed, initial, p3Branch, p3Application);
+	return installed;
+}
+
 // Only the original protected preparation may need the normal deploy binding before
 // the withdrawal readers. Neither bootstrap nor the deployer can GET that RoleBinding.
 export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
-	initial: Metadata, previousRun: number, beforeWrite: () => void, recheck: () => void) {
+	initial: Metadata, previousRun: number, window: InitialWindow, recheck: () => void) {
 	const { namespace, cluster } = loadPreviewLane(slot);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	const writer = hostedWriter(env);
-	const { value: installed } = installation(slot, "p3", namespace);
-	const annotations = initial.annotations;
-	assert(slot.id === "p3" && p3SequenceRequest(inputs, writer.attempt) &&
-		previousRun === 51381248649 && previousRun < Number(writer.runId) &&
-		annotations?.[key + "p3-created-attempt"] === previousRun + "/1" &&
-		!["p3-bootstrap-attempt", "p3-destroy-uid", "preview-replace-run"].some(name => Object.hasOwn(annotations, key + name)) &&
-		typeof initial.resourceVersion === "string" && Number.isFinite(Date.parse(initial.creationTimestamp ?? "")) &&
-		Array.isArray(initial.finalizers), invalid);
-	assertPreparedNamespace(installed, initial, p3Branch, p3Application);
+	assert(p3SequenceRequest(inputs, writer.attempt) && previousRun === 51381248649 && previousRun < Number(writer.runId), invalid);
+	const installed = checkPreparedP3Namespace(slot, namespace, initial);
+	const beforeWrite = () => checkInitialApply(window, env.GITHUB_SHA!, cluster.kubeSystemUid, initial.uid, installed.installationId);
 	const access = validatePreviewDeployRoleBinding(slot, kube);
 	const assertCurrent = () => {
 		recheck();
@@ -206,11 +216,12 @@ export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work:
 		const object = JSON.parse(raw);
 		assert(object?.apiVersion === "v1" && object.kind === "Namespace" &&
 			isDeepStrictEqual(readNamespaceMetadata(raw, installed), initial), invalid);
-		assert(Date.now() < p3Deadline, p3SequenceError);
+		beforeWrite();
 	};
 	const apiVersion = "authorization.k8s.io/v1";
 	const kind = "SelfSubjectAccessReview";
 	const resourceAttributes = { namespace, verb: "get", resource: "secrets", name: "preview-slot-status" };
+	beforeWrite();
 	const response = JSON.parse(kube(["create", "--raw", "/apis/" + apiVersion + "/selfsubjectaccessreviews", "-f", "-"],
 		JSON.stringify({ apiVersion, kind, spec: { resourceAttributes } })));
 	assert(response?.apiVersion === apiVersion && response.kind === kind &&
@@ -225,7 +236,7 @@ export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work:
 		// A previously committed binding can still be waiting for authorization
 		// to propagate. Do not repeat it on a negative access review alone.
 		const apply = (dryRun: boolean) => {
-			if (!dryRun) beforeWrite();
+			beforeWrite();
 			const object = JSON.parse(kube(["apply", "--server-side", "--field-manager=agent-infra-preview-deploy",
 				...(dryRun ? ["--dry-run=server"] : []), "-f", "-", "-o", "json"], access));
 			assert(isDeployBinding(object, "p3") && object.metadata.namespace === namespace &&

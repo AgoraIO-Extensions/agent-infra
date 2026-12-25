@@ -1026,7 +1026,9 @@ async function inputs(namespace, kubectl, command, readChart) {
 	if (process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 		try {
 			const { initialProbeInputs } = await import("./preview-initial-network.ts");
-			return initialProbeInputs(process.env, kubectl, readChart);
+			const action = command === "assemble" || command === "seal" ? "seal"
+				: command === "retire-deny" || command === "retire-recovery" ? command : "probe";
+			return initialProbeInputs(process.env, kubectl, readChart, action);
 		} catch { fail("PREVIEW_INITIAL_NETWORK_INVALID"); }
 	}
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
@@ -1078,16 +1080,43 @@ function initialPlan(prepared, settings) {
 		image: initialNetwork.probeImage, pullSecret: initialNetwork.probePullSecret }, true);
 	plan.run.workerNetworkSha256 = workerNetworkSha256;
 	plan.run.initialNetwork = initialNetwork;
+	if (prepared.window.reviewId) plan.run.reviewId = prepared.window.reviewId;
 	plan.run.initialTarget = { namespace: observed.namespace, clusterUid: observed.kubeSystemNamespaceUid };
 	return plan;
 }
 
-function verifyInitialPlan(prepared, dir, run) {
+// A budget observation cannot reserve other callers' traffic. Recount
+// unfinished steps after verifying this command's original plan. Cleanup
+// spends none of this allowance and remains available on interruption.
+function checkInitialReads(prepared, dir, run, command) {
+	if (!prepared.checkReads) return;
+	if (command === "seal") return prepared.checkReads(0);
+	if (command === "assemble") return prepared.checkReads(1);
+	// Four probes, two retirements per observed node, then assemble and seal.
+	let left = 6 * run.nodes.length + 2;
+	if (command !== "render") {
+		left--; // This command has already read its own review.
+		for (const entry of run.nodes) {
+			const result = loadResults(dir, entry.index);
+			const count = probeSteps.filter(step => result.steps?.[step]).length;
+			if (count) requireMeasuredRuntime(run, entry, result, result.runtime, probeSteps.slice(0, count));
+			left -= count;
+			for (const step of ["deny", "recovery"]) if (result.retired?.[step]) {
+				requireRetirement(entry, result, step);
+				left--;
+			}
+		}
+	}
+	prepared.checkReads(left);
+}
+
+function verifyInitialPlan(prepared, dir, run, command) {
 	if (!prepared.initialNetwork && !run.initialNetwork) return;
 	if (!prepared.initialNetwork || !run.initialNetwork) fail("INPUTS_CHANGED_SINCE_RENDER");
 	const expected = initialPlan(prepared, { runId: run.runId, variant: run.variant, port: run.port, now: Date.parse(run.createdAt) });
 	if (!same(expected.run, run) || Object.entries(expected.files).some(([path, bytes]) =>
 		readFileSync(join(dir, path), "utf8") !== bytes)) fail("INPUTS_CHANGED_SINCE_RENDER");
+	checkInitialReads(prepared, dir, run, command);
 }
 
 async function sealInitialPackage(prepared, dir, run, argv) {
@@ -1129,6 +1158,8 @@ async function sealInitialPackage(prepared, dir, run, argv) {
 	const summary = validateNetworkPolicyEnforcementV1({ ...prepared, evidence, deploymentConfig: prepared.config });
 	const output = option(argv, "out");
 	if (!output || dirname(output) !== dirname(process.env.ACK_P3_INITIAL_PACKAGE)) fail("OUTPUT_INVALID");
+	prepared.window.check();
+	if (!(Date.now() < Date.parse(evidence.expiresAt))) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 	writeFileSync(output, JSON.stringify(value), { mode: 0o600, flag: "wx" });
 	return { status: "sealed", packageSha256: previewConfigurationPackageBinding(value).packageSha256,
 		evidenceSha256, fieldAcceptanceSigned: summary.fieldAcceptanceSigned };
@@ -1158,6 +1189,8 @@ export async function main(argv, io = {}) {
 				renderedWorkloadPlacementV1(prepared.renderedManifest, namespace, prepared.platformSessionAdmission), false, prepared.atomicPeer),
 			namespace, image: process.env.NP_PROBE_IMAGE, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined,
 		});
+		checkInitialReads(prepared, dir, plan.run, command);
+		prepared.window?.check();
 		for (const [file, content] of Object.entries(plan.files)) {
 			mkdirSync(dirname(join(dir, file)), { recursive: true });
 			writeFileSync(join(dir, file), content, { mode: 0o600 });
@@ -1176,26 +1209,34 @@ export async function main(argv, io = {}) {
 	if (command === "retire-policy") {
 		const run = loadRun(dir, namespace);
 		if (!run.initialNetwork || !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
-		verifyInitialPlan(await inputs(namespace, kubectl, command, io.readChart), dir, run);
-		const { p3Deadline } = await import("./preview-p3-sequence.ts");
-		return retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), option(argv, "step"), p3Deadline);
+		const step = option(argv, "step");
+		if (!["deny", "recovery"].includes(step)) fail("STEP_INVALID");
+		const prepared = await inputs(namespace, kubectl, "retire-" + step, io.readChart);
+		verifyInitialPlan(prepared, dir, run, command);
+		return retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), step, prepared.window);
 	}
 	if (command === "probe") {
+		let window;
 		if (checksAgentAdmission(namespace) || process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 			const run = loadRun(dir, namespace);
 			const current = await inputs(namespace, kubectl, command, io.readChart);
-			verifyInitialPlan(current, dir, run);
+			window = current.window;
+			verifyInitialPlan(current, dir, run, command);
 			if (run.platformAgentAdmissionSha256 !== current.platformAgentAdmissionSha256 ||
 				run.renderedManifestSha256 !== sha256(current.renderedManifest)) fail("INPUTS_CHANGED_SINCE_RENDER");
 		}
 		const index = Number(option(argv, "node"));
 		const step = option(argv, "step");
+		const exec = io.exec ?? makeExec(namespace);
 		const result = await recordProbeStepV1({
 			dir,
 			index,
 			step,
 			kubectl,
-			exec: io.exec ?? makeExec(namespace),
+			exec: request => {
+				window?.check();
+				return exec(request);
+			},
 			namespace,
 			sleep: io.sleep ?? delay,
 			settleMs: option(argv, "settle-seconds")
@@ -1215,7 +1256,7 @@ export async function main(argv, io = {}) {
 		if (command === "seal" && !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 		const prepared = await inputs(namespace, kubectl, command, io.readChart);
 		const run = loadRun(dir, namespace);
-		verifyInitialPlan(prepared, dir, run);
+		verifyInitialPlan(prepared, dir, run, command);
 		if (command === "seal") return sealInitialPackage(prepared, dir, run, argv);
 		const { evidence, summary } = collectValidatedEvidence({
 			dir,
@@ -1239,6 +1280,7 @@ export async function main(argv, io = {}) {
 				networkPolicyTemplates: summary.networkPolicyTemplates,
 			});
 		}
+		prepared.window?.check();
 		return writeAssembledEvidence(dir, evidence, summary);
 	}
 	if (command === "cleanup") return cleanup({ dir, kubectl, namespace });
@@ -1393,7 +1435,9 @@ function deleteInitialObject(dir, run, kubectl, kind, name, uid, recovered, tran
 	try {
 		writeFileSync(intent, JSON.stringify({ path, preconditions }), { mode: 0o600, flag: "wx" });
 	} catch { fail("PROBE_DELETE_UNCONFIRMED"); }
-	if (transition && Date.now() >= transition.deadline) {
+	try {
+		transition?.window.check();
+	} catch {
 		// No request was issued. Leave the object eligible for ordinary cleanup.
 		unlinkSync(intent);
 		fail("PREVIEW_INITIAL_NETWORK_INVALID");
@@ -1418,7 +1462,7 @@ function deleteInitialObject(dir, run, kubectl, kind, name, uid, recovered, tran
 	}
 }
 
-function retireInitialPolicy(dir, run, kubectl, index, step, deadline) {
+function retireInitialPolicy(dir, run, kubectl, index, step, window) {
 	const entry = run.nodes.find(node => node.index === index);
 	if (!entry || !["deny", "recovery"].includes(step)) fail("STEP_INVALID");
 	const results = loadResults(dir, index);
@@ -1432,7 +1476,7 @@ function retireInitialPolicy(dir, run, kubectl, index, step, deadline) {
 	if (initialObject(kubectl, "networkpolicy", original ? entry.names.deny : entry.names.original))
 		fail("PROBE_POLICY_STATE_INVALID");
 	const spec = readManifestSpec(dir, index, original ? "policy-original.yaml" : "policy-deny.yaml");
-	const receipt = deleteInitialObject(dir, run, kubectl, "networkpolicy", name, uid, false, { spec, deadline });
+	const receipt = deleteInitialObject(dir, run, kubectl, "networkpolicy", name, uid, false, { spec, window });
 	results.retired ??= {};
 	results.retired[step] = receipt;
 	writeJson(resultsFile(dir, index), results);

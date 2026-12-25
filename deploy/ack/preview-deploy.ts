@@ -13,11 +13,12 @@ import { parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./n
 import type { PreviewAcceptance } from "./preview-accept.ts";
 import { precheckBrowserSite, readPreviewBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdoption, verifyPreviewCandidatePlanScope } from "./preview-candidate-adoption.ts";
-import { bootstrapPreviewInstallation, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
+import { bootstrapPreviewInstallation, checkPreparedP3Namespace, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
+import { p3ScopeError } from "./preview-p3-scope.ts";
 import { parsePreviewOrdinaryDiff, previewOrdinaryReclaimAnnotation, requirePreviewOrdinaryDiffReclaimed, verifyPreviewOrdinaryDiffReadback, verifyPreviewOrdinaryDiffReclaim } from "./preview-ordinary-diff.ts";
 import { readInputs, slotKubeconfig, type P3Input } from "./preview-deployment-inputs.ts";
 import { destroyPreviewInstallation } from "./preview-destroy.ts";
@@ -173,6 +174,7 @@ export function savePreviewLog(file: string, run: string, attempt: string, save:
 
 export function previewFailureCode(error: unknown): string {
 	const message = error instanceof Error ? error.message : "";
+	if (message === p3ScopeError) return message;
 	return /^(PREVIEW_[A-Z_]+)(?::\s|$)/u.exec(message)?.[1] ?? "PREVIEW_DEPLOYMENT_FAILED";
 }
 
@@ -336,13 +338,21 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			Object.assign(result, preparePreviewNamespace({ id: inputs.slot, laneRoot, kubeconfig: config }, original, kube), { passed: true });
 			return;
 		}
-		assert(kube(["auth", "can-i", "create", "secrets", "-n", logNamespace]) === "yes", "PREVIEW_LOG_STORAGE_UNAVAILABLE");
-		logsReady = !recovery;
+		const reviewedInstall = inputs.command === "deploy" && inputs.slot === "p3" && inputs.sourceSha === p3Application &&
+			inputs.branch === "main" && Date.now() >= p3Deadline;
+		const checkLogStorage = () => {
+			assert(kube(["auth", "can-i", "create", "secrets", "-n", logNamespace]) === "yes", "PREVIEW_LOG_STORAGE_UNAVAILABLE");
+			logsReady = !recovery;
+		};
+		// Even auth can-i submits an access review. Defer it until the
+		// protected input, namespace and original preparation have matched.
+		if (!reviewedInstall) checkLogStorage();
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
 		let sequence: P3Input | undefined;
 		const laneRoot = readInputs(work, config, original.PREVIEW_PRIVATE_SHA!, original, inputs.slot, value => { sequence = value; });
 		if (inputs.command === "deploy" && inputs.slot === "p3" && inputs.sourceSha === p3Application && inputs.branch === "main")
 			assert(sequence, p3SequenceError);
+		const initial = sequence?.initialWindow;
 		let ordinary: ReturnType<typeof pinOrdinaryPreflight> | undefined;
 		const ordinaryGate = (phase: "reserve" | "deliver" | "apply") => {
 			ordinary?.readCurrent();
@@ -504,6 +514,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			const live = readNamespace();
 			const predecessor = live?.annotations?.[annotation("previous-uid")];
 			if (sequence) p3Namespace = live;
+			if (reviewedInstall) {
+				const installed = checkPreparedP3Namespace(slot, namespace, live);
+				assert(initial && live.uid === installed.namespaceUid && isDeepStrictEqual(live, assertEvidenceCurrent()),
+					"PREVIEW_NAMESPACE_PREPARE_INVALID");
+				initial.check();
+				checkLogStorage();
+			}
 			const preparedSource = live?.annotations?.[annotation("prepared-source")];
 			assert(inputs.replace || !live?.annotations?.["agent-infra.agora.io/preview-replace-run"], "PREVIEW_REPLACE_TARGET_CHANGED");
 			// The backup claim survives the gap between deleting the old namespace and creating the replacement.
@@ -582,7 +599,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				const helm = (args: string[], input?: string) => execFileSync("helm", ["--kubeconfig", config!, ...args], {
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
-				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, kube);
+				initial?.check();
+				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, initial ? (args, body) => {
+					initial.check();
+					const response = kube(args, body);
+					initial.check();
+					return response;
+				} : kube);
 				const admitted = recovery && admitPreviewRecovery(slot, original, kube);
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
 				const browserSite = await readPreviewBrowserSite(slot, liveUid);
@@ -596,7 +619,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				logsReady = auditProjection;
 				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
 				appendFileSync(fd, "check release images\n");
-				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage });
+				initial?.check();
+				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage, beforeRequest: initial?.check });
 				// The App source modules import their own source's packages.
 				for (const cwd of new Set([checkout, app.root])) {
 					buildPreflight(cwd, env);
@@ -656,7 +680,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 							});
 						}
 					}
-					assert(Date.now() < p3Deadline, p3SequenceError);
+					if (initial) initial.check();
+					else assert(Date.now() < p3Deadline, p3SequenceError);
 				}
 				const checkCandidate = await (async () => {
 					if (!claudePaseo && !stdio) return () => {};
@@ -758,7 +783,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					import(pathToFileURL(join(checkout, "deploy/ack/preview-single-agent.ts")).href);
 				if (sequence?.stage === "install") assert(!(await singleAgent()).hasPreviewSingleAgentInput(slot), p3SequenceError);
 				const preparedAccess = sequence?.stage === "install"
-					? await prepareP3StatusAccess(slot, work, env, kube, p3Namespace, sequence.previousRun, sequence.initialWindow.check, () => {
+					? await prepareP3StatusAccess(slot, work, env, kube, p3Namespace, sequence.previousRun, sequence.initialWindow, () => {
 						assertMaterialsCurrent?.();
 						assertEvidenceCurrent();
 					}) : undefined;

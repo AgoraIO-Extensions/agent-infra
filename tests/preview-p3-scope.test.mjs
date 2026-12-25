@@ -1,0 +1,1104 @@
+import assert from "node:assert/strict";
+import child from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { parse } from "yaml";
+import { main as probe } from "../deploy/ack/networkpolicy-probe.mjs";
+import {
+	decodePreviewConfigurationPackage,
+	encodePreviewConfigurationPackage,
+	packageSha256,
+} from "../deploy/ack/preview-configuration-package.ts";
+import { deployPreview } from "../deploy/ack/preview-deploy.ts";
+import {
+	checkBrowserSiteBeforeImages,
+	publishInputs,
+	readInputs,
+} from "../deploy/ack/preview-deployment-inputs.ts";
+import { checkInitialApply } from "../deploy/ack/preview-initial-evidence.ts";
+import {
+	checkProbeBudget,
+	currentP3Scope,
+	p3NamespaceUidSha256,
+	readReviewedP3Scope,
+	reviewedP3Window,
+} from "../deploy/ack/preview-p3-scope.ts";
+import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
+import { measureInitialPackage } from "./support/p3-initial-network.mjs";
+import { p3Release } from "./support/p3-preview-release.mjs";
+import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
+import {
+	fixtureClusterUid,
+	fixtureNamespaceUid,
+	publisher,
+} from "./support/preview-input-publisher.mjs";
+
+const invalid = /PREVIEW_P3_SCOPE_UNVERIFIED/;
+const parent = "51381248650";
+
+// A real, isolated squash graph. Bind the fixture's four public commit names
+// at the Git boundary only. Trees, changes, parents and blobs are native Git.
+function probeCheckout(t, f, mode = "complete") {
+	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const execute = child.execFileSync;
+	const git = (...args) =>
+		execute("git", ["-C", root, ...args], {
+			env: {
+				PATH: process.env.PATH,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_ALLOW_PROTOCOL: "",
+				GIT_NO_LAZY_FETCH: "1",
+				GIT_AUTHOR_NAME: "Fixture",
+				GIT_AUTHOR_EMAIL: "p3@example.invalid",
+				GIT_COMMITTER_NAME: "Fixture",
+				GIT_COMMITTER_EMAIL: "p3@example.invalid",
+			},
+			encoding: "utf8",
+		}).trim();
+	git("init", "-q", "-b", "main", "--template=");
+	const file = join(root, ".github/p3-remaining-6045.json");
+	const original = join(root, ".github/p3-release-6045.json");
+	const commit = (label) => {
+		git("add", "-A");
+		git("commit", "-qm", label);
+		return git("rev-parse", "HEAD");
+	};
+	fs.mkdirSync(join(root, "deploy/ack/chart"), { recursive: true });
+	fs.writeFileSync(join(root, "deploy/ack/chart/Chart.yaml"), "fixture\n");
+	const app = commit("application");
+	fs.mkdirSync(join(root, ".github"));
+	fs.writeFileSync(original, "historical filename only\n");
+	const old = commit("original");
+	if (mode === "recreated") {
+		fs.writeFileSync(file, f.bytes);
+		commit("earlier");
+		fs.unlinkSync(file);
+		commit("removed");
+	}
+	if (mode === "old changed") fs.appendFileSync(original, "changed\n");
+	fs.writeFileSync(join(root, "base"), "main\n");
+	const base = commit("base");
+	fs.writeFileSync(file, mode === "wrong reviewed blob" ? "other" : f.bytes);
+	const extra = join(root, "extra");
+	if (mode === "extra reviewed file") fs.writeFileSync(extra, "other\n");
+	git("add", "-A");
+	const tree = git("write-tree");
+	const head =
+		mode === "wrong object type"
+			? tree
+			: git(
+					"commit-tree",
+					tree,
+					"-p",
+					mode === "wrong ancestor" ? old : base,
+					"-m",
+					"pr",
+				);
+	if (mode === "extra reviewed file") fs.unlinkSync(extra);
+	if (mode === "extra merged file") fs.writeFileSync(extra, "other\n");
+	fs.writeFileSync(file, f.bytes);
+	let merge = commit("squash");
+	if (mode === "two parents") {
+		const side = git(
+			"commit-tree",
+			git("rev-parse", base + "^{tree}"),
+			"-p",
+			base,
+			"-m",
+			"side",
+		);
+		merge = git("commit-tree", tree, "-p", base, "-p", side, "-m", "merge");
+		git("update-ref", "HEAD", merge);
+	}
+	const pr = f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0];
+	pr.base.sha = base;
+	if (mode === "wrong base") pr.base.sha = f.record.originalMerge;
+	if (mode === "unknown base") delete pr.base.sha;
+	const object = (id) =>
+		join(root, ".git/objects", id.slice(0, 2), id.slice(2));
+	if (mode === "missing head") fs.unlinkSync(object(head));
+	if (mode === "missing history") fs.unlinkSync(object(old));
+	if (mode === "missing original blob")
+		fs.unlinkSync(
+			object(git("rev-parse", old + ":.github/p3-release-6045.json")),
+		);
+	if (mode === "shallow")
+		fs.writeFileSync(join(root, ".git/shallow"), base + "\n");
+	if (mode === "untracked") fs.writeFileSync(extra, "untracked\n");
+	if (mode === "replace") git("update-ref", "refs/replace/" + head, merge);
+	if (mode === "graft") {
+		fs.mkdirSync(join(root, ".git/info"), { recursive: true });
+		fs.writeFileSync(join(root, ".git/info/grafts"), head + "\n");
+	}
+	const aliases = [
+		[f.record.sourceSha, app],
+		[f.record.originalMerge, old],
+		[f.reviewedHead, head],
+		[f.executorSha, merge],
+	];
+	const resolve = (value) =>
+		aliases.reduce((s, [from, to]) => s.replaceAll(from, to), value);
+	return (args, options) => {
+		assert.equal(options.env.GIT_NO_LAZY_FETCH, "1");
+		assert.equal(options.env.GIT_ALLOW_PROTOCOL, "");
+		assert.equal(options.env.GIT_GRAFT_FILE, "/dev/null");
+		const at = args.indexOf("-C") + 1;
+		assert(at > 0);
+		const command = args.map(resolve);
+		command[at] = root;
+		const raw = execute("git", command, options);
+		if (
+			args.includes("archive") ||
+			args.includes("--git-common-dir") ||
+			raw.equals(f.bytes)
+		)
+			return raw;
+		return Buffer.from(
+			aliases.reduce(
+				(s, [from, to]) => s.replaceAll(to, from),
+				raw.toString().replaceAll(root, args[at]),
+			),
+		);
+	};
+}
+
+// Intercept only at the filesystem and transport edges of the real executor.
+// No authority, origin, or test selector is passed to the reader.
+function protectedTree(t, f, local, lost, checkout) {
+	t.mock.timers.enable({ apis: ["Date"], now: f.now });
+	const read = fs.readFileSync;
+	const tree = new URL("../.github/p3-remaining-6045.json", import.meta.url);
+	t.mock.method(fs, "readFileSync", (path, ...args) => {
+		if (f.draft && path === f.draft) f.draftReads++;
+		return path?.href === tree.href
+			? Buffer.from(f.bytes)
+			: read(path, ...args);
+	});
+	const execute = child.execFileSync;
+	t.mock.method(child, "execFileSync", (bin, args, options) => {
+		if (checkout && bin === "git" && args.includes("--no-replace-objects"))
+			return checkout(args, options);
+		if (checkout && bin === "tar" && args[0] === "-xf")
+			return execute(bin, args, options);
+		if (bin === "kubectl" && lost && options.env.PATH === lost.env.PATH) {
+			const result = execute(bin, args, options);
+			if (args.includes("patch")) throw new Error("response lost");
+			return result;
+		}
+		if (
+			local &&
+			((bin === "git" && ["rev-parse", "archive"].includes(args[0])) ||
+				(bin === "tar" && args[0] === "-xf") ||
+				(bin === "helm" && args[0] === "template") ||
+				(bin === process.execPath &&
+					["--permission", "--check"].includes(args[0])) ||
+				(bin === "kubectl" &&
+					options.env.PATH.startsWith(join(local.dir, "fake-bin") + ":")))
+		)
+			return execute(bin, args, options);
+		assert.equal(bin, "/usr/bin/curl");
+		assert.deepEqual(options.env, {});
+		const origin =
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/";
+		assert(args.at(-1).startsWith(origin));
+		const route = args.at(-1).slice(origin.length);
+		const json = JSON.stringify(f.get(route));
+		if (args.at(-2) === "\n%{http_code}") return json + "\n200";
+		assert.equal(
+			args.at(-2),
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
+		);
+		const remaining = 59 - probeRoutes(f).indexOf(route);
+		return json + "\n" + (f.quota?.(route) ?? "200 core 60 " + remaining);
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+}
+
+function publisherBatch(t, lost) {
+	const x = p3Release(t);
+	const local = publisher(t, "p3", "deploy");
+	const commit = local.commit();
+	const source = JSON.parse(fs.readFileSync(local.sourceFile));
+	const { package: previous } = decodePreviewConfigurationPackage(
+		source.data["configuration-package"],
+	);
+	const f = reviewedP3Fixture({
+		namespaceUid: fixtureNamespaceUid,
+		installationId: previous.installationId,
+		clusterUid: fixtureClusterUid,
+		materialVersion: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+		configurationVersion: "44444444-4444-4444-8444-444444444444",
+	});
+	const env = {
+		...local.env,
+		GITHUB_RUN_ATTEMPT: "1",
+		GITHUB_RUN_ID: parent,
+		GITHUB_SHA: f.executorSha,
+		PREVIEW_PRIVATE_SHA: commit,
+		PREVIEW_CONFIGURATION_VERSION: f.record.configurationVersion,
+	};
+	fs.writeFileSync(local.event, JSON.stringify({ inputs: x.inputs }));
+	// An existing two-file protected target, not another prepare-namespace.
+	const target = JSON.parse(fs.readFileSync(local.secretFile));
+	const names = [
+		"environments/p3/lane.json",
+		".secrets/p3/material/installation.json",
+	];
+	const bytes = gzipSync(
+		JSON.stringify(
+			Object.fromEntries(names.map((name) => [name, previous.files[name]])),
+		),
+	);
+	target.metadata.uid = "target-uid";
+	target.data = {
+		"inputs.gz": bytes.toString("base64"),
+		"binding.json": Buffer.from(
+			JSON.stringify({
+				run: String(f.record.prepared.run),
+				attempt: "1",
+				slot: "p3",
+				commit,
+				sha256: packageSha256(bytes),
+				configurationVersion: previous.version,
+			}),
+		).toString("base64"),
+	};
+	fs.writeFileSync(local.secretFile, JSON.stringify(target));
+	protectedTree(t, f, local, lost, probeCheckout(t, f));
+	return { x, f, local, env, previous };
+}
+
+function probeRoutes(f) {
+	return [
+		`commits/${f.executorSha}/pulls?per_page=2`,
+		`commits/${f.reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`,
+		"branches/main",
+	];
+}
+
+function assertPublicRound(f, start) {
+	const routes = [...f.responses.keys()].filter(
+		(route) => route !== "branches/main",
+	);
+	assert.equal(routes.length, 7);
+	assert.deepEqual(f.reads.slice(start), [...routes, "branches/main"]);
+}
+
+test("probe commands reconstruct both additions and the reviewed diff without reusing a live check", (t) => {
+	const f = reviewedP3Fixture();
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const reads = probeRoutes(f);
+	for (const action of ["probe", "retire-deny", "retire-recovery", "seal"]) {
+		const original = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
+		const start = f.reads.length;
+		const current = currentP3Scope(f.executorSha, action);
+		assert.deepEqual(current, original);
+		assert.deepEqual(f.reads.slice(start), reads);
+		if (action === "probe") {
+			checkProbeBudget(current, 8);
+			checkProbeBudget(current, 14);
+			assert.throws(() => checkProbeBudget(current, 20), invalid);
+			assert.throws(() => checkProbeBudget(original, 8), invalid);
+		}
+	}
+	for (const route of reads) {
+		const response = f.responses.get(route);
+		f.responses.delete(route);
+		const before = f.reads.length;
+		assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
+		assert.deepEqual(
+			f.reads.slice(before),
+			reads.slice(0, reads.indexOf(route) + 1),
+		);
+		f.responses.set(route, response);
+	}
+});
+
+test("probe render uses isolated Git even for the original chart and refuses a short or unknown read budget", async (t) => {
+	const f = reviewedP3Fixture();
+	const home = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-chart-")));
+	const original = process.env;
+	const previous = original.HOME;
+	t.after(() => {
+		process.env = original;
+		process.env.HOME = previous;
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+	const inbox = join(home, ".local/state/agent-infra/private/inbox");
+	const dir = join(home, "output");
+	for (const path of [inbox, dir])
+		fs.mkdirSync(path, { recursive: true, mode: 0o700 });
+	f.draft = join(inbox, "draft.json");
+	f.draftReads = 0;
+	fs.writeFileSync(f.draft, "invalid draft", { mode: 0o600 });
+	original.HOME = home;
+	process.env = {
+		PATH: original.PATH,
+		HOME: home,
+		ACK_NAMESPACE: "agent-infra-preview-p3",
+		ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: "p3",
+		ACK_P3_INITIAL_PACKAGE: f.draft,
+		ACK_P3_EXECUTOR_SHA: f.executorSha,
+		ACK_CLUSTER_ID: "fixture",
+		NP_PROBE_IMAGE: "example.invalid/probe@sha256:" + "1".repeat(64),
+	};
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const kube = t.mock.fn();
+	for (const [header, reads, drafts] of [
+		["200 core 60 1", 1, 0],
+		["200 core 60 ", 1, 0],
+		["304 core 60 58", 1, 0],
+		["200 core 60 57", 3, 1],
+	]) {
+		f.quota = () => header;
+		const start = f.reads.length;
+		await assert.rejects(
+			probe(["render", "--dir", dir, "--run-id", "init123"], { kubectl: kube }),
+			/PREVIEW_INITIAL_NETWORK_INVALID/,
+		);
+		assert.equal(f.reads.length - start, reads);
+		assert.equal(f.draftReads, drafts);
+		assert.deepEqual(fs.readdirSync(dir), []);
+		assert.equal(kube.mock.callCount(), 0);
+	}
+});
+
+test("probe render reserves all subsequent two-node checks before writing a plan", async (t) => {
+	const { f, local, env, previous } = publisherBatch(t);
+	f.quota = (route) => "200 core 60 " + (route === "branches/main" ? 41 : 57);
+	await assert.rejects(
+		measureInitialPackage(
+			t,
+			local.dir,
+			env,
+			{
+				...previous,
+				namespaceUid: f.namespaceUid,
+				version: f.record.configurationVersion,
+			},
+			"51381248649/1",
+		),
+		invalid,
+	);
+	assert.deepEqual(fs.readdirSync(join(local.dir, "probe")), []);
+	assert.equal(f.reads.at(-1), "branches/main");
+});
+
+for (const mode of [
+	"recreated",
+	"old changed",
+	"missing history",
+	"missing original blob",
+	"shallow",
+	"missing head",
+	"wrong object type",
+	"wrong base",
+	"unknown base",
+	"wrong ancestor",
+	"two parents",
+	"replace",
+	"graft",
+	"untracked",
+	"wrong reviewed blob",
+	"extra reviewed file",
+	"extra merged file",
+]) {
+	test(
+		"probe must reject local evidence before opening the draft: " + mode,
+		(t) => {
+			const f = reviewedP3Fixture();
+			protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+			assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
+			const live = [
+				"missing head",
+				"wrong object type",
+				"wrong base",
+				"unknown base",
+				"wrong ancestor",
+				"wrong reviewed blob",
+				"extra reviewed file",
+			];
+			assert.deepEqual(
+				f.reads,
+				probeRoutes(f).slice(0, live.includes(mode) ? 1 : 0),
+			);
+		},
+	);
+}
+
+// Branch from the real pre-delete state, before the production one-shot
+// intent exists. No synthetic retirement or replacement receipt is supplied.
+function captureSwitches(t, local) {
+	const snapshots = [];
+	const root = fs.realpathSync(local.dir);
+	const dir = join(root, "probe");
+	const write = fs.writeFileSync;
+	const capture = t.mock.method(fs, "writeFileSync", (file, data, options) => {
+		if (
+			typeof file === "string" &&
+			file.startsWith(dir + "/delete-") &&
+			snapshots.length < 2
+		) {
+			const copy = join(root, "switch-" + snapshots.length);
+			fs.cpSync(dir, copy, { recursive: true });
+			// measureInitialPackage has installed only the synthetic probe environment.
+			const environment = Object.fromEntries(
+				Object.entries(process.env).filter(([key]) =>
+					/^(ACK_|NP_PROBE_|HOME$|PATH$)/u.test(key),
+				),
+			);
+			snapshots.push({ copy, environment, ...JSON.parse(data) });
+		}
+		return write(file, data, options);
+	});
+	syncBuiltinESMExports();
+	return () => {
+		capture.mock.restore();
+		syncBuiltinESMExports();
+		assert.equal(snapshots.length, 2);
+		return snapshots;
+	};
+}
+
+async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
+	const { copy, path, preconditions, environment } = snapshot;
+	const file = step === "deny" ? "policy-original.yaml" : "policy-deny.yaml";
+	const policy = parse(
+		fs.readFileSync(join(copy, "manifests/n0", file), "utf8"),
+	);
+	const name = policy.metadata.name;
+	assert(path.endsWith("/networkpolicies/" + name));
+	policy.metadata.uid = preconditions.uid;
+	const key = "networkpolicy/" + name;
+	const { deadline } = readReviewedP3Scope(
+		f.get,
+		f.executorSha,
+		"retire-" + step,
+		f.now,
+	);
+	const previous = process.env;
+	const home = previous.HOME;
+	const now = Date.now();
+	try {
+		previous.HOME = environment.HOME;
+		process.env = environment;
+		for (const outcome of ["short-budget", "at-deadline", "response-lost"]) {
+			const dir = copy + "-" + outcome;
+			fs.cpSync(copy, dir, { recursive: true });
+			world.objects.set(key, structuredClone(policy));
+			const sent = world.state.deletes.length;
+			const intent = join(dir, "delete-" + name + ".json");
+			let at = now;
+			const clock = t.mock.method(Date, "now", () => at);
+			const io = {
+				readChart: () => chart,
+				kubectl(args, input) {
+					const raw = kubectl(args, input);
+					if (
+						args[1] === "networkpolicy" &&
+						args[2] === name &&
+						outcome === "at-deadline"
+					)
+						at = deadline;
+					return raw;
+				},
+			};
+			if (outcome === "response-lost")
+				world.state.afterAccept = () => {
+					throw Error("lost reply");
+				};
+			const before = f.reads.length;
+			if (outcome === "short-budget") f.quota = () => "200 core 60 4";
+			try {
+				await assert.rejects(
+					probe(
+						["retire-policy", "--dir", dir, "--node", "0", "--step", step],
+						io,
+					),
+					outcome === "short-budget"
+						? invalid
+						: outcome === "at-deadline"
+							? /PREVIEW_INITIAL_NETWORK_INVALID/
+							: /PROBE_DELETE_UNCONFIRMED/,
+				);
+				assert.deepEqual(f.reads.slice(before), probeRoutes(f));
+				if (outcome === "short-budget") {
+					assert.equal(world.state.deletes.length, sent);
+					assert(!fs.existsSync(intent));
+					assert(world.objects.has(key));
+					continue;
+				}
+				assert(
+					!JSON.parse(fs.readFileSync(join(dir, "results/n0.json"))).retired?.[
+						step
+					],
+				);
+				if (outcome === "at-deadline") {
+					assert.equal(at, deadline);
+					assert.equal(world.state.deletes.length, sent);
+					assert(!fs.existsSync(intent));
+					const reads = f.reads.length;
+					const abort = await probe(["cleanup", "--dir", dir], io);
+					assert.equal(abort.deleted.length, 1);
+					assert.equal(f.reads.length, reads);
+				} else {
+					assert.deepEqual(
+						JSON.parse(fs.readFileSync(intent)).preconditions,
+						preconditions,
+					);
+				}
+				assert.equal(world.state.deletes.length, sent + 1);
+				assert.equal(world.objects.has(key), false);
+				assert.deepEqual(
+					JSON.parse(world.state.deletes.at(-1).body).preconditions,
+					preconditions,
+				);
+			} finally {
+				delete f.quota;
+				delete world.state.afterAccept;
+				clock.mock.restore();
+			}
+		}
+	} finally {
+		process.env = previous;
+		process.env.HOME = home;
+	}
+}
+
+test("missing review stops precheck, publish and Apply before any protected read, auth or log write", async (t) => {
+	const { f, local, env } = publisherBatch(t);
+	f.responses.clear();
+	const kube = t.mock.fn(() => "");
+	assert.throws(() => checkBrowserSiteBeforeImages(env), invalid);
+	assert.throws(() => publishInputs(env), invalid);
+	await assert.rejects(deployPreview(env, { kube }), invalid);
+	assert.equal(kube.mock.callCount(), 0);
+	assert.equal(fs.existsSync(local.kubeRequests), false);
+});
+
+// Stop the real Apply at its first access review. Nothing beyond this boundary
+// (not even the source checkout) is available to this isolated case.
+async function checkApplyAdmission(env, meta) {
+	for (const condition of [
+		"wrong UID",
+		"changed preparation",
+		"missing source",
+		"same preparation",
+	]) {
+		const writes = [];
+		let reads = 0;
+		function kube(args) {
+			if (args[0] === "get" && args[1] === "namespace") {
+				if (args[2] === "kube-system") return fixtureClusterUid;
+				const metadata = structuredClone(meta);
+				metadata.resourceVersion = "41";
+				metadata.creationTimestamp = "2026-12-23T15:00:00Z";
+				if (condition === "wrong UID") metadata.uid = fixtureClusterUid;
+				if (condition === "missing source")
+					delete metadata.annotations[
+						"agent-infra.agora.io/p3-prepared-source"
+					];
+				if (++reads === 2 && condition === "changed preparation")
+					metadata.resourceVersion = "42";
+				return JSON.stringify({
+					apiVersion: "v1",
+					kind: "Namespace",
+					metadata,
+				});
+			}
+			writes.push(args[0]);
+			return "no";
+		}
+		const same = condition === "same preparation";
+		await assert.rejects(
+			deployPreview(env, { kube }),
+			same
+				? /PREVIEW_LOG_STORAGE_UNAVAILABLE/
+				: /PREVIEW_NAMESPACE_PREPARE_INVALID/,
+			condition,
+		);
+		assert.deepEqual(writes, same ? ["auth"] : [], condition);
+	}
+}
+
+test("the same reviewed installation and measured bytes reach precheck, Prepare, publication and the Apply read", async (t) => {
+	const lost = publisher(t, "p3", "deploy");
+	const { x, f, local, env, previous } = publisherBatch(t, lost);
+	const switches = captureSwitches(t, local);
+	// The two-node render needs exactly 42 more reads. Negative fixture
+	// branches use independent responses, not a shared live quota.
+	f.quota = (route) => "200 core 60 " + (route === "branches/main" ? 42 : 57);
+	const network = await measureInitialPackage(
+		t,
+		local.dir,
+		env,
+		{
+			...previous,
+			namespaceUid: f.namespaceUid,
+			version: f.record.configurationVersion,
+		},
+		"51381248649/1",
+	);
+	const { complete, binding, world } = network;
+	delete f.quota;
+	assert(f.reads.length >= 15 * 3);
+	for (let i = 0; i < f.reads.length; i += 3)
+		assert.deepEqual(f.reads.slice(i, i + 3), probeRoutes(f));
+	t.diagnostic(
+		`Probe fixture including isolated rejections: ${f.reads.length / 3} independent three-read checks`,
+	);
+	assert.equal(world.state.deletes.length, 12);
+	const [deny, recovery] = switches();
+	await checkSwitch(t, f, network, deny, "deny");
+	await checkSwitch(t, f, network, recovery, "recovery");
+	local.writeSource({
+		"configuration-package":
+			encodePreviewConfigurationPackage(complete).toString("base64"),
+		"configuration-binding.json": Buffer.from(JSON.stringify(binding)).toString(
+			"base64",
+		),
+	});
+	const beforePrecheck = f.reads.length;
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	assertPublicRound(f, beforePrecheck);
+	assert.match(env.PREVIEW_SITE_PRECHECK, /~[1-9]\d{12}\.[a-f0-9]{64}$/);
+	const original = { ...f };
+	for (const change of [
+		(row) => (row.namespaceUidSha256 = "4".repeat(64)),
+		(row) => (row.installationSha256 = "3".repeat(64)),
+		(row) => (row.configurationVersion = row.materialVersion),
+		(row) => (row.materialVersion = row.configurationVersion),
+	]) {
+		Object.assign(
+			f,
+			reviewedP3Fixture({
+				namespaceUid: original.namespaceUid,
+				clusterUid: original.clusterUid,
+				installationId: original.installationId,
+				configurationVersion: original.record.configurationVersion,
+				materialVersion: original.record.materialVersion,
+				change,
+			}),
+		);
+		assert.throws(
+			() => checkBrowserSiteBeforeImages(env),
+			/PREVIEW_(?:P3_SCOPE_UNVERIFIED|INITIAL_NETWORK_INVALID)/,
+		);
+		assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	}
+	Object.assign(f, original);
+	assert(!fs.readFileSync(local.kubeRequests, "utf8").includes('"patch"'));
+	x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
+	x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
+	const registry = x.prepareArtifacts.find(
+		(row) => row.name === "preview-registry-target-1",
+	);
+	x.files.get(registry.id).value.prefixSha256 =
+		env.PREVIEW_SITE_PRECHECK.split("/")[5];
+	const beforeFreeze = f.reads.length;
+	const selected = await x.select();
+	assertPublicRound(f, beforeFreeze);
+	x.artifacts({ id: Number(parent) }, [
+		["preview-parent-source-1", "preview-parent-source.json", selected],
+	]);
+	const beforeResolve = f.reads.length;
+	await x.execute();
+	assertPublicRound(f, beforeResolve);
+	assert.equal(JSON.parse(fs.readFileSync(x.output)).source.releaseRun, 71);
+	assert.equal(x.dispatches.length, 1);
+	assert.equal(x.mirrorDispatches.length, 0);
+	// Fork from the pre-PATCH bytes. The lost-reply branch has its own
+	// target and ends after one readback, without entering Apply.
+	fs.copyFileSync(local.secretFile, lost.secretFile);
+	fs.copyFileSync(local.sourceFile, lost.sourceFile);
+	assert.throws(
+		() => publishInputs({ ...env, PATH: lost.env.PATH, RUNNER_TEMP: lost.dir }),
+		/PREVIEW_P3_PUBLICATION_UNCONFIRMED/,
+	);
+	const requests = fs
+		.readFileSync(lost.kubeRequests, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	assert.deepEqual(
+		requests
+			.filter((args) => args.includes("p3-deploy-input"))
+			.map((args) => (args.includes("patch") ? "patch" : "get")),
+		["get", "patch", "get"],
+	);
+	const retained = JSON.parse(fs.readFileSync(lost.secretFile));
+	assert.equal(
+		JSON.parse(Buffer.from(retained.data["binding.json"], "base64")).run,
+		parent,
+	);
+	const beforePublish = f.reads.length;
+	const published = publishInputs(env);
+	assertPublicRound(f, beforePublish);
+	assert.equal(published.registryBinding.p3Stage, "install");
+	const work = join(local.dir, "apply");
+	fs.mkdirSync(work);
+	let received;
+	const beforeApply = f.reads.length;
+	readInputs(work, "fixture", binding.sourceSha, env, "p3", (record) => {
+		received = record;
+	});
+	assertPublicRound(f, beforeApply);
+	assert.equal(received.configuration, binding.packageSha256);
+	assert.equal(received.previousRun, f.record.prepared.run);
+	assert.equal(received.previousAttempt, 1);
+	assert.equal(
+		received.initialWindow.reviewId,
+		env.PREVIEW_SITE_PRECHECK.split(".").at(-1),
+	);
+	assert.equal(
+		received.initialWindow.deadline,
+		f.record.expiresAt - 4 * 30_000 - f.record.closeoutMs,
+	);
+	const check = (window, head = f.executorSha, uid = f.namespaceUid) =>
+		checkInitialApply(window, head, f.clusterUid, uid, f.installationId);
+	check(received.initialWindow);
+	assert.throws(
+		() => check({ ...received.initialWindow }),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	assert.throws(
+		() => check(received.initialWindow, f.reviewedHead),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	assert.throws(
+		() => check(received.initialWindow, f.executorSha, f.clusterUid),
+		invalid,
+	);
+	assert.throws(
+		() => check(reviewedP3Window(currentP3Scope(f.executorSha, "publish"))),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	await checkApplyAdmission(env, network.meta);
+	// A new current check cannot consume the existing protected target under
+	// a different original, even with the same deadline and configuration.
+	const gate = [...f.responses].find(([key]) => key.includes("check-runs"))[1]
+		.check_runs[0];
+	gate.id++;
+	assert.throws(
+		() => readInputs(work, "fixture", binding.sourceSha, env, "p3"),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert.equal(
+		fs.readFileSync(local.kubeRequests, "utf8").split('"patch"').length - 1,
+		1,
+	);
+	t.mock.timers.setTime(received.initialWindow.deadline - 90_000);
+	assert.throws(() => check(received.initialWindow), invalid);
+	t.mock.timers.setTime(received.initialWindow.deadline);
+	assert.throws(() => check(received.initialWindow), invalid);
+});
+
+const prepareRoom = 5 * 30_000 + 1;
+
+function installParent(t, f) {
+	const x = p3Release(t);
+	const { reviewId } = readReviewedP3Scope(
+		f.get,
+		f.executorSha,
+		"precheck",
+		f.now,
+	);
+	x.env.GITHUB_RUN_ID = parent;
+	x.env.PREVIEW_SITE_PRECHECK =
+		x.env.PREVIEW_SITE_PRECHECK.replace("51/1/", parent + "/1/").replace(
+			"install/50/",
+			"install/51381248649/",
+		) +
+		"~" +
+		(f.now + prepareRoom) +
+		"." +
+		reviewId;
+	return x;
+}
+
+test("reviewed install reaches the original Prepare selection only with the protected precheck", async (t) => {
+	const f = reviewedP3Fixture();
+	const x = installParent(t, f);
+	protectedTree(t, f);
+	const selection = await x.select();
+	assert.equal(selection.prepareRunId, 71);
+	assert.equal(selection.prepareOrigin, "dispatched");
+	assert.equal(x.dispatches.length, 1);
+	assert.equal(x.dispatches[0].inputs.parent_run_id, parent);
+	assert.equal(x.mirrorDispatches.length, 0);
+	assert.equal(f.reads.filter((path) => path === "branches/main").length, 1);
+});
+
+test("a historical read, a copied scope or an expired final read cannot open an active window", (t) => {
+	const f = reviewedP3Fixture();
+	protectedTree(t, f);
+	const historical = readReviewedP3Scope(f.get, f.executorSha, "apply", f.now);
+	assert.throws(() => reviewedP3Window(historical), invalid);
+	const scope = currentP3Scope(f.executorSha, "apply");
+	assert.throws(() => reviewedP3Window({ ...scope }), invalid);
+	assert.throws(() => reviewedP3Window(scope, f.now + 1500), invalid);
+	const until = f.now + 90_001;
+	const current = reviewedP3Window(scope, until);
+	assert.equal(current.deadline, until);
+	const later = ["pending", "model", "final"].map((name, index) => {
+		const start = f.reads.length;
+		const step = currentP3Scope(f.executorSha, name);
+		assertPublicRound(f, start);
+		assert.equal(step.deadline, scope.deadline + (index + 1) * 30_000);
+		assert.equal(reviewedP3Window(step).deadline, scope.deadline);
+		return reviewedP3Window(step, until);
+	});
+	t.mock.timers.setTime(until - 90_000);
+	assert.throws(current.check, invalid);
+	for (const [i, window] of later.entries()) {
+		const last = until - (2 - i) * 30_000;
+		t.mock.timers.setTime(last - 1);
+		window.check();
+		t.mock.timers.setTime(last);
+		assert.throws(window.check, invalid);
+	}
+	t.mock.timers.setTime(until);
+	assert.throws(current.check, invalid);
+	const get = f.get;
+	f.get = (path) => {
+		const result = get(path);
+		if (path === "branches/main") t.mock.timers.setTime(scope.deadline);
+		return result;
+	};
+	assert.throws(() => currentP3Scope(f.executorSha, "apply"), invalid);
+	assert.equal(
+		readReviewedP3Scope(get, f.executorSha, "apply", f.now).reviewId,
+		scope.reviewId,
+	);
+});
+
+const checkpoint = (x) =>
+	join(x.env.RUNNER_TEMP, "preview-prepare-" + parent + "-1.json");
+
+test("a changed execution tree, branch, original or earlier bound stops before Prepare's intent", async (t) => {
+	const f = reviewedP3Fixture();
+	const x = installParent(t, f);
+	protectedTree(t, f);
+	const precheck = x.env.PREVIEW_SITE_PRECHECK;
+	const reject = async () => {
+		await assert.rejects(x.select(), /PREVIEW_(?:P3_|BROWSER_SITE_)/);
+		assert.equal(x.dispatches.length, 0);
+		assert(!fs.existsSync(checkpoint(x)) && !fs.existsSync(x.parentFile));
+	};
+	for (const changed of [
+		precheck.split("~").slice(0, 3).join("~"),
+		precheck.replace("51381248649", "51377977567"),
+		precheck.replace(f.record.configurationVersion, f.record.materialVersion),
+		precheck.replace(/\.[a-f0-9]{64}$/, "." + "6".repeat(64)),
+		precheck.replace(String(f.now + prepareRoom), String(f.now)),
+		precheck.replace(String(f.now + prepareRoom), String(f.now + 120_000)),
+		precheck.replace(
+			String(f.now + prepareRoom),
+			String(f.now + prepareRoom - 1),
+		),
+	]) {
+		x.env.PREVIEW_SITE_PRECHECK = changed;
+		await reject();
+	}
+	x.env.PREVIEW_SITE_PRECHECK = precheck;
+	const bytes = f.bytes;
+	f.bytes = Buffer.from("{}");
+	await reject();
+	f.bytes = bytes;
+	const main = f.responses.get("branches/main");
+	f.responses.delete("branches/main");
+	await reject();
+	f.responses.set("branches/main", { ...main, protected: false });
+	await reject();
+	f.responses.set("branches/main", {
+		...main,
+		commit: { sha: f.reviewedHead },
+	});
+	await reject();
+	f.responses.set("branches/main", main);
+	const api = x.actions.api;
+	let lastRead = 0;
+	x.actions.api = (...args) => {
+		const result = api(...args);
+		if (args[0] === "git/ref/heads/main" && ++lastRead === 2)
+			return { ...result, object: { ...result.object, sha: f.reviewedHead } };
+		return result;
+	};
+	await reject();
+	assert.equal(lastRead, 2);
+	x.actions.api = (...args) => {
+		const result = api(...args);
+		if (args[0].startsWith("actions/workflows/61/runs?"))
+			t.mock.timers.setTime(f.now + 1);
+		return result;
+	};
+	await reject();
+});
+
+for (const mode of ["lost reply", "changed head", "late acceptance", "reuse"]) {
+	test("reviewed Prepare keeps its original intent on " + mode, async (t) => {
+		const f = reviewedP3Fixture();
+		const x = installParent(t, f);
+		protectedTree(t, f);
+		if (mode === "reuse") {
+			x.prior.push(x.prepare);
+			const selection = await x.select();
+			assert.equal(selection.prepareOrigin, "reused");
+			assert.equal(selection.prepareRunId, 71);
+			await x.select();
+			assert.deepEqual(JSON.parse(fs.readFileSync(x.parentFile)), selection);
+			assert.equal(x.dispatches.length, 0);
+			return;
+		}
+		const api = x.actions.api;
+		x.actions.api = (...args) => {
+			const result = api(...args);
+			if (args[0] === "actions/workflows/61/dispatches") {
+				if (mode === "lost reply") throw new Error("response lost");
+				if (mode === "changed head") {
+					x.prepare.head_sha = f.reviewedHead;
+					x.replies.set(`compare/${f.executorSha}...${f.reviewedHead}`, {
+						status: "ahead",
+					});
+				} else t.mock.timers.setTime(f.now + prepareRoom);
+			}
+			return result;
+		};
+		await assert.rejects(
+			x.select(),
+			/PREVIEW_(?:DISPATCH_UNCONFIRMED|P3_|PREPARE_UNTRUSTED)/,
+		);
+		const saved = fs.readFileSync(checkpoint(x), "utf8");
+		if (mode === "lost reply") assert.equal(saved, "");
+		else assert.equal(JSON.parse(saved).workflow_run_id, 71);
+		await assert.rejects(x.select(), /PREVIEW_/);
+		assert.equal(fs.readFileSync(checkpoint(x), "utf8"), saved);
+		assert(!fs.existsSync(x.parentFile));
+		assert.equal(x.dispatches.length, 1);
+		assert.equal(x.mirrorDispatches.length, 0);
+	});
+}
+
+test("reviewed scope uses the merged addition, reviewed bytes and a single remaining-work budget", async () => {
+	const f = reviewedP3Fixture();
+	const scope = readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now);
+	assert(Object.isFrozen(scope));
+	assert.equal(scope.start, f.mergedAt);
+	assert.equal(scope.blob, f.blob);
+	assert.equal(scope.reviewedHead, f.reviewedHead);
+	assert.equal(scope.executorSha, scope.merge);
+	assert.equal(scope.merge, f.executorSha);
+	assert.equal(scope.namespaceUidSha256, p3NamespaceUidSha256(f.namespaceUid));
+	assert.equal(scope.bindingSha256, f.record.bindingSha256);
+	assert.equal(scope.sourceSha, f.record.sourceSha);
+	assert.equal(scope.deadline, scope.expiresAt - 8 * 30_000 - scope.closeoutMs);
+	assert.equal(
+		readReviewedP3Scope(f.get, f.executorSha, "reserve", f.now).deadline,
+		scope.deadline - 30_000,
+	);
+	assert.equal(
+		readReviewedP3Scope(f.get, f.executorSha, "acquire", f.now).deadline,
+		scope.expiresAt - 16 * 30_000 - scope.closeoutMs,
+	);
+	for (const at of [
+		scope.start - 1,
+		scope.deadline,
+		scope.expiresAt,
+		scope.expiresAt + 1,
+	]) {
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, "deploy", at),
+			invalid,
+		);
+	}
+	for (const step of [
+		"check-input-source",
+		"prepare-namespace",
+		"ordinary",
+		"codex",
+		"cancel",
+		"toString",
+	]) {
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, step, f.now),
+			invalid,
+		);
+	}
+});
+
+test("public evidence must be unique, complete, available on the reviewed head before merge and identical in both trees", async () => {
+	const deny = (f) =>
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+		);
+	for (const key of reviewedP3Fixture().responses.keys()) {
+		if (key === "branches/main") continue;
+		const f = reviewedP3Fixture();
+		f.responses.delete(key);
+		deny(f);
+	}
+	for (const [pattern, mutate] of [
+		[/path=.github\/p3-remaining/, (rows) => rows.push(rows[0])],
+		[/path=.github\/p3-release/, (rows) => rows.push(rows[0])],
+		[/path=.github\/p3-remaining/, (rows) => (rows[0].sha = "1".repeat(40))],
+		[/\/pulls\?/, (rows) => rows.push(rows[0])],
+		[/\/pulls\?/, (rows) => (rows[0].base.ref = "feature")],
+		[/\/pulls\?/, (rows) => (rows[0].head.repo.full_name = "fork/fork")],
+		[/\/pulls\?/, (rows) => (rows[0].merge_commit_sha = "8".repeat(40))],
+		[/check-runs/, (checks) => (checks.total_count = 2)],
+		[/check-runs/, (checks) => (checks.check_runs[0].conclusion = "failure")],
+		[
+			/check-runs/,
+			(checks) => (checks.check_runs[0].head_sha = "a".repeat(40)),
+		],
+		[
+			/check-runs/,
+			(checks) => (checks.check_runs[0].completed_at = "2026-12-25T03:00:00Z"),
+		],
+		[/files\?/, (rows) => (rows[0].status = "modified")],
+		[/files\?/, (rows) => rows.push(rows[0])],
+		[/ref=aaa/, (row) => (row.content = "e30=")],
+		[/ref=ddd/, (row) => (row.content = "e30=")],
+	]) {
+		const f = reviewedP3Fixture();
+		mutate([...f.responses].find(([key]) => pattern.test(key))[1]);
+		deny(f);
+	}
+});
+
+test("reviewing different bytes cannot authorize a different target, a past step or an overlapping window", async () => {
+	for (const change of [
+		(r) => (r.start = p3Deadline - 1),
+		(r) => (r.start = r.expiresAt - 1000),
+		(r) => (r.expiresAt = r.start),
+		(r) => (r.sourceSha = "c".repeat(40)),
+		(r) => (r.prepared.attempt = 2),
+		(r) => (r.compute.session = "acs"),
+		(r) => (r.slot = "p2"),
+		(r) => (r.bindingSha256 = ""),
+		(r) => (r.materialVersion = "missing"),
+		(r) => (r.workMs.acquire = 0),
+		(r) => (r.closeoutMs = 0),
+		(r) => (r.workMs["prepare-namespace"] = 1000),
+		(r) => delete r.workMs.pending,
+		(r) => (r.executorSha = "a".repeat(40)),
+	]) {
+		const f = reviewedP3Fixture({ change });
+		assert.throws(
+			() => readReviewedP3Scope(f.get, f.executorSha, "deploy", f.now),
+			invalid,
+		);
+	}
+});

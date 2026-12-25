@@ -31,10 +31,21 @@ export function previewSiteCheck(
 	expected?: { configurationVersion?: string; configurationSha256?: string },
 ) {
 	if (slot !== "p3") return raw;
-	const [site, version, digest, ...rest] = (raw ?? "").split("~");
-	if (!site || !version || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(version) ||
-		!digest || !/^[a-f0-9]{64}$/u.test(digest) || rest.length ||
-		(expected && (version !== expected.configurationVersion || digest !== expected.configurationSha256)))
+	const { site, version, digest } = p3SiteProjection(raw);
+	if (expected && (version !== expected.configurationVersion || digest !== expected.configurationSha256))
 		throw new Error("PREVIEW_BROWSER_SITE_INVALID");
 	return site;
+}
+
+// The protected precheck can shorten Prepare's window with the expiry of
+// the measured package. It cannot grant authority or replace a scope read.
+export function p3SiteProjection(raw: string | undefined) {
+	const [site, version, digest, bound, ...rest] = (raw ?? "").split("~");
+	const [until, reviewId, ...extra] = bound?.split(".") ?? [];
+	if (!site || !version || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(version) ||
+		!digest || !/^[a-f0-9]{64}$/u.test(digest) || rest.length ||
+		(bound !== undefined && (extra.length || !/^[1-9]\d{12}$/u.test(until ?? "") || !/^[a-f0-9]{64}$/u.test(reviewId ?? "") ||
+			!/^[1-9]\d{0,15}\/1\/none\/install\/51381248649\/[a-f0-9]{64}\/[a-f0-9]{64}$/u.test(site))))
+		throw new Error("PREVIEW_BROWSER_SITE_INVALID");
+	return { site, version, digest, reviewId, until: until === undefined ? undefined : Number(until) };
 }
