@@ -2550,7 +2550,166 @@ const terminalDiagnostics = {
 	"ready-terminal-write": "TEMPLATE_PREFLIGHT_EVIDENCE_WRITE_FAILED",
 };
 
+async function verifyInitialCleanup({
+	cleanup,
+	writerLog,
+	state,
+	output,
+	pod,
+	calls,
+	deleted,
+}) {
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const execution =
+		"template-validation-" + writerLog.split("\n")[0].split("measure=")[1];
+	const prefix = "initial-preflight executionSha256=" + hash(execution) + " ";
+	const ledger = await readFile(join(output, "owned-resource-identities.json"));
+	const { owner, resources } = JSON.parse(ledger);
+	assert.equal(owner, pod.metadata.labels["agent-infra.validation-owner"]);
+	assert(!writerLog.includes(owner));
+	const order = [
+		"Pod",
+		"Secret",
+		"PersistentVolumeClaim",
+		"NetworkPolicy",
+		"ServiceAccount",
+	];
+	const before = await readFile(state + ".before-cleanup", "utf8");
+	assert(writerLog.startsWith(before));
+	assert.equal(calls.filter((args) => args.includes("port-forward")).length, 1);
+	assert.equal(calls.filter(([method]) => method === "POST").length, 0);
+	assert(
+		!calls
+			.flat()
+			.some((arg) => arg.startsWith("--from-file=model-credential=")),
+	);
+	assert.deepEqual(
+		(await readdir(output)).filter(
+			(name) =>
+				name === "in-flight.json" ||
+				name.startsWith("template-model-") ||
+				name.startsWith("runtime-capacity"),
+		),
+		[],
+	);
+	const intent = join(output, "submit-intent.json");
+	if (cleanup === "forward-lost") {
+		await assert.rejects(stat(intent), { code: "ENOENT" });
+		assert(!before.includes("intentSha256"));
+	} else {
+		const config = pod.spec.containers[0].env.find(
+			(entry) => entry.name === "AGENT_INFRA_RUNTIME_MODEL_CONFIG",
+		).value;
+		const bytes = await readFile(intent);
+		assert.equal(JSON.parse(bytes).frozen.executionId, execution);
+		assert(
+			before.includes(
+				prefix +
+					"PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" +
+					hash(bytes) +
+					" modelConfigSha256=" +
+					hash(config) +
+					"\n",
+			),
+		);
+	}
+	const blocked = cleanup === "no-version" || cleanup === "lost-delete";
+	const observed = blocked ? ["Pod"] : order;
+	const removed = observed.filter(
+		(kind) =>
+			!(
+				cleanup === "no-version" ||
+				(cleanup === "absent" && kind === "Secret") ||
+				(cleanup === "wrong-target" && kind !== "Pod")
+			),
+	);
+	assert.deepEqual(
+		deleted,
+		removed.map((kind) => [
+			"--raw",
+			(kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1") +
+				"/namespaces/" +
+				pod.metadata.namespace +
+				"/" +
+				(kind === "NetworkPolicy"
+					? "networkpolicies"
+					: kind.toLowerCase() + "s") +
+				"/" +
+				pod.metadata.name,
+		]),
+	);
+	const uid = (kind) =>
+		kind === "Pod" ? "fixture-pod-uid" : "fixture-" + kind;
+	if (removed.length)
+		assert.deepEqual(
+			(await readFile(state + ".deletes", "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line).preconditions),
+			removed.map((kind) => ({
+				uid: uid(kind),
+				resourceVersion: "observed-" + kind,
+			})),
+		);
+	const snapshots = writerLog
+		.split("\n")
+		.filter((line) => line.startsWith(prefix + "resourcesSha256="));
+	assert.equal(snapshots.length, 1 + observed.length);
+	assert(before.endsWith(snapshots[0] + "\n"));
+	assert(
+		snapshots[0].includes(
+			cleanup === "forward-lost"
+				? " stage=port-forward code=CONNECTION_ERROR "
+				: " stage=runtime-submit code=PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE ",
+		),
+	);
+	const states = Object.fromEntries(order.map((kind) => [kind, "created"]));
+	for (const [index, line] of snapshots.entries()) {
+		if (index) {
+			const kind = observed[index - 1];
+			states[kind] =
+				blocked || (cleanup === "wrong-target" && kind !== "Pod")
+					? "cleanup-unverified"
+					: removed.includes(kind)
+						? "deleted"
+						: "absent";
+		}
+		assert(
+			line.endsWith(
+				order
+					.map(
+						(kind) => " " + kind + "=" + states[kind] + ":" + hash(uid(kind)),
+					)
+					.join(""),
+			),
+		);
+	}
+	assert(
+		snapshots
+			.at(-1)
+			.startsWith(prefix + "resourcesSha256=" + hash(ledger) + " "),
+	);
+	assert.deepEqual(
+		Object.fromEntries(resources.map((item) => [item.kind, item.state])),
+		states,
+	);
+	const last = writerLog.split("\n").at(-3);
+	if (cleanup === "lost-intent" || cleanup === "forward-lost")
+		assert.equal(last, "initial-model-egress unavailable");
+	else {
+		const reported = JSON.parse(last.slice("initial-model-egress ".length));
+		assert.equal(reported.submitted, "unknown");
+		assert.deepEqual(reported.cleanup, { sha256: hash(ledger), states });
+	}
+}
+
 for (const scenario of [
+	"ready-p3-result-absent",
+	"ready-p3-result-no-version",
+	"ready-p3-result-wrong-target",
+	"ready-p3-result-lost-delete",
+	"ready-p3-result-lost-intent",
+	"ready-p3-result-forward-lost",
 	"default-wait-failed",
 	"custom-wait-failed",
 	"unsafe-reason",
@@ -2605,6 +2764,9 @@ for (const scenario of [
 	"ready-events-other-pod",
 	"invalid-budget",
 ]) {
+	const cleanup =
+		scenario.startsWith("ready-p3-result-") &&
+		scenario.slice("ready-p3-result-".length);
 	test(`template readiness executes and cleans its owned resources: ${scenario}`, async (t) => {
 		const directory = await realpath(
 			await mkdtemp(join(tmpdir(), "ack-ready-")),
@@ -2618,7 +2780,9 @@ for (const scenario of [
 		const beforeForward = beforeRunner || fault === "runner-lost";
 		const install = scenario === "ready-p3-install-v4" || reviewed;
 		const app = install ? await fixedP3App(directory) : p3AppSource;
-		if (!app) return t.skip("fixed p3 App source absent from shallow checkout");
+		const source = cleanup ? await fixedP3App(directory) : app;
+		if (!source)
+			return t.skip("fixed p3 App source absent from shallow checkout");
 		const bin = join(directory, "bin");
 		await mkdir(bin);
 		const log = join(directory, "calls.jsonl");
@@ -2746,6 +2910,7 @@ for (const scenario of [
 const fs=require('node:fs'),args=process.argv.slice(2),scenario=${JSON.stringify(scenario)},secret=${JSON.stringify(secret)};
 const log=${JSON.stringify(log)},state=${JSON.stringify(state)};
 const sdk=${sdk}, managed=${managed}, path=require('node:path');
+const cleanup=${JSON.stringify(cleanup)};
 const stage=()=>{
  const root=path.dirname(state);
  return path.join(root,fs.readdirSync(root).find(name=>name.startsWith("preview-template-preflight-")));
@@ -2777,6 +2942,7 @@ if(args.includes('apply')){fs.readFileSync(0);process.exit(0);}
 if(args.includes('create') && managed){
  const object=JSON.parse(fs.readFileSync(0));
  object.metadata.uid=object.kind==='Pod'?'fixture-pod-uid':'fixture-'+object.kind;
+ if(${initial})object.metadata.resourceVersion='create-version';
  if(object.kind==='PersistentVolumeClaim')object.status={phase:'Bound',capacity:{storage:object.spec.resources.requests.storage}};
  if(object.kind==='Pod'){
   object.spec.dnsPolicy="ClusterFirst";
@@ -2788,6 +2954,34 @@ if(args.includes('create') && managed){
 }
 if(args.includes('create')){const pod=JSON.parse(fs.readFileSync(0));pod.metadata.uid='fixture-pod-uid';pod.metadata.creationTimestamp='2026-10-30T00:00:00Z';fs.writeFileSync(state,JSON.stringify(pod));process.exit(0);}
 if(args.includes('wait')){if(scenario.startsWith('ready-'))process.exit(0);console.error(secret);process.exit(1);}
+if(cleanup && args.includes('--ignore-not-found')){
+ const plural=args[args.indexOf('get')+1];
+ const object=JSON.parse(fs.readFileSync(plural==='pods'?state:record(resources[plural])));
+ const metadata=object.metadata;
+ metadata.resourceVersion='observed-'+object.kind;
+ if(plural==='pods'){
+  const prior=fs.readFileSync(process.env.AGENT_INFRA_PREVIEW_LOG_FILE,'utf8');
+  fs.writeFileSync(state+'.before-cleanup',prior);
+  if(cleanup==='lost-intent'){
+   const root=path.join(stage(),'evidence');
+   fs.chmodSync(path.join(root,fs.readdirSync(root).find(name=>name.startsWith('template-run-')),'codex-r1','submit-intent.json'),0o644);
+  }
+  if(cleanup==='no-version')delete metadata.resourceVersion;
+ }
+ if(cleanup==='absent' && plural==='secrets')process.exit(0);
+ if(cleanup==='wrong-target'){
+  if(plural==='secrets')metadata.namespace='other';
+  if(plural==='persistentvolumeclaims')metadata.name='other';
+  if(plural==='networkpolicies')object.apiVersion='v1';
+  if(plural==='serviceaccounts')object.kind='Secret';
+ }
+ console.log(JSON.stringify(object));process.exit(0);
+}
+if(cleanup && args.includes('delete')){
+ fs.appendFileSync(state+'.deletes',fs.readFileSync(0,'utf8')+'\\n');
+ if(cleanup==='lost-delete')process.exit(73);
+ process.exit(0);
+}
 if(args.includes('events')){if(scenario==='ready-events-unavailable'){console.error(secret);process.exit(1);}console.log(JSON.stringify({items:scenario==='ready-events-other-pod'?[{involvedObject:{kind:'Pod',uid:'other-pod'},type:'Normal',reason:'Pulled',message:secret}]:[]}));process.exit(0);}
 if(args.includes('get')){
  const requested=args[args.indexOf('get')+1];
@@ -3104,11 +3298,16 @@ if(args.includes('port-forward')){
 			"ready-wrong-runner-uid": ["pod-startup", "PREFLIGHT_POD_IDENTITY_DRIFT"],
 			"ready-forward-interrupted": ["port-forward", "PORT_FORWARD_FAILED"],
 		};
-		const diagnostic = afterSubmit
-			? ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"]
-			: Object.hasOwn(terminalDiagnostics, scenario)
-				? ["terminal-evidence", terminalDiagnostics[scenario]]
-				: previewFailures[scenario];
+		const diagnostic =
+			cleanup === "forward-lost"
+				? ["port-forward", "CONNECTION_ERROR"]
+				: ["no-version", "wrong-target", "lost-delete"].includes(cleanup)
+					? ["cleanup", "PREFLIGHT_CLEANUP_FAILED"]
+					: afterSubmit
+						? ["runtime-submit", "PREFLIGHT_NETWORK_DRIFT"]
+						: Object.hasOwn(terminalDiagnostics, scenario)
+							? ["terminal-evidence", terminalDiagnostics[scenario]]
+							: previewFailures[cleanup ? "ready-p3-install-v4" : scenario];
 		const controlledRunner = [
 			"ready-missing-result",
 			"ready-invalid-diagnostic",
@@ -3130,7 +3329,7 @@ import { createHash, randomUUID } from "node:crypto";
 if(process.argv[1]?.endsWith("/template-model-preflight.mjs"))
  fs.appendFileSync(${JSON.stringify(join(directory, "measurement-starts"))},"1");
 const runner=process.argv[1]?.endsWith("/template-model-preflight-runner.mts");
-if(${install}) {
+if(${Boolean(install || cleanup)}) {
  const send=globalThis.fetch;
  globalThis.fetch=(url,options)=>{
   const target=new URL(url);
@@ -3267,8 +3466,8 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 		if (preview) {
 			if (!reviewed) t.mock.method(Date, "now", () => p3Deadline - 10000);
 			let stage;
-			const logFile = join(directory, "preview.log");
-			const handle = await open(logFile, "wx", 0o600);
+			const logFile = join(directory, cleanup ? "command.log" : "preview.log");
+			const handle = await open(logFile, "ax", 0o600);
 			try {
 				const measure = (input) =>
 					measurePreviewTemplatePreflight({
@@ -3307,9 +3506,10 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 								GITHUB_TOKEN: "synthetic-not-for-child",
 							}),
 							GITHUB_WORKSPACE: repositoryRoot,
-							AGENT_INFRA_SOURCE_WORKTREE: app,
+							AGENT_INFRA_SOURCE_WORKTREE: source,
 							PATH: `${bin}:${process.env.PATH}`,
 							AGENT_INFRA_PREFLIGHT_PORT: String(port),
+							...(cleanup && { AGENT_INFRA_PREVIEW_LOG_FILE: logFile }),
 							NODE_OPTIONS: `--import=${preload}`,
 						},
 					});
@@ -3437,6 +3637,13 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						await readFile(join(directory, "requests"), "utf8"),
 						/^(health\n)+$/,
 					);
+			}
+			if (cleanup) {
+				assert.equal(run.worktree, source);
+				assert.match(
+					await readFile(join(directory, "requests"), "utf8"),
+					/^(health\n)+$/,
+				);
 			}
 			output = run.outputDirectory;
 			const starts = join(directory, "runner-starts");
@@ -3609,6 +3816,18 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 			.map((args) =>
 				args.slice(args.indexOf("delete") + 1, args.indexOf("delete") + 3),
 			);
+		if (cleanup) {
+			await verifyInitialCleanup({
+				cleanup,
+				writerLog,
+				state,
+				output,
+				pod,
+				calls,
+				deleted,
+			});
+			return;
+		}
 		if (managed) {
 			assert.deepEqual(
 				deleted,

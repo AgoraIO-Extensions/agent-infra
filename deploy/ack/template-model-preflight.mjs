@@ -1185,9 +1185,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	let untrackedSecretAttempted = false, untrackedPodAttempted = false;
 	let firstFailure;
 	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(reservation, { ...job, name, identityFile, publicKey });
+	const identityBytes = () => JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId,
+		sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n";
+	const noteCleanup = (failure) => measurement?.noteInitialResources(initialMeasurement, job.grantPrivateKeyFile, identities, identityBytes(), failure);
 	const persistIdentities = async () => {
 		const pending = `${identityFile}.${owner}.pending`;
-		await writeFile(pending, JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId, sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n", { mode: 0o600, flag: "wx" });
+		await writeFile(pending, identityBytes(), { mode: 0o600, flag: "wx" });
 		await rename(pending, identityFile);
 	};
 	try {
@@ -1223,6 +1226,9 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 					? scopedKube(["create", "--raw", collection, "-f", "-"], JSON.stringify(object))
 					: run([...kubeArgs, "create", "-f", "-", "-o", "json"], JSON.stringify(object)));
 				assert(created.metadata?.uid && (!scope || created.metadata.resourceVersion && created.metadata.namespace === job.namespace) && created.metadata.name === name && created.metadata.labels?.["agent-infra.validation-owner"] === owner, "PREFLIGHT_RESOURCE_CREATE_INVALID");
+				if (initial) assert(created.kind === object.kind && created.apiVersion === object.apiVersion &&
+					created.metadata.namespace === job.namespace && typeof created.metadata.uid === "string" && created.metadata.uid.trim() &&
+					![...owned.values()].includes(created.metadata.uid), "PREFLIGHT_RESOURCE_CREATE_INVALID");
 				owned.set(object.kind, created.metadata.uid);
 				identities.set(object.kind, { kind: object.kind, name, uid: created.metadata.uid, state: "created" });
 				await persistIdentities();
@@ -1506,6 +1512,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}) + "\n", { mode: 0o600, flag: "wx" });
 		await lifecycle?.storeSuccess();
 	} catch (error) {
+		if (initial) firstFailure = error;
 		if (scope) firstFailure = {
 			stage: setQualificationStage("cleanup"),
 			error,
@@ -1538,6 +1545,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			portForward?.child.kill("SIGTERM");
 			const privateCleanup = rm(privateDirectory, { recursive: true, force: true }).then(() => true, () => false);
 			if (trackOwnedResources) {
+				if (initial && identities.size) noteCleanup(firstFailure && (firstFailure instanceof PreviewRunnerError
+					? firstFailure.message : previewPreflightFailure(previousPreviewStage, firstFailure)));
 				let cleanupFailed = [...identities.values()].some((entry) => entry.uid === null);
 				// An unknown create response cannot justify removing the network boundary around a possibly running Pod.
 				const uncertainPod = identities.has("Pod") && !owned.has("Pod");
@@ -1546,10 +1555,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 					if (!owned.has(kind)) continue;
 					try {
 						const raw = run([...kubeArgs, "get", plural, name, "--ignore-not-found", "-o", "json"]);
-						if (!raw.trim()) { identities.get(kind).state = "absent"; await persistIdentities(); continue; }
+						if (initial ? raw === "" : !raw.trim()) { identities.get(kind).state = "absent"; await persistIdentities(); continue; }
 						const object = JSON.parse(raw);
 						assert.equal(object.metadata?.uid, owned.get(kind), "PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 						assert.equal(object.metadata?.labels?.["agent-infra.validation-owner"], owner, "PREFLIGHT_CLEANUP_OWNER_DRIFT");
+						// A partial read must not silently drop a delete precondition.
+						if (initial) assert(object.kind === kind && object.apiVersion === (kind === "NetworkPolicy" ? "networking.k8s.io/v1" : "v1") &&
+							object.metadata.name === name && object.metadata.namespace === job.namespace &&
+							typeof object.metadata.resourceVersion === "string" && object.metadata.resourceVersion.trim(),
+							"PREFLIGHT_CLEANUP_IDENTITY_DRIFT");
 						run([...kubeArgs, "delete", "--raw", `${kind === "NetworkPolicy" ? "/apis/networking.k8s.io/v1" : "/api/v1"}/namespaces/${job.namespace}/${plural}/${name}`, "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid: object.metadata.uid, resourceVersion: object.metadata.resourceVersion } }));
 						if (kind !== "Secret" || singleAgent || initial || named) run([...kubeArgs, "wait", "--for=delete", ...forName(plural), "--timeout=60s"], undefined, 65_000);
 						identities.get(kind).state = "deleted";
@@ -1560,6 +1574,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 						await persistIdentities();
 						// Keep network restrictions and all dependencies if the process boundary is not retired.
 						if (kind === "Pod") break;
+					} finally {
+						noteCleanup();
 					}
 				}
 				if (cleanupFailed) throw new Error("PREFLIGHT_CLEANUP_FAILED");

@@ -411,7 +411,11 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			// An eval signature cannot confer business authority. The p3
 			// issuer has no approved payer, purpose and Key version to bind
 			// here. Never fall back to a mounted key or a caller's file.
-			if (!privateKeyField) throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+			if (!privateKeyField) {
+				if (measurement && intentSha256)
+					measurement.noteInitialDenial(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig);
+				throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+			}
 		}
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
