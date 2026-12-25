@@ -29,6 +29,7 @@ import {
 } from "../scripts/dev-agents/p3-caller.mjs";
 import { p3Request, runP3 } from "../scripts/dev-agents/p3-release.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
+import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -251,7 +252,7 @@ function setup(t, permitMerge = merge) {
 			conclusion: "success",
 		},
 		pr: {
-			number: 77,
+			number: permitMerge === firstHead ? 6060 : 77,
 			state: "closed",
 			merged_at: "2026-12-22T23:59:00Z",
 			merge_commit_sha: permitMerge,
@@ -259,13 +260,15 @@ function setup(t, permitMerge = merge) {
 			head: { sha: reviewed, repo: { full_name: repo } },
 		},
 		check: {
+			id: 12345,
+			completed_at: "2026-12-19T23:58:01Z",
 			name: "PR Gate",
 			head_sha: reviewed,
 			app: { id: 15368 },
 			status: "completed",
 			conclusion: "success",
 		},
-		files: [{ filename: permit, sha: blob, status: "added" }],
+		files: [{ filename: permit, status: "added" }],
 		runs: [],
 		approval: {
 			purpose: "6045-p3-in-place-release",
@@ -280,6 +283,13 @@ function setup(t, permitMerge = merge) {
 			browserDeclarationSha256: digest,
 		},
 	};
+	const priorBytes = () =>
+		Buffer.from(`${JSON.stringify(facts.approval, null, 2)}\n`);
+	const originalBlob = createHash("sha1")
+		.update(`blob ${priorBytes().length}\0`)
+		.update(priorBytes())
+		.digest("hex");
+	facts.files[0].sha = originalBlob;
 	const reads = [];
 	const sources = {
 		home,
@@ -354,19 +364,22 @@ function setup(t, permitMerge = merge) {
 			if (path === `commits/${permitMerge}/pulls?per_page=2`) return [facts.pr];
 			if (
 				path ===
-				`commits/${reviewed}/check-runs?check_name=PR%20Gate&filter=latest`
+				`commits/${reviewed}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`
 			)
 				return { total_count: 1, check_runs: [facts.check] };
-			if (path === "pulls/77/files?per_page=2") return facts.files;
-			if (path === `contents/${permit}?ref=${head}`)
+			if (path === `pulls/${facts.pr.number}/files?per_page=2`)
+				return facts.files;
+			if (
+				[head, permitMerge, reviewed, historicalHead].some(
+					(ref) => path === `contents/${permit}?ref=${ref}`,
+				)
+			)
 				return {
 					path: permit,
 					type: "file",
-					sha: blob,
+					sha: originalBlob,
 					encoding: "base64",
-					content: Buffer.from(
-						`${JSON.stringify(facts.approval, null, 2)}\n`,
-					).toString("base64"),
+					content: priorBytes().toString("base64"),
 				};
 			if (path.startsWith("actions/workflows/deploy-preview.yml/runs?"))
 				return { total_count: facts.runs.length, workflow_runs: facts.runs };
@@ -1033,6 +1046,7 @@ function failedCheck(t) {
 	function finish(
 		step = steps[0],
 		id = step === steps[0] ? recoveredRun : recoveredRun + 1,
+		originalResponse = false,
 	) {
 		const run = {
 			...old,
@@ -1047,7 +1061,9 @@ function failedCheck(t) {
 		facts.runs.unshift(run);
 		attempts.set(id, structuredClone(run));
 		if (step === steps[0]) github.newJobs = sourceJobs(run);
-		completedRequest(dir, step === steps[0] ? recovery : step, id);
+		const stem = step === steps[0] ? recovery : step;
+		if (originalResponse) writeFileSync(join(dir, stem + ".run"), `${id}\n`);
+		else completedRequest(dir, stem, id);
 		return run;
 	}
 	return { ...f, old, original, attempts, jobs, github, finish };
@@ -1777,7 +1793,11 @@ function nativeCaller(t, f = setup(t)) {
 		assert.deepEqual(args.slice(1, 3), ["--hostname", "github.com"]);
 		const path = args.at(-1);
 		if (args[4] === "GET") {
-			if (path.endsWith("/logs")) return state.log;
+			if (path.endsWith("/logs")) {
+				if (!state.logs) return state.log;
+				assert(state.logs.has(path));
+				return state.logs.get(path);
+			}
 			return JSON.stringify(read(path));
 		}
 		assert.equal(args[4], "POST");
@@ -2943,29 +2963,41 @@ test("the registered hook and production caller bind a recovery response, not th
 	assert.equal(state.posts.length, 2);
 });
 
-test("the three historical pairs retain their own attempts, heads and old permit without authorizing the next window", async (t) => {
+const historicalHead = "61dfb4b85b0feb7b36d59202103a3cf1ffde0da0";
+const prepared = 51381248649;
+
+function historicalPairs(t) {
 	const f = failedCheck(t);
 	const { facts, dir } = f;
-	const head = "61dfb4b85b0feb7b36d59202103a3cf1ffde0da0";
 	const originals = new Map();
-	facts.branch.commit.sha = head;
+	facts.branch.commit.sha = historicalHead;
+	facts.now = Date.parse("2026-12-23T16:02:00Z");
 	for (const [step, stem, id] of [
 		[steps[0], recovery, 51377977567],
-		[steps[1], steps[1], 51381248649],
+		[steps[1], steps[1], prepared],
 	]) {
-		const intent = { ...JSON.parse(f.original), step, head, at: facts.now };
-		if (step === steps[0])
-			Object.assign(intent, { previousRun: failedRun, previousAttempt: 1 });
+		const intent = {
+			step,
+			...(step === steps[0] && { previousRun: failedRun, previousAttempt: 1 }),
+			merge: firstHead,
+			head: historicalHead,
+			actorDigest: JSON.parse(f.original).actorDigest,
+			at: facts.now,
+		};
 		const path = join(dir, stem + ".intent");
 		writeFileSync(path, JSON.stringify(intent));
-		f.finish(step, id);
-		rmSync(join(dir, "submit." + stem));
-		rmSync(join(dir, "response." + stem));
+		f.finish(step, id, true);
 		f.github.log = markerLine.replace(String(recoveredRun), "51377977567");
 	}
 	for (const name of fs.readdirSync(dir))
 		originals.set(name, readFileSync(join(dir, name)));
 	assert.equal(originals.size, 6);
+	return { ...f, originals };
+}
+
+test("the three historical pairs retain their own attempts, heads and old permit without authorizing the next window", async (t) => {
+	const f = historicalPairs(t);
+	const { facts, dir, originals } = f;
 	facts.branch.commit.sha = reviewed;
 	const before = facts.now;
 	facts.now = cutoff;
@@ -2984,6 +3016,642 @@ test("the three historical pairs retain their own attempts, heads and old permit
 	assert.equal(await f.call(command("deploy")), null);
 	for (const [name, bytes] of originals)
 		assert.deepEqual(readFileSync(join(dir, name)), bytes);
+});
+
+// Drive both registered handle() and runP3 through the same native process
+// boundary. Only the public responses and the two original private logs are
+// synthetic. Neither entry receives a grant or an identity from its arguments.
+const remainingPath = ".github/p3-remaining-6045.json";
+const remainingPrograms = [
+	"scripts/dev-agents/p3-release.mjs",
+	"scripts/dev-agents/p3-caller.mjs",
+	"scripts/dev-agents/p3-cancel.mjs",
+	"deploy/ack/preview-p3-scope.ts",
+	"deploy/ack/preview-p3-sequence.ts",
+	"deploy/ack/preview-ordinary-diff.ts",
+];
+const namespaceUid = "70707070-7070-4070-8070-707070707070";
+function remainingInstall(t, change, now) {
+	const f = nativeCaller(t, historicalPairs(t));
+	const { facts, sources, state, originals, dir } = f;
+	const review = reviewedP3Fixture({
+		bindingSha256: dispatchFingerprint(facts.dispatch, thread, workspace),
+		namespaceUid,
+		now,
+		change,
+	});
+	facts.now = review.now;
+	facts.branch = review.responses.get("branches/main");
+	facts.history = review.responses.get(
+		`commits?sha=${review.executorSha}&path=${permit}&per_page=2`,
+	);
+	state.id = prepared + 10;
+	const jobPage = sourceJobs(facts.runs[0]);
+	for (const job of jobPage.jobs) job.id += 200000000;
+	const publish = jobPage.jobs[6];
+	publish.steps[3].conclusion = "success";
+	publish.steps[4].conclusion = "skipped";
+	const apply = jobPage.jobs[8];
+	apply.conclusion = "success";
+	apply.steps = [
+		{
+			name: "Apply preview command",
+			number: 6,
+			status: "completed",
+			conclusion: "success",
+		},
+	];
+	state.attempts.set(prepared, f.attempts.get(prepared));
+	state.jobs.set(prepared, jobPage);
+	const prefix = `repos/${repo}/`;
+	const log = `${prefix}actions/jobs/${apply.id}/logs`;
+	state.artifacts = (args) => {
+		if (
+			args.at(-1) !==
+			`${prefix}actions/runs/${state.id}/artifacts?name=preview-parent-source-1&per_page=2`
+		) {
+			state.unexpected.push(args);
+			throw Error("unexpected artifact");
+		}
+		return Buffer.from('{"total_count":0,"artifacts":[]}');
+	};
+	const result = {
+		slot: "p3",
+		command: steps[1],
+		passed: true,
+		executor: {
+			dispatchSha: historicalHead,
+			sha: historicalHead,
+			relation: "dispatch",
+		},
+		state: "namespace-prepared",
+		namespace: "agent-infra-preview-p3",
+		namespaceUid,
+		sourceSha: source,
+	};
+	state.logs = new Map([
+		[`${prefix}actions/jobs/${f.github.newJobs.jobs[6].id}/logs`, f.github.log],
+		[log, `2026-12-23T16:05:55.0000000Z ${JSON.stringify(result)}\n`],
+	]);
+	const prior = sources.github;
+	const files = new Map(
+		remainingPrograms.map((path) => [
+			`contents/${path}?ref=${review.executorSha}`,
+			{
+				path,
+				type: "file",
+				encoding: "base64",
+				content: readFileSync(path, "base64"),
+			},
+		]),
+	);
+	sources.github = (route) => {
+		const path = route.slice(prefix.length);
+		if (review.responses.has(path)) return review.get(path);
+		if (files.has(path)) return files.get(path);
+		return prior(route);
+	};
+	const hook = (text, session = thread) =>
+		handle(
+			{ ...payload(text), session_id: session },
+			{
+				dir: join(sources.home, "isolated"),
+				queued: [],
+			},
+		);
+	const reserve = () => hook(command("deploy"));
+	const submit = (stem = "deploy") => f.submit(stem);
+	const untouched = () => {
+		for (const [name, data] of originals)
+			assert.deepEqual(readFileSync(join(dir, name)), data);
+	};
+	const noNew = () => {
+		assert.deepEqual(new Set(fs.readdirSync(dir)), new Set(originals.keys()));
+		untouched();
+		assert.equal(state.posts.length, 0);
+	};
+	return {
+		...f,
+		review,
+		files,
+		hook,
+		reserve,
+		submit,
+		prefix,
+		log,
+		result,
+		publish,
+		apply,
+		untouched,
+		noNew,
+	};
+}
+
+test("remaining install: only a new review can reserve and submit from all six historical originals", async (t) => {
+	const f = remainingInstall(t);
+	const { state, review, dir, facts } = f;
+	const key = `commits?sha=${review.executorSha}&path=${remainingPath}&per_page=2`;
+	const added = review.responses.get(key);
+	review.responses.delete(key);
+	denied(await f.reserve());
+	await assert.rejects(f.submit());
+	f.noNew();
+	review.responses.set(key, added);
+	for (const stem of [
+		steps[0],
+		recovery,
+		steps[1],
+		`deploy.${prepared}-1.ordinary`,
+	]) {
+		denied(
+			await f.hook(command(stem, stem.startsWith("deploy") ? bytes : null)),
+		);
+		await assert.rejects(f.submit(stem));
+	}
+	f.noNew();
+	assert.equal(await f.reserve(), null);
+	const intent = JSON.parse(readFileSync(join(dir, "deploy.intent")));
+	assert.equal(intent.namespaceRun, prepared);
+	assert.equal(intent.head, review.executorSha);
+	assert.equal(intent.merge, review.executorSha);
+	assert.equal(intent.at, review.now);
+	assert.equal(intent.until, null);
+	assert(
+		f.reads.includes(`${f.prefix}contents/${permit}?ref=${historicalHead}`),
+	);
+	assert.equal(intent.bindingSha256, review.record.bindingSha256);
+	assert(!JSON.stringify(intent).includes(namespaceUid));
+	assert(!JSON.stringify(intent).includes(review.record.namespaceUidSha256));
+	const reads = review.reads.length;
+	facts.now += 10_000;
+	assert.deepEqual(await f.submit(), { id: state.id, submission: "received" });
+	assert(review.reads.slice(reads).includes(key));
+	assert.equal(state.posts.length, 1);
+	assert.equal(
+		state.posts[0].at(-1),
+		`${f.prefix}actions/workflows/deploy-preview.yml/dispatches`,
+	);
+	assert(state.posts[0].includes("inputs[command]=deploy"));
+	assert(state.posts[0].includes("inputs[slot]=p3"));
+	assert(state.posts[0].includes(`inputs[source_sha]=${source}`));
+	assert(state.posts[0].includes(`inputs[browser_declaration]=${bytes}`));
+	assert.equal(
+		JSON.parse(readFileSync(join(dir, "submit.deploy"))).at,
+		facts.now,
+	);
+	assert.equal(readFileSync(join(dir, "deploy.run"), "utf8"), `${state.id}\n`);
+	assert.equal(
+		JSON.parse(readFileSync(join(dir, "response.deploy"))).workflow_run_id,
+		state.id,
+	);
+	denied(await f.reserve());
+	await assert.rejects(f.submit());
+	assert.equal(state.posts.length, 1);
+	f.untouched();
+});
+
+test("remaining install: no preflight approval by a different scope or a rewritten original", async (t) => {
+	for (const [reason, change] of [
+		[
+			"overlapping window",
+			(r) => {
+				r.start = cutoff - 1;
+			},
+		],
+		[
+			"different dispatch",
+			(r) => {
+				r.bindingSha256 = digest;
+			},
+		],
+		[
+			"application changed",
+			(r) => {
+				r.sourceSha = historicalHead;
+			},
+		],
+		[
+			"no closeout",
+			(r) => {
+				r.closeoutMs = 0;
+			},
+		],
+		[
+			"new preparation",
+			(r) => {
+				r.prepared.run++;
+			},
+		],
+	]) {
+		await t.test(reason, async (t) => {
+			const f = remainingInstall(t, change);
+			denied(await f.reserve());
+			f.noNew();
+		});
+	}
+	await t.test(
+		"old review, attempt, preparation and code must each match",
+		async (t) => {
+			const f = remainingInstall(t);
+			const { facts, state, files, log, result } = f;
+			const page = state.jobs.get(prepared);
+			const original = state.logs.get(log);
+			for (const [object, key, wrong] of [
+				[facts.pr, "number", 6061],
+				[facts.check, "completed_at", "2026-12-24T00:00:00Z"],
+				[facts.files[0], "status", "modified"],
+				[facts.approval, "bindingSha256", digest],
+				[facts.branch, "protected", false],
+				[facts.branch.commit, "sha", source],
+				[facts.runs[0], "head_branch", "untrusted"],
+				[f.attempts.get(prepared), "run_attempt", 2],
+				[f.attempts.get(51377977567), "head_sha", firstHead],
+				[f.jobs.jobs[6].steps[1], "conclusion", "success"],
+				[f.github.newJobs.jobs[6].steps[4], "conclusion", "skipped"],
+				[f.publish.steps[3], "conclusion", "skipped"],
+				[f.apply, "run_id", 51377977567],
+				[f.apply, "steps", [...f.apply.steps, ...f.apply.steps]],
+				[page, "total_count", 11],
+				...Array.from(files.values(), (file) => [file, "content", "YWJj"]),
+			]) {
+				const before = object[key];
+				object[key] = wrong;
+				denied(await f.reserve());
+				object[key] = before;
+				f.noNew();
+			}
+			for (const value of [
+				"",
+				original + original,
+				JSON.stringify({ ...result, namespaceUid: turn }),
+				JSON.stringify({
+					...result,
+					executor: { ...result.executor, sha: firstHead },
+				}),
+				JSON.stringify({ ...result, passed: false }),
+			]) {
+				state.logs.set(log, value);
+				denied(await f.reserve());
+				f.noNew();
+			}
+			state.logs.set(log, original);
+			facts.history.push({ sha: source });
+			denied(await f.reserve());
+			facts.history.pop();
+			f.noNew();
+			assert.equal(await f.reserve(), null);
+			state.logs.set(log, JSON.stringify({ ...result, namespaceUid: turn }));
+			await assert.rejects(f.submit());
+			assert(!existsSync(join(f.dir, "submit.deploy")));
+			assert.equal(state.posts.length, 0);
+		},
+	);
+});
+
+test("remaining install: all pages start at the original permit, including the gap between windows", async (t) => {
+	const f = remainingInstall(t);
+	const { facts, sources, state, github } = f;
+	const previous = sources.github;
+	const rows = Array.from({ length: 100 }, (_, i) => ({
+		id: i + 1,
+		display_title: "deploy-preview | p2 | deploy",
+	}));
+	const pages = [];
+	let defect;
+	sources.github = (route) => {
+		if (!route.includes("&created=")) return previous(route);
+		const query = new URLSearchParams(route.split("?")[1]);
+		assert.equal(query.get("created"), ">=" + facts.pr.merged_at);
+		const page = Number(query.get("page") ?? "1");
+		pages.push(page);
+		const tail = facts.runs.slice();
+		if (defect === "gap")
+			tail.push({
+				...facts.runs[0],
+				id: prepared + 1,
+				created_at: "2026-12-24T22:00:00Z",
+			});
+		if (page === 2 && defect === "lost") throw Error("page unavailable");
+		if (page === 2 && defect === "duplicate") tail[1] = rows[0];
+		const total = rows.length + tail.length;
+		return {
+			total_count: defect === "inconsistent" && page === 2 ? total - 1 : total,
+			workflow_runs: page === 1 ? rows : defect === "short" ? [] : tail,
+		};
+	};
+	for (defect of ["lost", "gap", "duplicate", "short", "inconsistent"]) {
+		denied(await f.reserve());
+		f.noNew();
+	}
+	defect = undefined;
+	github.busy.push({
+		id: 7,
+		status: "waiting",
+		display_title: "deploy-preview | p3 | deploy",
+	});
+	denied(await f.reserve());
+	github.busy.length = 0;
+	pages.length = 0;
+	assert.equal(await f.reserve(), null);
+	assert.deepEqual(pages, [1, 2, 1, 2]);
+	state.onRead = () => {
+		if (existsSync(join(f.dir, "submit.deploy"))) defect = "gap";
+	};
+	await assert.rejects(f.submit());
+	assert.equal(state.posts.length, 0);
+	assert.equal(readFileSync(join(f.dir, "submit.deploy")).length, 0);
+	state.onRead = undefined;
+	defect = undefined;
+	await assert.rejects(f.submit());
+	f.untouched();
+});
+
+test("remaining install: no hidden claims, replacement pairs, or synthesized historical submitter", async (t) => {
+	const f = remainingInstall(t);
+	const { dir, originals } = f;
+	for (const name of [
+		"submit." + recovery,
+		"response." + steps[1],
+		"response.deploy",
+		"submit.deploy",
+		"deploy.run",
+		"deploy.99-1.codex.intent",
+		"unknown.intent",
+		"cancel.77.intent",
+		"readback.77.partial",
+	]) {
+		const file = join(dir, name);
+		writeFileSync(file, "unknown");
+		denied(await f.reserve());
+		assert.equal(readFileSync(file, "utf8"), "unknown");
+		rmSync(file);
+	}
+	for (const [name, bytes] of originals) {
+		const file = join(dir, name);
+		rmSync(file);
+		denied(await f.reserve());
+		writeFileSync(
+			file,
+			name.endsWith(".run")
+				? "7777\n"
+				: JSON.stringify({ ...JSON.parse(bytes), at: cutoff }),
+		);
+		denied(await f.reserve());
+		writeFileSync(file, bytes);
+	}
+	f.noNew();
+	assert.equal(await f.reserve(), null);
+	const name = recovery + ".intent";
+	const intent = JSON.parse(originals.get(name));
+	// A valid but different old timestamp must not spend this reservation.
+	writeFileSync(
+		join(dir, name),
+		JSON.stringify({ ...intent, at: intent.at + 1 }),
+	);
+	await assert.rejects(f.submit());
+	assert(!existsSync(join(dir, "submit.deploy")));
+	writeFileSync(
+		join(dir, name),
+		JSON.stringify({ ...intent, previousAttempt: 2 }),
+	);
+	await assert.rejects(f.submit());
+	assert.equal(f.state.posts.length, 0);
+});
+
+test("remaining install: the hook and POST use distinct exclusive budgets and the same review", async (t) => {
+	const f = remainingInstall(t, undefined, Date.parse("2026-12-25T23:59:59Z"));
+	const { facts, review, state, dir } = f;
+	const { expiresAt, closeoutMs } = review.record;
+	// Nine remaining steps at reserve, eight at dispatch. The final send must
+	// also start before Apply's original upper bound (three steps earlier).
+	const reserveEnd = expiresAt - closeoutMs - (9 + 3) * 30_000;
+	const deployEnd = reserveEnd + 30_000;
+	facts.now = review.mergedAt - 1;
+	denied(await f.reserve());
+	facts.now = reserveEnd;
+	denied(await f.reserve());
+	facts.now = review.now;
+	facts.dispatch.expires_at = new Date(
+		facts.now + closeoutMs + 9 * 30_000,
+	).toISOString();
+	denied(await f.reserve());
+	f.noNew();
+	facts.dispatch.expires_at = new Date(expiresAt).toISOString();
+	assert.equal(await f.reserve(), null);
+	const saved = readFileSync(join(dir, "deploy.intent"));
+	delete facts.dispatch.expires_at;
+	await assert.rejects(f.submit());
+	facts.dispatch.expires_at = new Date(expiresAt).toISOString();
+	facts.now = deployEnd;
+	await assert.rejects(f.submit());
+	facts.now = deployEnd - 1;
+	const substitute = reviewedP3Fixture({
+		now: review.now,
+		bindingSha256: review.record.bindingSha256,
+		namespaceUid,
+		materialVersion: turn,
+	});
+	const old = review.get;
+	review.get = substitute.get;
+	await assert.rejects(f.submit());
+	review.get = old;
+	assert(!existsSync(join(dir, "submit.deploy")));
+	assert.equal(state.posts.length, 0);
+	assert.equal((await f.submit()).submission, "received");
+	assert.deepEqual(readFileSync(join(dir, "deploy.intent")), saved);
+	assert.equal(
+		JSON.parse(readFileSync(join(dir, "submit.deploy"))).at,
+		deployEnd - 1,
+	);
+	assert.equal(state.posts.length, 1);
+	f.untouched();
+});
+
+test("remaining install: an elapsed last read, lost approval, or stopped task leaves no parent request", async (t) => {
+	for (const reason of [
+		"reserve time",
+		"deploy time",
+		"gate",
+		"approval unavailable",
+		"revoked",
+		"main",
+		"prior replaced",
+	]) {
+		await t.test(reason, async (t) => {
+			const f = remainingInstall(t);
+			const { facts, state, review, dir } = f;
+			const claim = join(dir, "submit.deploy");
+			const ready = () =>
+				reason === "reserve time"
+					? state.requests.some(({ args }) => args.at(-1) === f.log)
+					: existsSync(claim);
+			state.onRead = (route) => {
+				if (!ready()) return;
+				if (
+					reason === "gate" &&
+					route.includes(review.reviewedHead + "/check-runs")
+				) {
+					review.responses.get(
+						route.slice(f.prefix.length),
+					).check_runs[0].conclusion = "failure";
+				}
+				if (reason === "approval unavailable" && route.includes(remainingPath))
+					throw Error("read lost");
+				if (reason === "main") facts.branch.commit.sha = blob;
+			};
+			state.onOrca = () => {
+				if (!ready()) return;
+				if (reason === "revoked") f.revoke();
+				if (reason === "prior replaced")
+					writeFileSync(join(dir, steps[1] + ".run"), "22\n");
+				if (reason.endsWith("time")) {
+					facts.now =
+						review.record.expiresAt -
+						review.record.closeoutMs -
+						(reason === "reserve time" ? 12 : 11) * 30_000;
+				}
+			};
+			if (reason === "reserve time") {
+				denied(await f.reserve());
+				f.noNew();
+				return;
+			}
+			assert.equal(await f.reserve(), null);
+			await assert.rejects(f.submit());
+			assert.equal(readFileSync(claim).length, 0);
+			assert(!existsSync(join(dir, "response.deploy")));
+			assert.equal(state.posts.length, 0);
+		});
+	}
+});
+
+test("remaining install: only the same live assigned worker may spend a reservation", async (t) => {
+	const f = remainingInstall(t);
+	const { facts, db, dir, state } = f;
+	const { switchTo } = asIssuer(f);
+	denied(await f.hook(command("deploy"), issuerThread));
+	switchTo(chat, thread);
+	const [one, two] = await Promise.all([f.reserve(), f.reserve()]);
+	assert.equal([one, two].filter((x) => x === null).length, 1);
+	denied(one ?? two);
+	switchTo(creator, issuerThread);
+	await assert.rejects(f.submit());
+	switchTo(chat, thread);
+	const rebind = db.prepare(
+		"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+	);
+	for (const [id, native] of [
+		[creator, issuerThread],
+		[chat, thread],
+	]) {
+		rebind.run(turn, id);
+		await assert.rejects(f.submit());
+		rebind.run(native, id);
+	}
+	facts.tasks.push({ ...facts.tasks[0] });
+	await assert.rejects(f.submit());
+	facts.tasks.pop();
+	facts.dispatch.dispatched_at = "2026-12-22 23:58:01";
+	await assert.rejects(f.submit());
+	facts.dispatch.dispatched_at = dispatch.dispatched_at;
+	assert.equal(state.posts.length, 0);
+	assert(!existsSync(join(dir, "submit.deploy")));
+	const submitted = await Promise.allSettled([f.submit(), f.submit()]);
+	assert.deepEqual(submitted.map((x) => x.status).sort(), [
+		"fulfilled",
+		"rejected",
+	]);
+	assert.equal(state.posts.length, 1);
+	f.untouched();
+});
+
+test("remaining install: lost dispatch response is never reconstructed, cancelled, or replayed", async (t) => {
+	const f = remainingInstall(t);
+	const { state, facts, dir } = f;
+	assert.equal(await f.reserve(), null);
+	state.noReceipt = true;
+	assert.equal((await f.submit()).submission, "unconfirmed");
+	assert(existsSync(join(dir, "submit.deploy")));
+	assert(!existsSync(join(dir, "response.deploy")));
+	assert(!existsSync(join(dir, "deploy.run")));
+	facts.now = f.review.record.expiresAt;
+	f.revoke();
+	assert.deepEqual(await f.reconcile("deploy"), {
+		stem: "deploy",
+		submission: "unconfirmed",
+	});
+	await assert.rejects(f.cancel());
+	await assert.rejects(f.submit());
+	denied(await f.reserve());
+	f.untouched();
+	assert.equal(state.posts.length, 1);
+});
+
+test("remaining install: expiry only permits reconciliation, the issuer can close the original run once after stop", async (t) => {
+	const f = remainingInstall(t);
+	const { facts, state, review, dir } = f;
+	assert.equal(await f.reserve(), null);
+	await f.submit();
+	facts.now = review.record.expiresAt + 1;
+	await assert.rejects(f.cancel());
+	const current = await f.reconcile();
+	assert.equal(current.original, "in_progress");
+	assert.equal(current.cancellation, "not-requested");
+	assert.equal(state.posts.length, 1);
+	f.revoke();
+	const { hook } = asIssuer(f);
+	facts.branch.commit.sha = blob;
+	assert.equal(await hook(`${entry} cancel ${state.id}`), null);
+	for (const id of [failedRun, 51377977567, prepared, state.id + 1])
+		await assert.rejects(f.cancel(id));
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	f.finish("cancelled");
+	const last = await f.reconcile();
+	assert(last.terminal);
+	assert.equal(last.original, "cancelled");
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	denied(await hook(command("deploy")));
+	await assert.rejects(f.submit());
+	assert.equal(state.posts.length, 2);
+	assert.equal(
+		state.posts[1].at(-1),
+		`${f.prefix}actions/runs/${state.id}/cancel`,
+	);
+	for (const name of fs.readdirSync(dir)) {
+		const text = readFileSync(join(dir, name), "utf8");
+		assert(
+			!text.includes(namespaceUid) &&
+				!text.includes(review.record.namespaceUidSha256),
+		);
+	}
+	f.untouched();
+});
+
+test("remaining install: only deletion of the actual new scope can signal withdrawal in flight", async (t) => {
+	const f = remainingInstall(t);
+	const { state, review, facts, prefix } = f;
+	assert.equal(await f.reserve(), null);
+	state.onSubmit = () => {
+		facts.branch = { name: "main", protected: true, commit: { sha: blob } };
+		state.additional = new Map([
+			[prefix + "branches/main", facts.branch],
+			[
+				prefix + `commits?sha=${blob}&path=${remainingPath}&per_page=2`,
+				[{ sha: blob }, { sha: review.executorSha }],
+			],
+			[
+				prefix + `commits/${blob}`,
+				{ sha: blob, files: [{ filename: remainingPath, status: "removed" }] },
+			],
+		]);
+	};
+	const observed = await f.submit();
+	assert.equal(observed.cancellation, "accepted");
+	assert.equal(observed.terminal, false);
+	assert.equal(state.posts.length, 2);
+	await f.reconcile();
+	assert.equal(state.posts.length, 2);
+	f.untouched();
 });
 
 test("a durable response without its number is read-only and cannot reserve or cancel", async (t) => {
