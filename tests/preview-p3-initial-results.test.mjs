@@ -25,6 +25,8 @@ import {
 } from "./support/p3-model-egress.mjs";
 
 const ids = ["codex", "claude", "opencode", "pi"];
+const sdk = "paseo-sdk-pod";
+const threeSdk = { codex: sdk, opencode: sdk, pi: sdk };
 const kinds = [
 	"Pod",
 	"Secret",
@@ -36,7 +38,11 @@ const preload = new URL("./support/p3-initial-results.mjs", import.meta.url);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const readFile = (path) => JSON.parse(readFileSync(path));
 
-async function fixture(t, fault, id = "codex") {
+async function fixture(
+	t,
+	fault,
+	{ id = "codex", pages, transports = threeSdk } = {},
+) {
 	const root = mkdtempSync(join(realpathSync(tmpdir()), "initial-ipc-"));
 	const log = join(root, "command.log");
 	const trace = join(root, "trace");
@@ -70,15 +76,14 @@ async function fixture(t, fault, id = "codex") {
 		storageSize: "20Gi",
 		storageClassName: "test-essd",
 		placement: { nodeSelector: { type: "virtual-kubelet" } },
-		transport: "paseo-sdk-pod",
 	};
 	job.initialRelay.pendingAt = Date.now() - 1000;
-	const input = await initialPreviewInputs(root, job);
+	const input = await initialPreviewInputs(root, job, transports);
 	const installation = join(root, ".secrets/p3/material/installation.json");
 	const installed = readFileSync(installation);
 	const stage = join(root, "preview-template-preflight-p3");
 	let activations = 0;
-	writeFileSync(join(root, "scene"), JSON.stringify({ fault, id }), {
+	writeFileSync(join(root, "scene"), JSON.stringify({ fault, id, pages }), {
 		mode: 0o600,
 	});
 	const read = () =>
@@ -147,8 +152,78 @@ function checkOrder(rows, templates) {
 	}
 }
 
-test("p3 initial IPC carries four ordered results through both live child processes", async (t) => {
-	const state = await fixture(t);
+function checkChannel({
+	own,
+	turn,
+	original,
+	projected,
+	log,
+	pages,
+	transport,
+}) {
+	const bytes = original("template-model-preflight.receipt.json");
+	const raw = JSON.parse(bytes);
+	const [first, second] = pages;
+	const visible = first + second;
+	const phases = turn.operations.flatMap(({ operationSha256, attemptSha256 }) =>
+		["intent", "started", "completed"].map((phase) => [
+			operationSha256,
+			attemptSha256,
+			phase,
+		]),
+	);
+	const prefix = `initial-preflight executionSha256=${hash(turn.executionId)} runtime `;
+	const observed = log
+		.split("\n")
+		.filter((line) => line.startsWith(prefix))
+		.map((line) => JSON.parse(line.slice(prefix.length)))
+		.filter((row) => row.source);
+	for (const step of ["outer", "inner"])
+		assert.equal(steps(own, step)[0].transport, transport);
+	const mode = transport === sdk ? "model-facts" : "native";
+	const reads = transport === sdk || visible < phases.length ? [mode] : [];
+	assert.deepEqual(
+		steps(own, "proof").map((row) => row.mode),
+		reads,
+	);
+	assert.deepEqual(
+		steps(own, "page").map((row) => row.phases),
+		[phases.slice(0, first), phases.slice(first, visible)].map((page) =>
+			page.map((row) => row[2]),
+		),
+	);
+	assert.deepEqual(
+		steps(own, "journal").map((row) => row.count),
+		reads.map(() => phases.length),
+	);
+	assert.deepEqual(
+		observed.map((row) => [
+			row.operationSha256,
+			row.attemptSha256,
+			row.phase,
+			row.source,
+		]),
+		phases.map((row, i) => [...row, i < visible ? "events" : "journal"]),
+	);
+	assert.equal(hash(bytes), turn.rawSha256);
+	assert.equal(raw.cursorSha256, hash("end"));
+	assert.equal(raw.terminalStatus, "completed");
+	assert.equal(raw.modelFactsInV4EventStream, visible > 0);
+	assert.deepEqual(
+		raw.modelOperationRefs,
+		turn.operations.map((op) => op.operationSha256),
+	);
+	for (const receipt of [raw, projected]) {
+		assert.equal(receipt.transport, transport);
+		assert.equal(receipt.modelFactSource, "protected-driver-journal");
+		assert.equal(receipt.modelOperationCount, turn.operations.length);
+	}
+	assert.equal(projected.schemaVersion, transport === sdk ? 3 : 2);
+	assert(!("modelFactsInV4EventStream" in projected));
+}
+
+async function checkCompletedBatch(t, pages, transports = threeSdk) {
+	const state = await fixture(t, undefined, { pages, transports });
 	if (!state) return;
 	const file = await state.deploy().catch((error) => {
 		t.diagnostic(
@@ -172,13 +247,7 @@ test("p3 initial IPC carries four ordered results through both live child proces
 			(row) => row.executionId === executionId,
 		);
 		assert.equal(accounting.length, count);
-		for (const name of [
-			"host",
-			"terminal",
-			"journal",
-			"inner-result",
-			"outer-result",
-		])
+		for (const name of ["host", "terminal", "inner-result", "outer-result"])
 			assert.equal(steps(own, name).length, 1);
 		assert.deepEqual(
 			steps(own, "read").map((x) => x.afterCursor),
@@ -232,7 +301,19 @@ test("p3 initial IPC carries four ordered results through both live child proces
 			returned.capacitySha256,
 		);
 		assert.equal(JSON.parse(evidence("candidate")).executionId, executionId);
-		assert.equal(JSON.parse(evidence("preflight")).executionId, executionId);
+		const projected = JSON.parse(evidence("preflight"));
+		assert.equal(projected.executionId, executionId);
+		if (pages)
+			checkChannel({
+				own,
+				turn,
+				original,
+				projected,
+				log: state.logs(),
+				pages: pages[id],
+				transport: transports[id],
+			});
+		else assert.equal(steps(own, "journal").length, 1);
 		if (id === "codex")
 			assert.deepEqual(turn.operations[1].usage, { outputTokens: 0 });
 		if (id === "opencode")
@@ -258,7 +339,53 @@ test("p3 initial IPC carries four ordered results through both live child proces
 		/privateKeyField|model-credential|synthetic-relay|hostSessionRef"|operationRef"|attemptRef"/,
 	);
 	assert.equal(state.logs().match(/^initial-account /gm)?.length, 5);
-});
+}
+
+test("p3 initial IPC carries four ordered results through both live child processes", (t) =>
+	checkCompletedBatch(t));
+
+// These are per-page model frame counts. A sum below the full set simulates
+// a sealed older stream. A normal new Turn publishes all phases.
+for (const [name, pages] of Object.entries({
+	"sealed after first Codex operation": {
+		codex: [2, 1],
+		claude: [1, 0],
+		opencode: [2, 1],
+		pi: [0, 3],
+	},
+	"across pages": {
+		codex: [5, 1],
+		claude: [0, 3],
+		opencode: [3, 0],
+		pi: [1, 2],
+	},
+	"overlapping journal": {
+		codex: [1, 1],
+		claude: [0, 0],
+		opencode: [2, 1],
+		pi: [0, 0],
+	},
+	"mixed drivers": {
+		codex: [0, 0],
+		claude: [1, 1],
+		opencode: [0, 1],
+		pi: [3, 0],
+	},
+}))
+	test(`p3 initial IPC model channel ${name}`, (t) =>
+		checkCompletedBatch(t, pages));
+
+for (const [name, codex] of Object.entries({
+	"split across pages": [3, 3],
+	"second operation unfinished on page": [3, 2],
+	"journal only": [0, 0],
+}))
+	test(`p3 initial IPC model channel three Native and Codex SDK ${name}`, (t) =>
+		checkCompletedBatch(
+			t,
+			{ codex, claude: [2, 1], opencode: [1, 2], pi: [0, 3] },
+			{ codex: sdk },
+		));
 
 test("p3 initial IPC rejects a result before the runner handshake", async (t) => {
 	const state = await fixture(t, "order");
@@ -276,6 +403,25 @@ test("p3 initial IPC rejects a result before the runner handshake", async (t) =>
 	);
 	assert(!existsSync(join(state.stage, "preflight-results")));
 });
+
+function faultPages(fault) {
+	if (!fault.startsWith("v4-")) return;
+	if (fault.startsWith("v4-native-"))
+		return {
+			codex: [3, 3],
+			claude: fault === "v4-native-no-intent" ? [2, 1] : [1, 1],
+		};
+	if (fault.startsWith("v4-journal-")) return { codex: [1, 1] };
+	if (
+		[
+			"v4-suffix-attempt",
+			"v4-second-unsettled",
+			"v4-conflicting-usage",
+		].includes(fault)
+	)
+		return { codex: [2, 1] };
+	return { codex: [5, 1] };
+}
 
 for (const fault of [
 	"denied",
@@ -305,11 +451,38 @@ for (const fault of [
 	"no-account",
 	"prior-ledger",
 	"rotate",
+	"v4-wrong-attempt",
+	"v4-duplicate",
+	"v4-incomplete",
+	"v4-journal-changed",
+	"v4-journal-attempt",
+	"v4-journal-order",
+	"v4-journal-repeat",
+	"v4-journal-missing",
+	"v4-short-journal",
+	"v4-conflicting-usage",
+	"v4-suffix-attempt",
+	"v4-duplicate-session",
+	"v4-duplicate-turn",
+	"v4-wrong-turn",
+	"v4-cancelled",
+	"v4-missing-facts",
+	"v4-unreadable",
+	"v4-second-unsettled",
+	"v4-native-no-intent",
+	"v4-native-wrong-turn",
+	"v4-no-account",
 ]) {
 	test("p3 initial IPC stops without reissuing on " + fault, async (t) => {
+		const native = fault.startsWith("v4-native-");
 		const id =
-			fault === "rotate" ? "pi" : fault === "unsettled" ? "claude" : "codex";
-		const state = await fixture(t, fault, id);
+			fault === "rotate"
+				? "pi"
+				: fault === "unsettled" || native
+					? "claude"
+					: "codex";
+		const pages = faultPages(fault);
+		const state = await fixture(t, fault, { id, pages });
 		if (!state) return;
 		await assert.rejects(
 			state.deploy(),
@@ -349,6 +522,68 @@ for (const fault of [
 				[null, "reply"],
 			);
 		if (fault === "cleanup") assert(log.includes("Pod=cleanup-unverified"));
+		if (pages) {
+			assert.deepEqual(
+				steps(own, "read").map((row) => row.afterCursor),
+				[null, "reply"],
+			);
+			const checkpoint = readFileSync(join(directory, "in-flight.json"));
+			const observed = JSON.parse(checkpoint).accepted;
+			assert.equal(observed.operationId, executionId);
+			assert.equal(observed.result.outcome, "accepted");
+			assert(log.includes(hash(checkpoint)));
+			assert(log.includes(hash(observed.hostSessionRef)));
+			const noRead = [
+				"v4-wrong-attempt",
+				"v4-duplicate",
+				"v4-native-no-intent",
+			].includes(fault);
+			const readFailed = [
+				"v4-cancelled",
+				"v4-missing-facts",
+				"v4-unreadable",
+				"v4-native-wrong-turn",
+			].includes(fault);
+			const mismatched = [
+				"v4-duplicate-session",
+				"v4-duplicate-turn",
+				"v4-wrong-turn",
+			].includes(fault);
+			assert.deepEqual(
+				steps(own, "proof").map((row) => row.mode),
+				noRead ? [] : [native ? "native" : "model-facts"],
+			);
+			assert.equal(
+				steps(own, "journal").length,
+				noRead || readFailed || mismatched ? 0 : 1,
+			);
+			if (native) {
+				assert.deepEqual(
+					steps(rows, "inner-result").map((row) => row.id),
+					["codex"],
+				);
+				assert.equal(steps(rows, "retired").length, 10);
+				assert.equal(steps(rows, "account").length, 2);
+			}
+			const returned =
+				fault === "v4-no-account" || fault === "v4-second-unsettled";
+			for (const step of ["inner-result", "outer-result"])
+				assert.equal(steps(own, step).length, returned ? 1 : 0);
+			const raw = join(directory, "template-model-preflight.receipt.json");
+			if (returned) assert.equal(readFile(raw).modelFactsInV4EventStream, true);
+			else {
+				assert(!existsSync(raw));
+				assert(
+					log.includes(
+						readFailed
+							? "TEMPLATE_PREFLIGHT_MODEL_FACT_READ_FAILED"
+							: fault === "v4-journal-missing"
+								? "TEMPLATE_PREFLIGHT_MODEL_FACT_MISSING"
+								: "TEMPLATE_PREFLIGHT_BINDING_INVALID",
+					),
+				);
+			}
+		}
 		if (fault === "rotate") {
 			assert.equal(steps(rows, "rotated").length, 1);
 			assert.equal(steps(rows, "account").length, 5);
@@ -375,10 +610,15 @@ for (const fault of [
 			"unsettled",
 			"billing-usage",
 			"no-account",
+			"v4-no-account",
 			"rotate",
 		];
 		const expected =
-			fault === "prior-ledger" ? 2 : accountChecks.includes(fault) ? 1 : 0;
+			fault === "prior-ledger" || fault === "v4-second-unsettled"
+				? 2
+				: accountChecks.includes(fault)
+					? 1
+					: 0;
 		assert.equal(accounts.length, expected);
 		assert.equal(
 			JSON.parse(statement.slice("initial-model-egress ".length)).submitted,
@@ -393,9 +633,13 @@ for (const fault of [
 			.map((line) => JSON.parse(line.slice("initial-account ".length)));
 		assert.equal(records.length, expected);
 		if (
-			["no-account", "attempt", "swap-attempts", "billing-usage"].includes(
-				fault,
-			)
+			[
+				"no-account",
+				"v4-no-account",
+				"attempt",
+				"swap-attempts",
+				"billing-usage",
+			].includes(fault)
 		) {
 			assert.equal(records[0].account, "unknown");
 			assert(!("settled" in records[0]));
@@ -406,6 +650,24 @@ for (const fault of [
 		if (fault === "unsettled") {
 			assert.equal(log.match(/^initial-account /gm)?.length, 3);
 			assert(log.includes('"settled":false'));
+		}
+		if (fault === "v4-second-unsettled") {
+			assert.deepEqual(
+				records.map((record) => record.settled),
+				[true, false],
+			);
+			assert.deepEqual(
+				records.map(({ operationSha256, attemptSha256, usage }) => [
+					operationSha256,
+					attemptSha256,
+					usage,
+				]),
+				steps(own, "model").map(({ operationSha256, attemptSha256, usage }) => [
+					operationSha256,
+					attemptSha256,
+					usage,
+				]),
+			);
 		}
 		if (fault === "bad-ack") assert.equal(steps(own, "outer-result").length, 1);
 		if (fault === "unconfirmed")
