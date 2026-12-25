@@ -239,18 +239,24 @@ File Exchange 配置声明的 checkpoint 凭据和私钥路径由同一具名材
 执行器等待预检进程超时报告 `TIMEOUT`，其他没有有效诊断的子进程失败报告 `CHILD_EXIT`。
 分类行不含预检进程原始输出、路径、模型响应或凭据。公开结果沿用现有步骤错误码字段。
 
-[#6073](https://github.com/AgoraIO-Extensions/agent-infra/pull/6073) 当时为 p3 首装增加了独立观察。仅在到达该分支时，
+**历史诊断。** [#6073](https://github.com/AgoraIO-Extensions/agent-infra/pull/6073) 当时为 p3 首装增加了独立观察。仅在到达该分支时，
 runner 才在提交意图落盘后从模型 Pod 逐解析器核 A、AAAA、CNAME、有效期及逐地址 TLS、SNI 和证书。
 当时的别名、解析失败、超时、对端、Pod 或策略漂移均报 `PREFLIGHT_NETWORK_DRIFT`。
-清理前核私有 `initial-model-egress.receipt.json` 和原意图，在原 run/attempt 的受保护日志核
+该版清理前核私有 `initial-model-egress.receipt.json` 和原意图，在原 run/attempt 的受保护日志核
 `initial-model-egress` 的安装、版本包、策略、Pod、执行和证书摘要。`unavailable` 保留未知。
 探针随后关闭连接，不能证明 Runtime 的实际连接。
 
-主线 `1d7d97f5` 的默认写入器在 pending 通过前即报 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN`。
+`1d7d97f5` 的默认写入器在 pending 通过前即报 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN`。
 后续观察即使通过仍报 `PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED`，保留 `modelConnection=unproven`，
-未交出该轮模型请求。两处拒绝均不能证明更早的取件或写入未受理。
-北京时间 2026-12-24 20:03 后的目标和停点见[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)。
-中断后只对账原运行和已受理轮次，不补派、不换包、不用浏览器采样或历史归档补证。
+未交出该轮模型请求。不要在后续版本按这份探针回执判定放行。
+
+**本次 p3。** `64d2e246` 的默认写入器仍在 pending 通过前拒绝。单独核对后续 runner 时，首装和具名分支
+均在交出 V4 请求前报 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN`。外层只按原意图记录 `"submitted":"unknown"`
+或 `unavailable`，子进程退出码为零也不能确认受理或进入下一笔。
+上述拒绝均不能证明更早的取件或写入未受理。普通首装、本机停派、原运行取消与业务撤权见
+[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)。
+中断后按原号核各次尝试、作业及已受理效果，取消请求不证明已停止。失答只在原权限内查原件，缺证保留未知。
+不补派、不换包、不重交 V4 或先续权再查，不用浏览器采样或历史归档补证。
 
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、

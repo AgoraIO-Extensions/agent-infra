@@ -2131,25 +2131,40 @@ ModelCatalog 快照、凭据、运行授权及镜像缓存证明各自的期限�
 
 **入口与原件。** 仅原发布组凭[唯一有效派单](../agents/development-harness.md#p3-单次发布的双侧核对)
 按[工作流 §10.5](SPEC-ai-native-development-workflow.md#105-预览槽位部署与旧生产验收)从受保护 `main`
-手动运行 `Deploy preview` 的 p3 原地 `deploy`，核原许可、分支、CI、队列、环境、写锁和 `attempt=1`。
+手动运行 `Deploy preview` 的 p3 原地 `deploy`，核当期许可、分支、CI、队列、环境、写锁和 `attempt=1`。
 各步只在当期依据齐备时继续。核回本步实际结果后才能作为下一步的依据，不能预填后续事实。
-保留来源检查失败、唯一接续和空间准备三对原意图与运行回执，分别核原执行头、安装、集群和实际 namespace UID。
+保留[来源检查失败、唯一接续和空间准备](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-8052828481)
+三对原意图与运行回执，分别核原执行头及来源。`51381248649/1` 仅完成准备，沿用原安装、集群和实际 namespace UID。
 `status` 须为 `incomplete` 且 `namespacePrepared`，分别核 Session 与 Agent Workload 的 ECI 准入。
+本槽须显式选择 `agentWorkloadScheduling.compute=eci`。
 `p3Stage=install` 无候选、无登录后 `ordinary` 差异，不重做准备，不替换、销毁、重派或套用通用恢复入口。
 
-**逐笔授权。** [15:08 的即时撤回](https://github.com/AgoraIO-Extensions/agent-infra/issues/6079#issuecomment-8024523587)仍有效。
-每笔独立新写和实际业务发送都须在不可逆受理处由原受理方核准，有据证明受理严格早于最早一项授权或绑定失效。
-分别核派单、任务、发布许可、来源与安装绑定、模型用途和运行授权。撤回、取消、结束、改绑或到期立即生效。
-末查后、受理前撤回，或同刻、不可排序、失联、缺证时，未受理部分零新增，含认证头和正文。
-不能保证就停在该笔之前，不能交给无法阻止代发的缓冲层。
-早查、缓存、批量许可、远端 run 受理或事后取消均不能替代。受理后撤回保留已知实数和效果，结果未知只按原号对账，
-不认零、不重投、不补单。原权限内已核准的回读和收尾沿原时限继续，必要恢复中的每笔新增仍单独核准。
+**本机停派与远端取消。** 按 #5810 北京时间 2026-12-25 09:50 的决定，仅本次 p3 发布沿用
+[p2 的撤回方式](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052321414)，替代 12 月 24 日 15:08 的发布撤单要求。
+已受理的运行无需逐笔证明远端写入与本机撤单的先后。本次接受取消生效前仍可能投递、部署或产生模型费用的风险。
 
-首装新写沿用同包网络实证 `expiresAt` 与原许可上界 2026-12-24 13:38:29 UTC 中较早者，恰到即停。
-更短的授权、作业和证据期限各自有效。父子进程、重启、重新渲染或续签均不能清空或延长原窗口。
-[现有入口](https://github.com/AgoraIO-Extensions/agent-infra/issues/6079#issuecomment-8032615510)仅凭主线、Actions 和两源 UID、版本
-不能区分本机派单是否已撤回。配置源首笔条件写、材料源首笔条件写、独占预留，哪一步最早就停在其前。
-更早的受保护读取、取件、认证、建项或逐项授读缺据，先停在对应操作前。投递、引导、Apply 和收尾不继承上笔批准。
+1. 每次独立本机提交前，原发布组核实同一发布任务的唯一派单、当前身份、当期许可、范围、有效期与撤回状态。
+   已撤回、过期、失联、改绑或缺证不提交。独占预留的意图、实际提交、取得运行号和远端受理分别记录。
+   撤回与投递竞争时保留已证事实。未获号或受理不明只查原件，不猜号、不补派。
+2. 收到撤回立即停止本机新提交。对已提交的运行，原发布组同步在原收尾权限内核受保护的原意图、唯一派发回执、
+   仓库、工作流、p3、动作、执行头、归属账号及当前尝试。仅当唯一匹配、仍在途且当前为原尝试时，按运行号普通取消。
+   取消接口不带尝试号，查后尝试仍可能改变。`202` 只表示取消请求已受理。
+   `409`、失答、已完成、尝试变化或归属不明只对账，不重发、不重跑、不强制取消。
+   停派不免除收尾，收尾不恢复发布权，不另作发布预留。
+3. 按原号分别查原尝试、当前尝试及作业终态。独立 Prepare、自动 Mirror 和复用运行各核归属与结果，
+   不凭时间相近或父运行状态推定归属，不取消其他或共享运行。分别核来源写入、投递、实际 Helm 修订、外部授权、模型用量与计费。
+   父运行已取消也不能推定零效果。未明部分保持未知。
+
+**逐步核准与业务撤权。** 旧许可已于 2026-12-24 13:38:29 UTC 失效，不补填、不追加、不续期。
+软件就绪后仅可按 [#6079](https://github.com/AgoraIO-Extensions/agent-infra/issues/6079) 另审剩余动作的新许可，本节不授权现场。
+首装新写取同包网络实证 `expiresAt`、适用许可和各项授权、作业、证据期限中的最早截止，恰到即停。
+父子进程、重启、重新渲染或续签均不能清空或延长原窗口。
+在配置源首笔条件写、材料源首笔条件写和独占预留中最早一步前，核来源与安装绑定、版本、当期权限、时限及收尾余量。
+更早的受保护读取、取件、认证、建项或逐项授读缺据，先停在对应操作前。投递、引导、Apply 和收尾各自复核，不继承上笔批准。
+
+业务撤权仍立即生效。每笔实际业务发送由原受理方核实当期用途、付费主体、原执行授权与绑定。
+末查后受理前撤权、同刻失效、先后不明、失联或缺证均在该笔前停，含认证头和正文，不交给无法阻止代发的缓冲层。
+远端运行已受理或事后取消均不能替代业务核准。已受理部分保留原号、实数与效果，未知不认零、不重投。
 
 **来源与隔离。** [原材料方和安装者](https://github.com/AgoraIO-Extensions/agent-infra/issues/6069#issuecomment-8023960659)
 只用原项目内网 Harbor 的只读范围，核具名制品、精确库存、实际节点取件与无回源。节点与应用独立分供，
@@ -2197,7 +2212,7 @@ SDK 只取已声明且获准的 `paseo-sdk-pod`。下表是普通四款预检的
 Key 只经原受保护私有路径交付，不进 Grant、普通配置、日志、模型或原生进程。
 原生调用只取本次回环能力，实际 HTTPS 由对应 Runtime 传输层发出，不能由调用方指定上游。
 Host 在外部操作前再核当前授权与原 Key。Messages 的 `sent` 和 Responses 的 `started` 均早于最终复核与 `fetch`，
-本地复核不能确定外部受理与撤回先后。Host 接收、操作准备、Driver 调用、回环访问、HTTP 成功均不能代证模型实际受理。
+本地复核不能确定模型受理与业务撤权先后。Host 接收、操作准备、Driver 调用、回环访问、HTTP 成功均不能代证模型实际受理。
 
 **一次提交与恢复。** 核同一批次、安装和版本包下的四份原始作业，按 Codex、Claude Code、OpenCode、Pi 顺序逐款核实际 Pod。
 [每款预检至多提交一次](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8032383463)，按原 run/attempt、Execution 和操作号
@@ -2205,21 +2220,49 @@ Host 在外部操作前再核当前授权与原 Key。Messages 的 `sent` 和 Re
 沿用原成功、终态读取和清理时限，不复用历史归档。
 失败、未决、结果未知或意图不可读，外层不得换空目录另起。转发中断即使未见意图，内层也不得重启。
 只调外层次数无效。重启先核原意图、身份、授权和受理原件，不凭旧 checkpoint 续办、重发或重计时。
-仅对确已受理且仍获准的原操作按原绑定恢复读取，不重新调用。按[平台 PRD §13.3](../prd/PRD-agent-platform-M1.md#133-真实结果与可靠性)
-保留未知。只有本款原号成功、真实模型事实、预期回复、终态与清理均核回才进下一款，零退出或历史通过不能替代。
+仅当本款原号的受理、真实模型事实、用量与费用归属、预期回复、成功终态及清理均核回才进下一款。
 
-**当前停点。** `1d7d97f5` 的[外层部署](../../deploy/ack/preview-deploy.ts)可先投影材料和核镜像。
-[默认写入器](../../deploy/ack/preview-helm-write.ts)在 pending 通过前即以 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN` 拒绝，
-不能倒推上游未受理。后续另有 [#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070#issuecomment-8032308008)
-的独立阻断。runner 在意图落盘后转入专用探针，观察通过也拒绝交出 Turn。须修此分支，单删拒绝不足以放行。
+[失答后只读核回](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074#issuecomment-8052614222)须有原绑定和相应读权。
+同号重交 V4 仍可能重装 Key，先续执行授权再读也有写入，两者均不得用来查结果。
+缺原会话引用时，状态与原绑定查询要求 `control` 的 `session.status`，预检签发器未提供，不能借产品身份补签。
+有原引用仍须有效事件授权，读取 Pod 内原记录还须原权限和存续的 Pod。缺读权或清理后无独立原件时，
+按[平台 PRD §13.3](../prd/PRD-agent-platform-M1.md#133-真实结果与可靠性)保留未知，不用执行记录代签模型受理与账单。
+
+**当前停点。** 执行器基线 `64d2e246` 的[原守卫](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052706728)
+拒绝了排队和执行中的全部四个模拟取消请求。回调只返回工作流路径，既有运行核验要求运行已完成。
+[#6045](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045) 与 #6079 仍须核实原组停派后查回在途归属和取消的权限及入口。
+派发检查通过不能证明可取消，收尾能力未核实前不提交。`64d2e246` 的[首装窗口](../../deploy/ack/preview-initial-evidence.ts)仍受旧许可截止限制。
+
+[外层部署](../../deploy/ack/preview-deploy.ts)可先投影材料、核镜像和引导。在首装窗口内，
+[默认写入器](../../deploy/ack/preview-helm-write.ts)仍在 pending 通过前以 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN` 拒绝。
+独立核下游时，[runner](../../deploy/ack/template-model-preflight-runner.mts) 对首装与具名预检均不交付 Key，
+意图落盘后在 V4 POST 前拒绝。即使子进程退出码为零，[外层](../../deploy/ack/preview-template-preflight.ts)也不进入下一款或配对的下一笔。
+[#6070](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070) 须沿普通路径核实 pending、四款 V4 提交和原结果核收，不能只删拒绝。
 [#6074](https://github.com/AgoraIO-Extensions/agent-infra/issues/6074) 仍须核实际装配、隔离与发送。
-[固定版合成对照](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8032509501)的七种装配各一次止于操作准备，早于 Driver 查询与调用。
+用旧执行器 `1d7d97f5` 的普通请求做[固定应用合成对照](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8032509501)时，
+七种装配各一次止于操作准备，早于 Driver 查询与调用。
 改业务内容、改私有字段所属授权各七例均返回 403。Native Codex 缺 Linux 条件。旧 PR、替身和本机对照都不证明首装成功。
 
 **首装之后。** 按 `status` 和历史核同槽 `deployed`、实际 Apply、前一成功 `sourceRun` 及首次 attempt、分支、源码、配置版本和 Helm revision。
 不能用 `verificationRun` 替代，缺失、漂移或未知不能当作空槽重来。普通安装不启用候选业务。
-实登后必要的[普通差异](../../deploy/ack/PREVIEW-ORDINARY-DIFF.md)
-与正常、中止收回及末次撤权另按 [#6045](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045) 逐版核准，收回尚缺有权写入与独立核回。
+以下判据不前置到首装。实登后必要的[普通差异](../../deploy/ack/PREVIEW-ORDINARY-DIFF.md)只复用原四件，不重测。
+按[上一成功修订](https://github.com/AgoraIO-Extensions/agent-infra/issues/6070#issuecomment-8052845904)逐件核同组普通 V2 登记、
+原采用时间、候选与预检原件、安装和目标、源码、镜像、Driver、能力配置、容量及用途与付费授权。
+pending 渲染暂缺普通四件和容量档，不改写在用登记。在 final、交 Helm 前和写后逐项比对普通部分的原字节，
+独立核回 API 和 Worker 各自实际副本。
+换款、归档总摘要或目录就绪均不能证明沿用或新采用。现有普通差异的写前检查未覆盖具名分支和全部在用副本。
+
+同一正式登记完整不变且授权有效才原样沿用。登记或影响能力的配置变化须重新验证并正式采用。
+缺证、撤权、错绑或部分写入未明即停。普通四件新采用时，每份从各自 `validatedAt` 起有效一小时，余量须严格大于五分钟。
+`64d2e246` 在普通差异和下一款采用前仍核[这项余量](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052546423)，
+最早一份满 55 分钟即停，不改时间、不补测。越过该线不使未变的正式登记自动失效。
+具名范围、测量、用量和配套撤下分别核准。撤下独立核原绑定和归档，不套用采用余量，也不能反用撤下条件放行采用。
+
+普通差异及[收回与末次撤权](https://github.com/AgoraIO-Extensions/agent-infra/issues/6045#issuecomment-8052862970)逐版核准。
+正常收回与中止收回互斥，由原持权方决定并执行。投递方只投影，写者只核收。
+撤下候选不能代替收回普通差异或末次另版撤去临时管理员。新旧会话实际权限、部署副本和材料权限分别核回。
+实际收回与独立核回入口仍不完整，先停在该差异的来源或材料条件写、授读和预留中最早一步前。
+
 按[四模板预览绑定](#四模板-paseo-stdio-预览绑定)依次为 Codex、Claude Code、Pi、OpenCode 单独采用并撤下。
 每款来源更新前须能按真实选择器命中同一 Prepare 和 Mirror，核准成对版本及可执行的限时恢复，当前仍停在采用来源写入前。
 采用前不得留有候选，采用后核 `recorded` 和期限，撤下核原候选 `expired`，完成后核无候选。
