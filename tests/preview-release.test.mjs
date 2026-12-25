@@ -22,7 +22,10 @@ import {
 	readDestroyTarget,
 	verifyFailedPreviewInstallSource,
 } from "../deploy/ack/preview-release.ts";
+import { main as previewSource } from "../deploy/ack/preview-source.ts";
+import { reuseP3Admission } from "../deploy/release/release-candidate.mjs";
 
+import { p3Release } from "./support/p3-preview-release.mjs";
 import {
 	at,
 	digestOf,
@@ -50,6 +53,302 @@ test("p3 Freeze and Resolve accept the ordinary transition digest segment", () =
 	assert.equal(isPreviewP3SequenceSiteCheck(base), true);
 	assert.equal(isPreviewP3SequenceSiteCheck(`${base}/${"c".repeat(64)}`), true);
 	assert.equal(isPreviewP3SequenceSiteCheck(`${base}/extra/too-many`), false);
+});
+
+function installFixture(t) {
+	t.mock.timers.enable({
+		apis: ["Date"],
+		now: Date.parse("2026-12-23T23:59:59Z"),
+	});
+	return p3Release(t);
+}
+
+function uploadParent(f, value = JSON.parse(readFileSync(f.parentFile))) {
+	return f.artifacts({ id: Number(f.env.GITHUB_RUN_ID) }, [
+		["preview-parent-source-1", "preview-parent-source.json", value],
+	]);
+}
+
+const checkpoint = (f) => join(f.env.RUNNER_TEMP, "preview-prepare-51-1.json");
+
+test("p3 install distinguishes the dispatch response from another parent's selection of the same Prepare", async (t) => {
+	const first = installFixture(t);
+	const second = p3Release(t);
+	second.env.GITHUB_RUN_ID = "52";
+	second.env.PREVIEW_SITE_PRECHECK = second.env.PREVIEW_SITE_PRECHECK.replace(
+		"51/1/",
+		"52/1/",
+	);
+	first.prepare.status = "in_progress";
+	first.prepare.conclusion = null;
+	await first.select();
+	second.prior.push(first.prepare);
+	second.replies.set("actions/runs/71", first.prepare);
+	second.replies.set("actions/runs/71/attempts/1", first.prepare);
+	const receipts = second.prepareArtifacts.splice(0);
+	let waits = 0;
+	await second.select(() => {
+		assert.equal(++waits, 1);
+		assert.deepEqual(second.dispatches, []);
+		uploadParent(first);
+		second.prepareArtifacts.push(...receipts);
+	});
+	assert.equal(waits, 1);
+	assert.equal(first.dispatches[0].inputs.parent_run_id, "51");
+	assert.equal(first.dispatches[0].inputs.parent_attempt, "1");
+	t.mock.timers.tick(2000);
+	first.prepare.status = "completed";
+	first.prepare.conclusion = "success";
+	for (const [f, origin] of [
+		[first, "dispatched"],
+		[second, "reused"],
+	]) {
+		const selected = JSON.parse(readFileSync(f.parentFile));
+		assert.equal(selected.prepareOrigin, origin);
+		assert.equal(selected.prepareRunId, 71);
+		assert.equal(selected.prepareAttempt, 1);
+		assert.equal(selected.prepareHeadSha, main);
+		if (f === second) uploadParent(f);
+		f.prior.unshift({ ...f.prepare, id: 72 });
+		await f.select();
+		assert.deepEqual(JSON.parse(readFileSync(f.parentFile)), selected);
+		await f.execute();
+		const { source } = JSON.parse(readFileSync(f.output));
+		assert.equal(source.releaseRun, 71);
+		assert.equal(source.attempt, 1);
+		assert.equal(source.sha, f.inputs.source_sha);
+		assert.deepEqual(f.mirrorDispatches, []);
+	}
+	assert.equal(first.dispatches.length, 1);
+	assert.equal(second.dispatches.length, 0);
+});
+
+test("p3 install freezes a queued dispatch before child artifacts and keeps its number through an interrupted upload", async (t) => {
+	const f = installFixture(t);
+	const api = f.actions.api;
+	f.actions.api = (...args) => {
+		if (args[0] === "actions/runs/71")
+			throw Error("PREVIEW_ACTIONS_UNAVAILABLE");
+		return api(...args);
+	};
+	await assert.rejects(f.select(), /PREVIEW_ACTIONS_UNAVAILABLE/);
+	const original = JSON.parse(readFileSync(checkpoint(f)));
+	assert.equal(original.workflow_run_id, 71);
+	assert.equal(existsSync(f.parentFile), false);
+	f.actions.api = api;
+	f.prior.push({ ...f.prepare, id: 72 });
+	const artifacts = f.prepareArtifacts.splice(0);
+	f.prepare.status = "queued";
+	f.prepare.conclusion = null;
+	await f.select();
+	assert.equal(
+		JSON.parse(readFileSync(f.parentFile)).prepareOrigin,
+		"dispatched",
+	);
+	f.artifacts({ id: 51 }, []);
+	await assert.rejects(f.execute(), /PREVIEW_ARTIFACT_INVALID/);
+	assert.equal(existsSync(f.output), false);
+	uploadParent(f);
+	f.prepareArtifacts.push(...artifacts);
+	f.prepare.status = "completed";
+	f.prepare.conclusion = "success";
+	await f.execute();
+	assert.equal(JSON.parse(readFileSync(f.output)).source.releaseRun, 71);
+	assert.deepEqual(JSON.parse(readFileSync(checkpoint(f))), original);
+	assert.equal(f.dispatches.length, 1);
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
+test("p3 install never infers a dispatch from a listing after a lost or malformed POST response", async (t) => {
+	const first = installFixture(t);
+	for (const [f, lost] of [
+		[first, true],
+		[p3Release(t), false],
+	]) {
+		const api = f.actions.api;
+		f.actions.api = (...args) => {
+			const result = api(...args);
+			if (!args[2]) return result;
+			if (lost) throw Error("response lost");
+			return { id: 71 };
+		};
+		await assert.rejects(f.select(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+		f.actions.api = api;
+		f.prior.push(f.prepare);
+		await assert.rejects(f.execute(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+		assert.equal(readFileSync(checkpoint(f), "utf8"), "");
+		assert.equal(existsSync(f.parentFile), false);
+		assert.equal(existsSync(f.output), false);
+		assert.equal(f.dispatches.length, 1);
+	}
+});
+
+test("p3 install keeps the selected reuse attempt and refuses a later attempt during recovery or Resolve", async (t) => {
+	const f = installFixture(t);
+	const selected = {
+		...f.prepare,
+		status: "in_progress",
+		conclusion: null,
+		run_attempt: 2,
+	};
+	f.prior.push(selected);
+	f.replies.set("actions/runs/71/attempts/2", { ...selected });
+	f.replies.set("actions/runs/71", selected);
+	await f.select();
+	const parent = JSON.parse(readFileSync(f.parentFile));
+	assert.equal(parent.prepareOrigin, "reused");
+	assert.equal(parent.prepareAttempt, 2);
+	uploadParent(f);
+	f.replies.set("actions/runs/71", { ...selected, run_attempt: 3 });
+	await assert.rejects(f.select(), /PREVIEW_PREPARE_UNTRUSTED/);
+	await assert.rejects(f.execute(), /PREVIEW_PREPARE_UNTRUSTED/);
+	assert.deepEqual(JSON.parse(readFileSync(f.parentFile)), parent);
+	assert.equal(existsSync(f.output), false);
+	assert.deepEqual(f.dispatches, []);
+});
+
+test("p3 install refuses unconfirmed selection evidence before a replacement POST", async (t) => {
+	const f = installFixture(t);
+	const api = f.actions.api;
+	f.actions.api = (...args) =>
+		args[0].startsWith("actions/workflows/61/runs?")
+			? [{ total_count: 1, workflow_runs: [] }]
+			: api(...args);
+	await assert.rejects(f.select(), /PREVIEW_PREPARE_LOOKUP_FAILED/);
+	f.actions.api = api;
+	f.prior.push({ ...f.prepare, run_attempt: undefined });
+	await assert.rejects(f.select(), /PREVIEW_PREPARE_LOOKUP_FAILED/);
+	f.prior[0] = f.prepare;
+	f.replies.set("actions/runs/71/attempts/1", { ...f.prepare, run_attempt: 2 });
+	await assert.rejects(f.select(), /MIRROR_RUN_NOT_SUCCESSFUL/);
+	f.replies.set("actions/runs/71/attempts/1", f.prepare);
+	f.prepareArtifacts.push({ ...f.prepareArtifacts[0], id: 7112 });
+	await assert.rejects(f.select(), /PREVIEW_ARTIFACT_INVALID/);
+	f.prepareArtifacts.splice(0);
+	await assert.rejects(f.select(), /PREVIEW_ARTIFACT_MISSING/);
+	assert.deepEqual(f.dispatches, []);
+	assert.equal(existsSync(checkpoint(f)), false);
+	assert.equal(existsSync(f.parentFile), false);
+});
+
+test("p3 install binds an independently verified later Prepare head without changing the parent or application", async (t) => {
+	const f = installFixture(t);
+	const later = "c".repeat(40);
+	f.prepare.head_sha = later;
+	f.replies.set(`compare/${main}...${later}`, { status: "diverged" });
+	await assert.rejects(f.select(), /PREVIEW_PREPARE_UNTRUSTED/);
+	assert.equal(existsSync(f.parentFile), false);
+	f.replies.set(`compare/${main}...${later}`, { status: "ahead" });
+	await f.select();
+	const parent = JSON.parse(readFileSync(f.parentFile));
+	assert.equal(parent.mainSha, main);
+	assert.equal(parent.sourceSha, f.inputs.source_sha);
+	assert.equal(parent.prepareHeadSha, later);
+	assert.equal(f.dispatches.length, 1);
+});
+
+test("p3 install never promotes a rerun to a new dispatch or accepts a superseded result after Mirror", async (t) => {
+	const f = installFixture(t);
+	f.replies.set("actions/runs/71", { ...f.prepare, run_attempt: 2 });
+	await assert.rejects(f.select(), /PREVIEW_PREPARE_UNTRUSTED/);
+	assert.equal(JSON.parse(readFileSync(checkpoint(f))).id, 71);
+	assert.equal(existsSync(f.parentFile), false);
+	const g = p3Release(t);
+	await g.select();
+	uploadParent(g);
+	const read = g.actions.read;
+	g.actions.read = (artifact, file) => {
+		if (file === "mirror-receipt.json")
+			g.replies.set("actions/runs/71", { ...g.prepare, run_attempt: 2 });
+		return read(artifact, file);
+	};
+	await assert.rejects(g.execute(), /PREVIEW_PREPARE_UNTRUSTED/);
+	assert.equal(existsSync(g.output), false);
+	assert.equal(g.dispatches.length, 1);
+	assert.deepEqual(g.mirrorDispatches, []);
+});
+
+test("p3 install checks the parent against the separate checkpoint, upload and native attempt", async (t) => {
+	const f = installFixture(t);
+	await f.select();
+	const original = JSON.parse(readFileSync(f.parentFile));
+	const saved = readFileSync(checkpoint(f), "utf8");
+	for (const change of [
+		{ prepareOrigin: "reused" },
+		{ prepareOrigin: "unknown" },
+		{ prepareHeadSha: undefined },
+		{ prepareHeadSha: "c".repeat(40) },
+		{ prepareAttempt: 0 },
+		{ prepareAttempt: 2 },
+		{ prepareRunId: 72 },
+		{ parentRunId: 52 },
+		{ sourceSha: main },
+		{ exclusive: true },
+		{
+			prepareAttempt: undefined,
+			prepareOrigin: undefined,
+			prepareHeadSha: undefined,
+		},
+	]) {
+		writeFileSync(f.parentFile, JSON.stringify({ ...original, ...change }));
+		uploadParent(f);
+		await assert.rejects(
+			f.execute(),
+			/PREVIEW_(PARENT_SOURCE_INVALID|DISPATCH_UNCONFIRMED)/,
+		);
+	}
+	writeFileSync(f.parentFile, JSON.stringify(original));
+	uploadParent(f, { ...original, prepareRunId: 72 });
+	await assert.rejects(f.execute(), /PREVIEW_PARENT_SOURCE_INVALID/);
+	const list = uploadParent(f);
+	list.push({ ...list[0], id: 5101 });
+	await assert.rejects(f.execute(), /PREVIEW_ARTIFACT_INVALID/);
+	uploadParent(f);
+	for (const change of [
+		{ id: 72 },
+		{ run_attempt: 2 },
+		{ workflow_id: 62 },
+		{ head_sha: "c".repeat(40) },
+		{ repository: { full_name: "other/repo" } },
+		{ display_title: "preview-images | p1" },
+	]) {
+		f.replies.set("actions/runs/71/attempts/1", { ...f.prepare, ...change });
+		await assert.rejects(f.execute(), /PREVIEW_PREPARE_UNTRUSTED/);
+	}
+	assert.equal(readFileSync(checkpoint(f), "utf8"), saved);
+	assert.equal(existsSync(f.output), false);
+	assert.equal(f.dispatches.length, 1);
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
+test("p3 install keeps legacy IDs unknown without inferring an attempt or replacing a missing checkpoint", async (t) => {
+	const f = installFixture(t);
+	await f.select();
+	const saved = JSON.parse(readFileSync(checkpoint(f)));
+	const parent = JSON.parse(readFileSync(f.parentFile));
+	uploadParent(f);
+	writeFileSync(
+		checkpoint(f),
+		JSON.stringify({ ...saved, workflow_run_id: 72 }),
+	);
+	await assert.rejects(f.execute(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+	delete saved.workflow_run_id;
+	writeFileSync(checkpoint(f), JSON.stringify(saved));
+	await assert.rejects(f.execute(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+	delete parent.prepareOrigin;
+	delete parent.prepareAttempt;
+	delete parent.prepareHeadSha;
+	writeFileSync(f.parentFile, JSON.stringify(parent));
+	await assert.rejects(f.execute(), /PREVIEW_PARENT_SOURCE_INVALID/);
+	uploadParent(f);
+	await assert.rejects(f.execute(), /PREVIEW_PREPARE_ORIGIN_UNKNOWN/);
+	await assert.rejects(f.select(), /PREVIEW_PREPARE_ORIGIN_UNKNOWN/);
+	rmSync(checkpoint(f));
+	await assert.rejects(f.execute(), /PREVIEW_PREPARE_ORIGIN_UNKNOWN/);
+	await assert.rejects(f.select(), /PREVIEW_DISPATCH_UNCONFIRMED/);
+	assert.deepEqual(JSON.parse(readFileSync(f.parentFile)), parent);
+	assert.equal(existsSync(f.output), false);
+	assert.equal(f.dispatches.length, 1);
 });
 
 test("a protected deploy dispatches one prepare run and writes three GHCR manifests after its automatic mirror", async (t) => {
@@ -2113,15 +2412,9 @@ for (const [label, change, error] of [
 	});
 }
 
-test("the prepare CLI dispatches once and the release CLI consumes its receipt and digest-checked ZIPs", (t) => {
-	const f = fixture(t);
+function fakeReleaseApi(f) {
 	const dir = f.env.RUNNER_TEMP;
-	const stale = f.previousPrepare();
-	const payloads = Object.fromEntries(f.files);
 	const responses = join(dir, "responses.json");
-	const saveResponses = () =>
-		writeFileSync(responses, JSON.stringify(Object.fromEntries(f.replies)));
-	saveResponses();
 	writeFileSync(
 		join(dir, "gh"),
 		`#!${process.execPath}
@@ -2150,7 +2443,7 @@ const args = process.argv.slice(2);
     if (key.startsWith("actions/workflows/61/runs?")) {
       assert(!fs.existsSync(path.join(dir, "dispatch")), "unexpected prepare discovery after dispatch");
       const stale = require("./responses.json")["actions/runs/70/attempts/1"];
-      reply = [{ workflow_runs: [{ ...stale, id: 69 }, stale] }];
+      reply = [{ workflow_runs: stale ? [{ ...stale, id: 69 }, stale] : [] }];
     }
     if (key.startsWith("actions/workflows/62/runs?")) reply = [{ workflow_runs: [require("./responses.json")["actions/runs/81"]] }];
     assert(reply);
@@ -2161,16 +2454,110 @@ const args = process.argv.slice(2);
 `,
 		{ mode: 0o700 },
 	);
-	for (const a of [...stale, ...f.prepareArtifacts, ...f.mirrorArtifacts]) {
-		const { file, value } = payloads[a.id];
-		writeFileSync(join(dir, file), JSON.stringify(value));
-		const archive = join(dir, a.id + ".zip");
-		execFileSync("zip", ["-q", archive, file], { cwd: dir });
-		const bytes = readFileSync(archive);
-		a.digest = digestOf(bytes);
-		a.size_in_bytes = bytes.length;
-	}
-	saveResponses();
+	return (...artifacts) => {
+		for (const a of artifacts) {
+			const { file, value } = f.files.get(a.id);
+			if (join(dir, file) !== f.parentFile)
+				writeFileSync(join(dir, file), JSON.stringify(value));
+			const archive = join(dir, `${a.id}.zip`);
+			execFileSync("zip", ["-q", archive, file], { cwd: dir });
+			const bytes = readFileSync(archive);
+			a.digest = digestOf(bytes);
+			a.size_in_bytes = bytes.length;
+		}
+		writeFileSync(responses, JSON.stringify(Object.fromEntries(f.replies)));
+	};
+}
+
+test("p3 install CLI binds the uploaded parent ZIP before Resolve and the child reads it without waiting for parent completion", async (t) => {
+	const f = installFixture(t);
+	const dir = f.env.RUNNER_TEMP;
+	const publish = fakeReleaseApi(f);
+	const run = (...args) =>
+		spawnSync(
+			process.execPath,
+			[
+				"--import",
+				`data:text/javascript,Date.now=()=>${Date.now()}`,
+				"deploy/ack/preview-release.ts",
+				...args,
+			],
+			{ env: f.env, encoding: "utf8" },
+		);
+	publish();
+	const frozen = run("prepare", f.parentFile);
+	assert.equal(frozen.status, 0, frozen.stderr);
+	const parent = JSON.parse(readFileSync(f.parentFile));
+	const dispatch = JSON.parse(readFileSync(join(dir, "dispatch")));
+	assert.equal(dispatch.inputs.source_sha, parent.sourceSha);
+	assert.equal(parent.prepareOrigin, "dispatched");
+	const workflow = {
+		id: 60,
+		name: "Deploy preview",
+		path: ".github/workflows/deploy-preview.yml",
+	};
+	const current = f.run(
+		51,
+		workflow,
+		"workflow_dispatch",
+		"deploy-preview | p3 | deploy",
+		0,
+	);
+	current.status = "in_progress";
+	current.conclusion = null;
+	const uploaded = uploadParent(f);
+	f.replies.set("actions/workflows/deploy-preview.yml", workflow);
+	f.replies.set("actions/runs/51", current);
+	f.replies.set("actions/runs/51/attempts/1", current);
+	f.replies.set(`compare/${parent.sourceSha}...${main}?per_page=1`, {
+		status: "ahead",
+	});
+	f.replies.set(
+		"actions/runs/51/artifacts?name=preview-parent-source-1&per_page=2",
+		{ total_count: 1, artifacts: uploaded },
+	);
+	publish(...uploaded);
+	const event = join(dir, "child.json");
+	writeFileSync(event, JSON.stringify(dispatch));
+	await previewSource(
+		"plan",
+		{
+			...f.env,
+			GITHUB_RUN_ID: "71",
+			GITHUB_EVENT_PATH: event,
+			GH_TOKEN: "fixture",
+			GITHUB_WORKFLOW_REF: f.env.GITHUB_WORKFLOW_REF.replace(
+				"deploy-preview.yml",
+				"prepare-preview-images.yml",
+			),
+		},
+		() => assert.fail("unexpected wait"),
+	);
+	const child = JSON.parse(readFileSync(join(dir, "preview-source.json")));
+	assert.equal(child.sourceSha, parent.sourceSha);
+	f.files.get(f.prepareArtifacts[0].id).value = child;
+	publish(...f.prepareArtifacts, ...f.mirrorArtifacts);
+	const resolved = run(f.output);
+	assert.equal(resolved.status, 0, resolved.stderr);
+	const release = JSON.parse(readFileSync(f.output));
+	assert.equal(release.source.releaseRun, parent.prepareRunId);
+	assert.equal(release.source.attempt, parent.prepareAttempt);
+	assert.equal(
+		reuseP3Admission(release, f.env, { read: () => JSON.stringify(parent) }),
+		false,
+	);
+	rmSync(f.output);
+	writeFileSync(join(dir, `${uploaded[0].id}.zip`), "corrupt upload");
+	assert.equal(run(f.output).stderr.trim(), "PREVIEW_ARTIFACT_DIGEST_INVALID");
+	assert.equal(existsSync(f.output), false);
+});
+
+test("the prepare CLI dispatches once and the release CLI consumes its receipt and digest-checked ZIPs", (t) => {
+	const f = fixture(t);
+	const dir = f.env.RUNNER_TEMP;
+	const stale = f.previousPrepare();
+	const publish = fakeReleaseApi(f);
+	publish(...stale, ...f.prepareArtifacts, ...f.mirrorArtifacts);
 	writeFileSync(
 		join(dir, stale.at(-1).id + ".zip"),
 		"private corrupt prior image",
