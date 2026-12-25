@@ -19,9 +19,10 @@ type Pull = {
 	authority: Authority;
 	auth: string;
 	fetch?: typeof globalThis.fetch;
+	beforeRequest?: () => void;
 };
 
-export async function checkPreviewRegistryDigests({ prefix, references, approvedPostgres, authority, auth, fetch = globalThis.fetch }: Pull) {
+export async function checkPreviewRegistryDigests({ prefix, references, approvedPostgres, authority, auth, beforeRequest, fetch = globalThis.fetch }: Pull) {
 	const inputError = "PREVIEW_RELEASE_IMAGES_INVALID";
 	const target = /^([a-z0-9.-]+(?::\d+)?)(\/[a-z0-9._/-]+)$/u.exec(prefix);
 	assert(target && target[2]!.slice(1).split("/").every(part => pathPart.test(part)), inputError);
@@ -46,7 +47,17 @@ export async function checkPreviewRegistryDigests({ prefix, references, approved
 	});
 	assert(images.length > 0 && images.length <= 100, inputError);
 	const unavailable = "PREVIEW_RELEASE_IMAGES_UNAVAILABLE";
-	const request = (url: string, init?: RequestInit) => fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(30_000) });
+	let stopped = false;
+	const request = (url: string, init?: RequestInit) => {
+		try {
+			assert(!stopped);
+			beforeRequest?.();
+		} catch {
+			stopped = true;
+			throw new Error("PREVIEW_INITIAL_NETWORK_INVALID");
+		}
+		return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(30_000) });
+	};
 	try {
 		const challenge = await request(origin + "/v2/");
 		const header = challenge.headers.get("www-authenticate") ?? "";
@@ -84,14 +95,18 @@ export async function checkPreviewRegistryDigests({ prefix, references, approved
 		}));
 		return images.length;
 	} catch {
-		throw new Error(unavailable);
+		throw new Error(stopped ? "PREVIEW_INITIAL_NETWORK_INVALID" : unavailable);
+	} finally {
+		// Promise.all may have failed while a sibling token GET was in
+		// flight. A late response cannot start a further protected request.
+		if (beforeRequest) stopped = true;
 	}
 }
 
 export async function verifyPreviewPullImages(
 	slot: Parameters<typeof previewImagePullContext>[0],
 	release: Parameters<typeof previewImagePullContext>[1],
-	approval?: { manifest?: string; postgresImage?: string },
+	approval?: { manifest?: string; postgresImage?: string; beforeRequest?: () => void },
 	fetch = globalThis.fetch,
 ) {
 	const { root, selected, lane, prefix, rows, reference, registry } = await previewImagePullContext(slot, release);
@@ -114,5 +129,6 @@ export async function verifyPreviewPullImages(
 	const login = config?.auths?.[host];
 	const auth = login?.auth ?? (typeof login?.username === "string" && typeof login.password === "string"
 		? Buffer.from(login.username + ":" + login.password).toString("base64") : undefined);
-	return checkPreviewRegistryDigests({ prefix, references: images, approvedPostgres: approval?.postgresImage, auth, authority: registry?.authentication, fetch });
+	return checkPreviewRegistryDigests({ prefix, references: images, approvedPostgres: approval?.postgresImage, auth,
+		authority: registry?.authentication, beforeRequest: approval?.beforeRequest, fetch });
 }

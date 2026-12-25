@@ -5,13 +5,14 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { p3Application, p3Branch, p3Deadline, p3Declaration, p3SequenceError, p3SequenceRequest, p3SequenceStages, p3Transition } from "./preview-p3-sequence.ts";
+import { currentP3Scope, p3ScopeError, reviewedP3Window } from "./preview-p3-scope.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { previewPrepareMinutes } from "../release/image-mirror-budgets.ts";
 import { assertSourceOnMain, planFromRun, previewAttemptJobs, type MirrorPlan, type MirrorReceipt } from "../release/image-mirror.ts";
 import { previewBrowserBinding } from "../release/standard-browser.mjs";
 import { dispatchSha } from "./app-executor.ts";
-import { matchesInstalledPreviewSlot, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
+import { matchesInstalledPreviewSlot, p3SiteProjection, previewSiteCheck, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { main as planSource } from "./preview-source.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -265,12 +266,21 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 		samplingRelease = { run: Number(releaseRun), attempt: Number(releaseAttempt) };
 	}
 	let sequence;
+	let initialWindow;
 	if (p3SequenceRequest(inputs, env.GITHUB_RUN_ATTEMPT)) {
-		const [run, attempt, site, ...transition] = previewSiteCheck(slot, env.PREVIEW_SITE_PRECHECK)!.split("/");
-		assert(run === String(parentRunId) && attempt === "1" && site === "none" && Date.now() < p3Deadline, p3SequenceError);
+		const projection = p3SiteProjection(env.PREVIEW_SITE_PRECHECK);
+		const [run, attempt, site, ...transition] = projection.site.split("/");
+		assert(run === String(parentRunId) && attempt === "1" && site === "none", p3SequenceError);
 		sequence = p3Transition(transition.join("/"), parentRunId);
+		if (projection.until === undefined) assert(Date.now() < p3Deadline, p3SequenceError);
+		else {
+			assert(sequence.stage === "install" && Date.now() < projection.until, p3SequenceError);
+			const scope = currentP3Scope(mainSha, "prepare");
+			assert(scope.configurationVersion === projection.version && scope.reviewId === projection.reviewId, p3SequenceError);
+			initialWindow = reviewedP3Window(scope, projection.until);
+		}
 	}
-	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence,
+	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence, initialWindow,
 		binding: { slot, ...(sequence && { p3Stage: sequence.stage, previousRun: sequence.previous, registry: sequence.registry, ...(sequence.ordinaryDigest ? { ordinaryDiffDigest: sequence.ordinaryDigest } : {}) }), ...(browserDeclarationSha256 ? { browserDeclarationSha256 } : {}), previewSlot: slot, mainSha, sourceSha, branchSha256, parentRunId, parentAttempt } };
 }
 type ParentRequest = ReturnType<typeof parentRequest>;
@@ -400,7 +410,7 @@ function prepareOrigin(actions: Actions, build: Workflow, saved: ReturnType<type
 	return { prepareOrigin: saved.dispatched ? "dispatched" : "reused", prepareAttempt: attempt.run_attempt, prepareHeadSha: attempt.head_sha };
 }
 
-async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration }: ParentRequest, wait: Wait, remaining: () => number): Promise<PrepareChoice> {
+async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, binding, browserDeclaration, initialWindow }: ParentRequest, wait: Wait, remaining: () => number): Promise<PrepareChoice> {
 	const checkpoint = prepareCheckpoint(env, binding);
 	if (existsSync(checkpoint)) {
 		const saved = savedPrepare(checkpoint, binding);
@@ -410,9 +420,14 @@ async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, bin
 	const workflow = prepareWorkflow(actions, binding.slot);
 	const selected = await poll(() => reusable(actions, workflow, binding), wait, remaining);
 	let id = selected?.id;
+	// The dispatch uses a branch ref. A slow selection may have outlived
+	// the reviewed executor. Re-read main before taking the one-shot intent.
+	if (initialWindow) assert(mainHead(actions) === binding.mainSha, p3SequenceError);
 	// Reserve before POST. A timeout or an invalid response must never cause a second dispatch.
+	initialWindow?.check();
 	writeFileSync(checkpoint, "", { flag: "wx", mode: 0o600 });
 	if (selected === null) {
+		initialWindow?.check();
 		try {
 			id = actions.api(`actions/workflows/${workflow.id}/dispatches`, false, { ref: "main", inputs: {
 				...(browserDeclaration ? { browser_declaration: browserDeclaration } : {}),
@@ -752,7 +767,13 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 	const frozen = install && existsSync(output);
 	if (frozen) assert(isDeepStrictEqual(jsonObject(readFileSync(output, "utf8"), unconfirmed), parent), unconfirmed);
 	if (install) assert(origin, "PREVIEW_PREPARE_ORIGIN_UNKNOWN");
-	if (!frozen) writeJson(output, parent);
+	// An accepted child on a later head is retained for reconciliation.
+	// Its native number is already durable, but it cannot supply this install.
+	if (request.initialWindow) assert(origin?.prepareHeadSha === binding.mainSha, p3SequenceError);
+	if (!frozen) {
+		request.initialWindow?.check();
+		writeJson(output, parent);
+	}
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
 	if (install && !restoring) return parent;
 }
@@ -797,6 +818,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		// Legacy receipts preserve a number for reconciliation, never a new
 		// dispatch or an inferred attempt.
 		assert(extended && saved, "PREVIEW_PREPARE_ORIGIN_UNKNOWN");
+		if (request.initialWindow) assert(prepareHeadSha === binding.mainSha, p3SequenceError);
 		const evidence = prepareOrigin(actions, build, saved);
 		assert(isDeepStrictEqual(evidence, { prepareOrigin: origin, prepareAttempt, prepareHeadSha }),
 			"PREVIEW_PARENT_SOURCE_INVALID");
@@ -926,6 +948,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		assert(trusted(current, build) && current.id === id && current.run_attempt === prepare.run_attempt &&
 			current.head_sha === prepare.head_sha && completed(current), "PREVIEW_PREPARE_UNTRUSTED");
 	}
+	request.initialWindow?.check();
 	writeJson(output, result.release);
 	console.info(JSON.stringify({ prepareRun: id, attempt: prepare.run_attempt, mirrorRun: result.mirrorRun, mirrorAttempt: result.mirrorAttempt, status: "passed" }));
 }
@@ -956,7 +979,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		return releaseSelected(process.argv[2]!, process.env, undefined, waitForChild, monotonicNow);
 	}).catch((error) => {
 		const message = error instanceof Error ? error.message : "";
-		console.error(/^(PREVIEW|MIRROR)_[A-Z_]+$/u.test(message) ? message : "PREVIEW_RELEASE_REJECTED");
+		console.error(message === p3ScopeError || /^(PREVIEW|MIRROR)_[A-Z_]+$/u.test(message) ? message : "PREVIEW_RELEASE_REJECTED");
 		process.exitCode = 1;
 	});
 }

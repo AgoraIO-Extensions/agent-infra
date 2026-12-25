@@ -18,8 +18,10 @@ import {
 	packageSha256, previewConfigurationArchivePath, previewConfigurationVersionPath, protectedPackagePath,
 	readConfigurationArchive, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
-import { p3Application, p3Branch, p3PackageStage } from "./preview-p3-sequence.ts";
-import { initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow, initialProbeSource } from "./preview-initial-evidence.ts";
+import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
+import { reviewedP3Window } from "./preview-p3-scope.ts";
+import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, initialPackageWindow,
+	initialProbeSource, initialScope, initialWriteWindow } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
@@ -131,11 +133,12 @@ function project(value: PreviewConfigurationPackageV1, chart: string, candidate?
 }
 
 function networkScope(value: PreviewConfigurationPackageV1, projected: ReturnType<typeof project>, renderedManifest: string,
-	kube: Kube, probeImage: string, clusterId: string, initial: boolean) {
+	kube: Kube, probeImage: string, clusterId: string, initial: boolean, reviewed: boolean) {
 	const { clusterUid, chartSha256, network, capacity } = projected;
 	const meta = JSON.parse(kube(["get", "namespace", namespace, "-o", "json"])).metadata;
 	const annotation = (key: string) => meta.annotations?.[prefix + "p3-" + key];
 	const creator = annotation("created-attempt");
+	if (reviewed) assert(creator === "51381248649/1", initialInvalid);
 	assert(meta.uid === value.namespaceUid && meta.labels[prefix + "bootstrap-id"] === value.installationId &&
 		annotation("prepared-source") === p3Application && annotation("created-branch-sha256") === p3Branch &&
 		/^[1-9]\d{0,15}\/[1-9]\d{0,8}$/u.test(creator) && !annotation("bootstrap-attempt") && !annotation("destroy-uid") &&
@@ -197,7 +200,8 @@ function initialChart(work: string, executorSha: string) {
 	return join(work, "deploy/ack/chart");
 }
 
-export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart = initialChart) {
+export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart = initialChart,
+	action: "probe" | "retire-deny" | "retire-recovery" | "seal" = "probe") {
 	const work = mkdtempSync(join(realpathSync(tmpdir()), "p3-app-"));
 	try {
 		const path = env.ACK_P3_INITIAL_PACKAGE!;
@@ -207,18 +211,26 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 			!env.ACK_RENDERED_MANIFEST_FILE && !env.ACK_BOOTSTRAP_INPUTS_FILE && !env.ACK_ATOMIC_PEER_MANIFEST_FILE &&
 			!env.GITHUB_ACTIONS && /^[A-Za-z0-9-]{1,64}$/u.test(env.ACK_CLUSTER_ID ?? "") &&
 			/^[a-z0-9][a-z0-9./_:-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/u.test(probeImage), initialInvalid);
+		const chart = readChart(work, executorSha);
+		const reviewed = initialScope(executorSha, action);
+		const window = reviewed ? reviewedP3Window(reviewed) : initialWriteWindow(p3Deadline);
 		protectedPackagePath(path);
+		window.check();
 		const bytes = readFileSync(path);
 		assert(hash(bytes) === env.ACK_P3_DRAFT_SHA256, initialInvalid);
 		const value = parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8")));
-		assert(p3PackageStage(value) === "install" && !Object.hasOwn(value.files, initialEvidenceFile), initialInvalid);
+		if (reviewed) checkInitialPackage(value, reviewed);
+		else assert(p3PackageStage(value) === "install", initialInvalid);
+		assert(!Object.hasOwn(value.files, initialEvidenceFile), initialInvalid);
 		const { pull } = initialProbeSource(value);
 		assert(probeImage === pull.probeImage && env.NP_PROBE_PULL_SECRET === pull.probePullSecret, initialInvalid);
-		const projected = project(value, readChart(work, executorSha));
-		const scope = networkScope(value, projected, projected.renderedManifest, kube, probeImage, env.ACK_CLUSTER_ID!, true);
+		const projected = project(value, chart);
+		window.check();
+		const scope = networkScope(value, projected, projected.renderedManifest, kube, probeImage, env.ACK_CLUSTER_ID!, true, !!reviewed);
 		const initialNetwork = { applicationSha: p3Application, executorSha, inputsSha256: initialInputsSha256(value),
 			networkSha256: scope.networkSha256, ...pull };
-		return { ...scope, initialNetwork, value, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
+		window.check();
+		return { ...scope, initialNetwork, value, window, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }
 
@@ -259,6 +271,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 	laneRoot: string; env: NodeJS.ProcessEnv; manifestPath: string; kube: Kube; configurationSha256: string;
 }) {
 	try {
+		const reviewed = initialScope(env.GITHUB_SHA!, pending ? "pending" : "final");
 		const file = (name: string) => {
 			const path = join(laneRoot, name);
 			assert(realpathSync(path) === path && lstatSync(path).nlink === 1, initialInvalid);
@@ -269,8 +282,8 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 		assert(stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 18 * 1024 * 1024, initialInvalid);
 		const archive = readConfigurationArchive(readFileSync(archivePath));
 		const value = archive.package;
-		const { evidence, window } = initialPackageWindow(value, release.source.sha, env.GITHUB_SHA!);
-		assert(archive.binding.packageSha256 === configurationSha256 && p3PackageStage(value) === "install" &&
+		const { evidence, window } = initialPackageWindow(value, release.source.sha, env.GITHUB_SHA!, reviewed);
+		assert(archive.binding.packageSha256 === configurationSha256 && (reviewed || p3PackageStage(value) === "install") &&
 			release.source.branch === "main" && release.source.repository === "AgoraIO-Extensions/agent-infra" &&
 			release.source.previewSlot === "p3" && archive.binding.sourceSha === env.PREVIEW_PRIVATE_SHA &&
 			archive.binding.version === env.PREVIEW_CONFIGURATION_VERSION &&
@@ -285,7 +298,7 @@ export async function verifyInitialCandidate({ laneRoot, env, manifestPath, rele
 			isDeepStrictEqual(actual.modules, mountedModules(projected.renderedManifest, true).modules), initialInvalid);
 		const binding = evidence.namespace.initialNetwork;
 		const scoped = (args: string[]) => kube(["--namespace", namespace, ...args]);
-		const scope = networkScope(value, projected, renderedManifest, scoped, binding.probeImage, evidence.cluster.clusterId, false);
+		const scope = networkScope(value, projected, renderedManifest, scoped, binding.probeImage, evidence.cluster.clusterId, false, !!reviewed);
 		const derived = await deriveNetworkPolicyDeploymentConfigV1({ renderedManifest, namespace, platformSessionAdmission: scope.platformSessionAdmission });
 		assert(binding.networkSha256 === scope.networkSha256 && digest(derived.config) === digest(scope.config), initialInvalid);
 		validateNetworkPolicyEnforcementV1({ ...scope, evidence, renderedManifest, deploymentConfig: derived.config,

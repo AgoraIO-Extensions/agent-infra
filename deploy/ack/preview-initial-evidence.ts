@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3ProbeConfig, p3ProbePath, parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import type { PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
-import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import { assertP3InstallInputs, p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import { checkP3Installation, currentP3Scope, reviewedP3Window, type P3Action, type P3Scope } from "./preview-p3-scope.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
 
 export const initialEvidenceFile = ".secrets/p3/evidence.json";
@@ -53,14 +54,51 @@ export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, appl
 	} catch { throw new Error(initialInvalid); }
 }
 
-// Each process starts from the same protected package. Only the original
-// install uses this bound. Later stages retain their own admission checks.
-export function initialPackageWindow(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string) {
-	const evidence = verifyInitialEvidence(value, applicationSha, executorSha);
-	return { evidence, window: initialWriteWindow(Math.min(p3Deadline, Date.parse(evidence.expiresAt))) };
+// The old window never moves. A later install must independently read the
+// reviewed addition before opening any protected input in this process.
+export function initialScope(executorSha: string, action: P3Action) {
+	return Date.now() < p3Deadline ? undefined : currentP3Scope(executorSha, action);
 }
 
-export type InitialWindow = ReturnType<typeof initialWriteWindow>;
+export function checkInitialPackage(value: PreviewConfigurationPackageV1, scope: P3Scope) {
+	assertP3InstallInputs(value);
+	const { clusterUid } = initialProbeSource(value);
+	checkP3Installation(scope, clusterUid, value.namespaceUid!, value.installationId);
+	const spec = JSON.parse(Buffer.from(value.files["environments/p3/deploy-materials.json"]!, "base64").toString("utf8"));
+	assert(value.slot === "p3" && value.namespace === "agent-infra-preview-p3" && value.version === scope.configurationVersion &&
+		spec.schemaVersion === 1 && spec.slot === value.slot && spec.namespace === value.namespace &&
+		spec.namespaceUid === value.namespaceUid && spec.installationId === value.installationId &&
+		spec.version === scope.materialVersion, initialInvalid);
+}
+
+export type InitialWindow = { deadline: number; check: () => void; reviewId?: string };
+
+// Only the startup writer and its bootstrap share this module instance.
+// Helm and measurement must read their own scope, never import this grant.
+const applyPackages = new WeakMap<InitialWindow, P3Scope>();
+
+export function checkInitialApply(window: InitialWindow, executorSha: string, clusterUid: string, namespaceUid: string, installationId: string) {
+	const scope = applyPackages.get(window);
+	if (scope) {
+		assert(scope.executorSha === executorSha && scope.reviewId === window.reviewId, initialInvalid);
+		checkP3Installation(scope, clusterUid, namespaceUid, installationId);
+	} else assert(Date.now() < p3Deadline, initialInvalid);
+	window.check();
+}
+
+// Each process starts from the same protected package. Only the original
+// install uses this bound. Later stages retain their own admission checks.
+export function initialPackageWindow(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string, scope?: P3Scope) {
+	if (scope) {
+		assert(scope.executorSha === executorSha && scope.sourceSha === applicationSha, initialInvalid);
+		checkInitialPackage(value, scope);
+	}
+	const evidence = verifyInitialEvidence(value, applicationSha, executorSha);
+	const until = Date.parse(evidence.expiresAt);
+	const window = scope ? reviewedP3Window(scope, until) : initialWriteWindow(Math.min(p3Deadline, until));
+	if (scope?.action === "apply") applyPackages.set(window, scope);
+	return { evidence, window };
+}
 
 // This is an upper bound for starting a new operation. Never shorten a
 // submitted operation's own wait, result readback or ownership cleanup.

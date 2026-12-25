@@ -8,6 +8,78 @@ const realm = "https://registry.example/service/token";
 const service = "fixture-registry";
 const reference = prefix + "/web@" + digest;
 
+for (const [index, step] of ["challenge", "token", "manifest"].entries())
+	test(
+		"initial p3 expiry before the " + step + " preserves only earlier requests",
+		async () => {
+			const calls = [];
+			let checks = 0;
+			const scope = prefix.replace("/preview/p2", "/preview/p3");
+			await assert.rejects(
+				checkPreviewRegistryDigests({
+					prefix: scope,
+					references: [scope + "/web@" + digest],
+					authority: { realm, service },
+					auth: "fixture-basic",
+					beforeRequest() {
+						if (checks++ === index)
+							throw new Error("PREVIEW_INITIAL_NETWORK_INVALID");
+					},
+					async fetch(url) {
+						calls.push(new URL(url).pathname);
+						if (calls.length === 1)
+							return new Response(null, {
+								status: 401,
+								headers: {
+									"www-authenticate": `Bearer realm="${realm}",service="${service}"`,
+								},
+							});
+						if (calls.length === 2) return Response.json({ token: "fixture" });
+						return new Response(null, {
+							headers: { "docker-content-digest": digest },
+						});
+					},
+				}),
+				/PREVIEW_INITIAL_NETWORK_INVALID/,
+			);
+			assert.deepEqual(calls, ["/v2/", "/service/token"].slice(0, index));
+			assert.equal(checks, index + 1);
+		},
+	);
+
+test("a failed initial pull leaves its outstanding token request unable to start a manifest read", async () => {
+	const scope = prefix.replace("/preview/p2", "/preview/p3");
+	const calls = [];
+	const late = Promise.withResolvers();
+	await assert.rejects(
+		checkPreviewRegistryDigests({
+			prefix: scope,
+			references: ["web", "api"].map(
+				(name) => scope + "/" + name + "@" + digest,
+			),
+			authority: { realm, service },
+			auth: "fixture-basic",
+			beforeRequest() {},
+			async fetch(url) {
+				calls.push(new URL(url).pathname);
+				if (calls.length === 1)
+					return new Response(null, {
+						status: 401,
+						headers: {
+							"www-authenticate": `Bearer realm="${realm}",service="${service}"`,
+						},
+					});
+				if (calls.length === 2) throw new Error("unavailable");
+				return late.promise;
+			},
+		}),
+		/PREVIEW_RELEASE_IMAGES_UNAVAILABLE/,
+	);
+	late.resolve(Response.json({ token: "fixture" }));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(calls, ["/v2/", "/service/token", "/service/token"]);
+});
+
 test("a protected preview pull check verifies the exact digest through its approved read-only Registry realm", async () => {
 	const calls = [];
 	const fetch = async (url, opts) => {
