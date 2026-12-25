@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
-import { initialPreflightWindow } from "./preview-initial-evidence.ts";
+import { checkInitialPreflightJob, initialPreflightWindow } from "./preview-initial-evidence.ts";
 import { initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
 import type { P3Input } from "./preview-deployment-inputs.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
@@ -203,9 +203,11 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		const bytes = privateBytesSync(file);
 		assert(bytes.equals(encodedJson({ ...batch.jobs.get(id), outputDirectory: join(batchDirectory, id) })), failure);
 		const job = json(bytes);
-		assert(job.templateId === id && job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application, failure);
+		assert(job.templateId === id, failure);
 		// All four files are static inputs to one batch, not four activations.
-		const window = batch.window?.reviewed ? batch.window : initialPreflightWindow(job, until);
+		let window = batch.window;
+		if (window?.reviewed) checkInitialPreflightJob(job);
+		else window = initialPreflightWindow(job, until);
 		checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
 		const directory = job.outputDirectory + "-r1";
 		assert(!lstatSync(directory, { throwIfNoEntry: false }), failure);

@@ -146,12 +146,19 @@ export function initialWriteWindow(deadline: number): InitialWindow {
 	return { deadline, check };
 }
 
+type InitialJob = { namespace: string; sourceCommit: string };
+
+// Sharing a reviewed batch window never substitutes for checking each job.
+export function checkInitialPreflightJob(job: InitialJob) {
+	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application, initialInvalid);
+}
+
 // Only the protected preview measurement and its private runner receive this
 // bound. A child can stop a write, never renew the parent's window.
-export function initialPreflightWindow(job: { namespace: string; sourceCommit: string }, value: string,
+export function initialPreflightWindow(job: InitialJob, value: string,
 	approval?: InitialRelay, env = process.env): InitialWindow & { reviewed?: P3Scope } {
-	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application &&
-		/^[1-9]\d{12}$/u.test(value), initialInvalid);
+	checkInitialPreflightJob(job);
+	assert(/^[1-9]\d{12}$/u.test(value), initialInvalid);
 	if (approval?.reviewId === undefined) return initialWriteWindow(Number(value));
 	assert(approval.executorSha === env.GITHUB_SHA && approval.runId === env.GITHUB_RUN_ID &&
 		approval.attempt === "1" && env.GITHUB_RUN_ATTEMPT === "1" && approval.deadline === Number(value), initialInvalid);
