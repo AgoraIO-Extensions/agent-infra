@@ -22,6 +22,10 @@ import {
 	initialWriteWindow,
 } from "../deploy/ack/preview-initial-evidence.ts";
 import {
+	currentP3Scope,
+	reviewedP3Window,
+} from "../deploy/ack/preview-p3-scope.ts";
+import {
 	p3Application,
 	p3Deadline,
 } from "../deploy/ack/preview-p3-sequence.ts";
@@ -30,7 +34,12 @@ import {
 	updateSlot,
 } from "../deploy/ack/preview-slot-writer.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
+import { initialRelayBinding } from "../deploy/ack/template-model-egress.ts";
 import { initialTarget, p3Run } from "./support/p3-model-egress.mjs";
+import {
+	checkReads,
+	reviewedTransport,
+} from "./support/p3-reviewed-preflight.mjs";
 
 const namespace = "agent-infra-preview-p3";
 const job = { namespace, sourceCommit: p3Application, templateId: "codex" };
@@ -187,8 +196,11 @@ for (const mode of [
 	"duplicate-job",
 	"another-directory",
 	"wrong-first",
+	"wrong-template-and-slot",
 	"non-fixed-app",
 	"other-slot",
+	"reviewed-non-fixed-app",
+	"reviewed-other-slot",
 	"other-run",
 	"other-attempt",
 	"missing-batch",
@@ -210,6 +222,38 @@ for (const mode of [
 		t.after(() => closeSync(log));
 		writeFileSync(log, "prior step\n");
 		const { initialRelay, ...target } = initialTarget(end);
+		const env = {
+			...p3Run,
+			GH_TOKEN: "writer-only",
+			GITHUB_TOKEN: "writer-only",
+		};
+		let window;
+		if (mode.startsWith("reviewed-")) {
+			const { f } = reviewedTransport(root, "writer", mode, t);
+			const reviewed = currentP3Scope(f.executorSha, "model");
+			window = { ...reviewedP3Window(reviewed), reviewed };
+			env.GITHUB_SHA = f.executorSha;
+			env.PREVIEW_CONFIGURATION_VERSION = f.record.configurationVersion;
+			const { namespaceUid, clusterUid, installationId } = f;
+			target.validationContext = {
+				...target.validationContext,
+				namespaceUid,
+				clusterUid,
+				installationId,
+			};
+			Object.assign(
+				initialRelay,
+				initialRelayBinding(
+					target,
+					env,
+					initialRelay.configurationSha256,
+					initialRelay.networkSha256,
+					window.deadline,
+					reviewed,
+				),
+				{ pendingAt: f.now },
+			);
+		}
 		const { publicKey } = generateKeyPairSync("ed25519");
 		const jobs = new Map();
 		const prepared = ["codex", "claude", "opencode", "pi"].map((id) => {
@@ -219,13 +263,22 @@ for (const mode of [
 					: root;
 			if (directory !== root) mkdirSync(directory);
 			const file = join(directory, id + ".job.json");
+			// In the reviewed batch only the last top-level identity is wrong.
+			// The relay context and all four byte comparisons still match.
+			const fault = id === "pi" ? mode.replace(/^reviewed-/, "") : mode;
 			const item = {
 				...job,
 				...target,
 				templateId: id,
 				outputDirectory: join(directory, id),
-				...(mode === "non-fixed-app" && { sourceCommit: "d".repeat(40) }),
-				...(mode === "other-slot" && { namespace: "agent-infra-preview-p2" }),
+				// A malformed template still fails before the window identity check.
+				...(mode === "wrong-template-and-slot" &&
+					id === "codex" && {
+						templateId: "claude",
+						namespace: "agent-infra-preview-p2",
+					}),
+				...(fault === "non-fixed-app" && { sourceCommit: "d".repeat(40) }),
+				...(fault === "other-slot" && { namespace: "agent-infra-preview-p2" }),
 			};
 			jobs.set(id, structuredClone(item));
 			if (mode === "wrong-first" && id === "codex")
@@ -246,9 +299,12 @@ for (const mode of [
 		let started = 0;
 		let stopped = false;
 		let received;
-		t.mock.method(child, "fork", (_cmd, [run], options) => {
+		const fork = t.mock.method(child, "fork", (_cmd, [run], options) => {
 			assert.match(readFileSync(path, "utf8"), /attempt 1 run=421\/1 measure=/);
-			assert.equal(options.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL, String(end));
+			assert.equal(
+				options.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL,
+				String(window?.deadline ?? end),
+			);
 			assert.equal(options.env.GH_TOKEN, undefined);
 			assert.equal(options.env.GITHUB_TOKEN, undefined);
 			assert.equal(options.stdio.at(-1), "ipc");
@@ -301,42 +357,42 @@ for (const mode of [
 			t.mock.restoreAll();
 			syncBuiltinESMExports();
 		});
+		const originals = t.mock.method(jobs, "get");
+		const check = t.mock.fn();
 		const measure = async () =>
 			measurePreparedPreviewJobs({
 				prepared,
 				log: mode === "missing-log" ? undefined : log,
 				stage: join(root, "stage"),
 				workspace: root,
-				env: {
-					...p3Run,
-					GH_TOKEN: "writer-only",
-					GITHUB_TOKEN: "writer-only",
-				},
+				env,
 				initialRelay,
 				initialBatch:
-					mode === "missing-batch" ? undefined : { publicKey, jobs },
+					mode === "missing-batch" ? undefined : { publicKey, jobs, window },
 				attempts: 2,
-				check() {},
+				check,
 				assertMaterialsCurrent:
 					mode === "missing-material-check"
 						? undefined
 						: () => {
 								if (mode === "before-spawn") t.mock.timers.tick(1);
 							},
-				initialDeadline: end,
+				initialDeadline: window?.deadline ?? end,
 			});
 		const invalidWindow = [
 			"before-spawn",
 			"non-fixed-app",
 			"other-slot",
+			"reviewed-non-fixed-app",
+			"reviewed-other-slot",
 		].includes(mode);
 		const invalidRun = ["other-run", "other-attempt"].includes(mode);
 		await assert.rejects(
 			measure,
 			invalidWindow
-				? /PREVIEW_INITIAL_NETWORK_INVALID/
+				? { code: "ERR_ASSERTION", message: "PREVIEW_INITIAL_NETWORK_INVALID" }
 				: invalidRun
-					? /PREFLIGHT_NETWORK_DRIFT/
+					? { code: "ERR_ASSERTION", message: "PREFLIGHT_NETWORK_DRIFT" }
 					: /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/,
 		);
 		if (mode === "reentry") await assert.rejects(measure, { code: "EEXIST" });
@@ -345,6 +401,7 @@ for (const mode of [
 			invalidRun ||
 			[
 				"wrong-first",
+				"wrong-template-and-slot",
 				"later-job-swapped",
 				"missing-batch",
 				"missing-original",
@@ -361,6 +418,16 @@ for (const mode of [
 		const record = readFileSync(path, "utf8");
 		assert.doesNotMatch(record, /passed|writer-only|unrecognized response/);
 		if (stoppedBeforeStart) {
+			if (invalidWindow || invalidRun || mode === "wrong-template-and-slot") {
+				assert.deepEqual(
+					originals.mock.calls.map((call) => call.arguments[0]),
+					window || mode === "before-spawn" ? [...jobs.keys()] : ["codex"],
+				);
+			}
+			assert.equal(check.mock.callCount(), mode === "before-spawn" ? 1 : 0);
+			assert.equal(fork.mock.callCount(), 0);
+			assert.equal(received, undefined);
+			if (window) checkReads(root, ["writer"]);
 			assert.equal(record, "prior step\n");
 			assert(!existsSync(join(root, "stage", "codex-r1.json")));
 		} else {

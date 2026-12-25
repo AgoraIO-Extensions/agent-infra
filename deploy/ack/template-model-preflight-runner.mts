@@ -92,7 +92,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const c = JSON.parse(jobBytes);
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
-		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until, c.initialRelay);
 	const named = c.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).checkP3Measurement(c, previewDiagnostics, Boolean(initial));
 	const intentOnly = Boolean(initial || named);
@@ -133,7 +133,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const measurement = initial && await import("./preview-initial-measurement.ts");
 	if (initial && measurement) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
-		checkInitialRelayBinding(c, process.env, c.initialRelay, initial.deadline);
+		checkInitialRelayBinding(c, process.env, c.initialRelay, initial.deadline, initial.reviewed);
 		measurement.checkInitialRuntime(c, pod);
 		if (![c.networkPolicyUidSha256, c.networkPolicySpecSha256].every(
 			digest => typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
@@ -265,6 +265,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			process.once("disconnect", () => reject(new Error("PORT_FORWARD_DISCONNECTED")));
 			process.once("message", message => message === "port-forward-ready" ? resolve() : reject(new Error("PORT_FORWARD_INVALID")));
 			if (!process.send || !process.connected) throw new Error("PORT_FORWARD_DISCONNECTED");
+			initial?.check();
 			process.send({ podUid: pod.metadata.uid, ...(intentOnly && { jobSha256: hash(jobBytes) }) },
 				(error: Error | null) => { if (error) reject(error); });
 		});
@@ -405,7 +406,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				initial.check();
 				if (!intentSha256) fail();
 				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-				checkInitialModelEgress(c, intentSha256, modelConfig, initial.deadline, runKubectl);
+				checkInitialModelEgress(c, intentSha256, modelConfig, initial.deadline, runKubectl, initial.reviewed);
 			}
 			// An eval signature cannot confer business authority. The p3
 			// issuer has no approved payer, purpose and Key version to bind
@@ -447,6 +448,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			const bytes = JSON.stringify(intent) + "\n";
 			if (initial) intentSha256 = hash(bytes);
 			try {
+				initial?.check();
 				await writeFile(join(c.outputDirectory, "submit-intent.json"), bytes, {
 					flag: "wx", mode: 0o600, flush: true,
 				});
