@@ -242,7 +242,7 @@ export async function readInitialMeasurement(job: Buffer): Promise<InitialMeasur
 // that received this parent's start signal may return one result. A send
 // callback does not prove the peer read the digest. Require the matching
 // acknowledgement back on this pipe and drain until close for duplicates.
-export function initialResultChannel(child: ChildProcess) {
+export function initialResultChannel(child: ChildProcess, stopInvalidOuterFrame?: () => void) {
 	let frames = 0;
 	let started = false;
 	let result: unknown;
@@ -254,10 +254,15 @@ export function initialResultChannel(child: ChildProcess) {
 			confirmed = true;
 			return;
 		}
-		// A receiver-side disconnect can prevent the child close event
-		// that drives cleanup. Reject a malformed result on the pipe and
-		// let the sender close it. Extra frames invalidate afterClose().
 		if (!started || frames !== 2 || !child.connected) return;
+		// A repeated handshake or incomplete report must not elicit a
+		// second send from the writer. Check the envelope here and verify
+		// its contents against the originals after close.
+		if (stopInvalidOuterFrame && (!message || typeof message !== "object" ||
+			!["turn", "cleanup", "preflightSha256", "capacitySha256"].every(key => Object.hasOwn(message, key))))
+			return stopInvalidOuterFrame();
+		// Let the runner close its own pipe so the creator can finish cleanup.
+		// Extra frames invalidate afterClose().
 		if (message && typeof message === "object") {
 			result = message;
 			acknowledgement = randomUUID();
@@ -301,7 +306,6 @@ export async function runInitialMeasurement(workspace: string, file: string, job
 		cwd: workspace, env: childEnv, execArgv: [], stdio: ["ignore", "ignore", "pipe", "ipc"],
 	});
 	const expected = hash(job);
-	const returned = initialResultChannel(child);
 	let stderr = "";
 	let matched = false;
 	let timedOut = false;
@@ -311,6 +315,7 @@ export async function runInitialMeasurement(workspace: string, file: string, job
 		failed = true;
 		child.kill();
 	}
+	const returned = initialResultChannel(child, stop);
 	const timer = setTimeout(() => { timedOut = true; stop(); }, 20 * 60_000);
 	try {
 		child.stderr!.setEncoding("utf8").on("data", chunk => {
