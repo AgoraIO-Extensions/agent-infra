@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createHash, createPublicKey, type KeyObject, randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { preflightDiagnosticMaxLength } from "./template-preflight-failure-codes.mjs";
+import { preflightDiagnosticMaxLength, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -23,6 +24,50 @@ export type InitialMeasurement = ReturnType<typeof initialMeasurement>;
 export function initialExecutionId(measurement: InitialMeasurement) {
 	checkInitialMeasurement(measurement);
 	return "template-validation-" + measurement.measureId;
+}
+
+// The deploy writer already shares its private append-only command log
+// with the preflight processes. Preserve observations while their original
+// owners are alive. Nothing reads these diagnostics to allow a submission.
+function appendObservation(measurement: InitialMeasurement, grantFile: string, detail: string) {
+	const file = process.env.AGENT_INFRA_PREVIEW_LOG_FILE;
+	if (!file) return;
+	try {
+		const work = dirname(file);
+		if (!isAbsolute(file) || file !== join(work, "command.log") || realpathSync(file) !== file ||
+			grantFile !== join(work, "preview-template-preflight-p3", "grant.pem")) return;
+		const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const stat = fstatSync(fd);
+			if (stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && !(stat.mode & 0o077))
+				writeFileSync(fd, "initial-preflight executionSha256=" + hash(initialExecutionId(measurement)) + " " + detail + "\n");
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		// An unavailable log cannot replace the original rejection or interrupt cleanup.
+	}
+}
+
+export function noteInitialDenial(measurement: InitialMeasurement, grantFile: string, intentSha256: string, modelConfig: string) {
+	appendObservation(measurement, grantFile, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" + intentSha256 +
+		" modelConfigSha256=" + hash(modelConfig));
+}
+
+// Use the creator's in-memory ledger, not the directory left by a runner.
+// In particular, an absent intent does not mean no resources were created.
+export function noteInitialResources(measurement: InitialMeasurement, grantFile: string,
+	resources: Map<string, { uid: string | null; state: string }>, ledger: string, failure?: string) {
+	const states = [];
+	// Only retain the existing allowlisted diagnostic, never raw stderr.
+	const original = failure && readPreviewPreflightFailure(1, failure + "\n");
+	if (original) states.push("stage=" + original.stage, "code=" + original.code);
+	for (const kind of ["Pod", "Secret", "PersistentVolumeClaim", "NetworkPolicy", "ServiceAccount"]) {
+		const entry = resources.get(kind);
+		if (entry && ["create-attempted", "created", "absent", "deleted", "cleanup-unverified"].includes(entry.state))
+			states.push(kind + "=" + entry.state + (entry.uid ? ":" + hash(entry.uid) : ""));
+	}
+	appendObservation(measurement, grantFile, "resourcesSha256=" + hash(ledger) + " " + states.join(" "));
 }
 
 export function checkInitialMeasurement(value: InitialMeasurement) {
