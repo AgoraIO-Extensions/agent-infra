@@ -1,23 +1,35 @@
 #!/usr/bin/env node
-// #6017 precheck. Proposals only: no worker creation, notifications or GitHub writes.
-// The first run establishes a baseline. A changed round or a newly available
-// slot exits 0 with JSON. Quiet rounds exit 1; held items include a reason.
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+// #6017 precheck. Proposals only: no worker creation, notifications or GitHub writes.
+// The first run establishes a baseline. A changed round or a newly available
+// slot exits 0 with JSON. Quiet rounds exit 1; held items include a reason.
+import { isDeepStrictEqual } from "node:util";
 import {
 	commentRejectionReason,
 	extractAgentSessionId,
 	extractPrimaryIssueNumbers,
 	parseReviewBlock,
+	resolveIssueClaimDiagnostics,
 } from "../../.github/scripts/pr-gates.mjs";
+import { execute, identityKey, remote } from "./agent-binding.mjs";
+import {
+	identity,
+	machineLanes,
+	readMachines,
+	validMachineInput,
+} from "./agent-machines.mjs";
+import { projectOrigins } from "./agent-ownership.mjs";
+import { UUID } from "./state.mjs";
+
+export { validHostScope } from "./agent-machines.mjs";
+export { identityKey, remote };
 
 const repo = "repos/AgoraIO-Extensions/agent-infra/";
 const interval = 30 * 60 * 1000;
-export const remote = "10.90.0.129";
+
 const env = process.env;
 const reviewBot = "独立评审";
 const reviewAgent = "dsh";
@@ -52,16 +64,6 @@ export function placement(task, hosts) {
 	return "queue";
 }
 
-function execute(bin, args, maxBuffer = 32 * 1024 * 1024) {
-	return execFileSync(bin, args, {
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
-		timeout: 20000,
-		killSignal: "SIGKILL",
-		maxBuffer,
-	});
-}
-
 // Serialize both first readers and checkpoint updates. A process that dies
 // inside a transaction cannot leave a partial round or a stale lock behind.
 function transaction(dir, fn) {
@@ -88,7 +90,61 @@ function transaction(dir, fn) {
 			db
 				.prepare("INSERT OR REPLACE INTO records VALUES (?,?)")
 				.run(name, JSON.stringify(data));
-		const result = fn(read, write);
+		// A rollback cannot undo a CLI request. Flush a tiny intent while the
+		// same SQLite writer lock is held, before crossing an external boundary.
+		// A waiting reader sees either the committed result or an unresolved
+		// intent. No PID, timeout or retry can convert the latter into a miss.
+		const journal = join(folder, "started");
+		const intent = () => {
+			if (!existsSync(journal)) return null;
+			try {
+				const prior = JSON.parse(readFileSync(journal, "utf8"));
+				cache(
+					nonnegative(prior.round) &&
+						["M", "G", "review"].includes(prior.stage) &&
+						Array.isArray(prior.details),
+				);
+				return prior;
+			} catch {
+				throw new Error("github-cache");
+			}
+		};
+		const mark = (round, stage, detail) => {
+			const prior = intent();
+			if (detail) {
+				cache(
+					prior?.round === round &&
+						["G", "review"].includes(prior.stage) &&
+						!prior.details?.includes(detail),
+				);
+				writeFileSync(
+					journal,
+					JSON.stringify({
+						...prior,
+						details: [...(prior.details ?? []), detail],
+					}),
+					{ mode: 0o600, flush: true },
+				);
+				return;
+			}
+			if (
+				prior &&
+				(!nonnegative(prior.round) ||
+					prior.round > round ||
+					(prior.round === round && !laterStage(prior.stage, stage)))
+			)
+				throw new Error(stage === "G" ? "github" : "github-cache");
+			writeFileSync(
+				journal,
+				JSON.stringify({
+					round,
+					stage,
+					details: prior?.round === round ? prior.details : [],
+				}),
+				{ mode: 0o600, flush: true },
+			);
+		};
+		const result = fn(read, write, mark, intent);
 		db.exec("COMMIT");
 		return result;
 	} finally {
@@ -185,14 +241,22 @@ function github(run) {
 						);
 					}
 					const data = path.startsWith("actions/") ? page.workflow_runs : page;
-					check(Array.isArray(data));
+					if (!Array.isArray(data)) {
+						check(singlePage && /^issues\/\d+$/.test(path));
+						return [data];
+					}
 					return data;
 				});
 				if (path.startsWith("actions/"))
 					check(pages.every((page) => page.total_count === rows.length));
 				results.set(path, rows);
 			} catch (e) {
-				if (/HTTP 401|rate limit exceeded/i.test(e.stderr)) stopped = true;
+				if (
+					/HTTP 401|rate limit exceeded|secondary rate limit/i.test(
+						String(e.stderr ?? "") + e.message,
+					)
+				)
+					stopped = true;
 				results.set(path, null);
 			}
 		}
@@ -293,6 +357,11 @@ function verifyRecord(name, id, row, prior) {
 		check(
 			["open", "closed"].includes(row.state) &&
 				typeof row.ready === "boolean" &&
+				(row.priority === null || /^priority:P[012]$/.test(row.priority)) &&
+				(row.milestone === null || typeof row.milestone === "string") &&
+				(row.parent === null || positive(row.parent)) &&
+				(row.claim === null || typeof row.claim === "string") &&
+				typeof row.claimComplete === "boolean" &&
 				(!row.ready || row.state === "open"),
 		);
 	} else if (name === "pulls") {
@@ -304,6 +373,17 @@ function verifyRecord(name, id, row, prior) {
 			conflict(row.tag === prior.tag && row.sequence === prior.sequence);
 		verifyRun(row, prior);
 	}
+}
+
+function migrateIssueSnapshot(row) {
+	return {
+		priority: null,
+		milestone: null,
+		parent: null,
+		claim: null,
+		claimComplete: false,
+		...row,
+	};
 }
 
 // A known PR that no longer passes the source checks is neither missing
@@ -346,8 +426,10 @@ function validate(facts, previous, now) {
 			const prior = previous?.[name][id];
 			try {
 				if (row?.readAt !== readAt) throw new Error("stale");
-				if (prior) verifyRecord(name, id, prior);
-				verifyRecord(name, id, row, prior);
+				const migratedPrior =
+					name === "issues" && prior ? migrateIssueSnapshot(prior) : prior;
+				if (migratedPrior) verifyRecord(name, id, migratedPrior);
+				verifyRecord(name, id, row, migratedPrior);
 				if (name === "pulls") check(facts.issues[row.issue]);
 			} catch (e) {
 				delete rows[id];
@@ -463,12 +545,6 @@ function rework(reviews, comments, pr) {
 
 // Supplement the same trusted reads for supervision only. Branch and owner
 // are equality keys. Never persist PR prose or offer off-map PRs to decide().
-export function identityKey(value) {
-	return typeof value === "string" && value
-		? createHash("sha256").update(value).digest("hex")
-		: null;
-}
-
 export function observedPull(pr, readAt) {
 	if (!trusted(pr) || !localHead(pr.head?.repo, pr.base?.repo))
 		throw new Error();
@@ -564,6 +640,8 @@ function issueFacts(row) {
 	const labels = row.labels.map((l) => l.name);
 	const blocked = row.issue_dependencies_summary?.blocked_by;
 	check(Number.isSafeInteger(blocked) && blocked >= 0);
+	const priorities = labels.filter((label) => /^priority:P[012]$/.test(label));
+	check(priorities.length <= 1);
 	const paused = [
 		"needs-info",
 		"needs-triage",
@@ -581,9 +659,199 @@ function issueFacts(row) {
 		state: row.state,
 		closedAt: Date.parse(row.closed_at) || null,
 		notPlanned: row.state_reason === "not_planned",
+		priority: priorities[0] ?? null,
+		milestone:
+			row.milestone && typeof row.milestone.title === "string"
+				? milestoneRank(row.milestone.title) === 0
+					? "M1"
+					: "Post-M1"
+				: null,
+		parent: positive(row.parent) ? row.parent : null,
 		ready,
 		updatedAt: Date.parse(row.updated_at),
 	};
+}
+
+function claimFacts(issue, comments) {
+	// Compare the paginated count before interpreting a negative result.
+	// A duplicate ID cannot stand in for a missing page.
+	const valid =
+		Array.isArray(comments) &&
+		(issue.comments === undefined ||
+			(nonnegative(issue.comments) && comments.length === issue.comments)) &&
+		comments.every(
+			(c) =>
+				typeof c?.body === "string" &&
+				!c.truncated &&
+				(!c.body.includes("agent-claim:") ||
+					(positive(Date.parse(c.created_at)) &&
+						positive(Date.parse(c.updated_at)) &&
+						(c.node_id || positive(c.id)))),
+		) &&
+		new Set(comments.map((c) => c.node_id ?? c.id).filter(Boolean)).size ===
+			comments.filter((c) => c.node_id || c.id).length;
+	const { current, claimedAt, claimPeriod, ignored } =
+		resolveIssueClaimDiagnostics(issue, valid ? comments : []);
+	const safe = !current || /^[a-zA-Z0-9_.:-]{1,128}$/.test(current);
+	return {
+		// Keep the snapshot's existing field name for Issue Gate's current.
+		claim: safe ? (current ?? null) : null,
+		claimPeriod: claimPeriod ?? null,
+		claimedAt: Date.parse(claimedAt) || null,
+		claimComplete: !!(
+			valid &&
+			safe &&
+			!issue.truncated &&
+			(typeof issue.body === "string" || issue.body === null) &&
+			typeof issue.user?.type === "string" &&
+			positive(issue.user.id) &&
+			(!current || (claimPeriod && positive(Date.parse(claimedAt))))
+		),
+		claimIgnored: ignored,
+	};
+}
+
+const delegatedNumbers = [6015, 6029, 6039];
+function delegation(issue) {
+	if (typeof issue?.body !== "string" || issue.truncated) return null;
+	const sections = issue.body
+		.replace(/```[\s\S]*?```/g, "")
+		.split(/^#{1,6}[ \t]+/m)
+		.slice(1)
+		.filter((section) =>
+			/^已定\s*\/\s*不做\s*$/u.test(section.split(/\r?\n/)[0]),
+		);
+	if (sections.length !== 1) return null;
+	// Keep the terminator to distinguish a complete sentence from a
+	// truncated clause. References in neighboring sentences grant nothing.
+	const sentences = sections[0]
+		.split(/(?<=[。！？；：])|[\r\n]/u)
+		.map((p) => p.trim().replace(/^[-*]\s+/, ""));
+	const relevant = sentences.filter(
+		(p) => p.includes("交给交付协调调度") && /#(?:6015|6029|6039)\b/.test(p),
+	);
+	if (relevant.length !== 1) return null;
+	const id =
+		/^主会话\s+`(kiro-[a-fA-F0-9-]+)`\s+名下的认领（#6015 地图、#6029、#6039）交给交付协调调度(?:，不算活跃\s+lane)?[。；]$/u.exec(
+			relevant[0],
+		)?.[1];
+	return id && UUID.test(id.slice(5)) ? id : null;
+}
+
+function parentNumber(row) {
+	return positiveNumber(
+		/^https:\/\/api\.github\.com\/repos\/AgoraIO-Extensions\/agent-infra\/issues\/(\d+)$/.exec(
+			row?.parent_issue_url,
+		)?.[1],
+	);
+}
+
+function positiveNumber(value) {
+	const number = Number(value);
+	return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+function unitGraph(issues) {
+	const children = new Map();
+	const cycles = new Set();
+	for (const row of Object.values(issues)) {
+		if (!positive(row.parent) || !issues[row.parent]) continue;
+		const list = children.get(row.parent) ?? [];
+		list.push(row.number);
+		children.set(row.parent, list);
+	}
+	const roots = new Map();
+	const rootOf = (number) => {
+		if (roots.has(number)) return roots.get(number);
+		const seen = new Set();
+		let current = number;
+		while (issues[current]?.parent && issues[issues[current].parent]) {
+			if (seen.has(current)) {
+				cycles.add(current);
+				for (const number of seen) cycles.add(number);
+				break;
+			}
+			seen.add(current);
+			current = issues[current].parent;
+		}
+		roots.set(number, current);
+		return current;
+	};
+	const members = new Map();
+	for (const number of Object.keys(issues).map(Number)) {
+		const root = rootOf(number);
+		const list = members.get(root) ?? [];
+		list.push(number);
+		members.set(root, list);
+	}
+	const units = {};
+	for (const [root, list] of members) {
+		const descendants = list.filter((number) => number !== root);
+		const map = descendants.length > 0 || children.has(root);
+		const source = issues[root];
+		const priorities = [
+			source?.priority,
+			...descendants
+				.filter((n) => issues[n]?.state === "open")
+				.map((n) => issues[n]?.priority),
+		].filter(Boolean);
+		const priority =
+			source?.priority ??
+			priorities.sort((a, b) => priorityRank(a) - priorityRank(b))[0] ??
+			null;
+		units[root] = {
+			root,
+			map,
+			members: [...new Set(list)].sort((a, b) => a - b),
+			priority,
+			milestone:
+				source?.milestone ??
+				descendants.map((number) => issues[number]?.milestone).find(Boolean) ??
+				null,
+		};
+	}
+	return { units, rootOf, cycles };
+}
+
+const priorityRank = (value) =>
+	value === "priority:P0"
+		? 0
+		: value === "priority:P1"
+			? 1
+			: value === "priority:P2"
+				? 2
+				: 3;
+const milestoneRank = (value) => {
+	if (!value) return 2;
+	if (/^M1(?:\s|-|$)/i.test(value)) return 0;
+	if (/^Post-M1(?:\s|-|$)/i.test(value)) return 1;
+	return 1;
+};
+
+export function compareUnits(a, b) {
+	const priority = priorityRank(a?.priority) - priorityRank(b?.priority);
+	if (priority) return priority;
+	const milestone = milestoneRank(a?.milestone) - milestoneRank(b?.milestone);
+	if (milestone) return milestone;
+	if (a?.milestone !== b?.milestone)
+		return String(a?.milestone ?? "").localeCompare(String(b?.milestone ?? ""));
+	return (a?.root ?? 0) - (b?.root ?? 0);
+}
+
+function compareIssueRows(a, b, issues, units, graph) {
+	const issueA = issues[a.issue ?? a.number];
+	const issueB = issues[b.issue ?? b.number];
+	const rootA = graph.rootOf(a.issue ?? a.number);
+	const rootB = graph.rootOf(b.issue ?? b.number);
+	const unitOrder = compareUnits(units[rootA], units[rootB]);
+	if (unitOrder) return unitOrder;
+	const milestone =
+		milestoneRank(issueA?.milestone) - milestoneRank(issueB?.milestone);
+	if (milestone) return milestone;
+	const priority =
+		priorityRank(issueA?.priority) - priorityRank(issueB?.priority);
+	if (priority) return priority;
+	return (a.issue ?? a.number) - (b.issue ?? b.number);
 }
 
 function deploymentFacts(row) {
@@ -630,6 +898,8 @@ function collect(run, now, previous) {
 		issues: {},
 		pulls: {},
 		observed: {},
+		units: {},
+		delegatedClaim: null,
 		deployments: {},
 		held: [],
 	};
@@ -671,15 +941,97 @@ function collect(run, now, previous) {
 			});
 		}
 	}
-	for (const row of list("issues", () => get("issues/6015/sub_issues"))) {
-		if (!trusted(row)) continue;
-		if (
-			row?.repository_url &&
-			row.repository_url !== `https://api.github.com/${repo.slice(0, -1)}`
+	const rawIssues = new Map();
+	const validRepository = (row) =>
+		!row?.pull_request &&
+		row?.repository_url === `https://api.github.com/${repo.slice(0, -1)}`;
+	const sameRepository = (row) => validRepository(row) && row?.state === "open";
+	const addRaw = (row, parent = null) => {
+		if (!trusted(row) || !sameRepository(row) || !positive(row?.number)) return;
+		const number = Number(row.number);
+		const value = parent
+			? {
+					...row,
+					parent_issue_url:
+						row.parent_issue_url ??
+						`https://api.github.com/${repo.slice(0, -1)}/issues/${parent}`,
+				}
+			: row;
+		if (!rawIssues.has(number)) rawIssues.set(number, value);
+		else if (
+			!parent &&
+			JSON.stringify(rawIssues.get(number)) !== JSON.stringify(value)
 		)
-			continue;
-		record(issues, "issue", row?.number, () => issueFacts(row));
+			held.push({ item: `issue:${number}`, issue: number, reason: "conflict" });
+		else if (parent) {
+			const existing = rawIssues.get(number);
+			if (
+				existing.parent_issue_url &&
+				existing.parent_issue_url !== value.parent_issue_url
+			)
+				held.push({
+					item: `issue:${number}`,
+					issue: number,
+					reason: "conflict",
+				});
+			else if (!existing.parent_issue_url)
+				rawIssues.set(number, {
+					...existing,
+					parent_issue_url: value.parent_issue_url,
+				});
+		}
+	};
+	let globalIssues;
+	try {
+		globalIssues = get("issues?state=open");
+	} catch (error) {
+		held.push({
+			item: "issues",
+			reason:
+				error?.message === "github-auth-or-quota"
+					? error.message
+					: "github-unreadable",
+		});
+		globalIssues = [];
 	}
+	for (const row of globalIssues) addRaw(row);
+	const pending = [...rawIssues.keys()];
+	for (let index = 0; index < pending.length; index++) {
+		const number = pending[index];
+		const rows = list(`sub_issues:${number}`, () =>
+			get(`issues/${number}/sub_issues`),
+		);
+		for (const row of rows) {
+			const before = rawIssues.has(row?.number);
+			addRaw(row, number);
+			if (!before && positive(row?.number)) pending.push(Number(row.number));
+		}
+	}
+	for (const [number, row] of rawIssues) {
+		const heldBeforeComments = held.length;
+		const comments = list(`comments:${number}`, () =>
+			get(`issues/${number}/comments`),
+		);
+		const claim = claimFacts(
+			row,
+			held.length === heldBeforeComments ? comments : null,
+		);
+		record(
+			issues,
+			"issue",
+			number,
+			() => ({
+				...issueFacts({ ...row, parent: parentNumber(row) }),
+				...claim,
+			}),
+			number,
+		);
+		if (number === 6017) facts.delegatedClaim = delegation(row);
+	}
+	const graph = unitGraph(issues);
+	facts.units = graph.units;
+	for (const number of graph.cycles)
+		held.push({ item: `issue:${number}`, issue: number, reason: "conflict" });
 	const open = list("pulls", () => get("pulls?state=open"));
 	const closed = list("closed", () =>
 		// Allow for gh's five-minute read cache and second-resolution timestamps.
@@ -697,6 +1049,35 @@ function collect(run, now, previous) {
 		const refs = extractPrimaryIssueNumbers(
 			typeof pr?.body === "string" ? pr.body : "",
 		);
+		for (const ref of refs) {
+			if (!positive(ref) || issues[ref]) continue;
+			try {
+				const [detail] = get(`issues/${ref}`, true);
+				if (!trusted(detail) || !validRepository(detail))
+					throw new Error("github-unreadable");
+				const comments = get(`issues/${ref}/comments`);
+				record(
+					issues,
+					"issue",
+					ref,
+					() => ({
+						...issueFacts({ ...detail, parent: parentNumber(detail) }),
+						...claimFacts(detail, comments),
+					}),
+					ref,
+				);
+			} catch (error) {
+				held.push({
+					item: `issue:${ref}`,
+					issue: ref,
+					reason: ["github-auth-or-quota", "github-unreadable"].includes(
+						error?.message,
+					)
+						? error.message
+						: "missing-or-invalid-fields",
+				});
+			}
+		}
 		if (positive(pr.number)) {
 			const row = observedPull(pr, now);
 			const prior = facts.observed[pr.number];
@@ -738,7 +1119,7 @@ function collect(run, now, previous) {
 	const merged = [
 		...Object.values(pulls),
 		...Object.values(priorPulls(facts, previous)).filter(
-			(p) => p.waitTag || p.queued,
+			(p) => p.waitTag || p.queued || p.handoff,
 		),
 	].filter((p) => p.state === "merged");
 	if (merged.length) {
@@ -752,21 +1133,6 @@ function collect(run, now, previous) {
 	return facts;
 }
 
-// Shared, read-only GitHub projection. Consumers use the same half-hour slot,
-// without advancing the coordinator's independent event checkpoint.
-export function readGitHubRound({ dir, now = Date.now(), run = execute } = {}) {
-	return transaction(dir, (read, write) => {
-		const last = read("github");
-		const previous = read("snapshot");
-		if (last) check(Number.isSafeInteger(last.round));
-		if (last && last.round >= Math.floor(now / interval))
-			return validate(last, previous, now);
-		const facts = validate(collect(run, now, previous), previous, now);
-		write("github", facts);
-		return facts;
-	});
-}
-
 const cli =
 	env.ORCA_CLI_COMMAND ||
 	(env.ORCA_DEV_REPO_ROOT
@@ -775,69 +1141,664 @@ const cli =
 			? "orca-ide"
 			: "orca");
 
-function machines(run, held, previous) {
-	const hosts = {};
-	const workspaces = {};
-	let chats;
-	for (const name of Object.keys(limits.developers)) {
-		let developers = 0;
-		const active = new Map();
-		try {
-			const { ok, result } = JSON.parse(
-				run(cli, ["agent", "list", "--environment", name, "--json"]),
+// One record advances M -> G. A pre-dispatch proof is published only by an
+// authorized source for the NEXT slot, never by a supervisor reading M.
+const schema = 2;
+const slot = (time) => Math.floor(time / interval);
+const clean = (value) => JSON.parse(JSON.stringify(value));
+const fingerprint = (value) => identityKey(JSON.stringify(value));
+const laterStage = (previous, next) =>
+	(previous === "M" && next === "G") || (previous === "G" && next === "review");
+const object = (value) =>
+	value && typeof value === "object" && !Array.isArray(value);
+function cache(ok) {
+	if (!ok) throw new Error("github-cache");
+}
+function validTime(row, now) {
+	return (
+		row.round === slot(now) &&
+		positive(row.readAt) &&
+		row.readAt <= now &&
+		slot(row.readAt) === row.round
+	);
+}
+function envelope({ round, readAt, held }) {
+	return fingerprint({ round, readAt, held });
+}
+function validHeld(held) {
+	return (
+		Array.isArray(held) &&
+		held.every(
+			(h) =>
+				typeof h?.item === "string" &&
+				h.item &&
+				typeof h.reason === "string" &&
+				h.reason &&
+				(h.issue === undefined || positive(h.issue)),
+		)
+	);
+}
+
+export function publishOrigins({
+	dir,
+	now = Date.now(),
+	home = homedir(),
+	source,
+}) {
+	const round = slot(now) + 1;
+	return (
+		transaction(dir, (read, write) => {
+			const prior = read("origin");
+			if (prior?.round >= round) return false;
+			// Publishing for the next slot can precede this slot's first
+			// precheck. Keep its already-committed proof through that race.
+			if (prior?.round === round - 1 && !prior.pending)
+				write("origin-current", prior);
+			// Refuse a second private query even when the source timed out.
+			write("origin", { round, version: 1, pending: true });
+			return true;
+		}) &&
+		transaction(dir, (read, write) => {
+			const prior = read("origin");
+			if (prior?.round !== round || !prior.pending) return false;
+			const record = projectOrigins(source, home, now, round);
+			write("origin", { ...record, checksum: fingerprint(record) });
+			return true;
+		})
+	);
+}
+
+function eligibleProjection(record, round) {
+	return (
+		record?.version === 1 &&
+		record.source === "origin" &&
+		record.round === round &&
+		positive(record.generatedAt) &&
+		slot(record.generatedAt) === round - 1 &&
+		Array.isArray(record.proofs) &&
+		(record.folders === null || Array.isArray(record.folders))
+	);
+}
+function projection(read, round) {
+	try {
+		const latest = read("origin");
+		const { checksum, ...record } =
+			latest?.round === round + 1 ? read("origin-current") : latest;
+		if (eligibleProjection(record, round) && checksum === fingerprint(record))
+			return record;
+	} catch {
+		/* A private record failure has no bearing on public listing. */
+	}
+	return null;
+}
+
+function serializeLanes(lanes) {
+	const {
+		owners,
+		coordinatorSessions,
+		coordinatorWorkers,
+		external,
+		running,
+		activeIssues,
+		activeMaps,
+		laneOwners,
+		...rest
+	} = lanes;
+	const base = {
+		...rest,
+		owners: [...owners],
+		coordinatorSessions: [...coordinatorSessions],
+		coordinatorWorkers: [...coordinatorWorkers],
+		external: [...external],
+	};
+	if (!laneOwners) return base;
+	return {
+		...base,
+		running: [...running],
+		activeIssues: [...activeIssues],
+		activeMaps: [...activeMaps],
+		laneOwners: Object.fromEntries(
+			[...laneOwners].map(([n, ids]) => [n, [...ids]]),
+		),
+	};
+}
+
+// Verify before constructing any supervisor candidate. Return fresh sets and
+// maps recomputed exclusively from the recorded facts. Never hydrate defaults.
+function inspectRound(read, now) {
+	const round = slot(now);
+	const row = read("github");
+	const legacy = read("machines");
+	if (legacy && (!nonnegative(legacy.round) || legacy.round >= round))
+		cache(false);
+	if (!row) return null;
+	if (row.slot === undefined) {
+		cache(
+			nonnegative(row.round) &&
+				row.round < round &&
+				positive(row.readAt) &&
+				slot(row.readAt) === row.round,
+		);
+		return null;
+	}
+	cache(nonnegative(row.slot) && row.slot <= round);
+	const m = row.machine;
+	if (row.slot < round) {
+		cache(m?.round === row.slot && slot(m.readAt) === row.slot);
+		return null;
+	}
+	cache(
+		row.version === schema &&
+			["M", "G"].includes(row.stage) &&
+			m?.version === schema &&
+			m.stage === "M" &&
+			validTime(m, now) &&
+			(m.projection === null || eligibleProjection(m.projection, round)) &&
+			row.machineKey === fingerprint(m) &&
+			validMachineInput(m) &&
+			validHeld(m.held),
+	);
+	const lanes = machineLanes(m);
+	cache(isDeepStrictEqual(m.held, lanes.held));
+	if (row.stage === "M") {
+		cache(
+			validTime(row, now) &&
+				m.readAt === row.readAt &&
+				isDeepStrictEqual(row.held, m.held) &&
+				isDeepStrictEqual(row.lanes, serializeLanes(lanes)),
+		);
+		return { row, lanes };
+	}
+	// Damage confined to G's envelope must leave local evidence usable.
+	if (
+		!validTime(row, now) ||
+		row.readAt < m.readAt ||
+		!validHeld(row.held) ||
+		row.envelope !== envelope(row)
+	)
+		return { row, lanes, githubError: true };
+	cache(
+		[
+			row.issues,
+			row.observed,
+			row.pulls,
+			row.deployments,
+			row.units,
+			row.history?.known,
+			row.history?.refs,
+			row.history?.parents,
+		].every(object),
+	);
+	cache(row.historyKey === fingerprint(row.history));
+	cache(isDeepStrictEqual(row.units, unitGraph(row.issues).units));
+	const computed = laneFacts(row, lanes);
+	cache(isDeepStrictEqual(row.lanes, serializeLanes(computed)));
+	return { row, lanes: computed };
+}
+
+function inspect(read, now) {
+	try {
+		return inspectRound(read, now);
+	} catch {
+		throw new Error("github-cache");
+	}
+}
+
+function checkPrevious(previous, round) {
+	if (previous)
+		cache(
+			nonnegative(previous.round) &&
+				previous.round <= round &&
+				[previous.issues, previous.pulls, previous.deployments].every(object),
+		);
+}
+
+function shared(
+	{ dir, now = Date.now(), run = execute, home = homedir() },
+	mode,
+) {
+	return transaction(dir, (read, write, mark, intent) => {
+		const round = slot(now);
+		let current = inspect(read, now);
+		if (!current) {
+			const previous = read("snapshot");
+			checkPrevious(previous, round);
+			cache(!previous || previous.round < round);
+			const prior = intent();
+			cache(!prior || (nonnegative(prior.round) && prior.round < round));
+			if (mode === "cached") return null;
+			cache(mode === "machines");
+			mark(round, "M");
+			const input = readMachines(
+				run,
+				cli,
+				home,
+				previous,
+				projection(read, round),
 			);
-			check(ok && Array.isArray(result.agents));
-			for (const row of result.agents) {
-				if (
-					row.state === "done" ||
-					row.repo !== "agent-infra" ||
-					(row.hostId && row.hostId !== "local")
+			const lanes = machineLanes(input);
+			const machine = {
+				version: schema,
+				stage: "M",
+				round,
+				readAt: now,
+				held: lanes.held,
+				...input,
+			};
+			write("github", {
+				version: schema,
+				stage: "M",
+				slot: round,
+				round,
+				readAt: now,
+				machine,
+				machineKey: fingerprint(machine),
+				held: lanes.held,
+				lanes: serializeLanes(lanes),
+			});
+			current = inspect(read, now);
+		}
+		if (mode === "machines")
+			return current.githubError
+				? { ...current.lanes, githubError: true }
+				: current.lanes;
+		if (current.githubError) throw new Error("github");
+		if (mode === "cached") return current.lanes;
+		const previous = read("snapshot");
+		checkPrevious(previous, round);
+		if (current.row.stage === "M") {
+			cache(!previous || previous.round < round);
+			mark(round, "G");
+			const facts = validate(clean(collect(run, now, previous)), previous, now);
+			facts.units = unitGraph(facts.issues).units;
+			const { machine, machineKey } = current.row;
+			const history = historyOf(previous);
+			const row = {
+				...facts,
+				version: schema,
+				stage: "G",
+				slot: round,
+				machine,
+				machineKey,
+				checkpoint: fingerprint(previous),
+				history,
+				historyKey: fingerprint(history),
+				envelope: envelope(facts),
+			};
+			write("github", {
+				...row,
+				lanes: serializeLanes(laneFacts(row, current.lanes)),
+			});
+			current = inspect(read, now);
+		}
+		return verifiedFacts(current, previous, now);
+	});
+}
+
+function verifiedFacts(current, previous, now) {
+	if (current.githubError) throw new Error("github");
+	const { row, lanes } = current;
+	cache(
+		row.stage === "G" &&
+			(previous?.round === row.round ||
+				row.checkpoint === fingerprint(previous)),
+	);
+	const factsKey = fingerprint(row);
+	const facts = validate(row, previous, now);
+	const githubHeld = [...facts.held];
+	const held = [...githubHeld, ...lanes.held];
+	for (const h of lanes.laneHeld)
+		if (
+			!held.some(
+				(entry) =>
+					entry.item === h.item &&
+					entry.issue === h.issue &&
+					entry.reason === h.reason,
+			)
+		)
+			held.push(h);
+	return { ...facts, githubHeld, held, lanes, factsKey };
+}
+
+export function readMachineRound(options = {}) {
+	return shared(options, "machines");
+}
+export function readCachedLanes(options = {}) {
+	return shared(options, "cached");
+}
+export function readGitHubRound(options = {}) {
+	const now = options.now ?? Date.now();
+	const input = { ...options, now };
+	readMachineRound(input);
+	return shared(input, "github");
+}
+
+// Supplemental GitHub reads use stable API keys. Only reduced facts are
+// eligible here, never raw files, commit messages or supervisor evidence.
+export function readDetail(dir, now, route, fetch) {
+	const key = identityKey(route);
+	const result = transaction(dir, (read, write, mark) => {
+		const current = inspect(read, now);
+		cache(current?.row.stage === "G" && !current.githubError);
+		const { round, machineKey } = current.row;
+		const saved = read("details");
+		const details =
+			saved?.round === round ? saved : { round, machineKey, values: {} };
+		cache(details.machineKey === machineKey);
+		if (Object.hasOwn(details.values, key)) return details.values[key];
+		if (
+			details.stopped ||
+			current.row.held.some((h) => h.reason === "github-auth-or-quota")
+		)
+			return null;
+		mark(round, "detail", key);
+		try {
+			details.values[key] = clean(fetch());
+		} catch (error) {
+			if (
+				/HTTP 401|rate limit exceeded|secondary rate limit/i.test(
+					String(error.stderr ?? "") + error.message,
 				)
-					continue;
-				const match = /^(dev|review)-([1-9]\d*)\b/.exec(row.workspace);
-				if (match?.[1] === "review" && match[0] !== row.workspace) continue;
-				const workspace = match ? `${match[1]}-${match[2]}` : row.workspace;
-				if (
-					!match &&
-					!version(/^(?:accept|release)-(.+)$/.exec(workspace)?.[1])
+			)
+				details.stopped = true;
+			details.values[key] = null;
+		}
+		write("details", details);
+		return details.values[key];
+	});
+	if (result === null) throw new Error("github-unreadable");
+	return result;
+}
+
+// A previous association can locate a missing subject. It cannot prove
+// current activity, completion, or a coordinator exemption.
+function historyOf(previous) {
+	const known = { ...previous?.lanes?.associations };
+	const refs = { ...previous?.lanes?.refs };
+	for (const pr of Object.values(previous?.pulls ?? {}))
+		if (positive(pr.issue)) refs[pr.number] = pr.issue;
+	const parents = {};
+	for (const row of Object.values(previous?.issues ?? {})) {
+		if (positive(row.parent)) parents[row.number] = row.parent;
+		if (!row.claim || known[`issue:${row.number}`]) continue;
+		const sessions = (previous?.lanes?.sessions ?? []).filter(
+			(s) => identity(s) === row.claim,
+		);
+		if (sessions.length !== 1) continue;
+		const [s] = sessions;
+		known[`issue:${row.number}`] = {
+			issue: row.number,
+			subject: identityKey(row.claim),
+			period: row.claimPeriod ?? null,
+			key: s.key ?? `${s.host}/local/${s.orcaSessionId}`,
+			createdAt: s.createdAt ?? null,
+			workspaceKey: s.workspaceKey ?? identityKey(s.worktreeId),
+		};
+	}
+	return { known, refs, parents };
+}
+
+function laneFacts(facts, lanes) {
+	const { issues, units, observed, history } = facts;
+	const graph = unitGraph(issues);
+	const running = new Set();
+	const activeIssues = new Set();
+	const activeMaps = new Set();
+	const laneOwners = new Map();
+	const laneHeld = [];
+	const associations = {};
+	const refs = { ...history.refs };
+	for (const pr of Object.values(facts.pulls))
+		if (positive(pr?.issue)) refs[pr.number] = pr.issue;
+	const byIdentity = new Map();
+	const byKey = new Map();
+	for (const session of lanes.sessions) {
+		byKey.set(session.key, session);
+		const id = identity(session);
+		if (!id) continue;
+		const hash = identityKey(id);
+		const matches = byIdentity.get(hash) ?? [];
+		matches.push(session);
+		byIdentity.set(hash, matches);
+		if (["working", "waiting", "blocked"].includes(session.state))
+			running.add(id);
+	}
+	const hold = (number, reason, source = "lane", sessionId = null) => {
+		const affected = units[number]?.members ?? [number];
+		for (const issue of affected) {
+			if (
+				!issues[issue] ||
+				laneHeld.some(
+					(h) =>
+						h.issue === issue && h.reason === reason && h.source === source,
 				)
-					continue;
-				check(row.orcaSessionId && typeof workspace === "string");
-				conflict(
-					!active.has(row.orcaSessionId) ||
-						active.get(row.orcaSessionId) === workspace,
-				);
-				active.set(row.orcaSessionId, workspace);
+			)
+				continue;
+			laneHeld.push({
+				item: `issue:${issue}`,
+				issue,
+				reason,
+				source,
+				...(sessionId ? { sessionId } : {}),
+			});
+		}
+	};
+	const block = (number, owner) => {
+		if (!issues[number]) return;
+		if (owner) {
+			const owners = laneOwners.get(number) ?? new Set();
+			owners.add(owner.key);
+			laneOwners.set(number, owners);
+			if (units[number]?.map) {
+				activeMaps.add(number);
+				return;
 			}
-			check(!result.truncated);
-			// agent list includes open chats even when their last turn is done.
-			// Avoid bot chats, which also returns message excerpts.
-			if (name === "local")
-				chats = result.agents
-					.filter(
-						(row) =>
-							row.hostId === "local" &&
-							row.workspace === reviewBot &&
-							row.kind === "chat" &&
-							row.agent === reviewAgent,
-					)
-					.map((row) => row.orcaSessionId);
-			workspaces[name] = [...active.values()];
-			developers = workspaces[name].filter((w) => w.startsWith("dev-")).length;
-		} catch {
-			held.push({ item: name, reason: "agents-unreadable" });
-			workspaces[name] = [
-				...new Set([...active.values(), ...(previous?.[name] ?? [])]),
-			];
+		}
+		activeIssues.add(number);
+	};
+	const resolve = (name, number, subject, period, claim) => {
+		const prior = history.known[name];
+		const last =
+			prior?.subject === subject &&
+			prior.issue === number &&
+			prior.period === period
+				? prior
+				: null;
+		if (last) associations[name] = last;
+		const matches = byIdentity.get(subject) ?? [];
+		const session = matches.length === 1 ? matches[0] : null;
+		if (!session || (claim && identity(session) !== claim)) {
+			const uncertain = last
+				? byKey.get(last.key)
+				: claim?.startsWith("kiro-")
+					? lanes.sessions.find(
+							(s) => `kiro-${s.orcaSessionId}` === claim && s.ambiguous,
+						)
+					: lanes.sessions.find((s) => s.bindingError || s.ambiguous);
+			if (matches.length > 1 || uncertain) {
+				const source = uncertain?.bindingError || "orca-binding";
+				hold(number, "binding-unreadable", source, uncertain?.orcaSessionId);
+			} else if (lanes.unreadableHosts.length) {
+				const host =
+					lanes.unreadableHosts.find((host) =>
+						last?.key.startsWith(`${host}/`),
+					) ?? lanes.unreadableHosts[0];
+				hold(
+					number,
+					"agents-unreadable",
+					host === remote ? "remote-list" : "orca-list",
+				);
+			} else hold(number, "session-missing");
+			return;
+		}
+		const { key, workspaceKey, createdAt, state, orcaSessionId } = session;
+		if (
+			!createdAt ||
+			state === "unknown" ||
+			(last &&
+				(last.key !== key ||
+					(last.createdAt && last.createdAt !== createdAt) ||
+					(last.workspaceKey && last.workspaceKey !== workspaceKey)))
+		) {
+			hold(number, "session-unreadable", "lane", orcaSessionId);
+			return;
+		}
+		if (state === "done") {
+			if (lanes.unreadableHosts.includes(session.host)) {
+				hold(
+					number,
+					"agents-unreadable",
+					session.host === remote ? "remote-list" : "orca-list",
+				);
+				return;
+			}
+			delete associations[name];
+			return;
+		}
+		associations[name] = {
+			issue: number,
+			subject,
+			period,
+			key,
+			workspaceKey,
+			createdAt,
+		};
+		if (!claim) {
+			block(number);
+			return;
+		}
+		if (lanes.coordinatorSessions.has(key) || lanes.coordinatorWorkers.has(key))
+			return;
+		if (!lanes.external.has(key)) {
+			hold(number, "ownership-unreadable", "ownership", orcaSessionId);
+			return;
+		}
+		block(number, session);
+	};
+
+	for (const row of Object.values(issues)) {
+		const { number, claim, claimPeriod } = row;
+		if (!row.claimComplete) {
+			hold(number, "claim-unreadable", "github-round");
+			const last = history.known[`issue:${number}`];
+			if (last) associations[`issue:${number}`] = last;
 			continue;
 		}
-		hosts[name] = { developers };
+		if (!claim) continue;
+		if (delegatedNumbers.includes(number) && claim === facts.delegatedClaim)
+			continue;
+		if (
+			delegatedNumbers.includes(number) &&
+			!facts.delegatedClaim &&
+			claim.startsWith("kiro-") &&
+			!claimPeriod?.startsWith("handoff:")
+		) {
+			const matches = byIdentity.get(identityKey(claim));
+			const actor = matches?.length === 1 ? matches[0] : null;
+			if (
+				!actor ||
+				(actor.state !== "done" &&
+					!lanes.coordinatorSessions.has(actor.key) &&
+					!lanes.coordinatorWorkers.has(actor.key))
+			) {
+				hold(number, "delegation-unreadable", "github-round");
+				const last = history.known[`issue:${number}`];
+				if (last) associations[`issue:${number}`] = last;
+				continue;
+			}
+		}
+		resolve(`issue:${number}`, number, identityKey(claim), claimPeriod, claim);
 	}
+	for (const [id, pr] of Object.entries(observed)) {
+		if (!pr || pr.conflict || !positive(pr.issue)) {
+			if (refs[id]) hold(refs[id], "pr-unreadable", "github-round");
+			delete refs[id];
+			continue;
+		}
+		refs[id] = pr.issue;
+		if (pr.owner && issues[pr.issue])
+			resolve(`pr:${id}`, pr.issue, pr.owner, null, null);
+	}
+	// A closed PR can fall below the query watermark while its owner is
+	// still working. Preserve the association until an explicit end.
+	for (const [name, prior] of Object.entries(history.known)) {
+		if (
+			name.startsWith("pr:") &&
+			!observed[name.slice(3)] &&
+			issues[prior.issue]
+		)
+			resolve(name, prior.issue, prior.subject, null, null);
+	}
+	function workspaceIssue(name) {
+		const match = /^(dev|review)-(\d+)$/.exec(name);
+		return match && (match[1] === "dev" ? Number(match[2]) : refs[match[2]]);
+	}
+	for (const session of lanes.sessions) {
+		const issue = workspaceIssue(session.workspace);
+		if (!issue || session.state === "done") continue;
+		if (
+			session.ambiguous ||
+			session.bindingError ||
+			session.state === "unknown"
+		)
+			hold(
+				issue,
+				"session-unreadable",
+				session.bindingError || "lane",
+				session.orcaSessionId,
+			);
+		else block(issue);
+	}
+	for (const host of lanes.unreadableHosts) {
+		for (const name of lanes.workspaces[host]) {
+			const issue = workspaceIssue(name);
+			if (issue)
+				hold(
+					issue,
+					"agents-unreadable",
+					host === remote ? "remote-list" : "orca-list",
+				);
+		}
+	}
+	for (const entry of facts.held) {
+		const number = Number(
+			/^(?:sub_issues|issue|comments):(\d+)$/.exec(entry.item)?.[1],
+		);
+		if (
+			!positive(number) ||
+			(entry.item.startsWith("comments:") && issues[number])
+		)
+			continue;
+		if (units[number]?.map || entry.item.startsWith("sub_issues:"))
+			hold(number, entry.reason, "github-round");
+		for (const row of Object.values(issues)) {
+			const visited = new Set();
+			let parent = row.parent ?? history.parents[row.number];
+			while (parent && !visited.has(parent)) {
+				if (parent === number) hold(row.number, entry.reason, "github-round");
+				visited.add(parent);
+				parent = issues[parent]?.parent ?? history.parents[parent];
+			}
+		}
+	}
+	// A missing issue object must not erase a known identity. The first
+	// later complete claim revalidates its own period before using it.
+	for (const [name, prior] of Object.entries(history.known))
+		if (
+			!issues[prior.issue] &&
+			facts.held.some((h) => h.item === "issues" || h.issue === prior.issue)
+		)
+			associations[name] = prior;
+	for (const number of graph.cycles) hold(number, "conflict", "github-round");
 	return {
-		hosts,
-		workspaces,
-		chats,
-		owners: new Set(Object.values(workspaces).flat()),
+		...lanes,
+		running,
+		activeIssues,
+		activeMaps,
+		laneOwners,
+		laneHeld,
+		associations,
+		refs,
 	};
 }
 
@@ -1029,7 +1990,7 @@ function planRelease(row, prior, facts, previous, output, propose) {
 	const fresh =
 		prior?.state === "open" ||
 		(!prior && row.mergedAt >= previous?.closedSince);
-	if (!fresh && !prior?.waitTag && !prior?.queued) return;
+	if (!fresh && !prior?.waitTag && !prior?.queued && !prior?.handoff) return;
 	const refs = { issue: row.issue, pr: row.number, merge: row.merge };
 	const tags = facts.tags?.[row.merge] ?? [];
 	const [tag] = Array.isArray(tags) ? tags : [];
@@ -1113,20 +2074,28 @@ function planOpenPull(row, prior, owners, propose, events) {
 	propose(row, prior, event, { ...task, ...refs });
 }
 
-function decide(facts, previous, run) {
+function decide(facts, previous, bindings) {
 	const { round, readAt } = facts;
 	const held = [...facts.held];
 	const output = { round, readAt, events: [], sessions: [], held };
-	const { hosts, workspaces, owners, chats } = machines(
-		run,
-		held,
-		previous?.workspaces,
-	);
+	const { lanes } = facts;
+	const { workspaces, owners } = lanes;
+	const hosts = structuredClone(lanes.hosts);
+	const graph = unitGraph(facts.issues);
+	const blocked = (number) => {
+		const root = graph.rootOf(number);
+		return (
+			lanes.activeMaps.has(root) ||
+			lanes.activeIssues.has(number) ||
+			held.some((h) => h.issue === number)
+		);
+	};
 	// Carry forward only known observations when an item is unreadable.
 	const next = {
 		round,
 		readAt,
 		workspaces,
+		lanes: serializeLanes(lanes),
 		issues: { ...previous?.issues },
 		pulls: priorPulls(facts, previous),
 		deployments: { ...previous?.deployments },
@@ -1134,9 +2103,32 @@ function decide(facts, previous, run) {
 			? (previous?.closedSince ?? readAt)
 			: readAt,
 	};
+	if (
+		!held.some(
+			(entry) =>
+				entry.item === "issues" || entry.item.startsWith("sub_issues:"),
+		)
+	) {
+		for (const number of Object.keys(next.issues))
+			if (
+				!facts.issues[number] &&
+				!held.some((entry) => entry.issue === Number(number))
+			)
+				delete next.issues[number];
+	}
+	// Decide eligibility first. A rework request and new ready work share
+	// both the same unit ordering and the same limited development slots.
+	const proposals = [];
 	function propose(row, prior, event, task) {
+		if (previous) proposals.push({ row, prior, event, task });
+	}
+	function reserve({ row, prior, event, task }) {
+		if (task.issue && blocked(task.issue)) {
+			if (event) output.events.push(event);
+			if (event || prior?.handoff || prior?.queued) row.handoff = true;
+			return;
+		}
 		if (
-			!previous ||
 			!(event || prior?.queued || prior?.handoff) ||
 			output.sessions.some((s) => s.workspace === task.workspace) ||
 			owners.has(task.workspace)
@@ -1159,17 +2151,22 @@ function decide(facts, previous, run) {
 
 	planDeployments(facts, previous, next, propose);
 	const active = Object.values(facts.pulls).filter((p) => p.state === "open");
-	const bindings = reviewBindings(active, run, chats, owners, previous);
 	const pending = Object.values(next.pulls).filter(
 		(p) =>
 			p.state === "merged" &&
-			(p.waitTag || p.queued) &&
+			(p.waitTag || p.queued || p.handoff) &&
 			!facts.pulls[p.number] &&
 			!held.some((h) => h.item === `pr:${p.number}`) &&
 			facts.issues[p.issue],
 	);
-	for (const row of [...Object.values(facts.pulls), ...pending]) {
+	for (const row of [...Object.values(facts.pulls), ...pending].sort((a, b) => {
+		return compareIssueRows(a, b, facts.issues, facts.units, graph);
+	})) {
 		const prior = previous?.pulls[row.number];
+		if (
+			held.some((h) => h.issue === row.issue && h.item === `issue:${row.issue}`)
+		)
+			continue;
 		const binding = bindings.get(row.number);
 		// Record a chat first seen during BLOCK, but only GitHub decides rework.
 		const rework = row.changes?.length;
@@ -1205,15 +2202,22 @@ function decide(facts, previous, run) {
 		if (row.state === "open" && !row.draft)
 			planOpenPull(current, prior, owners, propose, output.events);
 	}
-	for (const row of Object.values(facts.issues)) {
+	for (const row of Object.values(facts.issues).sort((a, b) => {
+		return compareIssueRows(a, b, facts.issues, facts.units, graph);
+	})) {
 		if (held.some((h) => h.item === "pulls" || h.issue === row.number))
 			continue;
 		const prior = previous?.issues[row.number];
 		next.issues[row.number] = { ...row };
 		if (!row.ready || active.some((p) => p.issue === row.number)) continue;
-		const event = prior?.ready
-			? null
-			: { type: "issue-ready", issue: row.number };
+		if (blocked(row.number)) {
+			next.issues[row.number].laneBlocked = true;
+			continue;
+		}
+		const event =
+			prior?.ready && prior.state === "open" && !prior?.laneBlocked
+				? null
+				: { type: "issue-ready", issue: row.number };
 		propose(next.issues[row.number], prior, event, {
 			role: "dev",
 			agent: "codex",
@@ -1221,20 +2225,95 @@ function decide(facts, previous, run) {
 			issue: row.number,
 		});
 	}
+	proposals.sort((a, b) =>
+		compareIssueRows(a.task, b.task, facts.issues, facts.units, graph),
+	);
+	for (const proposal of proposals) reserve(proposal);
 	return { next, output };
 }
 
-export function coordinateCheck({ dir, now = Date.now(), run = execute } = {}) {
-	const facts = readGitHubRound({ dir, now, run });
-	return transaction(dir, (read, write) => {
-		const previous = read("snapshot");
-		const { round, readAt } = facts;
-		if (previous?.round >= round)
-			return { round, readAt, events: [], sessions: [], held: [] };
-		const { next, output } = decide(facts, previous, run);
-		write("snapshot", next);
-		return output;
-	});
+export function coordinateCheck({
+	dir,
+	now = Date.now(),
+	run = execute,
+	home = homedir(),
+} = {}) {
+	try {
+		const { round, readAt, machineKey, checkpoint, factsKey } = readGitHubRound(
+			{ dir, now, run, home },
+		);
+		const quiet = { round, readAt, events: [], sessions: [], held: [] };
+		function load(read) {
+			const previous = read("snapshot");
+			const current = inspect(read, now);
+			cache(
+				current?.row.machineKey === machineKey &&
+					current.row.checkpoint === checkpoint &&
+					current.row.readAt === readAt &&
+					fingerprint(current.row) === factsKey,
+			);
+			if (previous?.round >= round) return null;
+			return { previous, facts: verifiedFacts(current, previous, now) };
+		}
+		// A failed snapshot write must not issue a second review item lookup.
+		const decisions = transaction(dir, (read, write, mark) => {
+			const state = load(read);
+			if (!state) return null;
+			const { facts, previous } = state;
+			const active = Object.values(facts.pulls).filter(
+				(p) => p.state === "open" && !p.draft,
+			);
+			if (!active.length) return [];
+			const saved = read("review");
+			if (saved?.round === round) {
+				cache(
+					saved.checkpoint === checkpoint &&
+						saved.machineKey === machineKey &&
+						saved.key === fingerprint(saved.entries),
+				);
+				return saved.entries;
+			}
+			mark(round, "review");
+			const entries = clean([
+				...reviewBindings(
+					active,
+					run,
+					facts.lanes.chats,
+					facts.lanes.owners,
+					previous,
+				),
+			]);
+			write("review", {
+				round,
+				machineKey,
+				checkpoint,
+				entries,
+				key: fingerprint(entries),
+			});
+			return entries;
+		});
+		if (!decisions) return quiet;
+		return transaction(dir, (read, write) => {
+			const state = load(read);
+			if (!state) return quiet;
+			const { next, output } = decide(
+				state.facts,
+				state.previous,
+				new Map(decisions),
+			);
+			write("snapshot", next);
+			return output;
+		});
+	} catch (error) {
+		if (!["github-cache", "github"].includes(error?.message)) throw error;
+		return {
+			round: slot(now),
+			readAt: now,
+			events: [],
+			sessions: [],
+			held: [{ item: error.message, reason: "cache-unreadable" }],
+		};
+	}
 }
 
 if (import.meta.main) {

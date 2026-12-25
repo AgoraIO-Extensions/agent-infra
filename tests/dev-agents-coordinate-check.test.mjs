@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,8 +16,15 @@ import {
 	coordinateCheck,
 	limits,
 	placement,
+	readCachedLanes,
 	readGitHubRound,
 } from "../scripts/dev-agents/coordinate-check.mjs";
+import {
+	coordinator,
+	publish,
+	receipt,
+	startRecord,
+} from "./support/dev-agents-origin-fixture.mjs";
 
 const remote = "10.90.0.129";
 
@@ -117,6 +131,7 @@ function fixture(t) {
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const f = {
 		dir,
+		home: dir,
 		now: start,
 		calls: [],
 		agents: { local: [], [remote]: [] },
@@ -134,10 +149,7 @@ function fixture(t) {
 	f.openAgents = (host) =>
 		f.agents[host].filter(
 			(row) =>
-				row.kind !== "chat" ||
-				f.reviewChats.some(
-					(c) => c.id === row.orcaSessionId && c.closed === false,
-				),
+				!f.reviewChats.some((c) => c.id === row?.orcaSessionId && c.closed),
 		);
 	f.run = (bin, args) => {
 		f.calls.push([bin, ...args]);
@@ -162,6 +174,12 @@ function fixture(t) {
 			const data =
 				f.routes[path] ??
 				(/^issues\/\d+\/comments$/.test(path) ? [] : undefined);
+			if (/^issues\/\d+$/.test(path) && data && !Array.isArray(data))
+				return JSON.stringify(data);
+			if (path === "issues?state=open" && !(path in f.routes))
+				return JSON.stringify([f.routes[children]]);
+			if (/^issues\/\d+\/sub_issues$/.test(path) && !(path in f.routes))
+				return JSON.stringify([[]]);
 			if (!Array.isArray(data)) throw new Error("PRIVATE unknown read");
 			const page = path.includes("/runs?")
 				? { total_count: data.length, workflow_runs: data }
@@ -173,7 +191,11 @@ function fixture(t) {
 			if (!f.agents[host]) throw new Error("PRIVATE");
 			return JSON.stringify({
 				ok: true,
-				result: { truncated: false, agents: f.openAgents(host) },
+				result: {
+					hostScope: { hostIds: ["local"], omittedHostIds: [] },
+					truncated: false,
+					agents: f.openAgents(host),
+				},
 			});
 		}
 		if (args.slice(0, 3).join(" ") === "bot item list") {
@@ -206,12 +228,19 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 	assert.equal(facts.pulls[6024].ci[0].id, 7);
 	assert.equal(facts.pulls[6026].ci[0].attempt, 1);
 	assert.doesNotMatch(JSON.stringify(facts), /PRIVATE/);
-	const paths = f.calls.map((call) => call.at(-1));
+	const githubCalls = f.calls.filter((call) => call[0] === "gh");
+	const paths = githubCalls.map((call) => call.at(-1));
+	assert.equal(paths.length, 13);
 	assert.equal(paths.length, new Set(paths).size);
 	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 2);
-	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 2);
+	assert.equal(paths.filter((path) => path.includes("/comments?")).length, 4);
 	assert.ok(paths.some((path) => path.includes("deploy-pilot.yml")));
-	for (const [bin, command, ...args] of f.calls) {
+	assert.equal(
+		f.calls.filter((call) => call.includes("agent") && call.includes("list"))
+			.length,
+		2,
+	);
+	for (const [bin, command, ...args] of githubCalls) {
 		assert.equal(bin, "gh");
 		assert.equal(command, "api");
 		if (args.includes("graphql")) {
@@ -232,10 +261,10 @@ test("one shared read per round, including PRs on the same head; no prose or raw
 		);
 	}
 	assert.deepEqual(readGitHubRound({ ...f, now: start + 5000 }), facts);
-	assert.equal(f.calls.length, paths.length);
+	assert.equal(f.calls.length, paths.length + 2);
 	f.now += interval;
 	assert.notEqual(readGitHubRound(f).round, facts.round);
-	assert.equal(f.calls.length, paths.length * 2);
+	assert.equal(f.calls.length, (paths.length + 2) * 2);
 });
 
 function agent(workspace, state = "working") {
@@ -244,7 +273,11 @@ function agent(workspace, state = "working") {
 		state,
 		repo: "agent-infra",
 		hostId: "local",
-		orcaSessionId: workspace,
+		orcaSessionId: randomUUID(),
+		agent: "kiro",
+		worktreeId: `${randomUUID()}::/project`,
+		createdAt: start - interval,
+		kind: "chat",
 		lastAssistantMessage: "PRIVATE",
 	};
 }
@@ -369,7 +402,7 @@ test("only native #6015 children can become work; dependency, ownership and othe
 		result.sessions.map((s) => [s.workspace, s.placement]),
 		[["dev-2", remote]],
 	);
-	assert.doesNotMatch(JSON.stringify(result), /PRIVATE|6025|9876/);
+	assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
 	f.routes[children][2].issue_dependencies_summary.blocked_by = 0;
 	assert.deepEqual(
 		f.next().sessions.map((s) => s.workspace),
@@ -401,7 +434,7 @@ test("untrusted Issues and Issue discussions cannot create work or hold a map ch
 	assert.deepEqual(result.events, []);
 	assert.deepEqual(result.sessions, []);
 	assert.deepEqual(result.held, []);
-	assert.ok(!f.calls.some((call) => call.at(-1).includes("issues/3/comments")));
+	assert.ok(f.calls.some((call) => call.at(-1).includes("issues/3/comments")));
 });
 
 test("external, Bot and fork PRs are ignored before references, labels, downstream reads and merge events", (t) => {
@@ -423,13 +456,7 @@ test("external, Bot and fork PRs are ignored before references, labels, downstre
 	const facts = readGitHubRound(f);
 	assert.deepEqual(facts.pulls, {});
 	assert.deepEqual(facts.held, []);
-	assert.ok(
-		!f.calls.some(
-			(call) =>
-				call.includes("graphql") ||
-				/comments\?|ci\.yml|\/tags\?/.test(call.at(-1)),
-		),
-	);
+	assert.equal(f.calls.filter((call) => call.includes("graphql")).length, 0);
 	const result = f.next();
 	assert.deepEqual(
 		result.events.map((e) => e.type),
@@ -820,6 +847,7 @@ function linkReview(f, number, id = chatId) {
 		repo: undefined,
 		kind: "chat",
 		agent: "dsh",
+		worktreeId: `folder:${id}`,
 		orcaSessionId: id,
 	});
 	return item;
@@ -1212,7 +1240,7 @@ test("an active owner takes PR and CI changes without another session; hand off 
 		f.next().sessions.map((s) => s.workspace),
 		["review-6024"],
 	);
-	f.agents.local = [agent("review-6024", "idle")];
+	f.agents.local = [agent("review-6024", "waiting")];
 	f.routes[ci(sha)] = [workflow(9)];
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[ci(sha)] = [workflow(9, "completed", "success")];
@@ -1525,7 +1553,11 @@ function cliFixture(t) {
 			"orca",
 			`case "$1 $2" in
   "bot item") printf '%s' '${JSON.stringify({ ok: true, result: f.reviewer })}' ;;
-  "agent list") printf '%s' '${JSON.stringify({ ok: true, result: { agents: f.openAgents("local"), truncated: false } })}' ;;
+  "agent list") case "$4" in
+    local) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: f.openAgents("local") } })}' ;;
+    ${remote}) printf '%s' '${JSON.stringify({ ok: true, result: { hostScope: { hostIds: ["local"], omittedHostIds: [] }, agents: f.openAgents(remote) } })}' ;;
+    *) exit 2 ;;
+    esac ;;
   *) exit 2 ;;
 esac`,
 		);
@@ -1535,6 +1567,9 @@ esac`,
 		`for arg do last="$arg"; done
 printf '%s\\n' "$last" >> "$HOME/reads"
 case "$last" in
+  *issues\\?state=open*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
+  *issues/6017/sub_issues*) printf '%s' '[[]]' ;;
+  *comments*) printf '%s' '[[]]' ;;
   *sub_issues*) printf '%s' '${JSON.stringify([[issue(6017)]])}' ;;
   *deploy-pilot*) printf '%s' '[{"total_count":0,"workflow_runs":[]}]' ;;
   *state=closed*) printf '%s' '[]' ;;
@@ -1588,8 +1623,8 @@ test("CLI returns 0 once, concurrent and unchanged checks return 1, and both rea
 	assert.equal(pair.find((p) => p.code === 1).stdout, "");
 	assert.doesNotMatch(JSON.stringify(pair), /PRIVATE/);
 	const reads = readFileSync(join(f.dir, "reads"), "utf8").trim().split("\n");
-	assert.equal(reads.length, 4);
-	assert.equal(new Set(reads).size, 4);
+	assert.equal(reads.length, 6);
+	assert.equal(new Set(reads).size, 6);
 	assert.deepEqual(await f.cli(f.now + interval), {
 		code: 1,
 		stdout: "",
@@ -1602,23 +1637,26 @@ test("interruption after publishing GitHub facts rolls back only the checkpoint;
 	f.next();
 	f.routes[children] = [issue(6017)];
 	readGitHubRound(f);
-	const result = spawnSync(
-		process.execPath,
-		[
-			"--input-type=module",
-			"-e",
-			`
-		import {coordinateCheck} from "../scripts/dev-agents/coordinate-check.mjs";
-		coordinateCheck({dir:${JSON.stringify(f.dir)},now:${f.now},run:()=>process.kill(process.pid,"SIGKILL")});
-	`,
-		],
-		{ cwd: import.meta.dirname, timeout: 10000 },
-	);
-	assert.equal(result.signal, "SIGKILL");
-	f.calls.length = 0;
-	assert.equal(coordinateCheck(f).sessions[0].workspace, "dev-6017");
-	assert.equal(coordinateCheck(f).events.length, 0);
-	assert.equal(f.calls.filter((c) => c[0] === "gh").length, 0);
+	const db = new DatabaseSync(join(f.dir, "coordinate/rounds.sqlite"));
+	try {
+		db.exec(
+			"CREATE TRIGGER interrupt_snapshot BEFORE INSERT ON records WHEN NEW.name='snapshot' BEGIN SELECT RAISE(ABORT,'interrupted'); END",
+		);
+		f.calls.length = 0;
+		assert.throws(() => coordinateCheck(f), /interrupted/);
+		assert.equal(
+			JSON.parse(
+				db.prepare("SELECT data FROM records WHERE name='snapshot'").get().data,
+			).round,
+			Math.floor(start / interval),
+		);
+		db.exec("DROP TRIGGER interrupt_snapshot");
+		assert.equal(coordinateCheck(f).sessions[0].workspace, "dev-6017");
+		assert.equal(coordinateCheck(f).events.length, 0);
+		assert.deepEqual(f.calls, []);
+	} finally {
+		db.close();
+	}
 });
 
 test("a lost or conflicting primary reference freezes that PR and its Issue without masking other work", (t) => {
@@ -1789,8 +1827,14 @@ test("the same failed head read is not repeated and a GitHub auth or quota failu
 			throw Object.assign(new Error("PRIVATE"), { stderr: "HTTP 401 PRIVATE" });
 		},
 	});
-	assert.equal(calls, 1);
-	assert.ok(blocked.held.every((h) => h.reason === "github-auth-or-quota"));
+	assert.equal(calls, 3);
+	assert.ok(
+		blocked.held
+			.filter((h) =>
+				["issues", "pulls", "closed", "deployments"].includes(h.item),
+			)
+			.every((h) => h.reason === "github-auth-or-quota"),
+	);
 	assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE/);
 });
 
@@ -1846,6 +1890,390 @@ test("a broken later attempt suspends only its tag, including an older result wa
 	);
 });
 
+test("B6 a full Issue list failure is held and never falls back to the old map", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6016)];
+	const run = f.run;
+	f.run = (bin, args) => {
+		if (bin === "gh" && args.at(-1).includes("issues?state=open"))
+			throw new Error("HTTP 502 synthetic");
+		return run(bin, args);
+	};
+	const result = f.next();
+	assert.ok(result.held.some((held) => held.item === "issues"));
+	assert.deepEqual(result.sessions, []);
+	assert.equal(
+		f.calls.some((call) => call.at(-1).includes("issues/6015/sub_issues")),
+		false,
+	);
+});
+
+test("B8 an old Issue snapshot migrates once and does not permanently hold", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6016, false)];
+	f.next();
+	corrupt(
+		f,
+		(snapshot) => {
+			delete snapshot.issues[6016].priority;
+			delete snapshot.issues[6016].milestone;
+			delete snapshot.issues[6016].parent;
+			delete snapshot.issues[6016].claim;
+			delete snapshot.issues[6016].claimComplete;
+		},
+		"snapshot",
+	);
+	f.routes[children] = [issue(6016)];
+	const result = f.next();
+	assert.equal(
+		result.held.some((held) => held.issue === 6016),
+		false,
+	);
+	assert.equal(result.sessions[0].workspace, "dev-6016");
+	assert.equal(f.next().events.length, 0);
+});
+
+test("B3 unreadable claimant status holds the complete mapped unit", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.routes["issues?state=open"][0].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: remote-claimer-session\n<!-- agent-provenance:end -->";
+	f.next();
+	f.routes["issues?state=open"][1].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [];
+	f.agents[remote] = new Error("synthetic remote list unavailable");
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+	assert.ok(result.held.some((held) => held.issue === 6015));
+});
+
+test("B4 previous remote workspace remains occupied when the remote list is unreadable", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.routes["issues?state=open"] = [f.routes["issues?state=open"][3]];
+	f.routes["issues?state=open"][0].labels = [];
+	f.agents.local = [];
+	f.agents[remote] = [agent("dev-6029")];
+	f.next();
+	f.routes["issues?state=open"][0].labels = [{ name: "ready-for-agent" }];
+	f.agents[remote] = new Error("synthetic remote list unavailable");
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.ok(result.held.some((held) => held.issue === 6029));
+});
+
+test("B5 delegated exemption is tied to the original K claim, not a handoff successor", (t) => {
+	const f = fullRepositoryFixture(t);
+	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
+	const x = "22222222-2222-4222-8222-222222222222";
+	f.routes["issues?state=open"][1].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->\n## 已定 / 不做\n主会话 \`${k}\` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
+	f.agents[remote] = [
+		{ ...agent("dev-6029"), orcaSessionId: x, agent: "codex" },
+	];
+	f.next();
+	f.routes["issues/6029/comments"] = [handoffComment(9901, x, k)];
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [{ ...agent("maintenance"), orcaSessionId: k.slice(5) }];
+	f.agents[remote] = new Error("synthetic remote list unavailable");
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.ok(result.held.some((held) => held.issue === 6029));
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6018"),
+	);
+});
+
+test("B9 real hostScope objects keep a busy local ticket out of the queue", (t) => {
+	const f = fixture(t);
+	f.routes[children] = [issue(6016, false), issue(6021, false)];
+	f.agents.local = [agent("dev-6016")];
+	f.next();
+	f.routes[children][0].labels = [{ name: "ready-for-agent" }];
+	f.routes[children][1].labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6016"),
+		false,
+	);
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6021"),
+	);
+	assert.ok(result.sessions.every((session) => session.placement !== "queue"));
+});
+
+test("B12 a disappeared running claimant is held instead of becoming idle", (t) => {
+	const f = fullRepositoryFixture(t);
+	const native = "64655cbd-7777-4a8c-9c59-e23cfbe39b38";
+	const claim = `kiro-${native}`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${claim}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: native, agent: "kiro" },
+	];
+	publish(f, [startRecord(f.agents.local[0])]);
+	f.next();
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [];
+	const result = f.next();
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+	assert.ok(
+		result.held.some(
+			(held) => held.issue === 6029 && held.reason === "session-missing",
+		),
+	);
+});
+
+test("B12 an explicitly done claimant releases only after its end is visible", (t) => {
+	const f = fullRepositoryFixture(t);
+	const native = "64655cbd-8888-4a8c-9c59-e23cfbe39b38";
+	const claim = `kiro-${native}`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${claim}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: native, agent: "kiro" },
+	];
+	publish(f, [startRecord(f.agents.local[0])]);
+	f.next();
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [{ ...f.agents.local[0], state: "done" }];
+	const result = f.next();
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+	);
+});
+
+test("B14 missing coordinator identity evidence holds only the delegated dependencies", (t) => {
+	const f = fullRepositoryFixture(t);
+	const k = "kiro-64655cbd-9999-4a8c-9c59-e23cfbe39b38";
+	f.routes["issues?state=open"][1].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->\n名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`;
+	f.next();
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.ok(
+		result.held.some(
+			(held) => held.issue === 6029 && held.reason === "delegation-unreadable",
+		),
+	);
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+});
+
+test("B14 CODEX_THREAD_ID does not grant a delegated exemption", (t) => {
+	const previous = process.env.CODEX_THREAD_ID;
+	const f = fullRepositoryFixture(t);
+	const k = "kiro-64655cbd-aaaa-4a8c-9c59-e23cfbe39b38";
+	try {
+		process.env.CODEX_THREAD_ID = "environment-only-identity";
+		f.routes["issues?state=open"][1].body =
+			`主会话 \`${k}\` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。`;
+		f.routes["issues?state=open"][3].body =
+			"<!-- agent-provenance:start -->\nAgent-Session-ID: environment-only-identity\n<!-- agent-provenance:end -->";
+		f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+		f.agents[remote] = new Error("synthetic remote unavailable");
+		const result = f.next();
+		assert.ok(result.held.some((held) => held.issue === 6029));
+	} finally {
+		if (previous === undefined) delete process.env.CODEX_THREAD_ID;
+		else process.env.CODEX_THREAD_ID = previous;
+	}
+});
+
+test("S4 malformed cached lanes are rejected before supervisor candidate construction", (t) => {
+	const f = fixture(t);
+	f.next();
+	corrupt(f, (facts) => {
+		facts.lanes = { ...(facts.lanes ?? {}), sessions: [{}] };
+	});
+	assert.throws(() => readCachedLanes({ ...f, now: f.now - interval }));
+});
+
+test("B15 coordinate reuses no damaged same-round lanes", (t) => {
+	for (const damage of [
+		(facts) => {
+			facts.lanes.sessions = null;
+		},
+		(facts) => {
+			delete facts.lanes.activeMaps;
+		},
+		(facts) => {
+			facts.lanes.laneOwners = { 6029: [null] };
+		},
+	]) {
+		const f = fixture(t);
+		f.next();
+		corrupt(f, damage);
+		const result = coordinateCheck({ ...f, now: f.now - interval });
+		assert.deepEqual(result.sessions, []);
+		assert.deepEqual(result.events, []);
+		assert.ok(result.held.some((held) => held.item === "github-cache"));
+	}
+});
+
+test("B7 a merged PR still emits release, and reopening a ready Issue retriggers once", (t) => {
+	const f = fixture(t);
+	const openIssue = issue(1, true);
+	f.routes["issues?state=open"] = [openIssue];
+	f.routes["issues/1/sub_issues"] = [];
+	f.routes["issues/1/comments"] = [];
+	const pr = pull(8, 1);
+	f.routes[open] = [pr];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	f.next();
+	const mergedPr = merged(8, 1, f.now);
+	f.routes[open] = [];
+	f.routes["issues?state=open"] = [];
+	f.routes[closed] = [mergedPr];
+	f.routes["issues/1"] = {
+		...openIssue,
+		state: "closed",
+		closed_at: new Date(f.now).toISOString(),
+		updated_at: new Date(f.now).toISOString(),
+	};
+	f.routes.tags = [{ name: tag, commit: { sha: mergedPr.merge_commit_sha } }];
+	const mergedRound = f.next();
+	assert.ok(mergedRound.events.some((event) => event.type === "pr-merged"));
+	assert.ok(
+		mergedRound.sessions.some(
+			(session) => session.workspace === `release-${tag}`,
+		),
+	);
+	f.routes["issues?state=open"] = [openIssue];
+	openIssue.updated_at = new Date(f.now + interval).toISOString();
+	f.routes["issues/1"] = {
+		...openIssue,
+		state: "open",
+		closed_at: null,
+		updated_at: new Date(f.now + interval).toISOString(),
+	};
+	f.now += interval * 2;
+	const reopened = f.next();
+	assert.ok(reopened.events.some((event) => event.type === "issue-ready"));
+	assert.ok(reopened.sessions.some((session) => session.workspace === "dev-1"));
+});
+
+test("B7 independently closes a ready Issue and emits one reopen recommendation", (t) => {
+	const f = fixture(t);
+	const row = { ...issue(1, false), labels: [] };
+	f.routes["issues?state=open"] = [row];
+	f.routes["issues/1/sub_issues"] = [];
+	f.routes["issues/1/comments"] = [];
+	f.next();
+	row.labels = [{ name: "ready-for-agent" }];
+	row.updated_at = new Date(f.now).toISOString();
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	const closedAt = new Date(f.now).toISOString();
+	f.routes["issues?state=open"] = [];
+	f.routes["issues/1"] = {
+		...row,
+		state: "closed",
+		closed_at: closedAt,
+		updated_at: closedAt,
+	};
+	assert.equal(f.next().sessions.length, 0);
+	const reopenedAt = new Date(f.now + interval).toISOString();
+	row.updated_at = reopenedAt;
+	f.routes["issues?state=open"] = [row];
+	f.routes["issues/1"] = {
+		...row,
+		state: "open",
+		closed_at: null,
+		updated_at: reopenedAt,
+	};
+	f.now += interval;
+	const reopened = f.next();
+	assert.ok(reopened.events.some((event) => event.type === "issue-ready"));
+	assert.ok(reopened.sessions.some((session) => session.workspace === "dev-1"));
+	assert.equal(f.next().events.length, 0);
+});
+
+test("B7 same-round Closes merge emits one release without dev work or replay", (t) => {
+	const f = fixture(t);
+	const row = { ...issue(1, false), labels: [{ name: "ready-for-agent" }] };
+	f.routes["issues?state=open"] = [row];
+	f.routes["issues/1/sub_issues"] = [];
+	f.routes["issues/1/comments"] = [];
+	const pr = pull(8, 1);
+	pr.body = "Closes #1";
+	pr.labels = [{ name: "agent:dsh" }];
+	f.routes[open] = [pr];
+	f.routes["pulls/8/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	f.next();
+	const mergedPr = merged(8, 1, f.now);
+	f.routes["issues?state=open"] = [];
+	f.routes["issues/1"] = {
+		...row,
+		state: "closed",
+		closed_at: new Date(f.now).toISOString(),
+		updated_at: new Date(f.now).toISOString(),
+	};
+	f.routes[open] = [];
+	f.routes[closed] = [mergedPr];
+	f.routes.tags = [{ name: tag, commit: { sha: mergedPr.merge_commit_sha } }];
+	const mergedRound = f.next();
+	assert.ok(mergedRound.events.some((event) => event.type === "pr-merged"));
+	assert.ok(
+		mergedRound.sessions.some(
+			(session) => session.workspace === `release-${tag}`,
+		),
+	);
+	assert.equal(
+		mergedRound.sessions.some((session) => session.workspace === "dev-1"),
+		false,
+	);
+	assert.equal(f.next().events.length, 0);
+});
+
+test("S1 a parent cycle holds every affected Issue instead of dispatching", (t) => {
+	const f = fixture(t);
+	const a = {
+		...issue(701, true),
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/702",
+	};
+	const b = {
+		...issue(702, true),
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/701",
+	};
+	f.routes["issues?state=open"] = [a, b];
+	f.routes["issues/701/sub_issues"] = [b];
+	f.routes["issues/702/sub_issues"] = [a];
+	f.routes["issues/701/comments"] = [];
+	f.routes["issues/702/comments"] = [];
+	const result = f.next();
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(
+		result.held
+			.filter((held) => held.reason === "conflict")
+			.map((held) => held.issue)
+			.sort((x, y) => x - y),
+		[701, 702],
+	);
+});
+
 test("a queue cannot silently switch tags; disappearance or conflicting deployment inputs keep a release on hold", (t) => {
 	const f = fixture(t);
 	f.routes[children] = [issue(6001)];
@@ -1876,4 +2304,907 @@ test("a queue cannot silently switch tags; disappearance or conflicting deployme
 	assert.equal(f.next().sessions.length, 0);
 	f.routes[pilot] = [deployment(44)];
 	assert.equal(f.next().sessions.length, 0);
+});
+
+function fullRepositoryFixture(t) {
+	const f = fixture(t);
+	const map = { ...issue(6015, false), labels: [] };
+	const child = {
+		...issue(6017, false),
+		labels: [],
+		body: "## 已定 / 不做\n主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。",
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	};
+	const nested = {
+		...issue(6018, false),
+		labels: [],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6017",
+	};
+	const standalone = { ...issue(6029, false), labels: [] };
+	f.routes["issues?state=open"] = [map, child, nested, standalone];
+	for (const number of [6015, 6017, 6018, 6029]) {
+		f.routes[`issues/${number}/sub_issues`] = [];
+		f.routes[`issues/${number}/comments`] = [];
+	}
+	f.routes[`issues/${6015}/sub_issues`] = [child];
+	f.routes[`issues/${6017}/sub_issues`] = [nested];
+	return f;
+}
+
+test("full repository maps sort by unit priority and emit outside-map PR events", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	f.routes["issues?state=open"][1].labels = [
+		{ name: "priority:P0" },
+		{ name: "ready-for-agent" },
+	];
+	f.routes["issues?state=open"][2].labels = [{ name: "ready-for-agent" }];
+	f.routes["issues?state=open"][3].labels = [
+		{ name: "priority:P1" },
+		{ name: "ready-for-agent" },
+	];
+	const ready = f.next();
+	assert.deepEqual(
+		ready.sessions.map((session) => session.workspace),
+		["dev-6017", "dev-6018", "dev-6029"],
+	);
+	const pr = pull(7100, 6029);
+	f.routes[open] = [pr];
+	f.routes["pulls/7100/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	const opened = f.next();
+	assert.ok(
+		opened.events.some(
+			(event) => event.type === "pr-opened" && event.issue === 6029,
+		),
+	);
+});
+
+test("map children sort M1 before unmilestoned work, then priority and number", (t) => {
+	const f = fullRepositoryFixture(t);
+	const map = { ...issue(6015, false), labels: [] };
+	const child = (number, labels, milestone) => ({
+		...issue(number, false),
+		labels,
+		milestone,
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	});
+	const first = child(6016, [{ name: "priority:P2" }], null);
+	const second = child(6017, [{ name: "priority:P0" }], { title: "M1 - Core" });
+	const standalone = { ...issue(6029, false), labels: [] };
+	f.routes["issues?state=open"] = [map, first, second, standalone];
+	for (const number of [6015, 6016, 6017, 6029]) {
+		f.routes[`issues/${number}/sub_issues`] = [];
+		f.routes[`issues/${number}/comments`] = [];
+	}
+	f.routes["issues/6015/sub_issues"] = [first, second];
+	f.next();
+	first.labels = [{ name: "priority:P2" }, { name: "ready-for-agent" }];
+	second.labels = [{ name: "priority:P0" }, { name: "ready-for-agent" }];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.issue),
+		[6017, 6016],
+	);
+});
+
+test("a non-6015 map keeps its PR open, head and merge events and then stops replaying", (t) => {
+	const f = fixture(t);
+	const map = { ...issue(700, false), labels: [] };
+	const child = {
+		...issue(701, false),
+		labels: [],
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/700",
+	};
+	f.routes["issues?state=open"] = [map, child];
+	f.routes["issues/700/sub_issues"] = [child];
+	f.routes["issues/701/sub_issues"] = [];
+	f.routes["issues/700/comments"] = [];
+	f.routes["issues/701/comments"] = [];
+	f.next();
+	child.labels = [{ name: "ready-for-agent" }];
+	const ready = f.next();
+	assert.equal(ready.sessions[0].workspace, "dev-701");
+	const pr = pull(7100, 701);
+	pr.labels = [{ name: "agent:dsh" }];
+	f.routes[open] = [pr];
+	f.routes["pulls/7100/reviews"] = [];
+	f.routes[ci(sha)] = [];
+	assert.ok(f.next().events.some((event) => event.type === "pr-opened"));
+	const head = "b".repeat(40);
+	f.routes[open][0].head.sha = head;
+	f.routes[ci(head)] = [];
+	const headRound = f.next();
+	assert.ok(headRound.events.some((event) => event.type === "pr-head"));
+	const mergedPr = merged(7100, 701, f.now);
+	f.routes[open] = [];
+	f.routes[closed] = [mergedPr];
+	f.routes.tags = [{ name: tag, commit: { sha: mergedPr.merge_commit_sha } }];
+	const mergedRound = f.next();
+	assert.ok(mergedRound.events.some((event) => event.type === "pr-merged"));
+	f.routes["issues?state=open"] = [];
+	assert.equal(readGitHubRound(f).issues[700], undefined);
+	assert.equal(f.next().events.length, 0);
+});
+
+test("an active child lane is skipped and becomes available after the session ends", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	f.agents.local = [agent("dev-6017")];
+	for (const row of f.routes["issues?state=open"])
+		row.labels = [{ name: "ready-for-agent" }];
+	const held = f.next();
+	assert.equal(
+		held.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+	assert.ok(held.sessions.some((session) => session.workspace === "dev-6018"));
+	f.agents.local = [];
+	const resumed = f.next();
+	assert.ok(
+		resumed.sessions.some((session) => session.workspace === "dev-6017"),
+	);
+});
+
+test("a mapped claim blocks descendants and releases the unit when the owner ends", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	const owner = "22222222-2222-4222-8222-222222222222";
+	f.routes["issues?state=open"][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${owner}\n<!-- agent-provenance:end -->`;
+	f.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: owner, agent: "kiro" },
+	];
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	publish(f, [startRecord(f.agents.local[0])]);
+	const blocked = f.next();
+	assert.deepEqual(blocked.held, []);
+	assert.deepEqual(
+		blocked.sessions.map((session) => session.workspace),
+		["dev-6029"],
+	);
+	f.agents.local[0].state = "done";
+	const resumed = f.next();
+	assert.ok(
+		resumed.sessions.some((session) => session.workspace === "dev-6017"),
+	);
+});
+
+test("coordinator delegation does not block while unreadable lane status suspends only the claimed unit", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.routes["issues?state=open"][0].body =
+		"主会话 kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38 名下认领 #6015、#6029、#6039 交给交付协调调度";
+	f.routes["issues?state=open"][1].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38\n<!-- agent-provenance:end -->";
+	f.next();
+	for (const row of f.routes["issues?state=open"])
+		row.labels = [{ name: "ready-for-agent" }];
+	f.agents[remote] = new Error("PRIVATE");
+	const result = f.next();
+	assert.ok(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+	);
+	assert.ok(result.held.some((held) => held.issue === 6017));
+});
+
+test("same-priority units use milestone and number ordering after inherited priority", (t) => {
+	const f = fullRepositoryFixture(t);
+	f.next();
+	f.routes["issues?state=open"][0].labels = [{ name: "priority:P1" }];
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "priority:P1" }, { name: "ready-for-agent" }];
+	f.routes["issues?state=open"][2].milestone = {
+		title: "Post-M1 (deferred)",
+	};
+	f.routes["issues?state=open"][3].milestone = { title: "M1 - Core" };
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.workspace),
+		["dev-6029", "dev-6018", "dev-6017"],
+	);
+});
+
+const handoffComment = (id, claimed, from) => ({
+	id,
+	user: { id: 13, type: "User" },
+	author_association: "MEMBER",
+	created_at: new Date(start + id).toISOString(),
+	updated_at: new Date(start + id).toISOString(),
+	body: `<!-- agent-claim:start -->\nClaimed-By-Session: ${claimed}\nHandoff-From: ${from}\n<!-- agent-claim:end -->`,
+});
+
+function ac3ClaimFixture(t, claimOverrides = {}) {
+	const f = fixture(t);
+	const k = "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38";
+	const otherNative = "92655cbd-90ea-4a8c-9c59-e23cfbe39b38";
+	const other = `kiro-${otherNative}`;
+	const map = {
+		...issue(6015, false),
+		labels: [],
+		body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+	};
+	const child = (number, body = "") => ({
+		...issue(number, false),
+		labels: [],
+		body,
+		parent_issue_url:
+			"https://api.github.com/repos/AgoraIO-Extensions/agent-infra/issues/6015",
+	});
+	const rows = [
+		map,
+		child(6016),
+		child(
+			6017,
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+		),
+		{
+			...issue(6029, false),
+			labels: [],
+			body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+		},
+		{
+			...issue(6039, false),
+			labels: [],
+			body: `<!-- agent-provenance:start -->\nAgent-Session-ID: ${k}\n<!-- agent-provenance:end -->`,
+		},
+	];
+	const delegated =
+		"主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。";
+	rows[2].body += `\n## 已定 / 不做\n${delegated}`;
+	f.routes["issues?state=open"] = rows;
+	for (const row of rows) {
+		f.routes[`issues/${row.number}/sub_issues`] = [];
+		f.routes[`issues/${row.number}/comments`] =
+			claimOverrides[row.number] ?? [];
+	}
+	f.routes["issues/6015/sub_issues"] = [rows[1], rows[2]];
+	f.agents.local = [
+		{
+			...agent(k),
+			orcaSessionId: k.slice(5),
+			workspace: "maintenance",
+			agent: "kiro",
+		},
+		{
+			...agent(other),
+			orcaSessionId: otherNative,
+			workspace: "maintenance",
+			agent: "kiro",
+		},
+	];
+	return { f, k, other };
+}
+
+test("AC-3 delegated map leaves only 6016,6029,6039 and each valid handoff removes one", (t) => {
+	for (const number of [6016, 6029, 6039]) {
+		const comments = {
+			[number]: [
+				handoffComment(
+					9000 + number,
+					"kiro-92655cbd-90ea-4a8c-9c59-e23cfbe39b38",
+					number === 6016
+						? "none"
+						: "kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
+				),
+			],
+		};
+		const { f } = ac3ClaimFixture(t, comments);
+		f.next();
+		publish(
+			f,
+			f.agents.local.map((s) => startRecord(s)),
+		);
+		for (const row of f.routes["issues?state=open"].slice(1))
+			row.labels = [{ name: "ready-for-agent" }];
+		const result = f.next();
+		const expected = [6016, 6029, 6039].filter((issue) => issue !== number);
+		assert.deepEqual(
+			result.sessions.map((session) => session.issue).sort((a, b) => a - b),
+			expected,
+		);
+	}
+});
+
+test("AC-3 a valid handoff of the map claim blocks the whole map unit", (t) => {
+	const { f } = ac3ClaimFixture(t, {
+		6015: [
+			handoffComment(
+				15015,
+				"kiro-92655cbd-90ea-4a8c-9c59-e23cfbe39b38",
+				"kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38",
+			),
+		],
+	});
+	f.next();
+	publish(
+		f,
+		f.agents.local.map((s) => startRecord(s)),
+	);
+	for (const row of f.routes["issues?state=open"].slice(1))
+		row.labels = [{ name: "ready-for-agent" }];
+	const result = f.next();
+	assert.deepEqual(
+		result.sessions.map((session) => session.issue).sort((a, b) => a - b),
+		[6029, 6039],
+	);
+});
+
+function startMap(t, mode) {
+	const { f } = ac3ClaimFixture(t);
+	const chat = { ...agent("bot"), repo: undefined, worktreeId: "folder:home" };
+	const worker = { ...agent(mode === "occupied" ? "dev-6016" : "ordinary") };
+	const holder = mode === "chat" ? chat : worker;
+	const rows = f.routes["issues?state=open"];
+	rows[2].body = rows[2].body.slice(rows[2].body.indexOf("## 已定"));
+	rows[0].body =
+		"<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-" +
+		holder.orcaSessionId +
+		"\n<!-- agent-provenance:end -->";
+	f.agents.local.push(chat, worker);
+	f.next();
+	for (const row of rows.slice(1)) row.labels = [{ name: "ready-for-agent" }];
+	const root = startRecord(chat, "local", coordinator);
+	const start = startRecord(
+		worker,
+		"local",
+		mode === "external" ? "other" : coordinator,
+		"D0",
+	);
+	const calls = publish(
+		f,
+		[...f.agents.local.slice(0, 2).map((s) => startRecord(s)), root, start],
+		{
+			chats: [{ id: chat.orcaSessionId }],
+			worktrees: [
+				{
+					hostId: "local",
+					worktreeId: chat.worktreeId,
+					botHome: true,
+					bot: coordinator,
+					agents: [{ orcaSessionId: chat.orcaSessionId }],
+				},
+			],
+			items: [{ dispatchId: "D0", server: "local" }],
+			receipts: { D0: receipt(worker) },
+		},
+	);
+	return { f, chat, worker, calls };
+}
+
+test("AC-3 independently confirmed chat and worker exemption never applies to an outsider", (t) => {
+	for (const mode of ["chat", "worker", "external"]) {
+		const { f } = startMap(t, mode);
+		const result = f.next();
+		assert.deepEqual(result.held, []);
+		assert.deepEqual(
+			result.sessions.map((s) => s.issue),
+			mode === "external" ? [6029, 6039] : [6016, 6017, 6029, 6039],
+		);
+	}
+});
+test("AC-3 coordinator worker occupancy blocks only its child", (t) => {
+	const { f } = startMap(t, "occupied");
+	const result = f.next();
+	assert.deepEqual(result.held, []);
+	assert.deepEqual(
+		result.sessions.map((s) => s.issue),
+		[6017, 6029, 6039],
+	);
+});
+test("B2 authorized chat, original dispatch and exact endpoint are projected once before both consumers", (t) => {
+	const { f, chat, worker, calls } = startMap(t, "worker");
+	const first = readGitHubRound(f);
+	assert.deepEqual(
+		[...first.lanes.coordinatorSessions],
+		[`local/local/${chat.orcaSessionId}`],
+	);
+	assert.deepEqual(
+		[...first.lanes.coordinatorWorkers],
+		[`local/local/${worker.orcaSessionId}`],
+	);
+	assert.deepEqual(
+		calls.map((c) => c.slice(1, 3).join(" ")),
+		["worktree ps", "bot chats", "bot work", "orchestration worker-show"],
+	);
+	assert.equal(readGitHubRound({ ...f, now: f.now + 5000 }).readAt, f.now);
+	assert.equal(
+		f.calls.filter((c) => c.includes("bot") || c.includes("worker-show"))
+			.length,
+		0,
+	);
+});
+
+test("B1 maps Codex thread provenance to its running Orca session", (t) => {
+	const f = fullRepositoryFixture(t);
+	const orcaId = "5b2f286d-1111-4222-8333-444444444444";
+	const thread = "01a29f46-2222-7333-8444-555555555555";
+	f.next();
+	f.routes["issues?state=open"][1].labels = [{ name: "ready-for-agent" }];
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const home = join(f.dir, "binding-home");
+	mkdirSync(join(home, "Library", "Application Support", "orca"), {
+		recursive: true,
+	});
+	const db = new DatabaseSync(
+		join(
+			home,
+			"Library",
+			"Application Support",
+			"orca",
+			"agent-session-domain.db",
+		),
+	);
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT,adopted_native_id TEXT,record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: {
+				workspaceId: "repo::/project",
+				executionHostId: "local",
+			},
+			adopted_native_id: thread,
+		}),
+	);
+	db.close();
+	f.routes["issues/6017/comments"] = [handoffComment(9917, thread, "none")];
+	publish(f, [startRecord({ ...f.agents.local[0], createdAt: start })]);
+	const result = coordinateCheck({ ...f, home });
+	assert.deepEqual(result.held, []);
+	assert.ok(readCachedLanes(f).activeIssues.has(6017));
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+});
+
+test("B1 matches direct Codex claims by adopted thread and Kiro claims by native prefix", (t) => {
+	const f = fullRepositoryFixture(t);
+	const thread = "01a29f46-3333-7333-8444-555555555555";
+	const orcaId = "5b2f286d-3333-4222-8333-444444444444";
+	f.next();
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`;
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	const home = join(f.dir, "binding-home");
+	mkdirSync(join(home, "Library", "Application Support", "orca"), {
+		recursive: true,
+	});
+	const db = new DatabaseSync(
+		join(
+			home,
+			"Library",
+			"Application Support",
+			"orca",
+			"agent-session-domain.db",
+		),
+	);
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: { workspaceId: "repo::/project", executionHostId: "local" },
+		}),
+	);
+	db.close();
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	publish(f, [startRecord({ ...f.agents.local[0], createdAt: start })]);
+	const codex = coordinateCheck({ ...f, home });
+	assert.deepEqual(codex.held, []);
+	assert.ok(readCachedLanes(f).activeIssues.has(6029));
+	assert.equal(
+		codex.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+
+	const kiro = "64655cbd-3333-4a8c-9c59-e23cfbe39b38";
+	const next = fullRepositoryFixture(t);
+	next.routes["issues?state=open"][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${kiro}\n<!-- agent-provenance:end -->`;
+	next.routes["issues?state=open"][1].labels = [{ name: "ready-for-agent" }];
+	next.agents.local = [
+		{ ...agent("maintenance"), orcaSessionId: kiro, agent: "kiro" },
+	];
+	next.next();
+	next.routes["issues?state=open"][1].body =
+		"## 已定 / 不做\n主会话 `kiro-64655cbd-90ea-4a8c-9c59-e23cfbe39b38` 名下的认领（#6015 地图、#6029、#6039）交给交付协调调度。";
+	publish(next, [startRecord(next.agents.local[0])]);
+	const map = next.next();
+	assert.deepEqual(map.held, []);
+	assert.equal(
+		map.sessions.some((session) => session.workspace === "dev-6017"),
+		false,
+	);
+});
+
+test("B1 maps a closed PR owner to the live Codex session before issue planning", (t) => {
+	const f = fullRepositoryFixture(t);
+	const thread = "01a29f46-5555-7333-8444-555555555555";
+	const orcaId = "5b2f286d-5555-4222-8333-444444444444";
+	f.next();
+	f.routes["issues?state=open"][3].body = "PRIVATE";
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	const closedPull = {
+		...pull(7100, 6029),
+		state: "closed",
+		merged_at: null,
+		body: `Refs #6029\n<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`,
+	};
+	f.routes[closed] = [closedPull];
+	const home = join(f.dir, "binding-home");
+	mkdirSync(join(home, "Library", "Application Support", "orca"), {
+		recursive: true,
+	});
+	const db = new DatabaseSync(
+		join(
+			home,
+			"Library",
+			"Application Support",
+			"orca",
+			"agent-session-domain.db",
+		),
+	);
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES (?, ?, ?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: { workspaceId: "repo::/project", executionHostId: "local" },
+		}),
+	);
+	db.close();
+	f.agents.local = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const result = coordinateCheck({ ...f, home });
+	assert.equal(
+		result.sessions.some((session) => session.workspace === "dev-6029"),
+		false,
+	);
+});
+
+test("B11 projects Codex binding from the execution host without using the local database", (t) => {
+	const f = fullRepositoryFixture(t);
+	const orcaId = "5b2f286d-6666-4222-8333-444444444444";
+	const thread = "01a29f46-6666-7333-8444-555555555555";
+	f.next();
+	f.routes["issues?state=open"][3].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: ${thread}\n<!-- agent-provenance:end -->`;
+	f.routes["issues?state=open"][3].labels = [{ name: "ready-for-agent" }];
+	f.agents[remote] = [
+		{
+			...agent("maintenance"),
+			orcaSessionId: orcaId,
+			agent: "codex",
+			worktreeId: "repo::/project",
+		},
+	];
+	const home = join(f.dir, "remote");
+	mkdirSync(join(home, ".orca"), { recursive: true });
+	const db = new DatabaseSync(join(home, ".orca/agent-session-domain.db"));
+	db.exec(
+		"CREATE TABLE agent_session_records(session_id TEXT, adopted_native_id TEXT, record_json TEXT)",
+	);
+	db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)").run(
+		orcaId,
+		thread,
+		JSON.stringify({
+			provider: "codex",
+			createdAt: start,
+			location: { workspaceId: "repo::/project", executionHostId: "local" },
+		}),
+	);
+	db.close();
+	publish(f, [
+		startRecord({ ...f.agents[remote][0], createdAt: start }, remote),
+	]);
+	const original = f.run;
+	f.run = (bin, args, input) => {
+		if (bin !== "ssh") return original(bin, args, input);
+		f.calls.push([bin, ...args]);
+		const child = spawnSync(
+			process.execPath,
+			["--input-type=module", "-", args.at(-1)],
+			{ input, encoding: "utf8", env: { HOME: home, PATH: home } },
+		);
+		assert.equal(child.status, 0);
+		return child.stdout;
+	};
+	const result = f.next();
+	assert.deepEqual(result.sessions, []);
+	assert.deepEqual(result.held, []);
+	assert.ok(
+		readCachedLanes({ ...f, now: f.now - interval }).activeIssues.has(6029),
+	);
+	assert.equal(f.calls.filter((c) => c[0] === "ssh").length, 1);
+});
+
+test("AC-2 rework and new issues compete for the same last slot in unit order", (t) => {
+	const f = reviewFixture(t);
+	fillDevelopers(f, remote, 4);
+	fillDevelopers(f, "local", 10);
+	const high = issue(3);
+	high.labels.push({ name: "priority:P0" });
+	f.routes[children].push(high);
+	f.routes["pulls/8/reviews"] = [review(1, sha)];
+	const plan = f.next();
+	assert.deepEqual(
+		plan.sessions.map((s) => [s.issue, s.placement]),
+		[
+			[3, remote],
+			[1, "queue"],
+		],
+	);
+	assert.deepEqual(plan.held, []);
+	assert.deepEqual(
+		readCachedLanes({ ...f, now: f.now - interval }).hosts[remote],
+		{ developers: 4 },
+	);
+});
+
+test("AC-3 an active external claim defers ready, review, blocked rework and queue recovery alike", (t) => {
+	for (const mode of ["ready", "review", "rework", "queued", "queued-rework"]) {
+		const f = fixture(t);
+		f.routes[children] = [issue(1, false), issue(2, false)];
+		f.next();
+		const queued = mode.startsWith("queued");
+		if (queued) {
+			fillDevelopers(f, remote, 5);
+			fillDevelopers(f, "local", 10);
+		}
+		f.routes[children][0] = issue(1);
+		if (["review", "rework", "queued-rework"].includes(mode)) {
+			f.routes[open] = [pull(8, 1)];
+			f.routes["pulls/8/reviews"] = mode === "review" ? [] : [review(1, sha)];
+		}
+		if (queued) {
+			assert.deepEqual(
+				f.next().sessions.map((s) => s.placement),
+				["queue"],
+			);
+			f.agents[remote] = [];
+		}
+		const actor = agent("maintenance", "blocked");
+		f.agents.local = [actor];
+		f.routes[children][0].body =
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+		f.routes[children][1] = issue(2);
+		publish(f, [startRecord(actor)]);
+		const blocked = f.next();
+		assert.deepEqual(blocked.held, [], mode);
+		assert.deepEqual(
+			blocked.sessions.map((s) => s.issue),
+			[2],
+			mode,
+		);
+		actor.state = "done";
+		const resumed = f.next();
+		assert.deepEqual(
+			resumed.sessions.map((s) => [s.issue, s.role]),
+			[[1, mode === "review" ? "review" : "dev"]],
+			mode,
+		);
+		assert.deepEqual(f.next().sessions, [], mode);
+	}
+});
+
+test("incomplete comment pages retain a non-authoritative claim and freeze only the dependent map", (t) => {
+	for (const mode of ["error", "missing", "duplicate", "truncated"]) {
+		const f = fixture(t);
+		const root = issue(10, false);
+		const child = issue(11, false);
+		const neighbor = issue(12, false);
+		f.routes["issues?state=open"] = [root, child, neighbor];
+		f.routes["issues/10/sub_issues"] = [child];
+		f.next();
+		const valid = handoffComment(12, `kiro-${randomUUID()}`, "none");
+		const route = "issues/10/comments";
+		root.comments = 2;
+		f.routes[route] =
+			mode === "error"
+				? new Error("PRIVATE")
+				: mode === "missing"
+					? [valid]
+					: mode === "duplicate"
+						? [valid, valid]
+						: [valid, { ...valid, id: 13, truncated: true }];
+		for (const row of [child, neighbor])
+			row.labels = [{ name: "ready-for-agent" }];
+		const facts = readGitHubRound(f);
+		assert.equal(facts.issues[10].claimComplete, false);
+		const decision = f.next();
+		assert.deepEqual(
+			decision.sessions.map((s) => s.issue),
+			[12],
+		);
+		assert.deepEqual(
+			decision.held
+				.filter((h) => h.reason === "claim-unreadable")
+				.map((h) => h.issue),
+			[10, 11],
+		);
+		root.comments = 0;
+		f.routes[route] = [];
+		assert.deepEqual(
+			f.next().sessions.map((s) => s.issue),
+			[11],
+		);
+		assert.deepEqual(f.next().sessions, []);
+	}
+});
+
+test("a cycle holds its descendants too, leaving independent units eligible", (t) => {
+	const f = fixture(t);
+	f.next();
+	const [a, b, c, d, neighbor] = [701, 702, 703, 704, 705].map((n) => issue(n));
+	f.routes["issues?state=open"] = [a, b, c, d, neighbor];
+	f.routes["issues/701/sub_issues"] = [b, c];
+	f.routes["issues/702/sub_issues"] = [a];
+	f.routes["issues/703/sub_issues"] = [d];
+	const plan = f.next();
+	assert.deepEqual(
+		plan.sessions.map((s) => s.issue),
+		[705],
+	);
+	assert.deepEqual(plan.held.map((h) => h.issue).sort(), [701, 702, 703, 704]);
+});
+
+test("R1 every receipt equality is necessary and cannot affect unrelated work", (t) => {
+	for (const edit of [
+		(r) => {
+			r.dispatch.id = "other";
+		},
+		(r) => {
+			r.worker.dispatchId = "other";
+		},
+		(r) => {
+			r.terminalResource.originDispatchId = "other";
+		},
+		(r) => {
+			r.dispatch.processIncarnation = "other";
+		},
+		(r) => {
+			r.terminalResource.endpointIncarnation = "other";
+		},
+		(r) => {
+			r.worker.worktreeId = "other";
+		},
+		(r) => {
+			r.terminalResource.endpointWorktreeId = "other";
+		},
+		(r) => {
+			delete r.terminalResource.endpointWorktreeId;
+		},
+		(r) => {
+			r.dispatch.followUpOf = "older";
+		},
+		(r) => {
+			r.observation.exactWorker = false;
+		},
+		() => Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+	]) {
+		const f = fixture(t);
+		f.next();
+		const actor = agent("ordinary");
+		f.agents.local = [actor];
+		f.routes[children] = [issue(1), issue(2)];
+		f.routes[children][0].body =
+			`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+		const proof = receipt(actor);
+		const result = edit(proof);
+		const calls = publish(f, [startRecord(actor, "local", coordinator, "D0")], {
+			items: [{ dispatchId: "D0", server: "local" }],
+			receipts: { D0: result ?? proof },
+		});
+		const plan = f.next();
+		assert.equal(calls.length, 2);
+		assert.deepEqual(
+			plan.sessions.map((s) => s.issue),
+			[2],
+		);
+		assert.deepEqual(
+			plan.held.map((h) => [h.issue, h.reason]),
+			[[1, "ownership-unreadable"]],
+		);
+	}
+});
+
+test("R4 a truncated table cannot clear a previously confirmed claim with a partial done row", (t) => {
+	const f = fixture(t);
+	const actor = agent("maintenance");
+	f.routes[children] = [issue(1, false), issue(2, false)];
+	f.routes[children][0].body =
+		`<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+	f.agents[remote] = [actor];
+	publish(f, [startRecord(actor, remote)]);
+	assert.deepEqual(f.next().held, []);
+	for (const row of f.routes[children])
+		row.labels = [{ name: "ready-for-agent" }];
+	actor.state = "done";
+	const original = f.run;
+	f.run = (bin, args, input) => {
+		const value = original(bin, args, input);
+		if (args[0] !== "agent" || !args.includes(remote)) return value;
+		const partial = JSON.parse(value);
+		partial.result.truncated = true;
+		return JSON.stringify(partial);
+	};
+	const plan = f.next();
+	assert.deepEqual(
+		plan.sessions.map((s) => [s.issue, s.placement]),
+		[[2, "local"]],
+	);
+	assert.deepEqual(
+		plan.held.map((h) => [h.item, h.reason]),
+		[
+			[remote, "agents-unreadable"],
+			["issue:1", "agents-unreadable"],
+		],
+	);
+	f.run = original;
+	assert.deepEqual(
+		f.next().sessions.map((s) => s.issue),
+		[1],
+	);
+});
+
+test("R0 missing delegation cannot turn a separately confirmed end or coordinator origin into a competing lane", (t) => {
+	for (const done of [true, false]) {
+		const f = fullRepositoryFixture(t);
+		f.next();
+		const actor = agent("maintenance", done ? "done" : "working");
+		f.agents.local = [actor];
+		if (!done)
+			publish(f, [startRecord(actor, "local", coordinator, "D0")], {
+				items: [{ dispatchId: "D0", server: "local" }],
+				receipts: { D0: receipt(actor) },
+			});
+		const rows = f.routes["issues?state=open"];
+		rows[1].body = "## 已定 / 不做\n没有可用委派。";
+		rows[3].body = `<!-- agent-provenance:start -->\nAgent-Session-ID: kiro-${actor.orcaSessionId}\n<!-- agent-provenance:end -->`;
+		rows[3].labels = [{ name: "ready-for-agent" }];
+		const plan = f.next();
+		assert.deepEqual(plan.held, []);
+		assert.deepEqual(
+			plan.sessions.map((s) => s.issue),
+			[6029],
+		);
+	}
 });

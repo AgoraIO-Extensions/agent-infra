@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-// Read-only precheck for #6016. Never forward transcript text, command lines,
-// titles, paths or raw CLI errors to stdout or to the local delivery state.
-import { execFileSync } from "node:child_process";
 import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+// Read-only precheck for #6016. Never forward transcript text, command lines,
+// titles, paths or raw CLI errors to stdout or to the local delivery state.
+import { execute, remoteNode } from "./agent-binding.mjs";
+import { identity } from "./agent-machines.mjs";
 import { issueOf, parseWorktrees } from "./cleanup.mjs";
-import { identityKey, remote } from "./coordinate-check.mjs";
+import { identityKey, readMachineRound, remote } from "./coordinate-check.mjs";
 import { linesBackward } from "./hook.mjs";
 import { simpleCommands } from "./shell.mjs";
 import {
@@ -22,13 +24,11 @@ import {
 	readIssue,
 	readOwners,
 	stateDir,
-	UUID,
 	withLock,
 } from "./state.mjs";
 import { ciWait } from "./supervise-ci.mjs";
 import { github } from "./supervise-github.mjs";
 import {
-	binding,
 	forbidden,
 	normalizedCommand,
 	rolloutStats,
@@ -63,18 +63,6 @@ const limits = {
 	fixes: 8,
 };
 
-function execute(bin, args, input) {
-	return execFileSync(bin, args, {
-		cwd: join(import.meta.dirname, "../.."),
-		encoding: "utf8",
-		input,
-		stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
-		timeout: 15_000,
-		killSignal: "SIGKILL",
-		maxBuffer: 32 * 1024 * 1024,
-	});
-}
-
 function orca(run, host, ...args) {
 	const env = process.env;
 	const bin =
@@ -87,7 +75,7 @@ function orca(run, host, ...args) {
 	const { ok, result } = JSON.parse(
 		run(bin, [...args, "--environment", host, "--json"]),
 	);
-	if (!ok || !result) throw new Error("Orca unavailable");
+	if (ok !== true || !result) throw new Error("Orca unavailable");
 	return result;
 }
 
@@ -114,6 +102,11 @@ const sourceIds = new Map([
 	["owners", 6],
 	["orca-worktrees", 7],
 	["data", 8],
+	["github-cache", 9],
+	["lane", 10],
+	["ownership", 11],
+	["orca-binding", 12],
+	["orca-db", 13],
 ]);
 
 // The rolling cooldown and the calendar-day budget are independent. Count a
@@ -176,21 +169,15 @@ function publish(findings, dir, now) {
 	});
 }
 
-function folderPaths(run) {
-	const { worktrees, truncated } = orca(run, "local", "worktree", "ps");
-	if (!Array.isArray(worktrees) || truncated) throw new Error();
-	const paths = new Map();
-	for (const { worktreeId, hostId, path } of worktrees) {
-		if (hostId && hostId !== "local") continue;
-		if (!worktreeId?.startsWith("folder:")) continue;
-		paths.set(worktreeId, paths.has(worktreeId) ? null : path);
-	}
-	return paths;
-}
-
 // Display names are editable. Check only the direct bot home and its own
 // regular config file before asking Orca for any history.
-function isDeliveryBot(home, path) {
+function isDeliveryBot(home, key) {
+	if (key === false) return false;
+	if (!key) throw new Error();
+	const bots = join(home, ".orca", "bots");
+	const matches = readdirSync(bots).filter((name) => identityKey(name) === key);
+	if (matches.length !== 1) throw new Error();
+	const path = join(bots, matches[0]);
 	if (typeof path !== "string" || !isAbsolute(path)) throw new Error();
 	const root = join(home, ".orca", "bots");
 	const leaf = basename(path);
@@ -204,55 +191,41 @@ function isDeliveryBot(home, path) {
 	return deliveryBots.has(name);
 }
 
-function remoteSession(run, { orcaSessionId, worktreeId, agent }) {
-	if (typeof worktreeId !== "string" || !worktreeId.includes("::/"))
-		throw new Error();
-	const input = Buffer.from(
-		JSON.stringify({
-			session: { orcaSessionId, worktreeId, agent },
+function remoteSession(run, session) {
+	const { orcaSessionId, agent, createdAt, thread, workspaceKey, pathKey } =
+		session;
+	if (!pathKey) throw new Error();
+	const result = remoteNode(
+		run,
+		{
+			session: {
+				orcaSessionId,
+				agent,
+				createdAt,
+				thread,
+				workspaceKey,
+				pathKey,
+			},
 			limits: {
 				commands: limits.commands,
 				tailBytes: limits.tailBytes,
 				compactions: limits.compactions,
 			},
-		}),
-	).toString("base64url");
-	const result = JSON.parse(
-		run(
-			"ssh",
-			[
-				"-o",
-				"BatchMode=yes",
-				"-o",
-				"ConnectTimeout=10",
-				"-o",
-				"StrictHostKeyChecking=yes",
-				"-o",
-				"UpdateHostKeys=no",
-				remote,
-				'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" node --input-type=module -',
-				input,
-			],
-			// Both sources are local, dependency-free modules. Only the
-			// encoded request above contains data from the Orca list.
-			[
-				readFileSync(join(import.meta.dirname, "shell.mjs"), "utf8"),
-				readFileSync(
-					join(import.meta.dirname, "supervise-session.mjs"),
-					"utf8",
-				),
-				"readRemote(simpleCommands);",
-			].join("\n"),
-		),
+		},
+		[
+			readFileSync(join(import.meta.dirname, "shell.mjs"), "utf8"),
+			readFileSync(join(import.meta.dirname, "supervise-session.mjs"), "utf8"),
+			"readRemote(simpleCommands);",
+		].join("\n"),
 	);
 	const { record } = result;
 	if (
 		result.sessionId !== orcaSessionId ||
-		result.workspaceKey !== identityKey(worktreeId) ||
+		result.workspaceKey !== workspaceKey ||
 		record.provider !== agent ||
 		record.host !== "local" ||
-		!Number.isFinite(record.createdAt) ||
-		(agent === "codex" && !UUID.test(record.thread))
+		record.createdAt !== createdAt ||
+		(agent === "codex" && record.thread !== thread)
 	)
 		throw new Error();
 	return result;
@@ -288,24 +261,15 @@ function repetitions(commands) {
 	return maximum;
 }
 
-function timestamp(text) {
-	const value = Date.parse(text);
-	if (!Number.isFinite(value)) throw new Error();
-	return value;
-}
-
-function related(session, record, tree, owners, dir, api, read) {
+function related(session, tree, owners, dir, api, read) {
 	const id = session.orcaSessionId;
-	const identities = new Set([id, `${session.agent}-${id}`]);
-	if (record?.thread) identities.add(record.thread);
+	const identities = new Set([id, identity(session)]);
 	const issues = new Set();
 	const prs = new Map();
 	const dev = positiveNumber(/^dev-(\d+)\b/.exec(session.workspace)?.[1]);
 	const review = positiveNumber(/^review-(\d+)\b/.exec(session.workspace)?.[1]);
-	const namedIssue = positiveNumber(
-		/\bIssue\s*#(\d+)\b/i.exec(session.title)?.[1],
-	);
-	const namedPr = positiveNumber(/\bPR\s*#(\d+)\b/i.exec(session.title)?.[1]);
+	const namedIssue = positiveNumber(session.namedIssue);
+	const namedPr = positiveNumber(session.namedPr);
 	// Orca's default branch can start with a numeric account suffix. A review
 	// workspace identifies a PR, and release/accept suffixes can be tags.
 	const branchIssue =
@@ -328,13 +292,13 @@ function related(session, record, tree, owners, dir, api, read) {
 		);
 		if (pr) requested.add(pr);
 	}
-	const keys = new Set([...identities].map(identityKey));
+	const author = identityKey(identity(session));
 	const branch =
 		tree?.branch && tree.branch !== "main" ? identityKey(tree.branch) : null;
 	for (const pr of api.open) {
 		const sameBranch = branch && branch === pr.branch;
 		const owned = pr.owner
-			? keys.has(pr.owner)
+			? author === pr.owner
 			: (sameBranch && tree.head === pr.head) || review === pr.number;
 		if (requested.has(pr.number) || owned || sameBranch || issues.has(pr.issue))
 			prs.set(pr.number, { ...pr, owned });
@@ -351,27 +315,6 @@ function related(session, record, tree, owners, dir, api, read) {
 		branchIssue,
 		incomplete: api.incomplete(issues, requested),
 	};
-}
-
-function documentation(files) {
-	let docLines = 0;
-	let sections = 0;
-	for (const { filename, status, additions, patch } of files) {
-		if (typeof filename !== "string" || !Number.isSafeInteger(additions))
-			throw new Error();
-		if (!/^docs\/|\.(?:mdx?|rst|adoc)$/i.test(filename)) continue;
-		docLines += additions;
-		if (!/^docs\/adr\/|(?:^|\/)(?:ADR|HLD|SPEC)(?:[-_.]|$)/i.test(filename))
-			continue;
-		if (status === "added") sections++;
-		else if (additions) {
-			if (typeof patch !== "string") throw new Error();
-			const added = patch.match(/^\+ {0,3}#{1,6}\s/gm)?.length ?? 0;
-			const removed = patch.match(/^- {0,3}#{1,6}\s/gm)?.length ?? 0;
-			sections += Math.max(0, added - removed);
-		}
-	}
-	return { docLines, sections };
 }
 
 function ciFailures(api, pr, commits, current) {
@@ -431,7 +374,6 @@ function activity({
 	}
 	const { issues, prs, branchIssue, incomplete } = related(
 		session,
-		record,
 		tree,
 		owners,
 		dir,
@@ -465,7 +407,14 @@ function activity({
 			return Number(seconds) * 1000;
 		});
 		latest = Math.max(latest, at ?? 0);
-		action(branchIssue ?? (issues.size === 1 ? refs.issues[0] : null), at);
+		const actors = api.lanes.sessions.filter(
+			(s) =>
+				s.host === session.host &&
+				s.pathKey === session.pathKey &&
+				s.state !== "done",
+		);
+		if (actors.length === 1)
+			action(branchIssue ?? (issues.size === 1 ? refs.issues[0] : null), at);
 	}
 	for (const [number, pr] of prs) {
 		const base = `pulls/${number}`;
@@ -473,18 +422,16 @@ function activity({
 			const commits = api.all(`${base}/commits`);
 			let last = pr.createdAt;
 			let fixes = 0;
-			for (const { sha, commit } of commits) {
-				if (typeof commit.message !== "string" || !/^[0-9a-f]{40}$/.test(sha))
-					throw new Error();
-				if (/^fix(?:\([^\n)]*\))?!?(?:[:\s]|$)/i.test(commit.message)) fixes++;
-				last = Math.max(last, timestamp(commit.committer.date));
+			for (const { at, fix } of commits) {
+				if (fix) fixes++;
+				last = Math.max(last, at);
 			}
 			if (commits.length && commits.at(-1).sha !== pr.head) throw new Error();
 			return { commits, last, fixes };
 		});
 		const docs = attempt(
 			"pr-files",
-			() => documentation(api.all(`${base}/files`)),
+			() => api.all(`${base}/files`),
 			session.orcaSessionId,
 		);
 		const fixes = history?.fixes;
@@ -509,7 +456,11 @@ function activity({
 		}
 		const last = history?.last ?? pr.createdAt;
 		latest = Math.max(latest, last, pr.updatedAt);
-		action(pr.issue ?? (issues.size === 1 ? refs.issues[0] : null), last);
+		// An association, later commit on somebody else's PR or inherited
+		// branch is useful for progress, but cannot identify the opener.
+		const author = identity(session);
+		if (author && pr.owner === identityKey(author))
+			action(pr.issue, pr.createdAt);
 	}
 	for (const number of issues) {
 		const issue = read("issue", () => api.issue(number));
@@ -520,9 +471,11 @@ function activity({
 		const closed = issue.state === "closed" || issue.notPlanned;
 		if (
 			(closed && (!issue.closedAt || at >= issue.closedAt)) ||
-			(!issue.child &&
-				attempt("map", () => api.allowed(number), session.orcaSessionId) ===
-					false)
+			attempt(
+				"lane",
+				() => api.active(number, session.key, at),
+				session.orcaSessionId,
+			) === true
 		)
 			drift = { issue: number, actionAt: at };
 	}
@@ -552,87 +505,98 @@ function collect(run, findings, home, now, dir) {
 			return null;
 		}
 	}
-	const sessions = [];
-	for (const host of ["local", remote]) {
-		const source = host === remote ? "remote-list" : "orca-list";
-		const list = attempt(source, () => orca(run, host, "agent", "list"));
-		if (!list) continue;
-		if (!Array.isArray(list.agents) || list.truncated)
-			findings.push({ signal: "supervisor-unreadable", source });
-		if (Array.isArray(list.agents))
-			for (const session of list.agents)
-				sessions.push({ host, session, source });
+	let lanes;
+	// Project-only Git lookup for repo-less agent rows and this scan's
+	// independent checkout evidence may use the same local listing.
+	let localTrees;
+	function read(bin, args, input) {
+		if (bin !== "git" || args[0] !== "worktree") return run(bin, args, input);
+		if (localTrees === undefined) {
+			localTrees = null;
+			localTrees = run(bin, args, input);
+		}
+		if (localTrees === null) throw new Error();
+		return localTrees;
 	}
-	if (!sessions.length) return;
-	const trees = sessions.some(({ host }) => host === "local")
-		? attempt("git", () =>
-				parseWorktrees(run("git", ["worktree", "list", "--porcelain"])),
-			)
-		: [];
-	const candidates = new Map();
-	let folders;
-	let files;
-	let api;
-	const owners = attempt("owners", () => readOwners({ dir }));
-	for (const { host, session, source } of sessions) {
-		if (!session || typeof session !== "object") {
-			findings.push({ signal: "supervisor-unreadable", source });
-			continue;
-		}
-		if (session.hostId && session.hostId !== "local" && session.hostId !== host)
-			continue;
-		if (session.state === "done") continue;
-		const { orcaSessionId: sessionId, worktreeId } = session;
-		if (session.repo && session.repo !== "agent-infra") continue;
-		const folder = worktreeId?.startsWith?.("folder:");
-		if (host === remote && (session.repo !== "agent-infra" || folder)) continue;
-		const tree =
-			host === "local" &&
-			trees?.find((t) => t.path === worktreeId?.split?.("::")[1]);
-		if (!session.repo && !tree && !folder) continue;
+	try {
+		lanes = readMachineRound({ dir, now, home, run: read });
+	} catch {
+		findings.push({ signal: "supervisor-unreadable", source: "github-cache" });
+		return;
+	}
+	for (const host of lanes.unreadableHosts)
+		findings.push({
+			signal: "supervisor-unreadable",
+			source: host === remote ? "remote-list" : "orca-list",
+		});
+	const candidates = [];
+	for (const session of lanes.sessions) {
+		const { host, orcaSessionId: sessionId } = session;
 		if (
-			!UUID.test(sessionId) ||
-			typeof session.agent !== "string" ||
-			typeof session.workspace !== "string"
-		) {
-			findings.push({ signal: "supervisor-unreadable", source });
+			!session.inScope ||
+			session.state === "done" ||
+			(host === remote && session.folder)
+		)
 			continue;
-		}
-		if (folder) {
-			if (folders === undefined)
-				folders = attempt("orca-worktrees", () => folderPaths(run));
+		if (session.folder) {
+			if (!lanes.folders) {
+				findings.push({
+					signal: "supervisor-unreadable",
+					source: "orca-worktrees",
+				});
+				continue;
+			}
+			const matches = lanes.folders.filter(
+				(r) => r.workspaceKey === session.workspaceKey,
+			);
 			if (
-				!folders ||
 				!attempt(
 					"bot-config",
-					() => isDeliveryBot(home, folders.get(worktreeId)),
+					() =>
+						isDeliveryBot(
+							home,
+							matches.length === 1 ? matches[0].directoryKey : null,
+						),
 					sessionId,
 				)
 			)
 				continue;
 		}
-		const prior = candidates.get(sessionId);
-		if (prior === undefined) candidates.set(sessionId, { host, session, tree });
-		else if (
-			prior &&
-			(prior.host !== host ||
-				prior.session.worktreeId !== worktreeId ||
-				prior.session.workspace !== session.workspace ||
-				prior.session.agent !== session.agent ||
-				prior.session.state !== session.state)
+		if (
+			session.ambiguous ||
+			session.bindingError ||
+			!session.createdAt ||
+			session.state === "unknown"
 		) {
-			candidates.set(sessionId, null);
 			findings.push({
 				sessionId,
 				signal: "supervisor-unreadable",
-				source: "orca-binding",
+				source:
+					session.bindingError ||
+					(session.state === "unknown" ? "lane" : "orca-binding"),
 			});
+			continue;
 		}
+		candidates.push(session);
 	}
-	for (const [sessionId, candidate] of candidates) {
-		if (!candidate) continue;
-		const { host, session } = candidate;
-		let { tree } = candidate;
+	if (!candidates.length) {
+		if (lanes.githubError)
+			findings.push({ signal: "supervisor-unreadable", source: "github" });
+		return;
+	}
+	const trees = candidates.some((s) => s.host === "local")
+		? attempt("git", () =>
+				parseWorktrees(read("git", ["worktree", "list", "--porcelain"])),
+			)
+		: [];
+	const api = attempt("github", () => github(run, dir, now, findings, home));
+	const owners = attempt("owners", () => readOwners({ dir }));
+	let files;
+	for (const session of candidates) {
+		const { host, orcaSessionId: sessionId } = session;
+		let tree =
+			host === "local" &&
+			trees?.find((t) => identityKey(t.path) === session.pathKey);
 		const away =
 			host === remote
 				? attempt(
@@ -653,23 +617,7 @@ function collect(run, findings, home, now, dir) {
 				sessionId,
 			);
 		}
-		const record =
-			away?.record ??
-			(session.agent !== "codex" && Number.isFinite(session.createdAt)
-				? { createdAt: session.createdAt }
-				: attempt("orca-db", () => binding(home, session), sessionId));
-		if (
-			(record?.workspace && record.workspace !== session.worktreeId) ||
-			(record?.provider && record.provider !== session.agent) ||
-			(record?.host && record.host !== "local")
-		) {
-			findings.push({
-				sessionId,
-				signal: "supervisor-unreadable",
-				source: "orca-binding",
-			});
-			continue;
-		}
+		const record = { createdAt: session.createdAt, thread: session.thread };
 		const entries = attempt(
 			"orca-read",
 			() => {
@@ -731,8 +679,6 @@ function collect(run, findings, home, now, dir) {
 						sessionId,
 					)
 				: null;
-		if (api === undefined)
-			api = attempt("github", () => github(run, dir, now, findings));
 		const work =
 			api && owners && (away ? tree : trees)
 				? attempt(
