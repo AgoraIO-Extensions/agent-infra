@@ -787,11 +787,25 @@ try {
  }
  if (process.env.RUN_SESSION_IMAGES) {
    const fixture = JSON.parse(process.env.RUN_SESSION_IMAGES);
-   globalThis.sessionImageReadback = fixture.readback;
-   let result;
-   try { result = { receipt: await entry.readPlatformSessionDemandImagesV1(fixture.request) }; }
-   catch (error) { result = { error: error.message }; }
-   console.log(JSON.stringify({ ...result, calls: globalThis.calls, readerUrls: globalThis.sessionImageReaderUrls ?? [], reads: globalThis.sessionImageReads ?? [], closes: globalThis.sessionImageCloses ?? 0, registrationReads: globalThis.registrationReads ?? 0 }));
+   const results = [];
+   for (const request of fixture.requests) {
+     globalThis.sessionImageReadback = structuredClone(fixture.readback);
+     let result;
+     try { result = { receipt: await entry.readPlatformSessionDemandImagesV1(request) }; }
+     catch (error) { result = { error: error.message }; }
+     // Drain after each call so the first result also accounts for import-time work.
+     results.push({
+       ...result,
+       calls: globalThis.calls.splice(0),
+       readerUrls: globalThis.sessionImageReaderUrls?.splice(0) ?? [],
+       reads: globalThis.sessionImageReads?.splice(0) ?? [],
+       closes: globalThis.sessionImageCloses ?? 0,
+       registrationReads: globalThis.registrationReads ?? 0,
+     });
+     globalThis.sessionImageCloses = 0;
+     globalThis.registrationReads = 0;
+   }
+   console.log(JSON.stringify(results));
    process.exit(0);
  }
  if (process.env.RUN_NATIVE_PORTS === 'true') {
@@ -3415,6 +3429,24 @@ export const serviceToken = ${JSON.stringify(sessionSandboxDeploymentTokenFixtur
 	});
 	const declared = join(directory, "session-image-reserves.json");
 	const undeclared = join(directory, "session-image-reserves-unsourced.json");
+	const readImages = (
+		requests: (typeof request)[],
+		reservesFile: string | undefined,
+		workerNamespace = namespace,
+	) => {
+		const result = run({
+			PLATFORM_WORKER_NAMESPACE: workerNamespace,
+			PLATFORM_WORKER_SESSION_RESERVES_FILE: reservesFile,
+			RUN_SESSION_IMAGES: JSON.stringify({ requests, readback }),
+		});
+		expect(result.error).toBeUndefined();
+		expect(result.status, result.stderr).toBe(0);
+		expect(result.stdout).not.toContain(sessionSandboxDeploymentTokenFixture);
+		expect(result.stdout).not.toContain("owner-a");
+		const outputs = JSON.parse(result.stdout);
+		expect(outputs).toHaveLength(requests.length);
+		return outputs;
+	};
 	try {
 		await writeFile(path, configuration);
 		await writeFile(
@@ -3422,12 +3454,11 @@ export const serviceToken = ${JSON.stringify(sessionSandboxDeploymentTokenFixtur
 			JSON.stringify(reserves(context.runtimeAuthority)),
 		);
 		await writeFile(undeclared, JSON.stringify(reserves()));
-		const result = run({
-			PLATFORM_WORKER_SESSION_RESERVES_FILE: declared,
-			RUN_SESSION_IMAGES: JSON.stringify({ request, readback }),
-		});
-		expect(result.status, result.stderr).toBe(0);
-		const output = JSON.parse(result.stdout);
+		// Only the request namespace can change without reloading the deployment.
+		const [output, wrongRequest] = readImages(
+			[request, { ...request, context: { ...context, namespace: "other" } }],
+			declared,
+		);
 		expect(output.calls).toEqual([]);
 		expect(output.registrationReads).toBe(0);
 		expect(output.reads).toEqual([namespace]);
@@ -3460,39 +3491,20 @@ export const serviceToken = ${JSON.stringify(sessionSandboxDeploymentTokenFixtur
 			],
 			podIdentity: { serviceAccountName: binding.resourceName },
 		});
-		expect(result.stdout).not.toContain(sessionSandboxDeploymentTokenFixture);
-		expect(result.stdout).not.toContain("owner-a");
 
-		for (const [change, environment] of [
-			[
-				{ ...request, context: { ...context, namespace: "other" } },
-				{ PLATFORM_WORKER_SESSION_RESERVES_FILE: declared },
-			],
-			[
-				request,
-				{
-					PLATFORM_WORKER_NAMESPACE: "other",
-					PLATFORM_WORKER_SESSION_RESERVES_FILE: declared,
-				},
-			],
-			// No deployment-declared configuration source: the caller cannot name one.
-			[request, { PLATFORM_WORKER_SESSION_RESERVES_FILE: undeclared }],
-			[request, {}],
-		] as const) {
-			const rejected = run({
-				...environment,
-				RUN_SESSION_IMAGES: JSON.stringify({ request: change, readback }),
-			});
-			expect(rejected.status, rejected.stderr).toBe(0);
-			expect(JSON.parse(rejected.stdout)).toEqual({
-				error: "WORKER_SESSION_IMAGE_AUTHORITY_UNAVAILABLE",
-				calls: [],
-				readerUrls: [],
-				reads: [],
-				closes: 0,
-				registrationReads: 0,
-			});
-		}
+		const unavailable = {
+			error: "WORKER_SESSION_IMAGE_AUTHORITY_UNAVAILABLE",
+			calls: [],
+			readerUrls: [],
+			reads: [],
+			closes: 0,
+			registrationReads: 0,
+		};
+		expect(wrongRequest).toEqual(unavailable);
+		expect(readImages([request], declared, "other")).toEqual([unavailable]);
+		// No deployment-declared configuration source: the caller cannot name one.
+		expect(readImages([request], undeclared)).toEqual([unavailable]);
+		expect(readImages([request], undefined)).toEqual([unavailable]);
 	} finally {
 		await writeFile(path, original);
 		await rm(declared, { force: true });
