@@ -46,10 +46,9 @@ const parent = "51381248650";
 
 // A real, isolated squash graph. Bind the fixture's four public commit names
 // at the Git boundary only. Trees, changes, parents and blobs are native Git.
-function probeCheckout(t, f, mode = "complete") {
+function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 	const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-probe-")));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const execute = child.execFileSync;
 	const git = (...args) =>
 		execute("git", ["-C", root, ...args], {
 			env: {
@@ -307,8 +306,16 @@ function publisherBatch(t, lost) {
 		).toString("base64"),
 	};
 	fs.writeFileSync(local.secretFile, JSON.stringify(target));
-	protectedTree(t, f, local, lost, probeCheckout(t, f));
-	return { x, f, local, env, previous };
+	// Each changed review needs its own matching Git graph so the private
+	// package comparison, rather than an unrelated missing object, rejects it.
+	const execute = child.execFileSync;
+	let checkout = probeCheckout(t, f);
+	protectedTree(t, f, local, lost, (...args) => checkout(...args));
+	function selectReview(review) {
+		Object.assign(f, review);
+		checkout = probeCheckout(t, f, "complete", execute);
+	}
+	return { x, f, local, env, previous, selectReview };
 }
 
 function probeRoutes(f) {
@@ -325,6 +332,14 @@ function assertPublicRound(f, start) {
 	);
 	assert.equal(routes.length, 7);
 	assert.deepEqual(f.reads.slice(start), [...routes, "branches/main"]);
+}
+
+function assertArchiveRound(f, start, supplies) {
+	assert.deepEqual(f.reads.slice(start), probeRoutes(f));
+	assert.deepEqual(
+		f.supplies.slice(supplies).map((item) => item.reads),
+		[start + 1],
+	);
 }
 
 test("probe commands reconstruct both additions and the reviewed diff without reusing a live check", (t) => {
@@ -666,7 +681,7 @@ async function checkApplyAdmission(env, meta) {
 
 test("the same reviewed installation and measured bytes reach precheck, Prepare, publication and the Apply read", async (t) => {
 	const lost = publisher(t, "p3", "deploy");
-	const { x, f, local, env, previous } = publisherBatch(t, lost);
+	const { x, f, local, env, previous, selectReview } = publisherBatch(t, lost);
 	const switches = captureSwitches(t, local);
 	// The two-node render needs exactly 42 more reads. Negative fixture
 	// branches use independent responses, not a shared live quota.
@@ -702,8 +717,9 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		),
 	});
 	const beforePrecheck = f.reads.length;
+	const beforePrecheckSupply = f.supplies.length;
 	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
-	assertPublicRound(f, beforePrecheck);
+	assertArchiveRound(f, beforePrecheck, beforePrecheckSupply);
 	assert.match(env.PREVIEW_SITE_PRECHECK, /~[1-9]\d{12}\.[a-f0-9]{64}$/);
 	const original = { ...f };
 	for (const change of [
@@ -712,8 +728,7 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		(row) => (row.configurationVersion = row.materialVersion),
 		(row) => (row.materialVersion = row.configurationVersion),
 	]) {
-		Object.assign(
-			f,
+		selectReview(
 			reviewedP3Fixture({
 				namespaceUid: original.namespaceUid,
 				clusterUid: original.clusterUid,
@@ -729,7 +744,7 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		);
 		assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
 	}
-	Object.assign(f, original);
+	selectReview(original);
 	assert(!fs.readFileSync(local.kubeRequests, "utf8").includes('"patch"'));
 	x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
 	x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
@@ -775,19 +790,19 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		parent,
 	);
 	const beforePublish = f.reads.length;
+	const beforePublishSupply = f.supplies.length;
 	const published = publishInputs(env);
-	assertPublicRound(f, beforePublish);
+	assertArchiveRound(f, beforePublish, beforePublishSupply);
 	assert.equal(published.registryBinding.p3Stage, "install");
 	const work = join(local.dir, "apply");
 	fs.mkdirSync(work);
 	let received;
 	const beforeApply = f.reads.length;
+	const beforeApplySupply = f.supplies.length;
 	readInputs(work, "fixture", binding.sourceSha, env, "p3", (record) => {
 		received = record;
 	});
-	assert.deepEqual(f.reads.slice(beforeApply), probeRoutes(f));
-	assert.equal(f.supplies.length, 1);
-	assert.equal(f.supplies[0].reads, beforeApply + 1);
+	assertArchiveRound(f, beforeApply, beforeApplySupply);
 	assert.equal(received.configuration, binding.packageSha256);
 	assert.equal(received.previousRun, f.record.prepared.run);
 	assert.equal(received.previousAttempt, 1);
@@ -875,6 +890,193 @@ test("reviewed install reaches the original Prepare selection only with the prot
 	assert.equal(f.reads.filter((path) => path === "branches/main").length, 1);
 });
 
+const pending = { point: "pending" };
+const batch = { point: "batch" };
+const finalRender = { point: "final" };
+
+function executorScope(f, action) {
+	return currentP3Scope(
+		f.executorSha,
+		action,
+		action === "model" ? batch : { point: action },
+	);
+}
+
+// Counts include the current response. Exercise the real reader at each
+// protected position, without starting a measurement or the next process.
+const applyReads = [
+	["apply", undefined, 48],
+	["pending", pending, 45],
+	["model", batch, 42],
+];
+for (const [templateId, completed, writer, outer, runner] of [
+	["codex", [], 39, 36, 33],
+	["claude", ["codex"], 30, 27, 24],
+	["opencode", ["codex", "claude"], 21, 18, 15],
+	["pi", ["codex", "claude", "opencode"], 12, 9, 6],
+]) {
+	applyReads.push(
+		["model", { point: "writer", completed, templateId }, writer],
+		["model", { point: "outer", templateId }, outer],
+		["model", { point: "runner", templateId }, runner],
+	);
+}
+applyReads.push(["final", finalRender, 3]);
+
+test("Apply budget stops one short before supplying history or reading the delivery", (t) => {
+	const { f, env, local } = publisherBatch(t);
+	f.quota = () => "200 core 60 " + (47 - f.reads.length);
+	assert.throws(
+		() => readInputs(local.dir, "fixture", env.PREVIEW_PRIVATE_SHA, env, "p3"),
+		invalid,
+	);
+	assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+	assert.equal(f.loads, 0);
+	assert.equal(f.supplies.length, 0);
+	assert(!fs.existsSync(local.kubeRequests));
+});
+
+test("Apply budget checks exact and one short independently at every position", (t) => {
+	const f = reviewedP3Fixture();
+	const git = t.mock.fn(probeCheckout(t, f));
+	protectedTree(t, f, undefined, undefined, git);
+	const routes = probeRoutes(f);
+	for (const [action, position, required] of applyReads) {
+		const open = () => currentP3Scope(f.executorSha, action, position);
+		const label = JSON.stringify([action, position, required]);
+		const before = f.reads.length;
+		const calls = git.mock.callCount();
+		f.quota = (route) =>
+			"200 core 60 " + (required - 1 - routes.indexOf(route));
+		const scope = open();
+		assert.equal(scope.action, action, label);
+		assert.equal(reviewedP3Window(scope).deadline, scope.applyDeadline, label);
+		assert.equal(git.mock.callCount() - calls, 19, label);
+		assert.deepEqual(f.reads.slice(before), routes, label);
+		f.quota = (route) =>
+			"200 core 60 " + (required - 2 - routes.indexOf(route));
+		assert.throws(open, invalid, label);
+		assert.deepEqual(f.reads.slice(before + 3), [routes[0]], label);
+	}
+	assert.equal(f.loads, 1);
+	assert.equal(f.supplies.length, 1);
+});
+
+test("Apply budget rechecks later responses and never reserves a previous balance", (t) => {
+	const f = reviewedP3Fixture();
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const routes = probeRoutes(f);
+	const writer = { point: "writer", completed: [], templateId: "codex" };
+	f.quota = (route) => "200 core 60 " + (41 - routes.indexOf(route));
+	const checked = currentP3Scope(f.executorSha, "model", batch);
+	for (const [position, remaining, requests] of [
+		[writer, [37], 1],
+		[writer, [38, 36], 2],
+		[writer, [38, 37, 35], 3],
+		[{ point: "outer", templateId: "codex" }, [35, 33], 2],
+		[{ point: "runner", templateId: "codex" }, [32, 31, 29], 3],
+		[{ point: "writer", completed: ["codex"], templateId: "claude" }, [28], 1],
+	]) {
+		const before = f.reads.length;
+		f.quota = (route) => "200 core 60 " + remaining[routes.indexOf(route)];
+		assert.throws(
+			() => currentP3Scope(f.executorSha, "model", position),
+			invalid,
+		);
+		assert.deepEqual(f.reads.slice(before), routes.slice(0, requests));
+	}
+	assert.equal(checked.action, "model");
+	assert.equal(f.supplies.length, 0);
+});
+
+test("Apply budget refuses missing, shortened or misbound progress before any read", (t) => {
+	const f = reviewedP3Fixture();
+	const git = t.mock.fn(probeCheckout(t, f));
+	protectedTree(t, f, undefined, undefined, git);
+	assert.throws(() => initialScope(f.executorSha, "model"), invalid);
+	for (const [action, position] of [
+		["apply", finalRender],
+		["precheck", pending],
+		["publish", batch],
+		["pending", undefined],
+		["pending", finalRender],
+		["model", undefined],
+		["model", finalRender],
+		["model", { point: "batch", remaining: 3 }],
+		["model", { point: "writer", templateId: "codex" }],
+		["model", { point: "writer", templateId: "pi", completed: ["codex"] }],
+		[
+			"model",
+			{
+				point: "writer",
+				templateId: "opencode",
+				completed: ["claude", "codex"],
+			},
+		],
+		[
+			"model",
+			{ point: "writer", templateId: "claude", completed: ["codex", "codex"] },
+		],
+		["model", { point: "outer", templateId: "codex", completed: [] }],
+		["model", { point: "runner", templateId: "other" }],
+		["model", { point: "runner", templateId: "pi", reads: 0 }],
+		["model", { point: "runner" }],
+		["final", undefined],
+		["final", pending],
+		["final", { point: "final", completed: [] }],
+	]) {
+		assert.throws(
+			() => currentP3Scope(f.executorSha, action, position),
+			invalid,
+			JSON.stringify([action, position]),
+		);
+	}
+	assert.deepEqual(f.reads, []);
+	assert.equal(git.mock.callCount(), 0);
+	assert.equal(f.loads, 0);
+});
+
+test("archive budget keeps precheck and publish on their own single round and deadline", (t) => {
+	const f = reviewedP3Fixture();
+	const git = t.mock.fn(probeCheckout(t, f));
+	protectedTree(t, f, undefined, undefined, git);
+	const routes = probeRoutes(f);
+	for (const action of ["precheck", "publish"]) {
+		const original = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
+		const start = f.reads.length;
+		const before = f.supplies.length;
+		const calls = git.mock.callCount();
+		f.quota = (route) => "200 core 60 " + (2 - routes.indexOf(route));
+		assert.deepEqual(initialScope(f.executorSha, action), original);
+		assert.deepEqual(f.reads.slice(start), routes);
+		assert.equal(f.supplies.length, before + 1);
+		assert.equal(f.supplies.at(-1).reads, start + 1);
+		assert.equal(git.mock.callCount() - calls, 19);
+		const lead =
+			original.expiresAt -
+			original.closeoutMs -
+			f.record.workMs.final -
+			original.deadline;
+		t.mock.timers.setTime(original.applyDeadline - lead);
+		assert.throws(() => initialScope(f.executorSha, action), invalid);
+		assert.deepEqual(f.reads.slice(start + 3), [routes[0]]);
+		assert.equal(f.supplies.length, before + 1);
+		t.mock.timers.setTime(f.now);
+	}
+});
+
+test("archive budget rejects precheck and publish before protected inputs when a read is missing", (t) => {
+	const { f, local, env } = publisherBatch(t);
+	f.quota = () => "200 core 60 1";
+	for (const enter of [checkBrowserSiteBeforeImages, publishInputs]) {
+		const start = f.reads.length;
+		assert.throws(() => enter(env), invalid);
+		assert.deepEqual(f.reads.slice(start), probeRoutes(f).slice(0, 1));
+	}
+	assert.equal(f.loads, 0);
+	assert(!fs.existsSync(local.kubeRequests));
+});
+
 test("a historical read, a copied scope or an expired final read cannot open an active window", (t) => {
 	const f = reviewedP3Fixture();
 	const git = t.mock.fn(probeCheckout(t, f));
@@ -903,7 +1105,7 @@ test("a historical read, a copied scope or an expired final read cannot open an 
 	const later = ["pending", "model", "final"].map((name, index) => {
 		const start = f.reads.length;
 		const began = performance.now();
-		const step = initialScope(f.executorSha, name);
+		const step = executorScope(f, name);
 		t.diagnostic(
 			`${name} verification: ${(performance.now() - began).toFixed(1)} ms`,
 		);
@@ -1071,12 +1273,11 @@ for (const [action, mode, reads] of [
 					GITHUB_RUN_ID: runId,
 					GITHUB_RUN_ATTEMPT: "1",
 				},
+				batch,
 			);
-		assert.throws(
-			action === "model" ? open : () => initialScope(f.executorSha, action),
-			invalid,
-		);
+		assert.throws(() => executorScope(f, action), invalid);
 		assert.deepEqual(f.reads.slice(start), probeRoutes(f).slice(0, reads));
+		if (action === "model") assert.throws(open, invalid);
 		assert.equal(f.supplies.length, 0);
 		assert.equal(f.loads, 0);
 	});
@@ -1086,7 +1287,7 @@ test("executor rechecks the PR, all matching gates, protected main and quota on 
 	const f = reviewedP3Fixture();
 	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
 	const routes = probeRoutes(f);
-	const original = initialScope(f.executorSha, "pending");
+	const original = executorScope(f, "pending");
 	assert.deepEqual(f.reads, routes);
 	for (const [round, mutate] of [
 		[1, (rows) => rows.push(rows[0])],
@@ -1109,7 +1310,7 @@ test("executor rechecks the PR, all matching gates, protected main and quota on 
 		const changed = structuredClone(response);
 		mutate(changed);
 		f.responses.set(route, changed);
-		assert.throws(() => initialScope(f.executorSha, "model"), invalid);
+		assert.throws(() => executorScope(f, "model"), invalid);
 		assert.deepEqual(f.reads.slice(start), routes.slice(0, round));
 		f.responses.set(route, response);
 	}
@@ -1123,11 +1324,11 @@ test("executor rechecks the PR, all matching gates, protected main and quota on 
 		const start = f.reads.length;
 		f.quota = (route) =>
 			route === routes[round - 1] ? header : "200 core 60 15";
-		assert.throws(() => initialScope(f.executorSha, "final"), invalid);
+		assert.throws(() => executorScope(f, "final"), invalid);
 		assert.deepEqual(f.reads.slice(start), routes.slice(0, round));
 	}
 	f.quota = (route) => "200 core 60 " + (2 - routes.indexOf(route));
-	const final = initialScope(f.executorSha, "final");
+	const final = executorScope(f, "final");
 	assert.equal(final.reviewId, original.reviewId);
 	assert.equal(reviewedP3Window(final).deadline, original.applyDeadline);
 });

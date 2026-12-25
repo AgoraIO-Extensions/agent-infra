@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isAsyncFunction } from "node:util/types";
 import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.ts";
 
@@ -203,12 +204,13 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 	} catch { throw new Error(invalid); }
 }
 
-// The archive has no reviewed head. Locate it from this round's only PR
-// response, then verify the supplied objects here before reading the Gate.
-function applyAddition(executorSha: string, bytes: Buffer, start: number, end: number): VerifyLocal {
+// Each archive job starts with a verified index but no reviewed head. Use
+// only that job's PR response, time budget and independently supplied pack.
+function archiveAddition(executorSha: string, action: "precheck" | "publish" | "apply",
+	bytes: Buffer, start: number, end: number): VerifyLocal {
 	return (base, head, pr, mergedAt) => {
 		assert(commit(base) && base !== head && base !== executorSha && head !== executorSha);
-		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf("apply"), mergedAt);
+		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt);
 		checkSchedule(terms, beforeFinal, start);
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(performance.now() < end);
@@ -224,18 +226,50 @@ function applyAddition(executorSha: string, bytes: Buffer, start: number, end: n
 const current = new WeakMap<object, { remaining: number; beforeFinal: number }>();
 const liveReads = 3; // Associated PR, all matching gates, protected main.
 
+// The protected caller identifies its own position. Only the writer has
+// confirmed results. A child knows its verified job, not its siblings.
+export type P3ApplyProgress =
+	| { point: "writer"; completed: readonly string[]; templateId: string }
+	| { point: "outer" | "runner"; templateId: string }
+	| { point: "pending" | "batch" | "final" };
+
+// A stop on any template ends the job. Before starting it we must still be
+// able to finish the successful path, including the post-archive render.
+const templates = ["codex", "claude", "opencode", "pi"];
+type ApplyCheck = [P3Action, P3ApplyProgress?];
+const applyChecks: ApplyCheck[] = [
+	["apply"], ["pending", { point: "pending" }], ["model", { point: "batch" }],
+	...templates.flatMap((templateId, index): ApplyCheck[] => [
+		["model", { point: "writer", templateId, completed: templates.slice(0, index) }],
+		["model", { point: "outer", templateId }],
+		["model", { point: "runner", templateId }],
+	]),
+	["final", { point: "final" }],
+];
+
+function requiredReads(action: P3Action, progress?: P3ApplyProgress) {
+	if (!applyChecks.some(([name]) => name === action)) {
+		assert(progress === undefined);
+		return liveReads;
+	}
+	const at = applyChecks.findIndex(([name, position]) => name === action && isDeepStrictEqual(progress, position));
+	assert(at >= 0);
+	return (applyChecks.length - at) * liveReads;
+}
+
 // Protected jobs have the verified executor tree but not necessarily Git
 // history. No caller-selected origin, credential, redirect or retry.
-export function currentP3Scope(executorSha: string, action: P3Action) {
+export function currentP3Scope(executorSha: string, action: P3Action, progress?: P3ApplyProgress) {
 	try {
 		const end = performance.now() + 20_000;
 		const start = Date.now();
+		const required = requiredReads(action, progress);
 		const tree = readFileSync(new URL("../../" + path, import.meta.url));
 		const probe = ["probe", "retire-deny", "retire-recovery", "seal"].includes(action);
-		// Apply starts in the archive. Both renders and every model process
-		// run from the second checkout and must verify its history afresh.
+		// Both renders and every model process verify the second checkout.
 		const executor = action === "pending" || action === "model" || action === "final";
-		const verifyLocal = action === "apply" ? applyAddition(executorSha, tree, start, end) :
+		const verifyLocal = action === "apply" || action === "precheck" || action === "publish"
+			? archiveAddition(executorSha, action, tree, start, end) :
 			probe || executor ? localAddition(executorSha, tree, end, executor) : undefined;
 		const footer = verifyLocal
 			? "\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}"
@@ -260,7 +294,9 @@ export function currentP3Scope(executorSha: string, action: P3Action) {
 				const available = Number(budget[1]);
 				remaining = reads === 0 ? available : Math.min(remaining - 1, available);
 				reads++;
-				assert(remaining >= liveReads - reads);
+				// The response already accounts for this GET. Include the rest
+				// of this round and every mandatory round still in this job.
+				assert(remaining >= required - reads);
 			} else assert(status === "200");
 			return JSON.parse(output.slice(0, at));
 		};
