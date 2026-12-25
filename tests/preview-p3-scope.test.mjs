@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import Module, { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -19,7 +19,11 @@ import {
 	publishInputs,
 	readInputs,
 } from "../deploy/ack/preview-deployment-inputs.ts";
-import { checkInitialApply } from "../deploy/ack/preview-initial-evidence.ts";
+import {
+	checkInitialApply,
+	initialPreflightWindow,
+	initialScope,
+} from "../deploy/ack/preview-initial-evidence.ts";
 import {
 	checkProbeBudget,
 	currentP3Scope,
@@ -124,6 +128,13 @@ function probeCheckout(t, f, mode = "complete") {
 		join(root, ".git/objects", id.slice(0, 2), id.slice(2));
 	if (mode === "missing head") fs.unlinkSync(object(head));
 	if (mode === "missing history") fs.unlinkSync(object(old));
+	if (mode === "archive only") git("update-ref", "-d", "HEAD");
+	if (mode === "wrong checkout") git("update-ref", "HEAD", base);
+	if (mode === "missing parent") fs.unlinkSync(object(app));
+	if (mode === "missing directory")
+		fs.unlinkSync(object(git("rev-parse", old + ":.github")));
+	if (mode === "borrowed objects")
+		fs.writeFileSync(join(root, ".git/objects/info/alternates"), root + "\n");
 	if (mode === "missing original blob")
 		fs.unlinkSync(
 			object(git("rev-parse", old + ":.github/p3-release-6045.json")),
@@ -150,6 +161,7 @@ function probeCheckout(t, f, mode = "complete") {
 		assert.equal(options.env.GIT_GRAFT_FILE, "/dev/null");
 		const at = args.indexOf("-C") + 1;
 		assert(at > 0);
+		assert.equal(args[at], join(import.meta.dirname, ".."));
 		const command = args.map(resolve);
 		command[at] = root;
 		const raw = execute("git", command, options);
@@ -172,6 +184,27 @@ function probeCheckout(t, f, mode = "complete") {
 // No authority, origin, or test selector is passed to the reader.
 function protectedTree(t, f, local, lost, checkout) {
 	t.mock.timers.enable({ apis: ["Date"], now: f.now });
+	// Only the fixed supplier is replaced. It cannot answer a Git check or
+	// change which PR, gate or protected branch the executor sees.
+	const scope = new URL("../deploy/ack/preview-p3-scope.ts", import.meta.url);
+	const requireFrom = Module.createRequire;
+	f.supplies = [];
+	f.loads = 0;
+	t.mock.method(Module, "createRequire", (url) => {
+		if (url !== scope.href) return requireFrom(url);
+		return (name) => {
+			assert.equal(name, "./preview-p3-history.ts");
+			f.loads++;
+			if (f.missingSupplier) throw new Error("module unavailable");
+			return {
+				supplyApplyHistory:
+					f.supplier ??
+					((...args) => {
+						f.supplies.push({ args, reads: f.reads.length });
+					}),
+			};
+		};
+	});
 	const read = fs.readFileSync;
 	const tree = new URL("../.github/p3-remaining-6045.json", import.meta.url);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
@@ -752,7 +785,9 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 	readInputs(work, "fixture", binding.sourceSha, env, "p3", (record) => {
 		received = record;
 	});
-	assertPublicRound(f, beforeApply);
+	assert.deepEqual(f.reads.slice(beforeApply), probeRoutes(f));
+	assert.equal(f.supplies.length, 1);
+	assert.equal(f.supplies[0].reads, beforeApply + 1);
 	assert.equal(received.configuration, binding.packageSha256);
 	assert.equal(received.previousRun, f.record.prepared.run);
 	assert.equal(received.previousAttempt, 1);
@@ -842,10 +877,24 @@ test("reviewed install reaches the original Prepare selection only with the prot
 
 test("a historical read, a copied scope or an expired final read cannot open an active window", (t) => {
 	const f = reviewedP3Fixture();
-	protectedTree(t, f);
+	const git = t.mock.fn(probeCheckout(t, f));
+	protectedTree(t, f, undefined, undefined, git);
 	const historical = readReviewedP3Scope(f.get, f.executorSha, "apply", f.now);
 	assert.throws(() => reviewedP3Window(historical), invalid);
-	const scope = currentP3Scope(f.executorSha, "apply");
+	const applyStart = f.reads.length;
+	const began = performance.now();
+	const scope = initialScope(f.executorSha, "apply");
+	t.diagnostic(
+		`apply verification: ${(performance.now() - began).toFixed(1)} ms`,
+	);
+	assert.deepEqual(f.reads.slice(applyStart), probeRoutes(f));
+	assert.equal(f.supplies.length, 1);
+	const [{ args, reads }] = f.supplies;
+	assert.equal(reads, applyStart + 1);
+	assert.deepEqual(args.slice(0, 3), [f.executorSha, f.reviewedHead, 88]);
+	assert(args[3] >= began + 20_000 && args[3] <= performance.now() + 20_000);
+	assert.equal(git.mock.callCount(), 19);
+	assert.deepEqual(scope, historical);
 	assert.throws(() => reviewedP3Window({ ...scope }), invalid);
 	assert.throws(() => reviewedP3Window(scope, f.now + 1500), invalid);
 	const until = f.now + 90_001;
@@ -853,8 +902,18 @@ test("a historical read, a copied scope or an expired final read cannot open an 
 	assert.equal(current.deadline, until);
 	const later = ["pending", "model", "final"].map((name, index) => {
 		const start = f.reads.length;
-		const step = currentP3Scope(f.executorSha, name);
-		assertPublicRound(f, start);
+		const began = performance.now();
+		const step = initialScope(f.executorSha, name);
+		t.diagnostic(
+			`${name} verification: ${(performance.now() - began).toFixed(1)} ms`,
+		);
+		assert.deepEqual(f.reads.slice(start), probeRoutes(f));
+		assert.equal(git.mock.callCount(), (index + 2) * 19);
+		assert.equal(f.supplies.length, 1);
+		assert.equal(f.loads, 1);
+		assert.equal(step.reviewId, scope.reviewId);
+		assert.equal(step.action, name);
+		assert.throws(() => checkProbeBudget(step, 0), invalid);
 		assert.equal(step.deadline, scope.deadline + (index + 1) * 30_000);
 		assert.equal(reviewedP3Window(step).deadline, scope.deadline);
 		return reviewedP3Window(step, until);
@@ -881,6 +940,196 @@ test("a historical read, a copied scope or an expired final read cannot open an 
 		readReviewedP3Scope(get, f.executorSha, "apply", f.now).reviewId,
 		scope.reviewId,
 	);
+});
+
+test("Apply refuses an uncertain PR or short first response before loading its supplier", (t) => {
+	const f = reviewedP3Fixture();
+	const git = t.mock.fn(probeCheckout(t, f));
+	protectedTree(t, f, undefined, undefined, git);
+	const [route] = probeRoutes(f);
+	const original = f.responses.get(route);
+	for (const mutate of [
+		(rows) => rows.push(rows[0]),
+		([pr]) => (pr.head.repo.full_name = "fork/fork"),
+		([pr]) => (pr.merge_commit_sha = f.reviewedHead),
+		([pr]) => delete pr.base.sha,
+		([pr]) => (pr.number = 0),
+		([pr]) => (pr.head.sha = f.executorSha),
+		([pr]) => (pr.merged_at = "2026-12-25T03:00:01Z"),
+		() => (f.quota = () => "200 core 60 1"),
+	]) {
+		const rows = structuredClone(original);
+		mutate(rows);
+		f.responses.set(route, rows);
+		const start = f.reads.length;
+		assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+		assert.deepEqual(f.reads.slice(start), [route]);
+	}
+	assert.equal(f.loads, 0);
+	assert.equal(git.mock.callCount(), 0);
+});
+
+test("Apply cannot continue after a failed, asynchronous or late history supply", (t) => {
+	const f = reviewedP3Fixture();
+	const git = t.mock.fn(probeCheckout(t, f));
+	protectedTree(t, f, undefined, undefined, git);
+	const clock = t.mock.method(performance, "now", () => 100);
+	const attempt = () => {
+		const start = f.reads.length;
+		const loads = f.loads;
+		assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+		assert.equal(f.loads, loads + 1);
+		assert.deepEqual(f.reads.slice(start), probeRoutes(f).slice(0, 1));
+	};
+	f.missingSupplier = true;
+	attempt();
+	f.missingSupplier = false;
+	const invoked = t.mock.fn();
+	f.supplier = async () => invoked();
+	attempt();
+	assert.equal(invoked.mock.callCount(), 0);
+	for (const supply of [
+		() => {
+			throw new Error("lost supply");
+		},
+		() => Promise.resolve(),
+		(_merge, _head, _number, end) => {
+			clock.mock.mockImplementation(() => end);
+		},
+	]) {
+		f.supplier = t.mock.fn(supply);
+		attempt();
+		assert.equal(f.supplier.mock.callCount(), 1);
+	}
+	assert.equal(git.mock.callCount(), 0);
+});
+
+test("Apply stops before reading the delivery if supply uses the last available time", (t) => {
+	const { f, env, local } = publisherBatch(t);
+	const { expiresAt, closeoutMs, workMs } = f.record;
+	const lead = workMs.apply + workMs.pending + workMs.model;
+	const last = expiresAt - closeoutMs - workMs.final - 2 * lead;
+	t.mock.timers.setTime(last - 1);
+	f.supplier = t.mock.fn(() => {
+		t.mock.timers.setTime(last);
+	});
+	assert.throws(
+		() => readInputs(local.dir, "fixture", env.PREVIEW_PRIVATE_SHA, env, "p3"),
+		invalid,
+	);
+	assert.equal(f.supplier.mock.callCount(), 1);
+	assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+	assert.equal(fs.existsSync(local.kubeRequests), false);
+});
+
+test("Apply verifies supplied history before Gate and never retries the first PR", (t) => {
+	const f = reviewedP3Fixture();
+	const git = t.mock.fn(probeCheckout(t, f, "missing head"));
+	protectedTree(t, f, undefined, undefined, git);
+	assert.throws(() => initialScope(f.executorSha, "apply"), invalid);
+	assert.deepEqual(f.reads, probeRoutes(f).slice(0, 1));
+	assert.equal(f.supplies.length, 1);
+	assert.equal(git.mock.callCount(), 15);
+});
+
+// The second executor checkout must stand on its own. Leave all eight
+// public responses available so an archive fallback would be observable.
+for (const [action, mode, reads] of [
+	["pending", "archive only", 0],
+	["pending", "wrong checkout", 0],
+	["pending", "extra merged file", 0],
+	["pending", "untracked", 0],
+	["model", "missing parent", 0],
+	["model", "missing directory", 0],
+	["model", "borrowed objects", 0],
+	["model", "missing head", 1],
+	["model", "wrong reviewed blob", 1],
+	["final", "shallow", 0],
+	["final", "wrong base", 1],
+	["final", "extra reviewed file", 1],
+]) {
+	test(`executor ${action} refuses ${mode} without an archive fallback`, (t) => {
+		const f = reviewedP3Fixture();
+		protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+		const scope = readReviewedP3Scope(f.get, f.executorSha, "apply", f.now);
+		const start = f.reads.length;
+		const runId = "51381248655";
+		const open = () =>
+			initialPreflightWindow(
+				{ namespace: f.record.namespace, sourceCommit: f.record.sourceSha },
+				String(scope.deadline),
+				{
+					executorSha: f.executorSha,
+					reviewId: scope.reviewId,
+					deadline: scope.deadline,
+					pendingAt: f.now,
+					runId,
+					attempt: "1",
+				},
+				{
+					GITHUB_SHA: f.executorSha,
+					GITHUB_RUN_ID: runId,
+					GITHUB_RUN_ATTEMPT: "1",
+				},
+			);
+		assert.throws(
+			action === "model" ? open : () => initialScope(f.executorSha, action),
+			invalid,
+		);
+		assert.deepEqual(f.reads.slice(start), probeRoutes(f).slice(0, reads));
+		assert.equal(f.supplies.length, 0);
+		assert.equal(f.loads, 0);
+	});
+}
+
+test("executor rechecks the PR, all matching gates, protected main and quota on each operation", (t) => {
+	const f = reviewedP3Fixture();
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const routes = probeRoutes(f);
+	const original = initialScope(f.executorSha, "pending");
+	assert.deepEqual(f.reads, routes);
+	for (const [round, mutate] of [
+		[1, (rows) => rows.push(rows[0])],
+		[1, (rows) => (rows[0].head.sha = "c".repeat(40))],
+		[2, (checks) => (checks.total_count = 2)],
+		[2, (checks) => (checks.check_runs[0].conclusion = "failure")],
+		[
+			2,
+			(checks) =>
+				(checks.check_runs[0].completed_at = new Date(f.mergedAt + 1000)
+					.toISOString()
+					.replace(".000Z", "Z")),
+		],
+		[3, (main) => (main.protected = false)],
+		[3, (main) => (main.commit.sha = "f".repeat(40))],
+	]) {
+		const start = f.reads.length;
+		const route = routes[round - 1];
+		const response = f.responses.get(route);
+		const changed = structuredClone(response);
+		mutate(changed);
+		f.responses.set(route, changed);
+		assert.throws(() => initialScope(f.executorSha, "model"), invalid);
+		assert.deepEqual(f.reads.slice(start), routes.slice(0, round));
+		f.responses.set(route, response);
+	}
+	for (const [round, header] of [
+		[1, "200 core 60 1"],
+		[1, "200 core 60 "],
+		[2, "200 core 60 0"],
+		[2, "304 core 60 20"],
+		[3, "200 core 5000 100"],
+	]) {
+		const start = f.reads.length;
+		f.quota = (route) =>
+			route === routes[round - 1] ? header : "200 core 60 15";
+		assert.throws(() => initialScope(f.executorSha, "final"), invalid);
+		assert.deepEqual(f.reads.slice(start), routes.slice(0, round));
+	}
+	f.quota = (route) => "200 core 60 " + (2 - routes.indexOf(route));
+	const final = initialScope(f.executorSha, "final");
+	assert.equal(final.reviewId, original.reviewId);
+	assert.equal(reviewedP3Window(final).deadline, original.applyDeadline);
 });
 
 const checkpoint = (x) =>
