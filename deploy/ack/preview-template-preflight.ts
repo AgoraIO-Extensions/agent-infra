@@ -9,12 +9,12 @@ import { workloadResourceConfigurationHashV1 } from "../../packages/platform-cor
 import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { checkInitialPreflightJob, initialPreflightWindow } from "./preview-initial-evidence.ts";
-import { initialExecutionId, initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
+import { initialExecutionId, initialMeasurement, readInitialAccount, runInitialMeasurement } from "./preview-initial-measurement.ts";
 import type { P3Input } from "./preview-deployment-inputs.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
-import { checkInitialRelayBinding, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
+import { checkInitialRelayBinding, checkInitialTurn, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -31,7 +31,8 @@ const save = (file: string, bytes: Buffer | string) => {
 };
 
 type Client = (args: string[], input?: string) => string;
-type Measurement = { job: any; directory: string };
+type InitialFiles = NonNullable<Awaited<ReturnType<typeof initialFiles>>>;
+type Measurement = { job: any; directory: string; initial?: InitialFiles["hashes"] & { resourcesSha256: string } };
 const templates = ["codex", "claude", "opencode", "pi"] as const;
 const minValidityMs = 300_000;
 type Validity = { validatedAt: number; validUntil: number };
@@ -171,14 +172,14 @@ type Prepared = {
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
-	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>; policy: object };
+	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>;
+		policy: object; checkCapacity?(id: string, directory: string, bytes: Buffer): void };
 	named?: { runId: string; attempt: string; job: object; reuseBefore: number };
 	sessionCompute?: "eci" | "acs";
 };
 
-// The protected p3 runner can record an intent but has no authority to
-// establish acceptance. Neither a local file nor a zero exit can advance the
-// batch or the Claude pair. Other slots keep their normal result handling.
+// Neither a local file nor a zero exit can advance the batch or the Claude
+// pair. Other slots keep their normal result handling.
 function stopUnconfirmedMeasurement(log: number, result: Awaited<ReturnType<typeof runInitialMeasurement>>): never {
 	const { status, stderr, timedOut, signal } = result;
 	const diagnostic = readPreviewPreflightFailure(status, stderr) ??
@@ -192,12 +193,14 @@ function stopUnconfirmedMeasurement(log: number, result: Awaited<ReturnType<type
 // the exact files it checked while the temporary directory still exists,
 // including when a child lost its answer during cleanup. These hashes are
 // for reconciliation only, never a substitute for an authorised read.
-async function initialFileLog(job: Measurement["job"], app: string | undefined, policy: object, compute?: "acs" | "eci") {
+async function initialFiles(job: Parameters<typeof readInitialResultFiles>[0] & { driver: string; worktree: string },
+	app: string | undefined, policy: object, log: number, compute?: "acs" | "eci") {
 	const directory = job.outputDirectory;
 	const prefix = "initial-local executionSha256=" + hash(Buffer.from(initialExecutionId(job.initialMeasurement))) + " ";
 	try {
-		if (!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false })) return "";
-		const { raw, hashes } = await readInitialResultFiles(job);
+		if (!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false })) return;
+		const files = await readInitialResultFiles(job);
+		const { raw } = files;
 		assert(app && app === job.worktree && policy);
 		const validator = await loadAppSourceModule(app, "deploy/ack/template-validation.mjs", [
 			"readSingleAgentTemplateValidationInput", "assertTemplateCapacityReceipt", "templatePreflightValidationReceipt",
@@ -214,15 +217,59 @@ async function initialFileLog(job: Measurement["job"], app: string | undefined, 
 		const receipt = json(capacity);
 		assert(receipt.submittedAt === raw.submittedAt && (!compute || item.capacityFileSha256 === hash(capacity)));
 		validator.assertTemplateCapacityReceipt(receipt, projected, expected, sourceSha, compute, policy);
-		return prefix + JSON.stringify({ ...hashes, candidateSha256: item.candidateFileSha256,
-			preflightSha256: item.preflightFileSha256, capacitySha256: hash(capacity) }) + "\n";
+		const hashes = { ...files.hashes, candidateSha256: item.candidateFileSha256 as string,
+			preflightSha256: item.preflightFileSha256 as string, capacitySha256: hash(capacity) };
+		writeFileSync(log, prefix + JSON.stringify(hashes) + "\n");
+		return { files, hashes, capacity };
 	} catch {
-		return prefix + "unavailable\n";
+		writeFileSync(log, prefix + "unavailable\n");
 	}
 }
 
+function confirmInitialResult(value: unknown, local: InitialFiles) {
+	const { files, hashes } = local;
+	const { cleanup } = files;
+	const { candidateSha256, preflightSha256, capacitySha256 } = hashes;
+	const turn = checkInitialTurn((value as { turn: unknown }).turn, files, candidateSha256);
+	assert(cleanup !== "unavailable" && Object.values(cleanup.states).every(state => state === "absent" || state === "deleted") &&
+		isDeepStrictEqual(value, { turn, cleanup, preflightSha256, capacitySha256 }));
+	return { turn, cleanup };
+}
+
+function confirmInitialAccounts(turn: ReturnType<typeof checkInitialTurn>, log: number) {
+	const { executionId, intentSha256, hostSessionRefSha256 } = turn;
+	for (const operation of turn.operations) {
+		const { operationSha256, attemptSha256, usage } = operation;
+		let decisions;
+		try {
+			const { authorized, payerConfirmed, modelAccepted, settled, ...binding } =
+				readInitialAccount(executionId, operationSha256, attemptSha256);
+			assert(isDeepStrictEqual(binding, { executionId, intentSha256, hostSessionRefSha256, ...operation }));
+			decisions = { authorized, payerConfirmed, modelAccepted, settled };
+			assert(Object.values(decisions).every(value => typeof value === "boolean"));
+		} catch {
+			writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...operation, account: "unknown" }) + "\n");
+			throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+		}
+		writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...operation, ...decisions }) + "\n");
+		assert(decisions.authorized && decisions.payerConfirmed && decisions.modelAccepted && decisions.settled &&
+			usage !== "unreported" && Object.keys(usage).length > 0);
+	}
+}
+
+function checkInitialOriginals({ job, directory, initial }: Measurement) {
+	assert(initial && hash(privateBytesSync(join(directory, "submit-intent.json"))) === initial.intentSha256 &&
+		hash(privateBytesSync(join(directory, "owned-resource-identities.json"))) === initial.resourcesSha256 &&
+		hash(privateBytesSync(join(directory, "in-flight.json"))) === initial.checkpointSha256 &&
+		hash(privateBytesSync(join(directory, "template-model-preflight.receipt.json"))) === initial.rawSha256 &&
+		hash(privateBytesSync(join(directory, "template-validation-" + job.templateId + ".candidate.json"))) === initial.candidateSha256 &&
+		hash(privateBytesSync(join(directory, "template-model-validation.receipt.json"))) === initial.preflightSha256 &&
+		hash(privateBytesSync(join(directory, "runtime-capacity.receipt.json"))) === initial.capacitySha256,
+	"PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
+}
+
 async function measureInitial({ prepared, stage, workspace, env, log, check, assertMaterialsCurrent, sessionCompute }: Prepared,
-	approval: InitialRelay, batch: NonNullable<Prepared["initialBatch"]>): Promise<never> {
+	approval: InitialRelay, batch: NonNullable<Prepared["initialBatch"]>): Promise<Measurement[]> {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	assert(log !== undefined && assertMaterialsCurrent && prepared.length === templates.length &&
 		isDeepStrictEqual([...batch.jobs.keys()], templates), failure);
@@ -246,26 +293,43 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		assert(!lstatSync(directory, { throwIfNoEntry: false }), failure);
 		return { file, bytes, job, directory, window };
 	});
-	const { file, bytes, job, directory, window: checked } = jobs[0]!;
-	// Open this template's own window only when it can actually start.
-	const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env) : checked;
-	check();
-	assertMaterialsCurrent();
-	window.check();
-	checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
-	assert(privateBytesSync(file).equals(bytes) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
-	const measurement = initialMeasurement(batch.publicKey);
-	const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
-	const run = save(join(stage, job.templateId + "-r1.json"), input);
-	writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + approval.runId +
-		"/" + approval.attempt + " measure=" + measurement.measureId + "\n");
-	window.check();
-	const result = await runInitialMeasurement(workspace, run, input, measurement,
-		{ ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until });
-	const original = { ...job, outputDirectory: directory, initialMeasurement: measurement, initialRelay: approval };
-	writeFileSync(log, await initialFileLog(original, env.AGENT_INFRA_SOURCE_WORKTREE, batch.policy, sessionCompute));
-	writeFileSync(log, previewMeasurementIntentLog(original, approval, directory));
-	return stopUnconfirmedMeasurement(log, result);
+	const confirmed: Measurement[] = [];
+	for (const { file, bytes, job, directory, window: checked } of jobs) {
+		// Open this template's own window only when it can actually start.
+		const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env) : checked;
+		check();
+		assertMaterialsCurrent();
+		window.check();
+		checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
+		confirmed.forEach(checkInitialOriginals);
+		assert(privateBytesSync(file).equals(bytes) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
+		const measurement = initialMeasurement(batch.publicKey);
+		assert(!confirmed.some(item => item.job.initialMeasurement.measureId === measurement.measureId), failure);
+		const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
+		const run = save(join(stage, job.templateId + "-r1.json"), input);
+		writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + approval.runId +
+			"/" + approval.attempt + " measure=" + measurement.measureId + "\n");
+		window.check();
+		const result = await runInitialMeasurement(workspace, run, input, measurement,
+			{ ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until });
+		const original = { ...job, outputDirectory: directory, initialMeasurement: measurement, initialRelay: approval };
+		const local = await initialFiles(original, env.AGENT_INFRA_SOURCE_WORKTREE, batch.policy, log, sessionCompute);
+		let accepted = false;
+		try {
+			assert(result.status === 0 && !result.signal && !result.timedOut && result.result && local && batch.checkCapacity);
+			const { turn, cleanup } = confirmInitialResult(result.result, local);
+			const { scope } = local.files;
+			writeFileSync(log, "initial-model-egress " + JSON.stringify({ scope, submitted: "accepted", cleanup }) + "\n");
+			accepted = true;
+			confirmInitialAccounts(turn, log);
+			batch.checkCapacity(job.templateId, directory, local.capacity);
+			confirmed.push({ job: original, directory, initial: { ...local.hashes, resourcesSha256: cleanup.sha256 } });
+		} catch {
+			if (!accepted) writeFileSync(log, previewMeasurementIntentLog(original, approval, directory));
+			return stopUnconfirmedMeasurement(log, result);
+		}
+	}
+	return confirmed;
 }
 
 export function measurePreparedPreviewJobs(input: Prepared) {
@@ -591,7 +655,11 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent: namedP3 ? () => { assertMaterialsCurrent?.(); checkReuse(); } : assertMaterialsCurrent,
-				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy },
+				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy,
+					checkCapacity(id, output, bytes) {
+						const row = rows.find(item => item.id === id)!;
+						checkCapacity(row, profileFor(expected(row, output), bytes), bytes);
+					} },
 				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore } : undefined,
 				sessionCompute: compute?.session,
 			});
@@ -648,6 +716,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	const expectations = approval(measurements.map(item => expected(binding.find(row => row.id === item.job.templateId)!, item.directory)));
 	assert((await validateTemplateValidationExpectations(expectations, { acs: Boolean(compute) })).pass, failure);
 	const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
+	if (initialRelay) assert(isDeepStrictEqual(adopted.map(item => item.templateId), templates), failure);
 	const current: ResultSnapshot = { source: sourceSha, capacity: inputHash, files: {}, ...(compute && { codexOnly: true }) };
 	const evidenceFile = (name: string, bytes: Buffer) => { current.files[name] = bytes.toString("base64"); };
 	const adoptedAt = Date.now();
@@ -655,10 +724,18 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		assert(input.candidate.validatedAt <= adoptedAt && input.candidate.validUntil > adoptedAt + 60_000, failure);
 		const id = input.templateId;
 		const measurement = measurements.find(item => item.job.templateId === id)!;
-		const bytes = readFileSync(join(measurement.directory, "runtime-capacity.receipt.json"));
+		const capacityFile = join(measurement.directory, "runtime-capacity.receipt.json");
+		const bytes = initialRelay ? privateBytesSync(capacityFile) : readFileSync(capacityFile);
+		if (initialRelay) {
+			checkInitialOriginals(measurement);
+			const original = measurement.initial!;
+			assert(input.candidate.executionId === initialExecutionId(measurement.job.initialMeasurement) &&
+				hash(input.candidateBytes) === original.candidateSha256 && hash(input.preflightBytes) === original.preflightSha256 &&
+				hash(bytes) === original.capacitySha256, failure);
+		}
 		const row = binding.find(row => row.id === id)!;
 		const record = expected(row, measurement.directory);
-		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(record.preflightFile)), record, sourceSha, compute?.session,
+		assertTemplateCapacityReceipt(json(bytes), json(initialRelay ? input.preflightBytes : readFileSync(record.preflightFile)), record, sourceSha, compute?.session,
 			initialRelay ? policy : undefined);
 		const profile = profileFor(record, bytes);
 		checkCapacity(row, profile, bytes);

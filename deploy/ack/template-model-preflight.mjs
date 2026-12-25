@@ -1184,6 +1184,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	let portForward;
 	let untrackedSecretAttempted = false, untrackedPodAttempted = false;
 	let firstFailure;
+	let initialResult;
+	const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 	const lifecycle = protectedMeasurement && protectedTemplateLifecycle(reservation, { ...job, name, identityFile, publicKey });
 	const identityBytes = () => JSON.stringify({ schemaVersion: 1, kind: "ack-template-owned-resources", templateId: job.templateId,
 		sourceCommit: job.sourceCommit, imageDigest: job.imageDigest, namespace: job.namespace, owner, resources: [...identities.values()] }) + "\n";
@@ -1383,6 +1385,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			requireProtectedCapacity(projectTemplateCapacity(job, controlResources(job), measurementPod, startingLayout.layout, computeInstance));
 		}
 		let runnerDiagnostic;
+		let runnerResult;
 		const runRunner = async () => {
 			initial?.check();
 			runnerDiagnostic = undefined;
@@ -1409,6 +1412,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			const child = spawn(process.execPath, ["--experimental-strip-types", runner, generatedJob,
 				"--managed-port-forward", ...(diagnosticFlag ? [diagnosticFlag] : [])],
 				{ stdio: diagnosticFlag ? ["ignore", "ignore", "ignore", "ipc", "pipe"] : [io, io, io, "ipc"] });
+			const returned = measurement?.initialResultChannel(child);
 			let diagnostic = "";
 			if (diagnosticFlag) {
 				const diagnosticPipe = child.stdio[4];
@@ -1443,8 +1447,11 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 				initial?.check();
 				portForward = await startPortForward();
 				initial?.check();
+				returned?.start();
 				await new Promise((resolve, reject) => child.send("port-forward-ready", error => error ? reject(error) : resolve()));
-				return await exited;
+				const status = await exited;
+				if (returned) runnerResult = returned.afterClose();
+				return status;
 			} finally {
 				child.kill();
 			}
@@ -1468,8 +1475,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		let measured;
 		try {
 			if (initial) {
-				const { readInitialRunnerResult } = await import("./template-model-egress.ts");
-				measured = await readInitialRunnerResult(runnerJob);
+				const { readInitialRunnerResult, checkInitialTurn } = await import("./template-model-egress.ts");
+				const { privateBytesSync } = await import("./private-input.ts");
+				const files = await readInitialRunnerResult(runnerJob);
+				const candidate = privateBytesSync(join(job.outputDirectory, `template-validation-${job.templateId}.candidate.json`));
+				runnerResult = checkInitialTurn(runnerResult, files, digest(candidate));
+				measured = files.raw;
 			} else {
 				measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
 			}
@@ -1499,8 +1510,10 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			measured.validatedAt < measured.submittedAt ||
 			!Number.isSafeInteger(measured.modelOperationCount) || measured.modelOperationCount < 1)
 			throw new Error("CAPACITY_MEASUREMENT_INVALID");
-		await writeFile(join(job.outputDirectory, "template-model-validation.receipt.json"),
-			JSON.stringify((app?.validationReceipt ?? templatePreflightValidationReceipt)({ ...measured, ...(validationTarget ? { validationTarget } : {}) })) + "\n",
+		const preflightBytes = JSON.stringify((app?.validationReceipt ?? templatePreflightValidationReceipt)({
+			...measured, ...(validationTarget ? { validationTarget } : {}),
+		})) + "\n";
+		await writeFile(join(job.outputDirectory, "template-model-validation.receipt.json"), preflightBytes,
 			{ mode: 0o600, flag: "wx" });
 		if (pvc) {
 			const instances = (value) => value.status.containerStatuses.map((item) => [item.name, item.containerID]).sort();
@@ -1508,13 +1521,15 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		}
 		if (startingLayout.node) assert.equal(terminalLayout.node?.metadata.uid, startingLayout.node.metadata.uid, "EXECUTOR_LAYOUT_NODE_DRIFT");
 		if (protectedCapacity) assert.equal(terminalLayout.sha256, startingLayout.sha256, "PREFLIGHT_TERMINAL_CAPACITY_DRIFT");
-		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), JSON.stringify({
+		const capacityBytes = JSON.stringify({
 			...projectTemplateCapacity(job, controlResources(job), observed, terminalLayout.layout, computeInstance),
 			...(mirror && { imageTransport: qualificationImageTransportEvidence(scope) }),
 			maximumConcurrentExecutions: 1, terminalStatus: "completed", replyMatched: true,
 			modelOperationCount: measured.modelOperationCount,
 			submittedAt: measured.submittedAt, completedAt: measured.validatedAt,
-		}) + "\n", { mode: 0o600, flag: "wx" });
+		}) + "\n";
+		await writeFile(join(job.outputDirectory, "runtime-capacity.receipt.json"), capacityBytes, { mode: 0o600, flag: "wx" });
+		if (initial) initialResult = { turn: runnerResult, preflightSha256: digest(preflightBytes), capacitySha256: digest(capacityBytes) };
 		await lifecycle?.storeSuccess();
 	} catch (error) {
 		if (initial) firstFailure = error;
@@ -1593,6 +1608,14 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 			if (previousStage !== undefined) setProductionStage(previousStage);
 			if (previousPreviewStage !== undefined) setPreviewStage(previousPreviewStage);
 		}
+	}
+	if (measurement) {
+		const states = Object.fromEntries([...identities].map(([kind, entry]) => [kind, entry.state]));
+		assert(initialResult && identities.size === 5 &&
+			["Secret", "ServiceAccount", "NetworkPolicy", "PersistentVolumeClaim", "Pod"].every(kind =>
+				owned.get(kind) && owned.get(kind) === identities.get(kind)?.uid && ["absent", "deleted"].includes(states[kind])),
+		"PREFLIGHT_CLEANUP_FAILED");
+		await measurement.sendInitialResult({ ...initialResult, cleanup: { sha256: digest(identityBytes()), states } });
 	}
 	return sessionCompute;
 }
