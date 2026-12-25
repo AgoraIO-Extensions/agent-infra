@@ -25,6 +25,26 @@ function checkNodeReferences(value: any, name: string) {
 	for (const child of Object.values(value)) checkNodeReferences(child, name);
 }
 
+// Pods (including Helm hooks) and ECI caches use separate Helm values.
+// Check the effective selection on each consumer of the merged render.
+function checkInitialPullConsumers(documents: Record<string, any>[], namespace: string, name: string) {
+	let pods = 0;
+	for (const { kind, spec } of documents) {
+		if (kind === "ImageCache") {
+			assert(Array.isArray(spec?.images) && spec.images.length > 0 &&
+				isDeepStrictEqual(spec.imagePullSecrets, [namespace + ":" + name]));
+			continue;
+		}
+		if (!["Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob"].includes(kind)) continue;
+		const workload = kind === "CronJob" ? spec?.jobTemplate?.spec : spec;
+		const pod = kind === "Pod" ? spec : workload?.template?.spec;
+		assert(Array.isArray(pod?.containers) && pod.containers.length > 0 &&
+			isDeepStrictEqual(pod.imagePullSecrets, [{ name }]));
+		pods++;
+	}
+	assert(pods > 0);
+}
+
 // The sealed ordinary package fixes the two distinct selections. Only after
 // the network gate are their bytes available in the existing projection.
 export async function verifyInitialRegistrySelection(
@@ -70,15 +90,17 @@ export async function verifyInitialRegistrySelection(
 		const app = lane.standardTemplateRegistry.credentialsSecretRef;
 		const application = items[app.name];
 		const other = application.keys[app.key];
-		assert(typeof name === "string" && name === initial.name && /^[a-z0-9][a-z0-9.-]*$/u.test(name) &&
+		// The Worker also uses this name for Agent and Session Pods (workloadImagePullSpecV1).
+		assert(typeof name === "string" && name === initial.name && name.length <= 253 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/u.test(name) &&
 			// config/api and config/worker are also projected into processes.
-			node.type === type && Object.keys(node.keys).length === 1 && unique(file) && file.startsWith("material/") &&
+			node.type === type && node.keep !== false && Object.keys(node.keys).length === 1 && unique(file) && file.startsWith("material/") &&
 			entries.filter(item => item.type === type || Object.hasOwn(item.keys, key)).length === 1 &&
 			typeof app.name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(app.name) &&
 			typeof app.key === "string" && /^[a-zA-Z0-9_.-]+$/u.test(app.key) &&
 			app.name !== name && (application.type === undefined || application.type === "Opaque") && unique(other) && file !== other);
 		const pull = renderedInitialRegistrySecret({ name, namespace: binding.namespace, release: lane.release }, documents);
 		checkNodeReferences(documents, name);
+		checkInitialPullConsumers(documents, binding.namespace, name);
 		const matches = documents.filter(doc => doc.kind === "Secret" && doc.metadata.name === app.name);
 		const match = matches[0];
 		assert(matches.length === 1 && match && match.apiVersion === "v1" && match.type === "Opaque" &&

@@ -101,7 +101,10 @@ export function renderedInitialRegistrySecret(
 	const content = secret.data[key];
 	const { annotations } = secret.metadata;
 	const secrets = documents.filter(document => document?.kind === "Secret");
+	// Only the installer can retire the item before handoff. A matching
+	// omission on the live object must not opt it into Helm cleanup.
 	assert(Object.keys(secret.data).length === 1 && !Object.hasOwn(secret, "stringData") &&
+		annotations?.["helm.sh/resource-policy"] === "keep" &&
 		["uid", "resourceVersion", "deletionTimestamp", "deletionGracePeriodSeconds", "ownerReferences", "finalizers"].every(k => !Object.hasOwn(secret.metadata, k)) &&
 		Buffer.from(content, "base64").toString("base64") === content &&
 		(annotations?.[releaseName] === undefined || annotations[releaseName] === release) &&
@@ -140,7 +143,6 @@ export function readInitialPreviewRegistrySecret(
 		empty(meta.ownerReferences) && empty(meta.finalizers) &&
 		Object.entries(labels).every(([k, v]) => meta.labels?.[k] === v) &&
 		Object.entries(expected).every(([k, v]) => meta.annotations?.[k] === v) &&
-		meta.annotations?.["helm.sh/resource-policy"] === annotations?.["helm.sh/resource-policy"] &&
 		!Object.hasOwn(live, "stringData") && isDeepStrictEqual(live.data, { [key]: content }), "REGISTRY_BOOTSTRAP_READBACK_INVALID");
 	return createHash("sha256").update(JSON.stringify([namespace, release, name, meta.uid, meta.resourceVersion, content])).digest("hex");
 }

@@ -154,6 +154,7 @@ function ordinary(value, uid) {
 		manageAdmissionPolicy: false,
 	};
 	put("values-p3.yaml", {
+		images: { pullSecrets: ["registry-reader"] },
 		configuration: { enabled: true },
 		chartSecrets: { enabled: true },
 		ingress: { enabled: true, className: "fixture-nginx" },
