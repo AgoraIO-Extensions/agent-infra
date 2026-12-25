@@ -17,6 +17,14 @@ export function initialMeasurement(publicKey: KeyObject) {
 
 export type InitialMeasurement = ReturnType<typeof initialMeasurement>;
 
+// Reserve the V4 Execution from the writer's one existing nonce. Even if the
+// runner disappears, only that Execution can belong to this measurement.
+// The Driver assigns its own operationRef and attemptRef later.
+export function initialExecutionId(measurement: InitialMeasurement) {
+	checkInitialMeasurement(measurement);
+	return "template-validation-" + measurement.measureId;
+}
+
 export function checkInitialMeasurement(value: InitialMeasurement) {
 	assert(value && typeof value.measureId === "string" &&
 		/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(value.measureId) &&

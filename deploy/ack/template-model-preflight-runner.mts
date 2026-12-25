@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { CODEX_SESSION_EXECUTOR_BINDING_ENV, parseCodexSessionExecutorBindingV1 } from "../../packages/agent-runtime/src/codex-session-executor-binding.ts";
 import * as contracts from "../../packages/contracts/src/runtime/index.ts";
 import {createWorkerRuntimeGrantSignerV4} from "../../apps/platform-worker/src/runtime-grant-signer-v4.ts";
-import { templatePreflightExpectedReply } from "./production-template-measurement.ts";
+import { effectiveTemplatePreflightRuntimeInputs, templatePreflightExpectedReply } from "./production-template-measurement.ts";
 import { createTemplateExecutionRenewal } from "./template-execution-renewal.mts";
 import { assertTemplatePreflightPlacement, observedPreflightComputeInstance, observedTrialEciInstance, readTemplateServiceToken } from "./template-model-preflight.mjs";
 import { workloadControlResourcesEqualV1, withoutAcsStorageDefaultV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
@@ -93,11 +93,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until);
-	const named = previewDiagnostics && c.namespace === "agent-infra-preview-p3" &&
-		(await import("./template-model-egress.ts")).isNamedP3Measurement(c);
+	const named = c.namespace === "agent-infra-preview-p3" &&
+		(await import("./template-model-egress.ts")).checkP3Measurement(c, previewDiagnostics, Boolean(initial));
 	const intentOnly = Boolean(initial || named);
 	if ((initial === undefined) !== (c.initialRelay === undefined) ||
 		(initial === undefined) !== (c.initialMeasurement === undefined) ||
+		(intentOnly && (c.relayKeyFile !== undefined || c.protectedValidationId !== undefined)) ||
 		(initial && (!managedForward || !process.connected))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	const protectedSubmit = c.namespace === "agent-infra";
 	if (protectedSubmit !== Boolean(protection) || (protection &&
@@ -216,12 +217,18 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 		transports.length !== 1 || transports[0].value !== c.transport || transports[0].valueFrom !== undefined
 	)) fail();
 	setStage("runtime-configuration-check");
-	const actualConfiguration = contracts.RuntimeModelConfigurationV4Schema.parse(JSON.parse(
-		nonSecretEnvironment("AGENT_INFRA_RUNTIME_MODEL_CONFIG")));
+	const modelConfig = nonSecretEnvironment("AGENT_INFRA_RUNTIME_MODEL_CONFIG");
+	const actualConfiguration = contracts.RuntimeModelConfigurationV4Schema.parse(JSON.parse(modelConfig));
 	const selected = actualConfiguration.modelOptions.find((option: any) => option.modelOptionId === c.modelOptionId);
 	if (actualConfiguration.configVersion !== c.runtimeConfigVersion || !selected ||
 		selected.model !== c.modelId || new URL(selected.endpoint).origin !== relay.origin ||
 		!selected.reasoningLevels.includes(c.reasoningLevel) || selected.protocol !== c.protocol) fail();
+	if (initial && (actualConfiguration.modelOptions.length !== 1 ||
+		actualConfiguration.defaultModelOptionId !== c.modelOptionId ||
+		actualConfiguration.defaultReasoningLevel !== c.reasoningLevel ||
+		selected.endpoint !== effectiveTemplatePreflightRuntimeInputs(c).modelEndpoint ||
+		selected.authentication !== (c.protocol === "openai-responses-v1" ? "bearer" : "api-key")))
+		throw new Error("PREFLIGHT_NETWORK_DRIFT");
 	if (!isDeepStrictEqual(actualConfiguration.paseoStdioCandidate, c.paseoStdioCandidate)) fail();
 	let stdioEvidence: { provider: string; paseoVersion: string; sessionLayout: string; stdioRelaySha256: string; driver: string } | undefined;
 	if (actualConfiguration.paseoStdioCandidate) {
@@ -281,7 +288,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			if (resume.sourceCommit !== c.sourceCommit || resume.imageDigest !== c.imageDigest) fail();
 		} catch(error: any) { if (error.code !== "ENOENT") throw error; }
 	}
-    const id = resume?.frozen.executionId ?? c.protectedValidationId ?? `template-validation-${randomUUID()}`;
+	const id = measurement ? measurement.initialExecutionId(c.initialMeasurement) :
+		resume?.frozen.executionId ?? c.protectedValidationId ?? `template-validation-${randomUUID()}`;
 	if (protectedSubmit && resume) fail();
 	const authorizationRecordId = resume?.authorizationRecordId ?? `isolated-validation-${randomUUID()}`;
 	const principal = { kind: "application", id: `isolated-validation-${randomUUID()}` };
@@ -392,17 +400,17 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 	let intentSha256: string | undefined;
  async function post(path: string, body: unknown, signal?: AbortSignal) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
-		if (path === "/internal/runtime/v4/turns" && intentOnly) {
+		if (path === "/internal/runtime/v4/turns") {
 			if (initial) {
 				initial.check();
 				if (!intentSha256) fail();
 				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-				checkInitialModelEgress(c, intentSha256, initial.deadline, runKubectl);
+				checkInitialModelEgress(c, intentSha256, modelConfig, initial.deadline, runKubectl);
 			}
-			// The eval signature binds the intent. It cannot establish model
-			// use, payer or ordering with revocation at acceptance. Do not hand
-			// headers or body to fetch, even inside the original window.
-			throw new Error("PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN");
+			// An eval signature cannot confer business authority. The p3
+			// issuer has no approved payer, purpose and Key version to bind
+			// here. Never fall back to a mounted key or a caller's file.
+			if (!privateKeyField) throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 		}
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,

@@ -85,7 +85,8 @@ if (role === "--preview-diagnostics") {
 } else {
 	assert.equal(role, "inner");
 	const [{ measurement }] = await once(process, "message");
-	const executionId = "template-validation-" + randomUUID();
+	const executionId =
+		"template-validation-" + (measurement?.measureId ?? randomUUID());
 	note("inner", executionId);
 	const owner = randomUUID();
 	const name = "ack-preflight-" + templateId + "-" + owner.slice(0, 8);

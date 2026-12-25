@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
 	p3Application,
@@ -9,6 +10,43 @@ import { initialRelayBinding } from "../../deploy/ack/template-model-egress.ts";
 
 // The selected App may be staged separately from the dispatch workspace.
 export const p3AppSource = resolve(import.meta.dirname, "../..");
+
+// Keep the fixed App scripts separate from the dispatch executor.
+// Never fetch from a shallow checkout or silently fall back to HEAD.
+export async function fixedP3App(directory) {
+	const env = { ...process.env, GIT_NO_LAZY_FETCH: "1" };
+	if (
+		spawnSync("git", ["cat-file", "-e", p3Application], { env }).status !== 0
+	) {
+		assert.equal(
+			execFileSync("git", ["rev-parse", "--is-shallow-repository"], {
+				encoding: "utf8",
+				env,
+			}).trim(),
+			"true",
+		);
+		return;
+	}
+	const app = join(directory, "fixed-app");
+	await mkdir(app, { mode: 0o700 });
+	execFileSync("tar", ["-xf", "-", "-C", app], {
+		input: execFileSync(
+			"git",
+			[
+				"archive",
+				p3Application,
+				"deploy/ack",
+				"deploy/release",
+				"package.json",
+			],
+			{ env, maxBuffer: 16 * 1024 * 1024 },
+		),
+	});
+	for (const dependency of ["packages", "apps", "node_modules"])
+		await symlink(join(p3AppSource, dependency), join(app, dependency));
+	return app;
+}
+
 export const p3Run = {
 	GITHUB_RUN_ID: "421",
 	GITHUB_RUN_ATTEMPT: "1",

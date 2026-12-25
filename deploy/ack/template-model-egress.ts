@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
-import { checkInitialMeasurement, checkInitialRuntime, type InitialMeasurement } from "./preview-initial-measurement.ts";
+import { checkInitialRuntime, initialExecutionId, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
@@ -33,10 +33,18 @@ export type InitialRelay = ReturnType<typeof initialRelayBinding> & { pendingAt:
 
 // The Claude SDK companion and the stdio candidate are two independent
 // measurements. Neither is an ordinary batch retry.
-export function isNamedP3Measurement(job: { namespace: string; sourceCommit: string; templateId: string;
+function isNamedP3Measurement(job: { namespace: string; sourceCommit: string; templateId: string;
 	transport?: string; paseoStdioCandidate?: unknown }) {
 	return job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application &&
 		(Boolean(job.paseoStdioCandidate) || (job.templateId === "claude" && job.transport === "paseo-sdk-pod"));
+}
+
+// The installed ordinary stage reuses its archive. A missing install
+// window must not turn either child into an unrestricted ordinary sender.
+export function checkP3Measurement(job: Parameters<typeof isNamedP3Measurement>[0], preview: boolean, initial: boolean) {
+	const named = isNamedP3Measurement(job);
+	if (job.sourceCommit === p3Application) assert(preview && initial !== named, drift);
+	return named;
 }
 
 export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, approval: InitialRelay, deadline?: number) {
@@ -61,10 +69,7 @@ type Kube = (args: string[], timeout: number) => string;
 type Attempt = InitialRelay | { runId: string; attempt: string; startedAt: number };
 function readIntent(job: Measurement, approval: Attempt, directory: string) {
 	const initial = "pendingAt" in approval;
-	if (initial) {
-		assert(job.initialMeasurement, drift);
-		checkInitialMeasurement(job.initialMeasurement);
-	} else {
+	if (!initial) {
 		assert(isNamedP3Measurement(job) && approval.attempt === "1" && /^[1-9]\d{0,15}$/u.test(approval.runId), drift);
 	}
 	const bytes = privateBytesSync(join(directory, "submit-intent.json"));
@@ -87,7 +92,8 @@ function readIntent(job: Measurement, approval: Attempt, directory: string) {
 			intent.frozen.traceId, intent.frozen.principal?.id, intent.frozen.agentId, intent.frozen.turnId,
 			intent.frozen.conversationId, intent.frozen.keyBinding?.ciphertextRef].every(id => typeof id === "string" && id) &&
 		intent.frozen.sessionGeneration === 1 && intent.frozen.hostSessionRef === null && intent.frozen.keyBinding.version === 1 &&
-		sha(intent.requestDigest) && (!initial || (intent.templateId === job.templateId &&
+		sha(intent.requestDigest) && (!initial || (job.initialMeasurement && intent.templateId === job.templateId &&
+			intent.frozen.executionId === initialExecutionId(job.initialMeasurement) &&
 			[containerSha256, networkPolicyUidSha256, networkPolicySpecSha256].every(sha) &&
 			isDeepStrictEqual(intent.initialRelay, approval) && isDeepStrictEqual(intent.initialMeasurement, job.initialMeasurement))) &&
 		intent.frozen.operation?.kind === "execution" && intent.frozen.operation.id === intent.frozen.executionId &&
@@ -131,7 +137,7 @@ function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
 
 // Check the deployed policy and the actual instance against the original
 // layout. This is not a second DNS/TLS client or a grant to send a Turn.
-export function checkInitialModelEgress(job: Runner, intentSha256: string, deadline: number, kube: Kube) {
+export function checkInitialModelEgress(job: Runner, intentSha256: string, modelConfig: string, deadline: number, kube: Kube) {
 	const current = () => {
 		checkInitialRelayBinding(job, process.env, job.initialRelay, deadline);
 		assert(!lstatSync(join(job.outputDirectory, "in-flight.json"), { throwIfNoEntry: false }), drift);
@@ -143,10 +149,47 @@ export function checkInitialModelEgress(job: Runner, intentSha256: string, deadl
 		return JSON.parse(kube(["get", resource, job.containerName, "-o", "json"], Math.min(10_000, left)));
 	};
 	current();
-	const pod = read("pod");
+	const pod: Runtime = read("pod");
 	checkInitialRuntime(job, pod);
+	const name = "AGENT_INFRA_RUNTIME_MODEL_CONFIG";
+	const selected = pod.spec.containers[0]?.env?.filter(entry => entry.name === name);
+	assert(modelConfig && isDeepStrictEqual(selected, [{ name, value: modelConfig }]), drift);
 	checkNetwork(job, pod, read("networkpolicy"));
 	current();
+}
+
+// The writer's work directory is temporary. Copy only the matching child's
+// resource states into its protected log, never infer success from process
+// exit, and never lose the intent when cleanup evidence is incomplete.
+function reportedCleanup(directory: string, job: Measurement, intent: {
+	podUid: string; networkPolicyUidSha256: string; frozen: { agentId: string };
+}) {
+	try {
+		const bytes = privateBytesSync(join(directory, "owned-resource-identities.json"));
+		const record = JSON.parse(bytes.toString());
+		const { owner, resources } = record;
+		const kinds = ["Secret", "ServiceAccount", "NetworkPolicy", "PersistentVolumeClaim", "Pod"];
+		assert(record.schemaVersion === 1 && record.kind === "ack-template-owned-resources" &&
+			record.templateId === job.templateId && record.sourceCommit === job.sourceCommit &&
+			record.namespace === job.namespace && record.imageDigest === job.imageDigest &&
+			typeof owner === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(owner) &&
+			Array.isArray(resources) && resources.length === kinds.length &&
+			bytes.equals(Buffer.from(JSON.stringify(record) + "\n")));
+		const suffix = job.templateId + "-" + owner.slice(0, 8);
+		assert(intent.frozen.agentId === "template-validation-agent-" + suffix);
+		const states = Object.fromEntries(kinds.map((kind, index) => {
+			const resource = resources[index];
+			assert(resource.kind === kind && resource.name === "ack-preflight-" + suffix &&
+				typeof resource.uid === "string" && resource.uid &&
+				["created", "deleted", "absent", "cleanup-unverified"].includes(resource.state));
+			if (kind === "Pod") assert(resource.uid === intent.podUid);
+			if (kind === "NetworkPolicy") assert(hash(resource.uid) === intent.networkPolicyUidSha256);
+			return [kind, resource.state];
+		}));
+		return { sha256: hash(bytes), states };
+	} catch {
+		return "unavailable";
+	}
 }
 
 // No authorised acceptance can be recovered from the child directory.
@@ -155,8 +198,9 @@ export function checkInitialModelEgress(job: Runner, intentSha256: string, deadl
 export function previewMeasurementIntentLog(job: Measurement, approval: Attempt, directory: string) {
 	const label = "pendingAt" in approval ? "initial-model-egress" : job.paseoStdioCandidate ? "paseo-stdio" : "claude-paseo";
 	try {
-		const { scope } = readIntent(job, approval, directory);
-		return label + " " + JSON.stringify({ scope, submitted: "unknown" }) + "\n";
+		const { scope, intent } = readIntent(job, approval, directory);
+		const cleanup = "pendingAt" in approval ? reportedCleanup(directory, job, intent) : undefined;
+		return label + " " + JSON.stringify({ scope, submitted: "unknown", cleanup }) + "\n";
 	} catch {
 		return label + " unavailable\n";
 	}
