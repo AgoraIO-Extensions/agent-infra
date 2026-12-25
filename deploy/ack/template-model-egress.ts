@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
-import { checkInitialRuntime, initialExecutionId, type InitialMeasurement } from "./preview-initial-measurement.ts";
+import { checkInitialRuntime, initialExecutionId, noteInitialProjection, type InitialMeasurement } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
@@ -123,6 +123,53 @@ function runnerIntent(job: Runner) {
 		intent.containerSha256 === hash(job.initialContainerId) && intent.networkPolicyUidSha256 === job.networkPolicyUidSha256 &&
 		intent.networkPolicySpecSha256 === job.networkPolicySpecSha256, drift);
 	return record;
+}
+
+// Read-only correlation for the owner before projection and for the writer
+// after cleanup. This file is not an independent Host answer. Never pass its
+// session or authorization record back to a signer or an event reader.
+type ResultJob = Measurement & {
+	initialMeasurement: InitialMeasurement; initialRelay: InitialRelay; outputDirectory: string;
+	modelId: string; runtimeConfigVersion: string; operatorApprovalRef: string;
+};
+
+async function resultFiles(job: ResultJob, { intent, scope }: ReturnType<typeof readIntent>) {
+	const directory = job.outputDirectory;
+	const executionId = initialExecutionId(job.initialMeasurement);
+	const { sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt } = intent;
+	const checkpoint = privateBytesSync(join(directory, "in-flight.json"));
+	const { RuntimeOperationResponseV4Schema } = await import("../../packages/contracts/src/runtime/index.ts");
+	const { templatePreflightExpectedReply } = await import("./production-template-measurement.ts");
+	const accepted = RuntimeOperationResponseV4Schema.parse(JSON.parse(checkpoint.toString()).accepted);
+	assert(accepted.operationId === executionId &&
+		accepted.result.outcome === "accepted" && ["running", "completed"].includes(accepted.result.status) &&
+		checkpoint.equals(Buffer.from(JSON.stringify({ sourceCommit, imageDigest, frozen, authorizationRecordId, submittedAt, accepted }) + "\n")), drift);
+	const bytes = privateBytesSync(join(directory, "template-model-preflight.receipt.json"));
+	const raw = JSON.parse(bytes.toString());
+	assert(raw.schemaVersion === 1 && raw.scope === "isolated-template-real-model" &&
+		raw.executionId === executionId && raw.hostSessionRefSha256 === hash(accepted.hostSessionRef) &&
+		raw.submittedAt === submittedAt && raw.sourceCommit === sourceCommit && raw.imageDigest === imageDigest &&
+		raw.operatorApprovalRef === job.operatorApprovalRef && raw.templateId === job.templateId &&
+		raw.modelId === job.modelId && raw.runtimeConfigVersion === job.runtimeConfigVersion &&
+		raw.configurationRevision === job.configurationRevision && raw.transport === job.transport &&
+		raw.terminalStatus === "completed" && raw.replyMatched === true && raw.replySha256 === hash(templatePreflightExpectedReply) &&
+		raw.resumedExistingExecution === false &&
+		Number.isSafeInteger(raw.validatedAt) && raw.validatedAt >= submittedAt &&
+		Array.isArray(raw.modelOperationRefs) && raw.modelOperationRefs.length > 0 && raw.modelOperationRefs.every(sha) &&
+		new Set(raw.modelOperationRefs).size === raw.modelOperationCount && raw.modelOperationCount === raw.modelOperationRefs.length, drift);
+	return { raw, hashes: { intentSha256: scope.intentSha256, checkpointSha256: hash(checkpoint), rawSha256: hash(bytes) } };
+}
+
+export async function readInitialRunnerResult(job: ResultJob & Runner & { agentId: string; grantPrivateKeyFile: string }) {
+	const record = runnerIntent(job);
+	assert(record.intent.frozen.agentId === job.agentId, drift);
+	const { raw, hashes } = await resultFiles(job, record);
+	noteInitialProjection(job.initialMeasurement, job.grantPrivateKeyFile, hashes);
+	return raw;
+}
+
+export function readInitialResultFiles(job: ResultJob) {
+	return resultFiles(job, readIntent(job, job.initialRelay, job.outputDirectory));
 }
 
 type Resource = { metadata: { uid: string; name: string; namespace: string; deletionTimestamp?: string } };

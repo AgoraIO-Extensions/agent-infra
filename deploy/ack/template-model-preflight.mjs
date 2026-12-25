@@ -1467,7 +1467,12 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		setPreviewStage?.("terminal-evidence");
 		let measured;
 		try {
-			measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
+			if (initial) {
+				const { readInitialRunnerResult } = await import("./template-model-egress.ts");
+				measured = await readInitialRunnerResult(runnerJob);
+			} else {
+				measured = JSON.parse(await privateFile(join(job.outputDirectory, "template-model-preflight.receipt.json"), "MEASUREMENT"));
+			}
 		} catch (error) {
 			if (setPreviewStage) throw new PreviewTerminalEvidenceError("evidenceReadFailed");
 			throw error;

@@ -9,12 +9,12 @@ import { workloadResourceConfigurationHashV1 } from "../../packages/platform-cor
 import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { checkInitialPreflightJob, initialPreflightWindow } from "./preview-initial-evidence.ts";
-import { initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
+import { initialExecutionId, initialMeasurement, runInitialMeasurement } from "./preview-initial-measurement.ts";
 import type { P3Input } from "./preview-deployment-inputs.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
-import { checkInitialRelayBinding, previewMeasurementIntentLog, type InitialRelay } from "./template-model-egress.ts";
+import { checkInitialRelayBinding, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -171,7 +171,7 @@ type Prepared = {
 	assertMaterialsCurrent?: () => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
-	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow> };
+	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>; policy: object };
 	named?: { runId: string; attempt: string; job: object; reuseBefore: number };
 	sessionCompute?: "eci" | "acs";
 };
@@ -188,7 +188,40 @@ function stopUnconfirmedMeasurement(log: number, result: Awaited<ReturnType<type
 	throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED", { cause: { stderr: diagnostic.code + "\nTEMPLATE_PREFLIGHT_FAILED\n" } });
 }
 
-async function measureInitial({ prepared, stage, workspace, env, log, check, assertMaterialsCurrent }: Prepared,
+// The deploy writer owns the release policy and the original nonce. Keep
+// the exact files it checked while the temporary directory still exists,
+// including when a child lost its answer during cleanup. These hashes are
+// for reconciliation only, never a substitute for an authorised read.
+async function initialFileLog(job: Measurement["job"], app: string | undefined, policy: object, compute?: "acs" | "eci") {
+	const directory = job.outputDirectory;
+	const prefix = "initial-local executionSha256=" + hash(Buffer.from(initialExecutionId(job.initialMeasurement))) + " ";
+	try {
+		if (!lstatSync(join(directory, "in-flight.json"), { throwIfNoEntry: false })) return "";
+		const { raw, hashes } = await readInitialResultFiles(job);
+		assert(app && app === job.worktree && policy);
+		const validator = await loadAppSourceModule(app, "deploy/ack/template-validation.mjs", [
+			"readSingleAgentTemplateValidationInput", "assertTemplateCapacityReceipt", "templatePreflightValidationReceipt",
+		], "PREVIEW_APP_SOURCE_UNSUPPORTED");
+		const { templateId, driver, imageDigest, configurationRevision, modelId, transport, sourceCommit: sourceSha } = job;
+		const expected = { templateId, driver, imageDigest, configurationRevision, modelId, transport,
+			validationFile: join(directory, "template-validation-" + templateId + ".candidate.json"),
+			preflightFile: join(directory, "template-model-validation.receipt.json") };
+		const item = await validator.readSingleAgentTemplateValidationInput(
+			{ schemaVersion: 1, sourceSha, minValidityMs, templates: [expected] }, templateId, job.validationContext, compute, policy);
+		const projected = validator.templatePreflightValidationReceipt({ ...raw, validationTarget: job.validationContext });
+		assert(item.candidate.executionId === raw.executionId && isDeepStrictEqual(item.preflight, projected));
+		const capacity = privateBytesSync(join(directory, "runtime-capacity.receipt.json"));
+		const receipt = json(capacity);
+		assert(receipt.submittedAt === raw.submittedAt && (!compute || item.capacityFileSha256 === hash(capacity)));
+		validator.assertTemplateCapacityReceipt(receipt, projected, expected, sourceSha, compute, policy);
+		return prefix + JSON.stringify({ ...hashes, candidateSha256: item.candidateFileSha256,
+			preflightSha256: item.preflightFileSha256, capacitySha256: hash(capacity) }) + "\n";
+	} catch {
+		return prefix + "unavailable\n";
+	}
+}
+
+async function measureInitial({ prepared, stage, workspace, env, log, check, assertMaterialsCurrent, sessionCompute }: Prepared,
 	approval: InitialRelay, batch: NonNullable<Prepared["initialBatch"]>): Promise<never> {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	assert(log !== undefined && assertMaterialsCurrent && prepared.length === templates.length &&
@@ -229,7 +262,9 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	window.check();
 	const result = await runInitialMeasurement(workspace, run, input, measurement,
 		{ ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: until });
-	writeFileSync(log, previewMeasurementIntentLog({ ...job, initialMeasurement: measurement }, approval, directory));
+	const original = { ...job, outputDirectory: directory, initialMeasurement: measurement, initialRelay: approval };
+	writeFileSync(log, await initialFileLog(original, env.AGENT_INFRA_SOURCE_WORKTREE, batch.policy, sessionCompute));
+	writeFileSync(log, previewMeasurementIntentLog(original, approval, directory));
 	return stopUnconfirmedMeasurement(log, result);
 }
 
@@ -556,7 +591,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent: namedP3 ? () => { assertMaterialsCurrent?.(); checkReuse(); } : assertMaterialsCurrent,
-				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow },
+				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy },
 				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore } : undefined,
 				sessionCompute: compute?.session,
 			});
