@@ -1040,20 +1040,23 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 		attempt: 1,
 		submission: hash(readMarker(join(dir, `submit.${owner.stem}`))),
 	});
+	// A remote lookup can outlive the original checkout or either binding.
+	// Repeat the same ownership check before cancellation and before recording
+	// a readback, including when reconcile was invoked on its own.
+	const verifyOwnership = () => {
+		assert(scope(live).root === context.root);
+		assert.deepEqual(
+			readP3Owner(live, context.thread, context.root, owner.intent.taskId),
+			owner.assignment,
+		);
+	};
 	if (command.action === "cancel" && cancellation === "not-requested") {
-		const verifyOwnership = () =>
-			assert.deepEqual(
-				readP3Owner(live, context.thread, context.root, owner.intent.taskId),
-				owner.assignment,
-			);
 		try {
 			// Any interruption after this point leaves the original number
 			// exclusively reserved for reads, even if the POST reply was lost.
 			writeFileSync(claim, ticket, exclusive);
 			assert.deepEqual(ownerOf(context, command), owner);
 			const active = inFlight(get, owner);
-			// The remote lookup can outlive either local binding. Keep the
-			// original number reserved if the caller or worker changed.
 			verifyOwnership();
 			checkDirectory(dir);
 			assert(
@@ -1093,6 +1096,7 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 		cancellation,
 		...(await reconcileP3(get, live, owner)),
 	};
+	verifyOwnership();
 	checkDirectory(dir);
 	writeFileSync(
 		join(dir, `readback.${id}.${randomUUID()}`),

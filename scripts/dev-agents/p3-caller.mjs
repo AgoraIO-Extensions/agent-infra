@@ -241,6 +241,17 @@ function activeWorker(orca, root) {
 			? page.workers.filter((w) => w.workspace?.endsWith(`::${root}`))
 			: page.workers,
 	);
+	// A second location for the same assignment must not disappear when
+	// selecting the checkout. Other, unrelated tasks may share the page.
+	assert(
+		!page.workers.some(
+			(other) =>
+				other !== worker &&
+				(other.taskId === worker.taskId ||
+					other.dispatchId === worker.dispatchId ||
+					other.terminal === worker.terminal),
+		),
+	);
 	assert(
 		worker.host === "local" &&
 			worker.terminalState === "active" &&
@@ -304,29 +315,42 @@ function localChat(orca, id) {
 	return place;
 }
 
-function nativeThread(home, id, workspace) {
+function nativeBinding(home, id) {
 	const database = join(
 		home,
 		"Library/Application Support/orca/agent-session-domain.db",
 	);
-	const {
-		thread,
-		provider,
-		workspace: boundWorkspace,
-		host,
-	} = binding(home, { agent: "codex", orcaSessionId: id });
+	const { thread, provider, workspace, host } = binding(home, {
+		agent: "codex",
+		orcaSessionId: id,
+	});
 	assert(
 		provider === "codex" &&
 			host === "local" &&
-			boundWorkspace === workspace &&
+			typeof workspace === "string" &&
+			workspace.trim() &&
 			thread !== id,
 	);
 	assert(orcaWake({ database }).stillBound(thread, { chatId: id }));
-	return thread;
+	return { thread, workspace };
+}
+
+// The reviewed fingerprint covers the issuer chat and the worker's native
+// identity. The issuer's current native binding is only an in-memory snapshot.
+function originalBindings(home, dispatch, workspace) {
+	const issuer = nativeBinding(home, dispatch.creator_orca_session_id);
+	const worker = nativeBinding(home, dispatch.assignee_orca_session_id);
+	assert(worker.workspace === workspace && worker.thread !== issuer.thread);
+	return { issuer, worker };
+}
+
+function consistent(row, key, value) {
+	if (Object.hasOwn(row, key)) assert.equal(row[key], value);
 }
 
 function activeDispatch(orca, worker) {
 	const dispatch = originalDispatch(orca, worker.taskId);
+	consistent(worker, "runId", dispatch.run_id);
 	assert(
 		dispatch.id === worker.dispatchId &&
 			dispatch.status === "dispatched" &&
@@ -339,26 +363,10 @@ function activeDispatch(orca, worker) {
 	return dispatch;
 }
 
-function readAssignment({ orca, home }, root) {
-	const actor = currentChat(orca);
-	const worker = activeWorker(orca, root);
-	const dispatch = activeDispatch(orca, worker);
-	const id = dispatch.assignee_orca_session_id;
-	assert(actor === (root ? id : dispatch.creator_orca_session_id));
-	const place = localChat(orca, id);
-	const workspace = place.worktreeId;
-	assert(workspace === worker.workspace);
-	const listing = orca(
-		"orchestration",
-		"task-list",
-		"--run",
-		dispatch.run_id,
-		"--status",
-		"dispatched",
-	);
-	assert(!listing.truncated && !listing.nextCursor);
-	const task = only(listing.tasks);
-	assert(task.id === dispatch.task_id && task.status === "dispatched");
+// Only the active list supplies the host, outcome and liveness for admission.
+// The compact detail independently identifies the accepted input. Additional
+// fields, when present, must agree with the list and never replace it.
+function activeDetail(orca, dispatch, worker, place, root) {
 	const current = orca(
 		"orchestration",
 		"worker-show",
@@ -369,18 +377,53 @@ function readAssignment({ orca, home }, root) {
 		current.runId === dispatch.run_id &&
 			current.taskId === dispatch.task_id &&
 			current.dispatchId === dispatch.id &&
-			current.workspace === workspace &&
+			current.workspace === worker.workspace &&
 			current.terminal === worker.terminal &&
-			current.terminalState === "active" &&
-			current.state === worker.state &&
-			current.stage === "input_accepted" &&
-			current.liveness === "live",
+			current.stage === "input_accepted",
 	);
+	for (const key of ["host", "outcome", "terminalState", "state", "liveness"])
+		consistent(current, key, worker[key]);
+	consistent(worker, "stage", current.stage);
 	if (root) assert(place.state === "working" && current.activity === "working");
+	if (root) consistent(worker, "activity", current.activity);
+}
+
+function originalTask(orca, dispatch, active) {
+	const listing = orca(
+		"orchestration",
+		"task-list",
+		"--run",
+		dispatch.run_id,
+		...(active ? ["--status", "dispatched"] : []),
+	);
+	assert(!listing.truncated && !listing.nextCursor);
+	const task = only(
+		active
+			? listing.tasks
+			: listing.tasks.filter((item) => item.id === dispatch.task_id),
+	);
+	assert(task.id === dispatch.task_id && task.status === dispatch.status);
+	consistent(task, "runId", dispatch.run_id);
+	consistent(task, "dispatchId", dispatch.id);
+}
+
+function readAssignment({ orca, home }, root) {
+	const actor = currentChat(orca);
+	const worker = activeWorker(orca, root);
+	const dispatch = activeDispatch(orca, worker);
+	const id = dispatch.assignee_orca_session_id;
+	assert(actor === (root ? id : dispatch.creator_orca_session_id));
+	const place = localChat(orca, id);
+	const workspace = place.worktreeId;
+	assert(workspace === worker.workspace);
+	originalTask(orca, dispatch, true);
+	activeDetail(orca, dispatch, worker, place, root);
 
 	// The CLI's historical aliases and the environment alone cannot establish
 	// which Codex thread is currently bound to this Orca chat.
-	const thread = nativeThread(home, id, workspace);
+	const { issuer, worker: bound } = originalBindings(home, dispatch, workspace);
+	const { thread } = bound;
+	if (!root) assert(localChat(orca, actor).worktreeId === issuer.workspace);
 	assert(currentChat(orca) === actor);
 	const latest = activeDispatch(orca, worker);
 	assert(
@@ -392,8 +435,50 @@ function readAssignment({ orca, home }, root) {
 		dispatch,
 		thread,
 		workspace,
+		issuer,
 		start: dispatchTime(dispatch.dispatched_at),
 	};
+}
+
+// The full view nests identity under projection and a separate dispatch.
+// Neither a compact response nor a live listing proves a stopped assignment.
+function originalWorkspace(orca, dispatch, root) {
+	const full = orca(
+		"orchestration",
+		"worker-show",
+		"--dispatch",
+		dispatch.id,
+		"--full",
+	);
+	const { projection, dispatch: record } = full;
+	assert(
+		projection.host.id === "local" &&
+			projection.host.kind === "local" &&
+			projection.runId === dispatch.run_id &&
+			projection.taskId === dispatch.task_id &&
+			projection.dispatchId === dispatch.id &&
+			record.runId === projection.runId &&
+			record.taskId === projection.taskId &&
+			record.id === projection.dispatchId &&
+			record.assigneeHandle === dispatch.assignee_handle,
+	);
+	assert.deepEqual(
+		typeof record.hostScope === "string"
+			? JSON.parse(record.hostScope)
+			: record.hostScope,
+		JSON.parse(dispatch.host_scope),
+	);
+	consistent(full, "host", "local");
+	consistent(record, "status", dispatch.status);
+	consistent(
+		record,
+		"assigneeOrcaSessionId",
+		dispatch.assignee_orca_session_id,
+	);
+	consistent(record, "creatorOrcaSessionId", dispatch.creator_orca_session_id);
+	const workspace = projection.workspace.id;
+	assert(typeof workspace === "string" && workspace.endsWith(`::${root}`));
+	return workspace;
 }
 
 // A stopped worker need no longer have an active terminal. Its immutable
@@ -407,45 +492,40 @@ export function readP3Owner({ orca, home }, thread, root, taskId) {
 	// A local issuer can have an opaque workspace id. Authenticate its own
 	// place and native thread independently of the checkout used to run the CLI.
 	assert(realpathSync(root) === root);
-	const suffix = `::${root}`;
 	const place = localChat(orca, actor);
 	assert(
 		place.state === "working" &&
 			place.worktreeId.trim() &&
 			(!place.worktreeId.includes("::/") ||
-				place.worktreeId.endsWith(suffix)) &&
-			nativeThread(home, actor, place.worktreeId) === thread,
+				place.worktreeId.endsWith(`::${root}`)),
 	);
-	// Both roles must use the original worker's checkout. Its full workspace
-	// and independently verified native thread are covered by the permit.
-	const current = orca(
-		"orchestration",
-		"worker-show",
-		"--dispatch",
-		dispatch.id,
-	);
-	assert(
-		current.runId === dispatch.run_id &&
-			current.taskId === taskId &&
-			current.dispatchId === dispatch.id &&
-			current.terminal === dispatch.assignee_handle &&
-			current.host === "local" &&
-			typeof current.workspace === "string" &&
-			current.workspace.endsWith(suffix) &&
-			(actor !== worker || current.workspace === place.worktreeId),
-	);
-	const listing = orca("orchestration", "task-list", "--run", dispatch.run_id);
-	assert(!listing.truncated && !listing.nextCursor);
-	const task = only(listing.tasks.filter((task) => task.id === taskId));
-	assert(typeof task.status === "string" && task.status);
-	const original = nativeThread(home, worker, current.workspace);
+	const workspace = originalWorkspace(orca, dispatch, root);
+	originalTask(orca, dispatch, false);
+	if (dispatch.status === "dispatched") {
+		assert(
+			dispatch.completed_at === null && dispatch.termination_reason === null,
+		);
+	} else {
+		assert(
+			["stopped", "completed", "failed", "abandoned"].includes(dispatch.status),
+		);
+	}
 	assert(currentChat(orca) === actor);
+	const { issuer, worker: original } = originalBindings(
+		home,
+		dispatch,
+		workspace,
+	);
+	const caller = actor === worker ? original : issuer;
+	assert(caller.workspace === place.worktreeId && caller.thread === thread);
 	return {
 		// Compared in memory across the lookup, never added to the permit or receipt.
 		caller: actor,
 		workspace: place.worktreeId,
+		issuer,
+		status: dispatch.status,
 		taskId,
-		bindingSha256: dispatchFingerprint(dispatch, original, current.workspace),
+		bindingSha256: dispatchFingerprint(dispatch, original.thread, workspace),
 		start: dispatchTime(dispatch.dispatched_at),
 		revokedAt:
 			dispatch.capability_revoked_at === null
@@ -474,6 +554,7 @@ export function readP3Caller(sources, thread, root) {
 	const {
 		dispatch,
 		workspace,
+		issuer,
 		thread: bound,
 		start,
 	} = readAssignment(sources, realpathSync(root));
@@ -481,6 +562,7 @@ export function readP3Caller(sources, thread, root) {
 	if (dispatch.expires_at != null)
 		assert(sources.now() < dispatchTime(dispatch.expires_at));
 	return {
+		issuer,
 		bindingSha256: dispatchFingerprint(dispatch, thread, workspace),
 		taskId: dispatch.task_id,
 		start,

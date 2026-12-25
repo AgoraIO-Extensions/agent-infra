@@ -38,6 +38,7 @@ const steps = ["check-input-source", "prepare-namespace", "deploy"];
 const digest =
 	"8048d618e5798748d080f29590a66e26e7199ca6a756f00622d5e5a775956110";
 const creator = "11111111-1111-4111-8111-111111111111";
+const issuerThread = "66666666-6666-4666-8666-666666666666";
 const chat = "22222222-2222-4222-8222-222222222222";
 const thread = "33333333-3333-4333-8333-333333333333";
 const terminal = "structworker_44444444-4444-4444-8444-444444444444";
@@ -155,17 +156,18 @@ function setup(t, permitMerge = merge) {
 			createdAt: start - 120000,
 		}),
 	);
-	const worker = {
-		host: "local",
-		terminalState: "active",
-		terminal,
-		workspace,
-		liveness: "live",
-		state: "ready",
-		outcome: "in_progress",
-		taskId: dispatch.task_id,
-		dispatchId: dispatch.id,
-	};
+	db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)").run(
+		creator,
+		issuerThread,
+		JSON.stringify({
+			provider: "codex",
+			location: {
+				workspaceId: "folder:synthetic-issuer",
+				executionHostId: "local",
+			},
+			createdAt: start - 300000,
+		}),
+	);
 	const place = {
 		kind: "chat",
 		state: "working",
@@ -180,13 +182,58 @@ function setup(t, permitMerge = merge) {
 		actor: chat,
 		callerLive: true,
 		places: [place],
-		workers: [{ ...worker }],
+		issuer: {
+			kind: "chat",
+			state: "working",
+			agent: "codex",
+			hostId: "local",
+			worktreeId: "folder:synthetic-issuer",
+			orcaSessionId: creator,
+			paneKey: `structured-agent-session-${creator}:pane`,
+		},
 		dispatch: { ...dispatch },
-		current: {
-			...worker,
+		// These are three independent CLI responses. In particular the compact
+		// view has neither the list's host/outcome nor the full projection.
+		workers: [
+			{
+				host: "local",
+				terminalState: "active",
+				terminal,
+				workspace,
+				liveness: "live",
+				state: "ready",
+				outcome: "in_progress",
+				taskId: dispatch.task_id,
+				dispatchId: dispatch.id,
+			},
+		],
+		compact: {
+			runId: dispatch.run_id,
+			taskId: dispatch.task_id,
+			dispatchId: dispatch.id,
+			terminal,
+			workspace,
+			terminalState: "active",
+			state: "ready",
+			liveness: "live",
 			activity: "working",
 			stage: "input_accepted",
-			runId: dispatch.run_id,
+		},
+		full: {
+			projection: {
+				runId: dispatch.run_id,
+				taskId: dispatch.task_id,
+				dispatchId: dispatch.id,
+				host: { id: "local", kind: "local" },
+				workspace: { id: workspace },
+			},
+			dispatch: {
+				runId: dispatch.run_id,
+				taskId: dispatch.task_id,
+				id: dispatch.id,
+				assigneeHandle: terminal,
+				hostScope: { kind: "local", hostId: "local" },
+			},
 		},
 		tasks: [{ id: dispatch.task_id, status: "dispatched" }],
 		branch: { name: "main", protected: true, commit: { sha: permitMerge } },
@@ -252,15 +299,42 @@ function setup(t, permitMerge = merge) {
 				args[2] === `orca_session_id:${chat}`
 			)
 				return { kind: "chat", orcaSessionId: chat, places: facts.places };
+			if (
+				args[0] === "agent" &&
+				args[1] === "show" &&
+				args[2] === `orca_session_id:${creator}`
+			)
+				return { kind: "chat", orcaSessionId: creator, places: [facts.issuer] };
 			if (args[0] !== "orchestration") throw Error();
-			if (args[1] === "worker-list")
+			if (args[1] === "worker-list") {
+				assert.deepEqual(args.slice(2), [
+					"--terminal-state",
+					"active",
+					"--limit",
+					"100",
+				]);
 				return { workers: facts.workers, nextCursor: facts.more };
-			if (args[1] === "dispatch-show" && args[3] === facts.dispatch.task_id)
+			}
+			if (args[1] === "dispatch-show" && args[3] === facts.dispatch.task_id) {
+				assert.deepEqual(args.slice(2), ["--task", facts.dispatch.task_id]);
 				return { dispatch: facts.dispatch };
-			if (args[1] === "task-list" && args[3] === facts.dispatch.run_id)
-				return { tasks: facts.tasks };
-			if (args[1] === "worker-show" && args[3] === facts.dispatch.id)
-				return facts.current;
+			}
+			if (args[1] === "task-list" && args[3] === facts.dispatch.run_id) {
+				assert.equal(args[2], "--run");
+				if (args.length > 4)
+					assert.deepEqual(args.slice(4), ["--status", "dispatched"]);
+				return {
+					tasks: facts.tasks,
+					nextCursor: facts.taskCursor,
+					truncated: facts.taskTruncated,
+				};
+			}
+			if (args[1] === "worker-show" && args[3] === facts.dispatch.id) {
+				assert.equal(args[2], "--dispatch");
+				if (args.length === 4) return facts.compact;
+				assert.deepEqual(args.slice(4), ["--full"]);
+				return facts.full;
+			}
 			throw Error();
 		},
 		github(route) {
@@ -373,8 +447,10 @@ test("the independent issuer and root callback reproduce the same ordered identi
 		null,
 	);
 	f.db
-		.prepare("UPDATE agent_session_records SET adopted_native_id=?")
-		.run(chat);
+		.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		)
+		.run(chat, chat);
 	denied(await f.call(command(steps[0])));
 	assert.equal(
 		(await f.call(marker)).hookSpecificOutput.additionalContext,
@@ -383,16 +459,63 @@ test("the independent issuer and root callback reproduce the same ordered identi
 	f.facts.actor = creator;
 	assert.throws(() => issuerFingerprint(f.sources));
 	f.db
-		.prepare("UPDATE agent_session_records SET adopted_native_id=?")
-		.run(thread);
+		.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		)
+		.run(thread, chat);
 	f.db
 		.prepare(
-			"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records",
+			"INSERT INTO agent_session_records SELECT ?,adopted_native_id,record_json FROM agent_session_records WHERE session_id=?",
 		)
-		.run(turn);
+		.run(turn, chat);
 	assert.throws(() => issuerFingerprint(f.sources));
 	f.facts.actor = chat;
 	denied(await f.call(command(steps[0])));
+});
+
+test("active admission takes host and outcome from the list and rejects conflicting compact facts", async (t) => {
+	const f = setup(t);
+	const { compact, workers, places } = f.facts;
+	const [worker] = workers;
+	assert(!Object.hasOwn(compact, "host") && !Object.hasOwn(compact, "outcome"));
+	for (const [obj, key, value] of [
+		[compact, "host", "remote"],
+		[compact, "host", null],
+		[compact, "outcome", "failed"],
+		[compact, "terminalState", "closed"],
+		[compact, "liveness", "stopped"],
+		[compact, "state", "stopped"],
+		[compact, "stage", undefined],
+		[compact, "activity", undefined],
+		[compact, "activity", "idle"],
+		[compact, "runId", "run_deaf"],
+		[compact, "dispatchId", "ctx_deaf"],
+		[worker, "host", "remote"],
+		[worker, "host", undefined],
+		[worker, "outcome", undefined],
+		[worker, "terminalState", undefined],
+		[worker, "liveness", undefined],
+		[worker, "state", undefined],
+		[worker, "runId", "run_deaf"],
+		[places[0], "state", "idle"],
+	]) {
+		const saved = Object.getOwnPropertyDescriptor(obj, key);
+		if (value === undefined) delete obj[key];
+		else obj[key] = value;
+		denied(await f.call(command(steps[0])));
+		if (saved) Object.defineProperty(obj, key, saved);
+		else delete obj[key];
+	}
+	workers.push({ ...worker, host: "remote", workspace: "other::/other" });
+	denied(await f.call(command(steps[0])));
+	workers.pop();
+	assert(!existsSync(f.dir));
+	// Changing the compact response into the full projection cannot supply
+	// the active input stage or the working worker.
+	f.facts.compact = f.facts.full;
+	denied(await f.call(command(steps[0])));
+	f.facts.compact = compact;
+	assert.equal(await f.call(command(steps[0])), null);
 });
 
 test("one reviewed dispatch admits exactly three steps across midnight, with fresh native receipts", async (t) => {
@@ -511,7 +634,7 @@ test("incorrect identity, inactive task, ambiguity, follow-up, revoked authority
 		{ tasks: [{ id: dispatch.task_id, status: "completed" }] },
 	];
 	for (const [name, changes] of Object.entries({
-		current: [
+		compact: [
 			{ stage: "settled" },
 			{ liveness: "exited" },
 			{ workspace: "other" },
@@ -604,12 +727,12 @@ test("later Task start anchors the window, a resumed session cannot inherit it",
 	assert.equal(await f.call(command(steps[0])), null);
 	const g = setup(t);
 	g.facts.dispatch.task_id =
-		g.facts.current.taskId =
+		g.facts.compact.taskId =
 		g.facts.tasks[0].id =
 		g.facts.workers[0].taskId =
 			"task_aaaa";
 	g.facts.dispatch.id =
-		g.facts.current.dispatchId =
+		g.facts.compact.dispatchId =
 		g.facts.workers[0].dispatchId =
 			"ctx_aaaa";
 	denied(await g.call(command(steps[0])));
@@ -1542,8 +1665,7 @@ function nativeCaller(t, f = setup(t)) {
 		facts.dispatch.status = "stopped";
 		facts.tasks[0].status = "stopped";
 		facts.workers = [];
-		facts.current.terminalState = "closed";
-		facts.current.liveness = "stopped";
+		facts.compact = undefined;
 	};
 	const finish = (outcome) => {
 		for (const row of [state.current, state.first])
@@ -1842,33 +1964,8 @@ for (const status of [202, 409, 403, 0]) {
 	});
 }
 
-const issuerThread = "66666666-6666-4666-8666-666666666666";
 function asIssuer(f) {
-	const place = {
-		kind: "chat",
-		state: "working",
-		agent: "codex",
-		hostId: "local",
-		worktreeId: "folder:synthetic-issuer",
-		orcaSessionId: creator,
-		paneKey: `structured-agent-session-${creator}:pane`,
-	};
-	f.db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)").run(
-		creator,
-		issuerThread,
-		JSON.stringify({
-			provider: "codex",
-			location: { workspaceId: place.worktreeId, executionHostId: "local" },
-			createdAt: start - 300000,
-		}),
-	);
-	const read = f.sources.orca;
-	f.sources.orca = (...args) =>
-		args[0] === "agent" &&
-		args[1] === "show" &&
-		args[2] === `orca_session_id:${creator}`
-			? { kind: "chat", orcaSessionId: creator, places: [place] }
-			: read(...args);
+	const place = f.facts.issuer;
 	const env = process.env;
 	const switchTo = (id, native) => {
 		f.facts.actor = id;
@@ -1890,10 +1987,44 @@ async function stoppedWorker(t) {
 	const f = nativeCaller(t);
 	await f.reserve();
 	await f.submit();
+	const [formerWorker] = f.facts.workers;
 	f.revoke();
 	f.facts.places = [];
-	return { ...f, ...asIssuer(f) };
+	return { ...f, formerWorker, ...asIssuer(f) };
 }
+
+test("the original active roles use independent compact and full views at the real hook and CLI", async (t) => {
+	const f = nativeCaller(t);
+	const { state, facts } = f;
+	const views = () =>
+		state.requests
+			.filter(({ args }) => args[1] === "worker-show")
+			.map(({ args }) => (args.includes("--full") ? "full" : "compact"));
+	const hook = (text) =>
+		handle(payload(text), {
+			dir: join(f.sources.home, "isolated"),
+			queued: [],
+		});
+	assert.equal(await hook(command(steps[0])), null);
+	assert.deepEqual(new Set(views()), new Set(["compact"]));
+	assert.deepEqual(await f.submit(), { id: 9001, submission: "received" });
+	assert.equal(views().at(-1), "full");
+	assert.equal(await hook(`${entry} reconcile 9001`), null);
+	denied(await hook(`${entry} cancel 9001`));
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	facts.tasks[0].status = "stopped";
+	await assert.rejects(f.reconcile());
+	facts.tasks[0].status = "dispatched";
+	const issuer = asIssuer(f);
+	assert.equal(await issuer.hook(`${entry} reconcile 9001`), null);
+	denied(await issuer.hook(`${entry} cancel 9001`));
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	await assert.rejects(f.cancel());
+	assert.equal(state.posts.length, 1);
+	assert(!Object.hasOwn(facts.compact, "host"));
+	assert(!Object.hasOwn(facts.compact, "outcome"));
+	assert(!Object.hasOwn(facts.full, "host"));
+});
 
 test("pathless issuer reaches the registered guard for the stopped worker's original number only", async (t) => {
 	const f = await stoppedWorker(t);
@@ -1907,6 +2038,7 @@ test("pathless issuer reaches the registered guard for the stopped worker's orig
 
 test("pathless issuer cancels once and independently reconciles after the worker has stopped", async (t) => {
 	const f = await stoppedWorker(t);
+	const start = f.state.requests.length;
 	assert.equal((await f.reconcile()).current.status, "in_progress");
 	assert.equal(f.state.posts.length, 1);
 	const first = await f.cancel();
@@ -1922,6 +2054,133 @@ test("pathless issuer cancels once and independently reconciles after the worker
 	assert.equal(result.original, "cancelled");
 	assert.equal(result.terminal, true);
 	assert.equal(result.billing, "unknown");
+	assert.equal(f.state.posts.length, 2);
+	const reads = f.state.requests.slice(start).map(({ args }) => args);
+	assert(!reads.some((args) => args[1] === "worker-list"));
+	assert(
+		!reads.some((args) => args[1] === "task-list" && args.includes("--status")),
+	);
+	const details = reads.filter((args) => args[1] === "worker-show");
+	assert(details.length > 1);
+	for (const args of details)
+		assert.deepEqual(args.slice(2, -3), ["--dispatch", dispatch.id, "--full"]);
+	denied(await f.hook(command(steps[1])));
+	await assert.rejects(f.submit(steps[1]));
+	assert.equal(f.state.posts.length, 2);
+});
+
+test("the stopped assignment requires its own full local projection, dispatch and unique task", async (t) => {
+	const f = await stoppedWorker(t);
+	const { facts, state } = f;
+	const { full } = facts;
+	const { projection, dispatch: record } = full;
+	const [task] = facts.tasks;
+	const reject = async () => {
+		await assert.rejects(f.reconcile());
+		await assert.rejects(f.cancel());
+		assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	};
+	for (const [row, key, value] of [
+		[facts, "full", undefined],
+		[full, "projection", undefined],
+		[full, "dispatch", undefined],
+		[full, "host", "remote"],
+		[projection, "host", undefined],
+		[projection.host, "id", undefined],
+		[projection.host, "kind", undefined],
+		[projection.host, "kind", "remote"],
+		[projection, "runId", "run_bbbb"],
+		[projection, "workspace", undefined],
+		[projection.workspace, "id", "repo::/different"],
+		[projection.workspace, "id", `other::${process.cwd()}`],
+		[record, "runId", "run_bbbb"],
+		[record, "taskId", "task_bbbb"],
+		[record, "id", "ctx_bbbb"],
+		[record, "assigneeHandle", undefined],
+		[record, "hostScope", undefined],
+		[record.hostScope, "kind", "remote"],
+		[record.hostScope, "hostId", "remote"],
+		[record, "status", "dispatched"],
+		[record, "assigneeOrcaSessionId", turn],
+		[record, "creatorOrcaSessionId", turn],
+		[facts.dispatch, "host_scope", undefined],
+		[facts.dispatch, "host_scope", '{"kind":"remote","hostId":"local"}'],
+		[facts.dispatch, "capability_revoked_at", undefined],
+		[facts, "taskCursor", "more"],
+		[facts, "taskTruncated", true],
+		[task, "status", "dispatched"],
+		[task, "status", undefined],
+		[task, "runId", "run_bbbb"],
+		[task, "dispatchId", "ctx_bbbb"],
+	]) {
+		const saved = Object.getOwnPropertyDescriptor(row, key);
+		if (value === undefined) delete row[key];
+		else row[key] = value;
+		await reject();
+		if (saved) Object.defineProperty(row, key, saved);
+		else delete row[key];
+	}
+	// Neither a surviving list row nor the former top-level shape may fill
+	// in a missing projection. A stop alone is not positive withdrawal.
+	facts.full = {
+		runId: dispatch.run_id,
+		taskId: dispatch.task_id,
+		dispatchId: dispatch.id,
+		workspace,
+		terminal,
+		host: "local",
+	};
+	facts.workers = [f.formerWorker];
+	await reject();
+	facts.full = full;
+	facts.workers = [];
+	facts.dispatch.capability_revoked_at = null;
+	denied(await f.hook(`${entry} cancel 9001`));
+	await assert.rejects(f.cancel());
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(state.posts.length, 1);
+});
+
+test("both local native records must still exist even when the worker is the caller", async (t) => {
+	const f = nativeCaller(t);
+	const { db } = f;
+	const read = db.prepare(
+		"SELECT * FROM agent_session_records WHERE session_id=?",
+	);
+	const restore = db.prepare("INSERT INTO agent_session_records VALUES(?,?,?)");
+	const remove = db.prepare(
+		"DELETE FROM agent_session_records WHERE session_id=?",
+	);
+	const changeHost = db.prepare(
+		"UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.executionHostId',?) WHERE session_id=?",
+	);
+	const reject = async () => {
+		denied(await f.call(`${entry} cancel 9001`));
+		await assert.rejects(f.cancel());
+		await assert.rejects(f.reconcile());
+	};
+	for (const id of [creator, chat]) {
+		changeHost.run("remote", id);
+		denied(await f.call(command(steps[0])));
+		changeHost.run("local", id);
+	}
+	await f.reserve();
+	await f.submit();
+	f.revoke();
+	for (const id of [creator, chat]) {
+		const row = read.get(id);
+		remove.run(id);
+		await reject();
+		restore.run(id, row.adopted_native_id, row.record_json);
+		for (const host of [null, "remote"]) {
+			changeHost.run(host, id);
+			await reject();
+		}
+		changeHost.run("local", id);
+	}
+	assert(!existsSync(join(f.dir, "cancel.9001.intent")));
+	assert.equal((await f.cancel()).cancellation, "accepted");
+	assert.equal((await f.reconcile()).current.status, "in_progress");
 	assert.equal(f.state.posts.length, 2);
 });
 
@@ -1967,11 +2226,11 @@ test("pathless issuer needs both independent unique native bindings and the exac
 		[place, "paneKey", `structured-agent-session-${chat}:pane`],
 		[place, "agent", "other"],
 		[place, "hostId", "remote"],
-		[facts.current, "workspace", place.worktreeId],
-		[facts.current, "dispatchId", "ctx_4444"],
-		[facts.current, "taskId", "task_4444"],
-		[facts.current, "terminal", "structworker_4444"],
-		[facts.current, "host", "remote"],
+		[facts.full.projection.workspace, "id", place.worktreeId],
+		[facts.full.projection, "dispatchId", "ctx_4444"],
+		[facts.full.projection, "taskId", "task_4444"],
+		[facts.full.dispatch, "assigneeHandle", "structworker_4444"],
+		[facts.full.projection.host, "id", "remote"],
 		[facts.dispatch, "creator_orca_session_id", turn],
 		[facts.dispatch, "assignee_orca_session_id", turn],
 		[facts.dispatch, "follow_up_of_dispatch_id", "ctx_123"],
@@ -2074,6 +2333,64 @@ for (const [role, id, native] of [
 	});
 }
 
+for (const change of [
+	"lost full view",
+	"foreign projection",
+	"task conflict",
+	"issuer rebind",
+	"changed root",
+]) {
+	test(`a last-read ${change} leaves the cancellation claim read-only`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		const { facts, state } = f;
+		const setIssuer = f.db.prepare(
+			"UPDATE agent_session_records SET adopted_native_id=? WHERE session_id=?",
+		);
+		let moved;
+		state.onRead = (path) => {
+			if (!path.endsWith("/runs/9001")) return;
+			if (change === "lost full view")
+				state.onOrca = (args) => {
+					if (args.includes("--full")) throw Error("offline");
+				};
+			if (change === "foreign projection")
+				facts.full.projection.host.kind = "remote";
+			if (change === "task conflict") facts.tasks[0].status = "dispatched";
+			if (change === "issuer rebind") setIssuer.run(turn, creator);
+			if (change === "changed root")
+				moved = t.mock.method(process, "cwd", () => f.sources.home);
+		};
+		await assert.rejects(f.cancel());
+		assert(existsSync(join(f.dir, "cancel.9001.intent")));
+		assert(!existsSync(join(f.dir, "cancel.9001.result")));
+		state.onRead = state.onOrca = undefined;
+		facts.full.projection.host.kind = "local";
+		facts.tasks[0].status = "stopped";
+		setIssuer.run(issuerThread, creator);
+		moved?.mock.restore();
+		assert.equal((await f.cancel()).cancellation, "unknown");
+		assert.equal((await f.reconcile()).current.status, "in_progress");
+		assert.equal(state.posts.length, 1);
+	});
+}
+
+test("a standalone reconciliation cannot write a readback after losing the original full view", async (t) => {
+	const f = await stoppedWorker(t);
+	const { full } = f.facts;
+	f.state.onRead = (path) => {
+		if (path.endsWith("/attempts/1")) f.facts.full = undefined;
+	};
+	await assert.rejects(f.reconcile());
+	assert(!fs.readdirSync(f.dir).some((file) => file.startsWith("readback.")));
+	f.state.onRead = undefined;
+	f.facts.full = full;
+	assert.equal((await f.reconcile()).current.status, "in_progress");
+	assert.equal(f.state.posts.length, 1);
+});
+
 test("a removed permit is checked at protected main but cancellation retains the original reviewed head", async (t) => {
 	const f = nativeCaller(t);
 	await f.reserve();
@@ -2151,7 +2468,7 @@ test("cancel and reconciliation accept only the original task, intent and unique
 		[f.facts.dispatch, "id", "ctx_aca"],
 		[f.facts.dispatch, "retry_of_dispatch_id", "ctx_123"],
 		[f.facts.dispatch, "follow_up_of_dispatch_id", "ctx_123"],
-		[f.facts.current, "workspace", "other"],
+		[f.facts.full.projection.workspace, "id", "other"],
 		[f.facts, "tasks", []],
 		[f.facts, "tasks", [...f.facts.tasks, ...f.facts.tasks]],
 		[f.facts.approval, "bindingSha256", digest],
