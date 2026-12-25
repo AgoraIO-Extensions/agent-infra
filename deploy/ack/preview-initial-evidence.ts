@@ -62,7 +62,9 @@ export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, appl
 // The old window never moves. A later install must independently read the
 // reviewed addition before opening any protected input in this process.
 export function initialScope(executorSha: string, action: P3Action) {
-	return Date.now() < p3Deadline ? undefined : currentP3Scope(executorSha, action);
+	if (Date.now() < p3Deadline) return;
+	if (action === "pending" || action === "final") return currentP3Scope(executorSha, action, { point: action });
+	return currentP3Scope(executorSha, action);
 }
 
 export function checkInitialPackage(value: PreviewConfigurationPackageV1, scope: P3Scope) {
@@ -155,23 +157,33 @@ export function initialWriteWindow(deadline: number): InitialWindow {
 	return { deadline, check };
 }
 
-type InitialJob = { namespace: string; sourceCommit: string };
+type InitialJob = { namespace: string; sourceCommit: string; templateId?: string };
+type ModelPosition = { point: "batch" } | { point: "writer"; completed: readonly string[] } | { point: "outer" | "runner" };
 
 // Sharing a reviewed batch window never substitutes for checking each job.
 export function checkInitialPreflightJob(job: InitialJob) {
 	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application, initialInvalid);
 }
 
+// The writer owns the confirmed prefix. Each child sees just its own job,
+// bound to its parent's original bytes by the existing IPC handshake.
+function modelScope(executorSha: string, job: InitialJob, position?: ModelPosition) {
+	assert(position, initialInvalid);
+	if (position.point === "batch") return currentP3Scope(executorSha, "model", position);
+	assert(typeof job.templateId === "string", initialInvalid);
+	return currentP3Scope(executorSha, "model", { ...position, templateId: job.templateId });
+}
+
 // Only the protected preview measurement and its private runner receive this
 // bound. A child can stop a write, never renew the parent's window.
 export function initialPreflightWindow(job: InitialJob, value: string,
-	approval?: InitialRelay, env = process.env): InitialWindow & { reviewed?: P3Scope } {
+	approval?: InitialRelay, env = process.env, position?: ModelPosition): InitialWindow & { reviewed?: P3Scope } {
 	checkInitialPreflightJob(job);
 	assert(/^[1-9]\d{12}$/u.test(value), initialInvalid);
 	if (approval?.reviewId === undefined) return initialWriteWindow(Number(value));
 	assert(approval.executorSha === env.GITHUB_SHA && approval.runId === env.GITHUB_RUN_ID &&
 		approval.attempt === "1" && env.GITHUB_RUN_ATTEMPT === "1" && approval.deadline === Number(value), initialInvalid);
-	const reviewed = currentP3Scope(env.GITHUB_SHA!, "model");
+	const reviewed = modelScope(env.GITHUB_SHA!, job, position);
 	assert(reviewed.reviewId === approval.reviewId && approval.pendingAt >= reviewed.start &&
 		approval.pendingAt <= Date.now(), initialInvalid);
 	const path = env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;

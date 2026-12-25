@@ -1050,7 +1050,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	// supplies its original renderer and validator.
 	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const initial = until === undefined ? undefined :
-		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until, initialRelay);
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until, initialRelay, process.env, { point: "outer" });
 	const measurement = initial && await import("./preview-initial-measurement.ts");
 	const named = job.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).checkP3Measurement(job, Boolean(setPreviewStage), Boolean(initial));

@@ -37,7 +37,8 @@ function install(end: number, root: string, file: string, id: string, merge: str
 
 // The archive contains no commit ancestry. Resolve the two refs in a fresh
 // bare repo so a reconstructed HEAD cannot suppress traversal of its parents.
-// Only the PR just read by the Apply scope supplies the second ref.
+// Precheck, publish and Apply each locate the second ref from their own PR
+// response in their own archive. Only Apply also opens a second checkout.
 export function supplyApplyHistory(executorSha: string, reviewedHead: string, prNumber: number, end: number): void {
 	source = undefined;
 	assert([executorSha, reviewedHead].every(id => /^[a-f0-9]{40}$/u.test(id)) &&

@@ -12,10 +12,94 @@ import {
 import { checkoutSource } from "../deploy/ack/source-checkout.ts";
 import { git, historyFixture } from "./support/p3-executor-history.mjs";
 import { fixedP3App } from "./support/p3-model-egress.mjs";
-import { reviewedInstall } from "./support/p3-reviewed-preflight.mjs";
+import { approvedBytes } from "./support/p3-preview-release.mjs";
+import {
+	checkReads,
+	reviewedInstall,
+	reviewedTransport,
+} from "./support/p3-reviewed-preflight.mjs";
 import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
+import { publisher } from "./support/preview-input-publisher.mjs";
 
 const packFolder = (root) => join(root, ".git/objects/pack");
+
+for (const action of ["precheck", "publish"]) {
+	test(
+		"P3 independent archive loads filtered history before private inputs: " +
+			action,
+		async (t) => {
+			const { checkBrowserSiteBeforeImages, publishInputs } = await import(
+				"../deploy/ack/preview-deployment-inputs.ts"
+			);
+			const { readReviewedP3Scope } = await import(
+				"../deploy/ack/preview-p3-scope.ts"
+			);
+			const local = publisher(t, "p3", "deploy");
+			const { f, history } = reviewedTransport(
+				local.dir,
+				"writer",
+				{ budget: { balance: 3 } },
+				t,
+				local.env.PATH,
+			);
+			const boundary = new Error("isolated before kubeconfig");
+			const env = {
+				...local.env,
+				GITHUB_RUN_ID: "60000000001",
+				GITHUB_RUN_ATTEMPT: "1",
+				GITHUB_SHA: f.executorSha,
+				get KUBERNETES_OIDC_AUDIENCE() {
+					throw boundary;
+				},
+			};
+			fs.writeFileSync(
+				local.event,
+				JSON.stringify({
+					inputs: {
+						command: "deploy",
+						slot: "p3",
+						branch: "main",
+						source_sha: f.record.sourceSha,
+						browser_declaration: approvedBytes(),
+					},
+				}),
+			);
+			if (action === "publish") {
+				// Supply only the prior job's projection, never its object store or budget.
+				const { reviewId } = readReviewedP3Scope(
+					(path) => f.responses.get(path),
+					f.executorSha,
+					"precheck",
+					f.now,
+				);
+				env.PREVIEW_SITE_PRECHECK = [
+					[
+						env.GITHUB_RUN_ID,
+						"1",
+						"none",
+						"install",
+						f.record.prepared.run,
+						"c".repeat(64),
+						"d".repeat(64),
+					].join("/"),
+					f.record.configurationVersion,
+					"e".repeat(64),
+					f.now + 1800000 + "." + reviewId,
+				].join("~");
+			}
+			const run =
+				action === "publish" ? publishInputs : checkBrowserSiteBeforeImages;
+			assert.throws(
+				() => run(env),
+				(error) => error === boundary,
+			);
+			const { git } = checkReads(local.dir, ["writer"]);
+			assert.equal(git.filter((row) => row.supply).length, 11);
+			assert.deepEqual(history.downloads, []);
+			assert(!fs.existsSync(history.checkout));
+		},
+	);
+}
 
 test("P3 pending cannot borrow Apply history after the second checkout changes", async (t) => {
 	const root = fs.mkdtempSync(

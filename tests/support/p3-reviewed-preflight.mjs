@@ -111,7 +111,16 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 			value.check_runs[0].id++;
 		if (route === "branches/main" && fault === role + "-lost")
 			throw new Error("offline");
-		return JSON.stringify(value) + "\n200 core 60 " + (60 - used);
+		// Simulate the headers at the transport boundary. A concurrent reader
+		// consumes one unit without changing this job's request sequence.
+		const { balance = 60, dropAt, missingAt } = fault?.budget ?? {};
+		const remaining =
+			balance - used - (dropAt !== undefined && used >= dropAt ? 1 : 0);
+		return (
+			JSON.stringify(value) +
+			"\n200 core 60 " +
+			(used === missingAt ? "" : remaining)
+		);
 	});
 	if (role === "runner" && fault === "intent") {
 		const mkdir = fs.promises.mkdir;
