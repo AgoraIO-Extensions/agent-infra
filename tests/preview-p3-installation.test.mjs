@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -305,6 +305,7 @@ async function fixture(t, earlier = "outer") {
 	);
 	t.after(() => certificateRestores.delete(env.GITHUB_EVENT_PATH));
 	function kube(args, stdin) {
+		state.beforeRequest?.(args, stdin);
 		const result = respond(args, stdin);
 		state.afterRequest?.(args);
 		return result;
@@ -1030,13 +1031,49 @@ for (const earlier of ["outer", "evidence"]) {
 				"preview-installation-material",
 				"helm",
 			];
+			const originalLog = "preview-log-51381248655-1-1";
+			const rejectExpiredInput = async (scenario, f) => {
+				if (earlier === "evidence")
+					return assert.rejects(f.run, /PREVIEW_INITIAL_NETWORK_INVALID/);
+
+				// After the old cutoff Apply must find its own reviewed scope before
+				// reading the delivery or even submitting a log access review.
+				const file = new URL(
+					"../.github/p3-remaining-6045.json",
+					import.meta.url,
+				);
+				const read = fs.readFileSync;
+				let attempts = 0;
+				scenario.mock.method(fs, "readFileSync", (target, ...args) => {
+					if (target?.href !== file.href) return read(target, ...args);
+					attempts++;
+					throw Object.assign(new Error("missing review"), { code: "ENOENT" });
+				});
+				syncBuiltinESMExports();
+				const prefix = [...f.events];
+				const prior = [...f.afterExpiry];
+				if (prefix.length) assert.equal(prior.at(-1), originalLog);
+				await assert.rejects(f.run, { message: "PREVIEW_P3_SCOPE_UNVERIFIED" });
+				assert.equal(attempts, 1);
+				assert.deepEqual(f.afterExpiry, prior);
+				assert.equal(f.result.passed, false);
+				assert.deepEqual(f.events, prefix);
+			};
 			const setup = async (scenario) => {
 				const f = await fixture(scenario, earlier);
 				const expires = Date.parse(f.files[initialEvidenceFile].expiresAt);
 				assert.equal(expires < p3Deadline, earlier === "evidence");
 				const end = Math.min(expires, p3Deadline);
 				scenario.mock.timers.setTime(end - 1);
-				const expire = (late = 0) => scenario.mock.timers.setTime(end + late);
+				f.afterExpiry = [];
+				const expire = (late = 0) => {
+					scenario.mock.timers.setTime(end + late);
+					f.beforeRequest = (args, input) => {
+						const log =
+							args[0] === "create" && args.includes(`${namespace}-logs`);
+						f.afterExpiry.push(log ? JSON.parse(input).metadata.name : args[0]);
+					};
+				};
 				const issued = () => f.events.filter((event) => writes.includes(event));
 				f.restore = (check) => {
 					check();
@@ -1147,6 +1184,18 @@ for (const earlier of ["outer", "evidence"]) {
 						await f.run();
 						assert.equal(f.result.passed, true);
 						assert.deepEqual(f.events.slice(-3), ["helm", "marker", "marker"]);
+					} else if (point === "on entry" && earlier === "outer") {
+						await rejectExpiredInput(scenario, f);
+					} else if (point === "after binding") {
+						// The accepted binding remains. Material revalidation wraps
+						// the deadline refusal before its GET. Only log cleanup may run.
+						await assert.rejects(f.run, {
+							message: "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE",
+						});
+						assert.equal(f.result.passed, false);
+						assert.equal(f.bound, true);
+						assert.equal(f.reads, 0);
+						assert.deepEqual(f.afterExpiry, [originalLog]);
 					} else {
 						await assert.rejects(
 							f.run,
@@ -1159,10 +1208,6 @@ for (const earlier of ["outer", "evidence"]) {
 					if (count >= 5) assert(f.events.includes("tls-readback"));
 				});
 			}
-			const expiredInput =
-				earlier === "outer"
-					? /PREVIEW_DEPLOY_INPUT_INVALID/
-					: /PREVIEW_INITIAL_NETWORK_INVALID/;
 			for (const [name, count] of [
 				["hold", 2],
 				["status access", 3],
@@ -1182,7 +1227,7 @@ for (const earlier of ["outer", "evidence"]) {
 						await assert.rejects(f.run, /request timed out/);
 						assert.equal(f.result.passed, false);
 						assert(f.result.logParts > 0);
-						await assert.rejects(f.run, expiredInput);
+						await rejectExpiredInput(scenario, f);
 						assert.deepEqual(issued(), writes.slice(0, count));
 						if (count >= 4) assert.equal(f.marker.metadata.uid, installationId);
 					},
@@ -1198,7 +1243,7 @@ for (const earlier of ["outer", "evidence"]) {
 					};
 					await assert.rejects(f.run, /lost response/);
 					delete f.afterBind;
-					await assert.rejects(f.run, expiredInput);
+					await rejectExpiredInput(scenario, f);
 					assert.deepEqual(issued(), ["bind"]);
 					assert.equal(f.reads, 0);
 				},
@@ -1241,8 +1286,9 @@ for (const earlier of ["outer", "evidence"]) {
 					await assert.rejects(f.run, /PREVIEW_INITIAL_NETWORK_INVALID/);
 					assert.equal(readbacks, 1);
 					assert.deepEqual(issued(), writes.slice(0, 7));
-					await assert.rejects(f.run, expiredInput);
+					await rejectExpiredInput(scenario, f);
 					assert.deepEqual(issued(), writes.slice(0, 7));
+					assert.equal(readbacks, 1);
 				},
 			);
 		},
