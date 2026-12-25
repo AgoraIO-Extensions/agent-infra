@@ -706,6 +706,31 @@ test("the real Prepare selector requires matching declaration receipts on exactl
 		x.files.get(previous.at(-1).id).value.run = "70";
 		if (changed === "missing")
 			delete x.files.get(previous[0].id).value.browserDeclarationSha256;
+		if (changed !== "none" && changed !== "missing") {
+			assert(row, changed);
+			assert.equal(
+				x.files.get(previous[0].id).value.browserDeclarationSha256,
+				digest,
+			);
+			await assert.rejects(
+				x.select(),
+				{ message: "MIRROR_PREVIEW_IMAGE_MISMATCH" },
+				changed,
+			);
+			assert.equal(x.dispatches.length, 0, changed);
+			assert.equal(existsSync(x.parentFile), false, changed);
+			assert.equal(
+				existsSync(join(x.env.RUNNER_TEMP, "preview-prepare-51-1.json")),
+				false,
+				changed,
+			);
+			assert.deepEqual(
+				x.prior.map((run) => [run.id, run.run_attempt]),
+				[[70, 1]],
+				changed,
+			);
+			continue;
+		}
 		await x.select();
 		const parent = JSON.parse(readFileSync(x.parentFile));
 		assert.equal(parent.browserDeclarationSha256, digest);

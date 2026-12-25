@@ -193,6 +193,7 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 		if (!trusted(run, definition) || (run.status === "completed" && run.conclusion !== "success")) continue;
 		if (run.head_sha !== mainSha && (actions.api(`compare/${mainSha}...${run.head_sha}`).status !== "ahead" ||
 			(run.head_sha !== tip && actions.api(`compare/${run.head_sha}...${tip}`).status !== "ahead"))) continue;
+		let sourceMatched = false;
 		try {
 			const listed = artifacts(actions, run);
 			// The title is constant. Only a source receipt can identify an in-flight dispatch's inputs.
@@ -204,10 +205,17 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 				continue;
 			}
 			const source = jsonObject(readReceipt(actions, run, listed, hint.name, "preview-source.json"), "PREVIEW_ARTIFACT_INVALID");
-			if (!matchesSource(source, slot, run.head_sha, sourceSha, browserDeclarationSha256)) continue;
+			sourceMatched = matchesSource(source, slot, run.head_sha, sourceSha, browserDeclarationSha256);
+			if (!sourceMatched) continue;
 			if (completed(run)) await preparePlan(actions, run, listed, slot, sourceSha, browserDeclarationSha256);
 			return run;
 		} catch (error) {
+			// Once this install's source matches, a failed plan cannot justify
+			// selecting a different run or issuing a replacement dispatch.
+			if (install && sourceMatched) {
+				console.info(JSON.stringify({ prepareRun: run.id, status: "unconfirmed" }));
+				throw error;
+			}
 			// An incomplete selection or a conflicting native attempt does not
 			// establish that no Prepare exists for this install.
 			if (install && error instanceof Error && /^(?:PREVIEW_ARTIFACT_|MIRROR_RUN_|MIRROR_PREVIEW_JOB_INVALID)/u.test(error.message)) throw error;

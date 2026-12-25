@@ -231,6 +231,134 @@ test("p3 install refuses unconfirmed selection evidence before a replacement POS
 	assert.equal(existsSync(f.parentFile), false);
 });
 
+test("p3 install stops at a matched Prepare with a missing image digest", async (t) => {
+	const f = installFixture(t);
+	f.prior.push(f.prepare);
+	const { digest } = f.rows[0];
+	delete f.rows[0].digest;
+	await assert.rejects(f.select(), /PREVIEW_PLAN_INVALID/);
+	assert.equal(f.dispatches.length, 0);
+	assert.equal(existsSync(checkpoint(f)), false);
+	assert.equal(existsSync(f.parentFile), false);
+
+	// Once the evidence is readable, recover the same run. A later failed
+	// Resolve must leave both original records intact.
+	f.rows[0].digest = digest;
+	await f.select();
+	const saved = readFileSync(checkpoint(f));
+	const parent = readFileSync(f.parentFile);
+	assert.equal(JSON.parse(saved).id, 71);
+	assert.equal(JSON.parse(parent).prepareRunId, 71);
+	assert.equal(JSON.parse(parent).prepareOrigin, "reused");
+	uploadParent(f);
+	delete f.rows[0].digest;
+	await assert.rejects(f.execute(), /PREVIEW_PLAN_INVALID/);
+	assert.equal(existsSync(f.output), false);
+	f.rows[0].digest = digest;
+	await f.execute();
+	assert.equal(JSON.parse(readFileSync(f.output)).source.releaseRun, 71);
+	assert.deepEqual(readFileSync(checkpoint(f)), saved);
+	assert.deepEqual(readFileSync(f.parentFile), parent);
+	assert.deepEqual(f.dispatches, []);
+	assert.deepEqual(f.mirrorDispatches, []);
+});
+
+for (const [reason, invalidate] of [
+	["MIRROR_PREVIEW_ARTIFACT_MISSING", (f) => f.prepareArtifacts.splice(1, 1)],
+	[
+		"MIRROR_PREVIEW_TARGET_INVALID",
+		(f) => {
+			f.files.get(f.prepareArtifacts.at(-1).id).value.attempt = "2";
+		},
+	],
+	[
+		"MIRROR_PREVIEW_IMAGE_MISMATCH",
+		(f) => {
+			f.rows.find(
+				(row) => row.name === "agent-runtime-pi",
+			).browserDeclarationSha256 = "0".repeat(64);
+		},
+	],
+	["PREVIEW_ACTIONS_UNAVAILABLE"],
+	["unexpected plan failure"],
+]) {
+	test(`p3 install never falls back after a matched plan fails with ${reason}`, async (t) => {
+		const f = installFixture(t);
+		const valid = f.previousPrepare();
+		f.files.get(valid.at(-1).id).value.run = "70";
+		f.prior.unshift(f.prepare);
+		if (invalidate) invalidate(f);
+		else {
+			const read = f.actions.read;
+			f.actions.read = (artifact, file) => {
+				if (artifact.workflow_run.id === 71 && file === "preview-image.json")
+					throw Error(reason);
+				return read(artifact, file);
+			};
+		}
+		const api = t.mock.method(f.actions, "api");
+		const report = t.mock.method(console, "info");
+		await assert.rejects(f.select(), { message: reason });
+		assert.equal(
+			api.mock.calls.some(({ arguments: [path] }) =>
+				path.startsWith("actions/runs/70/"),
+			),
+			false,
+		);
+		assert.deepEqual(
+			report.mock.calls.map((call) => JSON.parse(call.arguments[0])),
+			[{ prepareRun: 71, status: "unconfirmed" }],
+		);
+		assert.deepEqual(f.dispatches, []);
+		assert.equal(existsSync(checkpoint(f)), false);
+		assert.equal(existsSync(f.parentFile), false);
+	});
+}
+
+test("p3 install still dispatches when no source matches and reuses an explicit match", async (t) => {
+	const first = installFixture(t);
+	for (const [f, candidates, expectedPosts] of [
+		[first, "none", 1],
+		[p3Release(t), "different", 1],
+		[p3Release(t), "different then matching", 0],
+	]) {
+		if (candidates !== "none") {
+			const other = f.previousPrepare();
+			f.files.get(other[0].id).value.sourceSha = "b".repeat(40);
+		}
+		if (candidates === "different then matching") f.prior.push(f.prepare);
+		await f.select();
+		const parent = JSON.parse(readFileSync(f.parentFile));
+		assert.equal(f.dispatches.length, expectedPosts);
+		assert.equal(parent.prepareRunId, 71);
+		assert.equal(parent.prepareOrigin, expectedPosts ? "dispatched" : "reused");
+	}
+});
+
+test("p3 outside the install sequence keeps its ordinary plan fallback", async (t) => {
+	const f = fixture(t, { branch: "main" });
+	writeFileSync(
+		f.env.GITHUB_EVENT_PATH,
+		JSON.stringify({ inputs: { ...f.inputs, slot: "p3" } }),
+	);
+	f.prepare.display_title = "preview-images | p3";
+	Object.assign(f.files.get(f.prepareArtifacts[0].id).value, {
+		slot: "p3",
+		previewSlot: "p3",
+	});
+	const previous = f.previousPrepare();
+	delete f.files.get(previous[1].id).value.digest;
+	const read = t.mock.method(f.actions, "read");
+	await f.select();
+	assert(
+		read.mock.calls.some((call) => call.arguments[0].id === previous[1].id),
+	);
+	assert.equal(f.dispatches.length, 1);
+	const parent = JSON.parse(readFileSync(f.parentFile));
+	assert.equal(parent.prepareRunId, 71);
+	assert.equal(Object.hasOwn(parent, "prepareOrigin"), false);
+});
+
 test("p3 install binds an independently verified later Prepare head without changing the parent or application", async (t) => {
 	const f = installFixture(t);
 	const later = "c".repeat(40);
