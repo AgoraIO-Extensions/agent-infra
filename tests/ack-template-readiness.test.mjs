@@ -3934,7 +3934,26 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					).length,
 					0,
 				);
-				const line = writerLog.split("\n")[1];
+				const lines = writerLog.split("\n");
+				if (afterSubmit) {
+					// These seven cases have a checkpoint but no verifiable local
+					// result. Its diagnostic precedes the independent intent read.
+					const execution =
+						"template-validation-" + lines[0].split("measure=")[1];
+					const digest = createHash("sha256").update(execution).digest("hex");
+					assert.equal(lines.length, 5);
+					assert.equal(
+						lines[1],
+						`initial-local executionSha256=${digest} unavailable`,
+					);
+					assert(lines[2].startsWith("initial-model-egress "));
+					assert.equal(
+						lines[3],
+						"TEMPLATE_PREFLIGHT_FAILED stage=runtime-submit code=PREFLIGHT_NETWORK_DRIFT",
+					);
+					assert.equal(lines[4], "");
+				}
+				const line = lines[afterSubmit ? 2 : 1];
 				if (
 					stoppedEarly ||
 					wrongAttempt ||
@@ -3952,10 +3971,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 						current?.runId ?? p3Run.GITHUB_RUN_ID,
 					);
 					assert.equal(record.scope.attempt, "1");
-					assert.equal(
-						record.scope.measureId,
-						writerLog.split("\n")[0].split("measure=")[1],
-					);
+					assert.equal(record.scope.measureId, lines[0].split("measure=")[1]);
 					assert.equal(record.scope.grantPublicKeySha256, batchKey);
 					assert.equal(
 						record.scope.executionSha256,
