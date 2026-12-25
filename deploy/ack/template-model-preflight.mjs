@@ -1052,8 +1052,8 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	const initial = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until);
 	const measurement = initial && await import("./preview-initial-measurement.ts");
-	const named = setPreviewStage && job.namespace === "agent-infra-preview-p3" &&
-		(await import("./template-model-egress.ts")).isNamedP3Measurement(job);
+	const named = job.namespace === "agent-infra-preview-p3" &&
+		(await import("./template-model-egress.ts")).checkP3Measurement(job, Boolean(setPreviewStage), Boolean(initial));
 	if (initial || initialRelay !== undefined || initialMeasurement !== undefined) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
 		assert(initial && initialRelay && measurement && initialMeasurement, "PREFLIGHT_NETWORK_DRIFT");

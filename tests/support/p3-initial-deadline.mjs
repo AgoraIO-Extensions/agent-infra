@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyPreviewHelm } from "../../deploy/ack/preview-helm-write.ts";
 import {
@@ -10,45 +18,16 @@ import {
 } from "../../deploy/ack/preview-p3-sequence.ts";
 import { verifyRenderedPreviewRegistry } from "../../deploy/ack/preview-registry-bootstrap.ts";
 import { updateSlot } from "../../deploy/ack/preview-slot-writer.ts";
+import { measurePreviewTemplatePreflight as measure } from "../../deploy/ack/preview-template-preflight.ts";
+import { fixedP3App, p3AppSource } from "./p3-model-egress.mjs";
 
-const pull = {
-	kind: "Secret",
-	apiVersion: "v1",
-	type: "kubernetes.io/dockerconfigjson",
-	metadata: {
-		name: "registry-reader",
-		labels: { "app.kubernetes.io/managed-by": "Helm" },
-	},
-	data: {
-		".dockerconfigjson": Buffer.from('{"synthetic":"node"}').toString("base64"),
-	},
-};
+const nodeName = "registry-reader";
 const namespace = "agent-infra-preview-p3";
-const read = [
-	"get",
-	"secret",
-	pull.metadata.name,
-	"-n",
-	namespace,
-	"-o",
-	"json",
-];
+const read = ["get", "secret", nodeName, "-n", namespace, "-o", "json"];
 const readFailed = /PREVIEW_REGISTRY_BOOTSTRAP_READ_FAILED/;
 const changed = /PREVIEW_REGISTRY_BOOTSTRAP_READBACK_INVALID/;
-const unordered = /PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN/;
-// The dispatch owner is external. These transitions are intentionally
-// invisible to all local snapshots, including the last clock check.
-const dispatchCases = [
-	["no-revocation-observed", "none"],
-	["missing-dispatch", "unknown"],
-	["revoked", "before"],
-	["cancelled", "before"],
-	["terminated", "before"],
-	["rebound", "before"],
-	["revoked-after-check", "between"],
-	["revoked-at-acceptance", "equal"],
-	["offline", "unknown"],
-];
+const expired = /PREVIEW_INITIAL_NETWORK_INVALID/;
+const unreadable = /PREVIEW_RELEASE_IMAGES_UNAVAILABLE/;
 
 // Use the actual marker reader, conditional patch and writer. Record only
 // commands that would have reached the client, including any accidental write.
@@ -61,6 +40,7 @@ function checkMarker(
 	writer,
 	version,
 	revision,
+	afterRead,
 ) {
 	const marker = {
 		state: phase === "changing" ? "initializing" : "changing",
@@ -73,7 +53,26 @@ function checkMarker(
 	const run = scenario.mock.method(child, "spawnSync", (tool, args) => {
 		if (tool === "git" && args[0] === "check-ref-format") return { status: 0 };
 		const [, , verb, kind] = args;
+		if (verb === "patch") {
+			const patch = JSON.parse(
+				readFileSync(args[args.indexOf("--patch-file") + 1]),
+			);
+			assert.deepEqual(patch.metadata, {
+				uid: "marker",
+				resourceVersion: version ?? "7",
+			});
+			assert.equal(patch.stringData.runId, marker.runId);
+			assert.equal(patch.stringData.attempt, marker.attempt);
+			assert.equal(patch.stringData.namespaceUid, marker.namespaceUid);
+			calls.push([tool, verb, phase, patch.stringData.state]);
+			return { status: 0, stdout: "8" };
+		}
 		calls.push([tool, ...args.slice(2)]);
+		if (
+			verb === "get" &&
+			kind === (phase === "reconcile" ? "values" : "namespace")
+		)
+			afterRead();
 		const result = (value) => ({ status: 0, stdout: JSON.stringify(value) });
 		if (verb === "get" && kind === "secret")
 			return result({
@@ -141,8 +140,8 @@ function checkMarker(
 	}
 }
 
-// Reuse the two network renders and the sealed package. Its fixture lacks
-// separate registry inputs. Their sealed selection is tested independently.
+// The pending and final renders use the sealed fixture's separate application
+// and node inputs. Intercept the registry at fetch, including token requests.
 export async function checkInitialWriteDeadline(t, input, candidates) {
 	const time = Date.now();
 	const evidence = JSON.parse(
@@ -152,20 +151,17 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 	const clock = t.mock.timers;
 	const origin = { slot: "p3", branch: "main", sourceSha: p3Application };
 	const stateError = /PREVIEW_STATE_UNAVAILABLE/;
-	let firstSnapshot;
-	for (const [boundary, blocked, failure, dispatch] of [
-		...dispatchCases.map(([event, when]) => [
-			event,
-			"pending-gate",
-			unordered,
-			{ when },
-		]),
-		[
-			"dispatch-deadline",
-			"pending-gate",
-			/PREVIEW_INITIAL_NETWORK_INVALID/,
-			{ when: "deadline" },
-		],
+	const pull = candidates[0].candidate.documents.find(
+		(doc) => doc.kind === "Secret" && doc.metadata.name === nodeName,
+	);
+	assert(pull);
+	for (const [boundary, blocked, failure] of [
+		["registry-selection", "pending-gate", expired],
+		["registry-challenge", "pending-gate", expired],
+		["registry-token", "pending-gate", expired],
+		["registry-head", "pending-gate", expired],
+		["registry-unavailable", "pending-gate", unreadable],
+		["registry-mismatch", "pending-gate", unreadable],
 		["at-start", "pending-gate"],
 		[
 			"missing-window",
@@ -178,6 +174,7 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 		["pending-missing", "measure", readFailed],
 		["pending-unknown", "measure", readFailed],
 		["pending-mismatch", "measure", changed],
+		["job-swapped", "final-gate", /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/],
 		["measure", "final-gate"],
 		["final-gate", "changing"],
 		["run-changed", "changing", /PREVIEW_HELM_TARGET_CHANGED/],
@@ -186,7 +183,7 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 		["changing-order", "changing", stateError],
 		["changing", "restore"],
 		["certificate-read", "restore"],
-		["certificate-order", "restore", unordered],
+		["certificate-order", "restore", expired],
 		["restore", "final-pull"],
 		["final-pull", "helm-start"],
 		["final-missing", "helm-start", readFailed],
@@ -212,48 +209,132 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 				trace.push(name);
 				if (name === boundary && !failure) clock.setTime(end);
 			};
-			const work = mkdtempSync(join(input.work, "window-"));
+			const handoff = boundary === "job-swapped";
+			const work = mkdtempSync(
+				join(handoff ? tmpdir() : input.work, "window-"),
+			);
 			const env = { ...input.env };
+			const stage = join(work, "preview-template-preflight-p3");
+			const slot = { ...input.slot };
+			let fork;
+			if (handoff) {
+				scenario.after(() => rmSync(work, { recursive: true, force: true }));
+				const app = await fixedP3App(work);
+				if (!app) {
+					clock.setTime(time);
+					return scenario.skip(
+						"fixed p3 App source absent from shallow checkout",
+					);
+				}
+				env.GITHUB_WORKSPACE = p3AppSource;
+				env.AGENT_INFRA_SOURCE_WORKTREE = app;
+				slot.kubeconfig = join(work, "synthetic-cluster");
+				writeFileSync(slot.kubeconfig, "{}", { mode: 0o600 });
+				fork = scenario.mock.method(child, "fork", () =>
+					assert.fail("unexpected launch"),
+				);
+				syncBuiltinESMExports();
+				scenario.after(() => {
+					fork.mock.restore();
+					syncBuiltinESMExports();
+				});
+			}
 			let phase;
 			const requests = [];
 			const mutations = [];
 			const markerCalls = [];
 			const refusals = [];
 			const sent = [];
-			const owner = [];
-			const advance = (point) => {
-				if (dispatch?.when === point) owner.push([point, boundary]);
-			};
-			let selectionChecked = false;
+			const late = [];
 			const early = ["invalid-selection", "missing-window"].includes(boundary);
-			if (dispatch || early) {
-				advance("before");
-				advance("unknown");
-				scenario.mock.method(globalThis, "fetch", () => {
-					sent.push(owner.slice());
-					throw new Error("unexpected request");
+			const registry =
+				handoff ||
+				early ||
+				boundary.startsWith("registry-") ||
+				boundary === "before-deadline";
+			scenario.mock.method(globalThis, "fetch", async (input, init) => {
+				const url = new URL(input);
+				const request =
+					url.pathname === "/v2/"
+						? "challenge"
+						: url.pathname === "/token"
+							? "token"
+							: "head";
+				sent.push([phase, request, url.pathname]);
+				if (Date.now() >= end) late.push(request);
+				assert.equal(url.origin, "https://registry.example");
+				assert.equal(init.redirect, "error");
+				if (boundary === "registry-" + request) {
+					step(boundary);
+					clock.setTime(end);
+				}
+				if (request === "challenge") {
+					if (boundary === "registry-unavailable") {
+						step(boundary);
+						throw Error("interrupted");
+					}
+					return new Response(null, {
+						status: 401,
+						headers: {
+							"www-authenticate":
+								'Bearer realm="https://registry.example/token",service="fixture"',
+						},
+					});
+				}
+				if (request === "token") {
+					assert.equal(url.searchParams.get("service"), "fixture");
+					assert.match(
+						url.searchParams.get("scope"),
+						/^repository:project\/agent-infra\/preview\/p3\/[\w.-]+:pull$/,
+					);
+					return Response.json({ token: "synthetic" });
+				}
+				assert.equal(init.method, "HEAD");
+				assert.match(
+					url.pathname,
+					/^\/v2\/project\/agent-infra\/preview\/p3\/[\w.-]+\/manifests\/sha256:[\da-f]{64}$/,
+				);
+				if (boundary === "registry-mismatch") step(boundary);
+				return new Response(null, {
+					headers: {
+						"docker-content-digest":
+							boundary === "registry-mismatch"
+								? "changed"
+								: url.pathname.split("/").at(-1),
+					},
 				});
-			}
+			});
 			const deploy = () =>
 				applyPreviewHelm(
 					{
 						...input,
 						env,
-						initialWindow: dispatch
-							? {
-									deadline: input.initialWindow.deadline,
-									check() {
-										input.initialWindow.check();
-										if (selectionChecked) {
-											// An independent owner can revoke immediately after
-											// this last check, even in the same clock tick.
-											owner.push("checked");
-											advance("between");
-											advance("equal");
-										}
-									},
-								}
-							: input.initialWindow,
+						slot,
+						// Change the already checked first job precisely at the
+						// last materials read. The real launch must reject it.
+						assertMaterialsCurrent() {
+							if (!handoff || !existsSync(join(stage, "jobs.json"))) return;
+							const { jobs } = JSON.parse(
+								readFileSync(join(stage, "jobs.json")),
+							);
+							const ids = ["codex", "claude", "opencode", "pi"];
+							assert.deepEqual(
+								jobs.map((file) => JSON.parse(readFileSync(file)).templateId),
+								ids,
+							);
+							const evidence = join(stage, "evidence");
+							const [batch] = readdirSync(evidence).filter((name) =>
+								name.startsWith("template-run-"),
+							);
+							const first = join(evidence, batch, "codex.job.json");
+							const job = JSON.parse(readFileSync(first));
+							assert.equal(job.transport, "paseo-sdk-pod");
+							writeFileSync(
+								first,
+								JSON.stringify({ ...job, modelId: "changed" }) + "\n",
+							);
+							step(boundary);
+						},
 						...(boundary === "missing-window"
 							? {
 									initialWindow: undefined,
@@ -269,7 +350,8 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 								mutations.push(args[0]);
 								assert.fail("unexpected mutation");
 							}
-							if (args[1] === "secret" && args[2] === pull.metadata.name) {
+							if (handoff && args[1] === "validatingadmissionpolicy") return "";
+							if (args[1] === "secret" && args[2] === nodeName) {
 								requests.push({ args, body });
 								step(`${phase}-pull`);
 								const live = structuredClone(pull);
@@ -278,6 +360,7 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 									uid: "99999999-1111-4111-8111-111111111111",
 									resourceVersion: "38",
 									annotations: {
+										...live.metadata.annotations,
 										"meta.helm.sh/release-name": "agent-infra",
 										"meta.helm.sh/release-namespace": namespace,
 									},
@@ -347,6 +430,7 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 							}
 							step(checkOrder ? boundary : action);
 							if (
+								boundary === "before-deadline" ||
 								checkOrder ||
 								(action === "reconcile" &&
 									(boundary.startsWith("unknown-") ||
@@ -362,46 +446,29 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 									writer,
 									version,
 									revision,
+									() => {
+										if (checkOrder || boundary === "handoff-order")
+											clock.setTime(end);
+									},
 								);
 							}
 							return `v${trace.length}`;
 						},
 						verifyPreviewPlatformAccess: () => true,
-						verifyRenderedPreviewRegistry(
-							slot,
-							target,
-							chart,
-							_kube,
-							selection,
-						) {
-							assert.deepEqual(selection, {
-								name: pull.metadata.name,
-								configurationSha256: input.initialConfigurationSha256,
-								namespaceUid: input.namespaceUid,
-							});
-							if (!dispatch) return;
-							const snapshot = {
-								slot,
-								target,
-								selection,
-								manifest: chart.manifest,
-								run: env.GITHUB_RUN_ID,
-								attempt: env.GITHUB_RUN_ATTEMPT,
-								executor: env.GITHUB_SHA,
-								source: env.PREVIEW_PRIVATE_SHA,
-								version: env.PREVIEW_CONFIGURATION_VERSION,
-								now: Date.now(),
-							};
-							firstSnapshot ??= structuredClone(snapshot);
-							assert.deepEqual(snapshot, firstSnapshot);
-							selectionChecked = true;
-							step(boundary);
-							if (dispatch.when === "deadline") clock.setTime(end);
-						},
-						// Keep the real outbound boundary in the dispatch comparison.
-						// Other rows isolate the downstream stages with no image traffic.
-						...(early ? { verifyRenderedPreviewRegistry } : {}),
-						...(dispatch || early ? {} : { verifyPreviewPullImages: () => {} }),
+						...(registry
+							? {
+									async verifyRenderedPreviewRegistry(...args) {
+										await verifyRenderedPreviewRegistry(...args);
+										if (boundary === "registry-selection") {
+											step(boundary);
+											clock.setTime(end);
+										}
+									},
+								}
+							: {
+									verifyRenderedPreviewRegistry: () => {},
+									verifyPreviewPullImages: () => {},
+								}),
 						previewSingleAgentRelease: () => undefined,
 						renderPreviewChart({ options }) {
 							phase = options.pending ? "pending" : "final";
@@ -409,17 +476,20 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 							const { candidate } = candidates.find(
 								(c) => c.pending === options.pending,
 							);
-							// The network fixture renders only its own inputs. Supply the
-							// node document here, leaving both bootstrap calls unmocked.
-							return {
-								...candidate,
-								documents: [...candidate.documents, pull],
-							};
+							if (boundary === "invalid-selection")
+								return {
+									...candidate,
+									documents: candidate.documents.filter(
+										(doc) => doc.metadata?.name !== nodeName,
+									),
+								};
+							return candidate;
 						},
 						runPreviewNetworkPolicy() {
 							step(`${phase}-gate`);
 						},
-						measurePreviewTemplatePreflight({ initialDeadline, initialRelay }) {
+						measurePreviewTemplatePreflight(args) {
+							const { initialDeadline, initialRelay } = args;
 							assert.equal(initialDeadline, end);
 							assert.equal(phase, "pending");
 							assert.equal(initialRelay.pendingAt, end - 1);
@@ -436,6 +506,7 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 							);
 							assert.match(initialRelay.targetSha256, /^[a-f0-9]{64}$/);
 							step("measure");
+							if (handoff) return measure(args);
 							if (boundary === "run-changed") {
 								step(boundary);
 								env.GITHUB_RUN_ID = String(Number(env.GITHUB_RUN_ID) + 1);
@@ -453,7 +524,10 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 						runPreviewCertificate(_args, _env, beforeCreate) {
 							step("certificate-read");
 							// Only a missing certificate with a backup needs a create.
-							if (boundary === "certificate-order") step(boundary);
+							if (boundary === "certificate-order") {
+								step(boundary);
+								clock.setTime(end);
+							}
 							if (boundary.startsWith("certificate-")) beforeCreate();
 							step("restore");
 						},
@@ -499,23 +573,83 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 				);
 				assert(trace.filter((x) => x === "application").length <= 1);
 				assert.deepEqual(mutations, []);
-				if (dispatch) {
-					const event = [dispatch.when, boundary];
-					assert.deepEqual(
-						owner,
-						dispatch.when === "deadline"
-							? []
-							: dispatch.when === "none"
-								? ["checked"]
-								: ["before", "unknown"].includes(dispatch.when)
-									? [event, "checked"]
-									: ["checked", event],
+				assert.deepEqual(late, []);
+				if (handoff) {
+					assert.deepEqual(trace, [
+						"pending-gate",
+						"pending-pull",
+						"measure",
+						boundary,
+					]);
+					assert.equal(fork.mock.callCount(), 0);
+					assert(
+						sent.some(
+							([stage, verb]) => stage === "pending" && verb === "head",
+						),
 					);
+					for (const name of [
+						"grant.pem",
+						"service-token",
+						"codex-r1.json",
+						"preflight-results",
+					])
+						assert.equal(existsSync(join(stage, name)), false);
 				}
-				if (dispatch || early) {
+				if (early || boundary === "registry-selection") {
 					assert.deepEqual(trace, [boundary]);
 					assert.deepEqual(sent, []);
 					assert.deepEqual(requests, []);
+				}
+				if (
+					boundary.startsWith("registry-") &&
+					boundary !== "registry-selection"
+				) {
+					const expected = ["challenge"];
+					if (
+						!["registry-challenge", "registry-unavailable"].includes(boundary)
+					)
+						expected.push("token");
+					if (["registry-head", "registry-mismatch"].includes(boundary))
+						expected.push("head");
+					assert.deepEqual([...new Set(sent.map((item) => item[1]))], expected);
+					// Eight parallel token requests precede the first HEAD.
+					// Expiring there must block every other HEAD and the next token.
+					if (boundary === "registry-head") {
+						assert.deepEqual(
+							sent.map((item) => item[1]),
+							["challenge", ...Array(8).fill("token"), "head"],
+						);
+					} else if (failure === expired)
+						assert.equal(sent.length, expected.length);
+					assert.deepEqual(requests, []);
+				}
+				if (boundary === "before-deadline") {
+					for (const stage of ["pending", "final"]) {
+						const group = sent.filter((item) => item[0] === stage);
+						assert.equal(
+							group.filter((item) => item[1] === "challenge").length,
+							1,
+						);
+						const heads = group.filter((item) => item[1] === "head");
+						assert(heads.length >= 10);
+						assert.equal(
+							new Set(heads.map((item) => item[2])).size,
+							heads.length,
+						);
+						assert.equal(
+							group.filter((item) => item[1] === "token").length,
+							heads.length,
+						);
+					}
+					assert.deepEqual(
+						markerCalls.filter((call) => call[1] === "patch"),
+						[
+							["kubectl", "patch", "changing", "changing"],
+							["kubectl", "patch", "helm-start", "changing"],
+							["kubectl", "patch", "reconcile", "deployed"],
+						],
+					);
+					assert.deepEqual(refusals, []);
 				}
 				if (
 					["changing-order", "helm-start-order"].includes(boundary) ||
@@ -563,12 +697,14 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 							"-o",
 							"json",
 						]);
+					const marked = boundary === "unknown-before-deadline";
+					if (marked)
+						expected.push(["kubectl", "patch", "reconcile", "changing"]);
 					assert.deepEqual(markerCalls, expected);
-					assert.deepEqual(refusals, [
-						boundary === "unknown-application" || boundary === "handoff-expired"
-							? "PREVIEW_INITIAL_NETWORK_INVALID"
-							: "PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN",
-					]);
+					assert.deepEqual(
+						refusals,
+						marked ? [] : ["PREVIEW_INITIAL_NETWORK_INVALID"],
+					);
 				}
 				if (boundary.startsWith("unknown-")) {
 					assert.deepEqual(trace.slice(trace.indexOf("changing")), [

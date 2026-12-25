@@ -106,8 +106,31 @@ function ordinary(value, uid) {
 				service: "fixture",
 			},
 			credentialsSecretRef: {
-				name: "registry-reader",
+				name: "application-reader",
 				key: "credentials.json",
+			},
+		},
+	});
+	const materials = "environments/p3/deploy-materials.json";
+	const spec = read(materials);
+	put(materials, {
+		...spec,
+		files: {
+			...spec.files,
+			"material/node.json": "json",
+			"material/app.json": "json",
+		},
+	});
+	const secrets = ".secrets/p3/secrets.json";
+	put(secrets, {
+		items: {
+			...read(secrets).items,
+			"registry-reader": {
+				type: "kubernetes.io/dockerconfigjson",
+				keys: { ".dockerconfigjson": "material/node.json" },
+			},
+			"application-reader": {
+				keys: { "credentials.json": "material/app.json" },
 			},
 		},
 	});
@@ -138,7 +161,23 @@ function ordinary(value, uid) {
 		sessionRuntimeScheduling: scheduling,
 	});
 	put("values-generic-chart-p3.yaml", { workloadNamespace: ns });
+	const configurationRevision = "rev-1";
 	put("environments/p3/template-preflight.json", {
+		schemaVersion: 1,
+		attempts: 2,
+		placement: { nodeSelector: { type: "virtual-kubelet" } },
+		templates: Object.fromEntries(
+			templates.map((id) => [
+				id,
+				{
+					modelId: "test-model",
+					modelOptionId: "test:model",
+					reasoningLevel: "high",
+					configurationRevision,
+					runtimeConfigVersion: "v1",
+				},
+			]),
+		),
 		approvedRelayOrigin: "https://relay.example.test",
 	});
 	put(".secrets/p3/config/worker/session-capacity.json", {
@@ -161,12 +200,28 @@ function ordinary(value, uid) {
 	);
 	const bindings = templates.map((templateId) => ({
 		templateId,
+		...(templateId === "codex" && { transport: "paseo-sdk-pod" }),
 		imageRepository:
 			lane.images.pullPrefix +
 			"@@IMAGE_PREVIEW_PATH@@/agent-runtime-" +
 			templateId,
 		imageDigest: "@@IMAGE_" + templateId.toUpperCase() + "_DIGEST@@",
 	}));
+	const registry = {
+		endpoint: "https://registry.example",
+		imageReferencePrefix: "registry.example",
+	};
+	const api = {
+		registry,
+		templates: bindings.map((modelBinding) => ({
+			templateId: modelBinding.templateId,
+			imageDigest: modelBinding.imageDigest,
+			imageReference:
+				modelBinding.imageRepository + "@" + modelBinding.imageDigest,
+			modelBinding,
+			configurationRevision,
+		})),
+	};
 	for (const role of ["api", "worker"]) {
 		put(".secrets/p3/config/" + role + "/oidc.json", {
 			corporationId: "fixture",
@@ -177,9 +232,15 @@ function ordinary(value, uid) {
 				JSON.stringify(bindings) +
 				";\n" +
 				(role === "worker"
-					? policy +
+					? policy.replace(
+							"workloadInput = {",
+							"workloadInput = {templateModelBindings,registry:" +
+								JSON.stringify(registry) +
+								",",
+						) +
+						'workloadInput.policy.imagePullSecretName="registry-reader";\n' +
 						'const runtime="@@IMAGE_RUNTIME_HOST_DIGEST@@";\nconst image="@@IMAGE_WORKER_DIGEST@@";\n'
-					: ""),
+					: "export const apiInput = " + JSON.stringify(api) + ";\n"),
 		);
 	}
 	put(".secrets/p3/networkpolicy-config.json", config);
@@ -863,6 +924,23 @@ export async function checkInitialCandidates(f, env, x, network, t) {
 	const slot = { id: "p3", laneRoot };
 	const material = join(laneRoot, ".secrets/p3/material/oidc-client-secret");
 	writeFileSync(material, "isolated-material-sentinel", { mode: 0o600 });
+	writeFileSync(
+		join(laneRoot, ".secrets/p3/material/relay-key"),
+		"synthetic-relay-credential-0123456789012345",
+		{ mode: 0o600 },
+	);
+	// Only the synthetic Apply projects the two separate registry inputs.
+	for (const [file, value] of Object.entries({
+		"node.json": {
+			auths: { "registry.example": { auth: b64("isolated-node") } },
+		},
+		"app.json": { synthetic: "application" },
+	}))
+		writeFileSync(
+			join(laneRoot, ".secrets/p3/material", file),
+			JSON.stringify(value),
+			{ mode: 0o600 },
+		);
 	const kube = (args) => {
 		if (
 			args[0] === "get" &&

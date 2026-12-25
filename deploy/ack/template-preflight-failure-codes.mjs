@@ -281,7 +281,7 @@ export function formatPreviewPreflightFailure(stage, code) {
 }
 
 export function previewPreflightFailure(stage, error) {
-	if (stage === "runtime-submit" && error instanceof Error && error.message === "PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN")
+	if (stage === "runtime-submit" && error instanceof Error && error.message === "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE")
 		return formatPreviewPreflightFailure(stage, error.message);
 	if (stage === "terminal-evidence" && error instanceof PreviewTerminalEvidenceError)
 		return formatPreviewPreflightFailure(stage, error.message);
@@ -292,6 +292,6 @@ export function previewPreflightFailure(stage, error) {
 export function readPreviewPreflightFailure(status, output) {
 	return readDiagnostic(status, output, /^TEMPLATE_PREFLIGHT_FAILED stage=([a-z-]+) code=([A-Z0-9_]+)$/u,
 		previewStages, (code, stage) => (stage === "terminal-evidence" && previewTerminalCodes.has(code)) ||
-			(stage === "runtime-submit" && code === "PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN") ||
+			(stage === "runtime-submit" && code === "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE") ||
 			productionTemplatePreflightFailureCodes.has(code) || qualificationNativeCodes.has(code));
 }

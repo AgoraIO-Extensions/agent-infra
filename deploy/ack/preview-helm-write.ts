@@ -56,22 +56,31 @@ type Input = {
 	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
 };
 
-// Neither the sealed package, run/attempt nor an unexpired model window
-// orders the dispatch owner's revocation against acceptance by a registry
-// or the Kubernetes API. No client-side recheck can resolve that race.
-function refuseUnorderedInitialRequest(window: InitialWindow): never {
-	window.check();
-	throw new Error("PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN");
-}
-
-function verifyApplyImages(
+async function verifyApplyImages(
 	slot: PreviewInstallationSlot,
 	release: Parameters<typeof verifyPreviewPullImages>[1],
 	approval: Parameters<typeof verifyPreviewPullImages>[2],
 	initial?: InitialWindow,
 ) {
-	if (initial) refuseUnorderedInitialRequest(initial);
-	return verifyPreviewPullImages(slot, release, approval);
+	if (!initial) return verifyPreviewPullImages(slot, release, approval);
+	// The release owner cancels the dispatched run. Its original deadline
+	// still applies separately to the challenge, each token and each HEAD.
+	initial.check();
+	const send = globalThis.fetch;
+	let closed = false;
+	try {
+		return await verifyPreviewPullImages(slot, release, approval, (url, init) => {
+			assert(!closed, "PREVIEW_RELEASE_IMAGES_UNAVAILABLE");
+			initial.check();
+			return send(url, init);
+		});
+	} finally {
+		// Another concurrent digest may still be awaiting its token.
+		closed = true;
+		// The registry client normalises errors. Preserve the window failure
+		// when an intervening read consumed the remaining time.
+		initial.check();
+	}
 }
 
 const services = {
@@ -583,7 +592,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const initial = await gate(staged, true, initialWindow);
 	const initialRelay = initial && { ...initial.approval, pendingAt: Date.now() };
 	const beforeWrite = () => initial?.check();
-	const beforeSubmission = initial && (() => refuseUnorderedInitialRequest(initial));
+	const beforeSubmission = initial?.check;
 	const markerWriter = beforeSubmission && initialSlotWriter(beforeSubmission);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
 	let firstPull: string | undefined;
