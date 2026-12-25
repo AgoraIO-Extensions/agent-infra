@@ -621,7 +621,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		// A submit response that already reports completion is the first observation of the completed turn.
 		let completedAt = accepted.result.status === "completed" ? acceptedAt : 0;
         let reply = "";
-		const modelFacts: any[] = [];
+		const replayedModelFacts: ModelFact[] = [];
 		function matchesModel(fact: { model: { modelOptionId: string; configVersion: string; reasoningLevel?: string } }) {
 			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
 				fact.model.reasoningLevel === c.reasoningLevel;
@@ -673,10 +673,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 							rejectEvidence("modelFailed");
 						}
 					}
-					if (fact.phase === "completed") {
-						if (!matchesModel(fact)) rejectEvidence("bindingInvalid");
-						modelFacts.push(fact);
-					}
+					if (fact.phase === "completed" && !matchesModel(fact)) rejectEvidence("bindingInvalid");
+					replayedModelFacts.push(fact);
 				}
 				if (event.type === "error" && !protection) {
 					console.log(JSON.stringify({ eventType: event.type, code: event.payload.code, keys: Object.keys(event.payload) }));
@@ -705,28 +703,72 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			if (!completed) await new Promise(resolve => setTimeout(resolve, 200));
 		}
 		if (protection && completedAt >= successDeadline) await rejectTerminal("completed", completedAt);
-		// SDK runtimes durably store model facts in their protected Driver journal; their V1
-        // event stream carries reply/status, not Codex V2 operation frames.
         console.log(JSON.stringify({stage:"reply-check",replyLength:reply.trim().length,replyHash:hash(reply.trim())}));
         if (!completed || !cursor || reply.trim() !== templatePreflightExpectedReply) rejectEvidence("replyMismatch");
-		if (modelFacts.length < 1 && (c.driver !== "codex" || sdkBinding)) {
+		// A sealed V4 stream can end between two complete operations. For an
+		// initial SDK Turn, read the facts instead of asking only for a count:
+		// pi-session-proof checks the same unique, completed Turn in both modes.
+		const modelFacts = replayedModelFacts.filter(fact => fact.phase === "completed");
+		const readMissing = modelFacts.length === 0 && (c.driver !== "codex" || !!sdkBinding);
+		if (observation && !sdkBinding && modelFacts.length) {
+			// The initial writer never resumes. On its fresh Native Turn the
+			// Driver publishes each model intent before its completion. The
+			// observer checks each attempt and rejects unfinished operations.
+			const intents = new Set(replayedModelFacts.filter(fact => fact.phase === "intent").map(fact => fact.operationRef));
+			if (modelFacts.some(fact => !intents.has(fact.operationRef))) rejectEvidence("bindingInvalid");
+		}
+		if (readMissing || (observation && sdkBinding)) {
 			if (previewDiagnostics) setStage("model-facts-readback");
 			else protection?.setStage?.("model-facts-readback");
 			const factReader = sdkBinding
 				? await withEvidenceDiagnostic("modelReadFailed", () => readFile(new URL("./pi-session-proof.cjs", import.meta.url), "utf8"))
-				: `const fs=require('node:fs');const found=[];function walk(p,d=0){if(d>7)return;for(const e of fs.readdirSync(p,{withFileTypes:true})){const f=p+'/'+e.name;if(e.isDirectory())walk(f,d+1);else if(e.name.endsWith('.json')&&fs.statSync(f).size<10000000){let x;try{x=JSON.parse(fs.readFileSync(f,'utf8'))}catch{continue}if(x.binding?.agentId===process.argv[2]&&Array.isArray(x.turns))for(const t of x.turns)if(t.executionId===process.argv[1])found.push({status:t.status,facts:(t.operationFacts??[]).filter(f=>f.kind==='model')});}}}walk('/var/lib/agent-runtime');if(found.length!==1||found[0].status!=='completed')process.exit(1);console.log(JSON.stringify(found[0].facts));`;
+				: `const fs = require('node:fs');
+					const [execution, agent, conversation, generation, turn, revision] = process.argv.slice(1);
+					const found = [];
+					function walk(p, d = 0) {
+						if (d > 7) return;
+						for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+							const f = p + '/' + e.name;
+							if (e.isDirectory()) walk(f, d + 1);
+							else if (e.name.endsWith('.json') && fs.statSync(f).size < 10000000) {
+								let x;
+								try { x = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { continue; }
+								if (x.binding?.agentId !== agent || !Array.isArray(x.turns)) continue;
+								for (const t of x.turns) if (t.executionId === execution) {
+									if (conversation !== undefined && (x.binding.conversationId !== conversation ||
+										x.binding.sessionGeneration !== Number(generation) || t.turnId !== turn ||
+										t.configVersion !== revision || !Array.isArray(t.operationFacts))) process.exit(1);
+									found.push({ status: t.status, facts: (t.operationFacts ?? []).filter(f => f.kind === 'model') });
+								}
+							}
+						}
+					}
+					walk('/var/lib/agent-runtime');
+					if (found.length !== 1 || found[0].status !== 'completed') process.exit(1);
+					console.log(JSON.stringify(found[0].facts));`;
 			const factArgs = sdkBinding
 				? [join("/var/lib/agent-runtime", sdkBinding.journalDirectory), c.agentId, frozen.conversationId, String(frozen.sessionGeneration), id, frozen.turnId, c.runtimeConfigVersion]
-				: [id, c.agentId];
+				: [id, c.agentId, ...(observation ?
+					[frozen.conversationId, String(frozen.sessionGeneration), frozen.turnId, c.runtimeConfigVersion] : [])];
 			const durableFacts = await withEvidenceDiagnostic("modelReadFailed", async () => {
 				const raw = JSON.parse(sdkBinding ? await readSdkProof(factReader, factArgs, "model-facts") :
 					kube("exec", c.containerName, "--", "node", "-e", factReader, ...factArgs));
 				if (previewDiagnostics && !Array.isArray(raw)) rejectEvidence("modelReadFailed");
 				return raw;
 			});
-			for (const raw of durableFacts) {
+			if (observation && durableFacts.length < replayedModelFacts.length) rejectEvidence("bindingInvalid");
+			for (const [index, raw] of durableFacts.entries()) {
 				const fact = await withEvidenceDiagnostic("modelReadFailed", () => contracts.RuntimeOperationFactV2Schema.parse(raw));
-				if (fact.kind !== "model") continue;
+				if (fact.kind !== "model") {
+					if (observation) rejectEvidence("bindingInvalid");
+					continue;
+				}
+				// The initial observer already recorded these phases from signed
+				// pages. The full journal must repeat exactly that ordered prefix.
+				if (observation && index < replayedModelFacts.length) {
+					if (!isDeepStrictEqual(fact, replayedModelFacts[index])) rejectEvidence("bindingInvalid");
+					continue;
+				}
 				if (observation) await withEvidenceDiagnostic("bindingInvalid", () => observation.journal(fact));
 				if (fact.phase === "failed" || fact.phase === "unknown") {
 					if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
@@ -744,7 +786,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			if (c.driver !== "codex" || sdkBinding) await verifyPreviewEvidencePod();
 			rejectEvidence("modelMissing");
 		}
-		if (sdkBinding) {
+		if (sdkBinding && !observation) {
 			setStage("sdk-session-readback");
 			// Read the driver-owned state for this operation. Only the match count leaves the Pod.
 			const proof = await withEvidenceDiagnostic("evidenceReadFailed", async () => {
@@ -768,7 +810,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			sourceCommit: source, imageDigest: c.imageDigest, configurationRevision: c.configurationRevision, imageId: image, observedResourceLimits, launcherPath: command, launcherArgs: commandArgs,
 			signatureDispatchDelayMs:350, resumedExistingExecution:Boolean(resume), operatorApprovalRef: c.operatorApprovalRef, approvedRelayOriginSha256: hash(relay.origin),
 			executionId: id, hostSessionRefSha256: hash(accepted.hostSessionRef),
-			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime", modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: false, replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
+			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime",
+			modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: replayedModelFacts.length > 0,
+			replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
 			modelId: c.modelId, runtimeConfigVersion: c.runtimeConfigVersion,
 			terminalStatus: "completed", cursorSha256: hash(cursor), submittedAt, validatedAt };
 		const rawBytes = JSON.stringify(receipt, null, 2) + "\n";
