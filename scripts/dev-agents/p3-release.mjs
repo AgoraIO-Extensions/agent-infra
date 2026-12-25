@@ -5,6 +5,7 @@ import {
 	closeSync,
 	constants,
 	fstatSync,
+	fsyncSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -18,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import {
 	localSources,
 	readP3Caller,
+	readP3Install,
 	readP3Owner,
 	workerCallback,
 } from "./p3-caller.mjs";
@@ -26,6 +28,16 @@ import { inFlight, reconcileP3 } from "./p3-cancel.mjs";
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
 const permitPath = ".github/p3-release-6045.json";
+const remainingPath = ".github/p3-remaining-6045.json";
+const programRoot = join(import.meta.dirname, "../..");
+const programs = [
+	"scripts/dev-agents/p3-release.mjs",
+	"scripts/dev-agents/p3-caller.mjs",
+	"scripts/dev-agents/p3-cancel.mjs",
+	"deploy/ack/preview-p3-scope.ts",
+	"deploy/ack/preview-p3-sequence.ts",
+	"deploy/ack/preview-ordinary-diff.ts",
+];
 const source = "510c6e9f731700ef4689ea7ead376f42ce6974b6";
 // Digest of the reviewed schema serialization at the pinned application commit.
 const browserDeclarationSha256 =
@@ -49,10 +61,11 @@ const recoveryStem = `check-input-source.${originalRun}-1`;
 // These three native pairs predate the local submitter. They remain bound
 // to their own executor, original permit and attempt. Never regenerate them.
 const recoveryHead = "61dfb4b85b0feb7b36d59202103a3cf1ffde0da0";
+const preparedRun = 51381248649;
 const historicalPairs = new Map([
 	[originalRun, [steps[0], originalHead]],
 	[51377977567, [recoveryStem, recoveryHead]],
-	[51381248649, [steps[1], recoveryHead]],
+	[preparedRun, [steps[1], recoveryHead]],
 ]);
 const deadline = Date.parse("2026-12-24T13:38:29Z");
 const folder = ".local/state/dev-agents/agent-infra/p3-6045";
@@ -119,7 +132,7 @@ function mainHead(get) {
 	return branch.commit.sha;
 }
 
-function reviewedPermit(get, head, caller) {
+function reviewedPermit(get, head, caller, historyHeads = []) {
 	// Exactly one addition in the whole history of this single-use path.
 	// Editing, deleting or restoring it cannot restart the validity window.
 	const history = get(`commits?sha=${head}&path=${permitPath}&per_page=2`);
@@ -144,30 +157,26 @@ function reviewedPermit(get, head, caller) {
 		new Date(mergedAt).toISOString().replace(".000Z", "Z") === pr.merged_at,
 	);
 	const checks = get(
-		`commits/${pr.head.sha}/check-runs?check_name=PR%20Gate&filter=latest`,
+		`commits/${pr.head.sha}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`,
 	);
 	assert(checks.total_count === 1 && checks.check_runs.length === 1);
 	const check = checks.check_runs[0];
 	assert(
-		check.head_sha === pr.head.sha &&
+		positive(check.id) &&
+			check.head_sha === pr.head.sha &&
 			check.name === "PR Gate" &&
 			check.app.id === 15368 &&
 			check.status === "completed" &&
-			check.conclusion === "success",
+			check.conclusion === "success" &&
+			Date.parse(check.completed_at) <= mergedAt,
 	);
 	const files = get(`pulls/${pr.number}/files?per_page=2`);
-	const file = get(`contents/${permitPath}?ref=${head}`);
 	assert(
 		files.length === 1 &&
 			files[0].filename === permitPath &&
 			files[0].status === "added" &&
-			file.type === "file" &&
-			file.path === permitPath &&
-			file.encoding === "base64" &&
-			sha.test(file.sha) &&
-			files[0].sha === file.sha,
+			sha.test(files[0].sha),
 	);
-	const text = Buffer.from(file.content, "base64").toString("utf8");
 	const expected = {
 		purpose: "6045-p3-in-place-release",
 		repository: repo,
@@ -180,9 +189,28 @@ function reviewedPermit(get, head, caller) {
 		bindingSha256: caller.bindingSha256,
 		browserDeclarationSha256,
 	};
-	assert(text === `${JSON.stringify(expected, null, 2)}\n`);
+	const bytes = Buffer.from(`${JSON.stringify(expected, null, 2)}\n`);
+	const blob = createHash("sha1")
+		.update(`blob ${bytes.length}\0`)
+		.update(bytes)
+		.digest("hex");
+	assert(files[0].sha === blob);
+	for (const ref of new Set([pr.head.sha, merge, head, ...historyHeads])) {
+		const file = get(`contents/${permitPath}?ref=${ref}`);
+		assert(
+			file.type === "file" &&
+				file.path === permitPath &&
+				file.encoding === "base64" &&
+				file.sha === blob &&
+				file.content.replaceAll("\n", "") === bytes.toString("base64"),
+		);
+	}
 	return {
 		merge,
+		number: pr.number,
+		reviewedHead: pr.head.sha,
+		gate: check.id,
+		completed: check.completed_at,
 		start: Math.max(mergedAt, caller.start),
 		taskId: caller.taskId,
 		bindingSha256: caller.bindingSha256,
@@ -263,7 +291,7 @@ const originalJobs = new Map([
 	["write / cleanup_images", 158640676313],
 ]);
 
-function checkSourceJobs(get, run, failed, live) {
+function checkSourceJobs(get, run, failed, live, preparation) {
 	const { total_count, jobs } = get(
 		`actions/runs/${run.id}/attempts/1/jobs?per_page=100`,
 	);
@@ -274,6 +302,7 @@ function checkSourceJobs(get, run, failed, live) {
 	);
 	assert(new Set(jobs.map((job) => job.id)).size === total_count);
 	const names = new Set();
+	let apply;
 	for (const job of jobs) {
 		assert(
 			originalJobs.has(job.name) &&
@@ -310,8 +339,14 @@ function checkSourceJobs(get, run, failed, live) {
 				["Set up job", "success"],
 				["Download trusted executor code", failed ? "failure" : "success"],
 				["Install kubectl and pnpm", failed ? "skipped" : "success"],
-				["Publish selected preview inputs", "skipped"],
-				["Check the p3 private main reference", failed ? "skipped" : "success"],
+				[
+					"Publish selected preview inputs",
+					preparation ? "success" : "skipped",
+				],
+				[
+					"Check the p3 private main reference",
+					failed || preparation ? "skipped" : "success",
+				],
 				["Complete job", "success"],
 			];
 			assert(job.steps.length === expected.length);
@@ -323,8 +358,43 @@ function checkSourceJobs(get, run, failed, live) {
 						step.conclusion === expected[index][1],
 				);
 			}
-			if (!failed) assert(live.sourceCheckPassed(job.id, run.id) === true);
+			if (!failed && !preparation)
+				assert(live.sourceCheckPassed(job.id, run.id) === true);
+		} else if (preparation && job.name === "write / apply") {
+			const commands = job.steps.filter(
+				(step) => step.name === "Apply preview command",
+			);
+			assert(
+				job.conclusion === "success" &&
+					commands.length === 1 &&
+					commands[0].conclusion === "success" &&
+					job.steps.every(
+						(step) =>
+							step.status === "completed" &&
+							["success", "skipped"].includes(step.conclusion),
+					),
+			);
+			apply = job.id;
 		} else assert(job.conclusion === "skipped" && job.steps.length === 0);
+	}
+	if (preparation) {
+		assert(positive(apply) && run.id === preparedRun);
+		const receipt = live.p3Deployment(
+			apply,
+			steps[1],
+			preparation.namespaceUidSha256,
+		);
+		assert(
+			receipt.namespaceVerified === true &&
+				receipt.passed === true &&
+				receipt.slot === "p3" &&
+				receipt.command === steps[1] &&
+				receipt.state === "namespace-prepared" &&
+				receipt.sourceSha === source &&
+				receipt.executor?.sha === recoveryHead &&
+				receipt.executor.dispatchSha === recoveryHead &&
+				receipt.executor.relation === "dispatch",
+		);
 	}
 }
 
@@ -348,25 +418,45 @@ function checkRun(row, id, intent, actor, conclusion, now) {
 	);
 }
 
+// Filtered Actions listings have a finite search horizon. Do not treat the
+// last visible page, a gap, or an overlapping page as a complete ledger.
+function workflowRuns(get, route) {
+	const rows = [];
+	const ids = new Set();
+	let total;
+	for (let page = 1; ; page++) {
+		const result = get(page === 1 ? route : `${route}&page=${page}`);
+		total ??= result.total_count;
+		assert(
+			Number.isSafeInteger(total) &&
+				total >= 0 &&
+				total < 1000 &&
+				total === result.total_count &&
+				Array.isArray(result.workflow_runs) &&
+				result.workflow_runs.length === Math.min(total - rows.length, 100),
+		);
+		for (const row of result.workflow_runs) {
+			assert(
+				positive(row.id) &&
+					!ids.has(row.id) &&
+					/^deploy-preview \| p[1-5] \| [a-z-]+$/.test(row.display_title),
+			);
+			ids.add(row.id);
+			rows.push(row);
+		}
+		if (rows.length === total) return rows;
+	}
+}
+
 function writeQueue(get, start) {
-	const listing = get(
+	const rows = workflowRuns(
+		get,
 		"actions/workflows/deploy-preview.yml/runs?branch=main&event=workflow_dispatch&per_page=100&created=" +
 			encodeURIComponent(
 				`>=${new Date(start).toISOString().replace(".000Z", "Z")}`,
 			),
 	);
-	assert(
-		Array.isArray(listing.workflow_runs) &&
-			listing.total_count === listing.workflow_runs.length &&
-			listing.workflow_runs.every(
-				(run) =>
-					positive(run.id) &&
-					/^deploy-preview \| p[1-5] \| [a-z-]+$/.test(run.display_title),
-			) &&
-			new Set(listing.workflow_runs.map((run) => run.id)).size ===
-				listing.total_count,
-	);
-	return listing.workflow_runs.filter(
+	return rows.filter(
 		(run) =>
 			run.display_title.startsWith("deploy-preview | p3 | ") &&
 			run.display_title !== "deploy-preview | p3 | status",
@@ -383,18 +473,12 @@ function checkIdle(get) {
 		"pending",
 		"requested",
 	]) {
-		const page = get(
+		const rows = workflowRuns(
+			get,
 			`actions/workflows/deploy-preview.yml/runs?branch=main&status=${status}&per_page=100`,
 		);
-		assert(
-			Array.isArray(page.workflow_runs) &&
-				page.workflow_runs.length === page.total_count,
-		);
-		for (const row of page.workflow_runs) {
-			assert(
-				row.status === status &&
-					/^deploy-preview \| p[1-5] \| [a-z-]+$/.test(row.display_title),
-			);
+		for (const row of rows) {
+			assert(row.status === status);
 			assert(
 				!row.display_title.startsWith("deploy-preview | p3 | ") ||
 					row.display_title === "deploy-preview | p3 | status",
@@ -403,18 +487,21 @@ function checkIdle(get) {
 	}
 }
 
-function checkRecoveryHead(get, head) {
+function checkRecoveryHead(get, head, install) {
 	assert(head !== originalHead);
-	const path = "scripts/dev-agents/p3-release.mjs";
-	const file = get(`contents/${path}?ref=${head}`);
-	assert(
-		file.type === "file" &&
-			file.path === path &&
-			file.encoding === "base64" &&
-			Buffer.from(file.content, "base64").equals(
-				readFileSync(new URL(import.meta.url)),
-			),
-	);
+	const code = new Map();
+	for (const path of install ? programs : [programs[0]]) {
+		const file = get(`contents/${path}?ref=${head}`);
+		const bytes = readFileSync(join(programRoot, path));
+		assert(
+			file.type === "file" &&
+				file.path === path &&
+				file.encoding === "base64" &&
+				Buffer.from(file.content, "base64").equals(bytes),
+		);
+		code.set(path, bytes);
+	}
+	return code;
 }
 
 function requireUnused(dir, stem) {
@@ -546,14 +633,26 @@ function confirmedDeployment(get, run, stage, live) {
 // Each entry is the preceding dispatch's own exclusive reservation, native
 // response and exact executor SHA. The failed check never substitutes for a
 // successful check, even after the new run has completed.
-function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
+function priorSteps(
+	get,
+	dir,
+	request,
+	permit,
+	actor,
+	live,
+	head,
+	reserved,
+	install,
+) {
 	const index = steps.indexOf(request.step);
 	const recovery = permit.merge === originalHead;
+	const originals = new Map();
+	if (install) assert(recovery && request.step === "deploy" && !request.stage);
 	const prior = steps.slice(0, index).map((step) => ({ step, stem: step }));
 	if (recovery) {
 		assert(Boolean(request.recovery) === (index === 0));
-		assert(live.now() < deadline);
-		checkRecoveryHead(get, head);
+		if (!install) assert(live.now() < deadline);
+		if (!install) checkRecoveryHead(get, head);
 		if (index > 0) prior[0].stem = recoveryStem;
 		prior.unshift({ step: steps[0], stem: steps[0], failed: true });
 	} else assert(!request.recovery);
@@ -579,10 +678,33 @@ function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
 		id: previousId,
 		previousRun,
 	} of prior) {
-		const intent = JSON.parse(readMarker(join(dir, `${stem}.intent`)));
+		const text = readMarker(join(dir, `${stem}.intent`));
+		const intent = JSON.parse(text);
 		const raw = readMarker(join(dir, `${stem}.run`));
 		const id = Number(raw);
 		assert(positive(id) && raw === `${id}\n`);
+		if (install) {
+			assert(historicalPairs.has(id));
+			checkTime(intent.at, permit.start);
+			// Reconstruct the exact original layouts, including the recovery's
+			// predecessor. No new submission or synthetic receipt may stand in.
+			assert(
+				text ===
+					JSON.stringify({
+						step,
+						...(stem === recoveryStem && {
+							previousRun: originalRun,
+							previousAttempt: 1,
+						}),
+						merge: originalHead,
+						head: historicalPairs.get(id)[1],
+						actorDigest: actorDigest(actor),
+						at: intent.at,
+					}),
+			);
+			originals.set(`${stem}.intent`, text);
+			originals.set(`${stem}.run`, raw);
+		}
 		if (historicalPairs.has(id)) {
 			assert(
 				recovery &&
@@ -629,6 +751,15 @@ function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
 		if (recovery) {
 			const attempt = get(`${route}/attempts/1`);
 			checkRun(attempt, id, intent, actor, outcome, now);
+			if (install) {
+				assert(
+					Date.parse(run.created_at) < Math.min(permit.start + day, deadline) &&
+						run.updated_at === attempt.updated_at &&
+						run.updated_at === listed[0].updated_at &&
+						listed[0].triggering_actor.id === actor,
+				);
+				if (step === steps[1]) checkSourceJobs(get, run, false, live, install);
+			}
 			assert(
 				positive(run.workflow_id) &&
 					run.workflow_id === attempt.workflow_id &&
@@ -671,7 +802,7 @@ function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
 		if (step === steps[1]) namespaceRun = run.id;
 		last = Date.parse(run.updated_at);
 	}
-	if (recovery) {
+	if (recovery && !install) {
 		checkIdle(get);
 		assert.deepEqual(writeQueue(get, permit.start), writes);
 	}
@@ -708,7 +839,25 @@ function priorSteps(get, dir, request, permit, actor, live, head, reserved) {
 			assert.fail("P3_RECOVERY_UNPROVEN");
 		}
 	}
-	return { namespaceRun, validUntil: previous?.p3.validUntil };
+	return {
+		namespaceRun,
+		validUntil: previous?.p3.validUntil,
+		originals,
+		writes,
+	};
+}
+
+function checkPrograms(root, code) {
+	for (const path of programs) {
+		const file = join(root, path);
+		const trusted = join(programRoot, path);
+		assert(realpathSync(file) === file && realpathSync(trusted) === trusted);
+		const bytes = readFileSync(trusted);
+		assert(
+			readFileSync(file).equals(bytes) &&
+				(!code || bytes.equals(code.get(path))),
+		);
+	}
 }
 
 function scope(live, callback) {
@@ -721,13 +870,7 @@ function scope(live, callback) {
 				import.meta.url,
 		);
 	}
-	for (const name of ["p3-release.mjs", "p3-caller.mjs", "p3-cancel.mjs"]) {
-		const file = join(root, "scripts/dev-agents", name);
-		assert(
-			realpathSync(file) === file &&
-				readFileSync(file).equals(readFileSync(new URL(name, import.meta.url))),
-		);
-	}
+	checkPrograms(root);
 	return {
 		live,
 		thread: callback ? callback.session_id : live.thread,
@@ -737,7 +880,25 @@ function scope(live, callback) {
 	};
 }
 
-function intentFor(request, caller, head, permit, actor, namespaceRun, at) {
+// Keep the private intent within the original 512-byte boundary. Pin the six
+// exact historical bytes and the old review across hook and CLI, even where
+// two different timestamps would independently satisfy the same interval.
+function commitment(fields) {
+	return createHash("sha256")
+		.update(JSON.stringify(fields))
+		.digest("base64url");
+}
+
+function intentFor(
+	request,
+	caller,
+	head,
+	permit,
+	actor,
+	namespaceRun,
+	at,
+	prior,
+) {
 	return {
 		step: request.step,
 		...(request.stage && {
@@ -747,6 +908,18 @@ function intentFor(request, caller, head, permit, actor, namespaceRun, at) {
 		}),
 		...(request.recovery && { previousRun: originalRun, previousAttempt: 1 }),
 		...(request.step === "deploy" && !request.stage && { namespaceRun }),
+		// The original nine-field fingerprint does not include the issuer's
+		// native binding or the assignment's earlier deadline.
+		...(permit.reviewId && {
+			review: commitment([
+				permit.reviewId,
+				caller.issuer,
+				prior,
+				caller.expiresAt,
+			]),
+			prior,
+			until: caller.expiresAt,
+		}),
 		merge: permit.merge,
 		head,
 		actorDigest: actorDigest(actor),
@@ -766,12 +939,150 @@ function checkOpen(dir, stem) {
 	assert(!readdirSync(dir).some((file) => file.startsWith("cancel.")));
 }
 
+function installation(get, head, caller, action, at) {
+	const review = readP3Install(get, head, action, at);
+	const { scope } = review;
+	assert(
+		scope.bindingSha256 === caller.bindingSha256 &&
+			scope.sourceSha === source &&
+			scope.executorSha === head &&
+			scope.start >= deadline &&
+			caller.start <= scope.start &&
+			scope.expiresAt <= scope.start + day,
+	);
+	return review;
+}
+
+// All six pre-submitter originals must still be present and byte-identical.
+// Even an orphan intent, response without a run number, or interrupted claim
+// outside this one reservation prevents another write.
+function checkLedger(dir, expected, claim) {
+	checkDirectory(dir);
+	const entries = new Set(readdirSync(dir));
+	if (claim !== undefined) {
+		const pending = fstatSync(claim);
+		const path = lstatSync(join(dir, "submit.deploy"));
+		assert(
+			pending.dev === path.dev &&
+				pending.ino === path.ino &&
+				pending.size === 0 &&
+				pending.nlink === 1 &&
+				entries.delete("submit.deploy"),
+		);
+	}
+	assert.deepEqual(entries, new Set(expected.keys()));
+	for (const [name, text] of expected) {
+		assert(readMarker(join(dir, name)) === text);
+	}
+}
+
+function authorizeInstall(context, caller, head, reserved) {
+	const { live, root, thread, get, dir } = context;
+	const action = reserved ? "deploy" : "reserve";
+	const code = checkRecoveryHead(get, head, true);
+	const review = installation(get, head, caller, action, live.now());
+	const historical = reviewedPermit(get, head, caller, [recoveryHead]);
+	assert(historical.merge === originalHead && historical.number === 6060);
+	checkApplication(get);
+	const actor = live.github("user").id;
+	assert(positive(actor));
+	const request = { step: "deploy" };
+	const { originals, writes, namespaceRun } = priorSteps(
+		get,
+		dir,
+		request,
+		historical,
+		actor,
+		live,
+		head,
+		reserved,
+		review.scope,
+	);
+	assert(namespaceRun === preparedRun && originals.size === 6);
+	const prior = commitment([historical, ...originals]);
+	const intent = (at) =>
+		JSON.stringify(
+			intentFor(
+				request,
+				caller,
+				head,
+				review.scope,
+				actor,
+				namespaceRun,
+				at,
+				prior,
+			),
+		);
+	const file = join(dir, "deploy.intent");
+	const at = reserved ? JSON.parse(readMarker(file)).at : undefined;
+	if (reserved) {
+		review.check("reserve", at, caller.expiresAt);
+		originals.set("deploy.intent", intent(at));
+	}
+	function finalTime(current, claim) {
+		checkIdle(get);
+		assert.deepEqual(writeQueue(get, historical.start), writes);
+		assert(mainHead(get) === head && live.github("user").id === actor);
+		assert.deepEqual(readP3Caller(live, thread, root), caller);
+		checkPrograms(root, code);
+		checkLedger(dir, originals, claim);
+		const now = live.now();
+		assert(!reserved || at <= now);
+		current.check(action, now, caller.expiresAt);
+		return now;
+	}
+	function reread() {
+		const current = installation(get, head, caller, action, live.now());
+		assert.deepEqual(current.scope, review.scope);
+		return current;
+	}
+	const verifiedAt = finalTime(reserved ? review : reread());
+	if (!reserved) {
+		const text = intent(verifiedAt);
+		assert(Buffer.byteLength(text) <= 512);
+		writeFileSync(file, text, exclusive);
+		return;
+	}
+	return {
+		check() {
+			// Claim once before the final independent reads. A crash or a lost
+			// check leaves an empty, non-reusable claim, never a submitted time.
+			const submission = join(dir, "submit.deploy");
+			const fd = openSync(submission, "wx", 0o600);
+			try {
+				const current = reread();
+				const now = finalTime(current, fd);
+				assert(now >= verifiedAt);
+				const text = JSON.stringify({
+					stem: "deploy",
+					intent: hash(intent(at)),
+					at: now,
+				});
+				writeFileSync(fd, text);
+				fsyncSync(fd);
+				originals.set("submit.deploy", text);
+				checkLedger(dir, originals);
+				const sent = live.now();
+				assert(sent >= now);
+				current.check(action, sent, caller.expiresAt);
+				return hash(text);
+			} finally {
+				closeSync(fd);
+			}
+		},
+	};
+}
+
 // The hook exclusively reserves the step. The local submitter independently
 // repeats all checks against the same reservation, including reuse and order.
 async function authorize(context, { request, stem }, reserved) {
 	const { live, thread, root, dir, get } = context;
 	const caller = readP3Caller(live, thread, root);
 	const head = mainHead(get);
+	if (live.now() >= deadline) {
+		assert(stem === "deploy" && !request.stage && !request.recovery);
+		return authorizeInstall(context, caller, head, reserved);
+	}
 	const permit = reviewedPermit(get, head, caller);
 	checkTime(live.now(), permit.start);
 	checkApplication(get);
@@ -826,12 +1137,12 @@ async function authorize(context, { request, stem }, reserved) {
 	const submission = join(dir, `submit.${stem}`);
 	writeFileSync(submission, submitted, exclusive);
 	return {
-		submission: hash(submitted),
 		check() {
 			assert.deepEqual(reviewedPermit(get, head, caller), permit);
 			assert(lastCheck() >= now);
 			checkOpen(dir, stem);
 			assert(readMarker(file) === text && readMarker(submission) === submitted);
+			return hash(submitted);
 		},
 	};
 }
@@ -874,9 +1185,9 @@ function findReceipt(dir, id) {
 
 // A deleted permit is a positive withdrawal signal. A failed read, changed
 // file, expired clock or newly claimed task is not cancellation authority.
-function removed(get, merge) {
+function removed(get, merge, path) {
 	const head = mainHead(get);
-	const history = get(`commits?sha=${head}&path=${permitPath}&per_page=2`);
+	const history = get(`commits?sha=${head}&path=${path}&per_page=2`);
 	if (
 		history.length !== 2 ||
 		history[1].sha !== merge ||
@@ -887,7 +1198,7 @@ function removed(get, merge) {
 	return (
 		commit.sha === history[0].sha &&
 		commit.files.filter(
-			(file) => file.filename === permitPath && file.status === "removed",
+			(file) => file.filename === path && file.status === "removed",
 		).length === 1 &&
 		mainHead(get) === head
 	);
@@ -902,8 +1213,22 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 	const intent = JSON.parse(raw);
 	assert(sha.test(intent.head) && Number.isSafeInteger(intent.at));
 	const owner = readP3Owner(live, thread, root, intent.taskId);
-	const permit = reviewedPermit(get, intent.head, owner);
-	checkTime(intent.at, permit.start);
+	// Only these two protected timestamps authorize a historical comparison.
+	// The current time, branch or a subsequently reviewed grant cannot renew it.
+	const remaining = intent.at >= deadline;
+	if (remaining) assert(stem === "deploy");
+	const review = remaining
+		? installation(get, intent.head, owner, "reserve", intent.at)
+		: undefined;
+	const permit = review?.scope ?? reviewedPermit(get, intent.head, owner);
+	if (review) {
+		// The old originals were compared by both writers. Closeout is bound
+		// to their recorded commitment and cannot consume another reservation.
+		assert(
+			typeof intent.prior === "string" && /^[\w-]{43}$/.test(intent.prior),
+		);
+		review.check("reserve", intent.at, intent.until);
+	} else checkTime(intent.at, permit.start);
 	const actor = live.github("user").id;
 	assert(positive(actor));
 	const namespaceRun =
@@ -911,17 +1236,19 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 			? Number(readMarker(join(dir, "prepare-namespace.run")))
 			: undefined;
 	if (stem === "deploy") assert(positive(namespaceRun));
+	if (remaining) assert(namespaceRun === preparedRun);
 	assert(
 		raw ===
 			JSON.stringify(
 				intentFor(
 					request,
-					owner,
+					{ ...owner, expiresAt: intent.until },
 					intent.head,
 					permit,
 					actor,
 					namespaceRun,
 					intent.at,
+					intent.prior,
 				),
 			),
 	);
@@ -940,13 +1267,15 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 	if (request.previousRun) assert(id > request.previousRun);
 	if (namespaceRun) assert(id > namespaceRun);
 	const at = receipt(dir, stem, id, intent, !missing);
-	checkTime(at, permit.start);
+	if (review) review.check("deploy", at, intent.until);
+	else checkTime(at, permit.start);
 	assert(at <= live.now());
 	const revoked =
 		owner.revokedAt !== null
 			? owner.revokedAt >= Math.floor(at / 1000) * 1000 &&
 				owner.revokedAt <= live.now()
-			: command.action === "cancel" && removed(get, permit.merge);
+			: command.action === "cancel" &&
+				removed(get, permit.merge, remaining ? remainingPath : permitPath);
 	return {
 		id,
 		stem,
@@ -1119,9 +1448,9 @@ async function submit(context, command, declaration) {
 	if (request.step === "deploy")
 		fields.push(`inputs[browser_declaration]=${declaration}`);
 	const flags = fields.flatMap((field) => ["-f", field]);
-	const { submission, check } = await authorize(context, command, true);
+	const { check } = await authorize(context, command, true);
 	let id;
-	check();
+	const submission = check();
 	try {
 		id = JSON.parse(
 			post(live, "workflows/deploy-preview.yml/dispatches", flags),

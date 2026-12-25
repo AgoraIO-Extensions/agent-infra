@@ -2,12 +2,56 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { orcaWake } from "./orca-wake.mjs";
 import { UUID } from "./state.mjs";
 import { binding } from "./supervise-session.mjs";
+
+// Keep the TypeScript reader inside the guarded operation. A missing module
+// must deny this request without breaking startup of the general hook.
+const require = createRequire(import.meta.url);
+
+export function readP3Install(get, head, action, at) {
+	const {
+		readReviewedP3Scope,
+	} = require("../../deploy/ack/preview-p3-scope.ts");
+	// One fresh, synchronous round per decision. Re-evaluate the full schedule
+	// after the last slow read, including the shared Apply bound. No response
+	// is carried from the hook to the CLI, or from submission to closeout.
+	const answers = new Map();
+	const scope = readReviewedP3Scope(
+		(route) => {
+			const response = get(route);
+			answers.set(route, response);
+			return response;
+		},
+		head,
+		action,
+		at,
+	);
+	return {
+		scope,
+		check(step, time, taskUntil) {
+			const checked = readReviewedP3Scope(
+				(route) => answers.get(route),
+				head,
+				step,
+				time,
+			);
+			assert(checked.reviewId === scope.reviewId);
+			// A shorter dispatch cannot fund the rest of the step sequence
+			// and its closeout from time remaining only on the public review.
+			if (taskUntil !== null)
+				assert(
+					Number.isSafeInteger(taskUntil) &&
+						time < taskUntil - (checked.expiresAt - checked.deadline),
+				);
+		},
+	};
+}
 
 // Fixed local readers. The inherited Orca locators let the runtime resolve
 // the caller. Neither selects a permit or supplies the Codex thread.
@@ -102,7 +146,7 @@ export function localSources() {
 			});
 			return true;
 		},
-		p3Deployment(jobId, command = "deploy") {
+		p3Deployment(jobId, command, expectedUidDigest) {
 			const path = `repos/AgoraIO-Extensions/agent-infra/actions/jobs/${jobId}/logs`;
 			return read(
 				gh,
@@ -116,7 +160,7 @@ export function localSources() {
 					path,
 				],
 				env,
-				(text) => p3Deployment(text, command),
+				(text) => p3Deployment(text, command, expectedUidDigest),
 			);
 		},
 		sourceCheckPassed(jobId, runId) {
@@ -157,7 +201,11 @@ export function localSources() {
 
 // Keep the Apply job log inside the reader. Only the writer's single
 // structured deployment result can describe a prior installation.
-export function p3Deployment(text, command = "deploy") {
+export function p3Deployment(
+	text,
+	command = "deploy",
+	expectedUidDigest = null,
+) {
 	assert(["deploy", "prepare-namespace"].includes(command));
 	const rows = text
 		.split(/\r?\n/)
@@ -173,7 +221,21 @@ export function p3Deployment(text, command = "deploy") {
 				row.namespace === "agent-infra-preview-p3" &&
 				UUID.test(row.namespaceUid),
 		);
-		return { passed, command, slot, sourceSha, executor, state: row.state };
+		if (expectedUidDigest !== null) {
+			const {
+				p3NamespaceUidSha256,
+			} = require("../../deploy/ack/preview-p3-scope.ts");
+			assert(p3NamespaceUidSha256(row.namespaceUid) === expectedUidDigest);
+		}
+		return {
+			passed,
+			command,
+			slot,
+			sourceSha,
+			executor,
+			state: row.state,
+			...(expectedUidDigest !== null && { namespaceVerified: true }),
+		};
 	}
 	return { passed, command, slot, sourceSha, executor, revision, p3 };
 }
@@ -559,13 +621,15 @@ export function readP3Caller(sources, thread, root) {
 		start,
 	} = readAssignment(sources, realpathSync(root));
 	assert(bound === thread);
-	if (dispatch.expires_at != null)
-		assert(sources.now() < dispatchTime(dispatch.expires_at));
+	const expiresAt =
+		dispatch.expires_at == null ? null : dispatchTime(dispatch.expires_at);
+	if (expiresAt !== null) assert(sources.now() < expiresAt);
 	return {
 		issuer,
 		bindingSha256: dispatchFingerprint(dispatch, thread, workspace),
 		taskId: dispatch.task_id,
 		start,
+		expiresAt,
 	};
 }
 
