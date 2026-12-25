@@ -82,6 +82,38 @@ type ProtectedRun = {
 	submitReceivedAt?(): number | undefined;
 };
 
+// The live reader retains the original authority. A child exit, a file or
+// a command-log observation cannot open an event session.
+export function templateEventReader(
+	frozen: Record<string, unknown>, accepted: contracts.RuntimeOperationResponseV4, authorizationRecordId: string,
+	signer: ReturnType<typeof createWorkerRuntimeGrantSignerV4>, waitForHostGrant: (grant: { token: string }) => Promise<void>,
+	post: (path: string, body: unknown) => Promise<unknown>,
+	observation?: ReturnType<typeof import("./preview-initial-measurement.ts").observeInitialTurn>,
+) {
+	return async (afterCursor: string | null) => {
+		if (observation) await withEvidenceDiagnostic("bindingInvalid", () =>
+			observation.checkRead(frozen, accepted.hostSessionRef, authorizationRecordId));
+		const read = contracts.RuntimeEventReadRequestV4Schema.parse({
+			...frozen, schemaVersion: 4, requestId: randomUUID(),
+			hostSessionRef: accepted.hostSessionRef,
+			consumer: "platform_worker_persistence", afterCursor,
+			grant: { schemaVersion: 2, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
+		});
+		const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
+		await waitForHostGrant(eventGrant);
+		const response = await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant });
+		let page: contracts.RuntimeEventReplayResponseV4;
+		try {
+			page = contracts.validateRuntimeReplayResponseV4(response, read);
+		} catch (error) {
+			if (previewDiagnostics) rejectEvidence("replayInvalid");
+			throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
+		}
+		if (observation) await withEvidenceDiagnostic("bindingInvalid", () => observation.replay(page));
+		return page;
+	};
+}
+
 export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
 	const setStage = (value: string) => {
 		stage = value;
@@ -474,6 +506,8 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		// When the response itself reports a terminal, this is its first observation; later writes must not move it.
 		const acceptedAt = (resume ? undefined : protection?.submitReceivedAt?.()) ?? Date.now();
 		if (previewDiagnostics) setStage("terminal-evidence");
+		const observation = measurement && accepted.result.outcome === "accepted" && accepted.operationId === id ?
+			await withEvidenceDiagnostic("bindingInvalid", () => measurement.observeInitialTurn(c, intentSha256!, modelConfig, original, accepted)) : undefined;
 		if (!resume) {
 			await withEvidenceDiagnostic("evidenceWriteFailed", () =>
 				writeFile(checkpointPath, JSON.stringify({ ...original, accepted }) + "\n", { mode: 0o600, flag: "wx" }));
@@ -486,23 +520,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		let overWindow = false;
 		// The window is judged by the time this sender first received the terminal response, not by later evidence writes.
 		const observeTerminal = (receivedAt: number) => { overWindow ||= receivedAt >= successDeadline; };
-		async function readEvents(afterCursor: string | null) {
-			const read = contracts.RuntimeEventReadRequestV4Schema.parse({
-				...frozen, schemaVersion: 4, requestId: randomUUID(),
-				hostSessionRef: accepted.hostSessionRef,
-				consumer: "platform_worker_persistence", afterCursor,
-				grant: { schemaVersion: 2, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
-			});
-			const eventGrant = await signer.signEvent(read, { purpose: "business", authorizationRecordId });
-			await waitForHostGrant(eventGrant);
-			const response = await post("/internal/runtime/v4/events/read", { ...read, grant: eventGrant });
-			try {
-				return contracts.validateRuntimeReplayResponseV4(response, read);
-			} catch (error) {
-				if (previewDiagnostics) rejectEvidence("replayInvalid");
-				throw new ReplayIntegrityError("TEMPLATE_RUNTIME_REPLAY_INVALID", { cause: error });
-			}
-		}
+		const readEvents = templateEventReader(frozen, accepted, authorizationRecordId, signer, waitForHostGrant, post, observation);
 		async function writeTerminalFailure(status: string, evidence = {}) {
 			await writeFile(join(c.outputDirectory, "terminal-failure.json"), JSON.stringify({
 				sourceCommit: c.sourceCommit, imageDigest: c.imageDigest, executionId: id, podUid: pod.metadata.uid,
@@ -712,6 +730,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			for (const raw of durableFacts) {
 				const fact = await withEvidenceDiagnostic("modelReadFailed", () => contracts.RuntimeOperationFactV2Schema.parse(raw));
 				if (fact.kind !== "model") continue;
+				if (observation) await withEvidenceDiagnostic("bindingInvalid", () => observation.journal(fact));
 				if (fact.phase === "failed" || fact.phase === "unknown") {
 					if (previewDiagnostics && !matchesModel(fact)) rejectEvidence("bindingInvalid");
 					await verifyPreviewEvidencePod();
@@ -755,6 +774,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime", modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: false, replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
 			modelId: c.modelId, runtimeConfigVersion: c.runtimeConfigVersion,
 			terminalStatus: "completed", cursorSha256: hash(cursor), submittedAt, validatedAt };
+		if (observation) await withEvidenceDiagnostic("bindingInvalid", () => observation.checkProjection(receipt.modelOperationRefs));
 		await withEvidenceDiagnostic("evidenceWriteFailed", async () => {
 			await writeFile(join(c.outputDirectory, "template-model-preflight.receipt.json"), JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });
 			await writeFile(join(c.outputDirectory, `template-validation-${c.templateId}.candidate.json`), JSON.stringify(validation, null, 2) + "\n", { mode: 0o600, flag: "wx" });

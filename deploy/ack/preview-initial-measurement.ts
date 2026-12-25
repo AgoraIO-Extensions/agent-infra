@@ -4,6 +4,8 @@ import { createHash, createPublicKey, type KeyObject, randomUUID } from "node:cr
 import { closeSync, constants, fstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4 } from "../../packages/contracts/src/runtime/index.ts";
+import { privateBytesSync } from "./private-input.ts";
 import { preflightDiagnosticMaxLength, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
@@ -52,6 +54,80 @@ function appendObservation(measurement: InitialMeasurement, grantFile: string, d
 export function noteInitialDenial(measurement: InitialMeasurement, grantFile: string, intentSha256: string, modelConfig: string) {
 	appendObservation(measurement, grantFile, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" + intentSha256 +
 		" modelConfigSha256=" + hash(modelConfig));
+}
+
+export function noteInitialProjection(measurement: InitialMeasurement, grantFile: string,
+	hashes: { intentSha256: string; checkpointSha256: string; rawSha256: string }) {
+	appendObservation(measurement, grantFile, "before-projection " + JSON.stringify(hashes));
+}
+
+type ModelFact = Extract<RuntimeOperationFactV2, { kind: "model" }>;
+type OriginalTurn = { frozen: Record<string, unknown>; authorizationRecordId: string; submittedAt: number };
+
+// Start at the live Turn response. A checkpoint is never an input to the
+// event reader. Preserve each observation before a later page or cleanup
+// can fail, without persisting the session, model name or response text.
+export function observeInitialTurn(job: {
+	initialMeasurement: InitialMeasurement; grantPrivateKeyFile: string; outputDirectory: string;
+	modelId: string; modelOptionId: string; runtimeConfigVersion: string; reasoningLevel?: string;
+}, intentSha256: string, modelConfig: string, original: OriginalTurn, accepted: RuntimeOperationResponseV4) {
+	const failure = "TEMPLATE_PREFLIGHT_BINDING_INVALID";
+	const executionId = initialExecutionId(job.initialMeasurement);
+	assert(/^[a-f0-9]{64}$/u.test(intentSha256) && original.frozen.executionId === executionId &&
+		accepted.operationId === executionId && accepted.result.outcome === "accepted", failure);
+	const { hostSessionRef } = accepted;
+	const checkpointSha256 = hash(JSON.stringify({ ...original, accepted }) + "\n");
+	function checkOriginal() {
+		assert(hash(privateBytesSync(join(job.outputDirectory, "submit-intent.json"))) === intentSha256 &&
+			hash(privateBytesSync(join(job.outputDirectory, "in-flight.json"))) === checkpointSha256, failure);
+	}
+	const note = (data: object) => appendObservation(job.initialMeasurement, job.grantPrivateKeyFile,
+		"runtime " + JSON.stringify({ intentSha256, hostSessionRefSha256: hash(hostSessionRef), ...data }));
+	note({ accepted: accepted.result.status, responseSha256: checkpointSha256, modelConfigSha256: hash(modelConfig) });
+	const operations = new Map<string, { attempt: string; phase: ModelFact["phase"] }>();
+	const completed: string[] = [];
+	let terminal: string | undefined;
+	const active = ["running", "completed"].includes(accepted.result.status);
+	function observe(fact: ModelFact, source: "events" | "journal") {
+		const { operationRef, attemptRef, phase, model, usage } = fact;
+		const prior = operations.get(operationRef);
+		assert(model.configVersion === job.runtimeConfigVersion && model.modelOptionId === job.modelOptionId &&
+			model.modelId === job.modelId && model.reasoningLevel === job.reasoningLevel, failure);
+		assert(!prior || (prior.attempt === attemptRef && (prior.phase === "intent" && phase !== "intent" ||
+			prior.phase === "started" && phase !== "intent" && phase !== "started")), failure);
+		operations.set(operationRef, { attempt: attemptRef, phase });
+		if (phase === "completed") completed.push(hash(operationRef));
+		note({ source, operationSha256: hash(operationRef), attemptSha256: hash(attemptRef), phase,
+			modelSha256: hash(JSON.stringify(model)), usage: usage ?? "unreported" });
+	}
+	return {
+		checkRead(frozen: Record<string, unknown>, session: string, authorization: string) {
+			assert(session === hostSessionRef && authorization === original.authorizationRecordId &&
+				isDeepStrictEqual(frozen, original.frozen), failure);
+			checkOriginal();
+		},
+		replay(page: RuntimeEventReplayResponseV4) {
+			assert(page.hostSessionRef === hostSessionRef && page.executionId === executionId, failure);
+			for (const event of page.events) {
+				assert(event.executionId === executionId, failure);
+				if (event.type === "operation" && event.payload.kind === "model") {
+					assert(!terminal, failure);
+					observe(event.payload, "events");
+				}
+				if (event.type === "completed" || (event.type === "status" && ["failed", "unknown", "cancelled"].includes(event.payload.status))) {
+					assert(!terminal || (terminal !== "completed" && terminal === event.payload.status), failure);
+					terminal = event.payload.status;
+					note({ terminal });
+				}
+			}
+		},
+		journal(fact: ModelFact) { observe(fact, "journal"); },
+		checkProjection(refs: string[]) {
+			checkOriginal();
+			assert(active && terminal === "completed" && completed.length && operations.size === completed.length &&
+				isDeepStrictEqual(refs, completed), failure);
+		},
+	};
 }
 
 // Use the creator's in-memory ledger, not the directory left by a runner.

@@ -6,6 +6,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -63,7 +64,9 @@ const row = (id, stage = "install") =>
 // failure-only IPC observer. The real CLI refusal is in ack-template-readiness.
 async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 	const root = mkdtempSync(join(realpathSync(tmpdir()), "p3-batch-"));
-	const log = openSync(join(root, "private.log"), "wx", 0o600);
+	const localResults = fault?.kind === "local-results";
+	const logFile = join(root, localResults ? "command.log" : "private.log");
+	const log = openSync(logFile, localResults ? "ax" : "wx", 0o600);
 	t.after(() => {
 		closeSync(log);
 		rmSync(root, { recursive: true, force: true });
@@ -129,7 +132,7 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 		revision: 1,
 		reads: 0,
 		events,
-		log: () => read(join(root, "private.log")),
+		log: () => read(logFile),
 		input,
 		check(expected) {
 			const actual = events();
@@ -261,6 +264,7 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 			...p3Run,
 			GITHUB_WORKSPACE: workspace,
 			AGENT_INFRA_SOURCE_WORKTREE: p3AppSource,
+			...(localResults && { AGENT_INFRA_PREVIEW_LOG_FILE: logFile }),
 		},
 		assertMaterialsCurrent() {
 			state.onMaterials?.();
@@ -602,6 +606,112 @@ for (const kind of ["no-answer", "empty-exit"]) {
 			await assert.rejects(state.run, { code: "EEXIST" });
 			assert.equal(state.log(), original);
 			state.check(row("codex").slice(0, 3));
+		},
+	);
+}
+
+for (const change of [
+	"intact",
+	"session",
+	"reply",
+	"pair",
+	"missing",
+	"storage",
+	"cleanup",
+]) {
+	test(
+		"p3 original result files cannot advance an unconfirmed batch: " + change,
+		async (t) => {
+			const state = await fixture(t, {
+				transports: { codex: sdk },
+				fault: { kind: "local-results", change },
+			});
+			await assert.rejects(state.run, /PREVIEW_PREFLIGHT_MEASUREMENT_FAILED/);
+			const original = state.log();
+			const local = original
+				.split("\n")
+				.find((line) => line.startsWith("initial-local "));
+			const intent = JSON.parse(
+				original.split("initial-model-egress ")[1].split("\n")[0],
+			);
+			assert.equal(intent.submitted, "unknown");
+			assert(
+				local.startsWith(
+					"initial-local executionSha256=" + intent.scope.executionSha256 + " ",
+				),
+			);
+			if (change === "intact" || change === "cleanup") {
+				const hashes = JSON.parse(local.slice(local.indexOf("{")));
+				assert.equal(hashes.intentSha256, intent.scope.intentSha256);
+				const before = original
+					.split("\n")
+					.find((line) => line.includes(" before-projection "));
+				assert.deepEqual(JSON.parse(before.split(" before-projection ")[1]), {
+					intentSha256: hashes.intentSha256,
+					checkpointSha256: hashes.checkpointSha256,
+					rawSha256: hashes.rawSha256,
+				});
+				const observations = original
+					.split("\n")
+					.filter((line) => line.includes(" runtime "))
+					.map((line) => {
+						assert(
+							line.includes("executionSha256=" + intent.scope.executionSha256),
+						);
+						const item = JSON.parse(line.split(" runtime ")[1]);
+						assert.equal(item.intentSha256, hashes.intentSha256);
+						return item;
+					});
+				assert.equal(observations[0].responseSha256, hashes.checkpointSha256);
+				assert.equal(observations[1].terminal, "completed");
+				assert.equal(observations[2].source, "journal");
+				assert.deepEqual(observations[2].usage, { outputTokens: 0 });
+				assert(
+					original.indexOf(" runtime ") <
+						original.indexOf(" before-projection "),
+				);
+				assert(
+					original.indexOf(" before-projection ") <
+						original.indexOf("initial-local "),
+				);
+				const dir = join(
+					state.input.work,
+					"preview-template-preflight-p3/evidence",
+				);
+				const runs = readdirSync(dir).filter((name) =>
+					name.startsWith("template-run-"),
+				);
+				assert.equal(runs.length, 1);
+				for (const [key, file] of Object.entries({
+					intent: "submit-intent.json",
+					checkpoint: "in-flight.json",
+					raw: "template-model-preflight.receipt.json",
+					candidate: "template-validation-codex.candidate.json",
+					preflight: "template-model-validation.receipt.json",
+					capacity: "runtime-capacity.receipt.json",
+				})) {
+					const bytes = readFileSync(join(dir, runs[0], "codex-r1", file));
+					assert.equal(
+						hashes[key + "Sha256"],
+						createHash("sha256").update(bytes).digest("hex"),
+					);
+				}
+			} else assert(local.endsWith(" unavailable"));
+			assert.equal(
+				intent.cleanup.states.Pod,
+				change === "cleanup" ? "cleanup-unverified" : "deleted",
+			);
+			assert.doesNotMatch(
+				original,
+				/fixture-session|fixture-operation|passed|attempt 2/,
+			);
+			await assert.rejects(state.run, { code: "EEXIST" });
+			assert.equal(state.log(), original);
+			const invalid = change === "session" || change === "reply";
+			state.check([
+				...row("codex").slice(0, 3),
+				["codex", "install", invalid ? "invalid-tuple" : "local-tuple"],
+			]);
 		},
 	);
 }
