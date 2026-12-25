@@ -16,6 +16,8 @@ import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdop
 import { bootstrapPreviewInstallation, checkPreparedP3Namespace, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
+import { initialReviewedHead, type InitialWindow } from "./preview-initial-evidence.ts";
+import { supplyExecutorHistory } from "./preview-p3-history.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { p3ScopeError } from "./preview-p3-scope.ts";
@@ -121,6 +123,15 @@ export const previewAppSourceIo: PreviewAppSourceIo = {
 	checkout: checkoutSource,
 	onMain: (sha, env) => ["ahead", "identical"].includes(previewArtifactReader(env, env.GH_TOKEN).json(`compare/${sha}...main`)?.status),
 };
+
+export function checkoutReviewedExecutor(dispatch: string, directory: string, window: InitialWindow) {
+	const head = initialReviewedHead(window, dispatch);
+	checkoutSource(dispatch, directory, () => {
+		window.check();
+		supplyExecutorHistory(directory, dispatch, head, window.deadline);
+		window.check();
+	});
+}
 
 /** Workflow Spec §10.2 and §10.3 「源码传输」: a preview deploy takes only its chart, then its scripts, from the selected source. */
 export function selectPreviewAppSource(sourceSha: string, dispatchRoot: string, work: string, env: NodeJS.ProcessEnv,
@@ -556,7 +567,10 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			appendFileSync(original.GITHUB_OUTPUT, "cleanup_images=" + Buffer.from(JSON.stringify(target.images)).toString("base64") + "\n");
 			result.state = uid ? "destroyed" : "empty";
 		} else {
-			checkoutSource(original.GITHUB_SHA!, checkout);
+			if (reviewedInstall) {
+				assert(sequence?.stage === "install", p3SequenceError);
+				checkoutReviewedExecutor(dispatch, checkout, sequence.initialWindow);
+			} else checkoutSource(original.GITHUB_SHA!, checkout);
 			if (inputs.command === "accept") {
 				const checkpoint = await acceptPreviewPiCheckpointIfSelected({
 					slot, env, releaseFile, kube, selectedSha256: inputs.checkpoint,

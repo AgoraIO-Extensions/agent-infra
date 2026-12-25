@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
+import { historyFixture } from "./p3-executor-history.mjs";
 import { reviewedP3Fixture } from "./p3-reviewed-scope.mjs";
 
 const options = {
@@ -24,10 +25,15 @@ const addition = new URL(
 	import.meta.url,
 );
 
-// Every interpreter runs the actual reader. Only the protected file and
-// HTTP transport are synthetic. A new Gate changes reviewId, not the time.
+// All three interpreters run the Git and HTTP checks against the same
+// isolated graph. Their simulated requests debit one shared allowance.
 export function reviewedTransport(root, role, fault, t, fakePath) {
 	const f = reviewedP3Fixture(options);
+	const history = historyFixture(root, f, {
+		role,
+		standalone: role === "writer" && !fakePath,
+		archive: "unsigned",
+	});
 	const read = fs.readFileSync;
 	const exec = child.execFileSync;
 	const replace = (object, name, fn) => {
@@ -37,9 +43,33 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 	let at = f.now;
 	replace(Date, "now", () => at);
 	replace(fs, "readFileSync", (path, ...args) =>
-		path?.href === addition.href ? Buffer.from(f.bytes) : read(path, ...args),
+		path?.href === addition.href
+			? read(join(history.location(), ".github/p3-remaining-6045.json"))
+			: read(path, ...args),
 	);
 	replace(child, "execFileSync", (bin, args, opts) => {
+		if (opts?.cwd === history.checkout) return history.restore(bin, args, opts);
+		if (bin === "git") {
+			const result = history.run(args, opts);
+			const { supply, path, ms } = history.calls.at(-1);
+			fs.appendFileSync(
+				join(root, "scope-git"),
+				JSON.stringify({
+					role,
+					pid: process.pid,
+					supply,
+					ms,
+					fetch: args.includes("fetch"),
+					archive:
+						path === history.bootstrap
+							? "A"
+							: path === history.checkout
+								? "B"
+								: "fixture",
+				}) + "\n",
+			);
+			return result;
+		}
 		if (bin !== "/usr/bin/curl") {
 			assert(
 				(bin === "helm" && ["lint", "template"].includes(args[0])) ||
@@ -62,18 +92,35 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 			return result;
 		}
 		assert.deepEqual(opts.env, {});
+		assert.equal(
+			args.at(-2),
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
+		);
 		assert(args.at(-1).startsWith(origin));
 		const route = args.at(-1).slice(origin.length);
-		fs.appendFileSync(join(root, "scope-reads"), role + " " + route + "\n");
+		const ledger = join(root, "scope-reads");
+		fs.appendFileSync(ledger, role + " " + route + "\n");
+		const used = read(ledger, "utf8").trim().split("\n").length;
 		const value = f.get(route);
 		if (
 			route.includes("/check-runs?") &&
-			(fault === role || (fault === "activation" && f.reads.length > 24))
+			(fault === role ||
+				(fault === "activation" &&
+					f.reads.filter((r) => r.includes("/check-runs?")).length === 4))
 		)
 			value.check_runs[0].id++;
 		if (route === "branches/main" && fault === role + "-lost")
 			throw new Error("offline");
-		return JSON.stringify(value) + "\n200";
+		// Simulate the headers at the transport boundary. A concurrent reader
+		// consumes one unit without changing this job's request sequence.
+		const { balance = 60, dropAt, missingAt } = fault?.budget ?? {};
+		const remaining =
+			balance - used - (dropAt !== undefined && used >= dropAt ? 1 : 0);
+		return (
+			JSON.stringify(value) +
+			"\n200 core 60 " +
+			(used === missingAt ? "" : remaining)
+		);
 	});
 	if (role === "runner" && fault === "intent") {
 		const mkdir = fs.promises.mkdir;
@@ -97,6 +144,7 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 	}
 	return {
 		f,
+		history,
 		setNow: (value) => {
 			at = value;
 		},
@@ -108,13 +156,34 @@ export function checkReads(root, expected) {
 		.readFileSync(join(root, "scope-reads"), "utf8")
 		.trim()
 		.split("\n");
-	const routes = [...reviewedP3Fixture(options).responses.keys()].sort();
-	assert.equal(lines.length, expected.length * 8);
-	for (const [index, role] of expected.entries())
-		assert.deepEqual(
-			lines.slice(8 * index, 8 * index + 8).sort(),
-			routes.map((route) => role + " " + route),
+	const f = reviewedP3Fixture(options);
+	const routes = [
+		`commits/${f.executorSha}/pulls?per_page=2`,
+		`commits/${f.reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`,
+		"branches/main",
+	];
+	assert.deepEqual(
+		lines,
+		expected.flatMap((role) => routes.map((route) => role + " " + route)),
+	);
+	const git = fs
+		.readFileSync(join(root, "scope-git"), "utf8")
+		.trim()
+		.split("\n")
+		.map((row) => JSON.parse(row));
+	const checks = git.filter((row) => !row.supply);
+	assert.deepEqual(
+		checks.map((row) => row.role),
+		expected.flatMap((role) => Array(19).fill(role)),
+	);
+	if (git.some((row) => row.supply)) {
+		assert.equal(git.filter((row) => row.fetch).length, 1);
+		assert(
+			git.filter((row) => row.supply).every((row) => row.role === "writer"),
 		);
+		assert(checks.every((row, i) => row.archive === (i < 19 ? "A" : "B")));
+	}
+	return { checks, git, lines };
 }
 
 // Build a sealed synthetic input without publishing, probing or running any
@@ -144,7 +213,7 @@ async function sealedNetwork(t, root, app, fault) {
 	const previous = decodePreviewConfigurationPackage(
 		source.data["configuration-package"],
 	).package;
-	const { f, setNow } = reviewedTransport(
+	const { f, setNow, history } = reviewedTransport(
 		root,
 		"writer",
 		fault,
@@ -219,6 +288,7 @@ async function sealedNetwork(t, root, app, fault) {
 	value.files[initialEvidenceFile] = b64(JSON.stringify(evidence));
 	return {
 		f,
+		history,
 		setNow,
 		local,
 		previous,
@@ -377,6 +447,11 @@ export async function reviewedInstall(t, root, app, fault) {
 	const network = await sealedNetwork(t, root, app, fault);
 	const { value, kubectl, f, setNow } = network;
 	const { env, record, window, laneRoot } = await readApply(root, network);
+	const { checkoutReviewedExecutor } = await import(
+		"../../deploy/ack/preview-deploy.ts"
+	);
+	checkoutReviewedExecutor(f.executorSha, network.history.checkout, window);
+	assert.deepEqual(network.history.downloads, ["metadata", "archive"]);
 	const kube = (args) => {
 		if (
 			args[0] === "get" &&
@@ -501,6 +576,7 @@ export async function reviewedInstall(t, root, app, fault) {
 		});
 	return {
 		apply,
+		history: network.history,
 		phases,
 		requests,
 		window,

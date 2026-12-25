@@ -231,7 +231,9 @@ for (const mode of [
 		let window;
 		if (mode.startsWith("reviewed-")) {
 			const { f } = reviewedTransport(root, "writer", mode, t);
-			const reviewed = currentP3Scope(f.executorSha, "model");
+			const reviewed = currentP3Scope(f.executorSha, "model", {
+				point: "batch",
+			});
 			window = { ...reviewedP3Window(reviewed), reviewed };
 			env.GITHUB_SHA = f.executorSha;
 			env.PREVIEW_CONFIGURATION_VERSION = f.record.configurationVersion;

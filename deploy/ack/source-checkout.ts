@@ -14,15 +14,28 @@ const run = (command: string, args: string[], cwd: string, input?: string, timeo
 });
 const check = (ok: unknown, code: string) => { if (!ok) throw new Error(code); };
 
-export function checkoutSource(sha: string, directory: string): void {
+function signedCommit(sha: string, tree: string, payload: string, signature: string) {
+	const split = payload.indexOf("\n\n");
+	check(split > 0 && payload.startsWith(`tree ${tree}\n`), "SOURCE_COMMIT_INVALID");
+	// GitHub and Git can differ by a final signature continuation line. Only the original hash
+	// selects the encoding; neither variant may bypass the requested commit SHA.
+	const commit = [signature, signature.endsWith("\n") ? signature.slice(0, -1) : signature]
+		.map((value) => `${payload.slice(0, split)}\ngpgsig ${value.replaceAll("\n", "\n ")}\n\n${payload.slice(split + 2)}`)
+		.find((value) => createHash("sha1").update(`commit ${Buffer.byteLength(value)}\0`).update(value).digest("hex") === sha);
+	check(commit !== undefined, "SOURCE_COMMIT_MISMATCH");
+	return commit;
+}
+
+export function checkoutSource(sha: string, directory: string, restoreHistory?: () => void): void {
 	check(sha40.test(sha) && directory.startsWith("/"), "SOURCE_INPUT_INVALID");
 	check(!existsSync(directory) || readdirSync(directory).length === 0, "SOURCE_DESTINATION_NOT_EMPTY");
 	mkdirSync(directory, { recursive: true });
 	const metadata = JSON.parse(run("gh", ["api", `repos/${repository}/git/commits/${sha}`], directory));
 	check(metadata.sha === sha && sha40.test(metadata.tree?.sha ?? ""), "SOURCE_COMMIT_MISMATCH");
 	const { payload, signature } = metadata.verification ?? {};
-	if (!metadata.verification?.verified || typeof payload !== "string" || typeof signature !== "string") {
-		// Unsigned commits keep the existing Git transport and its exact HEAD check.
+	const signed = metadata.verification?.verified && typeof payload === "string" && typeof signature === "string";
+	if (!signed && !restoreHistory) {
+		// Other unsigned checkouts keep the existing transport and exact HEAD check.
 		run("git", ["init", "--quiet"], directory);
 		for (let attempt = 1; attempt <= 4; attempt++) {
 			try {
@@ -36,14 +49,7 @@ export function checkoutSource(sha: string, directory: string): void {
 		check(run("git", ["rev-parse", "HEAD"], directory).trim() === sha, "SOURCE_COMMIT_MISMATCH");
 		return;
 	}
-	const split = payload.indexOf("\n\n");
-	check(split > 0 && payload.startsWith(`tree ${metadata.tree.sha}\n`), "SOURCE_COMMIT_INVALID");
-	// GitHub and Git can differ by a final signature continuation line. Only the original hash
-	// selects the encoding; neither variant may bypass the requested commit SHA.
-	const commit = [signature, signature.endsWith("\n") ? signature.slice(0, -1) : signature]
-		.map((value) => `${payload.slice(0, split)}\ngpgsig ${value.replaceAll("\n", "\n ")}\n\n${payload.slice(split + 2)}`)
-		.find((value) => createHash("sha1").update(`commit ${Buffer.byteLength(value)}\0`).update(value).digest("hex") === sha);
-	check(commit !== undefined, "SOURCE_COMMIT_MISMATCH");
+	const commit = signed ? signedCommit(sha, metadata.tree.sha, payload, signature) : undefined;
 	const temporary = mkdtempSync(join(tmpdir(), "deploy-source-"));
 	try {
 		const archive = join(temporary, "source.tar.gz");
@@ -55,8 +61,16 @@ export function checkoutSource(sha: string, directory: string): void {
 		run("git", ["init", "--quiet"], directory);
 		run("git", ["-c", "core.autocrlf=false", "-c", "core.filemode=true", "add", "--force", "--all"], directory);
 		check(run("git", ["write-tree"], directory).trim() === metadata.tree.sha, "SOURCE_ARCHIVE_TREE_MISMATCH");
-		check(run("git", ["hash-object", "-t", "commit", "-w", "--stdin"], directory, commit).trim() === sha, "SOURCE_COMMIT_MISMATCH");
+		if (commit !== undefined)
+			check(run("git", ["hash-object", "-t", "commit", "-w", "--stdin"], directory, commit).trim() === sha, "SOURCE_COMMIT_MISMATCH");
+		// A reviewed executor already has the original commit in the history pack.
+		// Do not create a shallow boundary or fetch it again when it was unsigned.
+		if (restoreHistory) {
+			restoreHistory();
+			check(run("git", ["rev-parse", sha + "^{tree}"], directory).trim() === metadata.tree.sha, "SOURCE_COMMIT_MISMATCH");
+		}
 		run("git", ["update-ref", "HEAD", sha], directory);
+		if (restoreHistory) check(run("git", ["rev-parse", "HEAD"], directory).trim() === sha, "SOURCE_COMMIT_MISMATCH");
 		check(run("git", ["status", "--porcelain"], directory).trim() === "", "SOURCE_WORKTREE_DIRTY");
 	} finally {
 		rmSync(temporary, { recursive: true, force: true });

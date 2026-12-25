@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { isAsyncFunction } from "node:util/types";
 import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -17,6 +20,7 @@ const actions = [
 ] as const;
 export type P3Action = typeof actions[number];
 type Get = (path: string) => any;
+type VerifyLocal = (base: unknown, head: string, pr: number, mergedAt: number) => { blob: string; bytes: Buffer };
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const commit = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/u.test(value);
 const uuid = (value: unknown) => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value);
@@ -47,7 +51,7 @@ export const probeGitEnvironment = Object.freeze({
 	GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
 });
 
-function probeAddition(executorSha: string, bytes: Buffer, end: number) {
+function localAddition(executorSha: string, bytes: Buffer, end: number, executor: boolean) {
 	const root = join(import.meta.dirname, "../..");
 	const git = (...args: string[]) => {
 		const timeout = Math.floor(end - performance.now());
@@ -60,7 +64,10 @@ function probeAddition(executorSha: string, bytes: Buffer, end: number) {
 	assert(commit(executorSha) && text("rev-parse", "--show-toplevel", "--is-shallow-repository", "HEAD") ===
 		`${root}\nfalse\n${executorSha}\n`);
 	const common = text("rev-parse", "--path-format=absolute", "--git-common-dir").trimEnd();
-	assert(isAbsolute(common) && !lstatSync(join(common, "info/grafts"), { throwIfNoEntry: false }) &&
+	assert(isAbsolute(common));
+	// The hydrated executor must own its objects even after the supplier exits.
+	if (executor) assert(!lstatSync(join(common, "objects/info/alternates"), { throwIfNoEntry: false }));
+	assert(!lstatSync(join(common, "info/grafts"), { throwIfNoEntry: false }) &&
 		!text("for-each-ref", "--count=1", "refs/replace/") && !text("status", "--porcelain", "--untracked-files=all"));
 	const parent = text("rev-parse", executorSha + "^@").trim();
 	assert(commit(parent) && text("cat-file", "-t", parent) === "commit\n");
@@ -109,10 +116,10 @@ function publicFiles(get: Get, number: number, reviewedHead: string, executorSha
 
 // A later edit, deletion or re-addition cannot start another window. Only
 // this addition's own merge may execute it, so no record predicts its SHA.
-function reviewedAddition(get: Get, executorSha: string, probe?: ReturnType<typeof probeAddition>) {
+function reviewedAddition(get: Get, executorSha: string, verifyLocal?: VerifyLocal) {
 	assert(commit(executorSha));
 	const merge = executorSha;
-	if (!probe) {
+	if (!verifyLocal) {
 		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
 		assert(history(path) === merge && history(originalPath) === originalMerge);
 	}
@@ -122,7 +129,8 @@ function reviewedAddition(get: Get, executorSha: string, probe?: ReturnType<type
 		pr.base.ref === "main" && pr.base.repo.full_name === repository &&
 		pr.head.repo.full_name === repository && commit(reviewedHead));
 	const mergedAt = timestamp(pr.merged_at);
-	const local = probe?.(pr.base.sha, reviewedHead);
+	const local = verifyLocal?.(pr.base.sha, reviewedHead, pr.number, mergedAt);
+	if (verifyLocal) assert(local);
 	// A later rerun must not hide a different check for this head.
 	const checks = get(`commits/${reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`);
 	const gate = only(checks.check_runs);
@@ -154,59 +162,119 @@ function checkSchedule(scope: { start: number; deadline: number; applyDeadline: 
 		now < Math.min(scope.applyDeadline, until) - beforeFinal, invalid);
 }
 
-function readScope(get: Get, executorSha: string, action: P3Action, now: number, probe?: ReturnType<typeof probeAddition>) {
+function scopeTerms(bytes: Buffer, first: number, mergedAt: number) {
+	const record = JSON.parse(bytes.toString("utf8"));
+	const { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
+		start: requestedStart, expiresAt, closeoutMs } = record;
+	assert([bindingSha256, namespaceUidSha256, installationSha256].every(value =>
+		typeof value === "string" && /^[a-f0-9]{64}$/u.test(value)) &&
+		uuid(configurationVersion) && uuid(materialVersion) && positive(requestedStart) && requestedStart >= p3Deadline &&
+		positive(expiresAt) && positive(closeoutMs));
+	const workMs = Object.fromEntries(actions.map(name => [name, record.workMs[name]]));
+	const expected = {
+		purpose: "6045-p3-remaining-install", repository, workflow: ".github/workflows/deploy-preview.yml",
+		ref: "refs/heads/main", slot: "p3", namespace: "agent-infra-preview-p3", compute: { agent: "eci", session: "eci" },
+		originalMerge, prepared: { run: 51381248649, attempt: 1 }, sourceSha: p3Application, browserDeclarationSha256: p3Declaration,
+		bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
+		start: requestedStart, expiresAt, closeoutMs, workMs,
+	};
+	assert(bytes.equals(Buffer.from(JSON.stringify(expected, null, 2) + "\n")));
+	// Each value covers the entire reviewed step (including all nodes).
+	// Reserve the current step, its successors and exactly one closeout.
+	const start = Math.max(mergedAt, requestedStart);
+	const lead = (index: number) => actions.slice(index, -1).reduce((ms, name) => ms + workMs[name], 0);
+	const finalStart = expiresAt - closeoutMs - workMs.final;
+	const applyDeadline = finalStart - lead(actions.indexOf("apply"));
+	assert(Object.values(workMs).every(positive) && start < applyDeadline - lead(0));
+	const beforeFinal = lead(first);
+	const deadline = finalStart - beforeFinal;
+	return { beforeFinal, terms: { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
+		start, expiresAt, closeoutMs, deadline, applyDeadline } };
+}
+
+function readScope(get: Get, executorSha: string, action: P3Action, now: number, verifyLocal?: VerifyLocal) {
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
-		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, probe);
-		const record = JSON.parse(bytes.toString("utf8"));
-		const { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
-			start: requestedStart, expiresAt, closeoutMs } = record;
-		assert([bindingSha256, namespaceUidSha256, installationSha256].every(value =>
-			typeof value === "string" && /^[a-f0-9]{64}$/u.test(value)) &&
-			uuid(configurationVersion) && uuid(materialVersion) && positive(requestedStart) && requestedStart >= p3Deadline &&
-			positive(expiresAt) && positive(closeoutMs));
-		const workMs = Object.fromEntries(actions.map(name => [name, record.workMs[name]]));
-		const expected = {
-			purpose: "6045-p3-remaining-install", repository, workflow: ".github/workflows/deploy-preview.yml",
-			ref: "refs/heads/main", slot: "p3", namespace: "agent-infra-preview-p3", compute: { agent: "eci", session: "eci" },
-			originalMerge, prepared: { run: 51381248649, attempt: 1 }, sourceSha: p3Application, browserDeclarationSha256: p3Declaration,
-			bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
-			start: requestedStart, expiresAt, closeoutMs, workMs,
-		};
-		assert(bytes.equals(Buffer.from(JSON.stringify(expected, null, 2) + "\n")));
-		// Each value covers the entire reviewed step (including all nodes).
-		// Reserve the current step, its successors and exactly one closeout.
-		const start = Math.max(mergedAt, requestedStart);
-		const lead = (index: number) => actions.slice(index, -1).reduce((ms, name) => ms + workMs[name], 0);
-		const finalStart = expiresAt - closeoutMs - workMs.final;
-		const applyDeadline = finalStart - lead(actions.indexOf("apply"));
-		assert(Object.values(workMs).every(positive) && start < applyDeadline - lead(0));
-		const beforeFinal = lead(first);
-		const deadline = finalStart - beforeFinal;
-		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, bindingSha256,
-			namespaceUidSha256, installationSha256, configurationVersion, materialVersion, start, expiresAt, closeoutMs, deadline, applyDeadline });
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, verifyLocal);
+		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt);
+		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
 		checkSchedule(scope, beforeFinal, now);
 		return { scope, beforeFinal };
 	} catch { throw new Error(invalid); }
 }
 
+// Each archive job starts with a verified index but no reviewed head. Use
+// only that job's PR response, time budget and independently supplied pack.
+function archiveAddition(executorSha: string, action: "precheck" | "publish" | "apply",
+	bytes: Buffer, start: number, end: number): VerifyLocal {
+	return (base, head, pr, mergedAt) => {
+		assert(commit(base) && base !== head && base !== executorSha && head !== executorSha);
+		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt);
+		checkSchedule(terms, beforeFinal, start);
+		checkSchedule(terms, beforeFinal, Date.now());
+		assert(performance.now() < end);
+		const { supplyApplyHistory } = createRequire(import.meta.url)("./preview-p3-history.ts");
+		assert(typeof supplyApplyHistory === "function" && !isAsyncFunction(supplyApplyHistory) && performance.now() < end);
+		checkSchedule(terms, beforeFinal, Date.now());
+		assert(supplyApplyHistory(executorSha, head, pr, end) === undefined && performance.now() < end);
+		checkSchedule(terms, beforeFinal, Date.now());
+		return localAddition(executorSha, bytes, end, true)(base, head);
+	};
+}
+
 const current = new WeakMap<object, { remaining: number; beforeFinal: number }>();
-const probeReads = 3; // Associated PR, all matching gates, protected main.
+const liveReads = 3; // Associated PR, all matching gates, protected main.
+
+// The protected caller identifies its own position. Only the writer has
+// confirmed results. A child knows its verified job, not its siblings.
+export type P3ApplyProgress =
+	| { point: "writer"; completed: readonly string[]; templateId: string }
+	| { point: "outer" | "runner"; templateId: string }
+	| { point: "pending" | "batch" | "final" };
+
+// A stop on any template ends the job. Before starting it we must still be
+// able to finish the successful path, including the post-archive render.
+const templates = ["codex", "claude", "opencode", "pi"];
+type ApplyCheck = [P3Action, P3ApplyProgress?];
+const applyChecks: ApplyCheck[] = [
+	["apply"], ["pending", { point: "pending" }], ["model", { point: "batch" }],
+	...templates.flatMap((templateId, index): ApplyCheck[] => [
+		["model", { point: "writer", templateId, completed: templates.slice(0, index) }],
+		["model", { point: "outer", templateId }],
+		["model", { point: "runner", templateId }],
+	]),
+	["final", { point: "final" }],
+];
+
+function requiredReads(action: P3Action, progress?: P3ApplyProgress) {
+	if (!applyChecks.some(([name]) => name === action)) {
+		assert(progress === undefined);
+		return liveReads;
+	}
+	const at = applyChecks.findIndex(([name, position]) => name === action && isDeepStrictEqual(progress, position));
+	assert(at >= 0);
+	return (applyChecks.length - at) * liveReads;
+}
 
 // Protected jobs have the verified executor tree but not necessarily Git
 // history. No caller-selected origin, credential, redirect or retry.
-export function currentP3Scope(executorSha: string, action: P3Action) {
+export function currentP3Scope(executorSha: string, action: P3Action, progress?: P3ApplyProgress) {
 	try {
-		const tree = readFileSync(new URL("../../" + path, import.meta.url));
 		const end = performance.now() + 20_000;
 		const start = Date.now();
-		const probe = ["probe", "retire-deny", "retire-recovery", "seal"].includes(action)
-			? probeAddition(executorSha, tree, end) : undefined;
-		const footer = probe
+		const required = requiredReads(action, progress);
+		const tree = readFileSync(new URL("../../" + path, import.meta.url));
+		const probe = ["probe", "retire-deny", "retire-recovery", "seal"].includes(action);
+		// Both renders and every model process verify the second checkout.
+		const executor = action === "pending" || action === "model" || action === "final";
+		const verifyLocal = action === "apply" || action === "precheck" || action === "publish"
+			? archiveAddition(executorSha, action, tree, start, end) :
+			probe || executor ? localAddition(executorSha, tree, end, executor) : undefined;
+		const footer = verifyLocal
 			? "\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}"
 			: "\n%{http_code}";
-		let remaining = 60;
+		let remaining = -1;
 		let reads = 0;
 		const get: Get = route => {
 			const timeout = Math.min(5000, Math.floor(end - performance.now()));
@@ -218,23 +286,26 @@ export function currentP3Scope(executorSha: string, action: P3Action) {
 			const at = output.lastIndexOf("\n");
 			assert(at > 0 && performance.now() < end);
 			const status = output.slice(at + 1);
-			if (probe) {
+			if (verifyLocal) {
 				// Only the current response can lower the remaining allowance.
 				// No quota request, 304 credit, reset wait or cross-command cache.
 				const budget = /^200 core 60 (0|[1-9]\d?)$/u.exec(status);
 				assert(budget && Number(budget[1]) < 60);
-				remaining = Math.min(remaining - 1, Number(budget[1]));
+				const available = Number(budget[1]);
+				remaining = reads === 0 ? available : Math.min(remaining - 1, available);
 				reads++;
-				assert(remaining >= probeReads - reads);
+				// The response already accounts for this GET. Include the rest
+				// of this round and every mandatory round still in this job.
+				assert(remaining >= required - reads);
 			} else assert(status === "200");
 			return JSON.parse(output.slice(0, at));
 		};
-		const { scope, beforeFinal } = readScope(get, executorSha, action, start, probe);
+		const { scope, beforeFinal } = readScope(get, executorSha, action, start, verifyLocal);
 		assert(gitBlob(tree) === scope.blob);
 		const branch = get("branches/main");
 		assert(branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
 		checkSchedule(scope, beforeFinal, Date.now());
-		assert(!probe || reads === probeReads);
+		assert(!verifyLocal || (reads === liveReads && performance.now() < end));
 		current.set(scope, { remaining: probe ? remaining : -1, beforeFinal });
 		return scope;
 	} catch { throw new Error(invalid); }
@@ -244,7 +315,7 @@ export type P3Scope = ReturnType<typeof currentP3Scope>;
 
 export function checkProbeBudget(scope: P3Scope, subsequentCommands: number) {
 	assert(Number.isSafeInteger(subsequentCommands) && subsequentCommands >= 0 &&
-		(current.get(scope)?.remaining ?? -1) >= probeReads * subsequentCommands, invalid);
+		(current.get(scope)?.remaining ?? -1) >= liveReads * subsequentCommands, invalid);
 }
 
 // Only the fixed production transport can open a window. A comparison with a
