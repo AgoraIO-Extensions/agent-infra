@@ -1762,7 +1762,7 @@ function nativeCaller(t, f = setup(t)) {
 			(args.includes("rev-parse") || args.includes("get-url"))
 		)
 			return original.exec(program, args, options);
-		state.requests.push({ program, args });
+		state.requests.push({ program, args, timeout: options.timeout });
 		if (program === "/Applications/Orca.app/Contents/Resources/bin/orca") {
 			assert.deepEqual(args.slice(-3), ["--environment", "local", "--json"]);
 			state.onOrca?.(args);
@@ -3466,6 +3466,103 @@ test("remaining install: the hook and POST use distinct exclusive budgets and th
 	assert.equal(state.posts.length, 1);
 	f.untouched();
 });
+
+test("remaining install: the fixed permit history is read once per review and independently after the claim", async (t) => {
+	const f = remainingInstall(t);
+	const { state, review, dir } = f;
+	const claim = join(dir, "submit.deploy");
+	const history = (path) =>
+		`${f.prefix}commits?sha=${review.executorSha}&path=${path}&per_page=2`;
+	const reads = [];
+	state.onRead = (route) => {
+		if (route === history(permit) || route === history(remainingPath))
+			reads.push([route, existsSync(claim)]);
+	};
+	assert.equal(await f.reserve(), null);
+	const round = (claimed) => [
+		[history(remainingPath), claimed],
+		[history(permit), claimed],
+	];
+	assert.deepEqual(reads, [...round(false), ...round(false)]);
+	reads.length = 0;
+	state.onSubmit = () => {
+		reads.push("POST");
+	};
+	assert.equal((await f.submit()).submission, "received");
+	assert.deepEqual(reads, [
+		...round(false),
+		...round(true),
+		"POST",
+		...round(true),
+		// The owner also checks for withdrawal at the current main.
+		[history(remainingPath), true],
+	]);
+	assert.equal(state.posts.length, 1);
+	f.untouched();
+});
+
+test("remaining install: a changed original history after the claim still stops submission", async (t) => {
+	const f = remainingInstall(t);
+	const claim = join(f.dir, "submit.deploy");
+	assert.equal(await f.reserve(), null);
+	f.state.onRead = (route) => {
+		if (existsSync(claim) && route.includes(`&path=${permit}&`))
+			f.facts.history.push({ sha: source });
+	};
+	await assert.rejects(f.submit());
+	assert.equal(f.facts.history.length, 2);
+	assert.equal(readFileSync(claim).length, 0);
+	assert.equal(f.state.posts.length, 0);
+	f.untouched();
+});
+
+for (const [remaining, expireAfterClaim] of [
+	[0, false],
+	[0.75, false],
+	[1, false],
+	[1, true],
+]) {
+	test(`remaining install: read budget has ${remaining}ms before the claim${expireAfterClaim ? " and expires after it" : ""}`, async (t) => {
+		const f = remainingInstall(t);
+		const { state, dir } = f;
+		const claim = join(dir, "submit.deploy");
+		let elapsed = 0;
+		t.mock.method(performance, "now", () => elapsed);
+		assert.equal(await f.reserve(), null);
+		const intent = readFileSync(join(dir, "deploy.intent"));
+		// The CLI starts its own interval after the hook's interval has ended.
+		elapsed = 55_000;
+		f.facts.now += elapsed;
+		const end = elapsed + 55_000;
+		let actors = 0;
+		let dispatches = 0;
+		state.onRead = (route) => {
+			if (route === "user") actors++;
+			if (expireAfterClaim && existsSync(claim)) elapsed = end;
+		};
+		state.onOrca = ([, action]) => {
+			// Finish the last local assignment read before the exclusive open.
+			if (actors === 2 && action === "dispatch-show" && ++dispatches === 2)
+				elapsed = end - remaining;
+		};
+		if (remaining < 1 || expireAfterClaim) {
+			await assert.rejects(f.submit());
+			assert.equal(dispatches, 2);
+			if (expireAfterClaim) assert.equal(readFileSync(claim).length, 0);
+			else assert(!existsSync(claim));
+			assert(!existsSync(join(dir, "response.deploy")));
+			assert.equal(state.posts.length, 0);
+		} else {
+			assert.equal((await f.submit()).submission, "received");
+			assert.equal(state.posts.length, 1);
+			const post = state.requests.findIndex(({ args }) => args[4] === "POST");
+			assert.equal(state.requests[post - 1].timeout, 1);
+			assert.equal(state.requests[post].timeout, 10_000);
+		}
+		assert.deepEqual(readFileSync(join(dir, "deploy.intent")), intent);
+		f.untouched();
+	});
+}
 
 test("remaining install: an elapsed last read, lost approval, or stopped task leaves no parent request", async (t) => {
 	for (const reason of [
