@@ -222,8 +222,13 @@ function checkChannel({
 	assert(!("modelFactsInV4EventStream" in projected));
 }
 
-async function checkCompletedBatch(t, pages, transports = threeSdk) {
-	const state = await fixture(t, undefined, { pages, transports });
+async function checkCompletedBatch(
+	t,
+	pages,
+	transports = threeSdk,
+	fault = undefined,
+) {
+	const state = await fixture(t, fault, { pages, transports });
 	if (!state) return;
 	const file = await state.deploy().catch((error) => {
 		t.diagnostic(
@@ -247,6 +252,20 @@ async function checkCompletedBatch(t, pages, transports = threeSdk) {
 			(row) => row.executionId === executionId,
 		);
 		assert.equal(accounting.length, count);
+		const records = state
+			.logs()
+			.split("\n")
+			.filter(
+				(line) =>
+					line.startsWith("initial-account ") && line.includes(intentSha256),
+			)
+			.map((line) => JSON.parse(line.slice("initial-account ".length)));
+		assert.equal(records.length, count);
+		for (const record of records) {
+			assert.equal(record.result, "completed");
+			assert.equal(record.fee, "pending");
+			assert(!("settled" in record));
+		}
 		for (const name of ["host", "terminal", "inner-result", "outer-result"])
 			assert.equal(steps(own, name).length, 1);
 		assert.deepEqual(
@@ -274,6 +293,20 @@ async function checkCompletedBatch(t, pages, transports = threeSdk) {
 			turn.operations.map((x) => [x.operationSha256, x.attemptSha256]),
 			accounting.map((x) => [x.operation, x.attempt]),
 		);
+		assert.deepEqual(
+			records,
+			turn.operations.map((op) => ({
+				intentSha256,
+				...op,
+				result: "completed",
+				fee: "pending",
+			})),
+		);
+		if (id === "codex" && (fault === "unreported" || fault === "empty"))
+			assert.deepEqual(
+				turn.operations[0].usage,
+				fault === "empty" ? {} : "unreported",
+			);
 		assert.deepEqual(returned.turn, turn);
 		assert.deepEqual(
 			returned.cleanup.states,
@@ -412,16 +445,22 @@ function faultPages(fault) {
 			claude: fault === "v4-native-no-intent" ? [2, 1] : [1, 1],
 		};
 	if (fault.startsWith("v4-journal-")) return { codex: [1, 1] };
-	if (
-		[
-			"v4-suffix-attempt",
-			"v4-second-unsettled",
-			"v4-conflicting-usage",
-		].includes(fault)
-	)
+	if (["v4-suffix-attempt", "v4-conflicting-usage"].includes(fault))
 		return { codex: [2, 1] };
 	return { codex: [5, 1] };
 }
+
+for (const fault of ["unreported", "empty"])
+	test(
+		"p3 ordinary V4 keeps pending fees and " + fault + " usage per attempt",
+		(t) =>
+			checkCompletedBatch(
+				t,
+				{ codex: [2, 1], claude: [3, 0], opencode: [2, 1], pi: [1, 2] },
+				threeSdk,
+				fault,
+			),
+	);
 
 for (const fault of [
 	"denied",
@@ -441,12 +480,6 @@ for (const fault of [
 	"changed",
 	"attempt",
 	"swap-attempts",
-	"unreported",
-	"empty",
-	"payer",
-	"revoked",
-	"model",
-	"unsettled",
 	"billing-usage",
 	"no-account",
 	"prior-ledger",
@@ -468,19 +501,13 @@ for (const fault of [
 	"v4-cancelled",
 	"v4-missing-facts",
 	"v4-unreadable",
-	"v4-second-unsettled",
 	"v4-native-no-intent",
 	"v4-native-wrong-turn",
 	"v4-no-account",
 ]) {
 	test("p3 initial IPC stops without reissuing on " + fault, async (t) => {
 		const native = fault.startsWith("v4-native-");
-		const id =
-			fault === "rotate"
-				? "pi"
-				: fault === "unsettled" || native
-					? "claude"
-					: "codex";
+		const id = fault === "rotate" ? "pi" : native ? "claude" : "codex";
 		const pages = faultPages(fault);
 		const state = await fixture(t, fault, { id, pages });
 		if (!state) return;
@@ -565,8 +592,7 @@ for (const fault of [
 				assert.equal(steps(rows, "retired").length, 10);
 				assert.equal(steps(rows, "account").length, 2);
 			}
-			const returned =
-				fault === "v4-no-account" || fault === "v4-second-unsettled";
+			const returned = fault === "v4-no-account";
 			for (const step of ["inner-result", "outer-result"])
 				assert.equal(steps(own, step).length, returned ? 1 : 0);
 			const raw = join(directory, "template-model-preflight.receipt.json");
@@ -602,23 +628,13 @@ for (const fault of [
 		const accountChecks = [
 			"attempt",
 			"swap-attempts",
-			"unreported",
-			"empty",
-			"payer",
-			"revoked",
-			"model",
-			"unsettled",
 			"billing-usage",
 			"no-account",
 			"v4-no-account",
 			"rotate",
 		];
 		const expected =
-			fault === "prior-ledger" || fault === "v4-second-unsettled"
-				? 2
-				: accountChecks.includes(fault)
-					? 1
-					: 0;
+			fault === "prior-ledger" ? 2 : accountChecks.includes(fault) ? 1 : 0;
 		assert.equal(accounts.length, expected);
 		assert.equal(
 			JSON.parse(statement.slice("initial-model-egress ".length)).submitted,
@@ -644,31 +660,6 @@ for (const fault of [
 			assert.equal(records[0].account, "unknown");
 			assert(!("settled" in records[0]));
 		}
-		if (fault === "revoked") assert.equal(records[0].authorized, false);
-		if (fault === "payer") assert.equal(records[0].payerConfirmed, false);
-		if (fault === "model") assert.equal(records[0].modelAccepted, false);
-		if (fault === "unsettled") {
-			assert.equal(log.match(/^initial-account /gm)?.length, 3);
-			assert(log.includes('"settled":false'));
-		}
-		if (fault === "v4-second-unsettled") {
-			assert.deepEqual(
-				records.map((record) => record.settled),
-				[true, false],
-			);
-			assert.deepEqual(
-				records.map(({ operationSha256, attemptSha256, usage }) => [
-					operationSha256,
-					attemptSha256,
-					usage,
-				]),
-				steps(own, "model").map(({ operationSha256, attemptSha256, usage }) => [
-					operationSha256,
-					attemptSha256,
-					usage,
-				]),
-			);
-		}
 		if (fault === "bad-ack") assert.equal(steps(own, "outer-result").length, 1);
 		if (fault === "unconfirmed")
 			assert.equal(steps(own, "ack-dropped").length, 1);
@@ -677,11 +668,6 @@ for (const fault of [
 				log.includes(
 					"initial-local executionSha256=" + hash(executionId) + " {",
 				),
-			);
-		if (["unreported", "empty"].includes(fault))
-			assert.deepEqual(
-				steps(own, "inner-result")[0].value.operations[0].usage,
-				fault === "empty" ? {} : "unreported",
 			);
 		assert(!existsSync(join(state.stage, "preflight-results")));
 		await assert.rejects(state.deploy(), { code: "EEXIST" });

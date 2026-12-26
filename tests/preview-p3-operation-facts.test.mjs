@@ -17,6 +17,7 @@ import { openPreviewLog } from "../deploy/ack/preview-deploy.ts";
 import {
 	initialExecutionId,
 	initialMeasurement,
+	initialTelemetryModelId,
 	observeInitialTurn,
 } from "../deploy/ack/preview-initial-measurement.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
@@ -110,13 +111,14 @@ function fact(id, usage, phase = "completed") {
 
 // Enter at a synthetic, already accepted response. Only the in-memory
 // replay transport is substituted. The original signer and reader run.
-function replayFixture(t) {
+function replayFixture(t, templateId = "codex", modelId = model.modelId) {
 	const { stage, log, privateKey, publicKey } = fixture(t);
 	const job = {
 		grantPrivateKeyFile: join(stage, "grant.pem"),
 		initialMeasurement: initialMeasurement(publicKey),
-		outputDirectory: join(stage, "codex-r1"),
-		modelId: model.modelId,
+		outputDirectory: join(stage, templateId + "-r1"),
+		templateId,
+		modelId,
 		modelOptionId: model.modelOptionId,
 		runtimeConfigVersion: model.configVersion,
 		reasoningLevel: model.reasoningLevel,
@@ -151,7 +153,7 @@ function replayFixture(t) {
 		observeInitialTurn(
 			job,
 			sha(bytes),
-			JSON.stringify(model),
+			JSON.stringify({ ...model, modelId }),
 			original,
 			response,
 		);
@@ -345,3 +347,72 @@ test("a journal fact needs the same attempt and cannot be counted twice or fill 
 		],
 	);
 });
+
+// These are the V2 event field limits, not a new restriction on the
+// original configuration. The Driver never truncates a native model ID.
+for (const [templateId, observed, limit] of [
+	["codex", "test_model", 128],
+	["claude", "test_model", 128],
+	["opencode", "anthropic_test_model", 118],
+	["pi", "configured_test_model", 117],
+]) {
+	test("ordinary V4 exact observed name for " + templateId, async (t) => {
+		const { read, page, observation, lines } = replayFixture(
+			t,
+			templateId,
+			"test_model",
+		);
+		const completion = fact(1, { outputTokens: 0 });
+		const expected = { ...completion, model: { ...model, modelId: observed } };
+		for (const mismatch of [
+			{ modelId: "other_" + observed },
+			{ modelId: observed + "_other" },
+			{
+				modelId:
+					templateId === "opencode" || templateId === "pi"
+						? "test_model"
+						: "configured_test_model",
+			},
+			{ modelOptionId: "another" },
+			{ configVersion: "v2" },
+			{ reasoningLevel: "low" },
+		])
+			assert.throws(
+				() =>
+					observation.journal({
+						...completion,
+						model: { ...expected.model, ...mismatch },
+					}),
+				/TEMPLATE_PREFLIGHT_BINDING_INVALID/,
+			);
+		assert.equal(lines().length, 1);
+		await read(() => page(expected, { status: "completed" }))(null);
+		assert.equal(
+			observation.checkProjection([sha(expected.operationRef)]).operations
+				.length,
+			1,
+		);
+		const at = initialTelemetryModelId({
+			templateId,
+			modelId: "m".repeat(limit),
+		});
+		assert.equal(at.length, 128);
+		assert(
+			RuntimeOperationFactV2Schema.safeParse({
+				...expected,
+				model: { ...expected.model, modelId: at },
+			}).success,
+		);
+		assert(
+			!RuntimeOperationFactV2Schema.safeParse({
+				...expected,
+				model: { ...expected.model, modelId: at + "m" },
+			}).success,
+		);
+		assert.throws(
+			() =>
+				initialTelemetryModelId({ templateId, modelId: "m".repeat(limit + 1) }),
+			/PREFLIGHT_NETWORK_DRIFT/,
+		);
+	});
+}
