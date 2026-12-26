@@ -619,7 +619,8 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					const response = kube(args, body);
 					initial.check();
 					return response;
-				} : kube);
+				} : kube, initial);
+				if (initial) assert(assertMaterialsCurrent && "initialRegistry" in assertMaterialsCurrent, "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
 				const admitted = recovery && admitPreviewRecovery(slot, original, kube);
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
 				const browserSite = await readPreviewBrowserSite(slot, liveUid);

@@ -26,6 +26,8 @@ import {
 import {
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
+	initialRegistryKey,
+	initialRegistryOperation,
 	packageSha256,
 	previewConfigurationPackageBinding,
 	provisionPreviewConfigurationPackage,
@@ -48,6 +50,7 @@ import {
 	projectPreviewRoleConfiguration,
 	renderPreviewValues,
 } from "../../deploy/ack/preview-render-values.ts";
+import { createInitialRegistrySecret } from "../../deploy/ack/registry-bootstrap.ts";
 import {
 	networkPolicyDeploymentConfig,
 	previewAdmissionResponses,
@@ -842,23 +845,112 @@ export async function measureInitialPackage(
 	return { kubectl, chart, binding, world, complete, meta };
 }
 
+// Fix the synthetic creation answer against a private copy of the initial
+// draft before measuring it. The independently sealed package must agree.
+export function initialRegistryAnswer(
+	root,
+	input,
+	sourceUid,
+	previousVersion,
+	executorSha,
+) {
+	const draft = ordinary(
+		structuredClone(input),
+		input.namespaceUid ?? cluster().state.namespaceUid,
+	);
+	const { installationId, namespaceUid, namespace } = draft;
+	const read = (name) =>
+		JSON.parse(Buffer.from(draft.files["environments/p3/" + name], "base64"));
+	const { version } = read("deploy-materials.json");
+	const clusterUid = read("lane.json").cluster.kubeSystemUid;
+	const reviewId = packageSha256(Buffer.from("synthetic initial source"));
+	const node = b64(
+		JSON.stringify({
+			auths: { "registry.example": { auth: b64("isolated-node") } },
+		}),
+	);
+	const operation = initialRegistryOperation(
+		draft,
+		sourceUid,
+		reviewId,
+		executorSha,
+		previousVersion,
+	);
+	const name = "registry-reader";
+	const secret = {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "kubernetes.io/dockerconfigjson",
+		metadata: {
+			name,
+			labels: { "app.kubernetes.io/managed-by": "Helm" },
+			annotations: { "helm.sh/resource-policy": "keep" },
+		},
+		data: { ".dockerconfigjson": node },
+	};
+	let reserved = false;
+	let encoded;
+	createInitialRegistrySecret(
+		realpathSync(root),
+		{ clusterUid, namespaceUid, installationId, version, name, operation },
+		[secret],
+		(args, body) => {
+			assert(reserved);
+			assert.deepEqual(args, [
+				"create",
+				"-n",
+				namespace,
+				"-f",
+				"-",
+				"-o",
+				"json",
+			]);
+			const created = JSON.parse(body);
+			created.metadata.uid = "99999999-1111-4111-8111-111111111111";
+			created.metadata.resourceVersion = "11";
+			return JSON.stringify(created);
+		},
+		() => {
+			assert(!reserved);
+			reserved = true;
+		},
+		(receipt, supplied) => {
+			encoded = b64(
+				JSON.stringify({
+					reviewId,
+					executorSha,
+					previousVersion,
+					operation,
+					receipt,
+					supplied,
+				}),
+			);
+		},
+	);
+	assert(encoded);
+	return { encoded, reviewId };
+}
+
 export async function measureInitialNetwork(t, f, env) {
 	const source = JSON.parse(readFileSync(f.sourceFile));
 	const previous = decodePreviewConfigurationPackage(
 		source.data["configuration-package"],
 	);
+	const input = {
+		...previous.package,
+		version: "44444444-4444-4444-8444-444444444444",
+	};
+	source.data[initialRegistryKey] = initialRegistryAnswer(
+		f.dir,
+		input,
+		source.metadata.uid,
+		previous.binding.version,
+		env.GITHUB_SHA,
+	).encoded;
 	const { kubectl, chart, binding, world, complete, meta } =
-		await measureInitialPackage(
-			t,
-			f.dir,
-			env,
-			{
-				...previous.package,
-				version: "44444444-4444-4444-8444-444444444444",
-			},
-			"42/1",
-			{ checkDeletes: true },
-		);
+		await measureInitialPackage(t, f.dir, env, input, "42/1", {
+			checkDeletes: true,
+		});
 	// Only the external storage is simulated. Exercise the normal conditional
 	// publisher and read the resulting named package in precheck and Apply.
 	let stored = { apiVersion: "v1", kind: "Secret", ...source };

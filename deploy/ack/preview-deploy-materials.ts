@@ -1,17 +1,26 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { databaseInitialization, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { p3Application, p3Branch } from "./preview-p3-sequence.ts";
+import { parsePreviewInputDescriptor } from "./preview-input-guards.ts";
+import { probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { checkInitialPackage, initialEvidenceFile, initialProbeSource } from "./preview-initial-evidence.ts";
+import { previewOrdinaryDiffPath } from "./preview-ordinary-diff.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes, privateBytesSync } from "./private-input.ts";
+import { createInitialRegistrySecret, initialRegistryComparison, protectedRegistryComparison, suppliedInitialRegistry } from "./registry-bootstrap.ts";
 import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
-import { previewConfigurationArchivePath, readConfigurationArchive, verifyPreviewConfigurationSource, type PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
+import { initialRegistryKey, initialRegistryOperation, initialRegistryOrigin, parsePreviewConfigurationPackage, previewConfigurationArchivePath,
+	previewConfigurationMarker, previewConfigurationSourceName, readConfigurationArchive, verifyPreviewConfigurationSource,
+	type PreviewConfigurationBindingV1, type PreviewConfigurationPackageV1, type PreviewConfigurationSnapshot } from "./preview-configuration-package.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
 const control = "agent-infra-preview-control";
@@ -124,7 +133,11 @@ async function materialRegistration(id: PreviewSlot, lane: ReturnType<typeof loa
 		keys: referencedKeys.sort(),
 		initialization,
 	})).digest("hex");
-	return { spec, initialization, configSha256, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source" };
+	const name = id === "p3" ? lane.images?.pullSecret : undefined;
+	const item = typeof name === "string" ? manifest.items[name] : undefined;
+	const path = object(item) && object(item.keys) ? item.keys[".dockerconfigjson"] : undefined;
+	const node = typeof path === "string" && Object.hasOwn(spec.files, path) ? { name, path } : undefined;
+	return { spec, initialization, configSha256, clusterUid: lane.cluster.kubeSystemUid as string, name: id + "-deploy-material-source", node };
 }
 
 type Profile = Awaited<ReturnType<typeof materialRegistration>>;
@@ -134,13 +147,16 @@ function binding({ spec, configSha256, clusterUid }: Profile) {
 	return { schemaVersion, slot, namespace, installationId, ...(namespaceUid ? { namespaceUid } : {}), version, configSha256, clusterUid };
 }
 
-// Recompute the original binding from the package in memory. Never project files or repair the reader.
-export async function matchesP3MaterialBinding(pkg: PreviewConfigurationPackageV1, expected: unknown) {
+async function packageRegistration(pkg: PreviewConfigurationPackageV1) {
 	const configuration = async (path: string) => bytes(pkg.files["environments/p3/" + path]);
 	const material = async (path: string) => bytes(pkg.files[".secrets/p3/" + path]);
-	const target = await materialRegistration("p3", json(await configuration("lane.json")), configuration, material,
+	return materialRegistration("p3", json(await configuration("lane.json")), configuration, material,
 		path => Object.hasOwn(pkg.files, ".secrets/p3/" + path));
-	return isDeepStrictEqual(binding(target), expected);
+}
+
+// Recompute the original binding from the package in memory. Never project files or repair the reader.
+export async function matchesP3MaterialBinding(pkg: PreviewConfigurationPackageV1, expected: unknown) {
+	return isDeepStrictEqual(binding(await packageRegistration(pkg)), expected);
 }
 
 function verifyCluster(target: Profile, kube: Kube) {
@@ -260,7 +276,7 @@ export function readInitialTrialMaterial(directory: string): TrialMaterial {
 	};
 }
 
-export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Kube) {
+export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Kube, original?: object) {
 	try {
 		const writer = hostedWriter(env);
 		const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH ?? "", "utf8"));
@@ -275,8 +291,31 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 		}
 		verifyCluster(target, kube);
 		const secret = source(target, kube);
-		assert(isDeepStrictEqual(json(bytes(secret.data["binding.json"])), binding(target)), invalid);
+		const registration = json(bytes(secret.data["binding.json"]));
+		const { initialRegistry, ...registered } = registration;
+		assert(isDeepStrictEqual(registered, binding(target)) &&
+			(initialRegistry === undefined || (slot.id === "p3" && object(initialRegistry))), invalid);
 		const staged = validateFiles(target, json(bytes(secret.data["material.json"])));
+		let comparison: ReturnType<typeof initialRegistryComparison> | undefined;
+		if (original) {
+			assert(target.node, invalid);
+			const { path, name } = target.node;
+			const { namespace, namespaceUid, installationId, version } = target.spec;
+			const clusterUid = target.clusterUid;
+			const installationSha256 = networkPolicySpecSha256V1({ sourceCommit: p3Application, namespace, namespaceUid, clusterUid, installationId });
+			const supplied = staged.find(([file]) => file === path)?.[1];
+			assert(supplied, invalid);
+			if ("check" in original) {
+				const { takeInitialRegistryRead } = await import("./preview-deployment-inputs.ts");
+				const match = takeInitialRegistryRead(original);
+				const origin = await match(initialRegistry, writer, registered, name);
+				comparison = protectedRegistryComparison(origin, name, supplied, { ...writer, installationSha256 });
+			} else {
+				assert(!initialRegistry, invalid);
+				comparison = initialRegistryComparison(original,
+					{ name, clusterUid, namespaceUid, installationId, version }, supplied, { ...writer, installationSha256 });
+			}
+		}
 		const assertCurrent = (initialRelayFile?: string) => {
 			try {
 				assert(env.PREVIEW_PRIVATE_SHA === privateCommit && isDeepStrictEqual(hostedWriter(env), writer), invalid);
@@ -299,6 +338,9 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 			assert(realpathSync(dirname(file)) === dirname(file), invalid);
 			writeFileSync(file, value, { flag: "wx", mode: 0o600 });
 		}
+		// The two business GETs use the same staged bytes, with no file
+		// reread or additional call to the control-source freshness guard.
+		if (comparison) return Object.freeze(Object.assign(assertCurrent, { initialRegistry: comparison }));
 		return assertCurrent;
 	} catch { throw new Error(invalid); }
 }
@@ -330,19 +372,188 @@ function readerPermission(target: Profile, kube: Kube) {
 	};
 }
 
-export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube, approved?: (path: string) => Buffer) {
+type Approved = (path: string) => Buffer;
+type VerifiedSource = { kube: Kube; value: PreviewConfigurationPackageV1; source: PreviewConfigurationSnapshot; initial?: ReturnType<typeof initialInstaller> };
+const verifiedSources = new WeakMap<Approved, VerifiedSource | null>();
+
+// In-memory originals from the protected installer, not package fields,
+// command arguments or values derived from the source being examined.
+type Acquisition = {
+	draft: PreviewConfigurationPackageV1; scope: P3Scope; directory: string;
+	descriptor: Buffer; configDigest: () => string;
+	session: { plan: Buffer; planSha256: string }; agent: { plan: Buffer; planSha256: string };
+};
+
+function initialInstaller(kube: Kube, binding: PreviewConfigurationBindingV1, input: Acquisition) {
+	const { scope, configDigest, directory } = input;
+	const window = reviewedP3Window(scope);
+	const value = parsePreviewConfigurationPackage(structuredClone(input.draft));
+	checkInitialPackage(value, scope);
+	assert(scope.action === "acquire" && !binding.namespaceUid && binding.installationId === value.installationId &&
+		binding.version !== value.version && !Object.hasOwn(value.files, initialEvidenceFile), invalid);
+	const hash = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+	const descriptor = parsePreviewInputDescriptor(json(input.descriptor), "p3")?.descriptor;
+	const digest = hash(input.descriptor);
+	const client = configDigest();
+	assert(descriptor && /^[a-f0-9]{64}$/u.test(client), invalid);
+	const { clusterUid } = initialProbeSource(value);
+	const plans = [input.session, input.agent].map(({ plan, planSha256 }, i) => {
+		assert(hash(plan) === planSha256, invalid);
+		const original = json(plan);
+		const request = original.request;
+		assert(Object.keys(original).length === 9 && original.predecessor === null && isDeepStrictEqual(original.resources, [null, null]) &&
+			typeof original.definitions === "string" && /^[a-f0-9]{64}$/u.test(original.definitions) &&
+			original.descriptorDigest === digest && original.kubeconfigDigest === client && original.clusterUid === clusterUid &&
+			uuid.test(original.nonce) && commit.test(request.executorSha) && isDeepStrictEqual(request, {
+				slot: "p3", executorSha: request.executorSha, sourceSha: p3Application, privateSha: binding.sourceSha,
+				namespaceUid: value.namespaceUid, installationId: binding.installationId, branch: "main",
+				prepareAttempt: "51381248649/1", configurationVersion: binding.version, ...(i ? { admission: "agent" } : {}),
+			}), invalid);
+		return original;
+	});
+	assert(plans[0].nonce !== plans[1].nonce && /^[a-f0-9]{64}$/u.test(plans[0].privateSource) &&
+		plans[0].privateSource === plans[1].privateSource, invalid);
+	const check = () => {
+		window.check();
+		assert(configDigest() === client, invalid);
+	};
+	// The plans fix the expected principal. Only the native answer on this
+	// client identifies the current installer. Never repeat an unanswered POST.
+	check();
+	const review = json(kube(["create", "--raw", "/apis/authentication.k8s.io/v1/selfsubjectreviews", "-f", "-"],
+		JSON.stringify({ apiVersion: "authentication.k8s.io/v1", kind: "SelfSubjectReview" })));
+	const { username, groups } = review.status?.userInfo ?? {};
+	assert(review.apiVersion === "authentication.k8s.io/v1" && review.kind === "SelfSubjectReview" &&
+		typeof username === "string" && username && username.length <= 256 && username === username.trim() &&
+		!/^(github:|system:serviceaccount:|system:anonymous$)/u.test(username) && hash(username) === descriptor.installerSha256 &&
+		Array.isArray(groups) && groups.length && groups.every(group => typeof group === "string" && group && group === group.trim()) &&
+		hash(JSON.stringify([...groups].sort())) === descriptor.installerGroupsSha256, invalid);
+	check();
+	return { check, value, scope, directory, verifySource(uid: string) {
+		check();
+		assert(hash(JSON.stringify([uid, binding])) === plans[0].privateSource, invalid);
+	} };
+}
+
+// The protected installer supplies only the selected node item. Render the
+// pinned application template, never a caller-supplied chart or manifest.
+async function nodeDocuments(name: string, namespace: string, content: Buffer) {
+	const { previewChartDocuments } = await import("./preview-chart.ts");
+	const work = mkdtempSync(join(tmpdir(), "preview-initial-chart-"));
+	try {
+		const chart = "deploy/ack/chart";
+		const archive = execFileSync("git", ["--no-replace-objects", "-C", join(import.meta.dirname, "../.."),
+			"-c", "core.commitGraph=false", "-c", "core.fsmonitor=false", "archive", p3Application, chart],
+			{ env: probeGitEnvironment, timeout: 30_000, stdio: "pipe", maxBuffer: 8 * 1024 * 1024 });
+		execFileSync("tar", ["-xf", "-", "-C", work], { input: archive, stdio: "pipe", timeout: 30_000 });
+		const node = { type: "kubernetes.io/dockerconfigjson", data: { ".dockerconfigjson": content.toString("base64") } };
+		const manifest = execFileSync("helm", ["template", "agent-infra", join(work, chart), "--namespace", namespace,
+			"--show-only", "templates/chart-secrets.yaml", "-f", "-"], {
+			input: JSON.stringify({ chartSecrets: { enabled: true, items: { [name]: node } } }),
+			env: { PATH: process.env.PATH, HOME: work }, timeout: 30_000, stdio: "pipe", encoding: "utf8",
+		});
+		const documents = previewChartDocuments(manifest, namespace);
+		assert(documents.length === 1 && isDeepStrictEqual(documents[0]?.data, node.data), invalid);
+		return documents;
+	} finally { rmSync(work, { recursive: true, force: true }); }
+}
+
+// This is the installer side of the existing supply operation. It has no CLI
+// trigger: an approved package or a valid review window does not prove that
+// admission and cache protection have taken effect for the item.
+async function provisionInitialNode(verified: VerifiedSource, input: unknown) {
+	const { kube, value: old, source } = verified;
+	const { check, scope, value, directory } = verified.initial!;
+	const { reviewId, executorSha } = scope;
+	check();
+	const { uid, resourceVersion } = source.metadata!;
+	assert(uid && resourceVersion && /^[1-9]\d{0,30}$/u.test(resourceVersion) && source.data && !Object.hasOwn(source.data, initialRegistryKey), invalid);
+	const { verifyInitialRegistryDraft } = await import("./preview-registry-bootstrap.ts");
+	const { pull } = initialProbeSource(value);
+	verifyInitialRegistryDraft(value, pull.probePullSecret);
+	const target = await packageRegistration(value);
+	const { spec, node, clusterUid } = target;
+	assert(node && node.name === pull.probePullSecret && spec.namespaceUid &&
+		json(bytes(old.files["environments/p3/lane.json"])).cluster.kubeSystemUid === clusterUid, invalid);
+	const [item] = registeredFiles({ [node.path]: spec.files[node.path]! }, input);
+	assert(item, invalid);
+	const documents = await nodeDocuments(node.name, spec.namespace, item.value);
+	const previousVersion = old.version;
+	const operation = initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion);
+	check();
+	assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === clusterUid, invalid);
+	check();
+	const space = json(kube(["get", "namespace", spec.namespace, "-o", "json"]));
+	const meta = space.metadata;
+	const key = "agent-infra.agora.io/";
+	const prefix = key + "p3-";
+	assert(space.apiVersion === "v1" && space.kind === "Namespace" && meta.name === spec.namespace && meta.uid === spec.namespaceUid &&
+		!meta.deletionTimestamp && meta.labels[key + "bootstrap-id"] === spec.installationId && meta.labels[key + "preview-status"] === "initializing" &&
+		meta.annotations[prefix + "created-attempt"] === "51381248649/1" && meta.annotations[prefix + "prepared-source"] === p3Application &&
+		meta.annotations[prefix + "created-branch-sha256"] === p3Branch && meta.annotations[prefix + "previous-uid"] === "" &&
+		!meta.annotations[prefix + "bootstrap-attempt"] && !meta.annotations[prefix + "destroy-uid"] && meta.finalizers.includes(prefix + "bootstrap"), invalid);
+	check();
+	// Each conditional update returns the only admissible revision for the next
+	// step. A conflict or missing answer leaves the original prefix in place.
+	let current = source;
+	const replace = (record: object) => {
+		check();
+		const data = { ...current.data, [initialRegistryKey]: Buffer.from(JSON.stringify(record)).toString("base64") };
+		const result = json(kube(["replace", "-f", "-", "-o", "json"], JSON.stringify({ ...current, data })));
+		const meta = result.metadata;
+		assert(result.apiVersion === "v1" && result.kind === "Secret" && result.type === "Opaque" &&
+			meta?.name === previewConfigurationSourceName && meta.namespace === control && meta.uid === uid && !meta.deletionTimestamp &&
+			meta.annotations?.[previewConfigurationMarker] === old.installationId && typeof meta.resourceVersion === "string" &&
+			/^[1-9]\d{0,30}$/u.test(meta.resourceVersion) && meta.resourceVersion !== current.metadata!.resourceVersion && isDeepStrictEqual(result.data, data), invalid);
+		current = result;
+		check();
+	};
+	createInitialRegistrySecret(directory, { name: node.name, operation, installationId: spec.installationId,
+		namespaceUid: spec.namespaceUid, clusterUid, version: spec.version }, documents, kube, () => replace({ operation }),
+		(receipt, supplied) => replace({ reviewId, executorSha, previousVersion, operation, receipt, supplied }));
+}
+
+export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube, approved?: Approved) {
 	try {
 		assert(commit.test(privateCommit), invalid);
+		const verified = approved && verifiedSources.get(approved);
+		assert(verified !== null, invalid);
+		if (verified) assert(slot.id === "p3" && verified.kube === kube && verified.value.sourceSha === privateCommit, invalid);
+		if (verified?.initial) {
+			verifiedSources.set(approved!, null);
+			return await provisionInitialNode(verified, input);
+		}
 		const target = await profile(slot, true, approved);
 		assert(target, invalid);
 		verifyCluster(target, kube);
-		validateFiles(target, input);
-		const expected = binding(target);
-		const grantReader = readerPermission(target, kube);
-		const before = source(target, kube, true);
+		const staged = validateFiles(target, input);
+		const encodedOrigin = verified?.source.data?.[initialRegistryKey];
+		const expected: ReturnType<typeof binding> & { initialRegistry?: object } = binding(target);
+		if (verified && (encodedOrigin !== undefined || verified.value.files[initialEvidenceFile]) && !verified.value.files[previewOrdinaryDiffPath] &&
+			!verified.value.files["environments/p3/operator/paseo-stdio-candidate.json"]) {
+			const { value, source } = verified;
+			const { uid, resourceVersion } = source.metadata!;
+			assert(encodedOrigin && uid && resourceVersion && /^[1-9]\d{0,30}$/u.test(resourceVersion) && value.files[initialEvidenceFile] && target.node, invalid);
+			const origin = initialRegistryOrigin(value, uid, encodedOrigin);
+			const supplied = staged.find(([file]) => file === target.node!.path)?.[1];
+			assert(supplied && suppliedInitialRegistry(origin.operation, origin.receipt, supplied) === origin.supplied, invalid);
+			expected.initialRegistry = { source: { uid, resourceVersion }, encoded: encodedOrigin };
+		}
+		// The initial transfer may only use the installed reader. A missing
+		// Role, binding or original source is not permission to recreate it.
+		const grantReader = readerPermission(target, expected.initialRegistry ? args => {
+			assert(args[0] === "get", invalid);
+			const response = kube(args);
+			assert(response, invalid);
+			return response;
+		} : kube);
+		const before = source(target, kube, !expected.initialRegistry);
 		if (before) {
 			const old = json(bytes(before.data["binding.json"]));
 			assert(old?.slot === target.spec.slot && old.namespace === target.spec.namespace && uuid.test(old.version), invalid);
+			if (expected.initialRegistry) assert(old.schemaVersion === 1 && old.clusterUid === target.clusterUid &&
+				old.installationId === target.spec.installationId && (!Object.hasOwn(old, "namespaceUid") ||
+					old.namespaceUid === target.spec.namespaceUid), invalid);
 			if (old.version === target.spec.version) {
 				assert(isDeepStrictEqual(old, expected) && isDeepStrictEqual(json(bytes(before.data["material.json"])), input), invalid);
 				grantReader();
@@ -357,13 +568,14 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(object));
 		const saved = source(target, kube);
 		assert((!before || saved.metadata.uid === before.metadata.uid) &&
+			(!expected.initialRegistry || saved.metadata.resourceVersion !== before.metadata.resourceVersion) &&
 			isDeepStrictEqual(json(bytes(saved.data["binding.json"])), expected) && isDeepStrictEqual(json(bytes(saved.data["material.json"])), input), invalid);
 		grantReader();
 	} catch { throw new Error(invalid); }
 }
 
-export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, privateCommit: string, historicalRevoke = false, kube?: Kube) {
-	assert(commit.test(privateCommit), invalid);
+export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, privateCommit: string, historicalRevoke = false, kube?: Kube, acquisition?: Acquisition) {
+	assert(commit.test(privateCommit) && (!acquisition || (slot === "p3" && !historicalRevoke)), invalid);
 	if (slot === "p3") {
 		const archivePath = join(realpathSync(laneRoot), previewConfigurationArchivePath);
 		const info = lstatSync(archivePath);
@@ -372,13 +584,20 @@ export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, priva
 		const archiveBytes = readFileSync(archivePath);
 		const archive = readConfigurationArchive(archiveBytes);
 		assert(archive.package.sourceSha === privateCommit, invalid);
-		verifyPreviewConfigurationSource(kube, archive.binding, historicalRevoke);
-		return (path: string) => {
+		const approved = (path: string) => {
 			assert(readFileSync(archivePath).equals(archiveBytes), invalid);
 			const encoded = archive.package.files[path];
 			assert(encoded, invalid);
 			return Buffer.from(encoded, "base64");
 		};
+		try {
+			const initial = acquisition && initialInstaller(kube, archive.binding, acquisition);
+			verifyPreviewConfigurationSource(kube, archive.binding, historicalRevoke, source => {
+				initial?.verifySource(source.metadata!.uid!);
+				verifiedSources.set(approved, { kube, source, value: archive.package, initial });
+			});
+		} catch { throw new Error(invalid); }
+		return approved;
 	}
 	const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", "-C", laneRoot, ...args], {
 		encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],

@@ -618,12 +618,15 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const beforeSubmission = initial && beforeWrite;
 	const markerWriter = beforeSubmission && initialSlotWriter(beforeSubmission);
 	const pullSecret = { namespace, release, name: lane.images.pullSecret };
-	let firstPull: string | undefined;
+	let firstPull: object | undefined;
 	const bootstrapPull = (documents: typeof staged.documents, phase: "pending" | "final") => {
 		if (!initial) return bootstrapPreviewRegistryPull(pullSecret, documents, kube);
 		beforeWrite();
-		const observed = bootstrapPreviewRegistryPull(pullSecret, documents, kube,
-			phase === "pending" ? { phase } : { phase, first: firstPull });
+		const { runId, attempt, installationSha256 } = initial.approval;
+		const observed = bootstrapPreviewRegistryPull(pullSecret, documents, kube, {
+			materials: assertMaterialsCurrent, runId, attempt, installationSha256,
+			...(phase === "pending" ? { phase } : { phase, first: firstPull }),
+		});
 		beforeWrite();
 		if (phase === "pending") firstPull = observed;
 	};
