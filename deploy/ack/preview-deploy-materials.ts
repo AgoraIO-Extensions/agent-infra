@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { databaseInitialization, previewDatabaseInitializationScript } from "./database-initialization.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput } from "./preview-render-values.ts";
-import { privateBytes } from "./private-input.ts";
+import { privateBytes, privateBytesSync } from "./private-input.ts";
 import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
 import { previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { previewConfigurationArchivePath, readConfigurationArchive, verifyPreviewConfigurationSource, type PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
@@ -213,6 +213,53 @@ export function matchesP3MaterialReadback(files: Descriptor["files"], contents: 
 		Object.hasOwn(readback, path) && readback[path] === createHash("sha256").update(value).digest("hex"));
 }
 
+// This is the original protected projection. Never parse issuer assertions
+// from the text credential, a Job, environment variables or Secret metadata.
+const trialReference = "material/relay-key";
+function trialBytes(materials: string) {
+	const file = join(materials, trialReference);
+	assert(realpathSync(file) === file && lstatSync(file).nlink === 1, invalid);
+	return privateBytesSync(file);
+}
+
+// Private, in-process facts only. The issuing principal and the authority
+// enforcing revocation at acceptance must refer to the same issuance. The
+// ephemeral Grant reference/version and a snapshot of this Secret cannot
+// supply either fact. Never persist or forward these records to a child.
+type TrialIssue = {
+	reference: typeof trialReference; configurationVersion: string; materialVersion: string;
+	clusterUid: string; namespaceUid: string; installationId: string;
+	modelId: string; modelOptionId: string; runtimeConfigVersion: string; reasoningLevel: string;
+	templateId: string; purpose: string; subject: string;
+	payer: string; keyVersion: string; keySha256: string; validFrom: number; expiresAt: number;
+};
+// The temporary identities only exist after the original issuance. The
+// receiver must bind that issuance to the actual intent at admission.
+type TrialTurn = Readonly<{
+	intentSha256: string; principalId: string; agentId: string; executionId: string;
+}>;
+type TrialMaterial = {
+	readKey(): string;
+	issued?: Readonly<TrialIssue>;
+	// Only the original receiver that enforces revocation at acceptance
+	// can own this handoff. A snapshot (even one just read) cannot.
+	receiver?: {
+		admit(turn: TrialTurn, deliver: (live: TrialIssue & TrialTurn & { revoked: boolean }) => void): void;
+	};
+};
+
+export function readInitialTrialMaterial(directory: string): TrialMaterial {
+	// The two-key source has the selected credential but no authoritative
+	// issuance / receiver. Do not even open it in the runner without both.
+	return {
+		readKey() {
+			const value = new TextDecoder("utf-8", { fatal: true }).decode(trialBytes(directory)).trim();
+			assert(/^[\x21-\x7e]{32,4096}$/u.test(value), invalid);
+			return value;
+		},
+	};
+}
+
 export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Kube) {
 	try {
 		const writer = hostedWriter(env);
@@ -230,11 +277,19 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 		const secret = source(target, kube);
 		assert(isDeepStrictEqual(json(bytes(secret.data["binding.json"])), binding(target)), invalid);
 		const staged = validateFiles(target, json(bytes(secret.data["material.json"])));
-		const assertCurrent = () => {
+		const assertCurrent = (initialRelayFile?: string) => {
 			try {
 				assert(env.PREVIEW_PRIVATE_SHA === privateCommit && isDeepStrictEqual(hostedWriter(env), writer), invalid);
 				const live = source(target, kube);
 				assert(live.metadata.uid === secret.metadata.uid && live.metadata.resourceVersion === secret.metadata.resourceVersion, invalid);
+				if (initialRelayFile !== undefined) {
+					const relay = staged.find(([path]) => path === trialReference);
+					assert(slot.id === "p3" && target.spec.namespaceUid && relay &&
+						initialRelayFile === join(target.materials, trialReference) &&
+						live.data["binding.json"] === secret.data["binding.json"] &&
+						live.data["material.json"] === secret.data["material.json"] &&
+						trialBytes(target.materials).equals(relay[1]), invalid);
+				}
 			} catch { throw new Error(invalid); }
 		};
 		assertCurrent();

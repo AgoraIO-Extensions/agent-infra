@@ -13,10 +13,13 @@ import {
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { readInitialTrialMaterial as projected } from "../../deploy/ack/preview-deploy-materials.ts";
 import {
-	submitInitialTurn as denied,
+	readInitialAccount as account,
+	initialResultHashes as hashes,
 	sendInitialResult as sendResult,
-	readInitialAccount as unavailable,
+	submitInitialTurn as submit,
 } from "../../deploy/ack/preview-initial-measurement.ts";
 import { p3Deadline } from "../../deploy/ack/preview-p3-sequence.ts";
 import {
@@ -42,6 +45,10 @@ const runner = process.argv[1]?.endsWith(
 );
 const outer = process.argv[1]?.endsWith("/template-model-preflight.mjs");
 let root;
+let ordinary;
+let host;
+let makeHost;
+const loopback = globalThis.fetch;
 let job;
 let fault;
 let accepted;
@@ -69,6 +76,12 @@ export function isolate(directory) {
 	Date.now = () => p3Deadline - 60000;
 	return registerHooks({
 		resolve(specifier, context, next) {
+			if (
+				ordinary &&
+				specifier === "./preview-deploy-materials.ts" &&
+				context.parentURL === ack + "preview-initial-measurement.ts"
+			)
+				return { shortCircuit: true, url: import.meta.url };
 			// Load the Driver publisher from source under Node's TS loader.
 			if (
 				pageCounts &&
@@ -87,14 +100,100 @@ export function isolate(directory) {
 	});
 }
 
-export function readInitialAccount(executionId, operation, attempt) {
-	const account = read(path(operation));
+// The real protected projection has no issuer reply. Simulate that
+// missing source here only, leaving the executor's comparisons in place.
+export function readInitialTrialMaterial(directory) {
+	const projection = projected(directory);
+	trace("material");
+	if (fault === "unavailable") return projection;
+	const { principal, agentId, executionId } = original.frozen;
+	const { clusterUid, namespaceUid, installationId } = job.validationContext;
+	const issued = {
+		reference: "material/relay-key",
+		configurationVersion: "44444444-4444-4444-8444-444444444444",
+		materialVersion: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+		clusterUid,
+		namespaceUid,
+		installationId,
+		templateId: job.templateId,
+		modelId: "test-model",
+		modelOptionId: "test:model",
+		runtimeConfigVersion: "v1",
+		reasoningLevel: "high",
+		purpose: "isolated-template-validation",
+		subject: "synthetic-trial",
+		payer: "synthetic-original",
+		keyVersion: "fixture-42",
+		keySha256: hash("synthetic-relay-credential-0123456789012345"),
+		// Cross the previous UTC date without extending the current window.
+		validFrom: Date.now() - 86_400_000,
+		expiresAt: Date.now() + (fault === "expired" ? 0 : 30000),
+	};
+	const bound = {
+		intentSha256: hash(
+			readFileSync(join(job.outputDirectory, "submit-intent.json")),
+		),
+		principalId: principal.id,
+		agentId,
+		executionId,
+	};
+	const current = { ...issued, ...bound, revoked: fault === "revoked" };
+	if (fault === "wrong-principal") current.principalId = randomUUID();
+	if (fault === "wrong-subject") current.subject = "other";
+	if (fault === "different-model") issued.modelId = "another";
+	if (fault === "payer") current.payer = "another";
+	if (fault === "wrong-key") {
+		issued.keySha256 = hash("different protected bytes");
+		current.keySha256 = issued.keySha256;
+	}
+	if (fault === "wrong-version") current.keyVersion = "fixture-43";
+	return {
+		issued,
+		readKey() {
+			trace("key");
+			return projection.readKey();
+		},
+		receiver:
+			fault === "no-receiver"
+				? undefined
+				: {
+						admit(turn, deliver) {
+							assert.deepEqual(turn, bound);
+							trace("current");
+							if (fault === "no-admission") {
+								queueMicrotask(() => {
+									assert.throws(() => deliver(current));
+									trace("late-refused");
+								});
+								return;
+							}
+							deliver(current);
+							if (job.templateId === "codex") {
+								// A second delivery while the original Host POST is
+								// in flight must not open the key or send again.
+								assert.throws(() => deliver(current));
+								trace("duplicate-refused");
+							}
+						},
+					},
+	};
+}
+
+export function readInitialAccount(turn, index, raw) {
+	const { executionId } = turn;
+	const { attemptSha256: attempt, operationSha256: operation } =
+		turn.operations[index];
 	trace("account", { executionId, attempt, operation });
-	const scene = read(path("scene"));
-	if (scene.fault === "no-account" || scene.fault === "v4-no-account")
-		return unavailable(executionId, operation, attempt);
-	if (scene.fault === "rotate" && existsSync(runFile("pi"))) rotateOriginals();
-	return account;
+	const result = account(turn, index, raw);
+	if (read(path("scene")).fault === "rotate" && existsSync(runFile("pi")))
+		rotateOriginals();
+	return result;
+}
+
+export function initialResultHashes(...args) {
+	const results = hashes(...args);
+	if (["no-account", "v4-no-account"].includes(fault)) results.shift();
+	return results;
 }
 
 export function submitInitialTurn(
@@ -103,6 +202,7 @@ export function submitInitialTurn(
 	intentSha256,
 	modelConfig,
 	request,
+	context,
 ) {
 	const intent = readFileSync(join(job.outputDirectory, "submit-intent.json"));
 	assert.equal(hash(intent), intentSha256);
@@ -111,8 +211,15 @@ export function submitInitialTurn(
 	assert.equal(original.frozen.executionId, executionId);
 	assert.equal(executionId, "template-validation-" + measurement.measureId);
 	trace("intent", { executionId, intentSha256 });
-	if (fault === "denied")
-		return denied(measurement, grantFile, intentSha256, modelConfig, request);
+	if (fault === "denied" || ordinary)
+		return submit(
+			measurement,
+			grantFile,
+			intentSha256,
+			modelConfig,
+			request,
+			context,
+		);
 	const key = read(path("Pod")).spec.containers[0].env.find(
 		(item) => item.name === "AGENT_INFRA_RUNTIME_GRANT_PUBLIC_KEY",
 	);
@@ -154,23 +261,6 @@ export function submitInitialTurn(
 			attemptSha256,
 			usage: usage ?? "unreported",
 		});
-		write(path(operationSha256), {
-			executionId,
-			intentSha256,
-			hostSessionRefSha256: hash(accepted.hostSessionRef),
-			operationSha256,
-			attemptSha256: fault === "attempt" ? hash("different") : attemptSha256,
-			usage:
-				fault === "billing-usage"
-					? { outputTokens: 4 }
-					: (usage ?? "unreported"),
-			authorized: fault !== "revoked",
-			payerConfirmed: fault !== "payer",
-			modelAccepted: fault !== "model",
-			settled:
-				fault !== "unsettled" &&
-				!(fault === "v4-second-unsettled" && index === 1),
-		});
 		return {
 			kind: "model",
 			operationRef,
@@ -178,7 +268,9 @@ export function submitInitialTurn(
 			phase: "completed",
 			usage,
 			model: {
-				modelId: job.modelId,
+				modelId:
+					({ opencode: "anthropic_", pi: "configured_" }[job.templateId] ??
+						"") + job.modelId,
 				modelOptionId: job.modelOptionId,
 				configVersion: job.runtimeConfigVersion,
 				reasoningLevel: job.reasoningLevel,
@@ -262,11 +354,25 @@ async function publish(executionId, reply, terminal) {
 
 async function endpoint(url, options) {
 	const target = new URL(url);
+	if (ordinary && target.protocol === "https:")
+		return host.upstreamRequest(target, options);
+	if (
+		ordinary &&
+		target.hostname === "127.0.0.1" &&
+		target.port &&
+		target.port !== "35009" &&
+		target.pathname === "/v1/messages"
+	)
+		return loopback(target, options);
 	assert.equal(target.origin, "http://127.0.0.1:35009");
 	if (target.pathname === "/healthz")
 		return new Response(null, {
 			headers: { date: new Date(Date.now()).toUTCString() },
 		});
+	if (ordinary) {
+		host ??= await makeHost(job, read(path("Pod")), trace, fault);
+		return host.request(target, options);
+	}
 	assert.equal(target.pathname, "/internal/runtime/v4/events/read");
 	const request = JSON.parse(options.body);
 	const verified = verify(request.grant);
@@ -337,31 +443,36 @@ const kinds = {
 function readTurn(args) {
 	const { agentId, conversationId, sessionGeneration, executionId, turnId } =
 		original.frozen;
-	const ref = randomUUID();
-	const binding = { ref, agentId, conversationId, sessionGeneration };
-	const turn = {
-		executionId,
-		turnId,
-		configVersion: job.runtimeConfigVersion,
-		status: "completed",
-		operationFacts: journal,
-	};
-	const state = {
-		binding,
-		nativeId: job.transport ? "paseo:" + ref : randomUUID(),
-		turns: [turn],
-	};
-	const index = { sessions: [binding] };
-	if (fault === "v4-duplicate-session") index.sessions.push(binding);
-	if (fault === "v4-duplicate-turn") state.turns.push(turn);
-	if (fault === "v4-wrong-turn" || fault === "v4-native-wrong-turn")
-		turn.turnId = randomUUID();
-	if (fault === "v4-cancelled") turn.status = "cancelled";
-	if (fault === "v4-missing-facts") delete turn.operationFacts;
 	const directory = join(job.outputDirectory, "driver");
-	mkdirSync(join(directory, ref), { recursive: true, mode: 0o700 });
-	write(join(directory, "index.json"), index);
-	write(join(directory, ref, "state.json"), state);
+	if (ordinary)
+		assert(job.transport && existsSync(join(directory, "index.json")));
+	else {
+		const ref = randomUUID();
+		const binding = { ref, agentId, conversationId, sessionGeneration };
+		const turn = {
+			executionId,
+			turnId,
+			configVersion: job.runtimeConfigVersion,
+			status: "completed",
+			operationFacts: journal,
+		};
+		const state = {
+			binding,
+			nativeId: job.transport ? "paseo:" + ref : randomUUID(),
+			turns: [turn],
+		};
+		const index = { sessions: [binding] };
+		if (fault === "v4-duplicate-session") index.sessions.push(binding);
+		if (fault === "v4-duplicate-turn") state.turns.push(turn);
+		if (fault === "v4-wrong-turn" || fault === "v4-native-wrong-turn")
+			turn.turnId = randomUUID();
+		if (fault === "v4-cancelled") turn.status = "cancelled";
+		if (fault === "v4-missing-facts") delete turn.operationFacts;
+
+		mkdirSync(join(directory, ref), { recursive: true, mode: 0o700 });
+		write(join(directory, "index.json"), index);
+		write(join(directory, ref, "state.json"), state);
+	}
 	const [script, ...parameters] = args.slice(args.indexOf("-e") + 1);
 	const base = "/var/lib/agent-runtime";
 	let source = script;
@@ -506,7 +617,8 @@ function kubectl(cmd, args, { input } = {}) {
 		);
 		assert(args.includes("model-facts"));
 	}
-	const entries = pageCounts ? readTurn(args) : JSON.stringify(modelPhases());
+	const entries =
+		pageCounts || ordinary ? readTurn(args) : JSON.stringify(modelPhases());
 	trace("journal", {
 		executionId: original.frozen.executionId,
 		count: JSON.parse(entries).length,
@@ -553,6 +665,10 @@ export async function sendInitialResult(value) {
 		}
 		if (fault === "inner-duplicate") process.send(value);
 		if (fault === "wrong-session") value.hostSessionRefSha256 = hash("other");
+		if (fault === "attempt")
+			value.operations[0].attemptSha256 = hash("different");
+		if (fault === "billing-usage")
+			value.operations[0].usage = { outputTokens: 4 };
 		if (fault === "swap-attempts") {
 			const [a, b] = value.operations;
 			[a.attemptSha256, b.attemptSha256] = [b.attemptSha256, a.attemptSha256];
@@ -591,19 +707,27 @@ if (outer || runner) {
 	job = read(process.argv[2]);
 	isolate(dirname(dirname(job.grantPrivateKeyFile)));
 	const scene = read(path("scene"));
+	ordinary = scene.ordinary;
 	fault = scene.id === job.templateId ? scene.fault : undefined;
 	pageCounts = scene.pages?.[job.templateId];
 	trace(
 		runner ? "inner" : "outer",
-		pageCounts ? { transport: job.transport } : {},
+		pageCounts || ordinary ? { transport: job.transport } : {},
 	);
 	if (runner && fault === "order") process.send({ operations: [] });
+	if (ordinary && runner)
+		({ ordinaryHost: makeHost } = await import("./p3-ordinary-host.mjs"));
 	globalThis.fetch = endpoint;
 	child.execFileSync = kubectl;
 	const spawn = child.spawn;
 	child.spawn = (cmd, args, options) => {
 		if (cmd === process.execPath) {
-			assert(args[1].endsWith("/template-model-preflight-runner.mts"));
+			if (ordinary && runner)
+				assert.equal(
+					args[0],
+					fileURLToPath(new URL("./p3-ordinary-peer.mjs", import.meta.url)),
+				);
+			else assert(args[1].endsWith("/template-model-preflight-runner.mts"));
 			return spawn(cmd, args, options);
 		}
 		assert.equal(cmd, "kubectl");

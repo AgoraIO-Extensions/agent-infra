@@ -191,6 +191,9 @@ if (role === "--preview-diagnostics") {
 			modelId: job.modelId,
 			validatedAt: now,
 		};
+		const observedModel =
+			({ opencode: "anthropic_", pi: "configured_" }[templateId] ?? "") +
+			job.modelId;
 		const raw = {
 			...tuple,
 			scope: job.scope,
@@ -201,6 +204,7 @@ if (role === "--preview-diagnostics") {
 			replyMatched: true,
 			replySha256: hash(change === "reply" ? "other" : "READY"),
 			modelFactSource: "protected-driver-journal",
+			nativeTelemetryModelIds: [observedModel],
 			modelOperationCount: 1,
 			modelOperationRefs: [hash("fixture-operation")],
 			submittedAt: now,
@@ -219,7 +223,7 @@ if (role === "--preview-diagnostics") {
 			);
 			const model = {
 				modelOptionId: job.modelOptionId,
-				modelId: job.modelId,
+				modelId: observedModel,
 				configVersion: job.runtimeConfigVersion,
 				reasoningLevel: job.reasoningLevel,
 			};

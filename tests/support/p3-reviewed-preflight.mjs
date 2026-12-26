@@ -224,6 +224,20 @@ async function sealedNetwork(t, root, app, fault) {
 		{ ...previous, version: options.configurationVersion },
 		f.namespaceUid,
 	);
+	if (fault?.ordinary?.sdk) {
+		for (const role of ["worker", "api"]) {
+			const file = ".secrets/p3/config/" + role + "/configuration.mjs";
+			const original = Buffer.from(value.files[file], "base64").toString(
+				"utf8",
+			);
+			value.files[file] = b64(
+				original.replaceAll(
+					/("templateId":"(?:opencode|pi)",)("imageRepository":)/g,
+					'$1"transport":"paseo-sdk-pod",$2',
+				),
+			);
+		}
+	}
 	const chart = join(app, "deploy/ack/chart");
 	const draft = join(root, ".local/state/agent-infra/private/inbox/draft.json");
 	put(draft, JSON.stringify(value));

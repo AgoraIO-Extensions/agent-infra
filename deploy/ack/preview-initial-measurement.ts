@@ -4,7 +4,8 @@ import { createHash, createPublicKey, type KeyObject, randomUUID } from "node:cr
 import { closeSync, constants, fstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4 } from "../../packages/contracts/src/runtime/index.ts";
+import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4, RuntimeSubmitTurnTransportV4 } from "../../packages/contracts/src/runtime/index.ts";
+import type { P3Scope } from "./preview-p3-scope.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { preflightDiagnosticMaxLength, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -51,14 +52,81 @@ function appendObservation(measurement: InitialMeasurement, grantFile: string, d
 	}
 }
 
-// An eval grant cannot authorize Key delivery or establish the payer.
-// There is no approved p3 model issuer. Never use the mounted key here.
-export function submitInitialTurn(measurement: InitialMeasurement, grantFile: string, intentSha256: string, modelConfig: string,
-	request: RuntimeSubmitTurnRequestV4): never {
+type InitialSubmission = {
+	job: { templateId: string; modelId: string; runtimeConfigVersion: string;
+		validationContext: { clusterUid: string; namespaceUid: string; installationId: string } };
+	window: { check(): void; reviewed?: P3Scope };
+	claims: { grantId: string; requestDigest: string; issuedAt: number; expiresAt: number };
+	send(body: RuntimeSubmitTurnTransportV4): Promise<unknown>;
+};
+
+// The signed request binds the temporary application to its Agent. It
+// cannot nominate a payer, issue a credential or lift a revocation.
+export async function submitInitialTurn(measurement: InitialMeasurement, grantFile: string, intentSha256: string, modelConfig: string,
+	request: RuntimeSubmitTurnRequestV4, { job, window, claims, send }: InitialSubmission) {
 	assert(request.executionId === initialExecutionId(measurement), drift);
-	appendObservation(measurement, grantFile, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" + intentSha256 +
-		" modelConfigSha256=" + hash(modelConfig));
-	throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+	let response: Promise<unknown> | undefined;
+	try {
+		const { reviewed } = window;
+		const evidence = process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
+		assert(reviewed?.action === "model" && evidence?.endsWith("/.secrets/p3/evidence.json"));
+		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
+		const { validateRuntimePrivateRelayKeyFieldV1 } = await import("../../packages/contracts/src/runtime/index.ts");
+		const { schemaVersion, grant: _grant, input: _input, selection, ...frozen } = request;
+		const { principal, executionSource, channelId, agentId, keyBinding, executionId } = frozen;
+		assert(schemaVersion === 4 && executionSource === "eval" && channelId === "isolated-template-validation" &&
+			principal.kind === "application" && keyBinding.purpose === "agent-default" && keyBinding.subjectId === agentId);
+		window.check();
+		const { readKey, issued, receiver } = readInitialTrialMaterial(dirname(evidence));
+		assert(issued && receiver && typeof issued.subject === "string" && issued.subject.trim() &&
+			typeof issued.payer === "string" && issued.payer.trim() &&
+			typeof issued.keyVersion === "string" && issued.keyVersion.trim());
+		const { clusterUid, namespaceUid, installationId } = job.validationContext;
+		const { templateId, modelId, runtimeConfigVersion } = job;
+		const { modelOptionId, reasoningLevel } = selection;
+		const { validFrom, expiresAt, keyVersion, subject, payer, keySha256 } = issued;
+		assert(Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) &&
+			isDeepStrictEqual(issued, {
+				reference: "material/relay-key", configurationVersion: reviewed.configurationVersion,
+				materialVersion: reviewed.materialVersion, clusterUid, namespaceUid, installationId,
+				templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel,
+				purpose: channelId, subject, payer, keyVersion, keySha256, validFrom, expiresAt,
+			}));
+		const { grantId, requestDigest } = claims;
+		// A receiver may only admit this submission synchronously, once.
+		// Only the original transport can provide the Host response.
+		const turn = Object.freeze({ intentSha256, principalId: principal.id, agentId, executionId });
+		const expected = { ...issued, ...turn, revoked: false };
+		let open = true;
+		try {
+			receiver.admit(turn, live => {
+				assert(open);
+				open = false;
+				const admitted = Date.now();
+				assert(isDeepStrictEqual(live, expected) && validFrom <= admitted && admitted < expiresAt);
+				const relayKey = readKey();
+				assert(hash(relayKey) === keySha256);
+				const privateKeyField = validateRuntimePrivateRelayKeyFieldV1({
+					schemaVersion: 1, context: { ...frozen, grantId, requestDigest }, keyDelivery: { relayKey },
+				}, { request, grantId, requestDigest });
+				window.check();
+				const now = Date.now();
+				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
+				response = send({ businessRequest: request, privateKeyField });
+			});
+		} finally { open = false; }
+		assert(response);
+	} catch {
+		// If delivery started, preserve the original answer or uncertainty.
+		// A later receiver failure must never be interpreted as not sent.
+		if (response) return response;
+		appendObservation(measurement, grantFile, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" + intentSha256 +
+			" modelConfigSha256=" + hash(modelConfig));
+		throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+	}
+	// No retry. Once handed off, a missing answer is not an authority
+	// rejection. Keep the original intent for reconciliation and cleanup.
+	return response;
 }
 
 export function noteInitialProjection(measurement: InitialMeasurement, grantFile: string,
@@ -68,26 +136,56 @@ export function noteInitialProjection(measurement: InitialMeasurement, grantFile
 
 type ModelFact = Extract<RuntimeOperationFactV2, { kind: "model" }>;
 type Operation = { operationSha256: string; attemptSha256: string; usage: NonNullable<ModelFact["usage"]> | "unreported" };
-type Account = Operation & {
-	executionId: string; intentSha256: string; hostSessionRefSha256: string;
-	authorized: boolean; payerConfirmed: boolean; modelAccepted: boolean; settled: boolean;
-};
+type ResultBinding = { executionId: string; intentSha256: string; hostSessionRefSha256: string };
 
-// This lookup belongs to the original model authority, not the runner.
-// The fixed deployment exposes no such read. Never accept an account from
-// IPC, a log, or any of the files supplied with the job.
-export function readInitialAccount(_executionId: string, _operationSha256: string, _attemptSha256: string): Account {
-	throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+// Commit the actual completed facts in the private raw receipt before
+// projection. The public candidate and the App's receipt stay unchanged.
+function resultHash(binding: ResultBinding, phase: ModelFact["phase"], op: Operation) {
+	return hash(JSON.stringify([binding.executionId, binding.intentSha256, binding.hostSessionRefSha256,
+		op.operationSha256, op.attemptSha256, phase, op.usage]));
+}
+
+export function initialResultHashes(executionId: string, intentSha256: string, session: string, facts: ModelFact[]) {
+	const binding = { executionId, intentSha256, hostSessionRefSha256: hash(session) };
+	return facts.map(fact => resultHash(binding, fact.phase, {
+		operationSha256: hash(fact.operationRef), attemptSha256: hash(fact.attemptRef), usage: fact.usage ?? "unreported",
+	}));
+}
+
+// Only after the original Host response, both child returns and cleanup
+// have been correlated. The completed model result proves acceptance for
+// this operation. Neither it nor its usage reports a monetary settlement.
+export function readInitialAccount(turn: ResultBinding & { operations: Operation[] }, index: number,
+	raw: { executionId: string; hostSessionRefSha256: string; modelOperationRefs: string[]; initialResultHashes: string[] }) {
+	const operation = turn.operations[index];
+	assert(operation && raw.executionId === turn.executionId && raw.hostSessionRefSha256 === turn.hostSessionRefSha256 &&
+		raw.modelOperationRefs[index] === operation.operationSha256 && Array.isArray(raw.initialResultHashes) &&
+		raw.initialResultHashes.length === turn.operations.length &&
+		raw.initialResultHashes[index] === resultHash(turn, "completed", operation), drift);
+	return { ...operation, result: "completed", fee: "pending" };
 }
 
 type OriginalTurn = { frozen: Record<string, unknown>; authorizationRecordId: string; submittedAt: number };
+
+// At the pinned App, OpenCode Native and Paseo use the same provider
+// namespace. Pi Paseo reuses the Native profile. Both drivers project the
+// native ID into a V2 metadata ID, preserving literal underscores. Never
+// recover a configured (or a provider-returned) name from that projection.
+export function initialTelemetryModelId({ templateId, modelId }: { templateId: string; modelId: string }) {
+	const native = templateId === "opencode" ? "anthropic/" + modelId :
+		templateId === "pi" ? "configured/" + modelId : modelId;
+	const observed = native.replace(/[^A-Za-z0-9._:-]/g, "_");
+	assert(["codex", "claude", "opencode", "pi"].includes(templateId) &&
+		/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(modelId) && observed.length <= 128, drift);
+	return observed;
+}
 
 // Start at the live Turn response. A checkpoint is never an input to the
 // event reader. Preserve each observation before a later page or cleanup
 // can fail, without persisting the session, model name or response text.
 export function observeInitialTurn(job: {
 	initialMeasurement: InitialMeasurement; grantPrivateKeyFile: string; outputDirectory: string;
-	modelId: string; modelOptionId: string; runtimeConfigVersion: string; reasoningLevel?: string;
+	templateId: string; modelId: string; modelOptionId: string; runtimeConfigVersion: string; reasoningLevel?: string;
 }, intentSha256: string, modelConfig: string, original: OriginalTurn, accepted: RuntimeOperationResponseV4) {
 	const failure = "TEMPLATE_PREFLIGHT_BINDING_INVALID";
 	const executionId = initialExecutionId(job.initialMeasurement);
@@ -110,7 +208,7 @@ export function observeInitialTurn(job: {
 		const { operationRef, attemptRef, phase, model, usage } = fact;
 		const prior = operations.get(operationRef);
 		assert(model.configVersion === job.runtimeConfigVersion && model.modelOptionId === job.modelOptionId &&
-			model.modelId === job.modelId && model.reasoningLevel === job.reasoningLevel, failure);
+			model.modelId === initialTelemetryModelId(job) && model.reasoningLevel === job.reasoningLevel, failure);
 		assert(!prior || (prior.attempt === attemptRef && (prior.phase === "intent" && phase !== "intent" ||
 			prior.phase === "started" && phase !== "intent" && phase !== "started")), failure);
 		operations.set(operationRef, { attempt: attemptRef, phase });
