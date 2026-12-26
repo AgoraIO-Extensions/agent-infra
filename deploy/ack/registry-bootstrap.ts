@@ -123,6 +123,9 @@ export function readInitialPreviewRegistrySecret(
 	kube: Kubectl,
 ) {
 	const secret = renderedInitialRegistrySecret({ namespace, release, name }, documents);
+	// Kubernetes defaults an omitted Secret.immutable to false.
+	const { immutable = false } = secret;
+	assert(typeof immutable === "boolean", invalid);
 	const key = ".dockerconfigjson";
 	const content = secret.data[key];
 	const { labels, annotations } = secret.metadata;
@@ -136,6 +139,7 @@ export function readInitialPreviewRegistrySecret(
 	const empty = (items: unknown) => items === undefined || Array.isArray(items) && items.length === 0;
 	const expected = { ...annotations, [releaseName]: release, [releaseNamespace]: namespace };
 	assert(live?.apiVersion === "v1" && live.kind === "Secret" && live.type === type &&
+		(live.immutable === undefined ? false : live.immutable) === immutable &&
 		meta?.name === name && meta.namespace === namespace && typeof meta.uid === "string" &&
 		/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(meta.uid) &&
 		typeof meta.resourceVersion === "string" && /^\S+$/u.test(meta.resourceVersion) &&
@@ -144,7 +148,7 @@ export function readInitialPreviewRegistrySecret(
 		Object.entries(labels).every(([k, v]) => meta.labels?.[k] === v) &&
 		Object.entries(expected).every(([k, v]) => meta.annotations?.[k] === v) &&
 		!Object.hasOwn(live, "stringData") && isDeepStrictEqual(live.data, { [key]: content }), "REGISTRY_BOOTSTRAP_READBACK_INVALID");
-	return createHash("sha256").update(JSON.stringify([namespace, release, name, meta.uid, meta.resourceVersion, content])).digest("hex");
+	return createHash("sha256").update(JSON.stringify([namespace, release, name, meta.uid, meta.resourceVersion, content, immutable])).digest("hex");
 }
 
 export function bootstrapPreviewRegistrySecret(
