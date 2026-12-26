@@ -17,7 +17,11 @@ import {
 	previewConfigurationArchivePath,
 	previewConfigurationPackageBinding,
 } from "../deploy/ack/preview-configuration-package.ts";
-import { initialProbeSource } from "../deploy/ack/preview-initial-evidence.ts";
+import {
+	initialEvidenceFile,
+	initialInputsSha256,
+	initialProbeSource,
+} from "../deploy/ack/preview-initial-evidence.ts";
 import { assertP3InstallInputs } from "../deploy/ack/preview-p3-sequence.ts";
 import {
 	bootstrapPreviewRegistryPull,
@@ -682,27 +686,77 @@ function probeDraft(t) {
 		"sample/group/project/agent-runtime-fixture",
 	];
 	const draft = { lane, spec, items: manifest.items };
-	const verify = ({ lane, spec, items }) => {
-		const value = parsePreviewConfigurationPackage(
-			packageFor({ items }, spec, lane),
-		);
+	const pack = ({ lane, spec, items }) =>
+		parsePreviewConfigurationPackage(packageFor({ items }, spec, lane));
+	const verify = (input) => {
+		const value = pack(input);
 		assertP3InstallInputs(value);
 		const { pull } = initialProbeSource(value);
-		assert.equal(pull.probePullSecret, lane.images.pullSecret);
+		assert.equal(pull.probePullSecret, input.lane.images.pullSecret);
 		return verifyInitialRegistryDraft(value, pull.probePullSecret);
 	};
-	return { name, draft, verify, select };
+	return { name, draft, pack, verify, select };
 }
 
-test("p3 probe draft checks the node declaration without either payload or the later application mapping", async (t) => {
-	const { name, draft, verify, select } = probeDraft(t);
+test("p3 render requires both declarations and file registrations before fixing the input digest", async (t) => {
+	const { name, draft, pack, verify, select } = probeDraft(t);
+	const complete = initialInputsSha256(pack(draft));
 	const mapping = { items: { [name]: draft.items[name] } };
 	const { spec } = structuredClone(draft);
 	delete spec.files["material/app.json"];
-	assert.equal(verify({ ...draft, ...mapping, spec }), undefined);
+	for (const missing of [mapping, { spec }, { ...mapping, spec }]) {
+		const incomplete = { ...draft, ...missing };
+		const value = pack(incomplete);
+		assert.equal(initialProbeSource(value).pull.probePullSecret, name);
+		assert.throws(() => verify(incomplete), invalidSelection);
+		assert.notEqual(initialInputsSha256(value), complete);
+	}
 	await assert.rejects(select({ mapping, materials: spec }), invalidSelection);
+});
+
+test("p3 render fixes both mappings without payloads and excludes only the added evidence", async (t) => {
+	const { draft, pack, verify, select } = probeDraft(t);
+	draft.items.application.type = "Opaque";
 	assert.equal(verify(draft), undefined);
+	const value = pack(draft);
+	for (const path of Object.keys(draft.spec.files))
+		assert.ok(!Object.hasOwn(value.files, `.secrets/p3/${path}`));
+	const digest = initialInputsSha256(value);
+	value.files[initialEvidenceFile] = Buffer.from(
+		"digest comparison only",
+	).toString("base64");
+	assert.equal(initialInputsSha256(value), digest);
+	const changed = structuredClone(draft);
+	changed.items.application.keys["app.json"] = "material/other.json";
+	delete changed.spec.files["material/app.json"];
+	changed.spec.files["material/other.json"] = "json";
+	assert.equal(verify(changed), undefined);
+	assert.notEqual(initialInputsSha256(pack(changed)), digest);
 	assert.equal(await select(), undefined);
+});
+
+test("p3 render rejects an unusable application mapping even when the selected node is valid", (t) => {
+	const { draft, verify } = probeDraft(t);
+	const app = draft.lane.standardTemplateRegistry.credentialsSecretRef;
+	const file = draft.items[app.name].keys[app.key];
+	for (const change of [
+		({ lane }) => {
+			lane.standardTemplateRegistry.credentialsSecretRef.key = "other.json";
+		},
+		({ items }) => {
+			items[app.name].type = "kubernetes.io/tls";
+		},
+		({ items }) => {
+			items.extra = { keys: { duplicate: file } };
+		},
+		({ spec }) => {
+			spec.files[file] = "pem";
+		},
+	]) {
+		const copy = structuredClone(draft);
+		change(copy);
+		assert.throws(() => verify(copy), invalidSelection);
+	}
 });
 
 test("p3 probe draft rejects an ambiguous or absent node even when the probe name matches the lane", (t) => {

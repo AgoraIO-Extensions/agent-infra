@@ -76,9 +76,20 @@ function initialNodeMapping(pkg: PreviewConfigurationPackageV1, selected: string
 	return { name, key, file, app, items, unique, release: lane.release };
 }
 
+// The probe selects just the node, but render binds both declarations and
+// their file registrations. Only network evidence can be added later.
+function initialRegistryMappings(pkg: PreviewConfigurationPackageV1, selected: string) {
+	const { name, key, file, app, items, unique, release } = initialNodeMapping(pkg, selected);
+	const application = items[app.name];
+	const appFile = application?.keys[app.key];
+	assert(application && typeof app.key === "string" && /^[a-zA-Z0-9_.-]+$/u.test(app.key) &&
+		(application.type === undefined || application.type === "Opaque") && unique(appFile) && file !== appFile);
+	return { name, key, file, app, appFile, release };
+}
+
 export function verifyInitialRegistryDraft(pkg: PreviewConfigurationPackageV1, selected: string) {
 	try {
-		initialNodeMapping(pkg, selected);
+		initialRegistryMappings(pkg, selected);
 	} catch {
 		throw new Error("PREVIEW_INITIAL_REGISTRY_INVALID");
 	}
@@ -106,17 +117,13 @@ export async function verifyInitialRegistrySelection(
 		await sealed(environment, "lane.json");
 		await sealed(environment, "deploy-materials.json");
 		await sealed(secrets, "secrets.json");
-		const { name, key, file, app, items, unique, release } = initialNodeMapping(pkg, initial.name);
+		const { name, key, file, app, appFile, release } = initialRegistryMappings(pkg, initial.name);
 		// bindInstallation rewrites the marker with indentation. The sealed
 		// version already has to contain this UID, with no added fields.
 		const marker = "material/installation.json";
 		const stored = await readPreviewInput(join(root, secrets), marker);
 		const original = Buffer.from(pkg.files[secrets + "/" + marker]!, "base64");
 		assert(isDeepStrictEqual(parseAcceptanceInputJson(stored.toString("utf8")), parseAcceptanceInputJson(original.toString("utf8"))));
-		const application = items[app.name];
-		const other = application.keys[app.key];
-		assert(typeof app.key === "string" && /^[a-zA-Z0-9_.-]+$/u.test(app.key) &&
-			(application.type === undefined || application.type === "Opaque") && unique(other) && file !== other);
 		const pull = renderedInitialRegistrySecret({ name, namespace: binding.namespace, release }, documents);
 		checkNodeReferences(documents, name);
 		checkInitialPullConsumers(documents, binding.namespace, name);
@@ -126,7 +133,7 @@ export async function verifyInitialRegistrySelection(
 			(match.metadata.namespace === undefined || match.metadata.namespace === binding.namespace) && !Object.hasOwn(match, "stringData"));
 		const projected = async (path: string) => (await readPreviewInput(join(root, secrets), path)).toString("base64");
 		const value = await projected(file);
-		const separate = await projected(other);
+		const separate = await projected(appFile);
 		assert(value && separate && value !== separate && pull.data[key] === value && match.data?.[app.key] === separate);
 	} catch {
 		throw new Error("PREVIEW_INITIAL_REGISTRY_INVALID");
