@@ -4445,7 +4445,6 @@ async function currentSource(t, { stage = "ordinary", delay = 25000 } = {}) {
 	const publicRead = childProcess.execFileSync;
 	const environment = process.env;
 	const config = join(f.sources.home, "synthetic-config");
-	process.env = { ...environment, AGENT_INFRA_KUBECONFIG: config };
 	const releases = [
 		{
 			name: "agent-infra",
@@ -4502,6 +4501,10 @@ async function currentSource(t, { stage = "ordinary", delay = 25000 } = {}) {
 		syncBuiltinESMExports();
 		assert.equal(state.posts.length, 1);
 	});
+	// Both concurrent calls share one local installer until the subtest ends.
+	const installerEnv = { ...environment, AGENT_INFRA_KUBECONFIG: config };
+	delete installerEnv.GITHUB_ACTIONS;
+	process.env = installerEnv;
 	const expected = {
 		version: before.version,
 		resourceVersion: sourceIdentity.resourceVersion,
@@ -4625,6 +4628,29 @@ test("installer current decision: confirmed Apply, selection and the same live d
 		assert.deepEqual(f.io.puts, []);
 		assert.deepEqual(f.journal(), []);
 	};
+	const environment = process.env;
+	const argv = process.argv;
+	const restored = () => {
+		assert(process.env === environment);
+		assert(process.argv === argv);
+	};
+	t.beforeEach(restored);
+	t.after(restored);
+	await t.test(
+		"the installer CLI refuses Actions before any lookup",
+		async (t) => {
+			const f = await currentSource(t);
+			assert(process.env !== environment);
+			process.env.GITHUB_ACTIONS = "true";
+			const requests = f.state.requests.length;
+			await assert.rejects(f.provision(), { code: "ERR_ASSERTION" });
+			assert.equal(f.state.requests.length, requests);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.reviewed.reads, []);
+			assert.deepEqual(f.io.reads, []);
+			noWrite(f);
+		},
+	);
 	await t.test(
 		"ordinary after main advances, acknowledged once and read back on reentry",
 		async (t) => {
