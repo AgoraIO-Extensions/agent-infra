@@ -3654,6 +3654,188 @@ test("remaining install: only deletion of the actual new scope can signal withdr
 	f.untouched();
 });
 
+test("p3 closeout receipt: the original number can finish landing during read-only reconciliation", async (t) => {
+	const f = nativeCaller(t);
+	await f.reserve();
+	await f.submit();
+	f.finish("success");
+	const marker = join(f.dir, steps[0] + ".run");
+	const original = readFileSync(marker);
+	rmSync(marker);
+	f.state.onRead = (path) => {
+		if (path.endsWith("/attempts/1"))
+			writeFileSync(marker, original, { flag: "wx" });
+	};
+	const result = await f.reconcile(steps[0]);
+	assert.equal(result.terminal, true);
+	assert.deepEqual(readFileSync(marker), original);
+	assert.equal(f.state.posts.length, 1);
+});
+
+test("p3 closeout receipt: concurrent stopped-owner requests cancel once and retain both observations", async (t) => {
+	const f = await stoppedWorker(t);
+	f.state.onCancel = () => f.finish("cancelled");
+	const results = await Promise.all([f.cancel(), f.cancel()]);
+	for (const result of results) {
+		assert.equal(result.cancellation, "accepted");
+		assert.equal(result.terminal, true);
+		assert.equal(result.authorization, "unknown");
+	}
+	assert.equal(
+		fs.readdirSync(f.dir).filter((name) => name.startsWith("readback.9001."))
+			.length,
+		2,
+	);
+	assert.equal(f.state.posts.length, 2);
+});
+
+for (const other of ["response.deploy", "deploy.run"]) {
+	test(`p3 closeout receipt: an unnumbered reply cannot share its id with ${other}`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		f.finish("success");
+		const marker = join(f.dir, steps[0] + ".run");
+		const duplicate = join(f.dir, other);
+		fs.copyFileSync(
+			other.endsWith(".run") ? marker : join(f.dir, "response." + steps[0]),
+			duplicate,
+		);
+		rmSync(marker);
+		await assert.rejects(f.reconcile(steps[0]));
+		denied(await f.call(`${entry} reconcile ${steps[0]}`));
+		assert(!fs.readdirSync(f.dir).some((file) => file.startsWith("readback.")));
+		rmSync(duplicate);
+		assert.equal((await f.reconcile(steps[0])).terminal, true);
+		assert(!existsSync(marker));
+		await assert.rejects(f.cancel());
+		assert.equal(f.state.posts.length, 1);
+	});
+}
+
+function changeSubmissionBytes(dir) {
+	const file = join(dir, "submit." + steps[0]);
+	const bytes = readFileSync(file, "utf8") + "\n";
+	writeFileSync(file, bytes);
+	writeFileSync(
+		join(dir, "response." + steps[0]),
+		JSON.stringify({
+			submission: createHash("sha256").update(bytes).digest("hex"),
+			workflow_run_id: 9001,
+		}),
+	);
+}
+
+test("p3 closeout receipt: a different submission with the same timestamp cannot consume the cancellation", async (t) => {
+	const f = await stoppedWorker(t);
+	const submit = join(f.dir, "submit." + steps[0]);
+	const response = join(f.dir, "response." + steps[0]);
+	const raw = readFileSync(submit);
+	const reply = readFileSync(response);
+	f.state.onRead = (path) => {
+		if (path.endsWith("/runs/9001")) {
+			f.state.onRead = undefined;
+			changeSubmissionBytes(f.dir);
+		}
+	};
+	const result = await f.cancel();
+	assert.equal(result.cancellation, "unknown");
+	assert.equal(f.state.posts.length, 1);
+	assert(existsSync(join(f.dir, "cancel.9001.intent")));
+	assert(!existsSync(join(f.dir, "cancel.9001.result")));
+	assert(!fs.readdirSync(f.dir).some((file) => file.startsWith("readback.")));
+	writeFileSync(submit, raw);
+	writeFileSync(response, reply);
+	assert.equal((await f.cancel()).cancellation, "unknown");
+	assert.equal(f.state.posts.length, 1);
+});
+
+for (const change of [
+	"intent",
+	"same-time submission",
+	"reply",
+	"number",
+	"second reply",
+	"unnumbered then conflicting number",
+]) {
+	test(`p3 closeout receipt: ${change} changes at the last remote read`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		f.revoke();
+		f.finish("success");
+		const stem = steps[0];
+		const number = join(f.dir, stem + ".run");
+		const response = join(f.dir, "response." + stem);
+		const unnumbered = change.startsWith("unnumbered");
+		if (unnumbered) rmSync(number);
+		const originals = new Map(
+			fs
+				.readdirSync(f.dir)
+				.map((name) => [name, readFileSync(join(f.dir, name))]),
+		);
+		let mutations = 0;
+		f.state.onRead = (path) => {
+			if (!path.endsWith("/runs/9001")) return;
+			mutations++;
+			if (change === "intent")
+				writeFileSync(join(f.dir, stem + ".intent"), "{}");
+			if (change === "reply") rmSync(response);
+			if (change === "number" || unnumbered) writeFileSync(number, "9010\n");
+			if (change === "second reply")
+				fs.copyFileSync(response, join(f.dir, "response.deploy"));
+			if (change === "same-time submission") changeSubmissionBytes(f.dir);
+		};
+		const target = unnumbered ? stem : 9001;
+		const result = await f.reconcile(target);
+		assert.equal(mutations, 1);
+		assert.equal(result.terminal, false);
+		assert(!fs.readdirSync(f.dir).some((file) => file.startsWith("readback.")));
+		f.state.onRead = undefined;
+		for (const name of fs.readdirSync(f.dir)) {
+			if (!originals.has(name)) rmSync(join(f.dir, name));
+		}
+		for (const [name, bytes] of originals)
+			writeFileSync(join(f.dir, name), bytes);
+		assert.equal((await f.reconcile(target)).terminal, true);
+		assert.equal(f.state.posts.length, 1);
+	});
+}
+
+for (const status of [202, 0]) {
+	test(`p3 closeout receipt: ${status || "lost"} cancel reply survives a late conflict without replay`, async (t) => {
+		const f = await stoppedWorker(t);
+		const { state, dir } = f;
+		const reply = join(dir, "response." + steps[0]);
+		const original = readFileSync(reply);
+		state.status = status;
+		state.onCancel = () => {
+			f.finish("cancelled");
+			state.onRead = (path) => {
+				if (path.endsWith("/attempts/1")) rmSync(reply);
+			};
+		};
+		const result = await f.cancel();
+		assert.equal(result.cancellation, status ? "accepted" : "unknown");
+		assert.equal(result.terminal, false);
+		assert(!fs.readdirSync(dir).some((file) => file.startsWith("readback.")));
+		assert(existsSync(join(dir, "cancel.9001.intent")));
+		assert(existsSync(join(dir, "cancel.9001.result")));
+		state.onRead = undefined;
+		writeFileSync(reply, original);
+		f.facts.now += 2 * 86_400_000;
+		const observations = await Promise.all([f.cancel(), f.reconcile()]);
+		for (const current of observations) {
+			assert.equal(current.cancellation, result.cancellation);
+			assert.equal(current.terminal, true);
+			assert.equal(current.helm, "unknown");
+			assert.equal(current.materials, "unknown");
+		}
+		assert.equal(state.posts.length, 2);
+	});
+}
+
 test("a durable response without its number is read-only and cannot reserve or cancel", async (t) => {
 	const f = nativeCaller(t);
 	await f.reserve();
