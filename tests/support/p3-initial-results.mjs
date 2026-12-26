@@ -485,7 +485,9 @@ function readTurn(args) {
 			parameters[0],
 			join(
 				base,
-				job.driver === "codex" ? "codex-paseo-driver" : job.driver + "-driver",
+				job.driver === "codex" || job.driver === "claude"
+					? job.driver + "-paseo-driver"
+					: job.driver + "-driver",
 			),
 		);
 		assert.deepEqual(parameters.slice(7), [
@@ -544,6 +546,16 @@ function kubectl(cmd, args, { input } = {}) {
 				"k8s.aliyun.com/eci-instance-id": "eci-fixture",
 			};
 			object.status = {
+				...(job.paseoStdioCandidate && {
+					initContainerStatuses: object.spec.initContainers.map(
+						({ name, image }) => ({
+							name,
+							imageID: image,
+							restartCount: 0,
+							state: { terminated: { exitCode: 0 } },
+						}),
+					),
+				}),
 				phase: "Running",
 				conditions: [
 					{ type: "Ready", status: "True", lastTransitionTime: time(-3000) },
@@ -598,6 +610,20 @@ function kubectl(cmd, args, { input } = {}) {
 		return "";
 	}
 	assert.equal(method, "exec");
+	if (args.some((arg) => arg.includes("verifyPaseoP3StdioRelay"))) {
+		assert.equal(job.paseoStdioCandidate.provider, job.templateId);
+		assert.equal(args.at(-1), job.sourceCommit);
+		assert.equal(job.paseoStdioCandidate.sourceCommit, job.sourceCommit);
+		assert.equal(
+			args[args.indexOf("-c") + 1],
+			read(path("Pod")).spec.containers[1].name,
+		);
+		trace("stdio-proof");
+		return JSON.stringify({
+			version: fault === "relay-version" ? "other" : "0.17.4",
+			sha256: hash(job.sourceCommit),
+		});
+	}
 	if (args.some((arg) => arg.includes("createHash('sha256')")))
 		return "a".repeat(64);
 	assert(args.includes(original.frozen.executionId));
@@ -705,10 +731,18 @@ export async function sendInitialResult(value) {
 
 if (outer || runner) {
 	job = read(process.argv[2]);
-	isolate(dirname(dirname(job.grantPrivateKeyFile)));
+	const stage = dirname(dirname(job.grantPrivateKeyFile));
+	const named = job.initialRelay?.startedAt !== undefined;
+	isolate(named ? dirname(stage) : stage);
 	const scene = read(path("scene"));
+	if (named) Date.now = () => scene.now;
 	ordinary = scene.ordinary;
-	fault = scene.id === job.templateId ? scene.fault : undefined;
+	const selected = named
+		? job.paseoStdioCandidate
+			? "paseo-stdio"
+			: "claude-paseo"
+		: job.templateId;
+	fault = scene.id === selected ? scene.fault : undefined;
 	pageCounts = scene.pages?.[job.templateId];
 	trace(
 		runner ? "inner" : "outer",

@@ -1049,16 +1049,20 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 	// Only the dispatch executor runs the preview job. The pinned App still
 	// supplies its original renderer and validator.
 	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
-	const initial = until === undefined ? undefined :
+	const install = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until, initialRelay, process.env, { point: "outer" });
-	const measurement = initial && await import("./preview-initial-measurement.ts");
 	const named = job.namespace === "agent-infra-preview-p3" &&
-		(await import("./template-model-egress.ts")).checkP3Measurement(job, Boolean(setPreviewStage), Boolean(initial));
+		(await import("./template-model-egress.ts")).checkP3Measurement(job, Boolean(setPreviewStage), Boolean(install));
+	// Only the original writer's private handoff can enable result return.
+	// A standalone diagnostic retains its intent-only rejection.
+	const initial = named && initialMeasurement ?
+		(await import("./template-model-egress.ts")).namedPreflightWindow(job, initialRelay, process.env) : install;
+	const measurement = initial && await import("./preview-initial-measurement.ts");
 	if (initial || initialRelay !== undefined || initialMeasurement !== undefined) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
 		assert(initial && initialRelay && measurement && initialMeasurement, "PREFLIGHT_NETWORK_DRIFT");
 		measurement.checkInitialMeasurement(initialMeasurement);
-		checkInitialRelayBinding(job, process.env, initialRelay, initial.deadline, initial.reviewed);
+		if (install) checkInitialRelayBinding(job, process.env, initialRelay, install.deadline, install.reviewed);
 	}
 	setProductionStage?.("runtime-inputs");
 	assert(job.namespace !== "agent-infra" || (app && (setProductionStage || pilot)), "PREFLIGHT_PROTECTED_EXECUTOR_REQUIRED");
@@ -1700,7 +1704,9 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 		if (preview) delete input.initialRelay;
 		let initialMeasurement;
 		if (preview && (process.connected || initialRelay !== undefined || process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined)) {
-			assert(initialRelay && process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined, "PREFLIGHT_NETWORK_DRIFT");
+			assert(initialRelay && (process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined ||
+				(input.namespace === "agent-infra-preview-p3" &&
+					(await import("./template-model-egress.ts")).checkP3Measurement(input, true, false))), "PREFLIGHT_NETWORK_DRIFT");
 			initialMeasurement = await (await import("./preview-initial-measurement.ts")).readInitialMeasurement(jobBytes);
 		}
 		const job = validateTemplatePreflightJob(input);

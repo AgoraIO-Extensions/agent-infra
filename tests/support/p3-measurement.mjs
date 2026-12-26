@@ -29,7 +29,7 @@ const { now, fault } = JSON.parse(readFileSync("scenario.json"));
 Date.now = () => now;
 const stage = job.paseoStdioCandidate
 	? "stdio"
-	: initialRelay
+	: initialRelay?.pendingAt !== undefined
 		? "install"
 		: templateId === "claude" && transport
 			? "sdk"
@@ -54,7 +54,10 @@ if (role === "--preview-diagnostics") {
 	note("outer");
 	let measurement;
 	if (initialRelay) {
-		assert.equal(until, String(initialRelay.deadline));
+		assert.equal(
+			until,
+			stage === "install" ? String(initialRelay.deadline) : undefined,
+		);
 		const response = once(process, "message");
 		process.send(hash(bytes));
 		[measurement] = await response;

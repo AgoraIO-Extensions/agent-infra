@@ -38,7 +38,8 @@ function appendObservation(measurement: InitialMeasurement, grantFile: string, d
 	try {
 		const work = dirname(file);
 		if (!isAbsolute(file) || file !== join(work, "command.log") || realpathSync(file) !== file ||
-			grantFile !== join(work, "preview-template-preflight-p3", "grant.pem")) return;
+			!["", "claude-paseo", "paseo-stdio"].some(stage =>
+				grantFile === join(work, "preview-template-preflight-p3", stage, "grant.pem"))) return;
 		const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		try {
 			const stat = fstatSync(fd);
@@ -55,10 +56,29 @@ function appendObservation(measurement: InitialMeasurement, grantFile: string, d
 type InitialSubmission = {
 	job: { templateId: string; modelId: string; runtimeConfigVersion: string;
 		validationContext: { clusterUid: string; namespaceUid: string; installationId: string } };
-	window: { check(): void; reviewed?: P3Scope };
+	window: { check(): void; reviewed?: P3Scope; named?: true };
 	claims: { grantId: string; requestDigest: string; issuedAt: number; expiresAt: number };
 	send(body: RuntimeSubmitTurnTransportV4): Promise<unknown>;
 };
+
+// A named deployment has its own package. Read versions from the
+// existing protected projection, never from the Job or the provider's
+// report. These are comparison inputs, not evidence of an entitlement.
+function namedVersions(materials: string, context: InitialSubmission["job"]["validationContext"]) {
+	const environment = join(materials, "../../environments/p3");
+	const version = (file: string) => {
+		const value = JSON.parse(privateBytesSync(join(environment, file)).toString());
+		assert(value.schemaVersion === 1 && value.slot === "p3" && value.namespace === "agent-infra-preview-p3" &&
+			value.namespaceUid === context.namespaceUid && value.installationId === context.installationId &&
+			typeof value.version === "string" && value.version);
+		return value;
+	};
+	const configuration = version("configuration-version.json");
+	const material = version("deploy-materials.json");
+	assert(configuration.version === process.env.PREVIEW_CONFIGURATION_VERSION &&
+		material.files["material/relay-key"] === "text");
+	return { configurationVersion: configuration.version, materialVersion: material.version };
+}
 
 // The signed request binds the temporary application to its Agent. It
 // cannot nominate a payer, issue a credential or lift a revocation.
@@ -69,7 +89,8 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 	try {
 		const { reviewed } = window;
 		const evidence = process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
-		assert(reviewed?.action === "model" && evidence?.endsWith("/.secrets/p3/evidence.json"));
+		assert(evidence?.endsWith("/.secrets/p3/evidence.json") &&
+			(window.named ? !reviewed : reviewed?.action === "model"));
 		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
 		const { validateRuntimePrivateRelayKeyFieldV1 } = await import("../../packages/contracts/src/runtime/index.ts");
 		const { schemaVersion, grant: _grant, input: _input, selection, ...frozen } = request;
@@ -82,13 +103,13 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 			typeof issued.payer === "string" && issued.payer.trim() &&
 			typeof issued.keyVersion === "string" && issued.keyVersion.trim());
 		const { clusterUid, namespaceUid, installationId } = job.validationContext;
+		const { configurationVersion, materialVersion } = reviewed ?? namedVersions(dirname(evidence), job.validationContext);
 		const { templateId, modelId, runtimeConfigVersion } = job;
 		const { modelOptionId, reasoningLevel } = selection;
 		const { validFrom, expiresAt, keyVersion, subject, payer, keySha256 } = issued;
 		assert(Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) &&
 			isDeepStrictEqual(issued, {
-				reference: "material/relay-key", configurationVersion: reviewed.configurationVersion,
-				materialVersion: reviewed.materialVersion, clusterUid, namespaceUid, installationId,
+				reference: "material/relay-key", configurationVersion, materialVersion, clusterUid, namespaceUid, installationId,
 				templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel,
 				purpose: channelId, subject, payer, keyVersion, keySha256, validFrom, expiresAt,
 			}));
