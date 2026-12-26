@@ -631,7 +631,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				logsReady = false;
 				const approved = await verifyPreviewMaterialProjection(slot, env.AGENT_INFRA_CHART_DIR, work, helm);
 				logsReady = auditProjection;
-				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled);
+				await verifyPreviewSlotMaterial(slot, approved.messagingEnabled, sequence?.stage);
 				appendFileSync(fd, "check release images\n");
 				initial?.check();
 				await verifyPreviewPullImages(slot, target, { postgresImage: approved.postgresImage, beforeRequest: initial?.check });

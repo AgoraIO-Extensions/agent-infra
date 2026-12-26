@@ -7,6 +7,8 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -16,6 +18,7 @@ import {
 	verifyPreviewMaterialProjection,
 	verifyPreviewSlotMaterial,
 } from "../deploy/ack/preview-material.ts";
+import { verifyPreviewPullImages } from "../deploy/ack/preview-registry-pull.ts";
 
 const capacity = {
 	schemaVersion: 1,
@@ -338,6 +341,157 @@ test("p2 Helm material projection binds identity Secrets and Connection callback
 	writeSecrets();
 	await assert.rejects(render, /PREVIEW_SLOT_CONFIGURATION_NOT_READY/);
 });
+
+async function checkInstallMaterials(t, { same, stage = "install" }) {
+	const { candidateReleaseManifests } = await import(
+		"./support/preview-candidate-archive.mjs"
+	);
+	const root = realpathSync(
+		mkdtempSync(join(tmpdir(), "p3-install-materials-")),
+	);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const write = (path, value) => {
+		const file = join(root, path);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			typeof value === "string" ? value : JSON.stringify(value),
+			{ mode: 0o600 },
+		);
+	};
+	const slot = { id: "p3", laneRoot: root, kubeconfig: "unused" };
+	const base = ".secrets/p3";
+	const namespace = "agent-infra-preview-p3";
+	const host = "registry.example.test";
+	const node = "material/pull.json";
+	const app = "material/app.json";
+	const installationId = "ccccc333-1111-4222-8333-444444444444";
+	const binding = { namespace, environment: "p3" };
+	write("environments/p3/lane.json", {
+		...binding,
+		release: "agent-infra",
+		cluster: { kubeSystemUid: "fixture" },
+		images: {
+			pullPrefix: `${host}/team`,
+			releasePullPrefix: `${host}/team/preview/p3`,
+			pullSecret: "node-reader",
+			retainedTemplateReleases: [],
+		},
+		standardTemplateRegistry: {
+			credentialsSecretRef: { name: "app-reader", key: "app.json" },
+			repositories: ["team/agent-runtime-codex"],
+			authentication: {
+				realm: `https://${host}/service/token`,
+				service: "fixture",
+			},
+		},
+	});
+	write("environments/p3/template-preflight.json", approved);
+	write("environments/p3/deploy-materials.json", {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		version: "dddd4444-1111-4222-8333-444444444444",
+		files: { [node]: "json", [app]: "json" },
+	});
+	write(`${base}/material/installation.json`, {
+		...binding,
+		schemaVersion: 1,
+		installationId,
+	});
+	write(`${base}/secrets.json`, {
+		items: {
+			"app-reader": { type: "Opaque", keys: { "app.json": app } },
+			"node-reader": {
+				type: "kubernetes.io/dockerconfigjson",
+				keys: { ".dockerconfigjson": node },
+			},
+		},
+	});
+	const payload = (auth) => ({ auths: { [host]: { auth } } });
+	write(`${base}/${node}`, payload("synthetic-only"));
+	write(`${base}/${app}`, payload(same ? "synthetic-only" : "synthetic-app"));
+	write(`${base}/config/worker/session-capacity.json`, capacity);
+	for (const role of ["api", "worker"])
+		write(`${base}/config/${role}/oidc.json`, {
+			corporationId: "fixture",
+			directorySource: "enterprise-tools",
+			issuer: "https://oidc.example.test",
+			clientId: "fixture",
+		});
+	for (const name of [
+		"encryption-public.json",
+		"runtime-grant-public.pem",
+		"relay-key",
+	])
+		write(`${base}/material/${name}`, "a".repeat(40));
+
+	const sha = "a".repeat(40);
+	const digest = `sha256:${"1".repeat(64)}`;
+	const release = {
+		source: {
+			repository: "AgoraIO-Extensions/agent-infra",
+			previewSlot: "p3",
+			sha,
+		},
+		manifests: candidateReleaseManifests(sha, {
+			codex: digest,
+			claude: digest,
+			opencode: digest,
+			pi: digest,
+		}),
+	};
+	const reads = { node: 0, app: 0 };
+	const requests = [];
+	const stop = async (url, init) => {
+		requests.push({
+			challenge: url === `https://${host}/v2/`,
+			method: init.method ?? "GET",
+			authorized: new Headers(init.headers).has("authorization"),
+		});
+		throw new Error("stop at first request");
+	};
+	const open = fsPromises.open;
+	fsPromises.open = (path, ...args) => {
+		if (path === join(root, base, node)) reads.node++;
+		if (path === join(root, base, app)) reads.app++;
+		return open(path, ...args);
+	};
+	syncBuiltinESMExports();
+	try {
+		await verifyPreviewSlotMaterial(slot, false, stage);
+		await verifyPreviewPullImages(slot, release, undefined, stop);
+	} catch (error) {
+		assert.equal(error.message.includes("synthetic-"), false);
+		return { reason: error.message, reads, requests };
+	} finally {
+		fsPromises.open = open;
+		syncBuiltinESMExports();
+	}
+	assert.fail("expected a material refusal or the first request");
+}
+
+test("p3 install rejects identical registry bytes before the first image request", async (t) => {
+	assert.deepEqual(await checkInstallMaterials(t, { same: true }), {
+		reason: "PREVIEW_SLOT_CONFIGURATION_NOT_READY",
+		reads: { node: 1, app: 1 },
+		requests: [],
+	});
+});
+
+for (const [stage, same] of [
+	["install", false],
+	["ordinary", true],
+]) {
+	test(`p3 ${stage} reaches only the stubbed challenge with ${same ? "identical" : "distinct"} registry bytes`, async (t) => {
+		assert.deepEqual(await checkInstallMaterials(t, { same, stage }), {
+			reason: "PREVIEW_RELEASE_IMAGES_UNAVAILABLE",
+			reads: { node: 2, app: 1 },
+			requests: [{ challenge: true, method: "GET", authorized: false }],
+		});
+	});
+}
 
 test("Web-only slot keeps OIDC and verifies the configured userid factory independently of messaging", async (t) => {
 	const work = realpathSync(

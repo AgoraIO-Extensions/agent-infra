@@ -61,7 +61,9 @@ export function validatePreviewCapacity(capacity: any, settings: any) {
 	} catch { throw new Error("PREVIEW_SLOT_CAPACITY_INVALID"); }
 }
 
-export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, messagingEnabled = false) {
+export async function verifyPreviewSlotMaterial(
+	slot: PreviewInstallationSlot, messagingEnabled = false, stage?: import("./preview-deployment-inputs.ts").P3Input["stage"],
+) {
 	const selected = previewSlot(slot.id);
 	const root = realpathSync(slot.laneRoot);
 	const secrets = join(root, ".secrets", selected);
@@ -77,10 +79,22 @@ export async function verifyPreviewSlotMaterial(slot: PreviewInstallationSlot, m
 			(installation.namespaceUid === undefined || typeof installation.namespaceUid === "string" && uuid.test(installation.namespaceUid)));
 		const manifest = await input("secrets.json");
 		assert(manifest.items && typeof manifest.items === "object" && !Array.isArray(manifest.items));
-		for (const item of Object.values(manifest.items) as { keys: Record<string, string> }[]) {
+		// The first registry challenge precedes the rendered Secret checks.
+		// Compare the two selected inputs here without reopening either file.
+		const initial = selected === "p3" && stage === "install";
+		const app = initial ? lane.standardTemplateRegistry.credentialsSecretRef : undefined;
+		let nodeBytes: Buffer | undefined;
+		let appBytes: Buffer | undefined;
+		for (const [name, item] of Object.entries<{ keys: Record<string, string> }>(manifest.items)) {
 			assert(item?.keys && typeof item.keys === "object" && !Array.isArray(item.keys));
-			for (const file of Object.values(item.keys)) await readPreviewInput(secrets, file);
+			for (const [key, file] of Object.entries(item.keys)) {
+				const bytes = await readPreviewInput(secrets, file);
+				if (!initial) continue;
+				if (name === lane.images.pullSecret && key === ".dockerconfigjson") nodeBytes = bytes;
+				if (name === app.name && key === app.key) appBytes = bytes;
+			}
 		}
+		if (initial) assert(nodeBytes && appBytes && !nodeBytes.equals(appBytes));
 		const settings = JSON.parse((await readPreviewInput(environment, "template-preflight.json")).toString("utf8"));
 		validatePreviewCapacity(await input("config/worker/session-capacity.json"), settings);
 		const api = await input("config/api/oidc.json");
