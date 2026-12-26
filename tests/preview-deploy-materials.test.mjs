@@ -19,6 +19,7 @@ import { parseAllDocuments } from "yaml";
 import {
 	projectPreviewDeployMaterials,
 	provisionPreviewDeployMaterials,
+	readInitialTrialMaterial,
 } from "../deploy/ack/preview-deploy-materials.ts";
 import { packInputs } from "../deploy/ack/preview-deployment-inputs.ts";
 
@@ -463,6 +464,51 @@ test("a pinned installation requires the same live UID before reading raw values
 	const current = await f.project();
 	f.env.GITHUB_RUN_ATTEMPT = "2";
 	assert.throws(current, invalid);
+});
+
+test("ordinary p3 trial rechecks the original projection without treating it as an issuance", async (t) => {
+	const f = fixture(t, "p3");
+	f.put(f.descriptorPath, { ...f.descriptor, namespaceUid: uid });
+	f.put(".secrets/p3/material/installation.json", {
+		schemaVersion: 1,
+		environment: "p3",
+		namespace: f.descriptor.namespace,
+		installationId,
+		namespaceUid: uid,
+	});
+	f.secret.data["binding.json"] = encode({ ...f.binding, namespaceUid: uid });
+	const trial = "material/relay-key";
+	const value = canary + "-isolated";
+	const directory = join(f.root, ".secrets/p3");
+	const path = join(directory, trial);
+	f.secret.data["material.json"] = encode({
+		...f.data,
+		[trial]: encode(value),
+	});
+	const original = { ...f.secret.data };
+	const check = await f.project();
+	const calls = f.calls.length;
+	check(path);
+	assert.equal(f.calls.length, calls + 1);
+	const projected = readInitialTrialMaterial(directory);
+	assert.equal(projected.readKey(), value);
+	assert.equal(projected.issued, undefined);
+	assert.equal(projected.receiver, undefined);
+	assert.throws(
+		() => check(join(directory, "material/oidc-client-secret")),
+		invalid,
+	);
+	for (const key of Object.keys(original)) {
+		f.secret.data[key] = encode({});
+		assert.throws(() => check(path), invalid);
+		f.secret.data[key] = original[key];
+	}
+	writeFileSync(path, value + "-changed");
+	assert.throws(() => check(path), invalid);
+	writeFileSync(path, value);
+	check(path);
+	f.secret.metadata.resourceVersion = "11";
+	assert.throws(() => check(path), invalid);
 });
 
 test("an unrelated approved private commit does not rotate selected deployment materials", async (t) => {

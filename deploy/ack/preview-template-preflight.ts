@@ -112,7 +112,7 @@ type Input = {
 	env: NodeJS.ProcessEnv;
 	kube: Client;
 	log?: number;
-	assertMaterialsCurrent?: () => void;
+	assertMaterialsCurrent?: (initialRelayFile?: string) => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
 	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
@@ -169,7 +169,7 @@ type Prepared = {
 	log?: number;
 	attempts: number;
 	check(): void;
-	assertMaterialsCurrent?: () => void;
+	assertMaterialsCurrent?: (initialRelayFile?: string) => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
 	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>;
@@ -236,24 +236,16 @@ function confirmInitialResult(value: unknown, local: InitialFiles) {
 	return { turn, cleanup };
 }
 
-function confirmInitialAccounts(turn: ReturnType<typeof checkInitialTurn>, log: number) {
-	const { executionId, intentSha256, hostSessionRefSha256 } = turn;
-	for (const operation of turn.operations) {
-		const { operationSha256, attemptSha256, usage } = operation;
-		let decisions;
+function confirmInitialAccounts(turn: ReturnType<typeof checkInitialTurn>, { raw }: InitialFiles["files"], log: number) {
+	const { intentSha256 } = turn;
+	for (const [index, operation] of turn.operations.entries()) {
 		try {
-			const { authorized, payerConfirmed, modelAccepted, settled, ...binding } =
-				readInitialAccount(executionId, operationSha256, attemptSha256);
-			assert(isDeepStrictEqual(binding, { executionId, intentSha256, hostSessionRefSha256, ...operation }));
-			decisions = { authorized, payerConfirmed, modelAccepted, settled };
-			assert(Object.values(decisions).every(value => typeof value === "boolean"));
+			const account = readInitialAccount(turn, index, raw);
+			writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...account }) + "\n");
 		} catch {
 			writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...operation, account: "unknown" }) + "\n");
-			throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+			throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 		}
-		writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...operation, ...decisions }) + "\n");
-		assert(decisions.authorized && decisions.payerConfirmed && decisions.modelAccepted && decisions.settled &&
-			usage !== "unreported" && Object.keys(usage).length > 0);
 	}
 }
 
@@ -299,7 +291,7 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env,
 			{ point: "writer", completed: confirmed.map(item => item.job.templateId) }) : checked;
 		check();
-		assertMaterialsCurrent();
+		assertMaterialsCurrent(job.relayKeyFile);
 		window.check();
 		checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
 		confirmed.forEach(checkInitialOriginals);
@@ -322,7 +314,7 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 			const { scope } = local.files;
 			writeFileSync(log, "initial-model-egress " + JSON.stringify({ scope, submitted: "accepted", cleanup }) + "\n");
 			accepted = true;
-			confirmInitialAccounts(turn, log);
+			confirmInitialAccounts(turn, local.files, log);
 			batch.checkCapacity(job.templateId, directory, local.capacity);
 			confirmed.push({ job: original, directory, initial: { ...local.hashes, resourcesSha256: cleanup.sha256 } });
 		} catch {

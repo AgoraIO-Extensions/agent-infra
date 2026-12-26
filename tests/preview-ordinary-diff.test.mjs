@@ -5,6 +5,7 @@ import {
 	ordinaryDiffDigest,
 	ordinaryPackageSnapshot,
 	parsePreviewOrdinaryDiff,
+	previewOrdinaryDiffPath,
 	requirePreviewOrdinaryDiffReclaimed,
 	verifyPreviewOrdinaryDiff,
 	verifyPreviewOrdinaryDiffContinuation,
@@ -169,6 +170,7 @@ test("expiry and cross-boundary reads fail closed", () => {
 
 test("the same approval may be carried through adoption and withdrawal without renewal or rebinding", () => {
 	const { after, descriptor } = fixture();
+	after.files[previewOrdinaryDiffPath] = encode(JSON.stringify(descriptor));
 	assert.equal(
 		verifyPreviewOrdinaryDiffContinuation({
 			descriptor,
@@ -186,6 +188,26 @@ test("the same approval may be carried through adoption and withdrawal without r
 			source: { uid: sourceUid, resourceVersion: "71" },
 		},
 	};
+	for (const replacement of [
+		undefined,
+		encode(JSON.stringify(descriptor, null, 2)),
+		encode(JSON.stringify(rebound)),
+	]) {
+		const changed = structuredClone(after);
+		if (replacement) changed.files[previewOrdinaryDiffPath] = replacement;
+		else delete changed.files[previewOrdinaryDiffPath];
+		assert.throws(
+			() =>
+				verifyPreviewOrdinaryDiffContinuation({
+					descriptor,
+					previousDescriptor: descriptor,
+					before: after,
+					after: changed,
+					now: 1500,
+				}),
+			/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
+		);
+	}
 	assert.throws(
 		() =>
 			verifyPreviewOrdinaryDiffContinuation({

@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
 import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
-import { checkInitialRuntime, initialExecutionId, noteInitialProjection, type InitialMeasurement, type observeInitialTurn } from "./preview-initial-measurement.ts";
+import { checkInitialRuntime, initialExecutionId, initialTelemetryModelId, noteInitialProjection, type InitialMeasurement, type observeInitialTurn } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 
 const drift = "PREFLIGHT_NETWORK_DRIFT";
@@ -151,6 +151,7 @@ async function resultFiles(job: ResultJob, { intent, scope }: ReturnType<typeof 
 		raw.submittedAt === submittedAt && raw.sourceCommit === sourceCommit && raw.imageDigest === imageDigest &&
 		raw.operatorApprovalRef === job.operatorApprovalRef && raw.templateId === job.templateId &&
 		raw.modelId === job.modelId && raw.runtimeConfigVersion === job.runtimeConfigVersion &&
+		isDeepStrictEqual(raw.nativeTelemetryModelIds, [initialTelemetryModelId(job)]) &&
 		raw.configurationRevision === job.configurationRevision && raw.transport === job.transport &&
 		raw.terminalStatus === "completed" && raw.replyMatched === true && raw.replySha256 === hash(templatePreflightExpectedReply) &&
 		raw.resumedExistingExecution === false &&

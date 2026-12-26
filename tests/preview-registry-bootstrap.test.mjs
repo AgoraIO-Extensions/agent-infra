@@ -244,6 +244,79 @@ const invalidInput = { message: "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID" };
 const invalidRead = { message: "PREVIEW_REGISTRY_BOOTSTRAP_READ_FAILED" };
 const mismatch = { message: "PREVIEW_REGISTRY_BOOTSTRAP_READBACK_INVALID" };
 
+for (const phase of ["pending", "final"]) {
+	test(`p3 pull immutability must match the render at ${phase}`, () => {
+		for (const [desired, observed] of [
+			[rendered, true],
+			[{ ...rendered, immutable: true }, false],
+			[rendered, null],
+			[rendered, "private-marker"],
+			[rendered, 0],
+		]) {
+			const { read, checkReads } = initialRead();
+			const matching = { ...current, immutable: desired.immutable ?? false };
+			const request =
+				phase === "pending"
+					? pending
+					: { phase, first: read(pending, matching, [desired]) };
+			let failure;
+			try {
+				read(request, { ...current, immutable: observed }, [desired]);
+			} catch (error) {
+				failure = error;
+			}
+			checkReads(phase === "pending" ? 1 : 2);
+			assert.equal(failure?.message, mismatch.message);
+			assert(!failure.stack.includes("private-marker"));
+			assert.equal(failure.cause, undefined);
+		}
+	});
+}
+
+test("p3 pull immutability rejects an invalid declaration before reading", () => {
+	const { read, checkReads } = initialRead();
+	for (const immutable of [null, "false", 0]) {
+		assert.throws(
+			() => read(pending, current, [{ ...rendered, immutable }]),
+			invalidInput,
+		);
+	}
+	checkReads(0);
+});
+
+test("p3 pull immutability cannot change in both the render and response", () => {
+	const { read, checkReads } = initialRead();
+	const first = read(pending, { ...current, immutable: false });
+	assert.throws(
+		() =>
+			read({ phase: "final", first }, { ...current, immutable: true }, [
+				{ ...rendered, immutable: true },
+			]),
+		mismatch,
+	);
+	checkReads(2);
+});
+
+test("p3 pull immutability treats only omission as false and accepts matching booleans", () => {
+	for (const [declaration, response] of [
+		[{ immutable: false }, {}],
+		[{}, { immutable: false }],
+		[{ immutable: true }, { immutable: true }],
+	]) {
+		const { read, checkReads } = initialRead();
+		const first = read(pending, { ...current, ...response }, [
+			{ ...rendered, ...declaration },
+		]);
+		assert.equal(
+			read({ phase: "final", first }, { ...current, ...declaration }, [
+				{ ...rendered, ...response },
+			]),
+			undefined,
+		);
+		checkReads(2);
+	}
+});
+
 test("p3 initial reads the exact node item twice without writing or returning material", () => {
 	const { read, checkReads } = initialRead();
 	const first = read(pending);

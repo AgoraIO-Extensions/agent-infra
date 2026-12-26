@@ -441,11 +441,15 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				checkInitialModelEgress(c, intentSha256, modelConfig, initial.deadline, runKubectl, initial.reviewed);
 			}
 			if (!privateKeyField) {
-				if (measurement && intentSha256)
-					return measurement.submitInitialTurn(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig, businessRequest);
+				if (initial && measurement && intentSha256)
+					return measurement.submitInitialTurn(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig,
+						businessRequest, { job: c, window: initial, claims, send: transport => send(path, transport, signal) });
 				throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 			}
 		}
+		return send(path, body, signal);
+	}
+	async function send(path: string, body: unknown, signal?: AbortSignal) {
 		const response = await fetch(new URL(path, origin), {
 			method: "POST", redirect: "error", signal: signal ?? controller.signal,
 			headers: { "content-type": "application/json", authorization: `Bearer ${serviceToken}` },
@@ -812,6 +816,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			executionId: id, hostSessionRefSha256: hash(accepted.hostSessionRef),
 			runtimeModuleSha256: c.runtimeModuleSha256, artifactKind: "official-published-runtime",
 			modelFactSource: "protected-driver-journal", modelFactsInV4EventStream: replayedModelFacts.length > 0,
+			...(measurement && { initialResultHashes: measurement.initialResultHashes(id, intentSha256!, accepted.hostSessionRef, modelFacts) }),
 			replyMatched: true, replySha256: hash(reply.trim()), nativeTelemetryModelIds:[...new Set(modelFacts.map(f=>f.model.modelId))], modelOperationCount: modelFacts.length, modelOperationRefs: modelFacts.map(f => hash(f.operationRef)),
 			modelId: c.modelId, runtimeConfigVersion: c.runtimeConfigVersion,
 			terminalStatus: "completed", cursorSha256: hash(cursor), submittedAt, validatedAt };
