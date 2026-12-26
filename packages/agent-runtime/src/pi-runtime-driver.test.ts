@@ -20,6 +20,7 @@ import {
 	browserConformanceBinding,
 	browserConformanceCapability,
 } from "./browser-conformance.test-support.js";
+import type { RuntimeModelAccessV1 } from "./driver.js";
 import { DynamicConnectionRefusalV1 } from "./dynamic-connection.js";
 import * as pod from "./paseo-pod.js";
 import { openPaseoRuntime } from "./paseo-runtime.js";
@@ -60,7 +61,7 @@ const command = {
 };
 async function fixture(mode = "normal", withExecutionKeys = false) {
 	const path = await mkdtemp(join(tmpdir(), "pi-driver-"));
-	const keyResolvers: Array<() => Promise<string>> = [];
+	const keyResolvers: Array<() => Promise<string | RuntimeModelAccessV1>> = [];
 	const authorizeModelAction: NonNullable<
 		PiRuntimeDriverOptions["authorizeModelAction"]
 	> = async (action) => ({

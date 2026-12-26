@@ -24,6 +24,7 @@ import type {
 	BrowserHandoffRuntimeSnapshotV1,
 } from "./browser-handoff.js";
 import type { BrowserSessionFilesV1 } from "./browser-session-files.js";
+import type { P3ModelEgressV1 } from "./p3-model-egress.js";
 import type {
 	RuntimeFileBridgePortV1,
 	RuntimeFileResultReceiptV1,
@@ -353,9 +354,31 @@ export interface RuntimeExternalActionAuthorization {
 export interface RuntimeExternalActionAuthorizationResult {
 	readonly relayKey?: string;
 	readonly revalidate?: () => void;
+	/**
+	 * #5810 p3 initial-installation preflight only (Spec §10.4.1): the one
+	 * constrained sender for this model operation/attempt.
+	 */
+	readonly modelEgress?: P3ModelEgressV1;
 }
 
-export type RuntimeModelCredentialResolver = () => Promise<string>;
+/** A credential, plus the constrained sender when the Host bound one. */
+export interface RuntimeModelAccessV1 {
+	readonly credential: string;
+	readonly modelEgress: P3ModelEgressV1;
+}
+
+export type RuntimeModelCredentialResolver = () => Promise<
+	string | RuntimeModelAccessV1
+>;
+
+/** Keep the original string credential unless the Host bound a sender. */
+export function runtimeModelAccessV1(
+	authorized: RuntimeExternalActionAuthorizationResult & { relayKey: string },
+): string | RuntimeModelAccessV1 {
+	return authorized.modelEgress
+		? { credential: authorized.relayKey, modelEgress: authorized.modelEgress }
+		: authorized.relayKey;
+}
 
 export type RuntimeExternalActionAuthorizer = (
 	action: RuntimeExternalActionAuthorization,

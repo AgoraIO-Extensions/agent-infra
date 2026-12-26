@@ -2,7 +2,6 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
-
 import type {
 	BrowserCapabilityBindingV1,
 	BrowserCapabilityDeclarationV1,
@@ -162,6 +161,8 @@ import {
 	validateRuntimeExecutionGrant,
 } from "./grant.js";
 import type { RuntimeGrantValidationOptionsV2 } from "./grant-v2.js";
+import type { P3ModelEgressV1 } from "./p3-model-egress.js";
+import type { P3PreflightHostV1 } from "./p3-preflight-host.js";
 import {
 	type ProviderDeploymentBinding,
 	projectProviderCapabilities,
@@ -222,6 +223,11 @@ export interface RuntimeWorkspaceCheckpointV1 {
 }
 
 export interface RuntimeHostOptions {
+	/**
+	 * Dedicated #5810 p3 preflight entry (Spec §10.4.1). When present, a model
+	 * credential is only released together with its constrained sender.
+	 */
+	p3PreflightV1?: P3PreflightHostV1;
 	workspaceCheckpoint?: RuntimeWorkspaceCheckpointV1;
 	/** Fixed Runtime Driver metadata selected by deployment admission. */
 	runtimeDriverBinding?: RuntimeDriverBinding;
@@ -2830,8 +2836,23 @@ export class RuntimeHost {
 			const entry = this.executionKeys.get(action.executionId);
 			if (!entry) runtimeAuthorizationDenied();
 			this.assertCurrentModelKey(action, entry.relayKey);
+			const preflight = this.options.p3PreflightV1;
+			if (preflight) {
+				let modelEgress: P3ModelEgressV1;
+				try {
+					modelEgress = preflight.egressFor(action, () =>
+						this.assertCurrentModelKey(action, entry.relayKey),
+					);
+				} catch {
+					runtimeAuthorizationDenied();
+				}
+				return { relayKey: entry.relayKey, modelEgress };
+			}
 			return { relayKey: entry.relayKey };
 		}
+		// Preflight mode releases no model credential outside the V4 binding.
+		if (action.kind === "model" && this.options.p3PreflightV1)
+			runtimeAuthorizationDenied();
 	}
 
 	private assertCurrentModelKey(

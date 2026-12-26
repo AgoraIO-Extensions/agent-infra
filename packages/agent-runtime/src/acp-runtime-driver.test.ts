@@ -14,7 +14,10 @@ import { fileURLToPath } from "node:url";
 import { RuntimeManifestV1Schema } from "@agent-infra/contracts/workload";
 import { expect, it, vi } from "vitest";
 import { GenericAcpRuntimeDriver } from "./acp-runtime-driver.js";
-import type { RuntimeNativeSkillCommandV1 } from "./driver.js";
+import type {
+	RuntimeModelCredentialResolver,
+	RuntimeNativeSkillCommandV1,
+} from "./driver.js";
 import { DurableJsonFile } from "./durable-json.js";
 import { DynamicConnectionRefusalV1 } from "./dynamic-connection.js";
 import {
@@ -949,7 +952,7 @@ it("refreshes the V4 authorization resolver on a reused ACP session", async () =
 	const path = await mkdtemp(join(tmpdir(), "acp-reuse-"));
 	let launches = 0;
 	let begins = 0;
-	let resolveCredential: (() => Promise<string>) | undefined;
+	let resolveCredential: RuntimeModelCredentialResolver | undefined;
 	const actions: string[] = [];
 	const driver = await GenericAcpRuntimeDriver.open({
 		path,

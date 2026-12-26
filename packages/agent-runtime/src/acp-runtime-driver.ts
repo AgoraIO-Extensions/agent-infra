@@ -17,6 +17,7 @@ import {
 import type {
 	RuntimeExternalActionAuthorization,
 	RuntimeExternalActionAuthorizationResult,
+	RuntimeModelCredentialResolver,
 } from "./driver.js";
 import {
 	type DynamicConnectionClientV1,
@@ -82,7 +83,7 @@ export interface GenericAcpRuntimeDriverOptions {
 		directory: string,
 		selection: RuntimeSelectionV1,
 		admit: () => Promise<void>,
-		resolveModelCredential?: () => Promise<string>,
+		resolveModelCredential?: RuntimeModelCredentialResolver,
 		openDiagnosticReceipt?: RuntimeMessagesTransportOptions["openDiagnosticReceipt"],
 		sessionScope?: string,
 		currentSession?: () => Pick<

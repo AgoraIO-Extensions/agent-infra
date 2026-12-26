@@ -12,6 +12,7 @@ import {
 import type {
 	RuntimeExternalActionAuthorization,
 	RuntimeExternalActionAuthorizationResult,
+	RuntimeModelCredentialResolver,
 } from "./driver.js";
 import {
 	type DynamicConnectionClientV1,
@@ -69,7 +70,7 @@ export interface PiRuntimeDriverOptions {
 		directory: string,
 		selection: RuntimeSelectionV1,
 		admit: () => Promise<void>,
-		resolveModelCredential?: () => Promise<string>,
+		resolveModelCredential?: RuntimeModelCredentialResolver,
 		openDiagnosticReceipt?: RuntimeMessagesTransportOptions["openDiagnosticReceipt"],
 		projectReads?: RuntimeMessagesTransportOptions["projectReads"],
 		openRequest?: RuntimeMessagesTransportOptions["openRequest"],

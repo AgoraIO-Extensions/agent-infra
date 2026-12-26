@@ -14215,6 +14215,9 @@ export class CodexRuntimeDriver implements RuntimeDriver {
 			...(authorization?.relayKey === undefined
 				? {}
 				: { credential: authorization.relayKey }),
+			...(authorization?.modelEgress
+				? { modelEgress: authorization.modelEgress }
+				: {}),
 			assertCurrent,
 			started: (startedAt) => record("started", { startedAt }),
 			finish: async (outcome) => {

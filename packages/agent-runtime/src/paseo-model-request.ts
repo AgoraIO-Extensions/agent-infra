@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { MessagesToolUse } from "./claude-messages-stream.js";
-import type { RuntimeExternalActionAuthorizer } from "./driver.js";
+import {
+	type RuntimeExternalActionAuthorizer,
+	runtimeModelAccessV1,
+} from "./driver.js";
 import type {
 	RuntimeMessagesTransportDiagnostic,
 	RuntimeMessagesTransportOptions,
@@ -63,7 +66,7 @@ export function paseoModelRequest(
 				if (!grant?.relayKey || !grant.revalidate)
 					throw new Error("RUNTIME_AUTHORIZATION_DENIED");
 				revalidate = grant.revalidate;
-				return grant.relayKey;
+				return runtimeModelAccessV1({ ...grant, relayKey: grant.relayKey });
 			},
 			revalidate() {
 				session.paseoConnectionTurn?.assertCurrent();

@@ -1,0 +1,2649 @@
+{
+  "components": {
+    "schemas": {
+      "P3PreflightAnswerV1": {
+        "additionalProperties": false,
+        "properties": {
+          "family": {
+            "enum": [
+              "A",
+              "AAAA"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "CNAME",
+              "address",
+              "NODATA"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resolver": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "startedAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ttlSeconds": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "resolver",
+          "name",
+          "family",
+          "kind",
+          "value",
+          "startedAt",
+          "ttlSeconds"
+        ],
+        "type": "object"
+      },
+      "P3PreflightApprovalRecordV1": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "approve",
+              "revoke"
+            ],
+            "type": "string"
+          },
+          "approvalRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "bindingSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "decisionRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expiresAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inputsSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "networkSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "notBefore": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "originalSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "purpose": {
+            "const": "p3-5810-approval",
+            "type": "string"
+          },
+          "seq": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          },
+          "witnessRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "v",
+          "purpose",
+          "action",
+          "seq",
+          "previous",
+          "approvalRef",
+          "bindingSha256",
+          "originalSha256",
+          "inputsSha256",
+          "networkSha256",
+          "notBefore",
+          "expiresAt",
+          "decisionRef",
+          "witnessRef"
+        ],
+        "type": "object"
+      },
+      "P3PreflightBindingV1": {
+        "additionalProperties": false,
+        "properties": {
+          "appSha": {
+            "pattern": "^[a-f0-9]{40}$",
+            "type": "string"
+          },
+          "approvalRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "approvalSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "authorizationRecordId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "containerId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "deadline": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evidenceSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "executionId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "executorSha": {
+            "pattern": "^[a-f0-9]{40}$",
+            "type": "string"
+          },
+          "grantId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "hostNonce": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "imageDigest": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "measureId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "packageSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "pendingAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "podUid": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "policyUid": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "requestDigest": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "rulesSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "runAttempt": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "runId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "template": {
+            "$ref": "#/components/schemas/P3PreflightTemplateV1"
+          }
+        },
+        "required": [
+          "approvalRef",
+          "approvalSha256",
+          "runId",
+          "runAttempt",
+          "executorSha",
+          "appSha",
+          "packageSha256",
+          "evidenceSha256",
+          "pendingAt",
+          "measureId",
+          "template",
+          "imageDigest",
+          "podUid",
+          "containerId",
+          "hostNonce",
+          "policyUid",
+          "rulesSha256",
+          "executionId",
+          "grantId",
+          "authorizationRecordId",
+          "requestDigest",
+          "deadline"
+        ],
+        "type": "object"
+      },
+      "P3PreflightCheckAcceptedV1": {
+        "additionalProperties": false,
+        "properties": {
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v"
+        ],
+        "type": "object"
+      },
+      "P3PreflightCheckPullRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "handoffSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "handoffSha256"
+        ],
+        "type": "object"
+      },
+      "P3PreflightCheckPullResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/P3PreflightCheckRequestV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "request"
+        ],
+        "type": "object"
+      },
+      "P3PreflightCheckRequestV1": {
+        "additionalProperties": false,
+        "properties": {
+          "attemptRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "deadline": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "handoffSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "nonce": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operationRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "purpose": {
+            "const": "p3-5810-check",
+            "type": "string"
+          },
+          "socketRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          },
+          "writeSeq": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "v",
+          "purpose",
+          "handoffSha256",
+          "operationRef",
+          "attemptRef",
+          "socketRef",
+          "writeSeq",
+          "nonce",
+          "deadline"
+        ],
+        "type": "object"
+      },
+      "P3PreflightCheckResultV1": {
+        "additionalProperties": false,
+        "properties": {
+          "checkSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "checkedAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "expiresAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "headSha": {
+            "pattern": "^[a-f0-9]{40}$",
+            "type": "string"
+          },
+          "purpose": {
+            "const": "p3-5810-result",
+            "type": "string"
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9_-]{86}$",
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "purpose",
+          "checkSha256",
+          "headSha",
+          "checkedAt",
+          "expiresAt",
+          "decision",
+          "signature"
+        ],
+        "type": "object"
+      },
+      "P3PreflightHandoffV1": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {
+            "$ref": "#/components/schemas/P3PreflightTargetV1"
+          },
+          "binding": {
+            "$ref": "#/components/schemas/P3PreflightBindingV1"
+          },
+          "observed": {
+            "$ref": "#/components/schemas/P3PreflightTargetV1"
+          },
+          "purpose": {
+            "const": "p3-5810-submit",
+            "type": "string"
+          },
+          "signature": {
+            "pattern": "^[A-Za-z0-9_-]{86}$",
+            "type": "string"
+          },
+          "submit": {
+            "additionalProperties": false,
+            "properties": {
+              "businessRequest": {
+                "additionalProperties": false,
+                "properties": {
+                  "agentId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "channelId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conversationId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "executionId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "executionSource": {
+                    "enum": [
+                      "web",
+                      "wecom",
+                      "platform-api",
+                      "eval"
+                    ],
+                    "type": "string"
+                  },
+                  "grant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "format": {
+                        "const": "runtime-execution-jws",
+                        "type": "string"
+                      },
+                      "schemaVersion": {
+                        "const": 4,
+                        "type": "number"
+                      },
+                      "token": {
+                        "maxLength": 262144,
+                        "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "schemaVersion",
+                      "format",
+                      "token"
+                    ],
+                    "type": "object"
+                  },
+                  "hostSessionRef": {
+                    "anyOf": [
+                      {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "input": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "attachments": {
+                            "items": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "text": {
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "text",
+                          "attachments"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "attachments": {
+                            "items": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "minItems": 1,
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "attachments"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "keyBinding": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "ciphertextRef": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "purpose": {
+                            "const": "personal",
+                            "type": "string"
+                          },
+                          "subjectId": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "version": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "purpose",
+                          "subjectId",
+                          "ciphertextRef",
+                          "version"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "ciphertextRef": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "purpose": {
+                            "const": "agent-default",
+                            "type": "string"
+                          },
+                          "subjectId": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "version": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "purpose",
+                          "subjectId",
+                          "ciphertextRef",
+                          "version"
+                        ],
+                        "type": "object"
+                      }
+                    ],
+                    "type": "object"
+                  },
+                  "operation": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "deliveryFence": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "executionDeliveryFence": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "execution",
+                          "message",
+                          "stop",
+                          "generation"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id",
+                      "deliveryFence",
+                      "executionDeliveryFence"
+                    ],
+                    "type": "object"
+                  },
+                  "principal": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "user",
+                          "application"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  },
+                  "requestId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "schemaVersion": {
+                    "const": 4,
+                    "type": "number"
+                  },
+                  "selection": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "modelOptionId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "reasoningLevel": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "schemaVersion": {
+                        "const": 1,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "schemaVersion",
+                      "modelOptionId",
+                      "reasoningLevel"
+                    ],
+                    "type": "object"
+                  },
+                  "sessionGeneration": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "traceId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "turnId": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "workspaceCheckpoint": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "baseSequence": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "operationId": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "sequence": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "operationId",
+                      "sequence",
+                      "baseSequence"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "schemaVersion",
+                  "requestId",
+                  "traceId",
+                  "principal",
+                  "executionSource",
+                  "channelId",
+                  "agentId",
+                  "conversationId",
+                  "executionId",
+                  "turnId",
+                  "sessionGeneration",
+                  "hostSessionRef",
+                  "operation",
+                  "grant",
+                  "keyBinding",
+                  "input",
+                  "selection"
+                ],
+                "type": "object"
+              },
+              "privateKeyField": {
+                "additionalProperties": false,
+                "properties": {
+                  "context": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "agentId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "channelId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "conversationId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "executionId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "executionSource": {
+                        "enum": [
+                          "web",
+                          "wecom",
+                          "platform-api",
+                          "eval"
+                        ],
+                        "type": "string"
+                      },
+                      "grantId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "hostSessionRef": {
+                        "anyOf": [
+                          {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "keyBinding": {
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "ciphertextRef": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "purpose": {
+                                "const": "personal",
+                                "type": "string"
+                              },
+                              "subjectId": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "version": {
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "purpose",
+                              "subjectId",
+                              "ciphertextRef",
+                              "version"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "ciphertextRef": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "purpose": {
+                                "const": "agent-default",
+                                "type": "string"
+                              },
+                              "subjectId": {
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "version": {
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991,
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "purpose",
+                              "subjectId",
+                              "ciphertextRef",
+                              "version"
+                            ],
+                            "type": "object"
+                          }
+                        ],
+                        "type": "object"
+                      },
+                      "operation": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "deliveryFence": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          },
+                          "executionDeliveryFence": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          },
+                          "id": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "execution",
+                              "message",
+                              "stop",
+                              "generation"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id",
+                          "deliveryFence",
+                          "executionDeliveryFence"
+                        ],
+                        "type": "object"
+                      },
+                      "principal": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "user",
+                              "application"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      },
+                      "requestDigest": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string"
+                      },
+                      "requestId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "sessionGeneration": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "traceId": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "turnId": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "requestId",
+                      "grantId",
+                      "requestDigest",
+                      "traceId",
+                      "principal",
+                      "executionSource",
+                      "channelId",
+                      "agentId",
+                      "conversationId",
+                      "executionId",
+                      "turnId",
+                      "sessionGeneration",
+                      "hostSessionRef",
+                      "operation",
+                      "keyBinding"
+                    ],
+                    "type": "object"
+                  },
+                  "keyDelivery": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "relayKey": {
+                        "maxLength": 8192,
+                        "minLength": 16,
+                        "pattern": "^[\\x21-\\x7e]+$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "relayKey"
+                    ],
+                    "type": "object"
+                  },
+                  "schemaVersion": {
+                    "const": 1,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "schemaVersion",
+                  "context",
+                  "keyDelivery"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "businessRequest",
+              "privateKeyField"
+            ],
+            "type": "object"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "purpose",
+          "submit",
+          "binding",
+          "baseline",
+          "observed",
+          "signature"
+        ],
+        "type": "object"
+      },
+      "P3PreflightMaterialV1": {
+        "additionalProperties": false,
+        "properties": {
+          "original": {
+            "$ref": "#/components/schemas/P3PreflightOriginalV1"
+          },
+          "packageSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "original",
+          "packageSha256"
+        ],
+        "type": "object"
+      },
+      "P3PreflightNonceRequestV1": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "P3PreflightNonceResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "hostNonce": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "hostNonce"
+        ],
+        "type": "object"
+      },
+      "P3PreflightOriginalV1": {
+        "additionalProperties": false,
+        "properties": {
+          "approvalRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/P3PreflightScopeV1"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/P3PreflightTargetV1"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "approvalRef",
+          "scope",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "P3PreflightPeerV1": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expiresAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "leafSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "verifiedAt": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address",
+          "leafSha256",
+          "verifiedAt",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "P3PreflightRecordV1": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "answers": {
+                "items": {
+                  "$ref": "#/components/schemas/P3PreflightAnswerV1"
+                },
+                "type": "array"
+              },
+              "at": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attemptRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "failure": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "maxLength": 1024,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "queries": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "maxLength": 1024,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "family": {
+                              "enum": [
+                                "A",
+                                "AAAA"
+                              ],
+                              "type": "string"
+                            },
+                            "resolver": {
+                              "maxLength": 1024,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "resolver",
+                            "family",
+                            "code"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "queries"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "handoffSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "operationRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "seq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "stage": {
+                "const": "dns",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "number"
+              }
+            },
+            "required": [
+              "v",
+              "handoffSha256",
+              "operationRef",
+              "attemptRef",
+              "seq",
+              "at",
+              "stage",
+              "answers",
+              "failure"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attemptRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "checkSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "handoffSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "operationRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "seq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "socketRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "stage": {
+                "const": "check",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "number"
+              },
+              "writeSeq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "handoffSha256",
+              "operationRef",
+              "attemptRef",
+              "seq",
+              "at",
+              "stage",
+              "socketRef",
+              "writeSeq",
+              "checkSha256"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attemptRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "authorizationBytes": {
+                "const": 0,
+                "type": "number"
+              },
+              "bodyBytes": {
+                "const": 0,
+                "type": "number"
+              },
+              "check": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "checkSha256": {
+                        "pattern": "^[a-f0-9]{64}$",
+                        "type": "string"
+                      },
+                      "socketRef": {
+                        "maxLength": 1024,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "writeSeq": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "socketRef",
+                      "writeSeq",
+                      "checkSha256"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "code": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "handoffSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "operationRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "seq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "stage": {
+                "const": "rejected",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "number"
+              }
+            },
+            "required": [
+              "v",
+              "handoffSha256",
+              "operationRef",
+              "attemptRef",
+              "seq",
+              "at",
+              "stage",
+              "code",
+              "check",
+              "authorizationBytes",
+              "bodyBytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attemptRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "authorizationBytes": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "bodyBytes": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "bytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "checkSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "handoffSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "operationRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "seq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "socketRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "stage": {
+                "const": "handed-off",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "number"
+              },
+              "writeSeq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "handoffSha256",
+              "operationRef",
+              "attemptRef",
+              "seq",
+              "at",
+              "stage",
+              "socketRef",
+              "writeSeq",
+              "checkSha256",
+              "bytes",
+              "authorizationBytes",
+              "bodyBytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "acceptedBytes": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "at": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attemptRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "checkSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "handoffSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "operationRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "seq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "socketRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "stage": {
+                "const": "flushed",
+                "type": "string"
+              },
+              "v": {
+                "const": 1,
+                "type": "number"
+              },
+              "writeSeq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "v",
+              "handoffSha256",
+              "operationRef",
+              "attemptRef",
+              "seq",
+              "at",
+              "stage",
+              "socketRef",
+              "writeSeq",
+              "checkSha256",
+              "acceptedBytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attemptRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "code": {
+                "anyOf": [
+                  {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "handoffSha256": {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              "operationRef": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "outcome": {
+                "enum": [
+                  "completed",
+                  "failed",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              "seq": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "stage": {
+                "const": "terminal",
+                "type": "string"
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "maximum": 599,
+                    "minimum": 100,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "v": {
+                "const": 1,
+                "type": "number"
+              }
+            },
+            "required": [
+              "v",
+              "handoffSha256",
+              "operationRef",
+              "attemptRef",
+              "seq",
+              "at",
+              "stage",
+              "outcome",
+              "code",
+              "status"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      },
+      "P3PreflightRecordsResponseV1": {
+        "additionalProperties": false,
+        "properties": {
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/P3PreflightRecordV1"
+            },
+            "type": "array"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "records"
+        ],
+        "type": "object"
+      },
+      "P3PreflightReferenceV1": {
+        "additionalProperties": false,
+        "properties": {
+          "approvalRef": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "originalSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "v": {
+            "const": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "v",
+          "approvalRef",
+          "originalSha256"
+        ],
+        "type": "object"
+      },
+      "P3PreflightScopeV1": {
+        "additionalProperties": false,
+        "properties": {
+          "appSha": {
+            "pattern": "^[a-f0-9]{40}$",
+            "type": "string"
+          },
+          "clusterUid": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "configurationVersion": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "installationId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "materialVersion": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "namespaceUid": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "slot": {
+            "const": "p3",
+            "type": "string"
+          },
+          "stage": {
+            "const": "install",
+            "type": "string"
+          },
+          "templates": {
+            "items": {
+              "$ref": "#/components/schemas/P3PreflightTemplateV1"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          }
+        },
+        "required": [
+          "slot",
+          "stage",
+          "clusterUid",
+          "namespaceUid",
+          "installationId",
+          "appSha",
+          "configurationVersion",
+          "materialVersion",
+          "templates"
+        ],
+        "type": "object"
+      },
+      "P3PreflightTargetV1": {
+        "additionalProperties": false,
+        "properties": {
+          "answers": {
+            "items": {
+              "$ref": "#/components/schemas/P3PreflightAnswerV1"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "origin": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/components/schemas/P3PreflightPeerV1"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "templateId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "trustSha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "templateId",
+          "origin",
+          "trustSha256",
+          "answers",
+          "peers"
+        ],
+        "type": "object"
+      },
+      "P3PreflightTemplateV1": {
+        "additionalProperties": false,
+        "properties": {
+          "configurationRevision": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "driver": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "modelId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "modelOptionId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "protocol": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reasoningLevel": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "runtimeConfigVersion": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "templateId": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "transport": {
+            "anyOf": [
+              {
+                "const": "paseo-sdk-pod",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "templateId",
+          "driver",
+          "transport",
+          "protocol",
+          "configurationRevision",
+          "runtimeConfigVersion",
+          "modelId",
+          "modelOptionId",
+          "reasoningLevel"
+        ],
+        "type": "object"
+      },
+      "ProtocolErrorV1": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "message": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "schemaVersion": {
+            "const": 1,
+            "type": "number"
+          },
+          "traceId": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "schemaVersion",
+          "code",
+          "message",
+          "retryable",
+          "traceId"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "RuntimeServiceBearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "Agent Infra RuntimeHost p3 Preflight Contract",
+    "version": "1.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/internal/runtime/p3-preflight/v1/checks/next": {
+      "post": {
+        "operationId": "pullP3PreflightCheckV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/P3PreflightCheckPullRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/P3PreflightCheckPullResponseV1"
+                }
+              }
+            },
+            "description": "RuntimeHost response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid RuntimeHost request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Execution Grant is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime session or operation is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Generation, fence, or operation conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost operation failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime or Driver is unavailable"
+          }
+        }
+      }
+    },
+    "/internal/runtime/p3-preflight/v1/checks/result": {
+      "post": {
+        "operationId": "returnP3PreflightCheckResultV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/P3PreflightCheckResultV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/P3PreflightCheckAcceptedV1"
+                }
+              }
+            },
+            "description": "RuntimeHost response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid RuntimeHost request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Execution Grant is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime session or operation is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Generation, fence, or operation conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost operation failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime or Driver is unavailable"
+          }
+        }
+      }
+    },
+    "/internal/runtime/p3-preflight/v1/nonce": {
+      "post": {
+        "operationId": "readP3PreflightNonceV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/P3PreflightNonceRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/P3PreflightNonceResponseV1"
+                }
+              }
+            },
+            "description": "RuntimeHost response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid RuntimeHost request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Execution Grant is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime session or operation is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Generation, fence, or operation conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost operation failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime or Driver is unavailable"
+          }
+        }
+      }
+    },
+    "/internal/runtime/p3-preflight/v1/records": {
+      "post": {
+        "operationId": "readP3PreflightRecordsV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/P3PreflightCheckPullRequestV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/P3PreflightRecordsResponseV1"
+                }
+              }
+            },
+            "description": "RuntimeHost response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid RuntimeHost request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Execution Grant is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime session or operation is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Generation, fence, or operation conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost operation failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime or Driver is unavailable"
+          }
+        }
+      }
+    },
+    "/internal/runtime/p3-preflight/v1/turns": {
+      "post": {
+        "operationId": "submitP3PreflightTurnV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/P3PreflightHandoffV1"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "hostSessionRef": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "operationId": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "result": {
+                      "anyOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "outcome": {
+                              "const": "accepted",
+                              "type": "string"
+                            },
+                            "status": {
+                              "enum": [
+                                "idle",
+                                "running",
+                                "completed",
+                                "failed",
+                                "cancelled",
+                                "unavailable",
+                                "unknown"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "status"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "outcome": {
+                              "const": "busy",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "outcome"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_TURN_NOT_ACTIVE",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Runtime turn is no longer active",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "rejected",
+                              "type": "string"
+                            },
+                            "retryable": {
+                              "const": false,
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message",
+                            "retryable"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_MODEL_SELECTION_UNSUPPORTED",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Runtime model selection is unsupported",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "rejected",
+                              "type": "string"
+                            },
+                            "retryable": {
+                              "const": false,
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message",
+                            "retryable"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_SESSION_BLOCKED",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Runtime session is blocked by an unconfirmed turn",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "rejected",
+                              "type": "string"
+                            },
+                            "retryable": {
+                              "const": false,
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message",
+                            "retryable"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_FILE_INPUT_REJECTED",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Runtime file input was rejected",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "rejected",
+                              "type": "string"
+                            },
+                            "retryable": {
+                              "const": false,
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message",
+                            "retryable"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_TURN_NOT_SUBMITTED",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Runtime turn was not submitted",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "rejected",
+                              "type": "string"
+                            },
+                            "reason": {
+                              "enum": [
+                                "file_input_unavailable",
+                                "session_preparation_failed"
+                              ],
+                              "type": "string"
+                            },
+                            "retryable": {
+                              "const": true,
+                              "type": "boolean"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message",
+                            "reason",
+                            "retryable"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "code": {
+                              "const": "RUNTIME_ACCEPTANCE_UNKNOWN",
+                              "type": "string"
+                            },
+                            "message": {
+                              "const": "Runtime command acceptance could not be confirmed",
+                              "type": "string"
+                            },
+                            "outcome": {
+                              "const": "unknown",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "code",
+                            "message"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "schemaVersion": {
+                      "const": 4,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "schemaVersion",
+                    "hostSessionRef",
+                    "operationId",
+                    "result"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "RuntimeHost response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Invalid RuntimeHost request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Execution Grant is not authorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime session or operation is unavailable"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Generation, fence, or operation conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "RuntimeHost operation failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtocolErrorV1"
+                }
+              }
+            },
+            "description": "Runtime or Driver is unavailable"
+          }
+        }
+      }
+    }
+  },
+  "security": [
+    {
+      "RuntimeServiceBearer": []
+    }
+  ]
+}

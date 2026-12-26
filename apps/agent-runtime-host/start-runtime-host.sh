@@ -27,6 +27,11 @@ case "$#:${1:-}" in
       *) exit 1 ;;
     esac
     ;;
+  # Dedicated #5810 p3 preflight entry (engineering Spec §10.4.1). The Host
+  # validates the four protected arguments itself.
+  5:--p3-preflight-v1)
+    exec /usr/bin/tini -s -- "$runtime_node" --disable-sigusr1 /app/dist/index.mjs "$@"
+    ;;
   2:--session-executor)
     case "$2" in
       init|run) exec /usr/bin/tini -s -- "$runtime_node" --disable-sigusr1 /app/dist/session-executor-runner.mjs "$2" ;;
