@@ -58,9 +58,10 @@ export function pinOrdinaryPreflight(slot: PreviewInstallationSlot, env: NodeJS.
 			env.PREVIEW_PRIVATE_SHA === snapshot.applicationSha && Date.now() < p3Deadline, p3SequenceError);
 		verifyPreviewOrdinaryDiffReadback({ descriptor: ordinary, phase: "apply", source: sourceIdentity });
 	}
-	const read = () => {
+	const read = (beforeRead?: () => void) => {
 		checkInput();
-		const prior = activeArchive(slot);
+		const prior = activeArchive(slot, beforeRead);
+		beforeRead?.();
 		assert(prior && prior.revision === String(revision) && !prior.snapshot.codexOnly &&
 			prior.snapshot.source === p3Application && prior.origin.branch === "main" &&
 			prior.origin.runId === String(run) && prior.origin.attempt === "1" &&
@@ -83,7 +84,7 @@ export function pinOrdinaryPreflight(slot: PreviewInstallationSlot, env: NodeJS.
 	}
 	checkTime();
 	function verifyArchive() {
-		const current = read();
+		const current = read(checkTime);
 		assert(current.encoded === original.encoded, "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
 		checkTime();
 		return current;
@@ -251,14 +252,18 @@ function confirmInitialAccounts(turn: ReturnType<typeof checkInitialTurn>, { raw
 	}
 }
 
-function checkInitialOriginals({ job, directory, initial }: Measurement) {
-	assert(initial && hash(privateBytesSync(join(directory, "submit-intent.json"))) === initial.intentSha256 &&
-		hash(privateBytesSync(join(directory, "owned-resource-identities.json"))) === initial.resourcesSha256 &&
-		hash(privateBytesSync(join(directory, "in-flight.json"))) === initial.checkpointSha256 &&
-		hash(privateBytesSync(join(directory, "template-model-preflight.receipt.json"))) === initial.rawSha256 &&
-		hash(privateBytesSync(join(directory, "template-validation-" + job.templateId + ".candidate.json"))) === initial.candidateSha256 &&
-		hash(privateBytesSync(join(directory, "template-model-validation.receipt.json"))) === initial.preflightSha256 &&
-		hash(privateBytesSync(join(directory, "runtime-capacity.receipt.json"))) === initial.capacitySha256,
+function checkInitialOriginals({ job, directory, initial }: Measurement, beforeRead?: () => void) {
+	function matches(name: string, digest: string) {
+		beforeRead?.();
+		return hash(privateBytesSync(join(directory, name))) === digest;
+	}
+	assert(initial && matches("submit-intent.json", initial.intentSha256) &&
+		matches("owned-resource-identities.json", initial.resourcesSha256) &&
+		matches("in-flight.json", initial.checkpointSha256) &&
+		matches("template-model-preflight.receipt.json", initial.rawSha256) &&
+		matches("template-validation-" + job.templateId + ".candidate.json", initial.candidateSha256) &&
+		matches("template-model-validation.receipt.json", initial.preflightSha256) &&
+		matches("runtime-capacity.receipt.json", initial.capacitySha256),
 	"PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 }
 
@@ -300,7 +305,7 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		}
 		window.check();
 		checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
-		confirmed.forEach(checkInitialOriginals);
+		for (const previous of confirmed) checkInitialOriginals(previous);
 		assert(privateBytesSync(file).equals(bytes) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
 		const measurement = initialMeasurement(batch.publicKey);
 		assert(!confirmed.some(item => item.job.initialMeasurement.measureId === measurement.measureId), failure);
@@ -589,10 +594,14 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	}
 	function checkReuse() {
 		if (!reuseOnly) return checkWithdrawal?.();
-		confirmedNamed.forEach(checkInitialOriginals);
-		const current = ordinary ? ordinary.readCurrent() : activeArchive(slot);
-		assert(prior && current && current.revision === prior.revision && current.encoded === prior.encoded &&
-			privateBytesSync(join(secrets, "config/worker/session-capacity.json")).equals(capacityBytes), failure);
+		// Every new read for reuse needs time left, including after a slow
+		// prior file or Helm command. Keep the final check after the last read.
+		checkTime();
+		for (const previous of confirmedNamed) checkInitialOriginals(previous, checkTime);
+		const current = ordinary ? ordinary.readCurrent() : activeArchive(slot, checkTime);
+		assert(prior && current && current.revision === prior.revision && current.encoded === prior.encoded, failure);
+		checkTime();
+		assert(privateBytesSync(join(secrets, "config/worker/session-capacity.json")).equals(capacityBytes), failure);
 		checkTime();
 	}
 	async function archive(snapshot: ResultSnapshot) {
@@ -602,9 +611,10 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		snapshot = { ...snapshot, files };
 		check();
 		checkReuse();
-		restore(secrets, sourceSha, true, snapshot);
+		// Finish validation and compression before changing any mounted input.
 		const encoded = pack(snapshot, []);
 		checkTime();
+		restore(secrets, sourceSha, true, snapshot);
 		return save(join(stage, "preflight-results"), encoded);
 	}
 	if (prior?.snapshot.source === sourceSha && prior.snapshot.capacity === inputHash && Boolean(prior.snapshot.codexOnly) === Boolean(compute)) {
@@ -751,28 +761,35 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	}
 	async function measurePaseo(row: typeof binding[number], kind: "claude-paseo" | "paseo-stdio") {
 		assert(singleValidator && assertCandidateCurrent, failure);
-		assertCandidateCurrent();
+		const checkTarget = () => {
+			if (namedP3) checkTime();
+			assertCandidateCurrent();
+		};
+		checkTarget();
 		checkReuse();
 		const stdioJob = kind === "paseo-stdio";
 		const scopedStage = join(stage, kind);
-		const [measurement] = await measure([row], scopedStage, assertCandidateCurrent, stdioJob);
+		const [measurement] = await measure([row], scopedStage, checkTarget, stdioJob);
 		assert(measurement, failure);
 		const { directory } = measurement;
 		const expectedReceipt = { ...expected(row, directory), ...(stdioJob && { paseoStdio: true }) };
 		if (namedP3) {
 			assert(measurement.named && measurement.job.templateId === row.id &&
 				!confirmedNamed.some(previous => previous.job.initialMeasurement.measureId === measurement.job.initialMeasurement.measureId), failure);
+			// The accepted Turn has already been accounted for in measureNamed.
+			// Reopening its originals for adoption is a separate operation.
 			confirmedNamed.push(measurement);
-			checkInitialOriginals(measurement);
+			checkInitialOriginals(measurement, checkTime);
 		}
 		const record = measurement.named?.item ??
 			await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), row.id, context);
 		const bytes = measurement.named?.capacity ?? readFileSync(join(directory, "runtime-capacity.receipt.json"));
+		if (namedP3) checkTime();
 		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)),
 			expectedReceipt, sourceSha, undefined, stdioJob ? policy : undefined);
 		const profile = profileFor(expectedReceipt, bytes);
 		checkCapacity(row, profile, bytes);
-		assertCandidateCurrent();
+		checkTarget();
 		checkReuse();
 		const adoptedAt = Date.now();
 		const { target, scope } = (() => {
