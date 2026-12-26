@@ -40,10 +40,18 @@ const singular = {
 	secret: "secrets",
 	serviceaccount: "serviceaccounts",
 };
+const pilotFixture = pilot
+	? await import("./pilot-preflight-fixture.mjs")
+	: undefined;
+const stage = (name) => pilotFixture?.mark(directory, name);
 const state = get();
 if (pilot) {
 	assert.equal(args[3], "agent-infra");
 	assert.notEqual(name, "production-preflight-results");
+	if (command === "create") stage("prepare");
+	if (command === "get" && args.includes("--ignore-not-found")) stage("lookup");
+	if (command === "get" && kind === "networkpolicy")
+		stage(state.networkPolicyReads ? "terminal" : "layout");
 }
 
 if (command === "get" && kind === "namespace") {
@@ -145,12 +153,16 @@ if (command === "get" && kind === "namespace") {
 			"fixture lookup fell outside a known resource",
 		);
 } else if (command === "delete" && kind === "--raw") {
+	stage("delete");
 	const key = name.split("/").slice(-2).join("/");
 	const original = state.resources[key];
 	assert.equal(input().preconditions.uid, original.metadata.uid);
+	if (pilot && failure === "last-delete" && key.startsWith("serviceaccounts/"))
+		process.exit(1);
 	delete state.resources[key];
 	save(state);
 } else if (command === "wait") {
+	stage(kind === "--for=condition=Ready" ? "ready" : "wait");
 	// The in-process registry reports ready immediately.
 	if (failure === "cleanup" && kind === "--for=condition=Ready") {
 		const path = join(job.outputDirectory, "owned-resource-identities.json");
@@ -162,6 +174,11 @@ if (command === "get" && kind === "namespace") {
 } else if (command === "exec") {
 	const script = args[args.indexOf("-e") + 1];
 	if (script.includes("createHash")) {
+		if (pilot) {
+			stage(state.pilotModuleRead ? "module-recheck" : "module");
+			state.pilotModuleRead = true;
+			save(state);
+		}
 		// The parent reads the hash before the runner independently rechecks it.
 		if (failure === "kubectl-stderr") {
 			if (state.moduleHashRead) {
@@ -180,6 +197,7 @@ if (command === "get" && kind === "namespace") {
 	else if (failure === "journal" && args.at(-1) === "model-facts")
 		reply("synthetic private model facts payload");
 	else {
+		stage(args.at(-1) === "model-facts" ? "model-facts" : "session");
 		const parts = args.slice(args.indexOf("-e") + 2);
 		parts[0] = join(directory, parts[0].split("/").at(-1));
 		reply(
@@ -189,6 +207,7 @@ if (command === "get" && kind === "namespace") {
 		);
 	}
 } else if (command === "port-forward") {
+	stage("forward");
 	const [addressFlag, address, podRef, mapping] = operands;
 	assert.equal(addressFlag, "--address");
 	assert.equal(address, "127.0.0.1");
@@ -218,20 +237,27 @@ if (command === "get" && kind === "namespace") {
 	const hostSessionRef = "fixture-runtime-session";
 	const witness = join(directory, "requests.json");
 	const counters = { accepted: 0, rejected: 0 };
-	createServer(async (request, response) => {
+	const server = createServer(async (request, response) => {
 		const send = (status, body) =>
 			response
 				.writeHead(status, { "content-type": "application/json" })
 				.end(JSON.stringify(body));
-		if (request.url === "/healthz") return send(200, {});
+		if (request.url === "/healthz") {
+			stage("health");
+			return send(200, {});
+		}
 		if (request.headers.authorization !== `Bearer ${token}`)
 			return send(401, {});
 		let raw = "";
 		for await (const part of request) raw += part;
 		const body = JSON.parse(raw);
-		if (body === null)
+		if (body === null) {
+			stage(request.url.endsWith("/turns") ? "turn-probe" : "events-probe");
+			if (pilot && failure === "forward-disconnect") return response.destroy();
 			return send(400, { schemaVersion: 1, code: "RUNTIME_REQUEST_INVALID" });
+		}
 		if (request.url === "/internal/runtime/v4/turns") {
+			stage("submit");
 			let original;
 			try {
 				original = (await validate(body)).request;
@@ -294,6 +320,7 @@ if (command === "get" && kind === "namespace") {
 					],
 				}),
 			);
+			stage("accepted");
 			counters.accepted++;
 			writeFileSync(witness, JSON.stringify(counters));
 			return send(200, {
@@ -306,6 +333,7 @@ if (command === "get" && kind === "namespace") {
 		assert(
 			request.url === "/internal/runtime/v4/events/read" && existsSync(witness),
 		);
+		stage("events");
 		if (failure === "events") {
 			return response
 				.writeHead(200, { "content-type": "application/json" })
@@ -313,7 +341,10 @@ if (command === "get" && kind === "namespace") {
 		}
 		const event = {
 			schemaVersion: 1,
-			executionId: body.executionId,
+			executionId:
+				pilot && failure === "event-mismatch"
+					? "synthetic-private"
+					: body.executionId,
 			occurredAt: new Date().toISOString(),
 		};
 		return send(200, {
@@ -337,9 +368,14 @@ if (command === "get" && kind === "namespace") {
 				},
 			],
 		});
-	}).listen(Number(localPort), address, () => {
-		reply(`Forwarding from ${address}:${localPort} -> ${remotePort}\n`);
 	});
+	const announce = () =>
+		reply(`Forwarding from ${address}:${localPort} -> ${remotePort}\n`);
+	if (pilotFixture) {
+		await pilotFixture.listenForward(directory, localPort, server);
+		stage("bound");
+		announce();
+	} else server.listen(Number(localPort), address, announce);
 } else {
 	throw new Error(`Unsupported isolated fixture command ${command} ${kind}`);
 }
