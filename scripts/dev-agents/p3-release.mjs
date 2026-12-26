@@ -132,10 +132,14 @@ function mainHead(get) {
 	return branch.commit.sha;
 }
 
+function permitHistoryPath(head) {
+	return `commits?sha=${head}&path=${permitPath}&per_page=2`;
+}
+
 function reviewedPermit(get, head, caller, historyHeads = []) {
 	// Exactly one addition in the whole history of this single-use path.
 	// Editing, deleting or restoring it cannot restart the validity window.
-	const history = get(`commits?sha=${head}&path=${permitPath}&per_page=2`);
+	const history = get(permitHistoryPath(head));
 	assert(
 		Array.isArray(history) && history.length === 1 && sha.test(history[0].sha),
 	);
@@ -980,8 +984,17 @@ function authorizeInstall(context, caller, head, reserved) {
 	const { live, root, thread, get, dir } = context;
 	const action = reserved ? "deploy" : "reserve";
 	const code = checkRecoveryHead(get, head, true);
-	const review = installation(get, head, caller, action, live.now());
-	const historical = reviewedPermit(get, head, caller, [recoveryHead]);
+	// Both reviews check the same immutable history at this exact commit.
+	// Share only that response. The independent reread below uses get directly.
+	const historyPath = permitHistoryPath(head);
+	let history;
+	function firstRound(path) {
+		if (path !== historyPath) return get(path);
+		history ??= get(path);
+		return history;
+	}
+	const review = installation(firstRound, head, caller, action, live.now());
+	const historical = reviewedPermit(firstRound, head, caller, [recoveryHead]);
 	assert(historical.merge === originalHead && historical.number === 6060);
 	checkApplication(get);
 	const actor = live.github("user").id;
@@ -1045,9 +1058,10 @@ function authorizeInstall(context, caller, head, reserved) {
 	}
 	return {
 		check() {
-			// Claim once before the final independent reads. A crash or a lost
-			// check leaves an empty, non-reusable claim, never a submitted time.
 			const submission = join(dir, "submit.deploy");
+			// Do not consume the claim if even the next read cannot start.
+			// Expiry during the independent reads still leaves the claim in place.
+			live.readTimeout();
 			const fd = openSync(submission, "wx", 0o600);
 			try {
 				const current = reread();

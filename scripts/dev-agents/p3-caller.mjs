@@ -64,15 +64,18 @@ export function localSources() {
 	const gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find(existsSync);
 
 	const deadline = performance.now() + 55_000;
-	function read(program, args, environment, parse = JSON.parse) {
+	function readTimeout() {
 		const timeout = Math.min(5000, Math.floor(deadline - performance.now()));
 		assert(timeout > 0);
+		return timeout;
+	}
+	function read(program, args, environment, parse = JSON.parse) {
 		return parse(
 			execFileSync(program, args, {
 				env: environment,
 				cwd: home,
 				encoding: "utf8",
-				timeout,
+				timeout: readTimeout(),
 				killSignal: "SIGKILL",
 				maxBuffer: 2 * 1024 * 1024,
 				stdio: ["ignore", "pipe", "ignore"],
@@ -104,6 +107,7 @@ export function localSources() {
 		env,
 		thread: context.CODEX_THREAD_ID,
 		artifacts,
+		readTimeout,
 		now: Date.now,
 		github: (path) =>
 			read(
