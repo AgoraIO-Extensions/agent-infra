@@ -1147,29 +1147,35 @@ async function authorize(context, { request, stem }, reserved) {
 	};
 }
 
-function receipt(dir, stem, id, intent, requireNumber = true) {
+function receipt(dir, stem, id, intent, original) {
 	const raw = readMarker(join(dir, `submit.${stem}`));
 	const submit = JSON.parse(raw);
+	const submission = hash(raw);
 	assert(
-		submit.stem === stem &&
+		(!original || original.submission === submission) &&
+			submit.stem === stem &&
 			readMarker(join(dir, `${stem}.intent`)) === JSON.stringify(intent) &&
 			submit.intent === hash(JSON.stringify(intent)) &&
 			Number.isSafeInteger(submit.at) &&
 			submit.at >= intent.at &&
 			readMarker(join(dir, `response.${stem}`)) ===
-				JSON.stringify({ submission: hash(raw), workflow_run_id: id }) &&
-			(!requireNumber || readMarker(join(dir, `${stem}.run`)) === `${id}\n`),
+				JSON.stringify({ submission, workflow_run_id: id }) &&
+			((original?.unnumbered && absent(dir, `${stem}.run`)) ||
+				readMarker(join(dir, `${stem}.run`)) === `${id}\n`),
 	);
 	return submit.at;
 }
 
-function findReceipt(dir, id) {
-	const matches = [];
+function findReceipt(dir, id, unnumbered = false) {
+	let reply;
+	let number;
 	for (const file of readdirSync(dir)) {
 		if (file.startsWith("response.")) {
 			const response = JSON.parse(readMarker(join(dir, file)));
-			if (response.workflow_run_id === id)
-				matches.push(file.slice("response.".length));
+			if (response.workflow_run_id === id) {
+				assert(reply === undefined);
+				reply = file.slice("response.".length);
+			}
 		}
 		if (!file.endsWith(".run")) continue;
 		const stem = file.slice(0, -4);
@@ -1177,10 +1183,15 @@ function findReceipt(dir, id) {
 		assert(
 			stepFor(stem) && positive(Number(raw)) && raw === `${Number(raw)}\n`,
 		);
-		if (raw === `${id}\n`) matches.push(stem);
+		if (raw === `${id}\n`) {
+			assert(number === undefined);
+			number = stem;
+		}
 	}
-	assert(matches.length === 2 && matches[0] === matches[1]);
-	return matches[0];
+	// A step may reconcile its sole durable reply before the number lands.
+	// It still cannot share that id with a different reply or number.
+	assert(reply && (number === reply || (unnumbered && number === undefined)));
+	return reply;
 }
 
 // A deleted permit is a positive withdrawal signal. A failed read, changed
@@ -1254,19 +1265,20 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 	);
 	// The response may have been flushed just before the process lost its
 	// numeric marker. Only reconcile may read that original response alone.
-	const missing = command.stem && absent(dir, `${stem}.run`);
-	if (missing && absent(dir, `response.${stem}`)) return { stem };
-	const id =
-		command.id ??
-		JSON.parse(readMarker(join(dir, `response.${stem}`))).workflow_run_id;
+	const unnumbered = command.stem !== undefined && absent(dir, `${stem}.run`);
+	if (unnumbered && absent(dir, `response.${stem}`)) return { stem };
+	const response = JSON.parse(readMarker(join(dir, `response.${stem}`)));
+	const id = response.workflow_run_id;
+	const original = { submission: response.submission, unnumbered };
 	assert(
 		positive(id) &&
+			(command.id === undefined || id === command.id) &&
 			!historicalPairs.has(id) &&
-			(missing || findReceipt(dir, id) === stem),
+			findReceipt(dir, id, unnumbered) === stem,
 	);
 	if (request.previousRun) assert(id > request.previousRun);
 	if (namespaceRun) assert(id > namespaceRun);
-	const at = receipt(dir, stem, id, intent, !missing);
+	const at = receipt(dir, stem, id, intent, original);
 	if (review) review.check("deploy", at, intent.until);
 	else checkTime(at, permit.start);
 	assert(at <= live.now());
@@ -1281,6 +1293,7 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 		stem,
 		intent,
 		assignment: owner,
+		original,
 		at,
 		actor,
 		revoked,
@@ -1367,8 +1380,13 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 	const ticket = JSON.stringify({
 		id,
 		attempt: 1,
-		submission: hash(readMarker(join(dir, `submit.${owner.stem}`))),
+		submission: owner.original.submission,
 	});
+	const verifyReceipt = () => {
+		const { stem, intent, original } = owner;
+		assert(findReceipt(dir, id, original.unnumbered) === stem);
+		assert(receipt(dir, stem, id, intent, original) === owner.at);
+	};
 	// A remote lookup can outlive the original checkout or either binding.
 	// Repeat the same ownership check before cancellation and before recording
 	// a readback, including when reconcile was invoked on its own.
@@ -1389,11 +1407,9 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 			verifyOwnership();
 			checkDirectory(dir);
 			assert(
-				readMarker(claim) === ticket &&
-					absent(dir, `cancel.${id}.result`) &&
-					findReceipt(dir, id) === owner.stem &&
-					receipt(dir, owner.stem, id, owner.intent) === owner.at,
+				readMarker(claim) === ticket && absent(dir, `cancel.${id}.result`),
 			);
+			verifyReceipt();
 			cancellation = active ? cancelOnce(live, id) : "not-sent";
 			writeFileSync(
 				outcome,
@@ -1427,6 +1443,13 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 	};
 	verifyOwnership();
 	checkDirectory(dir);
+	try {
+		verifyReceipt();
+	} catch {
+		// Keep the one cancellation outcome. A changed original cannot
+		// support a terminal observation, even if the remote run finished.
+		return { id, cancellation, terminal: false };
+	}
 	writeFileSync(
 		join(dir, `readback.${id}.${randomUUID()}`),
 		JSON.stringify({ ticket: hash(ticket), at: live.now(), ...observation }),
