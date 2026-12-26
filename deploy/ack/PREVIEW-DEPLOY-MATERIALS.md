@@ -250,13 +250,24 @@ runner 才在提交意图落盘后从模型 Pod 逐解析器核 A、AAAA、CNAME
 后续观察即使通过仍报 `PREFLIGHT_RUNTIME_PROTOCOL_UNSUPPORTED`，保留 `modelConnection=unproven`，
 未交出该轮模型请求。不要在后续版本按这份探针回执判定放行。
 
-**本次 p3。** `64d2e246` 的默认写入器仍在 pending 通过前拒绝。单独核对后续 runner 时，首装和具名分支
-均在交出 V4 请求前报 `PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN`。外层只按原意图记录 `"submitted":"unknown"`
-或 `unavailable`，子进程退出码为零也不能确认受理或进入下一笔。
-上述拒绝均不能证明更早的取件或写入未受理。普通首装、本机停派、原运行取消与业务撤权见
-[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)。
-中断后按原号核各次尝试、作业及已受理效果，取消请求不证明已停止。失答只在原权限内查原件，缺证保留未知。
-不补派、不换包、不重交 V4 或先续权再查，不用浏览器采样或历史归档补证。
+`64d2e246` 也曾在 pending 通过前拒绝。该版单独核对首装和具名 runner 时，两者均在 V4 请求前报
+`PREVIEW_INITIAL_DISPATCH_ORDER_UNPROVEN`。这些旧拒绝不能证明更早的取件或写入未受理。
+
+**本次 p3 普通首装（`19779f8a`）。** 依[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)
+区分本机停派、原运行取消和业务撤权。按原 run/attempt、作业及 Execution 核对最早失败步骤和已受理效果。
+
+1. 先核原发布组的当次用途和原签发及材料方的试跑授权。由[原材料引用](#受保护配置引用)核同一安装与实际 UID、
+   配置和材料版本，回到原签发端核本款模型和版本、原付款归属、当期用权、有效期与撤权。
+   [原 21/21 项](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-7943382500)只证当时供应和绑定，
+   [材料投影](preview-deploy-materials.ts)检查绑定和来源变化，均不证明本次可以交付 Key。缺证停在发送前，不取员工申请补证。
+2. 若已通过 pending 并走到 `runtime-submit`，[runner](template-model-preflight-runner.mts)写入独占意图后复核实例与策略。
+   首装分支未交付 Key，[`submitInitialTurn`](preview-initial-measurement.ts) 在发出 V4 请求前固定报
+   `PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE`。这说明该分支尚未接通，不能据此认定原授权已撤销。
+3. [两层返回和原件核对](preview-template-preflight.ts)与业务受理分开。按原意图、Runtime 原答和同回合事实逐笔核操作、
+   尝试、结果及用量，分别核终态与每件资源的清理。外层即使记下 `"submitted":"accepted"`，也不能凭它证明模型受理或结清。
+   后续 `readInitialAccount` 固定抛错，外层还要求已结和非空用量，均按实现缺口处理。用量未报或费用待核不抹去已证结果。
+4. `"submitted":"unknown"`、`unavailable`、零退出码或取消请求均不能单独证明效果。受理、结果或清理未明只在原权限内按原号核回，
+   不进下一款。外层不换包、换号或换目录补派，内层不因转发中断重启，不重交 V4 或先续权再查，不用浏览器采样或历史归档补证。
 
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、
