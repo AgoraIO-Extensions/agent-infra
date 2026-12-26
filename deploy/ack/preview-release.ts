@@ -166,20 +166,28 @@ function mainHead(actions: Actions): string {
 }
 
 type Selection = Pick<ParentRequest["binding"], "slot" | "mainSha" | "sourceSha" | "browserDeclarationSha256" | "p3Stage"> & { parentRunId?: number };
+type InstalledPrepare = { id: number; attempt: number; head: string };
 
-async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId, browserDeclarationSha256, p3Stage }: Selection) {
+function workflowRuns(actions: Actions, definition: Workflow, filter: string, error?: string) {
+	const pages: { workflow_runs: Run[]; total_count?: number }[] = actions.api(
+		`actions/workflows/${definition.id}/runs?event=${definition.event}&branch=main&${filter}&per_page=100`, true);
+	const rows = pages.flatMap(page => page.workflow_runs);
+	if (error) assert(pages.length && pages.every(page => Array.isArray(page.workflow_runs) &&
+		(page.total_count === undefined || page.total_count === rows.length)) &&
+		new Set(rows.map(run => run.id)).size === rows.length, error);
+	return rows;
+}
+
+async function reusable(actions: Actions, definition: Workflow, { slot, mainSha, sourceSha, parentRunId, browserDeclarationSha256, p3Stage }: Selection, pinned?: InstalledPrepare) {
 	const install = p3Stage === "install";
-	const list = (filter: string): Run[] => {
-		const pages: { workflow_runs: Run[]; total_count?: number }[] = actions.api(`actions/workflows/${definition.id}/runs?event=workflow_dispatch&branch=main&${filter}&per_page=100`, true);
-		const rows = pages.flatMap(page => page.workflow_runs);
-		if (install) assert(pages.length && pages.every(page => Array.isArray(page.workflow_runs) &&
-			(page.total_count === undefined || page.total_count === rows.length)) &&
-			new Set(rows.map(run => run.id)).size === rows.length, "PREVIEW_PREPARE_LOOKUP_FAILED");
-		return rows;
-	};
-	const runs = list("head_sha=" + mainSha).filter((run) => run.head_sha === mainSha);
+	const list = (filter: string) => workflowRuns(actions, definition, filter, install || pinned ? "PREVIEW_PREPARE_LOOKUP_FAILED" : undefined);
+	// A follow-on must select the original producer in its original listing.
+	// The executor still has to be the current protected main.
+	const lookupHead = pinned?.head ?? mainSha;
+	const runs = list("head_sha=" + lookupHead).filter((run) => run.head_sha === lookupHead);
 	const tip = mainHead(actions);
-	if (tip !== mainSha) {
+	if (pinned) assert(tip === mainSha && slot === "p3", p3SequenceError);
+	else if (tip !== mainSha) {
 		assert(parentRunId, p3SequenceError);
 		// A previous dispatch from this parent can have started on a later main.
 		const parent = actions.api(`actions/runs/${parentRunId}`);
@@ -190,9 +198,9 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 	let awaitingSource = false;
 	let lookupFailed = false;
 	for (const run of runs) {
-		if (install && run.display_title === definition.title) assert(trusted(run, definition), "PREVIEW_PREPARE_LOOKUP_FAILED");
+		if ((install || pinned) && run.display_title === definition.title) assert(trusted(run, definition), "PREVIEW_PREPARE_LOOKUP_FAILED");
 		if (!trusted(run, definition) || (run.status === "completed" && run.conclusion !== "success")) continue;
-		if (run.head_sha !== mainSha && (actions.api(`compare/${mainSha}...${run.head_sha}`).status !== "ahead" ||
+		if (run.head_sha !== lookupHead && (actions.api(`compare/${mainSha}...${run.head_sha}`).status !== "ahead" ||
 			(run.head_sha !== tip && actions.api(`compare/${run.head_sha}...${tip}`).status !== "ahead"))) continue;
 		let sourceMatched = false;
 		try {
@@ -201,6 +209,7 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 			const hint = listed.find((item) => /^preview-source-[1-9]\d*$/u.test(item.name) &&
 				Number(item.name.slice("preview-source-".length)) <= run.run_attempt && !item.expired);
 			if (!hint) {
+				assert(!pinned, p3SequenceError);
 				if (run.status !== "completed") awaitingSource = true;
 				else if (install) throw new Error("PREVIEW_ARTIFACT_MISSING");
 				continue;
@@ -208,9 +217,13 @@ async function reusable(actions: Actions, definition: Workflow, { slot, mainSha,
 			const source = jsonObject(readReceipt(actions, run, listed, hint.name, "preview-source.json"), "PREVIEW_ARTIFACT_INVALID");
 			sourceMatched = matchesSource(source, slot, run.head_sha, sourceSha, browserDeclarationSha256);
 			if (!sourceMatched) continue;
-			if (completed(run)) await preparePlan(actions, run, listed, slot, sourceSha, browserDeclarationSha256);
+			// existingP3Release verifies the full plan against the current run
+			// and the installed manifests before accepting this selection.
+			if (pinned) assert(run.id === pinned.id && run.run_attempt === pinned.attempt && completed(run), p3SequenceError);
+			else if (completed(run)) await preparePlan(actions, run, listed, slot, sourceSha, browserDeclarationSha256);
 			return run;
 		} catch (error) {
+			if (pinned) throw error;
 			// Once this install's source matches, a failed plan cannot justify
 			// selecting a different run or issuing a replacement dispatch.
 			if (install && sourceMatched) {
@@ -316,40 +329,68 @@ function dispatchMirror(actions: Actions, env: NodeJS.ProcessEnv, binding: Paren
 	return dispatchedAt;
 }
 
-// A later dispatch must reach the previous release through the normal
-// selector at the current tip. No checkpoint, dispatch or polling fallback.
+function successfulP3Apply(run: Run, definition: Workflow, actions: Actions) {
+	const jobs = previewAttemptJobs(run.id, run.run_attempt, actions.api);
+	assert(installedPrepareAttempt(run, definition, actions, jobs) === 1, p3SequenceError);
+	const prepare = jobs.find(job => job.name === "prepare")!;
+	const writes = jobs.filter(job => job.name === "write / apply");
+	const apply = writes[0];
+	const steps = apply?.steps?.filter(step => step.name === "Apply preview command");
+	assert(writes.length === 1 && apply && positive(apply.id) && new Set(jobs.map(job => job.id)).size === jobs.length &&
+		apply.head_sha === run.head_sha && apply.status === "completed" && apply.conclusion === "success" &&
+		Date.parse(apply.started_at) >= Date.parse(prepare.completed_at ?? "") &&
+		Date.parse(apply.completed_at ?? "") >= Date.parse(apply.started_at) &&
+		steps?.length === 1 && steps[0]?.status === "completed" && steps[0].conclusion === "success", p3SequenceError);
+}
+
+// A successful Apply identifies the producer. The caller independently
+// checks current admission. This path never dispatches or polls.
 export async function existingP3Release(actions: Actions, head: string, sequence: { previous: number; stage: string; registry?: string; ordinaryDigest?: string }) {
 	const binding = { slot: "p3" as const, mainSha: head, sourceSha: p3Application,
 		branchSha256: p3Branch, browserDeclarationSha256: p3Declaration };
 	assert(sequence.stage !== "install" && mainHead(actions) === head && positive(sequence.previous), p3SequenceError);
 	const definition = workflow(actions, "deploy-preview.yml", "Deploy preview", "workflow_dispatch", "deploy-preview | p3 | deploy");
 	const route = "actions/runs/" + sequence.previous;
-	const run: Run = actions.api(route);
+	const run: Run = { ...actions.api(route) };
 	const attempt: Run = actions.api(route + "/attempts/1");
 	for (const row of [run, attempt]) assert(trusted(row, definition) && row.id === sequence.previous &&
 		row.run_attempt === 1 && row.head_sha === run.head_sha && completed(row), p3SequenceError);
 	if (run.head_sha !== binding.mainSha) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${binding.mainSha}`));
-	assert(installedPrepareAttempt(run, definition, actions) === 1, p3SequenceError);
+	successfulP3Apply(run, definition, actions);
 	const listed = artifacts(actions, run);
 	const parent = jsonObject(readReceipt(actions, run, listed, "preview-parent-source-1", parentFile), p3SequenceError);
 	const release = JSON.parse(readReceipt(actions, run, listed, "preview-release-1", "preview-release.json"));
 	const index = p3SequenceStages.findIndex(stage => stage === sequence.stage);
 	const expectedPrior = sequence.stage === "ordinary" ? "install" : sequence.stage === "codex" && parent.p3Stage === "install" ? "install" : p3SequenceStages[index - 1];
-	assert(index > 0 && parent.p3Stage === expectedPrior && (sequence.stage === "ordinary" || !sequence.ordinaryDigest || parent.ordinaryDiffDigest === sequence.ordinaryDigest) && parent.parentRunId === run.id &&
-		parent.parentAttempt === 1 && parent.branchSha256 === binding.branchSha256 &&
+	assert(index > 0 && parent.p3Stage === expectedPrior && parent.parentRunId === run.id &&
+		parent.parentAttempt === 1 && positive(parent.previousRun) && parent.previousRun < run.id && parent.branchSha256 === binding.branchSha256 &&
 		matchesSource(parent, "p3", run.head_sha, binding.sourceSha, binding.browserDeclarationSha256) &&
 		release.source?.sha === binding.sourceSha && release.source.repository === repository &&
 		release.source.previewSlot === "p3" && release.source.branchSha256 === binding.branchSha256 &&
-		release.source.releaseRun === parent.prepareRunId && positive(parent.prepareRunId) && positive(release.source.attempt),
+		release.source.releaseRun === parent.prepareRunId && positive(parent.prepareRunId) &&
+		positive(parent.prepareAttempt) && release.source.attempt === parent.prepareAttempt &&
+		typeof parent.prepareHeadSha === "string" && sha40.test(parent.prepareHeadSha) &&
+		(parent.prepareOrigin === "reused" || (parent.p3Stage === "install" && parent.prepareOrigin === "dispatched" && parent.prepareAttempt === 1)),
 		p3SequenceError);
+	if (parent.p3Stage === "ordinary") assert(typeof parent.ordinaryDiffDigest === "string" && /^[a-f0-9]{64}$/u.test(parent.ordinaryDiffDigest), p3SequenceError);
+	// The local guard only asks about reuse. Freeze and Resolve also have
+	// the protected projection, including whether an ordinary change exists.
+	if (sequence.stage !== "ordinary" && (sequence.registry !== undefined || sequence.ordinaryDigest !== undefined))
+		assert(parent.ordinaryDiffDigest === sequence.ordinaryDigest, p3SequenceError);
+	if (parent.prepareHeadSha !== run.head_sha) {
+		// A child may have started on a later main during the initial dispatch.
+		// Each subsequent parent must instead descend from the frozen child.
+		const [base, tip] = parent.p3Stage === "install" ? [run.head_sha, parent.prepareHeadSha] : [parent.prepareHeadSha, run.head_sha];
+		assert(actions.api(`compare/${base}...${tip}`).status === "ahead", p3SequenceError);
+	}
 	installedManifestImages(release.manifests, binding.sourceSha);
 	const build = prepareWorkflow(actions, "p3");
-	const id = (await reusable(actions, build, binding))?.id;
-	assert(id === parent.prepareRunId && mainHead(actions) === binding.mainSha, p3SequenceError);
-	assert(positive(id), p3SequenceError);
-	const selected: Run = actions.api("actions/runs/" + id);
-	assert(trusted(selected, build) && selected.id === id && selected.head_sha === binding.mainSha &&
-		selected.run_attempt === release.source.attempt && completed(selected), p3SequenceError);
+	const installed = { id: parent.prepareRunId, attempt: parent.prepareAttempt, head: parent.prepareHeadSha };
+	const { id } = installed;
+	assert((await reusable(actions, build, binding, installed))?.id === id, p3SequenceError);
+	const selected: Run = { ...actions.api("actions/runs/" + id) };
+	assert(trusted(selected, build) && selected.id === id && selected.head_sha === installed.head &&
+		selected.run_attempt === installed.attempt && completed(selected), p3SequenceError);
 	const plan = await preparePlan(actions, selected, artifacts(actions, selected), "p3", p3Application, p3Declaration);
 	assert(plan.status === "planned" && plan.previewRegistryPrefixSha256 && plan.previewRegistryPrefixSha256 === parent.registry &&
 		(!sequence.registry || parent.registry === sequence.registry), p3SequenceError);
@@ -357,20 +398,32 @@ export async function existingP3Release(actions: Actions, head: string, sequence
 	assert(Number.isFinite(finished) && finished >= Date.parse(selected.run_started_at), p3SequenceError);
 	const mirror = workflow(actions, "mirror-images.yml", "Mirror images", "workflow_run", `workflow_run | mirror-images | main | ${id}`);
 	const created = encodeURIComponent(">=" + new Date(finished).toISOString());
-	const pages = actions.api(`actions/workflows/${mirror.id}/runs?event=workflow_run&branch=main&created=${created}&per_page=100`, true);
-	const rows: Run[] = pages.flatMap((page: {workflow_runs: Run[]}) => page.workflow_runs);
+	const rows = workflowRuns(actions, mirror, "created=" + created, p3SequenceError);
 	const matches = rows.filter(row => row.display_title === mirror.title);
-	const automatic = matches[0];
-	assert(matches.length === 1 && automatic && trusted(automatic, mirror) && completed(automatic) &&
+	assert(matches.length === 1, p3SequenceError);
+	const automatic = { ...matches[0]! };
+	assert(trusted(automatic, mirror) && completed(automatic) &&
 		Date.parse(automatic.created_at) >= finished, p3SequenceError);
 	assertSourceOnMain(actions.api(`compare/${automatic.head_sha}...${head}`));
 	const producer = mirrorProducer(actions, automatic, mirror, selected, undefined, false);
 	assert(producer && producer !== failedAutomaticMirror && producer.uploadStatus === "success", p3SequenceError);
+	if (parent.p3Stage !== "install") assert(parent.mirrorRun === automatic.id && parent.mirrorAttempt === producer.attempt, p3SequenceError);
 	const receipt = JSON.parse(readReceipt(actions, automatic, artifacts(actions, automatic),
 		`mirror-receipt-${producer.attempt}`, "mirror-receipt.json"));
 	const current = deploymentRelease(p3Branch, p3Application, selected, plan, receipt);
+	// A rerun during the artifact reads invalidates the selection.
+	for (const [original, workflow] of [[run, definition], [selected, build], [automatic, mirror]] as const) {
+		const latest: Run = actions.api(`actions/runs/${original.id}`);
+		assert(trusted(latest, workflow) && latest.id === original.id && latest.head_sha === original.head_sha &&
+			latest.run_attempt === original.run_attempt && completed(latest), p3SequenceError);
+	}
 	assert(isDeepStrictEqual(current, release) && mainHead(actions) === head, p3SequenceError);
-	return { id, release: current, mirrorRun: automatic.id, mirrorAttempt: producer.attempt };
+	return { id, release: current, prepareHeadSha: installed.head, mirrorRun: automatic.id, mirrorAttempt: producer.attempt };
+}
+
+function reusedP3Source(previous: Awaited<ReturnType<typeof existingP3Release>>) {
+	return { prepareOrigin: "reused" as const, prepareAttempt: previous.release.source.attempt, prepareHeadSha: previous.prepareHeadSha,
+		mirrorRun: previous.mirrorRun, mirrorAttempt: previous.mirrorAttempt };
 }
 
 type PrepareOrigin = { prepareOrigin: "dispatched" | "reused"; prepareAttempt: number; prepareHeadSha: string };
@@ -571,11 +624,11 @@ function deploymentRelease(branchSha256: string, sha: string, prepare: Run, plan
 }
 
 // On a partial rerun GitHub returns the original Prepare timestamps even though the job ID is new.
-function installedPrepareAttempt(run: Run, definition: Workflow, actions: Actions) {
+function installedPrepareAttempt(run: Run, definition: Workflow, actions: Actions, current = previewAttemptJobs(run.id, run.run_attempt, actions.api)) {
 	let metadata = run;
 	let execution: { started_at: string; completed_at: string | null } | undefined;
 	for (let attempt = run.run_attempt; attempt > 0; attempt--) {
-		const jobs = previewAttemptJobs(run.id, attempt, actions.api).filter(job => job.name === "prepare");
+		const jobs = (attempt === run.run_attempt ? current : previewAttemptJobs(run.id, attempt, actions.api)).filter(job => job.name === "prepare");
 		const job = jobs[0];
 		assert(jobs.length === 1 && job && positive(job.id) && job.head_sha === run.head_sha &&
 			job.status === "completed" && job.conclusion === "success" &&
@@ -745,7 +798,7 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 	const reader = actions ?? github(env, remaining);
 	const { samplingRelease, binding } = request;
 	let id: number;
-	let origin: PrepareOrigin | undefined;
+	let origin: PrepareOrigin | ReturnType<typeof reusedP3Source> | undefined;
 	const install = request.sequence?.stage === "install";
 	const restoring = install && existsSync(prepareCheckpoint(env, binding));
 	if (samplingRelease) {
@@ -757,25 +810,32 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 		if (release.head_sha !== binding.mainSha) assertSourceOnMain(reader.api(`compare/${release.head_sha}...${binding.mainSha}`));
 		await preparePlan(reader, release, artifacts(reader, release), binding.slot, binding.sourceSha, binding.browserDeclarationSha256);
 	} else if (request.sequence && request.sequence.stage !== "install") {
-		id = (await existingP3Release(reader, binding.mainSha, request.sequence)).id;
+		assert(source.branchTipSha === binding.mainSha, p3SequenceError);
+		const previous = await existingP3Release(reader, binding.mainSha, request.sequence);
+		id = previous.id;
+		origin = reusedP3Source(previous);
 	} else {
 		if (install && existsSync(output)) assert(restoring, unconfirmed);
 		({ id, origin } = await prepareId(reader, env, request, wait, remaining));
 	}
 	assert(remaining() > 0, "PREVIEW_CHILD_TIMEOUT");
 	const parent = { ...binding, branchTipSha: source.branchTipSha, prepareRunId: id, ...origin };
-	const frozen = install && existsSync(output);
-	if (frozen) assert(isDeepStrictEqual(jsonObject(readFileSync(output, "utf8"), unconfirmed), parent), unconfirmed);
+	const frozen = request.sequence && existsSync(output);
+	if (frozen) {
+		const invalid = install ? unconfirmed : "PREVIEW_PARENT_SOURCE_INVALID";
+		assert(isDeepStrictEqual(jsonObject(readFileSync(output, "utf8"), invalid), parent), invalid);
+	}
 	if (install) assert(origin, "PREVIEW_PREPARE_ORIGIN_UNKNOWN");
 	// An accepted child on a later head is retained for reconciliation.
 	// Its native number is already durable, but it cannot supply this install.
 	if (request.initialWindow) assert(origin?.prepareHeadSha === binding.mainSha, p3SequenceError);
+	if (request.sequence && !install) assert(Date.now() < p3Deadline, p3SequenceError);
 	if (!frozen) {
 		request.initialWindow?.check();
 		writeJson(output, parent);
 	}
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
-	if (install && !restoring) return parent;
+	if (request.sequence && !restoring && !frozen) return parent;
 }
 
 async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedActions: Actions | undefined, wait: Wait, now: () => number,
@@ -786,6 +846,28 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	assert(existsSync(path), "PREVIEW_PARENT_SOURCE_MISSING");
 	const selected = jsonObject(readFileSync(path, "utf8"), "PREVIEW_PARENT_SOURCE_INVALID");
 	const install = sequence?.stage === "install";
+	const buildStarted = now();
+	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
+	const actions = injectedActions ?? github(env, () => remaining());
+	const checkFrozenSource = () => {
+		// The workflow resolves after uploading Freeze's artifact. A combined
+		// call has the producer's original value in hand.
+		const parent = { id: binding.parentRunId, head_sha: binding.mainSha };
+		const original = fresh ?? jsonObject(readReceipt(actions, parent, artifacts(actions, parent),
+			`preview-parent-source-${binding.parentAttempt}`, parentFile), "PREVIEW_PARENT_SOURCE_INVALID");
+		assert(isDeepStrictEqual(selected, original), "PREVIEW_PARENT_SOURCE_INVALID");
+	};
+	if (sequence && !install) {
+		assert(matchesParent(selected, binding), "PREVIEW_PARENT_SOURCE_INVALID");
+		checkFrozenSource();
+		const prior = await existingP3Release(actions, binding.mainSha, sequence);
+		assert(isDeepStrictEqual(selected, { ...binding, branchTipSha: binding.mainSha, prepareRunId: prior.id, ...reusedP3Source(prior) }) &&
+			remaining() > 0 && Date.now() < p3Deadline, p3SequenceError);
+		writeJson(output, prior.release);
+		console.info(JSON.stringify({ prepareRun: prior.id, attempt: prior.release.source.attempt,
+			mirrorRun: prior.mirrorRun, mirrorAttempt: prior.mirrorAttempt, status: "passed" }));
+		return;
+	}
 	const { prepareOrigin: origin, prepareAttempt, prepareHeadSha, prepareRunId: id, branchTipSha, ...identity } = selected;
 	const extended = origin !== undefined || prepareAttempt !== undefined || prepareHeadSha !== undefined;
 	assert(isDeepStrictEqual(identity, binding) && typeof branchTipSha === "string" && sha40.test(branchTipSha) &&
@@ -793,28 +875,12 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		positive(prepareAttempt) && typeof prepareHeadSha === "string" && sha40.test(prepareHeadSha))), "PREVIEW_PARENT_SOURCE_INVALID");
 	assert(!samplingRelease || id === samplingRelease.run, "PREVIEW_PARENT_SOURCE_INVALID");
 	const { sourceSha } = binding;
-	const buildStarted = now();
-	let remaining = () => buildStarted + previewPrepareMinutes.buildWait * 60_000 - now();
-	const actions = injectedActions ?? github(env, () => remaining());
-	if (sequence && sequence.stage !== "install") {
-		const prior = await existingP3Release(actions, binding.mainSha, sequence);
-		assert(prior.id === id && remaining() > 0, p3SequenceError);
-		writeJson(output, prior.release);
-		console.info(JSON.stringify({ prepareRun: id, attempt: prior.release.source.attempt,
-			mirrorRun: prior.mirrorRun, mirrorAttempt: prior.mirrorAttempt, status: "passed" }));
-		return;
-	}
 	const build = prepareWorkflow(actions, binding.slot);
 	if (install) {
 		const checkpoint = prepareCheckpoint(env, binding);
 		const saved = existsSync(checkpoint) ? savedPrepare(checkpoint, binding) : undefined;
 		assert((!saved || saved.id === id) && extended === Boolean(saved?.dispatched || saved?.reused), unconfirmed);
-		// The workflow resolves in a separate step after uploading Freeze's
-		// artifact. A combined call has the producer's original value in hand.
-		const parent = { id: binding.parentRunId, head_sha: binding.mainSha };
-		const original = fresh ?? jsonObject(readReceipt(actions, parent, artifacts(actions, parent),
-			`preview-parent-source-${binding.parentAttempt}`, parentFile), "PREVIEW_PARENT_SOURCE_INVALID");
-		assert(isDeepStrictEqual(selected, original), "PREVIEW_PARENT_SOURCE_INVALID");
+		checkFrozenSource();
 		// Legacy receipts preserve a number for reconciliation, never a new
 		// dispatch or an inferred attempt.
 		assert(extended && saved, "PREVIEW_PREPARE_ORIGIN_UNKNOWN");

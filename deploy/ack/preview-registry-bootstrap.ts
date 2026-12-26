@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseAcceptanceInputJson } from "./acceptance-source.ts";
 import type { renderPreviewChart } from "./preview-chart.ts";
-import { previewConfigurationArchivePath, readConfigurationArchive } from "./preview-configuration-package.ts";
+import { previewConfigurationArchivePath, type PreviewConfigurationPackageV1, readConfigurationArchive } from "./preview-configuration-package.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { isPreviewSlot, previewNamespace } from "./preview-slot.ts";
@@ -45,8 +45,57 @@ function checkInitialPullConsumers(documents: Record<string, any>[], namespace: 
 	assert(pods > 0);
 }
 
-// The sealed ordinary package fixes the two distinct selections. Only after
-// the network gate are their bytes available in the existing projection.
+// Only the declarations in the reviewed package are available to the first
+// probe. The ordinary install checks the same mapping against the projection.
+function initialNodeMapping(pkg: PreviewConfigurationPackageV1, selected: string) {
+	const read = (path: string) => parseAcceptanceInputJson(
+		Buffer.from(pkg.files[path]!, "base64").toString("utf8"),
+	) as Record<string, any>;
+	const lane = read("environments/p3/lane.json");
+	const spec = read("environments/p3/deploy-materials.json");
+	const { items } = read(".secrets/p3/secrets.json");
+	assert(pkg.namespaceUid && spec.schemaVersion === 1 && spec.slot === "p3" && spec.namespace === pkg.namespace &&
+		spec.installationId === pkg.installationId && spec.namespaceUid === pkg.namespaceUid && typeof spec.version === "string" &&
+		/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(spec.version));
+	const name = lane.images.pullSecret;
+	const key = ".dockerconfigjson";
+	const type = "kubernetes.io/dockerconfigjson";
+	const entries = Object.values<Record<string, any>>(items);
+	const paths = entries.flatMap(item => Object.values(item.keys));
+	const unique = (file: string) => typeof file === "string" && Object.hasOwn(spec.files, file) && ["json", "text"].includes(spec.files[file]) &&
+		paths.filter(value => value === file).length === 1;
+	const node = items[name];
+	const file = node.keys[key];
+	const app = lane.standardTemplateRegistry.credentialsSecretRef;
+	// The Worker also uses this name for Agent and Session Pods (workloadImagePullSpecV1).
+	assert(typeof name === "string" && name === selected && name.length <= 253 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/u.test(name) &&
+		// config/api and config/worker are also projected into processes.
+		node.type === type && node.keep !== false && Object.keys(node.keys).length === 1 && unique(file) && file.startsWith("material/") &&
+		entries.filter(item => item.type === type || Object.hasOwn(item.keys, key)).length === 1 &&
+		typeof app.name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(app.name) && app.name !== name);
+	return { name, key, file, app, items, unique, release: lane.release };
+}
+
+// The probe selects just the node, but render binds both declarations and
+// their file registrations. Only network evidence can be added later.
+function initialRegistryMappings(pkg: PreviewConfigurationPackageV1, selected: string) {
+	const { name, key, file, app, items, unique, release } = initialNodeMapping(pkg, selected);
+	const application = items[app.name];
+	const appFile = application?.keys[app.key];
+	assert(application && typeof app.key === "string" && /^[a-zA-Z0-9_.-]+$/u.test(app.key) &&
+		(application.type === undefined || application.type === "Opaque") && unique(appFile) && file !== appFile);
+	return { name, key, file, app, appFile, release };
+}
+
+export function verifyInitialRegistryDraft(pkg: PreviewConfigurationPackageV1, selected: string) {
+	try {
+		initialRegistryMappings(pkg, selected);
+	} catch {
+		throw new Error("PREVIEW_INITIAL_REGISTRY_INVALID");
+	}
+}
+
+// Only after the network gate are both materials available in the projection.
 export async function verifyInitialRegistrySelection(
 	slot: PreviewInstallationSlot, documents: Record<string, any>[], initial: InitialSelection,
 ) {
@@ -64,41 +113,18 @@ export async function verifyInitialRegistrySelection(
 		const sealed = async (base: string, file: string) => {
 			const bytes = await readPreviewInput(join(root, base), file);
 			assert(bytes.toString("base64") === pkg.files[base + "/" + file]);
-			return parseAcceptanceInputJson(bytes.toString("utf8")) as Record<string, any>;
 		};
-		const lane = await sealed(environment, "lane.json");
-		const spec = await sealed(environment, "deploy-materials.json");
-		const { items } = await sealed(secrets, "secrets.json");
+		await sealed(environment, "lane.json");
+		await sealed(environment, "deploy-materials.json");
+		await sealed(secrets, "secrets.json");
+		const { name, key, file, app, appFile, release } = initialRegistryMappings(pkg, initial.name);
 		// bindInstallation rewrites the marker with indentation. The sealed
 		// version already has to contain this UID, with no added fields.
 		const marker = "material/installation.json";
 		const stored = await readPreviewInput(join(root, secrets), marker);
 		const original = Buffer.from(pkg.files[secrets + "/" + marker]!, "base64");
 		assert(isDeepStrictEqual(parseAcceptanceInputJson(stored.toString("utf8")), parseAcceptanceInputJson(original.toString("utf8"))));
-		assert(spec.schemaVersion === 1 && spec.slot === "p3" && spec.namespace === binding.namespace && spec.installationId === binding.installationId &&
-			spec.namespaceUid === binding.namespaceUid && typeof spec.version === "string" &&
-			/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(spec.version));
-		const name = lane.images.pullSecret;
-		const key = ".dockerconfigjson";
-		const type = "kubernetes.io/dockerconfigjson";
-		const entries = Object.values<Record<string, any>>(items);
-		const paths = entries.flatMap(item => Object.values(item.keys));
-		const unique = (file: string) => typeof file === "string" && Object.hasOwn(spec.files, file) && ["json", "text"].includes(spec.files[file]) &&
-			paths.filter(value => value === file).length === 1;
-		const node = items[name];
-		const file = node.keys[key];
-		const app = lane.standardTemplateRegistry.credentialsSecretRef;
-		const application = items[app.name];
-		const other = application.keys[app.key];
-		// The Worker also uses this name for Agent and Session Pods (workloadImagePullSpecV1).
-		assert(typeof name === "string" && name === initial.name && name.length <= 253 && /^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$/u.test(name) &&
-			// config/api and config/worker are also projected into processes.
-			node.type === type && node.keep !== false && Object.keys(node.keys).length === 1 && unique(file) && file.startsWith("material/") &&
-			entries.filter(item => item.type === type || Object.hasOwn(item.keys, key)).length === 1 &&
-			typeof app.name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(app.name) &&
-			typeof app.key === "string" && /^[a-zA-Z0-9_.-]+$/u.test(app.key) &&
-			app.name !== name && (application.type === undefined || application.type === "Opaque") && unique(other) && file !== other);
-		const pull = renderedInitialRegistrySecret({ name, namespace: binding.namespace, release: lane.release }, documents);
+		const pull = renderedInitialRegistrySecret({ name, namespace: binding.namespace, release }, documents);
 		checkNodeReferences(documents, name);
 		checkInitialPullConsumers(documents, binding.namespace, name);
 		const matches = documents.filter(doc => doc.kind === "Secret" && doc.metadata.name === app.name);
@@ -107,7 +133,7 @@ export async function verifyInitialRegistrySelection(
 			(match.metadata.namespace === undefined || match.metadata.namespace === binding.namespace) && !Object.hasOwn(match, "stringData"));
 		const projected = async (path: string) => (await readPreviewInput(join(root, secrets), path)).toString("base64");
 		const value = await projected(file);
-		const separate = await projected(other);
+		const separate = await projected(appFile);
 		assert(value && separate && value !== separate && pull.data[key] === value && match.data?.[app.key] === separate);
 	} catch {
 		throw new Error("PREVIEW_INITIAL_REGISTRY_INVALID");
