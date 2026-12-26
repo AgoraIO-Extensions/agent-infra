@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import child from "node:child_process";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import {
+import fs, {
 	appendFileSync,
 	existsSync,
 	mkdirSync,
@@ -77,9 +77,10 @@ export function isolate(directory) {
 	return registerHooks({
 		resolve(specifier, context, next) {
 			if (
-				ordinary &&
+				(ordinary || (!outer && !runner)) &&
 				specifier === "./preview-deploy-materials.ts" &&
-				context.parentURL === ack + "preview-initial-measurement.ts"
+				context.parentURL === ack + "preview-initial-measurement.ts" &&
+				read(path("scene")).trial !== "projection"
 			)
 				return { shortCircuit: true, url: import.meta.url };
 			// Load the Driver publisher from source under Node's TS loader.
@@ -100,22 +101,20 @@ export function isolate(directory) {
 	});
 }
 
-// The real protected projection has no issuer reply. Simulate that
-// missing source here only, leaving the executor's comparisons in place.
-export function readInitialTrialMaterial(directory) {
-	const projection = projected(directory);
-	trace("material");
-	if (fault === "unavailable") return projection;
-	const { principal, agentId, executionId } = original.frozen;
-	const { clusterUid, namespaceUid, installationId } = job.validationContext;
-	const issued = {
+// One source for the complete batch, independent of the current Job and
+// its order. No code in the simulated issuer picks an install entry.
+export const trialKeySha256 = hash(
+	"synthetic-relay-credential-0123456789012345",
+);
+function trialIssue(templateId) {
+	return {
 		reference: "material/relay-key",
 		configurationVersion: "44444444-4444-4444-8444-444444444444",
 		materialVersion: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-		clusterUid,
-		namespaceUid,
-		installationId,
-		templateId: job.templateId,
+		clusterUid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		namespaceUid: "11111111-1111-4111-8111-111111111111",
+		installationId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		templateId,
 		modelId: "test-model",
 		modelOptionId: "test:model",
 		runtimeConfigVersion: "v1",
@@ -124,11 +123,21 @@ export function readInitialTrialMaterial(directory) {
 		subject: "synthetic-trial",
 		payer: "synthetic-original",
 		keyVersion: "fixture-42",
-		keySha256: hash("synthetic-relay-credential-0123456789012345"),
+		keySha256: trialKeySha256,
 		// Cross the previous UTC date without extending the current window.
 		validFrom: Date.now() - 86_400_000,
-		expiresAt: Date.now() + (fault === "expired" ? 0 : 30000),
+		expiresAt: Date.now() + 30000,
 	};
+}
+
+export function trialScope() {
+	return ["pi", "codex", "claude", "opencode"].map(trialIssue);
+}
+
+function binding(issued) {
+	if (!runner) return { issued };
+	const { principal, agentId, executionId } = original.frozen;
+	if (fault === "expired") issued.expiresAt = Date.now();
 	const bound = {
 		intentSha256: hash(
 			readFileSync(join(job.outputDirectory, "submit-intent.json")),
@@ -149,17 +158,13 @@ export function readInitialTrialMaterial(directory) {
 	if (fault === "wrong-version") current.keyVersion = "fixture-43";
 	return {
 		issued,
-		readKey() {
-			trace("key");
-			return projection.readKey();
-		},
 		receiver:
 			fault === "no-receiver"
 				? undefined
 				: {
 						admit(turn, deliver) {
 							assert.deepEqual(turn, bound);
-							trace("current");
+							trace("current", { template: issued.templateId });
 							if (fault === "no-admission") {
 								queueMicrotask(() => {
 									assert.throws(() => deliver(current));
@@ -177,6 +182,33 @@ export function readInitialTrialMaterial(directory) {
 						},
 					},
 	};
+}
+
+export function readInitialTrialMaterial(directory) {
+	const projection = projected(directory);
+	if (runner) trace("material");
+	if (fault === "unavailable") return projection;
+	const readKey = () => {
+		trace("key");
+		return projection.readKey();
+	};
+	if (job?.initialRelay?.startedAt !== undefined) {
+		// A named visit still has one independent issuance.
+		const { clusterUid, namespaceUid, installationId } = job.validationContext;
+		return {
+			readKey,
+			...binding({
+				...trialIssue(original.templateId),
+				clusterUid,
+				namespaceUid,
+				installationId,
+			}),
+		};
+	}
+	const scene = read(path("scene"));
+	const issues = scene.issues ?? trialScope();
+	if (fault === "duplicate-at-intent") issues.push({ ...issues[0] });
+	return { readKey, scope: issues.map(binding) };
 }
 
 export function readInitialAccount(turn, index, raw) {
@@ -737,6 +769,19 @@ if (outer || runner) {
 	const scene = read(path("scene"));
 	if (named) Date.now = () => scene.now;
 	ordinary = scene.ordinary;
+	if (ordinary && !named) {
+		const record = (api, method, step) => {
+			const original = api[method];
+			api[method] = (file, ...args) => {
+				if (typeof file === "string" && file.endsWith("/material/relay-key"))
+					trace(step);
+				return original(file, ...args);
+			};
+		};
+		record(fs.promises, "readFile", "async-read");
+		record(fs.promises, "open", "async-open");
+		record(fs, "openSync", "sync-open");
+	}
 	const selected = named
 		? job.paseoStdioCandidate
 			? "paseo-stdio"

@@ -9,7 +9,7 @@ import { workloadResourceConfigurationHashV1 } from "../../packages/platform-cor
 import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
 import { checkInitialPreflightJob, initialPreflightWindow } from "./preview-initial-evidence.ts";
-import { initialExecutionId, initialMeasurement, readInitialAccount, runInitialMeasurement } from "./preview-initial-measurement.ts";
+import { initialExecutionId, initialMeasurement, initialTrialBatch, type InitialTrialJob, readInitialAccount, runInitialMeasurement } from "./preview-initial-measurement.ts";
 import type { P3Input } from "./preview-deployment-inputs.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
@@ -113,7 +113,7 @@ type Input = {
 	env: NodeJS.ProcessEnv;
 	kube: Client;
 	log?: number;
-	assertMaterialsCurrent?: (initialRelayFile?: string) => void;
+	assertMaterialsCurrent?: (initialRelayFile?: string) => { readonly keySha256: string } | void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
 	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
@@ -170,10 +170,11 @@ type Prepared = {
 	log?: number;
 	attempts: number;
 	check(): void;
-	assertMaterialsCurrent?: (initialRelayFile?: string) => void;
+	assertMaterialsCurrent?: Input["assertMaterialsCurrent"];
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
 	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>;
+		checkTrial?: Awaited<ReturnType<typeof initialTrialBatch>>;
 		policy: object; checkCapacity?(id: string, directory: string, bytes: Buffer): void };
 	named?: { runId: string; attempt: string; job: object; reuseBefore: number; publicKey: KeyObject; policy: object };
 	sessionCompute?: "eci" | "acs";
@@ -293,7 +294,11 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env,
 			{ point: "writer", completed: confirmed.map(item => item.job.templateId) }) : checked;
 		check();
-		assertMaterialsCurrent(job.relayKeyFile);
+		const current = assertMaterialsCurrent(job.relayKeyFile);
+		if (window.reviewed) {
+			assert(batch.checkTrial, failure);
+			batch.checkTrial(job, current);
+		}
 		window.check();
 		checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
 		confirmed.forEach(checkInitialOriginals);
@@ -638,7 +643,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void, stdioJob = false) {
 		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 		const grantFile = save(join(directory, "grant.pem"), privateKey.export({ type: "pkcs8", format: "pem" }));
-		const originals = new Map<string, object>();
+		const originals = new Map<string, InitialTrialJob>();
 		const serviceFile = save(join(directory, "service-token"), randomBytes(32).toString("base64url"));
 		try {
 			const validator = initialRelay || namedP3 ? (await loadAppSourceModule(app, "deploy/ack/template-model-preflight.mjs",
@@ -674,6 +679,12 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			const manifest = save(join(directory, "templates.json"), encodedJson({ schemaVersion: 1, commitSha: sourceSha, platform: "linux/amd64",
 				images: Object.fromEntries(rows.map(row => [row.id, stdioJob ? row.image : jobImages[row.id]])) }));
 			const target = save(join(directory, "target.json"), encodedJson({ namespace, clusterUid: context.clusterUid, installationId: context.installationId }));
+			let checkTrial;
+			if (batchWindow?.reviewed) {
+				assert(isDeepStrictEqual([...originals.keys()], templates), failure);
+				checkTrial = await initialTrialBatch(secrets, originals, batchWindow.reviewed);
+				batchWindow.check();
+			}
 			const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined,
 				chart.manifest, undefined, stdioJob && stdio ? { ...stdio.target, stdio: true } :
 					checkTarget ? claudePaseo?.claudePaseo : undefined);
@@ -681,7 +692,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent: namedP3 ? file => { assertMaterialsCurrent?.(file); checkReuse(); } : assertMaterialsCurrent,
-				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy,
+				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy, checkTrial,
 					checkCapacity(id, output, bytes) {
 						const row = rows.find(item => item.id === id)!;
 						checkCapacity(row, profileFor(expected(row, output), bytes), bytes);

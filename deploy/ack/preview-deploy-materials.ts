@@ -254,8 +254,7 @@ type TrialIssue = {
 type TrialTurn = Readonly<{
 	intentSha256: string; principalId: string; agentId: string; executionId: string;
 }>;
-type TrialMaterial = {
-	readKey(): string;
+type TrialBinding = {
 	issued?: Readonly<TrialIssue>;
 	// Only the original receiver that enforces revocation at acceptance
 	// can own this handoff. A snapshot (even one just read) cannot.
@@ -264,15 +263,25 @@ type TrialMaterial = {
 	};
 };
 
+type TrialMaterial = TrialBinding & {
+	readKey(): string;
+	// A single named operation keeps its existing binding. An install
+	// needs the whole original scope, including repeated entries. Each
+	// receiver belongs to its own issuance, not to the shared directory.
+	scope?: readonly TrialBinding[];
+};
+
+function trialKey(bytes: Buffer) {
+	const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
+	assert(/^[\x21-\x7e]{32,4096}$/u.test(value), invalid);
+	return value;
+}
+
 export function readInitialTrialMaterial(directory: string): TrialMaterial {
 	// The two-key source has the selected credential but no authoritative
 	// issuance / receiver. Do not even open it in the runner without both.
 	return {
-		readKey() {
-			const value = new TextDecoder("utf-8", { fatal: true }).decode(trialBytes(directory)).trim();
-			assert(/^[\x21-\x7e]{32,4096}$/u.test(value), invalid);
-			return value;
-		},
+		readKey: () => trialKey(trialBytes(directory)),
 	};
 }
 
@@ -328,6 +337,13 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 						live.data["binding.json"] === secret.data["binding.json"] &&
 						live.data["material.json"] === secret.data["material.json"] &&
 						trialBytes(target.materials).equals(relay[1]), invalid);
+					// Compare the exact files above. Only after finding an issuance
+					// compare the credential the runner would send, without reopening it.
+					return {
+						get keySha256() {
+							return createHash("sha256").update(trialKey(relay[1])).digest("hex");
+						},
+					};
 				}
 			} catch { throw new Error(invalid); }
 		};
