@@ -1,4 +1,11 @@
+import assert from "node:assert/strict";
+import child from "node:child_process";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { git, historyFixture } from "./p3-executor-history.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const path = ".github/p3-remaining-6045.json";
@@ -151,5 +158,135 @@ export function reviewedP3Fixture({
 		namespaceUid,
 		installationId,
 		clusterUid,
+	};
+}
+
+// The installer supplies its exact synthetic bytes. Only the object store
+// and public transport are isolated, never the production origin reader.
+export function postInstallOriginFixture(
+	t,
+	bytes,
+	{
+		advance = true,
+		now = Date.now(),
+		balance = 60,
+		initial = reviewedP3Fixture(),
+	} = {},
+) {
+	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-origin-")));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const history = historyFixture(dir, initial, { standalone: true });
+	const root = history.source;
+	const run = (...args) => git(root, ...args);
+	const commit = (message) => {
+		run("add", "-A");
+		run("commit", "-qm", message);
+		return run("rev-parse", "HEAD");
+	};
+	const other = join(root, "other");
+	fs.writeFileSync(other, "base\n");
+	const base = commit("base");
+	const file = join(root, ".github/p3-post-install-6045-ordinary.json");
+	fs.writeFileSync(file, bytes);
+	const merge = commit("squash");
+	const reviewedHead = run(
+		"commit-tree",
+		merge + "^{tree}",
+		"-p",
+		base,
+		"-m",
+		"review",
+	);
+	const blob = run(
+		"rev-parse",
+		merge + ":.github/p3-post-install-6045-ordinary.json",
+	);
+	const mergedAt = Math.floor(now / 1000) * 1000 - 2000;
+	const pr = {
+		number: 89,
+		state: "closed",
+		merge_commit_sha: merge,
+		base: { ref: "main", sha: base, repo: { full_name: repo } },
+		head: { sha: reviewedHead, repo: { full_name: repo } },
+		merged_at: iso(mergedAt),
+	};
+	const api = "https://api.github.com/repos/" + repo + "/";
+	const gate = {
+		id: 322,
+		head_sha: reviewedHead,
+		name: "PR Gate",
+		app: { id: 15368 },
+		status: "completed",
+		conclusion: "success",
+		completed_at: iso(mergedAt - 1000),
+		pull_requests: [
+			{
+				number: pr.number,
+				url: api + "pulls/" + pr.number,
+				head: { sha: reviewedHead },
+				base: { ref: "main", sha: base },
+			},
+		],
+	};
+	if (advance) {
+		fs.writeFileSync(other, "later\n");
+		commit("later");
+	}
+	const executorSha = run("rev-parse", "HEAD");
+	const branch = {
+		name: "main",
+		protected: true,
+		commit: { sha: executorSha },
+	};
+	const checks = { total_count: 1, check_runs: [gate] };
+	const responses = new Map([
+		[`commits/${merge}/pulls?per_page=2`, [pr]],
+		[
+			`commits/${reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`,
+			checks,
+		],
+		["branches/main", branch],
+	]);
+	const reads = [];
+	const transport = t.mock.method(child, "execFileSync", (bin, args, opts) => {
+		if (bin === "git") {
+			assert(!args.includes("fetch"));
+			return history.run(args, opts);
+		}
+		assert.equal(bin, "/usr/bin/curl");
+		assert.deepEqual(opts.env, {});
+		assert.equal(
+			args.at(-2),
+			"\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}",
+		);
+		assert(args.at(-1).startsWith(api));
+		const route = args.at(-1).slice(api.length);
+		reads.push(route);
+		assert(responses.has(route), "unexpected public read");
+		return `${JSON.stringify(responses.get(route))}\n200 core 60 ${Math.max(0, balance - reads.length)}`;
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		transport.mock.restore();
+		syncBuiltinESMExports();
+	});
+	return {
+		executorSha,
+		base,
+		merge,
+		reviewedHead,
+		blob,
+		mergedAt,
+		pr,
+		gate,
+		branch,
+		checks,
+		responses,
+		reads,
+		history,
+		run,
+		commit,
+		file,
+		other,
 	};
 }
