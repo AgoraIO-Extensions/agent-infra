@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import child from "node:child_process";
 import { createHash } from "node:crypto";
 import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -13,6 +14,8 @@ import { readPreviewCandidateWithdrawalAdoption } from "../deploy/ack/preview-ca
 import { readPendingClaudePaseoWithdrawal } from "../deploy/ack/preview-claude-paseo-withdrawal.ts";
 import {
 	configurationArchiveBytes,
+	initialRegistryKey,
+	initialRegistryPublication,
 	previewConfigurationArchivePath,
 	previewConfigurationBindingKey,
 	previewConfigurationMarker,
@@ -20,11 +23,17 @@ import {
 	previewConfigurationPackageKey,
 	previewConfigurationVersionPath,
 } from "../deploy/ack/preview-configuration-package.ts";
-import { initialEvidenceFile } from "../deploy/ack/preview-initial-evidence.ts";
+import {
+	checkInitialPackage,
+	initialEvidenceFile,
+	initialPackageWindow,
+	initialScope,
+} from "../deploy/ack/preview-initial-evidence.ts";
 import {
 	installationObjects,
 	writer,
 } from "../deploy/ack/preview-input-guards.ts";
+import { p3NamespaceUidSha256 } from "../deploy/ack/preview-p3-scope.ts";
 import {
 	p3Branch,
 	p3Deadline,
@@ -95,6 +104,23 @@ export function runPreviewCertificate([action], env, beforeCreate) {
 		certificateRestores.get(env.GITHUB_EVENT_PATH)?.(beforeCreate);
 }
 
+// These boundary cases predate the reviewed extension. Supply a synthetic
+// source identity only to the install input reader, never a later deadline.
+// At the cutoff even this fixture has to find the real reviewed scope.
+const historicalSource = new AsyncLocalStorage();
+export function fixtureScope(executor, action) {
+	const current = initialScope(executor, action);
+	if (current || action !== "apply") return current;
+	return historicalSource.getStore();
+}
+export function fixtureWindow(value, application, executor, scope) {
+	if (!scope || scope !== historicalSource.getStore())
+		return initialPackageWindow(value, application, executor, scope);
+	assert.equal(scope.executorSha, executor);
+	checkInitialPackage(value, scope);
+	return initialPackageWindow(value, application, executor);
+}
+
 const mocks = {
 	"./source-checkout.ts": `export {checkoutSource} from "${import.meta.url}"`,
 	"./preview-platform-access.ts":
@@ -106,6 +132,15 @@ let previewAppSourceIo;
 before(async () => {
 	const hooks = registerHooks({
 		resolve(name, ctx, next) {
+			if (
+				name === "./preview-initial-evidence.ts" &&
+				ctx.parentURL.endsWith("/preview-deployment-inputs.ts")
+			) {
+				const original = new URL(name, ctx.parentURL).href;
+				const fixture = `export * from "${original}";
+					export { fixtureScope as initialScope, fixtureWindow as initialPackageWindow } from "${import.meta.url}"`;
+				return next(`data:text/javascript,${encodeURIComponent(fixture)}`, ctx);
+			}
 			return Object.hasOwn(mocks, name)
 				? next(`data:text/javascript,${encodeURIComponent(mocks[name])}`, ctx)
 				: next(name, ctx);
@@ -229,23 +264,42 @@ async function fixture(t, earlier = "outer") {
 			namespaceUid: uid,
 		},
 	};
+	const { measureInitialPackage, initialRegistryAnswer } = await import(
+		"./support/p3-initial-network.mjs"
+	);
+	const input = {
+		...profile,
+		sourceSha: env.PREVIEW_PRIVATE_SHA,
+		files: data(inputs),
+	};
+	const sourceIdentity = { uid: installationId, resourceVersion: "12" };
+	const { encoded, reviewId } = initialRegistryAnswer(
+		root,
+		input,
+		sourceIdentity.uid,
+		installationId,
+		env.GITHUB_SHA,
+	);
+	const scope = {
+		executorSha: env.GITHUB_SHA,
+		reviewId,
+		configurationVersion: profile.version,
+		materialVersion: profile.version,
+		namespaceUidSha256: p3NamespaceUidSha256(uid),
+		installationSha256: sha(
+			JSON.stringify(["p3", clusterUid, uid, installationId]),
+		),
+	};
 	// Measure once before the first writer's clock, then isolate every case's
 	// mutable fields. Never refresh the evidence when a test changes an input.
 	if (!sealed) {
-		const { measureInitialPackage } = await import(
-			"./support/p3-initial-network.mjs"
-		);
 		const now = Date.now();
 		t.mock.timers.setTime(now - 60_000);
 		const { complete } = await measureInitialPackage(
 			t,
 			root,
 			env,
-			{
-				...profile,
-				sourceSha: env.PREVIEW_PRIVATE_SHA,
-				files: data(inputs),
-			},
+			input,
 			metadata.annotations[key + "p3-created-attempt"],
 			{ validHours: earlier === "evidence" ? 0.5 : undefined },
 		);
@@ -319,6 +373,14 @@ async function fixture(t, earlier = "outer") {
 		previousVersion: installationId,
 		reads: 0,
 	};
+	state.initialRegistrySha256 = initialRegistryPublication(
+		sourceIdentity,
+		previewConfigurationPackageBinding(sealed).packageSha256,
+		encoded,
+		env.GITHUB_RUN_ID,
+		env.GITHUB_RUN_ATTEMPT,
+	);
+	state.initialRegistry = { source: sourceIdentity, encoded };
 	const allowed = () =>
 		permits(`${namespace}-bootstrap`, "secrets", "get", markerName) ||
 		(state.bound && permits(deployer, "secrets", "get", markerName));
@@ -370,6 +432,7 @@ async function fixture(t, earlier = "outer") {
 					},
 					data: {
 						[previewConfigurationPackageKey]: archive.package,
+						[initialRegistryKey]: encoded,
 						[previewConfigurationBindingKey]: encode(
 							previewConfigurationPackageBinding(sealed),
 						),
@@ -403,7 +466,11 @@ async function fixture(t, earlier = "outer") {
 							previousRun: state.previousRun,
 							previousAttempt: 1,
 							previousVersion: state.previousVersion,
-							sourceIdentity: { uid: installationId, resourceVersion: "12" },
+							sourceIdentity,
+							...(state.stage === "install" && {
+								reviewId,
+								initialRegistrySha256: state.initialRegistrySha256,
+							}),
 						}),
 					},
 				});
@@ -423,6 +490,9 @@ async function fixture(t, earlier = "outer") {
 					"binding.json": {
 						...profile,
 						clusterUid,
+						...(state.stage === "install" && {
+							initialRegistry: state.initialRegistry,
+						}),
 						configSha256: sha(
 							JSON.stringify({
 								files,
@@ -605,7 +675,10 @@ async function fixture(t, earlier = "outer") {
 	return Object.assign(state, {
 		kube,
 		expire: () => t.mock.timers.setTime(p3Deadline),
-		run: () => deployPreview(env, { kube }),
+		run: () =>
+			historicalSource.run(state.stage === "install" ? scope : undefined, () =>
+				deployPreview(env, { kube }),
+			),
 	});
 }
 
@@ -632,6 +705,19 @@ test("p3 prepared only with bootstrap access reaches both withdrawal reads and o
 	assert.deepEqual(events.slice(0, 4), ["bind", "marker", "marker", "history"]);
 	assert.equal(events.filter((e) => e === "bind").length, 1);
 	assert.deepEqual(events.slice(-3), ["helm", "marker", "marker"]);
+});
+
+test("p3 initial deadline fixture requires both original Registry links before binding", async (t) => {
+	for (const field of ["initialRegistrySha256", "initialRegistry"]) {
+		await t.test(field, async (scenario) => {
+			const f = await fixture(scenario);
+			delete f[field];
+			await assert.rejects(f.run, {
+				message: "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE",
+			});
+			assert.deepEqual(f.events, []);
+		});
+	}
 });
 
 test("p3 installation rejects a stale registration or missing Registry input before binding", async (t) => {

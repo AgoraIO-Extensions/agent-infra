@@ -8,7 +8,7 @@ import { previewConfigurationArchivePath, type PreviewConfigurationPackageV1, re
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { isPreviewSlot, previewNamespace } from "./preview-slot.ts";
-import { bootstrapPreviewRegistrySecret, readInitialPreviewRegistrySecret, renderedInitialRegistrySecret } from "./registry-bootstrap.ts";
+import { bootstrapPreviewRegistrySecret, type initialRegistryComparison, readInitialPreviewRegistrySecret, renderedInitialRegistrySecret } from "./registry-bootstrap.ts";
 
 type Client = (args: string[], input?: string) => string;
 type InitialSelection = { name: string; namespaceUid: string; configurationSha256: string };
@@ -175,11 +175,19 @@ export async function verifyRenderedPreviewRegistry(
 	return result;
 }
 
+type InitialRead = {
+	materials?: (() => void) & { readonly initialRegistry?: ReturnType<typeof initialRegistryComparison> };
+	installationSha256: string; runId: string | undefined; attempt: string;
+} & ({ phase: "pending" } | { phase: "final"; first: object | undefined });
+
+// The caller carries an opaque reference, never a digest usable as proof.
+const pendingReads = new WeakMap<NonNullable<InitialRead["materials"]>, { first: object; observation: string } | null>();
+
 export function bootstrapPreviewRegistryPull(
 	target: { namespace: string; release: string; name: string },
 	documents: Record<string, any>[],
 	kube: Client,
-	initial?: { phase: "pending" } | { phase: "final"; first: string | undefined },
+	initial?: InitialRead,
 ) {
 	const { namespace, release, name } = target;
 	const slot = typeof namespace === "string" ? namespace.split("-").at(-1) : undefined;
@@ -187,11 +195,24 @@ export function bootstrapPreviewRegistryPull(
 		typeof name === "string" && /^[a-z0-9][a-z0-9.-]*$/u.test(name), "PREVIEW_REGISTRY_BOOTSTRAP_INPUT_INVALID");
 	try {
 		if (initial !== undefined) {
-			assert(slot === "p3" && (initial?.phase === "pending" || initial?.phase === "final" &&
-				typeof initial.first === "string" && /^[a-f0-9]{64}$/u.test(initial.first)), "REGISTRY_BOOTSTRAP_INPUT_INVALID");
+			const { materials, runId, attempt, installationSha256 } = initial;
+			assert(slot === "p3" && runId && typeof materials === "function" && materials.initialRegistry,
+				"REGISTRY_BOOTSTRAP_INPUT_INVALID");
+			const prior = pendingReads.get(materials);
+			assert(initial.phase === "pending" && prior === undefined ||
+				initial.phase === "final" && prior && prior.first === initial.first, "REGISTRY_BOOTSTRAP_INPUT_INVALID");
+			const matches = materials.initialRegistry(target, documents, { runId, attempt, installationSha256 });
+			assert(typeof matches === "function", "REGISTRY_BOOTSTRAP_INPUT_INVALID");
+			// A failed or unanswered GET cannot be replayed with the same projection.
+			pendingReads.set(materials, null);
 			const current = readInitialPreviewRegistrySecret(target, documents, kube);
-			if (initial.phase === "pending") return current;
-			assert(current === initial.first, "REGISTRY_BOOTSTRAP_READBACK_INVALID");
+			assert(matches(current) === true, "REGISTRY_BOOTSTRAP_READBACK_INVALID");
+			if (initial.phase === "pending") {
+				const first = Object.freeze({});
+				pendingReads.set(materials, { first, observation: current });
+				return first;
+			}
+			assert(current === prior?.observation, "REGISTRY_BOOTSTRAP_READBACK_INVALID");
 			return;
 		}
 		bootstrapPreviewRegistrySecret(target, documents, kube);

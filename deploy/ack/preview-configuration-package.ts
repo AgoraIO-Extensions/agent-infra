@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertP3InstallInputs, p3Application, p3PackageStage, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
+import { initialEvidenceFile, initialInputsSha256, verifyInitialEvidence } from "./preview-initial-evidence.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { ordinaryDiffStage, parsePreviewOrdinaryDiff, previewOrdinaryDiffError, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
@@ -339,6 +340,7 @@ export function protectedPackagePath(path: string) {
 
 type Kube = (args: string[], input?: string) => string;
 type Secret = { apiVersion?: string; kind?: string; type?: string; metadata?: { name?: string; namespace?: string; uid?: string; resourceVersion?: string; annotations?: Record<string, string>; deletionTimestamp?: string }; data?: Record<string, string> };
+export type { Secret as PreviewConfigurationSnapshot };
 
 function sourceSecret(kube: Kube): Secret | undefined {
 	const raw = kube(["get", "secret", previewConfigurationSourceName, "-n", previewConfigurationControlNamespace, "--ignore-not-found", "-o", "json"]);
@@ -412,13 +414,46 @@ function currentConfiguration(secret: Secret) {
 	return decoded;
 }
 
+// This key belongs to the installer's named source, never to the archive.
+// Neither the package nor the later dispatch can provide a create response.
+export const initialRegistryKey = "initial-registry.json";
+type Origin = { reviewId: string; executorSha: string; previousVersion: string; operation: string; receipt: string; supplied: string };
+type SourceIdentity = { uid: string; resourceVersion: string };
+const invalidOrigin = "PREVIEW_INITIAL_REGISTRY_INVALID";
+
+export function initialRegistryOperation(value: PreviewConfigurationPackageV1, uid: string, reviewId: string, executorSha: string, previousVersion: string) {
+	assert(uuid.test(uid) && uuid.test(previousVersion) && previousVersion !== value.version && sha40.test(executorSha) &&
+		/^[a-f0-9]{64}$/u.test(reviewId) && value.namespaceUid, invalidOrigin);
+	return packageSha256(Buffer.from(JSON.stringify(["p3-install", p3Application, uid, previousVersion, reviewId, executorSha, initialInputsSha256(value)])));
+}
+
+export function initialRegistryOrigin(value: PreviewConfigurationPackageV1, uid: string, encoded: string) {
+	const bytes = base64(encoded);
+	const { reviewId, executorSha, previousVersion, operation, receipt, supplied }: Origin = JSON.parse(bytes.toString("utf8"));
+	const origin = { reviewId, executorSha, previousVersion, operation, receipt, supplied };
+	assert(Object.values(origin).every(field => typeof field === "string") && bytes.equals(Buffer.from(JSON.stringify(origin))) &&
+		operation === initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion) &&
+		[receipt, supplied].every(field => /^[a-f0-9]{64}$/u.test(field)), invalidOrigin);
+	return origin;
+}
+
+// The material supplier and publisher take independent snapshots of the
+// sealed source. Only the latter has a deployment run and attempt.
+export function initialRegistryPublication(source: SourceIdentity, configuration: string, encoded: string, run: string, attempt: string) {
+	return packageSha256(Buffer.from(JSON.stringify(["p3-publish", source.uid, source.resourceVersion, configuration, encoded, run, attempt])));
+}
+
 /** The original installer reuses the same named input as the p3 publisher. */
-export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewConfigurationBindingV1, historicalRevoke = false) {
+export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewConfigurationBindingV1, historicalRevoke = false,
+	verified?: (source: Secret) => void) {
 	const secret = sourceSecret(kube);
 	assert(secret);
 	const current = currentConfiguration(secret);
 	assert(binding.installationId === current.binding.installationId);
-	if (!historicalRevoke) assert.deepEqual(binding, current.binding);
+	if (!historicalRevoke) {
+		assert.deepEqual(binding, current.binding);
+		verified?.(secret);
+	}
 	return secret.metadata!.uid;
 }
 
@@ -479,6 +514,13 @@ export function provisionPreviewConfigurationPackage(
 	}
 	assert(before.metadata.annotations?.[previewConfigurationMarker] === value.installationId);
 	if (old) {
+		const retained = before.data?.[initialRegistryKey];
+		if (!old.binding.namespaceUid && (retained !== undefined || value.namespaceUid && value.files[initialEvidenceFile])) {
+			assert(retained, invalidOrigin);
+			const origin = initialRegistryOrigin(value, before.metadata.uid, retained);
+			assert(origin.previousVersion === old.binding.version, invalidOrigin);
+			verifyInitialEvidence(value, p3Application, origin.executorSha);
+		}
 		if (old.binding.version === value.version) {
 			assert(old.binding.packageSha256 === packageSha256(bytes));
 			return old.binding;

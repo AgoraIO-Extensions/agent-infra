@@ -155,6 +155,36 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 		(doc) => doc.kind === "Secret" && doc.metadata.name === nodeName,
 	);
 	assert(pull);
+	// This fixture starts with projected inputs. The installer's synthetic
+	// answer is fixed independently of both later GETs and their faults.
+	const { realpathSync } = await import("node:fs");
+	const { retainInitialRegistryCreation, initialRegistryComparison } =
+		await import("../../deploy/ack/registry-bootstrap.ts");
+	const { networkPolicySpecSha256V1 } = await import(
+		"../../packages/platform-core/src/workload-network-policy.ts"
+	);
+	const { version, installationId } = JSON.parse(
+		readFileSync(
+			join(input.slot.laneRoot, "environments/p3/deploy-materials.json"),
+		),
+	);
+	const installation = {
+		clusterUid: evidence.cluster.kubeSystemNamespaceUid,
+		namespaceUid: input.namespaceUid,
+		installationId,
+	};
+	const source = { ...installation, version, name: nodeName };
+	const created = structuredClone(pull);
+	Object.assign(created.metadata, {
+		namespace,
+		uid: "99999999-1111-4111-8111-111111111111",
+		resourceVersion: "38",
+		annotations: {
+			...created.metadata.annotations,
+			"meta.helm.sh/release-name": "agent-infra",
+			"meta.helm.sh/release-namespace": namespace,
+		},
+	});
 	for (const [boundary, blocked, failure] of [
 		["registry-selection", "pending-gate", expired],
 		["registry-challenge", "pending-gate", expired],
@@ -304,8 +334,32 @@ export async function checkInitialWriteDeadline(t, input, candidates) {
 					},
 				});
 			});
+			const held = retainInitialRegistryCreation(
+				realpathSync(work),
+				{ ...source, operation: boundary },
+				[pull],
+				() => JSON.stringify(created),
+			);
+			const initialRegistry = initialRegistryComparison(
+				held,
+				source,
+				Buffer.from(pull.data[".dockerconfigjson"], "base64"),
+				{
+					runId: env.GITHUB_RUN_ID,
+					attempt: env.GITHUB_RUN_ATTEMPT,
+					installationSha256: networkPolicySpecSha256V1({
+						...installation,
+						namespace,
+						sourceCommit: p3Application,
+					}),
+				},
+			);
+			const apply = (options, services) => {
+				Object.assign(options.assertMaterialsCurrent, { initialRegistry });
+				return applyPreviewHelm(options, services);
+			};
 			const deploy = () =>
-				applyPreviewHelm(
+				apply(
 					{
 						...input,
 						env,

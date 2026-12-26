@@ -19,7 +19,7 @@ import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-ch
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
-import { initialEvidenceFile, initialPackageWindow, initialScope, type InitialWindow } from "./preview-initial-evidence.ts";
+import { initialEvidenceFile, initialPackageWindow, initialProbeSource, initialScope, type InitialWindow } from "./preview-initial-evidence.ts";
 import { p3ScopeError, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { p3Application, p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
@@ -35,6 +35,9 @@ import {
 	roleFiles,
 	modelEvidenceFiles,
 	configurationArchiveBytes,
+	initialRegistryKey,
+	initialRegistryOrigin,
+	initialRegistryPublication,
 	readConfigurationArchive,
 	decodePreviewConfigurationPackage,
 	previewConfigurationBindingKey,
@@ -410,6 +413,7 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		const source = secret.data;
 		const packageVersion = decoded.binding.version;
 		const packageDigest = decoded.binding.packageSha256;
+		const sourceIdentity = { uid: secret.metadata.uid, resourceVersion: secret.metadata.resourceVersion };
 		const samePackage = () => {
 			const current = inputSourceSecret(config, slot, env, diagnostics);
 			check(current.metadata.uid === secret.metadata.uid && current.metadata.resourceVersion === secret.metadata.resourceVersion &&
@@ -430,7 +434,15 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 		return {
 			commit: decoded.package.sourceSha,
 			source,
-			sourceIdentity: { uid: secret.metadata.uid, resourceVersion: secret.metadata.resourceVersion },
+			sourceIdentity,
+			initialRegistry(scope: P3Scope, previous: string, id: { run: string; attempt: string }) {
+				const encoded = source[initialRegistryKey];
+				if (encoded === undefined) return;
+				const origin = initialRegistryOrigin(decoded.package, sourceIdentity.uid, encoded);
+				check(!secret.metadata.deletionTimestamp && origin.reviewId === scope.reviewId && origin.executorSha === scope.executorSha &&
+					origin.previousVersion === previous);
+				return initialRegistryPublication(sourceIdentity, packageDigest, encoded, id.run, id.attempt);
+			},
 			sourceAnnotations: { ...(secret.metadata.annotations ?? {}) },
 			configurationSha256: packageDigest,
 			configurationVersion: packageVersion,
@@ -977,8 +989,11 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			Object.assign(registryBinding, { p3Stage: transition.stage });
 		}
 		data.current();
+		const initialRegistrySha256 = scope && transition?.stage === "install"
+			? data.initialRegistry?.(scope, transition.previousVersion, id) : undefined;
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
+			...(initialRegistrySha256 && { initialRegistrySha256 }),
 			...(scope && { reviewId: scope.reviewId }),
 			...(transition && { p3Stage: transition.stage, previousRun: transition.previousRun, previousAttempt: transition.previousAttempt, previousVersion: transition.previousVersion,
 				...(transition.sourceIdentity && { sourceIdentity: transition.sourceIdentity }),
@@ -1001,7 +1016,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
 					last.commit === commit && last.sha256 === bind.sha256 && last.reviewId === bind.reviewId &&
 					last.configurationVersion === bind.configurationVersion && last.configurationSha256 === bind.configurationSha256 &&
-					last.ordinaryDiffDigest === bind.ordinaryDiffDigest &&
+					last.ordinaryDiffDigest === bind.ordinaryDiffDigest && last.initialRegistrySha256 === bind.initialRegistrySha256 &&
 					isDeepStrictEqual(last.ordinarySource, bind.ordinarySource) &&
 					isDeepStrictEqual(last.sourceIdentity, bind.sourceIdentity) &&
 					last.ordinaryReclaim === bind.ordinaryReclaim &&
@@ -1048,6 +1063,19 @@ export type P3Input = { previousRun: number; previousAttempt: number; previousVe
 	{ stage: "ordinary"; ordinary: PreviewOrdinaryDiffV1; sourceIdentity: { uid: string; resourceVersion: string }; initialWindow?: never } |
 	{ stage: Exclude<typeof p3Stages[number], "install">; initialWindow?: never; ordinary?: PreviewOrdinaryDiffV1; sourceIdentity?: { uid: string; resourceVersion: string } }
 );
+
+// Only readInputs can associate a verified Apply window with the protected
+// publication. A copied window, an archive or a material binding alone cannot.
+type RegistryRead = (link: unknown, writer: { runId: string; attempt: string }, registration: unknown, name: string) =>
+	Promise<ReturnType<typeof initialRegistryOrigin>>;
+const registryReads = new WeakMap<object, RegistryRead>();
+
+export function takeInitialRegistryRead(window: object) {
+	const read = registryReads.get(window);
+	registryReads.delete(window);
+	check(read);
+	return read;
+}
 
 export function readInputs(work: string, config: string, expectedCommit: string, env: NodeJS.ProcessEnv, expectedSlot: PreviewSlot = "p1",
 	onSequence?: (binding: P3Input) => void) {
@@ -1112,6 +1140,24 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			if (scope) check(Object.entries(files).every(([path, content]) => path === previewConfigurationVersionPath ||
 				path === previewConfigurationArchivePath || archived.package.files[path] === content));
 			check(files[initialEvidenceFile] === archived.package.files[initialEvidenceFile]);
+			if (scope && bind.initialRegistrySha256 !== undefined) {
+				check(typeof bind.initialRegistrySha256 === "string" && /^[a-f0-9]{64}$/u.test(bind.initialRegistrySha256));
+				registryReads.set(window, async (link, writer, registration, name) => {
+					window.check();
+					check(writer.runId === id.run && writer.attempt === id.attempt && link && typeof link === "object" &&
+						"encoded" in link && typeof link.encoded === "string" && isDeepStrictEqual(link, { source: bind.sourceIdentity, encoded: link.encoded }) &&
+						initialRegistryPublication(bind.sourceIdentity, archived.binding.packageSha256, link.encoded, id.run, id.attempt) === bind.initialRegistrySha256);
+					const origin = initialRegistryOrigin(archived.package, bind.sourceIdentity.uid, link.encoded);
+					check(origin.reviewId === scope.reviewId && origin.executorSha === scope.executorSha && origin.previousVersion === bind.previousVersion);
+					// Check the sealed declaration, not just the projected files and a
+					// supplier's matching registration. This uses no additional GET.
+					const { matchesP3MaterialBinding } = await import("./preview-deploy-materials.ts");
+					check(initialProbeSource(archived.package).pull.probePullSecret === name &&
+						await matchesP3MaterialBinding(archived.package, registration));
+					window.check();
+					return origin;
+				});
+			}
 			onSequence?.({ ...previous, stage: "install", initialWindow: window });
 		} else if (bind.ordinaryDiffDigest) {
 			const ordinary = parsePreviewOrdinaryDiff(JSON.parse(decode(archived.package.files[previewOrdinaryDiffPath]!).toString("utf8")));

@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { previewChartDocuments } from "../deploy/ack/preview-chart.ts";
 import {
 	configurationArchiveBytes,
@@ -17,18 +22,28 @@ import {
 	previewConfigurationArchivePath,
 	previewConfigurationPackageBinding,
 } from "../deploy/ack/preview-configuration-package.ts";
+import { projectPreviewDeployMaterials } from "../deploy/ack/preview-deploy-materials.ts";
 import {
 	initialEvidenceFile,
 	initialInputsSha256,
 	initialProbeSource,
 } from "../deploy/ack/preview-initial-evidence.ts";
-import { assertP3InstallInputs } from "../deploy/ack/preview-p3-sequence.ts";
+import {
+	assertP3InstallInputs,
+	p3Application,
+} from "../deploy/ack/preview-p3-sequence.ts";
 import {
 	bootstrapPreviewRegistryPull,
 	verifyInitialRegistryDraft,
 	verifyInitialRegistrySelection,
 	verifyRenderedPreviewRegistry,
 } from "../deploy/ack/preview-registry-bootstrap.ts";
+import {
+	initialRegistryComparison,
+	retainInitialRegistryCreation,
+} from "../deploy/ack/registry-bootstrap.ts";
+import { networkPolicySpecSha256V1 } from "../packages/platform-core/src/workload-network-policy.ts";
+import { approvedBytes } from "./support/p3-preview-release.mjs";
 
 const target = {
 	namespace: "agent-infra-preview-p2",
@@ -214,14 +229,73 @@ const current = {
 	},
 };
 
-function initialRead() {
+const installation = {
+	clusterUid: "33333333-2222-4333-8444-555555555555",
+	namespaceUid: "11111111-2222-4333-8444-555555555555",
+	installationId: "22222222-2222-4333-8444-555555555555",
+};
+const creation = {
+	...installation,
+	name: p3.name,
+	version: "44444444-2222-4333-8444-555555555555",
+	operation: "isolated-original",
+};
+const writer = {
+	runId: "505",
+	attempt: "1",
+	installationSha256: networkPolicySpecSha256V1({
+		...installation,
+		sourceCommit: p3Application,
+		namespace: p3.namespace,
+	}),
+};
+
+function installer(retainOriginal = retainInitialRegistryCreation) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "node-origin-")));
+	after(() => rmSync(dir, { recursive: true, force: true }));
+	let responses = 0;
+	const retain = (
+		receive = () => JSON.stringify(current),
+		doc = rendered,
+		binding = creation,
+	) =>
+		retainOriginal(dir, binding, [doc], () => {
+			responses++;
+			return receive();
+		});
+	return { dir, retain, responses: () => responses };
+}
+
+function initialRead(
+	source = { retainInitialRegistryCreation, initialRegistryComparison },
+) {
 	const calls = [];
+	let materials;
 	function read(
 		initial,
 		live = current,
 		documents = [rendered],
 		selected = p3,
 	) {
+		if (!materials) {
+			const declaration =
+				documents[0]?.immutable === true ? { immutable: true } : {};
+			const held = installer(source.retainInitialRegistryCreation).retain(
+				() => JSON.stringify({ ...current, ...declaration }),
+				{ ...rendered, ...declaration },
+			);
+			materials = Object.assign(
+				() => assert.fail("unexpected material reread"),
+				{
+					initialRegistry: source.initialRegistryComparison(
+						held,
+						creation,
+						Buffer.from("{}"),
+						writer,
+					),
+				},
+			);
+		}
 		return bootstrapPreviewRegistryPull(
 			selected,
 			documents,
@@ -230,7 +304,7 @@ function initialRead() {
 				if (live instanceof Error) throw live;
 				return typeof live === "string" ? live : JSON.stringify(live);
 			},
-			initial,
+			{ ...writer, materials, ...initial },
 		);
 	}
 	function checkReads(count) {
@@ -477,7 +551,7 @@ test("p3 final rejects replacement, a new revision or matching changes to both r
 			() => read({ phase: "final", first }, live, [{ ...rendered, data }]),
 			mismatch,
 		);
-		checkReads(2);
+		checkReads(data === rendered.data ? 2 : 1);
 	}
 });
 
@@ -584,6 +658,7 @@ function initialRegistryFixture(t, name = p3.name) {
 		});
 	}
 	return {
+		slot,
 		select,
 		write,
 		pod,
@@ -595,6 +670,294 @@ function initialRegistryFixture(t, name = p3.name) {
 		packageFor,
 	};
 }
+
+// The projection and both reads run independently of the installer. No
+// business Secret bytes or receipts occur in the configuration package.
+async function originProjection(t, origin, node = rendered) {
+	const f = initialRegistryFixture(t);
+	const { slot, spec, lane, application, manifest, packageFor, write } = f;
+	const pkg = packageFor(manifest, spec, lane);
+	for (const [path, bytes] of Object.entries(pkg.files))
+		write(path, Buffer.from(bytes, "base64"));
+	write(previewConfigurationArchivePath, configurationArchiveBytes(pkg));
+	write(
+		"event.json",
+		JSON.stringify({ inputs: { command: "deploy", slot: slot.id } }),
+	);
+	const { files, ...identity } = spec;
+	const clusterUid = lane.cluster.kubeSystemUid;
+	const keys = Object.entries(manifest.items).map(([name, item]) => {
+		const [[key, path]] = Object.entries(item.keys);
+		return JSON.stringify([name, key, path]);
+	});
+	const configSha256 = createHash("sha256")
+		.update(
+			JSON.stringify({
+				files: Object.entries(files).sort(),
+				keys: keys.sort(),
+			}),
+		)
+		.digest("hex");
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const control = "agent-infra-preview-control";
+	const name = "p3-deploy-material-source";
+	const source = {
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name,
+			namespace: control,
+			uid: "source-uid",
+			resourceVersion: "28",
+			annotations: {
+				"agent-infra.agora.io/preview-deploy-material-source": "p3",
+			},
+		},
+		data: {
+			"binding.json": encode({ ...identity, clusterUid, configSha256 }),
+			"material.json": encode({
+				"material/node.json": node.data[".dockerconfigjson"],
+				"material/app.json": application.data["app.json"],
+			}),
+		},
+	};
+	const repository = "AgoraIO-Extensions/agent-infra";
+	const env = {
+		GITHUB_REPOSITORY: repository,
+		GITHUB_REF: "refs/heads/main",
+		GITHUB_REF_PROTECTED: "true",
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy-preview.yml@refs/heads/main`,
+		GITHUB_EVENT_PATH: join(slot.laneRoot, "event.json"),
+		GITHUB_RUN_ID: "505",
+		GITHUB_RUN_ATTEMPT: "1",
+		PREVIEW_PRIVATE_SHA: pkg.sourceSha,
+	};
+	const calls = [];
+	const materials = await projectPreviewDeployMaterials(
+		slot,
+		env,
+		(args, input) => {
+			calls.push([args, input]);
+			if (args[1] === "namespace")
+				return args[2] === "kube-system" ? clusterUid : spec.namespaceUid;
+			return JSON.stringify(source);
+		},
+		origin,
+	);
+	const read = (initial, live = current, secret = node) =>
+		bootstrapPreviewRegistryPull(
+			p3,
+			[secret, application, f.pod],
+			(args, input) => {
+				calls.push([args, input]);
+				return JSON.stringify(live);
+			},
+			{ materials, ...writer, ...initial },
+		);
+	function counts(n) {
+		const uid = (ns) => [
+			"get",
+			"namespace",
+			ns,
+			"-o",
+			"jsonpath={.metadata.uid}",
+		];
+		const material = ["get", "secret", name, "-n", control, "-o", "json"];
+		assert.deepEqual(
+			calls,
+			[
+				uid("kube-system"),
+				uid(p3.namespace),
+				material,
+				material,
+				...Array(n).fill(get),
+			].map((args) => [args, undefined]),
+		);
+	}
+	async function select(secret) {
+		return verifyInitialRegistrySelection(slot, [secret, application, f.pod], {
+			name: p3.name,
+			namespaceUid: spec.namespaceUid,
+			configurationSha256:
+				previewConfigurationPackageBinding(pkg).packageSha256,
+		});
+	}
+	return { read, select, counts, write };
+}
+
+test("p3 origin absence stops an otherwise matching projection before the first business GET", async (t) => {
+	const f = await originProjection(t);
+	await f.select(rendered);
+	assert.throws(() => f.read(pending), invalidInput);
+	f.counts(0);
+});
+
+test("p3 origin projection cannot follow a different node after supply", async (t) => {
+	const f = await originProjection(t, installer().retain());
+	const data = {
+		".dockerconfigjson": Buffer.from('{"changed":true}').toString("base64"),
+	};
+	const changed = { ...rendered, data };
+	f.write(
+		".secrets/p3/material/node.json",
+		Buffer.from(data[".dockerconfigjson"], "base64"),
+	);
+	await f.select(changed);
+	const live = { ...current, data };
+	assert.throws(() => f.read(pending, live, changed), mismatch);
+	f.counts(0);
+});
+
+test("p3 origin retains one native answer and compares both reads without returning a receipt", async (t) => {
+	const issuer = installer();
+	const held = issuer.retain();
+	assert.equal(JSON.stringify(held), "{}");
+	assert.deepEqual(readdirSync(issuer.dir).sort(), [
+		"initial-registry.created",
+		"initial-registry.started",
+	]);
+	const path = join(issuer.dir, "initial-registry.created");
+	assert.equal(statSync(path).mode & 0o777, 0o600);
+	const saved = JSON.parse(readFileSync(path, "utf8"));
+	for (const [key, value] of Object.entries(creation))
+		assert.equal(saved[key], value);
+	assert.equal(saved.uid, current.metadata.uid);
+	assert.equal(saved.resourceVersion, current.metadata.resourceVersion);
+	assert(!JSON.stringify(saved).includes(current.data[".dockerconfigjson"]));
+	assert.throws(() => issuer.retain(), {
+		message: "REGISTRY_BOOTSTRAP_CREATION_UNKNOWN",
+	});
+	assert.equal(issuer.responses(), 1);
+	const f = await originProjection(t, held);
+	await f.select(rendered);
+	const first = f.read(pending);
+	assert.equal(JSON.stringify(first), "{}");
+	f.counts(1);
+	assert.equal(f.read({ phase: "final", first }), undefined);
+	assert.throws(() => f.read({ phase: "final", first }), invalidInput);
+	f.counts(2);
+});
+
+for (const phase of ["pending", "final"]) {
+	test(`p3 origin rejects a different native revision at ${phase}`, async (t) => {
+		const issuer = installer();
+		const f = await originProjection(t, issuer.retain());
+		const request =
+			phase === "pending" ? pending : { phase, first: f.read(pending) };
+		const change =
+			phase === "pending"
+				? { uid: "66666666-2222-4333-8444-555555555555" }
+				: { resourceVersion: "changed" };
+		const revised = {
+			...current,
+			metadata: { ...current.metadata, ...change },
+		};
+		assert.throws(() => f.read(request, revised), mismatch);
+		assert.throws(() => f.read(request), invalidInput);
+		assert.equal(issuer.responses(), 1);
+		f.counts(phase === "pending" ? 1 : 2);
+	});
+}
+
+test("p3 origin rejects a late projection swap before a second GET", async (t) => {
+	const f = await originProjection(t, installer().retain());
+	await f.select(rendered);
+	const first = f.read(pending);
+	const data = { ".dockerconfigjson": "e30K" };
+	const changed = { ...rendered, data };
+	f.write(".secrets/p3/material/node.json", Buffer.from("{}\n"));
+	await f.select(changed);
+	assert.throws(
+		() => f.read({ phase: "final", first }, { ...current, data }, changed),
+		mismatch,
+	);
+	f.counts(1);
+});
+
+test("p3 origin keeps a lost answer or interrupted publication unknown without redelivery", async (t) => {
+	for (const fault of ["lost", "interrupted", "wrong-owner", "duplicate"]) {
+		const issuer = installer();
+		const receive = () => {
+			if (fault === "lost") throw Error("private-marker");
+			if (fault === "interrupted")
+				mkdirSync(join(issuer.dir, "initial-registry.created"));
+			const response = structuredClone(current);
+			if (fault === "wrong-owner")
+				response.metadata.annotations["meta.helm.sh/release-name"] =
+					"private-marker";
+			if (fault === "duplicate")
+				return JSON.stringify(current).replace(
+					'"resourceVersion":',
+					'"resourceVersion":"private-marker","resourceVersion":',
+				);
+			return JSON.stringify(response);
+		};
+		for (const result of [receive, () => JSON.stringify(current)])
+			assert.throws(
+				() => issuer.retain(result),
+				(error) => {
+					assert.equal(error.message, "REGISTRY_BOOTSTRAP_CREATION_UNKNOWN");
+					assert(!error.stack.includes("private-marker"));
+					assert.equal(error.cause, undefined);
+					return true;
+				},
+			);
+		assert.equal(issuer.responses(), 1);
+		assert(statSync(join(issuer.dir, "initial-registry.started")).isFile());
+		const f = await originProjection(t, current);
+		assert.throws(() => f.read(pending), invalidInput);
+		f.counts(0);
+	}
+});
+
+test("p3 origin requires original custody, same installation and protected run", async (t) => {
+	const held = installer().retain();
+	const f = await originProjection(t, held);
+	for (const [key, value] of [
+		["runId", "506"],
+		["attempt", "2"],
+		["installationSha256", "0".repeat(64)],
+	])
+		assert.throws(() => f.read({ ...pending, [key]: value }), invalidInput);
+	f.counts(0);
+	const other = installer().retain(undefined, rendered, {
+		...creation,
+		namespaceUid: creation.installationId,
+	});
+	for (const candidate of [other, held, structuredClone(held)]) {
+		const swapped = await originProjection(t, candidate);
+		assert.throws(() => swapped.read(pending), invalidInput);
+		swapped.counts(0);
+	}
+});
+
+test("p3 origin compares the installer and supply even when every later value agrees", async (t) => {
+	const data = { ".dockerconfigjson": "e30K" };
+	const changed = { ...rendered, data };
+	const f = await originProjection(t, installer().retain(), changed);
+	await f.select(changed);
+	assert.throws(() => f.read(pending, { ...current, data }, changed), mismatch);
+	f.counts(0);
+});
+
+test("p3 origin comparison crosses checkouts without a shared receipt table", async () => {
+	const source = await import("../deploy/ack/registry-bootstrap.ts?installer");
+	assert.notEqual(
+		source.retainInitialRegistryCreation,
+		retainInitialRegistryCreation,
+	);
+	const { read, checkReads } = initialRead(source);
+	const first = read(pending);
+	assert.throws(
+		() => read({ phase: "final", first: structuredClone(first) }),
+		invalidInput,
+	);
+	assert.equal(read({ phase: "final", first }), undefined);
+	checkReads(2);
+});
 
 test("p3 initial selects the unique node and separate application from the sealed ordinary package", async (t) => {
 	const { select, write, pod, identity, lane, spec, manifest, application } =
@@ -1071,4 +1434,1119 @@ test("p3 merged pull selection also has to be usable by the Worker", async (t) =
 	await renamed("n".repeat(253));
 	for (const name of ["registry.reader", "node-", "n".repeat(254)])
 		await assert.rejects(renamed(name), invalidSelection);
+});
+
+// Separate Node processes share only the synthetic apiserver. Nothing from
+// the installer's JS heap or private directory is imported by the writer.
+async function registryProcess() {
+	const { default: fs } = await import("node:fs");
+	const { default: child } = await import("node:child_process");
+	const { default: Module, syncBuiltinESMExports } = await import(
+		"node:module"
+	);
+	const { join } = await import("node:path");
+	const { default: assert } = await import("node:assert/strict");
+	const { reviewedP3Fixture } = await import(
+		"./tests/support/p3-reviewed-scope.mjs"
+	);
+	const request = JSON.parse(fs.readFileSync(0, "utf8"));
+	const { root, phase, fault, settings, draft, input, originals } = request;
+	const f = reviewedP3Fixture(settings);
+	Date.now = () => f.now;
+	const read = fs.readFileSync;
+	const get = (name) => JSON.parse(read(join(root, name), "utf8"));
+	const put = (name, value, flag = "w") =>
+		fs.writeFileSync(join(root, name), JSON.stringify(value), {
+			mode: 0o600,
+			flag,
+		});
+	const config = "p3-input-source";
+	const material = "p3-deploy-material-source";
+	const published = "p3-deploy-input";
+	const node = "registry-pull";
+	const calls = [];
+	const control = "agent-infra-preview-control";
+	const project = "agent-infra-preview-p3";
+	const { createHash } = await import("node:crypto");
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const syntheticLoss = () => {
+		throw new Error("private-origin-error");
+	};
+	const installer = phase === "acquire";
+	const supply = phase === "supply";
+	const writer = phase === "writer";
+	const publisher = phase === "publish" || phase === "precheck";
+	let rival;
+	let history;
+	if (writer || publisher) {
+		const { historyFixture } = await import(
+			"./tests/support/p3-executor-history.mjs"
+		);
+		history = historyFixture(root, f, {
+			standalone: true,
+			role: fs.existsSync(join(root, "history")) ? "reader" : "writer",
+		});
+		const from = Module.createRequire;
+		Module.createRequire = (url) =>
+			url.endsWith("/preview-p3-scope.ts")
+				? (name) => {
+						assert.equal(name, "./preview-p3-history.ts");
+						return {
+							supplyApplyHistory: (sha, head) => {
+								assert.equal(sha, f.executorSha);
+								assert.equal(head, f.reviewedHead);
+							},
+						};
+					}
+				: from(url);
+	}
+	fs.readFileSync = (file, ...args) =>
+		file?.href?.endsWith("/.github/p3-remaining-6045.json")
+			? f.bytes
+			: read(file, ...args);
+	const execute = child.execFileSync;
+	if (fault === "interrupted-journal") {
+		const save = fs.writeFileSync;
+		fs.writeFileSync = (path, ...args) => {
+			if (path.endsWith("initial-registry.created")) syntheticLoss();
+			return save(path, ...args);
+		};
+	}
+	child.execFileSync = (file, args, options) => {
+		if (file === "/usr/bin/curl") {
+			const json = JSON.stringify(f.get(args.at(-1).split("agent-infra/")[1]));
+			return (
+				json + (args.at(-2) === "\n%{http_code}" ? "\n200" : "\n200 core 60 59")
+			);
+		}
+		if (file === "kubectl") {
+			assert(publisher || writer);
+			assert.equal(args[4], control);
+			return Buffer.from(kube(args.slice(5)));
+		}
+		if (file === "git" && history) return history.run(args, options);
+		if (["helm", "git", "tar"].includes(file))
+			return execute(file, args, options);
+		throw new Error("unexpected executable");
+	};
+	syncBuiltinESMExports();
+	const kube = (args, data) => {
+		const [verb, kind, name] = args;
+		if (verb === "create" && kind === "--raw") {
+			calls.push(["post", "SelfSubjectReview"]);
+			assert(installer);
+			assert.deepEqual(args, [
+				"create",
+				"--raw",
+				"/apis/authentication.k8s.io/v1/selfsubjectreviews",
+				"-f",
+				"-",
+			]);
+			assert.deepEqual(JSON.parse(data), {
+				apiVersion: "authentication.k8s.io/v1",
+				kind: "SelfSubjectReview",
+			});
+			if (fault === "lost-review") syntheticLoss();
+			if (fault === "expired-review") Date.now = () => f.record.expiresAt;
+			if (fault === "missing-user")
+				return JSON.stringify({
+					apiVersion: "authentication.k8s.io/v1",
+					kind: "SelfSubjectReview",
+					status: {},
+				});
+			return JSON.stringify({
+				apiVersion: "authentication.k8s.io/v1",
+				kind: "SelfSubjectReview",
+				status: {
+					userInfo: {
+						username:
+							fault === "wrong-user"
+								? "synthetic-other"
+								: "synthetic-installer",
+						groups: fault === "wrong-groups" ? ["alpha"] : ["beta", "alpha"],
+					},
+				},
+			});
+		}
+		if (verb === "get") {
+			calls.push([verb, name]);
+			if (kind === "namespace") {
+				if (name === "kube-system")
+					return fault === "wrong-cluster"
+						? settings.namespaceUid
+						: settings.clusterUid;
+				if (!installer) return settings.namespaceUid;
+				const key = "agent-infra.agora.io/";
+				const prefix = key + "p3-";
+				return JSON.stringify({
+					apiVersion: "v1",
+					kind: "Namespace",
+					metadata: {
+						name: project,
+						uid:
+							fault === "wrong-namespace"
+								? settings.clusterUid
+								: settings.namespaceUid,
+						labels: {
+							[key + "bootstrap-id"]: settings.installationId,
+							[key + "preview-status"]: "initializing",
+						},
+						annotations: {
+							[prefix + "created-attempt"]: "51381248649/1",
+							[prefix + "prepared-source"]: f.record.sourceSha,
+							[prefix + "created-branch-sha256"]: hash("main"),
+							[prefix + "previous-uid"]: "",
+						},
+						finalizers: [prefix + "bootstrap"],
+					},
+				});
+			}
+			if (kind === "role" || kind === "rolebinding") {
+				assert(supply);
+				if (fault === "missing-reader") return "";
+				const metadata = {
+					name,
+					namespace: control,
+					annotations: {
+						"agent-infra.agora.io/preview-deploy-material-source": "p3",
+					},
+				};
+				const apiGroup = "rbac.authorization.k8s.io";
+				const { previewDeploymentPrincipal } = principals;
+				return JSON.stringify({
+					apiVersion: apiGroup + "/v1",
+					metadata,
+					...(kind === "role"
+						? {
+								kind: "Role",
+								rules: [
+									{
+										apiGroups: [""],
+										resources: ["secrets"],
+										resourceNames: [material],
+										verbs: ["get"],
+									},
+								],
+							}
+						: {
+								kind: "RoleBinding",
+								roleRef: { apiGroup, kind: "Role", name },
+								subjects: [
+									{ apiGroup, kind: "User", name: previewDeploymentPrincipal },
+								],
+							}),
+				});
+			}
+			assert.equal(kind, "secret");
+			const allowed = writer
+				? [published, material, node]
+				: publisher
+					? [config, published]
+					: supply
+						? [material, config]
+						: [config];
+			assert(allowed.includes(name));
+			if (name === node) {
+				assert.deepEqual(args, [
+					"get",
+					"secret",
+					node,
+					"-n",
+					project,
+					"-o",
+					"json",
+				]);
+				const live = get(node);
+				const count = calls.filter(([, key]) => key === node).length;
+				if (fault === "lost-read") syntheticLoss();
+				if (fault === "before" || (fault === "between" && count === 2))
+					live.metadata.uid = settings.clusterUid;
+				if (fault === "revision" && count === 2)
+					live.metadata.resourceVersion = "43";
+				return JSON.stringify(live);
+			}
+			const live = get(name);
+			const decode = (value) => JSON.parse(Buffer.from(value, "base64"));
+			const encode = (value) =>
+				Buffer.from(JSON.stringify(value)).toString("base64");
+			if (name === config && fault === "wrong-source")
+				live.metadata.uid = settings.clusterUid;
+			if (name === config && fault === "missing-origin")
+				delete live.data["initial-registry.json"];
+			if (name === config && fault === "missing-revision")
+				delete live.metadata.resourceVersion;
+			if (name === config && fault === "lost-source") syntheticLoss();
+			if (name === material) {
+				if (fault === "missing-material") return "";
+				const registration = decode(live.data["binding.json"]);
+				if (fault === "different-installation")
+					registration.installationId = settings.namespaceUid;
+				if (fault === "projected-version")
+					registration.version = settings.clusterUid;
+				if (fault === "stale-source")
+					registration.initialRegistry.source.resourceVersion = "20";
+				if (fault === "no-origin") delete registration.initialRegistry;
+				if (fault === "copied-origin") {
+					const marker = decode(registration.initialRegistry.encoded);
+					marker.receipt = "e".repeat(64);
+					registration.initialRegistry.encoded = encode(marker);
+				}
+				if (fault === "changed-bytes") {
+					const files = decode(live.data["material.json"]);
+					files["material/node.json"] = encode({ changed: true });
+					live.data["material.json"] = encode(files);
+				}
+				live.data["binding.json"] = encode(registration);
+			}
+			if (writer && name === published) {
+				const binding = decode(live.data["binding.json"]);
+				if (fault === "missing-publication")
+					delete binding.initialRegistrySha256;
+				if (fault === "another-run") binding.run = "51381248651";
+				live.data["binding.json"] = encode(binding);
+			}
+			return JSON.stringify(live);
+		}
+		if (verb === "patch") {
+			calls.push([verb, name]);
+			assert.equal(phase, "publish");
+			assert.equal(name, published);
+			const target = get(name);
+			const patch = JSON.parse(read(args[args.indexOf("--patch-file") + 1]));
+			assert.equal(
+				patch.metadata.resourceVersion,
+				target.metadata.resourceVersion,
+			);
+			target.metadata.resourceVersion = String(
+				Number(target.metadata.resourceVersion) + 1,
+			);
+			target.data = patch.data;
+			put(name, target);
+			if (fault === "lost-publish") syntheticLoss();
+			return "secret/" + name;
+		}
+		const object = JSON.parse(data);
+		const meta = object.metadata;
+		calls.push([verb, meta.name]);
+		if (verb === "create") {
+			assert.equal(phase, "acquire");
+			assert.equal(meta.namespace, project);
+			assert.equal(meta.name, node);
+			assert.equal(object.type, "kubernetes.io/dockerconfigjson");
+			assert.deepEqual(Object.keys(object.data), [".dockerconfigjson"]);
+			assert.equal(
+				object.data[".dockerconfigjson"],
+				input["material/node.json"],
+			);
+			Object.assign(meta, {
+				uid: "12345678-aaaa-4444-8888-123456789abc",
+				resourceVersion: "42",
+			});
+			put(node, object, "wx");
+			if (fault === "lost-create") syntheticLoss();
+			return JSON.stringify(object);
+		}
+		assert.equal(verb, "replace");
+		assert.equal(meta.namespace, control);
+		assert.equal(meta.name, phase === "supply" ? material : config);
+		if (fault === "race" && !rival) {
+			// Let another installer finish on the very same initial revision.
+			// The first process remains blocked until the second has exited.
+			rival = JSON.parse(
+				execute(process.execPath, process.execArgv, {
+					input: JSON.stringify({ ...request, fault: undefined }),
+					stdio: "pipe",
+				}),
+			);
+		}
+		const before = get(meta.name);
+		assert.equal(meta.uid, before.metadata.uid);
+		if (
+			fault === "conflict" ||
+			meta.resourceVersion !== before.metadata.resourceVersion
+		)
+			syntheticLoss();
+		if (
+			phase === "acquire" &&
+			fault === "interrupted" &&
+			calls.some(([v]) => v === "create")
+		)
+			syntheticLoss();
+		meta.resourceVersion = String(Number(meta.resourceVersion) + 1);
+		put(meta.name, object);
+		if (
+			fault === "lost-reserve" ||
+			fault === "lost-configuration" ||
+			(fault === "lost-retention" && calls.some(([v]) => v === "create"))
+		)
+			syntheticLoss();
+		return JSON.stringify(object);
+	};
+	const principals = await import("./deploy/ack/preview-slot-writer.ts");
+	const {
+		approvedPreviewConfig,
+		provisionPreviewDeployMaterials,
+		projectPreviewDeployMaterials,
+	} = await import("./deploy/ack/preview-deploy-materials.ts");
+	const { currentP3Scope } = await import("./deploy/ack/preview-p3-scope.ts");
+	const slot = { id: "p3", laneRoot: join(root, phase) };
+	const {
+		previewConfigurationArchivePath,
+		configurationArchiveBytes,
+		provisionPreviewConfigurationPackage,
+	} = await import("./deploy/ack/preview-configuration-package.ts");
+	let code;
+	try {
+		if (installer || supply) {
+			const scope = installer && currentP3Scope(f.executorSha, "acquire");
+			if (fault === "expired-before-review")
+				Date.now = () => f.record.expiresAt;
+			const original = (family) => ({
+				plan: Buffer.from(originals[family].plan),
+				planSha256: originals[family].planSha256,
+			});
+			const approved = approvedPreviewConfig(
+				"p3",
+				slot.laneRoot,
+				draft.sourceSha,
+				false,
+				kube,
+				installer
+					? {
+							draft,
+							scope,
+							directory: fs.realpathSync(
+								fs.mkdtempSync(join(root, "private-")),
+							),
+							descriptor: Buffer.from(originals.descriptor),
+							session: original("session"),
+							agent: original("agent"),
+							configDigest: () =>
+								hash(fault === "wrong-client" ? "wrong" : "synthetic-context"),
+						}
+					: undefined,
+			);
+			const provision = (reader) =>
+				provisionPreviewDeployMaterials(
+					slot,
+					draft.sourceSha,
+					input,
+					kube,
+					reader,
+				);
+			if (fault === "unregistered") {
+				await provision((path) => {
+					calls.push(["callback"]);
+					return approved(path);
+				});
+			} else {
+				await provision(approved);
+				if (fault === "consumed") await provision(approved);
+			}
+		} else if (phase === "configure") {
+			const { writeNetworkPolicyEvidence } = await import(
+				"./tests/support/networkpolicy-evidence.mjs"
+			);
+			const { initialInputsSha256, initialProbeSource, initialEvidenceFile } =
+				await import("./deploy/ack/preview-initial-evidence.ts");
+			const { env } = await writeNetworkPolicyEvidence(root, {
+				namespace: project,
+				namespaceUid: settings.namespaceUid,
+				kubeSystemNamespaceUid: settings.clusterUid,
+			});
+			const evidence = JSON.parse(read(env.ACK_NETWORKPOLICY_EVIDENCE_FILE));
+			evidence.namespace.platformAgentAdmissionSha256 = "1".repeat(64);
+			evidence.namespace.initialNetwork = {
+				...initialProbeSource(draft).pull,
+				applicationSha: f.record.sourceSha,
+				executorSha: f.executorSha,
+				inputsSha256: initialInputsSha256(draft),
+				networkSha256: "2".repeat(64),
+			};
+			const probe = evidence.probes[0];
+			probe.destination.controller.kind = "Deployment";
+			probe.runtime = { replicaSetUid: crypto.randomUUID() };
+			for (const key of ["target", "sourceWorker", "sourceOther"])
+				probe.runtime[key] = {
+					uid: key === "target" ? probe.destination.uid : crypto.randomUUID(),
+					nodeName: probe.destination.nodeName,
+					identitySha256: "3".repeat(64),
+					imageID: evidence.namespace.initialNetwork.probeImage,
+				};
+			draft.files[initialEvidenceFile] = Buffer.from(
+				JSON.stringify(evidence),
+			).toString("base64");
+			provisionPreviewConfigurationPackage(draft, kube, {
+				version: "33333333-4444-4222-8111-333333333333",
+				resourceVersion: "20",
+			});
+			const stage = (file, content) => {
+				const path = join(root, "supply", file);
+				fs.mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+				fs.writeFileSync(path, content, { mode: 0o600 });
+			};
+			stage(previewConfigurationArchivePath, configurationArchiveBytes(draft));
+			for (const [file, content] of Object.entries(draft.files))
+				stage(file, Buffer.from(content, "base64"));
+		} else {
+			const { checkBrowserSiteBeforeImages, publishInputs, readInputs } =
+				await import("./deploy/ack/preview-deployment-inputs.ts");
+			const repository = "AgoraIO-Extensions/agent-infra";
+			const env = {
+				GITHUB_WORKFLOW_REF:
+					repository + "/.github/workflows/deploy-preview.yml@refs/heads/main",
+				GITHUB_REPOSITORY: repository,
+				GITHUB_REF: "refs/heads/main",
+				GITHUB_REF_PROTECTED: "true",
+				GITHUB_EVENT_NAME: "workflow_dispatch",
+				GITHUB_EVENT_PATH: join(root, "event"),
+				GITHUB_RUN_ID: fault === "another-run" ? "51381248651" : "51381248650",
+				GITHUB_RUN_ATTEMPT: "1",
+				GITHUB_SHA: f.executorSha,
+				KUBERNETES_OIDC_AUDIENCE: "synthetic",
+				RUNNER_TEMP: root,
+				PREVIEW_PRIVATE_SHA: draft.sourceSha,
+				PREVIEW_CONFIGURATION_VERSION: settings.configurationVersion,
+			};
+			if (phase === "precheck") put("check", checkBrowserSiteBeforeImages(env));
+			else if (phase === "publish") {
+				env.PREVIEW_SITE_PRECHECK = get("check");
+				publishInputs(env);
+			} else {
+				const { previewChartDocuments } = await import(
+					"./deploy/ack/preview-chart.ts"
+				);
+				const { bootstrapPreviewRegistryPull } = await import(
+					"./deploy/ack/preview-registry-bootstrap.ts"
+				);
+				const { networkPolicySpecSha256V1 } = await import(
+					"./packages/platform-core/src/workload-network-policy.ts"
+				);
+				let window;
+				const work = fs.mkdtempSync(join(root, "work-"));
+				slot.laneRoot = readInputs(
+					work,
+					"fixture",
+					draft.sourceSha,
+					env,
+					slot.id,
+					(record) => {
+						window = record.initialWindow;
+					},
+				);
+				if (fault === "projected-version") {
+					const path = join(
+						slot.laneRoot,
+						"environments/p3/deploy-materials.json",
+					);
+					const declaration = JSON.parse(read(path));
+					declaration.version = settings.clusterUid;
+					fs.writeFileSync(path, JSON.stringify(declaration));
+				}
+				const materials = await projectPreviewDeployMaterials(
+					slot,
+					env,
+					kube,
+					window,
+				);
+				const supplied = read(
+					join(slot.laneRoot, ".secrets/p3/material/node.json"),
+				).toString("base64");
+				const item = {
+					type: "kubernetes.io/dockerconfigjson",
+					data: { ".dockerconfigjson": supplied },
+				};
+				const release = "agent-infra";
+				const manifest = execute(
+					"helm",
+					[
+						"template",
+						release,
+						"deploy/ack/chart",
+						"--namespace",
+						project,
+						"--show-only",
+						"templates/chart-secrets.yaml",
+						"-f",
+						"-",
+					],
+					{
+						input: JSON.stringify({
+							chartSecrets: { enabled: true, items: { [node]: item } },
+						}),
+						encoding: "utf8",
+						stdio: "pipe",
+					},
+				);
+				const documents = previewChartDocuments(manifest, project);
+				const { clusterUid, namespaceUid, installationId } = settings;
+				const bound = {
+					materials,
+					runId: env.GITHUB_RUN_ID,
+					attempt: "1",
+					installationSha256: networkPolicySpecSha256V1({
+						sourceCommit: f.record.sourceSha,
+						namespace: project,
+						namespaceUid,
+						clusterUid,
+						installationId,
+					}),
+				};
+				const compare = (phase, first) =>
+					bootstrapPreviewRegistryPull(
+						{ name: node, namespace: project, release },
+						documents,
+						kube,
+						{ ...bound, phase, first },
+					);
+				const first = compare("pending");
+				compare("final", first);
+				if (fault === "reenter") compare("final", first);
+			}
+		}
+	} catch (error) {
+		code = error.message;
+	}
+	if (!code)
+		assert.equal(f.reads.length, installer ? 8 : publisher || writer ? 3 : 0);
+	process.stdout.write(JSON.stringify({ calls, code, rival }));
+}
+
+function protectedRegistry(t) {
+	const f = initialRegistryFixture(t);
+	const root = f.slot.laneRoot;
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const put = (file, data) => f.write(file, JSON.stringify(data));
+	const lane = f.lane;
+	const prefix = "registry.example/project/agent-infra";
+	Object.assign(lane.images, {
+		pullPrefix: prefix,
+		releasePullPrefix: prefix + "/preview/p3",
+		retainedTemplateReleases: [],
+	});
+	lane.standardTemplateRegistry.repositories = [
+		"project/agent-infra/agent-runtime-codex",
+	];
+	f.spec.files["material/relay-key"] = "text";
+	const draft = f.packageFor(f.manifest, f.spec, lane);
+	draft.files["environments/p3/certificate.json"] = encode({
+		ingress: { host: "p3.example.test" },
+		publicOrigin: "https://p3.example.test",
+	});
+	const settings = {
+		...installation,
+		configurationVersion: draft.version,
+		materialVersion: f.spec.version,
+	};
+	const old = structuredClone(draft);
+	delete old.namespaceUid;
+	old.version = "33333333-4444-4222-8111-333333333333";
+	const marker = ".secrets/p3/material/installation.json";
+	const declaration = "environments/p3/deploy-materials.json";
+	for (const path of [marker, declaration]) {
+		const data = JSON.parse(Buffer.from(old.files[path], "base64"));
+		delete data.namespaceUid;
+		if (path === declaration) data.version = old.version;
+		old.files[path] = encode(data);
+	}
+	const source = "p3-input-source";
+	const control = (name, uid, label, data) => ({
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name,
+			uid,
+			namespace: "agent-infra-preview-control",
+			resourceVersion: "18",
+			annotations: label,
+		},
+		data,
+	});
+	const archive = configurationArchiveBytes(old);
+	const uid = "22222222-3333-4333-8333-222222222222";
+	put(
+		source,
+		control(
+			source,
+			uid,
+			{
+				"agent-infra.agora.io/preview-input-installation":
+					installation.installationId,
+			},
+			{
+				"configuration-package": JSON.parse(archive).package,
+				"configuration-binding.json": encode(
+					previewConfigurationPackageBinding(old),
+				),
+			},
+		),
+	);
+	f.write("acquire/" + previewConfigurationArchivePath, archive);
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const descriptor = JSON.stringify({
+		slot: "p3",
+		privateSource: old.sourceSha,
+		repository: "ssh://git@repo.invalid/ai/helm.git",
+		installerSha256: hash("synthetic-installer"),
+		installerGroupsSha256: hash(JSON.stringify(["alpha", "beta"])),
+		controlUid: "11111111-2222-4333-8444-555555555552",
+		legacyUid: "11111111-2222-4333-8444-555555555553",
+		keyFile: "unused",
+		knownHostsFile: "unused",
+		keyFingerprint: "SHA256:" + "A".repeat(43),
+		storageClass: "fixture",
+	});
+	const original = (agent) => {
+		const plan = JSON.stringify({
+			descriptorDigest: hash(descriptor),
+			kubeconfigDigest: hash("synthetic-context"),
+			clusterUid: settings.clusterUid,
+			nonce: crypto.randomUUID(),
+			privateSource: hash(
+				JSON.stringify([uid, previewConfigurationPackageBinding(old)]),
+			),
+			predecessor: null,
+			definitions: hash("synthetic"),
+			resources: [null, null],
+			request: {
+				slot: "p3",
+				executorSha: "c".repeat(40),
+				sourceSha: p3Application,
+				privateSha: old.sourceSha,
+				namespaceUid: settings.namespaceUid,
+				installationId: old.installationId,
+				branch: "main",
+				prepareAttempt: "51381248649/1",
+				configurationVersion: old.version,
+				...(agent && { admission: "agent" }),
+			},
+		});
+		return { plan, planSha256: hash(plan) };
+	};
+	const originals = {
+		descriptor,
+		session: original(false),
+		agent: original(true),
+	};
+	put("event", {
+		inputs: {
+			slot: "p3",
+			command: "deploy",
+			branch: "main",
+			source_sha: p3Application,
+			browser_declaration: approvedBytes(),
+		},
+	});
+	const prior = gzipSync(
+		JSON.stringify(
+			Object.fromEntries(
+				["environments/p3/lane.json", marker].map((path) => [
+					path,
+					old.files[path],
+				]),
+			),
+		),
+	);
+	const deploy = "p3-deploy-input";
+	put(
+		deploy,
+		control(
+			deploy,
+			"11111111-2222-4333-8444-555555555556",
+			{},
+			{
+				"inputs.gz": prior.toString("base64"),
+				"binding.json": encode({
+					run: "51381248649",
+					attempt: "1",
+					slot: "p3",
+					commit: old.sourceSha,
+					configurationVersion: old.version,
+					sha256: createHash("sha256").update(prior).digest("hex"),
+				}),
+			},
+		),
+	);
+	const material = "p3-deploy-material-source";
+	put(
+		material,
+		control(
+			material,
+			"11111111-2222-4333-8444-555555555557",
+			{ "agent-infra.agora.io/preview-deploy-material-source": "p3" },
+			{
+				"binding.json": encode({
+					schemaVersion: 1,
+					slot: "p3",
+					namespace: p3.namespace,
+					version: old.version,
+					installationId: old.installationId,
+					clusterUid: settings.clusterUid,
+				}),
+				"material.json": encode({}),
+			},
+		),
+	);
+	const input = {
+		"material/node.json": encode({ distinct: "only-the-synthetic-node" }),
+	};
+	const full = {
+		...input,
+		"material/app.json": encode({ purpose: "synthetic-application" }),
+		"material/relay-key": encode("synthetic-relay"),
+	};
+	const stage = (phase, fault, changes = {}) => {
+		const result = execFileSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				"await (" + registryProcess.toString() + ")()",
+			],
+			{
+				input: JSON.stringify({
+					root,
+					phase,
+					fault,
+					draft: ["acquire", "configure"].includes(phase)
+						? draft
+						: { sourceSha: draft.sourceSha },
+					settings,
+					originals: phase === "acquire" ? originals : undefined,
+					input:
+						phase === "acquire" ? input : phase === "supply" ? full : undefined,
+					...changes,
+				}),
+				encoding: "utf8",
+				env: { PATH: process.env.PATH, HOME: root, GIT_NO_LAZY_FETCH: "1" },
+				stdio: ["pipe", "pipe", "pipe"],
+			},
+		);
+		for (const privateValue of [
+			...Object.values(full),
+			"private-origin-error",
+			"synthetic-installer",
+			"only-the-synthetic-node",
+		])
+			assert(!result.includes(privateValue));
+		return JSON.parse(result);
+	};
+	return {
+		stage,
+		root,
+		draft,
+		settings,
+		old,
+		encode,
+		put,
+		control,
+		input,
+		full,
+		originals,
+		get: (name) => JSON.parse(readFileSync(join(root, name))),
+	};
+}
+
+const originPrefix = [
+	["post", "SelfSubjectReview"],
+	["get", "p3-input-source"],
+	["get", "kube-system"],
+	["get", p3.namespace],
+	["replace", "p3-input-source"],
+	["create", p3.name],
+	["replace", "p3-input-source"],
+];
+
+test("p3 custody reserves and retains the native response in the original source across installer exits", (t) => {
+	const { stage, root, input } = protectedRegistry(t);
+	const path = join(root, "p3-input-source");
+	const before = JSON.parse(readFileSync(path));
+	const result = stage("acquire");
+	assert.deepEqual(result, { calls: originPrefix });
+	const after = JSON.parse(readFileSync(path));
+	assert.equal(after.metadata.uid, before.metadata.uid);
+	assert.equal(after.metadata.resourceVersion, "20");
+	for (const [key, bytes] of Object.entries(before.data))
+		assert.equal(after.data[key], bytes);
+	assert(!JSON.stringify(after).includes(input["material/node.json"]));
+	const duplicate = stage("acquire");
+	assert(duplicate.code);
+	assert.deepEqual(duplicate.calls, originPrefix.slice(0, 2));
+});
+
+test("p3 custody joins two independently read sources before both business reads", (t) => {
+	const f = protectedRegistry(t);
+	const reader = materialSource + "-reader";
+	const gets = (...names) => names.map((name) => ["get", name]);
+	const expected = {
+		acquire: originPrefix,
+		configure: [
+			["get", configurationSource],
+			["replace", configurationSource],
+			["get", configurationSource],
+		],
+		supply: [
+			...gets(
+				configurationSource,
+				"kube-system",
+				p3.namespace,
+				reader,
+				reader,
+				materialSource,
+			),
+			["replace", materialSource],
+			...gets(materialSource, reader, reader, reader, reader),
+		],
+		precheck: gets(configurationSource, deployInput, configurationSource),
+		publish: [
+			...gets(configurationSource, deployInput, configurationSource),
+			["patch", deployInput],
+			["get", deployInput],
+		],
+		writer: writerPrefix,
+	};
+	for (const [phase, calls] of Object.entries(expected))
+		assert.deepEqual(f.stage(phase), { calls }, phase);
+	const target = f.get("p3-deploy-input");
+	const packed = gunzipSync(Buffer.from(target.data["inputs.gz"], "base64"));
+	const publication = decodeJson(target.data["binding.json"]);
+	const source = f.get(configurationSource);
+	const transfer = decodeJson(
+		f.get(materialSource).data["binding.json"],
+	).initialRegistry;
+	assert.match(publication.initialRegistrySha256, /^[a-f0-9]{64}$/);
+	assert.equal(publication.run, "51381248650");
+	assert.equal(publication.attempt, "1");
+	assert.deepEqual(transfer.source, publication.sourceIdentity);
+	assert.equal(transfer.source.resourceVersion, "21");
+	assert.equal(transfer.encoded, source.data[custodyKey]);
+	assert(
+		!JSON.stringify(decodeJson(transfer.encoded)).includes(publication.run),
+	);
+	const origin = decodeJson(transfer.encoded);
+	const original = f.get(p3.name);
+	for (const content of [
+		...Object.values(f.full),
+		original.metadata.uid,
+		origin.receipt,
+		origin.supplied,
+		transfer.encoded,
+	]) {
+		assert(
+			!packed.includes(content) &&
+				!JSON.stringify(publication).includes(content),
+		);
+	}
+	for (const content of [...Object.values(f.full), original.metadata.uid]) {
+		assert(
+			!JSON.stringify(source).includes(content) &&
+				!JSON.stringify(origin).includes(content),
+		);
+	}
+	for (const fault of [
+		"different-installation",
+		"projected-version",
+		"stale-source",
+		"copied-origin",
+		"changed-bytes",
+		"no-origin",
+		"missing-publication",
+		"another-run",
+	]) {
+		assert.deepEqual(
+			f.stage("writer", fault),
+			{ code: rejectedMaterial, calls: writerPrefix.slice(0, 4) },
+			fault,
+		);
+	}
+	for (const [fault, reads, reason] of [
+		["before", 1, "READBACK_INVALID"],
+		["between", 2, "READBACK_INVALID"],
+		["revision", 2, "READBACK_INVALID"],
+		["lost-read", 1, "READ_FAILED"],
+		["reenter", 2, "INPUT_INVALID"],
+	]) {
+		assert.deepEqual(
+			f.stage("writer", fault),
+			{
+				code: "PREVIEW_REGISTRY_BOOTSTRAP_" + reason,
+				calls: writerPrefix.slice(0, 5 + reads),
+			},
+			fault,
+		);
+	}
+	assert.deepEqual(f.get(p3.name), original);
+	assert.deepEqual(f.get(deployInput), target);
+});
+
+const rejectedMaterial = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
+const configurationSource = "p3-input-source";
+const materialSource = "p3-deploy-material-source";
+const deployInput = "p3-deploy-input";
+const custodyKey = "initial-registry.json";
+const writerPrefix = [
+	deployInput,
+	"kube-system",
+	p3.namespace,
+	materialSource,
+	materialSource,
+	p3.name,
+	p3.name,
+].map((name) => ["get", name]);
+const decodeJson = (value) => JSON.parse(Buffer.from(value, "base64"));
+
+test("p3 custody validates the original installer and group before any source read", (t) => {
+	const f = protectedRegistry(t);
+	const changed = structuredClone(f.originals);
+	changed.session.planSha256 = "0".repeat(64);
+	const fail = (fault, n, overrides) =>
+		assert.deepEqual(
+			f.stage("acquire", fault, overrides),
+			{ code: rejectedMaterial, calls: originPrefix.slice(0, n) },
+			fault,
+		);
+	fail("bad-plan", 0, { originals: changed });
+	fail("expired-before-review", 0);
+	fail("wrong-client", 0);
+	for (const fault of [
+		"missing-user",
+		"wrong-user",
+		"wrong-groups",
+		"expired-review",
+		"lost-review",
+	])
+		fail(fault, 1);
+	for (const fault of ["wrong-source", "missing-revision", "lost-source"])
+		fail(fault, 2);
+	fail("wrong-cluster", 3);
+	fail("wrong-namespace", 4);
+	fail("premature-application", 2, { input: f.full });
+	assert(!Object.hasOwn(f.get(configurationSource).data, custodyKey));
+});
+
+test("p3 custody keeps the original operation prefix on conflict, loss and interrupted retention", (t) => {
+	for (const [fault, count] of [
+		["conflict", 5],
+		["lost-reserve", 5],
+		["lost-create", 6],
+		["interrupted-journal", 6],
+		["interrupted", 7],
+		["lost-retention", 7],
+	]) {
+		const f = protectedRegistry(t);
+		assert.deepEqual(
+			f.stage("acquire", fault),
+			{ code: rejectedMaterial, calls: originPrefix.slice(0, count) },
+			fault,
+		);
+		const current = f.get(configurationSource);
+		const marker = current.data[custodyKey];
+		if (fault === "conflict") {
+			assert.equal(marker, undefined);
+			continue;
+		}
+		const retained = decodeJson(marker);
+		assert.match(retained.operation, /^[0-9a-f]{64}$/);
+		assert.equal(Boolean(retained.receipt), fault === "lost-retention");
+		assert.deepEqual(f.stage("acquire"), {
+			code: rejectedMaterial,
+			calls: originPrefix.slice(0, 2),
+		});
+		assert.deepEqual(f.get(configurationSource), current);
+	}
+});
+
+test("p3 custody permits only one installer to reserve a source revision", (t) => {
+	const f = protectedRegistry(t);
+	const result = f.stage("acquire", "race");
+	assert.deepEqual(result, {
+		calls: originPrefix.slice(0, 5),
+		code: rejectedMaterial,
+		rival: { calls: originPrefix },
+	});
+	assert.equal(f.get(configurationSource).metadata.resourceVersion, "20");
+	assert.equal(f.get(p3.name).metadata.resourceVersion, "42");
+});
+
+test("p3 custody rejects an unregistered wrapper before reading from it or supplying material", (t) => {
+	const f = protectedRegistry(t);
+	assert.deepEqual(f.stage("acquire"), { calls: originPrefix });
+	assert.equal(f.stage("configure").code, undefined);
+	const before = f.get(materialSource);
+	assert.deepEqual(f.stage("supply", "unregistered"), {
+		code: rejectedMaterial,
+		calls: [["get", configurationSource]],
+	});
+	assert.deepEqual(f.get(materialSource), before);
+});
+
+test("p3 custody refuses a consumed installer callback without another request", (t) => {
+	const f = protectedRegistry(t);
+	assert.deepEqual(f.stage("acquire", "consumed"), {
+		code: rejectedMaterial,
+		calls: originPrefix,
+	});
+});
+
+test("p3 custody stops stale configuration or mismatched supply before their writes", (t) => {
+	const f = protectedRegistry(t);
+	assert.deepEqual(f.stage("acquire"), { calls: originPrefix });
+	const drift = structuredClone(f.draft);
+	drift.files["values-generic-chart-p3.yaml"] = f.encode({ drift: true });
+	for (const fault of ["draft", "wrong-source", "missing-origin"]) {
+		const attempt = f.stage(
+			"configure",
+			fault,
+			fault === "draft" ? { draft: drift } : {},
+		);
+		assert(attempt.code);
+		assert.deepEqual(attempt.calls, [["get", configurationSource]]);
+	}
+	assert.equal(f.stage("configure").code, undefined);
+	const changed = {
+		...f.full,
+		"material/node.json": f.encode({ different: true }),
+	};
+	for (const [fault, count] of [
+		["bytes", 3],
+		["missing-origin", 3],
+		["missing-reader", 4],
+		["missing-material", 6],
+		["different-installation", 6],
+	]) {
+		const attempt = f.stage(
+			"supply",
+			fault,
+			fault === "bytes" ? { input: changed } : {},
+		);
+		assert.equal(attempt.code, rejectedMaterial, fault);
+		assert.equal(attempt.calls.length, count);
+		assert(attempt.calls.every(([verb]) => verb === "get"));
+	}
+	assert.equal(f.get(materialSource).metadata.resourceVersion, "18");
+});
+
+test("p3 custody reconciles only the same target after a lost publication and never sends it twice", (t) => {
+	const f = protectedRegistry(t);
+	for (const phase of ["acquire", "configure", "supply", "precheck"])
+		assert.equal(f.stage(phase).code, undefined, phase);
+	const publication = f.stage("publish", "lost-publish");
+	assert.equal(publication.code, "PREVIEW_P3_PUBLICATION_UNCONFIRMED");
+	assert.deepEqual(publication.calls, [
+		["get", configurationSource],
+		["get", deployInput],
+		["get", configurationSource],
+		["patch", deployInput],
+		["get", deployInput],
+	]);
+	const before = f.get(deployInput);
+	const duplicate = f.stage("publish");
+	assert(duplicate.code);
+	assert.deepEqual(duplicate.calls, [
+		["get", configurationSource],
+		["get", deployInput],
+	]);
+	assert.deepEqual(f.get(deployInput), before);
 });
