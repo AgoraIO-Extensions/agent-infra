@@ -493,9 +493,9 @@ export function provisionPreviewConfigurationPackage(
 		typeof before.data![key] === "string" && before.data![key]), "PREVIEW_ORDINARY_SOURCE_INVALID");
 	const previousEncoded = old?.package.files[previewOrdinaryDiffPath];
 	const ordinaryEncoded = value.files[previewOrdinaryDiffPath];
+	const originalReclaim = before.metadata.annotations?.[previewOrdinaryReclaimAnnotation];
 	// A replacement cannot opt out of continuity by stripping the descriptor.
 	assert(!previousEncoded || ordinaryEncoded, "PREVIEW_ORDINARY_CONTINUATION_INVALID");
-	let ordinaryStarts = false;
 	let beforeReplace: (() => void) | undefined;
 	if (ordinaryEncoded) {
 		assert(old, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
@@ -512,11 +512,12 @@ export function provisionPreviewConfigurationPackage(
 				prior.source.uid === before.metadata.uid && prior.source.resourceVersion !== before.metadata.resourceVersion, "PREVIEW_ORDINARY_SOURCE_INVALID");
 			verifyPreviewOrdinaryDiffContinuation({ descriptor: ordinary, previousDescriptor: JSON.parse(base64(previousEncoded).toString("utf8")), before: old.package, after: value });
 		} else {
-			ordinaryStarts = true;
 			// The install binding's run is the Apply predecessor. Its previousRun
 			// identifies namespace preparation and cannot substitute for that run.
 			assert(stage === "install" && prior.run === run && !Object.hasOwn(binding, "ordinarySource") && !Object.hasOwn(binding, "ordinaryDiffDigest"),
 				"PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			assert(!Object.hasOwn(binding, "ordinaryReclaim") && !Object.hasOwn(before.metadata.annotations ?? {}, previewOrdinaryReclaimAnnotation),
+				"PREVIEW_ORDINARY_CONTINUATION_INVALID");
 			assertP3InstallInputs(old.package);
 			assert(isDeepStrictEqual(prior.source, binding.sourceIdentity), "PREVIEW_ORDINARY_SOURCE_INVALID");
 			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old.package, after: value });
@@ -524,9 +525,24 @@ export function provisionPreviewConfigurationPackage(
 		assert(binding.previousVersion !== value.version, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
 		// Check the actual package transition, including the absence of a
 		// candidate on ordinary and the expired matching one on withdrawal.
-		p3PackageStage(value, { value: old.package, stage });
+		const previous = { value: old.package, stage };
+		const next = p3PackageStage(value, previous);
+		// The ordinary delivery precedes reclaim. Once a choice has been
+		// delivered, keep that receipt byte for byte, including on abort.
+		if (previousEncoded && stage !== "ordinary") {
+			const invalid = "PREVIEW_ORDINARY_CONTINUATION_INVALID";
+			assert(typeof originalReclaim === "string" && binding.ordinaryReclaim === originalReclaim, invalid);
+			let reclaim;
+			try { reclaim = JSON.parse(originalReclaim); } catch { throw new Error(invalid); }
+			assert(reclaim?.schemaVersion === 1 && reclaim.complete === true && reclaim.uid === prior.source.uid &&
+				isDeepStrictEqual(reclaim.creator, prior.creator) && typeof reclaim.resourceVersion === "string" &&
+				/^[1-9]\d{0,30}$/u.test(reclaim.resourceVersion) && reclaim.resourceVersion !== prior.source.resourceVersion &&
+				reclaim.resourceVersion !== before.metadata.resourceVersion &&
+				(reclaim.mode === "normal" || (reclaim.mode === "abort" && next.startsWith("withdraw-"))), invalid);
+		}
 		beforeReplace = () => {
 			checkCurrent();
+			if (previousEncoded) assert(p3PackageStage(value, previous) === next, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
 			const now = Date.now();
 			assert(now >= ordinary.startsAt && now < ordinary.expiresAt, previewOrdinaryDiffError);
 		};
@@ -572,12 +588,6 @@ export function provisionPreviewConfigurationPackage(
 		name: previewConfigurationSourceName, namespace: previewConfigurationControlNamespace,
 		...before.metadata,
 	}, data };
-	if (ordinaryStarts) {
-		const annotations = { ...(object.metadata.annotations ?? {}) };
-		delete annotations[previewOrdinaryReclaimAnnotation];
-		if (Object.keys(annotations).length) object.metadata.annotations = annotations;
-		else delete object.metadata.annotations;
-	}
 	const replacement = JSON.stringify(object);
 	beforeReplace?.();
 	// A lost response and a normal return both require the same complete
@@ -596,7 +606,8 @@ export function provisionPreviewConfigurationPackage(
 		isDeepStrictEqual(after.data, data));
 	// A matching GET can observe another identical publisher. The original
 	// preparation keeps its existing reconciliation contract.
-	if (beforeReplace && !acknowledged) throw new Error("PREVIEW_ORDINARY_WRITE_UNCONFIRMED");
+	if (beforeReplace && (!acknowledged || after.metadata?.annotations?.[previewOrdinaryReclaimAnnotation] !== originalReclaim))
+		throw new Error("PREVIEW_ORDINARY_WRITE_UNCONFIRMED");
 	return currentConfiguration(after).binding;
 }
 
