@@ -35,6 +35,7 @@ import {
 import { initialRelayBinding } from "../deploy/ack/template-model-egress.ts";
 import { assertTemplateCapacityReceipt } from "../deploy/ack/template-validation.mjs";
 import {
+	fixedP3App,
 	initialPreviewInputs,
 	initialTarget,
 	p3AppSource,
@@ -60,11 +61,14 @@ const row = (id, stage = "install") =>
 	["outer", "inner", "intent", "host", "model", "terminal", "cleanup"].map(
 		(phase) => [id, stage, phase],
 	);
-// Historical evidence is independent of the child. A new launch hits a
-// failure-only IPC observer. The real CLI refusal is in ack-template-readiness.
-async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
+// Historical evidence is independent of the child. The named V4 tests
+// select the actual CLI instead of the failure-only IPC observer.
+async function fixture(
+	t,
+	{ transports = {}, executor, fault, ordinary, namedV4 } = {},
+) {
 	const root = mkdtempSync(join(realpathSync(tmpdir()), "p3-batch-"));
-	const localResults = fault?.kind === "local-results";
+	const localResults = namedV4 || fault?.kind === "local-results";
 	const logFile = join(root, localResults ? "command.log" : "private.log");
 	const log = openSync(logFile, localResults ? "ax" : "wx", 0o600);
 	t.after(() => {
@@ -73,6 +77,9 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 		t.mock.restoreAll();
 		syncBuiltinESMExports();
 	});
+	const app = namedV4 && (await fixedP3App(root));
+	if (namedV4 && !app)
+		return t.skip("fixed p3 App source absent from shallow checkout");
 	const job = {
 		...initialTarget(),
 		kubeconfig: join(root, "synthetic-cluster"),
@@ -121,10 +128,15 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 	t.mock.method(child, "fork", (path, ...args) => {
 		assert.equal(
 			path,
-			join(workspace, "deploy/ack/template-model-preflight.mjs"),
+			join(
+				namedV4 ? source : workspace,
+				"deploy/ack/template-model-preflight.mjs",
+			),
 		);
 		launches++;
-		return originalFork(path, ...args);
+		const proc = originalFork(path, ...args);
+		proc.once("close", () => state.onReturn?.());
+		return proc;
 	});
 	const state = {
 		now: start,
@@ -266,8 +278,8 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 			AGENT_INFRA_SOURCE_WORKTREE: p3AppSource,
 			...(localResults && { AGENT_INFRA_PREVIEW_LOG_FILE: logFile }),
 		},
-		assertMaterialsCurrent() {
-			state.onMaterials?.();
+		assertMaterialsCurrent(file) {
+			state.onMaterials?.(file);
 			clock();
 		},
 	});
@@ -279,7 +291,7 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 		input.installedWithdrawalArchive = undefined;
 		input.initialRelay = undefined;
 		input.initialDeadline = undefined;
-		input.work = mkdtempSync(join(root, "deployment-"));
+		input.work = namedV4 ? root : mkdtempSync(join(root, "deployment-"));
 		input.env.GITHUB_RUN_ID = String(++run);
 		input.paseoStdioWriter = { runId: input.env.GITHUB_RUN_ID, attempt: "1" };
 		input.assertCandidateCurrent = () => state.onCheck?.();
@@ -302,6 +314,42 @@ async function fixture(t, { transports = {}, executor, fault, ordinary } = {}) {
 				? { ...scope, claudePaseo: { ...target, transport: sdk } }
 				: undefined;
 	};
+	if (namedV4) {
+		const version = "44444444-4444-4444-8444-444444444444";
+		const metadata = {
+			schemaVersion: 1,
+			slot: "p3",
+			namespace: job.namespace,
+			namespaceUid: job.validationContext.namespaceUid,
+			installationId: job.validationContext.installationId,
+		};
+		const save = (name, value) =>
+			writeFileSync(
+				join(root, "environments/p3", name),
+				JSON.stringify({ ...metadata, ...value }),
+				{ flag: "wx", mode: 0o600 },
+			);
+		save("configuration-version.json", { version });
+		save("deploy-materials.json", {
+			version: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+			files: { "material/relay-key": "text" },
+		});
+		Object.assign(input.env, {
+			GITHUB_WORKSPACE: source,
+			AGENT_INFRA_SOURCE_WORKTREE: app,
+			AGENT_INFRA_PREFLIGHT_PORT: "35009",
+			AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE: join(
+				root,
+				".secrets/p3/evidence.json",
+			),
+			PREVIEW_CONFIGURATION_VERSION: version,
+			NODE_OPTIONS:
+				"--import=" +
+				new URL("./support/p3-initial-results.mjs", import.meta.url).href,
+			TMPDIR: root,
+			PATH: process.env.PATH,
+		});
+	}
 	state.withdraw = (archive) => {
 		input.work = mkdtempSync(join(root, "withdraw-"));
 		input.installedWithdrawalArchive = archive;
@@ -985,3 +1033,394 @@ for (const stop of ["expired", "withdrawn"]) {
 		state.check([]);
 	});
 }
+
+// The existing release tuple and four installed results are inputs, never
+// launched here. Only the named child gets the fixture Host and SDK peer.
+async function namedV4(t, id, selected, fault) {
+	const state = await fixture(t, { namedV4: true, transports: { codex: sdk } });
+	if (!state) return;
+	const { work: root } = state.input;
+	const original = state.prior();
+	// All four originals predate this separate candidate deployment.
+	state.now = start + 60000;
+	state.named(id, original);
+	const stage = join(root, "preview-template-preflight-p3");
+	const archive = join(stage, "preflight-results");
+	const trace = () =>
+		read(join(root, "trace"))
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const readJob = (kind) =>
+		JSON.parse(read(join(stage, kind, id + "-r1.json")));
+	const proof = (kind) =>
+		join(
+			readJob(kind).outputDirectory,
+			"template-model-preflight.receipt.json",
+		);
+	const companion = "claude-paseo";
+	const stdio = "paseo-stdio";
+	const kinds = id === "claude" ? [companion, stdio] : [stdio];
+	const launches = fault && selected === companion ? [companion] : kinds;
+	let activated = 0;
+	state.onMaterials = (file) => {
+		assert.equal(file, join(root, ".secrets/p3/material/relay-key"));
+		activated++;
+	};
+	if (fault === "expired-after")
+		state.onReturn = () => {
+			state.now = cutoff;
+		};
+	if (fault === "changed-companion") {
+		state.onCheck = () => {
+			if (
+				readdirSync(stage).includes(companion) &&
+				readdirSync(join(stage, companion)).includes("claude-r1.json")
+			) {
+				const file = proof(companion);
+				writeFileSync(file, read(file) + "\n");
+			}
+		};
+	}
+	writeFileSync(
+		join(root, "scene"),
+		JSON.stringify({
+			ordinary: { sdk: true },
+			id: selected,
+			fault,
+			now: state.now,
+		}),
+		{ mode: 0o600, flag: "wx" },
+	);
+	const result = await state.run().then(
+		(value) => ({ value }),
+		(error) => ({ error }),
+	);
+	const log = state.log();
+	if (!fault) assert.equal(result.error, undefined, log);
+	else
+		assert.equal(
+			result.error?.message,
+			fault === "expired-after"
+				? "VALIDATION_EXPIRED_OR_CLOCK_INVALID"
+				: "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED",
+			log,
+		);
+	assert.equal(activated, launches.length);
+	assert.equal(readdirSync(stage).includes("preflight-results"), !fault);
+	assert.doesNotMatch(
+		log,
+		/privateKeyField|model-credential|synthetic-relay|hostSessionRef"|operationRef"|attemptRef"/,
+	);
+	const rows = trace();
+	const phases = rows.filter((row) => row.step === "outer");
+	assert.equal(phases.length, launches.length);
+	const stored = !fault && unpack(read(archive))[0];
+	if (stored) {
+		for (const [key, value] of Object.entries(unpack(original)[0].files))
+			assert.equal(stored.files[key], value, key);
+	}
+	const executions = new Set();
+	for (const [index, kind] of launches.entries()) {
+		const problem = selected === kind && fault;
+		const job = readJob(kind);
+		assert.equal(job.templateId, id);
+		assert.equal(job.initialRelay.deadline, cutoff);
+		assert.equal(job.transport, sdk);
+		assert.equal(Boolean(job.paseoStdioCandidate), kind === stdio);
+		const events = rows.slice(
+			rows.indexOf(phases[index]),
+			index + 1 < phases.length ? rows.indexOf(phases[index + 1]) : undefined,
+		);
+		const on = (step) => events.filter((row) => row.step === step);
+		t.diagnostic(
+			[
+				id,
+				kind,
+				problem || "confirmed",
+				...[
+					"intent",
+					"host",
+					"upstream",
+					"read",
+					"model",
+					"inner-result",
+					"outer-result",
+					"retired",
+				].map((step) => step + "=" + on(step).length),
+			].join(" "),
+		);
+		assert.equal(on("inner").length, 1);
+		assert.notEqual(on("inner")[0].pid, phases[index].pid);
+		assert.notEqual(phases[index].pid, process.pid);
+		assert.equal(
+			on("stdio-proof").length,
+			Number(kind === stdio && problem !== "order"),
+		);
+		const resources = [
+			"Pod",
+			"Secret",
+			"PersistentVolumeClaim",
+			"NetworkPolicy",
+			"ServiceAccount",
+		];
+		assert.deepEqual(
+			on("delete").map((row) => row.kind),
+			problem === "cleanup" ? ["Pod"] : resources,
+		);
+		assert.deepEqual(
+			on("retired").map((row) => row.kind),
+			problem === "cleanup" ? [] : resources,
+		);
+		if (problem === "relay-version" || problem === "order") {
+			for (const step of ["intent", "material", "host", "upstream"])
+				assert.equal(on(step).length, 0);
+			continue;
+		}
+		const output = (name) => readFileSync(join(job.outputDirectory, name));
+		assert.equal(on("intent").length, 1);
+		const { executionId, intentSha256 } = on("intent")[0];
+		const intent = JSON.parse(output("submit-intent.json"));
+		assert.equal(hash(output("submit-intent.json")), intentSha256);
+		assert.equal(intent.frozen.executionId, executionId);
+		assert.equal(
+			executionId,
+			"template-validation-" + intent.initialMeasurement.measureId,
+		);
+		assert(!executions.has(executionId));
+		executions.add(executionId);
+		assert.deepEqual(intent.initialRelay, job.initialRelay);
+		assert.equal(intent.frozen.executionSource, "eval");
+		assert.equal(intent.frozen.channelId, "isolated-template-validation");
+		assert.equal(
+			intent.frozen.conversationId,
+			"ack-preflight-" +
+				intent.frozen.agentId.slice("template-validation-agent-".length),
+		);
+		for (const row of events)
+			if (row.executionId) assert.equal(row.executionId, executionId);
+		const records = (label) =>
+			log
+				.split("\n")
+				.filter((line) => line.startsWith(label + " "))
+				.map((line) => JSON.parse(line.slice(label.length + 1)));
+		const [submission] = records(kind);
+		assert.equal(submission.scope.intentSha256, intentSha256);
+		const denied = ["unavailable", "revoked"].includes(problem);
+		assert.equal(on("key").length, Number(!denied));
+		assert.equal(on("host").length, Number(!denied));
+		assert.equal(on("host-error").length, 0);
+		const reports = records(kind + "-account");
+		if (denied) {
+			assert.match(log, /PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE/);
+			for (const step of ["upstream", "read", "inner-result", "outer-result"])
+				assert.equal(on(step).length, 0);
+		}
+		const reads = on("read");
+		for (const [i, page] of reads.entries())
+			assert.equal(page.afterCursor, i ? reads[i - 1].cursor : null);
+		const known = !denied && problem !== "missing-acceptance";
+		const observed = log
+			.split("\n")
+			.filter((line) =>
+				line.startsWith(
+					"initial-preflight executionSha256=" +
+						hash(executionId) +
+						" runtime ",
+				),
+			)
+			.map((line) => JSON.parse(line.split(" runtime ")[1]));
+		assert.equal(observed.filter((row) => row.accepted).length, Number(known));
+		if (known) {
+			assert.equal(observed[0].hostSessionRefSha256, on("host")[0].session);
+			assert.equal(observed[0].responseSha256, hash(output("in-flight.json")));
+			assert(reads.length > 0);
+		}
+		const accepted =
+			!problem ||
+			["expired-after", "changed-companion", "no-account", "attempt"].includes(
+				problem,
+			);
+		assert.equal(submission.submitted, accepted ? "accepted" : "unknown");
+		if (!accepted) {
+			assert.equal(reports.length, 0);
+			if (problem === "missing-acceptance") assert.equal(reads.length, 0);
+			if (problem === "lost-terminal") {
+				assert.equal(on("terminal").length, 1);
+				assert.equal(on("inner-result").length, 0);
+			}
+			if (problem === "wrong-model")
+				assert.match(log, /TEMPLATE_PREFLIGHT_BINDING_INVALID/);
+			if (problem === "cleanup") {
+				assert.deepEqual(submission.cleanup.states, {
+					Pod: "cleanup-unverified",
+					Secret: "created",
+					PersistentVolumeClaim: "created",
+					NetworkPolicy: "created",
+					ServiceAccount: "created",
+				});
+				assert.equal(on("inner-result").length, 1);
+				assert.equal(on("outer-result").length, 0);
+			}
+			if (problem === "missing") {
+				assert.equal(on("inner-result").length, 1);
+				assert.equal(on("outer-result").length, 0);
+			}
+			if (problem === "wrong-id") {
+				assert.equal(on("inner-result")[0].value.executionId, executionId);
+				assert.equal(on("outer-result")[0].value.turn.executionId, "other");
+			}
+			continue;
+		}
+		const count = id === "codex" ? 2 : 1;
+		for (const step of [
+			"current",
+			"inner-result",
+			"outer-result",
+			"terminal",
+			"proof",
+		])
+			assert.equal(on(step).length, 1, step);
+		for (const step of ["upstream", "authorize", "model"])
+			assert.equal(on(step).length, count, step);
+		assert.equal(on("terminal")[0].status, "completed");
+		assert.deepEqual(
+			on("journal").map((row) => row.count),
+			[3 * count],
+		);
+		const turn = on("inner-result")[0].value;
+		const returned = on("outer-result")[0].value;
+		assert.deepEqual(returned.turn, turn);
+		assert.equal(turn.hostSessionRefSha256, on("host")[0].session);
+		assert.equal(turn.executionId, executionId);
+		assert.equal(turn.intentSha256, intentSha256);
+		assert.equal(turn.checkpointSha256, hash(output("in-flight.json")));
+		assert.equal(
+			returned.cleanup.sha256,
+			hash(output("owned-resource-identities.json")),
+		);
+		assert.deepEqual(
+			returned.cleanup.states,
+			Object.fromEntries(resources.map((k) => [k, "deleted"])),
+		);
+		if (problem === "changed-companion") {
+			assert.notEqual(hash(read(proof(kind))), turn.rawSha256);
+			continue;
+		}
+		assert.equal(hash(read(proof(kind))), turn.rawSha256);
+		const raw = JSON.parse(read(proof(kind)));
+		const name =
+			{ opencode: "anthropic_test-model", pi: "configured_test-model" }[id] ??
+			"test-model";
+		assert.equal(raw.modelId, "test-model");
+		assert.equal(raw.modelFactSource, "protected-driver-journal");
+		assert.equal(raw.modelFactsInV4EventStream, true);
+		assert.deepEqual(raw.nativeTelemetryModelIds, [name]);
+		assert.equal(raw.provider, kind === stdio ? id : undefined);
+		assert.equal(
+			raw.stdioRelaySha256,
+			kind === stdio ? hash(p3Application) : undefined,
+		);
+		const expected = on("model").map(({ operationSha256, attemptSha256 }) => ({
+			operationSha256,
+			attemptSha256,
+			usage: { inputTokens: 10, outputTokens: 2 },
+		}));
+		const reported =
+			problem === "attempt"
+				? expected.map((op) => ({ ...op, attemptSha256: hash("different") }))
+				: expected;
+		if (problem === "attempt") {
+			assert.notEqual(reported[0].attemptSha256, expected[0].attemptSha256);
+			assert.equal(
+				observed.find((row) => row.phase === "completed").attemptSha256,
+				expected[0].attemptSha256,
+			);
+		}
+		assert.deepEqual(turn.operations, reported);
+		assert.deepEqual(
+			on("phase").map((row) => [
+				row.operation,
+				row.attempt,
+				row.phase,
+				row.model.modelId,
+			]),
+			expected.flatMap((op) =>
+				["intent", "started", "completed"].map((phase) => [
+					op.operationSha256,
+					op.attemptSha256,
+					phase,
+					name,
+				]),
+			),
+		);
+		assert.deepEqual(
+			reports,
+			reported.map((op) => ({
+				intentSha256,
+				...op,
+				...(problem === "no-account" || problem === "attempt"
+					? { account: "unknown" }
+					: { result: "completed", fee: "pending" }),
+			})),
+		);
+		if (stored) {
+			for (const [key, value] of [
+				["candidate", turn.candidateSha256],
+				["preflight", returned.preflightSha256],
+			]) {
+				const bytes = Buffer.from(
+					stored.files["evidence/" + kind + "/" + key + ".json"],
+					"base64",
+				);
+				assert.equal(hash(bytes), value);
+				assert.equal(JSON.parse(bytes).executionId, executionId);
+			}
+			const binding = decode(
+				stored.files["api/" + kind + "-candidate-binding.json"],
+			);
+			assert.equal(
+				binding.capacity.conformanceEvidenceHash,
+				returned.capacitySha256,
+			);
+			assert.equal(binding.target.templateId, id);
+			if (kind === stdio) assert.equal(binding.target.provider, id);
+		}
+	}
+	const before = state.log();
+	await assert.rejects(state.run, { code: "EEXIST" });
+	assert.deepEqual(trace(), rows);
+	assert.equal(state.log(), before);
+	assert.equal(activated, launches.length);
+}
+
+for (const id of ids)
+	test("p3 named V4 confirms original results before archiving " + id, (t) =>
+		namedV4(t, id),
+	);
+
+for (const [id, selected, faults] of [
+	[
+		"claude",
+		"claude-paseo",
+		[
+			"unavailable",
+			"missing-acceptance",
+			"lost-terminal",
+			"attempt",
+			"no-account",
+			"cleanup",
+			"expired-after",
+			"changed-companion",
+		],
+	],
+	["claude", "paseo-stdio", ["revoked", "missing", "wrong-id"]],
+	["pi", "paseo-stdio", ["relay-version"]],
+	["opencode", "paseo-stdio", ["wrong-model"]],
+	["codex", "paseo-stdio", ["order"]],
+])
+	for (const fault of faults)
+		test("p3 named V4 stops on " + selected + " " + fault, (t) =>
+			namedV4(t, id, selected, fault),
+		);

@@ -218,16 +218,18 @@ async function responses(permit, model) {
 async function sdkDriver(id, options) {
 	const { SessionRuntimeDriver } = await source("session-runtime-driver");
 	const profile =
-		id === "codex"
-			? (await source("paseo-codex-runtime")).configurePaseoCodex({
-					...options,
-					textOnly: true,
-				})
-			: id === "pi"
-				? await (await source("pi-paseo")).configurePaseoPi(options)
-				: await (await source("opencode-paseo")).configurePaseoOpenCode(
-						options,
-					);
+		id === "claude"
+			? (await source("claude-paseo")).configurePaseoClaude(options)
+			: id === "codex"
+				? (await source("paseo-codex-runtime")).configurePaseoCodex({
+						...options,
+						textOnly: true,
+					})
+				: id === "pi"
+					? await (await source("pi-paseo")).configurePaseoPi(options)
+					: await (await source("opencode-paseo")).configurePaseoOpenCode(
+							options,
+						);
 	return SessionRuntimeDriver.open({
 		supportsAttachments: true,
 		workspaceAttachments: true,
@@ -288,6 +290,7 @@ async function sdkDriver(id, options) {
 											credential: permit.proxyToken,
 										},
 										permit.model,
+										id === "claude",
 									);
 						assert(confirmed);
 						await session.update({ type: "text", payload: { delta } });
@@ -481,6 +484,16 @@ export async function ordinaryHost(job, pod, trace, fault) {
 					}
 				}
 			}
+			if (turn && fault === "missing-acceptance") {
+				await close();
+				throw new Error("lost acceptance");
+			}
+			if (
+				!turn &&
+				fault === "lost-terminal" &&
+				value.events.some((event) => event.type === "completed")
+			)
+				throw new Error("lost terminal page");
 			return response;
 		},
 	};

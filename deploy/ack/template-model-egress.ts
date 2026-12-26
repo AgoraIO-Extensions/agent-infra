@@ -64,21 +64,46 @@ export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, ap
 			binding.networkSha256, deadline, reviewed)), drift);
 }
 
+// The named writer pins the already validated archive's shortest
+// remaining lifetime. A candidate is never a continuation of Apply.
+export type NamedRelay = { runId: string; attempt: string; startedAt: number; deadline: number };
+
+export function namedPreflightWindow(job: Parameters<typeof isNamedP3Measurement>[0], relay: NamedRelay, env: NodeJS.ProcessEnv) {
+	const { runId, attempt, startedAt, deadline } = relay;
+	assert(isDeepStrictEqual(relay, { runId, attempt, startedAt, deadline }) &&
+		isNamedP3Measurement(job) && job.transport === "paseo-sdk-pod" &&
+		/^[1-9]\d{0,15}$/u.test(runId) && runId === env.GITHUB_RUN_ID &&
+		attempt === "1" && attempt === env.GITHUB_RUN_ATTEMPT &&
+		Number.isSafeInteger(startedAt) && Number.isSafeInteger(deadline) && deadline <= p3Deadline, drift);
+	if (job.paseoStdioCandidate) {
+		const { provider, sourceCommit, sha256, validUntil } = job.paseoStdioCandidate as Record<string, unknown>;
+		assert(provider === job.templateId && sourceCommit === p3Application && sha(sha256) &&
+			typeof validUntil === "number" && Number.isSafeInteger(validUntil) && deadline <= validUntil, drift);
+	}
+	function check() {
+		const now = Date.now();
+		assert(startedAt <= now && now < deadline, drift);
+	}
+	check();
+	return { named: true as const, deadline, check };
+}
+
 type Measurement = Target & {
 	templateId: string; imageDigest: string; configurationRevision: string; initialMeasurement?: InitialMeasurement;
 	namespace: string; sourceCommit: string; paseoStdioCandidate?: unknown;
 	transport?: string;
 };
 type Runner = Measurement & {
-	initialRelay: InitialRelay; initialMeasurement: InitialMeasurement; containerName: string; imageReference: string; outputDirectory: string;
+	initialRelay: InitialRelay | NamedRelay; initialMeasurement: InitialMeasurement; containerName: string; imageReference: string; outputDirectory: string;
 	initialPodUid: string; initialContainerId: string; networkPolicyUidSha256: string; networkPolicySpecSha256: string;
 };
 type Kube = (args: string[], timeout: number) => string;
 // This is the existing immutable intent, not evidence that a Host accepted it.
 // Hash the exact bytes (no token or private key is written to this file).
-type Attempt = InitialRelay | { runId: string; attempt: string; startedAt: number };
+type Attempt = InitialRelay | NamedRelay | { runId: string; attempt: string; startedAt: number };
 function readIntent(job: Measurement, approval: Attempt, directory: string) {
 	const initial = "pendingAt" in approval;
+	const tracked = "deadline" in approval;
 	if (!initial) {
 		assert(isNamedP3Measurement(job) && approval.attempt === "1" && /^[1-9]\d{0,15}$/u.test(approval.runId), drift);
 	}
@@ -89,7 +114,7 @@ function readIntent(job: Measurement, approval: Attempt, directory: string) {
 	assert(Object.keys(intent).every(key => [
 		"sourceCommit", "imageDigest", "frozen", "authorizationRecordId", "submittedAt", "configurationRevision",
 		"namespace", "podUid", "grantId", "requestDigest",
-		...(initial ? ["initialRelay", "initialMeasurement", "templateId", "containerSha256",
+		...(tracked ? ["initialRelay", "initialMeasurement", "templateId", "containerSha256",
 			"networkPolicyUidSha256", "networkPolicySpecSha256"] : []),
 	].includes(key)) && bytes.equals(Buffer.from(JSON.stringify(intent) + "\n")) && /^(codex|pi|claude|opencode)$/u.test(job.templateId) &&
 		/^sha256:[a-f0-9]{64}$/u.test(job.imageDigest) && intent.namespace === job.validationContext.namespace &&
@@ -97,12 +122,12 @@ function readIntent(job: Measurement, approval: Attempt, directory: string) {
 		intent.imageDigest === job.imageDigest &&
 		intent.configurationRevision === job.configurationRevision && Number.isSafeInteger(intent.submittedAt) && intent.submittedAt <= Date.now() &&
 		(initial ? approval.pendingAt <= intent.submittedAt && intent.submittedAt < approval.deadline :
-			approval.startedAt <= intent.submittedAt && intent.submittedAt < p3Deadline) &&
+			approval.startedAt <= intent.submittedAt && intent.submittedAt < (tracked ? approval.deadline : p3Deadline)) &&
 		[intent.podUid, intent.frozen.executionId, intent.grantId, intent.authorizationRecordId, intent.frozen.requestId,
 			intent.frozen.traceId, intent.frozen.principal?.id, intent.frozen.agentId, intent.frozen.turnId,
 			intent.frozen.conversationId, intent.frozen.keyBinding?.ciphertextRef].every(id => typeof id === "string" && id) &&
 		intent.frozen.sessionGeneration === 1 && intent.frozen.hostSessionRef === null && intent.frozen.keyBinding.version === 1 &&
-		sha(intent.requestDigest) && (!initial || (job.initialMeasurement && intent.templateId === job.templateId &&
+		sha(intent.requestDigest) && (!tracked || (job.initialMeasurement && intent.templateId === job.templateId &&
 			intent.frozen.executionId === initialExecutionId(job.initialMeasurement) &&
 			[containerSha256, networkPolicyUidSha256, networkPolicySpecSha256].every(sha) &&
 			isDeepStrictEqual(intent.initialRelay, approval) && isDeepStrictEqual(intent.initialMeasurement, job.initialMeasurement))) &&
@@ -129,7 +154,7 @@ function runnerIntent(job: Runner) {
 // after cleanup. This file is not an independent Host answer. Never pass its
 // session or authorization record back to a signer or an event reader.
 type ResultJob = Measurement & {
-	initialMeasurement: InitialMeasurement; initialRelay: InitialRelay; outputDirectory: string;
+	initialMeasurement: InitialMeasurement; initialRelay: InitialRelay | NamedRelay; outputDirectory: string;
 	modelId: string; runtimeConfigVersion: string; operatorApprovalRef: string;
 };
 
@@ -218,9 +243,24 @@ function checkNetwork(job: Runner, pod: Runtime, policy: Policy) {
 		hash(JSON.stringify({ ...policy.spec, ingress: policy.spec.ingress ?? [] })) === job.networkPolicySpecSha256, drift);
 }
 
+// Named measurements keep the original Pod and policy reads. Bind the
+// submitted intent to that instance without another cluster request.
+export function checkNamedIntent(job: Runner & { agentId: string }, intentSha256: string, pod: Runtime, modelConfig: string) {
+	assert("startedAt" in job.initialRelay &&
+		!lstatSync(join(job.outputDirectory, "in-flight.json"), { throwIfNoEntry: false }) &&
+		runnerIntent(job).scope.intentSha256 === intentSha256, drift);
+	const scope = "AGENT_INFRA_RUNTIME_SESSION_SCOPE";
+	assert(isDeepStrictEqual(pod.spec.containers[0]?.env?.filter(entry => entry.name === scope),
+		[{ name: scope, value: job.agentId + ":" + job.containerName }]), drift);
+	checkInitialRuntime(job, pod);
+	const name = "AGENT_INFRA_RUNTIME_MODEL_CONFIG";
+	assert(modelConfig && isDeepStrictEqual(pod.spec.containers[0]?.env?.filter(entry => entry.name === name),
+		[{ name, value: modelConfig }]), drift);
+}
+
 // Check the deployed policy and the actual instance against the original
 // layout. This is not a second DNS/TLS client or a grant to send a Turn.
-export function checkInitialModelEgress(job: Runner, intentSha256: string, modelConfig: string, deadline: number, kube: Kube, reviewed?: P3Scope) {
+export function checkInitialModelEgress(job: Runner & { initialRelay: InitialRelay }, intentSha256: string, modelConfig: string, deadline: number, kube: Kube, reviewed?: P3Scope) {
 	const current = () => {
 		checkInitialRelayBinding(job, process.env, job.initialRelay, deadline, reviewed);
 		assert(!lstatSync(join(job.outputDirectory, "in-flight.json"), { throwIfNoEntry: false }), drift);
@@ -282,7 +322,7 @@ export function previewMeasurementIntentLog(job: Measurement, approval: Attempt,
 	const label = "pendingAt" in approval ? "initial-model-egress" : job.paseoStdioCandidate ? "paseo-stdio" : "claude-paseo";
 	try {
 		const { scope, intent } = readIntent(job, approval, directory);
-		const cleanup = "pendingAt" in approval ? reportedCleanup(directory, job, intent) : undefined;
+		const cleanup = "deadline" in approval ? reportedCleanup(directory, job, intent) : undefined;
 		return label + " " + JSON.stringify({ scope, submitted: "unknown", cleanup }) + "\n";
 	} catch {
 		return label + " unavailable\n";

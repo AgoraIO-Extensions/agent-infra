@@ -14,7 +14,7 @@ import type { P3Input } from "./preview-deployment-inputs.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
-import { checkInitialRelayBinding, checkInitialTurn, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
+import { checkInitialRelayBinding, checkInitialTurn, namedPreflightWindow, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -32,7 +32,8 @@ const save = (file: string, bytes: Buffer | string) => {
 
 type Client = (args: string[], input?: string) => string;
 type InitialFiles = NonNullable<Awaited<ReturnType<typeof initialFiles>>>;
-type Measurement = { job: any; directory: string; initial?: InitialFiles["hashes"] & { resourcesSha256: string } };
+type Measurement = { job: any; directory: string; initial?: InitialFiles["hashes"] & { resourcesSha256: string };
+	named?: Pick<InitialFiles, "item" | "capacity"> };
 const templates = ["codex", "claude", "opencode", "pi"] as const;
 const minValidityMs = 300_000;
 type Validity = { validatedAt: number; validUntil: number };
@@ -174,7 +175,7 @@ type Prepared = {
 	initialRelay?: InitialRelay;
 	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>;
 		policy: object; checkCapacity?(id: string, directory: string, bytes: Buffer): void };
-	named?: { runId: string; attempt: string; job: object; reuseBefore: number };
+	named?: { runId: string; attempt: string; job: object; reuseBefore: number; publicKey: KeyObject; policy: object };
 	sessionCompute?: "eci" | "acs";
 };
 
@@ -207,6 +208,7 @@ async function initialFiles(job: Parameters<typeof readInitialResultFiles>[0] & 
 		], "PREVIEW_APP_SOURCE_UNSUPPORTED");
 		const { templateId, driver, imageDigest, configurationRevision, modelId, transport, sourceCommit: sourceSha } = job;
 		const expected = { templateId, driver, imageDigest, configurationRevision, modelId, transport,
+			...(job.paseoStdioCandidate && { paseoStdio: true }),
 			validationFile: join(directory, "template-validation-" + templateId + ".candidate.json"),
 			preflightFile: join(directory, "template-model-validation.receipt.json") };
 		const item = await validator.readSingleAgentTemplateValidationInput(
@@ -220,7 +222,7 @@ async function initialFiles(job: Parameters<typeof readInitialResultFiles>[0] & 
 		const hashes = { ...files.hashes, candidateSha256: item.candidateFileSha256 as string,
 			preflightSha256: item.preflightFileSha256 as string, capacitySha256: hash(capacity) };
 		writeFileSync(log, prefix + JSON.stringify(hashes) + "\n");
-		return { files, hashes, capacity };
+		return { files, hashes, capacity, item };
 	} catch {
 		writeFileSync(log, prefix + "unavailable\n");
 	}
@@ -236,14 +238,14 @@ function confirmInitialResult(value: unknown, local: InitialFiles) {
 	return { turn, cleanup };
 }
 
-function confirmInitialAccounts(turn: ReturnType<typeof checkInitialTurn>, { raw }: InitialFiles["files"], log: number) {
+function confirmInitialAccounts(turn: ReturnType<typeof checkInitialTurn>, { raw }: InitialFiles["files"], log: number, label = "initial") {
 	const { intentSha256 } = turn;
 	for (const [index, operation] of turn.operations.entries()) {
 		try {
 			const account = readInitialAccount(turn, index, raw);
-			writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...account }) + "\n");
+			writeFileSync(log, label + "-account " + JSON.stringify({ intentSha256, ...account }) + "\n");
 		} catch {
-			writeFileSync(log, "initial-account " + JSON.stringify({ intentSha256, ...operation, account: "unknown" }) + "\n");
+			writeFileSync(log, label + "-account " + JSON.stringify({ intentSha256, ...operation, account: "unknown" }) + "\n");
 			throw new Error("PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 		}
 	}
@@ -325,41 +327,70 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	return confirmed;
 }
 
+// The companion and stdio each have one writer nonce and one launch.
+// Never advance the pair on an exit code, a checkpoint or local files.
+async function measureNamed({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent }: Prepared,
+	named: NonNullable<Prepared["named"]>): Promise<Measurement[]> {
+	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
+	const [file] = prepared;
+	assert(file && prepared.length === 1 && attempts === 1 && log !== undefined && assertMaterialsCurrent, failure);
+	const bytes = privateBytesSync(file);
+	const job = json(bytes);
+	assert(bytes.equals(encodedJson({ ...named.job, outputDirectory: join(dirname(file), job.templateId) })), failure);
+	check();
+	const directory = job.outputDirectory + "-r1";
+	const { runId, attempt, reuseBefore: deadline } = named;
+	const approval = { runId, attempt, startedAt: Date.now(), deadline };
+	const measurement = initialMeasurement(named.publicKey);
+	const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
+	const run = save(join(stage, job.templateId + "-r1.json"), input);
+	assertMaterialsCurrent(job.relayKeyFile);
+	assert(Date.now() < deadline, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+	const window = namedPreflightWindow(job, approval, env);
+	assert(privateBytesSync(run).equals(input) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
+	writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + runId + "/" + attempt +
+		" measure=" + measurement.measureId + "\n");
+	window.check();
+	const result = await runInitialMeasurement(workspace, run, input, measurement,
+		{ ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: undefined });
+	const original = { ...job, outputDirectory: directory, initialMeasurement: measurement, initialRelay: approval };
+	const local = await initialFiles(original, env.AGENT_INFRA_SOURCE_WORKTREE, named.policy, log);
+	let accepted = false;
+	try {
+		assert(result.status === 0 && !result.signal && !result.timedOut && result.result && local);
+		const { turn, cleanup } = confirmInitialResult(result.result, local);
+		const label = job.paseoStdioCandidate ? "paseo-stdio" : "claude-paseo";
+		writeFileSync(log, label + " " + JSON.stringify({ scope: local.files.scope, submitted: "accepted", cleanup }) + "\n");
+		accepted = true;
+		confirmInitialAccounts(turn, local.files, log, label);
+		return [{ job: original, directory, initial: { ...local.hashes, resourcesSha256: cleanup.sha256 },
+			named: { item: local.item, capacity: local.capacity } }];
+	} catch {
+		if (!accepted) writeFileSync(log, previewMeasurementIntentLog(original, approval, directory));
+		return stopUnconfirmedMeasurement(log, result);
+	}
+}
+
 export function measurePreparedPreviewJobs(input: Prepared) {
 	const { prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent, initialDeadline, initialRelay, initialBatch, sessionCompute } = input;
 	if (initialDeadline !== undefined || initialRelay !== undefined || initialBatch !== undefined) {
 		assert(initialRelay && initialBatch && initialRelay.deadline === initialDeadline && attempts >= 1, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 		return measureInitial(input, initialRelay, initialBatch);
 	}
-	const { named } = input;
-	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
-	if (named) assert(prepared.length === 1 && attempts === 1 && log !== undefined && assertMaterialsCurrent, failure);
+	if (input.named) return measureNamed(input, input.named);
 	const measurements: Measurement[] = [];
 	for (const file of prepared) {
-		const bytes = named ? privateBytesSync(file) : readFileSync(file);
-		const job = json(bytes);
-		if (named) assert(bytes.equals(encodedJson({ ...named.job, outputDirectory: join(dirname(file), job.templateId) })), failure);
+		const job = json(readFileSync(file));
 		for (let attempt = 1; attempt <= attempts; attempt++) {
 			check();
 			const directory = job.outputDirectory + "-r" + attempt;
 			const launch = encodedJson({ ...job, outputDirectory: directory });
 			const run = save(join(stage, job.templateId + "-r" + attempt + ".json"), launch);
 			assertMaterialsCurrent?.();
-			if (named) {
-				assert(privateBytesSync(run).equals(launch) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
-				writeFileSync(log!, "model preflight " + job.templateId + " attempt 1 run=" + named.runId + "/" + named.attempt + "\n");
-			}
-			const startedAt = Date.now();
-			if (named) assert(startedAt < named.reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
 			const result = spawnSync(process.execPath, [join(workspace, "deploy/ack/template-model-preflight.mjs"), run, "--preview-diagnostics"], {
 				cwd: workspace, env: { ...env, AGENT_INFRA_P3_INITIAL_WRITE_UNTIL: undefined }, timeout: 20 * 60_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "pipe"],
 			});
 			const timedOut = Boolean(result.error && "code" in result.error && result.error.code === "ETIMEDOUT");
-			if (named) {
-				writeFileSync(log!, previewMeasurementIntentLog(job, { runId: named.runId, attempt: named.attempt, startedAt }, directory));
-				stopUnconfirmedMeasurement(log!, { status: result.error ? null : result.status, signal: result.signal,
-					stderr: result.stderr?.toString() ?? "", timedOut });
-			}
 			if (log !== undefined) writeFileSync(log, "model preflight " + job.templateId + (sessionCompute ? " session=" + sessionCompute : "") + " attempt " + attempt + " " + (result.status === 0 ? "passed" : "failed") + "\n");
 			if (result.status === 0) {
 				measurements.push({ job, directory });
@@ -524,8 +555,10 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	}
 	// The original four results are independent of Prepare and Mirror. A
 	// later deployment or a shorter remaining lifetime invalidates reuse.
+	const confirmedNamed: Measurement[] = [];
 	function checkReuse() {
 		if (!reuseOnly) return;
+		confirmedNamed.forEach(checkInitialOriginals);
 		const current = ordinary ? ordinary.readCurrent() : activeArchive(slot);
 		assert(prior && current && current.revision === prior.revision && current.encoded === prior.encoded &&
 			privateBytesSync(join(secrets, "config/worker/session-capacity.json")).equals(capacityBytes), failure);
@@ -647,13 +680,13 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			return await measurePreparedPreviewJobs({
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
-				assertMaterialsCurrent: namedP3 ? () => { assertMaterialsCurrent?.(); checkReuse(); } : assertMaterialsCurrent,
+				assertMaterialsCurrent: namedP3 ? file => { assertMaterialsCurrent?.(file); checkReuse(); } : assertMaterialsCurrent,
 				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy,
 					checkCapacity(id, output, bytes) {
 						const row = rows.find(item => item.id === id)!;
 						checkCapacity(row, profileFor(expected(row, output), bytes), bytes);
 					} },
-				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore } : undefined,
+				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore, publicKey, policy } : undefined,
 				sessionCompute: compute?.session,
 			});
 		} finally {
@@ -671,8 +704,15 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		assert(measurement, failure);
 		const { directory } = measurement;
 		const expectedReceipt = { ...expected(row, directory), ...(stdioJob && { paseoStdio: true }) };
-		const record = await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), row.id, context);
-		const bytes = readFileSync(join(directory, "runtime-capacity.receipt.json"));
+		if (namedP3) {
+			assert(measurement.named && measurement.job.templateId === row.id &&
+				!confirmedNamed.some(previous => previous.job.initialMeasurement.measureId === measurement.job.initialMeasurement.measureId), failure);
+			confirmedNamed.push(measurement);
+			checkInitialOriginals(measurement);
+		}
+		const record = measurement.named?.item ??
+			await singleValidator.readSingleAgentTemplateValidationInput(approval([expectedReceipt]), row.id, context);
+		const bytes = measurement.named?.capacity ?? readFileSync(join(directory, "runtime-capacity.receipt.json"));
 		assertTemplateCapacityReceipt(json(bytes), json(readFileSync(expectedReceipt.preflightFile)),
 			expectedReceipt, sourceSha, undefined, stdioJob ? policy : undefined);
 		const profile = profileFor(expectedReceipt, bytes);

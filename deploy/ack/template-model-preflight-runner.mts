@@ -123,10 +123,12 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const jobBytes = await privateFile(jobPath);
 	const c = JSON.parse(jobBytes);
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
-	const initial = until === undefined ? undefined :
+	const install = until === undefined ? undefined :
 		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until, c.initialRelay, process.env, { point: "runner" });
 	const named = c.namespace === "agent-infra-preview-p3" &&
-		(await import("./template-model-egress.ts")).checkP3Measurement(c, previewDiagnostics, Boolean(initial));
+		(await import("./template-model-egress.ts")).checkP3Measurement(c, previewDiagnostics, Boolean(install));
+	const initial = named && c.initialMeasurement ?
+		(await import("./template-model-egress.ts")).namedPreflightWindow(c, c.initialRelay, process.env) : install;
 	const intentOnly = Boolean(initial || named);
 	if ((initial === undefined) !== (c.initialRelay === undefined) ||
 		(initial === undefined) !== (c.initialMeasurement === undefined) ||
@@ -165,7 +167,7 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const measurement = initial && await import("./preview-initial-measurement.ts");
 	if (initial && measurement) {
 		const { checkInitialRelayBinding } = await import("./template-model-egress.ts");
-		checkInitialRelayBinding(c, process.env, c.initialRelay, initial.deadline, initial.reviewed);
+		if (install) checkInitialRelayBinding(c, process.env, c.initialRelay, install.deadline, install.reviewed);
 		measurement.checkInitialRuntime(c, pod);
 		if (![c.networkPolicyUidSha256, c.networkPolicySpecSha256].every(
 			digest => typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest))) throw new Error("PREFLIGHT_NETWORK_DRIFT");
@@ -437,8 +439,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			if (initial) {
 				initial.check();
 				if (!intentSha256) fail();
-				const { checkInitialModelEgress } = await import("./template-model-egress.ts");
-				checkInitialModelEgress(c, intentSha256, modelConfig, initial.deadline, runKubectl, initial.reviewed);
+				const { checkInitialModelEgress, checkNamedIntent } = await import("./template-model-egress.ts");
+				if (install) checkInitialModelEgress(c, intentSha256, modelConfig, install.deadline, runKubectl, install.reviewed);
+				else checkNamedIntent(c, intentSha256, pod, modelConfig);
 			}
 			if (!privateKeyField) {
 				if (initial && measurement && intentSha256)
