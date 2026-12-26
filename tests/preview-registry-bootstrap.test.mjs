@@ -2174,6 +2174,22 @@ function protectedRegistry(t) {
 		materialVersion: f.spec.version,
 	};
 	const old = structuredClone(draft);
+	// Capacity belongs to the reviewed draft, never to the old snapshot.
+	draft.files["environments/p3/template-preflight.json"] = encode({
+		approvedRelayOrigin: "https://relay.example.test",
+	});
+	draft.files[".secrets/p3/config/worker/session-capacity.json"] = encode({
+		schemaVersion: 1,
+		resourceProfileRef: "fixture",
+		storageSize: "2Gi",
+		storageClassName: "preview-storage",
+		resources: {
+			requests: { cpu: "500m", memory: "1Gi" },
+			limits: { cpu: "1", memory: "2Gi" },
+		},
+		modelEgress: [{ port: 443, destination: { ip: "192.0.2.1" } }],
+		dnsEgress: [{ ip: "192.0.2.53" }],
+	});
 	delete old.namespaceUid;
 	old.version = "33333333-4444-4222-8111-333333333333";
 	const marker = ".secrets/p3/material/installation.json";
@@ -2371,7 +2387,7 @@ function protectedRegistry(t) {
 		return JSON.parse(readFileSync(join(root, "cli-calls")));
 	};
 	const stage = (phase, fault, changes = {}) => {
-		const { input: delivery, ...overrides } = changes;
+		const { input: delivery, coverage, ...overrides } = changes;
 		if (phase === "acquire" && fault !== "no-transport")
 			put("single-delivery", delivery ?? input);
 		const result = execFileSync(
@@ -2400,7 +2416,12 @@ function protectedRegistry(t) {
 					...overrides,
 				}),
 				encoding: "utf8",
-				env: { PATH: process.env.PATH, HOME: root, GIT_NO_LAZY_FETCH: "1" },
+				env: {
+					PATH: process.env.PATH,
+					HOME: root,
+					GIT_NO_LAZY_FETCH: "1",
+					...(coverage && { NODE_V8_COVERAGE: coverage }),
+				},
 				stdio: ["pipe", "pipe", "pipe"],
 			},
 		);
@@ -2577,6 +2598,99 @@ const writerPrefix = [
 	p3.name,
 ].map((name) => ["get", name]);
 const decodeJson = (value) => JSON.parse(Buffer.from(value, "base64"));
+
+// All of these stop before receipt with the same public error. Count the
+// actual operation function in the unmodified child, not just its exit code.
+for (const scenario of [
+	"missing capacity",
+	"missing settings",
+	"invalid placement token",
+	"invalid executor placement",
+	"missing DNS",
+	"host instead of model IP",
+	"wrong relay port",
+	"wrong resource limit",
+	"projected capacity",
+	"plain capacity",
+]) {
+	test("p3 acquisition capacity before numbering: " + scenario, (t) => {
+		const f = protectedRegistry(t);
+		const draft = structuredClone(f.draft);
+		const file = ".secrets/p3/config/worker/session-capacity.json";
+		const capacity = decodeJson(draft.files[file]);
+		if (scenario === "invalid placement token")
+			capacity.resourceProfileRef = "@@AGENT_INFRA_UNKNOWN@@";
+		if (scenario === "invalid executor placement")
+			capacity.codexSessionExecutor = {
+				resources: capacity.resources,
+				placement: { architecture: "arm64" },
+			};
+		if (scenario === "missing DNS") delete capacity.dnsEgress;
+		if (scenario === "host instead of model IP")
+			capacity.modelEgress[0].destination.ip = "relay.example.test";
+		if (scenario === "wrong relay port") capacity.modelEgress[0].port = 8443;
+		if (scenario === "wrong resource limit")
+			capacity.resources.limits.cpu = "2";
+		if (scenario === "projected capacity")
+			capacity.dnsEgress = [
+				{
+					namespace: "@@AGENT_INFRA_NAMESPACE@@",
+					podLabels: {
+						cluster: "@@AGENT_INFRA_CLUSTER_UID@@",
+						space: "@@AGENT_INFRA_NAMESPACE_UID@@",
+						installation: "@@AGENT_INFRA_INSTALLATION_ID@@",
+						source: "@@AGENT_INFRA_SOURCE_SHA@@",
+					},
+				},
+			];
+		draft.files[file] = f.encode(capacity);
+		if (scenario === "missing capacity") delete draft.files[file];
+		if (scenario === "missing settings")
+			delete draft.files["environments/p3/template-preflight.json"];
+
+		const before = f.get(configurationSource);
+		const coverage = mkdtempSync(join(f.root, "coverage-"));
+		assert.deepEqual(
+			f.stage("acquire", "no-transport", {
+				draft,
+				withoutTransport: true,
+				coverage,
+			}),
+			{
+				code: rejectedMaterial,
+				calls: [...originPrefix.slice(0, 2), ["registered"]],
+			},
+		);
+		assert.deepEqual(f.get(configurationSource), before);
+		assert(!readdirSync(f.root).includes("single-delivery"));
+		const reports = readdirSync(coverage);
+		assert.equal(reports.length, 1);
+		const { result } = JSON.parse(readFileSync(join(coverage, reports[0])));
+		const count = (module, name) => {
+			const entries = result
+				.filter((r) => r.url.endsWith("/deploy/ack/" + module + ".ts"))
+				.flatMap((r) => r.functions.filter((fn) => fn.functionName === name));
+			assert.equal(entries.length, 1, name);
+			return entries[0].ranges[0].count;
+		};
+		assert.equal(
+			count("preview-registry-bootstrap", "verifyInitialRegistryDraft"),
+			1,
+		);
+		assert.equal(count("preview-deploy-materials", "packageRegistration"), 1);
+		assert.equal(count("preview-deploy-materials", "registeredFiles"), 0);
+		assert.equal(count("preview-deploy-materials", "nodeDocuments"), 0);
+		const numbered = count(
+			"preview-configuration-package",
+			"initialRegistryOperation",
+		);
+		assert.equal(
+			numbered,
+			Number(["plain capacity", "projected capacity"].includes(scenario)),
+			"initialRegistryOperation",
+		);
+	});
+}
 
 test("p3 intake keeps the command inbox closed for the old source and an unfinished reservation", (t) => {
 	const f = protectedRegistry(t);

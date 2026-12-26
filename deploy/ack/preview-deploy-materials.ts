@@ -13,7 +13,7 @@ import { parsePreviewInputDescriptor } from "./preview-input-guards.ts";
 import { probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { checkInitialPackage, initialEvidenceFile, initialProbeSource } from "./preview-initial-evidence.ts";
 import { previewOrdinaryDiffPath } from "./preview-ordinary-diff.ts";
-import { readPreviewInput } from "./preview-render-values.ts";
+import { projectPreviewPlacementTokens, readPreviewInput } from "./preview-render-values.ts";
 import { privateBytes, privateBytesSync } from "./private-input.ts";
 import { createInitialRegistrySecret, initialRegistryComparison, protectedRegistryComparison, suppliedInitialRegistry } from "./registry-bootstrap.ts";
 import { hostedWriter, previewDeploymentPrincipal } from "./preview-slot-writer.ts";
@@ -490,6 +490,16 @@ async function provisionInitialNode(verified: VerifiedSource, input: unknown) {
 	const { spec, node, clusterUid } = target;
 	assert(node && node.name === pull.probePullSecret && spec.namespaceUid &&
 		json(bytes(old.files["environments/p3/lane.json"])).cluster.kubeSystemUid === clusterUid, invalid);
+	// Check the same projection as the initial network render, but keep the
+	// reviewed bytes (including placement tokens) in the operation identity.
+	const { validatePreviewCapacity } = await import("./preview-material.ts");
+	const raw = new TextDecoder("utf8", { fatal: true }).decode(bytes(value.files[".secrets/p3/config/worker/session-capacity.json"]));
+	const capacity = JSON.parse(projectPreviewPlacementTokens(raw, {
+		AGENT_INFRA_SOURCE_SHA: p3Application, AGENT_INFRA_CLUSTER_UID: clusterUid,
+		AGENT_INFRA_NAMESPACE: value.namespace, AGENT_INFRA_NAMESPACE_UID: spec.namespaceUid,
+		AGENT_INFRA_INSTALLATION_ID: value.installationId,
+	}));
+	validatePreviewCapacity(capacity, json(bytes(value.files["environments/p3/template-preflight.json"])));
 	const previousVersion = old.version;
 	const operation = initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion);
 	check();
