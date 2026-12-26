@@ -49,6 +49,23 @@ export function initialApi({ objects, state, kubectl }) {
 			state.afterAccept?.();
 			return JSON.stringify({ kind: "Status", status: "Success" });
 		}
+		if (
+			verb === "get" &&
+			kind === "replicasets" &&
+			name === "--field-selector"
+		) {
+			const match = /^metadata\.name=([a-z0-9-]+)$/u.exec(args[3]);
+			assert(match);
+			assert.deepEqual(args.slice(4), ["--chunk-size=0", "-o", "json"]);
+			const item = objects.get("replicaset/" + match[1]);
+			if (item) assert.equal(item.metadata.namespace, namespace);
+			return JSON.stringify({
+				apiVersion: "v1",
+				kind: "List",
+				metadata: {},
+				items: item ? [item] : [],
+			});
+		}
 		if (args.includes("--ignore-not-found") && resources[kind]) {
 			if (!objects.has(kind + "/" + name)) return "";
 			const live = JSON.parse(kubectl(args));

@@ -37,6 +37,7 @@ import {
 	requireDaily,
 	reuseP3Admission,
 } from "../deploy/release/release-candidate.mjs";
+import "./support/p3-initial-derived-cleanup.mjs";
 import {
 	checkInitialCandidates,
 	measureInitialNetwork,

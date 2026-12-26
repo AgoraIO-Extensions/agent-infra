@@ -705,11 +705,24 @@ export async function recordProbeStepV1({
 				results.deploymentUid ??= deployments.find(item => item.metadata?.name === entry.names.target)?.metadata.uid;
 				results.sourceWorkerUid ??= pods[0].metadata?.uid;
 				results.sourceOtherUid ??= pods[1].metadata?.uid;
+				// Pin both generated names before sampling, even if the workload
+				// checks below abort. Never reconstruct them from a later list.
+				if (results.target === snapshot) {
+					const owner = current.metadata.ownerReferences?.[0];
+					const rs = owner?.controller && owner.kind === "ReplicaSet" && replicaSets.find(({ metadata }) =>
+						metadata?.uid === owner.uid && metadata?.name === owner.name && metadata?.namespace === namespace &&
+						metadata.ownerReferences?.[0]?.controller && metadata.ownerReferences[0].uid === results.deploymentUid &&
+						metadata.ownerReferences[0].name === entry.names.target);
+					if (rs) results.target.replicaSet = { name: rs.metadata.name, uid: rs.metadata.uid };
+				}
 				results.failed = { step, code: "PROBE_NOT_RECORDED", policyUid: beforePolicyUid };
 				writeJson(resultsFile(dir, index), results);
 			}
 			const controller = probeController(entry, current, { deployments, replicaSets });
 			results.runtime = initialReadback(dir, run, entry, results, { pod: current, pods, ...controller });
+			if (current.metadata.name !== results.target.pod ||
+				controller.replicaSet.metadata.name !== results.target.replicaSet?.name ||
+				results.runtime.replicaSetUid !== results.target.replicaSet.uid) fail("PROBE_RUNTIME_CHANGED");
 			return;
 		}
 		for (const source of ["sourceWorker", "sourceOther"]) {
@@ -1158,11 +1171,25 @@ async function sealInitialPackage(prepared, dir, run, argv) {
 	const summary = validateNetworkPolicyEnforcementV1({ ...prepared, evidence, deploymentConfig: prepared.config });
 	const output = option(argv, "out");
 	if (!output || dirname(output) !== dirname(process.env.ACK_P3_INITIAL_PACKAGE)) fail("OUTPUT_INVALID");
+	const finish = beginInitialReceiptUse(dir, run);
 	prepared.window.check();
 	if (!(Date.now() < Date.parse(evidence.expiresAt))) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 	writeFileSync(output, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+	finish();
 	return { status: "sealed", packageSha256: previewConfigurationPackageBinding(value).packageSha256,
 		evidenceSha256, fieldAcceptanceSigned: summary.fieldAcceptanceSigned };
+}
+
+// Only a local exclusion in the original private run directory. It grants
+// nothing. A failed or interrupted recheck must keep the old receipt unusable.
+function beginInitialReceiptUse(dir, run) {
+	const pending = join(dir, "cleanup-recheck.pending");
+	try {
+		writeFileSync(pending, run.runId, { flag: "wx", mode: 0o600, flush: true });
+	} catch {
+		fail("CLEANUP_NOT_COMPLETE");
+	}
+	return () => unlinkSync(pending);
 }
 
 export async function main(argv, io = {}) {
@@ -1511,8 +1538,15 @@ function initialCleanupTargets(dir, run) {
  */
 export function cleanup({ dir, kubectl, namespace }) {
 	const run = loadRun(dir, namespace);
-	let targets;
+	const receiptPath = join(dir, "cleanup-receipt.json");
+	let targets, previous, finish;
 	if (run.initialNetwork || run.initialTarget || (namespace === "agent-infra-preview-p3" && process.env.ACK_P3_INITIAL_PACKAGE !== undefined)) {
+		if (existsSync(receiptPath) || existsSync(join(dir, "cleanup-recheck.pending"))) {
+			finish = beginInitialReceiptUse(dir, run);
+			previous = readJson(receiptPath, "CLEANUP_NOT_COMPLETE");
+			if (previous?.status !== "cleaned" || previous.runId !== run.runId || !Array.isArray(previous.deleted))
+				fail("CLEANUP_NOT_COMPLETE");
+		}
 		const ns = getRequired(kubectl, ["namespace", namespace]).metadata;
 		const system = getRequired(kubectl, ["namespace", "kube-system"]).metadata;
 		if (!run.initialNetwork || namespace !== "agent-infra-preview-p3" || run.initialTarget?.namespace?.name !== namespace ||
@@ -1533,6 +1567,8 @@ export function cleanup({ dir, kubectl, namespace }) {
 			.filter((item) => !item.metadata?.ownerReferences?.length)
 			.map((item) => ["pod", item]),
 	];
+	// Rechecking a completed cleanup is strictly read-only.
+	if (previous && owned.length) fail("CLEANUP_NOT_COMPLETE");
 	for (const [kind, item] of owned) {
 		if (!expected.has(item.metadata.name)) fail("CLEANUP_UNEXPECTED_OBJECT");
 		if (targets) {
@@ -1569,12 +1605,47 @@ export function cleanup({ dir, kubectl, namespace }) {
 		const [kind, name] = key.split("/");
 		if (initialObject(kubectl, kind, name)) fail("CLEANUP_NOT_COMPLETE");
 	}
+	// A measured child can lose both its run label and its controller.
+	// Check only the originally observed names, also before receipt reuse.
+	if (targets) for (const [index, entry] of run.nodes.entries()) {
+		if (index !== entry.index) fail("CLEANUP_NOT_COMPLETE");
+		// Aborts can leave later nodes unsampled. An assembled run cannot.
+		if (!existsSync(resultsFile(dir, index)) && !existsSync(join(dir, "evidence.json")) &&
+			!previous?.deleted.some(item => item.kind === "deployment" && item.name === entry.names.target)) continue;
+		const results = loadResults(dir, entry.index);
+		const { target, runtime, steps } = results;
+		const rs = target?.replicaSet;
+		const child = name => typeof name === "string" && name.length <= 253 &&
+			name.startsWith(entry.names.target + "-") && /^[a-z0-9-]+[a-z0-9]$/u.test(name);
+		const digest = runtime && runtimeDigest(run, entry, results);
+		if (results.index !== index || !child(target?.pod) || !child(rs?.name) ||
+			typeof target.uid !== "string" || !uidPattern.test(target.uid) ||
+			typeof rs.uid !== "string" || !uidPattern.test(rs.uid) || target.uid === rs.uid ||
+			(runtime && (runtime.target?.uid !== target.uid || runtime.replicaSetUid !== rs.uid)) ||
+			!steps || (!results.failed && !steps.allow) ||
+			Object.values(steps).some(step => !digest || step?.runtimeSha256 !== digest))
+			fail("CLEANUP_NOT_COMPLETE");
+		try {
+			if (initialObject(kubectl, "pod", target.pod)) fail("CLEANUP_NOT_COMPLETE");
+			const list = getRequired(kubectl, ["replicasets", "--field-selector", "metadata.name=" + rs.name, "--chunk-size=0"]);
+			if (!((list.kind === "List" && list.apiVersion === "v1") ||
+				(list.kind === "ReplicaSetList" && list.apiVersion === "apps/v1")) ||
+				!Array.isArray(list.items) || list.items.length || list.metadata?.continue || list.metadata?.remainingItemCount)
+				fail("CLEANUP_NOT_COMPLETE");
+		} catch {
+			fail("CLEANUP_NOT_COMPLETE");
+		}
+	}
+	if (previous) {
+		if (!same(previous, readJson(receiptPath, "CLEANUP_NOT_COMPLETE"))) fail("CLEANUP_NOT_COMPLETE");
+		finish();
+		return previous;
+	}
 	const receipt = { status: "cleaned", runId: run.runId, deleted };
-	if (targets && !deleted.length && existsSync(join(dir, "cleanup-receipt.json")))
-		return readJson(join(dir, "cleanup-receipt.json"), "CLEANUP_NOT_COMPLETE");
 	if (run.initialNetwork && existsSync(join(dir, "evidence.json")))
 		receipt.evidenceSha256 = sha256(readFileSync(join(dir, "evidence.json")));
-	writeJson(join(dir, "cleanup-receipt.json"), receipt);
+	if (targets) writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+	else writeJson(receiptPath, receipt);
 	return receipt;
 }
 
