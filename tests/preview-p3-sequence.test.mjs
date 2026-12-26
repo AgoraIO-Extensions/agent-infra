@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -19,7 +25,10 @@ import {
 	p3RecoveryWindow,
 	p3SequenceError,
 } from "../deploy/ack/preview-p3-sequence.ts";
-import { installedPreviewRelease } from "../deploy/ack/preview-release.ts";
+import {
+	existingP3Release,
+	installedPreviewRelease,
+} from "../deploy/ack/preview-release.ts";
 import {
 	mirrorImages,
 	planFromAdmittedPreview,
@@ -34,15 +43,15 @@ import {
 } from "./support/p3-initial-network.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
 import { publisher } from "./support/preview-input-publisher.mjs";
-import { main, repository } from "./support/preview-release-fixture.mjs";
+import {
+	digestOf,
+	main,
+	repository,
+} from "./support/preview-release-fixture.mjs";
 
 const start = Date.parse("2026-12-23T15:00:00Z");
 
-async function followOn(t) {
-	t.mock.timers.enable({ apis: ["Date"], now: start });
-	const x = p3Release(t);
-	x.prior.push(x.prepare);
-	await x.execute();
+function saveDeployment(x, applied = true) {
 	const parent = JSON.parse(readFileSync(x.parentFile));
 	const release = JSON.parse(readFileSync(x.output));
 	const workflow = {
@@ -52,29 +61,65 @@ async function followOn(t) {
 	};
 	x.replies.set("actions/workflows/deploy-preview.yml", workflow);
 	const prior = x.run(
-		51,
+		parent.parentRunId,
 		workflow,
 		"workflow_dispatch",
 		"deploy-preview | p3 | deploy",
 		4,
 	);
-	x.replies.set("actions/runs/51", prior);
-	x.replies.set("actions/runs/51/attempts/1", structuredClone(prior));
+	prior.head_sha = x.env.GITHUB_SHA;
+	const route = `actions/runs/${prior.id}`;
+	x.replies.set(route, prior);
+	x.replies.set(`${route}/attempts/1`, structuredClone(prior));
 	const uploaded = {
 		name: "Upload resolved preview release",
 		status: "completed",
 		conclusion: "success",
 	};
-	x.replies.set(
-		"actions/runs/51/attempts/1/jobs?per_page=100",
-		x.jobs([x.job(prior, "prepare", 1, 4, [uploaded])]),
-	);
-	x.artifacts(prior, [
+	const jobs = [x.job(prior, "prepare", 1, 4, [uploaded])];
+	if (applied) {
+		jobs.push(
+			x.job(prior, "write / apply", 2, 5, [
+				{
+					name: "Apply preview command",
+					status: "completed",
+					conclusion: "success",
+				},
+			]),
+		);
+	}
+	x.replies.set(`${route}/attempts/1/jobs?per_page=100`, x.jobs(jobs));
+	for (const artifact of x.artifacts(prior, [
 		["preview-parent-source-1", "preview-parent-source.json", parent],
 		["preview-release-1", "preview-release.json", release],
-	]);
+	]))
+		artifact.workflow_run.head_sha = prior.head_sha;
 	unlinkSync(x.parentFile);
 	unlinkSync(x.output);
+	return { x, parent, release, prior, jobs };
+}
+
+async function followOn(t, { applied = true, prepareHead = main } = {}) {
+	t.mock.timers.enable({ apis: ["Date"], now: start });
+	const x = p3Release(t);
+	if (prepareHead !== main) {
+		x.replies.get("git/ref/heads/main").object.sha = prepareHead;
+		x.replies.set(`compare/${main}...${prepareHead}`, { status: "ahead" });
+		x.replies.set(`compare/${prepareHead}...${prepareHead}`, {
+			status: "identical",
+		});
+		x.files.get(x.prepareArtifacts[0].id).value.mainSha = prepareHead;
+		x.prepare.head_sha = prepareHead;
+		for (const artifact of x.prepareArtifacts)
+			artifact.workflow_run.head_sha = prepareHead;
+		for (const job of x.replies.get(
+			"actions/runs/71/attempts/1/jobs?per_page=100",
+		)[0].jobs)
+			job.head_sha = prepareHead;
+	}
+	x.prior.push(x.prepare);
+	await x.execute();
+	const prior = saveDeployment(x, applied);
 	x.env.GITHUB_RUN_ID = "52";
 	x.env.PREVIEW_SITE_PRECHECK = x.env.PREVIEW_SITE_PRECHECK.replace(
 		"51/1/none/install/50/",
@@ -84,7 +129,7 @@ async function followOn(t) {
 		assert.deepEqual(x.dispatches, []);
 		assert.deepEqual(x.mirrorDispatches, []);
 	});
-	return { x, parent, release, prior };
+	return prior;
 }
 
 test("a later p3 release reuses the selected parent, all twelve receipts and the automatic mirror without waiting", async (t) => {
@@ -114,7 +159,7 @@ test("a later p3 release reuses the selected parent, all twelve receipts and the
 
 for (const [reason, change] of [
 	[
-		"only the old head has a matching Prepare",
+		"the listing disagrees with the frozen Prepare head",
 		({ x }) => {
 			x.prepare.head_sha = "1".repeat(40);
 		},
@@ -472,8 +517,27 @@ test("p3 destination-only ensure checks all ten target digests and platforms and
 	assert.equal((await ensure()).status, "failed");
 });
 
-test("reading the installed parent across a main advance cannot select it for a new deploy", async (t) => {
-	const { x, release } = await followOn(t);
+function advanceMain(x, tip) {
+	const before = x.env.GITHUB_SHA;
+	x.env.GITHUB_SHA = tip;
+	x.replies.set(`compare/${main}...${tip}`, { status: "ahead" });
+	x.replies.set(`compare/${before}...${tip}`, { status: "ahead" });
+	x.replies.get("git/ref/heads/main").object.sha = tip;
+	const git = join(x.env.RUNNER_TEMP, "git");
+	writeFileSync(git, readFileSync(git, "utf8").replaceAll(before, tip));
+}
+
+function uploadFrozenParent(x) {
+	const frozen = JSON.parse(readFileSync(x.parentFile));
+	const [artifact] = x.artifacts({ id: frozen.parentRunId }, [
+		["preview-parent-source-1", "preview-parent-source.json", frozen],
+	]);
+	artifact.workflow_run.head_sha = frozen.mainSha;
+	return frozen;
+}
+
+test("p3 continuity cannot use an installed parent without its successful Apply after main advances", async (t) => {
+	const { x, release } = await followOn(t, { applied: false });
 	const tip = "e".repeat(40);
 	const path = join(x.env.RUNNER_TEMP, "installed.json");
 	const state = {
@@ -481,17 +545,295 @@ test("reading the installed parent across a main advance cannot select it for a 
 		sourceSha: release.source.sha,
 		branchSha256: release.source.branchSha256,
 	};
-	x.env.GITHUB_SHA = tip;
+	advanceMain(x, tip);
 	x.replies.set(`compare/${main}...${tip}`, { status: "diverged" });
 	assert.throws(() => installedPreviewRelease(path, state, x.env, x.actions));
 	x.replies.set(`compare/${main}...${tip}`, { status: "ahead" });
 	installedPreviewRelease(path, state, x.env, x.actions);
 	assert.deepEqual(JSON.parse(readFileSync(path)), release);
-	x.replies.get("git/ref/heads/main").object.sha = tip;
-	// The real selector looks at the new tip, even with all original images.
-	const git = join(x.env.RUNNER_TEMP, "git");
-	writeFileSync(git, readFileSync(git, "utf8").replaceAll(main, tip));
 	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.equal(existsSync(x.parentFile), false);
+});
+
+test("p3 continuity retains the actual Prepare executor when it differed from the first parent", async (t) => {
+	const prepareHead = "c".repeat(40);
+	const { x, parent } = await followOn(t, { prepareHead });
+	assert.equal(parent.mainSha, main);
+	assert.equal(parent.prepareHeadSha, prepareHead);
+	const tip = "f".repeat(40);
+	advanceMain(x, tip);
+	x.replies.set(`compare/${prepareHead}...${tip}`, { status: "ahead" });
+	x.replies.set(`compare/${main}...${prepareHead}`, { status: "diverged" });
+	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	x.replies.set(`compare/${main}...${prepareHead}`, { status: "ahead" });
+	await x.execute();
+	assert.equal(
+		JSON.parse(readFileSync(x.parentFile)).prepareHeadSha,
+		prepareHead,
+	);
+});
+
+test("p3 continuity freezes the original Prepare across two main advances and checks the automatic Mirror again", async (t) => {
+	const { x, release } = await followOn(t);
+	const tip = "e".repeat(40);
+	advanceMain(x, tip);
+	const ordinary = digestOf("synthetic ordinary projection").slice(7);
+	x.env.PREVIEW_SITE_PRECHECK = x.env.PREVIEW_SITE_PRECHECK.replace(
+		"/codex/",
+		"/ordinary/",
+	).replace("~", `/${ordinary}~`);
+	const calls = t.mock.method(x.actions, "api");
+	// An unrelated, newer Prepare cannot replace this installation's producer.
+	const newer = {
+		...x.prepare,
+		id: 72,
+		head_sha: tip,
+		status: "in_progress",
+		conclusion: null,
+	};
+	x.prior.unshift(newer);
+	const [source] = x.artifacts(newer, [
+		[
+			"preview-source-1",
+			"preview-source.json",
+			{
+				...x.files.get(x.prepareArtifacts[0].id).value,
+				mainSha: tip,
+				branchTipSha: tip,
+			},
+		],
+	]);
+	source.workflow_run.head_sha = tip;
+	await x.select();
+	const frozen = uploadFrozenParent(x);
+	assert.equal(frozen.p3Stage, "ordinary");
+	assert.equal(frozen.ordinaryDiffDigest, ordinary);
+	assert.equal(frozen.mainSha, tip);
+	assert.equal(frozen.prepareRunId, 71);
+	assert.equal(frozen.prepareAttempt, 1);
+	assert.equal(frozen.prepareHeadSha, main);
+	assert.equal(frozen.prepareOrigin, "reused");
+	assert.equal(frozen.mirrorRun, 81);
+	assert.equal(frozen.mirrorAttempt, 1);
+	t.mock.timers.setTime(Date.parse("2026-12-24T00:00:01Z"));
+	await x.execute();
+	assert.deepEqual(JSON.parse(readFileSync(x.output)), release);
+	const { parent } = saveDeployment(x);
+	advanceMain(x, "f".repeat(40));
+	x.env.GITHUB_RUN_ID = "53";
+	x.env.PREVIEW_SITE_PRECHECK = x.env.PREVIEW_SITE_PRECHECK.replace(
+		"52/1/none/ordinary/51/",
+		"53/1/none/codex/52/",
+	);
+	const projection = x.env.PREVIEW_SITE_PRECHECK;
+	x.env.PREVIEW_SITE_PRECHECK = projection.replace(`/${ordinary}~`, "~");
+	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	x.env.PREVIEW_SITE_PRECHECK = projection.replace(ordinary, "0".repeat(64));
+	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	x.env.PREVIEW_SITE_PRECHECK = projection;
+	await x.execute();
+	assert.deepEqual(JSON.parse(readFileSync(x.output)), release);
+	const next = JSON.parse(readFileSync(x.parentFile));
+	assert.equal(next.p3Stage, "codex");
+	assert.equal(next.ordinaryDiffDigest, ordinary);
+	assert.equal(next.prepareHeadSha, main);
+	assert.equal(next.previousRun, 52);
+	assert.equal(next.mainSha, x.env.GITHUB_SHA);
+	const paths = calls.mock.calls.map((call) => call.arguments[0]);
+	const lists = paths.filter((path) =>
+		path.startsWith("actions/workflows/61/runs?"),
+	);
+	assert.equal(lists.length, 4);
+	assert(lists.every((path) => path.includes(`head_sha=${main}&`)));
+	assert.equal(
+		paths.filter((path) =>
+			path.startsWith("actions/workflows/62/runs?event=workflow_run"),
+		).length,
+		4,
+	);
+	assert.equal(
+		paths.filter(
+			(path) => path === "actions/runs/51/attempts/1/jobs?per_page=100",
+		).length,
+		2,
+	);
+	assert(!paths.some((path) => path.startsWith("actions/runs/72")));
+	assert(!calls.mock.calls.some((call) => call.arguments[2]));
+
+	// The local read has no caller-supplied choice of Prepare or Mirror.
+	const reuse = (stage) =>
+		existingP3Release(x.actions, x.env.GITHUB_SHA, { previous: 52, stage });
+	assert.deepEqual((await reuse("codex")).release, release);
+	await assert.rejects(reuse("claude"), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	parent.mirrorRun++;
+	await assert.rejects(reuse("codex"), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	parent.mirrorRun--;
+
+	saveDeployment(x);
+	x.env.GITHUB_RUN_ID = "54";
+	x.env.PREVIEW_SITE_PRECHECK = projection.replace(
+		"53/1/none/codex/52/",
+		"54/1/none/withdraw-codex/53/",
+	);
+	await x.execute();
+	const withdrawal = JSON.parse(readFileSync(x.parentFile));
+	assert.equal(withdrawal.p3Stage, "withdraw-codex");
+	assert.equal(withdrawal.prepareHeadSha, main);
+	assert.equal(withdrawal.mirrorRun, 81);
+	assert.deepEqual(JSON.parse(readFileSync(x.output)), release);
+});
+
+test("p3 continuity requires the actual Apply job and step in the same successful deploy attempt", async (t) => {
+	const { x, jobs } = await followOn(t);
+	const [prepare, apply] = jobs;
+	advanceMain(x, "e".repeat(40));
+	const check = () =>
+		existingP3Release(x.actions, x.env.GITHUB_SHA, {
+			previous: 51,
+			stage: "codex",
+		});
+	for (const invalid of [
+		{ id: prepare.id },
+		{ run_id: 52 },
+		{ run_attempt: 2 },
+		{ head_sha: x.env.GITHUB_SHA },
+		{ started_at: prepare.started_at },
+		{ status: "in_progress" },
+		{ conclusion: "skipped" },
+		{ steps: [] },
+		{ steps: [...apply.steps, ...apply.steps] },
+		{ steps: [{ ...apply.steps[0], conclusion: "failure" }] },
+	]) {
+		jobs[1] = { ...apply, ...invalid };
+		await assert.rejects(
+			check(),
+			/PREVIEW_P3_SEQUENCE_UNVERIFIED|MIRROR_PREVIEW_JOB_INVALID/u,
+		);
+	}
+	x.replies.set(
+		"actions/runs/51/attempts/1/jobs?per_page=100",
+		x.jobs([prepare, apply, { ...apply, id: apply.id + 1 }]),
+	);
+	await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.equal(existsSync(x.parentFile), false);
+});
+
+test("p3 continuity cannot infer a producer from ancestry, a different attempt or incomplete pages", async (t) => {
+	const { x, parent } = await followOn(t);
+	const tip = "e".repeat(40);
+	advanceMain(x, tip);
+	const check = () =>
+		existingP3Release(x.actions, tip, { previous: 51, stage: "codex" });
+	for (const field of ["prepareAttempt", "prepareHeadSha", "prepareOrigin"]) {
+		const saved = parent[field];
+		delete parent[field];
+		await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+		parent[field] = saved;
+	}
+	parent.prepareHeadSha = tip;
+	await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	parent.prepareHeadSha = main;
+	x.replies.set("actions/runs/71", { ...x.prepare, run_attempt: 2 });
+	await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	x.replies.set("actions/runs/71", x.prepare);
+	x.prior.pop();
+	await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	x.prior.push(x.prepare);
+	x.mirrors.push({ ...x.mirror, id: 82 });
+	await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	x.mirrors.pop();
+	const api = x.actions.api;
+	for (const id of [61, 62]) {
+		x.actions.api = (path, ...args) => {
+			const pages = api(path, ...args);
+			if (path.startsWith(`actions/workflows/${id}/runs?`))
+				pages[0].total_count = 2;
+			return pages;
+		};
+		await assert.rejects(
+			check(),
+			/PREVIEW_PREPARE_LOOKUP_FAILED|PREVIEW_P3_SEQUENCE_UNVERIFIED/u,
+		);
+	}
+});
+
+test("p3 continuity checks the uploaded Freeze and the original selection independently on resume", async (t) => {
+	const { x } = await followOn(t);
+	advanceMain(x, "e".repeat(40));
+	await x.select();
+	x.replies.set("actions/runs/52/artifacts?per_page=100", [
+		{ artifacts: [], total_count: 0 },
+	]);
+	await assert.rejects(x.execute(), /PREVIEW_ARTIFACT_INVALID/u);
+	const frozen = uploadFrozenParent(x);
+	const original = readFileSync(x.parentFile, "utf8");
+	const corrupt = { ...frozen, mirrorAttempt: 2 };
+	writeFileSync(x.parentFile, JSON.stringify(corrupt));
+	await assert.rejects(x.execute(), /PREVIEW_PARENT_SOURCE_INVALID/u);
+	uploadFrozenParent(x);
+	await assert.rejects(x.execute(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	await assert.rejects(x.select(), /PREVIEW_PARENT_SOURCE_INVALID/u);
+	assert.deepEqual(JSON.parse(readFileSync(x.parentFile)), corrupt);
+	assert.equal(existsSync(x.output), false);
+	writeFileSync(x.parentFile, original);
+	uploadFrozenParent(x);
+	await x.execute();
+	assert.equal(JSON.parse(readFileSync(x.output)).source.releaseRun, 71);
+});
+
+test("p3 continuity rejects an expired, mismatched or superseded admission even with a successful Apply", async (t) => {
+	const { x } = await followOn(t);
+	const tip = "e".repeat(40);
+	advanceMain(x, tip);
+	const precheck = x.env.PREVIEW_SITE_PRECHECK;
+	x.env.GITHUB_REF_PROTECTED = "false";
+	await assert.rejects(x.select(), /PREVIEW_EXECUTOR_UNTRUSTED/u);
+	x.env.GITHUB_REF_PROTECTED = "true";
+	x.env.PREVIEW_SITE_PRECHECK = "";
+	await assert.rejects(x.select(), /PREVIEW_BROWSER_SITE_INVALID/u);
+	x.env.PREVIEW_SITE_PRECHECK = `${precheck}~${p3Deadline}.${"a".repeat(64)}`;
+	await assert.rejects(x.select(), /PREVIEW_BROWSER_SITE_INVALID/u);
+	x.env.PREVIEW_SITE_PRECHECK = precheck;
+	const read = x.actions.read;
+	const afterMirrorRead = (change) => {
+		x.actions.read = (artifact, file) => {
+			const text = read(artifact, file);
+			if (file === "mirror-receipt.json") change();
+			return text;
+		};
+	};
+	for (const id of [51, 71, 81]) {
+		const route = `actions/runs/${id}`;
+		const run = x.replies.get(route);
+		afterMirrorRead(() => x.replies.set(route, { ...run, run_attempt: 2 }));
+		await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+		x.replies.set(route, run);
+	}
+	const ref = x.replies.get("git/ref/heads/main").object;
+	afterMirrorRead(() => {
+		ref.sha = "f".repeat(40);
+	});
+	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	ref.sha = tip;
+	t.mock.timers.setTime(p3Deadline - 1);
+	afterMirrorRead(() => t.mock.timers.setTime(p3Deadline));
+	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.equal(existsSync(x.parentFile), false);
+});
+
+test("p3 continuity cannot cross the admission deadline while resolving a frozen selection", async (t) => {
+	const { x } = await followOn(t);
+	advanceMain(x, "e".repeat(40));
+	t.mock.timers.setTime(p3Deadline - 1);
+	await x.select();
+	uploadFrozenParent(x);
+	const read = x.actions.read;
+	x.actions.read = (artifact, file) => {
+		if (file === "mirror-receipt.json") t.mock.timers.setTime(p3Deadline);
+		return read(artifact, file);
+	};
+	await assert.rejects(x.execute(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.equal(existsSync(x.output), false);
 });
 
 test("business stop, not-before expiry and every independent close-out deadline are strict", () => {
