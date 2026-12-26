@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import { projectPreviewDeployMaterials } from "../deploy/ack/preview-deploy-materials.ts";
+import { initialTrialBatch } from "../deploy/ack/preview-initial-measurement.ts";
 import { isolate, trialScope } from "./support/p3-initial-results.mjs";
 import { fixedP3App, p3AppSource } from "./support/p3-model-egress.mjs";
 import { reviewedInstall } from "./support/p3-reviewed-preflight.mjs";
@@ -147,6 +148,74 @@ function watchTrial(t, counts) {
 	syncBuiltinESMExports();
 }
 
+test("ordinary V4 writer checks the full trial scope on each read", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "trial-scope-"));
+	const now = Date.now;
+	const hooks = isolate(root);
+	t.after(() => {
+		hooks.deregister();
+		Date.now = now;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	const supply = (issues) =>
+		fs.writeFileSync(join(root, "scene"), JSON.stringify({ issues }));
+	const [pi, codex, claude, opencode] = trialScope();
+	const { clusterUid, namespaceUid, installationId, keySha256 } = codex;
+	const jobs = new Map(
+		ids.map((templateId) => [
+			templateId,
+			{
+				templateId,
+				modelId: "test-model",
+				modelOptionId: "test:model",
+				reasoningLevel: "high",
+				runtimeConfigVersion: "v1",
+				validationContext: { clusterUid, namespaceUid, installationId },
+			},
+		]),
+	);
+	const batch = () =>
+		initialTrialBatch(root, jobs, {
+			action: "model",
+			configurationVersion: codex.configurationVersion,
+			materialVersion: codex.materialVersion,
+		});
+	const denied = { message: "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE" };
+	codex.expiresAt = Date.now() + 1;
+	supply([pi, codex, claude, opencode]);
+	const check = await batch();
+	const launch = (id) => check(jobs.get(id), { keySha256 });
+	const extra = { ...pi, templateId: "unknown" };
+	for (const [name, others] of [
+		["missing", [pi]],
+		["changed", [pi, { ...opencode, keyVersion: "fixture-43" }]],
+		["repeated", [pi, opencode, { ...opencode }]],
+		["replaced", [pi, { ...pi }]],
+		["unknown", [pi, opencode, extra]],
+	]) {
+		await t.test(name, () => {
+			supply([codex, claude, ...others]);
+			assert.throws(() => launch("codex"), denied);
+		});
+	}
+	await t.test("extra issuance before preparation", async () => {
+		supply([pi, codex, claude, opencode, extra]);
+		await assert.rejects(batch(), denied);
+	});
+	await t.test(
+		"same issuances reordered, only the current expiry applies",
+		() => {
+			supply([claude, opencode, codex, pi]);
+			launch("codex");
+			Date.now = () => codex.expiresAt;
+			assert.throws(() => launch("codex"), denied);
+			launch("claude");
+			supply([claude, opencode, { ...codex, payer: "other" }, pi]);
+			assert.throws(() => launch("claude"), denied);
+		},
+	);
+});
+
 async function run(t, sdk, fault, id = "codex") {
 	const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "ordinary-"));
 	const log = join(root, "command.log");
@@ -186,6 +255,7 @@ async function run(t, sdk, fault, id = "codex") {
 		"wrong-in-batch",
 	].includes(fault);
 	const beforeLaunch = [
+		"extra-after-batch",
 		"rotated-after-batch",
 		"other-key",
 		"raw-drift",
@@ -217,6 +287,10 @@ async function run(t, sdk, fault, id = "codex") {
 						activated++;
 						assert(file.endsWith("/.secrets/p3/material/relay-key"));
 						if (fault === "raw-drift") fs.appendFileSync(file, "\n");
+						if (fault === "extra-after-batch" && activated === 1) {
+							scene.issues.push({ ...scene.issues[0], templateId: "extra" });
+							update();
+						}
 						if (fault === "rotated-after-batch" && activated === 2) {
 							scene.issues[2].keyVersion = "fixture-43";
 							update();
@@ -579,6 +653,7 @@ for (const [fault, id] of [
 	["missing-in-batch", "pi"],
 	["duplicate-in-batch", "pi"],
 	["wrong-in-batch", "pi"],
+	["extra-after-batch", "codex"],
 	["raw-drift", "codex"],
 	["other-key", "codex"],
 	["rotated-after-batch", "claude"],

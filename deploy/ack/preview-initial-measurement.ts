@@ -116,6 +116,7 @@ export async function initialTrialBatch(directory: string, jobs: ReadonlyMap<str
 	try {
 		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
 		const original = readInitialTrialMaterial(directory);
+		assert(original.scope?.length === jobs.size);
 		const issues = new Map([...jobs].map(([id, job]) => {
 			assert(id === job.templateId && reviewed.action === "model");
 			return [id, trialBinding(original, directory, job, job, reviewed).issued] as const;
@@ -123,8 +124,17 @@ export async function initialTrialBatch(directory: string, jobs: ReadonlyMap<str
 		return (job: InitialTrialJob, current: { readonly keySha256: string } | void) => {
 			try {
 				const material = readInitialTrialMaterial(directory);
+				// Match each original once in any order. Recheck the clock only
+				// for this launch: a completed template may have expired since.
+				const unmatched = new Map(issues);
+				assert(material.scope);
+				for (const { issued } of material.scope) {
+					assert(issued && isDeepStrictEqual(unmatched.get(issued.templateId), issued));
+					unmatched.delete(issued.templateId);
+				}
+				assert(unmatched.size === 0);
 				const { issued } = trialBinding(material, directory, job, job, reviewed);
-				assert(isDeepStrictEqual(issues.get(job.templateId), issued) && current && current.keySha256 === issued.keySha256);
+				assert(current && current.keySha256 === issued.keySha256);
 			} catch { throw new Error(unavailable); }
 		};
 	} catch { throw new Error(unavailable); }
