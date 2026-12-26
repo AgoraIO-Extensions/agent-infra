@@ -518,6 +518,8 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 		assert(commit.test(privateCommit), invalid);
 		const verified = approved && verifiedSources.get(approved);
 		assert(verified !== null, invalid);
+		// Only p3 registers its archive reader. Other slots use a Git reader.
+		if (slot.id === "p3" && approved !== undefined) assert(verified, invalid);
 		if (verified) assert(slot.id === "p3" && verified.kube === kube && verified.value.sourceSha === privateCommit, invalid);
 		if (verified?.initial) {
 			verifiedSources.set(approved!, null);

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { parseAcceptanceInputJson } from "./acceptance-source.ts";
 
 type Kubectl = (args: string[], input?: string) => string;
 type Document = Record<string, any>;
@@ -156,6 +156,14 @@ const originals = new WeakMap<object, { binding: Creation; response: Document; i
 const creationUnknown = "REGISTRY_BOOTSTRAP_CREATION_UNKNOWN";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 
+// The cold executor projects materials before checkout dependencies are installed.
+// Resolve the strict parser in the checkout issuing the create or GET, before I/O.
+function initialRegistryParser() {
+	const { parseAcceptanceInputJson } = createRequire(import.meta.url)("./acceptance-source.ts") as typeof import("./acceptance-source.ts");
+	assert(typeof parseAcceptanceInputJson === "function", invalid);
+	return parseAcceptanceInputJson;
+}
+
 // Installer only. Reserve the one operation before receiving its native
 // result. Never reopen either file or recover a lost answer from a GET.
 // This does not create the item or authorize a cluster operation.
@@ -172,6 +180,7 @@ export function retainInitialRegistryCreation(
 		const scope = { name, operation, clusterUid, namespaceUid, installationId, version };
 		const expected = structuredClone(documents);
 		renderedInitialRegistrySecret(target, expected);
+		const parseAcceptanceInputJson = initialRegistryParser();
 		const dir = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
 		try {
 			const stat = fstatSync(dir);
@@ -274,6 +283,7 @@ export function initialRegistryComparison(
 export function readInitialPreviewRegistrySecret(target: InitialTarget, documents: Document[], kube: Kubectl) {
 	return initialRegistryIdentity(target, documents, () => {
 		try {
+			const parseAcceptanceInputJson = initialRegistryParser();
 			return parseAcceptanceInputJson(kube(["get", "secret", target.name, "-n", target.namespace, "-o", "json"])) as Document;
 		} catch {
 			throw new Error("REGISTRY_BOOTSTRAP_READ_FAILED");

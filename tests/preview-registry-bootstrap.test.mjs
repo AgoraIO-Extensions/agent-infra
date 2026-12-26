@@ -1826,13 +1826,23 @@ async function registryProcess() {
 						}
 					: undefined,
 			);
-			await provisionPreviewDeployMaterials(
-				slot,
-				draft.sourceSha,
-				input,
-				kube,
-				approved,
-			);
+			const provision = (reader) =>
+				provisionPreviewDeployMaterials(
+					slot,
+					draft.sourceSha,
+					input,
+					kube,
+					reader,
+				);
+			if (fault === "unregistered") {
+				await provision((path) => {
+					calls.push(["callback"]);
+					return approved(path);
+				});
+			} else {
+				await provision(approved);
+				if (fault === "consumed") await provision(approved);
+			}
 		} else if (phase === "configure") {
 			const { writeNetworkPolicyEvidence } = await import(
 				"./tests/support/networkpolicy-evidence.mjs"
@@ -2458,6 +2468,26 @@ test("p3 custody permits only one installer to reserve a source revision", (t) =
 	});
 	assert.equal(f.get(configurationSource).metadata.resourceVersion, "20");
 	assert.equal(f.get(p3.name).metadata.resourceVersion, "42");
+});
+
+test("p3 custody rejects an unregistered wrapper before reading from it or supplying material", (t) => {
+	const f = protectedRegistry(t);
+	assert.deepEqual(f.stage("acquire"), { calls: originPrefix });
+	assert.equal(f.stage("configure").code, undefined);
+	const before = f.get(materialSource);
+	assert.deepEqual(f.stage("supply", "unregistered"), {
+		code: rejectedMaterial,
+		calls: [["get", configurationSource]],
+	});
+	assert.deepEqual(f.get(materialSource), before);
+});
+
+test("p3 custody refuses a consumed installer callback without another request", (t) => {
+	const f = protectedRegistry(t);
+	assert.deepEqual(f.stage("acquire", "consumed"), {
+		code: rejectedMaterial,
+		calls: originPrefix,
+	});
 });
 
 test("p3 custody stops stale configuration or mismatched supply before their writes", (t) => {
