@@ -20,6 +20,9 @@ import {
 	configurationVersionBytes,
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
+	initialRegistryKey,
+	initialRegistryOperation,
+	initialRegistryPublication,
 	packageSha256,
 	parsePreviewConfigurationPackage,
 	previewConfigurationArchivePath,
@@ -41,6 +44,7 @@ import {
 import {
 	p3Application,
 	p3Deadline,
+	p3PackageStage,
 } from "../deploy/ack/preview-p3-sequence.ts";
 
 const base = () => ({
@@ -474,6 +478,299 @@ function ordinarySource(t, now = p3Deadline - 120_000) {
 		},
 	};
 }
+
+test("installed source: omitting the first ordinary descriptor cannot turn a change into preparation", (t) => {
+	const f = ordinarySource(t);
+	f.deployInput.data = f.install();
+	const omitted = structuredClone(f.next);
+	delete omitted.files[previewOrdinaryDiffPath];
+	const seen = [];
+	const call = (args, input) => {
+		seen.push([args[0], args[2]]);
+		return f.kube(args, input);
+	};
+	t.mock.timers.setTime(p3Deadline);
+	let failed;
+	try {
+		f.publish(omitted, f.value.version, call);
+	} catch (error) {
+		failed = error;
+	}
+	assert.equal(f.writes - 1, 0, "unexpected post-install replace");
+	assert.match(failed?.message, /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.deepEqual(seen.splice(0), [
+		["get", "p3-input-source"],
+		["get", "p3-deploy-input"],
+	]);
+	const original = Buffer.from(
+		f.before.data[previewConfigurationPackageKey],
+		"base64",
+	);
+	assert.equal(
+		f.publish(original, f.value.version, call).version,
+		f.value.version,
+	);
+	assert.deepEqual(seen, [["get", "p3-input-source"]]);
+	assert.deepEqual(f.current, f.before);
+	assert.equal(f.writes, 1);
+});
+
+test("installed source: a partial source, missing archive or rebound direct predecessor cannot bypass comparison", (t) => {
+	const f = ordinarySource(t);
+	const next = { ...f.value, version: f.next.version };
+	const data = f.current.data;
+	for (const keys of [
+		[previewConfigurationPackageKey],
+		[previewConfigurationBindingKey],
+		[previewConfigurationPackageKey, previewConfigurationBindingKey],
+	]) {
+		f.current.data = { ...data };
+		for (const key of keys) delete f.current.data[key];
+		assert.throws(
+			() =>
+				provisionPreviewConfigurationPackage(next, f.kube, {
+					resourceVersion: f.before.metadata.resourceVersion,
+				}),
+			/PREVIEW_ORDINARY_SOURCE_INVALID/u,
+		);
+	}
+	f.current.data = data;
+	for (const change of [
+		(row) => {
+			row.attempt = "2";
+		},
+		(row) => {
+			row.previousAttempt = 2;
+		},
+		(row) => {
+			row.sourceIdentity.resourceVersion = "1";
+		},
+		(row) => {
+			row.configurationVersion = next.version;
+		},
+		(row) => {
+			row.previousVersion = next.version;
+		},
+		(_, files) => {
+			delete files[previewConfigurationArchivePath];
+		},
+		(row, files) => {
+			// Namespace preparation alone is no longer the immediate predecessor.
+			for (const key of Object.keys(row))
+				if (
+					![
+						"slot",
+						"attempt",
+						"commit",
+						"configurationVersion",
+						"configurationSha256",
+					].includes(key)
+				)
+					delete row[key];
+			row.run = "51381248649";
+			for (const key of Object.keys(files))
+				if (
+					![
+						".secrets/p3/material/installation.json",
+						"environments/p3/lane.json",
+					].includes(key)
+				)
+					delete files[key];
+		},
+		(row) => {
+			row.ordinaryDiffDigest = "d".repeat(64);
+		},
+	]) {
+		f.deployInput.data = f.install(change);
+		assert.throws(
+			() => f.publish(next, f.value.version),
+			/PREVIEW_ORDINARY_(STAGE_UNAVAILABLE|CONTINUATION_INVALID)/u,
+		);
+	}
+	assert.equal(f.writes, 1);
+});
+
+test("installed source: verify the original initial registry answer against its publication on a direct transition", (t) => {
+	const f = ordinarySource(t);
+	const previousVersion = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+	const reviewId = "c".repeat(64);
+	const executorSha = "a".repeat(40);
+	const { uid, resourceVersion } = f.before.metadata;
+	const operation = initialRegistryOperation(
+		f.value,
+		uid,
+		reviewId,
+		executorSha,
+		previousVersion,
+	);
+	const encode = (change = {}) =>
+		Buffer.from(
+			JSON.stringify({
+				reviewId,
+				executorSha,
+				previousVersion,
+				operation,
+				receipt: "4".repeat(64),
+				supplied: "5".repeat(64),
+				...change,
+			}),
+		).toString("base64");
+	const retained = encode();
+	const next = { ...f.value, version: f.next.version };
+	const publish = (source, change = {}) => {
+		if (source === undefined) delete f.current.data[initialRegistryKey];
+		else f.current.data[initialRegistryKey] = source;
+		f.deployInput.data = delivered(
+			f.before,
+			"install",
+			51381248650,
+			51381248649,
+			previousVersion,
+			(row) => {
+				row.reviewId = reviewId;
+				row.initialRegistrySha256 = initialRegistryPublication(
+					{ uid, resourceVersion },
+					row.configurationSha256,
+					retained,
+					row.run,
+					row.attempt,
+				);
+				Object.assign(row, change);
+			},
+		);
+		return f.publish(next, f.value.version);
+	};
+	t.mock.timers.setTime(p3Deadline);
+	for (const [encoded, change] of [
+		[undefined, {}],
+		[encode({ receipt: "6".repeat(64) }), {}],
+		[encode({ operation: "9".repeat(64) }), {}],
+		[retained, { previousRun: 51381248648 }],
+		[retained, { previousVersion: next.version }],
+		[retained, { reviewId: "b".repeat(64) }],
+		[retained, { run: "51381248651" }],
+		[retained, { initialRegistrySha256: undefined }],
+		[undefined, { reviewId: undefined, initialRegistrySha256: undefined }],
+	]) {
+		assert.throws(
+			() => publish(encoded, change),
+			/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/u,
+		);
+	}
+	// Exact historical custody still grants neither a new window nor a write.
+	assert.throws(() => publish(retained), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.equal(f.writes, 1);
+});
+
+test("installed source: direct Codex preserves ordinary files and its withdrawal needs the matching expired candidate", (t) => {
+	const f = ordinarySource(t);
+	const path = "environments/p3/operator/paseo-stdio-candidate.json";
+	const candidate = {
+		target: {
+			templateId: "codex",
+			provider: "codex",
+			slot: "p3",
+			namespaceUid: f.value.namespaceUid,
+			installationId: f.value.installationId,
+			clusterUid: f.lane.cluster.kubeSystemUid,
+		},
+		scope: {
+			source: p3Application,
+			namespace: f.value.namespace,
+			userIds: ["fixture"],
+			validUntil: Date.now() + 20_000,
+		},
+	};
+	const codex = {
+		...f.value,
+		version: f.next.version,
+		files: {
+			...f.value.files,
+			[path]: Buffer.from(JSON.stringify(candidate)).toString("base64"),
+		},
+	};
+	assert.equal(
+		p3PackageStage(codex, { value: f.value, stage: "install" }),
+		"codex",
+	);
+	assert.throws(
+		() => f.publish(codex, f.value.version),
+		/PREVIEW_P3_RECOVERY_UNPROVEN/u,
+	);
+	// Only the held predecessor changes here. No adoption was sent.
+	const bytes = encodePreviewConfigurationPackage(codex);
+	f.current.data[previewConfigurationPackageKey] = bytes.toString("base64");
+	f.current.data[previewConfigurationBindingKey] = configurationVersionBytes(
+		codex,
+		bytes,
+	).toString("base64");
+	f.current.metadata.resourceVersion = "10";
+	const next = { ...f.value, version: "11111111-1111-4111-8111-111111111111" };
+	const publish = () => f.publish(next, codex.version);
+	f.deployInput.data = delivered(f.current, "codex", 43, 42, f.value.version);
+	assert.throws(publish, /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	t.mock.timers.tick(20_000);
+	f.deployInput.data = delivered(f.current, "pi", 43, 42, f.value.version);
+	assert.throws(publish, /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	f.deployInput.data = delivered(f.current, "codex", 43, 42, f.value.version);
+	assert.throws(
+		() =>
+			f.publish(
+				{ ...next, files: { ...next.files, "values-p3.yaml": "eA==" } },
+				codex.version,
+			),
+		/PREVIEW_P3_SEQUENCE_UNVERIFIED/u,
+	);
+	let reads = 0;
+	assert.throws(
+		() =>
+			f.publish(next, codex.version, (args, body) => {
+				if (args[2] === "p3-deploy-input" && ++reads === 2) {
+					const changed = structuredClone(f.deployInput);
+					changed.metadata.resourceVersion = "4";
+					return JSON.stringify(changed);
+				}
+				return f.kube(args, body);
+			}),
+		/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/u,
+	);
+	assert.equal(reads, 2);
+	assert.equal(f.writes, 1);
+	assert.equal(publish().version, next.version);
+	assert.equal(f.writes, 2);
+	assert.equal(
+		Object.hasOwn(
+			decodePreviewConfigurationPackage(
+				f.current.data[previewConfigurationPackageKey],
+			).package.files,
+			previewOrdinaryDiffPath,
+		),
+		false,
+	);
+});
+
+test("installed source: an ordinary reply lost before a matching readback remains unconfirmed", (t) => {
+	const f = ordinarySource(t);
+	f.deployInput.data = f.install();
+	const seen = [];
+	const lose = (args, data) => {
+		seen.push(args[0]);
+		const result = f.kube(args, data);
+		if (args[0] === "replace") throw new Error("response lost");
+		return result;
+	};
+	assert.throws(
+		() => f.publish(f.next, f.value.version, lose),
+		/PREVIEW_ORDINARY_WRITE_UNCONFIRMED/u,
+	);
+	assert.deepEqual(seen, ["get", "get", "get", "get", "replace", "get"]);
+	assert.equal(f.writes, 2);
+	assert.equal(f.current.metadata.uid, f.before.metadata.uid);
+	assert.notEqual(
+		f.current.metadata.resourceVersion,
+		f.before.metadata.resourceVersion,
+	);
+});
 
 test("ordinary source writes require the selected stage and previous Apply before CAS", (t) => {
 	const f = ordinarySource(t);
