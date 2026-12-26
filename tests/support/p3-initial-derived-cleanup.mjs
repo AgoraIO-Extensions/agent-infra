@@ -22,20 +22,20 @@ import {
 	probeLabelKeysV1,
 	probeNodePlanV1,
 	recordProbeStepV1,
-} from "../deploy/ack/networkpolicy-probe.mjs";
+} from "../../deploy/ack/networkpolicy-probe.mjs";
 import {
 	decodePreviewConfigurationPackage,
 	packageSha256,
-} from "../deploy/ack/preview-configuration-package.ts";
-import { initialEvidenceFile } from "../deploy/ack/preview-initial-evidence.ts";
-import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
-import { networkPolicySpecSha256V1 } from "../packages/platform-core/src/workload-network-policy.ts";
-import { networkPolicyDeploymentConfig } from "./support/networkpolicy-evidence.mjs";
-import { cluster } from "./support/networkpolicy-probe-cluster.mjs";
-import { initialApi } from "./support/p3-initial-delete.mjs";
-import { liveCluster, ordinary } from "./support/p3-initial-network.mjs";
-import { initialImage, initialStatus } from "./support/p3-initial-probe.mjs";
-import { publisher } from "./support/preview-input-publisher.mjs";
+} from "../../deploy/ack/preview-configuration-package.ts";
+import { initialEvidenceFile } from "../../deploy/ack/preview-initial-evidence.ts";
+import { p3Deadline } from "../../deploy/ack/preview-p3-sequence.ts";
+import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
+import { networkPolicyDeploymentConfig } from "./networkpolicy-evidence.mjs";
+import { cluster } from "./networkpolicy-probe-cluster.mjs";
+import { initialApi } from "./p3-initial-delete.mjs";
+import { liveCluster, ordinary } from "./p3-initial-network.mjs";
+import { initialImage, initialStatus } from "./p3-initial-probe.mjs";
+import { publisher } from "./preview-input-publisher.mjs";
 
 const namespace = "agent-infra-preview-p3";
 
