@@ -8,6 +8,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -25,6 +26,11 @@ import {
 	runPilotTemplatePreflightJob,
 } from "../deploy/ack/template-model-preflight.mjs";
 import { fixture as inputFixture } from "./support/pilot-input-fixture.mjs";
+import {
+	forwardUrl,
+	listenForward,
+	pilotEvidence,
+} from "./support/pilot-preflight-fixture.mjs";
 import { pilotPublication } from "./support/pilot-publication.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
@@ -288,17 +294,22 @@ test("pilot binds the private job to the prod Codex digest, source and the curre
 	}
 });
 
-function localIssuer(directory, signed) {
+function localIssuer(directory, signed, forward = false) {
+	const bridge = new URL(
+		"./support/pilot-preflight-fixture.mjs",
+		import.meta.url,
+	);
 	const endpoints = join(directory, "local-oidc.mjs");
 	writeFileSync(
 		endpoints,
 		`
+${forward ? `import {forwardUrl} from ${JSON.stringify(bridge.href)};` : ""}
 const local = globalThis.fetch;
 globalThis.fetch = async (url, options) => {
 	if (String(url) === "${tokenUrl}?audience=${audience}") return Response.json(${JSON.stringify(signed)});
 	if (String(url) === "${issuer}/.well-known/jwks") return Response.json({keys:[${JSON.stringify(key)}]});
 	if (new URL(url).hostname !== "127.0.0.1") throw new Error("UNEXPECTED_REQUEST");
-	return local(url, options);
+	return local(${forward ? "forwardUrl(import.meta.dirname,url)" : "url"}, options);
 };
 `,
 		{ mode: 0o600 },
@@ -306,7 +317,7 @@ globalThis.fetch = async (url, options) => {
 	return endpoints;
 }
 
-test("the protected pilot CLI submits once without a production ledger and writes all three Codex artifacts", async (t) => {
+async function protectedPilot(t, failure) {
 	const signed = await authorized(t);
 	const { file, input } = fixture(t);
 	const { job } = input;
@@ -327,7 +338,7 @@ test("the protected pilot CLI submits once without a production ledger and write
 		join(directory, "kube.json"),
 		JSON.stringify({ resources: {} }),
 	);
-	const endpoints = localIssuer(directory, signed);
+	const endpoints = localIssuer(directory, signed, true);
 	const result = childProcess.spawnSync(
 		process.execPath,
 		["--import", endpoints, "deploy/ack/pilot-preflight.mjs", file],
@@ -340,13 +351,18 @@ test("the protected pilot CLI submits once without a production ledger and write
 					target: job.validationContext,
 					job,
 					pilot: true,
+					failure,
 				}),
 			},
 			encoding: "utf8",
 			timeout: 65_000,
 		},
 	);
-	assert.equal(result.status, 0, result.stderr);
+	return { directory, job, result };
+}
+
+function checkPilotArtifacts({ directory, job, result }) {
+	assert.equal(result.status, 0);
 	assert.equal(
 		JSON.parse(result.stdout.trim().split("\n").at(-1)).status,
 		"passed",
@@ -375,6 +391,131 @@ test("the protected pilot CLI submits once without a production ledger and write
 		rejected: 0,
 	});
 	assert.deepEqual(read(directory, "kube.json").resources, {});
+}
+
+// A failed assertion may contain candidate fields or captured child output.
+// Report only the phase we were checking and observations from this case.
+function verifyProtectedPilot(run) {
+	try {
+		checkPilotArtifacts(run);
+	} catch {
+		const { directory, job, result } = run;
+		const status =
+			result.error?.code === "ETIMEDOUT" ? "timeout" : result.status;
+		assert.fail(
+			JSON.stringify({
+				status,
+				check: status === 0 ? "artifacts" : "cli",
+				...pilotEvidence(directory, job.outputDirectory),
+			}),
+		);
+	}
+}
+
+test("the protected pilot CLI submits once without a production ledger and writes all three Codex artifacts", async (t) => {
+	verifyProtectedPilot(await protectedPilot(t));
+});
+
+for (const [failure, stage, accepted, remaining] of [
+	["forward-disconnect", "turn-probe", null, 0],
+	["event-mismatch", "events", 1, 0],
+	["last-delete", "terminal", 1, 1],
+]) {
+	test(`protected pilot rejects ${failure} with independent cleanup evidence`, async (t) => {
+		const { directory, job, result } = await protectedPilot(t, failure);
+		const complete = failure === "last-delete";
+		const evidence = pilotEvidence(directory, job.outputDirectory);
+		assert.equal(result.status, 1, JSON.stringify(evidence));
+		assert.ok(result.stderr.trim() === "PILOT_PREFLIGHT_FAILED");
+		assert.deepEqual(evidence, {
+			stage,
+			cleanup: complete ? "delete" : "wait",
+			count: accepted === null ? null : { accepted, rejected: 0 },
+			resources: remaining,
+			intent: accepted === 1,
+			candidate: complete,
+			receipt: complete,
+			capacity: complete,
+		});
+	});
+}
+
+function pilotScratch(t) {
+	const directory = mkdtempSync(join(tmpdir(), "pilot-fixture-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	return directory;
+}
+
+test("pilot forwards with the same requested port keep separate live listeners", async (t) => {
+	const logical = "35001";
+	const url = "http://127.0.0.1:35001/healthz";
+	const directories = [pilotScratch(t), pilotScratch(t)];
+	const forwards = await Promise.all(
+		directories.map(async (directory, i) => {
+			const server = createServer((_request, response) =>
+				response.end(String(i)),
+			);
+			t.after(() => server.close());
+			assert.throws(() => forwardUrl(directory, url));
+			await listenForward(directory, logical, server);
+			assert.throws(() =>
+				forwardUrl(directory, "http://127.0.0.1:35002/healthz"),
+			);
+			return forwardUrl(directory, url);
+		}),
+	);
+	assert.ok(forwards[0].port !== forwards[1].port);
+	for (const [i, endpoint] of forwards.entries()) {
+		const response = await fetch(endpoint, { redirect: "error" });
+		assert.ok((await response.text()) === String(i));
+	}
+});
+
+test("pilot diagnostics preserve unknowns, distinguish zero and never echo private records", (t) => {
+	const directory = pilotScratch(t);
+	const report = () => pilotEvidence(directory, directory);
+	assert.equal(report().count, null);
+	assert.equal(report().resources, null);
+	const write = (name, text) => writeFileSync(join(directory, name), text);
+	for (const name of [
+		"pilot.stage",
+		"cleanup.stage",
+		"kube.json",
+		"requests.json",
+	])
+		write(name, "synthetic-private");
+	assert.equal(report().count, null);
+	assert.equal(report().resources, null);
+	write(
+		"requests.json",
+		JSON.stringify({ accepted: 0, rejected: 1, detail: "synthetic-private" }),
+	);
+	assert.deepEqual(report().count, { accepted: 0, rejected: 1 });
+	assert.ok(!JSON.stringify(report()).includes("synthetic-private"));
+	for (const status of [0, 1]) {
+		assert.throws(
+			() =>
+				verifyProtectedPilot({
+					directory,
+					job: { outputDirectory: directory },
+					result: {
+						status,
+						stdout: "synthetic-private",
+						stderr: "synthetic-private",
+					},
+				}),
+			(error) => {
+				const diagnostic = JSON.parse(error.message);
+				return (
+					diagnostic.status === status &&
+					diagnostic.count.accepted === 0 &&
+					diagnostic.check === (status === 0 ? "artifacts" : "cli") &&
+					!error.message.includes(directory) &&
+					!error.message.includes("synthetic-private")
+				);
+			},
+		);
+	}
 });
 
 test("the signed pilot CLI selects the published app blob and consumes only the isolated immutable version", async (t) => {
