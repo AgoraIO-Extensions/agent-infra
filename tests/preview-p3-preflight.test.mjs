@@ -13,6 +13,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,8 +33,12 @@ import {
 	measurePreparedPreviewJobs,
 	measurePreviewTemplatePreflight,
 } from "../deploy/ack/preview-template-preflight.ts";
-import { initialRelayBinding } from "../deploy/ack/template-model-egress.ts";
+import {
+	initialRelayBinding,
+	namedPreflightWindow,
+} from "../deploy/ack/template-model-egress.ts";
 import { assertTemplateCapacityReceipt } from "../deploy/ack/template-validation.mjs";
+import { adoptTemplateValidationV2 } from "../packages/model-catalog/dist/index.mjs";
 import {
 	fixedP3App,
 	initialPreviewInputs,
@@ -283,11 +288,17 @@ async function fixture(
 			clock();
 		},
 	});
-	state.prior = (selected) =>
-		installedArchive(input, job.validationContext, transports, start, selected);
+	state.prior = (selected, validatedAt = start) =>
+		installedArchive(
+			input,
+			job.validationContext,
+			transports,
+			validatedAt,
+			selected,
+		);
 	state.run = async () => read(await measurePreviewTemplatePreflight(input));
 	let run = 421;
-	state.named = (id, archive) => {
+	state.named = (id, archive, validUntil = cutoff + 60000) => {
 		input.installedWithdrawalArchive = undefined;
 		input.initialRelay = undefined;
 		input.initialDeadline = undefined;
@@ -300,12 +311,12 @@ async function fixture(
 		const scope = {
 			namespace: job.namespace,
 			source: p3Application,
-			validUntil: cutoff + 60000,
+			validUntil,
 		};
 		const target = {
 			templateId: id,
 			provider: id,
-			namespaceUid: validationContext.namespaceUid,
+			namespaceUid: job.validationContext.namespaceUid,
 			imageDigest: digest(id),
 		};
 		input.chart.values.paseoStdioSelection = { scope, target };
@@ -1032,6 +1043,307 @@ for (const stop of ["expired", "withdrawn"]) {
 		);
 		state.check([]);
 	});
+}
+
+// Build each synthetic installation once. Only its reviewed adoption
+// window changes between successive reads; no one re-measures the four.
+const firstValidatedAt = p3Deadline + 60_000;
+const namedAt = firstValidatedAt + 60_000;
+const earliest = firstValidatedAt + 55 * 60_000;
+const expiredWindow = "VALIDATION_EXPIRED_OR_CLOCK_INVALID";
+const missingPair = "PREVIEW_P3_SEQUENCE_UNVERIFIED";
+
+function watchPreparation(t, state, onOpen) {
+	const opens = [];
+	const originalOpen = fs.open;
+	t.mock.method(fs, "open", (file, ...args) => {
+		if (
+			file === join(state.input.slot.laneRoot, ".secrets/p3/material/relay-key")
+		) {
+			opens.push(file);
+			onOpen?.();
+		}
+		return originalOpen(file, ...args);
+	});
+	t.mock.method(child, "execFileSync", () =>
+		assert.fail("A missing delivery cannot trigger a public read or checkout"),
+	);
+	syncBuiltinESMExports();
+	return opens;
+}
+
+for (const [label, transports] of [
+	["Codex SDK", { codex: sdk }],
+	["three SDKs", { codex: sdk, opencode: sdk, pi: sdk }],
+]) {
+	test(
+		"p3 named window checks the original batch before prepare, " + label,
+		async (t) => {
+			const state = await fixture(t, { transports, ordinary: installation });
+			const original = state.prior(undefined, firstValidatedAt);
+			const { files } = unpack(original)[0];
+			for (const [index, id] of ids.entries()) {
+				const prefix = "evidence/template-validation/" + id;
+				assert.equal(
+					decode(files[prefix + "/candidate.json"]).validatedAt,
+					firstValidatedAt + 10_000 * index,
+				);
+				assert.equal(
+					decode(files[prefix + "/preflight.json"]).transport,
+					transports[id],
+				);
+			}
+			assert.equal(earliest - namedAt, 3_240_000);
+			const opens = watchPreparation(t, state);
+			let activated = 0;
+			state.onMaterials = () => activated++;
+			async function verify(id, message, until, onSecondRead, companionUntil) {
+				const before = state.reads;
+				state.now = namedAt;
+				state.named(id, original, until);
+				if (companionUntil)
+					state.input.chart.values.claudePaseoCandidate.validUntil =
+						companionUntil;
+				state.onArchiveRead = () => {
+					if (state.reads === before + 2) onSecondRead?.();
+				};
+				await assert.rejects(state.run, { message });
+				assert.equal(state.reads, before + 2);
+				assert.equal(state.archive, original);
+				const log = state.log();
+				await assert.rejects(state.run, { code: "EEXIST" });
+				assert.equal(state.log(), log);
+				assert.equal(state.reads, before + 2);
+				assert.equal(activated, 0);
+				assert.equal(opens.length, 0);
+				state.check([]);
+			}
+			await verify("codex", expiredWindow, earliest + 60_000, () => {
+				state.now = earliest;
+			});
+			await verify("pi", expiredWindow, namedAt + 1, () => {
+				state.now++;
+			});
+			await verify(
+				"claude",
+				expiredWindow,
+				earliest,
+				() => {
+					state.now++;
+				},
+				namedAt + 1,
+			);
+			await verify(
+				"opencode",
+				"PREVIEW_PREFLIGHT_MEASUREMENT_FAILED",
+				earliest,
+				() => {
+					state.revision++;
+				},
+			);
+			await verify("codex", missingPair, earliest + 60_000);
+			await verify("claude", missingPair, earliest + 60_000);
+		},
+	);
+}
+
+// Create a distinct synthetic revision in which Pi finished last but its
+// issuer reported the shortest lifetime. Keep its V2 adoption consistent.
+test("p3 named window uses an earlier validUntil from the fourth record", async (t) => {
+	const state = await fixture(t, {
+		transports: { codex: sdk },
+		ordinary: installation,
+	});
+	const [snapshot] = unpack(state.prior(undefined, firstValidatedAt));
+	const { files } = snapshot;
+	const name = "api/template-validation-pi.json";
+	const { adoption, candidate } = decode(files[name]);
+	const bound = earliest - 120_000;
+	candidate.validUntil = bound + 300_000;
+	const bytes = Buffer.from(JSON.stringify(candidate));
+	files["evidence/template-validation/pi/candidate.json"] =
+		bytes.toString("base64");
+	files[name] = Buffer.from(
+		JSON.stringify(
+			adoptTemplateValidationV2({
+				candidate,
+				context: adoption.target,
+				adoptedAt: adoption.adoptedAt,
+				candidateFileSha256: createHash("sha256").update(bytes).digest("hex"),
+				preflightFileSha256: adoption.provenance.preflightFileSha256,
+			}),
+		),
+	).toString("base64");
+	const original = pack(snapshot, []);
+	const opens = watchPreparation(t, state);
+	for (const [now, message] of [
+		[bound - 1, missingPair],
+		[bound, expiredWindow],
+	]) {
+		state.now = namedAt;
+		state.named("opencode", original, earliest);
+		const before = state.reads;
+		state.onArchiveRead = () => {
+			if (state.reads === before + 2) state.now = now;
+		};
+		await assert.rejects(state.run, { message });
+		assert.equal(state.reads, before + 2);
+		assert.equal(state.archive, original);
+	}
+	assert.equal(opens.length, 0);
+	state.check([]);
+});
+
+test("p3 named window rejects drift in the private handoff and cannot renew a deadline", (t) => {
+	let now = start + 60_000;
+	t.mock.method(Date, "now", () => now);
+	const until = now + 30_000;
+	const candidate = {
+		provider: "claude",
+		sourceCommit: p3Application,
+		sha256: "a".repeat(64),
+		validUntil: until,
+	};
+	const job = {
+		namespace: validationContext.namespace,
+		sourceCommit: p3Application,
+		templateId: "claude",
+		transport: sdk,
+		paseoStdioCandidate: candidate,
+	};
+	const relay = {
+		runId: p3Run.GITHUB_RUN_ID,
+		attempt: "1",
+		startedAt: now,
+		deadline: until,
+	};
+	const receive = (change) =>
+		namedPreflightWindow(job, { ...relay, ...change }, p3Run);
+	const window = receive({});
+	for (const change of [
+		{ runId: "991" },
+		{ attempt: "2" },
+		{ deadline: until + 1 },
+		{ startedAt: now + 1 },
+		{ pair: { reviewId: "b".repeat(64) } },
+	])
+		assert.throws(() => receive(change), /PREFLIGHT_NETWORK_DRIFT/);
+	now = until - 1;
+	window.check();
+	now++;
+	assert.throws(window.check, /PREFLIGHT_NETWORK_DRIFT/);
+});
+
+test("p3 named window expires during preparation before material activation", async (t) => {
+	const state = await fixture(t, { transports: { codex: sdk } });
+	const original = state.prior();
+	state.now = start + 60_000;
+	const deadline = state.now + 2000;
+	state.named("claude", original, cutoff);
+	state.input.chart.values.claudePaseoCandidate.validUntil = deadline;
+	let activated = 0;
+	state.onMaterials = () => activated++;
+	const opens = watchPreparation(t, state, () => {
+		state.now = deadline;
+	});
+	await assert.rejects(state.run, { message: expiredWindow });
+	assert.equal(state.reads, 2);
+	assert.equal(opens.length, 1);
+	assert.equal(activated, 0);
+	state.check([]);
+});
+
+test("p3 named window withdrawal needs its own delivery even after adoption expired", async (t) => {
+	const state = await fixture(t, {
+		transports: { codex: sdk },
+		ordinary: installation,
+	});
+	const opens = watchPreparation(t, state);
+	state.now = namedAt;
+	state.named("pi", undefined, earliest);
+	const selected = state.prior("pi", firstValidatedAt);
+	state.archive = selected;
+	state.now = earliest + 1;
+	state.withdraw(selected);
+	await assert.rejects(state.run, { message: missingPair });
+	assert.equal(state.reads, 1);
+	assert.equal(opens.length, 0);
+	assert.equal(state.archive, selected);
+	state.check([]);
+});
+
+for (const point of ["credential", "forward", "sign"]) {
+	test(
+		"p3 named window closes at " + point + " before a new operation",
+		async (t) => {
+			const state = await fixture(t, {
+				namedV4: true,
+				transports: { codex: sdk },
+			});
+			if (!state) return;
+			const root = state.input.work;
+			const original = state.prior();
+			state.now = start + 60_000;
+			const until = state.now + 30_000;
+			state.named("claude", original, until);
+			writeFileSync(
+				join(root, "scene"),
+				JSON.stringify({
+					ordinary: { sdk: true },
+					trial: "projection",
+					now: state.now,
+					expireNamed: point,
+				}),
+				{ mode: 0o600, flag: "wx" },
+			);
+			const stage = join(root, "preview-template-preflight-p3");
+			const trace = () =>
+				read(join(root, "trace"))
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+			await assert.rejects(state.run, {
+				message: "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED",
+			});
+			const job = JSON.parse(read(join(stage, "claude-paseo/claude-r1.json")));
+			assert.equal(job.initialRelay.deadline, until);
+			const events = trace();
+			const count = (step) => events.filter((row) => row.step === step).length;
+			const runner = point !== "credential";
+			assert.deepEqual(
+				events
+					.filter((row) => row.step === "at-deadline")
+					.map((row) => row.point),
+				[point],
+			);
+			assert.equal(count("outer"), 1);
+			assert.equal(count("inner"), Number(runner));
+			assert.equal(count("forward"), Number(runner));
+			assert.equal(count("credential-read"), Number(runner));
+			assert.equal(count("signer-read"), Number(point === "sign"));
+			for (const step of [
+				"sign",
+				"intent",
+				"material",
+				"key",
+				"host",
+				"upstream",
+				"model",
+			])
+				assert.equal(count(step), 0, step);
+			for (const step of ["create", "delete", "retired"])
+				assert.equal(count(step), runner ? 5 : 0, step);
+			assert(!readdirSync(job.outputDirectory).includes("submit-intent.json"));
+			assert(!readdirSync(stage).includes("paseo-stdio"));
+			assert(!readdirSync(stage).includes("preflight-results"));
+			const log = state.log();
+			assert.match(log, /stage=input-preparation code=PREFLIGHT_NETWORK_DRIFT/);
+			await assert.rejects(state.run, { code: "EEXIST" });
+			assert.equal(state.log(), log);
+			assert.deepEqual(trace(), events);
+			t.diagnostic(events.map((row) => row.step).join(" "));
+		},
+	);
 }
 
 // The existing release tuple and four installed results are inputs, never

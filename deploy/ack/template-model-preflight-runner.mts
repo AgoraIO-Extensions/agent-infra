@@ -306,6 +306,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		if (!initial) process.disconnect();
 	}
 	setStage("signer-load");
+	if (named) initial?.check();
 
 	const signing = {
 		issuer: c.grantIssuer, workerId: c.workerId, keyId: c.grantKeyId,
@@ -350,6 +351,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		grant: { schemaVersion: 4, format: "runtime-execution-jws", token: "unsigned.unsigned.unsigned" },
 	});
 	setStage("sign-and-verify");
+	// The forward and private input reads may have consumed the named
+	// window. A subsequent event read only reconciles this original Turn.
+	if (named) initial?.check();
 	const grant = signer.sign(unsigned, authorizationRecordId);
 	const claims = signer.verify(grant);
 	const businessRequest = { ...unsigned, grant };

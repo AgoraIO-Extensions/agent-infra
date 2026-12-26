@@ -14,7 +14,7 @@ import type { P3Input } from "./preview-deployment-inputs.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
-import { checkInitialRelayBinding, checkInitialTurn, namedPreflightWindow, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
+import { checkInitialRelayBinding, checkInitialTurn, namedWithdrawalCheck, namedWriterWindow, previewMeasurementIntentLog, readInitialResultFiles, type InitialRelay } from "./template-model-egress.ts";
 import { previewImagePullContext, readPreviewInput } from "./preview-render-values.ts";
 import { previewClaudePaseoBinding, previewTemplateBindings } from "./preview-template-inputs.ts";
 import { loadAppSourceModule } from "./app-executor.ts";
@@ -176,7 +176,6 @@ type Prepared = {
 	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>;
 		checkTrial?: Awaited<ReturnType<typeof initialTrialBatch>>;
 		policy: object; checkCapacity?(id: string, directory: string, bytes: Buffer): void };
-	named?: { runId: string; attempt: string; job: object; reuseBefore: number; publicKey: KeyObject; policy: object };
 	sessionCompute?: "eci" | "acs";
 };
 
@@ -332,26 +331,31 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	return confirmed;
 }
 
+// A named window stays local to its writer. It is never supplied by a
+// caller of measurePreparedPreviewJobs or serialized as an authorization.
+type NamedMeasurement = { job: object; window: ReturnType<typeof namedWriterWindow>; publicKey: KeyObject; policy: object };
+
 // The companion and stdio each have one writer nonce and one launch.
 // Never advance the pair on an exit code, a checkpoint or local files.
 async function measureNamed({ prepared, stage, workspace, env, log, attempts, check, assertMaterialsCurrent }: Prepared,
-	named: NonNullable<Prepared["named"]>): Promise<Measurement[]> {
+	named: NamedMeasurement): Promise<Measurement[]> {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	const [file] = prepared;
 	assert(file && prepared.length === 1 && attempts === 1 && log !== undefined && assertMaterialsCurrent, failure);
 	const bytes = privateBytesSync(file);
 	const job = json(bytes);
 	assert(bytes.equals(encodedJson({ ...named.job, outputDirectory: join(dirname(file), job.templateId) })), failure);
+	const { window } = named;
+	window.check();
 	check();
 	const directory = job.outputDirectory + "-r1";
-	const { runId, attempt, reuseBefore: deadline } = named;
-	const approval = { runId, attempt, startedAt: Date.now(), deadline };
+	const { relay: approval } = window;
+	const { runId, attempt } = approval;
 	const measurement = initialMeasurement(named.publicKey);
 	const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
 	const run = save(join(stage, job.templateId + "-r1.json"), input);
+	window.check();
 	assertMaterialsCurrent(job.relayKeyFile);
-	assert(Date.now() < deadline, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
-	const window = namedPreflightWindow(job, approval, env);
 	assert(privateBytesSync(run).equals(input) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
 	writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + runId + "/" + attempt +
 		" measure=" + measurement.measureId + "\n");
@@ -382,7 +386,6 @@ export function measurePreparedPreviewJobs(input: Prepared) {
 		assert(initialRelay && initialBatch && initialRelay.deadline === initialDeadline && attempts >= 1, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 		return measureInitial(input, initialRelay, initialBatch);
 	}
-	if (input.named) return measureNamed(input, input.named);
 	const measurements: Measurement[] = [];
 	for (const file of prepared) {
 		const job = json(readFileSync(file));
@@ -413,6 +416,17 @@ export function measurePreparedPreviewJobs(input: Prepared) {
 		}
 	}
 	return measurements;
+}
+
+// Withdrawal checks the installed receipt and its own time bounds. The
+// original four results need not still be usable for a new adoption.
+function withdrawalWindow(installedWithdrawalArchive: string, snapshot: ResultSnapshot, env: NodeJS.ProcessEnv) {
+	const encoded = snapshot.files["api/" + paseoStdioBindingFile];
+	assert(encoded && encoded === snapshot.files["worker/" + paseoStdioBindingFile], p3SequenceError);
+	const { installedRun, installedAttempt, ...target } = json(Buffer.from(encoded, "base64")).target;
+	assert(target.provider === target.templateId && templates.includes(target.provider) &&
+		Number.isSafeInteger(installedRun) && installedRun > 0 && installedAttempt === 1, p3SequenceError);
+	return namedWithdrawalCheck(installedWithdrawalArchive, env, target.provider, hash(encodedJson(target)));
 }
 
 export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, initialRelay, ordinary, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
@@ -531,8 +545,14 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	mkdirSync(evidence, { mode: 0o700 });
 	// A cached validation cannot attest the first use after this pending render.
 	const prior = initialRelay ? undefined : ordinary ? ordinary.readCurrent() : activeArchive(slot);
-	if (installedWithdrawalArchive)
+	let checkWithdrawal: (() => void) | undefined;
+	if (installedWithdrawalArchive) {
 		assert(!claudePaseo && !stdio && prior?.encoded === installedWithdrawalArchive, failure);
+		if (fixedP3) {
+			checkWithdrawal = withdrawalWindow(installedWithdrawalArchive, prior.snapshot, env);
+			checkWithdrawal();
+		}
+	}
 	let reusable: ResultSnapshot | undefined;
 	let reuseBefore = 0;
 	const expected = (record: typeof binding[number], directory: string) => {
@@ -561,13 +581,19 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	// The original four results are independent of Prepare and Mirror. A
 	// later deployment or a shorter remaining lifetime invalidates reuse.
 	const confirmedNamed: Measurement[] = [];
+	let activeNamed: ReturnType<typeof namedWriterWindow> | undefined;
+	function checkTime() {
+		if (reuseOnly) assert(Date.now() < reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+		activeNamed?.check();
+		checkWithdrawal?.();
+	}
 	function checkReuse() {
-		if (!reuseOnly) return;
+		if (!reuseOnly) return checkWithdrawal?.();
 		confirmedNamed.forEach(checkInitialOriginals);
 		const current = ordinary ? ordinary.readCurrent() : activeArchive(slot);
 		assert(prior && current && current.revision === prior.revision && current.encoded === prior.encoded &&
 			privateBytesSync(join(secrets, "config/worker/session-capacity.json")).equals(capacityBytes), failure);
-		assert(Date.now() < reuseBefore, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+		checkTime();
 	}
 	async function archive(snapshot: ResultSnapshot) {
 		const files = Object.fromEntries(Object.entries(snapshot.files).filter(([key]) => !key.includes("claude-paseo") && !key.includes("paseo-stdio")));
@@ -577,7 +603,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 		check();
 		checkReuse();
 		restore(secrets, sourceSha, true, snapshot);
-		return save(join(stage, "preflight-results"), pack(snapshot, []));
+		const encoded = pack(snapshot, []);
+		checkTime();
+		return save(join(stage, "preflight-results"), encoded);
 	}
 	if (prior?.snapshot.source === sourceSha && prior.snapshot.capacity === inputHash && Boolean(prior.snapshot.codexOnly) === Boolean(compute)) {
 		try {
@@ -595,8 +623,12 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 			const adopted = await readTemplateValidationAdoptionInputs(expectations, context, false, Boolean(compute));
 			if (reuseOnly) {
 				assert(adopted.length === templates.length, failure);
-				reuseBefore = Math.min(p3Deadline, stdio?.scope.validUntil ?? p3Deadline, claudePaseo?.validUntil ?? p3Deadline,
-					...adopted.map(({ candidate }: { candidate: Validity }) => reuseLimit(candidate)));
+				const originals = Math.min(...adopted.map(({ candidate }: { candidate: Validity }) => reuseLimit(candidate)));
+				if (namedP3) {
+					assert(stdio && Number.isSafeInteger(stdio.scope.validUntil) &&
+						(!claudePaseo || Number.isSafeInteger(claudePaseo.validUntil)), failure);
+					reuseBefore = Math.min(originals, stdio.scope.validUntil, claudePaseo?.validUntil ?? originals);
+				} else reuseBefore = Math.min(p3Deadline, originals);
 			}
 			const profiles = json(read("worker/execution-capacity-profiles.json")).profiles;
 			for (const input of adopted) {
@@ -643,7 +675,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 	async function measure(rows: typeof binding, directory: string, checkTarget?: () => void, stdioJob = false) {
 		const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 		const grantFile = save(join(directory, "grant.pem"), privateKey.export({ type: "pkcs8", format: "pem" }));
-		const originals = new Map<string, InitialTrialJob>();
+		const originals = new Map<string, InitialTrialJob & Parameters<typeof namedWriterWindow>[0]>();
 		const serviceFile = save(join(directory, "service-token"), randomBytes(32).toString("base64url"));
 		try {
 			const validator = initialRelay || namedP3 ? (await loadAppSourceModule(app, "deploy/ack/template-model-preflight.mjs",
@@ -685,10 +717,22 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				checkTrial = await initialTrialBatch(secrets, originals, batchWindow.reviewed);
 				batchWindow.check();
 			}
+			// prepareTemplatePreflight opens the private inputs. Bind the
+			// validated selection first, once per SDK companion or stdio job.
+			let named: NamedMeasurement | undefined;
+			if (namedP3) {
+				assert(rows.length === 1 && stdio && paseoStdioWriter, failure);
+				const job = originals.get(rows[0]!.id);
+				assert(job, failure);
+				checkTime();
+				activeNamed = namedWriterWindow(job, env, { ...paseoStdioWriter, reuseBefore,
+					targetSha256: hash(encodedJson(stdio.target)), previous: activeNamed?.relay });
+				named = { job, window: activeNamed, publicKey, policy };
+			}
 			const prepared = await prepareTemplatePreflight(list, manifest, evidence, app, sourceSha, slot.kubeconfig, namespace, target, undefined,
 				chart.manifest, undefined, stdioJob && stdio ? { ...stdio.target, stdio: true } :
 					checkTarget ? claudePaseo?.claudePaseo : undefined);
-			return await measurePreparedPreviewJobs({
+			const input: Prepared = {
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent: namedP3 ? file => { assertMaterialsCurrent?.(file); checkReuse(); } : assertMaterialsCurrent,
@@ -697,9 +741,9 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 						const row = rows.find(item => item.id === id)!;
 						checkCapacity(row, profileFor(expected(row, output), bytes), bytes);
 					} },
-				named: namedP3 && paseoStdioWriter ? { ...paseoStdioWriter, job: originals.get(rows[0]!.id)!, reuseBefore, publicKey, policy } : undefined,
 				sessionCompute: compute?.session,
-			});
+			};
+			return await (named ? measureNamed(input, named) : measurePreparedPreviewJobs(input));
 		} finally {
 			rmSync(grantFile, { force: true });
 			rmSync(serviceFile, { force: true });
