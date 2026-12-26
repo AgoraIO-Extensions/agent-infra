@@ -11,6 +11,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	writeFileSync,
 } from "node:fs";
@@ -628,7 +629,7 @@ function confirmedDeployment(get, run, stage, live) {
 			positive(receipt.revision) &&
 			/^[0-9a-f]{64}$/.test(receipt.p3.configuration),
 	);
-	return receipt;
+	return { receipt, jobs };
 }
 
 // Each entry is the preceding dispatch's own exclusive reservation, native
@@ -779,7 +780,7 @@ function priorSteps(
 				);
 				if (stage !== "install")
 					assert(intent.stage === stage && intent.previousAttempt === 1);
-				const receipt = confirmedDeployment(get, run, stage, live);
+				const { receipt } = confirmedDeployment(get, run, stage, live);
 				if (stage === "install")
 					assert(receipt.p3.previousRun === namespaceRun);
 				if (stage === "install" || stage.startsWith("withdraw-"))
@@ -977,10 +978,228 @@ function checkLedger(dir, expected, claim) {
 	}
 }
 
+// Reconciliation is append-only. Only the installed reader may recognise
+// these observations. They cannot satisfy any of the ten original files.
+function installedReadback(path) {
+	const fd = openSync(
+		path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	);
+	try {
+		const file = fstatSync(fd);
+		// A full job projection can exceed the 512-byte marker limit. Bound
+		// this independent read by the same byte budget as the Actions reader.
+		assert(
+			file.isFile() &&
+				file.uid === process.getuid() &&
+				file.nlink === 1 &&
+				!(file.mode & 0o077) &&
+				file.size > 0 &&
+				file.size <= 2 * 1024 * 1024,
+		);
+		const bytes = Buffer.alloc(file.size + 1);
+		assert(readSync(fd, bytes) === file.size);
+		const raw = bytes.toString("utf8", 0, file.size);
+		const row = JSON.parse(raw);
+		assert(JSON.stringify(row) === raw && Buffer.byteLength(raw) === file.size);
+		const current = lstatSync(path);
+		assert(
+			current.dev === file.dev &&
+				current.ino === file.ino &&
+				current.ctimeMs === file.ctimeMs,
+		);
+		return {
+			row,
+			pin: commitment([path, file.dev, file.ino, file.ctimeMs, hash(raw)]),
+		};
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// These are the job ids and steps already checked in confirmedDeployment.
+// The closeout projection intentionally omits names outside its allowlist.
+function checkJobReadback(rows, jobs) {
+	assert(Array.isArray(rows) && rows.length === jobs.length);
+	const remaining = new Map(jobs.map((job) => [job.id, job]));
+	for (const row of rows) {
+		const original = remaining.get(row.job);
+		assert(original && remaining.delete(row.job) && Array.isArray(row.steps));
+		assert.deepEqual(row, {
+			job: original.id,
+			name: original.name,
+			status: original.conclusion,
+			steps: original.steps.map((step, index) => ({
+				...(positive(step.number) && { number: step.number }),
+				...((row.steps[index]?.name !== undefined ||
+					step.name === "Apply preview command") && { name: step.name }),
+				status: step.conclusion,
+			})),
+		});
+	}
+}
+
+// Prepare and Mirror are observations only. A partial projection cannot
+// stand in for the independent selection that follows this read.
+function checkChildReadback(prepare, mirror, parent) {
+	if (prepare === "unknown") return assert(mirror === "unknown");
+	const { id, artifactId, digest, origin } = prepare;
+	assert(
+		positive(id) &&
+			id !== parent &&
+			positive(artifactId) &&
+			/^sha256:[a-f0-9]{64}$/.test(digest),
+	);
+	if (origin === "unknown") {
+		assert.deepEqual(prepare, { id, artifactId, digest, origin });
+		return assert(mirror === "unknown");
+	}
+	const { attempt, status, jobs, images, plan } = prepare;
+	assert.deepEqual(prepare, {
+		id,
+		attempt,
+		origin,
+		status,
+		artifactId,
+		digest,
+		jobs,
+		images,
+		plan,
+	});
+	assert(
+		positive(attempt) &&
+			(origin === "reused" || (origin === "dispatched" && attempt === 1)) &&
+			status === "success",
+	);
+	if (jobs !== "unknown") {
+		assert(
+			Array.isArray(jobs) &&
+				jobs.length <= 12 &&
+				new Set(jobs.map((row) => row.job)).size === jobs.length,
+		);
+		for (const row of jobs) {
+			assert(
+				positive(row.job) &&
+					typeof row.name === "string" &&
+					["success", "skipped"].includes(row.status),
+			);
+			assert.deepEqual(row, {
+				job: row.job,
+				name: row.name,
+				status: row.status,
+			});
+		}
+	}
+	function checkImages(rows, states) {
+		assert(
+			Array.isArray(rows) &&
+				rows.length === 10 &&
+				new Set(rows.map((row) => row.name)).size === 10,
+		);
+		for (const row of rows) {
+			assert(
+				typeof row.name === "string" && row.name && states.includes(row.status),
+			);
+			assert.deepEqual(row, { name: row.name, status: row.status });
+		}
+	}
+	if (plan === "unknown") assert(images === "unknown");
+	else {
+		assert(plan === "verified");
+		checkImages(images, ["present", "published"]);
+	}
+	if (mirror === "unknown") return;
+	assert(
+		positive(mirror.id) &&
+			mirror.id !== parent &&
+			mirror.id !== id &&
+			positive(mirror.attempt) &&
+			mirror.status === "success" &&
+			positive(mirror.job),
+	);
+	assert.deepEqual(mirror, {
+		id: mirror.id,
+		attempt: mirror.attempt,
+		status: mirror.status,
+		job: mirror.job,
+		images: mirror.images,
+	});
+	if (mirror.images !== "unknown") {
+		assert(plan === "verified");
+		checkImages(mirror.images, ["copied", "present"]);
+		assert.deepEqual(
+			new Set(mirror.images.map((row) => row.name)),
+			new Set(images.map((row) => row.name)),
+		);
+	}
+}
+
+function checkInstallReadback(row, ticket, run, deployment, now) {
+	const { at, jobs, prepare, mirror } = row;
+	assert(positive(at) && at >= Date.parse(run.updated_at) && at <= now);
+	assert.deepEqual(row, {
+		ticket,
+		at,
+		id: run.id,
+		cancellation: "not-requested",
+		attempt: 1,
+		current: { attempt: 1, status: "success" },
+		original: "success",
+		terminal: true,
+		jobs,
+		helm: "unknown",
+		controller: "unknown",
+		authorization: "unknown",
+		materials: "unknown",
+		model: "unknown",
+		billing: "unknown",
+		prepare,
+		mirror,
+		writerReported: {
+			revision: deployment.receipt.revision,
+			passed: true,
+			stage: "install",
+		},
+	});
+	checkJobReadback(jobs, deployment.jobs);
+	checkChildReadback(prepare, mirror, run.id);
+}
+
+function checkInstalledLedger(dir, ledger, run, deployment, seen, now) {
+	checkDirectory(dir);
+	const entries = new Set(readdirSync(dir));
+	const current = new Set();
+	for (const [name, text] of ledger) {
+		assert(entries.delete(name) && readMarker(join(dir, name)) === text);
+		current.add(commitment([name, text]));
+	}
+	const ticket = hash(
+		JSON.stringify({
+			id: run.id,
+			attempt: 1,
+			submission: hash(ledger.get("submit.deploy")),
+		}),
+	);
+	for (const name of entries) {
+		const match =
+			/^readback\.([1-9]\d*)\.[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.exec(
+				name,
+			);
+		assert(match && match[1] === String(run.id));
+		const { row, pin } = installedReadback(join(dir, name));
+		checkInstallReadback(row, ticket, run, deployment, now);
+		current.add(pin);
+	}
+	// A previous observation can only veto a changed or missing original.
+	// Every pass independently authenticates every entry, including additions.
+	for (const pin of seen) assert(current.has(pin));
+	for (const pin of current) seen.add(pin);
+}
+
 // The installer cannot select an Actions number, supply a success flag or
 // obtain the submitter. Resolve the original worker and its durable response
 // here. Only this reader has access to the assignment, ledger and Apply log.
-export function readP3InstalledApply() {
+export function readP3InstalledApply(seen = new Set()) {
 	try {
 		const dir = join(userInfo().homedir, folder);
 		// This probe can only require the stronger path. No file, including
@@ -989,7 +1208,9 @@ export function readP3InstalledApply() {
 		checkDirectory(dir);
 		if (
 			!readdirSync(dir).some((name) =>
-				/^(?:deploy\.|(?:submit|response)\.deploy(?:\.|$))/.test(name),
+				/^(?:deploy\.|readback\.|(?:submit|response)\.deploy(?:\.|$))/.test(
+					name,
+				),
 			)
 		)
 			return;
@@ -1104,14 +1325,15 @@ export function readP3InstalledApply() {
 				Date.parse(run.run_started_at) <= Date.parse(run.updated_at) &&
 				writes.every((row) => row.workflow_id === run.workflow_id),
 		);
-		const deployed = confirmedDeployment(get, run, "install", live);
+		const deployment = confirmedDeployment(get, run, "install", live);
+		const deployed = deployment.receipt;
 		assert(
 			deployed.p3.previousRun === preparedRun &&
 				deployed.p3.validUntil === undefined,
 		);
 		function checkAssignment() {
 			try {
-				checkLedger(dir, ledger);
+				checkInstalledLedger(dir, ledger, run, deployment, seen, live.now());
 				assert.deepEqual(readP3Caller(live, thread, root), caller);
 			} catch {
 				throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");

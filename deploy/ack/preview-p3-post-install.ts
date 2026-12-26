@@ -297,7 +297,9 @@ function original(path: string) {
 // The release holder supplies no permission to the installer simply by
 // proving the previous job. This is evaluated before opening the proposal.
 export async function openPostInstallSource(kube: Kube) {
-	const holder = readP3InstalledApply();
+	// Pin the originals for this operation. Each lookup still reads its own evidence.
+	const seen = new Set<string>();
+	const holder = readP3InstalledApply(seen);
 	if (!holder) return;
 	const { facts: apply } = holder;
 	const first = await review(holder);
@@ -363,7 +365,7 @@ export async function openPostInstallSource(kube: Kube) {
 					after.version === proposal.configurationVersion && proposed.ordinaryPackageSha256 === proposal.ordinaryPackageSha256 &&
 					proposed.materialsSha256 === proposal.materialsSha256 && proposed.manifestSha256 === proposal.manifestSha256 &&
 					materialVersion === proposal.materialVersion, previewOrdinaryDiffError);
-				const latest = readP3InstalledApply();
+				const latest = readP3InstalledApply(seen);
 				assert(latest && isDeepStrictEqual(latest.facts, apply), previousInvalid);
 				const last = await review(latest);
 				assert(isDeepStrictEqual(last.use, use) && last.verifiedAt >= at &&

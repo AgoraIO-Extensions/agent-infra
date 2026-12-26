@@ -50,7 +50,11 @@ import {
 	p3Selection,
 	sourceCheckPassed,
 } from "../scripts/dev-agents/p3-caller.mjs";
-import { p3Request, runP3 } from "../scripts/dev-agents/p3-release.mjs";
+import {
+	p3Request,
+	readP3InstalledApply,
+	runP3,
+} from "../scripts/dev-agents/p3-release.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 import {
 	postInstallOriginFixture,
@@ -3961,11 +3965,34 @@ async function installerSelector(t) {
 				);
 			}
 			assert(!path.includes("dispatches"));
+			if (
+				path.startsWith("actions/workflows/62/runs?") &&
+				path.includes("created=")
+			)
+				return Buffer.from(
+					JSON.stringify([
+						{ workflow_runs: x.mirrors, total_count: x.mirrors.length },
+					]),
+				);
 			return Buffer.from(
 				JSON.stringify(x.actions.api(path, args.includes("--paginate"))),
 			);
 		};
-		return { paths, run, prior };
+		const includeChildren = () => {
+			state.additional = new Map();
+			for (const [path, value] of x.replies) {
+				if (
+					/^actions\/(?:runs\/(?:71|81)\b|workflows\/(?:prepare-preview-images|mirror-images)\.yml$)/.test(
+						path,
+					)
+				)
+					state.additional.set(
+						"repos/" + repo + "/" + path,
+						Array.isArray(value) ? value[0] : value,
+					);
+			}
+		};
+		return { paths, run, prior, includeChildren };
 	};
 }
 
@@ -3979,8 +4006,8 @@ function isolateCurrent(t) {
 		"data:text/javascript," +
 		encodeURIComponent(
 			`import { readP3InstalledApply as original } from ${JSON.stringify(url)};
-		export function readP3InstalledApply(){
-			const confirmed=original();
+		export function readP3InstalledApply(seen){
+			const confirmed=original(seen);
 			return confirmed && globalThis.testP3Decision ? Object.freeze({...confirmed,readCurrent:globalThis.testP3Decision}) : confirmed;
 		}`,
 		);
@@ -5030,4 +5057,273 @@ test("installer current decision: confirmed Apply, selection and the same live d
 				assert.equal(f.io.puts.length, 1);
 			},
 		);
+});
+
+async function recordInstallReadback(f, target = f.state.id) {
+	const existing = new Set(fs.readdirSync(f.dir));
+	const result = await f.reconcile(target);
+	assert.equal(result.id, f.state.id);
+	assert.equal(result.terminal, true);
+	assert.equal(result.original, "success");
+	assert.deepEqual(result.current, { attempt: 1, status: "success" });
+	assert.equal(result.cancellation, "not-requested");
+	assert.deepEqual(result.writerReported, {
+		revision: f.approval.previousApply.revision,
+		passed: true,
+		stage: "install",
+	});
+	const added = fs.readdirSync(f.dir).filter((name) => !existing.has(name));
+	assert.equal(added.length, 1);
+	assert(added[0].startsWith("readback." + f.state.id + "."));
+	return join(f.dir, added[0]);
+}
+
+test("installer readbacks: successful reconciliation can follow or precede the same confirmed Apply", async (t) => {
+	const f = await currentSource(t);
+	const first = await recordInstallReadback(f);
+	const bytes = readFileSync(first);
+	const original = readP3InstalledApply();
+	assert.equal(original.facts.run, f.state.id);
+	assert(!Object.hasOwn(original, "readCurrent"));
+	f.selected.includeChildren();
+	const second = await recordInstallReadback(f, "deploy");
+	const full = JSON.parse(readFileSync(second));
+	assert.equal(full.prepare.id, 71);
+	assert.equal(full.prepare.plan, "verified");
+	assert.equal(full.mirror.id, 81);
+	assert.equal(full.mirror.images.length, 10);
+	assert.notEqual(first, second);
+	original.checkAssignment();
+	assert.deepEqual(readP3InstalledApply().facts, original.facts);
+	assert.deepEqual(readFileSync(first), bytes);
+	const replacement = join(f.sources.home, "replaced-observation");
+	writeFileSync(replacement, bytes, { mode: 0o600 });
+	fs.renameSync(replacement, first);
+	assert.throws(
+		original.checkAssignment,
+		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+	);
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer readbacks: a later success cannot erase an unknown observation", async (t) => {
+	const f = await currentSource(t);
+	const holder = readP3InstalledApply();
+	f.state.onRead = (path) => {
+		if (path === f.prefix + "actions/runs/" + f.state.id)
+			throw Error("lost current status");
+	};
+	const unknown = await f.reconcile();
+	assert.equal(unknown.terminal, false);
+	assert.equal(unknown.current, "unknown");
+	delete f.state.onRead;
+	await recordInstallReadback(f);
+	assert.throws(
+		holder.checkAssignment,
+		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+	);
+	await assert.rejects(f.provision(), /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/);
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer readbacks: the second independent lookup admits additions, never a lost or replaced original", async (t) => {
+	isolateCurrent(t);
+	for (const change of ["append", "delete", "replace"]) {
+		await t.test(change, async (t) => {
+			const f = await currentSource(t);
+			const first = await recordInstallReadback(f);
+			f.facts.now++;
+			const next = await recordInstallReadback(f, "deploy");
+			const pending = join(f.sources.home, "later-observation");
+			fs.renameSync(next, pending);
+			let moved = false;
+			f.io.onRead = (command) => {
+				if (!command.startsWith("get secret p3-input-source ") || moved) return;
+				moved = true;
+				if (change === "delete") fs.unlinkSync(first);
+				else fs.renameSync(pending, change === "replace" ? first : next);
+			};
+			if (change === "append") {
+				assert.equal((await f.provision()).version, f.next.version);
+				assert.equal(f.io.puts.length, 1);
+				assert.equal(f.journal().length, 2);
+			} else {
+				await assert.rejects(
+					f.provision(),
+					/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+				);
+				assert.deepEqual(f.io.puts, []);
+				assert.deepEqual(f.journal(), []);
+			}
+			assert(moved);
+		});
+	}
+});
+
+test("installer readbacks: later reconciliation never supplies a missing configuration reply", async (t) => {
+	isolateCurrent(t);
+	for (const phase of ["confirmed", "lost", "interrupt"]) {
+		await t.test(phase, async (t) => {
+			const f = await currentSource(t);
+			const unconfirmed = /PREVIEW_ORDINARY_WRITE_UNCONFIRMED/;
+			let acknowledged;
+			if (phase === "confirmed") acknowledged = await f.provision();
+			else {
+				f.io[phase] = true;
+				await assert.rejects(f.provision(), unconfirmed);
+			}
+			fs.unlinkSync(f.file);
+			const before = f
+				.journal()
+				.map((name) => readFileSync(join(f.dir, "..", name)));
+			assert.equal(before.length, acknowledged ? 2 : 1);
+			assert.equal(
+				f.io.current.metadata.resourceVersion,
+				phase === "interrupt" ? "10" : "51",
+			);
+			const original = await recordInstallReadback(f);
+			const bytes = readFileSync(original);
+			if (acknowledged) assert.deepEqual(await f.provision(), acknowledged);
+			else await assert.rejects(f.provision(), unconfirmed);
+			assert.equal(f.io.puts.length, 1);
+			assert.deepEqual(
+				f.journal().map((name) => readFileSync(join(f.dir, "..", name))),
+				before,
+			);
+			assert.deepEqual(readFileSync(original), bytes);
+		});
+	}
+});
+
+test("installer readbacks: every local observation has to match the original successful receipt", async (t) => {
+	const f = await currentSource(t);
+	const first = await recordInstallReadback(f);
+	const second = await recordInstallReadback(f, "deploy");
+	const original = readFileSync(second);
+	const value = JSON.parse(original);
+	const invalid = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
+	assert(original.length > 512);
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	for (const [label, patch] of [
+		["wrong ticket", { ticket: "0".repeat(64) }],
+		["other run", { id: value.id + 1 }],
+		["other attempt", { attempt: 2 }],
+		["other current attempt", { current: { attempt: 2, status: "success" } }],
+		["current lookup lost", { current: "unknown" }],
+		["original lookup lost", { original: "unknown" }],
+		["not terminal", { terminal: false }],
+		["cancellation accepted", { cancellation: "accepted" }],
+		["before completion", { at: f.approval.previousApply.completedAt - 1 }],
+		["future observation", { at: f.facts.now + 1 }],
+		["unknown jobs", { jobs: "unknown" }],
+		[
+			"wrong job",
+			{ jobs: value.jobs.map((job, i) => (i ? job : { ...job, job: 99 })) },
+		],
+		["missing Apply result", { writerReported: undefined }],
+		[
+			"wrong revision",
+			{ writerReported: { ...value.writerReported, revision: 10 } },
+		],
+		[
+			"failed writer",
+			{ writerReported: { ...value.writerReported, passed: false } },
+		],
+		["false effect", { authorization: "granted" }],
+		["broken child", { prepare: { id: value.id } }],
+		["unrecognised addition", { permission: true }],
+	]) {
+		await t.test(label, () => {
+			writeFileSync(second, JSON.stringify({ ...value, ...patch }));
+			assert.throws(readP3InstalledApply, invalid);
+		});
+	}
+	await t.test("truncated, duplicate keys, oversized or unprotected", () => {
+		for (const raw of [
+			original.subarray(0, -1),
+			'{"attempt":1,' + original.toString().slice(1),
+			Buffer.alloc(2 * 1024 * 1024 + 1),
+		]) {
+			writeFileSync(second, raw);
+			assert.throws(readP3InstalledApply, invalid);
+		}
+		writeFileSync(second, original);
+		fs.chmodSync(second, 0o644);
+		assert.throws(readP3InstalledApply, invalid);
+		fs.chmodSync(second, 0o600);
+	});
+	await t.test("wrong filename, additional link or symlink", () => {
+		for (const file of [
+			second.replace("readback." + value.id + ".", "readback.21."),
+			second + ".partial",
+		]) {
+			fs.renameSync(second, file);
+			assert.throws(readP3InstalledApply, invalid);
+			fs.renameSync(file, second);
+		}
+		const extra = join(f.sources.home, "alias");
+		fs.linkSync(second, extra);
+		assert.throws(readP3InstalledApply, invalid);
+		fs.unlinkSync(extra);
+		fs.renameSync(second, extra);
+		symlinkSync(extra, second);
+		assert.throws(readP3InstalledApply, invalid);
+		fs.unlinkSync(second);
+		fs.renameSync(extra, second);
+	});
+	assert(existsSync(first));
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	for (const name of [
+		"deploy.run",
+		"response.deploy",
+		"submit.deploy",
+		"deploy.intent",
+	]) {
+		await t.test("no reconstruction of " + name, () => {
+			const file = join(f.dir, name);
+			const moved = join(f.sources.home, name);
+			fs.renameSync(file, moved);
+			assert.throws(readP3InstalledApply, invalid);
+			assert(!existsSync(file));
+			fs.renameSync(moved, file);
+		});
+	}
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer readbacks: a genuine later readback is never part of the initial ledger", async (t) => {
+	let observation;
+	await t.test("obtain the original reconcile output", async (t) => {
+		const f = await currentSource(t);
+		const file = await recordInstallReadback(f);
+		observation = {
+			name: file.slice(f.dir.length + 1),
+			bytes: readFileSync(file),
+		};
+	});
+	for (const action of ["reserve", "submit"]) {
+		await t.test(action, async (t) => {
+			const f = remainingInstall(t);
+			if (action === "submit") assert.equal(await f.reserve(), null);
+			const file = join(f.dir, observation.name);
+			writeFileSync(file, observation.bytes, { mode: 0o600 });
+			if (action === "reserve") denied(await f.reserve());
+			else await assert.rejects(f.submit());
+			assert.equal(f.state.posts.length, 0);
+			assert(
+				!existsSync(
+					join(f.dir, action === "reserve" ? "deploy.intent" : "submit.deploy"),
+				),
+			);
+			assert.deepEqual(readFileSync(file), observation.bytes);
+			f.untouched();
+		});
+	}
 });
