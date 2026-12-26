@@ -16,7 +16,7 @@ import { previewImagePullContext, readPreviewClaudePaseoCandidate, readPreviewPa
 import { previewChartDocuments, renderPreviewChart, verifyClaudePaseoRoleProjection, verifyPaseoStdioRoleProjection } from "./preview-chart.ts";
 import { captureClaudePaseoWithdrawal, readClaudePaseoWithdrawalHosts, readPendingClaudePaseoWithdrawal, readInstalledClaudePaseoScope, readClaudePaseoSignerExit, watchClaudePaseoSignerExit, withdrawalNamespaceUid, restoreClaudePaseoWithdrawalArchive, type ClaudePaseoWithdrawal } from "./preview-claude-paseo-withdrawal.ts";
 import { previewClusterInventory } from "./preview-cluster-objects.ts";
-import { deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
+import { checkArchiveProjection, deployedPreviewRevision, loadPreviewLane, verifyPreviewPreflight, type PreviewInstallationSlot } from "./preview-installation.ts";
 import type { PreviewMaterialProjection } from "./preview-material.ts";
 import { p3Application } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
@@ -29,7 +29,7 @@ import { verifyPreviewPullImages } from "./preview-registry-pull.ts";
 import type { PreviewRecoveryTarget } from "./preview-recovery-input.ts";
 import { previewSingleAgentRelease } from "./preview-single-agent.ts";
 import { previewSlot } from "./preview-slot.ts";
-import { paseoStdioBindingFile, previewClaudePaseoBindingFromArchive, previewPaseoStdioBindingFromArchive } from "./preflight-results.ts";
+import { paseoStdioBindingFile, previewClaudePaseoBindingFromArchive, previewPaseoStdioBindingFromArchive, unpack } from "./preflight-results.ts";
 import { hostedWriter, initialSlotWriter, updateSlot } from "./preview-slot-writer.ts";
 import { measurePreviewTemplatePreflight, type pinOrdinaryPreflight } from "./preview-template-preflight.ts";
 import { verifyLivePreviewClaudePaseo, verifyLivePreviewPaseoStdio, verifyPreviewClaudePaseoTarget, verifyPreviewPaseoStdioTarget, verifyPreviewWorkers } from "./preview-verify.ts";
@@ -103,6 +103,38 @@ function adoptionAssemblySha256(valuesArgs: readonly string[]) {
 		return [previewCandidateSha256(JSON.stringify(values))];
 	});
 	return previewCandidateSha256(JSON.stringify(recipe));
+}
+
+// Measurement has checked these originals against the installed revision.
+// Rendering and fencing the write may use up the remaining reuse time.
+function pinNamedP3Preflight(file: string, installed: string, validUntil: number) {
+	const mismatch = "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH";
+	const bytes = privateBytesSync(file);
+	const encoded = bytes.toString("utf8");
+	const [prior, ...older] = unpack(installed);
+	const [measured, ...extra] = unpack(encoded);
+	assert(prior && measured && !older.length && !extra.length && !prior.codexOnly && !measured.codexOnly &&
+		prior.source === p3Application && measured.source === prior.source && measured.capacity === prior.capacity &&
+		Object.entries(prior.files).every(([name, value]) => measured.files[name] === value), mismatch);
+	const originals = ["codex", "claude", "pi", "opencode"].map(id => {
+		const raw = prior.files["evidence/template-validation/" + id + "/candidate.json"]!;
+		const candidate = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+		assert(candidate?.templateId === id && candidate.sourceCommit === p3Application &&
+			Number.isSafeInteger(candidate.validatedAt) && Number.isSafeInteger(candidate.validUntil), mismatch);
+		return candidate;
+	});
+	const start = Math.max(...originals.map(item => item.validatedAt));
+	const deadline = Math.min(validUntil, ...originals.map(item =>
+		Math.min(item.validUntil, item.validatedAt + 3_600_000) - 300_000));
+	return {
+		encoded,
+		check(configuration: Parameters<typeof checkArchiveProjection>[1]) {
+			assert(privateBytesSync(file).equals(bytes), mismatch);
+			checkArchiveProjection(measured, configuration);
+			const now = Date.now();
+			assert(now >= start && now < deadline, "VALIDATION_EXPIRED_OR_CLOCK_INVALID");
+		},
+	};
 }
 
 export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256, initialWindow, ordinary }: Input, io = services) {
@@ -655,12 +687,17 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			installedWithdrawalArchive, paseoStdioWriter,
 		});
 	}
+	// Only a new named adoption consumes the four ordinary results. An
+	// installed adoption was reconciled above. Withdrawal has its own basis.
+	const named = selected === "p3" && target.source.sha === p3Application && stdioSelection
+		? pinNamedP3Preflight(archive, current.deploymentPreflightResults, Math.min(stdioSelection.scope.validUntil,
+			staged.values.claudePaseoCandidate?.validUntil ?? stdioSelection.scope.validUntil)) : undefined;
 	if (staged.values.claudePaseoCandidate) {
-		candidateBinding = previewClaudePaseoBindingFromArchive(readFileSync(archive, "utf8"));
+		candidateBinding = previewClaudePaseoBindingFromArchive(named?.encoded ?? readFileSync(archive, "utf8"));
 		assert(candidateBinding, candidateError);
 	}
 	if (stdioSelection) {
-		paseoStdioBinding = previewPaseoStdioBindingFromArchive(readFileSync(archive, "utf8"));
+		paseoStdioBinding = previewPaseoStdioBindingFromArchive(named?.encoded ?? readFileSync(archive, "utf8"));
 		assert(paseoStdioBinding, candidateError);
 	}
 	const activeBinding = paseoStdioBinding ?? candidateBinding;
@@ -669,16 +706,17 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	report("deploy render");
 	const final = await render(false);
 	// Helm consumes the archive and the generated mounts as separate files.
-	const checkOrdinaryFiles = () => {
-		if (!ordinary) return;
+	const checkPreflightFiles = () => {
+		if (!ordinary && !named) return;
 		const generated = final.valuesArgs.filter((file, i, args) => args[i - 1] === "-f" && basename(file) === "values.json");
 		assert(generated.length === 1, invalid);
 		let values;
 		try { values = JSON.parse(privateBytesSync(generated[0]!).toString("utf8")); }
 		catch { throw new Error(invalid); }
-		assert(values?.postgres?.bootstrapInstallationId === ordinary.installationId &&
+		assert(values?.postgres?.bootstrapInstallationId === (ordinary?.installationId ?? stdioSelection?.target.installationId) &&
 			isDeepStrictEqual(values.deploymentRelease, target), invalid);
-		ordinary.beforeHelm(archive, values.configuration);
+		ordinary?.beforeHelm(archive, values.configuration);
+		named?.check(values.configuration);
 	};
 	const manifestSha256 = createHash("sha256").update(final.manifest).digest("hex");
 	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
@@ -710,8 +748,8 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			plan: hostedWriter(mutationEnv), slot: selected, namespaceUid,
 			installationId: candidate.target.installationId, scopeSha256: scope.sha256,
 			validUntil: scope.validUntil, source: candidate.scope.source,
-			bindingSha256: previewCandidateSha256(bytes), archiveSha256: previewCandidateSha256(readFileSync(archive)),
-			installation: { archive: readFileSync(archive, "utf8"), assemblySha256: adoptionAssemblySha256(final.valuesArgs),
+			bindingSha256: previewCandidateSha256(bytes), archiveSha256: previewCandidateSha256(named?.encoded ?? readFileSync(archive)),
+			installation: { archive: named?.encoded ?? readFileSync(archive, "utf8"), assemblySha256: adoptionAssemblySha256(final.valuesArgs),
 				priorRevision: deployedPreviewRevision(slot), writer: hostedWriter(mutationEnv) },
 		};
 		if (interruptedInstall && !stdioSelection) {
@@ -726,6 +764,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		assert(pendingAdoption && candidatePlan && !plan.length && !previousScope && !firstInstall, candidateError);
 		const priorStdio = previewPaseoStdioBindingFromArchive(interruptedInstall.archive);
 		await freshScope(pendingAdoption.plan, target, priorStdio);
+		checkPreflightFiles();
 		version = updateSlot("adoption-resume", namespace, release, {
 			...mutationEnv, AGENT_INFRA_PREVIEW_CANDIDATE_PLAN: JSON.stringify(pendingAdoption.plan),
 			AGENT_INFRA_PREVIEW_ADOPTION_MARKER_UID: pendingAdoption.markerUid,
@@ -737,7 +776,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		assertMaterialsCurrent?.();
 		checkState();
 		ordinary?.checkDeployment();
-		checkOrdinaryFiles();
+		checkPreflightFiles();
 		if (withdrawing) assert(verifiedWithdrawal?.revision === deployedPreviewRevision(slot), withdrawalError);
 		beforeWrite();
 		version = updateSlot("changing", namespace, release, withdrawalAdoption ? {
@@ -776,6 +815,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 				![current, final.values.values].some(value => ["standard-template-target.json", "standard-template-release.json"]
 					.some(key => Object.hasOwn(value?.configuration?.api ?? {}, key))), withdrawalError);
 			beforeWrite();
+			if (named) checkPreflightFiles();
 			const fenced = updateSlot("helm-start", namespace, release, {
 				...mutationEnv, AGENT_INFRA_PREVIEW_FIRST_INSTALL: String(firstInstall), AGENT_INFRA_PREVIEW_OBJECTS: inventory,
 				...(withdrawal ? { AGENT_INFRA_PREVIEW_WITHDRAWAL: JSON.stringify(withdrawal) } : {}),
@@ -810,7 +850,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		if (withdrawal) watchExit = watchClaudePaseoSignerExit(withdrawal, slot.kubeconfig, env);
 		try {
 			beforeWrite();
-			checkOrdinaryFiles();
+			checkPreflightFiles();
 			helm([...targetArgs, "--set-file", "deploymentPreflightResults=" + archive, "--timeout", "45m"]);
 		} finally {
 			if (withdrawal && watchExit) {
