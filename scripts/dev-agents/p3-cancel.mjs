@@ -448,10 +448,12 @@ export async function reconcileP3(get, live, owner) {
 	} catch {
 		return report;
 	}
+	let originalCreatedAt;
 	try {
 		const original = get(`${path}/attempts/1`);
 		assert(original.run_attempt === 1);
 		report.original = parent(original, workflow, owner);
+		originalCreatedAt = original.created_at;
 		const jobs = jobsFor(get, original);
 		report.jobs = prefix(jobs);
 		Object.assign(report, effect(live, jobs, owner));
@@ -464,6 +466,7 @@ export async function reconcileP3(get, live, owner) {
 		report.current = { attempt: current.run_attempt, status };
 		report.terminal =
 			current.run_attempt === 1 &&
+			current.created_at === originalCreatedAt &&
 			current.status === "completed" &&
 			status === report.original;
 	} catch {
