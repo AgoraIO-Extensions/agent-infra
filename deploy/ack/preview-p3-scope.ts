@@ -9,7 +9,17 @@ import { isAsyncFunction } from "node:util/types";
 import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
+const api = `https://api.github.com/repos/${repository}`;
 const path = ".github/p3-remaining-6045.json";
+const postInstallPath = ".github/p3-post-install-6045-ordinary.json";
+const pairPaths = {
+	codex: ".github/p3-post-install-6045-pair-codex.json",
+	claude: ".github/p3-post-install-6045-pair-claude.json",
+	pi: ".github/p3-post-install-6045-pair-pi.json",
+	opencode: ".github/p3-post-install-6045-pair-opencode.json",
+} as const;
+type PairProvider = keyof typeof pairPaths;
+type PostInstallPath = typeof postInstallPath | (typeof pairPaths)[PairProvider];
 const originalPath = ".github/p3-release-6045.json";
 const originalMerge = "152ccd2b6226143d5b08edeb0ea856c6e2fa439f";
 export const p3ScopeError = "PREVIEW_P3_SCOPE_UNVERIFIED";
@@ -51,7 +61,7 @@ export const probeGitEnvironment = Object.freeze({
 	GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
 });
 
-function localAddition(executorSha: string, bytes: Buffer, end: number, executor: boolean) {
+function localRoot(executorSha: string, end: number, executor: boolean) {
 	const root = join(import.meta.dirname, "../..");
 	const git = (...args: string[]) => {
 		const timeout = Math.floor(end - performance.now());
@@ -61,15 +71,28 @@ function localAddition(executorSha: string, bytes: Buffer, end: number, executor
 		});
 	};
 	const text = (...args: string[]) => git(...args).toString();
-	assert(commit(executorSha) && text("rev-parse", "--show-toplevel", "--is-shallow-repository", "HEAD") ===
+	const checkHead = () => assert(commit(executorSha) && text("rev-parse", "--show-toplevel", "--is-shallow-repository", "HEAD") ===
 		`${root}\nfalse\n${executorSha}\n`);
+	checkHead();
 	const common = text("rev-parse", "--path-format=absolute", "--git-common-dir").trimEnd();
 	assert(isAbsolute(common));
 	// The hydrated executor must own its objects even after the supplier exits.
 	if (executor) assert(!lstatSync(join(common, "objects/info/alternates"), { throwIfNoEntry: false }));
 	assert(!lstatSync(join(common, "info/grafts"), { throwIfNoEntry: false }) &&
 		!text("for-each-ref", "--count=1", "refs/replace/") && !text("status", "--porcelain", "--untracked-files=all"));
-	const parent = text("rev-parse", executorSha + "^@").trim();
+	// Two hits disprove uniqueness. With one hit, traverse to the roots,
+	// including merged side histories, on both sides of the squash.
+	const history = (head: string, file: string) => {
+		const changes = text("rev-list", "--full-history", "--max-count=2", head, "--", file);
+		assert(/^[a-f0-9]{40}\n$/u.test(changes));
+		return changes.slice(0, -1);
+	};
+	return { git, text, history, checkHead };
+}
+
+function localAddition({ git, text, history }: ReturnType<typeof localRoot>, merge: string, bytes: Buffer,
+	file: typeof path | PostInstallPath = path) {
+	const parent = text("rev-parse", merge + "^@").trim();
 	assert(commit(parent) && text("cat-file", "-t", parent) === "commit\n");
 	const original = text("ls-tree", "-z", originalMerge, "--", originalPath);
 	assert(original.startsWith("100644 blob ") && original === text("ls-tree", "-z", parent, "--", originalPath) &&
@@ -77,22 +100,19 @@ function localAddition(executorSha: string, bytes: Buffer, end: number, executor
 	const blob = gitBlob(bytes);
 	const singleAddition = (head: string) => {
 		assert(text("cat-file", "-t", head) === "commit\n");
-		// Two hits disprove uniqueness. With one hit, traverse to the roots,
-		// including merged side histories, on both sides of the squash.
-		const history = (file: string) => text("rev-list", "--full-history", "--max-count=2", head, "--", file);
-		assert(history(path) === head + "\n" && history(originalPath) === originalMerge + "\n");
+		assert(history(head, file) === head && history(head, originalPath) === originalMerge);
 		assert(text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
 			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--") ===
-			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${path}\0`);
+			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${file}\0`);
 	};
-	singleAddition(executorSha);
+	singleAddition(merge);
 	assert(git("cat-file", "blob", blob).equals(bytes));
 	// The live PR supplies both anchors. A squash checkout need not contain
 	// the reviewed head. Its absence must stop this command, never fetch it.
 	return (base: unknown, head: string) => {
 		assert(base === parent);
 		singleAddition(head);
-		assert(text("merge-base", "--all", head, executorSha) === parent + "\n");
+		assert(text("merge-base", "--all", head, merge) === parent + "\n");
 		return { blob, bytes };
 	};
 }
@@ -114,15 +134,7 @@ function publicFiles(get: Get, number: number, reviewedHead: string, executorSha
 	return { blob, bytes };
 }
 
-// A later edit, deletion or re-addition cannot start another window. Only
-// this addition's own merge may execute it, so no record predicts its SHA.
-function reviewedAddition(get: Get, executorSha: string, verifyLocal?: VerifyLocal) {
-	assert(commit(executorSha));
-	const merge = executorSha;
-	if (!verifyLocal) {
-		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
-		assert(history(path) === merge && history(originalPath) === originalMerge);
-	}
+function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 	const pr = only(get(`commits/${merge}/pulls?per_page=2`));
 	const reviewedHead: string = pr.head.sha;
 	assert(positive(pr.number) && pr.state === "closed" && pr.merge_commit_sha === merge &&
@@ -138,6 +150,19 @@ function reviewedAddition(get: Get, executorSha: string, verifyLocal?: VerifyLoc
 	assert(checks.total_count === 1 && positive(gate.id) && gate.head_sha === reviewedHead && gate.name === "PR Gate" &&
 		gate.app.id === 15368 && gate.status === "completed" && gate.conclusion === "success" &&
 		completedAt <= mergedAt);
+	return { pr, reviewedHead, mergedAt, local, gate, completedAt };
+}
+
+// A later edit, deletion or re-addition cannot start another window. Only
+// this addition's own merge may execute it, so no record predicts its SHA.
+function reviewedAddition(get: Get, executorSha: string, verifyLocal?: VerifyLocal) {
+	assert(commit(executorSha));
+	const merge = executorSha;
+	if (!verifyLocal) {
+		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
+		assert(history(path) === merge && history(originalPath) === originalMerge);
+	}
+	const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
 	const { blob, bytes } = local ?? publicFiles(get, pr.number, reviewedHead, executorSha);
 	// Public provenance only. Each executor instance must verify its own
 	// original before comparing this identifier across the existing handoff.
@@ -219,7 +244,7 @@ function archiveAddition(executorSha: string, action: "precheck" | "publish" | "
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(supplyApplyHistory(executorSha, head, pr, end) === undefined && performance.now() < end);
 		checkSchedule(terms, beforeFinal, Date.now());
-		return localAddition(executorSha, bytes, end, true)(base, head);
+		return localAddition(localRoot(executorSha, end, true), executorSha, bytes)(base, head);
 	};
 }
 
@@ -257,6 +282,116 @@ function requiredReads(action: P3Action, progress?: P3ApplyProgress) {
 	return (applyChecks.length - at) * liveReads;
 }
 
+function publicReader(end: number, required?: number) {
+	const footer = required !== undefined
+		? "\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}"
+		: "\n%{http_code}";
+	let remaining = -1;
+	let reads = 0;
+	const get: Get = route => {
+		const timeout = Math.min(5000, Math.floor(end - performance.now()));
+		assert(timeout > 0);
+		const output = execFileSync("/usr/bin/curl", ["-q", "--fail", "--silent", "--proto", "=https", "--tlsv1.2",
+			"--write-out", footer, `${api}/${route}`], {
+			env: {}, timeout, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 512 * 1024,
+		});
+		const at = output.lastIndexOf("\n");
+		assert(at > 0 && performance.now() < end);
+		const status = output.slice(at + 1);
+		if (required !== undefined) {
+			// Only the current response can lower the remaining allowance.
+			// No quota request, 304 credit, reset wait or cross-command cache.
+			const budget = /^200 core 60 (0|[1-9]\d?)$/u.exec(status);
+			assert(budget && Number(budget[1]) < 60);
+			const available = Number(budget[1]);
+			remaining = reads === 0 ? available : Math.min(remaining - 1, available);
+			reads++;
+			// The response already accounts for this GET. Include the rest
+			// of this round and every mandatory round still in this job.
+			assert(remaining >= required - reads);
+		} else assert(status === "200");
+		return JSON.parse(output.slice(0, at));
+	};
+	function checkMain(executorSha: string) {
+		const branch = get("branches/main");
+		assert(branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
+		assert(required === undefined || (reads === liveReads && performance.now() < end));
+		return remaining;
+	}
+	return { get, checkMain };
+}
+
+// Require a full installer checkout. Never use a downloaded file or the
+// install archive's history supplier as a fallback.
+function postInstallAddition(executorSha: string, end: number, provider?: PairProvider) {
+	const file = provider === undefined ? postInstallPath : pairPaths[provider];
+	const root = localRoot(executorSha, end, true);
+	const { git, text, history } = root;
+	assert(text("cat-file", "-t", executorSha) === "commit\n");
+	const merge = history(executorSha, file);
+	const install = history(executorSha, path);
+	assert(history(executorSha, originalPath) === originalMerge && history(install, originalPath) === originalMerge &&
+		history(merge, path) === install);
+	const installed = text("ls-tree", "-z", install, "--", path);
+	assert(installed.startsWith("100644 blob ") && text("cat-file", "-t", install + ":" + path) === "blob\n" &&
+		installed === text("ls-tree", "-z", executorSha, "--", path));
+	const bytes = git("cat-file", "blob", executorSha + ":" + file);
+	const record = JSON.parse(bytes.toString("utf8"));
+	if (provider === undefined) assert(record.purpose === "6045-p3-post-install-ordinary");
+	else assert(record.purpose === "6045-p3-post-install-pair" && record.provider === provider);
+	assert(bytes.equals(Buffer.from(JSON.stringify(record, null, 2) + "\n")));
+	const verify = localAddition(root, merge, bytes, file);
+	const verifyLocal = (base: unknown, head: string) => {
+		const addition = verify(base, head);
+		assert(history(head, path) === install &&
+			text("ls-tree", "-z", executorSha, "--", file) ===
+			`100644 blob ${addition.blob}\t${file}\0`);
+		return addition;
+	};
+	return { file, merge, verifyLocal, checkHead: root.checkHead };
+}
+
+// Provenance only. A later protected main can carry the same reviewed record,
+// but cannot restart it. No entry in the install window's authority map.
+function readPostInstallOrigin(executorSha: string, provider?: PairProvider) {
+	try {
+		const end = performance.now() + 20_000;
+		const { file, merge, verifyLocal, checkHead } = postInstallAddition(executorSha, end, provider);
+		const { get, checkMain } = publicReader(end, liveReads);
+		const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
+		const base: string = pr.base.sha;
+		const number: number = pr.number;
+		const gateId: number = gate.id;
+		// The squash identifies the merged PR and its reviewed head. A Gate
+		// can list no PRs after merge. Any listed link must agree with both.
+		const links = gate.pull_requests;
+		assert(local && mergedAt <= Date.now() && Array.isArray(links));
+		if (links.length) {
+			const link = only(links);
+			assert(link.number === number && link.url === `${api}/pulls/${number}` &&
+				link.head.sha === reviewedHead && link.base.ref === "main" && link.base.sha === base);
+		}
+		const { blob, bytes } = local;
+		const reviewId = digest([repository, file, String(number), base, reviewedHead,
+			String(gateId), String(completedAt), merge, String(mergedAt), blob]);
+		checkHead();
+		checkMain(executorSha);
+		return Object.freeze({ executorSha, base, reviewedHead, merge, pr: number, mergedAt, gateId, completedAt,
+			blob, get bytes() { return Buffer.from(bytes); }, reviewId });
+	} catch { throw new Error(invalid); }
+}
+
+export function readP3PostInstallOrigin(executorSha: string) {
+	return readPostInstallOrigin(executorSha);
+}
+
+// Both adoption and withdrawal refer to the same addition. The caller must
+// select the provider from the verified predecessor, never from the record.
+export function readP3PairOrigin(executorSha: string, provider: PairProvider) {
+	if (typeof provider !== "string" || !Object.hasOwn(pairPaths, provider)) throw new Error(invalid);
+	return readPostInstallOrigin(executorSha, provider);
+}
+
 // Protected jobs have the verified executor tree but not necessarily Git
 // history. No caller-selected origin, credential, redirect or retry.
 export function currentP3Scope(executorSha: string, action: P3Action, progress?: P3ApplyProgress) {
@@ -270,42 +405,13 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 		const executor = action === "pending" || action === "model" || action === "final";
 		const verifyLocal = action === "apply" || action === "precheck" || action === "publish"
 			? archiveAddition(executorSha, action, tree, start, end) :
-			probe || executor ? localAddition(executorSha, tree, end, executor) : undefined;
-		const footer = verifyLocal
-			? "\n%{http_code} %header{x-ratelimit-resource} %header{x-ratelimit-limit} %header{x-ratelimit-remaining}"
-			: "\n%{http_code}";
-		let remaining = -1;
-		let reads = 0;
-		const get: Get = route => {
-			const timeout = Math.min(5000, Math.floor(end - performance.now()));
-			assert(timeout > 0);
-			const output = execFileSync("/usr/bin/curl", ["-q", "--fail", "--silent", "--proto", "=https", "--tlsv1.2",
-				"--write-out", footer, `https://api.github.com/repos/${repository}/${route}`], {
-				env: {}, timeout, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 512 * 1024,
-			});
-			const at = output.lastIndexOf("\n");
-			assert(at > 0 && performance.now() < end);
-			const status = output.slice(at + 1);
-			if (verifyLocal) {
-				// Only the current response can lower the remaining allowance.
-				// No quota request, 304 credit, reset wait or cross-command cache.
-				const budget = /^200 core 60 (0|[1-9]\d?)$/u.exec(status);
-				assert(budget && Number(budget[1]) < 60);
-				const available = Number(budget[1]);
-				remaining = reads === 0 ? available : Math.min(remaining - 1, available);
-				reads++;
-				// The response already accounts for this GET. Include the rest
-				// of this round and every mandatory round still in this job.
-				assert(remaining >= required - reads);
-			} else assert(status === "200");
-			return JSON.parse(output.slice(0, at));
-		};
+			probe || executor ? localAddition(localRoot(executorSha, end, executor), executorSha, tree) : undefined;
+		const { get, checkMain } = publicReader(end, verifyLocal ? required : undefined);
 		const { scope, beforeFinal } = readScope(get, executorSha, action, start, verifyLocal);
 		assert(gitBlob(tree) === scope.blob);
-		const branch = get("branches/main");
-		assert(branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
+		const remaining = checkMain(executorSha);
 		checkSchedule(scope, beforeFinal, Date.now());
-		assert(!verifyLocal || (reads === liveReads && performance.now() < end));
+		assert(!verifyLocal || performance.now() < end);
 		current.set(scope, { remaining: probe ? remaining : -1, beforeFinal });
 		return scope;
 	} catch { throw new Error(invalid); }

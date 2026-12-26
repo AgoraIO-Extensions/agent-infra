@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import Module, { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -28,13 +29,18 @@ import {
 	checkProbeBudget,
 	currentP3Scope,
 	p3NamespaceUidSha256,
+	readP3PairOrigin,
+	readP3PostInstallOrigin,
 	readReviewedP3Scope,
 	reviewedP3Window,
 } from "../deploy/ack/preview-p3-scope.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
 import { measureInitialPackage } from "./support/p3-initial-network.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
-import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
+import {
+	postInstallOriginFixture,
+	reviewedP3Fixture,
+} from "./support/p3-reviewed-scope.mjs";
 import {
 	fixtureClusterUid,
 	fixtureNamespaceUid,
@@ -43,6 +49,568 @@ import {
 
 const invalid = /PREVIEW_P3_SCOPE_UNVERIFIED/;
 const parent = "51381248650";
+
+const postInstallBytes = Buffer.from(
+	JSON.stringify(
+		{
+			purpose: "6045-p3-post-install-ordinary",
+			descriptor: { purpose: "synthetic change only" },
+		},
+		null,
+		2,
+	) + "\n",
+);
+
+// Extend the same isolated installation, leaving the ordinary review intact.
+// The two consumers must still resolve different files on the very same E.
+function addPair(
+	f,
+	provider,
+	record = { purpose: "6045-p3-post-install-pair", provider },
+) {
+	const base = f.run("rev-parse", "HEAD");
+	const path = `.github/p3-post-install-6045-pair-${provider}.json`;
+	const bytes = Buffer.isBuffer(record)
+		? record
+		: Buffer.from(`${JSON.stringify(record, null, 2)}\n`);
+	const file = join(f.history.source, path);
+	fs.writeFileSync(file, bytes);
+	const merge = f.commit(`pair ${provider}`);
+	const reviewedHead = f.run(
+		"commit-tree",
+		`${merge}^{tree}`,
+		"-p",
+		base,
+		"-m",
+		`review ${provider}`,
+	);
+	const pr = structuredClone(f.pr);
+	pr.number += f.responses.size;
+	pr.merge_commit_sha = merge;
+	pr.base.sha = base;
+	pr.head.sha = reviewedHead;
+	const gate = structuredClone(f.gate);
+	gate.id += f.responses.size;
+	gate.head_sha = reviewedHead;
+	const [link] = gate.pull_requests;
+	link.number = pr.number;
+	link.url = `https://api.github.com/repos/AgoraIO-Extensions/agent-infra/pulls/${pr.number}`;
+	link.head.sha = reviewedHead;
+	link.base.sha = base;
+	const routes = [
+		`commits/${merge}/pulls?per_page=2`,
+		`commits/${reviewedHead}/check-runs?check_name=PR%20Gate&filter=all&per_page=2`,
+		"branches/main",
+	];
+	f.responses.set(routes[0], [pr]);
+	f.responses.set(routes[1], { total_count: 1, check_runs: [gate] });
+	f.branch.commit.sha = merge;
+	return {
+		provider,
+		base,
+		reviewedHead,
+		merge,
+		pr,
+		gate,
+		routes,
+		bytes,
+		file,
+		path,
+	};
+}
+
+test("pair origin keeps one immutable record per provider across adoption and withdrawal", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const pairs = [];
+	for (const provider of ["codex", "claude", "pi", "opencode"]) {
+		const pair = addPair(f, provider);
+		const start = f.history.calls.length;
+		const original = readP3PairOrigin(pair.merge, provider);
+		assert.equal(f.history.calls.length - start, 32);
+		assert.deepEqual(f.reads.slice(-3), pair.routes);
+		assert(Object.isFrozen(original));
+		assert.throws(() => reviewedP3Window(original), invalid);
+		const blob = f.run("rev-parse", `${pair.merge}:${pair.path}`);
+		assert.deepEqual(original, {
+			executorSha: pair.merge,
+			base: pair.base,
+			reviewedHead: pair.reviewedHead,
+			merge: pair.merge,
+			pr: pair.pr.number,
+			mergedAt: f.mergedAt,
+			gateId: pair.gate.id,
+			completedAt: f.mergedAt - 1000,
+			blob,
+			bytes: pair.bytes,
+			reviewId: createHash("sha256")
+				.update(
+					JSON.stringify([
+						"AgoraIO-Extensions/agent-infra",
+						pair.path,
+						String(pair.pr.number),
+						pair.base,
+						pair.reviewedHead,
+						String(pair.gate.id),
+						String(f.mergedAt - 1000),
+						pair.merge,
+						String(f.mergedAt),
+						blob,
+					]),
+				)
+				.digest("hex"),
+		});
+		pairs.push({ pair, original });
+	}
+	fs.writeFileSync(f.other, "unrelated\n");
+	const next = f.commit("later");
+	f.branch.commit.sha = next;
+	for (const { pair, original } of pairs) {
+		original.bytes.fill(0);
+		const current = readP3PairOrigin(next, pair.provider);
+		assert.deepEqual(current, {
+			...original,
+			executorSha: next,
+			bytes: pair.bytes,
+		});
+		assert.deepEqual(f.reads.slice(-3), pair.routes);
+	}
+	const ordinary = readP3PostInstallOrigin(next);
+	assert.deepEqual(ordinary.bytes, postInstallBytes);
+	assert.equal(
+		new Set([
+			ordinary.reviewId,
+			...pairs.map(({ original }) => original.reviewId),
+		]).size,
+		5,
+	);
+	assert.equal(f.reads.length, 9 * 3);
+	assert(f.history.calls.every((call) => !call.supply));
+});
+
+test("pair origin rejects non-providers before Git, and never substitutes an ordinary or another pair file", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const pair = addPair(f, "codex");
+	for (const value of [
+		undefined,
+		null,
+		0,
+		"",
+		["codex"],
+		"Codex",
+		"codex ",
+		"withdraw-codex",
+		"ordinary",
+		"constructor",
+		"__proto__",
+		"../codex",
+		pair.path,
+	]) {
+		assert.throws(() => readP3PairOrigin(pair.merge, value), invalid);
+	}
+	assert.equal(f.history.calls.length, 0);
+	assert.throws(() => readP3PairOrigin(pair.merge, "claude"), invalid);
+	assert.throws(() => readP3PairOrigin(f.executorSha, "codex"), invalid);
+	assert.deepEqual(f.reads, []);
+});
+
+test("pair origin requires one top-level pair purpose and the exact provider in the original bytes", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const purpose = "6045-p3-post-install-pair";
+	addPair(f, "codex", postInstallBytes);
+	addPair(f, "claude", { purpose, provider: "codex" });
+	addPair(f, "pi", { purpose, descriptor: { provider: "pi" } });
+	const last = addPair(
+		f,
+		"opencode",
+		Buffer.from(
+			`{\n  "purpose": "${purpose}",\n  "provider": "pi",\n  "provider": "opencode"\n}\n`,
+		),
+	);
+	for (const provider of ["codex", "claude", "pi", "opencode"]) {
+		assert.throws(() => readP3PairOrigin(last.merge, provider), invalid);
+	}
+	assert.deepEqual(f.reads, []);
+});
+
+test("pair origin checks the merged PR when the Gate links are empty", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const p = addPair(f, "pi");
+	checkMergedGate(t, f, p.routes, () => readP3PairOrigin(p.merge, p.provider));
+});
+
+test("pair origin stops at the first missing or changed fact on each independent read", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const p = addPair(f, "claude");
+	const read = () => readP3PairOrigin(p.merge, p.provider);
+	const original = read();
+	const reject = (count) => {
+		const start = f.reads.length;
+		assert.throws(read, invalid);
+		assert.deepEqual(f.reads.slice(start), p.routes.slice(0, count));
+	};
+	const [link] = p.gate.pull_requests;
+	const checks = f.responses.get(p.routes[1]);
+	for (const [obj, field, value, count] of [
+		[p.pr.base, "sha", f.base, 1],
+		[p.pr.head, "sha", f.reviewedHead, 1],
+		[p.pr, "merge_commit_sha", f.merge, 1],
+		[p.gate, "pull_requests", undefined, 2],
+		[p.gate, "pull_requests", { length: 0 }, 2],
+		[p.gate, "pull_requests", [link, link], 2],
+		[link, "number", f.pr.number, 2],
+		[link.head, "sha", f.reviewedHead, 2],
+		[checks, "total_count", 2, 2],
+		[
+			p.gate,
+			"completed_at",
+			new Date(f.mergedAt + 1000).toISOString().replace(".000Z", "Z"),
+			2,
+		],
+		[f.branch, "protected", false, 3],
+		[f.branch.commit, "sha", f.merge, 3],
+	]) {
+		const previous = obj[field];
+		obj[field] = value;
+		reject(count);
+		obj[field] = previous;
+	}
+	for (const [i, route] of p.routes.entries()) {
+		const response = f.responses.get(route);
+		f.responses.delete(route);
+		reject(i + 1);
+		f.responses.set(route, response);
+	}
+	assert.deepEqual(read(), original);
+});
+
+test("pair origin rejects incomplete history and restored bytes instead of reusing an earlier review", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const p = addPair(f, "pi");
+	assert.deepEqual(readP3PairOrigin(p.merge, p.provider).bytes, p.bytes);
+	const head = join(
+		f.history.source,
+		".git/objects",
+		p.reviewedHead.slice(0, 2),
+		p.reviewedHead.slice(2),
+	);
+	fs.renameSync(head, `${head}.missing`);
+	assert.throws(() => readP3PairOrigin(p.merge, p.provider), invalid);
+	fs.renameSync(`${head}.missing`, head);
+	fs.unlinkSync(p.file);
+	f.commit("removed");
+	fs.writeFileSync(p.file, p.bytes);
+	const next = f.commit("restored");
+	f.branch.commit.sha = next;
+	assert.throws(() => readP3PairOrigin(next, p.provider), invalid);
+	assert.deepEqual(f.reads, [...p.routes, p.routes[0]]);
+});
+
+test("post-install origin follows the original squash across later main commits without renewing it", (t) => {
+	t.mock.timers.enable({
+		apis: ["Date"],
+		now: Date.parse("2026-12-26T23:59:59Z"),
+	});
+	const f = postInstallOriginFixture(t, postInstallBytes, { advance: false });
+	const first = readP3PostInstallOrigin(f.merge);
+	assert(Object.isFrozen(first));
+	assert.match(first.reviewId, /^[a-f0-9]{64}$/u);
+	assert.deepEqual(first, {
+		executorSha: f.merge,
+		base: f.base,
+		reviewedHead: f.reviewedHead,
+		merge: f.merge,
+		pr: f.pr.number,
+		mergedAt: f.mergedAt,
+		gateId: f.gate.id,
+		completedAt: f.mergedAt - 1000,
+		blob: f.blob,
+		bytes: postInstallBytes,
+		reviewId: first.reviewId,
+	});
+	assert.throws(() => reviewedP3Window(first), invalid);
+	assert.deepEqual(f.reads, [...f.responses.keys()]);
+	const before = f.history.calls.length;
+	first.bytes.fill(0);
+	assert.deepEqual(first.bytes, postInstallBytes);
+	t.mock.timers.tick(3000);
+	fs.writeFileSync(f.other, "unrelated\n");
+	const next = f.commit("later");
+	f.branch.commit.sha = next;
+	assert.throws(() => readP3PostInstallOrigin(f.merge), invalid);
+	assert.equal(f.reads.length, 3);
+	const second = readP3PostInstallOrigin(next);
+	assert.deepEqual(second, {
+		...first,
+		executorSha: next,
+		bytes: postInstallBytes,
+	});
+	assert.deepEqual(f.reads.slice(3), [...f.responses.keys()]);
+	assert.equal(
+		f.history.calls.filter((call) => call.args.includes("merge-base")).length,
+		2,
+	);
+	t.diagnostic(
+		`squash checkout verified with ${before} local Git calls and 3 intercepted reads`,
+	);
+	assert(f.history.calls.every((call) => !call.supply));
+});
+
+test("post-install origin rejects a checkout that moved during the Gate read", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	Object.defineProperty(f.gate, "conclusion", {
+		get() {
+			f.run("update-ref", "HEAD", f.merge);
+			return "success";
+		},
+	});
+	assert.throws(() => readP3PostInstallOrigin(f.executorSha), invalid);
+	assert.deepEqual(f.reads, [...f.responses.keys()].slice(0, 2));
+});
+
+test("post-install origin accepts a Gate at merge and stops one read short on recheck", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes, { balance: 5 });
+	f.gate.completed_at = f.pr.merged_at;
+	assert.equal(readP3PostInstallOrigin(f.executorSha).completedAt, f.mergedAt);
+	assert.throws(() => readP3PostInstallOrigin(f.executorSha), invalid);
+	const routes = [...f.responses.keys()];
+	assert.deepEqual(f.reads, [...routes, routes[0]]);
+});
+
+function checkMergedGate(t, f, routes, read) {
+	const prs = f.responses.get(routes[0]);
+	const checks = f.responses.get(routes[1]);
+	const [gate] = checks.check_runs;
+	const links = gate.pull_requests;
+	gate.pull_requests = [];
+	let origin;
+	try {
+		origin = read();
+	} finally {
+		t.diagnostic(
+			`merged PR with empty Gate links used ${f.reads.length} public reads`,
+		);
+	}
+	assert.deepEqual(f.reads, routes);
+	for (const [obj, key, value, count] of [
+		[prs[0], "state", "open", 1],
+		[prs[0].base, "sha", gate.head_sha, 1],
+		[checks, "check_runs", [gate, gate], 2],
+		[gate, "head_sha", prs[0].merge_commit_sha, 2],
+		[gate.app, "id", 1, 2],
+		[gate, "conclusion", "failure", 2],
+		[
+			gate,
+			"completed_at",
+			new Date(f.mergedAt + 1000).toISOString().replace(".000Z", "Z"),
+			2,
+		],
+		[f.branch, "protected", false, 3],
+	]) {
+		const original = obj[key];
+		obj[key] = value;
+		const start = f.reads.length;
+		assert.throws(read, invalid);
+		assert.deepEqual(f.reads.slice(start), routes.slice(0, count));
+		obj[key] = original;
+	}
+	gate.pull_requests = links;
+	const start = f.reads.length;
+	assert.deepEqual(read(), origin);
+	assert.deepEqual(f.reads.slice(start), routes);
+}
+
+test("post-install origin checks the merged PR when the Gate links are empty", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	checkMergedGate(t, f, [...f.responses.keys()], () =>
+		readP3PostInstallOrigin(f.executorSha),
+	);
+});
+
+test("post-install origin requires a fresh, unique PR and its own completed gate before the final main read", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const routes = [...f.responses.keys()];
+	const original = structuredClone(f.responses);
+	const read = () => readP3PostInstallOrigin(f.executorSha);
+	const first = read();
+	for (const [count, change] of [
+		[1, ({ prs }) => prs.push(prs[0])],
+		[1, ({ pr }) => (pr.base.sha = f.reviewedHead)],
+		[1, ({ pr }) => (pr.base.repo.full_name = "fork/repo")],
+		[1, ({ pr }) => (pr.head.repo.full_name = "fork/repo")],
+		[1, ({ pr }) => (pr.head.sha = f.merge)],
+		[1, ({ pr }) => (pr.merge_commit_sha = f.executorSha)],
+		[1, ({ pr }) => delete pr.merged_at],
+		[2, ({ checks }) => (checks.total_count = 2)],
+		[2, ({ gate }) => (gate.head_sha = f.executorSha)],
+		[2, ({ gate }) => (gate.app.id = 1)],
+		[2, ({ gate }) => (gate.conclusion = "cancelled")],
+		[
+			2,
+			({ gate }) =>
+				(gate.completed_at = new Date(f.mergedAt + 1000)
+					.toISOString()
+					.replace(".000Z", "Z")),
+		],
+		[2, ({ gate }) => delete gate.pull_requests],
+		[2, ({ gate }) => (gate.pull_requests = null)],
+		[2, ({ gate, link }) => gate.pull_requests.push(link)],
+		[2, ({ link }) => link.number++],
+		[
+			2,
+			({ link }) =>
+				(link.url = "https://api.github.com/repos/fork/repo/pulls/89"),
+		],
+		[2, ({ link }) => (link.head.sha = f.merge)],
+		[2, ({ link }) => (link.base.sha = f.merge)],
+		[3, ({ branch }) => (branch.protected = false)],
+		[3, ({ branch }) => (branch.commit.sha = f.merge)],
+		...[1, 2, 3].map((n) => [n, () => f.responses.delete(routes[n - 1])]),
+	]) {
+		const start = f.reads.length;
+		const [prs, checks, branch] = [...f.responses.values()];
+		const gate = checks.check_runs[0];
+		change({
+			prs,
+			pr: prs[0],
+			checks,
+			gate,
+			link: gate.pull_requests[0],
+			branch,
+		});
+		assert.throws(read, invalid);
+		assert.deepEqual(f.reads.slice(start), routes.slice(0, count));
+		f.responses.clear();
+		for (const [key, value] of structuredClone(original))
+			f.responses.set(key, value);
+	}
+	f.responses.get(routes[1]).check_runs[0].id++;
+	assert.notEqual(read().reviewId, first.reviewId);
+});
+
+for (const [name, mutate] of [
+	["the ordinary file", (f) => f.file],
+	[
+		"the install record",
+		(f) => join(f.history.source, ".github/p3-remaining-6045.json"),
+	],
+	[
+		"the old anchor",
+		(f) => join(f.history.source, ".github/p3-release-6045.json"),
+	],
+]) {
+	test("post-install origin refuses removal and recreation of " + name, (t) => {
+		const f = postInstallOriginFixture(t, postInstallBytes);
+		const file = mutate(f);
+		const bytes = fs.readFileSync(file);
+		fs.unlinkSync(file);
+		f.commit("removed");
+		fs.writeFileSync(file, bytes);
+		const next = f.commit("restored");
+		f.branch.commit.sha = next;
+		assert.throws(() => readP3PostInstallOrigin(next), invalid);
+		assert.deepEqual(f.reads, []);
+	});
+}
+
+test("post-install origin rejects an untrusted root, missing ancestors or an unavailable reviewed head without fetching", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const read = () => readP3PostInstallOrigin(f.executorSha);
+	const git = join(f.history.source, ".git");
+	const local = (path, value) => {
+		fs.writeFileSync(path, value);
+		assert.throws(read, invalid);
+		fs.unlinkSync(path);
+	};
+	local(join(f.history.source, "untracked"), "untracked");
+	local(join(git, "shallow"), f.base + "\n");
+	local(join(git, "objects/info/alternates"), f.history.bootstrap + "\n");
+	f.run("update-ref", "refs/replace/" + f.merge, f.reviewedHead);
+	assert.throws(read, invalid);
+	f.run("update-ref", "-d", "refs/replace/" + f.merge);
+	for (const id of [f.history.ids.app, f.base, f.blob, f.reviewedHead]) {
+		const file = join(git, "objects", id.slice(0, 2), id.slice(2));
+		fs.renameSync(file, file + ".missing");
+		assert.throws(read, invalid);
+		fs.renameSync(file + ".missing", file);
+	}
+	assert.deepEqual(f.reads, [[...f.responses.keys()][0]]);
+});
+
+test("post-install origin refuses an extra merged file, multiple parents or an executable addition before any GET", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const reject = (...parents) => {
+		const next = f.run(
+			"commit-tree",
+			f.run("write-tree"),
+			...parents,
+			"-m",
+			"other squash",
+		);
+		f.run("update-ref", "HEAD", next);
+		assert.throws(() => readP3PostInstallOrigin(next), invalid);
+		assert.deepEqual(f.reads, []);
+	};
+	reject("-p", f.base);
+	fs.writeFileSync(f.other, "base\n");
+	f.run("add", "-A");
+	reject("-p", f.base, "-p", f.base + "^");
+	fs.chmodSync(f.file, 0o755);
+	f.run(
+		"update-index",
+		"--chmod=+x",
+		".github/p3-post-install-6045-ordinary.json",
+	);
+	reject("-p", f.base);
+});
+
+test("post-install origin compares the actual reviewed tree, its full history and the unique common parent", (t) => {
+	const f = postInstallOriginFixture(t, postInstallBytes);
+	const treeCommit = (tree, parent) =>
+		f.run("commit-tree", tree + "^{tree}", "-p", parent, "-m", "fixture");
+	const otherBase = treeCommit(f.base, f.base + "^");
+	const restored = treeCommit(f.base, f.reviewedHead);
+	fs.writeFileSync(f.file, "different\n");
+	f.run("add", "-A");
+	const replaced = treeCommit(f.run("write-tree"), f.base);
+	fs.writeFileSync(f.file, postInstallBytes);
+	f.run("add", "-A");
+	for (const head of [
+		replaced,
+		treeCommit(f.executorSha, f.base),
+		treeCommit(f.merge, otherBase),
+		treeCommit(f.merge, restored),
+	]) {
+		f.pr.head.sha = head;
+		assert.throws(() => readP3PostInstallOrigin(f.executorSha), invalid);
+	}
+	assert.deepEqual(f.reads, Array(4).fill([...f.responses.keys()][0]));
+});
+
+for (const [name, bytes] of [
+	["the first install purpose", reviewedP3Fixture().bytes],
+	[
+		"a nested purpose",
+		Buffer.from(
+			JSON.stringify({ descriptor: JSON.parse(postInstallBytes) }, null, 2) +
+				"\n",
+		),
+	],
+	[
+		"duplicate purposes",
+		Buffer.from(
+			postInstallBytes.toString().replace("{", '{\n  "purpose": "other",'),
+		),
+	],
+]) {
+	test(
+		"post-install origin rejects " + name + " before requesting a review",
+		(t) => {
+			const f = postInstallOriginFixture(t, bytes);
+			assert.throws(() => readP3PostInstallOrigin(f.executorSha), invalid);
+			assert.deepEqual(f.reads, []);
+		},
+	);
+}
 
 // A real, isolated squash graph. Bind the fixture's four public commit names
 // at the Git boundary only. Trees, changes, parents and blobs are native Git.
