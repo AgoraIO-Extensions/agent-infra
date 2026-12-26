@@ -17,11 +17,31 @@ import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { parseAllDocuments } from "yaml";
 import {
+	configurationArchiveBytes,
+	encodePreviewConfigurationPackage,
+	initialRegistryKey,
+	previewConfigurationArchivePath,
+	previewConfigurationBindingKey,
+	previewConfigurationMarker,
+	previewConfigurationPackageBinding,
+	previewConfigurationPackageKey,
+	previewConfigurationSourceName,
+} from "../deploy/ack/preview-configuration-package.ts";
+import {
+	approvedPreviewConfig,
 	projectPreviewDeployMaterials,
 	provisionPreviewDeployMaterials,
 	readInitialTrialMaterial,
 } from "../deploy/ack/preview-deploy-materials.ts";
 import { packInputs } from "../deploy/ack/preview-deployment-inputs.ts";
+import {
+	createPreviewOrdinaryDiff,
+	ordinaryPackageSnapshot,
+	previewOrdinaryDiffDeadline,
+	previewOrdinaryDiffPath,
+} from "../deploy/ack/preview-ordinary-diff.ts";
+import { p3Application } from "../deploy/ack/preview-p3-sequence.ts";
+import { previewDeploymentPrincipal } from "../deploy/ack/preview-slot-writer.ts";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const privateCommit = "b".repeat(40);
@@ -293,6 +313,268 @@ test("p1 legacy material skips the new Secret; approved provisioning creates or 
 	p2.rbac.get("role").rules[0].resourceNames = ["p1-input-source"];
 	await assert.rejects(p2.provision(), invalid);
 	assert.equal(p2.calls.filter((args) => args[0] === "replace").length, 1);
+});
+
+function installedSupply(t, ordinary) {
+	const f = fixture(t, "p3");
+	const { namespace } = f.descriptor;
+	const lane = "environments/p3/lane.json";
+	const manifest = ".secrets/p3/secrets.json";
+	const identity = ".secrets/p3/material/installation.json";
+	const selector = "environments/p3/operator/paseo-stdio-candidate.json";
+	const pin = { namespaceUid: uid };
+	const binding = { ...f.binding, ...pin };
+	f.secret.data["binding.json"] = encode(binding);
+	f.put(identity, {
+		schemaVersion: 1,
+		environment: "p3",
+		namespace,
+		installationId,
+		...pin,
+	});
+	f.put(f.descriptorPath, { ...f.descriptor, ...pin });
+	const original = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		...pin,
+		version,
+		sourceSha: privateCommit,
+		files: {
+			"values-p3.yaml": encode("old"),
+			"values-generic-chart-p3.yaml": encode("generic"),
+			...Object.fromEntries(
+				[lane, manifest, identity, f.descriptorPath].map((path) => [
+					path,
+					readFileSync(join(f.root, path)).toString("base64"),
+				]),
+			),
+		},
+	};
+	const source = {
+		uid: "dddd1111-2222-3333-4444-dddd22223333",
+		resourceVersion: "20",
+	};
+	const next = structuredClone(original);
+	next.version = "ffff1111-2222-3333-4444-ffff22223333";
+	if (ordinary) {
+		next.files["values-p3.yaml"] = encode("changed");
+		next.files[previewOrdinaryDiffPath] = encode(
+			createPreviewOrdinaryDiff({
+				before: original,
+				after: next,
+				previousApply: {
+					run: 421,
+					attempt: 1,
+					creator: { run: 420, attempt: 1 },
+					source,
+					snapshot: ordinaryPackageSnapshot(original, 1),
+				},
+				purpose: "synthetic",
+				startsAt: previewOrdinaryDiffDeadline - 120_000,
+				expiresAt: previewOrdinaryDiffDeadline - 1,
+			}),
+		);
+	} else {
+		next.files[selector] = encode({
+			target: {
+				slot: "p3",
+				templateId: "codex",
+				provider: "codex",
+				...pin,
+				installationId,
+				clusterUid: f.binding.clusterUid,
+			},
+			scope: {
+				source: p3Application,
+				namespace,
+				userIds: ["fixture"],
+				validUntil: previewOrdinaryDiffDeadline - 1,
+			},
+		});
+	}
+	const config = {
+		...f.secret,
+		metadata: {
+			name: previewConfigurationSourceName,
+			namespace: control,
+			uid: source.uid,
+			resourceVersion: "21",
+			annotations: { [previewConfigurationMarker]: installationId },
+		},
+		data: {},
+	};
+	const kube = (args, body) => {
+		if (args[0] === "get" && args[2] === previewConfigurationSourceName) {
+			f.calls.push(args);
+			return JSON.stringify(config);
+		}
+		const result = f.kube(args, body);
+		if (args[1] === "secret" && f.lostReader) f.rbac.delete("role");
+		return result;
+	};
+	const submit = () => {
+		const bytes = encodePreviewConfigurationPackage(next);
+		writeFileSync(
+			join(f.root, previewConfigurationArchivePath),
+			configurationArchiveBytes(next, bytes),
+			{ mode: 0o600 },
+		);
+		config.data[previewConfigurationPackageKey] = bytes.toString("base64");
+		config.data[previewConfigurationBindingKey] = encode(
+			previewConfigurationPackageBinding(next, bytes),
+		);
+		const approved = approvedPreviewConfig(
+			"p3",
+			f.root,
+			privateCommit,
+			false,
+			kube,
+		);
+		return provisionPreviewDeployMaterials(
+			f.slot,
+			privateCommit,
+			f.data,
+			kube,
+			approved,
+		);
+	};
+	const { name, annotations } = f.secret.metadata;
+	const apiGroup = "rbac.authorization.k8s.io";
+	const reader = {
+		apiVersion: apiGroup + "/v1",
+		metadata: { name: name + "-reader", namespace: control, annotations },
+	};
+	f.rbac.set("role", {
+		...reader,
+		kind: "Role",
+		rules: [
+			{
+				apiGroups: [""],
+				resources: ["secrets"],
+				resourceNames: [name],
+				verbs: ["get"],
+			},
+		],
+	});
+	f.rbac.set("rolebinding", {
+		...reader,
+		kind: "RoleBinding",
+		roleRef: { apiGroup, kind: "Role", name: reader.metadata.name },
+		subjects: [{ apiGroup, kind: "User", name: previewDeploymentPrincipal }],
+	});
+	const writes = () => f.calls.filter(([op]) => op !== "get").map(([op]) => op);
+	const denied = async (supply = submit) => {
+		f.calls.length = 0;
+		await assert.rejects(supply(), invalid);
+		assert.deepEqual(writes(), []);
+	};
+	return Object.assign(f, {
+		submit,
+		binding,
+		config,
+		source,
+		next,
+		writes,
+		denied,
+	});
+}
+
+for (const ordinary of [false, true]) {
+	const stage = ordinary ? "ordinary" : "direct Codex";
+	test(`installed supply: ${stage} compares an unchanged registration without a write`, async (t) => {
+		const f = installedSupply(t, ordinary);
+		await f.submit();
+		assert.deepEqual(f.writes(), []);
+		assert.deepEqual(
+			f.calls.map(([, resource]) => resource),
+			[
+				"secret",
+				"namespace",
+				"namespace",
+				"role",
+				"rolebinding",
+				"secret",
+				"role",
+				"role",
+				"rolebinding",
+				"rolebinding",
+			],
+		);
+		f.secret.data["material.json"] = encode({
+			...f.data,
+			"material/relay-key": encode("other"),
+		});
+		await f.denied();
+	});
+	test(`installed supply: ${stage} cannot recreate a missing material source`, async (t) => {
+		const f = installedSupply(t, ordinary);
+		f.clear();
+		await f.denied();
+		assert.equal(f.calls.length, 6);
+	});
+	test(`installed supply: ${stage} never restores a missing or withdrawn reader`, async (t) => {
+		for (const late of [false, true]) {
+			const f = installedSupply(t, ordinary);
+			if (late) f.lostReader = true;
+			else f.rbac.delete("rolebinding");
+			await f.denied();
+			assert.equal(f.calls.length, late ? 7 : 5);
+		}
+	});
+	test(`installed supply: ${stage} preserves the version and all original source links`, async (t) => {
+		const f = installedSupply(t, ordinary);
+		const encoded = encode({ operation: "1".repeat(64) });
+		const initialRegistry = { source: f.source, encoded };
+		for (const delta of [
+			{ version: installationId },
+			{ clusterUid: "other" },
+			{ namespaceUid: installationId },
+			{ configSha256: "0".repeat(64) },
+			{ initialRegistry },
+			{ initialRegistry, version: installationId },
+		]) {
+			f.secret.data["binding.json"] = encode({ ...f.binding, ...delta });
+			await f.denied();
+		}
+		f.config.data[initialRegistryKey] = encoded;
+		await f.denied();
+		assert.equal(f.calls.length, 3);
+		f.secret.data["binding.json"] = encode(f.binding);
+		await f.denied();
+		delete f.config.data[initialRegistryKey];
+		f.next.files[".secrets/p3/evidence.json"] = encode({});
+		await f.denied();
+		assert.equal(f.calls.length, 3);
+	});
+}
+
+test("installed supply: an unregistered local copy cannot recreate the installed source", async (t) => {
+	const f = installedSupply(t, false);
+	f.clear();
+	await f.denied(f.provision);
+	assert.deepEqual(f.calls, []);
+});
+
+test("installed supply: removing proposal fields cannot erase an earlier transfer", async (t) => {
+	const f = installedSupply(t, false);
+	delete f.next.files["environments/p3/operator/paseo-stdio-candidate.json"];
+	f.secret.data["binding.json"] = encode({
+		...f.binding,
+		version: installationId,
+		initialRegistry: { source: f.source, encoded: encode({}) },
+	});
+	await f.denied();
+});
+
+test("installed supply: a package without either proposal still cannot recreate a lost registration", async (t) => {
+	const f = installedSupply(t, false);
+	delete f.next.files["environments/p3/operator/paseo-stdio-candidate.json"];
+	await f.submit();
+	assert.deepEqual(f.writes(), []);
+	f.clear();
+	await f.denied();
 });
 
 test("the publisher archives the approved mapping and rejects any declared material present in Git", (t) => {
