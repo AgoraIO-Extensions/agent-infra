@@ -22,6 +22,7 @@ import { checkProbeBudget, probeGitEnvironment, reviewedP3Window, type P3Scope }
 import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, readInitialPackage,
 	initialProbeSource, initialScope, initialWriteWindow } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
+import { verifyInitialRegistryDraft } from "./preview-registry-bootstrap.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
 import { inlinePreviewWorkerNetwork, projectPreviewPlacementTokens, projectPreviewRoleConfiguration } from "./preview-render-values.ts";
@@ -223,6 +224,7 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 		assert(!Object.hasOwn(value.files, initialEvidenceFile), initialInvalid);
 		const { pull } = initialProbeSource(value);
 		assert(probeImage === pull.probeImage && env.NP_PROBE_PULL_SECRET === pull.probePullSecret, initialInvalid);
+		verifyInitialRegistryDraft(value, pull.probePullSecret);
 		const projected = project(value, chart);
 		window.check();
 		const scope = networkScope(value, projected, projected.renderedManifest, kube, probeImage, env.ACK_CLUSTER_ID!, true, !!reviewed);
