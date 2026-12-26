@@ -853,6 +853,7 @@ export function initialRegistryAnswer(
 	sourceUid,
 	previousVersion,
 	executorSha,
+	reviewId = packageSha256(Buffer.from("synthetic initial source")),
 ) {
 	const draft = ordinary(
 		structuredClone(input),
@@ -863,7 +864,6 @@ export function initialRegistryAnswer(
 		JSON.parse(Buffer.from(draft.files["environments/p3/" + name], "base64"));
 	const { version } = read("deploy-materials.json");
 	const clusterUid = read("lane.json").cluster.kubeSystemUid;
-	const reviewId = packageSha256(Buffer.from("synthetic initial source"));
 	const node = b64(
 		JSON.stringify({
 			auths: { "registry.example": { auth: b64("isolated-node") } },

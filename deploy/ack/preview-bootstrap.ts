@@ -201,13 +201,19 @@ export function checkPreparedP3Namespace(slot: PreviewInstallationSlot, namespac
 // Only the original protected preparation may need the normal deploy binding before
 // the withdrawal readers. Neither bootstrap nor the deployer can GET that RoleBinding.
 export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work: string, env: NodeJS.ProcessEnv, kube: Client,
-	initial: Metadata, previousRun: number, window: InitialWindow, recheck: () => void) {
+	initial: Metadata, previousRun: number, window: InitialWindow, recheck: () => void, checkTrial?: () => void) {
 	const { namespace, cluster } = loadPreviewLane(slot);
 	const { inputs } = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH!, "utf8"));
 	const writer = hostedWriter(env);
 	assert(p3SequenceRequest(inputs, writer.attempt) && previousRun === 51381248649 && previousRun < Number(writer.runId), invalid);
 	const installed = checkPreparedP3Namespace(slot, namespace, initial);
 	const beforeWrite = () => checkInitialApply(window, env.GITHUB_SHA!, cluster.kubeSystemUid, initial.uid, installed.installationId);
+	// A namespace read or the binding dry run can cross the trial deadline.
+	// Keep this local check off the continuation after the bootstrap hold.
+	const beforeAccess = () => {
+		checkTrial?.();
+		beforeWrite();
+	};
 	const access = validatePreviewDeployRoleBinding(slot, kube);
 	const assertCurrent = () => {
 		recheck();
@@ -216,12 +222,12 @@ export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work:
 		const object = JSON.parse(raw);
 		assert(object?.apiVersion === "v1" && object.kind === "Namespace" &&
 			isDeepStrictEqual(readNamespaceMetadata(raw, installed), initial), invalid);
-		beforeWrite();
+		beforeAccess();
 	};
 	const apiVersion = "authorization.k8s.io/v1";
 	const kind = "SelfSubjectAccessReview";
 	const resourceAttributes = { namespace, verb: "get", resource: "secrets", name: "preview-slot-status" };
-	beforeWrite();
+	beforeAccess();
 	const response = JSON.parse(kube(["create", "--raw", "/apis/" + apiVersion + "/selfsubjectaccessreviews", "-f", "-"],
 		JSON.stringify({ apiVersion, kind, spec: { resourceAttributes } })));
 	assert(response?.apiVersion === apiVersion && response.kind === kind &&
@@ -236,7 +242,7 @@ export async function prepareP3StatusAccess(slot: PreviewInstallationSlot, work:
 		// A previously committed binding can still be waiting for authorization
 		// to propagate. Do not repeat it on a negative access review alone.
 		const apply = (dryRun: boolean) => {
-			beforeWrite();
+			beforeAccess();
 			const object = JSON.parse(kube(["apply", "--server-side", "--field-manager=agent-infra-preview-deploy",
 				...(dryRun ? ["--dry-run=server"] : []), "-f", "-", "-o", "json"], access));
 			assert(isDeployBinding(object, "p3") && object.metadata.namespace === namespace &&
