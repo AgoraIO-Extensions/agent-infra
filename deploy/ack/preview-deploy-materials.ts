@@ -550,7 +550,7 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, r
 		const verified = approved && verifiedSources.get(approved);
 		assert(verified !== null, invalid);
 		// Only p3 registers its archive reader. Other slots use a Git reader.
-		if (slot.id === "p3" && approved !== undefined) assert(verified, invalid);
+		if (slot.id === "p3") assert(verified, invalid);
 		if (verified) assert(slot.id === "p3" && verified.kube === kube && verified.value.sourceSha === privateCommit, invalid);
 		if (verified && !verified.value.namespaceUid) {
 			// A prepared archive is not a sealed supply. In particular, an
@@ -569,11 +569,33 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, r
 		verifyCluster(target, kube);
 		const encodedOrigin = verified?.source.data?.[initialRegistryKey];
 		const expected: ReturnType<typeof binding> & { initialRegistry?: object } = binding(target);
+		// The initial transfer and later comparisons may only use an existing
+		// reader. A concurrent deletion is not permission to repair it.
+		const existingReader: Kube = args => {
+			assert(args[0] === "get", invalid);
+			const response = kube(args);
+			assert(response, invalid);
+			return response;
+		};
+		if (verified && encodedOrigin === undefined && !verified.value.files[initialEvidenceFile]) {
+			// A pinned package without the initial transfer can only compare
+			// an unchanged registration, even after both proposals disappear.
+			const checkReader = readerPermission(target, existingReader);
+			const prior = source(target, kube);
+			assert(isDeepStrictEqual(json(bytes(prior.data["binding.json"])), expected), invalid);
+			const input = await read();
+			validateFiles(target, input);
+			assert(isDeepStrictEqual(json(bytes(prior.data["material.json"])), input), invalid);
+			checkReader();
+			return;
+		}
 		let origin: ReturnType<typeof initialRegistryOrigin> | undefined;
-		if (verified && (encodedOrigin !== undefined || verified.value.files[initialEvidenceFile]) && !verified.value.files[previewOrdinaryDiffPath] &&
-			!verified.value.files["environments/p3/operator/paseo-stdio-candidate.json"]) {
+		if (verified) {
 			const { value, source } = verified;
 			const { uid, resourceVersion } = source.metadata!;
+			// A proposal's package and current RV cannot stand in for the
+			// original installation archive and publication receipt.
+			assert(!value.files[previewOrdinaryDiffPath] && !value.files["environments/p3/operator/paseo-stdio-candidate.json"], invalid);
 			assert(encodedOrigin && uid && resourceVersion && /^[1-9]\d{0,30}$/u.test(resourceVersion) && value.files[initialEvidenceFile] && target.node, invalid);
 			origin = initialRegistryOrigin(value, uid, encodedOrigin);
 			expected.initialRegistry = { source: { uid, resourceVersion }, encoded: encodedOrigin };
@@ -584,18 +606,12 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, r
 			const supplied = staged.find(([file]) => file === target.node!.path)?.[1];
 			assert(supplied && suppliedInitialRegistry(origin.operation, origin.receipt, supplied) === origin.supplied, invalid);
 		}
-		// The initial transfer may only use the installed reader. A missing
-		// Role, binding or original source is not permission to recreate it.
-		const grantReader = readerPermission(target, expected.initialRegistry ? args => {
-			assert(args[0] === "get", invalid);
-			const response = kube(args);
-			assert(response, invalid);
-			return response;
-		} : kube);
+		const grantReader = readerPermission(target, expected.initialRegistry ? existingReader : kube);
 		const before = source(target, kube, !expected.initialRegistry);
 		if (before) {
 			const old = json(bytes(before.data["binding.json"]));
 			assert(old?.slot === target.spec.slot && old.namespace === target.spec.namespace && uuid.test(old.version), invalid);
+			if (verified && Object.hasOwn(old, "initialRegistry")) assert(old.version === target.spec.version, invalid);
 			if (expected.initialRegistry) assert(old.schemaVersion === 1 && old.clusterUid === target.clusterUid &&
 				old.installationId === target.spec.installationId && (!Object.hasOwn(old, "namespaceUid") ||
 					old.namespaceUid === target.spec.namespaceUid), invalid);
