@@ -61,6 +61,10 @@ type InitialSubmission = {
 	send(body: RuntimeSubmitTurnTransportV4): Promise<unknown>;
 };
 
+type TrialMaterial = ReturnType<typeof import("./preview-deploy-materials.ts").readInitialTrialMaterial>;
+export type InitialTrialJob = InitialSubmission["job"] & { modelOptionId: string; reasoningLevel: string };
+const unavailable = "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE";
+
 // A named deployment has its own package. Read versions from the
 // existing protected projection, never from the Job or the provider's
 // report. These are comparison inputs, not evidence of an entitlement.
@@ -78,6 +82,62 @@ function namedVersions(materials: string, context: InitialSubmission["job"]["val
 	assert(configuration.version === process.env.PREVIEW_CONFIGURATION_VERSION &&
 		material.files["material/relay-key"] === "text");
 	return { configurationVersion: configuration.version, materialVersion: material.version };
+}
+
+// The verified Job identifies the entry, never the issuer or the payer.
+// Count matches before checking any other field, including receiver availability.
+function trialBinding(material: TrialMaterial, directory: string, job: InitialSubmission["job"],
+	selection: Pick<InitialTrialJob, "modelOptionId" | "reasoningLevel">, reviewed?: P3Scope) {
+	const { templateId, modelId, runtimeConfigVersion } = job;
+	const { modelOptionId, reasoningLevel } = selection;
+	const matches = reviewed ? material.scope?.filter(item => item.issued?.templateId === templateId) : [material];
+	assert(matches?.length === 1);
+	const { issued, receiver } = matches[0]!;
+	assert(issued && typeof issued.subject === "string" && issued.subject.trim() &&
+		typeof issued.payer === "string" && issued.payer.trim() &&
+		typeof issued.keyVersion === "string" && issued.keyVersion.trim());
+	const { clusterUid, namespaceUid, installationId } = job.validationContext;
+	const { configurationVersion, materialVersion } = reviewed ?? namedVersions(directory, job.validationContext);
+	const { validFrom, expiresAt, keyVersion, subject, payer, keySha256 } = issued;
+	const now = Date.now();
+	assert(Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) && validFrom <= now && now < expiresAt &&
+		typeof keySha256 === "string" && /^[a-f0-9]{64}$/u.test(keySha256) &&
+		isDeepStrictEqual(issued, {
+			reference: "material/relay-key", configurationVersion, materialVersion, clusterUid, namespaceUid, installationId,
+			templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel,
+			purpose: "isolated-template-validation", subject, payer, keyVersion, keySha256, validFrom, expiresAt,
+		}));
+	return { issued: { ...issued }, receiver };
+}
+
+// Check all known entries before preparation opens any credential. Keep
+// the comparison in this writer only. No intent or admission exists yet.
+export async function initialTrialBatch(directory: string, jobs: ReadonlyMap<string, InitialTrialJob>, reviewed: P3Scope) {
+	try {
+		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
+		const original = readInitialTrialMaterial(directory);
+		assert(original.scope?.length === jobs.size);
+		const issues = new Map([...jobs].map(([id, job]) => {
+			assert(id === job.templateId && reviewed.action === "model");
+			return [id, trialBinding(original, directory, job, job, reviewed).issued] as const;
+		}));
+		return (job: InitialTrialJob, current: { readonly keySha256: string } | void) => {
+			try {
+				const material = readInitialTrialMaterial(directory);
+				// Match each original once in any order. Recheck the clock only
+				// for this launch: a completed template may have expired since.
+				const unmatched = new Map(issues);
+				assert(material.scope);
+				for (const { issued } of material.scope) {
+					assert(issued && isDeepStrictEqual(unmatched.get(issued.templateId), issued));
+					unmatched.delete(issued.templateId);
+				}
+				assert(unmatched.size === 0);
+				const { issued } = trialBinding(material, directory, job, job, reviewed);
+				assert(current && current.keySha256 === issued.keySha256);
+			} catch { throw new Error(unavailable); }
+		};
+	} catch { throw new Error(unavailable); }
 }
 
 // The signed request binds the temporary application to its Agent. It
@@ -98,21 +158,11 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		assert(schemaVersion === 4 && executionSource === "eval" && channelId === "isolated-template-validation" &&
 			principal.kind === "application" && keyBinding.purpose === "agent-default" && keyBinding.subjectId === agentId);
 		window.check();
-		const { readKey, issued, receiver } = readInitialTrialMaterial(dirname(evidence));
-		assert(issued && receiver && typeof issued.subject === "string" && issued.subject.trim() &&
-			typeof issued.payer === "string" && issued.payer.trim() &&
-			typeof issued.keyVersion === "string" && issued.keyVersion.trim());
-		const { clusterUid, namespaceUid, installationId } = job.validationContext;
-		const { configurationVersion, materialVersion } = reviewed ?? namedVersions(dirname(evidence), job.validationContext);
-		const { templateId, modelId, runtimeConfigVersion } = job;
-		const { modelOptionId, reasoningLevel } = selection;
-		const { validFrom, expiresAt, keyVersion, subject, payer, keySha256 } = issued;
-		assert(Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) &&
-			isDeepStrictEqual(issued, {
-				reference: "material/relay-key", configurationVersion, materialVersion, clusterUid, namespaceUid, installationId,
-				templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel,
-				purpose: channelId, subject, payer, keyVersion, keySha256, validFrom, expiresAt,
-			}));
+		const directory = dirname(evidence);
+		const material = readInitialTrialMaterial(directory);
+		const { issued, receiver } = trialBinding(material, directory, job, selection, reviewed);
+		assert(receiver);
+		const { validFrom, expiresAt, keySha256 } = issued;
 		const { grantId, requestDigest } = claims;
 		// A receiver may only admit this submission synchronously, once.
 		// Only the original transport can provide the Host response.
@@ -123,9 +173,11 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 			receiver.admit(turn, live => {
 				assert(open);
 				open = false;
+				window.check();
 				const admitted = Date.now();
-				assert(isDeepStrictEqual(live, expected) && validFrom <= admitted && admitted < expiresAt);
-				const relayKey = readKey();
+				assert(isDeepStrictEqual(live, expected) && validFrom <= admitted && admitted < expiresAt &&
+					claims.issuedAt <= admitted && admitted < claims.expiresAt);
+				const relayKey = material.readKey();
 				assert(hash(relayKey) === keySha256);
 				const privateKeyField = validateRuntimePrivateRelayKeyFieldV1({
 					schemaVersion: 1, context: { ...frozen, grantId, requestDigest }, keyDelivery: { relayKey },
@@ -143,7 +195,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		if (response) return response;
 		appendObservation(measurement, grantFile, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" + intentSha256 +
 			" modelConfigSha256=" + hash(modelConfig));
-		throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+		throw new Error(unavailable);
 	}
 	// No retry. Once handed off, a missing answer is not an authority
 	// rejection. Keep the original intent for reconciliation and cleanup.

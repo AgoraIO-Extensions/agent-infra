@@ -22,6 +22,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { cacheIdForTemplatePreflight } from "../deploy/ack/prepare-template-preflight.ts";
+import { readInitialTrialMaterial } from "../deploy/ack/preview-deploy-materials.ts";
 import {
 	checkInitialGrant,
 	checkInitialSigner,
@@ -2882,6 +2883,24 @@ for (const scenario of [
 			reviewed && (await import("./support/p3-reviewed-preflight.mjs"));
 		const current =
 			reviewed && (await setup.reviewedInstall(t, directory, app, fault));
+		// Supply only the writer's original four issuances. Keep the reviewed
+		// clock and the child processes' own failure and admission boundaries.
+		const trial =
+			current &&
+			fault !== "bare" &&
+			fault !== "batch" &&
+			(await import("./support/p3-initial-results.mjs"));
+		if (trial) {
+			const clock = Date.now;
+			const hooks = trial.isolate(directory);
+			Date.now = clock;
+			t.after(() => hooks.deregister());
+			await writeFile(
+				join(directory, "scene"),
+				JSON.stringify({ issues: trial.trialScope() }),
+				{ flag: "wx", mode: 0o600 },
+			);
+		}
 		const preview =
 			current ||
 			(initial &&
@@ -3473,7 +3492,7 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 					measurePreviewTemplatePreflight({
 						...input,
 						log: handle.fd,
-						assertMaterialsCurrent() {
+						assertMaterialsCurrent(file) {
 							assert.equal(stage, undefined);
 							const stages = readdirSync(directory).filter((name) =>
 								name.startsWith("preview-template-preflight-"),
@@ -3497,6 +3516,15 @@ if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
 										format: "pem",
 									}),
 								);
+							if (trial) {
+								const root = join(input.slot.laneRoot, ".secrets/p3");
+								assert.equal(file, join(root, "material/relay-key"));
+								const keySha256 = createHash("sha256")
+									.update(readInitialTrialMaterial(root).readKey())
+									.digest("hex");
+								assert.equal(keySha256, trial.trialKeySha256);
+								return { keySha256 };
+							}
 						},
 						env: {
 							...p3Run,

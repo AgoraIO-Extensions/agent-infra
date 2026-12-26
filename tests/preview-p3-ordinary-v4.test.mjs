@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
-import { isolate } from "./support/p3-initial-results.mjs";
+import { projectPreviewDeployMaterials } from "../deploy/ack/preview-deploy-materials.ts";
+import { initialTrialBatch } from "../deploy/ack/preview-initial-measurement.ts";
+import { isolate, trialScope } from "./support/p3-initial-results.mjs";
 import { fixedP3App, p3AppSource } from "./support/p3-model-egress.mjs";
 import { reviewedInstall } from "./support/p3-reviewed-preflight.mjs";
 
@@ -23,6 +26,196 @@ const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const lines = (file) =>
 	fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n") : [];
 const steps = (rows, step) => rows.filter((row) => row.step === step);
+// Give the original projection the same synthetic files as reviewedInstall.
+// The only cluster reads here are the namespace and the two-key Secret.
+async function project(input, counts, differentKey) {
+	const { slot, env } = input;
+	const directory = join(slot.laneRoot, ".secrets/p3");
+	const { files, ...registration } = read(
+		join(slot.laneRoot, "environments/p3/deploy-materials.json"),
+	);
+	const cluster = read(
+		join(slot.laneRoot, "environments/p3/lane.json"),
+	).cluster;
+	const encoded = (value) => Buffer.from(value).toString("base64");
+	const data = {};
+	for (const [file, type] of Object.entries(files)) {
+		if (type === "pem") {
+			data[file] = encoded(
+				"-----BEGIN TEST-----\nfixture\n-----END TEST-----\n",
+			);
+			continue;
+		}
+		assert.match(file, /^material\/[\w.-]+$/);
+		const path = join(directory, file);
+		const bytes = fs.readFileSync(path);
+		fs.unlinkSync(path);
+		data[file] =
+			file === "material/relay-key"
+				? encoded(" " + bytes + (differentKey ? "x" : "") + "\n")
+				: encoded(bytes);
+	}
+	const binding = {
+		...registration,
+		clusterUid: cluster.kubeSystemUid,
+		configSha256: hash(
+			JSON.stringify({
+				files: Object.keys(files)
+					.sort()
+					.map((key) => [key, files[key]]),
+				keys: [
+					["application-reader", "credentials.json", "material/app.json"],
+					["oidc", "secret", "material/oidc-client-secret"],
+					["registry-reader", ".dockerconfigjson", "material/node.json"],
+				].map((key) => JSON.stringify(key)),
+			}),
+		),
+	};
+	const name = "p3-deploy-material-source";
+	const namespace = "agent-infra-preview-control";
+	return projectPreviewDeployMaterials(slot, env, (args) => {
+		if (args[1] === "namespace")
+			return args[2] === "kube-system"
+				? cluster.kubeSystemUid
+				: binding.namespaceUid;
+		assert.deepEqual(args, [
+			"get",
+			"secret",
+			name,
+			"-n",
+			namespace,
+			"-o",
+			"json",
+		]);
+		counts.get++;
+		return JSON.stringify({
+			apiVersion: "v1",
+			kind: "Secret",
+			type: "Opaque",
+			metadata: {
+				name,
+				namespace,
+				uid: "source",
+				resourceVersion: "1",
+				annotations: {
+					"agent-infra.agora.io/preview-deploy-material-source": "p3",
+				},
+			},
+			data: {
+				"binding.json": encoded(JSON.stringify(binding)),
+				"material.json": encoded(JSON.stringify(data)),
+			},
+		});
+	});
+}
+
+function watchTrial(t, counts) {
+	const trial = (file) =>
+		typeof file === "string" && file.endsWith("/material/relay-key");
+	const open = fs.promises.open;
+	t.mock.method(fs.promises, "open", async (file, ...args) => {
+		const handle = await open(file, ...args);
+		if (trial(file)) {
+			counts.prepare++;
+			const read = handle.read.bind(handle);
+			handle.read = (...args) => {
+				counts.read++;
+				return read(...args);
+			};
+		}
+		return handle;
+	});
+	let relay;
+	const openSync = fs.openSync;
+	t.mock.method(fs, "openSync", (file, ...args) => {
+		const fd = openSync(file, ...args);
+		if (trial(file)) {
+			counts.current++;
+			relay = fd;
+		}
+		return fd;
+	});
+	const readSync = fs.readSync;
+	t.mock.method(fs, "readSync", (fd, ...args) => {
+		if (fd === relay) counts.syncRead++;
+		return readSync(fd, ...args);
+	});
+	const closeSync = fs.closeSync;
+	t.mock.method(fs, "closeSync", (fd) => {
+		if (fd === relay) relay = undefined;
+		return closeSync(fd);
+	});
+	syncBuiltinESMExports();
+}
+
+test("ordinary V4 writer checks the full trial scope on each read", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "trial-scope-"));
+	const now = Date.now;
+	const hooks = isolate(root);
+	t.after(() => {
+		hooks.deregister();
+		Date.now = now;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	const supply = (issues) =>
+		fs.writeFileSync(join(root, "scene"), JSON.stringify({ issues }));
+	const [pi, codex, claude, opencode] = trialScope();
+	const { clusterUid, namespaceUid, installationId, keySha256 } = codex;
+	const jobs = new Map(
+		ids.map((templateId) => [
+			templateId,
+			{
+				templateId,
+				modelId: "test-model",
+				modelOptionId: "test:model",
+				reasoningLevel: "high",
+				runtimeConfigVersion: "v1",
+				validationContext: { clusterUid, namespaceUid, installationId },
+			},
+		]),
+	);
+	const batch = () =>
+		initialTrialBatch(root, jobs, {
+			action: "model",
+			configurationVersion: codex.configurationVersion,
+			materialVersion: codex.materialVersion,
+		});
+	const denied = { message: "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE" };
+	codex.expiresAt = Date.now() + 1;
+	supply([pi, codex, claude, opencode]);
+	const check = await batch();
+	const launch = (id) => check(jobs.get(id), { keySha256 });
+	const extra = { ...pi, templateId: "unknown" };
+	for (const [name, others] of [
+		["missing", [pi]],
+		["changed", [pi, { ...opencode, keyVersion: "fixture-43" }]],
+		["repeated", [pi, opencode, { ...opencode }]],
+		["replaced", [pi, { ...pi }]],
+		["unknown", [pi, opencode, extra]],
+	]) {
+		await t.test(name, () => {
+			supply([codex, claude, ...others]);
+			assert.throws(() => launch("codex"), denied);
+		});
+	}
+	await t.test("extra issuance before preparation", async () => {
+		supply([pi, codex, claude, opencode, extra]);
+		await assert.rejects(batch(), denied);
+	});
+	await t.test(
+		"same issuances reordered, only the current expiry applies",
+		() => {
+			supply([claude, opencode, codex, pi]);
+			launch("codex");
+			Date.now = () => codex.expiresAt;
+			assert.throws(() => launch("codex"), denied);
+			launch("claude");
+			supply([claude, opencode, { ...codex, payer: "other" }, pi]);
+			assert.throws(() => launch("claude"), denied);
+		},
+	);
+});
+
 async function run(t, sdk, fault, id = "codex") {
 	const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "ordinary-"));
 	const log = join(root, "command.log");
@@ -35,6 +228,7 @@ async function run(t, sdk, fault, id = "codex") {
 	t.after(() => {
 		hooks.deregister();
 		t.mock.restoreAll();
+		syncBuiltinESMExports();
 		globalThis.fetch = fetch;
 		Date.now = now;
 		process.umask(mask);
@@ -54,6 +248,27 @@ async function run(t, sdk, fault, id = "codex") {
 	};
 	fs.writeFileSync(join(root, "scene"), JSON.stringify(scene), { mode: 0o600 });
 	const state = await reviewedInstall(t, root, app, scene);
+	const beforePrepare = [
+		"projection",
+		"missing-in-batch",
+		"duplicate-in-batch",
+		"wrong-in-batch",
+	].includes(fault);
+	const beforeLaunch = [
+		"extra-after-batch",
+		"rotated-after-batch",
+		"other-key",
+		"raw-drift",
+	].includes(fault);
+	const counts = { get: 0, prepare: 0, read: 0, current: 0, syncRead: 0 };
+	scene.trial = fault;
+	scene.issues = trialScope();
+	if (fault === "missing-in-batch") scene.issues.shift();
+	if (fault === "duplicate-in-batch") scene.issues.push({ ...scene.issues[0] });
+	if (fault === "wrong-in-batch") scene.issues[0].reasoningLevel = "other";
+	const update = () =>
+		fs.writeFileSync(join(root, "scene"), JSON.stringify(scene));
+	update();
 	const stage = join(root, "preview-template-preflight-p3");
 	const trace = () => lines(join(root, "trace")).map((row) => JSON.parse(row));
 	const logs = () => lines(log);
@@ -61,7 +276,9 @@ async function run(t, sdk, fault, id = "codex") {
 	let activated = 0;
 	let error;
 	try {
-		await state.apply((input) => {
+		await state.apply(async (input) => {
+			const check = await project(input, counts, fault === "other-key");
+			watchTrial(t, counts);
 			measure = () =>
 				measurePreviewTemplatePreflight({
 					...input,
@@ -69,6 +286,16 @@ async function run(t, sdk, fault, id = "codex") {
 					assertMaterialsCurrent(file) {
 						activated++;
 						assert(file.endsWith("/.secrets/p3/material/relay-key"));
+						if (fault === "raw-drift") fs.appendFileSync(file, "\n");
+						if (fault === "extra-after-batch" && activated === 1) {
+							scene.issues.push({ ...scene.issues[0], templateId: "extra" });
+							update();
+						}
+						if (fault === "rotated-after-batch" && activated === 2) {
+							scene.issues[2].keyVersion = "fixture-43";
+							update();
+						}
+						return check(file);
 					},
 					env: {
 						...input.env,
@@ -88,10 +315,40 @@ async function run(t, sdk, fault, id = "codex") {
 	}
 	const rows = trace();
 	if (!fault) assert.equal(error, state.stop);
+	else if (fault === "raw-drift")
+		assert.equal(error?.message, "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
+	else if (beforePrepare || beforeLaunch)
+		assert.equal(error?.message, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 	else assert.equal(error?.message, "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED");
 	const archive = join(stage, "preflight-results");
-	const launched = fault ? ids.slice(0, ids.indexOf(id) + 1) : ids;
-	assert.equal(activated, launched.length);
+	const launched = beforePrepare
+		? []
+		: fault
+			? ids.slice(0, ids.indexOf(id) + Number(!beforeLaunch))
+			: ids;
+	assert.equal(activated, launched.length + Number(beforeLaunch));
+	assert.deepEqual(counts, {
+		get: 2 + activated,
+		prepare: beforePrepare ? 0 : 4,
+		read: beforePrepare ? 0 : 4,
+		current: activated,
+		syncRead: activated,
+	});
+	assert.equal(steps(rows, "async-read").length, 0);
+	assert.equal(steps(rows, "async-open").length, 0);
+	assert.equal(steps(rows, "create").length, launched.length * 5);
+	for (const file of ["grant.pem", "service-token"])
+		assert.equal(fs.existsSync(join(stage, file)), false);
+	if (beforePrepare || beforeLaunch)
+		assert.equal(fs.existsSync(join(stage, id + "-r1.json")), false);
+	t.diagnostic(
+		JSON.stringify({
+			fault,
+			...counts,
+			launched,
+			runner: steps(rows, "sync-open").length,
+		}),
+	);
 	for (const step of ["outer", "inner", "forward", "intent", "material"])
 		assert.deepEqual(
 			steps(rows, step).map((row) => row.id),
@@ -107,7 +364,7 @@ async function run(t, sdk, fault, id = "codex") {
 	assert.equal(state.requests.length, fault ? 21 : 42);
 	assert.equal(
 		lines(join(root, "scope-reads")).length,
-		fault ? 9 + 9 * launched.length : 48,
+		fault ? 9 + 9 * launched.length + (beforeLaunch ? 3 : 0) : 48,
 	);
 	const text = logs().join("\n");
 	assert.doesNotMatch(
@@ -159,10 +416,16 @@ async function run(t, sdk, fault, id = "codex") {
 		const failure = Boolean(fault) && name === id;
 		const delivered =
 			!failure ||
+			fault === "lost-terminal" ||
 			fault === "wrong-model" ||
 			fault === "unsettled-pi" ||
 			fault === "upstream-failed";
 		assert.equal(on("key").length, Number(delivered || fault === "wrong-key"));
+		assert.deepEqual(
+			on("sync-open").map((row) => row.pid),
+			on("key").map((row) => row.pid),
+		);
+		for (const current of on("current")) assert.equal(current.template, name);
 		assert.equal(
 			on("late-refused").length,
 			Number(failure && fault === "no-admission"),
@@ -237,9 +500,18 @@ async function run(t, sdk, fault, id = "codex") {
 				assert.equal(
 					on("current").length,
 					Number(
-						!["unavailable", "no-receiver", "different-model"].includes(fault),
+						![
+							"unavailable",
+							"no-receiver",
+							"different-model",
+							"expired",
+							"duplicate-at-intent",
+						].includes(fault),
 					),
 				);
+			} else if (fault === "lost-terminal") {
+				assert.equal(on("terminal")[0].status, "completed");
+				assert.equal(on("model").length, 1);
 			} else if (fault === "upstream-failed") {
 				assert.equal(on("upstream").length, 1);
 				assert.equal(on("model").length, 0);
@@ -373,9 +645,23 @@ async function run(t, sdk, fault, id = "codex") {
 		);
 		assert.deepEqual(trace(), rows);
 		assert.equal(logs().join("\n"), text);
-		assert.equal(activated, launched.length);
+		assert.equal(activated, launched.length + Number(beforeLaunch));
 	}
 }
+for (const [fault, id] of [
+	["projection", "codex"],
+	["missing-in-batch", "pi"],
+	["duplicate-in-batch", "pi"],
+	["wrong-in-batch", "pi"],
+	["extra-after-batch", "codex"],
+	["raw-drift", "codex"],
+	["other-key", "codex"],
+	["rotated-after-batch", "claude"],
+	["duplicate-at-intent", "pi"],
+	["lost-terminal", "opencode"],
+])
+	test("ordinary V4 trial scope: " + fault, (t) => run(t, false, fault, id));
+
 test("ordinary V4 original signed Turn via three Native drivers", (t) =>
 	run(t, false));
 test("ordinary V4 original signed Turn via three SDK drivers", (t) =>

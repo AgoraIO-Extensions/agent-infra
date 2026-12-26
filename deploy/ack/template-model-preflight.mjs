@@ -1124,8 +1124,13 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		measurement?.checkInitialSigner(initialMeasurement, privateKey);
 		const publicKey = createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
 		const serviceToken = await readTemplateServiceToken(job);
-		const modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
-		if (!/^[\x21-\x7e]{32,4096}$/u.test(modelCredential)) throw new Error("MODEL_CREDENTIAL_INVALID");
+		// A p3 installation neither mounts this credential nor uses the
+		// production sender. Only its runner needs it at Turn delivery.
+		let modelCredential;
+		if (!install) {
+			modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
+			if (!/^[\x21-\x7e]{32,4096}$/u.test(modelCredential)) throw new Error("MODEL_CREDENTIAL_INVALID");
+		}
 		const { modelEndpoint, expectedNodePrefix, expectedReply } = effectiveTemplatePreflightRuntimeInputs(job);
 		const modelConfig = JSON.stringify({
 			schemaVersion: 4,

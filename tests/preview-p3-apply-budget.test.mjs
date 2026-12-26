@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
-import { isolate } from "./support/p3-initial-results.mjs";
+import { isolate, trialKeySha256 } from "./support/p3-initial-results.mjs";
 import { fixedP3App, p3AppSource } from "./support/p3-model-egress.mjs";
 import { reviewedInstall } from "./support/p3-reviewed-preflight.mjs";
 import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
@@ -190,6 +190,7 @@ for (const [name, fault, reads, outer, inner, complete] of [
 					log: fd,
 					assertMaterialsCurrent() {
 						activations++;
+						return { keySha256: trialKeySha256 };
 					},
 					env: {
 						...input.env,
