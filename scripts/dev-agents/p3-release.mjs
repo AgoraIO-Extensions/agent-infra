@@ -14,6 +14,7 @@ import {
 	realpathSync,
 	writeFileSync,
 } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -973,6 +974,195 @@ function checkLedger(dir, expected, claim) {
 	assert.deepEqual(entries, new Set(expected.keys()));
 	for (const [name, text] of expected) {
 		assert(readMarker(join(dir, name)) === text);
+	}
+}
+
+// The installer cannot select an Actions number, supply a success flag or
+// obtain the submitter. Resolve the original worker and its durable response
+// here. Only this reader has access to the assignment, ledger and Apply log.
+export function readP3InstalledApply() {
+	try {
+		const dir = join(userInfo().homedir, folder);
+		// This probe can only require the stronger path. No file, including
+		// an interrupted reservation, grants access to later stages.
+		if (!lstatSync(dir, { throwIfNoEntry: false })) return;
+		checkDirectory(dir);
+		if (
+			!readdirSync(dir).some((name) =>
+				/^(?:deploy\.|(?:submit|response)\.deploy(?:\.|$))/.test(name),
+			)
+		)
+			return;
+		const live = localSources();
+		const { get, thread, root } = scope(live);
+		const caller = readP3Caller(live, thread, root);
+		const executor = mainHead(get);
+		const ledger = new Map();
+		function original(name) {
+			const text = readMarker(join(dir, name));
+			ledger.set(name, text);
+			return text;
+		}
+		const text = original("deploy.intent");
+		const intent = JSON.parse(text);
+		const id = Number(original("deploy.run"));
+		assert(
+			sha.test(intent.head) &&
+				positive(intent.at) &&
+				positive(id) &&
+				id > preparedRun &&
+				findReceipt(dir, id) === "deploy",
+		);
+		original("submit.deploy");
+		original("response.deploy");
+		const submitted = receipt(dir, "deploy", id, intent);
+		const actor = live.github("user").id;
+		assert(positive(actor));
+
+		// Check the old grant at the two recorded instants only. Its end is
+		// never a deadline or a start for a new post-install operation.
+		const review = installation(get, intent.head, caller, "reserve", intent.at);
+		review.check("reserve", intent.at, caller.expiresAt);
+		review.check("deploy", submitted, caller.expiresAt);
+		const history = reviewedPermit(get, intent.head, caller, [recoveryHead]);
+		assert(history.merge === originalHead && history.number === 6060);
+		const writes = writeQueue(get, history.start);
+		assert(writes.length === historicalPairs.size + 1);
+		const prior = new Map();
+		const now = live.now();
+		let previous = history.start;
+		for (const [number, [stem, head]] of historicalPairs) {
+			const raw = original(`${stem}.intent`);
+			const response = original(`${stem}.run`);
+			const request = JSON.parse(raw);
+			const listed = writes.find((row) => row.id === number);
+			assert(
+				response === `${number}\n` &&
+					request.head === head &&
+					request.step === (number === preparedRun ? steps[1] : steps[0]) &&
+					request.at >= previous &&
+					raw ===
+						JSON.stringify({
+							step: request.step,
+							...(stem === recoveryStem && {
+								previousRun: originalRun,
+								previousAttempt: 1,
+							}),
+							merge: originalHead,
+							head,
+							actorDigest: actorDigest(actor),
+							at: request.at,
+						}),
+			);
+			checkTime(request.at, history.start);
+			checkRun(
+				listed,
+				number,
+				request,
+				actor,
+				number === originalRun ? "failure" : "success",
+				now,
+			);
+			previous = Date.parse(listed.updated_at);
+			prior.set(`${stem}.intent`, raw);
+			prior.set(`${stem}.run`, response);
+		}
+		assert(
+			intent.at >= previous &&
+				submitted <= now &&
+				text ===
+					JSON.stringify(
+						intentFor(
+							{ step: "deploy" },
+							caller,
+							intent.head,
+							review.scope,
+							actor,
+							preparedRun,
+							intent.at,
+							commitment([history, ...prior]),
+						),
+					),
+		);
+		const route = `actions/runs/${id}`;
+		const run = get(route);
+		const attempt = get(`${route}/attempts/1`);
+		const listed = writes.find((row) => row.id === id);
+		for (const row of [run, attempt, listed]) {
+			checkRun(row, id, { ...intent, at: submitted }, actor, "success", now);
+			assert(
+				positive(row.workflow_id) &&
+					row.workflow_id === run.workflow_id &&
+					row.triggering_actor.id === actor &&
+					row.created_at === run.created_at &&
+					row.updated_at === run.updated_at,
+			);
+		}
+		assert(
+			attempt.run_started_at === run.run_started_at &&
+				Date.parse(run.run_started_at) >= Date.parse(run.created_at) &&
+				Date.parse(run.run_started_at) <= Date.parse(run.updated_at) &&
+				writes.every((row) => row.workflow_id === run.workflow_id),
+		);
+		const deployed = confirmedDeployment(get, run, "install", live);
+		assert(
+			deployed.p3.previousRun === preparedRun &&
+				deployed.p3.validUntil === undefined,
+		);
+		function checkAssignment() {
+			try {
+				checkLedger(dir, ledger);
+				assert.deepEqual(readP3Caller(live, thread, root), caller);
+			} catch {
+				throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			}
+		}
+		function checkCurrent() {
+			try {
+				checkIdle(get);
+				assert.deepEqual(writeQueue(get, history.start), writes);
+				assert(mainHead(get) === executor && live.github("user").id === actor);
+			} catch {
+				throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			}
+			checkAssignment();
+		}
+		checkAssignment();
+		const facts = Object.freeze({
+			sourceSha: source,
+			taskId: caller.taskId,
+			run: id,
+			attempt: 1,
+			executorSha: run.head_sha,
+			completedAt: Date.parse(run.updated_at),
+			revision: deployed.revision,
+			configurationSha256: deployed.p3.configuration,
+			configurationVersion: review.scope.configurationVersion,
+			materialVersion: review.scope.materialVersion,
+			reviewId: review.scope.reviewId,
+			reviewBlob: review.scope.blob,
+			installationSha256: review.scope.installationSha256,
+			namespaceUidSha256: review.scope.namespaceUidSha256,
+			bindingSha256: caller.bindingSha256,
+			start: caller.start,
+			expiresAt: caller.expiresAt,
+		});
+		// Selection consumes the verified previous number and current protected
+		// head. The installed executor is allowed to be an ancestor of it.
+		async function select(stage) {
+			assert(stage === "ordinary" || stage === "codex");
+			assert((await live.p3Reuse(executor, id, stage)) === true);
+			checkCurrent();
+		}
+		return Object.freeze({
+			facts,
+			executor,
+			select,
+			checkCurrent,
+			checkAssignment,
+		});
+	} catch {
+		throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 	}
 }
 

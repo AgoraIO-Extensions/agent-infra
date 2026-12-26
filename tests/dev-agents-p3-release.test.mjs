@@ -11,11 +11,34 @@ import fs, {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { pack } from "../deploy/ack/preflight-results.ts";
+import {
+	configurationArchiveBytes,
+	configurationVersionBytes,
+	initialRegistryKey,
+	initialRegistryOperation,
+	initialRegistryPublication,
+	previewConfigurationArchivePath,
+	previewConfigurationBindingKey,
+	previewConfigurationMarker,
+	previewConfigurationPackageBinding,
+	previewConfigurationPackageKey,
+	previewConfigurationVersionPath,
+	provisionPreviewConfigurationFile,
+} from "../deploy/ack/preview-configuration-package.ts";
+import {
+	ordinaryDiffDigest,
+	ordinaryPackageSnapshot,
+	previewOrdinaryDiffPath,
+} from "../deploy/ack/preview-ordinary-diff.ts";
+import { readReviewedP3Scope } from "../deploy/ack/preview-p3-scope.ts";
+import { suppliedInitialRegistry } from "../deploy/ack/registry-bootstrap.ts";
 import { previewBrowserBinding } from "../deploy/release/standard-browser.mjs";
 import { evaluate } from "../scripts/dev-agents/guard.mjs";
 import { handle } from "../scripts/dev-agents/hook.mjs";
@@ -29,7 +52,10 @@ import {
 } from "../scripts/dev-agents/p3-caller.mjs";
 import { p3Request, runP3 } from "../scripts/dev-agents/p3-release.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
-import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
+import {
+	postInstallOriginFixture,
+	reviewedP3Fixture,
+} from "./support/p3-reviewed-scope.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -3788,4 +3814,1194 @@ test("an original response id cannot be rebound to a second intent even when the
 	);
 	await assert.rejects(f.cancel());
 	assert.equal(f.state.posts.length, 1);
+});
+
+function deploymentJobs(run, revision) {
+	const entry = sourceJobs(run);
+	for (const job of entry.jobs) {
+		job.id += revision * 1000;
+		if (job.name === "candidate") job.name = "candidate / candidate";
+		const skipped = [
+			"invalid_slot",
+			"namespace_source",
+			"status",
+			"write / cleanup_images",
+		].includes(job.name);
+		job.conclusion = skipped ? "skipped" : "success";
+		job.steps = skipped
+			? []
+			: [
+					{
+						status: "completed",
+						conclusion: "success",
+						name:
+							job.name === "write / apply"
+								? "Apply preview command"
+								: "Set up job",
+					},
+				];
+	}
+	return entry;
+}
+
+// Use the real prior release selector and Daily reader. The fixture resolves
+// its own synthetic parent once and serves the original members from ZIP.
+async function installerSelector(t) {
+	const x = p3Release(t);
+	x.prior.push(x.prepare);
+	const clock = t.mock.method(Date, "now", () => start);
+	try {
+		await x.execute();
+	} finally {
+		clock.mock.restore();
+	}
+	const parent = JSON.parse(readFileSync(x.parentFile));
+	const release = JSON.parse(readFileSync(x.output));
+	const exec = childProcess.execFileSync;
+	t.after(() => {
+		assert.deepEqual(x.dispatches, []);
+		assert.deepEqual(x.mirrorDispatches, []);
+	});
+	return (state, branch) => {
+		const prior = { ...state.current, name: "Deploy preview" };
+		x.replies.get("git/ref/heads/main").object.sha = branch.commit.sha;
+		x.replies.set("compare/" + prior.head_sha + "..." + branch.commit.sha, {
+			status: "ahead",
+		});
+		x.replies.set("actions/workflows/deploy-preview.yml", {
+			id: prior.workflow_id,
+			name: prior.name,
+			path: workflow,
+		});
+		const route = "actions/runs/" + prior.id;
+		x.replies.set(route, prior);
+		x.replies.set(route + "/attempts/1", structuredClone(prior));
+		const success = (name) => [
+			{ name, status: "completed", conclusion: "success" },
+		];
+		const jobs = [
+			x.job(prior, "prepare", 1, 4, success("Upload resolved preview release")),
+			x.job(prior, "write / apply", 2, 5, success("Apply preview command")),
+		];
+		const preparedAt = new Date(
+			Date.parse(prior.run_started_at) + 1000,
+		).toISOString();
+		Object.assign(jobs[0], {
+			started_at: prior.run_started_at,
+			completed_at: preparedAt,
+		});
+		Object.assign(jobs[1], {
+			started_at: preparedAt,
+			completed_at: prior.updated_at,
+		});
+		x.replies.set(route + "/attempts/1/jobs?per_page=100", x.jobs(jobs));
+		Object.assign(parent, { parentRunId: prior.id, previousRun: prepared });
+		const receipts = x.artifacts(prior, [
+			["preview-parent-source-1", "preview-parent-source.json", parent],
+			["preview-release-1", "preview-release.json", release],
+		]);
+		const daily = {
+			id: 63,
+			name: "Daily Gate",
+			path: ".github/workflows/daily-gate.yml",
+		};
+		const run = x.run(
+			42,
+			daily,
+			"workflow_dispatch",
+			"main | daily-gate | " + source,
+			1,
+		);
+		x.replies.set("actions/workflows/daily-gate.yml", daily);
+		x.replies.set("actions/workflows/63/runs?branch=main&per_page=100", {
+			workflow_runs: [run],
+		});
+		x.replies.set("actions/runs/42", run);
+		const admitted = x.artifacts(run, [
+			[
+				"daily-gate-" + source + "-1",
+				"daily.json",
+				{
+					sourceSha: source,
+					validatorSha: run.head_sha,
+					result: "success",
+					run: "42",
+					attempt: "1",
+				},
+			],
+		]);
+		const archives = new Map();
+		for (const item of [
+			...receipts,
+			...x.prepareArtifacts,
+			...x.mirrorArtifacts,
+			...admitted,
+		]) {
+			const { file, value } = x.files.get(item.id);
+			writeFileSync(join(x.env.RUNNER_TEMP, file), JSON.stringify(value));
+			const zip = exec("zip", ["-q", "-", file], { cwd: x.env.RUNNER_TEMP });
+			item.size_in_bytes = zip.length;
+			item.digest = "sha256:" + createHash("sha256").update(zip).digest("hex");
+			archives.set(item.id, zip);
+		}
+		const paths = [];
+		state.artifacts = (args) => {
+			const path = args.at(-1).slice(repo.length + 7);
+			paths.push(path);
+			const zip = /^actions\/artifacts\/(\d+)\/zip$/.exec(path);
+			if (zip) return archives.get(Number(zip[1]));
+			const named =
+				/^actions\/runs\/(\d+)\/artifacts\?name=(.+)&per_page=2$/.exec(path);
+			if (named) {
+				const artifacts = x.replies
+					.get("actions/runs/" + named[1] + "/artifacts?per_page=100")[0]
+					.artifacts.filter((row) => row.name === named[2]);
+				return Buffer.from(
+					JSON.stringify({ artifacts, total_count: artifacts.length }),
+				);
+			}
+			assert(!path.includes("dispatches"));
+			return Buffer.from(
+				JSON.stringify(x.actions.api(path, args.includes("--paginate"))),
+			);
+		};
+		return { paths, run, prior };
+	};
+}
+
+// This fixture cannot supply a run, select an issuer, replace the ledger or
+// approve a package through the CLI. Only the missing release-holder observation
+// is supplied in process at the same boundary as the authenticated result.
+function isolateCurrent(t) {
+	const url = new URL("../scripts/dev-agents/p3-release.mjs", import.meta.url)
+		.href;
+	const adapter =
+		"data:text/javascript," +
+		encodeURIComponent(
+			`import { readP3InstalledApply as original } from ${JSON.stringify(url)};
+		export function readP3InstalledApply(){
+			const confirmed=original();
+			return confirmed && globalThis.testP3Decision ? Object.freeze({...confirmed,readCurrent:globalThis.testP3Decision}) : confirmed;
+		}`,
+		);
+	const hooks = registerHooks({
+		resolve(s, c, next) {
+			if (
+				c.parentURL?.endsWith("/preview-p3-post-install.ts") &&
+				s.endsWith("/p3-release.mjs")
+			)
+				return next(adapter, c);
+			return next(s, c);
+		},
+	});
+	t.after(() => hooks.deregister());
+}
+
+async function currentSource(t, { stage = "ordinary", delay = 25000 } = {}) {
+	const originalExec = childProcess.execFileSync;
+	const attach = await installerSelector(t);
+	const installedAt = Date.parse("2026-12-25T23:59:30Z");
+	const f = remainingInstall(
+		t,
+		(record) => {
+			record.expiresAt = installedAt + 900000;
+		},
+		installedAt,
+	);
+	const { facts, state, review } = f;
+	const { installationId, clusterUid, record, executorSha } = review;
+	const { materialVersion, configurationVersion, namespace } = record;
+	const { reviewId } = readReviewedP3Scope(
+		review.get,
+		executorSha,
+		"reserve",
+		installedAt,
+	);
+	assert.equal(await f.reserve(), null);
+	facts.now += 1000;
+	assert.deepEqual(await f.submit(), { id: state.id, submission: "received" });
+	f.finish("success");
+	const run = state.id;
+	const revision = 9;
+	const completedAt = facts.now + 8000;
+	for (const row of [state.current, state.first]) {
+		row.run_started_at = row.created_at;
+		row.updated_at = new Date(completedAt).toISOString();
+		row.workflow_id = facts.runs[0].workflow_id;
+	}
+	const jobs = deploymentJobs(state.current, revision);
+	state.jobs.set(run, jobs);
+	const apply = jobs.jobs.find((job) => job.name === "write / apply");
+	const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+	const digestOf = (values) => hash(JSON.stringify(values));
+	const b64 = (value) =>
+		Buffer.from(
+			typeof value === "string" ? value : JSON.stringify(value),
+		).toString("base64");
+	const material = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		namespaceUid,
+		version: materialVersion,
+	};
+	const capacity = b64({ sessions: 1 });
+	const identities = ".secrets/p3/config/api/deployment-identities.json";
+	const before = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		namespaceUid,
+		sourceSha: source,
+		version: configurationVersion,
+		files: {
+			"values-p3.yaml": b64("slot: p3"),
+			"values-generic-chart-p3.yaml": b64("{}"),
+			"environments/p3/lane.json": b64({
+				environment: "p3",
+				namespace,
+				release: "agent-infra",
+				cluster: { kubeSystemUid: clusterUid },
+				images: { pullSecret: "test-pull" },
+			}),
+			"environments/p3/certificate.json": b64({}),
+			"environments/p3/deploy-materials.json": b64({
+				...material,
+				files: { "material/pull.json": "json" },
+			}),
+			".secrets/p3/material/installation.json": b64({
+				schemaVersion: 1,
+				environment: "p3",
+				namespace,
+				installationId,
+				namespaceUid,
+			}),
+			".secrets/p3/secrets.json": b64({
+				items: {
+					"test-pull": { keys: { ".dockerconfigjson": "material/pull.json" } },
+				},
+			}),
+			".secrets/p3/evidence.json": b64({}),
+			".secrets/p3/config/worker/session-capacity.json": capacity,
+			[identities]: b64({ subjects: {} }),
+		},
+	};
+	const archived = gzipSync(JSON.stringify(before), { level: 1 });
+	const originalBinding = previewConfigurationPackageBinding(before, archived);
+	const configuration = originalBinding.packageSha256;
+	const deployment = {
+		slot: "p3",
+		command: "deploy",
+		passed: true,
+		executor: {
+			dispatchSha: executorSha,
+			sha: executorSha,
+			relation: "dispatch",
+		},
+		revision,
+		sourceSha: source,
+		p3: {
+			stage: "install",
+			run,
+			attempt: 1,
+			previousRun: prepared,
+			configuration,
+		},
+	};
+	const log = f.prefix + "actions/jobs/" + apply.id + "/logs";
+	state.logs.set(log, JSON.stringify(deployment));
+	const control = "agent-infra-preview-control";
+	const prefix = "agent-infra.agora.io/";
+	const object = (
+		name,
+		digit,
+		resourceVersion,
+		data,
+		annotations = {},
+		ns = control,
+	) => ({
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name,
+			namespace: ns,
+			uid: digit.repeat(8) + "-1111-4111-8111-111111111111",
+			resourceVersion,
+			annotations,
+		},
+		data,
+	});
+	const old = object(
+		"p3-input-source",
+		"1",
+		"10",
+		{
+			[previewConfigurationPackageKey]: archived.toString("base64"),
+			[previewConfigurationBindingKey]: b64(originalBinding),
+		},
+		{ [previewConfigurationMarker]: installationId },
+	);
+	const sourceIdentity = {
+		uid: old.metadata.uid,
+		resourceVersion: old.metadata.resourceVersion,
+	};
+	const files = {
+		...before.files,
+		[previewConfigurationArchivePath]: configurationArchiveBytes(
+			before,
+			archived,
+		).toString("base64"),
+		[previewConfigurationVersionPath]: configurationVersionBytes(
+			before,
+			archived,
+		).toString("base64"),
+	};
+	const packed = gzipSync(JSON.stringify(files));
+	const binding = {
+		slot: "p3",
+		p3Stage: "install",
+		commit: source,
+		run: String(run),
+		attempt: "1",
+		previousRun: prepared,
+		previousAttempt: 1,
+		previousVersion: "55555555-5555-4555-8555-555555555555",
+		configurationVersion,
+		configurationSha256: configuration,
+		sha256: hash(packed),
+		reviewId,
+		sourceIdentity,
+	};
+	const supplied = Buffer.from(JSON.stringify({ synthetic: true }));
+	const operation = initialRegistryOperation(
+		before,
+		sourceIdentity.uid,
+		reviewId,
+		executorSha,
+		binding.previousVersion,
+	);
+	const receipt = hash("test create receipt");
+	const retained = b64({
+		reviewId,
+		executorSha,
+		previousVersion: binding.previousVersion,
+		operation,
+		receipt,
+		supplied: suppliedInitialRegistry(operation, receipt, supplied),
+	});
+	old.data[initialRegistryKey] = retained;
+	binding.initialRegistrySha256 = initialRegistryPublication(
+		sourceIdentity,
+		configuration,
+		retained,
+		String(run),
+		"1",
+	);
+	const target = object("p3-deploy-input", "2", "20", {
+		"inputs.gz": packed.toString("base64"),
+		"binding.json": b64(binding),
+	});
+	const status = object(
+		"preview-slot-status",
+		"3",
+		"30",
+		Object.fromEntries(
+			Object.entries({
+				state: "deployed",
+				slot: "p3",
+				branch: "main",
+				sourceSha: source,
+				namespaceUid,
+				configurationVersion,
+				revision: String(revision),
+				runId: String(run),
+				attempt: "1",
+			}).map(([name, value]) => [name, b64(value)]),
+		),
+		{},
+		namespace,
+	);
+	const materialBinding = JSON.stringify({
+		initialRegistry: { source: sourceIdentity, encoded: retained },
+		...material,
+		configSha256: digestOf({
+			files: [["material/pull.json", "json"]],
+			keys: [
+				JSON.stringify([
+					"test-pull",
+					".dockerconfigjson",
+					"material/pull.json",
+				]),
+			],
+		}),
+		clusterUid,
+	});
+	const delivery = JSON.stringify({
+		"material/pull.json": supplied.toString("base64"),
+	});
+	const materials = object(
+		"p3-deploy-material-source",
+		"4",
+		"40",
+		{ "binding.json": b64(materialBinding), "material.json": b64(delivery) },
+		{ [prefix + "preview-deploy-material-source"]: "p3" },
+	);
+	const active = {
+		metadata: {
+			name: namespace,
+			uid: namespaceUid,
+			labels: {
+				[prefix + "environment"]: "p3",
+				[prefix + "preview-status"]: "ready",
+				[prefix + "bootstrap-id"]: installationId,
+			},
+		},
+	};
+	const cluster = { metadata: { name: "kube-system", uid: clusterUid } };
+	const userInfo = {
+		username: "synthetic-installer",
+		groups: ["test-installers"],
+	};
+	const auth = {
+		kind: "SelfSubjectReview",
+		apiVersion: "authentication.k8s.io/v1",
+		status: { userInfo },
+	};
+	const values = {
+		previewSlot: {
+			slot: "p3",
+			sourceSha: source,
+			branch: "main",
+			runId: String(run),
+			attempt: "1",
+		},
+		postgres: { bootstrapInstallationId: installationId },
+		agentWorkloadScheduling: {
+			enabled: true,
+			compute: "eci",
+			architecture: "amd64",
+		},
+		sessionRuntimeScheduling: {
+			enabled: true,
+			compute: "eci",
+			architecture: "amd64",
+		},
+		configuration: {
+			api: {},
+			worker: {
+				"session-capacity.json": capacity,
+				"execution-capacity-profiles.json": b64({}),
+			},
+		},
+	};
+	const snapshot = {
+		source,
+		capacity: hash(Buffer.from(capacity, "base64")),
+		files: {
+			"worker/execution-capacity-profiles.json": b64({}),
+			["evidence/capacity/" + hash("{}") + ".json"]: b64({}),
+		},
+	};
+	for (const id of ["codex", "claude", "opencode", "pi"]) {
+		const name = "template-validation-" + id + ".json";
+		values.configuration.api[name] = b64({ id });
+		snapshot.files["api/" + name] = b64({ id });
+		snapshot.files["evidence/template-validation/" + id + "/candidate.json"] =
+			b64({
+				templateId: id,
+				validatedAt: installedAt,
+				validUntil: installedAt + 3600000,
+			});
+		snapshot.files["evidence/template-validation/" + id + "/preflight.json"] =
+			b64({ id });
+	}
+	values.deploymentPreflightResults = pack(snapshot, []);
+	const now = installedAt + delay;
+	facts.now = now;
+	const start = now - 1000;
+	const expiresAt = now + 1200000;
+	const next = structuredClone(before);
+	next.version = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+	next.files[identities] = b64({
+		subjects: { owner: { userId: "synthetic-login" } },
+	});
+	const descriptor = {
+		schemaVersion: 1,
+		kind: "p3-ordinary-diff",
+		previousApply: {
+			run,
+			attempt: 1,
+			creator: { run, attempt: 1 },
+			source: sourceIdentity,
+			snapshot: ordinaryPackageSnapshot(before, revision),
+		},
+		diffDigest: ordinaryDiffDigest(before, next),
+		purpose: "record the first login",
+		startsAt: start,
+		expiresAt,
+	};
+	next.files[previewOrdinaryDiffPath] = b64(descriptor);
+	const proposed = ordinaryPackageSnapshot(next, revision);
+	const bytes = gzipSync(JSON.stringify(next), { level: 9 });
+	const objectHash = ({ metadata }) =>
+		digestOf([metadata.uid, metadata.resourceVersion]);
+	const approval = {
+		stage,
+		taskId: facts.dispatch.task_id,
+		revokedAt: null,
+		bindingSha256: record.bindingSha256,
+		installerSha256: hash(userInfo.username),
+		installerGroupsSha256: digestOf(userInfo.groups),
+		previousApply: {
+			materialsSha256: descriptor.previousApply.snapshot.materialsSha256,
+			manifestSha256: descriptor.previousApply.snapshot.manifestSha256,
+			run,
+			attempt: 1,
+			executorSha,
+			completedAt,
+			revision,
+			reviewId,
+			sourceSha256: objectHash(old),
+			targetSha256: objectHash(target),
+			statusSha256: objectHash(status),
+			archiveSha256: hash(
+				Buffer.from(values.deploymentPreflightResults, "base64"),
+			),
+			configurationVersion,
+			packageSha256: configuration,
+			materialVersion,
+			materialSha256: digestOf([
+				objectHash(materials),
+				hash(materialBinding),
+				hash(delivery),
+			]),
+		},
+		ordinary: {
+			descriptorSha256: digestOf(descriptor),
+			purposeSha256: hash(descriptor.purpose),
+			diffDigest: descriptor.diffDigest,
+			configurationVersion: next.version,
+			packageSha256: hash(bytes),
+			ordinaryPackageSha256: proposed.ordinaryPackageSha256,
+			materialVersion,
+			materialsSha256: proposed.materialsSha256,
+			manifestSha256: proposed.manifestSha256,
+		},
+		start,
+		expiresAt,
+		businessUntil: now + 900000,
+		closeoutMs: 60000,
+		workMs: {
+			configuration: 10000,
+			materials: 10000,
+			reserve: 10000,
+			deploy: 10000,
+			precheck: 10000,
+			prepare: 10000,
+			publish: 10000,
+			apply: 10000,
+		},
+	};
+
+	const native = childProcess.execFileSync;
+	const initial = { ...review, responses: structuredClone(review.responses) };
+	const provider = stage === "ordinary" ? undefined : stage;
+	const rule = provider
+		? { purpose: "6045-p3-post-install-pair", provider }
+		: { purpose: "6045-p3-post-install-ordinary" };
+	// Neither static document contains the run, the approved change nor its window.
+	const reviewed = postInstallOriginFixture(
+		t,
+		Buffer.from(JSON.stringify(rule, null, 2) + "\n"),
+		{ advance: true, now: installedAt + 5000, initial, provider },
+	);
+	const path =
+		".github/p3-post-install-6045-" +
+		(provider ? "pair-" + provider : "ordinary") +
+		".json";
+	const { pr, gate, base, merge, reviewedHead, blob, mergedAt } = reviewed;
+	approval.executorSha = reviewed.executorSha;
+	approval.reviewId = digestOf([
+		repo,
+		path,
+		String(pr.number),
+		base,
+		reviewedHead,
+		String(gate.id),
+		String(Date.parse(gate.completed_at)),
+		merge,
+		String(mergedAt),
+		blob,
+	]);
+	if (provider) delete approval.ordinary;
+	const selected = attach(state, reviewed.branch);
+	const priorPath = "contents/" + permit + "?ref=" + executorSha;
+	review.responses.set(priorPath, f.sources.github(f.prefix + priorPath));
+	facts.branch = reviewed.branch;
+	review.responses.set("branches/main", reviewed.branch);
+	const publicRead = childProcess.execFileSync;
+	const environment = process.env;
+	const config = join(f.sources.home, "synthetic-config");
+	process.env = { ...environment, AGENT_INFRA_KUBECONFIG: config };
+	const releases = [
+		{
+			name: "agent-infra",
+			namespace,
+			status: "deployed",
+			revision: String(revision),
+		},
+	];
+	const io = {
+		puts: [],
+		reads: [],
+		current: structuredClone(old),
+		rights: "yes",
+	};
+	t.mock.method(childProcess, "execFileSync", (bin, args, opts) => {
+		if (bin === "git" || bin === "/usr/bin/curl") {
+			if (bin === "/usr/bin/curl") io.beforePublic?.(reviewed.reads.length + 1);
+			return publicRead(bin, args, opts);
+		}
+		if (bin === "kubectl") {
+			assert.deepEqual(args.slice(0, 3), [
+				"--kubeconfig",
+				config,
+				"--request-timeout=20s",
+			]);
+			return kube(args.slice(3), opts.input);
+		}
+		if (bin === "helm") {
+			assert.deepEqual(args.slice(0, 2), ["--kubeconfig", config]);
+			assert.deepEqual(args.slice(-4), [
+				"--namespace",
+				namespace,
+				"-o",
+				"json",
+			]);
+			const list = args[2] === "list";
+			assert.deepEqual(
+				args.slice(2, -4),
+				list
+					? ["list", "--all", "--filter", "^agent-infra$"]
+					: ["get", "values", "agent-infra", "--revision", String(revision)],
+			);
+			return JSON.stringify(list ? releases : values);
+		}
+		return native(bin, args, opts);
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		process.env = environment;
+		// Both original transports wrap execFileSync. Clear the nested
+		// trackers before the next case builds its own independent graph.
+		t.mock.reset();
+		childProcess.execFileSync = originalExec;
+		syncBuiltinESMExports();
+		assert.equal(state.posts.length, 1);
+	});
+	const expected = {
+		version: before.version,
+		resourceVersion: sourceIdentity.resourceVersion,
+	};
+	const kube = (args, body) => {
+		const cmd = args.join(" ");
+		if (args[0] === "replace") {
+			assert.equal(cmd, "replace -f - -o name");
+			const replacement = JSON.parse(body);
+			io.puts.push(structuredClone(replacement));
+			assert.deepEqual(replacement.metadata, old.metadata);
+			if (io.interrupt) throw Error("interrupted before response");
+			io.current = replacement;
+			io.current.metadata.resourceVersion = "51";
+			io.afterPut?.();
+			if (io.lost) throw Error("response lost");
+			return io.reply ?? "secret/p3-input-source";
+		}
+		io.reads.push(cmd);
+		io.onRead?.(cmd);
+		const objects = new Map([
+			["get namespace kube-system -o json", cluster],
+			["get namespace " + namespace + " -o json", active],
+			[
+				"get secret p3-input-source -n " +
+					control +
+					" --ignore-not-found -o json",
+				io.current,
+			],
+			["get secret p3-deploy-input -n " + control + " -o json", target],
+			["get secret preview-slot-status -n " + namespace + " -o json", status],
+			[
+				"get secret p3-deploy-material-source -n " + control + " -o json",
+				materials,
+			],
+			["auth whoami -o json", auth],
+		]);
+		if (cmd === "auth can-i update secret/p3-input-source -n " + control)
+			return io.rights;
+		assert(objects.has(cmd), "unexpected installer read");
+		return JSON.stringify(objects.get(cmd));
+	};
+	const inbox = join(f.sources.home, ".local/state/agent-infra/private/inbox");
+	mkdirSync(inbox, { recursive: true, mode: 0o700 });
+	const file = join(inbox, "package.gz");
+	writeFileSync(file, bytes, { mode: 0o600 });
+	const argv = process.argv;
+	t.after(() => {
+		process.argv = argv;
+		delete globalThis.testP3Decision;
+	});
+	const provision = async () => {
+		process.argv = [
+			argv[0],
+			"deploy/ack/preview-configuration-package.ts",
+			"provision",
+			"p3",
+			file,
+			expected.version,
+			expected.resourceVersion,
+		];
+
+		try {
+			return await provisionPreviewConfigurationFile();
+		} finally {
+			f.untouched();
+		}
+	};
+	const deadline =
+		approval.businessUntil -
+		approval.closeoutMs -
+		Object.values(approval.workMs).reduce((sum, ms) => sum + ms, 0);
+	io.currentReads = 0;
+	globalThis.testP3Decision = () => {
+		io.currentReads++;
+		io.onCurrent?.();
+		return approval;
+	};
+	const journal = () =>
+		fs
+			.readdirSync(join(f.dir, ".."))
+			.filter((name) => name.startsWith("p3-6045-ordinary-"));
+	return {
+		...f,
+		now,
+		io,
+		file,
+		selected,
+		reviewed,
+		values,
+		auth,
+		binding,
+		target,
+		materials,
+		old,
+		apply,
+		approval,
+		next,
+		descriptor,
+		b64,
+		provision,
+		deadline,
+		journal,
+	};
+}
+
+test("installer current decision: confirmed Apply, selection and the same live decision precede the private read and replace", async (t) => {
+	isolateCurrent(t);
+	const missing = /PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/;
+	const unconfirmed = /PREVIEW_ORDINARY_WRITE_UNCONFIRMED/;
+	const invalid = /PREVIEW_ORDINARY_SOURCE_INVALID/;
+	const prior = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
+	const stage = /PREVIEW_ORDINARY_STAGE_UNAVAILABLE/;
+	const auth = /PREVIEW_P3_SCOPE_UNVERIFIED/;
+	const readCount = (f, name) =>
+		f.io.reads.filter((row) => row.startsWith("get secret " + name + " "))
+			.length;
+	const original = (f) =>
+		f.selected.paths.filter((p) => p === "actions/runs/42").length;
+	const noWrite = (f) => {
+		assert.deepEqual(f.io.puts, []);
+		assert.deepEqual(f.journal(), []);
+	};
+	await t.test(
+		"ordinary after main advances, acknowledged once and read back on reentry",
+		async (t) => {
+			const f = await currentSource(t);
+			const written = await f.provision();
+			assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);
+			assert.equal(f.io.puts.length, 1);
+			assert.equal(f.reviewed.reads.length, 6);
+			assert.equal(original(f), 2);
+			assert.equal(readCount(f, "p3-input-source"), 3);
+			assert.equal(readCount(f, "p3-deploy-input"), 2);
+			assert.equal(readCount(f, "p3-deploy-material-source"), 2);
+			assert.equal(f.journal().length, 2);
+			assert.equal(
+				f.io.current.data[initialRegistryKey],
+				f.old.data[initialRegistryKey],
+			);
+			fs.unlinkSync(f.file);
+			assert.deepEqual(await f.provision(), written);
+			assert.equal(f.io.puts.length, 1);
+			assert.equal(readCount(f, "p3-input-source"), 4);
+			f.io.current.metadata.resourceVersion = "52";
+			await assert.rejects(f.provision(), unconfirmed);
+			assert.equal(f.io.puts.length, 1);
+		},
+	);
+	await t.test(
+		"no ordinary change checks only the Codex pair and retains the recovery stop",
+		async (t) => {
+			const f = await currentSource(t, { stage: "codex" });
+			fs.unlinkSync(f.file);
+			await assert.rejects(f.provision(), /PREVIEW_P3_RECOVERY_UNPROVEN/);
+			assert.equal(f.reviewed.reads.length, 3);
+			assert.equal(original(f), 1);
+			assert.deepEqual(f.io.reads, []);
+			noWrite(f);
+		},
+	);
+	for (const [label, change, error] of [
+		[
+			"no holder observation despite a confirmed Apply",
+			() => {
+				delete globalThis.testP3Decision;
+			},
+			missing,
+		],
+		[
+			"response absent from the original submit",
+			(f) => fs.unlinkSync(join(f.dir, "response.deploy")),
+			prior,
+		],
+		[
+			"prior attempt time moved",
+			(f) => {
+				f.state.first.run_started_at = new Date(f.now).toISOString();
+			},
+			prior,
+		],
+		[
+			"different Apply job",
+			(f) => {
+				f.apply.conclusion = "failure";
+			},
+			prior,
+		],
+		[
+			"different issuance",
+			(f) => {
+				f.approval.bindingSha256 = "b".repeat(64);
+			},
+			missing,
+		],
+		[
+			"wrong review",
+			(f) => {
+				f.approval.reviewId = "a".repeat(64);
+			},
+			auth,
+		],
+		[
+			"already revoked",
+			(f) => {
+				f.approval.revokedAt = f.now;
+			},
+			missing,
+		],
+		[
+			"equal remaining time",
+			(f) => {
+				f.facts.now = f.deadline;
+			},
+			missing,
+		],
+		[
+			"wrong previous revision",
+			(f) => {
+				f.approval.previousApply.revision++;
+			},
+			missing,
+		],
+		[
+			"Daily no longer reusable",
+			(f) => {
+				f.selected.run.conclusion = "failure";
+			},
+			/Daily Gate reuse unavailable/,
+		],
+		[
+			"selection no longer successful",
+			(f) => {
+				f.selected.prior.conclusion = "failure";
+			},
+			/PREVIEW_CHILD_FAILED/,
+		],
+	])
+		await t.test(
+			label +
+				" denies before even opening the file or reading the control source",
+			async (t) => {
+				const f = await currentSource(t);
+				change(f);
+				fs.unlinkSync(f.file);
+				await assert.rejects(f.provision(), error);
+				assert.deepEqual(f.io.reads, []);
+				noWrite(f);
+			},
+		);
+	for (const [label, change, error] of [
+		[
+			"no update privilege",
+			(f) => {
+				f.io.rights = "no";
+			},
+			invalid,
+		],
+		[
+			"other installer",
+			(f) => {
+				f.auth.status.userInfo.username = "other";
+			},
+			invalid,
+		],
+		[
+			"wrong delivered receipt",
+			(f) => {
+				f.target.data["binding.json"] = f.b64({
+					...f.binding,
+					initialRegistrySha256: "0".repeat(64),
+				});
+			},
+			stage,
+		],
+		[
+			"different material registration",
+			(f) => {
+				f.materials.metadata.resourceVersion = "41";
+			},
+			invalid,
+		],
+		...["normal", "abort"].map((mode) => [
+			"already recorded " + mode + " decision",
+			(f) => {
+				const meta = f.io.current.metadata;
+				meta.annotations["agent-infra.agora.io/p3-ordinary-reclaim"] =
+					JSON.stringify({
+						schemaVersion: 1,
+						mode,
+						uid: meta.uid,
+						resourceVersion: meta.resourceVersion,
+						creator: f.descriptor.previousApply.creator,
+						complete: true,
+					});
+			},
+			invalid,
+		]),
+		[
+			"wrong installer receipt",
+			(f) => {
+				delete f.io.current.data[initialRegistryKey];
+			},
+			stage,
+		],
+		[
+			"same UID but new control version",
+			(f) => {
+				f.io.current.metadata.resourceVersion = "11";
+			},
+			invalid,
+		],
+		[
+			"wrong Helm revision owner",
+			(f) => {
+				f.values.previewSlot.runId = String(prepared);
+			},
+			/PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH/,
+		],
+	])
+		await t.test(
+			label + " prevents decoding even a matching proposal",
+			async (t) => {
+				const f = await currentSource(t);
+				change(f);
+				fs.unlinkSync(f.file);
+				await assert.rejects(f.provision(), error);
+				noWrite(f);
+			},
+		);
+	for (const [label, change, error] of [
+		[
+			"different compressed bytes for identical JSON",
+			(f) => {
+				writeFileSync(f.file, gzipSync(JSON.stringify(f.next), { level: 1 }));
+			},
+			invalid,
+		],
+		[
+			"unreviewed purpose",
+			(f) => {
+				f.approval.ordinary.purposeSha256 = "a".repeat(64);
+			},
+			/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
+		],
+		[
+			"second origin is no longer protected",
+			(f) => {
+				f.io.beforePublic = (n) => {
+					if (n === 4) f.reviewed.branch.protected = false;
+				};
+			},
+			auth,
+		],
+		[
+			"second release check revoked",
+			(f) => {
+				f.io.beforePublic = (n) => {
+					if (n === 4) f.approval.revokedAt = f.now;
+				};
+			},
+			missing,
+		],
+		[
+			"lost issuer during last read",
+			(f) => {
+				f.io.onRead = () => {
+					if (readCount(f, "p3-input-source") === 2)
+						f.io.onCurrent = () => {
+							throw Error("lost issuer");
+						};
+				};
+			},
+			missing,
+		],
+		[
+			"late source drift",
+			(f) => {
+				f.io.onRead = () => {
+					if (readCount(f, "p3-input-source") === 2)
+						f.io.current.metadata.resourceVersion = "20";
+				};
+			},
+			stage,
+		],
+	])
+		await t.test(label + " cannot create a write intent", async (t) => {
+			const f = await currentSource(t);
+			change(f);
+			await assert.rejects(f.provision(), error);
+			noWrite(f);
+		});
+	await t.test(
+		"two matching requests across UTC midnight compete for one original intent",
+		async (t) => {
+			const f = await currentSource(t, { delay: 65000 });
+			assert.notEqual(
+				new Date(f.approval.previousApply.completedAt).getUTCDate(),
+				new Date(f.now).getUTCDate(),
+			);
+			const decisions = await Promise.allSettled([
+				f.provision(),
+				f.provision(),
+			]);
+			const accepted = decisions.filter((r) => r.status === "fulfilled");
+			assert.equal(accepted.length, 1);
+			assert.equal(accepted[0].value.version, f.next.version);
+			const denied = decisions.find((r) => r.status === "rejected");
+			assert.match(
+				denied.reason.message,
+				/PREVIEW_ORDINARY_(WRITE_UNCONFIRMED|STAGE_UNAVAILABLE)/,
+			);
+			assert.equal(f.io.puts.length, 1);
+			assert.equal(f.journal().length, 2);
+		},
+	);
+	await t.test(
+		"interruption before claiming can resume only after the original reads",
+		async (t) => {
+			const f = await currentSource(t);
+			f.io.beforePublic = (n) => {
+				if (n === 4) throw Error("interrupted");
+			};
+			await assert.rejects(f.provision(), auth);
+			noWrite(f);
+			delete f.io.beforePublic;
+			assert.equal((await f.provision()).version, f.next.version);
+			assert.equal(f.reviewed.reads.length, 9);
+			assert.equal(f.io.puts.length, 1);
+		},
+	);
+	await t.test(
+		"time reaches the exclusive bound after claiming and before sending",
+		async (t) => {
+			const f = await currentSource(t);
+			f.io.onCurrent = () => {
+				if (f.journal().length) f.facts.now = f.deadline;
+			};
+			await assert.rejects(f.provision(), missing);
+			assert.equal(f.journal().length, 1);
+			delete f.io.onCurrent;
+			f.facts.now = f.now;
+			await assert.rejects(f.provision(), unconfirmed);
+			assert.deepEqual(f.io.puts, []);
+		},
+	);
+	await t.test(
+		"timely send with a late original reply records only the observed replacement",
+		async (t) => {
+			const f = await currentSource(t);
+			f.facts.now = f.deadline - 1;
+			f.io.afterPut = () => {
+				f.facts.now = f.deadline;
+			};
+			assert.equal((await f.provision()).version, f.next.version);
+			assert.equal(f.journal().length, 2);
+			await assert.rejects(f.provision(), missing);
+			assert.equal(f.io.puts.length, 1);
+		},
+	);
+	for (const [label, change] of [
+		[
+			"no response before mutation",
+			(f) => {
+				f.io.interrupt = true;
+			},
+		],
+		[
+			"lost response after mutation",
+			(f) => {
+				f.io.lost = true;
+			},
+		],
+		[
+			"wrong original object name",
+			(f) => {
+				f.io.reply = "secret/other";
+			},
+		],
+		[
+			"mismatched readback",
+			(f) => {
+				f.io.afterPut = () => {
+					f.io.current.metadata.resourceVersion = "10";
+				};
+			},
+		],
+	])
+		await t.test(
+			label + " reads back once, stays unknown and never resends",
+			async (t) => {
+				const f = await currentSource(t);
+				change(f);
+				await assert.rejects(f.provision(), unconfirmed);
+				assert.equal(readCount(f, "p3-input-source"), 3);
+				assert.equal(f.journal().length, 1);
+				await assert.rejects(f.provision(), unconfirmed);
+				assert.equal(readCount(f, "p3-input-source"), 4);
+				assert.equal(f.journal().length, 1);
+				assert.equal(f.io.puts.length, 1);
+			},
+		);
 });

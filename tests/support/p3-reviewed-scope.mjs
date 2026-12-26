@@ -171,6 +171,7 @@ export function postInstallOriginFixture(
 		now = Date.now(),
 		balance = 60,
 		initial = reviewedP3Fixture(),
+		provider,
 	} = {},
 ) {
 	const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "p3-origin-")));
@@ -186,7 +187,11 @@ export function postInstallOriginFixture(
 	const other = join(root, "other");
 	fs.writeFileSync(other, "base\n");
 	const base = commit("base");
-	const file = join(root, ".github/p3-post-install-6045-ordinary.json");
+	const reviewedPath =
+		provider === undefined
+			? ".github/p3-post-install-6045-ordinary.json"
+			: ".github/p3-post-install-6045-pair-" + provider + ".json";
+	const file = join(root, reviewedPath);
 	fs.writeFileSync(file, bytes);
 	const merge = commit("squash");
 	const reviewedHead = run(
@@ -197,10 +202,7 @@ export function postInstallOriginFixture(
 		"-m",
 		"review",
 	);
-	const blob = run(
-		"rev-parse",
-		merge + ":.github/p3-post-install-6045-ordinary.json",
-	);
+	const blob = run("rev-parse", merge + ":" + reviewedPath);
 	const mergedAt = Math.floor(now / 1000) * 1000 - 2000;
 	const pr = {
 		number: 89,
