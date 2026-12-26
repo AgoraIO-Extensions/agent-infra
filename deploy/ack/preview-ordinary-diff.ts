@@ -225,6 +225,11 @@ export function verifyPreviewOrdinaryDiffContinuation(input: {
 }) {
 	const descriptor = parsePreviewOrdinaryDiff(input.descriptor);
 	const previousDescriptor = parsePreviewOrdinaryDiff(input.previousDescriptor);
+	// The ordinary file comparison excludes this record. Pin its actual bytes
+	// separately so parsed, but detached or rewritten, records cannot pass.
+	const previousBytes = requiredFile(input.before, previewOrdinaryDiffPath);
+	assert(requiredFile(input.after, previewOrdinaryDiffPath) === previousBytes &&
+		isDeepStrictEqual(parsePreviewOrdinaryDiff(Buffer.from(previousBytes, "base64").toString("utf8")), previousDescriptor), previewOrdinaryDiffError);
 	const now = input.now ?? Date.now();
 	assert(isDeepStrictEqual(descriptor, previousDescriptor) && now >= descriptor.startsAt && now < descriptor.expiresAt, previewOrdinaryDiffError);
 	assert(input.before.sourceSha === input.after.sourceSha &&
