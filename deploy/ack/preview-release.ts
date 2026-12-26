@@ -355,6 +355,11 @@ export async function existingP3Release(actions: Actions, head: string, sequence
 	const attempt: Run = actions.api(route + "/attempts/1");
 	for (const row of [run, attempt]) assert(trusted(row, definition) && row.id === sequence.previous &&
 		row.run_attempt === 1 && row.head_sha === run.head_sha && completed(row), p3SequenceError);
+	// Bind the job timeline to the original deployment, including the final
+	// read after the artifacts. An unchanged attempt number alone is insufficient.
+	const sameExecution = (row: Run) => row.created_at === run.created_at && row.run_started_at === run.run_started_at;
+	assert(sameExecution(attempt) && typeof run.created_at === "string" && typeof run.run_started_at === "string" &&
+		Date.parse(run.created_at) <= Date.parse(run.run_started_at), p3SequenceError);
 	if (run.head_sha !== binding.mainSha) assertSourceOnMain(actions.api(`compare/${run.head_sha}...${binding.mainSha}`));
 	successfulP3Apply(run, definition, actions);
 	const listed = artifacts(actions, run);
@@ -372,7 +377,14 @@ export async function existingP3Release(actions: Actions, head: string, sequence
 		typeof parent.prepareHeadSha === "string" && sha40.test(parent.prepareHeadSha) &&
 		(parent.prepareOrigin === "reused" || (parent.p3Stage === "install" && parent.prepareOrigin === "dispatched" && parent.prepareAttempt === 1)),
 		p3SequenceError);
-	if (parent.p3Stage === "ordinary") assert(typeof parent.ordinaryDiffDigest === "string" && /^[a-f0-9]{64}$/u.test(parent.ordinaryDiffDigest), p3SequenceError);
+	// Only follow-on Freeze requires the branch tip to equal its own executor.
+	// The ordinary transition introduces the digest; a direct adoption has none.
+	if (parent.p3Stage === "install") assert(parent.ordinaryDiffDigest === undefined, p3SequenceError);
+	else {
+		assert(parent.branchTipSha === run.head_sha, p3SequenceError);
+		if (parent.p3Stage === "ordinary" || parent.ordinaryDiffDigest !== undefined)
+			assert(typeof parent.ordinaryDiffDigest === "string" && /^[a-f0-9]{64}$/u.test(parent.ordinaryDiffDigest), p3SequenceError);
+	}
 	// The local guard only asks about reuse. Freeze and Resolve also have
 	// the protected projection, including whether an ordinary change exists.
 	if (sequence.stage !== "ordinary" && (sequence.registry !== undefined || sequence.ordinaryDigest !== undefined))
@@ -416,6 +428,7 @@ export async function existingP3Release(actions: Actions, head: string, sequence
 		const latest: Run = actions.api(`actions/runs/${original.id}`);
 		assert(trusted(latest, workflow) && latest.id === original.id && latest.head_sha === original.head_sha &&
 			latest.run_attempt === original.run_attempt && completed(latest), p3SequenceError);
+		if (original.id === run.id) assert(sameExecution(latest), p3SequenceError);
 	}
 	assert(isDeepStrictEqual(current, release) && mainHead(actions) === head, p3SequenceError);
 	return { id, release: current, prepareHeadSha: installed.head, mirrorRun: automatic.id, mirrorAttempt: producer.attempt };
