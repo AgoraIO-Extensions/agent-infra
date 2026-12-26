@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createPublicKey } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { lstatSync, readFileSync, realpathSync, readdirSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
@@ -154,7 +154,7 @@ function packagePath(path: string) {
 	return path;
 }
 
-function checkedPackageFiles(files: unknown) {
+function checkedPackageFiles(files: unknown, reviewedDescriptor?: string) {
 	assert(object(files) && Object.keys(files).length > 0 && Object.keys(files).length <= 512);
 	let size = 0;
 	for (const [path, encoded] of Object.entries(files)) {
@@ -167,7 +167,10 @@ function checkedPackageFiles(files: unknown) {
 		size += bytes.length;
 		assert(size <= maxPackageBytes);
 	}
-	if (Object.hasOwn(files, previewOrdinaryDiffPath)) {
+	if (reviewedDescriptor !== undefined) {
+		assert(Object.hasOwn(files, previewOrdinaryDiffPath) &&
+			packageSha256(base64(files[previewOrdinaryDiffPath])) === reviewedDescriptor, previewOrdinaryDiffError);
+	} else if (Object.hasOwn(files, previewOrdinaryDiffPath)) {
 		parsePreviewOrdinaryDiff(JSON.parse(base64(files[previewOrdinaryDiffPath]!).toString("utf8")));
 	}
 	let materials: Record<string, unknown> = {};
@@ -185,6 +188,12 @@ function checkedPackageFiles(files: unknown) {
 }
 
 export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigurationPackageV1 {
+	return parsePackage(value);
+}
+
+// Only provision's installation check can supply this exact byte commitment.
+// All public encoders, decoders and other consumers retain the old bound.
+function parsePackage(value: unknown, reviewedDescriptor?: string): PreviewConfigurationPackageV1 {
 	const parsed = typeof value === "string"
 		? JSON.parse(gunzipSync(Buffer.from(value, "base64"), { maxOutputLength: maxPackageBytes }).toString("utf8"))
 		: value;
@@ -194,7 +203,7 @@ export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigu
 		typeof parsed.version === "string" && uuid.test(parsed.version) && typeof parsed.sourceSha === "string" && sha40.test(parsed.sourceSha) &&
 		parsed.namespace === previewNamespace("p3") && typeof parsed.installationId === "string" && uuid.test(parsed.installationId) &&
 		(parsed.namespaceUid === undefined || typeof parsed.namespaceUid === "string" && uuid.test(parsed.namespaceUid)));
-	const { files, materials } = checkedPackageFiles(parsed.files);
+	const { files, materials } = checkedPackageFiles(parsed.files, reviewedDescriptor);
 	const secrets = ".secrets/p3/";
 	const fileConfig = files[secrets + "config/api/file-deployment.json"];
 	const publicKeys = fileDeploymentPublicKeys(fileConfig ? base64(fileConfig) : undefined, materials);
@@ -220,7 +229,7 @@ export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigu
 		identity?.schemaVersion === 1 && identity.environment === "p3" && identity.namespace === parsed.namespace &&
 		identity.installationId === parsed.installationId && (identity.namespaceUid === parsed.namespaceUid ||
 			identity.namespaceUid === undefined && parsed.namespaceUid === undefined));
-	const packageBytes = encodePreviewConfigurationPackage(parsed as PreviewConfigurationPackageV1);
+	const packageBytes = compressPackage(parsed as PreviewConfigurationPackageV1);
 	assert(packageBytes.length <= maxPackageBytes);
 	return parsed as PreviewConfigurationPackageV1;
 }
@@ -228,6 +237,10 @@ export function parsePreviewConfigurationPackage(value: unknown): PreviewConfigu
 export function encodePreviewConfigurationPackage(value: PreviewConfigurationPackageV1): Buffer {
 	assert(value.schemaVersion === previewConfigurationPackageSchemaVersion && value.slot === "p3");
 	checkedPackageFiles(value.files);
+	return compressPackage(value);
+}
+
+function compressPackage(value: PreviewConfigurationPackageV1) {
 	const text = JSON.stringify(value);
 	assert(Buffer.byteLength(text) <= maxPackageBytes);
 	return gzipSync(text, { level: 9 });
@@ -411,7 +424,7 @@ function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof
 			// after validation and preserve the original UID/RV for replace.
 			assert(isDeepStrictEqual(read(), target) && isDeepStrictEqual(sourceSecret(kube), source), invalid);
 		};
-		return { stage, run: Number(run), previousRun, binding, checkCurrent };
+		return { stage, run: Number(run), previousRun, binding, target: { uid: target.uid, resourceVersion: target.resourceVersion }, checkCurrent };
 	} catch {
 		throw new Error(invalid);
 	}
@@ -600,19 +613,83 @@ export function provisionPreviewConfigurationPackage(
 	return currentConfiguration(after).binding;
 }
 
-if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {
-	try {
-		const [operation, slot, packageFile, expectedVersion, expectedResourceVersion] = process.argv.slice(2);
-		assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
+// Keep the deployed CLI as the only file-to-source path. Nothing in argv,
+// the candidate, or its location selects a post-install stage or a grant.
+export async function provisionPreviewConfigurationFile() {
+	const [operation, slot, packageFile, version, resourceVersion] = process.argv.slice(2);
+	assert(operation === "provision" && slot === "p3" && packageFile && isAbsolute(packageFile) && !process.env.GITHUB_ACTIONS && process.env.AGENT_INFRA_KUBECONFIG);
+	const kube: Kube = (args, input) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
+	const { openPostInstallSource } = await import("./preview-p3-post-install.ts");
+	const reviewed = await openPostInstallSource(kube);
+	if (!reviewed) {
 		protectedPackagePath(packageFile);
 		const value = readPreviewConfigurationPackageFile(packageFile);
-		const kube = (args: string[], input?: string) => execFileSync("kubectl", ["--kubeconfig", process.env.AGENT_INFRA_KUBECONFIG!, "--request-timeout=20s", ...args], { input, encoding: "utf8", timeout: 30_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
-		provisionPreviewConfigurationPackage(value, kube, expectedVersion || expectedResourceVersion
-			? { ...(expectedVersion ? { version: expectedVersion } : {}), ...(expectedResourceVersion ? { resourceVersion: expectedResourceVersion } : {}) }
+		return provisionPreviewConfigurationPackage(value, kube, version || resourceVersion
+			? { ...(version ? { version } : {}), ...(resourceVersion ? { resourceVersion } : {}) }
 			: undefined);
+	}
+	const invalid = "PREVIEW_ORDINARY_SOURCE_INVALID";
+	const uncertain = "PREVIEW_ORDINARY_WRITE_UNCONFIRMED";
+	assert(version && uuid.test(version) && resourceVersion, invalid);
+	const before = sourceSecret(kube);
+	assert(before?.metadata?.uid && before.metadata.resourceVersion && before.data &&
+		!Object.hasOwn(before.metadata.annotations ?? {}, previewOrdinaryReclaimAnnotation), invalid);
+	const source = { uid: before.metadata.uid, resourceVersion: before.metadata.resourceVersion };
+	if (reviewed.observed(source, before.data, { version, resourceVersion })) {
+		const binding = JSON.parse(base64(before.data[previewConfigurationBindingKey]).toString("utf8"));
+		assert(binding.packageSha256 === reviewed.packageSha256 && binding.installationId === before.metadata.annotations?.[previewConfigurationMarker] &&
+			packageSha256(base64(before.data[previewConfigurationPackageKey])) === binding.packageSha256, uncertain);
+		return binding;
+	}
+	assert(source.resourceVersion === resourceVersion, invalid);
+	const old = currentConfiguration(before);
+	const published = deployInputBinding(kube, before, old);
+	const retained = before.data[initialRegistryKey];
+	assert(old.binding.version === version && old.binding.namespaceUid && retained && published.stage === "install" &&
+		published.previousRun === 51381248649 && !["ordinarySource", "ordinaryDiffDigest", "ordinaryReclaim"]
+			.some(key => Object.hasOwn(published.binding, key)), invalid);
+	const verify = await reviewed.installed(old, published, source, retained);
+	// The original authorization and prior live observations precede even
+	// decoding the proposed descriptor. Public codecs keep the old cutoff.
+	protectedPackagePath(packageFile);
+	const fd = openSync(packageFile, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+	let input: Buffer;
+	try {
+		const info = fstatSync(fd);
+		assert(info.isFile() && info.uid === process.getuid?.() && info.nlink === 1 &&
+			!(info.mode & 0o077) && info.size <= maxPackageBytes, invalid);
+		input = readFileSync(fd);
+		assert(input.length === info.size, invalid);
+	} finally { closeSync(fd); }
+	const bytes = input[0] === 0x1f && input[1] === 0x8b ? input : compressPackage(JSON.parse(input.toString("utf8")));
+	assert(bytes.length <= maxPackageBytes && packageSha256(bytes) === reviewed.packageSha256, invalid);
+	const value = parsePackage(bytes.toString("base64"), reviewed.descriptorSha256);
+	assert(value.version !== published.binding.previousVersion && value.sourceSha === old.binding.sourceSha, invalid);
+	const binding = previewConfigurationPackageBinding(value, bytes);
+	const data = { ...before.data, [previewConfigurationPackageKey]: bytes.toString("base64"),
+		[previewConfigurationBindingKey]: Buffer.from(JSON.stringify(binding)).toString("base64") };
+	const replacement = JSON.stringify({ apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: before.metadata, data });
+	const pending = await verify(value, data);
+	let acknowledged = false;
+	pending.beforeSend();
+	try {
+		acknowledged = kube(["replace", "-f", "-", "-o", "name"], replacement).trim() === "secret/" + previewConfigurationSourceName;
+	} catch { /* One readback below. The original response stays unknown. */ }
+	try {
+		const after = sourceSecret(kube);
+		assert(acknowledged && after?.metadata?.uid === source.uid && after.metadata.resourceVersion &&
+			after.metadata.resourceVersion !== source.resourceVersion && after.metadata.annotations?.[previewConfigurationMarker] === value.installationId &&
+			!Object.hasOwn(after.metadata.annotations, previewOrdinaryReclaimAnnotation) && isDeepStrictEqual(after.data, data));
+		pending.received({ uid: source.uid, resourceVersion: after.metadata.resourceVersion });
+		return binding;
+	} catch { throw new Error(uncertain); }
+}
+
+if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {
+	void provisionPreviewConfigurationFile().then(() => {
 		console.log("PREVIEW_CONFIGURATION_PACKAGE_PROVISIONED");
-	} catch {
+	}, () => {
 		console.error("PREVIEW_CONFIGURATION_PACKAGE_UNAVAILABLE");
 		process.exitCode = 1;
-	}
+	});
 }
