@@ -665,16 +665,38 @@ function maintenanceFixture(
 				};
 				syncBuiltinESMExports();
 			`)}`;
-			const fastCleanupClock = [
-				"cleanup-still-present",
-				"cleanup-readback-denied",
-			].includes(recoveryWindow.mode)
-				? "data:text/javascript," +
-					encodeURIComponent(
-						'const now = performance.now.bind(performance); Object.defineProperty(performance, "now", { value: () => now() * 80 });',
-					)
-				: undefined;
-			const preload = runnerFault || fastCleanupClock;
+			// Scaling the clock can exhaust a command between the loop guard and GET.
+			// Advance one Pod cleanup window only once the native readback settles.
+			const cleanupClock =
+				cleanupScenarios[recoveryWindow.mode]?.expireAfterReadback &&
+				`data:text/javascript,${encodeURIComponent(`
+				import childProcess from "node:child_process";
+				import { syncBuiltinESMExports } from "node:module";
+				import { isDeepStrictEqual } from "node:util";
+				if (process.argv[1]?.endsWith("/template-model-preflight.mjs")) {
+					const pod = ${JSON.stringify(recoveryWindow.name)};
+					const path = "/api/v1/namespaces/${namespace}/pods/" + pod;
+					const exec = childProcess.execFileSync;
+					let awaitingReadback = false;
+					childProcess.execFileSync = (file, args, options) => {
+						const matches = command => file === "kubectl" && isDeepStrictEqual(args.slice(-command.length), command);
+						const readback = awaitingReadback && matches(["get", "pods", pod, "--ignore-not-found", "-o", "json"]);
+						try {
+							const result = exec(file, args, options);
+							if (matches(["delete", "--raw", path, "-f", "-"])) awaitingReadback = true;
+							return result;
+						} finally {
+							if (readback) {
+								awaitingReadback = false;
+								const now = performance.now.bind(performance);
+								Object.defineProperty(performance, "now", { value: () => now() + 600_000 });
+							}
+						}
+					};
+					syncBuiltinESMExports();
+				}
+			`)}`;
+			const preload = runnerFault || cleanupClock;
 			try {
 				const result = runNative("native template preflight", file, args, {
 					...options,
@@ -1571,8 +1593,14 @@ const cleanupScenarios = {
 		code: "PREFLIGHT_PRIVATE_CLEANUP_FAILED",
 		removed: true,
 	},
-	"cleanup-still-present": { step: "absence-timeout" },
-	"cleanup-readback-denied": { step: "readback-unconfirmed" },
+	"cleanup-still-present": {
+		step: "absence-timeout",
+		expireAfterReadback: true,
+	},
+	"cleanup-readback-denied": {
+		step: "readback-unconfirmed",
+		expireAfterReadback: true,
+	},
 	"cleanup-readiness-owner-drift": {
 		step: "identity-drift",
 		primary: "stage=pod-startup code=TEMPLATE_POD_READINESS_FAILED",
@@ -2341,6 +2369,11 @@ describe("protected recovery qualification", () => {
 				);
 				assert.equal(calls[0].verb, "get");
 				assert.equal(calls[0].resource, "pods");
+				if (cleanup.expireAfterReadback)
+					assert.equal(
+						calls.filter(({ resource }) => resource === "pods").length,
+						1,
+					);
 			}
 			if (mode === "cleanup-outer-maintenance-directory") {
 				assert.equal(
