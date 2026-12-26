@@ -360,6 +360,9 @@ function checkFollowOnInputs(f, env, t) {
 		/PREVIEW_P3_RECOVERY_UNPROVEN/,
 	);
 	const select = (value) => {
+		source.metadata.resourceVersion = String(
+			Number(source.metadata.resourceVersion) + 1,
+		);
 		source.data["configuration-package"] =
 			encodePreviewConfigurationPackage(value).toString("base64");
 		source.data["configuration-binding.json"] = Buffer.from(
@@ -380,15 +383,79 @@ function checkFollowOnInputs(f, env, t) {
 			{ ...ordinary, version: "66666666-6666-4666-8666-666666666666" },
 		],
 	]) {
+		const precheck = inputCalls(f);
 		env.PREVIEW_SITE_PRECHECK = select(value);
+		assert.deepEqual(precheck(), [sourceRead, targetRead, sourceRead]);
 		const before = readFileSync(f.secretFile);
+		const previous = JSON.parse(before);
+		const original = JSON.parse(
+			Buffer.from(previous.data["binding.json"], "base64"),
+		);
+		for (const change of [
+			{ previousAttempt: 2 },
+			{ previousVersion: original.configurationVersion },
+			{ sourceIdentity: { ...original.sourceIdentity, uid: "other" } },
+		]) {
+			previous.data["binding.json"] = Buffer.from(
+				JSON.stringify({ ...original, ...change }),
+			).toString("base64");
+			writeFileSync(f.secretFile, JSON.stringify(previous));
+			const calls = inputCalls(f);
+			assert.throws(
+				() => checkBrowserSiteBeforeImages(env),
+				/PREVIEW_DEPLOY_INPUT_INVALID/,
+			);
+			assert.deepEqual(calls(), [sourceRead, targetRead]);
+		}
+		writeFileSync(f.secretFile, before);
+		// Only the last source GET crosses the bound. The earlier projection
+		// is still correct and must not authorize a late write.
+		for (const call of [checkBrowserSiteBeforeImages, publishInputs]) {
+			const calls = inputCalls(f);
+			const offset = readFileSync(f.reads, "utf8").length;
+			const now = Date.now();
+			const clock = t.mock.method(Date, "now", () => {
+				const reads = readFileSync(f.reads, "utf8").slice(offset);
+				return reads.split("p3-input-source").length < 3
+					? now
+					: stage === "codex"
+						? until
+						: p3Deadline;
+			});
+			try {
+				assert.throws(() => call(env), new RegExp(p3SequenceError));
+				assert.deepEqual(calls(), [sourceRead, targetRead, sourceRead]);
+				assert.deepEqual(readFileSync(f.secretFile), before);
+			} finally {
+				clock.mock.restore();
+			}
+		}
 		assert.throws(
 			() => publishInputs({ ...env, GITHUB_SHA: "9".repeat(40) }),
 			/PREVIEW_DEPLOY_INPUT_INVALID/,
 		);
 		assert.deepEqual(readFileSync(f.secretFile), before);
+		// A fresh source RV cannot inherit the old precheck even if the
+		// package still has exactly the same version and content.
+		const moved = structuredClone(source);
+		moved.metadata.resourceVersion += "0";
+		writeFileSync(f.sourceFile, JSON.stringify(moved));
+		const changedSource = inputCalls(f);
+		assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+		assert.deepEqual(changedSource(), [sourceRead, targetRead]);
+		writeFileSync(f.sourceFile, JSON.stringify(source));
+		if (stage === "withdraw-codex") checkWithdrawalReadback(f, env, before);
+		const publication = inputCalls(f);
 		assert.equal(publishInputs(env).registryBinding.p3Stage, stage);
+		assert.deepEqual(publication(), [
+			sourceRead,
+			targetRead,
+			sourceRead,
+			targetPatch,
+			targetRead,
+		]);
 		let recorded;
+		const apply = inputCalls(f);
 		mkdirSync(join(f.dir, stage));
 		readInputs(
 			join(f.dir, stage),
@@ -401,9 +468,102 @@ function checkFollowOnInputs(f, env, t) {
 			},
 		);
 		assert.equal(recorded.stage, stage);
+		assert.deepEqual(apply(), [targetRead]);
 		assert(!Object.hasOwn(recorded, "initialWindow"));
 		t.mock.timers.setTime(until);
 		env.GITHUB_RUN_ID = "45";
+	}
+}
+
+const sourceRead = "get p3-input-source";
+const targetRead = "get p3-deploy-input";
+const targetPatch = "patch p3-deploy-input";
+function inputCalls(f) {
+	const from = readFileSync(f.kubeRequests, "utf8").length;
+	return () =>
+		readFileSync(f.kubeRequests, "utf8")
+			.slice(from)
+			.split("\n")
+			.filter(Boolean)
+			.map(JSON.parse)
+			.map((args) => args[5] + " " + args[7]);
+}
+
+function checkWithdrawalReadback(f, env, before) {
+	const client = join(f.dir, "fake-bin", "kubectl");
+	const original = readFileSync(client, "utf8");
+	// Extend only the isolated transport, after its real CAS and journal.
+	writeFileSync(
+		client,
+		original +
+			`
+if (args.includes("patch")) {
+	const outcome = process.env.FIXTURE_REPLY;
+	if (outcome === "lost" || outcome === "identity-changed") process.exit(1);
+	if (outcome === "denied") {
+		console.error("Error from server (Forbidden): denied");
+		process.exit(1);
+	}
+	const saved = JSON.parse(fs.readFileSync(target));
+	if (outcome === "replaced") saved.metadata.uid = "replacement";
+	if (outcome === "deleting") saved.metadata.deletionTimestamp = "pending";
+	if (outcome === "bytes") saved.data["inputs.gz"] = "YQ==";
+	if (outcome === "attempt") {
+		const binding = JSON.parse(Buffer.from(saved.data["binding.json"], "base64"));
+		binding.attempt = "2";
+		saved.data["binding.json"] = Buffer.from(JSON.stringify(binding)).toString("base64");
+	}
+	fs.writeFileSync(target, JSON.stringify(saved));
+}
+`,
+	);
+	try {
+		for (const outcome of [
+			"lost",
+			"denied",
+			"identity-changed",
+			"replaced",
+			"deleting",
+			"bytes",
+			"attempt",
+		]) {
+			const calls = inputCalls(f);
+			writeFileSync(f.secretFile, before);
+			const current = { ...env, FIXTURE_REPLY: outcome };
+			if (outcome === "identity-changed") {
+				Object.defineProperty(current, "GITHUB_RUN_ID", {
+					get: () =>
+						readFileSync(f.secretFile).equals(before)
+							? env.GITHUB_RUN_ID
+							: "46",
+				});
+			}
+			assert.throws(
+				() => publishInputs(current),
+				/PREVIEW_P3_PUBLICATION_UNCONFIRMED/,
+				outcome,
+			);
+			const expected = [sourceRead, targetRead, sourceRead, targetPatch];
+			if (outcome !== "denied" && outcome !== "identity-changed")
+				expected.push(targetRead);
+			assert.deepEqual(calls(), expected, outcome);
+			if (outcome === "lost") {
+				const reentry = inputCalls(f);
+				const written = readFileSync(f.secretFile);
+				const binding = JSON.parse(
+					Buffer.from(JSON.parse(written).data["binding.json"], "base64"),
+				);
+				assert.equal(binding.run, env.GITHUB_RUN_ID);
+				assert.equal(binding.attempt, env.GITHUB_RUN_ATTEMPT);
+				assert.equal(binding.p3Stage, "withdraw-codex");
+				assert.throws(() => publishInputs(env), new RegExp(p3SequenceError));
+				assert.deepEqual(reentry(), [sourceRead, targetRead]);
+				assert.deepEqual(readFileSync(f.secretFile), written);
+			}
+		}
+	} finally {
+		writeFileSync(client, original);
+		writeFileSync(f.secretFile, before);
 	}
 }
 

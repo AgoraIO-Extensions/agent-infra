@@ -1081,6 +1081,7 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 	);
 	const after = {
 		...before,
+		version: "55555555-5555-4555-8555-555555555555",
 		files: { ...before.files, "values-p3.yaml": b64("ordinary-change") },
 	};
 	const previousApply = {
@@ -1099,18 +1100,39 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 		expiresAt: Date.now() + 60_000,
 	});
 	after.files[previewOrdinaryDiffPath] = b64(JSON.stringify(descriptor));
+	// Install 42, ordinary 43 and adoption 44 use three different versions.
+	const ordinaryVersion = after.version;
+	after.version = "66666666-6666-4666-8666-666666666666";
+	after.files["environments/p3/operator/paseo-stdio-candidate.json"] = b64(
+		JSON.stringify({
+			target: {
+				templateId: "codex",
+				provider: "codex",
+				slot: "p3",
+				namespaceUid: after.namespaceUid,
+				installationId: after.installationId,
+				clusterUid: fixtureClusterUid,
+			},
+			scope: {
+				source: p3Application,
+				namespace: after.namespace,
+				userIds: ["fixture"],
+				validUntil: Date.now() + 45_000,
+			},
+		}),
+	);
 	const packageBytes = encodePreviewConfigurationPackage(after);
 	const packageBinding = previewConfigurationPackageBinding(
 		after,
 		packageBytes,
 	);
-	source.metadata.resourceVersion = "8";
+	source.metadata.resourceVersion = "10";
 	source.metadata.annotations["agent-infra.agora.io/p3-ordinary-reclaim"] =
 		JSON.stringify({
 			schemaVersion: 1,
 			mode: "normal",
 			uid: source.metadata.uid,
-			resourceVersion: "7",
+			resourceVersion: "8",
 			creator: previousApply.creator,
 			complete: true,
 		});
@@ -1134,12 +1156,12 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 		attempt: "1",
 		sha256: createHash("sha256").update(packed).digest("hex"),
 		p3Stage: "codex",
-		previousRun: 42,
+		previousRun: 43,
 		previousAttempt: 1,
-		previousVersion: after.version,
+		previousVersion: ordinaryVersion,
 		ordinaryDiffDigest: descriptor.diffDigest,
 		ordinarySource: { uid: source.metadata.uid, resourceVersion: "7" },
-		sourceIdentity: { uid: source.metadata.uid, resourceVersion: "8" },
+		sourceIdentity: { uid: source.metadata.uid, resourceVersion: "10" },
 		ordinaryReclaim:
 			source.metadata.annotations["agent-infra.agora.io/p3-ordinary-reclaim"],
 		configurationVersion: after.version,
@@ -1192,6 +1214,77 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 			readInputs(join(f.dir, "wrong-source"), "fake", p3Application, env, "p3"),
 		/PREVIEW_(?:ORDINARY_DIFF_UNAVAILABLE|DEPLOY_INPUT_INVALID)/u,
 	);
+	for (const [name, change] of Object.entries({
+		"install-as-predecessor": {
+			previousRun: 42,
+			previousVersion: after.version,
+		},
+		"wrong-run": { previousRun: 42 },
+		"wrong-attempt": { previousAttempt: 2 },
+		"same-version": { previousVersion: after.version },
+		"empty-digest": { ordinaryDiffDigest: "" },
+		"other-source": {
+			ordinaryReclaim: JSON.stringify({
+				...JSON.parse(binding.ordinaryReclaim),
+				uid: "replacement",
+			}),
+		},
+		"reclaim-from-current-write": {
+			ordinaryReclaim: JSON.stringify({
+				...JSON.parse(binding.ordinaryReclaim),
+				resourceVersion: binding.sourceIdentity.resourceVersion,
+			}),
+		},
+		"wrong-creator": {
+			ordinaryReclaim: JSON.stringify({
+				...JSON.parse(binding.ordinaryReclaim),
+				creator: { run: 43, attempt: 1 },
+			}),
+		},
+		"other-provider": { p3Stage: "pi" },
+		"not-a-withdrawal": { p3Stage: "withdraw-codex" },
+	})) {
+		const path = join(f.dir, name);
+		mkdirSync(path);
+		wrongTarget.data["binding.json"] = b64(
+			JSON.stringify({ ...binding, ...change }),
+		);
+		writeFileSync(f.secretFile, JSON.stringify(wrongTarget));
+		let delivered = false;
+		assert.throws(
+			() =>
+				readInputs(path, "fake", p3Application, env, "p3", () => {
+					delivered = true;
+				}),
+			name === "wrong-creator"
+				? /PREVIEW_ORDINARY_DIFF_UNAVAILABLE/u
+				: name === "wrong-attempt"
+					? /PREVIEW_P3_SEQUENCE_UNVERIFIED/u
+					: /PREVIEW_DEPLOY_INPUT_INVALID/u,
+			name,
+		);
+		assert.equal(delivered, false, name);
+		assert.equal(existsSync(join(path, "agent-infra")), false, name);
+	}
+	// Re-hashing a tampered projection does not change the archived package.
+	const projection = { ...files };
+	delete projection["environments/p3/operator/paseo-stdio-candidate.json"];
+	const altered = gzipSync(JSON.stringify(projection));
+	wrongTarget.data["inputs.gz"] = altered.toString("base64");
+	wrongTarget.data["binding.json"] = b64(
+		JSON.stringify({
+			...binding,
+			sha256: createHash("sha256").update(altered).digest("hex"),
+		}),
+	);
+	writeFileSync(f.secretFile, JSON.stringify(wrongTarget));
+	const missing = join(f.dir, "missing-selection");
+	mkdirSync(missing);
+	assert.throws(
+		() => readInputs(missing, "fake", p3Application, env, "p3"),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.equal(existsSync(join(missing, "agent-infra")), false);
 	writeFileSync(f.secretFile, JSON.stringify(target));
 	mkdirSync(join(f.dir, "current-source"));
 	let sequence;
@@ -1206,6 +1299,9 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 		},
 	);
 	assert.equal(sequence.previousAttempt, 1);
+	assert.equal(sequence.previousRun, 43);
+	assert.equal(sequence.ordinary.previousApply.run, 42);
+	assert.equal(sequence.previousVersion, ordinaryVersion);
 	assert.equal(
 		existsSync(join(root, "environments/p3/ordinary-diff.json")),
 		true,
