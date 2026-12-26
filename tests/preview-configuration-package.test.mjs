@@ -14,16 +14,22 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
 	configurationArchiveBytes,
+	configurationVersionBytes,
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
+	packageSha256,
 	parsePreviewConfigurationPackage,
+	previewConfigurationArchivePath,
 	previewConfigurationBindingKey,
 	previewConfigurationPackageBinding,
 	previewConfigurationPackageKey,
+	previewConfigurationVersionPath,
 	provisionPreviewConfigurationPackage,
 	readConfigurationArchive,
+	verifyPreviewConfigurationSource,
 } from "../deploy/ack/preview-configuration-package.ts";
 import { approvedPreviewConfig } from "../deploy/ack/preview-deploy-materials.ts";
 import { marker } from "../deploy/ack/preview-input-guards.ts";
@@ -258,10 +264,71 @@ test("the original installation marker and acceptance fields survive an uncertai
 	);
 });
 
-test("ordinary source writes require the selected stage and previous Apply before CAS", (t) => {
-	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
+// Use the publisher's archive and version encoders, including the source's
+// actual compressed bytes. The ordinary record travels inside the archive.
+function delivered(source, stage, run, previousRun, previousVersion, change) {
+	const {
+		package: value,
+		binding,
+		bytes,
+	} = decodePreviewConfigurationPackage(
+		source.data[previewConfigurationPackageKey],
+	);
+	const { [previewOrdinaryDiffPath]: encoded, ...files } = value.files;
+	const ordinary = encoded && JSON.parse(Buffer.from(encoded, "base64"));
+	files[previewConfigurationArchivePath] = configurationArchiveBytes(
+		value,
+		bytes,
+	).toString("base64");
+	files[previewConfigurationVersionPath] = configurationVersionBytes(
+		value,
+		bytes,
+	).toString("base64");
+	const { uid, resourceVersion } = source.metadata;
+	const record = {
+		slot: "p3",
+		run: String(run),
+		attempt: "1",
+		p3Stage: stage,
+		previousRun,
+		previousAttempt: 1,
+		previousVersion,
+		commit: binding.sourceSha,
+		configurationVersion: binding.version,
+		configurationSha256: binding.packageSha256,
+		sourceIdentity: { uid, resourceVersion },
+		...(ordinary && {
+			ordinaryDiffDigest: ordinary.diffDigest,
+			ordinarySource: ordinary.previousApply.source,
+		}),
+	};
+	change?.(record, files);
+	const packed = gzipSync(JSON.stringify(files));
+	return {
+		"binding.json": Buffer.from(
+			JSON.stringify({ ...record, sha256: packageSha256(packed) }),
+		).toString("base64"),
+		"inputs.gz": packed.toString("base64"),
+	};
+}
+
+function ordinarySource(t, now = p3Deadline - 120_000) {
+	t.mock.timers.enable({ apis: ["Date"], now });
 	const value = base();
+	const lane = JSON.parse(
+		Buffer.from(value.files["environments/p3/lane.json"], "base64"),
+	);
+	lane.cluster = { kubeSystemUid: "99999999-9999-4999-8999-999999999999" };
+	value.files["environments/p3/lane.json"] = Buffer.from(
+		JSON.stringify(lane),
+	).toString("base64");
 	value.namespaceUid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+	value.files["environments/p3/certificate.json"] = Buffer.from(
+		'{"ingress":{"host":"preview.invalid"},"publicOrigin":"https://preview.invalid"}',
+	).toString("base64");
+	value.files[".secrets/p3/evidence.json"] = Buffer.from(
+		JSON.stringify({ namespace: { uid: value.namespaceUid } }),
+	).toString("base64");
 	value.files["environments/p3/deploy-materials.json"] =
 		Buffer.from('{"files":{}}').toString("base64");
 	value.files[".secrets/p3/material/installation.json"] = Buffer.from(
@@ -291,7 +358,6 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		},
 	};
 	let writes = 0;
-	let nextResourceVersion = 7;
 	const deployInput = {
 		apiVersion: "v1",
 		kind: "Secret",
@@ -299,6 +365,7 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		metadata: {
 			name: "p3-deploy-input",
 			namespace: "agent-infra-preview-control",
+			uid: "22222222-2222-4222-8222-222222222222",
 			resourceVersion: "3",
 		},
 		data: {},
@@ -310,20 +377,31 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		if (args[0] === "replace") {
 			writes++;
 			const object = JSON.parse(input);
+			assert.equal(object.metadata.uid, current.metadata.uid);
+			assert.equal(
+				object.metadata.resourceVersion,
+				current.metadata.resourceVersion,
+			);
 			current = {
 				...object,
 				metadata: {
 					...object.metadata,
 					uid: "11111111-1111-4111-8111-111111111111",
-					resourceVersion: String(++nextResourceVersion),
+					resourceVersion: String(Number(current.metadata.resourceVersion) + 1),
 				},
 			};
 			return "secret/p3-input-source";
 		}
 		throw new Error("unexpected kube call");
 	};
-	provisionPreviewConfigurationPackage(value, kube, { resourceVersion: "7" });
-	const before = JSON.parse(JSON.stringify(current));
+	// The first publisher supplied valid gzip bytes with a different compression
+	// level. A verifier that repacks the source will lose its actual identity.
+	provisionPreviewConfigurationPackage(
+		gzipSync(JSON.stringify(value), { level: 1 }),
+		kube,
+		{ resourceVersion: "7" },
+	);
+	const before = structuredClone(current);
 	const beforePackage = {
 		sourceSha: value.sourceSha,
 		namespace: value.namespace,
@@ -365,66 +443,71 @@ test("ordinary source writes require the selected stage and previous Apply befor
 			).toString("base64"),
 		},
 	};
+	const install = (change) =>
+		delivered(
+			before,
+			"install",
+			42,
+			41,
+			"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+			change,
+		);
+	const publish = (candidate, version, call = kube) =>
+		provisionPreviewConfigurationPackage(candidate, call, {
+			version,
+			resourceVersion: current.metadata.resourceVersion,
+		});
+	return {
+		value,
+		next,
+		lane,
+		before,
+		deployInput,
+		kube,
+		install,
+		publish,
+		get current() {
+			return current;
+		},
+		get writes() {
+			return writes;
+		},
+	};
+}
+
+test("ordinary source writes require the selected stage and previous Apply before CAS", (t) => {
+	const f = ordinarySource(t);
+	const { value, next, deployInput, install, publish } = f;
 	assert.throws(
-		() =>
-			provisionPreviewConfigurationPackage(next, kube, {
-				version: value.version,
-				resourceVersion: current.metadata.resourceVersion,
-			}),
+		() => publish(next, value.version),
 		/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/,
 	);
-	assert.equal(writes, 1);
-	deployInput.data["binding.json"] = Buffer.from(
-		JSON.stringify({
-			slot: "p3",
-			run: "42",
-			attempt: "1",
-			p3Stage: "install",
-			previousRun: 41,
-			previousAttempt: 1,
-		}),
-	).toString("base64");
-	provisionPreviewConfigurationPackage(next, kube, {
-		version: value.version,
-		resourceVersion: before.metadata.resourceVersion,
-	});
-	assert.equal(writes, 2);
+	assert.equal(f.writes, 1);
+	deployInput.data = install();
+	publish(next, value.version);
+	assert.equal(f.writes, 2);
 
-	// The next package is published after the ordinary deployment. Its binding
-	// names that dispatch as the current run and carries the same protected
-	// ordinary descriptor forward.
-	deployInput.data["binding.json"] = Buffer.from(
-		JSON.stringify({
-			slot: "p3",
-			run: "43",
-			attempt: "1",
-			p3Stage: "ordinary",
-			previousRun: 42,
-			previousAttempt: 1,
-			ordinaryDiffDigest: descriptor.diffDigest,
-			ordinarySource: descriptor.previousApply.source,
-		}),
-	).toString("base64");
+	deployInput.data = delivered(f.current, "ordinary", 43, 42, value.version);
 	const continuation = {
 		...next,
 		version: "ffffffff-ffff-4fff-8fff-ffffffffffff",
 	};
-	assert.throws(
-		() =>
-			provisionPreviewConfigurationPackage(continuation, kube, {
-				version: next.version,
-				resourceVersion: current.metadata.resourceVersion,
-			}),
-		/PREVIEW_ORDINARY_CONTINUATION_INVALID/,
-	);
-	assert.equal(writes, 2);
+	const dropped = structuredClone(continuation);
+	delete dropped.files[previewOrdinaryDiffPath];
+	const original = structuredClone(f.current);
+	for (const candidate of [dropped, continuation]) {
+		assert.throws(
+			() => publish(candidate, next.version),
+			/PREVIEW_ORDINARY_CONTINUATION_INVALID/,
+		);
+		assert.equal(
+			f.writes,
+			2,
+			"descriptor removal or replay reached source replace",
+		);
+		assert.deepEqual(f.current, original);
+	}
 
-	// A real codex candidate is recognized as the next stage, then stops at
-	// the fixed recovery gate before any source replacement.
-	const lane = JSON.parse(
-		Buffer.from(value.files["environments/p3/lane.json"], "base64"),
-	);
-	lane.cluster = { kubeSystemUid: "99999999-9999-4999-8999-999999999999" };
 	const candidate = {
 		target: {
 			templateId: "codex",
@@ -432,22 +515,19 @@ test("ordinary source writes require the selected stage and previous Apply befor
 			slot: "p3",
 			namespaceUid: value.namespaceUid,
 			installationId: value.installationId,
-			clusterUid: lane.cluster.kubeSystemUid,
+			clusterUid: f.lane.cluster.kubeSystemUid,
 		},
 		scope: {
 			source: p3Application,
 			namespace: value.namespace,
 			userIds: ["fixture"],
-			validUntil: p3Deadline - 60_000,
+			validUntil: Date.now() + 20_000,
 		},
 	};
 	const codex = {
 		...continuation,
 		files: {
 			...continuation.files,
-			"environments/p3/lane.json": Buffer.from(JSON.stringify(lane)).toString(
-				"base64",
-			),
 			"environments/p3/operator/paseo-stdio-candidate.json": Buffer.from(
 				JSON.stringify(candidate),
 			).toString("base64"),
@@ -466,83 +546,223 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		},
 	};
 	assert.throws(
-		() =>
-			provisionPreviewConfigurationPackage(unboundCodex, kube, {
-				version: next.version,
-				resourceVersion: current.metadata.resourceVersion,
-			}),
+		() => publish(unboundCodex, next.version),
 		/PREVIEW_P3_SEQUENCE_UNVERIFIED/,
 	);
-	assert.equal(writes, 2);
 	assert.throws(
-		() =>
-			provisionPreviewConfigurationPackage(codex, kube, {
-				version: next.version,
-				resourceVersion: current.metadata.resourceVersion,
-			}),
+		() => publish(codex, next.version),
 		/PREVIEW_P3_RECOVERY_UNPROVEN/,
 	);
-	assert.equal(writes, 2);
+	assert.equal(f.writes, 2);
 
-	// Replaying the same ordinary descriptor with only a new package version
-	// is not a codex continuation and is rejected before CAS.
-	assert.throws(
-		() =>
-			provisionPreviewConfigurationPackage(continuation, kube, {
-				version: next.version,
-				resourceVersion: current.metadata.resourceVersion,
-			}),
-		/PREVIEW_ORDINARY_CONTINUATION_INVALID/,
+	// A withdrawn label alone cannot authorize a second candidate-free write.
+	deployInput.data = delivered(
+		f.current,
+		"withdraw-codex",
+		44,
+		43,
+		value.version,
 	);
-	assert.equal(writes, 2);
-
-	// A later approved withdrawal may carry the ordinary descriptor without a
-	// candidate and remains outside this ordinary-stage replay guard.
-	deployInput.data["binding.json"] = Buffer.from(
-		JSON.stringify({
-			slot: "p3",
-			run: "44",
-			attempt: "1",
-			p3Stage: "withdraw-codex",
-			previousRun: 43,
-			previousAttempt: 1,
-			ordinaryDiffDigest: descriptor.diffDigest,
-			ordinarySource: descriptor.previousApply.source,
-		}),
-	).toString("base64");
 	const withdrawal = {
 		...continuation,
 		version: "11111111-1111-4111-8111-111111111111",
 	};
-	provisionPreviewConfigurationPackage(withdrawal, kube, {
-		version: next.version,
-		resourceVersion: current.metadata.resourceVersion,
-	});
-	assert.equal(writes, 3);
-
-	// A replay using a binding older than the Apply predecessor is rejected
-	// before the source Secret replace.
-	deployInput.data["binding.json"] = Buffer.from(
-		JSON.stringify({
-			slot: "p3",
-			run: "41",
-			attempt: "1",
-			p3Stage: "withdraw-codex",
-			previousRun: 40,
-			previousAttempt: 1,
-			ordinaryDiffDigest: descriptor.diffDigest,
-			ordinarySource: descriptor.previousApply.source,
-		}),
-	).toString("base64");
 	assert.throws(
-		() =>
-			provisionPreviewConfigurationPackage(continuation, kube, {
-				version: withdrawal.version,
-				resourceVersion: current.metadata.resourceVersion,
-			}),
+		() => publish(withdrawal, next.version),
+		/PREVIEW_P3_SEQUENCE_UNVERIFIED/,
+	);
+	assert.equal(f.writes, 2);
+
+	// Start from a separate, already deployed candidate. No adoption is
+	// authorized by this fixture. Its withdrawal keeps the exact descriptor.
+	const bytes = encodePreviewConfigurationPackage(codex);
+	f.current.data[previewConfigurationPackageKey] = bytes.toString("base64");
+	f.current.data[previewConfigurationBindingKey] = configurationVersionBytes(
+		codex,
+		bytes,
+	).toString("base64");
+	f.current.metadata.resourceVersion = "10";
+	deployInput.data = delivered(f.current, "codex", 44, 43, next.version);
+	assert.throws(
+		() => publish(withdrawal, codex.version),
+		/PREVIEW_P3_SEQUENCE_UNVERIFIED/,
+	);
+	t.mock.timers.tick(20_000);
+	publish(withdrawal, codex.version);
+	assert.equal(f.writes, 3);
+
+	deployInput.data = delivered(
+		f.current,
+		"withdraw-codex",
+		41,
+		40,
+		codex.version,
+	);
+	assert.throws(
+		() => publish(continuation, withdrawal.version),
 		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
 	);
-	assert.equal(writes, 3);
+	assert.equal(f.writes, 3);
+});
+
+test("ordinary CAS compares the delivered archive, version, attempts and actual source before writing", (t) => {
+	const f = ordinarySource(t);
+	const { value, next, deployInput, install, publish } = f;
+	const { uid, resourceVersion } = f.before.metadata;
+	for (const override of [
+		{ slot: "p2" },
+		{ attempt: "2" },
+		{ previousAttempt: 2 },
+		{ run: "43" },
+		{ previousRun: 42 },
+		{ sourceIdentity: { uid: "replacement", resourceVersion } },
+		{ sourceIdentity: { uid, resourceVersion: "7" } },
+		{ commit: "0".repeat(40) },
+		{ configurationVersion: next.version },
+		{ configurationSha256: "0".repeat(64) },
+		{ recovery: {} },
+	]) {
+		deployInput.data = install((record) => Object.assign(record, override));
+		assert.throws(() => publish(next, value.version), /PREVIEW_ORDINARY_/);
+	}
+	for (const change of [
+		(_, files) => {
+			files[previewConfigurationArchivePath] =
+				configurationArchiveBytes(value).toString("base64");
+		},
+		(_, files) => {
+			delete files[previewConfigurationArchivePath];
+		},
+		(_, files) => {
+			files[previewConfigurationArchivePath] =
+				configurationArchiveBytes(next).toString("base64");
+		},
+		(_, files) => {
+			files[previewConfigurationVersionPath] =
+				configurationVersionBytes(next).toString("base64");
+		},
+		(_, files) => {
+			files["values-p3.yaml"] = next.files["values-p3.yaml"];
+		},
+		(_, files) => {
+			delete files[".secrets/p3/material/installation.json"];
+		},
+	]) {
+		// Recompute the outer digest after each change. It cannot authorize a
+		// different inner archive, version or partial deployment projection.
+		deployInput.data = install(change);
+		assert.throws(() => publish(next, value.version), /PREVIEW_ORDINARY_/);
+	}
+	deployInput.data = install();
+	deployInput.data["inputs.gz"] = gzipSync("{}").toString("base64");
+	assert.throws(
+		() => publish(next, value.version),
+		/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/,
+	);
+	assert.equal(f.writes, 1);
+	assert.deepEqual(f.current, f.before);
+});
+
+test("ordinary CAS rechecks the target and exclusive expiry after the last read", (t) => {
+	const f = ordinarySource(t);
+	const { value, next, deployInput, install, publish, kube } = f;
+	deployInput.data = install();
+	for (const change of [
+		(target) => {
+			target.metadata.uid = "replaced";
+		},
+		(target) => {
+			target.metadata.resourceVersion = "4";
+		},
+		(target) => {
+			target.metadata.deletionTimestamp = "pending";
+		},
+		(target) => {
+			delete target.data["inputs.gz"];
+		},
+		() => {
+			throw new Error("lost read");
+		},
+	]) {
+		let reads = 0;
+		const changed = (args, input) => {
+			const reply = kube(args, input);
+			if (args[2] !== "p3-deploy-input" || ++reads !== 2) return reply;
+			const target = JSON.parse(reply);
+			change(target);
+			return JSON.stringify(target);
+		};
+		assert.throws(() => publish(next, value.version, changed));
+		assert.equal(reads, 2);
+		assert.equal(f.writes, 1);
+		assert.deepEqual(f.current, f.before);
+	}
+	let sources = 0;
+	const expiresDuringRead = (args, input) => {
+		const reply = kube(args, input);
+		if (args[2] === "p3-input-source" && ++sources === 2)
+			t.mock.timers.tick(60_000);
+		return reply;
+	};
+	assert.throws(
+		() => publish(next, value.version, expiresDuringRead),
+		/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
+	);
+	assert.equal(f.writes, 1);
+	assert.deepEqual(f.current, f.before);
+});
+
+test("a competing publisher consumes the original source version only once", (t) => {
+	const f = ordinarySource(t);
+	f.deployInput.data = f.install();
+	let reads = 0;
+	const race = (args, input) => {
+		if (args[2] === "p3-deploy-input" && ++reads === 2)
+			f.publish(f.next, f.value.version);
+		return f.kube(args, input);
+	};
+	assert.throws(
+		() => f.publish(f.next, f.value.version, race),
+		/PREVIEW_ORDINARY_STAGE_UNAVAILABLE/,
+	);
+	assert.equal(f.writes, 2);
+	assert.equal(
+		verifyPreviewConfigurationSource(
+			f.kube,
+			previewConfigurationPackageBinding(f.next),
+		),
+		f.before.metadata.uid,
+	);
+});
+
+test("a lost ordinary reply across midnight and expiry allows readback only", (t) => {
+	const f = ordinarySource(t, Date.parse("2026-12-23T23:59:59.000Z"));
+	f.deployInput.data = f.install();
+	let interrupted = false;
+	const lost = (args, input) => {
+		if (interrupted) throw new Error("readback interrupted");
+		const reply = f.kube(args, input);
+		if (args[0] === "replace") {
+			interrupted = true;
+			t.mock.timers.tick(60_000);
+			throw new Error("reply lost");
+		}
+		return reply;
+	};
+	assert.throws(
+		() => f.publish(f.next, f.value.version, lost),
+		/readback interrupted/,
+	);
+	assert.equal(f.writes, 2);
+	assert.equal(
+		verifyPreviewConfigurationSource(
+			f.kube,
+			previewConfigurationPackageBinding(f.next),
+		),
+		f.before.metadata.uid,
+	);
+	assert.throws(() => f.publish(f.next, f.value.version));
+	assert.equal(f.writes, 2);
 });
 
 test("a missing named source is never created", () => {
