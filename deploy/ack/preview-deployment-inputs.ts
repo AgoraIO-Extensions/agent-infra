@@ -21,7 +21,7 @@ import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
 import { initialEvidenceFile, initialPackageWindow, initialProbeSource, initialScope, type InitialWindow } from "./preview-initial-evidence.ts";
 import { p3ScopeError, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
-import { p3Application, p3Deadline, p3PackageStage, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
+import { p3Application, p3Deadline, p3PackageStage, p3SequenceError, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffReclaim, type PreviewOrdinaryDiffV1 } from "./preview-ordinary-diff.ts";
 import { previewSourceCheckBinding, previewSourceCheckCommand } from "./preview-source-check.ts";
@@ -821,6 +821,29 @@ function reviewedSource(data: ReturnType<typeof previewData>, scope?: P3Scope) {
 	return initialPackageWindow(value, p3Application, scope.executorSha, scope);
 }
 
+// Compare the subset actually projected to the writer with its own archive.
+// A missing selection must not turn an adoption into an apparent withdrawal.
+function checkPostInstallProjection(files: Record<string, string>, archive: ReturnType<typeof readConfigurationArchive>, stage: string) {
+	const { package: value, bytes } = archive;
+	const selection = "environments/p3/operator/paseo-stdio-candidate.json";
+	const browser = ".secrets/p3/config/worker/browser-conformance-candidate.json";
+	check(typeof stage === "string" && value.namespaceUid &&
+		files[previewConfigurationArchivePath] === configurationArchiveBytes(value, bytes).toString("base64") &&
+		files[previewConfigurationVersionPath] === configurationVersionBytes(value, bytes).toString("base64") &&
+		[...slotPaths("p3").required, ".secrets/p3/material/installation.json", selection, browser].every(path =>
+			files[path] === value.files[path]) &&
+		Object.entries(files).every(([path, content]) => path === previewConfigurationVersionPath ||
+			path === previewConfigurationArchivePath || (Object.hasOwn(value.files, path) && value.files[path] === content)));
+	if (stage === "install" || stage === "ordinary" || stage.startsWith("withdraw-")) {
+		check(files[selection] === undefined && files[browser] === undefined);
+	} else {
+		const { target } = JSON.parse(decode(files[selection]).toString("utf8"));
+		check(target?.templateId === stage && target.provider === stage && target.slot === "p3" &&
+			target.namespaceUid === value.namespaceUid && target.installationId === value.installationId &&
+			target.clusterUid === JSON.parse(decode(files["environments/p3/lane.json"]).toString("utf8")).cluster.kubeSystemUid);
+	}
+}
+
 // The same preview-inputs identity owns both reads. Bind the previous
 // protected target to precheck and compare again before the conditional patch.
 function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<typeof getSecret>, id: { run: string; attempt: string },
@@ -842,15 +865,26 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	if (reviewed) check(previous.run === "51381248649" && !Object.hasOwn(files, previewConfigurationArchivePath) &&
 		(prepared.namespaceUid === undefined || prepared.namespaceUid === next.namespaceUid) &&
 		identityPattern.test(previous.configurationVersion) && previous.configurationVersion !== next.version);
-	let prior;
+	let prior: Parameters<typeof p3PackageStage>[1];
 	if (Object.hasOwn(files, previewConfigurationArchivePath)) {
 		const old = readConfigurationArchive(decode(files[previewConfigurationArchivePath]));
 		check(previous.configurationVersion === old.binding.version && previous.configurationSha256 === old.binding.packageSha256 &&
 			previous.commit === old.binding.sourceSha &&
 			isDeepStrictEqual(JSON.parse(decode(files[previewConfigurationVersionPath]).toString("utf8")), old.binding));
+		// A preceding publication can identify the exact pair of versions. It
+		// cannot attest that the earlier writer or its business checks succeeded.
+		check(typeof previous.run === "string" && previous.previousAttempt === 1 && /^[a-f0-9]{40}$/u.test(executorSha) &&
+			Number.isSafeInteger(previous.previousRun) && previous.previousRun > 0 && previous.previousRun < Number(previous.run) &&
+			typeof previous.previousVersion === "string" && identityPattern.test(previous.previousVersion) &&
+			previous.previousVersion !== old.binding.version && previous.previousVersion !== next.version &&
+			typeof target.metadata.uid === "string" && typeof data.sourceIdentity?.uid === "string" &&
+			previous.sourceIdentity?.uid === data.sourceIdentity.uid &&
+			typeof previous.sourceIdentity.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(previous.sourceIdentity.resourceVersion));
+		checkPostInstallProjection(files, old, previous.p3Stage);
 		prior = { value: old.package, stage: previous.p3Stage };
 	} else check(Object.keys(files).length === 2 && !Object.hasOwn(previous, "p3Stage"));
 	const stage = reviewed ? "install" : p3PackageStage(next, prior);
+	if (prior) check(previous.sourceIdentity.resourceVersion !== data.sourceIdentity!.resourceVersion);
 	const initialWindow = reviewed?.window ?? (stage === "install" ? initialPackageWindow(next, p3Application, executorSha).window : undefined);
 	const ordinary = next.files[previewOrdinaryDiffPath] === undefined ? undefined : parsePreviewOrdinaryDiff(JSON.parse(decode(next.files[previewOrdinaryDiffPath]!).toString("utf8")));
 	// The descriptor is created from the last successful Apply. It is bound to
@@ -860,10 +894,25 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	if (ordinary) check(ordinary.previousApply.attempt === 1 &&
 		(stage === "ordinary" ? ordinary.previousApply.run === Number(previous.run) : ordinary.previousApply.run < Number(previous.run)));
 	const { prefixSha256 } = configuredRegistryBinding(data, "p3", id);
-	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous])));
+	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous,
+		...(prior ? [executorSha, data.sourceIdentity, data.configurationSha256] : [])])));
 	const text = [stage, previous.run, prefixSha256, fingerprint, ...(ordinary ? [ordinary.diffDigest] : [])].join("/");
 	p3Transition(text, Number(id.run));
-	return { text, stage, initialWindow, ordinary, sourceIdentity: data.sourceIdentity!, previousRun: Number(previous.run), previousAttempt: Number(previous.attempt), previousVersion: previous.configurationVersion };
+	const postInstall = prior && {
+		sameWriter(env: NodeJS.ProcessEnv) {
+			check(isDeepStrictEqual(runIdentity(env), id) && dispatchSha(env) === executorSha);
+		},
+		checkTime() {
+			// Reclassify the same two protected packages after the final source
+			// read. No timestamp from precheck can extend the adoption window.
+			check(p3PackageStage(next, prior) === stage);
+			if (ordinary && !stage.startsWith("withdraw-")) {
+				const now = Date.now();
+				check(now >= ordinary.startsAt && now < ordinary.expiresAt);
+			}
+		},
+	};
+	return { text, stage, initialWindow, ordinary, postInstall, sourceIdentity: data.sourceIdentity!, previousRun: Number(previous.run), previousAttempt: Number(previous.attempt), previousVersion: previous.configurationVersion };
 }
 
 export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
@@ -890,6 +939,8 @@ export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 			? sequenceInput(data, getSecret(config, "p3-deploy-input", env), id, dispatchSha(env)!, reviewed) : undefined;
 		data.current();
 		sequence?.initialWindow?.check();
+		sequence?.postInstall?.sameWriter(env);
+		sequence?.postInstall?.checkTime();
 		const until = reviewed && scope ? `~${Date.parse(reviewed.evidence.expiresAt)}.${scope.reviewId}` : "";
 		return `${id.run}/${id.attempt}/${site}${sequence ? "/" + sequence.text : ""}${pin}${until}`;
 	} finally {
@@ -1030,6 +1081,9 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		// Finish preparing and re-reading the source before the last time check.
 		// The same write's readback is still mandatory if the response is late.
 		transition?.initialWindow?.check();
+		const postInstall = transition?.postInstall;
+		postInstall?.sameWriter(env);
+		postInstall?.checkTime();
 		let acknowledged = false;
 		try {
 			atKubectl("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
@@ -1038,18 +1092,26 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		} catch (error) {
 			// A lost reply can only be reconciled against this exact target.
 			// Even a matching read must not advance this attempt to Apply.
-			if (!reviewed) throw error;
+			if (!reviewed && !postInstall) throw error;
+			if (postInstall) {
+				const stderr = (error as { stderr?: Buffer }).stderr?.toString("utf8") ?? "";
+				if (/^Error from server \((?:Forbidden|Unauthorized)\):|^github-oidc-credential:|getting credentials:|^error: You must be logged in/imu.test(stderr))
+					throw new Error(publicationUnknown);
+			}
 		}
 		try {
+			// Never repeat the PATCH. The same workflow identity may observe its
+			// result once, including after the write window has closed.
+			postInstall?.sameWriter(env);
 			const response = atKubectl("readback", "KUBERNETES_READBACK_FAILED", () => readSecret(config, name, env));
 			const matches = atBoundary("readback", "KUBERNETES_READBACK_INVALID", () => {
 				const live = parseSecret(response, name);
-				return (!reviewed || (live.metadata.uid === target.metadata.uid && !live.metadata.deletionTimestamp)) &&
+				return (!(reviewed || postInstall) || (live.metadata.uid === target.metadata.uid && !live.metadata.deletionTimestamp)) &&
 					decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind);
 			});
 			atBoundary("readback", "KUBERNETES_READBACK_MISMATCH", () => check(matches && acknowledged));
 		} catch (error) {
-			if (reviewed) throw new Error(publicationUnknown);
+			if (reviewed || postInstall) throw new Error(publicationUnknown);
 			throw error;
 		}
 		return { commit, registryBinding, ...(data.configurationVersion ? { configurationVersion: data.configurationVersion } : {}) };
@@ -1127,6 +1189,13 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			typeof bind.sourceIdentity.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(bind.sourceIdentity.resourceVersion));
 		const archived = readConfigurationArchive(decode(files[previewConfigurationArchivePath]));
 		const hasOrdinary = Object.hasOwn(archived.package.files, previewOrdinaryDiffPath);
+		if (bind.p3Stage !== "install") {
+			if (bind.previousAttempt !== 1) throw new Error(p3SequenceError);
+			check(typeof bind.previousVersion === "string" && bind.previousVersion !== bind.configurationVersion &&
+				(hasOrdinary ? Boolean(bind.ordinaryDiffDigest) :
+					bind.ordinaryDiffDigest === undefined && bind.ordinarySource === undefined && bind.ordinaryReclaim === undefined));
+			checkPostInstallProjection(files, archived, bind.p3Stage);
+		}
 		check(bind.p3Stage !== "ordinary" || hasOrdinary);
 		check(!hasOrdinary || (typeof bind.ordinaryDiffDigest === "string" && bind.ordinarySource &&
 			typeof bind.ordinarySource.uid === "string" && typeof bind.ordinarySource.resourceVersion === "string"));
@@ -1161,13 +1230,18 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			onSequence?.({ ...previous, stage: "install", initialWindow: window });
 		} else if (bind.ordinaryDiffDigest) {
 			const ordinary = parsePreviewOrdinaryDiff(JSON.parse(decode(archived.package.files[previewOrdinaryDiffPath]!).toString("utf8")));
-			check(bind.ordinaryDiffDigest === ordinary.diffDigest && bind.ordinarySource?.uid === ordinary.previousApply.source.uid &&
+			check(ordinary.previousApply.attempt === 1 && (bind.p3Stage === "ordinary"
+				? ordinary.previousApply.run === bind.previousRun : ordinary.previousApply.run < bind.previousRun) &&
+				bind.ordinaryDiffDigest === ordinary.diffDigest && bind.ordinarySource?.uid === ordinary.previousApply.source.uid &&
 				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion === ordinary.previousApply.source.resourceVersion &&
 				bind.sourceIdentity.uid === ordinary.previousApply.source.uid && bind.sourceIdentity.resourceVersion !== ordinary.previousApply.source.resourceVersion);
 			if (bind.p3Stage !== "ordinary") {
 				let reclaim;
 				try { reclaim = JSON.parse(bind.ordinaryReclaim ?? ""); } catch { reclaim = undefined; }
-				check(reclaim && (reclaim.mode === "normal" || reclaim.mode === "abort"));
+				check(reclaim?.schemaVersion === 1 && reclaim.uid === bind.sourceIdentity.uid &&
+					typeof reclaim.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(reclaim.resourceVersion) &&
+					reclaim.resourceVersion !== bind.sourceIdentity.resourceVersion &&
+					(reclaim.mode === "normal" || reclaim.mode === "abort"));
 				verifyPreviewOrdinaryDiffReclaim({ descriptor: ordinary, readback: {
 					...reclaim, uid: bind.sourceIdentity.uid, resourceVersion: bind.sourceIdentity.resourceVersion,
 				}, mode: reclaim.mode, expectedSource: bind.sourceIdentity });
