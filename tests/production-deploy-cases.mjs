@@ -114,13 +114,16 @@ import {
 
 const registeredTests = [];
 const register =
-	(method) =>
+	(method, entry) =>
 	(...args) =>
-		registeredTests.push({ method, args });
+		registeredTests.push({ method, args, entry });
 const test = register(nodeTest);
 test.skip = register(nodeTest.skip);
 test.only = register(nodeTest.only);
 test.todo = register(nodeTest.todo);
+// Keep both writer-claim groups intact on the lighter second entry. They
+// still occupy their original positions in the round robin for other cases.
+const testWriterClaim = register(nodeTest, 1);
 
 const deployScript = fileURLToPath(
 	new URL("../deploy/ack/production-deploy.ts", import.meta.url),
@@ -4638,23 +4641,27 @@ test("protected CLI stops after one claim when the authoritative evidence change
 	);
 });
 
-test("protected CLI stops on every observation of a competing queued deployment", {
-	concurrency: 3,
-}, async (t) => {
-	await Promise.all([
-		...[1, 2, 3].map((queuedDeployRead) =>
-			t.test(`queue read ${queuedDeployRead}`, (check) =>
-				protectHistoricalBaselineThroughCli(check, { queuedDeployRead }),
+testWriterClaim(
+	"protected CLI stops on every observation of a competing queued deployment",
+	{
+		concurrency: 3,
+	},
+	async (t) => {
+		await Promise.all([
+			...[1, 2, 3].map((queuedDeployRead) =>
+				t.test(`queue read ${queuedDeployRead}`, (check) =>
+					protectHistoricalBaselineThroughCli(check, { queuedDeployRead }),
+				),
 			),
-		),
-		t.test("maintenance during queue read 2", (check) =>
-			protectHistoricalBaselineThroughCli(check, {
-				queuedDeployRead: 2,
-				maintenance: true,
-			}),
-		),
-	]);
-});
+			t.test("maintenance during queue read 2", (check) =>
+				protectHistoricalBaselineThroughCli(check, {
+					queuedDeployRead: 2,
+					maintenance: true,
+				}),
+			),
+		]);
+	},
+);
 
 test("protected CLI stops for URI-only migration Job writes before and after consumption", {
 	concurrency: 2,
@@ -4668,8 +4675,10 @@ test("protected CLI stops for URI-only migration Job writes before and after con
 	);
 });
 
-test("protected CLI status requires one consistent settled Kubernetes claim", (t) =>
-	protectHistoricalBaselineThroughCli(t, { interruptedClaim: true }));
+testWriterClaim(
+	"protected CLI status requires one consistent settled Kubernetes claim",
+	(t) => protectHistoricalBaselineThroughCli(t, { interruptedClaim: true }),
+);
 
 test("verified ZIPs with contradictory Candidate images or second Verify revisions cannot admit Apply", async (t) => {
 	for (const mismatch of ["candidate-image", "verify-revisions"])
@@ -18329,7 +18338,9 @@ test("#5785 protected CLI rejects a measured origin with replaced identity and a
 	protectHistoricalBaselineThroughCli(t, { measurementOriginDrift: true }));
 
 export function registerProductionDeployTests(shard) {
-	const selected = registeredTests.filter((_, index) => index % 3 === shard);
+	const selected = registeredTests.filter(
+		({ entry }, index) => (entry ?? index % 3) === shard,
+	);
 	for (const { method, args } of selected) method(...args);
 	return selected.length;
 }

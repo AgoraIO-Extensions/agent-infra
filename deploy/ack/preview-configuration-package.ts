@@ -394,6 +394,18 @@ function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof
 			required.every(path => Object.hasOwn(files, path)) &&
 			Object.entries(files).every(([path, content]) => path === previewConfigurationArchivePath || path === previewConfigurationVersionPath ||
 				(Object.hasOwn(prior.package.files, path) && content === prior.package.files[path])), invalid);
+		// Only the original install published this link. Later transitions
+		// carry another source RV and cannot reconstruct its creation answer.
+		const retained = source.data?.[initialRegistryKey];
+		if (stage === "install" && (previousRun === 51381248649 || retained !== undefined ||
+			Object.hasOwn(binding, "initialRegistrySha256") || Object.hasOwn(binding, "reviewId"))) {
+			const { uid, resourceVersion } = source.metadata!;
+			assert(retained && uid && resourceVersion && previousRun === 51381248649, invalid);
+			const origin = initialRegistryOrigin(prior.package, uid, retained);
+			assert(origin.previousVersion === previousVersion && origin.reviewId === binding.reviewId &&
+				initialRegistryPublication({ uid, resourceVersion }, prior.binding.packageSha256, retained, run, "1") ===
+					binding.initialRegistrySha256, invalid);
+		}
 		const checkCurrent = () => {
 			// Only the source supports CAS here. Recheck the same two objects
 			// after validation and preserve the original UID/RV for replace.
@@ -472,7 +484,13 @@ export function provisionPreviewConfigurationPackage(
 	if (!before) throw new Error("PREVIEW_CONFIGURATION_SOURCE_MISSING");
 	if (expected?.version) assert(uuid.test(expected.version));
 	assert(before.metadata?.uid && expected?.resourceVersion && expected.resourceVersion === before.metadata.resourceVersion);
+	assert(Object.hasOwn(before.data!, previewConfigurationPackageKey) === Object.hasOwn(before.data!, previewConfigurationBindingKey),
+		"PREVIEW_ORDINARY_SOURCE_INVALID");
 	const old = before.data?.[previewConfigurationPackageKey] !== undefined ? currentConfiguration(before) : undefined;
+	// The migration source has all three repository fields. Losing both
+	// package fields on an installed source does not turn it back into one.
+	if (!old) assert(["helm-repository", "helm-deploy-key", "known-hosts"].every(key =>
+		typeof before.data![key] === "string" && before.data![key]), "PREVIEW_ORDINARY_SOURCE_INVALID");
 	const previousEncoded = old?.package.files[previewOrdinaryDiffPath];
 	const ordinaryEncoded = value.files[previewOrdinaryDiffPath];
 	// A replacement cannot opt out of continuity by stripping the descriptor.
@@ -503,6 +521,7 @@ export function provisionPreviewConfigurationPackage(
 			assert(isDeepStrictEqual(prior.source, binding.sourceIdentity), "PREVIEW_ORDINARY_SOURCE_INVALID");
 			verifyPreviewOrdinaryDiffGate({ phase: "source", descriptor: ordinary, before: old.package, after: value });
 		}
+		assert(binding.previousVersion !== value.version, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
 		// Check the actual package transition, including the absence of a
 		// candidate on ordinary and the expired matching one on withdrawal.
 		p3PackageStage(value, { value: old.package, stage });
@@ -526,6 +545,23 @@ export function provisionPreviewConfigurationPackage(
 			return old.binding;
 		}
 		assert(expected?.version === old.binding.version);
+		// No descriptor is needed on the direct sequence. A package already
+		// bound to the business namespace cannot fall back to preparation:
+		// require its exact deployment archive even on the first transition.
+		if (old.binding.namespaceUid && !ordinaryEncoded) {
+			const { stage, binding, checkCurrent } = deployInputBinding(kube, before, old);
+			assert(binding.previousVersion !== value.version && old.binding.sourceSha === value.sourceSha,
+				"PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+			assert(!["ordinarySource", "ordinaryDiffDigest", "ordinaryReclaim"].some(key => Object.hasOwn(binding, key)) &&
+				!Object.hasOwn(before.metadata.annotations, previewOrdinaryReclaimAnnotation), "PREVIEW_ORDINARY_CONTINUATION_INVALID");
+			if (stage === "install") assertP3InstallInputs(old.package);
+			const previous = { value: old.package, stage };
+			const next = p3PackageStage(value, previous);
+			beforeReplace = () => {
+				checkCurrent();
+				assert(p3PackageStage(value, previous) === next, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
+			};
+		}
 	} else assert(!expected?.version);
 	const data = {
 		...Object.fromEntries(Object.entries(before?.data ?? {}).filter(([key]) => !["helm-repository", "helm-deploy-key", "known-hosts"].includes(key))),
@@ -546,8 +582,10 @@ export function provisionPreviewConfigurationPackage(
 	beforeReplace?.();
 	// A lost response and a normal return both require the same complete
 	// readback. Never repeat the write, including on an unavailable read.
+	let acknowledged = false;
 	try {
-		kube(["replace", "-f", "-", "-o", "name"], replacement);
+		const reply = kube(["replace", "-f", "-", "-o", "name"], replacement);
+		acknowledged = reply.trim() === "secret/" + previewConfigurationSourceName;
 	} catch {
 		// Reconcile only the original conditional write below.
 	}
@@ -556,6 +594,9 @@ export function provisionPreviewConfigurationPackage(
 		after.metadata!.resourceVersion !== before.metadata.resourceVersion &&
 		after.metadata!.annotations?.[previewConfigurationMarker] === value.installationId &&
 		isDeepStrictEqual(after.data, data));
+	// A matching GET can observe another identical publisher. The original
+	// preparation keeps its existing reconciliation contract.
+	if (beforeReplace && !acknowledged) throw new Error("PREVIEW_ORDINARY_WRITE_UNCONFIRMED");
 	return currentConfiguration(after).binding;
 }
 

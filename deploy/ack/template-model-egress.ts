@@ -4,11 +4,12 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 as digest } from "../../packages/platform-core/src/workload-network-policy.ts";
-import { p3Application, p3Deadline } from "./preview-p3-sequence.ts";
+import * as sequence from "./preview-p3-sequence.ts";
 import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { checkInitialRuntime, initialExecutionId, initialTelemetryModelId, noteInitialProjection, type InitialMeasurement, type observeInitialTurn } from "./preview-initial-measurement.ts";
 import { privateBytesSync } from "./private-input.ts";
 
+const { p3Application, p3Deadline, p3SequenceError } = sequence;
 const drift = "PREFLIGHT_NETWORK_DRIFT";
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const sha = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
@@ -64,28 +65,103 @@ export function checkInitialRelayBinding(job: Target, env: NodeJS.ProcessEnv, ap
 			binding.networkSha256, deadline, reviewed)), drift);
 }
 
-// The named writer pins the already validated archive's shortest
-// remaining lifetime. A candidate is never a continuation of Apply.
-export type NamedRelay = { runId: string; attempt: string; startedAt: number; deadline: number };
+// Each executor checks its own protected inputs. The private IPC handoff
+// only identifies the same pair and can only shorten the local window.
+type NamedJob = Parameters<typeof isNamedP3Measurement>[0] & {
+	imageDigest: string; validationContext: Target["validationContext"];
+	configurationRevision: string; modelId: string; modelOptionId: string; runtimeConfigVersion: string; reasoningLevel: string;
+};
+type PairBinding = { reviewId: string; targetSha256: string; configurationSha256: string };
+export type NamedRelay = { runId: string; attempt: string; startedAt: number; deadline: number; pair?: PairBinding };
+type NamedWriter = { runId: string; attempt: string; reuseBefore: number; targetSha256: string; previous?: NamedRelay };
 
-export function namedPreflightWindow(job: Parameters<typeof isNamedP3Measurement>[0], relay: NamedRelay, env: NodeJS.ProcessEnv) {
-	const { runId, attempt, startedAt, deadline } = relay;
-	assert(isDeepStrictEqual(relay, { runId, attempt, startedAt, deadline }) &&
-		isNamedP3Measurement(job) && job.transport === "paseo-sdk-pod" &&
+// Never use the install scope or ordinary descriptor for a later action.
+// The existing executor must be able to authenticate the paired delivery.
+function measurementPair(input: NamedJob | { installedWithdrawalArchive: string }, env: NodeJS.ProcessEnv,
+	provider: string, targetSha256?: string) {
+	assert("currentP3PairForMeasurement" in sequence && typeof sequence.currentP3PairForMeasurement === "function", p3SequenceError);
+	const pair = sequence.currentP3PairForMeasurement(input, env);
+	assert(pair && pair.action === ("installedWithdrawalArchive" in input ? "withdraw" : "adopt") &&
+		pair.provider === provider && pair.runId === env.GITHUB_RUN_ID && /^[1-9]\d{0,15}$/u.test(pair.runId) &&
+		pair.attempt === "1" && env.GITHUB_RUN_ATTEMPT === "1" &&
+		sha(pair.reviewId) && sha(pair.targetSha256) && sha(pair.configurationSha256) &&
+		(targetSha256 === undefined || targetSha256 === pair.targetSha256) &&
+		Number.isSafeInteger(pair.start) && Number.isSafeInteger(pair.deadline) && typeof pair.check === "function", p3SequenceError);
+	const { start, deadline, reviewId, configurationSha256 } = pair;
+	const binding = { reviewId, targetSha256: pair.targetSha256, configurationSha256 };
+	function check() {
+		pair.check();
+		const now = Date.now();
+		assert(start <= now && now < deadline, p3SequenceError);
+	}
+	return { start, deadline, binding, check };
+}
+
+export function namedWithdrawalCheck(installedWithdrawalArchive: string, env: NodeJS.ProcessEnv, provider: string, targetSha256: string) {
+	if (Date.now() < p3Deadline) return () => assert(Date.now() < p3Deadline, p3SequenceError);
+	return measurementPair({ installedWithdrawalArchive }, env, provider, targetSha256).check;
+}
+
+function namedWindow(job: NamedJob, env: NodeJS.ProcessEnv, input: { relay: NamedRelay } | { writer: NamedWriter }) {
+	const identity = "writer" in input ? input.writer : input.relay;
+	assert(identity, drift);
+	const { runId, attempt } = identity;
+	assert(isNamedP3Measurement(job) && job.transport === "paseo-sdk-pod" &&
 		/^[1-9]\d{0,15}$/u.test(runId) && runId === env.GITHUB_RUN_ID &&
-		attempt === "1" && attempt === env.GITHUB_RUN_ATTEMPT &&
-		Number.isSafeInteger(startedAt) && Number.isSafeInteger(deadline) && deadline <= p3Deadline, drift);
-	if (job.paseoStdioCandidate) {
-		const { provider, sourceCommit, sha256, validUntil } = job.paseoStdioCandidate as Record<string, unknown>;
-		assert(provider === job.templateId && sourceCommit === p3Application && sha(sha256) &&
+		attempt === "1" && attempt === env.GITHUB_RUN_ATTEMPT, drift);
+	// An expired handoff cannot start a new lookup or switch to another
+	// delivery. The executor clock, never an input flag, selects the source.
+	const now = Date.now();
+	const legacy = now < p3Deadline;
+	if ("relay" in input) {
+		const { startedAt, deadline, pair } = input.relay;
+		assert(Number.isSafeInteger(startedAt) && startedAt <= now &&
+			Number.isSafeInteger(deadline) && now < deadline && (legacy ? !pair : pair), drift);
+	}
+	const { namespace, sourceCommit, templateId, transport, imageDigest, configurationRevision, modelId,
+		modelOptionId, reasoningLevel, runtimeConfigVersion, validationContext, paseoStdioCandidate } = job;
+	// The SDK companion has no stdio field. The delivery reader compares
+	// its image, configuration and model against the same Claude target.
+	const reviewed = legacy ? undefined : measurementPair({
+		namespace, sourceCommit, templateId, transport, imageDigest, configurationRevision,
+		modelId, modelOptionId, reasoningLevel, runtimeConfigVersion, validationContext,
+		...(paseoStdioCandidate !== undefined && { paseoStdioCandidate }),
+	}, env, templateId, "writer" in input ? input.writer.targetSha256 : undefined);
+	const pair = reviewed?.binding;
+	const limit = reviewed?.deadline ?? p3Deadline;
+	let relay: NamedRelay;
+	if ("writer" in input) {
+		const { previous, reuseBefore } = input.writer;
+		if (previous) assert(templateId === "claude" && paseoStdioCandidate && previous.runId === runId && previous.attempt === attempt &&
+			isDeepStrictEqual(previous.pair, pair), drift);
+		relay = { runId, attempt, startedAt: Date.now(), deadline: Math.min(limit, reuseBefore, previous?.deadline ?? limit),
+			...(pair && { pair }) };
+	} else relay = input.relay;
+	const { startedAt, deadline } = relay;
+	assert(isDeepStrictEqual(relay, { runId, attempt, startedAt, deadline, ...(pair && { pair }) }) &&
+		Number.isSafeInteger(startedAt) && Number.isSafeInteger(deadline) && deadline <= limit &&
+		(!reviewed || startedAt >= reviewed.start), drift);
+	if (paseoStdioCandidate) {
+		const { provider, sourceCommit, sha256, validUntil } = paseoStdioCandidate as Record<string, unknown>;
+		assert(provider === templateId && sourceCommit === p3Application && sha(sha256) &&
+			(!pair || sha256 === pair.targetSha256) &&
 			typeof validUntil === "number" && Number.isSafeInteger(validUntil) && deadline <= validUntil, drift);
 	}
 	function check() {
+		reviewed?.check();
 		const now = Date.now();
-		assert(startedAt <= now && now < deadline, drift);
+		assert(startedAt <= now && now < deadline, "writer" in input ? "VALIDATION_EXPIRED_OR_CLOCK_INVALID" : drift);
 	}
 	check();
-	return { named: true as const, deadline, check };
+	return { named: true as const, deadline, check, relay };
+}
+
+export function namedPreflightWindow(job: NamedJob, relay: NamedRelay, env: NodeJS.ProcessEnv) {
+	return namedWindow(job, env, { relay });
+}
+
+export function namedWriterWindow(job: NamedJob, env: NodeJS.ProcessEnv, writer: NamedWriter) {
+	return namedWindow(job, env, { writer });
 }
 
 type Measurement = Target & {

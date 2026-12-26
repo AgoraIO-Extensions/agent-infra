@@ -442,9 +442,16 @@ export function checkArchiveProjection(snapshot: ResultSnapshot, configuration: 
 		}), "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH");
 }
 
-export function activeArchive(slot: Slot) {
+export function activeArchive(slot: Slot, beforeRead?: () => void) {
+	// A valid list start cannot authorize a later get values.
+	const run: typeof capture = (...args) => {
+		beforeRead?.();
+		return capture(...args);
+	};
+	beforeRead?.();
 	const { namespace } = loadPreviewLane(slot);
-	const [row] = revisions(slot);
+	beforeRead?.();
+	const [row] = revisions(slot, run);
 	if (!row) return undefined;
 	const revision = String(row.revision);
 	check(
@@ -452,7 +459,7 @@ export function activeArchive(slot: Slot) {
 		"PREVIEW_INSTALLATION_RELEASE_UNSETTLED",
 	);
 	const values = json(
-		capture("helm", [
+		run("helm", [
 			"--kubeconfig",
 			slot.kubeconfig,
 			"get",

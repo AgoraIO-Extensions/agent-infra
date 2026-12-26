@@ -31,14 +31,17 @@ beforeAll(async () => {
 	database = await startPostgresTestDatabase("typed-task-principal-migration");
 	sql = postgres(database.databaseUrl, { max: 1 });
 }, 120_000);
-beforeEach(async () => {
+async function resetSchemas() {
 	await sql`drop schema if exists platform_reclamation_read cascade`;
 	await sql`drop schema if exists platform cascade`;
 	await sql`drop schema if exists platform_migrations cascade`;
-});
+}
 afterAll(async () => {
-	await sql?.end();
-	await database?.stop();
+	try {
+		await sql?.end();
+	} finally {
+		await database?.stop();
+	}
 });
 async function legacy() {
 	await sql`create schema platform_migrations`;
@@ -46,7 +49,8 @@ async function legacy() {
 	for (const migration of migrations.filter(
 		(migration) => migration.folderMillis < checkpoint,
 	)) {
-		for (const statement of migration.sql) await sql.unsafe(statement);
+		// Replay each complete historical file in one round trip, in journal order.
+		await sql.unsafe(migration.sql.join("\n")).simple();
 		await sql`insert into platform_migrations.history(hash,created_at) values(${migration.hash},${migration.folderMillis})`;
 	}
 }
@@ -57,6 +61,8 @@ async function execution() {
 	await sql`insert into platform.conversation_executions(execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,delivery_fence,authorization_revision,last_event_sequence,created_at) values('execution','conversation','agent','same-id','web','turn','completed',1,1,'agent-1',1,'2026-01-01T00:00:00Z')`;
 }
 describe("0032 typed Task principal upgrade", () => {
+	beforeEach(resetSchemas);
+
 	it("rejects a waiting enum value ordered after submitted", async () => {
 		await legacy();
 		await sql`alter type platform.conversation_execution_status add value 'waiting'`;
@@ -166,16 +172,33 @@ describe("0032 typed Task principal upgrade", () => {
 			},
 		]);
 	});
+});
+
+describe("0032 typed Task principal constraints", () => {
+	beforeAll(async () => {
+		await resetSchemas();
+		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
+	});
+
+	// The single connection keeps each case in its own rollback-only transaction.
+	beforeEach(async () => {
+		await sql`begin`;
+		return async () => {
+			await sql`rollback`;
+		};
+	});
+
 	it.each(["actor", "agent", "channel", "kind"] as const)(
 		"rejects %s mismatch in the durable C/E FK",
 		async (field) => {
-			await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
 			await conversation("api");
+			await sql`savepoint invalid_execution`;
 			await expect(
 				sql`insert into platform.conversation_executions(execution_id,conversation_id,agent_id,actor_id,principal_type,channel_id,turn_id,status,session_generation,authorization_revision,created_at) values('execution','conversation',${field === "agent" ? "other-agent" : "agent"},${field === "actor" ? "other-id" : "same-id"},${field === "kind" ? "application" : "user"},${field === "channel" ? "api:user" : "api"},'turn','completed',1,'agent-1','2026-01-01T00:00:00Z')`,
 			).rejects.toMatchObject({
 				constraint_name: "conversation_execution_principal_binding_fk",
 			});
+			await sql`rollback to savepoint invalid_execution`;
 			expect(
 				await sql`select execution_id from platform.conversation_executions`,
 			).toHaveLength(0);
@@ -186,27 +209,29 @@ describe("0032 typed Task principal upgrade", () => {
 		{ kind: "user", channel: "api:application" },
 		{ kind: "unknown", channel: "api" },
 	])("rejects principal/channel $kind/$channel", async ({ kind, channel }) => {
-		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
 		await expect(
 			sql`insert into platform.conversations(id,agent_id,actor_id,principal_type,channel_id,status,session_generation,authorization_revision) values('conversation','agent','same-id',${kind},${channel},'ready',1,'agent-1')`,
 		).rejects.toMatchObject({
+			code: "23514",
 			constraint_name: "conversation_principal_type_valid",
 		});
 	});
 	it("retains valid waiting metadata at terminality and rejects invalid wait bindings", async () => {
-		await migratePlatformDatabase({ databaseUrl: database.databaseUrl });
 		await conversation("api");
 		const insert = (order: number | null, deadline: Date | null) =>
 			sql`insert into platform.conversation_executions(execution_id,conversation_id,agent_id,actor_id,channel_id,turn_id,status,session_generation,authorization_revision,task_wait_order,task_wait_deadline,created_at) values('execution','conversation','agent','same-id','api','turn','waiting',1,'agent-1',${order},${deadline},'2026-01-01T00:00:00Z')`;
+		await sql`savepoint invalid_wait`;
 		for (const [order, deadline] of [
 			[null, null],
 			[0, new Date("2026-01-02")],
 			[1, null],
 			[1, new Date("2025-12-31")],
-		] as const)
+		] as const) {
 			await expect(insert(order, deadline)).rejects.toMatchObject({
 				constraint_name: "conversation_execution_task_wait_binding",
 			});
+			await sql`rollback to savepoint invalid_wait`;
+		}
 		await insert(1, new Date("2026-01-02"));
 		await sql`update platform.conversation_executions set status='cancelled' where execution_id='execution'`;
 		expect(

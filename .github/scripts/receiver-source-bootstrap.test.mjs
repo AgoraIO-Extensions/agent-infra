@@ -22,6 +22,10 @@ const sha = "a".repeat(40);
 const archivePath = `${repository}/tar.gz/${sha}`;
 const metadataPath = `/repos${repository}/git/commits/${sha}`;
 
+function scaledMaxTime(seconds) {
+  return Math.max(2, seconds / 30);
+}
+
 async function fixture(t, respond) {
   const root = await mkdtemp(join(tmpdir(), "receiver-source-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -99,7 +103,7 @@ async function fixture(t, respond) {
     )
     .replace(
       /--max-time (\d+)/gu,
-      (_, seconds) => `--max-time ${Math.max(2, Number(seconds) / 30)}`,
+      (_, seconds) => `--max-time ${scaledMaxTime(Number(seconds))}`,
     )
     .replace("--speed-time 60", "--speed-time 1")
     .replaceAll("--retry-delay 2", "--retry-delay 1")
@@ -134,24 +138,38 @@ function metadata(response, tree, source = sha) {
 }
 
 test("the receiver verifies an archive that keeps progressing beyond the old attempt window", async (t) => {
+  const chunkCount = 11;
+  const attempts = [];
   const f = await fixture(t, (url, response, { tar, tree }) => {
     if (url === metadataPath) {
       metadata(response, tree);
       return;
     }
     response.writeHead(200, { "content-length": tar.length });
-    let offset = 0;
-    const chunkSize = Math.ceil(tar.length / 4);
-    const chunks = setInterval(() => {
+    // Send data immediately, then four times per scaled low-speed window.
+    // Ten gaps keep the body itself in flight beyond the old 60s limit.
+    const started = performance.now();
+    const writes = [];
+    attempts.push(writes);
+    const chunkSize = Math.ceil(tar.length / chunkCount);
+    let timer;
+    const sendChunk = () => {
+      const offset = writes.length * chunkSize;
       response.write(tar.subarray(offset, offset + chunkSize));
-      offset += chunkSize;
-      if (offset >= tar.length) response.end();
-    }, 650);
-    response.on("close", () => clearInterval(chunks));
+      writes.push(Math.round(performance.now() - started));
+      if (writes.length === chunkCount) response.end();
+      else timer = setTimeout(sendChunk, 250);
+    };
+    response.once("close", () => clearTimeout(timer));
+    sendChunk();
   });
 
   await f.run();
+  t.diagnostic(`Archive body writes in ms per request: ${JSON.stringify(attempts)}`);
   assert.deepEqual(f.requests, [archivePath, metadataPath]);
+  const [writes] = attempts;
+  assert.equal(writes.length, chunkCount);
+  assert.ok(writes.at(-1) - writes[0] > scaledMaxTime(60) * 1000);
   assert.equal(
     await readFile(f.environment, "utf8"),
     `ACK_4438_SOURCE_TREE=${f.tree}\n`,
@@ -181,7 +199,8 @@ test("a stalled archive is aborted by the low-speed window and retried", async (
 
 test("a transport failure exhausts the archive retry without requesting metadata", async (t) => {
   const f = await fixture(t, (_url, response) => {
-    response.destroy();
+    // Close TLS without an HTTP reply (curl 52). A reset can instead fail TLS (56).
+    response.socket.end();
   });
 
   await assert.rejects(f.run(), { code: 52 });
