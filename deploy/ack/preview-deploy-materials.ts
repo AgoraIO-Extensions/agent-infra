@@ -458,9 +458,8 @@ async function nodeDocuments(name: string, namespace: string, content: Buffer) {
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }
 
-// This is the installer side of the existing supply operation. It has no CLI
-// trigger: an approved package or a valid review window does not prove that
-// admission and cache protection have taken effect for the item.
+// The old source and reviewed draft determine the item and operation
+// before any material is accepted. The source revision is only for CAS.
 async function provisionInitialNode(verified: VerifiedSource, input: unknown) {
 	const { kube, value: old, source } = verified;
 	const { check, scope, value, directory } = verified.initial!;
@@ -475,11 +474,13 @@ async function provisionInitialNode(verified: VerifiedSource, input: unknown) {
 	const { spec, node, clusterUid } = target;
 	assert(node && node.name === pull.probePullSecret && spec.namespaceUid &&
 		json(bytes(old.files["environments/p3/lane.json"])).cluster.kubeSystemUid === clusterUid, invalid);
+	const previousVersion = old.version;
+	const operation = initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion);
+	check();
+	assert(input !== undefined, invalid);
 	const [item] = registeredFiles({ [node.path]: spec.files[node.path]! }, input);
 	assert(item, invalid);
 	const documents = await nodeDocuments(node.name, spec.namespace, item.value);
-	const previousVersion = old.version;
-	const operation = initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion);
 	check();
 	assert(kube(["get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}"]) === clusterUid, invalid);
 	check();
@@ -514,6 +515,10 @@ async function provisionInitialNode(verified: VerifiedSource, input: unknown) {
 }
 
 export async function provisionPreviewDeployMaterials(slot: PreviewInstallationSlot, privateCommit: string, input: unknown, kube: Kube, approved?: Approved) {
+	return provision(slot, privateCommit, input === undefined ? undefined : () => input, kube, approved);
+}
+
+async function provision(slot: PreviewInstallationSlot, privateCommit: string, read: (() => unknown) | undefined, kube: Kube, approved?: Approved) {
 	try {
 		assert(commit.test(privateCommit), invalid);
 		const verified = approved && verifiedSources.get(approved);
@@ -521,25 +526,37 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 		// Only p3 registers its archive reader. Other slots use a Git reader.
 		if (slot.id === "p3" && approved !== undefined) assert(verified, invalid);
 		if (verified) assert(slot.id === "p3" && verified.kube === kube && verified.value.sourceSha === privateCommit, invalid);
-		if (verified?.initial) {
+		if (verified && !verified.value.namespaceUid) {
+			// A prepared archive is not a sealed supply. In particular, an
+			// unexpanded archive or a pending reservation cannot fall back to
+			// opening the ordinary inbox. The CLI has no installer originals.
 			verifiedSources.set(approved!, null);
-			return await provisionInitialNode(verified, input);
+			assert(verified.initial && !read, invalid);
+			// The current installer has no independent admission/cache
+			// handoff. Stop after selection, without opening the caller's
+			// inbox or treating its input as the protected node item.
+			return await provisionInitialNode(verified, undefined);
 		}
+		assert(read, invalid);
 		const target = await profile(slot, true, approved);
 		assert(target, invalid);
 		verifyCluster(target, kube);
-		const staged = validateFiles(target, input);
 		const encodedOrigin = verified?.source.data?.[initialRegistryKey];
 		const expected: ReturnType<typeof binding> & { initialRegistry?: object } = binding(target);
+		let origin: ReturnType<typeof initialRegistryOrigin> | undefined;
 		if (verified && (encodedOrigin !== undefined || verified.value.files[initialEvidenceFile]) && !verified.value.files[previewOrdinaryDiffPath] &&
 			!verified.value.files["environments/p3/operator/paseo-stdio-candidate.json"]) {
 			const { value, source } = verified;
 			const { uid, resourceVersion } = source.metadata!;
 			assert(encodedOrigin && uid && resourceVersion && /^[1-9]\d{0,30}$/u.test(resourceVersion) && value.files[initialEvidenceFile] && target.node, invalid);
-			const origin = initialRegistryOrigin(value, uid, encodedOrigin);
+			origin = initialRegistryOrigin(value, uid, encodedOrigin);
+			expected.initialRegistry = { source: { uid, resourceVersion }, encoded: encodedOrigin };
+		}
+		const input = await read();
+		const staged = validateFiles(target, input);
+		if (origin) {
 			const supplied = staged.find(([file]) => file === target.node!.path)?.[1];
 			assert(supplied && suppliedInitialRegistry(origin.operation, origin.receipt, supplied) === origin.supplied, invalid);
-			expected.initialRegistry = { source: { uid, resourceVersion }, encoded: encodedOrigin };
 		}
 		// The initial transfer may only use the installed reader. A missing
 		// Role, binding or original source is not permission to recreate it.
@@ -596,7 +613,7 @@ export function approvedPreviewConfig(slot: PreviewSlot, laneRoot: string, priva
 			const initial = acquisition && initialInstaller(kube, archive.binding, acquisition);
 			verifyPreviewConfigurationSource(kube, archive.binding, historicalRevoke, source => {
 				initial?.verifySource(source.metadata!.uid!);
-				verifiedSources.set(approved, { kube, source, value: archive.package, initial });
+				verifiedSources.set(approved, Object.freeze({ kube, source, value: archive.package, initial }));
 			});
 		} catch { throw new Error(invalid); }
 		return approved;
@@ -643,7 +660,10 @@ if (import.meta.main) {
 			input, encoding: "utf8", timeout: 25_000, maxBuffer: 2 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 		}).trim();
 		const approved = approvedPreviewConfig(slot, laneRoot, privateCommit, false, kube);
-		await provisionPreviewDeployMaterials({ id: slot, laneRoot, kubeconfig }, privateCommit, json(await privateBytes(inboxFile)), kube, approved);
+		const target = { id: slot, laneRoot, kubeconfig };
+		const read = async () => json(await privateBytes(inboxFile));
+		if (slot === "p3") await provision(target, privateCommit, read, kube, approved);
+		else await provisionPreviewDeployMaterials(target, privateCommit, await read(), kube, approved);
 		console.log("PREVIEW_DEPLOY_MATERIAL_PROVISIONED");
 	} catch {
 		console.error(invalid);
