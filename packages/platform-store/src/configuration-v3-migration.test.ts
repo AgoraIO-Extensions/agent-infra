@@ -11,10 +11,7 @@ import {
 } from "./agent-configuration-record.js";
 import { migratePlatformDatabase } from "./migrate.js";
 import { configureStoreQueryObservability } from "./observed-postgres.js";
-import {
-	type PostgresTestDatabase,
-	startPostgresTestDatabase,
-} from "./postgres-test.js";
+import { startPostgresTestDatabase } from "./postgres-test.js";
 
 type Phase =
 	| "prepare"
@@ -91,38 +88,56 @@ async function withDatabase(
 	) => Promise<void>,
 ) {
 	const progress = checkpointProgress(checkpointIndex);
-	let database: PostgresTestDatabase | undefined;
 	let client: postgres.Sql | undefined;
 	let finished = false;
 	const failures: string[] = [];
-	// Vitest can time out while the test body is still awaiting the database.
+	const opening = startPostgresTestDatabase("configuration-v3-migration").catch(
+		(error: unknown) => {
+			failures.push(progress.diagnostic(error));
+			return undefined;
+		},
+	);
+	let closing: Promise<string[]> | undefined;
+	async function closeResources() {
+		const database = await opening;
+		progress.enter("cleanup");
+		const errors: string[] = [];
+		try {
+			// An unbounded end() would wait for the very query that timed out.
+			await client?.end({ timeout: 0 });
+		} catch (error) {
+			errors.push(progress.diagnostic(error));
+		}
+		try {
+			await database?.stop();
+		} catch (error) {
+			errors.push(progress.diagnostic(error));
+		}
+		return errors;
+	}
+	// The hook can race startup, active work or the test body's finally.
+	const closeOnce = () => (closing ??= closeResources());
 	onTestFailed(async () => {
 		if (finished) return;
 		console.error(...failures, progress.diagnostic());
-		await database?.stop();
+		const errors = await closeOnce();
+		if (errors.length) console.error(...errors);
 	});
 	try {
-		database = await startPostgresTestDatabase("configuration-v3-migration");
-		client = postgres(database.databaseUrl, {
-			max: 1,
-			onnotice: () => undefined,
-		});
-		await work(client, database.databaseUrl, progress);
+		const database = await opening;
+		if (database && !closing) {
+			client = postgres(database.databaseUrl, {
+				max: 1,
+				onnotice: () => undefined,
+			});
+			await work(client, database.databaseUrl, progress);
+		}
 	} catch (error) {
 		failures.push(progress.diagnostic(error));
+	} finally {
+		failures.push(...(await closeOnce()));
+		finished = true;
 	}
-	progress.enter("cleanup");
-	try {
-		await client?.end();
-	} catch (error) {
-		failures.push(progress.diagnostic(error));
-	}
-	try {
-		await database?.stop();
-	} catch (error) {
-		failures.push(progress.diagnostic(error));
-	}
-	finished = true;
 	if (failures.length) throw new Error(failures.join("\n"));
 }
 
