@@ -7,10 +7,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import { projectPreviewDeployMaterials } from "../deploy/ack/preview-deploy-materials.ts";
+import { initialPreflightWindow } from "../deploy/ack/preview-initial-evidence.ts";
 import { initialTrialBatch } from "../deploy/ack/preview-initial-measurement.ts";
+import { p3Application } from "../deploy/ack/preview-p3-sequence.ts";
 import { isolate, trialScope } from "./support/p3-initial-results.mjs";
 import { fixedP3App, p3AppSource } from "./support/p3-model-egress.mjs";
 import { reviewedInstall } from "./support/p3-reviewed-preflight.mjs";
+import { trialSource } from "./support/p3-trial-source.mjs";
 
 const preload = new URL("./support/p3-apply-budget-child.mjs", import.meta.url);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -28,7 +31,7 @@ const lines = (file) =>
 const steps = (rows, step) => rows.filter((row) => row.step === step);
 // Give the original projection the same synthetic files as reviewedInstall.
 // The only cluster reads here are the namespace and the two-key Secret.
-async function project(input, counts, differentKey) {
+async function project(input, counts, differentKey, supply, window) {
 	const { slot, env } = input;
 	const directory = join(slot.laneRoot, ".secrets/p3");
 	const { files, ...registration } = read(
@@ -55,6 +58,7 @@ async function project(input, counts, differentKey) {
 				? encoded(" " + bytes + (differentKey ? "x" : "") + "\n")
 				: encoded(bytes);
 	}
+	if (supply) return supply.project(input, counts, data, window);
 	const binding = {
 		...registration,
 		clusterUid: cluster.kubeSystemUid,
@@ -216,7 +220,14 @@ test("ordinary V4 writer checks the full trial scope on each read", async (t) =>
 	);
 });
 
-async function run(t, sdk, fault, id = "codex") {
+async function run(
+	t,
+	sdk,
+	fault,
+	id = "codex",
+	{ supply, delayed, poll } = {},
+) {
+	const completedReply = delayed && id;
 	const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "ordinary-"));
 	const log = join(root, "command.log");
 	const fd = fs.openSync(log, "ax", 0o600);
@@ -241,28 +252,32 @@ async function run(t, sdk, fault, id = "codex") {
 		"../deploy/ack/preview-template-preflight.ts"
 	);
 	const scene = {
-		ordinary: { sdk },
+		ordinary: { sdk, completedReply, poll: poll && { id, mode: poll } },
 		id,
 		fault,
 		budget: { balance: fault === "unavailable" ? 60 : 48 },
 	};
 	fs.writeFileSync(join(root, "scene"), JSON.stringify(scene), { mode: 0o600 });
-	const state = await reviewedInstall(t, root, app, scene);
+	const state = await reviewedInstall(t, root, app, scene, supply);
 	const beforePrepare = [
 		"projection",
 		"missing-in-batch",
 		"duplicate-in-batch",
 		"wrong-in-batch",
+		"expired-scope",
+		"wrong-selection",
+		"outside-native",
 	].includes(fault);
 	const beforeLaunch = [
 		"extra-after-batch",
 		"rotated-after-batch",
 		"other-key",
 		"raw-drift",
+		"changed-supply",
 	].includes(fault);
 	const counts = { get: 0, prepare: 0, read: 0, current: 0, syncRead: 0 };
-	scene.trial = fault;
-	scene.issues = trialScope();
+	scene.trial = supply ? "projection" : fault;
+	if (!supply) scene.issues = trialScope();
 	if (fault === "missing-in-batch") scene.issues.shift();
 	if (fault === "duplicate-in-batch") scene.issues.push({ ...scene.issues[0] });
 	if (fault === "wrong-in-batch") scene.issues[0].reasoningLevel = "other";
@@ -275,10 +290,64 @@ async function run(t, sdk, fault, id = "codex") {
 	let measure;
 	let activated = 0;
 	let error;
+	const original =
+		supply &&
+		(await project(state.materials, counts, false, supply, state.window));
+	if (
+		["wrong-installation", "ambiguous-template", "static-admission"].includes(
+			fault,
+		)
+	) {
+		assert.equal(original, undefined);
+		assert.equal(counts.get, 0);
+		assert.equal(state.requests.length, 0);
+		assert.deepEqual(trace(), []);
+		return;
+	}
+	if (supply) assert.equal(counts.get, 2);
 	try {
 		await state.apply(async (input) => {
-			const check = await project(input, counts, fault === "other-key");
+			const check =
+				original ?? (await project(input, counts, fault === "other-key"));
+			if (supply) {
+				assert.equal(input.assertMaterialsCurrent, original);
+				assert.equal(counts.get, 5);
+			}
 			watchTrial(t, counts);
+			if (fault === "four-bindings") {
+				// Exercise every writer check independently of live admission.
+				const {
+					slot: { laneRoot },
+					initialRelay,
+					initialDeadline,
+					env,
+				} = input;
+				const directory = join(laneRoot, ".secrets/p3");
+				const { templates } = read(
+					join(laneRoot, "environments/p3/template-preflight.json"),
+				);
+				const { reviewed } = initialPreflightWindow(
+					{ namespace: "agent-infra-preview-p3", sourceCommit: p3Application },
+					String(initialDeadline),
+					initialRelay,
+					env,
+					{ point: "batch" },
+				);
+				const jobs = new Map(
+					ids.map((templateId) => [
+						templateId,
+						{
+							...templates[templateId],
+							templateId,
+							validationContext: state.context,
+						},
+					]),
+				);
+				const each = await initialTrialBatch(directory, jobs, reviewed);
+				for (const job of jobs.values())
+					each(job, check(join(directory, "material/relay-key")));
+				throw state.stop;
+			}
 			measure = () =>
 				measurePreviewTemplatePreflight({
 					...input,
@@ -286,6 +355,14 @@ async function run(t, sdk, fault, id = "codex") {
 					assertMaterialsCurrent(file) {
 						activated++;
 						assert(file.endsWith("/.secrets/p3/material/relay-key"));
+						if (fault === "changed-supply")
+							fs.appendFileSync(
+								join(
+									input.slot.laneRoot,
+									".secrets/p3/material/.initial-trial",
+								),
+								"\n",
+							);
 						if (fault === "raw-drift") fs.appendFileSync(file, "\n");
 						if (fault === "extra-after-batch" && activated === 1) {
 							scene.issues.push({ ...scene.issues[0], templateId: "extra" });
@@ -309,11 +386,52 @@ async function run(t, sdk, fault, id = "codex") {
 					},
 				});
 			return measure();
-		});
+		}, original);
 	} catch (cause) {
 		error = cause;
 	}
 	const rows = trace();
+	if (fault === "four-bindings") {
+		assert.equal(error, state.stop);
+		assert.deepEqual(counts, {
+			get: 9,
+			prepare: 0,
+			read: 0,
+			current: 4,
+			syncRead: 4,
+		});
+		assert.deepEqual(rows, []);
+		return;
+	}
+	if (completedReply) {
+		assert.deepEqual(
+			steps(rows, "completed-answer").map((row) => row.id),
+			[completedReply],
+		);
+		assert.equal(steps(rows, "renew").length, 0);
+	}
+	if (poll) {
+		const own = rows.filter((row) => row.id === id);
+		assert.equal(steps(own, "running-answer").length, 1);
+		const pages = steps(own, "read");
+		const renewals = steps(own, "renew").map((row) => row.reads);
+		if (poll === "short-page" || poll === "empty-snapshot") {
+			assert.deepEqual(renewals, []);
+			assert.equal(pages[0]?.count, poll === "short-page" ? 8 : 0);
+			assert.equal(pages.length, 2);
+			assert(pages[1].count > 0);
+		} else {
+			assert.equal(
+				steps(own, "renew-boundary").length,
+				Number(fault === "renew-expired"),
+			);
+			assert.deepEqual(renewals, fault === "renew-expired" ? [] : [2]);
+			assert.deepEqual(
+				pages.slice(0, 2).map((row) => row.count),
+				poll === "progress" ? [1, 1] : poll === "alternating" ? [0, 1] : [0, 0],
+			);
+		}
+	}
 	if (!fault) assert.equal(error, state.stop);
 	else if (fault === "raw-drift")
 		assert.equal(error?.message, "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
@@ -328,7 +446,7 @@ async function run(t, sdk, fault, id = "codex") {
 			: ids;
 	assert.equal(activated, launched.length + Number(beforeLaunch));
 	assert.deepEqual(counts, {
-		get: 2 + activated,
+		get: (supply ? 5 : 2) + activated,
 		prepare: beforePrepare ? 0 : 4,
 		read: beforePrepare ? 0 : 4,
 		current: activated,
@@ -349,7 +467,13 @@ async function run(t, sdk, fault, id = "codex") {
 			runner: steps(rows, "sync-open").length,
 		}),
 	);
-	for (const step of ["outer", "inner", "forward", "intent", "material"])
+	for (const step of [
+		"outer",
+		"inner",
+		"forward",
+		"intent",
+		supply ? "issuer-open" : "material",
+	])
 		assert.deepEqual(
 			steps(rows, step).map((row) => row.id),
 			launched,
@@ -369,7 +493,7 @@ async function run(t, sdk, fault, id = "codex") {
 	const text = logs().join("\n");
 	assert.doesNotMatch(
 		text,
-		/privateKeyField|model-credential|synthetic-relay|hostSessionRef"|operationRef"|attemptRef"/,
+		/privateKeyField|model-credential|synthetic-relay|hostSessionRef"|operationRef"|attemptRef"|initialTrialSha256|keySha256|"payer"|\.initial-trial/,
 	);
 	const records = (label) =>
 		logs()
@@ -394,7 +518,8 @@ async function run(t, sdk, fault, id = "codex") {
 		assert.equal(frozen.executionId, executionId);
 		assert.equal(frozen.executionSource, "eval");
 		assert.equal(frozen.channelId, "isolated-template-validation");
-		const transport = i === 0 || (sdk && i >= 2) ? "paseo-sdk-pod" : undefined;
+		const transport =
+			(i === 0 && !supply) || (sdk && i >= 2) ? "paseo-sdk-pod" : undefined;
 		assert.equal(on("inner")[0].transport, transport);
 		assert.equal(on("outer")[0].transport, transport);
 		assert.notEqual(on("inner")[0].pid, on("outer")[0].pid);
@@ -416,6 +541,8 @@ async function run(t, sdk, fault, id = "codex") {
 		const failure = Boolean(fault) && name === id;
 		const delivered =
 			!failure ||
+			fault === "expired-read" ||
+			Boolean(poll) ||
 			fault === "lost-terminal" ||
 			fault === "wrong-model" ||
 			fault === "unsettled-pi" ||
@@ -435,7 +562,11 @@ async function run(t, sdk, fault, id = "codex") {
 			Number(delivered && name === "codex"),
 		);
 		assert.equal(on("host").length, Number(delivered));
-		assert.equal(on("host-error").length, 0);
+		const deniedRead = failure && fault === "expired-read";
+		assert.deepEqual(
+			on("host-error").map((row) => row.status),
+			deniedRead || (failure && fault === "renew-denied") ? [403] : [],
+		);
 		assert.equal(submissions[i].submitted, failure ? "unknown" : "accepted");
 		const runtime = logs()
 			.filter((line) =>
@@ -453,7 +584,8 @@ async function run(t, sdk, fault, id = "codex") {
 		if (delivered) {
 			assert.equal(runtime[0].hostSessionRefSha256, on("host")[0].session);
 			const reads = on("read");
-			assert(reads.length >= 1);
+			if (deniedRead) assert.equal(reads.length, 0);
+			else assert(reads.length >= 1);
 			for (const [j, page] of reads.entries())
 				assert.equal(page.afterCursor, j ? reads[j - 1].cursor : null);
 		}
@@ -502,12 +634,24 @@ async function run(t, sdk, fault, id = "codex") {
 					Number(
 						![
 							"unavailable",
+							"issuer-only",
 							"no-receiver",
 							"different-model",
 							"expired",
 							"duplicate-at-intent",
 						].includes(fault),
 					),
+				);
+			} else if (poll) {
+				assert.equal(on("read").length, 2);
+				assert.equal(on("terminal").length, 0);
+				assert.equal(on("model").length, 0);
+			} else if (deniedRead) {
+				assert.equal(on("terminal").length, 0);
+				assert.equal(on("model").length, 0);
+				assert.match(
+					text,
+					/stage=terminal-evidence code=TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED/,
 				);
 			} else if (fault === "lost-terminal") {
 				assert.equal(on("terminal")[0].status, "completed");
@@ -648,6 +792,23 @@ async function run(t, sdk, fault, id = "codex") {
 		assert.equal(activated, launched.length + Number(beforeLaunch));
 	}
 }
+for (const fault of [
+	"four-bindings",
+	"issuer-only",
+	"expired-scope",
+	"wrong-selection",
+	"outside-native",
+	"changed-supply",
+	"wrong-installation",
+	"ambiguous-template",
+	"static-admission",
+])
+	test("ordinary V4 protected supply: " + fault, (t) =>
+		run(t, fault === "outside-native", fault, "codex", {
+			supply: trialSource(fault),
+		}),
+	);
+
 for (const [fault, id] of [
 	["projection", "codex"],
 	["missing-in-batch", "pi"],
@@ -664,6 +825,28 @@ for (const [fault, id] of [
 
 test("ordinary V4 original signed Turn via three Native drivers", (t) =>
 	run(t, false));
+test("ordinary V4 confirms a completed Native reply after renewal becomes due", (t) =>
+	run(t, false, undefined, "claude", { delayed: true }));
+test("ordinary V4 a completed reply cannot replace a lost signed terminal page", (t) =>
+	run(t, false, "lost-terminal", "claude", { delayed: true }));
+test("ordinary V4 a completed reply cannot renew expired read authority", (t) =>
+	run(t, false, "expired-read", "claude", { delayed: true }));
+for (const poll of [
+	"short-page",
+	"empty-snapshot",
+	"progress",
+	"empty",
+	"alternating",
+]) {
+	test("ordinary V4 running reply: " + poll, (t) =>
+		run(t, false, undefined, "claude", { poll }),
+	);
+}
+for (const fault of ["lost-renewal", "renew-denied", "renew-expired"]) {
+	test("ordinary V4 running reply: " + fault, (t) =>
+		run(t, false, fault, "claude", { poll: "empty" }),
+	);
+}
 test("ordinary V4 original signed Turn via three SDK drivers", (t) =>
 	run(t, true));
 for (const fault of [

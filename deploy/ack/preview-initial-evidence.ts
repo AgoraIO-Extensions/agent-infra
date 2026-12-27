@@ -116,6 +116,16 @@ export function initialPackageWindow(value: PreviewConfigurationPackageV1, appli
 	return { evidence, window };
 }
 
+// The writer and the runner each reopen the sealed package in their own
+// process. Only that read can pin a private comparison to a reviewed run.
+const trialReferences = new WeakMap<P3Scope, { directory: string; sha256: string }>();
+export function initialTrialReference(scope: P3Scope, directory: string) {
+	const reference = trialReferences.get(scope);
+	if (!reference) return;
+	assert(scope.action === "model" && reference.directory === directory, initialInvalid);
+	return reference.sha256;
+}
+
 // Reopen the original configuration archive and its measured evidence. The
 // separate deployment material source is never passed to a measurement.
 export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, applicationSha: string,
@@ -146,7 +156,15 @@ export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, app
 		for (const name of originals)
 			assert(privateBytesSync(file(name)).toString("base64") === value.files[name], initialInvalid);
 	} catch { throw new Error(initialInvalid); }
-	return { value, ...initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed) };
+	const checked = initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed);
+	if (reviewed?.action === "model") {
+		const spec = JSON.parse(Buffer.from(value.files["environments/p3/deploy-materials.json"]!, "base64").toString());
+		if (Object.hasOwn(spec, "initialTrialSha256")) {
+			assert(typeof spec.initialTrialSha256 === "string" && /^[a-f0-9]{64}$/u.test(spec.initialTrialSha256), initialInvalid);
+			trialReferences.set(reviewed, { directory: join(laneRoot, ".secrets/p3"), sha256: spec.initialTrialSha256 });
+		}
+	}
+	return { value, ...checked };
 }
 
 // This is an upper bound for starting a new operation. Never shorten a

@@ -39,7 +39,7 @@ const direct = new Set([
 type Kube = (args: string[], input?: string) => string;
 const databaseInitializationTarget = "material/postgres-initialization.sql";
 type Format = "text" | "json" | "pem" | "role-passwords";
-type Descriptor = { schemaVersion: 1; slot: PreviewSlot; namespace: string; installationId: string; namespaceUid?: string; version: string; files: Record<string, Format> };
+type Descriptor = { schemaVersion: 1; slot: PreviewSlot; namespace: string; installationId: string; namespaceUid?: string; version: string; files: Record<string, Format>; initialTrialSha256?: string };
 
 function object(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value);
@@ -84,11 +84,14 @@ async function materialRegistration(id: PreviewSlot, lane: ReturnType<typeof loa
 	configuration: (path: string) => Promise<Buffer>, material: (path: string) => Promise<Buffer>, present: (path: string) => boolean) {
 	const spec: Descriptor = json(await configuration("deploy-materials.json"));
 	const identity = json(await material("material/installation.json"));
-	assert(object(spec) && Object.keys(spec).every(key => ["schemaVersion", "slot", "namespace", "installationId", "namespaceUid", "version", "files"].includes(key)) &&
+	assert(object(spec) && Object.keys(spec).every(key => ["schemaVersion", "slot", "namespace", "installationId", "namespaceUid", "version", "files", "initialTrialSha256"].includes(key)) &&
 		spec.schemaVersion === 1 && spec.slot === id && spec.namespace === lane.namespace && typeof spec.installationId === "string" && uuid.test(spec.installationId) &&
 		identity.schemaVersion === 1 && identity.environment === id && identity.namespace === lane.namespace && identity.installationId === spec.installationId &&
 		spec.namespaceUid === identity.namespaceUid && (spec.namespaceUid === undefined || typeof spec.namespaceUid === "string" && uuid.test(spec.namespaceUid)) &&
 		typeof spec.version === "string" && uuid.test(spec.version) && object(spec.files) && Object.keys(spec.files).length > 0 && Object.keys(spec.files).length <= 64, invalid);
+	if (Object.hasOwn(spec, "initialTrialSha256")) {
+		assert(id === "p3" && spec.namespaceUid && spec.files[trialReference] === "text" && trialDigest(spec.initialTrialSha256), invalid);
+	}
 	const allowedRole = new Map<string, Format>([["config/api/wecom-userid-app.json", "json"], ["config/worker/wecom-userid-app.json", "json"]]);
 	const fileConfig = "config/api/file-deployment.json";
 	if (present(fileConfig)) {
@@ -132,6 +135,7 @@ async function materialRegistration(id: PreviewSlot, lane: ReturnType<typeof loa
 		files: Object.keys(spec.files).sort().map(path => [path, spec.files[path]]),
 		keys: referencedKeys.sort(),
 		initialization,
+		initialTrialSha256: spec.initialTrialSha256,
 	})).digest("hex");
 	const name = id === "p3" ? lane.images?.pullSecret : undefined;
 	const item = typeof name === "string" ? manifest.items[name] : undefined;
@@ -232,16 +236,16 @@ export function matchesP3MaterialReadback(files: Descriptor["files"], contents: 
 // This is the original protected projection. Never parse issuer assertions
 // from the text credential, a Job, environment variables or Secret metadata.
 const trialReference = "material/relay-key";
+const trialComparison = "material/.initial-trial";
+const trialDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 function trialBytes(materials: string) {
 	const file = join(materials, trialReference);
 	assert(realpathSync(file) === file && lstatSync(file).nlink === 1, invalid);
 	return privateBytesSync(file);
 }
 
-// Private, in-process facts only. The issuing principal and the authority
-// enforcing revocation at acceptance must refer to the same issuance. The
-// ephemeral Grant reference/version and a snapshot of this Secret cannot
-// supply either fact. Never persist or forward these records to a child.
+// The issuer supplies opaque comparison references. Neither a raw account
+// identifier nor a decision to admit a Turn belongs in the projection.
 type TrialIssue = {
 	reference: typeof trialReference; configurationVersion: string; materialVersion: string;
 	clusterUid: string; namespaceUid: string; installationId: string;
@@ -265,6 +269,7 @@ type TrialBinding = {
 
 type TrialMaterial = TrialBinding & {
 	readKey(): string;
+	nativeOnly?: true;
 	// A single named operation keeps its existing binding. An install
 	// needs the whole original scope, including repeated entries. Each
 	// receiver belongs to its own issuance, not to the shared directory.
@@ -277,12 +282,54 @@ function trialKey(bytes: Buffer) {
 	return value;
 }
 
-export function readInitialTrialMaterial(directory: string): TrialMaterial {
-	// The two-key source has the selected credential but no authoritative
-	// issuance / receiver. Do not even open it in the runner without both.
-	return {
-		readKey: () => trialKey(trialBytes(directory)),
-	};
+// One original for the protected reference, committed before the probe.
+// The issuer's subject, paying Key account and actual Key version stay
+// opaque. Do not fill missing facts from the slot, model Job or Key.
+function trialScope(raw: Buffer, expected: string) {
+	assert(raw.length <= maxFile && createHash("sha256").update(raw).digest("hex") === expected, invalid);
+	const record = json(raw);
+	const { templates, subject, payer, keyVersion, keySha256, configurationVersion, materialVersion,
+		clusterUid, namespaceUid, installationId } = record;
+	const common = { reference: trialReference, configurationVersion, materialVersion, clusterUid, namespaceUid,
+		installationId, purpose: "isolated-template-validation", subject, payer, keyVersion, keySha256 } as const;
+	assert(raw.equals(Buffer.from(JSON.stringify(record))) &&
+		isDeepStrictEqual(record, { schemaVersion: 1, transport: "native", ...common, templates }) &&
+		[subject, payer, keyVersion, keySha256].every(trialDigest) &&
+		[configurationVersion, materialVersion, clusterUid, namespaceUid, installationId].every(id => typeof id === "string" && uuid.test(id)), invalid);
+	const remaining = new Set(["codex", "claude", "opencode", "pi"]);
+	assert(Array.isArray(templates) && templates.length === remaining.size, invalid);
+	return templates.map(({ templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel, validFrom, expiresAt }, i) => {
+		const selection = { templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel, validFrom, expiresAt };
+		assert(remaining.delete(templateId) && isDeepStrictEqual(templates[i], selection) &&
+			[modelId, modelOptionId, runtimeConfigVersion, reasoningLevel].every(value =>
+				typeof value === "string" && value && value === value.trim()) &&
+			Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) && validFrom < expiresAt, invalid);
+		return { issued: { ...common, ...selection } };
+	});
+}
+
+function checkTrialSource(target: Profile, configurationVersion: string | undefined, encoded: unknown,
+	staged: ReturnType<typeof validateFiles>) {
+	const raw = bytes(encoded);
+	const { spec, clusterUid } = target;
+	assert(spec.initialTrialSha256 && spec.namespaceUid && configurationVersion, invalid);
+	const { issued } = trialScope(raw, spec.initialTrialSha256)[0]!;
+	assert(issued.configurationVersion === configurationVersion && issued.materialVersion === spec.version &&
+		issued.namespaceUid === spec.namespaceUid && issued.clusterUid === clusterUid &&
+		issued.installationId === spec.installationId, invalid);
+	const relay = staged.find(([path]) => path === trialReference);
+	assert(relay && createHash("sha256").update(trialKey(relay[1])).digest("hex") === issued.keySha256, invalid);
+	return raw;
+}
+
+export function readInitialTrialMaterial(directory: string, expected?: string): TrialMaterial {
+	const readKey = () => trialKey(trialBytes(directory));
+	if (!expected) return { readKey };
+	const file = join(directory, trialComparison);
+	assert(realpathSync(file) === file && lstatSync(file).nlink === 1, invalid);
+	// No live receiver is encoded here. It must independently recognize the
+	// actual intent and enforce current use on each original model request.
+	return { readKey, nativeOnly: true, scope: trialScope(privateBytesSync(file), expected) };
 }
 
 export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlot, env: NodeJS.ProcessEnv, kube: Kube, original?: object) {
@@ -301,11 +348,13 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 		verifyCluster(target, kube);
 		const secret = source(target, kube);
 		const registration = json(bytes(secret.data["binding.json"]));
-		const { initialRegistry, ...registered } = registration;
+		const { initialRegistry, initialTrial, ...registered } = registration;
 		assert(isDeepStrictEqual(registered, binding(target)) &&
-			(initialRegistry === undefined || (slot.id === "p3" && object(initialRegistry))), invalid);
+			(initialRegistry === undefined || (slot.id === "p3" && object(initialRegistry))) &&
+			(target.spec.initialTrialSha256 ? initialRegistry && typeof initialTrial === "string" : initialTrial === undefined), invalid);
 		const staged = validateFiles(target, json(bytes(secret.data["material.json"])));
 		let comparison: ReturnType<typeof initialRegistryComparison> | undefined;
+		let trial: Buffer | undefined;
 		if (original) {
 			assert(target.node, invalid);
 			const { path, name } = target.node;
@@ -319,6 +368,8 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 				const match = takeInitialRegistryRead(original);
 				const origin = await match(initialRegistry, writer, registered, name);
 				comparison = protectedRegistryComparison(origin, name, supplied, { ...writer, installationSha256 });
+				if (initialTrial !== undefined)
+					trial = checkTrialSource(target, env.PREVIEW_CONFIGURATION_VERSION, initialTrial, staged);
 			} else {
 				assert(!initialRegistry, invalid);
 				comparison = initialRegistryComparison(original,
@@ -330,12 +381,12 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 				assert(env.PREVIEW_PRIVATE_SHA === privateCommit && isDeepStrictEqual(hostedWriter(env), writer), invalid);
 				const live = source(target, kube);
 				assert(live.metadata.uid === secret.metadata.uid && live.metadata.resourceVersion === secret.metadata.resourceVersion, invalid);
+				if (trial || initialRelayFile !== undefined) assert(live.data["binding.json"] === secret.data["binding.json"] &&
+					live.data["material.json"] === secret.data["material.json"], invalid);
 				if (initialRelayFile !== undefined) {
 					const relay = staged.find(([path]) => path === trialReference);
 					assert(slot.id === "p3" && target.spec.namespaceUid && relay &&
 						initialRelayFile === join(target.materials, trialReference) &&
-						live.data["binding.json"] === secret.data["binding.json"] &&
-						live.data["material.json"] === secret.data["material.json"] &&
 						trialBytes(target.materials).equals(relay[1]), invalid);
 					// Compare the exact files above. Only after finding an issuance
 					// compare the credential the runner would send, without reopening it.
@@ -354,6 +405,9 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 			assert(realpathSync(dirname(file)) === dirname(file), invalid);
 			writeFileSync(file, value, { flag: "wx", mode: 0o600 });
 		}
+		// A private comparison, not an extra deployable item. It cannot be
+		// supplied via a Job, a runtime mount or a public configuration file.
+		if (trial) writeFileSync(join(target.materials, trialComparison), trial, { flag: "wx", mode: 0o600 });
 		// The two business GETs use the same staged bytes, with no file
 		// reread or additional call to the control-source freshness guard.
 		if (comparison) return Object.freeze(Object.assign(assertCurrent, { initialRegistry: comparison }));
@@ -568,7 +622,7 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, r
 		assert(target, invalid);
 		verifyCluster(target, kube);
 		const encodedOrigin = verified?.source.data?.[initialRegistryKey];
-		const expected: ReturnType<typeof binding> & { initialRegistry?: object } = binding(target);
+		const expected: ReturnType<typeof binding> & { initialRegistry?: object; initialTrial?: string } = binding(target);
 		// The initial transfer and later comparisons may only use an existing
 		// reader. A concurrent deletion is not permission to repair it.
 		const existingReader: Kube = args => {
@@ -600,8 +654,18 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, r
 			origin = initialRegistryOrigin(value, uid, encodedOrigin);
 			expected.initialRegistry = { source: { uid, resourceVersion }, encoded: encodedOrigin };
 		}
-		const input = await read();
+		// Only the UID-bound initial transfer may carry the issuer's one
+		// comparison beside the unchanged file map. Never read it in acquire.
+		const delivery = await read();
+		const pinned = target.spec.initialTrialSha256;
+		if (pinned) {
+			assert(verified && origin && object(delivery) && typeof delivery.initialTrial === "string" &&
+				isDeepStrictEqual(delivery, { files: delivery.files, initialTrial: delivery.initialTrial }), invalid);
+			expected.initialTrial = delivery.initialTrial;
+		}
+		const input = pinned ? (delivery as { files: unknown }).files : delivery;
 		const staged = validateFiles(target, input);
+		if (pinned) checkTrialSource(target, verified?.value.version, expected.initialTrial, staged);
 		if (origin) {
 			const supplied = staged.find(([file]) => file === target.node!.path)?.[1];
 			assert(supplied && suppliedInitialRegistry(origin.operation, origin.receipt, supplied) === origin.supplied, invalid);
@@ -622,11 +686,11 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, r
 			}
 		}
 		const encoded = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64");
-		const object = { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {
+		const replacement = { apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {
 			name: target.name, namespace: control, annotations: { [marker]: target.spec.slot },
 			...(before ? { uid: before.metadata.uid, resourceVersion: before.metadata.resourceVersion } : {}),
 		}, data: { "binding.json": encoded(expected), "material.json": encoded(input) } };
-		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(object));
+		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(replacement));
 		const saved = source(target, kube);
 		assert((!before || saved.metadata.uid === before.metadata.uid) &&
 			(!expected.initialRegistry || saved.metadata.resourceVersion !== before.metadata.resourceVersion) &&

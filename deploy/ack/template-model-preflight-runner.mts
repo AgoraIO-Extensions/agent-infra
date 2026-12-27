@@ -437,8 +437,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		return rejectEvidence(kind);
 	}
 	let intentSha256: string | undefined;
- async function post(path: string, body: unknown, signal?: AbortSignal) {
+ async function post(path: string, body: unknown, signal?: AbortSignal, sendBefore?: number) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
+		if (sendBefore !== undefined && Date.now() >= sendBefore) fail();
 		if (path === "/internal/runtime/v4/turns") {
 			if (initial) {
 				initial.check();
@@ -645,6 +646,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				now: () => Date.now(),
 			}, signal: controller.signal, waitForHostGrant, post,
 		});
+		const replayFirst = install?.reviewed && c.transport === undefined;
 		setStage("actual-runtime-events");
 		while (!completed) {
 			if (protection && !overWindow && !completedAt && Date.now() >= successDeadline) {
@@ -653,7 +655,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				setStage("terminal-wait");
 			}
 			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
-			await renew();
+			if (!replayFirst) await renew();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
 			if (projectNativeClaudeDiagnostic) for (const event of replay.events) {
@@ -711,6 +713,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 					completedAt ||= receivedAt;
 				}
 			}
+			// A completed submission still needs its signed replay. Neither
+			// an empty page nor a short one tells us the Host's current status.
+			if (!completed && replayFirst && accepted.result.status === "running") await renew(true);
 			if (!completed) await new Promise(resolve => setTimeout(resolve, 200));
 		}
 		if (protection && completedAt >= successDeadline) await rejectTerminal("completed", completedAt);
