@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import child from "node:child_process";
+import child, { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -312,6 +319,7 @@ async function fixture(t, earlier = "outer") {
 			t,
 			root,
 			options,
+			installationCommand,
 		);
 		const { f } = transport;
 		approval = readReviewedP3Scope(
@@ -469,7 +477,7 @@ async function fixture(t, earlier = "outer") {
 			["get", "auth", "create", "apply", "patch", "fixture-helm"].includes(a),
 		);
 		const [op, kind, name] = args.slice(start);
-		if (op === "auth") return "yes";
+		if (op === "auth") return state.denyLogs ? "no" : "yes";
 		if (op === "get" && kind === "namespace") {
 			assert.ok([namespace, "kube-system"].includes(name));
 			const meta = name === namespace ? metadata : { uid: clusterUid };
@@ -716,14 +724,18 @@ async function fixture(t, earlier = "outer") {
 		assert.fail(args.join(" "));
 	}
 	t.mock.method(previewAppSourceIo, "onMain", (value) => value === source);
-	const execute = child.execFileSync;
-	t.mock.method(child, "execFileSync", (cmd, args, opts) => {
-		if (transport && (cmd === "git" || cmd === "/usr/bin/curl"))
-			return execute(cmd, args, opts);
+	function installationCommand(cmd, args, opts) {
 		if (cmd === "pnpm") return;
 		assert.equal(cmd, "kubectl");
 		return Buffer.from(kube(args, opts.input));
-	});
+	}
+	if (!transport) {
+		t.after(() => {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		});
+		t.mock.method(child, "execFileSync", installationCommand);
+	}
 	t.mock.method(child, "spawnSync", (cmd, args, opts) => {
 		if (cmd === "git" && args[0] === "check-ref-format") return { status: 0 };
 		if (cmd === "helm") {
@@ -738,10 +750,6 @@ async function fixture(t, earlier = "outer") {
 		};
 	});
 	syncBuiltinESMExports();
-	t.after(() => {
-		t.mock.restoreAll();
-		syncBuiltinESMExports();
-	});
 	t.mock.method(console, "log", (text) => {
 		state.result = JSON.parse(text);
 	});
@@ -763,6 +771,22 @@ export function trialForApply(directory) {
 }
 
 test("reviewed p3 trial before bootstrap", async (t) => {
+	// The next case needs the real Git for the App chart. Check both the
+	// default objects and the live ESM imports before another mock can run.
+	const bindings = () => ({
+		childExec: child.execFileSync,
+		execFileSync,
+		childSpawn: child.spawnSync,
+		spawnSync,
+		fsRead: fs.readFileSync,
+		readFileSync,
+		fsOpen: fs.openSync,
+		openSync,
+		now: Date.now,
+		log: console.log,
+		onMain: previewAppSourceIo.onMain,
+	});
+	const original = bindings();
 	const { trialScope } = await import("./support/p3-initial-results.mjs");
 	const { readInitialTrialMaterial } = await import(
 		"../deploy/ack/preview-deploy-materials.ts"
@@ -792,6 +816,7 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 		"conflicting",
 		"expired",
 		"unknown",
+		"log-denied",
 		"changed",
 		"material",
 		"bind-expiry",
@@ -801,6 +826,7 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 	]) {
 		await t.test(fault, async (scenario) => {
 			const f = await fixture(scenario, "reviewed");
+			f.denyLogs = fault === "log-denied";
 			const scope = trialScope().map((issued) => ({
 				issued: { ...issued, clusterUid, namespaceUid: uid, installationId },
 			}));
@@ -898,9 +924,10 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 				assert.deepEqual(f.events.slice(-3), ["helm", "marker", "marker"]);
 			} else {
 				const expected =
-					fault === "material"
-						? { message: "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE" }
-						: denied;
+					{
+						material: { message: "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE" },
+						"log-denied": { message: "PREVIEW_LOG_STORAGE_UNAVAILABLE" },
+					}[fault] ?? denied;
 				await assert.rejects(
 					run,
 					fault === "lost" ? /binding response lost/ : expected,
@@ -929,7 +956,7 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 					].includes(fault)
 				) {
 					assert.equal(projections, 2);
-					assert.deepEqual(operations, []);
+					assert.deepEqual(operations, fault === "log-denied" ? ["auth"] : []);
 					assert.equal(f.result.logParts, undefined);
 				}
 			}
@@ -937,6 +964,8 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 			assert.deepEqual(sources, fault === "original" ? [] : [[2, true]]);
 			assert.equal(opened, 0);
 		});
+		for (const [name, binding] of Object.entries(bindings()))
+			assert.equal(binding, original[name], `${fault} leaked ${name}`);
 	}
 
 	// A separate submission boundary. Supplying the complete issuance to

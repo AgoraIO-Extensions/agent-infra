@@ -34,6 +34,7 @@ export function reviewedTransport(
 	t,
 	fakePath,
 	input = options,
+	otherCommand = null,
 ) {
 	const f = reviewedP3Fixture(input);
 	const history = historyFixture(root, f, {
@@ -48,6 +49,11 @@ export function reviewedTransport(
 		else object[name] = fn;
 	};
 	let at = f.now;
+	if (t)
+		t.after(() => {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		});
 	replace(Date, "now", () => at);
 	replace(fs, "readFileSync", (path, ...args) =>
 		path?.href === addition.href
@@ -55,6 +61,10 @@ export function reviewedTransport(
 			: read(path, ...args),
 	);
 	replace(child, "execFileSync", (bin, args, opts) => {
+		// Use one mock per method. Restoring two stacked mocks on the
+		// same tracker can put the first one back on the builtin.
+		if (otherCommand && bin !== "git" && bin !== "/usr/bin/curl")
+			return otherCommand(bin, args, opts);
 		if (opts?.cwd === history.checkout) return history.restore(bin, args, opts);
 		if (bin === "git") {
 			const result = history.run(args, opts);
@@ -140,12 +150,7 @@ export function reviewedTransport(
 		};
 	}
 	syncBuiltinESMExports();
-	if (t)
-		t.after(() => {
-			t.mock.restoreAll();
-			syncBuiltinESMExports();
-		});
-	else {
+	if (!t) {
 		for (const name of ["GH_TOKEN", "GITHUB_TOKEN"])
 			assert(!Object.hasOwn(process.env, name));
 	}
