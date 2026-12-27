@@ -27,7 +27,13 @@ import {
 	readP3Owner,
 	workerCallback,
 } from "./p3-caller.mjs";
-import { inFlight, jobPrefix, mirrorSteps, reconcileP3 } from "./p3-cancel.mjs";
+import {
+	inFlight,
+	jobPrefix,
+	mirrorSteps,
+	pendingInstallApply,
+	reconcileP3,
+} from "./p3-cancel.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -1406,6 +1412,14 @@ function checkInstallReadback(row, ticket, run, deployment, now, proof) {
 	);
 	const writer =
 		Array.isArray(jobs) && jobs.some((job) => job.name === "write / apply");
+	const unread = evidence && Object.hasOwn(evidence, "apply");
+	if (unread) {
+		assert(writer && !terminal);
+		const pending = pendingInstallApply(jobs);
+		assert(pending);
+		assert.deepEqual(evidence.apply, { ...pending, log: "unread" });
+	}
+	const needsReport = writer && !unread;
 	assert.deepEqual(row, {
 		ticket,
 		at,
@@ -1424,7 +1438,7 @@ function checkInstallReadback(row, ticket, run, deployment, now, proof) {
 		billing: "unknown",
 		prepare,
 		mirror,
-		...(writer && {
+		...(needsReport && {
 			writerReported: {
 				revision: deployment.receipt.revision,
 				passed: true,
@@ -1452,7 +1466,10 @@ function checkInstallReadback(row, ticket, run, deployment, now, proof) {
 			receipt,
 			...(evidence.prepare && { prepare: evidence.prepare }),
 			...(evidence.mirror && { mirror: evidence.mirror }),
-			...(writer && { configuration: deployment.receipt.p3.configuration }),
+			...(unread && { apply: evidence.apply }),
+			...(needsReport && {
+				configuration: deployment.receipt.p3.configuration,
+			}),
 		});
 		assert(
 			positive(firstAt) &&
@@ -1488,6 +1505,13 @@ function checkProgress(before, after) {
 	assert(before.at <= (after.evidence?.firstAt ?? after.at));
 	assert(advances(before.current.status, after.original));
 	checkJobs(before.jobs, after.jobs);
+	// The log may already have reported a result while its job was running.
+	// A later page cannot turn that report back into an unstarted command.
+	if (before.writerReported) {
+		assert.deepEqual(after.writerReported, before.writerReported);
+		if (before.evidence)
+			assert(after.evidence.configuration === before.evidence.configuration);
+	}
 	if (before.prepare === "unknown") return;
 	const p = before.prepare;
 	const next = after.prepare;
@@ -2279,7 +2303,7 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 						!owner.revoked,
 				}
 			: undefined;
-	const report = await reconcileP3(get, live, owner, evidence);
+	const report = await reconcileP3(get, live, owner, evidence, cancellation);
 	const observation = {
 		id,
 		cancellation,

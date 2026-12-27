@@ -181,6 +181,94 @@ export function jobPrefix(jobs) {
 	});
 }
 
+// A complete page is only a snapshot. It can justify not asking for a
+// log yet, never reclassify a log read that was attempted and failed.
+// Recompute the same proof from the bounded job projection on consumption.
+export function pendingInstallApply(jobs) {
+	const upstream = new Set([
+		"precheck_browser_site",
+		"prepare",
+		"candidate / candidate",
+		"write / publish_inputs",
+		"write / ensure_images",
+	]);
+	let apply;
+	let namespaceSkipped = false;
+	for (const row of jobs) {
+		if (!Array.isArray(row.steps)) return;
+		if (row.name === "write / apply") {
+			if (apply) return;
+			apply = row;
+		} else if (upstream.delete(row.name)) {
+			if (
+				row.status !== "success" ||
+				!row.steps.some((step) => step.status === "success") ||
+				!row.steps.every((step) => ["success", "skipped"].includes(step.status))
+			)
+				return;
+		} else {
+			if (
+				![
+					"invalid_slot",
+					"namespace_source",
+					"status",
+					"write / cleanup_images",
+				].includes(row.name) ||
+				row.status !== "skipped" ||
+				row.steps.length
+			)
+				return;
+			if (row.name === "namespace_source") namespaceSkipped = true;
+		}
+	}
+	if (upstream.size || !namespaceSkipped || !apply) return;
+	const queued = apply.status === "queued";
+	if (!queued && apply.status !== "in_progress") return;
+
+	// Completed prefix, at most one running step, then only waiting steps.
+	// A running job must explicitly show the command in that waiting suffix.
+	let waiting = queued;
+	let command = false;
+	let number = 0;
+	for (const step of apply.steps) {
+		if (step.number !== undefined) {
+			if (!positive(step.number) || step.number <= number) return;
+			number = step.number;
+		}
+		if (["pending", "queued"].includes(step.status)) {
+			waiting = true;
+			if (step.name === "Apply preview command") {
+				if (command) return;
+				command = true;
+			}
+		} else {
+			if (waiting || step.name === "Apply preview command") return;
+			if (step.status === "in_progress") waiting = true;
+			else if (!["success", "skipped"].includes(step.status)) return;
+		}
+	}
+	if (queued || command)
+		return { job: apply.job, phase: queued ? "queued" : "command-pending" };
+}
+
+// Timestamps aren't part of the public projection. Check the raw page
+// for contradictory starts and incomplete attempt bindings as well.
+function canDeferInstallLog(jobs) {
+	const apply = jobs.find((job) => job.name === "write / apply");
+	return (
+		jobs.every((job) => job.run_attempt === 1) &&
+		apply &&
+		apply.completed_at == null &&
+		(apply.status !== "queued" || apply.started_at == null) &&
+		Array.isArray(apply.steps) &&
+		apply.steps.every(
+			(step) =>
+				!["pending", "queued"].includes(step.status) ||
+				(step.started_at == null && step.completed_at == null),
+		)
+	);
+}
+
 function effect(live, jobs, { id, intent, source }, evidence) {
 	if (intent.step === "check-input-source") {
 		const job = jobs.find((row) => row.name === "write / publish_inputs");
@@ -588,7 +676,13 @@ async function children(get, live, owner, report, evidence) {
 	}
 }
 
-export async function reconcileP3(get, live, owner, evidence = {}) {
+export async function reconcileP3(
+	get,
+	live,
+	owner,
+	evidence = {},
+	cancellation = unknown,
+) {
 	const report = {
 		attempt: 1,
 		current: unknown,
@@ -634,7 +728,20 @@ export async function reconcileP3(get, live, owner, evidence = {}) {
 		}
 		const jobs = jobsFor(get, original);
 		report.jobs = jobPrefix(jobs);
-		Object.assign(report, effect(live, jobs, owner, evidence));
+		const pending =
+			install &&
+			evidence.assigned === true &&
+			cancellation === "not-requested" &&
+			active.has(report.original) &&
+			canDeferInstallLog(jobs) &&
+			pendingInstallApply(report.jobs);
+		if (pending) {
+			// Only this branch skips the request. A missing result elsewhere
+			// says nothing about whether the command had started.
+			evidence.apply = { ...pending, log: "unread" };
+		} else {
+			Object.assign(report, effect(live, jobs, owner, evidence));
+		}
 	} catch {
 		/* Preserve previously verified facts when a later read fails. */
 	}

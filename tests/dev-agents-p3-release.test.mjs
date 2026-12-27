@@ -5520,6 +5520,484 @@ test("installer history: a verified empty queue followed by the same successful 
 
 const invalidHistory = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
 
+// The jobs page precedes the optional log read, which precedes the current
+// parent. Count the actual log calls independently of the recorded evidence.
+function applyLogReads(f, start) {
+	const log = f.prefix + "actions/jobs/" + f.apply.id + "/logs";
+	return f.state.requests.slice(start).filter(({ args }) => args.at(-1) === log)
+		.length;
+}
+
+async function observeApply(f, change, elapsed = 6500) {
+	const log = f.prefix + "actions/jobs/" + f.apply.id + "/logs";
+	const start = f.state.requests.length;
+	const observation = await observeInstall(
+		f,
+		(jobs) => {
+			const apply = jobs.find((job) => job.id === f.apply.id);
+			change(apply, log, jobs);
+		},
+		elapsed,
+	);
+	return { ...observation, reads: applyLogReads(f, start) };
+}
+
+test("installer history: a queued Apply and an unstarted command can precede the same successful writer", async (t) => {
+	const f = await currentSource(t, { dispatched: true, delay: 45000 });
+	const run = f.state.id;
+	const jobsPath = "actions/runs/" + run + "/attempts/1/jobs?per_page=100";
+	const selected = f.selected.x.replies.get(jobsPath)[0].jobs;
+	// Give both independent final reads the same real step order.
+	f.apply.steps = [
+		"Set up job",
+		"Download trusted executor code",
+		"Install deploy tools",
+		"Record preview destroy target",
+		"Upload preview destroy target",
+		"Apply preview command",
+	].map((name, i) => ({
+		name,
+		number: i + 1,
+		status: "completed",
+		conclusion: name.includes("destroy") ? "skipped" : "success",
+	}));
+	selected.find((job) => job.id === f.apply.id).steps = structuredClone(
+		f.apply.steps,
+	);
+	const queued = await observeApply(
+		f,
+		(job, log) => {
+			ongoing(job, "queued");
+			job.steps = [];
+			f.state.logs.delete(log);
+		},
+		6200,
+	);
+	const pending = await observeApply(f, (job, log) => {
+		ongoing(job);
+		ongoing(job.steps[2]);
+		for (const step of job.steps.slice(3)) ongoing(step, "pending");
+		f.state.logs.delete(log);
+	});
+	const reported = await observeApply(
+		f,
+		(job) => {
+			ongoing(job);
+			ongoing(job.steps.at(-1));
+		},
+		7100,
+	);
+	const originals = [queued, pending, reported].map((item) =>
+		readFileSync(item.path),
+	);
+	await recordInstallReadback(f);
+	const counts = [queued.reads, pending.reads, reported.reads];
+	assert.deepEqual(counts, [0, 0, 1]);
+	const start = f.state.requests.length;
+	const holder = readP3InstalledApply();
+	assert.equal(applyLogReads(f, start), 1);
+	for (const [observation, phase] of [
+		[queued, "queued"],
+		[pending, "command-pending"],
+	]) {
+		assert.deepEqual(observation.row.evidence.apply, {
+			job: f.apply.id,
+			phase,
+			log: "unread",
+		});
+		assert(!Object.hasOwn(observation.row, "writerReported"));
+		assert(!Object.hasOwn(observation.row.evidence, "configuration"));
+	}
+	assert.equal(reported.result.writerReported.passed, true);
+	assert.equal(
+		reported.row.evidence.configuration,
+		f.approval.previousApply.packageSha256,
+	);
+	assert(!Object.hasOwn(reported.row.evidence, "apply"));
+	assert.equal(holder.facts.run, run);
+	await holder.select("ordinary");
+	delete globalThis.testP3Decision;
+	await assert.rejects(
+		f.provision(),
+		/PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/,
+	);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+	assert.equal(f.state.posts.length, 1);
+	assert.deepEqual(
+		[queued, pending, reported].map((item) => readFileSync(item.path)),
+		originals,
+	);
+});
+
+function pendingCommand(job) {
+	ongoing(job);
+	ongoing(job.steps[0], "pending");
+}
+
+test("installer history: the current run can finish after an unstarted Apply snapshot", async (t) => {
+	const f = await currentSource(t);
+	const holder = readP3InstalledApply();
+	const early = await observeApply(f, (job, log) => {
+		pendingCommand(job);
+		f.state.logs.delete(log);
+		f.state.onRead = (path) => {
+			if (path === f.prefix + "actions/runs/" + f.state.id) {
+				f.facts.now = f.approval.previousApply.completedAt;
+				Object.assign(f.state.current, {
+					status: "completed",
+					conclusion: "success",
+				});
+			}
+		};
+	});
+	assert.equal(early.reads, 0);
+	assert.equal(early.row.original, "in_progress");
+	assert.equal(early.row.current.status, "success");
+	assert.equal(early.row.terminal, false);
+	assert.equal(early.row.evidence.apply.log, "unread");
+	assert(early.row.evidence.firstAt < early.row.evidence.currentAt);
+	holder.checkAssignment();
+	await recordInstallReadback(f);
+	holder.checkAssignment();
+	await holder.select("ordinary");
+	assert.deepEqual(f.io.reads, []);
+});
+
+test("installer history: an unstarted Apply requires both the original steps and the decision not to read", async (t) => {
+	const f = await currentSource(t);
+	const first = await observeApply(f, pendingCommand);
+	assert.equal(first.reads, 0);
+	const report = JSON.parse(
+		f.state.logs.get(f.prefix + "actions/jobs/" + f.apply.id + "/logs"),
+	);
+	const issued = structuredClone(first.row);
+	delete issued.evidence.apply;
+	issued.evidence.configuration = report.p3.configuration;
+	issued.writerReported = {
+		passed: true,
+		revision: report.revision,
+		stage: "install",
+	};
+	// Older callers could get a genuine report after an earlier pending
+	// snapshot. A later identical job page cannot make that report disappear.
+	writeFileSync(first.path, JSON.stringify(issued));
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	const next = await observeApply(f, pendingCommand, 6800);
+	assert.equal(next.reads, 0);
+	await recordInstallReadback(f);
+	assert.throws(readP3InstalledApply, invalidHistory);
+	writeFileSync(first.path, JSON.stringify(first.row));
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	for (const [label, change] of [
+		[
+			"ambiguous old record",
+			(v) => {
+				delete v.evidence.apply;
+			},
+		],
+		[
+			"no read disposition",
+			(v) => {
+				delete v.evidence.apply.log;
+			},
+		],
+		[
+			"already attempted",
+			(v) => {
+				v.evidence.apply.log = "unavailable";
+			},
+		],
+		[
+			"wrong phase",
+			(v) => {
+				v.evidence.apply.phase = "queued";
+			},
+		],
+		[
+			"wrong Apply",
+			(v) => {
+				v.evidence.apply.job++;
+			},
+		],
+		[
+			"not waiting",
+			(_v, job) => {
+				job.steps[0].status = "in_progress";
+			},
+		],
+		[
+			"command missing",
+			(_v, job) => {
+				job.steps = [];
+			},
+		],
+		[
+			"missing upstream",
+			(v) => {
+				v.jobs = v.jobs.filter((job) => job.name !== "write / ensure_images");
+			},
+		],
+		[
+			"reported and unread",
+			(v) => {
+				v.writerReported = issued.writerReported;
+			},
+		],
+		[
+			"configuration and unread",
+			(v) => {
+				v.evidence.configuration = issued.evidence.configuration;
+			},
+		],
+	])
+		await t.test(label, () => {
+			const v = structuredClone(first.row);
+			change(
+				v,
+				v.jobs.find((job) => job.job === f.apply.id),
+			);
+			writeFileSync(first.path, JSON.stringify(v));
+			try {
+				assert.throws(readP3InstalledApply, invalidHistory);
+			} finally {
+				writeFileSync(first.path, JSON.stringify(first.row));
+			}
+		});
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer history: no attempted Apply log read can become an unread command", async (t) => {
+	for (const [label, change] of [
+		["empty", () => ""],
+		["startup only", () => "Starting deployment"],
+		["partial", (text) => text.slice(0, -2)],
+		["multiple", (text) => text + "\n" + text],
+		["different run", (text) => text.replace('"run":', '"run":1')],
+		[
+			"other configuration",
+			(text) => {
+				const result = JSON.parse(text);
+				result.p3.configuration = "a".repeat(64);
+				return JSON.stringify(result);
+			},
+		],
+		[
+			"other revision",
+			(text) => {
+				const result = JSON.parse(text);
+				result.revision++;
+				return JSON.stringify(result);
+			},
+		],
+		[
+			"explicit failure",
+			(text) => text.replace('"passed":true', '"passed":false'),
+		],
+		["completed command during job teardown, log unavailable", () => undefined],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t);
+			const { row, reads } = await observeApply(f, (job, log) => {
+				ongoing(job);
+				const answer = change(f.state.logs.get(log));
+				if (answer === undefined) f.state.logs.delete(log);
+				else {
+					ongoing(job.steps[0]);
+					f.state.logs.set(log, answer);
+				}
+			});
+			assert.equal(reads, 1);
+			assert(!Object.hasOwn(row.evidence, "apply"));
+			if (label === "explicit failure") {
+				assert.equal(row.writerReported.passed, false);
+				assert.equal(
+					row.evidence.configuration,
+					f.approval.previousApply.packageSha256,
+				);
+			} else if (
+				label === "other configuration" ||
+				label === "other revision"
+			) {
+				assert.equal(row.writerReported.passed, true);
+				if (label === "other configuration")
+					assert.notEqual(
+						row.evidence.configuration,
+						f.approval.previousApply.packageSha256,
+					);
+				else
+					assert.notEqual(
+						row.writerReported.revision,
+						f.approval.previousApply.revision,
+					);
+			} else {
+				assert(!Object.hasOwn(row, "writerReported"));
+				assert(!Object.hasOwn(row.evidence, "configuration"));
+			}
+			await recordInstallReadback(f);
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.equal(f.state.posts.length, 1);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.io.reads, []);
+			assert.deepEqual(f.journal(), []);
+		});
+});
+
+test("installer history: ambiguous Apply timing, ancestry or assignment never skips a required read", async (t) => {
+	for (const [label, change, expected = 1] of [
+		[
+			"queue with a completed step",
+			(job) => {
+				job.status = "queued";
+				job.steps[0].status = "completed";
+				job.steps[0].conclusion = "success";
+			},
+		],
+		[
+			"missing steps",
+			(job) => {
+				delete job.steps;
+			},
+		],
+		[
+			"running without steps",
+			(job) => {
+				job.steps = [];
+			},
+		],
+		[
+			"a later step already running",
+			(job) => {
+				job.steps.push({
+					name: "Complete job",
+					status: "in_progress",
+					conclusion: null,
+				});
+			},
+		],
+		[
+			"command already started",
+			(job) => {
+				job.steps[0].started_at = "2026-12-25T23:59:35Z";
+			},
+		],
+		[
+			"unfinished image check",
+			(_job, jobs) =>
+				ongoing(jobs.find((j) => j.name === "write / ensure_images")),
+		],
+		[
+			"attempt not identified",
+			(job) => {
+				delete job.run_attempt;
+			},
+		],
+		[
+			"different attempt",
+			(job) => {
+				job.run_attempt = 2;
+			},
+			0,
+		],
+		[
+			"truncated page",
+			(_job, _jobs, f) => {
+				f.state.onRead = (path) => {
+					if (path.endsWith("/" + f.state.id + "/attempts/1/jobs?per_page=100"))
+						f.state.jobs.get(f.state.id).total_count++;
+				};
+			},
+			0,
+		],
+		["withdrawn assignment", (_job, _jobs, f) => f.revoke()],
+		["unresolved cancellation", () => {}],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t);
+			if (label === "unresolved cancellation")
+				writeFileSync(join(f.dir, "cancel." + f.state.id + ".intent"), "", {
+					mode: 0o600,
+				});
+			const { reads, row } = await observeApply(f, (job, log, jobs) => {
+				pendingCommand(job);
+				f.state.logs.delete(log);
+				change(job, jobs, f);
+			});
+			assert.equal(reads, expected);
+			assert(!Object.hasOwn(row.evidence, "apply"));
+			if (label === "withdrawn assignment")
+				assert.equal(row.evidence.assigned, false);
+			if (label === "unresolved cancellation")
+				assert.equal(row.cancellation, "unknown");
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.deepEqual(f.io.reads, []);
+			assert.equal(f.state.posts.length, 1);
+		});
+});
+
+test("installer history: a complete empty Mirror list cannot undo Resolve or an earlier match", async (t) => {
+	for (const phase of [
+		"candidate queued",
+		"Resolve finished",
+		"Mirror already seen",
+	])
+		await t.test(phase, async (t) => {
+			const f = await currentSource(t, { dispatched: true });
+			const empty = () =>
+				interceptArchive(f, automaticList, () => [
+					{ total_count: 0, workflow_runs: [] },
+				]);
+			if (phase === "Mirror already seen") {
+				const prior = await observeInstall(
+					f,
+					(jobs) => {
+						preparing(jobs);
+						copyingImages(f, "copy");
+					},
+					4100,
+				);
+				assert.equal(prior.row.evidence.automatic, "unique");
+			}
+			const { row } = await observeInstall(
+				f,
+				(jobs) => {
+					if (phase === "candidate queued") {
+						const candidate = jobs.find(
+							(job) => job.name === "candidate / candidate",
+						);
+						jobs.splice(jobs.indexOf(candidate) + 1);
+						ongoing(candidate, "queued");
+						candidate.steps = [];
+					} else if (phase === "Resolve finished") {
+						const parent = jobs.find((job) => job.name === "prepare");
+						jobs.splice(
+							0,
+							jobs.length,
+							jobs.find((job) => job.name === "precheck_browser_site"),
+							parent,
+						);
+						ongoing(parent);
+						ongoing(parent.steps.at(-1));
+					} else preparing(jobs);
+					empty();
+				},
+				phase === "Mirror already seen" ? 4300 : 6300,
+			);
+			assert.equal(row.current.status, "in_progress");
+			assert.equal(row.prepare.status, "success");
+			assert.equal(row.prepare.plan, "verified");
+			assert.equal(row.evidence.automatic, "empty");
+			assert.equal(row.evidence.receipt, "unread");
+			await recordInstallReadback(f);
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.io.reads, []);
+			assert.equal(f.state.posts.length, 1);
+		});
+});
+
 function preparing(jobs, upload = true) {
 	const parent = jobs.find((job) => job.name === "prepare");
 	const site = jobs.find((job) => job.name === "precheck_browser_site");
