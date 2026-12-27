@@ -2625,6 +2625,47 @@ test("the attempt can advance after the run-id-only POST, but original jobs and 
 	assert.equal(state.posts.length, 2);
 });
 
+for (const lost of [false, true]) {
+	test(`p3 original time: matching conclusions with different creation times stay open ${lost ? "after a lost cancel reply" : "on reconcile"}`, async (t) => {
+		const f = nativeCaller(t);
+		await f.reserve();
+		await f.submit();
+		const { state } = f;
+		const status = lost ? "cancelled" : "success";
+		const run = `repos/${repo}/actions/runs/${state.id}`;
+		const reads = [];
+		f.facts.now += 2_000;
+		const finish = () => {
+			f.finish(status);
+			// Both timestamps pass the submission floor in isolation.
+			state.current.created_at = new Date(f.facts.now - 1_000).toISOString();
+			state.onRead = (path) => {
+				if (path.startsWith(run)) reads.push(path);
+			};
+		};
+		if (lost) {
+			f.revoke();
+			state.status = 0;
+			state.onCancel = finish;
+		} else finish();
+		const result = lost ? await f.cancel() : await f.reconcile();
+		assert.equal(result.cancellation, lost ? "unknown" : "not-requested");
+		assert.equal(result.original, status);
+		assert.deepEqual(result.current, { attempt: 1, status });
+		assert.deepEqual(reads, [
+			`${run}/attempts/1`,
+			`${run}/attempts/1/jobs?per_page=100`,
+			run,
+		]);
+		assert.equal(result.terminal, false);
+		state.current.created_at = state.first.created_at;
+		const confirmed = await f.reconcile();
+		assert.equal(confirmed.terminal, true);
+		assert.equal(confirmed.cancellation, result.cancellation);
+		assert.equal(state.posts.length, lost ? 2 : 1);
+	});
+}
+
 for (const variant of [
 	"interrupted",
 	"ended",
