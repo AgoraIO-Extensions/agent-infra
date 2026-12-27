@@ -62,17 +62,28 @@ async function removeIsolatedTree(path) {
 const downloadBudgetMs = 300_000;
 const downloadAttempts = 3;
 const retryableTransportCodes = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"]);
-function retryableTransportError(error) {
+const certificateCode = /(?:^|_)CERT(?:IFICATE)?(?:_|$)|^UNABLE_TO_VERIFY_LEAF_SIGNATURE$/u;
+
+class LegalDownloadError extends Error {}
+
+function transportKind(error) {
 	const seen = new Set();
+	let retryable = false;
 	for (let current = error; current && !seen.has(current); current = current.cause) {
 		seen.add(current);
-		if (retryableTransportCodes.has(current.code)) return true;
+		const { code } = current;
+		// A certificate failure must not be retried through a socket wrapper.
+		if (typeof code === "string" && certificateCode.test(code)) return "trust";
+		if (retryableTransportCodes.has(code)) retryable = true;
 	}
-	return false;
+	return retryable ? "retryable" : "other";
 }
-async function downloadBytes(url, expected, pinnedAssetId) {
+
+async function downloadBytes(url, expected, { pinnedAssetId, legalFile } = {}) {
 	const signal = AbortSignal.timeout(downloadBudgetMs);
 	const unavailable = new Error("Codex release asset unavailable");
+	const mismatch = new Error("Codex release asset checksum mismatch");
+	const failed = new Error("Codex release asset download failed");
 	const validAssetId = (value) => Number.isSafeInteger(value) && value > 0;
 	const officialAssetFallback = async (fallbackAssetId) => {
 		const parsed = new URL(url);
@@ -112,33 +123,54 @@ async function downloadBytes(url, expected, pinnedAssetId) {
 		);
 		if (!response.ok) throw unavailable;
 		const bytes = Buffer.from(await response.arrayBuffer());
-		if (sha256(bytes) !== expected) throw new Error("Codex release asset checksum mismatch");
+		if (sha256(bytes) !== expected) throw mismatch;
 		return bytes;
 	};
 	for (let attempt = 1; attempt <= downloadAttempts; attempt++) {
+		let response;
 		try {
-			const response = await fetch(url, { signal });
+			response = await fetch(url, { signal });
 			if (!response.ok) {
 				await response.body?.cancel().catch(() => undefined);
-				if (response.status >= 500) return await officialAssetFallback(pinnedAssetId);
+				if (!legalFile && response.status >= 500)
+					return await officialAssetFallback(pinnedAssetId);
 				throw unavailable;
 			}
 			const bytes = Buffer.from(await response.arrayBuffer());
-			if (sha256(bytes) !== expected) throw new Error("Codex release asset checksum mismatch");
+			if (sha256(bytes) !== expected) throw mismatch;
 			return bytes;
 		} catch (error) {
-			if (error === unavailable || error?.message === "Codex release asset checksum mismatch") throw error;
-			if (signal.aborted || !retryableTransportError(error) || attempt === downloadAttempts)
-				throw new Error("Codex release asset download failed");
-			try { await delay(250 * attempt, undefined, { signal }); }
-			catch { throw new Error("Codex release asset download failed"); }
+			// Only our own errors supply the prefix. Never copy a fetch exception
+			// or a previous attempt's status into the build output.
+			const status = response?.status;
+			const hasStatus = Number.isInteger(status) && status >= 100 && status <= 599;
+			const failure = (original, kind) => {
+				if (legalFile !== "LICENSE" && legalFile !== "NOTICE") return original;
+				const http = hasStatus ? ` status=${status}` : "";
+				return new LegalDownloadError(
+					`${original.message} file=${legalFile} kind=${kind} attempt=${attempt}${http}`,
+				);
+			};
+			if (error === unavailable) throw failure(unavailable, hasStatus ? "http" : "no-response");
+			if (error === mismatch) throw failure(mismatch, "checksum");
+			const kind = transportKind(error);
+			if (kind === "trust") throw failure(failed, "trust");
+			if (kind === "retryable" && !signal.aborted && attempt < downloadAttempts) {
+				try {
+					await delay(250 * attempt, undefined, { signal });
+					continue;
+				} catch {
+					// The same download budget expired during backoff.
+				}
+			}
+			throw failure(failed, response ? "body" : "no-response");
 		}
 	}
-	throw new Error("Codex release asset download failed");
+	throw failed;
 }
 
-async function download(url, expected, path, pinnedAssetId) {
-	await writeFile(path, await downloadBytes(url, expected, pinnedAssetId));
+async function download(url, expected, path, source) {
+	await writeFile(path, await downloadBytes(url, expected, source));
 }
 
 const [architecture, destination, ...extra] = process.argv.slice(2);
@@ -182,7 +214,7 @@ try {
 				`https://github.com/openai/codex/releases/download/${release.provenance.upstreamTag}/${executable.name}.tar.gz`,
 				executable.archiveSha256,
 				archive,
-				executable.assetId,
+				{ pinnedAssetId: executable.assetId },
 			);
 			execFileSync("tar", ["-xzf", archive, "-C", directory, executable.name], {
 				stdio: "ignore",
@@ -208,6 +240,7 @@ try {
 				`https://raw.githubusercontent.com/openai/codex/${release.provenance.upstreamCommit}/${name}`,
 				sha256,
 				legalPath,
+				{ legalFile: name },
 			);
 			await normalizeRootOwnership(legalPath);
 			await chmod(legalPath, 0o444);
@@ -267,6 +300,11 @@ try {
 			);
 		}
 	}
+} catch (error) {
+	if (!(error instanceof LegalDownloadError)) throw error;
+	// Throwing from the CLI would also print Node's stack and local paths.
+	console.error(error.message);
+	process.exitCode = 1;
 } finally {
 	if (!committed) await removeIsolatedTree(stagingRoot);
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmod,
@@ -338,10 +338,17 @@ test("upstream installer falls back to the official release asset API after a 5x
 		);
 		const catalogFetch = `url === ${JSON.stringify(upstreamCatalogUrl)} ? new Response(${JSON.stringify(upstreamCatalog)}) : url.endsWith("/models.json") ? new Response("", { status: 404 }) :`;
 		const preload = join(root, "download-fixture.mjs");
+		const calls = join(root, "calls");
 		await writeFile(
 			preload,
-			`import { readFile } from "node:fs/promises";
+			`import { appendFile, readFile } from "node:fs/promises";
 globalThis.fetch = async (url) => {
+  const source = url.endsWith(".tar.gz") ? "archive"
+    : url.includes("/releases/tags/test") ? "tag"
+    : url.includes("/releases/assets/7") ? "asset"
+    : url.endsWith("/LICENSE") ? "LICENSE"
+    : url === ${JSON.stringify(upstreamCatalogUrl)} ? "catalog" : "unexpected";
+  await appendFile(${JSON.stringify(calls)}, source + "\\n");
   if (url.endsWith(".tar.gz")) return new Response("gateway timeout", { status: 504 });
   if (url.includes("/releases/tags/test")) return new Response(JSON.stringify({ tag_name: "test", assets: [{ id: 7, name: ${JSON.stringify(`${name}.tar.gz`)} }] }));
   if (url.includes("/releases/assets/7")) return new Response(await readFile(${JSON.stringify(archive)}));
@@ -354,6 +361,16 @@ globalThis.fetch = async (url) => {
 			{ stdio: "pipe" },
 		);
 		assert.deepEqual(await readFile(join(destination, "bin/codex")), binary);
+		assert.deepEqual((await readFile(calls, "utf8")).trim().split("\n"), [
+			"archive",
+			"tag",
+			"asset",
+			"archive",
+			"tag",
+			"asset",
+			"LICENSE",
+			"catalog",
+		]);
 	} finally {
 		await cleanFixture(root);
 	}
@@ -718,3 +735,218 @@ globalThis.fetch = async (url) => ${catalogFetch} new Response(url.endsWith(".ta
 			await cleanFixture(root);
 		}
 	});
+
+// Record the source index and budget across fetch and backoff in the child.
+// No request data or raw errors should reach the test runner.
+async function installLegalFiles(t, architecture, file, steps, diagnostic) {
+	const root = await mkdtemp(join(tmpdir(), "codex-legal-"));
+	t.after(() => cleanFixture(root));
+	const installer = await stageInstaller(root);
+	const destination = join(root, "installed");
+	const temporary = join(root, "temporary");
+	await mkdir(temporary);
+	await mkdir(destination);
+	await writeFile(join(destination, "sentinel"), "previous", { mode: 0o444 });
+	await chmod(destination, 0o555);
+	const previous = await stat(destination);
+	const name = `codex-${architecture}`;
+	const host = `host-${architecture}`;
+	for (const member of [name, host])
+		await writeFile(join(root, member), member);
+	const archive = join(root, "archive.tar.gz");
+	execFileSync("tar", ["-czf", archive, "-C", root, name, host]);
+	const archiveSha256 = digest(await readFile(archive));
+	const pinned = (member) => ({
+		[architecture]: {
+			name: member,
+			archiveSha256,
+			executableSha256: digest(member),
+		},
+	});
+	const legal = { LICENSE: "fixed license", NOTICE: "fixed notice" };
+	const manifest = {
+		provenance: { upstreamTag: "test", upstreamCommit },
+		artifacts: pinned(name),
+		codeModeHostArtifacts: pinned(host),
+		legal: { LICENSE: digest(legal.LICENSE), NOTICE: digest(legal.NOTICE) },
+	};
+	await writeFile(
+		join(root, "packages/agent-runtime/src/codex-release.json"),
+		JSON.stringify(manifest),
+	);
+	const release = "https://github.com/openai/codex/releases/download/test";
+	const raw = `https://raw.githubusercontent.com/openai/codex/${upstreamCommit}`;
+	const sources = [
+		`${release}/${name}.tar.gz`,
+		`${release}/${host}.tar.gz`,
+		`${raw}/LICENSE`,
+		`${raw}/NOTICE`,
+		upstreamCatalogUrl,
+	];
+	const trace = join(root, "trace");
+	const preload = join(root, "fixture.mjs");
+	await writeFile(
+		preload,
+		`import { appendFileSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import timers from "node:timers/promises";
+const sources = ${JSON.stringify(sources)};
+const steps = ${JSON.stringify(steps)};
+const bytes = [null, null, ${JSON.stringify(legal.LICENSE)}, ${JSON.stringify(legal.NOTICE)}, ${JSON.stringify(upstreamCatalog)}];
+const timeout = AbortSignal.timeout.bind(AbortSignal);
+const budgets = new Map();
+AbortSignal.timeout = (ms) => {
+  const signal = timeout(ms);
+  budgets.set(signal, [budgets.size, ms]);
+  return signal;
+};
+const record = (event, signal) =>
+  appendFileSync(${JSON.stringify(trace)}, JSON.stringify([event, ...(budgets.get(signal) ?? [])]) + "\\n");
+const delay = timers.setTimeout;
+timers.setTimeout = (ms, value, options) => {
+  record("wait " + ms, options?.signal);
+  return delay(ms, value, options);
+};
+syncBuiltinESMExports();
+globalThis.fetch = async (url, { signal }) => {
+  const i = sources.indexOf(url);
+  record(i, signal);
+  if (i < 0) throw new Error("unexpected download");
+  if (i < 2) return new Response(readFileSync(${JSON.stringify(archive)}));
+  const step = i === ${file === "LICENSE" ? 2 : 3} ? steps.shift() : undefined;
+  const failure = (code) => new TypeError("private network detail", { cause: { code, status: 503 } });
+  if (step === "connect") throw failure("UND_ERR_CONNECT_TIMEOUT");
+  if (step === "trust") throw failure("CERT_HAS_EXPIRED");
+  if (step === "wrapped-trust") throw Object.assign(failure("ERR_TLS_CERT_ALTNAME_INVALID"), { code: "ECONNRESET" });
+  if (step === "opaque") return Response.error();
+  if (step === "no-response") throw Object.assign(new TypeError("Codex release asset checksum mismatch"), { status: 502 });
+  if (step === "body") return new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); },
+    pull(controller) { controller.error(failure("UND_ERR_SOCKET")); }
+  }), { status: 200 });
+  if (typeof step === "number") return new Response("private response", {
+    status: step, statusText: "private status", headers: { "X-Fixture": "private header" }
+  });
+  return new Response(step === "checksum" ? "wrong bytes" : bytes[i]);
+};`,
+	);
+	const result = spawnSync(
+		process.execPath,
+		["--import", preload, installer, architecture, destination],
+		{ encoding: "utf8", env: { ...process.env, TMPDIR: temporary } },
+	);
+	assert.equal(result.status, diagnostic ? 1 : 0);
+	const calls = (await readFile(trace, "utf8"))
+		.trim()
+		.split("\n")
+		.map(JSON.parse);
+	const target = file === "LICENSE" ? 2 : 3;
+	const order = [];
+	for (const i of sources.keys()) {
+		order.push([i, i, 300_000]);
+		if (i !== target) continue;
+		const retries = diagnostic ? steps.length - 1 : steps.length;
+		for (let n = 1; n <= retries; n++) {
+			order.push([`wait ${250 * n}`, i, 300_000], [i, i, 300_000]);
+		}
+		if (diagnostic) break;
+	}
+	assert.deepEqual(calls, order);
+	assert.deepEqual(await readdir(temporary), []);
+	assert.deepEqual(
+		(await readdir(root)).filter((entry) =>
+			entry.startsWith(".codex-install-"),
+		),
+		[],
+	);
+	if (diagnostic) {
+		assert.equal((await stat(destination)).ino, previous.ino);
+		assert.equal((await stat(destination)).mode & 0o7777, 0o555);
+		assert.deepEqual(await readdir(destination), ["sentinel"]);
+		assert.equal(
+			await readFile(join(destination, "sentinel"), "utf8"),
+			"previous",
+		);
+	} else {
+		for (const [path, content, mode] of [
+			["bin/codex", name, 0o555],
+			["bin/codex-code-mode-host", host, 0o555],
+			["share/LICENSE", legal.LICENSE, 0o444],
+			["share/NOTICE", legal.NOTICE, 0o444],
+			["share/release.json", JSON.stringify(manifest), 0o444],
+			["share/models.json", expectedCatalog, 0o444],
+		]) {
+			const installed = join(destination, path);
+			assert.equal(await readFile(installed, "utf8"), content);
+			const info = await stat(installed);
+			assert.equal(info.mode & 0o7777, mode);
+			if (process.getuid) assert.equal(info.uid, process.getuid());
+		}
+	}
+	// Compare the entire streams without echoing their contents on failure.
+	assert.ok(result.stdout === "", "unexpected installer stdout");
+	const expected = diagnostic ? `Codex release asset ${diagnostic}\n` : "";
+	assert.ok(
+		result.stderr === expected,
+		result.stderr?.includes(root)
+			? "installer exposed a local path"
+			: "unexpected installer stderr",
+	);
+}
+
+for (const [file, steps, diagnostic] of [
+	["LICENSE", [403], "unavailable file=LICENSE kind=http attempt=1 status=403"],
+	["NOTICE", [503], "unavailable file=NOTICE kind=http attempt=1 status=503"],
+	[
+		"NOTICE",
+		["connect", 429],
+		"unavailable file=NOTICE kind=http attempt=2 status=429",
+	],
+	[
+		"LICENSE",
+		["connect", "connect", "connect"],
+		"download failed file=LICENSE kind=no-response attempt=3",
+	],
+	[
+		"NOTICE",
+		["body", "connect", "connect"],
+		"download failed file=NOTICE kind=no-response attempt=3",
+	],
+	[
+		"LICENSE",
+		["body", "body", "body"],
+		"download failed file=LICENSE kind=body attempt=3 status=200",
+	],
+	[
+		"NOTICE",
+		["no-response"],
+		"download failed file=NOTICE kind=no-response attempt=1",
+	],
+	["NOTICE", ["trust"], "download failed file=NOTICE kind=trust attempt=1"],
+	[
+		"LICENSE",
+		["wrapped-trust"],
+		"download failed file=LICENSE kind=trust attempt=1",
+	],
+	[
+		"LICENSE",
+		["opaque"],
+		"unavailable file=LICENSE kind=no-response attempt=1",
+	],
+	[
+		"LICENSE",
+		["checksum"],
+		"checksum mismatch file=LICENSE kind=checksum attempt=1 status=200",
+	],
+]) {
+	test(`pinned Codex legal files reject ${file} ${steps.join(" then ")}`, (t) =>
+		installLegalFiles(t, "amd64", file, steps, diagnostic));
+}
+
+for (const arch of ["amd64", "arm64"]) {
+	test(`pinned Codex legal files install with original modes on ${arch}`, (t) =>
+		installLegalFiles(t, arch, "LICENSE", []));
+}
+
+test("pinned Codex legal files retry within one budget and install only complete bytes", (t) =>
+	installLegalFiles(t, "arm64", "NOTICE", ["body", "connect"]));
