@@ -4,6 +4,7 @@ import { createHash, createPublicKey, type KeyObject, randomUUID } from "node:cr
 import { closeSync, constants, fstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isAsyncFunction } from "node:util/types";
 import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4, RuntimeSubmitTurnTransportV4 } from "../../packages/contracts/src/runtime/index.ts";
 import type { P3Scope } from "./preview-p3-scope.ts";
 import { privateBytesSync } from "./private-input.ts";
@@ -54,7 +55,7 @@ function appendObservation(measurement: InitialMeasurement, grantFile: string, d
 }
 
 type InitialSubmission = {
-	job: { templateId: string; modelId: string; runtimeConfigVersion: string;
+	job: { templateId: string; modelId: string; runtimeConfigVersion: string; transport?: string;
 		validationContext: { clusterUid: string; namespaceUid: string; installationId: string } };
 	window: { check(): void; reviewed?: P3Scope; named?: true };
 	claims: { grantId: string; requestDigest: string; issuedAt: number; expiresAt: number };
@@ -140,11 +141,36 @@ export async function initialTrialBatch(directory: string, jobs: ReadonlyMap<str
 	} catch { throw new Error(unavailable); }
 }
 
+type TrialReceiver = NonNullable<TrialMaterial["receiver"]>;
+type TrialTurn = Parameters<TrialReceiver["admit"]>[0];
+type TrialLookup = Readonly<Pick<NonNullable<TrialMaterial["issued"]>,
+	"clusterUid" | "namespaceUid" | "installationId" | "configurationVersion" | "materialVersion" | "templateId">>;
+export type InitialTrialAdmission = (lookup: TrialLookup & TrialTurn, deliver: Parameters<TrialReceiver["admit"]>[1]) => void;
+
+// Each managed runner is a separate process for one measurement. The
+// protected receiver attaches a function, never a permit in a Job, parent
+// message, environment variable or material file. A second attachment
+// invalidates both. No other process can inherit or reopen this binding.
+type Connection = { measurement: InitialMeasurement; admit: InitialTrialAdmission };
+let connection: Connection | "closed" | undefined;
+export function connectInitialTrialReceiver(measurement: InitialMeasurement, admit: InitialTrialAdmission) {
+	const first = connection === undefined;
+	connection = "closed";
+	assert(first && process.connected && typeof admit === "function" && !isAsyncFunction(admit), unavailable);
+	checkInitialMeasurement(measurement);
+	connection = { measurement: { ...measurement }, admit };
+	return () => { connection = "closed"; };
+}
+
 // The signed request binds the temporary application to its Agent. It
 // cannot nominate a payer, issue a credential or lift a revocation.
 export async function submitInitialTurn(measurement: InitialMeasurement, grantFile: string, intentSha256: string, modelConfig: string,
 	request: RuntimeSubmitTurnRequestV4, { job, window, claims, send }: InitialSubmission) {
 	assert(request.executionId === initialExecutionId(measurement), drift);
+	// Freeze the source before the first asynchronous read. Registration
+	// during projection cannot turn an unbound attempt into an approval.
+	const current = window.reviewed ? connection : undefined;
+	if (window.reviewed && !current) connection = "closed";
 	let response: Promise<unknown> | undefined;
 	try {
 		const { reviewed } = window;
@@ -160,12 +186,28 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		window.check();
 		const directory = dirname(evidence);
 		const material = readInitialTrialMaterial(directory);
-		const { issued, receiver } = trialBinding(material, directory, job, selection, reviewed);
-		assert(receiver);
+		const { issued, receiver: original } = trialBinding(material, directory, job, selection, reviewed);
 		const { validFrom, expiresAt, keySha256 } = issued;
 		const { grantId, requestDigest } = claims;
-		// A receiver may only admit this submission synchronously, once.
-		// Only the original transport can provide the Host response.
+		assert(current !== "closed");
+		const checkCurrent = () => {
+			if (current) assert(current === connection && process.connected);
+		};
+		const receiver: TrialReceiver | undefined = current ? {
+			admit(turn, deliver) {
+				assert(!original && job.transport === undefined && isDeepStrictEqual(current.measurement, measurement));
+				window.check();
+				checkCurrent();
+				const now = Date.now();
+				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
+				// Supply only lookup fields. The receiver must independently
+				// establish the account, model, key version, use and validity.
+				const { clusterUid, namespaceUid, installationId, configurationVersion, materialVersion, templateId } = issued;
+				current.admit(Object.freeze({ clusterUid, namespaceUid, installationId,
+					configurationVersion, materialVersion, templateId, ...turn }), deliver);
+			},
+		} : original;
+		assert(receiver);
 		const turn = Object.freeze({ intentSha256, principalId: principal.id, agentId, executionId });
 		const expected = { ...issued, ...turn, revoked: false };
 		let open = true;
@@ -174,6 +216,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 				assert(open);
 				open = false;
 				window.check();
+				checkCurrent();
 				const admitted = Date.now();
 				assert(isDeepStrictEqual(live, expected) && validFrom <= admitted && admitted < expiresAt &&
 					claims.issuedAt <= admitted && admitted < claims.expiresAt);
@@ -183,6 +226,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 					schemaVersion: 1, context: { ...frozen, grantId, requestDigest }, keyDelivery: { relayKey },
 				}, { request, grantId, requestDigest });
 				window.check();
+				checkCurrent();
 				const now = Date.now();
 				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
 				response = send({ businessRequest: request, privateKeyField });
@@ -196,6 +240,8 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		appendObservation(measurement, grantFile, "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE intentSha256=" + intentSha256 +
 			" modelConfigSha256=" + hash(modelConfig));
 		throw new Error(unavailable);
+	} finally {
+		if (window.reviewed) connection = "closed";
 	}
 	// No retry. Once handed off, a missing answer is not an authority
 	// rejection. Keep the original intent for reconciliation and cleanup.
