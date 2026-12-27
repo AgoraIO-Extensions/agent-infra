@@ -175,7 +175,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 	try {
 		const { reviewed } = window;
 		const evidence = process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
-		assert(evidence?.endsWith("/.secrets/p3/evidence.json") &&
+		assert(typeof evidence === "string" && evidence.endsWith("/.secrets/p3/evidence.json") &&
 			(window.named ? !reviewed : reviewed?.action === "model"));
 		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
 		const { validateRuntimePrivateRelayKeyFieldV1 } = await import("../../packages/contracts/src/runtime/index.ts");

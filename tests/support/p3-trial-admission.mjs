@@ -144,6 +144,8 @@ try {
 	if (mode === "duplicate source")
 		assert.throws(() => connectInitialTrialReceiver(measurement, receive));
 	if (mode === "expired grant") claims.expiresAt = Date.now();
+	if (mode === "missing evidence")
+		delete process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
 	let checks = 0;
 	const submit = () =>
 		submitInitialTurn(
@@ -218,6 +220,7 @@ try {
 		"absent",
 		"duplicate source",
 		"expired grant",
+		"missing evidence",
 		"expired window",
 		"async receiver",
 		"late registration",

@@ -723,6 +723,7 @@ test("ordinary V4 independent trial receiver", async (t) => {
 		"revoked",
 		"expiry",
 		"expired grant",
+		"missing evidence",
 		"expired window",
 		"grant expired during admission",
 		"async receiver",
