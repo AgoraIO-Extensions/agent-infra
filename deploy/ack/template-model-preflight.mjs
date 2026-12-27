@@ -1128,6 +1128,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		// production sender. Only its runner needs it at Turn delivery.
 		let modelCredential;
 		if (!install) {
+			if (named) initial?.check();
 			modelCredential = (await privateFile(job.relayKeyFile, "MODEL_CREDENTIAL")).toString().trim();
 			if (!/^[\x21-\x7e]{32,4096}$/u.test(modelCredential)) throw new Error("MODEL_CREDENTIAL_INVALID");
 		}

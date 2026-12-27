@@ -418,6 +418,8 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			const current = inputSourceSecret(config, slot, env, diagnostics);
 			check(current.metadata.uid === secret.metadata.uid && current.metadata.resourceVersion === secret.metadata.resourceVersion &&
 				current.metadata.annotations?.[previewConfigurationMarker] === decoded.package.installationId && isDeepStrictEqual(current.data, source));
+			if (Object.hasOwn(files, previewOrdinaryDiffPath)) check(current.metadata.annotations?.[previewOrdinaryReclaimAnnotation] ===
+				secret.metadata.annotations?.[previewOrdinaryReclaimAnnotation]);
 		};
 		const unchangedSince = (from: string, to: string) => {
 			check(from === decoded.package.sourceSha && to === decoded.package.sourceSha);
@@ -844,6 +846,20 @@ function checkPostInstallProjection(files: Record<string, string>, archive: Retu
 	}
 }
 
+// The receipt stays bound to the ordinary revision across later packages.
+// An abort can only accompany cleanup of an existing choice.
+function readOrdinaryReclaim(record: unknown, stage: string, ordinary: PreviewOrdinaryDiffV1, source: { uid: string; resourceVersion: string }) {
+	check(typeof record === "string");
+	let reclaim;
+	try { reclaim = JSON.parse(record); } catch { reclaim = undefined; }
+	check(reclaim?.schemaVersion === 1 && reclaim.uid === source.uid && source.uid === ordinary.previousApply.source.uid &&
+		source.resourceVersion !== ordinary.previousApply.source.resourceVersion && reclaim.creator &&
+		typeof reclaim.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(reclaim.resourceVersion) &&
+		reclaim.resourceVersion !== source.resourceVersion && reclaim.resourceVersion !== ordinary.previousApply.source.resourceVersion &&
+		(reclaim.mode === "normal" || (reclaim.mode === "abort" && stage.startsWith("withdraw-"))));
+	return reclaim;
+}
+
 // The same preview-inputs identity owns both reads. Bind the previous
 // protected target to precheck and compare again before the conditional patch.
 function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<typeof getSecret>, id: { run: string; attempt: string },
@@ -893,6 +909,26 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	// equal the immediately preceding run.
 	if (ordinary) check(ordinary.previousApply.attempt === 1 &&
 		(stage === "ordinary" ? ordinary.previousApply.run === Number(previous.run) : ordinary.previousApply.run < Number(previous.run)));
+	if (prior) {
+		const record = data.sourceAnnotations?.[previewOrdinaryReclaimAnnotation];
+		if (!ordinary || stage === "ordinary") {
+			check(record === undefined && previous.ordinaryReclaim === undefined &&
+				previous.ordinarySource === undefined && previous.ordinaryDiffDigest === undefined);
+			if (ordinary) check(isDeepStrictEqual(previous.sourceIdentity, ordinary.previousApply.source));
+		} else {
+			const original = ordinary.previousApply;
+			const reclaim = readOrdinaryReclaim(record, stage, ordinary, data.sourceIdentity!);
+			check(previous.ordinaryDiffDigest === ordinary.diffDigest && isDeepStrictEqual(previous.ordinarySource, original.source) &&
+				prior.value.files[previewOrdinaryDiffPath] === next.files[previewOrdinaryDiffPath] &&
+				isDeepStrictEqual(reclaim.creator, original.creator) && reclaim.complete === true);
+			// Only the first adoption can observe the ordinary write's UID/RV
+			// directly. Later publications must carry the same receipt bytes.
+			if (prior.stage === "ordinary") check(previous.previousRun === original.run && previous.ordinaryReclaim === undefined &&
+				reclaim.resourceVersion === previous.sourceIdentity.resourceVersion);
+			else check(previous.previousRun > original.run && previous.ordinaryReclaim === record &&
+				reclaim.resourceVersion !== previous.sourceIdentity.resourceVersion);
+		}
+	}
 	const { prefixSha256 } = configuredRegistryBinding(data, "p3", id);
 	const fingerprint = sha(Buffer.from(JSON.stringify([target.metadata.uid, target.metadata.resourceVersion, previous,
 		...(prior ? [executorSha, data.sourceIdentity, data.configurationSha256] : [])])));
@@ -1236,16 +1272,11 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 				typeof bind.ordinarySource.resourceVersion === "string" && bind.ordinarySource.resourceVersion === ordinary.previousApply.source.resourceVersion &&
 				bind.sourceIdentity.uid === ordinary.previousApply.source.uid && bind.sourceIdentity.resourceVersion !== ordinary.previousApply.source.resourceVersion);
 			if (bind.p3Stage !== "ordinary") {
-				let reclaim;
-				try { reclaim = JSON.parse(bind.ordinaryReclaim ?? ""); } catch { reclaim = undefined; }
-				check(reclaim?.schemaVersion === 1 && reclaim.uid === bind.sourceIdentity.uid &&
-					typeof reclaim.resourceVersion === "string" && /^[1-9]\d{0,30}$/u.test(reclaim.resourceVersion) &&
-					reclaim.resourceVersion !== bind.sourceIdentity.resourceVersion &&
-					(reclaim.mode === "normal" || reclaim.mode === "abort"));
+				const reclaim = readOrdinaryReclaim(bind.ordinaryReclaim, bind.p3Stage, ordinary, bind.sourceIdentity);
 				verifyPreviewOrdinaryDiffReclaim({ descriptor: ordinary, readback: {
 					...reclaim, uid: bind.sourceIdentity.uid, resourceVersion: bind.sourceIdentity.resourceVersion,
 				}, mode: reclaim.mode, expectedSource: bind.sourceIdentity });
-			}
+			} else check(bind.ordinaryReclaim === undefined);
 			onSequence?.({ ...previous, stage: bind.p3Stage, ordinary, sourceIdentity: bind.sourceIdentity });
 		} else {
 			// Direct install-to-codex remains the pre-existing path. Ordinary

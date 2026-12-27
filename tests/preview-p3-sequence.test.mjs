@@ -45,6 +45,7 @@ import {
 import { p3Release } from "./support/p3-preview-release.mjs";
 import { publisher } from "./support/preview-input-publisher.mjs";
 import {
+	at,
 	digestOf,
 	main,
 	repository,
@@ -878,6 +879,101 @@ test("p3 continuity requires the actual Apply job and step in the same successfu
 	await assert.rejects(check(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
 	assert.equal(existsSync(x.parentFile), false);
 });
+
+for (const [field, changed] of [
+	["created_at", at(3, 59)],
+	["run_started_at", at(4, 1)],
+]) {
+	test(`p3 prior Apply: reuse rejects a different ${field} on attempt one before reading any receipts`, async (t) => {
+		const { x } = await followOn(t);
+		const attempt = "actions/runs/51/attempts/1";
+		x.replies.get(attempt)[field] = changed;
+		const calls = t.mock.method(x.actions, "api");
+		const reads = t.mock.method(x.actions, "read");
+		await assert.rejects(
+			existingP3Release(x.actions, main, { previous: 51, stage: "codex" }),
+			/PREVIEW_P3_SEQUENCE_UNVERIFIED/u,
+		);
+		assert.equal(calls.mock.calls.at(-1).arguments[0], attempt);
+		assert.equal(reads.mock.callCount(), 0);
+	});
+
+	test(`p3 prior Apply: Resolve pins ${field} through the final run read without replacing Freeze`, async (t) => {
+		const { x, prior } = await followOn(t);
+		advanceMain(x, "e".repeat(40));
+		await x.select();
+		uploadFrozenParent(x);
+		const frozen = readFileSync(x.parentFile);
+		const read = x.actions.read;
+		x.actions.read = (artifact, file) => {
+			const text = read(artifact, file);
+			if (file === "mirror-receipt.json") prior[field] = changed;
+			return text;
+		};
+		const calls = t.mock.method(x.actions, "api");
+		await assert.rejects(x.execute(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+		const paths = calls.mock.calls.map((call) => call.arguments[0]);
+		assert.equal(paths.at(-1), "actions/runs/51");
+		assert.equal(paths.filter((path) => path === "actions/runs/51").length, 2);
+		assert.deepEqual(readFileSync(x.parentFile), frozen);
+		assert.equal(existsSync(x.output), false);
+	});
+}
+
+test("p3 prior Apply: matching copies still require a real creation before or at the start", async (t) => {
+	const { x, prior } = await followOn(t);
+	const attempt = x.replies.get("actions/runs/51/attempts/1");
+	for (const value of [undefined, "invalid", at(4, 1)]) {
+		prior.created_at = value;
+		attempt.created_at = value;
+		await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+		assert.equal(existsSync(x.parentFile), false);
+	}
+});
+
+test("p3 prior Apply: an install cannot already carry the ordinary digest being introduced", async (t) => {
+	const { x, parent } = await followOn(t);
+	const digest = digestOf("ordinary change").slice(7);
+	x.env.PREVIEW_SITE_PRECHECK = x.env.PREVIEW_SITE_PRECHECK.replace(
+		"/codex/",
+		"/ordinary/",
+	).replace("~", `/${digest}~`);
+	parent.ordinaryDiffDigest = digest;
+	await assert.rejects(x.select(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	assert.equal(existsSync(x.parentFile), false);
+	delete parent.ordinaryDiffDigest;
+	await x.select();
+	assert.equal(
+		JSON.parse(readFileSync(x.parentFile)).ordinaryDiffDigest,
+		digest,
+	);
+});
+
+for (const [field, value] of [
+	["branchTipSha", "f".repeat(40)],
+	["ordinaryDiffDigest", "invalid"],
+])
+	test(`p3 prior Apply: withdrawal rejects inconsistent ${field} on the original direct adoption`, async (t) => {
+		const { x, parent: install } = await followOn(t);
+		// Install records the actual branch tip. A later Freeze requires the
+		// tip to match that deployment's executor, not today's main.
+		install.branchTipSha = "c".repeat(40);
+		const adopted = "e".repeat(40);
+		advanceMain(x, adopted);
+		await x.execute();
+		const { parent } = saveDeployment(x);
+		advanceMain(x, "f".repeat(40));
+		const reuse = () =>
+			existingP3Release(x.actions, x.env.GITHUB_SHA, {
+				previous: 52,
+				stage: "withdraw-codex",
+			});
+		assert.equal(parent.branchTipSha, adopted);
+		assert.equal(parent.ordinaryDiffDigest, undefined);
+		assert.equal((await reuse()).id, 71);
+		parent[field] = value;
+		await assert.rejects(reuse(), /PREVIEW_P3_SEQUENCE_UNVERIFIED/u);
+	});
 
 test("p3 continuity cannot infer a producer from ancestry, a different attempt or incomplete pages", async (t) => {
 	const { x, parent } = await followOn(t);

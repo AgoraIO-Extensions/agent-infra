@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import child from "node:child_process";
-import { createHash, createPublicKey, randomUUID } from "node:crypto";
+import crypto, { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs, {
 	appendFileSync,
@@ -768,6 +768,40 @@ if (outer || runner) {
 	isolate(named ? dirname(stage) : stage);
 	const scene = read(path("scene"));
 	if (named) Date.now = () => scene.now;
+	// Only move the named clock at an existing I/O boundary. Never replace
+	// the issuer, the delivery decision or the signed request.
+	if (named && scene.expireNamed) {
+		const expire = () => {
+			trace("at-deadline", { point: scene.expireNamed });
+			Date.now = () => job.initialRelay.deadline;
+		};
+		if (runner && scene.expireNamed === "forward")
+			process.prependOnceListener("message", (message) => {
+				assert.equal(message, "port-forward-ready");
+				expire();
+			});
+		if (scene.expireNamed === (runner ? "sign" : "credential")) {
+			const open = fs.promises.open;
+			fs.promises.open = async (file, ...args) => {
+				const handle = await open(file, ...args);
+				if (file === job.runtimeServiceTokenFile) expire();
+				return handle;
+			};
+		}
+		const readFile = fs.promises.readFile;
+		fs.promises.readFile = (file, ...args) => {
+			if (outer && file === job.relayKeyFile) trace("credential-read");
+			if (runner && file === job.grantPrivateKeyFile) trace("signer-read");
+			return readFile(file, ...args);
+		};
+		if (runner) {
+			const sign = crypto.sign;
+			crypto.sign = (...args) => {
+				trace("sign");
+				return sign(...args);
+			};
+		}
+	}
 	ordinary = scene.ordinary;
 	if (ordinary && !named) {
 		const record = (api, method, step) => {

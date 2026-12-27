@@ -57,6 +57,7 @@ import {
 	createPreviewOrdinaryDiff,
 	ordinaryPackageSnapshot,
 	previewOrdinaryDiffPath,
+	previewOrdinaryReclaimAnnotation,
 } from "../deploy/ack/preview-ordinary-diff.ts";
 import {
 	p3Application,
@@ -1058,8 +1059,8 @@ test("p3 binds the pre-image check to the version and package even when there is
 	assert.equal(existsSync(f.requests), false);
 });
 
-test("p3 readInputs takes ordinary reclaim only from the projected input binding", (t) => {
-	t.mock.timers.enable({ apis: ["Date"], now: p3Deadline - 120_000 });
+function ordinaryInputs(t, now = p3Deadline - 120_000) {
+	t.mock.timers.enable({ apis: ["Date"], now });
 	const f = publisher(t, "p3", "deploy");
 	f.commit();
 	const source = JSON.parse(readFileSync(f.sourceFile));
@@ -1068,17 +1069,17 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 	).package;
 	before.sourceSha = p3Application;
 	before.namespaceUid = fixtureNamespaceUid;
-	before.files[".secrets/p3/material/installation.json"] = b64(
-		JSON.stringify({
-			...JSON.parse(
-				Buffer.from(
-					before.files[".secrets/p3/material/installation.json"],
-					"base64",
-				),
-			),
-			namespaceUid: fixtureNamespaceUid,
-		}),
-	);
+	for (const path of [
+		".secrets/p3/material/installation.json",
+		"environments/p3/deploy-materials.json",
+		".secrets/p3/evidence.json",
+	]) {
+		const item = JSON.parse(Buffer.from(before.files[path], "base64"));
+		if (path.endsWith("evidence.json"))
+			item.namespace.uid = fixtureNamespaceUid;
+		else item.namespaceUid = fixtureNamespaceUid;
+		before.files[path] = b64(JSON.stringify(item));
+	}
 	const after = {
 		...before,
 		version: "55555555-5555-4555-8555-555555555555",
@@ -1121,6 +1122,437 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 			},
 		}),
 	);
+	writeFileSync(
+		f.event,
+		JSON.stringify({
+			inputs: {
+				command: "deploy",
+				slot: "p3",
+				branch: "main",
+				source_sha: p3Application,
+				browser_declaration: approvedBytes(),
+			},
+		}),
+	);
+	return {
+		f,
+		source,
+		before,
+		after,
+		ordinaryVersion,
+		previousApply,
+		descriptor,
+	};
+}
+
+// Start with a synthetic install. Drive the ordinary transition through
+// the publisher and writer so the next checks use its actual binding.
+function ordinaryHandoff(t, now) {
+	const { f, source, before, after, ordinaryVersion, previousApply } =
+		ordinaryInputs(t, now);
+	const env = { ...f.env, GITHUB_SHA: "c".repeat(40), GITHUB_RUN_ATTEMPT: "1" };
+	const selection = "environments/p3/operator/paseo-stdio-candidate.json";
+	const ordinary = structuredClone(after);
+	delete ordinary.files[selection];
+	ordinary.version = ordinaryVersion;
+	const bytes = encodePreviewConfigurationPackage(before);
+	const packed = gzipSync(
+		JSON.stringify({
+			...before.files,
+			[previewConfigurationArchivePath]: b64(
+				configurationArchiveBytes(before, bytes),
+			),
+			[previewConfigurationVersionPath]: b64(
+				configurationVersionBytes(before, bytes),
+			),
+		}),
+	);
+	const target = JSON.parse(readFileSync(f.secretFile));
+	target.metadata.uid = "target-uid";
+	target.data = {
+		"inputs.gz": b64(packed),
+		"binding.json": b64(
+			JSON.stringify({
+				slot: "p3",
+				run: "42",
+				attempt: "1",
+				commit: p3Application,
+				p3Stage: "install",
+				previousRun: 41,
+				previousAttempt: 1,
+				previousVersion: "44444444-4444-4444-8444-444444444444",
+				sourceIdentity: previousApply.source,
+				configurationVersion: before.version,
+				configurationSha256: previewConfigurationPackageBinding(before, bytes)
+					.packageSha256,
+				sha256: createHash("sha256").update(packed).digest("hex"),
+			}),
+		),
+	};
+	writeFileSync(f.secretFile, JSON.stringify(target));
+	function select(run, pkg, rv, record) {
+		const encoded = encodePreviewConfigurationPackage(pkg);
+		source.data["configuration-package"] = b64(encoded);
+		source.data["configuration-binding.json"] = b64(
+			JSON.stringify(previewConfigurationPackageBinding(pkg, encoded)),
+		);
+		source.metadata.resourceVersion = rv;
+		source.metadata.annotations[previewOrdinaryReclaimAnnotation] =
+			JSON.stringify(record);
+		writeFileSync(f.sourceFile, JSON.stringify(source));
+		env.GITHUB_RUN_ID = String(run);
+		env.PREVIEW_CONFIGURATION_VERSION = pkg.version;
+	}
+	function changeBinding(patch) {
+		const current = JSON.parse(readFileSync(f.secretFile));
+		current.data["binding.json"] = b64(
+			JSON.stringify({ ...bindingOf(f), ...patch }),
+		);
+		writeFileSync(f.secretFile, JSON.stringify(current));
+	}
+	function calls() {
+		return existsSync(f.kubeRequests)
+			? readFileSync(f.kubeRequests, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => {
+						const args = JSON.parse(line);
+						const at = args.indexOf("secret");
+						return args[at - 1] + " " + args[at + 1];
+					})
+			: [];
+	}
+	function consume(onSequence) {
+		return readInputs(
+			mkdtempSync(join(f.dir, "consume-")),
+			"fake",
+			p3Application,
+			env,
+			"p3",
+			onSequence,
+		);
+	}
+	const reads = ["get p3-input-source", "get p3-deploy-input"];
+	function refuse() {
+		const previous = readFileSync(f.secretFile);
+		for (const operation of [checkBrowserSiteBeforeImages, publishInputs]) {
+			const start = calls().length;
+			assert.throws(() => operation(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+			assert.deepEqual(calls().slice(start), reads);
+			assert.deepEqual(readFileSync(f.secretFile), previous);
+		}
+	}
+	function deliver(stage) {
+		const start = calls().length;
+		env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+		assert.equal(publishInputs(env).registryBinding.p3Stage, stage);
+		let received;
+		consume((value) => {
+			received = value;
+		});
+		assert.equal(received.stage, stage);
+		const beforeWrite = [...reads, reads[0]];
+		assert.deepEqual(calls().slice(start), [
+			...beforeWrite,
+			...beforeWrite,
+			"patch p3-deploy-input",
+			reads[1],
+			reads[1],
+		]);
+		return received;
+	}
+	function publishOrdinary() {
+		select(43, ordinary, "8");
+		const received = deliver("ordinary");
+		assert.equal(received.previousRun, 42);
+		assert(!Object.hasOwn(bindingOf(f), "ordinaryReclaim"));
+		// Synthetic comparison input only. Publication cannot certify Apply
+		// success, authority to proceed, or actual recovery.
+		return {
+			schemaVersion: 1,
+			mode: "normal",
+			...received.sourceIdentity,
+			creator: previousApply.creator,
+			complete: true,
+		};
+	}
+	return {
+		f,
+		env,
+		before,
+		ordinary,
+		codex: after,
+		selection,
+		select,
+		changeBinding,
+		calls,
+		consume,
+		refuse,
+		deliver,
+		publishOrdinary,
+	};
+}
+
+test("p3 ordinary handoff checks the previous installation and rejects a prefilled result", (t) => {
+	const {
+		f,
+		env,
+		ordinary,
+		select,
+		changeBinding,
+		refuse,
+		publishOrdinary,
+		consume,
+	} = ordinaryHandoff(t);
+	select(43, ordinary, "8");
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	const { sourceIdentity } = bindingOf(f);
+	changeBinding({
+		sourceIdentity: { ...sourceIdentity, resourceVersion: "6" },
+	});
+	refuse();
+	changeBinding({ sourceIdentity });
+	select(43, ordinary, "8", { mode: "normal" });
+	refuse();
+	const receipt = publishOrdinary();
+	changeBinding({ ordinaryReclaim: JSON.stringify(receipt) });
+	assert.throws(
+		() => consume(() => assert.fail("premature result")),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+});
+
+test("p3 ordinary handoff rejects abort and misbound receipts before the first adoption patch", (t) => {
+	const {
+		f,
+		env,
+		codex,
+		select,
+		changeBinding,
+		calls,
+		refuse,
+		publishOrdinary,
+	} = ordinaryHandoff(t);
+	const record = publishOrdinary();
+	select(44, codex, "10", record);
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	for (const change of [
+		{ mode: "abort" },
+		{ resourceVersion: "9" },
+		{ resourceVersion: "7" },
+		{ resourceVersion: "10" },
+		{ uid: "other" },
+		{ complete: false },
+		{ creator: { ...record.creator, attempt: 2 } },
+		{ schemaVersion: 2 },
+		null,
+	]) {
+		select(44, codex, "10", change ? { ...record, ...change } : undefined);
+		refuse();
+	}
+	select(44, codex, "10", record);
+	const previous = bindingOf(f);
+	for (const patch of [
+		{ previousRun: 41 },
+		{ ordinaryDiffDigest: "0".repeat(64) },
+		{ ordinarySource: { ...previous.ordinarySource, resourceVersion: "6" } },
+		{ ordinaryReclaim: JSON.stringify(record) },
+	]) {
+		changeBinding(patch);
+		refuse();
+		changeBinding({ ...previous, ordinaryReclaim: undefined });
+	}
+	const rewritten = structuredClone(codex);
+	const bytes = Buffer.from(codex.files[previewOrdinaryDiffPath], "base64");
+	rewritten.files[previewOrdinaryDiffPath] = b64(bytes.toString() + "\n");
+	select(44, rewritten, "10", record);
+	// The previous precheck binds the old package digest. Publication rejects
+	// the changed package before reading the target, even if JSON is equal.
+	const start = calls().length;
+	assert.throws(
+		() => checkBrowserSiteBeforeImages(env),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.throws(() => publishInputs(env), /PREVIEW_BROWSER_SITE_INVALID/);
+	assert.deepEqual(calls().slice(start), [
+		"get p3-input-source",
+		"get p3-deploy-input",
+		"get p3-input-source",
+	]);
+	assert.deepEqual(bindingOf(f), previous);
+});
+
+test("p3 ordinary handoff rechecks the exact record at the final source read", (t) => {
+	const { f, env, codex, select, calls, publishOrdinary } = ordinaryHandoff(t);
+	const record = publishOrdinary();
+	select(44, codex, "10", record);
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	const before = readFileSync(f.secretFile);
+	const start = calls().length;
+	const now = Date.now();
+	let changed = false;
+	t.mock.method(Date, "now", () => {
+		if (!changed && calls().length === start + 2) {
+			changed = true;
+			select(44, codex, "10", { ...record, mode: "abort" });
+		}
+		return now;
+	});
+	assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+	assert(changed);
+	assert.deepEqual(calls().slice(start), [
+		"get p3-input-source",
+		"get p3-deploy-input",
+		"get p3-input-source",
+	]);
+	assert.deepEqual(readFileSync(f.secretFile), before);
+});
+
+test("p3 ordinary handoff checks abort independently at the writer and preserves paired withdrawal", (t) => {
+	const {
+		f,
+		env,
+		ordinary,
+		codex,
+		select,
+		changeBinding,
+		calls,
+		consume,
+		deliver,
+		publishOrdinary,
+	} = ordinaryHandoff(t);
+	const record = publishOrdinary();
+	select(44, codex, "10", record);
+	deliver("codex");
+	// Model an already published adoption carrying an abort. It must not
+	// start new work, but the paired cleanup must still be deliverable.
+	const abort = { ...record, mode: "abort" };
+	changeBinding({ ordinaryReclaim: JSON.stringify(abort) });
+	const read = calls().length;
+	assert.throws(
+		() => consume(() => assert.fail("abort reached adoption")),
+		/PREVIEW_DEPLOY_INPUT_INVALID/,
+	);
+	assert.deepEqual(calls().slice(read), ["get p3-deploy-input"]);
+	t.mock.timers.tick(45_000);
+	const withdrawal = {
+		...ordinary,
+		version: "77777777-7777-4777-8777-777777777777",
+	};
+	select(45, withdrawal, "11", abort);
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	for (const replacement of [record, { ...abort, resourceVersion: "9" }]) {
+		select(45, withdrawal, "11", replacement);
+		const start = calls().length;
+		assert.throws(() => publishInputs(env), /PREVIEW_DEPLOY_INPUT_INVALID/);
+		assert.deepEqual(calls().slice(start), [
+			"get p3-input-source",
+			"get p3-deploy-input",
+		]);
+	}
+	select(45, withdrawal, "11", abort);
+	deliver("withdraw-codex");
+	assert.equal(bindingOf(f).ordinaryReclaim, JSON.stringify(abort));
+});
+
+test("p3 ordinary handoff retains the original withdrawal on a lost reply across midnight", (t) => {
+	const midnight = Math.floor(p3Deadline / 86_400_000) * 86_400_000;
+	const { f, env, ordinary, codex, select, calls, deliver, publishOrdinary } =
+		ordinaryHandoff(t, midnight - 30_000);
+	const record = publishOrdinary();
+	select(44, codex, "10", record);
+	deliver("codex");
+	select(
+		45,
+		{ ...ordinary, version: "77777777-7777-4777-8777-777777777777" },
+		"11",
+		record,
+	);
+	t.mock.timers.tick(44_999);
+	assert.throws(
+		() => checkBrowserSiteBeforeImages(env),
+		/PREVIEW_P3_SEQUENCE_UNVERIFIED/,
+	);
+	t.mock.timers.tick(1);
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	// The isolated client completes its own CAS before losing the reply.
+	const client = join(f.dir, "fake-bin", "kubectl");
+	writeFileSync(
+		client,
+		readFileSync(client, "utf8") +
+			'\nif (args.includes("patch")) process.exit(1);\n',
+	);
+	const start = calls().length;
+	assert.throws(() => publishInputs(env), /PREVIEW_P3_PUBLICATION_UNCONFIRMED/);
+	const saved = readFileSync(f.secretFile);
+	const binding = bindingOf(f);
+	assert.equal(binding.run, "45");
+	assert.equal(binding.attempt, "1");
+	assert.equal(binding.p3Stage, "withdraw-codex");
+	assert.equal(binding.ordinaryReclaim, JSON.stringify(record));
+	assert.throws(() => publishInputs(env), /PREVIEW_P3_SEQUENCE_UNVERIFIED/);
+	assert.deepEqual(readFileSync(f.secretFile), saved);
+	assert.deepEqual(calls().slice(start), [
+		"get p3-input-source",
+		"get p3-deploy-input",
+		"get p3-input-source",
+		"patch p3-deploy-input",
+		"get p3-deploy-input",
+		"get p3-input-source",
+		"get p3-deploy-input",
+	]);
+});
+
+test("p3 ordinary handoff stops the next provider after abort even with a switched source", (t) => {
+	const {
+		env,
+		codex,
+		selection,
+		select,
+		changeBinding,
+		refuse,
+		publishOrdinary,
+	} = ordinaryHandoff(t);
+	const record = publishOrdinary();
+	const choice = JSON.parse(Buffer.from(codex.files[selection], "base64"));
+	choice.target.templateId = choice.target.provider = "pi";
+	codex.files[selection] = b64(JSON.stringify(choice));
+	// A previous withdrawal carries the original receipt, not a new one
+	// made from the withdrawn configuration's own resource version.
+	changeBinding({
+		run: "47",
+		previousRun: 46,
+		p3Stage: "withdraw-claude",
+		sourceIdentity: { uid: record.uid, resourceVersion: "13" },
+		ordinaryReclaim: JSON.stringify(record),
+	});
+	select(48, codex, "14", record);
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	assert.match(env.PREVIEW_SITE_PRECHECK, /\/pi\/47\//);
+	const abort = { ...record, mode: "abort" };
+	changeBinding({ ordinaryReclaim: JSON.stringify(abort) });
+	for (const current of [abort, record]) {
+		select(48, codex, "14", current);
+		refuse();
+	}
+});
+
+test("p3 ordinary handoff keeps a direct adoption without descriptor or reclaim", (t) => {
+	const { f, env, before, codex, selection, select, refuse, deliver } =
+		ordinaryHandoff(t);
+	codex.files = { ...before.files, [selection]: codex.files[selection] };
+	select(43, codex, "8");
+	env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+	select(43, codex, "8", { mode: "abort" });
+	refuse();
+	select(43, codex, "8");
+	assert(!deliver("codex").ordinary);
+	assert(!Object.hasOwn(bindingOf(f), "ordinaryReclaim"));
+});
+
+test("p3 readInputs takes ordinary reclaim only from the projected input binding", (t) => {
+	const { f, source, after, ordinaryVersion, previousApply, descriptor } =
+		ordinaryInputs(t);
 	const packageBytes = encodePreviewConfigurationPackage(after);
 	const packageBinding = previewConfigurationPackageBinding(
 		after,
@@ -1189,18 +1621,6 @@ test("p3 readInputs takes ordinary reclaim only from the projected input binding
 		GITHUB_RUN_ATTEMPT: "1",
 		PREVIEW_CONFIGURATION_VERSION: after.version,
 	};
-	writeFileSync(
-		f.event,
-		JSON.stringify({
-			inputs: {
-				command: "deploy",
-				slot: "p3",
-				branch: "main",
-				source_sha: p3Application,
-				browser_declaration: approvedBytes(),
-			},
-		}),
-	);
 	const wrongTarget = structuredClone(target);
 	const wrongBinding = JSON.parse(
 		Buffer.from(wrongTarget.data["binding.json"], "base64"),
