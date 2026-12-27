@@ -3982,15 +3982,32 @@ function deploymentJobs(run, revision) {
 								: "Set up job",
 					},
 				];
+		if (job.name === "prepare")
+			job.steps = [
+				"Freeze parent source",
+				"Upload parent source receipt",
+				"Resolve preview images",
+				"Upload resolved preview release",
+			].map((name, i) => ({
+				name,
+				number: i + 3,
+				status: "completed",
+				conclusion: "success",
+			}));
 	}
 	return entry;
 }
 
 // Use the real prior release selector and Daily reader. The fixture resolves
 // its own synthetic parent once and serves the original members from ZIP.
-async function installerSelector(t) {
+async function installerSelector(t, dispatched) {
 	const x = p3Release(t);
-	x.prior.push(x.prepare);
+	if (!dispatched) x.prior.push(x.prepare);
+	x.mirrorJob.steps.unshift({
+		name: "Copy manifests to the internal registry",
+		status: "completed",
+		conclusion: "success",
+	});
 	const clock = t.mock.method(Date, "now", () => start);
 	try {
 		await x.execute();
@@ -4000,12 +4017,36 @@ async function installerSelector(t) {
 	const parent = JSON.parse(readFileSync(x.parentFile));
 	const release = JSON.parse(readFileSync(x.output));
 	const exec = childProcess.execFileSync;
+	if (dispatched) x.prior.push(x.prepare);
 	t.after(() => {
-		assert.deepEqual(x.dispatches, []);
+		if (dispatched) assert.equal(x.dispatches.length, 1);
+		else assert.deepEqual(x.dispatches, []);
 		assert.deepEqual(x.mirrorDispatches, []);
 	});
 	return (state, branch) => {
 		const prior = { ...state.current, name: "Deploy preview" };
+		if (dispatched) {
+			const when = (seconds) =>
+				new Date(Date.parse(prior.created_at) + seconds * 1000).toISOString();
+			for (const [child, start, end] of [
+				[x.prepare, 1, 3],
+				[x.mirror, 4, 5],
+			]) {
+				Object.assign(child, {
+					created_at: when(start),
+					run_started_at: when(start),
+					updated_at: when(end),
+				});
+				const [page] = x.replies.get(
+					"actions/runs/" + child.id + "/attempts/1/jobs?per_page=100",
+				);
+				for (const job of page.jobs)
+					Object.assign(job, {
+						started_at: when(start),
+						completed_at: when(end),
+					});
+			}
+		}
 		x.replies.get("git/ref/heads/main").object.sha = branch.commit.sha;
 		x.replies.set("compare/" + prior.head_sha + "..." + branch.commit.sha, {
 			status: "ahead",
@@ -4018,24 +4059,24 @@ async function installerSelector(t) {
 		const route = "actions/runs/" + prior.id;
 		x.replies.set(route, prior);
 		x.replies.set(route + "/attempts/1", structuredClone(prior));
-		const success = (name) => [
-			{ name, status: "completed", conclusion: "success" },
-		];
-		const jobs = [
-			x.job(prior, "prepare", 1, 4, success("Upload resolved preview release")),
-			x.job(prior, "write / apply", 2, 5, success("Apply preview command")),
-		];
+		const jobs = structuredClone(state.jobs.get(prior.id).jobs);
 		const preparedAt = new Date(
-			Date.parse(prior.run_started_at) + 1000,
+			Date.parse(prior.run_started_at) + (dispatched ? 6000 : 1000),
 		).toISOString();
-		Object.assign(jobs[0], {
-			started_at: prior.run_started_at,
-			completed_at: preparedAt,
-		});
-		Object.assign(jobs[1], {
-			started_at: preparedAt,
-			completed_at: prior.updated_at,
-		});
+		Object.assign(
+			jobs.find((job) => job.name === "prepare"),
+			{
+				started_at: prior.run_started_at,
+				completed_at: preparedAt,
+			},
+		);
+		Object.assign(
+			jobs.find((job) => job.name === "write / apply"),
+			{
+				started_at: preparedAt,
+				completed_at: prior.updated_at,
+			},
+		);
 		x.replies.set(route + "/attempts/1/jobs?per_page=100", x.jobs(jobs));
 		Object.assign(parent, { parentRunId: prior.id, previousRun: prepared });
 		const receipts = x.artifacts(prior, [
@@ -4130,7 +4171,8 @@ async function installerSelector(t) {
 					);
 			}
 		};
-		return { paths, run, prior, includeChildren };
+		includeChildren();
+		return { paths, run, prior, includeChildren, x };
 	};
 }
 
@@ -4162,9 +4204,13 @@ function isolateCurrent(t) {
 	t.after(() => hooks.deregister());
 }
 
-async function currentSource(t, { stage = "ordinary", delay = 25000 } = {}) {
+async function currentSource(
+	t,
+	{ stage = "ordinary", delay = 25000, dispatched = false } = {},
+) {
+	isolateCurrent(t);
 	const originalExec = childProcess.execFileSync;
-	const attach = await installerSelector(t);
+	const attach = await installerSelector(t, dispatched);
 	const installedAt = Date.parse("2026-12-25T23:59:30Z");
 	const f = remainingInstall(
 		t,
@@ -4777,7 +4823,6 @@ async function currentSource(t, { stage = "ordinary", delay = 25000 } = {}) {
 }
 
 test("installer current decision: confirmed Apply, selection and the same live decision precede the private read and replace", async (t) => {
-	isolateCurrent(t);
 	const missing = /PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/;
 	const unconfirmed = /PREVIEW_ORDINARY_WRITE_UNCONFIRMED/;
 	const invalid = /PREVIEW_ORDINARY_SOURCE_INVALID/;
@@ -5197,6 +5242,882 @@ test("installer current decision: confirmed Apply, selection and the same live d
 		);
 });
 
+function ongoing(row, status = "in_progress") {
+	Object.assign(row, { status, conclusion: null });
+}
+
+// Observe the actual closeout entry point at an earlier instant. Keep the
+// independently verified final run, jobs and deployment log for the installer.
+async function observeInstall(f, change, elapsed = 3000) {
+	const { state, facts } = f;
+	const before = new Set(fs.readdirSync(f.dir));
+	const first = { ...state.first };
+	const current = { ...state.current };
+	const page = state.jobs.get(state.id);
+	const jobs = structuredClone(page.jobs);
+	const now = facts.now;
+	const artifacts = state.artifacts;
+	const at = Date.parse(first.created_at) + elapsed;
+	const additional = state.additional;
+	const reader = state.onRead;
+	const logs = state.logs;
+	try {
+		state.logs = new Map(logs);
+		state.additional = new Map(
+			[...additional].map(([key, value]) => [key, structuredClone(value)]),
+		);
+		facts.now = at;
+		ongoing(state.first);
+		ongoing(state.current);
+		change(jobs);
+		state.jobs.set(state.id, { total_count: jobs.length, jobs });
+		const result = await f.reconcile();
+		assert(!Object.hasOwn(result, "evidence"));
+		const added = fs.readdirSync(f.dir).filter((name) => !before.has(name));
+		assert.equal(added.length, 1);
+		const path = join(f.dir, added[0]);
+		return { result, path, row: JSON.parse(readFileSync(path)) };
+	} finally {
+		facts.now = now;
+		Object.assign(state.first, first);
+		Object.assign(state.current, current);
+		state.jobs.set(state.id, page);
+		state.artifacts = artifacts;
+		state.additional = additional;
+		state.onRead = reader;
+		state.logs = logs;
+	}
+}
+
+test("installer history: a verified empty queue followed by the same successful Apply", async (t) => {
+	const f = await currentSource(t);
+	const { result, path } = await observeInstall(f, (jobs) => {
+		ongoing(f.state.first, "queued");
+		ongoing(f.state.current, "queued");
+		jobs.length = 0;
+		f.state.artifacts = (args) => {
+			assert.match(
+				args.at(-1),
+				/artifacts\?name=preview-parent-source-1&per_page=2$/,
+			);
+			return Buffer.from('{"total_count":0,"artifacts":[]}');
+		};
+	});
+	assert.equal(result.original, "queued");
+	assert.deepEqual(result.current, { attempt: 1, status: "queued" });
+	assert.deepEqual(result.jobs, []);
+	assert.equal(result.terminal, false);
+	const bytes = readFileSync(path);
+	const running = await observeInstall(
+		f,
+		(jobs) => {
+			jobs.length = 0;
+			interceptArchive(f, parentList, emptyArtifacts);
+		},
+		4000,
+	);
+	assert.equal(running.result.original, "in_progress");
+	assert.equal(running.result.current.status, "in_progress");
+	assert.deepEqual(running.result.jobs, []);
+	assert.equal(running.row.evidence.parent, "empty");
+	const prefix = readFileSync(running.path);
+	await recordInstallReadback(f);
+	const holder = readP3InstalledApply();
+	assert.equal(holder.facts.run, f.state.id);
+	assert.deepEqual(readFileSync(path), bytes);
+	assert.deepEqual(readFileSync(running.path), prefix);
+	delete globalThis.testP3Decision;
+	await assert.rejects(
+		f.provision(),
+		/PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/,
+	);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+const invalidHistory = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
+
+function preparing(jobs, upload = true) {
+	const parent = jobs.find((job) => job.name === "prepare");
+	const site = jobs.find((job) => job.name === "precheck_browser_site");
+	jobs.splice(0, jobs.length, site, parent);
+	ongoing(parent);
+	parent.steps.length = upload ? 3 : 2;
+	ongoing(parent.steps.at(-1));
+}
+
+function childrenAt(f, id) {
+	const path = f.prefix + "actions/runs/" + id;
+	const first = path + "/attempts/1";
+	return {
+		run: f.state.additional.get(path),
+		first: f.state.additional.get(first),
+		page: f.state.additional.get(first + "/jobs?per_page=100"),
+	};
+}
+
+function interceptArchive(f, match, reply) {
+	const original = f.state.artifacts;
+	f.state.artifacts = (args) => {
+		if (!match.test(args.at(-1))) return original(args);
+		return Buffer.from(JSON.stringify(reply()));
+	};
+}
+
+function preparingImages(f, count) {
+	const { run, first, page } = childrenAt(f, 71);
+	const status = count ? "in_progress" : "queued";
+	ongoing(first, status);
+	ongoing(run, status);
+	page.jobs.length = count;
+	page.total_count = count;
+	if (count === 1) ongoing(page.jobs[0]);
+	if (count === 12)
+		for (const job of page.jobs)
+			if (job.name.startsWith("build (")) ongoing(job);
+}
+
+const automaticList = /workflows\/62\/runs\?/;
+const parentList = /artifacts\?name=preview-parent-source-1&/;
+const receiptList = /artifacts\?name=mirror-receipt-1&/;
+const emptyArtifacts = () => ({ total_count: 0, artifacts: [] });
+
+function copyingImages(f, step) {
+	const { run, first, page } = childrenAt(f, 81);
+	ongoing(run);
+	ongoing(first);
+	const [job] = page.jobs;
+	ongoing(job);
+	if (step === "copy") ongoing(job.steps[0]);
+	if (step !== "uploaded")
+		ongoing(job.steps[1], step === "copy" ? "pending" : "in_progress");
+	interceptArchive(f, automaticList, () => [
+		{ total_count: 1, workflow_runs: [run] },
+	]);
+}
+
+test("installer history: original Prepare and Mirror prefixes advance to one independently selected Apply", async (t) => {
+	const f = await currentSource(t, { dispatched: true });
+	const expected = readP3InstalledApply().facts;
+	const originals = new Map();
+	// The original jobs page is complete at each observation. There is no
+	// attempt to recover, dispatch or poll a missing child.
+	for (const [stage, elapsed] of [
+		["queue", 1100],
+		["plan", 1500],
+		["build", 2200],
+		["scheduled", 3500],
+		["copy", 4100],
+		["upload", 4500],
+		["uploaded", 4900],
+		["writer", 7400],
+	]) {
+		await t.test(stage, async () => {
+			const count = { queue: 0, plan: 1, build: 12 }[stage];
+			const start = f.state.requests.length;
+			const { result, path, row } = await observeInstall(
+				f,
+				(jobs) => {
+					if (stage === "writer") return;
+					preparing(jobs);
+					if (count !== undefined) preparingImages(f, count);
+					else if (stage === "scheduled")
+						interceptArchive(f, automaticList, () => [
+							{ total_count: 0, workflow_runs: [] },
+						]);
+					else copyingImages(f, stage);
+				},
+				elapsed,
+			);
+			assert.equal(result.terminal, false);
+			assert.equal(result.prepare.origin, "dispatched");
+			assert.equal(result.prepare.id, 71);
+			const paths = f.state.requests
+				.slice(start)
+				.filter(({ program }) => program === "gh")
+				.map(({ args }) => args.at(-1));
+			assert.equal(paths.filter((path) => parentList.test(path)).length, 1);
+			assert.equal(
+				paths.filter((path) => automaticList.test(path)).length,
+				count === undefined ? 1 : 0,
+			);
+			const uploaded = ["uploaded", "writer"].includes(stage);
+			assert.equal(
+				paths.filter((path) => receiptList.test(path)).length,
+				uploaded ? 1 : 0,
+			);
+			if (count !== undefined) {
+				assert.equal(result.prepare.jobs.length, count);
+				assert.equal(row.evidence.plan, "unread");
+				assert.equal(row.evidence.automatic, "unread");
+			} else {
+				assert.equal(result.prepare.plan, "verified");
+				if (stage === "scheduled")
+					assert.equal(row.evidence.automatic, "empty");
+				else assert.equal(result.mirror.id, 81);
+			}
+			if (uploaded) assert.equal(result.mirror.images.length, 10);
+			else assert.equal(row.evidence.receipt, "unread");
+			assert.equal(!!result.writerReported, stage === "writer");
+			originals.set(path, readFileSync(path));
+			assert.deepEqual(readP3InstalledApply().facts, expected);
+		});
+	}
+	await recordInstallReadback(f, "deploy");
+	const holder = readP3InstalledApply();
+	assert.deepEqual(holder.facts, expected);
+	await holder.select("ordinary");
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+	for (const [path, bytes] of originals)
+		assert.deepEqual(readFileSync(path), bytes);
+});
+
+test("installer history: a completed second read preserves the earlier nonterminal prefix", async (t) => {
+	const f = await currentSource(t);
+	const route = f.prefix + "actions/runs/" + f.state.id;
+	const reads = [];
+	const { result, row } = await observeInstall(f, (jobs) => {
+		preparing(jobs);
+		f.state.onRead = (path) => {
+			if (!path.startsWith(route)) return;
+			reads.push(path);
+			if (path === route) {
+				f.facts.now = f.approval.previousApply.completedAt;
+				Object.assign(f.state.current, {
+					status: "completed",
+					conclusion: "success",
+				});
+			}
+		};
+	});
+	assert.deepEqual(reads, [
+		route + "/attempts/1",
+		route + "/attempts/1/jobs?per_page=100",
+		route,
+	]);
+	assert.equal(result.original, "in_progress");
+	assert.equal(result.current.status, "success");
+	assert.equal(result.terminal, false);
+	assert(row.evidence.firstAt < row.evidence.currentAt);
+	assert.equal(row.evidence.created, row.evidence.currentCreated);
+	assert(!Object.hasOwn(result, "writerReported"));
+	await recordInstallReadback(f);
+	const holder = readP3InstalledApply();
+	await holder.select("codex");
+	assert.equal(holder.facts.run, f.state.id);
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+});
+
+test("installer history: original reads distinguish absence, ambiguity, loss and conflict", async (t) => {
+	const lost = () => {
+		throw Error("synthetic reply lost");
+	};
+	const absent = { total_count: 0, workflow_runs: [] };
+	const parentJobs = (f) =>
+		f.prefix + "actions/runs/" + f.state.id + "/attempts/1/jobs?per_page=100";
+	for (const [label, change, field, expected] of [
+		[
+			"different current creation",
+			(f) => {
+				f.state.current.created_at = new Date(
+					Date.parse(f.state.first.created_at) + 1000,
+				).toISOString();
+			},
+		],
+		[
+			"different first creation",
+			(f) => {
+				f.state.first.created_at = new Date(
+					Date.parse(f.state.current.created_at) + 1000,
+				).toISOString();
+			},
+		],
+		[
+			"wrong current attempt",
+			(f) => {
+				f.state.current.run_attempt = 2;
+			},
+		],
+		[
+			"parent jobs missing",
+			(f) => {
+				f.state.onRead = (path) => {
+					if (path === parentJobs(f)) lost();
+				};
+			},
+		],
+		[
+			"parent already uploaded but absent",
+			(f) => interceptArchive(f, parentList, emptyArtifacts),
+			"parent",
+			"empty",
+		],
+		[
+			"parent not yet due but lookup lost",
+			(f, jobs) => {
+				preparing(jobs, false);
+				interceptArchive(f, parentList, lost);
+			},
+			"parent",
+			"unavailable",
+		],
+		[
+			"parent multiple",
+			(f) =>
+				interceptArchive(f, parentList, () => ({
+					total_count: 2,
+					artifacts: [{}, {}],
+				})),
+			"parent",
+			"multiple",
+		],
+		[
+			"parent incomplete listing",
+			(f) =>
+				interceptArchive(f, parentList, () => ({
+					total_count: 1,
+					artifacts: [],
+				})),
+			"parent",
+			"conflict",
+		],
+		[
+			"lost Prepare job page",
+			(f) => {
+				preparingImages(f, 0);
+				f.state.additional.delete(
+					f.prefix + "actions/runs/71/attempts/1/jobs?per_page=100",
+				);
+			},
+		],
+		[
+			"unrecognized Prepare job",
+			(f) => {
+				preparingImages(f, 1);
+				childrenAt(f, 71).page.jobs[0].name = "another plan";
+			},
+		],
+		[
+			"failed Prepare",
+			(f) => {
+				const { run, first } = childrenAt(f, 71);
+				run.conclusion = first.conclusion = "failure";
+			},
+		],
+		[
+			"Prepare state disagrees with the plan lookup",
+			(f) => {
+				childrenAt(f, 71).page.jobs[0].id += 100;
+			},
+			"plan",
+			"conflict",
+		],
+		[
+			"Prepare starts to build without a successful plan",
+			(f) => {
+				preparingImages(f, 12);
+				ongoing(childrenAt(f, 71).page.jobs[0]);
+			},
+		],
+		[
+			"plan source absent",
+			(f) =>
+				interceptArchive(
+					f,
+					/artifacts\?name=preview-source-1&/,
+					emptyArtifacts,
+				),
+			"plan",
+			"empty",
+		],
+		[
+			"plan lost",
+			(f) =>
+				interceptArchive(f, /artifacts\?name=preview-registry-target-1&/, lost),
+			"plan",
+			"unavailable",
+		],
+		[
+			"automatic list lost",
+			(f) => interceptArchive(f, automaticList, lost),
+			"automatic",
+			"unavailable",
+		],
+		[
+			"automatic list truncated",
+			(f) =>
+				interceptArchive(f, automaticList, () => [
+					{ ...absent, total_count: 1 },
+				]),
+			"automatic",
+			"conflict",
+		],
+		[
+			"automatic ambiguous",
+			(f) => {
+				const { run } = childrenAt(f, 81);
+				interceptArchive(f, automaticList, () => [
+					{ total_count: 2, workflow_runs: [run, { ...run, id: 82 }] },
+				]);
+			},
+			"automatic",
+			"multiple",
+		],
+		[
+			"automatic origin mismatch",
+			(f) => {
+				childrenAt(f, 81).page.jobs[0].name = "mirror preview 71 attempt 2";
+			},
+			"automatic",
+			"conflict",
+		],
+		[
+			"automatic has no job binding",
+			(f) => {
+				Object.assign(childrenAt(f, 81).page, { jobs: [], total_count: 0 });
+			},
+			"automatic",
+			"conflict",
+		],
+		[
+			"lost steps during copy",
+			(f) => {
+				copyingImages(f, "copy");
+				delete childrenAt(f, 81).page.jobs[0].steps;
+			},
+			"receipt",
+			"unread",
+		],
+		[
+			"copy failed before successful upload",
+			(f) => {
+				childrenAt(f, 81).page.jobs[0].steps[0].conclusion = "failure";
+			},
+		],
+		[
+			"upload successful but receipt absent",
+			(f) => interceptArchive(f, receiptList, emptyArtifacts),
+			"receipt",
+			"empty",
+		],
+		[
+			"upload successful but receipt read lost",
+			(f) => {
+				copyingImages(f, "uploaded");
+				interceptArchive(f, receiptList, lost);
+			},
+			"receipt",
+			"unavailable",
+		],
+		[
+			"valid receipt without a complete listing",
+			(f) => {
+				const read = f.state.artifacts;
+				f.state.artifacts = (args) => {
+					const answer = read(args);
+					if (!receiptList.test(args.at(-1))) return answer;
+					const { artifacts } = JSON.parse(answer);
+					return Buffer.from(JSON.stringify({ artifacts }));
+				};
+			},
+			"receipt",
+			"unavailable",
+		],
+		[
+			"duplicate upload",
+			(f) => {
+				const { steps } = childrenAt(f, 81).page.jobs[0];
+				steps.push({ ...steps[1] });
+			},
+			"receipt",
+			"unread",
+		],
+		[
+			"upload before copy",
+			(f) => {
+				childrenAt(f, 81).page.jobs[0].steps.reverse();
+			},
+		],
+		["Apply seen but log lost", (f) => f.state.logs.clear()],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t);
+			const { row, path } = await observeInstall(f, (jobs) => {
+				if (!label.startsWith("Apply")) preparing(jobs);
+				change(f, jobs);
+			});
+			if (field) assert.equal(row.evidence[field], expected);
+			if (label === "different current creation")
+				assert.notEqual(row.evidence.created, row.evidence.currentCreated);
+			if (label === "parent jobs missing") assert.equal(row.jobs, "unknown");
+			if (label === "lost Prepare job page")
+				assert.equal(row.prepare.jobs, "unknown");
+			if (label === "unrecognized Prepare job") {
+				assert.deepEqual(row.prepare.jobs, []);
+				assert.equal(row.evidence.prepare.jobs, 1);
+			}
+			const bytes = readFileSync(path);
+			await recordInstallReadback(f);
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.deepEqual(readFileSync(path), bytes);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.io.reads, []);
+			assert.deepEqual(f.journal(), []);
+		});
+});
+
+test("installer history: a proven partial job can cross midnight, never a contradiction or a changed owner", async (t) => {
+	const f = await currentSource(t, { delay: 45000 });
+	const { row, path } = await observeInstall(f, (jobs) => {
+		preparing(jobs, false);
+		interceptArchive(f, parentList, emptyArtifacts);
+	});
+	assert.equal(row.evidence.parent, "empty");
+	assert.equal(row.evidence.plan, "unread");
+	const later = await recordInstallReadback(f);
+	const original = readFileSync(later);
+	const completed = JSON.parse(original);
+	assert(new Date(row.at).getUTCDate() !== new Date(completed.at).getUTCDate());
+	const apply = readP3InstalledApply().facts;
+	assert.equal(apply.run, f.state.id);
+	for (const [label, change] of [
+		[
+			"old ambiguous in-flight bytes",
+			(v) => {
+				delete v.evidence;
+			},
+		],
+		[
+			"both earlier creation times shifted",
+			(v) => {
+				v.evidence.created = v.evidence.currentCreated = new Date(
+					v.at,
+				).toISOString();
+			},
+		],
+		[
+			"unowned observation",
+			(v) => {
+				v.evidence.assigned = false;
+			},
+		],
+		[
+			"before creation",
+			(v) => {
+				v.evidence.firstAt = Date.parse(v.evidence.created) - 1;
+			},
+		],
+		[
+			"after final update",
+			(v) => {
+				v.at = v.evidence.currentAt = apply.completedAt + 1;
+			},
+		],
+		[
+			"active observation saved after completion",
+			(v) => {
+				v.at = apply.completedAt + 1;
+			},
+		],
+		[
+			"reversed sample times",
+			(v) => {
+				v.evidence.firstAt++;
+			},
+		],
+		[
+			"state reversal",
+			(v) => {
+				v.current.status = "queued";
+			},
+		],
+		[
+			"cancelled",
+			(v) => {
+				v.original = v.current.status = "cancelled";
+			},
+		],
+		[
+			"earlier cancellation request",
+			(v) => {
+				v.cancellation = "unknown";
+			},
+		],
+		[
+			"wrong job",
+			(v) => {
+				v.jobs[0].job++;
+			},
+		],
+		[
+			"wrong step",
+			(v) => {
+				v.jobs[1].steps[0].number++;
+			},
+		],
+		[
+			"earlier step failed",
+			(v) => {
+				v.jobs[1].steps[0].status = "failure";
+			},
+		],
+		[
+			"unread parent",
+			(v) => {
+				v.evidence.parent = "unread";
+			},
+		],
+		[
+			"premature reported write",
+			(v) => {
+				v.writerReported = completed.writerReported;
+			},
+		],
+		[
+			"extra proof",
+			(v) => {
+				v.evidence.approved = true;
+			},
+		],
+	])
+		await t.test(label, () => {
+			const altered = structuredClone(row);
+			change(altered);
+			writeFileSync(path, JSON.stringify(altered));
+			assert.throws(readP3InstalledApply, invalidHistory);
+		});
+	writeFileSync(path, JSON.stringify(row));
+	assert.deepEqual(readP3InstalledApply().facts, apply);
+	// Legacy double-success records remain useful only on their established
+	// terminal path. Neither these nor newly written rows grant permission.
+	const saved = join(f.sources.home, "saved-before-legacy");
+	fs.renameSync(path, saved);
+	delete completed.evidence;
+	writeFileSync(later, JSON.stringify(completed));
+	assert.deepEqual(readP3InstalledApply().facts, apply);
+	writeFileSync(later, original);
+	fs.renameSync(saved, path);
+	assert.deepEqual(f.io.reads, []);
+});
+
+test("installer history: an earlier result cannot regress, disappear or be reordered on reentry", async (t) => {
+	const f = await currentSource(t);
+	const first = await observeInstall(f, (jobs) => {
+		preparing(jobs);
+		copyingImages(f, "upload");
+	});
+	const second = await observeInstall(
+		f,
+		(jobs) => {
+			preparing(jobs);
+			copyingImages(f, "uploaded");
+		},
+		4000,
+	);
+	const installed = readP3InstalledApply().facts;
+	for (const [label, change] of [
+		["job removed", (v) => v.jobs.shift()],
+		["step lost", (v) => v.jobs[1].steps.pop()],
+		[
+			"Prepare job changed",
+			(v) => {
+				v.prepare.jobs[0].job += 200;
+			},
+		],
+		[
+			"Prepare changed",
+			(v) => {
+				v.prepare.id++;
+			},
+		],
+		[
+			"different parent original",
+			(v) => {
+				v.prepare.artifactId++;
+			},
+		],
+		[
+			"different plan",
+			(v) => {
+				v.evidence.plan = "f".repeat(64);
+			},
+		],
+		[
+			"different Mirror job",
+			(v) => {
+				v.mirror.job++;
+			},
+		],
+		[
+			"copy step reversed",
+			(v) => {
+				v.evidence.mirror.steps[0].status = "in_progress";
+			},
+		],
+		[
+			"upload instead returns to copy",
+			(v) => {
+				v.mirror.images = "unknown";
+				v.evidence.receipt = "unread";
+				v.evidence.mirror.steps[0].status = "in_progress";
+				v.evidence.mirror.steps[1].status = "pending";
+			},
+		],
+		[
+			"automatic list returned empty",
+			(v) => {
+				v.mirror = "unknown";
+				delete v.evidence.mirror;
+				v.evidence.automatic = "empty";
+				v.evidence.receipt = "unread";
+			},
+		],
+		[
+			"ambiguous same millisecond",
+			(v) => {
+				v.at = v.evidence.firstAt = v.evidence.currentAt = first.row.at;
+			},
+		],
+	])
+		await t.test(label, () => {
+			const value = structuredClone(second.row);
+			change(value);
+			writeFileSync(second.path, JSON.stringify(value));
+			assert.throws(readP3InstalledApply, invalidHistory);
+		});
+	writeFileSync(second.path, JSON.stringify(second.row));
+	const early = join(f.sources.home, "prior");
+	fs.renameSync(first.path, early);
+	const current = readP3InstalledApply();
+	assert.deepEqual(current.facts, installed);
+	fs.renameSync(early, first.path);
+	assert.throws(current.checkAssignment, invalidHistory);
+	assert.deepEqual(readP3InstalledApply().facts, installed);
+});
+
+test("installer history: a withdrawn holder may report the original result but cannot reuse it", async (t) => {
+	const f = await currentSource(t);
+	const holder = readP3InstalledApply();
+	f.revoke();
+	const path = await recordInstallReadback(f);
+	const value = JSON.parse(readFileSync(path));
+	assert.equal(value.evidence.assigned, false);
+	assert.throws(holder.checkAssignment, invalidHistory);
+	assert.throws(readP3InstalledApply, invalidHistory);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer history: the live selector must confirm the child originals before private use", async (t) => {
+	const f = await currentSource(t);
+	const path = await recordInstallReadback(f);
+	const row = JSON.parse(readFileSync(path));
+	for (const [label, change] of [
+		[
+			"Prepare job number",
+			(v) => {
+				v.prepare.jobs[0].job += 200;
+			},
+		],
+		[
+			"parent ZIP",
+			(v) => {
+				v.prepare.digest = "sha256:" + "c".repeat(64);
+			},
+		],
+		[
+			"plan members",
+			(v) => {
+				v.evidence.plan = "a".repeat(64);
+			},
+		],
+		[
+			"automatic run",
+			(v) => {
+				v.mirror.id++;
+			},
+		],
+		[
+			"receipt ZIP",
+			(v) => {
+				v.evidence.receipt.id++;
+			},
+		],
+		[
+			"Mirror job",
+			(v) => {
+				v.mirror.job++;
+			},
+		],
+		[
+			"Mirror item status",
+			(v) => {
+				const image = v.mirror.images[0];
+				image.status = image.status === "present" ? "copied" : "present";
+			},
+		],
+	])
+		await t.test(label, async () => {
+			const value = structuredClone(row);
+			change(value);
+			writeFileSync(path, JSON.stringify(value));
+			const holder = readP3InstalledApply();
+			await assert.rejects(holder.select("ordinary"), invalidHistory);
+			assert.deepEqual(f.io.reads, []);
+		});
+	writeFileSync(path, JSON.stringify(row));
+	await t.test("Prepare jobs differ on the second selector read", async () => {
+		const read = f.state.artifacts;
+		let pages = 0;
+		try {
+			f.state.artifacts = (args) => {
+				const answer = read(args);
+				if (
+					!args
+						.at(-1)
+						.endsWith("actions/runs/71/attempts/1/jobs?per_page=100") ||
+					++pages !== 1
+				)
+					return answer;
+				const copy = JSON.parse(answer);
+				copy[0].jobs[0].id += 200;
+				return Buffer.from(JSON.stringify(copy));
+			};
+			await assert.rejects(
+				readP3InstalledApply().select("ordinary"),
+				invalidHistory,
+			);
+			assert.equal(pages, 2);
+			assert.deepEqual(f.io.reads, []);
+		} finally {
+			f.state.artifacts = read;
+		}
+	});
+	await t.test("same run, different Apply in the final selector", async () => {
+		const [page] = f.selected.x.replies.get(
+			"actions/runs/" + f.state.id + "/attempts/1/jobs?per_page=100",
+		);
+		const apply = page.jobs.find((job) => job.name === "write / apply");
+		const id = apply.id;
+		try {
+			apply.id++;
+			await assert.rejects(
+				readP3InstalledApply().select("ordinary"),
+				invalidHistory,
+			);
+			assert.deepEqual(f.io.reads, []);
+		} finally {
+			apply.id = id;
+		}
+	});
+	await readP3InstalledApply().select("ordinary");
+	assert.deepEqual(f.io.puts, []);
+});
+
 async function recordInstallReadback(f, target = f.state.id) {
 	const existing = new Set(fs.readdirSync(f.dir));
 	const result = await f.reconcile(target);
@@ -5270,11 +6191,19 @@ test("installer readbacks: a later success cannot erase an unknown observation",
 });
 
 test("installer readbacks: the second independent lookup admits additions, never a lost or replaced original", async (t) => {
-	isolateCurrent(t);
-	for (const change of ["append", "delete", "replace"]) {
+	for (const change of [
+		"append",
+		"delete",
+		"replace",
+		"advance",
+		"alter progress",
+	]) {
 		await t.test(change, async (t) => {
 			const f = await currentSource(t);
-			const first = await recordInstallReadback(f);
+			const progress = ["advance", "alter progress"].includes(change);
+			const first = progress
+				? (await observeInstall(f, preparing)).path
+				: await recordInstallReadback(f);
 			f.facts.now++;
 			const next = await recordInstallReadback(f, "deploy");
 			const pending = join(f.sources.home, "later-observation");
@@ -5284,9 +6213,13 @@ test("installer readbacks: the second independent lookup admits additions, never
 				if (!command.startsWith("get secret p3-input-source ") || moved) return;
 				moved = true;
 				if (change === "delete") fs.unlinkSync(first);
-				else fs.renameSync(pending, change === "replace" ? first : next);
+				else
+					fs.renameSync(
+						pending,
+						change === "replace" || change === "alter progress" ? first : next,
+					);
 			};
-			if (change === "append") {
+			if (change === "append" || change === "advance") {
 				assert.equal((await f.provision()).version, f.next.version);
 				assert.equal(f.io.puts.length, 1);
 				assert.equal(f.journal().length, 2);
@@ -5304,7 +6237,6 @@ test("installer readbacks: the second independent lookup admits additions, never
 });
 
 test("installer readbacks: later reconciliation never supplies a missing configuration reply", async (t) => {
-	isolateCurrent(t);
 	for (const phase of ["confirmed", "lost", "interrupt"]) {
 		await t.test(phase, async (t) => {
 			const f = await currentSource(t);

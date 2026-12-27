@@ -115,7 +115,7 @@ export function localSources() {
 				["api", "--hostname", "github.com", "--method", "GET", path],
 				env,
 			),
-		async p3Reuse(head, previous, stage) {
+		async p3Reuse(head, previous, stage, proof) {
 			const { existingP3Release } = await import(
 				"../../deploy/ack/preview-release.ts"
 			);
@@ -123,8 +123,23 @@ export function localSources() {
 				"../../deploy/release/release-candidate.mjs"
 			);
 			const reader = await artifacts();
+			// Only the installer compares prior observations with this independent
+			// selection. Tap the actual reads; never serve a reply from this map.
 			const actions = {
-				api: reader.json,
+				api(path, ...args) {
+					const result = reader.json(path, ...args);
+					if (
+						proof &&
+						/^actions\/runs\/\d+(?:\/attempts\/\d+(?:\/jobs\?per_page=100)?)?$/.test(
+							path,
+						)
+					) {
+						const answers = proof.get(path) ?? [];
+						answers.push(result);
+						proof.set(path, answers);
+					}
+					return result;
+				},
 				read(artifact, file) {
 					const verified = reader.readVerified(
 						artifact.workflow_run.id,
@@ -136,13 +151,51 @@ export function localSources() {
 							verified.id === artifact.id &&
 							verified.digest === artifact.digest,
 					);
+					if (proof) {
+						const { id, digest } = verified;
+						const value = JSON.parse(verified.text);
+						if (file === "preview-parent-source.json")
+							proof.set("parent", {
+								id,
+								digest,
+								origin: value.prepareOrigin,
+								previousRun: value.previousRun,
+							});
+						if (file === "mirror-receipt.json")
+							proof.set("mirror", {
+								id,
+								digest,
+								images: value.images.map(({ name, status }) => ({
+									name,
+									status,
+								})),
+							});
+						// The earlier reuse lookup also reads a source hint. Keep
+						// only the complete plan selected after that lookup.
+						if (file === "preview-source.json")
+							proof.set("plan", { originals: [], images: [] });
+						if (
+							[
+								"preview-source.json",
+								"preview-registry-target.json",
+								"preview-image.json",
+							].includes(file)
+						) {
+							const plan = proof.get("plan");
+							plan.originals.push([artifact.name, id, digest]);
+							if (file === "preview-image.json")
+								plan.images.push({ name: value.name, status: value.status });
+						}
+					}
 					return verified.text;
 				},
 			};
-			const { release } = await existingP3Release(actions, head, {
+			const selection = await existingP3Release(actions, head, {
 				previous,
 				stage,
 			});
+			const { release } = selection;
+			proof?.set("selection", selection);
 			requireDaily(release.source.sha, release.source.repository, {
 				api: reader.json,
 				reader,
@@ -676,10 +729,16 @@ if (
 	}
 }
 
+export function planFingerprint(originals) {
+	return createHash("sha256").update(JSON.stringify(originals)).digest("hex");
+}
+
 // Keep archive contents inside the reader. Bind even a digest-verified member
 // to the original producing run and executor before using any of its fields.
-export function p3Artifact(reader, run, name, member) {
-	const artifact = reader.readVerified(run.id, name, member);
+export function p3Artifact(reader, run, name, member, listed) {
+	const artifact = listed
+		? reader.readVerified(run.id, name, member, { listed })
+		: reader.readVerified(run.id, name, member);
 	if (!artifact) return;
 	assert(
 		Number.isSafeInteger(artifact.id) &&
@@ -698,6 +757,7 @@ export function p3Artifact(reader, run, name, member) {
 export function p3Selection(
 	reader,
 	{ id, intent, source, browserDeclarationSha256 },
+	listed,
 ) {
 	assert(intent.step === "deploy" && !intent.stage);
 	const artifact = p3Artifact(
@@ -705,6 +765,7 @@ export function p3Selection(
 		{ id, head_sha: intent.head },
 		"preview-parent-source-1",
 		"preview-parent-source.json",
+		listed,
 	);
 	if (!artifact) return;
 	const { value: parent } = artifact;

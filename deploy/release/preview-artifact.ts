@@ -17,8 +17,11 @@ export function previewArtifactReader(env: NodeJS.ProcessEnv, token: string | un
 	const jobLog = (id: number) => api(`actions/jobs/${id}/logs`, ["--allow-escape-sequences"]).toString();
 
 	// Only an empty run-scoped listing means the producer may still be uploading.
-	function readVerified(runId: number, name: string, member: string, { allowExpired = false } = {}) {
+	function readVerified(runId: number, name: string, member: string,
+		{ allowExpired = false, listed }: { allowExpired?: boolean; listed?: (count: number) => void } = {}) {
 		const { artifacts, total_count } = json(`actions/runs/${runId}/artifacts?name=${name}&per_page=2`);
+		// Record cardinality at this read, without re-listing after an error.
+		if (Array.isArray(artifacts) && (total_count === artifacts.length || artifacts.length > 1)) listed?.(artifacts.length);
 		assert(Array.isArray(artifacts) && (total_count === undefined || total_count === artifacts.length), "PREVIEW_ARTIFACT_INVALID");
 		if (artifacts.length === 0) return;
 		const [artifact] = artifacts;
