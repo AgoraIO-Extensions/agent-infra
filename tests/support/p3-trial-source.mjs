@@ -121,11 +121,20 @@ export function trialSource(fault) {
 			descriptor.initialTrialSha256 = hash(JSON.stringify(record));
 			value.files[path] = encoded(descriptor);
 			for (const role of ["api", "worker"]) {
+				if (fault === role + "-sdk" || fault === "declared-sdk") continue;
 				const file = ".secrets/p3/config/" + role + "/configuration.mjs";
 				const text = Buffer.from(value.files[file], "base64").toString();
 				value.files[file] = encode(
 					text.replaceAll('"transport":"paseo-sdk-pod",', ""),
 				);
+			}
+			if (fault === "preflight-sdk" || fault === "configuration-change") {
+				const file = "environments/p3/template-preflight.json";
+				const settings = JSON.parse(Buffer.from(value.files[file], "base64"));
+				if (fault === "preflight-sdk")
+					settings.templates.pi.transport = "paseo-sdk-pod";
+				else settings.templates.pi.configurationRevision = "changed";
+				value.files[file] = encoded(settings);
 			}
 		},
 		publish(value, binding, executorSha) {

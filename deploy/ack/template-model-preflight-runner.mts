@@ -437,6 +437,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		return rejectEvidence(kind);
 	}
 	let intentSha256: string | undefined;
+	let trialExpiresAt: number | undefined;
  async function post(path: string, body: unknown, signal?: AbortSignal, sendBefore?: number) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
 		if (sendBefore !== undefined && Date.now() >= sendBefore) fail();
@@ -451,7 +452,10 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			if (!privateKeyField) {
 				if (initial && measurement && intentSha256)
 					return measurement.submitInitialTurn(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig,
-						businessRequest, { job: c, window: initial, claims, send: transport => send(path, transport, signal) });
+						businessRequest, { job: c, window: initial, claims, send: (transport, expiresAt) => {
+							trialExpiresAt = expiresAt;
+							return send(path, transport, signal);
+						} });
 				throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 			}
 		}
@@ -638,15 +642,16 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
 				fact.model.reasoningLevel === c.reasoningLevel;
 		}
+		const replayFirst = install?.reviewed && c.transport === undefined;
 		const renew = createTemplateExecutionRenewal({
 			request: unsigned, hostSessionRef: accepted.hostSessionRef,
 			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims.expiresAt,
+			trialExpiresAt: replayFirst ? trialExpiresAt : undefined,
 			signing: {
 				...signing,
 				now: () => Date.now(),
 			}, signal: controller.signal, waitForHostGrant, post,
 		});
-		const replayFirst = install?.reviewed && c.transport === undefined;
 		setStage("actual-runtime-events");
 		while (!completed) {
 			if (protection && !overWindow && !completedAt && Date.now() >= successDeadline) {

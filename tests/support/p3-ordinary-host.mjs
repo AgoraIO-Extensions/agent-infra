@@ -453,6 +453,12 @@ export async function ordinaryHost(job, pod, trace, fault, advanceClock, poll) {
 					return backlog;
 				}
 				if (reads <= 2) {
+					if (reads === 2 && ["trial-ended", "short-trial"].includes(poll)) {
+						// The original operation was accepted before the trial cutoff.
+						// Its result can be read without renewing the execution.
+						hold.resolve();
+						await settled(ref, executionId);
+					}
 					if (reads === 2 && fault === "renew-denied") {
 						hold.resolve();
 						assert.equal(await settled(ref, executionId), "completed");

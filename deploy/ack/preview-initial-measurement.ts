@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4, RuntimeSubmitTurnTransportV4 } from "../../packages/contracts/src/runtime/index.ts";
 import type { P3Scope } from "./preview-p3-scope.ts";
+import { initialTrialReference } from "./preview-initial-evidence.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { preflightDiagnosticMaxLength, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -58,7 +59,7 @@ type InitialSubmission = {
 		validationContext: { clusterUid: string; namespaceUid: string; installationId: string } };
 	window: { check(): void; reviewed?: P3Scope; named?: true };
 	claims: { grantId: string; requestDigest: string; issuedAt: number; expiresAt: number };
-	send(body: RuntimeSubmitTurnTransportV4): Promise<unknown>;
+	send(body: RuntimeSubmitTurnTransportV4, trialExpiresAt: number): Promise<unknown>;
 };
 
 type TrialMaterial = ReturnType<typeof import("./preview-deploy-materials.ts").readInitialTrialMaterial>;
@@ -70,7 +71,6 @@ const unavailable = "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE";
 async function trialReader(reviewed?: P3Scope) {
 	const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
 	if (!reviewed) return (directory: string) => readInitialTrialMaterial(directory);
-	const { initialTrialReference } = await import("./preview-initial-evidence.ts");
 	return (directory: string) => readInitialTrialMaterial(directory, initialTrialReference(reviewed, directory));
 }
 
@@ -99,7 +99,11 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 	selection: Pick<InitialTrialJob, "modelOptionId" | "reasoningLevel">, reviewed?: P3Scope) {
 	const { templateId, modelId, runtimeConfigVersion } = job;
 	const { modelOptionId, reasoningLevel } = selection;
-	if (material.nativeOnly) assert(reviewed?.action === "model" && job.transport === undefined);
+	// Apply has no measurement Job. Only the checked role declarations
+	// can establish its transport. Later consumers check the actual Job.
+	if (material.nativeOnly) assert(reviewed?.action === "apply"
+		? initialTrialReference(reviewed, directory)
+		: reviewed?.action === "model" && job.transport === undefined);
 	const matches = reviewed ? material.scope?.filter(item => item.issued?.templateId === templateId) : [material];
 	assert(matches?.length === 1);
 	const { issued, receiver } = matches[0]!;
@@ -195,7 +199,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 				window.check();
 				const now = Date.now();
 				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
-				response = send({ businessRequest: request, privateKeyField });
+				response = send({ businessRequest: request, privateKeyField }, expiresAt);
 			});
 		} finally { open = false; }
 		assert(response);

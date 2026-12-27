@@ -313,13 +313,31 @@ function checkTrialSource(target: Profile, configurationVersion: string | undefi
 	const raw = bytes(encoded);
 	const { spec, clusterUid } = target;
 	assert(spec.initialTrialSha256 && spec.namespaceUid && configurationVersion, invalid);
-	const { issued } = trialScope(raw, spec.initialTrialSha256)[0]!;
+	const scope = trialScope(raw, spec.initialTrialSha256);
+	const { issued } = scope[0]!;
 	assert(issued.configurationVersion === configurationVersion && issued.materialVersion === spec.version &&
 		issued.namespaceUid === spec.namespaceUid && issued.clusterUid === clusterUid &&
 		issued.installationId === spec.installationId, invalid);
 	const relay = staged.find(([path]) => path === trialReference);
 	assert(relay && createHash("sha256").update(trialKey(relay[1])).digest("hex") === issued.keySha256, invalid);
-	return raw;
+	return { raw, scope, sha256: spec.initialTrialSha256 };
+}
+
+// One projection, before the dispatch parser is installed. Only compare
+// the already checked issuer response; no credential or receiver escapes.
+const projectedTrials = new WeakMap<object, Pick<ReturnType<typeof checkTrialSource>, "scope" | "sha256">>();
+export function checkProjectedTrial(window: object, sha256: string, settings: any) {
+	const projected = projectedTrials.get(window);
+	const unavailable = "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE";
+	assert(projected?.sha256 === sha256 && settings?.schemaVersion === 1, unavailable);
+	const now = Date.now();
+	for (const { issued } of projected.scope) {
+		const expected = settings.templates?.[issued.templateId];
+		assert(expected && expected.transport === undefined && expected.modelId === issued.modelId &&
+			expected.modelOptionId === issued.modelOptionId && expected.reasoningLevel === issued.reasoningLevel &&
+			expected.runtimeConfigVersion === issued.runtimeConfigVersion &&
+			issued.validFrom <= now && now < issued.expiresAt, unavailable);
+	}
 }
 
 export function readInitialTrialMaterial(directory: string, expected?: string): TrialMaterial {
@@ -354,7 +372,7 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 			(target.spec.initialTrialSha256 ? initialRegistry && typeof initialTrial === "string" : initialTrial === undefined), invalid);
 		const staged = validateFiles(target, json(bytes(secret.data["material.json"])));
 		let comparison: ReturnType<typeof initialRegistryComparison> | undefined;
-		let trial: Buffer | undefined;
+		let trial: ReturnType<typeof checkTrialSource> | undefined;
 		if (original) {
 			assert(target.node, invalid);
 			const { path, name } = target.node;
@@ -407,7 +425,10 @@ export async function projectPreviewDeployMaterials(slot: PreviewInstallationSlo
 		}
 		// A private comparison, not an extra deployable item. It cannot be
 		// supplied via a Job, a runtime mount or a public configuration file.
-		if (trial) writeFileSync(join(target.materials, trialComparison), trial, { flag: "wx", mode: 0o600 });
+		if (trial && original) {
+			writeFileSync(join(target.materials, trialComparison), trial.raw, { flag: "wx", mode: 0o600 });
+			projectedTrials.set(original, { scope: trial.scope, sha256: trial.sha256 });
+		}
 		// The two business GETs use the same staged bytes, with no file
 		// reread or additional call to the control-source freshness guard.
 		if (comparison) return Object.freeze(Object.assign(assertCurrent, { initialRegistry: comparison }));

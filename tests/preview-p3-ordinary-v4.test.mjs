@@ -7,7 +7,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
 import { projectPreviewDeployMaterials } from "../deploy/ack/preview-deploy-materials.ts";
-import { initialPreflightWindow } from "../deploy/ack/preview-initial-evidence.ts";
+import {
+	initialPreflightWindow,
+	verifyInitialTrialTransport,
+} from "../deploy/ack/preview-initial-evidence.ts";
 import { initialTrialBatch } from "../deploy/ack/preview-initial-measurement.ts";
 import { p3Application } from "../deploy/ack/preview-p3-sequence.ts";
 import { isolate, trialScope } from "./support/p3-initial-results.mjs";
@@ -225,7 +228,7 @@ async function run(
 	sdk,
 	fault,
 	id = "codex",
-	{ supply, delayed, poll } = {},
+	{ supply, delayed, poll, apply } = {},
 ) {
 	const completedReply = delayed && id;
 	const root = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), "ordinary-"));
@@ -278,6 +281,16 @@ async function run(
 	const counts = { get: 0, prepare: 0, read: 0, current: 0, syncRead: 0 };
 	scene.trial = supply ? "projection" : fault;
 	if (!supply) scene.issues = trialScope();
+	if (poll) {
+		const current = scene.issues.find((row) => row.templateId === id);
+		current.expiresAt =
+			state.now +
+			(poll === "trial-ended"
+				? 17_000
+				: poll === "short-trial"
+					? 46_999
+					: 47_000);
+	}
 	if (fault === "missing-in-batch") scene.issues.shift();
 	if (fault === "duplicate-in-batch") scene.issues.push({ ...scene.issues[0] });
 	if (fault === "wrong-in-batch") scene.issues[0].reasoningLevel = "other";
@@ -305,6 +318,58 @@ async function run(
 		return;
 	}
 	if (supply) assert.equal(counts.get, 2);
+	if (apply) {
+		const { slot, env } = state.materials;
+		const directory = join(slot.laneRoot, ".secrets/p3");
+		const release = read(env.AGENT_INFRA_RELEASE_FILE);
+		let installs = 0;
+		watchTrial(t, counts);
+		const compare = async () => {
+			await verifyInitialTrialTransport(
+				state.window,
+				directory,
+				release,
+				p3AppSource,
+				() => {
+					installs++;
+					if (fault === "install-expired") Date.now = () => state.now + 30_000;
+				},
+			);
+		};
+		if (fault === "native") await compare();
+		else
+			await assert.rejects(compare(), {
+				message: [
+					"api-sdk",
+					"worker-sdk",
+					"declared-sdk",
+					"configuration-change",
+				].includes(fault)
+					? "PREVIEW_PREFLIGHT_TEMPLATE_BINDING_INVALID"
+					: "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE",
+			});
+		assert.equal(
+			installs,
+			Number(
+				[
+					"native",
+					"api-sdk",
+					"configuration-change",
+					"install-expired",
+				].includes(fault),
+			),
+		);
+		assert.deepEqual(counts, {
+			get: 2,
+			prepare: 0,
+			read: 0,
+			current: 0,
+			syncRead: 0,
+		});
+		assert.deepEqual(state.requests, []);
+		assert.deepEqual(trace(), []);
+		return;
+	}
 	try {
 		await state.apply(async (input) => {
 			const check =
@@ -425,7 +490,12 @@ async function run(
 				steps(own, "renew-boundary").length,
 				Number(fault === "renew-expired"),
 			);
-			assert.deepEqual(renewals, fault === "renew-expired" ? [] : [2]);
+			const limited = ["trial-ended", "short-trial"].includes(poll);
+			assert.deepEqual(
+				renewals,
+				limited || fault === "renew-expired" ? [] : [2],
+			);
+			if (limited) assert(pages.length >= 3);
 			assert.deepEqual(
 				pages.slice(0, 2).map((row) => row.count),
 				poll === "progress" ? [1, 1] : poll === "alternating" ? [0, 1] : [0, 0],
@@ -823,6 +893,21 @@ for (const [fault, id] of [
 ])
 	test("ordinary V4 trial scope: " + fault, (t) => run(t, false, fault, id));
 
+for (const fault of [
+	"native",
+	"expired-scope",
+	"wrong-selection",
+	"preflight-sdk",
+	"api-sdk",
+	"worker-sdk",
+	"declared-sdk",
+	"configuration-change",
+	"install-expired",
+])
+	test("ordinary V4 sealed Apply declarations: " + fault, (t) =>
+		run(t, false, fault, "codex", { supply: trialSource(fault), apply: true }),
+	);
+
 test("ordinary V4 original signed Turn via three Native drivers", (t) =>
 	run(t, false));
 test("ordinary V4 confirms a completed Native reply after renewal becomes due", (t) =>
@@ -837,6 +922,8 @@ for (const poll of [
 	"progress",
 	"empty",
 	"alternating",
+	"trial-ended",
+	"short-trial",
 ]) {
 	test("ordinary V4 running reply: " + poll, (t) =>
 		run(t, false, undefined, "claude", { poll }),
