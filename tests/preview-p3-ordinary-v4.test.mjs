@@ -710,7 +710,11 @@ test("ordinary V4 independent trial receiver", async (t) => {
 	const file = new URL("./support/p3-trial-admission.mjs", import.meta.url);
 	const check = (id, mode) =>
 		t.test(id + " " + mode, async () => {
-			const child = fork(file, [id, mode], { execArgv: [], timeout: 15000 });
+			const child = fork(file, [id, mode], {
+				env: { TMPDIR: tmpdir() },
+				execArgv: [],
+				timeout: 15000,
+			});
 			assert.deepEqual(await once(child, "close"), [0, null]);
 		});
 	for (const id of ids) await check(id, "accepted");
@@ -720,6 +724,10 @@ test("ordinary V4 independent trial receiver", async (t) => {
 		"another signer",
 		"SDK",
 		"duplicate source",
+		"not connected",
+		"another journal",
+		"late connection",
+		"duplicate connection",
 		"revoked",
 		"expiry",
 		"expired grant",
@@ -727,6 +735,10 @@ test("ordinary V4 independent trial receiver", async (t) => {
 		"expired window",
 		"grant expired during admission",
 		"async receiver",
+		"deferred delivery",
+		"rejection before delivery",
+		"rejection after delivery",
+		"rejection after lost response",
 		"late registration",
 		"late",
 		"disconnected",

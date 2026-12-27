@@ -114,7 +114,8 @@ export function templateEventReader(
 	};
 }
 
-export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
+export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun,
+	admitTrial?: import("./preview-initial-measurement.ts").InitialTrialAdmission) {
 	const setStage = (value: string) => {
 		stage = value;
 		protection?.setStage?.(value);
@@ -130,6 +131,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const initial = named && c.initialMeasurement ?
 		(await import("./template-model-egress.ts")).namedPreflightWindow(c, c.initialRelay, process.env) : install;
 	const intentOnly = Boolean(initial || named);
+	if (admitTrial !== undefined && (!install?.reviewed || c.transport !== undefined || protection))
+		throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 	if ((initial === undefined) !== (c.initialRelay === undefined) ||
 		(initial === undefined) !== (c.initialMeasurement === undefined) ||
 		(intentOnly && (c.relayKeyFile !== undefined || c.protectedValidationId !== undefined)) ||
@@ -442,10 +445,17 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		if (path === "/internal/runtime/v4/turns") {
 			if (initial) {
 				initial.check();
-				if (!intentSha256) fail();
+				if (!intentSha256) return fail();
 				const { checkInitialModelEgress, checkNamedIntent } = await import("./template-model-egress.ts");
-				if (install) checkInitialModelEgress(c, intentSha256, modelConfig, install.deadline, runKubectl, install.reviewed);
-				else checkNamedIntent(c, intentSha256, pod, modelConfig);
+				if (install) {
+					checkInitialModelEgress(c, intentSha256, modelConfig, install.deadline, runKubectl, install.reviewed);
+					if (install.reviewed && measurement && c.transport === undefined) {
+						// Bind the original receiver only to this verified, already
+						// journaled Native execution. Never pass it through the Job.
+						if (admitTrial !== undefined) measurement.provideInitialTrialAdmission(c.initialMeasurement, admitTrial);
+						measurement.connectInitialTrialReceiver(c.initialMeasurement, intentSha256);
+					}
+				} else checkNamedIntent(c, intentSha256, pod, modelConfig);
 			}
 			if (!privateKeyField) {
 				if (initial && measurement && intentSha256)

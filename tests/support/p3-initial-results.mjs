@@ -17,8 +17,8 @@ import { fileURLToPath } from "node:url";
 import { readInitialTrialMaterial as projected } from "../../deploy/ack/preview-deploy-materials.ts";
 import {
 	readInitialAccount as account,
-	connectInitialTrialReceiver,
 	initialResultHashes as hashes,
+	provideInitialTrialAdmission,
 	sendInitialResult as sendResult,
 	submitInitialTurn as submit,
 } from "../../deploy/ack/preview-initial-measurement.ts";
@@ -830,7 +830,7 @@ if (outer || runner) {
 		: job.templateId;
 	fault = scene.id === selected ? scene.fault : undefined;
 	// In the original Native run, leave the projected issuance free of
-	// callbacks. Connect the simulated receiver on the runner side only.
+	// callbacks. Only the runner can bind this source to its submission.
 	if (
 		ordinary &&
 		runner &&
@@ -843,7 +843,7 @@ if (outer || runner) {
 		const approved = scene.issues.find(
 			(row) => row.templateId === job.templateId,
 		);
-		connectInitialTrialReceiver(job.initialMeasurement, (lookup, deliver) => {
+		provideInitialTrialAdmission(job.initialMeasurement, (lookup, deliver) => {
 			const { intentSha256, principalId, agentId, executionId, ...source } =
 				lookup;
 			assert.deepEqual(source, {

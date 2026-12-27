@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	connectInitialTrialReceiver,
+	provideInitialTrialAdmission,
 	submitInitialTurn,
 } from "../../deploy/ack/preview-initial-measurement.ts";
 import { isolate, trialScope } from "./p3-initial-results.mjs";
@@ -19,10 +20,11 @@ const root = fs.mkdtempSync(
 try {
 	isolate(root);
 	const directory = join(root, ".secrets/p3");
-	process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE = join(
-		directory,
-		"evidence.json",
-	);
+	if (mode !== "missing evidence")
+		process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE = join(
+			directory,
+			"evidence.json",
+		);
 	fs.mkdirSync(join(directory, "material"), { recursive: true, mode: 0o700 });
 	fs.writeFileSync(
 		join(directory, "material/relay-key"),
@@ -100,6 +102,8 @@ try {
 	const lost = new Error("lost after submission");
 	const denied = { message: "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE" };
 	const live = { ...issued, ...turn, revoked: false };
+	const lostResponse =
+		mode === "lost response" || mode === "rejection after lost response";
 	let late;
 	let disconnect;
 	function receive(lookup, accept) {
@@ -112,6 +116,10 @@ try {
 			...turn,
 		});
 		calls.push("admit");
+		if (mode === "deferred delivery")
+			return Promise.resolve().then(() => accept(live));
+		if (mode === "rejection before delivery")
+			return Promise.reject(new Error("decision unavailable"));
 		if (mode === "lost decision") throw Error("private cause");
 		if (mode === "disconnected") disconnect();
 		if (mode === "late") {
@@ -126,6 +134,11 @@ try {
 		accept(live);
 		assert.throws(() => accept(live));
 		calls.push("duplicate refused");
+		if (
+			mode === "rejection after delivery" ||
+			mode === "rejection after lost response"
+		)
+			return Promise.reject(new Error("receiver failed after handoff"));
 		if (mode === "lost response") throw Error("after handoff");
 	}
 	const registered = { ...measurement };
@@ -135,17 +148,39 @@ try {
 	if (mode === "SDK") job.transport = "paseo-sdk-pod";
 	if (mode === "async receiver") {
 		assert.throws(
-			() => connectInitialTrialReceiver(registered, async () => {}),
+			() => provideInitialTrialAdmission(registered, async () => {}),
 			denied,
 		);
 	} else if (!["absent", "late registration"].includes(mode)) {
-		disconnect = connectInitialTrialReceiver(registered, receive);
+		disconnect = provideInitialTrialAdmission(registered, receive);
 	}
 	if (mode === "duplicate source")
-		assert.throws(() => connectInitialTrialReceiver(measurement, receive));
+		assert.throws(() => provideInitialTrialAdmission(measurement, receive));
 	if (mode === "expired grant") claims.expiresAt = Date.now();
-	if (mode === "missing evidence")
-		delete process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
+	if (
+		[
+			"another execution",
+			"another signer",
+			"duplicate source",
+			"async receiver",
+		].includes(mode)
+	) {
+		assert.throws(
+			() => connectInitialTrialReceiver(measurement, intentSha256),
+			denied,
+		);
+	} else if (mode === "another journal") {
+		connectInitialTrialReceiver(measurement, hash("another"));
+	} else if (
+		!["not connected", "late registration", "late connection"].includes(mode)
+	) {
+		connectInitialTrialReceiver(measurement, intentSha256);
+	}
+	if (mode === "duplicate connection")
+		assert.throws(
+			() => connectInitialTrialReceiver(measurement, intentSha256),
+			denied,
+		);
 	let checks = 0;
 	const submit = () =>
 		submitInitialTurn(
@@ -176,28 +211,31 @@ try {
 						issued.keySha256,
 					);
 					calls.push("send");
-					if (mode === "lost response") throw lost;
+					if (lostResponse) throw lost;
 					return answer;
 				},
 			},
 		);
-	const sent = mode === "accepted" || mode === "lost response";
-	if (mode === "accepted") {
+	const sent =
+		mode === "accepted" || mode === "rejection after delivery" || lostResponse;
+	if (sent && !lostResponse) {
 		const [first, second] = await Promise.allSettled([submit(), submit()]);
 		assert.equal(first.value, answer);
 		assert.equal(second.reason.message, denied.message);
 	} else {
 		const result = submit();
+		if (mode === "late connection")
+			connectInitialTrialReceiver(measurement, intentSha256);
 		if (mode === "late registration")
 			assert.throws(
-				() => connectInitialTrialReceiver(registered, receive),
+				() => provideInitialTrialAdmission(registered, receive),
 				denied,
 			);
 		await assert.rejects(result, sent ? lost : denied);
 	}
 	if (mode === "late") assert.throws(late);
 	assert.throws(
-		() => connectInitialTrialReceiver(measurement, receive),
+		() => provideInitialTrialAdmission(measurement, receive),
 		denied,
 	);
 	await assert.rejects(submit(), denied);
@@ -219,6 +257,10 @@ try {
 		"SDK",
 		"absent",
 		"duplicate source",
+		"not connected",
+		"another journal",
+		"late connection",
+		"duplicate connection",
 		"expired grant",
 		"missing evidence",
 		"expired window",

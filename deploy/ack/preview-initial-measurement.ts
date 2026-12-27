@@ -4,7 +4,7 @@ import { createHash, createPublicKey, type KeyObject, randomUUID } from "node:cr
 import { closeSync, constants, fstatSync, openSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { isAsyncFunction } from "node:util/types";
+import { isAsyncFunction, isPromise } from "node:util/types";
 import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4, RuntimeSubmitTurnTransportV4 } from "../../packages/contracts/src/runtime/index.ts";
 import type { P3Scope } from "./preview-p3-scope.ts";
 import { privateBytesSync } from "./private-input.ts";
@@ -147,19 +147,28 @@ type TrialLookup = Readonly<Pick<NonNullable<TrialMaterial["issued"]>,
 	"clusterUid" | "namespaceUid" | "installationId" | "configurationVersion" | "materialVersion" | "templateId">>;
 export type InitialTrialAdmission = (lookup: TrialLookup & TrialTurn, deliver: Parameters<TrialReceiver["admit"]>[1]) => void;
 
-// Each managed runner is a separate process for one measurement. The
-// protected receiver attaches a function, never a permit in a Job, parent
-// message, environment variable or material file. A second attachment
-// invalidates both. No other process can inherit or reopen this binding.
-type Connection = { measurement: InitialMeasurement; admit: InitialTrialAdmission };
+// The receiver owns the function, the managed runner owns the binding.
+// Neither a Job, a parent message nor a material file carries a permit.
+type Connection = { measurement: InitialMeasurement; admit: InitialTrialAdmission; intentSha256?: string };
 let connection: Connection | "closed" | undefined;
-export function connectInitialTrialReceiver(measurement: InitialMeasurement, admit: InitialTrialAdmission) {
+export function provideInitialTrialAdmission(measurement: InitialMeasurement, admit: InitialTrialAdmission) {
 	const first = connection === undefined;
 	connection = "closed";
 	assert(first && process.connected && typeof admit === "function" && !isAsyncFunction(admit), unavailable);
 	checkInitialMeasurement(measurement);
 	connection = { measurement: { ...measurement }, admit };
 	return () => { connection = "closed"; };
+}
+
+// Called only after the runner verifies the actual signer, intent and
+// egress. A source offered at startup cannot submit a Turn on its own.
+export function connectInitialTrialReceiver(measurement: InitialMeasurement, intentSha256: string) {
+	const source = connection;
+	if (!source) return; // Existing per-issuance receivers are checked at submission.
+	connection = "closed";
+	assert(source !== "closed" && process.connected && !source.intentSha256 &&
+		/^[a-f0-9]{64}$/u.test(intentSha256) && isDeepStrictEqual(measurement, source.measurement), unavailable);
+	connection = { ...source, intentSha256 };
 }
 
 // The signed request binds the temporary application to its Agent. It
@@ -189,7 +198,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		const { issued, receiver: original } = trialBinding(material, directory, job, selection, reviewed);
 		const { validFrom, expiresAt, keySha256 } = issued;
 		const { grantId, requestDigest } = claims;
-		assert(current !== "closed");
+		assert(current !== "closed" && (!current || current.intentSha256 === intentSha256));
 		const checkCurrent = () => {
 			if (current) assert(current === connection && process.connected);
 		};
@@ -203,8 +212,13 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 				// Supply only lookup fields. The receiver must independently
 				// establish the account, model, key version, use and validity.
 				const { clusterUid, namespaceUid, installationId, configurationVersion, materialVersion, templateId } = issued;
-				current.admit(Object.freeze({ clusterUid, namespaceUid, installationId,
+				const result: unknown = current.admit(Object.freeze({ clusterUid, namespaceUid, installationId,
 					configurationVersion, materialVersion, templateId, ...turn }), deliver);
+				// A regular function can also return a Promise. Never await
+				// it or let a late rejection terminate the runner and lose
+				// the original Host response after a synchronous handoff.
+				if (isPromise(result)) void result.catch(() => undefined);
+				assert(result === undefined);
 			},
 		} : original;
 		assert(receiver);

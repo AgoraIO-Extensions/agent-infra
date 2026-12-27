@@ -271,12 +271,15 @@ runner 才在提交意图落盘后从模型 Pod 逐解析器核 A、AAAA、CNAME
 
 **p3 普通首装的 Native 受理回调。** 上述固定拒绝和读账抛错只描述 `19779f8a`。当前
 [runner](template-model-preflight-runner.mts) 沿原意图提交。签发方提供整组比对依据，写方不受理 Turn。
-原受理端在每款受保护的 runner 进程内、提交前调用
-[`connectInitialTrialReceiver(measurement, admit)`](preview-initial-measurement.ts) 一次，返回值用于断开。
-仅原测量号与签名公钥摘要相符的这一次执行可消费回调。重复接入、断开或提交结束后不能再用。
+原受理端在每款受保护的 runner 进程内向 `runTemplatePreflightRuntime(jobPath, true, undefined, admit)`
+提供函数。沿原 CLI 启动时可在进程内预先调用
+[`provideInitialTrialAdmission(measurement, admit)`](preview-initial-measurement.ts) 一次，返回值用于断开。
+两种方式只能用一种。runner 核完签名、独占意图和出站策略后调用 `connectInitialTrialReceiver`，
+只给本次测量号、签名公钥摘要与意图摘要相符的 Native 请求使用。重复接入、断开或提交结束后不能再用。
 
 1. `admit(lookup, deliver)` 按安装、集群和命名空间 UID、配置与材料版本、模板、意图摘要、临时主体、Agent 和 Execution
-   找到原端本笔决定。原端独立核定签发、付款、用途、期限和撤权，在仍有效时同步调用一次 `deliver(live)`。
+   找到原端本笔决定。原端独立核定签发、付款、用途、期限和撤权，在仍有效时同步调用一次 `deliver(live)`，
+   随即返回，不返回 Promise。迟到的结果不能开始投递。同步交付后即使回调报错，也只处理原请求的结果。
    禁止按签发快照生成同意答复，禁止通过作业、环境变量或父进程消息传入决定。
 2. runner 核对完整签发和本笔身份，核实时限后才开读 Key，交付前再核一次。缺受理、异笔或撤权时报告
    `PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE`。已交给 V4 后以原请求结果为准，失答只查原笔，不再次发送。
