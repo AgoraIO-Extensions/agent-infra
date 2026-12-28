@@ -51,9 +51,9 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
 
 ## 4. 推进
 
-开发、评审、发布、验收分别开独立的 Orca 会话，完成即关。交付协调只管开发和评审。上线负责人协调发布、部署问题和部署后验收。
-只经 GitHub 的 Issue、PR、评审和运行结果交接。评审和验收各用与实现不同的模型，都不读开发会话。
-派单前按[交付方式](../../../AGENTS.md#交付方式)核对两机的会话列表、开发会话上限和让步规则，保留在途安排。
+关联任务回原负责聊天，同一角色续原 Worker，新分工派子 Worker。派单前按[交付方式](../../../AGENTS.md#交付方式)
+核对两机的会话列表、开发会话上限、角色与模型，保留在途安排。跨 Bot 交接、子工作树和结束处理见
+[派工与收尾](ORCA.md#派工与收尾)。角色之间只经 GitHub 的 Issue、PR、评审和运行结果交接。
 远程只在自己的 worktree 提交，交回分支、worktree 和完整 SHA，推送和 GitHub 操作在本机完成。
 
 - 开发用 Codex、`dev-<Issue>` 和独立 worktree。按[开发 Harness](../../../docs/agents/development-harness.md#创建-worktree)核对起点，
@@ -62,13 +62,13 @@ gh api --paginate "repos/{owner}/{repo}/issues/$N/sub_issues?per_page=100"
   已有共享等待记录的，由原负责会话按[开发 Harness](../../../docs/agents/development-harness.md#共享-pr-等待)确认处理结果。
 - 按 [PR 模板](../../../.github/PULL_REQUEST_TEMPLATE.md) 核对主 Issue、来源、AC 和验证证据，部分交付用 `Refs`。
   认领与[原生门禁](../../../docs/architecture/SPEC-ai-native-development-workflow.md#72-基础-gate)冲突时，保留已验证的提交并交回限制，不借用会话 ID。
-- 交付协调把评审派给「独立评审」bot，它的智能体与实现不同。每个 PR 一个新聊天，给出 PR 链接和完整 head。
-  复审沿用该 PR 的聊天。模型冲突时按[交付方式](../../../AGENTS.md#交付方式)改派。
-  评审会话按[工作流 §7.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review)处理讨论，
-  按 [§9](../../../docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)独立评审和合入。
-- 上线负责人按授权为每次部署开 Codex 会话 `release-<tag>`，指定目标与版本。部署问题按
+- 交付协调把 PR 链接、完整 head、评审范围和合入条件交给「独立评审」Bot。每个 PR 一个独立评审 Worker，
+  复审按该 PR 的 Item 交回原负责人。模型冲突时按[交付方式](../../../AGENTS.md#交付方式)改派。
+  评审负责人按[工作流 §7.3](../../../docs/architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review)处理讨论，
+  按 [§9](../../../docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)核对同一 head 的独立评审结果并合入。
+- 上线负责人按授权派 Codex 发布 Worker `release-<tag>`，指定目标与版本。部署问题按
   [#6017「已定 / 不做」](https://github.com/AgoraIO-Extensions/agent-infra/issues/6017)处理，需要开发修复时开 Issue 交给交付协调。
-  部署成功后由上线负责人另开 `accept-<tag>`，默认用 Kiro，指定现场 AC 和环境，
+  部署成功后由上线负责人派独立验收 Worker `accept-<tag>`，指定现场 AC 和环境，
   按[工作流 §10.2](../../../docs/architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)记录证据。
   分开报告合入、部署和现场结果。
 

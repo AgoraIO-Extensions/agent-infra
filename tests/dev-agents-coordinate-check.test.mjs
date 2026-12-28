@@ -122,6 +122,7 @@ function fixture(t) {
 		agents: { local: [], [remote]: [] },
 		reviewer: { botName: "独立评审", botId: "review-bot", items: [] },
 		reviewChats: [],
+		workers: new Map(),
 		routes: {
 			[children]: [],
 			[open]: [],
@@ -183,6 +184,11 @@ function fixture(t) {
 				item.links.some((link) => link.kind === "pr" && link.ref === ref),
 			);
 			return JSON.stringify({ ok: true, result: { ...f.reviewer, items } });
+		}
+		if (args.slice(0, 2).join(" ") === "orchestration worker-show") {
+			const id = args[args.indexOf("--dispatch") + 1];
+			if (!f.workers.has(id)) throw new Error("PRIVATE");
+			return JSON.stringify({ ok: true, result: f.workers.get(id) });
 		}
 		throw new Error("PRIVATE unknown command");
 	};
@@ -825,6 +831,234 @@ function linkReview(f, number, id = chatId) {
 	return item;
 }
 
+const dispatchId = (n) => `ctx_${String(n).padStart(12, "0")}`;
+function worker(f, number, id = dispatchId(number), parent = null) {
+	const record = {
+		dispatch: {
+			id,
+			status: "completed",
+			runId: "run_123456789abc",
+			followUpOf: parent,
+			followedBy: null,
+		},
+		worker: {
+			dispatchId: id,
+			startOptions: { agent: "dsh" },
+			worktreeId: `repo::/agent-infra/review-${number}`,
+		},
+		observation: { note: "PRIVATE" },
+	};
+	f.workers.set(id, record);
+	return record;
+}
+
+function linkWorker(f, number, kind = "home") {
+	const item = linkReview(f, number);
+	item.number = number + 100;
+	item.chat.kind = kind;
+	item.links.push({ kind: "dispatch", ref: dispatchId(number) });
+	f.agents.local.at(-1).agent = "codex";
+	if (f.reviewChats.length > 1) {
+		f.reviewChats.pop();
+		f.agents.local.pop();
+	}
+	worker(f, number);
+	return item;
+}
+
+for (const kind of ["home", "chat"]) {
+	test(`a shared ${kind} routes each PR to its own review worker, including follow-ups`, (t) => {
+		const f = openReviews(t, 8, 9);
+		const [a, b] = f.routes[open];
+		const proposals = f.next();
+		assert.deepEqual(
+			proposals.sessions.map((s) => [
+				s.pr,
+				s.kind,
+				s.bot,
+				Object.hasOwn(s, "chat"),
+			]),
+			[
+				[8, "worker", "独立评审", false],
+				[9, "worker", "独立评审", false],
+			],
+		);
+		const first = linkWorker(f, 8, kind);
+		linkWorker(f, 9, kind);
+		const registered = f.next();
+		assert.deepEqual(registered.held, []);
+		assert.deepEqual(registered.events, []);
+		assert.deepEqual(registered.sessions, []);
+		f.workers.get(dispatchId(8)).dispatch.followedBy = dispatchId(18);
+		worker(f, 8, dispatchId(18), dispatchId(8));
+		a.head.sha = "b".repeat(40);
+		b.head.sha = "c".repeat(40);
+		f.routes[ci(a.head.sha)] = f.routes[ci(b.head.sha)] = [];
+		const updated = f.next();
+		assert.deepEqual(updated.held, []);
+		assert.deepEqual(updated.sessions, []);
+		assert.deepEqual(
+			updated.events.map((e) => [
+				e.type,
+				e.pr,
+				e.head,
+				e.bot,
+				e.chat,
+				e.item,
+				e.dispatch,
+			]),
+			[
+				["pr-head", 8, a.head.sha, "独立评审", chatId, 108, dispatchId(18)],
+				["pr-head", 9, b.head.sha, "独立评审", chatId, 109, dispatchId(9)],
+			],
+		);
+		assert.doesNotMatch(JSON.stringify(updated), /PRIVATE/);
+		// Orca may only link the original Dispatch, or also link its successor.
+		first.links.unshift({ kind: "dispatch", ref: dispatchId(18) });
+		const quiet = f.next();
+		assert.deepEqual(quiet.events, []);
+		assert.deepEqual(quiet.held, []);
+		assert.deepEqual(quiet.sessions, []);
+	});
+}
+
+test("a missing or conflicting worker holds only that PR and preserves the pending head", (t) => {
+	const f = openReviews(t, 8, 9);
+	const item = linkWorker(f, 8);
+	linkWorker(f, 9);
+	f.next();
+	const head = "b".repeat(40);
+	for (const pr of f.routes[open]) pr.head.sha = head;
+	f.routes[ci(head)] = [];
+	const unaffected = [];
+	function hold() {
+		const result = f.next();
+		assert.deepEqual(
+			result.held.map((h) => h.item),
+			["pr:8"],
+		);
+		assert.deepEqual(result.sessions, []);
+		assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+		unaffected.push(...result.events.map((e) => e.pr));
+	}
+	const link = item.links.pop();
+	hold();
+	item.links.push(link);
+	item.number += 2;
+	hold();
+	item.number -= 2;
+	link.ref = "PRIVATE";
+	hold();
+	assert.ok(!f.calls.some((call) => call.includes("PRIVATE")));
+	link.ref = dispatchId(8);
+	f.workers.delete(link.ref);
+	hold();
+	const record = worker(f, 8);
+	record.dispatch.status = "failed";
+	hold();
+	record.dispatch.status = "completed";
+	record.dispatch.followUpOf = link.ref;
+	hold();
+	record.dispatch.followUpOf = null;
+	record.worker.startOptions.agent = "codex";
+	hold();
+	record.worker.startOptions.agent = "dsh";
+	record.dispatch.followedBy = dispatchId(18);
+	const next = worker(f, 80, dispatchId(18), link.ref);
+	hold();
+	next.worker.worktreeId = record.worker.worktreeId;
+	next.dispatch.followedBy = link.ref;
+	hold();
+	next.dispatch.followedBy = null;
+	next.dispatch.followUpOf = null;
+	hold();
+	next.dispatch.followUpOf = link.ref;
+	next.dispatch.runId = "run_fedcba987654";
+	hold();
+	next.dispatch.runId = record.dispatch.runId;
+	assert.deepEqual(unaffected, [9]);
+	assert.deepEqual(
+		f.next().events.map((e) => [e.type, e.pr, e.head, e.dispatch]),
+		[["pr-head", 8, head, dispatchId(18)]],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("a shared Item or Dispatch is not a shared coordinator", (t) => {
+	const f = openReviews(t, 8, 9);
+	const a = linkWorker(f, 8);
+	const b = linkWorker(f, 9);
+	for (const key of ["number", "links"]) {
+		const original = b[key];
+		b[key] = key === "number" ? a.number : [b.links[0], a.links[1]];
+		const result = f.next();
+		assert.deepEqual(
+			result.held.map((h) => h.item),
+			["pr:8", "pr:9"],
+		);
+		assert.deepEqual(result.sessions, []);
+		b[key] = original;
+	}
+	assert.deepEqual(f.next().held, []);
+});
+
+test("only the exact live review worker may share the reservation with its coordinator", (t) => {
+	const f = openReviews(t, 8);
+	const [pr] = f.routes[open];
+	linkWorker(f, 8);
+	const record = f.workers.get(dispatchId(8));
+	record.dispatch.status = "dispatched";
+	const live = {
+		...agent("review-8"),
+		agent: "dsh",
+		orcaSessionId: "worker-8",
+		worktreeId: record.worker.worktreeId,
+	};
+	record.terminalResource = { endpointIncarnation: "structured:worker-8" };
+	f.agents.local.push(live);
+	const opened = f.next();
+	assert.deepEqual(opened.held, []);
+	assert.deepEqual(opened.sessions, []);
+	pr.head.sha = "b".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	live.orcaSessionId = "another";
+	assert.equal(f.next().held[0].reason, "review-chat-conflict");
+	live.orcaSessionId = "worker-8";
+	f.agents[remote].push(agent("review-8"));
+	assert.equal(f.next().held[0].reason, "review-chat-conflict");
+	f.agents[remote] = [];
+	const updated = f.next();
+	assert.deepEqual(updated.sessions, []);
+	assert.deepEqual(
+		updated.events.map((e) => e.dispatch),
+		[dispatchId(8)],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
+test("a legacy checkpoint upgrades in the same chat without losing a blocked head", (t) => {
+	const f = openReviews(t, 8);
+	const item = linkReview(f, 8);
+	f.next();
+	f.routes["issues/8/comments"] = [comment(3, "BLOCK")];
+	assert.equal(f.next().sessions[0].workspace, "dev-1");
+	const [pr] = f.routes[open];
+	pr.head.sha = "b".repeat(40);
+	f.routes[ci(pr.head.sha)] = [];
+	item.number = 108;
+	item.links.push({ kind: "dispatch", ref: dispatchId(8) });
+	f.agents.local[0].agent = "codex";
+	assert.equal(f.next().held[0].reason, "review-chat-unreadable");
+	worker(f, 8);
+	const updated = f.next();
+	assert.deepEqual(updated.sessions, []);
+	assert.deepEqual(
+		updated.events.map((e) => [e.chat, e.item, e.dispatch, e.head]),
+		[[chatId, 108, dispatchId(8), pr.head.sha]],
+	);
+	assert.deepEqual(f.next().events, []);
+});
+
 test("an open dsh chat with a done turn keeps its PR across a GitHub BLOCK and a new head", (t) => {
 	const f = openReviews(t, 8);
 	const [pr] = f.routes[open];
@@ -1035,8 +1269,8 @@ test("an unconfirmed chat is never recreated on CI, rework or a new head", (t) =
 	f.agents.local.push(agent("review-80"), agent("review-8.other"));
 	const opened = f.next();
 	assert.deepEqual(
-		opened.sessions.map((s) => [s.bot, s.chat]),
-		[["独立评审", "new"]],
+		opened.sessions.map((s) => [s.bot, s.kind, Object.hasOwn(s, "chat")]),
+		[["独立评审", "worker", false]],
 	);
 	f.routes[ci(sha)] = [workflow(1)];
 	assert.deepEqual(f.next().sessions, []);
@@ -1057,7 +1291,7 @@ test("an unconfirmed chat is never recreated on CI, rework or a new head", (t) =
 	assert.deepEqual(f.next().events, []);
 });
 
-test("one chat cannot own two PRs or compete with a live legacy reviewer", (t) => {
+test("one legacy chat cannot own two PRs or compete with a live legacy reviewer", (t) => {
 	const f = openReviews(t, 8, 9);
 	f.routes[children].push(issue(3));
 	linkReview(f, 8);
@@ -1191,10 +1425,10 @@ test("opening, updating, requesting changes and reviewing again use the current 
 	f.routes[open].push({ ...pull(6027, 6022), labels: [{ name: "agent:dsh" }] });
 	f.routes["pulls/6027/reviews"] = [];
 	assert.deepEqual(
-		f.next().sessions.map((s) => [s.workspace, s.agent, s.bot, s.chat]),
+		f.next().sessions.map((s) => [s.workspace, s.agent, s.bot, s.kind]),
 		[
-			["review-6026", "dsh", "独立评审", "new"],
-			["review-6027", "codex", undefined, undefined],
+			["review-6026", "dsh", "独立评审", "worker"],
+			["review-6027", "codex", undefined, "worker"],
 		],
 	);
 });
