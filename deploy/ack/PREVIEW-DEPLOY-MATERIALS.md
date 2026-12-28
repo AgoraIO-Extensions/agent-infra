@@ -303,21 +303,16 @@ runner 才在提交意图落盘后从模型 Pod 逐解析器核 A、AAAA、CNAME
 4. `"submitted":"unknown"`、`unavailable`、零退出码或取消请求均不能单独证明效果。受理、结果或清理未明只在原权限内按原号核回，
    不进下一款。外层不换包、换号或换目录补派，内层不因转发中断重启，不重交 V4 或先续权再查，不用浏览器采样或历史归档补证。
 
-**p3 普通首装的 Native 受理回调。** 上述固定拒绝和读账抛错只描述 `19779f8a`。当前
-[runner](template-model-preflight-runner.mts) 沿原意图提交。签发方提供整组比对依据，写方不受理 Turn。
-原受理端在每款受保护的 runner 进程内向 `runTemplatePreflightRuntime(jobPath, true, undefined, admit)`
-提供函数。沿原 CLI 启动时可在进程内预先调用
-[`provideInitialTrialAdmission(measurement, admit)`](preview-initial-measurement.ts) 一次，返回值用于断开。
-两种方式只能用一种。runner 核完签名、独占意图和出站策略后调用 `connectInitialTrialReceiver`，
-只给本次测量号、签名公钥摘要与意图摘要相符的 Native 请求使用。重复接入、断开或提交结束后不能再用。
+**本次 p3 普通首装的 Native 试跑。** 上述固定拒绝和读账抛错只描述 `19779f8a`。现按
+[工程 Spec §10.4.1](../../docs/architecture/SPEC-agent-infra-M1-engineering-architecture.md#p3-首装的普通预览模型预检)核原签发与用权。
 
-1. `admit(lookup, deliver)` 按安装、集群和命名空间 UID、配置与材料版本、模板、意图摘要、临时主体、Agent 和 Execution
-   找到原端本笔决定。原端独立核定签发、付款、用途、期限和撤权，在仍有效时同步调用一次 `deliver(live)`，
-   随即返回，不返回 Promise。迟到的结果不能开始投递。同步交付后即使回调报错，也只处理原请求的结果。
-   禁止按签发快照生成同意答复，禁止通过作业、环境变量或父进程消息传入决定。
-2. runner 核对完整签发和本笔身份，核实时限后才开读 Key，交付前再核一次。缺受理、异笔或撤权时报告
-   `PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE`。已交给 V4 后以原请求结果为准，失答只查原笔，不再次发送。
-3. 接入函数本身不提供原端决定。没有原受理端接入时仍停在开读前。同一 Turn 的每次模型请求还须由原端在实际接纳时执行撤权和额度控制。
+1. 原签发方提供同一安装、配置版和材料版的静态原件。按包内 `initialTrialSha256` 核原字节，写方核四款 Native 的整组及逐款绑定。
+   不把签发重排、改写成受理答复或在封存后补入。缺据不从环境、作业、父进程消息或 Key 摘要推定授权。
+2. [runner](template-model-preflight-runner.mts) 沿原入口写入独占意图并复核签名、实例和出站策略。
+   [提交前](preview-initial-measurement.ts)按本进程核过的原包摘要读取签发，唯一匹配本款选择与原付款绑定。
+   开读 Key 前及交付前核当期权限与期限，缺证、失效或撤回即停新投。此路径无需注入独立受理回调。
+3. 每款只交付一次 V4 Turn。同一 Turn 内每次 Responses 或 Messages 仍按原授权和指定 Key 由 Sub2API 鉴权计费。
+   按原意图和操作、尝试逐笔核回结果、用量和清理，费用未明单列。失答只查原号，不重发。
 
 `terminal-evidence` 区分绑定的 Runtime 终态（`TEMPLATE_PREFLIGHT_RUNTIME_*`）、模型事实
 （`TEMPLATE_PREFLIGHT_MODEL_FACT_*`）、回复不匹配（`TEMPLATE_PREFLIGHT_REPLY_MISMATCH`）、

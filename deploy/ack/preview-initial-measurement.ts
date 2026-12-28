@@ -201,8 +201,8 @@ type TrialLookup = Readonly<Pick<NonNullable<TrialMaterial["issued"]>,
 	"clusterUid" | "namespaceUid" | "installationId" | "configurationVersion" | "materialVersion" | "templateId">>;
 export type InitialTrialAdmission = (lookup: TrialLookup & TrialTurn, deliver: Parameters<TrialReceiver["admit"]>[1]) => void;
 
-// The receiver owns the function, the managed runner owns the binding.
-// Neither a Job, a parent message nor a material file carries a permit.
+// When present, the receiver owns the function. Its decision cannot
+// arrive as data in a Job, a parent message or a material file.
 type Connection = { measurement: InitialMeasurement; admit: InitialTrialAdmission; intentSha256?: string };
 let connection: Connection | "closed" | undefined;
 export function provideInitialTrialAdmission(measurement: InitialMeasurement, admit: InitialTrialAdmission) {
@@ -254,15 +254,33 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		const { grantId, requestDigest } = claims;
 		assert(current !== "closed" && (!current || current.intentSha256 === intentSha256));
 		const checkCurrent = () => {
-			if (current) assert(current === connection && process.connected);
+			window.check();
+			if (current) assert(current === connection);
+			if (current || material.nativeOnly) assert(process.connected);
+			const now = Date.now();
+			assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
 		};
+		const submit = () => {
+			checkCurrent();
+			const relayKey = material.readKey();
+			assert(hash(relayKey) === keySha256);
+			const privateKeyField = validateRuntimePrivateRelayKeyFieldV1({
+				schemaVersion: 1, context: { ...frozen, grantId, requestDigest }, keyDelivery: { relayKey },
+			}, { request, grantId, requestDigest });
+			checkCurrent();
+			return send({ businessRequest: request, privateKeyField }, expiresAt);
+		};
+		// Only the reviewed install pins the four Native issuances in this
+		// runner's package. Never fall back here after a receiver refusal.
+		if (material.nativeOnly && !current && !original) {
+			assert(reviewed?.action === "model" && initialTrialReference(reviewed, directory) &&
+				/^[a-f0-9]{64}$/u.test(intentSha256));
+			return submit();
+		}
 		const receiver: TrialReceiver | undefined = current ? {
 			admit(turn, deliver) {
 				assert(!original && job.transport === undefined && isDeepStrictEqual(current.measurement, measurement));
-				window.check();
 				checkCurrent();
-				const now = Date.now();
-				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
 				// Supply only lookup fields. The receiver must independently
 				// establish the account, model, key version, use and validity.
 				const { clusterUid, namespaceUid, installationId, configurationVersion, materialVersion, templateId } = issued;
@@ -283,21 +301,8 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 			receiver.admit(turn, live => {
 				assert(open);
 				open = false;
-				window.check();
-				checkCurrent();
-				const admitted = Date.now();
-				assert(isDeepStrictEqual(live, expected) && validFrom <= admitted && admitted < expiresAt &&
-					claims.issuedAt <= admitted && admitted < claims.expiresAt);
-				const relayKey = material.readKey();
-				assert(hash(relayKey) === keySha256);
-				const privateKeyField = validateRuntimePrivateRelayKeyFieldV1({
-					schemaVersion: 1, context: { ...frozen, grantId, requestDigest }, keyDelivery: { relayKey },
-				}, { request, grantId, requestDigest });
-				window.check();
-				checkCurrent();
-				const now = Date.now();
-				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
-				response = send({ businessRequest: request, privateKeyField }, expiresAt);
+				assert(isDeepStrictEqual(live, expected));
+				response = submit();
 			});
 		} finally { open = false; }
 		assert(response);

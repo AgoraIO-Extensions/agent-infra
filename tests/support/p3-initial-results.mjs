@@ -393,8 +393,14 @@ async function publish(executionId, reply, terminal) {
 
 async function endpoint(url, options) {
 	const target = new URL(url);
-	if (ordinary && target.protocol === "https:")
+	if (ordinary && target.protocol === "https:") {
+		const headers = new Headers(options.headers);
+		const key =
+			headers.get("x-api-key") ??
+			headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
+		assert(key && hash(key) === trialKeySha256);
 		return host.upstreamRequest(target, options);
+	}
 	if (
 		ordinary &&
 		target.hostname === "127.0.0.1" &&
@@ -827,12 +833,20 @@ if (outer || runner) {
 		const record = (api, method, step) => {
 			const original = api[method];
 			api[method] = (file, ...args) => {
-				if (typeof file === "string" && file.endsWith("/material/relay-key"))
+				if (typeof file === "string" && file.endsWith("/material/relay-key")) {
 					trace(step);
-				if (typeof file === "string" && file.endsWith("/.initial-trial"))
+					if (fault === "expiry-at-key") expire();
+				}
+				if (typeof file === "string" && file.endsWith("/.initial-trial")) {
 					trace("issuer-open");
+					if (fault === "expiry-at-issuer") expire();
+				}
 				return original(file, ...args);
 			};
+		};
+		const expire = () => {
+			const at = Date.now() + 1;
+			Date.now = () => at;
 		};
 		record(fs.promises, "readFile", "async-read");
 		record(fs.promises, "open", "async-open");
