@@ -594,6 +594,19 @@ async function run(
 		assert.equal(on("outer")[0].transport, transport);
 		assert.notEqual(on("inner")[0].pid, on("outer")[0].pid);
 		assert.notEqual(on("outer")[0].pid, process.pid);
+		if (!transport && scene.issues && (!fault || fault === "revoked")) {
+			assert.deepEqual(
+				own
+					.filter(({ step }) =>
+						["intent", "connected", "current", "key", "host"].includes(step),
+					)
+					.map(({ step }) => step),
+				fault === "revoked" && name === id
+					? ["intent", "connected", "current"]
+					: ["intent", "connected", "current", "key", "host"],
+			);
+			assert.equal(on("connected")[0].pid, on("inner")[0].pid);
+		}
 		for (const row of own)
 			if (row.executionId) assert.equal(row.executionId, executionId);
 		for (const step of ["delete", "retired"])
@@ -960,3 +973,60 @@ test("ordinary V4 Pi missing settled", (t) =>
 	run(t, false, "unsettled-pi", "pi"));
 test("ordinary V4 upstream failure after original Host acceptance", (t) =>
 	run(t, false, "upstream-failed"));
+
+test("ordinary V4 independent trial receiver", async (t) => {
+	const { fork } = await import("node:child_process");
+	const { once } = await import("node:events");
+	const file = new URL("./support/p3-trial-admission.mjs", import.meta.url);
+	const check = (id, mode) =>
+		t.test(id + " " + mode, async () => {
+			const child = fork(file, [id, mode], {
+				env: { TMPDIR: tmpdir() },
+				execArgv: [],
+				timeout: 15000,
+			});
+			assert.deepEqual(await once(child, "close"), [0, null]);
+		});
+	for (const id of ids) await check(id, "accepted");
+	for (const mode of [
+		"absent",
+		"another execution",
+		"another signer",
+		"SDK",
+		"duplicate source",
+		"not connected",
+		"another journal",
+		"late connection",
+		"duplicate connection",
+		"revoked",
+		"expiry",
+		"expired grant",
+		"missing evidence",
+		"expired window",
+		"grant expired during admission",
+		"async receiver",
+		"deferred delivery",
+		"rejection before delivery",
+		"rejection after delivery",
+		"rejection after lost response",
+		"late registration",
+		"late",
+		"disconnected",
+		"disconnect before send",
+		"lost decision",
+		"installationId",
+		"configurationVersion",
+		"materialVersion",
+		"modelId",
+		"templateId",
+		"namespaceUid",
+		"payer",
+		"keyVersion",
+		"principalId",
+		"agentId",
+		"executionId",
+		"intentSha256",
+		"lost response",
+	])
+		await check("codex", mode);
+});
