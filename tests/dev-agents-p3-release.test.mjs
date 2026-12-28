@@ -67,6 +67,7 @@ import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 import {
 	measurementFile,
 	measurementFixture,
+	mockMeasurementCheckout,
 	postInstallOriginFixture,
 	reviewedP3Fixture,
 } from "./support/p3-reviewed-scope.mjs";
@@ -3246,6 +3247,7 @@ function probePublisher(t) {
 	const f = remainingInstall(t);
 	const { review, state, sources } = f;
 	const history = historyFixture(sources.home, review, { standalone: true });
+	mockMeasurementCheckout(t);
 	const execute = childProcess.execFileSync;
 	const read = fs.readFileSync;
 	const requests = [];

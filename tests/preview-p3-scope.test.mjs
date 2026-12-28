@@ -57,6 +57,7 @@ import {
 	measurementFile,
 	measurementFixture,
 	minute,
+	mockMeasurementCheckout,
 	postInstallOriginFixture,
 	reviewedP3Fixture,
 	takeoverFixture,
@@ -825,14 +826,7 @@ function protectedTree(t, f, local, lost, checkout) {
 	const read = fs.readFileSync;
 	const tree = new URL("../.github/p3-remaining-6045.json", import.meta.url);
 	const extra = new URL("../" + measurementFile, import.meta.url);
-	if (f.previous) {
-		const stat = fs.lstatSync;
-		t.mock.method(fs, "lstatSync", (path, ...args) =>
-			path?.href === extra.href
-				? { size: f.bytes.length }
-				: stat(path, ...args),
-		);
-	}
+	mockMeasurementCheckout(t, f.previous && f.bytes);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
 		if (f.draft && path === f.draft) f.draftReads++;
 		if (f.previous && path?.href === extra.href) return Buffer.from(f.bytes);
@@ -3025,6 +3019,7 @@ for (const mode of [
 		assert.equal(admit().creation.reviewId, f.priorReview);
 		assert.equal(f.identities, 1);
 		assert.deepEqual(f.reads, probeRoutes(f));
+		assert.throws(() => currentP3Scope(f.executorSha, "acquire"), invalid);
 		f.responses.get("branches/main").commit.sha = f.previous.executorSha;
 		assert.throws(admit, invalid);
 	});

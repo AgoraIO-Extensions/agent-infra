@@ -42,6 +42,7 @@ import {
 } from "../deploy/ack/preview-ordinary-diff.ts";
 import { p3Application } from "../deploy/ack/preview-p3-sequence.ts";
 import { previewDeploymentPrincipal } from "../deploy/ack/preview-slot-writer.ts";
+import { mockMeasurementCheckout } from "./support/p3-reviewed-scope.mjs";
 
 const repository = "AgoraIO-Extensions/agent-infra";
 const privateCommit = "b".repeat(40);
@@ -524,6 +525,7 @@ for (const ordinary of [false, true]) {
 		}
 	});
 	test(`installed supply: ${stage} preserves the version and all original source links`, async (t) => {
+		mockMeasurementCheckout(t);
 		const f = installedSupply(t, ordinary);
 		const encoded = encode({ operation: "1".repeat(64) });
 		const initialRegistry = { source: f.source, encoded };
