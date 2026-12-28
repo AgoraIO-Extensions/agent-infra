@@ -439,10 +439,12 @@ function previewData(work: string, config: string, slot: PreviewSlot, env: NodeJ
 			sourceIdentity,
 			initialRegistry(scope: P3Scope, previous: string, id: { run: string; attempt: string }) {
 				const encoded = source[initialRegistryKey];
-				if (encoded === undefined) return;
-				const origin = initialRegistryOrigin(decoded.package, sourceIdentity.uid, encoded);
-				check(!secret.metadata.deletionTimestamp && origin.reviewId === scope.reviewId && origin.executorSha === scope.executorSha &&
-					origin.previousVersion === previous);
+				if (encoded === undefined) {
+					check(!scope.creation);
+					return;
+				}
+				const origin = initialRegistryOrigin(decoded.package, sourceIdentity.uid, encoded, scope);
+				check(!secret.metadata.deletionTimestamp && origin.previousVersion === previous);
 				return initialRegistryPublication(sourceIdentity, packageDigest, encoded, id.run, id.attempt);
 			},
 			sourceAnnotations: { ...(secret.metadata.annotations ?? {}) },
@@ -973,6 +975,7 @@ export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
 		const sequence = requested
 			? sequenceInput(data, getSecret(config, "p3-deploy-input", env), id, dispatchSha(env)!, reviewed) : undefined;
+		if (scope?.creation) check(sequence?.stage === "install" && data.initialRegistry?.(scope, sequence.previousVersion, id));
 		data.current();
 		sequence?.initialWindow?.check();
 		sequence?.postInstall?.sameWriter(env);
@@ -1078,6 +1081,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		data.current();
 		const initialRegistrySha256 = scope && transition?.stage === "install"
 			? data.initialRegistry?.(scope, transition.previousVersion, id) : undefined;
+		if (scope?.creation) check(initialRegistrySha256);
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
 			...(initialRegistrySha256 && { initialRegistrySha256 }),
@@ -1245,15 +1249,17 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 			if (scope) check(Object.entries(files).every(([path, content]) => path === previewConfigurationVersionPath ||
 				path === previewConfigurationArchivePath || archived.package.files[path] === content));
 			check(files[initialEvidenceFile] === archived.package.files[initialEvidenceFile]);
+			if (scope?.creation) check(bind.initialRegistrySha256 !== undefined);
 			if (scope && bind.initialRegistrySha256 !== undefined) {
 				check(typeof bind.initialRegistrySha256 === "string" && /^[a-f0-9]{64}$/u.test(bind.initialRegistrySha256));
 				registryReads.set(window, async (link, writer, registration, name) => {
 					window.check();
 					check(writer.runId === id.run && writer.attempt === id.attempt && link && typeof link === "object" &&
-						"encoded" in link && typeof link.encoded === "string" && isDeepStrictEqual(link, { source: bind.sourceIdentity, encoded: link.encoded }) &&
+						"encoded" in link && typeof link.encoded === "string");
+					check(isDeepStrictEqual(link, { source: bind.sourceIdentity, encoded: link.encoded }) &&
 						initialRegistryPublication(bind.sourceIdentity, archived.binding.packageSha256, link.encoded, id.run, id.attempt) === bind.initialRegistrySha256);
-					const origin = initialRegistryOrigin(archived.package, bind.sourceIdentity.uid, link.encoded);
-					check(origin.reviewId === scope.reviewId && origin.executorSha === scope.executorSha && origin.previousVersion === bind.previousVersion);
+					const origin = initialRegistryOrigin(archived.package, bind.sourceIdentity.uid, link.encoded, scope);
+					check(origin.previousVersion === bind.previousVersion);
 					// Check the sealed declaration, not just the projected files and a
 					// supplier's matching registration. This uses no additional GET.
 					const { matchesP3MaterialBinding } = await import("./preview-deploy-materials.ts");

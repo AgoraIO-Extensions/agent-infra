@@ -39,6 +39,7 @@ const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
 const permitPath = ".github/p3-release-6045.json";
 const remainingPath = ".github/p3-remaining-6045.json";
+const measurementPath = ".github/p3-measurement-6045.json";
 const programRoot = join(import.meta.dirname, "../..");
 const programs = [
 	"scripts/dev-agents/p3-release.mjs",
@@ -1938,6 +1939,7 @@ export function readP3InstalledApply(seen = new Set()) {
 			materialVersion: review.scope.materialVersion,
 			reviewId: review.scope.reviewId,
 			reviewBlob: review.scope.blob,
+			...(review.scope.creation && { creation: review.scope.creation }),
 			installationSha256: review.scope.installationSha256,
 			namespaceUidSha256: review.scope.namespaceUidSha256,
 			bindingSha256: caller.bindingSha256,
@@ -2281,12 +2283,16 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 	if (review) review.check("deploy", at, intent.until);
 	else checkTime(at, permit.start);
 	assert(at <= live.now());
+	const approval = review?.scope.creation
+		? measurementPath
+		: remaining
+			? remainingPath
+			: permitPath;
 	const revoked =
 		owner.revokedAt !== null
 			? owner.revokedAt >= Math.floor(at / 1000) * 1000 &&
 				owner.revokedAt <= live.now()
-			: command.action === "cancel" &&
-				removed(get, permit.merge, remaining ? remainingPath : permitPath);
+			: command.action === "cancel" && removed(get, permit.merge, approval);
 	return {
 		id,
 		stem,

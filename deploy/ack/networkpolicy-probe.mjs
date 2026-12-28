@@ -1035,11 +1035,13 @@ function checksAgentAdmission(namespace) {
 	return verifyAgentAdmissionSlot(namespace, process.env.ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION) === "p3";
 }
 
-async function inputs(namespace, kubectl, command, readChart) {
+async function inputs(namespace, kubectl, command, readChart, dir, argv) {
 	if (process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 		try {
 			const { initialProbeInputs } = await import("./preview-initial-network.ts");
-			return initialProbeInputs(process.env, kubectl, readChart, command);
+			return initialProbeInputs(process.env, kubectl, readChart, command, {
+				dir, command, node: Number(option(argv, "node")), step: option(argv, "step"),
+			});
 		} catch { fail("PREVIEW_INITIAL_NETWORK_INVALID"); }
 	}
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
@@ -1134,7 +1136,7 @@ function verifyInitialPlan(prepared, dir, run, command) {
 	checkInitialReads(prepared, dir, run, command);
 }
 
-async function sealInitialPackage(prepared, dir, run, argv) {
+async function sealInitialPackage(prepared, dir, run, argv, confirmed) {
 	// Production and historical probe archives do not include the p3 publisher.
 	const { initialEvidenceFile, verifyInitialEvidence } = await import("./preview-initial-evidence.ts");
 	const { parsePreviewConfigurationPackage, previewConfigurationPackageBinding } = await import("./preview-configuration-package.ts");
@@ -1176,8 +1178,10 @@ async function sealInitialPackage(prepared, dir, run, argv) {
 	const finish = beginInitialReceiptUse(dir, run);
 	prepared.window.check();
 	if (!(Date.now() < Date.parse(evidence.expiresAt))) fail("PREVIEW_INITIAL_NETWORK_INVALID");
-	writeFileSync(output, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+	const sealed = Buffer.from(JSON.stringify(value));
+	writeFileSync(output, sealed, { mode: 0o600, flag: "wx" });
 	finish();
+	confirmed?.(sealed);
 	return { status: "sealed", packageSha256: previewConfigurationPackageBinding(value).packageSha256,
 		evidenceSha256, fieldAcceptanceSigned: summary.fieldAcceptanceSigned };
 }
@@ -1208,7 +1212,7 @@ export async function main(argv, io = {}) {
 	}
 	if (command === "render") {
 		if (existsSync(join(dir, "run.json"))) fail("RUN_EXISTS");
-		const prepared = await inputs(namespace, kubectl, command, io.readChart);
+		const prepared = await inputs(namespace, kubectl, command, io.readChart, dir, argv);
 		const settings = {
 			runId: option(argv, "run-id"), variant: option(argv, "variant") ?? "internal-only",
 			port: Number(option(argv, "port") ?? 18080),
@@ -1219,12 +1223,14 @@ export async function main(argv, io = {}) {
 			namespace, image: process.env.NP_PROBE_IMAGE, pullSecret: process.env.NP_PROBE_PULL_SECRET || undefined,
 		});
 		checkInitialReads(prepared, dir, plan.run, command);
+		const finish = prepared.measurement?.enter(plan.run);
 		prepared.window?.check();
 		for (const [file, content] of Object.entries(plan.files)) {
 			mkdirSync(dirname(join(dir, file)), { recursive: true });
 			writeFileSync(join(dir, file), content, { mode: 0o600 });
 		}
 		writeJson(join(dir, "run.json"), plan.run);
+		finish?.();
 		return {
 			status: "rendered",
 			runId: plan.run.runId,
@@ -1240,17 +1246,21 @@ export async function main(argv, io = {}) {
 		if (!run.initialNetwork || !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 		const step = option(argv, "step");
 		if (!["deny", "recovery"].includes(step)) fail("STEP_INVALID");
-		const prepared = await inputs(namespace, kubectl, "retire-" + step, io.readChart);
+		const prepared = await inputs(namespace, kubectl, "retire-" + step, io.readChart, dir, argv);
 		verifyInitialPlan(prepared, dir, run, command);
-		return retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), step, prepared.window);
+		const finish = prepared.measurement?.enter(run);
+		const result = retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), step, prepared.window);
+		finish?.();
+		return result;
 	}
 	if (command === "probe") {
-		let window;
+		let window, finish;
 		if (checksAgentAdmission(namespace) || process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 			const run = loadRun(dir, namespace);
-			const current = await inputs(namespace, kubectl, command, io.readChart);
+			const current = await inputs(namespace, kubectl, command, io.readChart, dir, argv);
 			window = current.window;
 			verifyInitialPlan(current, dir, run, command);
+			finish = current.measurement?.enter(run);
 			if (run.platformAgentAdmissionSha256 !== current.platformAgentAdmissionSha256 ||
 				run.renderedManifestSha256 !== sha256(current.renderedManifest)) fail("INPUTS_CHANGED_SINCE_RENDER");
 		}
@@ -1272,6 +1282,7 @@ export async function main(argv, io = {}) {
 				? Number(option(argv, "settle-seconds")) * 1000
 				: undefined,
 		});
+		finish?.();
 		return {
 			status: "recorded",
 			node: index,
@@ -1283,10 +1294,11 @@ export async function main(argv, io = {}) {
 	}
 	if (command === "assemble" || command === "seal") {
 		if (command === "seal" && !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
-		const prepared = await inputs(namespace, kubectl, command, io.readChart);
+		const prepared = await inputs(namespace, kubectl, command, io.readChart, dir, argv);
 		const run = loadRun(dir, namespace);
 		verifyInitialPlan(prepared, dir, run, command);
-		if (command === "seal") return sealInitialPackage(prepared, dir, run, argv);
+		const finish = prepared.measurement?.enter(run);
+		if (command === "seal") return sealInitialPackage(prepared, dir, run, argv, finish);
 		const { evidence, summary } = collectValidatedEvidence({
 			dir,
 			kubectl,
@@ -1310,7 +1322,9 @@ export async function main(argv, io = {}) {
 			});
 		}
 		prepared.window?.check();
-		return writeAssembledEvidence(dir, evidence, summary);
+		const result = writeAssembledEvidence(dir, evidence, summary);
+		finish?.();
+		return result;
 	}
 	if (command === "cleanup") return cleanup({ dir, kubectl, namespace });
 	return fail("COMMAND_UNKNOWN");

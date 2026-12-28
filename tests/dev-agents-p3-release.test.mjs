@@ -33,6 +33,7 @@ import {
 	previewConfigurationVersionPath,
 	provisionPreviewConfigurationFile,
 } from "../deploy/ack/preview-configuration-package.ts";
+import { initialInputsSha256 } from "../deploy/ack/preview-initial-evidence.ts";
 import {
 	ordinaryDiffDigest,
 	ordinaryPackageSnapshot,
@@ -64,6 +65,8 @@ import {
 import { historyFixture } from "./support/p3-executor-history.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 import {
+	measurementFile,
+	measurementFixture,
 	postInstallOriginFixture,
 	reviewedP3Fixture,
 } from "./support/p3-reviewed-scope.mjs";
@@ -3109,10 +3112,10 @@ const remainingPrograms = [
 	"deploy/ack/preview-ordinary-diff.ts",
 ];
 const namespaceUid = "70707070-7070-4070-8070-707070707070";
-function remainingInstall(t, change, now) {
+function remainingInstall(t, change, now, fixture = reviewedP3Fixture) {
 	const f = nativeCaller(t, historicalPairs(t));
 	const { facts, sources, state, originals, dir } = f;
-	const review = reviewedP3Fixture({
+	const review = fixture({
 		bindingSha256: dispatchFingerprint(facts.dispatch, thread, workspace),
 		namespaceUid,
 		now,
@@ -4556,23 +4559,29 @@ async function currentSource(
 		dispatched = false,
 		trial,
 		large = false,
+		measured = false,
 	} = {},
 ) {
 	isolateCurrent(t);
 	const originalExec = childProcess.execFileSync;
 	const attach = await installerSelector(t, dispatched);
-	const installedAt = Date.parse("2026-12-25T23:59:30Z");
+	const installedAt = Date.parse(
+		measured ? "2026-12-29T09:00:00Z" : "2026-12-25T23:59:30Z",
+	);
 	const f = remainingInstall(
 		t,
-		(record) => {
-			record.expiresAt = installedAt + 900000;
-		},
+		measured
+			? undefined
+			: (record) => {
+					record.expiresAt = installedAt + 900000;
+				},
 		installedAt,
+		measured ? measurementFixture : reviewedP3Fixture,
 	);
 	const { facts, state, review } = f;
 	const { installationId, clusterUid, record, executorSha } = review;
 	const { materialVersion, configurationVersion, namespace } = record;
-	const { reviewId } = readReviewedP3Scope(
+	const { reviewId, creation } = readReviewedP3Scope(
 		review.get,
 		executorSha,
 		"reserve",
@@ -4710,6 +4719,16 @@ async function currentSource(
 			);
 		}
 	}
+	if (measured)
+		before.files[".secrets/p3/evidence.json"] = b64({
+			namespace: {
+				initialNetwork: {
+					applicationSha: source,
+					executorSha,
+					inputsSha256: initialInputsSha256(before),
+				},
+			},
+		});
 	const archived = gzipSync(JSON.stringify(before), { level: 1 });
 	const originalBinding = previewConfigurationPackageBinding(before, archived);
 	const configuration = originalBinding.packageSha256;
@@ -4801,14 +4820,14 @@ async function currentSource(
 	const operation = initialRegistryOperation(
 		before,
 		sourceIdentity.uid,
-		reviewId,
-		executorSha,
+		creation?.reviewId ?? reviewId,
+		creation?.executorSha ?? executorSha,
 		binding.previousVersion,
 	);
 	const receipt = hash("test create receipt");
 	const retained = b64({
-		reviewId,
-		executorSha,
+		reviewId: creation?.reviewId ?? reviewId,
+		executorSha: creation?.executorSha ?? executorSha,
 		previousVersion: binding.previousVersion,
 		operation,
 		receipt,
@@ -7496,4 +7515,72 @@ test("installer readbacks: a genuine later readback is never part of the initial
 			f.untouched();
 		});
 	}
+});
+
+for (const removed of [remainingPath, measurementFile]) {
+	test(
+		"6169 cancellation follows only the live addition: " + removed,
+		async (t) => {
+			const f = remainingInstall(t, undefined, undefined, measurementFixture);
+			const { state, review, facts, prefix } = f;
+			assert.equal(await f.reserve(), null);
+			state.onSubmit = () => {
+				facts.branch = { name: "main", protected: true, commit: { sha: blob } };
+				state.additional = new Map([
+					[prefix + "branches/main", facts.branch],
+					[
+						prefix +
+							"commits?sha=" +
+							blob +
+							"&path=" +
+							remainingPath +
+							"&per_page=2",
+						[{ sha: blob }, { sha: review.previous.executorSha }],
+					],
+					[
+						prefix +
+							"commits?sha=" +
+							blob +
+							"&path=" +
+							measurementFile +
+							"&per_page=2",
+						[
+							...(removed === measurementFile ? [{ sha: blob }] : []),
+							{ sha: review.executorSha },
+						],
+					],
+					[
+						prefix + "commits/" + blob,
+						{ sha: blob, files: [{ filename: removed, status: "removed" }] },
+					],
+				]);
+			};
+			const observed = await f.submit();
+			if (removed === measurementFile)
+				assert.equal(observed.cancellation, "accepted");
+			else assert.equal(observed.submission, "received");
+			await assert.rejects(f.submit());
+			await f.reconcile();
+			assert.equal(state.posts.length, removed === measurementFile ? 2 : 1);
+			f.untouched();
+		},
+	);
+}
+
+test("6169 installed Apply keeps the original create and independently selects the new review", async (t) => {
+	const f = await currentSource(t, { measured: true, trial: () => {} });
+	const origin = JSON.parse(
+		Buffer.from(f.old.data[initialRegistryKey], "base64"),
+	);
+	assert.equal(origin.executorSha, f.review.previous.executorSha);
+	assert.notEqual(origin.executorSha, f.review.executorSha);
+	const written = await f.provision();
+	assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);
+	assert.equal(
+		f.io.current.data[initialRegistryKey],
+		f.old.data[initialRegistryKey],
+	);
+	assert.deepEqual(await f.provision(), written);
+	assert.equal(f.io.puts.length, 1);
+	f.untouched();
 });

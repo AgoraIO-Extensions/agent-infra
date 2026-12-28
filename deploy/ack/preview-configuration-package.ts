@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createPublicKey } from "node:crypto";
+import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, readdirSync } from "node:fs";
@@ -10,6 +11,7 @@ import { assertP3InstallInputs, p3Application, p3PackageStage, requireP3Recovery
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { initialEvidenceFile, initialInputsSha256, verifyInitialEvidence } from "./preview-initial-evidence.ts";
+import { hasReviewedMeasurement, type P3Scope } from "./preview-p3-scope.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { ordinaryDiffStage, parsePreviewOrdinaryDiff, previewOrdinaryDiffError, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
@@ -376,7 +378,7 @@ function sourceSecret(kube: Kube): Secret | undefined {
 
 // Match the published request and its original archive to the protected
 // source. Apply success must be checked separately against the writer.
-function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof currentConfiguration>) {
+function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof currentConfiguration>, reviewed?: InstallReview) {
 	const invalid = "PREVIEW_ORDINARY_STAGE_UNAVAILABLE";
 	const read = () => {
 		const secret: Secret = JSON.parse(kube(["get", "secret", "p3-deploy-input", "-n", previewConfigurationControlNamespace, "-o", "json"]));
@@ -423,8 +425,8 @@ function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof
 			Object.hasOwn(binding, "initialRegistrySha256") || Object.hasOwn(binding, "reviewId"))) {
 			const { uid, resourceVersion } = source.metadata!;
 			assert(retained && uid && resourceVersion && previousRun === 51381248649, invalid);
-			const origin = initialRegistryOrigin(prior.package, uid, retained);
-			assert(origin.previousVersion === previousVersion && origin.reviewId === binding.reviewId &&
+			const origin = initialRegistryOrigin(prior.package, uid, retained, reviewed);
+			assert(origin.previousVersion === previousVersion && (reviewed?.reviewId ?? origin.reviewId) === binding.reviewId &&
 				initialRegistryPublication({ uid, resourceVersion }, prior.binding.packageSha256, retained, run, "1") ===
 					binding.initialRegistrySha256, invalid);
 		}
@@ -451,6 +453,7 @@ function currentConfiguration(secret: Secret, reviewed?: ReviewedPackage) {
 // This key belongs to the installer's named source, never to the archive.
 // Neither the package nor the later dispatch can provide a create response.
 export const initialRegistryKey = "initial-registry.json";
+type InstallReview = Pick<P3Scope, "reviewId" | "executorSha" | "creation">;
 type Origin = { reviewId: string; executorSha: string; previousVersion: string; operation: string; receipt: string; supplied: string };
 type SourceIdentity = { uid: string; resourceVersion: string };
 const invalidOrigin = "PREVIEW_INITIAL_REGISTRY_INVALID";
@@ -461,13 +464,28 @@ export function initialRegistryOperation(value: PreviewConfigurationPackageV1, u
 	return packageSha256(Buffer.from(JSON.stringify(["p3-install", p3Application, uid, previousVersion, reviewId, executorSha, initialInputsSha256(value)])));
 }
 
-export function initialRegistryOrigin(value: PreviewConfigurationPackageV1, uid: string, encoded: string) {
+// The original holders have the old draft and recompute the operation.
+// Hosted readers have only the retained six fields, their own checked
+// measurement and the original publication commitment. They must never
+// reconstruct historical inputs from the new package (even if unchanged).
+export function initialRegistryOrigin(value: PreviewConfigurationPackageV1, uid: string, encoded: string, reviewed?: InstallReview) {
 	const bytes = base64(encoded);
 	const { reviewId, executorSha, previousVersion, operation, receipt, supplied }: Origin = JSON.parse(bytes.toString("utf8"));
 	const origin = { reviewId, executorSha, previousVersion, operation, receipt, supplied };
+	const original = reviewed?.creation ?? reviewed;
+	if (original) assert(original.executorSha === executorSha && original.reviewId === reviewId, invalidOrigin);
 	assert(Object.values(origin).every(field => typeof field === "string") && bytes.equals(Buffer.from(JSON.stringify(origin))) &&
-		operation === initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion) &&
-		[receipt, supplied].every(field => /^[a-f0-9]{64}$/u.test(field)), invalidOrigin);
+		[operation, receipt, supplied].every(field => /^[a-f0-9]{64}$/u.test(field)), invalidOrigin);
+	if (!reviewed?.creation) {
+		assert(operation === initialRegistryOperation(value, uid, reviewId, executorSha, previousVersion), invalidOrigin);
+	} else {
+		// Post-install checks the same binding after the network result expired.
+		const evidence = JSON.parse(base64(value.files[initialEvidenceFile]).toString("utf8")).namespace.initialNetwork;
+		assert(uuid.test(uid) && uuid.test(previousVersion) && previousVersion !== value.version && value.namespaceUid &&
+			reviewed.executorSha !== executorSha && reviewed.reviewId !== reviewId &&
+			evidence.executorSha === reviewed.executorSha && evidence.applicationSha === p3Application &&
+			evidence.inputsSha256 === initialInputsSha256(value), invalidOrigin);
+	}
 	return origin;
 }
 
@@ -491,11 +509,22 @@ export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewCon
 	return secret.metadata!.uid;
 }
 
+function measurementCheck() {
+	const { configureMeasurement }: typeof import("./preview-reviewed-measurement.ts") =
+		createRequire(import.meta.url)("./preview-reviewed-measurement.ts");
+	return configureMeasurement();
+}
+
 export function provisionPreviewConfigurationPackage(
 	packageInput: PreviewConfigurationPackageV1 | Uint8Array,
 	kube: Kube,
 	expected?: { version?: string; resourceVersion?: string },
 ) {
+	return replaceConfiguration(packageInput, kube, expected);
+}
+
+function replaceConfiguration(packageInput: PreviewConfigurationPackageV1 | Uint8Array, kube: Kube,
+	expected?: { version?: string; resourceVersion?: string }, reviewed?: ReturnType<typeof measurementCheck>) {
 	const bytes = packageInput instanceof Uint8Array ? Buffer.from(packageInput) : encodePreviewConfigurationPackage(packageInput);
 	const value = parsePreviewConfigurationPackage(bytes.toString("base64"));
 	assert(value.slot === "p3" && value.namespace === previewNamespace("p3"));
@@ -519,6 +548,7 @@ export function provisionPreviewConfigurationPackage(
 	// A replacement cannot opt out of continuity by stripping the descriptor.
 	assert(!previousEncoded || ordinaryEncoded, "PREVIEW_ORDINARY_CONTINUATION_INVALID");
 	let beforeReplace: (() => void) | undefined;
+	let measured: ReturnType<ReturnType<typeof measurementCheck>> | undefined;
 	if (ordinaryEncoded) {
 		assert(old, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
 		const ordinary = parsePreviewOrdinaryDiff(JSON.parse(base64(ordinaryEncoded).toString("utf8")));
@@ -574,10 +604,16 @@ export function provisionPreviewConfigurationPackage(
 		const retained = before.data?.[initialRegistryKey];
 		if (!old.binding.namespaceUid && (retained !== undefined || value.namespaceUid && value.files[initialEvidenceFile])) {
 			assert(retained, invalidOrigin);
-			const origin = initialRegistryOrigin(value, before.metadata.uid, retained);
+			if (reviewed || hasReviewedMeasurement()) {
+				assert(!ordinaryEncoded && expected?.version === old.binding.version && value.version !== old.binding.version, invalidOrigin);
+				measured = (reviewed ?? measurementCheck())(value, before, old.binding);
+				beforeReplace = measured.check;
+			}
+			const origin = initialRegistryOrigin(value, before.metadata.uid, retained, measured?.scope);
 			assert(origin.previousVersion === old.binding.version, invalidOrigin);
-			verifyInitialEvidence(value, p3Application, origin.executorSha);
+			if (!measured) verifyInitialEvidence(value, p3Application, origin.executorSha);
 		}
+		assert(!reviewed || measured, invalidOrigin);
 		if (old.binding.version === value.version) {
 			assert(old.binding.packageSha256 === packageSha256(bytes));
 			return old.binding;
@@ -600,7 +636,7 @@ export function provisionPreviewConfigurationPackage(
 				assert(p3PackageStage(value, previous) === next, "PREVIEW_ORDINARY_STAGE_UNAVAILABLE");
 			};
 		}
-	} else assert(!expected?.version);
+	} else assert(!expected?.version && !reviewed);
 	const data = {
 		...Object.fromEntries(Object.entries(before?.data ?? {}).filter(([key]) => !["helm-repository", "helm-deploy-key", "known-hosts"].includes(key))),
 		[previewConfigurationPackageKey]: bytes.toString("base64"),
@@ -630,7 +666,9 @@ export function provisionPreviewConfigurationPackage(
 	// preparation keeps its existing reconciliation contract.
 	if (beforeReplace && (!acknowledged || after.metadata?.annotations?.[previewOrdinaryReclaimAnnotation] !== originalReclaim))
 		throw new Error("PREVIEW_ORDINARY_WRITE_UNCONFIRMED");
-	return currentConfiguration(after).binding;
+	const saved = currentConfiguration(after).binding;
+	measured?.confirm({ uid: before.metadata.uid, resourceVersion: after.metadata!.resourceVersion! });
+	return saved;
 }
 
 // Keep the deployed CLI as the only file-to-source path. Nothing in argv,
@@ -642,11 +680,12 @@ export async function provisionPreviewConfigurationFile() {
 	const { openPostInstallSource } = await import("./preview-p3-post-install.ts");
 	const reviewed = await openPostInstallSource(kube);
 	if (!reviewed) {
+		const measurement = hasReviewedMeasurement() ? measurementCheck() : undefined;
 		protectedPackagePath(packageFile);
 		const value = readPreviewConfigurationPackageFile(packageFile);
-		return provisionPreviewConfigurationPackage(value, kube, version || resourceVersion
+		return replaceConfiguration(value, kube, version || resourceVersion
 			? { ...(version ? { version } : {}), ...(resourceVersion ? { resourceVersion } : {}) }
-			: undefined);
+			: undefined, measurement);
 	}
 	const invalid = "PREVIEW_ORDINARY_SOURCE_INVALID";
 	const uncertain = "PREVIEW_ORDINARY_WRITE_UNCONFIRMED";
@@ -663,7 +702,7 @@ export async function provisionPreviewConfigurationFile() {
 	if (reviewed.observed(source, before.data, { version, resourceVersion })) return readback(before);
 	assert(source.resourceVersion === resourceVersion, invalid);
 	const old = currentConfiguration(before);
-	const published = deployInputBinding(kube, before, old);
+	const published = deployInputBinding(kube, before, old, reviewed.installReview);
 	const retained = before.data[initialRegistryKey];
 	assert(old.binding.version === version && old.binding.namespaceUid && retained && published.stage === "install" &&
 		published.previousRun === 51381248649 && !["ordinarySource", "ordinaryDiffDigest", "ordinaryReclaim"]

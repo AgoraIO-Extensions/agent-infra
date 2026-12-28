@@ -23,6 +23,7 @@ import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialI
 	initialProbeSource, initialScope, initialWriteWindow } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { verifyInitialRegistryDraft } from "./preview-registry-bootstrap.ts";
+import { reviewedProbe, type ProbeInvocation } from "./preview-reviewed-measurement.ts";
 import { installedManifestImages } from "./preview-release.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
 import { inlinePreviewWorkerNetwork, projectPreviewPlacementTokens, projectPreviewRoleConfiguration } from "./preview-render-values.ts";
@@ -207,7 +208,7 @@ const minimumFollowing = {
 };
 
 export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart = initialChart,
-	command: keyof typeof minimumFollowing = "probe") {
+	command: keyof typeof minimumFollowing = "probe", invocation?: ProbeInvocation) {
 	const work = mkdtempSync(join(realpathSync(tmpdir()), "p3-app-"));
 	try {
 		const path = env.ACK_P3_INITIAL_PACKAGE!;
@@ -221,10 +222,13 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 		const action = command === "render" ? "probe" : command === "assemble" ? "seal" : command;
 		const reviewed = initialScope(executorSha, action);
 		if (reviewed) checkProbeBudget(reviewed, minimumFollowing[command]);
-		const window = reviewed ? reviewedP3Window(reviewed) : initialWriteWindow(p3Deadline);
+		const original = reviewed ? reviewedP3Window(reviewed) : initialWriteWindow(p3Deadline);
+		if (reviewed?.creation) assert(invocation?.command === command, initialInvalid);
+		const measurement = reviewed?.creation && reviewedProbe(reviewed, invocation!, path);
+		const window = measurement ? { ...original, check: measurement.check } : original;
 		protectedPackagePath(path);
 		window.check();
-		const bytes = readFileSync(path);
+		const bytes = measurement ? measurement.bytes : readFileSync(path);
 		assert(hash(bytes) === env.ACK_P3_DRAFT_SHA256, initialInvalid);
 		const value = parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8")));
 		if (reviewed) checkInitialPackage(value, reviewed);
@@ -240,7 +244,7 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 			networkSha256: scope.networkSha256, ...pull };
 		window.check();
 		const checkReads = reviewed && ((subsequent: number) => checkProbeBudget(reviewed, subsequent));
-		return { ...scope, initialNetwork, value, window, checkReads, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
+		return { ...scope, initialNetwork, value, window, checkReads, measurement, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }
 
