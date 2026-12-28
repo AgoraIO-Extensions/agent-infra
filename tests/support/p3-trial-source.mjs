@@ -111,6 +111,9 @@ export function trialSource(fault) {
 				),
 			};
 			if (fault === "expired-scope") record.templates[0].expiresAt = now;
+			if (fault === "expiry-at-issuer" || fault === "expiry-at-key")
+				record.templates.find((t) => t.templateId === "codex").expiresAt =
+					now + 1;
 			if (fault === "wrong-selection")
 				record.templates[0].modelOptionId = "test:other";
 			if (fault === "wrong-installation") record.namespaceUid = randomUUID();

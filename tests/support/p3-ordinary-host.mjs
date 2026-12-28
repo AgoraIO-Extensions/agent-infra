@@ -150,6 +150,7 @@ function messages(model) {
 }
 
 function upstream(job, trace, fault) {
+	let attempts = 0;
 	return (url, options) => {
 		const target = new URL(url);
 		assert.equal(target.origin, job.approvedRelayOrigin);
@@ -158,8 +159,15 @@ function upstream(job, trace, fault) {
 		assert.equal(body.model, job.modelId);
 		assert(target.pathname.endsWith(codex ? "/responses" : "/messages"));
 		assert.equal(options.method, "POST");
-		trace("upstream");
-		if (fault === "upstream-failed") return new Response(null, { status: 503 });
+		attempts++;
+		const status =
+			fault === "upstream-failed"
+				? 503
+				: fault === "deny-second" && attempts === 2
+					? 403
+					: 200;
+		trace("upstream", { status });
+		if (status !== 200) return new Response(null, { status });
 		const stream = codex
 			? [
 					{ type: "response.output_text.delta", delta: "READY" },
@@ -181,8 +189,9 @@ function upstream(job, trace, fault) {
 	};
 }
 
-async function responses(permit, model) {
-	const thread_id = randomUUID();
+async function responses(permit, model, native) {
+	const thread_id = native?.threadId ?? randomUUID();
+	const turn_id = native?.turnId ?? thread_id;
 	let text;
 	for (let index = 0; index < 2; index++) {
 		assert.equal(new URL(permit.endpoint).hostname, "127.0.0.1");
@@ -194,7 +203,7 @@ async function responses(permit, model) {
 				"x-client-request-id": thread_id,
 				"x-codex-turn-metadata": JSON.stringify({
 					thread_id,
-					turn_id: thread_id,
+					turn_id,
 				}),
 			},
 			body: JSON.stringify({
@@ -203,6 +212,10 @@ async function responses(permit, model) {
 				reasoning: { effort: "high" },
 			}),
 		});
+		if (native && !response.ok) {
+			await response.body?.cancel();
+			return;
+		}
 		assert.equal(response.status, 200);
 		const frames = (await response.text())
 			.split("\n")
@@ -305,7 +318,65 @@ async function sdkDriver(id, options) {
 	});
 }
 
+// Replace the external app-server only. Acknowledge turn/start before
+// sending model requests through the real Native transport and V4 Host.
+async function codexPeer(configuration) {
+	const { MetadataTransport } = await source("compact-transport.test-support");
+	const peer = new MetadataTransport();
+	peer.options = configuration;
+	peer.modelPages = [configuration.model];
+	peer.threadId = randomUUID();
+	const { threadId } = peer;
+	const turnId = randomUUID();
+	const base = peer.send.bind(peer);
+	peer.send = async (frame) => {
+		const answer = (result) => peer.push({ id: frame.id, result });
+		if (frame.method === "thread/start")
+			return answer({ thread: { id: threadId } });
+		if (frame.method === "thread/turns/list") {
+			assert.equal(frame.params.threadId, threadId);
+			return answer({ data: peer.turns });
+		}
+		if (frame.method !== "turn/start") return base(frame);
+		assert.equal(frame.params.threadId, threadId);
+		assert.equal(peer.turns.length, 0);
+		const turn = { id: turnId, status: "inProgress", items: [] };
+		peer.turns = [turn];
+		answer({ turn });
+		peer.push({ method: "turn/started", params: { threadId, turn } });
+		const { endpoint, credential } = configuration.modelAccess;
+		const permit = { endpoint, proxyToken: credential };
+		void responses(permit, frame.params.model, { threadId, turnId })
+			.then((delta) => {
+				if (delta)
+					peer.push({
+						method: "item/agentMessage/delta",
+						params: { threadId, turnId, itemId: randomUUID(), delta },
+					});
+				const end = { ...turn, status: delta ? "completed" : "failed" };
+				peer.turns = [end];
+				peer.push({
+					method: "turn/completed",
+					params: { threadId, turn: end },
+				});
+			})
+			.catch(() => peer.close());
+	};
+	return peer;
+}
+
 async function nativeDriver(id, options, fault) {
+	if (id === "codex") {
+		const { CodexRuntimeDriver } = await source("codex-runtime-driver");
+		return CodexRuntimeDriver.openWithBridge(
+			{
+				...options,
+				nativeLane: "official-model-only",
+				authorizeExternalAction: options.authorizeModelAction,
+			},
+			codexPeer,
+		);
+	}
 	if (id === "claude")
 		return (await source("claude-runtime-driver")).ClaudeRuntimeDriver.open(
 			options,

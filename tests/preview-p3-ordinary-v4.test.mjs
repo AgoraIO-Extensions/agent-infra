@@ -518,6 +518,15 @@ async function run(
 			);
 		}
 	}
+	if (!fault && error !== state.stop)
+		t.diagnostic(
+			JSON.stringify({
+				failures: logs().flatMap(
+					(line) => line.match(/stage=[a-z-]+ code=[A-Z_]+/g) ?? [],
+				),
+				observed: rows.map(({ step }) => step),
+			}),
+		);
 	if (!fault) assert.equal(error, state.stop);
 	else if (fault === "raw-drift")
 		assert.equal(error?.message, "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
@@ -645,12 +654,29 @@ async function run(
 			fault === "lost-terminal" ||
 			fault === "wrong-model" ||
 			fault === "unsettled-pi" ||
+			fault === "deny-second" ||
 			fault === "upstream-failed";
-		assert.equal(on("key").length, Number(delivered || fault === "wrong-key"));
-		assert.deepEqual(
-			on("sync-open").map((row) => row.pid),
-			on("key").map((row) => row.pid),
-		);
+		if (supply) {
+			// Observe the real projection, not the fixture's admission callbacks.
+			for (const step of ["connected", "current", "key", "material"])
+				assert.equal(on(step).length, 0);
+			const sequence = ["intent", "issuer-open", "sync-open", "host"];
+			const actual = own.filter(({ step }) => sequence.includes(step));
+			assert.deepEqual(
+				actual.map(({ step }) => step),
+				sequence.slice(0, delivered ? 4 : fault === "expiry-at-key" ? 3 : 2),
+			);
+			for (const row of actual) assert.equal(row.pid, on("inner")[0].pid);
+		} else {
+			assert.equal(
+				on("key").length,
+				Number(delivered || fault === "wrong-key"),
+			);
+			assert.deepEqual(
+				on("sync-open").map((row) => row.pid),
+				on("key").map((row) => row.pid),
+			);
+		}
 		for (const current of on("current")) assert.equal(current.template, name);
 		assert.equal(
 			on("late-refused").length,
@@ -658,7 +684,7 @@ async function run(
 		);
 		assert.equal(
 			on("duplicate-refused").length,
-			Number(delivered && name === "codex"),
+			Number(!supply && delivered && name === "codex"),
 		);
 		assert.equal(on("host").length, Number(delivered));
 		const deniedRead = failure && fault === "expired-read";
@@ -690,7 +716,7 @@ async function run(
 		}
 		const counts = [
 			"current",
-			"key",
+			"sync-open",
 			"authorize",
 			"upstream",
 			"host",
@@ -731,14 +757,14 @@ async function run(
 				assert.equal(
 					on("current").length,
 					Number(
-						![
-							"unavailable",
-							"issuer-only",
-							"no-receiver",
-							"different-model",
-							"expired",
-							"duplicate-at-intent",
-						].includes(fault),
+						!supply &&
+							![
+								"unavailable",
+								"no-receiver",
+								"different-model",
+								"expired",
+								"duplicate-at-intent",
+							].includes(fault),
 					),
 				);
 			} else if (poll) {
@@ -755,6 +781,34 @@ async function run(
 			} else if (fault === "lost-terminal") {
 				assert.equal(on("terminal")[0].status, "completed");
 				assert.equal(on("model").length, 1);
+			} else if (fault === "deny-second") {
+				assert.equal(on("authorize").length, 2);
+				assert.deepEqual(
+					on("upstream").map((row) => row.status),
+					[200, 403],
+				);
+				assert.deepEqual(
+					on("model").map((m) => m.usage),
+					[{ inputTokens: 10, outputTokens: 2 }],
+				);
+				assert.deepEqual(
+					on("phase").map((row) => row.phase),
+					["intent", "started", "completed", "intent", "started", "failed"],
+				);
+				for (const field of ["operation", "attempt"]) {
+					const observed = on("phase").map((row) => row[field]);
+					const [first, , , second] = observed;
+					assert.notEqual(first, second);
+					assert.deepEqual(observed, [
+						first,
+						first,
+						first,
+						second,
+						second,
+						second,
+					]);
+				}
+				assert.match(text, /code=TEMPLATE_PREFLIGHT_MODEL_FACT_FAILED/);
 			} else if (fault === "upstream-failed") {
 				assert.equal(on("upstream").length, 1);
 				assert.equal(on("model").length, 0);
@@ -786,7 +840,8 @@ async function run(
 			continue;
 		}
 		const count = i === 0 ? 2 : 1;
-		for (const step of ["current", "inner-result", "outer-result", "terminal"])
+		assert.equal(on("current").length, Number(!supply));
+		for (const step of ["inner-result", "outer-result", "terminal"])
 			assert.equal(on(step).length, 1);
 		for (const step of ["authorize", "upstream", "model"])
 			assert.equal(on(step).length, count);
@@ -891,9 +946,15 @@ async function run(
 		assert.equal(activated, launched.length + Number(beforeLaunch));
 	}
 }
+test("ordinary V4 protected supply: issuer-only, four Native Turns", (t) =>
+	run(t, false, undefined, "codex", { supply: trialSource() }));
+test("ordinary V4 protected supply: lost terminal stops the batch", (t) =>
+	run(t, false, "lost-terminal", "claude", { supply: trialSource() }));
 for (const fault of [
 	"four-bindings",
-	"issuer-only",
+	"deny-second",
+	"expiry-at-issuer",
+	"expiry-at-key",
 	"expired-scope",
 	"wrong-selection",
 	"outside-native",
