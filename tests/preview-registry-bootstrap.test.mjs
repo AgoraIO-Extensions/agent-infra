@@ -1459,7 +1459,7 @@ async function registryProcess() {
 	const { default: assert } = await import("node:assert/strict");
 	const { pathToFileURL } = await import("node:url");
 	const fromRoot = (name) => pathToFileURL(join(process.cwd(), name)).href;
-	const { reviewedP3Fixture } = await import(
+	const { mockMeasurementCheckout, reviewedP3Fixture } = await import(
 		fromRoot("tests/support/p3-reviewed-scope.mjs")
 	);
 	const request = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -1528,6 +1528,7 @@ async function registryProcess() {
 					}
 				: from(url);
 	}
+	mockMeasurementCheckout();
 	fs.readFileSync = (file, ...args) =>
 		file?.href?.endsWith("/.github/p3-remaining-6045.json")
 			? f.bytes

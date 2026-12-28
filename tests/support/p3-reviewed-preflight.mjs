@@ -6,7 +6,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { historyFixture } from "./p3-executor-history.mjs";
-import { at, fullSchedule, reviewedP3Fixture } from "./p3-reviewed-scope.mjs";
+import {
+	at,
+	fullSchedule,
+	mockMeasurementCheckout,
+	reviewedP3Fixture,
+} from "./p3-reviewed-scope.mjs";
 
 const options = {
 	clusterUid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -73,6 +78,7 @@ export function reviewedTransport(
 			syncBuiltinESMExports();
 		});
 	replace(Date, "now", () => at);
+	mockMeasurementCheckout(t);
 	replace(fs, "readFileSync", (path, ...args) =>
 		path?.href === addition.href
 			? read(join(history.location(), ".github/p3-remaining-6045.json"))

@@ -316,6 +316,30 @@ export function fullSchedule({ until = at(30, 45), ...options } = {}) {
 // All installation fields and both files are synthetic. Only the public
 // identification of the one historical review is shared with production.
 export const measurementFile = ".github/p3-measurement-6045.json";
+
+// The optional addition belongs to this reviewed checkout, not the tree
+// running the tests. Keep all other filesystem calls on their real paths.
+export function mockMeasurementCheckout(t, bytes) {
+	const extra = new URL("../../" + measurementFile, import.meta.url);
+	const stat = fs.lstatSync;
+	const lookup = (file, ...args) => {
+		if (file?.href !== extra.href) return stat(file, ...args);
+		assert.deepEqual(args, [{ throwIfNoEntry: false }]);
+		return bytes && { size: bytes.length };
+	};
+	if (t) {
+		const method = t.mock.method(fs, "lstatSync", lookup);
+		t.after(() => {
+			method.mock.restore();
+			syncBuiltinESMExports();
+		});
+	} else {
+		// A standalone --import fixture lives only for this child process.
+		fs.lstatSync = lookup;
+	}
+	syncBuiltinESMExports();
+}
+
 export function takeoverFixture(options) {
 	return measurementFixture({ ...options, takeoverStart: 1798470000000 });
 }

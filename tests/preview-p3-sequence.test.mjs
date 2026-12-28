@@ -43,6 +43,7 @@ import {
 	measureInitialNetwork,
 } from "./support/p3-initial-network.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
+import { mockMeasurementCheckout } from "./support/p3-reviewed-scope.mjs";
 import { publisher } from "./support/preview-input-publisher.mjs";
 import {
 	at,
@@ -270,6 +271,7 @@ test("the existing precheck derives initial p3 installation from protected names
 		() => checkBrowserSiteBeforeImages(env),
 		/PREVIEW_INITIAL_NETWORK_INVALID/,
 	);
+	mockMeasurementCheckout(t);
 	const network = await measureInitialNetwork(t, f, env);
 	assert.deepEqual(x.dispatches, []);
 	assert.deepEqual(x.prior, []);

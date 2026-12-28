@@ -1531,6 +1531,8 @@ test("p3 provision checks the real owner-only inbox before contacting the cluste
 		const res = spawnSync(
 			process.execPath,
 			[
+				"--import",
+				new URL("./support/p3-original-checkout.mjs", import.meta.url).href,
 				"deploy/ack/preview-configuration-package.ts",
 				"provision",
 				"p3",
