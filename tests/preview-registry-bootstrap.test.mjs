@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -18,6 +19,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { previewChartDocuments } from "../deploy/ack/preview-chart.ts";
 import {
 	configurationArchiveBytes,
+	initialRegistryOperation,
 	parsePreviewConfigurationPackage,
 	previewConfigurationArchivePath,
 	previewConfigurationPackageBinding,
@@ -28,6 +30,7 @@ import {
 	initialInputsSha256,
 	initialProbeSource,
 } from "../deploy/ack/preview-initial-evidence.ts";
+import { readReviewedP3Scope } from "../deploy/ack/preview-p3-scope.ts";
 import {
 	assertP3InstallInputs,
 	p3Application,
@@ -39,11 +42,17 @@ import {
 	verifyRenderedPreviewRegistry,
 } from "../deploy/ack/preview-registry-bootstrap.ts";
 import {
+	parseSessionAdmissionPlan,
+	sessionAdmissionResources,
+} from "../deploy/ack/preview-session-admission.ts";
+import {
 	initialRegistryComparison,
 	retainInitialRegistryCreation,
+	suppliedInitialRegistry,
 } from "../deploy/ack/registry-bootstrap.ts";
 import { networkPolicySpecSha256V1 } from "../packages/platform-core/src/workload-network-policy.ts";
 import { approvedBytes } from "./support/p3-preview-release.mjs";
+import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
 
 const target = {
 	namespace: "agent-infra-preview-p2",
@@ -1480,7 +1489,17 @@ async function registryProcess() {
 	const writer = phase === "writer";
 	const publisher = phase === "publish" || phase === "precheck";
 	let rival;
+	// Another process sees the same unreserved configuration and supplier.
+	const compete = () => {
+		rival = JSON.parse(
+			execute(process.execPath, process.execArgv, {
+				input: JSON.stringify({ ...request, fault: undefined }),
+				stdio: "pipe",
+			}),
+		);
+	};
 	let requested;
+	let disconnect;
 	let history;
 	if (writer || publisher) {
 		const { historyFixture } = await import(
@@ -1517,20 +1536,22 @@ async function registryProcess() {
 		};
 	}
 	child.execFileSync = (file, args, options) => {
-		if (request.cli) {
-			assert.equal(file, "kubectl");
-			assert.deepEqual(args.slice(0, 3), [
-				"--kubeconfig",
-				join(root, "client"),
-				"--request-timeout=20s",
-			]);
-			return kube(args.slice(3), options.input);
-		}
 		if (file === "/usr/bin/curl") {
 			const json = JSON.stringify(f.get(args.at(-1).split("agent-infra/")[1]));
 			return (
 				json + (args.at(-2) === "\n%{http_code}" ? "\n200" : "\n200 core 60 59")
 			);
+		}
+		if (request.cli && file === "kubectl") {
+			assert.deepEqual(args.slice(0, 3), [
+				"--kubeconfig",
+				join(
+					root,
+					installer ? ".local/state/agent-infra/ack/p3.config" : "client",
+				),
+				"--request-timeout=20s",
+			]);
+			return kube(args.slice(3), options.input);
 		}
 		if (file === "kubectl") {
 			assert(publisher || writer);
@@ -1748,14 +1769,15 @@ async function registryProcess() {
 			assert.equal(object.type, "kubernetes.io/dockerconfigjson");
 			assert.deepEqual(Object.keys(object.data), [".dockerconfigjson"]);
 			assert.equal(
-				object.data[".dockerconfigjson"],
-				input["material/node.json"],
+				hash(Buffer.from(object.data[".dockerconfigjson"], "base64")),
+				request.intake.itemSha256,
 			);
 			Object.assign(meta, {
 				uid: "12345678-aaaa-4444-8888-123456789abc",
 				resourceVersion: "42",
 			});
 			put(node, object, "wx");
+			if (fault === "disconnect-after-create") disconnect();
 			if (fault === "lost-create") syntheticLoss();
 			return JSON.stringify(object);
 		}
@@ -1768,16 +1790,7 @@ async function registryProcess() {
 			);
 			assert.equal(record.operation, requested);
 		}
-		if (fault === "race" && !rival) {
-			// Let another installer finish on the very same initial revision.
-			// The first process remains blocked until the second has exited.
-			rival = JSON.parse(
-				execute(process.execPath, process.execArgv, {
-					input: JSON.stringify({ ...request, fault: undefined }),
-					stdio: "pipe",
-				}),
-			);
-		}
+		if (fault === "race" && !rival) compete();
 		const before = get(meta.name);
 		assert.equal(meta.uid, before.metadata.uid);
 		if (
@@ -1793,6 +1806,7 @@ async function registryProcess() {
 			syntheticLoss();
 		meta.resourceVersion = String(Number(meta.resourceVersion) + 1);
 		put(meta.name, object);
+		if (fault === "disconnect-after-reserve") disconnect();
 		if (
 			fault === "lost-reserve" ||
 			fault === "lost-configuration" ||
@@ -1804,50 +1818,183 @@ async function registryProcess() {
 	const principals = await import(
 		fromRoot("deploy/ack/preview-slot-writer.ts")
 	);
+	if (request.intake) {
+		const { provideInitialNodeIntake } = await import(
+			fromRoot("deploy/ack/preview-initial-node-intake.ts")
+		);
+		const { binding, inboxFile, itemSha256 } = request.intake;
+		const scope = (operation) => {
+			assert.equal(operation, binding.operation);
+			return { binding, validFrom: f.now - 1, expiresAt: f.record.expiresAt };
+		};
+		const audit = (step) => {
+			if (request.audit) calls.push([step]);
+			if (fault === "lost-" + step) syntheticLoss();
+		};
+		const protect = (holder) => (operation) => {
+			audit(holder);
+			const reply = {
+				...scope(operation),
+				holder,
+				outsideGroup: 0,
+				inFlight: 0,
+				stopNewUse: true,
+				keepOnDisconnect: true,
+				exclusiveCloseout: true,
+			};
+			if (holder === "cache") {
+				if (fault === "other-plan")
+					reply.binding = {
+						...binding,
+						agentPlanSha256: binding.sessionPlanSha256,
+					};
+				if (fault === "swapped") reply.holder = "admission";
+				if (fault === "still-pending") reply.inFlight = 1;
+				if (fault === "auto-release") reply.keepOnDisconnect = false;
+				if (fault === "no-closeout") delete reply.exclusiveCloseout;
+				if (fault === "wrong-id")
+					reply.binding = { ...binding, operation: "0".repeat(64) };
+				if (fault === "stale") reply.expiresAt = f.now;
+				if (fault === "accessor-hold")
+					Object.defineProperty(reply, "outsideGroup", {
+						get() {
+							calls.push(["getter"]);
+							return 0;
+						},
+					});
+			} else {
+				if (fault === "other-slot")
+					reply.binding = { ...binding, namespace: "agent-infra-preview-p2" };
+				if (fault === "other-uid")
+					reply.binding = { ...binding, namespaceUid: binding.clusterUid };
+				if (fault === "unfenced") reply.stopNewUse = false;
+				if (fault === "other-user") reply.outsideGroup++;
+				if (fault === "async-hold") return Promise.resolve(reply);
+			}
+			return reply;
+		};
+		const available = (operation) => ({
+			...scope(operation),
+			inboxFile,
+			itemSha256,
+			pullRevision: "current-pull",
+			state: "unclaimed",
+		});
+		// These stand in for distinct authorities, never for installer code.
+		// Only the fixture stores the upstream ledger under the temporary root.
+		const connection = {
+			project(operation) {
+				audit("project");
+				const reply = {
+					...scope(operation),
+					pullRevision: "current-pull",
+					pullOnly: true,
+					current: true,
+					inventory: "local",
+					upstream: false,
+				};
+				if (fault === "revoked") reply.current = false;
+				if (fault === "not-readonly") reply.pullOnly = false;
+				if (fault === "missing-image") reply.inventory = "unknown";
+				if (fault === "with-upstream") reply.upstream = true;
+				if (fault === "other-child")
+					reply.binding = { ...binding, image: binding.image + "0" };
+				if (fault === "other-config")
+					reply.binding = {
+						...binding,
+						configurationVersion: binding.materialVersion,
+					};
+				if (fault === "future") reply.validFrom = f.now + 1;
+				if (fault === "expiring") reply.expiresAt = f.now + 1;
+				return reply;
+			},
+			admission: protect("admission"),
+			cache: protect("cache"),
+			lookup(operation) {
+				scope(operation);
+				audit(requested ? "readback" : "lookup");
+				if (fault === "pending" || fault === "unknown") return { state: fault };
+				if (fs.existsSync(join(root, "origin-ledger"))) {
+					const answer = get("origin-ledger");
+					if (fault === "other-challenge")
+						answer.challenge = crypto.randomUUID();
+					if (fault === "other-lease") answer.expiresAt--;
+					if (fault === "no-original") return available(operation);
+					if (fault === "disconnected") disconnect();
+					if (fault === "expiring") Date.now = () => f.now + 1;
+					return answer;
+				}
+				const offer = available(operation);
+				if (fault === "other-pull") offer.pullRevision = "previous-pull";
+				if (fault === "no-item") delete offer.itemSha256;
+				if (fault === "other-inbox") offer.inboxFile += ".other";
+				if (fault === "other-version")
+					offer.binding = {
+						...binding,
+						materialVersion: binding.configurationVersion,
+					};
+				if (fault === "expired-before-take")
+					Date.now = () => f.record.expiresAt;
+				return offer;
+			},
+			take(operation, challenge) {
+				assert.equal(requested, undefined);
+				requested = operation;
+				if (request.trace || request.audit) calls.push(["receive"]);
+				if (fault === "race-take") compete();
+				const result = { ...available(operation), state: "taken", challenge };
+				put("origin-ledger", result, "wx");
+				if (fault === "midnight") {
+					assert(!fs.existsSync(inboxFile));
+					fs.renameSync(join(root, "held-item"), inboxFile);
+					Date.now = () => f.now + 1;
+				}
+				if (fault === "lost-take") syntheticLoss();
+				if (fault === "not-accepted") return available(operation);
+				if (fault === "other-item")
+					return { ...result, itemSha256: "b".repeat(64) };
+				if (fault === "wrong-ack")
+					return { ...result, challenge: crypto.randomUUID() };
+				return result;
+			},
+		};
+		disconnect = provideInitialNodeIntake(connection);
+		if (fault === "double-connect")
+			assert.throws(() => provideInitialNodeIntake(connection));
+	}
 	if (request.cli) {
 		// Preload the transport in the actual command process, without importing
 		// its entry module or replacing the inbox reader.
-		const open = fs.promises.open;
-		fs.promises.open = (file, ...args) => {
-			if (file === process.argv[6]) calls.push(["open"]);
-			return open(file, ...args);
-		};
+		for (const [api, method] of [
+			[fs.promises, "open"],
+			[fs, "openSync"],
+			[fs, "readFileSync"],
+		]) {
+			const open = api[method];
+			api[method] = (file, ...args) => {
+				if (file === process.argv[6]) {
+					calls.push(["open"]);
+					if (fault === "replaced-file") {
+						const replacement = file + ".new";
+						fs.copyFileSync(file, replacement);
+						fs.renameSync(replacement, file);
+					}
+				}
+				return open(file, ...args);
+			};
+		}
 		syncBuiltinESMExports();
-		process.on("exit", () => put("cli-calls", calls));
+		process.on("exit", () => {
+			if (installer) calls.push(["scope", f.reads.length]);
+			put("cli-calls", calls);
+		});
 		return;
 	}
-	// Only downstream scenarios model receipt of the single item. Insert
-	// that value after the real selection, before the existing input check.
-	// Never modify the registration, the checks or the production CLI.
-	const isolated = installer && !request.withoutTransport;
-	const moduleUrl = fromRoot("deploy/ack/preview-deploy-materials.ts");
-	const hooks =
-		isolated &&
-		Module.registerHooks({
-			load(url, context, next) {
-				const result = next(url, context);
-				if (url !== moduleUrl) return result;
-				const source = Buffer.from(result.source).toString();
-				const boundary = "assert(input !== undefined, invalid);";
-				const parts = source.split(boundary);
-				assert.equal(parts.length, 2);
-				return {
-					...result,
-					source:
-						parts[0] +
-						"input = globalThis.syntheticNodeItem(input, operation, clusterUid, spec, node);\n" +
-						boundary +
-						parts[1],
-				};
-			},
-		});
 	const {
 		approvedPreviewConfig,
 		provisionPreviewDeployMaterials,
 		projectPreviewDeployMaterials,
-	} = await import(moduleUrl).finally(() => {
-		if (hooks) hooks.deregister();
-	});
+	} = await import(fromRoot("deploy/ack/preview-deploy-materials.ts"));
 	const { currentP3Scope } = await import("./deploy/ack/preview-p3-scope.ts");
 	const slot = { id: "p3", laneRoot: join(root, phase) };
 	const {
@@ -1881,41 +2028,15 @@ async function registryProcess() {
 					"33333333-4444-4222-8111-333333333333",
 				),
 			});
-			if (isolated) {
-				globalThis.syntheticNodeItem = (
-					prior,
-					operation,
-					clusterUid,
-					spec,
-					item,
-				) => {
-					assert.equal(prior, undefined);
-					assert(!Object.hasOwn(request, "input"));
-					assert.equal(requested, undefined);
-					assert.deepEqual(
-						{
-							operation,
-							clusterUid,
-							namespace: spec.namespace,
-							namespaceUid: spec.namespaceUid,
-							installationId: spec.installationId,
-							name: item.name,
-							path: item.path,
-						},
-						expected(),
-					);
-					requested = operation;
-					if (request.trace) calls.push(["receive"]);
-					if (fault === "lost-take") syntheticLoss();
-					input = get("single-delivery");
-					return input;
-				};
-			}
 			const acquisition = installer
 				? {
 						draft,
 						scope,
 						directory: fs.realpathSync(fs.mkdtempSync(join(root, "private-"))),
+						inboxFile: join(
+							root,
+							".local/state/agent-infra/private/inbox/supply",
+						),
 						descriptor: Buffer.from(originals.descriptor),
 						session: original("session"),
 						agent: original("agent"),
@@ -1924,7 +2045,7 @@ async function registryProcess() {
 					}
 				: undefined;
 			if (fault === "caller-counts" || fault === "caller-functions") {
-				assert(!isolated);
+				assert(!request.intake);
 				const pretend = (holder) => {
 					const answer = {
 						...expected(),
@@ -1947,7 +2068,7 @@ async function registryProcess() {
 					cache: pretend("cache"),
 					take() {
 						calls.push(["take"]);
-						return get("single-delivery");
+						return get(".local/state/agent-infra/private/inbox/supply");
 					},
 				});
 			}
@@ -1960,6 +2081,22 @@ async function registryProcess() {
 				acquisition,
 			);
 			if (request.withoutTransport) calls.push(["registered"]);
+			if (request.proxy) {
+				input = new Proxy(input, {
+					ownKeys() {
+						calls.push(["open"]);
+						syntheticLoss();
+					},
+				});
+			}
+			if (request.accessor) {
+				Object.defineProperty(input, "material/node.json", {
+					get() {
+						calls.push(["open"]);
+						syntheticLoss();
+					},
+				});
+			}
 			const provision = (reader) =>
 				provisionPreviewDeployMaterials(
 					slot,
@@ -1974,6 +2111,12 @@ async function registryProcess() {
 					return approved(path);
 				});
 			} else {
+				if (request.repeat) {
+					await assert.rejects(provision(approved), {
+						message: "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE",
+					});
+					calls.push(["refused"]);
+				}
 				await provision(approved);
 				if (fault === "consumed") await provision(approved);
 			}
@@ -2340,16 +2483,45 @@ function protectedRegistry(t) {
 		),
 	);
 	const input = {
-		"material/node.json": encode({ distinct: "only-the-synthetic-node" }),
+		"material/node.json": encode({
+			auths: {
+				"registry.example": {
+					username: "synthetic",
+					password: "only-the-synthetic-node",
+				},
+			},
+		}),
 	};
 	const full = {
 		...input,
 		"material/app.json": encode({ purpose: "synthetic-application" }),
 		"material/relay-key": encode("synthetic-relay"),
 	};
-	const cli = (lane, contents, success, fault) => {
-		const inbox = ".local/state/agent-infra/private/inbox/supply";
-		put(inbox, contents);
+	const inbox = ".local/state/agent-infra/private/inbox/supply";
+	// Independently provision the upstream records. The child can only ask
+	// for an existing operation; it never supplies the decision to match.
+	const intake = () => ({
+		binding: {
+			...installation,
+			configurationVersion: settings.configurationVersion,
+			materialVersion: settings.materialVersion,
+			namespace: p3.namespace,
+			operation: priorOperation({ settings, draft, old }, { metadata: { uid } })
+				.operation,
+			sessionPlanSha256: originals.session.planSha256,
+			agentPlanSha256: originals.agent.planSha256,
+			name: p3.name,
+			path: "material/node.json",
+			key: ".dockerconfigjson",
+			image: initialProbeSource(draft).pull.probeImage,
+		},
+		inboxFile: join(root, inbox),
+		itemSha256: hash(Buffer.from(input["material/node.json"], "base64")),
+	});
+	const cli = (lane, contents, success, fault, original) => {
+		if (contents !== undefined) put(inbox, contents);
+		else
+			mkdirSync(dirname(join(root, inbox)), { recursive: true, mode: 0o700 });
 		f.write("preload.mjs", "await (" + registryProcess.toString() + ")()");
 		put("cli-calls", null);
 		const result = spawnSync(
@@ -2362,23 +2534,36 @@ function protectedRegistry(t) {
 				"p3",
 				join(root, lane),
 				draft.sourceSha,
-				join(root, inbox),
+				...(fault === "no-path" ? [] : [join(root, inbox)]),
+				...(original?.args ?? []),
 			],
 			{
 				input: JSON.stringify({
 					cli: true,
-					phase: "supply",
+					intake: original?.intake ? intake() : undefined,
+					audit: original?.audit,
+					phase: original ? "acquire" : "supply",
 					root,
 					settings,
 					fault,
 				}),
-				env: { HOME: root, AGENT_INFRA_KUBECONFIG: join(root, "client") },
+				env: {
+					HOME: root,
+					PATH: process.env.PATH,
+					GIT_NO_LAZY_FETCH: "1",
+					AGENT_INFRA_KUBECONFIG: join(root, "client"),
+					...original?.env,
+				},
 				encoding: "utf8",
 				timeout: 30_000,
 			},
 		);
 		assert.ifError(result.error);
-		assert.equal(result.status, success ? 0 : 1);
+		assert.equal(
+			result.status,
+			success ? 0 : 1,
+			readFileSync(join(root, "cli-calls"), "utf8"),
+		);
 		assert.equal(
 			result.stdout,
 			success ? "PREVIEW_DEPLOY_MATERIAL_PROVISIONED\n" : "",
@@ -2388,8 +2573,8 @@ function protectedRegistry(t) {
 	};
 	const stage = (phase, fault, changes = {}) => {
 		const { input: delivery, coverage, ...overrides } = changes;
-		if (phase === "acquire" && fault !== "no-transport")
-			put("single-delivery", delivery ?? input);
+		const connected = phase === "acquire" && !overrides.withoutTransport;
+		if (connected) put(inbox, delivery ?? input);
 		const result = execFileSync(
 			process.execPath,
 			[
@@ -2407,11 +2592,12 @@ function protectedRegistry(t) {
 						: { sourceSha: draft.sourceSha },
 					settings,
 					originals: phase === "acquire" ? originals : undefined,
+					intake: connected ? intake() : undefined,
 					input:
 						phase === "supply"
 							? (delivery ?? full)
 							: fault === "caller-input"
-								? input
+								? (delivery ?? input)
 								: undefined,
 					...overrides,
 				}),
@@ -2437,6 +2623,7 @@ function protectedRegistry(t) {
 	return {
 		stage,
 		cli,
+		write: f.write,
 		root,
 		draft,
 		settings,
@@ -2483,7 +2670,6 @@ test("p3 custody joins two independently read sources before both business reads
 	const reader = materialSource + "-reader";
 	const gets = (...names) => names.map((name) => ["get", name]);
 	const expected = {
-		acquire: originPrefix,
 		configure: [
 			["get", configurationSource],
 			["replace", configurationSource],
@@ -2509,6 +2695,18 @@ test("p3 custody joins two independently read sources before both business reads
 		],
 		writer: writerPrefix,
 	};
+	assert.deepEqual(
+		f.cli("acquire", f.input, true, undefined, {
+			...installerCommand(f),
+			intake: true,
+		}),
+		[
+			...originPrefix.slice(0, 2),
+			["open"],
+			...originPrefix.slice(2),
+			["scope", 8],
+		],
+	);
 	for (const [phase, calls] of Object.entries(expected))
 		assert.deepEqual(f.stage(phase), { calls }, phase);
 	const target = f.get("p3-deploy-input");
@@ -2599,6 +2797,528 @@ const writerPrefix = [
 ].map((name) => ["get", name]);
 const decodeJson = (value) => JSON.parse(Buffer.from(value, "base64"));
 
+function intakeCounts(coverage) {
+	const reports = readdirSync(coverage);
+	assert.equal(reports.length, 1);
+	const { result } = JSON.parse(readFileSync(join(coverage, reports[0])));
+	return (module, name) => {
+		const entries = result
+			.filter((r) => r.url.endsWith("/deploy/ack/" + module + ".ts"))
+			.flatMap((r) => r.functions.filter((fn) => fn.functionName === name));
+		assert.equal(entries.length, 1, name);
+		return entries[0].ranges[0].count;
+	};
+}
+
+// Original installer files, not a delivery, an approval for a pull or a
+// replacement for any acquisition code. Only the public and Kubernetes
+// transports are isolated by the CLI preload.
+function installerCommand(f, fault) {
+	const { root, draft, originals, write } = f;
+	const folder = ".local/state/agent-infra/";
+	const inbox = folder + "private/inbox/";
+	const config = folder + "ack/p3.config";
+	write(config, "synthetic-context");
+	write(inbox + "descriptor", originals.descriptor);
+	const bytes = JSON.stringify(draft);
+	write(inbox + "draft", bytes);
+	const args = [join(root, inbox, "descriptor")];
+	const duplicate = crypto.randomUUID();
+	for (const family of ["session", "agent"]) {
+		const { plan, planSha256 } = originals[family];
+		write(family + "/session-eci-plan.json", plan);
+		const { request } = parseSessionAdmissionPlan(plan);
+		for (const resource of sessionAdmissionResources(request)) {
+			const planId =
+				fault === family + "-receipt" ? "0".repeat(64) : planSha256;
+			write(
+				family + "/" + resource + ".uid",
+				JSON.stringify({
+					planId,
+					uid: fault === "duplicate" ? duplicate : crypto.randomUUID(),
+				}) + "\n",
+			);
+		}
+		args.push(
+			join(root, family),
+			fault === family + "-plan" ? "0".repeat(64) : planSha256,
+		);
+	}
+	const journal = mkdtempSync(join(root, "journal-"));
+	args.push(journal);
+	if (fault === "started" || fault === "created")
+		writeFileSync(join(journal, "initial-registry." + fault), "interrupted", {
+			mode: 0o600,
+		});
+	if (fault === "alias") args[0] = join(root, inbox, "supply");
+	const { pull } = initialProbeSource(draft);
+	return {
+		args,
+		journal,
+		env: {
+			NODE_V8_COVERAGE: mkdtempSync(join(root, "coverage-")),
+			AGENT_INFRA_KUBECONFIG: join(root, config),
+			ACK_NAMESPACE: p3.namespace,
+			ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: "p3",
+			ACK_P3_INITIAL_PACKAGE: join(root, inbox, "draft"),
+			ACK_P3_DRAFT_SHA256:
+				fault === "digest"
+					? "0".repeat(64)
+					: createHash("sha256").update(bytes).digest("hex"),
+			ACK_P3_EXECUTOR_SHA: "a".repeat(40),
+			NP_PROBE_IMAGE: pull.probeImage,
+			NP_PROBE_PULL_SECRET: pull.probePullSecret,
+		},
+	};
+}
+
+const intakeSteps = [
+	"project",
+	"admission",
+	"cache",
+	"lookup",
+	"receive",
+	"readback",
+].map((step) => [step]);
+
+test("p3 first node intake from the protected installer command uses the original item once", (t) => {
+	const f = protectedRegistry(t);
+	const original = { ...installerCommand(f), intake: true, audit: true };
+	assert.deepEqual(f.cli("acquire", f.input, true, undefined, original), [
+		...originPrefix.slice(0, 2),
+		...intakeSteps,
+		["open"],
+		...originPrefix.slice(2),
+		["scope", 8],
+	]);
+	assert.equal(f.get(configurationSource).metadata.resourceVersion, "20");
+	assert.equal(
+		f.get(p3.name).data[".dockerconfigjson"],
+		f.input["material/node.json"],
+	);
+});
+
+for (const [limit, faults] of [
+	[0, ["double-connect"]],
+	[
+		1,
+		[
+			"lost-project",
+			"revoked",
+			"not-readonly",
+			"missing-image",
+			"with-upstream",
+			"other-child",
+			"other-config",
+			"future",
+		],
+	],
+	[
+		2,
+		[
+			"lost-admission",
+			"other-slot",
+			"other-uid",
+			"unfenced",
+			"other-user",
+			"async-hold",
+		],
+	],
+	[
+		3,
+		[
+			"lost-cache",
+			"other-plan",
+			"swapped",
+			"still-pending",
+			"auto-release",
+			"no-closeout",
+			"wrong-id",
+			"stale",
+			"accessor-hold",
+		],
+	],
+	[
+		4,
+		[
+			"lost-lookup",
+			"pending",
+			"unknown",
+			"other-pull",
+			"no-item",
+			"other-inbox",
+			"other-version",
+			"expired-before-take",
+		],
+	],
+	[5, ["lost-take", "not-accepted", "wrong-ack", "other-item"]],
+	[
+		6,
+		[
+			"lost-readback",
+			"other-challenge",
+			"other-lease",
+			"no-original",
+			"disconnected",
+			"expiring",
+		],
+	],
+]) {
+	test("p3 first node intake stops before opening at step " + limit, (t) => {
+		for (const fault of faults) {
+			const f = protectedRegistry(t);
+			const original = { ...installerCommand(f), intake: true, audit: true };
+			const before = f.get(configurationSource);
+			const denied = (n) => [
+				...originPrefix.slice(0, 2),
+				...intakeSteps.slice(0, n),
+				["scope", 8],
+			];
+			assert.deepEqual(
+				f.cli("acquire", f.input, false, fault, original),
+				denied(limit),
+				fault,
+			);
+			if (limit >= 5) {
+				// The receiver committed but the installer has no local record.
+				// A new process checks the same operation, never redelivers it.
+				assert.equal(f.get("origin-ledger").state, "taken");
+				assert.deepEqual(
+					f.cli("acquire", f.input, false, undefined, original),
+					denied(4),
+					fault,
+				);
+			}
+			assert.deepEqual(f.get(configurationSource), before, fault);
+			assert.deepEqual(readdirSync(original.journal), [], fault);
+			assert(!readdirSync(f.root).includes(p3.name), fault);
+		}
+	});
+}
+
+test("p3 first node intake checks the original bytes and the selected registry before render", (t) => {
+	for (const fault of [
+		"changed",
+		"extra-item",
+		"repeated-key",
+		"wrong-host",
+		"extra-host",
+		"empty",
+		"replaced-file",
+	]) {
+		const f = protectedRegistry(t);
+		const path = "material/node.json";
+		const delivery = { ...f.input };
+		if (fault === "changed") {
+			const value = Buffer.from(delivery[path], "base64").toString();
+			delivery[path] = Buffer.from(value + "\n").toString("base64");
+		}
+		if (fault === "extra-item") Object.assign(delivery, f.full);
+		const other = "other.invalid";
+		const docker = decodeJson(delivery[path]);
+		if (fault === "wrong-host" || fault === "extra-host") {
+			docker.auths[other] = docker.auths["registry.example"];
+			if (fault === "wrong-host") delete docker.auths["registry.example"];
+		}
+		if (fault === "empty") docker.auths["registry.example"] = {};
+		if (fault === "repeated-key") {
+			const field = '"auths":' + JSON.stringify(docker.auths);
+			const malformed = Buffer.from("{" + field + "," + field + "}").toString(
+				"base64",
+			);
+			f.input[path] = delivery[path] = malformed;
+		} else if (["wrong-host", "extra-host", "empty"].includes(fault))
+			f.input[path] = delivery[path] = f.encode(docker);
+		const original = { ...installerCommand(f), intake: true, audit: true };
+		assert.deepEqual(
+			f.cli("acquire", delivery, false, fault, original),
+			[...originPrefix.slice(0, 2), ...intakeSteps, ["open"], ["scope", 8]],
+			fault,
+		);
+		assert.equal(
+			intakeCounts(original.env.NODE_V8_COVERAGE)(
+				"preview-deploy-materials",
+				"nodeDocuments",
+			),
+			0,
+		);
+		assert.deepEqual(readdirSync(original.journal), []);
+		assert.equal(f.get("origin-ledger").state, "taken");
+	}
+});
+
+test("p3 first node intake accepts delivery only at take across midnight on the same operation", (t) => {
+	const f = protectedRegistry(t);
+	f.settings.now = Date.parse("2026-12-25T23:59:59.999Z");
+	f.put("held-item", f.input);
+	const original = { ...installerCommand(f), intake: true, audit: true };
+	assert.deepEqual(f.cli("acquire", undefined, true, "midnight", original), [
+		...originPrefix.slice(0, 2),
+		...intakeSteps,
+		["open"],
+		...originPrefix.slice(2),
+		["scope", 8],
+	]);
+	const origin = decodeJson(f.get(configurationSource).data[custodyKey]);
+	assert.equal(origin.operation, f.get("origin-ledger").binding.operation);
+	assert.equal(
+		f.get(p3.name).data[".dockerconfigjson"],
+		f.input["material/node.json"],
+	);
+});
+
+test("p3 first node intake keeps the native receipt private on disconnect just after creation", (t) => {
+	const f = protectedRegistry(t);
+	const original = { ...installerCommand(f), intake: true };
+	assert.deepEqual(
+		f.cli("acquire", f.input, false, "disconnect-after-create", original),
+		[
+			...originPrefix.slice(0, 2),
+			["open"],
+			...originPrefix.slice(2, 6),
+			["scope", 8],
+		],
+	);
+	const journal = JSON.parse(
+		readFileSync(join(original.journal, "initial-registry.created"), "utf8"),
+	);
+	assert.equal(journal.uid, f.get(p3.name).metadata.uid);
+	assert.equal(
+		journal.resourceVersion,
+		f.get(p3.name).metadata.resourceVersion,
+	);
+	assert.deepEqual(decodeJson(f.get(configurationSource).data[custodyKey]), {
+		operation: journal.operation,
+	});
+	assert.deepEqual(f.stage("acquire"), {
+		code: rejectedMaterial,
+		calls: originPrefix.slice(0, 2),
+	});
+});
+
+test("p3 first node intake fences creation when the channel closes after reservation", (t) => {
+	const f = protectedRegistry(t);
+	const original = { ...installerCommand(f), intake: true };
+	assert.deepEqual(
+		f.cli("acquire", f.input, false, "disconnect-after-reserve", original),
+		[
+			...originPrefix.slice(0, 2),
+			["open"],
+			...originPrefix.slice(2, 5),
+			["scope", 8],
+		],
+	);
+	assert.deepEqual(readdirSync(original.journal), ["initial-registry.started"]);
+	assert(!readdirSync(f.root).includes(p3.name));
+	assert.equal(f.get(configurationSource).metadata.resourceVersion, "19");
+});
+
+function assertSelection(coverage, numbered, selected) {
+	const count = intakeCounts(coverage);
+	assert.equal(
+		count("preview-configuration-package", "initialRegistryOperation"),
+		numbered,
+		"select the operation before considering the offer",
+	);
+	assert.equal(
+		count("preview-deploy-materials", "provisionInitialNode"),
+		selected,
+	);
+	assert.equal(count("preview-deploy-materials", "registeredFiles"), 0);
+	assert.equal(count("preview-deploy-materials", "nodeDocuments"), 0);
+	assert.equal(count("registry-bootstrap", "createInitialRegistrySecret"), 0);
+}
+
+for (const contents of ["no-path", "missing", "input", "full"]) {
+	test("p3 node offer before delivery: ordinary CLI " + contents, (t) => {
+		const f = protectedRegistry(t);
+		assert.deepEqual(
+			f.cli("acquire", f[contents], false, contents),
+			f[contents] ? [["get", configurationSource]] : [],
+		);
+	});
+}
+
+for (const [fault, numbered, selected] of [
+	["no-transport", 1, 1],
+	["caller-input", 1, 1],
+	["repeat", 1, 1],
+	["whole", 1, 0],
+	["other", 1, 0],
+	["accessor", 1, 0],
+	["proxy", 1, 0],
+	["unregistered", 0, 0],
+	["wrong-version", 0, 0],
+]) {
+	test("p3 node offer before delivery: " + fault, (t) => {
+		const f = protectedRegistry(t);
+		const coverage = mkdtempSync(join(f.root, "coverage-"));
+		const before = f.get(configurationSource);
+		const calls = [...originPrefix.slice(0, 2), ["registered"]];
+		if (fault === "repeat") calls.push(["refused"]);
+		if (fault === "wrong-version") f.draft.version = crypto.randomUUID();
+		const input =
+			fault === "whole"
+				? f.full
+				: fault === "other"
+					? { "material/app.json": f.full["material/app.json"] }
+					: f.input;
+		const mode = ["no-transport", "unregistered"].includes(fault)
+			? fault
+			: "caller-input";
+		assert.deepEqual(
+			f.stage("acquire", mode, {
+				withoutTransport: true,
+				accessor: fault === "accessor",
+				proxy: fault === "proxy",
+				repeat: fault === "repeat",
+				input,
+				coverage,
+			}),
+			{ code: rejectedMaterial, calls: fault === "wrong-version" ? [] : calls },
+		);
+		assertSelection(coverage, numbered, selected);
+		assert.deepEqual(f.get(configurationSource), before);
+	});
+}
+
+function priorOperation(f, source) {
+	const review = reviewedP3Fixture(f.settings);
+	const { executorSha, reviewId } = readReviewedP3Scope(
+		review.get,
+		review.executorSha,
+		"acquire",
+		review.now,
+	);
+	const previousVersion = f.old.version;
+	const operation = initialRegistryOperation(
+		f.draft,
+		source.metadata.uid,
+		reviewId,
+		executorSha,
+		previousVersion,
+	);
+	return { reviewId, executorSha, previousVersion, operation };
+}
+
+for (const [fault, steps, numbered = 0, selected = 0] of [
+	["absent", 2, 1, 1],
+	["input", 2, 1, 1],
+	["full", 2, 1, 1],
+	["alias", 0],
+	["digest", 0],
+	["session-plan", 0],
+	["agent-plan", 0],
+	["session-receipt", 0],
+	["agent-receipt", 0],
+	["duplicate", 0],
+	["material-version", 0],
+	["configuration-version", 0],
+	["other-registry", 2],
+	["other-node", 2],
+	["wrong-user", 1],
+	["expired-review", 1],
+	["lost-review", 1],
+	["wrong-source", 2],
+	["lost-source", 2],
+	["reserved", 2],
+	["conflict", 2],
+	["started", 2, 1],
+	["created", 2, 1],
+]) {
+	test("p3 installer command before receipt: " + fault, (t) => {
+		const f = protectedRegistry(t);
+		if (fault === "configuration-version")
+			f.draft.version = crypto.randomUUID();
+		if (fault === "material-version") {
+			const file = "environments/p3/deploy-materials.json";
+			f.draft.files[file] = f.encode({
+				...decodeJson(f.draft.files[file]),
+				version: crypto.randomUUID(),
+			});
+		}
+		if (fault === "other-registry" || fault === "other-node") {
+			const file = "environments/p3/lane.json";
+			const lane = decodeJson(f.draft.files[file]);
+			if (fault === "other-registry") {
+				for (const field of ["pullPrefix", "releasePullPrefix"])
+					lane.images[field] = lane.images[field].replace(
+						"registry.example",
+						"other.example",
+					);
+			} else {
+				const manifest = ".secrets/p3/secrets.json";
+				const { items } = decodeJson(f.draft.files[manifest]);
+				items.other = items[lane.images.pullSecret];
+				delete items[lane.images.pullSecret];
+				lane.images.pullSecret = "other";
+				f.draft.files[manifest] = f.encode({ items });
+			}
+			f.draft.files[file] = f.encode(lane);
+		}
+		const before = f.get(configurationSource);
+		if (fault === "reserved" || fault === "conflict") {
+			const { operation } = priorOperation(f, before);
+			before.data[custodyKey] = f.encode({
+				operation: fault === "reserved" ? operation : "4".repeat(64),
+			});
+			f.put(configurationSource, before);
+		}
+		const original = installerCommand(f, fault);
+		const journal = readdirSync(original.journal);
+		const contents =
+			fault === "absent" ? undefined : fault === "full" ? f.full : f.input;
+		assert.deepEqual(f.cli("acquire", contents, false, fault, original), [
+			...originPrefix.slice(0, steps),
+			["scope", fault === "alias" ? 0 : 8],
+		]);
+		assertSelection(original.env.NODE_V8_COVERAGE, numbered, selected);
+		assert.deepEqual(f.get(configurationSource), before);
+		assert.deepEqual(readdirSync(original.journal), journal);
+		assert(!readdirSync(f.root).includes(p3.name));
+	});
+}
+
+test("p3 installer command cannot substitute for sealed ordinary supply", (t) => {
+	const f = protectedRegistry(t);
+	// Start with a synthetic *prior* retained response at the source. This
+	// exercises the ordinary consumer, not creation or the right to take.
+	const source = f.get(configurationSource);
+	const { reviewId, executorSha, previousVersion, operation } = priorOperation(
+		f,
+		source,
+	);
+	const receipt = "c".repeat(64);
+	const supplied = suppliedInitialRegistry(
+		operation,
+		receipt,
+		Buffer.from(f.input["material/node.json"], "base64"),
+	);
+	source.metadata.resourceVersion = "20";
+	source.data[custodyKey] = f.encode({
+		reviewId,
+		executorSha,
+		previousVersion,
+		operation,
+		receipt,
+		supplied,
+	});
+	f.put(configurationSource, source);
+	assert.deepEqual(f.stage("configure"), {
+		calls: [
+			["get", configurationSource],
+			["replace", configurationSource],
+			["get", configurationSource],
+		],
+	});
+	const original = installerCommand(f);
+	assert.deepEqual(f.cli("supply", f.full, false, undefined, original), [
+		["scope", 8],
+	]);
+	assertSelection(original.env.NODE_V8_COVERAGE, 0, 0);
+	assertSealedSupply(f);
+});
+
 // All of these stop before receipt with the same public error. Count the
 // actual operation function in the unmodified child, not just its exit code.
 for (const scenario of [
@@ -2662,17 +3382,12 @@ for (const scenario of [
 			},
 		);
 		assert.deepEqual(f.get(configurationSource), before);
-		assert(!readdirSync(f.root).includes("single-delivery"));
-		const reports = readdirSync(coverage);
-		assert.equal(reports.length, 1);
-		const { result } = JSON.parse(readFileSync(join(coverage, reports[0])));
-		const count = (module, name) => {
-			const entries = result
-				.filter((r) => r.url.endsWith("/deploy/ack/" + module + ".ts"))
-				.flatMap((r) => r.functions.filter((fn) => fn.functionName === name));
-			assert.equal(entries.length, 1, name);
-			return entries[0].ranges[0].count;
-		};
+		assert(
+			!existsSync(
+				join(f.root, ".local/state/agent-infra/private/inbox/supply"),
+			),
+		);
+		const count = intakeCounts(coverage);
 		assert.equal(
 			count("preview-registry-bootstrap", "verifyInitialRegistryDraft"),
 			1,
@@ -2717,6 +3432,10 @@ test("p3 intake opens only the sealed command delivery and retains the ordinary 
 	const f = protectedRegistry(t);
 	assert.deepEqual(f.stage("acquire"), { calls: originPrefix });
 	assert.equal(f.stage("configure").code, undefined);
+	assertSealedSupply(f);
+});
+
+function assertSealedSupply(f) {
 	const checked = [
 		["get", configurationSource],
 		["get", "kube-system"],
@@ -2740,7 +3459,7 @@ test("p3 intake opens only the sealed command delivery and retains the ordinary 
 		reader,
 		reader,
 	]);
-});
+}
 
 test("p3 intake rejects caller-supplied holders and counts before taking a delivery", (t) => {
 	const f = protectedRegistry(t);
@@ -2787,8 +3506,19 @@ test("p3 intake selects one node and its original operation before isolated rece
 	changed.files[path] = f.encode(registration);
 	reject("registration", [], { draft: changed });
 	const single = [["receive"]];
-	reject("lost-take", single);
-	reject("also-application", single, { input: f.full });
+	for (const fault of ["lost-take", "also-application"]) {
+		const other = protectedRegistry(t);
+		const change = fault === "also-application" ? { input: other.full } : {};
+		assert.deepEqual(other.stage("acquire", fault, { ...trace, ...change }), {
+			code: rejectedMaterial,
+			calls: [...prefix, ...single],
+		});
+		assert.deepEqual(other.stage("acquire", undefined, trace), {
+			code: rejectedMaterial,
+			calls: prefix,
+		});
+		assert(!Object.hasOwn(other.get(configurationSource).data, custodyKey));
+	}
 	assert.deepEqual(f.get(configurationSource), source);
 	assert.deepEqual(f.stage("acquire", undefined, trace), {
 		calls: [...prefix, ...single, ...originPrefix.slice(2)],
@@ -2819,8 +3549,17 @@ test("p3 custody validates the original installer and group before any source re
 		fail(fault, 1);
 	for (const fault of ["wrong-source", "missing-revision", "lost-source"])
 		fail(fault, 2);
-	fail("wrong-cluster", 3);
-	fail("wrong-namespace", 4);
+	for (const [fault, count] of [
+		["wrong-cluster", 3],
+		["wrong-namespace", 4],
+	]) {
+		const other = protectedRegistry(t);
+		assert.deepEqual(other.stage("acquire", fault), {
+			code: rejectedMaterial,
+			calls: originPrefix.slice(0, count),
+		});
+		assert(!Object.hasOwn(other.get(configurationSource).data, custodyKey));
+	}
 	fail("premature-application", 2, { input: f.full });
 	assert(!Object.hasOwn(f.get(configurationSource).data, custodyKey));
 });
@@ -2857,17 +3596,22 @@ test("p3 custody keeps the original operation prefix on conflict, loss and inter
 	}
 });
 
-test("p3 custody permits only one installer to reserve a source revision", (t) => {
-	const f = protectedRegistry(t);
-	const result = f.stage("acquire", "race");
-	assert.deepEqual(result, {
-		calls: originPrefix.slice(0, 5),
-		code: rejectedMaterial,
-		rival: { calls: originPrefix },
+for (const fault of ["race-take", "race"]) {
+	test("p3 only one installer takes and reserves the node: " + fault, (t) => {
+		const f = protectedRegistry(t);
+		const result = f.stage("acquire", fault);
+		const refused = { calls: originPrefix.slice(0, 2), code: rejectedMaterial };
+		const winner = { calls: originPrefix };
+		assert.deepEqual(
+			result,
+			fault === "race-take"
+				? { ...refused, rival: winner }
+				: { ...winner, rival: refused },
+		);
+		assert.equal(f.get(configurationSource).metadata.resourceVersion, "20");
+		assert.equal(f.get(p3.name).metadata.resourceVersion, "42");
 	});
-	assert.equal(f.get(configurationSource).metadata.resourceVersion, "20");
-	assert.equal(f.get(p3.name).metadata.resourceVersion, "42");
-});
+}
 
 test("p3 custody rejects an unregistered wrapper before reading from it or supplying material", (t) => {
 	const f = protectedRegistry(t);
