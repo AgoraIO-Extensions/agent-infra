@@ -11,11 +11,34 @@ import fs, {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { pack } from "../deploy/ack/preflight-results.ts";
+import {
+	configurationArchiveBytes,
+	configurationVersionBytes,
+	initialRegistryKey,
+	initialRegistryOperation,
+	initialRegistryPublication,
+	previewConfigurationArchivePath,
+	previewConfigurationBindingKey,
+	previewConfigurationMarker,
+	previewConfigurationPackageBinding,
+	previewConfigurationPackageKey,
+	previewConfigurationVersionPath,
+	provisionPreviewConfigurationFile,
+} from "../deploy/ack/preview-configuration-package.ts";
+import {
+	ordinaryDiffDigest,
+	ordinaryPackageSnapshot,
+	previewOrdinaryDiffPath,
+} from "../deploy/ack/preview-ordinary-diff.ts";
+import { readReviewedP3Scope } from "../deploy/ack/preview-p3-scope.ts";
+import { suppliedInitialRegistry } from "../deploy/ack/registry-bootstrap.ts";
 import { previewBrowserBinding } from "../deploy/release/standard-browser.mjs";
 import { evaluate } from "../scripts/dev-agents/guard.mjs";
 import { handle } from "../scripts/dev-agents/hook.mjs";
@@ -27,9 +50,16 @@ import {
 	p3Selection,
 	sourceCheckPassed,
 } from "../scripts/dev-agents/p3-caller.mjs";
-import { p3Request, runP3 } from "../scripts/dev-agents/p3-release.mjs";
+import {
+	p3Request,
+	readP3InstalledApply,
+	runP3,
+} from "../scripts/dev-agents/p3-release.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
-import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
+import {
+	postInstallOriginFixture,
+	reviewedP3Fixture,
+} from "./support/p3-reviewed-scope.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -4108,4 +4138,2922 @@ test("an original response id cannot be rebound to a second intent even when the
 	);
 	await assert.rejects(f.cancel());
 	assert.equal(f.state.posts.length, 1);
+});
+
+function deploymentJobs(run, revision) {
+	const entry = sourceJobs(run);
+	for (const job of entry.jobs) {
+		job.id += revision * 1000;
+		if (job.name === "candidate") job.name = "candidate / candidate";
+		const skipped = [
+			"invalid_slot",
+			"namespace_source",
+			"status",
+			"write / cleanup_images",
+		].includes(job.name);
+		job.conclusion = skipped ? "skipped" : "success";
+		job.steps = skipped
+			? []
+			: [
+					{
+						status: "completed",
+						conclusion: "success",
+						name:
+							job.name === "write / apply"
+								? "Apply preview command"
+								: "Set up job",
+					},
+				];
+		if (job.name === "prepare")
+			job.steps = [
+				"Freeze parent source",
+				"Upload parent source receipt",
+				"Resolve preview images",
+				"Upload resolved preview release",
+			].map((name, i) => ({
+				name,
+				number: i + 3,
+				status: "completed",
+				conclusion: "success",
+			}));
+	}
+	return entry;
+}
+
+// Use the real prior release selector and Daily reader. The fixture resolves
+// its own synthetic parent once and serves the original members from ZIP.
+async function installerSelector(t, dispatched) {
+	const x = p3Release(t);
+	if (!dispatched) x.prior.push(x.prepare);
+	x.mirrorJob.steps.unshift({
+		name: "Copy manifests to the internal registry",
+		status: "completed",
+		conclusion: "success",
+	});
+	const clock = t.mock.method(Date, "now", () => start);
+	try {
+		await x.execute();
+	} finally {
+		clock.mock.restore();
+	}
+	const parent = JSON.parse(readFileSync(x.parentFile));
+	const release = JSON.parse(readFileSync(x.output));
+	const exec = childProcess.execFileSync;
+	if (dispatched) x.prior.push(x.prepare);
+	t.after(() => {
+		if (dispatched) assert.equal(x.dispatches.length, 1);
+		else assert.deepEqual(x.dispatches, []);
+		assert.deepEqual(x.mirrorDispatches, []);
+	});
+	return (state, branch) => {
+		const prior = { ...state.current, name: "Deploy preview" };
+		if (dispatched) {
+			const when = (seconds) =>
+				new Date(Date.parse(prior.created_at) + seconds * 1000).toISOString();
+			for (const [child, start, end] of [
+				[x.prepare, 1, 3],
+				[x.mirror, 4, 5],
+			]) {
+				Object.assign(child, {
+					created_at: when(start),
+					run_started_at: when(start),
+					updated_at: when(end),
+				});
+				const [page] = x.replies.get(
+					"actions/runs/" + child.id + "/attempts/1/jobs?per_page=100",
+				);
+				for (const job of page.jobs)
+					Object.assign(job, {
+						started_at: when(start),
+						completed_at: when(end),
+					});
+			}
+		}
+		x.replies.get("git/ref/heads/main").object.sha = branch.commit.sha;
+		x.replies.set("compare/" + prior.head_sha + "..." + branch.commit.sha, {
+			status: "ahead",
+		});
+		x.replies.set("actions/workflows/deploy-preview.yml", {
+			id: prior.workflow_id,
+			name: prior.name,
+			path: workflow,
+		});
+		const route = "actions/runs/" + prior.id;
+		x.replies.set(route, prior);
+		x.replies.set(route + "/attempts/1", structuredClone(prior));
+		const jobs = structuredClone(state.jobs.get(prior.id).jobs);
+		const preparedAt = new Date(
+			Date.parse(prior.run_started_at) + (dispatched ? 6000 : 1000),
+		).toISOString();
+		Object.assign(
+			jobs.find((job) => job.name === "prepare"),
+			{
+				started_at: prior.run_started_at,
+				completed_at: preparedAt,
+			},
+		);
+		Object.assign(
+			jobs.find((job) => job.name === "write / apply"),
+			{
+				started_at: preparedAt,
+				completed_at: prior.updated_at,
+			},
+		);
+		x.replies.set(route + "/attempts/1/jobs?per_page=100", x.jobs(jobs));
+		Object.assign(parent, { parentRunId: prior.id, previousRun: prepared });
+		const receipts = x.artifacts(prior, [
+			["preview-parent-source-1", "preview-parent-source.json", parent],
+			["preview-release-1", "preview-release.json", release],
+		]);
+		const daily = {
+			id: 63,
+			name: "Daily Gate",
+			path: ".github/workflows/daily-gate.yml",
+		};
+		const run = x.run(
+			42,
+			daily,
+			"workflow_dispatch",
+			"main | daily-gate | " + source,
+			1,
+		);
+		x.replies.set("actions/workflows/daily-gate.yml", daily);
+		x.replies.set("actions/workflows/63/runs?branch=main&per_page=100", {
+			workflow_runs: [run],
+		});
+		x.replies.set("actions/runs/42", run);
+		const admitted = x.artifacts(run, [
+			[
+				"daily-gate-" + source + "-1",
+				"daily.json",
+				{
+					sourceSha: source,
+					validatorSha: run.head_sha,
+					result: "success",
+					run: "42",
+					attempt: "1",
+				},
+			],
+		]);
+		const archives = new Map();
+		for (const item of [
+			...receipts,
+			...x.prepareArtifacts,
+			...x.mirrorArtifacts,
+			...admitted,
+		]) {
+			const { file, value } = x.files.get(item.id);
+			writeFileSync(join(x.env.RUNNER_TEMP, file), JSON.stringify(value));
+			const zip = exec("zip", ["-q", "-", file], { cwd: x.env.RUNNER_TEMP });
+			item.size_in_bytes = zip.length;
+			item.digest = "sha256:" + createHash("sha256").update(zip).digest("hex");
+			archives.set(item.id, zip);
+		}
+		const paths = [];
+		state.artifacts = (args) => {
+			const path = args.at(-1).slice(repo.length + 7);
+			paths.push(path);
+			const zip = /^actions\/artifacts\/(\d+)\/zip$/.exec(path);
+			if (zip) return archives.get(Number(zip[1]));
+			const named =
+				/^actions\/runs\/(\d+)\/artifacts\?name=(.+)&per_page=2$/.exec(path);
+			if (named) {
+				const artifacts = x.replies
+					.get("actions/runs/" + named[1] + "/artifacts?per_page=100")[0]
+					.artifacts.filter((row) => row.name === named[2]);
+				return Buffer.from(
+					JSON.stringify({ artifacts, total_count: artifacts.length }),
+				);
+			}
+			assert(!path.includes("dispatches"));
+			if (
+				path.startsWith("actions/workflows/62/runs?") &&
+				path.includes("created=")
+			)
+				return Buffer.from(
+					JSON.stringify([
+						{ workflow_runs: x.mirrors, total_count: x.mirrors.length },
+					]),
+				);
+			return Buffer.from(
+				JSON.stringify(x.actions.api(path, args.includes("--paginate"))),
+			);
+		};
+		const includeChildren = () => {
+			state.additional = new Map();
+			for (const [path, value] of x.replies) {
+				if (
+					/^actions\/(?:runs\/(?:71|81)\b|workflows\/(?:prepare-preview-images|mirror-images)\.yml$)/.test(
+						path,
+					)
+				)
+					state.additional.set(
+						"repos/" + repo + "/" + path,
+						Array.isArray(value) ? value[0] : value,
+					);
+			}
+		};
+		includeChildren();
+		return { paths, run, prior, includeChildren, x };
+	};
+}
+
+// This fixture cannot supply a run, select an issuer, replace the ledger or
+// approve a package through the CLI. Only the missing release-holder observation
+// is supplied in process at the same boundary as the authenticated result.
+function isolateCurrent(t) {
+	const url = new URL("../scripts/dev-agents/p3-release.mjs", import.meta.url)
+		.href;
+	const adapter =
+		"data:text/javascript," +
+		encodeURIComponent(
+			`import { readP3InstalledApply as original } from ${JSON.stringify(url)};
+		export function readP3InstalledApply(seen){
+			const confirmed=original(seen);
+			return confirmed && globalThis.testP3Decision ? Object.freeze({...confirmed,readCurrent:globalThis.testP3Decision}) : confirmed;
+		}`,
+		);
+	const hooks = registerHooks({
+		resolve(s, c, next) {
+			if (
+				c.parentURL?.endsWith("/preview-p3-post-install.ts") &&
+				s.endsWith("/p3-release.mjs")
+			)
+				return next(adapter, c);
+			return next(s, c);
+		},
+	});
+	t.after(() => hooks.deregister());
+}
+
+async function currentSource(
+	t,
+	{ stage = "ordinary", delay = 25000, dispatched = false } = {},
+) {
+	isolateCurrent(t);
+	const originalExec = childProcess.execFileSync;
+	const attach = await installerSelector(t, dispatched);
+	const installedAt = Date.parse("2026-12-25T23:59:30Z");
+	const f = remainingInstall(
+		t,
+		(record) => {
+			record.expiresAt = installedAt + 900000;
+		},
+		installedAt,
+	);
+	const { facts, state, review } = f;
+	const { installationId, clusterUid, record, executorSha } = review;
+	const { materialVersion, configurationVersion, namespace } = record;
+	const { reviewId } = readReviewedP3Scope(
+		review.get,
+		executorSha,
+		"reserve",
+		installedAt,
+	);
+	assert.equal(await f.reserve(), null);
+	facts.now += 1000;
+	assert.deepEqual(await f.submit(), { id: state.id, submission: "received" });
+	f.finish("success");
+	const run = state.id;
+	const revision = 9;
+	const completedAt = facts.now + 8000;
+	for (const row of [state.current, state.first]) {
+		row.run_started_at = row.created_at;
+		row.updated_at = new Date(completedAt).toISOString();
+		row.workflow_id = facts.runs[0].workflow_id;
+	}
+	const jobs = deploymentJobs(state.current, revision);
+	state.jobs.set(run, jobs);
+	const apply = jobs.jobs.find((job) => job.name === "write / apply");
+	const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+	const digestOf = (values) => hash(JSON.stringify(values));
+	const b64 = (value) =>
+		Buffer.from(
+			typeof value === "string" ? value : JSON.stringify(value),
+		).toString("base64");
+	const material = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		namespaceUid,
+		version: materialVersion,
+	};
+	const capacity = b64({ sessions: 1 });
+	const identities = ".secrets/p3/config/api/deployment-identities.json";
+	const before = {
+		schemaVersion: 1,
+		slot: "p3",
+		namespace,
+		installationId,
+		namespaceUid,
+		sourceSha: source,
+		version: configurationVersion,
+		files: {
+			"values-p3.yaml": b64("slot: p3"),
+			"values-generic-chart-p3.yaml": b64("{}"),
+			"environments/p3/lane.json": b64({
+				environment: "p3",
+				namespace,
+				release: "agent-infra",
+				cluster: { kubeSystemUid: clusterUid },
+				images: { pullSecret: "test-pull" },
+			}),
+			"environments/p3/certificate.json": b64({}),
+			"environments/p3/deploy-materials.json": b64({
+				...material,
+				files: { "material/pull.json": "json" },
+			}),
+			".secrets/p3/material/installation.json": b64({
+				schemaVersion: 1,
+				environment: "p3",
+				namespace,
+				installationId,
+				namespaceUid,
+			}),
+			".secrets/p3/secrets.json": b64({
+				items: {
+					"test-pull": { keys: { ".dockerconfigjson": "material/pull.json" } },
+				},
+			}),
+			".secrets/p3/evidence.json": b64({}),
+			".secrets/p3/config/worker/session-capacity.json": capacity,
+			[identities]: b64({ subjects: {} }),
+		},
+	};
+	const archived = gzipSync(JSON.stringify(before), { level: 1 });
+	const originalBinding = previewConfigurationPackageBinding(before, archived);
+	const configuration = originalBinding.packageSha256;
+	const deployment = {
+		slot: "p3",
+		command: "deploy",
+		passed: true,
+		executor: {
+			dispatchSha: executorSha,
+			sha: executorSha,
+			relation: "dispatch",
+		},
+		revision,
+		sourceSha: source,
+		p3: {
+			stage: "install",
+			run,
+			attempt: 1,
+			previousRun: prepared,
+			configuration,
+		},
+	};
+	const log = f.prefix + "actions/jobs/" + apply.id + "/logs";
+	state.logs.set(log, JSON.stringify(deployment));
+	const control = "agent-infra-preview-control";
+	const prefix = "agent-infra.agora.io/";
+	const object = (
+		name,
+		digit,
+		resourceVersion,
+		data,
+		annotations = {},
+		ns = control,
+	) => ({
+		apiVersion: "v1",
+		kind: "Secret",
+		type: "Opaque",
+		metadata: {
+			name,
+			namespace: ns,
+			uid: digit.repeat(8) + "-1111-4111-8111-111111111111",
+			resourceVersion,
+			annotations,
+		},
+		data,
+	});
+	const old = object(
+		"p3-input-source",
+		"1",
+		"10",
+		{
+			[previewConfigurationPackageKey]: archived.toString("base64"),
+			[previewConfigurationBindingKey]: b64(originalBinding),
+		},
+		{ [previewConfigurationMarker]: installationId },
+	);
+	const sourceIdentity = {
+		uid: old.metadata.uid,
+		resourceVersion: old.metadata.resourceVersion,
+	};
+	const files = {
+		...before.files,
+		[previewConfigurationArchivePath]: configurationArchiveBytes(
+			before,
+			archived,
+		).toString("base64"),
+		[previewConfigurationVersionPath]: configurationVersionBytes(
+			before,
+			archived,
+		).toString("base64"),
+	};
+	const packed = gzipSync(JSON.stringify(files));
+	const binding = {
+		slot: "p3",
+		p3Stage: "install",
+		commit: source,
+		run: String(run),
+		attempt: "1",
+		previousRun: prepared,
+		previousAttempt: 1,
+		previousVersion: "55555555-5555-4555-8555-555555555555",
+		configurationVersion,
+		configurationSha256: configuration,
+		sha256: hash(packed),
+		reviewId,
+		sourceIdentity,
+	};
+	const supplied = Buffer.from(JSON.stringify({ synthetic: true }));
+	const operation = initialRegistryOperation(
+		before,
+		sourceIdentity.uid,
+		reviewId,
+		executorSha,
+		binding.previousVersion,
+	);
+	const receipt = hash("test create receipt");
+	const retained = b64({
+		reviewId,
+		executorSha,
+		previousVersion: binding.previousVersion,
+		operation,
+		receipt,
+		supplied: suppliedInitialRegistry(operation, receipt, supplied),
+	});
+	old.data[initialRegistryKey] = retained;
+	binding.initialRegistrySha256 = initialRegistryPublication(
+		sourceIdentity,
+		configuration,
+		retained,
+		String(run),
+		"1",
+	);
+	const target = object("p3-deploy-input", "2", "20", {
+		"inputs.gz": packed.toString("base64"),
+		"binding.json": b64(binding),
+	});
+	const status = object(
+		"preview-slot-status",
+		"3",
+		"30",
+		Object.fromEntries(
+			Object.entries({
+				state: "deployed",
+				slot: "p3",
+				branch: "main",
+				sourceSha: source,
+				namespaceUid,
+				configurationVersion,
+				revision: String(revision),
+				runId: String(run),
+				attempt: "1",
+			}).map(([name, value]) => [name, b64(value)]),
+		),
+		{},
+		namespace,
+	);
+	const materialBinding = JSON.stringify({
+		initialRegistry: { source: sourceIdentity, encoded: retained },
+		...material,
+		configSha256: digestOf({
+			files: [["material/pull.json", "json"]],
+			keys: [
+				JSON.stringify([
+					"test-pull",
+					".dockerconfigjson",
+					"material/pull.json",
+				]),
+			],
+		}),
+		clusterUid,
+	});
+	const delivery = JSON.stringify({
+		"material/pull.json": supplied.toString("base64"),
+	});
+	const materials = object(
+		"p3-deploy-material-source",
+		"4",
+		"40",
+		{ "binding.json": b64(materialBinding), "material.json": b64(delivery) },
+		{ [prefix + "preview-deploy-material-source"]: "p3" },
+	);
+	const active = {
+		metadata: {
+			name: namespace,
+			uid: namespaceUid,
+			labels: {
+				[prefix + "environment"]: "p3",
+				[prefix + "preview-status"]: "ready",
+				[prefix + "bootstrap-id"]: installationId,
+			},
+		},
+	};
+	const cluster = { metadata: { name: "kube-system", uid: clusterUid } };
+	const userInfo = {
+		username: "synthetic-installer",
+		groups: ["test-installers"],
+	};
+	const auth = {
+		kind: "SelfSubjectReview",
+		apiVersion: "authentication.k8s.io/v1",
+		status: { userInfo },
+	};
+	const values = {
+		previewSlot: {
+			slot: "p3",
+			sourceSha: source,
+			branch: "main",
+			runId: String(run),
+			attempt: "1",
+		},
+		postgres: { bootstrapInstallationId: installationId },
+		agentWorkloadScheduling: {
+			enabled: true,
+			compute: "eci",
+			architecture: "amd64",
+		},
+		sessionRuntimeScheduling: {
+			enabled: true,
+			compute: "eci",
+			architecture: "amd64",
+		},
+		configuration: {
+			api: {},
+			worker: {
+				"session-capacity.json": capacity,
+				"execution-capacity-profiles.json": b64({}),
+			},
+		},
+	};
+	const snapshot = {
+		source,
+		capacity: hash(Buffer.from(capacity, "base64")),
+		files: {
+			"worker/execution-capacity-profiles.json": b64({}),
+			["evidence/capacity/" + hash("{}") + ".json"]: b64({}),
+		},
+	};
+	for (const id of ["codex", "claude", "opencode", "pi"]) {
+		const name = "template-validation-" + id + ".json";
+		values.configuration.api[name] = b64({ id });
+		snapshot.files["api/" + name] = b64({ id });
+		snapshot.files["evidence/template-validation/" + id + "/candidate.json"] =
+			b64({
+				templateId: id,
+				validatedAt: installedAt,
+				validUntil: installedAt + 3600000,
+			});
+		snapshot.files["evidence/template-validation/" + id + "/preflight.json"] =
+			b64({ id });
+	}
+	values.deploymentPreflightResults = pack(snapshot, []);
+	const now = installedAt + delay;
+	facts.now = now;
+	const start = now - 1000;
+	const expiresAt = now + 1200000;
+	const next = structuredClone(before);
+	next.version = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+	next.files[identities] = b64({
+		subjects: { owner: { userId: "synthetic-login" } },
+	});
+	const descriptor = {
+		schemaVersion: 1,
+		kind: "p3-ordinary-diff",
+		previousApply: {
+			run,
+			attempt: 1,
+			creator: { run, attempt: 1 },
+			source: sourceIdentity,
+			snapshot: ordinaryPackageSnapshot(before, revision),
+		},
+		diffDigest: ordinaryDiffDigest(before, next),
+		purpose: "record the first login",
+		startsAt: start,
+		expiresAt,
+	};
+	next.files[previewOrdinaryDiffPath] = b64(descriptor);
+	const proposed = ordinaryPackageSnapshot(next, revision);
+	const bytes = gzipSync(JSON.stringify(next), { level: 9 });
+	const objectHash = ({ metadata }) =>
+		digestOf([metadata.uid, metadata.resourceVersion]);
+	const approval = {
+		stage,
+		taskId: facts.dispatch.task_id,
+		revokedAt: null,
+		bindingSha256: record.bindingSha256,
+		installerSha256: hash(userInfo.username),
+		installerGroupsSha256: digestOf(userInfo.groups),
+		previousApply: {
+			materialsSha256: descriptor.previousApply.snapshot.materialsSha256,
+			manifestSha256: descriptor.previousApply.snapshot.manifestSha256,
+			run,
+			attempt: 1,
+			executorSha,
+			completedAt,
+			revision,
+			reviewId,
+			sourceSha256: objectHash(old),
+			targetSha256: objectHash(target),
+			statusSha256: objectHash(status),
+			archiveSha256: hash(
+				Buffer.from(values.deploymentPreflightResults, "base64"),
+			),
+			configurationVersion,
+			packageSha256: configuration,
+			materialVersion,
+			materialSha256: digestOf([
+				objectHash(materials),
+				hash(materialBinding),
+				hash(delivery),
+			]),
+		},
+		ordinary: {
+			descriptorSha256: digestOf(descriptor),
+			purposeSha256: hash(descriptor.purpose),
+			diffDigest: descriptor.diffDigest,
+			configurationVersion: next.version,
+			packageSha256: hash(bytes),
+			ordinaryPackageSha256: proposed.ordinaryPackageSha256,
+			materialVersion,
+			materialsSha256: proposed.materialsSha256,
+			manifestSha256: proposed.manifestSha256,
+		},
+		start,
+		expiresAt,
+		businessUntil: now + 900000,
+		closeoutMs: 60000,
+		workMs: {
+			configuration: 10000,
+			materials: 10000,
+			reserve: 10000,
+			deploy: 10000,
+			precheck: 10000,
+			prepare: 10000,
+			publish: 10000,
+			apply: 10000,
+		},
+	};
+
+	const native = childProcess.execFileSync;
+	const initial = { ...review, responses: structuredClone(review.responses) };
+	const provider = stage === "ordinary" ? undefined : stage;
+	const rule = provider
+		? { purpose: "6045-p3-post-install-pair", provider }
+		: { purpose: "6045-p3-post-install-ordinary" };
+	// Neither static document contains the run, the approved change nor its window.
+	const reviewed = postInstallOriginFixture(
+		t,
+		Buffer.from(JSON.stringify(rule, null, 2) + "\n"),
+		{ advance: true, now: installedAt + 5000, initial, provider },
+	);
+	const path =
+		".github/p3-post-install-6045-" +
+		(provider ? "pair-" + provider : "ordinary") +
+		".json";
+	const { pr, gate, base, merge, reviewedHead, blob, mergedAt } = reviewed;
+	approval.executorSha = reviewed.executorSha;
+	approval.reviewId = digestOf([
+		repo,
+		path,
+		String(pr.number),
+		base,
+		reviewedHead,
+		String(gate.id),
+		String(Date.parse(gate.completed_at)),
+		merge,
+		String(mergedAt),
+		blob,
+	]);
+	if (provider) delete approval.ordinary;
+	const selected = attach(state, reviewed.branch);
+	const priorPath = "contents/" + permit + "?ref=" + executorSha;
+	review.responses.set(priorPath, f.sources.github(f.prefix + priorPath));
+	facts.branch = reviewed.branch;
+	review.responses.set("branches/main", reviewed.branch);
+	const publicRead = childProcess.execFileSync;
+	const environment = process.env;
+	const config = join(f.sources.home, "synthetic-config");
+	const releases = [
+		{
+			name: "agent-infra",
+			namespace,
+			status: "deployed",
+			revision: String(revision),
+		},
+	];
+	const io = {
+		puts: [],
+		reads: [],
+		current: structuredClone(old),
+		rights: "yes",
+	};
+	t.mock.method(childProcess, "execFileSync", (bin, args, opts) => {
+		if (bin === "git" || bin === "/usr/bin/curl") {
+			if (bin === "/usr/bin/curl") io.beforePublic?.(reviewed.reads.length + 1);
+			return publicRead(bin, args, opts);
+		}
+		if (bin === "kubectl") {
+			assert.deepEqual(args.slice(0, 3), [
+				"--kubeconfig",
+				config,
+				"--request-timeout=20s",
+			]);
+			return kube(args.slice(3), opts.input);
+		}
+		if (bin === "helm") {
+			assert.deepEqual(args.slice(0, 2), ["--kubeconfig", config]);
+			assert.deepEqual(args.slice(-4), [
+				"--namespace",
+				namespace,
+				"-o",
+				"json",
+			]);
+			const list = args[2] === "list";
+			assert.deepEqual(
+				args.slice(2, -4),
+				list
+					? ["list", "--all", "--filter", "^agent-infra$"]
+					: ["get", "values", "agent-infra", "--revision", String(revision)],
+			);
+			return JSON.stringify(list ? releases : values);
+		}
+		return native(bin, args, opts);
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		process.env = environment;
+		// Both original transports wrap execFileSync. Clear the nested
+		// trackers before the next case builds its own independent graph.
+		t.mock.reset();
+		childProcess.execFileSync = originalExec;
+		syncBuiltinESMExports();
+		assert.equal(state.posts.length, 1);
+	});
+	// Both concurrent calls share one local installer until the subtest ends.
+	const installerEnv = { ...environment, AGENT_INFRA_KUBECONFIG: config };
+	delete installerEnv.GITHUB_ACTIONS;
+	process.env = installerEnv;
+	const expected = {
+		version: before.version,
+		resourceVersion: sourceIdentity.resourceVersion,
+	};
+	const kube = (args, body) => {
+		const cmd = args.join(" ");
+		if (args[0] === "replace") {
+			assert.equal(cmd, "replace -f - -o name");
+			const replacement = JSON.parse(body);
+			io.puts.push(structuredClone(replacement));
+			assert.deepEqual(replacement.metadata, old.metadata);
+			if (io.interrupt) throw Error("interrupted before response");
+			io.current = replacement;
+			io.current.metadata.resourceVersion = "51";
+			io.afterPut?.();
+			if (io.lost) throw Error("response lost");
+			return io.reply ?? "secret/p3-input-source";
+		}
+		io.reads.push(cmd);
+		io.onRead?.(cmd);
+		const objects = new Map([
+			["get namespace kube-system -o json", cluster],
+			["get namespace " + namespace + " -o json", active],
+			[
+				"get secret p3-input-source -n " +
+					control +
+					" --ignore-not-found -o json",
+				io.current,
+			],
+			["get secret p3-deploy-input -n " + control + " -o json", target],
+			["get secret preview-slot-status -n " + namespace + " -o json", status],
+			[
+				"get secret p3-deploy-material-source -n " + control + " -o json",
+				materials,
+			],
+			["auth whoami -o json", auth],
+		]);
+		if (cmd === "auth can-i update secret/p3-input-source -n " + control)
+			return io.rights;
+		assert(objects.has(cmd), "unexpected installer read");
+		return JSON.stringify(objects.get(cmd));
+	};
+	const inbox = join(f.sources.home, ".local/state/agent-infra/private/inbox");
+	mkdirSync(inbox, { recursive: true, mode: 0o700 });
+	const file = join(inbox, "package.gz");
+	writeFileSync(file, bytes, { mode: 0o600 });
+	const argv = process.argv;
+	t.after(() => {
+		process.argv = argv;
+		delete globalThis.testP3Decision;
+	});
+	const provision = async () => {
+		process.argv = [
+			argv[0],
+			"deploy/ack/preview-configuration-package.ts",
+			"provision",
+			"p3",
+			file,
+			expected.version,
+			expected.resourceVersion,
+		];
+
+		try {
+			return await provisionPreviewConfigurationFile();
+		} finally {
+			f.untouched();
+		}
+	};
+	const deadline =
+		approval.businessUntil -
+		approval.closeoutMs -
+		Object.values(approval.workMs).reduce((sum, ms) => sum + ms, 0);
+	io.currentReads = 0;
+	globalThis.testP3Decision = () => {
+		io.currentReads++;
+		io.onCurrent?.();
+		return approval;
+	};
+	const journal = () =>
+		fs
+			.readdirSync(join(f.dir, ".."))
+			.filter((name) => name.startsWith("p3-6045-ordinary-"));
+	return {
+		...f,
+		now,
+		io,
+		file,
+		selected,
+		reviewed,
+		values,
+		auth,
+		binding,
+		target,
+		materials,
+		old,
+		apply,
+		approval,
+		next,
+		descriptor,
+		b64,
+		provision,
+		deadline,
+		journal,
+	};
+}
+
+test("installer current decision: confirmed Apply, selection and the same live decision precede the private read and replace", async (t) => {
+	const missing = /PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/;
+	const unconfirmed = /PREVIEW_ORDINARY_WRITE_UNCONFIRMED/;
+	const invalid = /PREVIEW_ORDINARY_SOURCE_INVALID/;
+	const prior = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
+	const stage = /PREVIEW_ORDINARY_STAGE_UNAVAILABLE/;
+	const auth = /PREVIEW_P3_SCOPE_UNVERIFIED/;
+	const readCount = (f, name) =>
+		f.io.reads.filter((row) => row.startsWith("get secret " + name + " "))
+			.length;
+	const original = (f) =>
+		f.selected.paths.filter((p) => p === "actions/runs/42").length;
+	const noWrite = (f) => {
+		assert.deepEqual(f.io.puts, []);
+		assert.deepEqual(f.journal(), []);
+	};
+	const environment = process.env;
+	const argv = process.argv;
+	const restored = () => {
+		assert(process.env === environment);
+		assert(process.argv === argv);
+	};
+	t.beforeEach(restored);
+	t.after(restored);
+	await t.test(
+		"the installer CLI refuses Actions before any lookup",
+		async (t) => {
+			const f = await currentSource(t);
+			assert(process.env !== environment);
+			process.env.GITHUB_ACTIONS = "true";
+			const requests = f.state.requests.length;
+			await assert.rejects(f.provision(), { code: "ERR_ASSERTION" });
+			assert.equal(f.state.requests.length, requests);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.reviewed.reads, []);
+			assert.deepEqual(f.io.reads, []);
+			noWrite(f);
+		},
+	);
+	await t.test(
+		"ordinary after main advances, acknowledged once and read back on reentry",
+		async (t) => {
+			const f = await currentSource(t);
+			const written = await f.provision();
+			assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);
+			assert.equal(f.io.puts.length, 1);
+			assert.equal(f.reviewed.reads.length, 6);
+			assert.equal(original(f), 2);
+			assert.equal(readCount(f, "p3-input-source"), 3);
+			assert.equal(readCount(f, "p3-deploy-input"), 2);
+			assert.equal(readCount(f, "p3-deploy-material-source"), 2);
+			assert.equal(f.journal().length, 2);
+			assert.equal(
+				f.io.current.data[initialRegistryKey],
+				f.old.data[initialRegistryKey],
+			);
+			fs.unlinkSync(f.file);
+			assert.deepEqual(await f.provision(), written);
+			assert.equal(f.io.puts.length, 1);
+			assert.equal(readCount(f, "p3-input-source"), 4);
+			f.io.current.metadata.resourceVersion = "52";
+			await assert.rejects(f.provision(), unconfirmed);
+			assert.equal(f.io.puts.length, 1);
+		},
+	);
+	await t.test(
+		"no ordinary change checks only the Codex pair and retains the recovery stop",
+		async (t) => {
+			const f = await currentSource(t, { stage: "codex" });
+			fs.unlinkSync(f.file);
+			await assert.rejects(f.provision(), /PREVIEW_P3_RECOVERY_UNPROVEN/);
+			assert.equal(f.reviewed.reads.length, 3);
+			assert.equal(original(f), 1);
+			assert.deepEqual(f.io.reads, []);
+			noWrite(f);
+		},
+	);
+	for (const [label, change, error] of [
+		[
+			"no holder observation despite a confirmed Apply",
+			() => {
+				delete globalThis.testP3Decision;
+			},
+			missing,
+		],
+		[
+			"response absent from the original submit",
+			(f) => fs.unlinkSync(join(f.dir, "response.deploy")),
+			prior,
+		],
+		[
+			"prior attempt time moved",
+			(f) => {
+				f.state.first.run_started_at = new Date(f.now).toISOString();
+			},
+			prior,
+		],
+		[
+			"different Apply job",
+			(f) => {
+				f.apply.conclusion = "failure";
+			},
+			prior,
+		],
+		[
+			"different issuance",
+			(f) => {
+				f.approval.bindingSha256 = "b".repeat(64);
+			},
+			missing,
+		],
+		[
+			"wrong review",
+			(f) => {
+				f.approval.reviewId = "a".repeat(64);
+			},
+			auth,
+		],
+		[
+			"already revoked",
+			(f) => {
+				f.approval.revokedAt = f.now;
+			},
+			missing,
+		],
+		[
+			"equal remaining time",
+			(f) => {
+				f.facts.now = f.deadline;
+			},
+			missing,
+		],
+		[
+			"wrong previous revision",
+			(f) => {
+				f.approval.previousApply.revision++;
+			},
+			missing,
+		],
+		[
+			"Daily no longer reusable",
+			(f) => {
+				f.selected.run.conclusion = "failure";
+			},
+			/Daily Gate reuse unavailable/,
+		],
+		[
+			"selection no longer successful",
+			(f) => {
+				f.selected.prior.conclusion = "failure";
+			},
+			/PREVIEW_CHILD_FAILED/,
+		],
+	])
+		await t.test(
+			label +
+				" denies before even opening the file or reading the control source",
+			async (t) => {
+				const f = await currentSource(t);
+				change(f);
+				fs.unlinkSync(f.file);
+				await assert.rejects(f.provision(), error);
+				assert.deepEqual(f.io.reads, []);
+				noWrite(f);
+			},
+		);
+	for (const [label, change, error] of [
+		[
+			"no update privilege",
+			(f) => {
+				f.io.rights = "no";
+			},
+			invalid,
+		],
+		[
+			"other installer",
+			(f) => {
+				f.auth.status.userInfo.username = "other";
+			},
+			invalid,
+		],
+		[
+			"wrong delivered receipt",
+			(f) => {
+				f.target.data["binding.json"] = f.b64({
+					...f.binding,
+					initialRegistrySha256: "0".repeat(64),
+				});
+			},
+			stage,
+		],
+		[
+			"different material registration",
+			(f) => {
+				f.materials.metadata.resourceVersion = "41";
+			},
+			invalid,
+		],
+		...["normal", "abort"].map((mode) => [
+			"already recorded " + mode + " decision",
+			(f) => {
+				const meta = f.io.current.metadata;
+				meta.annotations["agent-infra.agora.io/p3-ordinary-reclaim"] =
+					JSON.stringify({
+						schemaVersion: 1,
+						mode,
+						uid: meta.uid,
+						resourceVersion: meta.resourceVersion,
+						creator: f.descriptor.previousApply.creator,
+						complete: true,
+					});
+			},
+			invalid,
+		]),
+		[
+			"wrong installer receipt",
+			(f) => {
+				delete f.io.current.data[initialRegistryKey];
+			},
+			stage,
+		],
+		[
+			"same UID but new control version",
+			(f) => {
+				f.io.current.metadata.resourceVersion = "11";
+			},
+			invalid,
+		],
+		[
+			"wrong Helm revision owner",
+			(f) => {
+				f.values.previewSlot.runId = String(prepared);
+			},
+			/PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH/,
+		],
+	])
+		await t.test(
+			label + " prevents decoding even a matching proposal",
+			async (t) => {
+				const f = await currentSource(t);
+				change(f);
+				fs.unlinkSync(f.file);
+				await assert.rejects(f.provision(), error);
+				noWrite(f);
+			},
+		);
+	for (const [label, change, error] of [
+		[
+			"different compressed bytes for identical JSON",
+			(f) => {
+				writeFileSync(f.file, gzipSync(JSON.stringify(f.next), { level: 1 }));
+			},
+			invalid,
+		],
+		[
+			"unreviewed purpose",
+			(f) => {
+				f.approval.ordinary.purposeSha256 = "a".repeat(64);
+			},
+			/PREVIEW_ORDINARY_DIFF_UNAVAILABLE/,
+		],
+		[
+			"second origin is no longer protected",
+			(f) => {
+				f.io.beforePublic = (n) => {
+					if (n === 4) f.reviewed.branch.protected = false;
+				};
+			},
+			auth,
+		],
+		[
+			"second release check revoked",
+			(f) => {
+				f.io.beforePublic = (n) => {
+					if (n === 4) f.approval.revokedAt = f.now;
+				};
+			},
+			missing,
+		],
+		[
+			"lost issuer during last read",
+			(f) => {
+				f.io.onRead = () => {
+					if (readCount(f, "p3-input-source") === 2)
+						f.io.onCurrent = () => {
+							throw Error("lost issuer");
+						};
+				};
+			},
+			missing,
+		],
+		[
+			"late source drift",
+			(f) => {
+				f.io.onRead = () => {
+					if (readCount(f, "p3-input-source") === 2)
+						f.io.current.metadata.resourceVersion = "20";
+				};
+			},
+			stage,
+		],
+	])
+		await t.test(label + " cannot create a write intent", async (t) => {
+			const f = await currentSource(t);
+			change(f);
+			await assert.rejects(f.provision(), error);
+			noWrite(f);
+		});
+	await t.test(
+		"two matching requests across UTC midnight compete for one original intent",
+		async (t) => {
+			const f = await currentSource(t, { delay: 65000 });
+			assert.notEqual(
+				new Date(f.approval.previousApply.completedAt).getUTCDate(),
+				new Date(f.now).getUTCDate(),
+			);
+			const decisions = await Promise.allSettled([
+				f.provision(),
+				f.provision(),
+			]);
+			const accepted = decisions.filter((r) => r.status === "fulfilled");
+			assert.equal(accepted.length, 1);
+			assert.equal(accepted[0].value.version, f.next.version);
+			const denied = decisions.find((r) => r.status === "rejected");
+			assert.match(
+				denied.reason.message,
+				/PREVIEW_ORDINARY_(WRITE_UNCONFIRMED|STAGE_UNAVAILABLE)/,
+			);
+			assert.equal(f.io.puts.length, 1);
+			assert.equal(f.journal().length, 2);
+		},
+	);
+	await t.test(
+		"interruption before claiming can resume only after the original reads",
+		async (t) => {
+			const f = await currentSource(t);
+			f.io.beforePublic = (n) => {
+				if (n === 4) throw Error("interrupted");
+			};
+			await assert.rejects(f.provision(), auth);
+			noWrite(f);
+			delete f.io.beforePublic;
+			assert.equal((await f.provision()).version, f.next.version);
+			assert.equal(f.reviewed.reads.length, 9);
+			assert.equal(f.io.puts.length, 1);
+		},
+	);
+	await t.test(
+		"time reaches the exclusive bound after claiming and before sending",
+		async (t) => {
+			const f = await currentSource(t);
+			f.io.onCurrent = () => {
+				if (f.journal().length) f.facts.now = f.deadline;
+			};
+			await assert.rejects(f.provision(), missing);
+			assert.equal(f.journal().length, 1);
+			delete f.io.onCurrent;
+			f.facts.now = f.now;
+			await assert.rejects(f.provision(), unconfirmed);
+			assert.deepEqual(f.io.puts, []);
+		},
+	);
+	await t.test(
+		"timely send with a late original reply records only the observed replacement",
+		async (t) => {
+			const f = await currentSource(t);
+			f.facts.now = f.deadline - 1;
+			f.io.afterPut = () => {
+				f.facts.now = f.deadline;
+			};
+			assert.equal((await f.provision()).version, f.next.version);
+			assert.equal(f.journal().length, 2);
+			await assert.rejects(f.provision(), missing);
+			assert.equal(f.io.puts.length, 1);
+		},
+	);
+	for (const [label, change] of [
+		[
+			"no response before mutation",
+			(f) => {
+				f.io.interrupt = true;
+			},
+		],
+		[
+			"lost response after mutation",
+			(f) => {
+				f.io.lost = true;
+			},
+		],
+		[
+			"wrong original object name",
+			(f) => {
+				f.io.reply = "secret/other";
+			},
+		],
+		[
+			"mismatched readback",
+			(f) => {
+				f.io.afterPut = () => {
+					f.io.current.metadata.resourceVersion = "10";
+				};
+			},
+		],
+	])
+		await t.test(
+			label + " reads back once, stays unknown and never resends",
+			async (t) => {
+				const f = await currentSource(t);
+				change(f);
+				await assert.rejects(f.provision(), unconfirmed);
+				assert.equal(readCount(f, "p3-input-source"), 3);
+				assert.equal(f.journal().length, 1);
+				await assert.rejects(f.provision(), unconfirmed);
+				assert.equal(readCount(f, "p3-input-source"), 4);
+				assert.equal(f.journal().length, 1);
+				assert.equal(f.io.puts.length, 1);
+			},
+		);
+});
+
+function ongoing(row, status = "in_progress") {
+	Object.assign(row, { status, conclusion: null });
+}
+
+// Observe the actual closeout entry point at an earlier instant. Keep the
+// independently verified final run, jobs and deployment log for the installer.
+async function observeInstall(f, change, elapsed = 3000) {
+	const { state, facts } = f;
+	const before = new Set(fs.readdirSync(f.dir));
+	const first = { ...state.first };
+	const current = { ...state.current };
+	const page = state.jobs.get(state.id);
+	const jobs = structuredClone(page.jobs);
+	const now = facts.now;
+	const artifacts = state.artifacts;
+	const at = Date.parse(first.created_at) + elapsed;
+	const additional = state.additional;
+	const reader = state.onRead;
+	const logs = state.logs;
+	try {
+		state.logs = new Map(logs);
+		state.additional = new Map(
+			[...additional].map(([key, value]) => [key, structuredClone(value)]),
+		);
+		facts.now = at;
+		ongoing(state.first);
+		ongoing(state.current);
+		change(jobs);
+		state.jobs.set(state.id, { total_count: jobs.length, jobs });
+		const result = await f.reconcile();
+		assert(!Object.hasOwn(result, "evidence"));
+		const added = fs.readdirSync(f.dir).filter((name) => !before.has(name));
+		assert.equal(added.length, 1);
+		const path = join(f.dir, added[0]);
+		return { result, path, row: JSON.parse(readFileSync(path)) };
+	} finally {
+		facts.now = now;
+		Object.assign(state.first, first);
+		Object.assign(state.current, current);
+		state.jobs.set(state.id, page);
+		state.artifacts = artifacts;
+		state.additional = additional;
+		state.onRead = reader;
+		state.logs = logs;
+	}
+}
+
+test("installer history: a verified empty queue followed by the same successful Apply", async (t) => {
+	const f = await currentSource(t);
+	const { result, path } = await observeInstall(f, (jobs) => {
+		ongoing(f.state.first, "queued");
+		ongoing(f.state.current, "queued");
+		jobs.length = 0;
+		f.state.artifacts = (args) => {
+			assert.match(
+				args.at(-1),
+				/artifacts\?name=preview-parent-source-1&per_page=2$/,
+			);
+			return Buffer.from('{"total_count":0,"artifacts":[]}');
+		};
+	});
+	assert.equal(result.original, "queued");
+	assert.deepEqual(result.current, { attempt: 1, status: "queued" });
+	assert.deepEqual(result.jobs, []);
+	assert.equal(result.terminal, false);
+	const bytes = readFileSync(path);
+	const running = await observeInstall(
+		f,
+		(jobs) => {
+			jobs.length = 0;
+			interceptArchive(f, parentList, emptyArtifacts);
+		},
+		4000,
+	);
+	assert.equal(running.result.original, "in_progress");
+	assert.equal(running.result.current.status, "in_progress");
+	assert.deepEqual(running.result.jobs, []);
+	assert.equal(running.row.evidence.parent, "empty");
+	const prefix = readFileSync(running.path);
+	await recordInstallReadback(f);
+	const holder = readP3InstalledApply();
+	assert.equal(holder.facts.run, f.state.id);
+	assert.deepEqual(readFileSync(path), bytes);
+	assert.deepEqual(readFileSync(running.path), prefix);
+	delete globalThis.testP3Decision;
+	await assert.rejects(
+		f.provision(),
+		/PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/,
+	);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+const invalidHistory = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
+
+// The jobs page precedes the optional log read, which precedes the current
+// parent. Count the actual log calls independently of the recorded evidence.
+function applyLogReads(f, start) {
+	const log = f.prefix + "actions/jobs/" + f.apply.id + "/logs";
+	return f.state.requests.slice(start).filter(({ args }) => args.at(-1) === log)
+		.length;
+}
+
+async function observeApply(f, change, elapsed = 6500) {
+	const log = f.prefix + "actions/jobs/" + f.apply.id + "/logs";
+	const start = f.state.requests.length;
+	const observation = await observeInstall(
+		f,
+		(jobs) => {
+			const apply = jobs.find((job) => job.id === f.apply.id);
+			change(apply, log, jobs);
+		},
+		elapsed,
+	);
+	return { ...observation, reads: applyLogReads(f, start) };
+}
+
+test("installer history: a queued Apply and an unstarted command can precede the same successful writer", async (t) => {
+	const f = await currentSource(t, { dispatched: true, delay: 45000 });
+	const run = f.state.id;
+	const jobsPath = "actions/runs/" + run + "/attempts/1/jobs?per_page=100";
+	const selected = f.selected.x.replies.get(jobsPath)[0].jobs;
+	// Give both independent final reads the same real step order.
+	f.apply.steps = [
+		"Set up job",
+		"Download trusted executor code",
+		"Install deploy tools",
+		"Record preview destroy target",
+		"Upload preview destroy target",
+		"Apply preview command",
+	].map((name, i) => ({
+		name,
+		number: i + 1,
+		status: "completed",
+		conclusion: name.includes("destroy") ? "skipped" : "success",
+	}));
+	selected.find((job) => job.id === f.apply.id).steps = structuredClone(
+		f.apply.steps,
+	);
+	const queued = await observeApply(
+		f,
+		(job, log) => {
+			ongoing(job, "queued");
+			job.steps = [];
+			f.state.logs.delete(log);
+		},
+		6200,
+	);
+	const pending = await observeApply(f, (job, log) => {
+		ongoing(job);
+		ongoing(job.steps[2]);
+		for (const step of job.steps.slice(3)) ongoing(step, "pending");
+		f.state.logs.delete(log);
+	});
+	const reported = await observeApply(
+		f,
+		(job) => {
+			ongoing(job);
+			ongoing(job.steps.at(-1));
+		},
+		7100,
+	);
+	const originals = [queued, pending, reported].map((item) =>
+		readFileSync(item.path),
+	);
+	await recordInstallReadback(f);
+	const counts = [queued.reads, pending.reads, reported.reads];
+	assert.deepEqual(counts, [0, 0, 1]);
+	const start = f.state.requests.length;
+	const holder = readP3InstalledApply();
+	assert.equal(applyLogReads(f, start), 1);
+	for (const [observation, phase] of [
+		[queued, "queued"],
+		[pending, "command-pending"],
+	]) {
+		assert.deepEqual(observation.row.evidence.apply, {
+			job: f.apply.id,
+			phase,
+			log: "unread",
+		});
+		assert(!Object.hasOwn(observation.row, "writerReported"));
+		assert(!Object.hasOwn(observation.row.evidence, "configuration"));
+	}
+	assert.equal(reported.result.writerReported.passed, true);
+	assert.equal(
+		reported.row.evidence.configuration,
+		f.approval.previousApply.packageSha256,
+	);
+	assert(!Object.hasOwn(reported.row.evidence, "apply"));
+	assert.equal(holder.facts.run, run);
+	await holder.select("ordinary");
+	delete globalThis.testP3Decision;
+	await assert.rejects(
+		f.provision(),
+		/PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/,
+	);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+	assert.equal(f.state.posts.length, 1);
+	assert.deepEqual(
+		[queued, pending, reported].map((item) => readFileSync(item.path)),
+		originals,
+	);
+});
+
+function pendingCommand(job) {
+	ongoing(job);
+	ongoing(job.steps[0], "pending");
+}
+
+test("installer history: the current run can finish after an unstarted Apply snapshot", async (t) => {
+	const f = await currentSource(t);
+	const holder = readP3InstalledApply();
+	const early = await observeApply(f, (job, log) => {
+		pendingCommand(job);
+		f.state.logs.delete(log);
+		f.state.onRead = (path) => {
+			if (path === f.prefix + "actions/runs/" + f.state.id) {
+				f.facts.now = f.approval.previousApply.completedAt;
+				Object.assign(f.state.current, {
+					status: "completed",
+					conclusion: "success",
+				});
+			}
+		};
+	});
+	assert.equal(early.reads, 0);
+	assert.equal(early.row.original, "in_progress");
+	assert.equal(early.row.current.status, "success");
+	assert.equal(early.row.terminal, false);
+	assert.equal(early.row.evidence.apply.log, "unread");
+	assert(early.row.evidence.firstAt < early.row.evidence.currentAt);
+	holder.checkAssignment();
+	await recordInstallReadback(f);
+	holder.checkAssignment();
+	await holder.select("ordinary");
+	assert.deepEqual(f.io.reads, []);
+});
+
+test("installer history: an unstarted Apply requires both the original steps and the decision not to read", async (t) => {
+	const f = await currentSource(t);
+	const first = await observeApply(f, pendingCommand);
+	assert.equal(first.reads, 0);
+	const report = JSON.parse(
+		f.state.logs.get(f.prefix + "actions/jobs/" + f.apply.id + "/logs"),
+	);
+	const issued = structuredClone(first.row);
+	delete issued.evidence.apply;
+	issued.evidence.configuration = report.p3.configuration;
+	issued.writerReported = {
+		passed: true,
+		revision: report.revision,
+		stage: "install",
+	};
+	// Older callers could get a genuine report after an earlier pending
+	// snapshot. A later identical job page cannot make that report disappear.
+	writeFileSync(first.path, JSON.stringify(issued));
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	const next = await observeApply(f, pendingCommand, 6800);
+	assert.equal(next.reads, 0);
+	await recordInstallReadback(f);
+	assert.throws(readP3InstalledApply, invalidHistory);
+	writeFileSync(first.path, JSON.stringify(first.row));
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	for (const [label, change] of [
+		[
+			"ambiguous old record",
+			(v) => {
+				delete v.evidence.apply;
+			},
+		],
+		[
+			"no read disposition",
+			(v) => {
+				delete v.evidence.apply.log;
+			},
+		],
+		[
+			"already attempted",
+			(v) => {
+				v.evidence.apply.log = "unavailable";
+			},
+		],
+		[
+			"wrong phase",
+			(v) => {
+				v.evidence.apply.phase = "queued";
+			},
+		],
+		[
+			"wrong Apply",
+			(v) => {
+				v.evidence.apply.job++;
+			},
+		],
+		[
+			"not waiting",
+			(_v, job) => {
+				job.steps[0].status = "in_progress";
+			},
+		],
+		[
+			"command missing",
+			(_v, job) => {
+				job.steps = [];
+			},
+		],
+		[
+			"missing upstream",
+			(v) => {
+				v.jobs = v.jobs.filter((job) => job.name !== "write / ensure_images");
+			},
+		],
+		[
+			"reported and unread",
+			(v) => {
+				v.writerReported = issued.writerReported;
+			},
+		],
+		[
+			"configuration and unread",
+			(v) => {
+				v.evidence.configuration = issued.evidence.configuration;
+			},
+		],
+	])
+		await t.test(label, () => {
+			const v = structuredClone(first.row);
+			change(
+				v,
+				v.jobs.find((job) => job.job === f.apply.id),
+			);
+			writeFileSync(first.path, JSON.stringify(v));
+			try {
+				assert.throws(readP3InstalledApply, invalidHistory);
+			} finally {
+				writeFileSync(first.path, JSON.stringify(first.row));
+			}
+		});
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer history: no attempted Apply log read can become an unread command", async (t) => {
+	for (const [label, change] of [
+		["empty", () => ""],
+		["startup only", () => "Starting deployment"],
+		["partial", (text) => text.slice(0, -2)],
+		["multiple", (text) => text + "\n" + text],
+		["different run", (text) => text.replace('"run":', '"run":1')],
+		[
+			"other configuration",
+			(text) => {
+				const result = JSON.parse(text);
+				result.p3.configuration = "a".repeat(64);
+				return JSON.stringify(result);
+			},
+		],
+		[
+			"other revision",
+			(text) => {
+				const result = JSON.parse(text);
+				result.revision++;
+				return JSON.stringify(result);
+			},
+		],
+		[
+			"explicit failure",
+			(text) => text.replace('"passed":true', '"passed":false'),
+		],
+		["completed command during job teardown, log unavailable", () => undefined],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t);
+			const { row, reads } = await observeApply(f, (job, log) => {
+				ongoing(job);
+				const answer = change(f.state.logs.get(log));
+				if (answer === undefined) f.state.logs.delete(log);
+				else {
+					ongoing(job.steps[0]);
+					f.state.logs.set(log, answer);
+				}
+			});
+			assert.equal(reads, 1);
+			assert(!Object.hasOwn(row.evidence, "apply"));
+			if (label === "explicit failure") {
+				assert.equal(row.writerReported.passed, false);
+				assert.equal(
+					row.evidence.configuration,
+					f.approval.previousApply.packageSha256,
+				);
+			} else if (
+				label === "other configuration" ||
+				label === "other revision"
+			) {
+				assert.equal(row.writerReported.passed, true);
+				if (label === "other configuration")
+					assert.notEqual(
+						row.evidence.configuration,
+						f.approval.previousApply.packageSha256,
+					);
+				else
+					assert.notEqual(
+						row.writerReported.revision,
+						f.approval.previousApply.revision,
+					);
+			} else {
+				assert(!Object.hasOwn(row, "writerReported"));
+				assert(!Object.hasOwn(row.evidence, "configuration"));
+			}
+			await recordInstallReadback(f);
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.equal(f.state.posts.length, 1);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.io.reads, []);
+			assert.deepEqual(f.journal(), []);
+		});
+});
+
+test("installer history: ambiguous Apply timing, ancestry or assignment never skips a required read", async (t) => {
+	for (const [label, change, expected = 1] of [
+		[
+			"queue with a completed step",
+			(job) => {
+				job.status = "queued";
+				job.steps[0].status = "completed";
+				job.steps[0].conclusion = "success";
+			},
+		],
+		[
+			"missing steps",
+			(job) => {
+				delete job.steps;
+			},
+		],
+		[
+			"running without steps",
+			(job) => {
+				job.steps = [];
+			},
+		],
+		[
+			"a later step already running",
+			(job) => {
+				job.steps.push({
+					name: "Complete job",
+					status: "in_progress",
+					conclusion: null,
+				});
+			},
+		],
+		[
+			"command already started",
+			(job) => {
+				job.steps[0].started_at = "2026-12-25T23:59:35Z";
+			},
+		],
+		[
+			"unfinished image check",
+			(_job, jobs) =>
+				ongoing(jobs.find((j) => j.name === "write / ensure_images")),
+		],
+		[
+			"attempt not identified",
+			(job) => {
+				delete job.run_attempt;
+			},
+		],
+		[
+			"different attempt",
+			(job) => {
+				job.run_attempt = 2;
+			},
+			0,
+		],
+		[
+			"truncated page",
+			(_job, _jobs, f) => {
+				f.state.onRead = (path) => {
+					if (path.endsWith("/" + f.state.id + "/attempts/1/jobs?per_page=100"))
+						f.state.jobs.get(f.state.id).total_count++;
+				};
+			},
+			0,
+		],
+		["withdrawn assignment", (_job, _jobs, f) => f.revoke()],
+		["unresolved cancellation", () => {}],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t);
+			if (label === "unresolved cancellation")
+				writeFileSync(join(f.dir, "cancel." + f.state.id + ".intent"), "", {
+					mode: 0o600,
+				});
+			const { reads, row } = await observeApply(f, (job, log, jobs) => {
+				pendingCommand(job);
+				f.state.logs.delete(log);
+				change(job, jobs, f);
+			});
+			assert.equal(reads, expected);
+			assert(!Object.hasOwn(row.evidence, "apply"));
+			if (label === "withdrawn assignment")
+				assert.equal(row.evidence.assigned, false);
+			if (label === "unresolved cancellation")
+				assert.equal(row.cancellation, "unknown");
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.deepEqual(f.io.reads, []);
+			assert.equal(f.state.posts.length, 1);
+		});
+});
+
+test("installer history: a complete empty Mirror list cannot undo Resolve or an earlier match", async (t) => {
+	for (const phase of [
+		"candidate queued",
+		"Resolve finished",
+		"Mirror already seen",
+	])
+		await t.test(phase, async (t) => {
+			const f = await currentSource(t, { dispatched: true });
+			const empty = () =>
+				interceptArchive(f, automaticList, () => [
+					{ total_count: 0, workflow_runs: [] },
+				]);
+			if (phase === "Mirror already seen") {
+				const prior = await observeInstall(
+					f,
+					(jobs) => {
+						preparing(jobs);
+						copyingImages(f, "copy");
+					},
+					4100,
+				);
+				assert.equal(prior.row.evidence.automatic, "unique");
+			}
+			const { row } = await observeInstall(
+				f,
+				(jobs) => {
+					if (phase === "candidate queued") {
+						const candidate = jobs.find(
+							(job) => job.name === "candidate / candidate",
+						);
+						jobs.splice(jobs.indexOf(candidate) + 1);
+						ongoing(candidate, "queued");
+						candidate.steps = [];
+					} else if (phase === "Resolve finished") {
+						const parent = jobs.find((job) => job.name === "prepare");
+						jobs.splice(
+							0,
+							jobs.length,
+							jobs.find((job) => job.name === "precheck_browser_site"),
+							parent,
+						);
+						ongoing(parent);
+						ongoing(parent.steps.at(-1));
+					} else preparing(jobs);
+					empty();
+				},
+				phase === "Mirror already seen" ? 4300 : 6300,
+			);
+			assert.equal(row.current.status, "in_progress");
+			assert.equal(row.prepare.status, "success");
+			assert.equal(row.prepare.plan, "verified");
+			assert.equal(row.evidence.automatic, "empty");
+			assert.equal(row.evidence.receipt, "unread");
+			await recordInstallReadback(f);
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.io.reads, []);
+			assert.equal(f.state.posts.length, 1);
+		});
+});
+
+function preparing(jobs, upload = true) {
+	const parent = jobs.find((job) => job.name === "prepare");
+	const site = jobs.find((job) => job.name === "precheck_browser_site");
+	jobs.splice(0, jobs.length, site, parent);
+	ongoing(parent);
+	parent.steps.length = upload ? 3 : 2;
+	ongoing(parent.steps.at(-1));
+}
+
+function childrenAt(f, id) {
+	const path = f.prefix + "actions/runs/" + id;
+	const first = path + "/attempts/1";
+	return {
+		run: f.state.additional.get(path),
+		first: f.state.additional.get(first),
+		page: f.state.additional.get(first + "/jobs?per_page=100"),
+	};
+}
+
+function interceptArchive(f, match, reply) {
+	const original = f.state.artifacts;
+	f.state.artifacts = (args) => {
+		if (!match.test(args.at(-1))) return original(args);
+		return Buffer.from(JSON.stringify(reply()));
+	};
+}
+
+function preparingImages(f, count) {
+	const { run, first, page } = childrenAt(f, 71);
+	const status = count ? "in_progress" : "queued";
+	ongoing(first, status);
+	ongoing(run, status);
+	page.jobs.length = count;
+	page.total_count = count;
+	if (count === 1) ongoing(page.jobs[0]);
+	if (count === 12)
+		for (const job of page.jobs)
+			if (job.name.startsWith("build (")) ongoing(job);
+}
+
+const automaticList = /workflows\/62\/runs\?/;
+const parentList = /artifacts\?name=preview-parent-source-1&/;
+const receiptList = /artifacts\?name=mirror-receipt-1&/;
+const emptyArtifacts = () => ({ total_count: 0, artifacts: [] });
+
+function copyingImages(f, step) {
+	const { run, first, page } = childrenAt(f, 81);
+	ongoing(run);
+	ongoing(first);
+	const [job] = page.jobs;
+	ongoing(job);
+	if (step === "copy") ongoing(job.steps[0]);
+	if (step !== "uploaded")
+		ongoing(job.steps[1], step === "copy" ? "pending" : "in_progress");
+	interceptArchive(f, automaticList, () => [
+		{ total_count: 1, workflow_runs: [run] },
+	]);
+}
+
+test("installer history: original Prepare and Mirror prefixes advance to one independently selected Apply", async (t) => {
+	const f = await currentSource(t, { dispatched: true });
+	const expected = readP3InstalledApply().facts;
+	const originals = new Map();
+	// The original jobs page is complete at each observation. There is no
+	// attempt to recover, dispatch or poll a missing child.
+	for (const [stage, elapsed] of [
+		["queue", 1100],
+		["plan", 1500],
+		["build", 2200],
+		["scheduled", 3500],
+		["copy", 4100],
+		["upload", 4500],
+		["uploaded", 4900],
+		["writer", 7400],
+	]) {
+		await t.test(stage, async () => {
+			const count = { queue: 0, plan: 1, build: 12 }[stage];
+			const start = f.state.requests.length;
+			const { result, path, row } = await observeInstall(
+				f,
+				(jobs) => {
+					if (stage === "writer") return;
+					preparing(jobs);
+					if (count !== undefined) preparingImages(f, count);
+					else if (stage === "scheduled")
+						interceptArchive(f, automaticList, () => [
+							{ total_count: 0, workflow_runs: [] },
+						]);
+					else copyingImages(f, stage);
+				},
+				elapsed,
+			);
+			assert.equal(result.terminal, false);
+			assert.equal(result.prepare.origin, "dispatched");
+			assert.equal(result.prepare.id, 71);
+			const paths = f.state.requests
+				.slice(start)
+				.filter(({ program }) => program === "gh")
+				.map(({ args }) => args.at(-1));
+			assert.equal(paths.filter((path) => parentList.test(path)).length, 1);
+			assert.equal(
+				paths.filter((path) => automaticList.test(path)).length,
+				count === undefined ? 1 : 0,
+			);
+			const uploaded = ["uploaded", "writer"].includes(stage);
+			assert.equal(
+				paths.filter((path) => receiptList.test(path)).length,
+				uploaded ? 1 : 0,
+			);
+			if (count !== undefined) {
+				assert.equal(result.prepare.jobs.length, count);
+				assert.equal(row.evidence.plan, "unread");
+				assert.equal(row.evidence.automatic, "unread");
+			} else {
+				assert.equal(result.prepare.plan, "verified");
+				if (stage === "scheduled")
+					assert.equal(row.evidence.automatic, "empty");
+				else assert.equal(result.mirror.id, 81);
+			}
+			if (uploaded) assert.equal(result.mirror.images.length, 10);
+			else assert.equal(row.evidence.receipt, "unread");
+			assert.equal(!!result.writerReported, stage === "writer");
+			originals.set(path, readFileSync(path));
+			assert.deepEqual(readP3InstalledApply().facts, expected);
+		});
+	}
+	await recordInstallReadback(f, "deploy");
+	const holder = readP3InstalledApply();
+	assert.deepEqual(holder.facts, expected);
+	await holder.select("ordinary");
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+	for (const [path, bytes] of originals)
+		assert.deepEqual(readFileSync(path), bytes);
+});
+
+test("installer history: a completed second read preserves the earlier nonterminal prefix", async (t) => {
+	const f = await currentSource(t);
+	const route = f.prefix + "actions/runs/" + f.state.id;
+	const reads = [];
+	const { result, row } = await observeInstall(f, (jobs) => {
+		preparing(jobs);
+		f.state.onRead = (path) => {
+			if (!path.startsWith(route)) return;
+			reads.push(path);
+			if (path === route) {
+				f.facts.now = f.approval.previousApply.completedAt;
+				Object.assign(f.state.current, {
+					status: "completed",
+					conclusion: "success",
+				});
+			}
+		};
+	});
+	assert.deepEqual(reads, [
+		route + "/attempts/1",
+		route + "/attempts/1/jobs?per_page=100",
+		route,
+	]);
+	assert.equal(result.original, "in_progress");
+	assert.equal(result.current.status, "success");
+	assert.equal(result.terminal, false);
+	assert(row.evidence.firstAt < row.evidence.currentAt);
+	assert.equal(row.evidence.created, row.evidence.currentCreated);
+	assert(!Object.hasOwn(result, "writerReported"));
+	await recordInstallReadback(f);
+	const holder = readP3InstalledApply();
+	await holder.select("codex");
+	assert.equal(holder.facts.run, f.state.id);
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+});
+
+test("installer history: original reads distinguish absence, ambiguity, loss and conflict", async (t) => {
+	const lost = () => {
+		throw Error("synthetic reply lost");
+	};
+	const absent = { total_count: 0, workflow_runs: [] };
+	const parentJobs = (f) =>
+		f.prefix + "actions/runs/" + f.state.id + "/attempts/1/jobs?per_page=100";
+	for (const [label, change, field, expected] of [
+		[
+			"different current creation",
+			(f) => {
+				f.state.current.created_at = new Date(
+					Date.parse(f.state.first.created_at) + 1000,
+				).toISOString();
+			},
+		],
+		[
+			"different first creation",
+			(f) => {
+				f.state.first.created_at = new Date(
+					Date.parse(f.state.current.created_at) + 1000,
+				).toISOString();
+			},
+		],
+		[
+			"wrong current attempt",
+			(f) => {
+				f.state.current.run_attempt = 2;
+			},
+		],
+		[
+			"parent jobs missing",
+			(f) => {
+				f.state.onRead = (path) => {
+					if (path === parentJobs(f)) lost();
+				};
+			},
+		],
+		[
+			"parent already uploaded but absent",
+			(f) => interceptArchive(f, parentList, emptyArtifacts),
+			"parent",
+			"empty",
+		],
+		[
+			"parent not yet due but lookup lost",
+			(f, jobs) => {
+				preparing(jobs, false);
+				interceptArchive(f, parentList, lost);
+			},
+			"parent",
+			"unavailable",
+		],
+		[
+			"parent multiple",
+			(f) =>
+				interceptArchive(f, parentList, () => ({
+					total_count: 2,
+					artifacts: [{}, {}],
+				})),
+			"parent",
+			"multiple",
+		],
+		[
+			"parent incomplete listing",
+			(f) =>
+				interceptArchive(f, parentList, () => ({
+					total_count: 1,
+					artifacts: [],
+				})),
+			"parent",
+			"conflict",
+		],
+		[
+			"lost Prepare job page",
+			(f) => {
+				preparingImages(f, 0);
+				f.state.additional.delete(
+					f.prefix + "actions/runs/71/attempts/1/jobs?per_page=100",
+				);
+			},
+		],
+		[
+			"unrecognized Prepare job",
+			(f) => {
+				preparingImages(f, 1);
+				childrenAt(f, 71).page.jobs[0].name = "another plan";
+			},
+		],
+		[
+			"failed Prepare",
+			(f) => {
+				const { run, first } = childrenAt(f, 71);
+				run.conclusion = first.conclusion = "failure";
+			},
+		],
+		[
+			"Prepare state disagrees with the plan lookup",
+			(f) => {
+				childrenAt(f, 71).page.jobs[0].id += 100;
+			},
+			"plan",
+			"conflict",
+		],
+		[
+			"Prepare starts to build without a successful plan",
+			(f) => {
+				preparingImages(f, 12);
+				ongoing(childrenAt(f, 71).page.jobs[0]);
+			},
+		],
+		[
+			"plan source absent",
+			(f) =>
+				interceptArchive(
+					f,
+					/artifacts\?name=preview-source-1&/,
+					emptyArtifacts,
+				),
+			"plan",
+			"empty",
+		],
+		[
+			"plan lost",
+			(f) =>
+				interceptArchive(f, /artifacts\?name=preview-registry-target-1&/, lost),
+			"plan",
+			"unavailable",
+		],
+		[
+			"automatic list lost",
+			(f) => interceptArchive(f, automaticList, lost),
+			"automatic",
+			"unavailable",
+		],
+		[
+			"automatic list truncated",
+			(f) =>
+				interceptArchive(f, automaticList, () => [
+					{ ...absent, total_count: 1 },
+				]),
+			"automatic",
+			"conflict",
+		],
+		[
+			"automatic ambiguous",
+			(f) => {
+				const { run } = childrenAt(f, 81);
+				interceptArchive(f, automaticList, () => [
+					{ total_count: 2, workflow_runs: [run, { ...run, id: 82 }] },
+				]);
+			},
+			"automatic",
+			"multiple",
+		],
+		[
+			"automatic origin mismatch",
+			(f) => {
+				childrenAt(f, 81).page.jobs[0].name = "mirror preview 71 attempt 2";
+			},
+			"automatic",
+			"conflict",
+		],
+		[
+			"automatic has no job binding",
+			(f) => {
+				Object.assign(childrenAt(f, 81).page, { jobs: [], total_count: 0 });
+			},
+			"automatic",
+			"conflict",
+		],
+		[
+			"lost steps during copy",
+			(f) => {
+				copyingImages(f, "copy");
+				delete childrenAt(f, 81).page.jobs[0].steps;
+			},
+			"receipt",
+			"unread",
+		],
+		[
+			"copy failed before successful upload",
+			(f) => {
+				childrenAt(f, 81).page.jobs[0].steps[0].conclusion = "failure";
+			},
+		],
+		[
+			"upload successful but receipt absent",
+			(f) => interceptArchive(f, receiptList, emptyArtifacts),
+			"receipt",
+			"empty",
+		],
+		[
+			"upload successful but receipt read lost",
+			(f) => {
+				copyingImages(f, "uploaded");
+				interceptArchive(f, receiptList, lost);
+			},
+			"receipt",
+			"unavailable",
+		],
+		[
+			"valid receipt without a complete listing",
+			(f) => {
+				const read = f.state.artifacts;
+				f.state.artifacts = (args) => {
+					const answer = read(args);
+					if (!receiptList.test(args.at(-1))) return answer;
+					const { artifacts } = JSON.parse(answer);
+					return Buffer.from(JSON.stringify({ artifacts }));
+				};
+			},
+			"receipt",
+			"unavailable",
+		],
+		[
+			"duplicate upload",
+			(f) => {
+				const { steps } = childrenAt(f, 81).page.jobs[0];
+				steps.push({ ...steps[1] });
+			},
+			"receipt",
+			"unread",
+		],
+		[
+			"upload before copy",
+			(f) => {
+				childrenAt(f, 81).page.jobs[0].steps.reverse();
+			},
+		],
+		["Apply seen but log lost", (f) => f.state.logs.clear()],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t);
+			const { row, path } = await observeInstall(f, (jobs) => {
+				if (!label.startsWith("Apply")) preparing(jobs);
+				change(f, jobs);
+			});
+			if (field) assert.equal(row.evidence[field], expected);
+			if (label === "different current creation")
+				assert.notEqual(row.evidence.created, row.evidence.currentCreated);
+			if (label === "parent jobs missing") assert.equal(row.jobs, "unknown");
+			if (label === "lost Prepare job page")
+				assert.equal(row.prepare.jobs, "unknown");
+			if (label === "unrecognized Prepare job") {
+				assert.deepEqual(row.prepare.jobs, []);
+				assert.equal(row.evidence.prepare.jobs, 1);
+			}
+			const bytes = readFileSync(path);
+			await recordInstallReadback(f);
+			assert.throws(readP3InstalledApply, invalidHistory);
+			assert.deepEqual(readFileSync(path), bytes);
+			assert.equal(f.io.currentReads, 0);
+			assert.deepEqual(f.io.reads, []);
+			assert.deepEqual(f.journal(), []);
+		});
+});
+
+test("installer history: a proven partial job can cross midnight, never a contradiction or a changed owner", async (t) => {
+	const f = await currentSource(t, { delay: 45000 });
+	const { row, path } = await observeInstall(f, (jobs) => {
+		preparing(jobs, false);
+		interceptArchive(f, parentList, emptyArtifacts);
+	});
+	assert.equal(row.evidence.parent, "empty");
+	assert.equal(row.evidence.plan, "unread");
+	const later = await recordInstallReadback(f);
+	const original = readFileSync(later);
+	const completed = JSON.parse(original);
+	assert(new Date(row.at).getUTCDate() !== new Date(completed.at).getUTCDate());
+	const apply = readP3InstalledApply().facts;
+	assert.equal(apply.run, f.state.id);
+	for (const [label, change] of [
+		[
+			"old ambiguous in-flight bytes",
+			(v) => {
+				delete v.evidence;
+			},
+		],
+		[
+			"both earlier creation times shifted",
+			(v) => {
+				v.evidence.created = v.evidence.currentCreated = new Date(
+					v.at,
+				).toISOString();
+			},
+		],
+		[
+			"unowned observation",
+			(v) => {
+				v.evidence.assigned = false;
+			},
+		],
+		[
+			"before creation",
+			(v) => {
+				v.evidence.firstAt = Date.parse(v.evidence.created) - 1;
+			},
+		],
+		[
+			"after final update",
+			(v) => {
+				v.at = v.evidence.currentAt = apply.completedAt + 1;
+			},
+		],
+		[
+			"active observation saved after completion",
+			(v) => {
+				v.at = apply.completedAt + 1;
+			},
+		],
+		[
+			"reversed sample times",
+			(v) => {
+				v.evidence.firstAt++;
+			},
+		],
+		[
+			"state reversal",
+			(v) => {
+				v.current.status = "queued";
+			},
+		],
+		[
+			"cancelled",
+			(v) => {
+				v.original = v.current.status = "cancelled";
+			},
+		],
+		[
+			"earlier cancellation request",
+			(v) => {
+				v.cancellation = "unknown";
+			},
+		],
+		[
+			"wrong job",
+			(v) => {
+				v.jobs[0].job++;
+			},
+		],
+		[
+			"wrong step",
+			(v) => {
+				v.jobs[1].steps[0].number++;
+			},
+		],
+		[
+			"earlier step failed",
+			(v) => {
+				v.jobs[1].steps[0].status = "failure";
+			},
+		],
+		[
+			"unread parent",
+			(v) => {
+				v.evidence.parent = "unread";
+			},
+		],
+		[
+			"premature reported write",
+			(v) => {
+				v.writerReported = completed.writerReported;
+			},
+		],
+		[
+			"extra proof",
+			(v) => {
+				v.evidence.approved = true;
+			},
+		],
+	])
+		await t.test(label, () => {
+			const altered = structuredClone(row);
+			change(altered);
+			writeFileSync(path, JSON.stringify(altered));
+			assert.throws(readP3InstalledApply, invalidHistory);
+		});
+	writeFileSync(path, JSON.stringify(row));
+	assert.deepEqual(readP3InstalledApply().facts, apply);
+	// Legacy double-success records remain useful only on their established
+	// terminal path. Neither these nor newly written rows grant permission.
+	const saved = join(f.sources.home, "saved-before-legacy");
+	fs.renameSync(path, saved);
+	delete completed.evidence;
+	writeFileSync(later, JSON.stringify(completed));
+	assert.deepEqual(readP3InstalledApply().facts, apply);
+	writeFileSync(later, original);
+	fs.renameSync(saved, path);
+	assert.deepEqual(f.io.reads, []);
+});
+
+test("installer history: an earlier result cannot regress, disappear or be reordered on reentry", async (t) => {
+	const f = await currentSource(t);
+	const first = await observeInstall(f, (jobs) => {
+		preparing(jobs);
+		copyingImages(f, "upload");
+	});
+	const second = await observeInstall(
+		f,
+		(jobs) => {
+			preparing(jobs);
+			copyingImages(f, "uploaded");
+		},
+		4000,
+	);
+	const installed = readP3InstalledApply().facts;
+	for (const [label, change] of [
+		["job removed", (v) => v.jobs.shift()],
+		["step lost", (v) => v.jobs[1].steps.pop()],
+		[
+			"Prepare job changed",
+			(v) => {
+				v.prepare.jobs[0].job += 200;
+			},
+		],
+		[
+			"Prepare changed",
+			(v) => {
+				v.prepare.id++;
+			},
+		],
+		[
+			"different parent original",
+			(v) => {
+				v.prepare.artifactId++;
+			},
+		],
+		[
+			"different plan",
+			(v) => {
+				v.evidence.plan = "f".repeat(64);
+			},
+		],
+		[
+			"different Mirror job",
+			(v) => {
+				v.mirror.job++;
+			},
+		],
+		[
+			"copy step reversed",
+			(v) => {
+				v.evidence.mirror.steps[0].status = "in_progress";
+			},
+		],
+		[
+			"upload instead returns to copy",
+			(v) => {
+				v.mirror.images = "unknown";
+				v.evidence.receipt = "unread";
+				v.evidence.mirror.steps[0].status = "in_progress";
+				v.evidence.mirror.steps[1].status = "pending";
+			},
+		],
+		[
+			"automatic list returned empty",
+			(v) => {
+				v.mirror = "unknown";
+				delete v.evidence.mirror;
+				v.evidence.automatic = "empty";
+				v.evidence.receipt = "unread";
+			},
+		],
+		[
+			"ambiguous same millisecond",
+			(v) => {
+				v.at = v.evidence.firstAt = v.evidence.currentAt = first.row.at;
+			},
+		],
+	])
+		await t.test(label, () => {
+			const value = structuredClone(second.row);
+			change(value);
+			writeFileSync(second.path, JSON.stringify(value));
+			assert.throws(readP3InstalledApply, invalidHistory);
+		});
+	writeFileSync(second.path, JSON.stringify(second.row));
+	const early = join(f.sources.home, "prior");
+	fs.renameSync(first.path, early);
+	const current = readP3InstalledApply();
+	assert.deepEqual(current.facts, installed);
+	fs.renameSync(early, first.path);
+	assert.throws(current.checkAssignment, invalidHistory);
+	assert.deepEqual(readP3InstalledApply().facts, installed);
+});
+
+test("installer history: a withdrawn holder may report the original result but cannot reuse it", async (t) => {
+	const f = await currentSource(t);
+	const holder = readP3InstalledApply();
+	f.revoke();
+	const path = await recordInstallReadback(f);
+	const value = JSON.parse(readFileSync(path));
+	assert.equal(value.evidence.assigned, false);
+	assert.throws(holder.checkAssignment, invalidHistory);
+	assert.throws(readP3InstalledApply, invalidHistory);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer history: the live selector must confirm the child originals before private use", async (t) => {
+	const f = await currentSource(t);
+	const path = await recordInstallReadback(f);
+	const row = JSON.parse(readFileSync(path));
+	for (const [label, change] of [
+		[
+			"Prepare job number",
+			(v) => {
+				v.prepare.jobs[0].job += 200;
+			},
+		],
+		[
+			"parent ZIP",
+			(v) => {
+				v.prepare.digest = "sha256:" + "c".repeat(64);
+			},
+		],
+		[
+			"plan members",
+			(v) => {
+				v.evidence.plan = "a".repeat(64);
+			},
+		],
+		[
+			"automatic run",
+			(v) => {
+				v.mirror.id++;
+			},
+		],
+		[
+			"receipt ZIP",
+			(v) => {
+				v.evidence.receipt.id++;
+			},
+		],
+		[
+			"Mirror job",
+			(v) => {
+				v.mirror.job++;
+			},
+		],
+		[
+			"Mirror item status",
+			(v) => {
+				const image = v.mirror.images[0];
+				image.status = image.status === "present" ? "copied" : "present";
+			},
+		],
+	])
+		await t.test(label, async () => {
+			const value = structuredClone(row);
+			change(value);
+			writeFileSync(path, JSON.stringify(value));
+			const holder = readP3InstalledApply();
+			await assert.rejects(holder.select("ordinary"), invalidHistory);
+			assert.deepEqual(f.io.reads, []);
+		});
+	writeFileSync(path, JSON.stringify(row));
+	await t.test("Prepare jobs differ on the second selector read", async () => {
+		const read = f.state.artifacts;
+		let pages = 0;
+		try {
+			f.state.artifacts = (args) => {
+				const answer = read(args);
+				if (
+					!args
+						.at(-1)
+						.endsWith("actions/runs/71/attempts/1/jobs?per_page=100") ||
+					++pages !== 1
+				)
+					return answer;
+				const copy = JSON.parse(answer);
+				copy[0].jobs[0].id += 200;
+				return Buffer.from(JSON.stringify(copy));
+			};
+			await assert.rejects(
+				readP3InstalledApply().select("ordinary"),
+				invalidHistory,
+			);
+			assert.equal(pages, 2);
+			assert.deepEqual(f.io.reads, []);
+		} finally {
+			f.state.artifacts = read;
+		}
+	});
+	await t.test("same run, different Apply in the final selector", async () => {
+		const [page] = f.selected.x.replies.get(
+			"actions/runs/" + f.state.id + "/attempts/1/jobs?per_page=100",
+		);
+		const apply = page.jobs.find((job) => job.name === "write / apply");
+		const id = apply.id;
+		try {
+			apply.id++;
+			await assert.rejects(
+				readP3InstalledApply().select("ordinary"),
+				invalidHistory,
+			);
+			assert.deepEqual(f.io.reads, []);
+		} finally {
+			apply.id = id;
+		}
+	});
+	await readP3InstalledApply().select("ordinary");
+	assert.deepEqual(f.io.puts, []);
+});
+
+async function recordInstallReadback(f, target = f.state.id) {
+	const existing = new Set(fs.readdirSync(f.dir));
+	const result = await f.reconcile(target);
+	assert.equal(result.id, f.state.id);
+	assert.equal(result.terminal, true);
+	assert.equal(result.original, "success");
+	assert.deepEqual(result.current, { attempt: 1, status: "success" });
+	assert.equal(result.cancellation, "not-requested");
+	assert.deepEqual(result.writerReported, {
+		revision: f.approval.previousApply.revision,
+		passed: true,
+		stage: "install",
+	});
+	const added = fs.readdirSync(f.dir).filter((name) => !existing.has(name));
+	assert.equal(added.length, 1);
+	assert(added[0].startsWith("readback." + f.state.id + "."));
+	return join(f.dir, added[0]);
+}
+
+test("installer readbacks: successful reconciliation can follow or precede the same confirmed Apply", async (t) => {
+	const f = await currentSource(t);
+	const first = await recordInstallReadback(f);
+	const bytes = readFileSync(first);
+	const original = readP3InstalledApply();
+	assert.equal(original.facts.run, f.state.id);
+	assert(!Object.hasOwn(original, "readCurrent"));
+	f.selected.includeChildren();
+	const second = await recordInstallReadback(f, "deploy");
+	const full = JSON.parse(readFileSync(second));
+	assert.equal(full.prepare.id, 71);
+	assert.equal(full.prepare.plan, "verified");
+	assert.equal(full.mirror.id, 81);
+	assert.equal(full.mirror.images.length, 10);
+	assert.notEqual(first, second);
+	original.checkAssignment();
+	assert.deepEqual(readP3InstalledApply().facts, original.facts);
+	assert.deepEqual(readFileSync(first), bytes);
+	const replacement = join(f.sources.home, "replaced-observation");
+	writeFileSync(replacement, bytes, { mode: 0o600 });
+	fs.renameSync(replacement, first);
+	assert.throws(
+		original.checkAssignment,
+		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+	);
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.io.puts, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer readbacks: a later success cannot erase an unknown observation", async (t) => {
+	const f = await currentSource(t);
+	const holder = readP3InstalledApply();
+	f.state.onRead = (path) => {
+		if (path === f.prefix + "actions/runs/" + f.state.id)
+			throw Error("lost current status");
+	};
+	const unknown = await f.reconcile();
+	assert.equal(unknown.terminal, false);
+	assert.equal(unknown.current, "unknown");
+	delete f.state.onRead;
+	await recordInstallReadback(f);
+	assert.throws(
+		holder.checkAssignment,
+		/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+	);
+	await assert.rejects(f.provision(), /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/);
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer readbacks: the second independent lookup admits additions, never a lost or replaced original", async (t) => {
+	for (const change of [
+		"append",
+		"delete",
+		"replace",
+		"advance",
+		"alter progress",
+	]) {
+		await t.test(change, async (t) => {
+			const f = await currentSource(t);
+			const progress = ["advance", "alter progress"].includes(change);
+			const first = progress
+				? (await observeInstall(f, preparing)).path
+				: await recordInstallReadback(f);
+			f.facts.now++;
+			const next = await recordInstallReadback(f, "deploy");
+			const pending = join(f.sources.home, "later-observation");
+			fs.renameSync(next, pending);
+			let moved = false;
+			f.io.onRead = (command) => {
+				if (!command.startsWith("get secret p3-input-source ") || moved) return;
+				moved = true;
+				if (change === "delete") fs.unlinkSync(first);
+				else
+					fs.renameSync(
+						pending,
+						change === "replace" || change === "alter progress" ? first : next,
+					);
+			};
+			if (change === "append" || change === "advance") {
+				assert.equal((await f.provision()).version, f.next.version);
+				assert.equal(f.io.puts.length, 1);
+				assert.equal(f.journal().length, 2);
+			} else {
+				await assert.rejects(
+					f.provision(),
+					/PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/,
+				);
+				assert.deepEqual(f.io.puts, []);
+				assert.deepEqual(f.journal(), []);
+			}
+			assert(moved);
+		});
+	}
+});
+
+test("installer readbacks: later reconciliation never supplies a missing configuration reply", async (t) => {
+	for (const phase of ["confirmed", "lost", "interrupt"]) {
+		await t.test(phase, async (t) => {
+			const f = await currentSource(t);
+			const unconfirmed = /PREVIEW_ORDINARY_WRITE_UNCONFIRMED/;
+			let acknowledged;
+			if (phase === "confirmed") acknowledged = await f.provision();
+			else {
+				f.io[phase] = true;
+				await assert.rejects(f.provision(), unconfirmed);
+			}
+			fs.unlinkSync(f.file);
+			const before = f
+				.journal()
+				.map((name) => readFileSync(join(f.dir, "..", name)));
+			assert.equal(before.length, acknowledged ? 2 : 1);
+			assert.equal(
+				f.io.current.metadata.resourceVersion,
+				phase === "interrupt" ? "10" : "51",
+			);
+			const original = await recordInstallReadback(f);
+			const bytes = readFileSync(original);
+			if (acknowledged) assert.deepEqual(await f.provision(), acknowledged);
+			else await assert.rejects(f.provision(), unconfirmed);
+			assert.equal(f.io.puts.length, 1);
+			assert.deepEqual(
+				f.journal().map((name) => readFileSync(join(f.dir, "..", name))),
+				before,
+			);
+			assert.deepEqual(readFileSync(original), bytes);
+		});
+	}
+});
+
+test("installer readbacks: every local observation has to match the original successful receipt", async (t) => {
+	const f = await currentSource(t);
+	const first = await recordInstallReadback(f);
+	const second = await recordInstallReadback(f, "deploy");
+	const original = readFileSync(second);
+	const value = JSON.parse(original);
+	const invalid = /PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID/;
+	assert(original.length > 512);
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	for (const [label, patch] of [
+		["wrong ticket", { ticket: "0".repeat(64) }],
+		["other run", { id: value.id + 1 }],
+		["other attempt", { attempt: 2 }],
+		["other current attempt", { current: { attempt: 2, status: "success" } }],
+		["current lookup lost", { current: "unknown" }],
+		["original lookup lost", { original: "unknown" }],
+		["not terminal", { terminal: false }],
+		["cancellation accepted", { cancellation: "accepted" }],
+		["before completion", { at: f.approval.previousApply.completedAt - 1 }],
+		["future observation", { at: f.facts.now + 1 }],
+		["unknown jobs", { jobs: "unknown" }],
+		[
+			"wrong job",
+			{ jobs: value.jobs.map((job, i) => (i ? job : { ...job, job: 99 })) },
+		],
+		["missing Apply result", { writerReported: undefined }],
+		[
+			"wrong revision",
+			{ writerReported: { ...value.writerReported, revision: 10 } },
+		],
+		[
+			"failed writer",
+			{ writerReported: { ...value.writerReported, passed: false } },
+		],
+		["false effect", { authorization: "granted" }],
+		["broken child", { prepare: { id: value.id } }],
+		["unrecognised addition", { permission: true }],
+	]) {
+		await t.test(label, () => {
+			writeFileSync(second, JSON.stringify({ ...value, ...patch }));
+			assert.throws(readP3InstalledApply, invalid);
+		});
+	}
+	await t.test("truncated, duplicate keys, oversized or unprotected", () => {
+		for (const raw of [
+			original.subarray(0, -1),
+			'{"attempt":1,' + original.toString().slice(1),
+			Buffer.alloc(2 * 1024 * 1024 + 1),
+		]) {
+			writeFileSync(second, raw);
+			assert.throws(readP3InstalledApply, invalid);
+		}
+		writeFileSync(second, original);
+		fs.chmodSync(second, 0o644);
+		assert.throws(readP3InstalledApply, invalid);
+		fs.chmodSync(second, 0o600);
+	});
+	await t.test("wrong filename, additional link or symlink", () => {
+		for (const file of [
+			second.replace("readback." + value.id + ".", "readback.21."),
+			second + ".partial",
+		]) {
+			fs.renameSync(second, file);
+			assert.throws(readP3InstalledApply, invalid);
+			fs.renameSync(file, second);
+		}
+		const extra = join(f.sources.home, "alias");
+		fs.linkSync(second, extra);
+		assert.throws(readP3InstalledApply, invalid);
+		fs.unlinkSync(extra);
+		fs.renameSync(second, extra);
+		symlinkSync(extra, second);
+		assert.throws(readP3InstalledApply, invalid);
+		fs.unlinkSync(second);
+		fs.renameSync(extra, second);
+	});
+	assert(existsSync(first));
+	assert.equal(readP3InstalledApply().facts.run, f.state.id);
+	for (const name of [
+		"deploy.run",
+		"response.deploy",
+		"submit.deploy",
+		"deploy.intent",
+	]) {
+		await t.test("no reconstruction of " + name, () => {
+			const file = join(f.dir, name);
+			const moved = join(f.sources.home, name);
+			fs.renameSync(file, moved);
+			assert.throws(readP3InstalledApply, invalid);
+			assert(!existsSync(file));
+			fs.renameSync(moved, file);
+		});
+	}
+	assert.equal(f.io.currentReads, 0);
+	assert.deepEqual(f.io.reads, []);
+	assert.deepEqual(f.journal(), []);
+});
+
+test("installer readbacks: a genuine later readback is never part of the initial ledger", async (t) => {
+	let observation;
+	await t.test("obtain the original reconcile output", async (t) => {
+		const f = await currentSource(t);
+		const file = await recordInstallReadback(f);
+		observation = {
+			name: file.slice(f.dir.length + 1),
+			bytes: readFileSync(file),
+		};
+	});
+	for (const action of ["reserve", "submit"]) {
+		await t.test(action, async (t) => {
+			const f = remainingInstall(t);
+			if (action === "submit") assert.equal(await f.reserve(), null);
+			const file = join(f.dir, observation.name);
+			writeFileSync(file, observation.bytes, { mode: 0o600 });
+			if (action === "reserve") denied(await f.reserve());
+			else await assert.rejects(f.submit());
+			assert.equal(f.state.posts.length, 0);
+			assert(
+				!existsSync(
+					join(f.dir, action === "reserve" ? "deploy.intent" : "submit.deploy"),
+				),
+			);
+			assert.deepEqual(readFileSync(file), observation.bytes);
+			f.untouched();
+		});
+	}
 });

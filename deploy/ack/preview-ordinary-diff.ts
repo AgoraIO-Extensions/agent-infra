@@ -151,14 +151,20 @@ function checkApply(value: unknown) {
 	checkSnapshot(value.snapshot);
 }
 
-export function parsePreviewOrdinaryDiff(value: unknown): PreviewOrdinaryDiffV1 {
+function descriptorFields(value: unknown): PreviewOrdinaryDiffV1 {
 	const parsed = typeof value === "string" ? JSON.parse(value) : value;
 	assert(object(parsed) && Object.keys(parsed).sort().join(",") === "diffDigest,expiresAt,kind,previousApply,purpose,schemaVersion,startsAt", previewOrdinaryDiffError);
 	assert(parsed.schemaVersion === previewOrdinaryDiffSchemaVersion && parsed.kind === "p3-ordinary-diff", previewOrdinaryDiffError);
 	checkApply(parsed.previousApply);
 	assert(sha256.test(parsed.diffDigest as string) && typeof parsed.purpose === "string" && parsed.purpose.length > 0 && parsed.purpose.length <= 256 &&
-		positive(parsed.startsAt) && positive(parsed.expiresAt) && parsed.startsAt < parsed.expiresAt && parsed.expiresAt < previewOrdinaryDiffDeadline, previewOrdinaryDiffError);
+		positive(parsed.startsAt) && positive(parsed.expiresAt) && parsed.startsAt < parsed.expiresAt, previewOrdinaryDiffError);
 	return parsed as PreviewOrdinaryDiffV1;
+}
+
+export function parsePreviewOrdinaryDiff(value: unknown): PreviewOrdinaryDiffV1 {
+	const parsed = descriptorFields(value);
+	assert(parsed.expiresAt < previewOrdinaryDiffDeadline, previewOrdinaryDiffError);
+	return parsed;
 }
 
 function checkCommonSnapshot(expected: OrdinarySnapshotV1, actual: OrdinarySnapshotV1) {
@@ -202,16 +208,33 @@ export function verifyPreviewOrdinaryDiff(input: {
 	const descriptor = parsePreviewOrdinaryDiff(input.descriptor);
 	const now = input.now ?? Date.now();
 	assert(Number.isSafeInteger(now) && now >= descriptor.startsAt && now < descriptor.expiresAt, previewOrdinaryDiffError);
+	compareChange(input.before, input.after, descriptor);
 	const previous = descriptor.previousApply;
-	const snapshot = ordinaryPackageSnapshot(input.before, previous.snapshot.revision);
-	checkCommonSnapshot(previous.snapshot, snapshot);
-	assert(input.before.sourceSha === input.after.sourceSha && input.before.namespace === input.after.namespace && input.before.installationId === input.after.installationId && input.before.namespaceUid === input.after.namespaceUid,
-		previewOrdinaryDiffError);
-	assert(ordinaryDiffDigest(input.before, input.after) === descriptor.diffDigest && !isDeepStrictEqual(ordinaryFiles(input.before), ordinaryFiles(input.after)), previewOrdinaryDiffError);
 	if (input.expectedApply) {
 		assert(previous.run === input.expectedApply.run && previous.attempt === input.expectedApply.attempt &&
 			isDeepStrictEqual(previous.creator, input.expectedApply.creator) && isDeepStrictEqual(previous.source, input.expectedApply.source), previewOrdinaryDiffError);
 	}
+	return descriptor;
+}
+
+function compareChange(before: OrdinaryPackage, after: OrdinaryPackage, descriptor: PreviewOrdinaryDiffV1) {
+	const previous = descriptor.previousApply;
+	const snapshot = ordinaryPackageSnapshot(before, previous.snapshot.revision);
+	checkCommonSnapshot(previous.snapshot, snapshot);
+	assert(before.sourceSha === after.sourceSha && before.namespace === after.namespace && before.installationId === after.installationId && before.namespaceUid === after.namespaceUid,
+		previewOrdinaryDiffError);
+	assert(ordinaryDiffDigest(before, after) === descriptor.diffDigest && !isDeepStrictEqual(ordinaryFiles(before), ordinaryFiles(after)), previewOrdinaryDiffError);
+}
+
+// Compare bytes only. This is neither an admission decision nor an override
+// of the historical parser. The installer separately reads the reviewed
+// original, the actual Apply and the live rights before each conditional put.
+export function comparePostInstallChange(before: OrdinaryPackage, after: OrdinaryPackage, apply: OrdinaryApplyV1) {
+	const encoded = requiredFile(after, previewOrdinaryDiffPath);
+	const descriptor = descriptorFields(Buffer.from(encoded, "base64").toString("utf8"));
+	assert(descriptor.startsAt >= previewOrdinaryDiffDeadline && descriptor.purpose.trim() &&
+		isDeepStrictEqual(descriptor.previousApply, apply), previewOrdinaryDiffError);
+	compareChange(before, after, descriptor);
 	return descriptor;
 }
 

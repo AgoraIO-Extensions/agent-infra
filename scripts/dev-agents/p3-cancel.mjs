@@ -1,7 +1,7 @@
 // Read-only reconciliation. No job, child workflow, timestamp or log can
 // select the parent to cancel. Only its own protected native response can.
 import assert from "node:assert/strict";
-import { p3Artifact, p3Selection } from "./p3-caller.mjs";
+import { p3Artifact, p3Selection, planFingerprint } from "./p3-caller.mjs";
 
 const active = new Set([
 	"queued",
@@ -151,7 +151,7 @@ const operations = new Map([
 
 // A failed or cancelled workflow can have a real, partially accepted prefix.
 // Expose only fixed step names, never arbitrary logs, payloads or credentials.
-function prefix(jobs) {
+export function jobPrefix(jobs) {
 	return jobs.map((job) => {
 		const allowed = operations.get(job.name);
 		const name =
@@ -181,7 +181,95 @@ function prefix(jobs) {
 	});
 }
 
-function effect(live, jobs, { id, intent, source }) {
+// A complete page is only a snapshot. It can justify not asking for a
+// log yet, never reclassify a log read that was attempted and failed.
+// Recompute the same proof from the bounded job projection on consumption.
+export function pendingInstallApply(jobs) {
+	const upstream = new Set([
+		"precheck_browser_site",
+		"prepare",
+		"candidate / candidate",
+		"write / publish_inputs",
+		"write / ensure_images",
+	]);
+	let apply;
+	let namespaceSkipped = false;
+	for (const row of jobs) {
+		if (!Array.isArray(row.steps)) return;
+		if (row.name === "write / apply") {
+			if (apply) return;
+			apply = row;
+		} else if (upstream.delete(row.name)) {
+			if (
+				row.status !== "success" ||
+				!row.steps.some((step) => step.status === "success") ||
+				!row.steps.every((step) => ["success", "skipped"].includes(step.status))
+			)
+				return;
+		} else {
+			if (
+				![
+					"invalid_slot",
+					"namespace_source",
+					"status",
+					"write / cleanup_images",
+				].includes(row.name) ||
+				row.status !== "skipped" ||
+				row.steps.length
+			)
+				return;
+			if (row.name === "namespace_source") namespaceSkipped = true;
+		}
+	}
+	if (upstream.size || !namespaceSkipped || !apply) return;
+	const queued = apply.status === "queued";
+	if (!queued && apply.status !== "in_progress") return;
+
+	// Completed prefix, at most one running step, then only waiting steps.
+	// A running job must explicitly show the command in that waiting suffix.
+	let waiting = queued;
+	let command = false;
+	let number = 0;
+	for (const step of apply.steps) {
+		if (step.number !== undefined) {
+			if (!positive(step.number) || step.number <= number) return;
+			number = step.number;
+		}
+		if (["pending", "queued"].includes(step.status)) {
+			waiting = true;
+			if (step.name === "Apply preview command") {
+				if (command) return;
+				command = true;
+			}
+		} else {
+			if (waiting || step.name === "Apply preview command") return;
+			if (step.status === "in_progress") waiting = true;
+			else if (!["success", "skipped"].includes(step.status)) return;
+		}
+	}
+	if (queued || command)
+		return { job: apply.job, phase: queued ? "queued" : "command-pending" };
+}
+
+// Timestamps aren't part of the public projection. Check the raw page
+// for contradictory starts and incomplete attempt bindings as well.
+function canDeferInstallLog(jobs) {
+	const apply = jobs.find((job) => job.name === "write / apply");
+	return (
+		jobs.every((job) => job.run_attempt === 1) &&
+		apply &&
+		apply.completed_at == null &&
+		(apply.status !== "queued" || apply.started_at == null) &&
+		Array.isArray(apply.steps) &&
+		apply.steps.every(
+			(step) =>
+				!["pending", "queued"].includes(step.status) ||
+				(step.started_at == null && step.completed_at == null),
+		)
+	);
+}
+
+function effect(live, jobs, { id, intent, source }, evidence) {
 	if (intent.step === "check-input-source") {
 		const job = jobs.find((row) => row.name === "write / publish_inputs");
 		assert(
@@ -215,6 +303,7 @@ function effect(live, jobs, { id, intent, source }) {
 			positive(result.revision) &&
 			/^[a-f0-9]{64}$/.test(result.p3.configuration),
 	);
+	if (evidence) evidence.configuration = result.p3.configuration;
 	return {
 		writerReported: {
 			revision: result.revision,
@@ -224,7 +313,25 @@ function effect(live, jobs, { id, intent, source }) {
 	};
 }
 
-function attemptPair(get, workflow, repo, { id, attempt, head }, event, title) {
+// Only a bounded projection of the original reads goes into the private
+// observation. Never copy logs, the archive contents or a caller identity.
+function timestamp(raw) {
+	return typeof raw === "string" &&
+		raw.length <= 40 &&
+		Number.isFinite(Date.parse(raw))
+		? raw
+		: unknown;
+}
+
+function attemptPair(
+	get,
+	workflow,
+	repo,
+	{ id, attempt, head },
+	event,
+	title,
+	evidence,
+) {
 	assert(positive(id) && positive(attempt));
 	const path = `actions/runs/${id}`;
 	const original = get(`${path}/attempts/${attempt}`);
@@ -234,18 +341,75 @@ function attemptPair(get, workflow, repo, { id, attempt, head }, event, title) {
 		assert(row.run_attempt === attempt);
 	}
 	assert(state(original) === state(current));
+	Object.assign(evidence, {
+		head,
+		workflow: workflow.id,
+		created: timestamp(original.created_at),
+		currentCreated: timestamp(current.created_at),
+	});
 	return original;
 }
 
-async function preparePlan(reader, run, selection, owner) {
+function listing(evidence, key) {
+	evidence[key] = "unavailable";
+	return (count) => {
+		evidence[key] = count === 0 ? "empty" : count === 1 ? "unique" : "multiple";
+	};
+}
+
+function failed(evidence, key, error) {
+	if (!["multiple", "empty"].includes(evidence[key]))
+		evidence[key] =
+			error?.code === "ERR_ASSERTION" || error instanceof SyntaxError
+				? "conflict"
+				: "unavailable";
+}
+
+async function preparePlan(reader, run, selection, owner, evidence, reported) {
 	const { planFromRun } = await import("../../deploy/release/image-mirror.ts");
 	const images = [];
+	const originals = [];
+	const route = "actions/runs/" + run.id + "/attempts/" + run.run_attempt;
+	let consistent = true;
 	const plan = await planFromRun(
 		String(run.id),
 		String(run.run_attempt),
-		reader.json,
+		(path, paginate) => {
+			const answer = reader.json(path, paginate);
+			// planFromRun independently reads this same attempt and job page.
+			// Do not let a contradictory second reply erase the first one.
+			if (path === route)
+				consistent &&= [
+					"id",
+					"run_attempt",
+					"workflow_id",
+					"head_sha",
+					"created_at",
+					"status",
+					"conclusion",
+				].every((key) => answer[key] === run[key]);
+			if (path === route + "/jobs?per_page=100" && Array.isArray(reported)) {
+				const jobs = answer.flatMap((page) => page.jobs);
+				consistent &&=
+					jobs.length === reported.length &&
+					reported.every(({ job, name, status }) =>
+						jobs.some(
+							(j) => j.id === job && j.name === name && j.conclusion === status,
+						),
+					);
+			}
+			return answer;
+		},
 		async (name, file) => {
-			const { value } = p3Artifact(reader, run, name, file);
+			const { id, digest, value } = p3Artifact(
+				reader,
+				run,
+				name,
+				file,
+				listing(evidence, "plan"),
+			);
+			consistent &&= evidence.plan === "unique";
+			originals.push([name, id, digest]);
 			if (file === "preview-image.json")
 				images.push({ name: value.name, status: value.status });
 			if (file === "preview-source.json")
@@ -266,13 +430,15 @@ async function preparePlan(reader, run, selection, owner) {
 			plan.previewSlot === "p3" &&
 			plan.previewRegistryPrefixSha256 === selection.registry,
 	);
+	evidence.plan = consistent ? planFingerprint(originals) : "conflict";
 	return {
 		digests: new Map(plan.images.map(({ name, digest }) => [name, digest])),
 		images,
 	};
 }
 
-function automaticMirror(get, reader, repo, prepare) {
+function automaticMirror(get, reader, repo, prepare, evidence) {
+	evidence.automatic = "unavailable";
 	const workflow = definition(get, "mirror-images.yml", "Mirror images");
 	const title = `workflow_run | mirror-images | main | ${prepare.id}`;
 	// Bound discovery to possible children, then independently prove both
@@ -288,6 +454,15 @@ function automaticMirror(get, reader, repo, prepare) {
 		pages.length && pages.every((page) => page.total_count === rows.length),
 	);
 	const matches = rows.filter((row) => row.display_title === title);
+	if (
+		pages.every((page) => Array.isArray(page.workflow_runs)) &&
+		rows.every(
+			(row) => positive(row.id) && typeof row.display_title === "string",
+		) &&
+		new Set(rows.map((row) => row.id)).size === rows.length
+	)
+		listing(evidence, "automatic")(matches.length);
+	else evidence.automatic = "conflict";
 	assert(matches.length === 1);
 	const [listed] = matches;
 	assert(positive(listed.id) && /^[a-f0-9]{40}$/.test(listed.head_sha));
@@ -300,6 +475,7 @@ function automaticMirror(get, reader, repo, prepare) {
 		"workflow_run",
 		title,
 	);
+	const pair = {};
 	const mirror = attemptPair(
 		get,
 		workflow,
@@ -307,7 +483,13 @@ function automaticMirror(get, reader, repo, prepare) {
 		{ id: listed.id, attempt: listed.run_attempt, head: listed.head_sha },
 		"workflow_run",
 		title,
+		pair,
 	);
+	evidence.mirror = {
+		...pair,
+		listedCreated: timestamp(listed.created_at),
+		listedStatus: state(listed),
+	};
 	const jobs = jobsFor(get, mirror);
 	assert(
 		jobs.length === 1 &&
@@ -317,12 +499,13 @@ function automaticMirror(get, reader, repo, prepare) {
 	return { mirror, job: jobs[0] };
 }
 
-function mirrorResults(reader, run, plan, owner) {
-	const { value } = p3Artifact(
+function mirrorResults(reader, run, plan, owner, evidence) {
+	const { value, id, digest } = p3Artifact(
 		reader,
 		run,
 		`mirror-receipt-${run.run_attempt}`,
 		"mirror-receipt.json",
+		listing(evidence, "receipt"),
 	);
 	assert(
 		value.schemaVersion === 2 &&
@@ -336,7 +519,7 @@ function mirrorResults(reader, run, plan, owner) {
 					: "passed") &&
 			new Set(value.images.map((image) => image.name)).size === plan.size,
 	);
-	return value.images.map(({ name, digest, status, reason }) => {
+	const images = value.images.map(({ name, digest, status, reason }) => {
 		assert(
 			plan.has(name) &&
 				plan.get(name) === digest &&
@@ -350,11 +533,44 @@ function mirrorResults(reader, run, plan, owner) {
 					: status,
 		};
 	});
+	// A valid member alone cannot prove uniqueness on an incomplete page.
+	if (evidence.receipt === "unique") evidence.receipt = { id, digest };
+	return images;
 }
 
-async function children(get, live, owner, report) {
+export function mirrorSteps(job) {
+	const operations = [
+		"Copy manifests to the internal registry",
+		"Upload mirror receipt",
+	];
+	if (!Array.isArray(job.steps)) return unknown;
+	if (
+		job.steps.findIndex((step) => step.name === operations[0]) >=
+		job.steps.findIndex((step) => step.name === operations[1])
+	)
+		return unknown;
+	return operations.map((name) => {
+		const matches = job.steps.filter((step) => step.name === name);
+		if (matches.length !== 1) return unknown;
+		const [step] = matches;
+		if (step.status !== "completed" && !active.has(step.status)) return unknown;
+		return {
+			...(positive(step.number) && { number: step.number }),
+			status: state(step),
+		};
+	});
+}
+
+async function children(get, live, owner, report, evidence) {
+	const list = listing(evidence, "parent");
 	const reader = await live.artifacts();
-	const selected = p3Selection(reader, owner);
+	let selected;
+	try {
+		selected = p3Selection(reader, owner, list);
+	} catch (error) {
+		failed(evidence, "parent", error);
+		return;
+	}
 	if (!selected) return;
 	if (selected.origin === unknown) {
 		report.prepare = selected;
@@ -365,6 +581,7 @@ async function children(get, live, owner, report) {
 		"prepare-preview-images.yml",
 		"Prepare preview images",
 	);
+	const pair = {};
 	const run = attemptPair(
 		get,
 		workflow,
@@ -372,7 +589,9 @@ async function children(get, live, owner, report) {
 		selected,
 		"workflow_dispatch",
 		"preview-images | p3",
+		pair,
 	);
+	evidence.prepare = pair;
 	report.prepare = {
 		id: run.id,
 		attempt: run.run_attempt,
@@ -393,7 +612,9 @@ async function children(get, live, owner, report) {
 		...previewImageNames.map((name) => `build (${name})`),
 	]);
 	try {
-		report.prepare.jobs = jobsFor(get, run)
+		const jobs = jobsFor(get, run);
+		pair.jobs = jobs.length;
+		report.prepare.jobs = jobs
 			.filter((job) => names.has(job.name))
 			.map((job) => ({ job: job.id, name: job.name, status: state(job) }));
 	} catch {
@@ -402,13 +623,28 @@ async function children(get, live, owner, report) {
 	if (run.conclusion !== "success") return;
 	let plan;
 	try {
-		plan = await preparePlan(reader, run, selected, owner);
+		plan = await preparePlan(
+			reader,
+			run,
+			selected,
+			owner,
+			evidence,
+			report.prepare.jobs,
+		);
 		report.prepare.plan = "verified";
 		report.prepare.images = plan.images;
-	} catch {
+	} catch (error) {
 		/* Missing plan evidence must not hide an automatic workflow. */
+		failed(evidence, "plan", error);
 	}
-	const { mirror, job } = automaticMirror(get, reader, owner.repo, run);
+	let automatic;
+	try {
+		automatic = automaticMirror(get, reader, owner.repo, run, evidence);
+	} catch (error) {
+		failed(evidence, "automatic", error);
+		return;
+	}
+	const { mirror, job } = automatic;
 	report.mirror = {
 		id: mirror.id,
 		attempt: mirror.run_attempt,
@@ -416,14 +652,37 @@ async function children(get, live, owner, report) {
 		job: job.id,
 		images: unknown,
 	};
+	evidence.mirror.job = state(job);
+	try {
+		evidence.mirror.steps = mirrorSteps(job);
+	} catch {
+		evidence.mirror.steps = unknown;
+	}
 	const uploads = job.steps?.filter(
 		(step) => step.name === "Upload mirror receipt",
 	);
-	if (plan && uploads?.length === 1 && state(uploads[0]) === "success")
-		report.mirror.images = mirrorResults(reader, mirror, plan.digests, owner);
+	if (plan && uploads?.length === 1 && state(uploads[0]) === "success") {
+		try {
+			report.mirror.images = mirrorResults(
+				reader,
+				mirror,
+				plan.digests,
+				owner,
+				evidence,
+			);
+		} catch (error) {
+			failed(evidence, "receipt", error);
+		}
+	}
 }
 
-export async function reconcileP3(get, live, owner) {
+export async function reconcileP3(
+	get,
+	live,
+	owner,
+	evidence = {},
+	cancellation = unknown,
+) {
 	const report = {
 		attempt: 1,
 		current: unknown,
@@ -448,15 +707,41 @@ export async function reconcileP3(get, live, owner) {
 	} catch {
 		return report;
 	}
+	const install = owner.intent.step === "deploy" && !owner.intent.stage;
+	if (install)
+		Object.assign(evidence, {
+			workflow: workflow.id,
+			parent: "unread",
+			plan: "unread",
+			automatic: "unread",
+			receipt: "unread",
+		});
 	let originalCreatedAt;
 	try {
 		const original = get(`${path}/attempts/1`);
 		assert(original.run_attempt === 1);
 		report.original = parent(original, workflow, owner);
 		originalCreatedAt = original.created_at;
+		if (install) {
+			evidence.created = timestamp(originalCreatedAt);
+			evidence.firstAt = live.now();
+		}
 		const jobs = jobsFor(get, original);
-		report.jobs = prefix(jobs);
-		Object.assign(report, effect(live, jobs, owner));
+		report.jobs = jobPrefix(jobs);
+		const pending =
+			install &&
+			evidence.assigned === true &&
+			cancellation === "not-requested" &&
+			active.has(report.original) &&
+			canDeferInstallLog(jobs) &&
+			pendingInstallApply(report.jobs);
+		if (pending) {
+			// Only this branch skips the request. A missing result elsewhere
+			// says nothing about whether the command had started.
+			evidence.apply = { ...pending, log: "unread" };
+		} else {
+			Object.assign(report, effect(live, jobs, owner, evidence));
+		}
 	} catch {
 		/* Preserve previously verified facts when a later read fails. */
 	}
@@ -469,6 +754,10 @@ export async function reconcileP3(get, live, owner) {
 			current.created_at === originalCreatedAt &&
 			current.status === "completed" &&
 			status === report.original;
+		if (install) {
+			evidence.currentCreated = timestamp(current.created_at);
+			evidence.currentAt = live.now();
+		}
 	} catch {
 		/* A lost read is not a terminal result. */
 	}
@@ -478,7 +767,7 @@ export async function reconcileP3(get, live, owner) {
 		report.original !== unknown
 	) {
 		try {
-			await children(get, live, owner, report);
+			await children(get, live, owner, report, evidence);
 		} catch {
 			/* Never infer child outcomes from the parent. */
 		}

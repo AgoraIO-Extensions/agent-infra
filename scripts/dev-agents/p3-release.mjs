@@ -11,19 +11,29 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	localSources,
+	planFingerprint,
 	readP3Caller,
 	readP3Install,
 	readP3Owner,
 	workerCallback,
 } from "./p3-caller.mjs";
-import { inFlight, reconcileP3 } from "./p3-cancel.mjs";
+import {
+	inFlight,
+	jobPrefix,
+	mirrorSteps,
+	pendingInstallApply,
+	reconcileP3,
+} from "./p3-cancel.mjs";
 
 const repo = "AgoraIO-Extensions/agent-infra";
 const workflow = ".github/workflows/deploy-preview.yml";
@@ -631,7 +641,7 @@ function confirmedDeployment(get, run, stage, live) {
 			positive(receipt.revision) &&
 			/^[0-9a-f]{64}$/.test(receipt.p3.configuration),
 	);
-	return receipt;
+	return { receipt, jobs };
 }
 
 // Each entry is the preceding dispatch's own exclusive reservation, native
@@ -782,7 +792,7 @@ function priorSteps(
 				);
 				if (stage !== "install")
 					assert(intent.stage === stage && intent.previousAttempt === 1);
-				const receipt = confirmedDeployment(get, run, stage, live);
+				const { receipt } = confirmedDeployment(get, run, stage, live);
 				if (stage === "install")
 					assert(receipt.p3.previousRun === namespaceRun);
 				if (stage === "install" || stage.startsWith("withdraw-"))
@@ -977,6 +987,839 @@ function checkLedger(dir, expected, claim) {
 	assert.deepEqual(entries, new Set(expected.keys()));
 	for (const [name, text] of expected) {
 		assert(readMarker(join(dir, name)) === text);
+	}
+}
+
+// Reconciliation is append-only. Only the installed reader may recognise
+// these observations. They cannot satisfy any of the ten original files.
+function installedReadback(path) {
+	const fd = openSync(
+		path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	);
+	try {
+		const file = fstatSync(fd);
+		// A full job projection can exceed the 512-byte marker limit. Bound
+		// this independent read by the same byte budget as the Actions reader.
+		assert(
+			file.isFile() &&
+				file.uid === process.getuid() &&
+				file.nlink === 1 &&
+				!(file.mode & 0o077) &&
+				file.size > 0 &&
+				file.size <= 2 * 1024 * 1024,
+		);
+		const bytes = Buffer.alloc(file.size + 1);
+		assert(readSync(fd, bytes) === file.size);
+		const raw = bytes.toString("utf8", 0, file.size);
+		const row = JSON.parse(raw);
+		assert(JSON.stringify(row) === raw && Buffer.byteLength(raw) === file.size);
+		const current = lstatSync(path);
+		assert(
+			current.dev === file.dev &&
+				current.ino === file.ino &&
+				current.ctimeMs === file.ctimeMs,
+		);
+		return {
+			row,
+			pin: commitment([path, file.dev, file.ino, file.ctimeMs, hash(raw)]),
+		};
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// Compare only what was actually observed. A terminal fact cannot be
+// replaced by a later answer, and an unknown is never a progress state.
+function advances(from, to) {
+	if (from === to) return true;
+	if (from === "in_progress") return to === "success";
+	if (!["requested", "waiting", "pending", "queued"].includes(from))
+		return false;
+	return (
+		["in_progress", "success", "skipped"].includes(to) ||
+		(to === "queued" && from !== "queued") ||
+		(from === "requested" && ["waiting", "pending"].includes(to))
+	);
+}
+
+function checkSteps(before, after, complete) {
+	assert(
+		Array.isArray(before) &&
+			Array.isArray(after) &&
+			before.length <= after.length,
+	);
+	if (complete) return assert.deepEqual(before, after);
+	for (const [index, step] of before.entries()) {
+		const next = after[index];
+		assert(advances(step.status, next.status));
+		assert.deepEqual(step, { ...next, status: step.status });
+	}
+}
+
+// Pages need not have the same order. A visible job must keep both ids
+// (name and number) and every already reported step, including its result.
+function checkJobs(before, after, complete = false) {
+	assert(Array.isArray(before) && Array.isArray(after));
+	const remaining = new Map(after.map((job) => [job.job, job]));
+	assert(remaining.size === after.length);
+	for (const row of before) {
+		const next = remaining.get(row.job);
+		assert(
+			next && remaining.delete(row.job) && advances(row.status, next.status),
+		);
+		const ended = ["success", "skipped"].includes(row.status);
+		if (complete) assert(ended);
+		if (next.steps) checkSteps(row.steps, next.steps, ended);
+		assert.deepEqual(row, {
+			job: next.job,
+			name: next.name,
+			status: row.status,
+			...(next.steps && { steps: row.steps }),
+		});
+	}
+	if (complete) assert(!remaining.size);
+}
+
+function checkPair(pair, child, at, proof) {
+	assert(
+		positive(pair.workflow) &&
+			typeof pair.head === "string" &&
+			sha.test(pair.head),
+	);
+	const created = Date.parse(pair.created);
+	const current = Date.parse(pair.currentCreated);
+	assert(
+		typeof pair.created === "string" &&
+			typeof pair.currentCreated === "string" &&
+			positive(current) &&
+			current <= created &&
+			created <= at,
+	);
+	// A rerun can have an attempt timestamp later than the run's creation.
+	if (child.attempt === 1) assert(pair.created === pair.currentCreated);
+	if (!proof) return;
+	const route = "actions/runs/" + child.id;
+	const attempt = route + "/attempts/" + child.attempt;
+	for (const [key, time] of [
+		[route, pair.currentCreated],
+		[attempt, pair.created],
+	]) {
+		for (const original of proof.get(key))
+			assert(
+				original.id === child.id &&
+					original.run_attempt === child.attempt &&
+					original.workflow_id === pair.workflow &&
+					original.head_sha === pair.head &&
+					original.created_at === time,
+			);
+	}
+}
+
+function completedJobs(jobs) {
+	return jobs.map(({ id, name, status, conclusion }) => {
+		assert(status === "completed");
+		return { job: id, name, status: conclusion };
+	});
+}
+
+function selectedJobs(proof, child) {
+	const route = "actions/runs/" + child.id + "/attempts/" + child.attempt;
+	const replies = proof.get(route + "/jobs?per_page=100");
+	const jobs = replies[0].flatMap((page) => page.jobs);
+	// Prepare is read for both the plan and its completion time. A later
+	// page cannot replace an earlier, contradictory job.
+	for (const pages of replies.slice(1)) {
+		const current = pages.flatMap((page) => page.jobs);
+		checkJobs(completedJobs(jobs), completedJobs(current), true);
+	}
+	return jobs;
+}
+
+function checkImages(rows, names, states) {
+	assert(Array.isArray(rows) && rows.length === names.length);
+	assert.deepEqual(new Set(rows.map((row) => row.name)), new Set(names));
+	for (const row of rows) {
+		assert(states.includes(row.status));
+		assert.deepEqual(row, { name: row.name, status: row.status });
+	}
+}
+
+function checkMirror(row, names, resolved, proof) {
+	const { prepare, mirror, evidence, at } = row;
+	if (mirror === "unknown") {
+		assert(
+			!resolved &&
+				evidence.automatic === "empty" &&
+				!evidence.mirror &&
+				evidence.receipt === "unread",
+		);
+		return;
+	}
+	const { id, attempt, status, job, images } = mirror;
+	assert(
+		positive(id) &&
+			id !== row.id &&
+			id !== prepare.id &&
+			positive(attempt) &&
+			positive(job) &&
+			advances(status, "success"),
+	);
+	assert.deepEqual(mirror, { id, attempt, status, job, images });
+	if (resolved) assert(status === "success");
+	if (proof) {
+		const selected = proof.get("selection");
+		assert(id === selected.mirrorRun && attempt === selected.mirrorAttempt);
+		const final = selectedJobs(proof, mirror);
+		assert(final.length === 1 && final[0].id === job);
+	}
+	if (evidence) {
+		assert(evidence.automatic === "unique");
+		const pair = evidence.mirror;
+		const {
+			head,
+			workflow,
+			created,
+			currentCreated,
+			listedCreated,
+			listedStatus,
+			steps,
+		} = pair;
+		assert.deepEqual(pair, {
+			head,
+			workflow,
+			created,
+			currentCreated,
+			listedCreated,
+			listedStatus,
+			job: pair.job,
+			steps,
+		});
+		checkPair(pair, mirror, at, proof);
+		assert(
+			listedCreated === currentCreated &&
+				Date.parse(currentCreated) >= Date.parse(evidence.prepare.created) &&
+				advances(listedStatus, status) &&
+				advances(pair.job, "success"),
+		);
+		assert(Array.isArray(steps) && steps.length === 2);
+		const [copy, upload] = steps;
+		for (const step of steps) {
+			assert(advances(step.status, "success"));
+			assert.deepEqual(step, {
+				...(positive(step.number) && { number: step.number }),
+				status: step.status,
+			});
+		}
+		if (copy.number && upload.number) assert(copy.number < upload.number);
+		if (status === "success") assert(pair.job === "success");
+		if (pair.job === "success") assert(upload.status === "success");
+		if (["in_progress", "success"].includes(upload.status))
+			assert(copy.status === "success");
+		if (["in_progress", "success"].includes(copy.status))
+			assert(["in_progress", "success"].includes(pair.job));
+		if (proof) {
+			const actual = mirrorSteps(selectedJobs(proof, mirror)[0]);
+			assert(
+				Array.isArray(actual) &&
+					actual.every((step) => step.status === "success"),
+			);
+			checkSteps(steps, actual, false);
+		}
+		if (upload.status !== "success") {
+			assert(evidence.receipt === "unread" && images === "unknown");
+			return;
+		}
+		const receipt = evidence.receipt;
+		assert(
+			positive(receipt.id) &&
+				typeof receipt.digest === "string" &&
+				/^sha256:[a-f0-9]{64}$/.test(receipt.digest),
+		);
+		assert.deepEqual(receipt, { id: receipt.id, digest: receipt.digest });
+		if (proof) assert.deepEqual(proof.get("mirror"), { ...receipt, images });
+	}
+	checkImages(images, names, ["copied", "present"]);
+	if (proof) assert.deepEqual(images, proof.get("mirror").images);
+}
+
+// The parent receipt is uploaded before Resolve starts. Never infer that
+// it wasn't due solely from the absence of the receipt itself.
+function checkChildren(row, proof) {
+	const { evidence, prepare, mirror, at } = row;
+	const parent = row.jobs.find((job) => job.name === "prepare");
+	const done = (name) =>
+		parent?.steps.some(
+			(step) => step.name === name && step.status === "success",
+		);
+	const resolved =
+		row.current.status === "success" ||
+		parent?.status === "success" ||
+		done("Resolve preview images") ||
+		done("Upload resolved preview release") ||
+		row.jobs.some((job) =>
+			[
+				"candidate / candidate",
+				"write / publish_inputs",
+				"write / ensure_images",
+				"write / apply",
+			].includes(job.name),
+		);
+	if (prepare === "unknown") {
+		assert(
+			!resolved &&
+				!done("Upload parent source receipt") &&
+				!parent?.steps.some(
+					(step) =>
+						step.name === "Resolve preview images" &&
+						step.status === "in_progress",
+				) &&
+				evidence.parent === "empty" &&
+				!evidence.prepare &&
+				evidence.plan === "unread" &&
+				evidence.automatic === "unread" &&
+				!evidence.mirror &&
+				evidence.receipt === "unread" &&
+				mirror === "unknown",
+		);
+		return;
+	}
+	const {
+		id,
+		artifactId,
+		digest,
+		origin,
+		attempt,
+		status,
+		jobs,
+		images,
+		plan,
+	} = prepare;
+	assert.deepEqual(prepare, {
+		id,
+		attempt,
+		origin,
+		status,
+		artifactId,
+		digest,
+		jobs,
+		images,
+		plan,
+	});
+	assert(
+		positive(id) &&
+			id !== row.id &&
+			positive(artifactId) &&
+			typeof digest === "string" &&
+			/^sha256:[a-f0-9]{64}$/.test(digest) &&
+			positive(attempt) &&
+			(origin === "reused" || (origin === "dispatched" && attempt === 1)) &&
+			advances(status, "success"),
+	);
+	if (resolved) assert(status === "success");
+	const { previewImageNames } = createRequire(import.meta.url)(
+		"../../deploy/release/image-mirror.ts",
+	);
+	const names = new Set([
+		"plan",
+		"registry_target",
+		...previewImageNames.map((name) => "build (" + name + ")"),
+	]);
+	assert(
+		Array.isArray(jobs) &&
+			new Set(jobs.map((job) => job.job)).size === jobs.length,
+	);
+	for (const job of jobs) {
+		assert(
+			positive(job.job) &&
+				names.delete(job.name) &&
+				advances(job.status, "success"),
+		);
+		assert.deepEqual(job, { job: job.job, name: job.name, status: job.status });
+		if (status === "success") assert(job.status === "success");
+	}
+	if (attempt === 1 && status === "success") assert(!names.size);
+	if (attempt === 1) {
+		const succeeded = (name) =>
+			jobs.some((job) => job.name === name && job.status === "success");
+		for (const job of jobs) {
+			if (!["success", "in_progress"].includes(job.status)) continue;
+			if (job.name !== "plan") assert(succeeded("plan"));
+			if (job.name.startsWith("build (")) assert(succeeded("registry_target"));
+		}
+	}
+	if (proof) {
+		const selected = proof.get("selection");
+		assert(id === selected.id && attempt === selected.release.source.attempt);
+		assert.deepEqual(proof.get("parent"), {
+			id: artifactId,
+			digest,
+			origin,
+			previousRun: preparedRun,
+		});
+		const final = selectedJobs(proof, prepare);
+		checkJobs(jobs, completedJobs(final), status === "success");
+	}
+	if (evidence) {
+		const pair = evidence.prepare;
+		assert(evidence.parent === "unique");
+		const { head, workflow, created, currentCreated } = pair;
+		assert.deepEqual(pair, {
+			head,
+			workflow,
+			created,
+			currentCreated,
+			jobs: jobs.length,
+		});
+		checkPair(pair, prepare, at, proof);
+		if (origin === "dispatched")
+			assert(Date.parse(created) >= Date.parse(evidence.created));
+		if (proof) assert(head === proof.get("selection").prepareHeadSha);
+	}
+	if (status !== "success") {
+		assert(
+			plan === "unknown" &&
+				images === "unknown" &&
+				mirror === "unknown" &&
+				evidence.plan === "unread" &&
+				evidence.automatic === "unread" &&
+				!evidence.mirror &&
+				evidence.receipt === "unread",
+		);
+		return;
+	}
+	assert(plan === "verified");
+	checkImages(images, previewImageNames, ["present", "published"]);
+	if (evidence)
+		assert(
+			typeof evidence.plan === "string" && /^[0-9a-f]{64}$/.test(evidence.plan),
+		);
+	if (proof) {
+		const actual = proof.get("plan");
+		if (evidence) assert(evidence.plan === planFingerprint(actual.originals));
+		assert.deepEqual(images, actual.images);
+	}
+	checkMirror(row, previewImageNames, resolved, proof);
+}
+
+function checkInstallReadback(row, ticket, run, deployment, now, proof) {
+	const { at, jobs, prepare, mirror, evidence, original, current } = row;
+	const completed = Date.parse(run.updated_at);
+	assert(positive(at) && at <= now);
+	const terminal = original === "success";
+	assert(
+		advances(original, current.status) && advances(current.status, "success"),
+	);
+	const writer =
+		Array.isArray(jobs) && jobs.some((job) => job.name === "write / apply");
+	const unread = evidence && Object.hasOwn(evidence, "apply");
+	if (unread) {
+		assert(writer && !terminal);
+		const pending = pendingInstallApply(jobs);
+		assert(pending);
+		assert.deepEqual(evidence.apply, { ...pending, log: "unread" });
+	}
+	const needsReport = writer && !unread;
+	assert.deepEqual(row, {
+		ticket,
+		at,
+		id: run.id,
+		cancellation: "not-requested",
+		attempt: 1,
+		current: { attempt: 1, status: current.status },
+		original,
+		terminal,
+		jobs,
+		helm: "unknown",
+		controller: "unknown",
+		authorization: "unknown",
+		materials: "unknown",
+		model: "unknown",
+		billing: "unknown",
+		prepare,
+		mirror,
+		...(needsReport && {
+			writerReported: {
+				revision: deployment.receipt.revision,
+				passed: true,
+				stage: "install",
+			},
+		}),
+		...(evidence && { evidence }),
+	});
+	if (!evidence) {
+		// Old double-success observations have a terminal comparison. An old
+		// non-terminal record cannot distinguish a mismatched creation time.
+		assert(terminal && at >= completed);
+	} else {
+		const { firstAt, currentAt, parent, plan, automatic, receipt } = evidence;
+		assert.deepEqual(evidence, {
+			assigned: true,
+			workflow: run.workflow_id,
+			created: run.created_at,
+			currentCreated: run.created_at,
+			firstAt,
+			currentAt,
+			parent,
+			plan,
+			automatic,
+			receipt,
+			...(evidence.prepare && { prepare: evidence.prepare }),
+			...(evidence.mirror && { mirror: evidence.mirror }),
+			...(unread && { apply: evidence.apply }),
+			...(needsReport && {
+				configuration: deployment.receipt.p3.configuration,
+			}),
+		});
+		assert(
+			positive(firstAt) &&
+				positive(currentAt) &&
+				firstAt >= Date.parse(run.created_at) &&
+				firstAt <= currentAt &&
+				currentAt <= at &&
+				(terminal ? firstAt >= completed : firstAt <= completed) &&
+				(current.status === "success"
+					? currentAt >= completed
+					: at <= completed),
+		);
+	}
+	checkJobs(jobs, jobPrefix(deployment.jobs), terminal);
+	if (!["success", "in_progress"].includes(current.status)) {
+		assert(
+			!writer &&
+				jobs.every(
+					(job) =>
+						!["success", "in_progress"].includes(job.status) &&
+						job.steps.length === 0,
+				),
+		);
+	}
+	checkChildren(row, proof);
+}
+
+function checkProgress(before, after) {
+	// Neither UUID order nor local file times establish order. Concurrent
+	// observations that cannot be ordered must agree on all known facts.
+	if (before.at === after.at) return assert.deepEqual(before, after);
+	if (before.evidence) assert(after.evidence);
+	assert(before.at <= (after.evidence?.firstAt ?? after.at));
+	assert(advances(before.current.status, after.original));
+	checkJobs(before.jobs, after.jobs);
+	// The log may already have reported a result while its job was running.
+	// A later page cannot turn that report back into an unstarted command.
+	if (before.writerReported) {
+		assert.deepEqual(after.writerReported, before.writerReported);
+		if (before.evidence)
+			assert(after.evidence.configuration === before.evidence.configuration);
+	}
+	if (before.prepare === "unknown") return;
+	const p = before.prepare;
+	const next = after.prepare;
+	assert(
+		p.id === next.id &&
+			p.attempt === next.attempt &&
+			p.origin === next.origin &&
+			p.artifactId === next.artifactId &&
+			p.digest === next.digest &&
+			advances(p.status, next.status),
+	);
+	checkJobs(p.jobs, next.jobs);
+	const a = before.evidence;
+	const b = after.evidence;
+	if (a && b) {
+		assert.deepEqual({ ...a.prepare, jobs: next.jobs.length }, b.prepare);
+		if (p.plan === "verified") assert(a.plan === b.plan);
+	}
+	if (p.plan === "verified") assert.deepEqual(p.images, next.images);
+	if (before.mirror === "unknown") return;
+	const m = before.mirror;
+	const last = after.mirror;
+	assert(
+		m.id === last.id &&
+			m.attempt === last.attempt &&
+			m.job === last.job &&
+			advances(m.status, last.status),
+	);
+	if (m.images !== "unknown") assert.deepEqual(m.images, last.images);
+	if (a && b) {
+		assert(
+			advances(a.mirror.job, b.mirror.job) &&
+				advances(m.status, b.mirror.listedStatus),
+		);
+		checkSteps(a.mirror.steps, b.mirror.steps, false);
+		assert.deepEqual(
+			{
+				...a.mirror,
+				job: b.mirror.job,
+				listedStatus: b.mirror.listedStatus,
+				steps: b.mirror.steps,
+			},
+			b.mirror,
+		);
+		if (m.images !== "unknown") assert.deepEqual(a.receipt, b.receipt);
+	}
+}
+
+function checkInstalledLedger(dir, ledger, run, deployment, seen, now, proof) {
+	checkDirectory(dir);
+	const entries = new Set(readdirSync(dir));
+	const current = new Set();
+	for (const [name, text] of ledger) {
+		assert(entries.delete(name) && readMarker(join(dir, name)) === text);
+		current.add(commitment([name, text]));
+	}
+	const ticket = hash(
+		JSON.stringify({
+			id: run.id,
+			attempt: 1,
+			submission: hash(ledger.get("submit.deploy")),
+		}),
+	);
+	// The selector reads the same parent again. It cannot identify a
+	// different execution or a different Apply job as this observation.
+	if (proof && entries.size) {
+		const route = "actions/runs/" + run.id;
+		for (const path of [route, route + "/attempts/1"]) {
+			for (const selected of proof.get(path))
+				assert(
+					selected.head_sha === run.head_sha &&
+						selected.workflow_id === run.workflow_id &&
+						selected.created_at === run.created_at &&
+						selected.run_started_at === run.run_started_at,
+				);
+		}
+		const jobs = selectedJobs(proof, { id: run.id, attempt: 1 });
+		checkJobs(jobPrefix(deployment.jobs), jobPrefix(jobs), true);
+	}
+	const submitted = JSON.parse(ledger.get("submit.deploy")).at;
+	const observations = [];
+	for (const name of entries) {
+		const match =
+			/^readback\.([1-9]\d*)\.[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.exec(
+				name,
+			);
+		assert(match && match[1] === String(run.id));
+		const { row, pin } = installedReadback(join(dir, name));
+		assert((row.evidence?.firstAt ?? row.at) >= submitted);
+		checkInstallReadback(row, ticket, run, deployment, now, proof);
+		observations.push({ row, known: seen.has(pin) });
+		current.add(pin);
+	}
+	observations.sort(
+		(a, b) => a.row.at - b.row.at || Number(b.known) - Number(a.known),
+	);
+	for (let i = 1; i < observations.length; i++) {
+		const previous = observations[i - 1];
+		const next = observations[i];
+		assert(previous.known || !next.known);
+		checkProgress(previous.row, next.row);
+	}
+	// A previous observation can only veto a changed or missing original.
+	// Every pass independently authenticates every entry, including additions.
+	for (const pin of seen) assert(current.has(pin));
+	for (const pin of current) seen.add(pin);
+}
+
+// The installer cannot select an Actions number, supply a success flag or
+// obtain the submitter. Resolve the original worker and its durable response
+// here. Only this reader has access to the assignment, ledger and Apply log.
+export function readP3InstalledApply(seen = new Set()) {
+	try {
+		const dir = join(userInfo().homedir, folder);
+		// This probe can only require the stronger path. No file, including
+		// an interrupted reservation, grants access to later stages.
+		if (!lstatSync(dir, { throwIfNoEntry: false })) return;
+		checkDirectory(dir);
+		if (
+			!readdirSync(dir).some((name) =>
+				/^(?:deploy\.|readback\.|(?:submit|response)\.deploy(?:\.|$))/.test(
+					name,
+				),
+			)
+		)
+			return;
+		const live = localSources();
+		const { get, thread, root } = scope(live);
+		const caller = readP3Caller(live, thread, root);
+		const executor = mainHead(get);
+		const ledger = new Map();
+		function original(name) {
+			const text = readMarker(join(dir, name));
+			ledger.set(name, text);
+			return text;
+		}
+		const text = original("deploy.intent");
+		const intent = JSON.parse(text);
+		const id = Number(original("deploy.run"));
+		assert(
+			sha.test(intent.head) &&
+				positive(intent.at) &&
+				positive(id) &&
+				id > preparedRun &&
+				findReceipt(dir, id) === "deploy",
+		);
+		original("submit.deploy");
+		original("response.deploy");
+		const submitted = receipt(dir, "deploy", id, intent);
+		const actor = live.github("user").id;
+		assert(positive(actor));
+
+		// Check the old grant at the two recorded instants only. Its end is
+		// never a deadline or a start for a new post-install operation.
+		const review = installation(get, intent.head, caller, "reserve", intent.at);
+		review.check("reserve", intent.at, caller.expiresAt);
+		review.check("deploy", submitted, caller.expiresAt);
+		const history = reviewedPermit(get, intent.head, caller, [recoveryHead]);
+		assert(history.merge === originalHead && history.number === 6060);
+		const writes = writeQueue(get, history.start);
+		assert(writes.length === historicalPairs.size + 1);
+		const prior = new Map();
+		const now = live.now();
+		let previous = history.start;
+		for (const [number, [stem, head]] of historicalPairs) {
+			const raw = original(`${stem}.intent`);
+			const response = original(`${stem}.run`);
+			const request = JSON.parse(raw);
+			const listed = writes.find((row) => row.id === number);
+			assert(
+				response === `${number}\n` &&
+					request.head === head &&
+					request.step === (number === preparedRun ? steps[1] : steps[0]) &&
+					request.at >= previous &&
+					raw ===
+						JSON.stringify({
+							step: request.step,
+							...(stem === recoveryStem && {
+								previousRun: originalRun,
+								previousAttempt: 1,
+							}),
+							merge: originalHead,
+							head,
+							actorDigest: actorDigest(actor),
+							at: request.at,
+						}),
+			);
+			checkTime(request.at, history.start);
+			checkRun(
+				listed,
+				number,
+				request,
+				actor,
+				number === originalRun ? "failure" : "success",
+				now,
+			);
+			previous = Date.parse(listed.updated_at);
+			prior.set(`${stem}.intent`, raw);
+			prior.set(`${stem}.run`, response);
+		}
+		assert(
+			intent.at >= previous &&
+				submitted <= now &&
+				text ===
+					JSON.stringify(
+						intentFor(
+							{ step: "deploy" },
+							caller,
+							intent.head,
+							review.scope,
+							actor,
+							preparedRun,
+							intent.at,
+							commitment([history, ...prior]),
+						),
+					),
+		);
+		const route = `actions/runs/${id}`;
+		const run = get(route);
+		const attempt = get(`${route}/attempts/1`);
+		const listed = writes.find((row) => row.id === id);
+		for (const row of [run, attempt, listed]) {
+			checkRun(row, id, { ...intent, at: submitted }, actor, "success", now);
+			assert(
+				positive(row.workflow_id) &&
+					row.workflow_id === run.workflow_id &&
+					row.triggering_actor.id === actor &&
+					row.created_at === run.created_at &&
+					row.updated_at === run.updated_at,
+			);
+		}
+		assert(
+			attempt.run_started_at === run.run_started_at &&
+				Date.parse(run.run_started_at) >= Date.parse(run.created_at) &&
+				Date.parse(run.run_started_at) <= Date.parse(run.updated_at) &&
+				writes.every((row) => row.workflow_id === run.workflow_id),
+		);
+		const deployment = confirmedDeployment(get, run, "install", live);
+		const deployed = deployment.receipt;
+		assert(
+			deployed.p3.previousRun === preparedRun &&
+				deployed.p3.validUntil === undefined,
+		);
+		let selection;
+		function checkAssignment() {
+			try {
+				checkInstalledLedger(
+					dir,
+					ledger,
+					run,
+					deployment,
+					seen,
+					live.now(),
+					selection,
+				);
+				assert.deepEqual(readP3Caller(live, thread, root), caller);
+			} catch {
+				throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			}
+		}
+		function checkCurrent() {
+			try {
+				checkIdle(get);
+				assert.deepEqual(writeQueue(get, history.start), writes);
+				assert(mainHead(get) === executor && live.github("user").id === actor);
+			} catch {
+				throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
+			}
+			checkAssignment();
+		}
+		checkAssignment();
+		const facts = Object.freeze({
+			sourceSha: source,
+			taskId: caller.taskId,
+			run: id,
+			attempt: 1,
+			executorSha: run.head_sha,
+			completedAt: Date.parse(run.updated_at),
+			revision: deployed.revision,
+			configurationSha256: deployed.p3.configuration,
+			configurationVersion: review.scope.configurationVersion,
+			materialVersion: review.scope.materialVersion,
+			reviewId: review.scope.reviewId,
+			reviewBlob: review.scope.blob,
+			installationSha256: review.scope.installationSha256,
+			namespaceUidSha256: review.scope.namespaceUidSha256,
+			bindingSha256: caller.bindingSha256,
+			start: caller.start,
+			expiresAt: caller.expiresAt,
+		});
+		// Selection consumes the verified previous number and current protected
+		// head. The installed executor is allowed to be an ancestor of it.
+		async function select(stage) {
+			assert(stage === "ordinary" || stage === "codex");
+			const proof = new Map();
+			assert((await live.p3Reuse(executor, id, stage, proof)) === true);
+			selection = proof;
+			checkCurrent();
+		}
+		return Object.freeze({
+			facts,
+			executor,
+			select,
+			checkCurrent,
+			checkAssignment,
+		});
+	} catch {
+		throw new Error("PREVIEW_ORDINARY_PREVIOUS_RUN_INVALID");
 	}
 }
 
@@ -1450,10 +2293,22 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 			cancellation = "unknown";
 		}
 	}
+	// Keep the additional evidence in the same exclusive local record only.
+	const evidence =
+		owner.intent.step === "deploy" && !owner.intent.stage
+			? {
+					assigned:
+						owner.assignment.status === "dispatched" &&
+						owner.assignment.revokedAt === null &&
+						!owner.revoked,
+				}
+			: undefined;
+	const report = await reconcileP3(get, live, owner, evidence, cancellation);
 	const observation = {
 		id,
 		cancellation,
-		...(await reconcileP3(get, live, owner)),
+		...report,
+		...(evidence && { evidence }),
 	};
 	verifyOwnership();
 	checkDirectory(dir);
@@ -1469,7 +2324,7 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 		JSON.stringify({ ticket: hash(ticket), at: live.now(), ...observation }),
 		exclusive,
 	);
-	return observation;
+	return { id, cancellation, ...report };
 }
 
 async function submit(context, command, declaration) {
