@@ -18,6 +18,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import zlib, { gzipSync } from "node:zlib";
 import {
 	pack,
@@ -1435,7 +1436,35 @@ test("p3 reuse clock also stops an ordinary reread inside the pinned archive", a
 
 // The existing release tuple and four installed results are inputs, never
 // launched here. Only the named child gets the fixture Host and SDK peer.
-async function namedV4(t, id, selected, fault, watchExpiry) {
+// Use the existing Host's reply and renewal markers. The named issuer
+// supplies 30 s from the intent. Moving to +15 s there leaves exactly
+// one full renewal at +15 s, or one millisecond too little for short-trial.
+function namedReplayClock(state, mode, fault) {
+	const root = state.input.work;
+	const clock = join(root, "clock.mjs");
+	const reply = fault === "expired-read" ? 30_000 : 15_000;
+	const intent = mode === "short-trial" ? 14_999 : 15_000;
+	writeFileSync(
+		clock,
+		`import { existsSync, readFileSync } from "node:fs";
+		import { join } from "node:path";
+		if (process.argv[1]?.endsWith("/template-model-preflight-runner.mts")) {
+			const { outputDirectory } = JSON.parse(readFileSync(process.argv[2]));
+			const start = Date.now();
+			Date.now = () => start + (
+				existsSync(join(import.meta.dirname, "renewal-expired")) ? 30000 :
+				existsSync(join(import.meta.dirname, "delayed-reply")) ? ${reply} :
+				existsSync(join(outputDirectory, "submit-intent.json")) ? ${intent} : 0);
+		}`,
+		{ flag: "wx", mode: 0o600 },
+	);
+	state.input.env.NODE_OPTIONS += " --import=" + pathToFileURL(clock).href;
+	state.onReturn = () => {
+		state.now += fault === "renew-expired" ? 30_000 : reply;
+	};
+}
+
+async function namedV4(t, id, selected, fault, watchExpiry, replay) {
 	const state = await fixture(t, { namedV4: true, transports: { codex: sdk } });
 	if (!state) return;
 	const { work: root } = state.input;
@@ -1462,9 +1491,33 @@ async function namedV4(t, id, selected, fault, watchExpiry) {
 	const stdio = "paseo-stdio";
 	const kinds = id === "claude" ? [companion, stdio] : [stdio];
 	const launches = fault && selected === companion ? [companion] : kinds;
+	const scene = {
+		ordinary: { sdk: true },
+		id: selected,
+		fault,
+		now: state.now,
+	};
+	const sceneFile = join(root, "scene");
+	const originalOptions = state.input.env.NODE_OPTIONS;
 	let activated = 0;
 	state.onMaterials = (file) => {
 		assert.equal(file, join(root, ".secrets/p3/material/relay-key"));
+		if (replay) {
+			// Both Claude roles use the same template. Delay only this Turn.
+			const ordinary = { sdk: true };
+			if (launches[activated] === selected) {
+				namedReplayClock(state, replay, fault);
+				if (replay === "completed") ordinary.completedReply = id;
+				else ordinary.poll = { id, mode: replay };
+			} else {
+				state.input.env.NODE_OPTIONS = originalOptions;
+				state.onReturn = undefined;
+			}
+			writeFileSync(
+				sceneFile,
+				JSON.stringify({ ...scene, ordinary, now: state.now }),
+			);
+		}
 		activated++;
 	};
 	const verifyExpiry = watchExpiry?.(state);
@@ -1483,16 +1536,7 @@ async function namedV4(t, id, selected, fault, watchExpiry) {
 			}
 		};
 	}
-	writeFileSync(
-		join(root, "scene"),
-		JSON.stringify({
-			ordinary: { sdk: true },
-			id: selected,
-			fault,
-			now: state.now,
-		}),
-		{ mode: 0o600, flag: "wx" },
-	);
+	writeFileSync(sceneFile, JSON.stringify(scene), { mode: 0o600, flag: "wx" });
 	const result = await state.run().then(
 		(value) => ({ value }),
 		(error) => ({ error }),
@@ -1608,10 +1652,18 @@ async function namedV4(t, id, selected, fault, watchExpiry) {
 				.map((line) => JSON.parse(line.slice(label.length + 1)));
 		const [submission] = records(kind);
 		assert.equal(submission.scope.intentSha256, intentSha256);
-		const denied = ["unavailable", "revoked"].includes(problem);
+		const denied = [
+			"unavailable",
+			"revoked",
+			"expired",
+			"no-receiver",
+		].includes(problem);
 		assert.equal(on("key").length, Number(!denied));
 		assert.equal(on("host").length, Number(!denied));
-		assert.equal(on("host-error").length, 0);
+		assert.deepEqual(
+			on("host-error").map((event) => event.status),
+			["expired-read", "renew-denied"].includes(problem) ? [403] : [],
+		);
 		const reports = records(kind + "-account");
 		if (denied) {
 			assert.match(log, /PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE/);
@@ -1621,6 +1673,51 @@ async function namedV4(t, id, selected, fault, watchExpiry) {
 		const reads = on("read");
 		for (const [i, page] of reads.entries())
 			assert.equal(page.afterCursor, i ? reads[i - 1].cursor : null);
+		if (replay && selected === kind) {
+			const renewals = on("renew").map((row) => row.reads);
+			const pages = reads.map((row) => row.count);
+			t.diagnostic(
+				`${kind} ${replay} pages=[${pages}] renewAfter=[${renewals}]`,
+			);
+			assert.equal(on("current").length, 1);
+			assert.equal(
+				on("completed-answer").length,
+				Number(replay === "completed"),
+			);
+			assert.equal(on("running-answer").length, Number(replay !== "completed"));
+			if (replay === "completed") {
+				assert.deepEqual(renewals, []);
+				assert.equal(reads.length, Number(problem !== "expired-read"));
+			} else if (replay === "short-page" || replay === "empty-snapshot") {
+				assert.deepEqual(renewals, []);
+				assert.equal(reads.length, 2);
+				assert.equal(pages[0], replay === "short-page" ? 8 : 0);
+				assert(pages[1] > 0);
+			} else {
+				assert.deepEqual(
+					pages.slice(0, 2),
+					replay === "progress"
+						? [1, 1]
+						: replay === "alternating"
+							? [0, 1]
+							: [0, 0],
+				);
+				assert.equal(
+					on("renew-boundary").length,
+					Number(problem === "renew-expired"),
+				);
+				assert.deepEqual(
+					renewals,
+					replay === "short-trial" || problem === "renew-expired" ? [] : [2],
+				);
+				if (problem) assert.equal(reads.length, 2);
+				else assert(reads.length >= 3);
+			}
+			if (problem) {
+				assert.equal(on("inner-result").length, 0);
+				assert.equal(on("outer-result").length, 0);
+			}
+		}
 		const known = !denied && problem !== "missing-acceptance";
 		const observed = log
 			.split("\n")
@@ -1636,7 +1733,9 @@ async function namedV4(t, id, selected, fault, watchExpiry) {
 		if (known) {
 			assert.equal(observed[0].hostSessionRefSha256, on("host")[0].session);
 			assert.equal(observed[0].responseSha256, hash(output("in-flight.json")));
-			assert(reads.length > 0);
+			if (problem === "expired-read")
+				assert.match(log, /TEMPLATE_PREFLIGHT_EVENTS_READ_FAILED/);
+			else assert(reads.length > 0);
 		}
 		const accepted =
 			!problem ||
@@ -1879,6 +1978,22 @@ for (const id of ids)
 		namedV4(t, id),
 	);
 
+for (const [id, kind, replay, fault] of [
+	["codex", "paseo-stdio", "completed"],
+	["claude", "claude-paseo", "short-page"],
+	["claude", "paseo-stdio", "empty-snapshot"],
+	["pi", "paseo-stdio", "progress"],
+	["opencode", "paseo-stdio", "alternating"],
+	["pi", "paseo-stdio", "short-trial"],
+	["claude", "claude-paseo", "completed", "expired-read"],
+	["codex", "paseo-stdio", "completed", "lost-terminal"],
+	["pi", "paseo-stdio", "empty", "renew-expired"],
+	["opencode", "paseo-stdio", "empty", "renew-denied"],
+	["claude", "paseo-stdio", "empty", "lost-renewal"],
+])
+	test(`p3 named replay ${id} ${kind} ${replay} ${fault ?? "confirmed"}`, (t) =>
+		namedV4(t, id, kind, fault, undefined, replay));
+
 for (const [id, selected, faults] of [
 	[
 		"claude",
@@ -1894,8 +2009,8 @@ for (const [id, selected, faults] of [
 			"changed-companion",
 		],
 	],
-	["claude", "paseo-stdio", ["revoked", "missing", "wrong-id"]],
-	["pi", "paseo-stdio", ["relay-version"]],
+	["claude", "paseo-stdio", ["revoked", "no-receiver", "missing", "wrong-id"]],
+	["pi", "paseo-stdio", ["expired", "relay-version"]],
 	["opencode", "paseo-stdio", ["wrong-model"]],
 	["codex", "paseo-stdio", ["order"]],
 ])

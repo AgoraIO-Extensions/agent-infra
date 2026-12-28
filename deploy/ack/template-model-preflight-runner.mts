@@ -652,7 +652,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
 				fact.model.reasoningLevel === c.reasoningLevel;
 		}
-		const replayFirst = install?.reviewed && c.transport === undefined;
+		// Named SDK and stdio submissions have their own admission. Read the
+		// accepted Turn first and bound continuation by that Turn's issuance.
+		const replayFirst = (install?.reviewed && c.transport === undefined) || (named && initial !== undefined);
 		const renew = createTemplateExecutionRenewal({
 			request: unsigned, hostSessionRef: accepted.hostSessionRef,
 			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims.expiresAt,
