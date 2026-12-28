@@ -32,9 +32,26 @@ function checkObject(item: Document, kind: string, namespace: string, owner?: Do
 		fail(controllerChanged);
 }
 
-// Compare the whole PodSpec, allowing only known API defaults and the actual
-// scheduling result. This also closes env, volumes, sidecars and token mounts.
-function checkTemplate(actual: Document, planned: Document, scheduled: boolean) {
+const untimed = ["not-ready", "unreachable"].map(condition => ({
+	key: "node.kubernetes.io/" + condition, operator: "Exists", effect: "NoExecute",
+}));
+const finite = untimed.map(item => ({ ...item, tolerationSeconds: 300 }));
+type PodForm = "finite" | "untimed";
+
+// Only actual p3 ECI Pods may share the second form. An absent key gives
+// no timed eviction guarantee. Never infer a duration from the template.
+function podForm(namespace: string, live: Workloads): PodForm {
+	const omitted = [live.target, live.sourceWorker, live.sourceOther].every(pod => {
+		const items = pod.spec?.tolerations;
+		return Array.isArray(items) && items.length === 3 &&
+			items.slice(1).every(item => item && !Object.hasOwn(item, "tolerationSeconds"));
+	});
+	return namespace === "agent-infra-preview-p3" && omitted ? "untimed" : "finite";
+}
+
+// No form is supplied for either controller template. Compare the whole
+// PodSpec in every case, including env, volumes, sidecars and token mounts.
+function checkTemplate(actual: Document, planned: Document, form?: PodForm) {
 	const annotations = actual?.metadata?.annotations;
 	if (annotations?.["k8s.aliyun.com/eci-auto-imc"] !== "false" ||
 		Object.keys(annotations).some(key => /^k8s\.aliyun\.com\/(?:eci-)?(?:imc|image-cache)(?:-|$)/u.test(key)))
@@ -50,15 +67,18 @@ function checkTemplate(actual: Document, planned: Document, scheduled: boolean) 
 		...defaults, ...spec,
 		containers: [{ ...containerDefaults, ...spec.containers[0] }],
 	};
-	if (scheduled) delete normalized.nodeName;
+	if (form) delete normalized.nodeName;
+	if (!Array.isArray(expected.tolerations) || !same(expected.tolerations.slice(1), finite)) fail(podChanged);
+	if (form === "untimed" && expected.nodeSelector?.type !== "virtual-kubelet") fail(podChanged);
 	if (!same(normalized, {
 		...defaults, ...expected,
+		...(form === "untimed" && { tolerations: [expected.tolerations[0], ...untimed] }),
 		containers: [{ ...containerDefaults, ...expected.containers[0] }],
 	})) fail(podChanged);
 }
 
-function running(pod: Document, planned: Document, nodes: Set<string>) {
-	checkTemplate(pod, planned, true);
+function running(pod: Document, planned: Document, nodes: Set<string>, form: PodForm) {
+	checkTemplate(pod, planned, form);
 	const { metadata, spec, status } = pod;
 	const instanceId = observedComputeInstanceIdV1("eci", metadata.annotations);
 	const container = status?.containerStatuses?.[0];
@@ -78,6 +98,8 @@ function running(pod: Document, planned: Document, nodes: Set<string>) {
 		uid: metadata.uid, nodeName: spec.nodeName, imageID: container.imageID,
 		identitySha256: networkPolicySpecSha256V1({
 			name: metadata.name, instanceId, containerID: container.containerID, startedAt, podIP: status.podIP,
+			// Keep the original finite identity. Bind the distinct observed pair on each Pod.
+			...(form === "untimed" && { tolerations: spec.tolerations }),
 		}),
 	};
 }
@@ -94,18 +116,19 @@ export function initialProbeRuntime(namespace: string, nodes: Set<string>, plann
 		replicaSet.spec?.replicas !== 1 || !same(deployment.spec.selector, target.spec.selector) ||
 		Object.entries(target.metadata.labels).some(([key, value]) => deployment.metadata.labels?.[key] !== value))
 		fail(controllerChanged);
-	checkTemplate(deployment.spec.template, target.spec.template, false);
-	checkTemplate(replicaSet.spec.template, target.spec.template, false);
+	checkTemplate(deployment.spec.template, target.spec.template);
+	checkTemplate(replicaSet.spec.template, target.spec.template);
 	for (const role of ["sourceWorker", "sourceOther"] as const) {
 		checkObject(live[role], "Pod", namespace);
 		if (live[role].metadata.name !== planned[role].metadata.name) fail("PROBE_SOURCE_CHANGED");
 	}
 	if (new Set([deployment, replicaSet, live.target, live.sourceWorker, live.sourceOther]
 		.map(item => item.metadata.uid)).size !== 5) fail(podChanged);
+	const form = podForm(namespace, live);
 	return {
 		replicaSetUid: replicaSet.metadata.uid,
-		target: running(live.target, target.spec.template, nodes),
-		sourceWorker: running(live.sourceWorker, planned.sourceWorker, nodes),
-		sourceOther: running(live.sourceOther, planned.sourceOther, nodes),
+		target: running(live.target, target.spec.template, nodes, form),
+		sourceWorker: running(live.sourceWorker, planned.sourceWorker, nodes, form),
+		sourceOther: running(live.sourceOther, planned.sourceOther, nodes, form),
 	};
 }
