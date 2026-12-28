@@ -1,0 +1,36 @@
+{
+  "purpose": "6045-p3-initial-measurement",
+  "creation": {
+    "pr": 6167,
+    "base": "595b341e1ad18e21d1752b3e4149845ef08d5f4e",
+    "reviewedHead": "50aa71a306f70f43982cc0074c6065dd91a4a470",
+    "merge": "ab3a15ee036bf95ee82814da3afae2d7a6ff5776",
+    "gateId": 161706946087,
+    "completedAt": 1798458608000,
+    "mergedAt": 1798458695000
+  },
+  "prepared": {
+    "run": 51381248649,
+    "attempt": 1
+  },
+  "start": 1798470000000,
+  "expiresAt": 1798556400000,
+  "closeoutMs": 3600000,
+  "workMs": {
+    "probe": 3600000,
+    "retire-deny": 600000,
+    "retire-recovery": 600000,
+    "seal": 600000,
+    "configuration": 600000,
+    "materials": 900000,
+    "reserve": 300000,
+    "deploy": 300000,
+    "precheck": 600000,
+    "prepare": 36000000,
+    "publish": 9000000,
+    "apply": 600000,
+    "pending": 900000,
+    "model": 4800000,
+    "final": 900000
+  }
+}
