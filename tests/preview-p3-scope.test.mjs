@@ -977,10 +977,31 @@ function assertArchiveRound(f, start, supplies) {
 	);
 }
 
+// These direct calls model the local publisher, even on an Actions host.
+function localProbeTree(t, f, mode) {
+	const inherited = process.env;
+	t.after(() => {
+		process.env = inherited;
+	});
+	process.env = { PATH: inherited.PATH };
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+}
+
 test("probe commands reconstruct both additions and the reviewed diff without reusing a live check", (t) => {
 	const f = reviewedP3Fixture();
 	f.left = () => 59;
-	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	localProbeTree(t, f);
+	for (const key of [
+		"GITHUB_ACTIONS",
+		"GITHUB_WORKFLOW_REF",
+		"KUBERNETES_SERVICE_HOST",
+	]) {
+		process.env[key] = "fixture";
+		assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
+		delete process.env[key];
+	}
+	assert.equal(f.identities, 0);
+	assert.deepEqual(f.reads, []);
 	const reads = probeRoutes(f);
 	for (const action of ["probe", "retire-deny", "retire-recovery", "seal"]) {
 		const original = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
@@ -1433,7 +1454,7 @@ for (const mode of [
 		"probe must reject local evidence before opening the draft: " + mode,
 		(t) => {
 			const f = reviewedP3Fixture();
-			protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+			localProbeTree(t, f, mode);
 			assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
 			const live = [
 				"missing head",

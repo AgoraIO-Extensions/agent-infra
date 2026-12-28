@@ -3228,6 +3228,18 @@ function remainingInstall(t, change, now) {
 // Run the actual two ends of the narrow process boundary. The pre-existing
 // test Orca database and synthetic native responses never use a real account.
 function probePublisher(t) {
+	const inherited = process.env;
+	const originalExec = childProcess.execFileSync;
+	t.after(() => {
+		process.env = inherited;
+		// Both transports wrap execFileSync. Reset the tracker first so its
+		// final cleanup cannot reinstall the inner nativeCaller mock.
+		t.mock.reset();
+		childProcess.execFileSync = originalExec;
+		syncBuiltinESMExports();
+	});
+	// nativeCaller supplies the synthetic home and original worker thread.
+	process.env = { PATH: inherited.PATH };
 	const f = remainingInstall(t);
 	const { review, state, sources } = f;
 	const history = historyFixture(sources.home, review, { standalone: true });
@@ -3235,70 +3247,65 @@ function probePublisher(t) {
 	const read = fs.readFileSync;
 	const requests = [];
 	const child = join(process.cwd(), "scripts/dev-agents/p3-release.mjs");
-	const inspect = t.mock.method(fs, "readFileSync", (file, ...args) =>
+	t.mock.method(fs, "readFileSync", (file, ...args) =>
 		file?.href?.endsWith("/" + remainingPath)
 			? review.bytes
 			: read(file, ...args),
 	);
-	const calls = t.mock.method(
-		childProcess,
-		"execFileSync",
-		(program, args, options) => {
-			if (program === "git") return history.run(args, options);
-			if (program === process.execPath && args[0] === child) {
-				assert.equal(options.cwd, process.cwd());
-				assert.equal(options.env.HOME, sources.home);
-				assert.equal(options.env.CODEX_THREAD_ID, thread);
-				assert.deepEqual(Object.keys(options.env).sort(), [
-					"CODEX_THREAD_ID",
-					"HOME",
-					"ORCA_AGENT_SESSION_ID",
-					"ORCA_STRUCTURED_SESSION",
-					"ORCA_TERMINAL_HANDLE",
-				]);
-				const reply = readP3Probe(args.slice(1));
-				if (args[1] === "probe-review") {
-					assert.deepEqual(Object.keys(reply).sort(), [
-						"remaining",
-						"scope",
-						"stamp",
-						"taskDeadline",
-					]);
-					assert(!JSON.stringify(reply).includes(f.facts.dispatch.task_id));
-				} else assert.match(reply, /^[a-f0-9]{64}$/);
-				return JSON.stringify(reply);
-			}
-			if (program !== "/opt/homebrew/bin/gh")
-				return execute(program, args, options);
-			const route = args.at(-1);
-			assert.deepEqual(args, [
-				"api",
-				"--hostname",
-				"github.com",
-				"--method",
-				"GET",
-				"--include",
-				route,
+	t.mock.method(childProcess, "execFileSync", (program, args, options) => {
+		if (program === "git") return history.run(args, options);
+		if (program === process.execPath && args[0] === child) {
+			assert.equal(options.cwd, process.cwd());
+			assert.equal(options.env.HOME, sources.home);
+			assert.equal(options.env.CODEX_THREAD_ID, thread);
+			assert.deepEqual(Object.keys(options.env).sort(), [
+				"CODEX_THREAD_ID",
+				"HOME",
+				"ORCA_AGENT_SESSION_ID",
+				"ORCA_STRUCTURED_SESSION",
+				"ORCA_TERMINAL_HANDLE",
 			]);
-			assert.deepEqual(options.env, {
-				HOME: sources.home,
-				PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-			});
-			assert(options.timeout > 0 && options.timeout <= 5000);
-			requests.push(route);
-			const body = execute(program, args, options);
-			const left = 5000 - requests.length;
-			return (
-				f.response?.(route, body) ??
-				`HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: ${left}\r\n\r\n${body}`
-			);
-		},
-	);
+			const reply = readP3Probe(args.slice(1));
+			if (args[1] === "probe-review") {
+				assert.deepEqual(Object.keys(reply).sort(), [
+					"remaining",
+					"scope",
+					"stamp",
+					"taskDeadline",
+				]);
+				assert(!JSON.stringify(reply).includes(f.facts.dispatch.task_id));
+			} else assert.match(reply, /^[a-f0-9]{64}$/);
+			return JSON.stringify(reply);
+		}
+		if (program !== "/opt/homebrew/bin/gh")
+			return execute(program, args, options);
+		const route = args.at(-1);
+		assert.deepEqual(args, [
+			"api",
+			"--hostname",
+			"github.com",
+			"--method",
+			"GET",
+			"--include",
+			route,
+		]);
+		assert.deepEqual(options.env, {
+			HOME: sources.home,
+			PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+		});
+		assert(options.timeout > 0 && options.timeout <= 5000);
+		requests.push(route);
+		const body = execute(program, args, options);
+		const left = 5000 - requests.length;
+		return (
+			f.response?.(route, body) ??
+			`HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: ${left}\r\n\r\n${body}`
+		);
+	});
 	syncBuiltinESMExports();
 	t.after(() => {
-		inspect.mock.restore();
-		calls.mock.restore();
-		syncBuiltinESMExports();
+		assert.equal(process.env, inherited);
+		assert.equal(childProcess.execFileSync, originalExec);
 		assert.equal(state.posts.length, 0);
 	});
 	return Object.assign(f, {
