@@ -53,6 +53,7 @@ type Input = {
 	recovery?: PreviewRecoveryTarget;
 	initialConfigurationSha256?: string;
 	initialWindow?: InitialWindow;
+	useMaterialWindow?: (current: InitialWindow) => void;
 	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
 };
 
@@ -137,7 +138,7 @@ function pinNamedP3Preflight(file: string, installed: string, validUntil: number
 	};
 }
 
-export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256, initialWindow, ordinary }: Input, io = services) {
+export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved, kube, helm, log, browserSite, assertMaterialsCurrent, assertCandidateMaterialsCurrent, checkCandidateApp, expiredCandidateScopeSha256, recovery, initialConfigurationSha256, initialWindow, useMaterialWindow, ordinary }: Input, io = services) {
 	const {
 		bootstrapPreviewRegistryPull, deployedPreviewRevision, measurePreviewTemplatePreflight, previewClusterInventory,
 		previewSingleAgentRelease, readPreviewClaudePaseoCandidate, readPreviewPaseoStdioSelection, renderPreviewChart, runPreviewCertificate, runPreviewNetworkPolicy, updateSlot,
@@ -658,6 +659,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	const single = staged.values.claudePaseoCandidate || stdioSelection || previousStdio || pendingInstall ? undefined :
 		await previewSingleAgentRelease(slot, staged, helm, kube, Boolean(installed));
 	const initial = await gate(staged, true, initialWindow);
+	if (initial?.reviewId) useMaterialWindow?.(initial);
 	const initialRelay = initial && { ...initial.approval, pendingAt: Date.now() };
 	let activeWindow: InitialWindow | undefined = initial;
 	const beforeWrite = () => activeWindow?.check();
@@ -696,7 +698,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		beforeWrite();
 		archive = await measurePreviewTemplatePreflight({
 			slot, release: target, chart: staged, work, env: mutationEnv, kube, log, assertMaterialsCurrent, ordinary,
-			...(initial && { initialDeadline: initial.deadline, initialRelay }),
+			...(initial && { initialDeadline: initial.deadline, initialRelay, useMaterialWindow }),
 			assertCandidateCurrent: staged.values.claudePaseoCandidate || stdioSelection ? checkCandidate : undefined,
 			installedWithdrawalArchive, paseoStdioWriter,
 		});
@@ -716,7 +718,15 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	}
 	const activeBinding = paseoStdioBinding ?? candidateBinding;
 	if (activeBinding) candidateAdoptionToken = randomBytes(32).toString("hex");
-	beforeWrite();
+	// Only the initial measurement path can return here with a reviewed
+	// pending render. All four results have been adopted. Check the pinned
+	// Apply cap on both sides of rendering; keep the fresh final review
+	// after rendering, before any registry challenge or submission.
+	const renderWindow = initial?.reviewId ? {
+		deadline: initial.deadline, reviewId: initial.reviewId,
+		check: () => assert(initialRelay && initialRelay.pendingAt <= Date.now() && Date.now() < initial.deadline, invalid),
+	} : initial;
+	renderWindow?.check();
 	report("deploy render");
 	const final = await render(false);
 	// Helm consumes the archive and the generated mounts as separate files.
@@ -734,9 +744,10 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 	};
 	const manifestSha256 = createHash("sha256").update(final.manifest).digest("hex");
 	if (pendingInstall) assert(pendingInstall.manifestSha256 === manifestSha256, withdrawalError);
-	const finalGate = await gate(final, false, initial);
+	const finalGate = await gate(final, false, renderWindow);
 	if (initial) assert(isDeepStrictEqual(finalGate?.approval, initial.approval), invalid);
 	activeWindow = finalGate;
+	if (finalGate?.reviewId) useMaterialWindow?.(finalGate);
 	if (activeBinding) {
 		const api = current?.configuration?.api ?? {};
 		assert(installed && !Object.hasOwn(api, "standard-template-target.json") && !Object.hasOwn(api, "standard-template-release.json"), candidateError);

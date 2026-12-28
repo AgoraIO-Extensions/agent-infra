@@ -125,7 +125,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const c = JSON.parse(jobBytes);
 	const until = previewDiagnostics ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const install = until === undefined ? undefined :
-		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until, c.initialRelay, process.env, { point: "runner" });
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(c, until, c.initialRelay, process.env,
+			{ point: "runner" }, c.initialPrefix, c.initialMeasurement?.grantPublicKeySha256);
 	const named = c.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).checkP3Measurement(c, previewDiagnostics, Boolean(install));
 	const initial = named && c.initialMeasurement ?

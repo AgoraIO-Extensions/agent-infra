@@ -4,10 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { unpack } from "../deploy/ack/preflight-results.ts";
-import { isolate, trialKeySha256 } from "./support/p3-initial-results.mjs";
+import {
+	isolate,
+	trialKeySha256,
+	trialScope,
+} from "./support/p3-initial-results.mjs";
 import { fixedP3App, p3AppSource } from "./support/p3-model-egress.mjs";
 import { reviewedInstall } from "./support/p3-reviewed-preflight.mjs";
-import { reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
+import { at, reviewedP3Fixture } from "./support/p3-reviewed-scope.mjs";
 
 const preload = new URL("./support/p3-apply-budget-child.mjs", import.meta.url);
 const ids = ["codex", "claude", "opencode", "pi"];
@@ -58,12 +62,12 @@ function checkTransport(root, reads) {
 	);
 }
 
-function checkPrefix(root, outer, inner, complete) {
+function checkPrefix(root, outer, inner, complete, archiveWritten) {
 	const stage = join(root, "preview-template-preflight-p3");
 	const archive = join(stage, "preflight-results");
-	assert.equal(fs.existsSync(archive), complete === ids.length);
+	assert.equal(fs.existsSync(archive), archiveWritten);
 	const snapshot =
-		complete === ids.length && unpack(fs.readFileSync(archive, "utf8"))[0];
+		archiveWritten && unpack(fs.readFileSync(archive, "utf8"))[0];
 	const trace = rows(join(root, "trace"));
 	const events = (step) => trace.filter((row) => row.step === step);
 	for (const [step, count] of Object.entries({
@@ -138,10 +142,79 @@ function checkPrefix(root, outer, inner, complete) {
 	});
 }
 
+// Reach a later writer with one real, independently confirmed predecessor.
+// The clock moves only at the next original reader's transport boundary.
+const late = {
+	codex: at(26, 9),
+	claude: at(26, 29),
+	opencode: at(26, 49),
+	pi: at(27, 1),
+};
+
 // Balance at the first Apply request, independent of any upstream job.
 // Columns after the fault are requests, creators, runners and settled jobs.
 for (const [name, fault, reads, outer, inner, complete] of [
 	["exact", {}, 48, 4, 4, 4],
+	[
+		"projected material",
+		{
+			materials: true,
+			timeline: {
+				codex: at(26, 5),
+				claude: at(26, 6),
+				opencode: at(26, 7),
+				pi: at(26, 8),
+			},
+		},
+		48,
+		4,
+		4,
+		4,
+	],
+	["confirmed prefix", { timeline: late }, 48, 4, 4, 4],
+	[
+		"group still expires",
+		{ timeline: { ...late, pi: at(27, 9) }, expiredGroup: true },
+		45,
+		4,
+		4,
+		4,
+	],
+	["missing prior original", { timeline: late, changeAt: 21 }, 21, 1, 1, 1],
+	["changed at outer", { timeline: late, changeAt: 24 }, 24, 2, 1, 1],
+	["changed at runner", { timeline: late, changeAt: 27 }, 27, 2, 2, 1],
+	[
+		"independent model deadline",
+		{ timeline: { ...late, claude: at(26, 45) } },
+		21,
+		1,
+		1,
+		1,
+	],
+	[
+		"past model deadline",
+		{ timeline: { ...late, claude: at(26, 45) + 1 } },
+		21,
+		1,
+		1,
+		1,
+	],
+	["during third review", { timeline: late, dropAt: 30 }, 30, 2, 2, 2],
+	[
+		"pending to final",
+		{
+			timeline: {
+				codex: at(26, 12),
+				claude: at(26, 13),
+				opencode: at(26, 14),
+				pi: at(26, 15),
+			},
+		},
+		48,
+		4,
+		4,
+		4,
+	],
 	["one short", { balance: 47 }, 1, 0, 0, 0],
 	["missing at batch Gate", { missingAt: 8 }, 8, 0, 0, 0],
 	["debit at first writer main", { dropAt: 12 }, 12, 0, 0, 0],
@@ -177,6 +250,14 @@ for (const [name, fault, reads, outer, inner, complete] of [
 			"../deploy/ack/preview-template-preflight.ts"
 		);
 		const scene = { budget: { balance: 48, ...fault } };
+		if (fault.timeline) {
+			scene.timeline = fault.timeline;
+			scene.issues = trialScope().map((issue) => ({
+				...issue,
+				validFrom: at(10, 35),
+				expiresAt: at(27, 45),
+			}));
+		}
 		fs.writeFileSync(join(root, "scene"), JSON.stringify(scene), {
 			mode: 0o600,
 		});
@@ -189,6 +270,7 @@ for (const [name, fault, reads, outer, inner, complete] of [
 					...input,
 					log: fd,
 					assertMaterialsCurrent() {
+						if (fault.materials) input.assertMaterialsCurrent();
 						activations++;
 						return { keySha256: trialKeySha256 };
 					},
@@ -208,7 +290,17 @@ for (const [name, fault, reads, outer, inner, complete] of [
 			);
 		};
 		await assert.rejects(apply(), (error) => {
-			if (name === "exact") return error === state?.stop;
+			if (fault.timeline)
+				t.diagnostic(
+					JSON.stringify({
+						error: error.message,
+						phases: state?.phases,
+						reads: lines(join(root, "scope-reads")).length,
+					}),
+				);
+			if (fault.expiredGroup)
+				return error.message === "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
+			if (reads === 48) return error === state?.stop;
 			return (
 				error.message ===
 				(outer > complete
@@ -216,18 +308,23 @@ for (const [name, fault, reads, outer, inner, complete] of [
 					: "PREVIEW_P3_SCOPE_UNVERIFIED")
 			);
 		});
+		if (fault.materials) {
+			assert.equal(state.materialReads[0], 0);
+			assert.equal(state.materialReads.at(-1), 42);
+		}
 		assert.equal(activations, outer);
 		assert.equal(unexpected, 0);
 		const registry = state?.requests.length ?? 0;
-		assert.equal(registry, reads === 1 ? 0 : name === "exact" ? 42 : 21);
+		assert.equal(registry, reads === 1 ? 0 : reads === 48 ? 42 : 21);
 		const byRole = checkTransport(root, reads);
-		const templates = checkPrefix(root, outer, inner, complete);
+		const archive = complete === ids.length && !fault.expiredGroup;
+		const templates = checkPrefix(root, outer, inner, complete, archive);
 		t.diagnostic(
 			JSON.stringify({
 				byRole,
 				registry,
 				templates,
-				archive: complete === ids.length,
+				archive,
 			}),
 		);
 	});

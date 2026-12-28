@@ -25,6 +25,7 @@ import {
 } from "../deploy/ack/preview-deployment-inputs.ts";
 import {
 	checkInitialApply,
+	initialMaterialWindow,
 	initialPreflightWindow,
 	initialScope,
 } from "../deploy/ack/preview-initial-evidence.ts";
@@ -51,6 +52,9 @@ import {
 import { initialImage, initialStatus } from "./support/p3-initial-probe.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
 import {
+	at,
+	fullSchedule,
+	minute,
 	postInstallOriginFixture,
 	reviewedP3Fixture,
 } from "./support/p3-reviewed-scope.mjs";
@@ -891,7 +895,7 @@ function protectedTree(t, f, local, lost, checkout) {
 	});
 }
 
-function publisherBatch(t, lost) {
+function publisherBatch(t, lost, scope = reviewedP3Fixture) {
 	const x = p3Release(t);
 	const local = publisher(t, "p3", "deploy");
 	const commit = local.commit();
@@ -899,7 +903,7 @@ function publisherBatch(t, lost) {
 	const { package: previous } = decodePreviewConfigurationPackage(
 		source.data["configuration-package"],
 	);
-	const f = reviewedP3Fixture({
+	const f = scope({
 		namespaceUid: fixtureNamespaceUid,
 		installationId: previous.installationId,
 		clusterUid: fixtureClusterUid,
@@ -1862,6 +1866,294 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 });
 
 const prepareRoom = 5 * 30_000 + 1;
+
+test("remaining schedule retains unallocated probe work after both policy switches", async (t) => {
+	const { f, local, env, previous } = publisherBatch(
+		t,
+		undefined,
+		fullSchedule,
+	);
+	f.quota = () => "200 core 60 57";
+	let atRecovery;
+	await assert.rejects(
+		measureInitialPackage(
+			t,
+			local.dir,
+			env,
+			{
+				...previous,
+				namespaceUid: f.namespaceUid,
+				version: f.record.configurationVersion,
+			},
+			"51381248649/1",
+			{
+				beforeLastRecovery(world) {
+					t.mock.timers.setTime(at(12, 10));
+					atRecovery = {
+						world,
+						reads: f.reads.length,
+						calls: world.state.calls.length,
+					};
+				},
+			},
+		),
+		/PREVIEW_INITIAL_NETWORK_INVALID/,
+	);
+	assert(atRecovery);
+	assert.equal(atRecovery.world.state.calls.length, atRecovery.calls);
+	// With the local publisher, its child rejects before even the identity
+	// request. The original public path stops after PR and Gate, before main.
+	assert.deepEqual(
+		f.reads.slice(atRecovery.reads),
+		"identities" in f ? [] : probeRoutes(f).slice(0, 2),
+	);
+});
+
+test("remaining schedule preserves first admissions, both bounds and the full publish handoff", () => {
+	const f = fullSchedule();
+	const read = (name, when) =>
+		readReviewedP3Scope(f.get, f.executorSha, name, when);
+	const limits = [
+		at(11, 0),
+		at(11, 15),
+		at(11, 15),
+		at(11, 15),
+		at(12, 35),
+		at(12, 45),
+		at(12, 55),
+		at(13, 10),
+		at(13, 15),
+		at(13, 20),
+		at(13, 30),
+		at(23, 30),
+		at(26, 0),
+		at(26, 10),
+		at(26, 25),
+		at(27, 45),
+	];
+	for (const [i, name] of Object.keys(f.record.workMs).entries()) {
+		const scope = read(name, limits[i] - 1);
+		assert.equal(scope.applyDeadline, at(27, 45));
+		assert.equal(scope.deadline, limits[i] + 105 * minute);
+		for (const time of [limits[i], limits[i] + 1])
+			assert.throws(() => read(name, time), invalid);
+	}
+	for (const time of [at(23, 14), at(23, 29)])
+		assert.equal(read("publish", time).deadline, at(25, 15));
+	assert.throws(() => read("probe", at(12, 10)), invalid);
+	for (const time of [at(26, 9), at(26, 24)])
+		assert.equal(read("model", time).applyDeadline, at(27, 45));
+	for (const time of [at(26, 29), at(26, 49), at(27, 9)])
+		assert.throws(() => read("model", time), invalid);
+});
+
+test("remaining schedule applies the same strict suffix to the current proposed upper bound", () => {
+	const f = fullSchedule({ until: at(32, 15) });
+	const names = Object.keys(f.record.workMs);
+	let limit = at(12, 30);
+	for (const name of names) {
+		const read = (when) =>
+			readReviewedP3Scope(f.get, f.executorSha, name, when);
+		const bound = name.startsWith("retire-") ? at(12, 45) : limit;
+		const scope = read(bound - 1);
+		assert.equal(scope.applyDeadline, at(29, 15));
+		assert.equal(scope.deadline, bound + 105 * minute);
+		assert.throws(() => read(bound), invalid);
+		assert.throws(() => read(bound + 1), invalid);
+		limit += f.record.workMs[name];
+	}
+	assert.equal(limit + f.record.closeoutMs, at(30, 30));
+});
+
+function scheduledParent(t, until = at(27, 45)) {
+	const f = fullSchedule();
+	const x = installParent(t, f);
+	x.env.PREVIEW_SITE_PRECHECK = x.env.PREVIEW_SITE_PRECHECK.replace(
+		String(f.now + prepareRoom),
+		String(until),
+	);
+	protectedTree(t, f);
+	t.mock.timers.setTime(at(13, 14));
+	const upload = (parentSource) =>
+		x.artifacts({ id: Number(parent) }, [
+			["preview-parent-source-1", "preview-parent-source.json", parentSource],
+		]);
+	return { x, f, upload };
+}
+
+// Eligibility for readback never authorises a replacement dispatch. Only
+// the same parent file, original checkpoint and authenticated upload can
+// lead to Resolve, even after the initial full admission window has shut.
+for (const [name, change, error] of [
+	[
+		"missing upload",
+		(_, parent) => ({ ...parent, prepareRunId: 72 }),
+		/PREVIEW_PARENT_SOURCE_INVALID/,
+	],
+	[
+		"different attempt",
+		(x, parent) => {
+			x.prepare.run_attempt++;
+			return parent;
+		},
+		/PREVIEW_PREPARE_UNTRUSTED/,
+	],
+	[
+		"missing original",
+		(x, parent) => {
+			fs.unlinkSync(
+				join(
+					x.env.RUNNER_TEMP,
+					"preview-prepare-" + x.env.GITHUB_RUN_ID + "-1.json",
+				),
+			);
+			return parent;
+		},
+		/PREVIEW_DISPATCH_UNCONFIRMED/,
+	],
+	[
+		"moved main",
+		(_, parent, f) => {
+			f.responses.get("branches/main").commit.sha = f.reviewedHead;
+			return parent;
+		},
+		invalid,
+	],
+]) {
+	test("remaining schedule rejects late Resolve with " + name, async (t) => {
+		const { x, f, upload } = scheduledParent(t);
+		const parent = await x.select();
+		upload(change(x, parent, f));
+		t.mock.timers.setTime(at(13, 59));
+		await assert.rejects(x.execute(), error);
+		assert(!fs.existsSync(x.output));
+		assert.equal(x.dispatches.length, 1);
+		assert.equal(x.mirrorDispatches.length, 0);
+	});
+}
+
+for (const [point, limit] of [
+	["admission", at(13, 30)],
+	["Freeze output", at(14, 9)],
+	["Resolve admission", at(14, 15)],
+	["Resolve output", at(19, 20)],
+]) {
+	for (const offset of [-1, 0, 1]) {
+		test(`remaining schedule ${point} at bound ${offset}ms`, async (t) => {
+			const { x, upload } = scheduledParent(t);
+			const move = (name) => {
+				if (name === point) t.mock.timers.setTime(limit + offset);
+			};
+			const api = x.actions.api;
+			x.actions.api = (...args) => {
+				const response = api(...args);
+				if (args[0] === "actions/workflows/61/dispatches")
+					move("Freeze output");
+				return response;
+			};
+			const read = x.actions.read;
+			x.actions.read = (artifact, file) => {
+				const result = read(artifact, file);
+				if (file === "mirror-receipt.json") move("Resolve output");
+				return result;
+			};
+			const run = async () => {
+				move("admission");
+				upload(await x.select());
+				move("Resolve admission");
+				await x.execute();
+			};
+			if (offset < 0) await run();
+			else await assert.rejects(run(), invalid);
+			assert.equal(fs.existsSync(x.output), offset < 0);
+			assert.equal(
+				x.dispatches.length,
+				point === "admission" && offset >= 0 ? 0 : 1,
+			);
+			assert.equal(x.mirrorDispatches.length, 0);
+		});
+	}
+}
+
+test("remaining schedule pins an earlier network bound and rechecks both sides of each material read", (t) => {
+	const f = fullSchedule();
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	const until = at(27, 44);
+	const open = (action) => reviewedP3Window(executorScope(f, action), until);
+	const pendingWindow = open("pending");
+	const materials = initialMaterialWindow(pendingWindow);
+	const final = open("final");
+	for (const changed of [
+		{ ...final, deadline: until + 1 },
+		{ ...final, reviewId: "0".repeat(64) },
+	])
+		assert.throws(
+			() => materials.select(changed),
+			/PREVIEW_INITIAL_NETWORK_INVALID/,
+		);
+	let calls = 0;
+	const cross = (time) => () => {
+		calls++;
+		t.mock.timers.setTime(time);
+	};
+	t.mock.timers.setTime(at(26, 9) - 1);
+	assert.throws(() => materials.read(cross(at(26, 9))), invalid);
+	assert.throws(() => materials.read(cross(at(26, 10))), invalid);
+	assert.equal(calls, 1);
+	materials.select(final);
+	t.mock.timers.setTime(until - 1);
+	assert.equal(
+		materials.read(() => "unchanged"),
+		"unchanged",
+	);
+	assert.throws(() => materials.read(cross(until)), invalid);
+	assert.throws(() => materials.read(cross(until + 1)), invalid);
+	assert.equal(calls, 2);
+});
+
+for (const point of [
+	"Freeze output",
+	"Resolve admission",
+	"Resolve output",
+	"whole job",
+]) {
+	test(
+		"remaining schedule verifies the original Prepare at " + point,
+		async (t) => {
+			const { x, f, upload } = scheduledParent(t);
+			const late = (stage) => point === stage || point === "whole job";
+			const api = x.actions.api;
+			x.actions.api = (...args) => {
+				const result = api(...args);
+				if (
+					args[0] === "actions/workflows/61/dispatches" &&
+					late("Freeze output")
+				)
+					t.mock.timers.setTime(at(13, 54));
+				return result;
+			};
+			const selection = await x.select();
+			upload(selection);
+			if (late("Resolve admission") || late("Freeze output"))
+				t.mock.timers.setTime(at(13, 59));
+			const read = x.actions.read;
+			x.actions.read = (artifact, file) => {
+				const result = read(artifact, file);
+				if (file === "mirror-receipt.json" && late("Resolve output"))
+					t.mock.timers.setTime(at(19, 4));
+				return result;
+			};
+			await x.execute();
+			assert.equal(
+				f.reads.filter((route) => route === "branches/main").length,
+				2,
+			);
+			assert.equal(JSON.parse(fs.readFileSync(x.output)).source.releaseRun, 71);
+			assert.equal(x.dispatches.length, 1);
+			assert.equal(x.mirrorDispatches.length, 0);
+		},
+	);
+}
 
 function installParent(t, f) {
 	const x = p3Release(t);

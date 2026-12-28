@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { p3Application, p3Branch, p3Deadline, p3Declaration, p3SequenceError, p3SequenceRequest, p3SequenceStages, p3Transition } from "./preview-p3-sequence.ts";
-import { currentP3Scope, p3ScopeError, reviewedP3Window } from "./preview-p3-scope.ts";
+import { p3ScopeError, reviewedPrepareClock } from "./preview-p3-scope.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { previewPrepareMinutes } from "../release/image-mirror-budgets.ts";
@@ -288,9 +288,7 @@ function parentRequest(output: string, env: NodeJS.ProcessEnv) {
 		if (projection.until === undefined) assert(Date.now() < p3Deadline, p3SequenceError);
 		else {
 			assert(sequence.stage === "install" && Date.now() < projection.until, p3SequenceError);
-			const scope = currentP3Scope(mainSha, "prepare");
-			assert(scope.configurationVersion === projection.version && scope.reviewId === projection.reviewId, p3SequenceError);
-			initialWindow = reviewedP3Window(scope, projection.until);
+			initialWindow = reviewedPrepareClock(mainSha, projection.version, projection.reviewId!, projection.until);
 		}
 	}
 	return { branch, browserDeclaration: inputs.browser_declaration as string | undefined, samplingRelease, sequence, initialWindow,
@@ -490,10 +488,10 @@ async function prepareId(actions: Actions, env: NodeJS.ProcessEnv, { branch, bin
 	// the reviewed executor. Re-read main before taking the one-shot intent.
 	if (initialWindow) assert(mainHead(actions) === binding.mainSha, p3SequenceError);
 	// Reserve before POST. A timeout or an invalid response must never cause a second dispatch.
-	initialWindow?.check();
+	initialWindow?.dispatch();
 	writeFileSync(checkpoint, "", { flag: "wx", mode: 0o600 });
 	if (selected === null) {
-		initialWindow?.check();
+		initialWindow?.dispatch();
 		try {
 			id = actions.api(`actions/workflows/${workflow.id}/dispatches`, false, { ref: "main", inputs: {
 				...(browserDeclaration ? { browser_declaration: browserDeclaration } : {}),
@@ -804,6 +802,7 @@ export function installedPreviewRelease(output: string, state: { sourceRun: stri
 export async function preparePreviewRelease(output: string, env: NodeJS.ProcessEnv, actions?: Actions, wait: Wait = waitForChild, now = monotonicNow) {
 	const remaining = remainingTime(previewPrepareMinutes.freezeWork, now);
 	const request = parentRequest(output, env);
+	request.initialWindow?.freeze();
 	await planSource("plan", { ...env, GITHUB_OUTPUT: undefined });
 	const source = jsonObject(readFileSync(join(env.RUNNER_TEMP!, "preview-source.json"), "utf8"), "PREVIEW_SOURCE_INVALID");
 	assert(matchesSource(source, request.binding.slot, request.binding.mainSha, request.binding.sourceSha, request.binding.browserDeclarationSha256), "PREVIEW_SOURCE_INVALID");
@@ -844,7 +843,9 @@ export async function preparePreviewRelease(output: string, env: NodeJS.ProcessE
 	if (request.initialWindow) assert(origin?.prepareHeadSha === binding.mainSha, p3SequenceError);
 	if (request.sequence && !install) assert(Date.now() < p3Deadline, p3SequenceError);
 	if (!frozen) {
-		request.initialWindow?.check();
+		// The source, original response (or reused row), run and attempt
+		// agree. Keep the last minute for finalising this receipt.
+		request.initialWindow?.freezeOutput();
 		writeJson(output, parent);
 	}
 	console.info(JSON.stringify({ prepareRun: id, status: "selected" }));
@@ -855,6 +856,11 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 	fresh?: Awaited<ReturnType<typeof preparePreviewRelease>>) {
 	const request = parentRequest(output, env);
 	const { binding, samplingRelease, sequence } = request;
+	// Read only the original selection until its exact uploaded bytes and
+	// native attempt have been authenticated below. A combined invocation
+	// has no upload receipt and must retain the full admission check.
+	const checkResolve = fresh ? request.initialWindow?.freeze : request.initialWindow?.resolve;
+	checkResolve?.();
 	const path = join(env.RUNNER_TEMP!, parentFile);
 	assert(existsSync(path), "PREVIEW_PARENT_SOURCE_MISSING");
 	const selected = jsonObject(readFileSync(path, "utf8"), "PREVIEW_PARENT_SOURCE_INVALID");
@@ -901,6 +907,7 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		const evidence = prepareOrigin(actions, build, saved);
 		assert(isDeepStrictEqual(evidence, { prepareOrigin: origin, prepareAttempt, prepareHeadSha }),
 			"PREVIEW_PARENT_SOURCE_INVALID");
+		checkResolve?.();
 	}
 	const prepare = await poll(() => {
 		const run: Run = actions.api(`actions/runs/${id}`);
@@ -1027,7 +1034,8 @@ async function releaseSelected(output: string, env: NodeJS.ProcessEnv, injectedA
 		assert(trusted(current, build) && current.id === id && current.run_attempt === prepare.run_attempt &&
 			current.head_sha === prepare.head_sha && completed(current), "PREVIEW_PREPARE_UNTRUSTED");
 	}
-	request.initialWindow?.check();
+	if (fresh) request.initialWindow?.freeze();
+	else request.initialWindow?.resolveOutput();
 	writeJson(output, result.release);
 	console.info(JSON.stringify({ prepareRun: id, attempt: prepare.run_attempt, mirrorRun: result.mirrorRun, mirrorAttempt: result.mirrorAttempt, status: "passed" }));
 }

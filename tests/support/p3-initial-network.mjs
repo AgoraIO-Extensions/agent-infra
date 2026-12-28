@@ -348,7 +348,7 @@ export async function measureInitialPackage(
 	env,
 	input,
 	creator,
-	{ validHours, checkDeletes = false } = {},
+	{ validHours, checkDeletes = false, beforeLastRecovery } = {},
 ) {
 	const root = realpathSync(directory);
 	const inbox = join(root, ".local/state/agent-infra/private/inbox");
@@ -632,6 +632,7 @@ export async function measureInitialPackage(
 		await step(i, "deny");
 		await retire("recovery", names.deny);
 		apply("policy-original");
+		if (i === count - 1) beforeLastRecovery?.(world);
 		await step(i, "recovery");
 	}
 	assert.equal(
