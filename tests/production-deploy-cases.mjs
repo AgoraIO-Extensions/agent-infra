@@ -16944,7 +16944,10 @@ fi`,
 	);
 }
 
-test("#5068 ordinary deploy preserves write order and the #5067 post-deploy Verify boundary", async (t) => {
+// Keep the Plan/Apply matrix together on the second entry without shifting later tests.
+const ordinaryDeployTitle =
+	"#5068 ordinary deploy preserves write order and the #5067 post-deploy Verify boundary";
+register(nodeTest, 1)(ordinaryDeployTitle, async (t) => {
 	const imageFailures = new Map([
 		["image-receipt", ["DEPLOY_IMAGE_CHECK_REQUIRED", []]],
 		["image-damaged", ["DEPLOY_STEP_FAILED", ["REGISTRY_TIMEOUT"]]],
