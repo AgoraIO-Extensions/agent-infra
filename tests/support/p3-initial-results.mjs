@@ -397,12 +397,25 @@ async function endpoint(url, options) {
 	)
 		return loopback(target, options);
 	assert.equal(target.origin, "http://127.0.0.1:35009");
-	if (target.pathname === "/healthz")
+	if (target.pathname === "/healthz") {
+		host?.beforeHealth();
 		return new Response(null, {
 			headers: { date: new Date(Date.now()).toUTCString() },
 		});
+	}
 	if (ordinary) {
-		host ??= await makeHost(job, read(path("Pod")), trace, fault);
+		host ??= await makeHost(
+			job,
+			read(path("Pod")),
+			trace,
+			fault,
+			ordinary.completedReply === job.templateId ||
+				ordinary.poll?.id === job.templateId
+				? (marker = "delayed-reply") =>
+						writeFileSync(path(marker), "", { flag: "wx" })
+				: undefined,
+			ordinary.poll?.id === job.templateId ? ordinary.poll.mode : undefined,
+		);
 		return host.request(target, options);
 	}
 	assert.equal(target.pathname, "/internal/runtime/v4/events/read");
@@ -809,6 +822,8 @@ if (outer || runner) {
 			api[method] = (file, ...args) => {
 				if (typeof file === "string" && file.endsWith("/material/relay-key"))
 					trace(step);
+				if (typeof file === "string" && file.endsWith("/.initial-trial"))
+					trace("issuer-open");
 				return original(file, ...args);
 			};
 		};

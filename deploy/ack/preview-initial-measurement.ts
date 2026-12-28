@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { RuntimeEventReplayResponseV4, RuntimeOperationFactV2, RuntimeOperationResponseV4, RuntimeSubmitTurnRequestV4, RuntimeSubmitTurnTransportV4 } from "../../packages/contracts/src/runtime/index.ts";
 import type { P3Scope } from "./preview-p3-scope.ts";
+import { initialTrialReference } from "./preview-initial-evidence.ts";
 import { privateBytesSync } from "./private-input.ts";
 import { preflightDiagnosticMaxLength, readPreviewPreflightFailure } from "./template-preflight-failure-codes.mjs";
 
@@ -54,16 +55,24 @@ function appendObservation(measurement: InitialMeasurement, grantFile: string, d
 }
 
 type InitialSubmission = {
-	job: { templateId: string; modelId: string; runtimeConfigVersion: string;
+	job: { templateId: string; modelId: string; runtimeConfigVersion: string; transport?: string;
 		validationContext: { clusterUid: string; namespaceUid: string; installationId: string } };
 	window: { check(): void; reviewed?: P3Scope; named?: true };
 	claims: { grantId: string; requestDigest: string; issuedAt: number; expiresAt: number };
-	send(body: RuntimeSubmitTurnTransportV4): Promise<unknown>;
+	send(body: RuntimeSubmitTurnTransportV4, trialExpiresAt: number): Promise<unknown>;
 };
 
 type TrialMaterial = ReturnType<typeof import("./preview-deploy-materials.ts").readInitialTrialMaterial>;
 export type InitialTrialJob = InitialSubmission["job"] & { modelOptionId: string; reasoningLevel: string };
 const unavailable = "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE";
+
+// Only a protected, freshly verified package can supply the comparison
+// digest. No parent process can select this value for the runner.
+async function trialReader(reviewed?: P3Scope) {
+	const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
+	if (!reviewed) return (directory: string) => readInitialTrialMaterial(directory);
+	return (directory: string) => readInitialTrialMaterial(directory, initialTrialReference(reviewed, directory));
+}
 
 // A named deployment has its own package. Read versions from the
 // existing protected projection, never from the Job or the provider's
@@ -90,6 +99,11 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 	selection: Pick<InitialTrialJob, "modelOptionId" | "reasoningLevel">, reviewed?: P3Scope) {
 	const { templateId, modelId, runtimeConfigVersion } = job;
 	const { modelOptionId, reasoningLevel } = selection;
+	// Apply has no measurement Job. Only the checked role declarations
+	// can establish its transport. Later consumers check the actual Job.
+	if (material.nativeOnly) assert(reviewed?.action === "apply"
+		? initialTrialReference(reviewed, directory)
+		: reviewed?.action === "model" && job.transport === undefined);
 	const matches = reviewed ? material.scope?.filter(item => item.issued?.templateId === templateId) : [material];
 	assert(matches?.length === 1);
 	const { issued, receiver } = matches[0]!;
@@ -114,7 +128,7 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 // the comparison in this writer only. No intent or admission exists yet.
 export async function initialTrialBatch(directory: string, jobs: ReadonlyMap<string, InitialTrialJob>, reviewed: P3Scope) {
 	try {
-		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
+		const readInitialTrialMaterial = await trialReader(reviewed);
 		const original = readInitialTrialMaterial(directory);
 		assert(original.scope?.length === jobs.size);
 		const issues = new Map([...jobs].map(([id, job]) => {
@@ -151,7 +165,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		const evidence = process.env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
 		assert(evidence?.endsWith("/.secrets/p3/evidence.json") &&
 			(window.named ? !reviewed : reviewed?.action === "model"));
-		const { readInitialTrialMaterial } = await import("./preview-deploy-materials.ts");
+		const readInitialTrialMaterial = await trialReader(reviewed);
 		const { validateRuntimePrivateRelayKeyFieldV1 } = await import("../../packages/contracts/src/runtime/index.ts");
 		const { schemaVersion, grant: _grant, input: _input, selection, ...frozen } = request;
 		const { principal, executionSource, channelId, agentId, keyBinding, executionId } = frozen;
@@ -185,7 +199,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 				window.check();
 				const now = Date.now();
 				assert(validFrom <= now && now < expiresAt && claims.issuedAt <= now && now < claims.expiresAt);
-				response = send({ businessRequest: request, privateKeyField });
+				response = send({ businessRequest: request, privateKeyField }, expiresAt);
 			});
 		} finally { open = false; }
 		assert(response);

@@ -385,9 +385,21 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 		const releaseFile = join(work, "release.json");
 		const filters = ["--filter", "@agent-infra/platform-core...", "--filter", "@agent-infra/agent-runtime...",
 			"--filter", "@agent-infra/model-catalog...", "--filter", "@agent-infra/image-registry..."];
+		const dependencies = ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters];
+		// Reuse only this Apply's store for the two frozen installations.
+		// Neither installation needs the writer's credentials or log.
+		let trialHome: string | undefined;
+		const installTrial = (cwd: string) => {
+			trialHome ??= mkdtempSync(join(work, "parser-"));
+			execFileSync("pnpm", [...dependencies, "--store-dir", join(trialHome, "store")], {
+				cwd, timeout: 15 * 60_000, stdio: "ignore",
+				env: { PATH: original.PATH, HOME: trialHome, TMPDIR: trialHome, CI: "true" },
+			});
+		};
 		const buildPreflight = (cwd: string, env: NodeJS.ProcessEnv) => {
 			const options = { env, cwd, timeout: 15 * 60_000 };
-			loggedChild(log, fd, "pnpm", ["install", "--frozen-lockfile", "--ignore-scripts", "--filter", ".", "--filter", "@agent-infra/platform-worker", ...filters], options);
+			if (!trialHome) loggedChild(log, fd, "pnpm", dependencies, options);
+			else if (cwd !== checkout) installTrial(cwd);
 			loggedChild(log, fd, "pnpm", [...filters, "run", "build"], options);
 		};
 		if (inputs.command === "cleanup-browser-source") {
@@ -620,6 +632,16 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					initial.check();
 					return response;
 				} : kube, initial);
+				if (reviewedInstall && initial && assertMaterialsCurrent && "initialRegistry" in assertMaterialsCurrent) {
+					const audit = logsReady;
+					logsReady = false;
+					const { verifyInitialTrialTransport } = await import("./preview-initial-evidence.ts");
+					// The startup tree has no TypeScript. Only the checked trial
+					// needs the dispatch parser before the first status request.
+					await verifyInitialTrialTransport(initial, join(laneRoot, ".secrets", "p3"), target, checkout,
+						() => installTrial(checkout));
+					logsReady = audit;
+				}
 				if (initial) assert(assertMaterialsCurrent && "initialRegistry" in assertMaterialsCurrent, "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
 				const admitted = recovery && admitPreviewRecovery(slot, original, kube);
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
