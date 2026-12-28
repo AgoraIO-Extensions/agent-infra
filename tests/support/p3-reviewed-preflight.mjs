@@ -27,8 +27,16 @@ const addition = new URL(
 
 // All three interpreters run the Git and HTTP checks against the same
 // isolated graph. Their simulated requests debit one shared allowance.
-export function reviewedTransport(root, role, fault, t, fakePath) {
-	const f = reviewedP3Fixture(options);
+export function reviewedTransport(
+	root,
+	role,
+	fault,
+	t,
+	fakePath,
+	input = options,
+	otherCommand = null,
+) {
+	const f = reviewedP3Fixture(input);
 	const history = historyFixture(root, f, {
 		role,
 		standalone: role === "writer" && !fakePath,
@@ -54,6 +62,11 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 		else object[name] = replacement;
 	};
 	let at = f.now;
+	if (t)
+		t.after(() => {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		});
 	replace(Date, "now", () => at);
 	replace(fs, "readFileSync", (path, ...args) =>
 		path?.href === addition.href
@@ -61,6 +74,10 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 			: read(path, ...args),
 	);
 	replace(child, "execFileSync", (bin, args, opts) => {
+		// Use one mock per method. Restoring two stacked mocks on the
+		// same tracker can put the first one back on the builtin.
+		if (otherCommand && bin !== "git" && bin !== "/usr/bin/curl")
+			return otherCommand(bin, args, opts);
 		if (opts?.cwd === history.checkout) return history.restore(bin, args, opts);
 		if (bin === "git") {
 			const result = history.run(args, opts);
@@ -146,12 +163,7 @@ export function reviewedTransport(root, role, fault, t, fakePath) {
 		};
 	}
 	syncBuiltinESMExports();
-	if (t)
-		t.after(() => {
-			t.mock.restoreAll();
-			syncBuiltinESMExports();
-		});
-	else {
+	if (!t) {
 		for (const name of ["GH_TOKEN", "GITHUB_TOKEN"])
 			assert(!Object.hasOwn(process.env, name));
 	}
@@ -295,22 +307,7 @@ async function sealedNetwork(t, root, app, fault, supply) {
 		process.env.HOME = home;
 		setNow(f.now);
 	}
-	const probe = evidence.probes[0];
-	probe.destination.controller.kind = "Deployment";
-	probe.runtime = { replicaSetUid: randomUUID() };
-	for (const role of ["target", "sourceWorker", "sourceOther"])
-		probe.runtime[role] = {
-			uid: role === "target" ? probe.destination.uid : randomUUID(),
-			nodeName: probe.destination.nodeName,
-			imageID: evidence.namespace.initialNetwork.probeImage,
-			identitySha256: "1".repeat(64),
-		};
-	for (const [i, key] of ["allow", "deny", "recovery", "nonWorker"].entries())
-		probe[key].at = new Date(f.now - 10000 + i * 1000).toISOString();
-	evidence.observedAt = new Date(f.now - 1000).toISOString();
-	evidence.expiresAt = new Date(
-		f.now + (fault === "complete" ? 3600000 : 1800000),
-	).toISOString();
+	setInitialProbe(evidence, f.now, fault === "complete" ? 3600000 : 1800000);
 	meta.labels["agent-infra.agora.io/preview-status"] = "ready";
 	meta.finalizers = [];
 	value.files[initialEvidenceFile] = b64(JSON.stringify(evidence));
@@ -326,6 +323,23 @@ async function sealedNetwork(t, root, app, fault, supply) {
 		kubectl,
 		expiresAt: Date.parse(evidence.expiresAt),
 	};
+}
+
+export function setInitialProbe(evidence, now, duration) {
+	const probe = evidence.probes[0];
+	probe.destination.controller.kind = "Deployment";
+	probe.runtime = { replicaSetUid: randomUUID() };
+	for (const role of ["target", "sourceWorker", "sourceOther"])
+		probe.runtime[role] = {
+			uid: role === "target" ? probe.destination.uid : randomUUID(),
+			nodeName: probe.destination.nodeName,
+			imageID: evidence.namespace.initialNetwork.probeImage,
+			identitySha256: "1".repeat(64),
+		};
+	for (const [i, key] of ["allow", "deny", "recovery", "nonWorker"].entries())
+		probe[key].at = new Date(now - 10000 + i * 1000).toISOString();
+	evidence.observedAt = new Date(now - 1000).toISOString();
+	evidence.expiresAt = new Date(now + duration).toISOString();
 }
 
 async function readApply(root, network) {

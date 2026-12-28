@@ -853,17 +853,20 @@ export function initialRegistryAnswer(
 	sourceUid,
 	previousVersion,
 	executorSha,
+	reviewId = packageSha256(Buffer.from("synthetic initial source")),
+	originalTrialDraft = null,
 ) {
-	const draft = ordinary(
-		structuredClone(input),
-		input.namespaceUid ?? cluster().state.namespaceUid,
-	);
+	const draft =
+		originalTrialDraft ??
+		ordinary(
+			structuredClone(input),
+			input.namespaceUid ?? cluster().state.namespaceUid,
+		);
 	const { installationId, namespaceUid, namespace } = draft;
 	const read = (name) =>
 		JSON.parse(Buffer.from(draft.files["environments/p3/" + name], "base64"));
 	const { version } = read("deploy-materials.json");
 	const clusterUid = read("lane.json").cluster.kubeSystemUid;
-	const reviewId = packageSha256(Buffer.from("synthetic initial source"));
 	const node = b64(
 		JSON.stringify({
 			auths: { "registry.example": { auth: b64("isolated-node") } },

@@ -62,7 +62,7 @@ export function trialSource(fault) {
 	let source;
 	let previous;
 	return {
-		prepare(value, now) {
+		prepare(value, now, installation) {
 			const issues = trialScope();
 			const {
 				reference,
@@ -91,6 +91,7 @@ export function trialSource(fault) {
 				payer: hash(payer),
 				keyVersion: hash(keyVersion),
 				keySha256,
+				...installation,
 				templates: issues.map(
 					({
 						templateId,
@@ -136,6 +137,7 @@ export function trialSource(fault) {
 				else settings.templates.pi.configurationRevision = "changed";
 				value.files[file] = encoded(settings);
 			}
+			return encoded(record);
 		},
 		publish(value, binding, executorSha) {
 			const { reviewId, previousVersion, configurationSha256, run, attempt } =

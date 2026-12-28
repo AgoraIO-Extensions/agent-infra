@@ -747,6 +747,8 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 	};
 }
 
+const checkoutBoundary = new Error("isolated before downloading the executor");
+
 // Intercept only at the filesystem and transport edges of the real executor.
 // No authority, origin, or test selector is passed to the reader.
 function protectedTree(t, f, local, lost, checkout) {
@@ -757,6 +759,7 @@ function protectedTree(t, f, local, lost, checkout) {
 	const requireFrom = Module.createRequire;
 	f.supplies = [];
 	f.loads = 0;
+	f.executorRequests = [];
 	t.mock.method(Module, "createRequire", (url) => {
 		if (url !== scope.href) return requireFrom(url);
 		return (name) => {
@@ -782,6 +785,10 @@ function protectedTree(t, f, local, lost, checkout) {
 	});
 	const execute = child.execFileSync;
 	t.mock.method(child, "execFileSync", (bin, args, options) => {
+		if (local && bin === "gh") {
+			f.executorRequests.push(args);
+			throw checkoutBoundary;
+		}
 		if (checkout && bin === "git" && args.includes("--no-replace-objects"))
 			return checkout(args, options);
 		if (checkout && bin === "tar" && args[0] === "-xf")
@@ -1066,6 +1073,8 @@ function captureSwitches(t, local) {
 			snapshots.length < 2
 		) {
 			const copy = join(root, "switch-" + snapshots.length);
+			// cpSync can create the destination with the process umask.
+			fs.mkdirSync(copy, { mode: 0o700 });
 			fs.cpSync(dir, copy, { recursive: true });
 			// measureInitialPackage has installed only the synthetic probe environment.
 			const environment = Object.fromEntries(
@@ -1110,6 +1119,7 @@ async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
 		process.env = environment;
 		for (const outcome of ["short-budget", "at-deadline", "response-lost"]) {
 			const dir = copy + "-" + outcome;
+			fs.mkdirSync(dir, { mode: 0o700 });
 			fs.cpSync(copy, dir, { recursive: true });
 			world.objects.set(key, structuredClone(policy));
 			const sent = world.state.deletes.length;
@@ -1202,9 +1212,10 @@ test("missing review stops precheck, publish and Apply before any protected read
 	assert.equal(fs.existsSync(local.kubeRequests), false);
 });
 
-// Stop the real Apply at its first access review. Nothing beyond this boundary
-// (not even the source checkout) is available to this isolated case.
-async function checkApplyAdmission(env, meta) {
+// The writer now needs the executor and trial projection before its first
+// access review. Stop at the exact dispatch metadata request, offline.
+async function checkApplyAdmission(env, meta, executorRequests) {
+	assert.deepEqual(executorRequests, []);
 	for (const condition of [
 		"wrong UID",
 		"changed preparation",
@@ -1239,11 +1250,23 @@ async function checkApplyAdmission(env, meta) {
 		await assert.rejects(
 			deployPreview(env, { kube }),
 			same
-				? /PREVIEW_LOG_STORAGE_UNAVAILABLE/
+				? (error) => error === checkoutBoundary
 				: /PREVIEW_NAMESPACE_PREPARE_INVALID/,
 			condition,
 		);
-		assert.deepEqual(writes, same ? ["auth"] : [], condition);
+		assert.deepEqual(writes, [], condition);
+		assert.deepEqual(
+			executorRequests,
+			same
+				? [
+						[
+							"api",
+							`repos/AgoraIO-Extensions/agent-infra/git/commits/${env.GITHUB_SHA}`,
+						],
+					]
+				: [],
+			condition,
+		);
 	}
 }
 
@@ -1401,7 +1424,7 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		() => check(reviewedP3Window(currentP3Scope(f.executorSha, "publish"))),
 		/PREVIEW_INITIAL_NETWORK_INVALID/,
 	);
-	await checkApplyAdmission(env, network.meta);
+	await checkApplyAdmission(env, network.meta, f.executorRequests);
 	// A new current check cannot consume the existing protected target under
 	// a different original, even with the same deadline and configuration.
 	const gate = [...f.responses].find(([key]) => key.includes("check-runs"))[1]

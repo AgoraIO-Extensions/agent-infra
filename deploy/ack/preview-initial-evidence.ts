@@ -83,19 +83,35 @@ export type InitialWindow = { deadline: number; check: () => void; reviewId?: st
 
 // Only the startup writer and its bootstrap share this module instance.
 // Helm and measurement must read their own scope, never import this grant.
-const applyPackages = new WeakMap<InitialWindow, P3Scope>();
+const applyPackages = new WeakMap<InitialWindow, {
+	scope: P3Scope;
+	settings: string;
+	validationContext: { clusterUid: string; namespaceUid: string; installationId: string };
+}>();
+
+function reviewedApply(window: InitialWindow, executorSha: string) {
+	const original = applyPackages.get(window);
+	assert(original && original.scope.executorSha === executorSha && original.scope.reviewId === window.reviewId, initialInvalid);
+	window.check();
+	return original;
+}
 
 // A download locator only. Every consumer must authenticate the addition in
 // its own module root before opening a window.
 export function initialReviewedHead(window: InitialWindow, executorSha: string) {
-	const scope = applyPackages.get(window);
-	assert(scope && scope.executorSha === executorSha && scope.reviewId === window.reviewId, initialInvalid);
-	window.check();
-	return scope.reviewedHead;
+	return reviewedApply(window, executorSha).scope.reviewedHead;
+}
+
+// Compare against the selections bound to this Apply, before there are
+// any Jobs, status reads or Turn identities. Never reopen the package.
+export async function initialTrialBeforeBootstrap(window: InitialWindow, executorSha: string, directory: string) {
+	const { checkInitialTrialSupply } = await import("./preview-initial-measurement.ts");
+	const { scope, settings, validationContext } = reviewedApply(window, executorSha);
+	return checkInitialTrialSupply(directory, scope, settings, validationContext);
 }
 
 export function checkInitialApply(window: InitialWindow, executorSha: string, clusterUid: string, namespaceUid: string, installationId: string) {
-	const scope = applyPackages.get(window);
+	const scope = applyPackages.get(window)?.scope;
 	if (scope) {
 		assert(scope.executorSha === executorSha && scope.reviewId === window.reviewId, initialInvalid);
 		checkP3Installation(scope, clusterUid, namespaceUid, installationId);
@@ -115,7 +131,10 @@ export function initialPackageWindow(value: PreviewConfigurationPackageV1, appli
 	const until = Date.parse(evidence.expiresAt);
 	const window = scope ? reviewedP3Window(scope, until) : initialWriteWindow(Math.min(p3Deadline, until));
 	if (scope && trial) applyTrials.set(window, { scope, sha256: trial, files: { ...value.files } });
-	if (scope?.action === "apply") applyPackages.set(window, scope);
+	if (scope?.action === "apply") applyPackages.set(window, {
+		scope, settings: value.files["environments/p3/template-preflight.json"]!,
+		validationContext: { clusterUid: evidence.cluster.kubeSystemNamespaceUid, namespaceUid: evidence.namespace.uid, installationId: value.installationId },
+	});
 	return { evidence, window };
 }
 

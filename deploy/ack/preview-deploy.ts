@@ -16,7 +16,7 @@ import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdop
 import { bootstrapPreviewInstallation, checkPreparedP3Namespace, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
-import { initialReviewedHead, type InitialWindow } from "./preview-initial-evidence.ts";
+import { initialReviewedHead, initialTrialBeforeBootstrap, type InitialWindow } from "./preview-initial-evidence.ts";
 import { supplyExecutorHistory } from "./preview-p3-history.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
@@ -356,7 +356,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 			logsReady = !recovery;
 		};
 		// Even auth can-i submits an access review. Defer it until the
-		// protected input, namespace and original preparation have matched.
+		// protected input, prepared namespace, projection and trial scope match.
 		if (!reviewedInstall) checkLogStorage();
 		appendFileSync(fd, inputs.command + " " + inputs.slot + "\n");
 		let sequence: P3Input | undefined;
@@ -542,7 +542,6 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				assert(initial && live.uid === installed.namespaceUid && isDeepStrictEqual(live, assertEvidenceCurrent()),
 					"PREVIEW_NAMESPACE_PREPARE_INVALID");
 				initial.check();
-				checkLogStorage();
 			}
 			const preparedSource = live?.annotations?.[annotation("prepared-source")];
 			assert(inputs.replace || !live?.annotations?.["agent-infra.agora.io/preview-replace-run"], "PREVIEW_REPLACE_TARGET_CHANGED");
@@ -643,6 +642,13 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					logsReady = audit;
 				}
 				if (initial) assert(assertMaterialsCurrent && "initialRegistry" in assertMaterialsCurrent, "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
+				let checkTrial: (() => void) | undefined;
+				if (reviewedInstall) {
+					assert(initial, p3SequenceError);
+					checkTrial = await initialTrialBeforeBootstrap(initial, dispatch, join(laneRoot, ".secrets", "p3"));
+					initial.check();
+					checkLogStorage();
+				}
 				const admitted = recovery && admitPreviewRecovery(slot, original, kube);
 				const liveUid = () => kube(["get", "namespace", namespace, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}"]) || undefined;
 				const browserSite = await readPreviewBrowserSite(slot, liveUid);
@@ -823,7 +829,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					? await prepareP3StatusAccess(slot, work, env, kube, p3Namespace, sequence.previousRun, sequence.initialWindow, () => {
 						assertMaterialsCurrent?.();
 						assertEvidenceCurrent();
-					}) : undefined;
+					}, checkTrial) : undefined;
 				const withdrawalUid = () => {
 					const uid = liveUid();
 					assert(!sequence || (uid && uid === p3Namespace?.uid), "PREVIEW_INSTALLATION_NAMESPACE_CHANGED");
@@ -951,7 +957,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					Object.assign(recovery, admitted, { outcome: "admitted" });
 					return admitted;
 				} : undefined;
-				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery, (claudePaseo || stdio) ? checkCandidate : undefined, preparedAccess);
+				const uid = await bootstrapPreviewInstallation(slot, work, env, kube, recheckRecovery, (claudePaseo || stdio) ? checkCandidate : checkTrial, preparedAccess);
 				logsReady = true;
 				assert(fixtureUid === undefined || fixtureUid === uid, "PREVIEW_BROWSER_SITE_INVALID");
 				assertEvidenceCurrent();

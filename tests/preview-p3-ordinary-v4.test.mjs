@@ -9,6 +9,7 @@ import { unpack } from "../deploy/ack/preflight-results.ts";
 import { projectPreviewDeployMaterials } from "../deploy/ack/preview-deploy-materials.ts";
 import {
 	initialPreflightWindow,
+	initialTrialBeforeBootstrap,
 	verifyInitialTrialTransport,
 } from "../deploy/ack/preview-initial-evidence.ts";
 import { initialTrialBatch } from "../deploy/ack/preview-initial-measurement.ts";
@@ -336,8 +337,23 @@ async function run(
 				},
 			);
 		};
-		if (fault === "native") await compare();
-		else
+		if (fault === "native") {
+			const denied = { message: "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE" };
+			const early = (root) =>
+				initialTrialBeforeBootstrap(state.window, env.GITHUB_SHA, root);
+			await assert.rejects(early(directory), denied);
+			await compare();
+			await assert.rejects(early(join(directory, "other")), denied);
+			const check = await early(directory);
+			check();
+			const clock = Date.now;
+			try {
+				Date.now = () => state.now + 30_000;
+				assert.throws(check, denied);
+			} finally {
+				Date.now = clock;
+			}
+		} else
 			await assert.rejects(compare(), {
 				message: [
 					"api-sdk",

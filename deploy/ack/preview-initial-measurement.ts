@@ -94,7 +94,7 @@ function namedVersions(materials: string, context: InitialSubmission["job"]["val
 	return { configurationVersion: configuration.version, materialVersion: material.version };
 }
 
-// The verified Job identifies the entry, never the issuer or the payer.
+// The sealed selection or verified Job identifies the entry, never the issuer or payer.
 // Count matches before checking any other field, including receiver availability.
 function trialBinding(material: TrialMaterial, directory: string, job: InitialSubmission["job"],
 	selection: Pick<InitialTrialJob, "modelOptionId" | "reasoningLevel">, reviewed?: P3Scope) {
@@ -107,7 +107,8 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 		: reviewed?.action === "model" && job.transport === undefined);
 	const matches = reviewed ? material.scope?.filter(item => item.issued?.templateId === templateId) : [material];
 	assert(matches?.length === 1);
-	const { issued, receiver } = matches[0]!;
+	const binding = matches[0]!;
+	const { issued } = binding;
 	assert(issued && typeof issued.subject === "string" && issued.subject.trim() &&
 		typeof issued.payer === "string" && issued.payer.trim() &&
 		typeof issued.keyVersion === "string" && issued.keyVersion.trim());
@@ -122,7 +123,53 @@ function trialBinding(material: TrialMaterial, directory: string, job: InitialSu
 			templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel,
 			purpose: "isolated-template-validation", subject, payer, keyVersion, keySha256, validFrom, expiresAt,
 		}));
-	return { issued: { ...issued }, receiver };
+	return { issued: { ...issued }, binding };
+}
+
+// Match every original exactly once, independent of supply order. The
+// caller decides which templates still need a current validity check.
+function checkTrialScope(material: TrialMaterial, issues: ReadonlyMap<string, NonNullable<TrialMaterial["issued"]>>) {
+	const unmatched = new Map(issues);
+	assert(material.scope);
+	for (const { issued } of material.scope) {
+		assert(issued && isDeepStrictEqual(unmatched.get(issued.templateId), issued));
+		unmatched.delete(issued.templateId);
+	}
+	assert(unmatched.size === 0);
+}
+
+// Apply only knows the original four issuances. Hold on to this one
+// response for local rechecks. Neither readKey nor a Turn receiver is
+// part of this decision. Measurement still obtains its own current scope.
+export async function checkInitialTrialSupply(directory: string, reviewed: P3Scope, settings: string,
+	validationContext: InitialTrialJob["validationContext"]) {
+	try {
+		const readInitialTrialMaterial = await trialReader(reviewed);
+		const material = readInitialTrialMaterial(directory);
+		const ids = ["codex", "claude", "opencode", "pi"];
+		assert(reviewed.action === "apply" && Array.isArray(material.scope) && material.scope.length === ids.length);
+		const selection = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(settings, "base64")));
+		assert(selection.schemaVersion === 1);
+		const originals = new Map(ids.map(templateId => {
+			const { modelId, modelOptionId, reasoningLevel, runtimeConfigVersion } = selection.templates[templateId];
+			assert([modelId, modelOptionId, reasoningLevel, runtimeConfigVersion].every(field => typeof field === "string" && field));
+			const job = { templateId, modelId, modelOptionId, reasoningLevel, runtimeConfigVersion, validationContext };
+			return [templateId, trialBinding(material, directory, job, job, reviewed).issued] as const;
+		}));
+		// One immutable projection cannot satisfy two different credential
+		// digests. Agreement here still leaves the actual Key check to launch.
+		assert(new Set([...originals.values()].map(issue => issue.keySha256)).size === 1);
+		const check = () => {
+			try {
+				checkTrialScope(material, originals);
+				const now = Date.now();
+				for (const { validFrom, expiresAt } of originals.values())
+					assert(validFrom <= now && now < expiresAt);
+			} catch { throw new Error(unavailable); }
+		};
+		check();
+		return check;
+	} catch { throw new Error(unavailable); }
 }
 
 // Check all known entries before preparation opens any credential. Keep
@@ -139,15 +186,8 @@ export async function initialTrialBatch(directory: string, jobs: ReadonlyMap<str
 		return (job: InitialTrialJob, current: { readonly keySha256: string } | void) => {
 			try {
 				const material = readInitialTrialMaterial(directory);
-				// Match each original once in any order. Recheck the clock only
-				// for this launch: a completed template may have expired since.
-				const unmatched = new Map(issues);
-				assert(material.scope);
-				for (const { issued } of material.scope) {
-					assert(issued && isDeepStrictEqual(unmatched.get(issued.templateId), issued));
-					unmatched.delete(issued.templateId);
-				}
-				assert(unmatched.size === 0);
+				// A completed template may have expired since the batch check.
+				checkTrialScope(material, issues);
 				const { issued } = trialBinding(material, directory, job, job, reviewed);
 				assert(current && current.keySha256 === issued.keySha256);
 			} catch { throw new Error(unavailable); }
@@ -209,7 +249,7 @@ export async function submitInitialTurn(measurement: InitialMeasurement, grantFi
 		window.check();
 		const directory = dirname(evidence);
 		const material = readInitialTrialMaterial(directory);
-		const { issued, receiver: original } = trialBinding(material, directory, job, selection, reviewed);
+		const { issued, binding: { receiver: original } } = trialBinding(material, directory, job, selection, reviewed);
 		const { validFrom, expiresAt, keySha256 } = issued;
 		const { grantId, requestDigest } = claims;
 		assert(current !== "closed" && (!current || current.intentSha256 === intentSha256));
