@@ -19,6 +19,7 @@ import { readPlatformAgentAdmissionV1 } from "../deploy/ack/networkpolicy-enforc
 import {
 	pack,
 	paseoStdioBindingFile,
+	unpack,
 } from "../deploy/ack/preflight-results.ts";
 import {
 	readClaudePaseoWithdrawalHosts,
@@ -27,6 +28,10 @@ import {
 import { previewStepErrorCodes } from "../deploy/ack/preview-deploy.ts";
 import { applyPreviewHelm } from "../deploy/ack/preview-helm-write.ts";
 import { runPreviewNetworkPolicy } from "../deploy/ack/preview-networkpolicy.ts";
+import {
+	p3Application,
+	p3Deadline,
+} from "../deploy/ack/preview-p3-sequence.ts";
 import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts";
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
@@ -44,6 +49,7 @@ import {
 	workerConfigurationSource,
 	writeNetworkPolicyEvidence,
 } from "./support/networkpolicy-evidence.mjs";
+import { installedArchive } from "./support/p3-ordinary-deploy.mjs";
 
 function fixture(
 	t,
@@ -51,12 +57,12 @@ function fixture(
 	failure = "",
 	site = undefined,
 	priorFixture = undefined,
+	sourceSha = "f".repeat(40),
 ) {
 	const work = mkdtempSync(join(tmpdir(), "preview-helm-write-"));
 	t.after(() => rmSync(work, { recursive: true, force: true }));
 	const namespace = "agent-infra-preview-" + id;
 	const slot = { laneRoot: work, id, kubeconfig: join(work, "kubeconfig") };
-	const sourceSha = "f".repeat(40);
 	const uid =
 		priorFixture === "paseo-stdio"
 			? "12345678-abcd-1234-abcd-123456abcdef"
@@ -77,7 +83,7 @@ function fixture(
 		images: { pullSecret: "slot-pull" },
 	});
 	const repository = "AgoraIO-Extensions/agent-infra";
-	const branch = "topic/helm-fence";
+	const branch = sourceSha === p3Application ? "main" : "topic/helm-fence";
 	const run = { runId: "42", attempt: "1" };
 	const provenance = {
 		...(id === "p1" ? {} : { slot: id }),
@@ -589,7 +595,7 @@ PODS
 	);
 });
 
-for (const [stdio, resume, drift] of [
+for (const [stdio, resume, drift, sourceSha] of [
 	[false, false],
 	[false, "before write"],
 	[false, "after atomic rollback"],
@@ -598,8 +604,10 @@ for (const [stdio, resume, drift] of [
 	[true, "before write", "unverified original"],
 	[true, "after installed"],
 	[true, "after installed", "wrong installed source"],
+	[true, "before write", undefined, p3Application],
+	[true, "after installed", undefined, p3Application],
 ]) {
-	test(`${stdio ? "Stdio" : "Claude"} withdrawal ${resume ? `resumes ${resume}` : "first upgrades with the production wrapper"}${drift ? ` rejects ${drift}` : ""}`, async (t) => {
+	test(`${stdio ? "Stdio" : "Claude"} withdrawal ${resume ? `resumes ${resume}` : "first upgrades with the production wrapper"}${drift ? ` rejects ${drift}` : ""}${sourceSha ? " on fixed p3" : ""}`, async (t) => {
 		const slot = stdio ? "p3" : "p2";
 		const f = fixture(
 			t,
@@ -607,8 +615,9 @@ for (const [stdio, resume, drift] of [
 			"",
 			undefined,
 			stdio ? "paseo-stdio" : "omitted",
+			sourceSha,
 		);
-		const source = { branch: "topic/helm-fence", sourceSha: f.sourceSha };
+		const source = { branch: f.release.source.branch, sourceSha: f.sourceSha };
 		const priorRevision = resume === "after atomic rollback" ? 4 : 2;
 		const nextRevision = priorRevision + 1;
 		const origin = {
@@ -2110,8 +2119,51 @@ test("#5475 the model preflight progress line names the Session compute when it 
 	}
 });
 
+// Use the installed four, including their separate validation times. The new
+// Pi measurement below has a later clock and cannot reset any of them.
+function installedFour(f, context, now, short) {
+	const file = join(
+		f.slot.laneRoot,
+		".secrets/p3/config/worker/session-capacity.json",
+	);
+	const resources = { cpu: "1", memory: "2Gi" };
+	const policy = JSON.stringify({
+		resourceProfileRef: "small",
+		resources: { requests: resources, limits: resources },
+		storageSize: "20Gi",
+		storageClassName: "fixture",
+	});
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(file, policy, { mode: 0o600 });
+	const [prior] = unpack(installedArchive(f, context, {}, now - 54 * 60_000));
+	if (short) {
+		const key = "api/template-validation-opencode.json";
+		const { candidate, adoption } = JSON.parse(
+			Buffer.from(prior.files[key], "base64"),
+		);
+		candidate.validUntil = now + 330_000;
+		const bytes = Buffer.from(JSON.stringify(candidate));
+		prior.files["evidence/template-validation/opencode/candidate.json"] =
+			bytes.toString("base64");
+		prior.files[key] = Buffer.from(
+			JSON.stringify(
+				adoptTemplateValidationV2({
+					candidate,
+					context,
+					adoptedAt: adoption.adoptedAt,
+					preflightFileSha256: adoption.provenance.preflightFileSha256,
+					candidateFileSha256: createHash("sha256").update(bytes).digest("hex"),
+				}),
+			),
+		).toString("base64");
+	}
+	return { prior, capacity: Buffer.from(policy).toString("base64") };
+}
+
 test("the preview writer records only a completed stdio Helm installation and role readback", async (t) => {
-	for (const [resume, failure] of [
+	const expired = "VALIDATION_EXPIRED_OR_CLOCK_INVALID";
+	const mismatch = "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH";
+	for (const [resume, failure, fixed] of [
 		[false],
 		[false, "Helm outcome unknown"],
 		[false, "role readback mismatch"],
@@ -2122,10 +2174,33 @@ test("the preview writer records only a completed stdio Helm installation and ro
 		[true, "api drift"],
 		[true, "worker drift"],
 		[true, "assembly drift"],
+		[false, undefined, "one ms left"],
+		[false, expired, "render reaches deadline"],
+		[false, expired, "oldest original"],
+		[false, expired, "shorter validUntil"],
+		[false, expired, "candidate expires"],
+		[false, expired, "remeasured"],
+		[false, mismatch, "different prior"],
+		[false, mismatch, "archive replaced"],
+		[false, mismatch, "API replaced"],
+		[false, mismatch, "Worker replaced"],
+		[false, "Helm outcome unknown", "lost reply"],
+		[true, undefined, "already installed"],
 	]) {
-		const name = `${resume ? "resume" : "first write"} ${failure ?? "completed"}`;
+		const name = fixed
+			? "fixed p3 " + fixed
+			: `${resume ? "resume" : "first write"} ${failure ?? "completed"}`;
 		await t.test(name, async (t) => {
-			const f = fixture(t, "p3", "", undefined, "paseo-stdio");
+			let now = p3Deadline - 600_000;
+			if (fixed) t.mock.method(Date, "now", () => now);
+			const f = fixture(
+				t,
+				"p3",
+				"",
+				undefined,
+				"paseo-stdio",
+				fixed ? p3Application : undefined,
+			);
 			const namespace = "agent-infra-preview-p3";
 			const uid = "12345678-abcd-1234-abcd-123456abcdef";
 			const scope = {
@@ -2134,7 +2209,8 @@ test("the preview writer records only a completed stdio Helm installation and ro
 				source: f.sourceSha,
 				releaseRun: 32,
 				attempt: 1,
-				validUntil: Date.now() + 120_000,
+				validUntil:
+					Date.now() + (fixed === "candidate expires" ? 15_000 : 120_000),
 				userIds: ["approved-user"],
 			};
 			const imageDigest = "sha256:" + "d".repeat(64);
@@ -2240,10 +2316,24 @@ test("the preview writer records only a completed stdio Helm installation and ro
 				"evidence/paseo-stdio/candidate.json": encode(candidate),
 				"evidence/paseo-stdio/preflight.json": encode(preflight),
 			});
+			const initialArchive =
+				fixed && installedFour(f, context, now, fixed === "shorter validUntil");
+			if (initialArchive) Object.assign(files, initialArchive.prior.files);
 			const archive = pack(
-				{ source: f.sourceSha, capacity: "c".repeat(64), files },
+				{
+					source: f.sourceSha,
+					capacity: initialArchive?.prior.capacity ?? "c".repeat(64),
+					files,
+				},
 				[],
 			);
+			if (fixed === "different prior") {
+				const key = "evidence/template-validation/codex/preflight.json";
+				initialArchive.prior.files[key] = Buffer.concat([
+					Buffer.from(files[key], "base64"),
+					Buffer.from("\n"),
+				]).toString("base64");
+			}
 			const origin = {
 				slot: "p3",
 				branch: f.release.source.branch,
@@ -2258,6 +2348,14 @@ test("the preview writer records only a completed stdio Helm installation and ro
 					"base64",
 				),
 			};
+			const configuration = { api: { ...config }, worker: { ...config } };
+			if (initialArchive) {
+				configuration.worker["session-capacity.json"] = initialArchive.capacity;
+				for (const [key, value] of Object.entries(initialArchive.prior.files)) {
+					const [role, name] = key.split("/");
+					if (configuration[role]) configuration[role][name] = value;
+				}
+			}
 			const roles = ["api", "worker"].flatMap((role) => {
 				const name = role + "-configuration";
 				return [
@@ -2266,7 +2364,7 @@ test("the preview writer records only a completed stdio Helm installation and ro
 						kind: "Secret",
 						metadata: { name },
 						immutable: true,
-						data: config,
+						data: configuration[role],
 					},
 					{
 						apiVersion: "apps/v1",
@@ -2312,13 +2410,17 @@ test("the preview writer records only a completed stdio Helm installation and ro
 			const values = {
 				previewSlot: origin,
 				deploymentRelease: f.release,
-				configuration: { api: config, worker: config },
+				configuration,
 			};
 			const assembly = join(f.slot.laneRoot, "values.json");
 			const assemblyValues = structuredClone({
-				configuration: { api: config, worker: config },
+				configuration,
+				...(fixed && {
+					deploymentRelease: f.release,
+					postgres: { bootstrapInstallationId: uid },
+				}),
 			});
-			writeFileSync(assembly, JSON.stringify(assemblyValues));
+			writeFileSync(assembly, JSON.stringify(assemblyValues), { mode: 0o600 });
 			for (const role of Object.values(assemblyValues.configuration))
 				delete role["claude-paseo-adoption-token"];
 			const plan = {
@@ -2346,16 +2448,50 @@ test("the preview writer records only a completed stdio Helm installation and ro
 				},
 			};
 			let revision = resume ? 3 : 2;
+			const remeasure = fixed === "remeasured";
+			const measuredFile = join(f.slot.laneRoot, "paseo-archive");
+			let submissions = 0;
+			let measurements = 0;
+			let armed = false;
+			let atHandoff = false;
+			if (fixed && resume) now = validatedAt + 60_000;
 			let recorded;
 			const selection = { scope, target };
 			const outcome = f.run(
 				{
 					readPreviewClaudePaseoCandidate: async () => undefined,
 					readPreviewPaseoStdioSelection: async () => selection,
-					verifyPreviewPaseoStdioTarget: () => 4,
+					verifyPreviewPaseoStdioTarget() {
+						// Cross the limit on the last target check after the writer
+						// has fenced the plan, before the synchronous upgrade.
+						if (fixed && armed && !atHandoff) {
+							atHandoff = true;
+							if (fixed === "one ms left") now += 59_999;
+							if (fixed === "oldest original" || remeasure) now += 60_000;
+							if (fixed === "shorter validUntil") now += 30_000;
+							if (fixed === "candidate expires") now = scope.validUntil;
+							if (fixed === "archive replaced")
+								writeFileSync(measuredFile, archive + "\n");
+							if (fixed === "API replaced" || fixed === "Worker replaced") {
+								const projected = JSON.parse(readFileSync(assembly, "utf8"));
+								if (fixed === "API replaced")
+									projected.configuration.api[
+										"template-validation-claude.json"
+									] = encode({});
+								else
+									projected.configuration.worker[
+										"execution-capacity-profiles.json"
+									] = encode({});
+								writeFileSync(assembly, JSON.stringify(projected));
+							}
+						}
+						return 4;
+					},
 					verifyPreviewCandidateRecordProtection: () => {},
 					renderPreviewChart: ({ options, release }) => {
 						assert.deepEqual(release, f.release);
+						if (!options.pending && fixed === "render reaches deadline")
+							now = validatedAt + 60_000;
 						if (resume) {
 							assert.deepEqual(
 								options.paseoStdioWriter,
@@ -2380,16 +2516,16 @@ test("the preview writer records only a completed stdio Helm installation and ro
 					verifyRenderedPreviewRegistry: () => {},
 					verifyPreviewPullImages: () => {},
 					previewClusterInventory: () => ({ objects: [] }),
-					measurePreviewTemplatePreflight: ({ work, paseoStdioWriter }) => {
+					measurePreviewTemplatePreflight: ({ paseoStdioWriter }) => {
 						assert.equal(
 							resume,
 							false,
 							"an installed candidate is already measured",
 						);
 						assert.deepEqual(paseoStdioWriter, { runId: "42", attempt: "1" });
-						const file = join(work, "paseo-archive");
-						writeFileSync(file, archive);
-						return file;
+						measurements++;
+						writeFileSync(measuredFile, archive, { mode: 0o600 });
+						return measuredFile;
 					},
 					deployedPreviewRevision: () => revision,
 					verifyLivePreviewPaseoStdio: (_slot, _source, _uid, encoded) => {
@@ -2416,6 +2552,11 @@ test("the preview writer records only a completed stdio Helm installation and ro
 						receipt,
 					) => {
 						if (phase === "values") return { previewSlot: origin };
+						if (
+							phase === "helm-start" ||
+							(phase === "adoption-resume" && remeasure)
+						)
+							armed = true;
 						if (phase === "helm-start")
 							assert.equal(
 								JSON.parse(env.AGENT_INFRA_PREVIEW_CANDIDATE_PLAN).installation
@@ -2433,7 +2574,7 @@ test("the preview writer records only a completed stdio Helm installation and ro
 					assertCandidateMaterialsCurrent() {},
 					kube(args, input) {
 						if (
-							resume &&
+							(resume || remeasure) &&
 							args.slice(0, 3).join(" ") === "get secret preview-slot-status"
 						) {
 							return JSON.stringify({
@@ -2456,7 +2597,12 @@ test("the preview writer records only a completed stdio Helm installation and ro
 						if (args[0] === "list") return "agent-infra";
 						if (args.includes("values")) {
 							if (revision === 2)
-								return JSON.stringify({ deploymentRelease: f.release });
+								return JSON.stringify({
+									deploymentRelease: f.release,
+									...(fixed && {
+										deploymentPreflightResults: pack(initialArchive.prior, []),
+									}),
+								});
 							const installed = structuredClone({
 								...values,
 								deploymentPreflightResults: archive,
@@ -2486,6 +2632,8 @@ test("the preview writer records only a completed stdio Helm installation and ro
 								false,
 								"an installed candidate is only verified",
 							);
+							submissions++;
+							if (fixed === "one ms left") now++;
 							revision++;
 							if (failure === "Helm outcome unknown") throw new Error(failure);
 						}
@@ -2493,6 +2641,20 @@ test("the preview writer records only a completed stdio Helm installation and ro
 					},
 				},
 			);
+			if (fixed)
+				t.after(() => {
+					assert.equal(
+						submissions,
+						Number(fixed === "one ms left" || fixed === "lost reply"),
+					);
+					assert.equal(measurements, resume ? 0 : 1);
+					assert.equal(
+						atHandoff,
+						!resume &&
+							fixed !== "different prior" &&
+							fixed !== "render reaches deadline",
+					);
+				});
 			if (failure) {
 				await assert.rejects(
 					outcome,
