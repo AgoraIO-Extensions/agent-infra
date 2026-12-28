@@ -200,8 +200,14 @@ function initialChart(work: string, executorSha: string) {
 	return join(work, "deploy/ack/chart");
 }
 
+// Before reading the draft we know only the shortest successful suffix,
+// not the placement or the number of already confirmed node transitions.
+const minimumFollowing = {
+	render: 8, probe: 2, "retire-deny": 5, "retire-recovery": 3, assemble: 1, seal: 0,
+};
+
 export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart = initialChart,
-	action: "probe" | "retire-deny" | "retire-recovery" | "seal" = "probe") {
+	command: keyof typeof minimumFollowing = "probe") {
 	const work = mkdtempSync(join(realpathSync(tmpdir()), "p3-app-"));
 	try {
 		const path = env.ACK_P3_INITIAL_PACKAGE!;
@@ -212,7 +218,9 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 			!env.GITHUB_ACTIONS && /^[A-Za-z0-9-]{1,64}$/u.test(env.ACK_CLUSTER_ID ?? "") &&
 			/^[a-z0-9][a-z0-9./_:-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/u.test(probeImage), initialInvalid);
 		const chart = readChart(work, executorSha);
+		const action = command === "render" ? "probe" : command === "assemble" ? "seal" : command;
 		const reviewed = initialScope(executorSha, action);
+		if (reviewed) checkProbeBudget(reviewed, minimumFollowing[command]);
 		const window = reviewed ? reviewedP3Window(reviewed) : initialWriteWindow(p3Deadline);
 		protectedPackagePath(path);
 		window.check();

@@ -8,7 +8,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { parse } from "yaml";
-import { main as probe } from "../deploy/ack/networkpolicy-probe.mjs";
+import {
+	NetworkPolicyProbeError,
+	main as probe,
+} from "../deploy/ack/networkpolicy-probe.mjs";
 import {
 	decodePreviewConfigurationPackage,
 	encodePreviewConfigurationPackage,
@@ -31,11 +34,21 @@ import {
 	p3NamespaceUidSha256,
 	readP3PairOrigin,
 	readP3PostInstallOrigin,
+	readPublisherP3Scope,
 	readReviewedP3Scope,
 	reviewedP3Window,
 } from "../deploy/ack/preview-p3-scope.ts";
 import { p3Deadline } from "../deploy/ack/preview-p3-sequence.ts";
-import { measureInitialPackage } from "./support/p3-initial-network.mjs";
+import {
+	cluster,
+	virtualNode,
+} from "./support/networkpolicy-probe-cluster.mjs";
+import {
+	liveCluster,
+	measureInitialPackage,
+	ordinary,
+} from "./support/p3-initial-network.mjs";
+import { initialImage, initialStatus } from "./support/p3-initial-probe.mjs";
 import { p3Release } from "./support/p3-preview-release.mjs";
 import {
 	postInstallOriginFixture,
@@ -784,7 +797,54 @@ function protectedTree(t, f, local, lost, checkout) {
 			: read(path, ...args);
 	});
 	const execute = child.execFileSync;
+	f.identities = 0;
+	f.guards = 0;
 	t.mock.method(child, "execFileSync", (bin, args, options) => {
+		if (
+			bin === process.execPath &&
+			args[0] ===
+				join(import.meta.dirname, "../scripts/dev-agents/p3-release.mjs")
+		) {
+			const [, mode, action, sha] = args;
+			assert.equal(sha, f.executorSha);
+			assert.deepEqual(Object.keys(options.env).sort(), [
+				"CODEX_THREAD_ID",
+				"HOME",
+				"ORCA_AGENT_SESSION_ID",
+				"ORCA_STRUCTURED_SESSION",
+				"ORCA_TERMINAL_HANDLE",
+			]);
+			const stamp = "8".repeat(64);
+			if (mode === "probe-current") {
+				f.guards++;
+				return JSON.stringify(f.guard?.() ?? stamp);
+			}
+			assert.equal(mode, "probe-review");
+			// Replace only the private process boundary. The publisher test
+			// drives the account and original-intent comparison independently.
+			const reader = {
+				identity() {
+					f.identities++;
+					return { limit: 5000, left: f.left?.("user") ?? 4999 };
+				},
+				get(route) {
+					const value = f.get(route);
+					return { value, limit: 5000, left: f.left?.(route) ?? 4998 };
+				},
+			};
+			const checked = readPublisherP3Scope(
+				reader,
+				sha,
+				action,
+				{
+					start: f.record.start,
+					expiresAt: null,
+					bindingSha256: f.record.bindingSha256,
+				},
+				performance.now() + options.timeout,
+			);
+			return JSON.stringify({ ...checked, stamp });
+		}
 		if (local && bin === "gh") {
 			f.executorRequests.push(args);
 			throw checkoutBoundary;
@@ -917,9 +977,31 @@ function assertArchiveRound(f, start, supplies) {
 	);
 }
 
+// These direct calls model the local publisher, even on an Actions host.
+function localProbeTree(t, f, mode) {
+	const inherited = process.env;
+	t.after(() => {
+		process.env = inherited;
+	});
+	process.env = { PATH: inherited.PATH };
+	protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+}
+
 test("probe commands reconstruct both additions and the reviewed diff without reusing a live check", (t) => {
 	const f = reviewedP3Fixture();
-	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
+	f.left = () => 59;
+	localProbeTree(t, f);
+	for (const key of [
+		"GITHUB_ACTIONS",
+		"GITHUB_WORKFLOW_REF",
+		"KUBERNETES_SERVICE_HOST",
+	]) {
+		process.env[key] = "fixture";
+		assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
+		delete process.env[key];
+	}
+	assert.equal(f.identities, 0);
+	assert.deepEqual(f.reads, []);
 	const reads = probeRoutes(f);
 	for (const action of ["probe", "retire-deny", "retire-recovery", "seal"]) {
 		const original = readReviewedP3Scope(f.get, f.executorSha, action, f.now);
@@ -977,13 +1059,14 @@ test("probe render uses isolated Git even for the original chart and refuses a s
 	};
 	protectedTree(t, f, undefined, undefined, probeCheckout(t, f));
 	const kube = t.mock.fn();
-	for (const [header, reads, drafts] of [
-		["200 core 60 1", 1, 0],
-		["200 core 60 ", 1, 0],
-		["304 core 60 58", 1, 0],
-		["200 core 60 57", 3, 1],
+	for (const [remaining, reads, drafts] of [
+		[1, 1, 0],
+		[Number.NaN, 1, 0],
+		[5000, 1, 0],
+		[33, 3, 0], // 31 left at main, below the one-node suffix.
+		[57, 3, 1],
 	]) {
-		f.quota = () => header;
+		f.left = (route) => (route === "user" ? 60 : remaining);
 		const start = f.reads.length;
 		await assert.rejects(
 			probe(["render", "--dir", dir, "--run-id", "init123"], { kubectl: kube }),
@@ -996,9 +1079,340 @@ test("probe render uses isolated Git even for the original chart and refuses a s
 	}
 });
 
+// A single decreasing allowance, including the installer's earlier scope
+// read only. Never supply a node item or a successful intake to the probe.
+function countedProbe(t, count, available) {
+	const { f, local, previous } = publisherBatch(t);
+	const root = fs.realpathSync(local.dir);
+	const dir = join(root, "probe");
+	const inbox = join(root, ".local/state/agent-infra/private/inbox");
+	for (const path of [dir, inbox])
+		fs.mkdirSync(path, { mode: 0o700, recursive: true });
+	const world = cluster();
+	if (count === 1) world.nodes.splice(1, 1);
+	for (let index = 3; index <= count; index++)
+		world.nodes.push(virtualNode("virtual-kubelet-extra-" + index, index));
+	const value = ordinary(
+		{ ...previous, version: f.record.configurationVersion },
+		f.namespaceUid,
+	);
+	const { kubectl } = liveCluster(value, world, "51381248649/1");
+	const draft = join(inbox, "draft.json");
+	fs.writeFileSync(draft, JSON.stringify(value), { mode: 0o600 });
+	const original = process.env;
+	const home = original.HOME;
+	process.env.HOME = root;
+	process.env = {
+		PATH: original.PATH,
+		HOME: root,
+		ACK_P3_INITIAL_PACKAGE: draft,
+		ACK_P3_DRAFT_SHA256: packageSha256(fs.readFileSync(draft)),
+		ACK_P3_EXECUTOR_SHA: f.executorSha,
+		ACK_NAMESPACE: value.namespace,
+		ACK_PREVIEW_EXTERNAL_AGENT_ADMISSION: "p3",
+		ACK_CLUSTER_ID: "fixture",
+		NP_PROBE_IMAGE: initialImage,
+		NP_PROBE_PULL_SECRET: "registry-reader",
+	};
+	t.after(() => {
+		process.env = original;
+		process.env.HOME = home;
+	});
+	const io = {
+		kubectl,
+		exec: world.exec,
+		sleep: async () => {},
+		readChart: () => join(import.meta.dirname, "../deploy/ack/chart"),
+	};
+	f.left = () => available - f.reads.length - f.identities;
+	const run = (cmd, ...args) => probe([cmd, "--dir", dir, ...args], io);
+	const samples = () =>
+		world.state.calls.filter(([verb]) => verb === "exec").length;
+	const commands = (index) => {
+		const args = ["--node", String(index), "--step"];
+		const { names } = JSON.parse(fs.readFileSync(join(dir, "run.json"))).nodes[
+			index
+		];
+		const apply = (name) =>
+			world.apply(
+				parse(
+					fs.readFileSync(
+						join(dir, "manifests/n" + index, name + ".yaml"),
+						"utf8",
+					),
+				),
+			);
+		for (const name of [
+			"target.deployment",
+			"source-worker.pod",
+			"source-other.pod",
+			"policy-original",
+		])
+			apply(name);
+		initialStatus(world, names, value.namespace);
+		return {
+			apply,
+			names,
+			step(name) {
+				t.mock.timers.tick(1000);
+				return run("probe", ...args, name);
+			},
+			retire: (name) => run("retire-policy", ...args, name),
+		};
+	};
+	return {
+		f,
+		world,
+		dir,
+		run,
+		io,
+		samples,
+		commands,
+		output: join(inbox, "ordinary.json"),
+	};
+}
+
+test("probe budget cannot assume four nodes at intake but must cover at least one", (t) => {
+	const { f, dir, world } = countedProbe(t, 1, 44);
+	assert.throws(() => currentP3Scope(f.executorSha, "acquire"), invalid);
+	assert.equal(f.identities, 1);
+	assert.deepEqual(f.reads, []);
+	assert.deepEqual(fs.readdirSync(dir), []);
+	assert.deepEqual(world.state.calls, []);
+});
+
+for (const nodes of [1, 4]) {
+	test(`probe budget reaches seal on exactly enough reads for ${nodes} nodes`, async (t) => {
+		const calls = 3 + 6 * nodes;
+		const available = 9 + 4 * calls;
+		const { f, run, world, commands, samples, output } = countedProbe(
+			t,
+			nodes,
+			available,
+		);
+		currentP3Scope(f.executorSha, "acquire");
+		assertPublicRound(f, 0);
+		const rendered = await run("render", "--run-id", "init123");
+		assert.equal(rendered.nodes.length, nodes);
+		for (const { index } of rendered.nodes) {
+			const { step, retire, apply } = commands(index);
+			await step("allow");
+			await step("nonWorker");
+			assert.equal((await retire("deny")).status, "absent");
+			apply("policy-deny");
+			await step("deny");
+			assert.equal((await retire("recovery")).status, "absent");
+			apply("policy-original");
+			await step("recovery");
+			assert.equal(samples(), 8 * (index + 1));
+			assert.equal(f.identities, 2 + 6 * (index + 1));
+		}
+		const assembled = await run("assemble");
+		assert.equal(assembled.gate, "passed");
+		const prior = f.reads.length + f.identities;
+		const cleaned = await run("cleanup");
+		assert.equal(cleaned.deleted.length, 4 * nodes);
+		assert.equal(world.state.deletes.length, 6 * nodes);
+		assert.equal(world.objects.size, 0);
+		assert.equal(f.reads.length + f.identities, prior);
+		const sealed = await run(
+			"seal",
+			"--out",
+			output,
+			"--evidence-sha256",
+			assembled.evidenceSha256,
+		);
+		assert.equal(sealed.status, "sealed");
+		assert.equal(sealed.fieldAcceptanceSigned, false);
+		assert.equal(f.identities, calls + 1);
+		assert.equal(f.reads.length, 8 + 3 * calls);
+		assert.equal(f.reads.length + f.identities, available);
+		for (let i = 8; i < f.reads.length; i += 3)
+			assert.deepEqual(f.reads.slice(i, i + 3), probeRoutes(f));
+		t.diagnostic(
+			JSON.stringify({
+				nodes,
+				available,
+				source: f.reads.length,
+				identities: f.identities,
+				callerChecks: f.guards,
+				samples: samples(),
+				retirements: 2 * nodes,
+				cleanup: cleaned.deleted.length,
+				sealed: sealed.status,
+			}),
+		);
+	});
+}
+
+for (const nodes of [3, 4]) {
+	test(`probe budget stops ${nodes} nodes after placement with no plan or sampling`, async (t) => {
+		const { f, world, dir, run } = countedProbe(
+			t,
+			nodes,
+			9 + 4 * (3 + 6 * nodes) - 1,
+		);
+		currentP3Scope(f.executorSha, "acquire");
+		assertPublicRound(f, 0);
+		const error = await run("render", "--run-id", "init123").catch((e) => e);
+		const calls = world.state.calls;
+		t.diagnostic(
+			JSON.stringify({
+				nodes,
+				reads: f.reads.length,
+				identities: f.identities,
+				placement: calls.filter(([, kind]) => kind === "nodes").length,
+				sends: calls.filter(([verb]) => verb !== "get").length,
+				files: fs.readdirSync(dir).length,
+				code: error.code,
+				reason: error.message,
+			}),
+		);
+		assert.deepEqual(f.reads.slice(8), probeRoutes(f));
+		assert.equal(f.identities, 2);
+		assert(calls.some(([, kind]) => kind === "nodes"));
+		assert(calls.every(([verb]) => verb === "get"));
+		assert.deepEqual(fs.readdirSync(dir), []);
+		assert.match(error.message, invalid);
+		assert.equal(error.code, "PREVIEW_P3_SCOPE_UNVERIFIED");
+		assert(error instanceof NetworkPolicyProbeError);
+	});
+}
+
+test("probe budget rechecks live facts after the first node and denies a concurrent one-read drop", async (t) => {
+	const { f, dir, run, world, commands, samples } = countedProbe(t, 2, 5000);
+	currentP3Scope(f.executorSha, "acquire");
+	await run("render", "--run-id", "init123");
+	const first = commands(0);
+	await first.step("allow");
+	await first.step("nonWorker");
+	await first.retire("deny");
+	first.apply("policy-deny");
+	await first.step("deny");
+	await first.retire("recovery");
+	first.apply("policy-original");
+	await first.step("recovery");
+	assert.equal(f.identities + f.reads.length, 37);
+	const before = fs.readFileSync(join(dir, "results/n0.json"));
+	const second = commands(1);
+	const [, gate, branch] = probeRoutes(f);
+	const reject = async (error) => {
+		await assert.rejects(second.step("allow"), error);
+		assert.equal(samples(), 8);
+		assert.equal(world.state.deletes.length, 2);
+		assert.deepEqual(fs.readFileSync(join(dir, "results/n0.json")), before);
+		assert(!fs.existsSync(join(dir, "results/n1.json")));
+	};
+	const original = f.get;
+	for (const [route, mutation, error, reads] of [
+		[
+			gate,
+			() => {
+				throw Error("disconnected");
+			},
+			/PREVIEW_INITIAL_NETWORK_INVALID/,
+			2,
+		],
+		[gate, (row) => row.check_runs[0].id++, /INPUTS_CHANGED_SINCE_RENDER/, 3],
+		[
+			branch,
+			(row) => {
+				row.commit.sha = f.reviewedHead;
+			},
+			/PREVIEW_INITIAL_NETWORK_INVALID/,
+			3,
+		],
+		[
+			branch,
+			(row) => {
+				row.protected = false;
+			},
+			/PREVIEW_INITIAL_NETWORK_INVALID/,
+			3,
+		],
+	]) {
+		f.get = (path) => {
+			const result = original(path);
+			if (path === route) mutation(result);
+			return result;
+		};
+		const start = f.reads.length;
+		await reject(error);
+		assert.deepEqual(f.reads.slice(start), probeRoutes(f).slice(0, reads));
+	}
+	f.get = original;
+	// The current action and seven successors need 32. After the last
+	// response 28 must remain, even if 31 remained after the first.
+	f.left = (route) => (route === branch ? 27 : 31);
+	await reject(invalid);
+	const spent = f.identities + f.reads.length;
+	const cleaned = await run("cleanup");
+	assert.equal(cleaned.deleted.length, 8);
+	assert.equal(f.identities + f.reads.length, spent);
+});
+
+test("probe budget retains an accepted retirement on lost response and never retries it", async (t) => {
+	const { f, run, dir, commands, io, world, samples } = countedProbe(
+		t,
+		1,
+		5000,
+	);
+	await run("render", "--run-id", "init123");
+	const first = commands(0);
+	await first.step("allow");
+	await first.step("nonWorker");
+	let accepted = false;
+	let reads = 0;
+	const kube = io.kubectl;
+	io.kubectl = (args, body) => {
+		if (accepted && args[0] === "get" && args[2] === first.names.original)
+			reads++;
+		return kube(args, body);
+	};
+	world.state.afterAccept = () => {
+		accepted = true;
+		throw Error("lost response");
+	};
+	await assert.rejects(first.retire("deny"), /PROBE_DELETE_UNCONFIRMED/);
+	assert.equal(reads, 1);
+	const intent = join(dir, "delete-" + first.names.original + ".json");
+	const record = fs.readFileSync(intent);
+	assert.deepEqual(
+		JSON.parse(record).preconditions,
+		JSON.parse(world.state.deletes[0].body).preconditions,
+	);
+	delete world.state.afterAccept;
+	f.guard = () => {
+		throw Error("withdrawn");
+	};
+	await assert.rejects(first.retire("deny"), /PREVIEW_INITIAL_NETWORK_INVALID/);
+	assert.deepEqual(fs.readFileSync(intent), record);
+	assert.equal(world.state.deletes.length, 1);
+	assert.equal(samples(), 4);
+	const spent = f.identities + f.reads.length;
+	await run("cleanup");
+	assert.equal(world.state.deletes.length, 4);
+	assert.equal(f.identities + f.reads.length, spent);
+});
+
+test("probe budget rechecks the task after admission and before sending another sample", async (t) => {
+	const { f, run, commands, samples, world } = countedProbe(t, 1, 5000);
+	await run("render", "--run-id", "init123");
+	const first = commands(0);
+	await first.step("allow");
+	f.guard = () => (samples() > 1 ? "0".repeat(64) : undefined);
+	await assert.rejects(first.step("nonWorker"), invalid);
+	assert.equal(samples(), 2);
+	assert.equal(world.state.deletes.length, 0);
+	const spent = f.identities + f.reads.length;
+	await run("cleanup");
+	assert.equal(world.state.deletes.length, 4);
+	assert.equal(f.identities + f.reads.length, spent);
+});
+
 test("probe render reserves all subsequent two-node checks before writing a plan", async (t) => {
 	const { f, local, env, previous } = publisherBatch(t);
-	f.quota = (route) => "200 core 60 " + (route === "branches/main" ? 41 : 57);
+	f.left = (route) => (route === "branches/main" ? 55 : 59);
 	await assert.rejects(
 		measureInitialPackage(
 			t,
@@ -1040,7 +1454,7 @@ for (const mode of [
 		"probe must reject local evidence before opening the draft: " + mode,
 		(t) => {
 			const f = reviewedP3Fixture();
-			protectedTree(t, f, undefined, undefined, probeCheckout(t, f, mode));
+			localProbeTree(t, f, mode);
 			assert.throws(() => currentP3Scope(f.executorSha, "probe"), invalid);
 			const live = [
 				"missing head",
@@ -1144,7 +1558,8 @@ async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
 					throw Error("lost reply");
 				};
 			const before = f.reads.length;
-			if (outcome === "short-budget") f.quota = () => "200 core 60 4";
+			// Enough for the shortest suffix, short for the two-node plan.
+			if (outcome === "short-budget") f.left = () => 24;
 			try {
 				await assert.rejects(
 					probe(
@@ -1190,7 +1605,7 @@ async function checkSwitch(t, f, { world, chart, kubectl }, snapshot, step) {
 					preconditions,
 				);
 			} finally {
-				delete f.quota;
+				delete f.left;
 				delete world.state.afterAccept;
 				clock.mock.restore();
 			}
@@ -1274,9 +1689,9 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 	const lost = publisher(t, "p3", "deploy");
 	const { x, f, local, env, previous, selectReview } = publisherBatch(t, lost);
 	const switches = captureSwitches(t, local);
-	// The two-node render needs exactly 42 more reads. Negative fixture
+	// The two-node render needs exactly 56 more reads. Negative fixture
 	// branches use independent responses, not a shared live quota.
-	f.quota = (route) => "200 core 60 " + (route === "branches/main" ? 42 : 57);
+	f.left = (route) => (route === "branches/main" ? 56 : 59);
 	const network = await measureInitialPackage(
 		t,
 		local.dir,
@@ -1289,12 +1704,13 @@ test("the same reviewed installation and measured bytes reach precheck, Prepare,
 		"51381248649/1",
 	);
 	const { complete, binding, world } = network;
-	delete f.quota;
+	delete f.left;
+	assert.equal(f.identities * 3, f.reads.length);
 	assert(f.reads.length >= 15 * 3);
 	for (let i = 0; i < f.reads.length; i += 3)
 		assert.deepEqual(f.reads.slice(i, i + 3), probeRoutes(f));
 	t.diagnostic(
-		`Probe fixture including isolated rejections: ${f.reads.length / 3} independent three-read checks`,
+		`Probe fixture including isolated rejections: ${f.identities} identity reads and ${f.reads.length} provenance reads`,
 	);
 	assert.equal(world.state.deletes.length, 12);
 	const [deny, recovery] = switches();

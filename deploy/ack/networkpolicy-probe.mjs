@@ -1039,9 +1039,7 @@ async function inputs(namespace, kubectl, command, readChart) {
 	if (process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 		try {
 			const { initialProbeInputs } = await import("./preview-initial-network.ts");
-			const action = command === "assemble" || command === "seal" ? "seal"
-				: command === "retire-deny" || command === "retire-recovery" ? command : "probe";
-			return initialProbeInputs(process.env, kubectl, readChart, action);
+			return initialProbeInputs(process.env, kubectl, readChart, command);
 		} catch { fail("PREVIEW_INITIAL_NETWORK_INVALID"); }
 	}
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
@@ -1103,8 +1101,12 @@ function initialPlan(prepared, settings) {
 // spends none of this allowance and remains available on interruption.
 function checkInitialReads(prepared, dir, run, command) {
 	if (!prepared.checkReads) return;
-	if (command === "seal") return prepared.checkReads(0);
-	if (command === "assemble") return prepared.checkReads(1);
+	const requireBudget = (left) => {
+		try { prepared.checkReads(left); }
+		catch { fail("PREVIEW_P3_SCOPE_UNVERIFIED"); }
+	};
+	if (command === "seal") return requireBudget(0);
+	if (command === "assemble") return requireBudget(1);
 	// Four probes, two retirements per observed node, then assemble and seal.
 	let left = 6 * run.nodes.length + 2;
 	if (command !== "render") {
@@ -1120,7 +1122,7 @@ function checkInitialReads(prepared, dir, run, command) {
 			}
 		}
 	}
-	prepared.checkReads(left);
+	requireBudget(left);
 }
 
 function verifyInitialPlan(prepared, dir, run, command) {

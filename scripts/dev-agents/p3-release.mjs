@@ -894,6 +894,148 @@ function scope(live, callback) {
 	};
 }
 
+// Only the original release process reads these private receipts. An
+// account discovered on this invocation cannot establish its own baseline.
+function probeActor(dir) {
+	checkDirectory(dir);
+	let actor;
+	let last = deadline - day;
+	const originals = [];
+	for (const [id, [stem, head]] of historicalPairs) {
+		const text = readMarker(join(dir, `${stem}.intent`));
+		const intent = JSON.parse(text);
+		actor ??= intent.actorDigest;
+		assert(typeof actor === "string" && /^[a-f0-9]{64}$/.test(actor));
+		checkTime(intent.at, deadline - day);
+		assert(intent.at >= last);
+		last = intent.at;
+		assert(
+			text ===
+				JSON.stringify({
+					step: stepFor(stem).step,
+					...(stem === recoveryStem && {
+						previousRun: originalRun,
+						previousAttempt: 1,
+					}),
+					merge: originalHead,
+					head,
+					actorDigest: actor,
+					at: intent.at,
+				}) &&
+				readMarker(join(dir, `${stem}.run`)) === `${id}\n` &&
+				absent(dir, `submit.${stem}`) &&
+				absent(dir, `response.${stem}`),
+		);
+		originals.push(text);
+	}
+	return { actor, originals };
+}
+
+// No requester-provided URLs, account selectors or transport. Keep the
+// native response (including /user) within this child and charge every GET.
+function probeTransport(live, end, actor) {
+	function read(route) {
+		const timeout = Math.min(
+			live.readTimeout(),
+			Math.floor(end - performance.now()),
+		);
+		assert(timeout > 0);
+		const raw = execFileSync(
+			live.gh,
+			[
+				"api",
+				"--hostname",
+				"github.com",
+				"--method",
+				"GET",
+				"--include",
+				route,
+			],
+			{
+				cwd: live.home,
+				env: live.env,
+				encoding: "utf8",
+				timeout,
+				killSignal: "SIGKILL",
+				maxBuffer: 512 * 1024,
+				stdio: ["ignore", "pipe", "ignore"],
+			},
+		);
+		const parts = raw.replaceAll("\r\n", "\n");
+		const at = parts.indexOf("\n\n");
+		assert(at > 0 && performance.now() < end);
+		const [status, ...headers] = parts.slice(0, at).split("\n");
+		assert(/^HTTP\/(?:1\.1|2(?:\.0)?) 200(?: OK)?$/.test(status));
+		const header = (name) => {
+			const key = `x-ratelimit-${name}:`;
+			const rows = headers.filter((row) => row.toLowerCase().startsWith(key));
+			assert(rows.length === 1);
+			return rows[0].slice(key.length).trim();
+		};
+		const integer = (value) => {
+			assert(
+				/^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value)),
+			);
+			return Number(value);
+		};
+		assert(header("resource") === "core");
+		return {
+			limit: integer(header("limit")),
+			left: integer(header("remaining")),
+			value: JSON.parse(parts.slice(at + 2)),
+		};
+	}
+	return {
+		identity() {
+			const { value, limit, left } = read("user");
+			assert(positive(value.id) && actorDigest(value.id) === actor);
+			return { limit, left };
+		},
+		get: (route) => read(`repos/${repo}/${route}`),
+	};
+}
+
+// Invoked with a minimal environment from the original local installation.
+// probe-current rechecks the native binding before each effect. It cannot
+// open a window, renew it or run any GitHub operation.
+export function readP3Probe(args) {
+	const [mode, action, head] = args;
+	assert(
+		args.length === 3 &&
+			["probe-review", "probe-current"].includes(mode) &&
+			sha.test(head),
+	);
+	const end = performance.now() + 20_000;
+	const { live, thread, root, dir } = scope(localSources());
+	const { readPublisherP3Scope, checkPublisherRoot } = createRequire(
+		import.meta.url,
+	)("../../deploy/ack/preview-p3-scope.ts");
+	assert(
+		["acquire", "probe", "retire-deny", "retire-recovery", "seal"].includes(
+			action,
+		),
+	);
+	if (mode === "probe-current") checkPublisherRoot(head, end);
+	const caller = readP3Caller(live, thread, root);
+	const { actor, originals } = probeActor(dir);
+	const stamp = hash(JSON.stringify([head, action, caller, originals]));
+	if (mode === "probe-current") {
+		assert(performance.now() < end);
+		return stamp;
+	}
+	const review = readPublisherP3Scope(
+		probeTransport(live, end, actor),
+		head,
+		action,
+		caller,
+		end,
+	);
+	assert.deepEqual(probeActor(dir).originals, originals);
+	assert.deepEqual(readP3Caller(live, thread, root), caller);
+	assert(performance.now() < end && live.now() < review.taskDeadline);
+	return { ...review, stamp };
+}
+
 // Keep the private intent within the original 512-byte boundary. Pin the six
 // exact historical bytes and the old review across hook and CLI, even where
 // two different timestamps would independently satisfy the same interval.
@@ -2393,9 +2535,12 @@ if (
 	import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
 	try {
-		const result = await runP3(process.argv.slice(2));
+		const probe = ["probe-review", "probe-current"].includes(process.argv[2]);
+		const result = probe
+			? readP3Probe(process.argv.slice(2))
+			: await runP3(process.argv.slice(2));
 		console.log(JSON.stringify(result));
-		if (result.submission !== "received" && result.terminal !== true)
+		if (!probe && result.submission !== "received" && result.terminal !== true)
 			process.exitCode = 1;
 	} catch {
 		console.error("P3_REQUEST_UNVERIFIED");
