@@ -38,7 +38,11 @@ import {
 	ordinaryPackageSnapshot,
 	previewOrdinaryDiffPath,
 } from "../deploy/ack/preview-ordinary-diff.ts";
-import { readReviewedP3Scope } from "../deploy/ack/preview-p3-scope.ts";
+import {
+	currentP3Scope,
+	readReviewedP3Scope,
+	reviewedP3Window,
+} from "../deploy/ack/preview-p3-scope.ts";
 import { suppliedInitialRegistry } from "../deploy/ack/registry-bootstrap.ts";
 import { previewBrowserBinding } from "../deploy/release/standard-browser.mjs";
 import { evaluate } from "../scripts/dev-agents/guard.mjs";
@@ -54,8 +58,10 @@ import {
 import {
 	p3Request,
 	readP3InstalledApply,
+	readP3Probe,
 	runP3,
 } from "../scripts/dev-agents/p3-release.mjs";
+import { historyFixture } from "./support/p3-executor-history.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 import {
 	postInstallOriginFixture,
@@ -3218,6 +3224,154 @@ function remainingInstall(t, change, now) {
 		noNew,
 	};
 }
+
+// Run the actual two ends of the narrow process boundary. The pre-existing
+// test Orca database and synthetic native responses never use a real account.
+function probePublisher(t) {
+	const f = remainingInstall(t);
+	const { review, state, sources } = f;
+	const history = historyFixture(sources.home, review, { standalone: true });
+	const execute = childProcess.execFileSync;
+	const read = fs.readFileSync;
+	const requests = [];
+	const child = join(process.cwd(), "scripts/dev-agents/p3-release.mjs");
+	const inspect = t.mock.method(fs, "readFileSync", (file, ...args) =>
+		file?.href?.endsWith("/" + remainingPath)
+			? review.bytes
+			: read(file, ...args),
+	);
+	const calls = t.mock.method(
+		childProcess,
+		"execFileSync",
+		(program, args, options) => {
+			if (program === "git") return history.run(args, options);
+			if (program === process.execPath && args[0] === child) {
+				assert.equal(options.cwd, process.cwd());
+				assert.equal(options.env.HOME, sources.home);
+				assert.equal(options.env.CODEX_THREAD_ID, thread);
+				assert.deepEqual(Object.keys(options.env).sort(), [
+					"CODEX_THREAD_ID",
+					"HOME",
+					"ORCA_AGENT_SESSION_ID",
+					"ORCA_STRUCTURED_SESSION",
+					"ORCA_TERMINAL_HANDLE",
+				]);
+				const reply = readP3Probe(args.slice(1));
+				if (args[1] === "probe-review") {
+					assert.deepEqual(Object.keys(reply).sort(), [
+						"remaining",
+						"scope",
+						"stamp",
+						"taskDeadline",
+					]);
+					assert(!JSON.stringify(reply).includes(f.facts.dispatch.task_id));
+				} else assert.match(reply, /^[a-f0-9]{64}$/);
+				return JSON.stringify(reply);
+			}
+			if (program !== "/opt/homebrew/bin/gh")
+				return execute(program, args, options);
+			const route = args.at(-1);
+			assert.deepEqual(args, [
+				"api",
+				"--hostname",
+				"github.com",
+				"--method",
+				"GET",
+				"--include",
+				route,
+			]);
+			assert.deepEqual(options.env, {
+				HOME: sources.home,
+				PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+			});
+			assert(options.timeout > 0 && options.timeout <= 5000);
+			requests.push(route);
+			const body = execute(program, args, options);
+			const left = 5000 - requests.length;
+			return (
+				f.response?.(route, body) ??
+				`HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: ${left}\r\n\r\n${body}`
+			);
+		},
+	);
+	syncBuiltinESMExports();
+	t.after(() => {
+		inspect.mock.restore();
+		calls.mock.restore();
+		syncBuiltinESMExports();
+		assert.equal(state.posts.length, 0);
+	});
+	return Object.assign(f, {
+		requests,
+		current: (action) => currentP3Scope(review.executorSha, action),
+	});
+}
+
+test("probe publisher binds the original account, live worker and each fixed request to the checkout", (t) => {
+	const f = probePublisher(t);
+	const { requests, review } = f;
+	const routes = [...review.responses.keys()].slice(1);
+	const expected = (paths) => [
+		"user",
+		...paths.map((p) => `repos/${repo}/${p}`),
+	];
+	const acquire = f.current("acquire");
+	assert.deepEqual(requests.splice(0), expected([...routes, "branches/main"]));
+	for (const action of ["probe", "retire-deny", "retire-recovery", "seal"]) {
+		const scope = f.current(action);
+		assert.equal(scope.reviewId, acquire.reviewId);
+		reviewedP3Window(scope).check();
+		assert.deepEqual(
+			requests.splice(0),
+			expected([routes[2], routes[3], "branches/main"]),
+		);
+	}
+	assert.throws(() =>
+		readP3Probe(["probe-review", "configuration", review.executorSha]),
+	);
+	assert.throws(() =>
+		readP3Probe(["probe-review", "probe", review.executorSha, "user"]),
+	);
+	const window = reviewedP3Window(acquire);
+	f.revoke();
+	assert.throws(window.check, /PREVIEW_P3_SCOPE_UNVERIFIED/);
+	assert.throws(() => f.current("probe"), /PREVIEW_P3_SCOPE_UNVERIFIED/);
+	assert.deepEqual(requests, []);
+	f.noNew();
+});
+
+test("probe publisher stops on a missing original, wrong actor, uncertain headers or revocation during review", (t) => {
+	const f = probePublisher(t);
+	const { requests, state, review } = f;
+	const deny = () =>
+		assert.throws(() => f.current("acquire"), /PREVIEW_P3_SCOPE_UNVERIFIED/);
+	const file = join(f.dir, "prepare-namespace.intent");
+	const original = readFileSync(file);
+	fs.unlinkSync(file);
+	deny();
+	writeFileSync(file, original);
+	assert.deepEqual(requests, []);
+	for (const [header, value] of [
+		["X-RateLimit-Remaining: 4999", '{"id":10}'],
+		["X-RateLimit-Remaining: 43", '{"id":9}'],
+		["X-RateLimit-Remaining: 5000", '{"id":9}'],
+		["X-RateLimit-Remaining: 70\nX-RateLimit-Remaining: 70", '{"id":9}'],
+		["", '{"id":9}'],
+	]) {
+		f.response = () =>
+			`HTTP/2.0 200 OK\nX-RateLimit-Resource: core\nX-RateLimit-Limit: 5000\n${header}\n\n${value}`;
+		deny();
+		assert.deepEqual(requests.splice(0), ["user"]);
+	}
+	delete f.response;
+	assert.deepEqual(review.reads, []);
+	state.onRead = (path) => {
+		if (path.endsWith("/branches/main")) f.revoke();
+	};
+	deny();
+	assert.equal(requests.length, 9);
+	f.noNew();
+});
 
 test("remaining install: only a new review can reserve and submit from all six historical originals", async (t) => {
 	const f = remainingInstall(t);

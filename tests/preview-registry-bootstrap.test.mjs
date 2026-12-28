@@ -1487,6 +1487,8 @@ async function registryProcess() {
 		throw new Error("private-origin-error");
 	};
 	const installer = phase === "acquire";
+	const installerReader =
+		installer && (await import(fromRoot("deploy/ack/preview-p3-scope.ts")));
 	const supply = phase === "supply";
 	const writer = phase === "writer";
 	const publisher = phase === "publish" || phase === "precheck";
@@ -1539,6 +1541,35 @@ async function registryProcess() {
 		};
 	}
 	child.execFileSync = (file, args, options) => {
+		// Only the independent local publisher process is synthetic here.
+		// Retain the installer's eight source reads and original intake trace.
+		if (
+			installer &&
+			file === process.execPath &&
+			args[0] === join(process.cwd(), "scripts/dev-agents/p3-release.mjs")
+		) {
+			assert.deepEqual(args.slice(2), ["acquire", f.executorSha]);
+			const stamp = "8".repeat(64);
+			if (args[1] === "probe-current") return JSON.stringify(stamp);
+			assert.equal(args[1], "probe-review");
+			const scope = installerReader.readReviewedP3Scope(
+				f.get,
+				f.executorSha,
+				"acquire",
+				f.now,
+			);
+			assert.deepEqual(f.get("branches/main"), {
+				name: "main",
+				protected: true,
+				commit: { sha: f.executorSha },
+			});
+			return JSON.stringify({
+				scope,
+				taskDeadline: scope.deadline,
+				stamp,
+				remaining: 4991,
+			});
+		}
 		if (file === "/usr/bin/curl") {
 			const json = JSON.stringify(f.get(args.at(-1).split("agent-infra/")[1]));
 			return (

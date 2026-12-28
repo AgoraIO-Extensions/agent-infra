@@ -155,15 +155,19 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 
 // A later edit, deletion or re-addition cannot start another window. Only
 // this addition's own merge may execute it, so no record predicts its SHA.
-function reviewedAddition(get: Get, executorSha: string, verifyLocal?: VerifyLocal) {
+function reviewedAddition(get: Get, executorSha: string, action: P3Action, verifyLocal?: VerifyLocal) {
 	assert(commit(executorSha));
 	const merge = executorSha;
-	if (!verifyLocal) {
+	// Intake retains the original public histories and file reads even
+	// when the publisher also has the full local object store.
+	const publicProof = !verifyLocal || action === "acquire";
+	if (publicProof) {
 		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
 		assert(history(path) === merge && history(originalPath) === originalMerge);
 	}
 	const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
-	const { blob, bytes } = local ?? publicFiles(get, pr.number, reviewedHead, executorSha);
+	const { blob, bytes } = publicProof ? publicFiles(get, pr.number, reviewedHead, executorSha) : local!;
+	if (local && publicProof) assert(local.blob === blob && local.bytes.equals(bytes));
 	// Public provenance only. Each executor instance must verify its own
 	// original before comparing this identifier across the existing handoff.
 	const reviewId = digest([repository, path, String(pr.number), reviewedHead, String(gate.id),
@@ -221,7 +225,7 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
-		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, verifyLocal);
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, action, verifyLocal);
 		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt);
 		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
 		checkSchedule(scope, beforeFinal, now);
@@ -248,8 +252,106 @@ function archiveAddition(executorSha: string, action: "precheck" | "publish" | "
 	};
 }
 
-const current = new WeakMap<object, { remaining: number; beforeFinal: number }>();
+const current = new WeakMap<object, { remaining: number; beforeFinal: number; checkCaller?: () => void; taskDeadline?: number }>();
 const liveReads = 3; // Associated PR, all matching gates, protected main.
+const probeReads = liveReads + 1; // The original publisher's own identity.
+const publisherActions = ["acquire", "probe", "retire-deny", "retire-recovery", "seal"];
+
+export function checkPublisherRoot(executorSha: string, end: number) {
+	localRoot(executorSha, end, false);
+}
+
+type PublisherBalance = { limit: number; left: number };
+type PublisherReads = {
+	identity: () => PublisherBalance;
+	get: (route: string) => PublisherBalance & { value: unknown };
+};
+
+// Called inside the publisher process. Like readReviewedP3Scope, a read
+// through this function never opens a window in the calling process.
+export function readPublisherP3Scope(reader: PublisherReads, executorSha: string, action: P3Action,
+	caller: { bindingSha256: string; start: number; expiresAt: number | null }, end: number) {
+	assert(publisherActions.includes(action));
+	const start = Date.now();
+	const root = localRoot(executorSha, end, false);
+	const bytes = readFileSync(new URL("../../" + path, import.meta.url));
+	const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), 0);
+	assert(terms.bindingSha256 === caller.bindingSha256);
+	const taskDeadline = Math.min(terms.expiresAt, caller.expiresAt ?? terms.expiresAt) - (terms.expiresAt - terms.deadline);
+	const check = () => {
+		const now = Date.now();
+		checkSchedule(terms, beforeFinal, now);
+		assert(now < taskDeadline && performance.now() < end);
+	};
+	check();
+	const local = localAddition(root, executorSha, bytes);
+	const acquire = action === "acquire";
+	const reads = acquire ? 1 + 8 : probeReads;
+	// Before placement only one node is certain. Even that requires render,
+	// four probes, two retirements, assembly and sealing. Zero is invalid.
+	const following = acquire ? (3 + 6) * probeReads : 0;
+	let count = 0;
+	let cap = 0;
+	let remaining = -1;
+	const charge = ({ limit, left }: PublisherBalance) => {
+		if (!count) cap = limit;
+		assert(positive(limit) && limit === cap && Number.isSafeInteger(left) && left >= 0 && left < cap);
+		// Only actual response headers can lower the allowance. Never take
+		// credit for a reset or count this GET twice.
+		remaining = count === 0 ? left : Math.min(remaining - 1, left);
+		count++;
+		assert(remaining >= reads - count + following);
+	};
+	check();
+	charge(reader.identity());
+	const read: Get = (route) => {
+		check();
+		const response = reader.get(route);
+		charge(response);
+		return response.value;
+	};
+	const { scope } = readScope(read, executorSha, action, start, local);
+	assert(scope.blob === gitBlob(bytes) && scope.start >= caller.start);
+	const branch = read("branches/main");
+	assert(count === reads && branch.name === "main" && branch.protected === true && branch.commit.sha === executorSha);
+	root.checkHead();
+	check();
+	return { scope, taskDeadline, remaining };
+}
+
+// Keep the account, native assignment, historical intents, response bodies
+// and all GitHub access inside the original local release program. No command
+// includes a route, credential, caller-selected root or alternative identity.
+function publisherScope(executorSha: string, action: P3Action, end: number) {
+	const root = join(import.meta.dirname, "../..");
+	const script = join(root, "scripts/dev-agents/p3-release.mjs");
+	const run = (mode: "probe-review" | "probe-current", stop: number) => {
+		const timeout = Math.floor(stop - performance.now());
+		assert(commit(executorSha) && timeout > 0 && process.cwd() === root &&
+			!process.env.GITHUB_ACTIONS && !process.env.GITHUB_WORKFLOW_REF && !process.env.KUBERNETES_SERVICE_HOST);
+		const { HOME, CODEX_THREAD_ID, ORCA_AGENT_SESSION_ID, ORCA_TERMINAL_HANDLE, ORCA_STRUCTURED_SESSION } = process.env;
+		return execFileSync(process.execPath, [script, mode, action, executorSha], {
+			cwd: root, env: { HOME, CODEX_THREAD_ID, ORCA_AGENT_SESSION_ID, ORCA_TERMINAL_HANDLE, ORCA_STRUCTURED_SESSION },
+			timeout, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 4096,
+		});
+	};
+	const result = JSON.parse(run("probe-review", end));
+	const scope: ReturnType<typeof readReviewedP3Scope> = Object.freeze(result.scope);
+	const { remaining, stamp, taskDeadline } = result;
+	assert(scope.executorSha === executorSha && scope.action === action && positive(taskDeadline) &&
+		taskDeadline <= scope.deadline && /^[a-f0-9]{64}$/u.test(stamp) &&
+		Number.isSafeInteger(remaining) && remaining >= 0 && performance.now() < end);
+	const bytes = readFileSync(new URL("../../" + path, import.meta.url));
+	const { beforeFinal } = scopeTerms(bytes, actions.indexOf(action), scope.start);
+	assert(gitBlob(bytes) === scope.blob && Date.now() < taskDeadline);
+	checkSchedule(scope, beforeFinal, Date.now());
+	const checkCaller = () => {
+		try { assert(JSON.parse(run("probe-current", performance.now() + 20_000)) === stamp); }
+		catch { throw new Error(invalid); }
+	};
+	current.set(scope, { remaining: action === "acquire" ? -1 : remaining, beforeFinal, checkCaller, taskDeadline });
+	return scope;
+}
 
 // The protected caller identifies its own position. Only the writer has
 // confirmed results. A child knows its verified job, not its siblings.
@@ -399,20 +501,20 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 		const end = performance.now() + 20_000;
 		const start = Date.now();
 		const required = requiredReads(action, progress);
+		if (publisherActions.includes(action)) return publisherScope(executorSha, action, end);
 		const tree = readFileSync(new URL("../../" + path, import.meta.url));
-		const probe = ["probe", "retire-deny", "retire-recovery", "seal"].includes(action);
 		// Both renders and every model process verify the second checkout.
 		const executor = action === "pending" || action === "model" || action === "final";
 		const verifyLocal = action === "apply" || action === "precheck" || action === "publish"
 			? archiveAddition(executorSha, action, tree, start, end) :
-			probe || executor ? localAddition(localRoot(executorSha, end, executor), executorSha, tree) : undefined;
+			executor ? localAddition(localRoot(executorSha, end, executor), executorSha, tree) : undefined;
 		const { get, checkMain } = publicReader(end, verifyLocal ? required : undefined);
 		const { scope, beforeFinal } = readScope(get, executorSha, action, start, verifyLocal);
 		assert(gitBlob(tree) === scope.blob);
-		const remaining = checkMain(executorSha);
+		checkMain(executorSha);
 		checkSchedule(scope, beforeFinal, Date.now());
 		assert(!verifyLocal || performance.now() < end);
-		current.set(scope, { remaining: probe ? remaining : -1, beforeFinal });
+		current.set(scope, { remaining: -1, beforeFinal });
 		return scope;
 	} catch { throw new Error(invalid); }
 }
@@ -421,17 +523,25 @@ export type P3Scope = ReturnType<typeof currentP3Scope>;
 
 export function checkProbeBudget(scope: P3Scope, subsequentCommands: number) {
 	assert(Number.isSafeInteger(subsequentCommands) && subsequentCommands >= 0 &&
-		(current.get(scope)?.remaining ?? -1) >= liveReads * subsequentCommands, invalid);
+		(current.get(scope)?.remaining ?? -1) >= probeReads * subsequentCommands, invalid);
 }
 
 // Only the fixed production transport can open a window. A comparison with a
 // historical intent, a copied object or an earlier upper bound cannot do so.
 export function reviewedP3Window(scope: P3Scope, until = scope.applyDeadline) {
 	// Neither the pending nor the final render can renew Apply's original cap.
-	const deadline = Math.min(scope.deadline, scope.applyDeadline, until);
 	const budget = current.get(scope);
 	assert(budget, invalid);
-	const check = () => checkSchedule(scope, budget.beforeFinal, Date.now(), until);
+	const deadline = Math.min(scope.deadline, scope.applyDeadline, until, budget.taskDeadline ?? scope.deadline);
+	const check = () => {
+		checkSchedule(scope, budget.beforeFinal, Date.now(), until);
+		if (budget.checkCaller) {
+			assert(Date.now() < deadline, invalid);
+			budget.checkCaller();
+			checkSchedule(scope, budget.beforeFinal, Date.now(), until);
+			assert(Date.now() < deadline, invalid);
+		}
+	};
 	check();
 	return Object.freeze({ deadline, check, reviewId: scope.reviewId });
 }
