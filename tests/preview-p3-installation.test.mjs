@@ -52,6 +52,7 @@ import {
 	p3Application as source,
 } from "../deploy/ack/preview-p3-sequence.ts";
 import { approvedBytes } from "./support/p3-preview-release.mjs";
+import { mockMeasurementCheckout } from "./support/p3-reviewed-scope.mjs";
 
 const namespace = "agent-infra-preview-p3";
 const key = "agent-infra.agora.io/";
@@ -1773,6 +1774,9 @@ for (const earlier of ["outer", "evidence"]) {
 				assert.deepEqual(f.events, prefix);
 			};
 			const setup = async (scenario) => {
+				// The cutoff case models the missing first review, before either
+				// later measurement existed in the executor's checkout.
+				if (earlier === "outer") mockMeasurementCheckout(scenario);
 				const f = await fixture(scenario, earlier);
 				const expires = Date.parse(f.files[initialEvidenceFile].expiresAt);
 				assert.equal(expires < p3Deadline, earlier === "evidence");

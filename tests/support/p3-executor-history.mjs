@@ -49,6 +49,8 @@ function createHistory(dir, f, archive) {
 	const old = commit("old");
 	let originalBase;
 	let originalCreation;
+	let interruptedBase;
+	let interruptedMerge;
 	if (f.previous) {
 		fs.writeFileSync(join(source, "deploy/ack/app"), "first");
 		originalBase = commit("first base");
@@ -57,6 +59,13 @@ function createHistory(dir, f, archive) {
 			f.previous.bytes,
 		);
 		originalCreation = commit("original node review");
+		fs.writeFileSync(join(source, "deploy/ack/app"), "second");
+		interruptedBase = commit("interrupted base");
+		fs.writeFileSync(
+			join(source, ".github/p3-measurement-6045.json"),
+			f.interrupted.bytes,
+		);
+		interruptedMerge = commit("interrupted review");
 	}
 	fs.writeFileSync(join(source, "deploy/ack/app"), "executor");
 	const base = commit("base");
@@ -64,7 +73,7 @@ function createHistory(dir, f, archive) {
 		join(
 			source,
 			f.previous
-				? ".github/p3-measurement-6045.json"
+				? ".github/p3-next-measurement-6045.json"
 				: ".github/p3-remaining-6045.json",
 		),
 		f.bytes,
@@ -116,6 +125,8 @@ function createHistory(dir, f, archive) {
 		verification,
 		originalBase,
 		originalCreation,
+		interruptedBase,
+		interruptedMerge,
 	};
 	fs.writeFileSync(join(dir, "graph"), JSON.stringify(ids), {
 		flag: "wx",
@@ -152,6 +163,8 @@ export function historyFixture(
 					? [
 							[f.record.creation.base, ids.originalBase],
 							[f.record.creation.merge, ids.originalCreation],
+							[f.record.interruption.base, ids.interruptedBase],
+							[f.record.interruption.merge, ids.interruptedMerge],
 						]
 					: []),
 			];

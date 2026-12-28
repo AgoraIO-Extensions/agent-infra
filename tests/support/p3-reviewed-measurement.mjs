@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import child from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import { dirname, join } from "node:path";
 import { parse } from "yaml";
 import { main as probe } from "../../deploy/ack/networkpolicy-probe.mjs";
@@ -86,24 +88,37 @@ export function history(t, { f, local, previous }, scenario) {
 	// Keep the intersection unchanged while one actual grant is too broad.
 	if (scenario === "one broader grant") trial.templates[1].expiresAt++;
 	const before = structuredClone(trial);
+	for (const template of before.templates)
+		Object.assign(template, {
+			validFrom: f.previous.record.start,
+			expiresAt: f.previous.record.expiresAt - 3 * 3600000,
+		});
+	const r4 = structuredClone(trial);
 	if (changed)
-		for (const template of before.templates)
+		for (const template of r4.templates)
 			Object.assign(template, {
-				validFrom: f.previous.record.start,
-				expiresAt: f.previous.record.expiresAt - 3 * 3600000,
+				validFrom: f.interrupted.record.start,
+				expiresAt: f.interrupted.record.expiresAt - 3 * 3600000,
 			});
 	const old = structuredClone(next);
+	const interrupted = structuredClone(next);
 	for (const [pkg, record] of [
 		[old, before],
+		[interrupted, r4],
 		[next, trial],
 	]) {
 		const spec = decode(pkg.files[descriptor]);
 		spec.initialTrialSha256 = digest(record);
 		pkg.files[descriptor] = encode(spec);
 	}
+	assert.notEqual(initialInputsSha256(old), initialInputsSha256(interrupted));
 	assert.equal(
-		initialInputsSha256(next) === initialInputsSha256(old),
+		initialInputsSha256(next) === initialInputsSha256(interrupted),
 		!changed,
+	);
+	const previousDraft = save(
+		join(inbox, "r4.json"),
+		JSON.stringify(interrupted),
 	);
 	const draft = save(join(inbox, "old.json"), JSON.stringify(old));
 	const nextDraft = save(join(inbox, "draft.json"), JSON.stringify(next));
@@ -228,72 +243,145 @@ export function history(t, { f, local, previous }, scenario) {
 		key,
 		image: pull.probeImage,
 	};
-	const failed = make(join(root, "failed"));
-	const runId = "failed01";
-	const base = "np-probe-" + runId + "-n0";
-	const names = {
-		target: base + "-target",
-		sourceWorker: base + "-src-worker",
-		sourceOther: base + "-src-other",
-		original: base + "-allow",
-	};
-	const json = (file, value) =>
-		save(join(failed, file + ".json"), JSON.stringify(value) + "\n");
-	json("run", {
-		runId,
-		namespace,
-		reviewId,
-		nodes: [{ index: 0, names }, { index: 1 }, { index: 2 }, { index: 3 }],
-		initialTarget: {
-			clusterUid,
-			namespace: { name: namespace, uid: namespaceUid },
-		},
-		initialNetwork: {
-			...pull,
-			executorSha,
-			applicationSha: p3Application,
-			inputsSha256: initialInputsSha256(old),
-		},
-	});
-	const result = {
-		index: 0,
-		deploymentUid: randomUUID(),
-		sourceWorkerUid: randomUUID(),
-		sourceOtherUid: randomUUID(),
-		steps: {},
-		failed: {
-			step: "allow",
-			code: "PROBE_NOT_RECORDED",
-			policyUid: randomUUID(),
-		},
-	};
-	json("results/n0", result);
-	const deleted = [];
-	for (const [kind, object, id, api] of [
-		["deployment", names.target, result.deploymentUid, "/apis/apps/v1"],
-		["pod", names.sourceWorker, result.sourceWorkerUid, "/api/v1"],
-		["pod", names.sourceOther, result.sourceOtherUid, "/api/v1"],
-		[
-			"networkpolicy",
-			names.original,
-			result.failed.policyUid,
-			"/apis/networking.k8s.io/v1",
-		],
-	]) {
-		const preconditions = {
-			uid: id,
-			resourceVersion: String(101 + deleted.length),
-		};
-		const plural = kind === "networkpolicy" ? "networkpolicies" : kind + "s";
-		json("delete-" + object, {
-			path: api + "/namespaces/" + namespace + "/" + plural + "/" + object,
-			preconditions,
+	const stopped = (runId, executorSha, reviewId, value, at) => {
+		const folder = make(join(root, runId));
+		const json = (file, value) =>
+			save(join(folder, file + ".json"), JSON.stringify(value, null, 2) + "\n");
+		const inputsSha256 = initialInputsSha256(value);
+		const nodes = Array.from({ length: 4 }, (_, index) => {
+			const base = "np-probe-" + runId + "-n" + index;
+			return {
+				index,
+				names: {
+					base,
+					target: base + "-target",
+					original: base + "-allow",
+					deny: base + "-deny",
+					sourceWorker: base + "-src-worker",
+					sourceOther: base + "-src-other",
+				},
+			};
 		});
-		deleted.push({ kind, name: object, ...preconditions, status: "absent" });
-	}
-	json("cleanup-receipt", { runId, status: "cleaned", deleted });
+		json("run", {
+			schemaVersion: 1,
+			kind: "agent-infra-networkpolicy-probe-run",
+			createdAt: new Date(at).toISOString(),
+			runId,
+			namespace,
+			reviewId,
+			nodes,
+			initialTarget: {
+				clusterUid,
+				namespace: { name: namespace, uid: namespaceUid },
+			},
+			initialNetwork: {
+				...pull,
+				executorSha,
+				applicationSha: p3Application,
+				inputsSha256,
+			},
+		});
+		const names = nodes[0].names;
+		const target = {
+			pod: names.target + "-rs-pod",
+			uid: randomUUID(),
+			restartCount: 0,
+			replicaSet: { name: names.target + "-rs", uid: randomUUID() },
+		};
+		const result = {
+			index: 0,
+			target,
+			deploymentUid: randomUUID(),
+			sourceWorkerUid: randomUUID(),
+			sourceOtherUid: randomUUID(),
+			steps: {},
+			failed: {
+				step: "allow",
+				code: "PROBE_NOT_RECORDED",
+				policyUid: randomUUID(),
+			},
+		};
+		json("results/n0", result);
+		const deleted = [];
+		for (const [kind, object, id, api] of [
+			["deployment", names.target, result.deploymentUid, "/apis/apps/v1"],
+			["pod", names.sourceWorker, result.sourceWorkerUid, "/api/v1"],
+			["pod", names.sourceOther, result.sourceOtherUid, "/api/v1"],
+			[
+				"networkpolicy",
+				names.original,
+				result.failed.policyUid,
+				"/apis/networking.k8s.io/v1",
+			],
+		]) {
+			const preconditions = {
+				uid: id,
+				resourceVersion: String(101 + deleted.length),
+			};
+			const plural = kind === "networkpolicy" ? "networkpolicies" : kind + "s";
+			save(
+				join(folder, "delete-" + object + ".json"),
+				JSON.stringify({
+					path: api + "/namespaces/" + namespace + "/" + plural + "/" + object,
+					preconditions,
+				}),
+			);
+			deleted.push({ status: "absent", kind, name: object, ...preconditions });
+		}
+		json("cleanup-receipt", { status: "cleaned", runId, deleted });
+		return {
+			folder,
+			facts: {
+				runId,
+				executorSha,
+				reviewId,
+				inputsSha256,
+				answer: {
+					status: "failed",
+					scope: "networkpolicy-probe",
+					code: "PROBE_POD_CHANGED",
+				},
+				stopped: true,
+				handedOff: false,
+				unresolved: [],
+			},
+		};
+	};
+	const first = stopped(
+		"failed01",
+		executorSha,
+		reviewId,
+		old,
+		f.record.creation.mergedAt + 60_000,
+	);
+	const second = stopped(
+		"failed02",
+		f.interrupted.executorSha,
+		f.interrupted.reviewId,
+		interrupted,
+		f.record.interruption.mergedAt + 60_000,
+	);
+	const failed = first.folder;
+	const previousFailed = second.folder;
+	const previousFence = make(join(dirname(inbox), "p3-6045-measurement"));
+	const { dev, ino } = fs.lstatSync(previousFailed);
+	const original = (name, object) =>
+		save(join(previousFence, name), JSON.stringify(object) + "\n");
+	original("group", {
+		executorSha: second.facts.executorSha,
+		reviewId: second.facts.reviewId,
+		run: second.facts.runId,
+		path: previousFailed,
+		dev,
+		ino,
+	});
+	original("0.start", { step: "render" });
+	original("0.done", { step: "render" });
+	original("1.start", { step: "probe-0-allow" });
 	const files = {
 		draft,
+		previousDraft,
+		previousFailed,
 		nextDraft,
 		prepared,
 		session,
@@ -328,11 +416,17 @@ export function history(t, { f, local, previous }, scenario) {
 		inventory: "local",
 		upstream: false,
 	};
-	const rights = compareMeasurementTrials(
+	const historical = compareMeasurementTrials(
 		Buffer.from(JSON.stringify(before)),
-		Buffer.from(JSON.stringify(trial)),
-		earlier - 1234,
+		Buffer.from(JSON.stringify(r4)),
+		f.interrupted.record.start - 1234,
 	);
+	const rights = compareMeasurementTrials(
+		Buffer.from(JSON.stringify(r4)),
+		Buffer.from(JSON.stringify(trial)),
+		changed ? start - 1234 : historical.issuedAt,
+	);
+	assert.equal(historical.trialSha256, rights.originalTrialSha256);
 	const usage = trial.templates.map(({ templateId }) => ({
 		templateId,
 		intents: 0,
@@ -340,7 +434,14 @@ export function history(t, { f, local, previous }, scenario) {
 		outstanding: 0,
 	}));
 	const state = {
-		issuer: { installationSha256, ...rights, previous: "stopped", usage },
+		issuer: {
+			installationSha256,
+			...rights,
+			originalTrialSha256: historical.originalTrialSha256,
+			previousTrialSha256: historical.trialSha256,
+			previous: "stopped",
+			usage,
+		},
 		current: {
 			...active,
 			binding,
@@ -352,7 +453,7 @@ export function history(t, { f, local, previous }, scenario) {
 			referencesOutsideGroup: [],
 			isolation: "enforced",
 			owner: "installer",
-			failedGroup: runId,
+			failedGroups: [first.facts, second.facts],
 			executions: 0,
 			handedOff: false,
 		},
@@ -362,6 +463,7 @@ export function history(t, { f, local, previous }, scenario) {
 			bindingSha256,
 			prepared: { run: 51381248649, attempt: 1 },
 			creation: executorSha,
+			stoppedExecutors: [executorSha, f.interrupted.executorSha],
 			dispatch: "dispatched",
 			previous: "stopped",
 			deploy: "unreserved",
@@ -396,6 +498,8 @@ export function history(t, { f, local, previous }, scenario) {
 			},
 		},
 	};
+	const account = t.mock.method(os, "userInfo", () => ({ homedir: root }));
+	syncBuiltinESMExports();
 	process.env.HOME = root;
 	process.env = {
 		PATH: env.PATH,
@@ -410,10 +514,12 @@ export function history(t, { f, local, previous }, scenario) {
 		NP_PROBE_PULL_SECRET: name,
 	};
 	t.after(() => {
+		account.mock.restore();
+		syncBuiltinESMExports();
 		process.env = env;
 		process.env.HOME = home;
 	});
-	const fence = join(dirname(inbox), "p3-6045-measurement");
+	const fence = join(dirname(inbox), "p3-6045-next-measurement");
 	return {
 		root,
 		inbox,
@@ -428,6 +534,7 @@ export function history(t, { f, local, previous }, scenario) {
 		data,
 		uid,
 		resourceVersion,
+		previousFence,
 		fence,
 	};
 }
@@ -448,6 +555,17 @@ export async function measure(t, h) {
 	};
 	const run = (command, ...args) => probe([command, "--dir", dir, ...args], io);
 	await run("render", "--run-id", "test2026");
+	if (h.state.issuer.previousTrialSha256 === h.state.issuer.trialSha256) {
+		// A second caller has a fresh run and directory but competes for the
+		// original installation's one slot, even with identical trial bytes.
+		const other = make(join(h.root, "second-run"));
+		const group = fs.readFileSync(join(h.fence, "group"));
+		await assert.rejects(
+			probe(["render", "--dir", other, "--run-id", "retry2026"], io),
+		);
+		assert(!fs.existsSync(join(other, "run.json")));
+		assert.deepEqual(fs.readFileSync(join(h.fence, "group")), group);
+	}
 	assert.equal(world.state.calls.filter(([name]) => name === "exec").length, 0);
 	const plan = JSON.parse(fs.readFileSync(join(dir, "run.json")));
 	assert.equal(plan.nodes.length, 4);

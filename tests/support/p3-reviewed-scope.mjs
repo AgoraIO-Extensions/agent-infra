@@ -313,19 +313,23 @@ export function fullSchedule({ until = at(30, 45), ...options } = {}) {
 	});
 }
 
-// All installation fields and both files are synthetic. Only the public
-// identification of the one historical review is shared with production.
-export const measurementFile = ".github/p3-measurement-6045.json";
+// All installation fields and files are synthetic. Only the public
+// identification of the two historical reviews is shared with production.
+export const interruptedFile = ".github/p3-measurement-6045.json";
+export const measurementFile = ".github/p3-next-measurement-6045.json";
 
 // The optional addition belongs to this reviewed checkout, not the tree
 // running the tests. Keep all other filesystem calls on their real paths.
-export function mockMeasurementCheckout(t, bytes) {
+export function mockMeasurementCheckout(t, bytes, interrupted) {
 	const extra = new URL("../../" + measurementFile, import.meta.url);
+	const prior = new URL("../../" + interruptedFile, import.meta.url);
 	const stat = fs.lstatSync;
 	const lookup = (file, ...args) => {
-		if (file?.href !== extra.href) return stat(file, ...args);
+		if (file?.href !== extra.href && file?.href !== prior.href)
+			return stat(file, ...args);
 		assert.deepEqual(args, [{ throwIfNoEntry: false }]);
-		return bytes && { size: bytes.length };
+		const entry = file.href === prior.href ? interrupted : bytes;
+		return entry && { size: entry.length };
 	};
 	if (t) {
 		const method = t.mock.method(fs, "lstatSync", lookup);
@@ -341,7 +345,21 @@ export function mockMeasurementCheckout(t, bytes) {
 }
 
 export function takeoverFixture(options) {
-	return measurementFixture({ ...options, takeoverStart: 1798470000000 });
+	return measurementFixture({ ...options, takeoverStart: at(20, 0) });
+}
+
+// The unaltered trial is admissible only in the intersection of the two
+// requests. The new executor still cannot start until its own actual merge.
+export function overlapFixture(options) {
+	return measurementFixture({
+		...options,
+		takeoverStart: at(18, 0),
+		mergedAt: at(19, 59),
+		now: at(20, 1),
+		change(record) {
+			record.expiresAt = at(39, 55);
+		},
+	});
 }
 
 export function measurementFixture(options = {}) {
@@ -353,6 +371,15 @@ export function measurementFixture(options = {}) {
 		gateId: 161706946087,
 		completedAt: Date.parse("2026-12-28T11:50:08Z"),
 		mergedAt: Date.parse("2026-12-28T11:51:35Z"),
+	};
+	const interruption = {
+		pr: 6176,
+		base: "c5df01699ba08283a139e134269d6018ad788b14",
+		reviewedHead: "a119c4b9703a28d59868dc74d56c93c9c0d768cd",
+		merge: "19d91011833e2f08cbbae62ce8d0c294b554a84e",
+		gateId: 161956338268,
+		completedAt: Date.parse("2026-12-28T18:50:35Z"),
+		mergedAt: Date.parse("2026-12-28T18:55:17Z"),
 	};
 	const previous = fullSchedule({
 		...options,
@@ -368,9 +395,24 @@ export function measurementFixture(options = {}) {
 	const { responses, reviewedHead, executorSha } = f;
 	const { acquire, ...workMs } = previous.record.workMs;
 	assert.equal(acquire, 15 * minute);
-	const proposal = {
+	const interrupted = {
 		purpose: "6045-p3-initial-measurement",
+		creation,
+		prepared: previous.record.prepared,
+		start: at(18, 0),
+		expiresAt: at(39, 55),
+		closeoutMs: previous.record.closeoutMs,
+		workMs: structuredClone(workMs),
+	};
+	const past = Buffer.from(JSON.stringify(interrupted, null, 2) + "\n");
+	const interruptedBlob = createHash("sha1")
+		.update("blob " + past.length + "\0")
+		.update(past)
+		.digest("hex");
+	const proposal = {
+		purpose: "6045-p3-next-measurement",
 		creation: structuredClone(creation),
+		interruption: structuredClone(interruption),
 		prepared: structuredClone(previous.record.prepared),
 		start,
 		expiresAt: start + 24 * 60 * minute,
@@ -398,6 +440,16 @@ export function measurementFixture(options = {}) {
 	const history = (name) =>
 		"commits?sha=" + executorSha + "&path=" + name + "&per_page=2";
 	responses.set(history(path), [{ sha: creation.merge }]);
+	responses.set(history(interruptedFile), [
+		{ sha: interruption.merge, parents: [{ sha: interruption.base }] },
+	]);
+	responses.set("contents/" + interruptedFile + "?ref=" + interruption.merge, {
+		type: "file",
+		path: interruptedFile,
+		sha: interruptedBlob,
+		encoding: "base64",
+		content: past.toString("base64"),
+	});
 	responses.set(
 		"contents/" + path + "?ref=" + creation.merge,
 		previous.get("contents/" + path + "?ref=" + creation.merge),
@@ -444,6 +496,23 @@ export function measurementFixture(options = {}) {
 		record,
 		proposal,
 		priorReview,
+		interrupted: {
+			bytes: past,
+			executorSha: interruption.merge,
+			blob: interruptedBlob,
+			record: interrupted,
+			reviewId: digest([
+				repo,
+				interruptedFile,
+				String(interruption.pr),
+				interruption.reviewedHead,
+				String(interruption.gateId),
+				String(interruption.completedAt),
+				interruption.merge,
+				String(interruption.mergedAt),
+				interruptedBlob,
+			]),
+		},
 		blob,
 		mergedAt,
 	};

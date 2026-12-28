@@ -11,14 +11,21 @@ import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.
 const repository = "AgoraIO-Extensions/agent-infra";
 const api = `https://api.github.com/repos/${repository}`;
 const path = ".github/p3-remaining-6045.json";
-export const measurementPath = ".github/p3-measurement-6045.json";
-// Historical public provenance only. No installation or delivery identifier
-// belongs in the second review. Its binding comes from this exact addition.
+export const interruptedPath = ".github/p3-measurement-6045.json";
+export const measurementPath = ".github/p3-next-measurement-6045.json";
+// Immutable public history. Neither stopped executor can authorize a step;
+// only the first one is the origin of the registered acquisition.
 const creation = Object.freeze({
 	pr: 6167, base: "595b341e1ad18e21d1752b3e4149845ef08d5f4e",
 	reviewedHead: "50aa71a306f70f43982cc0074c6065dd91a4a470",
 	merge: "ab3a15ee036bf95ee82814da3afae2d7a6ff5776",
 	gateId: 161706946087, completedAt: Date.parse("2026-12-28T11:50:08Z"), mergedAt: Date.parse("2026-12-28T11:51:35Z"),
+});
+const interruption = Object.freeze({
+	pr: 6176, base: "c5df01699ba08283a139e134269d6018ad788b14",
+	reviewedHead: "a119c4b9703a28d59868dc74d56c93c9c0d768cd",
+	merge: "19d91011833e2f08cbbae62ce8d0c294b554a84e",
+	gateId: 161956338268, completedAt: Date.parse("2026-12-28T18:50:35Z"), mergedAt: Date.parse("2026-12-28T18:55:17Z"),
 });
 const postInstallPath = ".github/p3-post-install-6045-ordinary.json";
 const pairPaths = {
@@ -39,7 +46,7 @@ const actions = [
 ] as const;
 export type P3Action = typeof actions[number];
 type Get = (path: string) => any;
-type Addition = { blob: string; bytes: Buffer; previous?: Buffer };
+type Addition = { blob: string; bytes: Buffer; previous?: Buffer; interrupted?: Buffer };
 type VerifyLocal = (base: unknown, head: string, pr: number, mergedAt: number) => Addition;
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const commit = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/u.test(value);
@@ -108,17 +115,22 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 	assert(original.startsWith("100644 blob ") && original === text("ls-tree", "-z", parent, "--", originalPath) &&
 		text("cat-file", "-t", originalMerge + ":" + originalPath) === "blob\n");
 	const blob = gitBlob(bytes);
-	const previous = file === measurementPath ? readFileSync(new URL("../../" + path, import.meta.url)) : undefined;
-	if (previous) {
-		assert(text("rev-parse", creation.merge + "^@") === creation.base + "\n" &&
-			text("ls-tree", "-z", creation.merge, "--", path) === `100644 blob ${gitBlob(previous)}\t${path}\0`);
+	const prior = file === measurementPath ? historicalFiles() : undefined;
+	if (prior) {
+		for (const [origin, name, contents] of [
+			[creation, path, prior.previous], [interruption, interruptedPath, prior.interrupted],
+		] as const) {
+			assert(text("rev-parse", origin.merge + "^@") === origin.base + "\n" &&
+				text("ls-tree", "-z", origin.merge, "--", name) === `100644 blob ${gitBlob(contents)}\t${name}\0` &&
+				git("cat-file", "blob", origin.merge + ":" + name).equals(contents));
+		}
 	}
 	const singleAddition = (head: string) => {
 		assert(text("cat-file", "-t", head) === "commit\n");
 		assert(history(head, file) === head && history(head, originalPath) === originalMerge);
-		if (previous) assert(history(head, path) === creation.merge &&
-			text("rev-parse", head + "^@") === parent + "\n" && text("ls-tree", "-z", head, "--", path) ===
-			text("ls-tree", "-z", creation.merge, "--", path));
+		if (prior) assert(history(head, path) === creation.merge && history(head, interruptedPath) === interruption.merge &&
+			text("rev-parse", head + "^@") === parent + "\n" && text("ls-tree", "-z", head, "--", path, interruptedPath) ===
+			text("ls-tree", "-z", interruption.merge, "--", path, interruptedPath));
 		assert(text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
 			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--") ===
 			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${file}\0`);
@@ -131,21 +143,30 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 		assert(base === parent);
 		singleAddition(head);
 		assert(text("merge-base", "--all", head, merge) === parent + "\n");
-		return { blob, bytes, previous };
+		return { blob, bytes, ...prior };
 	};
 }
 
-// A missing second addition selects only the original, exact merge. A
-// malformed or unreadable addition must never fall back to the expired one.
+const localFile = (file: string) => new URL("../../" + file, import.meta.url);
+const present = (file: string) => !!lstatSync(localFile(file), { throwIfNoEntry: false });
+
+function historicalFiles() {
+	return { previous: readFileSync(localFile(path)), interrupted: readFileSync(localFile(interruptedPath)) };
+}
+
+// A retired or unreadable measurement must not reselect the creation path.
+// Keep checking the original intake protocol on trees predating both files.
 function checkoutAddition() {
-	const file = new URL("../../" + measurementPath, import.meta.url);
-	const previous = readFileSync(new URL("../../" + path, import.meta.url));
-	if (!lstatSync(file, { throwIfNoEntry: false })) return { file: path, bytes: previous } as const;
-	return { file: measurementPath, bytes: readFileSync(file), previous } as const;
+	if (!present(measurementPath)) {
+		assert(!present(interruptedPath));
+		return { file: path, bytes: readFileSync(localFile(path)) } as const;
+	}
+	assert(present(interruptedPath));
+	return { file: measurementPath, bytes: readFileSync(localFile(measurementPath)), ...historicalFiles() } as const;
 }
 
 export function hasReviewedMeasurement() {
-	return !!lstatSync(new URL("../../" + measurementPath, import.meta.url), { throwIfNoEntry: false });
+	return present(interruptedPath) || present(measurementPath);
 }
 
 export function localMeasurementScope(action: "configuration" | "materials") {
@@ -153,7 +174,7 @@ export function localMeasurementScope(action: "configuration" | "materials") {
 		env: probeGitEnvironment, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
 	}).trimEnd();
 	const scope = currentP3Scope(head, action);
-	assert(scope.creation, invalid);
+	assert(scope.creation && scope.interruption, invalid);
 	return scope;
 }
 
@@ -177,6 +198,8 @@ function publicFiles(get: Get, number: number, reviewedHead: string, executorSha
 }
 
 function publicMeasurement(get: Get, merge: string, base: string, head: string): Addition {
+	const stopped = only(get(`commits?sha=${merge}&path=${interruptedPath}&per_page=2`));
+	assert(stopped.sha === interruption.merge && only(stopped.parents).sha === interruption.base);
 	const addition = only(get(`commits?sha=${merge}&path=${measurementPath}&per_page=2`));
 	const reviewed = get(`commits/${head}`);
 	const file = only(reviewed.files);
@@ -186,7 +209,7 @@ function publicMeasurement(get: Get, merge: string, base: string, head: string):
 		commit(reviewed.commit.tree.sha) && addition.commit.tree.sha === reviewed.commit.tree.sha &&
 		file.filename === measurementPath && file.status === "added" && commit(file.sha));
 	return { bytes: publicContent(get, measurementPath, head, file.sha), blob: file.sha,
-		previous: publicContent(get, path, creation.merge) };
+		previous: publicContent(get, path, creation.merge), interrupted: publicContent(get, interruptedPath, interruption.merge) };
 }
 
 function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
@@ -211,7 +234,7 @@ function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
 // A later edit, deletion or re-addition cannot start another window. Only
 // this addition's own merge may execute it, so no record predicts its SHA.
 function reviewedAddition(get: Get, executorSha: string, action: P3Action, verifyLocal?: VerifyLocal) {
-	assert(commit(executorSha));
+	assert(commit(executorSha) && executorSha !== creation.merge && executorSha !== interruption.merge);
 	const merge = executorSha;
 	// Intake retains the original public histories and file reads even
 	// when the publisher also has the full local object store.
@@ -224,12 +247,13 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 		assert((!measured || (prior === creation.merge && action !== "acquire")) && history(originalPath) === originalMerge);
 	}
 	const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
-	const { blob, bytes, previous }: Addition = !publicProof ? local! : measured
+	const { blob, bytes, previous, interrupted }: Addition = !publicProof ? local! : measured
 		? publicMeasurement(get, merge, pr.base.sha, reviewedHead) : publicFiles(get, pr.number, reviewedHead, executorSha);
 	if (local && publicProof) assert(local.blob === blob && local.bytes.equals(bytes));
 	if (previous) {
-		assert(pr.number !== creation.pr && reviewedHead !== creation.reviewedHead && merge !== creation.merge &&
-			gate.id !== creation.gateId && completedAt >= creation.mergedAt);
+		assert(interrupted && pr.number !== 6175 && completedAt >= interruption.mergedAt);
+		for (const retired of [creation, interruption]) assert(pr.number !== retired.pr &&
+			![merge, reviewedHead].some(sha => sha === retired.reviewedHead || sha === retired.merge) && gate.id !== retired.gateId);
 		if (gate.pull_requests?.length) {
 			const link = only(gate.pull_requests);
 			assert(link.number === pr.number && link.url === `${api}/pulls/${pr.number}` && link.head.sha === reviewedHead &&
@@ -240,7 +264,7 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 	// original before comparing this identifier across the existing handoff.
 	const reviewId = digest([repository, previous ? measurementPath : path, String(pr.number), reviewedHead, String(gate.id),
 		String(completedAt), merge, String(mergedAt), blob]);
-	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous };
+	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted };
 }
 
 // The local submitter supplies its original synchronous repository GET and
@@ -279,29 +303,44 @@ function remaining(bytes: Buffer) {
 	return expected;
 }
 
-function scopeTerms(bytes: Buffer, first: number, mergedAt: number, previous?: Buffer) {
+function retiredReview(anchor: typeof creation | typeof interruption, file: string, contents: Buffer) {
+	const blob = gitBlob(contents);
+	const reviewId = digest([repository, file, String(anchor.pr), anchor.reviewedHead, String(anchor.gateId),
+		String(anchor.completedAt), anchor.merge, String(anchor.mergedAt), blob]);
+	return Object.freeze({ executorSha: anchor.merge, reviewId, blob });
+}
+
+function scopeTerms(bytes: Buffer, first: number, mergedAt: number, previous?: Buffer, interrupted?: Buffer) {
 	const record = remaining(previous ?? bytes);
 	const { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
 		workMs, closeoutMs } = record;
 	let { start: requestedStart, expiresAt } = record;
-	let historical: { executorSha: string; reviewId: string; blob: string; start: number; expiresAt: number } | undefined;
+	type History = ReturnType<typeof retiredReview> & { start: number; expiresAt: number };
+	let historical: History | undefined;
+	let stopped: History | undefined;
 	if (previous) {
+		assert(interrupted);
 		const { start, expiresAt: end } = JSON.parse(bytes.toString("utf8"));
 		// The acquisition was consumed. Only the remaining fifteen allocations
 		// are reviewed, without a new binding, clock credit or sub-allocation.
 		const { acquire: _used, ...steps } = workMs;
-		const next = { purpose: "6045-p3-initial-measurement", creation, prepared: record.prepared,
+		const past = JSON.parse(interrupted.toString("utf8"));
+		const prior = { purpose: "6045-p3-initial-measurement", creation, prepared: record.prepared,
+			start: past.start, expiresAt: past.expiresAt, closeoutMs, workMs: steps };
+		assert(positive(past.start) && positive(past.expiresAt) && Math.max(interruption.mergedAt, past.start) < past.expiresAt &&
+			past.expiresAt - past.start <= 86_400_000 && interrupted.equals(Buffer.from(JSON.stringify(prior, null, 2) + "\n")));
+		stopped = Object.freeze({ ...retiredReview(interruption, interruptedPath, interrupted),
+			start: Math.max(interruption.mergedAt, past.start), expiresAt: past.expiresAt });
+		const next = { purpose: "6045-p3-next-measurement", creation, interruption, prepared: record.prepared,
 			start, expiresAt: end, closeoutMs, workMs: steps };
 		// The old calendar is historical, not an authority or a waiting period.
 		// Only the new merge can run. Before render the original holders must
 		// independently establish retirement and the exclusive group fence.
 		assert(first > 0 && positive(start) && positive(end) && end > start &&
 			end - start <= 86_400_000 && bytes.equals(Buffer.from(JSON.stringify(next, null, 2) + "\n")));
-		const blob = gitBlob(previous);
-		const reviewId = digest([repository, path, String(creation.pr), creation.reviewedHead, String(creation.gateId),
-			String(creation.completedAt), creation.merge, String(creation.mergedAt), blob]);
-		historical = Object.freeze({ executorSha: creation.merge, reviewId, blob, start: Math.max(creation.mergedAt, requestedStart), expiresAt });
-		assert(historical.start < expiresAt && (!mergedAt || mergedAt >= historical.start));
+		historical = Object.freeze({ ...retiredReview(creation, path, previous), start: Math.max(creation.mergedAt, requestedStart), expiresAt });
+		assert(historical.start < expiresAt && historical.start <= interruption.mergedAt &&
+			(!mergedAt || mergedAt > interruption.mergedAt));
 		requestedStart = start;
 		expiresAt = end;
 	}
@@ -320,7 +359,7 @@ function scopeTerms(bytes: Buffer, first: number, mergedAt: number, previous?: B
 	const beforeFinal = lead(interleaved ? actions.indexOf("probe") : first);
 	const deadline = finalStart - beforeFinal;
 	return { beforeFinal, terms: { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
-		start, expiresAt, closeoutMs, deadline, applyDeadline, ...(historical && { creation: historical, requestedStart }) } };
+		start, expiresAt, closeoutMs, deadline, applyDeadline, ...(historical && { creation: historical, interruption: stopped, requestedStart }) } };
 }
 
 // A later stage uses the same authenticated object and the same absolute
@@ -331,8 +370,8 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
-		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous } = reviewedAddition(get, executorSha, action, verifyLocal);
-		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt, previous);
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous, interrupted } = reviewedAddition(get, executorSha, action, verifyLocal);
+		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt, previous, interrupted);
 		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
 		if (continuation) assert(action === continuation);
 		else checkSchedule(scope, beforeFinal, now);
@@ -344,7 +383,8 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 // at the fixed creation merge, in addition to the current reviewed file.
 function verifyCheckout(addition: ReturnType<typeof checkoutAddition>, scope: P3Scope) {
 	assert(gitBlob(addition.bytes) === scope.blob &&
-		(addition.previous ? gitBlob(addition.previous) === scope.creation?.blob : !scope.creation));
+		(addition.previous ? gitBlob(addition.previous) === scope.creation?.blob &&
+				gitBlob(addition.interrupted) === scope.interruption?.blob : !scope.creation && !scope.interruption));
 }
 
 // Freeze and Resolve run separately. The parent verifies each source,
@@ -383,10 +423,10 @@ export function reviewedPrepareClock(executorSha: string, version: string, revie
 // only that job's PR response, time budget and independently supplied pack.
 function archiveAddition(executorSha: string, action: "precheck" | "publish" | "apply",
 	addition: ReturnType<typeof checkoutAddition>, start: number, end: number): VerifyLocal {
-	const { file, bytes, previous } = addition;
+	const { file, bytes, previous, interrupted } = addition;
 	return (base, head, pr, mergedAt) => {
 		assert(commit(base) && base !== head && base !== executorSha && head !== executorSha);
-		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt, previous);
+		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt, previous, interrupted);
 		checkSchedule(terms, beforeFinal, start);
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(performance.now() < end);
@@ -421,8 +461,8 @@ export function readPublisherP3Scope(reader: PublisherReads, executorSha: string
 	assert(publisherActions.includes(action));
 	const start = Date.now();
 	const root = localRoot(executorSha, end, false);
-	const { bytes, previous, file } = checkoutAddition();
-	const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), 0, previous);
+	const { bytes, previous, interrupted, file } = checkoutAddition();
+	const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), 0, previous, interrupted);
 	assert(terms.bindingSha256 === caller.bindingSha256);
 	const taskDeadline = Math.min(terms.expiresAt, caller.expiresAt ?? terms.expiresAt) - (terms.expiresAt - terms.deadline);
 	const check = () => {
@@ -488,8 +528,8 @@ function publisherScope(executorSha: string, action: P3Action, end: number) {
 	assert(scope.executorSha === executorSha && scope.action === action && positive(taskDeadline) &&
 		taskDeadline <= scope.deadline && /^[a-f0-9]{64}$/u.test(stamp) &&
 		Number.isSafeInteger(remaining) && remaining >= 0 && performance.now() < end);
-	const { bytes, previous } = checkoutAddition();
-	const { beforeFinal, terms } = scopeTerms(bytes, actions.indexOf(action), scope.start, previous);
+	const { bytes, previous, interrupted } = checkoutAddition();
+	const { beforeFinal, terms } = scopeTerms(bytes, actions.indexOf(action), scope.start, previous, interrupted);
 	if (previous || scope.creation) assert(isDeepStrictEqual(terms.creation, scope.creation) &&
 		Object.entries(terms).every(([key, value]) => isDeepStrictEqual(Reflect.get(scope, key), value)));
 	assert(gitBlob(bytes) === scope.blob && Date.now() < taskDeadline);
@@ -584,16 +624,19 @@ function postInstallAddition(executorSha: string, end: number, provider?: PairPr
 	assert(history(executorSha, originalPath) === originalMerge && history(install, originalPath) === originalMerge &&
 		history(merge, path) === install);
 	const installed = text("ls-tree", "-z", install, "--", path);
-	// Read both entries in the same tree observation. The optional
-	// measurement sorts before the original remaining-work entry.
-	const entries = text("ls-tree", "-z", executorSha, "--", measurementPath, path);
+	// Only the new measurement can lead to an installed Apply. A removal
+	// must not turn a stopped or partial chain into an older installation.
+	const entries = text("ls-tree", "-z", executorSha, "--", interruptedPath, measurementPath, path);
 	assert(installed.startsWith("100644 blob ") && text("cat-file", "-t", install + ":" + path) === "blob\n" &&
 		entries.endsWith(installed));
-	const measured = entries.slice(0, -installed.length);
-	const measurement = measured ? history(executorSha, measurementPath) : undefined;
-	if (measurement) assert(install === creation.merge && measured.startsWith("100644 blob ") &&
-		history(merge, measurementPath) === measurement && history(measurement, path) === creation.merge &&
-		text("ls-tree", "-z", measurement, "--", measurementPath) === measured);
+	const measurement = install === creation.merge ? history(executorSha, measurementPath) : undefined;
+	if (measurement) {
+		const prior = text("ls-tree", "-z", interruption.merge, "--", interruptedPath);
+		const current = text("ls-tree", "-z", measurement, "--", measurementPath);
+		assert(prior.startsWith("100644 blob ") && current.startsWith("100644 blob ") && entries === prior + current + installed &&
+			history(executorSha, interruptedPath) === interruption.merge && history(merge, measurementPath) === measurement &&
+			history(measurement, interruptedPath) === interruption.merge && history(measurement, path) === creation.merge);
+	} else assert(entries === installed);
 	const bytes = git("cat-file", "blob", executorSha + ":" + file);
 	const record = JSON.parse(bytes.toString("utf8"));
 	if (provider === undefined) assert(record.purpose === "6045-p3-post-install-ordinary");
@@ -602,7 +645,7 @@ function postInstallAddition(executorSha: string, end: number, provider?: PairPr
 	const verify = localAddition(root, merge, bytes, file);
 	const verifyLocal = (base: unknown, head: string) => {
 		const addition = verify(base, head);
-		if (measurement) assert(history(head, measurementPath) === measurement);
+		if (measurement) assert(history(head, measurementPath) === measurement && history(head, interruptedPath) === interruption.merge);
 		assert(history(head, path) === install &&
 			text("ls-tree", "-z", executorSha, "--", file) ===
 			`100644 blob ${addition.blob}\t${file}\0`);
