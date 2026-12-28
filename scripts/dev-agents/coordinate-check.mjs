@@ -778,6 +778,7 @@ const cli =
 function machines(run, held, previous) {
 	const hosts = {};
 	const workspaces = {};
+	const reviewers = new Map();
 	let chats;
 	for (const name of Object.keys(limits.developers)) {
 		let developers = 0;
@@ -808,6 +809,18 @@ function machines(run, held, previous) {
 						active.get(row.orcaSessionId) === workspace,
 				);
 				active.set(row.orcaSessionId, workspace);
+				if (match?.[1] === "review") {
+					// A second occupant, even on the other host, is ambiguous.
+					reviewers.set(
+						workspace,
+						reviewers.has(workspace) || row.agent !== reviewAgent
+							? null
+							: {
+									endpoint: `structured:${row.orcaSessionId}`,
+									tree: row.worktreeId,
+								},
+					);
+				}
 			}
 			check(!result.truncated);
 			// agent list includes open chats even when their last turn is done.
@@ -818,10 +831,9 @@ function machines(run, held, previous) {
 						(row) =>
 							row.hostId === "local" &&
 							row.workspace === reviewBot &&
-							row.kind === "chat" &&
-							row.agent === reviewAgent,
+							row.kind === "chat",
 					)
-					.map((row) => row.orcaSessionId);
+					.map(({ orcaSessionId: id, agent }) => ({ id, agent }));
 			workspaces[name] = [...active.values()];
 			developers = workspaces[name].filter((w) => w.startsWith("dev-")).length;
 		} catch {
@@ -829,6 +841,8 @@ function machines(run, held, previous) {
 			workspaces[name] = [
 				...new Set([...active.values(), ...(previous?.[name] ?? [])]),
 			];
+			for (const workspace of workspaces[name])
+				if (workspace.startsWith("review-")) reviewers.set(workspace, null);
 			continue;
 		}
 		hosts[name] = { developers };
@@ -837,6 +851,7 @@ function machines(run, held, previous) {
 		hosts,
 		workspaces,
 		chats,
+		reviewers,
 		owners: new Set(Object.values(workspaces).flat()),
 	};
 }
@@ -870,7 +885,75 @@ function reviewItems(run, url) {
 	return result;
 }
 
-function reviewChat(result, number, url, chats, prior) {
+const dispatchId = (id) => typeof id === "string" && /^ctx_[0-9a-f]+$/.test(id);
+
+// An Item can keep its original link after a follow-up or link both
+// dispatches. Require one chain, independent of link order. Keep only its tip.
+function reviewWorker(run, number, links, prior, reserve, live) {
+	const ids = new Set(links.map((link) => link.ref));
+	if (prior) ids.add(prior.dispatch);
+	const parents = new Map();
+	let latest;
+	let runId;
+	let workspace;
+	for (const id of ids) {
+		check(dispatchId(id));
+		reserve(id);
+		const { ok, result } = JSON.parse(
+			run(cli, [
+				"orchestration",
+				"worker-show",
+				"--dispatch",
+				id,
+				"--environment",
+				"local",
+				"--full",
+				"--json",
+			]),
+		);
+		check(ok === true && result?.dispatch && result.worker);
+		const { dispatch, worker } = result;
+		runId ??= dispatch.runId;
+		workspace ??= worker.worktreeId;
+		conflict(
+			dispatch.id === id &&
+				worker.dispatchId === id &&
+				worker.startOptions.agent === reviewAgent &&
+				typeof runId === "string" &&
+				runId &&
+				dispatch.runId === runId &&
+				(dispatch.followUpOf === null || dispatchId(dispatch.followUpOf)) &&
+				worker.worktreeId === workspace &&
+				workspace.endsWith(`/review-${number}`),
+		);
+		parents.set(id, {
+			followUpOf: dispatch.followUpOf,
+			followedBy: dispatch.followedBy,
+		});
+		if (dispatch.followedBy === null) {
+			conflict(!latest);
+			check(["dispatched", "completed"].includes(dispatch.status));
+			if (live !== undefined)
+				conflict(
+					live?.tree === workspace &&
+						live.endpoint === result.terminalResource?.endpointIncarnation,
+				);
+			latest = id;
+		} else ids.add(dispatch.followedBy);
+	}
+	let cursor = latest;
+	while (parents.has(cursor)) {
+		const { followUpOf } = parents.get(cursor);
+		parents.delete(cursor);
+		if (parents.has(followUpOf))
+			conflict(parents.get(followUpOf).followedBy === cursor);
+		cursor = followUpOf;
+	}
+	conflict(latest && !parents.size && !ids.has(cursor));
+	return latest;
+}
+
+function reviewChat({ result, number, url, chats, prior, run, reserve, live }) {
 	const ref = `AgoraIO-Extensions/agent-infra#${number}`;
 	const [item] = result.items;
 	const { owner, assignee, chat, links, status, closedAt } = item;
@@ -885,7 +968,7 @@ function reviewChat(result, number, url, chats, prior) {
 			assignee.botId === result.botId &&
 			assignee.name === reviewBot &&
 			link.ref === ref &&
-			chat.kind === "chat" &&
+			(chat.kind === "chat" || chat.kind === "home") &&
 			(!prior?.reviewChat || prior.reviewChat === chat.id),
 	);
 	// The PR link owns the ref. Orca can omit its cached GitHub snapshot.
@@ -901,16 +984,38 @@ function reviewChat(result, number, url, chats, prior) {
 			typeof chat.id === "string" &&
 			/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(chat.id),
 	);
-	if (!chats.includes(chat.id)) throw new Error("missing");
-	conflict(chats.indexOf(chat.id) === chats.lastIndexOf(chat.id));
-	return chat.id;
+	const matches = chats.filter((entry) => entry.id === chat.id);
+	if (!matches.length) throw new Error("missing");
+	conflict(matches.length === 1);
+	const dispatches = links.filter((l) => l.kind === "dispatch");
+	if (!dispatches.length) {
+		// A legacy dsh chat is itself the exclusive reviewer. A coordinator
+		// without a Worker link must never silently become the reviewer.
+		conflict(chat.kind === "chat" && !prior?.reviewWorker);
+		if (matches[0].agent !== reviewAgent) throw new Error("missing");
+		reserve(chat.id);
+		conflict(live === undefined);
+		return { id: chat.id };
+	}
+	check(positive(item.number));
+	conflict(!prior?.reviewWorker || prior.reviewWorker.item === item.number);
+	reserve(item.number);
+	const dispatch = reviewWorker(
+		run,
+		number,
+		dispatches,
+		prior?.reviewWorker,
+		reserve,
+		live,
+	);
+	return { id: chat.id, worker: { item: item.number, dispatch } };
 }
 
-// Resolve every candidate before emitting anything so both sides of a
-// shared-chat conflict are held, regardless of PR order.
-function reviewBindings(active, run, chats, owners, previous) {
+// Resolve every candidate before emitting anything. Coordinators may be
+// shared, but an Item, Dispatch or legacy reviewer belongs to just one PR.
+function reviewBindings(active, run, chats, reviewers, previous) {
 	const bindings = new Map();
-	const byChat = new Map();
+	const contexts = new Map();
 	for (const row of active) {
 		if (row.draft) continue;
 		const prior = previous?.pulls[row.number];
@@ -934,12 +1039,25 @@ function reviewBindings(active, run, chats, owners, previous) {
 			}
 			binding.observed = true;
 			conflict(row.agent !== reviewAgent);
-			const id = reviewChat(result, row.number, url, chats, prior);
-			const other = byChat.get(id);
-			if (other) other.reason = "review-chat-conflict";
-			byChat.set(id, binding);
-			conflict(!other && !owners.has(`review-${row.number}`));
-			binding.id = id;
+			function reserve(key) {
+				const other = contexts.get(key);
+				if (other) other.reason = "review-chat-conflict";
+				contexts.set(key, binding);
+				conflict(!other);
+			}
+			Object.assign(
+				binding,
+				reviewChat({
+					result,
+					number: row.number,
+					url,
+					chats,
+					prior,
+					run,
+					reserve,
+					live: reviewers.get(`review-${row.number}`),
+				}),
+			);
 		} catch (error) {
 			const reason = ["conflict", "closed", "missing"].includes(error?.message)
 				? error.message
@@ -1083,6 +1201,7 @@ function planOpenPull(row, prior, owners, propose, events) {
 				ci: row.ci,
 				bot: reviewBot,
 				chat: row.reviewChat,
+				...row.reviewWorker,
 			});
 		return;
 	}
@@ -1095,7 +1214,7 @@ function planOpenPull(row, prior, owners, propose, events) {
 				workspace: review,
 				...(row.agent === reviewAgent
 					? { agent: "codex" }
-					: { agent: reviewAgent, bot: reviewBot, chat: "new" }),
+					: { agent: reviewAgent, bot: reviewBot }),
 			};
 	if (owners.has(dev) || owners.has(review)) {
 		// A developer may still be finishing when the PR opens. Defer only
@@ -1117,7 +1236,7 @@ function decide(facts, previous, run) {
 	const { round, readAt } = facts;
 	const held = [...facts.held];
 	const output = { round, readAt, events: [], sessions: [], held };
-	const { hosts, workspaces, owners, chats } = machines(
+	const { hosts, workspaces, owners, chats, reviewers } = machines(
 		run,
 		held,
 		previous?.workspaces,
@@ -1147,19 +1266,19 @@ function decide(facts, previous, run) {
 			row.queued = true;
 			if (!event && prior?.queued) return;
 		} else if (task.role === "dev") hosts[target].developers++;
-		else if (task.chat === "new") row.reviewReserved = true;
+		else if (task.bot === reviewBot) row.reviewReserved = true;
 		output.events.push(
 			event ?? {
 				type: prior.handoff ? "owner-finished" : "capacity-available",
 				workspace: task.workspace,
 			},
 		);
-		output.sessions.push({ ...task, placement: target });
+		output.sessions.push({ ...task, kind: "worker", placement: target });
 	}
 
 	planDeployments(facts, previous, next, propose);
 	const active = Object.values(facts.pulls).filter((p) => p.state === "open");
-	const bindings = reviewBindings(active, run, chats, owners, previous);
+	const bindings = reviewBindings(active, run, chats, reviewers, previous);
 	const pending = Object.values(next.pulls).filter(
 		(p) =>
 			p.state === "merged" &&
@@ -1197,6 +1316,8 @@ function decide(facts, previous, run) {
 			queued: false,
 			waitTag: false,
 			reviewChat: (!binding?.reason && binding?.id) || prior?.reviewChat,
+			reviewWorker:
+				(!binding?.reason && binding?.worker) || prior?.reviewWorker,
 			reviewReserved: prior?.reviewReserved || binding?.observed,
 		};
 		next.pulls[row.number] = current;

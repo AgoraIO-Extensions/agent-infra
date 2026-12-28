@@ -79,7 +79,10 @@ node scripts/dev-preflight.mjs plan   # 不再带 node 字段
 
 ## 适用性
 
-交付协调和上线负责人按 [AGENTS.md「交付方式」](../../AGENTS.md#交付方式) 安排独立的 Orca 会话。授权范围和停用的旧流程见
+交付协调和上线负责人按 [AGENTS.md「交付方式」](../../AGENTS.md#交付方式) 在原负责聊天下派子 Worker。
+[`coordinate-check.mjs`](../../scripts/dev-agents/coordinate-check.mjs) 只给建议。`sessions` 中的 `kind: "worker"` 表示先查重再派工。
+复审事件的 `bot`、`chat` 指向原负责人，有 `item` 和 `dispatch` 时按该 Item 交回，由原聊天核对派单后续做。
+旧评审聊天保留原绑定。授权范围和停用的旧流程见
 [工作流 Spec §6](../architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)。
 下文涉及旧巡检、接替和通知的说明仅供核对既有记录。当前任务按 [deliver 第 3 步](../../.agents/skills/deliver/SKILL.md#3-接手)交接。
 
