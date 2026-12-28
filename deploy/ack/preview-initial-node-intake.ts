@@ -11,26 +11,18 @@ type Binding = Readonly<{
 	name: string; path: string; key: ".dockerconfigjson"; image: string;
 }>;
 type Decision = { binding: Binding; validFrom: number; expiresAt: number };
-// The project and the supplier identify the same current pull grant by
-// its non-secret revision. Only the supplier needs the original file.
+// The supplier binds this installation's current project grant to the
+// delivery by its non-secret revision. Only the supplier reads the original.
 type Project = Decision & { pullRevision: string; pullOnly: true; current: true; inventory: "local"; upstream: false };
-type Protection = Decision & {
-	holder: "admission" | "cache"; outsideGroup: 0; inFlight: 0;
-	stopNewUse: true; keepOnDisconnect: true; exclusiveCloseout: true;
-};
 type Delivery = Decision & { pullRevision: string; inboxFile: string; itemSha256: string };
 type Taken = Delivery & { state: "taken"; challenge: string };
 type Status = Taken | (Delivery & { state: "unclaimed" }) | { state: "pending" | "unknown" };
 
-// Bound only by the protected installer at startup. Each reader resolves the
-// original operation at its own authority. No local record is a grant. The
-// supplier must atomically check the live holds and consume the operation
-// once, even if the response is lost. lookup is the independent counterpart,
-// never a retry of take. Neither callback transports material bytes.
+// Only the protected launcher binds the supplier's current grant, independent
+// readback and single claim. Registration and revocation stay with the supplier.
+// Neither a local journal nor the presence of an inbox file is a grant.
 export type InitialNodeIntake = {
 	project: (operation: string) => Project;
-	admission: (operation: string) => Protection;
-	cache: (operation: string) => Protection;
 	lookup: (operation: string) => Status;
 	take: (operation: string, challenge: string) => Taken;
 };
@@ -44,14 +36,13 @@ export function provideInitialNodeIntake(source: InitialNodeIntake) {
 	closed = true;
 	assert(first, invalid);
 	plain(source);
-	const { project, admission, cache, lookup, take } = source;
-	const methods = [project, admission, cache, lookup, take];
+	const { project, lookup, take } = source;
+	const methods = [project, lookup, take];
 	assert(methods.every(method => typeof method === "function" && !isAsyncFunction(method) && !isProxy(method)) &&
 		new Set(methods).size === methods.length, invalid);
-	connection = Object.freeze({ project, admission, cache, lookup, take });
+	connection = Object.freeze({ project, lookup, take });
 	closed = false;
-	// Revocation or loss of the channel prevents further use. This never
-	// releases a hold, including after expiry or an unanswered take.
+	// Disconnect stops new work. It never resets an unanswered claim.
 	return () => { closed = true; };
 }
 
@@ -104,18 +95,22 @@ export function bindInitialNodeIntake(scope: P3Scope) {
 		check();
 		const project = channel.project(operation);
 		plain(project);
-		const { pullRevision } = project;
+		const { pullRevision, validFrom: grantStart, expiresAt: grantEnd } = project;
 		assert(typeof pullRevision === "string" && pullRevision.trim() && pullRevision === pullRevision.trim(), invalid);
-		verify(project, { pullRevision, pullOnly: true, current: true, inventory: "local", upstream: false });
-		for (const holder of ["admission", "cache"] as const) {
-			verify(channel[holder](operation), {
-				holder, outsideGroup: 0, inFlight: 0, stopNewUse: true, keepOnDisconnect: true, exclusiveCloseout: true,
-			});
-		}
+		const grant = { pullRevision, pullOnly: true, current: true, inventory: "local", upstream: false };
+		verify(project, grant);
+		// A taken delivery stays queryable after withdrawal. Check the original
+		// grant separately before opening it and before each installation write.
+		const checkGrant = () => {
+			check();
+			const current = channel.project(operation);
+			verify(current, grant);
+			assert(current.validFrom === grantStart && current.expiresAt === grantEnd, invalid);
+		};
 		const status = channel.lookup(operation);
 		plain(status);
 		assert(status.state === "unclaimed", invalid);
-		const { itemSha256 } = status;
+		const { itemSha256, validFrom, expiresAt } = status;
 		assert(typeof itemSha256 === "string" && /^[a-f0-9]{64}$/u.test(itemSha256), invalid);
 		const delivery = { pullRevision, itemSha256, inboxFile };
 		verify(status, { ...delivery, state: "unclaimed" });
@@ -125,12 +120,12 @@ export function bindInitialNodeIntake(scope: P3Scope) {
 		const expected = { ...delivery, state: "taken", challenge };
 		const answer = channel.take(operation, challenge);
 		verify(answer, expected);
-		const { validFrom, expiresAt } = answer;
+		assert(answer.validFrom === validFrom && answer.expiresAt === expiresAt, invalid);
 		const original = channel.lookup(operation);
 		plain(original);
 		assert(original !== answer && original.state === "taken", invalid);
 		verify(original, expected);
 		assert(original.validFrom === validFrom && original.expiresAt === expiresAt, invalid);
-		return { itemSha256, check };
+		return { itemSha256, check, checkGrant };
 	};
 }

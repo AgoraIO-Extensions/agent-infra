@@ -1835,50 +1835,6 @@ async function registryProcess() {
 			if (request.audit) calls.push([step]);
 			if (fault === "lost-" + step) syntheticLoss();
 		};
-		const protect = (holder) => (operation) => {
-			audit(holder);
-			const reply = {
-				...scope(operation),
-				holder,
-				outsideGroup: 0,
-				inFlight: 0,
-				stopNewUse: true,
-				keepOnDisconnect: true,
-				exclusiveCloseout: true,
-			};
-			if (holder === "cache") {
-				if (fault === "other-plan")
-					reply.binding = {
-						...binding,
-						agentPlanSha256: binding.sessionPlanSha256,
-					};
-				if (fault === "swapped") reply.holder = "admission";
-				if (fault === "still-pending") reply.inFlight = 1;
-				if (fault === "auto-release") reply.keepOnDisconnect = false;
-				if (fault === "no-closeout") delete reply.exclusiveCloseout;
-				if (fault === "wrong-id")
-					reply.binding = { ...binding, operation: "0".repeat(64) };
-				if (fault === "stale") reply.expiresAt = f.now;
-				if (fault === "accessor-hold")
-					Object.defineProperty(reply, "outsideGroup", {
-						get() {
-							calls.push(["getter"]);
-							return 0;
-						},
-					});
-			} else {
-				if (fault === "other-slot")
-					reply.binding = { ...binding, namespace: "agent-infra-preview-p2" };
-				if (fault === "other-uid")
-					reply.binding = { ...binding, namespaceUid: binding.clusterUid };
-				if (fault === "unfenced") reply.stopNewUse = false;
-				if (fault === "other-user") reply.outsideGroup++;
-				if (fault === "async-hold") return Promise.resolve(reply);
-				if (fault === "rejected-hold")
-					return Promise.reject(new Error("private-origin-error"));
-			}
-			return reply;
-		};
 		const available = (operation) => ({
 			...scope(operation),
 			inboxFile,
@@ -1886,11 +1842,14 @@ async function registryProcess() {
 			pullRevision: "current-pull",
 			state: "unclaimed",
 		});
-		// These stand in for distinct authorities, never for installer code.
-		// Only the fixture stores the upstream ledger under the temporary root.
+		// The supplier owns the grant and ledger. Only these three calls cross
+		// into the real installer. A withdrawal leaves the taken record intact.
+		let projectReads = 0;
 		const connection = {
 			project(operation) {
 				audit("project");
+				projectReads++;
+				if (fault === "withdrawn-" + projectReads) syntheticLoss();
 				const reply = {
 					...scope(operation),
 					pullRevision: "current-pull",
@@ -1899,6 +1858,36 @@ async function registryProcess() {
 					inventory: "local",
 					upstream: false,
 				};
+				if (fault === "no-project") return undefined;
+				if (fault === "no-revision") delete reply.pullRevision;
+				if (fault === "blank-revision") reply.pullRevision = " ";
+				// The grant and the offer can overlap without expiring together.
+				if (fault === "midnight") reply.expiresAt--;
+				if (fault === "rotated" && requested) reply.pullRevision = "new-pull";
+				if (fault === "renewed" && requested) reply.expiresAt++;
+				if (fault === "reissued" && requested) reply.validFrom++;
+				if (fault === "other-slot")
+					reply.binding = { ...binding, namespace: "agent-infra-preview-p2" };
+				if (fault === "other-uid")
+					reply.binding = { ...binding, namespaceUid: binding.clusterUid };
+				if (fault === "other-plan")
+					reply.binding = {
+						...binding,
+						agentPlanSha256: binding.sessionPlanSha256,
+					};
+				if (fault === "wrong-id")
+					reply.binding = { ...binding, operation: "0".repeat(64) };
+				if (fault === "stale") reply.expiresAt = f.now;
+				if (fault === "accessor-project")
+					Object.defineProperty(reply, "current", {
+						get() {
+							calls.push(["getter"]);
+							return true;
+						},
+					});
+				if (fault === "async-project") return Promise.resolve(reply);
+				if (fault === "rejected-project")
+					return Promise.reject(new Error("private-origin-error"));
 				if (fault === "revoked") reply.current = false;
 				if (fault === "not-readonly") reply.pullOnly = false;
 				if (fault === "missing-image") reply.inventory = "unknown";
@@ -1914,8 +1903,6 @@ async function registryProcess() {
 				if (fault === "expiring") reply.expiresAt = f.now + 1;
 				return reply;
 			},
-			admission: protect("admission"),
-			cache: protect("cache"),
 			lookup(operation) {
 				scope(operation);
 				audit(requested ? "readback" : "lookup");
@@ -1949,6 +1936,7 @@ async function registryProcess() {
 				if (request.trace || request.audit) calls.push(["receive"]);
 				if (fault === "race-take") compete();
 				const result = { ...available(operation), state: "taken", challenge };
+				if (fault === "changed-window") result.expiresAt--;
 				put("origin-ledger", result, "wx");
 				if (fault === "midnight") {
 					assert(!fs.existsSync(inboxFile));
@@ -2905,13 +2893,13 @@ function installerCommand(f, fault) {
 }
 
 const intakeSteps = [
-	"project",
-	"admission",
-	"cache",
-	"lookup",
-	"receive",
-	"readback",
-].map((step) => [step]);
+	["project"],
+	["lookup"],
+	["receive"],
+	["readback"],
+	["project"],
+];
+const checkedWrites = originPrefix.slice(4).flatMap((op) => [["project"], op]);
 
 test("p3 first node intake from the protected installer command uses the original item once", (t) => {
 	const f = protectedRegistry(t);
@@ -2920,7 +2908,8 @@ test("p3 first node intake from the protected installer command uses the origina
 		...originPrefix.slice(0, 2),
 		...intakeSteps,
 		["open"],
-		...originPrefix.slice(2),
+		...originPrefix.slice(2, 4),
+		...checkedWrites,
 		["scope", 8],
 	]);
 	assert.equal(f.get(configurationSource).metadata.resourceVersion, "20");
@@ -2943,36 +2932,21 @@ for (const [limit, faults] of [
 			"other-child",
 			"other-config",
 			"future",
+			"no-project",
+			"no-revision",
+			"blank-revision",
+			"other-slot",
+			"other-uid",
+			"async-project",
+			"rejected-project",
+			"other-plan",
+			"wrong-id",
+			"stale",
+			"accessor-project",
 		],
 	],
 	[
 		2,
-		[
-			"lost-admission",
-			"other-slot",
-			"other-uid",
-			"unfenced",
-			"other-user",
-			"async-hold",
-			"rejected-hold",
-		],
-	],
-	[
-		3,
-		[
-			"lost-cache",
-			"other-plan",
-			"swapped",
-			"still-pending",
-			"auto-release",
-			"no-closeout",
-			"wrong-id",
-			"stale",
-			"accessor-hold",
-		],
-	],
-	[
-		4,
 		[
 			"lost-lookup",
 			"pending",
@@ -2985,11 +2959,18 @@ for (const [limit, faults] of [
 		],
 	],
 	[
-		5,
-		["lost-take", "not-accepted", "wrong-ack", "other-item", "rejected-take"],
+		3,
+		[
+			"lost-take",
+			"not-accepted",
+			"wrong-ack",
+			"other-item",
+			"rejected-take",
+			"changed-window",
+		],
 	],
 	[
-		6,
+		4,
 		[
 			"lost-readback",
 			"other-challenge",
@@ -2999,6 +2980,7 @@ for (const [limit, faults] of [
 			"expiring",
 		],
 	],
+	[5, ["withdrawn-2", "rotated", "renewed", "reissued"]],
 ]) {
 	test("p3 first node intake stops before opening at step " + limit, (t) => {
 		for (const fault of faults) {
@@ -3015,22 +2997,60 @@ for (const [limit, faults] of [
 				denied(limit),
 				fault,
 			);
-			if (limit >= 5) {
+			if (limit >= 3) {
 				// The receiver committed but the installer has no local record.
 				// A new process checks the same operation, never redelivers it.
 				assert.equal(f.get("origin-ledger").state, "taken");
 				assert.deepEqual(
-					f.cli("acquire", f.input, false, undefined, original),
-					denied(4),
+					f.cli("acquire", undefined, false, undefined, original),
+					denied(2),
 					fault,
 				);
-			}
+			} else assert(!readdirSync(f.root).includes("origin-ledger"), fault);
 			assert.deepEqual(f.get(configurationSource), before, fault);
 			assert.deepEqual(readdirSync(original.journal), [], fault);
 			assert(!readdirSync(f.root).includes(p3.name), fault);
 		}
 	});
 }
+
+test("p3 first node intake rechecks withdrawal before each write without reclaiming", (t) => {
+	for (const completed of [0, 1, 2]) {
+		const f = protectedRegistry(t);
+		const original = { ...installerCommand(f), intake: true, audit: true };
+		const fault = "withdrawn-" + (3 + completed);
+		assert.deepEqual(f.cli("acquire", f.input, false, fault, original), [
+			...originPrefix.slice(0, 2),
+			...intakeSteps,
+			["open"],
+			...originPrefix.slice(2, 4),
+			...checkedWrites.slice(0, 2 * completed + 1),
+			["scope", 8],
+		]);
+		const taken = f.get("origin-ledger");
+		assert.equal(taken.state, "taken");
+		const source = f.get(configurationSource);
+		const reserved = source.data[custodyKey];
+		if (!completed) assert.equal(reserved, undefined);
+		else
+			assert.deepEqual(decodeJson(reserved), {
+				operation: taken.binding.operation,
+			});
+		assert.equal(readdirSync(f.root).includes(p3.name), completed === 2);
+		assert.deepEqual(
+			readdirSync(original.journal).sort(),
+			completed === 2
+				? ["initial-registry.created", "initial-registry.started"]
+				: ["initial-registry.started"],
+		);
+		assert.deepEqual(f.cli("acquire", undefined, false, undefined, original), [
+			...originPrefix.slice(0, 2),
+			["scope", 8],
+		]);
+		assert.deepEqual(f.get("origin-ledger"), taken);
+		assert.deepEqual(f.get(configurationSource), source);
+	}
+});
 
 test("p3 first node intake checks the original bytes and the selected registry before render", (t) => {
 	for (const fault of [
@@ -3092,7 +3112,8 @@ test("p3 first node intake accepts delivery only at take across midnight on the 
 		...originPrefix.slice(0, 2),
 		...intakeSteps,
 		["open"],
-		...originPrefix.slice(2),
+		...originPrefix.slice(2, 4),
+		...checkedWrites,
 		["scope", 8],
 	]);
 	const origin = decodeJson(f.get(configurationSource).data[custodyKey]);

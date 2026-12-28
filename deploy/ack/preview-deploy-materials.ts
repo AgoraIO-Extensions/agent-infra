@@ -646,14 +646,14 @@ async function provisionInitialNode(verified: VerifiedSource, selection: Awaited
 	// single-item delivery. All lookups precede the only open of that item.
 	assert(offer === undefined && typeof inboxFile === "string" && isAbsolute(inboxFile), invalid);
 	const { parseAcceptanceInputJson } = await import("./acceptance-source.ts");
-	const { itemSha256, check } = intake({
+	const { itemSha256, check, checkGrant } = intake({
 		operation, clusterUid, namespace: spec.namespace, namespaceUid, installationId: spec.installationId,
 		configurationVersion: value.version, materialVersion: spec.version, sessionPlanSha256, agentPlanSha256,
 		name: node.name, path: node.path, key: ".dockerconfigjson", image,
 	}, inboxFile, verify);
 	const stat = protectedPackagePath(inboxFile);
 	assert((stat.mode & 0o777) === 0o600 && stat.size <= maxBundle, invalid);
-	check();
+	checkGrant();
 	const raw = privateBytesSync(inboxFile, stat);
 	check();
 	const input = parseAcceptanceInputJson(new TextDecoder("utf8", { fatal: true }).decode(raw));
@@ -687,9 +687,10 @@ async function provisionInitialNode(verified: VerifiedSource, selection: Awaited
 	// step. A conflict or missing answer leaves the original prefix in place.
 	let current = source;
 	const replace = (record: object) => {
-		check();
 		const data = { ...current.data, [initialRegistryKey]: Buffer.from(JSON.stringify(record)).toString("base64") };
-		const result = json(kube(["replace", "-f", "-", "-o", "json"], JSON.stringify({ ...current, data })));
+		const payload = JSON.stringify({ ...current, data });
+		checkGrant();
+		const result = json(kube(["replace", "-f", "-", "-o", "json"], payload));
 		const meta = result.metadata;
 		assert(result.apiVersion === "v1" && result.kind === "Secret" && result.type === "Opaque" &&
 			meta?.name === previewConfigurationSourceName && meta.namespace === control && meta.uid === uid && !meta.deletionTimestamp &&
@@ -700,7 +701,7 @@ async function provisionInitialNode(verified: VerifiedSource, selection: Awaited
 	};
 	createInitialRegistrySecret(directory, { name: node.name, operation, installationId: spec.installationId,
 		namespaceUid, clusterUid, version: spec.version }, documents, (args, input) => {
-			check();
+			checkGrant();
 			return kube(args, input);
 		}, () => replace({ operation }),
 		(receipt, supplied) => replace({ reviewId, executorSha, previousVersion, operation, receipt, supplied }));
@@ -908,7 +909,7 @@ async function installerOriginals(args: string[], kubeconfig: string, inboxFile:
 		const plan = read(join(folder, "session-eci-plan.json"));
 		assert(hash(plan) === planSha256, invalid);
 		// initialInstaller verifies the request and family on the same bytes.
-		// The four installation receipts are not current admission/cache holds.
+		// The four policy receipts identify the installation, not a pull grant.
 		for (const resource of resources) {
 			const receipt = read(join(folder, resource + ".uid"));
 			const { uid } = json(receipt);
