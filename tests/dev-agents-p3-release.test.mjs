@@ -65,6 +65,7 @@ import {
 import { historyFixture } from "./support/p3-executor-history.mjs";
 import { approvedBytes, p3Release } from "./support/p3-preview-release.mjs";
 import {
+	interruptedFile,
 	measurementFile,
 	measurementFixture,
 	mockMeasurementCheckout,
@@ -7519,9 +7520,9 @@ test("installer readbacks: a genuine later readback is never part of the initial
 	}
 });
 
-for (const removed of [remainingPath, measurementFile]) {
+for (const removed of [remainingPath, interruptedFile, measurementFile]) {
 	test(
-		"6169 cancellation follows only the live addition: " + removed,
+		"6178 cancellation follows only the live addition: " + removed,
 		async (t) => {
 			const f = remainingInstall(t, undefined, undefined, measurementFixture);
 			const { state, review, facts, prefix } = f;
@@ -7538,6 +7539,15 @@ for (const removed of [remainingPath, measurementFile]) {
 							remainingPath +
 							"&per_page=2",
 						[{ sha: blob }, { sha: review.previous.executorSha }],
+					],
+					[
+						prefix +
+							"commits?sha=" +
+							blob +
+							"&path=" +
+							interruptedFile +
+							"&per_page=2",
+						[{ sha: blob }, { sha: review.interrupted.executorSha }],
 					],
 					[
 						prefix +
@@ -7569,12 +7579,13 @@ for (const removed of [remainingPath, measurementFile]) {
 	);
 }
 
-test("6169 installed Apply keeps the original create and independently selects the new review", async (t) => {
+test("6178 installed Apply keeps the original create, stopped review and new review separate", async (t) => {
 	const f = await currentSource(t, { measured: true, trial: () => {} });
 	const origin = JSON.parse(
 		Buffer.from(f.old.data[initialRegistryKey], "base64"),
 	);
 	assert.equal(origin.executorSha, f.review.previous.executorSha);
+	assert.notEqual(origin.executorSha, f.review.interrupted.executorSha);
 	assert.notEqual(origin.executorSha, f.review.executorSha);
 	const written = await f.provision();
 	assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);

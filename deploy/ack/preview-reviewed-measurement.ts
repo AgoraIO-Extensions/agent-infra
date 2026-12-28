@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { isAbsolute, join, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAsyncFunction, isPromise, isProxy } from "node:util/types";
 import { parseAcceptanceInputJson } from "./acceptance-source.ts";
@@ -40,9 +40,16 @@ type Compose = (request: SupplyRequest) => void;
 type Delivery = { fullSupply: "absent" } | { fullSupply: "thisDelivery"; inboxFile: string; deliverySha256: string };
 type Interval = { validFrom: number; expiresAt: number };
 type Retained = Project & Review & { inputsSha256: string; trialSha256: string } & Delivery;
+type StoppedGroup = {
+	executorSha: string; reviewId: string; runId: string; inputsSha256: string;
+	// Contemporaneous result established by the original holder, not a
+	// reconstructed stderr line or a conclusion drawn from the marker.
+	answer: { status: "failed"; scope: "networkpolicy-probe"; code: "PROBE_POD_CHANGED" };
+	stopped: true; handedOff: false; unresolved: string[];
+};
 type Originals = {
-	draft: string; nextDraft: string; prepared: Prepared; session: string; agent: string; descriptor: string;
-	registry: string; failed: string; inboxFile: string; sourceUid: string; encoded: string;
+	draft: string; previousDraft: string; nextDraft: string; prepared: Prepared; session: string; agent: string; descriptor: string;
+	registry: string; failed: string; previousFailed: string; inboxFile: string; sourceUid: string; encoded: string;
 };
 // Only the holders bind these synchronous readers in the protected launcher.
 // "absent" includes the supplier's independent empty-recipient check. A file
@@ -55,17 +62,17 @@ export type MeasurementHolders = {
 		current(request: Request): Review & Interval & {
 			binding: Binding; uid: string; resourceVersion: string; identity: string;
 			sourceUid: string; encoded: string; referencesOutsideGroup: string[]; isolation: "enforced";
-			owner: "installer"; failedGroup: string; executions: number; handedOff: boolean;
+			owner: "installer"; failedGroups: [StoppedGroup, StoppedGroup]; executions: number; handedOff: boolean;
 		};
 	};
 	publisher(review: Review): Review & Interval & {
 		bindingSha256: string; installationSha256: string; prepared: { run: number; attempt: number };
-		creation: string; dispatch: "dispatched"; previous: "stopped"; deploy: "unreserved";
+		creation: string; stoppedExecutors: [string, string]; dispatch: "dispatched"; previous: "stopped"; deploy: "unreserved";
 		workflows: string[]; cancellations: string[];
 	};
 	issuer(review: Review): Review & Interval & {
 		issuedAt: number;
-		installationSha256: string; originalTrialSha256: string; trialSha256: string;
+		installationSha256: string; originalTrialSha256: string; previousTrialSha256: string; trialSha256: string;
 		previous: "stopped"; usage: { templateId: string; intents: number; accepted: number; outstanding: number }[];
 	};
 };
@@ -125,7 +132,7 @@ function changeOnce(bytes: Buffer, before: string, after: string) {
 
 // Compare the original envelope as well as its one embedded descriptor.
 // Canonicalizing the outer JSON or re-encoding any other file changes custody.
-function drafts(files: Originals, scope: P3Scope) {
+function draftsForReview(files: Originals, scope: P3Scope) {
 	const { initialEvidenceFile, checkInitialPackage } = evidence();
 	const parse = (path: string) => {
 		const raw = read(path, true);
@@ -138,11 +145,15 @@ function drafts(files: Originals, scope: P3Scope) {
 		assert(typeof trial === "string" && digest.test(trial), invalid);
 		return { raw, value, inner, encoded, trial };
 	};
+	assert(new Set([files.draft, files.previousDraft, files.nextDraft]).size === 3, invalid);
 	const old = parse(files.draft);
+	const previous = parse(files.previousDraft);
 	const next = parse(files.nextDraft);
-	assert(changeOnce(old.inner, old.trial, next.trial).equals(next.inner) &&
-		changeOnce(old.raw, old.encoded, next.encoded).equals(next.raw), invalid);
-	return { old, next };
+	for (const [from, to] of [[old, previous], [previous, next]] as const) {
+		assert(changeOnce(from.inner, from.trial, to.trial).equals(to.inner) &&
+			changeOnce(from.raw, from.encoded, to.encoded).equals(to.raw), invalid);
+	}
+	return { old, previous, next };
 }
 
 function checkPlans(files: Originals, value: Package, clusterUid: string) {
@@ -168,34 +179,59 @@ function checkPlans(files: Originals, value: Package, clusterUid: string) {
 	return { sessionPlanSha256: plans[0]!.sha, agentPlanSha256: plans[1]!.sha };
 }
 
-function failedGroup(folder: string, scope: P3Scope, value: Package) {
-	directory(folder);
-	const load = (name: string) => json(read(join(folder, name + ".json")));
+// On both stopped versions the placeholder is written before initialReadback.
+// The same error after sampling would also persist samples. Require the
+// holder's separately bound CLI result as well as these native records.
+function failedGroup(folder: string, origin: NonNullable<P3Scope["creation"]>, value: Package, seen: Set<string>) {
+	const identity = directory(folder);
+	const originals: string[] = [];
+	const load = (name: string) => {
+		const raw = read(join(folder, name + ".json"));
+		originals.push(hash(raw));
+		return json(raw);
+	};
 	const run = load("run");
 	const { runId, initialNetwork, initialTarget } = run;
 	const { clusterUid, pull } = evidence().initialProbeSource(value);
-	assert(typeof runId === "string" && /^[a-z0-9]{6,12}$/u.test(runId) &&
-		Array.isArray(run.nodes) && run.nodes.length === 4 && run.nodes.every((node: {index: number}, i: number) => node.index === i) &&
-		run.namespace === namespace && run.reviewId === scope.creation!.reviewId &&
+	const { executorSha, reviewId } = origin;
+	const inputsSha256 = evidence().initialInputsSha256(value);
+	const at = Date.parse(run.createdAt);
+	assert(run.schemaVersion === 1 && run.kind === "agent-infra-networkpolicy-probe-run" &&
+		typeof runId === "string" && /^[a-z0-9]{6,12}$/u.test(runId) &&
+		at >= origin.start && at < origin.expiresAt && at <= Date.now() && new Date(at).toISOString() === run.createdAt &&
+		Array.isArray(run.nodes) && run.nodes.length === 4 &&
+		run.namespace === namespace && run.reviewId === reviewId &&
 		initialTarget.clusterUid === clusterUid && initialTarget.namespace.uid === value.namespaceUid &&
-		initialTarget.namespace.name === namespace && initialNetwork.executorSha === scope.creation!.executorSha &&
-		initialNetwork.applicationSha === p3Application && initialNetwork.inputsSha256 === evidence().initialInputsSha256(value) &&
+		initialTarget.namespace.name === namespace && initialNetwork.executorSha === executorSha &&
+		initialNetwork.applicationSha === p3Application && initialNetwork.inputsSha256 === inputsSha256 &&
 		initialNetwork.probeImage === pull.probeImage && initialNetwork.probePullSecret === pull.probePullSecret &&
 		initialNetwork.probeConfigDigest === pull.probeConfigDigest &&
 		!["evidence.json", "cleanup-recheck.pending"].some(file => lstatSync(join(folder, file), { throwIfNoEntry: false })), invalid);
+	for (const [index, node] of run.nodes.entries()) {
+		const base = "np-probe-" + runId + "-n" + index;
+		assert(node.index === index, invalid);
+		equal(node.names, { base, target: base + "-target", sourceWorker: base + "-src-worker",
+			sourceOther: base + "-src-other", original: base + "-allow", deny: base + "-deny" });
+	}
 	equal(readdirSync(join(folder, "results")), ["n0.json"]);
 	const result = load("results/n0");
-	assert(result.index === 0 && !("runtime" in result) && !("retired" in result) && !("samples" in result), invalid);
-	equal(result.steps, {});
+	equal(result, { index: 0, target: result.target, deploymentUid: result.deploymentUid,
+		sourceWorkerUid: result.sourceWorkerUid, sourceOtherUid: result.sourceOtherUid,
+		steps: {}, failed: result.failed });
 	equal(result.failed, { step: "allow", code: "PROBE_NOT_RECORDED", policyUid: result.failed.policyUid });
 	const receipt = load("cleanup-receipt");
-	const base = "np-probe-" + runId + "-n0";
 	const names = run.nodes[0].names;
-	assert(run.nodes[0].index === 0 && names.target === base + "-target" && names.sourceWorker === base + "-src-worker" &&
-		names.sourceOther === base + "-src-other" && names.original === base + "-allow" &&
-		receipt.runId === runId && receipt.status === "cleaned" && !("evidenceSha256" in receipt) &&
-		Array.isArray(receipt.deleted) && receipt.deleted.length === 4, invalid);
-	const seen = new Set();
+	const child = (name: string, uid: string) => {
+		assert(typeof name === "string" && name.startsWith(names.target + "-") &&
+			/^[a-z0-9-]+[a-z0-9]$/u.test(name) && name.length <= 253 && uuid.test(uid) && !seen.has(uid), invalid);
+		seen.add(uid);
+	};
+	child(result.target.pod, result.target.uid);
+	child(result.target.replicaSet.name, result.target.replicaSet.uid);
+	assert(Array.isArray(receipt.deleted) && receipt.deleted.length === 4, invalid);
+	equal(receipt, { status: "cleaned", runId, deleted: receipt.deleted });
+	const requests = readdirSync(folder).filter(name => name.startsWith("delete-"));
+	assert(requests.length === 4, invalid);
 	for (const [kind, name, uid, api] of [
 		["deployment", names.target, result.deploymentUid, "/apis/apps/v1"],
 		["pod", names.sourceWorker, result.sourceWorkerUid, "/api/v1"],
@@ -205,12 +241,13 @@ function failedGroup(folder: string, scope: P3Scope, value: Package) {
 		const row = receipt.deleted.find((item: any) => item.name === name);
 		assert(uuid.test(uid) && !seen.has(uid) && row?.kind === kind && row.uid === uid && row.status === "absent" &&
 			typeof row.resourceVersion === "string" && row.resourceVersion, invalid);
+		equal(row, { kind, name, uid, status: "absent", resourceVersion: row.resourceVersion });
 		seen.add(uid);
 		const plural = kind === "networkpolicy" ? "networkpolicies" : kind + "s";
 		equal(load("delete-" + name), { path: api + "/namespaces/" + namespace + "/" + plural + "/" + name,
 			preconditions: { uid, resourceVersion: row.resourceVersion } });
 	}
-	return runId;
+	return { facts: { executorSha, reviewId, runId, inputsSha256 }, identity, at, originals };
 }
 
 // The two CAS answers were transient. The private journals identify the
@@ -245,17 +282,36 @@ function history(files: Originals, scope: P3Scope, value: Package) {
 	const bytes = Buffer.from(intake[path], "base64");
 	assert(bytes.length && bytes.toString("base64") === intake[path] &&
 		suppliedInitialRegistry(operation, receipt, bytes) === supplied, invalid);
-	const failed = failedGroup(files.failed, scope, value);
-	return { binding, operation, failed, uid, resourceVersion, identity, itemSha256: hash(bytes) };
+	return { binding, operation, uid, resourceVersion, identity, itemSha256: hash(bytes) };
+}
+
+// The original registration predates fences. The second attempt has one
+// interrupted entry, not a completed step or permission to continue it.
+function stoppedGroups(files: Originals, scope: P3Scope, drafts: ReturnType<typeof draftsForReview>, parent: string) {
+	const seen = new Set<string>();
+	const first = failedGroup(files.failed, scope.creation!, drafts.old.value, seen);
+	const second = failedGroup(files.previousFailed, scope.interruption!, drafts.previous.value, seen);
+	assert(first.facts.runId !== second.facts.runId && first.at < second.at &&
+		!isDeepStrictEqual(first.identity, second.identity), invalid);
+	const folder = join(parent, "p3-6045-measurement");
+	const fence = directory(folder);
+	equal(readdirSync(folder).sort(), ["0.done", "0.start", "1.start", "group"]);
+	const original = (name: string, data: object) =>
+		assert(read(join(folder, name)).equals(Buffer.from(JSON.stringify(data) + "\n")), invalid);
+	const { executorSha, reviewId, runId } = second.facts;
+	original("group", { executorSha, reviewId, run: runId, path: files.previousFailed, ...second.identity });
+	original("0.start", { step: "render" });
+	original("0.done", { step: "render" });
+	original("1.start", { step: "probe-0-allow" });
+	const failedGroups = [first.facts, second.facts] as const;
+	return { failedGroups, history: hash(JSON.stringify([first, second, fence])) };
 }
 
 // Only new negative fences live here. This fixed path cannot be changed with
 // --dir, the contents of the draft, a second checkout or a different run id.
 // Neither a reservation nor a completed local step can authorize its successor.
-function exclusion() {
-	const parent = join(realpathSync(homedir()), ".local/state/agent-infra/private");
-	directory(parent);
-	const folder = join(parent, "p3-6045-measurement");
+function exclusion(parent: string, binding: string) {
+	const folder = join(parent, "p3-6045-next-measurement");
 	const file = (name: string) => join(folder, name);
 	const store = (name: string, data: object) => {
 		const fd = openSync(folder, constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -267,7 +323,7 @@ function exclusion() {
 	};
 	const record = (name: string) => json(read(file(name)));
 	const open = (review: Review, run: string, path: string, fresh: boolean) => {
-		const group = { executorSha: review.executorSha, reviewId: review.reviewId, run, path, ...directory(path) };
+		const group = { executorSha: review.executorSha, reviewId: review.reviewId, binding, run, path, ...directory(path) };
 		if (fresh) {
 			mkdirSync(folder, { mode: 0o700 });
 			store("group", group);
@@ -328,8 +384,8 @@ function checked<T extends object>(value: T) {
 
 function authorize(scope: P3Scope, consuming: boolean) {
 	const provider = holders;
-	const { reviewId, executorSha, action, installationSha256, creation } = scope;
-	assert(provider && creation && (!consuming || (action === "materials" &&
+	const { reviewId, executorSha, action, installationSha256, creation, interruption } = scope;
+	assert(provider && creation && interruption && (!consuming || (action === "materials" &&
 		!provider.supplier.compileDelivery && !provider.supplier.deliverExclusive)), invalid);
 	const review = Object.freeze({ reviewId, executorSha, action });
 	reviewedP3Window(scope);
@@ -338,6 +394,7 @@ function authorize(scope: P3Scope, consuming: boolean) {
 		const { validFrom, expiresAt } = grant;
 		equal(grant, { ...review, validFrom, expiresAt, installationSha256, bindingSha256: scope.bindingSha256,
 			prepared: { run: 51381248649, attempt: 1 }, creation: creation.executorSha,
+			stoppedExecutors: [creation.executorSha, interruption.executorSha],
 			dispatch: "dispatched", previous: "stopped", deploy: "unreserved", workflows: [], cancellations: [] });
 		return grant;
 	};
@@ -347,10 +404,21 @@ function authorize(scope: P3Scope, consuming: boolean) {
 	};
 	const dispatch = publisher();
 	interval(dispatch);
+	// A different HOME or working tree must not provide a second fence.
+	const home = realpathSync(homedir());
+	assert(home === realpathSync(userInfo().homedir), invalid);
+	const parent = join(home, ".local/state/agent-infra/private");
+	directory(parent);
 	const files = checked(provider.installer.originals(review));
-	const { old, next } = drafts(files, scope);
-	const previous = history(files, scope, old.value);
-	const { binding, operation, failed, uid, resourceVersion, identity, itemSha256 } = previous;
+	const drafts = draftsForReview(files, scope);
+	const { old, previous, next } = drafts;
+	const { binding, operation, uid, resourceVersion, identity, itemSha256 } = history(files, scope, old.value);
+	const retired = stoppedGroups(files, scope, drafts, parent);
+	const { failedGroups } = retired;
+	// Bound inside the installer's private journal only. The registration,
+	// old envelopes and prior trials never travel with the new review.
+	const fence = exclusion(parent, hash(JSON.stringify([operation, retired.history, files.nextDraft,
+		hash(old.raw), hash(previous.raw), hash(next.raw)])));
 	const request = Object.freeze({ ...review, operation, inputsSha256: evidence().initialInputsSha256(next.value), trialSha256: next.trial });
 	const lookup = () => {
 		const taken = checked(provider.supplier.lookup(operation));
@@ -380,8 +448,15 @@ function authorize(scope: P3Scope, consuming: boolean) {
 			upstream: false, validFrom: project.validFrom, expiresAt: project.expiresAt, ...delivery });
 		const current = checked(provider.installer.current(request));
 		interval(current);
+		// A marker and a cleanup receipt do not establish where sampling
+		// stopped. Compare each holder's own observation with its own run.
+		assert(Array.isArray(current.failedGroups) && current.failedGroups.length === 2, invalid);
+		for (const [index, facts] of failedGroups.entries()) {
+			equal(current.failedGroups[index], { ...facts, stopped: true, handedOff: false, unresolved: [],
+				answer: { status: "failed", scope: "networkpolicy-probe", code: "PROBE_POD_CHANGED" } });
+		}
 		equal(current, { ...review, binding, uid, resourceVersion, identity, sourceUid: files.sourceUid, encoded: files.encoded,
-			referencesOutsideGroup: [], isolation: "enforced", owner: "installer", failedGroup: failed, executions: 0, handedOff: false,
+			referencesOutsideGroup: [], isolation: "enforced", owner: "installer", failedGroups: current.failedGroups, executions: 0, handedOff: false,
 			validFrom: current.validFrom, expiresAt: current.expiresAt });
 		const trial = checked(provider.issuer(review));
 		interval(trial);
@@ -390,7 +465,8 @@ function authorize(scope: P3Scope, consuming: boolean) {
 		const templates = new Set(["codex", "claude", "opencode", "pi"]);
 		assert(Array.isArray(trial.usage) && trial.usage.length === templates.size &&
 			trial.usage.every(({ templateId }) => templates.delete(templateId)), invalid);
-		equal(trial, { ...review, installationSha256, originalTrialSha256: old.trial, trialSha256: next.trial, previous: "stopped",
+		equal(trial, { ...review, installationSha256, originalTrialSha256: old.trial,
+			previousTrialSha256: previous.trial, trialSha256: next.trial, previous: "stopped",
 			usage: trial.usage.map(({ templateId }) => ({ templateId, intents: 0, accepted: 0, outstanding: 0 })),
 			issuedAt: trial.issuedAt, validFrom: trial.validFrom, expiresAt: trial.expiresAt });
 		return { project, current, trial };
@@ -403,6 +479,7 @@ function authorize(scope: P3Scope, consuming: boolean) {
 		live.check();
 		equal(publisher(), dispatch);
 		equal(lookup(), original);
+		equal(stoppedGroups(files, scope, drafts, parent), retired);
 		equal(observe(expected.project.fullSupply === "thisDelivery"), expected);
 		live.check();
 		for (const grant of [dispatch, ...Object.values(originalRights)]) interval(grant);
@@ -417,7 +494,7 @@ function authorize(scope: P3Scope, consuming: boolean) {
 		check(after);
 		return after;
 	};
-	return { check: () => check(), delivered, supplier: provider.supplier, request, files, failed, review, next, project: originalRights.project };
+	return { check: () => check(), delivered, supplier: provider.supplier, request, files, failedGroups, review, next, fence, project: originalRights.project };
 }
 
 export type ProbeInvocation = { dir: string; command: string; node?: number; step?: string };
@@ -426,20 +503,22 @@ export type ProbeInvocation = { dir: string; command: string; node?: number; ste
 // existing cleanup path remains independent even on an interrupted first step.
 export function reviewedProbe(scope: P3Scope, invocation: ProbeInvocation, draft: string) {
 	const { dir, command, node, step } = invocation;
-	const { next, check, failed, review, files } = authorize(scope, false);
-	assert(draft === files.nextDraft && dir !== files.failed && dir !== files.registry, invalid);
-	const fence = exclusion();
+	const { next, check, failedGroups, review, files, fence } = authorize(scope, false);
+	assert(draft === files.nextDraft && [files.failed, files.previousFailed, files.registry].every(
+		original => dir !== original && !dir.startsWith(original + sep)), invalid);
 	const action = command === "render" ? "probe" : command === "assemble" ? "seal" : command;
 	assert(action === scope.action && ["probe", "retire-deny", "retire-recovery", "seal"].includes(action), invalid);
 	const key = command === "probe" ? [command, node, step].join("-") :
 		command.startsWith("retire-") ? command + "-" + node : command;
 	return { check, bytes: next.raw, enter(run: { runId: string; nodes: unknown[]; reviewId: string }) {
-		assert(run.nodes.length === 4 && run.reviewId === scope.reviewId && run.runId !== failed, invalid);
+		assert(run.nodes.length === 4 && run.reviewId === scope.reviewId &&
+			failedGroups.every(group => run.runId !== group.runId), invalid);
 		fence.open(review, run.runId, dir, command === "render");
 		const finish = fence.begin(key, check);
-		return (sealed?: Buffer) => {
-			if (command === "seal") assert(sealed, invalid);
-			finish(sealed ? { sealed: hash(sealed) } : {});
+		return (sealed?: Buffer, output?: string) => {
+			if (command !== "seal") return finish();
+			assert(sealed && output && read(output, true).equals(sealed), invalid);
+			finish({ sealed: hash(sealed), output });
 		};
 	} };
 }
@@ -448,12 +527,12 @@ function sourceStep(scope: P3Scope, consuming: boolean) {
 	const { initialRegistryKey, previewConfigurationPackageBinding } = configuration();
 	const { initialEvidenceFile, initialPackageWindow } = evidence();
 	const held = authorize(scope, consuming);
-	const fence = exclusion();
+	const { fence } = held;
 	const group = fence.record("group");
 	fence.open(held.review, group.run, group.path, false);
 	// render + four nodes (four probes and two retirements each) + assemble.
 	const seal = fence.record("26.done");
-	assert(seal.step === "seal" && digest.test(seal.sealed), invalid);
+	assert(seal.step === "seal" && digest.test(seal.sealed) && typeof seal.output === "string" && isAbsolute(seal.output), invalid);
 	const match = (value: Package, snapshot: Secret) => {
 		fence.open(held.review, group.run, group.path, false);
 		equal(fence.record("26.done"), seal);
@@ -476,9 +555,11 @@ function sourceStep(scope: P3Scope, consuming: boolean) {
 	return { ...held, match, configured, fence, seal };
 }
 
-export function configureMeasurement() {
+export function configureMeasurement(file?: string) {
 	const scope = localMeasurementScope("configuration");
 	const held = sourceStep(scope, false);
+	if (file !== undefined) assert(file === held.seal.output, invalid);
+	assert(hash(read(held.seal.output, true)) === held.seal.sealed, invalid);
 	return (value: Package, snapshot: Secret, previous: Prepared) => {
 		equal(previous, held.files.prepared);
 		const check = held.match(value, snapshot);
@@ -491,7 +572,7 @@ export function configureMeasurement() {
 
 function deliveryReceipt(project: Retained) {
 	assert(project.fullSupply === "thisDelivery", invalid);
-	return hash(JSON.stringify(["6045-measurement", project.binding.operation, project.executorSha, project.reviewId,
+	return hash(JSON.stringify(["6045-next-measurement", project.binding.operation, project.executorSha, project.reviewId,
 		project.inputsSha256, project.trialSha256, project.pullRevision, project.inboxFile, project.deliverySha256]));
 }
 
@@ -507,6 +588,7 @@ export function prepareReviewedSupply(sealedFile: string, kube: Parameters<typeo
 	const request = held.request as SupplyRequest;
 	const check = () => {
 		held.check();
+		assert(sealedFile === held.seal.output, invalid);
 		const raw = read(sealedFile, true);
 		assert(hash(raw) === held.seal.sealed, invalid);
 		const value = configuration().parsePreviewConfigurationPackage(json(raw));

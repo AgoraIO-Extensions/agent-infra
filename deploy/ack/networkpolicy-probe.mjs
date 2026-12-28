@@ -1189,7 +1189,7 @@ async function sealInitialPackage(prepared, dir, run, argv, confirmed) {
 	const sealed = Buffer.from(JSON.stringify(value));
 	writeFileSync(output, sealed, { mode: 0o600, flag: "wx" });
 	finish();
-	confirmed?.(sealed);
+	confirmed?.(sealed, output);
 	return { status: "sealed", packageSha256: previewConfigurationPackageBinding(value).packageSha256,
 		evidenceSha256, fieldAcceptanceSigned: summary.fieldAcceptanceSigned };
 }

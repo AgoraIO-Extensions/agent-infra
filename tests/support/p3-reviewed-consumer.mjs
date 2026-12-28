@@ -7,7 +7,13 @@ import { join } from "node:path";
 import { compareMeasurementTrials } from "../../deploy/ack/preview-initial-trial.ts";
 import { provideReviewedMeasurement } from "../../deploy/ack/preview-reviewed-measurement.ts";
 import { historyFixture } from "./p3-executor-history.mjs";
-import { measurementFile, takeoverFixture } from "./p3-reviewed-scope.mjs";
+import {
+	interruptedFile,
+	measurementFile,
+	mockMeasurementCheckout,
+	overlapFixture,
+	takeoverFixture,
+} from "./p3-reviewed-scope.mjs";
 
 // Called with --import by a fresh CLI process, never using the supplier's
 // in-memory assembly or its two writing callbacks. fd 3 carries only the
@@ -27,7 +33,11 @@ import { measurementFile, takeoverFixture } from "./p3-reviewed-scope.mjs";
 		configurationVersion,
 		materialVersion,
 	} = state.taken.binding;
-	const f = takeoverFixture({
+	const fixture =
+		state.issuer.previousTrialSha256 === state.issuer.trialSha256
+			? overlapFixture
+			: takeoverFixture;
+	const f = fixture({
 		clusterUid,
 		namespaceUid,
 		installationId,
@@ -37,20 +47,19 @@ import { measurementFile, takeoverFixture } from "./p3-reviewed-scope.mjs";
 	const temp = fs.mkdtempSync(join(process.env.HOME, "reader-"));
 	const git = historyFixture(temp, f, { standalone: true });
 	const read = fs.readFileSync;
-	const stat = fs.lstatSync;
+	const prior = new URL("../../" + interruptedFile, import.meta.url);
 	const extra = new URL("../../" + measurementFile, import.meta.url);
 	const previous = new URL(
 		"../../.github/p3-remaining-6045.json",
 		import.meta.url,
 	);
-	fs.lstatSync = (file, ...args) =>
-		file?.href === extra.href ? { size: f.bytes.length } : stat(file, ...args);
-	fs.readFileSync = (file, ...args) =>
-		file?.href === previous.href
-			? f.previous.bytes
-			: file?.href === extra.href
-				? f.bytes
-				: read(file, ...args);
+	mockMeasurementCheckout(undefined, f.bytes, f.interrupted.bytes);
+	fs.readFileSync = (file, ...args) => {
+		if (file?.href === previous.href) return f.previous.bytes;
+		if (file?.href === prior.href) return f.interrupted.bytes;
+		if (file?.href === extra.href) return f.bytes;
+		return read(file, ...args);
+	};
 	Date.now = () => now;
 	const writes = [];
 	let current = configuration ? source : material;

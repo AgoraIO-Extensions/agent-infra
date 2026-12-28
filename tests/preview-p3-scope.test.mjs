@@ -54,10 +54,12 @@ import { p3Release } from "./support/p3-preview-release.mjs";
 import {
 	at,
 	fullSchedule,
+	interruptedFile,
 	measurementFile,
 	measurementFixture,
 	minute,
 	mockMeasurementCheckout,
+	overlapFixture,
 	postInstallOriginFixture,
 	reviewedP3Fixture,
 	takeoverFixture,
@@ -679,6 +681,17 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 			fs.writeFileSync(file, f.previous.bytes);
 			commit("restored");
 		}
+		fs.writeFileSync(join(root, "second"), "second");
+		previous.push([f.record.interruption.base, commit("second base")]);
+		const prior = join(root, interruptedFile);
+		fs.writeFileSync(prior, f.interrupted.bytes);
+		previous.push([f.record.interruption.merge, commit("interrupted review")]);
+		if (mode === "replaced interruption") {
+			fs.unlinkSync(prior);
+			commit("removed interruption");
+			fs.writeFileSync(prior, f.interrupted.bytes);
+			commit("restored interruption");
+		}
 		file = join(root, measurementFile);
 	}
 	if (mode === "recreated") {
@@ -826,10 +839,17 @@ function protectedTree(t, f, local, lost, checkout) {
 	const read = fs.readFileSync;
 	const tree = new URL("../.github/p3-remaining-6045.json", import.meta.url);
 	const extra = new URL("../" + measurementFile, import.meta.url);
-	mockMeasurementCheckout(t, f.previous && f.bytes);
+	const stopped = new URL("../" + interruptedFile, import.meta.url);
+	mockMeasurementCheckout(
+		t,
+		f.previous && !f.omitNext && f.bytes,
+		f.omitInterrupted ? undefined : f.interrupted?.bytes,
+	);
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
 		if (f.draft && path === f.draft) f.draftReads++;
 		if (f.previous && path?.href === extra.href) return Buffer.from(f.bytes);
+		if (f.interrupted && path?.href === stopped.href)
+			return Buffer.from(f.interrupted.bytes);
 		return path?.href === tree.href
 			? Buffer.from(f.previous?.bytes ?? f.bytes)
 			: read(path, ...args);
@@ -2897,7 +2917,7 @@ test("reviewing different bytes cannot authorize a different target, a past step
 	}
 });
 
-test("6169 only the second review can start the remaining fifteen actions", () => {
+test("6178 only the new review after both failures can start the remaining fifteen actions", () => {
 	const f = measurementFixture();
 	const { start, expiresAt } = f.proposal;
 	const read = (at, action = "probe") =>
@@ -2911,7 +2931,27 @@ test("6169 only the second review can start the remaining fifteen actions", () =
 	assert.equal(review.start, start);
 	assert.equal(review.creation.executorSha, f.previous.executorSha);
 	assert.equal(review.creation.reviewId, f.priorReview);
+	assert.equal(review.interruption.reviewId, f.interrupted.reviewId);
+	assert.equal(review.interruption.executorSha, f.interrupted.executorSha);
+	assert.equal(review.interruption.blob, f.interrupted.blob);
+	assert.notEqual(review.reviewId, review.interruption.reviewId);
 	assert.notEqual(review.reviewId, review.creation.reviewId);
+	for (const head of [f.previous.executorSha, f.interrupted.executorSha]) {
+		let attempted = false;
+		assert.throws(
+			() =>
+				readReviewedP3Scope(
+					() => {
+						attempted = true;
+					},
+					head,
+					"probe",
+					start,
+				),
+			invalid,
+		);
+		assert.equal(attempted, false);
+	}
 	assert.equal(review.applyDeadline, Date.parse("2026-12-30T05:15Z"));
 	assert.equal(Object.keys(f.proposal.workMs).length, 15);
 	assert.equal(
@@ -2948,6 +2988,11 @@ test("6169 only the second review can start the remaining fifteen actions", () =
 		(p) => p.creation.pr++,
 		(p) => (p.creation.merge = "f".repeat(40)),
 		(p) => p.creation.gateId++,
+		(p) => delete p.interruption,
+		(p) => (p.interruption.pr = 6175),
+		(p) => (p.interruption.merge = p.creation.merge),
+		(p) => p.interruption.gateId++,
+		(p) => (p.purpose = "6045-p3-initial-measurement"),
 		(p) => p.prepared.attempt++,
 		(p) => (p.operation = "forbidden"),
 	]) {
@@ -2958,6 +3003,20 @@ test("6169 only the second review can start the remaining fifteen actions", () =
 		);
 	}
 	for (const change of [
+		(g, p) => (p[0].number = 6175),
+		(g, p) => (p[0].number = 6176),
+		(g) =>
+			g.responses.delete(
+				"contents/" + interruptedFile + "?ref=" + g.interrupted.executorSha,
+			),
+		(g) =>
+			g.responses
+				.get(`commits?sha=${g.executorSha}&path=${interruptedFile}&per_page=2`)
+				.push({ sha: g.previous.executorSha }),
+		(g) =>
+			g.responses.delete(
+				`commits?sha=${g.executorSha}&path=${measurementFile}&per_page=2`,
+			),
 		(g, p, r, c, h) => h[0].parents.push({ sha: "b".repeat(40) }),
 		(g, p, r, c, h) => h.push(h[0]),
 		(g, p, r, c) => (c.sha = g.previous.executorSha),
@@ -3007,31 +3066,39 @@ for (const mode of [
 	"complete",
 	"wrong base",
 	"replaced original",
+	"replaced interruption",
+	"only interrupted file",
+	"no interrupted file",
 	"extra merged file",
 	"missing head",
 	"two parents",
 ]) {
-	test("6169 local original and new Git histories: " + mode, (t) => {
-		const f = measurementFixture();
-		localProbeTree(t, f, mode);
-		const admit = () => currentP3Scope(f.executorSha, "retire-recovery");
-		if (mode !== "complete") return assert.throws(admit, invalid);
-		assert.equal(admit().creation.reviewId, f.priorReview);
-		assert.equal(f.identities, 1);
-		assert.deepEqual(f.reads, probeRoutes(f));
-		assert.throws(() => currentP3Scope(f.executorSha, "acquire"), invalid);
-		f.responses.get("branches/main").commit.sha = f.previous.executorSha;
-		assert.throws(admit, invalid);
-	});
+	test(
+		"6178 local creation, interruption and new Git histories: " + mode,
+		(t) => {
+			const f = measurementFixture();
+			f.omitNext = mode === "only interrupted file";
+			f.omitInterrupted = mode === "no interrupted file";
+			localProbeTree(t, f, mode);
+			const admit = () => currentP3Scope(f.executorSha, "retire-recovery");
+			if (mode !== "complete") return assert.throws(admit, invalid);
+			assert.equal(admit().creation.reviewId, f.priorReview);
+			assert.equal(f.identities, 1);
+			assert.deepEqual(f.reads, probeRoutes(f));
+			assert.throws(() => currentP3Scope(f.executorSha, "acquire"), invalid);
+			f.responses.get("branches/main").commit.sha = f.previous.executorSha;
+			assert.throws(admit, invalid);
+		},
+	);
 }
 
-test("6169 retired creation permits exclusive succession before its calendar end, without new acquisition or double reservation", () => {
+test("6178 both retired groups allow exclusive succession before their calendar end without double reservation", () => {
 	const f = takeoverFixture();
 	const { start, expiresAt, workMs, closeoutMs } = f.proposal;
 	const admit = (action, now) =>
 		readReviewedP3Scope(f.get, f.executorSha, action, now);
-	assert.equal(start, Date.parse("2026-12-28T15:00Z"));
-	assert.equal(expiresAt, 1798556400000);
+	assert.equal(start, Date.parse("2026-12-28T20:00Z"));
+	assert.equal(expiresAt, Date.parse("2026-12-29T20:00Z"));
 	assert.equal(closeoutMs, 3600000);
 	assert.equal(
 		Object.values(workMs).reduce((a, b) => a + b),
@@ -3044,7 +3111,9 @@ test("6169 retired creation permits exclusive succession before its calendar end
 	assert.equal(scope.creation.blob, f.previous.blob);
 	assert.equal(scope.creation.expiresAt, f.previous.record.expiresAt);
 	assert.equal(scope.requestedStart, start);
-	assert.equal(scope.applyDeadline, Date.parse("2026-12-29T12:00Z"));
+	assert.equal(scope.applyDeadline, Date.parse("2026-12-29T17:00Z"));
+	assert(start < scope.interruption.expiresAt);
+	assert.throws(() => admit("probe", at(15, 0)), invalid);
 	assert.equal(scope.start, start);
 	const limits = [
 		1170, 1170, 1170, 1090, 1080, 1070, 1055, 1050, 1045, 1035, 435, 285, 275,
@@ -3073,7 +3142,7 @@ test("6169 retired creation permits exclusive succession before its calendar end
 	);
 });
 
-test("6169 same create, independent whole measurement through both source writes and both Apply reads", async (t) => {
+test("6178 same create, two stopped groups and one full measurement through both sources and both Apply reads", async (t) => {
 	const { history, delivery, measure, writer } = await import(
 		"./support/p3-reviewed-measurement.mjs"
 	);
@@ -3109,7 +3178,11 @@ test("6169 same create, independent whole measurement through both source writes
 		"material reply lost",
 	]) {
 		await t.test(fault, async (t) => {
-			const batch = publisherBatch(t, undefined, takeoverFixture);
+			const batch = publisherBatch(
+				t,
+				undefined,
+				fault === "unchanged" ? overlapFixture : takeoverFixture,
+			);
 			const { f, env, x, local } = batch;
 			const h = history(t, batch, fault);
 			const io = delivery(h, batch);
@@ -3156,6 +3229,21 @@ test("6169 same create, independent whole measurement through both source writes
 					(s) => (s.current.sourceUid = "wrong"),
 					(s) => s.current.executions++,
 					(s) => (s.current.failedGroup = "different"),
+					(s) => s.current.failedGroups.pop(),
+					(s) => s.current.failedGroups.reverse(),
+					(s) => (s.current.failedGroups[0].answer.code = "PROBE_NOT_RECORDED"),
+					(s) => delete s.current.failedGroups[1].answer,
+					(s) => (s.current.failedGroups[0].stopped = false),
+					(s) => (s.current.failedGroups[1].handedOff = true),
+					(s) => s.current.failedGroups[0].unresolved.push("unknown"),
+					(s) => (s.current.failedGroups[1].inputsSha256 = "3".repeat(64)),
+					(s) => (s.current.failedGroups[1].reviewId = scope.reviewId),
+					(s) => (s.issuer.previousTrialSha256 = "4".repeat(64)),
+					(s) => s.publisher.stoppedExecutors.reverse(),
+					(s) => (s.publisher.expiresAt = Date.now() + 990 * minute),
+					(s) => (s.current.expiresAt = Date.now() + 990 * minute),
+					(s) => (s.retained.expiresAt = Date.now() + 990 * minute),
+					(s) => (s.issuer.expiresAt = Date.now() + 990 * minute),
 					(s) => (s.issuer.validFrom = Date.now() + 1),
 					(s) => (s.issuer.validFrom = scope.requestedStart - 1),
 					(s) => (s.issuer.expiresAt = scope.applyDeadline + 1),
@@ -3185,7 +3273,16 @@ test("6169 same create, independent whole measurement through both source writes
 				}
 				for (const path of [
 					h.files.draft,
+					h.files.previousDraft,
 					h.files.nextDraft,
+					join(h.files.previousFailed, "cleanup-receipt.json"),
+					join(h.files.previousFailed, "results/n0.json"),
+					join(h.files.previousFailed, "run.json"),
+					join(h.files.failed, "run.json"),
+					join(h.previousFence, "group"),
+					join(h.previousFence, "0.start"),
+					join(h.previousFence, "0.done"),
+					join(h.previousFence, "1.start"),
 					join(h.files.registry, "initial-registry.created"),
 					join(h.files.session, "session-eci-plan.json"),
 					join(h.files.agent, "session-eci-plan.json"),
@@ -3196,6 +3293,7 @@ test("6169 same create, independent whole measurement through both source writes
 					try {
 						if (
 							path === h.files.draft ||
+							path === h.files.previousDraft ||
 							path === h.files.nextDraft ||
 							path.includes("registry")
 						)
@@ -3206,6 +3304,55 @@ test("6169 same create, independent whole measurement through both source writes
 						fs.writeFileSync(path, raw);
 					}
 				}
+				// Keep the old directory and every receipt intact even on rejection.
+				for (const name of [
+					"cleanup-receipt.json",
+					"results/n0.json",
+					"run.json",
+				]) {
+					const first = join(h.files.failed, name);
+					const second = join(h.files.previousFailed, name);
+					const raw = fs.readFileSync(first);
+					try {
+						fs.writeFileSync(first, fs.readFileSync(second));
+						assert.throws(render);
+					} finally {
+						fs.writeFileSync(first, raw);
+					}
+				}
+				for (const folder of [h.files.failed, h.files.previousFailed]) {
+					const result = join(folder, "results/n0.json");
+					const request = join(
+						folder,
+						fs.readdirSync(folder).find((name) => name.startsWith("delete-")),
+					);
+					for (const [path, change] of [
+						[result, (r) => (r.runtime = {})],
+						[result, (r) => (r.failed.samples = [])],
+						[result, (r) => (r.steps.allow = {})],
+						[result, (r) => delete r.target.replicaSet],
+						[request, (r) => (r.preconditions.resourceVersion += "1")],
+						[request, (r) => (r.preconditions.uid = h.uid)],
+					]) {
+						const raw = fs.readFileSync(path);
+						try {
+							const altered = JSON.parse(raw);
+							change(altered);
+							fs.writeFileSync(path, JSON.stringify(altered));
+							assert.throws(render);
+						} finally {
+							fs.writeFileSync(path, raw);
+						}
+					}
+				}
+				const pending = join(h.previousFence, "1.done");
+				fs.writeFileSync(pending, "{}", { flag: "wx", mode: 0o600 });
+				assert.throws(render);
+				fs.unlinkSync(pending);
+				const originalDraft = h.files.nextDraft;
+				h.files.nextDraft = h.files.previousDraft;
+				assert.throws(render);
+				h.files.nextDraft = originalDraft;
 				assert.equal(fs.existsSync(h.fence), false);
 			}
 			const { sealed, complete } = await measure(t, h);
@@ -3222,6 +3369,15 @@ test("6169 same create, independent whole measurement through both source writes
 				assert.deepEqual(io.writes, ["p3-input-source"]);
 				assert.equal(fs.existsSync(join(h.fence, "27.done")), false);
 				return;
+			}
+			if (fault === "new dates") {
+				const alias = join(h.inbox, "moved.json");
+				fs.copyFileSync(sealed, alias, fs.constants.COPYFILE_EXCL);
+				assert.throws(
+					() => io.cliConfigure(alias),
+					/PREVIEW_CONFIGURATION_PACKAGE_UNAVAILABLE/,
+				);
+				assert.deepEqual(io.writes, []);
 			}
 			const binding =
 				fault === "new dates"

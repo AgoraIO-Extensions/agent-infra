@@ -509,10 +509,10 @@ export function verifyPreviewConfigurationSource(kube: Kube, binding: PreviewCon
 	return secret.metadata!.uid;
 }
 
-function measurementCheck() {
+function measurementCheck(file?: string) {
 	const { configureMeasurement }: typeof import("./preview-reviewed-measurement.ts") =
 		createRequire(import.meta.url)("./preview-reviewed-measurement.ts");
-	return configureMeasurement();
+	return configureMeasurement(file);
 }
 
 export function provisionPreviewConfigurationPackage(
@@ -680,7 +680,7 @@ export async function provisionPreviewConfigurationFile() {
 	const { openPostInstallSource } = await import("./preview-p3-post-install.ts");
 	const reviewed = await openPostInstallSource(kube);
 	if (!reviewed) {
-		const measurement = hasReviewedMeasurement() ? measurementCheck() : undefined;
+		const measurement = hasReviewedMeasurement() ? measurementCheck(packageFile) : undefined;
 		protectedPackagePath(packageFile);
 		const value = readPreviewConfigurationPackageFile(packageFile);
 		return replaceConfiguration(value, kube, version || resourceVersion
