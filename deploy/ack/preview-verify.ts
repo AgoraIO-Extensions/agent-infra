@@ -1,10 +1,11 @@
-import { previewCandidateRoleAssemblyV1 } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
+import { previewCandidateRoleAssemblyV1, previewCandidateSha256 } from "../../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
+import { adoptionKeys, profileKey, type ResultSnapshot } from "./preflight-results.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { readPreviewInput, previewImagePullContext, type PreviewPaseoStdioSelection } from "./preview-render-values.ts";
 
@@ -195,8 +196,7 @@ const { readClaudePaseoCandidateBindingV1 } = await import('@agent-infra/model-c
 const { isDeepStrictEqual } = await import('node:util');
 if (!isDeepStrictEqual(loaded, await readClaudePaseoCandidateBindingV1(mount)))
 	throw new Error('PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH');
-console.log(JSON.stringify(createHash('sha256').update(bytes).digest('hex')));
-process.exit(0);`;
+const digest = createHash('sha256').update(bytes).digest('hex');`;
 
 const readInstalledPaseoStdio = `
 const { createHash } = await import("node:crypto");
@@ -223,9 +223,21 @@ if (role === "platform-api") {
 	mount = new URL("file:///var/run/agent-infra/deployment/paseo-stdio-candidate-binding.json");
 }
 const digest = createHash("sha256").update(await readFile(mount)).digest("hex");
-if (!actual?.binding || actual.bindingSha256 !== digest) throw new Error(invalid);
-console.log(JSON.stringify(digest));
+if (!actual?.binding || actual.bindingSha256 !== digest) throw new Error(invalid);`;
+
+// The existing exec returns only hashes. Neither archive bytes nor expected
+// hashes are sent to the Pod. Keep the original scalar reply on other slots.
+function mountedProjection(script: string, names: string[]) {
+	if (!names.length) return script + "\nconsole.log(JSON.stringify(digest));\nprocess.exit(0);";
+	return script + `
+const files = {};
+for (const name of ${JSON.stringify(names)}) {
+	const raw = await readFile(new URL(name, mount));
+	files[name] = createHash("sha256").update(raw).digest("hex");
+}
+console.log(JSON.stringify({ digest, files }));
 process.exit(0);`;
+}
 
 async function verifyLivePreviewCandidate(
 	slot: PreviewInstallationSlot,
@@ -234,15 +246,24 @@ async function verifyLivePreviewCandidate(
 	binding: string,
 	kube: KubeRead,
 	projection: { file: string; script: string; args?: string[] },
+	original?: ResultSnapshot,
 ) {
 	const { namespace } = loadPreviewLane(slot);
-	const { reference } = await previewImagePullContext(slot, release);
+	const { selected, sourceSha, reference } = await previewImagePullContext(slot, release);
 	const expected = createHash("sha256").update(Buffer.from(binding, "base64")).digest("hex");
 	const invalid = "PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH";
+	if (selected === "p3") assert(original && !original.codexOnly && original.source === sourceSha, invalid);
 	const checkUid = () => assert(kube(["get", "namespace", namespace, "-o", "jsonpath={.metadata.uid}"]) === namespaceUid, invalid);
 	checkUid();
 	const assemblies: Record<string, { image: string; assemblySha256: string; configurationUid: string }> = {};
 	for (const role of ["platform-api", "platform-worker"] as const) {
+		const keys = role === "platform-api" ? adoptionKeys : [profileKey];
+		const files = original && Object.fromEntries(keys.map(key => {
+			const encoded = original.files[key];
+			assert(encoded, invalid);
+			return [key.split("/")[1]!, previewCandidateSha256(Buffer.from(encoded, "base64"))];
+		}));
+		const script = mountedProjection(projection.script, Object.keys(files ?? {}));
 		const pods = candidateRolePods(namespace, role, kube);
 		assert(pods.length > 0, invalid);
 		for (const pod of pods) {
@@ -250,7 +271,8 @@ async function verifyLivePreviewCandidate(
 				pod.status?.conditions?.some((condition: any) => condition.type === "Ready" && condition.status === "True"), invalid);
 			const containers = pod.spec?.containers?.filter((container: any) => container.name === role);
 			assert(containers?.length === 1 && containers[0].image === reference(role), invalid);
-			assert(inspectRole(namespace, pod.metadata.name, role, projection.script, [role, ...(projection.args ?? [])], kube) === expected, invalid);
+			const mounted = inspectRole(namespace, pod.metadata.name, role, script, [role, ...(projection.args ?? [])], kube);
+			assert(isDeepStrictEqual(mounted, files ? { digest: expected, files } : expected), invalid);
 			const { image, assemblySha256, configurationSecret } = previewCandidateRoleAssemblyV1(pod, role);
 			const secret = JSON.parse(kube(["get", "secret", configurationSecret, "-n", namespace, "-o", "json"]));
 			assert(secret.kind === "Secret" && secret.metadata?.name === configurationSecret &&
@@ -258,6 +280,12 @@ async function verifyLivePreviewCandidate(
 				!secret.metadata.deletionTimestamp && secret.immutable === true &&
 				createHash("sha256").update(Buffer.from(secret.data?.[projection.file] ?? "", "base64")).digest("hex") === expected,
 				invalid);
+			for (const [name, digest] of Object.entries(files ?? {})) {
+				const encoded = secret.data?.[name];
+				assert(typeof encoded === "string", invalid);
+				const bytes = Buffer.from(encoded, "base64");
+				assert(bytes.toString("base64") === encoded && previewCandidateSha256(bytes) === digest, invalid);
+			}
 			const current = { image, assemblySha256, configurationUid: secret.metadata.uid };
 			assert(!assemblies[role] || isDeepStrictEqual(assemblies[role], current), invalid);
 			assemblies[role] = current;
@@ -270,17 +298,18 @@ async function verifyLivePreviewCandidate(
 
 export function verifyLivePreviewClaudePaseo(
 	slot: PreviewInstallationSlot, release: Parameters<typeof previewImagePullContext>[1], namespaceUid: string,
-	binding: string, kube: KubeRead,
+	binding: string, kube: KubeRead, original?: ResultSnapshot,
 ) {
 	return verifyLivePreviewCandidate(slot, release, namespaceUid, binding, kube,
-		{ file: "claude-paseo-candidate-binding.json", script: readInstalledClaudePaseo });
+		{ file: "claude-paseo-candidate-binding.json", script: readInstalledClaudePaseo }, original);
 }
 
 export function verifyLivePreviewPaseoStdio(
 	slot: PreviewInstallationSlot, release: Parameters<typeof previewImagePullContext>[1], namespaceUid: string,
 	binding: string, kube: KubeRead, expectedAction?: PreviewPaseoStdioSelection["readOnlyConnectionAction"] | null,
+	original?: ResultSnapshot,
 ) {
 	return verifyLivePreviewCandidate(slot, release, namespaceUid, binding, kube,
 		{ file: "paseo-stdio-candidate-binding.json", script: readInstalledPaseoStdio,
-			args: [expectedAction === undefined ? "-" : JSON.stringify(expectedAction)] });
+			args: [expectedAction === undefined ? "-" : JSON.stringify(expectedAction)] }, original);
 }
