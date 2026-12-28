@@ -260,10 +260,18 @@ export function previewConfigurationPackageBinding(value: PreviewConfigurationPa
 }
 
 export function decodePreviewConfigurationPackage(encoded: string): { package: PreviewConfigurationPackageV1; bytes: Buffer; binding: PreviewConfigurationBindingV1 } {
+	return decodePackage(encoded);
+}
+
+// Only the installer holds both commitments for an acknowledged operation.
+// Keep the public decoder independent of any extra arguments from callers.
+type ReviewedPackage = { packageSha256: string; descriptorSha256: string };
+function decodePackage(encoded: string, reviewed?: ReviewedPackage) {
 	assert(typeof encoded === "string");
 	const bytes = Buffer.from(encoded, "base64");
 	assert(bytes.toString("base64") === encoded && bytes.length > 0 && bytes.length <= maxPackageBytes);
-	const value = parsePreviewConfigurationPackage(encoded);
+	if (reviewed) assert(packageSha256(bytes) === reviewed.packageSha256);
+	const value = parsePackage(encoded, reviewed?.descriptorSha256);
 	const binding = previewConfigurationPackageBinding(value, bytes);
 	return { package: value, bytes, binding };
 }
@@ -431,10 +439,10 @@ function deployInputBinding(kube: Kube, source: Secret, prior: ReturnType<typeof
 	}
 }
 
-function currentConfiguration(secret: Secret) {
+function currentConfiguration(secret: Secret, reviewed?: ReviewedPackage) {
 	const data = secret.data!;
 	assert(!["helm-repository", "helm-deploy-key", "known-hosts"].some(key => Object.hasOwn(data, key)));
-	const decoded = decodePreviewConfigurationPackage(data[previewConfigurationPackageKey]);
+	const decoded = decodePackage(data[previewConfigurationPackageKey], reviewed);
 	assert(secret.metadata?.annotations?.[previewConfigurationMarker] === decoded.binding.installationId);
 	assert.deepEqual(JSON.parse(Buffer.from(data[previewConfigurationBindingKey], "base64").toString("utf8")), decoded.binding);
 	return decoded;
@@ -647,12 +655,12 @@ export async function provisionPreviewConfigurationFile() {
 	assert(before?.metadata?.uid && before.metadata.resourceVersion && before.data &&
 		!Object.hasOwn(before.metadata.annotations ?? {}, previewOrdinaryReclaimAnnotation), invalid);
 	const source = { uid: before.metadata.uid, resourceVersion: before.metadata.resourceVersion };
-	if (reviewed.observed(source, before.data, { version, resourceVersion })) {
-		const binding = JSON.parse(base64(before.data[previewConfigurationBindingKey]).toString("utf8"));
-		assert(binding.packageSha256 === reviewed.packageSha256 && binding.installationId === before.metadata.annotations?.[previewConfigurationMarker] &&
-			packageSha256(base64(before.data[previewConfigurationPackageKey])) === binding.packageSha256, uncertain);
-		return binding;
-	}
+	const readback = (secret: Secret) => {
+		try {
+			return currentConfiguration(secret, reviewed).binding;
+		} catch { throw new Error(invalid); }
+	};
+	if (reviewed.observed(source, before.data, { version, resourceVersion })) return readback(before);
 	assert(source.resourceVersion === resourceVersion, invalid);
 	const old = currentConfiguration(before);
 	const published = deployInputBinding(kube, before, old);
@@ -687,14 +695,17 @@ export async function provisionPreviewConfigurationFile() {
 	try {
 		acknowledged = kube(["replace", "-f", "-", "-o", "name"], replacement).trim() === "secret/" + previewConfigurationSourceName;
 	} catch { /* One readback below. The original response stays unknown. */ }
+	let confirmed: Secret;
 	try {
 		const after = sourceSecret(kube);
 		assert(acknowledged && after?.metadata?.uid === source.uid && after.metadata.resourceVersion &&
 			after.metadata.resourceVersion !== source.resourceVersion && after.metadata.annotations?.[previewConfigurationMarker] === value.installationId &&
 			!Object.hasOwn(after.metadata.annotations, previewOrdinaryReclaimAnnotation) && isDeepStrictEqual(after.data, data));
 		pending.received({ uid: source.uid, resourceVersion: after.metadata.resourceVersion });
-		return binding;
+		confirmed = after;
 	} catch { throw new Error(uncertain); }
+	// A local decoding error cannot undo an already recorded response.
+	return readback(confirmed);
 }
 
 if (import.meta.main || (process.argv[1] && import.meta.url === new URL(process.argv[1], "file:").href)) {
