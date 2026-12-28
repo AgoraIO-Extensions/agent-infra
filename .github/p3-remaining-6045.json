@@ -1,0 +1,45 @@
+{
+  "purpose": "6045-p3-remaining-install",
+  "repository": "AgoraIO-Extensions/agent-infra",
+  "workflow": ".github/workflows/deploy-preview.yml",
+  "ref": "refs/heads/main",
+  "slot": "p3",
+  "namespace": "agent-infra-preview-p3",
+  "compute": {
+    "agent": "eci",
+    "session": "eci"
+  },
+  "originalMerge": "152ccd2b6226143d5b08edeb0ea856c6e2fa439f",
+  "prepared": {
+    "run": 51381248649,
+    "attempt": 1
+  },
+  "sourceSha": "510c6e9f731700ef4689ea7ead376f42ce6974b6",
+  "browserDeclarationSha256": "8048d618e5798748d080f29590a66e26e7199ca6a756f00622d5e5a775956110",
+  "bindingSha256": "af7611205ce45b775bb6df360242d690cb6a61bac933facc7b73b085de9f1689",
+  "namespaceUidSha256": "86855daba619329ddaf5698772ec525ab5a54417ae0a7a45486282285f0896fe",
+  "installationSha256": "e28be009da68b74b225a1182968b4eedbe437045b7c23bfa673f50e8e6646589",
+  "configurationVersion": "ff59333b-692f-4c02-8f9a-ef56c339c896",
+  "materialVersion": "0ba031af-b5dc-4f66-ac03-3c9030f8fc47",
+  "start": 1798453800000,
+  "expiresAt": 1798532100000,
+  "closeoutMs": 3600000,
+  "workMs": {
+    "acquire": 900000,
+    "probe": 3600000,
+    "retire-deny": 600000,
+    "retire-recovery": 600000,
+    "seal": 600000,
+    "configuration": 600000,
+    "materials": 900000,
+    "reserve": 300000,
+    "deploy": 300000,
+    "precheck": 600000,
+    "prepare": 36000000,
+    "publish": 9000000,
+    "apply": 600000,
+    "pending": 900000,
+    "model": 4800000,
+    "final": 900000
+  }
+}
