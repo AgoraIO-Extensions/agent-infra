@@ -148,6 +148,13 @@ attempt、main 分支、应用 `510c6e9f731700ef4689ea7ead376f42ce6974b6`、安�
    封包复核每步与本组运行记录及清理回执的对应。清理回执只覆盖探针对象。
    原生事件、实际取件渠道、缓存终态及费用由原组另核。
 
+   仅本次 p3 首装临时 ECI 探针按 [#6177](https://github.com/AgoraIO-Extensions/agent-infra/issues/6177)
+   核对容忍项。清单、摘要和两层模板保留首条 provider 容忍项，随后依次为 `node.kubernetes.io/not-ready`、
+   `node.kubernetes.io/unreachable` 的 `Exists`、`NoExecute` 和数值 `tolerationSeconds: 300`。
+   每个节点的目标和两个来源 Pod 须全部相符，或三者的后两项均仅含原序的 `key`、`operator`、`effect`。
+   后一种形态下，这两类污点没有定时驱逐保证，不补秒数。实际形态绑定每个 Pod 的运行身份，
+   混用或中途变化即停。原安装者仍须按下文的创建 UID 和末次资源版本条件清退并核空。
+
 2. 保持上述环境。按原[探针计划](RUNTIME-PREFLIGHT.md#networkpolicy-证据)复核
    `run.json` 和每个 `manifests/n<索引>/`。对每个节点按获批操作应用目标 Deployment、
    两个来源 Pod 和原策略，确认就绪后依次记录。`retire-policy` 的 `--step` 指下一步。

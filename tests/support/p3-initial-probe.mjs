@@ -6,6 +6,7 @@ import {
 	cleanup,
 	recordProbeStepV1,
 } from "../../deploy/ack/networkpolicy-probe.mjs";
+import { initialProbeRuntime } from "../../deploy/ack/preview-initial-probe.ts";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { cluster } from "./networkpolicy-probe-cluster.mjs";
 import { initialApi } from "./p3-initial-delete.mjs";
@@ -74,7 +75,7 @@ export function initialStatus(world, names, namespace) {
 	target.metadata.namespace = namespace;
 	target.metadata.ownerReferences = owner(rs);
 	target.spec = structuredClone(target.spec);
-	// The declared durations must survive unchanged, without API-side repair.
+	// Always start from the finite manifests, before changing actual Pods.
 	for (const select of snapshots)
 		assert.deepEqual(select(live).spec.tolerations, [
 			{
@@ -131,25 +132,38 @@ const status = (pod) => pod.status.containerStatuses[0];
 const wrongImage = initialImage.replace("/project/", "/elsewhere/");
 const roles = ["template", "target", "worker", "other"];
 
+function noExecuteTolerations({ target, worker, other }) {
+	return [target, worker, other].flatMap((pod) =>
+		pod.spec.tolerations.slice(1),
+	);
+}
+
+function omitSeconds(live) {
+	for (const item of noExecuteTolerations(live)) delete item.tolerationSeconds;
+}
+
+function explicitSeconds(live) {
+	for (const item of noExecuteTolerations(live)) item.tolerationSeconds = 300;
+}
+
 // Each case begins with the original live identities and the same approved
 // manifests. No changes to the draft, renderer or invocation are involved.
 export async function checkInitialReadback({ root, dir, world, plan }) {
 	const { namespace, nodes, initialTarget } = plan;
 	const { names } = nodes[0];
-	for (const { index, workloadsSha256 } of nodes) {
+	const planned = nodes.map(({ index, workloadsSha256 }) => {
 		const manifest = (file) =>
 			parse(
 				readFileSync(join(dir, "manifests/n" + index, file + ".yaml"), "utf8"),
 			);
-		assert.equal(
-			workloadsSha256,
-			networkPolicySpecSha256V1({
-				target: manifest("target.deployment"),
-				sourceWorker: manifest("source-worker.pod"),
-				sourceOther: manifest("source-other.pod"),
-			}),
-		);
-	}
+		const group = {
+			target: manifest("target.deployment"),
+			sourceWorker: manifest("source-worker.pod"),
+			sourceOther: manifest("source-other.pod"),
+		};
+		assert.equal(workloadsSha256, networkPolicySpecSha256V1(group));
+		return group;
+	});
 	const attempt = async (mutate, error, after = false, abort = false) => {
 		const copy = measurementCopy(root, dir, 0);
 		const isolated = cluster();
@@ -231,16 +245,18 @@ export async function checkInitialReadback({ root, dir, world, plan }) {
 				/PROBE_POD_CHANGED/,
 			);
 	}
-	await attempt(
-		({ target, worker, other }) => {
-			for (const pod of [target, worker, other])
-				for (const item of pod.spec.tolerations.slice(1))
-					delete item.tolerationSeconds;
-		},
-		/PROBE_POD_CHANGED/,
-		false,
-		true,
-	);
+	// All 62 proper nonempty subsets of the six keys must fail before exec.
+	for (let mask = 1; mask < 63; mask++)
+		await attempt(
+			(live) => {
+				for (const [index, item] of noExecuteTolerations(live).entries())
+					if (mask & (1 << index)) delete item.tolerationSeconds;
+			},
+			/PROBE_POD_CHANGED/,
+			false,
+			mask === 3, // Both keys missing from the target alone: also check abort cleanup.
+		);
+	await attempt(omitSeconds, /PROBE_RUNTIME_CHANGED/, true, true);
 	await attempt(
 		({ worker }) => delete worker.spec.tolerations[2].tolerationSeconds,
 		/PROBE_POD_CHANGED/,
@@ -335,11 +351,102 @@ export async function checkInitialReadback({ root, dir, world, plan }) {
 		/PROBE_RUNTIME_CHANGED/,
 		true,
 	);
+
+	// The first node uses the observed form through all four steps, assembly,
+	// cleanup and seal. Other nodes keep the explicit form.
+	const live = workloads(world, names);
+	const read = (group, ns = namespace) =>
+		initialProbeRuntime(
+			ns,
+			new Set(nodes.map((entry) => entry.node.name)),
+			planned[0],
+			{
+				target: group.target,
+				sourceWorker: group.worker,
+				sourceOther: group.other,
+			},
+			group.deployment,
+			group.rs,
+		);
+	const finite = read(live);
+	omitSeconds(live);
+	const untimed = read(live);
+	for (const role of ["target", "sourceWorker", "sourceOther"]) {
+		const { identitySha256: before, ...original } = finite[role];
+		const { identitySha256: after, ...observed } = untimed[role];
+		assert.notEqual(after, before);
+		assert.deepEqual(observed, original);
+	}
+	assert(
+		noExecuteTolerations(live).every(
+			(item) => !Object.hasOwn(item, "tolerationSeconds"),
+		),
+	);
+	const elsewhere = structuredClone(live);
+	const otherNamespace = "agent-infra-preview-p2";
+	for (const { metadata } of [
+		elsewhere.deployment,
+		elsewhere.rs,
+		elsewhere.target,
+		elsewhere.worker,
+		elsewhere.other,
+	])
+		metadata.namespace = otherNamespace;
+	assert.throws(() => read(elsewhere, otherNamespace), /PROBE_POD_CHANGED/);
+	const own = structuredClone(live);
+	Object.defineProperty(noExecuteTolerations(own)[0], "tolerationSeconds", {
+		value: undefined,
+	});
+	assert.throws(() => read(own), /PROBE_POD_CHANGED/);
+	for (const select of snapshots.slice(0, 2))
+		await attempt((group) => {
+			for (const item of select(group).spec.tolerations.slice(1))
+				delete item.tolerationSeconds;
+		}, /PROBE_POD_CHANGED/);
+	for (const change of [
+		(items) => (items[1].value = ""),
+		(items) => (items[2].tolerationSeconds = null),
+		(items) => (items[1].tolerationSeconds = "300"),
+		(items) => (items[2].tolerationSeconds = 299),
+		(items) => (items[1].operator = "Equal"),
+		(items) => (items[2].effect = "NoSchedule"),
+		(items) => (items[0].value = "other"),
+		(items) => items.splice(1, 2, items[2], items[1]),
+		(items) => (items[2] = items[1]),
+		(items) => items.push(items[1]),
+		(items) => items.pop(),
+	])
+		await attempt(
+			(group) => change(group.other.spec.tolerations),
+			/PROBE_POD_CHANGED/,
+		);
+	await attempt(
+		({ worker }) => (worker.metadata.labels["alibabacloud.com/acs"] = "true"),
+		/PROBE_POD_CHANGED/,
+	);
+	await attempt(
+		({ worker }) => (status(worker).restartCount = 1),
+		/PROBE_RUNTIME_UNPROVEN/,
+	);
+	await attempt(
+		({ target }) => delete target.spec.securityContext,
+		/PROBE_POD_CHANGED/,
+		false,
+		true,
+	);
+	await attempt(explicitSeconds, /PROBE_RUNTIME_CHANGED/, true, true);
 }
 
 export function checkInitialAssembly(world, plan, assemble) {
 	assert.equal(plan.nodes.length, 4);
 	const first = workloads(world, plan.nodes[0].names);
+	const second = workloads(world, plan.nodes[1].names);
+	explicitSeconds(first);
+	assert.throws(assemble, /PROBE_RUNTIME_CHANGED/);
+	omitSeconds(first);
+	omitSeconds(second);
+	assert.throws(assemble, /PROBE_RUNTIME_CHANGED/);
+	explicitSeconds(second);
 	for (const select of snapshots) {
 		const items = select(first).spec.tolerations;
 		items.push(...items.slice(1));
