@@ -47,9 +47,28 @@ function createHistory(dir, f, archive) {
 	fs.mkdirSync(join(source, ".github"));
 	fs.writeFileSync(join(source, ".github/p3-release-6045.json"), "original");
 	const old = commit("old");
+	let originalBase;
+	let originalCreation;
+	if (f.previous) {
+		fs.writeFileSync(join(source, "deploy/ack/app"), "first");
+		originalBase = commit("first base");
+		fs.writeFileSync(
+			join(source, ".github/p3-remaining-6045.json"),
+			f.previous.bytes,
+		);
+		originalCreation = commit("original node review");
+	}
 	fs.writeFileSync(join(source, "deploy/ack/app"), "executor");
 	const base = commit("base");
-	fs.writeFileSync(join(source, ".github/p3-remaining-6045.json"), f.bytes);
+	fs.writeFileSync(
+		join(
+			source,
+			f.previous
+				? ".github/p3-measurement-6045.json"
+				: ".github/p3-remaining-6045.json",
+		),
+		f.bytes,
+	);
 	let merge = commit("merge");
 	const tree = git(source, "rev-parse", "HEAD^{tree}");
 	let verification = { verified: false };
@@ -87,7 +106,17 @@ function createHistory(dir, f, archive) {
 		});
 		git(checkout, "update-ref", "HEAD", merge);
 	}
-	const ids = { app, old, base, head, merge, tree, verification };
+	const ids = {
+		app,
+		old,
+		base,
+		head,
+		merge,
+		tree,
+		verification,
+		originalBase,
+		originalCreation,
+	};
 	fs.writeFileSync(join(dir, "graph"), JSON.stringify(ids), {
 		flag: "wx",
 		mode: 0o600,
@@ -119,6 +148,12 @@ export function historyFixture(
 				[f.record.originalMerge, ids.old],
 				[f.reviewedHead, ids.head],
 				[f.executorSha, ids.merge],
+				...(f.previous
+					? [
+							[f.record.creation.base, ids.originalBase],
+							[f.record.creation.merge, ids.originalCreation],
+						]
+					: []),
 			];
 	const translated = (str, inverse = false) =>
 		aliases.reduce(

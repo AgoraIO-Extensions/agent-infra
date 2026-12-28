@@ -12,9 +12,10 @@ import { agentAdmissionResources } from "./preview-agent-admission.ts";
 import { loadPreviewLane, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { p3Application, p3Branch } from "./preview-p3-sequence.ts";
 import { parsePreviewInputDescriptor } from "./preview-input-guards.ts";
-import { currentP3Scope, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { currentP3Scope, hasReviewedMeasurement, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { p3ProbePath } from "./networkpolicy-evidence.ts";
 import { checkInitialPackage, initialEvidenceFile, initialProbeSource } from "./preview-initial-evidence.ts";
+import { checkMeasurementInterval, trialReference, trialDigest, trialScope } from "./preview-initial-trial.ts";
 import { bindInitialNodeIntake } from "./preview-initial-node-intake.ts";
 import { previewOrdinaryDiffPath } from "./preview-ordinary-diff.ts";
 import { projectPreviewPlacementTokens, readPreviewInput } from "./preview-render-values.ts";
@@ -239,9 +240,7 @@ export function matchesP3MaterialReadback(files: Descriptor["files"], contents: 
 
 // This is the original protected projection. Never parse issuer assertions
 // from the text credential, a Job, environment variables or Secret metadata.
-const trialReference = "material/relay-key";
 const trialComparison = "material/.initial-trial";
-const trialDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 function trialBytes(materials: string) {
 	const file = join(materials, trialReference);
 	assert(realpathSync(file) === file && lstatSync(file).nlink === 1, invalid);
@@ -284,32 +283,6 @@ function trialKey(bytes: Buffer) {
 	const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes).trim();
 	assert(/^[\x21-\x7e]{32,4096}$/u.test(value), invalid);
 	return value;
-}
-
-// One original for the protected reference, committed before the probe.
-// The issuer's subject, paying Key account and actual Key version stay
-// opaque. Do not fill missing facts from the slot, model Job or Key.
-function trialScope(raw: Buffer, expected: string) {
-	assert(raw.length <= maxFile && createHash("sha256").update(raw).digest("hex") === expected, invalid);
-	const record = json(raw);
-	const { templates, subject, payer, keyVersion, keySha256, configurationVersion, materialVersion,
-		clusterUid, namespaceUid, installationId } = record;
-	const common = { reference: trialReference, configurationVersion, materialVersion, clusterUid, namespaceUid,
-		installationId, purpose: "isolated-template-validation", subject, payer, keyVersion, keySha256 } as const;
-	assert(raw.equals(Buffer.from(JSON.stringify(record))) &&
-		isDeepStrictEqual(record, { schemaVersion: 1, transport: "native", ...common, templates }) &&
-		[subject, payer, keyVersion, keySha256].every(trialDigest) &&
-		[configurationVersion, materialVersion, clusterUid, namespaceUid, installationId].every(id => typeof id === "string" && uuid.test(id)), invalid);
-	const remaining = new Set(["codex", "claude", "opencode", "pi"]);
-	assert(Array.isArray(templates) && templates.length === remaining.size, invalid);
-	return templates.map(({ templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel, validFrom, expiresAt }, i) => {
-		const selection = { templateId, modelId, modelOptionId, runtimeConfigVersion, reasoningLevel, validFrom, expiresAt };
-		assert(remaining.delete(templateId) && isDeepStrictEqual(templates[i], selection) &&
-			[modelId, modelOptionId, runtimeConfigVersion, reasoningLevel].every(value =>
-				typeof value === "string" && value && value === value.trim()) &&
-			Number.isSafeInteger(validFrom) && Number.isSafeInteger(expiresAt) && validFrom < expiresAt, invalid);
-		return { issued: { ...common, ...selection } };
-	});
 }
 
 function checkTrialSource(target: Profile, configurationVersion: string | undefined, encoded: unknown,
@@ -711,7 +684,8 @@ export async function provisionPreviewDeployMaterials(slot: PreviewInstallationS
 	return provision(slot, privateCommit, { input }, kube, approved);
 }
 
-type Supply = { input: unknown } | { read: () => unknown } | { acquire: true };
+type MeasuredSupply = ReturnType<typeof import("./preview-reviewed-measurement.ts").consumeReviewedSupply>;
+type Supply = { input: unknown } | { read: () => unknown; measured?: MeasuredSupply; inboxFile: string } | { acquire: true };
 
 async function provision(slot: PreviewInstallationSlot, privateCommit: string, supply: Supply, kube: Kube, approved?: Approved) {
 	try {
@@ -732,6 +706,9 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, s
 			return await provisionInitialNode(verified, selection, offer);
 		}
 		assert(!("acquire" in supply), invalid);
+		const measured = verified && "read" in supply && supply.measured?.(verified.value, verified.source);
+		if (verified?.value.files[initialEvidenceFile] && hasReviewedMeasurement()) assert(measured, invalid);
+		if (measured) verifiedSources.set(approved!, null);
 		const read = "read" in supply ? supply.read : supply.input === undefined ? undefined : () => supply.input;
 		assert(read, invalid);
 		const target = await profile(slot, true, approved);
@@ -767,12 +744,12 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, s
 			// original installation archive and publication receipt.
 			assert(!value.files[previewOrdinaryDiffPath] && !value.files["environments/p3/operator/paseo-stdio-candidate.json"], invalid);
 			assert(encodedOrigin && uid && resourceVersion && /^[1-9]\d{0,30}$/u.test(resourceVersion) && value.files[initialEvidenceFile] && target.node, invalid);
-			origin = initialRegistryOrigin(value, uid, encodedOrigin);
+			origin = initialRegistryOrigin(value, uid, encodedOrigin, measured ? measured.scope : undefined);
 			expected.initialRegistry = { source: { uid, resourceVersion }, encoded: encodedOrigin };
 		}
 		// Only the UID-bound initial transfer may carry the issuer's one
 		// comparison beside the unchanged file map. Never read it in acquire.
-		const delivery = await read();
+		const delivery = measured && "read" in supply ? measured.read(supply.inboxFile) : await read();
 		const pinned = target.spec.initialTrialSha256;
 		if (pinned) {
 			assert(verified && origin && object(delivery) && typeof delivery.initialTrial === "string" &&
@@ -781,7 +758,11 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, s
 		}
 		const input = pinned ? (delivery as { files: unknown }).files : delivery;
 		const staged = validateFiles(target, input);
-		if (pinned) checkTrialSource(target, verified?.value.version, expected.initialTrial, staged);
+		if (pinned) {
+			const original = checkTrialSource(target, verified?.value.version, expected.initialTrial, staged);
+			// The common intersection alone cannot detect a single broader grant.
+			if (measured) for (const { issued } of original.scope) checkMeasurementInterval(issued, measured.scope);
+		}
 		if (origin) {
 			const supplied = staged.find(([file]) => file === target.node!.path)?.[1];
 			assert(supplied && suppliedInitialRegistry(origin.operation, origin.receipt, supplied) === origin.supplied, invalid);
@@ -796,6 +777,7 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, s
 				old.installationId === target.spec.installationId && (!Object.hasOwn(old, "namespaceUid") ||
 					old.namespaceUid === target.spec.namespaceUid), invalid);
 			if (old.version === target.spec.version) {
+				assert(!measured, invalid);
 				assert(isDeepStrictEqual(old, expected) && isDeepStrictEqual(json(bytes(before.data["material.json"])), input), invalid);
 				grantReader();
 				return;
@@ -806,12 +788,17 @@ async function provision(slot: PreviewInstallationSlot, privateCommit: string, s
 			name: target.name, namespace: control, annotations: { [marker]: target.spec.slot },
 			...(before ? { uid: before.metadata.uid, resourceVersion: before.metadata.resourceVersion } : {}),
 		}, data: { "binding.json": encoded(expected), "material.json": encoded(input) } };
-		kube([before ? "replace" : "create", "-f", "-", "-o", "name"], JSON.stringify(replacement));
+		const payload = JSON.stringify(replacement);
+		if (measured) measured.check();
+		const answer = kube([before ? "replace" : "create", "-f", "-", "-o", "name"], payload);
 		const saved = source(target, kube);
+		if (measured) assert(before && answer.trim() === "secret/" + target.name &&
+			isDeepStrictEqual(saved.data, replacement.data), invalid);
 		assert((!before || saved.metadata.uid === before.metadata.uid) &&
 			(!expected.initialRegistry || saved.metadata.resourceVersion !== before.metadata.resourceVersion) &&
 			isDeepStrictEqual(json(bytes(saved.data["binding.json"])), expected) && isDeepStrictEqual(json(bytes(saved.data["material.json"])), input), invalid);
 		grantReader();
+		if (measured) measured.confirm();
 	} catch { throw new Error(invalid); }
 }
 
@@ -931,6 +918,8 @@ if (import.meta.main) {
 		assert((!originals.length || id === "p3") && operation === "provision" && id && laneRoot && isAbsolute(laneRoot) &&
 			privateCommit && commit.test(privateCommit) && kubeconfig && isAbsolute(kubeconfig) && inboxFile && isAbsolute(inboxFile), invalid);
 		const slot = previewSlot(id);
+		const measured = slot === "p3" && !originals.length && hasReviewedMeasurement()
+			? (await import("./preview-reviewed-measurement.ts")).consumeReviewedSupply() : undefined;
 		const inbox = realpathSync(join(homedir(), ".local/state/agent-infra/private/inbox"));
 		const directory = lstatSync(inbox);
 		assert(directory.isDirectory() && directory.uid === process.getuid?.() && (directory.mode & 0o077) === 0, invalid);
@@ -948,7 +937,7 @@ if (import.meta.main) {
 		const target = { id: slot, laneRoot, kubeconfig };
 		const read = async () => json(await privateBytes(inboxFile));
 		if (acquisition) await provision(target, privateCommit, { acquire: true }, kube, approved);
-		else if (slot === "p3") await provision(target, privateCommit, { read }, kube, approved);
+		else if (slot === "p3") await provision(target, privateCommit, { read, measured, inboxFile }, kube, approved);
 		else await provisionPreviewDeployMaterials(target, privateCommit, await read(), kube, approved);
 		console.log("PREVIEW_DEPLOY_MATERIAL_PROVISIONED");
 	} catch {

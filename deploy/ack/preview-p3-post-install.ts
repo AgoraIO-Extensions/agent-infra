@@ -14,7 +14,7 @@ import { checkArchiveProjection } from "./preview-installation.ts";
 import {
 	comparePostInstallChange, ordinaryFiles, ordinaryPackageSnapshot, previewOrdinaryDiffError, previewOrdinaryDiffPath,
 } from "./preview-ordinary-diff.ts";
-import { p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
+import { measurementPath, p3NamespaceUidSha256, p3ScopeError, probeGitEnvironment, readP3PairOrigin, readP3PostInstallOrigin } from "./preview-p3-scope.ts";
 import { assertP3InstallInputs, p3Application, requireP3RecoveryCoverage } from "./preview-p3-sequence.ts";
 
 type Source = { uid: string; resourceVersion: string };
@@ -94,13 +94,12 @@ async function installed(kube: Kube, pkg: Package, apply: Applied, source: Sourc
 	const materialBinding = decoded(material.data["binding.json"]!);
 	const delivery = decoded(material.data["material.json"]!);
 	const { initialRegistry, ...registration } = JSON.parse(materialBinding.toString("utf8"));
-	const origin = initialRegistryOrigin(pkg, source.uid, retained);
+	const origin = initialRegistryOrigin(pkg, source.uid, retained, apply);
 	const spec = json(pkg.files[materials]!);
 	const contents = JSON.parse(delivery.toString("utf8"));
 	const name = lane.images?.pullSecret;
 	const path = json(pkg.files[manifest]!).items[name]?.keys?.[".dockerconfigjson"];
 	assert(isDeepStrictEqual(initialRegistry, { source, encoded: retained }) &&
-		origin.reviewId === apply.reviewId && origin.executorSha === apply.executorSha &&
 		typeof name === "string" && name && typeof path === "string" && Object.hasOwn(spec.files, path) &&
 		suppliedInitialRegistry(origin.operation, origin.receipt, decoded(contents[path])) === origin.supplied &&
 		await matchesInstalledP3MaterialBinding(pkg, registration, contents), "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
@@ -264,8 +263,11 @@ async function review(holder: Publisher) {
 		origin.completedAt <= origin.mergedAt && origin.mergedAt <= Date.now(), p3ScopeError);
 	// Tie this checkout to the exact installation addition. Approval of the
 	// static program may precede the real Apply and does not date it.
-	assert(readGit("rev-list", "--full-history", "--max-count=2", executor, "--", installationFile) === facts.executorSha &&
-		readGit("rev-parse", "--verify", facts.executorSha + ":" + installationFile) === facts.reviewBlob, previousInvalid);
+	const addition = facts.creation ? measurementPath : installationFile;
+	assert(readGit("rev-list", "--full-history", "--max-count=2", executor, "--", addition) === facts.executorSha &&
+		readGit("rev-parse", "--verify", facts.executorSha + ":" + addition) === facts.reviewBlob, previousInvalid);
+	if (facts.creation) assert(readGit("rev-list", "--full-history", "--max-count=2", executor, "--", installationFile) === facts.creation.executorSha &&
+		readGit("rev-parse", "--verify", facts.creation.executorSha + ":" + installationFile) === facts.creation.blob, previousInvalid);
 	await holder.select(use.stage);
 	assert(isDeepStrictEqual(current(holder), use), missing);
 	const verifiedAt = Date.now();
@@ -321,6 +323,7 @@ export async function openPostInstallSource(kube: Kube) {
 	}
 	check(holder, Infinity, first.verifiedAt);
 	return {
+		installReview: apply,
 		descriptorSha256: proposal.descriptorSha256,
 		packageSha256: proposal.packageSha256,
 		// A matching later GET can confirm an acknowledged result only.

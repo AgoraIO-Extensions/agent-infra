@@ -5,7 +5,7 @@ import { isAsyncFunction, isPromise, isProxy } from "node:util/types";
 import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
-type Binding = Readonly<{
+export type Binding = Readonly<{
 	operation: string; clusterUid: string; namespace: string; namespaceUid: string; installationId: string;
 	configurationVersion: string; materialVersion: string; sessionPlanSha256: string; agentPlanSha256: string;
 	name: string; path: string; key: ".dockerconfigjson"; image: string;
@@ -13,10 +13,10 @@ type Binding = Readonly<{
 type Decision = { binding: Binding; validFrom: number; expiresAt: number };
 // The supplier binds this installation's current project grant to the
 // delivery by its non-secret revision. Only the supplier reads the original.
-type Project = Decision & { pullRevision: string; pullOnly: true; current: true; inventory: "local"; upstream: false };
+export type Project = Decision & { pullRevision: string; pullOnly: true; current: true; inventory: "local"; upstream: false };
 type Delivery = Decision & { pullRevision: string; inboxFile: string; itemSha256: string };
 type Taken = Delivery & { state: "taken"; challenge: string };
-type Status = Taken | (Delivery & { state: "unclaimed" }) | { state: "pending" | "unknown" };
+export type Status = Taken | (Delivery & { state: "unclaimed" }) | { state: "pending" | "unknown" };
 
 // Only the protected launcher binds the supplier's current grant, independent
 // readback and single claim. Registration and revocation stay with the supplier.

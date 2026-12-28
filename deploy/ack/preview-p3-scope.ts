@@ -11,6 +11,15 @@ import { p3Application, p3Deadline, p3Declaration } from "./preview-p3-sequence.
 const repository = "AgoraIO-Extensions/agent-infra";
 const api = `https://api.github.com/repos/${repository}`;
 const path = ".github/p3-remaining-6045.json";
+export const measurementPath = ".github/p3-measurement-6045.json";
+// Historical public provenance only. No installation or delivery identifier
+// belongs in the second review. Its binding comes from this exact addition.
+const creation = Object.freeze({
+	pr: 6167, base: "595b341e1ad18e21d1752b3e4149845ef08d5f4e",
+	reviewedHead: "50aa71a306f70f43982cc0074c6065dd91a4a470",
+	merge: "ab3a15ee036bf95ee82814da3afae2d7a6ff5776",
+	gateId: 161706946087, completedAt: Date.parse("2026-12-28T11:50:08Z"), mergedAt: Date.parse("2026-12-28T11:51:35Z"),
+});
 const postInstallPath = ".github/p3-post-install-6045-ordinary.json";
 const pairPaths = {
 	codex: ".github/p3-post-install-6045-pair-codex.json",
@@ -30,7 +39,8 @@ const actions = [
 ] as const;
 export type P3Action = typeof actions[number];
 type Get = (path: string) => any;
-type VerifyLocal = (base: unknown, head: string, pr: number, mergedAt: number) => { blob: string; bytes: Buffer };
+type Addition = { blob: string; bytes: Buffer; previous?: Buffer };
+type VerifyLocal = (base: unknown, head: string, pr: number, mergedAt: number) => Addition;
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 const commit = (value: unknown) => typeof value === "string" && /^[a-f0-9]{40}$/u.test(value);
 const uuid = (value: unknown) => typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value);
@@ -91,16 +101,24 @@ function localRoot(executorSha: string, end: number, executor: boolean) {
 }
 
 function localAddition({ git, text, history }: ReturnType<typeof localRoot>, merge: string, bytes: Buffer,
-	file: typeof path | PostInstallPath = path) {
+	file: typeof path | typeof measurementPath | PostInstallPath = path) {
 	const parent = text("rev-parse", merge + "^@").trim();
 	assert(commit(parent) && text("cat-file", "-t", parent) === "commit\n");
 	const original = text("ls-tree", "-z", originalMerge, "--", originalPath);
 	assert(original.startsWith("100644 blob ") && original === text("ls-tree", "-z", parent, "--", originalPath) &&
 		text("cat-file", "-t", originalMerge + ":" + originalPath) === "blob\n");
 	const blob = gitBlob(bytes);
+	const previous = file === measurementPath ? readFileSync(new URL("../../" + path, import.meta.url)) : undefined;
+	if (previous) {
+		assert(text("rev-parse", creation.merge + "^@") === creation.base + "\n" &&
+			text("ls-tree", "-z", creation.merge, "--", path) === `100644 blob ${gitBlob(previous)}\t${path}\0`);
+	}
 	const singleAddition = (head: string) => {
 		assert(text("cat-file", "-t", head) === "commit\n");
 		assert(history(head, file) === head && history(head, originalPath) === originalMerge);
+		if (previous) assert(history(head, path) === creation.merge &&
+			text("rev-parse", head + "^@") === parent + "\n" && text("ls-tree", "-z", head, "--", path) ===
+			text("ls-tree", "-z", creation.merge, "--", path));
 		assert(text("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
 			"--ignore-submodules=none", "--raw", "--no-abbrev", "-z", parent, head, "--") ===
 			`:000000 100644 ${"0".repeat(40)} ${blob} A\0${file}\0`);
@@ -113,25 +131,62 @@ function localAddition({ git, text, history }: ReturnType<typeof localRoot>, mer
 		assert(base === parent);
 		singleAddition(head);
 		assert(text("merge-base", "--all", head, merge) === parent + "\n");
-		return { blob, bytes };
+		return { blob, bytes, previous };
 	};
+}
+
+// A missing second addition selects only the original, exact merge. A
+// malformed or unreadable addition must never fall back to the expired one.
+function checkoutAddition() {
+	const file = new URL("../../" + measurementPath, import.meta.url);
+	const previous = readFileSync(new URL("../../" + path, import.meta.url));
+	if (!lstatSync(file, { throwIfNoEntry: false })) return { file: path, bytes: previous } as const;
+	return { file: measurementPath, bytes: readFileSync(file), previous } as const;
+}
+
+export function hasReviewedMeasurement() {
+	return !!lstatSync(new URL("../../" + measurementPath, import.meta.url), { throwIfNoEntry: false });
+}
+
+export function localMeasurementScope(action: "configuration" | "materials") {
+	const head = execFileSync("git", ["--no-replace-objects", "-C", join(import.meta.dirname, "../.."), "rev-parse", "--verify", "HEAD"], {
+		env: probeGitEnvironment, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+	}).trimEnd();
+	const scope = currentP3Scope(head, action);
+	assert(scope.creation, invalid);
+	return scope;
+}
+
+function publicContent(get: Get, file: string, ref: string, blob?: string) {
+	const content = get(`contents/${file}?ref=${ref}`);
+	assert(content.type === "file" && content.path === file && content.encoding === "base64" &&
+		(blob === undefined || content.sha === blob));
+	const encoded = content.content.replaceAll("\n", "");
+	const bytes = Buffer.from(encoded, "base64");
+	assert(bytes.toString("base64") === encoded && gitBlob(bytes) === content.sha);
+	return bytes;
 }
 
 function publicFiles(get: Get, number: number, reviewedHead: string, executorSha: string) {
 	const added = only(get(`pulls/${number}/files?per_page=2`));
 	const blob: string = added.sha;
 	assert(added.filename === path && added.status === "added" && commit(blob));
-	function content(ref: string) {
-		const file = get(`contents/${path}?ref=${ref}`);
-		assert(file.type === "file" && file.path === path && file.encoding === "base64" && file.sha === blob);
-		const encoded = file.content.replaceAll("\n", "");
-		const bytes = Buffer.from(encoded, "base64");
-		assert(bytes.toString("base64") === encoded && gitBlob(bytes) === blob);
-		return bytes;
-	}
-	const bytes = content(reviewedHead);
-	assert(bytes.equals(content(executorSha)));
+	const bytes = publicContent(get, path, reviewedHead, blob);
+	assert(bytes.equals(publicContent(get, path, executorSha, blob)));
 	return { blob, bytes };
+}
+
+function publicMeasurement(get: Get, merge: string, base: string, head: string): Addition {
+	const addition = only(get(`commits?sha=${merge}&path=${measurementPath}&per_page=2`));
+	const reviewed = get(`commits/${head}`);
+	const file = only(reviewed.files);
+	assert(commit(base) && base !== head && head !== merge && base !== merge &&
+		addition.sha === merge && only(addition.parents).sha === base &&
+		reviewed.sha === head && only(reviewed.parents).sha === base &&
+		commit(reviewed.commit.tree.sha) && addition.commit.tree.sha === reviewed.commit.tree.sha &&
+		file.filename === measurementPath && file.status === "added" && commit(file.sha));
+	return { bytes: publicContent(get, measurementPath, head, file.sha), blob: file.sha,
+		previous: publicContent(get, path, creation.merge) };
 }
 
 function checkedReview(get: Get, merge: string, verifyLocal?: VerifyLocal) {
@@ -161,18 +216,31 @@ function reviewedAddition(get: Get, executorSha: string, action: P3Action, verif
 	// Intake retains the original public histories and file reads even
 	// when the publisher also has the full local object store.
 	const publicProof = !verifyLocal || action === "acquire";
+	let measured = false;
 	if (publicProof) {
 		const history = (file: string) => only(get(`commits?sha=${executorSha}&path=${file}&per_page=2`)).sha;
-		assert(history(path) === merge && history(originalPath) === originalMerge);
+		const prior = history(path);
+		measured = prior !== merge;
+		assert((!measured || (prior === creation.merge && action !== "acquire")) && history(originalPath) === originalMerge);
 	}
 	const { pr, reviewedHead, mergedAt, local, gate, completedAt } = checkedReview(get, merge, verifyLocal);
-	const { blob, bytes } = publicProof ? publicFiles(get, pr.number, reviewedHead, executorSha) : local!;
+	const { blob, bytes, previous }: Addition = !publicProof ? local! : measured
+		? publicMeasurement(get, merge, pr.base.sha, reviewedHead) : publicFiles(get, pr.number, reviewedHead, executorSha);
 	if (local && publicProof) assert(local.blob === blob && local.bytes.equals(bytes));
+	if (previous) {
+		assert(pr.number !== creation.pr && reviewedHead !== creation.reviewedHead && merge !== creation.merge &&
+			gate.id !== creation.gateId && completedAt >= creation.mergedAt);
+		if (gate.pull_requests?.length) {
+			const link = only(gate.pull_requests);
+			assert(link.number === pr.number && link.url === `${api}/pulls/${pr.number}` && link.head.sha === reviewedHead &&
+				link.base.ref === "main" && link.base.sha === pr.base.sha);
+		}
+	}
 	// Public provenance only. Each executor instance must verify its own
 	// original before comparing this identifier across the existing handoff.
-	const reviewId = digest([repository, path, String(pr.number), reviewedHead, String(gate.id),
+	const reviewId = digest([repository, previous ? measurementPath : path, String(pr.number), reviewedHead, String(gate.id),
 		String(completedAt), merge, String(mergedAt), blob]);
-	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes };
+	return { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous };
 }
 
 // The local submitter supplies its original synchronous repository GET and
@@ -191,7 +259,7 @@ function checkSchedule(scope: { start: number; deadline: number; applyDeadline: 
 		now < Math.min(scope.applyDeadline, until) - beforeFinal, invalid);
 }
 
-function scopeTerms(bytes: Buffer, first: number, mergedAt: number) {
+function remaining(bytes: Buffer) {
 	const record = JSON.parse(bytes.toString("utf8"));
 	const { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
 		start: requestedStart, expiresAt, closeoutMs } = record;
@@ -208,13 +276,42 @@ function scopeTerms(bytes: Buffer, first: number, mergedAt: number) {
 		start: requestedStart, expiresAt, closeoutMs, workMs,
 	};
 	assert(bytes.equals(Buffer.from(JSON.stringify(expected, null, 2) + "\n")));
+	return expected;
+}
+
+function scopeTerms(bytes: Buffer, first: number, mergedAt: number, previous?: Buffer) {
+	const record = remaining(previous ?? bytes);
+	const { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
+		workMs, closeoutMs } = record;
+	let { start: requestedStart, expiresAt } = record;
+	let historical: { executorSha: string; reviewId: string; blob: string; start: number; expiresAt: number } | undefined;
+	if (previous) {
+		const { start, expiresAt: end } = JSON.parse(bytes.toString("utf8"));
+		// The acquisition was consumed. Only the remaining fifteen allocations
+		// are reviewed, without a new binding, clock credit or sub-allocation.
+		const { acquire: _used, ...steps } = workMs;
+		const next = { purpose: "6045-p3-initial-measurement", creation, prepared: record.prepared,
+			start, expiresAt: end, closeoutMs, workMs: steps };
+		// The old calendar is historical, not an authority or a waiting period.
+		// Only the new merge can run. Before render the original holders must
+		// independently establish retirement and the exclusive group fence.
+		assert(first > 0 && positive(start) && positive(end) && end > start &&
+			end - start <= 86_400_000 && bytes.equals(Buffer.from(JSON.stringify(next, null, 2) + "\n")));
+		const blob = gitBlob(previous);
+		const reviewId = digest([repository, path, String(creation.pr), creation.reviewedHead, String(creation.gateId),
+			String(creation.completedAt), creation.merge, String(creation.mergedAt), blob]);
+		historical = Object.freeze({ executorSha: creation.merge, reviewId, blob, start: Math.max(creation.mergedAt, requestedStart), expiresAt });
+		assert(historical.start < expiresAt && (!mergedAt || mergedAt >= historical.start));
+		requestedStart = start;
+		expiresAt = end;
+	}
 	// Each value covers the entire reviewed step (including all nodes).
 	// Reserve the current step, its successors and exactly one closeout.
 	const start = Math.max(mergedAt, requestedStart);
 	const lead = (index: number) => actions.slice(index, -1).reduce((ms, name) => ms + workMs[name], 0);
 	const finalStart = expiresAt - closeoutMs - workMs.final;
 	const applyDeadline = finalStart - lead(actions.indexOf("apply"));
-	assert(Object.values(workMs).every(positive) && start < applyDeadline - lead(0));
+	assert(Object.values(workMs).every(positive) && start < applyDeadline - lead(previous ? 1 : 0));
 	// Both policy changes run inside the per-node probe loop. Neither
 	// command proves that the other nodes are finished. At admission the
 	// publisher cannot authenticate a completed all-node set, and no
@@ -223,7 +320,7 @@ function scopeTerms(bytes: Buffer, first: number, mergedAt: number) {
 	const beforeFinal = lead(interleaved ? actions.indexOf("probe") : first);
 	const deadline = finalStart - beforeFinal;
 	return { beforeFinal, terms: { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
-		start, expiresAt, closeoutMs, deadline, applyDeadline } };
+		start, expiresAt, closeoutMs, deadline, applyDeadline, ...(historical && { creation: historical, requestedStart }) } };
 }
 
 // A later stage uses the same authenticated object and the same absolute
@@ -234,13 +331,20 @@ function readScope(get: Get, executorSha: string, action: P3Action, now: number,
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
-		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, action, verifyLocal);
-		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt);
+		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes, previous } = reviewedAddition(get, executorSha, action, verifyLocal);
+		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt, previous);
 		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
 		if (continuation) assert(action === continuation);
 		else checkSchedule(scope, beforeFinal, now);
 		return { scope, beforeFinal, bytes };
 	} catch { throw new Error(invalid); }
+}
+
+// Bind even shallow hosted checkouts to the exact old blob authenticated
+// at the fixed creation merge, in addition to the current reviewed file.
+function verifyCheckout(addition: ReturnType<typeof checkoutAddition>, scope: P3Scope) {
+	assert(gitBlob(addition.bytes) === scope.blob &&
+		(addition.previous ? gitBlob(addition.previous) === scope.creation?.blob : !scope.creation));
 }
 
 // Freeze and Resolve run separately. The parent verifies each source,
@@ -251,7 +355,9 @@ export function reviewedPrepareClock(executorSha: string, version: string, revie
 		const start = Date.now();
 		const { get, checkMain } = publicReader(performance.now() + 20_000);
 		const { scope, beforeFinal, bytes } = readScope(get, executorSha, "prepare", start, undefined, "prepare");
-		assert(readFileSync(new URL("../../" + path, import.meta.url)).equals(bytes) &&
+		const addition = checkoutAddition();
+		verifyCheckout(addition, scope);
+		assert(addition.bytes.equals(bytes) &&
 			scope.configurationVersion === version && scope.reviewId === review);
 		checkMain(executorSha);
 		const allocated = JSON.parse(bytes.toString()).workMs.prepare === 600 * 60_000;
@@ -276,10 +382,11 @@ export function reviewedPrepareClock(executorSha: string, version: string, revie
 // Each archive job starts with a verified index but no reviewed head. Use
 // only that job's PR response, time budget and independently supplied pack.
 function archiveAddition(executorSha: string, action: "precheck" | "publish" | "apply",
-	bytes: Buffer, start: number, end: number): VerifyLocal {
+	addition: ReturnType<typeof checkoutAddition>, start: number, end: number): VerifyLocal {
+	const { file, bytes, previous } = addition;
 	return (base, head, pr, mergedAt) => {
 		assert(commit(base) && base !== head && base !== executorSha && head !== executorSha);
-		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt);
+		const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), mergedAt, previous);
 		checkSchedule(terms, beforeFinal, start);
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(performance.now() < end);
@@ -288,7 +395,7 @@ function archiveAddition(executorSha: string, action: "precheck" | "publish" | "
 		checkSchedule(terms, beforeFinal, Date.now());
 		assert(supplyApplyHistory(executorSha, head, pr, end) === undefined && performance.now() < end);
 		checkSchedule(terms, beforeFinal, Date.now());
-		return localAddition(localRoot(executorSha, end, true), executorSha, bytes)(base, head);
+		return localAddition(localRoot(executorSha, end, true), executorSha, bytes, file)(base, head);
 	};
 }
 
@@ -314,8 +421,8 @@ export function readPublisherP3Scope(reader: PublisherReads, executorSha: string
 	assert(publisherActions.includes(action));
 	const start = Date.now();
 	const root = localRoot(executorSha, end, false);
-	const bytes = readFileSync(new URL("../../" + path, import.meta.url));
-	const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), 0);
+	const { bytes, previous, file } = checkoutAddition();
+	const { terms, beforeFinal } = scopeTerms(bytes, actions.indexOf(action), 0, previous);
 	assert(terms.bindingSha256 === caller.bindingSha256);
 	const taskDeadline = Math.min(terms.expiresAt, caller.expiresAt ?? terms.expiresAt) - (terms.expiresAt - terms.deadline);
 	const check = () => {
@@ -324,7 +431,7 @@ export function readPublisherP3Scope(reader: PublisherReads, executorSha: string
 		assert(now < taskDeadline && performance.now() < end);
 	};
 	check();
-	const local = localAddition(root, executorSha, bytes);
+	const local = localAddition(root, executorSha, bytes, file);
 	const acquire = action === "acquire";
 	const reads = acquire ? 1 + 8 : probeReads;
 	// Before placement only one node is certain. Even that requires render,
@@ -381,8 +488,10 @@ function publisherScope(executorSha: string, action: P3Action, end: number) {
 	assert(scope.executorSha === executorSha && scope.action === action && positive(taskDeadline) &&
 		taskDeadline <= scope.deadline && /^[a-f0-9]{64}$/u.test(stamp) &&
 		Number.isSafeInteger(remaining) && remaining >= 0 && performance.now() < end);
-	const bytes = readFileSync(new URL("../../" + path, import.meta.url));
-	const { beforeFinal } = scopeTerms(bytes, actions.indexOf(action), scope.start);
+	const { bytes, previous } = checkoutAddition();
+	const { beforeFinal, terms } = scopeTerms(bytes, actions.indexOf(action), scope.start, previous);
+	if (previous || scope.creation) assert(isDeepStrictEqual(terms.creation, scope.creation) &&
+		Object.entries(terms).every(([key, value]) => isDeepStrictEqual(Reflect.get(scope, key), value)));
 	assert(gitBlob(bytes) === scope.blob && Date.now() < taskDeadline);
 	checkSchedule(scope, beforeFinal, Date.now());
 	const checkCaller = () => {
@@ -475,8 +584,16 @@ function postInstallAddition(executorSha: string, end: number, provider?: PairPr
 	assert(history(executorSha, originalPath) === originalMerge && history(install, originalPath) === originalMerge &&
 		history(merge, path) === install);
 	const installed = text("ls-tree", "-z", install, "--", path);
+	// Read both entries in the same tree observation. The optional
+	// measurement sorts before the original remaining-work entry.
+	const entries = text("ls-tree", "-z", executorSha, "--", measurementPath, path);
 	assert(installed.startsWith("100644 blob ") && text("cat-file", "-t", install + ":" + path) === "blob\n" &&
-		installed === text("ls-tree", "-z", executorSha, "--", path));
+		entries.endsWith(installed));
+	const measured = entries.slice(0, -installed.length);
+	const measurement = measured ? history(executorSha, measurementPath) : undefined;
+	if (measurement) assert(install === creation.merge && measured.startsWith("100644 blob ") &&
+		history(merge, measurementPath) === measurement && history(measurement, path) === creation.merge &&
+		text("ls-tree", "-z", measurement, "--", measurementPath) === measured);
 	const bytes = git("cat-file", "blob", executorSha + ":" + file);
 	const record = JSON.parse(bytes.toString("utf8"));
 	if (provider === undefined) assert(record.purpose === "6045-p3-post-install-ordinary");
@@ -485,6 +602,7 @@ function postInstallAddition(executorSha: string, end: number, provider?: PairPr
 	const verify = localAddition(root, merge, bytes, file);
 	const verifyLocal = (base: unknown, head: string) => {
 		const addition = verify(base, head);
+		if (measurement) assert(history(head, measurementPath) === measurement);
 		assert(history(head, path) === install &&
 			text("ls-tree", "-z", executorSha, "--", file) ===
 			`100644 blob ${addition.blob}\t${file}\0`);
@@ -549,16 +667,19 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 		const start = Date.now();
 		const required = requiredReads(action, progress);
 		if (publisherActions.includes(action)) return publisherScope(executorSha, action, end);
-		const tree = readFileSync(new URL("../../" + path, import.meta.url));
+		const addition = checkoutAddition();
+		const tree = addition.bytes;
 		// Both renders and every model process verify the second checkout.
-		const executor = action === "pending" || action === "model" || action === "final";
+		const executor = action === "pending" || action === "model" || action === "final" ||
+			(addition.previous && (action === "configuration" || action === "materials"));
 		const verifyLocal = action === "apply" || action === "precheck" || action === "publish"
-			? archiveAddition(executorSha, action, tree, start, end) :
-			executor ? localAddition(localRoot(executorSha, end, executor), executorSha, tree) : undefined;
+			? archiveAddition(executorSha, action, addition, start, end) :
+			executor ? localAddition(localRoot(executorSha, end, true), executorSha, tree, addition.file) : undefined;
 		const { get, checkMain } = publicReader(end, verifyLocal ? required : undefined);
 		if (proof) {
 			assert(action === "model" && progress && "templateId" in progress && verifyLocal);
 			const { scope, beforeFinal, bytes } = readScope(get, executorSha, action, start, verifyLocal, "model");
+			verifyCheckout(addition, scope);
 			assert(tree.equals(bytes) && proof.approval.executorSha === executorSha && proof.approval.attempt === "1" &&
 				proof.approval.reviewId === scope.reviewId && positive(proof.approval.deadline) &&
 				scope.start <= start && start < Math.min(scope.applyDeadline, proof.approval.deadline));
@@ -580,7 +701,7 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 		const { scope, beforeFinal } = readScope(get, executorSha, action, start, verifyLocal);
 		if (action === "model" && progress?.point === "batch" && JSON.parse(tree.toString()).workMs.model === 80 * 60_000)
 			apportioned.add(scope);
-		assert(gitBlob(tree) === scope.blob);
+		verifyCheckout(addition, scope);
 		checkMain(executorSha);
 		checkSchedule(scope, beforeFinal, Date.now());
 		assert(!verifyLocal || performance.now() < end);

@@ -28,7 +28,7 @@ const annotations = {
 };
 const apiGroup = "rbac.authorization.k8s.io";
 
-function reader(kind) {
+export function reader(kind) {
 	const metadata = { name: name + "-reader", namespace, annotations };
 	const apiVersion = apiGroup + "/v1";
 	if (kind === "role")

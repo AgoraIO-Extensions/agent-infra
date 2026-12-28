@@ -54,9 +54,12 @@ import { p3Release } from "./support/p3-preview-release.mjs";
 import {
 	at,
 	fullSchedule,
+	measurementFile,
+	measurementFixture,
 	minute,
 	postInstallOriginFixture,
 	reviewedP3Fixture,
+	takeoverFixture,
 } from "./support/p3-reviewed-scope.mjs";
 import {
 	fixtureClusterUid,
@@ -650,7 +653,7 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 			encoding: "utf8",
 		}).trim();
 	git("init", "-q", "-b", "main", "--template=");
-	const file = join(root, ".github/p3-remaining-6045.json");
+	let file = join(root, ".github/p3-remaining-6045.json");
 	const original = join(root, ".github/p3-release-6045.json");
 	const commit = (label) => {
 		git("add", "-A");
@@ -663,6 +666,20 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 	fs.mkdirSync(join(root, ".github"));
 	fs.writeFileSync(original, "historical filename only\n");
 	const old = commit("original");
+	const previous = [];
+	if (f.previous) {
+		fs.writeFileSync(join(root, "first"), "first");
+		previous.push([f.record.creation.base, commit("original base")]);
+		fs.writeFileSync(file, f.previous.bytes);
+		previous.push([f.record.creation.merge, commit("original review")]);
+		if (mode === "replaced original") {
+			fs.appendFileSync(file, " ");
+			commit("changed");
+			fs.writeFileSync(file, f.previous.bytes);
+			commit("restored");
+		}
+		file = join(root, measurementFile);
+	}
 	if (mode === "recreated") {
 		fs.writeFileSync(file, f.bytes);
 		commit("earlier");
@@ -706,6 +723,16 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 	}
 	const pr = f.responses.get(`commits/${f.executorSha}/pulls?per_page=2`)[0];
 	pr.base.sha = base;
+	if (f.previous) {
+		f.responses.get("commits/" + f.reviewedHead).parents[0].sha = base;
+		f.responses.get(
+			"commits?sha=" +
+				f.executorSha +
+				"&path=" +
+				measurementFile +
+				"&per_page=2",
+		)[0].parents[0].sha = base;
+	}
 	if (mode === "wrong base") pr.base.sha = f.record.originalMerge;
 	if (mode === "unknown base") delete pr.base.sha;
 	const object = (id) =>
@@ -732,6 +759,7 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 		fs.writeFileSync(join(root, ".git/info/grafts"), head + "\n");
 	}
 	const aliases = [
+		...previous,
 		[f.record.sourceSha, app],
 		[f.record.originalMerge, old],
 		[f.reviewedHead, head],
@@ -749,6 +777,8 @@ function probeCheckout(t, f, mode = "complete", execute = child.execFileSync) {
 		const command = args.map(resolve);
 		command[at] = root;
 		const raw = execute("git", command, options);
+		if (typeof raw === "string")
+			return aliases.reduce((s, [from, to]) => s.replaceAll(to, from), raw);
 		if (
 			args.includes("archive") ||
 			args.includes("--git-common-dir") ||
@@ -794,10 +824,20 @@ function protectedTree(t, f, local, lost, checkout) {
 	});
 	const read = fs.readFileSync;
 	const tree = new URL("../.github/p3-remaining-6045.json", import.meta.url);
+	const extra = new URL("../" + measurementFile, import.meta.url);
+	if (f.previous) {
+		const stat = fs.lstatSync;
+		t.mock.method(fs, "lstatSync", (path, ...args) =>
+			path?.href === extra.href
+				? { size: f.bytes.length }
+				: stat(path, ...args),
+		);
+	}
 	t.mock.method(fs, "readFileSync", (path, ...args) => {
 		if (f.draft && path === f.draft) f.draftReads++;
+		if (f.previous && path?.href === extra.href) return Buffer.from(f.bytes);
 		return path?.href === tree.href
-			? Buffer.from(f.bytes)
+			? Buffer.from(f.previous?.bytes ?? f.bytes)
 			: read(path, ...args);
 	});
 	const execute = child.execFileSync;
@@ -949,8 +989,19 @@ function publisherBatch(t, lost, scope = reviewedP3Fixture) {
 	// package comparison, rather than an unrelated missing object, rejects it.
 	const execute = child.execFileSync;
 	let checkout = probeCheckout(t, f);
-	protectedTree(t, f, local, lost, (...args) => checkout(...args));
+	// The probe uses the same immutable Git graph for all 27 processes.
+	// Reuse each real command result on that graph only. Every guard,
+	// current decision, main lookup and private read still runs in full.
+	const commands = new Map();
+	protectedTree(t, f, local, lost, (args, options) => {
+		if (!f.previous) return checkout(args, options);
+		const key = JSON.stringify([args, options.encoding]);
+		if (!commands.has(key)) commands.set(key, checkout(args, options));
+		const answer = commands.get(key);
+		return typeof answer === "string" ? answer : Buffer.from(answer);
+	});
 	function selectReview(review) {
+		commands.clear();
 		Object.assign(f, review);
 		checkout = probeCheckout(t, f, "complete", execute);
 	}
@@ -2850,4 +2901,507 @@ test("reviewing different bytes cannot authorize a different target, a past step
 			invalid,
 		);
 	}
+});
+
+test("6169 only the second review can start the remaining fifteen actions", () => {
+	const f = measurementFixture();
+	const { start, expiresAt } = f.proposal;
+	const read = (at, action = "probe") =>
+		readReviewedP3Scope(f.get, f.executorSha, action, at);
+	assert.equal(start, Date.parse("2026-12-29T08:15Z"));
+	assert.equal(f.previous.record.expiresAt, start);
+	assert(f.mergedAt < start);
+	assert.throws(() => read(start - 1), invalid);
+	assert.throws(() => read(start, "acquire"), invalid);
+	const review = read(start);
+	assert.equal(review.start, start);
+	assert.equal(review.creation.executorSha, f.previous.executorSha);
+	assert.equal(review.creation.reviewId, f.priorReview);
+	assert.notEqual(review.reviewId, review.creation.reviewId);
+	assert.equal(review.applyDeadline, Date.parse("2026-12-30T05:15Z"));
+	assert.equal(Object.keys(f.proposal.workMs).length, 15);
+	assert.equal(
+		Object.values(f.proposal.workMs).reduce((a, b) => a + b),
+		1005 * minute,
+	);
+	for (const action of Object.keys(f.proposal.workMs)) {
+		const names = Object.keys(f.proposal.workMs);
+		const index = action.startsWith("retire-") ? 0 : names.indexOf(action);
+		const suffix = names
+			.slice(index, -1)
+			.reduce((ms, key) => ms + f.proposal.workMs[key], 0);
+		const limit = expiresAt - 180 * minute - suffix;
+		if (!index) assert.equal(limit, Date.parse("2026-12-29T12:45Z"));
+		assert.equal(read(limit - 1, action).reviewId, review.reviewId);
+		assert.throws(() => read(limit, action), invalid);
+	}
+	const later = measurementFixture({ mergedAt: start + 3000 });
+	assert.throws(
+		() => readReviewedP3Scope(later.get, later.executorSha, "probe", start),
+		invalid,
+	);
+	assert.equal(
+		readReviewedP3Scope(later.get, later.executorSha, "probe", later.mergedAt)
+			.start,
+		later.mergedAt,
+	);
+	for (const change of [
+		(p) => p.start--,
+		(p) => p.expiresAt++,
+		(p) => p.closeoutMs--,
+		(p) => p.workMs.probe--,
+		(p) => (p.workMs.acquire = 1),
+		(p) => p.creation.pr++,
+		(p) => (p.creation.merge = "f".repeat(40)),
+		(p) => p.creation.gateId++,
+		(p) => p.prepared.attempt++,
+		(p) => (p.operation = "forbidden"),
+	]) {
+		const g = measurementFixture({ change });
+		assert.throws(
+			() => readReviewedP3Scope(g.get, g.executorSha, "probe", start),
+			invalid,
+		);
+	}
+	for (const change of [
+		(g, p, r, c, h) => h[0].parents.push({ sha: "b".repeat(40) }),
+		(g, p, r, c, h) => h.push(h[0]),
+		(g, p, r, c) => (c.sha = g.previous.executorSha),
+		(g, p, r, c) => (c.files[0].status = "modified"),
+		(g, p, r, c) => (c.commit.tree.sha = g.previous.executorSha),
+		(g, p, r, c) => (c.parents[0].sha = g.previous.executorSha),
+		(g, p, r) => r.total_count++,
+		(g, p, r) => (r.check_runs[0].conclusion = "cancelled"),
+		(g, p) => (p[0].base.sha = g.previous.executorSha),
+		(g) =>
+			g.responses.delete(
+				"contents/.github/p3-remaining-6045.json?ref=" + g.previous.executorSha,
+			),
+		(g) =>
+			(g.responses.get(
+				"commits?sha=" +
+					g.executorSha +
+					"&path=.github/p3-remaining-6045.json&per_page=2",
+			)[0].sha = "f".repeat(40)),
+	]) {
+		const g = measurementFixture();
+		change(
+			g,
+			g.responses.get("commits/" + g.executorSha + "/pulls?per_page=2"),
+			g.responses.get(
+				"commits/" +
+					g.reviewedHead +
+					"/check-runs?check_name=PR%20Gate&filter=all&per_page=2",
+			),
+			g.responses.get("commits/" + g.reviewedHead),
+			g.responses.get(
+				"commits?sha=" +
+					g.executorSha +
+					"&path=" +
+					measurementFile +
+					"&per_page=2",
+			),
+		);
+		assert.throws(
+			() => readReviewedP3Scope(g.get, g.executorSha, "probe", start),
+			invalid,
+		);
+	}
+});
+
+for (const mode of [
+	"complete",
+	"wrong base",
+	"replaced original",
+	"extra merged file",
+	"missing head",
+	"two parents",
+]) {
+	test("6169 local original and new Git histories: " + mode, (t) => {
+		const f = measurementFixture();
+		localProbeTree(t, f, mode);
+		const admit = () => currentP3Scope(f.executorSha, "retire-recovery");
+		if (mode !== "complete") return assert.throws(admit, invalid);
+		assert.equal(admit().creation.reviewId, f.priorReview);
+		assert.equal(f.identities, 1);
+		assert.deepEqual(f.reads, probeRoutes(f));
+		f.responses.get("branches/main").commit.sha = f.previous.executorSha;
+		assert.throws(admit, invalid);
+	});
+}
+
+test("6169 retired creation permits exclusive succession before its calendar end, without new acquisition or double reservation", () => {
+	const f = takeoverFixture();
+	const { start, expiresAt, workMs, closeoutMs } = f.proposal;
+	const admit = (action, now) =>
+		readReviewedP3Scope(f.get, f.executorSha, action, now);
+	assert.equal(start, Date.parse("2026-12-28T15:00Z"));
+	assert.equal(expiresAt, 1798556400000);
+	assert.equal(closeoutMs, 3600000);
+	assert.equal(
+		Object.values(workMs).reduce((a, b) => a + b),
+		60300000,
+	);
+	assert(start < f.previous.record.expiresAt);
+	assert.throws(() => admit("acquire", start), invalid);
+	assert.throws(() => admit("probe", start - 1), invalid);
+	const scope = admit("probe", start);
+	assert.equal(scope.creation.blob, f.previous.blob);
+	assert.equal(scope.creation.expiresAt, f.previous.record.expiresAt);
+	assert.equal(scope.requestedStart, start);
+	assert.equal(scope.applyDeadline, Date.parse("2026-12-29T12:00Z"));
+	assert.equal(scope.start, start);
+	const limits = [
+		1170, 1170, 1170, 1090, 1080, 1070, 1055, 1050, 1045, 1035, 435, 285, 275,
+		260, 180,
+	];
+	for (const [index, action] of Object.keys(workMs).entries()) {
+		const boundary = expiresAt - limits[index] * minute;
+		assert.equal(admit(action, boundary - 1).reviewId, scope.reviewId);
+		assert.throws(() => admit(action, boundary), invalid);
+	}
+	const late = takeoverFixture({ mergedAt: start + minute });
+	const read = (now) =>
+		readReviewedP3Scope(late.get, late.executorSha, "probe", now);
+	assert.throws(() => read(start), invalid);
+	assert.equal(read(late.mergedAt).start, late.mergedAt);
+	const expired = takeoverFixture({ mergedAt: start + 270 * minute });
+	assert.throws(
+		() =>
+			readReviewedP3Scope(
+				expired.get,
+				expired.executorSha,
+				"probe",
+				expired.mergedAt,
+			),
+		invalid,
+	);
+});
+
+test("6169 same create, independent whole measurement through both source writes and both Apply reads", async (t) => {
+	const { history, delivery, measure, writer } = await import(
+		"./support/p3-reviewed-measurement.mjs"
+	);
+	const { provideReviewedMeasurement, reviewedProbe } = await import(
+		"../deploy/ack/preview-reviewed-measurement.ts"
+	);
+	let adapter;
+	// Bind once, just as in a protected launcher. Each isolated history has
+	// its own filesystem, registry journal, readers and negative reservations.
+	const disconnect = provideReviewedMeasurement({
+		installer: {
+			originals: (r) => adapter.installer.originals(r),
+			current: (r) => adapter.installer.current(r),
+		},
+		issuer: (r) => adapter.issuer(r),
+		publisher: (r) => adapter.publisher(r),
+		supplier: {
+			lookup: (id) => adapter.supplier.lookup(id),
+			retained: (r) => adapter.supplier.retained(r),
+			compileDelivery: (r) => adapter.supplier.compileDelivery(r),
+			deliverExclusive: (r) => adapter.supplier.deliverExclusive(r),
+		},
+	});
+	t.after(disconnect);
+	for (const fault of [
+		"unchanged",
+		"new dates",
+		"configuration lost",
+		"changed before compilation",
+		"withdrawn at delivery",
+		"delivery lost",
+		"one broader grant",
+		"material reply lost",
+	]) {
+		await t.test(fault, async (t) => {
+			const batch = publisherBatch(t, undefined, takeoverFixture);
+			const { f, env, x, local } = batch;
+			const h = history(t, batch, fault);
+			const io = delivery(h, batch);
+			adapter = h.provider;
+			const scope = currentP3Scope(f.executorSha, "probe");
+			assert(scope.start < scope.creation.expiresAt);
+			assert.equal(h.state.issuer.expiresAt, scope.applyDeadline);
+			h.state.reviewId = scope.reviewId;
+			const render = () =>
+				reviewedProbe(
+					scope,
+					{ dir: join(h.root, "new-group"), command: "render" },
+					h.files.nextDraft,
+				);
+			if (fault === "unchanged") {
+				// The original delivery is history. Only a separately current,
+				// uninterrupted grant on the identical revision is usable.
+				assert(h.state.taken.expiresAt < Date.now());
+				assert.doesNotThrow(render);
+				const ready = render();
+				h.state.publisher.previous = "active";
+				assert.throws(ready.check);
+				h.state.publisher.previous = "stopped";
+				for (const change of [
+					(s) => (s.taken.state = "pending"),
+					(s) => {
+						s.taken.validFrom = Date.now() + 1;
+						s.taken.expiresAt = scope.creation.expiresAt;
+					},
+					(s) => (s.taken.binding.operation = "0".repeat(64)),
+					(s) => (s.taken.itemSha256 = "1".repeat(64)),
+					(s) => (s.taken.challenge = ""),
+					(s) => (s.retained.validFrom = h.state.taken.expiresAt + 1),
+					(s) => (s.retained.pullRevision = "replacement"),
+					(s) => (s.retained.fullSupply = "unknown"),
+					(s) => (s.retained.expiresAt = Date.now()),
+					(s) => (s.retained.current = false),
+					(s) => (s.retained.inventory = "remote"),
+					(s) => (s.retained.upstream = true),
+					(s) => (s.current.handedOff = true),
+					(s) => s.current.referencesOutsideGroup.push("other"),
+					(s) => (s.current.resourceVersion = "8"),
+					(s) => (s.current.isolation = "unknown"),
+					(s) => (s.current.sourceUid = "wrong"),
+					(s) => s.current.executions++,
+					(s) => (s.current.failedGroup = "different"),
+					(s) => (s.issuer.validFrom = Date.now() + 1),
+					(s) => (s.issuer.validFrom = scope.requestedStart - 1),
+					(s) => (s.issuer.expiresAt = scope.applyDeadline + 1),
+					(s) => (s.issuer.expiresAt = Date.now()),
+					(s) => (s.issuer.issuedAt = s.issuer.validFrom + 1),
+					(s) => (s.issuer.previous = "unknown"),
+					(s) => s.issuer.usage[0].intents++,
+					(s) => s.issuer.usage[1].accepted++,
+					(s) => s.issuer.usage[2].outstanding++,
+					(s) => s.issuer.usage.pop(),
+					(s) => (s.issuer.trialSha256 = "c".repeat(64)),
+					(s) => (s.issuer.originalTrialSha256 = "b".repeat(64)),
+					(s) => (s.publisher.dispatch = "revoked"),
+					(s) => (s.publisher.previous = "active"),
+					(s) => delete s.publisher.previous,
+					(s) => (s.publisher.validFrom = Date.now() + 1),
+					(s) => (s.publisher.deploy = "pending"),
+					(s) => s.publisher.workflows.push("accepted"),
+					(s) => s.publisher.cancellations.push("unknown"),
+					(s) => (s.publisher.creation = f.executorSha),
+					(s) => s.publisher.prepared.attempt++,
+				]) {
+					const snapshot = structuredClone(h.state);
+					change(h.state);
+					assert.throws(render, undefined, String(change));
+					Object.assign(h.state, snapshot);
+				}
+				for (const path of [
+					h.files.draft,
+					h.files.nextDraft,
+					join(h.files.registry, "initial-registry.created"),
+					join(h.files.session, "session-eci-plan.json"),
+					join(h.files.agent, "session-eci-plan.json"),
+					join(h.files.failed, "cleanup-receipt.json"),
+					join(h.files.failed, "results/n0.json"),
+				]) {
+					const raw = fs.readFileSync(path);
+					try {
+						if (
+							path === h.files.draft ||
+							path === h.files.nextDraft ||
+							path.includes("registry")
+						)
+							fs.appendFileSync(path, " ");
+						else fs.writeFileSync(path, "{}");
+						assert.throws(render);
+					} finally {
+						fs.writeFileSync(path, raw);
+					}
+				}
+				assert.equal(fs.existsSync(h.fence), false);
+			}
+			const { sealed, complete } = await measure(t, h);
+			assert.throws(() => io.prepare(sealed));
+			assert.deepEqual(io.sent, []);
+			if (fault === "configuration lost") {
+				h.lose = "p3-input-source";
+				assert.throws(
+					() => io.cliConfigure(sealed),
+					/PREVIEW_CONFIGURATION_PACKAGE_UNAVAILABLE/,
+				);
+				assert.throws(() => io.prepare(sealed));
+				assert.deepEqual(io.sent, []);
+				assert.deepEqual(io.writes, ["p3-input-source"]);
+				assert.equal(fs.existsSync(join(h.fence, "27.done")), false);
+				return;
+			}
+			const binding =
+				fault === "new dates"
+					? io.cliConfigure(sealed)
+					: io.configure(complete);
+			if (fault === "new dates")
+				assert.throws(
+					() => io.cliConfigure(sealed),
+					/PREVIEW_CONFIGURATION_PACKAGE_UNAVAILABLE/,
+				);
+			assert.equal(binding.version, f.record.configurationVersion);
+			if (fault === "changed before compilation") {
+				fs.appendFileSync(sealed, " ");
+				assert.throws(() => io.prepare(sealed));
+				assert.deepEqual(io.sent, []);
+				assert(fs.existsSync(join(h.fence, "28.start")));
+				assert.throws(() => io.prepare(sealed));
+				return;
+			}
+			if (fault === "withdrawn at delivery") {
+				h.onCompile = (source) => {
+					source.metadata.resourceVersion = "99";
+				};
+				assert.throws(() => io.prepare(sealed));
+				assert.throws(() => io.prepare(sealed));
+				assert.deepEqual(io.sent, ["compile"]);
+				return;
+			}
+			if (fault === "delivery lost") {
+				h.onDelivery = () => {
+					throw Error("lost original answer");
+				};
+				assert.throws(() => io.prepare(sealed));
+				assert.throws(() => io.prepare(sealed));
+				await assert.rejects(
+					io.provision(complete),
+					/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
+				);
+				assert.deepEqual(io.sent, ["compile", "deliver"]);
+				assert.deepEqual(io.writes, ["p3-input-source"]);
+				return;
+			}
+			io.prepare(sealed);
+			assert.throws(() => io.prepare(sealed));
+			assert.deepEqual(io.sent, ["compile", "deliver"]);
+			if (fault === "one broader grant") {
+				await assert.rejects(
+					io.provision(complete),
+					/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
+				);
+				assert.deepEqual(io.writes, ["p3-input-source"]);
+				assert(fs.existsSync(join(h.fence, "29.start")));
+				assert(!fs.existsSync(join(h.fence, "29.done")));
+				return;
+			}
+			if (fault === "material reply lost") {
+				h.lose = "p3-deploy-material-source";
+				await assert.rejects(
+					io.provision(complete),
+					/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
+				);
+				await assert.rejects(
+					io.provision(),
+					/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
+				);
+				assert.deepEqual(io.writes, [
+					"p3-input-source",
+					"p3-deploy-material-source",
+				]);
+				assert(!fs.existsSync(join(h.fence, "29.done")));
+				return;
+			}
+			await io.provision(complete);
+			await assert.rejects(
+				io.provision(),
+				/PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/,
+			);
+			io.verify();
+			env.PREVIEW_SITE_PRECHECK = checkBrowserSiteBeforeImages(env);
+			x.env.PREVIEW_SITE_PRECHECK = env.PREVIEW_SITE_PRECHECK;
+			x.env.GITHUB_RUN_ID = env.GITHUB_RUN_ID;
+			const registry = x.prepareArtifacts.find(
+				(row) => row.name === "preview-registry-target-1",
+			);
+			x.files.get(registry.id).value.prefixSha256 =
+				env.PREVIEW_SITE_PRECHECK.split("/")[5];
+			const selected = await x.select();
+			x.artifacts({ id: Number(parent) }, [
+				["preview-parent-source-1", "preview-parent-source.json", selected],
+			]);
+			await x.execute();
+			assert.equal(x.dispatches.length, 1);
+			assert.equal(x.mirrorDispatches.length, 0);
+			assert.equal(publishInputs(env).registryBinding.p3Stage, "install");
+			const deployment = JSON.parse(fs.readFileSync(local.secretFile));
+			assert(!JSON.stringify(deployment).includes(h.files.encoded));
+			assert(!JSON.stringify(deployment).includes("initialInputsSha256"));
+			const work = join(local.dir, "apply");
+			fs.mkdirSync(work);
+			let received;
+			const lane = readInputs(
+				work,
+				"fixture",
+				binding.sourceSha,
+				env,
+				"p3",
+				(v) => {
+					received = v;
+				},
+			);
+			assert.equal(received.initialWindow.reviewId, scope.reviewId);
+			assert.equal(received.configuration, binding.packageSha256);
+			await writer(h, batch, io, lane, received.initialWindow);
+			io.verify();
+		});
+	}
+});
+
+test("6169 the holder compares both exact trial originals, independent issuance and four future validity intervals", async () => {
+	const { compareMeasurementTrials } = await import(
+		"../deploy/ack/preview-initial-trial.ts"
+	);
+	const { trialSource } = await import("./support/p3-trial-source.mjs");
+	const until = Date.parse("2026-12-30T08:15:00Z");
+	const start = until - 24 * 3600000;
+	const issuedAt = Math.min(Date.now() - 10, start - 1000);
+	const body = {
+		"environments/p3/deploy-materials.json":
+			Buffer.from("{}").toString("base64"),
+	};
+	for (const role of ["api", "worker"])
+		body[".secrets/p3/config/" + role + "/configuration.mjs"] =
+			Buffer.from("const a=1;").toString("base64");
+	const previous = JSON.parse(
+		Buffer.from(
+			trialSource().prepare({ files: body }, start - 3600000),
+			"base64",
+		),
+	);
+	const next = structuredClone(previous);
+	for (const [i, t] of next.templates.entries())
+		Object.assign(t, { validFrom: start + i, expiresAt: until - i });
+	const raw = (v) => Buffer.from(JSON.stringify(v));
+	const check = (current, issued = issuedAt) =>
+		compareMeasurementTrials(raw(previous), raw(current), issued);
+	const result = check(next);
+	assert.notEqual(result.trialSha256, result.originalTrialSha256);
+	assert.equal(result.validFrom, start + 3);
+	assert.equal(result.expiresAt, until - 3);
+	assert.equal(result.issuedAt, issuedAt);
+	assert.throws(() => check(next, start + 1));
+	for (const change of [
+		(v) => v.templates.reverse(),
+		(v) => v.templates.pop(),
+		(v) => (v.templates[0].modelId += "x"),
+		(v) => (v.templates[1].runtimeConfigVersion += "x"),
+		(v) => (v.templates[2].modelOptionId += "x"),
+		(v) => (v.templates[3].reasoningLevel += "x"),
+		(v) => (v.templates[0].expiresAt = v.templates[0].validFrom),
+		(v) => (v.keySha256 = "c".repeat(64)),
+		(v) => (v.subject = "b".repeat(64)),
+		(v) => (v.payer = "a".repeat(64)),
+		(v) => (v.purpose = "different"),
+		(v) => (v.configurationVersion = v.materialVersion),
+		(v) => (v.templates[0].used = true),
+	]) {
+		const changed = structuredClone(next);
+		change(changed);
+		assert.throws(() => check(changed));
+	}
+	assert.throws(() =>
+		compareMeasurementTrials(
+			raw(previous),
+			Buffer.from(JSON.stringify(next, null, 2)),
+			issuedAt,
+		),
+	);
 });

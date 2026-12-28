@@ -312,3 +312,115 @@ export function fullSchedule({ until = at(30, 45), ...options } = {}) {
 		},
 	});
 }
+
+// All installation fields and both files are synthetic. Only the public
+// identification of the one historical review is shared with production.
+export const measurementFile = ".github/p3-measurement-6045.json";
+export function takeoverFixture(options) {
+	return measurementFixture({ ...options, takeoverStart: 1798470000000 });
+}
+
+export function measurementFixture(options = {}) {
+	const creation = {
+		pr: 6167,
+		base: "595b341e1ad18e21d1752b3e4149845ef08d5f4e",
+		reviewedHead: "50aa71a306f70f43982cc0074c6065dd91a4a470",
+		merge: "ab3a15ee036bf95ee82814da3afae2d7a6ff5776",
+		gateId: 161706946087,
+		completedAt: Date.parse("2026-12-28T11:50:08Z"),
+		mergedAt: Date.parse("2026-12-28T11:51:35Z"),
+	};
+	const previous = fullSchedule({
+		...options,
+		until: at(32, 15),
+		executorSha: creation.merge,
+	});
+	const start = options.takeoverStart ?? previous.record.expiresAt;
+	const f = reviewedP3Fixture({
+		...options,
+		now: options.now ?? start + minute,
+		change: undefined,
+	});
+	const { responses, reviewedHead, executorSha } = f;
+	const { acquire, ...workMs } = previous.record.workMs;
+	assert.equal(acquire, 15 * minute);
+	const proposal = {
+		purpose: "6045-p3-initial-measurement",
+		creation: structuredClone(creation),
+		prepared: structuredClone(previous.record.prepared),
+		start,
+		expiresAt: start + 24 * 60 * minute,
+		closeoutMs: previous.record.closeoutMs,
+		workMs,
+	};
+	options.change?.(proposal);
+	const bytes = Buffer.from(JSON.stringify(proposal, null, 2) + "\n");
+	const blob = createHash("sha1")
+		.update("blob " + bytes.length + "\0")
+		.update(bytes)
+		.digest("hex");
+	const base = "7".repeat(40);
+	const tree = "8".repeat(40);
+	const mergedAt = options.mergedAt ?? start - minute;
+	const pulls = responses.get("commits/" + executorSha + "/pulls?per_page=2");
+	pulls[0].merged_at = iso(mergedAt);
+	pulls[0].base.sha = base;
+	const gate = responses.get(
+		"commits/" +
+			reviewedHead +
+			"/check-runs?check_name=PR%20Gate&filter=all&per_page=2",
+	).check_runs[0];
+	gate.completed_at = iso(mergedAt - 1000);
+	const history = (name) =>
+		"commits?sha=" + executorSha + "&path=" + name + "&per_page=2";
+	responses.set(history(path), [{ sha: creation.merge }]);
+	responses.set(
+		"contents/" + path + "?ref=" + creation.merge,
+		previous.get("contents/" + path + "?ref=" + creation.merge),
+	);
+	const addition = {
+		sha: executorSha,
+		parents: [{ sha: base }],
+		commit: { tree: { sha: tree } },
+	};
+	const file = { filename: measurementFile, sha: blob, status: "added" };
+	responses.set(history(measurementFile), [structuredClone(addition)]);
+	responses.set("commits/" + reviewedHead, {
+		...addition,
+		sha: reviewedHead,
+		files: [file],
+	});
+	responses.set("pulls/88/files?per_page=2", [file]);
+	for (const sha of [executorSha, reviewedHead]) {
+		responses.delete("contents/" + path + "?ref=" + sha);
+		responses.set("contents/" + measurementFile + "?ref=" + sha, {
+			type: "file",
+			path: measurementFile,
+			sha: blob,
+			encoding: "base64",
+			content: bytes.toString("base64"),
+		});
+	}
+	const record = { ...previous.record, ...proposal };
+	const priorReview = digest([
+		repo,
+		path,
+		String(creation.pr),
+		creation.reviewedHead,
+		String(creation.gateId),
+		String(creation.completedAt),
+		creation.merge,
+		String(creation.mergedAt),
+		previous.blob,
+	]);
+	return {
+		...f,
+		bytes,
+		previous,
+		record,
+		proposal,
+		priorReview,
+		blob,
+		mergedAt,
+	};
+}
