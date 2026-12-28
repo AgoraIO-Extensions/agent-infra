@@ -336,6 +336,7 @@ export function protectedPackagePath(path: string) {
 	assert(isAbsolute(path) && dirname(path) === inbox && realpathSync(path) === path);
 	const stat = lstatSync(path);
 	assert(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0 && stat.size <= maxPackageBytes);
+	return stat;
 }
 
 type Kube = (args: string[], input?: string) => string;
