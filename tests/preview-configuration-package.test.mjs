@@ -40,6 +40,7 @@ import {
 	createPreviewOrdinaryDiff,
 	ordinaryPackageSnapshot,
 	previewOrdinaryDiffPath,
+	previewOrdinaryReclaimAnnotation,
 } from "../deploy/ack/preview-ordinary-diff.ts";
 import {
 	p3Application,
@@ -316,9 +317,10 @@ function delivered(source, stage, run, previousRun, previousVersion, change) {
 	};
 }
 
-function ordinarySource(t, now = p3Deadline - 120_000) {
+function ordinarySource(t, { now = p3Deadline - 120_000, sourceSha } = {}) {
 	t.mock.timers.enable({ apis: ["Date"], now });
 	const value = base();
+	if (sourceSha) value.sourceSha = sourceSha;
 	const lane = JSON.parse(
 		Buffer.from(value.files["environments/p3/lane.json"], "base64"),
 	);
@@ -662,13 +664,11 @@ test("installed source: verify the original initial registry answer against its 
 	assert.equal(f.writes, 1);
 });
 
-test("installed source: direct Codex preserves ordinary files and its withdrawal needs the matching expired candidate", (t) => {
-	const f = ordinarySource(t);
-	const path = "environments/p3/operator/paseo-stdio-candidate.json";
-	const candidate = {
+function namedChoice(f, provider = "codex") {
+	return {
 		target: {
-			templateId: "codex",
-			provider: "codex",
+			templateId: provider,
+			provider,
 			slot: "p3",
 			namespaceUid: f.value.namespaceUid,
 			installationId: f.value.installationId,
@@ -681,6 +681,12 @@ test("installed source: direct Codex preserves ordinary files and its withdrawal
 			validUntil: Date.now() + 20_000,
 		},
 	};
+}
+
+test("installed source: direct Codex preserves ordinary files and its withdrawal needs the matching expired candidate", (t) => {
+	const f = ordinarySource(t);
+	const path = "environments/p3/operator/paseo-stdio-candidate.json";
+	const candidate = namedChoice(f);
 	const codex = {
 		...f.value,
 		version: f.next.version,
@@ -772,6 +778,280 @@ test("installed source: an ordinary reply lost before a matching readback remain
 	);
 });
 
+// Seed only the held predecessor. The receipt identifies the ordinary
+// revision. No adoption or approval is issued by this fixture.
+function holdOrdinaryChoice(f, held, mode, provider = "codex") {
+	const { uid, resourceVersion } = f.current.metadata;
+	const raw = JSON.stringify({
+		schemaVersion: 1,
+		mode,
+		uid,
+		resourceVersion,
+		creator: { run: 42, attempt: 1 },
+		complete: true,
+	});
+	const bytes = encodePreviewConfigurationPackage(held);
+	f.current.data[previewConfigurationPackageKey] = bytes.toString("base64");
+	f.current.data[previewConfigurationBindingKey] = configurationVersionBytes(
+		held,
+		bytes,
+	).toString("base64");
+	const run = provider === "pi" ? 48 : 44;
+	f.current.metadata.resourceVersion = provider === "pi" ? "14" : "10";
+	f.current.metadata.annotations[previewOrdinaryReclaimAnnotation] = raw;
+	f.deployInput.data = delivered(
+		f.current,
+		provider,
+		run,
+		run - 1,
+		provider === "pi" ? "dddddddd-dddd-4ddd-8ddd-dddddddddddd" : f.next.version,
+		(record) => {
+			record.ordinaryReclaim = raw;
+		},
+	);
+	return raw;
+}
+
+function heldWithdrawal(t, mode = "normal", provider = "codex") {
+	const f = ordinarySource(t, { sourceSha: p3Application });
+	f.deployInput.data = f.install();
+	f.publish(f.next, f.value.version);
+	const held = {
+		...f.next,
+		version: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+		files: {
+			...f.next.files,
+			"environments/p3/operator/paseo-stdio-candidate.json": Buffer.from(
+				JSON.stringify(namedChoice(f, provider)),
+			).toString("base64"),
+		},
+	};
+	const raw = holdOrdinaryChoice(f, held, mode, provider);
+	t.mock.timers.tick(20_000);
+	const withdrawal = {
+		...f.next,
+		version: "11111111-1111-4111-8111-111111111111",
+	};
+	return { f, raw, held, withdrawal };
+}
+
+function observeChange(f, value, previous, intercept) {
+	const calls = [];
+	let result;
+	try {
+		result = f.publish(value, previous.version, (args, input) => {
+			calls.push(args[0] === "get" ? args[2] : args[0]);
+			const reply = f.kube(args, input);
+			return intercept?.(calls.length, reply) ?? reply;
+		}).version;
+	} catch (error) {
+		result = error.message;
+	}
+	return { calls, result };
+}
+const sourceReads = ["p3-input-source", "p3-deploy-input"];
+const lastReads = [...sourceReads, "p3-deploy-input", "p3-input-source"];
+const replaced = [...lastReads, "replace", "p3-input-source"];
+const invalidReclaim = "PREVIEW_ORDINARY_CONTINUATION_INVALID";
+
+for (const at of ["source", "delivery"]) {
+	test(`installed reclaim: first ordinary refuses a prior record on ${at}`, (t) => {
+		const f = ordinarySource(t, { sourceSha: p3Application });
+		const raw = JSON.stringify({
+			schemaVersion: 1,
+			mode: "abort",
+			uid: f.current.metadata.uid,
+			resourceVersion: "7",
+			creator: { run: 41, attempt: 1 },
+			complete: true,
+		});
+		if (at === "source")
+			f.current.metadata.annotations[previewOrdinaryReclaimAnnotation] = raw;
+		f.deployInput.data = f.install((record) => {
+			if (at === "delivery") record.ordinaryReclaim = raw;
+		});
+		const original = structuredClone(f.current);
+		assert.deepEqual(observeChange(f, f.next, f.value), {
+			calls: sourceReads,
+			result: invalidReclaim,
+		});
+		assert.deepEqual(f.current, original);
+	});
+}
+
+for (const mode of ["normal", "abort"]) {
+	test(`installed reclaim: ${mode} keeps one receipt through the paired withdrawal`, (t) => {
+		const { f, raw, held, withdrawal } = heldWithdrawal(t, mode);
+		assert.deepEqual(observeChange(f, withdrawal, held), {
+			calls: replaced,
+			result: withdrawal.version,
+		});
+		assert.equal(
+			f.current.metadata.annotations[previewOrdinaryReclaimAnnotation],
+			raw,
+		);
+		assert.equal(f.writes, 3);
+	});
+}
+
+test("installed reclaim: abort permits the paired withdrawal but cannot open the next choice", (t) => {
+	const { f, raw, held, withdrawal } = heldWithdrawal(t, "abort", "pi");
+	assert.deepEqual(observeChange(f, withdrawal, held), {
+		calls: replaced,
+		result: withdrawal.version,
+	});
+	f.deployInput.data = delivered(
+		f.current,
+		"withdraw-pi",
+		49,
+		48,
+		held.version,
+		(row) => {
+			row.ordinaryReclaim = raw;
+		},
+	);
+	const next = {
+		...withdrawal,
+		version: "22222222-2222-4222-8222-222222222222",
+		files: {
+			...withdrawal.files,
+			"environments/p3/operator/paseo-stdio-candidate.json": Buffer.from(
+				JSON.stringify(namedChoice(f, "opencode")),
+			).toString("base64"),
+		},
+	};
+	assert.equal(
+		p3PackageStage(next, { value: withdrawal, stage: "withdraw-pi" }),
+		"opencode",
+	);
+	// The original recovery guard still fails before any private read.
+	assert.deepEqual(observeChange(f, next, withdrawal), {
+		calls: [],
+		result: "PREVIEW_P3_RECOVERY_UNPROVEN",
+	});
+	assert.equal(f.writes, 3);
+});
+
+for (const mismatch of [
+	"missing source",
+	"missing delivery",
+	"both absent",
+	"mode changed",
+	"bytes changed",
+]) {
+	test(`installed reclaim: ${mismatch} cannot start withdrawal`, (t) => {
+		const { f, raw, held, withdrawal } = heldWithdrawal(t);
+		if (mismatch === "missing source" || mismatch === "both absent")
+			delete f.current.metadata.annotations[previewOrdinaryReclaimAnnotation];
+		if (mismatch === "missing delivery" || mismatch === "both absent")
+			f.deployInput.data = delivered(
+				f.current,
+				"codex",
+				44,
+				43,
+				f.next.version,
+			);
+		if (mismatch === "mode changed")
+			f.current.metadata.annotations[previewOrdinaryReclaimAnnotation] =
+				raw.replace("normal", "abort");
+		if (mismatch === "bytes changed")
+			f.current.metadata.annotations[previewOrdinaryReclaimAnnotation] =
+				`${raw}\n`;
+		assert.deepEqual(observeChange(f, withdrawal, held), {
+			calls: sourceReads,
+			result: invalidReclaim,
+		});
+	});
+}
+
+test("installed reclaim: two identical copies must still identify the ordinary operation", (t) => {
+	const { f, raw, held, withdrawal } = heldWithdrawal(t);
+	for (const patch of [
+		{ uid: f.deployInput.metadata.uid },
+		{ resourceVersion: "8" },
+		{ resourceVersion: "10" },
+		{ resourceVersion: "-1" },
+		{ creator: { run: 42, attempt: 2 } },
+		{ complete: false },
+		{ mode: "other" },
+		{ schemaVersion: 2 },
+		null,
+	]) {
+		const record = patch
+			? JSON.stringify({ ...JSON.parse(raw), ...patch })
+			: "{";
+		f.current.metadata.annotations[previewOrdinaryReclaimAnnotation] = record;
+		f.deployInput.data = delivered(
+			f.current,
+			"codex",
+			44,
+			43,
+			f.next.version,
+			(row) => {
+				row.ordinaryReclaim = record;
+			},
+		);
+		assert.deepEqual(observeChange(f, withdrawal, held), {
+			calls: sourceReads,
+			result: invalidReclaim,
+		});
+	}
+});
+
+test("installed reclaim: recheck the receipt and candidate lower bound after the last read", (t) => {
+	const { f, held, withdrawal } = heldWithdrawal(t, "abort");
+	assert.deepEqual(
+		observeChange(f, withdrawal, held, (i, reply) => {
+			if (i === 4) return reply.replace("abort", "normal");
+		}),
+		{ calls: lastReads, result: "PREVIEW_ORDINARY_STAGE_UNAVAILABLE" },
+	);
+	assert.deepEqual(
+		observeChange(f, withdrawal, held, (i) => {
+			if (i === 4) t.mock.timers.setTime(Date.now() - 1);
+		}),
+		{ calls: lastReads, result: "PREVIEW_P3_SEQUENCE_UNVERIFIED" },
+	);
+});
+
+test("installed reclaim: the first ordinary readback must still be free of a receipt", (t) => {
+	const f = ordinarySource(t, { sourceSha: p3Application });
+	f.deployInput.data = f.install();
+	const observed = observeChange(f, f.next, f.value, (i, reply) => {
+		if (i !== 6) return;
+		const read = JSON.parse(reply);
+		read.metadata.annotations[previewOrdinaryReclaimAnnotation] = "unexpected";
+		return JSON.stringify(read);
+	});
+	assert.deepEqual(observed, {
+		calls: replaced,
+		result: "PREVIEW_ORDINARY_WRITE_UNCONFIRMED",
+	});
+	assert.equal(f.writes, 2);
+});
+
+for (const outcome of ["changed", "lost", "late"]) {
+	test(`installed reclaim: ${outcome} response reconciles the original write only`, (t) => {
+		const { f, held, withdrawal } = heldWithdrawal(t, "abort");
+		const observed = observeChange(f, withdrawal, held, (i, reply) => {
+			if (i === 5) {
+				t.mock.timers.tick(40_000);
+				if (outcome === "lost") throw new Error("reply lost");
+			}
+			if (i === 6 && outcome === "changed")
+				return reply.replace("abort", "normal");
+		});
+		assert.deepEqual(observed, {
+			calls: replaced,
+			result:
+				outcome === "late"
+					? withdrawal.version
+					: "PREVIEW_ORDINARY_WRITE_UNCONFIRMED",
+		});
+		assert.equal(f.writes, 3);
+	});
+}
+
 test("ordinary source writes require the selected stage and previous Apply before CAS", (t) => {
 	const f = ordinarySource(t);
 	const { value, next, deployInput, install, publish } = f;
@@ -805,22 +1085,7 @@ test("ordinary source writes require the selected stage and previous Apply befor
 		assert.deepEqual(f.current, original);
 	}
 
-	const candidate = {
-		target: {
-			templateId: "codex",
-			provider: "codex",
-			slot: "p3",
-			namespaceUid: value.namespaceUid,
-			installationId: value.installationId,
-			clusterUid: f.lane.cluster.kubeSystemUid,
-		},
-		scope: {
-			source: p3Application,
-			namespace: value.namespace,
-			userIds: ["fixture"],
-			validUntil: Date.now() + 20_000,
-		},
-	};
+	const candidate = namedChoice(f);
 	const codex = {
 		...continuation,
 		files: {
@@ -872,14 +1137,7 @@ test("ordinary source writes require the selected stage and previous Apply befor
 
 	// Start from a separate, already deployed candidate. No adoption is
 	// authorized by this fixture. Its withdrawal keeps the exact descriptor.
-	const bytes = encodePreviewConfigurationPackage(codex);
-	f.current.data[previewConfigurationPackageKey] = bytes.toString("base64");
-	f.current.data[previewConfigurationBindingKey] = configurationVersionBytes(
-		codex,
-		bytes,
-	).toString("base64");
-	f.current.metadata.resourceVersion = "10";
-	deployInput.data = delivered(f.current, "codex", 44, 43, next.version);
+	holdOrdinaryChoice(f, codex, "normal");
 	assert.throws(
 		() => publish(withdrawal, codex.version),
 		/PREVIEW_P3_SEQUENCE_UNVERIFIED/,
@@ -1033,7 +1291,7 @@ test("a competing publisher consumes the original source version only once", (t)
 });
 
 test("a lost ordinary reply across midnight and expiry allows readback only", (t) => {
-	const f = ordinarySource(t, Date.parse("2026-12-23T23:59:59.000Z"));
+	const f = ordinarySource(t, { now: Date.parse("2026-12-23T23:59:59.000Z") });
 	f.deployInput.data = f.install();
 	let interrupted = false;
 	const lost = (args, input) => {

@@ -18,6 +18,7 @@ import { readInitialTrialMaterial as projected } from "../../deploy/ack/preview-
 import {
 	readInitialAccount as account,
 	initialResultHashes as hashes,
+	provideInitialTrialAdmission,
 	sendInitialResult as sendResult,
 	submitInitialTurn as submit,
 } from "../../deploy/ack/preview-initial-measurement.ts";
@@ -46,6 +47,7 @@ const runner = process.argv[1]?.endsWith(
 const outer = process.argv[1]?.endsWith("/template-model-preflight.mjs");
 let root;
 let ordinary;
+let separateReceiver = false;
 let host;
 let makeHost;
 const loopback = globalThis.fetch;
@@ -208,7 +210,12 @@ export function readInitialTrialMaterial(directory) {
 	const scene = read(path("scene"));
 	const issues = scene.issues ?? trialScope();
 	if (fault === "duplicate-at-intent") issues.push({ ...issues[0] });
-	return { readKey, scope: issues.map(binding) };
+	return {
+		readKey,
+		scope: separateReceiver
+			? issues.map((issued) => ({ issued }))
+			: issues.map(binding),
+	};
 }
 
 export function readInitialAccount(turn, index, raw) {
@@ -397,12 +404,25 @@ async function endpoint(url, options) {
 	)
 		return loopback(target, options);
 	assert.equal(target.origin, "http://127.0.0.1:35009");
-	if (target.pathname === "/healthz")
+	if (target.pathname === "/healthz") {
+		host?.beforeHealth();
 		return new Response(null, {
 			headers: { date: new Date(Date.now()).toUTCString() },
 		});
+	}
 	if (ordinary) {
-		host ??= await makeHost(job, read(path("Pod")), trace, fault);
+		host ??= await makeHost(
+			job,
+			read(path("Pod")),
+			trace,
+			fault,
+			ordinary.completedReply === job.templateId ||
+				ordinary.poll?.id === job.templateId
+				? (marker = "delayed-reply") =>
+						writeFileSync(path(marker), "", { flag: "wx" })
+				: undefined,
+			ordinary.poll?.id === job.templateId ? ordinary.poll.mode : undefined,
+		);
 		return host.request(target, options);
 	}
 	assert.equal(target.pathname, "/internal/runtime/v4/events/read");
@@ -809,6 +829,8 @@ if (outer || runner) {
 			api[method] = (file, ...args) => {
 				if (typeof file === "string" && file.endsWith("/material/relay-key"))
 					trace(step);
+				if (typeof file === "string" && file.endsWith("/.initial-trial"))
+					trace("issuer-open");
 				return original(file, ...args);
 			};
 		};
@@ -822,6 +844,38 @@ if (outer || runner) {
 			: "claude-paseo"
 		: job.templateId;
 	fault = scene.id === selected ? scene.fault : undefined;
+	// In the original Native run, leave the projected issuance free of
+	// callbacks. Only the runner can bind this source to its submission.
+	if (
+		ordinary &&
+		runner &&
+		!named &&
+		!job.transport &&
+		scene.issues &&
+		(!scene.fault || scene.fault === "revoked")
+	) {
+		separateReceiver = true;
+		const approved = scene.issues.find(
+			(row) => row.templateId === job.templateId,
+		);
+		provideInitialTrialAdmission(job.initialMeasurement, (lookup, deliver) => {
+			const { intentSha256, principalId, agentId, executionId, ...source } =
+				lookup;
+			assert.deepEqual(source, {
+				clusterUid: approved.clusterUid,
+				namespaceUid: approved.namespaceUid,
+				installationId: approved.installationId,
+				configurationVersion: approved.configurationVersion,
+				materialVersion: approved.materialVersion,
+				templateId: approved.templateId,
+			});
+			trace("connected", { executionId });
+			binding(approved).receiver.admit(
+				{ intentSha256, principalId, agentId, executionId },
+				deliver,
+			);
+		});
+	}
 	pageCounts = scene.pages?.[job.templateId];
 	trace(
 		runner ? "inner" : "outer",

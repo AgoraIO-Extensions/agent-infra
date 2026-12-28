@@ -168,7 +168,12 @@ before(async () => {
 });
 
 const packages = new Map();
-async function fixture(t, earlier = "outer") {
+async function fixture(t, earlier = "outer", originalTrial = null) {
+	let trial;
+	let draft;
+	const installs = [];
+	const homes = [];
+	const builds = [];
 	let sealed = packages.get(earlier);
 	const reviewed = earlier === "reviewed";
 	if (!reviewed)
@@ -329,6 +334,25 @@ async function fixture(t, earlier = "outer") {
 			f.now,
 		);
 		sealed = ordinary(structuredClone(input), uid);
+		if (originalTrial) {
+			const { trialSource } = await import("./support/p3-trial-source.mjs");
+			const { candidateReleaseManifests } = await import(
+				"./support/preview-candidate-archive.mjs"
+			);
+			trial = trialSource(originalTrial).prepare(sealed, f.now, {
+				clusterUid,
+				installationId,
+			});
+			draft = structuredClone(sealed);
+			const release = JSON.parse(Buffer.from(env.PREVIEW_RELEASE, "base64"));
+			release.manifests = candidateReleaseManifests(source, {
+				codex: undefined,
+				claude: undefined,
+				opencode: undefined,
+				pi: undefined,
+			});
+			env.PREVIEW_RELEASE = encode(release);
+		}
 		const { env: proof } = await writeNetworkPolicyEvidence(root, {
 			namespace,
 			namespaceUid: uid,
@@ -355,6 +379,7 @@ async function fixture(t, earlier = "outer") {
 		installationId,
 		env.GITHUB_SHA,
 		approval?.reviewId,
+		draft,
 	);
 	const scope = {
 		executorSha: env.GITHUB_SHA,
@@ -421,6 +446,9 @@ async function fixture(t, earlier = "outer") {
 	const events = [];
 	const state = {
 		bound: false,
+		installs,
+		homes,
+		builds,
 		metadata,
 		files,
 		events,
@@ -568,6 +596,7 @@ async function fixture(t, earlier = "outer") {
 					"binding.json": {
 						...profile,
 						clusterUid,
+						initialTrial: trial,
 						...(state.stage === "install" && {
 							initialRegistry: state.initialRegistry,
 						}),
@@ -575,6 +604,7 @@ async function fixture(t, earlier = "outer") {
 							JSON.stringify({
 								files,
 								keys: keys.map((key) => JSON.stringify(key)),
+								initialTrialSha256: trial && sha(Buffer.from(trial, "base64")),
 							}),
 						),
 					},
@@ -725,6 +755,44 @@ async function fixture(t, earlier = "outer") {
 	}
 	t.mock.method(previewAppSourceIo, "onMain", (value) => value === source);
 	function installationCommand(cmd, args, opts) {
+		if (originalTrial && cmd === "pnpm" && args[0] === "install") {
+			installs.push(opts.cwd.endsWith("/main") ? "dispatch" : "app");
+			homes.push(opts.env.HOME);
+			assert.deepEqual(args.slice(-2), [
+				"--store-dir",
+				join(opts.env.HOME, "store"),
+			]);
+			assert.deepEqual(Object.keys(opts.env).sort(), [
+				"CI",
+				"HOME",
+				"PATH",
+				"TMPDIR",
+			]);
+			assert.equal(opts.stdio, "ignore");
+			assert.ok(
+				args.includes("--frozen-lockfile") && args.includes("--ignore-scripts"),
+			);
+			if (installs.length === 1) {
+				assert.equal(opts.env.HOME, opts.env.TMPDIR);
+				assert.ok(opts.env.HOME.startsWith(fs.realpathSync(root)));
+				assert.ok(!fs.existsSync(join(opts.cwd, "node_modules")));
+				fs.copyFileSync(
+					new URL("../deploy/ack/preview-template-inputs.ts", import.meta.url),
+					join(opts.cwd, "deploy/ack/preview-template-inputs.ts"),
+				);
+				fs.symlinkSync(
+					fs.realpathSync(new URL("../node_modules", import.meta.url)),
+					join(opts.cwd, "node_modules"),
+					"dir",
+				);
+				if (originalTrial === "install-expired")
+					transport.setNow(transport.f.now + 30000);
+				if (originalTrial === "install-failed")
+					throw Error("synthetic install failure");
+			}
+		}
+		if (originalTrial && cmd === "pnpm" && args.at(-1) === "build")
+			builds.push(opts.cwd.endsWith("/main") ? "dispatch" : "app");
 		if (cmd === "pnpm") return;
 		assert.equal(cmd, "kubectl");
 		return Buffer.from(kube(args, opts.input));
@@ -765,6 +833,98 @@ async function fixture(t, earlier = "outer") {
 	});
 }
 
+for (const fault of [
+	"ready",
+	"native",
+	"worker-sdk",
+	"api-sdk",
+	"expired-scope",
+	"install-expired",
+	"install-failed",
+]) {
+	test("sealed p3 trial at the Apply entry: " + fault, async (t) => {
+		const f = await fixture(t, "reviewed", fault);
+		f.denyLogs = fault !== "ready";
+		const ops = [];
+		let gets = 0;
+		f.beforeRequest = (args) => {
+			if (args.includes("p3-deploy-material-source")) gets++;
+			const op = args.find((x) =>
+				["auth", "create", "apply", "patch", "fixture-helm"].includes(x),
+			);
+			if (op) ops.push(op);
+		};
+		let opened = 0;
+		const open = fs.openSync;
+		t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+			if (
+				String(file).endsWith("/material/relay-key") &&
+				typeof flags === "number" &&
+				!(flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR))
+			)
+				opened++;
+			return open(file, flags, ...rest);
+		});
+		syncBuiltinESMExports();
+		if (fault === "ready") {
+			await f.run();
+			assert.equal(f.result.passed, true);
+			assert.equal(gets, 8);
+			assert.equal(f.transport.f.reads.length, 3);
+			assert.deepEqual(f.installs, ["dispatch", "app"]);
+			assert.deepEqual(f.builds, ["dispatch", "app"]);
+			assert.equal(f.homes[0], f.homes[1]);
+			assert.equal(fs.existsSync(f.homes[0]), false);
+			assert.equal(ops[0], "auth");
+			assert.deepEqual(f.events.slice(-3), ["helm", "marker", "marker"]);
+			assert.equal(f.events.filter((e) => e === "bind").length, 1);
+			assert.equal(opened, 0);
+			t.diagnostic(
+				JSON.stringify({
+					gets,
+					installs: f.installs,
+					builds: f.builds,
+					opened,
+					ops,
+				}),
+			);
+			return;
+		}
+		await assert.rejects(f.run(), {
+			message:
+				fault === "install-failed"
+					? "synthetic install failure"
+					: fault === "native"
+						? "PREVIEW_LOG_STORAGE_UNAVAILABLE"
+						: fault.endsWith("-sdk")
+							? "PREVIEW_PREFLIGHT_TEMPLATE_BINDING_INVALID"
+							: "PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE",
+		});
+		assert.equal(gets, 2);
+		assert.equal(f.transport.f.reads.length, 3);
+		assert.equal(opened, 0);
+		assert.deepEqual(f.builds, []);
+		assert(f.homes.every((home) => !fs.existsSync(home)));
+		assert.deepEqual(
+			f.installs,
+			["expired-scope", "worker-sdk"].includes(fault) ? [] : ["dispatch"],
+		);
+		assert.deepEqual(ops, fault === "native" ? ["auth"] : []);
+		assert.deepEqual(f.events, []);
+		assert.equal(f.bound, false);
+		assert.equal(f.result.logParts, undefined);
+		t.diagnostic(
+			JSON.stringify({
+				gets,
+				installs: f.installs,
+				builds: f.builds,
+				opened,
+				ops,
+			}),
+		);
+	});
+}
+
 const trialSource = new AsyncLocalStorage();
 export function trialForApply(directory) {
 	return trialSource.getStore()(directory);
@@ -791,12 +951,16 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 	const { readInitialTrialMaterial } = await import(
 		"../deploy/ack/preview-deploy-materials.ts"
 	);
+	const measurementUrl = new URL(
+		"../deploy/ack/preview-initial-measurement.ts",
+		import.meta.url,
+	).href;
 	const hooks = registerHooks({
 		resolve(name, ctx, next) {
 			if (
 				name === "./preview-deploy-materials.ts" &&
 				trialSource.getStore() &&
-				ctx.parentURL?.endsWith("/preview-initial-measurement.ts")
+				ctx.parentURL?.split("#", 1)[0] === measurementUrl
 			) {
 				const code = `export { trialForApply as readInitialTrialMaterial } from "${import.meta.url}"`;
 				return next(`data:text/javascript,${encodeURIComponent(code)}`, ctx);
@@ -973,8 +1137,7 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 	await t.test(
 		"the runner still requires admission for this intent",
 		async (scenario) => {
-			const { initialExecutionId, initialTrialBatch, submitInitialTurn } =
-				await import("../deploy/ack/preview-initial-measurement.ts");
+			const { initialTrialBatch } = await import(measurementUrl);
 			const original = process.env;
 			const directory = join(tmpdir(), randomUUID(), ".secrets/p3");
 			process.env = {
@@ -1038,6 +1201,11 @@ test("reviewed p3 trial before bootstrap", async (t) => {
 						measureId: randomUUID(),
 						grantPublicKeySha256: sha("public"),
 					};
+					// Each runner owns one measurement. Its first submission seals
+					// the receiver, even when that runner has no admission source.
+					const { initialExecutionId, submitInitialTurn } = await import(
+						`${measurementUrl}#${measurement.measureId}`
+					);
 					const executionId = initialExecutionId(measurement);
 					const intent = sha(executionId);
 					const agentId = randomUUID();

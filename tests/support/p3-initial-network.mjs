@@ -854,11 +854,14 @@ export function initialRegistryAnswer(
 	previousVersion,
 	executorSha,
 	reviewId = packageSha256(Buffer.from("synthetic initial source")),
+	originalTrialDraft = null,
 ) {
-	const draft = ordinary(
-		structuredClone(input),
-		input.namespaceUid ?? cluster().state.namespaceUid,
-	);
+	const draft =
+		originalTrialDraft ??
+		ordinary(
+			structuredClone(input),
+			input.namespaceUid ?? cluster().state.namespaceUid,
+		);
 	const { installationId, namespaceUid, namespace } = draft;
 	const read = (name) =>
 		JSON.parse(Buffer.from(draft.files["environments/p3/" + name], "base64"));

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { p3ProbeConfig, p3ProbePath, parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
@@ -126,13 +127,94 @@ export function initialPackageWindow(value: PreviewConfigurationPackageV1, appli
 		checkInitialPackage(value, scope);
 	}
 	const evidence = verifyInitialEvidence(value, applicationSha, executorSha);
+	const trial = scope?.action === "apply" && trialDigest(value);
 	const until = Date.parse(evidence.expiresAt);
 	const window = scope ? reviewedP3Window(scope, until) : initialWriteWindow(Math.min(p3Deadline, until));
+	if (scope && trial) applyTrials.set(window, { scope, sha256: trial, files: { ...value.files } });
 	if (scope?.action === "apply") applyPackages.set(window, {
 		scope, settings: value.files["environments/p3/template-preflight.json"]!,
 		validationContext: { clusterUid: evidence.cluster.kubeSystemNamespaceUid, namespaceUid: evidence.namespace.uid, installationId: value.installationId },
 	});
 	return { evidence, window };
+}
+
+function trialDigest(value: PreviewConfigurationPackageV1) {
+	const spec = JSON.parse(Buffer.from(value.files["environments/p3/deploy-materials.json"]!, "base64").toString());
+	if (!Object.hasOwn(spec, "initialTrialSha256")) return;
+	assert(typeof spec.initialTrialSha256 === "string" && /^[a-f0-9]{64}$/u.test(spec.initialTrialSha256), initialInvalid);
+	return spec.initialTrialSha256 as string;
+}
+
+// Apply receives its own authenticated archive before Helm exists. Keep the
+// original declarations across material projection, without executing them.
+const applyTrials = new WeakMap<InitialWindow, {
+	scope: P3Scope; sha256: string; files: PreviewConfigurationPackageV1["files"];
+}>();
+const trialReferences = new WeakMap<P3Scope, { directory: string; sha256: string }>();
+export async function verifyInitialTrialTransport(window: InitialWindow, directory: string,
+	release: { source: { sha: string; previewSlot: string }; manifests: unknown },
+	checkout: string, install: () => void) {
+	const pinned = applyTrials.get(window);
+	if (!pinned) return;
+	const { scope, sha256, files } = pinned;
+	window.check();
+	assert(scope.action === "apply" && release.source.sha === scope.sourceSha && release.source.previewSlot === "p3", initialInvalid);
+	const text = (name: string) => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(files[name]!, "base64"));
+	const lane = JSON.parse(text("environments/p3/lane.json"));
+	const { prefix, scope: path } = previewReleasePullContext(lane, "p3", "p3");
+	const { installedManifestImages } = await import("./preview-release.ts");
+	const { projectPreviewRoleConfiguration } = await import("./preview-render-values.ts");
+	const digests = new Map(installedManifestImages(release.manifests, scope.sourceSha).map(row => [row.name, row.digest]));
+	const installed = JSON.parse(text(".secrets/p3/material/installation.json"));
+	const tokens = {
+		AGENT_INFRA_SOURCE_SHA: scope.sourceSha, AGENT_INFRA_CLUSTER_UID: lane.cluster.kubeSystemUid,
+		AGENT_INFRA_NAMESPACE: lane.namespace, AGENT_INFRA_NAMESPACE_UID: installed.namespaceUid,
+		AGENT_INFRA_INSTALLATION_ID: installed.installationId,
+	};
+	const role = (id: "api" | "worker") => projectPreviewRoleConfiguration(
+		text(".secrets/p3/config/" + id + "/configuration.mjs"), id, tokens, path, digests);
+	const settings = JSON.parse(text("environments/p3/template-preflight.json"));
+	const { checkProjectedTrial } = await import("./preview-deploy-materials.ts");
+	const api = role("api");
+	const worker = role("worker");
+	const capacity = JSON.parse(text(".secrets/p3/config/worker/session-capacity.json"));
+	const images = Object.fromEntries(["codex", "claude", "opencode", "pi"].map(id => [id, {
+		repository: prefix + "/agent-runtime-" + id, digest: digests.get("agent-runtime-" + id)!,
+	}])) as Parameters<typeof previewTemplateBindings>[0]["images"];
+	const check = () => {
+		window.check();
+		checkProjectedTrial(window, sha256, settings);
+	};
+	check();
+	// A cold install may need the package registry. Reject contradictions
+	// already visible in the JSON projection before loading the API parser.
+	const invalid = "PREVIEW_PREFLIGHT_TEMPLATE_BINDING_INVALID";
+	const bindings = JSON.parse(worker.match(/^const templateModelBindings=(\[.*\]);$/mu)?.[1] ?? "null");
+	assert(Array.isArray(bindings) && (settings.attempts === undefined ||
+		Number.isSafeInteger(settings.attempts) && settings.attempts > 0 && settings.attempts <= 8), invalid);
+	for (const [id, image] of Object.entries(images)) {
+		const matches = bindings.filter(item => item?.templateId === id && item.imageDigest === image.digest);
+		assert(api.includes(image.digest) && matches.length === 1 && matches[0].imageRepository === image.repository &&
+			matches[0].transport === undefined && typeof settings.templates[id].configurationRevision === "string", invalid);
+	}
+	check();
+	install();
+	check();
+	const { previewTemplateBindings }: typeof import("./preview-template-inputs.ts") =
+		await import(pathToFileURL(join(checkout, "deploy/ack/preview-template-inputs.ts")).href);
+	const rows = previewTemplateBindings({ api, worker, settings, images, capacity });
+	assert(rows.length === 4 && rows.every(row => row.transport === undefined && row.settings.transport === undefined),
+		"PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
+	check();
+	trialReferences.set(scope, { directory, sha256 });
+}
+
+// The measurement writer and runner still authenticate their own package.
+export function initialTrialReference(scope: P3Scope, directory: string) {
+	const reference = trialReferences.get(scope);
+	if (!reference) return;
+	assert((scope.action === "model" || scope.action === "apply") && reference.directory === directory, initialInvalid);
+	return reference.sha256;
 }
 
 // Reopen the original configuration archive and its measured evidence. The
@@ -165,7 +247,12 @@ export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, app
 		for (const name of originals)
 			assert(privateBytesSync(file(name)).toString("base64") === value.files[name], initialInvalid);
 	} catch { throw new Error(initialInvalid); }
-	return { value, ...initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed) };
+	const checked = initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed);
+	if (reviewed?.action === "model") {
+		const sha256 = trialDigest(value);
+		if (sha256) trialReferences.set(reviewed, { directory: join(laneRoot, ".secrets/p3"), sha256 });
+	}
+	return { value, ...checked };
 }
 
 // This is an upper bound for starting a new operation. Never shorten a

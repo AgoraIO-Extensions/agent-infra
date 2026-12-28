@@ -6,6 +6,7 @@ import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
 	createRuntimeExecutionGrantValidatorV4,
@@ -366,7 +367,7 @@ async function nativeDriver(id, options, fault) {
 	}
 }
 
-export async function ordinaryHost(job, pod, trace, fault) {
+export async function ordinaryHost(job, pod, trace, fault, advanceClock, poll) {
 	installPeers();
 	const { createRuntimeHostApp } = await import(
 		"../../apps/agent-runtime-host/src/app.ts"
@@ -382,7 +383,7 @@ export async function ordinaryHost(job, pod, trace, fault) {
 	const validation = {
 		expectedIssuer: job.grantIssuer,
 		expectedWorkerId: job.workerId,
-		now: Date.now,
+		now: () => Date.now(),
 	};
 	const verifyGrantV4 = createRuntimeExecutionGrantValidatorV4(
 		keys,
@@ -403,6 +404,77 @@ export async function ordinaryHost(job, pod, trace, fault) {
 	const driver = job.transport
 		? await sdkDriver(job.templateId, options)
 		: await nativeDriver(job.templateId, options, fault);
+	const hold = poll && Promise.withResolvers();
+	if (advanceClock) {
+		const status = driver.getStatus.bind(driver);
+		const settled = async (...args) => {
+			for (let i = 0; i < 200; i++) {
+				const actual = await status(...args);
+				if (actual !== "running") return actual;
+				await delay(10);
+			}
+			assert.fail("driver did not complete");
+		};
+		if (!poll) {
+			// The original submission sees completion at its first status lookup.
+			driver.getStatus = settled;
+		} else {
+			// Hold the synthetic response until the first snapshot or renewal.
+			// The original Host owns dispatch, pagination and cursor checks.
+			const replay = driver.replayEvents.bind(driver);
+			let backlog;
+			driver.replayEvents = async (ref, executionId, after) => {
+				const progress = (index, size) => ({
+					schemaVersion: 2,
+					adapterEventKey: randomUUID(),
+					executionId,
+					cursor: "padding-" + index,
+					occurredAt: new Date(Date.now()).toISOString(),
+					type: "reasoning",
+					payload: { kind: "summary", delta: "x".repeat(size) },
+				});
+				if (backlog) {
+					const index = backlog.findIndex((event) => event.cursor === after);
+					assert(index >= 0);
+					return backlog.slice(index + 1);
+				}
+				if (poll === "short-page" || poll === "empty-snapshot") {
+					hold.resolve();
+					assert.equal(await settled(ref, executionId), "completed");
+					if (poll === "empty-snapshot" && reads === 1) return [];
+					const events = await replay(ref, executionId, after);
+					if (poll === "empty-snapshot") return events;
+					backlog = [
+						...Array.from({ length: 10 }, (_, index) =>
+							progress(index, 120 * 1024),
+						),
+						...events,
+					];
+					return backlog;
+				}
+				if (reads <= 2) {
+					if (reads === 2 && ["trial-ended", "short-trial"].includes(poll)) {
+						// The original operation was accepted before the trial cutoff.
+						// Its result can be read without renewing the execution.
+						hold.resolve();
+						await settled(ref, executionId);
+					}
+					if (reads === 2 && fault === "renew-denied") {
+						hold.resolve();
+						assert.equal(await settled(ref, executionId), "completed");
+					}
+					return poll === "progress" || (poll === "alternating" && reads === 2)
+						? [progress(reads, 1)]
+						: [];
+				}
+				return replay(
+					ref,
+					executionId,
+					after?.startsWith("padding-") ? undefined : after,
+				);
+			};
+		}
+	}
 	const store = await FileRuntimeStore.open(
 		join(job.outputDirectory, "host.json"),
 	);
@@ -435,9 +507,42 @@ export async function ordinaryHost(job, pod, trace, fault) {
 	process.once("disconnect", close);
 	let reads = 0;
 	return {
-		upstreamRequest,
+		beforeHealth() {
+			if (fault === "renew-expired" && reads === 2) {
+				trace("renew-boundary");
+				advanceClock("renewal-expired");
+				hold.resolve();
+			}
+		},
+		async upstreamRequest(...args) {
+			const response = await upstreamRequest(...args);
+			if (hold) await hold.promise;
+			return response;
+		},
 		async request(url, options) {
 			const turn = url.pathname === "/internal/runtime/v4/turns";
+			if (url.pathname === "/internal/runtime/v3/authorizations/renew") {
+				trace("renew", { reads });
+				assert(hold);
+				const response = await app.fetch(new Request(url, options));
+				hold.resolve();
+				if (fault === "renew-denied") {
+					assert.equal(response.status, 403);
+					assert.equal(
+						(await response.clone().json()).code,
+						"RUNTIME_GRANT_INVALID",
+					);
+					trace("host-error", { status: response.status });
+					await close();
+					return response;
+				}
+				assert.equal(response.status, 200);
+				if (fault === "lost-renewal") {
+					await close();
+					throw new Error("lost renewal response");
+				}
+				return response;
+			}
 			assert(turn || url.pathname === "/internal/runtime/v4/events/read");
 			if (!turn) assert(++reads <= 50);
 			const response = await app.fetch(new Request(url, options));
@@ -450,11 +555,25 @@ export async function ordinaryHost(job, pod, trace, fault) {
 					executionId: value.operationId,
 					session: sha(value.hostSessionRef),
 				});
+				if (advanceClock) {
+					const { businessRequest } = JSON.parse(options.body);
+					const { hostSessionRef, operation } =
+						store.readOriginalExecutionKeyScopeV4(businessRequest);
+					assert.equal(hostSessionRef, value.hostSessionRef);
+					assert.equal(operation.executionId, value.operationId);
+					assert.equal(operation.result.status, poll ? "running" : "completed");
+					assert.equal(value.result.status, operation.result.status);
+					advanceClock();
+					trace(poll ? "running-answer" : "completed-answer", {
+						executionId: value.operationId,
+					});
+				}
 			} else {
 				const { executionId, afterCursor } = JSON.parse(options.body);
 				trace("read", {
 					executionId,
 					afterCursor,
+					count: value.events.length,
 					cursor: value.events.at(-1)?.cursor ?? afterCursor,
 				});
 				for (const { type, payload } of value.events) {

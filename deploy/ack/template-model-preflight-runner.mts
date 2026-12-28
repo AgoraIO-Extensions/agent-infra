@@ -114,7 +114,8 @@ export function templateEventReader(
 	};
 }
 
-export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun) {
+export async function runTemplatePreflightRuntime(jobPath: string, managedForward: boolean, protection?: ProtectedRun,
+	admitTrial?: import("./preview-initial-measurement.ts").InitialTrialAdmission) {
 	const setStage = (value: string) => {
 		stage = value;
 		protection?.setStage?.(value);
@@ -130,6 +131,8 @@ export async function runTemplatePreflightRuntime(jobPath: string, managedForwar
 	const initial = named && c.initialMeasurement ?
 		(await import("./template-model-egress.ts")).namedPreflightWindow(c, c.initialRelay, process.env) : install;
 	const intentOnly = Boolean(initial || named);
+	if (admitTrial !== undefined && (!install?.reviewed || c.transport !== undefined || protection))
+		throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 	if ((initial === undefined) !== (c.initialRelay === undefined) ||
 		(initial === undefined) !== (c.initialMeasurement === undefined) ||
 		(intentOnly && (c.relayKeyFile !== undefined || c.protectedValidationId !== undefined)) ||
@@ -437,20 +440,32 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 		return rejectEvidence(kind);
 	}
 	let intentSha256: string | undefined;
- async function post(path: string, body: unknown, signal?: AbortSignal) {
+	let trialExpiresAt: number | undefined;
+ async function post(path: string, body: unknown, signal?: AbortSignal, sendBefore?: number) {
 		if (await privateFile(jobPath) !== jobBytes) fail();
+		if (sendBefore !== undefined && Date.now() >= sendBefore) fail();
 		if (path === "/internal/runtime/v4/turns") {
 			if (initial) {
 				initial.check();
-				if (!intentSha256) fail();
+				if (!intentSha256) return fail();
 				const { checkInitialModelEgress, checkNamedIntent } = await import("./template-model-egress.ts");
-				if (install) checkInitialModelEgress(c, intentSha256, modelConfig, install.deadline, runKubectl, install.reviewed);
-				else checkNamedIntent(c, intentSha256, pod, modelConfig);
+				if (install) {
+					checkInitialModelEgress(c, intentSha256, modelConfig, install.deadline, runKubectl, install.reviewed);
+					if (install.reviewed && measurement && c.transport === undefined) {
+						// Bind the original receiver only to this verified, already
+						// journaled Native execution. Never pass it through the Job.
+						if (admitTrial !== undefined) measurement.provideInitialTrialAdmission(c.initialMeasurement, admitTrial);
+						measurement.connectInitialTrialReceiver(c.initialMeasurement, intentSha256);
+					}
+				} else checkNamedIntent(c, intentSha256, pod, modelConfig);
 			}
 			if (!privateKeyField) {
 				if (initial && measurement && intentSha256)
 					return measurement.submitInitialTurn(c.initialMeasurement, c.grantPrivateKeyFile, intentSha256, modelConfig,
-						businessRequest, { job: c, window: initial, claims, send: transport => send(path, transport, signal) });
+						businessRequest, { job: c, window: initial, claims, send: (transport, expiresAt) => {
+							trialExpiresAt = expiresAt;
+							return send(path, transport, signal);
+						} });
 				throw new Error("PREVIEW_MODEL_AUTHORIZATION_UNAVAILABLE");
 			}
 		}
@@ -637,9 +652,11 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 			return fact.model.modelOptionId === c.modelOptionId && fact.model.configVersion === c.runtimeConfigVersion &&
 				fact.model.reasoningLevel === c.reasoningLevel;
 		}
+		const replayFirst = install?.reviewed && c.transport === undefined;
 		const renew = createTemplateExecutionRenewal({
 			request: unsigned, hostSessionRef: accepted.hostSessionRef,
 			authorizationRecordId, initialExpiresAt: resume ? Date.now() : claims.expiresAt,
+			trialExpiresAt: replayFirst ? trialExpiresAt : undefined,
 			signing: {
 				...signing,
 				now: () => Date.now(),
@@ -653,7 +670,7 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 				setStage("terminal-wait");
 			}
 			if (protection && Date.now() >= terminalDeadline) throw new Error("TEMPLATE_REAL_MODEL_TERMINAL_UNCONFIRMED");
-			await renew();
+			if (!replayFirst) await renew();
 			const replay = await withEvidenceDiagnostic("eventsReadFailed", () => readEvents(cursor));
 			const receivedAt = Date.now();
 			if (projectNativeClaudeDiagnostic) for (const event of replay.events) {
@@ -711,6 +728,9 @@ process.stdout.write(JSON.stringify({ version, sha256: createHash("sha256").upda
 					completedAt ||= receivedAt;
 				}
 			}
+			// A completed submission still needs its signed replay. Neither
+			// an empty page nor a short one tells us the Host's current status.
+			if (!completed && replayFirst && accepted.result.status === "running") await renew(true);
 			if (!completed) await new Promise(resolve => setTimeout(resolve, 200));
 		}
 		if (protection && completedAt >= successDeadline) await rejectTerminal("completed", completedAt);

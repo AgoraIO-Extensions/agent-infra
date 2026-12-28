@@ -45,8 +45,21 @@ export function reviewedTransport(
 	const read = fs.readFileSync;
 	const exec = child.execFileSync;
 	const replace = (object, name, fn) => {
-		if (t) t.mock.method(object, name, fn);
-		else object[name] = fn;
+		// The Host, both children and the writer share one synthetic clock.
+		const offset = fault?.fault === "expired-read" ? 31_000 : 17_000;
+		const replacement =
+			object === Date &&
+			(fault?.ordinary?.completedReply || fault?.ordinary?.poll)
+				? () =>
+						fn() +
+						(fs.existsSync(join(root, "renewal-expired"))
+							? 30_000
+							: fs.existsSync(join(root, "delayed-reply"))
+								? offset
+								: 0)
+				: fn;
+		if (t) t.mock.method(object, name, replacement);
+		else object[name] = replacement;
 	};
 	let at = f.now;
 	if (t)
@@ -200,7 +213,7 @@ export function checkReads(root, expected) {
 
 // Build a sealed synthetic input without publishing, probing or running any
 // of the historical probe scenarios. Only project the fixed App chart.
-async function sealedNetwork(t, root, app, fault) {
+async function sealedNetwork(t, root, app, fault, supply) {
 	const { ordinary, liveCluster } = await import("./p3-initial-network.mjs");
 	const { cluster } = await import("./networkpolicy-probe-cluster.mjs");
 	const { writeNetworkPolicyEvidence } = await import(
@@ -236,6 +249,7 @@ async function sealedNetwork(t, root, app, fault) {
 		{ ...previous, version: options.configurationVersion },
 		f.namespaceUid,
 	);
+	supply?.prepare(value, f.now);
 	if (fault?.ordinary?.sdk) {
 		for (const role of ["worker", "api"]) {
 			const file = ".secrets/p3/config/" + role + "/configuration.mjs";
@@ -302,6 +316,7 @@ async function sealedNetwork(t, root, app, fault) {
 		history,
 		setNow,
 		local,
+		supply,
 		previous,
 		value,
 		chart,
@@ -428,6 +443,7 @@ async function readApply(root, network) {
 			f.now,
 		).reviewId,
 	};
+	network.supply?.publish(value, binding, f.executorSha);
 	original.data = {
 		"inputs.gz": b64(files),
 		"binding.json": b64(JSON.stringify(binding)),
@@ -468,11 +484,11 @@ async function readApply(root, network) {
 	return { env, record, window, laneRoot };
 }
 
-export async function reviewedInstall(t, root, app, fault) {
+export async function reviewedInstall(t, root, app, fault, supply) {
 	const { applyPreviewHelm } = await import(
 		"../../deploy/ack/preview-helm-write.ts"
 	);
-	const network = await sealedNetwork(t, root, app, fault);
+	const network = await sealedNetwork(t, root, app, fault, supply);
 	const { value, kubectl, f, setNow } = network;
 	const { env, record, window, laneRoot } = await readApply(root, network);
 	const { checkoutReviewedExecutor } = await import(
@@ -567,8 +583,9 @@ export async function reviewedInstall(t, root, app, fault) {
 		},
 	};
 	put(input.slot.kubeconfig, "{}");
-	const apply = (measure) =>
-		applyPreviewHelm(input, {
+	const apply = (measure, assertMaterialsCurrent) => {
+		const request = { ...input, assertMaterialsCurrent };
+		return applyPreviewHelm(request, {
 			verifyPreviewPlatformAccess: () => true,
 			previewSingleAgentRelease: () => undefined,
 			bootstrapPreviewRegistryPull: () => {
@@ -602,8 +619,10 @@ export async function reviewedInstall(t, root, app, fault) {
 				);
 			},
 		});
+	};
 	return {
 		apply,
+		materials: { slot: input.slot, env },
 		history: network.history,
 		phases,
 		requests,
