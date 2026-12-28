@@ -420,16 +420,30 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			...roles,
 		};
 	};
-	const verifyCandidateRoles = async (manifest: string, values: any, releaseTarget = target, compareSelection = false) => {
+	const verifyCandidateRoles = async (
+		manifest: string, values: any, plan: PreviewCandidatePlan, archive: string,
+		releaseTarget = target, compareSelection = false,
+	) => {
+		// Pin the ordinary files to the plan or receipt for this revision. Rendered
+		// values and the live configuration are both subjects of verification.
+		let original;
+		if (selected === "p3") {
+			const mismatch = "PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH";
+			assert(typeof archive === "string" && previewCandidateSha256(archive) === plan.archiveSha256 &&
+				plan.source === releaseTarget.source.sha && (!plan.installation || archive === plan.installation.archive), mismatch);
+			const [snapshot, ...others] = unpack(archive);
+			assert(snapshot && !others.length && !snapshot.codexOnly && snapshot.source === plan.source, mismatch);
+			original = snapshot;
+		}
 		const documents = previewChartDocuments(manifest, namespace);
 		const browserBinding = values.configuration?.worker?.["claude-paseo-candidate-binding.json"];
 		const stdioBinding = values.configuration?.worker?.[paseoStdioBindingFile];
 		verifyClaudePaseoRoleProjection(documents, browserBinding, values.configuration?.worker?.["browser-conformance-candidate.json"]);
 		verifyPaseoStdioRoleProjection(documents, stdioBinding, values.configuration);
 		assert(browserBinding || stdioBinding, "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
-		const browser = browserBinding && await verifyLivePreviewClaudePaseo(slot, releaseTarget, namespaceUid, browserBinding, kube);
+		const browser = browserBinding && await verifyLivePreviewClaudePaseo(slot, releaseTarget, namespaceUid, browserBinding, kube, original);
 		const stdio = stdioBinding && await verifyLivePreviewPaseoStdio(slot, releaseTarget, namespaceUid, stdioBinding, kube,
-			compareSelection ? stdioSelection?.readOnlyConnectionAction ?? null : undefined);
+			compareSelection ? stdioSelection?.readOnlyConnectionAction ?? null : undefined, original);
 		assert(!browser || !stdio || isDeepStrictEqual(browser, stdio), "PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE");
 		return stdio || browser!;
 	};
@@ -475,7 +489,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			Boolean(stdio.target.browserScopeSha256) === Boolean(previousScope), withdrawalError);
 		const manifest = manifestAt(revision);
 		assert(previewCandidateSha256(manifest.trimEnd()) === withdrawing.manifestSha256, withdrawalError);
-		const { api, worker } = await verifyCandidateRoles(manifest, current, current.deploymentRelease);
+		const { api, worker } = await verifyCandidateRoles(manifest, current, withdrawing, archive, current.deploymentRelease);
 		assert(isDeepStrictEqual(api, withdrawing.api) && isDeepStrictEqual(worker, withdrawing.worker), withdrawalError);
 		const file = join(work, "preview-withdrawal-original-archive");
 		writeFileSync(file, archive, { flag: "wx", mode: 0o600 });
@@ -502,14 +516,14 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			previewCandidateSha256(current.deploymentPreflightResults) === plan.archiveSha256, error);
 		const revision = deployedPreviewRevision(slot);
 		assert(!plan.installation || revision === plan.installation.priorRevision + 1, error);
+		if (selected === "p3" || previousStdio) assert(receipt ? receipt.revision === revision : plan.installation, error);
 		const installedRelease = previousStdio ? current.deploymentRelease : target;
 		const writer = hostedWriter(mutationEnv);
 		verifyPreviewCandidateRecordProtection(selected, namespace, kube);
 		let installedManifest: string | undefined;
 		if (previousStdio) {
 			assert(current.previewSlot.slot === selected && current.previewSlot.branch === target.source.branch &&
-				isDeepStrictEqual(installedRelease, target) && isDeepStrictEqual(current, valuesAt(revision)) &&
-				(receipt ? receipt.revision === revision : plan.installation), error);
+				isDeepStrictEqual(installedRelease, target) && isDeepStrictEqual(current, valuesAt(revision)), error);
 			if (plan.installation) {
 				const token = current.configuration?.worker?.["claude-paseo-adoption-token"];
 				const candidateAdoptionToken = typeof token === "string" && Buffer.from(token, "base64").toString("utf8");
@@ -550,7 +564,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 			helm(["test", release, ...namespaceArgs, "--timeout", "5m"]);
 		}
 		const manifest = installedManifest ?? manifestAt(revision);
-		const roles = await verifyCandidateRoles(manifest, current, installedRelease, true);
+		const roles = await verifyCandidateRoles(manifest, current, plan, current.deploymentPreflightResults, installedRelease, true);
 		await verifyPreviewWorkers(slot, installedRelease, namespaceUid, manifest, approved.ingressClassName, kube);
 		const archive = join(work, "preview-candidate-resumed-archive");
 		writeFileSync(archive, current.deploymentPreflightResults, { flag: "wx", mode: 0o600 });
@@ -878,16 +892,23 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 		single?.publish();
 		const revision = deployedPreviewRevision(slot);
 		const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
-		if (paseoStdioBinding) {
-			const installedValues = valuesAt(revision);
-			assert(candidatePlan?.installation && revision === candidatePlan.installation.priorRevision + 1 &&
-				["api", "worker"].every(role => isDeepStrictEqual(installedValues.configuration?.[role], final.values.values.configuration[role])) &&
-				isDeepStrictEqual(installedValues.deploymentRelease, target) &&
-				installedValues.deploymentPreflightResults === readFileSync(archive, "utf8") &&
-				isDeepStrictEqual(previewChartDocuments(manifest, namespace),
-					previewChartDocuments(final.manifest, namespace).filter(object => !object.metadata.annotations?.["helm.sh/hook"])), candidateError);
+		let liveCandidateRoles;
+		if (activeBinding) {
+			assert(candidatePlan?.installation, candidateError);
+			if (paseoStdioBinding || selected === "p3")
+				assert(revision === candidatePlan.installation.priorRevision + 1, candidateError);
+			if (paseoStdioBinding) {
+				const installedValues = valuesAt(revision);
+				assert(["api", "worker"].every(role => isDeepStrictEqual(installedValues.configuration?.[role], final.values.values.configuration[role])) &&
+					isDeepStrictEqual(installedValues.deploymentRelease, target) &&
+					installedValues.deploymentPreflightResults === candidatePlan.installation.archive &&
+					installedValues.deploymentPreflightResults === readFileSync(archive, "utf8") &&
+					isDeepStrictEqual(previewChartDocuments(manifest, namespace),
+						previewChartDocuments(final.manifest, namespace).filter(object => !object.metadata.annotations?.["helm.sh/hook"])), candidateError);
+			}
+			liveCandidateRoles = await verifyCandidateRoles(manifest, final.values.values, candidatePlan,
+				candidatePlan.installation.archive, target, true);
 		}
-		const liveCandidateRoles = activeBinding ? await verifyCandidateRoles(manifest, final.values.values, target, true) : undefined;
 		report("verify workers");
 		await verifyPreviewWorkers(slot, target, namespaceUid, manifest, approved.ingressClassName, kube);
 		verifyPreviewPreflight(slot, revision, archive);
@@ -944,7 +965,7 @@ export async function applyPreviewHelm({ slot, work, env, namespaceUid, approved
 						current.previewSlot?.sourceSha === previous.source &&
 						current.deploymentRelease?.source?.sha === previous.source, error);
 					const manifest = helm(["get", "manifest", release, ...namespaceArgs, "--revision", String(revision)]);
-					const roles = await verifyCandidateRoles(manifest, current, current.deploymentRelease, true);
+					const roles = await verifyCandidateRoles(manifest, current, previous, archived, current.deploymentRelease, true);
 					await verifyPreviewWorkers(slot, current.deploymentRelease, namespaceUid, manifest, approved.ingressClassName, kube);
 					const archive = join(work, "preview-candidate-rollback-archive");
 					writeFileSync(archive, archived, { mode: 0o600, flag: "wx" });

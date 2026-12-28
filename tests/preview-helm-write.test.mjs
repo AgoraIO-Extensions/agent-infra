@@ -14,6 +14,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { parseAllDocuments, stringify } from "yaml";
 import { readPlatformAgentAdmissionV1 } from "../deploy/ack/networkpolicy-enforcement.mjs";
 import {
@@ -36,12 +37,19 @@ import { previewSingleAgentRelease } from "../deploy/ack/preview-single-agent.ts
 import { updateSlot } from "../deploy/ack/preview-slot-writer.ts";
 import { main as previewStatus } from "../deploy/ack/preview-status.ts";
 import { measurePreparedPreviewJobs } from "../deploy/ack/preview-template-preflight.ts";
-import { verifyPreviewWorkers } from "../deploy/ack/preview-verify.ts";
+import {
+	verifyLivePreviewClaudePaseo,
+	verifyLivePreviewPaseoStdio,
+	verifyPreviewWorkers,
+} from "../deploy/ack/preview-verify.ts";
 import {
 	adoptTemplateValidationV2,
+	claudePaseoScopeIdentityV1,
+	parseClaudePaseoCandidateBindingV1,
 	parsePaseoStdioCandidateBindingV1,
 	paseoStdioCandidateIdentityV1,
 } from "../packages/model-catalog/dist/index.mjs";
+import { previewCandidateRoleAssemblyV1 } from "../packages/model-catalog/src/preview-candidate-adoption.ts";
 import { workloadResourceConfigurationHashV1 } from "../packages/platform-core/src/workload-resource-configuration.ts";
 import {
 	networkPolicyDeploymentConfig,
@@ -50,6 +58,8 @@ import {
 	writeNetworkPolicyEvidence,
 } from "./support/networkpolicy-evidence.mjs";
 import { installedArchive } from "./support/p3-ordinary-deploy.mjs";
+import { candidateReleaseManifests } from "./support/preview-candidate-archive.mjs";
+import { writeRoleMount } from "./support/preview-candidate-role.mjs";
 
 function fixture(
 	t,
@@ -2528,8 +2538,18 @@ test("the preview writer records only a completed stdio Helm installation and ro
 						return measuredFile;
 					},
 					deployedPreviewRevision: () => revision,
-					verifyLivePreviewPaseoStdio: (_slot, _source, _uid, encoded) => {
+					verifyLivePreviewPaseoStdio: (
+						_slot,
+						_source,
+						_uid,
+						encoded,
+						_kube,
+						action,
+						original,
+					) => {
 						assert.equal(encoded, binding);
+						assert.equal(action, null);
+						assert.deepEqual(original, unpack(archive)[0]);
 						if (failure === "role readback mismatch") throw new Error(failure);
 						const assembly = {
 							image: "fixture",
@@ -2830,4 +2850,655 @@ test("stdio withdrawal seals each original Host set and also checks Claude brows
 			true,
 		),
 	);
+});
+
+// Run the exact Pod scripts. Only the role entry points, mount namespace and
+// cluster replies are local fixtures. No file content is returned by exec.
+function candidateReplicas(t, templateId = "claude", browserOnly = false) {
+	const f = fixture(t, "p3", "", undefined, "paseo-stdio", p3Application);
+	const { slot, release } = f;
+	const root = slot.laneRoot;
+	const uid = "12345678-abcd-1234-abcd-123456abcdef";
+	const namespace = "agent-infra-preview-p3";
+	const hash = (value) => createHash("sha256").update(value).digest("hex");
+	const encode = (value) =>
+		Buffer.from(JSON.stringify(value)).toString("base64");
+	const prefix = "registry.example.test/project/agent-infra";
+	const ids = ["codex", "claude", "opencode", "pi"];
+	const images = Object.fromEntries(
+		ids.map((id) => [id, "sha256:" + hash(id)]),
+	);
+	release.manifests = candidateReleaseManifests(p3Application, images);
+	writeFileSync(join(root, "release.json"), JSON.stringify(release));
+	const path = join(root, "environments/p3/lane.json");
+	const lane = JSON.parse(readFileSync(path));
+	lane.cluster.kubeSystemUid = uid;
+	lane.standardTemplateRegistry = {
+		repositories: ids.map((id) => "project/agent-infra/agent-runtime-" + id),
+	};
+	Object.assign(lane.images, {
+		pullPrefix: prefix,
+		releasePullPrefix: prefix + "/preview/p3",
+		retainedTemplateReleases: [],
+	});
+	writeFileSync(path, JSON.stringify(lane));
+
+	const context = {
+		sourceCommit: p3Application,
+		clusterUid: uid,
+		namespace,
+		namespaceUid: uid,
+		installationId: uid,
+	};
+	const now = Date.now();
+	const { prior, capacity } = installedFour(f, context, now, false);
+	const scope = {
+		schemaVersion: 1,
+		namespace,
+		source: p3Application,
+		releaseRun: 32,
+		attempt: 1,
+		validUntil: now + 600_000,
+		userIds: ["role-user"],
+	};
+	const target = {
+		slot: "p3",
+		clusterUid: uid,
+		namespaceUid: uid,
+		installationId: uid,
+		agentId: "named-" + templateId,
+		configurationRevision: 3,
+		templateId,
+		transport: "paseo-sdk-pod",
+		imageDigest: images[templateId],
+	};
+	const browser = templateId === "claude" && {
+		...scope,
+		claudePaseo: { ...target, browserDeclarationSha256: hash("browser") },
+	};
+	const selection = {
+		scope,
+		target: {
+			...target,
+			runtimeRevision: 4,
+			provider: templateId,
+			paseoVersion: "0.17.4",
+			sessionLayout: "session-sandbox",
+			...(browser && {
+				browserScopeSha256: claudePaseoScopeIdentityV1({
+					scope,
+					target: browser.claudePaseo,
+				}).sha256,
+			}),
+		},
+	};
+	const chart = {
+		values: { claudePaseoCandidate: browser, paseoStdioSelection: selection },
+	};
+	const [original] = unpack(
+		installedArchive(
+			{ slot, release, chart, env: { GITHUB_RUN_ID: "42" } },
+			context,
+			{},
+			now - 120_000,
+			templateId,
+		),
+	);
+	// A previous withdrawal retained a content-addressed capacity receipt.
+	const retained = Object.keys(prior.files).find((name) =>
+		name.startsWith("evidence/capacity/"),
+	);
+	original.files[retained] = prior.files[retained];
+	if (browserOnly) {
+		for (const name of Object.keys(original.files)) {
+			if (name.includes("paseo-stdio")) delete original.files[name];
+		}
+	}
+	const archive = pack(original, []);
+	const browserName = "claude-paseo-candidate-binding.json";
+	const binding = original.files["api/" + browserName];
+	const stdio = original.files["api/" + paseoStdioBindingFile];
+	const parsed =
+		binding &&
+		parseClaudePaseoCandidateBindingV1(
+			JSON.parse(Buffer.from(binding, "base64")),
+		);
+	const configuration = {
+		api: {},
+		worker: {
+			"session-capacity.json": capacity,
+			...(browser && { "browser-conformance-candidate.json": encode(browser) }),
+		},
+	};
+	for (const [name, bytes] of Object.entries(original.files)) {
+		const [role, key] = name.split("/");
+		if (configuration[role]) configuration[role][key] = bytes;
+	}
+	const stdioCandidate =
+		stdio &&
+		parsePaseoStdioCandidateBindingV1(JSON.parse(Buffer.from(stdio, "base64")));
+	const stdioInput = stdio && {
+		binding: stdioCandidate,
+		bindingSha256: hash(Buffer.from(stdio, "base64")),
+	};
+	const deployment = join(root, "deployment.mjs");
+	writeFileSync(
+		deployment,
+		`
+export const readPlatformClaudePaseoCoordinatorV1=()=>true;
+export const readPlatformClaudePaseoCandidateV1=()=> (${JSON.stringify(parsed)});
+export const readPlatformPaseoStdioCandidateV1=()=> (${JSON.stringify(stdioInput)});
+export const createPlatformWorkloadWorkerOptionsV1=async()=>({
+	claudePaseoCandidate: readPlatformClaudePaseoCandidateV1(),candidateAdoption:true,candidateDecisionApp:true,
+	paseoStdioCandidate: readPlatformPaseoStdioCandidateV1()?.binding, paseoStdioBindingSha256: readPlatformPaseoStdioCandidateV1()?.bindingSha256,
+	policy:{}
+});
+`,
+	);
+	const pods = {};
+	const documents = [];
+	for (const role of ["api", "worker"]) {
+		const name = role + "-configuration";
+		const component = "platform-" + role;
+		configuration[role]["configuration.mjs"] = encode(role);
+		const spec = {
+			volumes: [{ name, secret: { secretName: name } }],
+			containers: [
+				{
+					name: component,
+					image:
+						lane.images.releasePullPrefix +
+						"/" +
+						component +
+						"@sha256:" +
+						hash(component),
+					volumeMounts: [
+						{
+							name,
+							readOnly: true,
+							mountPath:
+								role === "api"
+									? "/app/deployment"
+									: "/var/run/agent-infra/deployment",
+						},
+					],
+					env: [
+						{
+							name:
+								role === "api"
+									? "PLATFORM_API_NATIVE_METADATA_INSTANCE_UID"
+									: "PLATFORM_WORKER_CANDIDATE_INSTANCE_UID",
+							valueFrom: { fieldRef: { fieldPath: "metadata.uid" } },
+						},
+					],
+				},
+			],
+		};
+		documents.push(
+			{
+				apiVersion: "v1",
+				kind: "Secret",
+				metadata: { name },
+				immutable: true,
+				data: configuration[role],
+			},
+			{
+				apiVersion: "apps/v1",
+				kind: "Deployment",
+				metadata: { name: "agent-infra-" + role },
+				spec: { template: { spec } },
+			},
+		);
+		pods[component] = [1, 2].map((index) => {
+			const name = role + "-" + index;
+			writeRoleMount(join(root, name), configuration[role]);
+			return {
+				metadata: { name, namespace },
+				spec,
+				status: { conditions: [{ type: "Ready", status: "True" }] },
+			};
+		});
+		pods[component].push({
+			metadata: { name: "finished", namespace },
+			status: {
+				phase: "Succeeded",
+				containerStatuses: [
+					{
+						name: component,
+						state: { terminated: { finishedAt: "2026-01-01T00:00:00Z" } },
+					},
+				],
+			},
+		});
+	}
+	const role = (name) => {
+		const { image, assemblySha256 } = previewCandidateRoleAssemblyV1(
+			pods[name][0],
+			name,
+		);
+		return { image, assemblySha256, configurationUid: uid };
+	};
+	const roles = { api: role("platform-api"), worker: role("platform-worker") };
+	const manifest = documents.map((row) => stringify(row)).join("---\n");
+	const reads = [];
+	const kube = (args, input) => {
+		const [verb, kind, name, pod] = args;
+		if (verb === "create") return f.kube(args, input);
+		if (verb === "exec") {
+			reads.push("exec " + pod);
+			const mount = join(root, pod);
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--import",
+					new URL("./support/preview-candidate-role.mjs", import.meta.url).href,
+					...args.slice(8),
+				],
+				{
+					encoding: "utf8",
+					timeout: 10000,
+					env: {
+						FIXTURE_ROLE_MOUNT: mount,
+						PLATFORM_API_CONFIGURATION_MODULE: pathToFileURL(
+							join(mount, "configuration.mjs"),
+						).href,
+						PLATFORM_API_DEPLOYMENT_MODULE: pathToFileURL(deployment).href,
+						PLATFORM_WORKER_DEPLOYMENT_MODULE: pathToFileURL(deployment).href,
+					},
+				},
+			);
+			if (result.status !== 0)
+				throw new Error(result.stderr || "role inspection failed");
+			const report = JSON.parse(result.stdout);
+			assert.deepEqual(Object.keys(report).sort(), ["digest", "files"]);
+			assert.match(report.digest, /^[a-f0-9]{64}$/u);
+			const keys = pod.startsWith("api-")
+				? ids.map((id) => "template-validation-" + id + ".json")
+				: ["execution-capacity-profiles.json"];
+			assert.deepEqual(Object.keys(report.files).sort(), keys.sort());
+			for (const digest of Object.values(report.files)) {
+				assert.match(digest, /^[a-f0-9]{64}$/u);
+				assert(!args.join(" ").includes(digest));
+			}
+			return result.stdout;
+		}
+		assert.equal(verb, "get");
+		if (
+			kind === "namespace" &&
+			name === namespace &&
+			args.at(-1) === "jsonpath={.metadata.uid}"
+		) {
+			reads.push("uid");
+			return uid;
+		}
+		if (kind === "pods") {
+			const role = args[args.indexOf("-l") + 1].split("component=")[1];
+			reads.push(role);
+			return JSON.stringify({ items: pods[role] });
+		}
+		if (kind === "secret" && name.endsWith("-configuration")) {
+			reads.push(name);
+			return JSON.stringify({
+				kind: "Secret",
+				metadata: { name, namespace, uid },
+				immutable: true,
+				data: configuration[name.split("-")[0]],
+			});
+		}
+		if (name === "kube-system") return uid;
+		return f.kube(args);
+	};
+	return {
+		f,
+		roles,
+		stdioCandidate,
+		uid,
+		namespace,
+		browser,
+		selection,
+		archive,
+		original,
+		binding,
+		stdio,
+		manifest,
+		configuration,
+		pods,
+		reads,
+		kube,
+		hash,
+		encode,
+	};
+}
+
+const roleReads = [
+	"uid",
+	"platform-api",
+	"exec api-1",
+	"api-configuration",
+	"exec api-2",
+	"api-configuration",
+	"platform-worker",
+	"exec worker-1",
+	"worker-configuration",
+	"exec worker-2",
+	"worker-configuration",
+	"uid",
+];
+
+test("p3 candidate replicas compare each mounted and configured ordinary file with the same archive", async (t) => {
+	for (const id of ["codex", "pi", "opencode"]) {
+		await t.test(id, async (t) => {
+			const { f, uid, original, stdio, kube, reads, roles } = candidateReplicas(
+				t,
+				id,
+			);
+			assert.deepEqual(
+				await verifyLivePreviewPaseoStdio(
+					f.slot,
+					f.release,
+					uid,
+					stdio,
+					kube,
+					null,
+					original,
+				),
+				roles,
+			);
+			assert.deepEqual(reads, roleReads);
+		});
+	}
+	for (const [fault, limit] of [
+		["second mount", 5],
+		["shared Worker configuration", 9],
+		["both ends", 3],
+		["missing API file", 4],
+		["read error", 3],
+		["not ready", 4],
+		["no original", 0],
+		["other source", 0],
+	]) {
+		await t.test(fault, async (t) => {
+			const { f, uid, original, binding, configuration, pods, reads, kube } =
+				candidateReplicas(t);
+			const key = "template-validation-opencode.json";
+			const changed = Buffer.concat([
+				Buffer.from(configuration.api[key], "base64"),
+				Buffer.from("\n"),
+			]);
+			if (fault === "second mount")
+				writeFileSync(join(f.slot.laneRoot, "api-2", key), changed);
+			if (fault === "both ends") {
+				writeFileSync(join(f.slot.laneRoot, "api-1", key), changed);
+				configuration.api[key] = changed.toString("base64");
+			}
+			if (fault === "shared Worker configuration")
+				configuration.worker["execution-capacity-profiles.json"] =
+					Buffer.from("{}").toString("base64");
+			if (fault === "missing API file")
+				delete configuration.api["template-validation-pi.json"];
+			if (fault === "read error")
+				rmSync(
+					join(f.slot.laneRoot, "api-1", "template-validation-claude.json"),
+				);
+			if (fault === "not ready")
+				pods["platform-api"][1].status.conditions[0].status = "False";
+			if (fault === "other source") original.source = "7".repeat(40);
+			const verify = () =>
+				verifyLivePreviewClaudePaseo(
+					f.slot,
+					f.release,
+					uid,
+					binding,
+					kube,
+					fault === "no original" ? undefined : original,
+				);
+			await assert.rejects(
+				verify,
+				fault === "read error"
+					? /ENOENT/u
+					: /PREVIEW_LIVE_CLAUDE_PASEO_MISMATCH/u,
+			);
+			assert.deepEqual(reads, roleReads.slice(0, limit));
+		});
+	}
+});
+
+test("p3 candidate writer selects the installed archive for adoption, withdrawal and actual rollback", async (t) => {
+	for (const scenario of [
+		"deployed",
+		"Claude only",
+		"wrong revision",
+		"two snapshots",
+		"wrong digest",
+		"missing archive",
+		"rollback",
+		"rollback drift",
+		"rollback mount changed",
+	]) {
+		await t.test(scenario, async (t) => {
+			const browserOnly =
+				scenario === "Claude only" || scenario === "wrong revision";
+			const deployed = scenario === "deployed" || scenario === "Claude only";
+			const {
+				f,
+				uid,
+				namespace,
+				browser,
+				selection,
+				binding,
+				archive: candidateArchive,
+				original,
+				stdio,
+				manifest,
+				configuration,
+				roles,
+				reads: roleCalls,
+				stdioCandidate,
+				kube,
+				hash,
+				encode,
+			} = candidateReplicas(t, "claude", browserOnly);
+			const archive =
+				scenario === "two snapshots"
+					? pack(original, [{ ...original, capacity: hash("older") }])
+					: candidateArchive;
+			const withdraw = scenario.startsWith("rollback");
+			const installed = { runId: "42", attempt: "1" };
+			const origin = {
+				...installed,
+				sourceSha: p3Application,
+				branch: "main",
+				slot: "p3",
+			};
+			const values = {
+				previewSlot: origin,
+				deploymentRelease: f.release,
+				configuration,
+				deploymentPreflightResults: archive,
+			};
+			const receipt = {
+				schemaVersion: 1,
+				slot: "p3",
+				namespace,
+				namespaceUid: uid,
+				installationId: uid,
+				clusterUid: uid,
+				markerUid: uid,
+				release: "agent-infra",
+				revision: scenario === "wrong revision" ? 2 : 3,
+				source: p3Application,
+				agentId: selection.target.agentId,
+				configurationRevision: 3,
+				runtimeRevision: 4,
+				imageDigest: selection.target.imageDigest,
+				scopeSha256: browserOnly
+					? selection.target.browserScopeSha256
+					: paseoStdioCandidateIdentityV1(stdioCandidate).sha256,
+				validUntil: selection.scope.validUntil,
+				bindingSha256: hash(
+					Buffer.from(browserOnly ? binding : stdio, "base64"),
+				),
+				archiveSha256:
+					scenario === "wrong digest" ? hash("other") : hash(archive),
+				manifestSha256: hash(manifest.trimEnd()),
+				plan: installed,
+				installed,
+				verified: installed,
+				scopeRelease: { runId: "32", attempt: "1" },
+				...roles,
+			};
+			if (scenario === "missing archive")
+				delete values.deploymentPreflightResults;
+			let revision = 3;
+
+			const verified = [];
+			const reads = [];
+			let recorded;
+			const run = f.run(
+				{
+					deployedPreviewRevision: () => revision,
+					readPreviewClaudePaseoCandidate: () =>
+						withdraw && revision === 3 ? undefined : browser,
+					readPreviewPaseoStdioSelection: () =>
+						browserOnly || (withdraw && revision === 3) ? undefined : selection,
+					verifyPreviewCandidateRecordProtection() {},
+					verifyPreviewClaudePaseoTarget: () => 4,
+					verifyPreviewPaseoStdioTarget: () => 4,
+					verifyLivePreviewClaudePaseo,
+					verifyLivePreviewPaseoStdio,
+					verifyPreviewWorkers() {},
+					verifyPreviewPreflight(_slot, rev, path) {
+						assert.equal(readFileSync(path, "utf8"), archive);
+						verified.push(rev);
+					},
+					measurePreviewTemplatePreflight({
+						work,
+						installedWithdrawalArchive,
+					}) {
+						assert.equal(installedWithdrawalArchive, archive);
+						const stripped = structuredClone(original);
+						for (const name of Object.keys(stripped.files))
+							if (name.includes("claude-paseo") || name.includes("paseo-stdio"))
+								delete stripped.files[name];
+						const path = join(work, "withdrawal-archive");
+						writeFileSync(path, pack(stripped, []));
+						return path;
+					},
+					captureClaudePaseoWithdrawal: ({ scope }) => ({ scope }),
+					watchClaudePaseoSignerExit: () => ({
+						result: Promise.resolve(),
+						stop() {},
+					}),
+					updateSlot(
+						phase,
+						_namespace,
+						_release,
+						_env,
+						_exec,
+						_version,
+						_verified,
+						_site,
+						evidence,
+					) {
+						if (phase === "values") return { previewSlot: origin };
+						if (phase === "adoption-open" || phase === "reconcile")
+							recorded = evidence;
+						return phase;
+					},
+				},
+				{
+					assertCandidateMaterialsCurrent() {},
+					kube(args, input) {
+						if (args[0] === "get" && args[2] === "preview-slot-status")
+							return JSON.stringify({
+								metadata: {
+									namespace,
+									name: "preview-slot-status",
+									uid,
+									resourceVersion: "5",
+								},
+								data: {
+									state: Buffer.from(
+										revision === 3 ? "deployed" : "changing",
+									).toString("base64"),
+									namespaceUid: Buffer.from(uid).toString("base64"),
+									[revision === 3
+										? "claudePaseoAdoption"
+										: "previousClaudePaseoAdoption"]: encode(receipt),
+								},
+							});
+						return kube(args, input);
+					},
+					helm(args) {
+						if (args[0] === "list") return "agent-infra";
+						if (args[0] === "get") {
+							const rev = args.includes("--revision")
+								? args[args.indexOf("--revision") + 1]
+								: "current";
+							reads.push([args[1], rev]);
+							if (args[1] === "manifest") return manifest;
+							assert.equal(args[1], "values");
+							return JSON.stringify(values);
+						}
+						assert.equal(args[0], "upgrade");
+						revision = 5;
+						if (scenario === "rollback drift")
+							values.deploymentPreflightResults += "\n";
+						if (scenario === "rollback mount changed")
+							writeFileSync(
+								join(
+									f.slot.laneRoot,
+									"api-2",
+									"template-validation-codex.json",
+								),
+								"{}",
+							);
+						throw new Error("fixture atomic rollback");
+					},
+				},
+			);
+			if (withdraw) {
+				await assert.rejects(run, /fixture atomic rollback/u);
+				assert.deepEqual(reads, [
+					["values", "current"],
+					["values", "3"],
+					["manifest", "3"],
+					["values", "5"],
+					...(scenario === "rollback drift" ? [] : [["manifest", "5"]]),
+				]);
+			} else if (scenario === "two snapshots") {
+				await assert.rejects(run, /PREVIEW_PREFLIGHT_ARCHIVE_MISMATCH/u);
+			} else if (browserOnly && deployed) {
+				assert.equal((await run).revision, 3);
+				assert.deepEqual(reads, [
+					["values", "current"],
+					["manifest", "3"],
+				]);
+			} else if (deployed) {
+				assert.equal((await run).revision, 3);
+				assert.deepEqual(reads, [
+					["values", "current"],
+					["values", "3"],
+					["values", "3"],
+					["manifest", "3"],
+					["values", "3"],
+				]);
+			} else
+				await assert.rejects(run, /PREVIEW_CANDIDATE_ADOPTION_UNAVAILABLE/u);
+			const revisions =
+				scenario === "rollback" ? [3, 5] : withdraw || deployed ? [3] : [];
+			assert.deepEqual(verified, revisions);
+			const expected = revisions.flatMap(() =>
+				browserOnly ? roleReads : [...roleReads, ...roleReads],
+			);
+			if (scenario === "rollback mount changed")
+				expected.push(...roleReads.slice(0, 5));
+			assert.deepEqual(roleCalls, expected);
+			if (deployed || scenario === "rollback") {
+				assert.equal(recorded.revision, revision);
+				assert.equal(recorded.archiveSha256, receipt.archiveSha256);
+				assert.deepEqual(recorded.installed, installed);
+			} else assert.equal(recorded, undefined);
+		});
+	}
 });
