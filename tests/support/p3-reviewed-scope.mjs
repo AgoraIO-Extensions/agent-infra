@@ -292,3 +292,23 @@ export function postInstallOriginFixture(
 		other,
 	};
 }
+
+export const minute = 60_000;
+export const at = (hour, minutes) => Date.UTC(2026, 11, 28, hour, minutes);
+
+export function fullSchedule({ until = at(30, 45), ...options } = {}) {
+	return reviewedP3Fixture({
+		...options,
+		now: at(10, 35),
+		change(record) {
+			record.start = at(10, 30);
+			record.expiresAt = until;
+			record.closeoutMs = 60 * minute;
+			const work = [
+				15, 60, 10, 10, 10, 10, 15, 5, 5, 10, 600, 150, 10, 15, 80, 15,
+			];
+			for (const [i, name] of Object.keys(record.workMs).entries())
+				record.workMs[name] = work[i] * minute;
+		},
+	});
+}

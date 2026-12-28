@@ -1044,13 +1044,14 @@ export function measurementTupleForPreflightJob(job, target, agentCompute) {
 }
 
 async function runTemplatePreflight(job, trialRequested, singleAgent = false, claimPublication, {
-	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage, initialRelay, initialMeasurement,
+	recoveryActiveImage, qualification, agentCompute, app, pilot, setProductionStage, setQualificationStage, setPreviewStage, initialRelay, initialMeasurement, initialPrefix,
 } = {}) {
 	// Only the dispatch executor runs the preview job. The pinned App still
 	// supplies its original renderer and validator.
 	const until = setPreviewStage ? process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL : undefined;
 	const install = until === undefined ? undefined :
-		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until, initialRelay, process.env, { point: "outer" });
+		(await import("./preview-initial-evidence.ts")).initialPreflightWindow(job, until, initialRelay, process.env,
+			{ point: "outer" }, initialPrefix, initialMeasurement?.grantPublicKeySha256);
 	const named = job.namespace === "agent-infra-preview-p3" &&
 		(await import("./template-model-egress.ts")).checkP3Measurement(job, Boolean(setPreviewStage), Boolean(install));
 	// Only the original writer's private handoff can enable result return.
@@ -1306,7 +1307,7 @@ async function runTemplatePreflight(job, trialRequested, singleAgent = false, cl
 		const protectedCapacity = Boolean(protectedMeasurement && job.transport === "paseo-sdk-pod");
 		const readCapacityResource = (args) => run([...kubeArgs, ...args]);
 		const instance = initial && {
-			initialRelay, initialMeasurement, initialPodUid: measurementPod.metadata.uid,
+			initialRelay, initialMeasurement, initialPrefix, initialPodUid: measurementPod.metadata.uid,
 			initialContainerId: measurementPod.status.containerStatuses.find(item => item.name === "runtime")?.containerID,
 		};
 		const readLayout = (observed) => {
@@ -1708,6 +1709,8 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 		// Dispatch-only metadata must not change the pinned App's Job contract.
 		const initialRelay = preview ? input.initialRelay : undefined;
 		if (preview) delete input.initialRelay;
+		const initialPrefix = preview && initialRelay?.reviewId !== undefined ? input.initialPrefix : undefined;
+		if (initialPrefix !== undefined) delete input.initialPrefix;
 		let initialMeasurement;
 		if (preview && (process.connected || initialRelay !== undefined || process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined)) {
 			assert(initialRelay && (process.env.AGENT_INFRA_P3_INITIAL_WRITE_UNTIL !== undefined ||
@@ -1747,7 +1750,7 @@ async function runCli(setProductionStage, setQualificationStage, setPreviewStage
 				recoveryActiveImage: recovery ? process.env.ACK_4405_ACTIVE_CODEX_IMAGE : undefined,
 				qualification,
 				app,
-				initialRelay, initialMeasurement,
+				initialRelay, initialMeasurement, initialPrefix,
 				setQualificationStage: recovery ? setQualificationStage : undefined,
 				setPreviewStage: preview ? setPreviewStage : undefined,
 			});

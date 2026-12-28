@@ -8,9 +8,11 @@ import { pathToFileURL } from "node:url";
 import { workloadResourceConfigurationHashV1 } from "../../packages/platform-core/src/workload-resource-configuration.ts";
 import { activeArchive, checkArchiveProjection, type PreviewInstallationSlot } from "./preview-installation.ts";
 import { pack, paseoStdioBindingFile, preflightCapacityInputSha256, restore, type ResultSnapshot } from "./preflight-results.ts";
-import { checkInitialPreflightJob, initialPreflightWindow } from "./preview-initial-evidence.ts";
+import { checkInitialPreflightJob, initialPreflightWindow, type InitialWindow } from "./preview-initial-evidence.ts";
 import { initialExecutionId, initialMeasurement, initialTrialBatch, type InitialTrialJob, readInitialAccount, runInitialMeasurement } from "./preview-initial-measurement.ts";
 import type { P3Input } from "./preview-deployment-inputs.ts";
+import { modelPrefixDigest } from "./preview-p3-model-prefix.ts";
+import { hasModelShares } from "./preview-p3-scope.ts";
 import { verifyPreviewOrdinaryDiffReadback } from "./preview-ordinary-diff.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
 import { privateBytesSync } from "./private-input.ts";
@@ -115,6 +117,7 @@ type Input = {
 	kube: Client;
 	log?: number;
 	assertMaterialsCurrent?: (initialRelayFile?: string) => { readonly keySha256: string } | void;
+	useMaterialWindow?: (current: InitialWindow) => void;
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
 	ordinary?: ReturnType<typeof pinOrdinaryPreflight>;
@@ -175,6 +178,7 @@ type Prepared = {
 	initialDeadline?: number;
 	initialRelay?: InitialRelay;
 	initialBatch?: { publicKey: KeyObject; jobs: ReadonlyMap<string, object>; window?: ReturnType<typeof initialPreflightWindow>;
+		useMaterialWindow?: Input["useMaterialWindow"];
 		checkTrial?: Awaited<ReturnType<typeof initialTrialBatch>>;
 		policy: object; checkCapacity?(id: string, directory: string, bytes: Buffer): void };
 	sessionCompute?: "eci" | "acs";
@@ -295,9 +299,16 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 	const confirmed: Measurement[] = [];
 	for (const { file, bytes, job, directory, window: checked } of jobs) {
 		// Open this template's own window only when it can actually start.
+		const initialPrefix = checked.reviewed && hasModelShares(checked.reviewed) && confirmed.length
+			? modelPrefixDigest(confirmed.map(item => item.initial!)) : undefined;
 		const window = checked.reviewed ? initialPreflightWindow(job, until, approval, env,
-			{ point: "writer", completed: confirmed.map(item => item.job.templateId) }) : checked;
+			{ point: "writer", completed: confirmed.map(item => item.job.templateId) }, initialPrefix,
+			confirmed[0]?.job.initialMeasurement.grantPublicKeySha256) : checked;
 		check();
+		if (window.reviewed) {
+			checkInitialRelayBinding(job, env, approval, window.deadline, window.reviewed);
+			batch.useMaterialWindow?.(window);
+		}
 		const current = assertMaterialsCurrent(job.relayKeyFile);
 		if (window.reviewed) {
 			assert(batch.checkTrial, failure);
@@ -309,7 +320,7 @@ async function measureInitial({ prepared, stage, workspace, env, log, check, ass
 		assert(privateBytesSync(file).equals(bytes) && !lstatSync(directory, { throwIfNoEntry: false }), failure);
 		const measurement = initialMeasurement(batch.publicKey);
 		assert(!confirmed.some(item => item.job.initialMeasurement.measureId === measurement.measureId), failure);
-		const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval });
+		const input = encodedJson({ ...job, outputDirectory: directory, initialRelay: approval, initialPrefix });
 		const run = save(join(stage, job.templateId + "-r1.json"), input);
 		writeFileSync(log, "model preflight " + job.templateId + " attempt 1 run=" + approval.runId +
 			"/" + approval.attempt + " measure=" + measurement.measureId + "\n");
@@ -434,7 +445,7 @@ function withdrawalWindow(installedWithdrawalArchive: string, snapshot: ResultSn
 	return namedWithdrawalCheck(installedWithdrawalArchive, env, target.provider, hash(encodedJson(target)));
 }
 
-export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, initialDeadline, initialRelay, ordinary, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
+export async function measurePreviewTemplatePreflight({ slot, release, chart, work, env, kube, log, assertMaterialsCurrent, useMaterialWindow, initialDeadline, initialRelay, ordinary, assertCandidateCurrent, installedWithdrawalArchive, paseoStdioWriter }: Input) {
 	const failure = "PREVIEW_PREFLIGHT_MEASUREMENT_FAILED";
 	assert(initialDeadline === undefined ? initialRelay === undefined : initialRelay?.deadline === initialDeadline, failure);
 	const { root, selected, sourceSha, lane, prefix, environment, digests } = await previewImagePullContext(slot, release);
@@ -746,7 +757,7 @@ export async function measurePreviewTemplatePreflight({ slot, release, chart, wo
 				prepared, stage: directory, workspace, env, log, attempts: checkTarget ? 1 : setting.attempts ?? 1,
 				check: checkTarget ? () => { check(); checkTarget(); } : check,
 				assertMaterialsCurrent: namedP3 ? file => { assertMaterialsCurrent?.(file); checkReuse(); } : assertMaterialsCurrent,
-				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy, checkTrial,
+				initialDeadline, initialRelay, initialBatch: initialRelay && { publicKey, jobs: originals, window: batchWindow, policy, checkTrial, useMaterialWindow,
 					checkCapacity(id, output, bytes) {
 						const row = rows.find(item => item.id === id)!;
 						checkCapacity(row, profileFor(expected(row, output), bytes), bytes);

@@ -16,7 +16,7 @@ import { readPreviewCandidateWithdrawalAdoption, readPendingPreviewCandidateAdop
 import { bootstrapPreviewInstallation, checkPreparedP3Namespace, prepareP3StatusAccess, preparePreviewNamespace, prepareReplacementNamespace, validatePreviewRoleBindings } from "./preview-bootstrap.ts";
 import { previewConfigurationControlNamespace, previewConfigurationSourceName } from "./preview-configuration-package.ts";
 import { projectPreviewDeployMaterials } from "./preview-deploy-materials.ts";
-import { initialReviewedHead, initialTrialBeforeBootstrap, type InitialWindow } from "./preview-initial-evidence.ts";
+import { initialMaterialWindow, initialReviewedHead, initialTrialBeforeBootstrap, type InitialWindow } from "./preview-initial-evidence.ts";
 import { supplyExecutorHistory } from "./preview-p3-history.ts";
 import { previewPiCheckpointSelection } from "./pi-checkpoint-pod-loss.ts";
 import { p3Application, p3Deadline, p3SequenceError } from "./preview-p3-sequence.ts";
@@ -625,12 +625,9 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 					input, env, encoding: "utf8", timeout: 55 * 60_000, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
 				});
 				initial?.check();
-				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, initial ? (args, body) => {
-					initial.check();
-					const response = kube(args, body);
-					initial.check();
-					return response;
-				} : kube, initial);
+				const materialWindow = initial && initialMaterialWindow(initial);
+				const assertMaterialsCurrent = await projectPreviewDeployMaterials(slot, original, materialWindow
+					? (args, body) => materialWindow.read(() => kube(args, body)) : kube, initial);
 				if (reviewedInstall && initial && assertMaterialsCurrent && "initialRegistry" in assertMaterialsCurrent) {
 					const audit = logsReady;
 					logsReady = false;
@@ -966,6 +963,7 @@ export async function deployPreview(original: NodeJS.ProcessEnv, io: PreviewWrit
 				ordinaryGate("apply");
 				readRollout(await applyPreviewHelm({ slot, env, work, namespaceUid: uid, approved, kube, helm, log: fd, browserSite, assertMaterialsCurrent, ordinary,
 					initialConfigurationSha256: sequence?.stage === "install" ? sequence.configuration : undefined, initialWindow: sequence?.initialWindow,
+					useMaterialWindow: initial?.reviewId ? materialWindow?.select : undefined,
 					assertCandidateMaterialsCurrent: (claudePaseo || stdio) ? checkCandidate : undefined, checkCandidateApp, recovery: inputs.recovery }));
 				ordinaryReclaim("normal");
 			}

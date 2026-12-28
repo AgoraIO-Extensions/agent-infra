@@ -211,21 +211,61 @@ function scopeTerms(bytes: Buffer, first: number, mergedAt: number) {
 	const finalStart = expiresAt - closeoutMs - workMs.final;
 	const applyDeadline = finalStart - lead(actions.indexOf("apply"));
 	assert(Object.values(workMs).every(positive) && start < applyDeadline - lead(0));
-	const beforeFinal = lead(first);
+	// Both policy changes run inside the per-node probe loop. Neither
+	// command proves that the other nodes are finished. At admission the
+	// publisher cannot authenticate a completed all-node set, and no
+	// reviewed fraction exists for a single node or a single sample.
+	const interleaved = actions[first] === "retire-deny" || actions[first] === "retire-recovery";
+	const beforeFinal = lead(interleaved ? actions.indexOf("probe") : first);
 	const deadline = finalStart - beforeFinal;
 	return { beforeFinal, terms: { bindingSha256, namespaceUidSha256, installationSha256, configurationVersion, materialVersion,
 		start, expiresAt, closeoutMs, deadline, applyDeadline } };
 }
 
-function readScope(get: Get, executorSha: string, action: P3Action, now: number, verifyLocal?: VerifyLocal) {
+// A later stage uses the same authenticated object and the same absolute
+// suffix as the admission check. Only the two protected continuations
+// below can defer that check until they have verified their originals.
+function readScope(get: Get, executorSha: string, action: P3Action, now: number, verifyLocal?: VerifyLocal,
+	continuation?: "prepare" | "model") {
 	try {
 		const first = actions.indexOf(action);
 		assert(first >= 0 && positive(now));
 		const { merge, blob, reviewedHead, mergedAt, reviewId, bytes } = reviewedAddition(get, executorSha, verifyLocal);
 		const { terms, beforeFinal } = scopeTerms(bytes, first, mergedAt);
 		const scope = Object.freeze({ action, merge, blob, reviewedHead, reviewId, executorSha, sourceSha: p3Application, ...terms });
-		checkSchedule(scope, beforeFinal, now);
-		return { scope, beforeFinal };
+		if (continuation) assert(action === continuation);
+		else checkSchedule(scope, beforeFinal, now);
+		return { scope, beforeFinal, bytes };
+	} catch { throw new Error(invalid); }
+}
+
+// Freeze and Resolve run separately. The parent verifies each source,
+// dispatch and uploaded receipt before it can advance to the next check.
+// A different reviewed allocation has no proven subdivisions.
+export function reviewedPrepareClock(executorSha: string, version: string, review: string, until: number) {
+	try {
+		const start = Date.now();
+		const { get, checkMain } = publicReader(performance.now() + 20_000);
+		const { scope, beforeFinal, bytes } = readScope(get, executorSha, "prepare", start, undefined, "prepare");
+		assert(readFileSync(new URL("../../" + path, import.meta.url)).equals(bytes) &&
+			scope.configurationVersion === version && scope.reviewId === review);
+		checkMain(executorSha);
+		const allocated = JSON.parse(bytes.toString()).workMs.prepare === 600 * 60_000;
+		const check = (minutes: number, time: number) => {
+			const done = allocated ? minutes * 60_000 : 0;
+			checkSchedule({ ...scope, deadline: scope.deadline + done }, beforeFinal - done, time, until);
+		};
+		const entry = (minutes: number) => {
+			check(minutes, start);
+			check(minutes, Date.now());
+		};
+		return Object.freeze({
+			freeze: () => entry(0),
+			dispatch: () => check(10, Date.now()),
+			freezeOutput: () => check(39, Date.now()),
+			resolve: () => entry(45),
+			resolveOutput: () => check(350, Date.now()),
+		});
 	} catch { throw new Error(invalid); }
 }
 
@@ -251,8 +291,8 @@ function archiveAddition(executorSha: string, action: "precheck" | "publish" | "
 const current = new WeakMap<object, { remaining: number; beforeFinal: number }>();
 const liveReads = 3; // Associated PR, all matching gates, protected main.
 
-// The protected caller identifies its own position. Only the writer has
-// confirmed results. A child knows its verified job, not its siblings.
+// Position determines the read quota only. A child must separately
+// reconstruct the completed prefix before it can deduct any work.
 export type P3ApplyProgress =
 	| { point: "writer"; completed: readonly string[]; templateId: string }
 	| { point: "outer" | "runner"; templateId: string }
@@ -392,9 +432,16 @@ export function readP3PairOrigin(executorSha: string, provider: PairProvider) {
 	return readPostInstallOrigin(executorSha, provider);
 }
 
+// Only a verified batch with a reviewed per-template allocation sends a
+// prefix to its children. The quota position alone cannot opt a job in.
+const apportioned = new WeakSet<object>();
+export function hasModelShares(batch: P3Scope) {
+	return apportioned.has(batch);
+}
+
 // Protected jobs have the verified executor tree but not necessarily Git
 // history. No caller-selected origin, credential, redirect or retry.
-export function currentP3Scope(executorSha: string, action: P3Action, progress?: P3ApplyProgress) {
+export function currentP3Scope(executorSha: string, action: P3Action, progress?: P3ApplyProgress, proof?: import("./preview-p3-model-prefix.ts").ModelProof) {
 	try {
 		const end = performance.now() + 20_000;
 		const start = Date.now();
@@ -407,7 +454,30 @@ export function currentP3Scope(executorSha: string, action: P3Action, progress?:
 			? archiveAddition(executorSha, action, tree, start, end) :
 			probe || executor ? localAddition(localRoot(executorSha, end, executor), executorSha, tree) : undefined;
 		const { get, checkMain } = publicReader(end, verifyLocal ? required : undefined);
+		if (proof) {
+			assert(action === "model" && progress && "templateId" in progress && verifyLocal);
+			const { scope, beforeFinal, bytes } = readScope(get, executorSha, action, start, verifyLocal, "model");
+			assert(tree.equals(bytes) && proof.approval.executorSha === executorSha && proof.approval.attempt === "1" &&
+				proof.approval.reviewId === scope.reviewId && positive(proof.approval.deadline) &&
+				scope.start <= start && start < Math.min(scope.applyDeadline, proof.approval.deadline));
+			assert(JSON.parse(bytes.toString()).workMs.model === 80 * 60_000);
+			checkMain(executorSha);
+			// Read only the existing local originals, after independent
+			// verification of the reviewed head, quota and protected main.
+			const { checkedModelPrefix }: typeof import("./preview-p3-model-prefix.ts") =
+				createRequire(import.meta.url)("./preview-p3-model-prefix.ts");
+			const count = checkedModelPrefix(proof, scope.reviewId, scope.start, progress.templateId);
+			const done = count * 20 * 60_000;
+			const adjusted = Object.freeze({ ...scope, deadline: scope.deadline + done });
+			checkSchedule(adjusted, beforeFinal - done, start, proof.approval.deadline);
+			checkSchedule(adjusted, beforeFinal - done, Date.now(), proof.approval.deadline);
+			assert(performance.now() < end);
+			current.set(adjusted, { remaining: -1, beforeFinal: beforeFinal - done });
+			return adjusted;
+		}
 		const { scope, beforeFinal } = readScope(get, executorSha, action, start, verifyLocal);
+		if (action === "model" && progress?.point === "batch" && JSON.parse(tree.toString()).workMs.model === 80 * 60_000)
+			apportioned.add(scope);
 		assert(gitBlob(tree) === scope.blob);
 		const remaining = checkMain(executorSha);
 		checkSchedule(scope, beforeFinal, Date.now());

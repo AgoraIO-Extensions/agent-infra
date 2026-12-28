@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
@@ -80,6 +80,28 @@ export function checkInitialPackage(value: PreviewConfigurationPackageV1, scope:
 }
 
 export type InitialWindow = { deadline: number; check: () => void; reviewId?: string };
+
+// The projection outlives the Apply checkout. Keep the original source
+// comparison and guard both sides of its read with the verified operation
+// that actually needs the bytes. A later stage cannot renew the bound.
+export function initialMaterialWindow(original: InitialWindow) {
+	let active = original;
+	return {
+		read<T>(source: () => T) {
+			const window = active;
+			window.check();
+			const result = source();
+			window.check();
+			return result;
+		},
+		select(current: InitialWindow) {
+			assert(original.reviewId && current.reviewId === original.reviewId &&
+				current.deadline === original.deadline, initialInvalid);
+			current.check();
+			active = current;
+		},
+	};
+}
 
 // Only the startup writer and its bootstrap share this module instance.
 // Helm and measurement must read their own scope, never import this grant.
@@ -263,7 +285,7 @@ export function initialWriteWindow(deadline: number): InitialWindow {
 	return { deadline, check };
 }
 
-type InitialJob = { namespace: string; sourceCommit: string; templateId?: string };
+type InitialJob = { namespace: string; sourceCommit: string; templateId?: string; outputDirectory?: string; grantPrivateKeyFile?: string };
 type ModelPosition = { point: "batch" } | { point: "writer"; completed: readonly string[] } | { point: "outer" | "runner" };
 
 // Sharing a reviewed batch window never substitutes for checking each job.
@@ -271,25 +293,32 @@ export function checkInitialPreflightJob(job: InitialJob) {
 	assert(job.namespace === "agent-infra-preview-p3" && job.sourceCommit === p3Application, initialInvalid);
 }
 
-// The writer owns the confirmed prefix. Each child sees just its own job,
-// bound to its parent's original bytes by the existing IPC handshake.
-function modelScope(executorSha: string, job: InitialJob, position?: ModelPosition) {
+function modelScope(executorSha: string, job: InitialJob, approval: InitialRelay,
+	position?: ModelPosition, digest?: string, grant?: string) {
 	assert(position, initialInvalid);
 	if (position.point === "batch") return currentP3Scope(executorSha, "model", position);
 	assert(typeof job.templateId === "string", initialInvalid);
-	return currentP3Scope(executorSha, "model", { ...position, templateId: job.templateId });
+	let proof;
+	if (digest !== undefined) {
+		assert(job.outputDirectory && job.grantPrivateKeyFile && grant, initialInvalid);
+		const directory = dirname(job.outputDirectory);
+		assert(job.outputDirectory === join(directory, job.templateId + (position.point === "writer" ? "" : "-r1")) &&
+			job.grantPrivateKeyFile === join(directory, "../../grant.pem"), initialInvalid);
+		proof = { digest, grant, directory, approval };
+	}
+	return currentP3Scope(executorSha, "model", { ...position, templateId: job.templateId }, proof);
 }
 
 // Only the protected preview measurement and its private runner receive this
 // bound. A child can stop a write, never renew the parent's window.
 export function initialPreflightWindow(job: InitialJob, value: string,
-	approval?: InitialRelay, env = process.env, position?: ModelPosition): InitialWindow & { reviewed?: P3Scope } {
+	approval?: InitialRelay, env = process.env, position?: ModelPosition, digest?: string, grant?: string): InitialWindow & { reviewed?: P3Scope } {
 	checkInitialPreflightJob(job);
 	assert(/^[1-9]\d{12}$/u.test(value), initialInvalid);
 	if (approval?.reviewId === undefined) return initialWriteWindow(Number(value));
 	assert(approval.executorSha === env.GITHUB_SHA && approval.runId === env.GITHUB_RUN_ID &&
 		approval.attempt === "1" && env.GITHUB_RUN_ATTEMPT === "1" && approval.deadline === Number(value), initialInvalid);
-	const reviewed = modelScope(env.GITHUB_SHA!, job, position);
+	const reviewed = modelScope(env.GITHUB_SHA!, job, approval, position, digest, grant);
 	assert(reviewed.reviewId === approval.reviewId && approval.pendingAt >= reviewed.start &&
 		approval.pendingAt <= Date.now(), initialInvalid);
 	const path = env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;

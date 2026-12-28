@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { historyFixture } from "./p3-executor-history.mjs";
-import { reviewedP3Fixture } from "./p3-reviewed-scope.mjs";
+import { at, fullSchedule, reviewedP3Fixture } from "./p3-reviewed-scope.mjs";
 
 const options = {
 	clusterUid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -36,7 +36,7 @@ export function reviewedTransport(
 	input = options,
 	otherCommand = null,
 ) {
-	const f = reviewedP3Fixture(input);
+	const f = fault?.timeline ? fullSchedule(input) : reviewedP3Fixture(input);
 	const history = historyFixture(root, f, {
 		role,
 		standalone: role === "writer" && !fakePath,
@@ -62,6 +62,11 @@ export function reviewedTransport(
 		else object[name] = replacement;
 	};
 	let at = f.now;
+	if (fault?.timeline && role !== "writer") {
+		const { templateId } = JSON.parse(read(process.argv[2]));
+		at = fault.timeline[templateId];
+		assert(Number.isSafeInteger(at));
+	}
 	if (t)
 		t.after(() => {
 			t.mock.restoreAll();
@@ -131,6 +136,18 @@ export function reviewedTransport(
 		const ledger = join(root, "scope-reads");
 		fs.appendFileSync(ledger, role + " " + route + "\n");
 		const used = read(ledger, "utf8").trim().split("\n").length;
+		// The isolated clock advances at the next writer's first public
+		// request, after its predecessor has returned over both pipes.
+		if (fault?.timeline && role === "writer" && [19, 28, 37].includes(used))
+			at = Object.values(fault.timeline)[(used - 10) / 9];
+		if (fault?.budget?.changeAt === used) {
+			const first = JSON.parse(
+				read(join(root, "preview-template-preflight-p3/codex-r1.json")),
+			);
+			const path = join(first.outputDirectory, "runtime-capacity.receipt.json");
+			if (role === "writer") fs.unlinkSync(path);
+			else fs.appendFileSync(path, " ");
+		}
 		const value = f.get(route);
 		if (
 			route.includes("/check-runs?") &&
@@ -307,7 +324,11 @@ async function sealedNetwork(t, root, app, fault, supply) {
 		process.env.HOME = home;
 		setNow(f.now);
 	}
-	setInitialProbe(evidence, f.now, fault === "complete" ? 3600000 : 1800000);
+	setInitialProbe(
+		evidence,
+		f.now,
+		fault?.timeline ? 86_400_000 : fault === "complete" ? 3600000 : 1800000,
+	);
 	meta.labels["agent-infra.agora.io/preview-status"] = "ready";
 	meta.finalizers = [];
 	value.files[initialEvidenceFile] = b64(JSON.stringify(evidence));
@@ -437,7 +458,10 @@ async function readApply(root, network) {
 			previewConfigurationPackageBinding(value).packageSha256,
 		sourceIdentity: { uid: "fixture", resourceVersion: "2" },
 		reviewId: readReviewedP3Scope(
-			reviewedP3Fixture(options).get,
+			(f.record.workMs.model === 30_000
+				? reviewedP3Fixture(options)
+				: fullSchedule(options)
+			).get,
 			f.executorSha,
 			"publish",
 			f.now,
@@ -466,7 +490,15 @@ async function readApply(root, network) {
 	// shorten that common bound but no stage can renew it.
 	assert.equal(
 		window.deadline,
-		Math.min(f.record.expiresAt - 180_000, expiresAt),
+		Math.min(
+			f.record.expiresAt -
+				f.record.closeoutMs -
+				["apply", "pending", "model", "final"].reduce(
+					(ms, step) => ms + f.record.workMs[step],
+					0,
+				),
+			expiresAt,
+		),
 	);
 	env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE = join(
 		laneRoot,
@@ -491,6 +523,7 @@ export async function reviewedInstall(t, root, app, fault, supply) {
 	const network = await sealedNetwork(t, root, app, fault, supply);
 	const { value, kubectl, f, setNow } = network;
 	const { env, record, window, laneRoot } = await readApply(root, network);
+	if (fault?.timeline) setNow(at(25, 54));
 	const { checkoutReviewedExecutor } = await import(
 		"../../deploy/ack/preview-deploy.ts"
 	);
@@ -521,6 +554,7 @@ export async function reviewedInstall(t, root, app, fault, supply) {
 		assert.equal(init.redirect, "error");
 		requests.push(url.pathname);
 		if (url.pathname === "/v2/") {
+			if (fault?.budget?.materials && requests.length === 1) setNow(at(26, 4));
 			if (fault === "expired")
 				setNow(
 					window.deadline - f.record.workMs.pending - f.record.workMs.model,
@@ -583,10 +617,28 @@ export async function reviewedInstall(t, root, app, fault, supply) {
 		},
 	};
 	put(input.slot.kubeconfig, "{}");
-	const apply = (measure, assertMaterialsCurrent) => {
-		const request = { ...input, assertMaterialsCurrent };
+	const { initialMaterialWindow } = await import(
+		"../../deploy/ack/preview-initial-evidence.ts"
+	);
+	const material = initialMaterialWindow(window);
+	const materialReads = [];
+	const apply = (measure, suppliedMaterials) => {
+		// Stop after a late read through the same projection as bootstrap.
+		// Neither the fake inventory nor this source can perform a write.
+		const assertMaterialsCurrent = fault?.budget?.materials
+			? () => {
+					material.read(() => materialReads.push(requests.length));
+					if (requests.length === 42) throw stop;
+				}
+			: suppliedMaterials;
+		const request = {
+			...input,
+			assertMaterialsCurrent,
+			useMaterialWindow: material.select,
+		};
 		return applyPreviewHelm(request, {
 			verifyPreviewPlatformAccess: () => true,
+			previewClusterInventory: () => ({ objects: [] }),
 			previewSingleAgentRelease: () => undefined,
 			bootstrapPreviewRegistryPull: () => {
 				phases.push("bootstrap");
@@ -599,11 +651,15 @@ export async function reviewedInstall(t, root, app, fault, supply) {
 					10 * groups,
 				);
 				assert.equal(requests.length, 21 * groups);
-				if (phases.length) throw stop;
+				if (phases.length) {
+					if (fault?.budget?.materials) return;
+					throw stop;
+				}
 				phases.push("pending");
 			},
 			measurePreviewTemplatePreflight(args) {
 				phases.push("model");
+				if (fault?.timeline) setNow(fault.timeline.codex);
 				assert.equal(args.initialDeadline, window.deadline);
 				assert.equal(args.initialRelay.reviewId, window.reviewId);
 				if (fault === "batch") gate.id++;
@@ -622,6 +678,7 @@ export async function reviewedInstall(t, root, app, fault, supply) {
 	};
 	return {
 		apply,
+		materialReads,
 		materials: { slot: input.slot, env },
 		history: network.history,
 		phases,
