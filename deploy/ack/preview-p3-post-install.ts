@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readP3InstalledApply } from "../../scripts/dev-agents/p3-release.mjs";
 import { preflightCapacityInputSha256, unpack } from "./preflight-results.ts";
 import { initialRegistryOrigin, type PreviewConfigurationBindingV1, type PreviewConfigurationPackageV1 as Package } from "./preview-configuration-package.ts";
-import { matchesP3MaterialBinding, matchesP3MaterialReadback } from "./preview-deploy-materials.ts";
+import { matchesInstalledP3MaterialBinding, matchesP3MaterialReadback } from "./preview-deploy-materials.ts";
 import { suppliedInitialRegistry } from "./registry-bootstrap.ts";
 import { checkArchiveProjection } from "./preview-installation.ts";
 import {
@@ -103,7 +103,7 @@ async function installed(kube: Kube, pkg: Package, apply: Applied, source: Sourc
 		origin.reviewId === apply.reviewId && origin.executorSha === apply.executorSha &&
 		typeof name === "string" && name && typeof path === "string" && Object.hasOwn(spec.files, path) &&
 		suppliedInitialRegistry(origin.operation, origin.receipt, decoded(contents[path])) === origin.supplied &&
-		await matchesP3MaterialBinding(pkg, registration), "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
+		await matchesInstalledP3MaterialBinding(pkg, registration, contents), "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE");
 	return {
 		materialBinding, delivery,
 		statusSha256: status.id, materialSha256: commitment([material.id, hash(materialBinding), hash(delivery)]),

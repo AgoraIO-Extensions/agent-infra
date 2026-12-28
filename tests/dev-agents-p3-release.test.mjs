@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs, {
 	existsSync,
 	mkdirSync,
@@ -16,11 +16,12 @@ import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { gzipSync } from "node:zlib";
+import zlib, { gzipSync } from "node:zlib";
 import { pack } from "../deploy/ack/preflight-results.ts";
 import {
 	configurationArchiveBytes,
 	configurationVersionBytes,
+	decodePreviewConfigurationPackage,
 	initialRegistryKey,
 	initialRegistryOperation,
 	initialRegistryPublication,
@@ -4388,7 +4389,13 @@ function isolateCurrent(t) {
 
 async function currentSource(
 	t,
-	{ stage = "ordinary", delay = 25000, dispatched = false } = {},
+	{
+		stage = "ordinary",
+		delay = 25000,
+		dispatched = false,
+		trial,
+		large = false,
+	} = {},
 ) {
 	isolateCurrent(t);
 	const originalExec = childProcess.execFileSync;
@@ -4439,6 +4446,51 @@ async function currentSource(
 		namespaceUid,
 		version: materialVersion,
 	};
+	const materialFiles = { "material/pull.json": "json" };
+	const relay = hash("synthetic original");
+	let initialTrial;
+	let initialTrialSha256;
+	const templates = {};
+	if (trial) {
+		materialFiles["material/relay-key"] = "text";
+		// The issuer's original order is neither lexical nor the installation loop's.
+		const selections = ["pi", "opencode", "codex", "claude"].map(
+			(templateId) => {
+				const settings = {
+					modelId: "test-" + templateId,
+					modelOptionId: "choice-" + templateId,
+					runtimeConfigVersion: "v1",
+					reasoningLevel: "high",
+				};
+				templates[templateId] = settings;
+				return {
+					templateId,
+					...settings,
+					validFrom: installedAt - 100,
+					expiresAt: completedAt + 500,
+				};
+			},
+		);
+		const record = {
+			schemaVersion: 1,
+			transport: "native",
+			reference: "material/relay-key",
+			configurationVersion,
+			materialVersion,
+			clusterUid,
+			namespaceUid,
+			installationId,
+			purpose: "isolated-template-validation",
+			subject: hash("test subject"),
+			payer: hash("test payer"),
+			keyVersion: hash("test version"),
+			keySha256: hash(relay),
+			templates: selections,
+		};
+		trial(record);
+		initialTrial = b64(record);
+		initialTrialSha256 = hash(Buffer.from(initialTrial, "base64"));
+	}
 	const capacity = b64({ sessions: 1 });
 	const identities = ".secrets/p3/config/api/deployment-identities.json";
 	const before = {
@@ -4462,7 +4514,8 @@ async function currentSource(
 			"environments/p3/certificate.json": b64({}),
 			"environments/p3/deploy-materials.json": b64({
 				...material,
-				files: { "material/pull.json": "json" },
+				files: materialFiles,
+				initialTrialSha256,
 			}),
 			".secrets/p3/material/installation.json": b64({
 				schemaVersion: 1,
@@ -4481,6 +4534,21 @@ async function currentSource(
 			[identities]: b64({ subjects: {} }),
 		},
 	};
+	if (trial)
+		before.files["environments/p3/template-preflight.json"] = b64({
+			schemaVersion: 1,
+			templates,
+		});
+	if (large) {
+		for (const path of ["values-p3.yaml", "values-generic-chart-p3.yaml"]) {
+			before.files[path] = b64(
+				"#" +
+					randomBytes(270 * 1024).toString("base64") +
+					"\n" +
+					Buffer.from(before.files[path], "base64"),
+			);
+		}
+	}
 	const archived = gzipSync(JSON.stringify(before), { level: 1 });
 	const originalBinding = previewConfigurationPackageBinding(before, archived);
 	const configuration = originalBinding.packageSha256;
@@ -4619,9 +4687,10 @@ async function currentSource(
 	);
 	const materialBinding = JSON.stringify({
 		initialRegistry: { source: sourceIdentity, encoded: retained },
+		initialTrial,
 		...material,
 		configSha256: digestOf({
-			files: [["material/pull.json", "json"]],
+			files: Object.entries(materialFiles),
 			keys: [
 				JSON.stringify([
 					"test-pull",
@@ -4629,11 +4698,13 @@ async function currentSource(
 					"material/pull.json",
 				]),
 			],
+			initialTrialSha256,
 		}),
 		clusterUid,
 	});
 	const delivery = JSON.stringify({
 		"material/pull.json": supplied.toString("base64"),
+		"material/relay-key": trial ? b64(relay) : undefined,
 	});
 	const materials = object(
 		"p3-deploy-material-source",
@@ -5003,6 +5074,214 @@ async function currentSource(
 		journal,
 	};
 }
+
+test("installer source readback: the two returns decode the exact acknowledged bytes", async (t) => {
+	const f = await currentSource(t);
+	const proposal = readFileSync(f.file);
+	const unzip = zlib.gunzipSync;
+	const observations = [];
+	t.mock.method(zlib, "gunzipSync", (input, options) => {
+		if (proposal.equals(input)) observations.push(f.journal().length);
+		return unzip(input, options);
+	});
+	syncBuiltinESMExports();
+	const written = await f.provision();
+	assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);
+	fs.unlinkSync(f.file);
+	assert.deepEqual(await f.provision(), written);
+	assert.deepEqual(observations, [0, 2, 2]);
+	assert.equal(f.io.puts.length, 1);
+	assert.equal(
+		f.io.reads.filter((s) => s.startsWith("get secret p3-input-source "))
+			.length,
+		4,
+	);
+	// Public callers cannot select the post-install grammar, even with the right digest.
+	assert.throws(() =>
+		decodePreviewConfigurationPackage(
+			proposal.toString("base64"),
+			f.approval.ordinary,
+		),
+	);
+});
+
+test("installer source readback: a package larger than a single file can be read again without the proposal", async (t) => {
+	const f = await currentSource(t, { large: true });
+	assert(readFileSync(f.file).length > 512 * 1024);
+	const written = await f.provision();
+	fs.unlinkSync(f.file);
+	assert.deepEqual(await f.provision(), written);
+	assert.equal(f.io.puts.length, 1);
+});
+
+test("installer source readback: an expired issuance in original order is history at both checks", async (t) => {
+	const f = await currentSource(t, { trial: () => {} });
+	const prior = structuredClone(f.materials);
+	const written = await f.provision();
+	assert.equal(written.packageSha256, f.approval.ordinary.packageSha256);
+	assert.equal(
+		f.io.reads.filter((r) =>
+			r.startsWith("get secret p3-deploy-material-source "),
+		).length,
+		2,
+	);
+	assert.equal(f.io.puts.length, 1);
+	assert.deepEqual(f.materials, prior);
+	fs.unlinkSync(f.file);
+	assert.deepEqual(await f.provision(), written);
+	assert.equal(f.io.puts.length, 1);
+});
+
+test("installer source readback: a decoding failure cannot turn a recorded reply into an unknown write", async (t) => {
+	const f = await currentSource(t);
+	const raw = readFileSync(f.file);
+	const unzip = zlib.gunzipSync;
+	let fail = true;
+	t.mock.method(zlib, "gunzipSync", (input, options) => {
+		if (fail && raw.equals(input) && f.journal().length === 2)
+			throw new Error("synthetic readback failure");
+		return unzip(input, options);
+	});
+	syncBuiltinESMExports();
+	await assert.rejects(f.provision(), /PREVIEW_ORDINARY_SOURCE_INVALID/);
+	assert.equal(f.journal().length, 2);
+	fs.unlinkSync(f.file);
+	await assert.rejects(f.provision(), /PREVIEW_ORDINARY_SOURCE_INVALID/);
+	fail = false;
+	assert.equal(
+		(await f.provision()).packageSha256,
+		f.approval.ordinary.packageSha256,
+	);
+	assert.equal(f.io.puts.length, 1);
+});
+
+test("installer source readback: preserve registration, issuance and complete material bytes", async (t) => {
+	const decode = (encoded) => JSON.parse(Buffer.from(encoded, "base64"));
+	const hash = (raw) => createHash("sha256").update(raw).digest("hex");
+	const signed = () => {};
+	const invalid = /PREVIEW_ORDINARY_SOURCE_INVALID/;
+	const missing = /PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE/;
+	// Recommit the outer material to isolate checks against the sealed install.
+	function alter(f, change) {
+		const {
+			metadata: { uid, resourceVersion },
+			data,
+		} = f.materials;
+		const binding = decode(data["binding.json"]);
+		const delivery = decode(data["material.json"]);
+		change(binding, delivery, f.b64);
+		data["binding.json"] = f.b64(binding);
+		data["material.json"] = f.b64(delivery);
+		f.approval.previousApply.materialSha256 = hash(
+			JSON.stringify([
+				hash(JSON.stringify([uid, resourceVersion])),
+				hash(JSON.stringify(binding)),
+				hash(JSON.stringify(delivery)),
+			]),
+		);
+	}
+	for (const [label, trial, change] of [
+		["no issuance for a pinned package", signed, (b) => delete b.initialTrial],
+		[
+			"uncommitted issuance on a legacy package",
+			undefined,
+			(b, _, b64) => {
+				b.initialTrial = b64({});
+			},
+		],
+		[
+			"unexpected registration field",
+			signed,
+			(b) => {
+				b.other = true;
+			},
+		],
+		[
+			"changed registration",
+			signed,
+			(b) => {
+				b.configSha256 = hash("other");
+			},
+		],
+		[
+			"same entries reordered",
+			signed,
+			(b, _, b64) => {
+				const r = decode(b.initialTrial);
+				r.templates.reverse();
+				b.initialTrial = b64(r);
+			},
+		],
+		[
+			"same issuance parsed from different bytes",
+			signed,
+			(b, _, b64) => {
+				b.initialTrial = b64(JSON.stringify(decode(b.initialTrial)) + "\n");
+			},
+		],
+		[
+			"another delivered key",
+			signed,
+			(_, d, b64) => {
+				d["material/relay-key"] = b64(hash("different"));
+			},
+		],
+		[
+			"pinned to another installation version",
+			(r) => {
+				r.configurationVersion = r.materialVersion;
+			},
+		],
+		[
+			"a repeated template under the committed digest",
+			(r) => {
+				r.templates[0] = r.templates[1];
+			},
+		],
+		[
+			"a different model under the committed digest",
+			(r) => {
+				r.templates[0].modelId = "other";
+			},
+		],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t, { trial });
+			if (change) alter(f, change);
+			fs.unlinkSync(f.file);
+			await assert.rejects(f.provision(), missing);
+			assert.deepEqual(f.io.puts, []);
+			assert.deepEqual(f.journal(), []);
+		});
+	for (const [label, iteration, field, reason] of [
+		["changed outer delivery bytes", 1, "material.json", invalid],
+		["changed outer binding bytes on final read", 2, "binding.json", invalid],
+		["issuance removed on final read", 2, "", missing],
+	])
+		await t.test(label, async (t) => {
+			const f = await currentSource(t, { trial: signed });
+			let reads = 0;
+			f.io.onRead = (cmd) => {
+				if (
+					!cmd.startsWith("get secret p3-deploy-material-source ") ||
+					++reads !== iteration
+				)
+					return;
+				const data = f.materials.data;
+				if (field)
+					data[field] = f.b64(JSON.stringify(decode(data[field])) + "\n");
+				else {
+					const b = decode(data["binding.json"]);
+					delete b.initialTrial;
+					data["binding.json"] = f.b64(b);
+				}
+			};
+			await assert.rejects(f.provision(), reason);
+			assert.equal(reads, iteration);
+			assert.deepEqual(f.io.puts, []);
+			assert.deepEqual(f.journal(), []);
+		});
+});
 
 test("installer current decision: confirmed Apply, selection and the same live decision precede the private read and replace", async (t) => {
 	const missing = /PREVIEW_P3_CURRENT_DECISION_UNAVAILABLE/;

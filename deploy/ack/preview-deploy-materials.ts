@@ -327,6 +327,27 @@ function checkTrialSource(target: Profile, configurationVersion: string | undefi
 	return { raw, scope, sha256: spec.initialTrialSha256 };
 }
 
+function matchesTrialSelection(issued: TrialIssue, settings: any) {
+	const expected = settings.templates?.[issued.templateId];
+	return expected && expected.transport === undefined && expected.modelId === issued.modelId &&
+		expected.modelOptionId === issued.modelOptionId && expected.reasoningLevel === issued.reasoningLevel &&
+		expected.runtimeConfigVersion === issued.runtimeConfigVersion;
+}
+
+// Compare the original installation only. Never project a credential, admit a
+// new turn or derive a current window from the historical issuance.
+export async function matchesInstalledP3MaterialBinding(pkg: PreviewConfigurationPackageV1, expected: unknown, contents: unknown) {
+	const target = await packageRegistration(pkg);
+	if (!target.spec.initialTrialSha256) return isDeepStrictEqual(binding(target), expected);
+	assert(object(expected), invalid);
+	const { initialTrial, ...registered } = expected;
+	if (!isDeepStrictEqual(binding(target), registered)) return false;
+	const original = registeredFiles(target.spec.files, contents).map(({ path, value }) => [path, value] as const);
+	const { scope } = checkTrialSource(target, pkg.version, initialTrial, original);
+	const settings = json(bytes(pkg.files["environments/p3/template-preflight.json"]));
+	return settings?.schemaVersion === 1 && scope.every(({ issued }) => matchesTrialSelection(issued, settings));
+}
+
 // One projection, before the dispatch parser is installed. Only compare
 // the already checked issuer response; no credential or receiver escapes.
 const projectedTrials = new WeakMap<object, Pick<ReturnType<typeof checkTrialSource>, "scope" | "sha256">>();
@@ -336,11 +357,7 @@ export function checkProjectedTrial(window: object, sha256: string, settings: an
 	assert(projected?.sha256 === sha256 && settings?.schemaVersion === 1, unavailable);
 	const now = Date.now();
 	for (const { issued } of projected.scope) {
-		const expected = settings.templates?.[issued.templateId];
-		assert(expected && expected.transport === undefined && expected.modelId === issued.modelId &&
-			expected.modelOptionId === issued.modelOptionId && expected.reasoningLevel === issued.reasoningLevel &&
-			expected.runtimeConfigVersion === issued.runtimeConfigVersion &&
-			issued.validFrom <= now && now < issued.expiresAt, unavailable);
+		assert(matchesTrialSelection(issued, settings) && issued.validFrom <= now && now < issued.expiresAt, unavailable);
 	}
 }
 
