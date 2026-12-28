@@ -57,8 +57,21 @@ async function observed(t, interrupt = false) {
 		port: 18080,
 	});
 	const { target, sourceWorker, sourceOther } = objects;
-	for (const pod of [target.spec.template, sourceWorker, sourceOther])
+	// This cleanup fixture starts with the generic ECI plan, not the initial renderer.
+	for (const pod of [target.spec.template, sourceWorker, sourceOther]) {
+		assert.equal(pod.spec.tolerations.length, 1);
 		pod.metadata.annotations = { "k8s.aliyun.com/eci-auto-imc": "false" };
+		for (const key of [
+			"node.kubernetes.io/not-ready",
+			"node.kubernetes.io/unreachable",
+		])
+			pod.spec.tolerations.push({
+				key,
+				operator: "Exists",
+				effect: "NoExecute",
+				tolerationSeconds: 300,
+			});
+	}
 	entry.workloadsSha256 = networkPolicySpecSha256V1({
 		target,
 		sourceWorker,
@@ -308,6 +321,24 @@ function freshRun(t) {
 if (process.argv[2] === "--derived") {
 	await phase(...process.argv.slice(3));
 } else {
+	test("independent seal refuses a failed probe even with complete steps and cleanup", (t) => {
+		const { dir, output, exec } = freshRun(t);
+		const file = join(dir, "results/n0.json");
+		const record = JSON.parse(readFileSync(file));
+		record.failed = {
+			step: "allow",
+			code: "PROBE_NOT_RECORDED",
+			policyUid: record.steps.allow.policyUid,
+		};
+		writeFileSync(file, JSON.stringify(record));
+		const result = exec("seal");
+		assert.equal(result.code, "PROBE_RUNTIME_UNPROVEN");
+		assert.equal(result.counts.exec, 0);
+		assert.equal(result.counts.deletes, 0);
+		assert(!existsSync(output));
+		assert.deepEqual(JSON.parse(readFileSync(file)), record);
+	});
+
 	test("direct independent seal after measured cleanup adds only the original evidence", (t) => {
 		const { dir, output, exec } = freshRun(t);
 		const receipt = join(dir, "cleanup-receipt.json");

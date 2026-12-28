@@ -16,9 +16,6 @@ const defaults = {
 const containerDefaults = {
 	imagePullPolicy: "IfNotPresent", terminationMessagePath: "/dev/termination-log", terminationMessagePolicy: "File",
 };
-const tolerations = ["not-ready", "unreachable"].map(condition => ({
-	key: "node.kubernetes.io/" + condition, operator: "Exists", effect: "NoExecute", tolerationSeconds: 300,
-}));
 
 function checkObject(item: Document, kind: string, namespace: string, owner?: Document) {
 	const meta = item?.metadata;
@@ -53,11 +50,7 @@ function checkTemplate(actual: Document, planned: Document, scheduled: boolean) 
 		...defaults, ...spec,
 		containers: [{ ...containerDefaults, ...spec.containers[0] }],
 	};
-	if (scheduled) {
-		delete normalized.nodeName;
-		if (same(spec.tolerations, [...expected.tolerations, ...tolerations]))
-			normalized.tolerations = expected.tolerations;
-	}
+	if (scheduled) delete normalized.nodeName;
 	if (!same(normalized, {
 		...defaults, ...expected,
 		containers: [{ ...containerDefaults, ...expected.containers[0] }],

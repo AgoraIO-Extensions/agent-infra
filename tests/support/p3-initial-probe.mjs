@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parse } from "yaml";
 import {
 	cleanup,
 	recordProbeStepV1,
 } from "../../deploy/ack/networkpolicy-probe.mjs";
+import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { cluster } from "./networkpolicy-probe-cluster.mjs";
 import { initialApi } from "./p3-initial-delete.mjs";
 
@@ -37,10 +39,19 @@ function workloads(world, names) {
 	};
 }
 
+const snapshots = [
+	({ template }) => template,
+	({ rs }) => rs.spec.template,
+	({ target }) => target,
+	({ worker }) => worker,
+	({ other }) => other,
+];
+
 // The generic network fixture has no registry or controller status. Supply
 // independent API snapshots only for the initial p3 path.
 export function initialStatus(world, names, namespace) {
-	const { deployment, rs, target, worker, other } = workloads(world, names);
+	const live = workloads(world, names);
+	const { deployment, rs, target, worker, other } = live;
 	const owner = ({ apiVersion, kind, metadata }) => [
 		{
 			apiVersion,
@@ -63,6 +74,28 @@ export function initialStatus(world, names, namespace) {
 	target.metadata.namespace = namespace;
 	target.metadata.ownerReferences = owner(rs);
 	target.spec = structuredClone(target.spec);
+	// The declared durations must survive unchanged, without API-side repair.
+	for (const select of snapshots)
+		assert.deepEqual(select(live).spec.tolerations, [
+			{
+				key: "virtual-kubelet.io/provider",
+				operator: "Equal",
+				value: "alibabacloud",
+				effect: "NoSchedule",
+			},
+			{
+				key: "node.kubernetes.io/not-ready",
+				operator: "Exists",
+				effect: "NoExecute",
+				tolerationSeconds: 300,
+			},
+			{
+				key: "node.kubernetes.io/unreachable",
+				operator: "Exists",
+				effect: "NoExecute",
+				tolerationSeconds: 300,
+			},
+		]);
 	for (const [pod, imageID] of [
 		[target, "docker-pullable://" + initialImage],
 		[worker, "containerd://" + config],
@@ -79,14 +112,6 @@ export function initialStatus(world, names, namespace) {
 			schedulerName: "default-scheduler",
 			terminationGracePeriodSeconds: 30,
 		});
-		pod.spec.tolerations.push(
-			...["not-ready", "unreachable"].map((condition) => ({
-				key: "node.kubernetes.io/" + condition,
-				operator: "Exists",
-				effect: "NoExecute",
-				tolerationSeconds: 300,
-			})),
-		);
 		assert.deepEqual(pod.spec.imagePullSecrets, [{ name: "registry-reader" }]);
 		const [container] = pod.spec.containers;
 		assert.equal(container.image, initialImage);
@@ -111,6 +136,20 @@ const roles = ["template", "target", "worker", "other"];
 export async function checkInitialReadback({ root, dir, world, plan }) {
 	const { namespace, nodes, initialTarget } = plan;
 	const { names } = nodes[0];
+	for (const { index, workloadsSha256 } of nodes) {
+		const manifest = (file) =>
+			parse(
+				readFileSync(join(dir, "manifests/n" + index, file + ".yaml"), "utf8"),
+			);
+		assert.equal(
+			workloadsSha256,
+			networkPolicySpecSha256V1({
+				target: manifest("target.deployment"),
+				sourceWorker: manifest("source-worker.pod"),
+				sourceOther: manifest("source-other.pod"),
+			}),
+		);
+	}
 	const attempt = async (mutate, error, after = false, abort = false) => {
 		const copy = measurementCopy(root, dir, 0);
 		const isolated = cluster();
@@ -144,7 +183,22 @@ export async function checkInitialReadback({ root, dir, world, plan }) {
 		assert.deepEqual(result.steps, {});
 		assert.equal(result.failed.step, "allow");
 		assert.equal(result.sourceWorkerUid, live.worker.metadata.uid);
+		if (after) {
+			assert.match(result.failed.code, error);
+			assert.equal(result.failed.samples.length, 1);
+			assert.equal(result.failed.targetVerified, false);
+			assert.equal(result.runtime.target.uid, live.target.metadata.uid);
+		} else {
+			assert.equal(result.failed.code, "PROBE_NOT_RECORDED");
+			assert.equal(result.failed.samples, undefined);
+			assert.equal(result.runtime, undefined);
+		}
 		await assert.rejects(measure, /STEP_OUT_OF_ORDER/);
+		assert.equal(sent, after ? 1 : 0);
+		assert.deepEqual(
+			JSON.parse(readFileSync(join(copy, "results/n0.json"))),
+			result,
+		);
 		const clear = () => cleanup({ dir: copy, namespace, kubectl });
 		live.worker.metadata.uid = initialTarget.namespace.uid;
 		assert.throws(clear, /CLEANUP_UID_CHANGED/);
@@ -158,6 +212,41 @@ export async function checkInitialReadback({ root, dir, world, plan }) {
 		assert.deepEqual(clear(), receipt);
 		assert.equal(isolated.state.deletes.length, 4);
 	};
+	for (const select of snapshots) {
+		for (const change of [
+			(items) => delete items[1].tolerationSeconds,
+			(items) => (items[2].tolerationSeconds = null),
+			(items) => (items[1].tolerationSeconds = "300"),
+			(items) => (items[2].tolerationSeconds = 0),
+			(items) => (items[1].tolerationSeconds = 301),
+			(items) => (items[2].operator = "Equal"),
+			(items) => (items[1].effect = "NoSchedule"),
+			(items) => items.pop(),
+			(items) => items.push(...items.slice(1)),
+			(items) => items.splice(1, 2, items[2], items[1]),
+			(items) => items.push({ key: "extra", operator: "Exists" }),
+		])
+			await attempt(
+				(live) => change(select(live).spec.tolerations),
+				/PROBE_POD_CHANGED/,
+			);
+	}
+	await attempt(
+		({ target, worker, other }) => {
+			for (const pod of [target, worker, other])
+				for (const item of pod.spec.tolerations.slice(1))
+					delete item.tolerationSeconds;
+		},
+		/PROBE_POD_CHANGED/,
+		false,
+		true,
+	);
+	await attempt(
+		({ worker }) => delete worker.spec.tolerations[2].tolerationSeconds,
+		/PROBE_POD_CHANGED/,
+		true,
+		true,
+	);
 	for (const role of roles) {
 		for (const change of [
 			(spec) => delete spec.imagePullSecrets,
@@ -250,6 +339,13 @@ export async function checkInitialReadback({ root, dir, world, plan }) {
 
 export function checkInitialAssembly(world, plan, assemble) {
 	assert.equal(plan.nodes.length, 4);
+	const first = workloads(world, plan.nodes[0].names);
+	for (const select of snapshots) {
+		const items = select(first).spec.tolerations;
+		items.push(...items.slice(1));
+		assert.throws(assemble, /PROBE_POD_CHANGED/);
+		items.splice(3);
+	}
 	for (const [index, role] of roles.entries()) {
 		const live = workloads(world, plan.nodes[index].names);
 		const ref = live[role].spec.imagePullSecrets[0];

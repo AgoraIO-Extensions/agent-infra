@@ -399,8 +399,16 @@ function buildProbePlan({
 		// Set this on the Pod template, not the Deployment's own annotations.
 		if (initial && eci(plan.entry)) {
 			const { target, sourceWorker, sourceOther } = plan.objects;
-			for (const pod of [target.spec.template, sourceWorker, sourceOther])
+			for (const pod of [target.spec.template, sourceWorker, sourceOther]) {
 				pod.metadata.annotations = { ...pod.metadata.annotations, [autoCache]: "false" };
+				// Pin the finite eviction window before hashing and rendering. Admission
+				// may otherwise append tolerations with no time limit.
+				for (const condition of ["not-ready", "unreachable"])
+					pod.spec.tolerations.push({
+						key: "node.kubernetes.io/" + condition, operator: "Exists",
+						effect: "NoExecute", tolerationSeconds: 300,
+					});
+			}
 			plan.entry.workloadsSha256 = networkPolicySpecSha256V1({ target, sourceWorker, sourceOther });
 		}
 		for (const [file, object] of Object.entries(plan.files))
