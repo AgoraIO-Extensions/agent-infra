@@ -559,8 +559,7 @@ async function provisionInitialNode(verified: VerifiedSource, selection: Awaited
 		configurationVersion: value.version, materialVersion: spec.version, sessionPlanSha256, agentPlanSha256,
 		name: node.name, path: node.path, key: ".dockerconfigjson", image,
 	}, inboxFile, verify);
-	protectedPackagePath(inboxFile);
-	const stat = lstatSync(inboxFile);
+	const stat = protectedPackagePath(inboxFile);
 	assert((stat.mode & 0o777) === 0o600 && stat.size <= maxBundle, invalid);
 	check();
 	const raw = privateBytesSync(inboxFile, stat);
@@ -788,14 +787,15 @@ async function installerOriginals(args: string[], kubeconfig: string, inboxFile:
 	assert(clients.length === 1 && join(ack, clients[0]!) === kubeconfig, invalid);
 	const read = (file: string) => {
 		window.check();
-		const stat = lstatSync(file);
-		assert(realpathSync(file) === file && stat.nlink === 1 && (stat.mode & 0o777) === 0o600, invalid);
-		return privateBytesSync(file);
+		const stat = file === path || file === descriptor ? protectedPackagePath(file) : lstatSync(file);
+		if (file !== path) assert(realpathSync(file) === file && stat.nlink === 1 && (stat.mode & 0o777) === 0o600, invalid);
+		// Only the draft uses the larger limit already checked by protectedPackagePath.
+		const content = privateBytesSync(file, stat, file === path ? stat.size : undefined);
+		window.check();
+		return content;
 	};
-	protectedPackagePath(path);
-	protectedPackagePath(descriptor);
 	const hash = (data: Buffer) => createHash("sha256").update(data).digest("hex");
-	const raw = readFileSync(path);
+	const raw = read(path);
 	assert(hash(raw) === env.ACK_P3_DRAFT_SHA256, invalid);
 	const { parseAcceptanceInputJson } = await import("./acceptance-source.ts");
 	const draft = parsePreviewConfigurationPackage(parseAcceptanceInputJson(new TextDecoder("utf8", { fatal: true }).decode(raw)));

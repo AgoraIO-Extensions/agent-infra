@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -10,6 +11,7 @@ import {
 	realpathSync,
 	rmSync,
 	statSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1500,6 +1502,7 @@ async function registryProcess() {
 	};
 	let requested;
 	let disconnect;
+	let lateConnect;
 	let history;
 	if (writer || publisher) {
 		const { historyFixture } = await import(
@@ -1568,6 +1571,7 @@ async function registryProcess() {
 		const [verb, kind, name] = args;
 		if (verb === "create" && kind === "--raw") {
 			calls.push(["post", "SelfSubjectReview"]);
+			if (lateConnect) assert.throws(lateConnect);
 			assert(installer);
 			assert.deepEqual(args, [
 				"create",
@@ -1870,6 +1874,8 @@ async function registryProcess() {
 				if (fault === "unfenced") reply.stopNewUse = false;
 				if (fault === "other-user") reply.outsideGroup++;
 				if (fault === "async-hold") return Promise.resolve(reply);
+				if (fault === "rejected-hold")
+					return Promise.reject(new Error("private-origin-error"));
 			}
 			return reply;
 		};
@@ -1950,6 +1956,8 @@ async function registryProcess() {
 					Date.now = () => f.now + 1;
 				}
 				if (fault === "lost-take") syntheticLoss();
+				if (fault === "rejected-take")
+					return Promise.reject(new Error("private-origin-error"));
 				if (fault === "not-accepted") return available(operation);
 				if (fault === "other-item")
 					return { ...result, itemSha256: "b".repeat(64) };
@@ -1958,7 +1966,18 @@ async function registryProcess() {
 				return result;
 			},
 		};
-		disconnect = provideInitialNodeIntake(connection);
+		if (fault === "async-connection")
+			assert.throws(() =>
+				provideInitialNodeIntake({
+					...connection,
+					take: async () => {
+						throw Error("private-origin-error");
+					},
+				}),
+			);
+		else if (fault === "late-connect")
+			lateConnect = () => provideInitialNodeIntake(connection);
+		else disconnect = provideInitialNodeIntake(connection);
 		if (fault === "double-connect")
 			assert.throws(() => provideInitialNodeIntake(connection));
 	}
@@ -1972,6 +1991,14 @@ async function registryProcess() {
 		]) {
 			const open = api[method];
 			api[method] = (file, ...args) => {
+				if (file === process.env.ACK_P3_INITIAL_PACKAGE && file !== undefined) {
+					if (fault === "oversized-draft") calls.push(["opened-oversized"]);
+					if (fault === "replaced-draft") {
+						const replacement = file + ".new";
+						fs.copyFileSync(file, replacement);
+						fs.renameSync(replacement, file);
+					}
+				}
 				if (file === process.argv[6]) {
 					calls.push(["open"]);
 					if (fault === "replaced-file") {
@@ -2811,8 +2838,8 @@ function intakeCounts(coverage) {
 }
 
 // Original installer files, not a delivery, an approval for a pull or a
-// replacement for any acquisition code. Only the public and Kubernetes
-// transports are isolated by the CLI preload.
+// replacement for any acquisition code. The CLI preload isolates the
+// upstream authorities and the public and Kubernetes transports.
 function installerCommand(f, fault) {
 	const { root, draft, originals, write } = f;
 	const folder = ".local/state/agent-infra/";
@@ -2820,8 +2847,13 @@ function installerCommand(f, fault) {
 	const config = folder + "ack/p3.config";
 	write(config, "synthetic-context");
 	write(inbox + "descriptor", originals.descriptor);
-	const bytes = JSON.stringify(draft);
+	const bytes =
+		JSON.stringify(draft) +
+		(fault === "large-draft" ? " ".repeat(1024 * 1024) : "");
 	write(inbox + "draft", bytes);
+	if (fault === "read-only-draft") chmodSync(join(root, inbox, "draft"), 0o400);
+	if (fault === "oversized-draft")
+		truncateSync(join(root, inbox, "draft"), 12 * 1024 * 1024 + 1);
 	const args = [join(root, inbox, "descriptor")];
 	const duplicate = crypto.randomUUID();
 	for (const family of ["session", "agent"]) {
@@ -2899,7 +2931,7 @@ test("p3 first node intake from the protected installer command uses the origina
 });
 
 for (const [limit, faults] of [
-	[0, ["double-connect"]],
+	[0, ["double-connect", "late-connect", "async-connection"]],
 	[
 		1,
 		[
@@ -2922,6 +2954,7 @@ for (const [limit, faults] of [
 			"unfenced",
 			"other-user",
 			"async-hold",
+			"rejected-hold",
 		],
 	],
 	[
@@ -2951,7 +2984,10 @@ for (const [limit, faults] of [
 			"expired-before-take",
 		],
 	],
-	[5, ["lost-take", "not-accepted", "wrong-ack", "other-item"]],
+	[
+		5,
+		["lost-take", "not-accepted", "wrong-ack", "other-item", "rejected-take"],
+	],
 	[
 		6,
 		[
@@ -3207,6 +3243,10 @@ for (const [fault, steps, numbered = 0, selected = 0] of [
 	["full", 2, 1, 1],
 	["alias", 0],
 	["digest", 0],
+	["replaced-draft", 0],
+	["read-only-draft", 2, 1, 1],
+	["large-draft", 2, 1, 1],
+	["oversized-draft", 0],
 	["session-plan", 0],
 	["agent-plan", 0],
 	["session-receipt", 0],

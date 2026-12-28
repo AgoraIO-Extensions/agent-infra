@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { isProxy } from "node:util/types";
+import { isAsyncFunction, isPromise, isProxy } from "node:util/types";
 import { checkP3Installation, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 
 const invalid = "PREVIEW_DEPLOY_MATERIAL_UNAVAILABLE";
@@ -46,7 +46,8 @@ export function provideInitialNodeIntake(source: InitialNodeIntake) {
 	plain(source);
 	const { project, admission, cache, lookup, take } = source;
 	const methods = [project, admission, cache, lookup, take];
-	assert(methods.every(method => typeof method === "function") && new Set(methods).size === methods.length, invalid);
+	assert(methods.every(method => typeof method === "function" && !isAsyncFunction(method) && !isProxy(method)) &&
+		new Set(methods).size === methods.length, invalid);
 	connection = Object.freeze({ project, admission, cache, lookup, take });
 	closed = false;
 	// Revocation or loss of the channel prevents further use. This never
@@ -55,6 +56,12 @@ export function provideInitialNodeIntake(source: InitialNodeIntake) {
 }
 
 function plain(value: object) {
+	// A nominally synchronous provider may still return a rejected promise.
+	// Never await it, use its result or let its private reason escape the CLI.
+	if (isPromise(value)) {
+		void Promise.prototype.then.call(value, undefined, () => undefined);
+		throw new Error(invalid);
+	}
 	assert(value && !isProxy(value) && Object.getPrototypeOf(value) === Object.prototype, invalid);
 	for (const key of Reflect.ownKeys(value)) {
 		const property = Object.getOwnPropertyDescriptor(value, key)!;

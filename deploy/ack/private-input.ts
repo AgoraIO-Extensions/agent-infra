@@ -28,7 +28,7 @@ export async function privateBytes(file: string) {
 }
 
 // For a final check immediately before a synchronous cluster mutation.
-export function privateBytesSync(file: string, original?: Stats) {
+export function privateBytesSync(file: string, original?: Stats, maxBytes = 1024 * 1024) {
 	assert(isAbsolute(file));
 	const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
@@ -39,10 +39,10 @@ export function privateBytesSync(file: string, original?: Stats) {
 		};
 		sameFile(stat);
 		assert(stat.isFile() && stat.uid === process.getuid?.() &&
-			(stat.mode & 0o077) === 0 && stat.size <= 1024 * 1024);
-		const bytes = Buffer.alloc(1024 * 1024 + 1);
+			(stat.mode & 0o077) === 0 && stat.size <= maxBytes);
+		const bytes = Buffer.alloc(stat.size + 1);
 		const bytesRead = readSync(fd, bytes, 0, bytes.length, 0);
-		assert(bytesRead <= 1024 * 1024 && bytesRead === stat.size);
+		assert(bytesRead === stat.size);
 		if (original) sameFile(fstatSync(fd));
 		return bytes.subarray(0, bytesRead);
 	} finally {
