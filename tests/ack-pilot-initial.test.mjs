@@ -382,13 +382,29 @@ function setup(t, legacy = false, source = undefined) {
 	} = {}) {
 		state.role = "installer";
 		assert.equal(run("pool", undefined, api), "PILOT_SHARED_POOL_SETTLED");
-		prepare("prepare");
+		// The synthetic kubectl reads role on every call, including auth whoami.
+		// Offline preparation uses the local directory owner, no cluster login.
+		let calls = 0;
+		attach({
+			...state,
+			get role() {
+				calls++;
+				return state.role;
+			},
+		});
+		try {
+			prepare("prepare");
+			if (repeatPrepare)
+				assert.throws(() => initialControl("prepare"), { code: "EEXIST" });
+		} finally {
+			attach(state);
+		}
+		assert.equal(calls, 0, "offline prepare invoked kubectl");
 		const material = initialMaterial();
 		assert.equal(
 			statSync(join(directory, "pilot-initial.json")).mode & 0o777,
 			0o600,
 		);
-		if (repeatPrepare) assert.throws(() => initialControl("prepare"));
 		attest();
 		state.manager = management;
 		return names(material);
@@ -434,6 +450,35 @@ function setup(t, legacy = false, source = undefined) {
 		late: () => late(),
 	};
 }
+
+test("pool and initial inspection require distinct logins and exact groups", (t) => {
+	const f = setup(t);
+	for (const login of [
+		management,
+		{
+			username: f.control.subjects.installer,
+			groups: [...f.control.groups.installer, "extra"],
+		},
+	]) {
+		f.state.manager = login;
+		assert.throws(
+			() => installInitial("pool", undefined, f.api),
+			/control\.subjects\.installer/,
+		);
+	}
+	delete f.state.manager;
+	const [first] = f.start();
+	delete f.state.manager;
+	assert.throws(() => installInitial("inspect"), /plan\.operator\.username/);
+	f.state.manager = { ...management, groups: [...management.groups, "extra"] };
+	assert.throws(() => installInitial("inspect"), /plan\.operator\.username/);
+	f.state.manager = management;
+	assert.equal(
+		installInitial("inspect"),
+		`PILOT_INITIAL_NOT_INSTALLED_NEXT ${slot(first)}`,
+	);
+	assert.deepEqual(f.attempts, []);
+});
 
 test("zero inventory and permanently barred name, independently witnessed first reservation and live role readbacks", async (t) => {
 	const source = tree(t);

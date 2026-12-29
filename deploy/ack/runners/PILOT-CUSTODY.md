@@ -141,8 +141,11 @@ createdResourceVersion 和 auditSha256，且仍须核 UID、当前版本、完�
 
 只有有效窗内 17 份连续回执齐备、没有未决且管理端全部确认，配置独评方（保管）、原维护者（写包）和原安装方才分别用本人身份执行以下命令。
 每方核主体与组、实际授权和两类记录；安装方还核全部声明及独立 UID 和资源版本、Lease 和核销原件。
-安装方的本次角色只覆盖两份 Secret 和 Lease。末端须按名实读全部 17 件，另 14 件（第 1、2、6–17 件）
-任一读不到都不能交还。此项在交还时实核，不新增首件前读权检查或扩权。
+在这 17 件中，本次生成的 `pilot-control-installer` 角色只允许对第 3、4 件 Secret
+（`pilot-installation-witness`、`pilot-version-approvals`）执行 `get`，对第 5 件 Lease
+（`pilot-deployment-execution`）执行 `get` 和 `update`。
+交还时须按原授权独立核实另 14 件（第 1、2、6–17 件）的具名读权依据，并由原安装方本人逐件 GET 全部 17 件。
+缺少依据或任一件读不到都不能交还。不得推定读权已授予或何时生效，不新增首件前读权检查或扩权。
 成功仅报 PILOT_INITIAL_ROLE_VERIFIED，三方均通过才可交还。
 
 ```sh
