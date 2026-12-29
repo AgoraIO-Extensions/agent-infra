@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -7,12 +7,13 @@ import { networkPolicySpecSha256V1 } from "../../packages/platform-core/src/work
 import { p3ProbeConfig, p3ProbePath, parseNetworkPolicyEvidence, verifyNetworkPolicyEvidenceTime } from "./networkpolicy-evidence.ts";
 import { previewConfigurationArchivePath, previewConfigurationVersionPath, readConfigurationArchive, type PreviewConfigurationPackageV1 } from "./preview-configuration-package.ts";
 import { assertP3InstallInputs, p3Application, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
-import { checkP3Installation, currentP3Scope, reviewedP3Window, type P3Action, type P3Scope } from "./preview-p3-scope.ts";
+import { bindFirstReceipt, firstNetworkBeforeUpdate, firstNetworkAfterUpdate, inspectFirstNetwork, type FirstNetworkInput, type FirstNetworkRecord, checkP3Installation, currentP3Scope, reviewedP3Window, type P3Action, type P3Scope } from "./preview-p3-scope.ts";
 import { previewReleasePullContext } from "./preview-release-pull.ts";
 import { privateBytesSync } from "./private-input.ts";
 import type { InitialRelay } from "./template-model-egress.ts";
 
 export const initialEvidenceFile = ".secrets/p3/evidence.json";
+export const renewedEvidenceFile = ".secrets/p3/p3-first-network-v1.json";
 export const initialInvalid = "PREVIEW_INITIAL_NETWORK_INVALID";
 
 // The version and every configuration byte are already fixed. The probe cannot
@@ -40,7 +41,13 @@ export function initialProbeSource(value: PreviewConfigurationPackageV1) {
 // Also used by the pre-Prepare job, which has no Helm or workspace dependencies.
 export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string) {
 	try {
-		const evidence = parseNetworkPolicyEvidence(JSON.parse(Buffer.from(value.files[initialEvidenceFile]!, "base64").toString()));
+		return verifyEvidence(value,applicationSha,executorSha,Buffer.from(value.files[initialEvidenceFile]!, "base64"),Date.now());
+	} catch { throw new Error(initialInvalid); }
+}
+
+function verifyEvidence(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string, raw: Buffer, now: number) {
+	try {
+		const evidence = parseNetworkPolicyEvidence(JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(raw)));
 		const binding = evidence.namespace.initialNetwork;
 		const { clusterUid, pull } = initialProbeSource(value);
 		// One ECI target per node. A partial set cannot stand in for the
@@ -55,7 +62,7 @@ export function verifyInitialEvidence(value: PreviewConfigurationPackageV1, appl
 			evidence.cluster.kubeSystemNamespaceUid === clusterUid &&
 			evidence.namespace.name === value.namespace && evidence.namespace.uid === value.namespaceUid &&
 			targets.size && targets.size === evidence.probes.length && targets.size === evidence.nodes.length);
-		verifyNetworkPolicyEvidenceTime(evidence, Date.now());
+		verifyNetworkPolicyEvidenceTime(evidence,now);
 		return evidence;
 	} catch { throw new Error(initialInvalid); }
 }
@@ -143,21 +150,88 @@ export function checkInitialApply(window: InitialWindow, executorSha: string, cl
 
 // Each process starts from the same protected package. Only the original
 // install uses this bound. Later stages retain their own admission checks.
-export function initialPackageWindow(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string, scope?: P3Scope) {
+const renewedWindows = new WeakSet<InitialWindow>();
+export function renewedInitialWindow(window: InitialWindow | undefined) {
+	return !!window && renewedWindows.has(window);
+}
+
+// The sealed input is exactly the bytes emitted by writeAssembledEvidence.
+// Compare rather than re-encode them for a caller or sign a normalization.
+function assembled(bytes: Buffer) {
+	const value = JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes));
+	assert(bytes.equals(Buffer.from(JSON.stringify(value,null,2)+"\n")),initialInvalid);
+	return bytes;
+}
+
+// The original evidence stays bound to M and its reservation time. It
+// establishes the measurement input, never coverage for the new attempt.
+export function originalProbeEvidence(value: PreviewConfigurationPackageV1, scope: P3Scope) {
+	checkInitialPackage(value, scope);
+	assert(scope.measurement, initialInvalid);
+	const original = verifyEvidence(value,scope.sourceSha,scope.measurement.executorSha,
+		Buffer.from(value.files[initialEvidenceFile]!, "base64"),scope.measurement.reservedAt);
+	assert(original.nodes.length === 4, initialInvalid);
+	return original;
+}
+
+export function inspectInstallationEvidence(value: PreviewConfigurationPackageV1, scope: P3Scope, input: FirstNetworkInput) {
+	const original = originalProbeEvidence(value, scope);
+	assert(scope.measurement && value.installationId === input.configuration.installationId &&
+		value.namespaceUid === input.configuration.namespaceUid && value.version === input.configuration.version,initialInvalid);
+	const next = verifyEvidence(value,scope.sourceSha,scope.executorSha,assembled(firstNetworkBeforeUpdate(scope,input)),Date.now());
+	assert(next.nodes.length === 4 && original.nodes.length === 4 && Date.parse(next.observedAt) >= scope.start &&
+		Date.parse(next.expiresAt) > Date.parse(original.expiresAt),initialInvalid);
+	return next;
+}
+
+function renewedEvidence(value: PreviewConfigurationPackageV1, scope: P3Scope, input: FirstNetworkInput) {
+	try {
+		assert(scope.measurement && value.installationId === input.configuration.installationId &&
+			value.namespaceUid === input.configuration.namespaceUid && value.version === input.configuration.version);
+		// Only historical validation uses the original reservation time. Its
+		// deadline is never applied to (or replaced in) the sealed archive.
+		const previous = verifyEvidence(value,scope.sourceSha,scope.measurement.executorSha,
+			Buffer.from(value.files[initialEvidenceFile]!, "base64"),scope.measurement.reservedAt);
+		const sealed = inspectFirstNetwork(scope,input);
+		const evidence = verifyEvidence(value,scope.sourceSha,scope.executorSha,assembled(sealed.bytes),Date.now());
+		assert(evidence.nodes.length === 4 && previous.nodes.length === 4 &&
+			Date.parse(evidence.observedAt) >= scope.start && Date.parse(evidence.expiresAt) > Date.parse(previous.expiresAt));
+		return { evidence, original:sealed.original };
+	} catch { throw new Error(initialInvalid); }
+}
+
+// Authenticate both the sealed bytes and the version of the one named
+// object being read. A public record without those bytes is insufficient.
+export function matchFirstNetwork(scope: P3Scope, input: FirstNetworkInput, record: FirstNetworkRecord,
+	evidence: ReturnType<typeof verifyInitialEvidence>) {
+	const verified = firstNetworkAfterUpdate(scope,input,record.networkEvidence,Date.now());
+	assert(Date.parse(evidence.observedAt) === verified.record.observedAt &&
+		Date.parse(evidence.expiresAt) === verified.record.expiresAt,initialInvalid);
+	return verified;
+}
+
+export function initialPackageWindow(value: PreviewConfigurationPackageV1, applicationSha: string, executorSha: string, scope?: P3Scope,
+	input?: FirstNetworkInput) {
 	if (scope) {
 		assert(scope.executorSha === executorSha && scope.sourceSha === applicationSha, initialInvalid);
 		checkInitialPackage(value, scope);
 	}
-	const evidence = verifyInitialEvidence(value, applicationSha, executorSha);
-	const trial = scope?.action === "apply" && trialDigest(value);
+	// For the first submission the sealed package is historical. It is
+	// compared inside renewedEvidence, never used as the current proof.
+	assert(Boolean(input) === Boolean(scope?.measurement), initialInvalid);
+	const renewed = input && renewedEvidence(value,scope!,input);
+	const evidence = renewed?.evidence ?? verifyInitialEvidence(value, applicationSha, executorSha);
+	const trial = (scope?.measurement || scope?.action === "apply") && trialDigest(value);
+	if (scope?.measurement) assert(trial, initialInvalid);
 	const until = Date.parse(evidence.expiresAt);
 	const window = scope ? reviewedP3Window(scope, until) : initialWriteWindow(Math.min(p3Deadline, until));
-	if (scope && trial) applyTrials.set(window, { scope, sha256: trial, files: { ...value.files } });
+	if (scope?.action === "apply" && trial) applyTrials.set(window, { scope, sha256: trial, files: { ...value.files } });
 	if (scope?.action === "apply") applyPackages.set(window, {
 		scope, settings: value.files["environments/p3/template-preflight.json"]!,
 		validationContext: { clusterUid: evidence.cluster.kubeSystemNamespaceUid, namespaceUid: evidence.namespace.uid, installationId: value.installationId },
 	});
-	return { evidence, window };
+	if (renewed) renewedWindows.add(window);
+	return { evidence, window, input, original:renewed?.original };
 }
 
 function trialDigest(value: PreviewConfigurationPackageV1) {
@@ -205,7 +279,7 @@ export async function verifyInitialTrialTransport(window: InitialWindow, directo
 	}])) as Parameters<typeof previewTemplateBindings>[0]["images"];
 	const check = () => {
 		window.check();
-		checkProjectedTrial(window, sha256, settings);
+		checkProjectedTrial(window, sha256, settings, scope);
 	};
 	check();
 	// A cold install may need the package registry. Reject contradictions
@@ -241,15 +315,95 @@ export function initialTrialReference(scope: P3Scope, directory: string) {
 
 // Reopen the original configuration archive and its measured evidence. The
 // separate deployment material source is never passed to a measurement.
+// The fixed name is outside the transported input set. Apply alone creates
+// it, from the independently verified target. The stamp only detects a
+// replacement between processes. It cannot supply a path, key or decision.
+const receiptStamp = "AGENT_INFRA_P3_RECEIPT_IDENTITY";
+type HeldNetwork = { entry: FirstNetworkRecord; input: FirstNetworkInput };
+function heldReceipt(root: string, env: NodeJS.ProcessEnv) {
+	const directory = join(root, ".secrets/p3");
+	const path = join(directory, "first-submit.receipt");
+	const attachment = join(directory, "first-submit.network");
+	const current = join(root, renewedEvidenceFile);
+	const identity = () => {
+		const parts = [root, join(root, ".secrets"), directory, path, attachment, current];
+		return JSON.stringify(parts.map((name, index) => {
+			const stat = lstatSync(name, { bigint: true, throwIfNoEntry:false });
+			assert(stat && realpathSync(name) === name && Number(stat.uid) === process.getuid?.());
+			if (index < 3) {
+				assert(stat.isDirectory() && (stat.mode & 0o077n) === 0n);
+				return [String(stat.dev), String(stat.ino)];
+			}
+			assert(stat.isFile() && stat.nlink === 1n && (stat.mode & 0o777n) === 0o400n);
+			return [String(stat.dev), String(stat.ino), String(stat.ctimeNs)];
+		}));
+	};
+	const bytes = (name:string,max:number) => {
+		const stamp = env[receiptStamp];
+		assert(stamp && identity() === stamp);
+		const answer = privateBytesSync(name,lstatSync(name),max);
+		assert(identity() === stamp);
+		return answer;
+	};
+	const read = () => new TextDecoder("utf-8", {fatal:true,ignoreBOM:true}).decode(bytes(path,4096));
+	const readNetwork = (scope:P3Scope) => {
+		assert(identity() === env[receiptStamp]);
+		const text = bytes(attachment,2*1024*1024);
+		const { entry,input }: HeldNetwork = JSON.parse(text.toString("utf8"));
+		assert(text.equals(Buffer.from(JSON.stringify({entry,input}))));
+		const verified = firstNetworkAfterUpdate(scope,input,entry.networkEvidence,Date.now());
+		assert(verified.bytes.equals(bytes(current,1024*1024)));
+		return { entry,input };
+	};
+	const create = (name:string,raw:string|Buffer) => {
+		const fd = openSync(name,constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW|constants.O_WRONLY,0o400);
+		try {
+			writeFileSync(fd,raw);
+			const original = fstatSync(fd,{bigint:true});
+			const live = lstatSync(name,{bigint:true});
+			assert(original.dev === live.dev && original.ino === live.ino && original.ctimeNs === live.ctimeNs);
+		} finally { closeSync(fd); }
+	};
+	return {directory,path,attachment,current,identity,read,readNetwork,create};
+}
+
+export function holdFirstReceipt(root: string, env: NodeJS.ProcessEnv, scope: P3Scope, raw: string, network?: HeldNetwork) {
+	try {
+		assert(scope.measurement && scope.action === "apply" && network && !Object.hasOwn(env,receiptStamp));
+		const held = heldReceipt(root,env);
+		assert(realpathSync(held.directory) === held.directory);
+		for (const dir of [root, join(root, ".secrets"), held.directory]) {
+			const stat = lstatSync(dir);
+			assert(stat.isDirectory() && (stat.mode & 0o077) === 0 && stat.uid === process.getuid?.());
+		}
+		for (const name of [held.path,held.attachment,held.current]) assert(!lstatSync(name,{throwIfNoEntry:false}));
+		bindFirstReceipt(scope,env,()=>raw,()=>network.entry);
+		const sealed = firstNetworkAfterUpdate(scope,network.input,network.entry.networkEvidence,Date.now());
+		held.create(held.attachment,JSON.stringify(network));
+		held.create(held.current,sealed.bytes);
+		held.create(held.path,raw);
+		env[receiptStamp]=held.identity();
+		assert(isDeepStrictEqual(held.readNetwork(scope),network));
+		assert(bindFirstReceipt(scope,env,held.read,()=>held.readNetwork(scope).entry) === raw);
+	} catch { throw new Error(initialInvalid); }
+}
+
 export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, applicationSha: string,
 	configurationSha256: string, reviewed?: P3Scope) {
 	let value: PreviewConfigurationPackageV1;
+	let renewal: HeldNetwork | undefined;
 	try {
 		const file = (name: string) => {
 			const path = join(laneRoot, name);
 			assert(realpathSync(path) === path && lstatSync(path).nlink === 1, initialInvalid);
 			return path;
 		};
+		if (reviewed?.measurement) {
+			const held = heldReceipt(laneRoot,env);
+			renewal = held.readNetwork(reviewed);
+			bindFirstReceipt(reviewed,env,held.read,()=>held.readNetwork(reviewed).entry);
+		}
+		else assert(!Object.hasOwn(env, receiptStamp));
 		const archivePath = file(previewConfigurationArchivePath);
 		const stat = lstatSync(archivePath);
 		assert(stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 18 * 1024 * 1024, initialInvalid);
@@ -259,7 +413,8 @@ export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, app
 		assert(binding.packageSha256 === configurationSha256 && (reviewed || p3PackageStage(value) === "install") &&
 			binding.sourceSha === env.PREVIEW_PRIVATE_SHA && binding.version === env.PREVIEW_CONFIGURATION_VERSION &&
 			isDeepStrictEqual(binding, JSON.parse(privateBytesSync(file(previewConfigurationVersionPath)).toString())) &&
-			file(initialEvidenceFile) === env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, initialInvalid);
+			(!renewal || isDeepStrictEqual(binding,renewal.input.configuration)) &&
+			file(renewal ? renewedEvidenceFile : initialEvidenceFile) === env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE, initialInvalid);
 		// Compare the projections used by the writer with the sealed package.
 		// The material descriptor identifies the version, not the secret values.
 		const originals = [initialEvidenceFile];
@@ -269,7 +424,8 @@ export function readInitialPackage(laneRoot: string, env: NodeJS.ProcessEnv, app
 		for (const name of originals)
 			assert(privateBytesSync(file(name)).toString("base64") === value.files[name], initialInvalid);
 	} catch { throw new Error(initialInvalid); }
-	const checked = initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed);
+	const checked = initialPackageWindow(value, applicationSha, env.GITHUB_SHA!, reviewed,renewal?.input);
+	if (renewal) matchFirstNetwork(reviewed!,renewal.input,renewal.entry,checked.evidence);
 	if (reviewed?.action === "model") {
 		const sha256 = trialDigest(value);
 		if (sha256) trialReferences.set(reviewed, { directory: join(laneRoot, ".secrets/p3"), sha256 });
@@ -322,8 +478,9 @@ export function initialPreflightWindow(job: InitialJob, value: string,
 	assert(reviewed.reviewId === approval.reviewId && approval.pendingAt >= reviewed.start &&
 		approval.pendingAt <= Date.now(), initialInvalid);
 	const path = env.AGENT_INFRA_NETWORKPOLICY_EVIDENCE_FILE;
-	assert(path && path.endsWith("/" + initialEvidenceFile), initialInvalid);
-	const laneRoot = path.slice(0, -initialEvidenceFile.length - 1);
+	const file = reviewed.measurement ? renewedEvidenceFile : initialEvidenceFile;
+	assert(path && path.endsWith("/" + file), initialInvalid);
+	const laneRoot = path.slice(0, -file.length - 1);
 	const { window, evidence } = readInitialPackage(laneRoot, env, job.sourceCommit, approval.configurationSha256, reviewed);
 	assert(window.deadline === approval.deadline && evidence.namespace.initialNetwork.networkSha256 === approval.networkSha256 &&
 		evidence.namespace.uid === env.AGENT_INFRA_PREVIEW_NAMESPACE_UID, initialInvalid);

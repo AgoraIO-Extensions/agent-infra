@@ -683,6 +683,8 @@ export function readP3Caller(sources, thread, root) {
 	if (expiresAt !== null) assert(sources.now() < expiresAt);
 	return {
 		issuer,
+		creator: dispatch.creator_orca_session_id,
+		dispatchId: dispatch.id,
 		bindingSha256: dispatchFingerprint(dispatch, thread, workspace),
 		taskId: dispatch.task_id,
 		start,

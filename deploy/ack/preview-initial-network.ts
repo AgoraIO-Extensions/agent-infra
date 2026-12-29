@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, constants, copyFileSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isAsyncFunction, isPromise, isProxy } from "node:util/types";
+import { privateBytesSync } from "./private-input.ts";
 import { parseDocument } from "yaml";
 import { networkPolicySpecSha256V1 as digest, parseNetworkPolicyDeploymentConfigV1 } from "../../packages/platform-core/src/workload-network-policy.ts";
 import { configurationMount } from "./configuration-mount.ts";
@@ -15,12 +17,12 @@ import {
 import { uidPattern } from "./networkpolicy-evidence.ts";
 import { previewChartDocuments } from "./preview-chart.ts";
 import {
-	packageSha256, protectedPackagePath, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
+	firstNetworkSource, packageSha256, protectedPackagePath, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
 import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
-import { checkProbeBudget, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { checkProbeBudget, firstProbeReservation, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, readInitialPackage,
-	initialProbeSource, initialScope, initialWriteWindow } from "./preview-initial-evidence.ts";
+	initialProbeSource, initialScope, initialWriteWindow, originalProbeEvidence } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
 import { verifyInitialRegistryDraft } from "./preview-registry-bootstrap.ts";
 import { reviewedProbe, type ProbeInvocation } from "./preview-reviewed-measurement.ts";
@@ -201,10 +203,387 @@ function initialChart(work: string, executorSha: string) {
 	return join(work, "deploy/ack/chart");
 }
 
+// One protected installation launcher. The command selects neither the
+// evidence provider nor a target file. The launcher binds each answer to
+// the FIRST invocation (process, input, directory and terminal response).
+type ProbeKey = Readonly<{ executorSha: string; reviewId: string; reservedAt: number }>;
+type AnswerKey = ProbeKey & Readonly<{ runId: string; step: string }>;
+// The protected launcher uses object identity, not the two numbers, to
+// associate all reads of one decision. end is monotonic in this process;
+// until is an absolute UTC limit. Neither is a transferable credential.
+export type FirstNetworkRound = Readonly<{ end:number; until:number }>;
+function openDecision(until: number): FirstNetworkRound {
+	const start = performance.now();
+	const remaining = until - Date.now();
+	assert(Number.isSafeInteger(until) && remaining > 0,initialInvalid);
+	return Object.freeze({ end:start + Math.min(55_000,remaining),until });
+}
+function checkDecision(round: FirstNetworkRound) {
+	assert(performance.now() < round.end && Date.now() < round.until,initialInvalid);
+}
+export type FirstNetworkReaders = {
+	originals(key: ProbeKey, round: FirstNetworkRound): { source: string; material: string; pullRevision: string; inboxFile: string };
+	current(key: ProbeKey, round: FirstNetworkRound): ProbeKey & { installationSha256: string; bindingSha256: string;
+		validFrom: number; expiresAt: number; workflows: string[]; cancellations: string[]; unresolved: string[] };
+	answer(key: AnswerKey, round: FirstNetworkRound): AnswerKey & { exitCode: number; signal: string | null; result: Record<string, unknown> };
+};
+
+let registered = false;
+let readers: Readonly<FirstNetworkReaders> | undefined;
+export function provideFirstNetworkMeasurement(source: FirstNetworkReaders) {
+	readers = undefined;
+	assert(!registered, initialInvalid);
+	registered = true;
+	assert(!isProxy(source) && Object.getPrototypeOf(source) === Object.prototype &&
+		isDeepStrictEqual(Reflect.ownKeys(source).sort(), ["answer", "current", "originals"]), initialInvalid);
+	const methods = Object.values(Object.getOwnPropertyDescriptors(source)).map(entry => entry.value);
+	assert(new Set(methods).size === 3 && methods.every(method =>
+		typeof method === "function" && !isProxy(method) && !isAsyncFunction(method)), initialInvalid);
+	readers = Object.freeze({ originals: source.originals, current: source.current, answer: source.answer });
+	return () => { readers = undefined; };
+}
+
+function snapshot<T extends object>(value: T) {
+	if (isPromise(value)) {
+		void Promise.prototype.then.call(value, undefined, () => undefined);
+		throw new Error(initialInvalid);
+	}
+	assert(!isProxy(value) && Object.getPrototypeOf(value) === Object.prototype &&
+		Object.values(Object.getOwnPropertyDescriptors(value)).every(entry => entry.enumerable && "value" in entry),initialInvalid);
+	return structuredClone(value);
+}
+
+const same = (a: unknown, b: unknown) => assert(isDeepStrictEqual(a,b), initialInvalid);
+const keyBytes = (value: object) => Buffer.from(JSON.stringify(value) + "\n");
+function directory(path: string, mask = 0o077) {
+	const info = lstatSync(path);
+	assert(path === realpathSync(path) && info.isDirectory() && info.uid === process.getuid?.() && !(info.mode & mask),initialInvalid);
+	return { dev: info.dev, ino: info.ino };
+}
+function readPrivate(file: string, inbox = false) {
+	const info = inbox ? protectedPackagePath(file) : lstatSync(file);
+	assert(file === realpathSync(file) && (info.mode & 0o777) === 0o600 && info.nlink === 1,initialInvalid);
+	return privateBytesSync(file,info,inbox ? info.size : undefined);
+}
+function privateRecord(file: string) {
+	const raw = readPrivate(file);
+	const record = JSON.parse(raw.toString("utf8"));
+	assert(raw.equals(keyBytes(record)),initialInvalid);
+	return record;
+}
+function exclusive(folder: string, name: string, record: object) {
+	const fd = openSync(folder,constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW);
+	try {
+		directory(folder);
+		writeFileSync(join(folder,name),keyBytes(record),{ flag:"wx",mode:0o600,flush:true });
+		fsyncSync(fd);
+	} finally { closeSync(fd); }
+}
+
+function firstPaths() {
+	const home = realpathSync(homedir());
+	assert(home === realpathSync(userInfo().homedir),initialInvalid);
+	const privateRoot = join(home,".local/state/agent-infra/private");
+	const parent = join(home,".local/state/dev-agents/agent-infra");
+	directory(privateRoot);
+	directory(parent,0o022);
+	const dir = join(privateRoot,"p3-6045-first-network");
+	const shared = join(parent,"p3-6045-first-network");
+	return { dir, shared, history:join(privateRoot,"p3-6045-next-measurement"), journal:join(dir,"steps") };
+}
+
+const nodeSteps = (node: number) => [
+	"probe-" + node + "-allow", "probe-" + node + "-nonWorker", "retire-deny-" + node,
+	"probe-" + node + "-deny", "retire-recovery-" + node, "probe-" + node + "-recovery",
+];
+
+// The old operators may have interleaved nodes. Validate each node's
+// sequence without treating a start marker as a successful operation.
+function measurementJournalPrefix(folder: string, tail: string[]) {
+	const names = readdirSync(folder);
+	const count = names.filter(name => name.endsWith(".start")).length;
+	const order = Array.from({length:4}, (_,i) => nodeSteps(i));
+	const allowed = (i: number) => i === 0 ? ["render"] : i <= 24 ?
+		order.flatMap(steps => steps.slice(0,1)) : tail.slice(i - 25, i - 24);
+	assert(names.length === 1 + count * 2 && names.includes("group"),initialInvalid);
+	const rows = [];
+	for (let index=0; index<count; index++) {
+		const start = privateRecord(join(folder,index+".start"));
+		const done = privateRecord(join(folder,index+".done"));
+		const { step } = start;
+		assert(allowed(index).includes(step) && done.step === step,initialInvalid);
+		same(start,{step});
+		order.find(steps => steps[0] === step)?.shift();
+		rows.push(done);
+	}
+	return { rows, next: allowed(count) };
+}
+
+function grant(provider: FirstNetworkReaders, key: ProbeKey, expected: { bindingSha256:string; installationSha256:string },
+	round: FirstNetworkRound) {
+	assert(readers === provider,initialInvalid);
+	checkDecision(round);
+	const actual = snapshot(provider.current(key,round));
+	const { validFrom,expiresAt } = actual;
+	same(actual, { ...key, bindingSha256:expected.bindingSha256, installationSha256:expected.installationSha256,
+		validFrom,expiresAt,workflows:[],cancellations:[],unresolved:[] });
+	assert(readers === provider && Number.isSafeInteger(validFrom) && validFrom > 0 && Number.isSafeInteger(expiresAt) &&
+		validFrom <= Date.now() && Date.now() < expiresAt,initialInvalid);
+	checkDecision(round);
+	return actual;
+}
+
+function firstAnswer(provider: FirstNetworkReaders, key: ProbeKey, runId: string, step: string, round: FirstNetworkRound) {
+	const query = Object.freeze({ ...key, runId, step });
+	checkDecision(round);
+	const answer = snapshot(provider.answer(query,round));
+	checkDecision(round);
+	same(answer, { ...query, exitCode:0, signal:null, result:answer.result });
+	assert(readers === provider && answer.result && typeof answer.result.status === "string",initialInvalid);
+	return answer.result;
+}
+
+// Read the retained originals, never an installed-role decision flag. A
+// source response is the whole named Secret; the original material write
+// has only a terminal acknowledgement, not a reconstructed historical RV.
+function historicalProbeInputs(paths: ReturnType<typeof firstPaths>, scope: P3Scope, key: ProbeKey,
+	provider: FirstNetworkReaders, draft: string, round: FirstNetworkRound) {
+	const { history } = paths;
+	const identity = directory(history);
+	const previous = privateRecord(join(history,"group"));
+	const origin = scope.measurement!;
+	assert(previous.executorSha === origin.executorSha && previous.reviewId === origin.reviewId &&
+		previous.path !== paths.dir && typeof previous.run === "string" && previous.run &&
+		typeof previous.binding === "string" && /^[a-f0-9]{64}$/u.test(previous.binding), initialInvalid);
+	same(directory(previous.path),{dev:previous.dev,ino:previous.ino});
+	const { rows } = measurementJournalPrefix(history, ["assemble","seal","configuration","supply","materials"]);
+	assert(rows.length === 30, initialInvalid);
+	const seal = rows[26];
+	const sealed = readPrivate(seal.output,true);
+	assert(hash(sealed) === seal.sealed, initialInvalid);
+	const value = parsePreviewConfigurationPackage(JSON.parse(sealed.toString("utf8")));
+	const old = originalProbeEvidence(value,scope);
+	const bytes = readPrivate(draft,true);
+	const { [initialEvidenceFile]: _old, ...files } = value.files;
+	same(parsePreviewConfigurationPackage(JSON.parse(bytes.toString("utf8"))),{...value,files});
+	checkDecision(round);
+	const held = snapshot(provider.originals(key,round));
+	checkDecision(round);
+	const { source, material, pullRevision, inboxFile } = held;
+	same(held,{source,material,pullRevision,inboxFile});
+	const delivery = readPrivate(inboxFile,true);
+	const records = { seal, configured: rows[27], supply: rows[28], materials: rows[29] };
+	const digest = hash(JSON.stringify([identity,previous,rows,draft,hash(bytes),inboxFile,pullRevision,hash(delivery),
+		JSON.parse(source).metadata,JSON.parse(material).metadata]));
+	checkDecision(round);
+	const verify = async () => {
+		await firstNetworkSource(source,material,records,{ pullRevision,inboxFile,delivery },scope);
+		same(directory(history),identity);
+		assert(readPrivate(seal.output,true).equals(sealed) && readPrivate(draft,true).equals(bytes) &&
+			readPrivate(inboxFile,true).equals(delivery),initialInvalid);
+	};
+	return { previous, bytes, digest, old, verify };
+}
+
+const follow = ["assemble","handoff"];
+type FirstRun = { runId:string; reviewId:string; nodes:unknown[] };
+function compareFirstAnswers(provider: FirstNetworkReaders, key: ProbeKey, runId: string,
+	rows: Record<string,any>[], round: FirstNetworkRound) {
+	for (const row of rows) {
+		const result = firstAnswer(provider,key,runId,row.step,round);
+		assert(row.answer === hash(JSON.stringify(result)),initialInvalid);
+	}
+}
+
+function checkedBytes(path: string, reserved: string) {
+	const bytes = readPrivate(path);
+	assert(hash(bytes) === reserved,initialInvalid);
+	const evidence = JSON.parse(bytes.toString("utf8"));
+	assert(bytes.equals(Buffer.from(JSON.stringify(evidence,null,2)+"\n")),initialInvalid);
+	return bytes;
+}
+
+// During cleanup the ordinary implementation retains the precondition
+// (including RV) and accepts either a matching object or a successful Status.
+// It checks names, the group and derived Pods and ReplicaSets. A later empty
+// listing, even paired with a reproduced file, is not that first response.
+function cleanupAnswer(provider: FirstNetworkReaders,key: ProbeKey,runId: string,dir: string,assembled: string,round: FirstNetworkRound) {
+	const answer = firstAnswer(provider,key,runId,"cleanup",round);
+	const bytes = readPrivate(join(dir,"cleanup-receipt.json"));
+	assert(bytes.equals(Buffer.from(JSON.stringify(answer,null,2)+"\n")) && answer.status === "cleaned" &&
+		answer.runId === runId && answer.evidenceSha256 === assembled && Array.isArray(answer.deleted) &&
+		answer.deleted.length === 16,initialInvalid);
+	return answer;
+}
+
+function privateGroup(paths: ReturnType<typeof firstPaths>) {
+	const state = privateRecord(join(paths.journal,"group"));
+	same(directory(paths.dir),state.directory);
+	same(directory(paths.journal),state.journal);
+	same(directory(paths.shared),state.shared);
+	same(readdirSync(paths.shared),["group"]);
+	same(privateRecord(join(paths.shared,"group")),state.public);
+	return state;
+}
+
+function independentProbe(scope: P3Scope, invocation: ProbeInvocation, draft: string, deadline: number) {
+	const provider = readers;
+	const { executorSha, reviewId, measurement } = scope;
+	const { dir, command, node, step } = invocation;
+	assert(provider && measurement && scope.submissionPr === 6185 && scope.merge === executorSha &&
+		command !== "seal" && scope.action === (command === "render" ? "probe" :
+			command === "assemble" || command === "handoff" ? "seal" : command),initialInvalid);
+	const paths = firstPaths();
+	assert(dir === paths.dir,initialInvalid);
+	const key = Object.freeze({ executorSha,reviewId,reservedAt:measurement.reservedAt });
+	const publicGroup = { measurement:measurement.executorSha,...key };
+	// The caller has checked the executing tree and assignment. Do not open an
+	// original or observe a protected source before this fresh admission.
+	const admission = openDecision(deadline);
+	const holding = grant(provider,key,scope,admission);
+	const window = reviewedP3Window(scope,holding.expiresAt);
+	const previous = historicalProbeInputs(paths,scope,key,provider,draft,admission);
+	checkDecision(admission);
+	const runId = "nw" + executorSha.slice(0,10);
+	assert(previous.previous.run !== runId,initialInvalid);
+	const directoryId = directory(dir);
+	const binding = {
+		public:publicGroup, runId, directory:directoryId, holding,
+		reservation:firstProbeReservation(scope), historical:previous.digest,
+	};
+	const action = command === "probe" ? [command,node,step].join("-") :
+		command.startsWith("retire-") ? command+"-"+node : command;
+	const initial = command === "render";
+	const { shared, journal } = paths;
+	if (initial) assert(!lstatSync(shared,{throwIfNoEntry:false}),initialInvalid);
+	let opened = !initial;
+	// Pure comparisons keep the original local caller and clock checks.
+	// Each external decision belongs to exactly one boundary in this step.
+	const check = () => {
+		assert(readers === provider && Date.now() < window.deadline,initialInvalid);
+		same(directory(dir),directoryId);
+		if (opened) {
+			const state = privateGroup(paths);
+			same(state,{ ...binding, journal:state.journal, shared:state.shared });
+		}
+		window.check();
+	};
+	const authorize = (round: FirstNetworkRound) => {
+		same(grant(provider,key,scope,round),holding);
+		check();
+		checkDecision(round);
+	};
+	// A slow decision or a wait cannot restart the current probe's own
+	// settle window. The normal step and the holder still expire earlier.
+	const effect = (until = window.deadline) => authorize(openDecision(Math.min(until,window.deadline)));
+	check();
+	let verified = false;
+	const assembled = command === "handoff" ? privateRecord(join(journal,"25.done")).assembled : undefined;
+	return { check, effect, bytes:previous.bytes, assembled,
+		async verifySource() {
+			await previous.verify();
+			check();
+			verified = true;
+		},
+		enter(run: FirstRun) {
+			assert(verified && run.nodes.length === 4 && run.reviewId === reviewId && run.runId === runId,initialInvalid);
+			check();
+			if (initial) {
+				// A fixed name independent of run, input, expiry and executable.
+				// Never resume an interrupted render with a second directory.
+				assert(readdirSync(dir).length === 0,initialInvalid);
+				effect();
+				mkdirSync(shared,{mode:0o700});
+				exclusive(shared,"group",publicGroup);
+				mkdirSync(journal,{mode:0o700});
+				exclusive(journal,"group",{ ...binding,journal:directory(journal),shared:directory(shared) });
+				opened = true;
+			}
+			const { rows,next } = measurementJournalPrefix(journal,follow);
+			const index = rows.length;
+			assert(next.includes(action),initialInvalid);
+			const claim = openDecision(window.deadline);
+			compareFirstAnswers(provider,key,runId,rows,claim);
+			const cleanup = command === "handoff" && cleanupAnswer(provider,key,runId,dir,assembled,claim);
+			// A missing, partial or competing first claim is terminal.
+			authorize(claim);
+			exclusive(journal,index+".start",{ step:action });
+			return (result: Record<string,any>, verifiedRun?: {bytes:Buffer; evidence:any; cleanup:unknown}) => {
+				check();
+				const done: Record<string,unknown> = { step:action,answer:hash(JSON.stringify(result)) };
+				if (command === "assemble") {
+					assert(result.status === "assembled" && result.gate === "passed" &&
+						result.evidenceFile === join(dir,"evidence.json"),initialInvalid);
+					checkedBytes(result.evidenceFile,result.evidenceSha256);
+					done.assembled = result.evidenceSha256;
+				}
+				if (command === "handoff") {
+					assert(cleanup && verifiedRun && result.status === "handed-off" && result.runId === runId,initialInvalid);
+					same(verifiedRun.cleanup,cleanup);
+					assert(verifiedRun.bytes.equals(checkedBytes(join(dir,"evidence.json"),assembled)),initialInvalid);
+					const observedAt = Date.parse(verifiedRun.evidence.observedAt);
+					const expiresAt = Date.parse(verifiedRun.evidence.expiresAt);
+					assert(scope.start <= observedAt && observedAt <= Date.now() && Date.now() < expiresAt &&
+						expiresAt > Date.parse(previous.old.expiresAt),initialInvalid);
+					done.observedAt = observedAt;
+					done.expiresAt = expiresAt;
+					done.until = window.deadline;
+				}
+				effect();
+				exclusive(journal,index+".done",done);
+			};
+		},
+	};
+}
+
+// Only the installer which waited for the first handoff process may call
+// this. The child does not publish completion, even after its last check.
+// No decision is inferred from a file alone and no second completion after
+// uncertainty is allowed. The original bytes stay in the installing domain.
+export function confirmFirstNetworkHandoff() {
+	try {
+		const provider = readers;
+		assert(provider,initialInvalid);
+		const paths = firstPaths();
+		const state = privateGroup(paths);
+		const { executorSha,reviewId,reservedAt } = state.public;
+		const key = Object.freeze({ executorSha,reviewId,reservedAt });
+		const { runId,holding } = state;
+		const { dir,journal,shared } = paths;
+		// Only the original holder has observed the process exit. Charge a
+		// separate decision for confirmation, including its private lease.
+		const { until } = privateRecord(join(journal,"26.done"));
+		const start = openDecision(until);
+		same(grant(provider,key,holding,start),holding);
+		checkDecision(start);
+		// One attempt, including a lost answer or a crash before completion.
+		exclusive(dir,"handoff.confirm",key);
+		const { rows } = measurementJournalPrefix(journal,follow);
+		assert(rows.length === 27 && !lstatSync(join(dir,"cleanup-recheck.pending"),{throwIfNoEntry:false}),initialInvalid);
+		const complete = openDecision(until);
+		compareFirstAnswers(provider,key,runId,rows,complete);
+		const assembled = rows[25].assembled;
+		cleanupAnswer(provider,key,runId,dir,assembled,complete);
+		const bytes = checkedBytes(join(dir,"evidence.json"),assembled);
+		const { observedAt,expiresAt } = rows[26];
+		const evidence = JSON.parse(bytes.toString("utf8"));
+		assert(Date.parse(evidence.observedAt) === observedAt && Date.parse(evidence.expiresAt) === expiresAt &&
+			evidence.namespace.initialNetwork.executorSha === executorSha && observedAt <= Date.now(),initialInvalid);
+		assert(rows[26].until === until,initialInvalid);
+		same(grant(provider,key,holding,complete),holding);
+		same(privateGroup(paths),state);
+		same(measurementJournalPrefix(journal,follow).rows,rows);
+		assert(bytes.equals(readPrivate(join(dir,"evidence.json"))) && Date.now() < Math.min(until,expiresAt),initialInvalid);
+		checkDecision(complete);
+		exclusive(shared,"complete",{...state.public,observedAt,expiresAt});
+		return bytes;
+	} catch { throw new Error(initialInvalid); }
+}
+
 // Before reading the draft we know only the shortest successful suffix,
 // not the placement or the number of already confirmed node transitions.
 const minimumFollowing = {
-	render: 8, probe: 2, "retire-deny": 5, "retire-recovery": 3, assemble: 1, seal: 0,
+	render: 8, probe: 2, "retire-deny": 5, "retire-recovery": 3, assemble: 1, seal: 0, handoff: 0,
 };
 
 export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart = initialChart,
@@ -219,12 +598,14 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 			!env.GITHUB_ACTIONS && /^[A-Za-z0-9-]{1,64}$/u.test(env.ACK_CLUSTER_ID ?? "") &&
 			/^[a-z0-9][a-z0-9./_:-]*@sha256:(?!0{64}$)[a-f0-9]{64}$/u.test(probeImage), initialInvalid);
 		const chart = readChart(work, executorSha);
-		const action = command === "render" ? "probe" : command === "assemble" ? "seal" : command;
+		const action = command === "render" ? "probe" : command === "assemble" || command === "handoff" ? "seal" : command;
 		const reviewed = initialScope(executorSha, action);
 		if (reviewed) checkProbeBudget(reviewed, minimumFollowing[command]);
 		const original = reviewed ? reviewedP3Window(reviewed) : initialWriteWindow(p3Deadline);
 		if (reviewed?.creation) assert(invocation?.command === command, initialInvalid);
-		const measurement = reviewed?.creation && reviewedProbe(reviewed, invocation!, path);
+		assert(command !== "handoff" || reviewed?.measurement,initialInvalid);
+		const measurement = reviewed?.measurement ? independentProbe(reviewed,invocation!,path,original.deadline)
+			: reviewed?.creation && reviewedProbe(reviewed, invocation!, path);
 		const window = measurement ? { ...original, check: measurement.check } : original;
 		protectedPackagePath(path);
 		window.check();
@@ -244,7 +625,12 @@ export function initialProbeInputs(env: NodeJS.ProcessEnv, kube: Kube, readChart
 			networkSha256: scope.networkSha256, ...pull };
 		window.check();
 		const checkReads = reviewed && ((subsequent: number) => checkProbeBudget(reviewed, subsequent));
-		return { ...scope, initialNetwork, value, window, checkReads, measurement, renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
+		// The CLI uses this window immediately before an actual effect and
+		// on receipt. Earlier projection and byte checks above stay local.
+		const active = measurement && "effect" in measurement
+			? { ...window, check:measurement.effect, accepted:measurement.effect } : window;
+		return { ...scope, initialNetwork, value, window:active, checkReads, measurement,
+			renderedManifest: projected.renderedManifest, workerNetworkSha256: hash(projected.network) };
 	} finally { rmSync(work, { recursive: true, force: true }); }
 }
 

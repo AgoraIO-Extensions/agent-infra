@@ -476,13 +476,19 @@ export async function settleProbeV1({
 	intervalMs = 5000,
 	settleMs = 120_000,
 	stable = 3,
+	beforeSample,
+	acceptSample,
 }) {
 	const samples = [];
 	const deadline = now() + settleMs;
 	let streak = 0;
 	for (;;) {
+		beforeSample?.(deadline);
 		const outcome = await sample();
 		const at = new Date(now()).toISOString();
+		// Preserve the observation time and the original settle deadline
+		// while checking the answer, including after a wait.
+		acceptSample?.(deadline);
 		samples.push({ at, outcome });
 		if (expect === "connected") {
 			if (outcome === "connected") return { at, outcome, samples };
@@ -677,6 +683,7 @@ export async function recordProbeStepV1({
 	now = Date.now,
 	settleMs,
 	intervalMs,
+	window,
 }) {
 	if (!probeSteps.includes(step)) fail("STEP_INVALID");
 	const run = loadRun(dir, namespace);
@@ -794,8 +801,11 @@ export async function recordProbeStepV1({
 			now,
 			settleMs,
 			intervalMs,
+			beforeSample: window?.check,
+			acceptSample: window?.accepted,
 		});
 		verifyTarget();
+		window?.accepted?.();
 	} catch (error) {
 		if (!(error instanceof NetworkPolicyProbeError || error instanceof NetworkPolicyEnforcementError)) throw error;
 		const samples = settled?.samples ?? error.samples;
@@ -1047,9 +1057,11 @@ async function inputs(namespace, kubectl, command, readChart, dir, argv) {
 	if (process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
 		try {
 			const { initialProbeInputs } = await import("./preview-initial-network.ts");
-			return initialProbeInputs(process.env, kubectl, readChart, command, {
+			const prepared = initialProbeInputs(process.env, kubectl, readChart, command, {
 				dir, command, node: Number(option(argv, "node")), step: option(argv, "step"),
 			});
+			await prepared.measurement?.verifySource?.();
+			return prepared;
 		} catch { fail("PREVIEW_INITIAL_NETWORK_INVALID"); }
 	}
 	const rendered = process.env.ACK_RENDERED_MANIFEST_FILE;
@@ -1115,7 +1127,7 @@ function checkInitialReads(prepared, dir, run, command) {
 		try { prepared.checkReads(left); }
 		catch { fail("PREVIEW_P3_SCOPE_UNVERIFIED"); }
 	};
-	if (command === "seal") return requireBudget(0);
+	if (command === "seal" || command === "handoff") return requireBudget(0);
 	if (command === "assemble") return requireBudget(1);
 	// Four probes, two retirements per observed node, then assemble and seal.
 	let left = 6 * run.nodes.length + 2;
@@ -1144,15 +1156,17 @@ function verifyInitialPlan(prepared, dir, run, command) {
 	checkInitialReads(prepared, dir, run, command);
 }
 
-async function sealInitialPackage(prepared, dir, run, argv, confirmed) {
+// Both final readers must reopen the exact assembly after the original
+// cleanup. Only the old seal command may create a package.
+async function checkedInitialMeasurement(prepared, dir, run, expected) {
 	// Production and historical probe archives do not include the p3 publisher.
 	const { initialEvidenceFile, verifyInitialEvidence } = await import("./preview-initial-evidence.ts");
-	const { parsePreviewConfigurationPackage, previewConfigurationPackageBinding } = await import("./preview-configuration-package.ts");
+	const { parsePreviewConfigurationPackage } = await import("./preview-configuration-package.ts");
 	const cleanup = readJson(join(dir, "cleanup-receipt.json"), "CLEANUP_NOT_COMPLETE");
 	const bytes = readFileSync(join(dir, "evidence.json"));
 	const evidenceSha256 = sha256(bytes);
 	if (!run.initialNetwork || cleanup.status !== "cleaned" || cleanup.runId !== run.runId ||
-		evidenceSha256 !== option(argv, "evidence-sha256") || cleanup.evidenceSha256 !== evidenceSha256)
+		evidenceSha256 !== expected || cleanup.evidenceSha256 !== evidenceSha256)
 		fail("CLEANUP_NOT_COMPLETE");
 	// An empty list after an interruption does not prove deletion of the
 	// measured objects. Seal only the original receipts for all four per node.
@@ -1181,6 +1195,13 @@ async function sealInitialPackage(prepared, dir, run, argv, confirmed) {
 		requireMeasuredRuntime(run, entry, results, probe.runtime);
 	}
 	const summary = validateNetworkPolicyEnforcementV1({ ...prepared, evidence, deploymentConfig: prepared.config });
+	return { value, evidence, evidenceSha256, summary, cleanup, bytes };
+}
+
+async function sealInitialPackage(prepared, dir, run, argv, confirmed) {
+	const { previewConfigurationPackageBinding } = await import("./preview-configuration-package.ts");
+	const { value, evidence, evidenceSha256, summary } =
+		await checkedInitialMeasurement(prepared, dir, run, option(argv, "evidence-sha256"));
 	const output = option(argv, "out");
 	if (!output || dirname(output) !== dirname(process.env.ACK_P3_INITIAL_PACKAGE)) fail("OUTPUT_INVALID");
 	const finish = beginInitialReceiptUse(dir, run);
@@ -1238,8 +1259,12 @@ export async function main(argv, io = {}) {
 			writeFileSync(join(dir, file), content, { mode: 0o600 });
 		}
 		writeJson(join(dir, "run.json"), plan.run);
-		finish?.();
-		return {
+		if (prepared.measurement?.effect) {
+			const written = loadRun(dir, namespace);
+			if (!same(written,plan.run) || Object.entries(plan.files).some(([file,bytes]) =>
+				readFileSync(join(dir,file),"utf8") !== bytes)) fail("INPUTS_CHANGED_SINCE_RENDER");
+		}
+		const result = {
 			status: "rendered",
 			runId: plan.run.runId,
 			nodes: plan.run.nodes.map((node) => ({
@@ -1248,24 +1273,27 @@ export async function main(argv, io = {}) {
 			})),
 			files: Object.keys(plan.files).length,
 		};
+		finish?.(result);
+		return result;
 	}
 	if (command === "retire-policy") {
-		const run = loadRun(dir, namespace);
-		if (!run.initialNetwork || !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
+		if (!process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 		const step = option(argv, "step");
 		if (!["deny", "recovery"].includes(step)) fail("STEP_INVALID");
 		const prepared = await inputs(namespace, kubectl, "retire-" + step, io.readChart, dir, argv);
+		const run = loadRun(dir, namespace);
+		if (!run.initialNetwork) fail("PREVIEW_INITIAL_NETWORK_INVALID");
 		verifyInitialPlan(prepared, dir, run, command);
 		const finish = prepared.measurement?.enter(run);
 		const result = retireInitialPolicy(dir, run, kubectl, Number(option(argv, "node")), step, prepared.window);
-		finish?.();
+		finish?.(result);
 		return result;
 	}
 	if (command === "probe") {
 		let window, finish;
 		if (checksAgentAdmission(namespace) || process.env.ACK_P3_INITIAL_PACKAGE !== undefined) {
-			const run = loadRun(dir, namespace);
 			const current = await inputs(namespace, kubectl, command, io.readChart, dir, argv);
+			const run = loadRun(dir, namespace);
 			window = current.window;
 			verifyInitialPlan(current, dir, run, command);
 			finish = current.measurement?.enter(run);
@@ -1280,18 +1308,15 @@ export async function main(argv, io = {}) {
 			index,
 			step,
 			kubectl,
-			exec: request => {
-				window?.check();
-				return exec(request);
-			},
+			exec,
+			window,
 			namespace,
 			sleep: io.sleep ?? delay,
 			settleMs: option(argv, "settle-seconds")
 				? Number(option(argv, "settle-seconds")) * 1000
 				: undefined,
 		});
-		finish?.();
-		return {
+		const recorded = {
 			status: "recorded",
 			node: index,
 			step,
@@ -1299,6 +1324,25 @@ export async function main(argv, io = {}) {
 			at: result.at,
 			samples: result.samples.length,
 		};
+		finish?.(recorded);
+		return recorded;
+	}
+	if (command === "handoff") {
+		if (!process.env.ACK_P3_INITIAL_PACKAGE || argv.length !== 3 || argv[1] !== "--dir" || argv[2] !== dir)
+			fail("PREVIEW_INITIAL_NETWORK_INVALID");
+		const prepared = await inputs(namespace, kubectl, command, io.readChart, dir, argv);
+		const run = loadRun(dir, namespace);
+		verifyInitialPlan(prepared, dir, run, command);
+		if (!prepared.measurement?.assembled) fail("PREVIEW_INITIAL_NETWORK_INVALID");
+		const finish = prepared.measurement.enter(run);
+		prepared.window.check();
+		const release = beginInitialReceiptUse(dir, run);
+		const { bytes, evidence, cleanup } =
+			await checkedInitialMeasurement(prepared, dir, run, prepared.measurement.assembled);
+		const result = { status: "handed-off", runId: run.runId };
+		finish(result, { bytes, evidence, cleanup });
+		release();
+		return result;
 	}
 	if (command === "assemble" || command === "seal") {
 		if (command === "seal" && !process.env.ACK_P3_INITIAL_PACKAGE) fail("PREVIEW_INITIAL_NETWORK_INVALID");
@@ -1331,7 +1375,7 @@ export async function main(argv, io = {}) {
 		}
 		prepared.window?.check();
 		const result = writeAssembledEvidence(dir, evidence, summary);
-		finish?.();
+		finish?.(result);
 		return result;
 	}
 	if (command === "cleanup") return cleanup({ dir, kubectl, namespace });
@@ -1528,6 +1572,7 @@ function retireInitialPolicy(dir, run, kubectl, index, step, window) {
 		fail("PROBE_POLICY_STATE_INVALID");
 	const spec = readManifestSpec(dir, index, original ? "policy-original.yaml" : "policy-deny.yaml");
 	const receipt = deleteInitialObject(dir, run, kubectl, "networkpolicy", name, uid, false, { spec, window });
+	window.accepted?.();
 	results.retired ??= {};
 	results.retired[step] = receipt;
 	writeJson(resultsFile(dir, index), results);

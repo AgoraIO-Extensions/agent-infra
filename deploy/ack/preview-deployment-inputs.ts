@@ -19,8 +19,8 @@ import { previewPiCheckpointSample, previewPiCheckpointSelection } from "./pi-ch
 import { piCheckpointSqlKey, piCheckpointSqlPath } from "./pi-checkpoint-readonly.ts";
 import { parsePreviewBrowserSite, precheckBrowserSite } from "./preview-browser-acceptance-site.ts";
 import { browserOperatorKeyIdentity } from "./preview-browser-operator.ts";
-import { initialEvidenceFile, initialPackageWindow, initialProbeSource, initialScope, type InitialWindow } from "./preview-initial-evidence.ts";
-import { p3ScopeError, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { holdFirstReceipt, matchFirstNetwork, initialEvidenceFile, initialPackageWindow, initialProbeSource, initialScope, type InitialWindow } from "./preview-initial-evidence.ts";
+import { bindFirstReceipt, firstSubmissionReceipt, currentNetworkRecord, type FirstNetworkInput, type FirstNetworkRecord, p3ScopeError, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { p3Application, p3Deadline, p3PackageStage, p3SequenceError, p3SequenceRequest, p3Stages, p3Transition } from "./preview-p3-sequence.ts";
 import { previewRecoveryBinding } from "./preview-recovery-input.ts";
 import { parsePreviewOrdinaryDiff, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffReclaim, type PreviewOrdinaryDiffV1 } from "./preview-ordinary-diff.ts";
@@ -35,6 +35,7 @@ import {
 	roleFiles,
 	modelEvidenceFiles,
 	configurationArchiveBytes,
+	firstNetworkKey, firstNetworkSnapshot, firstNetworkUpdate,
 	initialRegistryKey,
 	initialRegistryOrigin,
 	initialRegistryPublication,
@@ -163,7 +164,14 @@ function inputSourceSecret(config: string, slot: PreviewSlot, env: NodeJS.Proces
 	const response = diagnostics
 		? kubectlBoundary("input", "KUBERNETES_INPUT_READ_FAILED", () => readSecret(config, resource, env))
 		: readSecret(config, resource, env);
-	return (diagnostics ? inputBoundary : withoutDiagnostics)("input", "KUBERNETES_INPUT_INVALID", () => parseSecret(response, resource));
+	return (diagnostics ? inputBoundary : withoutDiagnostics)("input", "KUBERNETES_INPUT_INVALID", () => {
+		const parsed = parseSecret(response, resource);
+		if (Object.hasOwn(parsed.data ?? {},firstNetworkKey)) {
+			check(slot === "p3");
+			firstNetworkSnapshot(response,"p3-input-source");
+		}
+		return parsed;
+	});
 }
 
 function slotPaths(slot: PreviewSlot) {
@@ -687,7 +695,7 @@ function packNamespaceInputs(data: ReturnType<typeof previewData>, slot: Preview
 	return atBoundary("source", "PREVIEW_NAMESPACE_INPUT_INVALID", () => packedInputs(files, slot));
 }
 
-function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false) {
+function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSlot, command: "deploy" | "accept" | "destroy", sourceSha: unknown, env: NodeJS.ProcessEnv, acceptance?: Record<string, unknown>, replacing = false, recovery = false, review?: P3Scope) {
 	const paths = slotPaths(slot);
 	const environment = `environments/${slot}/`;
 	const files: Record<string, string> = Object.create(null);
@@ -706,10 +714,18 @@ function publishableInputs(data: ReturnType<typeof previewData>, slot: PreviewSl
 		const evidenceFile = read(paths.secrets + "evidence.json", !replacing);
 		const evidence = evidenceFile && parseNetworkPolicyEvidence(JSON.parse(evidenceFile.toString("utf8")));
 		if (evidence) {
-			if (evidence.namespace.initialNetwork)
-				check(sourceSha === p3Application && evidence.namespace.initialNetwork.executorSha === dispatchSha(env));
+			if (evidence.namespace.initialNetwork) {
+				const executor = dispatchSha(env);
+				check(sourceSha === p3Application && (!review || review.executorSha === executor) &&
+					evidence.namespace.initialNetwork.executorSha === (review?.measurement?.executorSha ?? executor));
+			}
 			check(evidence.cluster.kubeSystemNamespaceUid === lane.cluster?.kubeSystemUid && evidence.namespace.name === lane.namespace);
-			if (!replacing) verifyNetworkPolicyEvidenceTime(evidence, Date.now());
+			if (!replacing) {
+				// The archived V1 stays historical. The separate V1 is checked
+				// against the actual execution by reviewedSource on this snapshot.
+				const historical = review?.measurement && data.source && Object.hasOwn(data.source,firstNetworkKey);
+				verifyNetworkPolicyEvidenceTime(evidence,historical ? review!.measurement!.reservedAt : Date.now());
+			}
 		}
 		const optional = read(paths.secrets + "networkpolicy-config.json");
 		if (optional) parseNetworkPolicyDeploymentConfigV1(JSON.parse(optional.toString("utf8")));
@@ -818,11 +834,14 @@ function checkedBrowserSiteConfig(data: ReturnType<typeof previewData>, slot: Pr
 }
 
 function reviewedSource(data: ReturnType<typeof previewData>, scope?: P3Scope) {
+	const attached = Object.hasOwn(data.source ?? {},firstNetworkKey);
+	if (attached) check(scope?.measurement && data.sourceIdentity);
 	if (!scope) return;
 	const bytes = data.read(previewConfigurationArchivePath);
 	check(bytes);
-	const { package: value } = readConfigurationArchive(bytes);
-	return initialPackageWindow(value, p3Application, scope.executorSha, scope);
+	const { package: value, binding } = readConfigurationArchive(bytes);
+	return initialPackageWindow(value, p3Application, scope.executorSha, scope, attached ?
+		{ encoded:data.source![firstNetworkKey],source:data.sourceIdentity!,configuration:binding } : undefined);
 }
 
 // Compare the subset actually projected to the writer with its own archive.
@@ -880,7 +899,10 @@ function sequenceInput(data: ReturnType<typeof previewData>, target: ReturnType<
 	check(prepared.installationId === next.installationId &&
 		JSON.parse(decode(files[lane]).toString("utf8")).cluster.kubeSystemUid ===
 			JSON.parse(decode(next.files[lane]).toString("utf8")).cluster.kubeSystemUid);
-	if (reviewed) check(previous.run === "51381248649" && !Object.hasOwn(files, previewConfigurationArchivePath) &&
+	check(!Object.hasOwn(target.data,firstNetworkKey));
+	if (reviewed) check(previous.run === "51381248649" && !Object.hasOwn(previous, "firstReceipt") &&
+		!Object.hasOwn(previous,"networkEvidence") && !Object.hasOwn(previous,"networkEvidenceId") &&
+		!Object.hasOwn(files, previewConfigurationArchivePath) &&
 		(prepared.namespaceUid === undefined || prepared.namespaceUid === next.namespaceUid) &&
 		identityPattern.test(previous.configurationVersion) && previous.configurationVersion !== next.version);
 	let prior: Parameters<typeof p3PackageStage>[1];
@@ -973,10 +995,20 @@ export function checkBrowserSiteBeforeImages(env: NodeJS.ProcessEnv) {
 			return `${id.run}/${id.attempt}/sample/${data.commit}/${releaseRun}/${releaseAttempt}${pin}`;
 		}
 		const site = checkedBrowserSiteConfig(data, slot, inputs, args => client(config, args, env));
-		const sequence = requested
-			? sequenceInput(data, getSecret(config, "p3-deploy-input", env), id, dispatchSha(env)!, reviewed) : undefined;
+		const target = requested ? getSecret(config, "p3-deploy-input", env) : undefined;
+		const sequence = target ? sequenceInput(data, target, id, dispatchSha(env)!, reviewed) : undefined;
 		if (scope?.creation) check(sequence?.stage === "install" && data.initialRegistry?.(scope, sequence.previousVersion, id));
 		data.current();
+		if (scope?.measurement) {
+			check(target && sequence && reviewed?.input && sequence.initialWindow);
+			firstSubmissionReceipt(scope, env, Date.parse(reviewed.evidence.expiresAt), () => {
+				check(isDeepStrictEqual(target, getSecret(config, "p3-deploy-input", env)) &&
+					data.initialRegistry?.(scope, sequence.previousVersion, id));
+				data.current();
+				reviewed.window.check();
+			}, { ...reviewed.input, observedAt: Date.parse(reviewed.evidence.observedAt) });
+			matchFirstNetwork(scope,reviewed.input,currentNetworkRecord(scope),reviewed.evidence);
+		}
 		sequence?.initialWindow?.check();
 		sequence?.postInstall?.sameWriter(env);
 		sequence?.postInstall?.checkTime();
@@ -1069,7 +1101,7 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const bytes = inputs.command === "prepare-namespace" || sourceCleanup ? packNamespaceInputs(data, slot, Boolean(sourceCleanup), atBoundary)
 			: sampling ? sampling.bytes
 			: legacy ? packInputs(legacy.repo, legacy.head, slot, acceptance, checkpoint)
-			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery));
+			: publishableInputs(data, slot, inputs.command, inputs.source_sha, env, acceptance, inputs.replace === true || inputs.replace === "true", Boolean(recovery), scope);
 		reviewed?.window.check();
 		const targetResponse = atKubectl("target", "KUBERNETES_TARGET_READ_FAILED", () => readSecret(config, name, env));
 		const target = atBoundary("target", "KUBERNETES_TARGET_INVALID", () => parseSecret(targetResponse, name));
@@ -1078,6 +1110,16 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			check(siteCheck === `${id.run}/${id.attempt}/none/${transition.text}` && registryBinding);
 			Object.assign(registryBinding, { p3Stage: transition.stage });
 		}
+		const firstReceipt = scope?.measurement && reviewed
+			? firstSubmissionReceipt(scope, env, Date.parse(reviewed.evidence.expiresAt), undefined,
+				reviewed.input && { ...reviewed.input, observedAt: Date.parse(reviewed.evidence.observedAt) }) : undefined;
+		const network = scope?.measurement ? currentNetworkRecord(scope) : undefined;
+		if (network) {
+			check(reviewed?.input && scope);
+			matchFirstNetwork(scope,reviewed.input,network,reviewed.evidence);
+		}
+		check(!Object.hasOwn(target.data ?? {},firstNetworkKey));
+		if (scope?.measurement) check(firstReceipt && network && transition?.stage === "install");
 		data.current();
 		const initialRegistrySha256 = scope && transition?.stage === "install"
 			? data.initialRegistry?.(scope, transition.previousVersion, id) : undefined;
@@ -1085,6 +1127,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		const bind = {
 			...id, slot, commit, sha256: sha(bytes),
 			...(initialRegistrySha256 && { initialRegistrySha256 }),
+			...(firstReceipt && { firstReceipt }),
+			...network,
 			...(scope && { reviewId: scope.reviewId }),
 			...(transition && { p3Stage: transition.stage, previousRun: transition.previousRun, previousAttempt: transition.previousAttempt, previousVersion: transition.previousVersion,
 				...(transition.sourceIdentity && { sourceIdentity: transition.sourceIdentity }),
@@ -1105,7 +1149,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			check(/^[1-9]\d{0,15}$/u.test(last.run) && /^[1-9]\d{0,8}$/u.test(last.attempt));
 			check(BigInt(last.run) < BigInt(id.run) || (last.run === id.run &&
 				(BigInt(last.attempt) < BigInt(id.attempt) || (last.attempt === id.attempt &&
-					last.commit === commit && last.sha256 === bind.sha256 && last.reviewId === bind.reviewId &&
+					last.commit === commit && last.sha256 === bind.sha256 && last.reviewId === bind.reviewId && last.firstReceipt === firstReceipt &&
+					last.networkEvidence === network?.networkEvidence && last.networkEvidenceId === network?.networkEvidenceId &&
 					last.configurationVersion === bind.configurationVersion && last.configurationSha256 === bind.configurationSha256 &&
 					last.ordinaryDiffDigest === bind.ordinaryDiffDigest && last.initialRegistrySha256 === bind.initialRegistrySha256 &&
 					isDeepStrictEqual(last.ordinarySource, bind.ordinarySource) &&
@@ -1114,10 +1159,15 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 					last.piCheckpointSampleSha256 === checkpoint && isDeepStrictEqual(last.recovery, recovery) && isDeepStrictEqual(last.sourceCleanup, sourceCleanup)))));
 		});
 		const patch = join(work, "patch.json");
+		const next = {
+			"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64"),
+			...(network && { [firstNetworkKey]:reviewed!.input!.encoded }),
+		};
+		const update = network && firstNetworkUpdate(firstNetworkSnapshot(targetResponse,"p3-deploy-input"),next);
 		atBoundary("write", "PATCH_PREPARATION_FAILED", () =>
-			writeFileSync(patch, JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:{
-				"inputs.gz":bytes.toString("base64"),"binding.json":Buffer.from(JSON.stringify(bind)).toString("base64")
-			}}), { mode: 0o600, flag: "wx" }));
+			writeFileSync(patch, update?.request ?? JSON.stringify({metadata:{resourceVersion:target.metadata.resourceVersion},data:next}),
+				{mode:0o600,flag:"wx"}));
+		if (update) data.current();
 		// Finish preparing and re-reading the source before the last time check.
 		// The same write's readback is still mandatory if the response is late.
 		transition?.initialWindow?.check();
@@ -1125,9 +1175,10 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 		postInstall?.sameWriter(env);
 		postInstall?.checkTime();
 		let acknowledged = false;
+		let answer = "";
 		try {
-			atKubectl("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
-				client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", "name"], env));
+			answer = atKubectl("write", "KUBERNETES_WRITE_OUTCOME_UNKNOWN", () =>
+				client(config, ["patch", "secret", name, "--type=merge", "--patch-file", patch, "-o", update ? "json" : "name"], env));
 			acknowledged = true;
 		} catch (error) {
 			// A lost reply can only be reconciled against this exact target.
@@ -1146,6 +1197,8 @@ export function publishInputs(env: NodeJS.ProcessEnv) {
 			const response = atKubectl("readback", "KUBERNETES_READBACK_FAILED", () => readSecret(config, name, env));
 			const matches = atBoundary("readback", "KUBERNETES_READBACK_INVALID", () => {
 				const live = parseSecret(response, name);
+				if (update) update.received(answer,response);
+				else check(!Object.hasOwn(live.data,firstNetworkKey));
 				return (!(reviewed || postInstall) || (live.metadata.uid === target.metadata.uid && !live.metadata.deletionTimestamp)) &&
 					decode(live.data["inputs.gz"]).equals(bytes) && decode(live.data["binding.json"]).toString() === JSON.stringify(bind);
 			});
@@ -1193,11 +1246,25 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 	const sequence = p3SequenceRequest(inputs, id.attempt);
 	const scope = sequence ? initialScope(dispatchSha(env)!, "apply") : undefined;
 	if (scope) check(scope.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION);
-	const data = getSecret(config, slot + "-deploy-input", env).data;
+	const fullTarget = readSecret(config,slot + "-deploy-input",env);
+	const data = parseSecret(fullTarget,slot + "-deploy-input").data;
+	const attached = Object.hasOwn(data ?? {},firstNetworkKey);
+	let renewal: { entry:FirstNetworkRecord;input:FirstNetworkInput } | undefined;
+	if (attached) {
+		check(scope?.measurement && slot === "p3");
+		firstNetworkSnapshot(fullTarget,"p3-deploy-input");
+	}
 	// Sequence reclaim belongs to the protected p3 input source. The deploy
 	// input Secret only carries the consumer binding and must never be treated
 	// as the source object or its annotations.
-	const bind = JSON.parse(decode(data?.["binding.json"]).toString("utf8"));
+	const bindingBytes = decode(data?.["binding.json"]);
+	const bind = JSON.parse(bindingBytes.toString("utf8"));
+	if (scope?.measurement) {
+		check(slot === "p3" && bind.p3Stage === "install" && bindingBytes.equals(Buffer.from(JSON.stringify(bind))));
+		check(attached && Object.hasOwn(bind,"networkEvidenceId") && Object.hasOwn(bind,"networkEvidence"));
+		bindFirstReceipt(scope, env, () => bind.firstReceipt, () =>
+			({networkEvidenceId:bind.networkEvidenceId,networkEvidence:bind.networkEvidence}));
+	} else check(!["firstReceipt","networkEvidence","networkEvidenceId"].some(key=>Object.hasOwn(bind,key)));
 	check(previewSlot(bind.slot) === slot && bind.piCheckpointSampleSha256 === checkpoint &&
 		isDeepStrictEqual(bind.recovery, recovery) && isDeepStrictEqual(bind.sourceCleanup, sourceCleanup));
 	if (slot === "p3" && env.PREVIEW_CONFIGURATION_VERSION) check(bind.configurationVersion === env.PREVIEW_CONFIGURATION_VERSION);
@@ -1245,7 +1312,12 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		const previous = { previousRun: bind.previousRun, previousAttempt: bind.previousAttempt, previousVersion: bind.previousVersion,
 			configuration: archived.binding.packageSha256, version: archived.binding.version };
 		if (bind.p3Stage === "install") {
-			const { window } = initialPackageWindow(archived.package, p3Application, dispatchSha(env)!, scope);
+			if (attached) renewal = {
+				entry: currentNetworkRecord(scope!),
+				input: {encoded:data[firstNetworkKey],source:bind.sourceIdentity,configuration:archived.binding},
+			};
+			const { window, evidence, original } = initialPackageWindow(archived.package,p3Application,dispatchSha(env)!,scope,renewal?.input);
+			if (renewal) matchFirstNetwork(scope!,renewal.input,renewal.entry,evidence);
 			if (scope) check(Object.entries(files).every(([path, content]) => path === previewConfigurationVersionPath ||
 				path === previewConfigurationArchivePath || archived.package.files[path] === content));
 			check(files[initialEvidenceFile] === archived.package.files[initialEvidenceFile]);
@@ -1256,7 +1328,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 					window.check();
 					check(writer.runId === id.run && writer.attempt === id.attempt && link && typeof link === "object" &&
 						"encoded" in link && typeof link.encoded === "string");
-					check(isDeepStrictEqual(link, { source: bind.sourceIdentity, encoded: link.encoded }) &&
+					check(isDeepStrictEqual(link, { source: original ?? bind.sourceIdentity, encoded: link.encoded }) &&
 						initialRegistryPublication(bind.sourceIdentity, archived.binding.packageSha256, link.encoded, id.run, id.attempt) === bind.initialRegistrySha256);
 					const origin = initialRegistryOrigin(archived.package, bind.sourceIdentity.uid, link.encoded, scope);
 					check(origin.previousVersion === bind.previousVersion);
@@ -1301,6 +1373,7 @@ export function readInputs(work: string, config: string, expectedCommit: string,
 		mkdirSync(dirname(file), {recursive:true,mode:0o700});
 		writeFileSync(file, decode(content), {flag:"wx",mode:0o600});
 	}
+	if (scope?.measurement) holdFirstReceipt(root, env, scope, bind.firstReceipt,renewal);
 	return root;
 }
 
