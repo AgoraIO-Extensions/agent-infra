@@ -11,7 +11,7 @@ import { assertP3InstallInputs, p3Application, p3PackageStage, requireP3Recovery
 import { deploymentScriptOutsideAdapters } from "./deployment-repository-layout.ts";
 import { marker as previewInputInstallationMarker } from "./preview-input-guards.ts";
 import { initialEvidenceFile, initialInputsSha256, inspectInstallationEvidence, verifyInitialEvidence } from "./preview-initial-evidence.ts";
-import { hasReviewedMeasurement, type P3Scope } from "./preview-p3-scope.ts";
+import { hasReviewedMeasurement, isFirstSuccessor, type P3Scope } from "./preview-p3-scope.ts";
 import { previewNamespace, previewSlot, type PreviewSlot } from "./preview-slot.ts";
 import { ordinaryDiffStage, parsePreviewOrdinaryDiff, previewOrdinaryDiffError, previewOrdinaryDiffPath, previewOrdinaryReclaimAnnotation, verifyPreviewOrdinaryDiffContinuation, verifyPreviewOrdinaryDiffGate } from "./preview-ordinary-diff.ts";
 
@@ -464,7 +464,7 @@ export async function firstNetworkSource(sourceText: string, materialText: strin
 		const source = firstNetworkSnapshot(sourceText, "p3-input-source");
 		const material = firstNetworkSnapshot(materialText, "p3-deploy-material-source");
 		const { uid, resourceVersion } = source.metadata;
-		assert(scope.measurement && scope.submissionPr === 6185 && !source.immutable && !Object.hasOwn(source.data,firstNetworkKey));
+		assert(scope.measurement && isFirstSuccessor(scope) && !source.immutable && !Object.hasOwn(source.data,firstNetworkKey));
 		const { package: value, binding } = currentConfiguration(source);
 		const encoded = source.data[initialRegistryKey]!;
 		const origin = initialRegistryOrigin(value,uid,encoded,scope);

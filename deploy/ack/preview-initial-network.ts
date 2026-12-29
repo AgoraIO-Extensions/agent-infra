@@ -20,7 +20,7 @@ import {
 	firstNetworkSource, packageSha256, protectedPackagePath, parsePreviewConfigurationPackage, type PreviewConfigurationPackageV1,
 } from "./preview-configuration-package.ts";
 import { p3Application, p3Branch, p3Deadline, p3PackageStage } from "./preview-p3-sequence.ts";
-import { checkProbeBudget, firstProbeReservation, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
+import { checkProbeBudget, firstProbeReservation, isFirstSuccessor, probeGitEnvironment, reviewedP3Window, type P3Scope } from "./preview-p3-scope.ts";
 import { checkInitialPackage, initialEvidenceFile, initialInputsSha256, initialInvalid, readInitialPackage,
 	initialProbeSource, initialScope, initialWriteWindow, originalProbeEvidence } from "./preview-initial-evidence.ts";
 import { validatePreviewCapacity } from "./preview-material.ts";
@@ -430,7 +430,7 @@ function independentProbe(scope: P3Scope, invocation: ProbeInvocation, draft: st
 	const provider = readers;
 	const { executorSha, reviewId, measurement } = scope;
 	const { dir, command, node, step } = invocation;
-	assert(provider && measurement && scope.submissionPr === 6185 && scope.merge === executorSha &&
+	assert(provider && measurement && isFirstSuccessor(scope) &&
 		command !== "seal" && scope.action === (command === "render" ? "probe" :
 			command === "assemble" || command === "handoff" ? "seal" : command),initialInvalid);
 	const paths = firstPaths();

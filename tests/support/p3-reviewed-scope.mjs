@@ -177,6 +177,7 @@ export function postInstallOriginFixture(
 		now = Date.now(),
 		balance = 60,
 		initial = reviewedP3Fixture(),
+		beforeOrigin,
 		provider,
 		prepare,
 	} = {},
@@ -191,6 +192,7 @@ export function postInstallOriginFixture(
 		run("commit", "-qm", message);
 		return run("rev-parse", "HEAD");
 	};
+	beforeOrigin?.({ history, run, commit });
 	const other = join(root, "other");
 	fs.writeFileSync(other, "base\n");
 	const base = commit("base");
@@ -542,7 +544,23 @@ const reservedAt = 1798500626183;
 
 // No fixture value can be selected in a production process. Only the
 // fixed, reviewed constants differ in these isolated module instances.
-const validator = "1b".repeat(20);
+const validator = "aac49d20ff401fd992bb14bc7be84daacd5d1e82";
+const predecessor = "4bcb1a3f3dcb6e793c1b39158361a1f2e68d8702";
+const predecessorTree = "a129425210eeb5a651463b00a703f0144d4aca29";
+const priorReview = "f4e8a959a4eae6c08367334baacd6ab4a708590d";
+// Neither of these synthetic PR numbers is assigned to an Issue or a real run.
+export const fixturePr = 9071;
+export const otherPr = 9083;
+const successorFiles = [
+	"deploy/ack/preview-configuration-package.ts",
+	"deploy/ack/preview-initial-network.ts",
+	"deploy/ack/preview-p3-post-install.ts",
+	"deploy/ack/preview-p3-scope.ts",
+	"tests/dev-agents-p3-release.test.mjs",
+	"tests/preview-p3-scope.test.mjs",
+	"tests/support/p3-executor-history.mjs",
+	"tests/support/p3-reviewed-scope.mjs",
+];
 const validatorTree = "a734eda16d9489914a57a94720492e44ecd5c607";
 const pilot = "b212f7727e380cb641adfc0837f54c4ff7bd6fd3";
 const pilotTree = "a746d590c972865d8f23341b1f55ef3c5cfe7539";
@@ -738,6 +756,48 @@ const vBlobs = new Map([
 		"1b9c1f7a40bb683dc000157ae8be6de5187fc39e",
 	],
 ]);
+const historicalIssuer = generateKeyPairSync("ed25519");
+const publicPin = (key) =>
+	key.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+const historicalPins = {
+	spki: publicPin(historicalIssuer),
+	releaseSpki: publicPin(generateKeyPairSync("ed25519")),
+	networkSpki: publicPin(generateKeyPairSync("ed25519")),
+};
+const eBlobs = new Map([
+	[
+		"deploy/ack/preview-configuration-package.ts",
+		"3e4b89265da8dfb631dc4be5ef4db7fd0e678676",
+	],
+	[
+		"deploy/ack/preview-initial-network.ts",
+		"f5292c016da1ddebfb315ea147e18363e5ab27c5",
+	],
+	[
+		"deploy/ack/preview-p3-post-install.ts",
+		"5a73add3bab2404daaf45f61083e5be41b68b757",
+	],
+	[
+		"deploy/ack/preview-p3-scope.ts",
+		"eb264dbe6b629f9506967c5abddf551d55652e96",
+	],
+	[
+		"tests/dev-agents-p3-release.test.mjs",
+		"90855efa5febab1656028978a203ad469525a4b6",
+	],
+	[
+		"tests/preview-p3-scope.test.mjs",
+		"1fea7abe12e0db514c959f6727351dd6e29266d7",
+	],
+	[
+		"tests/support/p3-executor-history.mjs",
+		"444358c1739bc184fc0f9ac4de4261fdc2907463",
+	],
+	[
+		"tests/support/p3-reviewed-scope.mjs",
+		"5e00958e2350f702964b08463a47d2a8f8cab350",
+	],
+]);
 const publishingKey = generateKeyPairSync("ed25519");
 const installationKey = generateKeyPairSync("ed25519");
 const oldFiles = new Map([
@@ -756,14 +816,16 @@ export async function isolatedSubmission(
 	alter,
 	childPin,
 	childNetwork,
+	alterHistory,
 ) {
 	const url = new URL("../../deploy/ack/preview-p3-scope.ts", import.meta.url);
-	if (change || alter) url.search = "?case=" + randomUUID();
+	if (change || alter || alterHistory) url.search = "?case=" + randomUUID();
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 	const allocation = {
-		purpose: "6045-p3-first-submit-remaining-v1",
+		purpose: "6045-p3-first-submit-remaining-v2",
 		repository: repo,
-		pr: 6185,
+		issue: 6192,
+		predecessorSha: predecessor,
 		measurement: measuredMerge,
 		reservedAt,
 		evidence: 8167967873,
@@ -782,23 +844,60 @@ export async function isolatedSubmission(
 		stopNewAt: at(43, 55),
 		closeoutMs: 3600000,
 	};
+	const {
+		purpose: _purpose,
+		repository,
+		issue: _issue,
+		predecessorSha: _sha,
+		...common
+	} = structuredClone(allocation);
+	const previous = {
+		purpose: "6045-p3-first-submit-remaining-v1",
+		repository,
+		pr: 6185,
+		...common,
+		issuedAt: at(23, 40),
+		validFrom: at(23, 41),
+		stopNewAt: at(41, 10),
+		expiresAt: at(44, 10),
+	};
+	alterHistory?.(previous);
+	const old = JSON.stringify(previous);
+	const retired = {
+		base: validator,
+		...historicalPins,
+		body: old,
+		signature: sign(
+			null,
+			Buffer.from(old),
+			historicalIssuer.privateKey,
+		).toString("base64"),
+	};
 	change?.(allocation);
 	const body = JSON.stringify(allocation);
 	const pinned = {
-		base: validator,
+		base: predecessor,
 		networkSpki: childNetwork ?? networkTestPin(),
 		releaseSpki: childPin ?? receiptPublicPin(),
 		spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
 		body,
 		signature: sign(null, Buffer.from(body), privateKey).toString("base64"),
 	};
-	alter?.(pinned);
+	alter?.(pinned, retired);
 	let loaded = false;
 	const hooks = registerHooks({
 		load(id, ctx, next) {
 			const result = next(id, ctx);
 			if (id !== url.href) return result;
-			const src = Buffer.from(result.source).toString();
+			const src = Buffer.from(result.source)
+				.toString()
+				.replace(
+					/^const retiredAuthority = Object\.freeze\(\{.*\}\);$/m,
+					"const retiredAuthority = Object.freeze(" +
+						JSON.stringify(retired) +
+						");",
+				)
+				.replace('Date.parse("2026-12-29T16:07:07Z")', String(at(24, 10)));
 			const target = /^const ratified = Object\.freeze\(\{.*\}\);$/gm;
 			assert.equal(src.match(target)?.length, 1);
 			loaded = true;
@@ -998,7 +1097,7 @@ export function releaseReceipt(f, scope, change, format = JSON.stringify) {
 		repository: repo,
 		workflow,
 		ref: "refs/heads/main",
-		pr: 6185,
+		pr: scope.submissionPr,
 		measurement: measuredMerge,
 		reservedAt,
 		evidence: 8167967873,
@@ -1159,8 +1258,15 @@ function candidateEvidence(f, receipt, p) {
 				f.reviewedHead,
 			f.mergedAt - 3000,
 		),
-		issue_url: "https://api.github.com/repos/" + repo + "/issues/6185",
-		html_url: "https://github.com/" + repo + "/pull/6185#issuecomment-" + p,
+		issue_url:
+			"https://api.github.com/repos/" + repo + "/issues/" + receipt.record.pr,
+		html_url:
+			"https://github.com/" +
+			repo +
+			"/pull/" +
+			receipt.record.pr +
+			"#issuecomment-" +
+			p,
 		user: { id: 9312526, type: "User", login: "LichKing-2234" },
 	};
 	const job = (id, name, at, steps) => {
@@ -1207,7 +1313,8 @@ function candidateEvidence(f, receipt, p) {
 	};
 	const jobsPath =
 		"actions/runs/" + receipt.record.run + "/attempts/1/jobs?per_page=100";
-	const licensePath = "issues/6185/comments?per_page=100&page=";
+	const licensePath =
+		"issues/" + receipt.record.pr + "/comments?per_page=100&page=";
 	const preparing = structuredClone(jobs);
 	Object.assign(preparing.jobs[0], {
 		status: "in_progress",
@@ -1251,7 +1358,7 @@ export function networkReceipt(
 	const record = {
 		purpose: "6045-p3-first-submit-network-v2",
 		repository: repo,
-		pr: 6185,
+		pr: scope.submissionPr,
 		measurement: measuredMerge,
 		reservedAt,
 		evidence: 8167967873,
@@ -1319,6 +1426,7 @@ export function networkReceipt(
 		: releaseReceipt(f, scope, (r) => {
 				r.purpose = "6045-p3-first-submit-receipt-v2";
 				r.networkEvidenceId = locked.networkEvidenceId;
+				r.until = custom.receiptUntil ?? r.until;
 			});
 	const issue = baseline.row(
 		locked.networkEvidenceId,
@@ -1357,10 +1465,13 @@ export function firstSubmissionFixture(options = {}) {
 	const pull = original.get(
 		"commits/" + measuredMerge + "/pulls?per_page=2",
 	)[0];
-	// The PR can retain the historical comparison even after main advanced.
-	// Neither value selects the actual parent in the independent Git graph.
-	pull.base.sha = options.compareToParent ? base : measuredMerge;
-	pull.number = 6185;
+	const number = options.number ?? fixturePr;
+	pull.base.sha = predecessor;
+	pull.number = number;
+	pull.body = "# Pull Request\n\nCloses #6192\n";
+	pull.head.ref = "LichKing-2234/dev-6192-p3-first-successor";
+	pull.url = "https://api.github.com/repos/" + repo + "/pulls/" + number;
+	pull.html_url = "https://github.com/" + repo + "/pull/" + number;
 	pull.head.sha = reviewedHead;
 	pull.merge_commit_sha = executorSha;
 	pull.merged_at = iso(mergedAt);
@@ -1374,8 +1485,8 @@ export function firstSubmissionFixture(options = {}) {
 		completed_at: iso(mergedAt - 1000),
 		pull_requests: [
 			{
-				number: 6185,
-				url: api + "/pulls/6185",
+				number,
+				url: api + "/pulls/" + number,
 				head: { sha: reviewedHead, repo: { url: api } },
 				base: { ref: "main", sha: pull.base.sha, repo: { url: api } },
 			},
@@ -1400,32 +1511,29 @@ export function firstSubmissionFixture(options = {}) {
 		.digest("hex");
 	const tree = "8".repeat(40);
 	const addition = {
-		sha: executorSha,
+		sha: predecessor,
 		parents: [{ sha: base }],
-		commit: { tree: { sha: tree } },
+		commit: { tree: { sha: predecessorTree } },
 	};
 	responses.set(
 		"commits?sha=" + executorSha + "&path=" + firstFile + "&per_page=2",
-		[structuredClone(addition)],
+		[addition],
 	);
-	const files = [
-		{ filename: firstFile, status: "added", sha: blob },
-		...firstChanges.map((filename) => ({
-			filename,
-			status: "modified",
-			sha: currentFiles.includes(filename)
-				? "9".repeat(40)
-				: vBlobs.get(filename),
-		})),
-	];
-	responses.set("commits/" + executorSha, { ...addition, files });
-	responses.set("commits/" + reviewedHead, {
-		...structuredClone(addition),
-		sha: reviewedHead,
-		parents: [{ sha: base }, { sha: revised }],
-		// W is a merge. Its combined file list is not a parent-relative diff.
-		files: [],
-	});
+	const files = successorFiles.map((filename) => ({
+		filename,
+		status: "modified",
+		sha: createHash("sha1")
+			.update("synthetic change " + filename)
+			.digest("hex"),
+	}));
+	for (const sha of [executorSha, reviewedHead]) {
+		responses.set("commits/" + sha, {
+			sha,
+			parents: [{ sha: predecessor }],
+			commit: { tree: { sha: tree } },
+			files: structuredClone(files),
+		});
+	}
 	responses.set("contents/" + firstFile + "?ref=" + reviewedHead, {
 		type: "file",
 		path: firstFile,
@@ -1446,6 +1554,12 @@ export function firstSubmissionFixture(options = {}) {
 			bytes,
 			blob,
 			file: firstFile,
+			number,
+			predecessor,
+			predecessorTree,
+			priorReview,
+			successorFiles,
+			eBlobs,
 			changes: firstChanges,
 			validator,
 			validatorTree,
