@@ -75,7 +75,7 @@
 
 ## 绑定指定 Plan 和一次写入
 
-1. 发布 Agent 沿用原 release 或 Daily 派单、目标和修正要求。对旧历史按工程 Spec §10.4.4 验证完整边界、逐域效果及防迟到证据后，用现有 `verify` 命令取得第一次成功的独立 Verify。其开始晚于相关 attempt、可写工作的终态及可证的采用能力终止边界，其前后实际采用相同。Daily 保持当前冻结和排查去重，单凭队列空闲或 Verify 成功继续拒绝。
+1. 发布 Worker 沿用原 release 或 Daily 派单、目标和修正要求。对旧历史按工程 Spec §10.4.4 验证完整边界、逐域效果及防迟到证据后，用现有 `verify` 命令取得第一次成功的独立 Verify。其开始晚于相关 attempt、可写工作的终态及可证的采用能力终止边界，其前后实际采用相同。Daily 保持当前冻结和排查去重，单凭队列空闲或 Verify 成功继续拒绝。
 2. 用现有受保护 `deploy` 的只读 Plan 冻结确认材料。材料绑定凭证版本、固定旧历史及原件摘要、当前实际基线、第一次 Verify 的完整原件身份、本次原有授权来源、工作流 run/attempt、Plan job、执行器、App、镜像发布及镜像回执、私有 Helm 提交、阶段、预期 revision 和全部冻结输入摘要。唯一指定的 Plan 由该合法派单的实际原生 run/attempt、Plan job 和原件确立。队列若观察到替换或竞争的确认 Plan 则停止，不按运行编号或先抢到写入资格选择。现有 Candidate 检查继续按原顺序运行。
 3. Plan 原件固定后，在现有独立读工作流取得第二次成功的 `verify`。其实际开始晚于 Plan 原件完成，前后读回与第一次 Verify 及 Plan 的实际基线完全一致。通过同仓同工作流原生 run/attempt、命令 `verify` 的原生 `Plan` 作业及 `Plan` 步骤、`deploy-plan-receipt-<attempt>` 工件和摘要绑定。Candidate、Approve 与 Apply 均须跳过。只接受窗口内唯一可归属的结果，后续冲突、无法排序或重叠的 Verify 停止。用现有 `production-approval` 的 Approve 呈现指定 Plan 和确认理由。Apply 从 GitHub 读回同一 attempt 的实际 Plan、Candidate、受保护 Approve 及适用的原生审核记录，并核对 Plan 原件 ID、摘要、冻结输入和作业依赖。Approve 须审批已经固定的 Plan，第二次 Verify 须在 Apply 写前复读之前完成。两者均绑定同一冻结基线，任一项缺失、尝试无法归属或写前出现漂移则停止。[原审批与 Apply](../../.github/workflows/deploy-production.yml)
 4. 受保护 Apply 核准 Plan、候选和原批准。镜像与源输入复读后，在只读阶段核对队列、两次 Verify、当前实际采用及各域终态和防迟到边界。一次消费在所有部署副作用前完成，早于 `bindProductionMeasurement` 的 `reclaimStalePreflightPods`，也早于 Secret 同步、ledger、结果采用、历史对象、预热、Helm、迁移和发布。密钥无变化而跳过写回调、回收错误被捕获时仍执行相同门禁。原审批复核、网络、发布、回滚和兼容门禁在原时点再次执行。受保护证据沿原路径登记，拒绝或消费未明时只留本次诊断证据，日志保留清理不得在消费前发生。

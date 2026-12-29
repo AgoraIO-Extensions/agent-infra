@@ -56,9 +56,9 @@ Skill 要求发布时创建 GitHub Issue；要求读取 ticket 时运行
 
 ## Wayfinding operations
 
-- Map：使用 `wayfinder:map` 标签。子项中的[决策票](../../GLOSSARY.md)由 wayfinder 逐个解决，交付票由主会话按 [deliver](../../.agents/skills/deliver/SKILL.md) 推进。
-- Child：读 GitHub sub-issue 的全部分页；正文清单只展示。已确认零项与读取失败的处理见 deliver 第 1 步。
+- Map：使用 `wayfinder:map` 标签。子项中的[决策票](../../GLOSSARY.md)由 wayfinder 逐个解决，交付票由原负责聊天按[交付方式](../../AGENTS.md#交付方式)推进。
+- Child：读 GitHub sub-issue 的全部分页；正文清单只展示。全部分页读取成功后才能判断无子项。读取失败时保留原状态。
 - Blocking：依赖以 GitHub 原生关系的全部分页为准。
-- Frontier：未关闭、没有未关闭 blocker 的子项，另一会话仍在推进的除外；交付票按 [deliver 的 frontier 计算](../../.agents/skills/deliver/SKILL.md#2-计算-frontier)。
+- Frontier：未关闭、没有未关闭依赖、已获授权且没有他人跟进的子项。派工前由 Orca 核实在途工作和等待条件。
 - Claim：按[工作流 Spec §5.3](../architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)的 provenance 与交接评论认领，assignee 不表示认领。
 - Resolve：评论结论、关闭 child，并把 context pointer 加入 map。

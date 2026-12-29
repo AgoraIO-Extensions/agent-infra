@@ -2283,7 +2283,7 @@ Messages 的 `sent` 和 Responses 的 `started` 均早于最终复核与 `fetch`
 按[平台 PRD §13.3](../prd/PRD-agent-platform-M1.md#133-真实结果与可靠性)保留未知，不用执行记录代签模型受理与账单。
 
 **实现边界（`19779f8a`）。** `64d2e246` 的[四次模拟取消被拒](https://github.com/AgoraIO-Extensions/agent-infra/issues/5810#issuecomment-8052706728)
-及 pending 前固定拒绝仅作历史诊断。[原发布守卫](../../scripts/dev-agents/p3-release.mjs)已有按原号取消和对账入口，
+及 pending 前固定拒绝仅作历史诊断。[原发布守卫](../../deploy/ack/p3-release.mjs)已有按原号取消和对账入口，
 [首装窗口](../../deploy/ack/preview-initial-evidence.ts)支持另审剩余动作。[写入器](../../deploy/ack/preview-helm-write.ts)
 在同一 Apply 窗口核 pending、测量和 final，逐步核剩余时间和[同作业读取预算](../../deploy/ack/preview-p3-scope.ts)。
 这些能力不恢复旧许可，也不证明可在现场取消或首装已经通过。原组未核实权限及收尾能力前不提交。

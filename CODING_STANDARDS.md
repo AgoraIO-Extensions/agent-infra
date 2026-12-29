@@ -1,6 +1,6 @@
 # Coding Standards
 
-评审 Agent 在评审时逐条执行本文件；能机械检查的规则由 hook 或 CI 执行，不在这里重复。
+开发 Worker 提交前按本文件自查。可自动验证的规则由 Hook 和 CI 检查。
 产品与架构约束以 [AGENTS.md](AGENTS.md) 列出的 PRD、工程 Spec 和 HLD 为准。
 
 ## Spec
@@ -19,21 +19,9 @@
 ## 阻断意见
 
 - 阻断意见必须说清：违反了哪条 AC、哪条现行规定或哪个权限边界，以及不改会怎样失败。达不到的写成建议，不阻断合入。
-- 从第 2 轮复审起，只有真正的阻断项才能让 PR 退回实现。
+- 将实际阻断项交回原开发 Worker。同类问题反复出现时按[工作流 §2.1](docs/architecture/SPEC-ai-native-development-workflow.md#21-五项交付规则)集中处理。
 
-## 评审顺序
+## 讨论与合入
 
-先按[工作流 Spec §7.3](docs/architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review)
-等当前完整 head 的 PR-Agent 评审并逐条处理讨论，再按本文件独立评审同一 head。值得改的列为阻断或建议退回实现，其他回复理由后标为已解决。
-
-- 只处理 PR-Agent 发出的讨论；其他作者的讨论留给人处理。
-- 评审结论写成正文评审或普通评论，不发行内讨论。
-- 独立评审的结论评论末尾附上以下区块，`Verdict` 填 `BLOCK` 或 `PASS`，`Head` 填本次评审的完整 40 位提交 SHA。
-  不要编辑结论评论，改结论时另发一条新评论。
-
-  ```text
-  <!-- agent-review:start -->
-  Verdict: BLOCK
-  Head: <完整 40 位 head SHA>
-  <!-- agent-review:end -->
-  ```
+原负责主会话按[工作流 §7.3](docs/architecture/SPEC-ai-native-development-workflow.md#73-automated-pr-review)
+核对当前完整 head 的自动评审和讨论，按[§9](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)合入。

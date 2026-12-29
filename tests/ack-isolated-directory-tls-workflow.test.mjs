@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
 import { validateWorkflowDocuments } from "../.github/scripts/verify-workflow-policy.mjs";
-import { evaluate } from "../scripts/dev-agents/guard.mjs";
+import { evaluate } from "../scripts/checks/guard.mjs";
 
 const name = "renew-ack-4405-directory-tls.yml";
 const directory = new URL("../.github/workflows/", import.meta.url);
@@ -314,6 +314,10 @@ test("repository hook reserves Directory TLS dispatch for the releaser", async (
 			agent_type: agent,
 		});
 		assert.match(await evaluate(bash("implementer")), /releaser/);
-		assert.equal(await evaluate(bash("releaser")), null);
+		assert.match(await evaluate(bash("releaser")), /releaser/);
+		assert.equal(
+			await evaluate(bash(undefined), { deploymentRole: () => "releaser" }),
+			null,
+		);
 	}
 });

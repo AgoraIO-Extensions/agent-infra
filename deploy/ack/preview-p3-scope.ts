@@ -511,7 +511,7 @@ export function readPublisherP3Scope(reader: PublisherReads, executorSha: string
 // includes a route, credential, caller-selected root or alternative identity.
 function publisherScope(executorSha: string, action: P3Action, end: number) {
 	const root = join(import.meta.dirname, "../..");
-	const script = join(root, "scripts/dev-agents/p3-release.mjs");
+	const script = join(root, "deploy/ack/p3-release.mjs");
 	const run = (mode: "probe-review" | "probe-current", stop: number) => {
 		const timeout = Math.floor(stop - performance.now());
 		assert(commit(executorSha) && timeout > 0 && process.cwd() === root &&

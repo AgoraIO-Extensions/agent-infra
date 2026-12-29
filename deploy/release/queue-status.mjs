@@ -458,19 +458,7 @@ function previewDestroy(runs) {
 // so it is not counted), which version is deployed, whether images
 // are mirrored, and which merged PRs are still undeployed. Each finding names
 // who acts next.
-export function targetStatus(target, options) {
-	return inspectTarget(target, options);
-}
-
-// Patrol uses the same queue and write-order decisions. It asks for source
-// and settlement evidence only when a wait consumes them.
-export function patrolTargetStatus(target, { api, request, now }) {
-	const logs = id => request(() => ghText(`actions/jobs/${id}/logs`));
-	const receipts = { read: (...args) => request(() => defaultReader().read(...args)) };
-	return inspectTarget(target, { api, logs, receipts, now }, true);
-}
-
-function inspectTarget(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}, patrol = false) {
+export function targetStatus(target, { api = github, logs = (id) => ghText(`actions/jobs/${id}/logs`), receipts, now = new Date() } = {}) {
 	assert(target === "production" || /^p[1-5]$/.test(target), "Expected production or p1-p5");
 	const workflowRuns = mainRuns(target === "production" ? "deploy-production.yml" : "deploy-preview.yml", api);
 	const maintenance = target === "production" ? mainRuns("maintain-agent-volumes.yml", api) : [];
@@ -518,16 +506,14 @@ function inspectTarget(target, { api = github, logs = (id) => ghText(`actions/jo
 			failure.startedAt = lastEffective.run_started_at;
 			failure.endedAt = lastEffective.updated_at;
 		}
-		const register = `state.mjs blocker open deploy-${target} --agent releaser`;
-		const issueRegistration = `带 Issue 的派单用 \`${register} --issue <派单 Issue>\` 登记。`;
-		const registration = target === "production"
-			? `${issueRegistration} 无 Issue 的 Daily 派单按 release 第 2 步用 \`${register}\` 登记。生产登记核对 attempt ${failure.run}/${failure.attempt} 的实际时段及现有登记。生产发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单。`
-			: issueRegistration;
+		const diagnosis = target === "production"
+			? `用 \`node deploy/release/production-correction.ts show\` 核对 ${failure.run}/${failure.attempt} 的实际时段和纠正来源。遵守生产冻结，发版仍须有 Daily 生产发版派单或写明原因的紧急修复派单。`
+			: `核对原派单的槽位 ${target} 与来源。`;
 		add(
 			"chain-failed",
 			`${lastEffective === last ? "最近一次写入" : "待排查的写入"} ${lastEffective.id}${lastEffective.run_attempt > 1 ? `（第 ${lastEffective.run_attempt} 次运行）` : ""} 失败在「${failure.job ?? "未知 job"} / ${failure.step ?? "未知步骤"}」${failure.codes.length ? `，错误码 ${failure.codes.join("、")}` : ""}${failure.stepCodes ? `，步骤错误码 ${failure.stepCodes.join("、") || "none"}` : ""}。`,
 			"releaser",
-			`${registration} 按 release 第 3 步和错误码排查。不要反复重跑。`,
+			`${diagnosis} 按 release 第 3 步和错误码排查，在原 Orca Item 和聊天交回结论。不要反复重跑。`,
 		);
 	} else if (last && last.conclusion === "cancelled" && active.length === 0) {
 		add("cancelled", `最近一次写入 ${last.id} 被取消，当前没有排队的写入。`, "releaser", "先核对原命令、取消原因和当前队列。按原请求及授权范围处理。队列有排队或运行中的写入时等待。");
@@ -539,12 +525,12 @@ function inspectTarget(target, { api = github, logs = (id) => ghText(`actions/jo
 	if (versionReadback) {
 		add("status-readback", versionReadback.unknown, "releaser", "使用 Deploy production 的 status 回读 Helm 当前版本和源提交。");
 	}
-	const undeployed = patrol || versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
+	const undeployed = versionReadback || destroy ? [] : mergedSince(lastVersionWrite?.created_at, api);
 	if (undeployed.length > 0 && active.length === 0) {
-		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "等 Daily 验收会话发版；紧急修复由主会话写明原因后派发布 Agent。" : "按 release 第 4 步选择预览源提交。普通预览取 main 上最近一个 CI 成功的提交。部署后用实际 Release Receipt 核对源提交是否包含各 PR 的合入提交。");
+		add("undeployed", `上次成功部署后合入了 ${undeployed.length} 个 PR：${undeployed.slice(0, 10).map((n) => `#${n}`).join("、")}${undeployed.length > 10 ? " 等" : ""}。`, "releaser", target === "production" ? "冻结期间暂停 Daily 生产发版。由上线负责人按已有授权派发布 Worker，紧急修复须写明原因。" : "按 release 第 4 步选择预览源提交。普通预览取 main 上最近一个 CI 成功的提交。部署后用实际 Release Receipt 核对源提交是否包含各 PR 的合入提交。");
 	}
 	const status = active.some((item) => item.state !== "queued") ? "running" : active.length ? "queued" : failure ? "chain-failed" : "idle";
-	const readDeployed = () => versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
+	const deployed = versionReadback ?? destroy ?? deployedSource(target, lastVersionWrite, { reader: () => receipts ?? defaultReader(), api, logs });
 	const readSettlement = () => {
 		let settledWrite = null;
 		let failedDeploys = [];
@@ -583,16 +569,6 @@ function inspectTarget(target, { api = github, logs = (id) => ghText(`actions/jo
 	};
 
 	const lastWrite = last ? { run: last.id, conclusion: last.conclusion } : null;
-	if (patrol) {
-		let deployed;
-		return {
-			active, lastWrite, failure, images, findings,
-			get deployed() { return deployed ??= readDeployed(); },
-			get settledWrite() { return readSettlement().settledWrite; },
-		};
-	}
-
-	const deployed = readDeployed();
 	const { settledWrite, failedDeploys } = readSettlement();
 
 	const verifyRuns = target === "production"

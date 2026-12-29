@@ -10,12 +10,6 @@ import {
 	readProductionRelease,
 } from "../deploy/release/production-release.ts";
 import {
-	listBlockers,
-	openBlocker,
-	updateBlocker,
-} from "../scripts/dev-agents/state.mjs";
-
-import {
 	createReleaseHistory,
 	productionReleaseFixture,
 	productionVerifyAttemptJobs,
@@ -753,26 +747,20 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 		return { ...fixture, verify, failure, jobs, missingPage: () => total++ };
 	}
 
-	function blockerFixture(t) {
-		const dir = mkdtempSync(join(tmpdir(), "production-plan-recovery-"));
-		t.after(() => rmSync(dir, { recursive: true, force: true }));
-		openBlocker("deploy-production", {
-			dir,
-			agent: "releaser",
-			now: new Date(timestamp(11)),
+	function correctionFixture() {
+		const record = {
+			key: "deploy-production",
+			investigator: "releaser",
+			status: "investigating",
 			failureAttempt: "103/1",
 			failureWindow: `${timestamp(9)}/${timestamp(10)}`,
-		});
+		};
 		return {
-			dir,
-			read: () => listBlockers({ dir }),
+			read: () => [record],
 			locate(conclusion) {
-				updateBlocker("deploy-production", {
-					dir,
+				Object.assign(record, {
 					status: "located",
-					now: new Date(timestamp(12)),
-					failureAttempt: "103/1",
-					expectRegistration: listBlockers({ dir })[0].registration,
+					updatedAt: timestamp(12),
 					conclusion,
 				});
 			},
@@ -781,40 +769,34 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 
 	await t.test(
 		"a corrected first Plan resumes only with current adoption and exact complete jobs",
-		async (t) => {
+		async () => {
 			const fixture = historyWithFailure(originalReceipt);
-			const blocker = blockerFixture(t);
+			const correction = correctionFixture();
 			const read = (extra = {}) =>
 				readProductionRelease(source, "104", fixture.mirrorRun, {
 					...fixture.options,
-					blockers: blocker.read,
+					blockers: correction.read,
 					...extra,
 				});
 			assert.equal((await read()).action, "investigate");
 			assert.equal((await read({ emergency: true })).action, "investigate");
-			blocker.locate(`已修正生产 Plan 103/2 ${source}。合成候选已修正`);
+			correction.locate(`已修正生产 Plan 103/2 ${source}。合成候选已修正`);
 			assert.equal((await read()).action, "investigate");
-			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
-			assert.throws(
-				() =>
-					openBlocker("deploy-production", {
-						dir: blocker.dir,
-						agent: "releaser",
-						failureAttempt: "100/1",
-						failureWindow: `${timestamp(1)}/${timestamp(2)}`,
-						expectRegistration: blocker.read()[0].registration,
-					}),
-				/STATE_FAILURE_ORDER_UNPROVEN/,
-			);
-			assert.throws(
-				() =>
-					updateBlocker("deploy-production", {
-						dir: blocker.dir,
-						status: "resolved",
-						conclusion: "101 成功",
-					}),
-				/STATE_BLOCKER_REGISTRATION_CHANGED/,
-			);
+			correction.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			for (const difference of [
+				{ key: "deploy-p3" },
+				{ investigator: "implementer" },
+				{ status: "resolved" },
+				{ updatedAt: timestamp(10) },
+				{ updatedAt: "2026-12-32T00:00:00Z" },
+				{ failureWindow: `${timestamp(8)}/${timestamp(10)}` },
+				{ failureAttempt: "102/1" },
+				{ conclusion: `已修正生产 Apply 103/1 ${source}。阶段不符` },
+				{ conclusion: `已修正生产 Plan 103/1 ${source}。` },
+			]) {
+				const blockers = () => [{ ...correction.read()[0], ...difference }];
+				assert.equal((await read({ blockers })).action, "investigate");
+			}
 			assert.equal((await read()).phase, "compatibility");
 			fixture.verify.run_started_at = timestamp(10);
 			assert.equal((await read()).action, "wait");
@@ -832,14 +814,14 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 
 	await t.test(
 		"a corrected activation Plan keeps the adopted App across Daily wakes",
-		async (t) => {
+		async () => {
 			const fixture = historyWithFailure(compatibleReceipt);
-			const blocker = blockerFixture(t);
-			blocker.locate(`已修正生产 Plan 103/1 ${source}。同一 App 输入已修正`);
+			const correction = correctionFixture();
+			correction.locate(`已修正生产 Plan 103/1 ${source}。同一 App 输入已修正`);
 			const read = (candidateSha) =>
 				readProductionRelease(candidateSha, "104", fixture.mirrorRun, {
 					...fixture.options,
-					blockers: blocker.read,
+					blockers: correction.read,
 				});
 			assert.equal((await read(source)).phase, "enabled");
 			assert.deepEqual(await read(tomorrow), {
@@ -848,12 +830,15 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				version: release.version,
 				revision: 113,
 			});
+			correction.locate(`已修正生产 Plan 103/1 ${tomorrow}。另一 App`);
+			assert.equal((await read(source)).action, "investigate");
+			assert.equal((await read(tomorrow)).action, "investigate");
 		},
 	);
 
 	await t.test(
 		"a new Daily candidate needs its own input recheck before the first write",
-		async (t) => {
+		async () => {
 			const fixture = historyWithFailure(
 				originalReceipt,
 				{},
@@ -863,13 +848,13 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 					source: { sha: tomorrow, releaseRun: 3003, attempt: 1 },
 				},
 			);
-			const blocker = blockerFixture(t);
+			const correction = correctionFixture();
 			const read = (sourceSha, mirrorRun) =>
 				readProductionRelease(sourceSha, "104", mirrorRun, {
 					...fixture.options,
-					blockers: blocker.read,
+					blockers: correction.read,
 				});
-			blocker.locate(`已修正生产 Plan 103/1 ${source}。首日输入已修正`);
+			correction.locate(`已修正生产 Plan 103/1 ${source}。首日输入已修正`);
 			assert.equal((await read(source)).action, "publication");
 			const recheck = {
 				action: "recheck-input",
@@ -892,7 +877,7 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 			fixture.verify.run_started_at = timestamp(10);
 			assert.equal((await read(tomorrow)).action, "wait");
 			fixture.verify.run_started_at = timestamp(13);
-			blocker.locate(`已修正生产 Plan 103/1 ${tomorrow}。新派单输入已复核`);
+			correction.locate(`已修正生产 Plan 103/1 ${tomorrow}。新派单输入已复核`);
 			assert.equal((await read(tomorrow)).action, "publication");
 			const deploy = await read(tomorrow, fixture.mirrorRun);
 			assert.equal(deploy.sourceSha, tomorrow);
@@ -902,7 +887,7 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 
 	await t.test(
 		"mixed failures need exact attempts, continuous adoption and settled write effects",
-		async (t) => {
+		async () => {
 			const observed = {
 				revision: originalReceipt.sdkSessionWrite.revision,
 				sourceSha: original,
@@ -1034,12 +1019,12 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 				}
 				return result;
 			};
-			const blocker = blockerFixture(t);
-			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			const correction = correctionFixture();
+			correction.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
 			const read = () =>
 				readProductionRelease(source, "104", fixture.mirrorRun, {
 					...fixture.options,
-					blockers: blocker.read,
+					blockers: correction.read,
 				});
 			assert.deepEqual(await read(), { action: "investigate", run: 103 });
 			receipt.failedApply = {
@@ -1156,7 +1141,7 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 
 	await t.test(
 		"a replacement with no Apply leaves the same failure to reconcile",
-		async (t) => {
+		async () => {
 			const fixture = historyWithFailure(originalReceipt);
 			const cancelled = fixture.record(
 				{
@@ -1190,14 +1175,14 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 					];
 				return readFixture(path, args);
 			};
-			const blocker = blockerFixture(t);
+			const correction = correctionFixture();
 			const read = () =>
 				readProductionRelease(source, "104", fixture.mirrorRun, {
 					...fixture.options,
-					blockers: blocker.read,
+					blockers: correction.read,
 				});
 			assert.deepEqual(await read(), { action: "investigate", run: 103 });
-			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			correction.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
 			assert.equal((await read()).phase, "compatibility");
 			conclusion = "success";
 			assert.equal((await read()).command, undefined);
@@ -1206,14 +1191,14 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 
 	await t.test(
 		"the correction and latest attempt are checked again after mirror readback",
-		async (t) => {
+		async () => {
 			const fixture = historyWithFailure(originalReceipt);
-			const blocker = blockerFixture(t);
-			blocker.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
+			const correction = correctionFixture();
+			correction.locate(`已修正生产 Plan 103/1 ${source}。合成候选已修正`);
 			const read = () =>
 				readProductionRelease(source, "104", fixture.mirrorRun, {
 					...fixture.options,
-					blockers: blocker.read,
+					blockers: correction.read,
 				});
 			const readArtifact = fixture.options.artifacts.read;
 			fixture.options.artifacts.read = (id, name, file) => {
@@ -1226,10 +1211,24 @@ test("production release reconciles a confirmed failed Plan and chronological ad
 			fixture.options.artifacts.read = (id, name, file) => {
 				const artifact = readArtifact(id, name, file);
 				if (name === "mirror-receipt-1")
-					blocker.locate(`已修正生产 Plan 103/1 ${original}。另一个候选`);
+					correction.locate(`已修正生产 Plan 103/1 ${original}。另一个候选`);
 				return artifact;
 			};
 			assert.deepEqual(await read(), { action: "investigate", run: 103 });
+			// A new matching registration cannot hide changed attempt timing
+			// behind an unchanged Verify cutoff.
+			correction.locate(`已修正生产 Plan 103/1 ${source}。已复核输入`);
+			fixture.options.artifacts.read = (id, name, file) => {
+				if (name === "mirror-receipt-1") {
+					fixture.failure.run_started_at = timestamp(8);
+					correction.read()[0].failureWindow = `${timestamp(8)}/${timestamp(10)}`;
+				}
+				return readArtifact(id, name, file);
+			};
+			assert.deepEqual(await read(), {
+				action: "wait",
+				reason: "production-baseline-moved",
+			});
 		},
 	);
 

@@ -83,11 +83,10 @@ Pod/PVC 调谐、多人运行上下文隔离和真实环境验收仍由对应交
 
 ### 日常使用
 
-1. 从最新 main 读取[交付方式](AGENTS.md#交付方式)和[开发 Harness](docs/agents/development-harness.md)。
-   旧巡检和 Daily 验收定时任务按[工作流 §6](docs/architecture/SPEC-ai-native-development-workflow.md#6-本地实现与验证)保持停用。
-2. 手动推进时在 main checkout 所在项目新开对话，交代 `/deliver #N` 或「处理 #N」。
-   按 [deliver](.agents/skills/deliver/SKILL.md) 核对授权与认领，开发会话从最新 main 创建独立 worktree。
-3. 通过 GitHub 的 Issue、PR、评审和运行结果查看进展。开工和接续前先核对在途任务与分工。
-4. 卡住时直接问原因：PR 合不进去看 `node scripts/dev-agents/pr-blockers.mjs <PR>`，部署没有推进看
-   `node deploy/release/queue-status.mjs --target <production|p1>`。
-5. 规则更新前开的旧会话，收尾手上的 Issue 后不再接新任务。
+1. 从最新 main 读取[交付方式](AGENTS.md#交付方式)。在 Orca 原负责聊天说明 Issue 或 PR 编号，先核对
+   [当前认领](docs/architecture/SPEC-ai-native-development-workflow.md#53-issue-认领与交接)、在途 PR 和已有 Worker。
+2. 同一工作续原 Worker，新分工由原聊天派子 Worker。开发按[开发 Harness](docs/agents/development-harness.md)
+   创建独立工作区并执行验证计划。
+3. 在 GitHub 查看变更、讨论和检查。用 `gh pr checks <PR> --required` 查看必需检查，
+   结合[合入规则](docs/architecture/SPEC-ai-native-development-workflow.md#9-合并)判断是否可以合入。
+   部署状态用 `node deploy/release/queue-status.mjs --target <production|p1>` 核对。

@@ -281,8 +281,13 @@ export function historyFixture(
 		)
 			return output;
 		let text = translated(output.toString(), true);
-		if (args.includes("--show-toplevel"))
-			text = text.replace(path + "\n", root + "\n");
+		// Git reports the physical checkout when TMPDIR is a symlink.
+		// Translate only this fixture's exact root, never an unrelated path.
+		if (args.includes("--show-toplevel")) {
+			const physical = fs.realpathSync(path);
+			if (text.startsWith(physical + "\n"))
+				text = root + text.slice(physical.length);
+		}
 		return Buffer.isBuffer(output) ? Buffer.from(text) : text;
 	}
 	return {

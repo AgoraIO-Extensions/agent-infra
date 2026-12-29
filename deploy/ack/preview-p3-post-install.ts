@@ -5,7 +5,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { readP3InstalledApply } from "../../scripts/dev-agents/p3-release.mjs";
+import { readP3InstalledApply } from "./p3-release.mjs";
 import { preflightCapacityInputSha256, unpack } from "./preflight-results.ts";
 import { initialRegistryOrigin, type PreviewConfigurationBindingV1, type PreviewConfigurationPackageV1 as Package } from "./preview-configuration-package.ts";
 import { matchesInstalledP3MaterialBinding, matchesP3MaterialReadback } from "./preview-deploy-materials.ts";

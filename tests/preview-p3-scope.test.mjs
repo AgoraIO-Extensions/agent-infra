@@ -860,8 +860,7 @@ function protectedTree(t, f, local, lost, checkout) {
 	t.mock.method(child, "execFileSync", (bin, args, options) => {
 		if (
 			bin === process.execPath &&
-			args[0] ===
-				join(import.meta.dirname, "../scripts/dev-agents/p3-release.mjs")
+			args[0] === join(import.meta.dirname, "../deploy/ack/p3-release.mjs")
 		) {
 			const [, mode, action, sha] = args;
 			assert.equal(sha, f.executorSha);

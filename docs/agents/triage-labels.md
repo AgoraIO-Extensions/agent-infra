@@ -10,7 +10,7 @@
 
 Skill 提及 canonical role 时，使用对应 GitHub label。
 
-`acceptance:pending` 标记已关闭、仍有现场 AC 待 Daily 验收会话验证的 Issue，不是 triage 状态。合入或关闭时添加，
+`acceptance:pending` 标记已关闭、仍有现场 AC 待 上线负责人派出的验收 Worker验证的 Issue，不是 triage 状态。合入或关闭时添加，
 现场 AC 均已通过或转出新 Issue 后移除；Issue 关闭 7 天后仍未移除的，由 `acceptance-expiry.yml` 移除。规则以[工作流 Spec §10.2](../architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归) 为准。
 
 `ci:skip` 是 PR 的 CI 豁免标签，不是 triage 状态。需要豁免时添加，恢复检查时移除；适用范围与

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { main as probe } from "../../deploy/ack/networkpolicy-probe.mjs";
 
@@ -94,6 +100,8 @@ export async function checkInitialDeletes({
 	const count = state.deletes.length;
 	const branch = (mode) => {
 		const copy = join(root, step + "-" + mode);
+		// Recursive copies can otherwise create a 0755 root on macOS.
+		mkdirSync(copy, { mode: 0o700 });
 		cpSync(dir, copy, { recursive: true });
 		return copy;
 	};

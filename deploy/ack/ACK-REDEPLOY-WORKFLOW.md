@@ -1322,7 +1322,7 @@ Driver duration 与 PostgreSQL、Worker、浏览器时钟分别记录；缺少�
 
 ### 原 SIG Core 隔离安装维护
 
-发布 Agent 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。各命令共用
+发布 Worker 从受保护的 `main` 手动运行 `Maintain isolated ACK Codex trial`。各命令共用
 `maintain-ack-4405` 队列，固定 ACK namespace `ack-community-m1-4405` 和 Helm release
 `ack4519-d215`。本入口绑定原 namespace UID、`kube-system` UID 和 namespace 的
 `agent-infra.agora.io/bootstrap-id`，可用 `status` 读取脱敏回执。
@@ -1343,7 +1343,7 @@ Helm 值中的 `runtimeHostDigest`、现场 `liveRuntimeHostDigest` 和 `liveDif
 `successorRevision` 和 `successorState` 只反映紧邻记录，取值为 `present`、`not-found` 或
 `unavailable`。绑定指纹不匹配或未确认历史保留时，后继状态为 `unavailable`。
 `latestRevision` 为 `null`、`latestReleaseStatus` 为 `unknown`。如果绑定记录为 failed 或
-pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历史通过原发布工具核对。下一次正式部署或回退前，发布 Agent 须读取原受保护供给，把该 overlay 带入
+pending，`status` 回读该记录与 Worker，写操作停止。全局 Helm 历史通过原发布工具核对。下一次正式部署或回退前，发布 Worker 须读取原受保护供给，把该 overlay 带入
 仍使用这一 App 与 RuntimeHost 组合的正式 Helm 输入。切换到其他组合时，
 须明确核对其官方镜像、配置断言与渲染值。正式操作完成后回读 revision、Worker digest 与原引用。
 
@@ -1413,7 +1413,7 @@ Worker Deployment 的 `patch`。Worker rollout 要求具名 Deployment 的 `get/
 
 #### 固定恢复候选的发布顺序
 
-1. 开资格窗口前，发布 Agent 复核原安装、已停止的 C1、原 PVC、r30 指纹和 r31 缺失情况。
+1. 开资格窗口前，发布 Worker 复核原安装、已停止的 C1、原 PVC、r30 指纹和 r31 缺失情况。
    首次资格由私有供给维护者预置下述具名回执 Secret。确认槽没有既有登记后，生成一次 UUIDv4
    `owner`。五类临时对象共用 `ack-preflight-codex-` 加 owner 前 8 位十六进制的物理名称，
    与冻结 RuntimeHost 从 Pod 名派生的 Agent ID 一致。归属标签和 scope 摘要使用完整 UUID。

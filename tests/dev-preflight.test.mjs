@@ -18,7 +18,7 @@ import {
 } from "../scripts/validation-impact.mjs";
 
 const sourceSha = "a".repeat(40);
-const supervisor = "supervise";
+const check = "worktrees";
 
 // Deployment images are built by CI heavy validation on the PR head, not by a
 // local `pnpm docker:build` (#5411).
@@ -48,7 +48,7 @@ test("validation plan keeps documentation changes narrow", () => {
 
 test("skills and root guides each require the two Markdown checks", () => {
 	for (const file of [
-		".agents/skills/deliver/references/steps.md",
+		".agents/skills/release/references/steps.md",
 		"CODING_STANDARDS.md",
 		"CONTEXT.md",
 		"GLOSSARY.md",
@@ -61,12 +61,12 @@ test("skills and root guides each require the two Markdown checks", () => {
 	}
 });
 
-test("supervise and its test select only the real referring suite in this checkout", () => {
-	const suite = `tests/dev-agents-${supervisor}.test.mjs`;
+test("a read-only check and its test select only the real referring suite in this checkout", () => {
+	const suite = `tests/${check}.test.mjs`;
 	for (const files of [
-		[`scripts/dev-agents/${supervisor}.mjs`, suite],
+		[`scripts/checks/${check}.mjs`, suite],
 		[suite],
-		[`scripts/dev-agents/${supervisor}.mjs`],
+		[`scripts/checks/${check}.mjs`],
 	]) {
 		const plan = validationPlan(files, sourceSha);
 		assert.deepEqual(plan.impact.tests, [suite]);
@@ -81,14 +81,14 @@ test("supervise and its test select only the real referring suite in this checko
 test("indeterminate and shared inputs require a complete plan", () => {
 	for (const files of [
 		[],
-		["scripts/dev-agents/state.mjs"],
+		["scripts/checks/authority.mjs"],
 		["scripts/not-registered.mjs"],
 		["apps/web/index.ts", "pnpm-workspace.yaml"],
 		["packages/agent-runtime/src/index.ts"],
 		[
-			"scripts/dev-agents/patrol.mjs",
-			"tests/dev-agents-patrol.test.mjs",
-			"tests/dev-agents-patrol-harness.mjs",
+			"scripts/checks/guard.mjs",
+			"tests/guard.test.mjs",
+			"tests/hook.test.mjs",
 			"tests/dev-preflight.test.mjs",
 			"tests/connection-production-inputs.test.mjs",
 			"tests/poc-pr-material-preflight.test.mjs",
@@ -130,8 +130,8 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 	// Classified by what they load in this checkout, whatever their names.
 	const scripts = validationPlan(
 		[
-			`scripts/dev-agents/${supervisor}-ci.mjs`,
-			"tests/dev-agents-patrol.test.mjs",
+			`scripts/checks/${check}.mjs`,
+			`tests/${check}.test.mjs`,
 			"tests/dev-preflight.test.mjs",
 			"tests/connection-production-inputs.test.mjs",
 			"tests/poc-pr-material-preflight.test.mjs",
@@ -158,11 +158,10 @@ test("validation plan treats tests of repository scripts as scripts", () => {
 	// A test of an application, a package or a deployment keeps the rest:
 	// lifecycle loads only Node built-ins and runs deploy/local/platform.sh.
 	for (const file of [
-		// patrol also feeds tests/deploy-target-status.test.mjs, which loads deploy/.
-		"scripts/dev-agents/patrol.mjs",
-		// One harness consumer runs imports in a child Node process with a
-		// different resolution base. It cannot be proven isolated.
-		"tests/dev-agents-patrol-harness.mjs",
+		// These checks reach deployment code, including via a helper.
+		"scripts/checks/guard.mjs",
+		"tests/guard.test.mjs",
+		"tests/hook.test.mjs",
 		"tests/local-platform-lifecycle.test.mjs",
 		"apps/platform-api/src/app.test.ts",
 		"packages/example/src/index.ts",
@@ -193,15 +192,15 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 	const scriptTest = scriptTestClassifier(graph);
 	const plan = (file) => validationPlan([file], sourceSha, { graph });
 	for (const file of [
-		"tests/dev-agents-app.test.mjs",
-		"tests/dev-agents-package.test.mjs",
-		"tests/dev-agents-deploy.test.mjs",
-		"tests/dev-agents-dynamic.test.mjs",
-		"tests/dev-agents-builtins.test.mjs",
+		"tests/checks-app.test.mjs",
+		"tests/checks-package.test.mjs",
+		"tests/checks-deploy.test.mjs",
+		"tests/checks-dynamic.test.mjs",
+		"tests/checks-builtins.test.mjs",
 		// An application test loads it.
-		"tests/dev-agents-shared.mjs",
+		"tests/checks-shared.mjs",
 		// Gone from the checkout: what it loaded is unknown.
-		"tests/dev-agents-removed.test.mjs",
+		"tests/checks-removed.test.mjs",
 	]) {
 		assert.equal(scriptTest(file), false, file);
 		assert.ok(plan(file).required.includes("pnpm build"), file);
@@ -210,8 +209,8 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 	// Through a helper, a third-party package and a built-in-only support
 	// module, it still reaches only the scripts.
 	for (const file of [
-		"tests/dev-agents-via-helper.test.mjs",
-		"tests/dev-agents-helper.mjs",
+		"tests/checks-via-helper.test.mjs",
+		"tests/checks-helper.mjs",
 	]) {
 		assert.equal(scriptTest(file), true, file);
 		assert.ok(!plan(file).required.includes("pnpm build"), file);
@@ -229,7 +228,7 @@ test("a test that loads anything besides scripts is not a test of the scripts", 
 test("validation plan keeps Markdown checks for mixed changes", () => {
 	const plan = validationPlan(
 		[
-			".agents/skills/deliver/SKILL.md",
+			".agents/skills/release/SKILL.md",
 			"packages/example/src/index.ts",
 			"scripts/dev-preflight.mjs",
 			".github/workflows/ci.yml",

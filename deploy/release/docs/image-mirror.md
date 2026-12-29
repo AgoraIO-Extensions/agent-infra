@@ -86,7 +86,7 @@ registry_target 10 分钟、build 45 分钟，另有 10 分钟供排队以及 5 
 当自动同步已核实为同一 Prepare run 和 attempt 的真实失败时，`deploy` 和
 `sample-browser-source` 的共享准备阶段可在父流程重试中采用该 Prepare 已有的受保护 main 手动补同步成功回执。
 执行器按实际产出回执的 job 和 attempt 核对来源、槽位及十个镜像。没有合格回执时，
-重试保留 `PREVIEW_CHILD_FAILED`。发布 Agent 仍负责核对正式回执、来源资格及实际 Registry 恢复。
+重试保留 `PREVIEW_CHILD_FAILED`。发布 Worker 仍负责核对正式回执、来源资格及实际 Registry 恢复。
 `sample-browser-source` 的 writer 在 attempt 大于 1 时核对并清理原采样对象，随后报告
 `PREVIEW_SOURCE_OPERATION_UNCONFIRMED`。首次执行实际采样须在新父运行中使用其选定 Prepare 的成功自动同步回执。
 
@@ -113,7 +113,7 @@ MIRROR_TEST_CRANE=/absolute/path/to/crane node --test tests/image-mirror-crane.t
 
 ## 核查来源读取
 
-调查复制停止时的来源情况，由发布 Agent 在 Actions 中选择 **Check approved mirror sources**，从受保护的
+调查复制停止时的来源情况，由发布 Worker 在 Actions 中选择 **Check approved mirror sources**，从受保护的
 main 手动填写成功 Publish images 或 Prepare preview images 的运行号、精确 attempt 和一个计划内的镜像名。
 可加最多三个 SHA-256 摘要，用空格或逗号分隔。摘要必须属于已按原始字节核验的镜像 manifest 的 config 或层。
 作业核对同一次 producer 的制品。`source_mode` 默认使用 `configured`，按配置顺序检查，空配置时读取 GHCR。
@@ -129,7 +129,7 @@ main 手动填写成功 Publish images 或 Prepare preview images 的运行号�
 Summary 和 `mirror-source-check-<attempt>` 仅记录执行与来源运行标识、已批准的镜像及摘要、来源模式、来源序号、阶段、
 字节数、耗时和固定分类。`verified` 要求完整读取且 SHA-256 一致。截断、超限、期限和取消产生
 `incomplete`，未读完整的响应完整性为 `unknown`。复制完成、部署和恢复继续以正常镜像同步回执为准。
-核查记录的是当次来源情况。发布 Agent 依据当次回执判断原发布链可继续的步骤，同一错误码连续失败两次后保持停止。
+核查记录的是当次来源情况。发布 Worker 依据当次回执判断原发布链可继续的步骤，同一错误码连续失败两次后保持停止。
 
 固定版 crane 的合成 Registry 测试独立复核 OCI manifest 和 blob 的 GET 路径。
 

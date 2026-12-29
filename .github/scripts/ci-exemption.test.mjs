@@ -94,9 +94,9 @@ async function runScopeStep({
 const minimal = { source: "false", web: "false", runtime: "false", workload: "false", images: "", markdown: "false", tests: "" };
 const web = { ...minimal, source: "true", web: "true", images: "web,agent-runtime-host" };
 const full = { ...web, runtime: "true", workload: "true", images: imageNames.join(","), markdown: "true" };
-const delivery = "supervise";
-const script = `scripts/dev-agents/${delivery}.mjs`;
-const suite = `tests/dev-agents-${delivery}.test.mjs`;
+const check = "worktrees";
+const script = `scripts/checks/${check}.mjs`;
+const suite = `tests/${check}.test.mjs`;
 const fixture = {
   [script]: 'import { readFileSync } from "node:fs";\n',
   [suite]: `import "../${script}";\n`,
@@ -125,23 +125,26 @@ for (const [name, options, expected] of [
   ["Web only", { changedPath: "apps/web/pr-change.ts" }, web],
   ["shared pnpm deployment script", { changedPath: "scripts/split-pnpm-deployment.mjs" },
     { ...minimal, source: "true", runtime: "true", workload: "true", images: "agent-runtime-host,custom-agent-base,platform-worker" }],
-  ["#6024", { files: ["AGENTS.md", ".codex/agents/implementer.toml"] }, { ...minimal, markdown: "true" }],
-  ["roles", { files: [".codex/agents/reviewer.toml"] }, minimal],
+  ["unknown config and docs", { files: ["AGENTS.md", ".codex/config.toml"] }, full],
+  ["unknown config", { files: [".codex/config.toml"] }, full],
+  ["indirect deploy dependency", { files: [suite], fixture: {
+    ...fixture, [script]: 'import "./helper.mjs";\n', "scripts/checks/helper.mjs": 'import "../../deploy/ack/entry.ts";\n',
+  } }, full],
   ["#6022", { files: [script, suite], fixture }, { ...minimal, tests: suite }],
   ["reverse dependencies", { files: [script], fixture: {
     ...fixture, "tests/other.test.mjs": `import "../${script}";`,
     "tests/indirect.test.mjs": 'import "./other.test.mjs";',
     "tests/unused.test.mjs": 'import "node:test";',
-  } }, { ...minimal, tests: [suite, "tests/indirect.test.mjs", "tests/other.test.mjs"].join(" ") }],
+  } }, { ...minimal, tests: [suite, "tests/indirect.test.mjs", "tests/other.test.mjs"].sort().join(" ") }],
   ["docs and Web", { files: ["docs/说明\n更新.md", "apps/web/index.ts"] }, { ...web, markdown: "true" }],
   ["docs and script", { files: ["README.md", script], fixture }, { ...minimal, markdown: "true", tests: suite }],
   ["installed skill", { files: ["deploy/runtime/skills/workspace-summary/SKILL.md"] },
     { ...minimal, source: "true", runtime: "true", markdown: "true", images: "agent-runtime-host,custom-agent-base" }],
   ["adapter", { files: ["apps/agents-anywhere-adapter/index.ts"] }, { ...minimal, source: "true", images: "agents-anywhere-adapter" }],
   ["unknown", { files: ["unregistered.md"] }, full],
-  ["unknown script", { files: ["scripts/dev-agents/unregistered.mjs"] }, full],
-  ["untested second script", { files: [script, "scripts/dev-agents/untested.mjs"],
-    fixture: { ...fixture, "scripts/dev-agents/untested.mjs": `import "./${delivery}.mjs";\n` } }, full],
+  ["unknown script", { files: ["scripts/checks/unregistered.mjs"] }, full],
+  ["untested second script", { files: [script, "scripts/checks/untested.mjs"],
+    fixture: { ...fixture, "scripts/checks/untested.mjs": `import "./${check}.mjs";\n` } }, full],
   ["dynamic import", { files: [script], fixture: { ...fixture, [script]: "await import(name);\n" } }, full],
   ["missing dependency", { files: [script], fixture: { ...fixture, [script]: 'import "./missing.mjs";\n' } }, full],
   ["application consumer", { files: [script], fixture: { ...fixture, "apps/web/main.ts": `import "../../${script}";` } }, full],
@@ -152,7 +155,7 @@ for (const [name, options, expected] of [
   test(`full PR CI preserves local preflight scope for ${name}`, async () => {
     const { local, plan, summary, stdout } = await runScopeStep(options);
     assert.deepEqual(local, expected);
-    assert.deepEqual(plan.gates, ["CI", "PR Gate", "Issue Gate", "secret scan", "independent review"]);
+    assert.deepEqual(plan.gates, ["CI", "PR Gate", "Issue Gate", "secret scan", "PR-Agent", "conversation resolution"]);
     assert.equal(summary.trim(), `Running full validation — ${plan.fullReason ?? "pull request"}.`);
     if (!plan.fullReason) assert.doesNotMatch(stdout, /::warning::/);
     if (expected === full) assert(plan.required.includes("workflow policy and actionlint"));

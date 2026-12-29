@@ -1,6 +1,6 @@
 # Issue 工作指导
 
-现行交付入口是 [deliver](../../.agents/skills/deliver/SKILL.md)。从 GitHub 回读正文、认领评论、原生依赖和在途 PR。
+交付分工见 [AGENTS.md](../../AGENTS.md#交付方式)。从 GitHub 回读正文、认领评论、原生依赖和在途 PR。
 创建交付票时使用 [Implementation Issue 模板](../../.github/ISSUE_TEMPLATE/implementation.md) 和
 [工作流 Spec §5.1](../architecture/SPEC-ai-native-development-workflow.md#51-issue-创建与确认)，
 来源与认领见 [Issue Tracker](issue-tracker.md#agent-provenance)。
@@ -16,7 +16,7 @@
 
 ## 通用执行顺序
 
-1. 地图展开、认领与分批按 deliver 第 1–3 步。一个 Issue 由一个主会话负责，使用独立 worktree。
+1. 由 Orca 原负责聊天核对地图、依赖和认领。一个 Issue 由一个主会话负责，使用独立 worktree。
 2. 实现与验证按[开发 Harness](development-harness.md)，用 [PR 模板](../../.github/PULL_REQUEST_TEMPLATE.md) 记录证据。
-3. 合入、等待和后续派单按 deliver 第 4–5 步及巡检。现场 AC 按
+3. 按[工作流 §9](../architecture/SPEC-ai-native-development-workflow.md#9-合并)核实合入条件。等待和后续派单回原事项。现场 AC 按
    [工作流 Spec §10.2](../architecture/SPEC-ai-native-development-workflow.md#102-现场-ac-签收与版本回归)签收。

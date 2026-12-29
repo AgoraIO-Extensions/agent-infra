@@ -9,6 +9,7 @@ import {
 	supplyApplyHistory,
 	supplyExecutorHistory,
 } from "../deploy/ack/preview-p3-history.ts";
+import { currentP3Scope } from "../deploy/ack/preview-p3-scope.ts";
 import { checkoutSource } from "../deploy/ack/source-checkout.ts";
 import { git, historyFixture } from "./support/p3-executor-history.mjs";
 import { fixedP3App } from "./support/p3-model-egress.mjs";
@@ -100,6 +101,19 @@ for (const action of ["precheck", "publish"]) {
 		},
 	);
 }
+
+test("P3 archive checks accept only the actual checkout under a linked temporary path", (t) => {
+	const dir = fs.mkdtempSync(join(tmpdir(), "p3-alias-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const linked = join(dir, "via-link");
+	const target = join(dir, "original");
+	fs.mkdirSync(target);
+	fs.symlinkSync(target, linked, "dir");
+	const { f } = reviewedTransport(linked, "writer", {}, t);
+	const scope = currentP3Scope(f.executorSha, "model", { point: "batch" });
+	assert.equal(scope.executorSha, f.executorSha);
+	checkReads(linked, ["writer"]);
+});
 
 test("P3 pending cannot borrow Apply history after the second checkout changes", async (t) => {
 	const root = fs.mkdtempSync(

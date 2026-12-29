@@ -98,7 +98,7 @@ namespace UID 和逐项结果。只有与精确请求对应的 API 授权拒绝�
 
 ## 恢复与交接
 
-- 发布 Agent 从 `restore-ack-4438-receivers.yml` 选择 `restore`、`status` 或
+- 发布 Worker 从 `restore-ack-4438-receivers.yml` 选择 `restore`、`status` 或
   `cleanup`。恢复和清理使用同一写队列，状态查询只读。执行器验证来自受保护 main
   的精确提交和完整 Git tree。接收端代码以该源码制成不可变 ConfigMap，运行
   镜像复用本仓采用的固定 Node 基础镜像摘要。回执绑定应用代码摘要、镜像摘要、
@@ -122,13 +122,13 @@ namespace UID 和逐项结果。只有与精确请求对应的 API 授权拒绝�
 
 ## 按原恢复回执清理
 
-- 发布 Agent 用 `cleanup` 引用原恢复回执的 run ID 和 attempt。执行器从受信
+- 发布 Worker 用 `cleanup` 引用原恢复回执的 run ID 和 attempt。执行器从受信
   workflow 的原运行取得回执，核对 namespace UID、源码与制品绑定和对象归属。
   清理前留存 TLS 结果及脱敏收件，并由安装者确认材料的独立归属证据。清理只用
   原创建回执中的 UID 作为 API 删除前置条件。缺少创建证据或归属、UID 漂移时停止。
 - 恢复对象清理后，安装者沿原材料入口按原创建归属和 UID 前置条件回收认证
   Secret。原 Certificate 删除后，若 TLS Secret 仍存在，安装者核对原签发
-  归属并按记录的 UID 删除。材料清理完成前不得重新恢复。完成后发布 Agent
+  归属并按记录的 UID 删除。材料清理完成前不得重新恢复。完成后发布 Worker
   再次回读原共享路由和版本。保留原 namespace、PVC 和业务数据。
 
 ## 执行步骤
@@ -367,7 +367,7 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
 
 ### 固定接收端运行制品接续
 
-1. 发布 Agent 从受保护 main 执行现有 `Publish images` 正式发布，使用已合入的
+1. 发布 Worker 从受保护 main 执行现有 `Publish images` 正式发布，使用已合入的
    SHA 作为 `full_release` 的 `source_sha`。具名 `ack-4438-receiver` 使用固定
    Node 24 Alpine 基础镜像。记录发布 run、attempt、source SHA 和
    `published-indexes` 中的 `linux/amd64` 子 manifest digest。等待该发布
@@ -383,7 +383,7 @@ handoff_sha256=$(jq -er '.sha256' "$handoff_receipt")
    受保护前缀同同步回执的摘要比较。Kubelet 沿现有镜像拉取通道拉取。
    公开回执只记录公开 OCI 引用及脱敏摘要。配置了制品的正式运行另外保留
    `receiver-runtime-<run>-<attempt>`，记录发布与同步各自的验证状态及超时阶段。
-3. 发布 Agent 和原安装者进入原单一写入窗口，确认没有正在进行的恢复、清理或
+3. 发布 Worker 和原安装者进入原单一写入窗口，确认没有正在进行的恢复、清理或
    探针。保留原受保护 Environment 绑定的副本，在窗口内暂时清除
    `ACK_4438_INSTALLATION`。用受保护 main 检出确认
    `ACK_4438_REVIEWED_SHA` 等于受保护 main 的完整 SHA。原安装者将这两个
@@ -519,7 +519,7 @@ receiver 仓库的实际 pull 授权与正式同步回执同时核对。供应�
    `ACK_4438_INSTALLATION` 的原声明回执字段和 `pullMaterial`。
    先走 `status`，完成下述现场回执后才启用 `restore`。
 
-5. 发布 Agent 组织四节点冷启动。原安装者用 `plan-pull-probes` 生成逐节点
+5. 发布 Worker 组织四节点冷启动。原安装者用 `plan-pull-probes` 生成逐节点
    具名 Pod，参数同上，输出后依次附脱敏拉取回执和原隔离证明路径。逐条从该私有 JSON 的
    `.pods` 取受审声明，用原安装 kubeconfig 创建。每轮回读实际节点、架构、
    `imageID`、容器 Ready 及拉取结果。探针仅暴露 Pod IP 的 TCP 8080
