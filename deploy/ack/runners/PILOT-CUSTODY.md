@@ -1,6 +1,6 @@
 # 试点批准与登记见证
 
-仅供原配置独评方和原集群安装方在试点内分权操作。须先独立检查声明、实权与拒绝路径，现场安装和切换由上线负责人安排。
+仅供原发布岗、原配置独评方和原集群安装方在试点内分权操作。须先独立检查声明、实权与拒绝路径，现场安装和切换由上线负责人安排。
 批准只覆盖当前目标和用途。旧私有评审只证来源，首个候选号永久作废。不得在私有 Helm 或公开代码中记录批准流水。
 
 ## 信任边界
@@ -26,7 +26,7 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
 
 ## 首次装配
 
-在受保护的受审检出内以非 root 的原受限身份运行。每端只装配自己现有的控制客户端。
+在受保护的受审检出内以非 root 身份运行。日常各端只装配本人的控制客户端。
 初装不能调用依赖实际对象 UID 的按次 render。以下命令只说明获准后的步骤，开发和独评仅在隔离环境使用合成材料。
 
 ### 独立核清起点
@@ -49,13 +49,29 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
    两份原件摘要分别覆盖 initial-history.json 和 initial-cleanup.json。整体摘要沿原字段顺序取紧凑 JSON UTF-8。
    不能用同目录自填值、同备份的旧副本或单个操作者的自述代替独立原件。
 
-### 启动前核实既有权限
+### 一次性管理客户端
 
-在 pool 和 prepare 前，原授权方独立核实原管理主体已有按清单限名创建、按名回读、越界拒绝和不可提权的约束。
-逐项核对实际授权内容，尤其第 10、11 件 Role 和第 14、15 件 RoleBinding 的授权与绑定范围。
-普通 create/get 不保证能授出或绑定这些权限。仅凭拒绝文字、泛 403、一次自查或待安装的策略均不能证明既有限制。
-缺证或已知冲突就停在这里。核实后仍须逐件重新查权，正向和越界反向服务端试算都符合预期才可提交。
-即使前两件对同一准入对象的更新、补丁、删除权限在本件内已查过，复查时任一权限变宽也必须停，不能缓存。
+原发布岗直接沿用自己的 ACK kubeconfig。无需另交入口、书面索引或另备限权管理账号。
+仅下文的 inspect、create、verify、reconcile 接收 AGENT_INFRA_KUBECONFIG。禁止把它交给安装方、
+其他日常角色、部署作业或其他环境。pool 和三方验读仍用各自的系统控制客户端，prepare 离线。
+
+新 initial.json 另含 version（数字 2）、device、inode 和 manager。用 Node 24 的
+`fs.lstatSync(directory)` 取原机唯一 0700 物理目录的 dev 和 ino 数值，分别填入 device 和 inode。
+manager 只含 context（配置当前上下文原名）、binary（下列绝对路径）和 sha256（可执行文件字节的 64 位小写十六进制摘要）。
+control.kubectlSha256 仍仅供原控制客户端使用。用 `shasum -a 256 "$binary"` 核对独立可信来源后固定摘要。
+
+- 管理端使用 kubectl v1.33.4。支持 /opt/homebrew/bin/kubectl 及指向
+  /opt/homebrew/Cellar/kubernetes-cli/ 内的该链接，或 /usr/local/bin/kubectl 实文件。
+  文件须由 root 持有，Homebrew 路径也允许本人持有，组和其他人不可写。Homebrew 安装先核官方公式及对应瓶包校验和，
+  再核受信安装中解出的实际文件摘要。Kubernetes 官方独立客户端按目标系统和架构对照
+  `https://dl.k8s.io/release/v1.33.4/bin/<os>/<arch>/kubectl.sha256`。不能混用瓶包和文件摘要。
+  程序先核路径、文件和计划摘要，再核客户端版本，不从 PATH 查找或自动切换。
+- 指定本人 0600 单链接配置的物理绝对路径，原件保持不变。当前上下文须唯一选中计划的 HTTPS 地址、
+  内嵌 CA（核 control.caSha256）和静态内嵌客户端证书与私钥或 token。拒绝代行、代理、跳过 TLS、
+  外部文件、动态插件和默认配置回落。须核实际登录名、完整组及 kube-system、材料、运行和业务空间 UID。
+  管理身份另有权限或管理组不单独导致拒绝。仍须核实现场工具、服务端兼容、真实权限、准入和审计。
+- 工具缺失或无法启动报 PILOT_INITIAL_TOOL_UNAVAILABLE，所需权限自查明确不允许报
+  PILOT_INITIAL_PERMISSION_DENIED。无法判明时停下核对，意图落盘后异常均按未知结果处理。
 
 ### 共用池和专用执行分别核销
 
@@ -92,22 +108,25 @@ PILOT_INITIAL_PROPOSAL_ONLY。它不创建身份或授予权限。保管和审�
 ```
 
 原权限管理者在有效窗内先用 inspect 初查。使用[逐件受控入口](pilot-initial-install.ts)复核同一提案、原生主体、组、目标和有效窗口。
-先核独占变更窗口与原管理端确有的限创能力。绝不整包 apply、不向运行角色授权创建、不借管理员兜底。
-既有受限管理途径须能拒绝未准名称。尤其原生准入不能保护自身的创建，程序对准入对象做获准名与
-越界名的服务端 dry-run 对照，不能证明外层限制时停在首件前。[具名保护](pilot-initial-policy.ts)
-仅限本试点。须另核其对原管理主体的限制不影响其他职责；有冲突即停。命名空间内的对象还须实测
-错误标记被指定保护拒绝。RBAC 集合授权或任意 403 均不足以单独证明限名。
+在独占窗口内逐件核集合 create 与具名 get，17 件均用原文服务端 dry-run，特别核第 10–17 件
+Role 内容和 RoleBinding 绑定是否获准。第 1、2、8、9 件由程序锁定名称和正文，不要求拒绝无关名称。
+[具名保护](pilot-initial-policy.ts) 仅覆盖第 3–7、10–17 件，按空间、资源和名称对所有主体匹配，
+禁止删除，仅保管方可更新两份记录、安装方可更新 Lease。证书准入及绑定维持原用途。
+这 13 件另做同名试算，只改首装标记，保留其他注解。核对前置策略与绑定正文、UID、版本，
+只接受指定对象、策略、绑定和专用原因一致的完整拒绝。未生效、泛拒或无法归因均停在意图前。
+试算后和实际发送前复核原件、前缀、目标、登录、所需权限和时间窗。不得整包 apply。
 
 ```sh
 pilot_initial_record() {
-  /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial-install.ts "$@"
+  /usr/bin/env -i AGENT_INFRA_KUBECONFIG="${AGENT_INFRA_KUBECONFIG:?}" \
+    /usr/local/bin/node deploy/ack/runners/pilot-initial-install.ts "$@"
 }
 pilot_initial_record inspect
 ```
 
 固定顺序为前置准入及其绑定、登记见证、空批准记录、初始 Lease、两个局部账号、CSR 准入及其绑定、
 四个角色、四个对应的受限绑定。只能用上一步核实的下一件标识，格式为小写 kind、点和公开对象名。
-每件发送前排他落盘原变更号、提案摘要、件名与内容摘要，条件创建一次，立即按原名回读。
+每件发送前排他落盘原变更号、计划摘要、完整提案摘要、件名与内容摘要，条件创建一次，立即按原名回读。
 不接受替换、删除重建或重投。每次按原审批固定本件 slot，不能自动取下一件续写。
 
 ```sh
@@ -121,13 +140,19 @@ pilot_initial_record create "$slot"
 异常或过窗时仅用 `pilot_initial_record reconcile` 按原号查账，仍需有效的独立观测。
 无回执不重发，保留已核前缀与未决意图。查账退出成功、NEXT 或查到账目齐全都不能放行、续写或交还。
 
-原权限方在独立受保护位置保管 initial-pins.json，固定 change、planSha256、receipts、observedAt、
+原权限方在独立受保护位置保管 initial-pins.json，固定 change、planSha256、proposalSha256、receipts、observedAt、
 expires、unsettled 和 next。必须先查完整原记录和未决事项。仅在确证下一件从未发送时指定 next，
 有未决时或全部完成后为 null。receipts 只含已创建并回读的连续前缀。每件由[回执核对](pilot-initial-records.ts)
-核原生 ResponseComplete 创建事件、审计号、主体、变更号、目标、件名、完整提案字节摘要、UID、
+核独立的原生 ResponseComplete 非试算创建事件（code 为 201，dryRun 为 false）、审计号、user、
+groups 全组、变更号、目标、件名、正文 bodySha256、完整提案 proposalSha256、UID、
 资源版本与时间。只有准入策略控制器确实只更新 status 时，才能另凭独立审计绑定 statusUpdate 的
 createdResourceVersion 和 auditSha256，且仍须核 UID、当前版本、完整 spec 和类型检查。
-不得从同名 GET 反推原创建。持久化的逐件意图、回执和独立记录不能共同回退。
+由独立审计方核原请求 URI 无 dryRun、请求正文与本件逐字段相同、响应和实读相符。
+不得从计划、试算 201、同名 GET 或本机回执反推原创建。持久化的逐件意图、回执和独立记录不能共同回退。
+
+无版本旧批只能在原目录按原号 reconcile，沿用原 control.kubectlSha256 与 /usr/local/bin/kubectl，
+核原提案、原意图和原回执字节，不补组、不转新版、不续写。不要迁移、复制、回滚或另起目录。
+排他文件只在同一物理目录内有效，不能检测全部原件同时回退。连续性不明或目录丢失时禁止重新准备或发送。
 
 以下下一步仅适用于有效窗内的正常流程。异常或过窗遵循上述查账限制。
 
@@ -206,3 +231,14 @@ node --test tests/ack-pilot-initial.test.mjs tests/ack-pilot-custody.test.mjs te
 
 替身只在合成环境模拟系统管理的挂载及原生客户端。核对真实保管程序的条件更新、权限分离、作废、失联与恢复。
 测试不能证明生产管理边界、备份独立性、剩余容量或执行器隔离。
+
+原生隔离回归按[回环工具准备](../review-runners/README.md#离线验证和现场交接)核验 controller-tools
+envtest 归档的官方 SHA-512，使用 Kubernetes 1.33.0 和上述同小版本 kubectl。仅用临时 HOME、回环
+API Server、etcd、OpenSSL 和合成身份。测试映射受控挂载和工具位置，模拟缺席的策略状态控制器，
+不以其状态写入证明真实控制器完成类型检查。现场仍须独立确认。
+
+```sh
+/usr/bin/env -i HOME="$isolated_home" TMPDIR="$isolated_tmp" PATH=/usr/local/bin:/usr/bin:/bin \
+  PILOT_NATIVE_VERIFY=1 KUBEBUILDER_ASSETS="$kube_assets" PILOT_TEST_KUBECTL="$binary" \
+  /usr/local/bin/node --test tests/ack-pilot-initial-admission.test.mjs
+```

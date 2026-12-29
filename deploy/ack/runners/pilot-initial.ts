@@ -26,8 +26,16 @@ export function initialMaterial(current=true) {
 	const history = read("initial-history");
 	const barred = read("initial-bar");
 	const {control,directory,operator,change,runnerUid,notBefore,expires,historySha256,cleanupSha256} = plan;
+	const legacy=!Object.hasOwn(plan,"version");
+	const {version:format,manager,device,inode}=plan;
+	if(!legacy){
+		assert(format===2 && Number.isSafeInteger(device) && Number.isSafeInteger(inode));
+		const {context,binary,sha256}=manager;
+		assert(typeof context==="string" && context && ["/opt/homebrew/bin/kubectl","/usr/local/bin/kubectl"].includes(binary) &&
+			/^[a-f0-9]{64}$/u.test(sha256) && isDeepStrictEqual(manager,{context,binary,sha256}));
+	}
 	assert(uuid.test(change) && typeof runnerUid==="string" && runnerUid &&
-		isDeepStrictEqual(plan,{control,directory,operator,change,runnerUid,notBefore,expires,historySha256,cleanupSha256}));
+		isDeepStrictEqual(plan,{control,directory,operator,change,runnerUid,notBefore,expires,historySha256,cleanupSha256,...(!legacy && {version:format,manager,device,inode})}));
 	validatePrincipals(control);
 	const {installation,namespaceUid,clusterUid,subjects} = control;
 	const {server,caSha256,kubectlSha256,groups,initialTip}=control;
@@ -67,20 +75,21 @@ export function initialMaterial(current=true) {
 	const lease = {apiVersion:sessionApi,kind:"Lease",metadata:{namespace:pilotNamespace,name:sessionName,
 		annotations:{...annotation,[sessionKey]:JSON.stringify(value)}},spec:{}};
 	const records=[secret(journalName,history),secret(approvalName,approval),lease];
-	const fence=initialFence(control,operator,hash(plan));
+	const fence=initialFence(control,operator,hash(plan),legacy);
 	const roles=controlRoles(control);
 	const rules=[...initialAccounts(control),...csrFence(control),...roles.filter(rule=>rule.kind==="Role"),
 		...roles.filter(rule=>rule.kind==="RoleBinding")].map(rule=>({...rule,metadata:{...rule.metadata,annotations:annotation}}));
 	const proposal = {apiVersion:"v1",kind:"List",items:[...fence,...records,...rules]};
-	return {plan,control,directory,history,approval,value,rules,records,fence,proposal};
+	return {legacy,plan,control,directory,history,approval,value,rules,records,fence,proposal};
 }
 
 export function initialControl(action:"prepare"|"verify") {
 	const original = initialMaterial();
+	assert(!original.legacy);
 	const {directory,proposal,control,history,approval,value} = original;
 	if(action==="prepare"){
 		const stat=lstatSync(directory);
-		assert(realpathSync(directory)===directory && stat.isDirectory() && stat.uid===process.getuid?.() &&
+		assert(stat.dev===original.plan.device && stat.ino===original.plan.inode && realpathSync(directory)===directory && stat.isDirectory() && stat.uid===process.getuid?.() &&
 			(stat.mode&0o7777)===0o700 && isDeepStrictEqual(initialMaterial(),original));
 		// No Kubernetes client is created, and no token or new identity is minted.
 		createOnce(join(directory,"pilot-initial.json"),JSON.stringify(proposal));
