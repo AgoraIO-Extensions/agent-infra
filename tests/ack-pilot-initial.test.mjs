@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import {
+	linkSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { attach, mount } from "./support/pilot-control-boundary.mjs";
@@ -1785,6 +1787,63 @@ test("a successful negative probe, other rule, binding, object or generic refusa
 			2,
 		);
 	}
+});
+
+test("management accepts only the two reviewed kubectl releases", (t) => {
+	const f = setup(t);
+	f.start();
+	for (const version of ["v1.33.4", "v1.36.1"]) {
+		f.state.gitVersion = version;
+		assert.match(installInitial("inspect"), /NOT_INSTALLED/);
+	}
+	for (const version of [
+		"v1.33.5",
+		"v1.33.4+local",
+		"v1.36.0",
+		"v1.36.2",
+		"v1.36.1-rc.1",
+		"v1.36.1+local",
+	]) {
+		f.state.gitVersion = version;
+		assert.throws(
+			() => installInitial("inspect"),
+			/PILOT_INITIAL_TOOL_UNAVAILABLE/,
+		);
+	}
+	assertPrefix(f, []);
+});
+
+test("ownership, mode and physical single-link path are checked before YAML parsing", async (t) => {
+	const { managerClient } = await import(
+		"../deploy/ack/runners/pilot-initial-manager.ts"
+	);
+	const f = setup(t);
+	const material = initialMaterial();
+	const file = process.env.AGENT_INFRA_KUBECONFIG;
+	const malformed = "invalid: [";
+	writeFileSync(file, malformed);
+	const check = (path) => {
+		process.env.AGENT_INFRA_KUBECONFIG = path;
+		assert.throws(
+			() => managerClient(material),
+			/RUNNER_INSTALL_PILOT_RECORD_UNKNOWN/,
+		);
+	};
+	assert.throws(() => managerClient(material), { name: "YAMLParseError" });
+	check(relative(process.cwd(), file));
+	const alias = join(f.plan.directory, "alias");
+	symlinkSync(file, alias);
+	check(alias);
+	const wrongMode = join(f.plan.directory, "readonly");
+	writeFileSync(wrongMode, malformed, { mode: 0o400 });
+	check(wrongMode);
+	const other = process.getuid() + 1;
+	const uid = t.mock.method(process, "getuid", () => other);
+	check(file);
+	uid.mock.restore();
+	linkSync(file, join(f.plan.directory, "hardlink"));
+	check(file);
+	assertPrefix(f, []);
 });
 
 test("management uses only the pinned context, original file, static login and TLS target", (t) => {

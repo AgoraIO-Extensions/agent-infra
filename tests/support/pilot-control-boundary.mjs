@@ -41,7 +41,9 @@ cp.execFileSync = (bin, inputArgs, opts) => {
 		if (context.toolError)
 			throw Object.assign(Error("launch"), { code: context.toolError });
 		if (args[5] === "version")
-			return JSON.stringify({ clientVersion: { gitVersion: "v1.33.4" } });
+			return JSON.stringify({
+				clientVersion: { gitVersion: context.gitVersion ?? "v1.33.4" },
+			});
 		args = args.slice(2);
 	} else
 		assert.deepEqual(

@@ -72,7 +72,8 @@ export function managerClient({plan,control,legacy}:Material) {
 		}
 	};
 	try {
-		assert(pilotJson(call(["version","--client","-o","json"])).clientVersion.gitVersion==="v1.33.4");
+		const version=pilotJson(call(["version","--client","-o","json"])).clientVersion.gitVersion;
+		assert(version==="v1.33.4" || version==="v1.36.1");
 	} catch {throw new Error(toolFailure);}
 	const get=(kind:string,name:string)=>pilotJson(call(["get",kind,name,"-o","json"]));
 	const identify=()=>{

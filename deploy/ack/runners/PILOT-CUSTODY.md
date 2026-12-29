@@ -29,6 +29,24 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
 在受保护的受审检出内以非 root 身份运行。日常各端只装配本人的控制客户端。
 初装不能调用依赖实际对象 UID 的按次 render。以下命令只说明获准后的步骤，开发和独评仅在隔离环境使用合成材料。
 
+### 选定 Node 24
+
+在仓库根目录操作。各端分别从已核准的 Node 24 安装中选取可执行文件，先按受信发行包或包管理器记录核实来源、
+文件归属和完整性。将其绝对路径赋给当前 shell 的 `PILOT_NODE24`，例如已有受信 Homebrew Node 24 时可用
+`PILOT_NODE24=/opt/homebrew/opt/node@24/bin/node`。不要假定该路径或 /usr/local/bin/node 存在，
+也不要使用 PATH 中的默认 node。以下检查须成功并显示正式 24.x.y 才继续，后续沿用同一文件。
+
+```sh
+pilot_check_node24() {
+  case "${PILOT_NODE24:?}" in /*) ;; *) return 1 ;; esac
+  test -f "$PILOT_NODE24" && test -x "$PILOT_NODE24" || return 1
+  /usr/bin/env -i "$PILOT_NODE24" -e '
+    console.log(process.versions.node)
+    if (!/^24\.\d+\.\d+$/.test(process.versions.node)) process.exit(1)'
+}
+pilot_check_node24
+```
+
 ### 独立核清起点
 
 1. 原配置独评方在私有边界按原记录固定 initial-bar.json，只含 version、checkSha256、reviewSha256、
@@ -58,20 +76,33 @@ initialTip 含初始 sequence、sha256 和 originSha256，原生查询同时校�
 新 initial.json 另含 version（数字 2）、device、inode 和 manager。用 Node 24 的
 `fs.lstatSync(directory)` 取原机唯一 0700 物理目录的 dev 和 ino 数值，分别填入 device 和 inode。
 manager 只含 context（配置当前上下文原名）、binary（下列绝对路径）和 sha256（可执行文件字节的 64 位小写十六进制摘要）。
-control.kubectlSha256 仍仅供原控制客户端使用。用 `shasum -a 256 "$binary"` 核对独立可信来源后固定摘要。
+control.kubectlSha256 仍仅供原控制客户端使用。用 `/usr/bin/shasum -a 256 "$binary"` 核对独立可信来源后固定摘要。
 
-- 管理端使用 kubectl v1.33.4。支持 /opt/homebrew/bin/kubectl 及指向
-  /opt/homebrew/Cellar/kubernetes-cli/ 内的该链接，或 /usr/local/bin/kubectl 实文件。
-  文件须由 root 持有，Homebrew 路径也允许本人持有，组和其他人不可写。Homebrew 安装先核官方公式及对应瓶包校验和，
-  再核受信安装中解出的实际文件摘要。Kubernetes 官方独立客户端按目标系统和架构对照
-  `https://dl.k8s.io/release/v1.33.4/bin/<os>/<arch>/kubectl.sha256`。不能混用瓶包和文件摘要。
-  程序先核路径、文件和计划摘要，再核客户端版本，不从 PATH 查找或自动切换。
+- 管理端只接受 kubectl 正式版 `v1.33.4` 和 `v1.36.1`，不接受其他补丁或构建后缀。
+  按 [Kubernetes 版本偏差规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)，
+  客户端和各 API Server 最多相差一个小版本。ACK 1.36 使用 v1.36.1，保留 v1.33.4 对 1.33 的配对。
+  v1.33.4 自查成功不能证明支持 1.36。程序不自动选版或安装，也不要求新增现场查权。
+- manager.binary 只能是 /opt/homebrew/bin/kubectl（实文件或解析到 /opt/homebrew/Cellar/kubernetes-cli/
+  内的受审链接），或 /usr/local/bin/kubectl（物理实文件）。文件须可执行、由 root 持有，
+  Homebrew 路径也允许本人持有，组和其他人不可写。程序先核路径、文件和计划摘要，再核客户端版本，不从 PATH 回落。
+- Homebrew 安装先核官方公式及对应瓶包校验和，再核受信安装中解出的实际文件摘要。
+  Kubernetes 官方独立客户端按精确版本和目标架构对照
+  `https://dl.k8s.io/release/<version>/bin/<os>/<arch>/kubectl.sha256`（版本带 v）。
+  核对 `/usr/bin/env -i "$binary" version --client -o json` 的版本、构建与来源相符，固定实际文件的完整 SHA-256。
+  不得把瓶包、其他架构或隔离测试文件的摘要作为现场实件摘要。
 - 指定本人 0600 单链接配置的物理绝对路径，原件保持不变。当前上下文须唯一选中计划的 HTTPS 地址、
   内嵌 CA（核 control.caSha256）和静态内嵌客户端证书与私钥或 token。拒绝代行、代理、跳过 TLS、
   外部文件、动态插件和默认配置回落。须核实际登录名、完整组及 kube-system、材料、运行和业务空间 UID。
   管理身份另有权限或管理组不单独导致拒绝。仍须核实现场工具、服务端兼容、真实权限、准入和审计。
-- 工具缺失或无法启动报 PILOT_INITIAL_TOOL_UNAVAILABLE，所需权限自查明确不允许报
-  PILOT_INITIAL_PERMISSION_DENIED。无法判明时停下核对，意图落盘后异常均按未知结果处理。
+
+| 停止位置 | 核查事项 |
+| --- | --- |
+| shell 报缺变量 | 先设置 PILOT_NODE24，管理动作另须设置 AGENT_INFRA_KUBECONFIG。命令尚未启动 |
+| Node 检查失败或 env 启动失败 | 核绝对路径、执行权限和版本。路径不存在可报 127，不可执行可报 126，均未进入 CLI |
+| PILOT_INITIAL_TOOL_UNAVAILABLE | 核 kubectl 文件、链接、可执行性及版本命令。未通过工具校验不能推断 API 权限 |
+| PILOT_INITIAL_PERMISSION_DENIED | 所需权限自查明确不允许。逐件核实际身份、目标和授权 |
+| PILOT_INITIAL_UNCONFIRMED | 包括摘要不符、配置或目标不符、准入失败和无法判明的 API 错误。不能归为缺权 |
+| PILOT_INITIAL_RESULT_UNKNOWN | 意图落盘后异常，仅按原号查账，不重发 |
 
 ### 共用池和专用执行分别核销
 
@@ -95,7 +126,7 @@ control.kubectlSha256 仍仅供原控制客户端使用。用 `shasum -a 256 "$b
 首次启动及后续按次检查仍须重新读取，不能以首次核销替代当前证据。
 
 ```sh
-/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial-install.ts pool
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin "${PILOT_NODE24:?}" deploy/ack/runners/pilot-initial-install.ts pool
 ```
 
 ### 按原名逐件限创
@@ -104,7 +135,7 @@ control.kubectlSha256 仍仅供原控制客户端使用。用 `shasum -a 256 "$b
 PILOT_INITIAL_PROPOSAL_ONLY。它不创建身份或授予权限。保管和审批入口不接收普通调用方的路径、对象和登录参数。
 
 ```sh
-/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial.ts prepare
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin "${PILOT_NODE24:?}" deploy/ack/runners/pilot-initial.ts prepare
 ```
 
 原权限管理者在有效窗内先用 inspect 初查。使用[逐件受控入口](pilot-initial-install.ts)复核同一提案、原生主体、组、目标和有效窗口。
@@ -116,10 +147,13 @@ Role 内容和 RoleBinding 绑定是否获准。第 1、2、8、9 件由程序�
 只接受指定对象、策略、绑定和专用原因一致的完整拒绝。未生效、泛拒或无法归因均停在意图前。
 试算后和实际发送前复核原件、前缀、目标、登录、所需权限和时间窗。不得整包 apply。
 
+在原发布岗的 shell 中将 AGENT_INFRA_KUBECONFIG 设为上述已核原件的绝对路径，变量无需导出。
+仅此管理函数传入该路径。分别按下述时机调用四个动作，不要连跑。
+
 ```sh
 pilot_initial_record() {
   /usr/bin/env -i AGENT_INFRA_KUBECONFIG="${AGENT_INFRA_KUBECONFIG:?}" \
-    /usr/local/bin/node deploy/ack/runners/pilot-initial-install.ts "$@"
+    "${PILOT_NODE24:?}" deploy/ack/runners/pilot-initial-install.ts "$@"
 }
 pilot_initial_record inspect
 ```
@@ -174,7 +208,7 @@ createdResourceVersion 和 auditSha256，且仍须核 UID、当前版本、完�
 成功仅报 PILOT_INITIAL_ROLE_VERIFIED，三方均通过才可交还。
 
 ```sh
-/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/node deploy/ack/runners/pilot-initial.ts verify
+/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin "${PILOT_NODE24:?}" deploy/ack/runners/pilot-initial.ts verify
 ```
 
 ### 首笔预留登记前的停点
@@ -233,12 +267,12 @@ node --test tests/ack-pilot-initial.test.mjs tests/ack-pilot-custody.test.mjs te
 测试不能证明生产管理边界、备份独立性、剩余容量或执行器隔离。
 
 原生隔离回归按[回环工具准备](../review-runners/README.md#离线验证和现场交接)核验 controller-tools
-envtest 归档的官方 SHA-512，使用 Kubernetes 1.33.0 和上述同小版本 kubectl。仅用临时 HOME、回环
+envtest 归档的官方 SHA-512，分别用 Kubernetes 1.33.0 配 kubectl v1.33.4、1.36.0 配 v1.36.1。仅用临时 HOME、回环
 API Server、etcd、OpenSSL 和合成身份。测试映射受控挂载和工具位置，模拟缺席的策略状态控制器，
 不以其状态写入证明真实控制器完成类型检查。现场仍须独立确认。
 
 ```sh
 /usr/bin/env -i HOME="$isolated_home" TMPDIR="$isolated_tmp" PATH=/usr/local/bin:/usr/bin:/bin \
   PILOT_NATIVE_VERIFY=1 KUBEBUILDER_ASSETS="$kube_assets" PILOT_TEST_KUBECTL="$binary" \
-  /usr/local/bin/node --test tests/ack-pilot-initial-admission.test.mjs
+  "${PILOT_NODE24:?}" --test tests/ack-pilot-initial-admission.test.mjs
 ```
