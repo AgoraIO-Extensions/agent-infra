@@ -40,6 +40,8 @@ const workflow = ".github/workflows/deploy-preview.yml";
 const permitPath = ".github/p3-release-6045.json";
 const remainingPath = ".github/p3-remaining-6045.json";
 const measurementPath = ".github/p3-next-measurement-6045.json";
+const firstSubmitPath = ".github/p3-first-submit-6045.json";
+const firstRecord = "first.deploy";
 const programRoot = join(import.meta.dirname, "../..");
 const programs = [
 	"scripts/dev-agents/p3-release.mjs",
@@ -996,6 +998,32 @@ function probeTransport(live, end, actor) {
 	};
 }
 
+// Read the unchanged eight entries at every local review and immediately
+// before each effect. An empty claim proves neither exit nor non-delivery.
+// Those facts still belong to the original holder, not to this observation.
+function probeReservation(dir, actor, originals, caller) {
+	if (absent(dir, "deploy.intent") && absent(dir, "submit.deploy")) return;
+	const stopped = stoppedClaim(dir);
+	const entries = new Map();
+	for (const [i, [number, [stem]]] of [...historicalPairs].entries()) {
+		entries.set(stem + ".intent", originals[i]);
+		entries.set(stem + ".run", number + "\n");
+	}
+	const raw = readMarker(join(dir, "deploy.intent"));
+	const intent = JSON.parse(raw);
+	entries.set("deploy.intent", raw);
+	checkLedger(dir, entries, undefined, stopped);
+	assert(
+		absent(dir + "-first-network", "complete") &&
+			/^[A-Za-z0-9_-]{43}$/u.test(intent.prior) &&
+			intent.actorDigest === actor &&
+			intent.taskId === caller.taskId &&
+			intent.bindingSha256 === caller.bindingSha256 &&
+			intent.until === caller.expiresAt,
+	);
+	return { raw, stopped };
+}
+
 // Invoked with a minimal environment from the original local installation.
 // probe-current rechecks the native binding before each effect. It cannot
 // open a window, renew it or run any GitHub operation.
@@ -1019,7 +1047,8 @@ export function readP3Probe(args) {
 	if (mode === "probe-current") checkPublisherRoot(head, end);
 	const caller = readP3Caller(live, thread, root);
 	const { actor, originals } = probeActor(dir);
-	const stamp = hash(JSON.stringify([head, action, caller, originals]));
+	const held = probeReservation(dir, actor, originals, caller);
+	const stamp = hash(JSON.stringify([head, action, caller, originals, held]));
 	if (mode === "probe-current") {
 		assert(performance.now() < end);
 		return stamp;
@@ -1031,10 +1060,34 @@ export function readP3Probe(args) {
 		caller,
 		end,
 	);
+	const origin = review.scope.measurement;
+	assert(!!origin === !!held);
+	if (origin) {
+		const { prior } = JSON.parse(held.raw);
+		const expected = boundIntent(
+			{ step: "deploy" },
+			caller,
+			origin.executorSha,
+			origin.executorSha,
+			origin.reviewId,
+			actor,
+			preparedRun,
+			origin.reservedAt,
+			prior,
+		);
+		assert(held.raw === JSON.stringify(expected));
+		assert.deepEqual(probeReservation(dir, actor, originals, caller), held);
+	}
 	assert.deepEqual(probeActor(dir).originals, originals);
 	assert.deepEqual(readP3Caller(live, thread, root), caller);
 	assert(performance.now() < end && live.now() < review.taskDeadline);
-	return { ...review, stamp };
+	return {
+		...review,
+		stamp,
+		...(held && {
+			reservation: hash(JSON.stringify([head, caller, originals, held])),
+		}),
+	};
 }
 
 // Keep the private intent within the original 512-byte boundary. Pin the six
@@ -1056,6 +1109,30 @@ function intentFor(
 	at,
 	prior,
 ) {
+	return boundIntent(
+		request,
+		caller,
+		head,
+		permit.merge,
+		permit.reviewId,
+		actorDigest(actor),
+		namespaceRun,
+		at,
+		prior,
+	);
+}
+
+function boundIntent(
+	request,
+	caller,
+	head,
+	merge,
+	reviewId,
+	actor,
+	namespaceRun,
+	at,
+	prior,
+) {
 	return {
 		step: request.step,
 		...(request.stage && {
@@ -1067,19 +1144,14 @@ function intentFor(
 		...(request.step === "deploy" && !request.stage && { namespaceRun }),
 		// The original nine-field fingerprint does not include the issuer's
 		// native binding or the assignment's earlier deadline.
-		...(permit.reviewId && {
-			review: commitment([
-				permit.reviewId,
-				caller.issuer,
-				prior,
-				caller.expiresAt,
-			]),
+		...(reviewId && {
+			review: commitment([reviewId, caller.issuer, prior, caller.expiresAt]),
 			prior,
 			until: caller.expiresAt,
 		}),
-		merge: permit.merge,
+		merge,
 		head,
-		actorDigest: actorDigest(actor),
+		actorDigest: actor,
 		taskId: caller.taskId,
 		bindingSha256: caller.bindingSha256,
 		at,
@@ -1113,18 +1185,61 @@ function installation(get, head, caller, action, at) {
 // All six pre-submitter originals must still be present and byte-identical.
 // Even an orphan intent, response without a run number, or interrupted claim
 // outside this one reservation prevents another write.
-function checkLedger(dir, expected, claim) {
+// This is a read-only observation of the old claim. Do not open the old
+// descriptor for writing, repair it or mistake its metadata for proof that
+// the owner stopped. Only the original issuer can establish that separately.
+function stoppedClaim(dir) {
+	checkDirectory(dir);
+	const folder = lstatSync(dir, { bigint: true });
+	const path = join(dir, "submit.deploy");
+	const fd = openSync(
+		path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	);
+	try {
+		const file = fstatSync(fd, { bigint: true });
+		const named = lstatSync(path, { bigint: true });
+		assert(
+			file.isFile() &&
+				file.uid === BigInt(process.getuid()) &&
+				file.size === 0n &&
+				(file.mode & 0o777n) === 0o600n &&
+				file.nlink === 1n &&
+				file.dev === named.dev &&
+				file.ino === named.ino &&
+				file.birthtimeNs === file.mtimeNs &&
+				file.birthtimeMs === 1798500666323n,
+		);
+		return commitment(
+			[
+				folder.dev,
+				folder.ino,
+				file.dev,
+				file.ino,
+				file.birthtimeNs,
+				file.ctimeNs,
+			].map(String),
+		);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function checkLedger(dir, expected, claim, stopped) {
 	checkDirectory(dir);
 	const entries = new Set(readdirSync(dir));
+	if (stopped)
+		assert(entries.delete("submit.deploy") && stoppedClaim(dir) === stopped);
 	if (claim !== undefined) {
+		const name = stopped ? firstRecord : "submit.deploy";
 		const pending = fstatSync(claim);
-		const path = lstatSync(join(dir, "submit.deploy"));
+		const path = lstatSync(join(dir, name));
 		assert(
 			pending.dev === path.dev &&
 				pending.ino === path.ino &&
 				pending.size === 0 &&
 				pending.nlink === 1 &&
-				entries.delete("submit.deploy"),
+				entries.delete(name),
 		);
 	}
 	assert.deepEqual(entries, new Set(expected.keys()));
@@ -1711,11 +1826,18 @@ function checkInstalledLedger(dir, ledger, run, deployment, seen, now, proof) {
 		assert(entries.delete(name) && readMarker(join(dir, name)) === text);
 		current.add(commitment([name, text]));
 	}
+	const submission = ledger.get(firstRecord) ?? ledger.get("submit.deploy");
+	if (ledger.has(firstRecord)) {
+		assert(
+			entries.delete("submit.deploy") &&
+				JSON.parse(submission).stopped === stoppedClaim(dir),
+		);
+	}
 	const ticket = hash(
 		JSON.stringify({
 			id: run.id,
 			attempt: 1,
-			submission: hash(ledger.get("submit.deploy")),
+			submission: hash(submission),
 		}),
 	);
 	// The selector reads the same parent again. It cannot identify a
@@ -1734,7 +1856,7 @@ function checkInstalledLedger(dir, ledger, run, deployment, seen, now, proof) {
 		const jobs = selectedJobs(proof, { id: run.id, attempt: 1 });
 		checkJobs(jobPrefix(deployment.jobs), jobPrefix(jobs), true);
 	}
-	const submitted = JSON.parse(ledger.get("submit.deploy")).at;
+	const submitted = JSON.parse(submission).at;
 	const observations = [];
 	for (const name of entries) {
 		const match =
@@ -1774,10 +1896,12 @@ export function readP3InstalledApply(seen = new Set()) {
 		if (!lstatSync(dir, { throwIfNoEntry: false })) return;
 		checkDirectory(dir);
 		if (
-			!readdirSync(dir).some((name) =>
-				/^(?:deploy\.|readback\.|(?:submit|response)\.deploy(?:\.|$))/.test(
-					name,
-				),
+			!readdirSync(dir).some(
+				(name) =>
+					name === firstRecord ||
+					/^(?:deploy\.|readback\.|(?:submit|response)\.deploy(?:\.|$))/.test(
+						name,
+					),
 			)
 		)
 			return;
@@ -1801,17 +1925,34 @@ export function readP3InstalledApply(seen = new Set()) {
 				id > preparedRun &&
 				findReceipt(dir, id) === "deploy",
 		);
-		original("submit.deploy");
+		const record = original(
+			absent(dir, firstRecord) ? "submit.deploy" : firstRecord,
+		);
 		original("response.deploy");
-		const submitted = receipt(dir, "deploy", id, intent);
+		const submitted = receipt(dir, "deploy", id, intent, {
+			submission: hash(record),
+		});
 		const actor = live.github("user").id;
 		assert(positive(actor));
 
 		// Check the old grant at the two recorded instants only. Its end is
 		// never a deadline or a start for a new post-install operation.
-		const review = installation(get, intent.head, caller, "reserve", intent.at);
-		review.check("reserve", intent.at, caller.expiresAt);
-		review.check("deploy", submitted, caller.expiresAt);
+		const reserved = installation(
+			get,
+			intent.head,
+			caller,
+			"reserve",
+			intent.at,
+		);
+		reserved.check("reserve", intent.at, caller.expiresAt);
+		const review = submissionReview(
+			get,
+			caller,
+			reserved,
+			intent,
+			submitted,
+			ledger.has(firstRecord) ? record : undefined,
+		);
 		const history = reviewedPermit(get, intent.head, caller, [recoveryHead]);
 		assert(history.merge === originalHead && history.number === 6060);
 		const writes = writeQueue(get, history.start);
@@ -1864,7 +2005,7 @@ export function readP3InstalledApply(seen = new Set()) {
 							{ step: "deploy" },
 							caller,
 							intent.head,
-							review.scope,
+							reserved.scope,
 							actor,
 							preparedRun,
 							intent.at,
@@ -1877,7 +2018,14 @@ export function readP3InstalledApply(seen = new Set()) {
 		const attempt = get(`${route}/attempts/1`);
 		const listed = writes.find((row) => row.id === id);
 		for (const row of [run, attempt, listed]) {
-			checkRun(row, id, { ...intent, at: submitted }, actor, "success", now);
+			checkRun(
+				row,
+				id,
+				{ ...intent, head: review.scope.executorSha, at: submitted },
+				actor,
+				"success",
+				now,
+			);
 			assert(
 				positive(row.workflow_id) &&
 					row.workflow_id === run.workflow_id &&
@@ -1939,6 +2087,9 @@ export function readP3InstalledApply(seen = new Set()) {
 			materialVersion: review.scope.materialVersion,
 			reviewId: review.scope.reviewId,
 			reviewBlob: review.scope.blob,
+			...(review.scope.measurement && {
+				measurement: review.scope.measurement,
+			}),
 			...(review.scope.creation && {
 				creation: review.scope.creation,
 				interruption: review.scope.interruption,
@@ -1961,6 +2112,9 @@ export function readP3InstalledApply(seen = new Set()) {
 		return Object.freeze({
 			facts,
 			executor,
+			...(review.scope.measurement && {
+				submitted: { scope: review.scope, actorId: actor },
+			}),
 			select,
 			checkCurrent,
 			checkAssignment,
@@ -1970,20 +2124,373 @@ export function readP3InstalledApply(seen = new Set()) {
 	}
 }
 
+// This locator is sealed by the original holder before the new merge.
+// It is not a decision, a ninth ledger entry or a caller-selected path.
+function firstSubmissionAnchor(home, mergedAt) {
+	const path = join(home, folder + "-first-anchor.json");
+	const parent = join(path, "..");
+	const directory = lstatSync(parent);
+	assert(
+		directory.isDirectory() &&
+			directory.uid === process.getuid() &&
+			!(directory.mode & 0o022) &&
+			realpathSync(path) === path,
+	);
+	const fd = openSync(
+		path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	);
+	try {
+		const file = fstatSync(fd, { bigint: true });
+		assert(
+			file.isFile() &&
+				file.uid === BigInt(process.getuid()) &&
+				(file.mode & 0o777n) === 0o600n &&
+				file.nlink === 1n &&
+				file.size > 0n &&
+				file.size <= 512n &&
+				[file.birthtimeMs, file.ctimeMs, file.mtimeMs].every(
+					(ms) => ms > 0n && ms < BigInt(mergedAt),
+				),
+		);
+		const bytes = readFileSync(fd);
+		const { uid, owner, after, version } = JSON.parse(bytes.toString("utf8"));
+		assert(
+			[uid, owner].every(
+				(s) => typeof s === "string" && s.trim() && s.trim() === s,
+			) &&
+				typeof after === "string" &&
+				/^e[1-9]\d*$/.test(after) &&
+				positive(Number(after.slice(1))) &&
+				positive(version) &&
+				positive(version + 1) &&
+				bytes.equals(
+					Buffer.from(JSON.stringify({ uid, owner, after, version }) + "\n"),
+				),
+		);
+		const named = lstatSync(path, { bigint: true });
+		assert(
+			named.dev === file.dev &&
+				named.ino === file.ino &&
+				named.ctimeNs === file.ctimeNs,
+		);
+		return {
+			uid,
+			owner,
+			after,
+			version,
+			identity: commitment([file.dev, file.ino, file.ctimeNs].map(String)),
+		};
+	} finally {
+		closeSync(fd);
+	}
+}
+
+// The two holders identify their own originals in the authenticated
+// handoff. The shared GitHub account alone does not distinguish them.
+function submissionDecisions(get, scope, actor, software, permit) {
+	assert(positive(software) && positive(permit) && software !== permit);
+	for (const [id, section] of [
+		[software, "Software"],
+		[permit, "First-Submit"],
+	]) {
+		const comment = get("issues/comments/" + id);
+		const at = Date.parse(comment.created_at);
+		assert(
+			comment.id === id &&
+				comment.issue_url ===
+					"https://api.github.com/repos/" +
+						repo +
+						"/issues/" +
+						scope.submissionPr &&
+				comment.html_url ===
+					"https://github.com/" +
+						repo +
+						"/pull/" +
+						scope.submissionPr +
+						"#issuecomment-" +
+						id &&
+				comment.user.id === actor &&
+				comment.user.type === "User" &&
+				comment.created_at === comment.updated_at &&
+				positive(at) &&
+				at < scope.measurement.mergedAt &&
+				at > scope.measurement.reservedAt,
+		);
+		const lines = comment.body
+			.replace(/\r\n/g, "\n")
+			.replace(/\n$/, "")
+			.split("\n");
+		assert(
+			lines.filter((s) => /^P3-(Software|First-Submit):/.test(s)).length ===
+				1 && lines.at(-1) === "P3-" + section + ": PASS " + scope.reviewedHead,
+		);
+	}
+}
+
+// The installer owns this sibling. The publisher can observe two bounded,
+// non-secret records only. They are an interlock, never proof of execution
+// without the holder's independent signature and native first responses.
+function completedMeasurement(home, scope, proof) {
+	const dir = join(home, folder + "-first-network");
+	const parent = join(dir, "..");
+	const identity = (s) =>
+		[s.dev, s.ino, s.ctimeNs, s.mtimeNs, s.size].map(String);
+	const directory = (path, mask) => {
+		const stat = lstatSync(path, { bigint: true });
+		assert(
+			stat.isDirectory() &&
+				stat.uid === BigInt(process.getuid()) &&
+				!(stat.mode & mask) &&
+				path === realpathSync(path),
+		);
+		return identity(stat);
+	};
+	const root = directory(parent, 0o022n);
+	const prior = directory(dir, 0o077n);
+	const check = (name, record) => {
+		const path = join(dir, name);
+		const bytes = Buffer.from(JSON.stringify(record) + "\n");
+		const fd = openSync(
+			path,
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+		try {
+			const file = fstatSync(fd, { bigint: true });
+			assert(
+				file.isFile() &&
+					file.uid === BigInt(process.getuid()) &&
+					(file.mode & 0o777n) === 0o600n &&
+					file.nlink === 1n &&
+					file.size === BigInt(bytes.length) &&
+					bytes.length <= 512,
+			);
+			const expected = identity(file);
+			const buffer = Buffer.alloc(bytes.length + 1);
+			assert(
+				readSync(fd, buffer, 0, buffer.length, 0) === bytes.length &&
+					bytes.equals(buffer.subarray(0, -1)),
+			);
+			assert.deepEqual(identity(fstatSync(fd, { bigint: true })), expected);
+			assert.deepEqual(identity(lstatSync(path, { bigint: true })), expected);
+			return expected;
+		} finally {
+			closeSync(fd);
+		}
+	};
+	const { executorSha, reviewId, measurement } = scope;
+	const group = {
+		measurement: measurement.executorSha,
+		executorSha,
+		reviewId,
+		reservedAt: measurement.reservedAt,
+	};
+	const { observedAt, expiresAt } = proof;
+	const start = check("group", group);
+	const complete = check("complete", { ...group, observedAt, expiresAt });
+	assert.deepEqual(readdirSync(dir).sort(), ["complete", "group"]);
+	assert.deepEqual(directory(dir, 0o077n), prior);
+	// Only the parent's identity is stable: adjacent task directories
+	// can change while this measurement remains closed.
+	assert.deepEqual(directory(parent, 0o022n).slice(0, 2), root.slice(0, 2));
+	return [root.slice(0, 2), prior, start, complete];
+}
+
+// The local dispatch issuer is also the holder for this one handoff. A
+// forwarded message or a JSON argument cannot establish the event's owner.
+// Only the event immediately following the fixed anchor can ever qualify.
+function firstSubmissionEvidence({ live }, scope, binding) {
+	const anchor = firstSubmissionAnchor(live.home, scope.measurement.mergedAt);
+	const page = live.orca("bot", "item", "show", "134", "--after", anchor.after);
+	const { item, events } = page;
+	assert(
+		!Object.hasOwn(page, "nextCursor") &&
+			Array.isArray(events) &&
+			events.length === 1,
+	);
+	const event = events[0];
+	assert(
+		item.number === 134 &&
+			item.uid === anchor.uid &&
+			item.status === "in_progress" &&
+			item.owner.botId === anchor.owner &&
+			item.assignee.kind === "bot" &&
+			item.assignee.botId === anchor.owner &&
+			item.chat.kind === "chat" &&
+			item.chat.id === binding.creator &&
+			item.version === anchor.version + 1 &&
+			event.kind === "commented" &&
+			event.actor.kind === "bot" &&
+			event.actor.botId === anchor.owner &&
+			event.actor.chatId === binding.creator &&
+			event.id === item.lastEventId &&
+			event.at === item.updatedAt &&
+			typeof event.id === "string" &&
+			/^e[1-9]\d*$/.test(event.id) &&
+			positive(Number(event.id.slice(1))) &&
+			Number(event.id.slice(1)) > Number(anchor.after.slice(1)),
+	);
+	const dispatches = item.links.filter((link) => link.kind === "dispatch");
+	assert(
+		dispatches.every(
+			(link) =>
+				typeof link.ref === "string" &&
+				(link.ref === binding.dispatchId
+					? link.latest === null
+					: typeof link.latest === "string" && link.latest.trim()),
+		) &&
+			dispatches.filter((link) => link.latest === null).length === 1 &&
+			item.links.some(
+				(link) =>
+					link.kind === "url" &&
+					link.ref === "https://github.com/" + repo + "/issues/6182",
+			),
+	);
+	const { measurement, reservedAt, executor, reviewedHead } = binding;
+	const grant = JSON.parse(event.data.text);
+	const { softwareCommentId, permitCommentId, checkedAt, until } = grant;
+	// This reservation requires the fresh network proof before dispatch.
+	// Its publisher receipt cannot exist until the single POST is received.
+	const { networkEvidenceId, networkEvidence } = grant;
+	assert(positive(networkEvidenceId) && typeof networkEvidence === "string");
+	const network = { networkEvidenceId, networkEvidence };
+	const { verifyFirstNetwork } = createRequire(import.meta.url)(
+		"../../deploy/ack/preview-p3-scope.ts",
+	);
+	const proof = verifyFirstNetwork(scope, networkEvidence, live.now());
+	assert(
+		proof.p === grant.permitCommentId &&
+			proof.checkedAt < checkedAt &&
+			until <= proof.until &&
+			Buffer.byteLength(event.data.text) <= 1996,
+	);
+	const now = live.now();
+	assert(
+		[checkedAt, event.at, until].every(
+			(ms) => positive(ms) && String(ms).length === 13,
+		) &&
+			scope.start <= checkedAt &&
+			checkedAt <= event.at &&
+			event.at <= now &&
+			now < until,
+	);
+	// The installer attests the preserved success of the old invocation and
+	// the two current named reads separately. Step 29 contains no version.
+	assert(
+		event.data.text ===
+			JSON.stringify({
+				purpose: "6045-p3-first-submit",
+				measurement,
+				reservedAt,
+				evidence: 8167967873,
+				executor,
+				reviewedHead,
+				softwareCommentId,
+				permitCommentId,
+				checkedAt,
+				until,
+				release: {
+					exitCode: 1,
+					code: "P3_REQUEST_UNVERIFIED",
+					stopped: true,
+					preserved: true,
+					unsent: true,
+					exclusive: true,
+					pending: false,
+					unknown: false,
+					authorize: true,
+				},
+				installer: {
+					pairs: 30,
+					sealed: true,
+					configurationWritten: true,
+					materialSucceeded: true,
+					configurationCurrent: true,
+					materialCurrent: true,
+				},
+				supplier: { delivery: 28, retained: true, current: true },
+				...network,
+			}),
+	);
+	return {
+		anchor,
+		completed: completedMeasurement(live.home, scope, proof),
+		original: commitment([
+			binding,
+			anchor,
+			item.version,
+			event.id,
+			event.at,
+			event.actor,
+			event.data.text,
+		]),
+		softwareCommentId,
+		permitCommentId,
+		checkedAt,
+		until,
+		network,
+	};
+}
+
 function authorizeInstall(context, caller, head, reserved) {
 	const { live, root, thread, get, dir } = context;
-	const action = reserved ? "deploy" : "reserve";
+	// A stopped claim is only a reason to require the stronger proof. It
+	// cannot authorize an operation or cause a second reservation.
+	const interrupted = !absent(dir, "submit.deploy");
+	const action = reserved || interrupted ? "deploy" : "reserve";
 	const code = checkRecoveryHead(get, head, true);
-	// Both reviews check the same immutable history at this exact commit.
-	// Share only that response. The independent reread below uses get directly.
+	// Retain only immutable commit/tree/contents reads within this process.
+	// Pull association, checks, main, actor, writers and assignment are live.
 	const historyPath = permitHistoryPath(head);
-	let history;
+	const immutable = new Map();
 	function firstRound(path) {
-		if (path !== historyPath) return get(path);
-		history ??= get(path);
-		return history;
+		if (
+			path !== historyPath &&
+			!(
+				interrupted &&
+				/^(?:commits\/[a-f0-9]{40}$|commits\?sha=[a-f0-9]{40}&path=|contents\/.+\?ref=[a-f0-9]{40}$)/u.test(
+					path,
+				)
+			)
+		)
+			return get(path);
+		if (!immutable.has(path)) immutable.set(path, get(path));
+		return immutable.get(path);
 	}
 	const review = installation(firstRound, head, caller, action, live.now());
+	const origin = review.scope.measurement;
+	assert(Boolean(origin) === interrupted);
+	const stopped = origin && stoppedClaim(dir);
+	// The public review just proved the exact single-parent chain from
+	// M via the pinned switch to E. No earlier path changed. Their complete
+	// one-entry histories at E therefore are the very histories at M.
+	// The old PR, Gate, commit and original file still have their own reads.
+	function atReservation(path) {
+		const prefix = `commits?sha=${origin.executorSha}&path=`;
+		if (!path.startsWith(prefix)) return firstRound(path);
+		const history = immutable.get(
+			`commits?sha=${head}&path=${path.slice(prefix.length)}`,
+		);
+		assert(history?.length === 1 && history[0].sha !== head);
+		return history;
+	}
+	const reservation = origin
+		? installation(
+				atReservation,
+				origin.executorSha,
+				caller,
+				"reserve",
+				origin.reservedAt,
+			)
+		: review;
+	if (origin) {
+		assert(
+			origin.reviewId === reservation.scope.reviewId &&
+				origin.blob === reservation.scope.blob &&
+				origin.start === reservation.scope.start,
+		);
+		reservation.check("reserve", origin.reservedAt, caller.expiresAt);
+	}
 	const historical = reviewedPermit(firstRound, head, caller, [recoveryHead]);
 	assert(historical.merge === originalHead && historical.number === 6060);
 	checkApplication(get);
@@ -2008,8 +2515,8 @@ function authorizeInstall(context, caller, head, reserved) {
 			intentFor(
 				request,
 				caller,
-				head,
-				review.scope,
+				reservation.scope.executorSha,
+				reservation.scope,
 				actor,
 				namespaceRun,
 				at,
@@ -2017,9 +2524,10 @@ function authorizeInstall(context, caller, head, reserved) {
 			),
 		);
 	const file = join(dir, "deploy.intent");
-	const at = reserved ? JSON.parse(readMarker(file)).at : undefined;
-	if (reserved) {
-		review.check("reserve", at, caller.expiresAt);
+	const at = reserved || origin ? JSON.parse(readMarker(file)).at : undefined;
+	if (reserved || origin) {
+		if (origin) assert(at === origin.reservedAt);
+		else review.check("reserve", at, caller.expiresAt);
 		originals.set("deploy.intent", intent(at));
 	}
 	function finalTime(current, claim) {
@@ -2028,16 +2536,128 @@ function authorizeInstall(context, caller, head, reserved) {
 		assert(mainHead(get) === head && live.github("user").id === actor);
 		assert.deepEqual(readP3Caller(live, thread, root), caller);
 		checkPrograms(root, code);
-		checkLedger(dir, originals, claim);
+		checkLedger(dir, originals, claim, stopped);
 		const now = live.now();
-		assert(!reserved || at <= now);
+		assert(!(reserved || origin) || at <= now);
 		current.check(action, now, caller.expiresAt);
 		return now;
 	}
 	function reread() {
-		const current = installation(get, head, caller, action, live.now());
+		const current = installation(
+			origin ? firstRound : get,
+			head,
+			caller,
+			action,
+			live.now(),
+		);
 		assert.deepEqual(current.scope, review.scope);
 		return current;
+	}
+	if (origin) {
+		checkLedger(dir, originals, undefined, stopped);
+		const binding = Object.freeze({
+			creator: caller.creator,
+			dispatchId: caller.dispatchId,
+			bindingSha256: caller.bindingSha256,
+			measurement: origin.executorSha,
+			reservedAt: at,
+			executor: head,
+			reviewedHead: review.scope.reviewedHead,
+			intent: hash(intent(at)),
+			stopped,
+		});
+		const evidence = () =>
+			firstSubmissionEvidence(context, review.scope, binding);
+		const initial = reserved ? evidence() : undefined;
+		function current() {
+			const liveReview = reread();
+			const proof = initial ?? evidence();
+			submissionDecisions(
+				get,
+				liveReview.scope,
+				actor,
+				proof.softwareCommentId,
+				proof.permitCommentId,
+			);
+			const verifiedAt = finalTime(liveReview);
+			const latest = initial ? evidence() : proof;
+			if (initial) assert.deepEqual(latest, initial);
+			const { checkFirstNetworkRecord } = createRequire(import.meta.url)(
+				"../../deploy/ack/preview-p3-scope.ts",
+			);
+			const certified = checkFirstNetworkRecord(
+				liveReview.scope,
+				latest.network,
+				get,
+				() => live.now(),
+			);
+			assert(certified.created <= latest.checkedAt);
+			// The hosted readers must also authenticate the separate original.
+			assert(
+				certified.checkedAt < latest.checkedAt && live.now() < certified.until,
+			);
+			function check() {
+				live.readTimeout();
+				checkPrograms(root, code);
+				assert.deepEqual(
+					firstSubmissionAnchor(
+						live.home,
+						liveReview.scope.measurement.mergedAt,
+					),
+					latest.anchor,
+				);
+				assert.deepEqual(
+					completedMeasurement(live.home, liveReview.scope, certified),
+					latest.completed,
+				);
+				const now = live.now();
+				assert(
+					now >= verifiedAt && now >= latest.checkedAt && now < latest.until,
+				);
+				liveReview.check("deploy", now, caller.expiresAt);
+				certified.check();
+				live.readTimeout();
+				return now;
+			}
+			checkLedger(dir, originals, undefined, stopped);
+			check();
+			return { check, authority: hash(JSON.stringify(latest)) };
+		}
+		// The hook has no writer. The CLI cannot inherit any hook result.
+		if (!reserved) {
+			current();
+			return;
+		}
+		return {
+			check() {
+				// Finish every slow read before opening the sole new claim.
+				// A lost write or lost response leaves this path occupied.
+				const last = current();
+				const fd = openSync(join(dir, firstRecord), "wx", 0o600);
+				try {
+					checkLedger(dir, originals, fd, stopped);
+					const sentAt = last.check();
+					const text = JSON.stringify({
+						stem: "deploy",
+						intent: binding.intent,
+						at: sentAt,
+						head,
+						review: review.scope.reviewId,
+						stopped,
+						authority: last.authority,
+					});
+					assert(Buffer.byteLength(text) <= 512);
+					writeFileSync(fd, text);
+					fsyncSync(fd);
+					originals.set(firstRecord, text);
+					checkLedger(dir, originals, undefined, stopped);
+					assert(last.check() >= sentAt);
+					return hash(text);
+				} finally {
+					closeSync(fd);
+				}
+			},
+		};
 	}
 	const verifiedAt = finalTime(reserved ? review : reread());
 	if (!reserved) {
@@ -2151,9 +2771,50 @@ async function authorize(context, { request, stem }, reserved) {
 	};
 }
 
+function submissionReview(get, caller, reserved, intent, at, record) {
+	if (!record) {
+		reserved.check("deploy", at, intent.until);
+		return reserved;
+	}
+	const { head, review } = JSON.parse(record);
+	assert(sha.test(head) && head !== intent.head);
+	const execution = installation(get, head, caller, "deploy", at);
+	const origin = execution.scope.measurement;
+	assert(
+		origin &&
+			origin.executorSha === intent.head &&
+			origin.reservedAt === intent.at &&
+			origin.blob === reserved.scope.blob &&
+			origin.reviewId === reserved.scope.reviewId &&
+			execution.scope.reviewId === review,
+	);
+	execution.check("deploy", at, intent.until);
+	return execution;
+}
+
 function receipt(dir, stem, id, intent, original) {
-	const raw = readMarker(join(dir, `submit.${stem}`));
+	const first = stem === "deploy" && !absent(dir, firstRecord);
+	const raw = readMarker(join(dir, first ? firstRecord : `submit.${stem}`));
 	const submit = JSON.parse(raw);
+	if (first) {
+		const { head, review, authority, at } = submit;
+		assert(
+			sha.test(head) &&
+				[review, authority].every((value) => /^[a-f0-9]{64}$/.test(value)),
+		);
+		assert(
+			raw ===
+				JSON.stringify({
+					stem,
+					intent: hash(JSON.stringify(intent)),
+					at,
+					head,
+					review,
+					stopped: stoppedClaim(dir),
+					authority,
+				}),
+		);
+	}
 	const submission = hash(raw);
 	assert(
 		(!original || original.submission === submission) &&
@@ -2283,23 +2944,46 @@ function ownerOf({ live, thread, root, dir, get }, command) {
 	if (request.previousRun) assert(id > request.previousRun);
 	if (namespaceRun) assert(id > namespaceRun);
 	const at = receipt(dir, stem, id, intent, original);
-	if (review) review.check("deploy", at, intent.until);
-	else checkTime(at, permit.start);
+	const first = remaining && !absent(dir, firstRecord);
+	let record;
+	if (first) {
+		record = readMarker(join(dir, firstRecord));
+		assert(hash(record) === original.submission);
+		const history = reviewedPermit(get, intent.head, owner, [recoveryHead]);
+		assert(history.merge === originalHead && history.number === 6060);
+		const prior = probeActor(dir);
+		assert(prior.actor === intent.actorDigest);
+		const entries = [];
+		for (const [index, [number, [name]]] of [...historicalPairs].entries()) {
+			entries.push(
+				[name + ".intent", prior.originals[index]],
+				[name + ".run", number + "\n"],
+			);
+		}
+		assert(intent.prior === commitment([history, ...entries]));
+	}
+	const execution =
+		review && submissionReview(get, owner, review, intent, at, record);
+	if (!review) checkTime(at, permit.start);
 	assert(at <= live.now());
-	const approval = review?.scope.interruption
-		? measurementPath
-		: remaining
-			? remainingPath
-			: permitPath;
+	const approval = first
+		? firstSubmitPath
+		: review?.scope.interruption
+			? measurementPath
+			: remaining
+				? remainingPath
+				: permitPath;
 	const revoked =
 		owner.revokedAt !== null
 			? owner.revokedAt >= Math.floor(at / 1000) * 1000 &&
 				owner.revokedAt <= live.now()
-			: command.action === "cancel" && removed(get, permit.merge, approval);
+			: command.action === "cancel" &&
+				removed(get, execution?.scope.merge ?? permit.merge, approval);
 	return {
 		id,
 		stem,
 		intent,
+		...(first && { executionHead: execution.scope.executorSha }),
 		assignment: owner,
 		original,
 		at,
@@ -2379,6 +3063,11 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 	if (owner.id === undefined)
 		return { stem: owner.stem, submission: "unconfirmed" };
 	const { id } = owner;
+	// The disk intent is always the reservation under the measurement.
+	// The workflow and its children have the independently reviewed head.
+	const runOwner = owner.executionHead
+		? { ...owner, intent: { ...owner.intent, head: owner.executionHead } }
+		: owner;
 	if (command.action === "cancel") assert(owner.revoked);
 	const claim = join(dir, `cancel.${id}.intent`);
 	const outcome = join(dir, `cancel.${id}.result`);
@@ -2411,7 +3100,7 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 			// exclusively reserved for reads, even if the POST reply was lost.
 			writeFileSync(claim, ticket, exclusive);
 			assert.deepEqual(ownerOf(context, command), owner);
-			const active = inFlight(get, owner);
+			const active = inFlight(get, runOwner);
 			verifyOwnership();
 			checkDirectory(dir);
 			assert(
@@ -2454,7 +3143,7 @@ async function closeout(context, command, owner = ownerOf(context, command)) {
 						!owner.revoked,
 				}
 			: undefined;
-	const report = await reconcileP3(get, live, owner, evidence, cancellation);
+	const report = await reconcileP3(get, live, runOwner, evidence, cancellation);
 	const observation = {
 		id,
 		cancellation,
